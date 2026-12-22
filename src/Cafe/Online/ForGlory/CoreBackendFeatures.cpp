@@ -665,7 +665,7 @@ namespace ForGloryOnline::CoreBackend
 						return a.slot < b.slot;
 					});
 					ms.active_player_mask = activeMask;
-					rm.num_players = static_cast<uint8_t>(std::clamp<size_t>(ms.players.size(), 2u, 4u));
+					rm.num_players = static_cast<uint8_t>(std::clamp<size_t>(ms.players.size(), 2u, static_cast<size_t>(wiiunet::kMaxPlayers)));
 					rm.has_match_setup = true;
 					rm.match_setup = std::move(ms);
 				}
@@ -816,9 +816,9 @@ namespace ForGloryOnline::CoreBackend
 			return false;
 		out = {};
 		out.path = path;
-		const uint8_t numPlayers = std::clamp<uint8_t>(parsed.meta.num_players, 1u, 4u);
+		const uint8_t numPlayers = std::clamp<uint8_t>(parsed.meta.num_players, 1u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
 		out.portsMask = parsed.meta.has_match_setup && parsed.meta.match_setup.active_player_mask != 0u
-			? static_cast<uint8_t>(parsed.meta.match_setup.active_player_mask & 0x0Fu)
+			? static_cast<uint8_t>(parsed.meta.match_setup.active_player_mask)
 			: static_cast<uint8_t>((1u << numPlayers) - 1u);
 
 		{
@@ -859,7 +859,8 @@ namespace ForGloryOnline::CoreBackend
 			o["matchSeed"] = picojson::value(std::to_string(matchSeed));
 
 			picojson::array parr;
-			for (uint8_t s = 0; s < 4u; ++s)
+			const uint8_t slotLimit = (numPlayers > 4u) ? static_cast<uint8_t>(wiiunet::kMaxPlayers) : 4u;
+			for (uint8_t s = 0; s < slotLimit; ++s)
 			{
 				const bool active = ((out.portsMask & (1u << s)) != 0u);
 				uint16_t fighterId = active ? 4u : 0xFFu;

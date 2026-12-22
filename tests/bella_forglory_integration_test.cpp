@@ -2028,43 +2028,144 @@ namespace
 		}
 		ForGloryOnline::CoreBackend::SetActive(false);
 	}
+
+	// 11. 6P (3v3) & 8P (4v4) RollbackNet, GlobalMode (0x32), Room Slots, and WiiuNet Handover verification.
+	void TestSixAndEightPlayerTeamSetupAndHandover()
+	{
+		namespace fs = std::filesystem;
+		wiiunet::udp::ensure_wsa();
+
+		// 11a. RollbackNet kMaxNetPlayers == 8 and global mode 4P (1, slot 0) vs 5..8P (50 / 0x32, slot 3).
+		static_assert(Rollback::kMaxNetPlayers == 8, "RollbackNet must support up to 8 players");
+		for (uint8_t n = 2u; n <= 8u; ++n)
+		{
+			uint32_t gm = 0u;
+			uint8_t sl = 0xFFu;
+			Smash4Online::Addresses::ResolveSmash4GlobalModeAndSlot(n, gm, sl);
+			if (n <= 4u)
+			{
+				BFG_CHECK(gm == 1u && sl == 0u);
+			}
+			else
+			{
+				BFG_CHECK(gm == 50u && sl == 3u);
+			}
+		}
+
+		// 11b. 6P (3v3) and 8P (4v4) ConfigureWiiuNetHandover -> ActiveSlotMask 0x3F / 0xFF & GcSlotMask 0x3F / 0xFF.
+		ForGloryOnline::CoreBackend::SetActive(true);
+		ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+		Rollback::ITransportAdapter* tr = ForGloryOnline::CoreBackend::GetTransportAdapter();
+		BFG_CHECK(tr != nullptr);
+
+		for (int playerCount : { 6, 8 })
+		{
+			const uint8_t expectedMask = static_cast<uint8_t>((1u << playerCount) - 1u);
+			BrawlOnlineCore::MatchHandover ho{};
+			ho.matchId = (playerCount == 6) ? "soak-6p-3v3" : "soak-8p-4v4";
+			ho.mode = BrawlOnlineCore::SearchMode::Teams;
+			ho.teamBattle = true;
+			ho.localSlot = 0;
+			ho.localPort = 47000u + static_cast<uint16_t>(playerCount);
+			for (int s = 0; s < playerCount; ++s)
+			{
+				BrawlOnlineCore::MatchedPlayer mp{};
+				mp.slot = s;
+				mp.isLocal = (s == 0);
+				mp.team = static_cast<uint8_t>(s & 1);
+				mp.displayName = "P" + std::to_string(s + 1);
+				mp.connectCode = "P" + std::to_string(s + 1) + "#1";
+				if (!mp.isLocal)
+				{
+					mp.endpointIp = "127.0.0.1";
+					mp.endpointPort = static_cast<uint16_t>(47100 + s);
+				}
+				ho.players.push_back(std::move(mp));
+			}
+			std::string err;
+			BFG_CHECK(ForGloryOnline::CoreBackend::ConfigureWiiuNetHandover(ho, expectedMask, &err));
+			BFG_CHECK(tr->NumPlayers() == playerCount);
+			BFG_CHECK(tr->ActiveSlotMask() == expectedMask);
+			BFG_CHECK(tr->GcSlotMask() == expectedMask);
+			BFG_CHECK(tr->IsGCMode());
+			ForGloryOnline::CoreBackend::DisconnectWiiuNetHandover();
+		}
+
+		// 11c. 6P (3v3) & 8P (4v4) join-room.json RoomCreate preserves 6/8 open slots with balanced teams.
+		for (int playerCount : { 6, 8 })
+		{
+			const fs::path tmpDir = fs::temp_directory_path() / ("cemu_bella_forglory_room_" + std::to_string(playerCount) + "p_test");
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+			{
+				std::ofstream uf(tmpDir / "user.json", std::ios::out | std::ios::binary | std::ios::trunc);
+				uf << R"({"uid":"host8","displayName":"Host8P","connectCode":"HST#8","authToken":"tok","accountToken":"acct"})";
+			}
+			BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", 43996u, "https://4glory.gg", {});
+			{
+				std::ofstream jf(tmpDir / "join-room.json", std::ios::out | std::ios::binary | std::ios::trunc);
+				jf << R"({"id":"req-)" << playerCount << R"(p","kind":"create","code":"KFRM","teams":true,"maxPlayers":)"
+				   << playerCount << R"(,"minPlayers":)" << playerCount << R"(})";
+			}
+			ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+			const auto snap = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(snap.inRoom && snap.isHost && snap.teams);
+			BFG_CHECK(snap.slots.size() == static_cast<size_t>(playerCount));
+			int redCount = 0;
+			int blueCount = 0;
+			for (int s = 0; s < playerCount; ++s)
+			{
+				BFG_CHECK(snap.slots[static_cast<size_t>(s)].open);
+				if (snap.slots[static_cast<size_t>(s)].team == 0u) ++redCount;
+				else if (snap.slots[static_cast<size_t>(s)].team == 1u) ++blueCount;
+			}
+			BFG_CHECK(redCount == playerCount / 2 && blueCount == playerCount / 2);
+			BrawlOnlineCore::Shutdown();
+			fs::remove_all(tmpDir, ec);
+		}
+		ForGloryOnline::CoreBackend::SetActive(false);
+	}
 } // namespace
 
 int main()
 {
 	try
 	{
-		std::printf("[1/10] TestDynamicScratchArenaNo4xmOverlap...\n");
+		std::printf("[1/11] TestDynamicScratchArenaNo4xmOverlap...\n");
 		std::fflush(stdout);
 		TestDynamicScratchArenaNo4xmOverlap();
-		std::printf("[2/10] TestOnlineMenuChromeAndRankedDenialPolicy...\n");
+		std::printf("[2/11] TestOnlineMenuChromeAndRankedDenialPolicy...\n");
 		std::fflush(stdout);
 		TestOnlineMenuChromeAndRankedDenialPolicy();
-		std::printf("[3/10] TestForGloryCoreBackendContract...\n");
+		std::printf("[3/11] TestForGloryCoreBackendContract...\n");
 		std::fflush(stdout);
 		TestForGloryCoreBackendContract();
-		std::printf("[4/10] TestModRulesetAndSaveUnlockDiskWriteSanitizer...\n");
+		std::printf("[4/11] TestModRulesetAndSaveUnlockDiskWriteSanitizer...\n");
 		std::fflush(stdout);
 		TestModRulesetAndSaveUnlockDiskWriteSanitizer();
-		std::printf("[5/10] TestHardeningP0P1Invariants...\n");
+		std::printf("[5/11] TestHardeningP0P1Invariants...\n");
 		std::fflush(stdout);
 		TestHardeningP0P1Invariants();
-		std::printf("[6/10] TestStubbedRoomTransportAnd2v2Doubles...\n");
+		std::printf("[6/11] TestStubbedRoomTransportAnd2v2Doubles...\n");
 		std::fflush(stdout);
 		TestStubbedRoomTransportAnd2v2Doubles();
-		std::printf("[7/10] TestHostRoomSlotSyncAnd4xmRuleset...\n");
+		std::printf("[7/11] TestHostRoomSlotSyncAnd4xmRuleset...\n");
 		std::fflush(stdout);
 		TestHostRoomSlotSyncAnd4xmRuleset();
-		std::printf("[8/10] TestMiiReplayS4mtAndHandshakeBlob...\n");
+		std::printf("[8/11] TestMiiReplayS4mtAndHandshakeBlob...\n");
 		std::fflush(stdout);
 		TestMiiReplayS4mtAndHandshakeBlob();
-		std::printf("[9/10] TestRoomStageChoiceModes...\n");
+		std::printf("[9/11] TestRoomStageChoiceModes...\n");
 		std::fflush(stdout);
 		TestRoomStageChoiceModes();
-		std::printf("[10/10] TestCrossplayDigestV2PrngAndConfirmedChecksumFlush...\n");
+		std::printf("[10/11] TestCrossplayDigestV2PrngAndConfirmedChecksumFlush...\n");
 		std::fflush(stdout);
 		TestCrossplayDigestV2PrngAndConfirmedChecksumFlush();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 10 SUITES PASSED\n");
+		std::printf("[11/11] TestSixAndEightPlayerTeamSetupAndHandover...\n");
+		std::fflush(stdout);
+		TestSixAndEightPlayerTeamSetupAndHandover();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 11 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

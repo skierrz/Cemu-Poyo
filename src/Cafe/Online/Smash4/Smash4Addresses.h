@@ -350,7 +350,24 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaBuildMatchFromCss = 0x02176C04u;
 	constexpr uint32_t kVaLaunchMelee = 0x0217721Cu;
 	constexpr uint32_t kVaAppState = 0x10488240u;
-	constexpr uint32_t kVaGlobalModeId = 0x104882A8u; // appState + 0x68; 0x01 = Regular 4P Smash, 0x31 = Special Smash
+	constexpr uint32_t kVaGlobalModeId = 0x104882A8u; // appState + 0x68; 0x01 = 4P Smash, 0x31 = Special, 0x32 (50) = 8P Smash
+	constexpr uint32_t kSmash4GlobalMode4P = 1u;
+	constexpr uint32_t kSmash4GlobalMode8P = 50u;
+	constexpr uint8_t kSmash4RuleSlot4P = 0u;
+	constexpr uint8_t kSmash4RuleSlot8P = 3u;
+	constexpr void ResolveSmash4GlobalModeAndSlot(uint8_t numPlayers, uint32_t& globalModeOut, uint8_t& smashSlotOut) noexcept
+	{
+		if (numPlayers > 4u)
+		{
+			globalModeOut = kSmash4GlobalMode8P;
+			smashSlotOut = kSmash4RuleSlot8P;
+		}
+		else
+		{
+			globalModeOut = kSmash4GlobalMode4P;
+			smashSlotOut = kSmash4RuleSlot4P;
+		}
+	}
 	constexpr uint32_t kAppRuleLiveOff = 0x00u;
 	constexpr uint32_t kAppRuleBackupOff = 0x4Cu;
 	constexpr uint32_t kVaCssSelectionBlock = 0x1048BDCCu;

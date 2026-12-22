@@ -582,13 +582,15 @@ namespace ForGloryOnline::CoreBackend
 			g_room.roomStatus = 0u;
 			g_room.set = BrawlOnlineCore::RoomSetSnapshot{};
 			g_lastReportedSetGame = 0u;
-			g_room.slots.assign(4u, BrawlOnlineCore::RoomSlotInfo{});
-			for (int i = 0; i < 4; ++i)
+			const uint8_t clampedMax = std::clamp<uint8_t>(maxPlayers, 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
+			const size_t slotCount = std::max<size_t>(4u, static_cast<size_t>(clampedMax));
+			g_room.slots.assign(slotCount, BrawlOnlineCore::RoomSlotInfo{});
+			for (size_t i = 0u; i < slotCount; ++i)
 			{
-				g_room.slots[i].open = (i < static_cast<int>(maxPlayers));
-				g_room.slots[i].host = (i == 0);
-				// Deterministic default 2v2 team assignment: P1/P3 Red (0), P2/P4 Blue (1).
-				g_room.slots[i].team = static_cast<uint8_t>(i & 1);
+				g_room.slots[i].open = (i < static_cast<size_t>(clampedMax));
+				g_room.slots[i].host = (i == 0u);
+				// Deterministic default balanced team assignment: even Red (0), odd Blue (1) for 2v2/3v3/4v4.
+				g_room.slots[i].team = static_cast<uint8_t>(i & 1u);
 			}
 			if (!g_room.rules.valid)
 			{
@@ -924,7 +926,7 @@ namespace ForGloryOnline::CoreBackend
 			if (mmSt == smash4_online::MatchmakingState::kInRoom)
 			{
 				const bool isDirectRoom = (g_searchMode == BrawlOnlineCore::SearchMode::Direct && !g_activeDirectCode.empty());
-				const uint8_t maxP = std::clamp<uint8_t>(g_mmClient.room_max_players(), 2u, 4u);
+				const uint8_t maxP = std::clamp<uint8_t>(g_mmClient.room_max_players(), 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
 				const uint8_t curP = std::clamp<uint8_t>(g_mmClient.room_current_players(), 1u, maxP);
 				const bool isRoomHost = (g_mmClient.room_local_slot() == 0u);
 				if (!isDirectRoom)
@@ -937,23 +939,29 @@ namespace ForGloryOnline::CoreBackend
 					g_room.localSlot = static_cast<int>(g_mmClient.room_local_slot());
 					g_room.isHost = isRoomHost;
 					g_room.hostSlot = 0;
-					if (g_room.slots.size() < 4u)
-						g_room.slots.resize(4u);
-					for (int i = 0; i < 4; ++i)
+					const size_t slotCount = std::max<size_t>(4u, static_cast<size_t>(maxP));
+					if (g_room.slots.size() != slotCount)
 					{
-						g_room.slots[i].open = (i < static_cast<int>(maxP));
-						g_room.slots[i].host = (i == 0);
-						if (i == g_room.localSlot)
+						const size_t oldSz = g_room.slots.size();
+						g_room.slots.resize(slotCount);
+						for (size_t i = oldSz; i < slotCount; ++i)
+							g_room.slots[i].team = static_cast<uint8_t>(i & 1u);
+					}
+					for (size_t i = 0u; i < slotCount; ++i)
+					{
+						g_room.slots[i].open = (i < static_cast<size_t>(maxP));
+						g_room.slots[i].host = (i == 0u);
+						if (static_cast<int>(i) == g_room.localSlot)
 						{
 							g_room.slots[i].occupied = true;
 							g_room.slots[i].name = g_userIdentity.effective_player_tag();
 							g_room.slots[i].code = g_userIdentity.connect_code;
 						}
-						else if (i < static_cast<int>(curP))
+						else if (i < static_cast<size_t>(curP))
 						{
 							g_room.slots[i].occupied = true;
 							if (g_room.slots[i].name.empty())
-								g_room.slots[i].name = "Player " + std::to_string(i + 1);
+								g_room.slots[i].name = "Player " + std::to_string(i + 1u);
 						}
 						else
 						{
@@ -1117,10 +1125,10 @@ namespace ForGloryOnline::CoreBackend
 			selfP.connectCode = g_userIdentity.connect_code;
 			if (ho.teamBattle)
 			{
-				if (ma.local_team_id < 3u)
+				if (ma.local_team_id < 4u)
 					selfP.team = ma.local_team_id;
 				else if (ma.local_slot < g_room.slots.size())
-					selfP.team = static_cast<uint8_t>(std::min<uint8_t>(g_room.slots[ma.local_slot].team, 2u));
+					selfP.team = static_cast<uint8_t>(std::min<uint8_t>(g_room.slots[ma.local_slot].team, 3u));
 				else
 					selfP.team = static_cast<uint8_t>(ma.local_slot & 1u);
 			}
@@ -1135,10 +1143,10 @@ namespace ForGloryOnline::CoreBackend
 				mp.connectCode = mp.displayName;
 				if (ho.teamBattle)
 				{
-					if (peer.team_id < 3u)
+					if (peer.team_id < 4u)
 						mp.team = peer.team_id;
 					else if (peer.slot < g_room.slots.size())
-						mp.team = static_cast<uint8_t>(std::min<uint8_t>(g_room.slots[peer.slot].team, 2u));
+						mp.team = static_cast<uint8_t>(std::min<uint8_t>(g_room.slots[peer.slot].team, 3u));
 					else
 						mp.team = static_cast<uint8_t>(peer.slot & 1u);
 				}

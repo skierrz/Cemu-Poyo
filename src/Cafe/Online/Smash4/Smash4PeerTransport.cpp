@@ -955,7 +955,7 @@ namespace Smash4Online::Detail
 	{
 		gcSlotMaskOut = 0u;
 		const bool localIsGc = (static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire)) == LocalPadSource::GameCube);
-		if (ho.localSlot >= 0 && ho.localSlot < 4 && localIsGc)
+		if (ho.localSlot >= 0 && ho.localSlot < 8 && localIsGc)
 			gcSlotMaskOut |= static_cast<uint8_t>(1u << ho.localSlot);
 
 		const bool hasRelayConfig = (!ho.relayHost.empty() && ho.relayPort != 0u);
@@ -1167,7 +1167,7 @@ namespace Smash4Online::Detail
 					if (rx.fighterId != 0xFF)
 						dst.fighterId = rx.fighterId;
 					dst.costumeId = rx.costumeId;
-					if (rx.reserved[0] == 1u && rx.slot < 4)
+					if (rx.reserved[0] == 1u && rx.slot < 8)
 						gcSlotMaskOut |= static_cast<uint8_t>(1u << rx.slot);
 					if ((rx.reserved[1] & 0x04u) != 0u || (dst.fighterId >= 1u && dst.fighterId <= 3u))
 						expectMii[rx.slot] = true;
@@ -1226,7 +1226,7 @@ namespace Smash4Online::Detail
 
 		// Canonicalize Random picks, padSlots (GC -> 9+s, VPAD -> 0, KPAD -> s+1), and color clashes before computing S4SK!
 		ResolveRandomFighters(setup, ho.matchId);
-		for (int s = 0; s < 4; ++s)
+		for (int s = 0; s < 8; ++s)
 		{
 			auto& p = setup.players[s];
 			if (!p.active || p.isCpu)

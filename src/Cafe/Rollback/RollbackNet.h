@@ -20,7 +20,7 @@ struct GekkoNetResult;
 
 namespace Rollback
 {
-	constexpr int kMaxNetPlayers = 4;
+	constexpr int kMaxNetPlayers = 8;
 	constexpr int kMaxTrackedRollbackDepth = 16;
 
 	struct GekkoAdvanceOp
@@ -88,9 +88,9 @@ namespace Rollback
 	};
 
 	// Built directly on BrawlOnline.net's GekkoNet + Subframe Rollback ('S' v1 input suggestions +
-	// WorseCost suggestion judge + gekko_frames_ahead pacing), supporting 2-4 players via:
+	// WorseCost suggestion judge + gekko_frames_ahead pacing), supporting 2-8 players via:
 	//   - BrawlOnline --mods-room / PPR_MODS_ROOM (ENet mm rooms + mods-endpoint NAT probe)
-	//   - BrawlOnline --machine-session / PPR_MACHINE_SESSION (direct 2-4P JSON)
+	//   - BrawlOnline --machine-session / PPR_MACHINE_SESSION (direct 2-8P JSON)
 	//   - Harness netplay_host / netplay_join / netplay_start
 	//   - Legacy CEMU_NET_PEER env vars
 	class RollbackNet

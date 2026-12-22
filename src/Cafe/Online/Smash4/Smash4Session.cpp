@@ -2296,11 +2296,11 @@ namespace Smash4Online
 		if (curState == State::InMatchRollback && !g_abortingToCss.load(std::memory_order_acquire))
 		{
 			bool startNet = false;
-			std::array<bool, 4> activeHuman{};
+			std::array<bool, 8> activeHuman{};
 			{
 				std::lock_guard lk(g_mtx);
 				startNet = g_activeSetup.startNetSession;
-				for (int s = 0; s < 4; ++s)
+				for (int s = 0; s < 8; ++s)
 					activeHuman[s] = g_activeSetup.players[s].active && !g_activeSetup.players[s].isCpu;
 			}
 
@@ -2315,7 +2315,7 @@ namespace Smash4Online
 				{
 					const uint8_t gcMaskNow = g_gcSlotMask.load(std::memory_order_acquire);
 					constexpr uint16_t kGcLrasMask = GameCube::BTN_L | GameCube::BTN_R | GameCube::BTN_A | GameCube::BTN_START;
-					for (int s = 0; s < 4; ++s)
+					for (int s = 0; s < 8; ++s)
 					{
 						if (!activeHuman[s])
 							continue;
@@ -2347,7 +2347,7 @@ namespace Smash4Online
 				std::lock_guard lk(g_mtx);
 				if (startNet && !g_activeSetup.pauseEnabled && !lrasHeldNow)
 				{
-					const int ls = std::clamp(g_activeHandover.localSlot, 0, 3);
+					const int ls = std::clamp(g_activeHandover.localSlot, 0, 7);
 					bool plusNow = false;
 					const uint8_t gcMaskNow = g_gcSlotMask.load(std::memory_order_acquire);
 					if ((gcMaskNow & (1u << ls)) != 0u)

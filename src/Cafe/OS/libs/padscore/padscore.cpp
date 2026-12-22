@@ -107,7 +107,7 @@ static bool g_virtualExtReported[InputManager::kMaxWPADControllers] = {};
 
 static bool IsVirtualRollbackProChannel(uint32 channel, int& outRollbackSlot)
 {
-	if (channel >= 3) // KPAD 0..2 <-> rollback slots 1..3 (P2..P4)
+	if (channel >= InputManager::kMaxWPADControllers) // KPAD 0..6 <-> rollback slots 1..7 (P2..P8)
 		return false;
 	outRollbackSlot = static_cast<int>(channel) + 1;
 	const uint8_t slotBit = static_cast<uint8_t>(1u << outRollbackSlot);
@@ -612,7 +612,8 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 	Rollback::PadInput rbPad{};
 	int rbSlot = -1;
 	const bool isVirtual = IsVirtualRollbackProChannel(channel, rbSlot);
-	const bool hasRbInput = (channel < 3) && Rollback::TryGetRollbackInput(static_cast<int32_t>(channel) + 1, rbPad);
+	const bool hasRbInput = (channel < InputManager::kMaxWPADControllers) &&
+	                        Rollback::TryGetRollbackInput(static_cast<int32_t>(channel) + 1, rbPad);
 	if (hasRbInput || isVirtual)
 	{
 		if (!hasRbInput)

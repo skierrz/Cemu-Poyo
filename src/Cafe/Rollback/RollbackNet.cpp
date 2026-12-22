@@ -846,7 +846,7 @@ namespace Rollback
 			m_localPort = roomCfg.localPort;
 			m_inputDelay = roomCfg.delay;
 			m_gcMode = (roomCfg.controller == "gc");
-			m_gcSlotMask = m_gcMode ? 0x0Fu : 0u;
+			m_gcSlotMask = m_gcMode ? 0xFFu : 0u;
 			m_gcLocalPort = static_cast<uint32_t>(roomCfg.localPad);
 			m_rtc = roomCfg.rtc;
 			m_startBootFrame = roomCfg.startBootFrame;
@@ -882,7 +882,7 @@ namespace Rollback
 				m_localPort = std::clamp(static_cast<int>(getNum("port", 7000 + m_localPlayer)), 0, 65535);
 				m_inputDelay = std::clamp(static_cast<int>(getNum("delay", m_inputDelay)), 0, 9);
 				m_gcMode = (getStr("controller", "gc") == "gc");
-				m_gcSlotMask = m_gcMode ? 0x0Fu : 0u;
+				m_gcSlotMask = m_gcMode ? 0xFFu : 0u;
 				m_rtc = static_cast<uint64_t>(getNum("rtc", 1767225600.0));
 				m_startBootFrame = static_cast<uint64_t>(std::max(1.0, getNum("start_boot_frame", 1.0)));
 				if (o.count("frames"))
@@ -958,7 +958,7 @@ namespace Rollback
 		if (const char* envGc = std::getenv("CEMU_NET_GC"); envGc && envGc[0])
 		{
 			m_gcMode = (envGc[0] != '0');
-			m_gcSlotMask = m_gcMode ? 0x0Fu : 0u;
+			m_gcSlotMask = m_gcMode ? 0xFFu : 0u;
 		}
 
 		{
@@ -1065,7 +1065,7 @@ namespace Rollback
 	void RollbackNet::SetControllerMode(const std::string& controller)
 	{
 		m_gcMode = (controller == "gc");
-		m_gcSlotMask = m_gcMode ? 0x0Fu : 0u;
+		m_gcSlotMask = m_gcMode ? 0xFFu : 0u;
 	}
 
 	std::optional<std::string> RollbackNet::ConfigureDirectHost(uint16_t localPort, const std::string& peerHost, uint16_t peerPort,
@@ -1081,7 +1081,7 @@ namespace Rollback
 		m_peerHost = peerHost;
 		m_peerPort = peerPort;
 		m_inputDelay = std::clamp(delay, 0, 9);
-		m_gcSlotMask = gcMode ? 0x0Fu : 0u;
+		m_gcSlotMask = gcMode ? 0x03u : 0u;
 		m_gcMode = (m_gcSlotMask != 0);
 		m_startBootFrame = startBootFrame;
 		m_sessionFrames = 0;
@@ -1118,14 +1118,14 @@ namespace Rollback
 		if (peerHost.empty() || peerPort == 0)
 			return "host and port are required";
 		if (slot < 1 || slot >= kMaxNetPlayers)
-			return "slot must be 1..3";
+			return "slot must be 1..7";
 		m_roomMode = false;
 		m_localPlayer = slot;
 		m_localPort = localPort;
 		m_peerHost = peerHost;
 		m_peerPort = peerPort;
 		m_inputDelay = std::clamp(delay, 0, 9);
-		m_gcSlotMask = gcMode ? 0x0Fu : 0u;
+		m_gcSlotMask = gcMode ? static_cast<uint8_t>((1u << (slot + 1)) - 1u) : 0u;
 		m_gcMode = (m_gcSlotMask != 0);
 		m_startBootFrame = startBootFrame;
 		m_sessionFrames = 0;
@@ -1161,14 +1161,15 @@ namespace Rollback
 		if (m_connected.load(std::memory_order_acquire))
 			StopSession();
 		if (peers.size() < 2 || peers.size() > static_cast<size_t>(kMaxNetPlayers))
-			return "match handover requires 2..4 players";
+			return "match handover requires 2..8 players";
 		if (localSlot < 0 || localSlot >= kMaxNetPlayers)
 			return "invalid local slot";
 		m_roomMode = false;
 		m_localPlayer = localSlot;
 		m_localPort = localPort;
 		m_inputDelay = std::clamp(delay, 0, 9);
-		m_gcSlotMask = (gcSlotMask != 0) ? gcSlotMask : (gcMode ? 0x0Fu : 0u);
+		const uint8_t defaultMask = static_cast<uint8_t>((1u << peers.size()) - 1u);
+		m_gcSlotMask = (gcSlotMask != 0) ? gcSlotMask : (gcMode ? defaultMask : 0u);
 		m_gcMode = (m_gcSlotMask != 0);
 		m_startBootFrame = 0;
 		m_sessionFrames = 0;

@@ -328,8 +328,18 @@ namespace Smash4Online::Detail
 			WriteBE32(kVaAppState + 0xECu, 0u);
 			WriteBE32(kVaAppState + 0xF0u, 0u);
 		}
-		// Regular 4-Player Smash mode (0x01) in appState+0x68 (0x104882A8)
-		WriteBE32(kVaGlobalModeId, 0x01u);
+		// Global game mode: 1 (0x01) = Regular 4-Player Smash (slot 0), 50 (0x32) = 8-Player Smash (slot 3).
+		uint8_t activePlayerCount = 0u;
+		for (uint32_t slot = 0; slot < 8; ++slot)
+		{
+			if (setup.players[slot].active && setup.players[slot].fighterId != 0xFF)
+				++activePlayerCount;
+		}
+		uint32_t globalMode = kSmash4GlobalMode4P;
+		uint8_t smashSlot = kSmash4RuleSlot4P;
+		ResolveSmash4GlobalModeAndSlot(activePlayerCount, globalMode, smashSlot);
+		WriteU8(kVaAppState + 0x09u, smashSlot);
+		WriteBE32(kVaGlobalModeId, globalMode);
 		WriteCssRuleBlock(true, setup.teamBattle, setup.stockCount, setup.timeMinutes, setup.teamAttack,
 			pauseEnabled, style, damageRatio, scoreDisplay, damageGauge, handicapMode);
 		g_activeMatchPauseEnabled.store(pauseEnabled, std::memory_order_release);
@@ -829,11 +839,11 @@ namespace Smash4Online::Detail
 			auto& dst = s.players[p.slot];
 			dst.active = true;
 			dst.isCpu = p.isBot;
-			if (!p.isBot && p.slot < 4)
+			if (!p.isBot && p.slot < 8)
 				humanMask |= static_cast<uint8_t>(1u << p.slot);
 			if (s.teamBattle)
 			{
-				if (p.team < 3u)
+				if (p.team < 4u)
 					dst.teamId = p.team;
 				else if (inRoom && p.slot < static_cast<int>(rm.slots.size()))
 					dst.teamId = rm.slots[p.slot].team;
