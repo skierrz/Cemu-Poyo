@@ -226,6 +226,10 @@ namespace ForGloryOnline::CoreBackend::Detail
 		BrawlOnlineCore::RoomRulesetEntry entry{};
 		BrawlOnlineCore::RoomRulesSnapshot rules{};
 		BrawlOnlineCore::RoomRulesetSnapshot ruleset{};
+		std::string modKey; // "", "smash4", "4xm", or custom mod slug
+		std::vector<uint16_t> omegaStages;
+		bool handicap = false;
+		uint16_t handicapMaxPercent = 0u;
 	};
 
 	// ---- Stage setup state ----
@@ -335,7 +339,10 @@ namespace ForGloryOnline::CoreBackend::Detail
 	void FlushAndPumpMmLocked();
 	BrawlOnlineCore::MatchHandover BuildBrawlHandoverFromAssignmentLocked(const smash4_online::MatchAssignment& ma);
 	void InitRoomSlotsLocked(uint8_t maxPlayers, bool isHost, const std::string& code);
+	std::string ActiveModRulesetKeyLocked();
 	void RefreshRoomRulesetCatalogLocked();
+	bool ApplyRoomRulesetCodeLocked(const std::string& code);
+	bool ApplyRulesetJsonLocked(const std::string& jsonText);
 	void BroadcastRoomRulesS4rrLocked();
 
 	void WriteGameStatusLocked(bool force);

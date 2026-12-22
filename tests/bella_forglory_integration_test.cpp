@@ -1305,8 +1305,8 @@ namespace
 	}
 
 	// 7. Host room slot sync on unsolicited SM4M RoomReply broadcasts (2P & 4P 2v2 join/leave)
-	//    + novA 4xM 1.8.2 official 10-stage ruleset catalog verification.
-	void TestHostRoomSlotSyncAnd4xmNovARuleset()
+	//    + 4xM Ruleset official 10-stage catalog verification + IPC status write throttle & private room safety.
+	void TestHostRoomSlotSyncAnd4xmRuleset()
 	{
 		namespace fs = std::filesystem;
 		wiiunet::udp::ensure_wsa();
@@ -1358,12 +1358,13 @@ namespace
 		ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
 		BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", mmPort, "https://4glory.gg", {});
 
-		// Verify novA 4xM 1.8.2 built-in ruleset catalog entries + RoomCreate(4-slot 2v2).
+		// Verify 4xM Ruleset built-in catalog entries + RoomCreate(4-slot 2v2).
 		BrawlOnlineCore::RoomRequestRulesetList();
 		const auto rulesets = BrawlOnlineCore::RoomGetRulesetList();
 		auto it4xm = std::find_if(rulesets.begin(), rulesets.end(),
 			[](const auto& r) { return r.code == "4XM1V1"; });
 		BFG_CHECK(it4xm != rulesets.end());
+		BFG_CHECK(it4xm->name == "4xM Ruleset (4s/8m Bo3)");
 		BFG_CHECK(it4xm->bestOf == 3u);
 
 		// Host creates 4-slot 2v2 room.
@@ -1374,7 +1375,7 @@ namespace
 		BFG_CHECK(rxCreate.type == smash4_online::MmMsgType::kRoomCreate);
 		BFG_CHECK(rxCreate.max_players == 4u);
 
-		// Apply 4XM1V1 ruleset and verify exact binary-verified novA 10-stage + 4s/8m/3-ban/DSR config!
+		// Apply 4XM1V1 ruleset and verify exact binary-verified 4xM Ruleset 10-stage + 4s/8m/3-ban/DSR config!
 		BFG_CHECK(BrawlOnlineCore::RoomSetRuleset("4XM1V1"));
 		{
 			const auto rs = BrawlOnlineCore::GetRoomSnapshot();
@@ -1430,6 +1431,61 @@ namespace
 		BFG_CHECK(!snap.slots[2].occupied && snap.slots[2].name.empty());
 		BFG_CHECK(!snap.slots[3].occupied && snap.slots[3].name.empty());
 
+		// Private Room IPC mid-load activation + pre-staged mod-separated ruleset JSON:
+		// 1) Verify mod-separated <onlineDir>/rulesets/4xm/*.json vs smash4/*.json isolation.
+		fs::create_directories(tmpDir / "rulesets" / "4xm", ec);
+		fs::create_directories(tmpDir / "rulesets" / "smash4", ec);
+		{
+			std::ofstream f(tmpDir / "rulesets" / "4xm" / "xm_local.json", std::ios::out | std::ios::binary | std::ios::trunc);
+			f << R"({"code":"XMLOCAL","name":"4xM Local Draft","game":"4xm","rules":{"stocks":4,"timeMinutes":8,"handicap":true,"handicapMaxPercent":90},"stages":{"starters":[1,19,22,30,29],"counterpicks":[3,41,10,21,54],"omegaStages":[3,41,10],"bans":3,"dsr":true}})";
+		}
+		{
+			std::ofstream f(tmpDir / "rulesets" / "smash4" / "van_local.json", std::ios::out | std::ios::binary | std::ios::trunc);
+			f << R"({"code":"VANLOCAL","name":"Vanilla Local Draft","game":"smash4","rules":{"stocks":2,"timeMinutes":6},"stages":{"starters":[1,2,20,29,30],"counterpicks":[39,48],"bans":1,"dsr":true}})";
+		}
+		// Under Vanilla manifest, VANLOCAL loads and XMLOCAL is isolated out!
+		BrawlOnlineCore::RoomRequestRulesetList();
+		{
+			const auto vanList = BrawlOnlineCore::RoomGetRulesetList();
+			BFG_CHECK(std::any_of(vanList.begin(), vanList.end(), [](const auto& r) { return r.code == "VANLOCAL"; }));
+			BFG_CHECK(std::none_of(vanList.begin(), vanList.end(), [](const auto& r) { return r.code == "XMLOCAL"; }));
+		}
+		// Switch to 4xM manifest -> XMLOCAL loads and VANLOCAL is isolated out!
+		ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::plugins::mod_ruleset_v304::kCanonical4xm182Manifests[0]);
+		BrawlOnlineCore::RoomRequestRulesetList();
+		{
+			const auto xmList = BrawlOnlineCore::RoomGetRulesetList();
+			BFG_CHECK(std::any_of(xmList.begin(), xmList.end(), [](const auto& r) { return r.code == "XMLOCAL"; }));
+			BFG_CHECK(std::none_of(xmList.begin(), xmList.end(), [](const auto& r) { return r.code == "VANLOCAL"; }));
+		}
+
+		// 2) join-room.json create private room with inline BrawlOnline-style nested ruleset while mid-load!
+		ForGloryOnline::CoreBackend::SetCurrentSceneName("MeleeLocalSequenceScene");
+		{
+			std::ofstream j(tmpDir / "join-room.json", std::ios::out | std::ios::binary | std::ios::trunc);
+			j << R"({"id":"midload-priv-1","kind":"create","code":"PRVK44","public":false,"maxPlayers":4,"teams":false,"ruleset":"PRVXM","rulesetData":{"code":"PRVXM","name":"4xM Ruleset Private","game":"4xm","match":{"bestOf":5},"rules":{"stocks":4,"timeMinutes":8,"teamAttack":true,"pause":"normal","handicap":true,"handicapMaxPercent":90},"stages":{"choice":"stage-strike","starters":[1,19,22,30,29],"counterpicks":[3,41,10,21,54],"omegaStages":[3,41,10],"strikes":[1,2,1],"bans":3,"dsr":true}}})";
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(160));
+		BrawlOnlineCore::GameAliveBeat();
+		{
+			const auto rsPriv = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(rsPriv.inRoom && !rsPriv.isPublic && rsPriv.visibility == BrawlOnlineCore::RoomVisibility::Private);
+			BFG_CHECK(rsPriv.launcherCreateSeq >= 1u);
+			BFG_CHECK(rsPriv.ruleset.code == "PRVXM" && rsPriv.ruleset.bestOf == 5u);
+			BFG_CHECK(rsPriv.rules.stocks == 4u && rsPriv.rules.timeMinutes == 8u && rsPriv.rules.pauseNormal);
+			BFG_CHECK(rsPriv.ruleset.bans == 3u && rsPriv.ruleset.dsr);
+			BFG_CHECK((rsPriv.ruleset.starters == std::vector<uint16_t>{ 1u, 19u, 22u, 30u, 29u }));
+			BFG_CHECK((rsPriv.ruleset.counterpicks == std::vector<uint16_t>{ 3u, 41u, 10u, 21u, 54u }));
+		}
+		// Unchanged GameAliveBeat calls must NOT rewrite game-status.json synchronously every 250ms!
+		const auto statusPath = tmpDir / "game-status.json";
+		BFG_CHECK(fs::is_regular_file(statusPath, ec));
+		const auto tWrite1 = fs::last_write_time(statusPath, ec);
+		std::this_thread::sleep_for(std::chrono::milliseconds(300));
+		BrawlOnlineCore::GameAliveBeat();
+		const auto tWrite2 = fs::last_write_time(statusPath, ec);
+		BFG_CHECK(tWrite2 == tWrite1);
+
 		BrawlOnlineCore::Shutdown();
 		ForGloryOnline::CoreBackend::SetActive(false);
 		wiiunet::udp::close_sock(mockMm);
@@ -1459,9 +1515,9 @@ int main()
 		std::printf("[6/7] TestStubbedRoomTransportAnd2v2Doubles...\n");
 		std::fflush(stdout);
 		TestStubbedRoomTransportAnd2v2Doubles();
-		std::printf("[7/7] TestHostRoomSlotSyncAnd4xmNovARuleset...\n");
+		std::printf("[7/7] TestHostRoomSlotSyncAnd4xmRuleset...\n");
 		std::fflush(stdout);
-		TestHostRoomSlotSyncAnd4xmNovARuleset();
+		TestHostRoomSlotSyncAnd4xmRuleset();
 		std::printf("CemuBellaForGloryIntegrationTest: ALL 7 SUITES PASSED\n");
 		return 0;
 	}

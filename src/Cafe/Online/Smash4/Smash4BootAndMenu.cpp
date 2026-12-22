@@ -120,24 +120,53 @@ namespace Smash4Online::Detail
 			return false;
 		uint32_t mgr = 0;
 		std::string curScene;
+		bool onCssLive = false;
+		uint32_t cssF = 0u;
 		{
 			std::lock_guard lk(g_mtx);
 			mgr = g_sceneMgrThis;
 			curScene = g_currentScene;
+			onCssLive = g_onCssLive;
+			cssF = g_cssUpdateFrame;
 		}
 		// Let MenuButtonSequenceScene::update handle MenuButtonSequenceScene -> CSS natively (zero orange banner!).
 		if (peekVa == kVaMeleeLocalSeqSceneName && curScene == "MenuButtonSequenceScene" &&
 		    g_hasMenuBtnSeqUpdate && g_hasMenuSeqTransition)
 			return false;
 
+		// Never replace CSS re-entrantly while MeleeLocalSequenceScene / CharacterSelectNormalScene is mid-loading!
+		if (curScene == "MeleeLocalSequenceScene" ||
+		    (curScene == "CharacterSelectNormalScene" && onCssLive && cssF < 25u))
+			return false;
+
 		const uint32_t nextSceneVa = g_pendingReplaceSceneNameVa.exchange(0u, std::memory_order_acq_rel);
 		if (nextSceneVa == 0)
 			return false;
 
+		// Clear live CSS widget handles before scene teardown so no hook touches dangling Lumen pointers.
+		g_btn08Widget.store(0u, std::memory_order_release);
+		{
+			std::lock_guard lk(g_mtx);
+			g_cssSceneThis = 0u;
+			g_btn08LastRepurposedWidget = 0u;
+			g_btn08LastRepurposedLine2.clear();
+			g_panelNothingCtrWidgets.fill(0u);
+			g_panelNothingCtrCount = 0u;
+			g_panelWinWidgets.fill(0u);
+			g_panelWinCount = 0u;
+			g_panelLastWins.fill(0xFFFFu);
+			g_panelNametagObj.fill(0u);
+			g_panelLumenDoc = 0u;
+			g_cssLastPanelOccMask = 0xFFu;
+			g_cssLastPanelHidePromptMask = 0xFFu;
+			g_cssLastPanelWinVisMask = 0xFFu;
+			g_cssLast1v1HideP2 = -1;
+		}
+
 		const uint32_t sceneReqVa = VaSceneReqScratch();
 		const bool acc = sceneReqVa != 0u && memory_isAddressRangeAccessible(sceneReqVa, 72);
-		cemuLog_log(LogType::Force, "[Smash4OnlineUI] SceneReplace: mgr=0x{:08x} hasSetName={} acc={} nextSceneVa=0x{:08x}",
-			mgr, g_hasSceneReqSetName ? 1 : 0, acc ? 1 : 0, nextSceneVa);
+		cemuLog_log(LogType::Force, "[Smash4OnlineUI] SceneReplace: mgr=0x{:08x} curScene='{}' hasSetName={} acc={} nextSceneVa=0x{:08x}",
+			mgr, curScene, g_hasSceneReqSetName ? 1 : 0, acc ? 1 : 0, nextSceneVa);
 		if (mgr >= 0x01000000u && g_hasSceneReqSetName && acc)
 		{
 			uint8_t* reqPtr = memory_getPointerFromVirtualOffset(sceneReqVa);
@@ -146,7 +175,7 @@ namespace Smash4Online::Detail
 			const uint32_t savedR4 = ctx.gpr[4];
 			PoyoBridge::CallGuest(ctx, kVaSceneRequestSetName, sceneReqVa, nextSceneVa);
 			PoyoBridge::CallGuest(ctx, kVaSceneManagerReplaceScene, mgr, sceneReqVa);
-			if (g_hasMenuTearDown)
+			if (g_hasMenuTearDown && curScene == "MenuButtonSequenceScene")
 				PoyoBridge::CallGuest(ctx, kVaMenuTearDown);
 			ctx.gpr[3] = savedR3;
 			ctx.gpr[4] = savedR4;

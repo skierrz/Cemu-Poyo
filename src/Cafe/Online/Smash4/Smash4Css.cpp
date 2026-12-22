@@ -737,12 +737,19 @@ namespace Smash4Online::Detail
 		g_btn08Widget.store(0u, std::memory_order_release);
 		{
 			std::lock_guard lk(g_mtx);
+			g_cssBuiltForRoom = inRoom;
+			g_btn08LastRepurposedWidget = 0u;
+			g_btn08LastRepurposedLine2.clear();
 			g_panelNothingCtrWidgets.fill(0u);
 			g_panelNothingCtrCount = 0u;
 			g_panelWinWidgets.fill(0u);
 			g_panelWinCount = 0u;
 			g_panelLastWins.fill(0xFFFFu);
 			g_panelNametagObj.fill(0u);
+			g_cssLastPanelOccMask = 0xFFu;
+			g_cssLastPanelHidePromptMask = 0xFFu;
+			g_cssLastPanelWinVisMask = 0xFFu;
+			g_cssLast1v1HideP2 = -1;
 		}
 
 		ApplyOnlineCssRulesAndAutoJoin(true);
@@ -1478,6 +1485,7 @@ namespace Smash4Online::Detail
 		const uint32_t cssThis = ctx.gpr[3];
 		bool isOnlineCss = false;
 		bool inRoom = false;
+		bool builtForRoom = false;
 		bool firstFrame = false;
 		bool lockedNow = false;
 		uint32_t cssF = 0;
@@ -1486,6 +1494,7 @@ namespace Smash4Online::Detail
 			g_cssSceneThis = cssThis;
 			isOnlineCss = g_onlineCssSession;
 			inRoom = g_inRoomSessionMode;
+			builtForRoom = g_cssBuiltForRoom;
 			lockedNow = g_onlineCssLock || g_roomLocalReady;
 			if (isOnlineCss)
 			{
@@ -1498,7 +1507,9 @@ namespace Smash4Online::Detail
 				}
 			}
 		}
-		if (!isOnlineCss || g_inOnlineStageStrike.load(std::memory_order_acquire))
+		if (!isOnlineCss || g_inOnlineStageStrike.load(std::memory_order_acquire) ||
+		    g_pendingReplaceSceneNameVa.load(std::memory_order_acquire) != 0u ||
+		    inRoom != builtForRoom)
 			return PoyoBridge::GuestHookAction::RunOriginal;
 
 		if (firstFrame)
@@ -2076,57 +2087,96 @@ namespace Smash4Online::Detail
 				}
 			}
 
-			// Native Lumen polish on Room CSS: hide btn_08 wrench, hide prompt icons on CLOSED/SIT OUT/WATCHING/remote,
-			// force occupied/SIT OUT/WATCHING nameplates visible, and update native per-panel win counters!
+			// Native Lumen polish on Room CSS (strictly change-driven after initial settle frames to avoid 60 Hz PPC stalls!)
 			if (cssF >= 20u && g_hasLumenMcSetVisible)
 			{
 				std::array<uint32_t, 4> nothingWidgets{};
 				std::array<uint32_t, 4> winWidgets{};
 				std::array<uint16_t, 4> lastWins{};
+				uint8_t prevOccMask = 0xFFu;
+				uint8_t prevHideMask = 0xFFu;
+				uint8_t prevWinMask = 0xFFu;
 				{
 					std::lock_guard lk(g_mtx);
 					nothingWidgets = g_panelNothingCtrWidgets;
 					winWidgets = g_panelWinWidgets;
 					lastWins = g_panelLastWins;
+					prevOccMask = g_cssLastPanelOccMask;
+					prevHideMask = g_cssLastPanelHidePromptMask;
+					prevWinMask = g_cssLastPanelWinVisMask;
 				}
-				const uint32_t sr3 = ctx.gpr[3], sr4 = ctx.gpr[4], sr5 = ctx.gpr[5], sr6 = ctx.gpr[6];
-
+				const bool settlePass = (cssF == 20u || cssF == 45u || mockVer != lastMockVer);
+				uint8_t curOccMask = 0u;
+				uint8_t curHideMask = 0u;
+				uint8_t curWinMask = 0u;
+				bool anyWinChanged = false;
 				for (int slotIdx = 0; slotIdx < 4; ++slotIdx)
 				{
 					const bool occ = (slotIdx < static_cast<int>(room.slots.size()) && room.slots[slotIdx].occupied);
-					if (panelObjs[slotIdx] >= 0x10000000u && memory_isAddressRangeAccessible(panelObjs[slotIdx] + 0x34u, 8u))
-						PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, panelObjs[slotIdx] + 0x34u, occ ? 1u : 0u);
-					if (nothingWidgets[slotIdx] >= 0x10000000u && ShouldHidePanelPrompt(slotIdx, true))
-						HidePanelNothingCtrNative(ctx, nothingWidgets[slotIdx]);
-					if (winWidgets[slotIdx] >= 0x10000000u && memory_isAddressRangeAccessible(winWidgets[slotIdx] + 0x24u, 8u))
+					if (occ) curOccMask |= static_cast<uint8_t>(1u << slotIdx);
+					if (ShouldHidePanelPrompt(slotIdx, true)) curHideMask |= static_cast<uint8_t>(1u << slotIdx);
+					const uint16_t wins = (occ ? room.slots[slotIdx].wins : 0u);
+					if (wins > 0u) curWinMask |= static_cast<uint8_t>(1u << slotIdx);
+					if (wins != lastWins[slotIdx]) anyWinChanged = true;
+				}
+
+				if (settlePass || curOccMask != prevOccMask || curHideMask != prevHideMask ||
+				    curWinMask != prevWinMask || anyWinChanged)
+				{
+					const uint32_t sr3 = ctx.gpr[3], sr4 = ctx.gpr[4], sr5 = ctx.gpr[5], sr6 = ctx.gpr[6];
+					for (int slotIdx = 0; slotIdx < 4; ++slotIdx)
 					{
+						const uint8_t bit = static_cast<uint8_t>(1u << slotIdx);
+						const bool occ = (curOccMask & bit) != 0u;
+						const bool hidePrompt = (curHideMask & bit) != 0u;
 						const uint16_t wins = (occ ? room.slots[slotIdx].wins : 0u);
-						PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, winWidgets[slotIdx] + 0x24u, (wins > 0u) ? 1u : 0u);
-						const uint32_t winLabelVa = VaWinLabelScratch();
-						if (wins > 0u && wins != lastWins[slotIdx] &&
-						    g_hasLumenMcSetLabel && g_hasLumenMcGotoAndStop &&
-						    winLabelVa != 0u && memory_isAddressRangeAccessible(winLabelVa, 16u))
+
+						if ((settlePass || ((curOccMask ^ prevOccMask) & bit) != 0u) &&
+						    panelObjs[slotIdx] >= 0x10000000u && memory_isAddressRangeAccessible(panelObjs[slotIdx] + 0x34u, 8u))
 						{
-							const uint32_t clamped = std::clamp<uint32_t>(wins, 1u, 9u);
-							char* wdst = reinterpret_cast<char*>(memory_getPointerFromVirtualOffset(winLabelVa));
-							std::memset(wdst, 0, 16u);
-							std::snprintf(wdst, 16u, "win_%u", clamped);
-							PoyoBridge::CallGuest(ctx, kVaLumenMcSetLabel, winWidgets[slotIdx] + 0x24u, winLabelVa);
-							PoyoBridge::CallGuest(ctx, kVaLumenMcGotoAndStop, winWidgets[slotIdx] + 0x24u);
-							std::lock_guard lk(g_mtx);
-							g_panelLastWins[slotIdx] = wins;
+							PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, panelObjs[slotIdx] + 0x34u, occ ? 1u : 0u);
 						}
-						else if (wins == 0u && lastWins[slotIdx] != 0u)
+						if ((settlePass || ((curHideMask ^ prevHideMask) & bit) != 0u) &&
+						    hidePrompt && nothingWidgets[slotIdx] >= 0x10000000u)
 						{
-							std::lock_guard lk(g_mtx);
-							g_panelLastWins[slotIdx] = 0u;
+							HidePanelNothingCtrNative(ctx, nothingWidgets[slotIdx]);
+						}
+						if ((settlePass || ((curWinMask ^ prevWinMask) & bit) != 0u || wins != lastWins[slotIdx]) &&
+						    winWidgets[slotIdx] >= 0x10000000u && memory_isAddressRangeAccessible(winWidgets[slotIdx] + 0x24u, 8u))
+						{
+							PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, winWidgets[slotIdx] + 0x24u, (wins > 0u) ? 1u : 0u);
+							const uint32_t winLabelVa = VaWinLabelScratch();
+							if (wins > 0u && wins != lastWins[slotIdx] &&
+							    g_hasLumenMcSetLabel && g_hasLumenMcGotoAndStop &&
+							    winLabelVa != 0u && memory_isAddressRangeAccessible(winLabelVa, 16u))
+							{
+								const uint32_t clamped = std::clamp<uint32_t>(wins, 1u, 9u);
+								char* wdst = reinterpret_cast<char*>(memory_getPointerFromVirtualOffset(winLabelVa));
+								std::memset(wdst, 0, 16u);
+								std::snprintf(wdst, 16u, "win_%u", clamped);
+								PoyoBridge::CallGuest(ctx, kVaLumenMcSetLabel, winWidgets[slotIdx] + 0x24u, winLabelVa);
+								PoyoBridge::CallGuest(ctx, kVaLumenMcGotoAndStop, winWidgets[slotIdx] + 0x24u);
+								std::lock_guard lk(g_mtx);
+								g_panelLastWins[slotIdx] = wins;
+							}
+							else if (wins == 0u && lastWins[slotIdx] != 0u)
+							{
+								std::lock_guard lk(g_mtx);
+								g_panelLastWins[slotIdx] = 0u;
+							}
 						}
 					}
+					ctx.gpr[3] = sr3;
+					ctx.gpr[4] = sr4;
+					ctx.gpr[5] = sr5;
+					ctx.gpr[6] = sr6;
+					{
+						std::lock_guard lk(g_mtx);
+						g_cssLastPanelOccMask = curOccMask;
+						g_cssLastPanelHidePromptMask = curHideMask;
+						g_cssLastPanelWinVisMask = curWinMask;
+					}
 				}
-				ctx.gpr[3] = sr3;
-				ctx.gpr[4] = sr4;
-				ctx.gpr[5] = sr5;
-				ctx.gpr[6] = sr6;
 
 				std::string line2Copy;
 				{
@@ -2188,47 +2238,60 @@ namespace Smash4Online::Detail
 			}
 			if (cssF >= 20u && g_hasLumenMcSetVisible)
 			{
-				const uint32_t sr3 = ctx.gpr[3], sr4 = ctx.gpr[4], sr5 = ctx.gpr[5], sr6 = ctx.gpr[6];
 				const bool hideP2 = ShouldHidePanelPrompt(1, false);
-				if (hideP2)
+				const int8_t hideP2Val = hideP2 ? 1 : 0;
+				int8_t prevHideP2 = -1;
 				{
-					if (nothingWidget1 >= 0x10000000u)
-						HidePanelNothingCtrNative(ctx, nothingWidget1);
-					if (panelObj1 >= 0x10000000u)
+					std::lock_guard lk(g_mtx);
+					prevHideP2 = g_cssLast1v1HideP2;
+				}
+				if (cssF == 20u || cssF == 45u || hideP2Val != prevHideP2)
+				{
+					const uint32_t sr3 = ctx.gpr[3], sr4 = ctx.gpr[4], sr5 = ctx.gpr[5], sr6 = ctx.gpr[6];
+					if (hideP2)
 					{
-						if (memory_isAddressRangeAccessible(panelObj1 + 0x34u, 8u))
-							PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, panelObj1 + 0x34u, 0u);
+						if (nothingWidget1 >= 0x10000000u)
+							HidePanelNothingCtrNative(ctx, nothingWidget1);
+						if (panelObj1 >= 0x10000000u)
+						{
+							if (memory_isAddressRangeAccessible(panelObj1 + 0x34u, 8u))
+								PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, panelObj1 + 0x34u, 0u);
+							const uint32_t vaNothingTmp = VaNothingTmpScratch();
+							if (g_hasLumenMcCopyHandle && g_hasLumenMcReleaseHandle &&
+							    memory_isAddressRangeAccessible(panelObj1 + 0x24u, 8u) &&
+							    vaNothingTmp != 0u && memory_isAddressRangeAccessible(vaNothingTmp, 8u))
+							{
+								std::memset(memory_getPointerFromVirtualOffset(vaNothingTmp), 0, 8u);
+								PoyoBridge::CallGuest(ctx, kVaLumenMcCopyHandle, vaNothingTmp, panelObj1 + 0x24u);
+								if (ReadBE32(vaNothingTmp) != 0u)
+									PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, vaNothingTmp, 0u);
+								PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, vaNothingTmp, 2u);
+							}
+						}
+					}
+					else
+					{
 						const uint32_t vaNothingTmp = VaNothingTmpScratch();
-						if (g_hasLumenMcCopyHandle && g_hasLumenMcReleaseHandle &&
+						if (panelObj1 >= 0x10000000u && g_hasLumenMcCopyHandle && g_hasLumenMcReleaseHandle &&
 						    memory_isAddressRangeAccessible(panelObj1 + 0x24u, 8u) &&
 						    vaNothingTmp != 0u && memory_isAddressRangeAccessible(vaNothingTmp, 8u))
 						{
 							std::memset(memory_getPointerFromVirtualOffset(vaNothingTmp), 0, 8u);
 							PoyoBridge::CallGuest(ctx, kVaLumenMcCopyHandle, vaNothingTmp, panelObj1 + 0x24u);
 							if (ReadBE32(vaNothingTmp) != 0u)
-								PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, vaNothingTmp, 0u);
+								PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, vaNothingTmp, 1u);
 							PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, vaNothingTmp, 2u);
 						}
 					}
-				}
-				else
-				{
-					const uint32_t vaNothingTmp = VaNothingTmpScratch();
-					if (panelObj1 >= 0x10000000u && g_hasLumenMcCopyHandle && g_hasLumenMcReleaseHandle &&
-					    memory_isAddressRangeAccessible(panelObj1 + 0x24u, 8u) &&
-					    vaNothingTmp != 0u && memory_isAddressRangeAccessible(vaNothingTmp, 8u))
+					ctx.gpr[3] = sr3;
+					ctx.gpr[4] = sr4;
+					ctx.gpr[5] = sr5;
+					ctx.gpr[6] = sr6;
 					{
-						std::memset(memory_getPointerFromVirtualOffset(vaNothingTmp), 0, 8u);
-						PoyoBridge::CallGuest(ctx, kVaLumenMcCopyHandle, vaNothingTmp, panelObj1 + 0x24u);
-						if (ReadBE32(vaNothingTmp) != 0u)
-							PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, vaNothingTmp, 1u);
-						PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, vaNothingTmp, 2u);
+						std::lock_guard lk(g_mtx);
+						g_cssLast1v1HideP2 = hideP2Val;
 					}
 				}
-				ctx.gpr[3] = sr3;
-				ctx.gpr[4] = sr4;
-				ctx.gpr[5] = sr5;
-				ctx.gpr[6] = sr6;
 
 				std::string line2Copy;
 				{

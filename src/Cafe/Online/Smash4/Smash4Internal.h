@@ -454,6 +454,12 @@ namespace Smash4Online::Detail
 	extern uint8_t g_localLiveCostumeId;
 	extern uint32_t g_cssSceneThis;
 	extern uint32_t g_cssUpdateFrame;
+	extern bool g_cssBuiltForRoom;
+	extern uint8_t g_cssLastPanelOccMask;
+	extern uint8_t g_cssLastPanelHidePromptMask;
+	extern uint8_t g_cssLastPanelWinVisMask;
+	extern int8_t g_cssLast1v1HideP2;
+	extern uint32_t g_cssLastRoomLockSig;
 	extern bool g_cssReadyBannerShown;
 	extern bool g_cssLumenTextDirty;
 	extern bool g_cssMsbtRefreshPending;

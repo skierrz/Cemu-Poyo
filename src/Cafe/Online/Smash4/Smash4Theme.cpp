@@ -659,10 +659,12 @@ namespace
 
 	// ---- Module state ----
 	std::mutex g_mtx;
+	std::mutex g_probeMtx;
 	Palette g_palette{};
 	Smash4Online::CssHeaderLayoutMetrics g_cssHeaderMetrics{};
 	Smash4Online::CssChromePlan g_cssChromePlan{};
 	std::atomic<bool> g_cssMetricsProbed{ false };
+	std::atomic<bool> g_cssMetricsFromPatch{ false };
 	ExtractedBitmapFont g_folkDisplay;
 	ExtractedBitmapFont g_gothicBody;
 	ExtractedBitmapFont g_gothicSmall;
@@ -675,8 +677,13 @@ namespace
 	void ProbeCharaLmHeaderMetrics(const std::unordered_map<std::string, ResEntry>* resMap,
 	                               const std::unordered_map<uint32_t, LsEntry>* lsMap)
 	{
+		std::lock_guard probeLk(g_probeMtx);
+		if (g_cssMetricsProbed.load(std::memory_order_acquire) &&
+		    (resMap == nullptr || g_cssMetricsFromPatch.load(std::memory_order_acquire)))
+			return;
 		Smash4Online::CssHeaderLayoutMetrics metrics{};
 		bool parsed = false;
+		bool fromPatch = false;
 		const char* sourceTag = "fallback-vanilla";
 
 		// Priority 1: Active mod/patch overrides in FSC (loose .lm or packed patch archive).
@@ -694,6 +701,7 @@ namespace
 			if (blob && !blob->empty() && ParseCharaLmFromRawOrPacked(*blob, metrics))
 			{
 				parsed = true;
+				fromPatch = true;
 				sourceTag = path;
 				break;
 			}
@@ -721,6 +729,7 @@ namespace
 			g_cssHeaderMetrics = metrics;
 			g_cssChromePlan = plan;
 		}
+		g_cssMetricsFromPatch.store(fromPatch, std::memory_order_release);
 		g_cssMetricsProbed.store(true, std::memory_order_release);
 
 		cemuLog_log(LogType::Force,
@@ -798,6 +807,9 @@ namespace
 			g_loadState.store(0, std::memory_order_release);
 			return;
 		}
+		// Probe active patch/mod chara.lm immediately on background thread so CSS never stalls on VFS/zlib.
+		ProbeCharaLmHeaderMetrics(nullptr, nullptr);
+
 		auto lsOpt = fsc_extractFile("/vol/content/ls");
 		if (!lsOpt || lsOpt->size() < 8)
 		{

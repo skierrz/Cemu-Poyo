@@ -1867,12 +1867,19 @@ namespace Smash4Online
 #endif
 			}
 
-			// Wait until MenuButtonSequenceScene (or CSS) is live before triggering launcher hand-off
-			// so HookMenuBtnSeqUpdate runs the clean native exit -> mode=35 -> CharacterSelectNormalScene path!
-			const bool fgReadyForLauncherTransition = !IsForGloryMode() || onCss ||
-				(g_sceneMgrThis >= 0x01000000u &&
-				 (curScene == "MenuButtonSequenceScene" ||
-				  curScene == "CharacterSelectNormalScene" || curScene == "MeleeLocalSequenceScene"));
+			// Wait until MenuButtonSequenceScene or a settled CSS (cssUpdateFrame >= 25) is live before triggering
+			// launcher room/queue hand-off so we NEVER replace MeleeLocalSequenceScene / CharacterSelectNormalScene mid-load!
+			uint32_t liveCssFrames = 0u;
+			{
+				std::lock_guard lk(g_mtx);
+				liveCssFrames = g_cssUpdateFrame;
+			}
+			const bool cssSettled = (curScene == "CharacterSelectNormalScene" && onCss && liveCssFrames >= 25u);
+			const bool menuSettled = (g_sceneMgrThis >= 0x01000000u && curScene == "MenuButtonSequenceScene");
+			const bool fgReadyForLauncherTransition =
+				(g_pendingReplaceSceneNameVa.load(std::memory_order_acquire) == 0u) &&
+				(curScene != "MeleeLocalSequenceScene") &&
+				(menuSettled || cssSettled || (!IsForGloryMode() && onCss && liveCssFrames >= 25u));
 			if (!g_launcherSeqInitialized)
 			{
 				g_launcherSeqInitialized = true;
@@ -1897,6 +1904,7 @@ namespace Smash4Online
 				{
 					g_lastLauncherJoinSeq = room.launcherJoinSeq;
 					g_lastLauncherCreateSeq = room.launcherCreateSeq;
+					g_btn08Widget.store(0u, std::memory_order_release);
 					{
 						std::lock_guard lk(g_mtx);
 						g_activeSearchMode = BrawlOnlineCore::SearchMode::Teams;
@@ -1904,6 +1912,21 @@ namespace Smash4Online
 						g_onCssLive = false;
 						g_cssAutoJoinedThisEntry = false;
 						g_cssUpdateFrame = 0;
+						g_cssSceneThis = 0u;
+						g_btn08LastRepurposedWidget = 0u;
+						g_btn08LastRepurposedLine2.clear();
+						g_panelNothingCtrWidgets.fill(0u);
+						g_panelNothingCtrCount = 0u;
+						g_panelWinWidgets.fill(0u);
+						g_panelWinCount = 0u;
+						g_panelLastWins.fill(0xFFFFu);
+						g_panelNametagObj.fill(0u);
+						g_panelLumenDoc = 0u;
+						g_cssLastPanelOccMask = 0xFFu;
+						g_cssLastPanelHidePromptMask = 0xFFu;
+						g_cssLastPanelWinVisMask = 0xFFu;
+						g_cssLast1v1HideP2 = -1;
+						g_cssLastRoomLockSig = 0u;
 						g_lastRoomLocalSlot = -1;
 						g_roomSlotTransitionFrame = 0;
 						g_panelP1McForced = false;
@@ -1982,12 +2005,23 @@ namespace Smash4Online
 				}
 				if (room.inRoom && !g_mockRoomActive)
 				{
-					// Report both placed coin (ready=false -> "Choosing...") and locked-in ready (ready=true -> "Ready").
+					// Report both placed coin (ready=false -> "Choosing...") and locked-in ready (ready=true -> "Ready"),
+					// strictly change-driven to avoid 60 Hz mutex/lock spam on Room CSS.
 					uint8_t coinFid = 0xFF, coinCid = 0;
 					const bool hasCoin = ReadLocalCssPick(coinFid, coinCid);
 					const uint8_t reportFid = hasCoin ? coinFid : g_rememberedFighterId;
 					const uint8_t reportCid = hasCoin ? coinCid : g_rememberedCostumeId;
-					BrawlOnlineCore::RoomSetLocalLock(g_roomLocalReady, room.gameNumber, reportFid, reportCid, g_roomRules.stocks);
+					const uint32_t lockSig =
+						(g_roomLocalReady ? 0x80000000u : 0u) ^
+						((room.gameNumber & 0xFFu) << 20) ^
+						(static_cast<uint32_t>(reportFid) << 12) ^
+						(static_cast<uint32_t>(reportCid) << 4) ^
+						static_cast<uint32_t>(g_roomRules.stocks & 0x0Fu);
+					if (lockSig != g_cssLastRoomLockSig)
+					{
+						g_cssLastRoomLockSig = lockSig;
+						BrawlOnlineCore::RoomSetLocalLock(g_roomLocalReady, room.gameNumber, reportFid, reportCid, g_roomRules.stocks);
+					}
 				}
 			}
 

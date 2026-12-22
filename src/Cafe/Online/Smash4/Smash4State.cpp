@@ -240,6 +240,12 @@ namespace Smash4Online::Detail
 	uint8_t g_localLiveCostumeId = 0;
 	uint32_t g_cssSceneThis = 0;
 	uint32_t g_cssUpdateFrame = 0;
+	bool g_cssBuiltForRoom = false;
+	uint8_t g_cssLastPanelOccMask = 0xFFu;
+	uint8_t g_cssLastPanelHidePromptMask = 0xFFu;
+	uint8_t g_cssLastPanelWinVisMask = 0xFFu;
+	int8_t g_cssLast1v1HideP2 = -1;
+	uint32_t g_cssLastRoomLockSig = 0u;
 	bool g_cssReadyBannerShown = false;
 	bool g_cssLumenTextDirty = false;
 	bool g_cssMsbtRefreshPending = false;

@@ -392,6 +392,7 @@ namespace Smash4Online
 		else if (optionIndex == 1)
 		{
 			// Create Room -> open 4-Panel Room CSS immediately & post ROOM_CREATE (public, slots 1-2 open, 3-4 closed)
+			g_btn08Widget.store(0u, std::memory_order_release);
 			{
 				std::lock_guard lk(g_mtx);
 				g_codePrompt = CodePromptKind::None;
@@ -400,6 +401,21 @@ namespace Smash4Online
 				g_onCssLive = false;
 				g_cssAutoJoinedThisEntry = false;
 				g_cssUpdateFrame = 0;
+				g_cssSceneThis = 0u;
+				g_btn08LastRepurposedWidget = 0u;
+				g_btn08LastRepurposedLine2.clear();
+				g_panelNothingCtrWidgets.fill(0u);
+				g_panelNothingCtrCount = 0u;
+				g_panelWinWidgets.fill(0u);
+				g_panelWinCount = 0u;
+				g_panelLastWins.fill(0xFFFFu);
+				g_panelNametagObj.fill(0u);
+				g_panelLumenDoc = 0u;
+				g_cssLastPanelOccMask = 0xFFu;
+				g_cssLastPanelHidePromptMask = 0xFFu;
+				g_cssLastPanelWinVisMask = 0xFFu;
+				g_cssLast1v1HideP2 = -1;
+				g_cssLastRoomLockSig = 0u;
 				g_onlineCssLock = false;
 				g_roomBarFocused = false;
 				g_inRoomSessionMode = true;
@@ -519,7 +535,23 @@ namespace Smash4Online
 				g_lastSyncedRulesSig.clear();
 				if (needRebuild)
 				{
+					g_btn08Widget.store(0u, std::memory_order_release);
 					g_onCssLive = false;
+					g_cssSceneThis = 0u;
+					g_btn08LastRepurposedWidget = 0u;
+					g_btn08LastRepurposedLine2.clear();
+					g_panelNothingCtrWidgets.fill(0u);
+					g_panelNothingCtrCount = 0u;
+					g_panelWinWidgets.fill(0u);
+					g_panelWinCount = 0u;
+					g_panelLastWins.fill(0xFFFFu);
+					g_panelNametagObj.fill(0u);
+					g_panelLumenDoc = 0u;
+					g_cssLastPanelOccMask = 0xFFu;
+					g_cssLastPanelHidePromptMask = 0xFFu;
+					g_cssLastPanelWinVisMask = 0xFFu;
+					g_cssLast1v1HideP2 = -1;
+					g_cssLastRoomLockSig = 0u;
 					g_cssAutoJoinedThisEntry = false;
 					g_cssUpdateFrame = 0;
 					g_lastRoomLocalSlot = -1;

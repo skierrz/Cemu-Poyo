@@ -202,10 +202,6 @@ bool VulkanRenderer::IsAsyncPipelineAllowed(uint32 numIndices)
 	// frame debuggers dont handle async well (as of 2020)
 	if (IsTracingToolEnabled())
 		return false;
-	// Active online plugin scenes performing one-shot persistent UI/atlas bakes (e.g. Smash 4 CSS)
-	// force synchronous compilation so cold caches never drop fighter portrait tiles.
-	if (OnlinePlugin::ShouldForceSyncPipelineCompile())
-		return false;
 	CachedFBOVk* currentFBO = m_state.activeFBO;
 
 	if (CafeSystem::GetForegroundTitleCompatibility() == CafeSystem::TitleCompatibility::TekkenTagTournament2)
@@ -228,13 +224,15 @@ bool VulkanRenderer::IsAsyncPipelineAllowed(uint32 numIndices)
 		// persistent offscreen textures even when a depth attachment remains bound.
 		if (numIndices <= 6 && !LatteGPUState.contextNew.DB_DEPTH_CONTROL.get_Z_ENABLE())
 			return false;
-		return true; // aggressive filter but seems to work well so far
+		return true; // keep depth-tested 3D/UI passes async to prevent CSS hover stalls on cold caches
 	}
 
 	// Color-only FBOs without a depth attachment are used for persistent 2D/atlas RTT bakes
 	// (including batched multi-quad UI tile bakes such as Smash 4's CSS fighter portrait atlas)
 	// and lightweight post-process passes; compile synchronously so cold caches never leave
 	// permanently blank or corrupted tiles.
+	if (OnlinePlugin::ShouldForceSyncPipelineCompile() || numIndices <= 6)
+		return false;
 	return false;
 }
 

@@ -123,29 +123,52 @@ namespace ForGloryOnline::CoreBackend
 				return def;
 			}
 
-			void ParseCustomRulesetEntry(const picojson::object& obj, std::vector<RoomRulesetDefinition>& catalog)
+			bool ParseCustomRulesetEntry(const picojson::object& obj, std::vector<RoomRulesetDefinition>& catalog,
+			                             const std::string& activeModKey, RoomRulesetDefinition* outParsed = nullptr)
 			{
-				auto getStr = [&](const char* k) -> std::string {
-					auto it = obj.find(k);
-					return (it != obj.end() && it->second.is<std::string>()) ? TrimAscii(it->second.get<std::string>()) : std::string{};
+				const picojson::object* rulesObj = nullptr;
+				if (auto it = obj.find("rules"); it != obj.end() && it->second.is<picojson::object>())
+					rulesObj = &it->second.get<picojson::object>();
+				const picojson::object* stagesObj = nullptr;
+				if (auto it = obj.find("stages"); it != obj.end() && it->second.is<picojson::object>())
+					stagesObj = &it->second.get<picojson::object>();
+				const picojson::object* matchObj = nullptr;
+				if (auto it = obj.find("match"); it != obj.end() && it->second.is<picojson::object>())
+					matchObj = &it->second.get<picojson::object>();
+
+				auto getStrFrom = [](const picojson::object* src, const char* k) -> std::string {
+					if (!src) return {};
+					auto it = src->find(k);
+					return (it != src->end() && it->second.is<std::string>()) ? TrimAscii(it->second.get<std::string>()) : std::string{};
 				};
-				auto getU32 = [&](const char* k, uint32_t def) -> uint32_t {
-					auto it = obj.find(k);
-					if (it != obj.end() && it->second.is<double>())
+				auto getU32From = [](const picojson::object* src, const char* k, uint32_t def, bool* found = nullptr) -> uint32_t {
+					if (!src) return def;
+					auto it = src->find(k);
+					if (it != src->end() && it->second.is<double>())
 					{
 						const double v = it->second.get<double>();
 						if (v >= 0.0 && v <= 4294967295.0)
+						{
+							if (found) *found = true;
 							return static_cast<uint32_t>(v);
+						}
 					}
 					return def;
 				};
-				auto getBool = [&](const char* k, bool def) -> bool {
-					auto it = obj.find(k);
-					return (it != obj.end() && it->second.is<bool>()) ? it->second.get<bool>() : def;
+				auto getBoolFrom = [](const picojson::object* src, const char* k, bool def, bool* found = nullptr) -> bool {
+					if (!src) return def;
+					auto it = src->find(k);
+					if (it != src->end() && it->second.is<bool>())
+					{
+						if (found) *found = true;
+						return it->second.get<bool>();
+					}
+					return def;
 				};
-				auto getU16Vec = [&](const char* k, std::vector<uint16_t> def) -> std::vector<uint16_t> {
-					auto it = obj.find(k);
-					if (it == obj.end() || !it->second.is<picojson::array>())
+				auto getU16VecFrom = [](const picojson::object* src, const char* k, std::vector<uint16_t> def, bool* found = nullptr) -> std::vector<uint16_t> {
+					if (!src) return def;
+					auto it = src->find(k);
+					if (it == src->end() || !it->second.is<picojson::array>())
 						return def;
 					std::vector<uint16_t> out;
 					for (const auto& elem : it->second.get<picojson::array>())
@@ -157,11 +180,17 @@ namespace ForGloryOnline::CoreBackend
 								out.push_back(static_cast<uint16_t>(v));
 						}
 					}
-					return out.empty() ? def : out;
+					if (!out.empty())
+					{
+						if (found) *found = true;
+						return out;
+					}
+					return def;
 				};
-				auto getU8Vec = [&](const char* k, std::vector<uint8_t> def) -> std::vector<uint8_t> {
-					auto it = obj.find(k);
-					if (it == obj.end() || !it->second.is<picojson::array>())
+				auto getU8VecFrom = [](const picojson::object* src, const char* k, std::vector<uint8_t> def, bool* found = nullptr) -> std::vector<uint8_t> {
+					if (!src) return def;
+					auto it = src->find(k);
+					if (it == src->end() || !it->second.is<picojson::array>())
 						return def;
 					std::vector<uint8_t> out;
 					for (const auto& elem : it->second.get<picojson::array>())
@@ -173,35 +202,123 @@ namespace ForGloryOnline::CoreBackend
 								out.push_back(static_cast<uint8_t>(v));
 						}
 					}
-					return out.empty() ? def : out;
+					if (!out.empty())
+					{
+						if (found) *found = true;
+						return out;
+					}
+					return def;
 				};
 
-				const std::string code = ToUpperAscii(getStr("code"));
+				std::string entryModKey = ToLowerAscii(getStrFrom(&obj, "game"));
+				if (entryModKey.empty())
+					entryModKey = ToLowerAscii(getStrFrom(&obj, "modKey"));
+				if (!activeModKey.empty() && !entryModKey.empty() && entryModKey != activeModKey)
+					return false;
+
+				std::string code = ToUpperAscii(getStrFrom(&obj, "code"));
 				if (code.empty())
-					return;
-				std::string name = getStr("name");
+					code = ToUpperAscii(getStrFrom(&obj, "id"));
+				if (code.empty())
+					return false;
+
+				std::string name = getStrFrom(&obj, "name");
 				if (name.empty())
 					name = code;
-				std::string by = getStr("by");
+				std::string by = getStrFrom(&obj, "by");
 				if (by.empty())
-					by = getStr("authorName");
+					by = getStrFrom(&obj, "authorName");
 				if (by.empty())
 					by = "Community";
 
-				const uint32_t version = std::max<uint32_t>(1u, getU32("version", 1u));
-				const uint8_t bestOf = static_cast<uint8_t>(std::min<uint32_t>(getU32("bestOf", 3u), 7u));
-				const uint8_t stocks = static_cast<uint8_t>(std::clamp<uint32_t>(getU32("stocks", 2u), 1u, 99u));
-				const uint8_t timeMinutes = static_cast<uint8_t>(std::min<uint32_t>(getU32("timeMinutes", 6u), 99u));
-				const bool teamAttack = getBool("teamAttack", true);
-				const bool pauseNormal = getBool("pauseNormal", false);
-				std::string stageChoice = getStr("stageChoice");
-				if (stageChoice.empty())
-					stageChoice = "stage-strike";
-				const auto starters = getU16Vec("starters", { 1u, 2u, 20u, 29u, 30u });
-				const auto counterpicks = getU16Vec("counterpicks", { 39u, 48u });
-				const auto strikes = getU8Vec("strikes", { 1u, 2u, 1u });
-				const uint8_t bans = static_cast<uint8_t>(std::min<uint32_t>(getU32("bans", 1u), 3u));
-				const bool dsr = getBool("dsr", true);
+				const bool is4xm = (entryModKey == "4xm" || activeModKey == "4xm");
+				const uint32_t version = std::max<uint32_t>(1u, getU32From(&obj, "version", 1u));
+				bool fBo = false;
+				uint32_t boRaw = getU32From(matchObj, "bestOf", 3u, &fBo);
+				if (!fBo) boRaw = getU32From(&obj, "bestOf", 3u, &fBo);
+				const uint8_t bestOf = static_cast<uint8_t>(std::min<uint32_t>(boRaw, 7u));
+
+				bool fStocks = false;
+				uint32_t stRaw = getU32From(rulesObj, "stocks", is4xm ? 4u : 2u, &fStocks);
+				if (!fStocks) stRaw = getU32From(&obj, "stocks", is4xm ? 4u : 2u, &fStocks);
+				const uint8_t stocks = static_cast<uint8_t>(std::clamp<uint32_t>(stRaw, 1u, 99u));
+
+				bool fMins = false;
+				uint32_t minRaw = getU32From(rulesObj, "timeMinutes", is4xm ? 8u : 6u, &fMins);
+				if (!fMins) minRaw = getU32From(&obj, "timeMinutes", is4xm ? 8u : 6u, &fMins);
+				const uint8_t timeMinutes = static_cast<uint8_t>(std::min<uint32_t>(minRaw, 99u));
+
+				bool fTa = false;
+				bool teamAttack = getBoolFrom(rulesObj, "teamAttack", true, &fTa);
+				if (!fTa) teamAttack = getBoolFrom(&obj, "teamAttack", true, &fTa);
+
+				bool fPause = false;
+				bool pauseNormal = getBoolFrom(rulesObj, "pause", false, &fPause);
+				if (!fPause)
+				{
+					const std::string pStr = ToLowerAscii(getStrFrom(rulesObj, "pause"));
+					if (!pStr.empty())
+					{
+						fPause = true;
+						pauseNormal = (pStr == "normal" || pStr == "on" || pStr == "hold" || pStr == "true");
+					}
+				}
+				if (!fPause) pauseNormal = getBoolFrom(rulesObj, "pauseNormal", false, &fPause);
+				if (!fPause) pauseNormal = getBoolFrom(&obj, "pauseNormal", false, &fPause);
+				if (!fPause) pauseNormal = getBoolFrom(&obj, "pause", false, &fPause);
+				if (!fPause)
+				{
+					const std::string pStr = ToLowerAscii(getStrFrom(&obj, "pause"));
+					if (!pStr.empty())
+						pauseNormal = (pStr == "normal" || pStr == "on" || pStr == "hold" || pStr == "true");
+				}
+
+				std::string stageChoice = getStrFrom(stagesObj, "choice");
+				if (stageChoice.empty()) stageChoice = getStrFrom(stagesObj, "stageChoice");
+				if (stageChoice.empty()) stageChoice = getStrFrom(&obj, "stageChoice");
+				if (stageChoice.empty()) stageChoice = "stage-strike";
+
+				const std::vector<uint16_t> defStarters = is4xm
+					? std::vector<uint16_t>{ 1u, 19u, 22u, 30u, 29u }
+					: std::vector<uint16_t>{ 1u, 2u, 20u, 29u, 30u };
+				const std::vector<uint16_t> defCps = is4xm
+					? std::vector<uint16_t>{ 3u, 41u, 10u, 21u, 54u }
+					: std::vector<uint16_t>{ 39u, 48u };
+
+				bool fSt = false;
+				auto starters = getU16VecFrom(stagesObj, "starters", defStarters, &fSt);
+				if (!fSt) starters = getU16VecFrom(&obj, "starters", defStarters, &fSt);
+
+				bool fCp = false;
+				auto counterpicks = getU16VecFrom(stagesObj, "counterpicks", defCps, &fCp);
+				if (!fCp) counterpicks = getU16VecFrom(&obj, "counterpicks", defCps, &fCp);
+
+				bool fOm = false;
+				auto omegaStages = getU16VecFrom(stagesObj, "omegaStages", {}, &fOm);
+				if (!fOm) omegaStages = getU16VecFrom(&obj, "omegaStages", {}, &fOm);
+
+				bool fStr = false;
+				auto strikes = getU8VecFrom(stagesObj, "strikes", { 1u, 2u, 1u }, &fStr);
+				if (!fStr) strikes = getU8VecFrom(&obj, "strikes", { 1u, 2u, 1u }, &fStr);
+
+				bool fBans = false;
+				uint32_t bansRaw = getU32From(stagesObj, "bans", is4xm ? 3u : 1u, &fBans);
+				if (!fBans) bansRaw = getU32From(&obj, "bans", is4xm ? 3u : 1u, &fBans);
+				const uint8_t bans = static_cast<uint8_t>(std::min<uint32_t>(bansRaw, 3u));
+
+				bool fDsr = false;
+				bool dsr = getBoolFrom(stagesObj, "dsr", true, &fDsr);
+				if (!fDsr) dsr = getBoolFrom(&obj, "dsr", true, &fDsr);
+
+				bool fHc = false;
+				bool handicap = getBoolFrom(rulesObj, "handicap", is4xm, &fHc);
+				if (!fHc) handicap = getBoolFrom(&obj, "handicap", is4xm, &fHc);
+
+				bool fHcMax = false;
+				uint32_t hcMaxRaw = getU32From(rulesObj, "handicapMaxPercent", is4xm ? 30u : 0u, &fHcMax);
+				if (!fHcMax) hcMaxRaw = getU32From(&obj, "handicapMaxPercent", is4xm ? 30u : 0u, &fHcMax);
+				if (is4xm && hcMaxRaw > 30u)
+					hcMaxRaw = 30u; // Hard cap <= 30% on 4xM to block >= 40% Turbo Mode!
 
 				RoomRulesetDefinition def = MakeBuiltinRuleset(
 					code.c_str(), name.c_str(), by.c_str(),
@@ -209,16 +326,24 @@ namespace ForGloryOnline::CoreBackend
 					stageChoice.c_str(), starters, counterpicks, strikes, bans, dsr);
 				def.entry.version = version;
 				def.ruleset.version = version;
+				def.modKey = entryModKey;
+				def.omegaStages = std::move(omegaStages);
+				def.handicap = handicap;
+				def.handicapMaxPercent = static_cast<uint16_t>(std::min<uint32_t>(hcMaxRaw, 300u));
+
+				if (outParsed)
+					*outParsed = def;
 
 				for (auto& existing : catalog)
 				{
 					if (ToUpperAscii(existing.entry.code) == code)
 					{
 						existing = std::move(def);
-						return;
+						return true;
 					}
 				}
 				catalog.push_back(std::move(def));
+				return true;
 			}
 
 			void EnsureRoomSetInitializedLocked()
@@ -484,71 +609,178 @@ namespace ForGloryOnline::CoreBackend
 			}
 		}
 
+		std::string ActiveModRulesetKeyLocked()
+		{
+			if (const char* envMod = std::getenv("FORGLORY_MOD_KEY"); envMod && envMod[0])
+			{
+				const std::string slug = ToLowerAscii(TrimAscii(envMod));
+				if (!slug.empty() && slug.size() <= 32u)
+					return slug;
+			}
+			return smash4_online::derive_non_vanilla_mod_active(g_activeManifestSha256)
+				? std::string("4xm")
+				: std::string("smash4");
+		}
+
 		void RefreshRoomRulesetCatalogLocked()
 		{
 			g_roomRulesetCatalog.clear();
+			const std::string activeModKey = ActiveModRulesetKeyLocked();
 			const std::vector<uint16_t> kStarters{ 1u, 2u, 20u, 29u, 30u };
 			const std::vector<uint16_t> kCounterpicks{ 39u, 48u };
 			const std::vector<uint8_t> kStrikes{ 1u, 2u, 1u };
-
-			g_roomRulesetCatalog.push_back(MakeBuiltinRuleset(
-				"4GLORY1V1", "4Glory Singles (Bo3)", "4Glory",
-				3u, 2u, 6u, true, false, "stage-strike", kStarters, kCounterpicks, kStrikes, 1u, true));
-			g_roomRulesetCatalog.push_back(MakeBuiltinRuleset(
-				"4GLORYBO5", "4Glory Singles (Bo5)", "4Glory",
-				5u, 2u, 6u, true, false, "stage-strike", kStarters, kCounterpicks, kStrikes, 1u, true));
-			g_roomRulesetCatalog.push_back(MakeBuiltinRuleset(
-				"4GLORYFREE", "4Glory Free Play", "4Glory",
-				0u, 2u, 6u, true, true, "loser-picks", kStarters, kCounterpicks, kStrikes, 0u, false));
-			g_roomRulesetCatalog.push_back(MakeBuiltinRuleset(
-				"4GLORY2V2", "4Glory Doubles (Bo3)", "4Glory",
-				3u, 3u, 8u, true, false, "stage-strike", kStarters, kCounterpicks, kStrikes, 1u, true));
 			const std::vector<uint16_t> k4xmStarters{ 1u, 19u, 22u, 30u, 29u };
 			const std::vector<uint16_t> k4xmCounterpicks{ 3u, 41u, 10u, 21u, 54u };
-			g_roomRulesetCatalog.push_back(MakeBuiltinRuleset(
-				"4XM1V1", "4xM 1.8.2 Singles (4s/8m Bo3)", "4xM",
-				3u, 4u, 8u, true, false, "stage-strike", k4xmStarters, k4xmCounterpicks, kStrikes, 3u, true));
-			g_roomRulesetCatalog.push_back(MakeBuiltinRuleset(
-				"4XM2V2", "4xM 1.8.2 Doubles (4s/8m Bo3)", "4xM",
-				3u, 4u, 8u, true, false, "stage-strike", k4xmStarters, k4xmCounterpicks, kStrikes, 3u, true));
+
+			if (activeModKey == "4xm")
+			{
+				auto r1 = MakeBuiltinRuleset(
+					"4XM1V1", "4xM Ruleset (4s/8m Bo3)", "4xM",
+					3u, 4u, 8u, true, false, "stage-strike", k4xmStarters, k4xmCounterpicks, kStrikes, 3u, true);
+				r1.modKey = "4xm";
+				r1.omegaStages = { 3u, 41u, 10u };
+				r1.handicap = true;
+				r1.handicapMaxPercent = 30u;
+				g_roomRulesetCatalog.push_back(std::move(r1));
+
+				auto r2 = MakeBuiltinRuleset(
+					"4XM2V2", "4xM Ruleset Doubles (4s/8m Bo3)", "4xM",
+					3u, 4u, 8u, true, false, "stage-strike", k4xmStarters, k4xmCounterpicks, kStrikes, 3u, true);
+				r2.modKey = "4xm";
+				r2.omegaStages = { 3u, 41u, 10u };
+				r2.handicap = true;
+				r2.handicapMaxPercent = 30u;
+				g_roomRulesetCatalog.push_back(std::move(r2));
+			}
+			else
+			{
+				g_roomRulesetCatalog.push_back(MakeBuiltinRuleset(
+					"4GLORY1V1", "4Glory Singles (Bo3)", "4Glory",
+					3u, 2u, 6u, true, false, "stage-strike", kStarters, kCounterpicks, kStrikes, 1u, true));
+				g_roomRulesetCatalog.push_back(MakeBuiltinRuleset(
+					"4GLORYBO5", "4Glory Singles (Bo5)", "4Glory",
+					5u, 2u, 6u, true, false, "stage-strike", kStarters, kCounterpicks, kStrikes, 1u, true));
+				g_roomRulesetCatalog.push_back(MakeBuiltinRuleset(
+					"4GLORYFREE", "4Glory Free Play", "4Glory",
+					0u, 2u, 6u, true, true, "loser-picks", kStarters, kCounterpicks, kStrikes, 0u, false));
+				g_roomRulesetCatalog.push_back(MakeBuiltinRuleset(
+					"4GLORY2V2", "4Glory Doubles (Bo3)", "4Glory",
+					3u, 3u, 8u, true, false, "stage-strike", kStarters, kCounterpicks, kStrikes, 1u, true));
+				auto r4xm = MakeBuiltinRuleset(
+					"4XM1V1", "4xM Ruleset (4s/8m Bo3)", "4xM",
+					3u, 4u, 8u, true, false, "stage-strike", k4xmStarters, k4xmCounterpicks, kStrikes, 3u, true);
+				r4xm.modKey = "4xm";
+				r4xm.omegaStages = { 3u, 41u, 10u };
+				r4xm.handicap = true;
+				r4xm.handicapMaxPercent = 30u;
+				g_roomRulesetCatalog.push_back(std::move(r4xm));
+			}
 
 			if (g_onlineDir.empty())
 				return;
 
-			const std::filesystem::path rulesetsPath = g_onlineDir / "rulesets.json";
-			std::error_code ec;
-			if (!std::filesystem::is_regular_file(rulesetsPath, ec))
-				return;
-			std::ifstream f(rulesetsPath, std::ios::in | std::ios::binary);
-			if (!f.is_open())
-				return;
-			std::ostringstream ss;
-			ss << f.rdbuf();
-			picojson::value root;
-			if (!picojson::parse(root, ss.str()).empty())
-				return;
-
-			if (root.is<picojson::array>())
-			{
-				for (const auto& item : root.get<picojson::array>())
+			auto parseJsonFile = [&](const std::filesystem::path& path) {
+				std::error_code ec;
+				if (!std::filesystem::is_regular_file(path, ec))
+					return;
+				std::ifstream f(path, std::ios::in | std::ios::binary);
+				if (!f.is_open())
+					return;
+				std::ostringstream ss;
+				ss << f.rdbuf();
+				picojson::value root;
+				if (!picojson::parse(root, ss.str()).empty())
+					return;
+				if (root.is<picojson::array>())
 				{
-					if (item.is<picojson::object>())
-						ParseCustomRulesetEntry(item.get<picojson::object>(), g_roomRulesetCatalog);
-				}
-			}
-			else if (root.is<picojson::object>())
-			{
-				const auto& obj = root.get<picojson::object>();
-				auto it = obj.find("rulesets");
-				if (it != obj.end() && it->second.is<picojson::array>())
-				{
-					for (const auto& item : it->second.get<picojson::array>())
-					{
+					for (const auto& item : root.get<picojson::array>())
 						if (item.is<picojson::object>())
-							ParseCustomRulesetEntry(item.get<picojson::object>(), g_roomRulesetCatalog);
+							(void)ParseCustomRulesetEntry(item.get<picojson::object>(), g_roomRulesetCatalog, activeModKey);
+				}
+				else if (root.is<picojson::object>())
+				{
+					const auto& obj = root.get<picojson::object>();
+					if (auto it = obj.find("rulesets"); it != obj.end() && it->second.is<picojson::array>())
+					{
+						for (const auto& item : it->second.get<picojson::array>())
+							if (item.is<picojson::object>())
+								(void)ParseCustomRulesetEntry(item.get<picojson::object>(), g_roomRulesetCatalog, activeModKey);
+					}
+					else if (auto em = obj.find("entriesByMod"); em != obj.end() && em->second.is<picojson::object>())
+					{
+						const auto& emo = em->second.get<picojson::object>();
+						if (auto mit = emo.find(activeModKey); mit != emo.end() && mit->second.is<picojson::array>())
+						{
+							for (const auto& item : mit->second.get<picojson::array>())
+								if (item.is<picojson::object>())
+									(void)ParseCustomRulesetEntry(item.get<picojson::object>(), g_roomRulesetCatalog, activeModKey);
+						}
+					}
+					else if (auto bm = obj.find("byMod"); bm != obj.end() && bm->second.is<picojson::object>())
+					{
+						const auto& bmo = bm->second.get<picojson::object>();
+						if (auto mit = bmo.find(activeModKey); mit != bmo.end() && mit->second.is<picojson::array>())
+						{
+							for (const auto& item : mit->second.get<picojson::array>())
+								if (item.is<picojson::object>())
+									(void)ParseCustomRulesetEntry(item.get<picojson::object>(), g_roomRulesetCatalog, activeModKey);
+						}
+					}
+					else
+					{
+						(void)ParseCustomRulesetEntry(obj, g_roomRulesetCatalog, activeModKey);
 					}
 				}
+			};
+
+			// 1. Top-level index (<onlineDir>/rulesets.json)
+			parseJsonFile(g_onlineDir / "rulesets.json");
+
+			// 2. Mod-separated local store (<onlineDir>/rulesets/<activeModKey>/*.json)
+			std::error_code dirEc;
+			const std::filesystem::path modDir = g_onlineDir / "rulesets" / activeModKey;
+			if (std::filesystem::is_directory(modDir, dirEc))
+			{
+				for (const auto& ent : std::filesystem::directory_iterator(modDir, dirEc))
+				{
+					if (dirEc)
+						break;
+					if (ent.is_regular_file(dirEc) && ToLowerAscii(ent.path().extension().string()) == ".json")
+						parseJsonFile(ent.path());
+				}
 			}
+		}
+
+		bool ApplyRoomRulesetCodeLocked(const std::string& code)
+		{
+			RefreshRoomRulesetCatalogLocked();
+			const std::string norm = ToUpperAscii(TrimAscii(code));
+			if (norm.empty())
+				return false;
+			for (const auto& def : g_roomRulesetCatalog)
+			{
+				if (ToUpperAscii(def.entry.code) == norm)
+				{
+					g_room.ruleset = def.ruleset;
+					g_room.rules = def.rules;
+					return true;
+				}
+			}
+			return false;
+		}
+
+		bool ApplyRulesetJsonLocked(const std::string& jsonText)
+		{
+			picojson::value v;
+			if (!picojson::parse(v, jsonText).empty() || !v.is<picojson::object>())
+				return false;
+			const std::string activeModKey = ActiveModRulesetKeyLocked();
+			RoomRulesetDefinition parsed{};
+			if (!ParseCustomRulesetEntry(v.get<picojson::object>(), g_roomRulesetCatalog, activeModKey, &parsed))
+				return false;
+			g_room.ruleset = parsed.ruleset;
+			g_room.rules = parsed.rules;
+			return true;
 		}
 
 		void BroadcastRoomRulesS4rrLocked()
