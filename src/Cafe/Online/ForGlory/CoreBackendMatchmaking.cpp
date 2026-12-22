@@ -1388,9 +1388,26 @@ namespace ForGloryOnline::CoreBackend
 		bool ok = false;
 		if (mode == BrawlOnlineCore::SearchMode::Direct && !Detail::g_searchConnectCode.empty())
 		{
-			Detail::g_directAutoCreatePending = true;
-			Detail::g_activeDirectCode = Detail::g_searchConnectCode;
-			ok = Detail::g_mmClient.join_room(Detail::g_searchConnectCode, &err);
+			if (Detail::g_searchConnectCode.find('#') != std::string::npos)
+			{
+				// Mutual Slippi/BrawlOnline Direct Connect over SM4M QueueJoin(kDirect):
+				// region carries the target connect code, and player_tag carries our own connect code
+				// when available so standalone mm.exe can verify mutual targeting (A.target == B.own && B.target == A.own).
+				smash4_online::MatchmakingClientConfig dcfg = Detail::g_mmClient.config();
+				dcfg.region = Detail::g_searchConnectCode;
+				if (!Detail::g_userIdentity.connect_code.empty())
+					dcfg.player_tag = Detail::g_userIdentity.connect_code;
+				Detail::g_mmClient.configure(dcfg);
+				Detail::g_directAutoCreatePending = false;
+				Detail::g_activeDirectCode = Detail::g_searchConnectCode;
+				ok = Detail::g_mmClient.join_queue(smash4_online::MatchQueueMode::kDirect, 2u, &err);
+			}
+			else
+			{
+				Detail::g_directAutoCreatePending = true;
+				Detail::g_activeDirectCode = Detail::g_searchConnectCode;
+				ok = Detail::g_mmClient.join_room(Detail::g_searchConnectCode, &err);
+			}
 		}
 		else
 		{

@@ -786,24 +786,60 @@ namespace
 					static_cast<int>(wire.size()), 0, reinterpret_cast<const sockaddr*>(&toAddr), sizeof(toAddr));
 			};
 
+			// Seed user.json so mutual Direct Connect carries both account auth and own connect code.
+			{
+				std::ofstream u(tmpDir / "user.json", std::ios::out | std::ios::binary | std::ios::trunc);
+				u << R"({"uid":"11111111-2222-3333-4444-555555555555","playKey":"test_play_key_value_0123456789abcdef","displayName":"DirectSelf","connectCode":"SELF#1"})";
+			}
+
 			ForGloryOnline::CoreBackend::SetActive(true);
 			ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
 			BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", mmPort, "https://4glory.gg", {});
 
-			// Start Direct search -> sends async kRoomJoin
+			// Mutual Slippi/BrawlOnline Direct Connect (# connect code) -> SM4M QueueJoin(kDirect, region=target, tag=ownCode)
 			BFG_CHECK(BrawlOnlineCore::StartSearch(BrawlOnlineCore::SearchMode::Direct, "DUEL#99"));
-			smash4_online::MmPacket rx{};
+			smash4_online::MmPacket rxDirect{};
 			sockaddr_in clientAddr{};
+			BFG_CHECK(recvMockPkt(rxDirect, clientAddr));
+			BFG_CHECK(rxDirect.type == smash4_online::MmMsgType::kQueueJoin);
+			BFG_CHECK(rxDirect.queue_mode == smash4_online::MatchQueueMode::kDirect);
+			BFG_CHECK(rxDirect.max_players == 2u);
+			BFG_CHECK(rxDirect.region == "DUEL#99");
+			BFG_CHECK(rxDirect.player_tag == "SELF#1");
+			BFG_CHECK((rxDirect.flags & smash4_online::kMmFlagHasAccount) != 0u);
+			BrawlOnlineCore::CancelSearch();
+			{
+				smash4_online::MmPacket rxCancel{};
+				(void)recvMockPkt(rxCancel, clientAddr);
+			}
+
+			// Verify subsequent Unranked search restores normal region and displayName tag cleanly
+			BFG_CHECK(BrawlOnlineCore::StartSearch(BrawlOnlineCore::SearchMode::Unranked));
+			smash4_online::MmPacket rxUnranked{};
+			BFG_CHECK(recvMockPkt(rxUnranked, clientAddr));
+			BFG_CHECK(rxUnranked.type == smash4_online::MmMsgType::kQueueJoin);
+			BFG_CHECK(rxUnranked.queue_mode == smash4_online::MatchQueueMode::kForGlory1v1);
+			BFG_CHECK(rxUnranked.region == "local");
+			BFG_CHECK(rxUnranked.player_tag == "DirectSelf");
+			BrawlOnlineCore::CancelSearch();
+			{
+				smash4_online::MmPacket rxCancel{};
+				(void)recvMockPkt(rxCancel, clientAddr);
+			}
+
+			// Non-# room-code Direct fallback -> kRoomJoin -> kRoomNotFound -> kRoomCreate(private 2P) -> kRoomStart
+			BFG_CHECK(BrawlOnlineCore::StartSearch(BrawlOnlineCore::SearchMode::Direct, "DUEL99"));
+			smash4_online::MmPacket rx{};
 			BFG_CHECK(recvMockPkt(rx, clientAddr));
 			BFG_CHECK(rx.type == smash4_online::MmMsgType::kRoomJoin);
-			BFG_CHECK(rx.room_code == "DUEL#99");
+			BFG_CHECK(rx.room_code == "DUEL99");
 
-			// Reply kRoomNotFound -> backend must reset, reconfigure, and send kRoomCreate(DUEL#99, 2, private)!
+			// Reply kRoomNotFound -> backend must reset, reconfigure, and send kRoomCreate(DUEL99, 2, private)!
 			smash4_online::MmPacket nf{};
 			nf.type = smash4_online::MmMsgType::kRoomReply;
 			nf.status = smash4_online::MatchmakingError::kRoomNotFound;
 			nf.client_id = rx.client_id;
-			nf.room_code = "DUEL#99";
+			nf.room_code = "DUEL99";
 			sendMockPkt(nf, clientAddr);
 
 			std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -812,7 +848,7 @@ namespace
 			smash4_online::MmPacket rxCreate{};
 			BFG_CHECK(recvMockPkt(rxCreate, clientAddr));
 			BFG_CHECK(rxCreate.type == smash4_online::MmMsgType::kRoomCreate);
-			BFG_CHECK(rxCreate.room_code == "DUEL#99");
+			BFG_CHECK(rxCreate.room_code == "DUEL99");
 			BFG_CHECK(rxCreate.max_players == 2u);
 			BFG_CHECK((rxCreate.flags & smash4_online::kMmFlagRoomPrivate) != 0u);
 
@@ -821,7 +857,7 @@ namespace
 			ok2.type = smash4_online::MmMsgType::kRoomReply;
 			ok2.status = smash4_online::MatchmakingError::kOk;
 			ok2.client_id = rxCreate.client_id;
-			ok2.room_code = "DUEL#99";
+			ok2.room_code = "DUEL99";
 			ok2.local_slot = 0u;
 			ok2.current_players = 2u;
 			ok2.max_players = 2u;
