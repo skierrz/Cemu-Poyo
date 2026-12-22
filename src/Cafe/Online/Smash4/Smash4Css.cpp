@@ -230,6 +230,27 @@ namespace Smash4Online::Detail
 		cemuLog_log(LogType::Force, "[Smash4OnlineUI] Restored saved offline rules on Online CSS exit");
 	}
 
+	static RoomRulesConfig Effective1v1Rules() noexcept
+	{
+		RoomRulesConfig cfg{};
+		cfg.style = 1u; // Stock
+		cfg.stocks = 2u;
+		cfg.timeMinutes = 6u;
+		cfg.damageRatio = 10u;
+		cfg.teamAttack = true;
+		cfg.pauseNormal = false;
+		cfg.scoreDisplay = false;
+		cfg.damageGauge = true;
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+		{
+			ForGloryOnline::Extensions::GetDefaultOnlineRules(
+				cfg.stocks, cfg.timeMinutes, cfg.teamAttack, cfg.pauseNormal);
+		}
+#endif
+		return cfg;
+	}
+
 	void ApplyOnlineCssRulesAndAutoJoin(bool clearRemoteSlots) noexcept
 	{
 		bool saveNow = false;
@@ -408,7 +429,7 @@ namespace Smash4Online::Detail
 			// - MmelChara_36 / 38 -> btn_02 (left red pill: FFA/Teams/Rainbow/Random)
 			// - MmelRule_3        -> btn_08 line 1 (only when native btn_08 is standalone!)
 			// - MmelChara_9       -> btn_08 line 2 (only when native btn_08 is standalone!)
-			// - MmelChara_46      -> empty panel bottom pill ("Open Slot")
+			// - MmelChara_46      -> empty panel bottom pill ("OPEN")
 			// - MmelChara_57/176  -> empty panel controller & GamePad sub-label
 			SetMsbtOverride("MmelChara_36", fittedModeStr);
 			SetMsbtOverride("MmelChara_37", fittedModeStr);
@@ -425,7 +446,7 @@ namespace Smash4Online::Detail
 				ClearMsbtOverride("MmelChara_9");
 				ClearMsbtOverride("MmelChara_10");
 			}
-			SetMsbtOverride("MmelChara_46", "Open Slot");
+			SetMsbtOverride("MmelChara_46", "OPEN");
 			SetMsbtOverride("MmelChara_57", subLabel);
 			SetMsbtOverride("MmelChara_176", subLabel);
 		}
@@ -460,9 +481,10 @@ namespace Smash4Online::Detail
 			const char* modeTitle = inTwos ? "2v2"
 				: ((sm == BrawlOnlineCore::SearchMode::Ranked) ? "Ranked"
 				: ((sm == BrawlOnlineCore::SearchMode::Direct) ? "Direct" : "Unranked"));
+			const RoomRulesConfig eff1v1 = Effective1v1Rules();
 			char ruleBuf[48]{};
-			std::snprintf(ruleBuf, sizeof(ruleBuf), "%u Stock \xC2\xB7 %u:00",
-				static_cast<unsigned>(rules.stocks), static_cast<unsigned>(rules.timeMinutes));
+			std::snprintf(ruleBuf, sizeof(ruleBuf), "%u Stock | %u:00",
+				static_cast<unsigned>(eff1v1.stocks), static_cast<unsigned>(eff1v1.timeMinutes));
 
 			std::string btn08Line1 = ruleBuf;
 			if (BrawlOnlineCore::IsAvailable() && g_coreInited)
@@ -750,8 +772,13 @@ namespace Smash4Online::Detail
 			g_cssLastPanelHidePromptMask = 0xFFu;
 			g_cssLastPanelWinVisMask = 0xFFu;
 			g_cssLast1v1HideP2 = -1;
+			g_cssLastHeaderCanEdit = -1;
+			g_cssLastRulesSyncSig = 0u;
 		}
+		g_cssNativeRulesDirty.store(false, std::memory_order_release);
 
+		if (inRoom)
+			SyncGuestRulesFromRoomSnapshot(GetEffectiveRoomSnapshot(), false);
 		ApplyOnlineCssRulesAndAutoJoin(true);
 		UpdateOnlineCssMsbtOverrides();
 
@@ -789,48 +816,89 @@ namespace Smash4Online::Detail
 		if (inRoom)
 		{
 			// 4-Panel Room CSS: 1 local hand cursor (P1), 4 player panels (type_1), native Online bg_2 header,
-			// clickable FFA/Teams (btn_02), Room Rules (btn_03 -> native RuleSequenceScene), and native btn_07
-			// ONLY when the active mounted chara.lm preserves a standalone 2-line custom header button (Case A).
-			// On compact/modded headers (Case B/C), btn_07 is retired cleanly to avoid wrench/overflow collisions.
+			// FFA/Teams (btn_02), native Stock Rules (btn_03) + native Stock Stepper (btn_04/05/06: Host-editable,
+			// Guest-dimmed read-only on BOTH Vanilla & 4xM!), and native btn_07 ONLY when mounted chara.lm
+			// preserves a standalone 2-line custom header button (Case A).
 			WriteBE32(cssThis + 0x154u, 1u); // 1 local cursor (P1 only!)
 			WriteBE32(cssThis + 0x158u, 4u); // 4 panels (Room slots 1-4)
 			PoyoBridge::CallGuest(ctx, 0x02047658u, cssThis, 1u); // btn_02 -> Teams mode toggle (hooked in 0x028AD898)
 			PoyoBridge::CallGuest(ctx, 0x020479C4u, cssThis);     // btn_03 -> native Smash 4 Rules (hooked in 0x02049DF0)
+			if (g_hasCssSetupStockStepper)
+				PoyoBridge::CallGuest(ctx, kVaCssSetupStockStepper, cssThis); // btn_04/05/06 -> native Stock < N > stepper
 			if (cssChromePlan.useNativeBtn08)
 			{
 				PoyoBridge::CallGuest(ctx, 0x02048A78u, cssThis); // btn_07 -> Room visibility toggle (hooked in 0x028AB1B8)
 				captureCustomBtnWidget();
 			}
 			PoyoBridge::CallGuest(ctx, 0x0204959Cu, cssThis, 0u); // type_1 -> native 4-panel Room layout!
+			const auto rmSetup = GetEffectiveRoomSnapshot();
+			const bool canEditSetup = (!rmSetup.inRoom || rmSetup.isHost) && (rmSetup.roomStatus == 0u);
+			RoomRulesConfig setupRules{};
+			bool hasOptTeamsSetup = false;
+			BrawlOnlineCore::RoomTeamsMode optTeamsSetup = BrawlOnlineCore::RoomTeamsMode::Ffa;
+			{
+				std::lock_guard lk(g_mtx);
+				setupRules = g_roomRules;
+				hasOptTeamsSetup = g_roomOptHasTeams;
+				optTeamsSetup = g_roomOptTeamsMode;
+			}
+			const auto activeTeamsSetup = (rmSetup.inRoom && !hasOptTeamsSetup)
+				? rmSetup.teamsMode : (hasOptTeamsSetup ? optTeamsSetup : rmSetup.teamsMode);
+			SyncNativeRules(ctx, activeTeamsSetup != BrawlOnlineCore::RoomTeamsMode::Ffa, setupRules);
+			SyncCssHeaderRuleControls(ctx, cssThis, canEditSetup, true);
+			if (cssChromePlan.useNativeBtn08 && g_hasLumenMcSetVisible)
+			{
+				std::string line2Copy;
+				{
+					std::lock_guard lk(g_mtx);
+					line2Copy = g_cssHeaderLine2;
+				}
+				ApplyNativeBtn08Repurpose(ctx, ResolveBtn08WidgetFromCssScene(cssThis), line2Copy);
+			}
 			{
 				std::lock_guard lk(g_mtx);
 				g_cssOfflineBtnSuppressedHits += cssChromePlan.useNativeBtn08 ? 1 : 2;
+				g_cssLastHeaderCanEdit = canEditSetup ? 1 : 0;
 			}
-			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Native Room CSS layout built (bg_2 + btn_02/03 + btn_07={} + type_1 4-panel)",
-				cssChromePlan.useNativeBtn08 ? 1 : 0);
+			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Native Room CSS layout built (bg_2 + btn_02/03 + stepper={} + btn_07={} + canEdit={} + type_1 4-panel)",
+				g_hasCssSetupStockStepper ? 1 : 0, cssChromePlan.useNativeBtn08 ? 1 : 0, canEditSetup ? 1 : 0);
 		}
 		else
 		{
 			// 1v1 Modes (Unranked / Ranked / Direct 1v1):
-			// Match CharacterSelectInternetScene::ctor (1 local cursor, 2 panels: type_3 P1 + P2),
-			// native display-only mode & rules badges (0x0204772C / 0x02047C54), stepper & Customs omitted!
+			// Vibrant non-clickable mode pill (btn_02 kept on bright "on" frame, disabled=1), dimmed read-only
+			// Stock + live stock count (btn_03 + btn_06 on "lock" frame, < > hidden), and btn_07 (wrench hidden).
 			WriteBE32(cssThis + 0x154u, 1u); // 1 local cursor (P1 only!)
 			WriteBE32(cssThis + 0x158u, 2u); // 2 panels (P1 + P2 Opponent)
 			WriteU8(cssThis + 0x360u, 1u);
-			PoyoBridge::CallGuest(ctx, 0x0204772Cu, cssThis, 1u); // non-clickable btn_02 (Smash)
-			PoyoBridge::CallGuest(ctx, 0x02047C54u, cssThis);     // non-clickable btn_03 (Stock)
+			PoyoBridge::CallGuest(ctx, 0x02047658u, cssThis, 1u); // vibrant red btn_02 (locked non-clickable below)
+			PoyoBridge::CallGuest(ctx, 0x020479C4u, cssThis);     // btn_03 (dimmed read-only below)
+			if (g_hasCssSetupStockStepper)
+				PoyoBridge::CallGuest(ctx, kVaCssSetupStockStepper, cssThis); // btn_06 read-only stock count (< > hidden below)
 			if (cssChromePlan.useNativeBtn08)
 			{
 				PoyoBridge::CallGuest(ctx, 0x02048A78u, cssThis); // visible top-right btn_07 (wrench hidden, line 2 expanded!)
 				captureCustomBtnWidget();
 			}
 			PoyoBridge::CallGuest(ctx, 0x0204964Cu, cssThis, 0u); // type_3 -> native 2-panel 1v1 layout (NO P3/P4!)
+			SyncNativeRules(ctx, false, Effective1v1Rules());
+			SyncCssHeaderRuleControls(ctx, cssThis, false, false);
+			if (cssChromePlan.useNativeBtn08 && g_hasLumenMcSetVisible)
+			{
+				std::string line2Copy;
+				{
+					std::lock_guard lk(g_mtx);
+					line2Copy = g_cssHeaderLine2;
+				}
+				ApplyNativeBtn08Repurpose(ctx, ResolveBtn08WidgetFromCssScene(cssThis), line2Copy);
+			}
 			{
 				std::lock_guard lk(g_mtx);
 				g_cssOfflineBtnSuppressedHits += 3;
+				g_cssLastHeaderCanEdit = 0;
 			}
-			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Native 1v1 Online CSS layout built (bg_2 + display-only badges + btn_07={} + type_3 2-panel)",
-				cssChromePlan.useNativeBtn08 ? 1 : 0);
+			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Native 1v1 Online CSS layout built (bg_2 + btn_02/03 + stepper={} + btn_07={} + type_3 2-panel)",
+				g_hasCssSetupStockStepper ? 1 : 0, cssChromePlan.useNativeBtn08 ? 1 : 0);
 		}
 
 		ctx.gpr[3] = savedR3;
@@ -838,9 +906,10 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::Return;
 	}
 
-	// Sync native Smash 4 isTeamBattle (appState + 0x458) via Smash 4's own sub_0290D068 helper
-	// so all 4 CSS panels & team flags repaint with native Red/Blue/Green backgrounds immediately!
-	void SyncNativeTeamMode(PoyoBridge::GuestHookContext& ctx, bool wantTeamBattle) noexcept
+	// Sync native Smash 4 CSS rule block (appState + 0x458: teamBattle, ruleMode, stock/time count,
+	// timeMinutes, teamAttack, pauseNormal) via Smash 4's own sub_0290D068 helper so all 4 panels,
+	// team flags, btn_03 (Stock/Time), and btn_06 (live Stock count) repaint immediately!
+	void SyncNativeRules(PoyoBridge::GuestHookContext& ctx, bool wantTeamBattle, const RoomRulesConfig& rules) noexcept
 	{
 		if (!g_hasGetGameState || !g_hasResolveAppState || !g_hasSetTeamRules)
 			return;
@@ -862,18 +931,102 @@ namespace Smash4Online::Detail
 		}
 		if (appSt >= 0x10000000u && memory_isAddressRangeAccessible(appSt + 0x458u, 24))
 		{
-			const uint8_t curTeam = ReadU8(appSt + 0x458u);
-			const uint8_t wantByte = wantTeamBattle ? 1u : 0u;
 			const uint8_t* src = memory_getPointerFromVirtualOffset(appSt + 0x458u);
 			uint8_t* dst = memory_getPointerFromVirtualOffset(teamRulesVa);
 			std::memcpy(dst, src, 24);
-			dst[0] = wantByte;
+			dst[0x00u] = wantTeamBattle ? 1u : 0u;
+			dst[0x03u] = rules.style; // 0=Time, 1=Stock
+			dst[0x04u] = rules.damageRatio;
+			const uint32_t countVal = static_cast<uint32_t>(std::clamp<uint8_t>(
+				(rules.style == 0u) ? rules.timeMinutes : rules.stocks, 1u, 99u));
+			dst[0x08u] = static_cast<uint8_t>((countVal >> 24u) & 0xFFu);
+			dst[0x09u] = static_cast<uint8_t>((countVal >> 16u) & 0xFFu);
+			dst[0x0Au] = static_cast<uint8_t>((countVal >> 8u) & 0xFFu);
+			dst[0x0Bu] = static_cast<uint8_t>(countVal & 0xFFu);
+			dst[0x0Fu] = rules.teamAttack ? 1u : 0u;
+			dst[0x10u] = rules.timeMinutes;
+			dst[0x11u] = rules.pauseNormal ? 1u : 0u;
+			dst[0x12u] = rules.scoreDisplay ? 1u : 0u;
+			dst[0x13u] = rules.damageGauge ? 1u : 0u;
 			PoyoBridge::CallGuest(ctx, kVaSetTeamRules, teamRulesVa);
-			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Native team mode synced via sub_0290D068: {} -> {} (appSt=0x{:08x})",
-				curTeam, wantByte, appSt);
 		}
 		ctx.gpr[3] = savedR3;
 		ctx.gpr[4] = savedR4;
+	}
+
+	void SyncNativeTeamMode(PoyoBridge::GuestHookContext& ctx, bool wantTeamBattle) noexcept
+	{
+		RoomRulesConfig rules{};
+		{
+			std::lock_guard lk(g_mtx);
+			rules = g_roomRules;
+		}
+		SyncNativeRules(ctx, wantTeamBattle, rules);
+	}
+
+	// Applies native Smash 4 Host-editable ("on") vs Guest/1v1 read-only ("lock" dimmed + arrows hidden)
+	// state to CSS header rule widgets (btn_02, btn_03, btn_04 '<', btn_05 '>', btn_06 stock count)
+	// on BOTH Vanilla and modded (4xM) chara.lm layouts.
+	void SyncCssHeaderRuleControls(PoyoBridge::GuestHookContext& ctx, uint32_t cssThis, bool canEditRules, bool isRoom) noexcept
+	{
+		if (cssThis < 0x10000000u || !memory_isAddressRangeAccessible(cssThis + 0x180u, 8u))
+			return;
+		const uint32_t begin = ReadBE32(cssThis + 0x180u);
+		const uint32_t end = ReadBE32(cssThis + 0x184u);
+		if (begin < 0x10000000u || end < begin + 4u || (end - begin) > 1024u)
+			return;
+		const uint32_t boolScratchVa = VaCssRuleBoolScratch();
+		const bool canCallSetEnabled = g_hasCssBtnSetEnabled && boolScratchVa != 0u &&
+			memory_isAddressRangeAccessible(boolScratchVa, 4u);
+		const uint32_t sr3 = ctx.gpr[3];
+		const uint32_t sr4 = ctx.gpr[4];
+		for (uint32_t p = begin; p < end; p += 4u)
+		{
+			const uint32_t w = ReadBE32(p);
+			if (w < 0x10000000u || !memory_isAddressRangeAccessible(w + 0x14u, 0x14u))
+				continue;
+			const uint32_t vt = ReadBE32(w + 0x14u);
+			if (vt == kVaVtableBtn02Widget)
+			{
+				if (isRoom)
+				{
+					if (canCallSetEnabled)
+					{
+						WriteU8(boolScratchVa, canEditRules ? 1u : 0u);
+						PoyoBridge::CallGuest(ctx, kVaCssBtnSetEnabled, w, boolScratchVa);
+					}
+					else
+					{
+						WriteU8(w + 0x20u, canEditRules ? 0u : 1u);
+					}
+				}
+				else
+				{
+					// Keep 1v1 mode badge ("Unranked"/"Ranked"/"Direct") on vibrant red "on" frame, non-clickable.
+					WriteU8(w + 0x20u, 1u);
+				}
+			}
+			else if (vt == kVaVtableBtn03Widget || vt == kVaVtableBtn06StockCount)
+			{
+				if (canCallSetEnabled)
+				{
+					WriteU8(boolScratchVa, canEditRules ? 1u : 0u);
+					PoyoBridge::CallGuest(ctx, kVaCssBtnSetEnabled, w, boolScratchVa);
+				}
+				else
+				{
+					WriteU8(w + 0x20u, canEditRules ? 0u : 1u);
+				}
+			}
+			else if (vt == kVaVtableBtn04LeftArrow || vt == kVaVtableBtn05RightArrow)
+			{
+				WriteU8(w + 0x20u, canEditRules ? 0u : 1u);
+				if (g_hasLumenMcSetVisible && memory_isAddressRangeAccessible(w + 0x18u, 8u))
+					PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, w + 0x18u, canEditRules ? 1u : 0u);
+			}
+		}
+		ctx.gpr[3] = sr3;
+		ctx.gpr[4] = sr4;
 	}
 
 	PoyoBridge::GuestHookAction HookCssBtn02Click(PoyoBridge::GuestHookContext& ctx, void*) noexcept
@@ -963,9 +1116,92 @@ namespace Smash4Online::Detail
 			++g_cssOfflineExitBlockedHits;
 			return PoyoBridge::GuestHookAction::Return;
 		}
+		const auto rm = GetEffectiveRoomSnapshot();
+		if (rm.inRoom && (!rm.isHost || rm.roomStatus != 0u))
+		{
+			g_pendingCssSfx.store(3u, std::memory_order_release);
+			return PoyoBridge::GuestHookAction::Return;
+		}
 		PrepareAndEnterNativeRules();
 		cemuLog_log(LogType::Force, "[Smash4OnlineUI] Native CSS btn_03 (0x02049DF0) clicked -> launching native RuleSequenceScene");
 		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
+	static PoyoBridge::GuestHookAction HandleNativeStockStepperClick(PoyoBridge::GuestHookContext& ctx, int delta) noexcept
+	{
+		bool isOnline = false;
+		bool inRoom = false;
+		{
+			std::lock_guard lk(g_mtx);
+			isOnline = g_onlineCssSession;
+			inRoom = g_inRoomSessionMode;
+		}
+		if (!isOnline)
+			return PoyoBridge::GuestHookAction::RunOriginal;
+		if (!inRoom)
+			return PoyoBridge::GuestHookAction::Return;
+		const auto rm = GetEffectiveRoomSnapshot();
+		if (rm.inRoom && (!rm.isHost || rm.roomStatus != 0u))
+		{
+			g_pendingCssSfx.store(3u, std::memory_order_release);
+			return PoyoBridge::GuestHookAction::Return;
+		}
+		RoomRulesConfig cfg{};
+		bool hasOptTeams = false;
+		BrawlOnlineCore::RoomTeamsMode optTeams = BrawlOnlineCore::RoomTeamsMode::Ffa;
+		bool changed = false;
+		{
+			std::lock_guard lk(g_mtx);
+			cfg = g_roomRules;
+			hasOptTeams = g_roomOptHasTeams;
+			optTeams = g_roomOptTeamsMode;
+			if (cfg.style == 0u)
+			{
+				const int nextMins = std::clamp<int>(static_cast<int>(cfg.timeMinutes) + delta, 1, 99);
+				if (nextMins != static_cast<int>(cfg.timeMinutes))
+				{
+					cfg.timeMinutes = static_cast<uint8_t>(nextMins);
+					g_roomRules.timeMinutes = cfg.timeMinutes;
+					changed = true;
+				}
+			}
+			else
+			{
+				const int nextStocks = std::clamp<int>(static_cast<int>(cfg.stocks) + delta, 1, 99);
+				if (nextStocks != static_cast<int>(cfg.stocks))
+				{
+					cfg.stocks = static_cast<uint8_t>(nextStocks);
+					g_roomRules.stocks = cfg.stocks;
+					changed = true;
+				}
+			}
+		}
+		if (!changed)
+		{
+			g_pendingCssSfx.store(3u, std::memory_order_release);
+			return PoyoBridge::GuestHookAction::Return;
+		}
+		const auto activeTeams = (rm.inRoom && !hasOptTeams) ? rm.teamsMode : (hasOptTeams ? optTeams : rm.teamsMode);
+		const bool wantTeams = (activeTeams != BrawlOnlineCore::RoomTeamsMode::Ffa);
+		ApplyOnlineCssRulesAndAutoJoin(false);
+		SyncNativeRules(ctx, wantTeams, cfg);
+		PushRoomRulesToWire(cfg, false, false);
+		UpdateOnlineCssMsbtOverrides();
+		g_pendingCssSfx.store(1u, std::memory_order_release);
+		cemuLog_log(LogType::Force, "[Smash4OnlineUI] Native CSS Stock stepper {} -> style={} stocks={} time={}m",
+			delta < 0 ? "<" : ">", static_cast<unsigned>(cfg.style),
+			static_cast<unsigned>(cfg.stocks), static_cast<unsigned>(cfg.timeMinutes));
+		return PoyoBridge::GuestHookAction::Return;
+	}
+
+	PoyoBridge::GuestHookAction HookCssStockDecClick(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+	{
+		return HandleNativeStockStepperClick(ctx, -1);
+	}
+
+	PoyoBridge::GuestHookAction HookCssStockIncClick(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+	{
+		return HandleNativeStockStepperClick(ctx, +1);
 	}
 
 	PoyoBridge::GuestHookAction HookCssBlockOfflineExitReturnZero(PoyoBridge::GuestHookContext& ctx, void*) noexcept
@@ -2076,13 +2312,43 @@ namespace Smash4Online::Detail
 				}
 			}
 
-			// Trigger native sub_0290D068 repaint whenever team mode OR mock room version changes!
-			if (cssF >= 20u && ((wantTeams ? 1 : 0) != lastTeamApplied || mockVer != lastMockVer))
+			// Trigger native sub_0290D068 repaint whenever team mode, room rules, or mock version changes!
+			RoomRulesConfig curRoomRules{};
+			uint64_t lastRulesSig = 0u;
+			int lastHeaderCanEdit = -1;
 			{
-				SyncNativeTeamMode(ctx, wantTeams);
+				std::lock_guard lk(g_mtx);
+				curRoomRules = g_roomRules;
+				lastRulesSig = g_cssLastRulesSyncSig;
+				lastHeaderCanEdit = g_cssLastHeaderCanEdit;
+			}
+			const uint64_t curRulesSig =
+				(static_cast<uint64_t>(wantTeams ? 1u : 0u) << 48u) ^
+				(static_cast<uint64_t>(curRoomRules.style) << 40u) ^
+				(static_cast<uint64_t>(curRoomRules.stocks) << 32u) ^
+				(static_cast<uint64_t>(curRoomRules.timeMinutes) << 24u) ^
+				(static_cast<uint64_t>(curRoomRules.damageRatio) << 16u) ^
+				(static_cast<uint64_t>(curRoomRules.teamAttack ? 1u : 0u) << 9u) ^
+				(static_cast<uint64_t>(curRoomRules.pauseNormal ? 1u : 0u) << 8u) ^
+				static_cast<uint64_t>(mockVer & 0xFFu);
+			const bool rulesDirty = g_cssNativeRulesDirty.exchange(false, std::memory_order_acq_rel);
+			bool syncedRulesThisFrame = false;
+			if (cssF >= 1u && (rulesDirty || curRulesSig != lastRulesSig || (wantTeams ? 1 : 0) != lastTeamApplied || mockVer != lastMockVer))
+			{
+				SyncNativeRules(ctx, wantTeams, curRoomRules);
+				syncedRulesThisFrame = true;
 				std::lock_guard lk(g_mtx);
 				g_cssLastTeamModeApplied = wantTeams ? 1 : 0;
 				g_cssLastMockVersionApplied = mockVer;
+				g_cssLastRulesSyncSig = curRulesSig;
+			}
+			const bool canEditNow = (!room.inRoom || room.isHost) && (room.roomStatus == 0u);
+			const int canEditVal = canEditNow ? 1 : 0;
+			if (cssF >= 1u && (cssF == 1u || cssF == 20u || syncedRulesThisFrame || canEditVal != lastHeaderCanEdit))
+			{
+				SyncCssHeaderRuleControls(ctx, cssThis, canEditNow, true);
+				std::lock_guard lk(g_mtx);
+				g_cssLastHeaderCanEdit = canEditVal;
 			}
 
 			// Push per-panel nameplates into g_panelLumenDoc textIdx = 11..14 AND force nameplate MC visible!
@@ -2125,7 +2391,7 @@ namespace Smash4Online::Detail
 				}
 			}
 
-			if (cssF >= 2u && g_hasLumenMcSetVisible)
+			if (cssF >= 1u && g_hasLumenMcSetVisible)
 			{
 				std::string line2Copy;
 				{
@@ -2277,7 +2543,7 @@ namespace Smash4Online::Detail
 				nothingWidget1 = g_panelNothingCtrWidgets[1];
 				needMcForce = !g_panelP1McForced;
 			}
-			if (cssF >= 2u && g_hasLumenMcSetVisible)
+			if (cssF >= 1u && g_hasLumenMcSetVisible)
 			{
 				std::string line2Copy;
 				{
@@ -2285,6 +2551,11 @@ namespace Smash4Online::Detail
 					line2Copy = g_cssHeaderLine2;
 				}
 				ApplyNativeBtn08Repurpose(ctx, ResolveBtn08WidgetFromCssScene(cssThis), line2Copy);
+			}
+			if (cssF == 1u || cssF == 20u)
+			{
+				SyncNativeRules(ctx, false, Effective1v1Rules());
+				SyncCssHeaderRuleControls(ctx, cssThis, false, false);
 			}
 			if (cssF >= 20u && g_hasLumenMcSetVisible)
 			{

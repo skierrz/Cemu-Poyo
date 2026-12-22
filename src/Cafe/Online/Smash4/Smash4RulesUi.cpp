@@ -92,11 +92,19 @@ namespace Smash4Online::Detail
 	void SyncGuestRulesFromRoomSnapshot(const BrawlOnlineCore::RoomSnapshot& room, bool allowToast)
 	{
 		bool mockActive = false;
+		bool rulesSigInit = false;
+		std::string curRulesetCode;
 		{
 			std::lock_guard lk(g_mtx);
 			mockActive = g_mockRoomActive;
+			rulesSigInit = g_rulesSigInitialized;
+			curRulesetCode = g_roomRules.rulesetCode;
 		}
-		if (!room.inRoom || mockActive || room.isHost)
+		if (!room.inRoom || mockActive)
+			return;
+		const bool hostInitialOrRulesetSync = room.isHost &&
+			(!rulesSigInit || (!room.ruleset.code.empty() && room.ruleset.code != curRulesetCode));
+		if (room.isHost && !hostInitialOrRulesetSync)
 			return;
 		const bool hasAnyRuleset = !room.ruleset.code.empty() || !room.ruleset.starters.empty() ||
 		                           room.ruleset.bestOf > 0 || !room.ruleset.stageChoice.empty();
@@ -104,6 +112,7 @@ namespace Smash4Online::Detail
 			return;
 		const std::string sig = ComputeRoomRulesSignature(room);
 		bool fireToast = false;
+		bool rulesChanged = false;
 		{
 			std::lock_guard lk(g_mtx);
 			if (room.rules.valid)
@@ -140,7 +149,9 @@ namespace Smash4Online::Detail
 				if (!room.ruleset.name.empty())
 					g_roomRules.rulesetName = room.ruleset.name;
 			}
-			if (g_rulesSigInitialized && allowToast && sig != g_lastSyncedRulesSig)
+			if (!g_rulesSigInitialized || sig != g_lastSyncedRulesSig)
+				rulesChanged = true;
+			if (!room.isHost && g_rulesSigInitialized && allowToast && sig != g_lastSyncedRulesSig)
 			{
 				g_roomRulesToast = "Host changed the rules";
 				g_roomRulesToastUntil = std::chrono::steady_clock::now() + std::chrono::seconds(3);
@@ -148,6 +159,11 @@ namespace Smash4Online::Detail
 			}
 			g_lastSyncedRulesSig = sig;
 			g_rulesSigInitialized = true;
+		}
+		if (rulesChanged)
+		{
+			ApplyOnlineCssRulesAndAutoJoin(false);
+			g_cssNativeRulesDirty.store(true, std::memory_order_release);
 		}
 		if (fireToast)
 			g_pendingCssSfx.store(1u, std::memory_order_release);

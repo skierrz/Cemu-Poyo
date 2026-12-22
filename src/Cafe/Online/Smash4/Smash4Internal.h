@@ -70,6 +70,7 @@ namespace Smash4Online::Detail
 	inline uint32_t VaNothingChildScratch() noexcept { return ResolveScratchVa(kOffNothingChildScratch); }
 	inline uint32_t VaNothingNameScratch() noexcept { return ResolveScratchVa(kOffNothingNameScratch); }
 	inline uint32_t VaBtn08ChildHandleScratch() noexcept { return ResolveScratchVa(kOffBtn08ChildHandleScratch); }
+	inline uint32_t VaCssRuleBoolScratch() noexcept { return ResolveScratchVa(kOffCssRuleBoolScratch); }
 	inline uint32_t VaPopupParamScratch() noexcept { return ResolveScratchVa(kOffPopupParamScratch); }
 
 	inline bool IsForGloryMode() noexcept
@@ -386,6 +387,9 @@ namespace Smash4Online::Detail
 	extern bool g_hasLumenMcGetChildByPath;
 	extern bool g_hasLayoutGetMovieClip;
 	extern bool g_hasLumenTimelineTransform;
+	extern bool g_hasLumenTimelineFlush;
+	extern bool g_hasCssSetupStockStepper;
+	extern bool g_hasCssBtnSetEnabled;
 	extern bool g_hasNativePopup;
 	extern std::atomic<bool> g_inNativeRuleFlow;
 	extern std::atomic<bool> g_pendingOpenNativeRules;
@@ -440,6 +444,9 @@ namespace Smash4Online::Detail
 	extern std::unordered_set<std::string> g_loggedCssTextCalls;
 	extern int8_t g_activePanelWidgetSlot;
 	extern int g_cssLastTeamModeApplied;
+	extern int g_cssLastHeaderCanEdit;
+	extern uint64_t g_cssLastRulesSyncSig;
+	extern std::atomic<bool> g_cssNativeRulesDirty;
 	extern uint32_t g_liveAppStateVa;
 	extern uint32_t g_cssMockVersion;
 	extern uint32_t g_cssLastMockVersionApplied;
@@ -736,6 +743,8 @@ namespace Smash4Online::Detail
 	void ClearOnlineCssMsbtOverrides();
 	bool IsLocalCoinHeldInHand() noexcept;
 	void SyncNativeTeamMode(PoyoBridge::GuestHookContext& ctx, bool wantTeamBattle) noexcept;
+	void SyncNativeRules(PoyoBridge::GuestHookContext& ctx, bool wantTeamBattle, const RoomRulesConfig& rules) noexcept;
+	void SyncCssHeaderRuleControls(PoyoBridge::GuestHookContext& ctx, uint32_t cssThis, bool canEditRules, bool isRoom) noexcept;
 	void TriggerOnlineCssStart();
 	PoyoBridge::GuestHookAction HookCursorIdxToSlot(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCssOnClickFighter(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
@@ -744,6 +753,8 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookCssBtn02Click(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCssBtn08Click(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCssBtn03ClickRules(PoyoBridge::GuestHookContext&, void*) noexcept;
+	PoyoBridge::GuestHookAction HookCssStockDecClick(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
+	PoyoBridge::GuestHookAction HookCssStockIncClick(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCssBlockOfflineExitReturnZero(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCssBlockOfflineExitVoid(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCssPanelNameClick(PoyoBridge::GuestHookContext& ctx, void*) noexcept;

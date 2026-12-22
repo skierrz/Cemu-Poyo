@@ -235,6 +235,7 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kOffNothingChildScratch = 0x10290u;  // 8-byte nothing_mc child handle
 	constexpr uint32_t kOffNothingNameScratch = 0x102A0u;   // 16-byte ASCII "nothing_mc"
 	constexpr uint32_t kOffBtn08ChildHandleScratch = 0x102B0u; // 8-byte btn_08/custom strong timeline child handle
+	constexpr uint32_t kOffCssRuleBoolScratch = 0x102B8u;   // 4-byte bool scratch for CssHeaderButton::setEnabled
 	constexpr uint32_t kOffPopupParamScratch = 0x12000u;    // 0xAC4-byte PopupParam
 	constexpr uint32_t kScratchArenaTotalBytes = 0x13000u;  // 76 KiB total arena
 
@@ -264,6 +265,7 @@ namespace Smash4Online::Addresses
 		constexpr uint32_t VaNothingChildScratch() const noexcept { return Resolve(kOffNothingChildScratch); }
 		constexpr uint32_t VaNothingNameScratch() const noexcept { return Resolve(kOffNothingNameScratch); }
 		constexpr uint32_t VaBtn08ChildHandleScratch() const noexcept { return Resolve(kOffBtn08ChildHandleScratch); }
+		constexpr uint32_t VaCssRuleBoolScratch() const noexcept { return Resolve(kOffCssRuleBoolScratch); }
 		constexpr uint32_t VaPopupParamScratch() const noexcept { return Resolve(kOffPopupParamScratch); }
 		constexpr bool OverlapsRange(uint32_t rangeStart, uint32_t rangeSize) const noexcept
 		{
@@ -296,8 +298,10 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaLayoutCtrlGetRootHandle = 0x0309A060u;
 	constexpr uint32_t kVaLumenMcDtor = 0x03268A44u;
 	constexpr uint32_t kVaLayoutGetMovieClip = 0x0309A0B4u;
-	// Verified USA v304 DisplayList timeline lookup + strong release + DisplayObject transform APIs.
+	// Verified USA v304 DisplayList timeline lookup + flush + strong release + DisplayObject transform APIs.
 	constexpr uint32_t kVaDisplayListGetChildAtTimelineDepth = 0x03252E48u;
+	constexpr uint32_t kVaDisplayListClear = 0x032530B4u;
+	constexpr uint32_t kVaMovieClipRebuildFrame = 0x0325F370u;
 	constexpr uint32_t kVaLumenStrongRelease = 0x03266FC4u;
 	constexpr uint32_t kVaLumenSetX = 0x03267E94u;
 	constexpr uint32_t kVaLumenSetY = 0x03267F84u;
@@ -306,6 +310,17 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kMovieClipDisplayListOff = 0xE4u;
 	constexpr uint32_t kMovieClipNeedsTimelineSyncOff = 0x15Au;
 	constexpr uint32_t kDisplayListTimelineVecOff = 0x28u;
+	// Verified USA v304 CSS native header rule/stepper widgets & CssHeaderButton::setEnabled ("on"/"lock").
+	constexpr uint32_t kVaCssSetupStockStepper = 0x02048054u;
+	constexpr uint32_t kVaCssStockNumberClick = 0x028AC000u;
+	constexpr uint32_t kVaCssStockDecClick = 0x028AC904u;
+	constexpr uint32_t kVaCssStockIncClick = 0x028ACC0Cu;
+	constexpr uint32_t kVaCssBtnSetEnabled = 0x028A3BFCu;
+	constexpr uint32_t kVaVtableBtn02Widget = 0x100ACD48u;
+	constexpr uint32_t kVaVtableBtn03Widget = 0x100ACB40u;
+	constexpr uint32_t kVaVtableBtn04LeftArrow = 0x100AC924u;
+	constexpr uint32_t kVaVtableBtn05RightArrow = 0x100AC9C4u;
+	constexpr uint32_t kVaVtableBtn06StockCount = 0x100AC744u;
 	constexpr uint32_t kVaVtableBtn08CustomWidget = 0x100AC470u;
 	constexpr uint32_t kVaLumenVtableShape = 0x1018CD30u;
 	constexpr uint32_t kVaLumenVtableStaticShape = 0x1018CE00u;

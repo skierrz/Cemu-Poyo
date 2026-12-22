@@ -238,11 +238,24 @@ namespace ForGloryOnline::CoreBackend
 				if (!v.is<std::string>())
 					return false;
 				const std::string& s = v.get<std::string>();
-				int yr = 0, mo = 0, dy = 0, hr = 0, mn = 0, sc = 0, ms = 0;
-				const int n = std::sscanf(s.c_str(), "%d-%d-%dT%d:%d:%d.%d", &yr, &mo, &dy, &hr, &mn, &sc, &ms);
+				int yr = 0, mo = 0, dy = 0, hr = 0, mn = 0, sc = 0;
+				const int n = std::sscanf(s.c_str(), "%d-%d-%dT%d:%d:%d", &yr, &mo, &dy, &hr, &mn, &sc);
 				if (n < 6 || yr < 2020 || yr > 2200 || mo < 1 || mo > 12 || dy < 1 || dy > 31 ||
 				    hr < 0 || hr > 23 || mn < 0 || mn > 59 || sc < 0 || sc > 60)
 					return false;
+				int ms = 0;
+				if (const size_t dotPos = s.find('.'); dotPos != std::string::npos)
+				{
+					int scale = 100;
+					for (size_t idx = dotPos + 1; idx < s.size() && scale >= 1; ++idx)
+					{
+						const unsigned char ch = static_cast<unsigned char>(s[idx]);
+						if (ch < '0' || ch > '9')
+							break;
+						ms += static_cast<int>(ch - '0') * scale;
+						scale /= 10;
+					}
+				}
 				int y = yr - (mo <= 2 ? 1 : 0);
 				const int era = (y >= 0 ? y : y - 399) / 400;
 				const unsigned yoe = static_cast<unsigned>(y - era * 400);

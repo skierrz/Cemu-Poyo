@@ -950,6 +950,16 @@ namespace Smash4Online
 		}
 		if (PoyoBridge::VerifyGuestSig4(0x028AD898u, { 0x7C0802A6u, 0x90010004u, 0x9421FFB0u, 0x3D801049u }))
 			PoyoBridge::RegisterGuestHook(0x028AD898u, &HookCssBtn02Click, nullptr, false);
+		if (PoyoBridge::VerifyGuestSig4(kVaCssStockNumberClick, { 0x7C0802A6u, 0x90010004u, 0x9421FFE0u, 0x3D601049u }))
+			PoyoBridge::RegisterGuestHook(kVaCssStockNumberClick, &HookCssStockDecClick, nullptr, false);
+		if (PoyoBridge::VerifyGuestSig4(kVaCssStockDecClick, { 0x7C0802A6u, 0x90010004u, 0x9421FFB0u, 0x3D601049u }))
+			PoyoBridge::RegisterGuestHook(kVaCssStockDecClick, &HookCssStockDecClick, nullptr, false);
+		if (PoyoBridge::VerifyGuestSig4(kVaCssStockIncClick, { 0x7C0802A6u, 0x90010004u, 0x9421FFB0u, 0x3CA01049u }))
+			PoyoBridge::RegisterGuestHook(kVaCssStockIncClick, &HookCssStockIncClick, nullptr, false);
+		if (PoyoBridge::VerifyGuestSig4(kVaCssSetupStockStepper, { 0x7C0802A6u, 0x9421FFC0u, 0x93C10038u, 0x7C7E1B78u }))
+			g_hasCssSetupStockStepper = true;
+		if (PoyoBridge::VerifyGuestSig4(kVaCssBtnSetEnabled, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }))
+			g_hasCssBtnSetEnabled = true;
 		if (PoyoBridge::VerifyGuestSig4(0x028AB1B8u, { 0x7C0802A6u, 0x90010004u, 0x9421FFB0u, 0x3D801049u }))
 			PoyoBridge::RegisterGuestHook(0x028AB1B8u, &HookCssBtn08Click, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(0x02051650u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }))
@@ -1086,7 +1096,7 @@ namespace Smash4Online
 			PoyoBridge::VerifyGuestSig4(kVaFixedStrDtor, { 0x2C030000u, 0x4D820020u, 0x548007FFu, 0x4D820020u });
 		// Native CSS Lumen polish (btn_08 wrench, panel nothing/ctr, win counter)
 		if (PoyoBridge::VerifyGuestSig4(0x028AB270u, { 0x7C0802A6u, 0x9421FFF0u, 0x93C10008u, 0x93E1000Cu }))
-			PoyoBridge::RegisterGuestHook(0x028AB270u, &HookBtn08CustomWidgetRefresh, nullptr, true);
+			PoyoBridge::RegisterGuestHook(0x028AB270u, &HookBtn08CustomWidgetRefresh, nullptr, false);
 		if (PoyoBridge::VerifyGuestSig4(0x028BAF80u, { 0x9421FFD8u, 0x7C0802A6u, 0xBF610014u, 0x7C7E1B79u }))
 			PoyoBridge::RegisterGuestHook(0x028BAF80u, &HookPanelNothingCtrCtor, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(0x028BC764u, { 0x7C0802A6u, 0x9421FFE8u, 0x93E10014u, 0x7C7F1B78u }))
@@ -1124,6 +1134,9 @@ namespace Smash4Online
 			memory_isAddressRangeAccessible(kVaLumenSetY, 16u) &&
 			memory_isAddressRangeAccessible(kVaLumenSetScaleX, 16u) &&
 			memory_isAddressRangeAccessible(kVaLumenSetScaleY, 16u);
+		g_hasLumenTimelineFlush =
+			PoyoBridge::VerifyGuestSig4(kVaDisplayListClear, { 0x7C0802A6u, 0x9421FFE8u, 0x93C10010u, 0x93810008u }) &&
+			PoyoBridge::VerifyGuestSig4(kVaMovieClipRebuildFrame, { 0x9421FFE0u, 0x7C0802A6u, 0xBF410008u, 0x7C7E1B78u });
 		if (PoyoBridge::VerifyGuestSig4(kVaUiSfxPlay, { 0x80630000u, 0x4BFFFD84u, 0x9421FF70u, 0x7C0802A6u }))
 			g_hasUiSfxPlay = true;
 		if (PoyoBridge::VerifyGuestSig4(kVaUiSfxRelease, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x93C10008u }))

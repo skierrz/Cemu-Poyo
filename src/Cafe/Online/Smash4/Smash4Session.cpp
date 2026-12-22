@@ -565,7 +565,7 @@ namespace Smash4Online
 				}
 			}
 
-			// Milestone 3: Room summary (matches docs/design/rooms.md — hides code when Invite-only)
+			// Milestone 3: Room summary (matches docs/design/rooms.md - hides code when Invite-only)
 			const auto room = GetEffectiveRoomSnapshot();
 			out.roomSnapshot = room;
 			if (room.inRoom || room.joining)
@@ -581,7 +581,7 @@ namespace Smash4Online
 					const std::string codeStr = (!room.inviteOnly && !room.code.empty()) ? (" " + room.code) : " (Invite Only)";
 					out.roomSummary = "Room" + codeStr + " [" + std::to_string(occ) + "/" + std::to_string(std::max(openCnt, 2)) + ", " + std::to_string(rdy) + " ready]";
 					if (!room.statusText.empty())
-						out.roomSummary += " — " + room.statusText;
+						out.roomSummary += " - " + room.statusText;
 				}
 				else
 				{
@@ -766,9 +766,9 @@ namespace Smash4Online
 				}
 			}
 			const char* boLbl = (out.roomRules.bestOf == 3) ? "Bo3" : (out.roomRules.bestOf == 5 ? "Bo5" : (out.roomRules.bestOf == 7 ? "Bo7" : "Free Play"));
-			out.roomRulesSummaryTag = std::string(boLbl) + " · " + std::to_string(out.roomRules.stocks) + "st " +
+			out.roomRulesSummaryTag = std::string(boLbl) + " | " + std::to_string(out.roomRules.stocks) + "st " +
 				std::to_string(out.roomRules.timeMinutes) + "m" +
-				(!rm.ruleset.name.empty() ? (" · " + rm.ruleset.name) : "");
+				(!rm.ruleset.name.empty() ? (" | " + rm.ruleset.name) : "");
 			if (rm.hostSlot >= 0 && rm.hostSlot < static_cast<int>(rm.slots.size()) && !rm.slots[rm.hostSlot].name.empty())
 				out.roomHostTag = "Host: " + rm.slots[rm.hostSlot].name;
 			else if (rm.isHost)

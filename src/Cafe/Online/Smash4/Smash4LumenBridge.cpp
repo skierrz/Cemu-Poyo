@@ -721,10 +721,27 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookBtn08CustomWidgetRefresh(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
-		if (ctx.gpr[3] >= 0x10000000u)
+		const uint32_t w = ctx.gpr[3];
+		if (w >= 0x10000000u)
 		{
-			g_btn08Widget.store(ctx.gpr[3], std::memory_order_release);
+			g_btn08Widget.store(w, std::memory_order_release);
 			g_btn08RefreshEpoch.fetch_add(1u, std::memory_order_acq_rel);
+			bool isOnlineCss = false;
+			std::string line2Copy;
+			{
+				std::lock_guard lk(g_mtx);
+				isOnlineCss = g_onlineCssSession;
+				line2Copy = g_cssHeaderLine2;
+			}
+			if (isOnlineCss && Smash4Theme::GetCssChromePlan().useNativeBtn08)
+			{
+				if (memory_isAddressRangeAccessible(w + 0x20u, 1u))
+					WriteU8(w + 0x20u, 0u); // keep bright white btn_07 active
+				ApplyNativeBtn08Repurpose(ctx, w, line2Copy);
+				// Suppress vanilla gotoAndStop("custom_%d") so Lumen never queues a deferred
+				// timeline rebuild that resurrects the wrench on Frame 0, rule changes, or hover!
+				return PoyoBridge::GuestHookAction::Return;
+			}
 		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
@@ -784,6 +801,19 @@ namespace Smash4Online::Detail
 		const uint32_t dlVa = customMc + kMovieClipDisplayListOff;
 		if (!memory_isAddressRangeAccessible(dlVa + kDisplayListTimelineVecOff, 4u))
 			return;
+		// Flush any queued Lumen deferred timeline rebuild synchronously (exact MovieClip::update
+		// 0x0325F850..0x0325F860 sequence) so our wrench-hide and Line-2 transform apply to the
+		// final children BEFORE Lumen renders even Frame 0.
+		if (g_hasLumenTimelineFlush &&
+		    memory_isAddressRangeAccessible(customMc + kMovieClipNeedsTimelineSyncOff, 1u) &&
+		    ReadU8(customMc + kMovieClipNeedsTimelineSyncOff) != 0u)
+		{
+			const uint32_t fsr3 = ctx.gpr[3];
+			WriteU8(customMc + kMovieClipNeedsTimelineSyncOff, 0u);
+			PoyoBridge::CallGuest(ctx, kVaDisplayListClear, dlVa);
+			PoyoBridge::CallGuest(ctx, kVaMovieClipRebuildFrame, customMc);
+			ctx.gpr[3] = fsr3;
+		}
 		const uint32_t vecVa = ReadBE32(dlVa + kDisplayListTimelineVecOff);
 		if (vecVa < 0x10000000u || !memory_isAddressRangeAccessible(vecVa, 12u))
 			return;

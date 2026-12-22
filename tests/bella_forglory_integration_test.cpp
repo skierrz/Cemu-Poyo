@@ -37,6 +37,7 @@ namespace fs = std::filesystem;
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -282,6 +283,30 @@ namespace
 			BFG_CHECK(lr.at("id").get<std::string>() == "ipc-unranked-1");
 			BFG_CHECK(lr.at("result").get<std::string>() == "accepted");
 			BFG_CHECK(lr.at("status").get<std::string>() == "accepted");
+		}
+
+		// Launcher IPC: ISO-8601 1-digit fractional seconds (.5Z == 500ms, NOT 5ms!)
+		{
+			const auto nowSec = std::chrono::time_point_cast<std::chrono::seconds>(std::chrono::system_clock::now());
+			const std::time_t freshT = std::chrono::system_clock::to_time_t(nowSec - std::chrono::seconds(119));
+			std::tm utcTm{};
+#if defined(_WIN32)
+			gmtime_s(&utcTm, &freshT);
+#else
+			gmtime_r(&freshT, &utcTm);
+#endif
+			char isoBuf[64]{};
+			std::snprintf(isoBuf, sizeof(isoBuf), "%04d-%02d-%02dT%02d:%02d:%02d.5Z",
+				utcTm.tm_year + 1900, utcTm.tm_mon + 1, utcTm.tm_mday,
+				utcTm.tm_hour, utcTm.tm_min, utcTm.tm_sec);
+			const uint8_t prevSeq = BrawlOnlineCore::GetRoomSnapshot().launcherDirectSeq;
+			{
+				std::ofstream jf(tmpDir / "join-room.json", std::ios::out | std::ios::binary | std::ios::trunc);
+				jf << R"({"id":"ipc-iso-frac-1","kind":"queue","queue":"unranked","createdAt":")" << isoBuf << R"("})";
+			}
+			ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+			BFG_CHECK(BrawlOnlineCore::GetRoomSnapshot().launcherDirectSeq == static_cast<uint8_t>(prevSeq + 1u));
+			BFG_CHECK(ForGloryOnline::CoreBackend::GetLastIpcStatus() == "accepted");
 		}
 
 		// Launcher IPC: twos / unranked_2v2 maps to queue=3 (SearchMode::Twos), NOT Unranked 1v1!

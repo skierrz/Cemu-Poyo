@@ -1,6 +1,7 @@
 #include "Cafe/Online/Smash4/Smash4Theme.h"
 
 #include "Cafe/Filesystem/fsc.h"
+#include "Cafe/GraphicPack/GraphicPack2.h"
 #include "Common/CafeString.h"
 #include "imgui/imgui_extension.h"
 #include "util/helpers/helpers.h"
@@ -410,15 +411,24 @@ namespace
 			const int gh = ReadLE16(fgb.data() + o + 22);
 			if (gw <= 0 || gh <= 0)
 				continue;
-			const int dw = std::max(1, static_cast<int>(std::lround(static_cast<float>(gw) * scale)));
+			int dw = std::max(1, static_cast<int>(std::lround(static_cast<float>(gw) * scale)));
 			const int dh = std::max(1, static_cast<int>(std::lround(static_cast<float>(gh) * scale)));
+			float finalAdv = adv * scale;
+			// Nintendo's Japanese Folk display font draws ASCII '-' (0x2D) at en-dash width.
+			// Condense only Folk's wide '-' horizontally to crisp standard ASCII hyphen proportions.
+			if (!isExtraIcons && cp == 0x2Du && targetSize >= 32.0f && static_cast<float>(dw) > targetSize * 0.36f)
+			{
+				dw = std::max(2, static_cast<int>(std::lround(static_cast<float>(dw) * 0.52f)));
+				finalAdv = std::max(static_cast<float>(dw) + std::max(2.0f, static_cast<float>(bearX) * scale * 2.0f),
+					finalAdv * 0.56f);
+			}
 			PackedGlyph pg;
 			pg.cp = cp;
 			pg.w = dw;
 			pg.h = dh;
 			pg.bearX = static_cast<float>(bearX) * scale;
 			pg.bearY = static_cast<float>(bearY) * scale;
-			pg.advance = adv * scale;
+			pg.advance = finalAdv;
 			DownsampleGlyphRgba(atlas, gx, gy, gw, gh, dw, dh, pg.rgba);
 			out.glyphs.push_back(std::move(pg));
 		}
@@ -665,6 +675,7 @@ namespace
 	Smash4Online::CssChromePlan g_cssChromePlan{};
 	std::atomic<bool> g_cssMetricsProbed{ false };
 	std::atomic<bool> g_cssMetricsFromPatch{ false };
+	std::atomic<uint64_t> g_cssMetricsPackSig{ UINT64_MAX };
 	ExtractedBitmapFont g_folkDisplay;
 	ExtractedBitmapFont g_gothicBody;
 	ExtractedBitmapFont g_gothicSmall;
@@ -674,11 +685,33 @@ namespace
 	std::atomic<bool> g_fontsRegisteredInAtlas{ false };
 	std::thread g_loaderThread;
 
+	uint64_t ComputeActiveGraphicPackSig() noexcept
+	{
+		const auto& packs = GraphicPack2::GetActiveGraphicPacks();
+		uint64_t h = 14695981039346656037ULL ^ static_cast<uint64_t>(packs.size());
+		for (const auto& p : packs)
+		{
+			if (!p)
+				continue;
+			const std::string& name = p->GetName();
+			for (unsigned char c : name)
+			{
+				h ^= c;
+				h *= 1099511628211ULL;
+			}
+			h ^= 0xFFu;
+			h *= 1099511628211ULL;
+		}
+		return h;
+	}
+
 	void ProbeCharaLmHeaderMetrics(const std::unordered_map<std::string, ResEntry>* resMap,
 	                               const std::unordered_map<uint32_t, LsEntry>* lsMap)
 	{
 		std::lock_guard probeLk(g_probeMtx);
+		const uint64_t packSig = ComputeActiveGraphicPackSig();
 		if (g_cssMetricsProbed.load(std::memory_order_acquire) &&
+		    g_cssMetricsPackSig.load(std::memory_order_acquire) == packSig &&
 		    (resMap == nullptr || g_cssMetricsFromPatch.load(std::memory_order_acquire)))
 			return;
 		Smash4Online::CssHeaderLayoutMetrics metrics{};
@@ -686,12 +719,12 @@ namespace
 		bool fromPatch = false;
 		const char* sourceTag = "fallback-vanilla";
 
-		// Priority 1: Active mod/patch overrides in FSC (loose .lm or packed patch archive).
+		// Priority 1: Active mod/patch overrides in FSC (US localized data(us_en) overrides generic data).
 		static constexpr const char* kPatchCandidates[] = {
-			"/vol/content/patch/data/ui/lumen/chara/chara.lm",
-			"/vol/content/patch/data/ui/lumen/chara/packed",
 			"/vol/content/patch/data(us_en)/ui/lumen/chara/chara.lm",
 			"/vol/content/patch/data(us_en)/ui/lumen/chara/packed",
+			"/vol/content/patch/data/ui/lumen/chara/chara.lm",
+			"/vol/content/patch/data/ui/lumen/chara/packed",
 		};
 		for (const char* path : kPatchCandidates)
 		{
@@ -729,12 +762,13 @@ namespace
 			g_cssHeaderMetrics = metrics;
 			g_cssChromePlan = plan;
 		}
+		g_cssMetricsPackSig.store(packSig, std::memory_order_release);
 		g_cssMetricsFromPatch.store(fromPatch, std::memory_order_release);
 		g_cssMetricsProbed.store(true, std::memory_order_release);
 
 		cemuLog_log(LogType::Force,
-			"[Smash4Theme] CSS header layout ({}, parsed={}): mode={} btn08Bg={}x{}(ng={}) line1={}x{} line2={}x{} rightMargin={:.3f}",
-			sourceTag, parsed ? 1 : 0, static_cast<unsigned>(plan.mode),
+			"[Smash4Theme] CSS header layout ({}, parsed={}, packs={}): mode={} btn08Bg={}x{}(ng={}) line1={}x{} line2={}x{} rightMargin={:.3f}",
+			sourceTag, parsed ? 1 : 0, GraphicPack2::GetActiveGraphicPacks().size(), static_cast<unsigned>(plan.mode),
 			static_cast<int>(metrics.Btn08BgWidth()), static_cast<int>(metrics.Btn08BgHeight()),
 			metrics.btn08BgGraphicCount,
 			static_cast<int>(metrics.btn08Line1W), static_cast<int>(metrics.btn08Line1H),
@@ -1010,7 +1044,8 @@ const Palette& GetPalette() noexcept
 
 Smash4Online::CssHeaderLayoutMetrics GetCssHeaderLayoutMetrics() noexcept
 {
-	if (!g_cssMetricsProbed.load(std::memory_order_acquire))
+	if (!g_cssMetricsProbed.load(std::memory_order_acquire) ||
+	    g_cssMetricsPackSig.load(std::memory_order_acquire) != ComputeActiveGraphicPackSig())
 		ProbeCharaLmHeaderMetrics(nullptr, nullptr);
 	std::lock_guard lk(g_mtx);
 	return g_cssHeaderMetrics;
@@ -1018,7 +1053,8 @@ Smash4Online::CssHeaderLayoutMetrics GetCssHeaderLayoutMetrics() noexcept
 
 Smash4Online::CssChromePlan GetCssChromePlan() noexcept
 {
-	if (!g_cssMetricsProbed.load(std::memory_order_acquire))
+	if (!g_cssMetricsProbed.load(std::memory_order_acquire) ||
+	    g_cssMetricsPackSig.load(std::memory_order_acquire) != ComputeActiveGraphicPackSig())
 		ProbeCharaLmHeaderMetrics(nullptr, nullptr);
 	std::lock_guard lk(g_mtx);
 	return g_cssChromePlan;

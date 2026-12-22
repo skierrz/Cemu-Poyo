@@ -296,10 +296,10 @@ namespace
 		return cur;
 	}
 
-	// ---- Shared Understated BrawlOnline Modal Card Shell ----
+	// ---- Shared Nintendo Smash 4 Wii U Obsidian Modal Shell ----
 	void RenderModalCardShell(const ViewportCtx& v, float cx, float cy, float w, float h,
 	                          const std::string& title, const std::string& subtitle,
-	                          ImU32 accentCol, ImU32 borderCol,
+	                          ImU32 /*accentCol*/, ImU32 /*borderCol*/,
 	                          float& contentX0, float& contentY0, float& innerW)
 	{
 		const float x0 = std::round(cx - w * 0.5f);
@@ -307,41 +307,69 @@ namespace
 		const float x1 = x0 + w;
 		const float y1 = y0 + h;
 		const float pad = 22.0f * v.sc;
-		const float radius = std::round(12.0f * v.sc);
+		const float radius = std::round(8.0f * v.sc);
 
 		// Subtle full-viewport dim backdrop
-		v.dl->AddRectFilled(ImVec2(v.gx, v.gy), ImVec2(v.gx + v.gw, v.gy + v.gh), IM_COL32(6, 7, 11, 138));
+		v.dl->AddRectFilled(ImVec2(v.gx, v.gy), ImVec2(v.gx + v.gw, v.gy + v.gh), IM_COL32(6, 7, 11, 142));
 
 		const auto& pal = Pal();
-		AddTranslucentCard(v.dl, ImVec2(x0, y0), ImVec2(x1, y1), radius, v.sc,
-			pal.cardFill, borderCol, std::max(1.0f, v.sc));
+		const ImU32 obsidianFill = IM_COL32(18, 20, 27, 246);
+		const ImU32 headerFill = IM_COL32(12, 14, 20, 248);
+		const ImU32 frameBlack = IM_COL32(7, 8, 12, 255);
+		const ImU32 metallicRim = IM_COL32(204, 214, 232, 112);
 
-		// Subtle Smash 4 inner bevel rim
-		v.dl->AddRect(ImVec2(x0 + 1.0f, y0 + 1.0f), ImVec2(x1 - 1.0f, y1 - 1.0f),
-			FadeColor(pal.cardBevel, 0.30f), std::max(0.0f, radius - 1.0f), 0, 1.0f);
-
-		// Understated thin accent strip inset along top edge
-		const float accentH = std::max(2.0f, std::round(2.5f * v.sc));
-		v.dl->AddRectFilled(
-			ImVec2(x0 + radius, y0 + 1.0f),
-			ImVec2(x1 - radius, y0 + 1.0f + accentH),
-			FadeColor(accentCol, 0.90f), accentH * 0.5f);
+		// Soft outer elevation shadow + sleek dark obsidian body + Smash 4 black ink outer frame
+		AddSoftShadowRect(v.dl, ImVec2(x0, y0), ImVec2(x1, y1), radius, v.sc, 1.0f);
+		v.dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), obsidianFill, radius);
 
 		const float titleSz = v.bigSz * 0.88f;
 		const float titleY = y0 + 18.0f * v.sc;
-		AddShadowText(v.dl, v.big, titleSz, ImVec2(x0 + pad, titleY), pal.textPrimary, title.c_str());
-
 		float headerBottom = titleY + titleSz;
 		if (!subtitle.empty())
 		{
 			const float subSz = v.tinySz * 0.96f;
-			const float subY = headerBottom + 4.0f * v.sc;
-			v.dl->AddText(v.tiny, subSz, ImVec2(std::round(x0 + pad), std::round(subY)), pal.textSecondary, subtitle.c_str());
-			headerBottom = subY + subSz;
+			headerBottom += 4.0f * v.sc + subSz;
 		}
+		const float divY = std::round(headerBottom + 13.0f * v.sc);
 
-		const float divY = headerBottom + 12.0f * v.sc;
-		v.dl->AddLine(ImVec2(x0 + pad, divY), ImVec2(x1 - pad, divY), pal.divider, 1.0f);
+		// Recessed obsidian header band with Smash 4's exact +20 deg metallic corner facet
+		v.dl->PushClipRect(ImVec2(x0 + 1.0f, y0 + 1.0f), ImVec2(x1 - 1.0f, divY), true);
+		v.dl->AddRectFilled(ImVec2(x0 + 1.0f, y0 + 1.0f), ImVec2(x1 - 1.0f, divY), headerFill, radius, ImDrawFlags_RoundCornersTop);
+		const float hdrH = std::max(1.0f, divY - y0);
+		const float slashDx = std::round(hdrH * 0.36397f); // Exact +20 deg Smash 4 parallel slash
+		const float facetW = std::round(w * 0.24f);
+		ImVec2 facet[4] = {
+			ImVec2(x1 - facetW + slashDx, y0 + 1.0f),
+			ImVec2(x1 - 1.0f, y0 + 1.0f),
+			ImVec2(x1 - 1.0f, divY),
+			ImVec2(x1 - facetW, divY),
+		};
+		v.dl->AddConvexPolyFilled(facet, 4, IM_COL32(255, 255, 255, 11));
+		v.dl->AddRectFilledMultiColor(
+			ImVec2(x0 + 1.0f, y0 + 1.0f),
+			ImVec2(x1 - 1.0f, y0 + std::min(hdrH, 24.0f * v.sc)),
+			IM_COL32(255, 255, 255, 14), IM_COL32(255, 255, 255, 14),
+			IM_COL32(255, 255, 255, 0), IM_COL32(255, 255, 255, 0));
+		v.dl->PopClipRect();
+
+		// Crisp Smash 4 double-line metallic bevel divider (silver highlight over black ink)
+		v.dl->AddLine(ImVec2(x0 + 2.0f, divY), ImVec2(x1 - 2.0f, divY), IM_COL32(150, 162, 184, 72), 1.0f);
+		v.dl->AddLine(ImVec2(x0 + 2.0f, divY + 1.0f), ImVec2(x1 - 2.0f, divY + 1.0f), frameBlack, 1.0f);
+
+		// Metallic silver inner rim + crisp 2px Smash 4 black ink outer outline (zero colored top strip)
+		v.dl->AddRect(ImVec2(x0 + 1.5f, y0 + 1.5f), ImVec2(x1 - 1.5f, y1 - 1.5f),
+			metallicRim, std::max(0.0f, radius - 1.5f), 0, 1.0f);
+		v.dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1),
+			frameBlack, radius, 0, std::max(2.0f, 2.2f * v.sc));
+
+		AddShadowText(v.dl, v.big, titleSz, ImVec2(x0 + pad, titleY), IM_COL32(246, 248, 252, 255), title.c_str());
+
+		if (!subtitle.empty())
+		{
+			const float subSz = v.tinySz * 0.96f;
+			const float subY = titleY + titleSz + 4.0f * v.sc;
+			v.dl->AddText(v.tiny, subSz, ImVec2(std::round(x0 + pad), std::round(subY)), pal.textSecondary, subtitle.c_str());
+		}
 
 		contentX0 = x0 + pad;
 		contentY0 = divY + 14.0f * v.sc;
@@ -358,15 +386,15 @@ namespace
 		const float modalW = std::clamp(v.gw * 0.36f, 380.0f, 560.0f);
 		const float titleSz = v.bigSz * 0.88f;
 		const float subSz = v.tinySz * 0.96f;
-		const float hdrH = 18.0f * v.sc + titleSz + 4.0f * v.sc + subSz + 12.0f * v.sc + 14.0f * v.sc;
+		const float hdrH = 18.0f * v.sc + titleSz + 4.0f * v.sc + subSz + 13.0f * v.sc + 14.0f * v.sc;
 		const float rowH = std::clamp(v.gh * 0.088f, 52.0f, 76.0f);
 		const float rowGap = 10.0f * v.sc;
-		const float footerH = 38.0f * v.sc;
-		const float modalH = hdrH + 3.0f * rowH + 2.0f * rowGap + 14.0f * v.sc + footerH;
+		const float footerH = 42.0f * v.sc;
+		const float modalH = hdrH + 3.0f * rowH + 2.0f * rowGap + 16.0f * v.sc + footerH;
 
 		float cx0 = 0.0f, cy0 = 0.0f, innerW = 0.0f;
 		RenderModalCardShell(v, v.px(0.50f), v.py(0.50f), modalW, modalH,
-			title, subtitle, pal.accentBlue, pal.cardBorder, cx0, cy0, innerW);
+			title, subtitle, 0u, 0u, cx0, cy0, innerW);
 
 		// Keep indices aligned with Smash4Online.h: 0=Direct 1v1, 1=Create Room, 2=Join Room
 		const char* titles[3] = { "Direct 1v1", "Create Room (2-4P)", "Join Room" };
@@ -375,7 +403,6 @@ namespace
 			"Host a 2-4 player rollback room",
 			"Enter a 6-character code to join a friend's room",
 		};
-		const ImU32 accents[3] = { pal.accentUnranked, pal.accentAmber, pal.accentBlue };
 
 		int hovered = -1;
 		ImGui::SetNextWindowPos(ImVec2(cx0, cy0), ImGuiCond_Always);
@@ -402,36 +429,89 @@ namespace
 		ImGui::End();
 		ImGui::PopStyleVar();
 
-		const float rowRad = std::round(8.0f * v.sc);
+		const float rowRad = std::round(6.0f * v.sc);
 		const float rowTitleSz = v.medSz * 0.94f;
 		const float rowDescSz = v.tinySz * 0.94f;
+		const ImU32 frameBlack = IM_COL32(8, 9, 13, 255);
+		const float rowSlashDx = std::round(rowH * 0.36397f); // Exact +20 deg Smash 4 parallel slash
 		for (int i = 0; i < 3; ++i)
 		{
 			const bool sel = (s4.withFriendsCursor == i) || (hovered == i);
-			const float y = cy0 + static_cast<float>(i) * (rowH + rowGap);
-			const ImU32 fill = sel ? pal.cardRowSel : pal.cardRowIdle;
-			const ImU32 brd = sel ? FadeColor(accents[i], 0.80f) : FadeColor(pal.cardBorder, 0.42f);
-			v.dl->AddRectFilled(ImVec2(cx0, y), ImVec2(cx0 + innerW, y + rowH), fill, rowRad);
-			v.dl->AddRect(ImVec2(cx0, y), ImVec2(cx0 + innerW, y + rowH), brd, rowRad, 0, sel ? 1.6f : 1.0f);
+			const float y = std::round(cy0 + static_cast<float>(i) * (rowH + rowGap));
+			const ImVec2 rp0(cx0, y);
+			const ImVec2 rp1(cx0 + innerW, y + rowH);
 
-			const float barW = 3.5f * v.sc;
-			v.dl->AddRectFilled(
-				ImVec2(cx0 + 1.0f, y + 10.0f * v.sc),
-				ImVec2(cx0 + 1.0f + barW, y + rowH - 10.0f * v.sc),
-				FadeColor(accents[i], sel ? 0.95f : 0.50f), barW * 0.5f);
+			// Clean monochrome Smash-arcade option tile (ZERO colored vertical left accent bars!)
+			v.dl->PushClipRect(rp0, rp1, true);
+			if (sel)
+			{
+				v.dl->AddRectFilledMultiColor(
+					rp0, rp1,
+					IM_COL32(66, 73, 90, 248), IM_COL32(66, 73, 90, 248),
+					IM_COL32(44, 50, 64, 248), IM_COL32(44, 50, 64, 248));
+				// Subtle Smash 4 +20 deg diagonal metallic highlight slice on focused tile
+				const float sliceW = std::round(innerW * 0.14f);
+				ImVec2 slice[4] = {
+					ImVec2(rp1.x - sliceW + rowSlashDx, rp0.y),
+					ImVec2(rp1.x, rp0.y),
+					ImVec2(rp1.x, rp1.y),
+					ImVec2(rp1.x - sliceW, rp1.y),
+				};
+				v.dl->AddConvexPolyFilled(slice, 4, IM_COL32(255, 255, 255, 20));
+			}
+			else
+			{
+				v.dl->AddRectFilledMultiColor(
+					rp0, rp1,
+					IM_COL32(31, 35, 45, 238), IM_COL32(31, 35, 45, 238),
+					IM_COL32(24, 27, 35, 238), IM_COL32(24, 27, 35, 238));
+			}
+			// Subtle top inner specular sheen
+			v.dl->AddLine(ImVec2(rp0.x + 2.0f, rp0.y + 1.0f), ImVec2(rp1.x - 2.0f, rp0.y + 1.0f),
+				sel ? IM_COL32(255, 255, 255, 68) : IM_COL32(255, 255, 255, 18), 1.0f);
+			v.dl->PopClipRect();
+
+			// Crisp Smash 4 outer ink border + pure white/silver focus border on selected row
+			if (sel)
+			{
+				v.dl->AddRect(ImVec2(rp0.x - 1.0f, rp0.y - 1.0f), ImVec2(rp1.x + 1.0f, rp1.y + 1.0f),
+					frameBlack, rowRad + 1.0f, 0, std::max(2.0f, 2.2f * v.sc));
+				v.dl->AddRect(rp0, rp1, IM_COL32(242, 246, 255, 250), rowRad, 0, std::max(1.8f, 2.0f * v.sc));
+			}
+			else
+			{
+				v.dl->AddRect(rp0, rp1, frameBlack, rowRad, 0, std::max(1.4f, 1.5f * v.sc));
+				v.dl->AddRect(ImVec2(rp0.x + 1.0f, rp0.y + 1.0f), ImVec2(rp1.x - 1.0f, rp1.y - 1.0f),
+					IM_COL32(150, 160, 180, 38), std::max(0.0f, rowRad - 1.0f), 0, 1.0f);
+			}
 
 			const float textX = cx0 + 18.0f * v.sc;
 			const float textBlockH = rowTitleSz + 4.0f * v.sc + rowDescSz;
 			const float textTop = y + (rowH - textBlockH) * 0.5f;
 			AddShadowText(v.dl, v.big, rowTitleSz, ImVec2(textX, textTop),
-				sel ? IM_COL32(255, 255, 255, 255) : pal.textPrimary, titles[i]);
+				sel ? IM_COL32(255, 255, 255, 255) : IM_COL32(226, 232, 242, 255), titles[i]);
 			v.dl->AddText(v.tiny, rowDescSz, ImVec2(std::round(textX), std::round(textTop + rowTitleSz + 4.0f * v.sc)),
-				sel ? pal.textPrimary : pal.textSecondary, descs[i]);
+				sel ? IM_COL32(224, 230, 242, 255) : pal.textSecondary, descs[i]);
+
+			// Clean white Nintendo right-pointing selection chevron on the focused row
+			if (sel)
+			{
+				const float chevR = std::round(5.5f * v.sc);
+				const float chevX = rp1.x - 18.0f * v.sc;
+				const float chevY = y + rowH * 0.5f;
+				v.dl->AddTriangleFilled(
+					ImVec2(chevX - chevR * 0.7f, chevY - chevR),
+					ImVec2(chevX + chevR * 0.8f, chevY),
+					ImVec2(chevX - chevR * 0.7f, chevY + chevR),
+					IM_COL32(246, 248, 255, 240));
+			}
 		}
 
-		// Subtle controller hints footer
-		const float fy = cy0 + 3.0f * rowH + 2.0f * rowGap + 14.0f * v.sc;
-		const float fSz = v.tinySz * 0.90f;
+		// Recessed Smash 4 controller hints footer with crisp runtime-extracted A/B/D-Pad glyphs
+		const float divFootY = std::round(cy0 + 3.0f * rowH + 2.0f * rowGap + 12.0f * v.sc);
+		v.dl->AddLine(ImVec2(cx0, divFootY), ImVec2(cx0 + innerW, divFootY), IM_COL32(150, 162, 184, 48), 1.0f);
+		const float fy = divFootY + 11.0f * v.sc;
+		const float fSz = v.tinySz * 0.92f;
 		float fx = cx0;
 		fx = DrawHintToken(v, fx, fy, "D-Pad", pal.cardRowSel, "Move", pal.textSecondary, fSz);
 		fx = DrawHintToken(v, fx, fy, "A", pal.accentUnranked, "Confirm", pal.textSecondary, fSz);
@@ -1277,7 +1357,10 @@ namespace
 			const float contentW = std::max(40.0f, (bx1 - padR - badgeW) - contentX0);
 
 			v.dl->PushClipRect(ImVec2(contentX0, by0), ImVec2(bx1 - padR, by0 + bh), true);
-			const float l1Sz = std::clamp(bh * 0.25f, 11.0f, v.tinySz);
+			float l1Sz = std::clamp(bh * 0.28f, 12.0f, v.smallSz * 0.90f);
+			const ImVec2 l1Raw = v.tiny->CalcTextSizeA(l1Sz, FLT_MAX, 0.0f, s4.cssHeaderLine1.c_str());
+			if (l1Raw.x > contentW && l1Raw.x > 1.0f)
+				l1Sz = std::max(10.0f, l1Sz * (contentW / l1Raw.x));
 			float l2Sz = std::clamp(bh * 0.42f, 14.0f, v.medSz);
 			const ImVec2 l2Raw = v.big->CalcTextSizeA(l2Sz, FLT_MAX, 0.0f, s4.cssHeaderLine2.c_str());
 			if (l2Raw.x > contentW && l2Raw.x > 1.0f)
@@ -1291,12 +1374,12 @@ namespace
 			if (!s4.cssHeaderLine1.empty())
 			{
 				const float x1 = std::round(contentX0 + std::max(0.0f, (contentW - l1SzPx.x) * 0.5f));
-				AddShadowText(v.dl, v.tiny, l1Sz, ImVec2(x1, yStart), pal.textSecondary, s4.cssHeaderLine1.c_str());
+				AddShadowText(v.dl, v.tiny, l1Sz, ImVec2(x1, yStart), IM_COL32(230, 236, 246, 255), s4.cssHeaderLine1.c_str());
 			}
 			if (!s4.cssHeaderLine2.empty())
 			{
 				const float x2 = std::round(contentX0 + std::max(0.0f, (contentW - l2SzPx.x) * 0.5f));
-				AddShadowText(v.dl, v.big, l2Sz, ImVec2(x2, yStart + l1SzPx.y + 1.0f * v.sc), pal.textPrimary, s4.cssHeaderLine2.c_str());
+				AddShadowText(v.dl, v.big, l2Sz, ImVec2(x2, yStart + l1SzPx.y + 1.0f * v.sc), IM_COL32(255, 255, 255, 255), s4.cssHeaderLine2.c_str());
 			}
 			v.dl->PopClipRect();
 

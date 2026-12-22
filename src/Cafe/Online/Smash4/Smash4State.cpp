@@ -165,6 +165,9 @@ namespace Smash4Online::Detail
 	bool g_hasLumenMcGetChildByPath = false;
 	bool g_hasLayoutGetMovieClip = false;
 	bool g_hasLumenTimelineTransform = false;
+	bool g_hasLumenTimelineFlush = false;
+	bool g_hasCssSetupStockStepper = false;
+	bool g_hasCssBtnSetEnabled = false;
 	bool g_hasNativePopup = false;
 	std::atomic<bool> g_inNativeRuleFlow{ false };
 	std::atomic<bool> g_pendingOpenNativeRules{ false };
@@ -225,6 +228,9 @@ namespace Smash4Online::Detail
 	std::unordered_set<std::string> g_loggedCssTextCalls;
 	int8_t g_activePanelWidgetSlot = -1;
 	int g_cssLastTeamModeApplied = -1; // -1=unknown, 0=FFA, 1=Teams
+	int g_cssLastHeaderCanEdit = -1;   // -1=unknown, 0=locked/guest, 1=editable/host
+	uint64_t g_cssLastRulesSyncSig = 0u;
+	std::atomic<bool> g_cssNativeRulesDirty{ false };
 	uint32_t g_liveAppStateVa = 0;     // Resolved via sub_02868080(sub_0300266C(0x104D162C))
 	uint32_t g_cssMockVersion = 0;
 	uint32_t g_cssLastMockVersionApplied = 0;
