@@ -1617,37 +1617,88 @@ namespace
 		ForGloryOnline::CoreBackend::SetActive(false);
 		fs::remove_all(tmpDir, ec);
 	}
+
+	// 9. StageSetupBeginCustom modes (StageStrike, AnyonePicks, LoserPicksList)
+	void TestRoomStageChoiceModes()
+	{
+		ForGloryOnline::CoreBackend::SetActive(true);
+		const std::vector<uint16_t> starters = { 1u, 2u, 20u, 29u, 30u };
+		const std::vector<uint16_t> counterpicks = { 39u, 48u };
+
+		// StageStrike (stageChoice == 2): non-empty strikes -> Game 1 is Strike with count=1 for P0.
+		BrawlOnlineCore::StageSetupBeginCustom(0, 3u, starters, counterpicks, { 1u, 2u, 1u }, 2u, true, false, false);
+		{
+			const auto v = BrawlOnlineCore::StageSetupCurrent();
+			BFG_CHECK(v.active);
+			BFG_CHECK(v.type == BrawlOnlineCore::StageStepType::Strike);
+			BFG_CHECK(v.isStriking);
+			BFG_CHECK(v.myTurn);
+			BFG_CHECK(v.count == 1u);
+			BFG_CHECK(v.selectable.size() == 5u);
+		}
+		BrawlOnlineCore::StageSetupEnd();
+
+		// AnyonePicks (stageChoice == 4): anyonePicks=true -> Game 1 is direct Pick for ANY slot.
+		BrawlOnlineCore::StageSetupBeginCustom(1, 0u, starters, counterpicks, {}, 0u, false, true, false);
+		{
+			const auto v = BrawlOnlineCore::StageSetupCurrent();
+			BFG_CHECK(v.active);
+			BFG_CHECK(v.type == BrawlOnlineCore::StageStepType::Pick);
+			BFG_CHECK(!v.isStriking);
+			BFG_CHECK(v.anyonePicks);
+			BFG_CHECK(v.myTurn);
+			BFG_CHECK(BrawlOnlineCore::StageSetupAct(20u));
+			const auto after = BrawlOnlineCore::StageSetupCurrent();
+			BFG_CHECK(after.decidedStage == 20u);
+		}
+		BrawlOnlineCore::StageSetupEnd();
+
+		// LoserPicksList (stageChoice == 1): empty strikes, anyonePicks=false -> Game 1 Pick for actor 0.
+		BrawlOnlineCore::StageSetupBeginCustom(1, 3u, starters, counterpicks, {}, 1u, false, false, false);
+		{
+			const auto v = BrawlOnlineCore::StageSetupCurrent();
+			BFG_CHECK(v.active);
+			BFG_CHECK(v.type == BrawlOnlineCore::StageStepType::Pick);
+			BFG_CHECK(!v.isStriking);
+			BFG_CHECK(!v.myTurn); // localPort=1 waits for actorSlot=0
+		}
+		BrawlOnlineCore::StageSetupEnd();
+		ForGloryOnline::CoreBackend::SetActive(false);
+	}
 } // namespace
 
 int main()
 {
 	try
 	{
-		std::printf("[1/8] TestDynamicScratchArenaNo4xmOverlap...\n");
+		std::printf("[1/9] TestDynamicScratchArenaNo4xmOverlap...\n");
 		std::fflush(stdout);
 		TestDynamicScratchArenaNo4xmOverlap();
-		std::printf("[2/8] TestOnlineMenuChromeAndRankedDenialPolicy...\n");
+		std::printf("[2/9] TestOnlineMenuChromeAndRankedDenialPolicy...\n");
 		std::fflush(stdout);
 		TestOnlineMenuChromeAndRankedDenialPolicy();
-		std::printf("[3/8] TestForGloryCoreBackendContract...\n");
+		std::printf("[3/9] TestForGloryCoreBackendContract...\n");
 		std::fflush(stdout);
 		TestForGloryCoreBackendContract();
-		std::printf("[4/8] TestModRulesetAndSaveUnlockDiskWriteSanitizer...\n");
+		std::printf("[4/9] TestModRulesetAndSaveUnlockDiskWriteSanitizer...\n");
 		std::fflush(stdout);
 		TestModRulesetAndSaveUnlockDiskWriteSanitizer();
-		std::printf("[5/8] TestHardeningP0P1Invariants...\n");
+		std::printf("[5/9] TestHardeningP0P1Invariants...\n");
 		std::fflush(stdout);
 		TestHardeningP0P1Invariants();
-		std::printf("[6/8] TestStubbedRoomTransportAnd2v2Doubles...\n");
+		std::printf("[6/9] TestStubbedRoomTransportAnd2v2Doubles...\n");
 		std::fflush(stdout);
 		TestStubbedRoomTransportAnd2v2Doubles();
-		std::printf("[7/8] TestHostRoomSlotSyncAnd4xmRuleset...\n");
+		std::printf("[7/9] TestHostRoomSlotSyncAnd4xmRuleset...\n");
 		std::fflush(stdout);
 		TestHostRoomSlotSyncAnd4xmRuleset();
-		std::printf("[8/8] TestMiiReplayS4mtAndHandshakeBlob...\n");
+		std::printf("[8/9] TestMiiReplayS4mtAndHandshakeBlob...\n");
 		std::fflush(stdout);
 		TestMiiReplayS4mtAndHandshakeBlob();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 8 SUITES PASSED\n");
+		std::printf("[9/9] TestRoomStageChoiceModes...\n");
+		std::fflush(stdout);
+		TestRoomStageChoiceModes();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 9 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

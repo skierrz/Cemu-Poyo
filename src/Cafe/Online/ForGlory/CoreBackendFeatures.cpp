@@ -104,12 +104,12 @@ namespace ForGloryOnline::CoreBackend
 			v.actorSlot = g_stage.currentActor;
 			v.myTurn = g_stage.anyonePicks || (g_stage.currentActor == g_stage.localPort);
 			v.count = g_stage.stepRemaining;
-			if (g_stage.game == 1u)
+			if (g_stage.game == 1u && !g_stage.anyonePicks && !g_stage.strikePattern.empty())
 			{
 				v.type = BrawlOnlineCore::StageStepType::Strike;
 				v.isStriking = true;
 			}
-			else if (g_stage.stepIdx == 0u && g_stage.bans > 0u)
+			else if (g_stage.game > 1u && g_stage.stepIdx == 0u && g_stage.bans > 0u)
 			{
 				v.type = BrawlOnlineCore::StageStepType::Ban;
 				v.isStriking = true;
@@ -187,7 +187,9 @@ namespace ForGloryOnline::CoreBackend
 			for (uint16_t s : counterpicks)
 				Detail::g_stage.counterpicks.push_back(static_cast<uint8_t>(s & 0xFFu));
 		}
-		if (!strikes.empty())
+		if (anyonePicks)
+			Detail::g_stage.strikePattern.clear();
+		else
 			Detail::g_stage.strikePattern = strikes;
 		Detail::RebuildStageStepLocked();
 	}

@@ -1,5 +1,6 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 #include "Cafe/Online/Smash4/Smash4Theme.h"
+#include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
@@ -409,6 +410,25 @@ namespace Smash4Online::Detail
 			ApplyPostBuildMatchSetup(setupCopy);
 			cemuLog_log(LogType::Force, "[Smash4Online] MeleeLocalSequenceScene::LaunchMelee fired (stage={} form={} seed=0x{:016x})",
 				setupCopy.stageId, setupCopy.stageForm, setupCopy.matchSeed);
+			// Guard synced team bytes against mod patches hooked inside LaunchMelee (e.g. PortColors _pcrForce at 0x02177310).
+			if (memory_isAddressRangeAccessible(0x02177310u, 4u) && ReadBE32(0x02177310u) != 0x817E0000u)
+			{
+				std::array<uint8_t, 8> savedTeam{};
+				for (uint32_t i = 0; i < 8u; ++i)
+				{
+					const uint32_t va = kVaMatchPlayerSetupBase + i * kMatchPlayerSetupStride + 0x0Fu;
+					if (memory_isAddressRangeAccessible(va, 1u))
+						savedTeam[i] = ReadU8(va);
+				}
+				PoyoBridge::CallOriginal(ctx);
+				for (uint32_t i = 0; i < 8u; ++i)
+				{
+					const uint32_t va = kVaMatchPlayerSetupBase + i * kMatchPlayerSetupStride + 0x0Fu;
+					if (memory_isAddressRangeAccessible(va, 1u))
+						WriteU8(va, savedTeam[i]);
+				}
+				return PoyoBridge::GuestHookAction::Return;
+			}
 		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
@@ -1217,6 +1237,53 @@ namespace Smash4Online
 #endif
 		SeedDefaultBrawlOnlineMsbtOverrides();
 		Smash4Theme::RequestLoad();
+
+		// Emit a clean Cafe OS loader trampoline at USA v304 0x04B7B710 -> relocated GX2Invalidate HLE stub
+		// so mods calling the raw RPX trampoline address (e.g. PortColors_US_v288 _pcrHandFlushC) resolve
+		// cleanly instead of sliding through zero-filled padding past .text.
+		constexpr uint32_t kVaGx2InvalidateCallSite = 0x0341B660u;
+		constexpr uint32_t kVaGx2InvalidateTrampoline = 0x04B7B710u;
+		if (memory_isAddressRangeAccessible(0x0341B658u, 16u) &&
+		    ReadBE32(0x0341B658u) == 0x38A000C0u &&
+		    ReadBE32(0x0341B65Cu) == 0x38600044u &&
+		    ReadBE32(0x0341B664u) == 0x39400030u &&
+		    memory_isAddressRangeAccessible(kVaGx2InvalidateTrampoline, 16u) &&
+		    ReadBE32(kVaGx2InvalidateTrampoline + 0u) == 0u &&
+		    ReadBE32(kVaGx2InvalidateTrampoline + 4u) == 0u &&
+		    ReadBE32(kVaGx2InvalidateTrampoline + 8u) == 0u &&
+		    ReadBE32(kVaGx2InvalidateTrampoline + 12u) == 0u)
+		{
+			const uint32_t callInsn = ReadBE32(kVaGx2InvalidateCallSite);
+			uint32_t target = 0u;
+			if ((callInsn & 0xFC000001u) == 0x48000001u)
+			{
+				int32_t li = static_cast<int32_t>(callInsn & 0x03FFFFFCu);
+				if (li & 0x02000000)
+					li -= 0x04000000;
+				const bool isAbs = (callInsn & 0x00000002u) != 0u;
+				target = isAbs ? static_cast<uint32_t>(li)
+				               : static_cast<uint32_t>(static_cast<int32_t>(kVaGx2InvalidateCallSite) + li);
+			}
+			if (target != 0u && target != kVaGx2InvalidateTrampoline && memory_isAddressRangeAccessible(target, 4u))
+			{
+				if (target < 0x02000000u)
+				{
+					// ba target (preserves all GPRs and LR)
+					WriteBE32(kVaGx2InvalidateTrampoline, 0x48000002u | (target & 0x03FFFFFCu));
+				}
+				else
+				{
+					WriteBE32(kVaGx2InvalidateTrampoline + 0u, 0x3D800000u | ((target >> 16u) & 0xFFFFu));
+					WriteBE32(kVaGx2InvalidateTrampoline + 4u, 0x618C0000u | (target & 0xFFFFu));
+					WriteBE32(kVaGx2InvalidateTrampoline + 8u, 0x7D8903A6u);
+					WriteBE32(kVaGx2InvalidateTrampoline + 12u, 0x4E800420u);
+				}
+				PPCRecompiler_invalidateRange(kVaGx2InvalidateTrampoline, kVaGx2InvalidateTrampoline + 16u);
+				PoyoBridge::InvalidateRange(kVaGx2InvalidateTrampoline, kVaGx2InvalidateTrampoline + 16u);
+				cemuLog_log(LogType::Force, "[Smash4Online] Installed USA v304 GX2Invalidate loader trampoline at 0x{:08x} -> 0x{:08x}",
+					kVaGx2InvalidateTrampoline, target);
+			}
+		}
 
 		cemuLog_log(LogType::Force, "[Smash4Online] Armed Gameplay-Only Rollback for Smash 4 USA v304 ({}/{} sig4 hooks verified, backend={}, selfTest={})",
 			verified, std::size(kV304Hooks),

@@ -615,7 +615,7 @@ namespace Smash4Online::Detail
 		}
 		const bool useStageStrike = !skipStageStrike &&
 		                            ((ho.mode == BrawlOnlineCore::SearchMode::Ranked) ||
-		                             (inRoomNow && roomStageChoice == 1u));
+		                             (inRoomNow && (roomStageChoice == 1u || roomStageChoice == 2u || roomStageChoice == 4u)));
 		if (useStageStrike && g_seqSceneThis >= 0x10000000u && g_hasBuildMatchFromCss && g_hasStateStackReplaceTop)
 		{
 			{

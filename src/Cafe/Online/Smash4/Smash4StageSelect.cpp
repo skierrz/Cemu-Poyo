@@ -673,11 +673,14 @@ namespace Smash4Online
 			}
 			if (inRoom && !rr.starters.empty())
 			{
-				EnsureValidStrikesForStarters(rr);
+				const bool isStrikeMode = (rr.stageChoice == 2u);
+				if (isStrikeMode)
+					EnsureValidStrikesForStarters(rr);
+				const std::vector<uint8_t> effectiveStrikes = isStrikeMode ? rr.strikes : std::vector<uint8_t>{};
 				BrawlOnlineCore::StageSetupBeginCustom(localPort, rr.bestOf == 1u ? 0u : rr.bestOf,
 					starters.empty() ? rr.starters : starters,
 					counterpicks.empty() ? rr.counterpicks : counterpicks,
-					rr.strikes, rr.bans, rr.dsr, rr.stageChoice == 4u, rr.alternateStages);
+					effectiveStrikes, rr.bans, rr.dsr, rr.stageChoice == 4u, rr.alternateStages);
 			}
 			else
 			{

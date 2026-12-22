@@ -5,6 +5,8 @@
 #include "Cafe/Rollback/RollbackHarness.h"
 #include "Cafe/Rollback/RollbackNet.h"
 #include "Cafe/Online/OnlinePlugin.h"
+#include "Cafe/GraphicPack/GraphicPack2.h"
+#include "Cafe/GraphicPack/GraphicPack2Patches.h"
 #include "Cafe/HW/Espresso/PPCState.h"
 #include "Cafe/HW/Espresso/PoyoBridge.h"
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
@@ -161,10 +163,74 @@ namespace Rollback
 				if (!r || !r->isMapped())
 					continue;
 				const auto id = r->areaId;
+				if (id == MMU_MEM_AREA_ID::CODE_CAVE)
+				{
+					// Track ONLY allocated graphic-pack PatchGroup code caves (e.g. mod per-fighter runtime
+					// state like HardPressAirdodge _hpaData) while keeping host/online scratch excluded.
+					const uint64_t caveBase = r->getBase();
+					const uint64_t caveEnd = caveBase + static_cast<uint64_t>(r->getSize());
+					std::vector<std::pair<uint64_t, uint64_t>> pgRanges;
+					for (const auto& gp : GraphicPack2::GetActiveGraphicPacks())
+					{
+						if (!gp)
+							continue;
+						for (PatchGroup* pg : gp->GetPatchGroups())
+						{
+							if (!pg)
+								continue;
+							const uint64_t pgBase = pg->getCodeCaveBase();
+							const uint64_t pgSize = pg->getCodeCaveSize();
+							if (pgBase == 0 || pgSize == 0)
+								continue;
+							const uint64_t a = std::max<uint64_t>(caveBase, pgBase & ~4095ULL);
+							const uint64_t b = std::min<uint64_t>(caveEnd, (pgBase + pgSize + 4095ULL) & ~4095ULL);
+							if (b > a)
+								pgRanges.emplace_back(a, b);
+						}
+					}
+					if (!pgRanges.empty())
+					{
+						std::sort(pgRanges.begin(), pgRanges.end());
+						std::vector<std::pair<uint64_t, uint64_t>> mergedPg;
+						for (const auto& pr : pgRanges)
+						{
+							if (!mergedPg.empty() && pr.first <= mergedPg.back().second)
+								mergedPg.back().second = std::max(mergedPg.back().second, pr.second);
+							else
+								mergedPg.push_back(pr);
+						}
+						uint64_t totalCaveBytes = 0;
+						for (const auto& pr : mergedPg)
+						{
+							uint64_t cur = pr.first;
+							const uint64_t end = pr.second;
+							for (const auto& ex : mergedExcl)
+							{
+								if (static_cast<uint64_t>(ex.second) <= cur)
+									continue;
+								if (static_cast<uint64_t>(ex.first) >= end)
+									break;
+								if (static_cast<uint64_t>(ex.first) > cur)
+								{
+									spans.push_back({static_cast<uint32_t>(cur), static_cast<uint32_t>(static_cast<uint64_t>(ex.first) - cur)});
+									totalCaveBytes += static_cast<uint64_t>(ex.first) - cur;
+								}
+								cur = std::max<uint64_t>(cur, ex.second);
+							}
+							if (cur < end)
+							{
+								spans.push_back({static_cast<uint32_t>(cur), static_cast<uint32_t>(end - cur)});
+								totalCaveBytes += end - cur;
+							}
+						}
+						cemuLog_log(LogType::Force, "[RollbackCow] Tracking {} graphic-pack PatchGroup CODE_CAVE span(s) ({} KiB)",
+							mergedPg.size(), totalCaveBytes / 1024u);
+					}
+					continue;
+				}
 				if (id == MMU_MEM_AREA_ID::CODE_MAIN ||
 					id == MMU_MEM_AREA_ID::CODE_TRAMPOLINE ||
 					id == MMU_MEM_AREA_ID::CODE_LOW0 ||
-					id == MMU_MEM_AREA_ID::CODE_CAVE ||
 					id == MMU_MEM_AREA_ID::IOSU_PRIVATE)
 					continue;
 				uint64_t cur = r->getBase();
@@ -1352,9 +1418,24 @@ namespace Rollback
 			FrameSnapshot s0 = TakeSnapshotSlot();
 			CaptureSnapshot(s0, coreIndex, false);
 			g_history.push_back(std::move(s0));
-			g_gameplayLocalMatch = true;
-			g_gameplayLocalJustEngaged = isReplay;
-			g_sessionRunning.store(true, std::memory_order_release);
+			if (!isReplay && g_test.phase == TestPhase::WaitingStart)
+			{
+				g_gameplayLocalMatch = false;
+				g_gameplayLocalJustEngaged = false;
+				g_test.baseSimFrame = 0;
+				g_test.phase = g_fuzz.enabled ? TestPhase::FuzzLoop : TestPhase::RunA;
+				g_test.compiledAtStressStart = PoyoBridge::GetCompiledCount();
+				g_sessionRunning.store(true, std::memory_order_release);
+				cemuLog_log(LogType::Force, "[RollbackTest] Activated deterministic rollback at gameplay match start (bootFrame={}, mode={}, opt={})",
+					g_bootSwapCount, g_fuzz.enabled ? (g_fuzz.noRollback ? "FUZZ_REF" : "FUZZ") : "TEST",
+					RollbackGameOpt::GetActiveOptLevel());
+			}
+			else
+			{
+				g_gameplayLocalMatch = true;
+				g_gameplayLocalJustEngaged = isReplay;
+				g_sessionRunning.store(true, std::memory_order_release);
+			}
 		}
 		const uint64_t initHash = g_cow.GetRamXorHash();
 		g_lastMatchRamHashAtomic.store(initHash, std::memory_order_release);
@@ -1762,7 +1843,7 @@ namespace Rollback
 				}
 				return;
 			}
-			if (g_test.phase == TestPhase::WaitingStart && g_bootSwapCount >= g_test.startBootFrame)
+			if (g_test.phase == TestPhase::WaitingStart && !OnlinePlugin::IsGameplayRollbackEnabled() && g_bootSwapCount >= g_test.startBootFrame)
 			{
 				// Freeze virtual clock and disable async host/timed VSync BEFORE waiting for GPU
 				// and BEFORE copying resident RAM into the mirror (otherwise LatteThread mutates

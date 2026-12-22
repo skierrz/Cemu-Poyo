@@ -1043,7 +1043,7 @@ namespace Smash4Online
 									RoomRulesConfig cfgCopy{};
 									{
 										std::lock_guard lk(g_mtx);
-										g_roomRules.stageChoice = (g_roomRules.stageChoice == 1u) ? 0u : 1u;
+										g_roomRules.stageChoice = (g_roomRules.stageChoice == 2u) ? 0u : 2u;
 										cfgCopy = g_roomRules;
 									}
 									g_pendingCssSfx.store(1u, std::memory_order_release);

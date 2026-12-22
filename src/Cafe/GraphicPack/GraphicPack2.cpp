@@ -900,22 +900,48 @@ void GraphicPack2::_iterateReplacedFiles(const fs::path& currentPath, bool isAOC
 {
 	uint64 currentTitleId = CafeSystem::GetForegroundTitleId();
 	uint64 aocTitleId = (currentTitleId & 0xFFFFFFFFull) | 0x0005000c00000000ull;
-	for (auto& it : fs::recursive_directory_iterator(currentPath))
+	std::error_code ec;
+	fs::path iterRoot = currentPath;
+#if BOOST_OS_WINDOWS
 	{
-		if (fs::is_regular_file(it))
+		fs::path absRoot = fs::absolute(currentPath, ec);
+		if (!ec)
 		{
-			fs::path virtualMountPath = fs::relative(it.path(), currentPath);
-			if (isAOC)
+			std::wstring w = absRoot.lexically_normal().wstring();
+			std::replace(w.begin(), w.end(), L'/', L'\\');
+			if (w.size() >= 3 && w[1] == L':' && w[2] == L'\\' &&
+			    !w.starts_with(L"\\\\?\\") && !w.starts_with(L"\\\\.\\"))
 			{
-				virtualMountPath = fs::path(fmt::format("/vol/aoc{:016x}/", aocTitleId)) / virtualMountPath;
+				w = L"\\\\?\\" + w;
 			}
-			else
-			{
-				virtualMountPath = fs::path(virtualMountBase) / virtualMountPath;
-			}
-			fscDeviceRedirect_add(virtualMountPath.generic_string(), it.file_size(), it.path().generic_string(), m_fs_priority);
+			iterRoot = fs::path(w);
 		}
+		ec.clear();
 	}
+#endif
+	fs::recursive_directory_iterator it(iterRoot, fs::directory_options::skip_permission_denied, ec);
+	fs::recursive_directory_iterator endIt;
+	while (!ec && it != endIt)
+	{
+		std::error_code entryEc;
+		if (it->is_regular_file(entryEc) && !entryEc)
+		{
+			fs::path virtualMountPath = fs::relative(it->path(), iterRoot, entryEc);
+			if (!entryEc && !virtualMountPath.empty())
+			{
+				if (isAOC)
+					virtualMountPath = fs::path(fmt::format("/vol/aoc{:016x}/", aocTitleId)) / virtualMountPath;
+				else
+					virtualMountPath = fs::path(virtualMountBase) / virtualMountPath;
+				const auto fileSize = it->file_size(entryEc);
+				if (!entryEc)
+					fscDeviceRedirect_add(virtualMountPath.generic_string(), fileSize, it->path(), m_fs_priority);
+			}
+		}
+		it.increment(ec);
+	}
+	if (ec)
+		cemuLog_log(LogType::Force, "GraphicPack2::_iterateReplacedFiles skipped path error under {}: {}", currentPath.generic_string(), ec.message());
 }
 
 void GraphicPack2::LoadReplacedFiles()
