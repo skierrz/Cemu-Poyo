@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <limits>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -668,7 +669,122 @@ int main()
 		FG_CHECK(delayAdapter.Config().localDelay == 0);
 	}
 
-	std::printf("CemuForGloryPluginTest: ALL PASSED (%u hooks, Gems 1-4, SaveSanitizer, Persistence, Replay, 8B crossplay wire, IPC, MenuGuard, Auto/Fixed Delay)\n",
+	// 7. Validate dynamic code-cave GuestScratchArena (zero hardcoded 0x01810000 overlap with 4xM patches),
+	//    CanPushCssLumenTexts frame/doc guard, PendingModalActionQueue, and OverlayStatusSnapshotStore.
+	{
+		using ForGloryOnline::CanPushCssLumenTexts;
+		using ForGloryOnline::GuestScratchArena;
+		using ForGloryOnline::OnlineOverlayStatusSnapshot;
+		using ForGloryOnline::OverlayStatusSnapshotStore;
+		using ForGloryOnline::PendingModalActionKind;
+		using ForGloryOnline::PendingModalActionQueue;
+
+		// 7a. GuestScratchArena refuses to allocate when unconfigured and stays strictly inside its dynamic region.
+		GuestScratchArena arena;
+		FG_CHECK(!arena.IsConfigured());
+		FG_CHECK(arena.Alloc(64u, 64u) == 0u);
+		FG_CHECK(!arena.Contains(0x01810000u, 64u));
+
+		constexpr uint32_t kDynamicBase = 0x01940000u;
+		constexpr uint32_t kDynamicSize = 256u * 1024u;
+		arena.ConfigureRange(kDynamicBase, kDynamicSize);
+		FG_CHECK(arena.IsConfigured());
+		FG_CHECK(arena.Base() == kDynamicBase);
+		FG_CHECK(arena.End() == kDynamicBase + kDynamicSize);
+		FG_CHECK(!arena.Contains(0x01810000u, 64u));
+		FG_CHECK(!arena.Contains(0x0183E000u, 64u));
+
+		const uint32_t a1 = arena.Alloc(100u, 64u);
+		const uint32_t a2 = arena.Alloc(256u, 256u);
+		FG_CHECK(a1 == kDynamicBase);
+		FG_CHECK(a2 == kDynamicBase + 256u);
+		FG_CHECK(a1 != 0x01810000u && a2 != 0x01810000u);
+		FG_CHECK(arena.Contains(a1, 100u));
+		FG_CHECK(arena.Contains(a2, 256u));
+		FG_CHECK(!arena.Contains(kDynamicBase + kDynamicSize - 16u, 32u));
+		FG_CHECK(arena.Alloc(kDynamicSize, 64u) == 0u); // OOM fails closed
+		arena.ResetCursor();
+		FG_CHECK(arena.Alloc(64u, 64u) == kDynamicBase);
+		arena.ClearRange();
+		FG_CHECK(!arena.IsConfigured());
+		FG_CHECK(arena.Alloc(64u, 64u) == 0u);
+
+		// 7b. Room/1v1 CSS Lumen text push guard requires cssF >= 20u AND valid MEM2 doc pointer (>= 0x10000000u).
+		FG_CHECK(!CanPushCssLumenTexts(0u, 0x12345678u));
+		FG_CHECK(!CanPushCssLumenTexts(19u, 0x12345678u));
+		FG_CHECK(!CanPushCssLumenTexts(20u, 0u));
+		FG_CHECK(!CanPushCssLumenTexts(20u, 0x01810000u));
+		FG_CHECK(!CanPushCssLumenTexts(20u, 0x0FFFFFFFu));
+		FG_CHECK(CanPushCssLumenTexts(20u, 0x10000000u));
+		FG_CHECK(CanPushCssLumenTexts(60u, 0x38ABCDEFu));
+
+		// 7c. PendingModalActionQueue FIFO ordering + cross-thread producer/consumer safety.
+		PendingModalActionQueue modalQ;
+		FG_CHECK(!modalQ.HasPending());
+		modalQ.Enqueue(PendingModalActionKind::CreatePublicRoom);
+		modalQ.Enqueue(PendingModalActionKind::JoinRoomCode, "WXYZ");
+		modalQ.Enqueue(PendingModalActionKind::DirectConnectCode, "FOO#123");
+		modalQ.Enqueue(PendingModalActionKind::CloseModal);
+		FG_CHECK(modalQ.HasPending());
+		const auto drained = modalQ.Drain();
+		FG_CHECK(!modalQ.HasPending());
+		FG_CHECK(drained.size() == 4u);
+		FG_CHECK(drained[0].kind == PendingModalActionKind::CreatePublicRoom);
+		FG_CHECK(drained[1].kind == PendingModalActionKind::JoinRoomCode && drained[1].code == "WXYZ");
+		FG_CHECK(drained[2].kind == PendingModalActionKind::DirectConnectCode && drained[2].code == "FOO#123");
+		FG_CHECK(drained[3].kind == PendingModalActionKind::CloseModal);
+
+		// 7d. OverlayStatusSnapshotStore cross-thread CPU->render safety.
+		OverlayStatusSnapshotStore statusStore;
+		FG_CHECK(!statusStore.WantsStatusStrip());
+		{
+			OnlineOverlayStatusSnapshot s{};
+			s.wantsStatusStrip = true;
+			s.statusStripLine = "Room ABCD (2/4)  |  Pick Fighter & Press START  |  Hold B: Leave";
+			s.inLiveRoom = true;
+			s.liveRoomCode = "ABCD";
+			s.liveRoomPlayers = 2u;
+			s.liveRoomMaxPlayers = 4u;
+			statusStore.Update(s);
+		}
+		FG_CHECK(statusStore.WantsStatusStrip());
+		const auto readSnap = statusStore.Read();
+		FG_CHECK(readSnap.inLiveRoom && readSnap.liveRoomCode == "ABCD");
+		FG_CHECK(readSnap.liveRoomPlayers == 2u && readSnap.liveRoomMaxPlayers == 4u);
+
+		std::atomic<bool> stopStress{ false };
+		std::thread renderReader([&]() {
+			for (int i = 0; i < 4000; ++i)
+			{
+				const auto s = statusStore.Read();
+				if (s.inLiveRoom)
+					FG_CHECK(!s.liveRoomCode.empty());
+				if ((i % 200) == 0)
+					modalQ.Enqueue(PendingModalActionKind::JoinRoomCode, "R" + std::to_string(i));
+			}
+			stopStress.store(true, std::memory_order_release);
+		});
+		size_t drainedCount = 0u;
+		while (!stopStress.load(std::memory_order_acquire))
+		{
+			OnlineOverlayStatusSnapshot s{};
+			s.wantsStatusStrip = true;
+			s.inLiveRoom = true;
+			s.liveRoomCode = "ROOM42";
+			s.liveRoomPlayers = 3u;
+			s.liveRoomMaxPlayers = 4u;
+			s.statusStripLine = "Room ROOM42 (3/4)";
+			statusStore.Update(s);
+			drainedCount += modalQ.Drain().size();
+		}
+		renderReader.join();
+		drainedCount += modalQ.Drain().size();
+		FG_CHECK(drainedCount > 0u);
+		statusStore.Reset();
+		FG_CHECK(!statusStore.WantsStatusStrip());
+	}
+
+	std::printf("CemuForGloryPluginTest: ALL PASSED (%u hooks, Gems 1-4, SaveSanitizer, Persistence, Replay, 8B crossplay wire, IPC, MenuGuard, Auto/Fixed Delay, CodeCaveArena, ModalQueue, StatusSnapshot)\n",
 		hooksInstalled);
 	return 0;
 }

@@ -10,9 +10,11 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace OnlinePlugin
 {
@@ -619,5 +621,219 @@ namespace ForGloryOnline
 		uint32_t m_activeViewId = kNoMenuView;
 		uint32_t m_activeSettledTicks = 0u;
 		uint32_t m_wifiSettledTicks = 0u;
+	};
+
+	// Minimum CharacterSelectBaseScene::update frames before pushing dynamic CSS Lumen texts.
+	inline constexpr uint32_t kMinCssLumenPushFrame = 20u;
+	inline constexpr uint32_t kMinValidGuestMem2Va = 0x10000000u;
+
+	inline bool CanPushCssLumenTexts(uint32_t cssUpdateFrame, uint32_t targetDocVa) noexcept
+	{
+		return cssUpdateFrame >= kMinCssLumenPushFrame && targetDocVa >= kMinValidGuestMem2Va;
+	}
+
+	// Dynamic code-cave scratch bump allocator (never falls back to hardcoded 0x01810000).
+	class GuestScratchArena
+	{
+	public:
+		void ConfigureRange(uint32_t base, uint32_t size) noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			if (base == 0u || size == 0u || base > (0xFFFFFFFFu - size))
+			{
+				m_base = 0u;
+				m_end = 0u;
+				m_cursor = 0u;
+				return;
+			}
+			m_base = base;
+			m_end = base + size;
+			m_cursor = base;
+		}
+
+		void ResetCursor() noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			m_cursor = m_base;
+		}
+
+		void ClearRange() noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			m_base = 0u;
+			m_end = 0u;
+			m_cursor = 0u;
+		}
+
+		uint32_t Alloc(uint32_t size, uint32_t align = 64u) noexcept
+		{
+			if (size == 0u)
+				return 0u;
+			if (align < 1u || (align & (align - 1u)) != 0u)
+				align = 64u;
+			std::lock_guard lk(m_mtx);
+			if (m_base == 0u || m_end <= m_base)
+				return 0u;
+			const uint64_t mask = static_cast<uint64_t>(align) - 1ull;
+			const uint64_t aligned64 = (static_cast<uint64_t>(m_cursor) + mask) & ~mask;
+			if (aligned64 < static_cast<uint64_t>(m_base) ||
+			    aligned64 > static_cast<uint64_t>(m_end) ||
+			    static_cast<uint64_t>(size) > (static_cast<uint64_t>(m_end) - aligned64))
+			{
+				return 0u;
+			}
+			const uint32_t aligned = static_cast<uint32_t>(aligned64);
+			m_cursor = aligned + size;
+			return aligned;
+		}
+
+		bool Contains(uint32_t va, size_t size) const noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			if (m_base == 0u || m_end <= m_base || va < m_base || va >= m_end)
+				return false;
+			if (size == 0u)
+				return true;
+			const uint64_t end64 = static_cast<uint64_t>(va) + static_cast<uint64_t>(size);
+			return end64 <= static_cast<uint64_t>(m_end);
+		}
+
+		bool IsConfigured() const noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			return m_base != 0u && m_end > m_base;
+		}
+
+		uint32_t Base() const noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			return m_base;
+		}
+
+		uint32_t End() const noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			return m_end;
+		}
+
+		uint32_t Size() const noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			return (m_end > m_base) ? (m_end - m_base) : 0u;
+		}
+
+	private:
+		mutable std::mutex m_mtx;
+		uint32_t m_base = 0u;
+		uint32_t m_end = 0u;
+		uint32_t m_cursor = 0u;
+	};
+
+	// Thread-safe queue of in-game ImGui modal actions produced on the Vulkan render thread
+	// and drained strictly on the CPU OnFrameBoundary() thread.
+	enum class PendingModalActionKind : uint8_t
+	{
+		None = 0,
+		CreatePublicRoom = 1,
+		JoinRoomCode = 2,
+		DirectConnectCode = 3,
+		CloseModal = 4,
+	};
+
+	struct PendingModalAction
+	{
+		PendingModalActionKind kind = PendingModalActionKind::None;
+		std::string code;
+	};
+
+	class PendingModalActionQueue
+	{
+	public:
+		static constexpr size_t kMaxQueuedActions = 16u;
+
+		void Enqueue(PendingModalActionKind kind, std::string code = {})
+		{
+			if (kind == PendingModalActionKind::None)
+				return;
+			std::lock_guard lk(m_mtx);
+			if (m_actions.size() >= kMaxQueuedActions)
+				m_actions.erase(m_actions.begin());
+			m_actions.push_back(PendingModalAction{ kind, std::move(code) });
+		}
+
+		std::vector<PendingModalAction> Drain()
+		{
+			std::lock_guard lk(m_mtx);
+			std::vector<PendingModalAction> out;
+			out.swap(m_actions);
+			return out;
+		}
+
+		void Clear()
+		{
+			std::lock_guard lk(m_mtx);
+			m_actions.clear();
+		}
+
+		bool HasPending() const noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			return !m_actions.empty();
+		}
+
+	private:
+		mutable std::mutex m_mtx;
+		std::vector<PendingModalAction> m_actions;
+	};
+
+	// Render-thread-safe snapshot of OnlineSession / Matchmaking UI status written only on CPU OnFrameBoundary().
+	struct OnlineOverlayStatusSnapshot
+	{
+		bool wantsStatusStrip = false;
+		std::string statusStripLine;
+		bool inLiveRoom = false;
+		std::string liveRoomCode;
+		uint32_t liveRoomPlayers = 0u;
+		uint32_t liveRoomMaxPlayers = 4u;
+		uint32_t cardFillSoft = 0xD814171Fu;
+		uint32_t cardBorder = 0xCC525C70u;
+		uint32_t textPrimary = 0xFFFFFFFFu;
+	};
+
+	class OverlayStatusSnapshotStore
+	{
+	public:
+		void Update(OnlineOverlayStatusSnapshot snap)
+		{
+			const bool wants = snap.wantsStatusStrip;
+			{
+				std::lock_guard lk(m_mtx);
+				m_snap = std::move(snap);
+			}
+			m_wantsStatusStrip.store(wants, std::memory_order_release);
+		}
+
+		void Reset()
+		{
+			m_wantsStatusStrip.store(false, std::memory_order_release);
+			std::lock_guard lk(m_mtx);
+			m_snap = OnlineOverlayStatusSnapshot{};
+		}
+
+		bool WantsStatusStrip() const noexcept
+		{
+			return m_wantsStatusStrip.load(std::memory_order_acquire);
+		}
+
+		OnlineOverlayStatusSnapshot Read() const
+		{
+			std::lock_guard lk(m_mtx);
+			return m_snap;
+		}
+
+	private:
+		mutable std::mutex m_mtx;
+		OnlineOverlayStatusSnapshot m_snap{};
+		std::atomic<bool> m_wantsStatusStrip{ false };
 	};
 } // namespace ForGloryOnline

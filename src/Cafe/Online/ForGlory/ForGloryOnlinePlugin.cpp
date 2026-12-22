@@ -11,6 +11,7 @@
 #include "Cafe/HW/Latte/LatteAddrLib/LatteAddrLib.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Cafe/HW/MMU/MMU.h"
+#include "Cafe/OS/RPL/rpl.h"
 #include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
 #include "Cafe/Rollback/Rollback.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
@@ -18,6 +19,7 @@
 #include "Cemu/Logging/CemuLogging.h"
 #include "config/ActiveSettings.h"
 #include "config/LaunchSettings.h"
+#include "imgui/imgui_extension.h"
 #include "input/InputManager.h"
 #include "input/emulated/VPADController.h"
 #include "input/emulated/WPADController.h"
@@ -70,8 +72,10 @@ namespace ForGloryOnline
 {
 	namespace
 	{
-		constexpr uint32_t kScratchPoolBase = 0x01810000u;
-		constexpr uint32_t kScratchPoolEnd = 0x0183E000u; // 184 KiB inside CoW-excluded CODE_CAVE (tail 8 KiB reserved for live CSS Lumen strings)
+		constexpr uint32_t kGuestScratchPoolSizeBytes = 256u * 1024u; // Dynamically allocated via RPLLoader_AllocateCodeCaveMem (zero overlap with GraphicPack patches)
+		constexpr uint32_t kCssLumenScratchSlotCount = 16u;
+		constexpr uint32_t kCssLumenScratchSlotBytes = 256u;
+		constexpr uint32_t kCssLumenScratchTotalBytes = kCssLumenScratchSlotCount * kCssLumenScratchSlotBytes; // 4 KiB dynamically allocated via RPLLoader_AllocateCodeCaveMem
 		constexpr size_t kMaxHookSlots = 256u;
 		constexpr const char* kDefaultMmHost = "mm.4glory.gg";
 		constexpr uint16_t kDefaultMmPort = 43113u;
@@ -99,8 +103,8 @@ namespace ForGloryOnline
 		constexpr uint32_t kVtblMenuViewWifiOtherScene = 0x1010F05Cu;
 		constexpr uint32_t kVaCssAllowSoloReadyFlag =
 			smash4_online::guest_layout::kAddrLocalCssBlock + smash4_online::plugins::css_v304::kCssSessionAllowSoloReadyOff; // 0x1048C488
-		constexpr uint32_t kCssLumenScratchBase = 0x0183E000u; // Inside CODE_CAVE scratch pool (reserved tail for dynamic UTF-16BE panel strings)
-		constexpr uint32_t kCssLumenScratchSlotBytes = 256u;
+		constexpr uint32_t kVaLumenSetTextUtf16BySlot = 0x02895AB4u; // Takes panelDoc (*(node + 0x2C)), slotIdx (11..14), utf16Ptr
+		constexpr uint32_t kVaLumenMcSetVisible = 0x03268704u;
 		constexpr uint64_t kGameStatusHeartbeatFrames = 180u;
 
 		constexpr std::array<uint32_t, 4> kSigMenuButtonOpenView = { 0x9421FFF0u, 0x7C0802A6u, 0xBFC10008u, 0x90010014u };
@@ -114,6 +118,8 @@ namespace ForGloryOnline
 		constexpr std::array<uint32_t, 4> kSigSceneManagerPopScene = { 0x81830044u, 0x880C0051u, 0x2C000000u, 0x4C820020u };
 		constexpr std::array<uint32_t, 4> kSigStateMachineRequestState = { 0x80030040u, 0x540C103Au, 0x7C8C192Eu, 0x4BFFFFE8u };
 		constexpr std::array<uint32_t, 4> kSigLumenSetTextUtf16 = { 0x8063002Cu, 0x4B7FB264u, 0x7C0802A6u, 0x9421FBF0u };
+		constexpr std::array<uint32_t, 4> kSigLumenSetTextUtf16BySlot = { 0x8063003Cu, 0x2C030000u, 0x4D820020u, 0x4BFFFF98u };
+		constexpr std::array<uint32_t, 4> kSigLumenMcSetVisible = { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x90010014u };
 
 		enum class InGameModalKind : uint8_t
 		{
@@ -1493,6 +1499,10 @@ namespace ForGloryOnline
 			std::atomic<uint32_t> activeCssThis{ 0u };
 			std::atomic<uint32_t> seqSceneThis{ 0u };
 			std::atomic<uint32_t> sceneMgrThis{ 0u };
+			std::atomic<uint32_t> cssLumenScratchBase{ 0u };
+			std::atomic<uint32_t> cssUpdateFrame{ 0u };
+			std::atomic<uint32_t> panelLumenDoc{ 0u };
+			std::array<std::atomic<uint32_t>, 4> panelNametagObj{};
 			bool hasSceneReqSetName = false;
 			bool hasPopScene = false;
 			bool hasStateMachineRequestState = false;
@@ -1500,11 +1510,21 @@ namespace ForGloryOnline
 			bool hasMenuChangeView = false;
 			bool hasMenuLayoutGetSelectedSlot = false;
 			bool hasLumenSetTextUtf16 = false;
+			bool hasLumenSetTextUtf16BySlot = false;
+			bool hasLumenMcSetVisible = false;
 			std::mutex cssTextMtx;
 			std::string lastPushedSlot2Name;
 			std::string lastPushedSlot2Status;
 			std::array<std::string, 4> lastPushedRoomNames{};
 			smash4_online::OnlineSession* session = nullptr;
+
+			void ResetCssPanelState() noexcept
+			{
+				cssUpdateFrame.store(0u, std::memory_order_release);
+				panelLumenDoc.store(0u, std::memory_order_release);
+				for (auto& obj : panelNametagObj)
+					obj.store(0u, std::memory_order_release);
+			}
 
 			void Reset() noexcept
 			{
@@ -1536,6 +1556,8 @@ namespace ForGloryOnline
 				activeCssThis.store(0u, std::memory_order_release);
 				seqSceneThis.store(0u, std::memory_order_release);
 				sceneMgrThis.store(0u, std::memory_order_release);
+				cssLumenScratchBase.store(0u, std::memory_order_release);
+				ResetCssPanelState();
 				hasSceneReqSetName = false;
 				hasPopScene = false;
 				hasStateMachineRequestState = false;
@@ -1543,6 +1565,8 @@ namespace ForGloryOnline
 				hasMenuChangeView = false;
 				hasMenuLayoutGetSelectedSlot = false;
 				hasLumenSetTextUtf16 = false;
+				hasLumenSetTextUtf16BySlot = false;
+				hasLumenMcSetVisible = false;
 				std::lock_guard lk(cssTextMtx);
 				lastPushedSlot2Name.clear();
 				lastPushedSlot2Status.clear();
@@ -1615,33 +1639,94 @@ namespace ForGloryOnline
 			}
 			void mark_dirty(uint32_t va, size_t size) noexcept override
 			{
-				if (va >= kScratchPoolBase && va < kScratchPoolEnd)
+				if (m_scratchArena.Contains(va, size))
 					return;
+				const uint32_t cssBase = m_glue.cssLumenScratchBase.load(std::memory_order_acquire);
+				if (cssBase != 0u && va >= cssBase &&
+				    (static_cast<uint64_t>(va) + static_cast<uint64_t>(size)) <=
+				        (static_cast<uint64_t>(cssBase) + static_cast<uint64_t>(kCssLumenScratchTotalBytes)))
+				{
+					return;
+				}
 				if (is_accessible(va, size))
 					Rollback::EnsureWritable(memory_getPointerFromVirtualOffset(va), size);
 			}
 			uint32_t alloc_scratch(uint32_t size, uint32_t align) noexcept override
 			{
-				if (size == 0u)
-					return 0u;
-				if (align < 1u || (align & (align - 1u)) != 0u)
-					align = 64u;
-				std::lock_guard lk(m_scratchMtx);
-				const uint32_t aligned = (m_scratchCursor + align - 1u) & ~(align - 1u);
-				if (aligned < kScratchPoolBase || aligned > kScratchPoolEnd || size > (kScratchPoolEnd - aligned))
+				const uint32_t aligned = m_scratchArena.Alloc(size, align);
+				if (aligned == 0u)
 					return 0u;
 				if (!memory_isAddressRangeAccessible(aligned, size))
 					return 0u;
 				uint8_t* ptr = memory_getPointerFromVirtualOffset(aligned);
 				Rollback::EnsureWritable(ptr, size);
 				std::memset(ptr, 0, size);
-				m_scratchCursor = aligned + size;
 				return aligned;
+			}
+			bool allocate_code_cave_pools() noexcept
+			{
+				release_code_cave_pools();
+
+				MEMPTR<void> hostPool = RPLLoader_AllocateCodeCaveMem(256u, kGuestScratchPoolSizeBytes);
+				const uint32_t hostBase = hostPool.GetMPTR();
+				if (hostBase == 0u || !memory_isAddressRangeAccessible(hostBase, kGuestScratchPoolSizeBytes))
+				{
+					if (hostBase != 0u)
+						RPLLoader_ReleaseCodeCaveMem(hostPool);
+					cemuLog_log(LogType::Force, "[ForGlory] Failed to allocate {} KiB host scratch pool via RPLLoader_AllocateCodeCaveMem",
+						kGuestScratchPoolSizeBytes / 1024u);
+					return false;
+				}
+
+				MEMPTR<void> cssPool = RPLLoader_AllocateCodeCaveMem(256u, kCssLumenScratchTotalBytes);
+				const uint32_t cssBase = cssPool.GetMPTR();
+				if (cssBase == 0u || !memory_isAddressRangeAccessible(cssBase, kCssLumenScratchTotalBytes))
+				{
+					if (cssBase != 0u)
+						RPLLoader_ReleaseCodeCaveMem(cssPool);
+					RPLLoader_ReleaseCodeCaveMem(hostPool);
+					cemuLog_log(LogType::Force, "[ForGlory] Failed to allocate {} KiB CSS Lumen scratch pool via RPLLoader_AllocateCodeCaveMem",
+						kCssLumenScratchTotalBytes / 1024u);
+					return false;
+				}
+
+				uint8_t* hostPtr = memory_getPointerFromVirtualOffset(hostBase);
+				Rollback::EnsureWritable(hostPtr, kGuestScratchPoolSizeBytes);
+				std::memset(hostPtr, 0, kGuestScratchPoolSizeBytes);
+
+				uint8_t* cssPtr = memory_getPointerFromVirtualOffset(cssBase);
+				Rollback::EnsureWritable(cssPtr, kCssLumenScratchTotalBytes);
+				std::memset(cssPtr, 0, kCssLumenScratchTotalBytes);
+
+				m_hostPoolMptr = hostBase;
+				m_cssLumenPoolMptr = cssBase;
+				m_scratchArena.ConfigureRange(hostBase, kGuestScratchPoolSizeBytes);
+				m_glue.cssLumenScratchBase.store(cssBase, std::memory_order_release);
+
+				cemuLog_log(LogType::Force,
+					"[ForGlory] Allocated dynamic code-cave scratch pools: host=[0x{:08x}, 0x{:08x}) ({} KiB), cssLumen=[0x{:08x}, 0x{:08x}) ({} KiB)",
+					hostBase, hostBase + kGuestScratchPoolSizeBytes, kGuestScratchPoolSizeBytes / 1024u,
+					cssBase, cssBase + kCssLumenScratchTotalBytes, kCssLumenScratchTotalBytes / 1024u);
+				return true;
+			}
+			void release_code_cave_pools() noexcept
+			{
+				m_scratchArena.ClearRange();
+				m_glue.cssLumenScratchBase.store(0u, std::memory_order_release);
+				if (m_cssLumenPoolMptr != 0u)
+				{
+					RPLLoader_ReleaseCodeCaveMem(MEMPTR<void>{ m_cssLumenPoolMptr });
+					m_cssLumenPoolMptr = 0u;
+				}
+				if (m_hostPoolMptr != 0u)
+				{
+					RPLLoader_ReleaseCodeCaveMem(MEMPTR<void>{ m_hostPoolMptr });
+					m_hostPoolMptr = 0u;
+				}
 			}
 			void reset_scratch() noexcept
 			{
-				std::lock_guard lk(m_scratchMtx);
-				m_scratchCursor = kScratchPoolBase;
+				m_scratchArena.ResetCursor();
 			}
 
 			// ---- IHookHost ----
@@ -2080,11 +2165,14 @@ namespace ForGloryOnline
 				PoyoBridge::WriteGuestFprPs0(*static_cast<PoyoBridge::GuestHookContext*>(ctx.opaque_engine), reg, val);
 			}
 
-			static uint32_t WriteCssLumenScratchUtf16Be(uint32_t slotIdx, std::string_view utf8) noexcept
+			static uint32_t WriteCssLumenScratchUtf16Be(const GuestTransitionGlue* glue, uint32_t slotIdx, std::string_view utf8) noexcept
 			{
-				if (slotIdx >= 16u)
+				if (!glue || slotIdx >= kCssLumenScratchSlotCount)
 					return 0u;
-				const uint32_t dstVa = kCssLumenScratchBase + slotIdx * kCssLumenScratchSlotBytes;
+				const uint32_t scratchBase = glue->cssLumenScratchBase.load(std::memory_order_acquire);
+				if (scratchBase < MEMORY_CODECAVEAREA_ADDR)
+					return 0u;
+				const uint32_t dstVa = scratchBase + slotIdx * kCssLumenScratchSlotBytes;
 				if (!memory_isAddressRangeAccessible(dstVa, kCssLumenScratchSlotBytes))
 					return 0u;
 				uint8_t* dst = memory_getPointerFromVirtualOffset(dstVa);
@@ -2187,14 +2275,9 @@ namespace ForGloryOnline
 				glue->session->css().apply_ui_state(ui);
 			}
 
-			static void PushDynamicCssLumenTexts(PoyoBridge::GuestHookContext& poyoCtx, GuestTransitionGlue* glue, uint32_t cssThis, bool inRoom) noexcept
+			static void PushDynamicCssLumenTexts(PoyoBridge::GuestHookContext& poyoCtx, GuestTransitionGlue* glue, uint32_t cssThis, bool inRoom, uint32_t cssF) noexcept
 			{
-				if (!glue || !glue->session || !glue->hasLumenSetTextUtf16 || cssThis < 0x10000000u)
-					return;
-				if (!memory_isAddressRangeAccessible(cssThis + smash4_online::plugins::css_v304::kCssBaseLayoutOff, 4u))
-					return;
-				const uint32_t baseLayout = ReadGuestBE32(cssThis + smash4_online::plugins::css_v304::kCssBaseLayoutOff);
-				if (baseLayout < 0x10000000u)
+				if (!glue || !glue->session || cssThis < kMinValidGuestMem2Va || cssF < kMinCssLumenPushFrame)
 					return;
 
 				const uint32_t savedR3 = poyoCtx.gpr[3];
@@ -2203,6 +2286,16 @@ namespace ForGloryOnline
 
 				if (!inRoom)
 				{
+					if (!glue->hasLumenSetTextUtf16 ||
+					    !memory_isAddressRangeAccessible(cssThis + smash4_online::plugins::css_v304::kCssBaseLayoutOff, 4u))
+						return;
+					const uint32_t baseLayout = ReadGuestBE32(cssThis + smash4_online::plugins::css_v304::kCssBaseLayoutOff);
+					if (!CanPushCssLumenTexts(cssF, baseLayout) || !memory_isAddressRangeAccessible(baseLayout + 0x2Cu, 4u))
+						return;
+					const uint32_t baseDoc = ReadGuestBE32(baseLayout + 0x2Cu);
+					if (baseDoc < kMinValidGuestMem2Va || !memory_isAddressRangeAccessible(baseDoc, 0x40u))
+						return;
+
 					const auto ov = glue->session->css().current_overrides();
 					bool pushName = false;
 					bool pushStatus = false;
@@ -2221,14 +2314,14 @@ namespace ForGloryOnline
 					}
 					if (pushName && !ov.slot2_bottom_pill_text.empty())
 					{
-						const uint32_t va = WriteCssLumenScratchUtf16Be(0u, ov.slot2_bottom_pill_text);
+						const uint32_t va = WriteCssLumenScratchUtf16Be(glue, 0u, ov.slot2_bottom_pill_text);
 						if (va != 0u)
 							PoyoBridge::CallGuest(poyoCtx, smash4_online::plugins::css_v304::kVaLumenSetTextUtf16,
 								baseLayout, smash4_online::plugins::css_v304::kSlot2NameTextSlot, va);
 					}
 					if (pushStatus && !ov.slot2_nothing_text.empty())
 					{
-						const uint32_t va = WriteCssLumenScratchUtf16Be(1u, ov.slot2_nothing_text);
+						const uint32_t va = WriteCssLumenScratchUtf16Be(glue, 1u, ov.slot2_nothing_text);
 						if (va != 0u)
 							PoyoBridge::CallGuest(poyoCtx, smash4_online::plugins::css_v304::kVaLumenSetTextUtf16,
 								baseLayout, smash4_online::plugins::css_v304::kSlot2WifiTextSlot, va);
@@ -2236,6 +2329,14 @@ namespace ForGloryOnline
 				}
 				else
 				{
+					// Room CSS slots 11..14 belong to panelLumenDoc (captured from CSS::panelNametag_refresh at 0x028B7430),
+					// updated via kVaLumenSetTextUtf16BySlot (0x02895AB4) after cssF >= 20u — NEVER baseLayout or 0x028954F4!
+					const uint32_t panelDoc = glue->panelLumenDoc.load(std::memory_order_acquire);
+					if (!glue->hasLumenSetTextUtf16BySlot ||
+					    !CanPushCssLumenTexts(cssF, panelDoc) ||
+					    !memory_isAddressRangeAccessible(panelDoc, 0x40u))
+						return;
+
 					const auto snap = glue->session->room_css().snapshot();
 					const bool rdy = glue->session->room_css().is_local_ready();
 					for (int i = 0; i < 4; ++i)
@@ -2252,11 +2353,20 @@ namespace ForGloryOnline
 						}
 						if (changed)
 						{
-							const uint32_t va = WriteCssLumenScratchUtf16Be(2u + static_cast<uint32_t>(i), want);
+							const uint32_t va = WriteCssLumenScratchUtf16Be(glue, 2u + static_cast<uint32_t>(i), want);
 							if (va != 0u)
 							{
-								PoyoBridge::CallGuest(poyoCtx, smash4_online::plugins::room_css_v304::kVaLumenSetTextUtf16,
-									baseLayout, smash4_online::plugins::room_css_v304::kPanelNameTextSlotBase + static_cast<uint32_t>(i), va);
+								PoyoBridge::CallGuest(poyoCtx, kVaLumenSetTextUtf16BySlot,
+									panelDoc, smash4_online::plugins::room_css_v304::kPanelNameTextSlotBase + static_cast<uint32_t>(i), va);
+								if (glue->hasLumenMcSetVisible)
+								{
+									const uint32_t panelObj = glue->panelNametagObj[static_cast<size_t>(i)].load(std::memory_order_acquire);
+									if (panelObj >= kMinValidGuestMem2Va && memory_isAddressRangeAccessible(panelObj + 0x34u, 8u))
+									{
+										const bool showName = snap.slots[static_cast<size_t>(i)].occupied;
+										PoyoBridge::CallGuest(poyoCtx, kVaLumenMcSetVisible, panelObj + 0x34u, showName ? 1u : 0u);
+									}
+								}
 							}
 						}
 					}
@@ -2366,6 +2476,7 @@ namespace ForGloryOnline
 					}
 
 					glue->activeCssThis.store(cssThis, std::memory_order_release);
+					glue->ResetCssPanelState();
 					{
 						std::lock_guard lk(glue->cssTextMtx);
 						glue->lastPushedSlot2Name.clear();
@@ -2413,15 +2524,35 @@ namespace ForGloryOnline
 					return PoyoBridge::GuestHookAction::Return;
 				}
 
+				// 4a-2. CSS::panelNametag_refresh (0x028B7430): capture panelLumenDoc (*(node + 0x2C)) & panel widget pointers,
+				//       always running original so native nametag MovieClip handles initialize cleanly.
+				if (glue && va == smash4_online::plugins::room_css_v304::kVaCssPanelNametagRefresh)
+				{
+					const uint32_t widgetThis = poyoCtx.gpr[3];
+					if (widgetThis >= kMinValidGuestMem2Va && memory_isAddressRangeAccessible(widgetThis + 0x18u, 0x24u))
+					{
+						const uint8_t panelSlot = ReadGuestU8(widgetThis + 0x18u);
+						const uint32_t node = ReadGuestBE32(widgetThis + 0x30u);
+						const uint32_t doc = (node >= kMinValidGuestMem2Va && memory_isAddressRangeAccessible(node + 0x2Cu, 4u))
+							? ReadGuestBE32(node + 0x2Cu) : 0u;
+						if (panelSlot < 4u)
+							glue->panelNametagObj[panelSlot].store(widgetThis, std::memory_order_release);
+						if (doc >= kMinValidGuestMem2Va)
+							glue->panelLumenDoc.store(doc, std::memory_order_release);
+					}
+					return PoyoBridge::GuestHookAction::RunOriginal;
+				}
+
 				// 4b. Live Online CSS per-frame maintenance (non-CallOriginal safe pre-hook on kVaCssBaseUpdate):
 				//     re-assert allow_solo_ready=1 (CSS init zeroes +0x6BC), block local P2 join, track P1 pick,
-				//     and push live dynamic P2/Room Lumen text updates via 0x0309A84C.
+				//     and push live dynamic P2/Room Lumen text updates after cssF >= 20u.
 				if (glue && va == smash4_online::plugins::room_css_v304::kVaCssBaseUpdate)
 				{
 					if (glue->onlineIntentActive.load(std::memory_order_acquire))
 					{
 						const uint32_t cssThis = poyoCtx.gpr[3];
 						const bool inRoom = glue->inRoomCssMode.load(std::memory_order_acquire);
+						const uint32_t cssF = glue->cssUpdateFrame.fetch_add(1u, std::memory_order_acq_rel) + 1u;
 						WriteGuestU8(kVaCssAllowSoloReadyFlag, 1u);
 						if (!inRoom)
 						{
@@ -2457,7 +2588,7 @@ namespace ForGloryOnline
 						if (cssThis >= 0x10000000u)
 						{
 							glue->activeCssThis.store(cssThis, std::memory_order_release);
-							PushDynamicCssLumenTexts(poyoCtx, glue, cssThis, inRoom);
+							PushDynamicCssLumenTexts(poyoCtx, glue, cssThis, inRoom, cssF);
 						}
 					}
 					return PoyoBridge::GuestHookAction::RunOriginal;
@@ -2512,9 +2643,12 @@ namespace ForGloryOnline
 					{
 						if (glue->session && glue->session->matchmaking().state() == smash4_online::MatchmakingState::kInRoom)
 						{
-							glue->session->room_css().set_local_ready(true);
-							cemuLog_log(LogType::Force, "[ForGlory] Room CSS START -> local player READY (room='{}')",
-								glue->session->matchmaking().room_code());
+							if (!glue->session->room_css().is_local_ready())
+							{
+								glue->session->room_css().set_local_ready(true);
+								cemuLog_log(LogType::Force, "[ForGlory] Room CSS START -> local player READY (room='{}')",
+									glue->session->matchmaking().room_code());
+							}
 						}
 						else
 						{
@@ -2523,23 +2657,35 @@ namespace ForGloryOnline
 					}
 					else if (mode == smash4_online::MatchQueueMode::kDirect)
 					{
+						const bool alreadyConnecting = glue->startDirectConnectRequested.load(std::memory_order_acquire) ||
+							(glue->session && glue->session->matchmaking().state() != smash4_online::MatchmakingState::kIdle);
 						if (glue->hasDirectTargetCode.load(std::memory_order_acquire))
 						{
-							glue->startDirectConnectRequested.store(true, std::memory_order_release);
-							ConfigureCssPluginUiState(glue, true, true);
-							cemuLog_log(LogType::Force, "[ForGlory] Direct CSS START -> connecting with target code");
+							if (!alreadyConnecting)
+							{
+								glue->startDirectConnectRequested.store(true, std::memory_order_release);
+								ConfigureCssPluginUiState(glue, true, true);
+								cemuLog_log(LogType::Force, "[ForGlory] Direct CSS START -> connecting with target code");
+							}
 						}
-						else
+						else if (!alreadyConnecting)
 						{
 							glue->openDirectModalRequested.store(true, std::memory_order_release);
 						}
 					}
 					else
 					{
-						glue->startQueueRequested.store(true, std::memory_order_release);
-						ConfigureCssPluginUiState(glue, true, true);
-						cemuLog_log(LogType::Force, "[ForGlory] Online CSS START (0x02051A58) -> starting matchmaking ({})",
-							smash4_online::queue_mode_name(mode));
+						const bool alreadySearching = glue->startQueueRequested.load(std::memory_order_acquire) ||
+							(glue->session &&
+							 (glue->session->phase() == smash4_online::SessionPhase::kSearching ||
+							  glue->session->matchmaking().state() == smash4_online::MatchmakingState::kQueuing));
+						if (!alreadySearching)
+						{
+							glue->startQueueRequested.store(true, std::memory_order_release);
+							ConfigureCssPluginUiState(glue, true, true);
+							cemuLog_log(LogType::Force, "[ForGlory] Online CSS START (0x02051A58) -> starting matchmaking ({})",
+								smash4_online::queue_mode_name(mode));
+						}
 					}
 					return PoyoBridge::GuestHookAction::Return;
 				}
@@ -2563,6 +2709,7 @@ namespace ForGloryOnline
 						glue->cssLayoutBuilt.store(false, std::memory_order_release);
 						glue->pendingBaseCapture.store(false, std::memory_order_release);
 						glue->activeCssThis.store(0u, std::memory_order_release);
+						glue->ResetCssPanelState();
 						glue->seqSceneThis.store(0u, std::memory_order_release);
 						glue->closeOverlayModalsRequested.store(true, std::memory_order_release);
 						WriteGuestU8(kVaCssAllowSoloReadyFlag, 0u);
@@ -2865,8 +3012,9 @@ namespace ForGloryOnline
 
 			WiiuNetTransportBridge& m_transport;
 			GuestTransitionGlue& m_glue;
-			std::mutex m_scratchMtx;
-			uint32_t m_scratchCursor = kScratchPoolBase;
+			GuestScratchArena m_scratchArena;
+			uint32_t m_hostPoolMptr = 0u;
+			uint32_t m_cssLumenPoolMptr = 0u;
 			std::mutex m_hookMtx;
 			std::array<HookEntry, kMaxHookSlots> m_hookTable{};
 			std::array<uint8_t, 32> m_manifestSha256{};
@@ -2903,12 +3051,14 @@ namespace ForGloryOnline
 			void OnTitleLoaded() override
 			{
 				m_armed = false;
+				m_host.release_code_cave_pools();
 				m_glue.Reset();
 				m_glue.session = &m_session;
-				m_host.reset_scratch();
 				UnregisterAdapterMenuHooks();
 				m_mmSock.Close();
 				m_portRes.Release();
+				m_pendingModalActions.Clear();
+				m_overlayStatusStore.Reset();
 				m_frameTickCount = 0u;
 				m_queueSubmittedForSearch = false;
 				m_ipcAutoStartRoomHost = false;
@@ -2922,9 +3072,9 @@ namespace ForGloryOnline
 				m_hasSavedCssPick = false;
 				m_pendingSaveCssPick = false;
 				m_seededCssSlot = false;
-				m_recentDirectCodes.clear();
 				{
 					std::lock_guard lk(m_modalMtx);
+					m_recentDirectCodes.clear();
 					m_modalKind = InGameModalKind::None;
 					m_modalInputBuf[0] = '\0';
 					m_modalError.clear();
@@ -2947,14 +3097,20 @@ namespace ForGloryOnline
 				{
 					return;
 				}
+				if (!m_host.allocate_code_cave_pools())
+				{
+					return;
+				}
 				const auto validation = smash4_online::adapters::validate_host_adapter_contract(m_host);
 				if (!validation.ok)
 				{
 					cemuLog_log(LogType::Force, "[ForGlory] Host adapter contract check failed ({} error(s))", validation.errors.size());
 					for (const auto& e : validation.errors)
 						cemuLog_log(LogType::Force, "[ForGlory]   - {}", e);
+					m_host.release_code_cave_pools();
 					return;
 				}
+				m_host.reset_scratch();
 
 				const auto gcPol = m_session.active_gc_trigger_fix_policy();
 				Rollback::SetLocalGcTriggerFixPolicy(gcPol.effective_enabled, gcPol.threshold);
@@ -2963,7 +3119,10 @@ namespace ForGloryOnline
 				m_session.set_replay_recording_enabled(true);
 				m_armed = m_session.on_title_loaded();
 				if (!m_armed)
+				{
+					m_host.release_code_cave_pools();
 					return;
+				}
 
 				LoadUserConfigAndConfigureMatchmaking();
 				InstallAdapterMenuHooks();
@@ -2978,6 +3137,7 @@ namespace ForGloryOnline
 				// Consume any pre-seeded launcher join-room.json before BootSequenceScene runs
 				// so cold-boot launches automatically skip Title/Online Menu straight into CSS!
 				PollJoinRoomIpc();
+				UpdateOverlayStatusSnapshot();
 				WriteGameStatusJson(true);
 
 				cemuLog_log(LogType::Force,
@@ -3016,6 +3176,7 @@ namespace ForGloryOnline
 					if (m_session.matchmaking().state() != smash4_online::MatchmakingState::kInRoom)
 						OpenInGameModal(InGameModalKind::RoomCode);
 				}
+				ProcessPendingModalActions();
 				if (m_glue.livePickDirty.exchange(false, std::memory_order_acq_rel))
 				{
 					const uint8_t fid = m_glue.livePickedFighterId.load(std::memory_order_acquire);
@@ -3081,7 +3242,8 @@ namespace ForGloryOnline
 				// 9. Flush pending css-picks.json atomically off guest PPC hook stacks.
 				FlushPendingCssPickIfNeeded();
 
-				// 10. Keep game-status.json fresh for launcher handoff & status polling.
+				// 10. Refresh render-thread-safe overlay status snapshot and keep game-status.json fresh.
+				UpdateOverlayStatusSnapshot();
 				if (m_frameTickCount == 1u || (m_frameTickCount % kGameStatusHeartbeatFrames) == 0u ||
 				    (m_frameTickCount % 15u) == 0u)
 				{
@@ -3100,6 +3262,8 @@ namespace ForGloryOnline
 					FlushCompletedReplayIfNeeded();
 				}
 				m_armed = false;
+				m_pendingModalActions.Clear();
+				m_overlayStatusStore.Reset();
 				{
 					std::lock_guard lk(m_saveRestoreMtx);
 					m_pendingSaveRestores.clear();
@@ -3108,6 +3272,7 @@ namespace ForGloryOnline
 				m_seededCssSlot = false;
 				m_mmSock.Close();
 				m_portRes.Release();
+				m_host.release_code_cave_pools();
 				m_glue.Reset();
 				Rollback::SetTransportAdapter(nullptr);
 				m_transport.Shutdown();
@@ -3340,10 +3505,20 @@ namespace ForGloryOnline
 				m_session.prepare_overlay(m_lastViewport);
 			}
 
-			void RenderOverlay(float windowWidth, float windowHeight, float /*fontSize*/) override
+			void RenderOverlay(float windowWidth, float windowHeight, float fontSize) override
 			{
 				if (!m_armed)
 					return;
+
+				const float reqFontSize = (fontSize > 1.0f) ? fontSize : 15.0f;
+				ImFont* precachedFont = ImGui_GetFont(reqFontSize);
+				const bool pushedFont = (precachedFont != nullptr);
+				if (pushedFont)
+					ImGui::PushFont(precachedFont);
+				ImFont* activeFont = pushedFont ? precachedFont : ImGui::GetFont();
+				if (!activeFont)
+					return;
+
 				auto vp = m_lastViewport;
 				if (vp.present_w <= 0.0f || vp.present_h <= 0.0f)
 				{
@@ -3378,8 +3553,11 @@ namespace ForGloryOnline
 					}
 				}
 
-				RenderOnlineStatusStrip(vp, fg);
+				RenderOnlineStatusStrip(vp, fg, activeFont);
 				RenderInGameModal(vp, fg);
+
+				if (pushedFont)
+					ImGui::PopFont();
 			}
 
 			void ReleaseOverlayGpuResources() override
@@ -3536,7 +3714,12 @@ namespace ForGloryOnline
 				out["save_in_boot_phase"] = picojson::value(m_session.save_unlock().in_boot_phase());
 				out["saved_css_fighter"] = picojson::value(static_cast<double>(m_savedCssPick.fighter_id));
 				out["saved_css_costume"] = picojson::value(static_cast<double>(m_savedCssPick.costume_id));
-				out["recent_direct_codes_count"] = picojson::value(static_cast<double>(m_recentDirectCodes.size()));
+				size_t recentCount = 0u;
+				{
+					std::lock_guard lk(m_modalMtx);
+					recentCount = m_recentDirectCodes.size();
+				}
+				out["recent_direct_codes_count"] = picojson::value(static_cast<double>(recentCount));
 				out["logged_in"] = picojson::value(id.present);
 				out["uid"] = picojson::value(id.uid_str);
 				out["display_name"] = picojson::value(id.display_name);
@@ -3627,7 +3810,11 @@ namespace ForGloryOnline
 							static_cast<unsigned>(loadedPick.fighter_id),
 							static_cast<unsigned>(loadedPick.costume_id));
 					}
-					m_recentDirectCodes = smash4_online::persistence::load_direct_codes(onlineDir, uid);
+					{
+						auto loadedCodes = smash4_online::persistence::load_direct_codes(onlineDir, uid);
+						std::lock_guard lk(m_modalMtx);
+						m_recentDirectCodes = std::move(loadedCodes);
+					}
 					if (!ep.rankedOpponentVisibility.empty() && LookupEnv4Glory("RANKED_OPPONENT_VISIBILITY") == nullptr)
 					{
 						m_session.set_ranked_opponent_visibility(
@@ -3692,6 +3879,10 @@ namespace ForGloryOnline
 				m_glue.hasMenuLayoutGetSelectedSlot = PoyoBridge::VerifyGuestSig4(kVaMenuLayoutGetSelectedSlot, kSigMenuLayoutGetSelectedSlot);
 				m_glue.hasLumenSetTextUtf16 = PoyoBridge::VerifyGuestSig4(
 					smash4_online::plugins::css_v304::kVaLumenSetTextUtf16, kSigLumenSetTextUtf16);
+				m_glue.hasLumenSetTextUtf16BySlot = PoyoBridge::VerifyGuestSig4(
+					kVaLumenSetTextUtf16BySlot, kSigLumenSetTextUtf16BySlot);
+				m_glue.hasLumenMcSetVisible = PoyoBridge::VerifyGuestSig4(
+					kVaLumenMcSetVisible, kSigLumenMcSetVisible);
 
 				if (PoyoBridge::VerifyGuestSig4(kVaMenuButtonOpenView, kSigMenuButtonOpenView))
 				{
@@ -4670,14 +4861,19 @@ namespace ForGloryOnline
 				const std::string norm = smash4_online::persistence::normalize_connect_code(rawCode);
 				if (norm.empty())
 					return;
-				m_recentDirectCodes.erase(
-					std::remove(m_recentDirectCodes.begin(), m_recentDirectCodes.end(), norm),
-					m_recentDirectCodes.end());
-				m_recentDirectCodes.insert(m_recentDirectCodes.begin(), norm);
-				if (m_recentDirectCodes.size() > 8u)
-					m_recentDirectCodes.resize(8u);
+				std::vector<std::string> snapshot;
+				{
+					std::lock_guard lk(m_modalMtx);
+					m_recentDirectCodes.erase(
+						std::remove(m_recentDirectCodes.begin(), m_recentDirectCodes.end(), norm),
+						m_recentDirectCodes.end());
+					m_recentDirectCodes.insert(m_recentDirectCodes.begin(), norm);
+					if (m_recentDirectCodes.size() > 8u)
+						m_recentDirectCodes.resize(8u);
+					snapshot = m_recentDirectCodes;
+				}
 				(void)smash4_online::persistence::save_direct_codes(
-					m_host.online_dir(), m_session.user_identity().uid_str, m_recentDirectCodes);
+					m_host.online_dir(), m_session.user_identity().uid_str, snapshot);
 			}
 
 			void QueueCssPickSave(uint8_t fighterId, uint8_t costumeId, uint8_t slotColor = 0u)
@@ -4970,28 +5166,179 @@ namespace ForGloryOnline
 				return false;
 			}
 
-			bool WantsStatusStripOverlay() const noexcept
+			void ProcessPendingModalActions()
 			{
-				if (!m_glue.onlineIntentActive.load(std::memory_order_acquire))
-					return false;
-				if (m_session.phase() == smash4_online::SessionPhase::kInMatch ||
-				    m_session.in_practice_queue())
-					return false;
-				const auto mmState = const_cast<smash4_online::OnlineSession&>(m_session).matchmaking().state();
-				if (m_session.phase() == smash4_online::SessionPhase::kSearching ||
-				    mmState == smash4_online::MatchmakingState::kQueuing)
-					return true;
-				if (mmState == smash4_online::MatchmakingState::kInRoom)
-					return true;
-				if (m_glue.cssLayoutBuilt.load(std::memory_order_acquire) &&
-				    m_glue.requestedQueueMode.load(std::memory_order_acquire) == static_cast<uint8_t>(smash4_online::MatchQueueMode::kDirect))
-					return true;
-				return false;
+				const auto actions = m_pendingModalActions.Drain();
+				if (actions.empty())
+					return;
+				auto& mm = m_session.matchmaking();
+				for (const auto& act : actions)
+				{
+					switch (act.kind)
+					{
+					case PendingModalActionKind::CloseModal:
+						CloseInGameModal();
+						break;
+					case PendingModalActionKind::DirectConnectCode:
+						BeginDirectConnectWithCode(act.code);
+						break;
+					case PendingModalActionKind::CreatePublicRoom:
+					{
+						ApplyMatchmakingClientConfig();
+						(void)m_mmSock.EnsureOpen();
+						std::string err;
+						if (mm.create_room("", 4u, false, &err))
+						{
+							m_ipcAutoStartRoomHost = false;
+							m_roomCreatedAtMs = m_host.monotonic_now_ms();
+							m_lastRoomStartTryMs = 0u;
+							CloseInGameModal();
+							cemuLog_log(LogType::Force, "[ForGlory:MM] In-game Create Room sent -> {}:{}", m_mmHost, m_mmPort);
+							WriteGameStatusJson(true);
+						}
+						else
+						{
+							std::lock_guard lk(m_modalMtx);
+							m_modalError = err.empty() ? "Create room failed." : err;
+						}
+						break;
+					}
+					case PendingModalActionKind::JoinRoomCode:
+					{
+						const std::string entered = TrimAscii(act.code);
+						if (entered.empty())
+						{
+							std::lock_guard lk(m_modalMtx);
+							m_modalError = "Enter a Room Code.";
+						}
+						else
+						{
+							ApplyMatchmakingClientConfig();
+							(void)m_mmSock.EnsureOpen();
+							std::string err;
+							if (mm.join_room(entered, &err))
+							{
+								m_ipcAutoStartRoomHost = false;
+								CloseInGameModal();
+								cemuLog_log(LogType::Force, "[ForGlory:MM] In-game Join Room '{}' sent -> {}:{}",
+									entered, m_mmHost, m_mmPort);
+								WriteGameStatusJson(true);
+							}
+							else
+							{
+								std::lock_guard lk(m_modalMtx);
+								m_modalError = err.empty() ? "Join room failed." : err;
+							}
+						}
+						break;
+					}
+					case PendingModalActionKind::None:
+					default:
+						break;
+					}
+				}
 			}
 
-			void RenderOnlineStatusStrip(const smash4_online::OverlayViewport& vp, ImDrawList* fg)
+			void UpdateOverlayStatusSnapshot()
 			{
-				if (!fg || !WantsStatusStripOverlay())
+				OnlineOverlayStatusSnapshot snap{};
+				const auto& pal = m_session.theme().palette();
+				snap.cardFillSoft = static_cast<uint32_t>(pal.card_fill_soft);
+				snap.cardBorder = static_cast<uint32_t>(pal.card_border);
+				snap.textPrimary = static_cast<uint32_t>(pal.text_primary);
+
+				const auto& mm = m_session.matchmaking();
+				const auto mmState = mm.state();
+				if (mmState == smash4_online::MatchmakingState::kInRoom && !mm.room_code().empty())
+				{
+					snap.inLiveRoom = true;
+					snap.liveRoomCode = mm.room_code();
+					snap.liveRoomPlayers = static_cast<uint32_t>(mm.room_current_players());
+					snap.liveRoomMaxPlayers = static_cast<uint32_t>(mm.room_max_players());
+				}
+
+				const bool onlineActive = m_glue.onlineIntentActive.load(std::memory_order_acquire);
+				const bool inMatchOrPractice =
+					(m_session.phase() == smash4_online::SessionPhase::kInMatch) ||
+					m_session.in_practice_queue();
+
+				if (onlineActive && !inMatchOrPractice)
+				{
+					const auto mode = static_cast<smash4_online::MatchQueueMode>(
+						m_glue.requestedQueueMode.load(std::memory_order_acquire));
+					const bool inRoom = m_glue.inRoomCssMode.load(std::memory_order_acquire);
+
+					if (mmState == smash4_online::MatchmakingState::kInRoom)
+					{
+						const std::string rcode = mm.room_code().empty() ? "..." : mm.room_code();
+						char buf[160]{};
+						if (inRoom)
+						{
+							std::snprintf(buf, sizeof(buf),
+								"Room %s (%u/%u)  |  %s  |  Hold B: Leave",
+								rcode.c_str(),
+								static_cast<unsigned>(mm.room_current_players()),
+								static_cast<unsigned>(mm.room_max_players()),
+								m_session.room_css().is_local_ready() ? "READY" : "Pick Fighter & Press START");
+						}
+						else
+						{
+							std::snprintf(buf, sizeof(buf),
+								"Direct %s (%u/2)  |  Waiting for opponent...  |  Hold B: Leave",
+								rcode.c_str(), static_cast<unsigned>(mm.room_current_players()));
+						}
+						snap.wantsStatusStrip = true;
+						snap.statusStripLine = buf;
+					}
+					else if (mmState == smash4_online::MatchmakingState::kQueuing ||
+					         m_session.phase() == smash4_online::SessionPhase::kSearching)
+					{
+						uint64_t startedMs = 0u;
+						{
+							std::lock_guard lk(m_modalMtx);
+							startedMs = m_searchStartMs;
+						}
+						const uint64_t nowMs = m_host.monotonic_now_ms();
+						const uint32_t elapsedSec = (startedMs > 0u && nowMs >= startedMs)
+							? static_cast<uint32_t>((nowMs - startedMs) / 1000u)
+							: 0u;
+						char buf[160]{};
+						std::snprintf(buf, sizeof(buf),
+							"Searching %s (%u:%02u)  |  %s  |  Z: Cancel  |  Hold B: Menu",
+							ModePillLabelForQueue(mode), elapsedSec / 60u, elapsedSec % 60u, m_mmHost.c_str());
+						snap.wantsStatusStrip = true;
+						snap.statusStripLine = buf;
+					}
+					else if (m_glue.cssLayoutBuilt.load(std::memory_order_acquire) &&
+					         mode == smash4_online::MatchQueueMode::kDirect)
+					{
+						std::string code;
+						{
+							std::lock_guard lk(m_modalMtx);
+							code = m_activeDirectCode;
+						}
+						snap.wantsStatusStrip = true;
+						if (!code.empty())
+							snap.statusStripLine = "Direct Target: " + code + "  |  Pick Fighter & Press START to Connect";
+						else
+							snap.statusStripLine = "Direct 1v1  |  Press START to Enter Connect Code";
+					}
+				}
+
+				m_overlayStatusStore.Update(std::move(snap));
+			}
+
+			bool WantsStatusStripOverlay() const noexcept
+			{
+				return m_overlayStatusStore.WantsStatusStrip();
+			}
+
+			void RenderOnlineStatusStrip(const smash4_online::OverlayViewport& vp, ImDrawList* fg, ImFont* font)
+			{
+				if (!fg || !font || !WantsStatusStripOverlay())
+					return;
+				const auto snap = m_overlayStatusStore.Read();
+				if (!snap.wantsStatusStrip || snap.statusStripLine.empty())
 					return;
 				const float gw = (vp.present_w > 0.0f) ? vp.present_w : vp.window_w;
 				const float gh = (vp.present_h > 0.0f) ? vp.present_h : vp.window_h;
@@ -5001,74 +5348,8 @@ namespace ForGloryOnline
 					return;
 
 				const float sc = std::max(0.6f, gh / 1080.0f);
-				const auto& pal = m_session.theme().palette();
-				const auto& mm = m_session.matchmaking();
-				const auto mmState = mm.state();
-				const auto mode = static_cast<smash4_online::MatchQueueMode>(
-					m_glue.requestedQueueMode.load(std::memory_order_acquire));
-				const bool inRoom = m_glue.inRoomCssMode.load(std::memory_order_acquire);
-
-				std::string line;
-				if (mmState == smash4_online::MatchmakingState::kInRoom)
-				{
-					const std::string rcode = mm.room_code().empty() ? "..." : mm.room_code();
-					char buf[160]{};
-					if (inRoom)
-					{
-						std::snprintf(buf, sizeof(buf),
-							"Room %s (%u/%u)  |  %s  |  Hold B: Leave",
-							rcode.c_str(),
-							static_cast<unsigned>(mm.room_current_players()),
-							static_cast<unsigned>(mm.room_max_players()),
-							m_session.room_css().is_local_ready() ? "READY" : "Pick Fighter & Press START");
-					}
-					else
-					{
-						std::snprintf(buf, sizeof(buf),
-							"Direct %s (%u/2)  |  Waiting for opponent...  |  Hold B: Leave",
-							rcode.c_str(), static_cast<unsigned>(mm.room_current_players()));
-					}
-					line = buf;
-				}
-				else if (mmState == smash4_online::MatchmakingState::kQueuing ||
-				         m_session.phase() == smash4_online::SessionPhase::kSearching)
-				{
-					uint64_t startedMs = 0u;
-					{
-						std::lock_guard lk(m_modalMtx);
-						startedMs = m_searchStartMs;
-					}
-					const uint64_t nowMs = m_host.monotonic_now_ms();
-					const uint32_t elapsedSec = (startedMs > 0u && nowMs >= startedMs)
-						? static_cast<uint32_t>((nowMs - startedMs) / 1000u)
-						: 0u;
-					char buf[160]{};
-					std::snprintf(buf, sizeof(buf),
-						"Searching %s (%u:%02u)  |  %s  |  Z: Cancel  |  Hold B: Menu",
-						ModePillLabelForQueue(mode), elapsedSec / 60u, elapsedSec % 60u, m_mmHost.c_str());
-					line = buf;
-				}
-				else if (mode == smash4_online::MatchQueueMode::kDirect)
-				{
-					std::string code;
-					{
-						std::lock_guard lk(m_modalMtx);
-						code = m_activeDirectCode;
-					}
-					if (!code.empty())
-						line = "Direct Target: " + code + "  |  Pick Fighter & Press START to Connect";
-					else
-						line = "Direct 1v1  |  Press START to Enter Connect Code";
-				}
-				else
-				{
-					return;
-				}
-
-				ImFont* font = ImGui::GetFont();
 				const float fontSz = 18.0f * sc;
-				const ImVec2 tsz = font ? font->CalcTextSizeA(fontSz, FLT_MAX, 0.0f, line.c_str())
-				                        : ImVec2(static_cast<float>(line.size()) * fontSz * 0.54f, fontSz);
+				const ImVec2 tsz = font->CalcTextSizeA(fontSz, FLT_MAX, 0.0f, snap.statusStripLine.c_str());
 				const float padX = 18.0f * sc;
 				const float padY = 8.0f * sc;
 				const float pw = tsz.x + padX * 2.0f;
@@ -5076,10 +5357,10 @@ namespace ForGloryOnline
 				const float x0 = std::round(gx + (gw - pw) * 0.5f);
 				const float y0 = std::round(gy + gh * 0.945f - ph);
 
-				fg->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + pw, y0 + ph), static_cast<ImU32>(pal.card_fill_soft), 6.0f * sc);
-				fg->AddRect(ImVec2(x0, y0), ImVec2(x0 + pw, y0 + ph), static_cast<ImU32>(pal.card_border), 6.0f * sc, 0, 1.0f);
+				fg->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + pw, y0 + ph), static_cast<ImU32>(snap.cardFillSoft), 6.0f * sc);
+				fg->AddRect(ImVec2(x0, y0), ImVec2(x0 + pw, y0 + ph), static_cast<ImU32>(snap.cardBorder), 6.0f * sc, 0, 1.0f);
 				fg->AddText(font, fontSz, ImVec2(std::round(x0 + padX), std::round(y0 + padY)),
-					static_cast<ImU32>(pal.text_primary), line.c_str());
+					static_cast<ImU32>(snap.textPrimary), snap.statusStripLine.c_str());
 			}
 
 			void RenderInGameModal(const smash4_online::OverlayViewport& vp, ImDrawList* fg)
@@ -5087,15 +5368,19 @@ namespace ForGloryOnline
 				InGameModalKind kind = InGameModalKind::None;
 				std::string errMsg;
 				std::vector<std::string> recentCodes;
+				char inputBuf[sizeof(m_modalInputBuf)]{};
 				{
 					std::lock_guard lk(m_modalMtx);
 					kind = m_modalKind;
 					errMsg = m_modalError;
 					recentCodes = m_recentDirectCodes;
+					std::memcpy(inputBuf, m_modalInputBuf, sizeof(inputBuf));
+					inputBuf[sizeof(inputBuf) - 1u] = '\0';
 				}
 				if (kind == InGameModalKind::None)
 					return;
 
+				const auto statusSnap = m_overlayStatusStore.Read();
 				const float gw = (vp.present_w > 0.0f) ? vp.present_w : vp.window_w;
 				const float gh = (vp.present_h > 0.0f) ? vp.present_h : vp.window_h;
 				const float gx = vp.present_x;
@@ -5124,11 +5409,13 @@ namespace ForGloryOnline
 						ImGui::TextUnformatted("Enter opponent Connect Code (e.g. ABCD#123):");
 						ImGui::Spacing();
 						ImGui::SetNextItemWidth(-1.0f);
-						bool enterPressed = false;
+						const bool enterPressed = ImGui::InputText("##DirectCodeInput", inputBuf, sizeof(inputBuf),
+							ImGuiInputTextFlags_CharsUppercase | ImGuiInputTextFlags_EnterReturnsTrue);
+						if (ImGui::IsItemEdited())
 						{
 							std::lock_guard lk(m_modalMtx);
-							enterPressed = ImGui::InputText("##DirectCodeInput", m_modalInputBuf, sizeof(m_modalInputBuf),
-								ImGuiInputTextFlags_CharsUppercase | ImGuiInputTextFlags_EnterReturnsTrue);
+							std::memcpy(m_modalInputBuf, inputBuf, sizeof(m_modalInputBuf));
+							m_modalInputBuf[sizeof(m_modalInputBuf) - 1u] = '\0';
 						}
 						if (!errMsg.empty())
 						{
@@ -5138,18 +5425,13 @@ namespace ForGloryOnline
 						ImGui::Spacing();
 						if (enterPressed || ImGui::Button("Connect", ImVec2(130.0f * sc, 34.0f * sc)))
 						{
-							std::string entered;
-							{
-								std::lock_guard lk(m_modalMtx);
-								entered = m_modalInputBuf;
-							}
-							BeginDirectConnectWithCode(entered);
+							m_pendingModalActions.Enqueue(PendingModalActionKind::DirectConnectCode, std::string(inputBuf));
 						}
 						ImGui::SameLine();
 						if (ImGui::Button("Cancel (Esc / B)", ImVec2(145.0f * sc, 34.0f * sc)) ||
 						    ImGui::IsKeyPressed(ImGuiKey_Escape))
 						{
-							CloseInGameModal();
+							m_pendingModalActions.Enqueue(PendingModalActionKind::CloseModal);
 						}
 
 						if (!recentCodes.empty())
@@ -5164,7 +5446,7 @@ namespace ForGloryOnline
 									ImGui::SameLine();
 								if (ImGui::Button(recentCodes[i].c_str(), ImVec2(110.0f * sc, 28.0f * sc)))
 								{
-									BeginDirectConnectWithCode(recentCodes[i]);
+									m_pendingModalActions.Enqueue(PendingModalActionKind::DirectConnectCode, recentCodes[i]);
 								}
 							}
 						}
@@ -5175,54 +5457,38 @@ namespace ForGloryOnline
 				{
 					if (ImGui::Begin("4Glory Room (2-4P)##4GloryRoom", nullptr, flags))
 					{
-						auto& mm = m_session.matchmaking();
-						const bool inLiveRoom = (mm.state() == smash4_online::MatchmakingState::kInRoom && !mm.room_code().empty());
-						if (inLiveRoom)
+						if (statusSnap.inLiveRoom && !statusSnap.liveRoomCode.empty())
 						{
 							ImGui::Text("Room Code: %s  (%u/%u players)",
-								mm.room_code().c_str(),
-								static_cast<unsigned>(mm.room_current_players()),
-								static_cast<unsigned>(mm.room_max_players()));
+								statusSnap.liveRoomCode.c_str(),
+								statusSnap.liveRoomPlayers,
+								statusSnap.liveRoomMaxPlayers);
 							ImGui::Spacing();
 							if (ImGui::Button("Copy Code", ImVec2(120.0f * sc, 32.0f * sc)))
-								ImGui::SetClipboardText(mm.room_code().c_str());
+								ImGui::SetClipboardText(statusSnap.liveRoomCode.c_str());
 							ImGui::SameLine();
 							if (ImGui::Button("Pick Fighter", ImVec2(130.0f * sc, 32.0f * sc)) ||
 							    ImGui::IsKeyPressed(ImGuiKey_Escape))
-								CloseInGameModal();
+								m_pendingModalActions.Enqueue(PendingModalActionKind::CloseModal);
 						}
 						else
 						{
 							if (ImGui::Button("Create Public Room (4P)", ImVec2(-1.0f, 36.0f * sc)))
 							{
-								ApplyMatchmakingClientConfig();
-								(void)m_mmSock.EnsureOpen();
-								std::string err;
-								if (mm.create_room("", 4u, false, &err))
-								{
-									m_ipcAutoStartRoomHost = false;
-									m_roomCreatedAtMs = m_host.monotonic_now_ms();
-									m_lastRoomStartTryMs = 0u;
-									CloseInGameModal();
-									cemuLog_log(LogType::Force, "[ForGlory:MM] In-game Create Room sent -> {}:{}", m_mmHost, m_mmPort);
-									WriteGameStatusJson(true);
-								}
-								else
-								{
-									std::lock_guard lk(m_modalMtx);
-									m_modalError = err.empty() ? "Create room failed." : err;
-								}
+								m_pendingModalActions.Enqueue(PendingModalActionKind::CreatePublicRoom);
 							}
 							ImGui::Spacing();
 							ImGui::Separator();
 							ImGui::Spacing();
 							ImGui::TextUnformatted("Or join by Room Code:");
 							ImGui::SetNextItemWidth(-1.0f);
-							bool enterPressed = false;
+							const bool enterPressed = ImGui::InputText("##RoomCodeInput", inputBuf, sizeof(inputBuf),
+								ImGuiInputTextFlags_CharsUppercase | ImGuiInputTextFlags_EnterReturnsTrue);
+							if (ImGui::IsItemEdited())
 							{
 								std::lock_guard lk(m_modalMtx);
-								enterPressed = ImGui::InputText("##RoomCodeInput", m_modalInputBuf, sizeof(m_modalInputBuf),
-									ImGuiInputTextFlags_CharsUppercase | ImGuiInputTextFlags_EnterReturnsTrue);
+								std::memcpy(m_modalInputBuf, inputBuf, sizeof(m_modalInputBuf));
+								m_modalInputBuf[sizeof(m_modalInputBuf) - 1u] = '\0';
 							}
 							if (!errMsg.empty())
 							{
@@ -5232,41 +5498,13 @@ namespace ForGloryOnline
 							ImGui::Spacing();
 							if (enterPressed || ImGui::Button("Join Room", ImVec2(130.0f * sc, 34.0f * sc)))
 							{
-								std::string entered;
-								{
-									std::lock_guard lk(m_modalMtx);
-									entered = TrimAscii(m_modalInputBuf);
-								}
-								if (entered.empty())
-								{
-									std::lock_guard lk(m_modalMtx);
-									m_modalError = "Enter a Room Code.";
-								}
-								else
-								{
-									ApplyMatchmakingClientConfig();
-									(void)m_mmSock.EnsureOpen();
-									std::string err;
-									if (mm.join_room(entered, &err))
-									{
-										m_ipcAutoStartRoomHost = false;
-										CloseInGameModal();
-										cemuLog_log(LogType::Force, "[ForGlory:MM] In-game Join Room '{}' sent -> {}:{}",
-											entered, m_mmHost, m_mmPort);
-										WriteGameStatusJson(true);
-									}
-									else
-									{
-										std::lock_guard lk(m_modalMtx);
-										m_modalError = err.empty() ? "Join room failed." : err;
-									}
-								}
+								m_pendingModalActions.Enqueue(PendingModalActionKind::JoinRoomCode, TrimAscii(inputBuf));
 							}
 							ImGui::SameLine();
 							if (ImGui::Button("Close (Esc / B)", ImVec2(140.0f * sc, 34.0f * sc)) ||
 							    ImGui::IsKeyPressed(ImGuiKey_Escape))
 							{
-								CloseInGameModal();
+								m_pendingModalActions.Enqueue(PendingModalActionKind::CloseModal);
 							}
 						}
 					}
@@ -5323,6 +5561,8 @@ namespace ForGloryOnline
 			bool m_seededCssSlot = false;
 			std::vector<std::string> m_recentDirectCodes;
 
+			PendingModalActionQueue m_pendingModalActions;
+			OverlayStatusSnapshotStore m_overlayStatusStore;
 			mutable std::mutex m_modalMtx;
 			InGameModalKind m_modalKind = InGameModalKind::None;
 			char m_modalInputBuf[32]{};
