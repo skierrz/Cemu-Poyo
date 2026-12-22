@@ -269,6 +269,8 @@ namespace
 			BFG_CHECK(picojson::parse(root, ss.str()).empty() && root.is<picojson::object>());
 			const auto& obj = root.get<picojson::object>();
 			BFG_CHECK(obj.count("version") == 1u && obj.at("version").get<double>() == 1.0);
+			BFG_CHECK(obj.count("engine") == 1u && obj.at("engine").get<std::string>() == "cemu-poyo");
+			BFG_CHECK(obj.count("modKey") == 1u && obj.at("modKey").get<std::string>() == "smash4");
 			BFG_CHECK(obj.count("state") == 1u);
 			const std::string st = obj.at("state").get<std::string>();
 			BFG_CHECK(st == "idle" || st == "busy");
@@ -276,7 +278,7 @@ namespace
 			const std::string scr = obj.at("screen").get<std::string>();
 			BFG_CHECK(scr == "menus" || scr == "online-css" || scr == "room" || scr == "searching" || scr == "match");
 			BFG_CHECK(obj.count("room") == 1u);
-			BFG_CHECK(obj.at("room").is<picojson::null>() || obj.at("room").is<std::string>());
+			BFG_CHECK(obj.at("room").is<picojson::null>() || obj.at("room").is<picojson::object>());
 			BFG_CHECK(obj.count("updatedAt") == 1u);
 			const std::string updatedAt = obj.at("updatedAt").get<std::string>();
 			BFG_CHECK(updatedAt.size() >= 20u && updatedAt.back() == 'Z');
@@ -2450,49 +2452,261 @@ namespace
 		ForGloryOnline::CoreBackend::SetActive(false);
 		fs::remove_all(tmpDir, ec);
 	}
+
+	// =========================================================================
+	// Suite 13: Discord Rich Presence game-status.json parity (structured room,
+	// fail-closed private room guard, engine, modKey, queue, setScore).
+	// =========================================================================
+	void TestDiscordRichPresenceStatusParity()
+	{
+		namespace fs = std::filesystem;
+		const fs::path tmpDir = fs::temp_directory_path() / "cemu_bella_discord_rpc_status_test";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+
+		auto readStatusObj = [&]() -> picojson::object {
+			std::ifstream sf(tmpDir / "game-status.json", std::ios::in | std::ios::binary);
+			BFG_CHECK(sf.is_open());
+			std::ostringstream ss;
+			ss << sf.rdbuf();
+			picojson::value root;
+			BFG_CHECK(picojson::parse(root, ss.str()).empty() && root.is<picojson::object>());
+			return root.get<picojson::object>();
+		};
+
+		wiiunet::udp::UdpSock mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+		BFG_CHECK(mockMm != wiiunet::udp::kBadSock);
+		wiiunet::udp::set_nonblocking(mockMm);
+		sockaddr_in mmBind{};
+		mmBind.sin_family = AF_INET;
+		mmBind.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		mmBind.sin_port = 0;
+		BFG_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&mmBind), sizeof(mmBind)) == 0);
+		sockaddr_in mmBound{};
+		wiiunet::udp::SockLen mmLen = sizeof(mmBound);
+		BFG_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&mmBound), &mmLen) == 0);
+		const uint16_t mockMmPort = ntohs(mmBound.sin_port);
+		BFG_CHECK(mockMmPort != 0u);
+
+		{
+			std::ofstream uf(tmpDir / "user.json", std::ios::out | std::ios::binary | std::ios::trunc);
+			uf << R"({"uid":"22222222-3333-4444-5555-666666666666","displayName":"RPCPlayer","connectCode":"RPC#42","playKey":"pk-rpc-test-0123456789abcdef"})";
+		}
+
+		ForGloryOnline::CoreBackend::SetActive(true);
+		const std::array<uint8_t, 32> vanillaManifest = smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256;
+		ForGloryOnline::CoreBackend::SetActiveManifestSha256(vanillaManifest);
+		BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", mockMmPort, "https://accounts.4glory.gg");
+		ForGloryOnline::CoreBackend::SetCurrentSceneName("MenuScene");
+
+		// 1) Idle menus: engine="cemu-poyo", modKey="smash4", room=null, no queue, no setScore.
+		ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+		{
+			const auto obj = readStatusObj();
+			BFG_CHECK(obj.at("engine").get<std::string>() == "cemu-poyo");
+			BFG_CHECK(obj.at("modKey").get<std::string>() == "smash4");
+			BFG_CHECK(obj.at("room").is<picojson::null>());
+			BFG_CHECK(obj.count("queue") == 0u);
+			BFG_CHECK(obj.count("setScore") == 0u);
+		}
+
+		// 2) Private room: structured room object MUST emit public=false (never bare string!).
+		BFG_CHECK(BrawlOnlineCore::RoomCreate(false, false));
+		{
+			const auto rs = BrawlOnlineCore::GetRoomSnapshot();
+			const auto obj = readStatusObj();
+			BFG_CHECK(obj.at("engine").get<std::string>() == "cemu-poyo");
+			BFG_CHECK(obj.at("modKey").get<std::string>() == "smash4");
+			BFG_CHECK(obj.at("screen").get<std::string>() == "room");
+			BFG_CHECK(obj.at("room").is<picojson::object>());
+			const auto& room = obj.at("room").get<picojson::object>();
+			BFG_CHECK(room.at("code").get<std::string>() == rs.code);
+			BFG_CHECK(room.at("public").is<bool>() && room.at("public").get<bool>() == false);
+			BFG_CHECK(static_cast<int>(room.at("players").get<double>()) == 1);
+			BFG_CHECK(static_cast<int>(room.at("maxPlayers").get<double>()) == 4);
+			BFG_CHECK(room.at("teams").is<bool>() && room.at("teams").get<bool>() == false);
+			BFG_CHECK(obj.count("queue") == 0u);
+			BFG_CHECK(obj.count("setScore") == 0u);
+		}
+
+		// 3) Visibility + slot count mutations flush immediately to game-status.json.
+		BFG_CHECK(BrawlOnlineCore::RoomSetVisibility(BrawlOnlineCore::RoomVisibility::Public));
+		{
+			const auto obj = readStatusObj();
+			const auto& room = obj.at("room").get<picojson::object>();
+			BFG_CHECK(room.at("public").get<bool>() == true);
+		}
+		BFG_CHECK(BrawlOnlineCore::RoomSetVisibility(BrawlOnlineCore::RoomVisibility::Invite));
+		{
+			const auto obj = readStatusObj();
+			const auto& room = obj.at("room").get<picojson::object>();
+			BFG_CHECK(room.at("public").get<bool>() == false);
+		}
+		BFG_CHECK(BrawlOnlineCore::RoomSetVisibility(BrawlOnlineCore::RoomVisibility::Friends));
+		{
+			const auto obj = readStatusObj();
+			const auto& room = obj.at("room").get<picojson::object>();
+			BFG_CHECK(room.at("public").get<bool>() == false);
+		}
+		BFG_CHECK(BrawlOnlineCore::RoomSetSlot(2, false));
+		BFG_CHECK(BrawlOnlineCore::RoomSetSlot(3, false));
+		{
+			const auto obj = readStatusObj();
+			const auto& room = obj.at("room").get<picojson::object>();
+			BFG_CHECK(static_cast<int>(room.at("maxPlayers").get<double>()) == 2);
+		}
+		BFG_CHECK(BrawlOnlineCore::RoomLeave());
+
+		// 4) Public 2v2 room + Bo3 set score progression + set end clears setScore.
+		BFG_CHECK(BrawlOnlineCore::RoomCreate(true, true));
+		BrawlOnlineCore::RoomReportSetGame(1u, 0u, 29u);
+		{
+			const auto obj = readStatusObj();
+			const auto& room = obj.at("room").get<picojson::object>();
+			BFG_CHECK(room.at("public").get<bool>() == true);
+			BFG_CHECK(room.at("teams").get<bool>() == true);
+			BFG_CHECK(static_cast<int>(room.at("maxPlayers").get<double>()) == 4);
+			BFG_CHECK(obj.count("setScore") == 1u && obj.at("setScore").get<std::string>() == "1-0");
+		}
+		BrawlOnlineCore::RoomReportSetGame(2u, 1u, 1u);
+		{
+			const auto obj = readStatusObj();
+			BFG_CHECK(obj.count("setScore") == 1u && obj.at("setScore").get<std::string>() == "1-1");
+		}
+		BFG_CHECK(BrawlOnlineCore::RoomSetAction(false));
+		{
+			const auto obj = readStatusObj();
+			BFG_CHECK(obj.count("setScore") == 0u);
+		}
+		BFG_CHECK(BrawlOnlineCore::RoomLeave());
+
+		// 5) Guest RoomJoin fails closed (public=false) so private rooms never leak a Join button.
+		std::string joinErr;
+		BFG_CHECK(BrawlOnlineCore::RoomJoin("KFQB", &joinErr));
+		{
+			const auto obj = readStatusObj();
+			BFG_CHECK(obj.at("room").is<picojson::object>());
+			const auto& room = obj.at("room").get<picojson::object>();
+			BFG_CHECK(room.at("code").get<std::string>() == "KFQB");
+			BFG_CHECK(room.at("public").get<bool>() == false);
+		}
+		BFG_CHECK(BrawlOnlineCore::RoomLeave());
+
+		// 6) Non-room searches emit queue token and room=null (Unranked, Twos, Direct 1v1, Direct 2v2).
+		BFG_CHECK(BrawlOnlineCore::StartSearch(BrawlOnlineCore::SearchMode::Unranked));
+		{
+			const auto obj = readStatusObj();
+			BFG_CHECK(obj.at("screen").get<std::string>() == "searching");
+			BFG_CHECK(obj.at("room").is<picojson::null>());
+			BFG_CHECK(obj.count("queue") == 1u && obj.at("queue").get<std::string>() == "unranked");
+		}
+		BrawlOnlineCore::CancelSearch();
+		{
+			const auto obj = readStatusObj();
+			BFG_CHECK(obj.at("room").is<picojson::null>());
+			BFG_CHECK(obj.count("queue") == 0u);
+		}
+
+		BFG_CHECK(BrawlOnlineCore::StartSearch(BrawlOnlineCore::SearchMode::Twos));
+		{
+			const auto obj = readStatusObj();
+			BFG_CHECK(obj.at("room").is<picojson::null>());
+			BFG_CHECK(obj.count("queue") == 1u && obj.at("queue").get<std::string>() == "twos");
+		}
+		BrawlOnlineCore::CancelSearch();
+
+		BrawlOnlineCore::SetDirectSearchOptions(2u, false, 0xFFu);
+		BFG_CHECK(BrawlOnlineCore::StartSearch(BrawlOnlineCore::SearchMode::Direct, "OPP#77"));
+		{
+			const auto obj = readStatusObj();
+			BFG_CHECK(obj.at("room").is<picojson::null>());
+			BFG_CHECK(obj.count("queue") == 1u && obj.at("queue").get<std::string>() == "direct");
+		}
+		BrawlOnlineCore::CancelSearch();
+
+		BrawlOnlineCore::SetDirectSearchOptions(4u, true, 0u);
+		BFG_CHECK(BrawlOnlineCore::StartSearch(BrawlOnlineCore::SearchMode::Direct, "OPP#77"));
+		{
+			const auto obj = readStatusObj();
+			BFG_CHECK(obj.at("room").is<picojson::null>());
+			BFG_CHECK(obj.count("queue") == 1u && obj.at("queue").get<std::string>() == "direct2v2");
+		}
+		BrawlOnlineCore::CancelSearch();
+
+		// 7) 4xM manifest + IPC private room create with ruleset emits modKey="4xm", public=false, ruleset="PRVXM".
+		std::array<uint8_t, 32> modManifest{};
+		modManifest[0] = 0x4Du;
+		modManifest[1] = 0x58u;
+		ForGloryOnline::CoreBackend::SetActiveManifestSha256(modManifest);
+		{
+			std::ofstream jf(tmpDir / "join-room.json", std::ios::out | std::ios::binary | std::ios::trunc);
+			jf << R"({"id":"rpc-4xm-priv-1","kind":"create","code":"XMRM","isPrivate":true,"maxPlayers":4,"teams":false,"rulesetData":{"code":"PRVXM","name":"4xM Private","game":"4xm","match":{"bestOf":3}}})";
+		}
+		ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+		{
+			const auto obj = readStatusObj();
+			BFG_CHECK(obj.at("engine").get<std::string>() == "cemu-poyo");
+			BFG_CHECK(obj.at("modKey").get<std::string>() == "4xm");
+			BFG_CHECK(obj.at("room").is<picojson::object>());
+			const auto& room = obj.at("room").get<picojson::object>();
+			BFG_CHECK(room.at("code").get<std::string>() == "XMRM");
+			BFG_CHECK(room.at("public").get<bool>() == false);
+			BFG_CHECK(room.count("ruleset") == 1u && room.at("ruleset").get<std::string>() == "PRVXM");
+		}
+
+		BrawlOnlineCore::Shutdown();
+		wiiunet::udp::close_sock(mockMm);
+		ForGloryOnline::CoreBackend::SetActive(false);
+		ForGloryOnline::CoreBackend::SetActiveManifestSha256(vanillaManifest);
+		fs::remove_all(tmpDir, ec);
+	}
 } // namespace
 
 int main()
 {
 	try
 	{
-		std::printf("[1/12] TestDynamicScratchArenaNo4xmOverlap...\n");
+		std::printf("[1/13] TestDynamicScratchArenaNo4xmOverlap...\n");
 		std::fflush(stdout);
 		TestDynamicScratchArenaNo4xmOverlap();
-		std::printf("[2/12] TestOnlineMenuChromeAndRankedDenialPolicy...\n");
+		std::printf("[2/13] TestOnlineMenuChromeAndRankedDenialPolicy...\n");
 		std::fflush(stdout);
 		TestOnlineMenuChromeAndRankedDenialPolicy();
-		std::printf("[3/12] TestForGloryCoreBackendContract...\n");
+		std::printf("[3/13] TestForGloryCoreBackendContract...\n");
 		std::fflush(stdout);
 		TestForGloryCoreBackendContract();
-		std::printf("[4/12] TestModRulesetAndSaveUnlockDiskWriteSanitizer...\n");
+		std::printf("[4/13] TestModRulesetAndSaveUnlockDiskWriteSanitizer...\n");
 		std::fflush(stdout);
 		TestModRulesetAndSaveUnlockDiskWriteSanitizer();
-		std::printf("[5/12] TestHardeningP0P1Invariants...\n");
+		std::printf("[5/13] TestHardeningP0P1Invariants...\n");
 		std::fflush(stdout);
 		TestHardeningP0P1Invariants();
-		std::printf("[6/12] TestStubbedRoomTransportAnd2v2Doubles...\n");
+		std::printf("[6/13] TestStubbedRoomTransportAnd2v2Doubles...\n");
 		std::fflush(stdout);
 		TestStubbedRoomTransportAnd2v2Doubles();
-		std::printf("[7/12] TestHostRoomSlotSyncAnd4xmRuleset...\n");
+		std::printf("[7/13] TestHostRoomSlotSyncAnd4xmRuleset...\n");
 		std::fflush(stdout);
 		TestHostRoomSlotSyncAnd4xmRuleset();
-		std::printf("[8/12] TestMiiReplayS4mtAndHandshakeBlob...\n");
+		std::printf("[8/13] TestMiiReplayS4mtAndHandshakeBlob...\n");
 		std::fflush(stdout);
 		TestMiiReplayS4mtAndHandshakeBlob();
-		std::printf("[9/12] TestRoomStageChoiceModes...\n");
+		std::printf("[9/13] TestRoomStageChoiceModes...\n");
 		std::fflush(stdout);
 		TestRoomStageChoiceModes();
-		std::printf("[10/12] TestCrossplayDigestV2PrngAndConfirmedChecksumFlush...\n");
+		std::printf("[10/13] TestCrossplayDigestV2PrngAndConfirmedChecksumFlush...\n");
 		std::fflush(stdout);
 		TestCrossplayDigestV2PrngAndConfirmedChecksumFlush();
-		std::printf("[11/12] TestSixAndEightPlayerTeamSetupAndHandover...\n");
+		std::printf("[11/13] TestSixAndEightPlayerTeamSetupAndHandover...\n");
 		std::fflush(stdout);
 		TestSixAndEightPlayerTeamSetupAndHandover();
-		std::printf("[12/12] TestFlow3StageTimerDirect2v2TwosAndRankedHttp...\n");
+		std::printf("[12/13] TestFlow3StageTimerDirect2v2TwosAndRankedHttp...\n");
 		std::fflush(stdout);
 		TestFlow3StageTimerDirect2v2TwosAndRankedHttp();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 12 SUITES PASSED\n");
+		std::printf("[13/13] TestDiscordRichPresenceStatusParity...\n");
+		std::fflush(stdout);
+		TestDiscordRichPresenceStatusParity();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 13 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

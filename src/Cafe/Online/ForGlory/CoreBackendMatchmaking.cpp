@@ -1579,6 +1579,8 @@ namespace ForGloryOnline::CoreBackend
 		}
 		Detail::g_room.isPublic = isPublic;
 		Detail::g_room.visibility = isPublic ? BrawlOnlineCore::RoomVisibility::Public : BrawlOnlineCore::RoomVisibility::Private;
+		Detail::g_room.friendsOnly = false;
+		Detail::g_room.inviteOnly = false;
 		Detail::g_room.teams = teams;
 		Detail::g_room.teamsMode = teams ? BrawlOnlineCore::RoomTeamsMode::Teams : BrawlOnlineCore::RoomTeamsMode::Ffa;
 		Detail::g_room.teamColors = teams;
@@ -1622,6 +1624,12 @@ namespace ForGloryOnline::CoreBackend
 			if (errorOut) *errorOut = err.empty() ? Detail::g_mmClient.last_error_notice() : err;
 			return false;
 		}
+		// Fail closed on guest join: SM4M RoomState does not yet convey host privacy, so never
+		// advertise a joined room as public on Discord Rich Presence unless confirmed public.
+		Detail::g_room.isPublic = false;
+		Detail::g_room.visibility = BrawlOnlineCore::RoomVisibility::Private;
+		Detail::g_room.friendsOnly = false;
+		Detail::g_room.inviteOnly = false;
 		Detail::InitRoomSlotsLocked(4u, false, norm);
 		Detail::FlushAndPumpMmLocked();
 		Detail::WriteGameStatusLocked(true);
@@ -1663,6 +1671,8 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_room.slots[slot0to3].open = open;
 		if (!open && slot0to3 != Detail::g_room.localSlot)
 			Detail::g_room.slots[slot0to3].occupied = false;
+		if (Detail::g_initialized)
+			Detail::WriteGameStatusLocked(true);
 		return true;
 	}
 
@@ -1676,6 +1686,8 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_room.teamColors = (mode == BrawlOnlineCore::RoomTeamsMode::Teams || mode == BrawlOnlineCore::RoomTeamsMode::RandomTeams);
 		Detail::g_room.randomTeams = (mode == BrawlOnlineCore::RoomTeamsMode::RandomTeams || mode == BrawlOnlineCore::RoomTeamsMode::RainbowRandom);
 		Detail::BroadcastRoomRulesS4rrLocked();
+		if (Detail::g_initialized)
+			Detail::WriteGameStatusLocked(true);
 		return true;
 	}
 
@@ -1694,6 +1706,8 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_room.isPublic = (vis == BrawlOnlineCore::RoomVisibility::Public);
 		Detail::g_room.friendsOnly = (vis == BrawlOnlineCore::RoomVisibility::Friends);
 		Detail::g_room.inviteOnly = (vis == BrawlOnlineCore::RoomVisibility::Invite);
+		if (Detail::g_initialized)
+			Detail::WriteGameStatusLocked(true);
 		return true;
 	}
 
@@ -2077,6 +2091,7 @@ namespace ForGloryOnline::CoreBackend
 			Detail::g_room.joining = false;
 			Detail::g_room.code.clear();
 			Detail::g_room.statusText.clear();
+			Detail::g_room.set = BrawlOnlineCore::RoomSetSnapshot{};
 			if (Detail::g_initialized)
 			{
 				Detail::ConfigureMmClientLocked();

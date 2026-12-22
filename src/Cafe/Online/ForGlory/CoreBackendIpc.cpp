@@ -36,13 +36,14 @@ namespace ForGloryOnline::CoreBackend
 
 			const auto mmSt = g_mmClient.state();
 			const bool inMatch = g_transport.IsConnected() || (g_roomScreen == 5u) || (g_currentScene == "MeleeScene");
+			const bool isDirectActive =
+				(g_searchMode == BrawlOnlineCore::SearchMode::Direct && !g_activeDirectCode.empty());
 			const bool searching = (mmSt == smash4_online::MatchmakingState::kQueuing) ||
 			                       (g_roomScreen == 4u) ||
 			                       g_directAutoCreatePending ||
-			                       (mmSt == smash4_online::MatchmakingState::kInRoom &&
-			                        g_searchMode == BrawlOnlineCore::SearchMode::Direct && !g_activeDirectCode.empty());
+			                       (mmSt == smash4_online::MatchmakingState::kInRoom && isDirectActive);
 			const bool inRoom = (mmSt == smash4_online::MatchmakingState::kInRoom || g_room.inRoom || g_roomScreen == 3u) &&
-			                    !(g_searchMode == BrawlOnlineCore::SearchMode::Direct && !g_activeDirectCode.empty());
+			                    !isDirectActive;
 			const bool onCss = (g_roomScreen == 2u || g_roomScreen == 3u ||
 			                    g_currentScene == "CharacterSelectNormalScene" ||
 			                    g_currentScene == "MeleeLocalSequenceScene");
@@ -58,9 +59,13 @@ namespace ForGloryOnline::CoreBackend
 			else if (onCss)
 				screenStr = "online-css";
 
-			std::string roomCode = g_mmClient.room_code();
-			if (roomCode.empty() && g_room.inRoom)
-				roomCode = g_room.code;
+			std::string roomCode;
+			if (inRoom)
+			{
+				roomCode = g_mmClient.room_code();
+				if (roomCode.empty() && g_room.inRoom)
+					roomCode = g_room.code;
+			}
 
 			const int pid =
 #if defined(_WIN32)
@@ -68,11 +73,102 @@ namespace ForGloryOnline::CoreBackend
 #else
 				static_cast<int>(::getpid());
 #endif
+			const std::string activeModKey = ActiveModRulesetKeyLocked();
+
 			picojson::object root;
 			root["version"] = picojson::value(1.0);
+			root["engine"] = picojson::value(std::string("cemu-poyo"));
+			root["modKey"] = picojson::value(activeModKey.empty() ? std::string("smash4") : activeModKey);
 			root["state"] = picojson::value(std::string(stateStr));
 			root["screen"] = picojson::value(std::string(screenStr));
-			root["room"] = roomCode.empty() ? picojson::value() : picojson::value(roomCode);
+			if (inRoom && !roomCode.empty())
+			{
+				uint8_t openSlots = 0u;
+				uint8_t occupiedSlots = 0u;
+				for (const auto& sl : g_room.slots)
+				{
+					if (sl.open)
+						++openSlots;
+					if (sl.occupied)
+						++occupiedSlots;
+				}
+				uint8_t maxPlayers = openSlots;
+				if (maxPlayers == 0u && mmSt == smash4_online::MatchmakingState::kInRoom)
+					maxPlayers = g_mmClient.room_max_players();
+				if (maxPlayers == 0u)
+					maxPlayers = 4u;
+				maxPlayers = std::clamp<uint8_t>(maxPlayers, 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
+
+				uint8_t curPlayers = occupiedSlots;
+				if (mmSt == smash4_online::MatchmakingState::kInRoom && g_mmClient.room_current_players() > curPlayers)
+					curPlayers = g_mmClient.room_current_players();
+				curPlayers = std::clamp<uint8_t>(curPlayers == 0u ? 1u : curPlayers, 1u, maxPlayers);
+
+				const bool roomIsPublic = g_room.isPublic &&
+				                          !g_room.inviteOnly &&
+				                          !g_room.friendsOnly &&
+				                          (g_room.visibility == BrawlOnlineCore::RoomVisibility::Public);
+				picojson::object roomObj;
+				roomObj["code"] = picojson::value(roomCode);
+				roomObj["public"] = picojson::value(roomIsPublic);
+				roomObj["players"] = picojson::value(static_cast<double>(curPlayers));
+				roomObj["maxPlayers"] = picojson::value(static_cast<double>(maxPlayers));
+				roomObj["teams"] = picojson::value(g_room.teams);
+				if (!g_room.ruleset.code.empty())
+					roomObj["ruleset"] = picojson::value(g_room.ruleset.code);
+				root["room"] = picojson::value(roomObj);
+			}
+			else
+			{
+				root["room"] = picojson::value();
+			}
+
+			if (!inRoom && (searching || inMatch))
+			{
+				const char* queueStr = nullptr;
+				switch (g_searchMode)
+				{
+				case BrawlOnlineCore::SearchMode::Unranked:
+					queueStr = "unranked";
+					break;
+				case BrawlOnlineCore::SearchMode::Ranked:
+					queueStr = "ranked";
+					break;
+				case BrawlOnlineCore::SearchMode::Twos:
+				case BrawlOnlineCore::SearchMode::Teams:
+				case BrawlOnlineCore::SearchMode::Party:
+					queueStr = "twos";
+					break;
+				case BrawlOnlineCore::SearchMode::Direct:
+				{
+					const bool direct2v2 = g_directTeams || (g_directMaxPlayers >= 4u) ||
+					                       (g_hasStoredAssignment && g_storedAssignment.teams_enabled && g_storedAssignment.num_players >= 4u);
+					queueStr = direct2v2 ? "direct2v2" : "direct";
+					break;
+				}
+				default:
+					break;
+				}
+				if (queueStr && queueStr[0])
+					root["queue"] = picojson::value(std::string(queueStr));
+			}
+
+			if (g_room.set.active)
+			{
+				uint8_t localSide = 0u;
+				if (g_room.teamsMode != BrawlOnlineCore::RoomTeamsMode::Ffa &&
+				    g_room.localSlot >= 0 && static_cast<size_t>(g_room.localSlot) < g_room.slots.size())
+				{
+					localSide = (g_room.slots[static_cast<size_t>(g_room.localSlot)].team == 1u) ? 1u : 0u;
+				}
+				else if (g_room.localSlot >= 0 && static_cast<uint8_t>(g_room.localSlot) == g_room.set.sideSlots[1])
+				{
+					localSide = 1u;
+				}
+				const uint8_t ownWins = g_room.set.score[localSide];
+				const uint8_t oppWins = g_room.set.score[1u - localSide];
+				root["setScore"] = picojson::value(std::to_string(ownWins) + "-" + std::to_string(oppWins));
+			}
 			root["pid"] = picojson::value(static_cast<double>(pid));
 			{
 				picojson::object delayObj;
@@ -325,7 +421,9 @@ namespace ForGloryOnline::CoreBackend
 				maxPlayers = 4u;
 			const uint8_t minPlayers = std::clamp<uint8_t>(
 				getU8("minPlayers", getU8("min_players", teamsRequested ? 4u : 2u)), 2u, maxPlayers);
-			const bool isPrivate = !getBool("public", true) || getBool("private", false);
+			const bool isPrivate = !getBool("public", true) || getBool("private", false) || getBool("isPrivate", false);
+			const bool explicitPublic = (obj.find("public") != obj.end() && obj.at("public").is<bool>() && obj.at("public").get<bool>()) &&
+			                            !getBool("private", false) && !getBool("isPrivate", false);
 			if (auto it = obj.find("relayOnly"); it != obj.end() && it->second.is<bool>())
 				g_relayOnly = it->second.get<bool>();
 
@@ -352,6 +450,8 @@ namespace ForGloryOnline::CoreBackend
 				{
 					g_room.isPublic = !isPrivate;
 					g_room.visibility = isPrivate ? BrawlOnlineCore::RoomVisibility::Private : BrawlOnlineCore::RoomVisibility::Public;
+					g_room.friendsOnly = false;
+					g_room.inviteOnly = false;
 					g_room.teams = teamsRequested;
 					g_room.teamsMode = teamsRequested ? BrawlOnlineCore::RoomTeamsMode::Teams : BrawlOnlineCore::RoomTeamsMode::Ffa;
 					g_room.teamColors = teamsRequested;
@@ -430,6 +530,12 @@ namespace ForGloryOnline::CoreBackend
 				ok = g_mmClient.join_room(norm, &err);
 				if (ok)
 				{
+					// Fail closed on guest room join unless the IPC request explicitly tagged a public room,
+					// so a guest joining a private room by code never leaks a Discord Join button.
+					g_room.isPublic = explicitPublic;
+					g_room.visibility = explicitPublic ? BrawlOnlineCore::RoomVisibility::Public : BrawlOnlineCore::RoomVisibility::Private;
+					g_room.friendsOnly = false;
+					g_room.inviteOnly = false;
 					g_room.teams = teamsRequested;
 					g_room.teamsMode = teamsRequested ? BrawlOnlineCore::RoomTeamsMode::Teams : BrawlOnlineCore::RoomTeamsMode::Ffa;
 					g_room.teamColors = teamsRequested;
