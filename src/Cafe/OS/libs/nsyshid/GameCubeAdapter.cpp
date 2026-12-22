@@ -433,7 +433,7 @@ namespace nsyshid
 		// 3. During rollback netplay or active simulation lockstep, never sample non-deterministic host USB
 		//    if no script/rollback GC input is active (ports remain neutral/disconnected identically on peers).
 		//    Outside active lockstep (e.g. free-running Online menus/CSS/SSS), allow live GC controllers!
-		if (Rollback::IsNetConnected() || Rollback::IsSessionRunning())
+		if (Rollback::IsSessionRunning() || (Rollback::IsNetConnected() && OnlinePlugin::IsGameplayRollbackEligible()))
 			return;
 
 		// 4. Live play: prefer physical USB WUP-028 adapter ports; optionally map Cemu controllers on empty ports.

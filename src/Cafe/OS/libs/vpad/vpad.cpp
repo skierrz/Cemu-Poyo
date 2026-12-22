@@ -361,7 +361,8 @@ namespace vpad
 
 		// In GC crossplay mode (HPAD), suppress GamePad channel 0 when GC rollback
 		// or GC adapter emulation is active so GC Port 0 binds to P1 cleanly.
-		if ((Rollback::IsNetConnected() && Rollback::IsGCMode()) ||
+		if ((Rollback::IsNetConnected() && Rollback::IsGCMode() &&
+		     (Rollback::IsSessionRunning() || OnlinePlugin::IsGameplayRollbackEligible())) ||
 		    (OnlinePlugin::SuppressVpadInGcMode() && nsyshid::GameCubeAdapterDevice::IsEmulationEnabled()))
 		{
 			if (error)
@@ -375,6 +376,8 @@ namespace vpad
 		if (channel >= 0 && channel < VPAD_MAX_CONTROLLERS && Rollback::TryGetRollbackInput(channel, rbInput))
 		{
 			uint32_t hold = rbInput.buttons;
+			if (OnlinePlugin::ShouldStripOnlineStartButton())
+				hold &= ~0x0008u; // VPAD_BUTTON_PLUS
 			if (rbInput.lx <= -0.5f) hold |= 0x40000000u;
 			else if (rbInput.lx >= 0.5f) hold |= 0x20000000u;
 			if (rbInput.ly <= -0.5f) hold |= 0x08000000u;

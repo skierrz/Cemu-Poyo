@@ -633,6 +633,8 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 		samplingBufs->devType = kWAPDevURCC;
 		// Do NOT OR 0x10000..0x80000 stick-emulation bits here: 0x10000/0x20000 collide with kProButton_StickR/StickL!
 		uint32 hold = ConvertVpadButtonsToPro(rbPad.buttons);
+		if (OnlinePlugin::ShouldStripOnlineStartButton())
+			hold &= ~0x0400u; // Pro Controller PLUS
 		const uint32 prev = g_rollbackKpadPrevHold[channel];
 		g_rollbackKpadPrevHold[channel] = hold;
 		uint32_t trig = hold & ~prev;

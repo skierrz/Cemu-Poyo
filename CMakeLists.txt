@@ -342,9 +342,17 @@ if(ENABLE_4GLORY_PLUGIN)
 	endif()
 	set(SMASH4_ONLINE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 	set(SMASH4_ONLINE_BUILD_UI ON CACHE BOOL "" FORCE)
+	set(SMASH4_ONLINE_WITH_IMGUI ON CACHE BOOL "" FORCE)
+	set(SMASH4_ONLINE_IMGUI_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/dependencies/imgui" CACHE PATH "" FORCE)
 	set(SMASH4_ONLINE_WERROR OFF CACHE BOOL "" FORCE)
 	set(SMASH4_ONLINE_ZLIB_TARGET ZLIB::ZLIB CACHE STRING "" FORCE)
 	add_subdirectory("${_forglory_s4_dir}" "${CMAKE_BINARY_DIR}/forglory_smash4_online" EXCLUDE_FROM_ALL)
+	foreach(_s4_ui_tgt IN ITEMS smash4_online_ui smash4_online_orchestrator)
+		if(TARGET ${_s4_ui_tgt})
+			target_compile_definitions(${_s4_ui_tgt} PRIVATE SMASH4_ONLINE_WITH_IMGUI=1)
+			target_include_directories(${_s4_ui_tgt} PRIVATE "${CMAKE_SOURCE_DIR}/dependencies/imgui")
+		endif()
+	endforeach()
 	if(MSVC)
 		foreach(_s4_tgt IN ITEMS smash4_online_core smash4_online_ui smash4_online_orchestrator)
 			if(TARGET ${_s4_tgt})
@@ -368,10 +376,15 @@ if(CEMU_BUILD_TESTS AND WIN32)
 			tests/forglory_plugin_test.cpp
 			src/Cafe/Online/OnlinePlugin.cpp
 			src/Cafe/Online/ForGlory/WiiuNetAdapter.cpp
+			dependencies/imgui/imgui.cpp
+			dependencies/imgui/imgui_draw.cpp
+			dependencies/imgui/imgui_tables.cpp
+			dependencies/imgui/imgui_widgets.cpp
 		)
 		target_compile_definitions(CemuForGloryPluginTest PRIVATE CEMU_ONLINE_PLUGIN_NO_BUILTINS=1)
 		target_include_directories(CemuForGloryPluginTest PRIVATE
 			${CMAKE_CURRENT_SOURCE_DIR}/src
+			${CMAKE_CURRENT_SOURCE_DIR}/dependencies/imgui
 		)
 		target_link_libraries(CemuForGloryPluginTest PRIVATE
 			smash4_online::all

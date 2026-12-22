@@ -18,6 +18,9 @@
 #include "Cemu/Logging/CemuLogging.h"
 #include "config/ActiveSettings.h"
 #include "config/LaunchSettings.h"
+#include "input/InputManager.h"
+#include "input/emulated/VPADController.h"
+#include "input/emulated/WPADController.h"
 
 #include "smash4_online/adapters/engine_adapter_contract.h"
 #include "smash4_online/guest_layout.h"
@@ -1770,7 +1773,58 @@ namespace ForGloryOnline
 				GameCube::PadStatus pad{};
 				const uint32_t port = active_local_gc_port();
 				if (nsyshid::GameCubeAdapterDevice::SampleLocalHostPad(port, pad, true) && pad.IsConnected())
-					return static_cast<uint16_t>(pad.buttons & GameCube::BTN_MASK);
+				{
+					const uint16_t gcBtns = static_cast<uint16_t>(pad.buttons & GameCube::BTN_MASK);
+					if (gcBtns != 0u)
+						return gcBtns;
+				}
+				if (const auto c = InputManager::instance().get_vpad_controller(0))
+				{
+					VPADStatus_t st{};
+					BtnRepeat dummy{};
+					c->VPADRead(st, dummy);
+					const uint32_t v = static_cast<uint32_t>(st.hold);
+					uint16_t h = 0u;
+					if (v & 0x8000u) h |= wiiunet::smash4::kBtnA;
+					if (v & 0x4000u) h |= wiiunet::smash4::kBtnB;
+					if (v & 0x2000u) h |= wiiunet::smash4::kBtnX;
+					if (v & 0x1000u) h |= wiiunet::smash4::kBtnY;
+					if (v & 0x0800u) h |= wiiunet::smash4::kBtnLeft;
+					if (v & 0x0400u) h |= wiiunet::smash4::kBtnRight;
+					if (v & 0x0200u) h |= wiiunet::smash4::kBtnUp;
+					if (v & 0x0100u) h |= wiiunet::smash4::kBtnDown;
+					if (v & 0x0008u) h |= wiiunet::smash4::kBtnStart;
+					if (v & 0x00C0u) h |= wiiunet::smash4::kBtnZ;
+					if (v & 0x0010u) h |= wiiunet::smash4::kBtnR;
+					if (v & 0x0020u) h |= wiiunet::smash4::kBtnL;
+					if (h != 0u)
+						return h;
+				}
+				if (const auto w = InputManager::instance().get_wpad_controller(0))
+				{
+					KPADStatus_t ks{};
+					BtnRepeat dummy{};
+					w->KPADRead(ks, dummy);
+					uint32_t pro = 0u;
+					if (ks.devType == kWAPDevClassic || ks.devType == kWAPDevMPLSClassic)
+						pro = static_cast<uint32_t>(ks.ex_status.cl.hold);
+					else if (ks.devType == kWAPDevURCC)
+						pro = static_cast<uint32_t>(ks.ex_status.uc.hold);
+					uint16_t h = 0u;
+					if (pro & 0x0010u) h |= wiiunet::smash4::kBtnA;
+					if (pro & 0x0040u) h |= wiiunet::smash4::kBtnB;
+					if (pro & 0x0008u) h |= wiiunet::smash4::kBtnX;
+					if (pro & 0x0020u) h |= wiiunet::smash4::kBtnY;
+					if (pro & 0x0002u) h |= wiiunet::smash4::kBtnLeft;
+					if (pro & 0x8000u) h |= wiiunet::smash4::kBtnRight;
+					if (pro & 0x0001u) h |= wiiunet::smash4::kBtnUp;
+					if (pro & 0x4000u) h |= wiiunet::smash4::kBtnDown;
+					if (pro & 0x0400u) h |= wiiunet::smash4::kBtnStart;
+					if (pro & 0x0084u) h |= wiiunet::smash4::kBtnZ; // Pro ZR (0x0004) | ZL (0x0080)
+					if (pro & 0x0200u) h |= wiiunet::smash4::kBtnR;
+					if (pro & 0x2000u) h |= wiiunet::smash4::kBtnL;
+					return h;
+				}
 				return 0u;
 			}
 			void set_popup_input_drain_active(bool draining) noexcept override
