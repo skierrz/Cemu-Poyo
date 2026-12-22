@@ -1021,10 +1021,12 @@ namespace Smash4Online::Detail
 				for (int k = 0; k < 3; ++k)
 					for (const auto& [rslot, ra] : remotes)
 						sock.SendTo(&localPkt, sizeof(localPkt), ra);
-				cemuLog_log(LogType::Force, "[Smash4S4MS] Pick exchange COMPLETE (P1 f={}/c={} kc={}, P2 f={}/c={} kc={}, gcMask=0x{:x})",
-					setup.players[0].fighterId, setup.players[0].costumeId, setup.players[0].hasKeyConfig ? 1 : 0,
-					setup.players[1].fighterId, setup.players[1].costumeId, setup.players[1].hasKeyConfig ? 1 : 0,
-					gcSlotMaskOut);
+				cemuLog_log(LogType::Force, "[Smash4S4MS] Pick exchange COMPLETE (P1 f={}/c={} t={}, P2 f={}/c={} t={}, P3 f={}/c={} t={}, P4 f={}/c={} t={}, teams={}, gcMask=0x{:x})",
+					setup.players[0].fighterId, setup.players[0].costumeId, setup.players[0].teamId,
+					setup.players[1].fighterId, setup.players[1].costumeId, setup.players[1].teamId,
+					setup.players[2].fighterId, setup.players[2].costumeId, setup.players[2].teamId,
+					setup.players[3].fighterId, setup.players[3].costumeId, setup.players[3].teamId,
+					setup.teamBattle ? 1 : 0, gcSlotMaskOut);
 				break;
 			}
 

@@ -254,6 +254,7 @@ namespace Smash4Online::Detail
 		WriteBE32(kVaGlobalModeId, 0x01u);
 		WriteCssRuleBlock(true, setup.teamBattle, setup.stockCount, setup.timeMinutes, setup.teamAttack,
 			pauseEnabled, style, damageRatio, scoreDisplay, damageGauge);
+		g_activeMatchPauseEnabled.store(pauseEnabled, std::memory_order_release);
 
 		// 2. CSS selection block (0x1048BDCC): 8 x 0x80 slots + stage vote + selected_stage (+0x470)
 		auto writeStage12 = [&](uint32_t addr) {
@@ -589,9 +590,26 @@ namespace Smash4Online::Detail
 		s.bgmId = 0xFF;
 		s.stockCount = inRoom ? rules.stocks : defStocks;
 		s.timeMinutes = inRoom ? rules.timeMinutes : defMins;
-		s.teamBattle = inRoom && (rm.teamsMode != BrawlOnlineCore::RoomTeamsMode::Ffa);
-		s.teamAttack = inRoom ? rules.teamAttack : defTeamAtk;
-		s.pauseEnabled = inRoom ? rules.pauseNormal : defPause;
+		s.teamBattle = ho.teamBattle || (inRoom && (rm.teamsMode != BrawlOnlineCore::RoomTeamsMode::Ffa));
+		s.teamAttack = inRoom ? rules.teamAttack : (ho.teamBattle ? ho.teamAttack : defTeamAtk);
+		if (inRoom)
+		{
+			s.pauseEnabled = rules.pauseNormal;
+		}
+		else if (ho.mode == BrawlOnlineCore::SearchMode::Direct)
+		{
+			// Direct 1v1 enables rollback-synced native Start Pause + Camera.
+			s.pauseEnabled = true;
+		}
+		else if (ho.mode == BrawlOnlineCore::SearchMode::Ranked || ho.mode == BrawlOnlineCore::SearchMode::Unranked)
+		{
+			// Ranked strictly blocks pause; Unranked stays continuous with LRA+Start hint.
+			s.pauseEnabled = false;
+		}
+		else
+		{
+			s.pauseEnabled = defPause;
+		}
 		s.autoSkipResults = true;
 		s.saltyRunback = inRoom ? (rules.bestOf <= 1u)
 			: (ho.mode == BrawlOnlineCore::SearchMode::Unranked || ho.mode == BrawlOnlineCore::SearchMode::Direct);
@@ -610,8 +628,19 @@ namespace Smash4Online::Detail
 			dst.isCpu = p.isBot;
 			if (!p.isBot && p.slot < 4)
 				humanMask |= static_cast<uint8_t>(1u << p.slot);
-			if (inRoom && p.slot < static_cast<int>(rm.slots.size()))
+			if (s.teamBattle)
+			{
+				if (p.team < 3u)
+					dst.teamId = p.team;
+				else if (inRoom && p.slot < static_cast<int>(rm.slots.size()))
+					dst.teamId = rm.slots[p.slot].team;
+				else
+					dst.teamId = static_cast<uint8_t>(p.slot & 1);
+			}
+			else if (inRoom && p.slot < static_cast<int>(rm.slots.size()))
+			{
 				dst.teamId = rm.slots[p.slot].team;
+			}
 			dst.fighterId = p.isLocal ? g_rememberedFighterId : kDefaultRosterFighterIds[p.slot % 4];
 			dst.costumeId = p.isLocal ? g_rememberedCostumeId : 0u;
 			if (p.isLocal && hasLiveKc)

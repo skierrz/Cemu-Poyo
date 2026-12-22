@@ -1,8 +1,11 @@
 #pragma once
 
-// Thin 4Glory Smash 4 Online plugin entry point behind OnlinePlugin::IPlugin.
-// Mounts the standardized dual-engine libs/smash4_online/ library and libwiiunet
-// transport cleanly without colliding with Bella's BrawlOnline/Smash4Online plugin.
+// Header-only 4Glory Smash 4 Online policy & concurrency utilities shared between
+// ForGloryCoreBackend, ForGlorySmash4Extensions, Smash4/, and headless unit tests:
+//   - Ping-based auto/fixed input delay curves (0..6f)
+//   - Strict join-room.json / room-request.json IPC classifier
+//   - Menu-to-CSS transition guard, guest scratch arena, modal action queue, overlay snapshot
+//   - Online match Start pause & camera mode policy
 
 #include <algorithm>
 #include <atomic>
@@ -16,18 +19,33 @@
 #include <string_view>
 #include <vector>
 
-namespace OnlinePlugin
-{
-	class IPlugin;
-}
-
 namespace ForGloryOnline
 {
-	// True when --4glory / --4glory-config or FORGLORY_ONLINE=1 / FORGLORY_MODE is active.
-	bool IsEnabledByLaunchConfig() noexcept;
+	// ---- Online Match Pause & Camera Policy ----
+	enum class OnlineMatchPauseMode : uint8_t
+	{
+		Ranked = 0,
+		Unranked = 1,
+		Direct = 2,
+		Room = 3,
+	};
 
-	// Returns the singleton OnlinePlugin::IPlugin mounting libs/smash4_online/.
-	OnlinePlugin::IPlugin* GetPlugin();
+	// Resolves whether rollback-synced native Start Pause + Camera is allowed:
+	//   - Ranked:   strictly blocked (false)
+	//   - Unranked: continuous non-pausing play with LRA+Start hint (false)
+	//   - Direct:   rollback-synced Start Pause + Camera enabled (true)
+	//   - Room:     follows host's Room Rules -> Pause setting (roomPauseNormal)
+	inline constexpr bool ResolveOnlineMatchPauseAllowed(OnlineMatchPauseMode mode, bool roomPauseNormal) noexcept
+	{
+		switch (mode)
+		{
+		case OnlineMatchPauseMode::Ranked:   return false;
+		case OnlineMatchPauseMode::Unranked: return false;
+		case OnlineMatchPauseMode::Direct:   return true;
+		case OnlineMatchPauseMode::Room:     return roomPauseNormal;
+		default:                             return false;
+		}
+	}
 
 	// ---- Real Ping-Based Auto / Fixed Input Delay (0..6f) ----
 	enum class DelayMode : uint8_t

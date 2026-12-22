@@ -487,7 +487,11 @@ struct CemuConfig
 	ConfigValue<sint32> fullscreen_scaling{kKeepAspectRatio};
 
 	// audio
+#if HAS_CUBEB
+	sint32 audio_api = 3; // Cubeb low-latency cross-platform default
+#else
 	sint32 audio_api = 0;
+#endif
 	sint32 audio_delay = 2;
 	AudioChannels tv_channels = kStereo, pad_channels = kStereo, input_channels = kMono;
 	sint32 tv_volume = 50, pad_volume = 0, input_volume = 50, portal_volume = 50;

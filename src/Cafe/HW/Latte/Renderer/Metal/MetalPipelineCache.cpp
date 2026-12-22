@@ -10,6 +10,7 @@
 #include "Cafe/HW/Latte/Core/LatteShaderCache.h"
 #include "Cafe/HW/Latte/Core/LatteShader.h"
 #include "Cafe/HW/Latte/ISA/LatteReg.h"
+#include "Cafe/Online/OnlinePlugin.h"
 #include "Cemu/FileCache/FileCache.h"
 #include "Common/precompiled.h"
 #include "util/helpers/helpers.h"
@@ -78,17 +79,18 @@ static void queuePipeline(MetalPipelineCompiler* v)
 // non-essential means that skipping these drawcalls shouldn't lead to permanently corrupted graphics
 bool IsAsyncPipelineAllowed(const MetalAttachmentsInfo& attachmentsInfo, Vector2i extend, uint32 indexCount)
 {
+	if (OnlinePlugin::ShouldForceSyncPipelineCompile())
+		return false;
+
 	if (extend.x == 1600 && extend.y == 1600)
 		return false; // Splatoon ink mechanics use 1600x1600 R8 and R8G8 framebuffers, this resolution is rare enough that we can just blacklist it globally
 
 	if (attachmentsInfo.depthFormat != Latte::E_GX2SURFFMT::INVALID_FORMAT)
 		return true; // aggressive filter but seems to work well so far
 
-	// small index count (3,4,5,6) is often associated with full-viewport quads (which are considered essential due to often being used to generate persistent textures)
-	if (indexCount <= 6)
-		return false;
-
-	return true;
+	// Color-only FBOs without a depth attachment are used for persistent 2D/atlas RTT bakes
+	// (including batched multi-quad UI tile bakes such as Smash 4's CSS portrait atlas).
+	return false;
 }
 
 MetalPipelineCache* g_mtlPipelineCache = nullptr;

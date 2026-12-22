@@ -196,7 +196,11 @@ XMLConfigParser CemuConfig::Load(XMLConfigParser& parser)
 
 	// audio
 	auto audio = parser.get("Audio");
+#if HAS_CUBEB
+	audio_api = audio.get("api", 3);
+#else
 	audio_api = audio.get("api", 0);
+#endif
 	audio_delay = audio.get("delay", 2);
 	tv_channels = audio.get("TVChannels", kStereo);
 	pad_channels = audio.get("PadChannels", kStereo);
@@ -206,7 +210,7 @@ XMLConfigParser CemuConfig::Load(XMLConfigParser& parser)
 	input_volume = audio.get("InputVolume", 20);
 	portal_volume = audio.get("PortalVolume", 20);
 
-	const auto tv = audio.get("TVDevice", "");
+	const auto tv = audio.get("TVDevice", "default");
 	try
 	{
 		tv_device = boost::nowide::widen(tv);

@@ -1,0 +1,1740 @@
+#include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+
+#include <picojson.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+
+namespace ForGloryOnline::CoreBackend
+{
+	namespace Detail
+	{
+		std::atomic<bool> g_active{ false };
+		std::mutex g_mtx;
+		std::mutex g_cbMtx;
+		bool g_initialized = false;
+		BrawlOnlineCore::HostCallbacks g_callbacks{};
+
+		std::filesystem::path g_onlineDir;
+		std::string g_mmHost = kDefaultMmHost;
+		uint16_t g_mmPort = kDefaultMmPort;
+		bool g_mmHostExplicit = false;
+		bool g_mmPortExplicit = false;
+		std::string g_accountsUrl = kDefaultAccountsUrl;
+		std::string g_region = kDefaultRegion;
+		std::string g_relayHostOverride;
+		uint16_t g_relayPortOverride = 0u;
+		uint16_t g_maxPingMs = 120u;
+		bool g_relayOnly = false;
+		std::array<uint8_t, 32> g_activeManifestSha256{};
+		std::string g_currentScene = "Boot";
+		uint8_t g_roomScreen = 1u; // 1=Menus, 2=OnlineCss, 3=Room, 4=Searching/Busy, 5=Match
+
+		CoreNetHost g_netHost;
+		smash4_online::MatchmakingClient g_mmClient(g_netHost, nullptr);
+
+		smash4_online::UserIdentity g_userIdentity{};
+		std::filesystem::file_time_type g_userJsonMtime{};
+		bool g_userJsonLoaded = false;
+		uint64_t g_lastUserCheckMs = 0u;
+		uint64_t g_clientId = 1ull;
+
+		BrawlOnlineCore::SearchMode g_searchMode = BrawlOnlineCore::SearchMode::Unranked;
+		std::string g_searchConnectCode;
+		std::string g_lastSearchError;
+		bool g_directAutoCreatePending = false;
+		std::string g_activeDirectCode;
+		bool g_handoverConsumed = false;
+		bool g_hasStoredAssignment = false;
+		smash4_online::MatchAssignment g_storedAssignment{};
+		smash4_online::MatchHandoverPlan g_storedHandoverPlan{};
+		bool g_hasStoredHandoverPlan = false;
+
+		BrawlOnlineCore::RoomSnapshot g_room{};
+		std::vector<RoomRulesetDefinition> g_roomRulesetCatalog;
+		uint32_t g_lastReportedSetGame = 0u;
+		bool g_roomMatchStartRequested = false;
+		bool g_ipcAutoStartRoomHost = false;
+		uint8_t g_ipcExpectedMinPlayers = 2u;
+		uint64_t g_roomCreatedAtMs = 0u;
+		uint64_t g_lastRoomStartTryMs = 0u;
+
+		namespace
+		{
+			std::string ToUpperAscii(std::string_view raw)
+			{
+				std::string s = TrimAscii(raw);
+				for (char& c : s)
+					c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+				return s;
+			}
+
+			RoomRulesetDefinition MakeBuiltinRuleset(
+				const char* code,
+				const char* name,
+				const char* by,
+				uint8_t bestOf,
+				uint8_t stocks,
+				uint8_t timeMinutes,
+				bool teamAttack,
+				bool pauseNormal,
+				const char* stageChoice,
+				std::vector<uint16_t> starters,
+				std::vector<uint16_t> counterpicks,
+				std::vector<uint8_t> strikes,
+				uint8_t bans,
+				bool dsr)
+			{
+				RoomRulesetDefinition def{};
+				def.entry.code = code;
+				def.entry.name = name;
+				def.entry.version = 1u;
+				def.entry.by = by;
+				def.entry.bestOf = bestOf;
+
+				def.rules.valid = true;
+				def.rules.style = 1u; // Stock
+				def.rules.stocks = stocks;
+				def.rules.timeMinutes = timeMinutes;
+				def.rules.damageRatio = 10u;
+				def.rules.teamAttack = teamAttack;
+				def.rules.pauseNormal = pauseNormal;
+				def.rules.itemFrequency = 0u;
+				def.rules.hazards = false;
+				def.rules.scoreDisplay = false;
+				def.rules.damageGauge = true;
+				def.rules.stockControl = false;
+
+				def.ruleset.code = code;
+				def.ruleset.name = name;
+				def.ruleset.version = 1u;
+				def.ruleset.bestOf = bestOf;
+				def.ruleset.stageChoice = stageChoice;
+				def.ruleset.starters = std::move(starters);
+				def.ruleset.counterpicks = std::move(counterpicks);
+				def.ruleset.strikes = std::move(strikes);
+				def.ruleset.bans = bans;
+				def.ruleset.dsr = dsr;
+				def.ruleset.alternateStages = false;
+				return def;
+			}
+
+			void ParseCustomRulesetEntry(const picojson::object& obj, std::vector<RoomRulesetDefinition>& catalog)
+			{
+				auto getStr = [&](const char* k) -> std::string {
+					auto it = obj.find(k);
+					return (it != obj.end() && it->second.is<std::string>()) ? TrimAscii(it->second.get<std::string>()) : std::string{};
+				};
+				auto getU32 = [&](const char* k, uint32_t def) -> uint32_t {
+					auto it = obj.find(k);
+					if (it != obj.end() && it->second.is<double>())
+					{
+						const double v = it->second.get<double>();
+						if (v >= 0.0 && v <= 4294967295.0)
+							return static_cast<uint32_t>(v);
+					}
+					return def;
+				};
+				auto getBool = [&](const char* k, bool def) -> bool {
+					auto it = obj.find(k);
+					return (it != obj.end() && it->second.is<bool>()) ? it->second.get<bool>() : def;
+				};
+				auto getU16Vec = [&](const char* k, std::vector<uint16_t> def) -> std::vector<uint16_t> {
+					auto it = obj.find(k);
+					if (it == obj.end() || !it->second.is<picojson::array>())
+						return def;
+					std::vector<uint16_t> out;
+					for (const auto& elem : it->second.get<picojson::array>())
+					{
+						if (elem.is<double>())
+						{
+							const double v = elem.get<double>();
+							if (v >= 0.0 && v <= 65535.0)
+								out.push_back(static_cast<uint16_t>(v));
+						}
+					}
+					return out.empty() ? def : out;
+				};
+				auto getU8Vec = [&](const char* k, std::vector<uint8_t> def) -> std::vector<uint8_t> {
+					auto it = obj.find(k);
+					if (it == obj.end() || !it->second.is<picojson::array>())
+						return def;
+					std::vector<uint8_t> out;
+					for (const auto& elem : it->second.get<picojson::array>())
+					{
+						if (elem.is<double>())
+						{
+							const double v = elem.get<double>();
+							if (v >= 0.0 && v <= 255.0)
+								out.push_back(static_cast<uint8_t>(v));
+						}
+					}
+					return out.empty() ? def : out;
+				};
+
+				const std::string code = ToUpperAscii(getStr("code"));
+				if (code.empty())
+					return;
+				std::string name = getStr("name");
+				if (name.empty())
+					name = code;
+				std::string by = getStr("by");
+				if (by.empty())
+					by = getStr("authorName");
+				if (by.empty())
+					by = "Community";
+
+				const uint32_t version = std::max<uint32_t>(1u, getU32("version", 1u));
+				const uint8_t bestOf = static_cast<uint8_t>(std::min<uint32_t>(getU32("bestOf", 3u), 7u));
+				const uint8_t stocks = static_cast<uint8_t>(std::clamp<uint32_t>(getU32("stocks", 2u), 1u, 99u));
+				const uint8_t timeMinutes = static_cast<uint8_t>(std::min<uint32_t>(getU32("timeMinutes", 6u), 99u));
+				const bool teamAttack = getBool("teamAttack", true);
+				const bool pauseNormal = getBool("pauseNormal", false);
+				std::string stageChoice = getStr("stageChoice");
+				if (stageChoice.empty())
+					stageChoice = "stage-strike";
+				const auto starters = getU16Vec("starters", { 1u, 2u, 20u, 29u, 30u });
+				const auto counterpicks = getU16Vec("counterpicks", { 39u, 48u });
+				const auto strikes = getU8Vec("strikes", { 1u, 2u, 1u });
+				const uint8_t bans = static_cast<uint8_t>(std::min<uint32_t>(getU32("bans", 1u), 3u));
+				const bool dsr = getBool("dsr", true);
+
+				RoomRulesetDefinition def = MakeBuiltinRuleset(
+					code.c_str(), name.c_str(), by.c_str(),
+					bestOf, stocks, timeMinutes, teamAttack, pauseNormal,
+					stageChoice.c_str(), starters, counterpicks, strikes, bans, dsr);
+				def.entry.version = version;
+				def.ruleset.version = version;
+
+				for (auto& existing : catalog)
+				{
+					if (ToUpperAscii(existing.entry.code) == code)
+					{
+						existing = std::move(def);
+						return;
+					}
+				}
+				catalog.push_back(std::move(def));
+			}
+
+			void EnsureRoomSetInitializedLocked()
+			{
+				if (g_room.set.active)
+					return;
+				g_room.set = BrawlOnlineCore::RoomSetSnapshot{};
+				g_room.set.active = true;
+				g_room.set.bestOf = (g_room.ruleset.bestOf >= 3u) ? g_room.ruleset.bestOf : 3u;
+				g_room.set.game = 1u;
+				g_room.set.score[0] = 0u;
+				g_room.set.score[1] = 0u;
+				g_room.set.sides[0] = 0;
+				g_room.set.sides[1] = 1;
+				g_room.set.sideSlots[0] = 0u;
+				g_room.set.sideSlots[1] = 1u;
+				g_room.set.winner = 0xFFu;
+			}
+		} // namespace
+
+		// ---- CoreNetHost ----
+		uint64_t CoreNetHost::monotonic_now_ms() const noexcept { return MonotonicNowMs(); }
+
+		std::array<uint8_t, 32> CoreNetHost::active_manifest_sha256() const noexcept
+		{
+			return g_activeManifestSha256;
+		}
+
+		bool CoreNetHost::is_non_vanilla_mod_active() const noexcept
+		{
+			return smash4_online::derive_non_vanilla_mod_active(g_activeManifestSha256);
+		}
+
+		bool CoreNetHost::configure_handover(const smash4_online::MatchHandoverPlan& plan, std::string* err_out)
+		{
+			m_lastPlan = plan;
+			m_hasLastPlan = true;
+			const uint32_t relayExpiryS =
+				(g_hasStoredAssignment && g_storedAssignment.match_id == plan.match_id)
+					? g_storedAssignment.relay_expiry_s
+					: 0u;
+			const uint64_t connectToken =
+				(g_hasStoredAssignment && g_storedAssignment.match_id == plan.match_id)
+					? g_storedAssignment.connect_token
+					: 0ull;
+			const uint8_t numP = std::clamp<uint8_t>(plan.num_players, 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
+			const uint8_t gcMask = static_cast<uint8_t>((1u << numP) - 1u);
+			return g_transport.ConfigureFromPlan(plan, relayExpiryS, connectToken, gcMask, &g_portRes, err_out);
+		}
+
+		bool CoreNetHost::connect_handover_pre_match(uint64_t timeout_ms)
+		{
+			return g_transport.ConnectPreMatch(timeout_ms);
+		}
+
+		void CoreNetHost::disconnect_handover()
+		{
+			m_hasLastPlan = false;
+			g_transport.DisconnectHandover();
+		}
+
+		bool CoreNetHost::has_active_handover() const noexcept
+		{
+			return m_hasLastPlan || g_transport.IsConfigured();
+		}
+
+		bool CoreNetHost::is_transport_connected() const noexcept
+		{
+			return g_transport.IsConnected();
+		}
+
+		bool CoreNetHost::is_peer_disconnected() const noexcept
+		{
+			return g_transport.HasPeerDisconnected();
+		}
+
+		void CoreNetHost::poll_transport_only()
+		{
+			g_transport.PollNetwork();
+		}
+
+		bool CoreNetHost::send_setup_action(uint8_t action_kind, uint8_t target_slot,
+		                                    std::span<const uint8_t> payload, uint32_t match_index)
+		{
+			return g_transport.SendSetupAction(action_kind, target_slot, payload, match_index);
+		}
+
+		size_t CoreNetHost::drain_setup_actions(std::vector<smash4_online::ReceivedSetupAction>& out)
+		{
+			return g_transport.DrainSetupActions(out);
+		}
+
+		void CoreNetHost::post_json_https_async(smash4_online::HttpPostRequest,
+		                                        std::function<void(smash4_online::HttpPostResponse)> cb)
+		{
+			if (cb)
+			{
+				smash4_online::HttpPostResponse resp{};
+				resp.error = "async https not wired in backend";
+				cb(resp);
+			}
+		}
+
+		// ---- User identity & SM4M pump ----
+		void ParseUserJsonFileLocked(bool force)
+		{
+			if (g_onlineDir.empty())
+				return;
+			const uint64_t now = MonotonicNowMs();
+			if (!force && g_userJsonLoaded && (now - g_lastUserCheckMs) < 1000u)
+				return;
+			g_lastUserCheckMs = now;
+
+			const std::filesystem::path userPath = g_onlineDir / "user.json";
+			std::error_code ec;
+			if (!std::filesystem::is_regular_file(userPath, ec))
+			{
+				if (g_userJsonLoaded)
+				{
+					g_userIdentity = {};
+					g_userJsonLoaded = false;
+				}
+				return;
+			}
+			const auto mtime = std::filesystem::last_write_time(userPath, ec);
+			if (!force && g_userJsonLoaded && !ec && mtime == g_userJsonMtime)
+				return;
+
+			std::ifstream f(userPath, std::ios::in | std::ios::binary);
+			if (!f.is_open())
+				return;
+			std::ostringstream ss;
+			ss << f.rdbuf();
+			const std::string text = ss.str();
+
+			const std::string prevHost = g_mmHost;
+			const uint16_t prevPort = g_mmPort;
+			const std::string prevUid = g_userIdentity.uid_str;
+			const std::string prevTag = g_userIdentity.effective_player_tag();
+
+			smash4_online::UserIdentity parsed{};
+			if (smash4_online::parse_user_identity_json(text, parsed))
+			{
+				g_userIdentity = std::move(parsed);
+				g_userJsonMtime = mtime;
+				g_userJsonLoaded = true;
+			}
+
+			picojson::value root;
+			if (picojson::parse(root, text).empty() && root.is<picojson::object>())
+			{
+				const auto& obj = root.get<picojson::object>();
+				auto getStr = [&](const char* k) -> std::string {
+					auto it = obj.find(k);
+					return (it != obj.end() && it->second.is<std::string>()) ? TrimAscii(it->second.get<std::string>()) : std::string{};
+				};
+				const std::string mmStr = getStr("mmServer");
+				if (!mmStr.empty())
+				{
+					std::string h;
+					uint16_t p = kDefaultMmPort;
+					if (ParseHostPort(mmStr, h, p, kDefaultMmPort))
+					{
+						if (!g_mmHostExplicit)
+							g_mmHost = h;
+						if (!g_mmPortExplicit)
+							g_mmPort = p;
+					}
+				}
+				if (const std::string h = getStr("mmHost"); !h.empty() && !g_mmHostExplicit)
+					g_mmHost = h;
+				if (!g_mmPortExplicit)
+				{
+					if (auto it = obj.find("mmPort"); it != obj.end() && it->second.is<double>())
+					{
+						const double p = it->second.get<double>();
+						if (p >= 1.0 && p <= 65535.0)
+							g_mmPort = static_cast<uint16_t>(p);
+					}
+				}
+				if (const std::string acc = getStr("accountsUrl"); !acc.empty())
+					g_accountsUrl = acc;
+				if (const std::string reg = getStr("region"); !reg.empty())
+					g_region = reg;
+			}
+
+			if (g_initialized)
+			{
+				const bool endpointChanged = (g_mmHost != prevHost || g_mmPort != prevPort);
+				const bool identityChanged =
+					(g_userIdentity.uid_str != prevUid || g_userIdentity.effective_player_tag() != prevTag);
+				if (endpointChanged)
+				{
+					if (g_mmHost == "127.0.0.1" || g_mmHost == "::1" || g_mmHost == "localhost")
+						g_region = "local";
+					(void)g_mmSock.ConfigureEndpoint(g_mmHost, g_mmPort);
+				}
+				if (identityChanged)
+					g_clientId = GenerateClientId(g_userIdentity.uid_str, g_userIdentity.effective_player_tag());
+				if (endpointChanged || identityChanged)
+					ConfigureMmClientLocked();
+			}
+		}
+
+		void ConfigureMmClientLocked()
+		{
+			smash4_online::MatchmakingClientConfig cfg = g_mmClient.config();
+			cfg.client_id = g_clientId ? g_clientId : 1ull;
+			cfg.region = g_region.empty() ? kDefaultRegion : g_region;
+			if (const char* tagEnv = LookupEnv4Glory("PLAYER_TAG"); tagEnv && tagEnv[0])
+				cfg.player_tag = TrimAscii(tagEnv);
+			else
+				cfg.player_tag = g_userIdentity.effective_player_tag();
+			cfg.max_ping_ms = g_maxPingMs;
+			cfg.measured_rtt_ms = 12u;
+			cfg.queue_timeout_ms = 0ull;
+			cfg.relay_only = g_relayOnly;
+			cfg.gameplay_only = true;
+			cfg.netcode_version = smash4_online::kCurrentNetcodeVersion;
+			cfg.identity = g_userIdentity;
+			cfg.local_ipv4_be = g_relayOnly ? 0u : g_mmSock.LocalIpv4Be();
+			cfg.local_port = g_relayOnly ? 0u : g_portRes.EnsureReserved();
+			g_mmClient.configure(cfg);
+		}
+
+		void InitRoomSlotsLocked(uint8_t maxPlayers, bool isHost, const std::string& code)
+		{
+			g_room.inRoom = true;
+			g_room.joining = !isHost;
+			g_room.isHost = isHost;
+			g_room.error = false;
+			g_room.localSlot = isHost ? 0 : -1;
+			g_room.hostSlot = 0;
+			g_room.code = code;
+			g_room.gameNumber = 1u;
+			g_room.roomStatus = 0u;
+			g_room.set = BrawlOnlineCore::RoomSetSnapshot{};
+			g_lastReportedSetGame = 0u;
+			g_room.slots.assign(4u, BrawlOnlineCore::RoomSlotInfo{});
+			for (int i = 0; i < 4; ++i)
+			{
+				g_room.slots[i].open = (i < static_cast<int>(maxPlayers));
+				g_room.slots[i].host = (i == 0);
+				// Deterministic default 2v2 team assignment: P1/P3 Red (0), P2/P4 Blue (1).
+				g_room.slots[i].team = static_cast<uint8_t>(i & 1);
+			}
+			if (!g_room.rules.valid)
+			{
+				g_room.rules.valid = true;
+				g_room.rules.style = 1u;
+				const bool isNonVanilla = smash4_online::derive_non_vanilla_mod_active(g_activeManifestSha256);
+				g_room.rules.stocks = isNonVanilla ? 4u : 2u;
+				g_room.rules.timeMinutes = isNonVanilla ? 8u : 6u;
+				g_room.rules.damageRatio = 10u;
+				g_room.rules.teamAttack = true;
+				g_room.rules.damageGauge = true;
+			}
+			if (isHost)
+			{
+				g_room.slots[0].occupied = true;
+				g_room.slots[0].name = g_userIdentity.effective_player_tag();
+				g_room.slots[0].code = g_userIdentity.connect_code;
+			}
+		}
+
+		void RefreshRoomRulesetCatalogLocked()
+		{
+			g_roomRulesetCatalog.clear();
+			const std::vector<uint16_t> kStarters{ 1u, 2u, 20u, 29u, 30u };
+			const std::vector<uint16_t> kCounterpicks{ 39u, 48u };
+			const std::vector<uint8_t> kStrikes{ 1u, 2u, 1u };
+
+			g_roomRulesetCatalog.push_back(MakeBuiltinRuleset(
+				"4GLORY1V1", "4Glory Singles (Bo3)", "4Glory",
+				3u, 2u, 6u, true, false, "stage-strike", kStarters, kCounterpicks, kStrikes, 1u, true));
+			g_roomRulesetCatalog.push_back(MakeBuiltinRuleset(
+				"4GLORYBO5", "4Glory Singles (Bo5)", "4Glory",
+				5u, 2u, 6u, true, false, "stage-strike", kStarters, kCounterpicks, kStrikes, 1u, true));
+			g_roomRulesetCatalog.push_back(MakeBuiltinRuleset(
+				"4GLORYFREE", "4Glory Free Play", "4Glory",
+				0u, 2u, 6u, true, true, "loser-picks", kStarters, kCounterpicks, kStrikes, 0u, false));
+			g_roomRulesetCatalog.push_back(MakeBuiltinRuleset(
+				"4GLORY2V2", "4Glory Doubles (Bo3)", "4Glory",
+				3u, 3u, 8u, true, false, "stage-strike", kStarters, kCounterpicks, kStrikes, 1u, true));
+			g_roomRulesetCatalog.push_back(MakeBuiltinRuleset(
+				"4XM1V1", "4xM Singles (4s/8m Bo3)", "4xM",
+				3u, 4u, 8u, true, false, "stage-strike", kStarters, kCounterpicks, kStrikes, 1u, true));
+
+			if (g_onlineDir.empty())
+				return;
+
+			const std::filesystem::path rulesetsPath = g_onlineDir / "rulesets.json";
+			std::error_code ec;
+			if (!std::filesystem::is_regular_file(rulesetsPath, ec))
+				return;
+			std::ifstream f(rulesetsPath, std::ios::in | std::ios::binary);
+			if (!f.is_open())
+				return;
+			std::ostringstream ss;
+			ss << f.rdbuf();
+			picojson::value root;
+			if (!picojson::parse(root, ss.str()).empty())
+				return;
+
+			if (root.is<picojson::array>())
+			{
+				for (const auto& item : root.get<picojson::array>())
+				{
+					if (item.is<picojson::object>())
+						ParseCustomRulesetEntry(item.get<picojson::object>(), g_roomRulesetCatalog);
+				}
+			}
+			else if (root.is<picojson::object>())
+			{
+				const auto& obj = root.get<picojson::object>();
+				auto it = obj.find("rulesets");
+				if (it != obj.end() && it->second.is<picojson::array>())
+				{
+					for (const auto& item : it->second.get<picojson::array>())
+					{
+						if (item.is<picojson::object>())
+							ParseCustomRulesetEntry(item.get<picojson::object>(), g_roomRulesetCatalog);
+					}
+				}
+			}
+		}
+
+		void BroadcastRoomRulesS4rrLocked()
+		{
+			if (!g_room.inRoom || !g_room.isHost || !g_transport.IsConnected())
+				return;
+			smash4_online::CustomRoomRuleset s4rr{};
+			s4rr.format = g_room.teams ? smash4_online::RoomMatchFormat::kDoubles2v2
+			                           : smash4_online::RoomMatchFormat::kSingles1v1;
+			s4rr.stock_count = g_room.rules.stocks;
+			s4rr.time_minutes = g_room.rules.timeMinutes;
+			s4rr.teams_enabled = g_room.teams;
+			s4rr.team_attack = g_room.rules.teamAttack;
+			s4rr.items_enabled = (g_room.rules.itemFrequency > 0u);
+			s4rr.launch_rate_x10 = std::clamp<uint8_t>(g_room.rules.damageRatio, 5u, 20u);
+			s4rr.best_of = g_room.ruleset.bestOf;
+			s4rr.extra_ruleset_bits = smash4_online::kRuleSkipResults;
+			if (g_room.rules.pauseNormal)
+				s4rr.extra_ruleset_bits |= smash4_online::kRulePauseAllowed;
+			if (g_room.rules.hazards)
+				s4rr.extra_ruleset_bits |= smash4_online::kRuleHazardsOn;
+			if (g_room.ruleset.alternateStages)
+				s4rr.extra_ruleset_bits |= smash4_online::kRuleAlternateStages;
+			if (g_room.rules.stockControl)
+				s4rr.extra_ruleset_bits |= smash4_online::kRuleStockControl;
+
+			std::array<uint8_t, smash4_online::kCustomRoomRulesetWireBytes> wire{};
+			size_t wireLen = 0u;
+			if (smash4_online::encode_custom_room_ruleset(s4rr, wire.data(), wire.size(), wireLen) && wireLen > 0u)
+			{
+				(void)g_transport.SendSetupAction(
+					static_cast<uint8_t>(smash4_online::GameSetupActionKind::kRoomRulesetSync),
+					0xFFu,
+					std::span<const uint8_t>(wire.data(), wireLen),
+					g_room.gameNumber);
+			}
+		}
+
+		void FlushAndPumpMmLocked()
+		{
+			if (!g_initialized)
+				return;
+
+			// 1. Drain inbound UDP SM4M datagrams into MatchmakingClient
+			std::array<uint8_t, 2048> rxBuf{};
+			for (int i = 0; i < 32; ++i)
+			{
+				size_t len = 0u;
+				if (!g_mmSock.RecvDatagram(rxBuf.data(), rxBuf.size(), len))
+					break;
+				smash4_online::MmPacket decoded{};
+				const bool decodedOk = smash4_online::decode_mm_packet(rxBuf.data(), len, decoded);
+
+				if (decodedOk && decoded.type == smash4_online::MmMsgType::kRoomReply)
+				{
+					// Transient RoomStart before 2nd player joins returns kNotEnoughPlayers:
+					// keep MatchmakingClient in kInRoom so host retries cleanly once peer joins.
+					if (decoded.status == smash4_online::MatchmakingError::kNotEnoughPlayers &&
+					    (g_ipcAutoStartRoomHost || g_roomMatchStartRequested) &&
+					    g_mmClient.state() == smash4_online::MatchmakingState::kInRoom)
+					{
+						continue;
+					}
+
+					// Direct Connect 1v1 seamless pairing: if async join_room(code) replies kRoomNotFound,
+					// reset MatchmakingClient, reconfigure, create private 2P Direct room, and arm auto-start!
+					if (decoded.status == smash4_online::MatchmakingError::kRoomNotFound &&
+					    g_directAutoCreatePending && !g_activeDirectCode.empty())
+					{
+						g_directAutoCreatePending = false;
+						const std::string fallbackCode = g_activeDirectCode;
+						g_mmClient.reset();
+						ConfigureMmClientLocked();
+						std::string cerr;
+						if (g_mmClient.create_room(fallbackCode, 2u, true, &cerr))
+						{
+							g_ipcAutoStartRoomHost = true;
+							g_roomMatchStartRequested = true;
+							g_roomCreatedAtMs = MonotonicNowMs();
+							g_lastRoomStartTryMs = 0u;
+							EmitLog("SM4M Direct code '" + fallbackCode + "' not yet hosted -> created private 2P Direct room");
+							continue;
+						}
+					}
+					else if (decoded.status == smash4_online::MatchmakingError::kOk)
+					{
+						g_directAutoCreatePending = false;
+						if (g_searchMode == BrawlOnlineCore::SearchMode::Direct && !g_activeDirectCode.empty() &&
+						    decoded.local_slot == 0u)
+						{
+							g_ipcAutoStartRoomHost = true;
+							g_roomMatchStartRequested = true;
+						}
+					}
+					else
+					{
+						g_directAutoCreatePending = false;
+					}
+				}
+
+				if (g_mmClient.on_datagram(rxBuf.data(), len) && decodedOk)
+				{
+					if (decoded.type == smash4_online::MmMsgType::kQueueAck)
+					{
+						EmitLog("SM4M QueueAck(status=" + std::string(smash4_online::matchmaking_error_name(decoded.status)) +
+							", ticket=" + std::to_string(decoded.queue_ticket) + ")");
+					}
+					else if (decoded.type == smash4_online::MmMsgType::kRoomReply)
+					{
+						EmitLog("SM4M RoomReply(status=" + std::string(smash4_online::matchmaking_error_name(decoded.status)) +
+							", code=" + decoded.room_code + ", players=" + std::to_string(decoded.current_players) +
+							"/" + std::to_string(decoded.max_players) + ")");
+					}
+					else if (decoded.type == smash4_online::MmMsgType::kMatchFound)
+					{
+						EmitLog("SM4M MatchFound(matchId=" + std::to_string(decoded.match.match_id) +
+							", slot=" + std::to_string(decoded.match.local_slot) +
+							"/" + std::to_string(decoded.match.num_players) + ")");
+					}
+					else if (decoded.type == smash4_online::MmMsgType::kError)
+					{
+						g_lastSearchError = g_mmClient.last_error_notice();
+						EmitLog("SM4M Error: " + g_lastSearchError);
+					}
+				}
+			}
+
+			// 2. Tick MatchmakingClient heartbeats
+			g_mmClient.tick();
+
+			// 3. Flush outbound SM4M datagrams over UDP
+			auto out = g_mmClient.poll_outbound_datagrams();
+			for (const auto& dgram : out)
+			{
+				(void)g_mmSock.SendDatagram(dgram.data(), dgram.size());
+			}
+
+			// 4. Sync room snapshot from MatchmakingClient state (skip mutating g_room during Direct 1v1 search)
+			const auto mmSt = g_mmClient.state();
+			if (mmSt == smash4_online::MatchmakingState::kInRoom)
+			{
+				const bool isDirectRoom = (g_searchMode == BrawlOnlineCore::SearchMode::Direct && !g_activeDirectCode.empty());
+				const uint8_t maxP = std::clamp<uint8_t>(g_mmClient.room_max_players(), 2u, 4u);
+				const uint8_t curP = std::clamp<uint8_t>(g_mmClient.room_current_players(), 1u, maxP);
+				const bool isRoomHost = (g_mmClient.room_local_slot() == 0u);
+				if (!isDirectRoom)
+				{
+					g_room.inRoom = true;
+					g_room.joining = false;
+					g_room.error = false;
+					if (!g_mmClient.room_code().empty())
+						g_room.code = g_mmClient.room_code();
+					g_room.localSlot = static_cast<int>(g_mmClient.room_local_slot());
+					g_room.isHost = isRoomHost;
+					g_room.hostSlot = 0;
+					if (g_room.slots.size() < 4u)
+						g_room.slots.resize(4u);
+					for (int i = 0; i < 4; ++i)
+					{
+						g_room.slots[i].open = (i < static_cast<int>(maxP));
+						g_room.slots[i].host = (i == 0);
+						if (i == g_room.localSlot)
+						{
+							g_room.slots[i].occupied = true;
+							g_room.slots[i].name = g_userIdentity.effective_player_tag();
+							g_room.slots[i].code = g_userIdentity.connect_code;
+						}
+						else if (i < static_cast<int>(curP))
+						{
+							g_room.slots[i].occupied = true;
+							if (g_room.slots[i].name.empty())
+								g_room.slots[i].name = "Player " + std::to_string(i + 1);
+						}
+						else
+						{
+							g_room.slots[i].occupied = false;
+							g_room.slots[i].ready = false;
+						}
+					}
+					g_room.statusText = "Room " + g_room.code + " (" + std::to_string(curP) + "/" + std::to_string(maxP) + ")";
+				}
+
+				uint8_t requiredPlayers = 2u;
+				if (!isDirectRoom)
+				{
+					uint8_t openSlots = 0u;
+					for (const auto& sl : g_room.slots)
+					{
+						if (sl.open)
+							++openSlots;
+					}
+					if (g_ipcAutoStartRoomHost)
+						requiredPlayers = std::clamp<uint8_t>(g_ipcExpectedMinPlayers, 2u, maxP);
+					else if (g_room.teams && openSlots >= 4u && maxP >= 4u)
+						requiredPlayers = 4u;
+				}
+				if ((g_roomMatchStartRequested || g_ipcAutoStartRoomHost || isDirectRoom) && isRoomHost && curP >= requiredPlayers)
+				{
+					const uint64_t now = MonotonicNowMs();
+					if (g_lastRoomStartTryMs == 0u || (now - g_lastRoomStartTryMs) >= 500u)
+					{
+						g_lastRoomStartTryMs = now;
+						uint16_t rflags = smash4_online::kRoomRulesetExplicitFlags;
+						if (!isDirectRoom)
+						{
+							if (g_room.rules.itemFrequency > 0u)
+								rflags |= smash4_online::kRoomRulesetItemsOn;
+							if (g_room.teams)
+								rflags |= smash4_online::kRoomRulesetTeams;
+							if (g_room.rules.hazards)
+								rflags |= smash4_online::kRoomRulesetHazardsOn;
+						}
+						std::string startErr;
+						if (g_mmClient.start_room_match(0u, rflags, 0u, nullptr, &startErr))
+						{
+							auto startOut = g_mmClient.poll_outbound_datagrams();
+							for (const auto& d : startOut)
+								(void)g_mmSock.SendDatagram(d.data(), d.size());
+						}
+					}
+				}
+			}
+			else if (mmSt == smash4_online::MatchmakingState::kMatchFound && g_mmClient.has_match_assignment())
+			{
+				g_roomMatchStartRequested = false;
+				g_ipcAutoStartRoomHost = false;
+				g_directAutoCreatePending = false;
+				if (!g_hasStoredAssignment)
+				{
+					g_storedAssignment = g_mmClient.match_assignment();
+					g_hasStoredAssignment = true;
+					g_handoverConsumed = false;
+					smash4_online::MatchHandoverBuildOptions opts{};
+					opts.force_relay_only = g_relayOnly;
+					opts.gameplay_only = true;
+					g_hasStoredHandoverPlan = smash4_online::build_match_handover_plan(
+						g_storedAssignment, opts, g_storedHandoverPlan, nullptr);
+
+					// Synchronize 2v2 team battle & per-slot team assignments on ALL peers (host + guests)
+					// directly from SM4M MatchFound so S4SK setup keys match identically across all 4 clients.
+					if (g_storedAssignment.teams_enabled)
+					{
+						g_room.teams = true;
+						if (g_room.teamsMode == BrawlOnlineCore::RoomTeamsMode::Ffa)
+							g_room.teamsMode = BrawlOnlineCore::RoomTeamsMode::Teams;
+						g_room.teamColors = (g_room.teamsMode == BrawlOnlineCore::RoomTeamsMode::Teams ||
+						                     g_room.teamsMode == BrawlOnlineCore::RoomTeamsMode::RandomTeams);
+						if (g_room.slots.size() < 4u)
+							g_room.slots.resize(4u);
+						if (g_storedAssignment.local_slot < 4u)
+						{
+							g_room.slots[g_storedAssignment.local_slot].team =
+								(g_storedAssignment.local_team_id < 3u)
+									? g_storedAssignment.local_team_id
+									: static_cast<uint8_t>(g_storedAssignment.local_slot & 1u);
+						}
+						for (const auto& peer : g_storedAssignment.peers)
+						{
+							if (peer.slot < 4u)
+							{
+								g_room.slots[peer.slot].team =
+									(peer.team_id < 3u)
+										? peer.team_id
+										: static_cast<uint8_t>(peer.slot & 1u);
+							}
+						}
+					}
+				}
+			}
+			else if (mmSt == smash4_online::MatchmakingState::kFailed)
+			{
+				g_lastSearchError = g_mmClient.last_error_notice();
+				if (g_room.joining)
+				{
+					g_room.joining = false;
+					g_room.inRoom = false;
+					g_room.error = true;
+					g_room.statusText = g_lastSearchError;
+				}
+			}
+		}
+
+		BrawlOnlineCore::MatchHandover BuildBrawlHandoverFromAssignmentLocked(const smash4_online::MatchAssignment& ma)
+		{
+			BrawlOnlineCore::MatchHandover ho{};
+			ho.matchId = !ma.canonical_match_id.empty() ? ma.canonical_match_id : std::to_string(ma.match_id);
+			ho.mode = QueueModeToSearchMode(ma.queue_mode);
+			ho.localSlot = static_cast<int>(ma.local_slot);
+			ho.isHost = (ma.local_slot == 0u);
+			ho.localPort = g_portRes.Port();
+			ho.connectMs = MonotonicNowMs();
+			ho.relayRoomId = (ma.match_id != 0u) ? ma.match_id : 1u;
+			ho.relayExpiryS = ma.relay_expiry_s;
+			ho.connectToken = ma.connect_token;
+			ho.relayOnly = g_relayOnly || ma.relay_only;
+			const bool isDirectMatch = (g_searchMode == BrawlOnlineCore::SearchMode::Direct && !g_activeDirectCode.empty());
+			ho.teamBattle = ma.teams_enabled || (!isDirectMatch && g_room.inRoom && g_room.teams);
+			ho.teamAttack = g_room.rules.valid ? g_room.rules.teamAttack : true;
+			if (g_hasStoredHandoverPlan)
+			{
+				for (const auto& pp : g_storedHandoverPlan.peers)
+				{
+					if (!pp.is_local && !pp.relay_host.empty() && pp.relay_port != 0u)
+					{
+						ho.relayHost = pp.relay_host;
+						ho.relayPort = pp.relay_port;
+						ho.relayToken = pp.relay_token;
+						break;
+					}
+				}
+			}
+			ho.starters = { 1u, 2u, 20u, 29u, 30u };
+			ho.stages = { 1u, 2u, 20u, 29u, 30u, 39u, 48u };
+
+			BrawlOnlineCore::MatchedPlayer selfP{};
+			selfP.slot = static_cast<int>(ma.local_slot);
+			selfP.isLocal = true;
+			selfP.uid = g_userIdentity.uid_str;
+			selfP.displayName = g_userIdentity.effective_player_tag();
+			selfP.connectCode = g_userIdentity.connect_code;
+			if (ho.teamBattle)
+			{
+				if (ma.local_team_id < 3u)
+					selfP.team = ma.local_team_id;
+				else if (ma.local_slot < g_room.slots.size())
+					selfP.team = static_cast<uint8_t>(std::min<uint8_t>(g_room.slots[ma.local_slot].team, 2u));
+				else
+					selfP.team = static_cast<uint8_t>(ma.local_slot & 1u);
+			}
+			ho.players.push_back(std::move(selfP));
+
+			for (const auto& peer : ma.peers)
+			{
+				BrawlOnlineCore::MatchedPlayer mp{};
+				mp.slot = static_cast<int>(peer.slot);
+				mp.isLocal = false;
+				mp.displayName = peer.player_tag.empty() ? ("Player " + std::to_string(peer.slot + 1)) : peer.player_tag;
+				mp.connectCode = mp.displayName;
+				if (ho.teamBattle)
+				{
+					if (peer.team_id < 3u)
+						mp.team = peer.team_id;
+					else if (peer.slot < g_room.slots.size())
+						mp.team = static_cast<uint8_t>(std::min<uint8_t>(g_room.slots[peer.slot].team, 2u));
+					else
+						mp.team = static_cast<uint8_t>(peer.slot & 1u);
+				}
+				if (!ho.relayOnly && peer.ext_ipv4_be != 0u && peer.ext_port != 0u)
+				{
+					mp.endpointIp = smash4_online::FormatIpv4Be(peer.ext_ipv4_be);
+					mp.endpointPort = peer.ext_port;
+				}
+				if (!ho.relayOnly && peer.lan_ipv4_be != 0u && peer.lan_port != 0u)
+				{
+					mp.lanIp = smash4_online::FormatIpv4Be(peer.lan_ipv4_be);
+					mp.lanPort = peer.lan_port;
+					if (mp.endpointIp.empty() || mp.endpointPort == 0u)
+					{
+						mp.endpointIp = mp.lanIp;
+						mp.endpointPort = mp.lanPort;
+					}
+				}
+				if (!ho.relayOnly && peer.ipv6.valid && peer.ipv6.port != 0u)
+				{
+					mp.endpointIp6 = smash4_online::format_ipv6_bytes(peer.ipv6.addr.data());
+					mp.endpointPort6 = peer.ipv6.port;
+				}
+				ho.players.push_back(std::move(mp));
+			}
+
+			std::sort(ho.players.begin(), ho.players.end(), [](const auto& a, const auto& b) {
+				return a.slot < b.slot;
+			});
+			return ho;
+		}
+	} // namespace Detail
+
+	bool IsActive() noexcept { return Detail::g_active.load(std::memory_order_acquire); }
+	void SetActive(bool active) noexcept { Detail::g_active.store(active, std::memory_order_release); }
+
+	void SetActiveManifestSha256(const std::array<uint8_t, 32>& sha256) noexcept
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_activeManifestSha256 = sha256;
+	}
+
+	std::array<uint8_t, 32> GetActiveManifestSha256() noexcept
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		return Detail::g_activeManifestSha256;
+	}
+
+	void Init(const std::string& onlineDir, const std::string& mmHost, uint16_t mmPort,
+	          const std::string& accountsUrl, BrawlOnlineCore::HostCallbacks callbacks)
+	{
+		{
+			std::lock_guard cbLk(Detail::g_cbMtx);
+			Detail::g_callbacks = std::move(callbacks);
+		}
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_onlineDir = onlineDir.empty() ? std::filesystem::path{} : std::filesystem::path(onlineDir);
+		Detail::g_mmHost = Detail::kDefaultMmHost;
+		Detail::g_mmPort = Detail::kDefaultMmPort;
+		Detail::g_mmHostExplicit = false;
+		Detail::g_mmPortExplicit = false;
+		Detail::g_accountsUrl = accountsUrl.empty() ? std::string(Detail::kDefaultAccountsUrl) : accountsUrl;
+		Detail::g_region = Detail::kDefaultRegion;
+		Detail::g_relayOnly = Detail::ParseEnvBool4Glory("RELAY_ONLY", false);
+		Detail::g_userJsonLoaded = false;
+		Detail::g_userIdentity = {};
+		Detail::g_hasStoredAssignment = false;
+		Detail::g_hasStoredHandoverPlan = false;
+		Detail::g_handoverConsumed = false;
+		Detail::g_lastSearchError.clear();
+		Detail::g_directAutoCreatePending = false;
+		Detail::g_activeDirectCode.clear();
+		Detail::g_room = BrawlOnlineCore::RoomSnapshot{};
+		Detail::g_room.slots.resize(4u);
+		Detail::g_lastReportedSetGame = 0u;
+		Detail::g_roomMatchStartRequested = false;
+		Detail::g_ipcAutoStartRoomHost = false;
+		Detail::g_ipcExpectedMinPlayers = 2u;
+		Detail::g_roomCreatedAtMs = 0u;
+		Detail::g_roomScreen = 1u;
+
+		// Precedence: CLI / caller non-default arg & FORGLORY_MM_* env vars strictly override user.json.
+		if (!mmHost.empty() && mmHost != Detail::kDefaultMmHost)
+		{
+			Detail::g_mmHost = mmHost;
+			Detail::g_mmHostExplicit = true;
+		}
+		if (mmPort != 0u && mmPort != Detail::kDefaultMmPort)
+		{
+			Detail::g_mmPort = mmPort;
+			Detail::g_mmPortExplicit = true;
+		}
+		if (const char* mmEnv = Detail::LookupEnv4Glory("MM_SERVER"))
+		{
+			std::string h;
+			uint16_t p = Detail::kDefaultMmPort;
+			if (Detail::ParseHostPort(mmEnv, h, p, Detail::kDefaultMmPort))
+			{
+				if (!Detail::g_mmHostExplicit)
+				{
+					Detail::g_mmHost = h;
+					Detail::g_mmHostExplicit = true;
+				}
+				if (!Detail::g_mmPortExplicit)
+				{
+					Detail::g_mmPort = p;
+					Detail::g_mmPortExplicit = true;
+				}
+			}
+		}
+		if (const char* hostEnv = Detail::LookupEnv4Glory("MM_HOST"); hostEnv && hostEnv[0])
+		{
+			if (!Detail::g_mmHostExplicit)
+			{
+				Detail::g_mmHost = Detail::TrimAscii(hostEnv);
+				Detail::g_mmHostExplicit = true;
+			}
+		}
+		if (const char* portEnv = Detail::LookupEnv4Glory("MM_PORT"); portEnv && portEnv[0])
+		{
+			const unsigned long p = std::strtoul(portEnv, nullptr, 10);
+			if (p >= 1ul && p <= 65535ul && !Detail::g_mmPortExplicit)
+			{
+				Detail::g_mmPort = static_cast<uint16_t>(p);
+				Detail::g_mmPortExplicit = true;
+			}
+		}
+
+		Detail::ParseUserJsonFileLocked(true);
+
+		if (const char* regEnv = Detail::LookupEnv4Glory("REGION"); regEnv && regEnv[0])
+			Detail::g_region = Detail::TrimAscii(regEnv);
+		if (Detail::g_mmHost == "127.0.0.1" || Detail::g_mmHost == "::1" || Detail::g_mmHost == "localhost")
+			Detail::g_region = "local";
+
+		Detail::g_clientId = Detail::GenerateClientId(
+			Detail::g_userIdentity.uid_str, Detail::g_userIdentity.effective_player_tag());
+
+		// Delay policy from env (auto/fixed 0..6f)
+		const char* delayModeEnv = Detail::LookupEnv4Glory("DELAY_MODE");
+		const char* autoProfileEnv = Detail::LookupEnv4Glory("AUTO_DELAY_PROFILE");
+		if (!autoProfileEnv || !autoProfileEnv[0])
+			autoProfileEnv = Detail::LookupEnv4Glory("DELAY_PROFILE");
+		const char* fgDelayEnv = Detail::LookupEnv4Glory("INPUT_DELAY");
+		std::string cemuDelayStr;
+#if defined(_WIN32)
+		{
+			char* raw = nullptr;
+			size_t len = 0u;
+			if (_dupenv_s(&raw, &len, "CEMU_NET_DELAY") == 0 && raw)
+			{
+				cemuDelayStr.assign(raw);
+				std::free(raw);
+			}
+		}
+#else
+		if (const char* v = std::getenv("CEMU_NET_DELAY"); v && v[0])
+			cemuDelayStr.assign(v);
+#endif
+		const DelayPolicyConfig delayPol = ResolveDelayPolicy(
+			delayModeEnv ? std::string_view(delayModeEnv) : std::string_view{},
+			autoProfileEnv ? std::string_view(autoProfileEnv) : std::string_view{},
+			fgDelayEnv ? std::string_view(fgDelayEnv) : std::string_view{},
+			cemuDelayStr.empty() ? std::string_view{} : std::string_view(cemuDelayStr),
+			std::nullopt);
+		Detail::g_transport.ConfigureDelayPolicy(delayPol);
+
+		Detail::RefreshRoomRulesetCatalogLocked();
+		Detail::g_mmClient.reset();
+		(void)Detail::g_mmSock.ConfigureEndpoint(Detail::g_mmHost, Detail::g_mmPort);
+		(void)Detail::g_mmSock.EnsureOpen();
+		Detail::ConfigureMmClientLocked();
+		Detail::g_initialized = true;
+		Detail::WriteGameStatusLocked(true);
+	}
+
+	void Shutdown()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_mmClient.reset();
+		Detail::g_mmSock.Close();
+		Detail::g_portRes.Release();
+		Detail::g_netHost.disconnect_handover();
+		Detail::ResetFeatureStateLocked();
+		Detail::g_room = {};
+		Detail::g_roomRulesetCatalog.clear();
+		Detail::g_lastReportedSetGame = 0u;
+		Detail::g_directAutoCreatePending = false;
+		Detail::g_activeDirectCode.clear();
+		Detail::g_roomMatchStartRequested = false;
+		Detail::g_ipcAutoStartRoomHost = false;
+		Detail::g_hasStoredAssignment = false;
+		Detail::g_hasStoredHandoverPlan = false;
+		Detail::g_handoverConsumed = false;
+		Detail::g_mmHostExplicit = false;
+		Detail::g_mmPortExplicit = false;
+		Detail::g_roomScreen = 1u;
+		Detail::g_initialized = false;
+	}
+
+	BrawlOnlineCore::AccountInfo GetAccountInfo()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::ParseUserJsonFileLocked(false);
+		BrawlOnlineCore::AccountInfo info{};
+		info.loggedIn = Detail::g_userIdentity.present;
+		info.uid = Detail::g_userIdentity.uid_str;
+		info.displayName = Detail::g_userIdentity.display_name;
+		info.connectCode = Detail::g_userIdentity.connect_code;
+		return info;
+	}
+
+	bool StartSearch(BrawlOnlineCore::SearchMode mode, const std::string& connectCode)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (!Detail::g_initialized)
+			return false;
+		Detail::ParseUserJsonFileLocked(false);
+
+		uint8_t maxPlayers = 2u;
+		const auto qmode = Detail::SearchModeToQueueMode(mode, maxPlayers);
+		const auto pol = smash4_online::resolve_wave1_queue_gate_policy(Detail::g_activeManifestSha256, nullptr);
+		std::string gateNotice;
+		if (!smash4_online::evaluate_wave1_queue_gate(qmode, pol, gateNotice))
+		{
+			Detail::g_lastSearchError = gateNotice;
+			return false;
+		}
+
+		Detail::g_searchMode = mode;
+		Detail::g_searchConnectCode = smash4_online::persistence::normalize_connect_code(connectCode);
+		Detail::g_lastSearchError.clear();
+		Detail::g_directAutoCreatePending = false;
+		Detail::g_activeDirectCode.clear();
+		Detail::g_ipcAutoStartRoomHost = false;
+		Detail::g_roomMatchStartRequested = false;
+		Detail::g_hasStoredAssignment = false;
+		Detail::g_hasStoredHandoverPlan = false;
+		Detail::g_handoverConsumed = false;
+
+		if (Detail::g_mmClient.state() != smash4_online::MatchmakingState::kIdle)
+			Detail::g_mmClient.reset();
+		(void)Detail::g_mmSock.EnsureOpen();
+		Detail::ConfigureMmClientLocked();
+
+		std::string err;
+		bool ok = false;
+		if (mode == BrawlOnlineCore::SearchMode::Direct && !Detail::g_searchConnectCode.empty())
+		{
+			Detail::g_directAutoCreatePending = true;
+			Detail::g_activeDirectCode = Detail::g_searchConnectCode;
+			ok = Detail::g_mmClient.join_room(Detail::g_searchConnectCode, &err);
+		}
+		else
+		{
+			ok = Detail::g_mmClient.join_queue(qmode, maxPlayers, &err);
+		}
+
+		if (!ok)
+		{
+			Detail::g_directAutoCreatePending = false;
+			Detail::g_activeDirectCode.clear();
+			Detail::g_lastSearchError = err.empty() ? Detail::g_mmClient.last_error_notice() : err;
+			return false;
+		}
+		Detail::FlushAndPumpMmLocked();
+		Detail::WriteGameStatusLocked(true);
+		return true;
+	}
+
+	void CancelSearch()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (!Detail::g_initialized)
+			return;
+		if (Detail::g_mmClient.state() == smash4_online::MatchmakingState::kInRoom)
+			(void)Detail::g_mmClient.leave_room();
+		else
+			(void)Detail::g_mmClient.cancel_queue();
+		Detail::FlushAndPumpMmLocked();
+		Detail::g_directAutoCreatePending = false;
+		Detail::g_activeDirectCode.clear();
+		Detail::g_ipcAutoStartRoomHost = false;
+		Detail::g_roomMatchStartRequested = false;
+		Detail::g_room.inRoom = false;
+		Detail::g_room.joining = false;
+		Detail::g_room.code.clear();
+		Detail::g_room.statusText.clear();
+		Detail::g_lastSearchError.clear();
+		Detail::g_hasStoredAssignment = false;
+		Detail::g_hasStoredHandoverPlan = false;
+		Detail::g_handoverConsumed = false;
+		Detail::WriteGameStatusLocked(true);
+	}
+
+	BrawlOnlineCore::SearchStatus GetSearchStatus()
+	{
+		// Read-only cached snapshot under g_mtx: NEVER pump UDP or trigger DNS getaddrinfo()
+		// here because GetSearchStatus() is called from the Vulkan overlay render thread!
+		std::lock_guard lk(Detail::g_mtx);
+		BrawlOnlineCore::SearchStatus out{};
+		out.mode = Detail::g_searchMode;
+		if (!Detail::g_initialized)
+			return out;
+		out.localPort = Detail::g_portRes.Port();
+		out.ticketCount = static_cast<int>(Detail::g_mmClient.queue_ticket());
+		switch (Detail::g_mmClient.state())
+		{
+		case smash4_online::MatchmakingState::kIdle:
+			out.state = BrawlOnlineCore::SearchState::Idle;
+			break;
+		case smash4_online::MatchmakingState::kQueuing:
+			out.state = BrawlOnlineCore::SearchState::Matchmaking;
+			break;
+		case smash4_online::MatchmakingState::kInRoom:
+			out.state = (Detail::g_searchMode == BrawlOnlineCore::SearchMode::Direct)
+				? BrawlOnlineCore::SearchState::Matchmaking
+				: BrawlOnlineCore::SearchState::Idle;
+			break;
+		case smash4_online::MatchmakingState::kMatchFound:
+			out.state = BrawlOnlineCore::SearchState::ConnectionSuccess;
+			if (Detail::g_hasStoredAssignment)
+				out.match = Detail::BuildBrawlHandoverFromAssignmentLocked(Detail::g_storedAssignment);
+			break;
+		case smash4_online::MatchmakingState::kFailed:
+			out.state = BrawlOnlineCore::SearchState::ErrorEncountered;
+			out.errorMessage = Detail::g_lastSearchError.empty() ? Detail::g_mmClient.last_error_notice() : Detail::g_lastSearchError;
+			break;
+		}
+		return out;
+	}
+
+	bool TakeCompletedMatch(BrawlOnlineCore::MatchHandover& out)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (!Detail::g_initialized)
+			return false;
+		Detail::FlushAndPumpMmLocked();
+		if (!Detail::g_hasStoredAssignment || Detail::g_handoverConsumed)
+			return false;
+		out = Detail::BuildBrawlHandoverFromAssignmentLocked(Detail::g_storedAssignment);
+		// Release the IPv4 reservation socket immediately (keeping m_port recorded) so Windows Winsock
+		// never steals inbound IPv4 S4MS/S4SK/S4PG/S4SS/S4CP UDP datagrams from PeerUdpSocket's dual-stack bind.
+		(void)Detail::g_portRes.ReleaseForBind();
+		Detail::g_handoverConsumed = true;
+		return true;
+	}
+
+	std::optional<std::string> NormalizeRoomCode(const std::string& raw)
+	{
+		std::string norm;
+		if (smash4_online::normalize_room_code(raw, norm))
+			return norm;
+		return std::nullopt;
+	}
+
+	std::optional<std::string> NormalizeConnectCode(const std::string& raw)
+	{
+		std::string norm;
+		if (smash4_online::parse_connect_code(raw, norm))
+			return norm;
+		return std::nullopt;
+	}
+
+	bool RoomCreate(bool isPublic, bool teams)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (!Detail::g_initialized)
+			return false;
+		Detail::ParseUserJsonFileLocked(false);
+		(void)Detail::g_mmSock.EnsureOpen();
+		Detail::ConfigureMmClientLocked();
+		const std::string preferred = smash4_online::generate_room_code(Detail::MonotonicNowMs() ^ Detail::g_clientId);
+		std::string err;
+		if (!Detail::g_mmClient.create_room(preferred, 4u, !isPublic, &err))
+		{
+			Detail::g_room.error = true;
+			Detail::g_room.statusText = err.empty() ? Detail::g_mmClient.last_error_notice() : err;
+			return false;
+		}
+		Detail::g_room.isPublic = isPublic;
+		Detail::g_room.visibility = isPublic ? BrawlOnlineCore::RoomVisibility::Public : BrawlOnlineCore::RoomVisibility::Private;
+		Detail::g_room.teams = teams;
+		Detail::g_room.teamsMode = teams ? BrawlOnlineCore::RoomTeamsMode::Teams : BrawlOnlineCore::RoomTeamsMode::Ffa;
+		Detail::g_room.teamColors = teams;
+		Detail::g_ipcExpectedMinPlayers = teams ? 4u : 2u;
+		Detail::InitRoomSlotsLocked(4u, true, Detail::g_mmClient.room_code().empty() ? preferred : Detail::g_mmClient.room_code());
+		Detail::FlushAndPumpMmLocked();
+		Detail::WriteGameStatusLocked(true);
+		return true;
+	}
+
+	bool RoomCreateTwosParty()
+	{
+		return RoomCreate(false, true);
+	}
+
+	bool RoomJoin(const std::string& roomCode, std::string* errorOut)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (!Detail::g_initialized)
+		{
+			if (errorOut) *errorOut = "4Glory backend not initialized";
+			return false;
+		}
+		Detail::ParseUserJsonFileLocked(false);
+		std::string norm;
+		if (!smash4_online::normalize_room_code(roomCode, norm))
+		{
+			if (errorOut) *errorOut = "Invalid 4-letter room code";
+			return false;
+		}
+		(void)Detail::g_mmSock.EnsureOpen();
+		Detail::ConfigureMmClientLocked();
+		std::string err;
+		if (!Detail::g_mmClient.join_room(norm, &err))
+		{
+			if (errorOut) *errorOut = err.empty() ? Detail::g_mmClient.last_error_notice() : err;
+			return false;
+		}
+		Detail::InitRoomSlotsLocked(4u, false, norm);
+		Detail::FlushAndPumpMmLocked();
+		Detail::WriteGameStatusLocked(true);
+		return true;
+	}
+
+	bool RoomLeave()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (!Detail::g_initialized)
+			return false;
+		(void)Detail::g_mmClient.leave_room();
+		Detail::FlushAndPumpMmLocked();
+		Detail::g_roomMatchStartRequested = false;
+		Detail::g_ipcAutoStartRoomHost = false;
+		Detail::g_ipcExpectedMinPlayers = 2u;
+		Detail::g_directAutoCreatePending = false;
+		Detail::g_activeDirectCode.clear();
+		Detail::g_lastReportedSetGame = 0u;
+		const uint8_t sJoin = Detail::g_room.launcherJoinSeq;
+		const uint8_t sCreate = Detail::g_room.launcherCreateSeq;
+		const uint8_t sDirect = Detail::g_room.launcherDirectSeq;
+		Detail::g_room = BrawlOnlineCore::RoomSnapshot{};
+		Detail::g_room.slots.resize(4u);
+		Detail::g_room.launcherJoinSeq = sJoin;
+		Detail::g_room.launcherCreateSeq = sCreate;
+		Detail::g_room.launcherDirectSeq = sDirect;
+		Detail::WriteGameStatusLocked(true);
+		return true;
+	}
+
+	bool RoomSetSlot(int slot0to3, bool open)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (!Detail::g_room.inRoom || !Detail::g_room.isHost || slot0to3 < 0 || slot0to3 >= 4)
+			return false;
+		if (Detail::g_room.slots.size() < 4u)
+			Detail::g_room.slots.resize(4u);
+		Detail::g_room.slots[slot0to3].open = open;
+		if (!open && slot0to3 != Detail::g_room.localSlot)
+			Detail::g_room.slots[slot0to3].occupied = false;
+		return true;
+	}
+
+	bool RoomSetTeamsMode(BrawlOnlineCore::RoomTeamsMode mode)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (!Detail::g_room.inRoom || !Detail::g_room.isHost)
+			return false;
+		Detail::g_room.teamsMode = mode;
+		Detail::g_room.teams = (mode != BrawlOnlineCore::RoomTeamsMode::Ffa);
+		Detail::g_room.teamColors = (mode == BrawlOnlineCore::RoomTeamsMode::Teams || mode == BrawlOnlineCore::RoomTeamsMode::RandomTeams);
+		Detail::g_room.randomTeams = (mode == BrawlOnlineCore::RoomTeamsMode::RandomTeams || mode == BrawlOnlineCore::RoomTeamsMode::RainbowRandom);
+		Detail::BroadcastRoomRulesS4rrLocked();
+		return true;
+	}
+
+	bool RoomSetTeams(bool teams)
+	{
+		return ForGloryOnline::CoreBackend::RoomSetTeamsMode(
+			teams ? BrawlOnlineCore::RoomTeamsMode::Teams : BrawlOnlineCore::RoomTeamsMode::Ffa);
+	}
+
+	bool RoomSetVisibility(BrawlOnlineCore::RoomVisibility vis)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (!Detail::g_room.inRoom || !Detail::g_room.isHost)
+			return false;
+		Detail::g_room.visibility = vis;
+		Detail::g_room.isPublic = (vis == BrawlOnlineCore::RoomVisibility::Public);
+		Detail::g_room.friendsOnly = (vis == BrawlOnlineCore::RoomVisibility::Friends);
+		Detail::g_room.inviteOnly = (vis == BrawlOnlineCore::RoomVisibility::Invite);
+		return true;
+	}
+
+	bool RoomSetPublic(bool isPublic)
+	{
+		return ForGloryOnline::CoreBackend::RoomSetVisibility(
+			isPublic ? BrawlOnlineCore::RoomVisibility::Public : BrawlOnlineCore::RoomVisibility::Private);
+	}
+
+	bool RoomSetTeamColor(uint8_t team0to2)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (!Detail::g_room.inRoom || Detail::g_room.localSlot < 0 || Detail::g_room.localSlot >= 4)
+			return false;
+		if (Detail::g_room.slots.size() < 4u)
+			Detail::g_room.slots.resize(4u);
+		Detail::g_room.slots[Detail::g_room.localSlot].team = static_cast<uint8_t>(std::min<uint8_t>(team0to2, 2u));
+		return true;
+	}
+
+	bool RoomSetSitOut(int slot0to3, bool sitOut)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (!Detail::g_room.inRoom || slot0to3 < 0 || slot0to3 >= 4)
+			return false;
+		if (Detail::g_room.slots.size() < 4u)
+			Detail::g_room.slots.resize(4u);
+		Detail::g_room.slots[slot0to3].sittingOut = sitOut;
+		return true;
+	}
+
+	void RoomSetLocalLock(bool ready, uint32_t game, uint8_t fighterId, uint8_t costumeId, uint8_t /*stocks*/)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (!Detail::g_room.inRoom || Detail::g_room.localSlot < 0 || Detail::g_room.localSlot >= 4)
+			return;
+		if (Detail::g_room.slots.size() < 4u)
+			Detail::g_room.slots.resize(4u);
+		auto& sl = Detail::g_room.slots[Detail::g_room.localSlot];
+		sl.ready = ready;
+		sl.fighterId = fighterId;
+		sl.costumeId = costumeId;
+		Detail::g_room.gameNumber = std::max<uint32_t>(1u, game);
+		if (ready && Detail::g_room.isHost)
+			Detail::g_roomMatchStartRequested = true;
+		else if (!ready)
+			Detail::g_roomMatchStartRequested = false;
+	}
+
+	void RoomSetScreen(uint8_t screen)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (Detail::g_roomScreen != screen)
+		{
+			Detail::g_roomScreen = screen;
+			if (Detail::g_initialized)
+				Detail::WriteGameStatusLocked(true);
+		}
+	}
+
+	void RoomSetScene(const std::string& scene)
+	{
+		SetCurrentSceneName(scene);
+	}
+
+	bool RoomSetRules(const BrawlOnlineCore::RoomRulesSnapshot& rules)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_room.rules = rules;
+		Detail::g_room.rules.valid = true;
+		Detail::BroadcastRoomRulesS4rrLocked();
+		return true;
+	}
+
+	bool RoomSetBestOf(uint8_t bestOf)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_room.ruleset.bestOf = bestOf;
+		if (bestOf >= 3u)
+		{
+			Detail::g_room.set.bestOf = bestOf;
+		}
+		else
+		{
+			Detail::g_room.set = BrawlOnlineCore::RoomSetSnapshot{};
+			Detail::g_lastReportedSetGame = 0u;
+		}
+		Detail::BroadcastRoomRulesS4rrLocked();
+		return true;
+	}
+
+	bool RoomSetFormat(const std::string& stageChoice, const std::vector<uint8_t>& strikes,
+	                   uint8_t bans, bool dsr, bool alternateStages)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_room.ruleset.stageChoice = stageChoice;
+		Detail::g_room.ruleset.strikes = strikes;
+		Detail::g_room.ruleset.bans = bans;
+		Detail::g_room.ruleset.dsr = dsr;
+		Detail::g_room.ruleset.alternateStages = alternateStages;
+		Detail::BroadcastRoomRulesS4rrLocked();
+		return true;
+	}
+
+	bool RoomSetStages(const std::vector<uint16_t>& starters, const std::vector<uint16_t>& counterpicks,
+	                   const std::string& stageChoice)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_room.ruleset.starters = starters;
+		Detail::g_room.ruleset.counterpicks = counterpicks;
+		if (!stageChoice.empty())
+			Detail::g_room.ruleset.stageChoice = stageChoice;
+		return true;
+	}
+
+	bool RoomSetRuleset(const std::string& code)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (Detail::g_roomRulesetCatalog.empty())
+			Detail::RefreshRoomRulesetCatalogLocked();
+		const std::string norm = Detail::ToUpperAscii(code);
+		Detail::g_room.ruleset.code = norm.empty() ? code : norm;
+		for (const auto& def : Detail::g_roomRulesetCatalog)
+		{
+			if (Detail::ToUpperAscii(def.entry.code) == norm)
+			{
+				Detail::g_room.ruleset = def.ruleset;
+				Detail::g_room.rules = def.rules;
+				if (def.ruleset.bestOf >= 3u)
+					Detail::g_room.set.bestOf = def.ruleset.bestOf;
+				else
+					Detail::g_room.set = BrawlOnlineCore::RoomSetSnapshot{};
+				Detail::BroadcastRoomRulesS4rrLocked();
+				return true;
+			}
+		}
+		Detail::BroadcastRoomRulesS4rrLocked();
+		return true;
+	}
+
+	bool RoomSetAction(bool resume)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (!Detail::g_room.inRoom || !Detail::g_room.isHost || !Detail::g_room.set.active)
+			return false;
+
+		if (resume)
+		{
+			if (!Detail::g_room.set.paused || !Detail::g_room.set.canResume)
+				return false;
+			Detail::g_room.set.paused = false;
+			Detail::g_room.set.canResume = false;
+			Detail::g_room.set.waitingFor.clear();
+			Detail::g_room.statusText = "Set resumed (Game " + std::to_string(Detail::g_room.set.game) + ")";
+			const std::array<uint8_t, 4> payload{
+				1u, // resume
+				static_cast<uint8_t>(Detail::g_room.set.game & 0xFFu),
+				Detail::g_room.set.score[0],
+				Detail::g_room.set.score[1],
+			};
+			if (Detail::g_transport.IsConnected())
+			{
+				(void)Detail::g_transport.SendSetupAction(
+					static_cast<uint8_t>(smash4_online::GameSetupActionKind::kReadyUp),
+					0xFFu,
+					payload,
+					Detail::g_room.set.game);
+			}
+			Detail::FlushAndPumpMmLocked();
+			Detail::WriteGameStatusLocked(true);
+			return true;
+		}
+
+		// End / reset the active set cleanly and notify connected peer over SM4R/P2P.
+		const uint32_t endedGame = Detail::g_room.set.game;
+		Detail::g_room.set = BrawlOnlineCore::RoomSetSnapshot{};
+		Detail::g_room.gameNumber = 1u;
+		Detail::g_lastReportedSetGame = 0u;
+		Detail::g_stage = {};
+		Detail::g_roomMatchStartRequested = false;
+		Detail::g_room.statusText = "Room " + Detail::g_room.code + " (set ended)";
+		if (Detail::g_transport.IsConnected())
+		{
+			const std::array<uint8_t, 2> payload{ 0u, static_cast<uint8_t>(endedGame & 0xFFu) };
+			(void)Detail::g_transport.SendSetupAction(
+				static_cast<uint8_t>(smash4_online::GameSetupActionKind::kCancel),
+				0xFFu,
+				payload,
+				endedGame);
+		}
+		Detail::FlushAndPumpMmLocked();
+		Detail::WriteGameStatusLocked(true);
+		return true;
+	}
+
+	void RoomRequestRulesetList()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::RefreshRoomRulesetCatalogLocked();
+	}
+
+	std::vector<BrawlOnlineCore::RoomRulesetEntry> RoomGetRulesetList()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (Detail::g_roomRulesetCatalog.empty())
+			Detail::RefreshRoomRulesetCatalogLocked();
+		std::vector<BrawlOnlineCore::RoomRulesetEntry> out;
+		out.reserve(Detail::g_roomRulesetCatalog.size());
+		for (const auto& def : Detail::g_roomRulesetCatalog)
+			out.push_back(def.entry);
+		return out;
+	}
+
+	void RoomReportSetGame(uint32_t setGame, uint8_t winnerSide, uint16_t stageId)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (!Detail::g_room.inRoom || winnerSide > 1u)
+			return;
+		const uint32_t effectiveGame = (setGame > 0u) ? setGame : std::max<uint32_t>(1u, Detail::g_room.set.game);
+		if (Detail::g_room.set.finished || (Detail::g_lastReportedSetGame != 0u && effectiveGame <= Detail::g_lastReportedSetGame))
+			return;
+
+		Detail::EnsureRoomSetInitializedLocked();
+		Detail::g_lastReportedSetGame = effectiveGame;
+		Detail::g_room.set.paused = false;
+		Detail::g_room.set.canResume = false;
+		Detail::g_room.set.waitingFor.clear();
+		++Detail::g_room.set.score[winnerSide];
+
+		if (Detail::g_room.teamsMode != BrawlOnlineCore::RoomTeamsMode::Ffa)
+		{
+			bool anyTeamMatch = false;
+			for (auto& sl : Detail::g_room.slots)
+			{
+				if (sl.occupied && sl.team == winnerSide)
+				{
+					++sl.wins;
+					anyTeamMatch = true;
+				}
+			}
+			if (!anyTeamMatch)
+			{
+				const size_t winSlot = Detail::g_room.set.sideSlots[winnerSide];
+				if (winSlot < Detail::g_room.slots.size())
+					++Detail::g_room.slots[winSlot].wins;
+			}
+		}
+		else
+		{
+			const size_t winSlot = Detail::g_room.set.sideSlots[winnerSide];
+			if (winSlot < Detail::g_room.slots.size())
+				++Detail::g_room.slots[winSlot].wins;
+		}
+
+		const uint8_t bestOf = (Detail::g_room.set.bestOf >= 3u)
+			? Detail::g_room.set.bestOf
+			: Detail::g_room.ruleset.bestOf;
+		Detail::g_room.set.bestOf = bestOf;
+		const uint8_t winsNeeded = (bestOf >= 3u) ? static_cast<uint8_t>(bestOf / 2u + 1u) : 0u;
+		if (winsNeeded > 0u && Detail::g_room.set.score[winnerSide] >= winsNeeded)
+		{
+			Detail::g_room.set.finished = true;
+			Detail::g_room.set.winner = winnerSide;
+			Detail::g_room.statusText = "Set complete (" +
+				std::to_string(Detail::g_room.set.score[0]) + "-" +
+				std::to_string(Detail::g_room.set.score[1]) + ")";
+		}
+		else
+		{
+			Detail::g_room.set.game = effectiveGame + 1u;
+			Detail::g_room.gameNumber = Detail::g_room.set.game;
+			Detail::g_room.statusText = "Set Game " + std::to_string(Detail::g_room.set.game) +
+				" (" + std::to_string(Detail::g_room.set.score[0]) + "-" +
+				std::to_string(Detail::g_room.set.score[1]) + ")";
+		}
+
+		Detail::StageSetupOnGameResultLocked(winnerSide, stageId);
+
+		if (Detail::g_transport.IsConnected())
+		{
+			const std::array<uint8_t, 8> payload{
+				1u,
+				winnerSide,
+				static_cast<uint8_t>(effectiveGame & 0xFFu),
+				static_cast<uint8_t>((effectiveGame >> 8) & 0xFFu),
+				static_cast<uint8_t>(stageId & 0xFFu),
+				static_cast<uint8_t>((stageId >> 8) & 0xFFu),
+				Detail::g_room.set.score[0],
+				Detail::g_room.set.score[1],
+			};
+			(void)Detail::g_transport.SendSetupAction(
+				static_cast<uint8_t>(smash4_online::GameSetupActionKind::kMatchResult),
+				0xFFu,
+				payload,
+				effectiveGame);
+		}
+		Detail::WriteGameStatusLocked(true);
+	}
+
+	void RoomSetPausedStateForTest(bool active, bool paused, bool canResume, uint8_t bestOf, uint32_t game)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_room.set.active = active;
+		Detail::g_room.set.paused = paused;
+		Detail::g_room.set.canResume = canResume;
+		Detail::g_room.set.bestOf = bestOf;
+		Detail::g_room.set.game = std::max<uint32_t>(1u, game);
+		Detail::g_room.set.finished = false;
+		Detail::g_room.set.winner = 0xFFu;
+		Detail::g_lastReportedSetGame = 0u;
+	}
+
+	void GameAliveBeat()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (!Detail::g_initialized)
+			return;
+		Detail::FlushAndPumpMmLocked();
+		Detail::PollJoinRoomIpcLocked(false);
+		Detail::WriteGameStatusLocked(false);
+	}
+
+	void NotifyMatchSessionEnded()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_netHost.disconnect_handover();
+		Detail::g_mmClient.reset();
+		Detail::g_hasStoredAssignment = false;
+		Detail::g_hasStoredHandoverPlan = false;
+		Detail::g_handoverConsumed = false;
+		Detail::g_roomMatchStartRequested = false;
+		Detail::g_ipcAutoStartRoomHost = false;
+		Detail::g_ipcExpectedMinPlayers = 2u;
+		Detail::g_directAutoCreatePending = false;
+		Detail::g_activeDirectCode.clear();
+		Detail::g_room.inRoom = false;
+		Detail::g_room.joining = false;
+		Detail::g_room.code.clear();
+		Detail::g_room.statusText.clear();
+		if (Detail::g_initialized)
+		{
+			Detail::ConfigureMmClientLocked();
+			Detail::WriteGameStatusLocked(true);
+		}
+	}
+
+	BrawlOnlineCore::RoomSnapshot GetRoomSnapshot()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (Detail::g_initialized)
+		{
+			Detail::PollJoinRoomIpcLocked(false);
+			Detail::FlushAndPumpMmLocked();
+			Detail::WriteGameStatusLocked(false);
+		}
+		return Detail::g_room;
+	}
+} // namespace ForGloryOnline::CoreBackend

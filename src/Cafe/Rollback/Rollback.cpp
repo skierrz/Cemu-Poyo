@@ -1233,30 +1233,6 @@ namespace Rollback
 		return g_baseRam.IsValid();
 	}
 
-	void ClearBaseSnapshot()
-	{
-		g_baseRam.Clear();
-	}
-
-	void RebaseDeterministicTimebase(uint64_t canonicalTicks) noexcept
-	{
-		if (canonicalTicks == 0)
-			return;
-		g_virtualCycles.store(canonicalTicks, std::memory_order_relaxed);
-		g_nextVsyncCycle = canonicalTicks + kVsyncPeriodCycles;
-		g_nextAxCycle = canonicalTicks + kAxPeriodCycles;
-	}
-
-	int32_t GetCurrentNetFrame()
-	{
-		return g_net.CurrentGekkoFrame();
-	}
-
-	int32_t GetConfirmedNetFrame()
-	{
-		return g_net.ConfirmedGekkoFrame();
-	}
-
 	bool RestoreBaseSnapshot(int32_t& coreIndex)
 	{
 		if (!g_baseRam.IsValid())

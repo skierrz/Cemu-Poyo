@@ -1,8 +1,8 @@
 #pragma once
 
 // Clean, modular 4Glory backend bridge behind BrawlOnlineCoreAdapter.
-// When --4glory is active (and --forglory-legacy is NOT set), BrawlOnlineCoreAdapter
-// delegates to ForGloryOnline::CoreBackend instead of brawl_online_core_standalone:
+// When --4glory is active, BrawlOnlineCoreAdapter delegates to
+// ForGloryOnline::CoreBackend instead of brawl_online_core_standalone:
 //   - user.json identity & endpoint loading (default mm.4glory.gg:43113, https://4glory.gg)
 //   - libs/smash4_online::MatchmakingClient over non-blocking UDP SM4M
 //   - Rollback::WiiuNetAdapter (SM4R stateless-HMAC relay + NAT punch + auto/fixed ping delay + 8B crossplay wire)
@@ -47,6 +47,9 @@ namespace ForGloryOnline::CoreBackend
 	bool ConfigureWiiuNetHandover(const BrawlOnlineCore::MatchHandover& handover,
 	                              uint8_t gcSlotMask,
 	                              std::string* errOut = nullptr);
+	bool ConnectHandoverPreMatch(uint64_t timeoutMs);
+	bool SendSetupAction(uint8_t actionKind, uint8_t targetSlot,
+	                     const uint8_t* payload, size_t payloadLen, uint32_t matchIndex);
 	void DisconnectWiiuNetHandover() noexcept;
 
 	// Diagnostics & explicit IPC helpers (also driven automatically by GetRoomSnapshot/GetSearchStatus).
@@ -98,6 +101,7 @@ namespace ForGloryOnline::CoreBackend
 	void RoomRequestRulesetList();
 	std::vector<BrawlOnlineCore::RoomRulesetEntry> RoomGetRulesetList();
 	void RoomReportSetGame(uint32_t setGame, uint8_t winnerSide, uint16_t stageId);
+	void RoomSetPausedStateForTest(bool active, bool paused, bool canResume, uint8_t bestOf, uint32_t game);
 	void GameAliveBeat();
 	void NotifyMatchSessionEnded();
 	BrawlOnlineCore::RoomSnapshot GetRoomSnapshot();

@@ -31,7 +31,7 @@ GameCubeControllerProvider::GameCubeControllerProvider()
 	for (auto& adapter : m_adapters)
 	{
 		for (auto& en : adapter.m_rumble_enabled)
-			en.store(false, std::memory_order_relaxed);
+			en.store(true, std::memory_order_relaxed);
 	}
 
 	const int rc = libusb_init(&m_context);

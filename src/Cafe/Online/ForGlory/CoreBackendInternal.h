@@ -1,0 +1,348 @@
+#pragma once
+
+// Internal shared state, lock discipline, and cross-TU declarations for
+// ForGloryOnline::CoreBackend (split across CoreBackend{MmSocket,Transport,Matchmaking,Ipc,Features}.cpp).
+//
+// Lock ordering discipline (NEVER invert):
+//   1. g_cbMtx (callbacks snapshot only; NEVER acquire g_mtx while holding g_cbMtx)
+//   2. g_mtx   (backend state, MM client, room/stage/chat/replay/IPC state)
+//   3. WiiuNetCoreTransport::m_mtx (transport config/adapter state; leaf lock)
+//
+// Standalone-safe: zero CemuCafe / wxWidgets / renderer headers so both CemuBrawlOnlineCore
+// and CemuBellaForGloryIntegrationTest compile these TUs identically.
+
+#include <filesystem>
+namespace fs = std::filesystem;
+
+#include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
+#include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
+#include "Cafe/Rollback/RollbackNet.h"
+
+#include "smash4_online/game_setup_session.h"
+#include "smash4_online/host.h"
+#include "smash4_online/matchmaking_client.h"
+#include "smash4_online/persistence.h"
+#include "smash4_online/replay_format.h"
+#include "smash4_online/wave1_policy.h"
+#include "wiiunet/udp_socket.h"
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ForGloryOnline::CoreBackend::Detail
+{
+	inline constexpr const char* kDefaultMmHost = "mm.4glory.gg";
+	inline constexpr uint16_t kDefaultMmPort = 43113u;
+	inline constexpr const char* kDefaultAccountsUrl = "https://4glory.gg";
+	inline constexpr const char* kDefaultRegion = "us-east";
+
+	// ---- Pure helpers (CoreBackendMmSocket.cpp) ----
+	const char* LookupEnv4Glory(const char* suffix) noexcept;
+	bool ParseEnvBool4Glory(const char* suffix, bool defVal) noexcept;
+	std::string TrimAscii(std::string_view raw);
+	std::string ToLowerAscii(std::string_view raw);
+	bool ParseHostPort(std::string_view raw, std::string& outHost, uint16_t& outPort, uint16_t defaultPort);
+	bool ParseHexSha256(std::string_view hex, std::array<uint8_t, 32>& out) noexcept;
+	uint64_t MonotonicNowMs() noexcept;
+	uint64_t UnixNowMs() noexcept;
+	std::string FormatUtcIso8601Now();
+	uint16_t MapVpadButtonsToSmash4Hpad(uint32_t vpadBits) noexcept;
+	std::string BytesToHexLower(const uint8_t* data, size_t n);
+	void HexToBytesLoose(const std::string& hex, uint8_t* out, size_t maxBytes) noexcept;
+	uint64_t GenerateClientId(std::string_view uid, std::string_view tag) noexcept;
+	void EmitLog(const std::string& msg);
+	bool ParseQueueModeFromName(std::string_view raw, smash4_online::MatchQueueMode& outMode, uint8_t& outMaxPlayers) noexcept;
+	smash4_online::MatchQueueMode SearchModeToQueueMode(BrawlOnlineCore::SearchMode mode, uint8_t& outMaxPlayers) noexcept;
+	BrawlOnlineCore::SearchMode QueueModeToSearchMode(smash4_online::MatchQueueMode mode) noexcept;
+
+	// ---- Non-blocking UDP socket for SM4M matchmaking (CoreBackendMmSocket.cpp) ----
+	class MmUdpSocket
+	{
+	public:
+		MmUdpSocket() = default;
+		~MmUdpSocket();
+
+		bool ConfigureEndpoint(const std::string& host, uint16_t port);
+		bool EnsureOpen();
+		void Close() noexcept;
+		bool SendDatagram(const uint8_t* data, size_t len) noexcept;
+		bool RecvDatagram(uint8_t* buf, size_t cap, size_t& outLen) noexcept;
+
+		uint32_t LocalIpv4Be() const noexcept { return m_localIpv4Be; }
+		uint64_t TxCount() const noexcept { return m_txCount.load(std::memory_order_relaxed); }
+		uint64_t RxCount() const noexcept { return m_rxCount.load(std::memory_order_relaxed); }
+		bool IsOpen() const noexcept { return m_sock != wiiunet::udp::kBadSock && m_peerResolved; }
+
+	private:
+		uint32_t DetectLocalIpv4ForTarget() const noexcept;
+
+		wiiunet::udp::UdpSock m_sock = wiiunet::udp::kBadSock;
+		int m_family = AF_INET;
+		sockaddr_storage m_peerAddr{};
+		wiiunet::udp::SockLen m_peerAddrLen = 0;
+		bool m_peerResolved = false;
+		std::string m_host;
+		uint16_t m_port = 0u;
+		uint32_t m_localIpv4Be = 0u;
+		std::atomic<uint64_t> m_txCount{ 0u };
+		std::atomic<uint64_t> m_rxCount{ 0u };
+	};
+
+	class GameplayPortReservation
+	{
+	public:
+		GameplayPortReservation() = default;
+		~GameplayPortReservation();
+
+		uint16_t EnsureReserved() noexcept;
+		uint16_t ReleaseForBind() noexcept;
+		void Release() noexcept;
+		uint16_t Port() const noexcept { return m_port; }
+
+	private:
+		wiiunet::udp::UdpSock m_sock = wiiunet::udp::kBadSock;
+		uint16_t m_port = 0u;
+	};
+
+	// ---- Thin Rollback::ITransportAdapter backed by libwiiunet (CoreBackendTransport.cpp) ----
+	class WiiuNetCoreTransport final : public Rollback::ITransportAdapter
+	{
+	public:
+		void ConfigureDelayPolicy(const DelayPolicyConfig& pol) noexcept;
+		DelayPolicyConfig ActiveDelayPolicy() const noexcept;
+
+		bool ConfigureFromPlan(const smash4_online::MatchHandoverPlan& plan,
+		                       uint32_t relayExpiryS,
+		                       uint64_t connectToken,
+		                       uint8_t gcSlotMask,
+		                       GameplayPortReservation* portRes,
+		                       std::string* errOut);
+
+		bool ConfigureFromHandover(const BrawlOnlineCore::MatchHandover& ho,
+		                           const std::array<uint8_t, 32>& manifestSha256,
+		                           uint8_t gcSlotMask,
+		                           GameplayPortReservation* portRes,
+		                           std::string* errOut);
+
+		bool ConnectPreMatch(uint64_t timeoutMs);
+		void DisconnectHandover() noexcept;
+		bool ResetForNextMatch(uint32_t nextMatchIndex, uint64_t nextMatchSeed, bool isSaltyRunback);
+		bool SendSetupAction(uint8_t actionKind, uint8_t targetSlot, std::span<const uint8_t> payload, uint32_t matchIndex);
+		size_t DrainSetupActions(std::vector<smash4_online::ReceivedSetupAction>& out);
+		uint16_t BoundPort() const noexcept;
+
+		// Rollback::ITransportAdapter
+		bool IsConfigured() const override;
+		bool IsConnected() const override;
+		bool HasPeerDisconnected() const override;
+		int LocalPlayer() const override;
+		int NumPlayers() const override;
+		uint8_t ActiveSlotMask() const override;
+		bool IsGCMode() const override;
+		uint8_t GcSlotMask() const override;
+		uint32_t GcLocalPort() const override;
+		int InputDelay() const override;
+		void SetInputDelay(int delay) override;
+		int32_t CurrentFrame() const override;
+		int32_t ConfirmedFrame() const override;
+		uint64_t SessionRtc() const override;
+		bool StartSession(uint64_t localRamHash, uint64_t localThrHash, uint64_t timeoutMs) override;
+		void StopSession(bool preserveTransport) override;
+		void PollNetwork() override;
+		bool StepSession(
+			const Rollback::PadInput& localInput,
+			const std::function<void(int32_t frame, uint32_t* checksumOut)>& onSave,
+			const std::function<bool(int32_t frame)>& onLoad,
+			std::vector<Rollback::GekkoAdvanceOp>& outOps) override;
+		void PaceAndSampleSubframe(uint64_t nextInputFrame,
+		                           const std::function<Rollback::PadInput(double phase)>& sampleLocal) override;
+		void OnFrameChecksum(int32_t frame, uint64_t ramHash, uint32_t gameplayCrc) override;
+		Rollback::NetHudMetrics BuildNetHudMetrics() const override;
+		Rollback::NetStats Stats() const override;
+		void Shutdown() override;
+
+	private:
+		float PeerRttMsLocked() const noexcept;
+		float PeerRttMs() const noexcept;
+		float SampleLivePeerRttMsLocked() const noexcept;
+
+		mutable std::mutex m_mtx;
+		std::atomic<bool> m_configured{ false };
+		Rollback::WiiuNetConfig m_cfg{};
+		DelayPolicyConfig m_delayPolicy{};
+		int m_lastMmDefaultDelay = 1;
+		float m_lastMeasuredPeerRttMs = 0.0f;
+		bool m_autoDelayAppliedForMatch = false;
+		bool m_userDelayOverridden = false;
+		int m_userOverrideDelayFrames = 2;
+		Rollback::WiiuNetAdapter m_adapter;
+		std::vector<Rollback::WiiuNetAdvanceOp> m_scratchOps;
+		GameplayPortReservation* m_portReservation = nullptr;
+		uint8_t m_activeSlotMask = 0x03u;
+		uint8_t m_gcSlotMask = 0x03u;
+		uint32_t m_gcLocalPort = 0u;
+		std::string m_remoteName;
+		std::string m_remoteCode;
+		bool m_savedFrame0 = false;
+	};
+
+	// ---- Full INetHost adapter for smash4_online::MatchmakingClient (CoreBackendMatchmaking.cpp) ----
+	class CoreNetHost final : public smash4_online::INetHost
+	{
+	public:
+		uint64_t monotonic_now_ms() const noexcept override;
+		std::array<uint8_t, 32> active_manifest_sha256() const noexcept override;
+		bool is_non_vanilla_mod_active() const noexcept override;
+		bool configure_handover(const smash4_online::MatchHandoverPlan& plan, std::string* err_out) override;
+		bool connect_handover_pre_match(uint64_t timeout_ms) override;
+		void disconnect_handover() override;
+		bool has_active_handover() const noexcept override;
+		bool is_transport_connected() const noexcept override;
+		bool is_peer_disconnected() const noexcept override;
+		void poll_transport_only() override;
+		bool send_setup_action(uint8_t action_kind, uint8_t target_slot,
+		                       std::span<const uint8_t> payload, uint32_t match_index) override;
+		size_t drain_setup_actions(std::vector<smash4_online::ReceivedSetupAction>& out) override;
+		void post_json_https_async(smash4_online::HttpPostRequest req,
+		                           std::function<void(smash4_online::HttpPostResponse)> cb) override;
+
+		bool m_hasLastPlan = false;
+		smash4_online::MatchHandoverPlan m_lastPlan{};
+	};
+
+	// ---- Ruleset catalog entry (with full apply metadata) ----
+	struct RoomRulesetDefinition
+	{
+		BrawlOnlineCore::RoomRulesetEntry entry{};
+		BrawlOnlineCore::RoomRulesSnapshot rules{};
+		BrawlOnlineCore::RoomRulesetSnapshot ruleset{};
+	};
+
+	// ---- Stage setup state ----
+	struct LocalStageSetupState
+	{
+		bool active = false;
+		bool setDone = false;
+		int localPort = 0;
+		uint8_t bestOf = 3u;
+		uint32_t game = 1u;
+		uint8_t winnerPrev = 0xFFu;
+		uint8_t bans = 2u;
+		bool dsr = true;
+		bool anyonePicks = false;
+		bool alternateStages = false;
+		std::vector<uint8_t> starters{ 1u, 2u, 20u, 29u, 30u };
+		std::vector<uint8_t> counterpicks{ 1u, 2u, 20u, 29u, 30u, 39u, 48u };
+		std::vector<uint8_t> strikePattern{ 1u, 2u, 1u };
+		size_t stepIdx = 0u;
+		uint8_t stepRemaining = 0u;
+		int currentActor = 0;
+		std::vector<uint8_t> struck;
+		std::array<std::vector<uint8_t>, 2> wonStages{};
+		std::vector<BrawlOnlineCore::StageSetupAction> actions;
+		uint16_t decidedStage = 0xFFFFu;
+	};
+
+	// ---- Shared global state (defined in CoreBackendMatchmaking.cpp / MmSocket / Transport / Features) ----
+	extern std::atomic<bool> g_active;
+	extern std::mutex g_mtx;
+	extern std::mutex g_cbMtx;
+	extern bool g_initialized;
+	extern BrawlOnlineCore::HostCallbacks g_callbacks;
+
+	extern std::filesystem::path g_onlineDir;
+	extern std::string g_mmHost;
+	extern uint16_t g_mmPort;
+	extern bool g_mmHostExplicit;
+	extern bool g_mmPortExplicit;
+	extern std::string g_accountsUrl;
+	extern std::string g_region;
+	extern std::string g_relayHostOverride;
+	extern uint16_t g_relayPortOverride;
+	extern uint16_t g_maxPingMs;
+	extern bool g_relayOnly;
+	extern std::array<uint8_t, 32> g_activeManifestSha256;
+	extern std::string g_currentScene;
+	extern uint8_t g_roomScreen;
+
+	extern CoreNetHost g_netHost;
+	extern smash4_online::MatchmakingClient g_mmClient;
+	extern MmUdpSocket g_mmSock;
+	extern GameplayPortReservation g_portRes;
+	extern WiiuNetCoreTransport g_transport;
+
+	extern smash4_online::UserIdentity g_userIdentity;
+	extern std::filesystem::file_time_type g_userJsonMtime;
+	extern bool g_userJsonLoaded;
+	extern uint64_t g_lastUserCheckMs;
+	extern uint64_t g_clientId;
+
+	extern BrawlOnlineCore::SearchMode g_searchMode;
+	extern std::string g_searchConnectCode;
+	extern std::string g_lastSearchError;
+	extern bool g_directAutoCreatePending;
+	extern std::string g_activeDirectCode;
+	extern bool g_handoverConsumed;
+	extern bool g_hasStoredAssignment;
+	extern smash4_online::MatchAssignment g_storedAssignment;
+	extern smash4_online::MatchHandoverPlan g_storedHandoverPlan;
+	extern bool g_hasStoredHandoverPlan;
+
+	extern BrawlOnlineCore::RoomSnapshot g_room;
+	extern std::vector<RoomRulesetDefinition> g_roomRulesetCatalog;
+	extern uint32_t g_lastReportedSetGame;
+	extern bool g_roomMatchStartRequested;
+	extern bool g_ipcAutoStartRoomHost;
+	extern uint8_t g_ipcExpectedMinPlayers;
+	extern uint64_t g_roomCreatedAtMs;
+	extern uint64_t g_lastRoomStartTryMs;
+	extern uint64_t g_ipcPollCounter;
+	extern uint64_t g_lastIpcPollMs;
+	extern uint64_t g_lastStatusWriteMs;
+	extern std::string g_lastIpcReqId;
+	extern std::string g_lastIpcStatus;
+	extern std::string g_lastIpcMsg;
+
+	extern LocalStageSetupState g_stage;
+	extern uint64_t g_chatSerial;
+	extern uint64_t g_nextChatMsgId;
+	extern std::vector<BrawlOnlineCore::ChatMessageView> g_chatLines;
+	extern bool g_qcOnCss;
+	extern std::vector<std::string> g_qcPhrases;
+	extern bool g_rankedSetOver;
+	extern std::string g_rankedEndNotice;
+
+	extern smash4_online::ReplayRecorder g_replayRecorder;
+	extern bool g_replayRecording;
+	extern std::string g_lastReplayPath;
+	extern uint32_t g_replayFramesRecorded;
+	extern std::string g_replayMatchId;
+	extern uint32_t g_replayGameNum;
+
+	// ---- Cross-TU internal helpers (all require g_mtx held) ----
+	void ParseUserJsonFileLocked(bool force);
+	void ConfigureMmClientLocked();
+	void FlushAndPumpMmLocked();
+	BrawlOnlineCore::MatchHandover BuildBrawlHandoverFromAssignmentLocked(const smash4_online::MatchAssignment& ma);
+	void InitRoomSlotsLocked(uint8_t maxPlayers, bool isHost, const std::string& code);
+	void RefreshRoomRulesetCatalogLocked();
+	void BroadcastRoomRulesS4rrLocked();
+
+	void WriteGameStatusLocked(bool force);
+	void PollJoinRoomIpcLocked(bool force);
+
+	void RebuildStageStepLocked();
+	BrawlOnlineCore::StageSetupView BuildStageViewLocked();
+	void StageSetupOnGameResultLocked(uint8_t winnerPort, uint16_t stageId);
+	void ResetFeatureStateLocked();
+} // namespace ForGloryOnline::CoreBackend::Detail

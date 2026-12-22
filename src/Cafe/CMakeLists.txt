@@ -155,7 +155,6 @@ add_library(CemuCafe
   Online/Smash4/Smash4Theme.cpp
   Online/Smash4/Smash4Theme.h
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryOnline.h>
-  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryOnlinePlugin.cpp>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGlorySmash4Extensions.h>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGlorySmash4Extensions.cpp>
   HW/Latte/Core/LattePerformanceMonitor.cpp
@@ -698,7 +697,12 @@ add_library(CemuBrawlOnlineCore STATIC
   Online/BrawlOnlineCoreAdapter.cpp
   Online/BrawlOnlineCoreAdapter.h
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryCoreBackend.h>
-  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryCoreBackend.cpp>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CoreBackendInternal.h>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CoreBackendMmSocket.cpp>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CoreBackendTransport.cpp>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CoreBackendMatchmaking.cpp>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CoreBackendIpc.cpp>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CoreBackendFeatures.cpp>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/WiiuNetAdapter.h>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/WiiuNetAdapter.cpp>
 )

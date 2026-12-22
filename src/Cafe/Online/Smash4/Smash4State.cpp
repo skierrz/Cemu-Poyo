@@ -51,6 +51,8 @@ namespace Smash4Online::Detail
 	std::mutex g_mtx;
 	std::atomic<bool> g_enabled{ false };
 	std::atomic<bool> g_eligible{ false };
+	std::atomic<bool> g_activeMatchPauseEnabled{ false };
+	std::atomic<bool> g_inMeleeScene{ false };
 	std::atomic<bool> g_coreInited{ false };
 	std::atomic<State> g_state{ State::Disabled };
 	std::string g_currentScene;
@@ -550,6 +552,21 @@ namespace Smash4Online::Detail
 namespace Smash4Online
 {
 	using namespace Detail;
+
+	bool IsActiveMatchPauseEnabled() noexcept
+	{
+		return g_activeMatchPauseEnabled.load(std::memory_order_acquire);
+	}
+
+	bool ShouldForceSyncPipelineCompile() noexcept
+	{
+		const State st = g_state.load(std::memory_order_acquire);
+		if (st == State::Disabled || st == State::InMatchRollback)
+			return false;
+		if (g_inPracticeQueue.load(std::memory_order_acquire) || g_inMeleeScene.load(std::memory_order_acquire))
+			return false;
+		return true;
+	}
 
 	const std::vector<StageCatalogEntry>& GetStageCatalog()
 	{

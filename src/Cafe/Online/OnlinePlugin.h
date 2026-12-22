@@ -103,6 +103,7 @@ namespace OnlinePlugin
 		virtual bool SuppressVpadInGcMode() const { return false; }
 		virtual bool IsRumbleDisabled() const { return false; }
 		virtual bool ShouldSuppressEmptySdDuringBoot() const { return false; }
+		virtual bool ShouldForceSyncPipelineCompile() const { return false; }
 
 		// Harness IPC dispatch
 		virtual HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,
@@ -164,6 +165,7 @@ namespace OnlinePlugin
 	bool SuppressVpadInGcMode();
 	bool IsRumbleDisabled();
 	bool ShouldSuppressEmptySdDuringBoot();
+	bool ShouldForceSyncPipelineCompile();
 
 	HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,
 	                                   picojson::object& res, std::string& errOut);

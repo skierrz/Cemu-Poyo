@@ -12,6 +12,7 @@
 #include "Cafe/HW/Latte/Core/LatteIndices.h"
 #include "Cafe/HW/Latte/Core/LatteSoftware.h"
 #include "Cafe/HW/MMU/MMU.h"
+#include "Cafe/Online/OnlinePlugin.h"
 #include "imgui/imgui_impl_vulkan.h"
 #include "Cafe/GameProfile/GameProfile.h"
 #include "util/helpers/helpers.h"
@@ -201,6 +202,10 @@ bool VulkanRenderer::IsAsyncPipelineAllowed(uint32 numIndices)
 	// frame debuggers dont handle async well (as of 2020)
 	if (IsTracingToolEnabled())
 		return false;
+	// Active online plugin scenes performing one-shot persistent UI/atlas bakes (e.g. Smash 4 CSS)
+	// force synchronous compilation so cold caches never drop fighter portrait tiles.
+	if (OnlinePlugin::ShouldForceSyncPipelineCompile())
+		return false;
 	CachedFBOVk* currentFBO = m_state.activeFBO;
 
 	if (CafeSystem::GetForegroundTitleCompatibility() == CafeSystem::TitleCompatibility::TekkenTagTournament2)
@@ -218,16 +223,19 @@ bool VulkanRenderer::IsAsyncPipelineAllowed(uint32 numIndices)
 		return false; // Splatoon ink mechanics use 1600x1600 R8 and R8G8 framebuffers, this resolution is rare enough that we can just blacklist it globally
 
 	if (currentFBO->hasDepthBuffer())
-		return true; // aggressive filter but seems to work well so far
-
-	// small index count (3,4,5,6) is often associated with full-viewport quads (which are considered essential due to often being used to generate persistent textures)
-	if (numIndices <= 6)
 	{
-
-		return false;
+		// Single-quad passes with depth testing disabled (Z_ENABLE=0) are commonly used to bake
+		// persistent offscreen textures even when a depth attachment remains bound.
+		if (numIndices <= 6 && !LatteGPUState.contextNew.DB_DEPTH_CONTROL.get_Z_ENABLE())
+			return false;
+		return true; // aggressive filter but seems to work well so far
 	}
 
-	return true;
+	// Color-only FBOs without a depth attachment are used for persistent 2D/atlas RTT bakes
+	// (including batched multi-quad UI tile bakes such as Smash 4's CSS fighter portrait atlas)
+	// and lightweight post-process passes; compile synchronously so cold caches never leave
+	// permanently blank or corrupted tiles.
+	return false;
 }
 
 // create graphics pipeline for current state

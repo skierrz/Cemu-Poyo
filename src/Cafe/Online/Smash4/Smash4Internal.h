@@ -74,7 +74,7 @@ namespace Smash4Online::Detail
 	inline bool IsForGloryMode() noexcept
 	{
 #if defined(ENABLE_4GLORY_PLUGIN)
-		return LaunchSettings::IsForGloryEnabled() && !LaunchSettings::IsForGloryLegacyEnabled();
+		return LaunchSettings::IsForGloryEnabled();
 #else
 		return false;
 #endif
@@ -277,6 +277,8 @@ namespace Smash4Online::Detail
 	extern std::mutex g_mtx;
 	extern std::atomic<bool> g_enabled;
 	extern std::atomic<bool> g_eligible;
+	extern std::atomic<bool> g_activeMatchPauseEnabled;
+	extern std::atomic<bool> g_inMeleeScene;
 	extern std::atomic<bool> g_coreInited;
 	extern std::atomic<State> g_state;
 	extern std::string g_currentScene;

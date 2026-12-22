@@ -60,7 +60,6 @@ public:
 	static std::optional<fs::path> GetLogFile() { return s_log_file; }
 	static bool HasBrawlOnlineRollbackMode();
 	static bool IsForGloryEnabled();
-	static bool IsForGloryLegacyEnabled();
 	static std::optional<fs::path> GetForGloryConfigPath() { return s_forglory_config; }
 
 private:
@@ -84,7 +83,6 @@ private:
 	inline static bool s_mute_audio = false;
 	inline static std::optional<fs::path> s_log_file{};
 	inline static bool s_forglory_mode = false;
-	inline static bool s_forglory_legacy = false;
 	inline static std::optional<fs::path> s_forglory_config{};
 
 	inline static std::optional<bool> s_render_upside_down{};

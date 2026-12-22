@@ -2060,12 +2060,22 @@ namespace Smash4Online
 				g_matchCtrlThis.store(0u, std::memory_order_release);
 
 				MatchSetup setup = BuildSetupFromHandover(ho);
-				bool enforceTeamColors = false;
+				bool enforceTeamColors = setup.teamBattle;
+				if (!enforceTeamColors)
 				{
-					std::lock_guard lk(g_mtx);
-					if (g_inRoomSessionMode)
+					bool isRoomModeNow = false;
+					bool mockActiveNow = false;
+					BrawlOnlineCore::RoomSnapshot mockSnap{};
 					{
-						const auto rmNow = g_mockRoomActive ? g_mockRoomSnapshot
+						std::lock_guard lk(g_mtx);
+						isRoomModeNow = g_inRoomSessionMode;
+						mockActiveNow = g_mockRoomActive;
+						if (mockActiveNow)
+							mockSnap = g_mockRoomSnapshot;
+					}
+					if (isRoomModeNow)
+					{
+						const auto rmNow = mockActiveNow ? mockSnap
 							: ((BrawlOnlineCore::IsAvailable() && g_coreInited) ? BrawlOnlineCore::GetRoomSnapshot() : BrawlOnlineCore::RoomSnapshot{});
 						enforceTeamColors = (rmNow.teamsMode == BrawlOnlineCore::RoomTeamsMode::Teams ||
 						                     rmNow.teamsMode == BrawlOnlineCore::RoomTeamsMode::RandomTeams);
@@ -2668,6 +2678,8 @@ namespace Smash4Online
 		}
 #endif
 		ReleaseScratchArena();
+		g_inMeleeScene.store(false, std::memory_order_release);
+		g_activeMatchPauseEnabled.store(false, std::memory_order_release);
 		g_enabled.store(false, std::memory_order_release);
 		g_eligible.store(false, std::memory_order_release);
 		g_state.store(State::Disabled, std::memory_order_release);

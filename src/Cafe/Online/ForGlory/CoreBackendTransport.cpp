@@ -1,0 +1,506 @@
+#include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+
+namespace ForGloryOnline::CoreBackend
+{
+	namespace Detail
+	{
+		WiiuNetCoreTransport g_transport;
+
+		void WiiuNetCoreTransport::ConfigureDelayPolicy(const DelayPolicyConfig& pol) noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			m_delayPolicy = pol;
+			m_userDelayOverridden = false;
+			m_cfg.localDelay = ComputeEffectiveLocalDelay(
+				m_delayPolicy.mode, m_delayPolicy.profile, m_delayPolicy.fixedFrames,
+				m_lastMeasuredPeerRttMs, m_lastMmDefaultDelay);
+			(void)m_adapter.UpdateLocalDelayBeforeStart(m_cfg.localDelay);
+		}
+
+		DelayPolicyConfig WiiuNetCoreTransport::ActiveDelayPolicy() const noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			return m_delayPolicy;
+		}
+
+		bool WiiuNetCoreTransport::ConfigureFromPlan(const smash4_online::MatchHandoverPlan& plan,
+		                                             uint32_t relayExpiryS,
+		                                             uint64_t connectToken,
+		                                             uint8_t gcSlotMask,
+		                                             GameplayPortReservation* portRes,
+		                                             std::string* errOut)
+		{
+			std::lock_guard lk(m_mtx);
+			m_portReservation = portRes;
+			m_cfg = Rollback::WiiuNetConfig{};
+			m_cfg.mode = Rollback::WiiuNetWireMode::Smash4CrossplayHpad;
+			m_cfg.sessionId = (plan.match_id != 0u) ? plan.match_id : 1u;
+			m_cfg.localSlot = static_cast<int>(plan.local_slot);
+			m_cfg.numPlayers = std::clamp<int>(plan.num_players, 2, wiiunet::kMaxPlayers);
+			m_lastMmDefaultDelay = std::clamp<int>(plan.input_delay, kMinInputDelayFrames, kMaxInputDelayFrames);
+			const float liveRtt = SampleLivePeerRttMsLocked();
+			if (liveRtt > 0.0f && std::isfinite(liveRtt))
+				m_lastMeasuredPeerRttMs = liveRtt;
+			m_autoDelayAppliedForMatch = false;
+			if (m_userDelayOverridden)
+			{
+				m_cfg.localDelay = std::clamp<int>(m_userOverrideDelayFrames, kMinInputDelayFrames, kMaxInputDelayFrames);
+			}
+			else
+			{
+				m_cfg.localDelay = ComputeEffectiveLocalDelay(
+					m_delayPolicy.mode, m_delayPolicy.profile, m_delayPolicy.fixedFrames,
+					m_lastMeasuredPeerRttMs, m_lastMmDefaultDelay);
+			}
+			m_cfg.maxRollback = std::clamp<int>(plan.max_rollback, 1, 12);
+			m_cfg.gcMode = (gcSlotMask != 0u);
+			m_cfg.disconnectTimeoutUs = 15'000'000ull;
+			m_cfg.localSessionSeed = plan.session_seed;
+			m_cfg.explicitSessionSeed = (plan.session_seed != 0u);
+			m_cfg.contentManifestHash = plan.manifest_sha256;
+			m_cfg.relayExpiryS = relayExpiryS;
+			m_cfg.connectToken = connectToken;
+			m_cfg.listenPort = 0u;
+			m_activeSlotMask = static_cast<uint8_t>((1u << m_cfg.numPlayers) - 1u);
+			m_gcSlotMask = (gcSlotMask != 0u) ? gcSlotMask : m_activeSlotMask;
+			m_remoteName.clear();
+			m_remoteCode.clear();
+
+			for (const auto& peer : plan.peers)
+			{
+				if (peer.is_local)
+					continue;
+				if (m_remoteName.empty())
+				{
+					m_remoteName = peer.display_name;
+					m_remoteCode = peer.connect_code;
+				}
+				if (!peer.relay_host.empty() && peer.relay_port != 0u && m_cfg.relayHost.empty())
+				{
+					m_cfg.relayHost = peer.relay_host;
+					m_cfg.relayPort = peer.relay_port;
+					m_cfg.relayToken = peer.relay_token;
+					m_cfg.relayRoomId = m_cfg.sessionId;
+				}
+				if (!plan.relay_only && !peer.direct_host.empty() && peer.direct_port != 0u)
+				{
+					wiiunet::PeerEndpoint ep{};
+					ep.slot = static_cast<int>(peer.slot);
+					ep.host = peer.direct_host;
+					ep.port = peer.direct_port;
+					m_cfg.peers.push_back(std::move(ep));
+				}
+			}
+			if (m_cfg.peers.empty() && m_cfg.relayHost.empty())
+			{
+				if (errOut)
+					*errOut = "handover has no direct or relay peer endpoint";
+				return false;
+			}
+			m_configured.store(true, std::memory_order_release);
+			return true;
+		}
+
+		bool WiiuNetCoreTransport::ConfigureFromHandover(const BrawlOnlineCore::MatchHandover& ho,
+		                                                 const std::array<uint8_t, 32>& manifestSha256,
+		                                                 uint8_t gcSlotMask,
+		                                                 GameplayPortReservation* portRes,
+		                                                 std::string* errOut)
+		{
+			smash4_online::MatchHandoverPlan plan{};
+			plan.match_id = static_cast<uint32_t>(std::strtoul(ho.matchId.c_str(), nullptr, 10));
+			if (plan.match_id == 0u)
+				plan.match_id = 1u;
+			plan.local_slot = static_cast<uint8_t>(std::clamp(ho.localSlot, 0, wiiunet::kMaxPlayers - 1));
+			plan.num_players = static_cast<uint8_t>(std::clamp<size_t>(ho.players.size(), 2u, wiiunet::kMaxPlayers));
+			plan.input_delay = 1u;
+			plan.max_rollback = 8u;
+			plan.relay_only = ho.relayOnly;
+			plan.manifest_sha256 = manifestSha256;
+			for (const auto& p : ho.players)
+			{
+				smash4_online::HandoverPeerSpec hp{};
+				hp.slot = static_cast<uint8_t>(std::clamp(p.slot, 0, wiiunet::kMaxPlayers - 1));
+				hp.is_local = p.isLocal;
+				hp.display_name = p.displayName;
+				hp.connect_code = p.connectCode;
+				hp.direct_host = p.endpointIp;
+				hp.direct_port = p.endpointPort;
+				if (!p.isLocal && !ho.relayHost.empty() && ho.relayPort != 0u)
+				{
+					hp.relay_host = ho.relayHost;
+					hp.relay_port = ho.relayPort;
+					hp.relay_token = ho.relayToken;
+				}
+				plan.peers.push_back(std::move(hp));
+			}
+			const bool ok = ConfigureFromPlan(plan, ho.relayExpiryS, ho.connectToken, gcSlotMask, portRes, errOut);
+			if (ok && ho.localPort != 0u)
+			{
+				std::lock_guard lk(m_mtx);
+				m_cfg.listenPort = ho.localPort;
+			}
+			return ok;
+		}
+
+		bool WiiuNetCoreTransport::ConnectPreMatch(uint64_t timeoutMs)
+		{
+			if (m_adapter.IsConnected())
+				return true;
+			Rollback::WiiuNetConfig cfgCopy{};
+			{
+				std::lock_guard lk(m_mtx);
+				if (!m_configured.load(std::memory_order_acquire))
+					return false;
+				if (m_cfg.listenPort == 0u && m_portReservation)
+				{
+					const uint16_t releasedPort = m_portReservation->ReleaseForBind();
+					if (releasedPort != 0u)
+						m_cfg.listenPort = releasedPort;
+				}
+				else if (m_portReservation && m_cfg.listenPort == m_portReservation->Port())
+				{
+					(void)m_portReservation->ReleaseForBind();
+				}
+				cfgCopy = m_cfg;
+				cfgCopy.handshakeTimeoutMs = static_cast<uint32_t>(std::clamp<uint64_t>(timeoutMs, 200u, 30000u));
+			}
+			std::string err;
+			if (!m_adapter.Start(cfgCopy, err))
+			{
+				EmitLog("WiiuNet pre-match connect failed: " + err);
+				return false;
+			}
+			m_savedFrame0 = false;
+			return true;
+		}
+
+		void WiiuNetCoreTransport::DisconnectHandover() noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			m_lastMeasuredPeerRttMs = 0.0f;
+			m_autoDelayAppliedForMatch = false;
+			m_configured.store(false, std::memory_order_release);
+			m_savedFrame0 = false;
+			m_adapter.Shutdown();
+		}
+
+		bool WiiuNetCoreTransport::ResetForNextMatch(uint32_t nextMatchIndex, uint64_t nextMatchSeed, bool isSaltyRunback)
+		{
+			m_savedFrame0 = false;
+			{
+				std::lock_guard lk(m_mtx);
+				const float liveRtt = SampleLivePeerRttMsLocked();
+				if (liveRtt > 0.0f && std::isfinite(liveRtt))
+					m_lastMeasuredPeerRttMs = liveRtt;
+				if (!m_userDelayOverridden)
+				{
+					m_cfg.localDelay = ComputeEffectiveLocalDelay(
+						m_delayPolicy.mode, m_delayPolicy.profile, m_delayPolicy.fixedFrames,
+						m_lastMeasuredPeerRttMs, m_lastMmDefaultDelay);
+				}
+				(void)m_adapter.UpdateLocalDelayBeforeStart(m_cfg.localDelay);
+				m_autoDelayAppliedForMatch = (m_lastMeasuredPeerRttMs > 0.0f);
+			}
+			return m_adapter.ResetForNextMatchPreserveTransport(nextMatchIndex, nextMatchSeed, isSaltyRunback);
+		}
+
+		bool WiiuNetCoreTransport::SendSetupAction(uint8_t actionKind, uint8_t targetSlot,
+		                                           std::span<const uint8_t> payload, uint32_t matchIndex)
+		{
+			if (!m_adapter.IsConnected())
+				return false;
+			return m_adapter.SendGameSetupAction(
+				actionKind, targetSlot, payload, matchIndex, Rollback::WiiuNetAdapter::NowUs());
+		}
+
+		size_t WiiuNetCoreTransport::DrainSetupActions(std::vector<smash4_online::ReceivedSetupAction>& out)
+		{
+			if (!m_adapter.IsConnected())
+				return 0u;
+			std::vector<Rollback::ReceivedSetupAction> raw;
+			const size_t n = m_adapter.DrainReceivedSetupActions(raw);
+			out.reserve(out.size() + raw.size());
+			for (const auto& a : raw)
+			{
+				smash4_online::ReceivedSetupAction dst{};
+				dst.from_slot = a.fromSlot;
+				dst.action_kind = a.actionKind;
+				dst.target_slot = a.targetSlot;
+				dst.match_index = a.matchIndex;
+				dst.payload.assign(a.payload.data(), a.payload.data() + a.payloadLen);
+				out.push_back(std::move(dst));
+			}
+			return n;
+		}
+
+		uint16_t WiiuNetCoreTransport::BoundPort() const noexcept
+		{
+			return m_adapter.BoundPort();
+		}
+
+		// ---- Rollback::ITransportAdapter ----
+		bool WiiuNetCoreTransport::IsConfigured() const { return m_configured.load(std::memory_order_acquire); }
+		bool WiiuNetCoreTransport::IsConnected() const { return m_adapter.IsConnected(); }
+		bool WiiuNetCoreTransport::HasPeerDisconnected() const { return m_adapter.IsDisconnected(); }
+		int WiiuNetCoreTransport::LocalPlayer() const { return m_cfg.localSlot; }
+		int WiiuNetCoreTransport::NumPlayers() const { return m_cfg.numPlayers; }
+		uint8_t WiiuNetCoreTransport::ActiveSlotMask() const { return m_activeSlotMask; }
+		bool WiiuNetCoreTransport::IsGCMode() const { return m_cfg.gcMode; }
+		uint8_t WiiuNetCoreTransport::GcSlotMask() const { return m_gcSlotMask; }
+		uint32_t WiiuNetCoreTransport::GcLocalPort() const { return m_gcLocalPort; }
+
+		int WiiuNetCoreTransport::InputDelay() const
+		{
+			std::lock_guard lk(m_mtx);
+			return m_cfg.localDelay;
+		}
+
+		void WiiuNetCoreTransport::SetInputDelay(int delay)
+		{
+			std::lock_guard lk(m_mtx);
+			const int clamped = std::clamp(delay, kMinInputDelayFrames, kMaxInputDelayFrames);
+			m_userDelayOverridden = true;
+			m_userOverrideDelayFrames = clamped;
+			m_cfg.localDelay = clamped;
+			(void)m_adapter.UpdateLocalDelayBeforeStart(clamped);
+		}
+
+		int32_t WiiuNetCoreTransport::CurrentFrame() const { return m_adapter.CurrentFrame(); }
+		int32_t WiiuNetCoreTransport::ConfirmedFrame() const { return m_adapter.ConfirmedFrame(); }
+		uint64_t WiiuNetCoreTransport::SessionRtc() const { return 1767225600ULL; }
+
+		bool WiiuNetCoreTransport::StartSession(uint64_t /*localRamHash*/, uint64_t /*localThrHash*/, uint64_t timeoutMs)
+		{
+			m_savedFrame0 = false;
+			if (m_adapter.IsConnected())
+			{
+				m_adapter.PreparePreservedTransportForFrame0();
+				return true;
+			}
+			if (!ConnectPreMatch(timeoutMs))
+				return false;
+			m_adapter.ArmFrame0ReadyBarrier();
+			return true;
+		}
+
+		void WiiuNetCoreTransport::StopSession(bool preserveTransport)
+		{
+			std::lock_guard lk(m_mtx);
+			m_savedFrame0 = false;
+			if (!preserveTransport)
+			{
+				m_configured.store(false, std::memory_order_release);
+				m_adapter.Shutdown();
+			}
+		}
+
+		void WiiuNetCoreTransport::PollNetwork()
+		{
+			if (!m_adapter.IsConnected())
+				return;
+			m_adapter.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+			std::lock_guard lk(m_mtx);
+			const float liveRtt = SampleLivePeerRttMsLocked();
+			if (liveRtt > 0.0f && std::isfinite(liveRtt))
+			{
+				m_lastMeasuredPeerRttMs = liveRtt;
+				if (!m_autoDelayAppliedForMatch && !m_userDelayOverridden &&
+				    m_delayPolicy.mode == DelayMode::Auto && m_adapter.CurrentFrame() <= 0)
+				{
+					const int nextDelay = ComputeEffectiveLocalDelay(
+						DelayMode::Auto, m_delayPolicy.profile, m_delayPolicy.fixedFrames,
+						liveRtt, m_lastMmDefaultDelay);
+					m_autoDelayAppliedForMatch = true;
+					if (nextDelay != m_cfg.localDelay && m_adapter.UpdateLocalDelayBeforeStart(nextDelay))
+						m_cfg.localDelay = nextDelay;
+				}
+			}
+		}
+
+		bool WiiuNetCoreTransport::StepSession(
+			const Rollback::PadInput& localInput,
+			const std::function<void(int32_t frame, uint32_t* checksumOut)>& onSave,
+			const std::function<bool(int32_t frame)>& onLoad,
+			std::vector<Rollback::GekkoAdvanceOp>& outOps)
+		{
+			if (!m_savedFrame0 && onSave)
+			{
+				m_savedFrame0 = true;
+				onSave(0, nullptr);
+			}
+			outOps.clear();
+			m_scratchOps.clear();
+			if (!m_adapter.StepSession(localInput, Rollback::WiiuNetAdapter::NowUs(), onLoad, m_scratchOps, true))
+				return false;
+			outOps.reserve(m_scratchOps.size());
+			for (const auto& wop : m_scratchOps)
+			{
+				Rollback::GekkoAdvanceOp op{};
+				op.frame = wop.frame;
+				op.rollingBack = wop.rollingBack;
+				op.saveAfter = wop.saveAfter;
+				op.saveFrame = wop.saveFrame;
+				op.numPlayers = wop.numPlayers;
+				op.activeSlotMask = wop.activeSlotMask;
+				for (int s = 0; s < Rollback::kMaxNetPlayers; ++s)
+				{
+					op.inputs[s] = wop.inputs[s];
+					op.gcInputs[s] = wop.gcInputs[s];
+				}
+				outOps.push_back(op);
+			}
+			return !outOps.empty();
+		}
+
+		void WiiuNetCoreTransport::PaceAndSampleSubframe(uint64_t nextInputFrame,
+		                                                 const std::function<Rollback::PadInput(double phase)>& sampleLocal)
+		{
+			m_adapter.PaceAndSampleSubframe(static_cast<int32_t>(nextInputFrame), sampleLocal);
+		}
+
+		void WiiuNetCoreTransport::OnFrameChecksum(int32_t frame, uint64_t ramHash, uint32_t gameplayCrc)
+		{
+			if (!m_adapter.IsConnected())
+				return;
+			const uint64_t effectiveHash =
+				(m_cfg.mode == Rollback::WiiuNetWireMode::Smash4CrossplayHpad)
+					? static_cast<uint64_t>(gameplayCrc)
+					: ramHash;
+			m_adapter.SubmitFrameChecksum(frame, effectiveHash, gameplayCrc, Rollback::WiiuNetAdapter::NowUs());
+		}
+
+		Rollback::NetHudMetrics WiiuNetCoreTransport::BuildNetHudMetrics() const
+		{
+			std::lock_guard lk(m_mtx);
+			Rollback::NetHudMetrics m{};
+			const auto st = m_adapter.AdapterStats();
+			m.connected = m_adapter.IsConnected();
+			m.peerDisconnected = m_adapter.IsDisconnected();
+			m.localSlot = m_cfg.localSlot;
+			m.remoteName = m_remoteName;
+			m.remoteCode = m_remoteCode;
+			m.avgPingMs = static_cast<int>(std::lround(PeerRttMsLocked()));
+			m.maxRollbackDepth = st.maxRollbackDepth;
+			m.rollbacksTriggered = st.rollbacksTriggered;
+			m.inputDelay = m_cfg.localDelay;
+			m.desyncs = st.desyncsDetected;
+			m.simFrame = static_cast<uint64_t>(std::max<int32_t>(0, m_adapter.CurrentFrame()));
+			return m;
+		}
+
+		Rollback::NetStats WiiuNetCoreTransport::Stats() const
+		{
+			const auto st = m_adapter.AdapterStats();
+			Rollback::NetStats ns{};
+			ns.framesSimulated = st.framesSimulated;
+			ns.rollbacksTriggered = st.rollbacksTriggered;
+			ns.rollbackFramesTotal = st.rollbackFramesTotal;
+			ns.maxRollbackDepth = st.maxRollbackDepth;
+			ns.stallWaits = st.stallWaits;
+			ns.packetsSent = st.packetsSent;
+			ns.packetsReceived = st.packetsReceived;
+			ns.suggestionsSent = st.suggestionsSent;
+			ns.suggestionsReceived = st.suggestionsReceived;
+			ns.desyncsDetected = st.desyncsDetected;
+			return ns;
+		}
+
+		void WiiuNetCoreTransport::Shutdown()
+		{
+			DisconnectHandover();
+		}
+
+		float WiiuNetCoreTransport::PeerRttMsLocked() const noexcept
+		{
+			const float live = SampleLivePeerRttMsLocked();
+			return (live > 0.0f) ? live : (m_adapter.IsConnected() ? m_lastMeasuredPeerRttMs : 0.0f);
+		}
+
+		float WiiuNetCoreTransport::PeerRttMs() const noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			return PeerRttMsLocked();
+		}
+
+		float WiiuNetCoreTransport::SampleLivePeerRttMsLocked() const noexcept
+		{
+			if (!m_adapter.IsConnected())
+				return 0.0f;
+			const auto st = m_adapter.SessionStats();
+			float worstRtt = 0.0f;
+			for (int i = 0; i < wiiunet::kMaxPlayers; ++i)
+			{
+				if (i != m_cfg.localSlot && st.peers[i].connected &&
+				    st.peers[i].rtt_ms > 0.0f && std::isfinite(st.peers[i].rtt_ms))
+				{
+					worstRtt = std::max(worstRtt, st.peers[i].rtt_ms);
+				}
+			}
+			return worstRtt;
+		}
+	} // namespace Detail
+
+	void ConfigureDelayPolicy(const DelayPolicyConfig& policy) noexcept
+	{
+		Detail::g_transport.ConfigureDelayPolicy(policy);
+	}
+
+	DelayPolicyConfig GetDelayPolicy() noexcept
+	{
+		return Detail::g_transport.ActiveDelayPolicy();
+	}
+
+	Rollback::ITransportAdapter* GetTransportAdapter() noexcept
+	{
+		return &Detail::g_transport;
+	}
+
+	bool ConfigureWiiuNetHandover(const BrawlOnlineCore::MatchHandover& handover,
+	                              uint8_t gcSlotMask,
+	                              std::string* errOut)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (Detail::g_hasStoredHandoverPlan && Detail::g_hasStoredAssignment && !handover.matchId.empty())
+		{
+			const bool idMatches =
+				(!Detail::g_storedAssignment.canonical_match_id.empty() && handover.matchId == Detail::g_storedAssignment.canonical_match_id) ||
+				(handover.matchId == std::to_string(Detail::g_storedAssignment.match_id));
+			if (idMatches)
+			{
+				return Detail::g_transport.ConfigureFromPlan(
+					Detail::g_storedHandoverPlan,
+					Detail::g_storedAssignment.relay_expiry_s,
+					Detail::g_storedAssignment.connect_token,
+					gcSlotMask,
+					&Detail::g_portRes,
+					errOut);
+			}
+		}
+		return Detail::g_transport.ConfigureFromHandover(
+			handover, Detail::g_activeManifestSha256, gcSlotMask, &Detail::g_portRes, errOut);
+	}
+
+	bool ConnectHandoverPreMatch(uint64_t timeoutMs)
+	{
+		return Detail::g_netHost.connect_handover_pre_match(timeoutMs);
+	}
+
+	bool SendSetupAction(uint8_t actionKind, uint8_t targetSlot,
+	                     const uint8_t* payload, size_t payloadLen, uint32_t matchIndex)
+	{
+		const std::span<const uint8_t> sp = (payload && payloadLen > 0u)
+			? std::span<const uint8_t>(payload, payloadLen)
+			: std::span<const uint8_t>{};
+		return Detail::g_netHost.send_setup_action(actionKind, targetSlot, sp, matchIndex);
+	}
+
+	void DisconnectWiiuNetHandover() noexcept
+	{
+		Detail::g_netHost.disconnect_handover();
+	}
+} // namespace ForGloryOnline::CoreBackend

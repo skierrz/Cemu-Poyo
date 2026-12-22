@@ -243,12 +243,14 @@ namespace
 		}
 		bool UseRetailHpadClamp() const override { return true; }
 		bool IsRumbleDisabled() const override { return true; }
+		bool ShouldForceSyncPipelineCompile() const override { return forceSyncCompile; }
 		bool ShouldSuppressEmptySdDuringBoot() const override { return suppressSd; }
 		void OnSaveDataRead(uint64_t, const uint8_t*, size_t len) override { saveReadBytes += len; }
 		void OnSaveDataWriteBegin(const void*, uint64_t, uint8_t*, size_t len) override { saveWriteBegins += len; }
 		void OnSaveDataWriteEnd(const void*) override { ++saveWriteEnds; }
 		bool loaded = false;
 		bool suppressSd = true;
+		bool forceSyncCompile = false;
 		size_t saveReadBytes = 0u;
 		size_t saveWriteBegins = 0u;
 		size_t saveWriteEnds = 0u;
@@ -276,10 +278,26 @@ int main()
 	FG_CHECK(dp.saveWriteEnds == 1u);
 	FG_CHECK(!OnlinePlugin::ShouldStripOnlineStartButton());
 	FG_CHECK(!OnlinePlugin::SuppressVpadInGcMode());
+	FG_CHECK(!OnlinePlugin::ShouldForceSyncPipelineCompile());
+	dp.forceSyncCompile = true;
+	FG_CHECK(OnlinePlugin::ShouldForceSyncPipelineCompile());
+	dp.forceSyncCompile = false;
+	FG_CHECK(!OnlinePlugin::ShouldForceSyncPipelineCompile());
 	OnlinePlugin::PrepareOverlay(false, 0.0f, 0.0f, 1920.0f, 1080.0f, 1920.0f, 1080.0f);
 	OnlinePlugin::ReleaseOverlayGpuResources();
 	OnlinePlugin::Shutdown();
 	FG_CHECK(OnlinePlugin::GetActive() == nullptr);
+	FG_CHECK(!OnlinePlugin::ShouldForceSyncPipelineCompile());
+
+	// 1b. Validate online match Start pause policy across Ranked, Unranked, Direct, and Rooms.
+	FG_CHECK(!ForGloryOnline::ResolveOnlineMatchPauseAllowed(ForGloryOnline::OnlineMatchPauseMode::Ranked, true));
+	FG_CHECK(!ForGloryOnline::ResolveOnlineMatchPauseAllowed(ForGloryOnline::OnlineMatchPauseMode::Ranked, false));
+	FG_CHECK(!ForGloryOnline::ResolveOnlineMatchPauseAllowed(ForGloryOnline::OnlineMatchPauseMode::Unranked, true));
+	FG_CHECK(!ForGloryOnline::ResolveOnlineMatchPauseAllowed(ForGloryOnline::OnlineMatchPauseMode::Unranked, false));
+	FG_CHECK(ForGloryOnline::ResolveOnlineMatchPauseAllowed(ForGloryOnline::OnlineMatchPauseMode::Direct, false));
+	FG_CHECK(ForGloryOnline::ResolveOnlineMatchPauseAllowed(ForGloryOnline::OnlineMatchPauseMode::Direct, true));
+	FG_CHECK(!ForGloryOnline::ResolveOnlineMatchPauseAllowed(ForGloryOnline::OnlineMatchPauseMode::Room, false));
+	FG_CHECK(ForGloryOnline::ResolveOnlineMatchPauseAllowed(ForGloryOnline::OnlineMatchPauseMode::Room, true));
 
 	// 2. Validate libs/smash4_online adapter contract & Vanilla vs Mod GC Trigger Fix policy.
 	MiniMockHost host;

@@ -1,10 +1,6 @@
 #include "Cafe/Online/OnlinePlugin.h"
 #if !defined(CEMU_ONLINE_PLUGIN_NO_BUILTINS)
 #include "Cafe/Online/Smash4/Smash4Online.h"
-#include "config/LaunchSettings.h"
-#if defined(ENABLE_4GLORY_PLUGIN)
-#include "Cafe/Online/ForGlory/ForGloryOnline.h"
-#endif
 #endif
 
 #include <atomic>
@@ -41,21 +37,6 @@ namespace OnlinePlugin
 			return;
 		g_builtinsRegistered = true;
 #if !defined(CEMU_ONLINE_PLUGIN_NO_BUILTINS)
-#if defined(ENABLE_4GLORY_PLUGIN)
-		if (ForGloryOnline::IsEnabledByLaunchConfig() && LaunchSettings::IsForGloryLegacyEnabled())
-		{
-			if (IPlugin* fg = ForGloryOnline::GetPlugin())
-			{
-				for (auto* existing : g_plugins)
-				{
-					if (existing == fg)
-						return;
-				}
-				g_plugins.push_back(fg);
-			}
-			return;
-		}
-#endif
 		IPlugin* s4 = Smash4Online::GetPlugin();
 		if (s4)
 		{
@@ -304,6 +285,12 @@ namespace OnlinePlugin
 	{
 		auto* p = g_active.load(std::memory_order_acquire);
 		return p ? p->ShouldSuppressEmptySdDuringBoot() : false;
+	}
+
+	bool ShouldForceSyncPipelineCompile()
+	{
+		auto* p = g_active.load(std::memory_order_acquire);
+		return p ? p->ShouldForceSyncPipelineCompile() : false;
 	}
 
 	HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,

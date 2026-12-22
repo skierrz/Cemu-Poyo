@@ -573,9 +573,11 @@ namespace ForGloryOnline::Extensions
 		outTeamAttack = true;
 		outPauseAllowed = false;
 		auto& st = State();
-		if (!st.armed.load(std::memory_order_acquire) || !st.modRuleset.is_overlay_active())
+		if (!st.armed.load(std::memory_order_acquire))
 			return;
 		const auto cfg = st.modRuleset.config();
+		if (!st.modRuleset.is_overlay_active() && cfg.mod_key == "vanilla")
+			return;
 		outStocks = std::clamp<uint8_t>(cfg.stocks, 1u, 99u);
 		outTimeMinutes = std::clamp<uint8_t>(cfg.time_minutes, 0u, 99u);
 		outTeamAttack = cfg.team_attack;

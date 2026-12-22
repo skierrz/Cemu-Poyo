@@ -61,6 +61,7 @@ namespace BrawlOnlineCore
 		uint16_t lanPort = 0;
 		std::string endpointIp6;
 		uint16_t endpointPort6 = 0;
+		uint8_t team = 0xFF; // 0=Red, 1=Blue, 2=Green, 0xFF=unspecified
 	};
 
 	struct MatchHandover
@@ -79,6 +80,8 @@ namespace BrawlOnlineCore
 		uint64_t relayToken = 0;
 		uint64_t connectToken = 0;
 		bool relayOnly = false;
+		bool teamBattle = false;
+		bool teamAttack = true;
 		std::vector<MatchedPlayer> players;
 		std::vector<uint16_t> starters;
 		std::vector<uint16_t> stages;

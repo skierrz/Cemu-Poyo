@@ -415,16 +415,20 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookOnSimStart(PoyoBridge::GuestHookContext&, void*) noexcept
 	{
 		g_matchCtrlThis.store(0u, std::memory_order_release);
+		g_inMeleeScene.store(true, std::memory_order_release);
 		if (g_state.load(std::memory_order_relaxed) == State::LaunchingMatch)
 		{
 			bool deferToUnpaused = false;
+			bool pauseAllowed = false;
 			{
 				std::lock_guard lk(g_mtx);
 				deferToUnpaused = g_activeSetup.startNetSession || Rollback::IsReplayPlaybackActive();
+				pauseAllowed = g_activeSetup.pauseEnabled;
 				g_unpausedTickCount = 0;
 				if (!deferToUnpaused)
 					g_pendingOnSimStartEngage = true;
 			}
+			g_activeMatchPauseEnabled.store(pauseAllowed, std::memory_order_release);
 			Smash4Online::ReseedMatchPrngNow();
 			if (!deferToUnpaused)
 			{
@@ -561,6 +565,7 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookOnExitResult(PoyoBridge::GuestHookContext&, void*) noexcept
 	{
+		g_inMeleeScene.store(false, std::memory_order_release);
 		if (g_abortingToCss.load(std::memory_order_relaxed))
 			cemuLog_log(LogType::Force, "[Smash4Online] Native LRAS exit: MeleeScene::onExitResult");
 		if (g_state.load(std::memory_order_relaxed) == State::InMatchRollback)
@@ -587,6 +592,7 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookState5ReturnToCss(PoyoBridge::GuestHookContext&, void*) noexcept
 	{
+		g_inMeleeScene.store(false, std::memory_order_release);
 		if (g_abortingToCss.load(std::memory_order_relaxed))
 			cemuLog_log(LogType::Force, "[Smash4Online] Native LRAS exit: MeleeLocalSequenceScene::State5_ReturnToCSS");
 		if (g_state.load(std::memory_order_relaxed) == State::InMatchRollback)
@@ -617,6 +623,8 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookPushCss(PoyoBridge::GuestHookContext&, void*) noexcept
 	{
 		g_matchCtrlThis.store(0u, std::memory_order_release);
+		g_inMeleeScene.store(false, std::memory_order_release);
+		g_activeMatchPauseEnabled.store(false, std::memory_order_release);
 		g_inNativeRuleFlow.store(false, std::memory_order_release);
 		ClearNativeRuleMsbtOverrides();
 		g_btn08Widget.store(0u, std::memory_order_release);

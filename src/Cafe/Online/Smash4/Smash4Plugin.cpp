@@ -734,7 +734,7 @@ namespace Smash4Online
 				if (padView)
 					return;
 #if defined(ENABLE_4GLORY_PLUGIN)
-				if (LaunchSettings::IsForGloryEnabled() && !LaunchSettings::IsForGloryLegacyEnabled())
+				if (LaunchSettings::IsForGloryEnabled())
 					ForGloryOnline::Extensions::PrepareOverlay(presentX, presentY, presentW, presentH, windowW, windowH);
 #else
 				(void)presentX; (void)presentY; (void)presentW; (void)presentH; (void)windowW; (void)windowH;
@@ -746,7 +746,7 @@ namespace Smash4Online
 				const auto s4 = Smash4Online::GetOverlayHudState();
 				Smash4OverlayUi::Render(s4, Vector2f{ windowWidth, windowHeight }, fontSize);
 #if defined(ENABLE_4GLORY_PLUGIN)
-				if (LaunchSettings::IsForGloryEnabled() && !LaunchSettings::IsForGloryLegacyEnabled())
+				if (LaunchSettings::IsForGloryEnabled())
 					ForGloryOnline::Extensions::RenderOverlay(windowWidth, windowHeight);
 #endif
 			}
@@ -754,7 +754,7 @@ namespace Smash4Online
 			void ReleaseOverlayGpuResources() override
 			{
 #if defined(ENABLE_4GLORY_PLUGIN)
-				if (LaunchSettings::IsForGloryEnabled() && !LaunchSettings::IsForGloryLegacyEnabled())
+				if (LaunchSettings::IsForGloryEnabled())
 					ForGloryOnline::Extensions::ReleaseOverlayGpuResources();
 #endif
 			}
@@ -762,7 +762,7 @@ namespace Smash4Online
 			void OnSaveDataRead(uint64_t filePos, const uint8_t* data, size_t len) override
 			{
 #if defined(ENABLE_4GLORY_PLUGIN)
-				if (LaunchSettings::IsForGloryEnabled() && !LaunchSettings::IsForGloryLegacyEnabled())
+				if (LaunchSettings::IsForGloryEnabled())
 					ForGloryOnline::Extensions::OnSaveDataRead(filePos, data, len);
 #else
 				(void)filePos; (void)data; (void)len;
@@ -772,7 +772,7 @@ namespace Smash4Online
 			void OnSaveDataWriteBegin(const void* token, uint64_t filePos, uint8_t* data, size_t len) override
 			{
 #if defined(ENABLE_4GLORY_PLUGIN)
-				if (LaunchSettings::IsForGloryEnabled() && !LaunchSettings::IsForGloryLegacyEnabled())
+				if (LaunchSettings::IsForGloryEnabled())
 					ForGloryOnline::Extensions::OnSaveDataWriteBegin(token, filePos, data, len);
 #else
 				(void)token; (void)filePos; (void)data; (void)len;
@@ -782,7 +782,7 @@ namespace Smash4Online
 			void OnSaveDataWriteEnd(const void* token) override
 			{
 #if defined(ENABLE_4GLORY_PLUGIN)
-				if (LaunchSettings::IsForGloryEnabled() && !LaunchSettings::IsForGloryLegacyEnabled())
+				if (LaunchSettings::IsForGloryEnabled())
 					ForGloryOnline::Extensions::OnSaveDataWriteEnd(token);
 #else
 				(void)token;
@@ -792,7 +792,7 @@ namespace Smash4Online
 			bool UseRetailHpadClamp() const override
 			{
 #if defined(ENABLE_4GLORY_PLUGIN)
-				return LaunchSettings::IsForGloryEnabled() && !LaunchSettings::IsForGloryLegacyEnabled();
+				return LaunchSettings::IsForGloryEnabled();
 #else
 				return false;
 #endif
@@ -801,8 +801,23 @@ namespace Smash4Online
 			bool ShouldStripOnlineStartButton() const override
 			{
 #if defined(ENABLE_4GLORY_PLUGIN)
-				return LaunchSettings::IsForGloryEnabled() && !LaunchSettings::IsForGloryLegacyEnabled() &&
-				       Smash4Online::GetState() == State::InMatchRollback;
+				return LaunchSettings::IsForGloryEnabled() &&
+				       Smash4Online::GetState() == State::InMatchRollback &&
+				       !Smash4Online::IsActiveMatchPauseEnabled();
+#else
+				return false;
+#endif
+			}
+
+			bool IsRumbleDisabled() const override
+			{
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (!LaunchSettings::IsForGloryEnabled())
+					return false;
+				const char* env = std::getenv("FORGLORY_DISABLE_RUMBLE");
+				if (!env || !env[0])
+					env = std::getenv("SM4SHNET_DISABLE_RUMBLE");
+				return env && env[0] && env[0] != '0';
 #else
 				return false;
 #endif
@@ -811,10 +826,15 @@ namespace Smash4Online
 			bool ShouldSuppressEmptySdDuringBoot() const override
 			{
 #if defined(ENABLE_4GLORY_PLUGIN)
-				return LaunchSettings::IsForGloryEnabled() && !LaunchSettings::IsForGloryLegacyEnabled();
+				return LaunchSettings::IsForGloryEnabled();
 #else
 				return false;
 #endif
+			}
+
+			bool ShouldForceSyncPipelineCompile() const override
+			{
+				return Smash4Online::ShouldForceSyncPipelineCompile();
 			}
 
 			OnlinePlugin::HarnessResult HandleHarnessCommand(

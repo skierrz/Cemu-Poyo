@@ -89,6 +89,8 @@ namespace Smash4Online
 	// Eligibility & current state diagnostics.
 	bool IsGameplayRollbackEnabled();
 	bool IsGameplayRollbackEligible();
+	bool IsActiveMatchPauseEnabled() noexcept;
+	bool ShouldForceSyncPipelineCompile() noexcept;
 	State GetState();
 	const char* StateToString(State s);
 	std::string GetCurrentSceneName();

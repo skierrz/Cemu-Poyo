@@ -323,30 +323,23 @@ namespace Rollback
 			rcfg.num_players = std::clamp(m_cfg.numPlayers, 2, wiiunet::kMaxPlayers);
 
 			bool hasAnyDirectPeer = false;
-			for (const auto& ep : m_cfg.peers)
+			for (int s = 0; s < rcfg.num_players; ++s)
 			{
-				if (ep.slot < 0 || ep.slot == m_cfg.localSlot)
+				if (s == m_cfg.localSlot)
 					continue;
 				wiiunet::RelayPeerTarget tgt{};
-				tgt.slot = ep.slot;
-				if (!ep.host.empty() && ep.port != 0u)
+				tgt.slot = s;
+				for (const auto& ep : m_cfg.peers)
 				{
-					tgt.external_host = ep.host;
-					tgt.external_port = ep.port;
-					hasAnyDirectPeer = true;
+					if (ep.slot == s && !ep.host.empty() && ep.port != 0u)
+					{
+						tgt.external_host = ep.host;
+						tgt.external_port = ep.port;
+						hasAnyDirectPeer = true;
+						break;
+					}
 				}
 				rcfg.peers.push_back(std::move(tgt));
-			}
-			if (rcfg.peers.empty())
-			{
-				for (int s = 0; s < rcfg.num_players; ++s)
-				{
-					if (s == m_cfg.localSlot)
-						continue;
-					wiiunet::RelayPeerTarget tgt{};
-					tgt.slot = s;
-					rcfg.peers.push_back(std::move(tgt));
-				}
 			}
 			rcfg.policy = hasAnyDirectPeer ? wiiunet::RelayPolicy::kAuto : wiiunet::RelayPolicy::kRelayOnly;
 

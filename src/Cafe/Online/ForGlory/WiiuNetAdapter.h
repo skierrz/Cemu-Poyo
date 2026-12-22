@@ -118,7 +118,7 @@ namespace Rollback
 	// Runtime backend selection helper (CEMU_ROLLBACK_BACKEND=wiiunet|legacy; default wiiunet in crossplay mode).
 	bool UseWiiuNetBackend() noexcept;
 
-	// Local pre-wire GC Trigger Fix policy (hard-locked OFF on Vanilla; updated by ForGloryOnlinePlugin).
+	// Local pre-wire GC Trigger Fix policy (hard-locked OFF on Vanilla; updated by ForGlorySmash4Extensions).
 	void SetLocalGcTriggerFixPolicy(bool effectiveEnabled, uint8_t threshold) noexcept;
 	bool IsLocalGcTriggerFixEffective() noexcept;
 	uint8_t GetLocalGcTriggerFixThreshold() noexcept;
