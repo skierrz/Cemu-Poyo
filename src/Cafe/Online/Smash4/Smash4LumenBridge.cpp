@@ -384,22 +384,23 @@ namespace Smash4Online::Detail
 			return;
 		}
 #endif
+		const std::string brand = BrandName();
 		const std::string idTag = acc.loggedIn && !acc.connectCode.empty()
-			? ("BrawlOnline [" + acc.connectCode + "]")
-			: "BrawlOnline Rollback";
+			? (brand + " [" + acc.connectCode + "]")
+			: (brand + " Rollback");
 		// Main menu Online tile description (verified live: MmenMain_2h)
 		SetMsbtOverride("MmenMain_2h", idTag + " - Unranked, Ranked, Direct & Rooms with rollback netcode.");
-		SetMsbtOverride("MmenPopup_159", "Connect to BrawlOnline?");
-		SetMsbtOverride("MmenPopup_37", "Connecting to BrawlOnline...");
+		SetMsbtOverride("MmenPopup_159", "Connect to " + brand + "?");
+		SetMsbtOverride("MmenPopup_37", "Connecting to " + brand + "...");
 		// Native MenuViewWifiScene overrides (verified live in online_ui7.log)
 		SetMsbtOverride("MmenWifi_0", idTag);
-		SetMsbtOverride("MmenWifi_1h", "Direct 1v1, Create Room, or Join Room (2-4P BrawlOnline rollback).");
+		SetMsbtOverride("MmenWifi_1h", "Direct 1v1, Create Room, or Join Room (2-4P " + brand + " rollback).");
 		SetMsbtOverride("MmenWifi_2h", "For Fun (Unranked 1v1) or For Glory (Ranked Bo3 + Stage Striking).");
-		SetMsbtOverride("MmenWifi_3h", "Unavailable in BrawlOnline.");
+		SetMsbtOverride("MmenWifi_3h", "Unavailable in " + brand + ".");
 		SetMsbtOverride("MmenWifi_4", "Disabled");
 		SetMsbtOverride("MmenWifi_5", "Disabled");
 		SetMsbtOverride("MmenWifi_6", "Disabled");
-		SetMsbtOverride("MmenWifi_7h", "Unavailable in BrawlOnline.");
+		SetMsbtOverride("MmenWifi_7h", "Unavailable in " + brand + ".");
 		// Native With Anyone (For Fun -> Unranked CSS directly; For Glory -> Ranked CSS directly)
 		SetMsbtOverride("MmenWifi_other_0", "Matchmaking");
 		SetMsbtOverride("MmenWifi_other_1h", "Go straight into Unranked 1v1 CSS with gameplay-only rollback (no Elo change).");
@@ -686,10 +687,9 @@ namespace Smash4Online::Detail
 			return false;
 		if (!inRoom)
 		{
-			if (slotIdx != 1)
-				return false;
-			std::lock_guard lk(g_mtx);
-			return !g_inTwosPartyMode && !g_charPickActive && !g_directPeerConnected && g_rankedOpponentName.empty();
+			// Keep Smash 4's native right-hand P2 opponent card visible in 1v1 modes so it cleanly displays
+			// "PRESS START TO SEARCH" / "1v1 Opponent" (or live searching / opponent status) with no orphaned pill.
+			return false;
 		}
 		const auto rm = GetEffectiveRoomSnapshot();
 		if (slotIdx >= static_cast<int>(rm.slots.size()))

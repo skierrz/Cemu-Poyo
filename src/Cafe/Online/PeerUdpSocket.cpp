@@ -59,6 +59,21 @@ namespace Online
 		m_isV6 = false;
 	}
 
+	uint16_t PeerUdpSocket::BoundPort() const noexcept
+	{
+		if (m_sock == INVALID_SOCKET)
+			return 0u;
+		sockaddr_storage ss{};
+		socklen_t len = sizeof(ss);
+		if (::getsockname(m_sock, reinterpret_cast<sockaddr*>(&ss), &len) != 0)
+			return 0u;
+		if (ss.ss_family == AF_INET6)
+			return ntohs(reinterpret_cast<const sockaddr_in6*>(&ss)->sin6_port);
+		if (ss.ss_family == AF_INET)
+			return ntohs(reinterpret_cast<const sockaddr_in*>(&ss)->sin_port);
+		return 0u;
+	}
+
 	bool PeerUdpSocket::OpenDualStack(uint16_t localPort) noexcept
 	{
 		Close();

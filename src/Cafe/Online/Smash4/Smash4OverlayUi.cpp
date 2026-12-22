@@ -1102,7 +1102,7 @@ namespace
 		const std::string pingText = (s4.opponentPingMs >= 0) ? (std::to_string(s4.opponentPingMs) + " ms") : "-- ms";
 		const ImU32 pingCol = (s4.opponentPingMs < 0) ? pal.textSecondary
 			: (s4.opponentPingMs < 45 ? pal.accentUnranked
-			: (s4.opponentPingMs < 90 ? pal.accentGold : pal.accentRanked));
+			: (s4.opponentPingMs < 90 ? pal.accentGold : IM_COL32(255, 118, 118, 255)));
 		const uint32_t gameNum = std::max<uint32_t>(1u, s4.setGameNumber);
 		const std::string rbText = "RB " + std::to_string(s4.rollbackDepth) + "f";
 		const std::string setText = "G" + std::to_string(gameNum) + " (" +

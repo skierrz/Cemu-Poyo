@@ -1477,6 +1477,23 @@ namespace ForGloryOnline::CoreBackend
 			ho.isHost = (ma.local_slot == 0u);
 			ho.localPort = g_portRes.Port();
 			ho.connectMs = MonotonicNowMs();
+			ho.relayRoomId = (ma.match_id != 0u) ? ma.match_id : 1u;
+			ho.relayExpiryS = ma.relay_expiry_s;
+			ho.connectToken = ma.connect_token;
+			ho.relayOnly = g_relayOnly || ma.relay_only;
+			if (g_hasStoredHandoverPlan)
+			{
+				for (const auto& pp : g_storedHandoverPlan.peers)
+				{
+					if (!pp.is_local && !pp.relay_host.empty() && pp.relay_port != 0u)
+					{
+						ho.relayHost = pp.relay_host;
+						ho.relayPort = pp.relay_port;
+						ho.relayToken = pp.relay_token;
+						break;
+					}
+				}
+			}
 			ho.starters = { 1u, 2u, 20u, 29u, 30u };
 			ho.stages = { 1u, 2u, 20u, 29u, 30u, 39u, 48u };
 
@@ -1495,17 +1512,22 @@ namespace ForGloryOnline::CoreBackend
 				mp.isLocal = false;
 				mp.displayName = peer.player_tag.empty() ? ("Player " + std::to_string(peer.slot + 1)) : peer.player_tag;
 				mp.connectCode = mp.displayName;
-				if (!ma.relay_only && peer.ext_ipv4_be != 0u && peer.ext_port != 0u)
+				if (!ho.relayOnly && peer.ext_ipv4_be != 0u && peer.ext_port != 0u)
 				{
 					mp.endpointIp = smash4_online::FormatIpv4Be(peer.ext_ipv4_be);
 					mp.endpointPort = peer.ext_port;
 				}
-				else if (!ma.relay_only && peer.lan_ipv4_be != 0u && peer.lan_port != 0u)
+				if (!ho.relayOnly && peer.lan_ipv4_be != 0u && peer.lan_port != 0u)
 				{
-					mp.endpointIp = smash4_online::FormatIpv4Be(peer.lan_ipv4_be);
-					mp.endpointPort = peer.lan_port;
+					mp.lanIp = smash4_online::FormatIpv4Be(peer.lan_ipv4_be);
+					mp.lanPort = peer.lan_port;
+					if (mp.endpointIp.empty() || mp.endpointPort == 0u)
+					{
+						mp.endpointIp = mp.lanIp;
+						mp.endpointPort = mp.lanPort;
+					}
 				}
-				if (!ma.relay_only && peer.ipv6.valid && peer.ipv6.port != 0u)
+				if (!ho.relayOnly && peer.ipv6.valid && peer.ipv6.port != 0u)
 				{
 					mp.endpointIp6 = smash4_online::format_ipv6_bytes(peer.ipv6.addr.data());
 					mp.endpointPort6 = peer.ipv6.port;

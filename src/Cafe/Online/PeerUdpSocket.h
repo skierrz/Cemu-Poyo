@@ -35,6 +35,7 @@ namespace Online
 
 		bool IsOpen() const noexcept { return m_sock != INVALID_SOCKET; }
 		bool IsV6() const noexcept { return m_isV6; }
+		uint16_t BoundPort() const noexcept;
 
 		bool SendTo(const void* data, size_t len, const UdpEndpoint& dst) const noexcept;
 		void Broadcast(const void* data, size_t len, const std::vector<UdpEndpoint>& dsts) const noexcept;

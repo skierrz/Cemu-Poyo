@@ -641,8 +641,7 @@ namespace Smash4Online::Detail
 	void CloseS4cpSocket() noexcept;
 	void SendS4pgAnswer(uint8_t answer, uint32_t rttMs) noexcept;
 	void CloseS4ssSocket() noexcept;
-	void StartS4ssSocket(uint16_t localPort, int localSlot, const std::vector<BrawlOnlineCore::MatchedPlayer>& players,
-	                     uint32_t matchHash) noexcept;
+	void StartS4ssSocket(const BrawlOnlineCore::MatchHandover& ho, uint32_t matchHash) noexcept;
 	void SendS4ssPacket() noexcept;
 	bool PumpS4ssSocket() noexcept;
 	void SendS4cpPacket() noexcept;

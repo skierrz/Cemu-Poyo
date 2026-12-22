@@ -2148,7 +2148,7 @@ namespace Smash4Online
 			if (doReenterStrike)
 			{
 				const uint32_t matchHash = static_cast<uint32_t>(Fnv1a64(ho.matchId) & 0xFFFFFFFFu);
-				StartS4ssSocket(ho.localPort, ho.localSlot, ho.players, matchHash);
+				StartS4ssSocket(ho, matchHash);
 				cemuLog_log(LogType::Force, "[Smash4Online] Bo3 advancing -> re-entering native StageSelectScene for next game (matchId={})", ho.matchId);
 				EnterStageSelectForStrike(setup, ho.localSlot, ho.starters, ho.stages, false);
 			}

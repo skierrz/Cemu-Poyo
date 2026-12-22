@@ -57,6 +57,8 @@ namespace BrawlOnlineCore
 		std::string connectCode;
 		std::string endpointIp;
 		uint16_t endpointPort = 0;
+		std::string lanIp;
+		uint16_t lanPort = 0;
 		std::string endpointIp6;
 		uint16_t endpointPort6 = 0;
 	};
@@ -70,6 +72,13 @@ namespace BrawlOnlineCore
 		uint16_t localPort = 0;
 		std::string localIp6;
 		uint64_t connectMs = 0;
+		std::string relayHost;
+		uint16_t relayPort = 0;
+		uint32_t relayRoomId = 0;
+		uint32_t relayExpiryS = 0;
+		uint64_t relayToken = 0;
+		uint64_t connectToken = 0;
+		bool relayOnly = false;
 		std::vector<MatchedPlayer> players;
 		std::vector<uint16_t> starters;
 		std::vector<uint16_t> stages;

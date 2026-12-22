@@ -1,7 +1,9 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
+#include "wiiunet/relay_client.h"
 #endif
+#include <memory>
 
 namespace Smash4Online::Detail
 {
@@ -89,32 +91,153 @@ namespace Smash4Online::Detail
 	                           std::vector<Online::UdpEndpoint>& out) noexcept
 	{
 		Online::PeerUdpSocket::AppendEndpoints(p.endpointIp, p.endpointPort, p.endpointIp6, p.endpointPort6, sockIsV6, out);
+		if (!p.lanIp.empty() && p.lanPort != 0 &&
+		    (p.lanIp != p.endpointIp || p.lanPort != p.endpointPort))
+		{
+			Online::UdpEndpoint lanEp{};
+			if (Online::PeerUdpSocket::ResolveEndpoint(p.lanIp, p.lanPort, sockIsV6, lanEp))
+				out.push_back(lanEp);
+		}
 	}
+
+#if defined(ENABLE_4GLORY_PLUGIN)
+	bool TryOpenPreMatchRelayBridge(const BrawlOnlineCore::MatchHandover& ho,
+	                                uint16_t localTransportPort,
+	                                bool sockIsV6,
+	                                std::unique_ptr<wiiunet::RelayClient>& relayOut,
+	                                std::vector<std::pair<int, Online::UdpEndpoint>>& remotesOut) noexcept
+	{
+		relayOut.reset();
+		if (ho.relayHost.empty() || ho.relayPort == 0u || localTransportPort == 0u)
+			return false;
+
+		wiiunet::RelayConfig rcfg{};
+		rcfg.relay_host = ho.relayHost;
+		rcfg.relay_port = ho.relayPort;
+		rcfg.match_id = ho.relayRoomId ? ho.relayRoomId : 1u;
+		rcfg.relay_token = ho.relayToken;
+		rcfg.relay_expiry_s = ho.relayExpiryS;
+		rcfg.connect_token = (ho.connectToken != 0u) ? ho.connectToken : ho.relayToken;
+		rcfg.local_slot = std::clamp(ho.localSlot, 0, wiiunet::kMaxPlayers - 1);
+		rcfg.num_players = std::clamp<int>(static_cast<int>(ho.players.size()), 2, wiiunet::kMaxPlayers);
+		rcfg.direct_prefer_ms = 150u;
+		rcfg.enable_upnp_natpmp = false;
+		rcfg.enable_qos = false;
+		rcfg.enable_midmatch_upgrade = false;
+
+		bool anyDirect = false;
+		for (const auto& p : ho.players)
+		{
+			if (p.isLocal || p.isBot)
+				continue;
+			wiiunet::RelayPeerTarget tgt{};
+			tgt.slot = p.slot;
+			if (!ho.relayOnly)
+			{
+				tgt.external_host = p.endpointIp;
+				tgt.external_port = p.endpointPort;
+				tgt.lan_host = p.lanIp;
+				tgt.lan_port = p.lanPort;
+				tgt.ipv6_host = p.endpointIp6;
+				tgt.ipv6_port = p.endpointPort6;
+				if ((!tgt.external_host.empty() && tgt.external_port != 0u) ||
+				    (!tgt.lan_host.empty() && tgt.lan_port != 0u) ||
+				    (!tgt.ipv6_host.empty() && tgt.ipv6_port != 0u))
+				{
+					anyDirect = true;
+				}
+			}
+			rcfg.peers.push_back(std::move(tgt));
+		}
+		if (rcfg.peers.empty())
+			return false;
+		rcfg.policy = (ho.relayOnly || !anyDirect) ? wiiunet::RelayPolicy::kRelayOnly : wiiunet::RelayPolicy::kAuto;
+
+		auto relay = std::make_unique<wiiunet::RelayClient>();
+		std::string err;
+		if (!relay->open(rcfg, err) || !relay->start(err))
+		{
+			relay->close();
+			cemuLog_log(LogType::Force, "[Smash4PreMatchRelay] RelayClient open/start failed ({}:{}): {}",
+				ho.relayHost, ho.relayPort, err);
+			return false;
+		}
+		relay->set_local_transport_port(localTransportPort);
+		const auto bridges = relay->bridge_endpoints();
+		std::vector<std::pair<int, Online::UdpEndpoint>> resolved;
+		for (const auto& bep : bridges)
+		{
+			Online::UdpEndpoint uep{};
+			if (Online::PeerUdpSocket::ResolveEndpoint(bep.host, bep.port, sockIsV6, uep))
+				resolved.emplace_back(bep.slot, uep);
+		}
+		if (resolved.empty())
+		{
+			relay->close();
+			return false;
+		}
+		remotesOut = std::move(resolved);
+		relayOut = std::move(relay);
+		cemuLog_log(LogType::Force, "[Smash4PreMatchRelay] Opened SM4R bridge (match={}, slot={}, localPort={}, relay={}:{}, peers={})",
+			rcfg.match_id, rcfg.local_slot, localTransportPort, ho.relayHost, ho.relayPort, remotesOut.size());
+		return true;
+	}
+#endif
 
 	std::mutex g_s4pgMtx;
 	Online::PeerUdpSocket g_s4pgSock;
+#if defined(ENABLE_4GLORY_PLUGIN)
+	std::unique_ptr<wiiunet::RelayClient> g_s4pgRelay;
+#endif
 	std::vector<Online::UdpEndpoint> g_s4pgRemotes;
 	uint32_t g_s4pgMatchHash = 0;
 	int g_s4pgLocalSlot = 0;
 
 	std::mutex g_s4cpMtx;
 	Online::PeerUdpSocket g_s4cpSock;
+#if defined(ENABLE_4GLORY_PLUGIN)
+	std::unique_ptr<wiiunet::RelayClient> g_s4cpRelay;
+#endif
 	std::vector<std::pair<int, Online::UdpEndpoint>> g_s4cpRemotes;
 	std::chrono::steady_clock::time_point g_s4cpNextSend{};
 
 	void CloseS4pgSocket() noexcept
 	{
-		std::lock_guard lk(g_s4pgMtx);
-		g_s4pgSock.Close();
-		g_s4pgRemotes.clear();
-		g_s4pgMatchHash = 0;
+#if defined(ENABLE_4GLORY_PLUGIN)
+		std::unique_ptr<wiiunet::RelayClient> relayToClose;
+#endif
+		{
+			std::lock_guard lk(g_s4pgMtx);
+			g_s4pgSock.Close();
+#if defined(ENABLE_4GLORY_PLUGIN)
+			relayToClose = std::move(g_s4pgRelay);
+#endif
+			g_s4pgRemotes.clear();
+			g_s4pgMatchHash = 0;
+		}
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (relayToClose)
+			relayToClose->close();
+#endif
 	}
 
 	void CloseS4cpSocket() noexcept
 	{
-		std::lock_guard lk(g_s4cpMtx);
-		g_s4cpSock.Close();
-		g_s4cpRemotes.clear();
+#if defined(ENABLE_4GLORY_PLUGIN)
+		std::unique_ptr<wiiunet::RelayClient> relayToClose;
+#endif
+		{
+			std::lock_guard lk(g_s4cpMtx);
+			g_s4cpSock.Close();
+#if defined(ENABLE_4GLORY_PLUGIN)
+			relayToClose = std::move(g_s4cpRelay);
+#endif
+			g_s4cpRemotes.clear();
+		}
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (relayToClose)
+			relayToClose->close();
+#endif
 	}
 
 	void SendS4pgAnswer(uint8_t answer, uint32_t rttMs) noexcept
@@ -135,6 +258,9 @@ namespace Smash4Online::Detail
 
 	std::mutex g_s4ssMtx;
 	Online::PeerUdpSocket g_s4ssSock;
+#if defined(ENABLE_4GLORY_PLUGIN)
+	std::unique_ptr<wiiunet::RelayClient> g_s4ssRelay;
+#endif
 	std::vector<Online::UdpEndpoint> g_s4ssRemotes;
 	uint32_t g_s4ssMatchHash = 0;
 	int g_s4ssLocalSlot = 0;
@@ -142,46 +268,74 @@ namespace Smash4Online::Detail
 
 	void CloseS4ssSocket() noexcept
 	{
+#if defined(ENABLE_4GLORY_PLUGIN)
+		std::unique_ptr<wiiunet::RelayClient> relayToClose;
+#endif
 		{
 			std::lock_guard lk(g_s4ssMtx);
 			g_s4ssSock.Close();
+#if defined(ENABLE_4GLORY_PLUGIN)
+			relayToClose = std::move(g_s4ssRelay);
+#endif
 			g_s4ssRemotes.clear();
 			g_s4ssMatchHash = 0;
 		}
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (relayToClose)
+			relayToClose->close();
+#endif
 		std::lock_guard lk(g_mtx);
 		g_s4ssRemoteHover = {};
 	}
 
-	void StartS4ssSocket(uint16_t localPort, int localSlot, const std::vector<BrawlOnlineCore::MatchedPlayer>& players,
-	                     uint32_t matchHash) noexcept
+	void StartS4ssSocket(const BrawlOnlineCore::MatchHandover& ho, uint32_t matchHash) noexcept
 	{
 		CloseS4ssSocket();
-		if (localPort == 0)
-			return;
-
 		Online::PeerUdpSocket sock;
-		if (!sock.OpenDualStack(localPort))
+		const uint16_t bindPort = ho.localPort;
+		if (!sock.OpenDualStack(bindPort) && (bindPort == 0u || !sock.OpenDualStack(0u)))
 		{
-			cemuLog_log(LogType::Force, "[Smash4S4SS] Failed to bind UDP port {} for Stage Striking sync", localPort);
+			cemuLog_log(LogType::Force, "[Smash4S4SS] Failed to bind UDP port {} for Stage Striking sync", bindPort);
 			return;
 		}
 		std::vector<Online::UdpEndpoint> remotes;
-		for (const auto& p : players)
+#if defined(ENABLE_4GLORY_PLUGIN)
+		std::unique_ptr<wiiunet::RelayClient> s4ssRelay;
+		std::vector<std::pair<int, Online::UdpEndpoint>> bridgeRemotes;
+		if (TryOpenPreMatchRelayBridge(ho, sock.BoundPort(), sock.IsV6(), s4ssRelay, bridgeRemotes))
 		{
-			if (p.isLocal || p.isBot)
-				continue;
-			AppendPlayerEndpoints(p, sock.IsV6(), remotes);
+			for (const auto& [rslot, ep] : bridgeRemotes)
+				remotes.push_back(ep);
+		}
+#endif
+		if (remotes.empty())
+		{
+			for (const auto& p : ho.players)
+			{
+				if (p.isLocal || p.isBot)
+					continue;
+				AppendPlayerEndpoints(p, sock.IsV6(), remotes);
+			}
 		}
 		if (remotes.empty())
+		{
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (s4ssRelay)
+				s4ssRelay->close();
+#endif
 			return;
+		}
 		std::lock_guard lk(g_s4ssMtx);
 		g_s4ssSock = std::move(sock);
+#if defined(ENABLE_4GLORY_PLUGIN)
+		g_s4ssRelay = std::move(s4ssRelay);
+#endif
 		g_s4ssRemotes = std::move(remotes);
 		g_s4ssMatchHash = matchHash;
-		g_s4ssLocalSlot = std::clamp(localSlot, 0, 3);
+		g_s4ssLocalSlot = std::clamp(ho.localSlot, 0, 3);
 		g_s4ssNextSend = std::chrono::steady_clock::now();
 		cemuLog_log(LogType::Force, "[Smash4S4SS] Opened non-blocking UDP socket on port {} (slot={}, remotes={})",
-			localPort, g_s4ssLocalSlot, g_s4ssRemotes.size());
+			g_s4ssSock.BoundPort(), g_s4ssLocalSlot, g_s4ssRemotes.size());
 	}
 
 	void SendS4ssPacket() noexcept
@@ -325,20 +479,36 @@ namespace Smash4Online::Detail
 	{
 		CloseS4cpSocket();
 		Online::PeerUdpSocket sock;
+#if defined(ENABLE_4GLORY_PLUGIN)
+		std::unique_ptr<wiiunet::RelayClient> s4cpRelay;
+#endif
 		std::vector<std::pair<int, Online::UdpEndpoint>> remotes;
-		if (ho.localPort != 0 && sock.OpenDualStack(ho.localPort))
+		if (sock.OpenDualStack(ho.localPort) || (ho.localPort != 0 && sock.OpenDualStack(0u)))
 		{
-			for (const auto& p : ho.players)
+#if defined(ENABLE_4GLORY_PLUGIN)
+			TryOpenPreMatchRelayBridge(ho, sock.BoundPort(), sock.IsV6(), s4cpRelay, remotes);
+#endif
+			if (remotes.empty())
 			{
-				if (p.isLocal || p.isBot)
-					continue;
-				std::vector<Online::UdpEndpoint> eps;
-				AppendPlayerEndpoints(p, sock.IsV6(), eps);
-				for (auto& ep : eps)
-					remotes.emplace_back(p.slot, ep);
+				for (const auto& p : ho.players)
+				{
+					if (p.isLocal || p.isBot)
+						continue;
+					std::vector<Online::UdpEndpoint> eps;
+					AppendPlayerEndpoints(p, sock.IsV6(), eps);
+					for (auto& ep : eps)
+						remotes.emplace_back(p.slot, ep);
+				}
 			}
 			if (remotes.empty())
+			{
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (s4cpRelay)
+					s4cpRelay->close();
+				s4cpRelay.reset();
+#endif
 				sock.Close();
+			}
 		}
 		std::string peerName = "Opponent";
 		for (const auto& p : ho.players)
@@ -352,6 +522,9 @@ namespace Smash4Online::Detail
 		{
 			std::lock_guard slk(g_s4cpMtx);
 			g_s4cpSock = std::move(sock);
+#if defined(ENABLE_4GLORY_PLUGIN)
+			g_s4cpRelay = std::move(s4cpRelay);
+#endif
 			g_s4cpRemotes = std::move(remotes);
 			g_s4cpNextSend = std::chrono::steady_clock::now();
 		}
@@ -437,7 +610,7 @@ namespace Smash4Online::Detail
 				g_pendingNetHandover = ho;
 			}
 			const uint32_t matchHash = static_cast<uint32_t>(Fnv1a64(ho.matchId) & 0xFFFFFFFFu);
-			StartS4ssSocket(ho.localPort, ho.localSlot, ho.players, matchHash);
+			StartS4ssSocket(ho, matchHash);
 			cemuLog_log(LogType::Force, "[Smash4Online] Match handover ready (matchId={}, localSlot={}, localPort={}) — entering native StageSelectScene for striking",
 				ho.matchId, ho.localSlot, ho.localPort);
 			EnterStageSelectForStrike(setup, ho.localSlot, ho.starters, ho.stages, true);
@@ -715,7 +888,7 @@ namespace Smash4Online::Detail
 					g_pendingNetHandover = ho;
 				}
 				const uint32_t matchHash = static_cast<uint32_t>(Fnv1a64(ho.matchId) & 0xFFFFFFFFu);
-				StartS4ssSocket(ho.localPort, ho.localSlot, ho.players, matchHash);
+				StartS4ssSocket(ho, matchHash);
 				EnterStageSelectForStrike(setup, ho.localSlot, ho.starters, ho.stages, true);
 			}
 			else
@@ -745,7 +918,8 @@ namespace Smash4Online::Detail
 		if (ho.localSlot >= 0 && ho.localSlot < 4 && localIsGc)
 			gcSlotMaskOut |= static_cast<uint8_t>(1u << ho.localSlot);
 
-		if (ho.localPort == 0 || ho.players.size() < 2)
+		const bool hasRelayConfig = (!ho.relayHost.empty() && ho.relayPort != 0u);
+		if ((ho.localPort == 0 && !hasRelayConfig) || ho.players.size() < 2)
 		{
 			ResolveRandomFighters(setup, ho.matchId);
 			ResolveColorClashes(setup, enforceTeamColors);
@@ -757,7 +931,9 @@ namespace Smash4Online::Detail
 		for (const auto& p : ho.players)
 		{
 			if (!p.isLocal && !p.isBot &&
-			    ((!p.endpointIp.empty() && p.endpointPort != 0) ||
+			    (hasRelayConfig ||
+			     (!p.endpointIp.empty() && p.endpointPort != 0) ||
+			     (!p.lanIp.empty() && p.lanPort != 0) ||
 			     (!p.endpointIp6.empty() && p.endpointPort6 != 0)))
 			{
 				hasRemoteHuman = true;
@@ -786,30 +962,37 @@ namespace Smash4Online::Detail
 		std::strncpy(localPkt.nametag, setup.players[localPkt.slot].nametag.c_str(), sizeof(localPkt.nametag) - 1);
 
 		Online::PeerUdpSocket sock;
-		if (!sock.OpenDualStack(ho.localPort))
+		if (!sock.OpenDualStack(ho.localPort) && (ho.localPort == 0u || !sock.OpenDualStack(0u)))
 		{
-			ResolveRandomFighters(setup, ho.matchId);
-			ResolveColorClashes(setup, enforceTeamColors);
-			g_gcSlotMask.store(gcSlotMaskOut, std::memory_order_release);
-			return PreMatchOutcome::Ok;
+			cemuLog_log(LogType::Force, "[Smash4S4MS] Failed to open local UDP socket (port={}) - aborting match launch", ho.localPort);
+			return PreMatchOutcome::Mismatch;
 		}
+		const uint16_t boundPort = sock.BoundPort();
 		std::vector<std::pair<int, Online::UdpEndpoint>> remotes;
-		for (const auto& p : ho.players)
+#if defined(ENABLE_4GLORY_PLUGIN)
+		std::unique_ptr<wiiunet::RelayClient> preRelay;
+		TryOpenPreMatchRelayBridge(ho, boundPort, sock.IsV6(), preRelay, remotes);
+#endif
+		if (remotes.empty())
 		{
-			if (p.isLocal || p.isBot)
-				continue;
-			std::vector<Online::UdpEndpoint> eps;
-			AppendPlayerEndpoints(p, sock.IsV6(), eps);
-			for (auto& ep : eps)
-				remotes.emplace_back(p.slot, ep);
+			for (const auto& p : ho.players)
+			{
+				if (p.isLocal || p.isBot)
+					continue;
+				std::vector<Online::UdpEndpoint> eps;
+				AppendPlayerEndpoints(p, sock.IsV6(), eps);
+				for (auto& ep : eps)
+					remotes.emplace_back(p.slot, ep);
+			}
 		}
 
 		std::array<bool, 8> received{};
 		received[localPkt.slot] = true;
+		bool allPicksComplete = false;
 		cemuLog_log(LogType::Force, "[Smash4S4MS] Starting pick exchange on UDP {} (localSlot={}, fighter={}, costume={}, kc={}, ctrl={}, name='{}', remotes={})",
-			ho.localPort, localPkt.slot, localPkt.fighterId, localPkt.costumeId, localPkt.hasKeyConfig,
+			boundPort, localPkt.slot, localPkt.fighterId, localPkt.costumeId, localPkt.hasKeyConfig,
 			localPkt.reserved[0], localPkt.nametag, remotes.size());
-		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4500);
 		auto nextSend = std::chrono::steady_clock::now();
 
 		while (std::chrono::steady_clock::now() < deadline)
@@ -833,6 +1016,7 @@ namespace Smash4Online::Detail
 			}
 			if (allGot)
 			{
+				allPicksComplete = true;
 				// Send 3 final courtesy packets so the peer never times out waiting on ours.
 				for (int k = 0; k < 3; ++k)
 					for (const auto& [rslot, ra] : remotes)
@@ -911,8 +1095,9 @@ namespace Smash4Online::Detail
 
 		std::array<bool, 8> skGot{};
 		skGot[localPkt.slot] = true;
-		bool mismatch = false;
-		const auto skDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+		bool allSkComplete = false;
+		bool mismatch = !allPicksComplete;
+		const auto skDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3500);
 		auto nextSkSend = std::chrono::steady_clock::now();
 
 		while (std::chrono::steady_clock::now() < skDeadline && !mismatch)
@@ -936,6 +1121,7 @@ namespace Smash4Online::Detail
 			}
 			if (allSk)
 			{
+				allSkComplete = true;
 				for (int k = 0; k < 3; ++k)
 					for (const auto& [rslot, ra] : remotes)
 						sock.SendTo(&localSk, sizeof(localSk), ra);
@@ -943,23 +1129,41 @@ namespace Smash4Online::Detail
 				break;
 			}
 
-			SetupKeyPacket rxSk{};
-			const int n = sock.RecvFrom(&rxSk, sizeof(rxSk));
-			if (n == static_cast<int>(sizeof(rxSk)) && std::memcmp(rxSk.magic, "S4SK", 4) == 0 && rxSk.version == 1 && rxSk.slot < 8)
+			uint8_t rxBuf[256]{};
+			const int n = sock.RecvFrom(rxBuf, sizeof(rxBuf));
+			if (n == static_cast<int>(sizeof(SetupKeyPacket)) && std::memcmp(rxBuf, "S4SK", 4) == 0)
 			{
-				if (rxSk.setupKey != localKey)
+				SetupKeyPacket rxSk{};
+				std::memcpy(&rxSk, rxBuf, sizeof(rxSk));
+				if (rxSk.version == 1 && rxSk.slot < 8)
 				{
-					cemuLog_log(LogType::Force, "[Smash4S4SK] SETUP KEY MISMATCH! local=0x{:016x} peer[slot={}]=0x{:016x}",
-						static_cast<unsigned long long>(localKey), rxSk.slot, static_cast<unsigned long long>(rxSk.setupKey));
-					mismatch = true;
-					break;
+					if (rxSk.setupKey != localKey)
+					{
+						cemuLog_log(LogType::Force, "[Smash4S4SK] SETUP KEY MISMATCH! local=0x{:016x} peer[slot={}]=0x{:016x}",
+							static_cast<unsigned long long>(localKey), rxSk.slot, static_cast<unsigned long long>(rxSk.setupKey));
+						mismatch = true;
+						break;
+					}
+					skGot[rxSk.slot] = true;
 				}
-				skGot[rxSk.slot] = true;
+			}
+			else if (n == static_cast<int>(sizeof(PreMatchPacket)) && std::memcmp(rxBuf, "S4MS", 4) == 0)
+			{
+				// Peer is still awaiting our S4MS pick packet (e.g. packet loss or late relay ACK): echo immediately!
+				for (const auto& [rslot, ra] : remotes)
+					sock.SendTo(&localPkt, sizeof(localPkt), ra);
 			}
 			else
 			{
 				sock.WaitReadable(20);
 			}
+		}
+
+		if (!remotes.empty() && (!allPicksComplete || !allSkComplete || mismatch))
+		{
+			cemuLog_log(LogType::Force, "[Smash4S4MS] Pre-match sync FAILED (allPicks={}, allSk={}, mismatch={}) - aborting match launch",
+				allPicksComplete ? 1 : 0, allSkComplete ? 1 : 0, mismatch ? 1 : 0);
+			mismatch = true;
 		}
 
 		if (!mismatch && ho.mode == BrawlOnlineCore::SearchMode::Ranked && !skipPingCheck && !remotes.empty())
@@ -1085,6 +1289,9 @@ namespace Smash4Online::Detail
 				{
 					std::lock_guard slk(g_s4pgMtx);
 					g_s4pgSock = std::move(sock);
+#if defined(ENABLE_4GLORY_PLUGIN)
+					g_s4pgRelay = std::move(preRelay);
+#endif
 					g_s4pgRemotes.clear();
 					for (const auto& [rslot, ra] : remotes)
 						g_s4pgRemotes.push_back(ra);
@@ -1112,6 +1319,10 @@ namespace Smash4Online::Detail
 		}
 
 		sock.Close();
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (preRelay)
+			preRelay->close();
+#endif
 		return mismatch ? PreMatchOutcome::Mismatch : PreMatchOutcome::Ok;
 	}
 

@@ -520,10 +520,14 @@ namespace Smash4Online::Detail
 			SetMsbtOverride("MmelChara_36", modeTitle);
 			SetMsbtOverride("MmelChara_37", modeTitle);
 			SetMsbtOverride("MmelChara_38", modeTitle);
-			SetMsbtOverride("MmelChara_46", inTwos ? "A: Enter Code" : (locked ? "Searching..." : (cpActive && !cpPeerName.empty() ? cpPeerName : (directConn && !directOpp.empty() ? directOpp : ""))));
-			const bool showP2SubText = inTwos || locked || cpActive || directConn || !transientErr.empty();
-			SetMsbtOverride("MmelChara_57", showP2SubText ? bannerTxt : std::string{});
-			SetMsbtOverride("MmelChara_176", showP2SubText ? bannerTxt : std::string{});
+			const std::string p2PillText = inTwos ? std::string("A: Enter Code")
+				: (locked ? std::string("Searching...")
+				: ((cpActive && !cpPeerName.empty()) ? cpPeerName
+				: ((directConn && !directOpp.empty()) ? directOpp
+				: ((sm == BrawlOnlineCore::SearchMode::Direct) ? std::string("Direct 1v1") : std::string("1v1 Opponent")))));
+			SetMsbtOverride("MmelChara_46", p2PillText);
+			SetMsbtOverride("MmelChara_57", bannerTxt);
+			SetMsbtOverride("MmelChara_176", bannerTxt);
 		}
 		{
 			std::lock_guard lk(g_mtx);
@@ -2168,16 +2172,36 @@ namespace Smash4Online::Detail
 					if (acc.loggedIn && !acc.displayName.empty())
 						wantP1 = acc.displayName;
 				}
-				bool changed = false;
+				std::string wantP2 = "1v1 Opponent";
+				{
+					std::lock_guard lk(g_mtx);
+					if (g_inTwosPartyMode)
+						wantP2 = "A: Enter Code";
+					else if (g_onlineCssLock)
+						wantP2 = "Searching...";
+					else if (g_charPickActive && !g_charPickPeerName.empty())
+						wantP2 = g_charPickPeerName;
+					else if (g_directPeerConnected && !g_directOpponentName.empty())
+						wantP2 = g_directOpponentName;
+					else if (g_activeSearchMode == BrawlOnlineCore::SearchMode::Direct)
+						wantP2 = "Direct 1v1";
+				}
+				bool changed0 = false;
+				bool changed1 = false;
 				{
 					std::lock_guard lk(g_mtx);
 					if (g_panelTexts[0] != wantP1)
 					{
 						g_panelTexts[0] = wantP1;
-						changed = true;
+						changed0 = true;
+					}
+					if (g_panelTexts[1] != wantP2)
+					{
+						g_panelTexts[1] = wantP2;
+						changed1 = true;
 					}
 				}
-				if (changed)
+				if (changed0)
 				{
 					const uint32_t poolVa = WriteMsbtPoolUtf16Be(kPanelNamePoolSlotBase + 0u, wantP1);
 					if (poolVa != 0u)
@@ -2210,6 +2234,27 @@ namespace Smash4Online::Detail
 					ctx.gpr[4] = savedR4;
 					std::lock_guard lk(g_mtx);
 					g_panelP1McForced = true;
+				}
+				if (changed1)
+				{
+					const uint32_t poolVa = WriteMsbtPoolUtf16Be(kPanelNamePoolSlotBase + 1u, wantP2);
+					if (poolVa != 0u)
+					{
+						const uint32_t savedR3 = ctx.gpr[3];
+						const uint32_t savedR4 = ctx.gpr[4];
+						const uint32_t savedR5 = ctx.gpr[5];
+						g_inPanelTextWrite = true;
+						PoyoBridge::CallGuest(ctx, kVaLumenSetTextUtf16BySlot, panelDoc, 12u, poolVa);
+						g_inPanelTextWrite = false;
+						if (g_hasLumenMcSetVisible && panelObj1 >= 0x10000000u &&
+						    memory_isAddressRangeAccessible(panelObj1 + 0x34u, 8))
+						{
+							PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, panelObj1 + 0x34u, 1u);
+						}
+						ctx.gpr[3] = savedR3;
+						ctx.gpr[4] = savedR4;
+						ctx.gpr[5] = savedR5;
+					}
 				}
 			}
 		}
