@@ -1227,8 +1227,19 @@ namespace Rollback
 		out["restore_ms_p95"] = picojson::value(Pct(g_test.restoreMs, 0.95));
 		out["restore_ms_mean"] = picojson::value(Mean(g_test.restoreMs));
 		out["restore_samples"] = picojson::value(static_cast<double>(g_test.restoreMs.size()));
+		out["resim4_ms_p50"] = picojson::value(Pct(g_test.resim4Ms, 0.50));
+		out["resim4_ms_p95"] = picojson::value(Pct(g_test.resim4Ms, 0.95));
+		out["resim4_ms_mean"] = picojson::value(Mean(g_test.resim4Ms));
+		out["stress_rollbacks_done"] = picojson::value(static_cast<double>(g_test.stressRollbacksDone));
+		out["test_done"] = picojson::value(g_test.phase == TestPhase::Done);
 		out["hot_pages"] = picojson::value(static_cast<double>(g_cow.HotPageCount()));
 		out["opt_level"] = picojson::value(static_cast<double>(RollbackGameOpt::GetActiveOptLevel()));
+	}
+
+	bool IsTestWaitingStart()
+	{
+		InitConfigOnce();
+		return g_test.phase == TestPhase::WaitingStart;
 	}
 
 	void ShutdownAll()

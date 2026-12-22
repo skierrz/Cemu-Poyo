@@ -103,6 +103,7 @@ namespace Rollback
 	void HarnessNetplayLeave();
 	void FillHarnessNetplayStatus(picojson::object& out);
 	void FillHarnessRollbackTimings(picojson::object& out);
+	bool IsTestWaitingStart();
 	void ShutdownAll();
 
 	// ---- Gameplay-Only Rollback (Layer A: BaseSnapshot + per-match engage/disengage) ----

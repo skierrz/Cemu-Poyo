@@ -443,7 +443,9 @@ namespace Smash4Online::Detail
 			bool pauseAllowed = false;
 			{
 				std::lock_guard lk(g_mtx);
-				deferToUnpaused = g_activeSetup.startNetSession || Rollback::IsReplayPlaybackActive();
+				deferToUnpaused = g_activeSetup.startNetSession ||
+					Rollback::IsReplayPlaybackActive() ||
+					Rollback::IsTestWaitingStart();
 				pauseAllowed = g_activeSetup.pauseEnabled;
 				g_unpausedTickCount = 0;
 				if (!deferToUnpaused)
@@ -747,15 +749,27 @@ namespace Smash4Online::Detail
 		}
 		if (g_state.load(std::memory_order_relaxed) == State::LaunchingMatch)
 		{
+			static const uint32_t kTestWarmupTicks = []() -> uint32_t {
+				if (const char* v = std::getenv("CEMU_ROLLBACK_TEST_WARMUP_TICKS"); v && v[0])
+				{
+					const unsigned long n = std::strtoul(v, nullptr, 10);
+					return static_cast<uint32_t>(std::min<unsigned long>(n, 1800ul));
+				}
+				return 300u;
+			}();
 			bool shouldArmNet = false;
 			uint32_t unpausedTick = 0;
 			{
 				std::lock_guard lk(g_mtx);
-				if ((g_activeSetup.startNetSession || Rollback::IsReplayPlaybackActive()) && !g_pendingOnSimStartEngage)
+				const bool testWarmup = !g_activeSetup.startNetSession &&
+					!Rollback::IsReplayPlaybackActive() &&
+					Rollback::IsTestWaitingStart();
+				const uint32_t targetTicks = testWarmup ? kTestWarmupTicks : 12u;
+				if ((g_activeSetup.startNetSession || Rollback::IsReplayPlaybackActive() || testWarmup) && !g_pendingOnSimStartEngage)
 				{
 					++g_unpausedTickCount;
 					unpausedTick = g_unpausedTickCount;
-					if (g_unpausedTickCount >= 12u)
+					if (g_unpausedTickCount >= targetTicks)
 					{
 						g_pendingOnSimStartEngage = true;
 						shouldArmNet = true;
@@ -765,7 +779,7 @@ namespace Smash4Online::Detail
 			if (shouldArmNet)
 			{
 				Smash4Online::ReseedMatchPrngNow();
-				cemuLog_log(LogType::Force, "[Smash4Online] Post-load MeleePause::State_Unpaused tick={} (0x{:08x}) at bootFrame={} loopTopDrained={} — arming Frame-0 Network Rollback!",
+				cemuLog_log(LogType::Force, "[Smash4Online] Post-load MeleePause::State_Unpaused tick={} (0x{:08x}) at bootFrame={} loopTopDrained={} - arming Frame-0 Rollback!",
 					unpausedTick, meleePause, Rollback::GetBootSwapCount(), GX2::IsLoopTopDrained() ? 1 : 0);
 			}
 		}
