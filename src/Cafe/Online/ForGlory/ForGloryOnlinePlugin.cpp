@@ -2301,36 +2301,36 @@ namespace ForGloryOnline
 					bool pushStatus = false;
 					{
 						std::lock_guard lk(glue->cssTextMtx);
-						if (glue->lastPushedSlot2Name != ov.slot2_bottom_pill_text)
-						{
-							glue->lastPushedSlot2Name = ov.slot2_bottom_pill_text;
-							pushName = true;
-						}
-						if (glue->lastPushedSlot2Status != ov.slot2_nothing_text)
-						{
-							glue->lastPushedSlot2Status = ov.slot2_nothing_text;
-							pushStatus = true;
-						}
+						pushName = (glue->lastPushedSlot2Name != ov.slot2_bottom_pill_text);
+						pushStatus = (glue->lastPushedSlot2Status != ov.slot2_nothing_text);
 					}
 					if (pushName && !ov.slot2_bottom_pill_text.empty())
 					{
 						const uint32_t va = WriteCssLumenScratchUtf16Be(glue, 0u, ov.slot2_bottom_pill_text);
 						if (va != 0u)
+						{
 							PoyoBridge::CallGuest(poyoCtx, smash4_online::plugins::css_v304::kVaLumenSetTextUtf16,
 								baseLayout, smash4_online::plugins::css_v304::kSlot2NameTextSlot, va);
+							std::lock_guard lk(glue->cssTextMtx);
+							glue->lastPushedSlot2Name = ov.slot2_bottom_pill_text;
+						}
 					}
 					if (pushStatus && !ov.slot2_nothing_text.empty())
 					{
 						const uint32_t va = WriteCssLumenScratchUtf16Be(glue, 1u, ov.slot2_nothing_text);
 						if (va != 0u)
+						{
 							PoyoBridge::CallGuest(poyoCtx, smash4_online::plugins::css_v304::kVaLumenSetTextUtf16,
 								baseLayout, smash4_online::plugins::css_v304::kSlot2WifiTextSlot, va);
+							std::lock_guard lk(glue->cssTextMtx);
+							glue->lastPushedSlot2Status = ov.slot2_nothing_text;
+						}
 					}
 				}
 				else
 				{
 					// Room CSS slots 11..14 belong to panelLumenDoc (captured from CSS::panelNametag_refresh at 0x028B7430),
-					// updated via kVaLumenSetTextUtf16BySlot (0x02895AB4) after cssF >= 20u — NEVER baseLayout or 0x028954F4!
+					// updated via kVaLumenSetTextUtf16BySlot (0x02895AB4) after cssF >= 20u - NEVER baseLayout or 0x028954F4!
 					const uint32_t panelDoc = glue->panelLumenDoc.load(std::memory_order_acquire);
 					if (!glue->hasLumenSetTextUtf16BySlot ||
 					    !CanPushCssLumenTexts(cssF, panelDoc) ||
@@ -2345,11 +2345,7 @@ namespace ForGloryOnline
 						bool changed = false;
 						{
 							std::lock_guard lk(glue->cssTextMtx);
-							if (glue->lastPushedRoomNames[static_cast<size_t>(i)] != want)
-							{
-								glue->lastPushedRoomNames[static_cast<size_t>(i)] = want;
-								changed = true;
-							}
+							changed = (glue->lastPushedRoomNames[static_cast<size_t>(i)] != want);
 						}
 						if (changed)
 						{
@@ -2367,6 +2363,8 @@ namespace ForGloryOnline
 										PoyoBridge::CallGuest(poyoCtx, kVaLumenMcSetVisible, panelObj + 0x34u, showName ? 1u : 0u);
 									}
 								}
+								std::lock_guard lk(glue->cssTextMtx);
+								glue->lastPushedRoomNames[static_cast<size_t>(i)] = want;
 							}
 						}
 					}
@@ -2536,7 +2534,11 @@ namespace ForGloryOnline
 						const uint32_t doc = (node >= kMinValidGuestMem2Va && memory_isAddressRangeAccessible(node + 0x2Cu, 4u))
 							? ReadGuestBE32(node + 0x2Cu) : 0u;
 						if (panelSlot < 4u)
+						{
 							glue->panelNametagObj[panelSlot].store(widgetThis, std::memory_order_release);
+							std::lock_guard lk(glue->cssTextMtx);
+							glue->lastPushedRoomNames[panelSlot].clear();
+						}
 						if (doc >= kMinValidGuestMem2Va)
 							glue->panelLumenDoc.store(doc, std::memory_order_release);
 					}
@@ -3050,7 +3052,7 @@ namespace ForGloryOnline
 
 			void OnTitleLoaded() override
 			{
-				m_armed = false;
+				m_armed.store(false, std::memory_order_release);
 				m_host.release_code_cave_pools();
 				m_glue.Reset();
 				m_glue.session = &m_session;
@@ -3117,8 +3119,9 @@ namespace ForGloryOnline
 				Rollback::SetTransportAdapter(&m_transport);
 				RollbackGameOpt::OnRollbackArmed();
 				m_session.set_replay_recording_enabled(true);
-				m_armed = m_session.on_title_loaded();
-				if (!m_armed)
+				const bool armedNow = m_session.on_title_loaded();
+				m_armed.store(armedNow, std::memory_order_release);
+				if (!armedNow)
 				{
 					m_host.release_code_cave_pools();
 					return;
@@ -3253,15 +3256,15 @@ namespace ForGloryOnline
 
 			void Shutdown() override
 			{
+				const bool wasArmed = m_armed.exchange(false, std::memory_order_acq_rel);
 				UnregisterAdapterMenuHooks();
-				if (m_armed)
+				if (wasArmed)
 				{
 					DrainConfirmedReplayFrames();
 					FlushPendingCssPickIfNeeded();
 					m_session.shutdown();
 					FlushCompletedReplayIfNeeded();
 				}
-				m_armed = false;
 				m_pendingModalActions.Clear();
 				m_overlayStatusStore.Reset();
 				{
@@ -3507,17 +3510,17 @@ namespace ForGloryOnline
 
 			void RenderOverlay(float windowWidth, float windowHeight, float fontSize) override
 			{
-				if (!m_armed)
+				if (!m_armed.load(std::memory_order_acquire))
 					return;
 
 				const float reqFontSize = (fontSize > 1.0f) ? fontSize : 15.0f;
 				ImFont* precachedFont = ImGui_GetFont(reqFontSize);
+				ImFont* activeFont = precachedFont ? precachedFont : ImGui::GetFont();
+				if (!activeFont)
+					return;
 				const bool pushedFont = (precachedFont != nullptr);
 				if (pushedFont)
 					ImGui::PushFont(precachedFont);
-				ImFont* activeFont = pushedFont ? precachedFont : ImGui::GetFont();
-				if (!activeFont)
-					return;
 
 				auto vp = m_lastViewport;
 				if (vp.present_w <= 0.0f || vp.present_h <= 0.0f)
@@ -3580,21 +3583,24 @@ namespace ForGloryOnline
 				if (filePos >= kSystemDataSize)
 					return;
 
-				// Snapshot ONLY the overlapping slices of the 9 unlock-protected spans (~15 KB max,
-				// never copying the full 2.63 MB file or touching user volume/nametags/controls/My Music).
+				// Snapshot ONLY the overlapping slices of the 9 unlock-protected spans PLUS the mod-ruleset
+				// span (0x001074..0x00109C, covering item/random-stage switches and 0x001098 bit 29) so
+				// disk sanitization never clobbers live 4xM switches in RAM and partial writes never leak to disk.
 				const uint64_t clampedLen = std::min<uint64_t>(len, kSystemDataSize - filePos);
 				const uint64_t writeEnd = filePos + clampedLen;
 				PendingSaveRestore restore{ data, {} };
-				for (const auto& span : kUnlockProtectedSpans)
-				{
-					const uint64_t lo = std::max<uint64_t>(filePos, span.start);
-					const uint64_t hi = std::min<uint64_t>(writeEnd, span.end);
+				auto snapshotSpan = [&](uint32_t spanStart, uint32_t spanEnd) {
+					const uint64_t lo = std::max<uint64_t>(filePos, spanStart);
+					const uint64_t hi = std::min<uint64_t>(writeEnd, spanEnd);
 					if (lo >= hi)
-						continue;
+						return;
 					const size_t dstOff = static_cast<size_t>(lo - filePos);
 					const size_t n = static_cast<size_t>(hi - lo);
 					restore.spans.emplace_back(dstOff, std::vector<uint8_t>(data + dstOff, data + dstOff + n));
-				}
+				};
+				for (const auto& span : kUnlockProtectedSpans)
+					snapshotSpan(span.start, span.end);
+				snapshotSpan(kModRulesetProtectedSpan.start, kOptionsNoticeFlagsOff + 4u);
 				if (restore.spans.empty())
 					return;
 
@@ -5184,6 +5190,11 @@ namespace ForGloryOnline
 						break;
 					case PendingModalActionKind::CreatePublicRoom:
 					{
+						if (mm.state() == smash4_online::MatchmakingState::kInRoom)
+						{
+							CloseInGameModal();
+							break;
+						}
 						ApplyMatchmakingClientConfig();
 						(void)m_mmSock.EnsureOpen();
 						std::string err;
@@ -5205,6 +5216,11 @@ namespace ForGloryOnline
 					}
 					case PendingModalActionKind::JoinRoomCode:
 					{
+						if (mm.state() == smash4_online::MatchmakingState::kInRoom)
+						{
+							CloseInGameModal();
+							break;
+						}
 						const std::string entered = TrimAscii(act.code);
 						if (entered.empty())
 						{
@@ -5531,7 +5547,7 @@ namespace ForGloryOnline
 			bool m_relayOnly = false;
 			uint64_t m_clientId = 1ull;
 			uint64_t m_frameTickCount = 0u;
-			bool m_armed = false;
+			std::atomic<bool> m_armed{ false };
 			bool m_rumbleDisabled = true;
 			bool m_queueSubmittedForSearch = false;
 			bool m_ipcAutoStartRoomHost = false;
