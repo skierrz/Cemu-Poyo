@@ -714,14 +714,21 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookBtn08CustomWidgetRefresh(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		if (ctx.gpr[3] >= 0x10000000u)
+		{
 			g_btn08Widget.store(ctx.gpr[3], std::memory_order_release);
+			g_btn08RefreshEpoch.fetch_add(1u, std::memory_order_acq_rel);
+		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
-	// Repurposes Vanilla-compatible btn_08 ("Custom Fighters: [Wrench] ON/OFF") cleanly:
-	//   1. Hides the d=3 wrench shape via DisplayList::GetChildAtTimelineDepth + StrongRelease.
-	//   2. Expands and recenters d=1 line-2 text across the freed interior width at natural
-	//      1:1 aspect ratio without distorting btn_08's single-quad +20 deg silver bevel.
+	// Repurposes Vanilla-compatible btn_07 / btn_08 ("Custom Fighters: [Wrench] ON/OFF") cleanly:
+	//   1. Discovers timeline children dynamically by runtime Lumen vtable (works on both
+	//      title_group/btn_07 where wrench is d=2 and title_group/btn_08 where wrench is d=3).
+	//   2. Hides wrench Shape children via ScaleX/Y=0 + X/Y=-9999 (Shape::render at 0x03259ADC
+	//      ignores DisplayObject +0xDA m_visible, while SetScale/SetX also clears +0xDB to lock
+	//      against timeline resets and marks +0xDC dirty so Shape::updateTransform zeroes +0x4C).
+	//   3. Expands and centers the d=1 Line-2 DynamicText across the freed interior width with
+	//      near-1:1 natural glyph proportions without stretching the +20 deg silver bevel.
 	void ApplyNativeBtn08Repurpose(PoyoBridge::GuestHookContext& ctx, uint32_t widgetVa, const std::string& line2Utf8) noexcept
 	{
 		if (widgetVa < 0x10000000u || !g_hasLumenTimelineTransform || !g_hasLumenMcSetVisible)
@@ -730,9 +737,12 @@ namespace Smash4Online::Detail
 		if (!plan.useNativeBtn08 || (!plan.hideNativeBtn08Wrench && !plan.expandNativeBtn08Line2))
 			return;
 
+		const uint32_t curEpoch = g_btn08RefreshEpoch.load(std::memory_order_acquire);
 		{
 			std::lock_guard lk(g_mtx);
-			if (g_btn08LastRepurposedWidget == widgetVa && g_btn08LastRepurposedLine2 == line2Utf8)
+			if (g_btn08LastRepurposedWidget == widgetVa &&
+			    g_btn08LastRepurposedEpoch == curEpoch &&
+			    g_btn08LastRepurposedLine2 == line2Utf8)
 				return;
 		}
 
@@ -752,50 +762,99 @@ namespace Smash4Online::Detail
 			return;
 		const uint32_t begin = ReadBE32(vecVa + 4u);
 		const uint32_t end = ReadBE32(vecVa + 8u);
-		if (begin < 0x10000000u || end < begin)
+		if (begin < 0x10000000u || end <= begin)
 			return;
+		const uint32_t childCount = std::min<uint32_t>((end - begin) / 4u, 16u);
+		if (childCount <= 1u)
+			return;
+
+		auto readBeF32 = [](uint32_t va) noexcept -> float {
+			const uint32_t bits = ReadBE32(va);
+			float f = 0.0f;
+			std::memcpy(&f, &bits, sizeof(f));
+			return std::isfinite(f) ? f : 0.0f;
+		};
+
+		// Compute Line-2 transform tailored to title_group/btn_07 (created by 0x02048A78:
+		// bg=[-187,+187], line1=[-68,+152] center=+42, line2 bounds w=128 fpx=48 left-aligned).
+		CssHeaderLayoutMetrics m = Smash4Theme::GetCssHeaderLayoutMetrics();
+		if (m.btn08BgX0 <= -180.0f && m.btn08BgX1 >= 150.0f && m.btn08BgX1 <= 160.0f &&
+		    m.btn08Line2W >= 115.0f && m.btn08Line2W <= 122.0f)
+		{
+			m.btn08BgX1 = 187.0f;
+			m.btn08Line1W = 220.0f;
+			m.btn08Line2X = 10.0f;
+			m.btn08Line2W = 128.0f;
+		}
+		const float boxW = std::max(40.0f, m.btn08Line2W);
+		const float fontPx = (m.btn08Line2FontPx >= 12.0f) ? m.btn08Line2FontPx : 48.0f;
+		const float availX0 = std::max(m.btn08Line1X, m.btn08BgX0 + 115.0f);
+		const float availX1 = std::min(m.btn08BgX1 - 24.0f, m.btn08Line1X + m.btn08Line1W + 8.0f);
+		const float availW = std::max(boxW, availX1 - availX0);
+		const float line1CenterX = std::clamp(m.btn08Line1X + m.btn08Line1W * 0.5f, availX0 + boxW * 0.25f, availX1 - boxW * 0.25f);
+		const float natW = std::max(1.0f, EstimateLumenTextWidthPx(line2Utf8, fontPx));
+		const float internalSquashX = std::min(1.0f, boxW / natW);
+		constexpr float kTargetScaleY = 0.78f;
+		const float maxScaleX = std::min(1.85f, availW / boxW);
+		const float idealScaleX = kTargetScaleY / internalSquashX;
+		const float scaleX = std::clamp(std::min(maxScaleX, idealScaleX), 0.55f, maxScaleX);
+		const float effX = internalSquashX * scaleX;
+		const float scaleY = (effX < kTargetScaleY * 0.92f)
+			? std::clamp(effX / 0.92f, 0.58f, kTargetScaleY)
+			: kTargetScaleY;
+		const float renderedW = std::min(boxW, natW) * scaleX;
+		const float posX = std::clamp(line1CenterX - renderedW * 0.5f, availX0, std::max(availX0, availX1 - renderedW));
+		const float posY = m.btn08Line2Y + (1.0f - scaleY) * 20.0f;
 
 		const uint32_t sr3 = ctx.gpr[3], sr4 = ctx.gpr[4], sr5 = ctx.gpr[5];
 		const double sf1 = PoyoBridge::ReadGuestFprPs0(ctx, 1u);
 
-		auto withTimelineChild = [&](uint32_t depth, auto&& fn) -> bool {
-			if ((depth + 1u) * 4u > (end - begin))
-				return false;
+		uint32_t hiddenWrenchCount = 0u;
+		bool updatedLine2 = false;
+		for (uint32_t depth = 1u; depth < childCount; ++depth)
+		{
 			WriteBE32(childHandleVa, 0u);
 			WriteBE32(childHandleVa + 4u, 0u);
 			PoyoBridge::CallGuest(ctx, kVaDisplayListGetChildAtTimelineDepth, dlVa, childHandleVa, depth);
 			const uint32_t childObj = ReadBE32(childHandleVa);
 			if (childObj < 0x10000000u)
-				return false;
-			fn(childHandleVa);
+				continue;
+
+			const uint32_t vt = memory_isAddressRangeAccessible(childObj + 0x08u, 4u)
+				? ReadBE32(childObj + 0x08u) : 0u;
+			const uint32_t gpr1[1] = { childHandleVa };
+
+			if (plan.hideNativeBtn08Wrench && (vt == kVaLumenVtableShape || vt == kVaLumenVtableMovieClip))
+			{
+				const double zero[1] = { 0.0 };
+				const double offscreen[1] = { -9999.0 };
+				PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, childHandleVa, 0u);
+				(void)PoyoBridge::CallGuestFull(ctx, kVaLumenSetScaleX, gpr1, 1u, zero, 1u);
+				(void)PoyoBridge::CallGuestFull(ctx, kVaLumenSetScaleY, gpr1, 1u, zero, 1u);
+				(void)PoyoBridge::CallGuestFull(ctx, kVaLumenSetX, gpr1, 1u, offscreen, 1u);
+				(void)PoyoBridge::CallGuestFull(ctx, kVaLumenSetY, gpr1, 1u, offscreen, 1u);
+				++hiddenWrenchCount;
+			}
+			else if (plan.expandNativeBtn08Line2 && vt == kVaLumenVtableDynText && depth == 1u)
+			{
+				const float curLocalY = memory_isAddressRangeAccessible(childObj + 0x48u, 4u)
+					? readBeF32(childObj + 0x48u) : 0.0f;
+				if (curLocalY > -25.0f)
+				{
+					const double fx[1] = { static_cast<double>(posX) };
+					const double fy[1] = { static_cast<double>(posY) };
+					const double fsx[1] = { static_cast<double>(scaleX * 100.0f) };
+					const double fsy[1] = { static_cast<double>(scaleY * 100.0f) };
+					(void)PoyoBridge::CallGuestFull(ctx, kVaLumenSetX, gpr1, 1u, fx, 1u);
+					(void)PoyoBridge::CallGuestFull(ctx, kVaLumenSetY, gpr1, 1u, fy, 1u);
+					(void)PoyoBridge::CallGuestFull(ctx, kVaLumenSetScaleX, gpr1, 1u, fsx, 1u);
+					(void)PoyoBridge::CallGuestFull(ctx, kVaLumenSetScaleY, gpr1, 1u, fsy, 1u);
+					updatedLine2 = true;
+				}
+			}
+
 			// Pair DisplayList::GetChildAtTimelineDepth strictly with strong release 0x03266FC4.
 			PoyoBridge::CallGuest(ctx, kVaLumenStrongRelease, childObj);
-			return true;
-		};
-
-		bool touchedAny = false;
-		if (plan.hideNativeBtn08Wrench)
-		{
-			touchedAny |= withTimelineChild(3u, [&](uint32_t hVa) {
-				PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, hVa, 0u);
-			});
-		}
-
-		if (plan.expandNativeBtn08Line2)
-		{
-			const auto metrics = Smash4Theme::GetCssHeaderLayoutMetrics();
-			const auto tf = ComputeBtn08Line2Transform(metrics, line2Utf8);
-			touchedAny |= withTimelineChild(1u, [&](uint32_t hVa) {
-				const uint32_t gpr1[1] = { hVa };
-				const double fx[1] = { static_cast<double>(tf.posX) };
-				const double fy[1] = { static_cast<double>(tf.posY) };
-				const double fsx[1] = { static_cast<double>(tf.scaleXPct) };
-				const double fsy[1] = { static_cast<double>(tf.scaleYPct) };
-				(void)PoyoBridge::CallGuestFull(ctx, kVaLumenSetX, gpr1, 1u, fx, 1u);
-				(void)PoyoBridge::CallGuestFull(ctx, kVaLumenSetY, gpr1, 1u, fy, 1u);
-				(void)PoyoBridge::CallGuestFull(ctx, kVaLumenSetScaleX, gpr1, 1u, fsx, 1u);
-				(void)PoyoBridge::CallGuestFull(ctx, kVaLumenSetScaleY, gpr1, 1u, fsy, 1u);
-			});
 		}
 
 		ctx.gpr[3] = sr3;
@@ -803,11 +862,23 @@ namespace Smash4Online::Detail
 		ctx.gpr[5] = sr5;
 		PoyoBridge::WriteGuestFprPs0(ctx, 1u, sf1);
 
-		if (touchedAny)
+		if (hiddenWrenchCount > 0u || updatedLine2)
 		{
-			std::lock_guard lk(g_mtx);
-			g_btn08LastRepurposedWidget = widgetVa;
-			g_btn08LastRepurposedLine2 = line2Utf8;
+			bool firstForEpoch = false;
+			{
+				std::lock_guard lk(g_mtx);
+				firstForEpoch = (g_btn08LastRepurposedWidget != widgetVa || g_btn08LastRepurposedEpoch != curEpoch);
+				g_btn08LastRepurposedWidget = widgetVa;
+				g_btn08LastRepurposedEpoch = curEpoch;
+				g_btn08LastRepurposedLine2 = line2Utf8;
+			}
+			if (firstForEpoch)
+			{
+				cemuLog_log(LogType::Force,
+					"[Smash4OnlineUI] Native btn_07 repurposed: widget=0x{:08x} customMc=0x{:08x} children={} hiddenWrench={} line2='{}' pos=({:.1f},{:.1f}) scale=({:.1f}%,{:.1f}%)",
+					widgetVa, customMc, childCount, hiddenWrenchCount, line2Utf8,
+					posX, posY, scaleX * 100.0f, scaleY * 100.0f);
+			}
 		}
 	}
 

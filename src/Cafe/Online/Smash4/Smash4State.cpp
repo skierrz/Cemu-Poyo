@@ -174,7 +174,9 @@ namespace Smash4Online::Detail
 	NativePopupPurpose g_activeNativePopupPurpose = NativePopupPurpose::None;
 	std::atomic<bool> g_pendingCloseNativePopup{ false };
 	std::atomic<uint32_t> g_btn08Widget{ 0u };
+	std::atomic<uint32_t> g_btn08RefreshEpoch{ 0u };
 	uint32_t g_btn08LastRepurposedWidget = 0u;
+	uint32_t g_btn08LastRepurposedEpoch = 0u;
 	std::string g_btn08LastRepurposedLine2;
 	std::string g_cssHeaderLine1;
 	std::string g_cssHeaderLine2;

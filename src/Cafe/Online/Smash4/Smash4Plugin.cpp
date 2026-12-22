@@ -70,6 +70,7 @@ namespace Smash4Online
 					s.matchSeed = std::strtoull(seedStr.c_str(), nullptr, 0);
 
 				bool anyPlayer = false;
+				static constexpr std::array<uint8_t, 4> kDefaultHarnessFighters = { 4u, 12u, 5u, 11u }; // Mario, Luigi, Donkey Kong, Samus
 				if (auto it = args.find("players"); it != args.end() && it->second.is<picojson::array>())
 				{
 					const auto& arr = it->second.get<picojson::array>();
@@ -81,7 +82,8 @@ namespace Smash4Online
 						auto& dst = s.players[i];
 						dst.active = true;
 						dst.isCpu = GetBoolArg(po, "is_cpu", false);
-						dst.fighterId = static_cast<uint8_t>(GetNumArg(po, "fighter_id", static_cast<double>(i)));
+						const double defFid = static_cast<double>(kDefaultHarnessFighters[i % kDefaultHarnessFighters.size()]);
+						dst.fighterId = static_cast<uint8_t>(GetNumArg(po, "fighter_id", defFid));
 						dst.costumeId = static_cast<uint8_t>(GetNumArg(po, "costume_id", 0.0));
 						dst.padSlot = static_cast<int8_t>(GetNumArg(po, "pad_slot", dst.isCpu ? -1.0 : static_cast<double>(i)));
 						dst.nametag = GetStrArg(po, "nametag", "");
@@ -90,8 +92,8 @@ namespace Smash4Online
 				}
 				if (!anyPlayer)
 				{
-					s.players[0] = { true, false, 0, 0, 0, 0, 0, "P1", false, {} };
-					s.players[1] = { true, false, 1, 0, 0, 0, 1, "P2", false, {} };
+					s.players[0] = { true, false, 4, 0, 0, 0, 0, "P1", false, {} };  // Mario
+					s.players[1] = { true, false, 12, 0, 0, 0, 1, "P2", false, {} }; // Luigi
 				}
 				if (!RequestMatchLaunch(s))
 				{

@@ -231,6 +231,7 @@ namespace Smash4Online
 		if (!g_eligible.load(std::memory_order_acquire) || !Rollback::HasBaseSnapshot())
 			return false;
 		MatchSetup resolved = setup;
+		ResolveRandomFighters(resolved, "launch-" + std::to_string(resolved.matchSeed));
 		ResolveColorClashes(resolved);
 		std::lock_guard lk(g_mtx);
 		g_queuedSetup = std::move(resolved);
@@ -1314,6 +1315,7 @@ namespace Smash4Online
 			rRulesObj["stocks"] = picojson::value(static_cast<double>(room.rules.stocks));
 			rRulesObj["time_minutes"] = picojson::value(static_cast<double>(room.rules.timeMinutes));
 			rRulesObj["team_attack"] = picojson::value(room.rules.teamAttack);
+			rRulesObj["pause_normal"] = picojson::value(room.rules.pauseNormal);
 			rRulesObj["best_of"] = picojson::value(static_cast<double>(room.ruleset.bestOf));
 			roomObj["rules"] = picojson::value(rRulesObj);
 			out["room"] = picojson::value(roomObj);

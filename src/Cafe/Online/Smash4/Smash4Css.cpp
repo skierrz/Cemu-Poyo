@@ -457,9 +457,9 @@ namespace Smash4Online::Detail
 					cpSecs = static_cast<int>(std::clamp<long long>(rem, 0, 45));
 				}
 			}
-			const char* modeTitle = inTwos ? "2v2 Queue"
-				: ((sm == BrawlOnlineCore::SearchMode::Ranked) ? "Ranked 1v1"
-				: ((sm == BrawlOnlineCore::SearchMode::Direct) ? "Direct 1v1" : "Unranked 1v1"));
+			const char* modeTitle = inTwos ? "2v2"
+				: ((sm == BrawlOnlineCore::SearchMode::Ranked) ? "Ranked"
+				: ((sm == BrawlOnlineCore::SearchMode::Direct) ? "Direct" : "Unranked"));
 			char ruleBuf[48]{};
 			std::snprintf(ruleBuf, sizeof(ruleBuf), "%u Stock \xC2\xB7 %u:00",
 				static_cast<unsigned>(rules.stocks), static_cast<unsigned>(rules.timeMinutes));
@@ -765,25 +765,45 @@ namespace Smash4Online::Detail
 		PoyoBridge::CallGuest(ctx, 0x020499B8u, cssThis);
 
 		const auto cssChromePlan = Smash4Theme::GetCssChromePlan();
+		auto captureCustomBtnWidget = [&]() {
+			// 0x02048A78 creates title_group/btn_07's Btn08CustomWidget (vtable 0x100AC470)
+			// and pushes it onto cssThis + 0x17C (begin=+0x180, end=+0x184) without calling onEvent.
+			if (!memory_isAddressRangeAccessible(cssThis + 0x180u, 8u))
+				return;
+			const uint32_t begin = ReadBE32(cssThis + 0x180u);
+			const uint32_t end = ReadBE32(cssThis + 0x184u);
+			if (begin < 0x10000000u || end < begin + 4u || (end - begin) > 1024u)
+				return;
+			const uint32_t w = ReadBE32(end - 4u);
+			if (w >= 0x10000000u && memory_isAddressRangeAccessible(w + 0x14u, 20u) &&
+			    ReadBE32(w + 0x14u) == kVaVtableBtn08CustomWidget)
+			{
+				g_btn08Widget.store(w, std::memory_order_release);
+				g_btn08RefreshEpoch.fetch_add(1u, std::memory_order_acq_rel);
+			}
+		};
 
 		if (inRoom)
 		{
 			// 4-Panel Room CSS: 1 local hand cursor (P1), 4 player panels (type_1), native Online bg_2 header,
-			// clickable FFA/Teams (btn_02), Room Rules (btn_03 -> native RuleSequenceScene), and native btn_08
-			// ONLY when the active mounted chara.lm preserves a standalone 2-line btn_08 (Case A).
-			// On compact/modded headers (Case B/C), btn_08 is retired cleanly to avoid wrench/overflow collisions.
+			// clickable FFA/Teams (btn_02), Room Rules (btn_03 -> native RuleSequenceScene), and native btn_07
+			// ONLY when the active mounted chara.lm preserves a standalone 2-line custom header button (Case A).
+			// On compact/modded headers (Case B/C), btn_07 is retired cleanly to avoid wrench/overflow collisions.
 			WriteBE32(cssThis + 0x154u, 1u); // 1 local cursor (P1 only!)
 			WriteBE32(cssThis + 0x158u, 4u); // 4 panels (Room slots 1-4)
 			PoyoBridge::CallGuest(ctx, 0x02047658u, cssThis, 1u); // btn_02 -> Teams mode toggle (hooked in 0x028AD898)
 			PoyoBridge::CallGuest(ctx, 0x020479C4u, cssThis);     // btn_03 -> native Smash 4 Rules (hooked in 0x02049DF0)
 			if (cssChromePlan.useNativeBtn08)
-				PoyoBridge::CallGuest(ctx, 0x02048A78u, cssThis); // btn_08 -> Room visibility toggle (hooked in 0x028AB1B8)
+			{
+				PoyoBridge::CallGuest(ctx, 0x02048A78u, cssThis); // btn_07 -> Room visibility toggle (hooked in 0x028AB1B8)
+				captureCustomBtnWidget();
+			}
 			PoyoBridge::CallGuest(ctx, 0x0204959Cu, cssThis, 0u); // type_1 -> native 4-panel Room layout!
 			{
 				std::lock_guard lk(g_mtx);
 				g_cssOfflineBtnSuppressedHits += cssChromePlan.useNativeBtn08 ? 1 : 2;
 			}
-			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Native Room CSS layout built (bg_2 + btn_02/03 + btn_08={} + type_1 4-panel)",
+			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Native Room CSS layout built (bg_2 + btn_02/03 + btn_07={} + type_1 4-panel)",
 				cssChromePlan.useNativeBtn08 ? 1 : 0);
 		}
 		else
@@ -797,13 +817,16 @@ namespace Smash4Online::Detail
 			PoyoBridge::CallGuest(ctx, 0x0204772Cu, cssThis, 1u); // non-clickable btn_02 (Smash)
 			PoyoBridge::CallGuest(ctx, 0x02047C54u, cssThis);     // non-clickable btn_03 (Stock)
 			if (cssChromePlan.useNativeBtn08)
-				PoyoBridge::CallGuest(ctx, 0x02048A78u, cssThis); // visible top-right btn_08 (wrench hidden, line 2 expanded!)
+			{
+				PoyoBridge::CallGuest(ctx, 0x02048A78u, cssThis); // visible top-right btn_07 (wrench hidden, line 2 expanded!)
+				captureCustomBtnWidget();
+			}
 			PoyoBridge::CallGuest(ctx, 0x0204964Cu, cssThis, 0u); // type_3 -> native 2-panel 1v1 layout (NO P3/P4!)
 			{
 				std::lock_guard lk(g_mtx);
 				g_cssOfflineBtnSuppressedHits += 3;
 			}
-			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Native 1v1 Online CSS layout built (bg_2 + display-only badges + btn_08={} + type_3 2-panel)",
+			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Native 1v1 Online CSS layout built (bg_2 + display-only badges + btn_07={} + type_3 2-panel)",
 				cssChromePlan.useNativeBtn08 ? 1 : 0);
 		}
 

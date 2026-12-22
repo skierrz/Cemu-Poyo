@@ -220,20 +220,26 @@ bool VulkanRenderer::IsAsyncPipelineAllowed(uint32 numIndices)
 
 	if (currentFBO->hasDepthBuffer())
 	{
-		// Single-quad passes with depth testing disabled (Z_ENABLE=0) are commonly used to bake
-		// persistent offscreen textures even when a depth attachment remains bound.
-		if (numIndices <= 6 && !LatteGPUState.contextNew.DB_DEPTH_CONTROL.get_Z_ENABLE())
+		// During CSS tile baking, single-quad passes with depth testing disabled (Z_ENABLE=0)
+		// can bake persistent offscreen textures even while a depth attachment remains bound.
+		if (OnlinePlugin::ShouldForceSyncPipelineCompile() &&
+		    numIndices <= 6 && !LatteGPUState.contextNew.DB_DEPTH_CONTROL.get_Z_ENABLE())
 			return false;
-		return true; // keep depth-tested 3D/UI passes async to prevent CSS hover stalls on cold caches
+		return true; // aggressive filter but seems to work well so far
 	}
 
-	// Color-only FBOs without a depth attachment are used for persistent 2D/atlas RTT bakes
-	// (including batched multi-quad UI tile bakes such as Smash 4's CSS fighter portrait atlas)
-	// and lightweight post-process passes; compile synchronously so cold caches never leave
-	// permanently blank or corrupted tiles.
-	if (OnlinePlugin::ShouldForceSyncPipelineCompile() || numIndices <= 6)
+	// small index count (3,4,5,6) is often associated with full-viewport quads (which are considered essential due to often being used to generate persistent textures)
+	if (numIndices <= 6)
+	{
 		return false;
-	return false;
+	}
+
+	// During CSS portrait/tile atlas baking, compile multi-quad color-only passes synchronously
+	// so cold caches never leave permanently blank or corrupted tiles; keep gameplay 100% async.
+	if (OnlinePlugin::ShouldForceSyncPipelineCompile())
+		return false;
+
+	return true;
 }
 
 // create graphics pipeline for current state

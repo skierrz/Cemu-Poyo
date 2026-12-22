@@ -976,7 +976,7 @@ namespace ForGloryOnline::CoreBackend
 					}
 					if (g_ipcAutoStartRoomHost)
 						requiredPlayers = std::clamp<uint8_t>(g_ipcExpectedMinPlayers, 2u, maxP);
-					else if (g_room.teams && openSlots >= 4u && maxP >= 4u)
+					else if (g_room.teams && !g_roomMatchStartRequested && openSlots >= 4u && maxP >= 4u)
 						requiredPlayers = 4u;
 				}
 				if ((g_roomMatchStartRequested || g_ipcAutoStartRoomHost || isDirectRoom) && isRoomHost && curP >= requiredPlayers)
@@ -1952,6 +1952,10 @@ namespace ForGloryOnline::CoreBackend
 	void NotifyMatchSessionEnded()
 	{
 		std::lock_guard lk(Detail::g_mtx);
+		const bool keepRoom = Detail::g_room.inRoom && !Detail::g_room.code.empty();
+		const std::string prevRoomCode = Detail::g_room.code;
+		const bool prevIsHost = Detail::g_room.isHost;
+		const uint32_t prevGameNum = Detail::g_room.gameNumber;
 		Detail::g_netHost.disconnect_handover();
 		Detail::g_mmClient.reset();
 		Detail::g_hasStoredAssignment = false;
@@ -1962,14 +1966,47 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_ipcExpectedMinPlayers = 2u;
 		Detail::g_directAutoCreatePending = false;
 		Detail::g_activeDirectCode.clear();
-		Detail::g_room.inRoom = false;
-		Detail::g_room.joining = false;
-		Detail::g_room.code.clear();
-		Detail::g_room.statusText.clear();
-		if (Detail::g_initialized)
+		if (keepRoom)
 		{
-			Detail::ConfigureMmClientLocked();
-			Detail::WriteGameStatusLocked(true);
+			// Return cleanly to the same persistent room for rematches: clear ready flags
+			// and re-join the existing SM4M room on mm.exe (server preserves the room across matches).
+			Detail::g_room.inRoom = true;
+			Detail::g_room.joining = false;
+			Detail::g_room.code = prevRoomCode;
+			Detail::g_room.isHost = prevIsHost;
+			Detail::g_room.gameNumber = std::max<uint32_t>(1u, prevGameNum + 1u);
+			for (auto& sl : Detail::g_room.slots)
+			{
+				sl.ready = false;
+				sl.inGame = false;
+			}
+			Detail::g_room.statusText = "Room " + prevRoomCode;
+			if (Detail::g_initialized)
+			{
+				Detail::ConfigureMmClientLocked();
+				std::string rejoinErr;
+				if (!Detail::g_mmClient.join_room(prevRoomCode, &rejoinErr))
+				{
+					Detail::EmitLog("Post-match room rejoin failed for " + prevRoomCode + ": " + rejoinErr);
+				}
+				else
+				{
+					Detail::FlushAndPumpMmLocked();
+				}
+				Detail::WriteGameStatusLocked(true);
+			}
+		}
+		else
+		{
+			Detail::g_room.inRoom = false;
+			Detail::g_room.joining = false;
+			Detail::g_room.code.clear();
+			Detail::g_room.statusText.clear();
+			if (Detail::g_initialized)
+			{
+				Detail::ConfigureMmClientLocked();
+				Detail::WriteGameStatusLocked(true);
+			}
 		}
 	}
 

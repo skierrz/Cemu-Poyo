@@ -305,6 +305,10 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaLumenSetScaleY = 0x03268254u;
 	constexpr uint32_t kMovieClipDisplayListOff = 0xE4u;
 	constexpr uint32_t kDisplayListTimelineVecOff = 0x28u;
+	constexpr uint32_t kVaVtableBtn08CustomWidget = 0x100AC470u;
+	constexpr uint32_t kVaLumenVtableShape = 0x1018CD30u;
+	constexpr uint32_t kVaLumenVtableDynText = 0x1018CED0u;
+	constexpr uint32_t kVaLumenVtableMovieClip = 0x1018D070u;
 	constexpr uint32_t kPanelNamePoolSlotBase = 96u;
 	constexpr uint32_t kPanelStatusPoolSlotBase = 100u;
 	constexpr uint32_t kVaUiSfxGlobalPtr = 0x102F7288u;

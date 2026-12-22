@@ -1486,6 +1486,25 @@ namespace
 		const auto tWrite2 = fs::last_write_time(statusPath, ec);
 		BFG_CHECK(tWrite2 == tWrite1);
 
+		// Verify NotifyMatchSessionEnded() keeps active persistent Room alive for rematches
+		// (clears ready/inGame flags, increments gameNumber, and sends RoomJoin rejoin to mm)!
+		BrawlOnlineCore::RoomSetLocalLock(true, 1u, 4u, 0u, 4u);
+		{
+			const auto preEnd = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(preEnd.inRoom && !preEnd.code.empty() && preEnd.slots[0].ready);
+		}
+		BrawlOnlineCore::NotifyMatchSessionEnded();
+		{
+			const auto postEnd = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(postEnd.inRoom && !postEnd.code.empty());
+			BFG_CHECK(!postEnd.slots[0].ready && postEnd.gameNumber >= 2u);
+		}
+		BrawlOnlineCore::RoomSetLocalLock(true, 2u, 4u, 0u, 4u);
+		{
+			const auto postReReady = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(postReReady.inRoom && postReReady.slots[0].ready);
+		}
+
 		BrawlOnlineCore::Shutdown();
 		ForGloryOnline::CoreBackend::SetActive(false);
 		wiiunet::udp::close_sock(mockMm);

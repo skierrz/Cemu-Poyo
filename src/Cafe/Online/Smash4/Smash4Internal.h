@@ -394,7 +394,9 @@ namespace Smash4Online::Detail
 	extern NativePopupPurpose g_activeNativePopupPurpose;
 	extern std::atomic<bool> g_pendingCloseNativePopup;
 	extern std::atomic<uint32_t> g_btn08Widget;
+	extern std::atomic<uint32_t> g_btn08RefreshEpoch;
 	extern uint32_t g_btn08LastRepurposedWidget;
+	extern uint32_t g_btn08LastRepurposedEpoch;
 	extern std::string g_btn08LastRepurposedLine2;
 	extern std::string g_cssHeaderLine1;
 	extern std::string g_cssHeaderLine2;
