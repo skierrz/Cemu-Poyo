@@ -381,7 +381,7 @@ if(CEMU_BUILD_TESTS AND WIN32)
 			dependencies/imgui/imgui_tables.cpp
 			dependencies/imgui/imgui_widgets.cpp
 		)
-		target_compile_definitions(CemuForGloryPluginTest PRIVATE CEMU_ONLINE_PLUGIN_NO_BUILTINS=1)
+		target_compile_definitions(CemuForGloryPluginTest PRIVATE CEMU_ONLINE_PLUGIN_NO_BUILTINS=1 ENABLE_4GLORY_PLUGIN=1)
 		target_include_directories(CemuForGloryPluginTest PRIVATE
 			${CMAKE_CURRENT_SOURCE_DIR}/src
 			${CMAKE_CURRENT_SOURCE_DIR}/dependencies/imgui

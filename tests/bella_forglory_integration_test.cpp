@@ -1303,6 +1303,138 @@ namespace
 			fs::remove_all(tmpDir, ec);
 		}
 	}
+
+	// 7. Host room slot sync on unsolicited SM4M RoomReply broadcasts (2P & 4P 2v2 join/leave)
+	//    + novA 4xM 1.8.2 official 10-stage ruleset catalog verification.
+	void TestHostRoomSlotSyncAnd4xmNovARuleset()
+	{
+		namespace fs = std::filesystem;
+		wiiunet::udp::ensure_wsa();
+
+		const fs::path tmpDir = fs::temp_directory_path() / "cemu_bella_forglory_host_sync_test";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+		{
+			std::ofstream u(tmpDir / "user.json", std::ios::out | std::ios::binary | std::ios::trunc);
+			u << R"({"uid":"11111111-2222-3333-4444-555555555555","displayName":"HostP1","connectCode":"HOST#1"})";
+		}
+
+		wiiunet::udp::UdpSock mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+		BFG_CHECK(mockMm != wiiunet::udp::kBadSock);
+		wiiunet::udp::set_nonblocking(mockMm);
+		sockaddr_in bindAddr{};
+		bindAddr.sin_family = AF_INET;
+		bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		bindAddr.sin_port = 0;
+		BFG_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0);
+		sockaddr_in bound{};
+		wiiunet::udp::SockLen blen = sizeof(bound);
+		BFG_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&bound), &blen) == 0);
+		const uint16_t mmPort = ntohs(bound.sin_port);
+		BFG_CHECK(mmPort != 0u);
+
+		auto recvMockPkt = [&](smash4_online::MmPacket& outPkt, sockaddr_in& fromAddr) -> bool {
+			std::array<uint8_t, 2048> buf{};
+			for (int tries = 0; tries < 60; ++tries)
+			{
+				wiiunet::udp::SockLen flen = sizeof(fromAddr);
+				const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()),
+					static_cast<int>(buf.size()), 0, reinterpret_cast<sockaddr*>(&fromAddr), &flen);
+				if (n > 0 && smash4_online::decode_mm_packet(buf.data(), static_cast<size_t>(n), outPkt))
+					return true;
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+			return false;
+		};
+		auto sendMockPkt = [&](const smash4_online::MmPacket& pkt, const sockaddr_in& toAddr) {
+			std::vector<uint8_t> wire;
+			BFG_CHECK(smash4_online::encode_mm_packet(pkt, wire));
+			::sendto(mockMm, reinterpret_cast<const char*>(wire.data()),
+				static_cast<int>(wire.size()), 0, reinterpret_cast<const sockaddr*>(&toAddr), sizeof(toAddr));
+		};
+
+		ForGloryOnline::CoreBackend::SetActive(true);
+		ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+		BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", mmPort, "https://4glory.gg", {});
+
+		// Verify novA 4xM 1.8.2 built-in ruleset catalog entries + RoomCreate(4-slot 2v2).
+		BrawlOnlineCore::RoomRequestRulesetList();
+		const auto rulesets = BrawlOnlineCore::RoomGetRulesetList();
+		auto it4xm = std::find_if(rulesets.begin(), rulesets.end(),
+			[](const auto& r) { return r.code == "4XM1V1"; });
+		BFG_CHECK(it4xm != rulesets.end());
+		BFG_CHECK(it4xm->bestOf == 3u);
+
+		// Host creates 4-slot 2v2 room.
+		BFG_CHECK(BrawlOnlineCore::RoomCreate(true, true));
+		smash4_online::MmPacket rxCreate{};
+		sockaddr_in clientAddr{};
+		BFG_CHECK(recvMockPkt(rxCreate, clientAddr));
+		BFG_CHECK(rxCreate.type == smash4_online::MmMsgType::kRoomCreate);
+		BFG_CHECK(rxCreate.max_players == 4u);
+
+		// Apply 4XM1V1 ruleset and verify exact binary-verified novA 10-stage + 4s/8m/3-ban/DSR config!
+		BFG_CHECK(BrawlOnlineCore::RoomSetRuleset("4XM1V1"));
+		{
+			const auto rs = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(rs.rules.stocks == 4u && rs.rules.timeMinutes == 8u);
+			BFG_CHECK(rs.ruleset.bans == 3u && rs.ruleset.dsr);
+			BFG_CHECK((rs.ruleset.starters == std::vector<uint16_t>{ 1u, 19u, 22u, 30u, 29u }));
+			BFG_CHECK((rs.ruleset.counterpicks == std::vector<uint16_t>{ 3u, 41u, 10u, 21u, 54u }));
+		}
+
+		auto sendRoomReply = [&](uint8_t curPlayers) {
+			smash4_online::MmPacket rep{};
+			rep.type = smash4_online::MmMsgType::kRoomReply;
+			rep.status = smash4_online::MatchmakingError::kOk;
+			rep.client_id = rxCreate.client_id;
+			rep.room_code = "9MAH8Q";
+			rep.local_slot = 0u;
+			rep.current_players = curPlayers;
+			rep.max_players = 4u;
+			sendMockPkt(rep, clientAddr);
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			BrawlOnlineCore::GameAliveBeat();
+		};
+		auto countOccupied = [](const BrawlOnlineCore::RoomSnapshot& rs) -> int {
+			int n = 0;
+			for (const auto& sl : rs.slots)
+				if (sl.occupied) ++n;
+			return n;
+		};
+
+		// 1/4: host alone
+		sendRoomReply(1u);
+		auto snap = BrawlOnlineCore::GetRoomSnapshot();
+		BFG_CHECK(snap.inRoom && snap.isHost && snap.code == "9MAH8Q");
+		BFG_CHECK(countOccupied(snap) == 1);
+
+		// 2/4: unsolicited RoomReply when P2 joins -> host MUST immediately see occupied=2!
+		sendRoomReply(2u);
+		snap = BrawlOnlineCore::GetRoomSnapshot();
+		BFG_CHECK(countOccupied(snap) == 2);
+		BFG_CHECK(snap.slots[0].occupied && snap.slots[1].occupied && !snap.slots[2].occupied);
+
+		// 4/4: unsolicited RoomReply when P3 & P4 join -> host sees occupied=4 with 2v2 teams [0,1,0,1]!
+		sendRoomReply(4u);
+		snap = BrawlOnlineCore::GetRoomSnapshot();
+		BFG_CHECK(countOccupied(snap) == 4);
+		BFG_CHECK(snap.slots[0].team == 0u && snap.slots[1].team == 1u &&
+		          snap.slots[2].team == 0u && snap.slots[3].team == 1u);
+
+		// 2/4: unsolicited RoomReply when P3 & P4 leave -> vacated slots cleared cleanly!
+		sendRoomReply(2u);
+		snap = BrawlOnlineCore::GetRoomSnapshot();
+		BFG_CHECK(countOccupied(snap) == 2);
+		BFG_CHECK(!snap.slots[2].occupied && snap.slots[2].name.empty());
+		BFG_CHECK(!snap.slots[3].occupied && snap.slots[3].name.empty());
+
+		BrawlOnlineCore::Shutdown();
+		ForGloryOnline::CoreBackend::SetActive(false);
+		wiiunet::udp::close_sock(mockMm);
+		fs::remove_all(tmpDir, ec);
+	}
 } // namespace
 
 int main()
@@ -1324,10 +1456,13 @@ int main()
 		std::printf("[5/6] TestHardeningP0P1Invariants...\n");
 		std::fflush(stdout);
 		TestHardeningP0P1Invariants();
-		std::printf("[6/6] TestStubbedRoomTransportAnd2v2Doubles...\n");
+		std::printf("[6/7] TestStubbedRoomTransportAnd2v2Doubles...\n");
 		std::fflush(stdout);
 		TestStubbedRoomTransportAnd2v2Doubles();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 6 SUITES PASSED\n");
+		std::printf("[7/7] TestHostRoomSlotSyncAnd4xmNovARuleset...\n");
+		std::fflush(stdout);
+		TestHostRoomSlotSyncAnd4xmNovARuleset();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 7 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

@@ -624,6 +624,25 @@ namespace
 		return false;
 	}
 
+	bool ParseCharaLmFromRawOrPacked(const std::vector<uint8_t>& raw, Smash4Online::CssHeaderLayoutMetrics& out)
+	{
+		if (Smash4Online::ParseCharaLmHeaderMetricsFromBlob(raw.data(), raw.size(), out))
+			return true;
+		for (size_t i = 0u; i + 8u < raw.size(); ++i)
+		{
+			if (raw[i] == 0x78u && (raw[i + 1u] == 0x01u || raw[i + 1u] == 0x5Eu || raw[i + 1u] == 0x9Cu || raw[i + 1u] == 0xDAu))
+			{
+				std::vector<uint8_t> dec;
+				if (InflateZlib(raw.data() + i, raw.size() - i, 0u, dec) &&
+				    Smash4Online::ParseCharaLmHeaderMetrics(dec.data(), dec.size(), out))
+				{
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
 	ImU32 FindFirstColor(const std::vector<ImU32>& cols, auto pred, ImU32 fallback)
 	{
 		for (ImU32 c : cols)
@@ -641,6 +660,9 @@ namespace
 	// ---- Module state ----
 	std::mutex g_mtx;
 	Palette g_palette{};
+	Smash4Online::CssHeaderLayoutMetrics g_cssHeaderMetrics{};
+	Smash4Online::CssChromePlan g_cssChromePlan{};
+	std::atomic<bool> g_cssMetricsProbed{ false };
 	ExtractedBitmapFont g_folkDisplay;
 	ExtractedBitmapFont g_gothicBody;
 	ExtractedBitmapFont g_gothicSmall;
@@ -649,6 +671,67 @@ namespace
 	std::atomic<bool> g_hookRegistered{ false };
 	std::atomic<bool> g_fontsRegisteredInAtlas{ false };
 	std::thread g_loaderThread;
+
+	void ProbeCharaLmHeaderMetrics(const std::unordered_map<std::string, ResEntry>* resMap,
+	                               const std::unordered_map<uint32_t, LsEntry>* lsMap)
+	{
+		Smash4Online::CssHeaderLayoutMetrics metrics{};
+		bool parsed = false;
+		const char* sourceTag = "fallback-vanilla";
+
+		// Priority 1: Active mod/patch overrides in FSC (loose .lm or packed patch archive).
+		static constexpr const char* kPatchCandidates[] = {
+			"/vol/content/patch/data/ui/lumen/chara/chara.lm",
+			"/vol/content/patch/data/ui/lumen/chara/packed",
+			"/vol/content/patch/data(us_en)/ui/lumen/chara/chara.lm",
+			"/vol/content/patch/data(us_en)/ui/lumen/chara/packed",
+		};
+		for (const char* path : kPatchCandidates)
+		{
+			if (!fsc_doesFileExist(path))
+				continue;
+			auto blob = fsc_extractFile(path);
+			if (blob && !blob->empty() && ParseCharaLmFromRawOrPacked(*blob, metrics))
+			{
+				parsed = true;
+				sourceTag = path;
+				break;
+			}
+		}
+
+		// Priority 2: Base retail dt00/dt01 packed archive via resMap/lsMap.
+		if (!parsed && resMap && lsMap)
+		{
+			std::vector<uint8_t> pack;
+			std::string packKey;
+			std::vector<uint8_t> lm;
+			if (ReadResourceBlob(*resMap, *lsMap, "/ui/lumen/chara/chara.lm",
+			                     "data/ui/lumen/chara/packed", pack, packKey, lm) &&
+			    Smash4Online::ParseCharaLmHeaderMetricsFromBlob(lm.data(), lm.size(), metrics))
+			{
+				parsed = true;
+				sourceTag = "base:/ui/lumen/chara/chara.lm";
+			}
+		}
+
+		const Smash4Online::CssChromePlan plan = Smash4Online::ResolveModAgnosticCssChromePlan(metrics);
+
+		{
+			std::lock_guard lk(g_mtx);
+			g_cssHeaderMetrics = metrics;
+			g_cssChromePlan = plan;
+		}
+		g_cssMetricsProbed.store(true, std::memory_order_release);
+
+		cemuLog_log(LogType::Force,
+			"[Smash4Theme] CSS header layout ({}, parsed={}): mode={} btn08Bg={}x{}(ng={}) line1={}x{} line2={}x{} rightMargin={:.3f}",
+			sourceTag, parsed ? 1 : 0, static_cast<unsigned>(plan.mode),
+			static_cast<int>(metrics.Btn08BgWidth()), static_cast<int>(metrics.Btn08BgHeight()),
+			metrics.btn08BgGraphicCount,
+			static_cast<int>(metrics.btn08Line1W), static_cast<int>(metrics.btn08Line1H),
+			static_cast<int>(metrics.btn08Line2W), static_cast<int>(metrics.btn08Line2H),
+			metrics.RightMarginNorm());
+	}
 
 	void ExtractPaletteFromGame(const std::unordered_map<std::string, ResEntry>& resMap,
 	                            const std::unordered_map<uint32_t, LsEntry>& lsMap,
@@ -795,6 +878,7 @@ namespace
 
 		Palette pal{};
 		ExtractPaletteFromGame(resMap, lsMap, pal);
+		ProbeCharaLmHeaderMetrics(&resMap, &lsMap);
 
 		size_t nFolk = 0, nGothicBody = 0, nGothicSmall = 0, nIcons = 0;
 		{
@@ -910,6 +994,22 @@ void RequestLoad() noexcept
 const Palette& GetPalette() noexcept
 {
 	return g_palette;
+}
+
+Smash4Online::CssHeaderLayoutMetrics GetCssHeaderLayoutMetrics() noexcept
+{
+	if (!g_cssMetricsProbed.load(std::memory_order_acquire))
+		ProbeCharaLmHeaderMetrics(nullptr, nullptr);
+	std::lock_guard lk(g_mtx);
+	return g_cssHeaderMetrics;
+}
+
+Smash4Online::CssChromePlan GetCssChromePlan() noexcept
+{
+	if (!g_cssMetricsProbed.load(std::memory_order_acquire))
+		ProbeCharaLmHeaderMetrics(nullptr, nullptr);
+	std::lock_guard lk(g_mtx);
+	return g_cssChromePlan;
 }
 
 Fonts GetFonts() noexcept

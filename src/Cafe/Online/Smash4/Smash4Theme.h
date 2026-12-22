@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Cafe/Online/Smash4/Smash4CssChromePlan.h"
+
 #include <imgui.h>
 
 #include <array>
@@ -59,6 +61,8 @@ namespace Smash4Theme
 	void RequestLoad() noexcept;
 	const Palette& GetPalette() noexcept;
 	Fonts GetFonts() noexcept;
+	Smash4Online::CssHeaderLayoutMetrics GetCssHeaderLayoutMetrics() noexcept;
+	Smash4Online::CssChromePlan GetCssChromePlan() noexcept;
 
 	// Maps short badge labels ("A", "B", "X", "Y", "L", "R", "D-Pad", "+", "-") to lumen_extra PUA codepoints.
 	ImWchar ButtonIconCodepoint(const char* label) noexcept;

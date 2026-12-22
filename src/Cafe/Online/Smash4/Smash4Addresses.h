@@ -234,6 +234,7 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kOffNothingTmpScratch = 0x10280u;    // 8-byte nothing_ctr parent handle copy
 	constexpr uint32_t kOffNothingChildScratch = 0x10290u;  // 8-byte nothing_mc child handle
 	constexpr uint32_t kOffNothingNameScratch = 0x102A0u;   // 16-byte ASCII "nothing_mc"
+	constexpr uint32_t kOffBtn08ChildHandleScratch = 0x102B0u; // 8-byte btn_08/custom strong timeline child handle
 	constexpr uint32_t kOffPopupParamScratch = 0x12000u;    // 0xAC4-byte PopupParam
 	constexpr uint32_t kScratchArenaTotalBytes = 0x13000u;  // 76 KiB total arena
 
@@ -262,6 +263,7 @@ namespace Smash4Online::Addresses
 		constexpr uint32_t VaNothingTmpScratch() const noexcept { return Resolve(kOffNothingTmpScratch); }
 		constexpr uint32_t VaNothingChildScratch() const noexcept { return Resolve(kOffNothingChildScratch); }
 		constexpr uint32_t VaNothingNameScratch() const noexcept { return Resolve(kOffNothingNameScratch); }
+		constexpr uint32_t VaBtn08ChildHandleScratch() const noexcept { return Resolve(kOffBtn08ChildHandleScratch); }
 		constexpr uint32_t VaPopupParamScratch() const noexcept { return Resolve(kOffPopupParamScratch); }
 		constexpr bool OverlapsRange(uint32_t rangeStart, uint32_t rangeSize) const noexcept
 		{
@@ -294,6 +296,15 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaLayoutCtrlGetRootHandle = 0x0309A060u;
 	constexpr uint32_t kVaLumenMcDtor = 0x03268A44u;
 	constexpr uint32_t kVaLayoutGetMovieClip = 0x0309A0B4u;
+	// Verified USA v304 DisplayList timeline lookup + strong release + DisplayObject transform APIs.
+	constexpr uint32_t kVaDisplayListGetChildAtTimelineDepth = 0x03252E48u;
+	constexpr uint32_t kVaLumenStrongRelease = 0x03266FC4u;
+	constexpr uint32_t kVaLumenSetX = 0x03267E94u;
+	constexpr uint32_t kVaLumenSetY = 0x03267F84u;
+	constexpr uint32_t kVaLumenSetScaleX = 0x03268164u;
+	constexpr uint32_t kVaLumenSetScaleY = 0x03268254u;
+	constexpr uint32_t kMovieClipDisplayListOff = 0xE4u;
+	constexpr uint32_t kDisplayListTimelineVecOff = 0x28u;
 	constexpr uint32_t kPanelNamePoolSlotBase = 96u;
 	constexpr uint32_t kPanelStatusPoolSlotBase = 100u;
 	constexpr uint32_t kVaUiSfxGlobalPtr = 0x102F7288u;

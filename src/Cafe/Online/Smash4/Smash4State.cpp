@@ -163,6 +163,7 @@ namespace Smash4Online::Detail
 	bool g_hasLumenReleaseRawRoot = false;
 	bool g_hasLumenMcGetChildByPath = false;
 	bool g_hasLayoutGetMovieClip = false;
+	bool g_hasLumenTimelineTransform = false;
 	bool g_hasNativePopup = false;
 	std::atomic<bool> g_inNativeRuleFlow{ false };
 	std::atomic<bool> g_pendingOpenNativeRules{ false };
@@ -173,6 +174,10 @@ namespace Smash4Online::Detail
 	NativePopupPurpose g_activeNativePopupPurpose = NativePopupPurpose::None;
 	std::atomic<bool> g_pendingCloseNativePopup{ false };
 	std::atomic<uint32_t> g_btn08Widget{ 0u };
+	uint32_t g_btn08LastRepurposedWidget = 0u;
+	std::string g_btn08LastRepurposedLine2;
+	std::string g_cssHeaderLine1;
+	std::string g_cssHeaderLine2;
 	std::array<uint32_t, 4> g_panelNothingCtrWidgets{};
 	uint32_t g_panelNothingCtrCount = 0u;
 	std::array<uint32_t, 4> g_panelWinWidgets{};

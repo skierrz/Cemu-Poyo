@@ -1237,6 +1237,110 @@ namespace
 		v.dl->AddText(v.tiny, hSz, ImVec2(std::round(cx), std::round(py0 + (ph - tsz.y) * 0.5f)), pal.textSecondary, tail);
 	}
 
+	void RenderModSafeZoneHeader(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	{
+		if (!s4.onOnlineCss || s4.cssChromePlan.useNativeBtn08)
+			return;
+		if (s4.cssHeaderLine1.empty() && s4.cssHeaderLine2.empty())
+			return;
+
+		const auto& pal = Pal();
+		const auto& plan = s4.cssChromePlan;
+		const ImU32 frameBlack = IM_COL32(10, 11, 14, 255);
+
+		if (plan.mode == Smash4Online::CssChromePlacementMode::TopRightSafeZone)
+		{
+			const float bx0 = std::round(v.px(plan.safeZoneX0));
+			const float by0 = std::round(v.py(plan.safeZoneY0));
+			const float bx1 = std::round(v.px(plan.safeZoneX1));
+			const float by1 = std::round(v.py(plan.safeZoneY1));
+			const float bh = std::max(36.0f * v.sc, by1 - by0);
+			const float slashDx = std::round(bh * 0.36397f); // Exact +20 deg Smash 4 CSS ribbon slash
+
+			ImVec2 poly[4] = {
+				ImVec2(bx0 + slashDx, by0),
+				ImVec2(bx1, by0),
+				ImVec2(bx1, by0 + bh),
+				ImVec2(bx0, by0 + bh),
+			};
+			v.dl->AddConvexPolyFilled(poly, 4, pal.cardFill);
+			v.dl->AddLine(ImVec2(poly[0].x + 1.0f, poly[0].y + 1.0f), ImVec2(poly[1].x - 1.0f, poly[1].y + 1.0f), pal.cardBorder, 1.0f);
+			v.dl->AddPolyline(poly, 4, frameBlack, ImDrawFlags_Closed, std::max(1.5f, 2.0f * v.sc));
+
+			const float padL = slashDx + 10.0f * v.sc;
+			const float padR = 10.0f * v.sc;
+			const float badgeSz = v.tinySz * 0.88f;
+			const float badgeW = s4.cssHeaderCanCycleVis
+				? (CalcButtonBadgeWidth(v.tiny, v.icons, badgeSz, "L") + 6.0f * v.sc)
+				: 0.0f;
+			const float contentX0 = bx0 + padL;
+			const float contentW = std::max(40.0f, (bx1 - padR - badgeW) - contentX0);
+
+			v.dl->PushClipRect(ImVec2(contentX0, by0), ImVec2(bx1 - padR, by0 + bh), true);
+			const float l1Sz = std::clamp(bh * 0.25f, 11.0f, v.tinySz);
+			float l2Sz = std::clamp(bh * 0.42f, 14.0f, v.medSz);
+			const ImVec2 l2Raw = v.big->CalcTextSizeA(l2Sz, FLT_MAX, 0.0f, s4.cssHeaderLine2.c_str());
+			if (l2Raw.x > contentW && l2Raw.x > 1.0f)
+				l2Sz = std::max(11.0f, l2Sz * (contentW / l2Raw.x));
+
+			const ImVec2 l1SzPx = v.tiny->CalcTextSizeA(l1Sz, FLT_MAX, 0.0f, s4.cssHeaderLine1.c_str());
+			const ImVec2 l2SzPx = v.big->CalcTextSizeA(l2Sz, FLT_MAX, 0.0f, s4.cssHeaderLine2.c_str());
+			const float totalH = l1SzPx.y + l2SzPx.y + 1.0f * v.sc;
+			const float yStart = std::round(by0 + (bh - totalH) * 0.5f);
+
+			if (!s4.cssHeaderLine1.empty())
+			{
+				const float x1 = std::round(contentX0 + std::max(0.0f, (contentW - l1SzPx.x) * 0.5f));
+				AddShadowText(v.dl, v.tiny, l1Sz, ImVec2(x1, yStart), pal.textSecondary, s4.cssHeaderLine1.c_str());
+			}
+			if (!s4.cssHeaderLine2.empty())
+			{
+				const float x2 = std::round(contentX0 + std::max(0.0f, (contentW - l2SzPx.x) * 0.5f));
+				AddShadowText(v.dl, v.big, l2Sz, ImVec2(x2, yStart + l1SzPx.y + 1.0f * v.sc), pal.textPrimary, s4.cssHeaderLine2.c_str());
+			}
+			v.dl->PopClipRect();
+
+			if (s4.cssHeaderCanCycleVis)
+			{
+				const float badgeH = std::ceil(badgeSz * 1.32f);
+				const float bxBadge = std::round(bx1 - padR - badgeW + 4.0f * v.sc);
+				const float byBadge = std::round(by0 + (bh - badgeH) * 0.5f);
+				DrawButtonBadge(v.dl, v.tiny, v.icons, badgeSz, ImVec2(bxBadge, byBadge), "L", pal.cardRowSel, pal.textPrimary);
+			}
+			return;
+		}
+
+		// Case C: Flush full-width Smash 4 bottom ticker strip (zero floating cards or rounded pills).
+		const float ty0 = std::round(v.py(plan.safeZoneY0));
+		const float ty1 = std::round(v.py(plan.safeZoneY1));
+		const float th = std::max(24.0f * v.sc, ty1 - ty0);
+		v.dl->AddRectFilled(ImVec2(v.gx, ty0), ImVec2(v.gx + v.gw, ty0 + th), pal.cardFill);
+		v.dl->AddLine(ImVec2(v.gx, ty0), ImVec2(v.gx + v.gw, ty0), pal.cardBorder, 1.0f);
+
+		std::string line = s4.cssHeaderLine1;
+		if (!s4.cssHeaderLine2.empty())
+		{
+			if (!line.empty()) line += "   |   ";
+			line += s4.cssHeaderLine2;
+		}
+		const float tSz = std::clamp(th * 0.52f, 12.0f, v.smallSz);
+		const ImVec2 tPx = v.small->CalcTextSizeA(tSz, FLT_MAX, 0.0f, line.c_str());
+		const float tx = std::round(v.gx + 18.0f * v.sc);
+		const float ty = std::round(ty0 + (th - tPx.y) * 0.5f);
+		AddShadowText(v.dl, v.small, tSz, ImVec2(tx, ty), pal.textPrimary, line.c_str());
+
+		if (s4.cssHeaderCanCycleVis)
+		{
+			const float badgeSz = tSz * 0.85f;
+			const float badgeH = std::ceil(badgeSz * 1.32f);
+			const float cx = tx + tPx.x + 14.0f * v.sc;
+			const float cy = std::round(ty0 + (th - badgeH) * 0.5f);
+			const float bw = DrawButtonBadge(v.dl, v.tiny, v.icons, badgeSz, ImVec2(cx, cy), "L", pal.cardRowSel, pal.textPrimary);
+			AddShadowText(v.dl, v.tiny, badgeSz, ImVec2(cx + bw + 5.0f * v.sc, std::round(ty0 + (th - badgeSz) * 0.5f)),
+				pal.textSecondary, "Visibility");
+		}
+	}
+
 	void RenderRoomRulesToast(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
 	{
 		if (s4.roomRulesToast.empty())
@@ -1338,7 +1442,8 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 
 	ImGui::PushFont(v.med);
 
-	// 1. Minimal transient room network feedback
+	// 1. Mod-agnostic CSS header fallback (no-op on Vanilla) & transient room feedback
+	RenderModSafeZoneHeader(v, s4);
 	RenderRoomRulesToast(v, s4);
 	RenderRoomKickBar(v, s4);
 

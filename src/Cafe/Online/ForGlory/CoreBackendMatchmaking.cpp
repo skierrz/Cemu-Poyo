@@ -503,9 +503,14 @@ namespace ForGloryOnline::CoreBackend
 			g_roomRulesetCatalog.push_back(MakeBuiltinRuleset(
 				"4GLORY2V2", "4Glory Doubles (Bo3)", "4Glory",
 				3u, 3u, 8u, true, false, "stage-strike", kStarters, kCounterpicks, kStrikes, 1u, true));
+			const std::vector<uint16_t> k4xmStarters{ 1u, 19u, 22u, 30u, 29u };
+			const std::vector<uint16_t> k4xmCounterpicks{ 3u, 41u, 10u, 21u, 54u };
 			g_roomRulesetCatalog.push_back(MakeBuiltinRuleset(
-				"4XM1V1", "4xM Singles (4s/8m Bo3)", "4xM",
-				3u, 4u, 8u, true, false, "stage-strike", kStarters, kCounterpicks, kStrikes, 1u, true));
+				"4XM1V1", "4xM 1.8.2 Singles (4s/8m Bo3)", "4xM",
+				3u, 4u, 8u, true, false, "stage-strike", k4xmStarters, k4xmCounterpicks, kStrikes, 3u, true));
+			g_roomRulesetCatalog.push_back(MakeBuiltinRuleset(
+				"4XM2V2", "4xM 1.8.2 Doubles (4s/8m Bo3)", "4xM",
+				3u, 4u, 8u, true, false, "stage-strike", k4xmStarters, k4xmCounterpicks, kStrikes, 3u, true));
 
 			if (g_onlineDir.empty())
 				return;
@@ -721,6 +726,8 @@ namespace ForGloryOnline::CoreBackend
 						{
 							g_room.slots[i].occupied = false;
 							g_room.slots[i].ready = false;
+							g_room.slots[i].name.clear();
+							g_room.slots[i].code.clear();
 						}
 					}
 					g_room.statusText = "Room " + g_room.code + " (" + std::to_string(curP) + "/" + std::to_string(maxP) + ")";
@@ -855,8 +862,16 @@ namespace ForGloryOnline::CoreBackend
 					}
 				}
 			}
-			ho.starters = { 1u, 2u, 20u, 29u, 30u };
-			ho.stages = { 1u, 2u, 20u, 29u, 30u, 39u, 48u };
+			if (smash4_online::derive_non_vanilla_mod_active(g_activeManifestSha256))
+			{
+				ho.starters = { 1u, 19u, 22u, 30u, 29u };
+				ho.stages = { 1u, 19u, 22u, 30u, 29u, 3u, 41u, 10u, 21u, 54u };
+			}
+			else
+			{
+				ho.starters = { 1u, 2u, 20u, 29u, 30u };
+				ho.stages = { 1u, 2u, 20u, 29u, 30u, 39u, 48u };
+			}
 
 			BrawlOnlineCore::MatchedPlayer selfP{};
 			selfP.slot = static_cast<int>(ma.local_slot);

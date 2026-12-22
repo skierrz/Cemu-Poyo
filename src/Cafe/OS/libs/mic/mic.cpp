@@ -2,6 +2,7 @@
 #include "input/InputManager.h"
 #include "audio/IAudioInputAPI.h"
 #include "config/CemuConfig.h"
+#include "config/LaunchSettings.h"
 
 enum class MIC_RESULT
 {
@@ -147,7 +148,7 @@ void micExport_MICInit(PPCInterpreter_t* hCPU)
 	const auto audio_api = IAudioInputAPI::Cubeb; // change this if more input apis get implemented
 
 	std::unique_lock lock(g_audioInputMutex);
-	if (!g_inputAudio)
+	if (!g_inputAudio && !config.input_device.empty() && !LaunchSettings::MuteAudioEnabled())
 	{
 		IAudioInputAPI::DeviceDescriptionPtr device_description;
 		if (IAudioInputAPI::IsAudioInputAPIAvailable(audio_api))

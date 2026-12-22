@@ -1,4 +1,5 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#include "Cafe/Online/Smash4/Smash4Theme.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #endif
@@ -715,6 +716,99 @@ namespace Smash4Online::Detail
 		if (ctx.gpr[3] >= 0x10000000u)
 			g_btn08Widget.store(ctx.gpr[3], std::memory_order_release);
 		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
+	// Repurposes Vanilla-compatible btn_08 ("Custom Fighters: [Wrench] ON/OFF") cleanly:
+	//   1. Hides the d=3 wrench shape via DisplayList::GetChildAtTimelineDepth + StrongRelease.
+	//   2. Expands and recenters d=1 line-2 text across the freed interior width at natural
+	//      1:1 aspect ratio without distorting btn_08's single-quad +20 deg silver bevel.
+	void ApplyNativeBtn08Repurpose(PoyoBridge::GuestHookContext& ctx, uint32_t widgetVa, const std::string& line2Utf8) noexcept
+	{
+		if (widgetVa < 0x10000000u || !g_hasLumenTimelineTransform || !g_hasLumenMcSetVisible)
+			return;
+		const auto plan = Smash4Theme::GetCssChromePlan();
+		if (!plan.useNativeBtn08 || (!plan.hideNativeBtn08Wrench && !plan.expandNativeBtn08Line2))
+			return;
+
+		{
+			std::lock_guard lk(g_mtx);
+			if (g_btn08LastRepurposedWidget == widgetVa && g_btn08LastRepurposedLine2 == line2Utf8)
+				return;
+		}
+
+		const uint32_t childHandleVa = VaBtn08ChildHandleScratch();
+		if (childHandleVa == 0u || !memory_isAddressRangeAccessible(childHandleVa, 8u) ||
+		    !memory_isAddressRangeAccessible(widgetVa + 0x24u, 8u))
+			return;
+
+		const uint32_t customMc = ReadBE32(widgetVa + 0x24u);
+		if (customMc < 0x10000000u)
+			return;
+		const uint32_t dlVa = customMc + kMovieClipDisplayListOff;
+		if (!memory_isAddressRangeAccessible(dlVa + kDisplayListTimelineVecOff, 4u))
+			return;
+		const uint32_t vecVa = ReadBE32(dlVa + kDisplayListTimelineVecOff);
+		if (vecVa < 0x10000000u || !memory_isAddressRangeAccessible(vecVa, 12u))
+			return;
+		const uint32_t begin = ReadBE32(vecVa + 4u);
+		const uint32_t end = ReadBE32(vecVa + 8u);
+		if (begin < 0x10000000u || end < begin)
+			return;
+
+		const uint32_t sr3 = ctx.gpr[3], sr4 = ctx.gpr[4], sr5 = ctx.gpr[5];
+		const double sf1 = PoyoBridge::ReadGuestFprPs0(ctx, 1u);
+
+		auto withTimelineChild = [&](uint32_t depth, auto&& fn) -> bool {
+			if ((depth + 1u) * 4u > (end - begin))
+				return false;
+			WriteBE32(childHandleVa, 0u);
+			WriteBE32(childHandleVa + 4u, 0u);
+			PoyoBridge::CallGuest(ctx, kVaDisplayListGetChildAtTimelineDepth, dlVa, childHandleVa, depth);
+			const uint32_t childObj = ReadBE32(childHandleVa);
+			if (childObj < 0x10000000u)
+				return false;
+			fn(childHandleVa);
+			// Pair DisplayList::GetChildAtTimelineDepth strictly with strong release 0x03266FC4.
+			PoyoBridge::CallGuest(ctx, kVaLumenStrongRelease, childObj);
+			return true;
+		};
+
+		bool touchedAny = false;
+		if (plan.hideNativeBtn08Wrench)
+		{
+			touchedAny |= withTimelineChild(3u, [&](uint32_t hVa) {
+				PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, hVa, 0u);
+			});
+		}
+
+		if (plan.expandNativeBtn08Line2)
+		{
+			const auto metrics = Smash4Theme::GetCssHeaderLayoutMetrics();
+			const auto tf = ComputeBtn08Line2Transform(metrics, line2Utf8);
+			touchedAny |= withTimelineChild(1u, [&](uint32_t hVa) {
+				const uint32_t gpr1[1] = { hVa };
+				const double fx[1] = { static_cast<double>(tf.posX) };
+				const double fy[1] = { static_cast<double>(tf.posY) };
+				const double fsx[1] = { static_cast<double>(tf.scaleXPct) };
+				const double fsy[1] = { static_cast<double>(tf.scaleYPct) };
+				(void)PoyoBridge::CallGuestFull(ctx, kVaLumenSetX, gpr1, 1u, fx, 1u);
+				(void)PoyoBridge::CallGuestFull(ctx, kVaLumenSetY, gpr1, 1u, fy, 1u);
+				(void)PoyoBridge::CallGuestFull(ctx, kVaLumenSetScaleX, gpr1, 1u, fsx, 1u);
+				(void)PoyoBridge::CallGuestFull(ctx, kVaLumenSetScaleY, gpr1, 1u, fsy, 1u);
+			});
+		}
+
+		ctx.gpr[3] = sr3;
+		ctx.gpr[4] = sr4;
+		ctx.gpr[5] = sr5;
+		PoyoBridge::WriteGuestFprPs0(ctx, 1u, sf1);
+
+		if (touchedAny)
+		{
+			std::lock_guard lk(g_mtx);
+			g_btn08LastRepurposedWidget = widgetVa;
+			g_btn08LastRepurposedLine2 = line2Utf8;
+		}
 	}
 
 	PoyoBridge::GuestHookAction HookPanelNothingCtrCtor(PoyoBridge::GuestHookContext& ctx, void*) noexcept

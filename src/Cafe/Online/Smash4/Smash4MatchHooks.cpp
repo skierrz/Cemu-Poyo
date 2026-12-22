@@ -1,4 +1,5 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#include "Cafe/Online/Smash4/Smash4Theme.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
@@ -631,6 +632,8 @@ namespace Smash4Online::Detail
 		bool isOnlineCss = false;
 		{
 			std::lock_guard lk(g_mtx);
+			g_btn08LastRepurposedWidget = 0u;
+			g_btn08LastRepurposedLine2.clear();
 			g_desyncDetectedInGame = false;
 			g_desyncCountdownFrames = 0;
 			g_panelNothingCtrWidgets.fill(0u);
@@ -1114,6 +1117,13 @@ namespace Smash4Online
 			g_hasLumenMcGetChildByPath = true;
 		if (PoyoBridge::VerifyGuestSig4(kVaLayoutGetMovieClip, { 0x7C0802A6u, 0x9421FFE8u, 0x93C10010u, 0x93E10014u }))
 			g_hasLayoutGetMovieClip = true;
+		g_hasLumenTimelineTransform =
+			memory_isAddressRangeAccessible(kVaDisplayListGetChildAtTimelineDepth, 16u) &&
+			memory_isAddressRangeAccessible(kVaLumenStrongRelease, 16u) &&
+			memory_isAddressRangeAccessible(kVaLumenSetX, 16u) &&
+			memory_isAddressRangeAccessible(kVaLumenSetY, 16u) &&
+			memory_isAddressRangeAccessible(kVaLumenSetScaleX, 16u) &&
+			memory_isAddressRangeAccessible(kVaLumenSetScaleY, 16u);
 		if (PoyoBridge::VerifyGuestSig4(kVaUiSfxPlay, { 0x80630000u, 0x4BFFFD84u, 0x9421FF70u, 0x7C0802A6u }))
 			g_hasUiSfxPlay = true;
 		if (PoyoBridge::VerifyGuestSig4(kVaUiSfxRelease, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x93C10008u }))
@@ -1193,6 +1203,7 @@ namespace Smash4Online
 		}
 #endif
 		SeedDefaultBrawlOnlineMsbtOverrides();
+		Smash4Theme::RequestLoad();
 
 		cemuLog_log(LogType::Force, "[Smash4Online] Armed Gameplay-Only Rollback for Smash 4 USA v304 ({}/{} sig4 hooks verified, backend={}, selfTest={})",
 			verified, std::size(kV304Hooks),

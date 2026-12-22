@@ -1,4 +1,5 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#include "Cafe/Online/Smash4/Smash4Theme.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
@@ -665,6 +666,11 @@ namespace Smash4Online
 				if (ss.alternateStages)
 					out.sssLegendText += "  |  X: Omega";
 			}
+
+			out.cssChromePlan = Smash4Theme::GetCssChromePlan();
+			out.cssHeaderLine1 = g_cssHeaderLine1;
+			out.cssHeaderLine2 = g_cssHeaderLine2;
+			out.cssHeaderCanCycleVis = out.inRoomMode && (!out.roomSnapshot.inRoom || out.roomSnapshot.isHost);
 
 			// Milestone 3: QuickChat wheel state & recent chat feed
 			std::string sentQc;

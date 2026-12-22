@@ -7,6 +7,7 @@
 // and fail closed to whole-machine rollback if any signature mismatches (4xM / Project 4 safety).
 
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
+#include "Cafe/Online/Smash4/Smash4CssChromePlan.h"
 #include "input/api/GameCube/GCPadStatus.h"
 
 #include <array>
@@ -284,6 +285,12 @@ namespace Smash4Online
 		std::string roomHostTag;
 		std::string roomBarHoverTooltip;
 		int roomKickHoldSlot = -1;
+
+		// Mod-agnostic CSS header layout & live text (driven by mounted chara.lm geometry).
+		CssChromePlan cssChromePlan{};
+		std::string cssHeaderLine1;
+		std::string cssHeaderLine2;
+		bool cssHeaderCanCycleVis = false;
 
 		// Wave 2: Ranked ping check, char-first pick, 2v2 party, Stage Select cards/DSR/hovers, desync & pause hint
 		bool inTwosPartyMode = false;

@@ -7,6 +7,7 @@
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/Online/OnlinePlugin.h"
+#include "Cafe/Online/Smash4/Smash4CssChromePlan.h"
 #include "smash4_online/adapters/engine_adapter_contract.h"
 #include "smash4_online/online_session.h"
 #include "smash4_online/persistence.h"
@@ -800,6 +801,193 @@ int main()
 		FG_CHECK(drainedCount > 0u);
 		statusStore.Reset();
 		FG_CHECK(!statusStore.WantsStatusStrip());
+	}
+
+	// 8. Validate mod-agnostic CSS header .lm parser, Case A/B/C placement, and btn_08 line-2 unsquash math.
+	{
+		using namespace Smash4Online;
+
+		// Build a minimal valid big-endian LMB binary matching real Smash 4 chara.lm structure.
+		auto buildSyntheticCharaLm = [](bool compact4xmStyle, float bgX0, float bgX1, float bgY0, float bgY1,
+		                                float tgX, float tgY, float btn08X0, float btn08X1, float btn08Y0, float btn08Y1,
+		                                float line1W, float line1H, float line2W, float line2H, bool includeWrench) {
+			std::vector<uint8_t> buf(0x40u, 0u);
+			buf[0] = 'L'; buf[1] = 'M'; buf[2] = 'B'; buf[3] = 0u;
+			auto putU32 = [](std::vector<uint8_t>& v, uint32_t x) {
+				v.push_back(static_cast<uint8_t>((x >> 24) & 0xFFu));
+				v.push_back(static_cast<uint8_t>((x >> 16) & 0xFFu));
+				v.push_back(static_cast<uint8_t>((x >> 8) & 0xFFu));
+				v.push_back(static_cast<uint8_t>(x & 0xFFu));
+			};
+			auto putU16 = [](std::vector<uint8_t>& v, uint16_t x) {
+				v.push_back(static_cast<uint8_t>((x >> 8) & 0xFFu));
+				v.push_back(static_cast<uint8_t>(x & 0xFFu));
+			};
+			auto putF32 = [&](std::vector<uint8_t>& v, float f) {
+				uint32_t bits = 0u;
+				std::memcpy(&bits, &f, sizeof(bits));
+				putU32(v, bits);
+			};
+			auto emitTag = [&](uint32_t tag, const std::vector<uint8_t>& body) {
+				putU32(buf, tag);
+				putU32(buf, static_cast<uint32_t>(body.size() / 4u));
+				buf.insert(buf.end(), body.begin(), body.end());
+			};
+
+			// 0xF001 Strings: 0="", 1="title_group", 2="bg_mc", 3="btn_08", 4="custom", 5="MmelChara_9$0", 6="MmelRule_3$0"
+			{
+				std::vector<uint8_t> b;
+				const char* strs[] = { "", "title_group", "bg_mc", "btn_08", "custom", "MmelChara_9$0", "MmelRule_3$0" };
+				putU32(b, 7u);
+				for (const char* s : strs)
+				{
+					const uint32_t sl = static_cast<uint32_t>(std::strlen(s));
+					putU32(b, sl);
+					for (uint32_t i = 0u; i < sl; ++i) b.push_back(static_cast<uint8_t>(s[i]));
+					const uint32_t padded = (sl + 4u) & ~3u;
+					for (uint32_t i = sl; i < padded; ++i) b.push_back(0u);
+				}
+				emitTag(0xF001u, b);
+			}
+			// 0xF004 Bounds: 0=line2, 1=line1
+			{
+				std::vector<uint8_t> b;
+				putU32(b, 2u);
+				putF32(b, -2.0f); putF32(b, -2.0f); putF32(b, -2.0f + line2W); putF32(b, -2.0f + line2H);
+				putF32(b, -2.0f); putF32(b, -2.0f); putF32(b, -2.0f + line1W); putF32(b, -2.0f + line1H);
+				emitTag(0xF004u, b);
+			}
+			// 0xF103 Positions: 0=(0,0), 1=(tgX,tgY), 2=(2,-8), 3=(-68,-43)
+			{
+				std::vector<uint8_t> b;
+				putU32(b, 4u);
+				putF32(b, 0.0f); putF32(b, 0.0f);
+				putF32(b, tgX); putF32(b, tgY);
+				putF32(b, 2.0f); putF32(b, -8.0f);
+				putF32(b, -68.0f); putF32(b, -43.0f);
+				emitTag(0xF103u, b);
+			}
+			auto emitShapeQuad = [&](uint32_t cid, float x0, float y0, float x1, float y1) {
+				std::vector<uint8_t> s;
+				putU32(s, cid); putU32(s, 0u); putU32(s, 0u); putU32(s, 1u);
+				emitTag(0xF022u, s);
+				std::vector<uint8_t> g;
+				putU32(g, 1u); putU16(g, 0x41u); putU16(g, 4u); putU16(g, 0u); putU16(g, 0u);
+				const float xs[4] = { x0, x1, x1, x0 };
+				const float ys[4] = { y0, y0, y1, y1 };
+				for (int i = 0; i < 4; ++i) { putF32(g, xs[i]); putF32(g, ys[i]); putF32(g, 0.0f); putF32(g, 0.0f); }
+				emitTag(0xF024u, g);
+				emitTag(0x0000u, {});
+			};
+			auto emitDynText = [&](uint32_t cid, uint32_t bid, float fontPx) {
+				std::vector<uint8_t> dt;
+				putU32(dt, cid); putU32(dt, 0u); putU32(dt, 0u); putU32(dt, 1u);
+				putU32(dt, 0u); putU32(dt, bid); putU32(dt, 0u); putU32(dt, 0u);
+				putU32(dt, 0u); putU32(dt, 0u); putU32(dt, 0u); putF32(dt, fontPx);
+				emitTag(0x0025u, dt);
+			};
+			auto emitPlace = [&](uint32_t cid, uint32_t nameIdx, uint16_t depth, uint16_t posIdx) {
+				std::vector<uint8_t> po;
+				putU32(po, cid); putU32(po, 1u); putU32(po, 0u); putU32(po, nameIdx);
+				putU16(po, 1u); putU16(po, 0u); putU16(po, depth); putU16(po, 0u);
+				putU16(po, 0u); putU16(po, 0u); putU16(po, 0x8000u); putU16(po, posIdx);
+				emitTag(0x0004u, po);
+			};
+
+			if (compact4xmStyle)
+				emitShapeQuad(709u, bgX0, bgY0, bgX1, bgY1);
+			emitShapeQuad(624u, btn08X0, btn08Y0, btn08X1, btn08Y1);
+			if (includeWrench)
+				emitShapeQuad(628u, -31.0f, -31.0f, 31.0f, 31.0f);
+			emitDynText(626u, 0u, 48.0f);
+			emitDynText(627u, 1u, 24.0f);
+
+			// Sprite 636 = custom
+			{
+				std::vector<uint8_t> sp; putU32(sp, 636u); putU32(sp, 1u); emitTag(0x0027u, sp);
+				emitPlace(624u, 0u, 0u, 0u);
+				emitPlace(626u, 5u, 1u, 2u);
+				emitPlace(627u, 6u, 2u, 3u);
+				if (includeWrench) emitPlace(628u, 0u, 3u, 0u);
+				emitTag(0x0000u, {});
+			}
+			// Sprite 637 = btn_08
+			{
+				std::vector<uint8_t> sp; putU32(sp, 637u); putU32(sp, 1u); emitTag(0x0027u, sp);
+				emitPlace(636u, 4u, 0u, 0u);
+				emitTag(0x0000u, {});
+			}
+			// Sprite 745 = title_group
+			{
+				std::vector<uint8_t> sp; putU32(sp, 745u); putU32(sp, 1u); emitTag(0x0027u, sp);
+				if (compact4xmStyle) emitPlace(709u, 2u, 0u, 0u);
+				emitPlace(637u, 3u, 2u, 0u);
+				emitTag(0x0000u, {});
+			}
+			// Sprite 816 = root
+			{
+				std::vector<uint8_t> sp; putU32(sp, 816u); putU32(sp, 1u); emitTag(0x0027u, sp);
+				emitPlace(745u, 1u, 3u, 1u);
+				emitTag(0x0000u, {});
+			}
+			emitTag(0xFF00u, {});
+			return buf;
+		};
+
+		// 8a. Corrupt/empty input fails closed cleanly.
+		CssHeaderLayoutMetrics badM{};
+		FG_CHECK(!ParseCharaLmHeaderMetrics(nullptr, 0u, badM));
+		const uint8_t junk[16] = { 1, 2, 3 };
+		FG_CHECK(!ParseCharaLmHeaderMetrics(junk, sizeof(junk), badM));
+
+		// 8b. Vanilla-style LMB -> Case A (NativeBtn08, wrench hidden, line-2 expanded, bevel NOT stretched).
+		const auto vanillaLm = buildSyntheticCharaLm(
+			false, 0.0f, 0.0f, 0.0f, 0.0f, 706.1f, 73.0f,
+			-187.0f, 155.0f, -51.0f, 51.0f, 184.0f, 30.0f, 120.0f, 52.0f, true);
+		CssHeaderLayoutMetrics vm{};
+		FG_CHECK(ParseCharaLmHeaderMetrics(vanillaLm.data(), vanillaLm.size(), vm));
+		FG_CHECK(vm.parsed && vm.Btn08BgWidth() > 340.0f && vm.btn08HasWrenchClip);
+		const auto vp = ResolveModAgnosticCssChromePlan(vm);
+		FG_CHECK(vp.mode == CssChromePlacementMode::NativeBtn08);
+		FG_CHECK(vp.useNativeBtn08 && vp.hideNativeBtn08Wrench && vp.expandNativeBtn08Line2 && !vp.btn08BgExtensible);
+
+		// Verify ComputeBtn08Line2Transform keeps natural ~1:1 aspect ratio across short/medium/long strings!
+		const auto tfShort = ComputeBtn08Line2Transform(vm, "Public");
+		const auto tfMed = ComputeBtn08Line2Transform(vm, "Private");
+		const auto tfLong = ComputeBtn08Line2Transform(vm, "Searching 0:14");
+		FG_CHECK(tfShort.effectiveAspectRatio >= 0.90f && tfShort.effectiveAspectRatio <= 1.05f);
+		FG_CHECK(tfMed.effectiveAspectRatio >= 0.90f && tfMed.effectiveAspectRatio <= 1.05f);
+		FG_CHECK(tfLong.effectiveAspectRatio >= 0.85f && tfLong.effectiveAspectRatio <= 1.05f);
+		FG_CHECK(tfLong.scaleXPct > 140.0f && tfLong.posX < -40.0f); // Reclaimed wrench space cleanly!
+		FG_CHECK(tfShort.scaleXPct < 115.0f);                        // Never horizontally stretches short text!
+
+		// 8c. 4xM-style compact centered LMB -> Case B (TopRightSafeZone, retires btn_08, zero overlap with pill).
+		const auto mod4xmLm = buildSyntheticCharaLm(
+			true, -490.0f, 490.0f, -39.0f, 39.0f, 960.0f, 73.0f,
+			0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 120.0f, 52.0f, true);
+		CssHeaderLayoutMetrics mm{};
+		FG_CHECK(ParseCharaLmHeaderMetrics(mod4xmLm.data(), mod4xmLm.size(), mm));
+		FG_CHECK(mm.parsed && mm.hasHeaderBgBounds && mm.RightMarginNorm() > 0.24f);
+		const auto mp = ResolveModAgnosticCssChromePlan(mm);
+		FG_CHECK(mp.mode == CssChromePlacementMode::TopRightSafeZone);
+		FG_CHECK(!mp.useNativeBtn08);
+		FG_CHECK(mp.safeZoneX0 > mm.HeaderRightNorm()); // Strictly clear of the centered grey pill!
+		FG_CHECK(mp.safeZoneX1 <= 0.99f && mp.safeZoneY1 > mp.safeZoneY0);
+
+		// 8d. Full-width cramped mod LMB -> Case C (BottomTickerFallback).
+		const auto fullWidthModLm = buildSyntheticCharaLm(
+			true, -920.0f, 920.0f, -40.0f, 40.0f, 960.0f, 73.0f,
+			0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 100.0f, 48.0f, true);
+		CssHeaderLayoutMetrics fm{};
+		FG_CHECK(ParseCharaLmHeaderMetrics(fullWidthModLm.data(), fullWidthModLm.size(), fm));
+		const auto fp = ResolveModAgnosticCssChromePlan(fm);
+		FG_CHECK(fp.mode == CssChromePlacementMode::BottomTickerFallback && !fp.useNativeBtn08);
+
+		// 8e. Universal btn_02 text width auto-fit.
+		FG_CHECK(FitHeaderModeLabel("Rainbow", 180.0f) == "Rainbow");
+		FG_CHECK(FitHeaderModeLabel("Rainbow", 110.0f) == "Rnbo");
+		FG_CHECK(FitHeaderModeLabel("R.Random", 110.0f) == "R.Rnd");
+		FG_CHECK(FitHeaderModeLabel("FFA", 80.0f) == "FFA");
 	}
 
 	std::printf("CemuForGloryPluginTest: ALL PASSED (%u hooks, Gems 1-4, SaveSanitizer, Persistence, Replay, 8B crossplay wire, IPC, MenuGuard, Auto/Fixed Delay, CodeCaveArena, ModalQueue, StatusSnapshot)\n",

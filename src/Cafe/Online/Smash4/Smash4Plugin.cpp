@@ -715,6 +715,9 @@ namespace Smash4Online
 				const bool showKickHold =
 					s4.onOnlineCss && s4.inRoomMode &&
 					s4.roomKickHoldSlot >= 0 && s4.roomKickHoldProgress > 0.01f;
+				const bool showModCssHeader =
+					s4.onOnlineCss && !s4.cssChromePlan.useNativeBtn08 &&
+					(!s4.cssHeaderLine1.empty() || !s4.cssHeaderLine2.empty());
 				return showInMatchPill ||
 				       s4.inPracticeQueue ||
 				       s4.desyncDetectedInGame ||
@@ -724,7 +727,8 @@ namespace Smash4Online
 				       !s4.quickChatBanner.empty() ||
 				       !s4.recentChatLines.empty() ||
 				       !s4.roomRulesToast.empty() ||
-				       showKickHold;
+				       showKickHold ||
+				       showModCssHeader;
 			}
 
 			void PrepareOverlay(bool padView, float presentX, float presentY,

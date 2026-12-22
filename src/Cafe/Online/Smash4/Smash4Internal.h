@@ -69,6 +69,7 @@ namespace Smash4Online::Detail
 	inline uint32_t VaNothingTmpScratch() noexcept { return ResolveScratchVa(kOffNothingTmpScratch); }
 	inline uint32_t VaNothingChildScratch() noexcept { return ResolveScratchVa(kOffNothingChildScratch); }
 	inline uint32_t VaNothingNameScratch() noexcept { return ResolveScratchVa(kOffNothingNameScratch); }
+	inline uint32_t VaBtn08ChildHandleScratch() noexcept { return ResolveScratchVa(kOffBtn08ChildHandleScratch); }
 	inline uint32_t VaPopupParamScratch() noexcept { return ResolveScratchVa(kOffPopupParamScratch); }
 
 	inline bool IsForGloryMode() noexcept
@@ -383,6 +384,7 @@ namespace Smash4Online::Detail
 	extern bool g_hasLumenReleaseRawRoot;
 	extern bool g_hasLumenMcGetChildByPath;
 	extern bool g_hasLayoutGetMovieClip;
+	extern bool g_hasLumenTimelineTransform;
 	extern bool g_hasNativePopup;
 	extern std::atomic<bool> g_inNativeRuleFlow;
 	extern std::atomic<bool> g_pendingOpenNativeRules;
@@ -392,6 +394,10 @@ namespace Smash4Online::Detail
 	extern NativePopupPurpose g_activeNativePopupPurpose;
 	extern std::atomic<bool> g_pendingCloseNativePopup;
 	extern std::atomic<uint32_t> g_btn08Widget;
+	extern uint32_t g_btn08LastRepurposedWidget;
+	extern std::string g_btn08LastRepurposedLine2;
+	extern std::string g_cssHeaderLine1;
+	extern std::string g_cssHeaderLine2;
 	extern std::array<uint32_t, 4> g_panelNothingCtrWidgets;
 	extern uint32_t g_panelNothingCtrCount;
 	extern std::array<uint32_t, 4> g_panelWinWidgets;
@@ -627,7 +633,7 @@ namespace Smash4Online::Detail
 	uint64_t ComputeMatchSetupKey(const MatchSetup& setup, uint8_t gcSlotMask) noexcept;
 	void WriteCssRuleBlock(bool writeTeamBattle, bool teamBattle, uint8_t stockCount, uint8_t timeMinutes,
 	                       bool teamAttack, bool pauseEnabled, uint8_t style = 1u, uint8_t damageRatio = 10u,
-	                       bool scoreDisplay = false, bool damageGauge = true) noexcept;
+	                       bool scoreDisplay = false, bool damageGauge = true, uint8_t handicapMode = 0u) noexcept;
 	bool GetRoomRuleOverridesForMatch(uint8_t& styleOut, uint8_t& damageRatioOut, uint8_t& itemFreqOut,
 	                                  bool& scoreDispOut, bool& damageGaugeOut, bool& pauseNormOut) noexcept;
 	void InjectPreBuildMatchSetup(const MatchSetup& setup) noexcept;
@@ -668,6 +674,7 @@ namespace Smash4Online::Detail
 	void DrainAndPollNativePopup(PoyoBridge::GuestHookContext& ctx) noexcept;
 	void UpdateSceneNameFromGuestArg(uint32_t strPtr) noexcept;
 	void HidePanelNothingCtrNative(PoyoBridge::GuestHookContext& ctx, uint32_t w) noexcept;
+	void ApplyNativeBtn08Repurpose(PoyoBridge::GuestHookContext& ctx, uint32_t widgetVa, const std::string& line2Utf8) noexcept;
 	bool ShouldHidePanelPrompt(int slotIdx, bool inRoom);
 	PoyoBridge::GuestHookAction HookReturnZero(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookReturnOne(PoyoBridge::GuestHookContext& ctx, void*) noexcept;

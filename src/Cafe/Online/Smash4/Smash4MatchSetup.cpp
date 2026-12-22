@@ -196,12 +196,12 @@ namespace Smash4Online::Detail
 
 	void WriteCssRuleBlock(bool writeTeamBattle, bool teamBattle, uint8_t stockCount, uint8_t timeMinutes,
 	                       bool teamAttack, bool pauseEnabled, uint8_t style, uint8_t damageRatio,
-	                       bool scoreDisplay, bool damageGauge) noexcept
+	                       bool scoreDisplay, bool damageGauge, uint8_t handicapMode) noexcept
 	{
 		if (writeTeamBattle)
 			WriteU8(kVaCssSelectionBlock + 0x458u, teamBattle ? 1u : 0u);
-		WriteU8(kVaCssSelectionBlock + 0x459u, 0u); // customs off
-		WriteU8(kVaCssSelectionBlock + 0x45Au, 0u); // handicap off
+		WriteU8(kVaCssSelectionBlock + 0x459u, handicapMode); // handicap_mode: 0=Off, 1=Auto, 2=On/Custom
+		WriteU8(kVaCssSelectionBlock + 0x45Au, 0u);           // custom_fighters: Off
 		WriteU8(kVaCssSelectionBlock + 0x45Bu, style); // ruleMode: 0=Time, 1=Stock, 2=Coin
 		WriteU8(kVaCssSelectionBlock + 0x45Cu, damageRatio); // launchRate (x10: 5..20)
 		WriteBE32(kVaCssSelectionBlock + 0x460u, static_cast<uint32_t>(stockCount)); // Stock count (BE32!)
@@ -223,6 +223,12 @@ namespace Smash4Online::Detail
 		bool damageGauge = true;
 		bool pauseEnabled = setup.pauseEnabled;
 		(void)GetRoomRuleOverridesForMatch(style, damageRatio, itemFreq, scoreDisplay, damageGauge, pauseEnabled);
+		uint8_t handicapMode = 0u;
+		uint16_t maxHandicapPct = 0u;
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+			ForGloryOnline::Extensions::GetDefaultOnlineHandicapPolicy(handicapMode, maxHandicapPct);
+#endif
 
 		// 1. Ruleset (live +0x00 and backup +0x4C pair inside appState)
 		for (const uint32_t off : { kAppRuleLiveOff, kAppRuleBackupOff })
@@ -231,10 +237,10 @@ namespace Smash4Online::Detail
 			WriteU8(r + 0x00u, style);
 			WriteU8(r + 0x01u, setup.timeMinutes);
 			WriteU8(r + 0x02u, setup.stockCount);
-			WriteU8(r + 0x03u, 0u); // Customs off
+			WriteU8(r + 0x03u, handicapMode); // Handicap mode: 0=Off (Vanilla), 2=On/Custom (4xM 1.8.2)
 			WriteU8(r + 0x04u, damageRatio);
 			WriteU8(r + 0x05u, 0u); // Stage choice: Choose
-			WriteU8(r + 0x06u, 0u); // Handicap off
+			WriteU8(r + 0x06u, 0u); // Custom Fighters off
 			WriteU8(r + 0x0Au, setup.timeMinutes);
 			WriteU8(r + 0x0Bu, setup.teamAttack ? 1u : 0u);
 			WriteU8(r + 0x0Cu, pauseEnabled ? 1u : 0u);
@@ -253,7 +259,7 @@ namespace Smash4Online::Detail
 		// Regular 4-Player Smash mode (0x01) in appState+0x68 (0x104882A8)
 		WriteBE32(kVaGlobalModeId, 0x01u);
 		WriteCssRuleBlock(true, setup.teamBattle, setup.stockCount, setup.timeMinutes, setup.teamAttack,
-			pauseEnabled, style, damageRatio, scoreDisplay, damageGauge);
+			pauseEnabled, style, damageRatio, scoreDisplay, damageGauge, handicapMode);
 		g_activeMatchPauseEnabled.store(pauseEnabled, std::memory_order_release);
 
 		// 2. CSS selection block (0x1048BDCC): 8 x 0x80 slots + stage vote + selected_stage (+0x470)
@@ -277,7 +283,21 @@ namespace Smash4Online::Detail
 			const auto& p = setup.players[slot];
 			if (p.active && p.fighterId != 0xFF)
 			{
-				WriteU8(sb + 0x18u + 0x00u, 0u); // handicap
+				uint8_t slotHandicapIdx = 0u;
+				uint16_t slotHandicapDmg = 0u;
+				if (!setup.startNetSession && handicapMode == 2u && maxHandicapPct > 0u)
+				{
+					const uint8_t rawIdx = ReadU8(sb + 0x18u + 0x00u);
+#if defined(ENABLE_4GLORY_PLUGIN)
+					slotHandicapIdx = smash4_online::guest_layout::clamp_handicap_idx(rawIdx, maxHandicapPct);
+					slotHandicapDmg = smash4_online::guest_layout::handicap_damage_for_idx(slotHandicapIdx);
+#else
+					slotHandicapIdx = (rawIdx > 3u) ? 3u : rawIdx;
+					slotHandicapDmg = static_cast<uint16_t>(slotHandicapIdx * 10u);
+#endif
+				}
+				WriteU8(sb + 0x18u + 0x00u, slotHandicapIdx);
+				WriteBE16(kVaCssSelectionBlock + 0x448u + slot * 2u, slotHandicapDmg);
 				WriteU8(sb + 0x18u + 0x01u, p.isCpu ? p.cpuLevel : 0u);
 				WriteU8(sb + 0x18u + 0x02u, p.fighterId); // display fighterId
 				WriteU8(sb + 0x18u + 0x04u, p.costumeId); // display costumeId
@@ -333,6 +353,25 @@ namespace Smash4Online::Detail
 			if (!p.isCpu && p.padSlot >= 0)
 				WriteU8(mpBase + 0x09u, static_cast<uint8_t>(p.padSlot));
 			WriteU8(mpBase + 0x26u, 120u); // default keyconfig idx so sub_030195F8 never dereferences stale local SaveData before HookSetSlotKeyConfig
+			{
+				uint8_t handicapMode = 0u;
+				uint16_t maxHandicapPct = 0u;
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (IsForGloryMode())
+					ForGloryOnline::Extensions::GetDefaultOnlineHandicapPolicy(handicapMode, maxHandicapPct);
+#endif
+				const uint16_t curDmg = ReadBE16(mpBase + 0x32u);
+				uint16_t safeDmg = 0u;
+				if (!setup.startNetSession && handicapMode == 2u && maxHandicapPct > 0u)
+				{
+#if defined(ENABLE_4GLORY_PLUGIN)
+					safeDmg = smash4_online::guest_layout::clamp_handicap_damage(curDmg, maxHandicapPct);
+#else
+					safeDmg = (curDmg > maxHandicapPct) ? maxHandicapPct : curDmg;
+#endif
+				}
+				WriteBE16(mpBase + 0x32u, safeDmg);
+			}
 			WriteUtf16BeNametag(mpBase, p.nametag);
 		}
 		// Re-seed Master PRNG right before MeleeScene consumes it in BattleScene::InitMatchAndSeed

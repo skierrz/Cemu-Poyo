@@ -584,6 +584,20 @@ namespace ForGloryOnline::Extensions
 		outPauseAllowed = cfg.pause_allowed;
 	}
 
+	void GetDefaultOnlineHandicapPolicy(uint8_t& outHandicapMode, uint16_t& outMaxHandicapPct) noexcept
+	{
+		outHandicapMode = smash4_online::guest_layout::kHandicapModeOff;
+		outMaxHandicapPct = 0u;
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return;
+		const auto cfg = st.modRuleset.config();
+		if (!st.modRuleset.is_overlay_active() && cfg.mod_key == "vanilla")
+			return;
+		outHandicapMode = cfg.handicap_mode;
+		outMaxHandicapPct = cfg.max_handicap_pct;
+	}
+
 	void SetModRulesetSuspendedForOnlineRoom(bool suspended) noexcept
 	{
 		auto& st = State();
@@ -692,7 +706,9 @@ namespace ForGloryOnline::Extensions
 			vis = smash4_online::stage_strike::parse_ranked_opponent_visibility(visEnv);
 		st.rankedSss.set_player_card_inputs(p1, p2, vis);
 
-		const auto cfg = smash4_online::stage_strike::RankedStageRulesetConfig::default_smash4_competitive();
+		const auto cfg = st.modRuleset.is_overlay_active()
+			? st.modRuleset.config().to_ranked_stage_ruleset_config()
+			: smash4_online::stage_strike::RankedStageRulesetConfig::default_smash4_competitive();
 		return st.rankedSss.begin_strike_set(cfg, sessionSeed, localSide, false);
 	}
 

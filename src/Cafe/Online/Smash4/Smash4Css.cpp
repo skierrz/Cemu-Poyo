@@ -1,4 +1,5 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#include "Cafe/Online/Smash4/Smash4Theme.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #endif
@@ -249,11 +250,14 @@ namespace Smash4Online::Detail
 		uint8_t defMins = 6u;
 		bool defTeamAtk = true;
 		bool defPauseNorm = false;
+		uint8_t handicapMode = 0u;
+		uint16_t maxHandicapPct = 0u;
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
 		{
 			ForGloryOnline::Extensions::SetModRulesetSuspendedForOnlineRoom(isRoom);
 			ForGloryOnline::Extensions::GetDefaultOnlineRules(defStocks, defMins, defTeamAtk, defPauseNorm);
+			ForGloryOnline::Extensions::GetDefaultOnlineHandicapPolicy(handicapMode, maxHandicapPct);
 		}
 #endif
 		const uint8_t style = isRoom ? rules.style : 1u;
@@ -272,10 +276,10 @@ namespace Smash4Online::Detail
 			WriteU8(r + 0x00u, style);
 			WriteU8(r + 0x01u, mins);
 			WriteU8(r + 0x02u, stocks);
-			WriteU8(r + 0x03u, 0u); // Custom Fighters Off
+			WriteU8(r + 0x03u, handicapMode); // Handicap mode: 0=Off (Vanilla), 2=On/Custom (4xM 1.8.2)
 			WriteU8(r + 0x04u, dmgRatio);
 			WriteU8(r + 0x05u, 0u); // Stage choice: Choose
-			WriteU8(r + 0x06u, 0u); // Handicap Off
+			WriteU8(r + 0x06u, 0u); // Custom Fighters Off
 			WriteU8(r + 0x0Au, mins);
 			WriteU8(r + 0x0Bu, teamAtk ? 1u : 0u);
 			WriteU8(r + 0x0Cu, pauseNorm ? 1u : 0u);
@@ -292,7 +296,25 @@ namespace Smash4Online::Detail
 			WriteBE32(kVaAppState + 0xF0u, 0u);
 		}
 		WriteBE32(kVaGlobalModeId, 0x01u);
-		WriteCssRuleBlock(!isRoom, false, stocks, mins, teamAtk, pauseNorm, style, dmgRatio, scoreDisp, dmgGauge);
+		WriteCssRuleBlock(!isRoom, false, stocks, mins, teamAtk, pauseNorm, style, dmgRatio, scoreDisp, dmgGauge, handicapMode);
+		if (handicapMode == 2u && maxHandicapPct > 0u)
+		{
+			// Enforce legal handicap cap (e.g. 4xM 1.8.2 <= 30% / idx <= 3, blocking >= 40% Turbo Mode).
+			for (uint32_t slot = 0u; slot < 8u; ++slot)
+			{
+				const uint32_t sb = kVaCssSelectionBlock + slot * kCssSlotStride;
+				const uint8_t curIdx = ReadU8(sb + 0x18u + 0x00u);
+#if defined(ENABLE_4GLORY_PLUGIN)
+				const uint8_t clampedIdx = smash4_online::guest_layout::clamp_handicap_idx(curIdx, maxHandicapPct);
+				const uint16_t clampedDmg = smash4_online::guest_layout::handicap_damage_for_idx(clampedIdx);
+#else
+				const uint8_t clampedIdx = (curIdx > 3u) ? 3u : curIdx;
+				const uint16_t clampedDmg = static_cast<uint16_t>(clampedIdx * 10u);
+#endif
+				WriteU8(sb + 0x18u + 0x00u, clampedIdx);
+				WriteBE16(kVaCssSelectionBlock + 0x448u + slot * 2u, clampedDmg);
+			}
+		}
 
 		if (clearRemoteSlots)
 		{
@@ -340,6 +362,11 @@ namespace Smash4Online::Detail
 				transientErr = g_onlineCssTransientError;
 		}
 
+		const auto cssHeaderMetrics = Smash4Theme::GetCssHeaderLayoutMetrics();
+		const auto cssChromePlan = Smash4Theme::GetCssChromePlan();
+		std::string publishedHeaderLine1;
+		std::string publishedHeaderLine2;
+
 		if (inRoom)
 		{
 			const auto rm = GetEffectiveRoomSnapshot();
@@ -354,6 +381,7 @@ namespace Smash4Online::Detail
 			case BrawlOnlineCore::RoomTeamsMode::RandomTeams:   tmStr = "Random"; break;
 			case BrawlOnlineCore::RoomTeamsMode::RainbowRandom: tmStr = "R.Random"; break;
 			}
+			const std::string fittedModeStr = FitHeaderModeLabel(tmStr, cssHeaderMetrics.btn02TextW);
 			const char* visStr = "Public";
 			switch (activeVis)
 			{
@@ -369,22 +397,34 @@ namespace Smash4Online::Detail
 			else if (rm.joining)
 				roomRuleTitle = "Joining...";
 
+			publishedHeaderLine1 = roomRuleTitle;
+			publishedHeaderLine2 = visStr;
+
 			const std::string subLabel = !transientErr.empty()
 				? transientErr
 				: (roomReady ? "READY - B/Z TO CANCEL" : "PRESS START TO READY");
 
 			// Verified live CSS Lumen bindings (re-queried every frame at 0x02892064!):
 			// - MmelChara_36 / 38 -> btn_02 (left red pill: FFA/Teams/Rainbow/Random)
-			// - MmelRule_3        -> btn_08 line 1 (top-right: Room Code / Invite)
-			// - MmelChara_9       -> btn_08 line 2 (top-right bold: Public/Friends/Invite/Private)
+			// - MmelRule_3        -> btn_08 line 1 (only when native btn_08 is standalone!)
+			// - MmelChara_9       -> btn_08 line 2 (only when native btn_08 is standalone!)
 			// - MmelChara_46      -> empty panel bottom pill ("Open Slot")
 			// - MmelChara_57/176  -> empty panel controller & GamePad sub-label
-			SetMsbtOverride("MmelChara_36", tmStr);
-			SetMsbtOverride("MmelChara_37", tmStr);
-			SetMsbtOverride("MmelChara_38", tmStr);
-			SetMsbtOverride("MmelRule_3", roomRuleTitle);
-			SetMsbtOverride("MmelChara_9", visStr);
-			SetMsbtOverride("MmelChara_10", visStr);
+			SetMsbtOverride("MmelChara_36", fittedModeStr);
+			SetMsbtOverride("MmelChara_37", fittedModeStr);
+			SetMsbtOverride("MmelChara_38", fittedModeStr);
+			if (cssChromePlan.useNativeBtn08)
+			{
+				SetMsbtOverride("MmelRule_3", roomRuleTitle);
+				SetMsbtOverride("MmelChara_9", visStr);
+				SetMsbtOverride("MmelChara_10", visStr);
+			}
+			else
+			{
+				ClearMsbtOverride("MmelRule_3");
+				ClearMsbtOverride("MmelChara_9");
+				ClearMsbtOverride("MmelChara_10");
+			}
 			SetMsbtOverride("MmelChara_46", "Open Slot");
 			SetMsbtOverride("MmelChara_57", subLabel);
 			SetMsbtOverride("MmelChara_176", subLabel);
@@ -489,9 +529,7 @@ namespace Smash4Online::Detail
 				const uint32_t sec = (startedAt.time_since_epoch().count() > 0)
 					? static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - startedAt).count())
 					: 0u;
-				char sbuf[80]{};
-				std::snprintf(sbuf, sizeof(sbuf), "SEARCHING... (%u:%02u)  B/Z: CANCEL", sec / 60u, sec % 60u);
-				bannerTxt = sbuf;
+				bannerTxt.clear();
 				char s2buf[48]{};
 				std::snprintf(s2buf, sizeof(s2buf), "Searching %u:%02u", sec / 60u, sec % 60u);
 				btn08Line2 = s2buf;
@@ -511,15 +549,27 @@ namespace Smash4Online::Detail
 				bannerTxt = "PRESS START TO SEARCH";
 				btn08Line2 = "Press START";
 			}
-			SetMsbtOverride("MmelChara_9", btn08Line2);
-			SetMsbtOverride("MmelChara_10", btn08Line2);
-			SetMsbtOverride("MmelRule_3", btn08Line1);
+			publishedHeaderLine1 = btn08Line1;
+			publishedHeaderLine2 = btn08Line2;
+			if (cssChromePlan.useNativeBtn08)
+			{
+				SetMsbtOverride("MmelChara_9", btn08Line2);
+				SetMsbtOverride("MmelChara_10", btn08Line2);
+				SetMsbtOverride("MmelRule_3", btn08Line1);
+			}
+			else
+			{
+				ClearMsbtOverride("MmelChara_9");
+				ClearMsbtOverride("MmelChara_10");
+				ClearMsbtOverride("MmelRule_3");
+			}
 			SetMsbtOverride("MmelRule_2", ruleBuf);
 			SetMsbtOverride("MmelChara_4", ruleBuf);
 			SetMsbtOverride("MmelChara_5", ruleBuf);
-			SetMsbtOverride("MmelChara_36", modeTitle);
-			SetMsbtOverride("MmelChara_37", modeTitle);
-			SetMsbtOverride("MmelChara_38", modeTitle);
+			const std::string fitted1v1Mode = FitHeaderModeLabel(modeTitle, cssHeaderMetrics.btn02TextW);
+			SetMsbtOverride("MmelChara_36", fitted1v1Mode);
+			SetMsbtOverride("MmelChara_37", fitted1v1Mode);
+			SetMsbtOverride("MmelChara_38", fitted1v1Mode);
 			const std::string p2PillText = inTwos ? std::string("A: Enter Code")
 				: (locked ? std::string("Searching...")
 				: ((cpActive && !cpPeerName.empty()) ? cpPeerName
@@ -531,6 +581,8 @@ namespace Smash4Online::Detail
 		}
 		{
 			std::lock_guard lk(g_mtx);
+			g_cssHeaderLine1 = std::move(publishedHeaderLine1);
+			g_cssHeaderLine2 = std::move(publishedHeaderLine2);
 			g_cssLumenTextDirty = true;
 			g_cssMsbtRefreshPending = false;
 			g_cssHadTransientErrRendered = !transientErr.empty();
@@ -705,21 +757,27 @@ namespace Smash4Online::Detail
 		// Switch title_group/bg_mc to native Online header background ("bg_2")!
 		PoyoBridge::CallGuest(ctx, 0x020499B8u, cssThis);
 
+		const auto cssChromePlan = Smash4Theme::GetCssChromePlan();
+
 		if (inRoom)
 		{
 			// 4-Panel Room CSS: 1 local hand cursor (P1), 4 player panels (type_1), native Online bg_2 header,
-			// clickable FFA/Teams (btn_02), Room Rules (btn_03 -> native RuleSequenceScene), Room Visibility (btn_08); stepper hidden natively!
+			// clickable FFA/Teams (btn_02), Room Rules (btn_03 -> native RuleSequenceScene), and native btn_08
+			// ONLY when the active mounted chara.lm preserves a standalone 2-line btn_08 (Case A).
+			// On compact/modded headers (Case B/C), btn_08 is retired cleanly to avoid wrench/overflow collisions.
 			WriteBE32(cssThis + 0x154u, 1u); // 1 local cursor (P1 only!)
 			WriteBE32(cssThis + 0x158u, 4u); // 4 panels (Room slots 1-4)
 			PoyoBridge::CallGuest(ctx, 0x02047658u, cssThis, 1u); // btn_02 -> Teams mode toggle (hooked in 0x028AD898)
 			PoyoBridge::CallGuest(ctx, 0x020479C4u, cssThis);     // btn_03 -> native Smash 4 Rules (hooked in 0x02049DF0)
-			PoyoBridge::CallGuest(ctx, 0x02048A78u, cssThis);     // btn_08 -> Room visibility toggle (hooked in 0x028AB1B8)
+			if (cssChromePlan.useNativeBtn08)
+				PoyoBridge::CallGuest(ctx, 0x02048A78u, cssThis); // btn_08 -> Room visibility toggle (hooked in 0x028AB1B8)
 			PoyoBridge::CallGuest(ctx, 0x0204959Cu, cssThis, 0u); // type_1 -> native 4-panel Room layout!
 			{
 				std::lock_guard lk(g_mtx);
-				g_cssOfflineBtnSuppressedHits += 1; // stepper hidden natively
+				g_cssOfflineBtnSuppressedHits += cssChromePlan.useNativeBtn08 ? 1 : 2;
 			}
-			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Native Room CSS layout built (bg_2 + btn_02/03/08 + type_1 4-panel)");
+			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Native Room CSS layout built (bg_2 + btn_02/03 + btn_08={} + type_1 4-panel)",
+				cssChromePlan.useNativeBtn08 ? 1 : 0);
 		}
 		else
 		{
@@ -731,13 +789,15 @@ namespace Smash4Online::Detail
 			WriteU8(cssThis + 0x360u, 1u);
 			PoyoBridge::CallGuest(ctx, 0x0204772Cu, cssThis, 1u); // non-clickable btn_02 (Smash)
 			PoyoBridge::CallGuest(ctx, 0x02047C54u, cssThis);     // non-clickable btn_03 (Stock)
-			PoyoBridge::CallGuest(ctx, 0x02048A78u, cssThis);     // visible top-right btn_08 (Elo/Code + Status; click blocked in HookCssBtn08Click, wrench hidden!)
+			if (cssChromePlan.useNativeBtn08)
+				PoyoBridge::CallGuest(ctx, 0x02048A78u, cssThis); // visible top-right btn_08 (wrench hidden, line 2 expanded!)
 			PoyoBridge::CallGuest(ctx, 0x0204964Cu, cssThis, 0u); // type_3 -> native 2-panel 1v1 layout (NO P3/P4!)
 			{
 				std::lock_guard lk(g_mtx);
-				g_cssOfflineBtnSuppressedHits += 3; // offline btn_02/03 click, stepper & Custom Fighters all omitted natively
+				g_cssOfflineBtnSuppressedHits += 3;
 			}
-			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Native 1v1 Online CSS layout built (bg_2 + display-only badges + type_3 2-panel)");
+			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Native 1v1 Online CSS layout built (bg_2 + display-only badges + btn_08={} + type_3 2-panel)",
+				cssChromePlan.useNativeBtn08 ? 1 : 0);
 		}
 
 		ctx.gpr[3] = savedR3;
@@ -2067,6 +2127,13 @@ namespace Smash4Online::Detail
 				ctx.gpr[4] = sr4;
 				ctx.gpr[5] = sr5;
 				ctx.gpr[6] = sr6;
+
+				std::string line2Copy;
+				{
+					std::lock_guard lk(g_mtx);
+					line2Copy = g_cssHeaderLine2;
+				}
+				ApplyNativeBtn08Repurpose(ctx, g_btn08Widget.load(std::memory_order_acquire), line2Copy);
 			}
 
 			// Immediate Game 1 live coin-drop broadcast so peers see "Choosing..." right away!
@@ -2162,6 +2229,13 @@ namespace Smash4Online::Detail
 				ctx.gpr[4] = sr4;
 				ctx.gpr[5] = sr5;
 				ctx.gpr[6] = sr6;
+
+				std::string line2Copy;
+				{
+					std::lock_guard lk(g_mtx);
+					line2Copy = g_cssHeaderLine2;
+				}
+				ApplyNativeBtn08Repurpose(ctx, g_btn08Widget.load(std::memory_order_acquire), line2Copy);
 			}
 			if (cssF >= 20u && panelDoc >= 0x10000000u && memory_isAddressRangeAccessible(panelDoc, 16))
 			{

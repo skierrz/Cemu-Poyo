@@ -6,6 +6,7 @@
 #include "DirectSoundAPI.h"
 #endif
 #include "config/CemuConfig.h"
+#include "config/LaunchSettings.h"
 #if HAS_CUBEB
 #include "CubebAPI.h"
 #endif
@@ -106,6 +107,9 @@ AudioAPIPtr IAudioAPI::CreateDeviceFromConfig(AudioType type, sint32 rate, sint3
 
 AudioAPIPtr IAudioAPI::CreateDeviceFromConfig(AudioType type, sint32 rate, sint32 channels, sint32 samples_per_block, sint32 bits_per_sample)
 {
+	if (LaunchSettings::MuteAudioEnabled())
+		return {};
+
 	AudioAPIPtr audioAPIDev;
 
 	auto& config = GetConfig();
@@ -119,10 +123,28 @@ AudioAPIPtr IAudioAPI::CreateDeviceFromConfig(AudioType type, sint32 rate, sint3
 	IAudioAPI::DeviceDescriptionPtr device_description;
 	if (IAudioAPI::IsAudioAPIAvailable(audio_api))
 	{
-		auto devices = IAudioAPI::GetDevices(audio_api);
-		const auto it = std::find_if(devices.begin(), devices.end(), [&selectedDevice](const auto& d) { return d->GetIdentifier() == selectedDevice; });
-		if (it != devices.end())
-			device_description = *it;
+#if HAS_CUBEB
+		// Fast-path Cubeb "default" straight to devid=nullptr without enumerating/activating
+		// every WASAPI endpoint on the host (avoids waking Bluetooth HFP or probing unrelated devices).
+		if (audio_api == Cubeb && selectedDevice == L"default")
+		{
+			device_description = std::make_shared<CubebAPI::CubebDeviceDescription>(nullptr, "default", L"Default Device");
+		}
+		else
+#endif
+		{
+			auto devices = IAudioAPI::GetDevices(audio_api);
+			const auto it = std::find_if(devices.begin(), devices.end(), [&selectedDevice](const auto& d) { return d->GetIdentifier() == selectedDevice; });
+			if (it != devices.end())
+				device_description = *it;
+#if HAS_CUBEB
+			else if (audio_api == Cubeb)
+			{
+				cemuLog_log(LogType::Force, "audio: configured Cubeb device unavailable; falling back to system default output");
+				device_description = std::make_shared<CubebAPI::CubebDeviceDescription>(nullptr, "default", L"Default Device");
+			}
+#endif
+		}
 	}
 	if (!device_description)
 		throw std::runtime_error("failed to find selected device while trying to create audio device");
