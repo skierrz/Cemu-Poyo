@@ -1,7 +1,39 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
+#endif
 
 namespace Smash4Online::Detail
 {
+	std::optional<std::string> ConfigureGameplayNetForActiveEngine(const BrawlOnlineCore::MatchHandover& ho, uint8_t gcMask)
+	{
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+		{
+			std::string err;
+			if (!ForGloryOnline::CoreBackend::ConfigureWiiuNetHandover(ho, gcMask, &err))
+				return err.empty() ? std::string("4Glory WiiuNet handover configure failed") : err;
+			Rollback::SetTransportAdapter(ForGloryOnline::CoreBackend::GetTransportAdapter());
+			return std::nullopt;
+		}
+#endif
+		std::vector<Rollback::GameplayNetPeer> peers;
+		peers.reserve(ho.players.size());
+		for (const auto& p : ho.players)
+		{
+			Rollback::GameplayNetPeer gp{};
+			gp.slot = p.slot;
+			gp.isLocal = p.isLocal;
+			gp.host = p.endpointIp;
+			gp.port = p.endpointPort;
+			gp.host6 = p.endpointIp6;
+			gp.port6 = p.endpointPort6;
+			gp.name = p.displayName;
+			gp.code = p.connectCode;
+			peers.push_back(std::move(gp));
+		}
+		return Rollback::ConfigureGameplayNetHandover(ho.localSlot, ho.localPort, peers, -1, gcMask != 0u, gcMask);
+	}
 	struct alignas(4) StageStrikePacket
 	{
 		char magic[4];            // "S4SS"
@@ -412,23 +444,8 @@ namespace Smash4Online::Detail
 		}
 		else
 		{
-			std::vector<Rollback::GameplayNetPeer> peers;
-			peers.reserve(ho.players.size());
-			for (const auto& p : ho.players)
-			{
-				Rollback::GameplayNetPeer gp{};
-				gp.slot = p.slot;
-				gp.isLocal = p.isLocal;
-				gp.host = p.endpointIp;
-				gp.port = p.endpointPort;
-				gp.host6 = p.endpointIp6;
-				gp.port6 = p.endpointPort6;
-				gp.name = p.displayName;
-				gp.code = p.connectCode;
-				peers.push_back(std::move(gp));
-			}
 			const uint8_t gcMask = g_gcSlotMask.load(std::memory_order_acquire);
-			if (auto err = Rollback::ConfigureGameplayNetHandover(ho.localSlot, ho.localPort, peers, -1, gcMask != 0u, gcMask))
+			if (auto err = ConfigureGameplayNetForActiveEngine(ho, gcMask))
 			{
 				cemuLog_log(LogType::Force, "[Smash4Online] Match handover netplay configure failed: {}", *err);
 				BrawlOnlineCore::NotifyMatchSessionEnded();
@@ -703,23 +720,8 @@ namespace Smash4Online::Detail
 			}
 			else
 			{
-				std::vector<Rollback::GameplayNetPeer> peers;
-				peers.reserve(ho.players.size());
-				for (const auto& p : ho.players)
-				{
-					Rollback::GameplayNetPeer gp{};
-					gp.slot = p.slot;
-					gp.isLocal = p.isLocal;
-					gp.host = p.endpointIp;
-					gp.port = p.endpointPort;
-					gp.host6 = p.endpointIp6;
-					gp.port6 = p.endpointPort6;
-					gp.name = p.displayName;
-					gp.code = p.connectCode;
-					peers.push_back(std::move(gp));
-				}
 				const uint8_t gcMask = g_gcSlotMask.load(std::memory_order_acquire);
-				if (auto err = Rollback::ConfigureGameplayNetHandover(ho.localSlot, ho.localPort, peers, -1, gcMask != 0u, gcMask))
+				if (auto err = ConfigureGameplayNetForActiveEngine(ho, gcMask))
 				{
 					cemuLog_log(LogType::Force, "[Smash4S4CP] Post-char-pick netplay configure failed: {}", *err);
 					BrawlOnlineCore::NotifyMatchSessionEnded();

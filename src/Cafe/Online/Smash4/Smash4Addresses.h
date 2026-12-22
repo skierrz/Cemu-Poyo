@@ -214,22 +214,68 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaMenuSequenceSceneName = 0x10004590u;
 	constexpr uint32_t kVaMeleeLocalSeqSceneName = 0x100CCB20u;
 	constexpr uint32_t kVaStageSelectSceneName = 0x10020CB0u;
-	constexpr uint32_t kVaSceneReqScratch = 0x01820000u; // 72-byte SceneRequest in CODE_CAVE
-	constexpr uint32_t kVaTeamRulesScratch = 0x01820060u; // 24-byte team rules struct in CODE_CAVE
-	constexpr uint32_t kVaSfxHandleScratch = 0x01820080u; // 8-byte UiSfx handle in CODE_CAVE
-	constexpr uint32_t kVaLockHandleScratch = 0x01820090u; // 8-byte LumenMC handle in CODE_CAVE
-	constexpr uint32_t kVaSlotEntry92Scratch = 0x01820100u; // 92-byte CSS::commitSlotEntry payload in CODE_CAVE
-	constexpr uint32_t kVaCpuDialHandleScratch = 0x01820180u; // 8-byte CPU dial LumenMC handle in CODE_CAVE
-	constexpr uint32_t kVaWinLabelScratch = 0x01820200u; // 16-byte ASCII "win_1".."win_9" in CODE_CAVE
-	constexpr uint32_t kVaSssChildNameScratch = 0x01820220u; // 32-byte ASCII child name in CODE_CAVE
-	constexpr uint32_t kVaSssHandleScratch = 0x01820250u; // 8-byte SSS child LumenMC handle in CODE_CAVE
-	constexpr uint32_t kVaSssTmpHandleScratch = 0x01820260u; // 8-byte SSS raw root handle in CODE_CAVE
-	constexpr uint32_t kVaSssRootHandleScratch = 0x01820270u; // 8-byte SSS wrapped root LumenMC handle in CODE_CAVE
-	constexpr uint32_t kVaNothingTmpScratch = 0x01820280u; // 8-byte nothing_ctr parent handle copy in CODE_CAVE
-	constexpr uint32_t kVaNothingChildScratch = 0x01820290u; // 8-byte nothing_mc child handle in CODE_CAVE
-	constexpr uint32_t kVaNothingNameScratch = 0x018202A0u; // 16-byte ASCII "nothing_mc" in CODE_CAVE
+	// Dynamic CODE_CAVE scratch arena layout (allocated via RPLLoader_AllocateCodeCaveMem(256, kScratchArenaTotalBytes)).
+	// Never hardcode 0x0181xxxx / 0x0182xxxx so 4xM patches.txt and GraphicPack code caves are never overwritten.
+	constexpr uint32_t kScratchArenaAlignment = 256u;
+	constexpr uint32_t kMsbtPoolSlotBytes = 512u;
+	constexpr uint32_t kMsbtPoolMaxSlots = 128u;
+	constexpr uint32_t kOffMsbtPoolBase = 0x00000u;         // 64 KiB runtime MSBT UTF-16BE scratch pool (128 * 512B)
+	constexpr uint32_t kOffSceneReqScratch = 0x10000u;      // 72-byte SceneRequest
+	constexpr uint32_t kOffTeamRulesScratch = 0x10060u;     // 24-byte team rules struct
+	constexpr uint32_t kOffSfxHandleScratch = 0x10080u;     // 8-byte UiSfx handle
+	constexpr uint32_t kOffLockHandleScratch = 0x10090u;    // 8-byte LumenMC handle
+	constexpr uint32_t kOffSlotEntry92Scratch = 0x10100u;   // 92-byte CSS::commitSlotEntry payload
+	constexpr uint32_t kOffCpuDialHandleScratch = 0x10180u; // 8-byte CPU dial LumenMC handle
+	constexpr uint32_t kOffWinLabelScratch = 0x10200u;      // 16-byte ASCII "win_1".."win_9"
+	constexpr uint32_t kOffSssChildNameScratch = 0x10220u;  // 32-byte ASCII child name
+	constexpr uint32_t kOffSssHandleScratch = 0x10250u;     // 8-byte SSS child LumenMC handle
+	constexpr uint32_t kOffSssTmpHandleScratch = 0x10260u;  // 8-byte SSS raw root handle
+	constexpr uint32_t kOffSssRootHandleScratch = 0x10270u; // 8-byte SSS wrapped root LumenMC handle
+	constexpr uint32_t kOffNothingTmpScratch = 0x10280u;    // 8-byte nothing_ctr parent handle copy
+	constexpr uint32_t kOffNothingChildScratch = 0x10290u;  // 8-byte nothing_mc child handle
+	constexpr uint32_t kOffNothingNameScratch = 0x102A0u;   // 16-byte ASCII "nothing_mc"
+	constexpr uint32_t kOffPopupParamScratch = 0x12000u;    // 0xAC4-byte PopupParam
+	constexpr uint32_t kScratchArenaTotalBytes = 0x13000u;  // 76 KiB total arena
+
+	struct ScratchArenaLayout
+	{
+		uint32_t baseVa = 0u;
+
+		constexpr bool IsAllocated() const noexcept { return baseVa != 0u; }
+		constexpr uint32_t EndVa() const noexcept { return baseVa != 0u ? (baseVa + kScratchArenaTotalBytes) : 0u; }
+		constexpr uint32_t Resolve(uint32_t offset) const noexcept
+		{
+			return (baseVa != 0u && offset < kScratchArenaTotalBytes) ? (baseVa + offset) : 0u;
+		}
+		constexpr uint32_t VaMsbtPoolBase() const noexcept { return Resolve(kOffMsbtPoolBase); }
+		constexpr uint32_t VaSceneReqScratch() const noexcept { return Resolve(kOffSceneReqScratch); }
+		constexpr uint32_t VaTeamRulesScratch() const noexcept { return Resolve(kOffTeamRulesScratch); }
+		constexpr uint32_t VaSfxHandleScratch() const noexcept { return Resolve(kOffSfxHandleScratch); }
+		constexpr uint32_t VaLockHandleScratch() const noexcept { return Resolve(kOffLockHandleScratch); }
+		constexpr uint32_t VaSlotEntry92Scratch() const noexcept { return Resolve(kOffSlotEntry92Scratch); }
+		constexpr uint32_t VaCpuDialHandleScratch() const noexcept { return Resolve(kOffCpuDialHandleScratch); }
+		constexpr uint32_t VaWinLabelScratch() const noexcept { return Resolve(kOffWinLabelScratch); }
+		constexpr uint32_t VaSssChildNameScratch() const noexcept { return Resolve(kOffSssChildNameScratch); }
+		constexpr uint32_t VaSssHandleScratch() const noexcept { return Resolve(kOffSssHandleScratch); }
+		constexpr uint32_t VaSssTmpHandleScratch() const noexcept { return Resolve(kOffSssTmpHandleScratch); }
+		constexpr uint32_t VaSssRootHandleScratch() const noexcept { return Resolve(kOffSssRootHandleScratch); }
+		constexpr uint32_t VaNothingTmpScratch() const noexcept { return Resolve(kOffNothingTmpScratch); }
+		constexpr uint32_t VaNothingChildScratch() const noexcept { return Resolve(kOffNothingChildScratch); }
+		constexpr uint32_t VaNothingNameScratch() const noexcept { return Resolve(kOffNothingNameScratch); }
+		constexpr uint32_t VaPopupParamScratch() const noexcept { return Resolve(kOffPopupParamScratch); }
+		constexpr bool OverlapsRange(uint32_t rangeStart, uint32_t rangeSize) const noexcept
+		{
+			if (baseVa == 0u || rangeSize == 0u)
+				return false;
+			const uint64_t a0 = baseVa;
+			const uint64_t a1 = a0 + kScratchArenaTotalBytes;
+			const uint64_t b0 = rangeStart;
+			const uint64_t b1 = b0 + rangeSize;
+			return a0 < b1 && b0 < a1;
+		}
+	};
+
 	constexpr uint32_t kVaPopupManagerPtr = 0x102F7070u;
-	constexpr uint32_t kVaPopupParamScratch = 0x01822000u; // 0xAC4-byte PopupParam in CODE_CAVE
 	constexpr uint32_t kVaPopupParamCtor = 0x0287EEB4u;
 	constexpr uint32_t kVaPopupManagerOpen = 0x028808DCu;
 	constexpr uint32_t kVaPopupManagerShow = 0x02882200u;
@@ -270,10 +316,6 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaGlobalGameStateArg = 0x104D162Cu;
 	constexpr uint32_t kVaBuildMatchFromCss = 0x02176C04u;
 	constexpr uint32_t kVaLaunchMelee = 0x0217721Cu;
-	// Runtime MSBT UTF-16BE scratch pool inside CODE_CAVE (excluded from CoW, 0 rollback drift)
-	constexpr uint32_t kVaMsbtPoolBase = 0x01810000u;
-	constexpr uint32_t kMsbtPoolSlotBytes = 512u;
-	constexpr uint32_t kMsbtPoolMaxSlots = 128u;
 	constexpr uint32_t kVaAppState = 0x10488240u;
 	constexpr uint32_t kVaGlobalModeId = 0x104882A8u; // appState + 0x68; 0x01 = Regular 4P Smash, 0x31 = Special Smash
 	constexpr uint32_t kAppRuleLiveOff = 0x00u;

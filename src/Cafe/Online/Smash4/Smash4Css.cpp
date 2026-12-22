@@ -1,4 +1,7 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
+#endif
 
 namespace Smash4Online::Detail
 {
@@ -242,12 +245,23 @@ namespace Smash4Online::Detail
 			rules = g_roomRules;
 			isRoom = g_inRoomSessionMode;
 		}
+		uint8_t defStocks = 2u;
+		uint8_t defMins = 6u;
+		bool defTeamAtk = true;
+		bool defPauseNorm = false;
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+		{
+			ForGloryOnline::Extensions::SetModRulesetSuspendedForOnlineRoom(isRoom);
+			ForGloryOnline::Extensions::GetDefaultOnlineRules(defStocks, defMins, defTeamAtk, defPauseNorm);
+		}
+#endif
 		const uint8_t style = isRoom ? rules.style : 1u;
-		const uint8_t stocks = isRoom ? rules.stocks : 2u;
-		const uint8_t mins = isRoom ? rules.timeMinutes : 6u;
+		const uint8_t stocks = isRoom ? rules.stocks : defStocks;
+		const uint8_t mins = isRoom ? rules.timeMinutes : defMins;
 		const uint8_t dmgRatio = isRoom ? rules.damageRatio : 10u;
-		const bool teamAtk = isRoom ? rules.teamAttack : true;
-		const bool pauseNorm = isRoom ? rules.pauseNormal : false;
+		const bool teamAtk = isRoom ? rules.teamAttack : defTeamAtk;
+		const bool pauseNorm = isRoom ? rules.pauseNormal : defPauseNorm;
 		const bool scoreDisp = isRoom ? rules.scoreDisplay : false;
 		const bool dmgGauge = isRoom ? rules.damageGauge : true;
 		const uint8_t itemFreq = isRoom ? rules.itemFrequency : 0u;
@@ -733,7 +747,8 @@ namespace Smash4Online::Detail
 	{
 		if (!g_hasGetGameState || !g_hasResolveAppState || !g_hasSetTeamRules)
 			return;
-		if (!memory_isAddressRangeAccessible(kVaTeamRulesScratch, 24))
+		const uint32_t teamRulesVa = VaTeamRulesScratch();
+		if (teamRulesVa == 0u || !memory_isAddressRangeAccessible(teamRulesVa, 24))
 			return;
 		const uint32_t savedR3 = ctx.gpr[3];
 		const uint32_t savedR4 = ctx.gpr[4];
@@ -753,10 +768,10 @@ namespace Smash4Online::Detail
 			const uint8_t curTeam = ReadU8(appSt + 0x458u);
 			const uint8_t wantByte = wantTeamBattle ? 1u : 0u;
 			const uint8_t* src = memory_getPointerFromVirtualOffset(appSt + 0x458u);
-			uint8_t* dst = memory_getPointerFromVirtualOffset(kVaTeamRulesScratch);
+			uint8_t* dst = memory_getPointerFromVirtualOffset(teamRulesVa);
 			std::memcpy(dst, src, 24);
 			dst[0] = wantByte;
-			PoyoBridge::CallGuest(ctx, kVaSetTeamRules, kVaTeamRulesScratch);
+			PoyoBridge::CallGuest(ctx, kVaSetTeamRules, teamRulesVa);
 			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Native team mode synced via sub_0290D068: {} -> {} (appSt=0x{:08x})",
 				curTeam, wantByte, appSt);
 		}
@@ -1569,9 +1584,10 @@ namespace Smash4Online::Detail
 					cemuLog_log(LogType::Force, "[Smash4OnlineUI] Room localSlot transitioned {} -> {}",
 						oldLocalSlot, rmSlotProbe.localSlot);
 					const bool localHeldEmpty = (initFid == 0xFFu);
-					if (g_hasCommitSlotEntry && !g_inCommitSlotEntry && memory_isAddressRangeAccessible(kVaSlotEntry92Scratch, 92))
+					const uint32_t slotEntryVa = VaSlotEntry92Scratch();
+					if (g_hasCommitSlotEntry && !g_inCommitSlotEntry && slotEntryVa != 0u && memory_isAddressRangeAccessible(slotEntryVa, 92))
 					{
-						uint8_t* dst = memory_getPointerFromVirtualOffset(kVaSlotEntry92Scratch);
+						uint8_t* dst = memory_getPointerFromVirtualOffset(slotEntryVa);
 						const uint32_t savedR3 = ctx.gpr[3];
 						const uint32_t savedR4 = ctx.gpr[4];
 						g_inCommitSlotEntry = true;
@@ -1579,10 +1595,10 @@ namespace Smash4Online::Detail
 						if (rmSlotProbe.localSlot > 0)
 						{
 							PrepareSlotEntry92(dst, 0, false, 1u, 0xFFu, 0u, 0u);
-							PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, 0u, kVaSlotEntry92Scratch);
+							PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, 0u, slotEntryVa);
 						}
 						PrepareSlotEntry92(dst, rmSlotProbe.localSlot, localHeldEmpty, 2u, initFid, initCid, initTeam);
-						PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, static_cast<uint32_t>(rmSlotProbe.localSlot), kVaSlotEntry92Scratch);
+						PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, static_cast<uint32_t>(rmSlotProbe.localSlot), slotEntryVa);
 						g_inCommitSlotEntry = false;
 						ctx.gpr[3] = savedR3;
 						ctx.gpr[4] = savedR4;
@@ -1624,15 +1640,16 @@ namespace Smash4Online::Detail
 					cTeam = g_pendingLocalCommitTeam;
 				}
 			}
+			const uint32_t slotEntryVa = VaSlotEntry92Scratch();
 			if (doCommit && cSlot >= 0 && cSlot < 4 && g_hasCommitSlotEntry && !g_inCommitSlotEntry &&
-			    memory_isAddressRangeAccessible(kVaSlotEntry92Scratch, 92))
+			    slotEntryVa != 0u && memory_isAddressRangeAccessible(slotEntryVa, 92))
 			{
-				uint8_t* dst = memory_getPointerFromVirtualOffset(kVaSlotEntry92Scratch);
+				uint8_t* dst = memory_getPointerFromVirtualOffset(slotEntryVa);
 				PrepareSlotEntry92(dst, cSlot, false, 2u, cFid, cCid, cTeam);
 				const uint32_t savedR3 = ctx.gpr[3];
 				const uint32_t savedR4 = ctx.gpr[4];
 				g_inCommitSlotEntry = true;
-				PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, static_cast<uint32_t>(cSlot), kVaSlotEntry92Scratch);
+				PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, static_cast<uint32_t>(cSlot), slotEntryVa);
 				g_inCommitSlotEntry = false;
 				ctx.gpr[3] = savedR3;
 				ctx.gpr[4] = savedR4;
@@ -1684,14 +1701,15 @@ namespace Smash4Online::Detail
 				if (enforceTeamsTop && restoreFid != 0xFFu)
 					restoreCid = PickTeamColorCostume(restoreTeam, restoreCid, CostumeCountForFighter(restoreFid));
 			}
-			if (g_hasCommitSlotEntry && !g_inCommitSlotEntry && memory_isAddressRangeAccessible(kVaSlotEntry92Scratch, 92))
+			const uint32_t slotEntryVa = VaSlotEntry92Scratch();
+			if (g_hasCommitSlotEntry && !g_inCommitSlotEntry && slotEntryVa != 0u && memory_isAddressRangeAccessible(slotEntryVa, 92))
 			{
-				uint8_t* dst = memory_getPointerFromVirtualOffset(kVaSlotEntry92Scratch);
+				uint8_t* dst = memory_getPointerFromVirtualOffset(slotEntryVa);
 				PrepareSlotEntry92(dst, localSlotIdx, false, 2u, restoreFid, restoreCid, restoreTeam);
 				const uint32_t savedR3 = ctx.gpr[3];
 				const uint32_t savedR4 = ctx.gpr[4];
 				g_inCommitSlotEntry = true;
-				PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, static_cast<uint32_t>(localSlotIdx), kVaSlotEntry92Scratch);
+				PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, static_cast<uint32_t>(localSlotIdx), slotEntryVa);
 				g_inCommitSlotEntry = false;
 				ctx.gpr[3] = savedR3;
 				ctx.gpr[4] = savedR4;
@@ -1862,14 +1880,15 @@ namespace Smash4Online::Detail
 						return;
 					prev = { kind, fid, cid, team, mockVer };
 				}
-				if (g_hasCommitSlotEntry && !g_inCommitSlotEntry && memory_isAddressRangeAccessible(kVaSlotEntry92Scratch, 92))
+				const uint32_t slotEntryVa = VaSlotEntry92Scratch();
+				if (g_hasCommitSlotEntry && !g_inCommitSlotEntry && slotEntryVa != 0u && memory_isAddressRangeAccessible(slotEntryVa, 92))
 				{
-					uint8_t* dst = memory_getPointerFromVirtualOffset(kVaSlotEntry92Scratch);
+					uint8_t* dst = memory_getPointerFromVirtualOffset(slotEntryVa);
 					PrepareSlotEntry92(dst, slotIdx, false, kind, fid, cid, team);
 					const uint32_t savedR3 = ctx.gpr[3];
 					const uint32_t savedR4 = ctx.gpr[4];
 					g_inCommitSlotEntry = true;
-					PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, static_cast<uint32_t>(slotIdx), kVaSlotEntry92Scratch);
+					PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, static_cast<uint32_t>(slotIdx), slotEntryVa);
 					g_inCommitSlotEntry = false;
 					ctx.gpr[3] = savedR3;
 					ctx.gpr[4] = savedR4;
@@ -2019,15 +2038,16 @@ namespace Smash4Online::Detail
 					{
 						const uint16_t wins = (occ ? room.slots[slotIdx].wins : 0u);
 						PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, winWidgets[slotIdx] + 0x24u, (wins > 0u) ? 1u : 0u);
+						const uint32_t winLabelVa = VaWinLabelScratch();
 						if (wins > 0u && wins != lastWins[slotIdx] &&
 						    g_hasLumenMcSetLabel && g_hasLumenMcGotoAndStop &&
-						    memory_isAddressRangeAccessible(kVaWinLabelScratch, 16u))
+						    winLabelVa != 0u && memory_isAddressRangeAccessible(winLabelVa, 16u))
 						{
 							const uint32_t clamped = std::clamp<uint32_t>(wins, 1u, 9u);
-							char* wdst = reinterpret_cast<char*>(memory_getPointerFromVirtualOffset(kVaWinLabelScratch));
+							char* wdst = reinterpret_cast<char*>(memory_getPointerFromVirtualOffset(winLabelVa));
 							std::memset(wdst, 0, 16u);
 							std::snprintf(wdst, 16u, "win_%u", clamped);
-							PoyoBridge::CallGuest(ctx, kVaLumenMcSetLabel, winWidgets[slotIdx] + 0x24u, kVaWinLabelScratch);
+							PoyoBridge::CallGuest(ctx, kVaLumenMcSetLabel, winWidgets[slotIdx] + 0x24u, winLabelVa);
 							PoyoBridge::CallGuest(ctx, kVaLumenMcGotoAndStop, winWidgets[slotIdx] + 0x24u);
 							std::lock_guard lk(g_mtx);
 							g_panelLastWins[slotIdx] = wins;
@@ -2107,27 +2127,32 @@ namespace Smash4Online::Detail
 					{
 						if (memory_isAddressRangeAccessible(panelObj1 + 0x34u, 8u))
 							PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, panelObj1 + 0x34u, 0u);
+						const uint32_t vaNothingTmp = VaNothingTmpScratch();
 						if (g_hasLumenMcCopyHandle && g_hasLumenMcReleaseHandle &&
 						    memory_isAddressRangeAccessible(panelObj1 + 0x24u, 8u) &&
-						    memory_isAddressRangeAccessible(kVaNothingTmpScratch, 8u))
+						    vaNothingTmp != 0u && memory_isAddressRangeAccessible(vaNothingTmp, 8u))
 						{
-							std::memset(memory_getPointerFromVirtualOffset(kVaNothingTmpScratch), 0, 8u);
-							PoyoBridge::CallGuest(ctx, kVaLumenMcCopyHandle, kVaNothingTmpScratch, panelObj1 + 0x24u);
-							if (ReadBE32(kVaNothingTmpScratch) != 0u)
-								PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, kVaNothingTmpScratch, 0u);
-							PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, kVaNothingTmpScratch, 2u);
+							std::memset(memory_getPointerFromVirtualOffset(vaNothingTmp), 0, 8u);
+							PoyoBridge::CallGuest(ctx, kVaLumenMcCopyHandle, vaNothingTmp, panelObj1 + 0x24u);
+							if (ReadBE32(vaNothingTmp) != 0u)
+								PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, vaNothingTmp, 0u);
+							PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, vaNothingTmp, 2u);
 						}
 					}
 				}
-				else if (panelObj1 >= 0x10000000u && g_hasLumenMcCopyHandle && g_hasLumenMcReleaseHandle &&
-				         memory_isAddressRangeAccessible(panelObj1 + 0x24u, 8u) &&
-				         memory_isAddressRangeAccessible(kVaNothingTmpScratch, 8u))
+				else
 				{
-					std::memset(memory_getPointerFromVirtualOffset(kVaNothingTmpScratch), 0, 8u);
-					PoyoBridge::CallGuest(ctx, kVaLumenMcCopyHandle, kVaNothingTmpScratch, panelObj1 + 0x24u);
-					if (ReadBE32(kVaNothingTmpScratch) != 0u)
-						PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, kVaNothingTmpScratch, 1u);
-					PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, kVaNothingTmpScratch, 2u);
+					const uint32_t vaNothingTmp = VaNothingTmpScratch();
+					if (panelObj1 >= 0x10000000u && g_hasLumenMcCopyHandle && g_hasLumenMcReleaseHandle &&
+					    memory_isAddressRangeAccessible(panelObj1 + 0x24u, 8u) &&
+					    vaNothingTmp != 0u && memory_isAddressRangeAccessible(vaNothingTmp, 8u))
+					{
+						std::memset(memory_getPointerFromVirtualOffset(vaNothingTmp), 0, 8u);
+						PoyoBridge::CallGuest(ctx, kVaLumenMcCopyHandle, vaNothingTmp, panelObj1 + 0x24u);
+						if (ReadBE32(vaNothingTmp) != 0u)
+							PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, vaNothingTmp, 1u);
+						PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, vaNothingTmp, 2u);
+					}
 				}
 				ctx.gpr[3] = sr3;
 				ctx.gpr[4] = sr4;

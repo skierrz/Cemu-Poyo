@@ -2,6 +2,10 @@
 #include "Cafe/Online/Smash4/Smash4Online.h"
 #include "Cafe/Online/Smash4/Smash4OverlayUi.h"
 #include "Cafe/Rollback/Rollback.h"
+#include "config/LaunchSettings.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
+#endif
 
 #include <fmt/format.h>
 #include <picojson.h>
@@ -694,6 +698,10 @@ namespace Smash4Online
 			{
 				if (padView)
 					return false;
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (ForGloryOnline::Extensions::IsRankedSssActive())
+					return true;
+#endif
 				const auto s4 = Smash4Online::GetOverlayHudState();
 				if (!s4.active)
 					return false;
@@ -719,10 +727,94 @@ namespace Smash4Online
 				       showKickHold;
 			}
 
+			void PrepareOverlay(bool padView, float presentX, float presentY,
+			                    float presentW, float presentH,
+			                    float windowW, float windowH) override
+			{
+				if (padView)
+					return;
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (LaunchSettings::IsForGloryEnabled() && !LaunchSettings::IsForGloryLegacyEnabled())
+					ForGloryOnline::Extensions::PrepareOverlay(presentX, presentY, presentW, presentH, windowW, windowH);
+#else
+				(void)presentX; (void)presentY; (void)presentW; (void)presentH; (void)windowW; (void)windowH;
+#endif
+			}
+
 			void RenderOverlay(float windowWidth, float windowHeight, float fontSize) override
 			{
 				const auto s4 = Smash4Online::GetOverlayHudState();
 				Smash4OverlayUi::Render(s4, Vector2f{ windowWidth, windowHeight }, fontSize);
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (LaunchSettings::IsForGloryEnabled() && !LaunchSettings::IsForGloryLegacyEnabled())
+					ForGloryOnline::Extensions::RenderOverlay(windowWidth, windowHeight);
+#endif
+			}
+
+			void ReleaseOverlayGpuResources() override
+			{
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (LaunchSettings::IsForGloryEnabled() && !LaunchSettings::IsForGloryLegacyEnabled())
+					ForGloryOnline::Extensions::ReleaseOverlayGpuResources();
+#endif
+			}
+
+			void OnSaveDataRead(uint64_t filePos, const uint8_t* data, size_t len) override
+			{
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (LaunchSettings::IsForGloryEnabled() && !LaunchSettings::IsForGloryLegacyEnabled())
+					ForGloryOnline::Extensions::OnSaveDataRead(filePos, data, len);
+#else
+				(void)filePos; (void)data; (void)len;
+#endif
+			}
+
+			void OnSaveDataWriteBegin(const void* token, uint64_t filePos, uint8_t* data, size_t len) override
+			{
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (LaunchSettings::IsForGloryEnabled() && !LaunchSettings::IsForGloryLegacyEnabled())
+					ForGloryOnline::Extensions::OnSaveDataWriteBegin(token, filePos, data, len);
+#else
+				(void)token; (void)filePos; (void)data; (void)len;
+#endif
+			}
+
+			void OnSaveDataWriteEnd(const void* token) override
+			{
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (LaunchSettings::IsForGloryEnabled() && !LaunchSettings::IsForGloryLegacyEnabled())
+					ForGloryOnline::Extensions::OnSaveDataWriteEnd(token);
+#else
+				(void)token;
+#endif
+			}
+
+			bool UseRetailHpadClamp() const override
+			{
+#if defined(ENABLE_4GLORY_PLUGIN)
+				return LaunchSettings::IsForGloryEnabled() && !LaunchSettings::IsForGloryLegacyEnabled();
+#else
+				return false;
+#endif
+			}
+
+			bool ShouldStripOnlineStartButton() const override
+			{
+#if defined(ENABLE_4GLORY_PLUGIN)
+				return LaunchSettings::IsForGloryEnabled() && !LaunchSettings::IsForGloryLegacyEnabled() &&
+				       Smash4Online::GetState() == State::InMatchRollback;
+#else
+				return false;
+#endif
+			}
+
+			bool ShouldSuppressEmptySdDuringBoot() const override
+			{
+#if defined(ENABLE_4GLORY_PLUGIN)
+				return LaunchSettings::IsForGloryEnabled() && !LaunchSettings::IsForGloryLegacyEnabled();
+#else
+				return false;
+#endif
 			}
 
 			OnlinePlugin::HarnessResult HandleHarnessCommand(

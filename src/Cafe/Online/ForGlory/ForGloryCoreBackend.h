@@ -1,0 +1,161 @@
+#pragma once
+
+// Clean, modular 4Glory backend bridge behind BrawlOnlineCoreAdapter.
+// When --4glory is active (and --forglory-legacy is NOT set), BrawlOnlineCoreAdapter
+// delegates to ForGloryOnline::CoreBackend instead of brawl_online_core_standalone:
+//   - user.json identity & endpoint loading (default mm.4glory.gg:43113, https://4glory.gg)
+//   - libs/smash4_online::MatchmakingClient over non-blocking UDP SM4M
+//   - Rollback::WiiuNetAdapter (SM4R stateless-HMAC relay + NAT punch + auto/fixed ping delay + 8B crossplay wire)
+//   - Launcher join-room.json / room-request.json -> game-status.json atomic IPC
+//   - Persistent direct-codes.json RecentCodes
+//   - Canonical .sm4rep v2 replay recording & playback
+//   - Stage striking / counterpicking, QuickChat, Chat notices, and Wave 1 queue policy
+
+#include "Cafe/Online/BrawlOnlineCoreAdapter.h"
+#include "Cafe/Online/ForGlory/ForGloryOnline.h"
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace Rollback
+{
+	class ITransportAdapter;
+}
+
+namespace ForGloryOnline::CoreBackend
+{
+	// True when --4glory (non-legacy) is enabled or explicitly activated for tests.
+	bool IsActive() noexcept;
+	void SetActive(bool active) noexcept;
+
+	// Manifest SHA-256 forwarding for Wave 1 policy & SM4M matchmaking.
+	void SetActiveManifestSha256(const std::array<uint8_t, 32>& sha256) noexcept;
+	std::array<uint8_t, 32> GetActiveManifestSha256() noexcept;
+
+	// Delay policy configuration (auto/fixed 0..6f).
+	void ConfigureDelayPolicy(const DelayPolicyConfig& policy) noexcept;
+	DelayPolicyConfig GetDelayPolicy() noexcept;
+
+	// Returns the active Rollback::ITransportAdapter backed by Rollback::WiiuNetAdapter
+	// (nullptr when compiled in standalone test mode without RollbackNet).
+	Rollback::ITransportAdapter* GetTransportAdapter() noexcept;
+
+	// Configures WiiuNetAdapter for an active MatchHandover (using stored SM4M relay/token/seed
+	// metadata when available, plus peer endpoints & auto/fixed ping delay).
+	bool ConfigureWiiuNetHandover(const BrawlOnlineCore::MatchHandover& handover,
+	                              uint8_t gcSlotMask,
+	                              std::string* errOut = nullptr);
+	void DisconnectWiiuNetHandover() noexcept;
+
+	// Diagnostics & explicit IPC helpers (also driven automatically by GetRoomSnapshot/GetSearchStatus).
+	void PollLauncherIpcNow();
+	void WriteGameStatusNow();
+	void SetCurrentSceneName(const std::string& sceneName);
+	uint64_t GetMmPacketsSent() noexcept;
+	uint64_t GetMmPacketsReceived() noexcept;
+	std::string GetLastIpcStatus();
+	void GetActiveMmEndpoint(std::string& hostOut, uint16_t& portOut);
+
+	// ---- Full BrawlOnlineCore backend surface ----
+	void Init(const std::string& onlineDir, const std::string& mmHost, uint16_t mmPort,
+	          const std::string& accountsUrl, BrawlOnlineCore::HostCallbacks callbacks = {});
+	void Shutdown();
+
+	BrawlOnlineCore::AccountInfo GetAccountInfo();
+
+	bool StartSearch(BrawlOnlineCore::SearchMode mode, const std::string& connectCode = {});
+	void CancelSearch();
+	BrawlOnlineCore::SearchStatus GetSearchStatus();
+	bool TakeCompletedMatch(BrawlOnlineCore::MatchHandover& out);
+
+	std::optional<std::string> NormalizeRoomCode(const std::string& raw);
+	std::optional<std::string> NormalizeConnectCode(const std::string& raw);
+
+	bool RoomCreate(bool isPublic = true, bool teams = false);
+	bool RoomCreateTwosParty();
+	bool RoomJoin(const std::string& roomCode, std::string* errorOut = nullptr);
+	bool RoomLeave();
+	bool RoomSetSlot(int slot0to3, bool open);
+	bool RoomSetTeamsMode(BrawlOnlineCore::RoomTeamsMode mode);
+	bool RoomSetTeams(bool teams);
+	bool RoomSetVisibility(BrawlOnlineCore::RoomVisibility vis);
+	bool RoomSetPublic(bool isPublic);
+	bool RoomSetTeamColor(uint8_t team0to2);
+	bool RoomSetSitOut(int slot0to3, bool sitOut);
+	void RoomSetLocalLock(bool ready, uint32_t game, uint8_t fighterId, uint8_t costumeId, uint8_t stocks = 2);
+	void RoomSetScreen(uint8_t screen);
+	void RoomSetScene(const std::string& scene);
+	bool RoomSetRules(const BrawlOnlineCore::RoomRulesSnapshot& rules);
+	bool RoomSetBestOf(uint8_t bestOf);
+	bool RoomSetFormat(const std::string& stageChoice, const std::vector<uint8_t>& strikes,
+	                   uint8_t bans, bool dsr, bool alternateStages);
+	bool RoomSetStages(const std::vector<uint16_t>& starters, const std::vector<uint16_t>& counterpicks,
+	                   const std::string& stageChoice = {});
+	bool RoomSetRuleset(const std::string& code);
+	bool RoomSetAction(bool resume);
+	void RoomRequestRulesetList();
+	std::vector<BrawlOnlineCore::RoomRulesetEntry> RoomGetRulesetList();
+	void RoomReportSetGame(uint32_t setGame, uint8_t winnerSide, uint16_t stageId);
+	void GameAliveBeat();
+	void NotifyMatchSessionEnded();
+	BrawlOnlineCore::RoomSnapshot GetRoomSnapshot();
+
+	void StageSetupBegin(int localPort, const std::vector<uint16_t>& starters = {},
+	                     const std::vector<uint16_t>& counterpicks = {});
+	void StageSetupBeginCustom(int localPort, uint8_t bestOf,
+	                           const std::vector<uint16_t>& starters,
+	                           const std::vector<uint16_t>& counterpicks,
+	                           const std::vector<uint8_t>& strikes,
+	                           uint8_t bans, bool dsr, bool anyonePicks, bool alternateStages);
+	void StageSetupEnd();
+	bool StageSetupIsActive();
+	bool StageSetupSetDone();
+	bool StageSetupAct(uint8_t stageId);
+	bool StageSetupSyncRemoteAction(int actorSlot, uint8_t stageId);
+	std::vector<uint8_t> StageSetupGetStruckStages();
+	std::vector<BrawlOnlineCore::StageSetupAction> StageSetupGetActions();
+	void StageSetupOnGameResult(uint8_t winnerPort, uint16_t stageId);
+	void StageSetupOnGameNotCounted();
+	void StageSetupOnGameDesyncRestart(uint16_t stageId);
+	BrawlOnlineCore::StageSetupView StageSetupCurrent();
+
+	void RankedOnSessionStart(const BrawlOnlineCore::MatchHandover& handover);
+	void RankedOnStageSelect();
+	void RankedOnGameResult(const BrawlOnlineCore::ReportedGameResult& res);
+	void RankedOnPeerGone(bool early);
+	void RankedOnPingDeclined();
+	void RankedOnSearch();
+	void RankedOnCleanup();
+	bool RankedIsSetOver();
+	std::string RankedTakeEndNotice();
+	BrawlOnlineCore::RankedRankInfo GetRankedRankInfo();
+
+	bool ChatSend(const std::string& text);
+	BrawlOnlineCore::ChatViewSnapshot ChatGetView(uint64_t knownSerial, bool& changedOut);
+	void ChatAddNotice(const std::string& text);
+	void ChatLeaveMatchGroup();
+
+	void QuickChatSetOnCss(bool onCss);
+	void QuickChatSetDefaultPhrasesIfEmpty();
+	void QuickChatFilterPad(int chan, uint16_t* gcButtons);
+	BrawlOnlineCore::QuickChatView QuickChatTick(std::string& sentTextOut);
+	bool QuickChatSendDirect(uint8_t group, uint8_t dir, std::string& sentTextOut);
+
+	void RecentCodesAdd(const std::string& uid, const std::string& code);
+	std::vector<std::string> RecentCodesList(const std::string& uid);
+	BrawlOnlineCore::RecentCodeSuggestion RecentCodesSuggest(const std::string& uid, const std::string& prefix,
+	                                                         uint32_t index, uint8_t scroll);
+
+	void SpectateBeginGame(const std::string& matchId, uint32_t game, bool listed = true);
+	void SpectateEndGame();
+	void SpectateAbortWatch();
+	BrawlOnlineCore::SpectateStatus GetSpectateStatus();
+
+	bool ReplayBeginGame(const BrawlOnlineCore::ReplaySessionMeta& meta);
+	void ReplayRecordFrame(const BrawlOnlineCore::ReplayFrameRecord& rec);
+	void ReplayEndGame(const std::string& endgJson, uint32_t lastFrame);
+	bool ReplayLoadForPlayback(const std::string& path, BrawlOnlineCore::LoadedReplay& out, std::string& errOut);
+	void ReplayGetStats(bool& recording, std::string& lastPath, uint32_t& framesRecorded, uint32_t& spectateChunks);
+} // namespace ForGloryOnline::CoreBackend

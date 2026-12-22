@@ -1,4 +1,14 @@
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
+#define FORGLORY_DELEGATE_RET(fn, ...) \
+	do { if (ForGloryOnline::CoreBackend::IsActive()) return ForGloryOnline::CoreBackend::fn(__VA_ARGS__); } while (false)
+#define FORGLORY_DELEGATE_VOID(fn, ...) \
+	do { if (ForGloryOnline::CoreBackend::IsActive()) { ForGloryOnline::CoreBackend::fn(__VA_ARGS__); return; } } while (false)
+#else
+#define FORGLORY_DELEGATE_RET(fn, ...) do {} while (false)
+#define FORGLORY_DELEGATE_VOID(fn, ...) do {} while (false)
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -344,6 +354,10 @@ namespace BrawlOnlineCore
 
 	bool IsAvailable() noexcept
 	{
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (ForGloryOnline::CoreBackend::IsActive())
+			return true;
+#endif
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		return true;
 #else
@@ -354,6 +368,7 @@ namespace BrawlOnlineCore
 	void Init(const std::string& onlineDir, const std::string& mmHost, uint16_t mmPort,
 	          const std::string& accountsUrl, HostCallbacks callbacks)
 	{
+		FORGLORY_DELEGATE_VOID(Init, onlineDir, mmHost, mmPort, accountsUrl, std::move(callbacks));
 		std::lock_guard lk(g_mtx);
 		g_callbacks = std::move(callbacks);
 		if (g_initialized)
@@ -419,6 +434,7 @@ namespace BrawlOnlineCore
 
 	void Shutdown()
 	{
+		FORGLORY_DELEGATE_VOID(Shutdown);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		Online::P2PLink linkToRelease;
 		{
@@ -452,6 +468,7 @@ namespace BrawlOnlineCore
 
 	AccountInfo GetAccountInfo()
 	{
+		FORGLORY_DELEGATE_RET(GetAccountInfo);
 		AccountInfo out;
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		{
@@ -484,6 +501,7 @@ namespace BrawlOnlineCore
 
 	bool StartSearch(SearchMode mode, const std::string& connectCode)
 	{
+		FORGLORY_DELEGATE_RET(StartSearch, mode, connectCode);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		Online::P2PLink oldLink;
 		{
@@ -514,6 +532,7 @@ namespace BrawlOnlineCore
 
 	void CancelSearch()
 	{
+		FORGLORY_DELEGATE_VOID(CancelSearch);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		Online::P2PLink oldLink;
 		{
@@ -529,6 +548,7 @@ namespace BrawlOnlineCore
 
 	SearchStatus GetSearchStatus()
 	{
+		FORGLORY_DELEGATE_RET(GetSearchStatus);
 		SearchStatus out;
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		{
@@ -559,6 +579,7 @@ namespace BrawlOnlineCore
 
 	bool TakeCompletedMatch(MatchHandover& out)
 	{
+		FORGLORY_DELEGATE_RET(TakeCompletedMatch, out);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		Online::P2PLink linkToRelease;
 		{
@@ -581,6 +602,7 @@ namespace BrawlOnlineCore
 	// ---- Milestone 3: 2-4P Rooms (Online::Rooms — matches docs/design/rooms.md) ----
 	std::optional<std::string> NormalizeRoomCode(const std::string& raw)
 	{
+		FORGLORY_DELEGATE_RET(NormalizeRoomCode, raw);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		return Online::Rooms::NormalizeRoomCode(raw);
 #else
@@ -591,6 +613,7 @@ namespace BrawlOnlineCore
 
 	std::optional<std::string> NormalizeConnectCode(const std::string& raw)
 	{
+		FORGLORY_DELEGATE_RET(NormalizeConnectCode, raw);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		return Online::Rooms::NormalizeConnectCode(raw);
 #else
@@ -601,6 +624,7 @@ namespace BrawlOnlineCore
 
 	bool RoomCreate(bool isPublic, bool teams)
 	{
+		FORGLORY_DELEGATE_RET(RoomCreate, isPublic, teams);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		{
 			std::lock_guard lk(g_mtx);
@@ -630,6 +654,7 @@ namespace BrawlOnlineCore
 
 	bool RoomJoin(const std::string& roomCode, std::string* errorOut)
 	{
+		FORGLORY_DELEGATE_RET(RoomJoin, roomCode, errorOut);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		{
 			std::lock_guard lk(g_mtx);
@@ -659,6 +684,7 @@ namespace BrawlOnlineCore
 
 	bool RoomLeave()
 	{
+		FORGLORY_DELEGATE_RET(RoomLeave);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		{
 			std::lock_guard lk(g_mtx);
@@ -676,6 +702,7 @@ namespace BrawlOnlineCore
 
 	bool RoomSetSlot(int slot0to3, bool open)
 	{
+		FORGLORY_DELEGATE_RET(RoomSetSlot, slot0to3, open);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		if (slot0to3 < 0 || slot0to3 >= 4)
 			return false;
@@ -698,6 +725,7 @@ namespace BrawlOnlineCore
 
 	bool RoomSetTeamsMode(RoomTeamsMode mode)
 	{
+		FORGLORY_DELEGATE_RET(RoomSetTeamsMode, mode);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		{
 			std::lock_guard lk(g_mtx);
@@ -729,11 +757,13 @@ namespace BrawlOnlineCore
 
 	bool RoomSetTeams(bool teams)
 	{
+		FORGLORY_DELEGATE_RET(RoomSetTeams, teams);
 		return RoomSetTeamsMode(teams ? RoomTeamsMode::Teams : RoomTeamsMode::Ffa);
 	}
 
 	bool RoomSetVisibility(RoomVisibility vis)
 	{
+		FORGLORY_DELEGATE_RET(RoomSetVisibility, vis);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		{
 			std::lock_guard lk(g_mtx);
@@ -755,11 +785,13 @@ namespace BrawlOnlineCore
 
 	bool RoomSetPublic(bool isPublic)
 	{
+		FORGLORY_DELEGATE_RET(RoomSetPublic, isPublic);
 		return RoomSetVisibility(isPublic ? RoomVisibility::Public : RoomVisibility::Private);
 	}
 
 	bool RoomSetTeamColor(uint8_t team0to2)
 	{
+		FORGLORY_DELEGATE_RET(RoomSetTeamColor, team0to2);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		if (team0to2 >= 3)
 			return false;
@@ -781,6 +813,7 @@ namespace BrawlOnlineCore
 
 	bool RoomSetSitOut(int slot0to3, bool sitOut)
 	{
+		FORGLORY_DELEGATE_RET(RoomSetSitOut, slot0to3, sitOut);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		if (slot0to3 < 0 || slot0to3 >= 4)
 			return false;
@@ -803,6 +836,7 @@ namespace BrawlOnlineCore
 
 	void RoomSetLocalLock(bool ready, uint32_t game, uint8_t fighterId, uint8_t costumeId, uint8_t stocks)
 	{
+		FORGLORY_DELEGATE_VOID(RoomSetLocalLock, ready, game, fighterId, costumeId, stocks);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		{
 			std::lock_guard lk(g_mtx);
@@ -817,6 +851,7 @@ namespace BrawlOnlineCore
 
 	void RoomSetScreen(uint8_t screen)
 	{
+		FORGLORY_DELEGATE_VOID(RoomSetScreen, screen);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		{
 			std::lock_guard lk(g_mtx);
@@ -831,6 +866,7 @@ namespace BrawlOnlineCore
 
 	void RoomSetScene(const std::string& scene)
 	{
+		FORGLORY_DELEGATE_VOID(RoomSetScene, scene);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		{
 			std::lock_guard lk(g_mtx);
@@ -845,6 +881,7 @@ namespace BrawlOnlineCore
 
 	bool RoomSetRules(const RoomRulesSnapshot& rules)
 	{
+		FORGLORY_DELEGATE_RET(RoomSetRules, rules);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		{
 			std::lock_guard lk(g_mtx);
@@ -876,6 +913,7 @@ namespace BrawlOnlineCore
 
 	bool RoomSetBestOf(uint8_t bestOf)
 	{
+		FORGLORY_DELEGATE_RET(RoomSetBestOf, bestOf);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		{
 			std::lock_guard lk(g_mtx);
@@ -896,6 +934,7 @@ namespace BrawlOnlineCore
 	bool RoomSetFormat(const std::string& stageChoice, const std::vector<uint8_t>& strikes,
 	                   uint8_t bans, bool dsr, bool alternateStages)
 	{
+		FORGLORY_DELEGATE_RET(RoomSetFormat, stageChoice, strikes, bans, dsr, alternateStages);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		{
 			std::lock_guard lk(g_mtx);
@@ -920,6 +959,7 @@ namespace BrawlOnlineCore
 	bool RoomSetStages(const std::vector<uint16_t>& starters, const std::vector<uint16_t>& counterpicks,
 	                   const std::string& stageChoice)
 	{
+		FORGLORY_DELEGATE_RET(RoomSetStages, starters, counterpicks, stageChoice);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		{
 			std::lock_guard lk(g_mtx);
@@ -941,6 +981,7 @@ namespace BrawlOnlineCore
 
 	bool RoomSetRuleset(const std::string& code)
 	{
+		FORGLORY_DELEGATE_RET(RoomSetRuleset, code);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		{
 			std::lock_guard lk(g_mtx);
@@ -960,6 +1001,7 @@ namespace BrawlOnlineCore
 
 	bool RoomSetAction(bool resume)
 	{
+		FORGLORY_DELEGATE_RET(RoomSetAction, resume);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		{
 			std::lock_guard lk(g_mtx);
@@ -979,6 +1021,7 @@ namespace BrawlOnlineCore
 
 	void RoomRequestRulesetList()
 	{
+		FORGLORY_DELEGATE_VOID(RoomRequestRulesetList);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		{
 			std::lock_guard lk(g_mtx);
@@ -993,6 +1036,7 @@ namespace BrawlOnlineCore
 
 	std::vector<RoomRulesetEntry> RoomGetRulesetList()
 	{
+		FORGLORY_DELEGATE_RET(RoomGetRulesetList);
 		std::vector<RoomRulesetEntry> out;
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		{
@@ -1018,6 +1062,7 @@ namespace BrawlOnlineCore
 
 	void RoomReportSetGame(uint32_t setGame, uint8_t winnerSide, uint16_t stageId)
 	{
+		FORGLORY_DELEGATE_VOID(RoomReportSetGame, setGame, winnerSide, stageId);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		{
 			std::lock_guard lk(g_mtx);
@@ -1032,6 +1077,7 @@ namespace BrawlOnlineCore
 
 	void GameAliveBeat()
 	{
+		FORGLORY_DELEGATE_VOID(GameAliveBeat);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		Online::GameAlive::Beat();
 #endif
@@ -1039,6 +1085,7 @@ namespace BrawlOnlineCore
 
 	void NotifyMatchSessionEnded()
 	{
+		FORGLORY_DELEGATE_VOID(NotifyMatchSessionEnded);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		{
 			std::lock_guard lk(g_mtx);
@@ -1050,6 +1097,7 @@ namespace BrawlOnlineCore
 
 	RoomSnapshot GetRoomSnapshot()
 	{
+		FORGLORY_DELEGATE_RET(GetRoomSnapshot);
 		RoomSnapshot out;
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		{
@@ -1181,6 +1229,7 @@ namespace BrawlOnlineCore
 	void StageSetupBegin(int localPort, const std::vector<uint16_t>& starters,
 	                     const std::vector<uint16_t>& counterpicks)
 	{
+		FORGLORY_DELEGATE_VOID(StageSetupBegin, localPort, starters, counterpicks);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		// Verified USA v304 Smash 4 competitive legal 5 starters:
 		// Battlefield=1, Final Destination=2, Lylat Cruise=20, Town & City=29, Smashville=30
@@ -1206,6 +1255,7 @@ namespace BrawlOnlineCore
 
 	void StageSetupEnd()
 	{
+		FORGLORY_DELEGATE_VOID(StageSetupEnd);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		std::lock_guard lk(g_mtx);
 		g_stageSetup = PureStageSetup{};
@@ -1214,6 +1264,7 @@ namespace BrawlOnlineCore
 
 	bool StageSetupIsActive()
 	{
+		FORGLORY_DELEGATE_RET(StageSetupIsActive);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		std::lock_guard lk(g_mtx);
 		return g_stageSetup.active;
@@ -1224,6 +1275,7 @@ namespace BrawlOnlineCore
 
 	bool StageSetupSetDone()
 	{
+		FORGLORY_DELEGATE_RET(StageSetupSetDone);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		std::lock_guard lk(g_mtx);
 		return !g_stageSetup.active || Online::GameSetup::SetOver(g_stageSetup.format, g_stageSetup.setState);
@@ -1234,6 +1286,7 @@ namespace BrawlOnlineCore
 
 	bool StageSetupAct(uint8_t stageId)
 	{
+		FORGLORY_DELEGATE_RET(StageSetupAct, stageId);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		std::lock_guard lk(g_mtx);
 		if (!g_stageSetup.active)
@@ -1264,6 +1317,7 @@ namespace BrawlOnlineCore
 
 	bool StageSetupSyncRemoteAction(int actorSlot, uint8_t stageId)
 	{
+		FORGLORY_DELEGATE_RET(StageSetupSyncRemoteAction, actorSlot, stageId);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		std::lock_guard lk(g_mtx);
 		if (!g_stageSetup.active || (actorSlot != 0 && actorSlot != 1))
@@ -1294,6 +1348,7 @@ namespace BrawlOnlineCore
 
 	std::vector<uint8_t> StageSetupGetStruckStages()
 	{
+		FORGLORY_DELEGATE_RET(StageSetupGetStruckStages);
 		std::vector<uint8_t> out;
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		std::lock_guard lk(g_mtx);
@@ -1306,6 +1361,7 @@ namespace BrawlOnlineCore
 
 	std::vector<StageSetupAction> StageSetupGetActions()
 	{
+		FORGLORY_DELEGATE_RET(StageSetupGetActions);
 		std::vector<StageSetupAction> out;
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		std::lock_guard lk(g_mtx);
@@ -1316,6 +1372,7 @@ namespace BrawlOnlineCore
 
 	bool RoomCreateTwosParty()
 	{
+		FORGLORY_DELEGATE_RET(RoomCreateTwosParty);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		{
 			std::lock_guard lk(g_mtx);
@@ -1338,6 +1395,7 @@ namespace BrawlOnlineCore
 	                           const std::vector<uint8_t>& strikes,
 	                           uint8_t bans, bool dsr, bool anyonePicks, bool alternateStages)
 	{
+		FORGLORY_DELEGATE_VOID(StageSetupBeginCustom, localPort, bestOf, starters, counterpicks, strikes, bans, dsr, anyonePicks, alternateStages);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		std::vector<u16> sList = starters.empty()
 			? std::vector<u16>{ 1u, 2u, 20u, 29u, 30u }
@@ -1368,6 +1426,7 @@ namespace BrawlOnlineCore
 
 	void StageSetupOnGameResult(uint8_t winnerPort, uint16_t stageId)
 	{
+		FORGLORY_DELEGATE_VOID(StageSetupOnGameResult, winnerPort, stageId);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		std::lock_guard lk(g_mtx);
 		if (!g_stageSetup.active)
@@ -1398,6 +1457,7 @@ namespace BrawlOnlineCore
 
 	void StageSetupOnGameNotCounted()
 	{
+		FORGLORY_DELEGATE_VOID(StageSetupOnGameNotCounted);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		std::lock_guard lk(g_mtx);
 		if (!g_stageSetup.active)
@@ -1413,6 +1473,7 @@ namespace BrawlOnlineCore
 
 	void StageSetupOnGameDesyncRestart(uint16_t stageId)
 	{
+		FORGLORY_DELEGATE_VOID(StageSetupOnGameDesyncRestart, stageId);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		std::lock_guard lk(g_mtx);
 		if (!g_stageSetup.active)
@@ -1430,6 +1491,7 @@ namespace BrawlOnlineCore
 
 	StageSetupView StageSetupCurrent()
 	{
+		FORGLORY_DELEGATE_RET(StageSetupCurrent);
 		StageSetupView out;
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		std::lock_guard lk(g_mtx);
@@ -1504,6 +1566,7 @@ namespace BrawlOnlineCore
 	// ---- Wave 2: Ranked Reporting & Elo (Online::Ranked) ----
 	void RankedOnSessionStart(const MatchHandover& handover)
 	{
+		FORGLORY_DELEGATE_VOID(RankedOnSessionStart, handover);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		{
 			std::lock_guard lk(g_mtx);
@@ -1537,6 +1600,7 @@ namespace BrawlOnlineCore
 
 	void RankedOnStageSelect()
 	{
+		FORGLORY_DELEGATE_VOID(RankedOnStageSelect);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		Online::Ranked::OnStageSelect();
 #endif
@@ -1544,6 +1608,7 @@ namespace BrawlOnlineCore
 
 	void RankedOnGameResult(const ReportedGameResult& res)
 	{
+		FORGLORY_DELEGATE_VOID(RankedOnGameResult, res);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		Gprb::Session::GameResult r{};
 		switch (res.end)
@@ -1579,6 +1644,7 @@ namespace BrawlOnlineCore
 
 	void RankedOnPeerGone(bool early)
 	{
+		FORGLORY_DELEGATE_VOID(RankedOnPeerGone, early);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		Online::Ranked::OnPeerGone(early);
 #else
@@ -1588,6 +1654,7 @@ namespace BrawlOnlineCore
 
 	void RankedOnPingDeclined()
 	{
+		FORGLORY_DELEGATE_VOID(RankedOnPingDeclined);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		Online::Ranked::OnPingDeclined();
 #endif
@@ -1595,6 +1662,7 @@ namespace BrawlOnlineCore
 
 	void RankedOnSearch()
 	{
+		FORGLORY_DELEGATE_VOID(RankedOnSearch);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		Online::Ranked::OnSearch();
 #endif
@@ -1602,6 +1670,7 @@ namespace BrawlOnlineCore
 
 	void RankedOnCleanup()
 	{
+		FORGLORY_DELEGATE_VOID(RankedOnCleanup);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		Online::Ranked::OnCleanup(nullptr);
 #endif
@@ -1609,6 +1678,7 @@ namespace BrawlOnlineCore
 
 	bool RankedIsSetOver()
 	{
+		FORGLORY_DELEGATE_RET(RankedIsSetOver);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		return Online::Ranked::IsSetOver();
 #else
@@ -1618,6 +1688,7 @@ namespace BrawlOnlineCore
 
 	std::string RankedTakeEndNotice()
 	{
+		FORGLORY_DELEGATE_RET(RankedTakeEndNotice);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		if (const char* s = Online::Ranked::TakeEndNotice(); s && s[0])
 			return s;
@@ -1627,6 +1698,7 @@ namespace BrawlOnlineCore
 
 	RankedRankInfo GetRankedRankInfo()
 	{
+		FORGLORY_DELEGATE_RET(GetRankedRankInfo);
 		RankedRankInfo out{};
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		const auto ri = Online::Ranked::GetRankInfo();
@@ -1645,6 +1717,7 @@ namespace BrawlOnlineCore
 	// ---- Wave 2: Chat & QuickChat Wire Transport (Online::Chat) ----
 	bool ChatSend(const std::string& text)
 	{
+		FORGLORY_DELEGATE_RET(ChatSend, text);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		if (text.empty())
 			return false;
@@ -1657,6 +1730,7 @@ namespace BrawlOnlineCore
 
 	ChatViewSnapshot ChatGetView(uint64_t knownSerial, bool& changedOut)
 	{
+		FORGLORY_DELEGATE_RET(ChatGetView, knownSerial, changedOut);
 		ChatViewSnapshot out{};
 		changedOut = false;
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
@@ -1688,6 +1762,7 @@ namespace BrawlOnlineCore
 
 	void ChatAddNotice(const std::string& text)
 	{
+		FORGLORY_DELEGATE_VOID(ChatAddNotice, text);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		Online::Chat::AddNotice(text);
 #else
@@ -1697,6 +1772,7 @@ namespace BrawlOnlineCore
 
 	void ChatLeaveMatchGroup()
 	{
+		FORGLORY_DELEGATE_VOID(ChatLeaveMatchGroup);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		Online::Chat::LeaveMatchGroup();
 #endif
@@ -1705,6 +1781,7 @@ namespace BrawlOnlineCore
 	// ---- Milestone 3: QuickChat (Online::QuickChat) ----
 	void QuickChatSetOnCss(bool onCss)
 	{
+		FORGLORY_DELEGATE_VOID(QuickChatSetOnCss, onCss);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		if (onCss)
 			QuickChatSetDefaultPhrasesIfEmpty();
@@ -1717,6 +1794,7 @@ namespace BrawlOnlineCore
 
 	void QuickChatSetDefaultPhrasesIfEmpty()
 	{
+		FORGLORY_DELEGATE_VOID(QuickChatSetDefaultPhrasesIfEmpty);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		auto msgs = Online::QuickChat::GetMessages();
 		bool any = false;
@@ -1747,6 +1825,7 @@ namespace BrawlOnlineCore
 
 	void QuickChatFilterPad(int chan, uint16_t* gcButtons)
 	{
+		FORGLORY_DELEGATE_VOID(QuickChatFilterPad, chan, gcButtons);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		if (gcButtons)
 			Online::QuickChat::FilterPad(chan, gcButtons, NowSteadyMs());
@@ -1757,6 +1836,7 @@ namespace BrawlOnlineCore
 
 	QuickChatView QuickChatTick(std::string& sentTextOut)
 	{
+		FORGLORY_DELEGATE_RET(QuickChatTick, sentTextOut);
 		QuickChatView out;
 		sentTextOut.clear();
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
@@ -1795,6 +1875,7 @@ namespace BrawlOnlineCore
 
 	bool QuickChatSendDirect(uint8_t group, uint8_t dir, std::string& sentTextOut)
 	{
+		FORGLORY_DELEGATE_RET(QuickChatSendDirect, group, dir, sentTextOut);
 		sentTextOut.clear();
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		if (group >= 4 || dir >= 4)
@@ -1821,6 +1902,7 @@ namespace BrawlOnlineCore
 	// ---- Persistent Recent Connect Codes (Online::RecentCodes) ----
 	void RecentCodesAdd(const std::string& uid, const std::string& code)
 	{
+		FORGLORY_DELEGATE_VOID(RecentCodesAdd, uid, code);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		{
 			std::lock_guard lk(g_mtx);
@@ -1836,6 +1918,7 @@ namespace BrawlOnlineCore
 
 	std::vector<std::string> RecentCodesList(const std::string& uid)
 	{
+		FORGLORY_DELEGATE_RET(RecentCodesList, uid);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		{
 			std::lock_guard lk(g_mtx);
@@ -1853,6 +1936,7 @@ namespace BrawlOnlineCore
 	RecentCodeSuggestion RecentCodesSuggest(const std::string& uid, const std::string& prefix,
 	                                        uint32_t index, uint8_t scroll)
 	{
+		FORGLORY_DELEGATE_RET(RecentCodesSuggest, uid, prefix, index, scroll);
 		RecentCodeSuggestion out{};
 		out.index = index;
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
@@ -1883,6 +1967,7 @@ namespace BrawlOnlineCore
 	// ---- Milestone 3: Live Spectate & RoomWatch (Online::Spectate / Online::RoomWatch) ----
 	void SpectateBeginGame(const std::string& matchId, uint32_t game, bool listed)
 	{
+		FORGLORY_DELEGATE_VOID(SpectateBeginGame, matchId, game, listed);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		std::lock_guard lk(g_mtx);
 		if (!g_initialized)
@@ -1914,6 +1999,7 @@ namespace BrawlOnlineCore
 
 	void SpectateEndGame()
 	{
+		FORGLORY_DELEGATE_VOID(SpectateEndGame);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		std::array<u8, 16> uid{};
 		{
@@ -1929,6 +2015,7 @@ namespace BrawlOnlineCore
 
 	void SpectateAbortWatch()
 	{
+		FORGLORY_DELEGATE_VOID(SpectateAbortWatch);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		Online::RoomWatch::Abort();
 #endif
@@ -1936,6 +2023,7 @@ namespace BrawlOnlineCore
 
 	SpectateStatus GetSpectateStatus()
 	{
+		FORGLORY_DELEGATE_RET(GetSpectateStatus);
 		SpectateStatus out;
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		out.watching = Online::RoomWatch::Watching();
@@ -1953,6 +2041,7 @@ namespace BrawlOnlineCore
 
 	bool ReplayBeginGame(const ReplaySessionMeta& meta)
 	{
+		FORGLORY_DELEGATE_RET(ReplayBeginGame, meta);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		std::lock_guard lk(g_mtx);
 		if (!g_initialized)
@@ -2047,6 +2136,7 @@ namespace BrawlOnlineCore
 
 	void ReplayRecordFrame(const ReplayFrameRecord& rec)
 	{
+		FORGLORY_DELEGATE_VOID(ReplayRecordFrame, rec);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		std::lock_guard lk(g_mtx);
 		if (!g_replay.active)
@@ -2062,6 +2152,7 @@ namespace BrawlOnlineCore
 
 	void ReplayEndGame(const std::string& endgJson, uint32_t lastFrame)
 	{
+		FORGLORY_DELEGATE_VOID(ReplayEndGame, endgJson, lastFrame);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		std::array<u8, 16> uid{};
 		bool endSpectate = false;
@@ -2097,6 +2188,7 @@ namespace BrawlOnlineCore
 
 	bool ReplayLoadForPlayback(const std::string& path, LoadedReplay& out, std::string& errOut)
 	{
+		FORGLORY_DELEGATE_RET(ReplayLoadForPlayback, path, out, errOut);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		Gprb::Replay::ReadOptions opts{};
 		opts.frames = true;
@@ -2130,6 +2222,7 @@ namespace BrawlOnlineCore
 
 	void ReplayGetStats(bool& recording, std::string& lastPath, uint32_t& framesRecorded, uint32_t& spectateChunks)
 	{
+		FORGLORY_DELEGATE_VOID(ReplayGetStats, recording, lastPath, framesRecorded, spectateChunks);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		std::lock_guard lk(g_mtx);
 		recording = g_replay.active;

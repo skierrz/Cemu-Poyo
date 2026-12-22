@@ -1,4 +1,8 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
+#include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
+#endif
 
 namespace Smash4Online::Detail
 {
@@ -15,6 +19,13 @@ namespace Smash4Online::Detail
 		{
 			UpdateSceneNameFromGuestArg(ctx.gpr[4] + 8u);
 			const std::string targetScene = GetCurrentSceneName();
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (IsForGloryMode())
+			{
+				ForGloryOnline::CoreBackend::SetCurrentSceneName(targetScene);
+				ForGloryOnline::Extensions::OnSceneChange(targetScene);
+			}
+#endif
 			if (targetScene == "TitleSequenceScene" &&
 			    g_bootToOnlinePending.exchange(false, std::memory_order_acq_rel) &&
 			    g_hasSceneReqSetName)
@@ -41,8 +52,8 @@ namespace Smash4Online::Detail
 					g_pendingOnlineMenuIntent = false;
 					g_pendingDirectPromptOnCss = false;
 				}
-				cemuLog_log(LogType::Force, "[Smash4OnlineUI] Rewriting SceneManager::replaceScene('{}' -> 'MeleeLocalSequenceScene') for BrawlOnline mode={}",
-					targetScene, static_cast<int>(mode));
+				cemuLog_log(LogType::Force, "[Smash4OnlineUI] Rewriting SceneManager::replaceScene('{}' -> 'MeleeLocalSequenceScene') for {} mode={}",
+					targetScene, BrandName(), static_cast<int>(mode));
 				// Ensure GlobalGameContext mode ID is Regular 4P Smash (0x01) when entering local CSS from Online menus!
 				WriteBE32(kVaGlobalModeId, 0x01u);
 				// Rewrite SceneRequest in-place to "MeleeLocalSequenceScene" so native CSS loads smoothly!
@@ -59,7 +70,7 @@ namespace Smash4Online::Detail
 			}
 			else if (targetScene == "MeleeFriendSequenceScene" && g_hasSceneReqSetName)
 			{
-				cemuLog_log(LogType::Force, "[Smash4OnlineUI] Rewriting SceneManager::replaceScene('MeleeFriendSequenceScene' -> 'MeleeLocalSequenceScene') -> creating BrawlOnline Room");
+				cemuLog_log(LogType::Force, "[Smash4OnlineUI] Rewriting SceneManager::replaceScene('MeleeFriendSequenceScene' -> 'MeleeLocalSequenceScene') -> creating {} Room", BrandName());
 				WriteBE32(kVaGlobalModeId, 0x01u);
 				const uint32_t origR3 = ctx.gpr[3];
 				const uint32_t origR4 = ctx.gpr[4];
@@ -159,10 +170,11 @@ namespace Smash4Online::Detail
 				const uint32_t seqMgr = (seqThis >= 0x10000000u && memory_isAddressRangeAccessible(seqThis, 4))
 					? ReadBE32(seqThis)
 					: 0u;
+				const uint32_t sceneReqVa = VaSceneReqScratch();
 				const bool canLaunch = seqThis >= 0x10000000u &&
 				                       seqMgr >= 0x01000000u &&
 				                       memory_isAddressRangeAccessible(seqMgr, 0x134u) &&
-				                       memory_isAddressRangeAccessible(kVaSceneReqScratch, 72) &&
+				                       sceneReqVa != 0u && memory_isAddressRangeAccessible(sceneReqVa, 72) &&
 				                       g_hasBuildMatchFromCss &&
 				                       g_hasPopScene &&
 				                       g_hasStateStackReplaceTop &&
@@ -334,8 +346,9 @@ namespace Smash4Online::Detail
 				const uint32_t seqMgr = (seqThis >= 0x10000000u && memory_isAddressRangeAccessible(seqThis, 4))
 					? ReadBE32(seqThis)
 					: 0u;
+				const uint32_t sceneReqVa = VaSceneReqScratch();
 				if (seqMgr >= 0x01000000u && memory_isAddressRangeAccessible(seqMgr, 0x134u) &&
-				    memory_isAddressRangeAccessible(kVaSceneReqScratch, 72))
+				    sceneReqVa != 0u && memory_isAddressRangeAccessible(sceneReqVa, 72))
 				{
 					MatchSetup ps{};
 					{
@@ -356,14 +369,14 @@ namespace Smash4Online::Detail
 					PoyoBridge::CallGuest(ctx, kVaStateQueuePush, seqThis + 0x8Cu, 5u);
 					WriteBE32(seqMgr + 0x130u, seqThis + 0x8Cu);
 
-					uint8_t* reqPtr = memory_getPointerFromVirtualOffset(kVaSceneReqScratch);
+					uint8_t* reqPtr = memory_getPointerFromVirtualOffset(sceneReqVa);
 					std::memset(reqPtr, 0, 72);
-					PoyoBridge::CallGuest(ctx, kVaSceneRequestSetName, kVaSceneReqScratch, kVaPracticeSceneName);
-					PoyoBridge::CallGuest(ctx, kVaSceneManagerReplaceIfNamed, seqMgr, kVaSceneReqScratch);
+					PoyoBridge::CallGuest(ctx, kVaSceneRequestSetName, sceneReqVa, kVaPracticeSceneName);
+					PoyoBridge::CallGuest(ctx, kVaSceneManagerReplaceIfNamed, seqMgr, sceneReqVa);
 
 					std::memset(reqPtr, 0, 72);
-					PoyoBridge::CallGuest(ctx, kVaSceneRequestSetName, kVaSceneReqScratch, kVaSystemIngameCallSceneName);
-					PoyoBridge::CallGuest(ctx, kVaSceneManagerPushScene, seqMgr, kVaSceneReqScratch);
+					PoyoBridge::CallGuest(ctx, kVaSceneRequestSetName, sceneReqVa, kVaSystemIngameCallSceneName);
+					PoyoBridge::CallGuest(ctx, kVaSceneManagerPushScene, seqMgr, sceneReqVa);
 
 					{
 						std::lock_guard lk(g_mtx);
@@ -821,6 +834,13 @@ namespace Smash4Online
 			}
 		}
 
+		// Allocate dynamic CODE_CAVE scratch arena via RPLLoader_AllocateCodeCaveMem (zero overlap with 4xM patches.txt).
+		if (!AllocateScratchArena())
+		{
+			cemuLog_log(LogType::Force, "[Smash4Online] Dynamic CODE_CAVE scratch arena allocation failed - failing closed");
+			return;
+		}
+
 		// Install hooks (MainLoopSeam and SceneChange use leaf=false because they invoke guest helpers).
 		PoyoBridge::RegisterGuestHook(0x033F3868u, &HookMainLoopSeam, nullptr, false);
 		PoyoBridge::RegisterGuestHook(0x033B9F18u, &HookSceneChange, nullptr, false);
@@ -1148,11 +1168,27 @@ namespace Smash4Online
 		g_eligible.store(true, std::memory_order_release);
 		g_enabled.store(true, std::memory_order_release);
 		g_state.store(State::Booting, std::memory_order_release);
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+			ForGloryOnline::CoreBackend::SetActive(true);
+#endif
 		EnsureBrawlOnlineCoreInit();
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+		{
+			std::string onlineDirCopy;
+			{
+				std::lock_guard lk(g_mtx);
+				onlineDirCopy = g_onlineDir;
+			}
+			ForGloryOnline::Extensions::OnTitleLoaded(onlineDirCopy);
+		}
+#endif
 		SeedDefaultBrawlOnlineMsbtOverrides();
 
-		cemuLog_log(LogType::Force, "[Smash4Online] Armed Gameplay-Only Rollback for Smash 4 USA v304 ({}/{} sig4 hooks verified, brawl_online_core={}, selfTest={})",
-			verified, std::size(kV304Hooks), BrawlOnlineCore::IsAvailable() ? "linked" : "stub",
+		cemuLog_log(LogType::Force, "[Smash4Online] Armed Gameplay-Only Rollback for Smash 4 USA v304 ({}/{} sig4 hooks verified, backend={}, selfTest={})",
+			verified, std::size(kV304Hooks),
+			IsForGloryMode() ? "4glory" : (BrawlOnlineCore::IsAvailable() ? "brawl_online_core" : "stub"),
 			g_selfTest.enabled ? 1 : 0);
 	}
 

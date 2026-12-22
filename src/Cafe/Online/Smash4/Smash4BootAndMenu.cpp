@@ -1,4 +1,7 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
+#endif
 
 namespace Smash4Online::Detail
 {
@@ -11,12 +14,12 @@ namespace Smash4Online::Detail
 		const bool requireLogin = (req && req[0] && req[0] != '0');
 		if (acc.updateRequired)
 		{
-			bannerOut = "Update required — open BrawlOnline Launcher.";
+			bannerOut = std::string("Update required - open ") + BrandName() + " Launcher.";
 			return true;
 		}
 		if (!acc.loggedIn && requireLogin)
 		{
-			bannerOut = "Sign in to BrawlOnline via the launcher to play online.";
+			bannerOut = std::string("Sign in to ") + BrandName() + " via the launcher to play online.";
 			return true;
 		}
 		return false;
@@ -27,7 +30,8 @@ namespace Smash4Online::Detail
 	{
 		std::lock_guard lk(g_mtx);
 		++g_friendListCtorHits;
-		cemuLog_log(LogType::Force, "[Smash4OnlineUI] WifiViewFriendListScene::ctor (0x0231811C) entered — BrawlOnline Rooms ready (hits={})", g_friendListCtorHits);
+		cemuLog_log(LogType::Force, "[Smash4OnlineUI] WifiViewFriendListScene::ctor (0x0231811C) entered - {} Rooms ready (hits={})",
+			BrandName(), g_friendListCtorHits);
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
@@ -40,6 +44,10 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookIsMenuButtonEnabled(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
+		// In 4Glory mode, keep the full retail Online Menu mosaic visible (zero hidden tiles;
+		// unimplemented tiles show "Coming soon!" tickers and clean native popups on click).
+		if (IsForGloryMode())
+			return PoyoBridge::GuestHookAction::RunOriginal;
 		// sub_0293B030(r3=menuTable, r4=btnId, r5=layoutVariant) -> returns 0 to disable/hide button
 		const uint32_t btnId = ctx.gpr[4];
 		if (IsDisabledOnlineButtonId(btnId))
@@ -126,17 +134,18 @@ namespace Smash4Online::Detail
 		if (nextSceneVa == 0)
 			return false;
 
-		const bool acc = memory_isAddressRangeAccessible(kVaSceneReqScratch, 72);
+		const uint32_t sceneReqVa = VaSceneReqScratch();
+		const bool acc = sceneReqVa != 0u && memory_isAddressRangeAccessible(sceneReqVa, 72);
 		cemuLog_log(LogType::Force, "[Smash4OnlineUI] SceneReplace: mgr=0x{:08x} hasSetName={} acc={} nextSceneVa=0x{:08x}",
 			mgr, g_hasSceneReqSetName ? 1 : 0, acc ? 1 : 0, nextSceneVa);
 		if (mgr >= 0x01000000u && g_hasSceneReqSetName && acc)
 		{
-			uint8_t* reqPtr = memory_getPointerFromVirtualOffset(kVaSceneReqScratch);
+			uint8_t* reqPtr = memory_getPointerFromVirtualOffset(sceneReqVa);
 			std::memset(reqPtr, 0, 72);
 			const uint32_t savedR3 = ctx.gpr[3];
 			const uint32_t savedR4 = ctx.gpr[4];
-			PoyoBridge::CallGuest(ctx, kVaSceneRequestSetName, kVaSceneReqScratch, nextSceneVa);
-			PoyoBridge::CallGuest(ctx, kVaSceneManagerReplaceScene, mgr, kVaSceneReqScratch);
+			PoyoBridge::CallGuest(ctx, kVaSceneRequestSetName, sceneReqVa, nextSceneVa);
+			PoyoBridge::CallGuest(ctx, kVaSceneManagerReplaceScene, mgr, sceneReqVa);
 			if (g_hasMenuTearDown)
 				PoyoBridge::CallGuest(ctx, kVaMenuTearDown);
 			ctx.gpr[3] = savedR3;
@@ -148,6 +157,8 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookMenuViewAddButtonEntry(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
+		if (IsForGloryMode())
+			return PoyoBridge::GuestHookAction::RunOriginal;
 		// MenuViewBase::addButtonEntry(r3=viewThis, r4=lumenBtnIdx, r5=isUnlocked, r6=layoutSlot, r7=isEnabled, r8=btnId)
 		const uint32_t viewThis = ctx.gpr[3];
 		const uint32_t lumenBtnIdx = ctx.gpr[4];
@@ -177,27 +188,30 @@ namespace Smash4Online::Detail
 		const uint32_t layoutCtrl = ReadBE32(viewThis + 0x228u);
 		if (layoutCtrl < 0x10000000u || !memory_isAddressRangeAccessible(layoutCtrl, 0x20u))
 			return;
-		if (!memory_isAddressRangeAccessible(kVaSssChildNameScratch, 0x60u))
+		const uint32_t childNameVa = VaSssChildNameScratch();
+		const uint32_t handleVa = VaSssHandleScratch();
+		const uint32_t rootHandleVa = VaSssRootHandleScratch();
+		if (childNameVa == 0u || !memory_isAddressRangeAccessible(childNameVa, 0x60u))
 			return;
 
 		const uint32_t savedR3 = ctx.gpr[3];
 		const uint32_t savedR4 = ctx.gpr[4];
 		const uint32_t savedR5 = ctx.gpr[5];
 
-		WriteBE32(kVaSssRootHandleScratch, 0u);
-		WriteBE32(kVaSssRootHandleScratch + 4u, 0u);
-		PoyoBridge::CallGuest(ctx, kVaLayoutCtrlGetRootHandle, layoutCtrl, kVaSssRootHandleScratch);
-		if (ReadBE32(kVaSssRootHandleScratch) != 0u)
+		WriteBE32(rootHandleVa, 0u);
+		WriteBE32(rootHandleVa + 4u, 0u);
+		PoyoBridge::CallGuest(ctx, kVaLayoutCtrlGetRootHandle, layoutCtrl, rootHandleVa);
+		if (ReadBE32(rootHandleVa) != 0u)
 		{
 			auto hidePath = [&](const char* path) {
-				uint8_t* dst = memory_getPointerFromVirtualOffset(kVaSssChildNameScratch);
+				uint8_t* dst = memory_getPointerFromVirtualOffset(childNameVa);
 				std::memcpy(dst, path, std::strlen(path) + 1u);
-				WriteBE32(kVaSssHandleScratch, 0u);
-				WriteBE32(kVaSssHandleScratch + 4u, 0u);
-				PoyoBridge::CallGuest(ctx, kVaLumenMcGetChildByPath, kVaSssHandleScratch, kVaSssRootHandleScratch, kVaSssChildNameScratch);
-				if (ReadBE32(kVaSssHandleScratch) != 0u)
-					PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, kVaSssHandleScratch, 0u);
-				PoyoBridge::CallGuest(ctx, kVaLumenMcDtor, kVaSssHandleScratch, 2u);
+				WriteBE32(handleVa, 0u);
+				WriteBE32(handleVa + 4u, 0u);
+				PoyoBridge::CallGuest(ctx, kVaLumenMcGetChildByPath, handleVa, rootHandleVa, childNameVa);
+				if (ReadBE32(handleVa) != 0u)
+					PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, handleVa, 0u);
+				PoyoBridge::CallGuest(ctx, kVaLumenMcDtor, handleVa, 2u);
 			};
 			for (uint32_t idx = 0u; idx < 32u; ++idx)
 			{
@@ -213,7 +227,7 @@ namespace Smash4Online::Detail
 			hidePath("btn_group/bg_mc");
 			hidePath("btn_group/base_mc");
 		}
-		PoyoBridge::CallGuest(ctx, kVaLumenMcDtor, kVaSssRootHandleScratch, 2u);
+		PoyoBridge::CallGuest(ctx, kVaLumenMcDtor, rootHandleVa, 2u);
 
 		ctx.gpr[3] = savedR3;
 		ctx.gpr[4] = savedR4;
@@ -229,7 +243,7 @@ namespace Smash4Online::Detail
 			vtbl = ReadBE32(viewThis + 0x54u);
 			g_activeMenuViewVtbl.store(vtbl, std::memory_order_release);
 		}
-		if (vtbl == 0x1010F20Cu)
+		if (vtbl == 0x1010F20Cu && !IsForGloryMode())
 			HideDisabledWifiMenuTiles(ctx, viewThis);
 		if (g_pendingMenuViewExit.exchange(false, std::memory_order_acq_rel))
 		{
@@ -261,6 +275,18 @@ namespace Smash4Online::Detail
 			if (g_codePrompt != CodePromptKind::None)
 				return true;
 		}
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+		{
+			std::string gateNotice;
+			const auto pol = ForGloryOnline::Extensions::GetWave1QueueGatePolicy();
+			if (ForGloryOnline::Extensions::EvaluateOnlineMenuButtonClick(vtable, globalButtonId, pol, gateNotice) ==
+			    ForGloryOnline::Extensions::OnlineMenuClickOutcome::BlockedWithPopup)
+			{
+				return true;
+			}
+		}
+#endif
 		if (vtable == 0x1010F20Cu && (globalButtonId == 13u || IsDisabledOnlineButtonId(globalButtonId)))
 			return true;
 		if (vtable == 0x1010F05Cu && (globalButtonId == 23u || globalButtonId == 24u))
@@ -364,7 +390,34 @@ namespace Smash4Online::Detail
 			}
 		}
 
-		// 1. Block disabled/non-working options on MenuViewWifiScene (Spectate, Share, Events, Internet Options).
+		// 1. 4Glory Wave 1 queue gate (in-place Ranked denial when FORGLORY_RANKED_ENABLED != 1,
+		//    mod public-queue gate, and retail "Coming soon!" dead-tile notice popups with zero softlock).
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+		{
+			std::string gateNotice;
+			const auto pol = ForGloryOnline::Extensions::GetWave1QueueGatePolicy();
+			if (ForGloryOnline::Extensions::EvaluateOnlineMenuButtonClick(vtable, globalButtonId, pol, gateNotice) ==
+			    ForGloryOnline::Extensions::OnlineMenuClickOutcome::BlockedWithPopup)
+			{
+				cancelAndKeepMenuIdle();
+				g_pendingCssSfx.store(3u, std::memory_order_release);
+				QueueNativePopup(0u, gateNotice, 0u, NativePopupPurpose::OnlineMenuNotice);
+				{
+					std::lock_guard lk(g_mtx);
+					++g_disabledBtnBlockHits;
+					g_onlineMenuBlockedNotice = true;
+					g_onlineMenuBannerText = gateNotice;
+					g_onlineMenuBannerUntil = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+				}
+				cemuLog_log(LogType::Force, "[Smash4OnlineUI] 4Glory in-place menu gate blocked vtbl=0x{:08x} btnId={}: {}",
+					vtable, globalButtonId, gateNotice);
+				return PoyoBridge::GuestHookAction::Return;
+			}
+		}
+#endif
+
+		// 1b. Block disabled/non-working options on MenuViewWifiScene (Spectate, Share, Events, Internet Options).
 		if (vtable == 0x1010F20Cu && IsDisabledOnlineButtonId(globalButtonId))
 		{
 			cancelAndKeepMenuIdle();
@@ -393,7 +446,7 @@ namespace Smash4Online::Detail
 				cemuLog_log(LogType::Force, "[Smash4OnlineUI] Blocked With Friends (btnId=13): {}", blockBanner);
 				return PoyoBridge::GuestHookAction::Return;
 			}
-			cemuLog_log(LogType::Force, "[Smash4OnlineUI] With Friends (btnId=13) -> opening BrawlOnline With Friends menu (Direct 1v1 / Create Room / Join Room)");
+			cemuLog_log(LogType::Force, "[Smash4OnlineUI] With Friends (btnId=13) -> opening {} With Friends menu (Direct 1v1 / Create Room / Join Room)", BrandName());
 			OpenCodePrompt(CodePromptKind::WithFriendsMenu);
 			return PoyoBridge::GuestHookAction::Return;
 		}
@@ -437,7 +490,7 @@ namespace Smash4Online::Detail
 			}
 			EnsureBrawlOnlineCoreInit();
 			UpdateOnlineCssMsbtOverrides();
-			cemuLog_log(LogType::Force, "[Smash4OnlineUI] For Fun (btnId=23) -> jumping IMMEDIATELY to BrawlOnline Unranked 1v1 CSS (idle; press START to search)");
+			cemuLog_log(LogType::Force, "[Smash4OnlineUI] For Fun (btnId=23) -> jumping IMMEDIATELY to {} Unranked 1v1 CSS (idle; press START to search)", BrandName());
 			g_pendingReplaceSceneNameVa.store(kVaMeleeLocalSeqSceneName, std::memory_order_release);
 			return PoyoBridge::GuestHookAction::Return;
 		}
@@ -481,7 +534,7 @@ namespace Smash4Online::Detail
 			}
 			EnsureBrawlOnlineCoreInit();
 			UpdateOnlineCssMsbtOverrides();
-			cemuLog_log(LogType::Force, "[Smash4OnlineUI] For Glory (btnId=24) -> jumping IMMEDIATELY to BrawlOnline Ranked 1v1 CSS (idle; press START to search)");
+			cemuLog_log(LogType::Force, "[Smash4OnlineUI] For Glory (btnId=24) -> jumping IMMEDIATELY to {} Ranked 1v1 CSS (idle; press START to search)", BrandName());
 			g_pendingReplaceSceneNameVa.store(kVaMeleeLocalSeqSceneName, std::memory_order_release);
 			return PoyoBridge::GuestHookAction::Return;
 		}

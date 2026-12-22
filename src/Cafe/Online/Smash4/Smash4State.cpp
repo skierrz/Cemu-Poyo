@@ -3,11 +3,55 @@
 namespace Smash4Online::Detail
 {
 
+	// ---- Dynamic CODE_CAVE scratch arena ----
+	std::atomic<uint32_t> g_scratchArenaBaseVa{ 0u };
+	static std::mutex g_scratchArenaMtx;
+	static MEMPTR<void> g_scratchArenaMemPtr{ nullptr };
+
+	bool AllocateScratchArena() noexcept
+	{
+		ReleaseScratchArena();
+		std::lock_guard lk(g_scratchArenaMtx);
+		MEMPTR<void> mem = RPLLoader_AllocateCodeCaveMem(kScratchArenaAlignment, kScratchArenaTotalBytes);
+		const uint32_t base = mem.GetMPTR();
+		if (base == 0u || !memory_isAddressRangeAccessible(base, kScratchArenaTotalBytes))
+		{
+			if (base != 0u)
+				RPLLoader_ReleaseCodeCaveMem(mem);
+			g_scratchArenaMemPtr = nullptr;
+			g_scratchArenaBaseVa.store(0u, std::memory_order_release);
+			cemuLog_log(LogType::Force, "[Smash4Online] Failed to allocate {} KiB dynamic CODE_CAVE scratch arena",
+				kScratchArenaTotalBytes / 1024u);
+			return false;
+		}
+		std::memset(memory_getPointerFromVirtualOffset(base), 0, kScratchArenaTotalBytes);
+		g_scratchArenaMemPtr = mem;
+		g_scratchArenaBaseVa.store(base, std::memory_order_release);
+		cemuLog_log(LogType::Force, "[Smash4Online] Allocated {} KiB dynamic CODE_CAVE scratch arena at 0x{:08x}..0x{:08x}",
+			kScratchArenaTotalBytes / 1024u, base, base + kScratchArenaTotalBytes);
+		return true;
+	}
+
+	void ReleaseScratchArena() noexcept
+	{
+		std::lock_guard lk(g_scratchArenaMtx);
+		const uint32_t base = g_scratchArenaBaseVa.exchange(0u, std::memory_order_acq_rel);
+		if (g_scratchArenaMemPtr.GetMPTR() != 0u)
+		{
+			RPLLoader_ReleaseCodeCaveMem(g_scratchArenaMemPtr);
+			g_scratchArenaMemPtr = nullptr;
+		}
+		if (base != 0u)
+		{
+			cemuLog_log(LogType::Force, "[Smash4Online] Released dynamic CODE_CAVE scratch arena at 0x{:08x}", base);
+		}
+	}
+
 	// ---- Global state ----
 	std::mutex g_mtx;
 	std::atomic<bool> g_enabled{ false };
 	std::atomic<bool> g_eligible{ false };
-	bool g_coreInited = false;
+	std::atomic<bool> g_coreInited{ false };
 	std::atomic<State> g_state{ State::Disabled };
 	std::string g_currentScene;
 	uint32_t g_seqSceneThis = 0;

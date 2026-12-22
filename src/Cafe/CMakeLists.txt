@@ -156,8 +156,8 @@ add_library(CemuCafe
   Online/Smash4/Smash4Theme.h
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryOnline.h>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryOnlinePlugin.cpp>
-  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/WiiuNetAdapter.h>
-  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/WiiuNetAdapter.cpp>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGlorySmash4Extensions.h>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGlorySmash4Extensions.cpp>
   HW/Latte/Core/LattePerformanceMonitor.cpp
   HW/Latte/Core/LattePerformanceMonitor.h
   HW/Latte/Core/LattePM4.h
@@ -697,11 +697,28 @@ endif()
 add_library(CemuBrawlOnlineCore STATIC
   Online/BrawlOnlineCoreAdapter.cpp
   Online/BrawlOnlineCoreAdapter.h
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryCoreBackend.h>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryCoreBackend.cpp>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/WiiuNetAdapter.h>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/WiiuNetAdapter.cpp>
 )
 target_include_directories(CemuBrawlOnlineCore PRIVATE "../")
 if(CEMU_HAS_BRAWL_ONLINE_CORE)
   target_compile_definitions(CemuBrawlOnlineCore PRIVATE CEMU_HAS_BRAWL_ONLINE_CORE=1)
   target_link_libraries(CemuBrawlOnlineCore PRIVATE brawl_online_core_standalone)
+endif()
+if(ENABLE_4GLORY_PLUGIN)
+  target_compile_definitions(CemuBrawlOnlineCore PRIVATE ENABLE_4GLORY_PLUGIN=1)
+  target_link_libraries(CemuBrawlOnlineCore PRIVATE
+    smash4_online::all
+    wiiunet::rollback_core
+    wiiunet::transport
+    wiiunet::smash4_compat
+    brawlonline::picojson
+  )
+  if(WIN32)
+    target_link_libraries(CemuBrawlOnlineCore PRIVATE ws2_32)
+  endif()
 endif()
 
   target_link_libraries(CemuCafe PRIVATE

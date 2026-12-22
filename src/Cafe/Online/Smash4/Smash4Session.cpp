@@ -1,40 +1,111 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
+#include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
+#endif
 
 namespace Smash4Online::Detail
 {
 	void EnsureBrawlOnlineCoreInit()
 	{
-		if (g_coreInited || !BrawlOnlineCore::IsAvailable())
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+			ForGloryOnline::CoreBackend::SetActive(true);
+#endif
+		if (g_coreInited.load(std::memory_order_acquire) || !BrawlOnlineCore::IsAvailable())
 			return;
-		g_coreInited = true;
+		g_coreInited.store(true, std::memory_order_release);
 
+		const bool fgMode = IsForGloryMode();
 		std::string onlineDir;
-		if (const char* envDir = std::getenv("CEMU_BRAWL_ONLINE_DIR"); envDir && envDir[0])
-			onlineDir = envDir;
-		else if (auto cliDir = LaunchSettings::GetBrawlOnlineDir(); cliDir.has_value() && !cliDir->empty())
-			onlineDir = cliDir->string();
-		else
-			onlineDir = ActiveSettings::GetUserDataPath("brawlonline").string();
+		if (fgMode)
+		{
+			if (const char* envFg = std::getenv("FORGLORY_ONLINE_DIR"); envFg && envFg[0])
+				onlineDir = envFg;
+			else if (const char* envSm = std::getenv("SM4SHNET_ONLINE_DIR"); envSm && envSm[0])
+				onlineDir = envSm;
+		}
+		if (onlineDir.empty())
+		{
+			if (const char* envDir = std::getenv("CEMU_BRAWL_ONLINE_DIR"); envDir && envDir[0])
+				onlineDir = envDir;
+			else if (auto cliDir = LaunchSettings::GetBrawlOnlineDir(); cliDir.has_value() && !cliDir->empty())
+				onlineDir = cliDir->string();
+			else
+				onlineDir = ActiveSettings::GetUserDataPath(fgMode ? "4glory" : "brawlonline").string();
+		}
 
-		std::string mmHost = "mm.brawlonline.net";
+		// Endpoint precedence (highest -> lowest):
+		//   1. Explicit CLI flags (--mm-host / --mm-port)
+		//   2. FORGLORY_MM_HOST/PORT or SM4SHNET_MM_HOST/PORT (or FORGLORY_MM_SERVER / SM4SHNET_MM_SERVER)
+		//   3. CEMU_BRAWL_ONLINE_MM_HOST / CEMU_BRAWL_ONLINE_MM_PORT
+		//   4. user.json (resolved inside ForGloryCoreBackend only when no explicit CLI/env override)
+		//   5. Built-in default (mm.4glory.gg:43113 for 4Glory)
+		std::string mmHost = fgMode ? "mm.4glory.gg" : "mm.brawlonline.net";
+		uint16_t mmPort = fgMode ? 43113u : 43114u;
 		if (const char* envHost = std::getenv("CEMU_BRAWL_ONLINE_MM_HOST"); envHost && envHost[0])
 			mmHost = envHost;
-
-		uint16_t mmPort = 43114;
 		if (const char* envPort = std::getenv("CEMU_BRAWL_ONLINE_MM_PORT"); envPort && envPort[0])
 		{
 			const unsigned long p = std::strtoul(envPort, nullptr, 10);
 			if (p > 0 && p <= 65535)
 				mmPort = static_cast<uint16_t>(p);
 		}
+		if (fgMode)
+		{
+			const char* envSrv = std::getenv("FORGLORY_MM_SERVER");
+			if (!envSrv || !envSrv[0])
+				envSrv = std::getenv("SM4SHNET_MM_SERVER");
+			if (envSrv && envSrv[0])
+			{
+				std::string s(envSrv);
+				if (s.rfind("udp://", 0) == 0 || s.rfind("tcp://", 0) == 0)
+					s.erase(0, 6);
+				const size_t colon = s.rfind(':');
+				if (colon != std::string::npos && s.find(':') == colon && colon > 0)
+				{
+					mmHost = s.substr(0, colon);
+					const unsigned long p = std::strtoul(s.c_str() + colon + 1, nullptr, 10);
+					if (p > 0 && p <= 65535)
+						mmPort = static_cast<uint16_t>(p);
+				}
+				else if (!s.empty())
+				{
+					mmHost = s;
+				}
+			}
+			const char* envFgHost = std::getenv("FORGLORY_MM_HOST");
+			if (!envFgHost || !envFgHost[0])
+				envFgHost = std::getenv("SM4SHNET_MM_HOST");
+			if (envFgHost && envFgHost[0])
+				mmHost = envFgHost;
+			const char* envFgPort = std::getenv("FORGLORY_MM_PORT");
+			if (!envFgPort || !envFgPort[0])
+				envFgPort = std::getenv("SM4SHNET_MM_PORT");
+			if (envFgPort && envFgPort[0])
+			{
+				const unsigned long p = std::strtoul(envFgPort, nullptr, 10);
+				if (p > 0 && p <= 65535)
+					mmPort = static_cast<uint16_t>(p);
+			}
+		}
+		if (auto cliHost = LaunchSettings::GetMatchmakingHost(); cliHost.has_value() && !cliHost->empty())
+			mmHost = *cliHost;
+		if (auto cliPort = LaunchSettings::GetMatchmakingPort(); cliPort.has_value() && *cliPort > 0)
+			mmPort = *cliPort;
 
-		std::string accountsUrl = "https://accounts.brawlonline.net";
+		std::string accountsUrl = fgMode ? "https://4glory.gg" : "https://accounts.brawlonline.net";
+		if (fgMode)
+		{
+			if (const char* envFgAcc = std::getenv("FORGLORY_ACCOUNTS_URL"); envFgAcc && envFgAcc[0])
+				accountsUrl = envFgAcc;
+		}
 		if (const char* envAcc = std::getenv("CEMU_BRAWL_ONLINE_ACCOUNTS_URL"); envAcc && envAcc[0])
 			accountsUrl = envAcc;
 
 		BrawlOnlineCore::HostCallbacks cb{};
-		cb.onScreenMessage = [](const std::string& text, uint32_t, uint32_t) {
-			cemuLog_log(LogType::Force, "[BrawlOnlineCore] {}", text);
+		cb.onScreenMessage = [fgMode](const std::string& text, uint32_t, uint32_t) {
+			cemuLog_log(LogType::Force, "[{}] {}", fgMode ? "4GloryCore" : "BrawlOnlineCore", text);
 		};
 		{
 			std::lock_guard lk(g_mtx);
@@ -57,7 +128,7 @@ namespace Smash4Online::Detail
 		const char* v = std::getenv("CEMU_SMASH4_GP_ROLLBACK");
 		if (v && std::strcmp(v, "0") == 0)
 			return false;
-		return Rollback::IsEnabled() || (v && v[0] && v[0] != '0') || IsSelfTestEnvSet();
+		return IsForGloryMode() || Rollback::IsEnabled() || (v && v[0] && v[0] != '0') || IsSelfTestEnvSet();
 	}
 
 
@@ -192,10 +263,31 @@ namespace Smash4Online
 		if (!g_eligible.load(std::memory_order_acquire) || !BrawlOnlineCore::IsAvailable())
 			return false;
 		EnsureBrawlOnlineCoreInit();
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+		{
+			smash4_online::MatchQueueMode qmode = smash4_online::MatchQueueMode::kForGlory1v1;
+			if (mode == BrawlOnlineCore::SearchMode::Ranked) qmode = smash4_online::MatchQueueMode::kRanked1v1;
+			else if (mode == BrawlOnlineCore::SearchMode::Direct) qmode = smash4_online::MatchQueueMode::kDirect;
+			else if (mode == BrawlOnlineCore::SearchMode::Twos || mode == BrawlOnlineCore::SearchMode::Teams)
+				qmode = smash4_online::MatchQueueMode::kForGloryTeam;
+			std::string gateNotice;
+			const auto pol = ForGloryOnline::Extensions::GetWave1QueueGatePolicy();
+			if (!smash4_online::evaluate_wave1_queue_gate(qmode, pol, gateNotice))
+			{
+				std::lock_guard lk(g_mtx);
+				g_onlineCssLock = false;
+				SetTransientCssErrorLocked(gateNotice);
+				return false;
+			}
+		}
+#endif
+		bool prevOnlineCssSession = false;
 		bool inRoomNow = false;
 		bool canPracticeQueue = false;
 		{
 			std::lock_guard lk(g_mtx);
+			prevOnlineCssSession = g_onlineCssSession;
 			g_activeSearchMode = mode;
 			g_activeConnectCode = connectCode;
 			g_searchStartedAt = std::chrono::steady_clock::now();
@@ -219,6 +311,7 @@ namespace Smash4Online
 		if (!BrawlOnlineCore::StartSearch(mode, connectCode))
 		{
 			std::lock_guard lk(g_mtx);
+			g_onlineCssSession = prevOnlineCssSession;
 			g_onlineCssLock = false;
 			SetTransientCssErrorLocked("Could not start matchmaking (sign in via launcher)");
 			return false;
@@ -384,7 +477,7 @@ namespace Smash4Online
 
 		if (out.codePrompt == CodePromptKind::WithFriendsMenu)
 		{
-			out.codePromptTitle = "BrawlOnline - With Friends";
+			out.codePromptTitle = std::string(BrandName()) + " - With Friends";
 			out.codePromptHint = "Choose Direct 1v1, Create Room, or Join Room (2-4P Rollback)";
 		}
 		else if (out.codePrompt == CodePromptKind::DirectConnectCode)
@@ -434,15 +527,24 @@ namespace Smash4Online
 			}
 			if (acc.loggedIn)
 			{
-				out.accountTag = acc.displayName;
-				if (!acc.connectCode.empty())
-					out.accountTag += " (" + acc.connectCode + ")";
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (IsForGloryMode())
+				{
+					out.accountTag = smash4_online::plugins::format_online_menu_header(acc.displayName, acc.connectCode);
+				}
+				else
+#endif
+				{
+					out.accountTag = acc.displayName;
+					if (!acc.connectCode.empty() && acc.connectCode != acc.displayName)
+						out.accountTag += " (" + acc.connectCode + ")";
+				}
 				if (acc.rankedRating > 0.0f)
 					out.accountTag += "  " + std::to_string(static_cast<int>(acc.rankedRating + 0.5f)) + " Elo";
 			}
 			else
 			{
-				out.accountTag = "BrawlOnline (Sign in via launcher)";
+				out.accountTag = std::string(BrandName()) + " (Sign in via launcher)";
 			}
 
 			st = BrawlOnlineCore::GetSearchStatus();
@@ -593,7 +695,7 @@ namespace Smash4Online
 		}
 		else
 		{
-			out.accountTag = "BrawlOnline Rollback";
+			out.accountTag = std::string(BrandName()) + " Rollback";
 		}
 
 		if (out.errorLine.empty() && !transientErr.empty())
@@ -1143,7 +1245,7 @@ namespace Smash4Online
 					return acc.displayName.substr(0, 16);
 			}
 		}
-		return "BrawlOnline";
+		return BrandName();
 	}
 
 
@@ -1750,20 +1852,40 @@ namespace Smash4Online
 					CancelMatchmaking();
 				if (room.inRoom || room.joining)
 				{
-					cemuLog_log(LogType::Force, "[Smash4Online] Returned to menus — leaving active BrawlOnline room");
+					cemuLog_log(LogType::Force, "[Smash4Online] Returned to menus - leaving active {} room", BrandName());
 					RoomLeave();
 				}
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (IsForGloryMode())
+					ForGloryOnline::Extensions::SetModRulesetSuspendedForOnlineRoom(false);
+#endif
 			}
 
-			// Launcher hand-off (join-room.json): room join, room create, Direct invite, or Play Unranked/Ranked!
+			// Wait until MenuButtonSequenceScene (or CSS) is live before triggering launcher hand-off
+			// so HookMenuBtnSeqUpdate runs the clean native exit -> mode=35 -> CharacterSelectNormalScene path!
+			const bool fgReadyForLauncherTransition = !IsForGloryMode() || onCss ||
+				(g_sceneMgrThis >= 0x01000000u &&
+				 (curScene == "MenuButtonSequenceScene" ||
+				  curScene == "CharacterSelectNormalScene" || curScene == "MeleeLocalSequenceScene"));
 			if (!g_launcherSeqInitialized)
 			{
 				g_launcherSeqInitialized = true;
-				g_lastLauncherJoinSeq = room.launcherJoinSeq;
-				g_lastLauncherCreateSeq = room.launcherCreateSeq;
-				g_lastLauncherDirectSeq = room.launcherDirectSeq;
+				if (IsForGloryMode())
+				{
+					// Do not swallow pre-seeded cold-boot join-room.json requests (seq > 0).
+					g_lastLauncherJoinSeq = 0u;
+					g_lastLauncherCreateSeq = 0u;
+					g_lastLauncherDirectSeq = 0u;
+				}
+				else
+				{
+					g_lastLauncherJoinSeq = room.launcherJoinSeq;
+					g_lastLauncherCreateSeq = room.launcherCreateSeq;
+					g_lastLauncherDirectSeq = room.launcherDirectSeq;
+				}
 			}
-			else if (curState != State::InMatchRollback && curState != State::LaunchingMatch && curState != State::StageStriking)
+			if (fgReadyForLauncherTransition &&
+			    curState != State::InMatchRollback && curState != State::LaunchingMatch && curState != State::StageStriking)
 			{
 				if (room.launcherJoinSeq != g_lastLauncherJoinSeq || room.launcherCreateSeq != g_lastLauncherCreateSeq)
 				{
@@ -1800,17 +1922,20 @@ namespace Smash4Online
 					std::string lcode = room.launcherDirectCode;
 					if (q == 1u) { lmode = BrawlOnlineCore::SearchMode::Unranked; lcode.clear(); }
 					else if (q == 2u) { lmode = BrawlOnlineCore::SearchMode::Ranked; lcode.clear(); }
+					else if (q == 3u) { lmode = BrawlOnlineCore::SearchMode::Twos; lcode.clear(); }
+					if (StartMatchmaking(lmode, lcode))
 					{
-						std::lock_guard lk(g_mtx);
-						g_onlineCssSession = true;
-						g_cssAutoJoinedThisEntry = false;
-						g_inRoomSessionMode = false;
-						g_codePrompt = CodePromptKind::None;
+						{
+							std::lock_guard lk(g_mtx);
+							g_onlineCssSession = true;
+							g_cssAutoJoinedThisEntry = false;
+							g_inRoomSessionMode = false;
+							g_codePrompt = CodePromptKind::None;
+						}
+						WriteBE32(kVaGlobalModeId, 0x01u);
+						if (!onCss)
+							g_pendingReplaceSceneNameVa.store(kVaMeleeLocalSeqSceneName, std::memory_order_release);
 					}
-					WriteBE32(kVaGlobalModeId, 0x01u);
-					StartMatchmaking(lmode, lcode);
-					if (!onCss)
-						g_pendingReplaceSceneNameVa.store(kVaMeleeLocalSeqSceneName, std::memory_order_release);
 				}
 			}
 
@@ -2496,7 +2621,7 @@ namespace Smash4Online
 				BrawlOnlineCore::StageSetupEnd();
 			Rollback::DisengageGameplayMatchRollback();
 			g_state.store(State::ReturningToCss, std::memory_order_release);
-			cemuLog_log(LogType::Force, "[Smash4Online] Gameplay Rollback DISENGAGED — returning to CSS (bo3Next={}, clearHo={})",
+			cemuLog_log(LogType::Force, "[Smash4Online] Gameplay Rollback DISENGAGED - returning to CSS (bo3Next={}, clearHo={})",
 				bo3NextGame ? 1 : 0, clearHandover ? 1 : 0);
 		}
 	}
@@ -2520,11 +2645,29 @@ namespace Smash4Online
 		g_nativePopupOpen.store(false, std::memory_order_release);
 		g_pendingCloseNativePopup.store(false, std::memory_order_release);
 		ClearNativeRuleMsbtOverrides();
-		if (g_coreInited)
+		{
+			std::lock_guard lk(g_msbtMtx);
+			g_msbtOverrides.clear();
+			g_msbtNextSlot = 0u;
+		}
+		g_launcherSeqInitialized = false;
+		g_lastLauncherJoinSeq = 0u;
+		g_lastLauncherCreateSeq = 0u;
+		g_lastLauncherDirectSeq = 0u;
+		if (g_coreInited.exchange(false, std::memory_order_acq_rel))
 		{
 			BrawlOnlineCore::Shutdown();
-			g_coreInited = false;
 		}
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+		{
+			Rollback::SetTransportAdapter(nullptr);
+			ForGloryOnline::CoreBackend::DisconnectWiiuNetHandover();
+			ForGloryOnline::Extensions::Shutdown();
+			ForGloryOnline::CoreBackend::SetActive(false);
+		}
+#endif
+		ReleaseScratchArena();
 		g_enabled.store(false, std::memory_order_release);
 		g_eligible.store(false, std::memory_order_release);
 		g_state.store(State::Disabled, std::memory_order_release);

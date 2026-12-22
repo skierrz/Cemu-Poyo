@@ -408,4 +408,29 @@ if(MSVC)
 endif()
 add_subdirectory("dependencies/brawlonline" EXCLUDE_FROM_ALL)
 
+if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
+	add_executable(CemuBellaForGloryIntegrationTest
+		tests/bella_forglory_integration_test.cpp
+		src/Cafe/Online/BrawlOnlineCoreAdapter.cpp
+		src/Cafe/Online/ForGlory/ForGloryCoreBackend.cpp
+		src/Cafe/Online/ForGlory/WiiuNetAdapter.cpp
+	)
+	target_compile_definitions(CemuBellaForGloryIntegrationTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
+	target_include_directories(CemuBellaForGloryIntegrationTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuBellaForGloryIntegrationTest PRIVATE
+		smash4_online::all
+		wiiunet::rollback_core
+		wiiunet::transport
+		wiiunet::smash4_compat
+		brawlonline::picojson
+		ws2_32
+	)
+	if(MSVC)
+		set_property(TARGET CemuBellaForGloryIntegrationTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuBellaForGloryIntegration COMMAND CemuBellaForGloryIntegrationTest)
+endif()
+
 add_subdirectory(src)

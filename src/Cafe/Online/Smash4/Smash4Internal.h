@@ -40,6 +40,51 @@ namespace Smash4Online::Detail
 {
 	using namespace Smash4Online::Addresses;
 
+	// ---- Dynamic CODE_CAVE scratch arena (4xM / GraphicPack safe) ----
+	extern std::atomic<uint32_t> g_scratchArenaBaseVa;
+	bool AllocateScratchArena() noexcept;
+	void ReleaseScratchArena() noexcept;
+
+	inline uint32_t ScratchArenaBaseVa() noexcept
+	{
+		return g_scratchArenaBaseVa.load(std::memory_order_acquire);
+	}
+	inline uint32_t ResolveScratchVa(uint32_t offset) noexcept
+	{
+		const uint32_t base = ScratchArenaBaseVa();
+		return (base != 0u && offset < kScratchArenaTotalBytes) ? (base + offset) : 0u;
+	}
+	inline uint32_t VaMsbtPoolBase() noexcept { return ResolveScratchVa(kOffMsbtPoolBase); }
+	inline uint32_t VaSceneReqScratch() noexcept { return ResolveScratchVa(kOffSceneReqScratch); }
+	inline uint32_t VaTeamRulesScratch() noexcept { return ResolveScratchVa(kOffTeamRulesScratch); }
+	inline uint32_t VaSfxHandleScratch() noexcept { return ResolveScratchVa(kOffSfxHandleScratch); }
+	inline uint32_t VaLockHandleScratch() noexcept { return ResolveScratchVa(kOffLockHandleScratch); }
+	inline uint32_t VaSlotEntry92Scratch() noexcept { return ResolveScratchVa(kOffSlotEntry92Scratch); }
+	inline uint32_t VaCpuDialHandleScratch() noexcept { return ResolveScratchVa(kOffCpuDialHandleScratch); }
+	inline uint32_t VaWinLabelScratch() noexcept { return ResolveScratchVa(kOffWinLabelScratch); }
+	inline uint32_t VaSssChildNameScratch() noexcept { return ResolveScratchVa(kOffSssChildNameScratch); }
+	inline uint32_t VaSssHandleScratch() noexcept { return ResolveScratchVa(kOffSssHandleScratch); }
+	inline uint32_t VaSssTmpHandleScratch() noexcept { return ResolveScratchVa(kOffSssTmpHandleScratch); }
+	inline uint32_t VaSssRootHandleScratch() noexcept { return ResolveScratchVa(kOffSssRootHandleScratch); }
+	inline uint32_t VaNothingTmpScratch() noexcept { return ResolveScratchVa(kOffNothingTmpScratch); }
+	inline uint32_t VaNothingChildScratch() noexcept { return ResolveScratchVa(kOffNothingChildScratch); }
+	inline uint32_t VaNothingNameScratch() noexcept { return ResolveScratchVa(kOffNothingNameScratch); }
+	inline uint32_t VaPopupParamScratch() noexcept { return ResolveScratchVa(kOffPopupParamScratch); }
+
+	inline bool IsForGloryMode() noexcept
+	{
+#if defined(ENABLE_4GLORY_PLUGIN)
+		return LaunchSettings::IsForGloryEnabled() && !LaunchSettings::IsForGloryLegacyEnabled();
+#else
+		return false;
+#endif
+	}
+
+	inline const char* BrandName() noexcept
+	{
+		return IsForGloryMode() ? "4Glory" : "BrawlOnline";
+	}
+
 	// ---- Guest memory R/W helpers ----
 	inline bool IsGuestWritable(uint32_t addr, uint32_t size) noexcept
 	{
@@ -232,7 +277,7 @@ namespace Smash4Online::Detail
 	extern std::mutex g_mtx;
 	extern std::atomic<bool> g_enabled;
 	extern std::atomic<bool> g_eligible;
-	extern bool g_coreInited;
+	extern std::atomic<bool> g_coreInited;
 	extern std::atomic<State> g_state;
 	extern std::string g_currentScene;
 	extern uint32_t g_seqSceneThis;
@@ -775,6 +820,9 @@ namespace Smash4Online::Detail
 	void EnsureBrawlOnlineCoreInit();
 	bool IsSelfTestEnvSet();
 	bool IsGameplayRollbackEnvSet();
+
+	// ---- Smash4PeerTransport.cpp ----
+	std::optional<std::string> ConfigureGameplayNetForActiveEngine(const BrawlOnlineCore::MatchHandover& ho, uint8_t gcMask);
 
 	// ---- Smash4Replay.cpp ----
 	std::string SerializeMatchSetupJson(const MatchSetup& s, uint8_t gcMask);

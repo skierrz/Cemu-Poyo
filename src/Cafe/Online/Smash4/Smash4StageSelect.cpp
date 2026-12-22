@@ -1,4 +1,7 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
+#endif
 
 namespace Smash4Online::Detail
 {
@@ -52,7 +55,8 @@ namespace Smash4Online::Detail
 		(void)sssThis;
 		if (!g_hasLumenMcGetChild || !g_hasLumenMcSetLabel || !g_hasLumenMcGotoAndStop || !g_hasLumenMcReleaseHandle)
 			return;
-		if (!memory_isAddressRangeAccessible(kVaLockHandleScratch, 8))
+		const uint32_t lockHandleVa = VaLockHandleScratch();
+		if (lockHandleVa == 0u || !memory_isAddressRangeAccessible(lockHandleVa, 8))
 			return;
 		uint32_t gridPtr = 0;
 		{
@@ -76,14 +80,14 @@ namespace Smash4Online::Detail
 				break;
 			const uint8_t uiStageId = ReadU8(entry);
 			const bool isLegal = ss.active && IsStageInList(ss.selectable, uiStageId);
-			std::memset(memory_getPointerFromVirtualOffset(kVaLockHandleScratch), 0, 8);
-			PoyoBridge::CallGuest(ctx, kVaLumenMcGetChild, entry + 4u, kVaLockHandleScratch, kVaStrLock);
-			if (ReadBE32(kVaLockHandleScratch) != 0u)
+			std::memset(memory_getPointerFromVirtualOffset(lockHandleVa), 0, 8);
+			PoyoBridge::CallGuest(ctx, kVaLumenMcGetChild, entry + 4u, lockHandleVa, kVaStrLock);
+			if (ReadBE32(lockHandleVa) != 0u)
 			{
-				PoyoBridge::CallGuest(ctx, kVaLumenMcSetLabel, kVaLockHandleScratch, isLegal ? kVaStrOff : kVaStrOn);
-				PoyoBridge::CallGuest(ctx, kVaLumenMcGotoAndStop, kVaLockHandleScratch);
+				PoyoBridge::CallGuest(ctx, kVaLumenMcSetLabel, lockHandleVa, isLegal ? kVaStrOff : kVaStrOn);
+				PoyoBridge::CallGuest(ctx, kVaLumenMcGotoAndStop, lockHandleVa);
 			}
-			PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, kVaLockHandleScratch, 2u);
+			PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, lockHandleVa, 2u);
 		}
 		ctx.gpr[3] = savedR3;
 		ctx.gpr[4] = savedR4;
@@ -228,23 +232,8 @@ namespace Smash4Online::Detail
 
 		if (hasHo)
 		{
-			std::vector<Rollback::GameplayNetPeer> peers;
-			peers.reserve(ho.players.size());
-			for (const auto& p : ho.players)
-			{
-				Rollback::GameplayNetPeer gp{};
-				gp.slot = p.slot;
-				gp.isLocal = p.isLocal;
-				gp.host = p.endpointIp;
-				gp.port = p.endpointPort;
-				gp.host6 = p.endpointIp6;
-				gp.port6 = p.endpointPort6;
-				gp.name = p.displayName;
-				gp.code = p.connectCode;
-				peers.push_back(std::move(gp));
-			}
 			const uint8_t gcMask = g_gcSlotMask.load(std::memory_order_acquire);
-			if (auto err = Rollback::ConfigureGameplayNetHandover(ho.localSlot, ho.localPort, peers, -1, gcMask != 0u, gcMask))
+			if (auto err = ConfigureGameplayNetForActiveEngine(ho, gcMask))
 			{
 				cemuLog_log(LogType::Force, "[Smash4Online] Post-strike netplay configure failed: {}", *err);
 				BrawlOnlineCore::NotifyMatchSessionEnded();
@@ -348,6 +337,14 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookStageSelectCanSelect(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+		{
+			PoyoBridge::GuestHookAction extAct{};
+			if (ForGloryOnline::Extensions::TryHandleRankedSssHook(0x02245840u, ctx, extAct))
+				return extAct;
+		}
+#endif
 		if (!g_inOnlineStageStrike.load(std::memory_order_acquire))
 			return PoyoBridge::GuestHookAction::RunOriginal;
 		const uint32_t uiStageId = ctx.gpr[4];
@@ -365,6 +362,14 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookStageSelectDecideStage(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+		{
+			PoyoBridge::GuestHookAction extAct{};
+			if (ForGloryOnline::Extensions::TryHandleRankedSssHook(0x02245B18u, ctx, extAct))
+				return extAct;
+		}
+#endif
 		if (!g_inOnlineStageStrike.load(std::memory_order_acquire))
 			return PoyoBridge::GuestHookAction::RunOriginal;
 		const uint32_t sssThis = ctx.gpr[3];
@@ -424,6 +429,15 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookStageSelectBlockCancel(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+		{
+			PoyoBridge::GuestHookAction extAct{};
+			const uint32_t hookVa = ctx.pc ? *ctx.pc : 0u;
+			if (hookVa != 0u && ForGloryOnline::Extensions::TryHandleRankedSssHook(hookVa, ctx, extAct))
+				return extAct;
+		}
+#endif
 		if (g_inOnlineStageStrike.load(std::memory_order_acquire))
 		{
 			ctx.gpr[3] = 0u;
@@ -439,6 +453,14 @@ namespace Smash4Online::Detail
 			std::lock_guard lk(g_mtx);
 			g_sssSceneThis = sssThis;
 		}
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+		{
+			PoyoBridge::GuestHookAction extAct{};
+			if (ForGloryOnline::Extensions::TryHandleRankedSssHook(0x02246218u, ctx, extAct))
+				return extAct;
+		}
+#endif
 		if (!g_inOnlineStageStrike.load(std::memory_order_acquire))
 			return PoyoBridge::GuestHookAction::RunOriginal;
 
@@ -453,10 +475,13 @@ namespace Smash4Online::Detail
 		//   LayoutWrapper::getMovieClip (0x0309A0B4)(layoutUi, &outHandle, name) -> LumenMC::setVisible(&outHandle, 0) -> release.
 		++g_sssBottomBarHiddenCount;
 		const bool hideSssNow = (g_sssBottomBarHiddenCount <= 30u || (g_sssBottomBarHiddenCount % 15u) == 0u);
+		const uint32_t childNameVa = VaSssChildNameScratch();
+		const uint32_t handleVa = VaSssHandleScratch();
+		const uint32_t rootHandleVa = VaSssRootHandleScratch();
 		if (hideSssNow && g_hasLumenMcSetVisible && g_hasLayoutGetMovieClip && g_hasLumenMcReleaseHandle &&
 		    sssThis >= 0x10000000u &&
-		    memory_isAddressRangeAccessible(kVaSssChildNameScratch, 32u) &&
-		    memory_isAddressRangeAccessible(kVaSssHandleScratch, 8u) &&
+		    childNameVa != 0u && memory_isAddressRangeAccessible(childNameVa, 32u) &&
+		    handleVa != 0u && memory_isAddressRangeAccessible(handleVa, 8u) &&
 		    memory_isAddressRangeAccessible(sssThis + 0x214u, 4u))
 		{
 			const uint32_t layoutUi = ReadBE32(sssThis + 0x214u);
@@ -469,37 +494,37 @@ namespace Smash4Online::Detail
 				};
 				for (const char* name : kSssHideNames)
 				{
-					char* nmDst = reinterpret_cast<char*>(memory_getPointerFromVirtualOffset(kVaSssChildNameScratch));
+					char* nmDst = reinterpret_cast<char*>(memory_getPointerFromVirtualOffset(childNameVa));
 					std::memset(nmDst, 0, 32u);
 					std::strncpy(nmDst, name, 31u);
-					std::memset(memory_getPointerFromVirtualOffset(kVaSssHandleScratch), 0, 8u);
-					PoyoBridge::CallGuest(ctx, kVaLayoutGetMovieClip, layoutUi, kVaSssHandleScratch, kVaSssChildNameScratch);
-					if (ReadBE32(kVaSssHandleScratch) != 0u)
-						PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, kVaSssHandleScratch, 0u);
-					PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, kVaSssHandleScratch, 2u);
+					std::memset(memory_getPointerFromVirtualOffset(handleVa), 0, 8u);
+					PoyoBridge::CallGuest(ctx, kVaLayoutGetMovieClip, layoutUi, handleVa, childNameVa);
+					if (ReadBE32(handleVa) != 0u)
+						PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, handleVa, 0u);
+					PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, handleVa, 2u);
 				}
-				if (g_hasLumenMcGetChildByPath && memory_isAddressRangeAccessible(kVaSssRootHandleScratch, 8u))
+				if (g_hasLumenMcGetChildByPath && rootHandleVa != 0u && memory_isAddressRangeAccessible(rootHandleVa, 8u))
 				{
-					char* nmDst = reinterpret_cast<char*>(memory_getPointerFromVirtualOffset(kVaSssChildNameScratch));
+					char* nmDst = reinterpret_cast<char*>(memory_getPointerFromVirtualOffset(childNameVa));
 					std::memset(nmDst, 0, 32u);
 					std::strncpy(nmDst, "title_group", 31u);
-					std::memset(memory_getPointerFromVirtualOffset(kVaSssRootHandleScratch), 0, 8u);
-					PoyoBridge::CallGuest(ctx, kVaLayoutGetMovieClip, layoutUi, kVaSssRootHandleScratch, kVaSssChildNameScratch);
-					if (ReadBE32(kVaSssRootHandleScratch) != 0u)
+					std::memset(memory_getPointerFromVirtualOffset(rootHandleVa), 0, 8u);
+					PoyoBridge::CallGuest(ctx, kVaLayoutGetMovieClip, layoutUi, rootHandleVa, childNameVa);
+					if (ReadBE32(rootHandleVa) != 0u)
 					{
 						static constexpr const char* kRetNames[2] = { "return_btn", "return_btn_2" };
 						for (const char* rn : kRetNames)
 						{
 							std::memset(nmDst, 0, 32u);
 							std::strncpy(nmDst, rn, 31u);
-							std::memset(memory_getPointerFromVirtualOffset(kVaSssHandleScratch), 0, 8u);
-							PoyoBridge::CallGuest(ctx, kVaLumenMcGetChildByPath, kVaSssHandleScratch, kVaSssRootHandleScratch, kVaSssChildNameScratch);
-							if (ReadBE32(kVaSssHandleScratch) != 0u)
-								PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, kVaSssHandleScratch, 0u);
-							PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, kVaSssHandleScratch, 2u);
+							std::memset(memory_getPointerFromVirtualOffset(handleVa), 0, 8u);
+							PoyoBridge::CallGuest(ctx, kVaLumenMcGetChildByPath, handleVa, rootHandleVa, childNameVa);
+							if (ReadBE32(handleVa) != 0u)
+								PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, handleVa, 0u);
+							PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, handleVa, 2u);
 						}
 					}
-					PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, kVaSssRootHandleScratch, 2u);
+					PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, rootHandleVa, 2u);
 				}
 				ctx.gpr[3] = sr3;
 				ctx.gpr[4] = sr4;

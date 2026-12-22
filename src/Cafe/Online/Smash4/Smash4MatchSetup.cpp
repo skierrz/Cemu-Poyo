@@ -1,4 +1,7 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
+#endif
 
 namespace Smash4Online::Detail
 {
@@ -572,15 +575,23 @@ namespace Smash4Online::Detail
 				g_rememberedNameTag = liveTag;
 		}
 
+		uint8_t defStocks = 2u;
+		uint8_t defMins = 6u;
+		bool defTeamAtk = true;
+		bool defPause = false;
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+			ForGloryOnline::Extensions::GetDefaultOnlineRules(defStocks, defMins, defTeamAtk, defPause);
+#endif
 		MatchSetup s{};
 		s.stageId = (!ho.starters.empty() && ho.starters[0] < 0xFF) ? static_cast<uint8_t>(ho.starters[0]) : 1u;
 		s.stageForm = 0;
 		s.bgmId = 0xFF;
-		s.stockCount = inRoom ? rules.stocks : 2u;
-		s.timeMinutes = inRoom ? rules.timeMinutes : 6u;
+		s.stockCount = inRoom ? rules.stocks : defStocks;
+		s.timeMinutes = inRoom ? rules.timeMinutes : defMins;
 		s.teamBattle = inRoom && (rm.teamsMode != BrawlOnlineCore::RoomTeamsMode::Ffa);
-		s.teamAttack = inRoom ? rules.teamAttack : true;
-		s.pauseEnabled = inRoom ? rules.pauseNormal : false;
+		s.teamAttack = inRoom ? rules.teamAttack : defTeamAtk;
+		s.pauseEnabled = inRoom ? rules.pauseNormal : defPause;
 		s.autoSkipResults = true;
 		s.saltyRunback = inRoom ? (rules.bestOf <= 1u)
 			: (ho.mode == BrawlOnlineCore::SearchMode::Unranked || ho.mode == BrawlOnlineCore::SearchMode::Direct);

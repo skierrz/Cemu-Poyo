@@ -1,4 +1,7 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
+#endif
 
 namespace Smash4Online::Detail
 {
@@ -6,8 +9,9 @@ namespace Smash4Online::Detail
 	{
 		if (!g_hasUiSfxPlay || !g_hasUiSfxRelease)
 			return;
+		const uint32_t sfxHandleVa = VaSfxHandleScratch();
 		if (!memory_isAddressRangeAccessible(kVaUiSfxGlobalPtr, 4) ||
-		    !memory_isAddressRangeAccessible(kVaSfxHandleScratch, 8))
+		    sfxHandleVa == 0u || !memory_isAddressRangeAccessible(sfxHandleVa, 8))
 			return;
 		const uint32_t mgr = ReadBE32(kVaUiSfxGlobalPtr);
 		if (mgr < 0x10000000u)
@@ -15,9 +19,9 @@ namespace Smash4Online::Detail
 		const uint32_t savedR3 = ctx.gpr[3];
 		const uint32_t savedR4 = ctx.gpr[4];
 		const uint32_t savedR5 = ctx.gpr[5];
-		std::memset(memory_getPointerFromVirtualOffset(kVaSfxHandleScratch), 0, 8);
-		PoyoBridge::CallGuest(ctx, kVaUiSfxPlay, mgr, kVaSfxHandleScratch, seCode);
-		PoyoBridge::CallGuest(ctx, kVaUiSfxRelease, kVaSfxHandleScratch, 2u);
+		std::memset(memory_getPointerFromVirtualOffset(sfxHandleVa), 0, 8);
+		PoyoBridge::CallGuest(ctx, kVaUiSfxPlay, mgr, sfxHandleVa, seCode);
+		PoyoBridge::CallGuest(ctx, kVaUiSfxRelease, sfxHandleVa, 2u);
 		ctx.gpr[3] = savedR3;
 		ctx.gpr[4] = savedR4;
 		ctx.gpr[5] = savedR5;
@@ -173,8 +177,9 @@ namespace Smash4Online::Detail
 				req = g_pendingNativePopup;
 			}
 		}
+		const uint32_t popupParamVa = VaPopupParamScratch();
 		if (hasReq && !g_nativePopupOpen.load(std::memory_order_acquire) &&
-		    memory_isAddressRangeAccessible(kVaPopupParamScratch, 0xAD0u) &&
+		    popupParamVa != 0u && memory_isAddressRangeAccessible(popupParamVa, 0xAD0u) &&
 		    PoyoBridge::CallGuest(ctx, kVaPopupManagerIsBusy, mgr) == 0u)
 		{
 			{
@@ -191,10 +196,10 @@ namespace Smash4Online::Detail
 					SetMsbtOverride("MmenPopup_button_2", "Play");
 					SetMsbtOverride("MmenPopup_button_1", "Cancel");
 				}
-				uint8_t* p = memory_getPointerFromVirtualOffset(kVaPopupParamScratch);
+				uint8_t* p = memory_getPointerFromVirtualOffset(popupParamVa);
 				std::memset(p, 0, 0xAC4u);
-				PoyoBridge::CallGuest(ctx, kVaPopupParamCtor, kVaPopupParamScratch);
-				WriteRawUtf16Be(kVaPopupParamScratch + 0x430u, req.bodyUtf8, 510u);
+				PoyoBridge::CallGuest(ctx, kVaPopupParamCtor, popupParamVa);
+				WriteRawUtf16Be(popupParamVa + 0x430u, req.bodyUtf8, 510u);
 				p[0x52] = 1u;
 				p[0x1C] = static_cast<uint8_t>((req.focusBtn >> 24) & 0xFFu);
 				p[0x1D] = static_cast<uint8_t>((req.focusBtn >> 16) & 0xFFu);
@@ -202,13 +207,13 @@ namespace Smash4Online::Detail
 				p[0x1F] = static_cast<uint8_t>(req.focusBtn & 0xFFu);
 				p[0x58] = 0u; // 0 = accept controller input (1 disables PopupManager pad loop at 0x0287FAFC!)
 				p[0x59] = 0u;
-				PoyoBridge::CallGuest(ctx, kVaPopupManagerOpen, mgr, req.kind, kVaPopupParamScratch);
+				PoyoBridge::CallGuest(ctx, kVaPopupManagerOpen, mgr, req.kind, popupParamVa);
 				PoyoBridge::CallGuest(ctx, kVaPopupManagerShow, mgr);
 				static constexpr uint32_t kFixedStrOffsets[8] = {
 					0xA30u, 0x394u, 0x30Cu, 0x284u, 0x1FCu, 0x174u, 0xECu, 0x64u
 				};
 				for (uint32_t off : kFixedStrOffsets)
-					PoyoBridge::CallGuest(ctx, kVaFixedStrDtor, kVaPopupParamScratch + off, 2u);
+					PoyoBridge::CallGuest(ctx, kVaFixedStrDtor, popupParamVa + off, 2u);
 				{
 					std::lock_guard lk(g_mtx);
 					g_activeNativePopupPurpose = req.purpose;
@@ -233,7 +238,10 @@ namespace Smash4Online::Detail
 	{
 		if (slotIdx >= kMsbtPoolMaxSlots)
 			return 0;
-		const uint32_t dstVa = kVaMsbtPoolBase + slotIdx * kMsbtPoolSlotBytes;
+		const uint32_t poolBase = VaMsbtPoolBase();
+		if (poolBase == 0u)
+			return 0;
+		const uint32_t dstVa = poolBase + slotIdx * kMsbtPoolSlotBytes;
 		if (!memory_isAddressRangeAccessible(dstVa, kMsbtPoolSlotBytes))
 			return 0;
 		uint8_t* dst = memory_getPointerFromVirtualOffset(dstVa);
@@ -297,6 +305,40 @@ namespace Smash4Online::Detail
 		{
 			cemuLog_log(LogType::Force, "[Smash4Msbt] label='{}' (scene='{}')", key, g_currentScene);
 		}
+#if defined(ENABLE_4GLORY_PLUGIN)
+		// Fast-return before locking CoreBackend::g_mtx for non-Mmen* labels on the hot MSBT lookup path.
+		if (IsForGloryMode() && len >= 4 && std::memcmp(buf, "Mmen", 4) == 0)
+		{
+			const uint32_t viewIdx = ForGloryOnline::Extensions::ResolveOnlineMenuViewIdx(
+				g_activeMenuViewVtbl.load(std::memory_order_acquire),
+				g_activeMenuViewId.load(std::memory_order_acquire));
+			const auto pol = ForGloryOnline::Extensions::GetWave1QueueGatePolicy();
+			const auto acc = (BrawlOnlineCore::IsAvailable() && g_coreInited.load(std::memory_order_acquire))
+				? BrawlOnlineCore::GetAccountInfo()
+				: BrawlOnlineCore::AccountInfo{};
+			if (auto fgText = ForGloryOnline::Extensions::ResolveOnlineMenuOverrideText(
+				    key, viewIdx, acc.displayName, acc.connectCode, pol))
+			{
+				auto it = g_msbtOverrides.find(key);
+				uint32_t slotIdx = 0u;
+				if (it != g_msbtOverrides.end())
+				{
+					slotIdx = it->second.slotIdx;
+					it->second.utf8 = *fgText;
+				}
+				else if (g_msbtNextSlot < kMsbtPoolMaxSlots)
+				{
+					slotIdx = g_msbtNextSlot++;
+					g_msbtOverrides[key] = MsbtSlot{ slotIdx, *fgText };
+				}
+				else
+				{
+					return 0u;
+				}
+				return WriteMsbtPoolUtf16Be(slotIdx, *fgText);
+			}
+		}
+#endif
 		auto it = g_msbtOverrides.find(key);
 		if (it == g_msbtOverrides.end())
 			return 0;
@@ -306,11 +348,47 @@ namespace Smash4Online::Detail
 	void SeedDefaultBrawlOnlineMsbtOverrides()
 	{
 		const auto acc = BrawlOnlineCore::GetAccountInfo();
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+		{
+			const auto pol = ForGloryOnline::Extensions::GetWave1QueueGatePolicy();
+			static constexpr const char* kOnlineMenuLabels[] = {
+				"MmenMain_2h",
+				"MmenPopup_159",
+				"MmenPopup_37",
+				"MmenWifi_0",
+				"MmenWifi_1h",
+				"MmenWifi_2h",
+				"MmenWifi_3h",
+				"MmenWifi_4h",
+				"MmenWifi_5h",
+				"MmenWifi_6h",
+				"MmenWifi_7h",
+				"MmenWifi_other_0",
+				"MmenWifi_other_1",
+				"MmenWifi_other_1h",
+				"MmenWifi_other_2",
+				"MmenWifi_other_2h",
+				"MmenWifi_friend_3h",
+				"MmenWifi_friend_4h",
+			};
+			for (const char* lbl : kOnlineMenuLabels)
+			{
+				if (auto text = ForGloryOnline::Extensions::ResolveOnlineMenuOverrideText(
+					    lbl, smash4_online::guest_layout::kMenuViewWifiTop,
+					    acc.displayName, acc.connectCode, pol))
+				{
+					SetMsbtOverride(lbl, *text);
+				}
+			}
+			return;
+		}
+#endif
 		const std::string idTag = acc.loggedIn && !acc.connectCode.empty()
 			? ("BrawlOnline [" + acc.connectCode + "]")
 			: "BrawlOnline Rollback";
 		// Main menu Online tile description (verified live: MmenMain_2h)
-		SetMsbtOverride("MmenMain_2h", idTag + " — Unranked, Ranked, Direct & Rooms with rollback netcode.");
+		SetMsbtOverride("MmenMain_2h", idTag + " - Unranked, Ranked, Direct & Rooms with rollback netcode.");
 		SetMsbtOverride("MmenPopup_159", "Connect to BrawlOnline?");
 		SetMsbtOverride("MmenPopup_37", "Connecting to BrawlOnline...");
 		// Native MenuViewWifiScene overrides (verified live in online_ui7.log)
@@ -371,6 +449,10 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookMsbtGetTextByLabel(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode() && ForGloryOnline::Extensions::TryHandleRankedSssMsbt(ctx))
+			return PoyoBridge::GuestHookAction::Return;
+#endif
 		const uint32_t overrideVa = LookupMsbtOverrideGuestVa(ctx.gpr[4]);
 		if (overrideVa != 0)
 		{
@@ -560,14 +642,15 @@ namespace Smash4Online::Detail
 		if (!hide || !g_hasLumenMcCopyHandle || !g_hasLumenMcSetVisible || !g_hasLumenMcReleaseHandle)
 			return PoyoBridge::GuestHookAction::RunOriginal;
 		const uint32_t dialThis = ctx.gpr[3];
+		const uint32_t cpuDialVa = VaCpuDialHandleScratch();
 		if (dialThis >= 0x10000000u && memory_isAddressRangeAccessible(dialThis + 0x24u, 8) &&
-		    memory_isAddressRangeAccessible(kVaCpuDialHandleScratch, 8))
+		    cpuDialVa != 0u && memory_isAddressRangeAccessible(cpuDialVa, 8))
 		{
 			const uint32_t savedR3 = ctx.gpr[3];
 			const uint32_t savedR4 = ctx.gpr[4];
-			PoyoBridge::CallGuest(ctx, kVaLumenMcCopyHandle, kVaCpuDialHandleScratch, dialThis + 0x24u);
-			PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, kVaCpuDialHandleScratch, 0u);
-			PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, kVaCpuDialHandleScratch, 2u);
+			PoyoBridge::CallGuest(ctx, kVaLumenMcCopyHandle, cpuDialVa, dialThis + 0x24u);
+			PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, cpuDialVa, 0u);
+			PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, cpuDialVa, 2u);
 			ctx.gpr[3] = savedR3;
 			ctx.gpr[4] = savedR4;
 			return PoyoBridge::GuestHookAction::Return;
@@ -651,25 +734,28 @@ namespace Smash4Online::Detail
 		if (w < 0x10000000u || !g_hasLumenMcSetVisible)
 			return;
 		const uint32_t sr3 = ctx.gpr[3], sr4 = ctx.gpr[4], sr5 = ctx.gpr[5], sr6 = ctx.gpr[6];
+		const uint32_t tmpVa = VaNothingTmpScratch();
+		const uint32_t childVa = VaNothingChildScratch();
+		const uint32_t nameVa = VaNothingNameScratch();
 		if (g_hasLumenMcCopyHandle && g_hasLumenMcGetChildByPath && g_hasLumenMcReleaseHandle &&
 		    memory_isAddressRangeAccessible(w + 0x1Cu, 8u) &&
-		    memory_isAddressRangeAccessible(kVaNothingTmpScratch, 8u) &&
-		    memory_isAddressRangeAccessible(kVaNothingChildScratch, 8u) &&
-		    memory_isAddressRangeAccessible(kVaNothingNameScratch, 16u))
+		    tmpVa != 0u && memory_isAddressRangeAccessible(tmpVa, 8u) &&
+		    childVa != 0u && memory_isAddressRangeAccessible(childVa, 8u) &&
+		    nameVa != 0u && memory_isAddressRangeAccessible(nameVa, 16u))
 		{
-			char* nmDst = reinterpret_cast<char*>(memory_getPointerFromVirtualOffset(kVaNothingNameScratch));
+			char* nmDst = reinterpret_cast<char*>(memory_getPointerFromVirtualOffset(nameVa));
 			std::memcpy(nmDst, "nothing_mc\0", 11u);
-			std::memset(memory_getPointerFromVirtualOffset(kVaNothingTmpScratch), 0, 8u);
-			std::memset(memory_getPointerFromVirtualOffset(kVaNothingChildScratch), 0, 8u);
-			PoyoBridge::CallGuest(ctx, kVaLumenMcCopyHandle, kVaNothingTmpScratch, w + 0x1Cu);
-			if (ReadBE32(kVaNothingTmpScratch) != 0u)
+			std::memset(memory_getPointerFromVirtualOffset(tmpVa), 0, 8u);
+			std::memset(memory_getPointerFromVirtualOffset(childVa), 0, 8u);
+			PoyoBridge::CallGuest(ctx, kVaLumenMcCopyHandle, tmpVa, w + 0x1Cu);
+			if (ReadBE32(tmpVa) != 0u)
 			{
-				PoyoBridge::CallGuest(ctx, kVaLumenMcGetChildByPath, kVaNothingChildScratch, kVaNothingTmpScratch, kVaNothingNameScratch);
-				if (ReadBE32(kVaNothingChildScratch) != 0u)
-					PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, kVaNothingChildScratch, 0u);
-				PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, kVaNothingChildScratch, 2u);
+				PoyoBridge::CallGuest(ctx, kVaLumenMcGetChildByPath, childVa, tmpVa, nameVa);
+				if (ReadBE32(childVa) != 0u)
+					PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, childVa, 0u);
+				PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, childVa, 2u);
 			}
-			PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, kVaNothingTmpScratch, 2u);
+			PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, tmpVa, 2u);
 		}
 		if (memory_isAddressRangeAccessible(w + 0x48u, 8u))
 			PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, w + 0x48u, 0u);
@@ -765,12 +851,15 @@ namespace Smash4Online::Detail
 		const uint32_t doc = ctx.gpr[3];
 		const uint32_t textId = ctx.gpr[4];
 		const uint32_t ptr = ctx.gpr[5];
-		constexpr uint32_t kPoolEnd = kVaMsbtPoolBase + kMsbtPoolMaxSlots * kMsbtPoolSlotBytes;
+		const uint32_t poolBase = VaMsbtPoolBase();
+		if (poolBase == 0u)
+			return PoyoBridge::GuestHookAction::RunOriginal;
+		const uint32_t poolEnd = poolBase + kMsbtPoolMaxSlots * kMsbtPoolSlotBytes;
 		// Bind the wide "Stage Select" header bar (MmelStage_55) live in StageSelectScene!
 		if (g_inOnlineStageStrike.load(std::memory_order_acquire) && doc >= 0x10000000u &&
-		    ptr >= kVaMsbtPoolBase && ptr < kPoolEnd)
+		    ptr >= poolBase && ptr < poolEnd)
 		{
-			const uint32_t poolSlot = (ptr - kVaMsbtPoolBase) / kMsbtPoolSlotBytes;
+			const uint32_t poolSlot = (ptr - poolBase) / kMsbtPoolSlotBytes;
 			std::lock_guard lk(g_mtx);
 			if (poolSlot == g_sssHeaderPoolSlot && g_sssHeaderPoolSlot != UINT32_MAX)
 			{
@@ -780,14 +869,14 @@ namespace Smash4Online::Detail
 			}
 		}
 		// Log Lumen::SetTextUtf16 calls for our MSBT pool strings & panel slot docs when CEMU_SMASH4_LOG_MSBT=1
-		if (g_logMsbtLabels && doc >= 0x10000000u && ptr >= kVaMsbtPoolBase && ptr < kPoolEnd)
+		if (g_logMsbtLabels && doc >= 0x10000000u && ptr >= poolBase && ptr < poolEnd)
 		{
-			const uint32_t poolSlot = (ptr - kVaMsbtPoolBase) / kMsbtPoolSlotBytes;
+			const uint32_t poolSlot = (ptr - poolBase) / kMsbtPoolSlotBytes;
 			std::string key = "utf16:" + std::to_string(doc) + ":" + std::to_string(textId) + ":" + std::to_string(poolSlot);
 			if (g_loggedCssTextCalls.size() < 96 && g_loggedCssTextCalls.insert(key).second)
 				cemuLog_log(LogType::Force, "[Smash4CssUtf16] doc=0x{:08x} textId={} poolSlot={}", doc, textId, poolSlot);
 		}
-		if (doc >= 0x10000000u && ptr >= kVaMsbtPoolBase && ptr < kPoolEnd)
+		if (doc >= 0x10000000u && ptr >= poolBase && ptr < poolEnd)
 		{
 			std::lock_guard lk(g_mtx);
 			if (g_onlineCssSession)

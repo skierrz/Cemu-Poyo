@@ -1,6 +1,7 @@
 #include "Cafe/Online/OnlinePlugin.h"
 #if !defined(CEMU_ONLINE_PLUGIN_NO_BUILTINS)
 #include "Cafe/Online/Smash4/Smash4Online.h"
+#include "config/LaunchSettings.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
 #endif
@@ -41,7 +42,7 @@ namespace OnlinePlugin
 		g_builtinsRegistered = true;
 #if !defined(CEMU_ONLINE_PLUGIN_NO_BUILTINS)
 #if defined(ENABLE_4GLORY_PLUGIN)
-		if (ForGloryOnline::IsEnabledByLaunchConfig())
+		if (ForGloryOnline::IsEnabledByLaunchConfig() && LaunchSettings::IsForGloryLegacyEnabled())
 		{
 			if (IPlugin* fg = ForGloryOnline::GetPlugin())
 			{
