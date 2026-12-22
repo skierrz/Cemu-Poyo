@@ -317,9 +317,13 @@ bool CemuApp::OnInit()
 
 	if (isFirstStart)
 	{
-		// show the getting started dialog
-		GettingStartedDialog dia(nullptr);
-		dia.ShowModal();
+		// Skip the interactive first-run wizard in 4Glory or harness-driven launches
+		// while still writing default settings.xml and initializing MLC cleanly.
+		if (!LaunchSettings::IsForGloryEnabled() && !LaunchSettings::GetHarnessPort().has_value())
+		{
+			GettingStartedDialog dia(nullptr);
+			dia.ShowModal();
+		}
 		// make sure config is created. Gfx pack UI and input UI may create it earlier already, but we still want to update it
 		GetConfigHandle().Save();
 		// create mlc, on failure the user can quit here. So do this after the Getting Started dialog
