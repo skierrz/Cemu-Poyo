@@ -7,11 +7,24 @@
 
 namespace Smash4Online::Detail
 {
+#if defined(ENABLE_4GLORY_PLUGIN)
+	static bool ReadGuestMemForCrossplayDigest(uint32_t va, size_t len, uint8_t* dst) noexcept
+	{
+		if (!dst || len == 0u || !memory_isAddressRangeAccessible(va, static_cast<uint32_t>(len)))
+			return false;
+		std::memcpy(dst, memory_getPointerFromVirtualOffset(va), len);
+		return true;
+	}
+#endif
+
 	void EnsureBrawlOnlineCoreInit()
 	{
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
+		{
 			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::SetGuestMemReader(&ReadGuestMemForCrossplayDigest);
+		}
 #endif
 		if (g_coreInited.load(std::memory_order_acquire) || !BrawlOnlineCore::IsAvailable())
 			return;
@@ -260,7 +273,7 @@ namespace Smash4Online
 		g_abortReturnDeadlineFrame = Rollback::GetBootSwapCount() + 300;
 	}
 
-	bool StartMatchmaking(BrawlOnlineCore::SearchMode mode, const std::string& connectCode)
+	static bool StartMatchmakingInternal(BrawlOnlineCore::SearchMode mode, const std::string& connectCode, bool allowPracticeQueue)
 	{
 		if (!g_eligible.load(std::memory_order_acquire) || !BrawlOnlineCore::IsAvailable())
 			return false;
@@ -278,12 +291,15 @@ namespace Smash4Online
 			if (!smash4_online::evaluate_wave1_queue_gate(qmode, pol, gateNotice))
 			{
 				std::lock_guard lk(g_mtx);
+				g_deferredQueue.Clear();
 				g_onlineCssLock = false;
 				SetTransientCssErrorLocked(gateNotice);
 				return false;
 			}
 		}
 #endif
+		const bool hasBase = Rollback::HasBaseSnapshot();
+		bool deferred = false;
 		bool prevOnlineCssSession = false;
 		bool inRoomNow = false;
 		bool canPracticeQueue = false;
@@ -297,10 +313,14 @@ namespace Smash4Online
 			g_onlineCssLock = true;
 			g_onlineCssTransientError.clear();
 			inRoomNow = g_inRoomSessionMode;
-			canPracticeQueue = !inRoomNow &&
+			const auto action = g_deferredQueue.Request(hasBase, mode, connectCode, allowPracticeQueue);
+			deferred = (action == QueueDispatchAction::DeferUntilBaseSnapshot);
+			canPracticeQueue = !deferred &&
+			                   allowPracticeQueue &&
+			                   !inRoomNow &&
 			                   !g_inPracticeQueue.load(std::memory_order_acquire) &&
 			                   (mode == BrawlOnlineCore::SearchMode::Unranked || mode == BrawlOnlineCore::SearchMode::Ranked) &&
-			                   Rollback::HasBaseSnapshot() &&
+			                   hasBase &&
 			                   g_hasPracticeUpdateMatchState &&
 			                   g_hasPracticeActivateHelpers &&
 			                   g_hasBuildMatchFromCss &&
@@ -309,6 +329,14 @@ namespace Smash4Online
 			                   g_hasReplaceSceneIfNamed &&
 			                   g_hasScenePush &&
 			                   g_hasSceneReqSetName;
+		}
+		if (deferred)
+		{
+			g_state.store(State::Searching, std::memory_order_release);
+			UpdateOnlineCssMsbtOverrides();
+			cemuLog_log(LogType::Force, "[Smash4Online] Deferred SM4M queue start (mode={}) until CSS BaseSnapshot is ready",
+				static_cast<int>(mode));
+			return true;
 		}
 		if (!BrawlOnlineCore::StartSearch(mode, connectCode))
 		{
@@ -325,6 +353,11 @@ namespace Smash4Online
 		return true;
 	}
 
+	bool StartMatchmaking(BrawlOnlineCore::SearchMode mode, const std::string& connectCode)
+	{
+		return StartMatchmakingInternal(mode, connectCode, true);
+	}
+
 	void CancelMatchmaking()
 	{
 		if (BrawlOnlineCore::IsAvailable())
@@ -336,6 +369,7 @@ namespace Smash4Online
 			g_pendingExitPracticeToCss.store(true, std::memory_order_release);
 		{
 			std::lock_guard lk(g_mtx);
+			g_deferredQueue.Clear();
 			g_onlineCssLock = wasInPractice;
 			g_onlineCssTransientError.clear();
 		}
@@ -897,6 +931,7 @@ namespace Smash4Online
 		bool wasOn1v1Css = false;
 		{
 			std::lock_guard lk(g_mtx);
+			g_deferredQueue.Clear();
 			wasOn1v1Css = g_onCssLive && !g_inRoomSessionMode;
 			g_activeSearchMode = BrawlOnlineCore::SearchMode::Teams;
 			g_roomLocalReady = false;
@@ -933,6 +968,7 @@ namespace Smash4Online
 		bool wasOn1v1Css = false;
 		{
 			std::lock_guard lk(g_mtx);
+			g_deferredQueue.Clear();
 			wasOn1v1Css = g_onCssLive && !g_inRoomSessionMode;
 			g_activeSearchMode = BrawlOnlineCore::SearchMode::Teams;
 			g_roomLocalReady = false;
@@ -1263,6 +1299,10 @@ namespace Smash4Online
 		out["state"] = picojson::value(std::string(StateToString(GetState())));
 		out["scene"] = picojson::value(GetCurrentSceneName());
 		out["has_base_snapshot"] = picojson::value(Rollback::HasBaseSnapshot());
+		{
+			std::lock_guard lk(g_mtx);
+			out["deferred_search_pending"] = picojson::value(g_deferredQueue.IsPending());
+		}
 		out["in_practice_queue"] = picojson::value(g_inPracticeQueue.load(std::memory_order_acquire));
 		out["mm_available"] = picojson::value(BrawlOnlineCore::IsAvailable());
 		if (BrawlOnlineCore::IsAvailable() && g_coreInited)
@@ -1652,6 +1692,34 @@ namespace Smash4Online
 			}
 		}
 
+		// 1a. Dispatch any cold-boot deferred matchmaking search now that BaseSnapshot is ready.
+		if (Rollback::HasBaseSnapshot())
+		{
+			BrawlOnlineCore::SearchMode deferredMode = BrawlOnlineCore::SearchMode::Unranked;
+			std::string deferredCode;
+			bool deferredAllowPractice = false;
+			bool flushDeferred = false;
+			{
+				std::lock_guard lk(g_mtx);
+				if (g_state.load(std::memory_order_acquire) == State::Searching &&
+				    g_deferredQueue.TakeIfReady(true, deferredMode, deferredCode, deferredAllowPractice))
+				{
+					flushDeferred = true;
+				}
+			}
+			if (flushDeferred)
+			{
+				cemuLog_log(LogType::Force, "[Smash4Online] BaseSnapshot ready - dispatching deferred SM4M queue (mode={})",
+					static_cast<int>(deferredMode));
+				if (!StartMatchmakingInternal(deferredMode, deferredCode, deferredAllowPractice))
+				{
+					State expectedSearch = State::Searching;
+					g_state.compare_exchange_strong(expectedSearch, State::LocalCssIdle, std::memory_order_acq_rel);
+					UpdateOnlineCssMsbtOverrides();
+				}
+			}
+		}
+
 		// Decrement pause-quit hint toast once per frame.
 		if (int pf = g_pauseQuitHintFrames.load(std::memory_order_acquire); pf > 0)
 			g_pauseQuitHintFrames.store(pf - 1, std::memory_order_release);
@@ -1826,6 +1894,7 @@ namespace Smash4Online
 				{
 					std::lock_guard lk(g_mtx);
 					g_onlineCssSession = false;
+					g_deferredQueue.Clear();
 					g_onCssLive = false;
 					g_cssAutoJoinedThisEntry = false;
 					g_cssUpdateFrame = 0;
@@ -1921,6 +1990,7 @@ namespace Smash4Online
 					g_btn08Widget.store(0u, std::memory_order_release);
 					{
 						std::lock_guard lk(g_mtx);
+						g_deferredQueue.Clear();
 						g_activeSearchMode = BrawlOnlineCore::SearchMode::Teams;
 						g_onlineCssSession = true;
 						g_onCssLive = false;
@@ -2724,6 +2794,10 @@ namespace Smash4Online
 			g_msbtOverrides.clear();
 			g_msbtNextSlot = 0u;
 		}
+		{
+			std::lock_guard lk(g_mtx);
+			g_deferredQueue.Clear();
+		}
 		g_launcherSeqInitialized = false;
 		g_lastLauncherJoinSeq = 0u;
 		g_lastLauncherCreateSeq = 0u;
@@ -2736,6 +2810,7 @@ namespace Smash4Online
 		if (IsForGloryMode())
 		{
 			Rollback::SetTransportAdapter(nullptr);
+			ForGloryOnline::CoreBackend::SetGuestMemReader(nullptr);
 			ForGloryOnline::CoreBackend::DisconnectWiiuNetHandover();
 			ForGloryOnline::Extensions::Shutdown();
 			ForGloryOnline::CoreBackend::SetActive(false);

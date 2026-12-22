@@ -26,6 +26,8 @@ namespace fs = std::filesystem;
 #include "smash4_online/replay_format.h"
 #include "smash4_online/save_unlock_plugin.h"
 #include "smash4_online/wave1_policy.h"
+#include "wiiunet/smash4/crossplay_digest.h"
+#include "wiiunet/smash4/session_seed.h"
 #include "wiiunet/udp_socket.h"
 
 #include <picojson.h>
@@ -43,6 +45,7 @@ namespace fs = std::filesystem;
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #define BFG_CHECK(cond)                                                                       \
@@ -1701,40 +1704,367 @@ namespace
 		BrawlOnlineCore::StageSetupEnd();
 		ForGloryOnline::CoreBackend::SetActive(false);
 	}
+
+	// 10. CrossplayV2 digest, shared PRNG seed contract, and confirmed-only rollback checksum flush.
+	void TestCrossplayDigestV2PrngAndConfirmedChecksumFlush()
+	{
+		wiiunet::udp::ensure_wsa();
+
+		// 10a. Verify shared PRNG seeding formula (wiiunet/smash4/session_seed.h) + stale match_cnt zeroing
+		// produces bit-identical CrossplayDigestV2::rng_crc across two independent guest memory images.
+		static std::unordered_map<uint32_t, std::vector<uint8_t>> s_memA;
+		static std::unordered_map<uint32_t, std::vector<uint8_t>> s_memB;
+		s_memA.clear();
+		s_memB.clear();
+
+		auto initSyntheticGuestMem = [](std::unordered_map<uint32_t, std::vector<uint8_t>>& mem, uint32_t staleMatchCnt) {
+			mem[wiiunet::smash4::kMasterRngAddr] = std::vector<uint8_t>(wiiunet::smash4::kMasterRngSize, 0xCCu);
+			// Inject dirty stale match_cnt at +0x44 to prove seeding clears it deterministically.
+			auto& rng = mem[wiiunet::smash4::kMasterRngAddr];
+			rng[0x44] = static_cast<uint8_t>((staleMatchCnt >> 24) & 0xFFu);
+			rng[0x45] = static_cast<uint8_t>((staleMatchCnt >> 16) & 0xFFu);
+			rng[0x46] = static_cast<uint8_t>((staleMatchCnt >> 8) & 0xFFu);
+			rng[0x47] = static_cast<uint8_t>(staleMatchCnt & 0xFFu);
+			mem[wiiunet::smash4::kNwSndRngAddr] = std::vector<uint8_t>(4u, 0xAAu);
+			mem[wiiunet::smash4::kGlobalGameStateAddr] = std::vector<uint8_t>(wiiunet::smash4::kGlobalGameStateLen, 0x11u);
+			mem[wiiunet::smash4::kMatchResultNoContestAddr] = std::vector<uint8_t>(1u, 0u);
+			mem[wiiunet::smash4::kFighterManagerPtrAddr] = std::vector<uint8_t>(4u, 0u);
+		};
+		auto writeBe32 = [](std::unordered_map<uint32_t, std::vector<uint8_t>>& mem, uint32_t va, uint32_t v) {
+			for (auto& [base, buf] : mem)
+			{
+				if (va >= base && va + 4u <= base + buf.size())
+				{
+					const size_t off = va - base;
+					buf[off + 0] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+					buf[off + 1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+					buf[off + 2] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+					buf[off + 3] = static_cast<uint8_t>(v & 0xFFu);
+					return;
+				}
+			}
+			BFG_CHECK(false);
+		};
+		auto seedLikeReseedMatchPrngNow = [&](std::unordered_map<uint32_t, std::vector<uint8_t>>& mem, uint64_t seed64) {
+			for (uint32_t s = 0u; s < 3u; ++s)
+			{
+				const uint64_t sub = wiiunet::smash4::seed::derive_subseed(
+					seed64, wiiunet::smash4::seed::kDomainGuestMatch ^ static_cast<uint64_t>(s));
+				const auto st = wiiunet::smash4::seed::expand_smash_xorshift128(
+					wiiunet::smash4::seed::seed_low32_nonzero(sub));
+				const uint32_t base = wiiunet::smash4::seed::kGuestMasterRngAddr +
+					s * wiiunet::smash4::seed::kGuestMasterSlotStride;
+				writeBe32(mem, base + 0x00u, st.x);
+				writeBe32(mem, base + 0x04u, st.y);
+				writeBe32(mem, base + 0x08u, st.z);
+				writeBe32(mem, base + 0x0Cu, st.w);
+			}
+			{
+				const uint64_t sub3 = wiiunet::smash4::seed::derive_subseed(
+					seed64, wiiunet::smash4::seed::kDomainGuestMusic ^ seed64);
+				const auto st3 = wiiunet::smash4::seed::expand_smash_xorshift128(
+					wiiunet::smash4::seed::seed_low32_nonzero(sub3));
+				const uint32_t base3 = wiiunet::smash4::seed::kGuestMasterRngAddr +
+					3u * wiiunet::smash4::seed::kGuestMasterSlotStride;
+				writeBe32(mem, base3 + 0x00u, st3.x);
+				writeBe32(mem, base3 + 0x04u, st3.y);
+				writeBe32(mem, base3 + 0x08u, st3.z);
+				writeBe32(mem, base3 + 0x0Cu, st3.w);
+			}
+			auto& rng = mem[wiiunet::smash4::kMasterRngAddr];
+			rng[0x40] = 1u;
+			rng[0x41] = 0u;
+			rng[0x42] = 0u;
+			rng[0x43] = 0u;
+			writeBe32(mem, wiiunet::smash4::seed::kGuestMasterRngAddr + 0x44u, 0u);
+			const uint64_t sndSub = wiiunet::smash4::seed::derive_subseed(
+				seed64, wiiunet::smash4::seed::kDomainGuestSpawn);
+			writeBe32(mem, wiiunet::smash4::seed::kGuestNwSndRngAddr,
+				wiiunet::smash4::seed::seed_low32_nonzero(sndSub));
+		};
+		auto makeReader = [](const std::unordered_map<uint32_t, std::vector<uint8_t>>& mem) {
+			return [&mem](uint32_t va, size_t len, uint8_t* dst) noexcept -> bool {
+				for (const auto& [base, buf] : mem)
+				{
+					if (va >= base && va + len <= base + buf.size())
+					{
+						std::memcpy(dst, buf.data() + (va - base), len);
+						return true;
+					}
+				}
+				return false;
+			};
+		};
+
+		initSyntheticGuestMem(s_memA, 0x00000000u);
+		initSyntheticGuestMem(s_memB, 0x0000002Au); // Prior match count on peer B
+		const uint64_t matchSeed = 0x4002534490ULL;
+		seedLikeReseedMatchPrngNow(s_memA, matchSeed);
+		seedLikeReseedMatchPrngNow(s_memB, matchSeed);
+
+		const auto dA = wiiunet::smash4::compute_crossplay_digest_v2(makeReader(s_memA), 0ull);
+		const auto dB = wiiunet::smash4::compute_crossplay_digest_v2(makeReader(s_memB), 999999ull);
+		BFG_CHECK(dA == dB);
+		BFG_CHECK(dA.combined_xxh64 != 0ull);
+		BFG_CHECK(dA.gameplay_crc() == dB.gameplay_crc());
+
+		// 10b. Live loopback crossplay session: WiiuNetCoreTransport (Cemu-Poyo side, using OnFrameChecksum
+		// saveFrame = op.frame + 1 -> confirmed cf = saveFrame - 1) vs peer WiiuNetAdapter (4glory-jit side,
+		// submitting CrossplayDigestV2 directly at confirmed cf = 0, 30, 60).
+		ForGloryOnline::CoreBackend::SetActive(true);
+		ForGloryOnline::CoreBackend::SetGuestMemReader([](uint32_t va, size_t len, uint8_t* dst) noexcept -> bool {
+			for (const auto& [base, buf] : s_memA)
+			{
+				if (va >= base && va + len <= base + buf.size())
+				{
+					std::memcpy(dst, buf.data() + (va - base), len);
+					return true;
+				}
+			}
+			return false;
+		});
+
+		Rollback::WiiuNetAdapter peerJit;
+		Rollback::WiiuNetConfig jitCfg{};
+		jitCfg.mode = Rollback::WiiuNetWireMode::Smash4CrossplayHpad;
+		jitCfg.sessionId = 4002534490u;
+		jitCfg.localSlot = 1;
+		jitCfg.numPlayers = 2;
+		jitCfg.localDelay = 1;
+		jitCfg.maxRollback = 8;
+		jitCfg.handshakeTimeoutMs = 5000u;
+		jitCfg.disconnectTimeoutUs = 5'000'000ull;
+		jitCfg.contentManifestHash = smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256;
+		std::string errJit;
+		BFG_CHECK(peerJit.OpenSocket(jitCfg, errJit));
+		const uint16_t jitPort = peerJit.BoundPort();
+		BFG_CHECK(jitPort != 0u);
+
+		auto pickFreeUdpPort = []() -> uint16_t {
+			wiiunet::udp::UdpSock s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			BFG_CHECK(s != wiiunet::udp::kBadSock);
+			sockaddr_in a{};
+			a.sin_family = AF_INET;
+			a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			a.sin_port = 0;
+			BFG_CHECK(::bind(s, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0);
+			sockaddr_in b{};
+			wiiunet::udp::SockLen blen = sizeof(b);
+			BFG_CHECK(::getsockname(s, reinterpret_cast<sockaddr*>(&b), &blen) == 0);
+			const uint16_t port = ntohs(b.sin_port);
+			wiiunet::udp::close_sock(s);
+			BFG_CHECK(port != 0u);
+			return port;
+		};
+		const uint16_t cemuPort = pickFreeUdpPort();
+
+		BFG_CHECK(peerJit.SetPeer(wiiunet::PeerEndpoint{ 0, "127.0.0.1", cemuPort }, errJit));
+
+		BrawlOnlineCore::MatchHandover ho{};
+		ho.matchId = "4002534490";
+		ho.localSlot = 0;
+		ho.localPort = cemuPort;
+		BrawlOnlineCore::MatchedPlayer mp0{};
+		mp0.slot = 0; mp0.isLocal = true; mp0.displayName = "CemuP1"; mp0.connectCode = "P1#1";
+		BrawlOnlineCore::MatchedPlayer mp1{};
+		mp1.slot = 1; mp1.isLocal = false; mp1.displayName = "JitP2"; mp1.connectCode = "P2#2";
+		mp1.endpointIp = "127.0.0.1"; mp1.endpointPort = jitPort;
+		ho.players = { mp0, mp1 };
+
+		ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+		std::string errCemu;
+		BFG_CHECK(ForGloryOnline::CoreBackend::ConfigureWiiuNetHandover(ho, 0u, &errCemu));
+		Rollback::ITransportAdapter* cemuTr = ForGloryOnline::CoreBackend::GetTransportAdapter();
+		BFG_CHECK(cemuTr != nullptr);
+
+		bool jitHsOk = false;
+		std::thread jitThread([&]() {
+			std::string e;
+			jitHsOk = peerJit.CompleteHandshake(e);
+			if (!jitHsOk)
+				return;
+			std::vector<Rollback::WiiuNetAdvanceOp> ops;
+			int32_t lastSubmitted = -1;
+			for (int step = 0; step < 70; ++step)
+			{
+				Rollback::PadInput in{};
+				in.buttons = (step % 7 == 0) ? 0x8000u : 0u;
+				const bool ok = peerJit.StepSession(in, Rollback::WiiuNetAdapter::NowUs(),
+					[](int32_t) { return true; }, ops, true);
+				if (!ok)
+					break;
+				const int32_t conf = peerJit.ConfirmedFrame();
+				for (int32_t cf = lastSubmitted + 1; cf <= conf && cf <= step; ++cf)
+				{
+					// Perturb peer B's MEM2 on frame 60 only? First verify 0 desyncs through frame 60!
+					const auto xv2 = wiiunet::smash4::compute_crossplay_digest_v2(makeReader(s_memB), 0ull);
+					peerJit.SubmitFrameChecksum(cf, xv2.combined_xxh64, xv2.gameplay_crc(), Rollback::WiiuNetAdapter::NowUs());
+					lastSubmitted = cf;
+				}
+			}
+			for (int k = 0; k < 20; ++k)
+			{
+				peerJit.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			}
+		});
+
+		BFG_CHECK(cemuTr->StartSession(0ull, 0ull, 5000u));
+		std::vector<Rollback::GekkoAdvanceOp> cemuOps;
+		for (int step = 0; step < 70; ++step)
+		{
+			Rollback::PadInput in{};
+			in.buttons = (step % 5 == 0) ? 0x4000u : 0u;
+			const bool ok = cemuTr->StepSession(
+				in,
+				[](int32_t, uint32_t*) {},
+				[](int32_t) { return true; },
+				cemuOps);
+			BFG_CHECK(ok && !cemuOps.empty());
+			for (const auto& op : cemuOps)
+			{
+				// Verify WiiuNetCoreTransport populates non-null checksumOut so Rollback.cpp calls OnFrameChecksum!
+				BFG_CHECK(op.checksumOut != nullptr);
+				BFG_CHECK(op.saveFrame == op.frame + 1);
+				// Pass intentionally bogus legacy ramHash & gameplayCrc to prove OnFrameChecksum uses CrossplayDigestV2!
+				cemuTr->OnFrameChecksum(op.saveFrame, 0xBAD0000000000000ULL, 0xDEADBEEFu);
+			}
+		}
+		for (int k = 0; k < 20; ++k)
+		{
+			cemuTr->PollNetwork();
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		}
+		jitThread.join();
+		BFG_CHECK(jitHsOk);
+		BFG_CHECK(cemuTr->Stats().desyncsDetected == 0u);
+		BFG_CHECK(peerJit.AdapterStats().desyncsDetected == 0u);
+
+		// Verify a 1-byte guest MEM2 divergence triggers CrossplayDigestV2 desync detection cleanly.
+		s_memB[wiiunet::smash4::kGlobalGameStateAddr][0] ^= 0x01u;
+		const auto dPerturbed = wiiunet::smash4::compute_crossplay_digest_v2(makeReader(s_memB), 0ull);
+		BFG_CHECK(dPerturbed.combined_xxh64 != dA.combined_xxh64);
+		BFG_CHECK(dPerturbed.gameplay_crc() != dA.gameplay_crc());
+
+		peerJit.Shutdown();
+		ForGloryOnline::CoreBackend::SetGuestMemReader(nullptr);
+		ForGloryOnline::CoreBackend::DisconnectWiiuNetHandover();
+
+		// 10c. Live loopback desync detection check: if peer B diverges on frame 30, desyncsDetected > 0!
+		{
+			Rollback::WiiuNetAdapter peerBad;
+			Rollback::WiiuNetConfig badCfg = jitCfg;
+			badCfg.sessionId = 4002534491u;
+			std::string eBad;
+			BFG_CHECK(peerBad.OpenSocket(badCfg, eBad));
+			const uint16_t badPort = peerBad.BoundPort();
+			const uint16_t cemuPort2 = pickFreeUdpPort();
+			BFG_CHECK(peerBad.SetPeer(wiiunet::PeerEndpoint{ 0, "127.0.0.1", cemuPort2 }, eBad));
+
+			BrawlOnlineCore::MatchHandover ho2 = ho;
+			ho2.matchId = "4002534491";
+			ho2.localPort = cemuPort2;
+			ho2.players[1].endpointPort = badPort;
+			ForGloryOnline::CoreBackend::SetGuestMemReader([](uint32_t va, size_t len, uint8_t* dst) noexcept -> bool {
+				for (const auto& [base, buf] : s_memA)
+				{
+					if (va >= base && va + len <= base + buf.size())
+					{
+						std::memcpy(dst, buf.data() + (va - base), len);
+						return true;
+					}
+				}
+				return false;
+			});
+			BFG_CHECK(ForGloryOnline::CoreBackend::ConfigureWiiuNetHandover(ho2, 0u, &errCemu));
+			bool badHsOk = false;
+			std::thread badThread([&]() {
+				std::string e;
+				badHsOk = peerBad.CompleteHandshake(e);
+				if (!badHsOk)
+					return;
+				std::vector<Rollback::WiiuNetAdvanceOp> ops;
+				int32_t lastSub = -1;
+				for (int step = 0; step < 40; ++step)
+				{
+					Rollback::PadInput in{};
+					if (!peerBad.StepSession(in, Rollback::WiiuNetAdapter::NowUs(),
+						[](int32_t) { return true; }, ops, true))
+						break;
+					const int32_t conf = peerBad.ConfirmedFrame();
+					for (int32_t cf = lastSub + 1; cf <= conf && cf <= step; ++cf)
+					{
+						// Peer B uses perturbed s_memB -> must trigger CrossplayDigestV2 desync at frame 30!
+						const auto xv2 = wiiunet::smash4::compute_crossplay_digest_v2(makeReader(s_memB), 0ull);
+						peerBad.SubmitFrameChecksum(cf, xv2.combined_xxh64, xv2.gameplay_crc(), Rollback::WiiuNetAdapter::NowUs());
+						lastSub = cf;
+					}
+				}
+				for (int k = 0; k < 25; ++k)
+				{
+					peerBad.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+					std::this_thread::sleep_for(std::chrono::milliseconds(2));
+				}
+			});
+			BFG_CHECK(cemuTr->StartSession(0ull, 0ull, 5000u));
+			for (int step = 0; step < 40; ++step)
+			{
+				Rollback::PadInput in{};
+				BFG_CHECK(cemuTr->StepSession(in, [](int32_t, uint32_t*) {}, [](int32_t) { return true; }, cemuOps));
+				for (const auto& op : cemuOps)
+					cemuTr->OnFrameChecksum(op.saveFrame, 0ull, 0u);
+			}
+			for (int k = 0; k < 25; ++k)
+			{
+				cemuTr->PollNetwork();
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			}
+			badThread.join();
+			BFG_CHECK(badHsOk);
+			BFG_CHECK(cemuTr->Stats().desyncsDetected > 0u || peerBad.AdapterStats().desyncsDetected > 0u);
+			peerBad.Shutdown();
+			ForGloryOnline::CoreBackend::SetGuestMemReader(nullptr);
+			ForGloryOnline::CoreBackend::DisconnectWiiuNetHandover();
+		}
+		ForGloryOnline::CoreBackend::SetActive(false);
+	}
 } // namespace
 
 int main()
 {
 	try
 	{
-		std::printf("[1/9] TestDynamicScratchArenaNo4xmOverlap...\n");
+		std::printf("[1/10] TestDynamicScratchArenaNo4xmOverlap...\n");
 		std::fflush(stdout);
 		TestDynamicScratchArenaNo4xmOverlap();
-		std::printf("[2/9] TestOnlineMenuChromeAndRankedDenialPolicy...\n");
+		std::printf("[2/10] TestOnlineMenuChromeAndRankedDenialPolicy...\n");
 		std::fflush(stdout);
 		TestOnlineMenuChromeAndRankedDenialPolicy();
-		std::printf("[3/9] TestForGloryCoreBackendContract...\n");
+		std::printf("[3/10] TestForGloryCoreBackendContract...\n");
 		std::fflush(stdout);
 		TestForGloryCoreBackendContract();
-		std::printf("[4/9] TestModRulesetAndSaveUnlockDiskWriteSanitizer...\n");
+		std::printf("[4/10] TestModRulesetAndSaveUnlockDiskWriteSanitizer...\n");
 		std::fflush(stdout);
 		TestModRulesetAndSaveUnlockDiskWriteSanitizer();
-		std::printf("[5/9] TestHardeningP0P1Invariants...\n");
+		std::printf("[5/10] TestHardeningP0P1Invariants...\n");
 		std::fflush(stdout);
 		TestHardeningP0P1Invariants();
-		std::printf("[6/9] TestStubbedRoomTransportAnd2v2Doubles...\n");
+		std::printf("[6/10] TestStubbedRoomTransportAnd2v2Doubles...\n");
 		std::fflush(stdout);
 		TestStubbedRoomTransportAnd2v2Doubles();
-		std::printf("[7/9] TestHostRoomSlotSyncAnd4xmRuleset...\n");
+		std::printf("[7/10] TestHostRoomSlotSyncAnd4xmRuleset...\n");
 		std::fflush(stdout);
 		TestHostRoomSlotSyncAnd4xmRuleset();
-		std::printf("[8/9] TestMiiReplayS4mtAndHandshakeBlob...\n");
+		std::printf("[8/10] TestMiiReplayS4mtAndHandshakeBlob...\n");
 		std::fflush(stdout);
 		TestMiiReplayS4mtAndHandshakeBlob();
-		std::printf("[9/9] TestRoomStageChoiceModes...\n");
+		std::printf("[9/10] TestRoomStageChoiceModes...\n");
 		std::fflush(stdout);
 		TestRoomStageChoiceModes();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 9 SUITES PASSED\n");
+		std::printf("[10/10] TestCrossplayDigestV2PrngAndConfirmedChecksumFlush...\n");
+		std::fflush(stdout);
+		TestCrossplayDigestV2PrngAndConfirmedChecksumFlush();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 10 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

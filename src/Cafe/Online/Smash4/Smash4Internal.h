@@ -8,6 +8,7 @@
 #include "Cafe/Online/Smash4/Smash4Addresses.h"
 #include "Cafe/Online/Smash4/Smash4Online.h"
 #include "Cafe/Online/Smash4/Smash4Persistence.h"
+#include "Cafe/Online/Smash4/Smash4QueueGate.h"
 #include "Cafe/CafeSystem.h"
 #include "Cafe/HW/Espresso/PoyoBridge.h"
 #include "Cafe/HW/MMU/MMU.h"
@@ -418,6 +419,7 @@ namespace Smash4Online::Detail
 
 	extern BrawlOnlineCore::SearchMode g_activeSearchMode;
 	extern std::string g_activeConnectCode;
+	extern DeferredMatchmakingQueueGate<BrawlOnlineCore::SearchMode> g_deferredQueue;
 	extern bool g_pendingOnlineMenuIntent;
 	extern bool g_pendingDirectPromptOnCss;
 	extern std::chrono::steady_clock::time_point g_searchStartedAt;

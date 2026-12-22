@@ -49,6 +49,8 @@ namespace ForGloryOnline::CoreBackend
 	                              std::string* errOut = nullptr);
 	void SetLocalHandshakeAppBlob(const uint8_t* data, size_t len) noexcept;
 	bool GetPeerHandshakeAppBlob(int slot, std::vector<uint8_t>& out) noexcept;
+	using GuestMemReadFn = bool (*)(uint32_t va, size_t len, uint8_t* dst) noexcept;
+	void SetGuestMemReader(GuestMemReadFn reader) noexcept;
 	bool ConnectHandoverPreMatch(uint64_t timeoutMs);
 	bool SendSetupAction(uint8_t actionKind, uint8_t targetSlot,
 	                     const uint8_t* payload, size_t payloadLen, uint32_t matchIndex);

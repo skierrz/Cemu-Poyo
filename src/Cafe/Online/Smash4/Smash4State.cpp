@@ -199,6 +199,7 @@ namespace Smash4Online::Detail
 	// Layer C: Search/mode HUD + Direct/Room code prompt state
 	BrawlOnlineCore::SearchMode g_activeSearchMode = BrawlOnlineCore::SearchMode::Unranked;
 	std::string g_activeConnectCode;
+	DeferredMatchmakingQueueGate<BrawlOnlineCore::SearchMode> g_deferredQueue;
 	bool g_pendingOnlineMenuIntent = false;
 	bool g_pendingDirectPromptOnCss = false;
 	std::chrono::steady_clock::time_point g_searchStartedAt{};

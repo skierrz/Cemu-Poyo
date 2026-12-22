@@ -177,6 +177,7 @@ namespace ForGloryOnline::CoreBackend
 				return false;
 			}
 			m_savedFrame0 = false;
+			ResetChecksumRing();
 			return true;
 		}
 
@@ -187,6 +188,7 @@ namespace ForGloryOnline::CoreBackend
 			m_autoDelayAppliedForMatch = false;
 			m_configured.store(false, std::memory_order_release);
 			m_savedFrame0 = false;
+			ResetChecksumRing();
 			m_adapter.Shutdown();
 		}
 
@@ -209,9 +211,67 @@ namespace ForGloryOnline::CoreBackend
 			return true;
 		}
 
+		void WiiuNetCoreTransport::SetGuestMemReader(GuestMemReadFn reader) noexcept
+		{
+			m_guestMemReader.store(reader, std::memory_order_release);
+		}
+
+		void WiiuNetCoreTransport::ResetChecksumRing() noexcept
+		{
+			for (auto& e : m_pendingChecksums)
+				e = PendingCrossplayChecksum{};
+			m_lastSubmittedChecksumFrame = -1;
+			m_burstEndFrame = -1;
+		}
+
+		void WiiuNetCoreTransport::InvalidateChecksumsFrom(int32_t fromFrame) noexcept
+		{
+			if (fromFrame < 0)
+				return;
+			for (auto& e : m_pendingChecksums)
+			{
+				if (e.valid && e.frame >= fromFrame)
+					e.valid = false;
+			}
+		}
+
+		void WiiuNetCoreTransport::FlushConfirmedChecksums(int32_t maxSafeFrame, uint64_t nowUs) noexcept
+		{
+			if (!m_adapter.IsConnected() || maxSafeFrame < 0)
+				return;
+			const int32_t confirmed = std::min(m_adapter.ConfirmedFrame(), maxSafeFrame);
+			if (confirmed < 0 || confirmed <= m_lastSubmittedChecksumFrame)
+				return;
+			int32_t start = m_lastSubmittedChecksumFrame + 1;
+			if (start < 0)
+				start = 0;
+			const int32_t ringSize = static_cast<int32_t>(m_pendingChecksums.size());
+			if (confirmed - start >= ringSize)
+				start = confirmed - ringSize + 1;
+			for (int32_t f = start; f <= confirmed; ++f)
+			{
+				auto& slot = m_pendingChecksums[static_cast<size_t>(f) & 255u];
+				if (slot.valid && slot.frame == f)
+				{
+					m_adapter.SubmitFrameChecksum(f, slot.stateHash, slot.gameplayCrc, nowUs);
+					slot.valid = false;
+					m_lastSubmittedChecksumFrame = f;
+				}
+				else if (f < confirmed - 32)
+				{
+					m_lastSubmittedChecksumFrame = f;
+				}
+				else
+				{
+					break;
+				}
+			}
+		}
+
 		bool WiiuNetCoreTransport::ResetForNextMatch(uint32_t nextMatchIndex, uint64_t nextMatchSeed, bool isSaltyRunback)
 		{
 			m_savedFrame0 = false;
+			ResetChecksumRing();
 			{
 				std::lock_guard lk(m_mtx);
 				const float liveRtt = SampleLivePeerRttMsLocked();
@@ -297,6 +357,7 @@ namespace ForGloryOnline::CoreBackend
 		bool WiiuNetCoreTransport::StartSession(uint64_t /*localRamHash*/, uint64_t /*localThrHash*/, uint64_t timeoutMs)
 		{
 			m_savedFrame0 = false;
+			ResetChecksumRing();
 			if (m_adapter.IsConnected())
 			{
 				m_adapter.PreparePreservedTransportForFrame0();
@@ -312,6 +373,7 @@ namespace ForGloryOnline::CoreBackend
 		{
 			std::lock_guard lk(m_mtx);
 			m_savedFrame0 = false;
+			ResetChecksumRing();
 			if (!preserveTransport)
 			{
 				m_configured.store(false, std::memory_order_release);
@@ -355,8 +417,19 @@ namespace ForGloryOnline::CoreBackend
 			}
 			outOps.clear();
 			m_scratchOps.clear();
-			if (!m_adapter.StepSession(localInput, Rollback::WiiuNetAdapter::NowUs(), onLoad, m_scratchOps, true))
+			const uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
+			if (!m_adapter.StepSession(localInput, nowUs, onLoad, m_scratchOps, true))
 				return false;
+			if (!m_scratchOps.empty())
+			{
+				const int32_t firstFrame = m_scratchOps.front().frame;
+				m_burstEndFrame = m_scratchOps.back().frame;
+				if (m_scratchOps.front().rollingBack)
+					InvalidateChecksumsFrom(firstFrame);
+				// Every frame strictly prior to firstFrame survived plan_step without rollback.
+				if (m_cfg.mode == Rollback::WiiuNetWireMode::Smash4CrossplayHpad && firstFrame > 0)
+					FlushConfirmedChecksums(firstFrame - 1, nowUs);
+			}
 			outOps.reserve(m_scratchOps.size());
 			for (const auto& wop : m_scratchOps)
 			{
@@ -365,6 +438,7 @@ namespace ForGloryOnline::CoreBackend
 				op.rollingBack = wop.rollingBack;
 				op.saveAfter = wop.saveAfter;
 				op.saveFrame = wop.saveFrame;
+				op.checksumOut = &m_scratchChecksum;
 				op.numPlayers = wop.numPlayers;
 				op.activeSlotMask = wop.activeSlotMask;
 				for (int s = 0; s < Rollback::kMaxNetPlayers; ++s)
@@ -387,11 +461,37 @@ namespace ForGloryOnline::CoreBackend
 		{
 			if (!m_adapter.IsConnected())
 				return;
-			const uint64_t effectiveHash =
-				(m_cfg.mode == Rollback::WiiuNetWireMode::Smash4CrossplayHpad)
-					? static_cast<uint64_t>(gameplayCrc)
-					: ramHash;
-			m_adapter.SubmitFrameChecksum(frame, effectiveHash, gameplayCrc, Rollback::WiiuNetAdapter::NowUs());
+			const uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
+			if (m_cfg.mode != Rollback::WiiuNetWireMode::Smash4CrossplayHpad)
+			{
+				m_adapter.SubmitFrameChecksum(frame, ramHash, gameplayCrc, nowUs);
+				return;
+			}
+			// saveFrame = op.frame + 1 (post-op.frame state). Match 4glory-jit live_rollback
+			// by recording post-cf state under confirmed frame key cf = saveFrame - 1 only
+			// after rollback resimulation settles and ConfirmedFrame() advances past cf.
+			if (frame <= 0)
+				return;
+			const int32_t cf = frame - 1;
+			uint64_t stateHash = static_cast<uint64_t>(gameplayCrc);
+			uint32_t effectiveCrc = gameplayCrc;
+			if (const GuestMemReadFn reader = m_guestMemReader.load(std::memory_order_acquire))
+			{
+				const auto xv2 = wiiunet::smash4::compute_crossplay_digest_v2(
+					[reader](uint32_t va, size_t len, uint8_t* dst) noexcept -> bool {
+						return reader(va, len, dst);
+					},
+					0ull);
+				stateHash = xv2.combined_xxh64;
+				effectiveCrc = xv2.gameplay_crc();
+			}
+			auto& slot = m_pendingChecksums[static_cast<size_t>(cf) & 255u];
+			slot.frame = cf;
+			slot.stateHash = stateHash;
+			slot.gameplayCrc = effectiveCrc;
+			slot.valid = true;
+			if (cf >= m_burstEndFrame)
+				FlushConfirmedChecksums(cf, nowUs);
 		}
 
 		Rollback::NetHudMetrics WiiuNetCoreTransport::BuildNetHudMetrics() const
@@ -518,6 +618,11 @@ namespace ForGloryOnline::CoreBackend
 	bool GetPeerHandshakeAppBlob(int slot, std::vector<uint8_t>& out) noexcept
 	{
 		return Detail::g_transport.GetPeerAppBlob(slot, out);
+	}
+
+	void SetGuestMemReader(GuestMemReadFn reader) noexcept
+	{
+		Detail::g_transport.SetGuestMemReader(reader);
 	}
 
 	bool SendSetupAction(uint8_t actionKind, uint8_t targetSlot,

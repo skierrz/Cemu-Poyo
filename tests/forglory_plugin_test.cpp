@@ -8,6 +8,7 @@
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/Online/OnlinePlugin.h"
 #include "Cafe/Online/Smash4/Smash4CssChromePlan.h"
+#include "Cafe/Online/Smash4/Smash4QueueGate.h"
 #include "smash4_online/adapters/engine_adapter_contract.h"
 #include "smash4_online/mii_sync.h"
 #include "smash4_online/online_session.h"
@@ -1019,7 +1020,93 @@ int main()
 			rec.ffl_store_data.data(), rec.ffl_store_data.size(), info.data(), info.size()));
 	}
 
-	std::printf("CemuForGloryPluginTest: ALL PASSED (%u hooks, Gems 1-4, SaveSanitizer, Persistence, Replay, 8B crossplay wire, IPC, MenuGuard, Auto/Fixed Delay, CodeCaveArena, ModalQueue, StatusSnapshot, MiiSync)\n",
+	// 10. Cold-boot matchmaking queue gate (defer SM4M QueueJoin until CSS BaseSnapshot is ready).
+	{
+		Smash4Online::DeferredMatchmakingQueueGate<uint8_t> gate;
+		FG_CHECK(!gate.IsPending());
+
+		// 10a. Cold boot (!hasBaseSnapshot): defer QueueJoin and force allowPracticeQueue = false.
+		FG_CHECK(gate.Request(false, 1u, "", true) == Smash4Online::QueueDispatchAction::DeferUntilBaseSnapshot);
+		FG_CHECK(gate.IsPending());
+		FG_CHECK(gate.PendingMode() == 1u);
+		FG_CHECK(!gate.PendingAllowPracticeQueue());
+
+		// While !hasBaseSnapshot, TakeIfReady MUST NOT fire.
+		uint8_t modeOut = 0xFFu;
+		std::string codeOut = "stale";
+		bool allowPracticeOut = true;
+		FG_CHECK(!gate.TakeIfReady(false, modeOut, codeOut, allowPracticeOut));
+		FG_CHECK(gate.IsPending());
+
+		// Repeated cold-boot requests deduplicate (last-write-wins, zero double send).
+		FG_CHECK(gate.Request(false, 3u, "P2#99", true) == Smash4Online::QueueDispatchAction::DeferUntilBaseSnapshot);
+		FG_CHECK(gate.IsPending());
+		FG_CHECK(gate.PendingMode() == 3u && gate.PendingConnectCode() == "P2#99");
+
+		// Once BaseSnapshot is captured, TakeIfReady fires exactly once with allowPractice == false.
+		FG_CHECK(gate.TakeIfReady(true, modeOut, codeOut, allowPracticeOut));
+		FG_CHECK(modeOut == 3u && codeOut == "P2#99" && !allowPracticeOut);
+		FG_CHECK(!gate.IsPending());
+		FG_CHECK(!gate.TakeIfReady(true, modeOut, codeOut, allowPracticeOut));
+
+		// 10b. Cancel / Room switch / Shutdown before BaseSnapshot prevents phantom dispatch.
+		FG_CHECK(gate.Request(false, 2u, "", true) == Smash4Online::QueueDispatchAction::DeferUntilBaseSnapshot);
+		gate.Clear();
+		FG_CHECK(!gate.IsPending());
+		FG_CHECK(!gate.TakeIfReady(true, modeOut, codeOut, allowPracticeOut));
+
+		// 10c. Hot CSS (hasBaseSnapshot == true): dispatches immediately without deferring.
+		FG_CHECK(gate.Request(true, 1u, "", true) == Smash4Online::QueueDispatchAction::DispatchNow);
+		FG_CHECK(!gate.IsPending());
+		FG_CHECK(!gate.TakeIfReady(true, modeOut, codeOut, allowPracticeOut));
+
+		// 10d. Exhaustive property check over (hasBaseAtReq, mode, allowPractice, cancelBeforeReady):
+		// SM4M QueueJoin is NEVER emitted while !hasBaseSnapshot and AT MOST ONCE once ready.
+		for (int hasBaseInit = 0; hasBaseInit <= 1; ++hasBaseInit)
+		{
+			for (uint8_t mode = 0; mode < 4; ++mode)
+			{
+				for (int allowP = 0; allowP <= 1; ++allowP)
+				{
+					for (int cancel = 0; cancel <= 1; ++cancel)
+					{
+						Smash4Online::DeferredMatchmakingQueueGate<uint8_t> g;
+						int sendsBeforeBase = 0;
+						int sendsAfterBase = 0;
+						const auto act = g.Request(hasBaseInit != 0, mode, mode == 3u ? "FOO#1" : "", allowP != 0);
+						if (act == Smash4Online::QueueDispatchAction::DispatchNow)
+						{
+							FG_CHECK(hasBaseInit != 0);
+							++sendsAfterBase;
+						}
+						else
+						{
+							FG_CHECK(hasBaseInit == 0);
+						}
+						uint8_t mOut = 0u;
+						std::string cOut;
+						bool pOut = true;
+						if (g.TakeIfReady(false, mOut, cOut, pOut))
+							++sendsBeforeBase;
+						if (cancel)
+							g.Clear();
+						if (g.TakeIfReady(true, mOut, cOut, pOut))
+						{
+							++sendsAfterBase;
+							FG_CHECK(!pOut);
+							FG_CHECK(mOut == mode);
+						}
+						if (g.TakeIfReady(true, mOut, cOut, pOut))
+							++sendsAfterBase;
+						FG_CHECK(sendsBeforeBase == 0);
+						FG_CHECK(sendsAfterBase == ((hasBaseInit != 0 || !cancel) ? 1 : 0));
+					}
+				}
+			}
+		}
+	}
+
+	std::printf("CemuForGloryPluginTest: ALL PASSED (%u hooks, Gems 1-4, SaveSanitizer, Persistence, Replay, 8B crossplay wire, IPC, MenuGuard, Auto/Fixed Delay, CodeCaveArena, ModalQueue, StatusSnapshot, MiiSync, DeferredQueueGate)\n",
 		hooksInstalled);
 	return 0;
 }

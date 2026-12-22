@@ -523,6 +523,7 @@ namespace Smash4Online
 			const bool needRebuild = !alreadyOnCss || !wasInRoom;
 			{
 				std::lock_guard lk(g_mtx);
+				g_deferredQueue.Clear();
 				g_codePrompt = CodePromptKind::None;
 				g_codePromptError.clear();
 				g_activeSearchMode = BrawlOnlineCore::SearchMode::Teams;

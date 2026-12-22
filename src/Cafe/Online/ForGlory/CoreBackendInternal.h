@@ -24,6 +24,7 @@ namespace fs = std::filesystem;
 #include "smash4_online/persistence.h"
 #include "smash4_online/replay_format.h"
 #include "smash4_online/wave1_policy.h"
+#include "wiiunet/smash4/crossplay_digest.h"
 #include "wiiunet/udp_socket.h"
 
 #include <array>
@@ -138,6 +139,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 		void DisconnectHandover() noexcept;
 		void SetLocalAppBlob(const uint8_t* data, size_t len) noexcept;
 		bool GetPeerAppBlob(int slot, std::vector<uint8_t>& out) const noexcept;
+		void SetGuestMemReader(GuestMemReadFn reader) noexcept;
 		bool ResetForNextMatch(uint32_t nextMatchIndex, uint64_t nextMatchSeed, bool isSaltyRunback);
 		bool SendSetupAction(uint8_t actionKind, uint8_t targetSlot, std::span<const uint8_t> payload, uint32_t matchIndex);
 		size_t DrainSetupActions(std::vector<smash4_online::ReceivedSetupAction>& out);
@@ -174,9 +176,20 @@ namespace ForGloryOnline::CoreBackend::Detail
 		void Shutdown() override;
 
 	private:
+		struct PendingCrossplayChecksum
+		{
+			int32_t frame = -1;
+			uint64_t stateHash = 0u;
+			uint32_t gameplayCrc = 0u;
+			bool valid = false;
+		};
+
 		float PeerRttMsLocked() const noexcept;
 		float PeerRttMs() const noexcept;
 		float SampleLivePeerRttMsLocked() const noexcept;
+		void ResetChecksumRing() noexcept;
+		void InvalidateChecksumsFrom(int32_t fromFrame) noexcept;
+		void FlushConfirmedChecksums(int32_t maxSafeFrame, uint64_t nowUs) noexcept;
 
 		mutable std::mutex m_mtx;
 		std::atomic<bool> m_configured{ false };
@@ -196,6 +209,11 @@ namespace ForGloryOnline::CoreBackend::Detail
 		std::string m_remoteName;
 		std::string m_remoteCode;
 		wiiunet::AppBlob m_pendingLocalAppBlob{};
+		std::atomic<GuestMemReadFn> m_guestMemReader{ nullptr };
+		std::array<PendingCrossplayChecksum, 256> m_pendingChecksums{};
+		int32_t m_lastSubmittedChecksumFrame = -1;
+		int32_t m_burstEndFrame = -1;
+		uint32_t m_scratchChecksum = 0u;
 		bool m_savedFrame0 = false;
 	};
 

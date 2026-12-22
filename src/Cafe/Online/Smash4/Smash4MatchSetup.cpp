@@ -3,6 +3,7 @@
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #include "smash4_online/mii_sync.h"
+#include "wiiunet/smash4/session_seed.h"
 #endif
 
 namespace Smash4Online::Detail
@@ -1016,12 +1017,52 @@ namespace Smash4Online
 			std::lock_guard lk(g_mtx);
 			matchSeed = g_activeSetup.matchSeed;
 		}
-		const uint32_t sHi = static_cast<uint32_t>((matchSeed >> 32) & 0xFFFFFFFFu);
-		const uint32_t sLo = static_cast<uint32_t>(matchSeed & 0xFFFFFFFFu);
+		const uint64_t seed64 = (matchSeed != 0ull) ? matchSeed : 0x534D345355533330ULL;
+#if defined(ENABLE_4GLORY_PLUGIN)
+		// Shared deterministic USA v304 Master PRNG + nw::snd seeding (wiiunet/smash4/session_seed.h),
+		// bit-identical to 4glory-jit crossplay mode so CrossplayDigestV2::rng_crc matches from Frame 0.
+		for (uint32_t s = 0u; s < 3u; ++s)
+		{
+			const uint64_t sub = wiiunet::smash4::seed::derive_subseed(
+				seed64, wiiunet::smash4::seed::kDomainGuestMatch ^ static_cast<uint64_t>(s));
+			const auto st = wiiunet::smash4::seed::expand_smash_xorshift128(
+				wiiunet::smash4::seed::seed_low32_nonzero(sub));
+			const uint32_t base = wiiunet::smash4::seed::kGuestMasterRngAddr +
+				s * wiiunet::smash4::seed::kGuestMasterSlotStride;
+			WriteBE32(base + 0x00u, st.x);
+			WriteBE32(base + 0x04u, st.y);
+			WriteBE32(base + 0x08u, st.z);
+			WriteBE32(base + 0x0Cu, st.w);
+		}
+		{
+			const uint64_t sub3 = wiiunet::smash4::seed::derive_subseed(
+				seed64, wiiunet::smash4::seed::kDomainGuestMusic ^ seed64);
+			const auto st3 = wiiunet::smash4::seed::expand_smash_xorshift128(
+				wiiunet::smash4::seed::seed_low32_nonzero(sub3));
+			const uint32_t base3 = wiiunet::smash4::seed::kGuestMasterRngAddr +
+				3u * wiiunet::smash4::seed::kGuestMasterSlotStride;
+			WriteBE32(base3 + 0x00u, st3.x);
+			WriteBE32(base3 + 0x04u, st3.y);
+			WriteBE32(base3 + 0x08u, st3.z);
+			WriteBE32(base3 + 0x0Cu, st3.w);
+		}
+		WriteU8(wiiunet::smash4::seed::kGuestMasterRngAddr + 0x40u, 1u);
+		WriteU8(wiiunet::smash4::seed::kGuestMasterRngAddr + 0x41u, 0u);
+		WriteU8(wiiunet::smash4::seed::kGuestMasterRngAddr + 0x42u, 0u);
+		WriteU8(wiiunet::smash4::seed::kGuestMasterRngAddr + 0x43u, 0u);
+		WriteBE32(wiiunet::smash4::seed::kGuestMasterRngAddr + 0x44u, 0u);
+		const uint64_t sndSub = wiiunet::smash4::seed::derive_subseed(
+			seed64, wiiunet::smash4::seed::kDomainGuestSpawn);
+		WriteBE32(wiiunet::smash4::seed::kGuestNwSndRngAddr,
+			wiiunet::smash4::seed::seed_low32_nonzero(sndSub));
+#else
+		const uint32_t sHi = static_cast<uint32_t>((seed64 >> 32) & 0xFFFFFFFFu);
+		const uint32_t sLo = static_cast<uint32_t>(seed64 & 0xFFFFFFFFu);
 		WriteBE32(kVaMasterPrng + 0x00u, sHi ? sHi : 0x12345678u);
 		WriteBE32(kVaMasterPrng + 0x04u, sLo ? sLo : 0x9ABCDEF0u);
 		WriteBE32(kVaMasterPrng + 0x08u, (sHi ^ 0xA5A55A5Au) | 1u);
 		WriteBE32(kVaMasterPrng + 0x0Cu, (sLo ^ 0x5A5AA5A5u) | 1u);
+#endif
 		{
 			std::lock_guard lk(g_gpTraceMtx);
 			g_lastLoggedChkFrame = -1;
