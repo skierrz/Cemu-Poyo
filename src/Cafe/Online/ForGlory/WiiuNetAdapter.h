@@ -188,6 +188,10 @@ namespace Rollback
 		// Multi-game set reset preserving open UDP socket & peer endpoints (zero reconnect stall).
 		bool ResetForNextMatchPreserveTransport(uint32_t nextMatchIndex, uint64_t nextMatchSeed, bool isSaltyRunback) noexcept;
 
+		// Updates local input delay safely before Frame 0 steps (or queues it for the next match in a set).
+		// Returns true if the active session config was updated immediately (or not yet started).
+		bool UpdateLocalDelayBeforeStart(int delay) noexcept;
+
 		// Sends an authenticated kGameSetupAction packet (LRAS 0x13, Salty Runback 0x14, MatchResult 0x15, S4RR/S4RQ).
 		bool SendGameSetupAction(uint8_t actionKind,
 		                         uint8_t targetSlot,

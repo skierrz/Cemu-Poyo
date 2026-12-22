@@ -436,7 +436,7 @@ namespace ForGloryOnline
 				maxPlayersOut = 2u;
 				return true;
 			}
-			if (s == "for_glory_team" || s == "unranked_2v2" || s == "2v2" || s == "teams")
+			if (s == "twos" || s == "for_glory_team" || s == "unranked_2v2" || s == "2v2" || s == "teams")
 			{
 				modeOut = smash4_online::MatchQueueMode::kForGloryTeam;
 				maxPlayersOut = 4u;
@@ -1010,6 +1010,23 @@ namespace ForGloryOnline
 				m_portReservation = portReservation;
 			}
 
+			void ConfigureDelayPolicy(const DelayPolicyConfig& pol) noexcept
+			{
+				std::lock_guard lk(m_mtx);
+				m_delayPolicy = pol;
+				m_userDelayOverridden = false;
+				m_cfg.localDelay = ComputeEffectiveLocalDelay(
+					m_delayPolicy.mode, m_delayPolicy.profile, m_delayPolicy.fixedFrames,
+					m_lastMeasuredPeerRttMs, m_lastMmDefaultDelay);
+				(void)m_adapter.UpdateLocalDelayBeforeStart(m_cfg.localDelay);
+			}
+
+			DelayPolicyConfig ActiveDelayPolicy() const noexcept
+			{
+				std::lock_guard lk(m_mtx);
+				return m_delayPolicy;
+			}
+
 			bool ConfigureHandover(const smash4_online::MatchHandoverPlan& plan, std::string* errOut)
 			{
 				std::lock_guard lk(m_mtx);
@@ -1018,7 +1035,21 @@ namespace ForGloryOnline
 				m_cfg.sessionId = (plan.match_id != 0u) ? plan.match_id : 1u;
 				m_cfg.localSlot = static_cast<int>(plan.local_slot);
 				m_cfg.numPlayers = std::clamp<int>(plan.num_players, 2, wiiunet::kMaxPlayers);
-				m_cfg.localDelay = std::clamp<int>(plan.input_delay, 0, 9);
+				m_lastMmDefaultDelay = std::clamp<int>(plan.input_delay, kMinInputDelayFrames, kMaxInputDelayFrames);
+				const float liveRtt = SampleLivePeerRttMsLocked();
+				if (liveRtt > 0.0f && std::isfinite(liveRtt))
+					m_lastMeasuredPeerRttMs = liveRtt;
+				m_autoDelayAppliedForMatch = false;
+				if (m_userDelayOverridden)
+				{
+					m_cfg.localDelay = std::clamp<int>(m_userOverrideDelayFrames, kMinInputDelayFrames, kMaxInputDelayFrames);
+				}
+				else
+				{
+					m_cfg.localDelay = ComputeEffectiveLocalDelay(
+						m_delayPolicy.mode, m_delayPolicy.profile, m_delayPolicy.fixedFrames,
+						m_lastMeasuredPeerRttMs, m_lastMmDefaultDelay);
+				}
 				m_cfg.maxRollback = std::clamp<int>(plan.max_rollback, 1, 12);
 				m_cfg.gcMode = true;
 				m_cfg.disconnectTimeoutUs = 15'000'000ull;
@@ -1070,10 +1101,12 @@ namespace ForGloryOnline
 				}
 				m_configured.store(true, std::memory_order_release);
 				cemuLog_log(LogType::Force,
-					"[ForGlory:Net] Handover configured (matchId={}, slot={}/{}, listenPort={}, directPeers={}, relay={}:{}, expiry={}, seed=0x{:016x})",
+					"[ForGlory:Net] Handover configured (matchId={}, slot={}/{}, listenPort={}, directPeers={}, relay={}:{}, expiry={}, seed=0x{:016x}, delay={}f [mode={}, profile={}, fixed={}f, rtt={:.1f}ms, mmDefault={}f])",
 					m_cfg.sessionId, m_cfg.localSlot, m_cfg.numPlayers, m_cfg.listenPort,
 					m_cfg.peers.size(), m_cfg.relayHost, m_cfg.relayPort, m_cfg.relayExpiryS,
-					m_cfg.localSessionSeed);
+					m_cfg.localSessionSeed, m_cfg.localDelay,
+					DelayModeName(m_delayPolicy.mode), AutoDelayProfileName(m_delayPolicy.profile),
+					m_delayPolicy.fixedFrames, m_lastMeasuredPeerRttMs, m_lastMmDefaultDelay);
 				return true;
 			}
 
@@ -1108,6 +1141,11 @@ namespace ForGloryOnline
 
 			void DisconnectHandover()
 			{
+				{
+					std::lock_guard lk(m_mtx);
+					m_lastMeasuredPeerRttMs = 0.0f;
+					m_autoDelayAppliedForMatch = false;
+				}
 				m_configured.store(false, std::memory_order_release);
 				m_savedFrame0 = false;
 				m_adapter.Shutdown();
@@ -1116,6 +1154,20 @@ namespace ForGloryOnline
 			bool ResetForNextMatch(uint32_t nextMatchIndex, uint64_t nextMatchSeed, bool isSaltyRunback)
 			{
 				m_savedFrame0 = false;
+				{
+					std::lock_guard lk(m_mtx);
+					const float liveRtt = SampleLivePeerRttMsLocked();
+					if (liveRtt > 0.0f && std::isfinite(liveRtt))
+						m_lastMeasuredPeerRttMs = liveRtt;
+					if (!m_userDelayOverridden)
+					{
+						m_cfg.localDelay = ComputeEffectiveLocalDelay(
+							m_delayPolicy.mode, m_delayPolicy.profile, m_delayPolicy.fixedFrames,
+							m_lastMeasuredPeerRttMs, m_lastMmDefaultDelay);
+					}
+					(void)m_adapter.UpdateLocalDelayBeforeStart(m_cfg.localDelay);
+					m_autoDelayAppliedForMatch = (m_lastMeasuredPeerRttMs > 0.0f);
+				}
 				return m_adapter.ResetForNextMatchPreserveTransport(nextMatchIndex, nextMatchSeed, isSaltyRunback);
 			}
 
@@ -1156,13 +1208,11 @@ namespace ForGloryOnline
 
 			float PeerRttMs() const noexcept
 			{
-				const auto st = m_adapter.SessionStats();
-				for (int i = 0; i < wiiunet::kMaxPlayers; ++i)
-				{
-					if (i != m_cfg.localSlot && st.peers[i].connected)
-						return st.peers[i].rtt_ms;
-				}
-				return 0.0f;
+				std::lock_guard lk(m_mtx);
+				const float live = SampleLivePeerRttMsLocked();
+				if (live > 0.0f)
+					return live;
+				return m_adapter.IsConnected() ? m_lastMeasuredPeerRttMs : 0.0f;
 			}
 
 			uint32_t RecentRollbackDepth() const noexcept
@@ -1180,8 +1230,20 @@ namespace ForGloryOnline
 			bool IsGCMode() const override { return m_cfg.gcMode; }
 			uint8_t GcSlotMask() const override { return m_gcSlotMask; }
 			uint32_t GcLocalPort() const override { return m_gcLocalPort; }
-			int InputDelay() const override { return m_cfg.localDelay; }
-			void SetInputDelay(int delay) override { m_cfg.localDelay = std::clamp(delay, 0, 9); }
+			int InputDelay() const override
+			{
+				std::lock_guard lk(m_mtx);
+				return m_cfg.localDelay;
+			}
+			void SetInputDelay(int delay) override
+			{
+				std::lock_guard lk(m_mtx);
+				const int clamped = std::clamp(delay, kMinInputDelayFrames, kMaxInputDelayFrames);
+				m_userDelayOverridden = true;
+				m_userOverrideDelayFrames = clamped;
+				m_cfg.localDelay = clamped;
+				(void)m_adapter.UpdateLocalDelayBeforeStart(clamped);
+			}
 			int32_t CurrentFrame() const override { return m_adapter.CurrentFrame(); }
 			int32_t ConfirmedFrame() const override { return m_adapter.ConfirmedFrame(); }
 			uint64_t SessionRtc() const override { return 1767225600ULL; }
@@ -1220,8 +1282,30 @@ namespace ForGloryOnline
 
 			void PollNetwork() override
 			{
-				if (m_adapter.IsConnected())
-					m_adapter.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+				if (!m_adapter.IsConnected())
+					return;
+				m_adapter.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+				std::lock_guard lk(m_mtx);
+				const float liveRtt = SampleLivePeerRttMsLocked();
+				if (liveRtt > 0.0f && std::isfinite(liveRtt))
+				{
+					m_lastMeasuredPeerRttMs = liveRtt;
+					if (!m_autoDelayAppliedForMatch && !m_userDelayOverridden &&
+					    m_delayPolicy.mode == DelayMode::Auto && !Rollback::IsSessionRunning())
+					{
+						const int nextDelay = ComputeEffectiveLocalDelay(
+							DelayMode::Auto, m_delayPolicy.profile, m_delayPolicy.fixedFrames,
+							liveRtt, m_lastMmDefaultDelay);
+						m_autoDelayAppliedForMatch = true;
+						if (nextDelay != m_cfg.localDelay && m_adapter.UpdateLocalDelayBeforeStart(nextDelay))
+						{
+							m_cfg.localDelay = nextDelay;
+							cemuLog_log(LogType::Force,
+								"[ForGlory:Net] Auto input delay updated from pre-match peer RTT {:.1f}ms ({}) -> {}f",
+								liveRtt, AutoDelayProfileName(m_delayPolicy.profile), nextDelay);
+						}
+					}
+				}
 			}
 
 			bool StepSession(
@@ -1336,9 +1420,32 @@ namespace ForGloryOnline
 			void Shutdown() override { DisconnectHandover(); }
 
 		private:
+			float SampleLivePeerRttMsLocked() const noexcept
+			{
+				if (!m_adapter.IsConnected())
+					return 0.0f;
+				const auto st = m_adapter.SessionStats();
+				float worstRtt = 0.0f;
+				for (int i = 0; i < wiiunet::kMaxPlayers; ++i)
+				{
+					if (i != m_cfg.localSlot && st.peers[i].connected &&
+					    st.peers[i].rtt_ms > 0.0f && std::isfinite(st.peers[i].rtt_ms))
+					{
+						worstRtt = std::max(worstRtt, st.peers[i].rtt_ms);
+					}
+				}
+				return worstRtt;
+			}
+
 			mutable std::mutex m_mtx;
 			std::atomic<bool> m_configured{ false };
 			Rollback::WiiuNetConfig m_cfg{};
+			DelayPolicyConfig m_delayPolicy{};
+			int m_lastMmDefaultDelay = 1;
+			float m_lastMeasuredPeerRttMs = 0.0f;
+			bool m_autoDelayAppliedForMatch = false;
+			bool m_userDelayOverridden = false;
+			int m_userOverrideDelayFrames = 2;
 			Rollback::WiiuNetAdapter m_adapter;
 			std::vector<Rollback::WiiuNetAdvanceOp> m_scratchOps;
 			uint8_t m_activeSlotMask = 0x03u;
@@ -1362,11 +1469,9 @@ namespace ForGloryOnline
 			std::atomic<bool> bootToOnlineWantWifiView{ false };
 			std::atomic<bool> onlineIntentActive{ false };
 			std::atomic<bool> inRoomCssMode{ false };
-			std::atomic<bool> pendingMenuBtnExitToCss{ false };
 			std::atomic<bool> pendingMenuViewExit{ false };
 			std::atomic<bool> pendingMenuSeqToCss{ false };
-			std::atomic<bool> pendingIpcAutoEnterCss{ false };
-			std::atomic<uint32_t> ipcAutoEnterDelayFrames{ 0u };
+			MenuCssTransitionGuard transitionGuard;
 			std::atomic<bool> returnToWifiOnNextMenuOpen{ false };
 			std::atomic<bool> pendingBaseCapture{ false };
 			std::atomic<bool> cssLayoutBuilt{ false };
@@ -1388,7 +1493,6 @@ namespace ForGloryOnline
 			std::atomic<uint32_t> activeCssThis{ 0u };
 			std::atomic<uint32_t> seqSceneThis{ 0u };
 			std::atomic<uint32_t> sceneMgrThis{ 0u };
-			std::atomic<uint32_t> activeMenuViewId{ 0xFFFFFFFFu };
 			bool hasSceneReqSetName = false;
 			bool hasPopScene = false;
 			bool hasStateMachineRequestState = false;
@@ -1408,11 +1512,9 @@ namespace ForGloryOnline
 				bootToOnlineWantWifiView.store(false, std::memory_order_release);
 				onlineIntentActive.store(false, std::memory_order_release);
 				inRoomCssMode.store(false, std::memory_order_release);
-				pendingMenuBtnExitToCss.store(false, std::memory_order_release);
 				pendingMenuViewExit.store(false, std::memory_order_release);
 				pendingMenuSeqToCss.store(false, std::memory_order_release);
-				pendingIpcAutoEnterCss.store(false, std::memory_order_release);
-				ipcAutoEnterDelayFrames.store(0u, std::memory_order_release);
+				transitionGuard.Reset();
 				returnToWifiOnNextMenuOpen.store(false, std::memory_order_release);
 				pendingBaseCapture.store(false, std::memory_order_release);
 				cssLayoutBuilt.store(false, std::memory_order_release);
@@ -1434,7 +1536,6 @@ namespace ForGloryOnline
 				activeCssThis.store(0u, std::memory_order_release);
 				seqSceneThis.store(0u, std::memory_order_release);
 				sceneMgrThis.store(0u, std::memory_order_release);
-				activeMenuViewId.store(0xFFFFFFFFu, std::memory_order_release);
 				hasSceneReqSetName = false;
 				hasPopScene = false;
 				hasStateMachineRequestState = false;
@@ -1615,10 +1716,12 @@ namespace ForGloryOnline
 				    args.gpr_count >= 2u &&
 				    args.gpr[1] == smash4_online::plugins::online_menu_v304::kExitReturnCodeMeleeLocal)
 				{
-					WriteGuestBE32(smash4_online::guest_layout::kAddrAppState + smash4_online::guest_layout::kAppGlobalModeIdOff, 0x01u);
-					m_glue.onlineIntentActive.store(true, std::memory_order_release);
-					m_glue.pendingMenuBtnExitToCss.store(true, std::memory_order_release);
-					cemuLog_log(LogType::Force, "[ForGlory] Redirected MenuExit(0x03) -> native Regular Smash CSS handoff (mode=35, GlobalModeId=0x01)");
+					if (m_glue.transitionGuard.TryBeginFromButtonDecide())
+					{
+						WriteGuestBE32(smash4_online::guest_layout::kAddrAppState + smash4_online::guest_layout::kAppGlobalModeIdOff, 0x01u);
+						m_glue.onlineIntentActive.store(true, std::memory_order_release);
+						cemuLog_log(LogType::Force, "[ForGlory] Redirected MenuExit(0x03) -> native Regular Smash CSS handoff (mode=35, GlobalModeId=0x01)");
+					}
 					return out;
 				}
 				auto& poyoCtx = *static_cast<PoyoBridge::GuestHookContext*>(ctx.opaque_engine);
@@ -1853,8 +1956,13 @@ namespace ForGloryOnline
 			uint64_t boot_swap_count() const noexcept override { return Rollback::GetBootSwapCount(); }
 			float peer_rtt_ms() const noexcept override { return m_transport.PeerRttMs(); }
 			uint32_t recent_rollback_depth() const noexcept override { return m_transport.RecentRollbackDepth(); }
-			int effective_input_delay() const noexcept override { return Rollback::GetEffectiveInputDelay(); }
-			void set_user_input_delay(int delay_frames) noexcept override { Rollback::SetUserInputDelay(delay_frames); }
+			int effective_input_delay() const noexcept override { return m_transport.InputDelay(); }
+			void set_user_input_delay(int delay_frames) noexcept override
+			{
+				const int clamped = std::clamp(delay_frames, kMinInputDelayFrames, kMaxInputDelayFrames);
+				m_transport.SetInputDelay(clamped);
+				Rollback::SetUserInputDelay(clamped);
+			}
 
 			bool get_confirmed_buttons(int32_t frame, std::array<uint16_t, 8>& out_buttons) const noexcept override
 			{
@@ -2447,11 +2555,9 @@ namespace ForGloryOnline
 						glue->returnToWifiOnNextMenuOpen.store(true, std::memory_order_release);
 						glue->onlineIntentActive.store(false, std::memory_order_release);
 						glue->inRoomCssMode.store(false, std::memory_order_release);
-						glue->pendingMenuBtnExitToCss.store(false, std::memory_order_release);
 						glue->pendingMenuViewExit.store(false, std::memory_order_release);
 						glue->pendingMenuSeqToCss.store(false, std::memory_order_release);
-						glue->pendingIpcAutoEnterCss.store(false, std::memory_order_release);
-						glue->ipcAutoEnterDelayFrames.store(0u, std::memory_order_release);
+						glue->transitionGuard.OnLeaveCssToMenu();
 						glue->startQueueRequested.store(false, std::memory_order_release);
 						glue->startDirectConnectRequested.store(false, std::memory_order_release);
 						glue->cssLayoutBuilt.store(false, std::memory_order_release);
@@ -2530,6 +2636,9 @@ namespace ForGloryOnline
 					}
 					if (va == smash4_online::v304_hooks::kVaMeleeLocalPushCss)
 					{
+						glue->transitionGuard.OnPushCssSettled();
+						glue->pendingMenuViewExit.store(false, std::memory_order_release);
+						glue->pendingMenuSeqToCss.store(false, std::memory_order_release);
 						const bool isOnline = glue->onlineIntentActive.load(std::memory_order_acquire);
 						if (isOnline && !Rollback::HasBaseSnapshot())
 						{
@@ -2662,10 +2771,15 @@ namespace ForGloryOnline
 
 				// Capture pre-call state for MenuButtonSequenceScene::OnButtonDecide (0x0218AAA0).
 				const bool isMenuOnButtonDecide = (glue != nullptr && va == smash4_online::plugins::online_menu_v304::kVaMenuOnButtonDecide);
+				if (isMenuOnButtonDecide && glue->transitionGuard.IsTransitionInFlight())
+				{
+					// Strict single-shot idempotency: block duplicate OnButtonDecide calls while CSS exit is already in flight.
+					return PoyoBridge::GuestHookAction::Return;
+				}
 				const uint32_t preDecideMenuThis = isMenuOnButtonDecide ? poyoCtx.gpr[3] : 0u;
 				const uint32_t preDecideViewIdx = isMenuOnButtonDecide ? poyoCtx.gpr[4] : 0u;
 				const uint32_t preDecideActionId = isMenuOnButtonDecide ? poyoCtx.gpr[5] : 0u;
-				const bool preDecidePendingExit = isMenuOnButtonDecide ? glue->pendingMenuBtnExitToCss.load(std::memory_order_acquire) : false;
+				const bool preDecideInFlight = isMenuOnButtonDecide ? glue->transitionGuard.IsTransitionInFlight() : false;
 
 				smash4_online::GuestCallContext ctx{};
 				ctx.hooked_pc = entry->va;
@@ -2685,7 +2799,8 @@ namespace ForGloryOnline
 
 				if (isMenuOnButtonDecide && act == smash4_online::HookAction::kReturn)
 				{
-					const bool armedCssExit = !preDecidePendingExit && glue->pendingMenuBtnExitToCss.load(std::memory_order_acquire);
+					const bool nowInFlight = glue->transitionGuard.IsTransitionInFlight();
+					const bool armedCssExit = !preDecideInFlight && nowInFlight;
 					if (armedCssExit)
 					{
 						const auto plan = smash4_online::resolve_online_menu_button_decide(preDecideViewIdx, preDecideActionId);
@@ -2713,7 +2828,7 @@ namespace ForGloryOnline
 							"[ForGlory] OnButtonDecide(view={}, action={}) -> entering Online CSS (mode={}, inRoom={})",
 							preDecideViewIdx, preDecideActionId, smash4_online::queue_mode_name(plan.queue_mode), isRoom ? 1 : 0);
 					}
-					else if (glue->hasMenuChangeView && preDecideMenuThis >= 0x10000000u)
+					else if (!nowInFlight && glue->hasMenuChangeView && preDecideMenuThis >= 0x10000000u)
 					{
 						// Belt-and-suspenders anti-softlock: if OnlineMenuPlugin blocked a tile after setActive(0),
 						// reopen the same menu view cleanly behind the native PopupManager notice.
@@ -3520,6 +3635,26 @@ namespace ForGloryOnline
 					}
 				}
 
+				{
+					const char* delayModeEnv = LookupEnv4Glory("DELAY_MODE");
+					const char* autoProfileEnv = LookupEnv4Glory("AUTO_DELAY_PROFILE");
+					if (!autoProfileEnv || !autoProfileEnv[0])
+						autoProfileEnv = LookupEnv4Glory("DELAY_PROFILE");
+					const char* fgDelayEnv = LookupEnv4Glory("INPUT_DELAY");
+					const char* cemuDelayEnv = std::getenv("CEMU_NET_DELAY");
+					const DelayPolicyConfig delayPol = ResolveDelayPolicy(
+						delayModeEnv ? std::string_view(delayModeEnv) : std::string_view{},
+						autoProfileEnv ? std::string_view(autoProfileEnv) : std::string_view{},
+						fgDelayEnv ? std::string_view(fgDelayEnv) : std::string_view{},
+						cemuDelayEnv ? std::string_view(cemuDelayEnv) : std::string_view{},
+						LaunchSettings::GetInputDelay());
+					m_transport.ConfigureDelayPolicy(delayPol);
+					cemuLog_log(LogType::Force,
+						"[ForGlory] Input delay policy configured (mode={}, profile={}, fixed={}f, initial={}f)",
+						DelayModeName(delayPol.mode), AutoDelayProfileName(delayPol.profile),
+						delayPol.fixedFrames, m_transport.InputDelay());
+				}
+
 				(void)m_mmSock.ConfigureEndpoint(m_mmHost, m_mmPort);
 				(void)m_mmSock.EnsureOpen();
 				ApplyMatchmakingClientConfig();
@@ -3650,15 +3785,13 @@ namespace ForGloryOnline
 				return false;
 			}
 
-			void DisarmOnlineForLocalMenu() noexcept
+			void DisarmOnlineForLocalMenu(uint32_t viewId) noexcept
 			{
 				m_glue.onlineIntentActive.store(false, std::memory_order_release);
 				m_glue.inRoomCssMode.store(false, std::memory_order_release);
-				m_glue.pendingMenuBtnExitToCss.store(false, std::memory_order_release);
 				m_glue.pendingMenuViewExit.store(false, std::memory_order_release);
 				m_glue.pendingMenuSeqToCss.store(false, std::memory_order_release);
-				m_glue.pendingIpcAutoEnterCss.store(false, std::memory_order_release);
-				m_glue.ipcAutoEnterDelayFrames.store(0u, std::memory_order_release);
+				m_glue.transitionGuard.OnMenuOpenView(viewId);
 				m_glue.returnToWifiOnNextMenuOpen.store(false, std::memory_order_release);
 				m_glue.startQueueRequested.store(false, std::memory_order_release);
 				m_glue.startDirectConnectRequested.store(false, std::memory_order_release);
@@ -3683,7 +3816,9 @@ namespace ForGloryOnline
 				auto* self = static_cast<ForGloryOnlinePluginImpl*>(user);
 				if (!self)
 					return PoyoBridge::GuestHookAction::RunOriginal;
-				if (self->m_glue.bootToOnlineWantWifiView.load(std::memory_order_acquire) && ctx.gpr[4] == 0u)
+				if ((self->m_glue.bootToOnlineWantWifiView.load(std::memory_order_acquire) ||
+				     self->m_glue.transitionGuard.IsPendingIpcAutoEnter()) &&
+				    ctx.gpr[4] == smash4_online::guest_layout::kMenuViewMain)
 				{
 					self->m_glue.bootToOnlineWantWifiView.store(false, std::memory_order_release);
 					ctx.gpr[4] = smash4_online::guest_layout::kMenuViewWifiTop; // MenuViewWifiScene
@@ -3700,24 +3835,24 @@ namespace ForGloryOnline
 				}
 
 				const uint32_t viewId = ctx.gpr[4];
-				self->m_glue.activeMenuViewId.store(viewId, std::memory_order_release);
+				self->m_glue.transitionGuard.OnMenuOpenView(viewId);
 				if (viewId == smash4_online::guest_layout::kMenuViewMain)
 				{
-					self->DisarmOnlineForLocalMenu();
+					self->DisarmOnlineForLocalMenu(viewId);
 					self->m_session.on_scene_change("MenuViewMainScene");
 				}
 				else if (viewId == smash4_online::guest_layout::kMenuViewSmash)
 				{
-					self->DisarmOnlineForLocalMenu();
+					self->DisarmOnlineForLocalMenu(viewId);
 					self->m_session.on_scene_change("MenuViewMainScene");
 				}
 				else if (viewId == smash4_online::guest_layout::kMenuViewWifiTop)
 				{
 					self->m_session.on_scene_change("MenuViewWifiScene");
-					if (self->m_glue.pendingIpcAutoEnterCss.exchange(false, std::memory_order_acq_rel))
+					if (self->m_glue.transitionGuard.IsPendingIpcAutoEnter())
 					{
-						self->m_glue.ipcAutoEnterDelayFrames.store(12u, std::memory_order_release);
-						cemuLog_log(LogType::Force, "[ForGlory:IPC] MenuViewWifiScene opened with pending launcher CSS request -> auto-entering CSS in 12 frames");
+						cemuLog_log(LogType::Force,
+							"[ForGlory:IPC] MenuViewWifiScene opened with pending launcher CSS request -> waiting for settled MenuBtnSeqUpdate tick before exit");
 					}
 				}
 				else if (viewId == smash4_online::guest_layout::kMenuViewWifiFriends)
@@ -3736,21 +3871,14 @@ namespace ForGloryOnline
 				auto* self = static_cast<ForGloryOnlinePluginImpl*>(user);
 				if (!self)
 					return PoyoBridge::GuestHookAction::RunOriginal;
-				const uint32_t delay = self->m_glue.ipcAutoEnterDelayFrames.load(std::memory_order_acquire);
-				if (delay > 0u)
+				const uint32_t menuBtnSeq = ctx.gpr[3];
+				uint32_t liveViewId = self->m_glue.transitionGuard.ActiveMenuViewId();
+				if (menuBtnSeq >= 0x10000000u && memory_isAddressRangeAccessible(menuBtnSeq + 0x90u, 4u))
 				{
-					const uint32_t next = delay - 1u;
-					self->m_glue.ipcAutoEnterDelayFrames.store(next, std::memory_order_release);
-					if (next == 0u)
-					{
-						self->m_glue.pendingMenuBtnExitToCss.store(true, std::memory_order_release);
-						self->m_glue.pendingMenuViewExit.store(true, std::memory_order_release);
-						cemuLog_log(LogType::Force, "[ForGlory:IPC] Triggering native MenuButtonSequenceScene exit -> Online CSS");
-					}
+					liveViewId = ReadGuestBE32(menuBtnSeq + 0x90u);
 				}
-				if (self->m_glue.pendingMenuBtnExitToCss.exchange(false, std::memory_order_acq_rel))
+				if (self->m_glue.transitionGuard.OnMenuBtnSeqUpdateTick(liveViewId))
 				{
-					const uint32_t menuBtnSeq = ctx.gpr[3];
 					if (menuBtnSeq >= 0x10000000u && memory_isAddressRangeAccessible(menuBtnSeq + 168u, 4u))
 					{
 						self->m_glue.pendingMenuSeqToCss.store(true, std::memory_order_release);
@@ -3759,7 +3887,11 @@ namespace ForGloryOnline
 						WriteGuestBE16(menuBtnSeq + 160u, 0u);
 						WriteGuestBE16(menuBtnSeq + 162u, 0xFFFFu);
 						WriteGuestBE32(menuBtnSeq + 164u, kVaMenuBtnSeqExitState);
-						cemuLog_log(LogType::Force, "[ForGlory] MenuButtonSequenceScene -> native exit state (0x029AD5C0) -> CSS");
+						cemuLog_log(LogType::Force,
+							"[ForGlory] MenuButtonSequenceScene -> native exit state (0x029AD5C0) -> CSS (view={})",
+							liveViewId);
+						// Return early on the transition frame so MenuBtnSeqUpdate does not re-dispatch OnButtonDecide.
+						return PoyoBridge::GuestHookAction::Return;
 					}
 				}
 				return PoyoBridge::GuestHookAction::RunOriginal;
@@ -3770,14 +3902,15 @@ namespace ForGloryOnline
 				auto* self = static_cast<ForGloryOnlinePluginImpl*>(user);
 				if (!self || !self->m_glue.hasMenuViewSetActive)
 					return PoyoBridge::GuestHookAction::RunOriginal;
-				if (self->m_glue.pendingMenuViewExit.exchange(false, std::memory_order_acq_rel))
+				if (self->m_glue.pendingMenuViewExit.load(std::memory_order_acquire))
 				{
 					const uint32_t viewThis = ctx.gpr[3];
 					if (viewThis >= 0x10000000u && memory_isAddressRangeAccessible(viewThis + 0x228u, 4u))
 					{
 						const uint32_t ctrl = ReadGuestBE32(viewThis + 0x228u);
 						if (ctrl >= 0x10000000u && memory_isAddressRangeAccessible(ctrl + 0x20u, 4u) &&
-						    ReadGuestBE32(ctrl + 0x20u) <= 3u)
+						    ReadGuestBE32(ctrl + 0x20u) <= 3u &&
+						    self->m_glue.pendingMenuViewExit.exchange(false, std::memory_order_acq_rel))
 						{
 							const uint32_t savedR3 = ctx.gpr[3];
 							const uint32_t savedR4 = ctx.gpr[4];
@@ -3987,6 +4120,11 @@ namespace ForGloryOnline
 				const int pid = ::getpid();
 #endif
 				root["pid"] = picojson::value(static_cast<double>(pid));
+				{
+					picojson::object delayObj;
+					delayObj["current"] = picojson::value(static_cast<double>(m_transport.InputDelay()));
+					root["inputDelay"] = picojson::value(delayObj);
+				}
 				if (!reqId.empty())
 				{
 					picojson::object lr;
@@ -4119,26 +4257,27 @@ namespace ForGloryOnline
 
 				const std::string kind = ToLowerAscii(getStr("kind"));
 				const std::string action = ToLowerAscii(getStr("action"));
-				std::string code = getStr("code");
+				const std::string code = getStr("code");
 				const std::string connectCode = getStr("connectCode");
-				if (code.empty())
-					code = connectCode;
 				const std::string queueName = getStr("queue");
-				const bool paired = getBool("paired", false);
+				const bool pairedFlag = getBool("paired", false);
 				const uint8_t maxPlayers = std::clamp<uint8_t>(
 					getU8("maxPlayers", getU8("max_players", 4u)), 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
 				const bool isPrivate = !getBool("public", true) || getBool("private", false);
 				if (auto it = obj.find("relayOnly"); it != obj.end() && it->second.is<bool>())
 					m_relayOnly = it->second.get<bool>();
 
+				const JoinRoomIpcPlan plan = ClassifyJoinRoomIpcPayload(
+					kind, action, code, connectCode, queueName, pairedFlag);
+
 				ApplyMatchmakingClientConfig();
 				(void)m_mmSock.EnsureOpen();
 				std::string err;
 				bool ok = false;
 
-				if (kind == "create" || (kind == "room" && action == "create"))
+				if (plan.dispatch == JoinRoomIpcDispatchKind::CreateRoom)
 				{
-					ok = m_session.matchmaking().create_room(code, maxPlayers, isPrivate, &err);
+					ok = m_session.matchmaking().create_room(plan.code, maxPlayers, isPrivate, &err);
 					if (ok)
 					{
 						m_ipcAutoStartRoomHost = true;
@@ -4146,26 +4285,26 @@ namespace ForGloryOnline
 						m_lastRoomStartTryMs = 0u;
 						PrepareOnlineCssFromIpc(smash4_online::MatchQueueMode::kWithFriends, true, false, {});
 						cemuLog_log(LogType::Force, "[ForGlory:IPC] create_room(id='{}', code='{}', max={}, private={}, mm={}:{})",
-							reqId, code, maxPlayers, isPrivate ? 1 : 0, m_mmHost, m_mmPort);
+							reqId, plan.code, maxPlayers, isPrivate ? 1 : 0, m_mmHost, m_mmPort);
 					}
 				}
-				else if (kind == "join" || (kind == "room" && action != "create") || (kind.empty() && !code.empty()))
+				else if (plan.dispatch == JoinRoomIpcDispatchKind::JoinRoom)
 				{
-					ok = m_session.matchmaking().join_room(code, &err);
+					ok = m_session.matchmaking().join_room(plan.code, &err);
 					if (ok)
 					{
 						m_ipcAutoStartRoomHost = false;
 						PrepareOnlineCssFromIpc(smash4_online::MatchQueueMode::kWithFriends, true, false, {});
 						cemuLog_log(LogType::Force, "[ForGlory:IPC] join_room(id='{}', code='{}', mm={}:{})",
-							reqId, code, m_mmHost, m_mmPort);
+							reqId, plan.code, m_mmHost, m_mmPort);
 					}
 				}
-				else if (kind == "direct")
+				else if (plan.dispatch == JoinRoomIpcDispatchKind::Direct)
 				{
-					const std::string normCode = smash4_online::persistence::normalize_connect_code(code);
+					const std::string normCode = smash4_online::persistence::normalize_connect_code(plan.code);
 					if (!normCode.empty())
 						RecordDirectCodeUsed(normCode);
-					const bool connectImmediately = paired || action == "create" || action == "join";
+					const bool connectImmediately = plan.paired || action == "create" || action == "join";
 					if (connectImmediately)
 					{
 						if (action == "create")
@@ -4205,11 +4344,11 @@ namespace ForGloryOnline
 							reqId, action, normCode, connectImmediately ? 1 : 0, m_mmHost, m_mmPort);
 					}
 				}
-				else if (kind == "queue")
+				else if (plan.dispatch == JoinRoomIpcDispatchKind::Queue)
 				{
 					smash4_online::MatchQueueMode mode = smash4_online::MatchQueueMode::kForGlory1v1;
 					uint8_t defMax = 2u;
-					if (ParseQueueModeFromName(queueName, mode, defMax))
+					if (ParseQueueModeFromName(plan.queueToken, mode, defMax))
 					{
 						std::string gateNotice;
 						const auto pol = m_session.active_wave1_queue_gate_policy();
@@ -4218,11 +4357,11 @@ namespace ForGloryOnline
 							err = gateNotice;
 							(void)m_session.popup().queue_notice(gateNotice, smash4_online::plugins::PopupPurpose::kOnlineMenuNotice);
 							RecordLastIpcAck(reqId, "refused", gateNotice);
-							cemuLog_log(LogType::Force, "[ForGlory:IPC] Refused queue '{}' by Wave1 policy: {}", queueName, gateNotice);
+							cemuLog_log(LogType::Force, "[ForGlory:IPC] Refused queue '{}' by Wave1 policy: {}", plan.queueToken, gateNotice);
 							return;
 						}
 						const uint8_t effMax = (obj.count("maxPlayers") || obj.count("max_players")) ? maxPlayers : defMax;
-						if (paired)
+						if (plan.paired)
 						{
 							ok = m_session.matchmaking().join_queue(mode, effMax, &err);
 							if (ok)
@@ -4238,9 +4377,9 @@ namespace ForGloryOnline
 						if (ok)
 						{
 							m_ipcAutoStartRoomHost = false;
-							PrepareOnlineCssFromIpc(mode, false, paired, {});
+							PrepareOnlineCssFromIpc(mode, false, plan.paired, {});
 							cemuLog_log(LogType::Force, "[ForGlory:IPC] queue(id='{}', mode={}, paired={}, max={}, mm={}:{}) -> entering 1v1 Online CSS",
-								reqId, smash4_online::queue_mode_name(mode), paired ? 1 : 0, effMax, m_mmHost, m_mmPort);
+								reqId, smash4_online::queue_mode_name(mode), plan.paired ? 1 : 0, effMax, m_mmHost, m_mmPort);
 						}
 					}
 					else
@@ -4250,7 +4389,7 @@ namespace ForGloryOnline
 				}
 				else
 				{
-					err = "unsupported join-room kind";
+					err = (kind == "queue") ? "unknown queue mode" : "unsupported join-room kind";
 				}
 
 				if (ok)
@@ -4267,21 +4406,24 @@ namespace ForGloryOnline
 
 			void RequestEnterCssFromMenuIfNeeded() noexcept
 			{
-				if (m_glue.seqSceneThis.load(std::memory_order_acquire) >= 0x10000000u)
-					return;
-				const uint32_t curView = m_glue.activeMenuViewId.load(std::memory_order_acquire);
-				if (curView == 0xFFFFFFFFu)
+				const bool alreadyInCss = (m_glue.seqSceneThis.load(std::memory_order_acquire) >= 0x10000000u);
+				const auto res = m_glue.transitionGuard.RequestEnterCssFromIpc(alreadyInCss);
+				switch (res)
 				{
-					// Cold boot (still in BootSequenceScene/TitleSequenceScene before MenuButtonSequenceScene opened):
-					// arm Boot-to-Online AND retain pendingIpcAutoEnterCss until MenuViewWifiScene opens!
+				case MenuCssTransitionGuard::IpcEnterResult::DeferredColdBoot:
 					m_glue.bootToOnlinePending.store(true, std::memory_order_release);
-					m_glue.pendingIpcAutoEnterCss.store(true, std::memory_order_release);
-					cemuLog_log(LogType::Force, "[ForGlory:IPC] Cold boot detected -> armed Boot-to-Online + auto-enter CSS on MenuViewWifiScene");
-				}
-				else
-				{
-					m_glue.pendingMenuBtnExitToCss.store(true, std::memory_order_release);
-					m_glue.pendingMenuViewExit.store(true, std::memory_order_release);
+					cemuLog_log(LogType::Force, "[ForGlory:IPC] Cold boot detected -> armed Boot-to-Online + deferred CSS entry until MenuViewWifiScene settles");
+					break;
+				case MenuCssTransitionGuard::IpcEnterResult::DeferredUntilViewSettled:
+					cemuLog_log(LogType::Force, "[ForGlory:IPC] Menu view still settling -> deferred CSS entry until MenuBtnSeqUpdate settles");
+					break;
+				case MenuCssTransitionGuard::IpcEnterResult::ArmedImmediateExit:
+					cemuLog_log(LogType::Force, "[ForGlory:IPC] Menu settled -> armed single-shot MenuButtonSequenceScene exit to Online CSS");
+					break;
+				case MenuCssTransitionGuard::IpcEnterResult::AlreadyInCss:
+				case MenuCssTransitionGuard::IpcEnterResult::AlreadyInFlight:
+				default:
+					break;
 				}
 			}
 

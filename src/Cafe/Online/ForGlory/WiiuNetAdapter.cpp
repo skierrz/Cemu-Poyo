@@ -868,6 +868,7 @@ namespace Rollback
 		m_handshake.has_session_seed = true;
 
 		wiiunet::SessionConfig scfg = m_session.config();
+		scfg.local_delay = std::clamp(m_cfg.localDelay, 0, wiiunet::kMaxLocalDelay);
 		m_session.reset(scfg);
 		for (int s = 0; s < m_cfg.numPlayers && s < wiiunet::kMaxPlayers; ++s)
 		{
@@ -892,6 +893,27 @@ namespace Rollback
 		m_stopRequested.store(false, std::memory_order_release);
 		m_disconnected.store(false, std::memory_order_release);
 		m_connected.store(true, std::memory_order_release);
+		return true;
+	}
+
+	bool WiiuNetAdapter::UpdateLocalDelayBeforeStart(int delay) noexcept
+	{
+		const int clamped = std::clamp(delay, 0, wiiunet::kMaxLocalDelay);
+		m_cfg.localDelay = clamped;
+		if (!m_connected.load(std::memory_order_acquire))
+			return true;
+		if (m_framesSimulated > 0u || m_session.all_remote_peers_confirmed_frame(0))
+			return false;
+		wiiunet::SessionConfig scfg = m_session.config();
+		if (scfg.local_delay == clamped)
+			return true;
+		scfg.local_delay = clamped;
+		m_session.reset(scfg);
+		for (int s = 0; s < m_cfg.numPlayers && s < wiiunet::kMaxPlayers; ++s)
+		{
+			if (s != m_cfg.localSlot)
+				m_session.set_peer_capabilities(s, m_handshake.peer_caps[static_cast<size_t>(s)]);
+		}
 		return true;
 	}
 

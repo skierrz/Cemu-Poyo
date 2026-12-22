@@ -4,6 +4,7 @@
 //   2. libs/smash4_online host adapter contract + OnlineSession + Phase 4 replay/spectate + Vanilla GC policy
 //   3. WiiuNetAdapter 8-byte Smash4Pad crossplay wire packing/unpacking & loopback handshake
 
+#include "Cafe/Online/ForGlory/ForGloryOnline.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/Online/OnlinePlugin.h"
 #include "smash4_online/adapters/engine_adapter_contract.h"
@@ -19,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -456,7 +458,217 @@ int main()
 	FG_CHECK((outGc.buttons & GameCube::BTN_L) != 0u);
 	FG_CHECK(outGc.triggerL == 120u);
 
-	std::printf("CemuForGloryPluginTest: ALL PASSED (%u hooks, Gems 1-4, SaveSanitizer, Persistence, Replay, 8B crossplay wire)\n",
+	// 4. Validate join-room.json & legacy room-request.json IPC classifier ("room not found" impossible).
+	{
+		using ForGloryOnline::ClassifyJoinRoomIpcPayload;
+		using ForGloryOnline::JoinRoomIpcDispatchKind;
+
+		// Modern join-room.json queue payloads.
+		{
+			const auto p = ClassifyJoinRoomIpcPayload("queue", "", "", "", "unranked", false);
+			FG_CHECK(p.dispatch == JoinRoomIpcDispatchKind::Queue);
+			FG_CHECK(p.queueToken == "unranked");
+			FG_CHECK(!p.paired);
+		}
+		{
+			const auto p = ClassifyJoinRoomIpcPayload("queue", "", "", "", "twos", false);
+			FG_CHECK(p.dispatch == JoinRoomIpcDispatchKind::Queue);
+			FG_CHECK(p.queueToken == "twos");
+			FG_CHECK(!p.paired);
+		}
+		{
+			const auto p = ClassifyJoinRoomIpcPayload("queue", "", "", "", "ranked", true);
+			FG_CHECK(p.dispatch == JoinRoomIpcDispatchKind::Queue);
+			FG_CHECK(p.queueToken == "ranked");
+			FG_CHECK(p.paired);
+		}
+
+		// Legacy room-request.json payloads (empty kind, code="unranked"/"ranked"/"twos") MUST NEVER route to JoinRoom.
+		{
+			const auto p = ClassifyJoinRoomIpcPayload("", "", "unranked", "", "", false);
+			FG_CHECK(p.dispatch == JoinRoomIpcDispatchKind::Queue);
+			FG_CHECK(p.queueToken == "unranked");
+			FG_CHECK(!p.paired);
+		}
+		{
+			const auto p = ClassifyJoinRoomIpcPayload("", "", "ranked-paired", "", "", false);
+			FG_CHECK(p.dispatch == JoinRoomIpcDispatchKind::Queue);
+			FG_CHECK(p.queueToken == "ranked");
+			FG_CHECK(p.paired);
+		}
+		{
+			const auto p = ClassifyJoinRoomIpcPayload("", "", "twos", "", "", false);
+			FG_CHECK(p.dispatch == JoinRoomIpcDispatchKind::Queue);
+			FG_CHECK(p.queueToken == "twos");
+		}
+		// Even a malformed kind="join" with queue token MUST NOT route to JoinRoom.
+		{
+			const auto p = ClassifyJoinRoomIpcPayload("join", "", "unranked", "", "", false);
+			FG_CHECK(p.dispatch == JoinRoomIpcDispatchKind::Queue);
+			FG_CHECK(p.queueToken == "unranked");
+		}
+		// Legacy create / direct connect code / real room code routing.
+		{
+			const auto p = ClassifyJoinRoomIpcPayload("", "", "create", "", "", false);
+			FG_CHECK(p.dispatch == JoinRoomIpcDispatchKind::CreateRoom);
+		}
+		{
+			const auto p = ClassifyJoinRoomIpcPayload("", "", "SKI#944", "", "", false);
+			FG_CHECK(p.dispatch == JoinRoomIpcDispatchKind::Direct);
+			FG_CHECK(p.code == "SKI#944");
+		}
+		{
+			const auto p = ClassifyJoinRoomIpcPayload("join", "", "ABCD", "", "", false);
+			FG_CHECK(p.dispatch == JoinRoomIpcDispatchKind::JoinRoom);
+			FG_CHECK(p.code == "ABCD");
+		}
+		{
+			const auto p = ClassifyJoinRoomIpcPayload("direct", "", "", "SKI#944", "", false);
+			FG_CHECK(p.dispatch == JoinRoomIpcDispatchKind::Direct);
+			FG_CHECK(p.code == "SKI#944");
+		}
+	}
+
+	// 5. Validate MenuCssTransitionGuard single-shot idempotency & cold-boot settling.
+	{
+		using Guard = ForGloryOnline::MenuCssTransitionGuard;
+		Guard g;
+
+		// 5a. Double-fire OnButtonDecide must only arm once and dispatch 0x029AD5C0 strictly once.
+		g.OnMenuOpenView(4u);
+		FG_CHECK(!g.OnMenuBtnSeqUpdateTick(4u));
+		FG_CHECK(g.TryBeginFromButtonDecide());
+		FG_CHECK(g.IsTransitionInFlight());
+		FG_CHECK(!g.TryBeginFromButtonDecide()); // 2nd call 17ms later blocked!
+		FG_CHECK(g.OnMenuBtnSeqUpdateTick(4u));  // Dispatches native exit state ONCE
+		FG_CHECK(!g.OnMenuBtnSeqUpdateTick(4u)); // Never dispatches twice!
+		FG_CHECK(!g.TryBeginFromButtonDecide()); // Still blocked until PushCSS settles!
+		g.OnPushCssSettled();
+		FG_CHECK(!g.IsTransitionInFlight());
+
+		// 5b. Cold-boot join-room.json must defer until MenuViewWifiScene (viewId=2) settles >= 1 full tick.
+		g.Reset();
+		FG_CHECK(g.RequestEnterCssFromIpc(false) == Guard::IpcEnterResult::DeferredColdBoot);
+		FG_CHECK(g.NeedsBootToOnline());
+		FG_CHECK(!g.IsTransitionInFlight());
+		g.OnMenuOpenView(Guard::kMenuViewWifiTop);
+		FG_CHECK(!g.IsTransitionInFlight());
+		// Duplicate IPC arriving while MenuViewWifiScene is still loading stays deferred.
+		FG_CHECK(g.RequestEnterCssFromIpc(false) == Guard::IpcEnterResult::DeferredUntilViewSettled);
+		// Tick 1 completes a settled update frame without exiting prematurely.
+		FG_CHECK(!g.OnMenuBtnSeqUpdateTick(Guard::kMenuViewWifiTop));
+		FG_CHECK(!g.IsTransitionInFlight());
+		// Tick 2 dispatches native exit state (0x029AD5C0) STRICTLY ONCE.
+		FG_CHECK(g.OnMenuBtnSeqUpdateTick(Guard::kMenuViewWifiTop));
+		FG_CHECK(g.IsTransitionInFlight());
+		// Tick 3 and duplicate IPC/button presses cannot thrash or double-dispatch.
+		FG_CHECK(!g.OnMenuBtnSeqUpdateTick(Guard::kMenuViewWifiTop));
+		FG_CHECK(g.RequestEnterCssFromIpc(false) == Guard::IpcEnterResult::AlreadyInFlight);
+		FG_CHECK(!g.TryBeginFromButtonDecide());
+		// Returning to Main Menu disarms transition guard cleanly.
+		g.OnMenuOpenView(Guard::kMenuViewMain);
+		FG_CHECK(!g.IsTransitionInFlight());
+
+		// 5c. Live IPC on an already-settled menu arms immediate single-shot exit.
+		g.OnMenuOpenView(Guard::kMenuViewWifiTop);
+		FG_CHECK(!g.OnMenuBtnSeqUpdateTick(Guard::kMenuViewWifiTop));
+		FG_CHECK(!g.OnMenuBtnSeqUpdateTick(Guard::kMenuViewWifiTop));
+		FG_CHECK(g.RequestEnterCssFromIpc(false) == Guard::IpcEnterResult::ArmedImmediateExit);
+		FG_CHECK(g.IsTransitionInFlight());
+		FG_CHECK(g.OnMenuBtnSeqUpdateTick(Guard::kMenuViewWifiTop));
+		FG_CHECK(!g.OnMenuBtnSeqUpdateTick(Guard::kMenuViewWifiTop));
+		g.OnLeaveCssToMenu();
+		FG_CHECK(!g.IsTransitionInFlight());
+	}
+
+	// 6. Validate ComputeEffectiveLocalDelay, ResolveDelayPolicy, and WiiuNetAdapter::UpdateLocalDelayBeforeStart.
+	{
+		using ForGloryOnline::AutoDelayProfile;
+		using ForGloryOnline::ComputeEffectiveLocalDelay;
+		using ForGloryOnline::DelayMode;
+		using ForGloryOnline::ResolveDelayPolicy;
+
+		// Fixed mode clamping (0..6), ignoring RTT and mmDefaultDelay.
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Fixed, AutoDelayProfile::Normal, -3, 180.0f, 1) == 0);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Fixed, AutoDelayProfile::Normal, 0, 180.0f, 1) == 0);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Fixed, AutoDelayProfile::Normal, 3, 10.0f, 1) == 3);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Fixed, AutoDelayProfile::Normal, 6, 10.0f, 1) == 6);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Fixed, AutoDelayProfile::Normal, 99, 10.0f, 1) == 6);
+
+		// Auto mode unknown / non-finite RTT falls back cleanly to clamped mmDefaultDelay.
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 4, 0.0f, 1) == 1);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 4, -25.0f, 1) == 1);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 4,
+			std::numeric_limits<float>::quiet_NaN(), 2) == 2);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 4,
+			std::numeric_limits<float>::infinity(), 9) == 6);
+
+		// Aggressive curve: <=65 -> 1f, <=115 -> 2f, <=160 -> 3f, >160 -> 4f.
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 12.0f, 1) == 1);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 65.0f, 1) == 1);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 65.1f, 1) == 2);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 115.0f, 1) == 2);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 115.1f, 1) == 3);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 160.0f, 1) == 3);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 160.1f, 1) == 4);
+
+		// Normal curve: <=50 -> 1f, <=100 -> 2f, <=140 -> 3f, >140 -> 4f.
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 12.0f, 1) == 1);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 50.0f, 1) == 1);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 50.1f, 1) == 2);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 100.0f, 1) == 2);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 100.1f, 1) == 3);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 140.0f, 1) == 3);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 140.1f, 1) == 4);
+
+		// Smooth curve: <=35 -> 1f, <=75 -> 2f, <=115 -> 3f, <=155 -> 4f, >155 -> 5f.
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 12.0f, 1) == 1);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 35.0f, 1) == 1);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 35.1f, 1) == 2);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 75.0f, 1) == 2);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 75.1f, 1) == 3);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 115.0f, 1) == 3);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 115.1f, 1) == 4);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 155.0f, 1) == 4);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 155.1f, 1) == 5);
+
+		// Env / CLI delay policy resolution precedence.
+		{
+			const auto p = ResolveDelayPolicy("", "", "", "", std::nullopt);
+			FG_CHECK(p.mode == DelayMode::Auto);
+			FG_CHECK(p.profile == AutoDelayProfile::Normal);
+		}
+		{
+			const auto p = ResolveDelayPolicy("auto", "smooth", "4", "", 5);
+			FG_CHECK(p.mode == DelayMode::Auto);
+			FG_CHECK(p.profile == AutoDelayProfile::Smooth);
+			FG_CHECK(p.fixedFrames == 4);
+		}
+		{
+			const auto p = ResolveDelayPolicy("fixed", "normal", "0", "", std::nullopt);
+			FG_CHECK(p.mode == DelayMode::Fixed);
+			FG_CHECK(p.fixedFrames == 0);
+		}
+		{
+			const auto p = ResolveDelayPolicy("", "", "", "", 3);
+			FG_CHECK(p.mode == DelayMode::Fixed);
+			FG_CHECK(p.fixedFrames == 3);
+		}
+		{
+			const auto p = ResolveDelayPolicy("", "", "", "5", std::nullopt);
+			FG_CHECK(p.mode == DelayMode::Fixed);
+			FG_CHECK(p.fixedFrames == 5);
+		}
+
+		// WiiuNetAdapter pre-start local delay update.
+		Rollback::WiiuNetAdapter delayAdapter;
+		FG_CHECK(delayAdapter.UpdateLocalDelayBeforeStart(4));
+		FG_CHECK(delayAdapter.Config().localDelay == 4);
+		FG_CHECK(delayAdapter.UpdateLocalDelayBeforeStart(0));
+		FG_CHECK(delayAdapter.Config().localDelay == 0);
+	}
+
+	std::printf("CemuForGloryPluginTest: ALL PASSED (%u hooks, Gems 1-4, SaveSanitizer, Persistence, Replay, 8B crossplay wire, IPC, MenuGuard, Auto/Fixed Delay)\n",
 		hooksInstalled);
 	return 0;
 }
