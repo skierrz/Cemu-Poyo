@@ -601,9 +601,9 @@ namespace Smash4Online::Detail
 				}
 				g_state.store(State::ReturningToCss, std::memory_order_release);
 				cemuLog_log(LogType::Force, "[Smash4Online] Stage strike peer timeout (!myTurn, 0s + 3s grace) -> returning to CSS");
-				if (g_hasPopScene && seqThis >= 0x10000000u && memory_isAddressRangeAccessible(seqThis + 0x10u, 4u))
+				if (g_hasPopScene && seqThis >= 0x10000000u && memory_isAddressRangeAccessible(seqThis, 4u))
 				{
-					const uint32_t seqMgr = ReadBE32(seqThis + 0x10u);
+					const uint32_t seqMgr = ReadBE32(seqThis);
 					if (seqMgr >= 0x10000000u)
 					{
 						const uint32_t sr3 = ctx.gpr[3], sr4 = ctx.gpr[4];

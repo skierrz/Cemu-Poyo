@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 
 namespace ForGloryOnline::CoreBackend
@@ -220,8 +221,51 @@ namespace ForGloryOnline::CoreBackend
 		{
 			for (auto& e : m_pendingChecksums)
 				e = PendingCrossplayChecksum{};
+			for (auto& e : m_submittedDigests)
+				e = PendingCrossplayChecksum{};
+			m_desyncLogged.store(false, std::memory_order_release);
 			m_lastSubmittedChecksumFrame = -1;
 			m_burstEndFrame = -1;
+		}
+
+		void WiiuNetCoreTransport::MaybeLogDesync() const noexcept
+		{
+			const auto& di = m_adapter.Desync();
+			if (!di.detected)
+				return;
+			if (m_desyncLogged.exchange(true, std::memory_order_acq_rel))
+				return;
+			char buf[512]{};
+			const auto& rec = m_submittedDigests[static_cast<size_t>(di.frame) & 255u];
+			if (rec.hasDigest && rec.frame == di.frame)
+			{
+				const auto& d = rec.digest;
+				std::snprintf(
+					buf, sizeof(buf),
+					"[WiiuNet] DESYNC DETECTED frame=%d peer=%d localHash=0x%016llx remoteHash=0x%016llx "
+					"localCrc=0x%08x remoteCrc=0x%08x rng=0x%08x glob=0x%08x slots=%u mask=0x%02x "
+					"f0=0x%08x f1=0x%08x f2=0x%08x f3=0x%08x",
+					di.frame, di.peer_slot,
+					static_cast<unsigned long long>(di.local_hash),
+					static_cast<unsigned long long>(di.remote_hash),
+					di.local_gameplay_crc, di.remote_gameplay_crc,
+					d.rng_crc, d.global_crc,
+					static_cast<unsigned>(d.slot_count),
+					static_cast<unsigned>(d.active_fighter_mask),
+					d.fighters_crc[0], d.fighters_crc[1], d.fighters_crc[2], d.fighters_crc[3]);
+			}
+			else
+			{
+				std::snprintf(
+					buf, sizeof(buf),
+					"[WiiuNet] DESYNC DETECTED frame=%d peer=%d localHash=0x%016llx remoteHash=0x%016llx "
+					"localCrc=0x%08x remoteCrc=0x%08x",
+					di.frame, di.peer_slot,
+					static_cast<unsigned long long>(di.local_hash),
+					static_cast<unsigned long long>(di.remote_hash),
+					di.local_gameplay_crc, di.remote_gameplay_crc);
+			}
+			EmitLog(buf);
 		}
 
 		void WiiuNetCoreTransport::InvalidateChecksumsFrom(int32_t fromFrame) noexcept
@@ -253,6 +297,7 @@ namespace ForGloryOnline::CoreBackend
 				auto& slot = m_pendingChecksums[static_cast<size_t>(f) & 255u];
 				if (slot.valid && slot.frame == f)
 				{
+					m_submittedDigests[static_cast<size_t>(f) & 255u] = slot;
 					m_adapter.SubmitFrameChecksum(f, slot.stateHash, slot.gameplayCrc, nowUs);
 					slot.valid = false;
 					m_lastSubmittedChecksumFrame = f;
@@ -386,6 +431,7 @@ namespace ForGloryOnline::CoreBackend
 			if (!m_adapter.IsConnected())
 				return;
 			m_adapter.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+			MaybeLogDesync();
 			std::lock_guard lk(m_mtx);
 			const float liveRtt = SampleLivePeerRttMsLocked();
 			if (liveRtt > 0.0f && std::isfinite(liveRtt))
@@ -467,35 +513,37 @@ namespace ForGloryOnline::CoreBackend
 				m_adapter.SubmitFrameChecksum(frame, ramHash, gameplayCrc, nowUs);
 				return;
 			}
-			// saveFrame = op.frame + 1 (post-op.frame state). Match 4glory-jit live_rollback
-			// by recording post-cf state under confirmed frame key cf = saveFrame - 1 only
-			// after rollback resimulation settles and ConfirmedFrame() advances past cf.
+			// saveFrame = op.frame + 1: record post-cf CrossplayDigestV2 under cf = frame - 1.
 			if (frame <= 0)
 				return;
 			const int32_t cf = frame - 1;
 			uint64_t stateHash = static_cast<uint64_t>(gameplayCrc);
 			uint32_t effectiveCrc = gameplayCrc;
+			wiiunet::smash4::CrossplayDigestV2 xv2{};
+			bool hasXv2 = false;
 			if (const GuestMemReadFn reader = m_guestMemReader.load(std::memory_order_acquire))
 			{
-				const auto xv2 = wiiunet::smash4::compute_crossplay_digest_v2(
-					[reader](uint32_t va, size_t len, uint8_t* dst) noexcept -> bool {
-						return reader(va, len, dst);
-					},
-					0ull);
+				xv2 = wiiunet::smash4::compute_crossplay_digest_v2(
+					[reader](uint32_t va, size_t len, uint8_t* dst) noexcept -> bool { return reader(va, len, dst); }, 0ull);
 				stateHash = xv2.combined_xxh64;
 				effectiveCrc = xv2.gameplay_crc();
+				hasXv2 = true;
 			}
 			auto& slot = m_pendingChecksums[static_cast<size_t>(cf) & 255u];
 			slot.frame = cf;
 			slot.stateHash = stateHash;
 			slot.gameplayCrc = effectiveCrc;
+			slot.digest = xv2;
+			slot.hasDigest = hasXv2;
 			slot.valid = true;
 			if (cf >= m_burstEndFrame)
 				FlushConfirmedChecksums(cf, nowUs);
+			MaybeLogDesync();
 		}
 
 		Rollback::NetHudMetrics WiiuNetCoreTransport::BuildNetHudMetrics() const
 		{
+			MaybeLogDesync();
 			std::lock_guard lk(m_mtx);
 			Rollback::NetHudMetrics m{};
 			const auto st = m_adapter.AdapterStats();

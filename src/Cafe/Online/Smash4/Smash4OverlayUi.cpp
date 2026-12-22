@@ -390,30 +390,31 @@ namespace
 		const float rowH = std::clamp(v.gh * 0.088f, 52.0f, 76.0f);
 		const float rowGap = 10.0f * v.sc;
 		const float footerH = 42.0f * v.sc;
-		const float modalH = hdrH + 3.0f * rowH + 2.0f * rowGap + 16.0f * v.sc + footerH;
+		const float modalH = hdrH + 4.0f * rowH + 3.0f * rowGap + 16.0f * v.sc + footerH;
 
 		float cx0 = 0.0f, cy0 = 0.0f, innerW = 0.0f;
 		RenderModalCardShell(v, v.px(0.50f), v.py(0.50f), modalW, modalH,
 			title, subtitle, 0u, 0u, cx0, cy0, innerW);
 
-		// Keep indices aligned with Smash4Online.h: 0=Direct 1v1, 1=Create Room, 2=Join Room
-		const char* titles[3] = { "Direct 1v1", "Create Room (2-4P)", "Join Room" };
-		const char* descs[3] = {
+		// Keep indices aligned with Smash4Online.h: 0=Direct 1v1, 1=Create Room, 2=Join Room, 3=Direct 2v2
+		const char* titles[4] = { "Direct 1v1", "Create Room (2-4P)", "Join Room", "Direct 2v2" };
+		const char* descs[4] = {
 			"Connect to a friend using their connect code",
 			"Host a 2-4 player rollback room",
 			"Enter a 6-character code to join a friend's room",
+			"Connect with 3 friends for 2v2 teams using a shared code",
 		};
 
 		int hovered = -1;
 		ImGui::SetNextWindowPos(ImVec2(cx0, cy0), ImGuiCond_Always);
-		ImGui::SetNextWindowSize(ImVec2(innerW, 3.0f * rowH + 2.0f * rowGap + 2.0f), ImGuiCond_Always);
+		ImGui::SetNextWindowSize(ImVec2(innerW, 4.0f * rowH + 3.0f * rowGap + 2.0f), ImGuiCond_Always);
 		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
 		constexpr ImGuiWindowFlags flags =
 			ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoDecoration |
 			ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove;
 		if (ImGui::Begin("##Smash4WithFriendsModal", nullptr, flags))
 		{
-			for (int i = 0; i < 3; ++i)
+			for (int i = 0; i < 4; ++i)
 			{
 				ImGui::SetCursorPos(ImVec2(0.0f, static_cast<float>(i) * (rowH + rowGap)));
 				ImGui::PushID(400 + i);
@@ -434,7 +435,7 @@ namespace
 		const float rowDescSz = v.tinySz * 0.94f;
 		const ImU32 frameBlack = IM_COL32(8, 9, 13, 255);
 		const float rowSlashDx = std::round(rowH * 0.36397f); // Exact +20 deg Smash 4 parallel slash
-		for (int i = 0; i < 3; ++i)
+		for (int i = 0; i < 4; ++i)
 		{
 			const bool sel = (s4.withFriendsCursor == i) || (hovered == i);
 			const float y = std::round(cy0 + static_cast<float>(i) * (rowH + rowGap));

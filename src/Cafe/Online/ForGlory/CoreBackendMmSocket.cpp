@@ -51,8 +51,11 @@ namespace ForGloryOnline::CoreBackend
 			std::string k1 = std::string("FORGLORY_") + suffix;
 			if (const char* v = LookupEnvExact(k1.c_str()))
 				return v;
-			std::string k2 = std::string("SM4SHNET_") + suffix;
+			std::string k2 = std::string("FOURGLORY_") + suffix;
 			if (const char* v = LookupEnvExact(k2.c_str()))
+				return v;
+			std::string k3 = std::string("SM4SHNET_") + suffix;
+			if (const char* v = LookupEnvExact(k3.c_str()))
 				return v;
 			return nullptr;
 		}

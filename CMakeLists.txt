@@ -430,6 +430,7 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		wiiunet::smash4_compat
 		brawlonline::picojson
 		ws2_32
+		winhttp
 	)
 	if(MSVC)
 		set_property(TARGET CemuBellaForGloryIntegrationTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

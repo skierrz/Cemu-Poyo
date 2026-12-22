@@ -118,6 +118,7 @@ namespace BrawlOnlineCore
 	AccountInfo GetAccountInfo();
 
 	// Matchmaking controls backed by Online::Matchmaking (create-ticket / get-ticket-resp / NAT punch).
+	void SetDirectSearchOptions(uint8_t maxPlayers, bool teams, uint8_t teamId = 0xFFu);
 	bool StartSearch(SearchMode mode, const std::string& connectCode = {});
 	void CancelSearch();
 	SearchStatus GetSearchStatus();
@@ -241,7 +242,10 @@ namespace BrawlOnlineCore
 		uint8_t launcherJoinSeq = 0;
 		uint8_t launcherCreateSeq = 0;
 		uint8_t launcherDirectSeq = 0;
-		uint8_t launcherDirectQueue = 0; // 1=Unranked, 2=Ranked, 0=Direct invite
+		uint8_t launcherDirectQueue = 0; // 1=Unranked, 2=Ranked, 3=Twos, 0=Direct invite
+		uint8_t launcherDirectMaxPlayers = 2;
+		bool launcherDirectTeams = false;
+		uint8_t launcherDirectTeamId = 0xFF;
 		std::string launcherDirectCode;
 		std::string code;
 		std::string statusText;

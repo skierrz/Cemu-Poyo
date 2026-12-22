@@ -45,6 +45,9 @@ namespace ForGloryOnline::CoreBackend
 
 		BrawlOnlineCore::SearchMode g_searchMode = BrawlOnlineCore::SearchMode::Unranked;
 		std::string g_searchConnectCode;
+		uint8_t g_directMaxPlayers = 2u;
+		bool g_directTeams = false;
+		uint8_t g_directTeamId = 0xFFu;
 		std::string g_lastSearchError;
 		bool g_directAutoCreatePending = false;
 		std::string g_activeDirectCode;
@@ -436,15 +439,15 @@ namespace ForGloryOnline::CoreBackend
 			return g_transport.DrainSetupActions(out);
 		}
 
-		void CoreNetHost::post_json_https_async(smash4_online::HttpPostRequest,
+		void CoreNetHost::post_json_https_async(smash4_online::HttpPostRequest req,
 		                                        std::function<void(smash4_online::HttpPostResponse)> cb)
 		{
-			if (cb)
-			{
-				smash4_online::HttpPostResponse resp{};
-				resp.error = "async https not wired in backend";
-				cb(resp);
-			}
+			std::vector<std::pair<std::string, std::string>> headers;
+			headers.emplace_back("Content-Type", "application/json");
+			headers.emplace_back("Accept", "application/json");
+			if (!req.bearer_token.empty())
+				headers.emplace_back("Authorization", "Bearer " + req.bearer_token);
+			EnqueueHttpRequestAsync("POST", std::move(req.url), std::move(req.json_body), std::move(headers), std::move(cb));
 		}
 
 		// ---- User identity & SM4M pump ----
@@ -1219,6 +1222,9 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_lastSearchError.clear();
 		Detail::g_directAutoCreatePending = false;
 		Detail::g_activeDirectCode.clear();
+		Detail::g_directMaxPlayers = 2u;
+		Detail::g_directTeams = false;
+		Detail::g_directTeamId = 0xFFu;
 		Detail::g_room = BrawlOnlineCore::RoomSnapshot{};
 		Detail::g_room.slots.resize(4u);
 		Detail::g_lastReportedSetGame = 0u;
@@ -1325,6 +1331,7 @@ namespace ForGloryOnline::CoreBackend
 
 	void Shutdown()
 	{
+		Detail::StopHttpWorker();
 		std::lock_guard lk(Detail::g_mtx);
 		Detail::g_mmClient.reset();
 		Detail::g_mmSock.Close();
@@ -1336,6 +1343,9 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_lastReportedSetGame = 0u;
 		Detail::g_directAutoCreatePending = false;
 		Detail::g_activeDirectCode.clear();
+		Detail::g_directMaxPlayers = 2u;
+		Detail::g_directTeams = false;
+		Detail::g_directTeamId = 0xFFu;
 		Detail::g_roomMatchStartRequested = false;
 		Detail::g_ipcAutoStartRoomHost = false;
 		Detail::g_hasStoredAssignment = false;
@@ -1357,6 +1367,15 @@ namespace ForGloryOnline::CoreBackend
 		info.displayName = Detail::g_userIdentity.display_name;
 		info.connectCode = Detail::g_userIdentity.connect_code;
 		return info;
+	}
+
+	void SetDirectSearchOptions(uint8_t maxPlayers, bool teams, uint8_t teamId)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		const bool wantTeams = teams || (maxPlayers >= 4u);
+		Detail::g_directMaxPlayers = wantTeams ? 4u : 2u;
+		Detail::g_directTeams = wantTeams;
+		Detail::g_directTeamId = (teamId <= 1u) ? teamId : smash4_online::kMatchNoTeam;
 	}
 
 	bool StartSearch(BrawlOnlineCore::SearchMode mode, const std::string& connectCode)
@@ -1398,17 +1417,19 @@ namespace ForGloryOnline::CoreBackend
 		{
 			if (Detail::g_searchConnectCode.find('#') != std::string::npos)
 			{
-				// Mutual Slippi/BrawlOnline Direct Connect over SM4M QueueJoin(kDirect):
-				// region carries the target connect code, and player_tag carries our own connect code
-				// when available so standalone mm.exe can verify mutual targeting (A.target == B.own && B.target == A.own).
+				// Route '#' Direct Connect via SM4M QueueJoin(kDirect): 2P mutual or 4P 2v2 teams.
+				const bool isDirect2v2 = Detail::g_directTeams || (Detail::g_directMaxPlayers >= 4u);
+				const uint8_t directMaxP = isDirect2v2 ? 4u : 2u;
 				smash4_online::MatchmakingClientConfig dcfg = Detail::g_mmClient.config();
 				dcfg.region = Detail::g_searchConnectCode;
 				if (!Detail::g_userIdentity.connect_code.empty())
 					dcfg.player_tag = Detail::g_userIdentity.connect_code;
+				dcfg.teams_enabled = isDirect2v2;
+				dcfg.preferred_team_id = isDirect2v2 ? Detail::g_directTeamId : smash4_online::kMatchNoTeam;
 				Detail::g_mmClient.configure(dcfg);
 				Detail::g_directAutoCreatePending = false;
 				Detail::g_activeDirectCode = Detail::g_searchConnectCode;
-				ok = Detail::g_mmClient.join_queue(smash4_online::MatchQueueMode::kDirect, 2u, &err);
+				ok = Detail::g_mmClient.join_queue(smash4_online::MatchQueueMode::kDirect, directMaxP, &err);
 			}
 			else
 			{
@@ -1419,6 +1440,13 @@ namespace ForGloryOnline::CoreBackend
 		}
 		else
 		{
+			const bool isTeamQueue =
+				(qmode == smash4_online::MatchQueueMode::kForGloryTeam ||
+				 qmode == smash4_online::MatchQueueMode::kForFunTeam);
+			smash4_online::MatchmakingClientConfig qcfg = Detail::g_mmClient.config();
+			qcfg.teams_enabled = isTeamQueue;
+			qcfg.preferred_team_id = smash4_online::kMatchNoTeam;
+			Detail::g_mmClient.configure(qcfg);
 			ok = Detail::g_mmClient.join_queue(qmode, maxPlayers, &err);
 		}
 

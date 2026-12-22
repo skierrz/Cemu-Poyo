@@ -2036,6 +2036,13 @@ namespace Smash4Online
 					if (q == 1u) { lmode = BrawlOnlineCore::SearchMode::Unranked; lcode.clear(); }
 					else if (q == 2u) { lmode = BrawlOnlineCore::SearchMode::Ranked; lcode.clear(); }
 					else if (q == 3u) { lmode = BrawlOnlineCore::SearchMode::Twos; lcode.clear(); }
+					if (lmode == BrawlOnlineCore::SearchMode::Direct)
+					{
+						BrawlOnlineCore::SetDirectSearchOptions(
+							room.launcherDirectMaxPlayers,
+							room.launcherDirectTeams,
+							room.launcherDirectTeamId);
+					}
 					if (StartMatchmaking(lmode, lcode))
 					{
 						{

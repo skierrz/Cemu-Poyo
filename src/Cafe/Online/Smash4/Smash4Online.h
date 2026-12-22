@@ -140,7 +140,7 @@ namespace Smash4Online
 	enum class CodePromptKind : uint8_t
 	{
 		None = 0,
-		WithFriendsMenu = 1,   // 3-choice selector: Direct 1v1 / Create Room / Join Room (rooms.md §1 #2)
+		WithFriendsMenu = 1,   // 4-choice selector: Direct 1v1 / Create Room / Join Room / Direct 2v2
 		DirectConnectCode = 2, // Controller-driven keypad for opponent connect code (e.g. ABCD#123)
 		JoinRoomCode = 3,      // Controller-driven keypad for 4-letter room code (BCDFGHJKLMNPQRSTVWXZ)
 		RoomRulesModal = 4,    // Host/guest Room Rules & Set Format modal (6 tabs: RULES/MORE/MATCH/STAGES/ITEMS/LOCAL)
@@ -353,7 +353,7 @@ namespace Smash4Online
 	void FilterGCAdapterPorts(std::array<GameCube::PadStatus, GameCube::kNumPorts>& ports);
 
 	void OpenCodePrompt(CodePromptKind kind);
-	void ChooseWithFriendsOption(int optionIndex); // 0=Direct 1v1, 1=Create Room, 2=Join Room
+	void ChooseWithFriendsOption(int optionIndex); // 0=Direct 1v1, 1=Create Room, 2=Join Room, 3=Direct 2v2
 	void SetKeypadText(const std::string& text);
 	void KeypadAppendChar(char ch);
 	void KeypadBackspace();

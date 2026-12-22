@@ -72,6 +72,7 @@ namespace ForGloryOnline::CoreBackend
 
 	BrawlOnlineCore::AccountInfo GetAccountInfo();
 
+	void SetDirectSearchOptions(uint8_t maxPlayers, bool teams, uint8_t teamId = 0xFFu);
 	bool StartSearch(BrawlOnlineCore::SearchMode mode, const std::string& connectCode = {});
 	void CancelSearch();
 	BrawlOnlineCore::SearchStatus GetSearchStatus();

@@ -721,7 +721,7 @@ if(ENABLE_4GLORY_PLUGIN)
     brawlonline::picojson
   )
   if(WIN32)
-    target_link_libraries(CemuBrawlOnlineCore PRIVATE ws2_32)
+    target_link_libraries(CemuBrawlOnlineCore PRIVATE ws2_32 winhttp)
   endif()
 endif()
 

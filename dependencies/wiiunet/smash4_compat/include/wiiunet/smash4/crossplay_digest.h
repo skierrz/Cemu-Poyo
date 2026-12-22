@@ -16,7 +16,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <string>
 
 namespace wiiunet::smash4 {
 
@@ -30,6 +32,7 @@ inline constexpr uint32_t kGlobalGameStateLen = 0x200u;
 inline constexpr uint32_t kMasterRngAddr = 0x105759C0u;
 inline constexpr uint32_t kMasterRngSize = 0x48u;
 inline constexpr uint32_t kNwSndRngAddr = 0x1046D910u;
+inline constexpr uint32_t kMatchFrameCounterAddr = 0x10470D14u;
 
 inline constexpr uint32_t kMatchResultPortsBase = 0x10475A40u;
 inline constexpr uint32_t kMatchResultPortStride = 0x24CCu;
@@ -213,8 +216,8 @@ inline void hash_gameplay_guest_state_xxh64(Hasher& h, ReadFn&& read_fn, uint64_
 // Portable across Sm4shNet JIT/recomp and Cemu-Poyo with instant subsystem attribution.
 struct CrossplayDigestV2 {
     uint64_t combined_xxh64 = 0u;           // Wire kChecksum::state_hash
-    uint32_t rng_crc = 0u;                  // Master PRNG + nw::snd LCG
-    uint32_t global_crc = 0u;               // GlobalGameState + MatchResult[8] + NoContest + timebase
+    uint32_t rng_crc = 0u;                  // Master PRNG Slot 0 + Slot 2 + metadata
+    uint32_t global_crc = 0u;               // MatchFrameCounter + MatchResult[8] + NoContest
     std::array<uint32_t, 8> fighters_crc{}; // Per-slot fighter module CRCs
     uint8_t active_fighter_mask = 0u;
     uint8_t slot_count = 0u;
@@ -266,22 +269,22 @@ template <typename ReadFn>
 inline CrossplayDigestV2 compute_crossplay_digest_v2(ReadFn&& read_fn, uint64_t timebase) noexcept {
     CrossplayDigestV2 out{};
 
-    // 1. RNG sub-digest: Master PRNG (Slot 0..2 + init/match_cnt; Slot 3 at +0x30..0x3F is personal BGM
-    //    unless sync-music is enabled, so hash Slot 0..2 [+0x00..0x2F] and metadata [+0x40..0x47] + nw::snd).
+    // 1. RNG sub-digest: Gameplay Master PRNG Slot 0 (+0x00..+0x0F), Sub-Mode Slot 2 (+0x20..+0x2F),
+    //    and metadata (+0x40..+0x47: initialized + match_counter).
+    //    Explicitly excludes Slot 1 (+0x10..+0x1F: cosmetic/visual/UI PRNG skipped under --resim-opt 1
+    //    and reseeded from calendar time), Slot 3 (+0x30..+0x3F: personal BGM), and kNwSndRngAddr
+    //    (0x1046D910: nw::snd TaskThread audio LCG suppressed under autoSkipDsp=1 / HLE audio).
     uint32_t rng = 0u;
-    rng = crc_checked_span(rng, 0xA0u, read_fn, kMasterRngAddr, 0x30u);
+    rng = crc_checked_span(rng, 0xA0u, read_fn, kMasterRngAddr, 0x10u);
+    rng = crc_checked_span(rng, 0xA3u, read_fn, kMasterRngAddr + 0x20u, 0x10u);
     rng = crc_checked_span(rng, 0xA1u, read_fn, kMasterRngAddr + 0x40u, 0x08u);
-    rng = crc_checked_span(rng, 0xA2u, read_fn, kNwSndRngAddr, 4u);
     out.rng_crc = rng;
 
-    // 2. Global sub-digest: pointer-free semantic GlobalGameState spans + MatchResult[8] + NoContest.
-    //    Excludes 0x1042B998..0x1042B9DB (boot-relative frame/VSync counters) and 0x1042BA14..0x1042BAAF
-    //    (raw MEM1/MEM2 heap pointers at +0xA8/+0xD8/+0xDC/+0xE4/+0x120 and host wall-clock us at +0x110).
+    // 2. Global sub-digest: deterministic match frame counter (0x10470D14) + MatchResult[8] + NoContest.
+    //    Excludes 0x1042B980..0x1042BB7F (platform/OS/nn::act/VPADControlMotor/render static .data).
     (void)timebase;
     uint32_t glob = 0u;
-    glob = crc_checked_span(glob, 0x01u, read_fn, kGlobalGameStateAddr + 0x00u, 0x18u);
-    glob = crc_checked_span(glob, 0x03u, read_fn, kGlobalGameStateAddr + 0x5Cu, 0x38u);
-    glob = crc_checked_span(glob, 0x04u, read_fn, kGlobalGameStateAddr + 0x130u, 0xD0u);
+    glob = crc_checked_span(glob, 0x05u, read_fn, kMatchFrameCounterAddr, 4u);
     for (uint32_t i = 0u; i < 8u; ++i) {
         const uint32_t port_base = kMatchResultPortsBase + i * kMatchResultPortStride;
         uint8_t st = 0u;
@@ -393,6 +396,30 @@ inline CrossplayDigestV2 compute_crossplay_digest_v2(ReadFn&& read_fn, uint64_t 
     h.update(summary, sizeof(summary));
     out.combined_xxh64 = h.digest();
     return out;
+}
+
+inline const char* format_digest_csv_header() noexcept {
+    return "frame,timebase,combined_xxh64,gameplay_crc,rng_crc,global_crc,slot_count,active_mask,f0,f1,f2,f3,f4,f5,f6,f7\n";
+}
+
+inline std::string format_digest_csv_row(uint64_t frame,
+                                         uint64_t timebase,
+                                         const CrossplayDigestV2& d) {
+    char buf[256]{};
+    std::snprintf(
+        buf, sizeof(buf),
+        "%llu,%llu,0x%016llx,0x%08x,0x%08x,0x%08x,%u,0x%02x,0x%08x,0x%08x,0x%08x,0x%08x,0x%08x,0x%08x,0x%08x,0x%08x\n",
+        static_cast<unsigned long long>(frame),
+        static_cast<unsigned long long>(timebase),
+        static_cast<unsigned long long>(d.combined_xxh64),
+        d.gameplay_crc(),
+        d.rng_crc,
+        d.global_crc,
+        static_cast<unsigned>(d.slot_count),
+        static_cast<unsigned>(d.active_fighter_mask),
+        d.fighters_crc[0], d.fighters_crc[1], d.fighters_crc[2], d.fighters_crc[3],
+        d.fighters_crc[4], d.fighters_crc[5], d.fighters_crc[6], d.fighters_crc[7]);
+    return std::string(buf);
 }
 
 } // namespace wiiunet::smash4

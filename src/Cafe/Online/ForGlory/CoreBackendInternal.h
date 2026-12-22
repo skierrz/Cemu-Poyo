@@ -29,6 +29,7 @@ namespace fs = std::filesystem;
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -181,6 +182,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 			int32_t frame = -1;
 			uint64_t stateHash = 0u;
 			uint32_t gameplayCrc = 0u;
+			wiiunet::smash4::CrossplayDigestV2 digest{};
+			bool hasDigest = false;
 			bool valid = false;
 		};
 
@@ -190,6 +193,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 		void ResetChecksumRing() noexcept;
 		void InvalidateChecksumsFrom(int32_t fromFrame) noexcept;
 		void FlushConfirmedChecksums(int32_t maxSafeFrame, uint64_t nowUs) noexcept;
+		void MaybeLogDesync() const noexcept;
 
 		mutable std::mutex m_mtx;
 		std::atomic<bool> m_configured{ false };
@@ -211,6 +215,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 		wiiunet::AppBlob m_pendingLocalAppBlob{};
 		std::atomic<GuestMemReadFn> m_guestMemReader{ nullptr };
 		std::array<PendingCrossplayChecksum, 256> m_pendingChecksums{};
+		std::array<PendingCrossplayChecksum, 256> m_submittedDigests{};
+		mutable std::atomic<bool> m_desyncLogged{ false };
 		int32_t m_lastSubmittedChecksumFrame = -1;
 		int32_t m_burstEndFrame = -1;
 		uint32_t m_scratchChecksum = 0u;
@@ -276,6 +282,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 		std::array<std::vector<uint8_t>, 2> wonStages{};
 		std::vector<BrawlOnlineCore::StageSetupAction> actions;
 		uint16_t decidedStage = 0xFFFFu;
+		std::chrono::steady_clock::time_point stepStartSteady{};
+		uint8_t stepTimeoutSeconds = 25u;
 	};
 
 	// ---- Shared global state (defined in CoreBackendMatchmaking.cpp / MmSocket / Transport / Features) ----
@@ -314,6 +322,9 @@ namespace ForGloryOnline::CoreBackend::Detail
 
 	extern BrawlOnlineCore::SearchMode g_searchMode;
 	extern std::string g_searchConnectCode;
+	extern uint8_t g_directMaxPlayers;
+	extern bool g_directTeams;
+	extern uint8_t g_directTeamId;
 	extern std::string g_lastSearchError;
 	extern bool g_directAutoCreatePending;
 	extern std::string g_activeDirectCode;
@@ -346,6 +357,10 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern std::vector<std::string> g_qcPhrases;
 	extern bool g_rankedSetOver;
 	extern std::string g_rankedEndNotice;
+	extern std::string g_rankedMatchId;
+	extern int g_rankedLocalSlot;
+	extern bool g_rankedEnteredStageSelect;
+	extern BrawlOnlineCore::RankedRankInfo g_rankedRankInfo;
 
 	extern smash4_online::ReplayRecorder g_replayRecorder;
 	extern bool g_replayRecording;
@@ -373,4 +388,10 @@ namespace ForGloryOnline::CoreBackend::Detail
 	BrawlOnlineCore::StageSetupView BuildStageViewLocked();
 	void StageSetupOnGameResultLocked(uint8_t winnerPort, uint16_t stageId);
 	void ResetFeatureStateLocked();
+	void EnqueueHttpRequestAsync(std::string method,
+	                             std::string url,
+	                             std::string bodyJson,
+	                             std::vector<std::pair<std::string, std::string>> headers,
+	                             std::function<void(smash4_online::HttpPostResponse)> cb);
+	void StopHttpWorker() noexcept;
 } // namespace ForGloryOnline::CoreBackend::Detail

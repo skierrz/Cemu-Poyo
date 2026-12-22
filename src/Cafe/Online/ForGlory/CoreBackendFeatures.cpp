@@ -5,13 +5,29 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <fstream>
 #include <iterator>
+#include <sstream>
+#include <thread>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <winhttp.h>
+#endif
 
 namespace ForGloryOnline::CoreBackend
 {
@@ -27,6 +43,373 @@ namespace ForGloryOnline::CoreBackend
 
 		bool g_rankedSetOver = false;
 		std::string g_rankedEndNotice;
+		std::string g_rankedMatchId;
+		int g_rankedLocalSlot = 0;
+		bool g_rankedEnteredStageSelect = false;
+		BrawlOnlineCore::RankedRankInfo g_rankedRankInfo{};
+
+		namespace
+		{
+			struct PendingHttpJob
+			{
+				std::string method;
+				std::string url;
+				std::string bodyJson;
+				std::vector<std::pair<std::string, std::string>> headers;
+				std::function<void(smash4_online::HttpPostResponse)> cb;
+			};
+
+			std::mutex g_httpMtx;
+			std::condition_variable g_httpCv;
+			std::deque<PendingHttpJob> g_httpQueue;
+			bool g_httpStop = false;
+			std::thread g_httpWorker;
+
+			std::string UrlEncodeQuery(std::string_view raw)
+			{
+				static constexpr char kHex[] = "0123456789ABCDEF";
+				std::string out;
+				out.reserve(raw.size() + 16u);
+				for (unsigned char c : raw)
+				{
+					const bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+						(c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
+					if (safe)
+					{
+						out.push_back(static_cast<char>(c));
+					}
+					else
+					{
+						out.push_back('%');
+						out.push_back(kHex[(c >> 4) & 0xFu]);
+						out.push_back(kHex[c & 0xFu]);
+					}
+				}
+				return out;
+			}
+
+			smash4_online::HttpPostResponse ExecuteHttpSync(const PendingHttpJob& job)
+			{
+				smash4_online::HttpPostResponse resp{};
+#if defined(_WIN32)
+				auto utf8ToWide = [](const std::string& s) -> std::wstring {
+					if (s.empty())
+						return {};
+					const int n = ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+					if (n <= 0)
+						return {};
+					std::wstring w(static_cast<size_t>(n), L'\0');
+					::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+					return w;
+				};
+
+				if (!smash4_online::is_allowed_https_endpoint(job.url))
+				{
+					resp.error = "disallowed non-https ranked url";
+					return resp;
+				}
+				const std::wstring wUrl = utf8ToWide(job.url);
+				URL_COMPONENTSW uc{};
+				uc.dwStructSize = sizeof(uc);
+				wchar_t hostBuf[256]{};
+				wchar_t pathBuf[2048]{};
+				wchar_t extraBuf[1024]{};
+				uc.lpszHostName = hostBuf;
+				uc.dwHostNameLength = static_cast<DWORD>(std::size(hostBuf));
+				uc.lpszUrlPath = pathBuf;
+				uc.dwUrlPathLength = static_cast<DWORD>(std::size(pathBuf));
+				uc.lpszExtraInfo = extraBuf;
+				uc.dwExtraInfoLength = static_cast<DWORD>(std::size(extraBuf));
+				if (!::WinHttpCrackUrl(wUrl.c_str(), static_cast<DWORD>(wUrl.size()), 0, &uc) ||
+				    (uc.nScheme != INTERNET_SCHEME_HTTP && uc.nScheme != INTERNET_SCHEME_HTTPS))
+				{
+					resp.error = "invalid ranked http url";
+					return resp;
+				}
+				const std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
+				std::wstring target(uc.lpszUrlPath, uc.dwUrlPathLength);
+				if (target.empty())
+					target = L"/";
+				if (uc.dwExtraInfoLength > 0u)
+					target.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
+
+				HINTERNET hSession = ::WinHttpOpen(L"4Glory/0.2.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+					WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+				if (!hSession)
+				{
+					resp.error = "WinHttpOpen failed";
+					return resp;
+				}
+				HINTERNET hConnect = ::WinHttpConnect(hSession, host.c_str(), uc.nPort, 0);
+				if (!hConnect)
+				{
+					::WinHttpCloseHandle(hSession);
+					resp.error = "WinHttpConnect failed";
+					return resp;
+				}
+				const std::wstring wMethod = utf8ToWide(job.method.empty() ? std::string("POST") : job.method);
+				const DWORD reqFlags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0u;
+				HINTERNET hReq = ::WinHttpOpenRequest(hConnect, wMethod.c_str(), target.c_str(),
+					nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, reqFlags);
+				if (!hReq)
+				{
+					::WinHttpCloseHandle(hConnect);
+					::WinHttpCloseHandle(hSession);
+					resp.error = "WinHttpOpenRequest failed";
+					return resp;
+				}
+				(void)::WinHttpSetTimeouts(hReq, 3000, 3000, 5000, 5000);
+				for (const auto& [k, v] : job.headers)
+				{
+					const std::wstring line = utf8ToWide(k + ": " + v + "\r\n");
+					(void)::WinHttpAddRequestHeaders(hReq, line.c_str(), static_cast<DWORD>(line.size()),
+						WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+				}
+
+				const DWORD bodyLen = static_cast<DWORD>(job.bodyJson.size());
+				LPVOID bodyPtr = bodyLen > 0u
+					? const_cast<char*>(job.bodyJson.data())
+					: WINHTTP_NO_REQUEST_DATA;
+				BOOL ok = ::WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+					bodyPtr, bodyLen, bodyLen, 0);
+				if (ok)
+					ok = ::WinHttpReceiveResponse(hReq, nullptr);
+				if (!ok)
+				{
+					resp.error = "WinHttp request failed (" + std::to_string(::GetLastError()) + ")";
+				}
+				else
+				{
+					DWORD statusCode = 0u;
+					DWORD statusSize = sizeof(statusCode);
+					if (::WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+						WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX))
+					{
+						resp.transport_ok = true;
+						resp.http_status = static_cast<int>(statusCode);
+					}
+					constexpr size_t kMaxRespBytes = 65536u;
+					for (;;)
+					{
+						DWORD avail = 0u;
+						if (!::WinHttpQueryDataAvailable(hReq, &avail) || avail == 0u)
+							break;
+						if (resp.body.size() >= kMaxRespBytes)
+							break;
+						const DWORD toRead = static_cast<DWORD>(
+							std::min<size_t>(avail, kMaxRespBytes - resp.body.size()));
+						const size_t prev = resp.body.size();
+						resp.body.resize(prev + toRead);
+						DWORD got = 0u;
+						if (!::WinHttpReadData(hReq, resp.body.data() + prev, toRead, &got) || got == 0u)
+						{
+							resp.body.resize(prev);
+							break;
+						}
+						resp.body.resize(prev + got);
+					}
+				}
+				::WinHttpCloseHandle(hReq);
+				::WinHttpCloseHandle(hConnect);
+				::WinHttpCloseHandle(hSession);
+#else
+				(void)job;
+				resp.error = "http worker unsupported on this platform";
+#endif
+				return resp;
+			}
+
+			void HttpWorkerLoop()
+			{
+				for (;;)
+				{
+					PendingHttpJob job{};
+					{
+						std::unique_lock lk(g_httpMtx);
+						g_httpCv.wait(lk, [] { return g_httpStop || !g_httpQueue.empty(); });
+						if (g_httpStop && g_httpQueue.empty())
+							return;
+						job = std::move(g_httpQueue.front());
+						g_httpQueue.pop_front();
+					}
+					const auto resp = ExecuteHttpSync(job);
+					if (job.cb)
+						job.cb(resp);
+				}
+			}
+
+			std::string ResolveRankedApiBaseUrlLocked()
+			{
+				std::string url;
+				if (const char* v = LookupEnv4Glory("RANKED_API_URL"); v && v[0])
+					url = TrimAscii(v);
+				else if (const char* v2 = LookupEnv4Glory("ACCOUNTS_URL"); v2 && v2[0])
+					url = TrimAscii(v2);
+				else
+				{
+#if defined(_WIN32)
+					char* raw = nullptr;
+					size_t len = 0u;
+					if (_dupenv_s(&raw, &len, "BRAWLONLINE_ACCOUNTS_URL") == 0 && raw)
+					{
+						url = TrimAscii(raw);
+						std::free(raw);
+					}
+#else
+					if (const char* v3 = std::getenv("BRAWLONLINE_ACCOUNTS_URL"); v3 && v3[0])
+						url = TrimAscii(v3);
+#endif
+				}
+				if (url.empty())
+					url = TrimAscii(g_accountsUrl);
+				if (url.empty())
+					url = kDefaultAccountsUrl;
+				while (!url.empty() && url.back() == '/')
+					url.pop_back();
+				return url;
+			}
+
+			std::vector<std::pair<std::string, std::string>> BuildRankedHeadersLocked(bool isPost)
+			{
+				std::vector<std::pair<std::string, std::string>> hdrs;
+				hdrs.emplace_back("Accept", "application/json");
+				if (isPost)
+					hdrs.emplace_back("Content-Type", "application/json");
+				if (!g_userIdentity.uid_str.empty())
+					hdrs.emplace_back("X-Sm4shNet-Uid", g_userIdentity.uid_str);
+				if (!g_userIdentity.play_key.empty())
+					hdrs.emplace_back("X-Sm4shNet-PlayKey", g_userIdentity.play_key);
+				return hdrs;
+			}
+
+			void ScheduleRankedResultFetch(const std::string& baseUrl,
+			                               const std::string& matchId,
+			                               const std::string& uid,
+			                               const std::string& playKey,
+			                               std::vector<std::pair<std::string, std::string>> headers)
+			{
+				if (baseUrl.empty() || matchId.empty() || uid.empty())
+					return;
+				std::string url = baseUrl + "/v1/ranked/result?matchId=" + UrlEncodeQuery(matchId) +
+					"&uid=" + UrlEncodeQuery(uid);
+				if (!playKey.empty())
+					url += "&playKey=" + UrlEncodeQuery(playKey);
+				EnqueueHttpRequestAsync("GET", std::move(url), {}, std::move(headers),
+					[](smash4_online::HttpPostResponse resp) {
+						if (!resp.transport_ok || resp.http_status < 200 || resp.http_status >= 300 || resp.body.empty())
+							return;
+						picojson::value v;
+						if (!picojson::parse(v, resp.body).empty() || !v.is<picojson::object>())
+							return;
+						const auto& o = v.get<picojson::object>();
+						const auto itSettled = o.find("settled");
+						if (itSettled == o.end() || !itSettled->second.is<bool>() || !itSettled->second.get<bool>())
+							return;
+						float ratingAfter = 0.0f;
+						bool hasRating = false;
+						if (auto it = o.find("ratingAfter"); it != o.end() && it->second.is<double>())
+						{
+							ratingAfter = static_cast<float>(it->second.get<double>());
+							hasRating = true;
+						}
+						float delta = 0.0f;
+						bool hasDelta = false;
+						if (auto it = o.find("delta"); it != o.end() && it->second.is<double>())
+						{
+							delta = static_cast<float>(it->second.get<double>());
+							hasDelta = true;
+						}
+						std::lock_guard lk(g_mtx);
+						if (hasRating)
+						{
+							g_rankedRankInfo.state = 2u;
+							g_rankedRankInfo.rating = ratingAfter;
+							g_rankedRankInfo.setsPlayed = std::max<uint32_t>(1u, g_rankedRankInfo.setsPlayed + 1u);
+							g_rankedRankInfo.hasChange = hasDelta;
+							g_rankedRankInfo.change = delta;
+						}
+						g_rankedSetOver = true;
+					});
+			}
+
+			void HandleRankedReportResponse(const std::string& baseUrl,
+			                                const std::string& matchId,
+			                                const std::string& uid,
+			                                const std::string& playKey,
+			                                const std::vector<std::pair<std::string, std::string>>& getHeaders,
+			                                const smash4_online::HttpPostResponse& resp)
+			{
+				if (!resp.transport_ok || resp.http_status < 200 || resp.http_status >= 300)
+				{
+					EmitLog("[ForGlory:Ranked] report HTTP failed status=" + std::to_string(resp.http_status) +
+						(resp.error.empty() ? std::string{} : (" err=" + resp.error)));
+					return;
+				}
+				picojson::value v;
+				if (!picojson::parse(v, resp.body).empty() || !v.is<picojson::object>())
+					return;
+				const auto& o = v.get<picojson::object>();
+				std::string status;
+				if (auto it = o.find("status"); it != o.end() && it->second.is<std::string>())
+					status = it->second.get<std::string>();
+				const bool ended = (status == "SETTLED" || status == "ABANDONED" ||
+					status == "EXPIRED" || status == "DISPUTED");
+				if (ended)
+				{
+					{
+						std::lock_guard lk(g_mtx);
+						g_rankedSetOver = true;
+						if (status == "SETTLED")
+							g_rankedEndNotice = "Ranked set complete";
+						else if (status == "ABANDONED")
+							g_rankedEndNotice = "Ranked set ended (opponent left)";
+						else
+							g_rankedEndNotice = "Ranked set ended (" + status + ")";
+					}
+					ScheduleRankedResultFetch(baseUrl, matchId, uid, playKey, getHeaders);
+				}
+			}
+		} // namespace
+
+		void EnqueueHttpRequestAsync(std::string method,
+		                             std::string url,
+		                             std::string bodyJson,
+		                             std::vector<std::pair<std::string, std::string>> headers,
+		                             std::function<void(smash4_online::HttpPostResponse)> cb)
+		{
+			std::lock_guard lk(g_httpMtx);
+			if (g_httpStop)
+			{
+				if (g_httpWorker.joinable())
+					return;
+				g_httpStop = false;
+			}
+			if (g_httpQueue.size() >= 32u)
+				g_httpQueue.pop_front();
+			g_httpQueue.push_back(PendingHttpJob{
+				std::move(method), std::move(url), std::move(bodyJson), std::move(headers), std::move(cb)
+			});
+			if (!g_httpWorker.joinable())
+				g_httpWorker = std::thread(&HttpWorkerLoop);
+			g_httpCv.notify_one();
+		}
+
+		void StopHttpWorker() noexcept
+		{
+			std::thread toJoin;
+			{
+				std::lock_guard lk(g_httpMtx);
+				g_httpStop = true;
+				g_httpQueue.clear();
+				g_httpCv.notify_all();
+				if (g_httpWorker.joinable())
+					toJoin = std::move(g_httpWorker);
+			}
+			if (toJoin.joinable())
+				toJoin.join();
+			std::lock_guard lk(g_httpMtx);
+			g_httpStop = false;
+		}
 
 		smash4_online::ReplayRecorder g_replayRecorder;
 		bool g_replayRecording = false;
@@ -101,6 +484,13 @@ namespace ForGloryOnline::CoreBackend
 				v.type = BrawlOnlineCore::StageStepType::None;
 				return v;
 			}
+			const auto nowSteady = std::chrono::steady_clock::now();
+			const int64_t elapsedSec = (g_stage.stepStartSteady.time_since_epoch().count() != 0)
+				? std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::seconds>(nowSteady - g_stage.stepStartSteady).count())
+				: 0;
+			const int64_t remSec = static_cast<int64_t>(g_stage.stepTimeoutSeconds) - elapsedSec;
+			v.seconds = static_cast<uint8_t>(std::clamp<int64_t>(remSec, 0, 255));
+			v.timeUp = (remSec <= 0);
 			v.actorSlot = g_stage.currentActor;
 			v.myTurn = g_stage.anyonePicks || (g_stage.currentActor == g_stage.localPort);
 			v.count = g_stage.stepRemaining;
@@ -141,6 +531,7 @@ namespace ForGloryOnline::CoreBackend
 					g_stage.setDone = true;
 			}
 			RebuildStageStepLocked();
+			g_stage.stepStartSteady = std::chrono::steady_clock::now();
 		}
 
 		void ResetFeatureStateLocked()
@@ -150,6 +541,10 @@ namespace ForGloryOnline::CoreBackend
 			g_stage = {};
 			g_rankedSetOver = false;
 			g_rankedEndNotice.clear();
+			g_rankedMatchId.clear();
+			g_rankedLocalSlot = 0;
+			g_rankedEnteredStageSelect = false;
+			g_rankedRankInfo = {};
 		}
 	} // namespace Detail
 
@@ -192,6 +587,7 @@ namespace ForGloryOnline::CoreBackend
 		else
 			Detail::g_stage.strikePattern = strikes;
 		Detail::RebuildStageStepLocked();
+		Detail::g_stage.stepStartSteady = std::chrono::steady_clock::now();
 	}
 
 	void StageSetupEnd()
@@ -239,6 +635,8 @@ namespace ForGloryOnline::CoreBackend
 		const auto after = Detail::BuildStageViewLocked();
 		if (after.selectable.size() == 1u && Detail::g_stage.game == 1u)
 			Detail::g_stage.decidedStage = after.selectable[0];
+		else
+			Detail::g_stage.stepStartSteady = std::chrono::steady_clock::now();
 		return true;
 	}
 
@@ -269,6 +667,8 @@ namespace ForGloryOnline::CoreBackend
 		const auto after = Detail::BuildStageViewLocked();
 		if (after.selectable.size() == 1u && Detail::g_stage.game == 1u)
 			Detail::g_stage.decidedStage = after.selectable[0];
+		else
+			Detail::g_stage.stepStartSteady = std::chrono::steady_clock::now();
 		return true;
 	}
 
@@ -294,6 +694,7 @@ namespace ForGloryOnline::CoreBackend
 	{
 		std::lock_guard lk(Detail::g_mtx);
 		Detail::g_stage.decidedStage = 0xFFFFu;
+		Detail::g_stage.stepStartSteady = std::chrono::steady_clock::now();
 	}
 
 	void StageSetupOnGameDesyncRestart(uint16_t stageId)
@@ -309,28 +710,205 @@ namespace ForGloryOnline::CoreBackend
 	}
 
 	// ---- Ranked ----
-	void RankedOnSessionStart(const BrawlOnlineCore::MatchHandover&)
+	void RankedOnSessionStart(const BrawlOnlineCore::MatchHandover& handover)
 	{
 		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_rankedMatchId = handover.matchId;
+		Detail::g_rankedLocalSlot = std::clamp(handover.localSlot, 0, 7);
+		Detail::g_rankedEnteredStageSelect = false;
 		Detail::g_rankedSetOver = false;
 		Detail::g_rankedEndNotice.clear();
 	}
-	void RankedOnStageSelect() {}
-	void RankedOnGameResult(const BrawlOnlineCore::ReportedGameResult&) {}
-	void RankedOnPeerGone(bool) {}
-	void RankedOnPingDeclined() {}
-	void RankedOnSearch() {}
+
+	void RankedOnStageSelect()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_rankedEnteredStageSelect = true;
+	}
+
+	void RankedOnGameResult(const BrawlOnlineCore::ReportedGameResult& res)
+	{
+		std::string baseUrl;
+		std::string matchId;
+		std::string uid;
+		std::string playKey;
+		int localSlot = 0;
+		std::vector<std::pair<std::string, std::string>> postHeaders;
+		std::vector<std::pair<std::string, std::string>> getHeaders;
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			Detail::ParseUserJsonFileLocked(false);
+			baseUrl = Detail::ResolveRankedApiBaseUrlLocked();
+			matchId = Detail::g_rankedMatchId;
+			uid = Detail::g_userIdentity.uid_str;
+			playKey = Detail::g_userIdentity.play_key;
+			localSlot = Detail::g_rankedLocalSlot;
+			postHeaders = Detail::BuildRankedHeadersLocked(true);
+			getHeaders = Detail::BuildRankedHeadersLocked(false);
+		}
+		if (baseUrl.empty() || matchId.empty())
+			return;
+
+		// Desync (end==3) or local quit (end==1 && quitter==localSlot) -> report-leave.
+		if (res.end == 3u || (res.end == 1u && res.quitter == static_cast<uint8_t>(localSlot)))
+		{
+			picojson::object o;
+			if (!uid.empty()) o["uid"] = picojson::value(uid);
+			if (!playKey.empty()) o["playKey"] = picojson::value(playKey);
+			o["matchId"] = picojson::value(matchId);
+			o["kind"] = picojson::value(res.end == 3u ? "desync" : "left");
+			o["beforeStageSelect"] = picojson::value(false);
+			if (res.end == 1u)
+				o["early"] = picojson::value(res.frames < 1800u);
+			o["cause"] = picojson::value(res.end == 3u ? "in_game_desync" : "local_quit");
+			Detail::EnqueueHttpRequestAsync(
+				"POST", baseUrl + "/v1/ranked/report-leave", picojson::value(o).serialize(), std::move(postHeaders),
+				[baseUrl, matchId, uid, playKey, getHeaders](smash4_online::HttpPostResponse resp) {
+					Detail::HandleRankedReportResponse(baseUrl, matchId, uid, playKey, getHeaders, resp);
+				});
+			return;
+		}
+
+		picojson::object o;
+		if (!uid.empty()) o["uid"] = picojson::value(uid);
+		if (!playKey.empty()) o["playKey"] = picojson::value(playKey);
+		o["matchId"] = picojson::value(matchId);
+		o["gameIndex"] = picojson::value(static_cast<double>(std::max<uint32_t>(1u, res.game)));
+		if (res.winner == static_cast<uint8_t>(localSlot))
+		{
+			if (!uid.empty())
+				o["winner"] = picojson::value(uid);
+			o["winnerIsOpponent"] = picojson::value(false);
+		}
+		else if (res.winner < 2u)
+		{
+			o["winnerIsOpponent"] = picojson::value(true);
+		}
+		o["stageId"] = picojson::value(static_cast<double>(res.stageId));
+		picojson::array chars;
+		for (int s = 0; s < 4; ++s)
+		{
+			if ((res.presentMask & static_cast<uint8_t>(1u << s)) != 0u)
+				chars.emplace_back(static_cast<double>(res.fighterId[static_cast<size_t>(s)]));
+		}
+		if (!chars.empty())
+			o["characters"] = picojson::value(std::move(chars));
+
+		Detail::EnqueueHttpRequestAsync(
+			"POST", baseUrl + "/v1/ranked/report-game", picojson::value(o).serialize(), std::move(postHeaders),
+			[baseUrl, matchId, uid, playKey, getHeaders](smash4_online::HttpPostResponse resp) {
+				Detail::HandleRankedReportResponse(baseUrl, matchId, uid, playKey, getHeaders, resp);
+			});
+	}
+
+	void RankedOnPeerGone(bool early)
+	{
+		std::string baseUrl;
+		std::string matchId;
+		std::string uid;
+		std::string playKey;
+		bool beforeSss = true;
+		std::vector<std::pair<std::string, std::string>> postHeaders;
+		std::vector<std::pair<std::string, std::string>> getHeaders;
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			Detail::ParseUserJsonFileLocked(false);
+			baseUrl = Detail::ResolveRankedApiBaseUrlLocked();
+			matchId = Detail::g_rankedMatchId;
+			uid = Detail::g_userIdentity.uid_str;
+			playKey = Detail::g_userIdentity.play_key;
+			beforeSss = !Detail::g_rankedEnteredStageSelect;
+			postHeaders = Detail::BuildRankedHeadersLocked(true);
+			getHeaders = Detail::BuildRankedHeadersLocked(false);
+		}
+		if (baseUrl.empty() || matchId.empty())
+			return;
+		picojson::object o;
+		if (!uid.empty()) o["uid"] = picojson::value(uid);
+		if (!playKey.empty()) o["playKey"] = picojson::value(playKey);
+		o["matchId"] = picojson::value(matchId);
+		o["kind"] = picojson::value("opponent_left");
+		o["beforeStageSelect"] = picojson::value(beforeSss);
+		o["early"] = picojson::value(early);
+		o["cause"] = picojson::value(early ? "peer_disconnect_early" : "peer_disconnect");
+		Detail::EnqueueHttpRequestAsync(
+			"POST", baseUrl + "/v1/ranked/report-leave", picojson::value(o).serialize(), std::move(postHeaders),
+			[baseUrl, matchId, uid, playKey, getHeaders](smash4_online::HttpPostResponse resp) {
+				Detail::HandleRankedReportResponse(baseUrl, matchId, uid, playKey, getHeaders, resp);
+			});
+	}
+
+	void RankedOnPingDeclined()
+	{
+		std::string baseUrl;
+		std::string matchId;
+		std::string uid;
+		std::string playKey;
+		std::vector<std::pair<std::string, std::string>> postHeaders;
+		std::vector<std::pair<std::string, std::string>> getHeaders;
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			Detail::ParseUserJsonFileLocked(false);
+			baseUrl = Detail::ResolveRankedApiBaseUrlLocked();
+			matchId = Detail::g_rankedMatchId;
+			uid = Detail::g_userIdentity.uid_str;
+			playKey = Detail::g_userIdentity.play_key;
+			postHeaders = Detail::BuildRankedHeadersLocked(true);
+			getHeaders = Detail::BuildRankedHeadersLocked(false);
+		}
+		if (baseUrl.empty() || matchId.empty())
+			return;
+		picojson::object o;
+		if (!uid.empty()) o["uid"] = picojson::value(uid);
+		if (!playKey.empty()) o["playKey"] = picojson::value(playKey);
+		o["matchId"] = picojson::value(matchId);
+		o["kind"] = picojson::value("ping_declined");
+		o["beforeStageSelect"] = picojson::value(true);
+		o["cause"] = picojson::value("ping_declined");
+		Detail::EnqueueHttpRequestAsync(
+			"POST", baseUrl + "/v1/ranked/report-leave", picojson::value(o).serialize(), std::move(postHeaders),
+			[baseUrl, matchId, uid, playKey, getHeaders](smash4_online::HttpPostResponse resp) {
+				Detail::HandleRankedReportResponse(baseUrl, matchId, uid, playKey, getHeaders, resp);
+			});
+	}
+
+	void RankedOnSearch()
+	{
+		std::string baseUrl;
+		std::string matchId;
+		std::string uid;
+		std::string playKey;
+		std::vector<std::pair<std::string, std::string>> getHeaders;
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			Detail::ParseUserJsonFileLocked(false);
+			baseUrl = Detail::ResolveRankedApiBaseUrlLocked();
+			matchId = Detail::g_rankedMatchId;
+			uid = Detail::g_userIdentity.uid_str;
+			playKey = Detail::g_userIdentity.play_key;
+			getHeaders = Detail::BuildRankedHeadersLocked(false);
+			if (!matchId.empty() && !uid.empty() && Detail::g_rankedRankInfo.state == 0u)
+				Detail::g_rankedRankInfo.state = 1u;
+		}
+		if (!baseUrl.empty() && !matchId.empty() && !uid.empty())
+			Detail::ScheduleRankedResultFetch(baseUrl, matchId, uid, playKey, std::move(getHeaders));
+	}
+
 	void RankedOnCleanup()
 	{
 		std::lock_guard lk(Detail::g_mtx);
 		Detail::g_rankedSetOver = false;
 		Detail::g_rankedEndNotice.clear();
+		Detail::g_rankedMatchId.clear();
+		Detail::g_rankedEnteredStageSelect = false;
 	}
+
 	bool RankedIsSetOver()
 	{
 		std::lock_guard lk(Detail::g_mtx);
 		return Detail::g_rankedSetOver;
 	}
+
 	std::string RankedTakeEndNotice()
 	{
 		std::lock_guard lk(Detail::g_mtx);
@@ -338,7 +916,12 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_rankedEndNotice.clear();
 		return s;
 	}
-	BrawlOnlineCore::RankedRankInfo GetRankedRankInfo() { return {}; }
+
+	BrawlOnlineCore::RankedRankInfo GetRankedRankInfo()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		return Detail::g_rankedRankInfo;
+	}
 
 	// ---- Chat & QuickChat ----
 	bool ChatSend(const std::string& text)

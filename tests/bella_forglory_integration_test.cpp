@@ -35,7 +35,9 @@ namespace fs = std::filesystem;
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1726,6 +1728,7 @@ namespace
 			rng[0x46] = static_cast<uint8_t>((staleMatchCnt >> 8) & 0xFFu);
 			rng[0x47] = static_cast<uint8_t>(staleMatchCnt & 0xFFu);
 			mem[wiiunet::smash4::kNwSndRngAddr] = std::vector<uint8_t>(4u, 0xAAu);
+			mem[wiiunet::smash4::kMatchFrameCounterAddr] = std::vector<uint8_t>{ 0x00u, 0x00u, 0x04u, 0xD2u };
 			mem[wiiunet::smash4::kGlobalGameStateAddr] = std::vector<uint8_t>(wiiunet::smash4::kGlobalGameStateLen, 0x11u);
 			mem[wiiunet::smash4::kMatchResultNoContestAddr] = std::vector<uint8_t>(1u, 0u);
 			mem[wiiunet::smash4::kFighterManagerPtrAddr] = std::vector<uint8_t>(4u, 0u);
@@ -1940,8 +1943,20 @@ namespace
 		BFG_CHECK(cemuTr->Stats().desyncsDetected == 0u);
 		BFG_CHECK(peerJit.AdapterStats().desyncsDetected == 0u);
 
-		// Verify a 1-byte guest MEM2 divergence triggers CrossplayDigestV2 desync detection cleanly.
-		s_memB[wiiunet::smash4::kGlobalGameStateAddr][0] ^= 0x01u;
+		// Verify cosmetic Slot 1 PRNG, nw::snd audio LCG, and 0x1042B980 OS/ACT/VPAD noise are IGNORED.
+		{
+			auto memNoise = s_memB;
+			memNoise[wiiunet::smash4::kMasterRngAddr][0x10] ^= 0xFFu;
+			memNoise[wiiunet::smash4::kNwSndRngAddr][0] ^= 0xFFu;
+			memNoise[wiiunet::smash4::kGlobalGameStateAddr][0x10] ^= 0xFFu;
+			memNoise[wiiunet::smash4::kGlobalGameStateAddr][0x5C] ^= 0xFFu;
+			memNoise[wiiunet::smash4::kGlobalGameStateAddr][0x130] ^= 0xFFu;
+			const auto dNoise = wiiunet::smash4::compute_crossplay_digest_v2(makeReader(memNoise), 0ull);
+			BFG_CHECK(dNoise == dA);
+		}
+
+		// Verify a 1-byte deterministic gameplay divergence (MatchFrameCounter 0x10470D14) triggers desync detection!
+		s_memB[wiiunet::smash4::kMatchFrameCounterAddr][3] ^= 0x01u;
 		const auto dPerturbed = wiiunet::smash4::compute_crossplay_digest_v2(makeReader(s_memB), 0ull);
 		BFG_CHECK(dPerturbed.combined_xxh64 != dA.combined_xxh64);
 		BFG_CHECK(dPerturbed.gameplay_crc() != dA.gameplay_crc());
@@ -2126,46 +2141,358 @@ namespace
 		}
 		ForGloryOnline::CoreBackend::SetActive(false);
 	}
+
+	// 12. Flow 3 stage-strike countdown timer + Non-Room 2v2 Direct + 2v2 Unranked Queue + Async Ranked HTTP Client.
+	void TestFlow3StageTimerDirect2v2TwosAndRankedHttp()
+	{
+		namespace fs = std::filesystem;
+		wiiunet::udp::ensure_wsa();
+
+		const fs::path tmpDir = fs::temp_directory_path() / "cemu_bella_forglory_suite12_test";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+		{
+			std::ofstream uf(tmpDir / "user.json", std::ios::out | std::ios::binary | std::ios::trunc);
+			uf << R"({"uid":"11111111-2222-3333-4444-555555555555","displayName":"RankedP1","connectCode":"RNK#1","playKey":"pk-test-secret-0123456789abcdef"})";
+		}
+
+		// Open loopback mock UDP MM server.
+		wiiunet::udp::UdpSock mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+		BFG_CHECK(mockMm != wiiunet::udp::kBadSock);
+		wiiunet::udp::set_nonblocking(mockMm);
+		sockaddr_in mmBind{};
+		mmBind.sin_family = AF_INET;
+		mmBind.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		mmBind.sin_port = 0;
+		BFG_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&mmBind), sizeof(mmBind)) == 0);
+		sockaddr_in mmBound{};
+		wiiunet::udp::SockLen mmLen = sizeof(mmBound);
+		BFG_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&mmBound), &mmLen) == 0);
+		const uint16_t mmPort = ntohs(mmBound.sin_port);
+		BFG_CHECK(mmPort != 0u);
+
+		auto recvMmPkt = [&](smash4_online::MmPacket& outPkt) -> bool {
+			std::array<uint8_t, 2048> buf{};
+			sockaddr_in from{};
+			for (int tries = 0; tries < 60; ++tries)
+			{
+				wiiunet::udp::SockLen flen = sizeof(from);
+				const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()),
+					static_cast<int>(buf.size()), 0, reinterpret_cast<sockaddr*>(&from), &flen);
+				if (n > 0 && smash4_online::decode_mm_packet(buf.data(), static_cast<size_t>(n), outPkt))
+					return true;
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+			return false;
+		};
+
+		// Open loopback mock TCP HTTP server for Ranked endpoints (/v1/ranked/report-game, /result, /report-leave).
+		SOCKET httpListen = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		BFG_CHECK(httpListen != INVALID_SOCKET);
+		sockaddr_in httpBind{};
+		httpBind.sin_family = AF_INET;
+		httpBind.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		httpBind.sin_port = 0;
+		BFG_CHECK(::bind(httpListen, reinterpret_cast<const sockaddr*>(&httpBind), sizeof(httpBind)) == 0);
+		BFG_CHECK(::listen(httpListen, 8) == 0);
+		sockaddr_in httpBound{};
+		int httpLen = sizeof(httpBound);
+		BFG_CHECK(::getsockname(httpListen, reinterpret_cast<sockaddr*>(&httpBound), &httpLen) == 0);
+		const uint16_t httpPort = ntohs(httpBound.sin_port);
+		BFG_CHECK(httpPort != 0u);
+
+		struct CapturedHttpReq
+		{
+			std::string method;
+			std::string path;
+			std::string rawHeaders;
+			std::string body;
+		};
+		std::mutex httpRecMtx;
+		std::vector<CapturedHttpReq> capturedReqs;
+		std::atomic<bool> httpStop{ false };
+		std::thread httpThread([&]() {
+			while (!httpStop.load(std::memory_order_acquire))
+			{
+				fd_set rfds;
+				FD_ZERO(&rfds);
+				FD_SET(httpListen, &rfds);
+				timeval tv{};
+				tv.tv_sec = 0;
+				tv.tv_usec = 50000;
+				const int ready = ::select(0, &rfds, nullptr, nullptr, &tv);
+				if (ready <= 0)
+					continue;
+				SOCKET cli = ::accept(httpListen, nullptr, nullptr);
+				if (cli == INVALID_SOCKET)
+					continue;
+				DWORD rto = 2000;
+				::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
+				std::string req;
+				char buf[4096];
+				size_t headerEnd = std::string::npos;
+				size_t contentLen = 0u;
+				for (;;)
+				{
+					const int n = ::recv(cli, buf, sizeof(buf), 0);
+					if (n <= 0)
+						break;
+					req.append(buf, static_cast<size_t>(n));
+					if (headerEnd == std::string::npos)
+					{
+						headerEnd = req.find("\r\n\r\n");
+						if (headerEnd != std::string::npos)
+						{
+							const std::string hdrs = req.substr(0, headerEnd);
+							std::string lower = hdrs;
+							for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+							const size_t clPos = lower.find("content-length:");
+							if (clPos != std::string::npos)
+								contentLen = static_cast<size_t>(std::strtoul(hdrs.c_str() + clPos + 15, nullptr, 10));
+						}
+					}
+					if (headerEnd != std::string::npos && req.size() >= headerEnd + 4u + contentLen)
+						break;
+				}
+				CapturedHttpReq cap{};
+				if (headerEnd != std::string::npos)
+				{
+					cap.rawHeaders = req.substr(0, headerEnd);
+					cap.body = req.substr(headerEnd + 4u, contentLen);
+					const size_t lineEnd = cap.rawHeaders.find("\r\n");
+					const std::string reqLine = (lineEnd != std::string::npos) ? cap.rawHeaders.substr(0, lineEnd) : cap.rawHeaders;
+					const size_t sp1 = reqLine.find(' ');
+					const size_t sp2 = (sp1 != std::string::npos) ? reqLine.find(' ', sp1 + 1u) : std::string::npos;
+					if (sp1 != std::string::npos && sp2 != std::string::npos)
+					{
+						cap.method = reqLine.substr(0, sp1);
+						cap.path = reqLine.substr(sp1 + 1u, sp2 - sp1 - 1u);
+					}
+				}
+				std::string respBody = R"({"ok":true,"status":"ASSIGNED"})";
+				if (cap.path.rfind("/v1/ranked/report-game", 0) == 0)
+					respBody = R"({"ok":true,"status":"SETTLED"})";
+				else if (cap.path.rfind("/v1/ranked/result", 0) == 0)
+					respBody = R"({"settled":true,"ratingBefore":1500.0,"ratingAfter":1524.5,"delta":24.5})";
+				else if (cap.path.rfind("/v1/ranked/report-leave", 0) == 0)
+					respBody = R"({"ok":true,"status":"ABANDONED"})";
+				{
+					std::lock_guard lk(httpRecMtx);
+					capturedReqs.push_back(std::move(cap));
+				}
+				const std::string httpResp =
+					"HTTP/1.1 200 OK\r\n"
+					"Content-Type: application/json\r\n"
+					"Connection: close\r\n"
+					"Content-Length: " + std::to_string(respBody.size()) + "\r\n\r\n" + respBody;
+				(void)::send(cli, httpResp.data(), static_cast<int>(httpResp.size()), 0);
+				::closesocket(cli);
+			}
+		});
+
+		const std::string mockHttpBase = "http://127.0.0.1:" + std::to_string(httpPort);
+		ForGloryOnline::CoreBackend::SetActive(true);
+		ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+		BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", mmPort, mockHttpBase, {});
+
+		// 12a. Flow 3 Stage Strike turn timer starts > 0s (never immediate 0s auto-strike) and resets per action.
+		BrawlOnlineCore::StageSetupBegin(0, { 1u, 2u, 20u, 29u, 30u }, { 1u, 2u, 20u, 29u, 30u, 39u, 48u });
+		const auto sv0 = BrawlOnlineCore::StageSetupCurrent();
+		BFG_CHECK(sv0.active && sv0.myTurn && sv0.seconds >= 20u && !sv0.timeUp);
+		BFG_CHECK(BrawlOnlineCore::StageSetupAct(1u));
+		const auto sv1 = BrawlOnlineCore::StageSetupCurrent();
+		BFG_CHECK(sv1.active && !sv1.myTurn && sv1.seconds >= 20u && !sv1.timeUp);
+		BrawlOnlineCore::StageSetupEnd();
+
+		// 12b. Non-Room 2v2 Direct via join-room.json -> SM4M QueueJoin(kDirect, max_players=4, kMmFlagTeams|kMmFlagHasTeamId, team_id=1).
+		{
+			std::ofstream jf(tmpDir / "join-room.json", std::ios::out | std::ios::binary | std::ios::trunc);
+			jf << R"({"id":"d2v2-1","kind":"direct","connectCode":"TEAM#42","maxPlayers":4,"teams":true,"teamId":1})";
+		}
+		ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+		const auto rDirect = BrawlOnlineCore::GetRoomSnapshot();
+		BFG_CHECK(!rDirect.inRoom);
+		BFG_CHECK(rDirect.launcherDirectSeq == 1u);
+		BFG_CHECK(rDirect.launcherDirectCode == "TEAM#42");
+		BFG_CHECK(rDirect.launcherDirectMaxPlayers == 4u);
+		BFG_CHECK(rDirect.launcherDirectTeams);
+		BFG_CHECK(rDirect.launcherDirectTeamId == 1u);
+		BrawlOnlineCore::SetDirectSearchOptions(rDirect.launcherDirectMaxPlayers, rDirect.launcherDirectTeams, rDirect.launcherDirectTeamId);
+		BFG_CHECK(BrawlOnlineCore::StartSearch(BrawlOnlineCore::SearchMode::Direct, rDirect.launcherDirectCode));
+		smash4_online::MmPacket pktDirect{};
+		BFG_CHECK(recvMmPkt(pktDirect));
+		BFG_CHECK(pktDirect.type == smash4_online::MmMsgType::kQueueJoin);
+		BFG_CHECK(pktDirect.queue_mode == smash4_online::MatchQueueMode::kDirect);
+		BFG_CHECK(pktDirect.max_players == 4u);
+		BFG_CHECK((pktDirect.flags & smash4_online::kMmFlagTeams) != 0u);
+		BFG_CHECK((pktDirect.flags & smash4_online::kMmFlagHasTeamId) != 0u);
+		BFG_CHECK(pktDirect.team_id == 1u);
+		BFG_CHECK(pktDirect.region == "TEAM#42");
+		BrawlOnlineCore::CancelSearch();
+		{ smash4_online::MmPacket drain{}; (void)recvMmPkt(drain); }
+
+		// 12c. 2v2 Unranked Queue via join-room.json -> SM4M QueueJoin(kForGloryTeam, max_players=4, kMmFlagTeams).
+		{
+			std::ofstream jf(tmpDir / "join-room.json", std::ios::out | std::ios::binary | std::ios::trunc);
+			jf << R"({"id":"q2v2-1","kind":"queue","queue":"for_glory_team"})";
+		}
+		ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+		const auto rTwos = BrawlOnlineCore::GetRoomSnapshot();
+		BFG_CHECK(rTwos.launcherDirectQueue == 3u);
+		BFG_CHECK(BrawlOnlineCore::StartSearch(BrawlOnlineCore::SearchMode::Twos, ""));
+		smash4_online::MmPacket pktTwos{};
+		BFG_CHECK(recvMmPkt(pktTwos));
+		BFG_CHECK(pktTwos.type == smash4_online::MmMsgType::kQueueJoin);
+		BFG_CHECK(pktTwos.queue_mode == smash4_online::MatchQueueMode::kForGloryTeam);
+		BFG_CHECK(pktTwos.max_players == 4u);
+		BFG_CHECK((pktTwos.flags & smash4_online::kMmFlagTeams) != 0u);
+		BrawlOnlineCore::CancelSearch();
+
+		// 12d. Async Smash 4 Ranked HTTP Client: report-game -> SETTLED -> auto GET /v1/ranked/result -> report-leave (opponent_left + ping_declined).
+		BrawlOnlineCore::MatchHandover rho{};
+		rho.matchId = "ranked-set-42";
+		rho.mode = BrawlOnlineCore::SearchMode::Ranked;
+		rho.localSlot = 0;
+		BrawlOnlineCore::RankedOnSessionStart(rho);
+		BrawlOnlineCore::RankedOnStageSelect();
+
+		BrawlOnlineCore::ReportedGameResult gres{};
+		gres.end = 0u;
+		gres.game = 2u;
+		gres.winner = 0u;
+		gres.numPlayers = 2;
+		gres.presentMask = 0x03u;
+		gres.fighterId[0] = 4u;
+		gres.fighterId[1] = 7u;
+		gres.stageId = 1u;
+		BrawlOnlineCore::RankedOnGameResult(gres);
+
+		bool gotSettledInfo = false;
+		for (int i = 0; i < 100; ++i)
+		{
+			const auto ri = BrawlOnlineCore::GetRankedRankInfo();
+			if (BrawlOnlineCore::RankedIsSetOver() && ri.state == 2u)
+			{
+				gotSettledInfo = true;
+				BFG_CHECK(std::fabs(ri.rating - 1524.5f) < 0.01f);
+				BFG_CHECK(ri.hasChange && std::fabs(ri.change - 24.5f) < 0.01f);
+				BFG_CHECK(ri.setsPlayed >= 1u);
+				break;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		}
+		BFG_CHECK(gotSettledInfo);
+		BFG_CHECK(!BrawlOnlineCore::RankedTakeEndNotice().empty());
+
+		// Also verify RankedOnPeerGone + RankedOnPingDeclined emit /v1/ranked/report-leave asynchronously.
+		rho.matchId = "ranked-leave-99";
+		BrawlOnlineCore::RankedOnSessionStart(rho);
+		BrawlOnlineCore::RankedOnPeerGone(true);
+		BrawlOnlineCore::RankedOnPingDeclined();
+
+		bool gotAll4 = false;
+		for (int i = 0; i < 100; ++i)
+		{
+			{
+				std::lock_guard lk(httpRecMtx);
+				if (capturedReqs.size() >= 4u)
+				{
+					gotAll4 = true;
+					break;
+				}
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		}
+		BFG_CHECK(gotAll4);
+		{
+			std::lock_guard lk(httpRecMtx);
+			bool sawReportGame = false;
+			bool sawResultGet = false;
+			bool sawOpponentLeft = false;
+			bool sawPingDeclined = false;
+			for (const auto& r : capturedReqs)
+			{
+				if (r.method == "POST" && r.path == "/v1/ranked/report-game")
+				{
+					sawReportGame = true;
+					BFG_CHECK(r.rawHeaders.find("X-Sm4shNet-Uid: 11111111-2222-3333-4444-555555555555") != std::string::npos);
+					BFG_CHECK(r.rawHeaders.find("X-Sm4shNet-PlayKey: pk-test-secret-0123456789abcdef") != std::string::npos);
+					BFG_CHECK(r.body.find("\"matchId\":\"ranked-set-42\"") != std::string::npos);
+					BFG_CHECK(r.body.find("\"gameIndex\":2") != std::string::npos);
+					BFG_CHECK(r.body.find("\"winnerIsOpponent\":false") != std::string::npos);
+				}
+				else if (r.method == "GET" && r.path.rfind("/v1/ranked/result?matchId=ranked-set-42", 0) == 0)
+				{
+					sawResultGet = true;
+				}
+				else if (r.method == "POST" && r.path == "/v1/ranked/report-leave")
+				{
+					if (r.body.find("\"kind\":\"opponent_left\"") != std::string::npos &&
+					    r.body.find("\"beforeStageSelect\":true") != std::string::npos)
+						sawOpponentLeft = true;
+					if (r.body.find("\"kind\":\"ping_declined\"") != std::string::npos &&
+					    r.body.find("\"beforeStageSelect\":true") != std::string::npos)
+						sawPingDeclined = true;
+				}
+			}
+			BFG_CHECK(sawReportGame);
+			BFG_CHECK(sawResultGet);
+			BFG_CHECK(sawOpponentLeft);
+			BFG_CHECK(sawPingDeclined);
+		}
+
+		BrawlOnlineCore::Shutdown();
+		httpStop.store(true, std::memory_order_release);
+		httpThread.join();
+		::closesocket(httpListen);
+		wiiunet::udp::close_sock(mockMm);
+		ForGloryOnline::CoreBackend::SetActive(false);
+		fs::remove_all(tmpDir, ec);
+	}
 } // namespace
 
 int main()
 {
 	try
 	{
-		std::printf("[1/11] TestDynamicScratchArenaNo4xmOverlap...\n");
+		std::printf("[1/12] TestDynamicScratchArenaNo4xmOverlap...\n");
 		std::fflush(stdout);
 		TestDynamicScratchArenaNo4xmOverlap();
-		std::printf("[2/11] TestOnlineMenuChromeAndRankedDenialPolicy...\n");
+		std::printf("[2/12] TestOnlineMenuChromeAndRankedDenialPolicy...\n");
 		std::fflush(stdout);
 		TestOnlineMenuChromeAndRankedDenialPolicy();
-		std::printf("[3/11] TestForGloryCoreBackendContract...\n");
+		std::printf("[3/12] TestForGloryCoreBackendContract...\n");
 		std::fflush(stdout);
 		TestForGloryCoreBackendContract();
-		std::printf("[4/11] TestModRulesetAndSaveUnlockDiskWriteSanitizer...\n");
+		std::printf("[4/12] TestModRulesetAndSaveUnlockDiskWriteSanitizer...\n");
 		std::fflush(stdout);
 		TestModRulesetAndSaveUnlockDiskWriteSanitizer();
-		std::printf("[5/11] TestHardeningP0P1Invariants...\n");
+		std::printf("[5/12] TestHardeningP0P1Invariants...\n");
 		std::fflush(stdout);
 		TestHardeningP0P1Invariants();
-		std::printf("[6/11] TestStubbedRoomTransportAnd2v2Doubles...\n");
+		std::printf("[6/12] TestStubbedRoomTransportAnd2v2Doubles...\n");
 		std::fflush(stdout);
 		TestStubbedRoomTransportAnd2v2Doubles();
-		std::printf("[7/11] TestHostRoomSlotSyncAnd4xmRuleset...\n");
+		std::printf("[7/12] TestHostRoomSlotSyncAnd4xmRuleset...\n");
 		std::fflush(stdout);
 		TestHostRoomSlotSyncAnd4xmRuleset();
-		std::printf("[8/11] TestMiiReplayS4mtAndHandshakeBlob...\n");
+		std::printf("[8/12] TestMiiReplayS4mtAndHandshakeBlob...\n");
 		std::fflush(stdout);
 		TestMiiReplayS4mtAndHandshakeBlob();
-		std::printf("[9/11] TestRoomStageChoiceModes...\n");
+		std::printf("[9/12] TestRoomStageChoiceModes...\n");
 		std::fflush(stdout);
 		TestRoomStageChoiceModes();
-		std::printf("[10/11] TestCrossplayDigestV2PrngAndConfirmedChecksumFlush...\n");
+		std::printf("[10/12] TestCrossplayDigestV2PrngAndConfirmedChecksumFlush...\n");
 		std::fflush(stdout);
 		TestCrossplayDigestV2PrngAndConfirmedChecksumFlush();
-		std::printf("[11/11] TestSixAndEightPlayerTeamSetupAndHandover...\n");
+		std::printf("[11/12] TestSixAndEightPlayerTeamSetupAndHandover...\n");
 		std::fflush(stdout);
 		TestSixAndEightPlayerTeamSetupAndHandover();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 11 SUITES PASSED\n");
+		std::printf("[12/12] TestFlow3StageTimerDirect2v2TwosAndRankedHttp...\n");
+		std::fflush(stdout);
+		TestFlow3StageTimerDirect2v2TwosAndRankedHttp();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 12 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

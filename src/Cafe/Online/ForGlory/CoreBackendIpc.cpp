@@ -442,11 +442,24 @@ namespace ForGloryOnline::CoreBackend
 			else if (plan.dispatch == JoinRoomIpcDispatchKind::Direct)
 			{
 				const std::string normCode = smash4_online::persistence::normalize_connect_code(plan.code);
+				const uint8_t rawDirectMaxP = getU8("maxPlayers", getU8("max_players", teamsRequested ? 4u : 2u));
+				const bool directTeams = teamsRequested || (rawDirectMaxP >= 4u);
+				const uint8_t directMaxP = directTeams ? 4u : 2u;
+				const uint8_t rawTeamId = getU8("teamId", getU8("team_id", smash4_online::kMatchNoTeam));
+				const uint8_t directTeamId = (rawTeamId <= 1u) ? rawTeamId : smash4_online::kMatchNoTeam;
+				g_directMaxPlayers = directMaxP;
+				g_directTeams = directTeams;
+				g_directTeamId = directTeamId;
 				g_room.launcherDirectQueue = 0u;
+				g_room.launcherDirectMaxPlayers = directMaxP;
+				g_room.launcherDirectTeams = directTeams;
+				g_room.launcherDirectTeamId = directTeamId;
 				g_room.launcherDirectCode = normCode;
 				++g_room.launcherDirectSeq;
 				ok = true;
-				EmitLog("[ForGlory:IPC] direct(code=" + normCode + ")");
+				EmitLog("[ForGlory:IPC] direct(code=" + normCode + ", maxP=" + std::to_string(directMaxP) +
+					", teams=" + std::to_string(directTeams ? 1 : 0) +
+					", teamId=" + std::to_string(directTeamId) + ")");
 			}
 			else if (plan.dispatch == JoinRoomIpcDispatchKind::Queue)
 			{

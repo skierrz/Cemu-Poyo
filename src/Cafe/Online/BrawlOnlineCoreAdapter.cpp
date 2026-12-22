@@ -499,6 +499,14 @@ namespace BrawlOnlineCore
 		return out;
 	}
 
+	void SetDirectSearchOptions(uint8_t maxPlayers, bool teams, uint8_t teamId)
+	{
+		FORGLORY_DELEGATE_VOID(SetDirectSearchOptions, maxPlayers, teams, teamId);
+		(void)maxPlayers;
+		(void)teams;
+		(void)teamId;
+	}
+
 	bool StartSearch(SearchMode mode, const std::string& connectCode)
 	{
 		FORGLORY_DELEGATE_RET(StartSearch, mode, connectCode);

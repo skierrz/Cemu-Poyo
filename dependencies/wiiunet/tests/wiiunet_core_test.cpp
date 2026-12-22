@@ -639,6 +639,7 @@ SyntheticMem2 make_synthetic_smash4_mem(uint32_t heap_shift) {
     m.add_region(kGlobalGameStateAddr, kGlobalGameStateLen);
     m.add_region(kMasterRngAddr, kMasterRngSize);
     m.add_region(kNwSndRngAddr, 16u);
+    m.add_region(kMatchFrameCounterAddr, 16u);
     m.add_region(kMatchResultPortsBase, 8u * kMatchResultPortStride + 0x100u);
     m.add_region(kMatchResultNoContestAddr, 16u);
     m.add_region(kFighterManagerPtrAddr, 16u);
@@ -663,11 +664,17 @@ SyntheticMem2 make_synthetic_smash4_mem(uint32_t heap_shift) {
     m.add_region(mod0_base, 0x1000u);
     m.add_region(mod1_base, 0x1000u);
 
-    // Populate identical semantic gameplay values
-    m.write_be32(kGlobalGameStateAddr + 0x10u, 0x12345678u);
-    m.write_be32(kMasterRngAddr + 0x00u, 0xCAFEBABEu); // Slot 0
-    m.write_be32(kMasterRngAddr + 0x30u, 0x11111111u + heap_shift); // Slot 3 (BGM: intentionally differs!)
-    m.write_be32(kNwSndRngAddr, 0x0BADC0DEu);
+    // Populate identical semantic gameplay values; deliberately vary Slot 1 (cosmetic PRNG),
+    // Slot 3 (BGM PRNG), nw::snd audio LCG (0x1046D910), and platform/OS/ACT/VPAD bytes in 0x1042B980.
+    m.write_be32(kMatchFrameCounterAddr, 1234u);
+    m.write_be32(kGlobalGameStateAddr + 0x10u, 0x12345678u + heap_shift); // 0x1042B990 OS request counter
+    m.write_be32(kGlobalGameStateAddr + 0x5Cu, 0x22334455u + heap_shift); // 0x1042B9DC nn::act profile
+    m.write_be32(kGlobalGameStateAddr + 0x130u, 0x33445566u + heap_shift); // 0x1042BAB0 VPADControlMotor
+    m.write_be32(kMasterRngAddr + 0x00u, 0xCAFEBABEu); // Slot 0 (Gameplay PRNG)
+    m.write_be32(kMasterRngAddr + 0x10u, 0x22222222u + heap_shift); // Slot 1 (Cosmetic PRNG: ignored)
+    m.write_be32(kMasterRngAddr + 0x20u, 0x33333333u); // Slot 2 (Sub-Mode PRNG)
+    m.write_be32(kMasterRngAddr + 0x30u, 0x11111111u + heap_shift); // Slot 3 (BGM: ignored)
+    m.write_be32(kNwSndRngAddr, 0x0BADC0DEu + heap_shift); // nw::snd audio LCG (ignored)
 
     uint8_t stocks = 2u;
     uint8_t status = 1u;
@@ -743,9 +750,20 @@ void test_crossplay_digest_v2_and_seed() {
     CHECK(!diff_rng.global_mismatch);
     CHECK(diff_rng.fighter_mismatch_mask == 0u);
 
-    // 2. Mutate GlobalGameState -> global_mismatch ONLY
+    // 1b. Verify Slot 1 cosmetic PRNG, nw::snd audio LCG, and 0x1042B980 OS/ACT/VPAD mutations are IGNORED.
+    SyntheticMem2 mem_noise = mem_cemu;
+    mem_noise.write_be32(kMasterRngAddr + 0x10u, 0xFEEDFACEu);
+    mem_noise.write_be32(kNwSndRngAddr, 0x13579BDFu);
+    mem_noise.write_be32(kGlobalGameStateAddr + 0x10u, 0x99999999u);
+    mem_noise.write_be32(kGlobalGameStateAddr + 0x5Cu, 0x88888888u);
+    mem_noise.write_be32(kGlobalGameStateAddr + 0x130u, 0x77777777u);
+    const CrossplayDigestV2 d_noise = compute_crossplay_digest_v2(
+        [&](uint32_t a, uint32_t n, uint8_t* dst) { return mem_noise.read(a, n, dst); }, tb);
+    CHECK(d_sm4sh == d_noise);
+
+    // 2. Mutate MatchFrameCounter (0x10470D14) -> global_mismatch ONLY
     SyntheticMem2 mem_glob = mem_cemu;
-    mem_glob.write_be32(kGlobalGameStateAddr + 0x10u, 0x99999999u);
+    mem_glob.write_be32(kMatchFrameCounterAddr, 9999u);
     const CrossplayDigestV2 d_glob = compute_crossplay_digest_v2(
         [&](uint32_t a, uint32_t n, uint8_t* dst) { return mem_glob.read(a, n, dst); }, tb);
     const CrossplayDigestDiff diff_glob = diff_crossplay_digests(d_sm4sh, d_glob);
@@ -753,6 +771,18 @@ void test_crossplay_digest_v2_and_seed() {
     CHECK(!diff_glob.rng_mismatch);
     CHECK(diff_glob.global_mismatch);
     CHECK(diff_glob.fighter_mismatch_mask == 0u);
+
+    // 2b. Mutate MatchResult stocks -> global_mismatch ONLY
+    SyntheticMem2 mem_stocks = mem_cemu;
+    const uint8_t one_stock = 1u;
+    mem_stocks.write(kMatchResultPortsBase + kMatchResultStocksOff, &one_stock, 1u);
+    const CrossplayDigestV2 d_stocks = compute_crossplay_digest_v2(
+        [&](uint32_t a, uint32_t n, uint8_t* dst) { return mem_stocks.read(a, n, dst); }, tb);
+    const CrossplayDigestDiff diff_stocks = diff_crossplay_digests(d_sm4sh, d_stocks);
+    CHECK(!diff_stocks.identical);
+    CHECK(diff_stocks.global_mismatch);
+    CHECK(!diff_stocks.rng_mismatch);
+    CHECK(diff_stocks.fighter_mismatch_mask == 0u);
 
     // 3. Mutate Fighter 1 damage -> fighter_mismatch_mask == 0x02 ONLY
     SyntheticMem2 mem_f1 = mem_cemu;

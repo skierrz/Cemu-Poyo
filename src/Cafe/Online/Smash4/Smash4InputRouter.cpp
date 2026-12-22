@@ -181,7 +181,7 @@ namespace Smash4Online
 			g_resetInputEdgesMask.store(0x07u, std::memory_order_release);
 			if (kind == CodePromptKind::WithFriendsMenu)
 			{
-				g_withFriendsCursor = std::clamp(g_withFriendsCursor, 0, 2);
+				g_withFriendsCursor = std::clamp(g_withFriendsCursor, 0, 3);
 			}
 			else if (kind == CodePromptKind::DirectConnectCode || kind == CodePromptKind::JoinRoomCode || kind == CodePromptKind::RulesetCode)
 			{
@@ -381,12 +381,47 @@ namespace Smash4Online
 				g_cssReadyBannerShown = false;
 			}
 			EnsureBrawlOnlineCoreInit();
+			BrawlOnlineCore::SetDirectSearchOptions(2u, false, 0xFFu);
 			UpdateOnlineCssMsbtOverrides();
 			WriteBE32(kVaGlobalModeId, 0x01u);
 			if (!envCode.empty())
 				StartMatchmaking(BrawlOnlineCore::SearchMode::Direct, envCode);
 			g_pendingReplaceSceneNameVa.store(kVaMeleeLocalSeqSceneName, std::memory_order_release);
 			cemuLog_log(LogType::Force, "[Smash4OnlineUI] With Friends -> Direct 1v1 -> jumping to Direct CSS (idle={})",
+				envCode.empty() ? 1 : 0);
+		}
+		else if (optionIndex == 3)
+		{
+			// Non-Room Direct 2v2 (shared connect code, 4P Teams):
+			// Jump into Direct CSS with 4P Teams direct search options armed.
+			std::string envCode;
+			if (const char* dc = std::getenv("CEMU_BRAWL_ONLINE_DIRECT_CODE"); dc && dc[0])
+				envCode = dc;
+			{
+				std::lock_guard lk(g_mtx);
+				g_codePrompt = CodePromptKind::None;
+				g_codePromptError.clear();
+				g_onlineCssSession = true;
+				g_onCssLive = false;
+				g_cssAutoJoinedThisEntry = false;
+				g_onlineCssLock = false;
+				g_roomBarFocused = false;
+				g_roomLocalReady = false;
+				g_inRoomSessionMode = false;
+				g_inTwosPartyMode = false;
+				g_activeSearchMode = BrawlOnlineCore::SearchMode::Direct;
+				g_activeConnectCode = envCode;
+				g_cssBoundLumenTexts.clear();
+				g_cssReadyBannerShown = false;
+			}
+			EnsureBrawlOnlineCoreInit();
+			BrawlOnlineCore::SetDirectSearchOptions(4u, true, 0xFFu);
+			UpdateOnlineCssMsbtOverrides();
+			WriteBE32(kVaGlobalModeId, 0x01u);
+			if (!envCode.empty())
+				StartMatchmaking(BrawlOnlineCore::SearchMode::Direct, envCode);
+			g_pendingReplaceSceneNameVa.store(kVaMeleeLocalSeqSceneName, std::memory_order_release);
+			cemuLog_log(LogType::Force, "[Smash4OnlineUI] With Friends -> Direct 2v2 -> jumping to Direct 2v2 CSS (idle={})",
 				envCode.empty() ? 1 : 0);
 		}
 		else if (optionIndex == 1)
@@ -912,8 +947,8 @@ namespace Smash4Online
 						int cur = 0;
 						{
 							std::lock_guard lk(g_mtx);
-							if (dirStep & kBtnUp) g_withFriendsCursor = (g_withFriendsCursor + 2) % 3;
-							else if (dirStep & kBtnDown) g_withFriendsCursor = (g_withFriendsCursor + 1) % 3;
+							if (dirStep & kBtnUp) g_withFriendsCursor = (g_withFriendsCursor + 3) % 4;
+							else if (dirStep & kBtnDown) g_withFriendsCursor = (g_withFriendsCursor + 1) % 4;
 							cur = g_withFriendsCursor;
 						}
 						if (edgePress & (kBtnA | kBtnPlus))
