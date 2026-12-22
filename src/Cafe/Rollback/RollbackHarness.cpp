@@ -714,6 +714,11 @@ namespace RollbackHarness
 
 			if (cmd == "online_status")
 			{
+				if (const auto pluginRes = OnlinePlugin::HandleHarnessCommand(cmd, args, res, errOut);
+				    pluginRes != OnlinePlugin::HarnessResult::Unhandled)
+				{
+					return pluginRes == OnlinePlugin::HarnessResult::Ok;
+				}
 				res = BrawlOnline::GetOnlineStatusJson();
 				return true;
 			}

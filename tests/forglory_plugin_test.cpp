@@ -206,7 +206,8 @@ int main()
 
 	smash4_online::OnlineSession session(host);
 	assert(session.on_title_loaded());
-	assert(session.last_hook_report().installed == 103u);
+	assert(session.last_hook_report().installed >= 103u);
+	assert(session.last_hook_report().installed == session.last_hook_report().total_specs);
 
 	// Vanilla must hard-lock GC Trigger Fix OFF even when requested.
 	session.set_gc_trigger_fix_requested(true);
@@ -245,6 +246,7 @@ int main()
 	assert((outGc.buttons & GameCube::BTN_L) != 0u);
 	assert(outGc.triggerL == 120u);
 
-	std::printf("CemuForGloryPluginTest: ALL PASSED (103 hooks, Vanilla GC lock, 8B crossplay wire)\n");
+	std::printf("CemuForGloryPluginTest: ALL PASSED (%u hooks, Vanilla GC lock, 8B crossplay wire)\n",
+		session.last_hook_report().installed);
 	return 0;
 }

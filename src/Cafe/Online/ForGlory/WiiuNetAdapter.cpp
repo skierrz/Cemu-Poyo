@@ -318,7 +318,7 @@ namespace Rollback
 			rcfg.match_id = m_cfg.relayRoomId ? m_cfg.relayRoomId : m_cfg.sessionId;
 			rcfg.relay_token = m_cfg.relayToken;
 			rcfg.relay_expiry_s = m_cfg.relayExpiryS;
-			rcfg.connect_token = m_cfg.relayToken;
+			rcfg.connect_token = (m_cfg.connectToken != 0u) ? m_cfg.connectToken : m_cfg.relayToken;
 			rcfg.local_slot = m_cfg.localSlot;
 			rcfg.num_players = std::clamp(m_cfg.numPlayers, 2, wiiunet::kMaxPlayers);
 
@@ -1037,6 +1037,7 @@ namespace Rollback
 	void WiiuNetAdapter::PreparePreservedTransportForFrame0() noexcept
 	{
 		m_nextFrameWallUs = NowUs();
+		m_frame0BarrierPending = true;
 		m_disconnected.store(false, std::memory_order_release);
 		m_stopRequested.store(false, std::memory_order_release);
 	}

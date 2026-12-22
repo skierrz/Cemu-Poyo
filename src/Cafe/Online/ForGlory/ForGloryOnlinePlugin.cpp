@@ -1,6 +1,6 @@
 // Thin Cemu-Poyo adapter mounting shared libs/smash4_online/ behind OnlinePlugin::IPlugin
-// and routing 4Glory rollback transport through libwiiunet (SM4R relay + 4glory-jit crossplay).
-// Zero edits to Poyo JIT, RollbackCow, Cafe OS HLE, IOSU, or Bella's BrawlOnline plugin.
+// and routing 4Glory matchmaking + rollback transport through libwiiunet (SM4R relay + crossplay).
+// Zero edits to Poyo JIT, RollbackCow, Cafe OS HLE, IOSU, or BrawlOnline/Smash4 plugins.
 
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
@@ -20,9 +20,14 @@
 #include "config/LaunchSettings.h"
 
 #include "smash4_online/adapters/engine_adapter_contract.h"
+#include "smash4_online/guest_layout.h"
+#include "smash4_online/hook_registry.h"
 #include "smash4_online/host.h"
+#include "smash4_online/matchmaking_client.h"
 #include "smash4_online/online_session.h"
+#include "smash4_online/wave1_policy.h"
 #include "wiiunet/smash4/hpad_policy.h"
+#include "wiiunet/udp_socket.h"
 
 #include <imgui.h>
 #include <picojson.h>
@@ -30,28 +35,28 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
 
 #ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+#include <process.h>
 #include <winhttp.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace ForGloryOnline
@@ -61,6 +66,36 @@ namespace ForGloryOnline
 		constexpr uint32_t kScratchPoolBase = 0x01810000u;
 		constexpr uint32_t kScratchPoolEnd = 0x01840000u; // 192 KiB inside CoW-excluded CODE_CAVE
 		constexpr size_t kMaxHookSlots = 256u;
+		constexpr const char* kDefaultMmHost = "mm.4glory.gg";
+		constexpr uint16_t kDefaultMmPort = 43113u;
+		constexpr uint64_t kIpcPollIntervalFrames = 15u;
+		constexpr uint64_t kRoomStartRetryMs = 500u;
+		constexpr uint64_t kRoomStartInitialDelayMs = 800u;
+
+		// Verified USA v304 guest menu & scene transition addresses (all sig4-gated fail-closed).
+		constexpr uint32_t kVaMenuButtonOpenView = 0x029ACE04u;
+		constexpr uint32_t kVaMenuBtnSeqUpdate = 0x029AD320u;
+		constexpr uint32_t kVaMenuViewUpdate = 0x029ABDF0u;
+		constexpr uint32_t kVaMenuViewOnDecideSlot = 0x029ABBE8u;
+		constexpr uint32_t kVaMenuViewSetActive = 0x029ABF58u;
+		constexpr uint32_t kVaMenuBtnSeqExitState = 0x029AD5C0u;
+		constexpr uint32_t kVaMenuLayoutIdleState = 0x0299F7A0u;
+		constexpr uint32_t kVaSceneRequestSetName = 0x033FD92Cu;
+		constexpr uint32_t kVaSceneManagerPopScene = 0x033BA150u;
+		constexpr uint32_t kVaStateMachineRequestState = 0x03400188u;
+		constexpr uint32_t kVaMenuSequenceSceneName = 0x10004590u;
+		constexpr uint32_t kVaMeleeLocalSeqSceneName = 0x100CCB20u;
+		constexpr uint32_t kVtblMenuViewWifiScene = 0x1010F20Cu;
+		constexpr uint32_t kVtblMenuViewWifiOtherScene = 0x1010F05Cu;
+
+		constexpr std::array<uint32_t, 4> kSigMenuButtonOpenView = { 0x9421FFF0u, 0x7C0802A6u, 0xBFC10008u, 0x90010014u };
+		constexpr std::array<uint32_t, 4> kSigMenuBtnSeqUpdate = { 0x9421FFE8u, 0xBFA1000Cu, 0x7C0802A6u, 0x9001001Cu };
+		constexpr std::array<uint32_t, 4> kSigMenuViewUpdate = { 0x7C0802A6u, 0x9421FFF0u, 0xBFC10008u, 0x90010014u };
+		constexpr std::array<uint32_t, 4> kSigMenuViewOnDecideSlot = { 0x9421FFE8u, 0xBF810008u, 0x7C0802A6u, 0x7C7C1B78u };
+		constexpr std::array<uint32_t, 4> kSigMenuViewSetActive = { 0x9421FFE0u, 0xBFA10014u, 0x7C0802A6u, 0x7C7E1B78u };
+		constexpr std::array<uint32_t, 4> kSigSceneRequestSetName = { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u };
+		constexpr std::array<uint32_t, 4> kSigSceneManagerPopScene = { 0x81830044u, 0x880C0051u, 0x2C000000u, 0x4C820020u };
+		constexpr std::array<uint32_t, 4> kSigStateMachineRequestState = { 0x80030040u, 0x540C103Au, 0x7C8C192Eu, 0x4BFFFFE8u };
 
 		const char* LookupEnv4Glory(const char* suffix) noexcept
 		{
@@ -75,9 +110,42 @@ namespace ForGloryOnline
 			return nullptr;
 		}
 
-		bool ParseHexSha256(std::string_view hex, std::array<uint8_t, 32>& out) noexcept
+		bool ParseEnvBool4Glory(const char* suffix, bool defaultVal) noexcept
 		{
-			if (hex.size() != 64u)
+			const char* raw = LookupEnv4Glory(suffix);
+			bool out = defaultVal;
+			if (smash4_online::parse_bool_flag(raw, out))
+				return out;
+			return defaultVal;
+		}
+
+		std::string ToLowerAscii(std::string_view s)
+		{
+			std::string out;
+			out.reserve(s.size());
+			for (unsigned char c : s)
+				out.push_back(static_cast<char>(std::tolower(c)));
+			return out;
+		}
+
+		std::string TrimAscii(std::string_view s)
+		{
+			size_t b = 0u;
+			while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b])))
+				++b;
+			size_t e = s.size();
+			while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1u])))
+				--e;
+			return std::string(s.substr(b, e - b));
+		}
+
+		bool ParseHexSha256(std::string_view hexRaw, std::array<uint8_t, 32>& out) noexcept
+		{
+			while (!hexRaw.empty() && std::isspace(static_cast<unsigned char>(hexRaw.front())))
+				hexRaw.remove_prefix(1u);
+			while (!hexRaw.empty() && std::isspace(static_cast<unsigned char>(hexRaw.back())))
+				hexRaw.remove_suffix(1u);
+			if (hexRaw.size() != 64u)
 				return false;
 			auto hexNib = [](char c) noexcept -> int {
 				if (c >= '0' && c <= '9') return c - '0';
@@ -87,13 +155,173 @@ namespace ForGloryOnline
 			};
 			for (size_t i = 0; i < 32u; ++i)
 			{
-				const int hi = hexNib(hex[i * 2u]);
-				const int lo = hexNib(hex[i * 2u + 1u]);
+				const int hi = hexNib(hexRaw[i * 2u]);
+				const int lo = hexNib(hexRaw[i * 2u + 1u]);
 				if (hi < 0 || lo < 0)
 					return false;
 				out[i] = static_cast<uint8_t>((hi << 4) | lo);
 			}
 			return true;
+		}
+
+		std::string FormatHexSha256(const std::array<uint8_t, 32>& digest)
+		{
+			static constexpr char kHex[] = "0123456789abcdef";
+			std::string out(64u, '0');
+			for (size_t i = 0; i < 32u; ++i)
+			{
+				out[i * 2u] = kHex[(digest[i] >> 4) & 0x0Fu];
+				out[i * 2u + 1u] = kHex[digest[i] & 0x0Fu];
+			}
+			return out;
+		}
+
+		bool ParseHostPort(std::string_view raw, std::string& hostOut, uint16_t& portOut, uint16_t defaultPort)
+		{
+			std::string s = TrimAscii(raw);
+			if (s.empty())
+				return false;
+			if (s.rfind("udp://", 0) == 0)
+				s.erase(0, 6);
+			else if (s.rfind("http://", 0) == 0)
+				s.erase(0, 7);
+			else if (s.rfind("https://", 0) == 0)
+				s.erase(0, 8);
+			if (const size_t slash = s.find('/'); slash != std::string::npos)
+				s.erase(slash);
+			if (s.empty())
+				return false;
+
+			if (s.front() == '[')
+			{
+				const size_t close = s.find(']');
+				if (close == std::string::npos)
+					return false;
+				hostOut = s.substr(1u, close - 1u);
+				portOut = defaultPort;
+				if (close + 1u < s.size() && s[close + 1u] == ':')
+				{
+					const unsigned long p = std::strtoul(s.c_str() + close + 2u, nullptr, 10);
+					if (p > 0ul && p <= 65535ul)
+						portOut = static_cast<uint16_t>(p);
+				}
+				return !hostOut.empty();
+			}
+
+			const size_t colon = s.rfind(':');
+			if (colon != std::string::npos && s.find(':') == colon)
+			{
+				hostOut = s.substr(0u, colon);
+				const unsigned long p = std::strtoul(s.c_str() + colon + 1u, nullptr, 10);
+				portOut = (p > 0ul && p <= 65535ul) ? static_cast<uint16_t>(p) : defaultPort;
+				return !hostOut.empty();
+			}
+
+			hostOut = s;
+			portOut = defaultPort;
+			return true;
+		}
+
+		uint64_t GenerateUniqueClientId(std::string_view uid, std::string_view tag) noexcept
+		{
+			uint64_t h = 14695981039346656037ull;
+			auto mixByte = [&h](uint8_t b) noexcept {
+				h ^= b;
+				h *= 1099511628211ull;
+			};
+			auto mixU64 = [&mixByte](uint64_t v) noexcept {
+				for (int i = 0; i < 8; ++i)
+					mixByte(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+			};
+			const uint64_t nowNs = static_cast<uint64_t>(
+				std::chrono::steady_clock::now().time_since_epoch().count());
+			const uint64_t wallNs = static_cast<uint64_t>(
+				std::chrono::system_clock::now().time_since_epoch().count());
+#ifdef _WIN32
+			const uint64_t pid = static_cast<uint64_t>(::_getpid());
+#else
+			const uint64_t pid = static_cast<uint64_t>(::getpid());
+#endif
+			mixU64(nowNs);
+			mixU64(wallNs);
+			mixU64(pid);
+			mixU64(reinterpret_cast<uintptr_t>(&uid));
+			for (unsigned char c : uid)
+				mixByte(c);
+			for (unsigned char c : tag)
+				mixByte(c);
+			return (h != 0ull) ? h : (0x4647000000000001ull ^ pid);
+		}
+
+		uint64_t Fnv1aBytes(const uint8_t* data, size_t len) noexcept
+		{
+			uint64_t h = 14695981039346656037ull;
+			for (size_t i = 0; i < len; ++i)
+			{
+				h ^= data[i];
+				h *= 1099511628211ull;
+			}
+			return h;
+		}
+
+		bool ReadGuestCString(uint32_t va, std::string& out, size_t maxLen = 64u) noexcept
+		{
+			out.clear();
+			if (va < 0x01000000u || !memory_isAddressRangeAccessible(va, 1u))
+				return false;
+			out.reserve(std::min<size_t>(maxLen, 64u));
+			for (size_t i = 0; i < maxLen; ++i)
+			{
+				if (!memory_isAddressRangeAccessible(va + static_cast<uint32_t>(i), 1u))
+					return false;
+				const char c = static_cast<char>(*memory_getPointerFromVirtualOffset(va + static_cast<uint32_t>(i)));
+				if (c == '\0')
+					return true;
+				out.push_back(c);
+			}
+			return true;
+		}
+
+		uint32_t ReadGuestBE32(uint32_t va) noexcept
+		{
+			if (va < 0x01000000u || !memory_isAddressRangeAccessible(va, 4u))
+				return 0u;
+			const uint8_t* p = memory_getPointerFromVirtualOffset(va);
+			return (static_cast<uint32_t>(p[0]) << 24) |
+			       (static_cast<uint32_t>(p[1]) << 16) |
+			       (static_cast<uint32_t>(p[2]) << 8) |
+			       static_cast<uint32_t>(p[3]);
+		}
+
+		void WriteGuestU8(uint32_t va, uint8_t v) noexcept
+		{
+			if (va < 0x01000000u || !memory_isAddressRangeAccessible(va, 1u))
+				return;
+			uint8_t* p = memory_getPointerFromVirtualOffset(va);
+			Rollback::EnsureWritable(p, 1u);
+			*p = v;
+		}
+
+		void WriteGuestBE16(uint32_t va, uint16_t v) noexcept
+		{
+			if (va < 0x01000000u || !memory_isAddressRangeAccessible(va, 2u))
+				return;
+			uint8_t* p = memory_getPointerFromVirtualOffset(va);
+			Rollback::EnsureWritable(p, 2u);
+			p[0] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+			p[1] = static_cast<uint8_t>(v & 0xFFu);
+		}
+
+		void WriteGuestBE32(uint32_t va, uint32_t v) noexcept
+		{
+			if (va < 0x01000000u || !memory_isAddressRangeAccessible(va, 4u))
+				return;
+			uint8_t* p = memory_getPointerFromVirtualOffset(va);
+			Rollback::EnsureWritable(p, 4u);
+			p[0] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+			p[1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+			p[2] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+			p[3] = static_cast<uint8_t>(v & 0xFFu);
 		}
 
 		uint8_t ClampRetailTriggerByte(uint8_t raw) noexcept
@@ -116,6 +344,421 @@ namespace ForGloryOnline
 			std::memcpy(&out, blob.data.data(), sizeof(out));
 			return out;
 		}
+
+		bool ParseQueueModeFromName(std::string_view raw, smash4_online::MatchQueueMode& modeOut, uint8_t& maxPlayersOut) noexcept
+		{
+			const std::string s = ToLowerAscii(TrimAscii(raw));
+			if (s.empty() || s == "unranked" || s == "unranked_1v1" || s == "for_glory_1v1" || s == "1v1")
+			{
+				modeOut = smash4_online::MatchQueueMode::kForGlory1v1;
+				maxPlayersOut = 2u;
+				return true;
+			}
+			if (s == "ranked" || s == "ranked_1v1")
+			{
+				modeOut = smash4_online::MatchQueueMode::kRanked1v1;
+				maxPlayersOut = 2u;
+				return true;
+			}
+			if (s == "for_glory_team" || s == "unranked_2v2" || s == "2v2" || s == "teams")
+			{
+				modeOut = smash4_online::MatchQueueMode::kForGloryTeam;
+				maxPlayersOut = 4u;
+				return true;
+			}
+			if (s == "for_glory_smash" || s == "unranked_ffa" || s == "ffa")
+			{
+				modeOut = smash4_online::MatchQueueMode::kForGlorySmash;
+				maxPlayersOut = 4u;
+				return true;
+			}
+			if (s == "for_fun_smash" || s == "casual_ffa")
+			{
+				modeOut = smash4_online::MatchQueueMode::kForFunSmash;
+				maxPlayersOut = 4u;
+				return true;
+			}
+			if (s == "for_fun_team" || s == "casual_2v2")
+			{
+				modeOut = smash4_online::MatchQueueMode::kForFunTeam;
+				maxPlayersOut = 4u;
+				return true;
+			}
+			if (s == "direct")
+			{
+				modeOut = smash4_online::MatchQueueMode::kDirect;
+				maxPlayersOut = 2u;
+				return true;
+			}
+			return false;
+		}
+
+		struct UserJsonEndpoints
+		{
+			std::string mmHost;
+			uint16_t mmPort = 0u;
+			std::string relayHost;
+			uint16_t relayPort = 0u;
+			std::string region;
+		};
+
+		void ParseUserJsonEndpoints(const std::filesystem::path& userJsonPath, UserJsonEndpoints& out)
+		{
+			out = UserJsonEndpoints{};
+			std::error_code ec;
+			if (userJsonPath.empty() || !std::filesystem::is_regular_file(userJsonPath, ec))
+				return;
+			std::ifstream f(userJsonPath, std::ios::in | std::ios::binary);
+			if (!f.is_open())
+				return;
+			std::ostringstream ss;
+			ss << f.rdbuf();
+			picojson::value root;
+			if (!picojson::parse(root, ss.str()).empty() || !root.is<picojson::object>())
+				return;
+			const auto& obj = root.get<picojson::object>();
+			auto getStr = [&](const char* k) -> std::string {
+				auto it = obj.find(k);
+				return (it != obj.end() && it->second.is<std::string>()) ? TrimAscii(it->second.get<std::string>()) : std::string{};
+			};
+			auto getU16 = [&](const char* k) -> uint16_t {
+				auto it = obj.find(k);
+				if (it != obj.end() && it->second.is<double>())
+				{
+					const double v = it->second.get<double>();
+					if (v > 0.0 && v <= 65535.0)
+						return static_cast<uint16_t>(v);
+				}
+				return 0u;
+			};
+
+			out.mmHost = getStr("mmHost");
+			if (out.mmHost.empty())
+				out.mmHost = getStr("mm_host");
+			out.mmPort = getU16("mmPort");
+			if (out.mmPort == 0u)
+				out.mmPort = getU16("mm_port");
+
+			out.relayHost = getStr("relayHost");
+			if (out.relayHost.empty())
+				out.relayHost = getStr("relay_host");
+			out.relayPort = getU16("relayPort");
+			if (out.relayPort == 0u)
+				out.relayPort = getU16("relay_port");
+			out.region = getStr("region");
+
+			if (auto it = obj.find("relays"); it != obj.end() && it->second.is<picojson::array>())
+			{
+				for (const auto& entry : it->second.get<picojson::array>())
+				{
+					if (!entry.is<picojson::object>())
+						continue;
+					const auto& ro = entry.get<picojson::object>();
+					auto rHost = ro.find("host");
+					auto rPort = ro.find("port");
+					auto rReg = ro.find("region");
+					if (out.relayHost.empty() && rHost != ro.end() && rHost->second.is<std::string>() &&
+					    rPort != ro.end() && rPort->second.is<double>())
+					{
+						const double pv = rPort->second.get<double>();
+						if (pv > 0.0 && pv <= 65535.0)
+						{
+							out.relayHost = TrimAscii(rHost->second.get<std::string>());
+							out.relayPort = static_cast<uint16_t>(pv);
+						}
+					}
+					if (out.region.empty() && rReg != ro.end() && rReg->second.is<std::string>())
+						out.region = TrimAscii(rReg->second.get<std::string>());
+				}
+			}
+		}
+
+		// ---- Non-Blocking UDP Socket for SM4M Matchmaking ----
+		class NonBlockingMmSocket
+		{
+		public:
+			NonBlockingMmSocket() = default;
+			~NonBlockingMmSocket() { Close(); }
+
+			NonBlockingMmSocket(const NonBlockingMmSocket&) = delete;
+			NonBlockingMmSocket& operator=(const NonBlockingMmSocket&) = delete;
+
+			bool ConfigureEndpoint(const std::string& host, uint16_t port)
+			{
+				const std::string cleanHost = TrimAscii(host);
+				if (cleanHost.empty() || port == 0u)
+					return false;
+				if (m_host == cleanHost && m_port == port && m_sock != wiiunet::udp::kBadSock && m_peerResolved)
+					return true;
+				Close();
+				m_host = cleanHost;
+				m_port = port;
+				return EnsureOpen();
+			}
+
+			bool EnsureOpen()
+			{
+				if (m_sock != wiiunet::udp::kBadSock && m_peerResolved)
+					return true;
+				if (m_host.empty() || m_port == 0u)
+					return false;
+
+				wiiunet::udp::ensure_wsa();
+				std::memset(&m_peerAddr, 0, sizeof(m_peerAddr));
+				m_peerAddrLen = 0;
+				m_peerResolved = false;
+
+				const std::string unbracketed = wiiunet::udp::strip_ipv6_brackets(m_host);
+				if (wiiunet::udp::is_numeric_ipv4(unbracketed))
+				{
+					auto* sin = reinterpret_cast<sockaddr_in*>(&m_peerAddr);
+					sin->sin_family = AF_INET;
+					sin->sin_port = htons(m_port);
+					if (inet_pton(AF_INET, unbracketed.c_str(), &sin->sin_addr) == 1)
+					{
+						m_family = AF_INET;
+						m_peerAddrLen = static_cast<wiiunet::udp::SockLen>(sizeof(sockaddr_in));
+						m_peerResolved = true;
+					}
+				}
+				else if (wiiunet::udp::is_numeric_ipv6(m_host))
+				{
+					auto* sin6 = reinterpret_cast<sockaddr_in6*>(&m_peerAddr);
+					sin6->sin6_family = AF_INET6;
+					sin6->sin6_port = htons(m_port);
+					if (inet_pton(AF_INET6, unbracketed.c_str(), &sin6->sin6_addr) == 1)
+					{
+						m_family = AF_INET6;
+						m_peerAddrLen = static_cast<wiiunet::udp::SockLen>(sizeof(sockaddr_in6));
+						m_peerResolved = true;
+					}
+				}
+				else
+				{
+					addrinfo hints{};
+					hints.ai_family = AF_UNSPEC;
+					hints.ai_socktype = SOCK_DGRAM;
+					hints.ai_protocol = IPPROTO_UDP;
+					char portBuf[16]{};
+					std::snprintf(portBuf, sizeof(portBuf), "%u", static_cast<unsigned>(m_port));
+					addrinfo* res = nullptr;
+					if (getaddrinfo(unbracketed.c_str(), portBuf, &hints, &res) == 0 && res)
+					{
+						addrinfo* chosen = nullptr;
+						for (addrinfo* p = res; p; p = p->ai_next)
+						{
+							if (p->ai_family == AF_INET)
+							{
+								chosen = p;
+								break;
+							}
+						}
+						if (!chosen)
+							chosen = res;
+						if (chosen->ai_addrlen <= sizeof(m_peerAddr))
+						{
+							std::memcpy(&m_peerAddr, chosen->ai_addr, chosen->ai_addrlen);
+							m_peerAddrLen = static_cast<wiiunet::udp::SockLen>(chosen->ai_addrlen);
+							m_family = chosen->ai_family;
+							m_peerResolved = true;
+						}
+						freeaddrinfo(res);
+					}
+				}
+
+				if (!m_peerResolved)
+					return false;
+
+				m_sock = ::socket(m_family, SOCK_DGRAM, IPPROTO_UDP);
+				if (m_sock == wiiunet::udp::kBadSock)
+				{
+					m_peerResolved = false;
+					return false;
+				}
+				wiiunet::udp::set_nonblocking(m_sock);
+				wiiunet::udp::disable_connreset(m_sock);
+				wiiunet::udp::disable_sigpipe(m_sock);
+
+				if (m_family == AF_INET)
+				{
+					sockaddr_in bindAddr{};
+					bindAddr.sin_family = AF_INET;
+					bindAddr.sin_addr.s_addr = htonl(INADDR_ANY);
+					bindAddr.sin_port = 0;
+					(void)::bind(m_sock, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr));
+				}
+				else if (m_family == AF_INET6)
+				{
+					sockaddr_in6 bindAddr6{};
+					bindAddr6.sin6_family = AF_INET6;
+					bindAddr6.sin6_addr = in6addr_any;
+					bindAddr6.sin6_port = 0;
+					(void)::bind(m_sock, reinterpret_cast<const sockaddr*>(&bindAddr6), sizeof(bindAddr6));
+				}
+
+				m_localIpv4Be = DetectLocalIpv4ForTarget();
+				return true;
+			}
+
+			void Close() noexcept
+			{
+				if (m_sock != wiiunet::udp::kBadSock)
+				{
+					wiiunet::udp::close_sock(m_sock);
+					m_sock = wiiunet::udp::kBadSock;
+				}
+				m_peerResolved = false;
+			}
+
+			bool SendDatagram(const uint8_t* data, size_t len) noexcept
+			{
+				if (!data || len == 0u || !EnsureOpen())
+					return false;
+				const int sent = ::sendto(
+					m_sock,
+					reinterpret_cast<const char*>(data),
+					static_cast<int>(len),
+					wiiunet::udp::kSendNoSigPipeFlags,
+					reinterpret_cast<const sockaddr*>(&m_peerAddr),
+					m_peerAddrLen);
+				if (sent > 0)
+				{
+					++m_txCount;
+					return true;
+				}
+				return false;
+			}
+
+			bool RecvDatagram(uint8_t* buf, size_t cap, size_t& outLen) noexcept
+			{
+				outLen = 0u;
+				if (!buf || cap == 0u || m_sock == wiiunet::udp::kBadSock)
+					return false;
+				sockaddr_storage from{};
+				wiiunet::udp::SockLen fromLen = static_cast<wiiunet::udp::SockLen>(sizeof(from));
+				const int n = ::recvfrom(
+					m_sock,
+					reinterpret_cast<char*>(buf),
+					static_cast<int>(cap),
+					0,
+					reinterpret_cast<sockaddr*>(&from),
+					&fromLen);
+				if (n > 0)
+				{
+					outLen = static_cast<size_t>(n);
+					++m_rxCount;
+					return true;
+				}
+				return false;
+			}
+
+			const std::string& Host() const noexcept { return m_host; }
+			uint16_t Port() const noexcept { return m_port; }
+			uint32_t LocalIpv4Be() const noexcept { return m_localIpv4Be; }
+			uint64_t TxCount() const noexcept { return m_txCount; }
+			uint64_t RxCount() const noexcept { return m_rxCount; }
+			bool IsOpen() const noexcept { return m_sock != wiiunet::udp::kBadSock && m_peerResolved; }
+
+		private:
+			uint32_t DetectLocalIpv4ForTarget() const noexcept
+			{
+				if (m_family != AF_INET)
+					return 0u;
+				const auto* peer4 = reinterpret_cast<const sockaddr_in*>(&m_peerAddr);
+				const uint32_t peerNet = peer4->sin_addr.s_addr;
+				// Loopback target -> advertise 127.0.0.1 in network byte order (0x0100007F).
+				if ((peerNet & 0xFFu) == 127u)
+					return peerNet;
+				wiiunet::udp::UdpSock probe = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+				if (probe == wiiunet::udp::kBadSock)
+					return 0u;
+				uint32_t localNet = 0u;
+				if (::connect(probe, reinterpret_cast<const sockaddr*>(peer4), sizeof(sockaddr_in)) == 0)
+				{
+					sockaddr_in local{};
+					wiiunet::udp::SockLen len = static_cast<wiiunet::udp::SockLen>(sizeof(local));
+					if (::getsockname(probe, reinterpret_cast<sockaddr*>(&local), &len) == 0)
+						localNet = local.sin_addr.s_addr;
+				}
+				wiiunet::udp::close_sock(probe);
+				return localNet;
+			}
+
+			wiiunet::udp::UdpSock m_sock = wiiunet::udp::kBadSock;
+			int m_family = AF_INET;
+			sockaddr_storage m_peerAddr{};
+			wiiunet::udp::SockLen m_peerAddrLen = 0;
+			bool m_peerResolved = false;
+			std::string m_host;
+			uint16_t m_port = 0u;
+			uint32_t m_localIpv4Be = 0u;
+			uint64_t m_txCount = 0u;
+			uint64_t m_rxCount = 0u;
+		};
+
+		// Reserves a unique local ephemeral UDP port so the port advertised to mm.exe
+		// matches the exact listenPort bound by WiiuNetAdapter::OpenSocket() with zero race.
+		class GameplayPortReservation
+		{
+		public:
+			GameplayPortReservation() = default;
+			~GameplayPortReservation() { Release(); }
+
+			uint16_t EnsureReserved() noexcept
+			{
+				if (m_sock != wiiunet::udp::kBadSock && m_port != 0u)
+					return m_port;
+				wiiunet::udp::ensure_wsa();
+				wiiunet::udp::UdpSock s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+				if (s == wiiunet::udp::kBadSock)
+					return 0u;
+				sockaddr_in addr{};
+				addr.sin_family = AF_INET;
+				addr.sin_addr.s_addr = htonl(INADDR_ANY);
+				addr.sin_port = 0;
+				if (::bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0)
+				{
+					wiiunet::udp::close_sock(s);
+					return 0u;
+				}
+				wiiunet::udp::SockLen len = static_cast<wiiunet::udp::SockLen>(sizeof(addr));
+				if (::getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len) != 0)
+				{
+					wiiunet::udp::close_sock(s);
+					return 0u;
+				}
+				m_sock = s;
+				m_port = ntohs(addr.sin_port);
+				return m_port;
+			}
+
+			uint16_t ReleaseForBind() noexcept
+			{
+				const uint16_t p = m_port;
+				if (m_sock != wiiunet::udp::kBadSock)
+				{
+					wiiunet::udp::close_sock(m_sock);
+					m_sock = wiiunet::udp::kBadSock;
+				}
+				return p;
+			}
+
+			void Release() noexcept
+			{
+				if (m_sock != wiiunet::udp::kBadSock)
+				{
+					wiiunet::udp::close_sock(m_sock);
+					m_sock = wiiunet::udp::kBadSock;
+				}
+				m_port = 0u;
+			}
+
+			uint16_t Port() const noexcept { return m_port; }
+
+		private:
+			wiiunet::udp::UdpSock m_sock = wiiunet::udp::kBadSock;
+			uint16_t m_port = 0u;
+		};
 
 		// ---- Hardened Async WinHTTP POST (System32 only, redirects disabled, zero token logging) ----
 		smash4_online::HttpPostResponse ExecuteHttpsPostBlocking(const smash4_online::HttpPostRequest& req)
@@ -275,6 +918,18 @@ namespace ForGloryOnline
 		class WiiuNetTransportBridge final : public Rollback::ITransportAdapter
 		{
 		public:
+			void SetPendingHandoverAuthMetadata(uint32_t matchId,
+			                                    uint32_t relayExpiryS,
+			                                    uint64_t connectToken,
+			                                    GameplayPortReservation* portReservation) noexcept
+			{
+				std::lock_guard lk(m_mtx);
+				m_pendingAuthMatchId = matchId;
+				m_pendingRelayExpiryS = relayExpiryS;
+				m_pendingConnectToken = connectToken;
+				m_portReservation = portReservation;
+			}
+
 			bool ConfigureHandover(const smash4_online::MatchHandoverPlan& plan, std::string* errOut)
 			{
 				std::lock_guard lk(m_mtx);
@@ -286,9 +941,17 @@ namespace ForGloryOnline
 				m_cfg.localDelay = std::clamp<int>(plan.input_delay, 0, 9);
 				m_cfg.maxRollback = std::clamp<int>(plan.max_rollback, 1, 12);
 				m_cfg.gcMode = true;
+				m_cfg.disconnectTimeoutUs = 15'000'000ull;
 				m_cfg.localSessionSeed = plan.session_seed;
 				m_cfg.explicitSessionSeed = (plan.session_seed != 0u);
 				m_cfg.contentManifestHash = plan.manifest_sha256;
+				if (m_pendingAuthMatchId == plan.match_id || m_pendingAuthMatchId == m_cfg.sessionId)
+				{
+					m_cfg.relayExpiryS = m_pendingRelayExpiryS;
+					m_cfg.connectToken = m_pendingConnectToken;
+				}
+				if (m_portReservation && m_portReservation->Port() != 0u)
+					m_cfg.listenPort = m_portReservation->Port();
 				m_gcSlotMask = static_cast<uint8_t>((1u << m_cfg.numPlayers) - 1u);
 				m_activeSlotMask = m_gcSlotMask;
 				m_remoteName.clear();
@@ -326,6 +989,11 @@ namespace ForGloryOnline
 					return false;
 				}
 				m_configured.store(true, std::memory_order_release);
+				cemuLog_log(LogType::Force,
+					"[ForGlory:Net] Handover configured (matchId={}, slot={}/{}, listenPort={}, directPeers={}, relay={}:{}, expiry={}, seed=0x{:016x})",
+					m_cfg.sessionId, m_cfg.localSlot, m_cfg.numPlayers, m_cfg.listenPort,
+					m_cfg.peers.size(), m_cfg.relayHost, m_cfg.relayPort, m_cfg.relayExpiryS,
+					m_cfg.localSessionSeed);
 				return true;
 			}
 
@@ -336,27 +1004,38 @@ namespace ForGloryOnline
 					std::lock_guard lk(m_mtx);
 					if (!m_configured.load(std::memory_order_acquire))
 						return false;
+					if (m_portReservation)
+					{
+						const uint16_t releasedPort = m_portReservation->ReleaseForBind();
+						if (releasedPort != 0u)
+							m_cfg.listenPort = releasedPort;
+					}
 					cfgCopy = m_cfg;
 					cfgCopy.handshakeTimeoutMs = static_cast<uint32_t>(std::clamp<uint64_t>(timeoutMs, 1000u, 30000u));
 				}
 				std::string err;
 				if (!m_adapter.Start(cfgCopy, err))
 				{
-					cemuLog_log(LogType::Force, "[ForGlory] WiiuNet Start failed: {}", err);
+					cemuLog_log(LogType::Force, "[ForGlory:Net] WiiuNet Start failed: {}", err);
 					return false;
 				}
+				m_savedFrame0 = false;
 				m_gcLocalPort = nsyshid::GameCubeAdapterDevice::DetectFirstConnectedPhysicalPort();
+				cemuLog_log(LogType::Force, "[ForGlory:Net] WiiuNet pre-match handshake CONNECTED (slot={}, boundPort={}, seed=0x{:016x})",
+					cfgCopy.localSlot, m_adapter.BoundPort(), m_adapter.Handshake().negotiated_session_seed);
 				return true;
 			}
 
 			void DisconnectHandover()
 			{
 				m_configured.store(false, std::memory_order_release);
+				m_savedFrame0 = false;
 				m_adapter.Shutdown();
 			}
 
 			bool ResetForNextMatch(uint32_t nextMatchIndex, uint64_t nextMatchSeed, bool isSaltyRunback)
 			{
+				m_savedFrame0 = false;
 				return m_adapter.ResetForNextMatchPreserveTransport(nextMatchIndex, nextMatchSeed, isSaltyRunback);
 			}
 
@@ -421,16 +1100,29 @@ namespace ForGloryOnline
 
 			bool StartSession(uint64_t /*localRamHash*/, uint64_t /*localThrHash*/, uint64_t timeoutMs) override
 			{
+				m_savedFrame0 = false;
+				m_stepDebugCount = 0u;
+				m_loggedStepFail = false;
 				if (m_adapter.IsConnected())
 				{
 					m_adapter.PreparePreservedTransportForFrame0();
+					cemuLog_log(LogType::Force, "[ForGlory:Net] StartSession(preserved=1, slot={}, curFrame={}, confFrame={}, disc={})",
+						m_cfg.localSlot, m_adapter.CurrentFrame(), m_adapter.ConfirmedFrame(),
+						m_adapter.IsDisconnected() ? 1 : 0);
 					return true;
 				}
-				return ConnectPreMatch(timeoutMs);
+				if (!ConnectPreMatch(timeoutMs))
+					return false;
+				m_adapter.ArmFrame0ReadyBarrier();
+				cemuLog_log(LogType::Force, "[ForGlory:Net] StartSession(preserved=0, slot={})", m_cfg.localSlot);
+				return true;
 			}
 
 			void StopSession(bool preserveTransport) override
 			{
+				m_savedFrame0 = false;
+				m_stepDebugCount = 0u;
+				m_loggedStepFail = false;
 				if (!preserveTransport)
 				{
 					m_configured.store(false, std::memory_order_release);
@@ -446,13 +1138,37 @@ namespace ForGloryOnline
 
 			bool StepSession(
 				const Rollback::PadInput& localInput,
-				const std::function<void(int32_t frame, uint32_t* checksumOut)>& /*onSave*/,
+				const std::function<void(int32_t frame, uint32_t* checksumOut)>& onSave,
 				const std::function<bool(int32_t frame)>& onLoad,
 				std::vector<Rollback::GekkoAdvanceOp>& outOps) override
 			{
+				const uint32_t callIdx = m_stepDebugCount++;
+				if (callIdx < 3u)
+				{
+					cemuLog_log(LogType::Force, "[ForGlory:Net] StepSession#{} enter (slot={}, savedF0={}, curFrame={}, confFrame={}, disc={})",
+						callIdx, m_cfg.localSlot, m_savedFrame0 ? 1 : 0,
+						m_adapter.CurrentFrame(), m_adapter.ConfirmedFrame(),
+						m_adapter.IsDisconnected() ? 1 : 0);
+				}
+				if (!m_savedFrame0 && onSave)
+				{
+					m_savedFrame0 = true;
+					onSave(0, nullptr);
+				}
 				outOps.clear();
 				m_scratchOps.clear();
-				if (!m_adapter.StepSession(localInput, Rollback::WiiuNetAdapter::NowUs(), onLoad, m_scratchOps, true))
+				const bool ok = m_adapter.StepSession(localInput, Rollback::WiiuNetAdapter::NowUs(), onLoad, m_scratchOps, true);
+				if (callIdx < 3u || callIdx == 50u || (!ok && !m_loggedStepFail))
+				{
+					if (!ok)
+						m_loggedStepFail = true;
+					cemuLog_log(LogType::Force, "[ForGlory:Net] StepSession#{} exit (ok={}, ops={}, f0={}, curFrame={}, confFrame={}, disc={}, err='{}')",
+						callIdx, ok ? 1 : 0, m_scratchOps.size(),
+						m_scratchOps.empty() ? -1 : m_scratchOps[0].frame,
+						m_adapter.CurrentFrame(), m_adapter.ConfirmedFrame(),
+						m_adapter.IsDisconnected() ? 1 : 0, m_adapter.LastError());
+				}
+				if (!ok)
 					return false;
 				outOps.reserve(m_scratchOps.size());
 				for (const auto& wop : m_scratchOps)
@@ -483,8 +1199,15 @@ namespace ForGloryOnline
 
 			void OnFrameChecksum(int32_t frame, uint64_t ramHash, uint32_t gameplayCrc) override
 			{
-				if (m_adapter.IsConnected())
-					m_adapter.SubmitFrameChecksum(frame, ramHash, gameplayCrc, Rollback::WiiuNetAdapter::NowUs());
+				if (!m_adapter.IsConnected())
+					return;
+				// In CrossplayV2 gameplay-only mode, compare canonical gameplay digest rather than whole-RAM XOR
+				// so non-gameplay Cemu menu/heap differences before BattleScene::OnSimStart never trigger false desyncs.
+				const uint64_t effectiveHash =
+					(m_cfg.mode == Rollback::WiiuNetWireMode::Smash4CrossplayHpad)
+						? static_cast<uint64_t>(gameplayCrc)
+						: ramHash;
+				m_adapter.SubmitFrameChecksum(frame, effectiveHash, gameplayCrc, Rollback::WiiuNetAdapter::NowUs());
 			}
 
 			Rollback::NetHudMetrics BuildNetHudMetrics() const override
@@ -535,6 +1258,69 @@ namespace ForGloryOnline
 			uint32_t m_gcLocalPort = 0u;
 			std::string m_remoteName;
 			std::string m_remoteCode;
+			uint32_t m_pendingAuthMatchId = 0u;
+			uint32_t m_pendingRelayExpiryS = 0u;
+			uint64_t m_pendingConnectToken = 0u;
+			GameplayPortReservation* m_portReservation = nullptr;
+			bool m_savedFrame0 = false;
+			uint32_t m_stepDebugCount = 0u;
+			bool m_loggedStepFail = false;
+		};
+
+		// Shared guest hook glue state between CemuPoyoSmash4Host trampoline and ForGloryOnlinePluginImpl.
+		struct GuestTransitionGlue
+		{
+			std::atomic<bool> bootToOnlinePending{ false };
+			std::atomic<bool> bootToOnlineWantWifiView{ false };
+			std::atomic<bool> onlineIntentActive{ false };
+			std::atomic<bool> inRoomCssMode{ false };
+			std::atomic<bool> pendingMenuBtnExitToCss{ false };
+			std::atomic<bool> pendingMenuViewExit{ false };
+			std::atomic<bool> pendingMenuSeqToCss{ false };
+			std::atomic<bool> pendingBaseCapture{ false };
+			std::atomic<bool> cssLayoutBuilt{ false };
+			std::atomic<uint64_t> cssEnteredBootFrame{ 0u };
+			std::atomic<bool> pendingForceLaunchGuest{ false };
+			std::atomic<bool> awaitingEnterState3{ false };
+			std::atomic<bool> waitingPostLoadUnpaused{ false };
+			std::atomic<uint32_t> unpausedTickCount{ 0u };
+			std::atomic<bool> startQueueRequested{ false };
+			std::atomic<uint8_t> requestedQueueMode{ static_cast<uint8_t>(smash4_online::MatchQueueMode::kForGlory1v1) };
+			std::atomic<uint32_t> seqSceneThis{ 0u };
+			std::atomic<uint32_t> sceneMgrThis{ 0u };
+			std::atomic<uint32_t> activeMenuViewId{ 0xFFFFFFFFu };
+			bool hasSceneReqSetName = false;
+			bool hasPopScene = false;
+			bool hasStateMachineRequestState = false;
+			bool hasMenuViewSetActive = false;
+			smash4_online::OnlineSession* session = nullptr;
+
+			void Reset() noexcept
+			{
+				bootToOnlinePending.store(false, std::memory_order_release);
+				bootToOnlineWantWifiView.store(false, std::memory_order_release);
+				onlineIntentActive.store(false, std::memory_order_release);
+				inRoomCssMode.store(false, std::memory_order_release);
+				pendingMenuBtnExitToCss.store(false, std::memory_order_release);
+				pendingMenuViewExit.store(false, std::memory_order_release);
+				pendingMenuSeqToCss.store(false, std::memory_order_release);
+				pendingBaseCapture.store(false, std::memory_order_release);
+				cssLayoutBuilt.store(false, std::memory_order_release);
+				cssEnteredBootFrame.store(0u, std::memory_order_release);
+				pendingForceLaunchGuest.store(false, std::memory_order_release);
+				awaitingEnterState3.store(false, std::memory_order_release);
+				waitingPostLoadUnpaused.store(false, std::memory_order_release);
+				unpausedTickCount.store(0u, std::memory_order_release);
+				startQueueRequested.store(false, std::memory_order_release);
+				requestedQueueMode.store(static_cast<uint8_t>(smash4_online::MatchQueueMode::kForGlory1v1), std::memory_order_release);
+				seqSceneThis.store(0u, std::memory_order_release);
+				sceneMgrThis.store(0u, std::memory_order_release);
+				activeMenuViewId.store(0xFFFFFFFFu, std::memory_order_release);
+				hasSceneReqSetName = false;
+				hasPopScene = false;
+				hasStateMachineRequestState = false;
+				hasMenuViewSetActive = false;
+			}
 		};
 
 		// ---- CemuPoyoSmash4Host : smash4_online::ISmash4Host ----
@@ -548,11 +1334,15 @@ namespace ForGloryOnline
 			, public smash4_online::IRollbackHost
 		{
 		public:
-			explicit CemuPoyoSmash4Host(WiiuNetTransportBridge& transport)
+			CemuPoyoSmash4Host(WiiuNetTransportBridge& transport, GuestTransitionGlue& glue)
 				: m_transport(transport)
+				, m_glue(glue)
 				, m_manifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256)
 			{
-				if (const char* hex = LookupEnv4Glory("MANIFEST_SHA256"))
+				const char* hex = LookupEnv4Glory("MANIFEST_SHA256");
+				if (!hex || !hex[0])
+					hex = LookupEnv4Glory("MANIFEST");
+				if (hex && hex[0])
 					ParseHexSha256(hex, m_manifestSha256);
 				m_nonVanillaMod = smash4_online::derive_non_vanilla_mod_active(m_manifestSha256);
 			}
@@ -644,7 +1434,11 @@ namespace ForGloryOnline
 				if ((flags & smash4_online::kHookFlagLeaf) != 0u &&
 				    (flags & (smash4_online::kHookFlagCallsGuest | smash4_online::kHookFlagAroundOriginal)) != 0u)
 					return false;
-				const bool isLeaf = ((flags & smash4_online::kHookFlagLeaf) != 0u);
+				bool isLeaf = ((flags & smash4_online::kHookFlagLeaf) != 0u);
+				// SceneManager::replaceScene and App::MainLoopSeam may invoke PoyoBridge::CallGuest().
+				if (va == smash4_online::v304_hooks::kVaSceneManagerReplaceScene ||
+				    va == smash4_online::v304_hooks::kVaMainLoopSeam)
+					isLeaf = false;
 				std::lock_guard lk(m_hookMtx);
 				HookEntry* target = nullptr;
 				for (auto& e : m_hookTable)
@@ -662,6 +1456,7 @@ namespace ForGloryOnline
 				target->va = va;
 				target->fn = fn;
 				target->user = user;
+				target->glue = &m_glue;
 				return PoyoBridge::RegisterGuestHook(va, &HookTrampoline, target, isLeaf);
 			}
 
@@ -688,6 +1483,18 @@ namespace ForGloryOnline
 				smash4_online::GuestCallResult out{};
 				if (!ctx.opaque_engine || target_pc == 0u)
 					return out;
+				// Never exit MenuButtonSequenceScene with retail code 0x03 (Special Smash announcer!).
+				// Route cleanly through MenuButtonSequenceScene's native exit state -> mode=35 + GlobalModeId=0x01.
+				if (target_pc == smash4_online::plugins::online_menu_v304::kVaMenuExitWithResult &&
+				    args.gpr_count >= 2u &&
+				    args.gpr[1] == smash4_online::plugins::online_menu_v304::kExitReturnCodeMeleeLocal)
+				{
+					WriteGuestBE32(smash4_online::guest_layout::kAddrAppState + smash4_online::guest_layout::kAppGlobalModeIdOff, 0x01u);
+					m_glue.onlineIntentActive.store(true, std::memory_order_release);
+					m_glue.pendingMenuBtnExitToCss.store(true, std::memory_order_release);
+					cemuLog_log(LogType::Force, "[ForGlory] Redirected MenuExit(0x03) -> native Regular Smash CSS handoff (mode=35, GlobalModeId=0x01)");
+					return out;
+				}
 				auto& poyoCtx = *static_cast<PoyoBridge::GuestHookContext*>(ctx.opaque_engine);
 				const auto r = PoyoBridge::CallGuestFull(poyoCtx, target_pc,
 					args.gpr.data(), args.gpr_count, args.fpr.data(), args.fpr_count);
@@ -702,7 +1509,13 @@ namespace ForGloryOnline
 				if (!ctx.opaque_engine)
 					return;
 				auto& poyoCtx = *static_cast<PoyoBridge::GuestHookContext*>(ctx.opaque_engine);
+				poyoCtx.gpr = ctx.gpr;
+				poyoCtx.lr = ctx.lr;
+				poyoCtx.pc = ctx.pc;
 				PoyoBridge::CallOriginal(poyoCtx);
+				ctx.gpr = poyoCtx.gpr;
+				ctx.lr = poyoCtx.lr;
+				ctx.pc = poyoCtx.pc;
 			}
 
 			// ---- IVfsHost ----
@@ -822,7 +1635,7 @@ namespace ForGloryOnline
 			{
 				if (const char* envDir = LookupEnv4Glory("REPLAY_DIR"))
 					return std::filesystem::path(envDir);
-				return ActiveSettings::GetUserDataPath("4glory/replays");
+				return online_dir() / "replays";
 			}
 			std::filesystem::path font_assets_dir() const override
 			{
@@ -907,7 +1720,7 @@ namespace ForGloryOnline
 				return m_transport.ResetForNextMatch(next_match_index, next_match_seed, is_salty_runback);
 			}
 
-			bool is_rollback_active() const noexcept override { return Rollback::IsActive(); }
+			bool is_rollback_active() const noexcept override { return Rollback::IsSessionRunning(); }
 			bool is_resimulating() const noexcept override { return Rollback::IsResimulating(); }
 			int32_t current_sim_frame() const noexcept override { return static_cast<int32_t>(Rollback::GetSimFrame()); }
 			int32_t confirmed_sim_frame() const noexcept override { return Rollback::GetConfirmedNetFrame(); }
@@ -924,9 +1737,11 @@ namespace ForGloryOnline
 			void record_confirmed_digest(int32_t /*frame*/, uint64_t /*timebase*/,
 			                             const wiiunet::smash4::CrossplayDigestV2& /*digest*/) noexcept override {}
 
-			void rebase_deterministic_timebase(uint64_t canonical_ticks) noexcept override
+			void rebase_deterministic_timebase(uint64_t /*canonical_ticks*/) noexcept override
 			{
-				Rollback::RebaseDeterministicTimebase(canonical_ticks);
+				// Do NOT overwrite Cemu's monotonic boot g_virtualCycles with calendar epoch ticks
+				// (which would jump OSAlarm / DEC / VSync timers forward by ~26 years and stall GX2WaitForVsync).
+				// Deterministic calendar OSGetTime is supplied separately via OnlinePlugin::GetDeterministicCalendarTicks().
 			}
 			void set_online_start_strip(bool strip) noexcept override
 			{
@@ -963,6 +1778,7 @@ namespace ForGloryOnline
 				uint32_t va = 0u;
 				smash4_online::GuestHookFn fn = nullptr;
 				void* user = nullptr;
+				GuestTransitionGlue* glue = nullptr;
 			};
 
 			static double ReadFprPs0Bridge(const smash4_online::GuestCallContext& ctx, uint32_t reg) noexcept
@@ -984,6 +1800,298 @@ namespace ForGloryOnline
 				auto* entry = static_cast<HookEntry*>(user);
 				if (!entry || !entry->fn)
 					return PoyoBridge::GuestHookAction::RunOriginal;
+
+				GuestTransitionGlue* glue = entry->glue;
+				const uint32_t va = entry->va;
+
+				// 1. Boot-to-Online: skip SpotPass prompt (BootSequenceScene state 5 -> 6).
+				if (glue && va == smash4_online::v304_hooks::kVaBootSeqEnterState &&
+				    glue->bootToOnlinePending.load(std::memory_order_acquire))
+				{
+					const uint32_t bootSeq = poyoCtx.gpr[3];
+					if (bootSeq >= 0x10000000u && memory_isAddressRangeAccessible(bootSeq + 0x8Cu, 4u) &&
+					    ReadGuestBE32(bootSeq + 0x8Cu) == 5u)
+					{
+						WriteGuestBE32(bootSeq + 0x8Cu, 6u);
+						cemuLog_log(LogType::Force, "[ForGlory] Boot-to-Online: skipped SpotPass prompt (BootSequenceScene state 5 -> 6)");
+					}
+				}
+
+				// 2. Boot-to-Online: rewrite TitleSequenceScene -> MenuSequenceScene on SceneManager::replaceScene.
+				if (glue && va == smash4_online::v304_hooks::kVaSceneManagerReplaceScene)
+				{
+					if (poyoCtx.gpr[3] >= 0x10000000u)
+						glue->sceneMgrThis.store(poyoCtx.gpr[3], std::memory_order_release);
+					if (glue->hasSceneReqSetName && poyoCtx.gpr[4] >= 0x02000000u)
+					{
+						std::string targetScene;
+						if (ReadGuestCString(poyoCtx.gpr[4] + 8u, targetScene, 64u) &&
+						    targetScene == "TitleSequenceScene" &&
+						    glue->bootToOnlinePending.exchange(false, std::memory_order_acq_rel))
+						{
+							const uint32_t savedR3 = poyoCtx.gpr[3];
+							const uint32_t savedR4 = poyoCtx.gpr[4];
+							PoyoBridge::CallGuest(poyoCtx, kVaSceneRequestSetName, savedR4, kVaMenuSequenceSceneName);
+							poyoCtx.gpr[3] = savedR3;
+							poyoCtx.gpr[4] = savedR4;
+							glue->bootToOnlineWantWifiView.store(true, std::memory_order_release);
+							cemuLog_log(LogType::Force, "[ForGlory] Boot-to-Online: rewriting TitleSequenceScene -> MenuSequenceScene");
+						}
+					}
+				}
+
+				// 3. MenuSequenceScene::executeTransition -> redirect cleanly to MeleeLocalSequenceScene (mode 35).
+				if (glue && va == smash4_online::v304_hooks::kVaMenuSeqExecuteTransition &&
+				    glue->pendingMenuSeqToCss.exchange(false, std::memory_order_acq_rel))
+				{
+					const uint32_t menuSeq = poyoCtx.gpr[3];
+					if (menuSeq >= 0x10000000u &&
+					    memory_isAddressRangeAccessible(menuSeq + smash4_online::guest_layout::kMenuSeqStateIdOff, 4u))
+					{
+						WriteGuestBE32(menuSeq + smash4_online::guest_layout::kMenuSeqStateIdOff,
+							smash4_online::guest_layout::kMenuSeqStateMeleeLocal);
+						WriteGuestBE32(smash4_online::guest_layout::kAddrAppState + smash4_online::guest_layout::kAppGlobalModeIdOff, 0x01u);
+						cemuLog_log(LogType::Force, "[ForGlory] MenuSequenceScene::executeTransition -> native Online CSS handoff (mode=35)");
+					}
+				}
+
+				// 3b. Match Bella's verified Smash4MatchHooks.cpp:885-910 return values for NEX/OnlineFeature
+				//     leaf hooks so clicking Online from Main Menu properly shows the native
+				//     "Connect to 4Glory?" (MmenPopup_159 / WifiViewTopScene) prompt!
+				if (va == smash4_online::plugins::online_menu_v304::kVaNexGetConnectionState ||
+				    va == smash4_online::plugins::online_menu_v304::kVaNexIsNexConnected ||
+				    va == smash4_online::plugins::online_menu_v304::kVaOnlineFeatureShare ||
+				    va == smash4_online::plugins::online_menu_v304::kVaOnlineFeatureTourney ||
+				    va == smash4_online::plugins::online_menu_v304::kVaOnlineFeatureEvents)
+				{
+					poyoCtx.gpr[3] = 0u;
+					return PoyoBridge::GuestHookAction::Return;
+				}
+
+				// 4. Bypass unsafe Poyo nested CallOriginal() hooks on fiber-yielding scene functions,
+				//    and build native 2-panel 1v1 CSS (NEVER 4-slot FFA!) or 4-panel Room CSS directly.
+				if (glue && va == smash4_online::plugins::room_css_v304::kVaCssNormalSetupLayout)
+				{
+					const bool isOnline = glue->onlineIntentActive.load(std::memory_order_acquire) ||
+					                      (glue->session && glue->session->is_online_engaged());
+					const uint32_t cssThis = poyoCtx.gpr[3];
+					if (!isOnline || cssThis < 0x10000000u)
+						return PoyoBridge::GuestHookAction::RunOriginal;
+
+					const bool inRoom = glue->inRoomCssMode.load(std::memory_order_acquire) ||
+					                    (glue->session && glue->session->room_css().is_active());
+					if (inRoom && glue->session)
+						(void)glue->session->room_css().sync_room_rules_to_guest();
+
+					WriteGuestBE32(cssThis + 964u, 0x00370017u);
+					const uint32_t savedR3 = poyoCtx.gpr[3];
+					const uint32_t savedR4 = poyoCtx.gpr[4];
+					PoyoBridge::CallGuest(poyoCtx, 0x020499B8u, cssThis); // bg_2 Online header
+					if (inRoom)
+					{
+						WriteGuestBE32(cssThis + 0x154u, 1u); // 1 local cursor
+						WriteGuestBE32(cssThis + 0x158u, 4u); // 4 room panels
+						PoyoBridge::CallGuest(poyoCtx, 0x02047658u, cssThis, 1u); // Teams toggle
+						PoyoBridge::CallGuest(poyoCtx, 0x020479C4u, cssThis);     // Room Rules
+						PoyoBridge::CallGuest(poyoCtx, 0x02048A78u, cssThis);     // Visibility/Code badge
+						PoyoBridge::CallGuest(poyoCtx, 0x0204959Cu, cssThis, 0u); // type_1 4-panel Room layout
+						cemuLog_log(LogType::Force, "[ForGlory] Built native 4-panel Room CSS layout (bg_2 + type_1)");
+					}
+					else
+					{
+						WriteGuestBE32(cssThis + 0x154u, 1u); // 1 local cursor (P1 only)
+						WriteGuestBE32(cssThis + 0x158u, 2u); // 2 panels (strictly 1v1, NEVER 4-slot FFA!)
+						WriteGuestU8(cssThis + 0x360u, 1u);
+						PoyoBridge::CallGuest(poyoCtx, 0x0204772Cu, cssThis, 1u); // display-only mode badge
+						PoyoBridge::CallGuest(poyoCtx, 0x02047C54u, cssThis);     // display-only Stock badge
+						PoyoBridge::CallGuest(poyoCtx, 0x02048A78u, cssThis);     // status badge
+						PoyoBridge::CallGuest(poyoCtx, 0x0204964Cu, cssThis, 0u); // type_3 2-panel 1v1 layout
+						cemuLog_log(LogType::Force, "[ForGlory] Built native 1v1 Online CSS layout (bg_2 + type_3 2-panel)");
+					}
+					poyoCtx.gpr[3] = savedR3;
+					poyoCtx.gpr[4] = savedR4;
+					if (!Rollback::HasBaseSnapshot())
+					{
+						glue->cssLayoutBuilt.store(true, std::memory_order_release);
+						glue->cssEnteredBootFrame.store(Rollback::GetBootSwapCount(), std::memory_order_release);
+						glue->pendingBaseCapture.store(true, std::memory_order_release);
+					}
+					return PoyoBridge::GuestHookAction::Return;
+				}
+				if (va == smash4_online::plugins::room_css_v304::kVaCssBaseUpdate ||
+				    va == smash4_online::plugins::room_css_v304::kVaBtn08CustomWidgetRefresh ||
+				    va == smash4_online::plugins::online_menu_v304::kVaMenuSeqOnChildFinish ||
+				    va == smash4_online::plugins::css_v304::kVaApplyCustomEquipAndSpecials ||
+				    va == smash4_online::plugins::css_v304::kVa1on1Ctor ||
+				    va == smash4_online::plugins::css_v304::kVa1on1Init ||
+				    va == smash4_online::v304_hooks::kVaBattleLoadStepMain ||
+				    va == smash4_online::v304_hooks::kVaBattleLoadWorkerLoop ||
+				    va == smash4_online::guest_layout::kVaSssV11Init ||
+				    va == smash4_online::guest_layout::kVaSssV15Finalize ||
+				    va == smash4_online::guest_layout::kVaSssV23Step)
+				{
+					return PoyoBridge::GuestHookAction::RunOriginal;
+				}
+
+				// 5. Track MeleeLocalSequenceScene pointer (strictly from EnterState/Update, NEVER PushCSS which takes 0 args!)
+				//    and arm settled BaseSnapshot capture on PushCSS.
+				if (glue && (va == smash4_online::v304_hooks::kVaMeleeLocalEnterState ||
+				             va == smash4_online::v304_hooks::kVaMeleeLocalPushCss ||
+				             va == smash4_online::v304_hooks::kVaMeleeLocalUpdate))
+				{
+					if ((va == smash4_online::v304_hooks::kVaMeleeLocalEnterState ||
+					     va == smash4_online::v304_hooks::kVaMeleeLocalUpdate) &&
+					    poyoCtx.gpr[3] >= 0x10000000u)
+					{
+						glue->seqSceneThis.store(poyoCtx.gpr[3], std::memory_order_release);
+					}
+					if (va == smash4_online::v304_hooks::kVaMeleeLocalEnterState)
+					{
+						uint32_t nextState = poyoCtx.gpr[4];
+						if (poyoCtx.gpr[3] >= 0x10000000u &&
+						    memory_isAddressRangeAccessible(poyoCtx.gpr[3] + smash4_online::guest_layout::kMeleeLocalStateMachineOff + 0x40u, 4u))
+						{
+							const uint32_t smState = ReadGuestBE32(poyoCtx.gpr[3] + smash4_online::guest_layout::kMeleeLocalStateMachineOff + 0x40u);
+							if (smState != 0u)
+								nextState = smState;
+						}
+						if (nextState == 1u)
+							return PoyoBridge::GuestHookAction::RunOriginal;
+					}
+					if (va == smash4_online::v304_hooks::kVaMeleeLocalPushCss)
+					{
+						const bool isOnline = glue->onlineIntentActive.load(std::memory_order_acquire) ||
+						                      (glue->session && glue->session->is_online_engaged());
+						if (isOnline && !Rollback::HasBaseSnapshot())
+						{
+							glue->onlineIntentActive.store(true, std::memory_order_release);
+							glue->cssEnteredBootFrame.store(Rollback::GetBootSwapCount(), std::memory_order_release);
+							glue->pendingBaseCapture.store(true, std::memory_order_release);
+							cemuLog_log(LogType::Force, "[ForGlory] MeleeLocalSequenceScene::PushCSS (seq=0x{:08x}, bootFrame={}) -> armed settled BaseSnapshot capture",
+								glue->seqSceneThis.load(std::memory_order_acquire), Rollback::GetBootSwapCount());
+						}
+					}
+					if (va == smash4_online::v304_hooks::kVaMeleeLocalUpdate &&
+					    glue->awaitingEnterState3.load(std::memory_order_acquire))
+					{
+						if (glue->session && glue->session->phase() == smash4_online::SessionPhase::kLaunchingMatch)
+							return PoyoBridge::GuestHookAction::Return;
+						glue->awaitingEnterState3.store(false, std::memory_order_release);
+					}
+				}
+
+				if (glue && va == smash4_online::v304_hooks::kVaMeleeLocalLaunchMelee)
+				{
+					glue->awaitingEnterState3.store(false, std::memory_order_release);
+					cemuLog_log(LogType::Force, "[ForGlory] MeleeLocalSequenceScene::LaunchMelee (seq=0x{:08x}) reached",
+						poyoCtx.gpr[3]);
+				}
+				if (glue && va == smash4_online::v304_hooks::kVaBattleSceneOnSimStart)
+				{
+					const auto curPhase = glue->session ? glue->session->phase() : smash4_online::SessionPhase::kDisabled;
+					if (glue->session && glue->session->is_online_engaged() &&
+					    curPhase == smash4_online::SessionPhase::kLaunchingMatch)
+					{
+						glue->session->reseed_match_prng_now();
+						glue->unpausedTickCount.store(0u, std::memory_order_release);
+						glue->waitingPostLoadUnpaused.store(true, std::memory_order_release);
+						cemuLog_log(LogType::Force,
+							"[ForGlory] BattleScene::OnSimStart (0x02FF69A8) at bootFrame={} -> waiting for post-load MeleePause::State_Unpaused (tick 12) before arming Network Rollback",
+							Rollback::GetBootSwapCount());
+						return PoyoBridge::GuestHookAction::RunOriginal;
+					}
+				}
+				if (glue && va == smash4_online::v304_hooks::kVaMeleePauseUpdateUnpaused &&
+				    glue->waitingPostLoadUnpaused.load(std::memory_order_acquire))
+				{
+					if (glue->session && glue->session->phase() == smash4_online::SessionPhase::kLaunchingMatch)
+					{
+						const uint32_t tick = glue->unpausedTickCount.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+						if (tick >= 12u && glue->waitingPostLoadUnpaused.exchange(false, std::memory_order_acq_rel))
+						{
+							smash4_online::GuestCallContext simCtx{};
+							simCtx.hooked_pc = smash4_online::v304_hooks::kVaBattleSceneOnSimStart;
+							simCtx.gpr = poyoCtx.gpr;
+							simCtx.lr = poyoCtx.lr;
+							simCtx.pc = poyoCtx.pc;
+							simCtx.core_id = poyoCtx.coreId;
+							simCtx.opaque_engine = &poyoCtx;
+							simCtx.read_f_ps0 = &ReadFprPs0Bridge;
+							simCtx.write_f_ps0 = &WriteFprPs0Bridge;
+							(void)glue->session->on_battle_on_sim_start(simCtx);
+							cemuLog_log(LogType::Force,
+								"[ForGlory] Post-load MeleePause::State_Unpaused tick={} at bootFrame={} -> arming Frame-0 Network Rollback!",
+								tick, Rollback::GetBootSwapCount());
+						}
+					}
+					else
+					{
+						glue->waitingPostLoadUnpaused.store(false, std::memory_order_release);
+					}
+				}
+
+				// 5. App::MainLoopSeam -> execute clean CSS pop + LaunchMelee when MatchFound handover is ready.
+				if (glue && va == smash4_online::v304_hooks::kVaMainLoopSeam &&
+				    glue->pendingForceLaunchGuest.load(std::memory_order_acquire))
+				{
+					const uint32_t seqThis = glue->seqSceneThis.load(std::memory_order_acquire);
+					const bool practiceActive = (glue->session != nullptr) &&
+					                            (glue->session->practice_queue().is_active() ||
+					                             glue->session->practice_queue().is_pending_enter());
+					if (seqThis >= 0x10000000u && Rollback::HasBaseSnapshot() && !practiceActive &&
+					    glue->pendingForceLaunchGuest.exchange(false, std::memory_order_acq_rel))
+					{
+						const uint32_t seqMgr = memory_isAddressRangeAccessible(seqThis, 4u) ? ReadGuestBE32(seqThis) : 0u;
+						const uint32_t savedR3 = poyoCtx.gpr[3];
+						const uint32_t savedR4 = poyoCtx.gpr[4];
+						// Ensure appState rule data & Regular 4P Smash mode (0x01) are set before BuildMatchFromCSS.
+						if (glue->session &&
+						    memory_isAddressRangeAccessible(smash4_online::guest_layout::kAddrAppState,
+						                                    smash4_online::guest_layout::kAppStateRuleRegionBytes))
+						{
+							const auto setupNow = glue->session->active_match_setup();
+							uint8_t* appBuf = memory_getPointerFromVirtualOffset(smash4_online::guest_layout::kAddrAppState);
+							Rollback::EnsureWritable(appBuf, smash4_online::guest_layout::kAppStateRuleRegionBytes);
+							smash4_online::guest_layout::AppStateRuleParams ap{};
+							ap.style = setupNow.style;
+							ap.time_minutes = setupNow.time_minutes;
+							ap.stocks = setupNow.stock_count;
+							ap.custom_specials = setupNow.custom_specials;
+							ap.damage_ratio = setupNow.damage_ratio;
+							ap.team_attack = setupNow.team_attack;
+							ap.pause_normal = setupNow.pause_enabled;
+							ap.item_frequency = 0u;
+							(void)smash4_online::guest_layout::write_app_state_rule_data(
+								appBuf, smash4_online::guest_layout::kAppStateRuleRegionBytes, ap);
+							WriteGuestBE32(smash4_online::guest_layout::kVaGlobalModeId,
+								smash4_online::guest_layout::kGlobalModeRegularSmash);
+						}
+						// BuildMatchFromCSS pre-hook in OnlineSession injects active_setup_ into LocalCssBlock.
+						PoyoBridge::CallGuest(poyoCtx, smash4_online::v304_hooks::kVaMeleeLocalBuildMatchFromCss, seqThis);
+						if (seqMgr >= 0x01000000u && memory_isAddressRangeAccessible(seqMgr, 0x48u) &&
+						    glue->hasPopScene && glue->hasStateMachineRequestState)
+						{
+							cemuLog_log(LogType::Force,
+								"[ForGlory] MainLoopSeam: popping CSS & entering MeleeLocalSequenceScene state 3 (seq=0x{:08x}, mgr=0x{:08x})",
+								seqThis, seqMgr);
+							glue->awaitingEnterState3.store(true, std::memory_order_release);
+							PoyoBridge::CallGuest(poyoCtx, kVaSceneManagerPopScene, seqMgr);
+							PoyoBridge::CallGuest(poyoCtx, kVaStateMachineRequestState,
+								seqThis + smash4_online::guest_layout::kMeleeLocalStateMachineOff, 3u);
+							cemuLog_log(LogType::Force, "[ForGlory] MainLoopSeam: PopScene + RequestState(3) complete");
+						}
+						else
+						{
+							cemuLog_log(LogType::Force,
+								"[ForGlory] MainLoopSeam: fallback launching MeleeScene directly (seq=0x{:08x})",
+								seqThis);
+							PoyoBridge::CallGuest(poyoCtx, smash4_online::v304_hooks::kVaMeleeLocalLaunchMelee, seqThis);
+						}
+						poyoCtx.gpr[3] = savedR3;
+						poyoCtx.gpr[4] = savedR4;
+					}
+				}
+
 				smash4_online::GuestCallContext ctx{};
 				ctx.hooked_pc = entry->va;
 				ctx.gpr = poyoCtx.gpr;
@@ -993,7 +2101,22 @@ namespace ForGloryOnline
 				ctx.opaque_engine = &poyoCtx;
 				ctx.read_f_ps0 = &ReadFprPs0Bridge;
 				ctx.write_f_ps0 = &WriteFprPs0Bridge;
-				switch (entry->fn(ctx, entry->user))
+				const auto act = entry->fn(ctx, entry->user);
+
+				// Write modified guest registers back to PoyoBridge before returning to guest.
+				poyoCtx.gpr = ctx.gpr;
+				poyoCtx.lr = ctx.lr;
+				poyoCtx.pc = ctx.pc;
+
+				// Keep MeleeLocalSequenceScene::EnterState(1) running natively so CSS always pushes
+				// while OnlineSession / plugin captures BaseSnapshot at the next frame boundary.
+				if (va == smash4_online::v304_hooks::kVaMeleeLocalEnterState &&
+				    act == smash4_online::HookAction::kReturn)
+				{
+					return PoyoBridge::GuestHookAction::RunOriginal;
+				}
+
+				switch (act)
 				{
 				case smash4_online::HookAction::kReturn:
 					return PoyoBridge::GuestHookAction::Return;
@@ -1006,6 +2129,7 @@ namespace ForGloryOnline
 			}
 
 			WiiuNetTransportBridge& m_transport;
+			GuestTransitionGlue& m_glue;
 			std::mutex m_scratchMtx;
 			uint32_t m_scratchCursor = kScratchPoolBase;
 			std::mutex m_hookMtx;
@@ -1021,9 +2145,10 @@ namespace ForGloryOnline
 		{
 		public:
 			ForGloryOnlinePluginImpl()
-				: m_host(m_transport)
+				: m_host(m_transport, m_glue)
 				, m_session(m_host)
 			{
+				m_glue.session = &m_session;
 				if (const char* noRumble = LookupEnv4Glory("NO_RUMBLE"))
 				{
 					const bool optIn = (std::strcmp(noRumble, "0") == 0 ||
@@ -1043,7 +2168,21 @@ namespace ForGloryOnline
 			void OnTitleLoaded() override
 			{
 				m_armed = false;
+				m_glue.Reset();
+				m_glue.session = &m_session;
 				m_host.reset_scratch();
+				UnregisterAdapterMenuHooks();
+				m_mmSock.Close();
+				m_portRes.Release();
+				m_frameTickCount = 0u;
+				m_queueSubmittedForSearch = false;
+				m_ipcAutoStartRoomHost = false;
+				m_roomCreatedAtMs = 0u;
+				m_lastRoomStartTryMs = 0u;
+				m_lastArmedLaunchMatchId = 0u;
+				m_lastFlushedReplaySize = 0u;
+				m_lastFlushedReplayHash = 0u;
+
 				if (CafeSystem::GetForegroundTitleId() != smash4_online::kSmash4UsaTitleId ||
 				    CafeSystem::GetRPXHashUpdated() != smash4_online::kSmash4UsaV304RpxHash)
 				{
@@ -1057,34 +2196,108 @@ namespace ForGloryOnline
 						cemuLog_log(LogType::Force, "[ForGlory]   - {}", e);
 					return;
 				}
+
 				const auto gcPol = m_session.active_gc_trigger_fix_policy();
 				Rollback::SetLocalGcTriggerFixPolicy(gcPol.effective_enabled, gcPol.threshold);
 				Rollback::SetTransportAdapter(&m_transport);
+				RollbackGameOpt::OnRollbackArmed();
 				m_session.set_replay_recording_enabled(true);
 				m_armed = m_session.on_title_loaded();
-				cemuLog_log(LogType::Force, "[ForGlory] Mounted shared libs/smash4_online (armed={}, hooks={}/{}, resimOpt={})",
+				if (!m_armed)
+					return;
+
+				LoadUserConfigAndConfigureMatchmaking();
+				InstallAdapterMenuHooks();
+
+				const bool bootToOnline = ParseEnvBool4Glory("BOOT_TO_ONLINE", false);
+				if (bootToOnline)
+				{
+					m_glue.bootToOnlinePending.store(true, std::memory_order_release);
+					cemuLog_log(LogType::Force, "[ForGlory] Boot-to-Online armed (FORGLORY_BOOT_TO_ONLINE=1)");
+				}
+
+				cemuLog_log(LogType::Force,
+					"[ForGlory] Mounted shared libs/smash4_online (armed={}, hooks={}/{}, resimOpt={}, mm={}:{}, manifest={}..., gcTriggerFix={})",
 					m_armed ? 1 : 0,
 					m_session.last_hook_report().installed,
 					m_session.last_hook_report().total_specs,
-					RollbackGameOpt::GetActiveOptLevel());
+					RollbackGameOpt::GetActiveOptLevel(),
+					m_mmHost, m_mmPort,
+					FormatHexSha256(m_host.active_manifest_sha256()).substr(0, 8),
+					gcPol.effective_enabled ? 1 : 0);
 			}
 
 			void OnFrameBoundary(int32_t& coreIndex) override
 			{
-				if (m_armed)
-					m_session.on_frame(coreIndex);
+				if (!m_armed)
+					return;
+
+				++m_frameTickCount;
+
+				// 1. Poll <online_dir>/join-room.json atomically every ~15 frames.
+				if ((m_frameTickCount % kIpcPollIntervalFrames) == 1u)
+					PollJoinRoomIpc();
+
+				// 2. Process menu-triggered queue requests and phase transitions into MatchmakingClient.
+				DriveMatchmakingStateMachine();
+
+				// 3. Pump non-blocking UDP SM4M matchmaking socket (outbound + inbound).
+				PumpMatchmakingSocket();
+
+				// 3b. Keep pre-match WiiuNet transport alive while loading BattleScene before Frame-0 engage.
+				if (m_transport.IsConnected() && !Rollback::IsSessionRunning())
+					m_transport.PollNetwork();
+
+				// 4. Advance shared libs/smash4_online OnlineSession (MatchFound handover, OnSimStart engage, etc.).
+				m_session.on_frame(coreIndex);
+
+				// 5. Flush any outbound heartbeats/packets queued inside OnlineSession::on_frame().
+				DrainOutboundMmDatagrams();
+
+				// 6. Capture settled pre-CSS BaseSnapshot cleanly off guest fiber stacks (after CSS layout builds).
+				if (m_glue.pendingBaseCapture.load(std::memory_order_acquire))
+				{
+					const uint64_t bootNow = Rollback::GetBootSwapCount();
+					const uint64_t cssEntered = m_glue.cssEnteredBootFrame.load(std::memory_order_acquire);
+					const bool layoutReady = m_glue.cssLayoutBuilt.load(std::memory_order_acquire);
+					const bool settled = layoutReady ? (bootNow >= cssEntered + 15u) : (bootNow >= cssEntered + 90u);
+					if (settled && m_glue.pendingBaseCapture.exchange(false, std::memory_order_acq_rel))
+					{
+						if (!Rollback::HasBaseSnapshot())
+						{
+							if (Rollback::CaptureBaseSnapshot(coreIndex))
+								cemuLog_log(LogType::Force, "[ForGlory] Captured settled BaseSnapshot at bootFrame={} (layoutReady={})",
+									bootNow, layoutReady ? 1 : 0);
+						}
+					}
+				}
+
+				// 7. When MatchFound completed handover + transport connect, arm guest MeleeScene launch.
+				CheckArmGuestMatchLaunch();
+
+				// 8. Flush completed .sm4rep v2 replay atomically to disk when a match finishes.
+				FlushCompletedReplayIfNeeded();
 			}
 
 			void Shutdown() override
 			{
+				UnregisterAdapterMenuHooks();
 				if (m_armed)
+				{
 					m_session.shutdown();
+					FlushCompletedReplayIfNeeded();
+				}
 				m_armed = false;
+				m_mmSock.Close();
+				m_portRes.Release();
+				m_glue.Reset();
 				Rollback::SetTransportAdapter(nullptr);
 				m_transport.Shutdown();
 			}
 
-			bool IsGameplayRollbackEnabled() const override { return m_armed && m_session.is_gameplay_rollback_enabled(); }
+			// Keep OnlinePlugin::g_active armed at title load (matching Smash4Session contract),
+			// while strictly gating rollback eligibility to kLaunchingMatch / kInMatch.
+			bool IsGameplayRollbackEnabled() const override { return m_armed; }
 			bool IsGameplayRollbackEligible() const override { return m_armed && m_session.is_gameplay_rollback_eligible(); }
 			bool IsMatchActiveForSlot(uint8_t slotBit) const override { return m_armed && m_session.is_match_active_for_slot(slotBit); }
 			uint8_t GetGcSlotMask() const override { return m_armed ? m_session.gc_slot_mask() : 0u; }
@@ -1265,12 +2478,17 @@ namespace ForGloryOnline
 
 			bool UseRetailHpadClamp() const override { return m_armed; }
 			bool ShouldStripOnlineStartButton() const override { return m_armed && m_host.strip_online_start(); }
-			bool SuppressVpadInGcMode() const override { return m_armed; }
+			bool SuppressVpadInGcMode() const override { return m_armed && m_session.is_gameplay_rollback_eligible(); }
 			bool IsRumbleDisabled() const override { return m_rumbleDisabled; }
 
 			OnlinePlugin::HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,
 			                                                 picojson::object& res, std::string& errOut) override
 			{
+				if (cmd == "online_status" || cmd == "forglory_status")
+				{
+					FillForGloryStatusObject(res);
+					return OnlinePlugin::HarnessResult::Ok;
+				}
 				if (cmd.rfind("forglory_", 0) != 0 && cmd != "status" && cmd != "return_to_css" &&
 				    cmd != "replay_status" && cmd != "spectate_status")
 					return OnlinePlugin::HarnessResult::Unhandled;
@@ -1282,16 +2500,782 @@ namespace ForGloryOnline
 				picojson::value parsed;
 				if (picojson::parse(parsed, outJson).empty() && parsed.is<picojson::object>())
 					res = parsed.get<picojson::object>();
+				if (trimmedCmd == "status")
+					FillForGloryStatusObject(res);
 				return OnlinePlugin::HarnessResult::Ok;
 			}
 
 		private:
+			void FillForGloryStatusObject(picojson::object& out)
+			{
+				const auto id = m_session.user_identity();
+				const auto& mm = m_session.matchmaking();
+				const auto gcPol = m_session.active_gc_trigger_fix_policy();
+				const bool paired = mm.has_match_assignment() || m_session.has_active_handover_plan() || m_transport.IsConnected();
+				const bool onlineActive = m_session.is_online_engaged() || m_glue.onlineIntentActive.load(std::memory_order_acquire) ||
+				                          m_session.phase() == smash4_online::SessionPhase::kOnlineMenu || paired;
+
+				out["plugin"] = picojson::value("4glory");
+				out["armed"] = picojson::value(m_armed);
+				out["phase"] = picojson::value(smash4_online::session_phase_name(m_session.phase()));
+				out["scene"] = picojson::value(m_session.current_scene());
+				out["online"] = picojson::value(onlineActive);
+				out["hooks_installed"] = picojson::value(static_cast<double>(m_session.last_hook_report().installed));
+				out["salty_resets"] = picojson::value(static_cast<double>(m_session.salty_runback_reset_count()));
+				out["disconnect_popups"] = picojson::value(static_cast<double>(m_session.disconnect_popup_count()));
+				out["in_practice_queue"] = picojson::value(m_session.in_practice_queue());
+				out["ranked_desync_cancelled"] = picojson::value(m_session.is_ranked_desync_cancelled());
+				out["rollback_opt_level"] = picojson::value(static_cast<double>(RollbackGameOpt::GetActiveOptLevel()));
+				out["mm_host"] = picojson::value(m_mmHost);
+				out["mm_port"] = picojson::value(static_cast<double>(m_mmPort));
+				out["mm_state"] = picojson::value(smash4_online::matchmaking_state_name(mm.state()));
+				out["mm_packets_sent"] = picojson::value(static_cast<double>(m_mmSock.TxCount()));
+				out["mm_packets_received"] = picojson::value(static_cast<double>(m_mmSock.RxCount()));
+				out["room_code"] = picojson::value(mm.room_code());
+				out["paired"] = picojson::value(paired);
+				out["transport_connected"] = picojson::value(m_transport.IsConnected());
+				out["manifest_sha256"] = picojson::value(FormatHexSha256(m_host.active_manifest_sha256()));
+				out["non_vanilla_mod"] = picojson::value(m_host.is_non_vanilla_mod_active());
+				out["gc_trigger_fix_effective"] = picojson::value(gcPol.effective_enabled);
+				out["logged_in"] = picojson::value(id.present);
+				out["uid"] = picojson::value(id.uid_str);
+				out["display_name"] = picojson::value(id.display_name);
+				out["connect_code"] = picojson::value(id.connect_code);
+				out["online_dir"] = picojson::value(m_host.online_dir().generic_string());
+				out["replay_dir"] = picojson::value(m_host.replay_dir().generic_string());
+				out["last_replay_path"] = picojson::value(m_lastFlushedReplayPath);
+				out["conn"] = picojson::value(m_mmSock.IsOpen() ? "online" : "idle");
+			}
+
+			void LoadUserConfigAndConfigureMatchmaking()
+			{
+				const std::filesystem::path onlineDir = m_host.online_dir();
+				UserJsonEndpoints ep{};
+				ParseUserJsonEndpoints(onlineDir / "user.json", ep);
+
+				m_mmHost = !ep.mmHost.empty() ? ep.mmHost : std::string(kDefaultMmHost);
+				m_mmPort = (ep.mmPort != 0u) ? ep.mmPort : kDefaultMmPort;
+				m_relayHost = ep.relayHost;
+				m_relayPort = ep.relayPort;
+				m_region = ep.region;
+
+				if (const char* mmEnv = LookupEnv4Glory("MM_SERVER"))
+				{
+					std::string h;
+					uint16_t p = kDefaultMmPort;
+					if (ParseHostPort(mmEnv, h, p, kDefaultMmPort))
+					{
+						m_mmHost = h;
+						m_mmPort = p;
+					}
+				}
+				if (const char* regEnv = LookupEnv4Glory("REGION"))
+					m_region = TrimAscii(regEnv);
+				if (m_region.empty())
+				{
+					const bool isLoopback = (m_mmHost == "127.0.0.1" || m_mmHost == "::1" || m_mmHost == "localhost");
+					m_region = isLoopback ? "local" : "us-east";
+				}
+				if (const char* relaysEnv = LookupEnv4Glory("RELAYS"))
+				{
+					std::string_view sv(relaysEnv);
+					const size_t eq = sv.find('=');
+					const size_t comma = sv.find(',');
+					std::string_view part = (comma == std::string_view::npos) ? sv : sv.substr(0u, comma);
+					if (eq != std::string_view::npos && eq < part.size())
+						part = part.substr(eq + 1u);
+					std::string rh;
+					uint16_t rp = 0u;
+					if (ParseHostPort(part, rh, rp, 0u) && rp != 0u)
+					{
+						m_relayHost = rh;
+						m_relayPort = rp;
+					}
+				}
+
+				m_maxPingMs = 120u;
+				const char* pingEnv = LookupEnv4Glory("MAX_PING");
+				if (!pingEnv || !pingEnv[0])
+					pingEnv = LookupEnv4Glory("MAX_PING_MS");
+				if (pingEnv && pingEnv[0])
+				{
+					const unsigned long v = std::strtoul(pingEnv, nullptr, 10);
+					if (v >= 10ul && v <= 2000ul)
+						m_maxPingMs = static_cast<uint16_t>(v);
+				}
+				m_relayOnly = ParseEnvBool4Glory("RELAY_ONLY", false);
+
+				const auto id = m_session.user_identity();
+				m_clientId = GenerateUniqueClientId(id.uid_str, id.effective_player_tag());
+
+				(void)m_mmSock.ConfigureEndpoint(m_mmHost, m_mmPort);
+				ApplyMatchmakingClientConfig();
+			}
+
+			void ApplyMatchmakingClientConfig()
+			{
+				const auto id = m_session.user_identity();
+				smash4_online::MatchmakingClientConfig cfg = m_session.matchmaking().config();
+				cfg.client_id = m_clientId ? m_clientId : 1ull;
+				cfg.region = m_region.empty() ? "us-east" : m_region;
+				if (const char* tagEnv = LookupEnv4Glory("PLAYER_TAG"); tagEnv && tagEnv[0])
+					cfg.player_tag = TrimAscii(tagEnv);
+				else
+					cfg.player_tag = id.effective_player_tag();
+				cfg.max_ping_ms = m_maxPingMs;
+				cfg.measured_rtt_ms = 12u;
+				cfg.queue_timeout_ms = 0ull; // No artificial search timeout; heartbeat until paired or user cancels.
+				cfg.relay_only = m_relayOnly;
+				cfg.gameplay_only = true;
+				cfg.netcode_version = smash4_online::kCurrentNetcodeVersion;
+				cfg.identity = id;
+				cfg.local_ipv4_be = m_relayOnly ? 0u : m_mmSock.LocalIpv4Be();
+				cfg.local_port = m_relayOnly ? 0u : m_portRes.EnsureReserved();
+				m_session.matchmaking().configure(cfg);
+			}
+
+			void InstallAdapterMenuHooks()
+			{
+				m_glue.hasSceneReqSetName = PoyoBridge::VerifyGuestSig4(kVaSceneRequestSetName, kSigSceneRequestSetName);
+				m_glue.hasPopScene = PoyoBridge::VerifyGuestSig4(kVaSceneManagerPopScene, kSigSceneManagerPopScene);
+				m_glue.hasStateMachineRequestState = PoyoBridge::VerifyGuestSig4(kVaStateMachineRequestState, kSigStateMachineRequestState);
+				m_glue.hasMenuViewSetActive = PoyoBridge::VerifyGuestSig4(kVaMenuViewSetActive, kSigMenuViewSetActive);
+
+				if (PoyoBridge::VerifyGuestSig4(kVaMenuButtonOpenView, kSigMenuButtonOpenView))
+				{
+					m_hookOpenViewInstalled = PoyoBridge::RegisterGuestHook(kVaMenuButtonOpenView, &HookMenuButtonOpenView, this, true);
+				}
+				if (PoyoBridge::VerifyGuestSig4(kVaMenuBtnSeqUpdate, kSigMenuBtnSeqUpdate))
+				{
+					m_hookMenuBtnSeqUpdateInstalled = PoyoBridge::RegisterGuestHook(kVaMenuBtnSeqUpdate, &HookMenuBtnSeqUpdate, this, true);
+				}
+				if (PoyoBridge::VerifyGuestSig4(kVaMenuViewUpdate, kSigMenuViewUpdate))
+				{
+					m_hookMenuViewUpdateInstalled = PoyoBridge::RegisterGuestHook(kVaMenuViewUpdate, &HookMenuViewUpdate, this, false);
+				}
+				if (PoyoBridge::VerifyGuestSig4(kVaMenuViewOnDecideSlot, kSigMenuViewOnDecideSlot))
+				{
+					m_hookMenuOnDecideInstalled = PoyoBridge::RegisterGuestHook(kVaMenuViewOnDecideSlot, &HookMenuViewOnDecideSlot, this, true);
+				}
+			}
+
+			void UnregisterAdapterMenuHooks() noexcept
+			{
+				if (m_hookOpenViewInstalled)
+				{
+					PoyoBridge::UnregisterGuestHook(kVaMenuButtonOpenView);
+					m_hookOpenViewInstalled = false;
+				}
+				if (m_hookMenuBtnSeqUpdateInstalled)
+				{
+					PoyoBridge::UnregisterGuestHook(kVaMenuBtnSeqUpdate);
+					m_hookMenuBtnSeqUpdateInstalled = false;
+				}
+				if (m_hookMenuViewUpdateInstalled)
+				{
+					PoyoBridge::UnregisterGuestHook(kVaMenuViewUpdate);
+					m_hookMenuViewUpdateInstalled = false;
+				}
+				if (m_hookMenuOnDecideInstalled)
+				{
+					PoyoBridge::UnregisterGuestHook(kVaMenuViewOnDecideSlot);
+					m_hookMenuOnDecideInstalled = false;
+				}
+			}
+
+			static PoyoBridge::GuestHookAction HookMenuButtonOpenView(PoyoBridge::GuestHookContext& ctx, void* user) noexcept
+			{
+				auto* self = static_cast<ForGloryOnlinePluginImpl*>(user);
+				if (!self)
+					return PoyoBridge::GuestHookAction::RunOriginal;
+				if (self->m_glue.bootToOnlineWantWifiView.load(std::memory_order_acquire) && ctx.gpr[4] == 0u)
+				{
+					self->m_glue.bootToOnlineWantWifiView.store(false, std::memory_order_release);
+					ctx.gpr[4] = 2u; // MenuViewWifiScene
+					cemuLog_log(LogType::Force, "[ForGlory] Boot-to-Online: opening MenuViewWifiScene (viewId=2) directly");
+				}
+				const uint32_t viewId = ctx.gpr[4];
+				self->m_glue.activeMenuViewId.store(viewId, std::memory_order_release);
+				if (viewId == smash4_online::guest_layout::kMenuViewMain)
+					self->m_session.on_scene_change("MenuViewMainScene");
+				else if (viewId == smash4_online::guest_layout::kMenuViewWifiTop)
+					self->m_session.on_scene_change("MenuViewWifiScene");
+				else if (viewId == smash4_online::guest_layout::kMenuViewWifiFriends)
+					self->m_session.on_scene_change("MenuViewWifiFriendSubScene");
+				else if (viewId == smash4_online::guest_layout::kMenuViewWifiAnyone)
+					self->m_session.on_scene_change("MenuViewWifiOtherScene");
+				return PoyoBridge::GuestHookAction::RunOriginal;
+			}
+
+			static PoyoBridge::GuestHookAction HookMenuBtnSeqUpdate(PoyoBridge::GuestHookContext& ctx, void* user) noexcept
+			{
+				auto* self = static_cast<ForGloryOnlinePluginImpl*>(user);
+				if (!self)
+					return PoyoBridge::GuestHookAction::RunOriginal;
+				if (self->m_glue.pendingMenuBtnExitToCss.exchange(false, std::memory_order_acq_rel))
+				{
+					const uint32_t menuBtnSeq = ctx.gpr[3];
+					if (menuBtnSeq >= 0x10000000u && memory_isAddressRangeAccessible(menuBtnSeq + 168u, 4u))
+					{
+						self->m_glue.pendingMenuSeqToCss.store(true, std::memory_order_release);
+						self->m_glue.pendingMenuViewExit.store(true, std::memory_order_release);
+						WriteGuestU8(menuBtnSeq + 152u, 0u);
+						WriteGuestBE16(menuBtnSeq + 160u, 0u);
+						WriteGuestBE16(menuBtnSeq + 162u, 0xFFFFu);
+						WriteGuestBE32(menuBtnSeq + 164u, kVaMenuBtnSeqExitState);
+						cemuLog_log(LogType::Force, "[ForGlory] MenuButtonSequenceScene -> native exit state (0x029AD5C0) -> CSS");
+					}
+				}
+				return PoyoBridge::GuestHookAction::RunOriginal;
+			}
+
+			static PoyoBridge::GuestHookAction HookMenuViewUpdate(PoyoBridge::GuestHookContext& ctx, void* user) noexcept
+			{
+				auto* self = static_cast<ForGloryOnlinePluginImpl*>(user);
+				if (!self || !self->m_glue.hasMenuViewSetActive)
+					return PoyoBridge::GuestHookAction::RunOriginal;
+				if (self->m_glue.pendingMenuViewExit.exchange(false, std::memory_order_acq_rel))
+				{
+					const uint32_t viewThis = ctx.gpr[3];
+					if (viewThis >= 0x10000000u && memory_isAddressRangeAccessible(viewThis + 0x228u, 4u))
+					{
+						const uint32_t ctrl = ReadGuestBE32(viewThis + 0x228u);
+						if (ctrl >= 0x10000000u && memory_isAddressRangeAccessible(ctrl + 0x20u, 4u) &&
+						    ReadGuestBE32(ctrl + 0x20u) <= 3u)
+						{
+							const uint32_t savedR3 = ctx.gpr[3];
+							const uint32_t savedR4 = ctx.gpr[4];
+							PoyoBridge::CallGuest(ctx, kVaMenuViewSetActive, viewThis, 0u);
+							ctx.gpr[3] = savedR3;
+							ctx.gpr[4] = savedR4;
+						}
+					}
+				}
+				return PoyoBridge::GuestHookAction::RunOriginal;
+			}
+
+			static PoyoBridge::GuestHookAction HookMenuViewOnDecideSlot(PoyoBridge::GuestHookContext& ctx, void* user) noexcept
+			{
+				auto* self = static_cast<ForGloryOnlinePluginImpl*>(user);
+				if (!self)
+					return PoyoBridge::GuestHookAction::RunOriginal;
+				const uint32_t viewThis = ctx.gpr[3];
+				const uint32_t slot = ctx.gpr[4];
+				if (viewThis < 0x10000000u || !memory_isAddressRangeAccessible(viewThis + 0x1E8u, 64u))
+					return PoyoBridge::GuestHookAction::RunOriginal;
+
+				const uint32_t vtable = ReadGuestBE32(viewThis + 0x54u);
+				const uint32_t buttonCount = ReadGuestBE32(viewThis + 0x144u);
+				const uint32_t globalButtonId = (slot < buttonCount && slot < 16u)
+					? ReadGuestBE32(viewThis + 0x1E8u + slot * 4u)
+					: 0u;
+
+				if (vtable == kVtblMenuViewWifiScene || vtable == kVtblMenuViewWifiOtherScene)
+				{
+					cemuLog_log(LogType::Force, "[ForGlory] MenuViewBase::onDecideSlot(vtbl=0x{:08x}, slot={}, btnId={})",
+						vtable, slot, globalButtonId);
+				}
+
+				if (vtable == kVtblMenuViewWifiOtherScene && (globalButtonId == 23u || globalButtonId == 24u))
+				{
+					const auto mode = (globalButtonId == 24u)
+						? smash4_online::MatchQueueMode::kRanked1v1
+						: smash4_online::MatchQueueMode::kForGlory1v1;
+					std::string notice;
+					const auto pol = self->m_session.active_wave1_queue_gate_policy();
+					if (!smash4_online::evaluate_wave1_queue_gate(mode, pol, notice))
+					{
+						// Keep menu active and surface native popup notice.
+						WriteGuestBE32(viewThis + 0x138u, 0u);
+						const uint32_t ctrl = ReadGuestBE32(viewThis + 0x228u);
+						if (ctrl >= 0x10000000u)
+						{
+							WriteGuestU8(ctrl + 72u, 0u);
+							WriteGuestU8(ctrl + 73u, 0u);
+							WriteGuestU8(ctrl + 74u, 0u);
+							WriteGuestBE16(ctrl + 92u, 0u);
+							WriteGuestBE16(ctrl + 94u, 0xFFFFu);
+							WriteGuestBE32(ctrl + 96u, kVaMenuLayoutIdleState);
+						}
+						if (!notice.empty())
+							(void)self->m_session.popup().queue_notice(notice, smash4_online::plugins::PopupPurpose::kOnlineMenuNotice);
+						cemuLog_log(LogType::Force, "[ForGlory] Wave1 gate blocked btnId={}: {}", globalButtonId, notice);
+						return PoyoBridge::GuestHookAction::Return;
+					}
+
+					// Cancel native sub-menu reopen and jump cleanly to Online CSS + start matchmaking.
+					WriteGuestBE32(viewThis + 0x138u, 0u);
+					const uint32_t ctrl = ReadGuestBE32(viewThis + 0x228u);
+					if (ctrl >= 0x10000000u)
+					{
+						WriteGuestU8(ctrl + 72u, 0u);
+						WriteGuestU8(ctrl + 73u, 0u);
+						WriteGuestU8(ctrl + 74u, 0u);
+					}
+					WriteGuestBE32(smash4_online::guest_layout::kAddrAppState + smash4_online::guest_layout::kAppGlobalModeIdOff, 0x01u);
+					self->m_glue.onlineIntentActive.store(true, std::memory_order_release);
+					self->m_glue.inRoomCssMode.store(false, std::memory_order_release);
+					self->m_glue.requestedQueueMode.store(static_cast<uint8_t>(mode), std::memory_order_release);
+					self->m_glue.startQueueRequested.store(true, std::memory_order_release);
+					self->m_glue.pendingMenuBtnExitToCss.store(true, std::memory_order_release);
+					cemuLog_log(LogType::Force, "[ForGlory] MenuViewWifiOtherScene btnId={} -> entering 1v1 Online CSS & starting queue ({})",
+						globalButtonId, smash4_online::queue_mode_name(mode));
+					return PoyoBridge::GuestHookAction::Return;
+				}
+
+				return PoyoBridge::GuestHookAction::RunOriginal;
+			}
+
+			void PollJoinRoomIpc()
+			{
+				const std::filesystem::path dir = m_host.online_dir();
+				if (dir.empty())
+					return;
+				const std::filesystem::path ipcPath = dir / "join-room.json";
+				std::error_code ec;
+				if (!std::filesystem::is_regular_file(ipcPath, ec))
+					return;
+
+				// Consume atomically via rename before reading so concurrent writes never collide or replay.
+				const std::filesystem::path consumedPath =
+					dir / ("join-room.json.consumed." + std::to_string(m_frameTickCount));
+				std::filesystem::rename(ipcPath, consumedPath, ec);
+				if (ec)
+					return;
+
+				std::string payload;
+				{
+					std::ifstream f(consumedPath, std::ios::in | std::ios::binary);
+					if (f.is_open())
+					{
+						std::ostringstream ss;
+						ss << f.rdbuf();
+						payload = ss.str();
+					}
+				}
+				std::filesystem::remove(consumedPath, ec);
+
+				if (payload.empty() || payload.size() > 32768u)
+					return;
+
+				picojson::value root;
+				if (!picojson::parse(root, payload).empty() || !root.is<picojson::object>())
+				{
+					cemuLog_log(LogType::Force, "[ForGlory:IPC] Ignoring malformed join-room.json");
+					return;
+				}
+				const auto& obj = root.get<picojson::object>();
+				auto getStr = [&](const char* k) -> std::string {
+					auto it = obj.find(k);
+					return (it != obj.end() && it->second.is<std::string>()) ? TrimAscii(it->second.get<std::string>()) : std::string{};
+				};
+				auto getBool = [&](const char* k, bool def) -> bool {
+					auto it = obj.find(k);
+					return (it != obj.end() && it->second.is<bool>()) ? it->second.get<bool>() : def;
+				};
+				auto getU8 = [&](const char* k, uint8_t def) -> uint8_t {
+					auto it = obj.find(k);
+					if (it != obj.end() && it->second.is<double>())
+					{
+						const double v = it->second.get<double>();
+						if (v >= 0.0 && v <= 255.0)
+							return static_cast<uint8_t>(v);
+					}
+					return def;
+				};
+
+				// Enforce optional targetManifestSha256 fail-closed check.
+				std::string targetManifestHex = getStr("targetManifestSha256");
+				if (targetManifestHex.empty())
+					targetManifestHex = getStr("manifestSha256");
+				if (!targetManifestHex.empty())
+				{
+					std::array<uint8_t, 32> wanted{};
+					if (!ParseHexSha256(targetManifestHex, wanted) || wanted != m_host.active_manifest_sha256())
+					{
+						cemuLog_log(LogType::Force, "[ForGlory:IPC] Refused join-room.json: targetManifestSha256 mismatch");
+						return;
+					}
+				}
+
+				// Ignore IPC if already actively inside a rollback match.
+				if (m_session.phase() == smash4_online::SessionPhase::kInMatch || Rollback::IsSessionRunning())
+				{
+					cemuLog_log(LogType::Force, "[ForGlory:IPC] Refused join-room.json: match already in progress");
+					return;
+				}
+
+				const std::string kind = ToLowerAscii(getStr("kind"));
+				const std::string action = ToLowerAscii(getStr("action"));
+				std::string code = getStr("code");
+				const std::string connectCode = getStr("connectCode");
+				if (code.empty())
+					code = connectCode;
+				const std::string queueName = getStr("queue");
+				const uint8_t maxPlayers = std::clamp<uint8_t>(
+					getU8("maxPlayers", getU8("max_players", 4u)), 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
+				const bool isPrivate = !getBool("public", true) || getBool("private", false);
+				if (auto it = obj.find("relayOnly"); it != obj.end() && it->second.is<bool>())
+					m_relayOnly = it->second.get<bool>();
+
+				ApplyMatchmakingClientConfig();
+				(void)m_mmSock.EnsureOpen();
+				std::string err;
+				bool ok = false;
+
+				if (kind == "create" || (kind == "room" && action == "create"))
+				{
+					ok = m_session.matchmaking().create_room(code, maxPlayers, isPrivate, &err);
+					if (ok)
+					{
+						m_ipcAutoStartRoomHost = true;
+						m_roomCreatedAtMs = m_host.monotonic_now_ms();
+						m_lastRoomStartTryMs = 0u;
+						m_glue.onlineIntentActive.store(true, std::memory_order_release);
+						m_glue.inRoomCssMode.store(true, std::memory_order_release);
+						RequestEnterCssFromMenuIfNeeded();
+						cemuLog_log(LogType::Force, "[ForGlory:IPC] create_room(code='{}', max={}, mm={}:{})",
+							code, maxPlayers, m_mmHost, m_mmPort);
+					}
+				}
+				else if (kind == "join" || (kind == "room" && action != "create") || (kind.empty() && !code.empty()))
+				{
+					ok = m_session.matchmaking().join_room(code, &err);
+					if (ok)
+					{
+						m_ipcAutoStartRoomHost = false;
+						m_glue.onlineIntentActive.store(true, std::memory_order_release);
+						m_glue.inRoomCssMode.store(true, std::memory_order_release);
+						RequestEnterCssFromMenuIfNeeded();
+						cemuLog_log(LogType::Force, "[ForGlory:IPC] join_room(code='{}', mm={}:{})",
+							code, m_mmHost, m_mmPort);
+					}
+				}
+				else if (kind == "direct")
+				{
+					if (action == "create")
+					{
+						ok = m_session.matchmaking().create_room(code, 2u, true, &err);
+						m_ipcAutoStartRoomHost = ok;
+						m_roomCreatedAtMs = m_host.monotonic_now_ms();
+						m_lastRoomStartTryMs = 0u;
+					}
+					else if (!code.empty())
+					{
+						ok = m_session.matchmaking().join_room(code, &err);
+						m_ipcAutoStartRoomHost = false;
+					}
+					else
+					{
+						ok = m_session.matchmaking().join_queue(smash4_online::MatchQueueMode::kDirect, 2u, &err);
+					}
+					if (ok)
+					{
+						m_glue.onlineIntentActive.store(true, std::memory_order_release);
+						m_glue.inRoomCssMode.store(false, std::memory_order_release);
+						RequestEnterCssFromMenuIfNeeded();
+						cemuLog_log(LogType::Force, "[ForGlory:IPC] direct(action='{}', code='{}', mm={}:{})",
+							action, code, m_mmHost, m_mmPort);
+					}
+				}
+				else if (kind == "queue")
+				{
+					smash4_online::MatchQueueMode mode = smash4_online::MatchQueueMode::kForGlory1v1;
+					uint8_t defMax = 2u;
+					if (ParseQueueModeFromName(queueName, mode, defMax))
+					{
+						const uint8_t effMax = (obj.count("maxPlayers") || obj.count("max_players")) ? maxPlayers : defMax;
+						ok = m_session.matchmaking().join_queue(mode, effMax, &err);
+						if (ok)
+						{
+							m_queueSubmittedForSearch = true;
+							m_ipcAutoStartRoomHost = false;
+							m_glue.onlineIntentActive.store(true, std::memory_order_release);
+							RequestEnterCssFromMenuIfNeeded();
+							cemuLog_log(LogType::Force, "[ForGlory:IPC] join_queue(mode={}, max={}, mm={}:{})",
+								smash4_online::queue_mode_name(mode), effMax, m_mmHost, m_mmPort);
+						}
+					}
+					else
+					{
+						err = "unknown queue mode";
+					}
+				}
+				else
+				{
+					err = "unsupported join-room kind";
+				}
+
+				if (!ok)
+				{
+					cemuLog_log(LogType::Force, "[ForGlory:IPC] join-room.json dispatch failed (kind='{}', action='{}', err='{}')",
+						kind, action, err);
+				}
+			}
+
+			void RequestEnterCssFromMenuIfNeeded() noexcept
+			{
+				if (m_glue.seqSceneThis.load(std::memory_order_acquire) < 0x10000000u)
+				{
+					m_glue.pendingMenuBtnExitToCss.store(true, std::memory_order_release);
+					m_glue.pendingMenuViewExit.store(true, std::memory_order_release);
+				}
+			}
+
+			void DriveMatchmakingStateMachine()
+			{
+				auto& mm = m_session.matchmaking();
+
+				// 1. Trigger queue join when menu hook or OnlineSession entered Searching.
+				const bool menuRequested = m_glue.startQueueRequested.exchange(false, std::memory_order_acq_rel);
+				const bool sessionSearching = (m_session.phase() == smash4_online::SessionPhase::kSearching);
+				if ((menuRequested || (sessionSearching && !m_queueSubmittedForSearch)) &&
+				    mm.state() == smash4_online::MatchmakingState::kIdle)
+				{
+					ApplyMatchmakingClientConfig();
+					(void)m_mmSock.EnsureOpen();
+					const auto mode = static_cast<smash4_online::MatchQueueMode>(
+						m_glue.requestedQueueMode.load(std::memory_order_acquire));
+					std::string err;
+					if (mm.join_queue(mode, 2u, &err))
+					{
+						m_queueSubmittedForSearch = true;
+						m_ipcAutoStartRoomHost = false;
+						cemuLog_log(LogType::Force,
+							"[ForGlory:MM] Sent QueueJoin(mode={}, region={}, clientId=0x{:016x}, gamePort={}) -> {}:{}",
+							smash4_online::queue_mode_name(mode), m_region, m_clientId,
+							m_portRes.Port(), m_mmHost, m_mmPort);
+					}
+					else
+					{
+						cemuLog_log(LogType::Force, "[ForGlory:MM] join_queue failed: {}", err);
+					}
+				}
+				else if (!sessionSearching && mm.state() == smash4_online::MatchmakingState::kIdle)
+				{
+					m_queueSubmittedForSearch = false;
+				}
+
+				// 2. Host room start trigger (IPC-driven create_room or host room ready once >=2 players).
+				if (mm.state() == smash4_online::MatchmakingState::kInRoom &&
+				    mm.room_local_slot() == 0u &&
+				    !mm.room_code().empty())
+				{
+					const bool shouldStart = m_ipcAutoStartRoomHost ||
+					                         (m_session.room_css().is_local_ready() && mm.room_current_players() >= 2u);
+					if (shouldStart)
+					{
+						const uint64_t nowMs = m_host.monotonic_now_ms();
+						const bool initialElapsed = (m_roomCreatedAtMs == 0u) ||
+						                            (nowMs >= m_roomCreatedAtMs && (nowMs - m_roomCreatedAtMs) >= kRoomStartInitialDelayMs);
+						const bool retryElapsed = (m_lastRoomStartTryMs == 0u) ||
+						                          (nowMs >= m_lastRoomStartTryMs && (nowMs - m_lastRoomStartTryMs) >= kRoomStartRetryMs);
+						if (initialElapsed && retryElapsed)
+						{
+							m_lastRoomStartTryMs = nowMs;
+							std::string err;
+							if (mm.start_room_match(1u, 0u, 0u, nullptr, &err))
+							{
+								cemuLog_log(LogType::Force, "[ForGlory:MM] Sent RoomStart(code='{}') -> {}:{}",
+									mm.room_code(), m_mmHost, m_mmPort);
+							}
+						}
+					}
+				}
+			}
+
+			void DrainOutboundMmDatagrams()
+			{
+				auto out = m_session.matchmaking().poll_outbound_datagrams();
+				for (const auto& dgram : out)
+				{
+					if (!dgram.empty())
+						(void)m_mmSock.SendDatagram(dgram.data(), dgram.size());
+				}
+			}
+
+			void PumpMatchmakingSocket()
+			{
+				DrainOutboundMmDatagrams();
+				if (!m_mmSock.IsOpen())
+					return;
+
+				std::array<uint8_t, smash4_online::kMmMaxDatagramBytes> buf{};
+				auto& mm = m_session.matchmaking();
+				for (int i = 0; i < 64; ++i)
+				{
+					size_t len = 0u;
+					if (!m_mmSock.RecvDatagram(buf.data(), buf.size(), len))
+						break;
+					smash4_online::MmPacket pkt{};
+					if (!smash4_online::decode_mm_packet(buf.data(), len, pkt))
+						continue;
+
+					// Transient RoomStart before 2nd player joins returns kNotEnoughPlayers:
+					// keep MatchmakingClient in kInRoom so host retries cleanly once peer joins.
+					if (pkt.type == smash4_online::MmMsgType::kRoomReply &&
+					    pkt.status == smash4_online::MatchmakingError::kNotEnoughPlayers &&
+					    m_ipcAutoStartRoomHost &&
+					    mm.state() == smash4_online::MatchmakingState::kInRoom)
+					{
+						continue;
+					}
+
+					if (pkt.type == smash4_online::MmMsgType::kMatchFound)
+					{
+						m_ipcAutoStartRoomHost = false;
+						m_transport.SetPendingHandoverAuthMetadata(
+							pkt.match.match_id,
+							pkt.match.relay_expiry_s,
+							pkt.match.connect_token,
+							&m_portRes);
+						cemuLog_log(LogType::Force,
+							"[ForGlory:MM] MatchFound! matchId={} slot={}/{} seed=0x{:016x} relayPort={} expiry={} peers={}",
+							pkt.match.match_id, pkt.match.local_slot, pkt.match.num_players,
+							pkt.match.effective_session_seed(), pkt.match.relay_port,
+							pkt.match.relay_expiry_s, pkt.match.peers.size());
+					}
+					else if (pkt.type == smash4_online::MmMsgType::kRoomReply)
+					{
+						cemuLog_log(LogType::Force,
+							"[ForGlory:MM] RoomReply(status={}, code='{}', slot={}, players={}/{}, detail='{}')",
+							smash4_online::matchmaking_error_name(pkt.status), pkt.room_code,
+							pkt.local_slot, pkt.current_players, pkt.max_players, pkt.detail);
+					}
+					else if (pkt.type == smash4_online::MmMsgType::kQueueAck)
+					{
+						cemuLog_log(LogType::Force,
+							"[ForGlory:MM] QueueAck(status={}, ticket={}, queued={})",
+							smash4_online::matchmaking_error_name(pkt.status), pkt.queue_ticket, pkt.queued_players);
+					}
+
+					(void)mm.on_datagram(buf.data(), len);
+				}
+			}
+
+			void CheckArmGuestMatchLaunch()
+			{
+				if (m_session.phase() != smash4_online::SessionPhase::kLaunchingMatch)
+					return;
+				if (!m_session.has_active_handover_plan() || !m_transport.IsConnected())
+					return;
+				const auto plan = m_session.active_handover_plan();
+				if (plan.match_id != 0u && plan.match_id == m_lastArmedLaunchMatchId)
+					return;
+
+				// Ensure distinct default P1/P2 Mario costumes deterministically across both peers.
+				auto setup = m_session.active_match_setup();
+				if (setup.players[0].active && setup.players[1].active &&
+				    setup.players[0].fighter_id == setup.players[1].fighter_id &&
+				    setup.players[0].costume_id == setup.players[1].costume_id)
+				{
+					setup.players[1].costume_id = static_cast<uint8_t>((setup.players[0].costume_id + 1u) % 8u);
+					m_session.set_active_match_setup(setup);
+				}
+
+				m_lastArmedLaunchMatchId = plan.match_id ? plan.match_id : 1u;
+				m_glue.onlineIntentActive.store(true, std::memory_order_release);
+				RequestEnterCssFromMenuIfNeeded();
+				m_glue.pendingForceLaunchGuest.store(true, std::memory_order_release);
+				cemuLog_log(LogType::Force,
+					"[ForGlory] Armed guest MeleeScene launch (matchId={}, stage={}, seed=0x{:016x}, seq=0x{:08x})",
+					m_lastArmedLaunchMatchId, setup.stage_id, setup.match_seed,
+					m_glue.seqSceneThis.load(std::memory_order_acquire));
+			}
+
+			void FlushCompletedReplayIfNeeded()
+			{
+				const std::vector<uint8_t> bytes = m_session.last_completed_replay_bytes();
+				if (bytes.empty())
+					return;
+				const uint64_t digest = Fnv1aBytes(bytes.data(), bytes.size());
+				if (bytes.size() == m_lastFlushedReplaySize && digest == m_lastFlushedReplayHash)
+					return;
+
+				const std::filesystem::path dir = m_host.replay_dir();
+				if (dir.empty())
+					return;
+				std::error_code ec;
+				std::filesystem::create_directories(dir, ec);
+				if (ec)
+					return;
+
+				const auto now = std::chrono::system_clock::now();
+				const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+				const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000;
+				std::tm tmUtc{};
+#ifdef _WIN32
+				gmtime_s(&tmUtc, &tt);
+				const int pid = ::_getpid();
+#else
+				gmtime_r(&tt, &tmUtc);
+				const int pid = ::getpid();
+#endif
+				char nameBuf[96]{};
+				std::snprintf(nameBuf, sizeof(nameBuf),
+					"4glory_%04d%02d%02d_%02d%02d%02d_%03lld.sm4rep",
+					tmUtc.tm_year + 1900, tmUtc.tm_mon + 1, tmUtc.tm_mday,
+					tmUtc.tm_hour, tmUtc.tm_min, tmUtc.tm_sec,
+					static_cast<long long>(ms));
+				const std::filesystem::path finalPath = dir / nameBuf;
+				const std::filesystem::path tmpPath = dir / (std::string(nameBuf) + ".tmp." + std::to_string(pid));
+
+				{
+					std::ofstream out(tmpPath, std::ios::out | std::ios::binary | std::ios::trunc);
+					if (!out.is_open())
+						return;
+					out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+					out.flush();
+					if (!out.good())
+					{
+						out.close();
+						std::filesystem::remove(tmpPath, ec);
+						return;
+					}
+				}
+				std::filesystem::rename(tmpPath, finalPath, ec);
+				if (ec)
+				{
+					std::filesystem::remove(tmpPath, ec);
+					return;
+				}
+				m_lastFlushedReplaySize = bytes.size();
+				m_lastFlushedReplayHash = digest;
+				m_lastFlushedReplayPath = finalPath.generic_string();
+				cemuLog_log(LogType::Force, "[ForGlory:Replay] Flushed {} bytes (.sm4rep v2) to {}",
+					bytes.size(), m_lastFlushedReplayPath);
+			}
+
 			WiiuNetTransportBridge m_transport;
+			GuestTransitionGlue m_glue;
 			CemuPoyoSmash4Host m_host;
 			smash4_online::OnlineSession m_session;
+			NonBlockingMmSocket m_mmSock;
+			GameplayPortReservation m_portRes;
 			smash4_online::OverlayViewport m_lastViewport{};
+			std::string m_mmHost = kDefaultMmHost;
+			uint16_t m_mmPort = kDefaultMmPort;
+			std::string m_relayHost;
+			uint16_t m_relayPort = 0u;
+			std::string m_region = "us-east";
+			uint16_t m_maxPingMs = 120u;
+			bool m_relayOnly = false;
+			uint64_t m_clientId = 1ull;
+			uint64_t m_frameTickCount = 0u;
 			bool m_armed = false;
 			bool m_rumbleDisabled = true;
+			bool m_queueSubmittedForSearch = false;
+			bool m_ipcAutoStartRoomHost = false;
+			uint64_t m_roomCreatedAtMs = 0u;
+			uint64_t m_lastRoomStartTryMs = 0u;
+			uint32_t m_lastArmedLaunchMatchId = 0u;
+			bool m_hookOpenViewInstalled = false;
+			bool m_hookMenuBtnSeqUpdateInstalled = false;
+			bool m_hookMenuViewUpdateInstalled = false;
+			bool m_hookMenuOnDecideInstalled = false;
+			size_t m_lastFlushedReplaySize = 0u;
+			uint64_t m_lastFlushedReplayHash = 0u;
+			std::string m_lastFlushedReplayPath;
 		};
 	} // namespace
 

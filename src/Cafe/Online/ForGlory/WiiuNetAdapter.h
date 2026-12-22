@@ -63,6 +63,7 @@ namespace Rollback
 		std::string relayHost;
 		uint16_t relayPort = 0u;
 		uint64_t relayToken = 0u;
+		uint64_t connectToken = 0u;
 		uint32_t relayRoomId = 0u;
 		uint32_t relayExpiryS = 0u;
 		wiiunet::NetImpairmentConfig impairment{};
