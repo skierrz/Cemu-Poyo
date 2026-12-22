@@ -86,7 +86,17 @@ namespace OnlinePlugin
 		// Overlay UI
 		virtual bool IsOverlayActive(bool padView) const = 0;
 		virtual bool WantsOverlayRender(bool padView) const = 0;
+		virtual void PrepareOverlay(bool /*padView*/, float /*presentX*/, float /*presentY*/,
+		                            float /*presentW*/, float /*presentH*/,
+		                            float /*windowW*/, float /*windowH*/) {}
 		virtual void RenderOverlay(float windowWidth, float windowHeight, float fontSize) = 0;
+		virtual void ReleaseOverlayGpuResources() {}
+
+		// Optional crossplay/input policy hooks (default false preserves upstream behavior)
+		virtual bool UseRetailHpadClamp() const { return false; }
+		virtual bool ShouldStripOnlineStartButton() const { return false; }
+		virtual bool SuppressVpadInGcMode() const { return false; }
+		virtual bool IsRumbleDisabled() const { return false; }
 
 		// Harness IPC dispatch
 		virtual HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,
@@ -133,7 +143,16 @@ namespace OnlinePlugin
 
 	bool IsOverlayActive(bool padView);
 	bool WantsOverlayRender(bool padView);
+	void PrepareOverlay(bool padView, float presentX, float presentY,
+	                    float presentW, float presentH,
+	                    float windowW, float windowH);
 	void RenderOverlay(float windowWidth, float windowHeight, float fontSize);
+	void ReleaseOverlayGpuResources();
+
+	bool UseRetailHpadClamp();
+	bool ShouldStripOnlineStartButton();
+	bool SuppressVpadInGcMode();
+	bool IsRumbleDisabled();
 
 	HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,
 	                                   picojson::object& res, std::string& errOut);

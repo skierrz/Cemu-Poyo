@@ -32,6 +32,7 @@
 #include "Cafe/TitleList/GameInfo.h"
 
 #include "Cafe/HW/Latte/Core/LatteTiming.h" // vsync control
+#include "Cafe/Online/OnlinePlugin.h"
 #include "Cafe/Rollback/Rollback.h"
 
 #include <condition_variable>
@@ -2668,6 +2669,7 @@ void VulkanRenderer::Shutdown()
 	RendererShaderVk::Shutdown();
 	PipelineCompiler::CompileThreadPool_Stop();
 
+	OnlinePlugin::ReleaseOverlayGpuResources();
 	DeleteFontTextures();
 	Renderer::Shutdown();
 	if (m_imguiRenderPass != VK_NULL_HANDLE)
@@ -2894,8 +2896,26 @@ ImTextureID VulkanRenderer::GenerateTexture(const std::vector<uint8>& data, cons
 	}
 }
 
+ImTextureID VulkanRenderer::GenerateTextureRGBA(const std::vector<uint8>& data, const Vector2i& size)
+{
+	if (size.x <= 0 || size.y <= 0 || data.size() < static_cast<size_t>(size.x) * static_cast<size_t>(size.y) * 4u)
+		return nullptr;
+	try
+	{
+		draw_endRenderPass();
+		return (ImTextureID)ImGui_ImplVulkan_GenerateTexture(m_state.currentCommandBuffer, data, size);
+	}
+	catch (const std::exception& ex)
+	{
+		cemuLog_log(LogType::Force, "can't generate imgui rgba texture: {}", ex.what());
+		return nullptr;
+	}
+}
+
 void VulkanRenderer::DeleteTexture(ImTextureID id)
 {
+	if (!id)
+		return;
 	WaitDeviceIdle();
 	ImGui_ImplVulkan_DeleteTexture(id);
 }

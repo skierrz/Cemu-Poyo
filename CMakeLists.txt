@@ -110,8 +110,22 @@ if (MSVC)
 		if((CMAKE_LINKER MATCHES ".*lld-link.*") AND (CMAKE_AR MATCHES ".*llvm-lib.*"))
 			set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY STATIC_LIBRARY_OPTIONS /llvmlibthin)
 		endif()
+		# Strip local source/build paths from __FILE__ and debug metadata in Release builds.
+		add_compile_options(
+			"$<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CONFIG:Release,RelWithDebInfo>>:/clang:-ffile-prefix-map=${CMAKE_SOURCE_DIR}=cemu-poyo>"
+			"$<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CONFIG:Release,RelWithDebInfo>>:/clang:-ffile-prefix-map=${CMAKE_BINARY_DIR}=cemu-build>"
+		)
+		if(DEFINED VCPKG_INSTALLED_DIR AND NOT "${VCPKG_INSTALLED_DIR}" STREQUAL "")
+			add_compile_options(
+				"$<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CONFIG:Release,RelWithDebInfo>>:/clang:-ffile-prefix-map=${VCPKG_INSTALLED_DIR}=cemu-vcpkg>"
+			)
+		endif()
   	else()
 	  add_compile_options(/GT)
+	  add_compile_options(
+		"$<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CONFIG:Release,RelWithDebInfo>>:/d1trimfile:${CMAKE_SOURCE_DIR}\\>"
+		"$<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CONFIG:Release,RelWithDebInfo>>:/d1trimfile:${CMAKE_BINARY_DIR}\\>"
+	  )
 	endif()
 	# enable additional optimization flags for release builds
 	add_compile_options($<$<CONFIG:Release,RelWithDebInfo>:/Oi>) # enable intrinsic functions
@@ -303,11 +317,74 @@ set(POYO_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
 set(POYO_WERROR OFF CACHE BOOL "" FORCE)
 add_subdirectory("dependencies/poyo" EXCLUDE_FROM_ALL)
 
-if(CEMU_BUILD_TESTS AND WIN32)
+option(ENABLE_4GLORY_PLUGIN "Mount standardized libs/smash4_online + libwiiunet behind OnlinePlugin::IPlugin" ON)
+set(FORGLORY_SMASH4_ONLINE_DIR "${CMAKE_SOURCE_DIR}/../sm4shnet/libs/smash4_online" CACHE PATH "Path to shared libs/smash4_online library")
+
+if(ENABLE_4GLORY_PLUGIN)
+	set(WIIUNET_BUILD_TESTS ${CEMU_BUILD_TESTS} CACHE BOOL "" FORCE)
+	add_subdirectory("dependencies/wiiunet" EXCLUDE_FROM_ALL)
+	if(MSVC)
+		set_property(TARGET wiiunet_rollback_core PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+		set_property(TARGET wiiunet_transport PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+		if(TARGET wiiunet_core_test)
+			set_property(TARGET wiiunet_core_test PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+		endif()
+	endif()
+
+	get_filename_component(_forglory_s4_dir "${FORGLORY_SMASH4_ONLINE_DIR}" REALPATH)
+	if(NOT EXISTS "${_forglory_s4_dir}/CMakeLists.txt")
+		message(FATAL_ERROR "ENABLE_4GLORY_PLUGIN=ON requires valid FORGLORY_SMASH4_ONLINE_DIR (missing CMakeLists.txt at '${_forglory_s4_dir}')")
+	endif()
+	if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+		add_compile_options(
+			"$<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CONFIG:Release,RelWithDebInfo>>:/clang:-ffile-prefix-map=${_forglory_s4_dir}=smash4-online>"
+		)
+	endif()
+	set(SMASH4_ONLINE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+	set(SMASH4_ONLINE_BUILD_UI ON CACHE BOOL "" FORCE)
+	set(SMASH4_ONLINE_WERROR OFF CACHE BOOL "" FORCE)
+	set(SMASH4_ONLINE_ZLIB_TARGET ZLIB::ZLIB CACHE STRING "" FORCE)
+	add_subdirectory("${_forglory_s4_dir}" "${CMAKE_BINARY_DIR}/forglory_smash4_online" EXCLUDE_FROM_ALL)
+	if(MSVC)
+		foreach(_s4_tgt IN ITEMS smash4_online_core smash4_online_ui smash4_online_orchestrator)
+			if(TARGET ${_s4_tgt})
+				set_property(TARGET ${_s4_tgt} PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+			endif()
+		endforeach()
+	endif()
+endif()
+
+if(CEMU_BUILD_TESTS)
 	enable_testing()
+endif()
+
+if(CEMU_BUILD_TESTS AND WIN32)
 	add_executable(CemuWindowsGuestMemoryTest tests/WindowsGuestMemoryTest.cpp)
 	target_link_libraries(CemuWindowsGuestMemoryTest PRIVATE poyo_mem)
 	add_test(NAME CemuWindowsGuestMemory COMMAND CemuWindowsGuestMemoryTest)
+
+	if(ENABLE_4GLORY_PLUGIN)
+		add_executable(CemuForGloryPluginTest
+			tests/forglory_plugin_test.cpp
+			src/Cafe/Online/OnlinePlugin.cpp
+			src/Cafe/Online/ForGlory/WiiuNetAdapter.cpp
+		)
+		target_compile_definitions(CemuForGloryPluginTest PRIVATE CEMU_ONLINE_PLUGIN_NO_BUILTINS=1)
+		target_include_directories(CemuForGloryPluginTest PRIVATE
+			${CMAKE_CURRENT_SOURCE_DIR}/src
+		)
+		target_link_libraries(CemuForGloryPluginTest PRIVATE
+			smash4_online::all
+			wiiunet::rollback_core
+			wiiunet::transport
+			wiiunet::smash4_compat
+			ws2_32
+		)
+		if(MSVC)
+			set_property(TARGET CemuForGloryPluginTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+		endif()
+		add_test(NAME CemuForGloryPlugin COMMAND CemuForGloryPluginTest)
+	endif()
 endif()
 
 set(NO_ASIO_BUILD ON CACHE BOOL "" FORCE)

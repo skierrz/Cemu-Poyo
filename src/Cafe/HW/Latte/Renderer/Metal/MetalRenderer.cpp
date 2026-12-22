@@ -21,6 +21,7 @@
 #include "Cemu/Logging/CemuLogging.h"
 #include "Cafe/HW/Latte/Core/FetchShader.h"
 #include "Cafe/HW/Latte/Core/LatteConst.h"
+#include "Cafe/Online/OnlinePlugin.h"
 #include "config/CemuConfig.h"
 
 #define IMGUI_IMPL_METAL_CPP
@@ -333,6 +334,7 @@ void MetalRenderer::Initialize()
 
 void MetalRenderer::Shutdown()
 {
+    OnlinePlugin::ReleaseOverlayGpuResources();
     // TODO: should shutdown both layers
     ImGui_ImplMetal_Shutdown();
     CommitCommandBuffer();
@@ -645,6 +647,31 @@ ImTextureID MetalRenderer::GenerateTexture(const std::vector<uint8>& data, const
 		cemuLog_log(LogType::Force, "can't generate imgui texture: {}", ex.what());
 		return nullptr;
 	}
+}
+
+ImTextureID MetalRenderer::GenerateTextureRGBA(const std::vector<uint8>& data, const Vector2i& size)
+{
+    if (size.x <= 0 || size.y <= 0 || data.size() < static_cast<size_t>(size.x) * static_cast<size_t>(size.y) * 4u)
+        return nullptr;
+    try
+    {
+        NS_STACK_SCOPED MTL::TextureDescriptor* desc = MTL::TextureDescriptor::alloc()->init();
+        desc->setTextureType(MTL::TextureType2D);
+        desc->setPixelFormat(MTL::PixelFormatRGBA8Unorm);
+        desc->setWidth(size.x);
+        desc->setHeight(size.y);
+        desc->setStorageMode(m_isAppleGPU ? MTL::StorageModeShared : MTL::StorageModeManaged);
+        desc->setUsage(MTL::TextureUsageShaderRead);
+
+        MTL::Texture* texture = m_device->newTexture(desc);
+        texture->replaceRegion(MTL::Region(0, 0, size.x, size.y), 0, 0, data.data(), size.x * 4, 0);
+        return (ImTextureID)texture;
+    }
+    catch (const std::exception& ex)
+    {
+        cemuLog_log(LogType::Force, "can't generate imgui rgba texture: {}", ex.what());
+        return nullptr;
+    }
 }
 
 void MetalRenderer::DeleteTexture(ImTextureID id)

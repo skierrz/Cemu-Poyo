@@ -1,5 +1,10 @@
 #include "Cafe/Online/OnlinePlugin.h"
+#if !defined(CEMU_ONLINE_PLUGIN_NO_BUILTINS)
 #include "Cafe/Online/Smash4/Smash4Online.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGloryOnline.h"
+#endif
+#endif
 
 #include <atomic>
 #include <mutex>
@@ -34,6 +39,22 @@ namespace OnlinePlugin
 		if (g_builtinsRegistered)
 			return;
 		g_builtinsRegistered = true;
+#if !defined(CEMU_ONLINE_PLUGIN_NO_BUILTINS)
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (ForGloryOnline::IsEnabledByLaunchConfig())
+		{
+			if (IPlugin* fg = ForGloryOnline::GetPlugin())
+			{
+				for (auto* existing : g_plugins)
+				{
+					if (existing == fg)
+						return;
+				}
+				g_plugins.push_back(fg);
+			}
+			return;
+		}
+#endif
 		IPlugin* s4 = Smash4Online::GetPlugin();
 		if (s4)
 		{
@@ -44,6 +65,7 @@ namespace OnlinePlugin
 			}
 			g_plugins.push_back(s4);
 		}
+#endif
 	}
 
 	IPlugin* GetActive()
@@ -215,10 +237,48 @@ namespace OnlinePlugin
 		return p ? p->WantsOverlayRender(padView) : false;
 	}
 
+	void PrepareOverlay(bool padView, float presentX, float presentY,
+	                    float presentW, float presentH,
+	                    float windowW, float windowH)
+	{
+		if (auto* p = g_active.load(std::memory_order_acquire))
+			p->PrepareOverlay(padView, presentX, presentY, presentW, presentH, windowW, windowH);
+	}
+
 	void RenderOverlay(float windowWidth, float windowHeight, float fontSize)
 	{
 		if (auto* p = g_active.load(std::memory_order_acquire))
 			p->RenderOverlay(windowWidth, windowHeight, fontSize);
+	}
+
+	void ReleaseOverlayGpuResources()
+	{
+		if (auto* p = g_active.load(std::memory_order_acquire))
+			p->ReleaseOverlayGpuResources();
+	}
+
+	bool UseRetailHpadClamp()
+	{
+		auto* p = g_active.load(std::memory_order_acquire);
+		return p ? p->UseRetailHpadClamp() : false;
+	}
+
+	bool ShouldStripOnlineStartButton()
+	{
+		auto* p = g_active.load(std::memory_order_acquire);
+		return p ? p->ShouldStripOnlineStartButton() : false;
+	}
+
+	bool SuppressVpadInGcMode()
+	{
+		auto* p = g_active.load(std::memory_order_acquire);
+		return p ? p->SuppressVpadInGcMode() : false;
+	}
+
+	bool IsRumbleDisabled()
+	{
+		auto* p = g_active.load(std::memory_order_acquire);
+		return p ? p->IsRumbleDisabled() : false;
 	}
 
 	HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,

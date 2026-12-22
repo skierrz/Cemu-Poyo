@@ -107,11 +107,17 @@ namespace Rollback
 
 	// ---- Gameplay-Only Rollback (Layer A: BaseSnapshot + per-match engage/disengage) ----
 	// All four lifecycle calls execute on g_idleLoopFiber[0] inside HandleBoundary().
+	class ITransportAdapter;
+	void SetTransportAdapter(ITransportAdapter* adapter) noexcept;
 	bool CaptureBaseSnapshot(int32_t coreIndex);
 	bool HasBaseSnapshot();
+	void ClearBaseSnapshot();
 	bool RestoreBaseSnapshot(int32_t& coreIndex);
 	bool EngageGameplayMatchRollback(int32_t coreIndex, bool startNetSession);
-	void DisengageGameplayMatchRollback();
+	void DisengageGameplayMatchRollback(bool preserveTransport = false);
+	void RebaseDeterministicTimebase(uint64_t canonicalTicks) noexcept;
+	int32_t GetCurrentNetFrame();
+	int32_t GetConfirmedNetFrame();
 	uint64_t GetCurrentMatchRamHash();
 	uint64_t GetCachedMatchRamHash();
 	struct NetHudMetrics

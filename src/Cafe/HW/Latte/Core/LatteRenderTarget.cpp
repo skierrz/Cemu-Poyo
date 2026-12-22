@@ -15,6 +15,7 @@
 #include "config/ActiveSettings.h"
 #include "WindowSystem.h"
 #include "Cafe/OS/libs/erreula/erreula.h"
+#include "Cafe/Online/OnlinePlugin.h"
 #include "input/InputManager.h"
 #include "Cafe/OS/libs/swkbd/swkbd.h"
 
@@ -991,6 +992,10 @@ void LatteRenderTarget_copyToBackbuffer(LatteTextureView* textureView, bool isPa
 	cemu_assert(shader);
 	g_renderer->DrawBackbufferQuad(textureView, shader, filter==LatteTextureView::MagFilter::kLinear, imageX, imageY, imageWidth, imageHeight, isPadView, clearBackground);
 	g_renderer->HandleScreenshotRequest(textureView, isPadView);
+	OnlinePlugin::PrepareOverlay(isPadView,
+	                             static_cast<float>(imageX), static_cast<float>(imageY),
+	                             static_cast<float>(imageWidth), static_cast<float>(imageHeight),
+	                             static_cast<float>(fullscreenWidth), static_cast<float>(fullscreenHeight));
 	if (!g_renderer->ImguiBegin(!isPadView))
 		return;
 	swkbd_render(!isPadView);

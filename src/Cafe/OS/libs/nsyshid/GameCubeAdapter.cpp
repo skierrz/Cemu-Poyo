@@ -37,7 +37,7 @@ namespace nsyshid
 
 		bool ShouldSuppressHostRumble()
 		{
-			if (Rollback::IsResimulating())
+			if (Rollback::IsResimulating() || OnlinePlugin::IsRumbleDisabled())
 				return true;
 			static const bool scriptedRun = [] {
 				const char* envs[] = {

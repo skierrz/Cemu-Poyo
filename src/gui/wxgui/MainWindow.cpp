@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "Cafe/Rollback/Rollback.h"
 
 // subwindows
 #include "TitleManager.h"
@@ -438,6 +439,8 @@ wxString MainWindow::GetInitialWindowTitle()
 
 void MainWindow::OnClose(wxCloseEvent& event)
 {
+	Rollback::ShutdownAll();
+
 	if (m_debugger_window)
 	{
 		m_debugger_window->CleanupForDestroy();

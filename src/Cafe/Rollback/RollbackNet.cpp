@@ -307,6 +307,8 @@ namespace Rollback
 
 	uint8_t RollbackNet::ActiveSlotMask() const
 	{
+		if (m_transport)
+			return m_transport->ActiveSlotMask();
 		uint8_t mask = 0;
 		std::lock_guard lk(m_metaMtx);
 		for (int i = 0; i < kMaxNetPlayers; ++i)
@@ -532,13 +534,26 @@ namespace Rollback
 		g_activeNet->m_adapterResults.clear();
 		for (auto& pkt : g_activeNet->m_gekkoInbox)
 		{
-			if (pkt.fromSlot < 0 || pkt.fromSlot >= kMaxNetPlayers)
+			if (pkt.fromSlot < 0 || pkt.fromSlot >= kMaxNetPlayers || pkt.bytes.empty())
 				continue;
 			auto* res = static_cast<GekkoNetResult*>(std::malloc(sizeof(GekkoNetResult)));
-			res->data_len = static_cast<unsigned int>(pkt.bytes.size());
+			if (!res)
+				break;
 			res->data = std::malloc(pkt.bytes.size());
-			std::memcpy(res->data, pkt.bytes.data(), pkt.bytes.size());
+			if (!res->data)
+			{
+				std::free(res);
+				break;
+			}
 			auto* slotBuf = static_cast<uint8_t*>(std::malloc(1));
+			if (!slotBuf)
+			{
+				std::free(res->data);
+				std::free(res);
+				break;
+			}
+			res->data_len = static_cast<unsigned int>(pkt.bytes.size());
+			std::memcpy(res->data, pkt.bytes.data(), pkt.bytes.size());
 			slotBuf[0] = static_cast<uint8_t>(pkt.fromSlot);
 			res->addr.data = slotBuf;
 			res->addr.size = 1;
@@ -1038,6 +1053,11 @@ namespace Rollback
 	{
 		const int clamped = std::clamp(delay, 0, 9);
 		m_inputDelay = clamped;
+		if (m_transport)
+		{
+			m_transport->SetInputDelay(clamped);
+			return;
+		}
 		if (m_gekko && m_localHandle >= 0)
 			gekko_set_local_delay(m_gekko, m_localHandle, static_cast<unsigned char>(clamped));
 	}
@@ -1218,8 +1238,13 @@ namespace Rollback
 		return true;
 	}
 
-	void RollbackNet::StopSession()
+	void RollbackNet::StopSession(bool preserveTransport)
 	{
+		if (m_transport)
+		{
+			m_transport->StopSession(preserveTransport);
+			return;
+		}
 		m_stopRequested.store(true, std::memory_order_release);
 		m_connected.store(false, std::memory_order_release);
 		m_configured.store(false, std::memory_order_release);
@@ -1405,32 +1430,42 @@ namespace Rollback
 		while (!m_ioStop.load(std::memory_order_acquire))
 		{
 			const uint64_t now = NowNs();
+			constexpr int kMaxRecvPerTick = 128;
+			constexpr size_t kMaxDelayQueue = 1024;
+			constexpr size_t kMaxReadyQueue = 512;
 			if (m_sock != -1)
 			{
-				sockaddr_storage src{};
-				socklen_t slen = sizeof(src);
-				while (true)
+				for (int rx = 0; rx < kMaxRecvPerTick; ++rx)
 				{
-					slen = sizeof(src);
+					sockaddr_storage src{};
+					socklen_t slen = sizeof(src);
 					const int n = static_cast<int>(::recvfrom(static_cast<SOCKET>(m_sock),
 						reinterpret_cast<char*>(buf), static_cast<int>(sizeof(buf)), 0,
 						reinterpret_cast<sockaddr*>(&src), &slen));
 					if (n <= 0)
 						break;
+					const int fromSlot = MatchPeerSlotByAddr(&src);
+					if (fromSlot < 0)
+						continue;
 					m_ioPacketsReceived.fetch_add(1, std::memory_order_relaxed);
-					PendingPacket pp;
-					pp.fromSlot = MatchPeerSlotByAddr(&src);
-					pp.bytes.assign(buf, buf + n);
 					std::lock_guard _lk(m_ioMtx);
 					if (m_simLatencyNs > 0)
 					{
+						if (m_delayQueue.size() >= kMaxDelayQueue)
+							continue;
 						QueuedPkt qp;
 						qp.deliverNs = now + m_simLatencyNs;
-						qp.pkt = std::move(pp);
+						qp.pkt.fromSlot = fromSlot;
+						qp.pkt.bytes.assign(buf, buf + n);
 						m_delayQueue.push_back(std::move(qp));
 					}
 					else
 					{
+						if (m_readyPackets.size() >= kMaxReadyQueue)
+							continue;
+						PendingPacket pp;
+						pp.fromSlot = fromSlot;
+						pp.bytes.assign(buf, buf + n);
 						m_readyPackets.push_back(std::move(pp));
 					}
 				}
@@ -1444,7 +1479,10 @@ namespace Rollback
 					for (size_t i = 0; i < m_delayQueue.size(); ++i)
 					{
 						if (m_delayQueue[i].deliverNs <= now)
-							m_readyPackets.push_back(std::move(m_delayQueue[i].pkt));
+						{
+							if (m_readyPackets.size() < kMaxReadyQueue)
+								m_readyPackets.push_back(std::move(m_delayQueue[i].pkt));
+						}
 						else
 						{
 							if (w != i)
@@ -1493,31 +1531,41 @@ namespace Rollback
 		}
 		else if (m_sock != -1)
 		{
+			constexpr int kMaxRecvPerTick = 128;
+			constexpr size_t kMaxDelayQueue = 1024;
+			constexpr size_t kMaxBatch = 512;
 			const uint64_t now = NowNs();
 			uint8_t buf[2048];
-			sockaddr_storage src{};
-			socklen_t slen = sizeof(src);
-			while (true)
+			for (int rx = 0; rx < kMaxRecvPerTick; ++rx)
 			{
-				slen = sizeof(src);
+				sockaddr_storage src{};
+				socklen_t slen = sizeof(src);
 				const int n = static_cast<int>(::recvfrom(static_cast<SOCKET>(m_sock),
 					reinterpret_cast<char*>(buf), static_cast<int>(sizeof(buf)), 0,
 					reinterpret_cast<sockaddr*>(&src), &slen));
 				if (n <= 0)
 					break;
+				const int fromSlot = MatchPeerSlotByAddr(&src);
+				if (fromSlot < 0)
+					continue;
 				m_ioPacketsReceived.fetch_add(1, std::memory_order_relaxed);
-				PendingPacket pp;
-				pp.fromSlot = MatchPeerSlotByAddr(&src);
-				pp.bytes.assign(buf, buf + n);
 				if (m_simLatencyNs > 0)
 				{
+					if (m_delayQueue.size() >= kMaxDelayQueue)
+						continue;
 					QueuedPkt qp;
 					qp.deliverNs = now + m_simLatencyNs;
-					qp.pkt = std::move(pp);
+					qp.pkt.fromSlot = fromSlot;
+					qp.pkt.bytes.assign(buf, buf + n);
 					m_delayQueue.push_back(std::move(qp));
 				}
 				else
 				{
+					if (batch.size() >= kMaxBatch)
+						continue;
+					PendingPacket pp;
+					pp.fromSlot = fromSlot;
+					pp.bytes.assign(buf, buf + n);
 					batch.push_back(std::move(pp));
 				}
 			}
@@ -1527,7 +1575,10 @@ namespace Rollback
 				for (size_t i = 0; i < m_delayQueue.size(); ++i)
 				{
 					if (m_delayQueue[i].deliverNs <= now)
-						batch.push_back(std::move(m_delayQueue[i].pkt));
+					{
+						if (batch.size() < kMaxBatch)
+							batch.push_back(std::move(m_delayQueue[i].pkt));
+					}
 					else
 					{
 						if (w != i)
@@ -1571,7 +1622,9 @@ namespace Rollback
 			}
 			else
 			{
-				m_gekkoInbox.push_back(std::move(pp));
+				constexpr size_t kMaxGekkoInbox = 512;
+				if (pp.fromSlot >= 0 && m_gekkoInbox.size() < kMaxGekkoInbox)
+					m_gekkoInbox.push_back(std::move(pp));
 			}
 		}
 #endif
@@ -1579,6 +1632,11 @@ namespace Rollback
 
 	void RollbackNet::PollNetwork()
 	{
+		if (m_transport)
+		{
+			m_transport->PollNetwork();
+			return;
+		}
 		DrainSocketIntoQueues();
 		if (m_gekko)
 		{
@@ -1650,6 +1708,8 @@ namespace Rollback
 
 	bool RollbackNet::StartSession(uint64_t localRamHash, uint64_t localThrHash, uint64_t timeoutMs)
 	{
+		if (m_transport)
+			return m_transport->StartSession(localRamHash, localThrHash, timeoutMs);
 		if (!m_configured.load(std::memory_order_acquire))
 			return false;
 		// Ensure no stale IO thread or Gekko session survives across consecutive matches
@@ -1768,20 +1828,27 @@ namespace Rollback
 				lastSend = now;
 			}
 #if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
+			constexpr int kMaxHandshakeRecvPerTick = 64;
+			constexpr size_t kMaxGekkoInbox = 512;
 			uint8_t buf[2048];
-			sockaddr_storage src{};
-			socklen_t slen = sizeof(src);
-			int n = static_cast<int>(::recvfrom(static_cast<SOCKET>(m_sock),
-				reinterpret_cast<char*>(buf), static_cast<int>(sizeof(buf)), 0,
-				reinterpret_cast<sockaddr*>(&src), &slen));
-			while (n > 0)
+			for (int rx = 0; rx < kMaxHandshakeRecvPerTick && NowNs() < deadline && mismatchErr.empty(); ++rx)
 			{
+				sockaddr_storage src{};
+				socklen_t slen = sizeof(src);
+				const int n = static_cast<int>(::recvfrom(static_cast<SOCKET>(m_sock),
+					reinterpret_cast<char*>(buf), static_cast<int>(sizeof(buf)), 0,
+					reinterpret_cast<sockaddr*>(&src), &slen));
+				if (n <= 0)
+					break;
+				const int matchedSlot = MatchPeerSlotByAddr(&src);
+				if (matchedSlot < 0)
+					continue;
 				if (n == static_cast<int>(sizeof(HelloDatagram)) && buf[0] == kHelloTag && buf[1] == kHelloVersion)
 				{
 					HelloDatagram pkt{};
 					std::memcpy(&pkt, buf, sizeof(pkt));
 					const int slot = static_cast<int>(pkt.playerSlot);
-					if (slot >= 0 && slot < kMaxNetPlayers && slot != m_localPlayer)
+					if (slot >= 0 && slot < kMaxNetPlayers && slot != m_localPlayer && slot == matchedSlot)
 					{
 						if (pkt.titleId != titleId || pkt.rpxHashBase != rpxBase || pkt.rpxHashUpdated != rpxUpd)
 						{
@@ -1826,17 +1893,13 @@ namespace Rollback
 				{
 					// Ignore stray Smash 4 stage-strike / pre-match datagrams during Gekko handshake
 				}
-				else
+				else if (m_gekkoInbox.size() < kMaxGekkoInbox)
 				{
 					PendingPacket pp;
-					pp.fromSlot = MatchPeerSlotByAddr(&src);
+					pp.fromSlot = matchedSlot;
 					pp.bytes.assign(buf, buf + n);
 					m_gekkoInbox.push_back(std::move(pp));
 				}
-				slen = sizeof(src);
-				n = static_cast<int>(::recvfrom(static_cast<SOCKET>(m_sock),
-					reinterpret_cast<char*>(buf), static_cast<int>(sizeof(buf)), 0,
-					reinterpret_cast<sockaddr*>(&src), &slen));
 			}
 #endif
 			std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -1988,11 +2051,15 @@ namespace Rollback
 
 	int32_t RollbackNet::CurrentGekkoFrame() const
 	{
+		if (m_transport)
+			return m_transport->CurrentFrame();
 		return m_gekko ? gekko_current_frame(m_gekko) : 0;
 	}
 
 	int32_t RollbackNet::ConfirmedGekkoFrame() const
 	{
+		if (m_transport)
+			return m_transport->ConfirmedFrame();
 		return m_gekko ? gekko_confirmed_frame(m_gekko) : -1;
 	}
 
@@ -2032,6 +2099,8 @@ namespace Rollback
 		const std::function<bool(int32_t frame)>& onLoad,
 		std::vector<GekkoAdvanceOp>& outOps)
 	{
+		if (m_transport)
+			return m_transport->StepSession(localInput, onSave, onLoad, outOps);
 		outOps.clear();
 		if (!m_gekko || !m_connected.load(std::memory_order_acquire))
 			return false;
@@ -2194,6 +2263,11 @@ namespace Rollback
 
 	void RollbackNet::PaceAndSampleSubframe(uint64_t nextInputFrame, const std::function<PadInput(double phase)>& sampleLocal)
 	{
+		if (m_transport)
+		{
+			m_transport->PaceAndSampleSubframe(nextInputFrame, sampleLocal);
+			return;
+		}
 		constexpr uint64_t kBaseFrameNs = 16'666'667ULL;
 		const float ahead = m_gekko ? gekko_frames_ahead(m_gekko) : 0.0f;
 		int64_t adjNs = 0;
@@ -2323,6 +2397,8 @@ namespace Rollback
 
 	NetHudMetrics RollbackNet::BuildNetHudMetrics() const
 	{
+		if (m_transport)
+			return m_transport->BuildNetHudMetrics();
 		std::lock_guard lk(m_metaMtx);
 		NetHudMetrics m{};
 		m.connected = m_connected.load(std::memory_order_acquire);
@@ -2445,6 +2521,8 @@ namespace Rollback
 
 	void RollbackNet::Shutdown()
 	{
+		if (m_transport)
+			m_transport->Shutdown();
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
 		if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
 		{

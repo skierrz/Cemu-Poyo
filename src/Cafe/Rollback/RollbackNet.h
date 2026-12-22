@@ -51,6 +51,42 @@ namespace Rollback
 		uint64_t desyncsDetected = 0;
 	};
 
+	// Optional pluggable transport adapter (e.g. libwiiunet SM4R relay + 4glory-jit crossplay).
+	// When null (default), RollbackNet runs upstream BrawlOnline GekkoNet untouched.
+	class ITransportAdapter
+	{
+	public:
+		virtual ~ITransportAdapter() = default;
+		virtual bool IsConfigured() const = 0;
+		virtual bool IsConnected() const = 0;
+		virtual bool HasPeerDisconnected() const = 0;
+		virtual int LocalPlayer() const = 0;
+		virtual int NumPlayers() const = 0;
+		virtual uint8_t ActiveSlotMask() const = 0;
+		virtual bool IsGCMode() const = 0;
+		virtual uint8_t GcSlotMask() const = 0;
+		virtual uint32_t GcLocalPort() const = 0;
+		virtual int InputDelay() const = 0;
+		virtual void SetInputDelay(int delay) = 0;
+		virtual int32_t CurrentFrame() const = 0;
+		virtual int32_t ConfirmedFrame() const = 0;
+		virtual uint64_t SessionRtc() const = 0;
+		virtual bool StartSession(uint64_t localRamHash, uint64_t localThrHash, uint64_t timeoutMs) = 0;
+		virtual void StopSession(bool preserveTransport) = 0;
+		virtual void PollNetwork() = 0;
+		virtual bool StepSession(
+			const PadInput& localInput,
+			const std::function<void(int32_t frame, uint32_t* checksumOut)>& onSave,
+			const std::function<bool(int32_t frame)>& onLoad,
+			std::vector<GekkoAdvanceOp>& outOps) = 0;
+		virtual void PaceAndSampleSubframe(uint64_t nextInputFrame,
+		                                   const std::function<PadInput(double phase)>& sampleLocal) = 0;
+		virtual void OnFrameChecksum(int32_t /*frame*/, uint64_t /*ramHash*/, uint32_t /*gameplayCrc*/) {}
+		virtual NetHudMetrics BuildNetHudMetrics() const = 0;
+		virtual NetStats Stats() const = 0;
+		virtual void Shutdown() = 0;
+	};
+
 	// Built directly on BrawlOnline.net's GekkoNet + Subframe Rollback ('S' v1 input suggestions +
 	// WorseCost suggestion judge + gekko_frames_ahead pacing), supporting 2-4 players via:
 	//   - BrawlOnline --mods-room / PPR_MODS_ROOM (ENet mm rooms + mods-endpoint NAT probe)
@@ -60,26 +96,33 @@ namespace Rollback
 	class RollbackNet
 	{
 	public:
+		void SetTransportAdapter(ITransportAdapter* adapter) noexcept { m_transport = adapter; }
+		ITransportAdapter* GetTransportAdapter() const noexcept { return m_transport; }
+		void NotifyFrameChecksum(int32_t frame, uint64_t ramHash, uint32_t gameplayCrc)
+		{
+			if (m_transport)
+				m_transport->OnFrameChecksum(frame, ramHash, gameplayCrc);
+		}
 		bool InitFromEnv();
-		bool IsConfigured() const { return m_configured.load(std::memory_order_acquire); }
-		bool IsConnected() const { return m_connected.load(std::memory_order_acquire); }
-		bool HasPeerDisconnected() const { return m_peerDisconnected.load(std::memory_order_acquire); }
+		bool IsConfigured() const { return m_transport ? m_transport->IsConfigured() : m_configured.load(std::memory_order_acquire); }
+		bool IsConnected() const { return m_transport ? m_transport->IsConnected() : m_connected.load(std::memory_order_acquire); }
+		bool HasPeerDisconnected() const { return m_transport ? m_transport->HasPeerDisconnected() : m_peerDisconnected.load(std::memory_order_acquire); }
 		uint64_t GetLiveStallMs() const;
 		NetHudMetrics BuildNetHudMetrics() const;
 		bool IsRoomMode() const { return m_roomMode; }
 		bool SubframeEnabled() const { return m_subframeEnabled; }
-		bool IsGCMode() const { return m_gcMode; }
-		uint8_t GcSlotMask() const { return m_gcSlotMask; }
-		bool IsSlotGC(int slot) const { return slot >= 0 && slot < kMaxNetPlayers && ((m_gcSlotMask & (1u << slot)) != 0); }
-		uint32_t GcLocalPort() const { return m_gcLocalPort; }
+		bool IsGCMode() const { return m_transport ? m_transport->IsGCMode() : m_gcMode; }
+		uint8_t GcSlotMask() const { return m_transport ? m_transport->GcSlotMask() : m_gcSlotMask; }
+		bool IsSlotGC(int slot) const { return slot >= 0 && slot < kMaxNetPlayers && ((GcSlotMask() & (1u << slot)) != 0); }
+		uint32_t GcLocalPort() const { return m_transport ? m_transport->GcLocalPort() : m_gcLocalPort; }
 		uint8_t ActiveSlotMask() const;
-		int LocalPlayer() const { return m_localPlayer; }
-		int NumPlayers() const { return m_numPlayers; }
-		int InputDelay() const { return m_inputDelay; }
+		int LocalPlayer() const { return m_transport ? m_transport->LocalPlayer() : m_localPlayer; }
+		int NumPlayers() const { return m_transport ? m_transport->NumPlayers() : m_numPlayers; }
+		int InputDelay() const { return m_transport ? m_transport->InputDelay() : m_inputDelay; }
 		int MaxRollback() const { return m_maxRollback; }
 		uint64_t StartBootFrame() const { return m_startBootFrame; }
 		uint64_t SessionFrames() const { return m_sessionFrames; }
-		uint64_t SessionRtc() const { return m_rtc; }
+		uint64_t SessionRtc() const { return m_transport ? m_transport->SessionRtc() : m_rtc; }
 		int32_t CurrentGekkoFrame() const;
 		int32_t ConfirmedGekkoFrame() const;
 		std::string LastError() const;
@@ -112,7 +155,7 @@ namespace Rollback
 		                                                  int delay, bool gcMode, uint8_t gcSlotMask = 0);
 		std::optional<std::string> RequestDirectStart();
 		bool ShouldAutoStartAtBoundary(uint64_t bootSwapCount) const;
-		void StopSession();
+		void StopSession(bool preserveTransport = false);
 
 		// Starts the GekkoNet session and runs S0 + content-hash handshake across all peers.
 		bool StartSession(uint64_t localRamHash, uint64_t localThrHash, uint64_t timeoutMs = 30000);
@@ -140,7 +183,7 @@ namespace Rollback
 		BrawlOnline::HudSnapshot BuildHudSnapshot() const;
 		void PushTelemetryToBridge() const;
 
-		const NetStats& Stats() const { return m_stats; }
+		NetStats Stats() const { return m_transport ? m_transport->Stats() : m_stats; }
 		void LogSummary() const;
 		void Shutdown();
 
@@ -306,5 +349,6 @@ namespace Rollback
 		std::vector<ScriptEntry> m_script;
 
 		NetStats m_stats{};
+		ITransportAdapter* m_transport = nullptr;
 	};
 }

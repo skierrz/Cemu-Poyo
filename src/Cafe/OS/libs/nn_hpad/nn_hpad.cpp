@@ -5,6 +5,7 @@
 #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Time.h"
 #include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
+#include "Cafe/Online/OnlinePlugin.h"
 #include "Cafe/Rollback/Rollback.h"
 #include "input/InputManager.h"
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
@@ -63,6 +64,38 @@ namespace nn::hpad
 		//   C-stick:    deadzone=15, max=44 (HPAD_SUBSTICK_AXIS_MAX)
 		void ClampStickCircle(uint8_t rawX, uint8_t rawY, int deadzone, int maxRadius, sint8& outX, sint8& outY)
 		{
+			if (OnlinePlugin::UseRetailHpadClamp())
+			{
+				int x = std::clamp(static_cast<int>(rawX) - 128, -128, 127);
+				int y = std::clamp(static_cast<int>(rawY) - 128, -128, 127);
+				if (-deadzone < x && x < deadzone)
+					x = 0;
+				else if (x > 0)
+					x -= deadzone;
+				else
+					x += deadzone;
+
+				if (-deadzone < y && y < deadzone)
+					y = 0;
+				else if (y > 0)
+					y -= deadzone;
+				else
+					y += deadzone;
+
+				const int r2 = x * x + y * y;
+				if (maxRadius * maxRadius < r2)
+				{
+					const int length = static_cast<int>(std::sqrt(static_cast<float>(r2)));
+					if (length > 0)
+					{
+						x = (x * maxRadius) / length;
+						y = (y * maxRadius) / length;
+					}
+				}
+				outX = static_cast<sint8>(std::clamp(x, -maxRadius, maxRadius));
+				outY = static_cast<sint8>(std::clamp(y, -maxRadius, maxRadius));
+				return;
+			}
 			const double dx = static_cast<double>(static_cast<int>(rawX) - 128);
 			const double dy = static_cast<double>(static_cast<int>(rawY) - 128);
 			const double r = std::hypot(dx, dy);
@@ -106,6 +139,8 @@ namespace nn::hpad
 			ClampStickCircle(pad.cStickX, pad.cStickY, 15, kSubstickAxisMax, cx, cy);
 
 			uint32 hold = static_cast<uint32>(pad.buttons & GameCube::BTN_MASK);
+			if (OnlinePlugin::ShouldStripOnlineStartButton())
+				hold &= ~static_cast<uint32>(GameCube::BTN_START);
 			if (sx <= -28) hold |= HPAD_STICK_EMULATION_LEFT;
 			if (sx >= 28)  hold |= HPAD_STICK_EMULATION_RIGHT;
 			if (sy <= -28) hold |= HPAD_STICK_EMULATION_DOWN;
@@ -184,7 +219,12 @@ namespace nn::hpad
 				{
 					g_hpad.rt.lastNotifiedPortConnected[chan] = state;
 					if (g_hpad.rt.connectCallback[chan] != MPTR_NULL)
-						PPCCoreCallback(g_hpad.rt.connectCallback[chan], chan, static_cast<uint32>(state));
+					{
+						const uint32 cbStatus = OnlinePlugin::UseRetailHpadClamp()
+							? (connected ? 0u : 0xFFFFFFFFu)
+							: static_cast<uint32>(state);
+						PPCCoreCallback(g_hpad.rt.connectCallback[chan], chan, cbStatus);
+					}
 				}
 			}
 

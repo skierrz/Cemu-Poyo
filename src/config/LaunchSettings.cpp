@@ -95,7 +95,9 @@ std::optional<int> LaunchSettings::HandleCommandline(const std::vector<std::wstr
 		("boot-to-css", po::value<bool>()->implicit_value(true), "Apply game-specific fast-boot patch to skip intro movie/menus straight to Character Select (e.g. Smash 4 v1.1.7; also defaults competitive rules unless --competitive-rules=false)")
 		("competitive-rules", po::value<bool>()->implicit_value(true), "Default match rules to standard competitive singles (Smash 4 v1.1.7: 2 Stock, 6:00, Items Off, Pause Off, Custom Fighters Off, Team Attack On; auto-enabled with --boot-to-css)")
 		("mute-audio", po::value<bool>()->implicit_value(true), "Mute host audio output (auto-enabled with --harness-port unless PPR_HARNESS_AUDIO=1)")
-		("log-file", po::wvalue<std::wstring>(), "Write Cemu log output to a custom file path");
+		("log-file", po::wvalue<std::wstring>(), "Write Cemu log output to a custom file path")
+		("4glory", po::value<bool>()->implicit_value(true), "Enable 4Glory Smash 4 Online plugin (shared libs/smash4_online + libwiiunet)")
+		("4glory-config", po::wvalue<std::wstring>(), "Optional JSON configuration path for 4Glory Smash 4 Online mode");
 
 	po::options_description hidden{ "Hidden options" };
 	hidden.add_options()
@@ -325,6 +327,17 @@ std::optional<int> LaunchSettings::HandleCommandline(const std::vector<std::wstr
 			s_log_file = tmp;
 		}
 
+		if (vm.count("4glory"))
+			s_forglory_mode = vm["4glory"].as<bool>();
+		if (vm.count("4glory-config"))
+		{
+			std::wstring tmp = vm["4glory-config"].as<std::wstring>();
+			if (!tmp.empty() && tmp.front() == L'=')
+				tmp.erase(tmp.begin());
+			s_forglory_config = tmp;
+			s_forglory_mode = true;
+		}
+
 		if (vm.count("forward-console-logging"))
 		{
 			requireConsole();
@@ -412,6 +425,19 @@ std::optional<int> LaunchSettings::HandleCommandline(const std::vector<std::wstr
 bool LaunchSettings::HasBrawlOnlineRollbackMode()
 {
 	return s_rollback_netplay || s_mods_room_json.has_value() || s_machine_session_json.has_value();
+}
+
+bool LaunchSettings::IsForGloryEnabled()
+{
+	if (s_forglory_mode)
+		return true;
+	const char* envOnline = std::getenv("FORGLORY_ONLINE");
+	if (envOnline && envOnline[0] && envOnline[0] != '0')
+		return true;
+	const char* envMode = std::getenv("FORGLORY_MODE");
+	if (envMode && envMode[0] && envMode[0] != '0')
+		return true;
+	return false;
 }
 
 bool LaunchSettings::ExtractorTool(std::wstring_view wud_path, std::string_view output_path, std::wstring_view log_path)

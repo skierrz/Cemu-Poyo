@@ -1,0 +1,346 @@
+#pragma once
+
+// Regional UDP relay, parallel multi-region probing & midpoint selection,
+// seamless mid-match backup relay failover, simultaneous NAT hole-punching,
+// and local per-slot UDP bridge for Sm4shNet rollback netplay.
+//
+// Exposes one local loopback UDP port per remote peer slot so RollbackTransport
+// and live_rollback can send and receive standard S4NT rollback datagrams
+// transparently over Direct IPv4/IPv6 P2P or an authenticated Regional Relay
+// (supporting strict IP privacy when RelayPolicy::kRelayOnly is requested).
+
+#include "wiiunet/nat_traversal.h"
+#include "wiiunet/transport.h"
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace wiiunet {
+
+constexpr uint32_t kRelayMagic = 0x52344D53u; // "SM4R" little-endian
+constexpr uint8_t kRelayVersion = 1;
+constexpr size_t kRelayHeaderBytes = 12;
+constexpr size_t kRelayMaxDatagramBytes = 1200;
+constexpr size_t kRelayMaxPayloadBytes = 1024;
+constexpr size_t kRegionNameMax = 16;
+constexpr size_t kProbePingBodyBytes = 36; // probe_id(4) + client_send_us(8) + pad(24)
+constexpr size_t kProbePingWireBytes = kRelayHeaderBytes + kProbePingBodyBytes; // 48B (> 44B kProbePong)
+constexpr size_t kRelayRegisterBodyBytes = 20; // match_id(4) + token(8) + slot(1) + num_players(1) + flags(2) + expiry_s(4)
+constexpr uint32_t kRelayTokenMaxSkewSeconds = 3600u;
+
+constexpr uint16_t kRelayFlagPrivacyOnly = 1u << 0;
+constexpr uint8_t kRelayBroadcastSlot = 0xFFu;
+
+enum class RelayMsgType : uint8_t {
+    kProbePing = 0x01,
+    kProbePong = 0x02,
+    kRelayRegister = 0x10,
+    kRelayRegisterAck = 0x11,
+    kRelayData = 0x12,
+    kPunch = 0x20,
+    kPunchAck = 0x21,
+    kDirectData = 0x22,
+    kKeepalive = 0x23,
+    kPathProbe = 0x24,
+};
+
+enum class RelayPolicy : uint8_t {
+    kAuto = 0,        // Give direct IPv4/IPv6 hole-punch a direct_prefer_ms head start; fall back to relay & upgrade mid-match
+    kDirectOnly = 1,  // Direct P2P hole-punch only (LAN or direct testing)
+    kRelayOnly = 2,   // Strict IP privacy: never punch peer IPs, always forward through regional relay
+    kPreferRelay = 3, // Prefer regional relay whenever available; fall back to direct P2P if no relay
+};
+
+enum class RelayRouteKind : uint8_t {
+    kUnconnected = 0,
+    kDirectP2P = 1,
+    kRegionalRelay = 2,
+    kDirectIPv6 = 3,
+};
+
+struct RelayRegionEndpoint {
+    std::string region_id;
+    std::string host;
+    uint16_t port = 0;
+};
+
+struct RegionProbeResult {
+    std::string region_id;
+    std::string host;
+    uint16_t port = 0;
+    bool reachable = false;
+    uint16_t rtt_ms = 0xFFFFu;
+    uint8_t load_pct = 0;
+    // Multi-sample telemetry (default-initialized for backward compatibility):
+    uint16_t min_rtt_ms = 0xFFFFu;
+    uint16_t smoothed_rtt_ms = 0xFFFFu;
+    uint16_t jitter_ms = 0;
+    uint8_t probes_sent = 0;
+    uint8_t probes_received = 0;
+};
+
+struct RelayProbeConfig {
+    uint32_t timeout_ms = 600u;       // Total wall-clock probe budget across all bursts
+    uint8_t samples_per_relay = 4u;   // Multi-sample bursts for EWMA RTT + RFC 3550 jitter
+    uint32_t sample_interval_ms = 35u;// Spacing between probe bursts
+    uint32_t dns_timeout_ms = 250u;   // Bounded non-blocking DNS timeout per hostname
+};
+
+// Parallel multi-region UDP relay prober computing smoothed EWMA RTT, RFC 3550
+// jitter, minimum RTT, packet loss, and server load per candidate relay.
+// Auto-binds 127.0.0.1 when all candidates are loopback (zero firewall prompts).
+struct RelayProbeList {
+    std::vector<RelayRegionEndpoint> candidates;
+    RelayProbeConfig config{};
+
+    std::vector<RegionProbeResult> probe() const;
+};
+
+struct PeerRegionRtt {
+    std::string region_id;
+    uint16_t rtt_ms = 0xFFFFu;
+    uint16_t jitter_ms = 0;
+    uint8_t load_pct = 0;
+    bool reachable = false;
+};
+
+struct MidpointRelayChoice {
+    bool found = false;
+    std::string region_id;
+    uint32_t estimated_pair_rtt_ms = 0xFFFFFFFFu; // Worst-pair end-to-end RTT (RTT_i + RTT_j) through relay
+    uint16_t max_leg_rtt_ms = 0xFFFFu;            // Worst single player->relay leg RTT
+    uint16_t leg_imbalance_ms = 0xFFFFu;          // max_leg - min_leg RTT across participants
+    uint32_t composite_score = 0xFFFFFFFFu;
+};
+
+struct RelayPacket {
+    RelayMsgType type = RelayMsgType::kProbePing;
+
+    // Probe fields
+    uint32_t probe_id = 0;
+    uint64_t client_send_us = 0;
+    std::string region_id;
+    uint8_t load_pct = 0;
+
+    // Match/auth fields
+    uint32_t match_id = 0;
+    uint64_t token = 0; // relay_token (relay msgs) or connect_token (direct msgs)
+    uint32_t relay_expiry_s = 0; // Unix epoch seconds (kRelayRegister)
+    uint8_t slot = 0;
+    uint8_t dst_slot = 0;
+    uint8_t num_players = 0;
+    uint8_t status = 0;
+    uint16_t flags = 0;
+    uint16_t attempt = 0;
+
+    // Observed reflexive IPv4 address (network byte order IPv4, host byte order port)
+    uint32_t observed_ipv4_be = 0;
+    uint16_t observed_port = 0;
+
+    // Optional return-routability challenge echoed by kKeepalive on kRelayRegisterAck (0 = legacy 12B/16B)
+    uint64_t challenge = 0;
+
+    // Inner opaque rollback datagram bytes (kRelayData / kDirectData)
+    std::vector<uint8_t> payload;
+};
+
+// Computes standard IEEE CRC-32 (used by SM4R and SM4M wire codecs).
+uint32_t wire_crc32(const uint8_t* data, size_t len);
+
+// Computes stateless SM4R HMAC-SHA256 relay token:
+//   mac = HMAC-SHA256(secret, "sm4r-tok/v1|" || le32(match_id) || u8(slot) ||
+//                     u8(num_players) || le16(flags) || le32(expiry_s))
+//   token = le64(mac[0..8]) (clamped to 1 if 0).
+uint64_t compute_sm4r_relay_token(std::string_view secret,
+                                  uint32_t match_id,
+                                  uint8_t slot,
+                                  uint8_t num_players,
+                                  uint16_t flags,
+                                  uint32_t expiry_s);
+
+// Verifies expiry window (now_s <= expiry_s <= now_s + 3600) and constant-time
+// HMAC token against current_secret (and optional prev_secret during key rotation).
+bool verify_sm4r_relay_token(uint64_t presented_token,
+                             uint32_t expiry_s,
+                             uint32_t now_s,
+                             uint32_t match_id,
+                             uint8_t slot,
+                             uint8_t num_players,
+                             uint16_t flags,
+                             std::string_view current_secret,
+                             std::string_view prev_secret = {});
+
+// Binary SM4R wire codec (little-endian, strictly bounds- and CRC-checked).
+bool encode_relay_packet(const RelayPacket& pkt, std::vector<uint8_t>& out);
+bool decode_relay_packet(const uint8_t* data, size_t len, RelayPacket& out);
+
+// Computes composite quality score for a single probed relay (lower is better;
+// incorporates smoothed RTT, jitter, packet loss, and >80% overload penalty).
+uint32_t relay_selection_score(const RegionProbeResult& r);
+
+// Selects the lowest-score reachable single-player nearest relay.
+bool select_nearest_relay(const std::vector<RegionProbeResult>& results, RegionProbeResult& out);
+
+// Selects the optimal midpoint relay across 2..8 players' regional RTT tables,
+// minimizing worst-pair end-to-end RTT (RTT_i + RTT_j) with jitter, overload,
+// and leg-imbalance tie-breaking so cross-coast pairs pick a fast midpoint.
+MidpointRelayChoice select_midpoint_relay(const std::vector<std::vector<PeerRegionRtt>>& player_probes);
+
+// Convenience 2-player midpoint selector from local probe results + remote peer RTTs.
+MidpointRelayChoice select_midpoint_relay_2p(const std::vector<RegionProbeResult>& local_probes,
+                                             const std::vector<PeerRegionRtt>& peer_probes);
+
+// Probes candidate regional relays in parallel and returns results sorted by
+// reachability and ascending composite quality score (smoothed RTT + jitter).
+std::vector<RegionProbeResult> probe_regional_relays(const std::vector<RelayRegionEndpoint>& regions,
+                                                     uint32_t timeout_ms = 500);
+
+struct RelayPeerTarget {
+    int slot = -1;
+    std::string external_host;
+    uint16_t external_port = 0;
+    std::string lan_host;
+    uint16_t lan_port = 0;
+    std::string ipv6_host;
+    uint16_t ipv6_port = 0;
+};
+
+struct RelayConfig {
+    std::string bind_host = "0.0.0.0";
+    uint16_t external_port = 0; // 0 = ephemeral
+    std::string bind_host6;     // empty = auto (::1 for loopback-only IPv6 targets, :: for WAN IPv6 targets)
+    uint16_t external_port6 = 0;
+    std::string relay_host;
+    uint16_t relay_port = 0;
+
+    uint32_t match_id = 0;
+    uint64_t relay_token = 0;
+    uint32_t relay_expiry_s = 0;
+    uint64_t connect_token = 0;
+    int local_slot = 0;
+    int num_players = 2;
+
+    RelayPolicy policy = RelayPolicy::kAuto;
+    uint32_t direct_prefer_ms = 1200;           // In kAuto, hold kUnconnected up to this window so 180-300ms WAN direct punches succeed before relay fallback
+    uint32_t direct_failover_quiet_ms = 1500;   // In kAuto, fail over to warm regional relay if direct path goes silent > this window (>1000ms IPv4->IPv6 failover)
+    uint32_t punch_timeout_ms = 2500;
+    uint32_t upgrade_punch_initial_ms = 500;    // Mid-match background upgrade punch initial interval (doubles up to upgrade_punch_max_ms)
+    uint32_t upgrade_punch_max_ms = 10000;      // Mid-match background upgrade punch max backoff interval
+    uint32_t direct_rtt_hysteresis_ms = 3;      // Require direct RTT + hysteresis <= end-to-end relayed RTT before mid-match Relay->Direct hot-swap
+    uint32_t direct_reupgrade_cooldown_ms = 1500; // Anti-flap cooldown after a direct blackout failover before re-upgrading to direct
+    uint32_t ipv4_first_ms = 2000;
+    bool enable_low_ttl_opener = true;          // IP_TTL=2 router pinhole opener (disabled on loopback/relay-only)
+    bool enable_low_port_punch = true;          // PunchLowPorts 1024..1031 (disabled on loopback/relay-only)
+    bool enable_port_stride_prediction = true;  // Symmetric-NAT port stride probing (disabled on loopback/relay-only)
+    bool enable_upnp_natpmp = true;             // Background UPnP IGD / PCP / NAT-PMP (disabled on loopback/relay-only)
+    bool enable_qos = true;                     // Windows qWave Voice DSCP + MediaStreamingMode (WAN only; auto-unmarks after 3s silence)
+    bool enable_midmatch_upgrade = true;        // Mid-match relay -> direct background upgrade (overridable via SM4SHNET_P2P_MIDMATCH_UPGRADE=0)
+    uint32_t mm_observed_ipv4_be = 0;           // MM-observed reflexive public IPv4 (gates RFC1918 LAN punching to same-NAT peers)
+    uint16_t mm_observed_port = 0;              // MM-observed reflexive UDP port (compared with relay ack to infer observed_port_stride)
+    int32_t observed_port_stride = 0;
+    std::vector<RelayPeerTarget> peers;
+    // Optional per-slot direct P2P authentication tokens (0 = fall back to match connect_token).
+    std::array<uint64_t, kMaxPlayers> peer_connect_tokens{};
+
+    // Multi-region backup failover & Happy-Eyeballs tuning (all default-initialized):
+    std::string relay_region;                   // Optional label for primary relay
+    std::vector<RelayRegionEndpoint> backup_relays; // Ordered backup relays for seamless mid-match failover
+    uint32_t relay_failover_quiet_ms = 1200;    // Fail over to next warm backup relay if active relay goes silent > this window
+    uint32_t relay_register_timeout_ms = 600;   // Promote backup relay if primary fails to ACK registration within this window
+    uint32_t happy_eyeballs_v4_headstart_ms = 250; // RFC 8305 IPv4 headstart when IPv6 connects first in kAuto
+};
+
+struct RelayStats {
+    uint64_t relay_tx_packets = 0;
+    uint64_t relay_broadcast_tx_packets = 0;
+    uint64_t relay_rx_packets = 0;
+    uint64_t direct_tx_packets = 0;
+    uint64_t direct_rx_packets = 0;
+    uint64_t ipv6_direct_tx_packets = 0;
+    uint64_t ipv6_direct_rx_packets = 0;
+    uint64_t ipv6_path_switches = 0;
+    uint64_t mid_match_direct_upgrades = 0;
+    uint64_t direct_failovers_to_relay = 0;
+    uint64_t punch_tx_packets = 0;
+    uint64_t punch_rx_packets = 0;
+    uint64_t low_port_punch_packets = 0;
+    uint64_t stride_punch_packets = 0;
+    uint64_t dropped_invalid = 0;
+    uint64_t bridge_tx_packets = 0;
+    uint64_t bridge_rx_packets = 0;
+    bool relay_registered = false;
+    bool nat_port_mapped = false;
+    // Multi-relay failover & token refresh telemetry:
+    uint64_t relay_failovers = 0;
+    uint64_t relay_token_refreshes = 0;
+    uint32_t active_relay_index = 0;
+};
+
+class RelayClient {
+public:
+    RelayClient();
+    ~RelayClient();
+
+    RelayClient(const RelayClient&) = delete;
+    RelayClient& operator=(const RelayClient&) = delete;
+
+    // Opens the external UDP socket and allocates one local loopback UDP bridge
+    // socket (127.0.0.1:ephemeral) per remote peer slot.
+    bool open(const RelayConfig& cfg, std::string& err);
+
+    // Starts the background I/O pump thread. Safe to call after open().
+    bool start(std::string& err);
+
+    // Stops the background pump thread and closes all sockets cleanly.
+    void close();
+
+    // Runs one non-blocking I/O & timer tick (usable directly in single-thread tests).
+    void poll_once(uint64_t now_us);
+
+    // Waits until every remote peer slot has an active route (Direct P2P or Regional Relay).
+    bool wait_ready(uint32_t timeout_ms);
+
+    bool is_open() const;
+    uint16_t external_bound_port() const;
+    uint32_t external_bound_ipv4_be() const;
+    uint16_t external_bound_port6() const;
+    uint16_t bridge_port(int remote_slot) const;
+    std::vector<PeerEndpoint> bridge_endpoints() const;
+
+    // Optional hint if the caller already knows RollbackTransport's local bound port
+    // before its first outbound packet arrives at the bridge.
+    void set_local_transport_port(uint16_t port);
+
+    // Seamless mid-match relay switching (keeps local bridge sockets and session alive).
+    bool switch_relay(const std::string& host, uint16_t port, const std::string& region_id, std::string& err);
+    size_t active_relay_index() const;
+    std::string active_relay_region() const;
+    uint16_t active_relay_port() const;
+
+    // Stateless HMAC relay token lifecycle: refresh before expiry without dropping in-flight packets.
+    bool relay_token_needs_refresh(uint32_t now_s, uint32_t lead_s = 120u) const;
+    bool refresh_relay_token(uint64_t new_token, uint32_t new_expiry_s);
+
+    RelayRouteKind peer_route(int remote_slot) const;
+    bool peer_using_ipv6(int remote_slot) const;
+    uint16_t peer_direct_rtt_ms(int remote_slot) const;  // 0xFFFF if unmeasured
+    uint16_t peer_relayed_rtt_ms(int remote_slot) const; // End-to-end 2-leg relayed RTT; 0xFFFF if unmeasured
+    uint16_t active_relay_rtt_ms() const;                // 1-leg local->relay RTT; 0xFFFF if unmeasured
+    bool all_peers_routable() const;
+    bool relay_registered() const;
+    NatMappingStatus nat_mapping_status() const;
+    std::string observed_external_ip() const;
+    uint16_t observed_external_port() const;
+    int32_t observed_port_stride() const;
+    RelayStats stats() const;
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
+
+} // namespace wiiunet

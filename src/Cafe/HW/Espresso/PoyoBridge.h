@@ -89,6 +89,14 @@ namespace PoyoBridge
 		uint32_t* pc = nullptr;
 		uint32_t coreId = 0;
 		void* opaqueState = nullptr;
+		uint32_t hookedPc = 0;
+	};
+
+	struct GuestCallFullResult
+	{
+		uint32_t r3 = 0;
+		uint32_t r4 = 0;
+		double f1 = 0.0;
 	};
 
 	using GuestHookFn = GuestHookAction (*)(GuestHookContext& ctx, void* user) noexcept;
@@ -96,11 +104,21 @@ namespace PoyoBridge
 	// Verify exact 4-instruction big-endian PPC opcode signature at guest VA.
 	bool VerifyGuestSig4(uint32_t va, const std::array<uint32_t, 4>& expectedBe);
 
-	// Register a native C++ hook on a guest PC. Safe before or after Init(); leaf=true uses zero-exit SetLeafHook.
+	// Register/unregister a native C++ hook on a guest PC. Safe before or after Init(); leaf=true uses zero-exit SetLeafHook.
 	bool RegisterGuestHook(uint32_t pc, GuestHookFn fn, void* user = nullptr, bool leaf = true);
+	void UnregisterGuestHook(uint32_t pc);
+
+	// Read/write scalar FPR ps0 register from a live GuestHookContext.
+	double ReadGuestFprPs0(const GuestHookContext& ctx, uint32_t reg) noexcept;
+	void WriteGuestFprPs0(const GuestHookContext& ctx, uint32_t reg, double val) noexcept;
 
 	// Invoke a nested guest PPC function from inside a non-leaf GuestHookFn (preserves caller LR/PC).
 	uint32_t CallGuest(GuestHookContext& ctx, uint32_t pc, uint32_t r3 = 0, uint32_t r4 = 0, uint32_t r5 = 0) noexcept;
+	GuestCallFullResult CallGuestFull(GuestHookContext& ctx, uint32_t pc,
+	                                  const uint32_t* gprArgs, uint8_t gprCount,
+	                                  const double* fprArgs, uint8_t fprCount) noexcept;
+	// Invoke the unhooked original guest function for ctx.hookedPc with live r3..r10 and f1..f8.
+	void CallOriginal(GuestHookContext& ctx) noexcept;
 
 	// Execute guest PPC code on `hCPU` until `remainingCycles <= 0` or `instructionPointer == 0` (callback exit).
 	// If `threadState` is null, looks up the current fiber's Poyo state (for nested PPCCore_executeCallbackInternal).

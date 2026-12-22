@@ -22,6 +22,7 @@
 #include "imgui/imgui_extension.h"
 
 #include "Cafe/HW/Latte/ISA/RegDefines.h"
+#include "Cafe/Online/OnlinePlugin.h"
 #include "Cafe/OS/libs/gx2/GX2.h"
 
 class DefaultOpenGLCanvasCallbacks : public OpenGLCanvasCallbacks
@@ -148,6 +149,7 @@ OpenGLRenderer::OpenGLRenderer() : Renderer(RendererAPI::OpenGL)
 
 OpenGLRenderer::~OpenGLRenderer()
 {
+	OnlinePlugin::ReleaseOverlayGpuResources();
 	if(m_pipeline != 0)
 		glDeleteProgramPipelines(1, &m_pipeline);
 
@@ -213,6 +215,26 @@ ImTextureID OpenGLRenderer::GenerateTexture(const std::vector<uint8>& data, cons
 
 	glActiveTexture(GL_TEXTURE0);
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_SRGB, size.x, size.y, 0, GL_RGB, GL_UNSIGNED_BYTE, data.data());
+	return (ImTextureID)(uintptr_t)textureId;
+}
+
+ImTextureID OpenGLRenderer::GenerateTextureRGBA(const std::vector<uint8>& data, const Vector2i& size)
+{
+	if (size.x <= 0 || size.y <= 0 || data.size() < static_cast<size_t>(size.x) * static_cast<size_t>(size.y) * 4u)
+		return nullptr;
+
+	GLuint textureId = 0;
+	glGenTextures(1, &textureId);
+	glBindTexture(GL_TEXTURE_2D, textureId);
+
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+	glActiveTexture(GL_TEXTURE0);
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, size.x, size.y, 0, GL_RGBA, GL_UNSIGNED_BYTE, data.data());
 	return (ImTextureID)(uintptr_t)textureId;
 }
 

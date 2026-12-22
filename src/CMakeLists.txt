@@ -76,8 +76,19 @@ cemu_use_precompiled_header(CemuBin)
 if(MSVC)
 	# set pdb and linker options for Release builds
 	target_link_options(CemuBin PRIVATE
-		"$<$<CONFIG:Release>:/DEBUG:FULL;/OPT:REF;/OPT:ICF;/INCREMENTAL:NO>"
+		"$<$<CONFIG:Release>:/DEBUG:FULL;/OPT:REF;/OPT:ICF;/INCREMENTAL:NO;/PDBALTPATH:%_PDB%>"
 	)
+	find_package(Python3 COMPONENTS Interpreter QUIET)
+	if(Python3_Interpreter_FOUND)
+		add_custom_command(TARGET CemuBin POST_BUILD
+			COMMAND "${Python3_EXECUTABLE}"
+				"${CMAKE_SOURCE_DIR}/cmake/scrub_pe_build_paths.py"
+				--config "$<CONFIG>"
+				"$<TARGET_FILE:CemuBin>"
+			COMMENT "Scrubbing embedded local build paths from $<TARGET_FILE_NAME:CemuBin>"
+			VERBATIM
+		)
+	endif()
 	if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
 		# produce pdb in a subdirectory and then strip it to decrease shipping size
 		set_property(TARGET CemuBin PROPERTY PDB_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_BINARY_DIR}/symbols")

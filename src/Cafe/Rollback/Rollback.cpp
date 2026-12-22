@@ -799,6 +799,7 @@ namespace Rollback
 			const char* e = std::getenv("CEMU_SMASH4_GP_ROLLBACK");
 			const char* f = std::getenv("CEMU_SMASH4_GP_TEST");
 			return LaunchSettings::HasBrawlOnlineRollbackMode() ||
+			       LaunchSettings::IsForGloryEnabled() ||
 			       LaunchSettings::GetHarnessPort().has_value() ||
 			       (a && a[0] && a[0] != '0') || (b && b[0] && b[0] != '0') || (c && c[0]) ||
 			       (d && d[0] && d[0] != '0') || (e && e[0] && e[0] != '0') || (f && f[0] && f[0] != '0');
@@ -1222,9 +1223,38 @@ namespace Rollback
 		return true;
 	}
 
+	void SetTransportAdapter(ITransportAdapter* adapter) noexcept
+	{
+		g_net.SetTransportAdapter(adapter);
+	}
+
 	bool HasBaseSnapshot()
 	{
 		return g_baseRam.IsValid();
+	}
+
+	void ClearBaseSnapshot()
+	{
+		g_baseRam.Clear();
+	}
+
+	void RebaseDeterministicTimebase(uint64_t canonicalTicks) noexcept
+	{
+		if (canonicalTicks == 0)
+			return;
+		g_virtualCycles.store(canonicalTicks, std::memory_order_relaxed);
+		g_nextVsyncCycle = canonicalTicks + kVsyncPeriodCycles;
+		g_nextAxCycle = canonicalTicks + kAxPeriodCycles;
+	}
+
+	int32_t GetCurrentNetFrame()
+	{
+		return g_net.CurrentGekkoFrame();
+	}
+
+	int32_t GetConfirmedNetFrame()
+	{
+		return g_net.ConfirmedGekkoFrame();
 	}
 
 	bool RestoreBaseSnapshot(int32_t& coreIndex)
@@ -1357,9 +1387,9 @@ namespace Rollback
 		return true;
 	}
 
-	void DisengageGameplayMatchRollback()
+	void DisengageGameplayMatchRollback(bool preserveTransport)
 	{
-		g_net.StopSession();
+		g_net.StopSession(preserveTransport);
 		nsyshid::GameCubeAdapterDevice::StopAllHostRumble();
 		if (auto c = InputManager::instance().get_vpad_controller(0))
 			c->clear_rumble();
@@ -1914,6 +1944,7 @@ namespace Rollback
 					}
 					if (checksumOut)
 						*checksumOut = computedChk;
+					g_net.NotifyFrameChecksum(frame, rh, computedChk);
 				}
 				if (recordReplayFrame)
 				{

@@ -154,6 +154,10 @@ add_library(CemuCafe
   Online/Smash4/Smash4State.cpp
   Online/Smash4/Smash4Theme.cpp
   Online/Smash4/Smash4Theme.h
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryOnline.h>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryOnlinePlugin.cpp>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/WiiuNetAdapter.h>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/WiiuNetAdapter.cpp>
   HW/Latte/Core/LattePerformanceMonitor.cpp
   HW/Latte/Core/LattePerformanceMonitor.h
   HW/Latte/Core/LattePM4.h
@@ -700,8 +704,8 @@ if(CEMU_HAS_BRAWL_ONLINE_CORE)
   target_link_libraries(CemuBrawlOnlineCore PRIVATE brawl_online_core_standalone)
 endif()
 
-target_link_libraries(CemuCafe PRIVATE
-	CemuCommon
+  target_link_libraries(CemuCafe PRIVATE
+    CemuCommon
   CemuGui
   ZArchive::zarchive
   imguiImpl
@@ -719,6 +723,16 @@ target_link_libraries(CemuCafe PRIVATE
   brawlonline::picojson
   OpenSSL::SSL
 )
+
+if(ENABLE_4GLORY_PLUGIN)
+  target_compile_definitions(CemuCafe PRIVATE ENABLE_4GLORY_PLUGIN=1)
+  target_link_libraries(CemuCafe PRIVATE
+    smash4_online::all
+    wiiunet::rollback_core
+    wiiunet::transport
+    wiiunet::smash4_compat
+  )
+endif()
 
 if (ENABLE_WAYLAND)
 	# PUBLIC because wayland-client.h is included in VulkanAPI.h

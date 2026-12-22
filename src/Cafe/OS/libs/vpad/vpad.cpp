@@ -8,6 +8,7 @@
 #include "input/InputManager.h"
 #include "WindowSystem.h"
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
+#include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
 #include "Cafe/Rollback/Rollback.h"
 #include "Cafe/Online/OnlinePlugin.h"
 #include <cstdio>
@@ -357,6 +358,18 @@ namespace vpad
 		status->tpData.validity = VPAD_TP_VALIDITY_INVALID_XY;
 		status->tpProcessed1.validity = VPAD_TP_VALIDITY_INVALID_XY;
 		status->tpProcessed2.validity = VPAD_TP_VALIDITY_INVALID_XY;
+
+		// In GC crossplay mode (HPAD), suppress GamePad channel 0 when GC rollback
+		// or GC adapter emulation is active so GC Port 0 binds to P1 cleanly.
+		if ((Rollback::IsNetConnected() && Rollback::IsGCMode()) ||
+		    (OnlinePlugin::SuppressVpadInGcMode() && nsyshid::GameCubeAdapterDevice::IsEmulationEnabled()))
+		{
+			if (error)
+				*error = VPAD_READ_ERR_NO_CONTROLLER;
+			if (length > 0)
+				status->vpadErr = -1;
+			return 0;
+		}
 
 		Rollback::PadInput rbInput;
 		if (channel >= 0 && channel < VPAD_MAX_CONTROLLERS && Rollback::TryGetRollbackInput(channel, rbInput))

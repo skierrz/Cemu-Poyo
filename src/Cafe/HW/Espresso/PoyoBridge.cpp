@@ -261,19 +261,28 @@ namespace PoyoBridge
 			GuestHookFn fn = nullptr;
 			void* user = nullptr;
 			bool leaf = true;
+			const poyo::State* bypassState = nullptr;
 		};
-		GenericGuestHookSlot g_guestHooks[128]{};
+		GenericGuestHookSlot g_guestHooks[256]{};
 		uint32_t g_guestHookCount = 0;
 
 		poyo::HookResult GenericGuestHookThunk(poyo::State& state, void* user) noexcept
 		{
 			auto* slot = reinterpret_cast<GenericGuestHookSlot*>(user);
+			if (!slot || !slot->fn)
+				return poyo::HookResult::RunOriginal;
+			if (slot->bypassState == &state)
+			{
+				slot->bypassState = nullptr;
+				return poyo::HookResult::RunOriginal;
+			}
 			GuestHookContext ctx{};
 			ctx.gpr = state.gpr;
 			ctx.lr = &state.lr;
 			ctx.pc = &state.pc;
 			ctx.coreId = state.spr[poyo::spr::kUpir];
 			ctx.opaqueState = &state;
+			ctx.hookedPc = slot->pc;
 			const GuestHookAction action = slot->fn(ctx, slot->user);
 			switch (action)
 			{
@@ -838,8 +847,8 @@ namespace PoyoBridge
 			const char* v = std::getenv("CEMU_POYO");
 			if (v && v[0] != '\0')
 				return v[0] != '0';
-			// Automatically engage Poyo JIT whenever BrawlOnline rollback/room netplay is launched via CLI/env.
-			if (LaunchSettings::HasBrawlOnlineRollbackMode())
+			// Automatically engage Poyo JIT whenever BrawlOnline or 4Glory rollback/netplay is launched via CLI/env.
+			if (LaunchSettings::HasBrawlOnlineRollbackMode() || LaunchSettings::IsForGloryEnabled())
 				return true;
 			const char* gp = std::getenv("CEMU_SMASH4_GP_ROLLBACK");
 			if (gp && gp[0] && gp[0] != '0')
@@ -1016,19 +1025,62 @@ namespace PoyoBridge
 		slot.fn = fn;
 		slot.user = user;
 		slot.leaf = leaf;
+		slot.bypassState = nullptr;
 		if (g_engine)
 			InstallGenericGuestHookOnEngine(slot);
 		return true;
 	}
 
-	uint32_t CallGuest(GuestHookContext& ctx, uint32_t pc, uint32_t r3, uint32_t r4, uint32_t r5) noexcept
+	void UnregisterGuestHook(uint32_t pc)
 	{
+		if (pc == 0)
+			return;
+		std::lock_guard lock(g_trampolineMtx);
+		for (uint32_t i = 0; i < g_guestHookCount; ++i)
+		{
+			if (g_guestHooks[i].pc == pc)
+			{
+				g_guestHooks[i].fn = nullptr;
+				g_guestHooks[i].user = nullptr;
+				g_guestHooks[i].bypassState = nullptr;
+				if (g_engine)
+					g_engine->ClearHook(pc);
+				return;
+			}
+		}
+	}
+
+	double ReadGuestFprPs0(const GuestHookContext& ctx, uint32_t reg) noexcept
+	{
+		if (!ctx.opaqueState || reg >= 32u)
+			return 0.0;
+		const auto& st = *reinterpret_cast<const poyo::State*>(ctx.opaqueState);
+		double val = 0.0;
+		std::memcpy(&val, &st.fpr[reg].ps0, sizeof(val));
+		return val;
+	}
+
+	void WriteGuestFprPs0(const GuestHookContext& ctx, uint32_t reg, double val) noexcept
+	{
+		if (!ctx.opaqueState || reg >= 32u)
+			return;
+		auto& st = *reinterpret_cast<poyo::State*>(ctx.opaqueState);
+		std::memcpy(&st.fpr[reg].ps0, &val, sizeof(val));
+	}
+
+	GuestCallFullResult CallGuestFull(GuestHookContext& ctx, uint32_t pc,
+	                                  const uint32_t* gprArgs, uint8_t gprCount,
+	                                  const double* fprArgs, uint8_t fprCount) noexcept
+	{
+		GuestCallFullResult out{};
 		if (!g_engine || !ctx.opaqueState || pc == 0)
-			return 0;
+			return out;
 		auto& st = *reinterpret_cast<poyo::State*>(ctx.opaqueState);
 		const uint32_t savedGpr0 = st.gpr[0];
 		uint32_t savedVol[10];
 		std::memcpy(savedVol, &st.gpr[3], sizeof(savedVol));
+		poyo::Fpr savedFpr[14];
+		std::memcpy(savedFpr, &st.fpr[0], sizeof(savedFpr));
 		const uint32_t savedLr = st.lr;
 		const uint32_t savedCtr = st.ctr;
 		const uint32_t savedPc = st.pc;
@@ -1038,9 +1090,12 @@ namespace PoyoBridge
 		const uint8_t savedXerCa = st.xerCa;
 		const uint8_t savedXerSoOv = st.xerSoOv;
 
-		st.gpr[3] = r3;
-		st.gpr[4] = r4;
-		st.gpr[5] = r5;
+		const uint8_t nGpr = (gprArgs && gprCount > 0) ? std::min<uint8_t>(gprCount, 8u) : 0u;
+		for (uint8_t i = 0; i < nGpr; ++i)
+			st.gpr[3 + i] = gprArgs[i];
+		const uint8_t nFpr = (fprArgs && fprCount > 0) ? std::min<uint8_t>(fprCount, 8u) : 0u;
+		for (uint8_t i = 0; i < nFpr; ++i)
+			std::memcpy(&st.fpr[1 + i].ps0, &fprArgs[i], sizeof(double));
 		if (st.remainingCycles < 50'000'000)
 			st.remainingCycles = 50'000'000;
 
@@ -1082,15 +1137,18 @@ namespace PoyoBridge
 			}
 			else
 			{
-				cemuLog_log(LogType::Force, "[Poyo] CallGuest(0x{:08x}) exited unexpectedly with kind={} at pc=0x{:08x}",
+				cemuLog_log(LogType::Force, "[Poyo] CallGuestFull(0x{:08x}) exited unexpectedly with kind={} at pc=0x{:08x}",
 					pc, (int)res.kind, st.pc);
 				break;
 			}
 		}
-		const uint32_t ret = st.gpr[3];
+		out.r3 = st.gpr[3];
+		out.r4 = st.gpr[4];
+		std::memcpy(&out.f1, &st.fpr[1].ps0, sizeof(double));
 
 		st.gpr[0] = savedGpr0;
 		std::memcpy(&st.gpr[3], savedVol, sizeof(savedVol));
+		std::memcpy(&st.fpr[0], savedFpr, sizeof(savedFpr));
 		st.lr = savedLr;
 		st.ctr = savedCtr;
 		st.pc = savedPc;
@@ -1098,7 +1156,47 @@ namespace PoyoBridge
 		std::memcpy(st.cr, savedCr, sizeof(savedCr));
 		st.xerCa = savedXerCa;
 		st.xerSoOv = savedXerSoOv;
-		return ret;
+		return out;
+	}
+
+	void CallOriginal(GuestHookContext& ctx) noexcept
+	{
+		if (!g_engine || !ctx.opaqueState || ctx.hookedPc == 0)
+			return;
+		auto& st = *reinterpret_cast<poyo::State*>(ctx.opaqueState);
+		GenericGuestHookSlot* slot = nullptr;
+		for (uint32_t i = 0; i < g_guestHookCount; ++i)
+		{
+			if (g_guestHooks[i].pc == ctx.hookedPc)
+			{
+				slot = &g_guestHooks[i];
+				break;
+			}
+		}
+		if (!slot)
+			return;
+
+		uint32_t gprArgs[8];
+		std::memcpy(gprArgs, &st.gpr[3], sizeof(gprArgs));
+		double fprArgs[8];
+		for (uint8_t i = 0; i < 8; ++i)
+			std::memcpy(&fprArgs[i], &st.fpr[1 + i].ps0, sizeof(double));
+
+		const poyo::State* prevBypass = slot->bypassState;
+		slot->bypassState = &st;
+		const GuestCallFullResult res = CallGuestFull(ctx, ctx.hookedPc, gprArgs, 8u, fprArgs, 8u);
+		if (slot->bypassState == &st)
+			slot->bypassState = prevBypass;
+
+		st.gpr[3] = res.r3;
+		st.gpr[4] = res.r4;
+		std::memcpy(&st.fpr[1].ps0, &res.f1, sizeof(double));
+	}
+
+	uint32_t CallGuest(GuestHookContext& ctx, uint32_t pc, uint32_t r3, uint32_t r4, uint32_t r5) noexcept
+	{
+		const uint32_t args[3] = { r3, r4, r5 };
+		return CallGuestFull(ctx, pc, args, 3u, nullptr, 0u).r3;
 	}
 
 	void LogResimSkipStats()
