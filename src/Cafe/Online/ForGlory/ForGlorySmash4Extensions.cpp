@@ -15,6 +15,7 @@
 
 #include "smash4_online/host.h"
 #include "smash4_online/mii_sync.h"
+#include "smash4_online/mii_trophy_ffl.h"
 #include "smash4_online/plugins/mod_ruleset_plugin.h"
 #include "smash4_online/plugins/ranked_sss_plugin.h"
 #include "smash4_online/save_unlock_plugin.h"
@@ -42,7 +43,7 @@ namespace ForGloryOnline::Extensions
 	namespace
 	{
 		constexpr uint32_t kExtScratchPoolBytes = 64u * 1024u; // 64 KiB via RPLLoader_AllocateCodeCaveMem
-		constexpr size_t kMaxExtHooks = 32u;
+		constexpr size_t kMaxExtHooks = 64u;
 
 		const char* LookupEnv4Glory(const char* suffix) noexcept
 		{
@@ -326,8 +327,106 @@ namespace ForGloryOnline::Extensions
 			}
 
 			// ---- IVfsHost ----
-			bool read_whole(std::string_view, std::vector<uint8_t>&, size_t) const override { return false; }
-			bool read_slice(std::string_view, uint64_t, uint32_t, std::vector<uint8_t>&) const override { return false; }
+			bool read_whole(std::string_view vfsPath, std::vector<uint8_t>& out, size_t maxBytes) const override
+			{
+				out.clear();
+				if (vfsPath.empty() || maxBytes == 0u ||
+				    vfsPath.find("..") != std::string_view::npos ||
+				    vfsPath.find('\0') != std::string_view::npos)
+				{
+					return false;
+				}
+				const std::string pathStr(vfsPath);
+				sint32 fscStatus = FSC_STATUS_UNDEFINED;
+				FSCVirtualFile* f = fsc_open(
+					pathStr.c_str(),
+					FSC_ACCESS_FLAG::OPEN_FILE | FSC_ACCESS_FLAG::READ_PERMISSION,
+					&fscStatus,
+					FSC_PRIORITY_MAX);
+				if (!f)
+					return false;
+				if (!fsc_isFile(f))
+				{
+					fsc_close(f);
+					return false;
+				}
+				const uint64_t fileSize = f->fscQueryValueU64(FSC_QUERY_SIZE);
+				if (fileSize == 0u || fileSize > static_cast<uint64_t>(maxBytes))
+				{
+					fsc_close(f);
+					return false;
+				}
+				out.resize(static_cast<size_t>(fileSize));
+				uint64_t got = 0u;
+				while (got < fileSize)
+				{
+					const uint32_t step = static_cast<uint32_t>(
+						std::min<uint64_t>(fileSize - got, 32ull * 1024ull * 1024ull));
+					const uint32_t n = fsc_readFile(f, out.data() + got, step);
+					if (n == 0u)
+					{
+						out.clear();
+						fsc_close(f);
+						return false;
+					}
+					got += n;
+				}
+				fsc_close(f);
+				return true;
+			}
+
+			bool read_slice(std::string_view vfsPath, uint64_t offset, uint32_t len, std::vector<uint8_t>& out) const override
+			{
+				out.clear();
+				if (vfsPath.empty() ||
+				    vfsPath.find("..") != std::string_view::npos ||
+				    vfsPath.find('\0') != std::string_view::npos)
+				{
+					return false;
+				}
+				const std::string pathStr(vfsPath);
+				sint32 fscStatus = FSC_STATUS_UNDEFINED;
+				FSCVirtualFile* f = fsc_open(
+					pathStr.c_str(),
+					FSC_ACCESS_FLAG::OPEN_FILE | FSC_ACCESS_FLAG::READ_PERMISSION,
+					&fscStatus,
+					FSC_PRIORITY_MAX);
+				if (!f)
+					return false;
+				if (!fsc_isFile(f))
+				{
+					fsc_close(f);
+					return false;
+				}
+				const uint64_t fileSize = f->fscQueryValueU64(FSC_QUERY_SIZE);
+				if (offset > fileSize || static_cast<uint64_t>(len) > (fileSize - offset))
+				{
+					fsc_close(f);
+					return false;
+				}
+				if (len == 0u)
+				{
+					fsc_close(f);
+					return true;
+				}
+				f->fscSetSeek(offset);
+				out.resize(len);
+				uint32_t got = 0u;
+				while (got < len)
+				{
+					const uint32_t step = std::min<uint32_t>(len - got, 32u * 1024u * 1024u);
+					const uint32_t n = fsc_readFile(f, out.data() + got, step);
+					if (n == 0u)
+					{
+						out.clear();
+						fsc_close(f);
+						return false;
+					}
+					got += n;
+				}
+				fsc_close(f);
+				return true;
+			}
 			bool detile_gx2_surface(const smash4_online::Gx2DetileParams&, const uint8_t*, size_t, uint8_t*, size_t) const noexcept override { return false; }
 			std::filesystem::path online_dir() const override { return m_onlineDir; }
 			std::filesystem::path replay_dir() const override { return m_onlineDir / "replays"; }
@@ -613,6 +712,7 @@ namespace ForGloryOnline::Extensions
 			smash4_online::plugins::SaveUnlockPlugin saveUnlock;
 			smash4_online::plugins::ModRulesetPlugin modRuleset;
 			smash4_online::plugins::RankedSssPlugin rankedSss;
+			smash4_online::mii_trophy::MiiTrophyFflFallback miiTrophyFallback;
 			CleanFflDbFscDevice cleanFflDbDevice;
 			std::array<std::filesystem::path, 3> fflDbHostDirs{};
 			std::vector<std::string> mountedFflDbPaths;
@@ -630,6 +730,7 @@ namespace ForGloryOnline::Extensions
 				, saveUnlock(host)
 				, modRuleset(host)
 				, rankedSss(host, &vfsCache)
+				, miiTrophyFallback(host)
 			{
 			}
 		};
@@ -713,6 +814,17 @@ namespace ForGloryOnline::Extensions
 				0u);
 		}
 
+		// Install game-native Smash 4 Trophy Mii FFL fallback (11 sig4-verified hooks strictly gated
+		// on *(be32*)0x1044D348 == 0; yields untouched to native nn_ffl whenever NAND FFLRes*.dat exists).
+		{
+			std::string trophyErr;
+			const bool trophyOk = st.miiTrophyFallback.install_hooks(&trophyErr);
+			cemuLog_log(LogType::Force,
+				"[ForGlory:Ext] MiiTrophyFFL fallback: armed={} detail={}",
+				trophyOk ? 1 : 0,
+				trophyOk ? "ready (3 official Trophy heads from /vol/content)" : trophyErr);
+		}
+
 		// Install RankedSssPlugin (its 6 unique hooks install on PoyoBridge; the 5 shared VAs
 		// delegate from Smash4StageSelect.cpp via TryHandleRankedSssHook when active).
 		{
@@ -743,6 +855,7 @@ namespace ForGloryOnline::Extensions
 		// Never call g_renderer->DeleteTexture() off the Vulkan render thread:
 		// defer GPU texture release to ReleaseOverlayGpuResources() on the render thread.
 		st.pendingGpuRelease.store(true, std::memory_order_release);
+		st.miiTrophyFallback.shutdown();
 		st.modRuleset.uninstall_hooks();
 		st.host.UnregisterAllHooks();
 		{
