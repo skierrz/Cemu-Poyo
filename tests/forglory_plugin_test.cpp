@@ -8,14 +8,30 @@
 #include "Cafe/Online/OnlinePlugin.h"
 #include "smash4_online/adapters/engine_adapter_contract.h"
 #include "smash4_online/online_session.h"
+#include "smash4_online/persistence.h"
+#include "smash4_online/replay_format.h"
+#include "smash4_online/save_unlock_plugin.h"
+#include "smash4_online/stage_strike_state.h"
 
+#include <algorithm>
 #include <array>
-#include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <utility>
 #include <vector>
+
+#define FG_CHECK(cond)                                                                      \
+	do                                                                                      \
+	{                                                                                       \
+		if (!(cond))                                                                        \
+		{                                                                                   \
+			std::fprintf(stderr, "FG_CHECK FAILED at %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+			std::exit(1);                                                                   \
+		}                                                                                   \
+	} while (0)
 
 namespace
 {
@@ -44,19 +60,61 @@ namespace
 
 		bool is_accessible(uint32_t va, size_t size) const noexcept override
 		{
-			return va >= 0x01810000u && (va - 0x01810000u) + size <= m_ram.size();
+			if (va >= 0x01810000u && (va - 0x01810000u) + size <= m_ram.size())
+				return true;
+			if (!m_saveBlock.empty())
+			{
+				if ((va == smash4_online::plugins::save_layout::kSaveManagerPtrVa || va == kTestSaveMgrVa) && size == 4u)
+					return true;
+				if (va >= kTestSaveVa && (va - kTestSaveVa) + size <= m_saveBlock.size())
+					return true;
+			}
+			return false;
 		}
 		bool read_bytes(uint32_t va, void* dst, size_t size) const noexcept override
 		{
-			if (!dst || !is_accessible(va, size)) return false;
-			std::memcpy(dst, m_ram.data() + (va - 0x01810000u), size);
-			return true;
+			if (!dst) return false;
+			if (va >= 0x01810000u && (va - 0x01810000u) + size <= m_ram.size())
+			{
+				std::memcpy(dst, m_ram.data() + (va - 0x01810000u), size);
+				return true;
+			}
+			if (!m_saveBlock.empty())
+			{
+				if ((va == smash4_online::plugins::save_layout::kSaveManagerPtrVa || va == kTestSaveMgrVa) && size == 4u)
+				{
+					const uint32_t ptr = (va == smash4_online::plugins::save_layout::kSaveManagerPtrVa) ? kTestSaveMgrVa : kTestSaveVa;
+					const uint8_t be[4] = {
+						static_cast<uint8_t>((ptr >> 24) & 0xFFu),
+						static_cast<uint8_t>((ptr >> 16) & 0xFFu),
+						static_cast<uint8_t>((ptr >> 8) & 0xFFu),
+						static_cast<uint8_t>(ptr & 0xFFu),
+					};
+					std::memcpy(dst, be, 4u);
+					return true;
+				}
+				if (va >= kTestSaveVa && (va - kTestSaveVa) + size <= m_saveBlock.size())
+				{
+					std::memcpy(dst, m_saveBlock.data() + (va - kTestSaveVa), size);
+					return true;
+				}
+			}
+			return false;
 		}
 		bool write_bytes(uint32_t va, const void* src, size_t size) noexcept override
 		{
-			if (!src || !is_accessible(va, size)) return false;
-			std::memcpy(m_ram.data() + (va - 0x01810000u), src, size);
-			return true;
+			if (!src) return false;
+			if (va >= 0x01810000u && (va - 0x01810000u) + size <= m_ram.size())
+			{
+				std::memcpy(m_ram.data() + (va - 0x01810000u), src, size);
+				return true;
+			}
+			if (!m_saveBlock.empty() && va >= kTestSaveVa && (va - kTestSaveVa) + size <= m_saveBlock.size())
+			{
+				std::memcpy(m_saveBlock.data() + (va - kTestSaveVa), src, size);
+				return true;
+			}
+			return false;
 		}
 		void mark_dirty(uint32_t, size_t) noexcept override {}
 		uint32_t alloc_scratch(uint32_t size, uint32_t align) noexcept override
@@ -139,8 +197,11 @@ namespace
 		smash4_online::LocalPadSource active_local_pad_source() const noexcept override { return smash4_online::LocalPadSource::kGameCube; }
 		uint32_t active_local_gc_port() const noexcept override { return 0u; }
 
+		static constexpr uint32_t kTestSaveMgrVa = 0x1FFF0000u;
+		static constexpr uint32_t kTestSaveVa = 0x20000000u;
 		std::array<uint8_t, 32> m_manifest = smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256;
 		uint32_t m_hookCount = 0u;
+		std::vector<uint8_t> m_saveBlock;
 	private:
 		std::vector<uint8_t> m_ram;
 		uint32_t m_cursor = 0x01810000u;
@@ -179,7 +240,15 @@ namespace
 		}
 		bool UseRetailHpadClamp() const override { return true; }
 		bool IsRumbleDisabled() const override { return true; }
+		bool ShouldSuppressEmptySdDuringBoot() const override { return suppressSd; }
+		void OnSaveDataRead(uint64_t, const uint8_t*, size_t len) override { saveReadBytes += len; }
+		void OnSaveDataWriteBegin(const void*, uint64_t, uint8_t*, size_t len) override { saveWriteBegins += len; }
+		void OnSaveDataWriteEnd(const void*) override { ++saveWriteEnds; }
 		bool loaded = false;
+		bool suppressSd = true;
+		size_t saveReadBytes = 0u;
+		size_t saveWriteBegins = 0u;
+		size_t saveWriteEnds = 0u;
 	};
 } // namespace
 
@@ -189,40 +258,181 @@ int main()
 	DummyPlugin dp;
 	OnlinePlugin::RegisterPlugin(&dp);
 	OnlinePlugin::OnTitleLoaded();
-	assert(OnlinePlugin::GetActive() == &dp);
-	assert(OnlinePlugin::UseRetailHpadClamp());
-	assert(OnlinePlugin::IsRumbleDisabled());
-	assert(!OnlinePlugin::ShouldStripOnlineStartButton());
-	assert(!OnlinePlugin::SuppressVpadInGcMode());
+	FG_CHECK(OnlinePlugin::GetActive() == &dp);
+	FG_CHECK(OnlinePlugin::UseRetailHpadClamp());
+	FG_CHECK(OnlinePlugin::IsRumbleDisabled());
+	FG_CHECK(OnlinePlugin::ShouldSuppressEmptySdDuringBoot());
+	dp.suppressSd = false;
+	FG_CHECK(!OnlinePlugin::ShouldSuppressEmptySdDuringBoot());
+	uint8_t dummySaveBuf[8]{};
+	OnlinePlugin::OnSaveDataRead(0u, dummySaveBuf, sizeof(dummySaveBuf));
+	OnlinePlugin::OnSaveDataWriteBegin(&dp, 0u, dummySaveBuf, sizeof(dummySaveBuf));
+	OnlinePlugin::OnSaveDataWriteEnd(&dp);
+	FG_CHECK(dp.saveReadBytes == sizeof(dummySaveBuf));
+	FG_CHECK(dp.saveWriteBegins == sizeof(dummySaveBuf));
+	FG_CHECK(dp.saveWriteEnds == 1u);
+	FG_CHECK(!OnlinePlugin::ShouldStripOnlineStartButton());
+	FG_CHECK(!OnlinePlugin::SuppressVpadInGcMode());
 	OnlinePlugin::PrepareOverlay(false, 0.0f, 0.0f, 1920.0f, 1080.0f, 1920.0f, 1080.0f);
 	OnlinePlugin::ReleaseOverlayGpuResources();
 	OnlinePlugin::Shutdown();
-	assert(OnlinePlugin::GetActive() == nullptr);
+	FG_CHECK(OnlinePlugin::GetActive() == nullptr);
 
 	// 2. Validate libs/smash4_online adapter contract & Vanilla vs Mod GC Trigger Fix policy.
 	MiniMockHost host;
 	const auto v = smash4_online::adapters::validate_host_adapter_contract(host);
-	assert(v.ok);
+	FG_CHECK(v.ok);
 
 	smash4_online::OnlineSession session(host);
-	assert(session.on_title_loaded());
-	assert(session.last_hook_report().installed >= 103u);
-	assert(session.last_hook_report().installed == session.last_hook_report().total_specs);
+	FG_CHECK(session.on_title_loaded());
+	const uint32_t hooksInstalled = session.last_hook_report().installed;
+	FG_CHECK(hooksInstalled >= 103u);
+	FG_CHECK(hooksInstalled == session.last_hook_report().total_specs);
 
 	// Vanilla must hard-lock GC Trigger Fix OFF even when requested.
 	session.set_gc_trigger_fix_requested(true);
-	assert(!session.active_gc_trigger_fix_policy().effective_enabled);
+	FG_CHECK(!session.active_gc_trigger_fix_policy().effective_enabled);
 
 	// Any non-vanilla mod hash unlocks per-player GC Trigger Fix (default ON, opt-out respected).
 	host.m_manifest.fill(0xA5u);
-	assert(session.active_gc_trigger_fix_policy().effective_enabled);
+	FG_CHECK(session.active_gc_trigger_fix_policy().effective_enabled);
 	session.set_gc_trigger_fix_requested(false);
-	assert(!session.active_gc_trigger_fix_policy().effective_enabled);
+	FG_CHECK(!session.active_gc_trigger_fix_policy().effective_enabled);
 
 	// Phase 4 confirmed-frame tap + replay status harness smoke.
 	std::string outJson, err;
-	assert(session.handle_harness_command("replay_status", "{}", outJson, err));
-	assert(outJson.find("\"loaded\":false") != std::string::npos);
+	FG_CHECK(session.handle_harness_command("replay_status", "{}", outJson, err));
+	FG_CHECK(outJson.find("\"loaded\":false") != std::string::npos);
+
+	// 2b. Validate Wave 0.1 Gem 3 (RankedOpponentVisibility).
+	using smash4_online::stage_strike::RankedOpponentVisibility;
+	session.set_ranked_opponent_visibility(RankedOpponentVisibility::kFull);
+	FG_CHECK(session.ranked_opponent_visibility() == RankedOpponentVisibility::kFull);
+	FG_CHECK(session.cycle_ranked_opponent_visibility(1) == RankedOpponentVisibility::kNameOnly);
+	FG_CHECK(session.cycle_ranked_opponent_visibility(1) == RankedOpponentVisibility::kBlind);
+	FG_CHECK(session.cycle_ranked_opponent_visibility(1) == RankedOpponentVisibility::kFull);
+
+	// 2c. Validate Wave 0.1 Gem 4 (SaveUnlockPlugin boot SD suppression + disk-write sanitizer span preservation).
+	{
+		namespace sl = smash4_online::plugins::save_layout;
+		host.m_saveBlock.assign(sl::kAccountDataInLiveBlockOff + sl::kAccountDataSize, 0u);
+		auto writeBe32 = [&](size_t off, uint32_t val) {
+			host.m_saveBlock[off + 0u] = static_cast<uint8_t>((val >> 24) & 0xFFu);
+			host.m_saveBlock[off + 1u] = static_cast<uint8_t>((val >> 16) & 0xFFu);
+			host.m_saveBlock[off + 2u] = static_cast<uint8_t>((val >> 8) & 0xFFu);
+			host.m_saveBlock[off + 3u] = static_cast<uint8_t>(val & 0xFFu);
+		};
+		writeBe32(0x00u, sl::kSystemDataSize);
+		writeBe32(0x04u, sl::kFormatVersion);
+		writeBe32(0x08u, sl::kGameVersionV304);
+		writeBe32(sl::kAccountDataInLiveBlockOff + 0x00u, sl::kAccountDataSize);
+		writeBe32(sl::kAccountDataInLiveBlockOff + 0x04u, sl::kFormatVersion);
+		// Seed initial user settings (audio volume, nametag/controls, My Music).
+		host.m_saveBlock[sl::kOptionsOff + 4u] = 0x33u;
+		host.m_saveBlock[sl::kProfilesOff + 16u] = 0x5Au;
+		host.m_saveBlock[sl::kMyMusicOff + 8u] = 0x77u;
+
+		auto& su = session.save_unlock();
+		FG_CHECK(su.in_boot_phase());
+		FG_CHECK(su.should_suppress_empty_sd_during_boot());
+
+		// Feed baseline in 64 KB chunks (simulating async FSReadFile of system_data.bin).
+		constexpr size_t kChunk = 65536u;
+		for (size_t pos = 0u; pos < sl::kSystemDataSize; pos += kChunk)
+		{
+			const size_t n = std::min(kChunk, static_cast<size_t>(sl::kSystemDataSize) - pos);
+			su.capture_disk_baseline_range(pos, host.m_saveBlock.data() + pos, n);
+		}
+		FG_CHECK(su.has_disk_baseline());
+
+		// Transition out of boot -> unlocks apply in live RAM, empty-SD boot suppression disarms.
+		su.on_scene_change("MenuSequenceScene");
+		FG_CHECK(!su.in_boot_phase());
+		FG_CHECK(!su.should_suppress_empty_sd_during_boot());
+		FG_CHECK(su.has_unlock_overlay_applied());
+		const uint32_t liveUnlockedFighter0 = smash4_online::plugins::get_save_bitfield(
+			host.m_saveBlock.data(), sl::kSystemDataSize, sl::kFightersOff, 0u, sl::kFightersStride);
+		FG_CHECK(liveUnlockedFighter0 != 0u);
+
+		// Simulate user editing volume, nametag/controls, and My Music in live RAM.
+		host.m_saveBlock[sl::kOptionsOff + 4u] = 0x99u;
+		host.m_saveBlock[sl::kProfilesOff + 16u] = 0xA5u;
+		host.m_saveBlock[sl::kMyMusicOff + 8u] = 0x42u;
+
+		// Run exact ~15 KB kUnlockProtectedSpans Begin / Sanitize / End cycle on live RAM buffer.
+		uint8_t* liveBuf = host.m_saveBlock.data();
+		std::vector<std::pair<size_t, std::vector<uint8_t>>> savedSpans;
+		size_t totalSnapshotBytes = 0u;
+		for (const auto& span : sl::kUnlockProtectedSpans)
+		{
+			const size_t n = static_cast<size_t>(span.end - span.start);
+			totalSnapshotBytes += n;
+			savedSpans.emplace_back(static_cast<size_t>(span.start), std::vector<uint8_t>(liveBuf + span.start, liveBuf + span.end));
+		}
+		FG_CHECK(totalSnapshotBytes < 20000u); // Strictly ~15 KB, never 2.63 MB!
+		FG_CHECK(su.sanitize_disk_write_range(0u, liveBuf, sl::kSystemDataSize));
+
+		// During IOSU disk write: unlock spans reverted to locked baseline, user edits preserved!
+		FG_CHECK(smash4_online::plugins::get_save_bitfield(
+			liveBuf, sl::kSystemDataSize, sl::kFightersOff, 0u, sl::kFightersStride) == 0u);
+		FG_CHECK(liveBuf[sl::kOptionsOff + 4u] == 0x99u);
+		FG_CHECK(liveBuf[sl::kProfilesOff + 16u] == 0xA5u);
+		FG_CHECK(liveBuf[sl::kMyMusicOff + 8u] == 0x42u);
+
+		// OnSaveDataWriteEnd restores ONLY the ~15 KB unlock spans into live RAM.
+		for (const auto& [off, bytes] : savedSpans)
+			std::memcpy(liveBuf + off, bytes.data(), bytes.size());
+		FG_CHECK(smash4_online::plugins::get_save_bitfield(
+			liveBuf, sl::kSystemDataSize, sl::kFightersOff, 0u, sl::kFightersStride) == liveUnlockedFighter0);
+		FG_CHECK(liveBuf[sl::kOptionsOff + 4u] == 0x99u);
+		FG_CHECK(liveBuf[sl::kProfilesOff + 16u] == 0xA5u);
+		FG_CHECK(liveBuf[sl::kMyMusicOff + 8u] == 0x42u);
+	}
+
+	// 2d. Validate Wave 0.1 Gem 4 (Persistence: css-picks.json + direct-codes.json).
+	{
+		const std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / "cemu_forglory_persist_test";
+		std::error_code ec;
+		std::filesystem::remove_all(tmpDir, ec);
+		const smash4_online::persistence::SavedCssPick wantPick{ 14u, 3u, 1u };
+		FG_CHECK(smash4_online::persistence::save_css_pick(tmpDir, "uid_test_1", wantPick));
+		smash4_online::persistence::SavedCssPick gotPick{};
+		FG_CHECK(smash4_online::persistence::load_css_pick(tmpDir, "uid_test_1", gotPick));
+		FG_CHECK(gotPick == wantPick);
+
+		FG_CHECK(smash4_online::persistence::normalize_connect_code(" abc#123 ") == "ABC#123");
+		const std::vector<std::string> wantCodes{ "ABC#123", "XYZ#789" };
+		FG_CHECK(smash4_online::persistence::save_direct_codes(tmpDir, "uid_test_1", wantCodes));
+		const auto gotCodes = smash4_online::persistence::load_direct_codes(tmpDir, "uid_test_1");
+		FG_CHECK(gotCodes == wantCodes);
+		std::filesystem::remove_all(tmpDir, ec);
+	}
+
+	// 2e. Validate ReplayRecorder confirmed-frame forwarding produces non-zero .sm4rep v2 frame_count.
+	{
+		smash4_online::ReplayRecorder rec;
+		smash4_online::ReplayMatchMeta meta{};
+		meta.num_players = 2u;
+		meta.stage_id = 1u;
+		meta.match_seed = 0x123456789ABCDEF0ull;
+		rec.begin(meta, 64u);
+		std::array<smash4_online::ReplaySlotInput, wiiunet::kMaxPlayers> slots{};
+		slots[0].input_flags = smash4_online::kReplayInputFlagConnected;
+		slots[1].input_flags = smash4_online::kReplayInputFlagConnected;
+		for (int32_t f = 0; f < 5; ++f)
+		{
+			slots[0].pad.buttons = static_cast<uint16_t>(f + 1);
+			FG_CHECK(rec.on_confirmed_replay_frame(f, slots, 0xCAFEBABEull, 0x11223344u));
+		}
+		smash4_online::ReplayEndSummary endSum{};
+		endSum.final_frame = 4u;
+		std::vector<uint8_t> repBytes;
+		std::string repErr;
+		FG_CHECK(rec.serialize(endSum, repBytes, &repErr));
+		FG_CHECK(!repBytes.empty());
+		FG_CHECK(rec.frame_count() == 5u);
+	}
+
 	session.shutdown();
 
 	// 3. Validate WiiuNetAdapter 8-byte Smash4CrossplayHpad wire packing round-trip.
@@ -237,16 +447,16 @@ int main()
 	in.rawGC.triggerL = 120u;
 	in.rawGC.triggerR = 0u;
 	const auto blob = Rollback::PackPadInputToWiiuNetBlob(in, Rollback::WiiuNetWireMode::Smash4CrossplayHpad, true);
-	assert(blob.flags == wiiunet::kInputFlagConnected);
+	FG_CHECK(blob.flags == wiiunet::kInputFlagConnected);
 	Rollback::PadInput outPad{};
 	GameCube::PadStatus outGc{};
 	Rollback::UnpackWiiuNetBlobToPadInput(blob, Rollback::WiiuNetWireMode::Smash4CrossplayHpad, true, outPad, outGc);
-	assert(outGc.IsConnected());
-	assert((outGc.buttons & GameCube::BTN_A) != 0u);
-	assert((outGc.buttons & GameCube::BTN_L) != 0u);
-	assert(outGc.triggerL == 120u);
+	FG_CHECK(outGc.IsConnected());
+	FG_CHECK((outGc.buttons & GameCube::BTN_A) != 0u);
+	FG_CHECK((outGc.buttons & GameCube::BTN_L) != 0u);
+	FG_CHECK(outGc.triggerL == 120u);
 
-	std::printf("CemuForGloryPluginTest: ALL PASSED (%u hooks, Vanilla GC lock, 8B crossplay wire)\n",
-		session.last_hook_report().installed);
+	std::printf("CemuForGloryPluginTest: ALL PASSED (%u hooks, Gems 1-4, SaveSanitizer, Persistence, Replay, 8B crossplay wire)\n",
+		hooksInstalled);
 	return 0;
 }

@@ -92,11 +92,17 @@ namespace OnlinePlugin
 		virtual void RenderOverlay(float windowWidth, float windowHeight, float fontSize) = 0;
 		virtual void ReleaseOverlayGpuResources() {}
 
+		// Optional save-data baseline capture & write sanitization hooks (no-ops by default)
+		virtual void OnSaveDataRead(uint64_t /*filePos*/, const uint8_t* /*data*/, size_t /*len*/) {}
+		virtual void OnSaveDataWriteBegin(const void* /*token*/, uint64_t /*filePos*/, uint8_t* /*data*/, size_t /*len*/) {}
+		virtual void OnSaveDataWriteEnd(const void* /*token*/) {}
+
 		// Optional crossplay/input policy hooks (default false preserves upstream behavior)
 		virtual bool UseRetailHpadClamp() const { return false; }
 		virtual bool ShouldStripOnlineStartButton() const { return false; }
 		virtual bool SuppressVpadInGcMode() const { return false; }
 		virtual bool IsRumbleDisabled() const { return false; }
+		virtual bool ShouldSuppressEmptySdDuringBoot() const { return false; }
 
 		// Harness IPC dispatch
 		virtual HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,
@@ -149,10 +155,15 @@ namespace OnlinePlugin
 	void RenderOverlay(float windowWidth, float windowHeight, float fontSize);
 	void ReleaseOverlayGpuResources();
 
+	void OnSaveDataRead(uint64_t filePos, const uint8_t* data, size_t len);
+	void OnSaveDataWriteBegin(const void* token, uint64_t filePos, uint8_t* data, size_t len);
+	void OnSaveDataWriteEnd(const void* token);
+
 	bool UseRetailHpadClamp();
 	bool ShouldStripOnlineStartButton();
 	bool SuppressVpadInGcMode();
 	bool IsRumbleDisabled();
+	bool ShouldSuppressEmptySdDuringBoot();
 
 	HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,
 	                                   picojson::object& res, std::string& errOut);

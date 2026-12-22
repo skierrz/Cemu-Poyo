@@ -48,6 +48,7 @@ add_library(wiiunet_transport STATIC
     src/transport.cpp
     src/nat_traversal.cpp
     src/relay_client.cpp
+    src/loop_watch.cpp
 )
 add_library(wiiunet::transport ALIAS wiiunet_transport)
 

@@ -13,6 +13,7 @@
 #include "coreinit_IPCBuf.h"
 #include "Cafe/CafeSystem.h"
 #include "Cafe/TitleList/TitleInfo.h"
+#include "Cafe/Online/OnlinePlugin.h"
 
 #define FS_CB_PLACEHOLDER_FINISHCMD (MPTR)(0xF122330E)
 
@@ -90,6 +91,19 @@ namespace coreinit
 		return FS_RESULT::END_ITERATION;
 	}
 
+	static bool HasExistingSdAlbumDatabase()
+	{
+		std::error_code ec;
+		const auto appDir = ActiveSettings::GetUserDataPath("sdcard/") / "private" / "Nintendo Wii U" / "app";
+		for (const char* regionDir : { "AXFE", "AXFJ", "AXFP" })
+		{
+			ec.clear();
+			if (fs::is_regular_file(appDir / regionDir / "AXxx_Album.dat", ec) && !ec)
+				return true;
+		}
+		return false;
+	}
+
 	FS_RESULT FSGetMountSource(FSClient_t* fsClient, FSCmdBlock_t* fsCmdBlock, MOUNT_TYPE mountSourceType, FS_MOUNT_SOURCE* mountSourceInfo, FS_ERROR_MASK errMask)
 	{
 		// This implementation is simplified A LOT compared to what the Wii U is actually doing. On Cemu we expect to only have one mountable source (SD Card) anyway,
@@ -103,6 +117,12 @@ namespace coreinit
 			{
 				cemuLog_logOnce(LogType::Force, "Title is trying to access SD card mount info without having SD card permissions. This may not be a bug");
 				return FS_RESULT::END_ITERATION;
+			}
+			// Suppress empty-SD "Create new album data?" prompt during boot phase only;
+			// post-boot SD mounting and existing album databases remain untouched.
+			if (OnlinePlugin::ShouldSuppressEmptySdDuringBoot() && !HasExistingSdAlbumDatabase())
+			{
+				return FS_RESULT::NOT_FOUND;
 			}
 			mountSourceInfo->sourceType = 0;
 			strcpy(mountSourceInfo->path, "/sd");
@@ -496,6 +516,36 @@ namespace coreinit
 		return FSA_RESULT::FATAL_ERROR;
 	}
 
+	static std::mutex s_saveHandleMtx;
+	static std::unordered_map<uint32, uint64> s_saveHandlePos;
+
+	static bool IsTrackedSaveDataPath(std::string_view sv)
+	{
+		constexpr std::string_view kName = "system_data.bin";
+		return sv.size() >= kName.size() && sv.substr(sv.size() - kName.size()) == kName &&
+		       (sv.size() == kName.size() || sv[sv.size() - kName.size() - 1] == '/' || sv[sv.size() - kName.size() - 1] == '\\');
+	}
+
+	static void NotifySaveWriteBegin(FSCmdBlockBody* cmd)
+	{
+		if (!cmd || (FSA_CMD_OPERATION_TYPE)cmd->fsaShimBuffer.operationType.value() != FSA_CMD_OPERATION_TYPE::WRITE)
+			return;
+		const auto& req = cmd->fsaShimBuffer.request.cmdWriteFile;
+		const uint64 bytes = static_cast<uint64>(req.size.value()) * static_cast<uint64>(req.count.value());
+		uint8_t* ptr = static_cast<uint8_t*>(req.dest.GetPtr());
+		if (!ptr || bytes == 0 || bytes > (16ull << 20))
+			return;
+		uint64 startPos = 0;
+		{
+			std::lock_guard lk(s_saveHandleMtx);
+			const auto it = s_saveHandlePos.find(req.fileHandle.value());
+			if (it == s_saveHandlePos.end())
+				return;
+			startPos = ((req.flag.value() & FSA_CMD_FLAG_SET_POS) != 0) ? static_cast<uint64>(req.filePos.value()) : it->second;
+		}
+		OnlinePlugin::OnSaveDataWriteBegin(cmd, startPos, ptr, static_cast<size_t>(bytes));
+	}
+
 	void __FSUpdateQueue(FSCmdQueue* cmdQueue)
 	{
 		FSLockMutex();
@@ -508,6 +558,7 @@ namespace coreinit
 				if (cmdQueue->numCommandsInFlight >= cmdQueue->numMaxCommandsInFlight)
 					cmdQueue->queueFlags = cmdQueue->queueFlags | FSCmdQueue::QUEUE_FLAG::IS_FULL;
 				cemu_assert_debug(cmdQueue->dequeueHandlerFuncMPTR == 0); // not supported. We HLE call the handler here
+				NotifySaveWriteBegin(dequeuedCommand);
 				__FSAIPCSubmitCommandAsync(&dequeuedCommand->fsaShimBuffer, MEMPTR<void>(PPCInterpreter_makeCallableExportDepr(__FSAIoctlResponseCallback)), &dequeuedCommand->fsaShimBuffer);
 			}
 		}
@@ -521,6 +572,12 @@ namespace coreinit
 		case FSA_CMD_OPERATION_TYPE::OPENFILE:
 		{
 			*fsCmdBlockBody->returnValues.cmdOpenFile.handlePtr = fsCmdBlockBody->fsaShimBuffer.response.cmdOpenFile.fileHandleOutput;
+			const char* rawPath = reinterpret_cast<const char*>(fsCmdBlockBody->fsaShimBuffer.request.cmdOpenFile.path);
+			if (result == FS_RESULT::SUCCESS && IsTrackedSaveDataPath(std::string_view(rawPath, strnlen(rawPath, FSA_CMD_PATH_MAX_LENGTH))))
+			{
+				std::lock_guard lk(s_saveHandleMtx);
+				s_saveHandlePos[fsCmdBlockBody->fsaShimBuffer.response.cmdOpenFile.fileHandleOutput.value()] = 0;
+			}
 			break;
 		}
 
@@ -571,16 +628,63 @@ namespace coreinit
 			}
 			break;
 		}
+		case FSA_CMD_OPERATION_TYPE::READ:
+		{
+			if (const sint32 n = static_cast<sint32>(result); n > 0)
+			{
+				const auto& req = fsCmdBlockBody->fsaShimBuffer.request.cmdReadFile;
+				const uint64 bytes = static_cast<uint64>(n) * static_cast<uint64>(req.size.value());
+				uint64 startPos = 0;
+				bool tracked = false;
+				{
+					std::lock_guard lk(s_saveHandleMtx);
+					if (const auto it = s_saveHandlePos.find(req.fileHandle.value()); it != s_saveHandlePos.end())
+					{
+						startPos = ((req.flag.value() & FSA_CMD_FLAG_SET_POS) != 0) ? static_cast<uint64>(req.filePos.value()) : it->second;
+						it->second = startPos + bytes;
+						tracked = true;
+					}
+				}
+				if (tracked && bytes > 0 && req.dest.GetPtr() != nullptr)
+					OnlinePlugin::OnSaveDataRead(startPos, static_cast<const uint8_t*>(req.dest.GetPtr()), static_cast<size_t>(bytes));
+			}
+			break;
+		}
+		case FSA_CMD_OPERATION_TYPE::WRITE:
+		{
+			OnlinePlugin::OnSaveDataWriteEnd(fsCmdBlockBody);
+			if (const sint32 n = static_cast<sint32>(result); n > 0)
+			{
+				const auto& req = fsCmdBlockBody->fsaShimBuffer.request.cmdWriteFile;
+				const uint64 bytes = static_cast<uint64>(n) * static_cast<uint64>(req.size.value());
+				std::lock_guard lk(s_saveHandleMtx);
+				if (const auto it = s_saveHandlePos.find(req.fileHandle.value()); it != s_saveHandlePos.end())
+					it->second = (((req.flag.value() & FSA_CMD_FLAG_SET_POS) != 0) ? static_cast<uint64>(req.filePos.value()) : it->second) + bytes;
+			}
+			break;
+		}
+		case FSA_CMD_OPERATION_TYPE::SETPOS:
+		{
+			if (result == FS_RESULT::SUCCESS)
+			{
+				std::lock_guard lk(s_saveHandleMtx);
+				if (const auto it = s_saveHandlePos.find(fsCmdBlockBody->fsaShimBuffer.request.cmdSetPosFile.fileHandle.value()); it != s_saveHandlePos.end())
+					it->second = fsCmdBlockBody->fsaShimBuffer.request.cmdSetPosFile.filePos.value();
+			}
+			break;
+		}
+		case FSA_CMD_OPERATION_TYPE::CLOSEFILE:
+		{
+			std::lock_guard lk(s_saveHandleMtx);
+			s_saveHandlePos.erase(fsCmdBlockBody->fsaShimBuffer.request.cmdCloseFile.fileHandle.value());
+			break;
+		}
 		case FSA_CMD_OPERATION_TYPE::CHANGEDIR:
 		case FSA_CMD_OPERATION_TYPE::MAKEDIR:
 		case FSA_CMD_OPERATION_TYPE::REMOVE:
 		case FSA_CMD_OPERATION_TYPE::RENAME:
 		case FSA_CMD_OPERATION_TYPE::CLOSEDIR:
-		case FSA_CMD_OPERATION_TYPE::READ:
-		case FSA_CMD_OPERATION_TYPE::WRITE:
-		case FSA_CMD_OPERATION_TYPE::SETPOS:
 		case FSA_CMD_OPERATION_TYPE::ISEOF:
-		case FSA_CMD_OPERATION_TYPE::CLOSEFILE:
 		case FSA_CMD_OPERATION_TYPE::APPENDFILE:
 		case FSA_CMD_OPERATION_TYPE::TRUNCATEFILE:
 		case FSA_CMD_OPERATION_TYPE::FLUSHQUOTA:
@@ -2652,6 +2756,7 @@ namespace coreinit
 
 	void ResetFS()
 	{
+		{ std::lock_guard lk(s_saveHandleMtx); s_saveHandlePos.clear(); }
 		if (_sdCard01Mounted)
 			fsc_unmount(s_sdCardMountPath, FSC_PRIORITY_BASE);
 		if (_mlc01Mounted)

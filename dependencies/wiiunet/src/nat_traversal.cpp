@@ -686,8 +686,10 @@ bool upnp_get_external_ip_internal(const IgdServiceInfo& svc,
                                    std::string& out_ip,
                                    uint32_t timeout_ms,
                                    const std::atomic<bool>* abort_flag,
-                                   bool allow_loopback_test = false) {
+                                   bool allow_loopback_test = false,
+                                   bool* out_empty_or_zero = nullptr) {
     out_ip.clear();
+    if (out_empty_or_zero) *out_empty_or_zero = false;
     if (svc.control_url.empty() || svc.service_type.empty() || aborted(abort_flag)) return false;
     ParsedHttpUrl ctrl{};
     if (!parse_http_url(svc.control_url, ctrl)) return false;
@@ -697,8 +699,13 @@ bool upnp_get_external_ip_internal(const IgdServiceInfo& svc,
         return false;
     }
     SoapResponse resp{};
-    if (!parse_soap_response(raw, resp) || !resp.ok || resp.external_ip.empty()) return false;
-    out_ip = resp.external_ip;
+    if (!parse_soap_response(raw, resp) || !resp.ok) return false;
+    const std::string_view ip_sv = trim_ascii(resp.external_ip);
+    if (ip_sv.empty() || ip_sv == "0.0.0.0") {
+        if (out_empty_or_zero) *out_empty_or_zero = true;
+        return false;
+    }
+    out_ip = std::string(ip_sv);
     return true;
 }
 
@@ -1601,6 +1608,7 @@ struct SharedBootDiscoveryCache {
     bool started = false;
     bool done = false;
     bool igd_ok = false;
+    bool router_has_no_ipv4 = false;
     IgdServiceInfo igd{};
     std::string lan_ip;
     uint32_t gw_be = 0u;
@@ -1634,6 +1642,7 @@ struct NatPortMapper::Impl {
     bool boot_started = false;
     bool boot_done = false;
     bool cached_igd_ok = false;
+    bool cached_router_has_no_ipv4 = false;
     IgdServiceInfo cached_igd{};
     std::string cached_lan_ip;
     uint32_t cached_gw_be = 0u;
@@ -1678,6 +1687,7 @@ void NatPortMapper::start_boot_discovery_async() {
         if (sc.done) {
             std::lock_guard lock(impl_->mutex);
             impl_->cached_igd_ok = sc.igd_ok;
+            impl_->cached_router_has_no_ipv4 = sc.router_has_no_ipv4;
             impl_->cached_igd = sc.igd;
             impl_->cached_lan_ip = sc.lan_ip;
             impl_->cached_gw_be = sc.gw_be;
@@ -1694,8 +1704,18 @@ void NatPortMapper::start_boot_discovery_async() {
         IgdServiceInfo igd{};
         std::string lan_ip;
         bool igd_ok = false;
+        bool router_has_no_ipv4 = false;
         std::thread upnp_probe([&] {
             igd_ok = upnp_discover_igd_internal(igd, lan_ip, 750u, &impl_->boot_stop_requested);
+            if (igd_ok && !impl_->boot_stop_requested.load(std::memory_order_acquire)) {
+                std::string ext_ip;
+                bool empty_or_zero = false;
+                if (!upnp_get_external_ip_internal(igd, ext_ip, 350u, &impl_->boot_stop_requested, false,
+                                                   &empty_or_zero) &&
+                    empty_or_zero) {
+                    router_has_no_ipv4 = true;
+                }
+            }
         });
         uint32_t gw_be = 0u;
         uint32_t local_be = 0u;
@@ -1708,6 +1728,7 @@ void NatPortMapper::start_boot_discovery_async() {
             auto& sc = *sc_ref;
             std::lock_guard slock(sc.mutex);
             sc.igd_ok = igd_ok;
+            sc.router_has_no_ipv4 = router_has_no_ipv4;
             sc.igd = igd;
             sc.lan_ip = lan_ip;
             sc.gw_be = gw_be;
@@ -1718,6 +1739,7 @@ void NatPortMapper::start_boot_discovery_async() {
         {
             std::lock_guard lock(impl_->mutex);
             impl_->cached_igd_ok = igd_ok;
+            impl_->cached_router_has_no_ipv4 = router_has_no_ipv4;
             impl_->cached_igd = std::move(igd);
             impl_->cached_lan_ip = std::move(lan_ip);
             impl_->cached_gw_be = gw_be;
@@ -1815,6 +1837,7 @@ void NatPortMapper::map_udp_port_async(uint16_t internal_port,
 
         // Snapshot any instance or process-wide boot pre-discovery cache.
         bool have_cached_igd = false;
+        bool cached_no_ipv4 = false;
         IgdServiceInfo cached_igd{};
         std::string cached_lan_ip;
         uint32_t cached_gw = 0u;
@@ -1823,6 +1846,7 @@ void NatPortMapper::map_udp_port_async(uint16_t internal_port,
             std::lock_guard lock(impl_->mutex);
             if (impl_->boot_done) {
                 have_cached_igd = impl_->cached_igd_ok;
+                cached_no_ipv4 = impl_->cached_router_has_no_ipv4;
                 cached_igd = impl_->cached_igd;
                 cached_lan_ip = impl_->cached_lan_ip;
                 cached_gw = impl_->cached_gw_be;
@@ -1842,6 +1866,7 @@ void NatPortMapper::map_udp_port_async(uint16_t internal_port,
             }
             if (sc.done) {
                 have_cached_igd = sc.igd_ok;
+                cached_no_ipv4 = sc.router_has_no_ipv4;
                 cached_igd = sc.igd;
                 cached_lan_ip = sc.lan_ip;
                 cached_gw = sc.gw_be;
@@ -1859,6 +1884,9 @@ void NatPortMapper::map_udp_port_async(uint16_t internal_port,
             local_ip_be = detect_local_ipv4_toward(gw_be);
         }
 
+        std::atomic<bool> upnp_igd_found{false};
+        std::atomic<bool> upnp_router_has_no_ipv4{false};
+
         // Branch 1: UPnP IGD (SSDP + XML + SOAP).
         std::thread upnp_branch([&] {
             if (sync_abort()) return;
@@ -1867,8 +1895,26 @@ void NatPortMapper::map_udp_port_async(uint16_t internal_port,
             if (!have_cached_igd) {
                 if (!upnp_discover_igd_internal(igd, lan_ip, 750u, &impl_->race_abort) || sync_abort()) return;
             }
+            upnp_igd_found.store(true, std::memory_order_release);
+            if (have_cached_igd && cached_no_ipv4) {
+                upnp_router_has_no_ipv4.store(true, std::memory_order_release);
+            }
             if (!upnp_add_udp_mapping_internal(igd, lan_ip, internal_port, lease_s, "Sm4shNet UDP", 750u,
                                                &impl_->race_abort)) {
+                // DS-Lite AFTR detection (BrawlOnline #800): even when AddPortMapping fails,
+                // query GetExternalIPAddress (bounded to 350 ms) to detect an IGD with no IPv4 WAN address.
+                if (!upnp_router_has_no_ipv4.load(std::memory_order_acquire) && !sync_abort()) {
+                    std::string ext_ip;
+                    bool empty_or_zero = false;
+                    if (!upnp_get_external_ip_internal(igd, ext_ip, 350u, &impl_->race_abort, false,
+                                                       &empty_or_zero) &&
+                        empty_or_zero) {
+                        upnp_router_has_no_ipv4.store(true, std::memory_order_release);
+                        auto& sc = shared_boot_cache();
+                        std::lock_guard slock(sc.mutex);
+                        if (sc.done && sc.igd_ok) sc.router_has_no_ipv4 = true;
+                    }
+                }
                 return;
             }
             NatMappingStatus st{};
@@ -1876,12 +1922,19 @@ void NatPortMapper::map_udp_port_async(uint16_t internal_port,
             st.mapped = true;
             st.method = NatMappingMethod::kUpnpIgd;
             st.external_port = internal_port;
+            st.igd_found = true;
             std::string ext_ip;
-            if (!sync_abort() && upnp_get_external_ip_internal(igd, ext_ip, 450u, &impl_->race_abort)) {
-                st.external_ip = ext_ip;
-                in_addr a{};
-                if (inet_pton(AF_INET, ext_ip.c_str(), &a) == 1) {
-                    st.external_ip_is_private = is_private_ipv4_addr(a.s_addr);
+            bool empty_or_zero = false;
+            if (!sync_abort()) {
+                if (upnp_get_external_ip_internal(igd, ext_ip, 450u, &impl_->race_abort, false, &empty_or_zero)) {
+                    st.external_ip = ext_ip;
+                    in_addr a{};
+                    if (inet_pton(AF_INET, ext_ip.c_str(), &a) == 1) {
+                        st.external_ip_is_private = is_private_ipv4_addr(a.s_addr);
+                    }
+                } else if (empty_or_zero) {
+                    st.router_has_no_ipv4 = true;
+                    upnp_router_has_no_ipv4.store(true, std::memory_order_release);
                 }
             }
             const ClaimOutcome outcome = try_claim_winner(st, igd, 0u, 0u, kNatPmpPort);
@@ -1964,6 +2017,8 @@ void NatPortMapper::map_udp_port_async(uint16_t internal_port,
             NatMappingStatus st{};
             st.internal_port = internal_port;
             st.discovery_done = true;
+            st.igd_found = upnp_igd_found.load(std::memory_order_acquire);
+            st.router_has_no_ipv4 = st.igd_found && upnp_router_has_no_ipv4.load(std::memory_order_acquire);
             {
                 std::lock_guard lock(impl_->mutex);
                 impl_->status = st;
@@ -2046,12 +2101,27 @@ void NatPortMapper::map_udp_port_with_overrides_async(uint16_t internal_port,
         };
 
         const uint32_t op_ms = std::clamp<uint32_t>(overrides.op_timeout_ms, 50u, 1500u);
+        std::atomic<bool> upnp_igd_found{false};
+        std::atomic<bool> upnp_router_has_no_ipv4{false};
 
         std::thread upnp_branch([&] {
             if (!overrides.enable_upnp || sync_abort()) return;
+            if (!overrides.upnp_service.control_url.empty() && !overrides.upnp_service.service_type.empty()) {
+                upnp_igd_found.store(true, std::memory_order_release);
+            }
             if (!upnp_add_udp_mapping_internal(overrides.upnp_service, overrides.upnp_lan_ip, internal_port, lease_s,
                                                "Sm4shNet UDP", op_ms, &impl_->race_abort,
                                                /*allow_loopback_test=*/true)) {
+                if (!sync_abort()) {
+                    std::string ext_ip;
+                    bool empty_or_zero = false;
+                    if (!upnp_get_external_ip_internal(overrides.upnp_service, ext_ip,
+                                                       std::min<uint32_t>(op_ms, 350u), &impl_->race_abort,
+                                                       /*allow_loopback_test=*/true, &empty_or_zero) &&
+                        empty_or_zero) {
+                        upnp_router_has_no_ipv4.store(true, std::memory_order_release);
+                    }
+                }
                 return;
             }
             NatMappingStatus st{};
@@ -2059,14 +2129,20 @@ void NatPortMapper::map_udp_port_with_overrides_async(uint16_t internal_port,
             st.mapped = true;
             st.method = NatMappingMethod::kUpnpIgd;
             st.external_port = internal_port;
+            st.igd_found = true;
             std::string ext_ip;
-            if (!sync_abort() && upnp_get_external_ip_internal(overrides.upnp_service, ext_ip, op_ms,
-                                                               &impl_->race_abort,
-                                                               /*allow_loopback_test=*/true)) {
-                st.external_ip = ext_ip;
-                in_addr a{};
-                if (inet_pton(AF_INET, ext_ip.c_str(), &a) == 1) {
-                    st.external_ip_is_private = is_private_ipv4_addr(a.s_addr);
+            bool empty_or_zero = false;
+            if (!sync_abort()) {
+                if (upnp_get_external_ip_internal(overrides.upnp_service, ext_ip, op_ms, &impl_->race_abort,
+                                                  /*allow_loopback_test=*/true, &empty_or_zero)) {
+                    st.external_ip = ext_ip;
+                    in_addr a{};
+                    if (inet_pton(AF_INET, ext_ip.c_str(), &a) == 1) {
+                        st.external_ip_is_private = is_private_ipv4_addr(a.s_addr);
+                    }
+                } else if (empty_or_zero) {
+                    st.router_has_no_ipv4 = true;
+                    upnp_router_has_no_ipv4.store(true, std::memory_order_release);
                 }
             }
             const ClaimOutcome outcome = try_claim_winner(st, overrides.upnp_service, 0u, 0u, kNatPmpPort);
@@ -2150,6 +2226,8 @@ void NatPortMapper::map_udp_port_with_overrides_async(uint16_t internal_port,
             NatMappingStatus st{};
             st.internal_port = internal_port;
             st.discovery_done = true;
+            st.igd_found = upnp_igd_found.load(std::memory_order_acquire);
+            st.router_has_no_ipv4 = st.igd_found && upnp_router_has_no_ipv4.load(std::memory_order_acquire);
             {
                 std::lock_guard lock(impl_->mutex);
                 impl_->status = st;

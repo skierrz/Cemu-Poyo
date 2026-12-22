@@ -257,6 +257,24 @@ namespace OnlinePlugin
 			p->ReleaseOverlayGpuResources();
 	}
 
+	void OnSaveDataRead(uint64_t filePos, const uint8_t* data, size_t len)
+	{
+		if (auto* p = g_active.load(std::memory_order_acquire))
+			p->OnSaveDataRead(filePos, data, len);
+	}
+
+	void OnSaveDataWriteBegin(const void* token, uint64_t filePos, uint8_t* data, size_t len)
+	{
+		if (auto* p = g_active.load(std::memory_order_acquire))
+			p->OnSaveDataWriteBegin(token, filePos, data, len);
+	}
+
+	void OnSaveDataWriteEnd(const void* token)
+	{
+		if (auto* p = g_active.load(std::memory_order_acquire))
+			p->OnSaveDataWriteEnd(token);
+	}
+
 	bool UseRetailHpadClamp()
 	{
 		auto* p = g_active.load(std::memory_order_acquire);
@@ -279,6 +297,12 @@ namespace OnlinePlugin
 	{
 		auto* p = g_active.load(std::memory_order_acquire);
 		return p ? p->IsRumbleDisabled() : false;
+	}
+
+	bool ShouldSuppressEmptySdDuringBoot()
+	{
+		auto* p = g_active.load(std::memory_order_acquire);
+		return p ? p->ShouldSuppressEmptySdDuringBoot() : false;
 	}
 
 	HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,

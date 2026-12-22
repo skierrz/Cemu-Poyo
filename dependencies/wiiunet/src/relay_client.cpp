@@ -1183,6 +1183,11 @@ struct RelayClient::Impl {
         size_t birthday_port_cursor = 0u;
         uint8_t extra_probe_phase = 0u;
         bool ttl2_opener_sent = false;
+        uint64_t ttl2_opener_sent_us = 0u;
+        uint16_t v4_punch_attempts = 0u;
+        uint32_t bg_punch_count = 0u;
+        bool bg_ttl2_reopen_pending = false;
+        bool dslite_hold_active = false;
 
         DualStackPathState path_state{};
         HappyEyeballsRace happy_eyeballs{};
@@ -1202,6 +1207,8 @@ struct RelayClient::Impl {
     uint64_t bridge_batch_deadline_us = 0u;
     MatchQoS qos{};
     RelayStats stats{};
+    std::atomic<LoopWatch*> loop_watch{nullptr};
+    uint64_t last_loop_watch_poll_us = 0u;
 
     static bool should_update_direct_addr(const PeerBridge& pb, const sockaddr_in& from, uint64_t now_us) {
         return should_prefer_ipv4_direct_addr(pb.direct_addr.sin_addr.s_addr, from.sin_addr.s_addr,
@@ -1296,7 +1303,12 @@ struct RelayClient::Impl {
         return cfg.connect_token;
     }
 
-    bool sender_matches_slot_v4_locked(int claimed_slot, const sockaddr_in& from, bool is_data) const {
+    bool sender_matches_slot_v4_locked(int claimed_slot,
+                                       const sockaddr_in& from,
+                                       bool is_data,
+                                       uint64_t now_us,
+                                       bool* out_cgnat_ip_change = nullptr) const {
+        if (out_cgnat_ip_change) *out_cgnat_ip_change = false;
         if (claimed_slot < 0 || claimed_slot >= cfg.num_players || claimed_slot == cfg.local_slot) {
             return false;
         }
@@ -1324,14 +1336,31 @@ struct RelayClient::Impl {
         }
 
         const bool has_cands = pb.has_ext_candidate || pb.has_lan_candidate;
-        const bool ip_matches_cand =
+        const bool ip_matches_known =
             (pb.has_ext_candidate && from.sin_addr.s_addr == pb.ext_candidate.sin_addr.s_addr) ||
-            (pb.has_lan_candidate && from.sin_addr.s_addr == pb.lan_candidate.sin_addr.s_addr);
+            (pb.has_lan_candidate && from.sin_addr.s_addr == pb.lan_candidate.sin_addr.s_addr) ||
+            (pb.last_direct_rx_us != 0u && from.sin_addr.s_addr == pb.direct_addr.sin_addr.s_addr);
 
-        if (has_cands && !ip_matches_cand) {
-            // Matchmaking supplied candidate IPs for this slot; reject packets from unrelated IPs
-            // (blocks cross-slot spoofing & direct_addr hijacking in 3P-8P matches).
-            return false;
+        if (has_cands && !ip_matches_known) {
+            // Multi-IP CGNAT acceptance (BrawlOnline #109): accept an unmatched WAN IPv4
+            // ONLY when caller already authenticated the 64-bit ConnectToken, source is a
+            // valid non-loopback unicast IPv4 not shared with another slot, the slot token
+            // is unique (2P match or unique per-slot token), and no fresh active direct route
+            // (<= 500 ms) is being hijacked mid-match.
+            const uint64_t expected_tok = direct_token_for_slot_locked(claimed_slot);
+            const bool valid_wan_src =
+                is_valid_unicast_ipv4_addr(from.sin_addr.s_addr) &&
+                !is_loopback_ipv4_addr(from.sin_addr.s_addr);
+            const bool slot_tok_unique = (cfg.num_players == 2) || has_unique_peer_token_locked(claimed_slot);
+            const bool route_idle_or_new =
+                !pb.direct_ready || pb.last_direct_rx_us == 0u ||
+                (now_us >= pb.last_direct_rx_us && (now_us - pb.last_direct_rx_us) > 500'000ull);
+            if (expected_tok == 0u || !valid_wan_src || ip_shared_with_other_slot ||
+                !slot_tok_unique || !route_idle_or_new) {
+                return false;
+            }
+            if (out_cgnat_ip_change) *out_cgnat_ip_change = true;
+            return true;
         }
         if (!has_cands && ip_shared_with_other_slot && !is_loopback_ipv4_addr(from.sin_addr.s_addr)) {
             return false;
@@ -1749,6 +1778,7 @@ struct RelayClient::Impl {
                     pb.direct_rtt_us = 0u;
                     pb.direct_rtt_samples = 0u;
                     pb.happy_eyeballs.v4_ready = false;
+                    pb.bg_ttl2_reopen_pending = true;
                     if (!pb.direct6_ready) {
                         pb.last_failover_to_relay_us = now_us;
                         pb.bg_punch_interval_ms = std::max<uint32_t>(50u, cfg.upgrade_punch_initial_ms);
@@ -1979,7 +2009,38 @@ struct RelayClient::Impl {
         bridge_batch_deadline_us = 0u;
     }
 
-    void send_punch_to_peer_locked(int s, PeerBridge& pb, bool need_v4, bool need_v6,
+    bool is_wan_ipv4_peer_locked(const PeerBridge& pb) const {
+        if (!pb.has_ext_candidate) return false;
+        const uint32_t ext_ip = pb.ext_candidate.sin_addr.s_addr;
+        if (!is_valid_unicast_ipv4_addr(ext_ip) || is_loopback_ipv4_addr(ext_ip) ||
+            is_rfc1918_lan_ipv4_addr(ext_ip)) {
+            return false;
+        }
+        const uint32_t my_ext = (observed_ipv4_be != 0u) ? observed_ipv4_be : cfg.mm_observed_ipv4_be;
+        if (my_ext != 0u && ext_ip == my_ext) {
+            return false; // Same-NAT peer does not traverse DS-Lite AFTR to an external peer.
+        }
+        return true;
+    }
+
+    bool should_hold_dslite_v4_locked(const PeerBridge& pb, uint64_t now_us) const {
+        if (!cfg.carrier_changed_port_dslite || cfg.peer_first_wait_ms == 0u) return false;
+        if (!is_wan_ipv4_peer_locked(pb)) return false;
+        if (pb.last_direct_rx_us != 0u || pb.direct_ready) return false;
+        const uint64_t wait_us = uint64_t(cfg.peer_first_wait_ms) * 1000ull;
+        return (now_us < open_us) || ((now_us - open_us) < wait_us);
+    }
+
+    bool waiting_ttl2_open_lead_locked(const PeerBridge& pb, uint64_t now_us) const {
+        if (!pb.ttl2_opener_sent || pb.ttl2_opener_sent_us == 0u || cfg.open_router_lead_ms == 0u) return false;
+        if (!pb.has_ext_candidate) return false;
+        const uint32_t ext_ip = pb.ext_candidate.sin_addr.s_addr;
+        if (is_loopback_ipv4_addr(ext_ip) || is_rfc1918_lan_ipv4_addr(ext_ip)) return false;
+        const uint64_t lead_us = uint64_t(cfg.open_router_lead_ms) * 1000ull;
+        return (now_us < pb.ttl2_opener_sent_us) || ((now_us - pb.ttl2_opener_sent_us) < lead_us);
+    }
+
+    bool send_punch_to_peer_locked(int s, PeerBridge& pb, bool need_v4, bool need_v6,
                                    bool low_ports_due, bool allow_ttl2, uint64_t now_us, bool& sent_any_low_ports) {
         RelayPacket punch{};
         punch.type = RelayMsgType::kPunch;
@@ -1990,19 +2051,23 @@ struct RelayClient::Impl {
         punch.attempt = punch_attempt;
         std::array<uint8_t, kRelayMaxDatagramBytes> wire{};
         size_t wire_len = 0u;
-        if (!encode_relay_packet_stack(punch, wire.data(), wire_len)) return;
-        record_punch_tx(pb, punch_attempt, now_us);
+        if (!encode_relay_packet_stack(punch, wire.data(), wire_len)) return false;
 
+        bool sent_any = false;
         if (need_v4 && pb.direct_ready) {
             // Direct endpoint already proven reachable (e.g., held on relay due to RTT hysteresis):
             // send a single clean RTT probe directly without spraying extra NAT ports.
+            record_punch_tx(pb, punch_attempt, now_us);
             send_ext_raw(pb.direct_addr, wire.data(), wire_len);
             ++stats.punch_tx_packets;
+            sent_any = true;
             need_v4 = false;
         }
         if (need_v6 && pb.direct6_ready) {
+            record_punch_tx(pb, punch_attempt, now_us);
             send_ext6_raw(pb.direct6_addr, wire.data(), wire_len);
             ++stats.punch_tx_packets;
+            sent_any = true;
             need_v6 = false;
         }
 
@@ -2030,106 +2095,560 @@ struct RelayClient::Impl {
             }
         }
 
-        if (need_v4 && pb.has_ext_candidate && is_valid_unicast_ipv4_addr(pb.ext_candidate.sin_addr.s_addr)) {
+        const bool hold_v4_dslite = need_v4 && should_hold_dslite_v4_locked(pb, now_us);
+        if (need_v4 && !hold_v4_dslite && pb.has_ext_candidate &&
+            is_valid_unicast_ipv4_addr(pb.ext_candidate.sin_addr.s_addr)) {
+            const uint32_t ext_ip = pb.ext_candidate.sin_addr.s_addr;
+            const bool is_wan_v4 = !is_loopback_ipv4_addr(ext_ip) && !is_rfc1918_lan_ipv4_addr(ext_ip);
             const NatPunchPlan plan = build_nat_punch_plan(
-                pb.ext_candidate.sin_addr.s_addr, ntohs(pb.ext_candidate.sin_port), punch_attempt,
+                ext_ip, ntohs(pb.ext_candidate.sin_port), pb.v4_punch_attempts,
                 low_ports_due, allow_ttl2 && cfg.enable_low_ttl_opener, cfg.enable_low_port_punch,
                 cfg.enable_port_stride_prediction, false, cfg.observed_port_stride);
 
-            if (plan.send_low_ports && !plan.low_ports.empty()) {
-                pb.low_ports_remaining = plan.low_ports.size();
-                sent_any_low_ports = true;
-            }
-
-            if (plan.send_ttl2_opener && !pb.ttl2_opener_sent && v4_sent < kMaxIpv4PerTick) {
+            const bool want_ttl2 =
+                (plan.send_ttl2_opener || (allow_ttl2 && cfg.enable_low_ttl_opener && is_wan_v4 && pb.bg_ttl2_reopen_pending)) &&
+                !pb.ttl2_opener_sent;
+            if (want_ttl2 && v4_sent < kMaxIpv4PerTick) {
                 udp::send_ttl_router_opener(ext_sock, pb.ext_candidate, kRouterOpenerTtl);
                 pb.ttl2_opener_sent = true;
+                pb.ttl2_opener_sent_us = now_us;
+                pb.bg_ttl2_reopen_pending = false;
+                ++stats.ttl2_opener_packets;
                 ++v4_sent;
-            }
-            if (v4_sent < kMaxIpv4PerTick) {
-                send_ext_raw(pb.ext_candidate, wire.data(), wire_len);
-                ++stats.punch_tx_packets;
-                ++v4_sent;
-            }
-
-            // If LAN candidate is also eligible, send it on alternating ticks while staying <= 2 pkts/tick.
-            if (allow_lan_punch && v4_sent < kMaxIpv4PerTick && ((pb.extra_probe_phase & 1u) == 0u ||
-                (pb.low_ports_remaining == 0u && plan.predicted_ports.empty() && plan.birthday_ports.empty()))) {
-                send_ext_raw(pb.lan_candidate, wire.data(), wire_len);
-                ++stats.punch_tx_packets;
-                ++v4_sent;
-                allow_lan_punch = false;
+                sent_any = true;
             }
 
-            // Use remaining 1-packet slot for paced extra NAT probes (low-port, stride, or birthday).
-            if (v4_sent < kMaxIpv4PerTick) {
-                const bool have_low = (pb.low_ports_remaining > 0u && cfg.enable_low_port_punch &&
-                                       !is_loopback_ipv4_addr(pb.ext_candidate.sin_addr.s_addr) &&
-                                       !is_rfc1918_lan_ipv4_addr(pb.ext_candidate.sin_addr.s_addr));
-                const bool have_pred = !plan.predicted_ports.empty();
-                const bool have_bday = !plan.birthday_ports.empty();
-
-                if (have_low && (!have_pred || (pb.extra_probe_phase % 3u) == 0u)) {
-                    const uint16_t lp = static_cast<uint16_t>(
-                        kPunchLowPortFirst + (pb.low_port_cursor % kPunchLowPortCount));
-                    pb.low_port_cursor = (pb.low_port_cursor + 1u) % kPunchLowPortCount;
-                    --pb.low_ports_remaining;
-                    const uint8_t zero = 0u;
-                    sockaddr_in low_dst = pb.ext_candidate;
-                    low_dst.sin_port = htons(lp);
-                    send_ext_raw(low_dst, &zero, 1u);
-                    ++stats.low_port_punch_packets;
-                    ++v4_sent;
-                } else if (have_pred && (!have_bday || (pb.extra_probe_phase & 1u) == 0u)) {
-                    const uint16_t pred_port = plan.predicted_ports[pb.stride_port_cursor % plan.predicted_ports.size()];
-                    ++pb.stride_port_cursor;
-                    sockaddr_in pred_dst = pb.ext_candidate;
-                    pred_dst.sin_port = htons(pred_port);
-                    send_ext_raw(pred_dst, wire.data(), wire_len);
-                    ++stats.stride_punch_packets;
-                    ++stats.punch_tx_packets;
-                    ++v4_sent;
-                } else if (have_bday) {
-                    const uint16_t bday_port = plan.birthday_ports[pb.birthday_port_cursor % plan.birthday_ports.size()];
-                    ++pb.birthday_port_cursor;
-                    sockaddr_in bday_dst = pb.ext_candidate;
-                    bday_dst.sin_port = htons(bday_port);
-                    send_ext_raw(bday_dst, wire.data(), wire_len);
-                    ++stats.stride_punch_packets;
-                    ++stats.punch_tx_packets;
-                    ++v4_sent;
-                } else if (have_low) {
-                    const uint16_t lp = static_cast<uint16_t>(
-                        kPunchLowPortFirst + (pb.low_port_cursor % kPunchLowPortCount));
-                    pb.low_port_cursor = (pb.low_port_cursor + 1u) % kPunchLowPortCount;
-                    --pb.low_ports_remaining;
-                    const uint8_t zero = 0u;
-                    sockaddr_in low_dst = pb.ext_candidate;
-                    low_dst.sin_port = htons(lp);
-                    send_ext_raw(low_dst, &zero, 1u);
-                    ++stats.low_port_punch_packets;
-                    ++v4_sent;
+            // BrawlOnline #739: after sending the IP_TTL=2 router-opener on a WAN IPv4 peer,
+            // hold the first real kPunch and low-port probes for open_router_lead_ms (100 ms)
+            // so hop-2 ICMP Time Exceeded cannot tear down an active conntrack entry.
+            const bool wait_open_lead = is_wan_v4 && waiting_ttl2_open_lead_locked(pb, now_us);
+            if (!wait_open_lead) {
+                if (plan.send_low_ports && !plan.low_ports.empty()) {
+                    pb.low_ports_remaining = plan.low_ports.size();
+                    sent_any_low_ports = true;
                 }
+                if (v4_sent < kMaxIpv4PerTick) {
+                    record_punch_tx(pb, punch_attempt, now_us);
+                    send_ext_raw(pb.ext_candidate, wire.data(), wire_len);
+                    ++stats.punch_tx_packets;
+                    ++v4_sent;
+                    sent_any = true;
+                }
+
+                // If LAN candidate is also eligible, send it on alternating ticks while staying <= 2 pkts/tick.
+                if (allow_lan_punch && v4_sent < kMaxIpv4PerTick && ((pb.extra_probe_phase & 1u) == 0u ||
+                    (pb.low_ports_remaining == 0u && plan.predicted_ports.empty() && plan.birthday_ports.empty()))) {
+                    send_ext_raw(pb.lan_candidate, wire.data(), wire_len);
+                    ++stats.punch_tx_packets;
+                    ++v4_sent;
+                    sent_any = true;
+                    allow_lan_punch = false;
+                }
+
+                // Use remaining 1-packet slot for paced extra NAT probes (low-port, stride, or birthday).
+                if (v4_sent < kMaxIpv4PerTick) {
+                    const bool have_low = (pb.low_ports_remaining > 0u && cfg.enable_low_port_punch && is_wan_v4);
+                    const bool have_pred = !plan.predicted_ports.empty();
+                    const bool have_bday = !plan.birthday_ports.empty();
+
+                    if (have_low && (!have_pred || (pb.extra_probe_phase % 3u) == 0u)) {
+                        const uint16_t lp = static_cast<uint16_t>(
+                            kPunchLowPortFirst + (pb.low_port_cursor % kPunchLowPortCount));
+                        pb.low_port_cursor = (pb.low_port_cursor + 1u) % kPunchLowPortCount;
+                        --pb.low_ports_remaining;
+                        const uint8_t zero = 0u;
+                        sockaddr_in low_dst = pb.ext_candidate;
+                        low_dst.sin_port = htons(lp);
+                        send_ext_raw(low_dst, &zero, 1u);
+                        ++stats.low_port_punch_packets;
+                        ++v4_sent;
+                        sent_any = true;
+                    } else if (have_pred && (!have_bday || (pb.extra_probe_phase & 1u) == 0u)) {
+                        const uint16_t pred_port = plan.predicted_ports[pb.stride_port_cursor % plan.predicted_ports.size()];
+                        ++pb.stride_port_cursor;
+                        sockaddr_in pred_dst = pb.ext_candidate;
+                        pred_dst.sin_port = htons(pred_port);
+                        send_ext_raw(pred_dst, wire.data(), wire_len);
+                        ++stats.stride_punch_packets;
+                        ++stats.punch_tx_packets;
+                        ++v4_sent;
+                        sent_any = true;
+                    } else if (have_bday) {
+                        const uint16_t bday_port = plan.birthday_ports[pb.birthday_port_cursor % plan.birthday_ports.size()];
+                        ++pb.birthday_port_cursor;
+                        sockaddr_in bday_dst = pb.ext_candidate;
+                        bday_dst.sin_port = htons(bday_port);
+                        send_ext_raw(bday_dst, wire.data(), wire_len);
+                        ++stats.stride_punch_packets;
+                        ++stats.punch_tx_packets;
+                        ++v4_sent;
+                        sent_any = true;
+                    } else if (have_low) {
+                        const uint16_t lp = static_cast<uint16_t>(
+                            kPunchLowPortFirst + (pb.low_port_cursor % kPunchLowPortCount));
+                        pb.low_port_cursor = (pb.low_port_cursor + 1u) % kPunchLowPortCount;
+                        --pb.low_ports_remaining;
+                        const uint8_t zero = 0u;
+                        sockaddr_in low_dst = pb.ext_candidate;
+                        low_dst.sin_port = htons(lp);
+                        send_ext_raw(low_dst, &zero, 1u);
+                        ++stats.low_port_punch_packets;
+                        ++v4_sent;
+                        sent_any = true;
+                    }
+                }
+                ++pb.extra_probe_phase;
+                ++pb.v4_punch_attempts;
             }
-            ++pb.extra_probe_phase;
         }
-        if (allow_lan_punch && v4_sent < kMaxIpv4PerTick) {
+        if (allow_lan_punch && !hold_v4_dslite && v4_sent < kMaxIpv4PerTick) {
+            record_punch_tx(pb, punch_attempt, now_us);
             send_ext_raw(pb.lan_candidate, wire.data(), wire_len);
             ++stats.punch_tx_packets;
             ++v4_sent;
+            sent_any = true;
         }
         if (need_v6) {
+            // IPv6 bypasses DS-Lite AFTR and IPv4 TTL=2 lead completely; always punch immediately!
+            record_punch_tx(pb, punch_attempt, now_us);
             send_ext6_raw(pb.ipv6_candidate, wire.data(), wire_len);
             ++stats.punch_tx_packets;
+            sent_any = true;
+        }
+        return sent_any;
+    }
+
+    void note_cgnat_ip_change_locked(int slot, const PeerBridge& pb, const sockaddr_in& from) {
+        if (pb.last_direct_rx_us != 0u && from.sin_addr.s_addr == pb.direct_addr.sin_addr.s_addr) {
+            return;
+        }
+        ++stats.cgnat_ip_change_accepts;
+        const std::string ext_str = pb.has_ext_candidate
+                                        ? ipv4_be_to_string(pb.ext_candidate.sin_addr.s_addr)
+                                        : std::string("none");
+        std::fprintf(stderr,
+                     "[relay] slot %d connected from %s:%u (CGNAT IP change from %s; ConnectToken matched)\n",
+                     slot, ipv4_be_to_string(from.sin_addr.s_addr).c_str(),
+                     static_cast<unsigned>(ntohs(from.sin_port)), ext_str.c_str());
+    }
+
+    void process_inbound_v4_datagram_locked(const uint8_t* data,
+                                            size_t len,
+                                            const sockaddr_in& from,
+                                            uint64_t now_us,
+                                            std::array<uint8_t, kRelayMaxDatagramBytes>& tx_wire,
+                                            size_t& tx_len) {
+        if (!data || len == 0u) return;
+        qos.note_rx();
+
+        // Ignore 1-byte router-opener / low-port pinhole packets without counting as invalid spam.
+        if (len == 1u && data[0] == 0u) return;
+
+        RelayPacketView pkt{};
+        if (!decode_relay_packet_view(data, len, pkt)) {
+            ++stats.dropped_invalid;
+            return;
+        }
+
+        if (pkt.type == RelayMsgType::kProbePong) {
+            const int ridx = find_relay_index_locked(from);
+            if (ridx >= 0) {
+                RelayEndpointState& rs = relays[static_cast<size_t>(ridx)];
+                if (pkt.probe_id == rs.probe_id && rs.probe_send_us != 0u &&
+                    pkt.client_send_us == rs.probe_send_us) {
+                    rs.last_rx_us = now_us;
+                    rs.dead = false;
+                    const uint64_t rtt_us = (now_us >= rs.probe_send_us) ? (now_us - rs.probe_send_us) : 0ull;
+                    rs.measured_rtt_us = (rs.measured_rtt_us == 0u)
+                                             ? std::max<uint64_t>(1ull, rtt_us)
+                                             : ((3ull * rs.measured_rtt_us + rtt_us + 2ull) / 4ull);
+                    rs.measured_rtt_ms =
+                        static_cast<uint16_t>(std::min<uint64_t>(65534ull, (rs.measured_rtt_us + 500ull) / 1000ull));
+                }
+            }
+            return;
+        }
+
+        if (pkt.match_id != cfg.match_id) {
+            ++stats.dropped_invalid;
+            return;
+        }
+
+        switch (pkt.type) {
+        case RelayMsgType::kRelayRegisterAck: {
+            const int ridx = find_relay_index_locked(from);
+            if (ridx >= 0 && pkt.slot == cfg.local_slot && pkt.status == 0u) {
+                RelayEndpointState& rs = relays[static_cast<size_t>(ridx)];
+                const bool first_reg = !rs.registered;
+                const bool has_challenge = (pkt.challenge != 0u);
+                const bool challenge_updated = (has_challenge && pkt.challenge != rs.register_challenge);
+                const bool repeat_challenge_due =
+                    (!first_reg && has_challenge &&
+                     (rs.last_ka_tx_us == 0u ||
+                      (now_us >= rs.last_ka_tx_us && (now_us - rs.last_ka_tx_us) >= 50'000ull)));
+                rs.registered = true;
+                rs.dead = false;
+                rs.last_rx_us = now_us;
+                rs.last_auth_rx_us = now_us;
+                if (has_challenge) {
+                    rs.register_challenge = pkt.challenge;
+                }
+                // Emit an immediate authenticated kKeepalive (echoing any return-routability challenge)
+                // both on initial registration AND whenever an unsolicited mid-match kRelayRegisterAck
+                // rotates the challenge (e.g. after a same-/24 or /64 IP rebind).
+                if (first_reg || challenge_updated || repeat_challenge_due || rs.last_ka_tx_us == 0u) {
+                    send_keepalive_to_relay_locked(static_cast<size_t>(ridx), now_us);
+                }
+                if (static_cast<size_t>(ridx) == active_relay_idx) {
+                    relay_registered = true;
+                    stats.relay_registered = true;
+                    observed_ipv4_be = pkt.observed_ipv4_be;
+                    observed_port = pkt.observed_port;
+                    if (cfg.observed_port_stride == 0 && cfg.mm_observed_port != 0u && observed_port != 0u &&
+                        observed_port != cfg.mm_observed_port) {
+                        const int32_t delta =
+                            static_cast<int32_t>(observed_port) - static_cast<int32_t>(cfg.mm_observed_port);
+                        if (delta >= -64 && delta <= 64) {
+                            cfg.observed_port_stride = delta;
+                        }
+                    }
+                    if (rs.last_rtt_probe_tx_us == 0u) {
+                        send_probe_to_relay_locked(static_cast<size_t>(ridx), now_us);
+                        rs.last_rtt_probe_tx_us = now_us;
+                    }
+                }
+            } else {
+                ++stats.dropped_invalid;
+            }
+            break;
+        }
+
+        case RelayMsgType::kPunch: {
+            if (cfg.policy == RelayPolicy::kRelayOnly) {
+                ++stats.dropped_invalid;
+                break;
+            }
+            bool cgnat_ip_change = false;
+            if (pkt.dst_slot == cfg.local_slot &&
+                pkt.slot < cfg.num_players && pkt.slot != cfg.local_slot &&
+                pkt.token == direct_token_for_slot_locked(static_cast<int>(pkt.slot)) &&
+                sender_matches_slot_v4_locked(static_cast<int>(pkt.slot), from, false, now_us, &cgnat_ip_change)) {
+                PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
+                if (pb.active) {
+                    const uint64_t slot_tok = direct_token_for_slot_locked(static_cast<int>(pkt.slot));
+                    ++stats.punch_rx_packets;
+                    pb.seen_peer_punch = true;
+                    if (should_update_direct_addr(pb, from, now_us)) {
+                        if (cgnat_ip_change) note_cgnat_ip_change_locked(static_cast<int>(pkt.slot), pb, from);
+                        pb.direct_addr = from;
+                        pb.last_direct_rx_us = now_us;
+                    }
+                    pb.path_state.on_rx4(now_us);
+                    if (pb.seen_peer_punch_ack) pb.direct_ready = true;
+                    RelayPacket ack{};
+                    ack.type = RelayMsgType::kPunchAck;
+                    ack.match_id = cfg.match_id;
+                    ack.token = slot_tok;
+                    ack.slot = static_cast<uint8_t>(cfg.local_slot);
+                    ack.dst_slot = pkt.slot;
+                    ack.attempt = pkt.attempt;
+                    if (encode_relay_packet_stack(ack, tx_wire.data(), tx_len)) {
+                        send_ext_raw(from, tx_wire.data(), tx_len);
+                        ++stats.punch_tx_packets;
+                    }
+                    // Reciprocal punch completes bidirectional verification in 1 RTT during mid-match upgrades.
+                    if (!pb.direct_ready && !pb.seen_peer_punch_ack &&
+                        (pb.last_recip_punch_us == 0u ||
+                         (now_us >= pb.last_recip_punch_us && (now_us - pb.last_recip_punch_us) >= 50'000ull))) {
+                        RelayPacket rp{};
+                        rp.type = RelayMsgType::kPunch;
+                        rp.match_id = cfg.match_id;
+                        rp.token = slot_tok;
+                        rp.slot = static_cast<uint8_t>(cfg.local_slot);
+                        rp.dst_slot = pkt.slot;
+                        rp.attempt = punch_attempt;
+                        if (encode_relay_packet_stack(rp, tx_wire.data(), tx_len)) {
+                            record_punch_tx(pb, punch_attempt, now_us);
+                            send_ext_raw(from, tx_wire.data(), tx_len);
+                            ++stats.punch_tx_packets;
+                        }
+                        pb.last_recip_punch_us = now_us;
+                    }
+                }
+            } else {
+                ++stats.dropped_invalid;
+            }
+            break;
+        }
+
+        case RelayMsgType::kPunchAck: {
+            if (cfg.policy == RelayPolicy::kRelayOnly) {
+                ++stats.dropped_invalid;
+                break;
+            }
+            bool cgnat_ip_change = false;
+            if (pkt.dst_slot == cfg.local_slot &&
+                pkt.slot < cfg.num_players && pkt.slot != cfg.local_slot &&
+                pkt.token == direct_token_for_slot_locked(static_cast<int>(pkt.slot)) &&
+                sender_matches_slot_v4_locked(static_cast<int>(pkt.slot), from, false, now_us, &cgnat_ip_change)) {
+                PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
+                if (pb.active) {
+                    ++stats.punch_rx_packets;
+                    pb.seen_peer_punch_ack = true;
+                    record_punch_ack_rtt(pb, pkt.attempt, false, now_us);
+                    if (should_update_direct_addr(pb, from, now_us)) {
+                        if (cgnat_ip_change) note_cgnat_ip_change_locked(static_cast<int>(pkt.slot), pb, from);
+                        pb.direct_addr = from;
+                        pb.last_direct_rx_us = now_us;
+                    }
+                    pb.direct_ready = true;
+                    pb.path_state.on_rx4(now_us);
+                }
+            } else {
+                ++stats.dropped_invalid;
+            }
+            break;
+        }
+
+        case RelayMsgType::kPathProbe: {
+            if (cfg.policy == RelayPolicy::kRelayOnly) {
+                ++stats.dropped_invalid;
+                break;
+            }
+            bool cgnat_ip_change = false;
+            if (pkt.dst_slot == cfg.local_slot &&
+                pkt.slot < cfg.num_players && pkt.slot != cfg.local_slot &&
+                pkt.token == direct_token_for_slot_locked(static_cast<int>(pkt.slot)) &&
+                sender_matches_slot_v4_locked(static_cast<int>(pkt.slot), from, false, now_us, &cgnat_ip_change)) {
+                PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
+                if (pb.active) {
+                    if (should_update_direct_addr(pb, from, now_us)) {
+                        if (cgnat_ip_change) note_cgnat_ip_change_locked(static_cast<int>(pkt.slot), pb, from);
+                        pb.direct_addr = from;
+                        pb.last_direct_rx_us = now_us;
+                    }
+                    ++pb.direct_rx_consec;
+                    if (pb.seen_peer_punch_ack || pb.direct_rx_consec >= 2u || (pkt.flags & 1u) != 0u) {
+                        pb.direct_ready = true;
+                    }
+                    pb.path_state.on_rx4(now_us);
+                    pb.path_state.on_path_note((pkt.flags & 1u) != 0u, (pkt.flags & 2u) != 0u, now_us);
+                    if (pb.path_state.update(now_us, pb.direct6_ready)) {
+                        ++stats.ipv6_path_switches;
+                    }
+                }
+            } else {
+                ++stats.dropped_invalid;
+            }
+            break;
+        }
+
+        case RelayMsgType::kDirectData: {
+            if (cfg.policy == RelayPolicy::kRelayOnly) {
+                ++stats.dropped_invalid;
+                break;
+            }
+            bool cgnat_ip_change = false;
+            if (pkt.dst_slot == cfg.local_slot &&
+                pkt.slot < cfg.num_players && pkt.slot != cfg.local_slot &&
+                pkt.token == direct_token_for_slot_locked(static_cast<int>(pkt.slot)) &&
+                sender_matches_slot_v4_locked(static_cast<int>(pkt.slot), from, true, now_us, &cgnat_ip_change) &&
+                s4nt_sender_slot_matches(pkt.payload_ptr, pkt.payload_len, pkt.slot)) {
+                PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
+                if (pb.active) {
+                    if (should_update_direct_addr(pb, from, now_us)) {
+                        if (cgnat_ip_change) note_cgnat_ip_change_locked(static_cast<int>(pkt.slot), pb, from);
+                        pb.direct_addr = from; // survive NAT port re-binding without clobbering fresh RFC1918 LAN
+                        pb.last_direct_rx_us = now_us;
+                    }
+                    ++pb.direct_rx_consec;
+                    if (pb.seen_peer_punch_ack || pb.direct_rx_consec >= 2u) {
+                        pb.direct_ready = true;
+                    }
+                    pb.path_state.on_rx4(now_us);
+                    ++stats.direct_rx_packets;
+                    if (LoopWatch* lw = loop_watch.load(std::memory_order_acquire)) {
+                        lw->record_net_rx(now_us);
+                    }
+                    {
+                        int disc_slot = -1;
+                        if (extract_s4nt_disconnect_slot(pkt.payload_ptr, pkt.payload_len, pkt.slot, disc_slot)) {
+                            if (disc_slot >= 0 && disc_slot < cfg.num_players && disc_slot != cfg.local_slot) {
+                                peers[static_cast<size_t>(disc_slot)].disconnected = true;
+                            }
+                            if (disc_slot != static_cast<int>(pkt.slot)) pb.disconnected = false;
+                        } else {
+                            pb.disconnected = false;
+                        }
+                    }
+                    deliver_to_bridge_locked(static_cast<int>(pkt.slot), pkt.payload_ptr, pkt.payload_len);
+                }
+            } else {
+                ++stats.dropped_invalid;
+            }
+            break;
+        }
+
+        case RelayMsgType::kKeepalive: {
+            bool cgnat_ip_change = false;
+            if (cfg.policy != RelayPolicy::kRelayOnly &&
+                pkt.slot < cfg.num_players && pkt.slot != cfg.local_slot &&
+                pkt.token == direct_token_for_slot_locked(static_cast<int>(pkt.slot)) &&
+                sender_matches_slot_v4_locked(static_cast<int>(pkt.slot), from, true, now_us, &cgnat_ip_change)) {
+                PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
+                if (pb.active && pb.direct_ready) {
+                    if (should_update_direct_addr(pb, from, now_us)) {
+                        if (cgnat_ip_change) note_cgnat_ip_change_locked(static_cast<int>(pkt.slot), pb, from);
+                        pb.direct_addr = from;
+                        pb.last_direct_rx_us = now_us;
+                    }
+                    pb.path_state.on_rx4(now_us);
+                }
+            } else {
+                ++stats.dropped_invalid;
+            }
+            break;
+        }
+
+        case RelayMsgType::kRelayData: {
+            const int ridx = find_relay_index_locked(from);
+            if (ridx >= 0 && relay_token_valid_locked(pkt.token, now_us) &&
+                (pkt.dst_slot == cfg.local_slot || pkt.dst_slot == kRelayBroadcastSlot) &&
+                pkt.slot < cfg.num_players && pkt.slot != cfg.local_slot &&
+                peers[static_cast<size_t>(pkt.slot)].active &&
+                s4nt_sender_slot_matches(pkt.payload_ptr, pkt.payload_len, pkt.slot)) {
+                RelayEndpointState& rs = relays[static_cast<size_t>(ridx)];
+                PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
+                rs.last_rx_us = now_us;
+                rs.last_auth_rx_us = now_us;
+                rs.last_peer_data_rx_us = now_us;
+                rs.dead = false;
+
+                // Intercept internal 16-byte S4RP end-to-end relayed RTT probes (not forwarded to bridge).
+                uint8_t s4rp_kind = 0u;
+                uint64_t s4rp_tok = 0u;
+                if (decode_s4rp_probe(pkt.payload_ptr, pkt.payload_len, s4rp_kind, s4rp_tok)) {
+                    if (s4rp_kind == kS4rpKindPing) {
+                        send_relayed_e2e_probe_locked(static_cast<int>(pkt.slot), kS4rpKindPong, s4rp_tok, now_us);
+                    } else if (s4rp_kind == kS4rpKindPong && pb.last_relayed_probe_token != 0u &&
+                               s4rp_tok == pb.last_relayed_probe_token && now_us >= pb.last_relayed_probe_tx_us) {
+                        record_relayed_e2e_rtt(pb, now_us - pb.last_relayed_probe_tx_us);
+                    } else if ((s4rp_kind == kS4rpKindKeyOffer || s4rp_kind == kS4rpKindKeyAck) &&
+                               cfg.num_players >= 3 && s4rp_tok != 0u) {
+                        if (pb.local_pair_nonce == 0u) {
+                            pb.local_pair_nonce = draw_csprng_nonzero_u64(
+                                cfg.connect_token ^ static_cast<uint64_t>(cfg.match_id),
+                                (static_cast<uint64_t>(cfg.local_slot) << 8) | static_cast<uint64_t>(pkt.slot));
+                        }
+                        if (pb.remote_pair_nonce == 0u || pb.remote_pair_nonce == s4rp_tok) {
+                            pb.remote_pair_nonce = s4rp_tok;
+                            pb.pairwise_direct_token = derive_pairwise_token_locked(
+                                static_cast<int>(pkt.slot), pb.local_pair_nonce, pb.remote_pair_nonce);
+                        }
+                        if (s4rp_kind == kS4rpKindKeyOffer) {
+                            send_relayed_e2e_probe_locked(static_cast<int>(pkt.slot), kS4rpKindKeyAck,
+                                                          pb.local_pair_nonce, now_us);
+                        }
+                    }
+                    break;
+                }
+
+                // Passive S4NT kPong snooping on relayed data refines end-to-end relayed RTT with zero overhead.
+                uint64_t s4nt_pong_ts = 0u;
+                if (extract_s4nt_ping_pong_ts(pkt.payload_ptr, pkt.payload_len, 6u, s4nt_pong_ts)) {
+                    for (size_t k = 0u; k < pb.relayed_s4nt_ping_wire_ts.size(); ++k) {
+                        if (pb.relayed_s4nt_ping_tx_us[k] != 0u &&
+                            pb.relayed_s4nt_ping_wire_ts[k] == s4nt_pong_ts &&
+                            now_us >= pb.relayed_s4nt_ping_tx_us[k]) {
+                            record_relayed_e2e_rtt(pb, now_us - pb.relayed_s4nt_ping_tx_us[k]);
+                            pb.relayed_s4nt_ping_tx_us[k] = 0u;
+                            break;
+                        }
+                    }
+                }
+
+                ++stats.relay_rx_packets;
+                if (LoopWatch* lw = loop_watch.load(std::memory_order_acquire)) {
+                    lw->record_net_rx(now_us);
+                }
+                {
+                    int disc_slot = -1;
+                    if (extract_s4nt_disconnect_slot(pkt.payload_ptr, pkt.payload_len, pkt.slot, disc_slot)) {
+                        if (disc_slot >= 0 && disc_slot < cfg.num_players && disc_slot != cfg.local_slot) {
+                            peers[static_cast<size_t>(disc_slot)].disconnected = true;
+                        }
+                        if (disc_slot != static_cast<int>(pkt.slot)) {
+                            pb.disconnected = false;
+                        }
+                    } else {
+                        pb.disconnected = false;
+                    }
+                }
+
+                // In mixed-route 3P-8P matches where a peer already has a healthy fresh direct path,
+                // suppress redundant 0xFF broadcast echoes from that peer while keeping instant fallback.
+                bool skip_redundant_bcast = false;
+                if (pkt.dst_slot == kRelayBroadcastSlot) {
+                    const bool fresh_v4 = (pb.route == RelayRouteKind::kDirectP2P) && pb.direct_ready &&
+                                          pb.last_direct_rx_us != 0u && now_us >= pb.last_direct_rx_us &&
+                                          (now_us - pb.last_direct_rx_us) < 250'000ull;
+                    const bool fresh_v6 = (pb.route == RelayRouteKind::kDirectIPv6) && pb.direct6_ready &&
+                                          pb.last_direct6_rx_us != 0u && now_us >= pb.last_direct6_rx_us &&
+                                          (now_us - pb.last_direct6_rx_us) < 250'000ull;
+                    skip_redundant_bcast = fresh_v4 || fresh_v6;
+                }
+                if (!skip_redundant_bcast) {
+                    deliver_to_bridge_locked(static_cast<int>(pkt.slot), pkt.payload_ptr, pkt.payload_len);
+                }
+
+                // Peer-driven fast failover alignment: track peer data RX separately from
+                // relay control acks (kProbePong / kRelayRegisterAck) so an asymmetric
+                // partition where Relay 0 still answers our pings cannot block failover!
+                if (static_cast<size_t>(ridx) != active_relay_idx && relays.size() >= 2u) {
+                    const RelayEndpointState& cur = relays[active_relay_idx];
+                    const uint64_t half_quiet_us =
+                        uint64_t(std::max<uint32_t>(250u, cfg.relay_failover_quiet_ms)) * 500ull;
+                    const uint64_t cur_data_ref_us =
+                        (cur.last_peer_data_rx_us != 0u) ? cur.last_peer_data_rx_us : cur.active_since_us;
+                    const bool cur_data_silent =
+                        !cur.registered ||
+                        (cur_data_ref_us != 0u && now_us >= cur_data_ref_us &&
+                         (now_us - cur_data_ref_us) >= half_quiet_us);
+                    if (cur_data_silent && rs.registered) {
+                        promote_relay_locked(static_cast<size_t>(ridx), now_us, /*keep_peer_data_rx=*/true);
+                    }
+                }
+            } else {
+                ++stats.dropped_invalid;
+            }
+            break;
+        }
+
+        default:
+            break;
         }
     }
 
     void poll_locked(uint64_t now_us) {
         if (!opened || ext_sock == kBadSock) return;
 
-        // Refresh non-blocking UPnP / PCP / NAT-PMP mapping telemetry and Windows QoS silence guard.
+        // Refresh non-blocking UPnP / PCP / NAT-PMP mapping telemetry, Windows QoS silence guard,
+        // and optional LoopWatch OS stall watchdog (polled every 100 ms on the I/O thread).
         stats.nat_port_mapped = nat_mapper.status().mapped;
         qos.check_unmark(now_us);
+        if (LoopWatch* lw = loop_watch.load(std::memory_order_acquire)) {
+            if (last_loop_watch_poll_us == 0u ||
+                (now_us >= last_loop_watch_poll_us && (now_us - last_loop_watch_poll_us) >= 100'000ull)) {
+                last_loop_watch_poll_us = now_us;
+                LoopStallReport report{};
+                if (lw->poll_watchdog(now_us, &report)) {
+                    char line[256]{};
+                    if (LoopWatch::format_report(report, line, sizeof(line)) > 0u) {
+                        std::fprintf(stderr, "%s\n", line);
+                    }
+                }
+            }
+        }
 
         std::array<uint8_t, kRelayMaxDatagramBytes> tx_wire{};
         size_t tx_len = 0u;
@@ -2272,25 +2791,35 @@ struct RelayClient::Impl {
             const bool within_window = (cfg.policy == RelayPolicy::kDirectOnly) || (now_us <= punch_deadline);
             if (within_window) {
                 bool have_paced_queue = false;
+                bool dslite_just_released = false;
                 for (int s = 0; s < cfg.num_players; ++s) {
                     if (s == cfg.local_slot) continue;
-                    const PeerBridge& pb = peers[static_cast<size_t>(s)];
-                    if (pb.active && !pb.direct_ready && pb.has_ext_candidate &&
+                    PeerBridge& pb = peers[static_cast<size_t>(s)];
+                    if (!pb.active) continue;
+                    const bool holding_dslite = should_hold_dslite_v4_locked(pb, now_us);
+                    if (pb.dslite_hold_active && !holding_dslite && !pb.direct_ready) {
+                        dslite_just_released = true;
+                    }
+                    pb.dslite_hold_active = holding_dslite;
+                    if (!pb.direct_ready && pb.has_ext_candidate &&
                         (pb.low_ports_remaining > 0u ||
-                         (punch_attempt >= 2u && cfg.enable_port_stride_prediction &&
+                         waiting_ttl2_open_lead_locked(pb, now_us) ||
+                         (pb.v4_punch_attempts >= 2u && cfg.enable_port_stride_prediction &&
                           !is_loopback_ipv4_addr(pb.ext_candidate.sin_addr.s_addr) &&
                           !is_rfc1918_lan_ipv4_addr(pb.ext_candidate.sin_addr.s_addr)))) {
                         have_paced_queue = true;
-                        break;
                     }
                 }
                 const uint64_t punch_interval_us = have_paced_queue ? 20'000ull : 60'000ull;
-                if (last_punch_tx_us == 0u ||
-                    (now_us >= last_punch_tx_us && (now_us - last_punch_tx_us) >= punch_interval_us)) {
+                const bool interval_due =
+                    (last_punch_tx_us == 0u ||
+                     (now_us >= last_punch_tx_us && (now_us - last_punch_tx_us) >= punch_interval_us));
+                if (interval_due || dslite_just_released) {
                     const bool low_ports_due =
                         (last_low_port_tx_us == 0u ||
                          (now_us >= last_low_port_tx_us && (now_us - last_low_port_tx_us) >= 1'000'000ull));
                     bool sent_any_low_ports = false;
+                    bool sent_any_punch = false;
 
                     for (int s = 0; s < cfg.num_players; ++s) {
                         if (s == cfg.local_slot) continue;
@@ -2300,14 +2829,19 @@ struct RelayClient::Impl {
                             (!pb.direct_ready || pb.route == RelayRouteKind::kRegionalRelay) &&
                             (pb.has_ext_candidate || pb.has_lan_candidate);
                         const bool need_v6 =
+                            interval_due &&
                             (!pb.direct6_ready || pb.route == RelayRouteKind::kRegionalRelay) &&
                             pb.has_ipv6_candidate && ext_sock6 != kBadSock;
                         if (!need_v4 && !need_v6) continue;
-                        send_punch_to_peer_locked(s, pb, need_v4, need_v6, low_ports_due, true, now_us, sent_any_low_ports);
+                        if (send_punch_to_peer_locked(s, pb, need_v4, need_v6, low_ports_due, true, now_us, sent_any_low_ports)) {
+                            sent_any_punch = true;
+                        }
                     }
                     if (sent_any_low_ports) last_low_port_tx_us = now_us;
-                    ++punch_attempt;
-                    last_punch_tx_us = now_us;
+                    if (sent_any_punch) {
+                        ++punch_attempt;
+                        last_punch_tx_us = now_us;
+                    }
                 }
             } else if (cfg.policy == RelayPolicy::kAuto && cfg.enable_midmatch_upgrade &&
                        !midmatch_upgrade_env_disabled()) {
@@ -2328,14 +2862,43 @@ struct RelayClient::Impl {
                         continue;
                     }
                     if (now_us >= pb.next_bg_punch_us) {
-                        send_punch_to_peer_locked(s, pb, need_v4, need_v6, false, false, now_us, sent_any_low_ports);
-                        sent_any_bg = true;
-                        const uint32_t next_ms =
-                            (pb.bg_punch_interval_ms >= max_ms / 2u) ? max_ms : (pb.bg_punch_interval_ms * 2u);
-                        pb.bg_punch_interval_ms = std::clamp(next_ms, init_ms, max_ms);
-                        pb.next_bg_punch_us = now_us + uint64_t(pb.bg_punch_interval_ms) * 1000ull;
+                        const bool draining_low_ports = (pb.low_ports_remaining > 0u);
+                        bool bg_low_ports_due = false;
+                        bool bg_allow_ttl2 = false;
+                        if (!draining_low_ports) {
+                            ++pb.bg_punch_count;
+                            // Re-trigger PunchLowPorts (1024..1031) every 3rd mid-match upgrade probe
+                            // (BrawlOnline #115) so CGNAT/low-port peers can hot-upgrade off SM4R.
+                            bg_low_ports_due = ((pb.bg_punch_count % 3u) == 0u);
+                            const bool cooldown_passed =
+                                (pb.last_failover_to_relay_us == 0u) ||
+                                (now_us >= pb.last_failover_to_relay_us &&
+                                 (now_us - pb.last_failover_to_relay_us) >=
+                                     uint64_t(cfg.direct_reupgrade_cooldown_ms) * 1000ull);
+                            if (pb.bg_ttl2_reopen_pending && cooldown_passed) {
+                                pb.ttl2_opener_sent = false;
+                                pb.ttl2_opener_sent_us = 0u;
+                                bg_allow_ttl2 = true;
+                            }
+                        }
+                        const bool sent = send_punch_to_peer_locked(
+                            s, pb, need_v4, need_v6, bg_low_ports_due, bg_allow_ttl2, now_us, sent_any_low_ports);
+                        if (sent) sent_any_bg = true;
+                        if (waiting_ttl2_open_lead_locked(pb, now_us)) {
+                            // Fire the follow-up real kPunch right after open_router_lead_ms (100 ms).
+                            pb.next_bg_punch_us = pb.ttl2_opener_sent_us + uint64_t(cfg.open_router_lead_ms) * 1000ull;
+                        } else if (pb.low_ports_remaining > 0u) {
+                            // Pace the remaining 1024..1031 low-port probes at 20 ms without accelerating backoff.
+                            pb.next_bg_punch_us = now_us + 20'000ull;
+                        } else {
+                            const uint32_t next_ms =
+                                (pb.bg_punch_interval_ms >= max_ms / 2u) ? max_ms : (pb.bg_punch_interval_ms * 2u);
+                            pb.bg_punch_interval_ms = std::clamp(next_ms, init_ms, max_ms);
+                            pb.next_bg_punch_us = now_us + uint64_t(pb.bg_punch_interval_ms) * 1000ull;
+                        }
                     }
                 }
+                if (sent_any_low_ports) last_low_port_tx_us = now_us;
                 if (sent_any_bg) {
                     ++punch_attempt;
                     last_punch_tx_us = now_us;
@@ -2428,373 +2991,7 @@ struct RelayClient::Impl {
                 break;
             }
             if (n == 0) continue;
-            qos.note_rx();
-
-            // Ignore 1-byte router-opener / low-port pinhole packets without counting as invalid spam.
-            if (n == 1 && buf[0] == 0u) continue;
-
-            RelayPacketView pkt{};
-            if (!decode_relay_packet_view(buf.data(), static_cast<size_t>(n), pkt)) {
-                ++stats.dropped_invalid;
-                continue;
-            }
-
-            if (pkt.type == RelayMsgType::kProbePong) {
-                const int ridx = find_relay_index_locked(from);
-                if (ridx >= 0) {
-                    RelayEndpointState& rs = relays[static_cast<size_t>(ridx)];
-                    if (pkt.probe_id == rs.probe_id && rs.probe_send_us != 0u &&
-                        pkt.client_send_us == rs.probe_send_us) {
-                        rs.last_rx_us = now_us;
-                        rs.dead = false;
-                        const uint64_t rtt_us = (now_us >= rs.probe_send_us) ? (now_us - rs.probe_send_us) : 0ull;
-                        rs.measured_rtt_us = (rs.measured_rtt_us == 0u)
-                                                 ? std::max<uint64_t>(1ull, rtt_us)
-                                                 : ((3ull * rs.measured_rtt_us + rtt_us + 2ull) / 4ull);
-                        rs.measured_rtt_ms =
-                            static_cast<uint16_t>(std::min<uint64_t>(65534ull, (rs.measured_rtt_us + 500ull) / 1000ull));
-                    }
-                }
-                continue;
-            }
-
-            if (pkt.match_id != cfg.match_id) {
-                ++stats.dropped_invalid;
-                continue;
-            }
-
-            switch (pkt.type) {
-            case RelayMsgType::kRelayRegisterAck: {
-                const int ridx = find_relay_index_locked(from);
-                if (ridx >= 0 && pkt.slot == cfg.local_slot && pkt.status == 0u) {
-                    RelayEndpointState& rs = relays[static_cast<size_t>(ridx)];
-                    const bool first_reg = !rs.registered;
-                    const bool has_challenge = (pkt.challenge != 0u);
-                    const bool challenge_updated = (has_challenge && pkt.challenge != rs.register_challenge);
-                    const bool repeat_challenge_due =
-                        (!first_reg && has_challenge &&
-                         (rs.last_ka_tx_us == 0u ||
-                          (now_us >= rs.last_ka_tx_us && (now_us - rs.last_ka_tx_us) >= 50'000ull)));
-                    rs.registered = true;
-                    rs.dead = false;
-                    rs.last_rx_us = now_us;
-                    rs.last_auth_rx_us = now_us;
-                    if (has_challenge) {
-                        rs.register_challenge = pkt.challenge;
-                    }
-                    // Emit an immediate authenticated kKeepalive (echoing any return-routability challenge)
-                    // both on initial registration AND whenever an unsolicited mid-match kRelayRegisterAck
-                    // rotates the challenge (e.g. after a same-/24 or /64 IP rebind).
-                    if (first_reg || challenge_updated || repeat_challenge_due || rs.last_ka_tx_us == 0u) {
-                        send_keepalive_to_relay_locked(static_cast<size_t>(ridx), now_us);
-                    }
-                    if (static_cast<size_t>(ridx) == active_relay_idx) {
-                        relay_registered = true;
-                        stats.relay_registered = true;
-                        observed_ipv4_be = pkt.observed_ipv4_be;
-                        observed_port = pkt.observed_port;
-                        if (cfg.observed_port_stride == 0 && cfg.mm_observed_port != 0u && observed_port != 0u &&
-                            observed_port != cfg.mm_observed_port) {
-                            const int32_t delta =
-                                static_cast<int32_t>(observed_port) - static_cast<int32_t>(cfg.mm_observed_port);
-                            if (delta >= -64 && delta <= 64) {
-                                cfg.observed_port_stride = delta;
-                            }
-                        }
-                        if (rs.last_rtt_probe_tx_us == 0u) {
-                            send_probe_to_relay_locked(static_cast<size_t>(ridx), now_us);
-                            rs.last_rtt_probe_tx_us = now_us;
-                        }
-                    }
-                } else {
-                    ++stats.dropped_invalid;
-                }
-                break;
-            }
-
-            case RelayMsgType::kPunch:
-                if (cfg.policy == RelayPolicy::kRelayOnly) {
-                    ++stats.dropped_invalid;
-                    break;
-                }
-                if (pkt.dst_slot == cfg.local_slot &&
-                    pkt.slot < cfg.num_players && pkt.slot != cfg.local_slot &&
-                    pkt.token == direct_token_for_slot_locked(static_cast<int>(pkt.slot)) &&
-                    sender_matches_slot_v4_locked(static_cast<int>(pkt.slot), from, false)) {
-                    PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
-                    if (pb.active) {
-                        const uint64_t slot_tok = direct_token_for_slot_locked(static_cast<int>(pkt.slot));
-                        ++stats.punch_rx_packets;
-                        pb.seen_peer_punch = true;
-                        if (should_update_direct_addr(pb, from, now_us)) {
-                            pb.direct_addr = from;
-                            pb.last_direct_rx_us = now_us;
-                        }
-                        pb.path_state.on_rx4(now_us);
-                        if (pb.seen_peer_punch_ack) pb.direct_ready = true;
-                        RelayPacket ack{};
-                        ack.type = RelayMsgType::kPunchAck;
-                        ack.match_id = cfg.match_id;
-                        ack.token = slot_tok;
-                        ack.slot = static_cast<uint8_t>(cfg.local_slot);
-                        ack.dst_slot = pkt.slot;
-                        ack.attempt = pkt.attempt;
-                        if (encode_relay_packet_stack(ack, tx_wire.data(), tx_len)) {
-                            send_ext_raw(from, tx_wire.data(), tx_len);
-                            ++stats.punch_tx_packets;
-                        }
-                        // Reciprocal punch completes bidirectional verification in 1 RTT during mid-match upgrades.
-                        if (!pb.direct_ready && !pb.seen_peer_punch_ack &&
-                            (pb.last_recip_punch_us == 0u ||
-                             (now_us >= pb.last_recip_punch_us && (now_us - pb.last_recip_punch_us) >= 50'000ull))) {
-                            RelayPacket rp{};
-                            rp.type = RelayMsgType::kPunch;
-                            rp.match_id = cfg.match_id;
-                            rp.token = slot_tok;
-                            rp.slot = static_cast<uint8_t>(cfg.local_slot);
-                            rp.dst_slot = pkt.slot;
-                            rp.attempt = punch_attempt;
-                            if (encode_relay_packet_stack(rp, tx_wire.data(), tx_len)) {
-                                record_punch_tx(pb, punch_attempt, now_us);
-                                send_ext_raw(from, tx_wire.data(), tx_len);
-                                ++stats.punch_tx_packets;
-                            }
-                            pb.last_recip_punch_us = now_us;
-                        }
-                    }
-                } else {
-                    ++stats.dropped_invalid;
-                }
-                break;
-
-            case RelayMsgType::kPunchAck:
-                if (cfg.policy == RelayPolicy::kRelayOnly) {
-                    ++stats.dropped_invalid;
-                    break;
-                }
-                if (pkt.dst_slot == cfg.local_slot &&
-                    pkt.slot < cfg.num_players && pkt.slot != cfg.local_slot &&
-                    pkt.token == direct_token_for_slot_locked(static_cast<int>(pkt.slot)) &&
-                    sender_matches_slot_v4_locked(static_cast<int>(pkt.slot), from, false)) {
-                    PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
-                    if (pb.active) {
-                        ++stats.punch_rx_packets;
-                        pb.seen_peer_punch_ack = true;
-                        record_punch_ack_rtt(pb, pkt.attempt, false, now_us);
-                        if (should_update_direct_addr(pb, from, now_us)) {
-                            pb.direct_addr = from;
-                            pb.last_direct_rx_us = now_us;
-                        }
-                        pb.direct_ready = true;
-                        pb.path_state.on_rx4(now_us);
-                    }
-                } else {
-                    ++stats.dropped_invalid;
-                }
-                break;
-
-            case RelayMsgType::kPathProbe:
-                if (cfg.policy == RelayPolicy::kRelayOnly) {
-                    ++stats.dropped_invalid;
-                    break;
-                }
-                if (pkt.dst_slot == cfg.local_slot &&
-                    pkt.slot < cfg.num_players && pkt.slot != cfg.local_slot &&
-                    pkt.token == direct_token_for_slot_locked(static_cast<int>(pkt.slot)) &&
-                    sender_matches_slot_v4_locked(static_cast<int>(pkt.slot), from, false)) {
-                    PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
-                    if (pb.active) {
-                        if (should_update_direct_addr(pb, from, now_us)) {
-                            pb.direct_addr = from;
-                            pb.last_direct_rx_us = now_us;
-                        }
-                        ++pb.direct_rx_consec;
-                        if (pb.seen_peer_punch_ack || pb.direct_rx_consec >= 2u || (pkt.flags & 1u) != 0u) {
-                            pb.direct_ready = true;
-                        }
-                        pb.path_state.on_rx4(now_us);
-                        pb.path_state.on_path_note((pkt.flags & 1u) != 0u, (pkt.flags & 2u) != 0u, now_us);
-                        if (pb.path_state.update(now_us, pb.direct6_ready)) {
-                            ++stats.ipv6_path_switches;
-                        }
-                    }
-                } else {
-                    ++stats.dropped_invalid;
-                }
-                break;
-
-            case RelayMsgType::kDirectData:
-                if (cfg.policy == RelayPolicy::kRelayOnly) {
-                    ++stats.dropped_invalid;
-                    break;
-                }
-                if (pkt.dst_slot == cfg.local_slot &&
-                    pkt.slot < cfg.num_players && pkt.slot != cfg.local_slot &&
-                    pkt.token == direct_token_for_slot_locked(static_cast<int>(pkt.slot)) &&
-                    sender_matches_slot_v4_locked(static_cast<int>(pkt.slot), from, true) &&
-                    s4nt_sender_slot_matches(pkt.payload_ptr, pkt.payload_len, pkt.slot)) {
-                    PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
-                    if (pb.active) {
-                        if (should_update_direct_addr(pb, from, now_us)) {
-                            pb.direct_addr = from; // survive NAT port re-binding without clobbering fresh RFC1918 LAN
-                            pb.last_direct_rx_us = now_us;
-                        }
-                        ++pb.direct_rx_consec;
-                        if (pb.seen_peer_punch_ack || pb.direct_rx_consec >= 2u) {
-                            pb.direct_ready = true;
-                        }
-                        pb.path_state.on_rx4(now_us);
-                        ++stats.direct_rx_packets;
-                        {
-                            int disc_slot = -1;
-                            if (extract_s4nt_disconnect_slot(pkt.payload_ptr, pkt.payload_len, pkt.slot, disc_slot)) {
-                                if (disc_slot >= 0 && disc_slot < cfg.num_players && disc_slot != cfg.local_slot) {
-                                    peers[static_cast<size_t>(disc_slot)].disconnected = true;
-                                }
-                                if (disc_slot != static_cast<int>(pkt.slot)) pb.disconnected = false;
-                            } else {
-                                pb.disconnected = false;
-                            }
-                        }
-                        deliver_to_bridge_locked(static_cast<int>(pkt.slot), pkt.payload_ptr, pkt.payload_len);
-                    }
-                } else {
-                    ++stats.dropped_invalid;
-                }
-                break;
-
-            case RelayMsgType::kKeepalive:
-                if (cfg.policy != RelayPolicy::kRelayOnly &&
-                    pkt.slot < cfg.num_players && pkt.slot != cfg.local_slot &&
-                    pkt.token == direct_token_for_slot_locked(static_cast<int>(pkt.slot)) &&
-                    sender_matches_slot_v4_locked(static_cast<int>(pkt.slot), from, true)) {
-                    PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
-                    if (pb.active && pb.direct_ready) {
-                        if (should_update_direct_addr(pb, from, now_us)) {
-                            pb.direct_addr = from;
-                            pb.last_direct_rx_us = now_us;
-                        }
-                        pb.path_state.on_rx4(now_us);
-                    }
-                } else {
-                    ++stats.dropped_invalid;
-                }
-                break;
-
-            case RelayMsgType::kRelayData: {
-                const int ridx = find_relay_index_locked(from);
-                if (ridx >= 0 && relay_token_valid_locked(pkt.token, now_us) &&
-                    (pkt.dst_slot == cfg.local_slot || pkt.dst_slot == kRelayBroadcastSlot) &&
-                    pkt.slot < cfg.num_players && pkt.slot != cfg.local_slot &&
-                    peers[static_cast<size_t>(pkt.slot)].active &&
-                    s4nt_sender_slot_matches(pkt.payload_ptr, pkt.payload_len, pkt.slot)) {
-                    RelayEndpointState& rs = relays[static_cast<size_t>(ridx)];
-                    PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
-                    rs.last_rx_us = now_us;
-                    rs.last_auth_rx_us = now_us;
-                    rs.last_peer_data_rx_us = now_us;
-                    rs.dead = false;
-
-                    // Intercept internal 16-byte S4RP end-to-end relayed RTT probes (not forwarded to bridge).
-                    uint8_t s4rp_kind = 0u;
-                    uint64_t s4rp_tok = 0u;
-                    if (decode_s4rp_probe(pkt.payload_ptr, pkt.payload_len, s4rp_kind, s4rp_tok)) {
-                        if (s4rp_kind == kS4rpKindPing) {
-                            send_relayed_e2e_probe_locked(static_cast<int>(pkt.slot), kS4rpKindPong, s4rp_tok, now_us);
-                        } else if (s4rp_kind == kS4rpKindPong && pb.last_relayed_probe_token != 0u &&
-                                   s4rp_tok == pb.last_relayed_probe_token && now_us >= pb.last_relayed_probe_tx_us) {
-                            record_relayed_e2e_rtt(pb, now_us - pb.last_relayed_probe_tx_us);
-                        } else if ((s4rp_kind == kS4rpKindKeyOffer || s4rp_kind == kS4rpKindKeyAck) &&
-                                   cfg.num_players >= 3 && s4rp_tok != 0u) {
-                            if (pb.local_pair_nonce == 0u) {
-                                pb.local_pair_nonce = draw_csprng_nonzero_u64(
-                                    cfg.connect_token ^ static_cast<uint64_t>(cfg.match_id),
-                                    (static_cast<uint64_t>(cfg.local_slot) << 8) | static_cast<uint64_t>(pkt.slot));
-                            }
-                            if (pb.remote_pair_nonce == 0u || pb.remote_pair_nonce == s4rp_tok) {
-                                pb.remote_pair_nonce = s4rp_tok;
-                                pb.pairwise_direct_token = derive_pairwise_token_locked(
-                                    static_cast<int>(pkt.slot), pb.local_pair_nonce, pb.remote_pair_nonce);
-                            }
-                            if (s4rp_kind == kS4rpKindKeyOffer) {
-                                send_relayed_e2e_probe_locked(static_cast<int>(pkt.slot), kS4rpKindKeyAck,
-                                                              pb.local_pair_nonce, now_us);
-                            }
-                        }
-                        break;
-                    }
-
-                    // Passive S4NT kPong snooping on relayed data refines end-to-end relayed RTT with zero overhead.
-                    uint64_t s4nt_pong_ts = 0u;
-                    if (extract_s4nt_ping_pong_ts(pkt.payload_ptr, pkt.payload_len, 6u, s4nt_pong_ts)) {
-                        for (size_t k = 0u; k < pb.relayed_s4nt_ping_wire_ts.size(); ++k) {
-                            if (pb.relayed_s4nt_ping_tx_us[k] != 0u &&
-                                pb.relayed_s4nt_ping_wire_ts[k] == s4nt_pong_ts &&
-                                now_us >= pb.relayed_s4nt_ping_tx_us[k]) {
-                                record_relayed_e2e_rtt(pb, now_us - pb.relayed_s4nt_ping_tx_us[k]);
-                                pb.relayed_s4nt_ping_tx_us[k] = 0u;
-                                break;
-                            }
-                        }
-                    }
-
-                    ++stats.relay_rx_packets;
-                    {
-                        int disc_slot = -1;
-                        if (extract_s4nt_disconnect_slot(pkt.payload_ptr, pkt.payload_len, pkt.slot, disc_slot)) {
-                            if (disc_slot >= 0 && disc_slot < cfg.num_players && disc_slot != cfg.local_slot) {
-                                peers[static_cast<size_t>(disc_slot)].disconnected = true;
-                            }
-                            if (disc_slot != static_cast<int>(pkt.slot)) {
-                                pb.disconnected = false;
-                            }
-                        } else {
-                            pb.disconnected = false;
-                        }
-                    }
-
-                    // In mixed-route 3P-8P matches where a peer already has a healthy fresh direct path,
-                    // suppress redundant 0xFF broadcast echoes from that peer while keeping instant fallback.
-                    bool skip_redundant_bcast = false;
-                    if (pkt.dst_slot == kRelayBroadcastSlot) {
-                        const bool fresh_v4 = (pb.route == RelayRouteKind::kDirectP2P) && pb.direct_ready &&
-                                              pb.last_direct_rx_us != 0u && now_us >= pb.last_direct_rx_us &&
-                                              (now_us - pb.last_direct_rx_us) < 250'000ull;
-                        const bool fresh_v6 = (pb.route == RelayRouteKind::kDirectIPv6) && pb.direct6_ready &&
-                                              pb.last_direct6_rx_us != 0u && now_us >= pb.last_direct6_rx_us &&
-                                              (now_us - pb.last_direct6_rx_us) < 250'000ull;
-                        skip_redundant_bcast = fresh_v4 || fresh_v6;
-                    }
-                    if (!skip_redundant_bcast) {
-                        deliver_to_bridge_locked(static_cast<int>(pkt.slot), pkt.payload_ptr, pkt.payload_len);
-                    }
-
-                    // Peer-driven fast failover alignment: track peer data RX separately from
-                    // relay control acks (kProbePong / kRelayRegisterAck) so an asymmetric
-                    // partition where Relay 0 still answers our pings cannot block failover!
-                    if (static_cast<size_t>(ridx) != active_relay_idx && relays.size() >= 2u) {
-                        const RelayEndpointState& cur = relays[active_relay_idx];
-                        const uint64_t half_quiet_us =
-                            uint64_t(std::max<uint32_t>(250u, cfg.relay_failover_quiet_ms)) * 500ull;
-                        const uint64_t cur_data_ref_us =
-                            (cur.last_peer_data_rx_us != 0u) ? cur.last_peer_data_rx_us : cur.active_since_us;
-                        const bool cur_data_silent =
-                            !cur.registered ||
-                            (cur_data_ref_us != 0u && now_us >= cur_data_ref_us &&
-                             (now_us - cur_data_ref_us) >= half_quiet_us);
-                        if (cur_data_silent && rs.registered) {
-                            promote_relay_locked(static_cast<size_t>(ridx), now_us, /*keep_peer_data_rx=*/true);
-                        }
-                    }
-                } else {
-                    ++stats.dropped_invalid;
-                }
-                break;
-            }
-
-            default:
-                break;
-            }
+            process_inbound_v4_datagram_locked(buf.data(), static_cast<size_t>(n), from, now_us, tx_wire, tx_len);
         }
 
         // 4b. Drain external IPv6 UDP socket (direct P2P IPv6 punch, path probe, keepalive, and direct data).
@@ -2917,6 +3114,9 @@ struct RelayClient::Impl {
                     }
                     pb.path_state.on_rx6(now_us);
                     ++stats.ipv6_direct_rx_packets;
+                    if (LoopWatch* lw = loop_watch.load(std::memory_order_acquire)) {
+                        lw->record_net_rx(now_us);
+                    }
                     {
                         int disc_slot = -1;
                         if (extract_s4nt_disconnect_slot(pkt.payload_ptr, pkt.payload_len, pkt.slot, disc_slot)) {
@@ -3118,6 +3318,7 @@ bool RelayClient::open(const RelayConfig& cfg, std::string& err) {
     impl_->last_punch_tx_us = 0u;
     impl_->last_low_port_tx_us = 0u;
     impl_->last_path_probe_tx_us = 0u;
+    impl_->last_loop_watch_poll_us = 0u;
     impl_->punch_attempt = 0u;
 
     impl_->has_relay = false;
@@ -3397,6 +3598,32 @@ void RelayClient::poll_once(uint64_t now_us) {
     impl_->poll_locked(now_us);
 }
 
+void RelayClient::attach_loop_watch(LoopWatch* watch) {
+    impl_->loop_watch.store(watch, std::memory_order_release);
+}
+
+void RelayClient::inject_inbound_v4_for_test(const uint8_t* data,
+                                             size_t len,
+                                             uint32_t src_ipv4_be,
+                                             uint16_t src_port,
+                                             uint64_t now_us) {
+    std::lock_guard lock(impl_->mutex);
+    if (!impl_->opened || !data || len == 0u) return;
+    sockaddr_in from{};
+    from.sin_family = AF_INET;
+    from.sin_addr.s_addr = src_ipv4_be;
+    from.sin_port = htons(src_port);
+    std::array<uint8_t, kRelayMaxDatagramBytes> tx_wire{};
+    size_t tx_len = 0u;
+    impl_->process_inbound_v4_datagram_locked(data, len, from, now_us, tx_wire, tx_len);
+    impl_->update_routes_locked(now_us);
+}
+
+uint64_t RelayClient::opened_at_us() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->open_us;
+}
+
 bool RelayClient::wait_ready(uint32_t timeout_ms) {
     const uint64_t deadline = steady_now_us() + uint64_t(timeout_ms) * 1000ull;
     for (;;) {
@@ -3613,6 +3840,37 @@ int32_t RelayClient::observed_port_stride() const {
 RelayStats RelayClient::stats() const {
     std::lock_guard lock(impl_->mutex);
     return impl_->stats;
+}
+
+uint64_t derive_peer_connect_token(uint32_t match_id,
+                                   uint64_t match_connect_token,
+                                   uint8_t slot_a,
+                                   uint32_t ext_ipv4_a_be,
+                                   uint16_t ext_port_a,
+                                   uint8_t slot_b,
+                                   uint32_t ext_ipv4_b_be,
+                                   uint16_t ext_port_b) {
+    if (slot_a > slot_b) {
+        std::swap(slot_a, slot_b);
+        std::swap(ext_ipv4_a_be, ext_ipv4_b_be);
+        std::swap(ext_port_a, ext_port_b);
+    }
+    uint8_t buf[26]{};
+    wire::write_u32_le(buf + 0u, match_id);
+    wire::write_u64_le(buf + 4u, match_connect_token);
+    buf[12] = slot_a;
+    wire::write_u32_le(buf + 13u, ext_ipv4_a_be);
+    wire::write_u16_le(buf + 17u, ext_port_a);
+    buf[19] = slot_b;
+    wire::write_u32_le(buf + 20u, ext_ipv4_b_be);
+    wire::write_u16_le(buf + 24u, ext_port_b);
+
+    uint64_t h = 14695981039346656037ull; // FNV-1a 64-bit offset basis
+    for (uint8_t b : buf) {
+        h ^= static_cast<uint64_t>(b);
+        h *= 1099511628211ull;
+    }
+    return (h != 0ull) ? h : 1ull;
 }
 
 } // namespace wiiunet

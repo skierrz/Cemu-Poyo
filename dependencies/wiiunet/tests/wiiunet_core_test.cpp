@@ -6,9 +6,14 @@
 // 5. CrossplayDigestV2 pointer-independent equivalence & subsystem diff attribution + session_seed
 // 6. RollbackTransport generic opaque peer_app_blobs (<=256B) & CrossplayV2 handshake
 // 7. SM4R RelayClient HMAC-SHA256 token & packet codec verification
+// 8. ConnectToken multi-IP CGNAT acceptance & security guards (#109)
+// 9. DS-Lite AFTR RouterHasNoIPv4Address detection + PEER_FIRST_MS holdback (#800)
+// 10. TTL=2 OPEN_LEAD_MS=100ms gap (#739) + mid-match low-port re-punch (#115)
+// 11. LoopWatch OS stall attribution & zero-alloc hot path
 
 #include "wiiunet/crc32.h"
 #include "wiiunet/early_input_core.h"
+#include "wiiunet/loop_watch.h"
 #include "wiiunet/nat_traversal.h"
 #include "wiiunet/relay_client.h"
 #include "wiiunet/rollback_core.h"
@@ -16,14 +21,17 @@
 #include "wiiunet/smash4/hpad_policy.h"
 #include "wiiunet/smash4/session_seed.h"
 #include "wiiunet/transport.h"
+#include "wiiunet/udp_socket.h"
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -72,10 +80,18 @@ void* operator new[](size_t sz) {
     return p;
 }
 
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete[](void* p) noexcept { std::free(p); }
-void operator delete(void* p, size_t) noexcept { std::free(p); }
-void operator delete[](void* p, size_t) noexcept { std::free(p); }
+#if defined(__GNUC__) && !defined(__clang__)
+#define WIIUNET_TEST_NOINLINE [[gnu::noinline]]
+#else
+#define WIIUNET_TEST_NOINLINE
+#endif
+
+WIIUNET_TEST_NOINLINE void operator delete(void* p) noexcept { std::free(p); }
+WIIUNET_TEST_NOINLINE void operator delete[](void* p) noexcept { std::free(p); }
+WIIUNET_TEST_NOINLINE void operator delete(void* p, size_t) noexcept { std::free(p); }
+WIIUNET_TEST_NOINLINE void operator delete[](void* p, size_t) noexcept { std::free(p); }
+
+#undef WIIUNET_TEST_NOINLINE
 
 // ---------------------------------------------------------------------------
 // Minimal test harness
@@ -872,6 +888,697 @@ void test_sm4r_relay_hmac_and_codec() {
     CHECK(rx.payload == tx.payload);
 }
 
+// ---------------------------------------------------------------------------
+// Test 8: ConnectToken Multi-IP CGNAT Acceptance & Security Guards (#109)
+// ---------------------------------------------------------------------------
+void test_connect_token_multi_ip_cgnat() {
+    auto ipv4_be = [](uint8_t a, uint8_t b, uint8_t c, uint8_t d) -> uint32_t {
+        const uint32_t host = (uint32_t(a) << 24) | (uint32_t(b) << 16) | (uint32_t(c) << 8) | uint32_t(d);
+        return htonl(host);
+    };
+
+    // 1. Symmetric deterministic FNV-1a 64-bit pairwise token derivation.
+    const uint64_t tok01 = derive_peer_connect_token(0x11223344u, 0xCAFEBABE12345678ull,
+                                                     0u, ipv4_be(198, 51, 100, 1), 40000u,
+                                                     1u, ipv4_be(203, 0, 113, 1), 40001u);
+    const uint64_t tok10 = derive_peer_connect_token(0x11223344u, 0xCAFEBABE12345678ull,
+                                                     1u, ipv4_be(203, 0, 113, 1), 40001u,
+                                                     0u, ipv4_be(198, 51, 100, 1), 40000u);
+    const uint64_t tok02 = derive_peer_connect_token(0x11223344u, 0xCAFEBABE12345678ull,
+                                                     0u, ipv4_be(198, 51, 100, 1), 40000u,
+                                                     2u, ipv4_be(203, 0, 113, 2), 40002u);
+    CHECK(tok01 != 0ull);
+    CHECK(tok01 == tok10);
+    CHECK(tok01 != tok02);
+
+    // 2. 2P multi-IP CGNAT: MM advertises 198.51.100.1, peer punches from 198.51.100.2 with valid token.
+    RelayConfig cfg{};
+    cfg.bind_host = "127.0.0.1";
+    cfg.match_id = 0x57390001u;
+    cfg.connect_token = 0xCAFEBABE12345678ull;
+    cfg.local_slot = 0;
+    cfg.num_players = 2;
+    cfg.policy = RelayPolicy::kDirectOnly;
+    cfg.enable_upnp_natpmp = false;
+    cfg.enable_qos = false;
+    cfg.peers.push_back(RelayPeerTarget{1, "198.51.100.1", 40000u, "", 0u, "", 0u});
+
+    RelayClient rc;
+    std::string err;
+    CHECK(rc.open(cfg, err));
+    const uint64_t t0 = rc.opened_at_us();
+
+    // 2a. Bad token from alternate CGNAT IP must be rejected.
+    {
+        RelayPacket bad{};
+        bad.type = RelayMsgType::kPunch;
+        bad.match_id = cfg.match_id;
+        bad.token = cfg.connect_token ^ 1ull;
+        bad.slot = 1u;
+        bad.dst_slot = 0u;
+        std::vector<uint8_t> wire;
+        CHECK(encode_relay_packet(bad, wire));
+        rc.inject_inbound_v4_for_test(wire.data(), wire.size(), ipv4_be(198, 51, 100, 2), 41000u, t0 + 10'000ull);
+        CHECK(rc.stats().dropped_invalid == 1u);
+        CHECK(rc.peer_route(1) == RelayRouteKind::kUnconnected);
+    }
+
+    // 2b. Loopback source spoofing a WAN candidate must STILL be rejected even with valid token.
+    {
+        RelayPacket spoof{};
+        spoof.type = RelayMsgType::kPunch;
+        spoof.match_id = cfg.match_id;
+        spoof.token = cfg.connect_token;
+        spoof.slot = 1u;
+        spoof.dst_slot = 0u;
+        std::vector<uint8_t> wire;
+        CHECK(encode_relay_packet(spoof, wire));
+        rc.inject_inbound_v4_for_test(wire.data(), wire.size(), ipv4_be(127, 0, 0, 1), 41000u, t0 + 20'000ull);
+        CHECK(rc.stats().dropped_invalid == 2u);
+        CHECK(rc.peer_route(1) == RelayRouteKind::kUnconnected);
+    }
+
+    // 2c. Valid 64-bit ConnectToken from second CGNAT WAN IP (198.51.100.2) MUST succeed -> kDirectP2P.
+    {
+        RelayPacket punch{};
+        punch.type = RelayMsgType::kPunch;
+        punch.match_id = cfg.match_id;
+        punch.token = cfg.connect_token;
+        punch.slot = 1u;
+        punch.dst_slot = 0u;
+        std::vector<uint8_t> wire;
+        CHECK(encode_relay_packet(punch, wire));
+        rc.inject_inbound_v4_for_test(wire.data(), wire.size(), ipv4_be(198, 51, 100, 2), 41000u, t0 + 30'000ull);
+
+        RelayPacket ack{};
+        ack.type = RelayMsgType::kPunchAck;
+        ack.match_id = cfg.match_id;
+        ack.token = cfg.connect_token;
+        ack.slot = 1u;
+        ack.dst_slot = 0u;
+        CHECK(encode_relay_packet(ack, wire));
+        rc.inject_inbound_v4_for_test(wire.data(), wire.size(), ipv4_be(198, 51, 100, 2), 41000u, t0 + 40'000ull);
+
+        CHECK(rc.peer_route(1) == RelayRouteKind::kDirectP2P);
+        CHECK(rc.stats().cgnat_ip_change_accepts == 1u);
+        CHECK(rc.stats().punch_rx_packets == 2u);
+    }
+
+    // 2d. Subsequent kDirectData from the accepted CGNAT IP 198.51.100.2 must keep flowing!
+    {
+        RelayPacket data{};
+        data.type = RelayMsgType::kDirectData;
+        data.match_id = cfg.match_id;
+        data.token = cfg.connect_token;
+        data.slot = 1u;
+        data.dst_slot = 0u;
+        data.payload = {'T', 'E', 'S', 'T', 1u, 2u, 3u, 4u};
+        std::vector<uint8_t> wire;
+        CHECK(encode_relay_packet(data, wire));
+        rc.inject_inbound_v4_for_test(wire.data(), wire.size(), ipv4_be(198, 51, 100, 2), 41000u, t0 + 56'000ull);
+        CHECK(rc.stats().direct_rx_packets == 1u);
+        CHECK(rc.stats().dropped_invalid == 2u);
+    }
+
+    // 2e. Mid-match hijack attempt from a third WAN IP while route is fresh (<= 500 ms) MUST be rejected.
+    {
+        RelayPacket hijack{};
+        hijack.type = RelayMsgType::kPunch;
+        hijack.match_id = cfg.match_id;
+        hijack.token = cfg.connect_token;
+        hijack.slot = 1u;
+        hijack.dst_slot = 0u;
+        std::vector<uint8_t> wire;
+        CHECK(encode_relay_packet(hijack, wire));
+        rc.inject_inbound_v4_for_test(wire.data(), wire.size(), ipv4_be(198, 51, 100, 99), 42000u, t0 + 100'000ull);
+        CHECK(rc.stats().dropped_invalid == 3u);
+        CHECK(rc.stats().cgnat_ip_change_accepts == 1u);
+
+        // After > 500 ms silence on the previous IP, a genuine CGNAT pool rotation is accepted.
+        rc.inject_inbound_v4_for_test(wire.data(), wire.size(), ipv4_be(198, 51, 100, 3), 42001u, t0 + 600'000ull);
+        CHECK(rc.stats().dropped_invalid == 3u);
+        CHECK(rc.stats().cgnat_ip_change_accepts == 2u);
+    }
+    rc.close();
+
+    // 3. 3P match: unique per-slot token allows CGNAT IP change, shared token blocks it,
+    //    and cross-slot IP collision is ALWAYS blocked.
+    RelayConfig cfg3{};
+    cfg3.bind_host = "127.0.0.1";
+    cfg3.match_id = 0x57390003u;
+    cfg3.connect_token = 0x1111222233334444ull;
+    cfg3.local_slot = 0;
+    cfg3.num_players = 3;
+    cfg3.policy = RelayPolicy::kDirectOnly;
+    cfg3.enable_upnp_natpmp = false;
+    cfg3.enable_qos = false;
+    cfg3.peers.push_back(RelayPeerTarget{1, "198.51.100.1", 40001u, "", 0u, "", 0u});
+    cfg3.peers.push_back(RelayPeerTarget{2, "203.0.113.2", 40002u, "", 0u, "", 0u});
+    cfg3.peer_connect_tokens[1] = tok01; // Unique per-slot token for slot 1 only.
+
+    RelayClient rc3;
+    CHECK(rc3.open(cfg3, err));
+    const uint64_t t3 = rc3.opened_at_us();
+    {
+        // Slot 2 has NO unique token -> unmatched IP rejected.
+        RelayPacket p2{};
+        p2.type = RelayMsgType::kPunchAck;
+        p2.match_id = cfg3.match_id;
+        p2.token = cfg3.connect_token;
+        p2.slot = 2u;
+        p2.dst_slot = 0u;
+        std::vector<uint8_t> wire;
+        CHECK(encode_relay_packet(p2, wire));
+        rc3.inject_inbound_v4_for_test(wire.data(), wire.size(), ipv4_be(198, 51, 100, 55), 43000u, t3 + 10'000ull);
+        CHECK(rc3.stats().dropped_invalid == 1u);
+        CHECK(rc3.peer_route(2) == RelayRouteKind::kUnconnected);
+
+        // Cross-slot IP collision: slot 2's candidate IP claiming slot 1 even with tok01 -> rejected.
+        RelayPacket cross{};
+        cross.type = RelayMsgType::kPunchAck;
+        cross.match_id = cfg3.match_id;
+        cross.token = tok01;
+        cross.slot = 1u;
+        cross.dst_slot = 0u;
+        CHECK(encode_relay_packet(cross, wire));
+        rc3.inject_inbound_v4_for_test(wire.data(), wire.size(), ipv4_be(203, 0, 113, 2), 43001u, t3 + 20'000ull);
+        CHECK(rc3.stats().dropped_invalid == 2u);
+        CHECK(rc3.peer_route(1) == RelayRouteKind::kUnconnected);
+
+        // Slot 1 with unique tok01 from non-colliding CGNAT IP -> accepted!
+        rc3.inject_inbound_v4_for_test(wire.data(), wire.size(), ipv4_be(198, 51, 100, 55), 43002u, t3 + 30'000ull);
+        CHECK(rc3.stats().dropped_invalid == 2u);
+        CHECK(rc3.peer_route(1) == RelayRouteKind::kDirectP2P);
+        CHECK(rc3.stats().cgnat_ip_change_accepts == 1u);
+    }
+    rc3.close();
+
+    std::printf("[PASS] test_connect_token_multi_ip_cgnat\n");
+}
+
+// ---------------------------------------------------------------------------
+// Test 9: DS-Lite AFTR Detection + PEER_FIRST_MS=1000ms Holdback (#800)
+// ---------------------------------------------------------------------------
+void test_dslite_aftr_detection_and_peer_first_holdback() {
+    udp::ensure_wsa();
+
+    // Helper: tiny single-shot loopback mock UPnP IGD HTTP server that refuses
+    // AddPortMapping (500 / error 718) and returns a configurable GetExternalIPAddress body.
+    auto run_mock_igd_case = [](const std::string& ext_ip_value, bool expect_no_ipv4) {
+        udp::UdpSock srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        CHECK(srv != udp::kBadSock);
+        sockaddr_in sa{};
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sa.sin_port = 0;
+        CHECK(bind(srv, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) == 0);
+        CHECK(listen(srv, 4) == 0);
+        udp::SockLen sl = sizeof(sa);
+        CHECK(getsockname(srv, reinterpret_cast<sockaddr*>(&sa), &sl) == 0);
+        const uint16_t port = ntohs(sa.sin_port);
+
+        std::atomic<bool> stop{false};
+        std::thread server_th([&] {
+            udp::set_nonblocking(srv);
+            for (int iter = 0; iter < 400 && !stop.load(std::memory_order_acquire); ++iter) {
+                sockaddr_in cli{};
+                udp::SockLen cl = sizeof(cli);
+                udp::UdpSock c = accept(srv, reinterpret_cast<sockaddr*>(&cli), &cl);
+                if (c == udp::kBadSock) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    continue;
+                }
+                char req_buf[2048]{};
+                int total = 0;
+                for (int r = 0; r < 20 && total < int(sizeof(req_buf) - 1); ++r) {
+                    const int n = static_cast<int>(recv(c, req_buf + total, int(sizeof(req_buf) - 1) - total, 0));
+                    if (n > 0) {
+                        total += n;
+                        if (std::strstr(req_buf, "\r\n\r\n") != nullptr) break;
+                    } else {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                }
+                const std::string req(req_buf, static_cast<size_t>(total));
+                std::string resp;
+                if (req.find("AddPortMapping") != std::string::npos) {
+                    const std::string body =
+                        "<s:Envelope><s:Body><s:Fault><detail><UPnPError>"
+                        "<errorCode>718</errorCode><errorDescription>ConflictInMappingEntry</errorDescription>"
+                        "</UPnPError></detail></s:Fault></s:Body></s:Envelope>";
+                    resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: " +
+                           std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                } else {
+                    const std::string body =
+                        "<s:Envelope><s:Body><u:GetExternalIPAddressResponse>"
+                        "<NewExternalIPAddress>" + ext_ip_value + "</NewExternalIPAddress>"
+                        "</u:GetExternalIPAddressResponse></s:Body></s:Envelope>";
+                    resp = "HTTP/1.1 200 OK\r\nContent-Length: " +
+                           std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                }
+                send(c, resp.data(), static_cast<int>(resp.size()), 0);
+                udp::close_sock(c);
+            }
+        });
+
+        NatMapperTestOverrides ov{};
+        ov.enable_upnp = true;
+        ov.upnp_service.service_type = "urn:schemas-upnp-org:service:WANIPConnection:1";
+        ov.upnp_service.control_url = "http://127.0.0.1:" + std::to_string(port) + "/ctl/IPConn";
+        ov.upnp_lan_ip = "192.168.1.50";
+        ov.op_timeout_ms = 300u;
+
+        NatPortMapper mapper;
+        mapper.map_udp_port_with_overrides_async(45123u, ov);
+        NatMappingStatus st{};
+        CHECK(mapper.wait_done(1500u, &st));
+        CHECK(st.discovery_done);
+        CHECK(!st.mapped);
+        CHECK(st.igd_found);
+        CHECK(st.router_has_no_ipv4 == expect_no_ipv4);
+
+        mapper.unmap_and_stop();
+        stop.store(true, std::memory_order_release);
+        server_th.join();
+        udp::close_sock(srv);
+    };
+
+    // Part A: DS-Lite AFTR IGDs returning "" or "0.0.0.0" vs normal IPv4 IGD returning a public IP.
+    run_mock_igd_case("", true);
+    run_mock_igd_case("0.0.0.0", true);
+    run_mock_igd_case("203.0.113.10", false);
+
+    // Part B: RelayClient PEER_FIRST_MS=1000ms holdback strictly inside direct_prefer_ms=1200ms,
+    //         while IPv6 still punches immediately at t=0.
+    {
+        udp::UdpSock v6_rx = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+        uint16_t v6_port = 0u;
+        bool have_v6 = false;
+        if (v6_rx != udp::kBadSock) {
+            udp::set_nonblocking(v6_rx);
+            sockaddr_in6 a6{};
+            a6.sin6_family = AF_INET6;
+            a6.sin6_addr = in6addr_loopback;
+            if (bind(v6_rx, reinterpret_cast<const sockaddr*>(&a6), sizeof(a6)) == 0) {
+                udp::SockLen sl6 = sizeof(a6);
+                if (getsockname(v6_rx, reinterpret_cast<sockaddr*>(&a6), &sl6) == 0) {
+                    v6_port = ntohs(a6.sin6_port);
+                    have_v6 = (v6_port != 0u);
+                }
+            }
+            if (!have_v6) {
+                udp::close_sock(v6_rx);
+                v6_rx = udp::kBadSock;
+            }
+        }
+
+        RelayConfig cfg{};
+        cfg.bind_host = "127.0.0.1";
+        cfg.bind_host6 = have_v6 ? "::1" : "";
+        cfg.match_id = 0x57310800u;
+        cfg.connect_token = 0xD5117E0000000800ull;
+        cfg.local_slot = 0;
+        cfg.num_players = 2;
+        cfg.policy = RelayPolicy::kDirectOnly;
+        cfg.direct_prefer_ms = 1200u;
+        cfg.carrier_changed_port_dslite = true;
+        cfg.peer_first_wait_ms = 1000u;
+        cfg.open_router_lead_ms = 100u;
+        cfg.enable_upnp_natpmp = false;
+        cfg.enable_qos = false;
+        cfg.peers.push_back(RelayPeerTarget{1, "198.51.100.10", 40000u, "", 0u,
+                                            have_v6 ? "::1" : "", v6_port});
+
+        RelayClient rc;
+        std::string err;
+        CHECK(rc.open(cfg, err));
+        const uint64_t t0 = rc.opened_at_us();
+
+        // At t=0, t=200ms, t=500ms, t=999ms: ZERO outbound IPv4 punches or TTL=2 openers!
+        rc.poll_once(t0);
+        if (have_v6) {
+            // IPv6 must fire immediately at t=0 without waiting for DS-Lite IPv4 holdback!
+            CHECK(rc.stats().punch_tx_packets == 1u);
+            uint8_t rx_buf[256]{};
+            sockaddr_in6 from6{};
+            udp::SockLen fl6 = sizeof(from6);
+            int got6 = -1;
+            for (int i = 0; i < 10 && got6 <= 0; ++i) {
+                got6 = static_cast<int>(recvfrom(v6_rx, reinterpret_cast<char*>(rx_buf), sizeof(rx_buf), 0,
+                                                 reinterpret_cast<sockaddr*>(&from6), &fl6));
+                if (got6 <= 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(got6 > 0);
+        } else {
+            CHECK(rc.stats().punch_tx_packets == 0u);
+        }
+        CHECK(rc.stats().ttl2_opener_packets == 0u);
+        CHECK(rc.stats().low_port_punch_packets == 0u);
+
+        rc.poll_once(t0 + 500'000ull);
+        rc.poll_once(t0 + 999'000ull);
+        CHECK(rc.stats().ttl2_opener_packets == 0u);
+        CHECK(rc.stats().low_port_punch_packets == 0u);
+
+        // At t=1000ms (still strictly inside direct_prefer_ms=1200ms!): holdback ends -> TTL=2 fires!
+        rc.poll_once(t0 + 1'000'000ull);
+        CHECK(rc.stats().ttl2_opener_packets == 1u);
+        const uint64_t punches_at_1000 = rc.stats().punch_tx_packets;
+
+        // At t=1100ms (after 100ms OPEN_LEAD_MS, STILL inside 1200ms!): IPv4 kPunch fires!
+        rc.poll_once(t0 + 1'100'000ull);
+        CHECK(rc.stats().punch_tx_packets > punches_at_1000);
+
+        rc.close();
+        if (v6_rx != udp::kBadSock) udp::close_sock(v6_rx);
+    }
+
+    // Part C: Inbound peer packet at t=150ms immediately releases DS-Lite holdback and connects direct!
+    {
+        RelayConfig cfg{};
+        cfg.bind_host = "127.0.0.1";
+        cfg.match_id = 0x57310801u;
+        cfg.connect_token = 0xD5117E0000000801ull;
+        cfg.local_slot = 0;
+        cfg.num_players = 2;
+        cfg.policy = RelayPolicy::kDirectOnly;
+        cfg.carrier_changed_port_dslite = true;
+        cfg.peer_first_wait_ms = 1000u;
+        cfg.enable_upnp_natpmp = false;
+        cfg.enable_qos = false;
+        cfg.peers.push_back(RelayPeerTarget{1, "198.51.100.11", 40001u, "", 0u, "", 0u});
+
+        RelayClient rc;
+        std::string err;
+        CHECK(rc.open(cfg, err));
+        const uint64_t t0 = rc.opened_at_us();
+
+        rc.poll_once(t0);
+        rc.poll_once(t0 + 100'000ull);
+        CHECK(rc.stats().punch_tx_packets == 0u);
+        CHECK(rc.stats().ttl2_opener_packets == 0u);
+
+        const uint32_t peer_ip_be = htonl((198u << 24) | (51u << 16) | (100u << 8) | 11u);
+        RelayPacket p{};
+        p.type = RelayMsgType::kPunch;
+        p.match_id = cfg.match_id;
+        p.token = cfg.connect_token;
+        p.slot = 1u;
+        p.dst_slot = 0u;
+        std::vector<uint8_t> wire;
+        CHECK(encode_relay_packet(p, wire));
+        rc.inject_inbound_v4_for_test(wire.data(), wire.size(), peer_ip_be, 40001u, t0 + 150'000ull);
+        // Immediate kPunchAck + reciprocal kPunch reply at t=150ms!
+        CHECK(rc.stats().punch_rx_packets == 1u);
+        CHECK(rc.stats().punch_tx_packets >= 2u);
+
+        RelayPacket ack{};
+        ack.type = RelayMsgType::kPunchAck;
+        ack.match_id = cfg.match_id;
+        ack.token = cfg.connect_token;
+        ack.slot = 1u;
+        ack.dst_slot = 0u;
+        CHECK(encode_relay_packet(ack, wire));
+        rc.inject_inbound_v4_for_test(wire.data(), wire.size(), peer_ip_be, 40001u, t0 + 180'000ull);
+        CHECK(rc.peer_route(1) == RelayRouteKind::kDirectP2P);
+        rc.close();
+    }
+
+    std::printf("[PASS] test_dslite_aftr_detection_and_peer_first_holdback\n");
+}
+
+// ---------------------------------------------------------------------------
+// Test 10: TTL=2 OPEN_LEAD_MS=100ms (#739) + Mid-Match Low-Port Re-Punch (#115)
+// ---------------------------------------------------------------------------
+void test_ttl2_open_lead_and_midmatch_low_port_repunch() {
+    // Part A: WAN peer obeys mandatory 100ms OPEN_LEAD_MS after TTL=2 opener before first real kPunch.
+    {
+        RelayConfig cfg{};
+        cfg.bind_host = "127.0.0.1";
+        cfg.match_id = 0x57310739u;
+        cfg.connect_token = 0x7712000000000739ull;
+        cfg.local_slot = 0;
+        cfg.num_players = 2;
+        cfg.policy = RelayPolicy::kDirectOnly;
+        cfg.open_router_lead_ms = 100u;
+        cfg.enable_low_ttl_opener = true;
+        cfg.enable_low_port_punch = true;
+        cfg.enable_upnp_natpmp = false;
+        cfg.enable_qos = false;
+        cfg.peers.push_back(RelayPeerTarget{1, "198.51.100.20", 41234u, "", 0u, "", 0u});
+
+        RelayClient rc;
+        std::string err;
+        CHECK(rc.open(cfg, err));
+        const uint64_t t0 = rc.opened_at_us();
+
+        rc.poll_once(t0);
+        CHECK(rc.stats().ttl2_opener_packets == 1u);
+        CHECK(rc.stats().punch_tx_packets == 0u);
+        CHECK(rc.stats().low_port_punch_packets == 0u);
+
+        rc.poll_once(t0 + 50'000ull);
+        rc.poll_once(t0 + 99'000ull);
+        CHECK(rc.stats().ttl2_opener_packets == 1u);
+        CHECK(rc.stats().punch_tx_packets == 0u);
+        CHECK(rc.stats().low_port_punch_packets == 0u);
+
+        rc.poll_once(t0 + 100'000ull);
+        CHECK(rc.stats().ttl2_opener_packets == 1u);
+        CHECK(rc.stats().punch_tx_packets >= 1u);
+        CHECK(rc.stats().low_port_punch_packets >= 1u);
+        rc.close();
+    }
+
+    // Part B: Loopback target has 0 ms lead delay and 0 TTL=2 openers.
+    {
+        RelayConfig cfg{};
+        cfg.bind_host = "127.0.0.1";
+        cfg.match_id = 0x5731073Au;
+        cfg.connect_token = 0x771200000000073Aull;
+        cfg.local_slot = 0;
+        cfg.num_players = 2;
+        cfg.policy = RelayPolicy::kDirectOnly;
+        cfg.open_router_lead_ms = 100u;
+        cfg.enable_low_ttl_opener = true;
+        cfg.enable_low_port_punch = true;
+        cfg.enable_upnp_natpmp = false;
+        cfg.enable_qos = false;
+        cfg.peers.push_back(RelayPeerTarget{1, "127.0.0.1", 49999u, "", 0u, "", 0u});
+
+        RelayClient rc;
+        std::string err;
+        CHECK(rc.open(cfg, err));
+        rc.poll_once(rc.opened_at_us());
+        CHECK(rc.stats().ttl2_opener_packets == 0u);
+        CHECK(rc.stats().punch_tx_packets >= 1u);
+        CHECK(rc.stats().low_port_punch_packets == 0u);
+        rc.close();
+    }
+
+    // Part C: Mid-match Relay -> Direct upgrade re-punches low ports 1024..1031 every 3rd probe,
+    //         and re-sends one fresh TTL=2 opener (obeying 100 ms lead) after a direct->relay failover.
+    {
+        RelayConfig cfg{};
+        cfg.bind_host = "127.0.0.1";
+        cfg.relay_host = "127.0.0.1";
+        cfg.relay_port = 43299u;
+        cfg.match_id = 0x57310115u;
+        cfg.relay_token = 0xAAAA000011112222ull;
+        cfg.connect_token = 0xBBBB000011112222ull;
+        cfg.local_slot = 0;
+        cfg.num_players = 2;
+        cfg.policy = RelayPolicy::kAuto;
+        cfg.direct_prefer_ms = 200u;
+        cfg.punch_timeout_ms = 250u;
+        cfg.upgrade_punch_initial_ms = 100u;
+        cfg.upgrade_punch_max_ms = 200u;
+        cfg.direct_failover_quiet_ms = 300u;
+        cfg.direct_reupgrade_cooldown_ms = 200u;
+        cfg.open_router_lead_ms = 100u;
+        cfg.enable_low_ttl_opener = true;
+        cfg.enable_low_port_punch = true;
+        cfg.enable_port_stride_prediction = false;
+        cfg.enable_upnp_natpmp = false;
+        cfg.enable_qos = false;
+        cfg.peers.push_back(RelayPeerTarget{1, "198.51.100.21", 41235u, "", 0u, "", 0u});
+
+        RelayClient rc;
+        std::string err;
+        CHECK(rc.open(cfg, err));
+        const uint64_t t0 = rc.opened_at_us();
+
+        // Register relay via synthetic kRelayRegisterAck from 127.0.0.1:43299.
+        RelayPacket rack{};
+        rack.type = RelayMsgType::kRelayRegisterAck;
+        rack.match_id = cfg.match_id;
+        rack.slot = 0u;
+        rack.status = 0u;
+        rack.observed_ipv4_be = htonl((203u << 24) | (0u << 16) | (113u << 8) | 50u);
+        rack.observed_port = 45000u;
+        std::vector<uint8_t> wire;
+        CHECK(encode_relay_packet(rack, wire));
+        rc.inject_inbound_v4_for_test(wire.data(), wire.size(), htonl(INADDR_LOOPBACK), cfg.relay_port, t0 + 10'000ull);
+        CHECK(rc.relay_registered());
+
+        // Advance past punch_timeout_ms (250ms) so peer settles on kRegionalRelay and enters mid-match upgrade.
+        uint64_t now = t0;
+        for (int step = 0; step < 16; ++step) {
+            rc.poll_once(now);
+            now += 20'000ull;
+        }
+        CHECK(rc.peer_route(1) == RelayRouteKind::kRegionalRelay);
+        const uint64_t lp_before_bg = rc.stats().low_port_punch_packets;
+        const uint64_t ttl2_before_failover = rc.stats().ttl2_opener_packets;
+        CHECK(ttl2_before_failover == 1u);
+
+        // Advance through 3 mid-match upgrade probes + 20ms paced drain of all 8 low ports (1024..1031).
+        for (int step = 0; step < 80; ++step) {
+            rc.poll_once(now);
+            now += 20'000ull;
+        }
+        CHECK(rc.stats().low_port_punch_packets >= lp_before_bg + kPunchLowPortCount);
+
+        // Now simulate direct upgrade -> blackout failover -> post-cooldown fresh TTL=2 re-open!
+        const uint32_t peer_ip_be = htonl((198u << 24) | (51u << 16) | (100u << 8) | 21u);
+        RelayPacket ack{};
+        ack.type = RelayMsgType::kPunchAck;
+        ack.match_id = cfg.match_id;
+        ack.token = cfg.connect_token;
+        ack.slot = 1u;
+        ack.dst_slot = 0u;
+        CHECK(encode_relay_packet(ack, wire));
+        rc.inject_inbound_v4_for_test(wire.data(), wire.size(), peer_ip_be, 41235u, now);
+        CHECK(rc.peer_route(1) == RelayRouteKind::kDirectP2P);
+
+        // Go quiet > direct_failover_quiet_ms (300ms) -> fail over to relay!
+        now += 350'000ull;
+        rc.poll_once(now);
+        CHECK(rc.peer_route(1) == RelayRouteKind::kRegionalRelay);
+
+        // Advance past direct_reupgrade_cooldown_ms (200ms) -> single fresh TTL=2 opener fires!
+        for (int step = 0; step < 30; ++step) {
+            now += 20'000ull;
+            rc.poll_once(now);
+        }
+        CHECK(rc.stats().ttl2_opener_packets == ttl2_before_failover + 1u);
+        rc.close();
+    }
+
+    std::printf("[PASS] test_ttl2_open_lead_and_midmatch_low_port_repunch\n");
+}
+
+// ---------------------------------------------------------------------------
+// Test 11: LoopWatch OS Stall Attribution & Zero-Alloc Hot Path
+// ---------------------------------------------------------------------------
+void test_loop_watch_os_stall_attribution() {
+    // 1. Pure deterministic stall cause classification.
+    CHECK(classify_loop_stall(85.0, 20.0, false) == StallCause::kGameThreadSpin);
+    CHECK(classify_loop_stall(85.0, 95.0, true) == StallCause::kGameThreadSpin);
+    CHECK(classify_loop_stall(4.0, 88.0, false) == StallCause::kOsCpuStarvation);
+    CHECK(classify_loop_stall(2.0, 15.0, true) == StallCause::kNetworkStall);
+    CHECK(classify_loop_stall(2.0, 15.0, false) == StallCause::kWaitOrLockStall);
+    CHECK(std::strcmp(stall_cause_name(StallCause::kGameThreadSpin), "game_thread_spin") == 0);
+    CHECK(std::strcmp(stall_cause_name(StallCause::kOsCpuStarvation), "os_cpu_starvation") == 0);
+    CHECK(std::strcmp(stall_cause_name(StallCause::kNetworkStall), "network_stall") == 0);
+    CHECK(std::strcmp(stall_cause_name(StallCause::kWaitOrLockStall), "wait_or_lock_stall") == 0);
+
+    // 2. Real OS thread CPU time (busy burn vs idle sleep) and monotonic system CPU time.
+    int64_t cpu_start = -1;
+    int64_t cpu_after_burn = -1;
+    int64_t cpu_after_sleep = -1;
+    SystemCpuTimes sys0{};
+    SystemCpuTimes sys1{};
+    SystemCpuTimes sys2{};
+
+    std::thread game_th([&] {
+        mark_game_thread();
+        cpu_start = game_thread_cpu_ns();
+        sys0 = system_cpu_ns();
+
+        // Busy-burn CPU for ~120 ms on the marked game thread.
+        volatile uint64_t sink = 0u;
+        const auto burn_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(120);
+        while (std::chrono::steady_clock::now() < burn_end) {
+            for (int i = 0; i < 10000; ++i) {
+                sink = (sink * 6364136223846793005ull) + static_cast<uint64_t>(i);
+            }
+        }
+        (void)sink;
+        cpu_after_burn = game_thread_cpu_ns();
+        sys1 = system_cpu_ns();
+
+        // Sleep idle for 120 ms on the marked game thread.
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        cpu_after_sleep = game_thread_cpu_ns();
+        sys2 = system_cpu_ns();
+    });
+    game_th.join();
+
+    CHECK(cpu_start >= 0);
+    CHECK(cpu_after_burn > cpu_start);
+    const int64_t burn_cpu_ms = (cpu_after_burn - cpu_start) / 1'000'000ll;
+    const int64_t sleep_cpu_ms = (cpu_after_sleep - cpu_after_burn) / 1'000'000ll;
+    CHECK(burn_cpu_ms >= 50ll);
+    CHECK(sleep_cpu_ms <= 25ll);
+    CHECK(sys0.valid() && sys1.valid() && sys2.valid());
+    CHECK(sys1.total_ns >= sys0.total_ns);
+    CHECK(sys2.total_ns >= sys1.total_ns);
+
+    // 3. Zero-allocation hot path proof + stall & recovery detection via LoopWatch.
+    mark_game_thread();
+    LoopWatchConfig lcfg{};
+    lcfg.stall_threshold_us = 100'000ull; // 100 ms for fast deterministic test
+    lcfg.repeat_max_us = 400'000ull;
+    lcfg.net_quiet_threshold_us = 80'000ull;
+    LoopWatch watch(lcfg);
+
+    const uint64_t t0 = 10'000'000ull;
+    watch.arm(t0);
+    CHECK(watch.is_armed());
+
+    {
+        ScopedAllocTrap trap;
+        // Normal 60 fps heartbeats: 0 allocs, 0 stall reports.
+        for (uint32_t f = 1u; f <= 5u; ++f) {
+            const uint64_t now = t0 + uint64_t(f) * 16'667ull;
+            watch.beat(now, f, 0u, "sim_step");
+            watch.record_net_rx(now);
+            LoopStallReport r{};
+            CHECK(!watch.poll_watchdog(now + 1000ull, &r));
+        }
+
+        // Stall > 100 ms with network quiet -> fires stall report (0 heap allocs!).
+        const uint64_t stall_t = t0 + 5u * 16'667ull + 120'000ull;
+        LoopStallReport sr{};
+        CHECK(watch.poll_watchdog(stall_t, &sr));
+        CHECK(!sr.recovered);
+        CHECK(sr.frame == 5u);
+        CHECK(sr.stall_duration_us >= 100'000ull);
+        CHECK(sr.net_quiet);
+        CHECK(sr.cause != StallCause::kNone);
+        CHECK(watch.stall_report_count() == 1u);
+
+        char line[256]{};
+        const size_t n = LoopWatch::format_report(sr, line, sizeof(line));
+        CHECK(n > 0u);
+        CHECK(std::strstr(line, "[loop_watch] stall") != nullptr);
+
+        // Game thread resumes beating -> fires recovery report (0 heap allocs!).
+        watch.beat(stall_t + 5'000ull, 6u, 1u, "present");
+        LoopStallReport rec{};
+        CHECK(watch.poll_watchdog(stall_t + 6'000ull, &rec));
+        CHECK(rec.recovered);
+        CHECK(rec.frame == 6u);
+        CHECK(watch.last_cause() == StallCause::kNone);
+
+        CHECK(trap.count() == 0u);
+    }
+
+    std::printf("[PASS] test_loop_watch_os_stall_attribution (burn=%lldms, sleep=%lldms, 0 allocs)\n",
+                static_cast<long long>(burn_cpu_ms), static_cast<long long>(sleep_cpu_ms));
+}
+
 } // namespace
 
 int main() {
@@ -882,9 +1589,13 @@ int main() {
     test_crossplay_digest_v2_and_seed();
     test_transport_opaque_handshake();
     test_sm4r_relay_hmac_and_codec();
+    test_connect_token_multi_ip_cgnat();
+    test_dslite_aftr_detection_and_peer_first_holdback();
+    test_ttl2_open_lead_and_midmatch_low_port_repunch();
+    test_loop_watch_os_stall_attribution();
 
     if (g_failures == 0) {
-        std::printf("[PASS] wiiunet_core_test: all 7 suites passed (0 allocs on hot path)\n");
+        std::printf("[PASS] wiiunet_core_test: all 11 suites passed (0 allocs on hot path, NAT+LoopWatch)\n");
         return 0;
     }
     std::fprintf(stderr, "[FAIL] wiiunet_core_test: %d failure(s)\n", g_failures);

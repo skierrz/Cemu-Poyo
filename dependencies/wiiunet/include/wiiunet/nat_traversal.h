@@ -260,6 +260,8 @@ struct NatMappingStatus {
     uint16_t external_port = 0;
     std::string external_ip;
     bool external_ip_is_private = false;
+    bool igd_found = false;
+    bool router_has_no_ipv4 = false;
 };
 
 // Optional loopback-safe endpoint overrides for deterministic unit testing of the

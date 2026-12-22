@@ -25,6 +25,9 @@
 #include "smash4_online/host.h"
 #include "smash4_online/matchmaking_client.h"
 #include "smash4_online/online_session.h"
+#include "smash4_online/persistence.h"
+#include "smash4_online/save_unlock_plugin.h"
+#include "smash4_online/stage_strike_state.h"
 #include "smash4_online/wave1_policy.h"
 #include "wiiunet/smash4/hpad_policy.h"
 #include "wiiunet/udp_socket.h"
@@ -50,6 +53,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
@@ -400,6 +404,7 @@ namespace ForGloryOnline
 			std::string relayHost;
 			uint16_t relayPort = 0u;
 			std::string region;
+			std::string rankedOpponentVisibility;
 		};
 
 		void ParseUserJsonEndpoints(const std::filesystem::path& userJsonPath, UserJsonEndpoints& out)
@@ -446,6 +451,9 @@ namespace ForGloryOnline
 			if (out.relayPort == 0u)
 				out.relayPort = getU16("relay_port");
 			out.region = getStr("region");
+			out.rankedOpponentVisibility = getStr("rankedOpponentVisibility");
+			if (out.rankedOpponentVisibility.empty())
+				out.rankedOpponentVisibility = getStr("ranked_opponent_visibility");
 
 			if (auto it = obj.find("relays"); it != obj.end() && it->second.is<picojson::array>())
 			{
@@ -1064,6 +1072,14 @@ namespace ForGloryOnline
 			bool GetConfirmedButtons(int32_t frame, std::array<uint16_t, 8>& outButtons) const noexcept
 			{
 				return m_adapter.GetConfirmedFrameButtons(frame, outButtons);
+			}
+
+			bool GetConfirmedFramePads(int32_t frame,
+			                           std::array<wiiunet::smash4::Smash4Pad, wiiunet::kMaxPlayers>& outPads,
+			                           std::array<uint8_t, wiiunet::kMaxPlayers>& outFlags,
+			                           uint32_t& outInputCrc) const noexcept
+			{
+				return m_adapter.GetConfirmedFramePads(frame, outPads, outFlags, outInputCrc);
 			}
 
 			float PeerRttMs() const noexcept
@@ -1855,19 +1871,6 @@ namespace ForGloryOnline
 					}
 				}
 
-				// 3b. Match Bella's verified Smash4MatchHooks.cpp:885-910 return values for NEX/OnlineFeature
-				//     leaf hooks so clicking Online from Main Menu properly shows the native
-				//     "Connect to 4Glory?" (MmenPopup_159 / WifiViewTopScene) prompt!
-				if (va == smash4_online::plugins::online_menu_v304::kVaNexGetConnectionState ||
-				    va == smash4_online::plugins::online_menu_v304::kVaNexIsNexConnected ||
-				    va == smash4_online::plugins::online_menu_v304::kVaOnlineFeatureShare ||
-				    va == smash4_online::plugins::online_menu_v304::kVaOnlineFeatureTourney ||
-				    va == smash4_online::plugins::online_menu_v304::kVaOnlineFeatureEvents)
-				{
-					poyoCtx.gpr[3] = 0u;
-					return PoyoBridge::GuestHookAction::Return;
-				}
-
 				// 4. Bypass unsafe Poyo nested CallOriginal() hooks on fiber-yielding scene functions,
 				//    and build native 2-panel 1v1 CSS (NEVER 4-slot FFA!) or 4-panel Room CSS directly.
 				if (glue && va == smash4_online::plugins::room_css_v304::kVaCssNormalSetupLayout)
@@ -2182,6 +2185,16 @@ namespace ForGloryOnline
 				m_lastArmedLaunchMatchId = 0u;
 				m_lastFlushedReplaySize = 0u;
 				m_lastFlushedReplayHash = 0u;
+				m_lastRecordedReplayFrame = -1;
+				m_savedCssPick = {};
+				m_hasSavedCssPick = false;
+				m_pendingSaveCssPick = false;
+				m_seededCssSlot = false;
+				m_recentDirectCodes.clear();
+				{
+					std::lock_guard lk(m_saveRestoreMtx);
+					m_pendingSaveRestores.clear();
+				}
 
 				if (CafeSystem::GetForegroundTitleId() != smash4_online::kSmash4UsaTitleId ||
 				    CafeSystem::GetRPXHashUpdated() != smash4_online::kSmash4UsaV304RpxHash)
@@ -2272,11 +2285,18 @@ namespace ForGloryOnline
 					}
 				}
 
+				// 6b. Seed remembered fighter/costume into local CSS slot on first Online CSS visit.
+				SeedSavedCssPickIfNeeded();
+
 				// 7. When MatchFound completed handover + transport connect, arm guest MeleeScene launch.
 				CheckArmGuestMatchLaunch();
 
-				// 8. Flush completed .sm4rep v2 replay atomically to disk when a match finishes.
+				// 8. Forward confirmed frames into ReplayRecorder & SpectateUploader, then flush completed .sm4rep v2.
+				DrainConfirmedReplayFrames();
 				FlushCompletedReplayIfNeeded();
+
+				// 9. Flush pending css-picks.json atomically off guest PPC hook stacks.
+				FlushPendingCssPickIfNeeded();
 			}
 
 			void Shutdown() override
@@ -2284,10 +2304,18 @@ namespace ForGloryOnline
 				UnregisterAdapterMenuHooks();
 				if (m_armed)
 				{
+					DrainConfirmedReplayFrames();
+					FlushPendingCssPickIfNeeded();
 					m_session.shutdown();
 					FlushCompletedReplayIfNeeded();
 				}
 				m_armed = false;
+				{
+					std::lock_guard lk(m_saveRestoreMtx);
+					m_pendingSaveRestores.clear();
+				}
+				m_lastRecordedReplayFrame = -1;
+				m_seededCssSlot = false;
 				m_mmSock.Close();
 				m_portRes.Release();
 				m_glue.Reset();
@@ -2476,10 +2504,68 @@ namespace ForGloryOnline
 					m_session.release_overlay_gpu_resources();
 			}
 
+			void OnSaveDataRead(uint64_t filePos, const uint8_t* data, size_t len) override
+			{
+				if (m_armed)
+					m_session.save_unlock().capture_disk_baseline_range(filePos, data, len);
+			}
+
+			void OnSaveDataWriteBegin(const void* token, uint64_t filePos, uint8_t* data, size_t len) override
+			{
+				if (!m_armed || !token || !data || len == 0u)
+					return;
+				using namespace smash4_online::plugins::save_layout;
+				if (filePos >= kSystemDataSize)
+					return;
+
+				// Snapshot ONLY the overlapping slices of the 9 unlock-protected spans (~15 KB max,
+				// never copying the full 2.63 MB file or touching user volume/nametags/controls/My Music).
+				const uint64_t clampedLen = std::min<uint64_t>(len, kSystemDataSize - filePos);
+				const uint64_t writeEnd = filePos + clampedLen;
+				PendingSaveRestore restore{ data, {} };
+				for (const auto& span : kUnlockProtectedSpans)
+				{
+					const uint64_t lo = std::max<uint64_t>(filePos, span.start);
+					const uint64_t hi = std::min<uint64_t>(writeEnd, span.end);
+					if (lo >= hi)
+						continue;
+					const size_t dstOff = static_cast<size_t>(lo - filePos);
+					const size_t n = static_cast<size_t>(hi - lo);
+					restore.spans.emplace_back(dstOff, std::vector<uint8_t>(data + dstOff, data + dstOff + n));
+				}
+				if (restore.spans.empty())
+					return;
+
+				if (m_session.save_unlock().sanitize_disk_write_range(filePos, data, len))
+				{
+					std::lock_guard lk(m_saveRestoreMtx);
+					m_pendingSaveRestores[token] = std::move(restore);
+				}
+			}
+
+			void OnSaveDataWriteEnd(const void* token) override
+			{
+				PendingSaveRestore restore{};
+				{
+					std::lock_guard lk(m_saveRestoreMtx);
+					const auto it = m_pendingSaveRestores.find(token);
+					if (it == m_pendingSaveRestores.end())
+						return;
+					restore = std::move(it->second);
+					m_pendingSaveRestores.erase(it);
+				}
+				for (const auto& [off, bytes] : restore.spans)
+					std::memcpy(restore.guestPtr + off, bytes.data(), bytes.size());
+			}
+
 			bool UseRetailHpadClamp() const override { return m_armed; }
 			bool ShouldStripOnlineStartButton() const override { return m_armed && m_host.strip_online_start(); }
 			bool SuppressVpadInGcMode() const override { return m_armed && m_session.is_gameplay_rollback_eligible(); }
 			bool IsRumbleDisabled() const override { return m_rumbleDisabled; }
+			bool ShouldSuppressEmptySdDuringBoot() const override
+			{
+				return m_armed && m_session.save_unlock().should_suppress_empty_sd_during_boot();
+			}
 
 			OnlinePlugin::HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,
 			                                                 picojson::object& res, std::string& errOut) override
@@ -2487,6 +2573,27 @@ namespace ForGloryOnline
 				if (cmd == "online_status" || cmd == "forglory_status")
 				{
 					FillForGloryStatusObject(res);
+					return OnlinePlugin::HarnessResult::Ok;
+				}
+				if (cmd == "forglory_set_ranked_visibility")
+				{
+					auto it = args.find("mode");
+					if (it == args.end() || !it->second.is<std::string>())
+					{
+						errOut = "missing string field 'mode' (full|name_only|blind)";
+						return OnlinePlugin::HarnessResult::Error;
+					}
+					const auto parsed = smash4_online::stage_strike::parse_ranked_opponent_visibility(it->second.get<std::string>());
+					m_session.set_ranked_opponent_visibility(parsed);
+					res["mode"] = picojson::value(smash4_online::stage_strike::ranked_opponent_visibility_name(parsed));
+					res["label"] = picojson::value(smash4_online::stage_strike::ranked_opponent_visibility_label(parsed));
+					return OnlinePlugin::HarnessResult::Ok;
+				}
+				if (cmd == "forglory_cycle_ranked_visibility")
+				{
+					const auto next = m_session.cycle_ranked_opponent_visibility(1);
+					res["mode"] = picojson::value(smash4_online::stage_strike::ranked_opponent_visibility_name(next));
+					res["label"] = picojson::value(smash4_online::stage_strike::ranked_opponent_visibility_label(next));
 					return OnlinePlugin::HarnessResult::Ok;
 				}
 				if (cmd.rfind("forglory_", 0) != 0 && cmd != "status" && cmd != "return_to_css" &&
@@ -2537,6 +2644,15 @@ namespace ForGloryOnline
 				out["manifest_sha256"] = picojson::value(FormatHexSha256(m_host.active_manifest_sha256()));
 				out["non_vanilla_mod"] = picojson::value(m_host.is_non_vanilla_mod_active());
 				out["gc_trigger_fix_effective"] = picojson::value(gcPol.effective_enabled);
+				out["ranked_opponent_visibility"] = picojson::value(
+					smash4_online::stage_strike::ranked_opponent_visibility_name(m_session.ranked_opponent_visibility()));
+				out["save_unlock_applied"] = picojson::value(m_session.save_unlock().has_unlock_overlay_applied());
+				out["save_disk_baseline"] = picojson::value(m_session.save_unlock().has_disk_baseline());
+				out["save_live_patches"] = picojson::value(static_cast<double>(m_session.save_unlock().live_patch_count()));
+				out["save_in_boot_phase"] = picojson::value(m_session.save_unlock().in_boot_phase());
+				out["saved_css_fighter"] = picojson::value(static_cast<double>(m_savedCssPick.fighter_id));
+				out["saved_css_costume"] = picojson::value(static_cast<double>(m_savedCssPick.costume_id));
+				out["recent_direct_codes_count"] = picojson::value(static_cast<double>(m_recentDirectCodes.size()));
 				out["logged_in"] = picojson::value(id.present);
 				out["uid"] = picojson::value(id.uid_str);
 				out["display_name"] = picojson::value(id.display_name);
@@ -2607,6 +2723,33 @@ namespace ForGloryOnline
 
 				const auto id = m_session.user_identity();
 				m_clientId = GenerateUniqueClientId(id.uid_str, id.effective_player_tag());
+
+				{
+					const std::string uid = id.uid_str;
+					smash4_online::persistence::SavedCssPick loadedPick{};
+					if (smash4_online::persistence::load_css_pick(onlineDir, uid, loadedPick) && loadedPick.fighter_id != 0xFFu)
+					{
+						m_savedCssPick = loadedPick;
+						m_hasSavedCssPick = true;
+						auto setup = m_session.active_match_setup();
+						if (setup.players[0].fighter_id == 0xFFu)
+						{
+							setup.players[0].fighter_id = loadedPick.fighter_id;
+							setup.players[0].costume_id = loadedPick.costume_id;
+							m_session.set_active_match_setup(setup);
+						}
+						cemuLog_log(LogType::Force, "[ForGlory] Loaded css-picks.json (uid='{}', fighter={}, costume={})",
+							smash4_online::persistence::sanitize_uid(uid),
+							static_cast<unsigned>(loadedPick.fighter_id),
+							static_cast<unsigned>(loadedPick.costume_id));
+					}
+					m_recentDirectCodes = smash4_online::persistence::load_direct_codes(onlineDir, uid);
+					if (!ep.rankedOpponentVisibility.empty() && LookupEnv4Glory("RANKED_OPPONENT_VISIBILITY") == nullptr)
+					{
+						m_session.set_ranked_opponent_visibility(
+							smash4_online::stage_strike::parse_ranked_opponent_visibility(ep.rankedOpponentVisibility));
+					}
+				}
 
 				(void)m_mmSock.ConfigureEndpoint(m_mmHost, m_mmPort);
 				ApplyMatchmakingClientConfig();
@@ -2971,6 +3114,8 @@ namespace ForGloryOnline
 					}
 					if (ok)
 					{
+						if (!code.empty())
+							RecordDirectCodeUsed(code);
 						m_glue.onlineIntentActive.store(true, std::memory_order_release);
 						m_glue.inRoomCssMode.store(false, std::memory_order_release);
 						RequestEnterCssFromMenuIfNeeded();
@@ -3173,6 +3318,12 @@ namespace ForGloryOnline
 					m_session.set_active_match_setup(setup);
 				}
 
+				if (plan.local_slot < 4u && setup.players[plan.local_slot].active &&
+				    setup.players[plan.local_slot].fighter_id != 0xFFu)
+				{
+					QueueCssPickSave(setup.players[plan.local_slot].fighter_id, setup.players[plan.local_slot].costume_id);
+				}
+
 				m_lastArmedLaunchMatchId = plan.match_id ? plan.match_id : 1u;
 				m_glue.onlineIntentActive.store(true, std::memory_order_release);
 				RequestEnterCssFromMenuIfNeeded();
@@ -3181,6 +3332,107 @@ namespace ForGloryOnline
 					"[ForGlory] Armed guest MeleeScene launch (matchId={}, stage={}, seed=0x{:016x}, seq=0x{:08x})",
 					m_lastArmedLaunchMatchId, setup.stage_id, setup.match_seed,
 					m_glue.seqSceneThis.load(std::memory_order_acquire));
+			}
+
+			void RecordDirectCodeUsed(std::string_view rawCode)
+			{
+				const std::string norm = smash4_online::persistence::normalize_connect_code(rawCode);
+				if (norm.empty())
+					return;
+				m_recentDirectCodes.erase(
+					std::remove(m_recentDirectCodes.begin(), m_recentDirectCodes.end(), norm),
+					m_recentDirectCodes.end());
+				m_recentDirectCodes.insert(m_recentDirectCodes.begin(), norm);
+				if (m_recentDirectCodes.size() > 8u)
+					m_recentDirectCodes.resize(8u);
+				(void)smash4_online::persistence::save_direct_codes(
+					m_host.online_dir(), m_session.user_identity().uid_str, m_recentDirectCodes);
+			}
+
+			void QueueCssPickSave(uint8_t fighterId, uint8_t costumeId, uint8_t slotColor = 0u)
+			{
+				if (fighterId == 0xFFu)
+					return;
+				smash4_online::persistence::SavedCssPick next{ fighterId, costumeId, slotColor };
+				if (m_hasSavedCssPick && next == m_savedCssPick)
+					return;
+				m_savedCssPick = next;
+				m_hasSavedCssPick = true;
+				m_pendingSaveCssPick = true;
+			}
+
+			void FlushPendingCssPickIfNeeded()
+			{
+				if (!m_pendingSaveCssPick || !m_hasSavedCssPick)
+					return;
+				m_pendingSaveCssPick = false;
+				(void)smash4_online::persistence::save_css_pick(
+					m_host.online_dir(), m_session.user_identity().uid_str, m_savedCssPick);
+			}
+
+			void SeedSavedCssPickIfNeeded()
+			{
+				if (!m_hasSavedCssPick || m_seededCssSlot || m_savedCssPick.fighter_id == 0xFFu)
+					return;
+				if (!m_glue.cssLayoutBuilt.load(std::memory_order_acquire))
+					return;
+				const uint32_t sb = smash4_online::guest_layout::kAddrLocalCssBlock;
+				if (!memory_isAddressRangeAccessible(sb, 0x24u))
+					return;
+				m_seededCssSlot = true;
+				if (m_host.read_u8(sb + 0x1Au) == 0xFFu)
+				{
+					WriteGuestU8(sb + 0x1Au, m_savedCssPick.fighter_id);
+					WriteGuestU8(sb + 0x1Cu, m_savedCssPick.costume_id);
+					WriteGuestU8(sb + 0x1Eu, smash4_online::guest_layout::kCssKindHuman);
+					WriteGuestU8(sb + 0x1Fu, m_savedCssPick.fighter_id);
+					WriteGuestU8(sb + 0x20u, m_savedCssPick.costume_id);
+				}
+			}
+
+			void DrainConfirmedReplayFrames()
+			{
+				if (!m_armed || !m_transport.IsConnected())
+					return;
+				if (m_session.phase() != smash4_online::SessionPhase::kInMatch)
+				{
+					if (!Rollback::IsSessionRunning())
+						m_lastRecordedReplayFrame = -1;
+					return;
+				}
+				const int32_t conf = m_transport.ConfirmedFrame();
+				if (conf < 0)
+					return;
+				if (conf < m_lastRecordedReplayFrame)
+					m_lastRecordedReplayFrame = -1;
+
+				const uint8_t numPlayers = static_cast<uint8_t>(std::clamp(m_transport.NumPlayers(), 2, wiiunet::kMaxPlayers));
+				const uint64_t syncHash = Rollback::GetCachedMatchRamHash();
+				std::array<wiiunet::smash4::Smash4Pad, wiiunet::kMaxPlayers> pads{};
+				std::array<uint8_t, wiiunet::kMaxPlayers> flags{};
+				uint32_t inputCrc = 0u;
+				while (m_lastRecordedReplayFrame < conf)
+				{
+					const int32_t f = m_lastRecordedReplayFrame + 1;
+					if (!m_transport.GetConfirmedFramePads(f, pads, flags, inputCrc))
+					{
+						if (conf - f > 64)
+						{
+							m_lastRecordedReplayFrame = conf - 64;
+							continue;
+						}
+						break;
+					}
+					std::array<smash4_online::ReplaySlotInput, wiiunet::kMaxPlayers> slots{};
+					for (uint8_t s = 0u; s < numPlayers && s < wiiunet::kMaxPlayers; ++s)
+					{
+						slots[s].pad = pads[s];
+						slots[s].input_flags = flags[s];
+					}
+					const uint32_t gameplayCrc = (f == conf) ? m_session.compute_gameplay_checksum(f) : 0u;
+					m_session.on_confirmed_frame(f, slots, syncHash, gameplayCrc, gameplayCrc != 0u, numPlayers);
+					m_lastRecordedReplayFrame = f;
+				}
 			}
 
 			void FlushCompletedReplayIfNeeded()
@@ -3276,6 +3528,20 @@ namespace ForGloryOnline
 			size_t m_lastFlushedReplaySize = 0u;
 			uint64_t m_lastFlushedReplayHash = 0u;
 			std::string m_lastFlushedReplayPath;
+			int32_t m_lastRecordedReplayFrame = -1;
+
+			struct PendingSaveRestore
+			{
+				uint8_t* guestPtr = nullptr;
+				std::vector<std::pair<size_t, std::vector<uint8_t>>> spans;
+			};
+			std::mutex m_saveRestoreMtx;
+			std::unordered_map<const void*, PendingSaveRestore> m_pendingSaveRestores;
+			smash4_online::persistence::SavedCssPick m_savedCssPick{};
+			bool m_hasSavedCssPick = false;
+			bool m_pendingSaveCssPick = false;
+			bool m_seededCssSlot = false;
+			std::vector<std::string> m_recentDirectCodes;
 		};
 	} // namespace
 

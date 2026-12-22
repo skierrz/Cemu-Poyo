@@ -9,6 +9,7 @@
 // transparently over Direct IPv4/IPv6 P2P or an authenticated Regional Relay
 // (supporting strict IP privacy when RelayPolicy::kRelayOnly is requested).
 
+#include "wiiunet/loop_watch.h"
 #include "wiiunet/nat_traversal.h"
 #include "wiiunet/transport.h"
 
@@ -174,6 +175,17 @@ bool verify_sm4r_relay_token(uint64_t presented_token,
                              std::string_view current_secret,
                              std::string_view prev_secret = {});
 
+// Deterministically derives a non-zero 64-bit pairwise ConnectToken for a slot pair
+// from MatchFound fields (FNV-1a 64-bit, symmetric in (slot_a, slot_b), clamped >= 1).
+uint64_t derive_peer_connect_token(uint32_t match_id,
+                                   uint64_t match_connect_token,
+                                   uint8_t slot_a,
+                                   uint32_t ext_ipv4_a_be,
+                                   uint16_t ext_port_a,
+                                   uint8_t slot_b,
+                                   uint32_t ext_ipv4_b_be,
+                                   uint16_t ext_port_b);
+
 // Binary SM4R wire codec (little-endian, strictly bounds- and CRC-checked).
 bool encode_relay_packet(const RelayPacket& pkt, std::vector<uint8_t>& out);
 bool decode_relay_packet(const uint8_t* data, size_t len, RelayPacket& out);
@@ -252,6 +264,14 @@ struct RelayConfig {
     uint32_t relay_failover_quiet_ms = 1200;    // Fail over to next warm backup relay if active relay goes silent > this window
     uint32_t relay_register_timeout_ms = 600;   // Promote backup relay if primary fails to ACK registration within this window
     uint32_t happy_eyeballs_v4_headstart_ms = 250; // RFC 8305 IPv4 headstart when IPv6 connects first in kAuto
+    // DS-Lite AFTR peer-first holdback (BrawlOnline #800): when true, suppress outbound IPv4
+    // punches to WAN peers until any peer packet arrives or peer_first_wait_ms elapses
+    // (strictly inside direct_prefer_ms=1200ms; 0 ms added to relay fallback; IPv6 unaffected).
+    bool carrier_changed_port_dslite = false;
+    uint32_t peer_first_wait_ms = 1000u;
+    // Mandatory lead gap after IP_TTL=2 router-opener before first real WAN IPv4 kPunch (BrawlOnline #739).
+    // Strictly skipped on loopback, RFC1918 LAN, and IPv6.
+    uint32_t open_router_lead_ms = 100u;
 };
 
 struct RelayStats {
@@ -278,6 +298,9 @@ struct RelayStats {
     uint64_t relay_failovers = 0;
     uint64_t relay_token_refreshes = 0;
     uint32_t active_relay_index = 0;
+    // NAT-punching diagnostics (ConnectToken multi-IP CGNAT & TTL=2 router opener):
+    uint64_t cgnat_ip_change_accepts = 0;
+    uint64_t ttl2_opener_packets = 0;
 };
 
 class RelayClient {
@@ -300,6 +323,20 @@ public:
 
     // Runs one non-blocking I/O & timer tick (usable directly in single-thread tests).
     void poll_once(uint64_t now_us);
+
+    // Optional non-owning LoopWatch polled on the RelayClient I/O thread every 100 ms
+    // and notified on valid remote network RX (pass nullptr to detach before destroying watch).
+    void attach_loop_watch(LoopWatch* watch);
+
+    // Deterministic single-threaded test helper: injects one raw SM4R IPv4 datagram
+    // from an explicit (src_ipv4_be, src_port) through the exact production RX & route path.
+    void inject_inbound_v4_for_test(const uint8_t* data,
+                                    size_t len,
+                                    uint32_t src_ipv4_be,
+                                    uint16_t src_port,
+                                    uint64_t now_us);
+
+    uint64_t opened_at_us() const;
 
     // Waits until every remote peer slot has an active route (Direct P2P or Regional Relay).
     bool wait_ready(uint32_t timeout_ms);
