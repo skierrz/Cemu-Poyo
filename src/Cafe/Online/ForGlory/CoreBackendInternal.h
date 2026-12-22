@@ -136,6 +136,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 
 		bool ConnectPreMatch(uint64_t timeoutMs);
 		void DisconnectHandover() noexcept;
+		void SetLocalAppBlob(const uint8_t* data, size_t len) noexcept;
+		bool GetPeerAppBlob(int slot, std::vector<uint8_t>& out) const noexcept;
 		bool ResetForNextMatch(uint32_t nextMatchIndex, uint64_t nextMatchSeed, bool isSaltyRunback);
 		bool SendSetupAction(uint8_t actionKind, uint8_t targetSlot, std::span<const uint8_t> payload, uint32_t matchIndex);
 		size_t DrainSetupActions(std::vector<smash4_online::ReceivedSetupAction>& out);
@@ -193,6 +195,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 		uint32_t m_gcLocalPort = 0u;
 		std::string m_remoteName;
 		std::string m_remoteCode;
+		wiiunet::AppBlob m_pendingLocalAppBlob{};
 		bool m_savedFrame0 = false;
 	};
 

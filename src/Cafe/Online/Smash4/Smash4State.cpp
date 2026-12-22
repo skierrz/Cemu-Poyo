@@ -94,6 +94,7 @@ namespace Smash4Online::Detail
 	MatchSetup g_queuedSetup{};
 	uint8_t g_rememberedFighterId = 4u; // Mario CSS ID 4 (never Mii Brawler 0)
 	uint8_t g_rememberedCostumeId = 0;
+	uint32_t g_rememberedMiiSlot = 0xFFFFFFFFu;
 	bool g_hasRememberedPick = false;
 	bool g_restoredPickThisVisit = false;
 	bool g_restoredPickActive = false;

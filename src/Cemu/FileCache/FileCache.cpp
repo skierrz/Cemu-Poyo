@@ -88,6 +88,7 @@ private:
 #define FILECACHE_FILETABLE_FREE_NAME		0ULL
 
 constexpr uint32 kFileCacheMaxEntrySize = 256u * 1024u * 1024u;
+constexpr uint64 kFileCacheMaxTotalBytes = 512ull * 1024ull * 1024ull;
 
 FileCache* FileCache::Create(const fs::path& path, uint32 extraVersion)
 {
@@ -485,6 +486,22 @@ void FileCache::_addFileInternal(uint64 name1, uint64 name2, const uint8* fileDa
 		// retry in case of collision
 		if (hasCollision == false)
 			break;
+	}
+	// Enforce a hard total-file size cap for non-file-table entries so shader/pipeline
+	// caches never grow without bound on disk.
+	const bool isFileTableEntry = (name1 == FILECACHE_FILETABLE_NAME1 && name2 == FILECACHE_FILETABLE_NAME2);
+	if (!isFileTableEntry &&
+	    (static_cast<uint64>(this->dataOffset) + static_cast<uint64>(currentStartOffset) + static_cast<uint64>(rawSize)) > kFileCacheMaxTotalBytes)
+	{
+		static std::atomic_bool s_loggedTotalCap{ false };
+		if (!s_loggedTotalCap.exchange(true, std::memory_order_relaxed))
+		{
+			cemuLog_log(LogType::Force, "FileCache reached {} MiB total size cap; skipping further cache appends",
+				kFileCacheMaxTotalBytes / (1024ull * 1024ull));
+		}
+		if (isCompressed)
+			free(rawData);
+		return;
 	}
 	// update file table entry
 	this->fileTableEntries[entryIndex].name1 = name1;

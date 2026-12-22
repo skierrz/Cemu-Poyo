@@ -323,10 +323,13 @@ namespace Smash4Online::Detail
 	void PrepareAndEnterNativeRules()
 	{
 		RoomRulesConfig cfg{};
+		g_btn08Widget.store(0u, std::memory_order_release);
 		{
 			std::lock_guard lk(g_mtx);
 			cfg = g_roomRules;
 			g_onCssLive = false;
+			g_btn08LastRepurposedWidget = 0u;
+			g_btn08LastRepurposedLine2.clear();
 		}
 		WriteRoomRulesToAppState(cfg);
 		g_inNativeRuleFlow.store(true, std::memory_order_release);

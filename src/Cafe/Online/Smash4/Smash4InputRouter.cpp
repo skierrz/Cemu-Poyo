@@ -461,7 +461,7 @@ namespace Smash4Online
 		if (code.empty())
 		{
 			std::lock_guard lk(g_mtx);
-			g_codePromptError = (kind == CodePromptKind::JoinRoomCode) ? "Enter a 4-letter room code."
+			g_codePromptError = (kind == CodePromptKind::JoinRoomCode) ? "Enter a 6-character room code."
 				: ((kind == CodePromptKind::RulesetCode) ? "Enter a 6-letter ruleset code." : "Enter a connect code (e.g. ABCD#123).");
 			return;
 		}

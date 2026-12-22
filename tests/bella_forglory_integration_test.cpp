@@ -21,6 +21,7 @@ namespace fs = std::filesystem;
 
 #include "smash4_online/host.h"
 #include "smash4_online/matchmaking_client.h"
+#include "smash4_online/mii_sync.h"
 #include "smash4_online/plugins/mod_ruleset_plugin.h"
 #include "smash4_online/replay_format.h"
 #include "smash4_online/save_unlock_plugin.h"
@@ -906,7 +907,7 @@ namespace
 
 			BrawlOnlineCore::RoomRequestRulesetList();
 			const auto rulesets = BrawlOnlineCore::RoomGetRulesetList();
-			BFG_CHECK(rulesets.size() >= 6u);
+			BFG_CHECK(rulesets.size() >= 5u);
 			bool saw1v1 = false;
 			bool saw2v2 = false;
 			bool saw4xm = false;
@@ -918,7 +919,8 @@ namespace
 				if (entry.code == "4XM1V1") saw4xm = true;
 				if (entry.code == "CUSTOM2V2") sawCustom = true;
 			}
-			BFG_CHECK(saw1v1 && saw2v2 && saw4xm && sawCustom);
+			// Vanilla catalog must strictly exclude 4xM rulesets (INV-S5.1b).
+			BFG_CHECK(saw1v1 && saw2v2 && !saw4xm && sawCustom);
 
 			// Create a room as host and apply the custom 2v2 ruleset.
 			BFG_CHECK(BrawlOnlineCore::RoomCreate(true, true));
@@ -1354,16 +1356,21 @@ namespace
 				static_cast<int>(wire.size()), 0, reinterpret_cast<const sockaddr*>(&toAddr), sizeof(toAddr));
 		};
 
+		std::array<uint8_t, 32> mod4xmManifest{};
+		mod4xmManifest.fill(0x4Du);
 		ForGloryOnline::CoreBackend::SetActive(true);
-		ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+		ForGloryOnline::CoreBackend::SetActiveManifestSha256(mod4xmManifest);
 		BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", mmPort, "https://4glory.gg", {});
 
-		// Verify 4xM Ruleset built-in catalog entries + RoomCreate(4-slot 2v2).
+		// Verify 4xM Ruleset built-in catalog entries (strictly isolated from Vanilla) + RoomCreate(4-slot 2v2).
 		BrawlOnlineCore::RoomRequestRulesetList();
 		const auto rulesets = BrawlOnlineCore::RoomGetRulesetList();
 		auto it4xm = std::find_if(rulesets.begin(), rulesets.end(),
 			[](const auto& r) { return r.code == "4XM1V1"; });
+		auto itVanilla = std::find_if(rulesets.begin(), rulesets.end(),
+			[](const auto& r) { return r.code == "4GLORY1V1"; });
 		BFG_CHECK(it4xm != rulesets.end());
+		BFG_CHECK(itVanilla == rulesets.end());
 		BFG_CHECK(it4xm->name == "4xM Ruleset (4s/8m Bo3)");
 		BFG_CHECK(it4xm->bestOf == 3u);
 
@@ -1444,11 +1451,13 @@ namespace
 			f << R"({"code":"VANLOCAL","name":"Vanilla Local Draft","game":"smash4","rules":{"stocks":2,"timeMinutes":6},"stages":{"starters":[1,2,20,29,30],"counterpicks":[39,48],"bans":1,"dsr":true}})";
 		}
 		// Under Vanilla manifest, VANLOCAL loads and XMLOCAL is isolated out!
+		ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
 		BrawlOnlineCore::RoomRequestRulesetList();
 		{
 			const auto vanList = BrawlOnlineCore::RoomGetRulesetList();
 			BFG_CHECK(std::any_of(vanList.begin(), vanList.end(), [](const auto& r) { return r.code == "VANLOCAL"; }));
 			BFG_CHECK(std::none_of(vanList.begin(), vanList.end(), [](const auto& r) { return r.code == "XMLOCAL"; }));
+			BFG_CHECK(std::none_of(vanList.begin(), vanList.end(), [](const auto& r) { return r.code == "4XM1V1"; }));
 		}
 		// Switch to 4xM manifest -> XMLOCAL loads and VANLOCAL is isolated out!
 		ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::plugins::mod_ruleset_v304::kCanonical4xm182Manifests[0]);
@@ -1510,34 +1519,110 @@ namespace
 		wiiunet::udp::close_sock(mockMm);
 		fs::remove_all(tmpDir, ec);
 	}
+
+	// 8. CoreBackend .sm4rep v2 S4MT Mii replay round-trip + WiiuNet localAppBlob S4M2 config wiring.
+	void TestMiiReplayS4mtAndHandshakeBlob()
+	{
+		namespace fs = std::filesystem;
+		const fs::path tmpDir = fs::temp_directory_path() / "cemu_bella_forglory_mii_replay_test";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+
+		ForGloryOnline::CoreBackend::SetActive(true);
+		BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", 43997u, "https://4glory.gg", {});
+
+		smash4_online::CustomMiiSyncRecord mii0{};
+		BFG_CHECK(smash4_online::build_default_custom_mii_sync_record(smash4_online::kMiiClassBrawler, mii0));
+		mii0.hat_id = 21u;
+		mii0.outfit_id = 44u;
+		mii0.voice = 3u;
+		BFG_CHECK(smash4_online::apply_mii_size_to_store_data(
+			mii0.ffl_store_data.data(), mii0.ffl_store_data.size(), 92u, 38u));
+		mii0.flags |= smash4_online::kMiiSyncFlagCustomSize;
+		const std::string hex0 = smash4_online::bytes_to_lower_hex(mii0.ffl_store_data.data(), mii0.ffl_store_data.size());
+
+		// Verify SetLocalHandshakeAppBlob accepts canonical S4M2 blob cleanly.
+		std::vector<uint8_t> appBlob;
+		BFG_CHECK(smash4_online::encode_handshake_app_blob(nullptr, &mii0, appBlob, true));
+		ForGloryOnline::CoreBackend::SetLocalHandshakeAppBlob(appBlob.data(), appBlob.size());
+		ForGloryOnline::CoreBackend::SetLocalHandshakeAppBlob(nullptr, 0u);
+
+		BrawlOnlineCore::ReplaySessionMeta meta{};
+		meta.matchId = "mii-replay-test";
+		meta.gameNumber = 1u;
+		meta.infoJson = R"({"matchId":"mii-replay-test","game":1})";
+		meta.setupJson = std::string(
+			R"({"stageId":1,"stageForm":0,"stockCount":2,"timeMinutes":6,"teamBattle":false,"teamAttack":true,)"
+			R"("allowCustomMiiSize":true,"customSpecialsEnabled":true,"gcSlotMask":3,"matchSeed":"987654321","players":[)"
+			R"({"slot":0,"active":true,"isCpu":false,"fighterId":1,"costumeId":0,"teamId":0,"nametag":"MiiP1","hasKeyConfig":false,"mii":{)"
+			R"("miiClass":0,"voice":3,"hatId":21,"outfitId":44,"favColor":0,"customSize":true,"specials":[2,1,0,2],"storeDataHex":")") +
+			hex0 +
+			R"("}},{"slot":1,"active":true,"isCpu":false,"fighterId":4,"costumeId":0,"teamId":0,"nametag":"MarioP2","hasKeyConfig":false}]})";
+		BFG_CHECK(BrawlOnlineCore::ReplayBeginGame(meta));
+
+		BrawlOnlineCore::ReplayFrameRecord fr{};
+		fr.frame = 0u;
+		fr.portsMask = 0x03u;
+		fr.checksum = 0x13579BDFu;
+		fr.padSlots[0][0] = 'S';
+		fr.padSlots[0][1] = 1u;
+		fr.padSlots[1][0] = 'S';
+		fr.padSlots[1][1] = 1u;
+		BrawlOnlineCore::ReplayRecordFrame(fr);
+		BrawlOnlineCore::ReplayEndGame(R"({"aborted":false,"lastFrame":0})", 0u);
+
+		bool rec = false;
+		std::string savedPath;
+		uint32_t frames = 0u;
+		uint32_t spChunks = 0u;
+		BrawlOnlineCore::ReplayGetStats(rec, savedPath, frames, spChunks);
+		BFG_CHECK(!rec && !savedPath.empty() && frames == 1u);
+
+		BrawlOnlineCore::LoadedReplay loaded{};
+		std::string loadErr;
+		BFG_CHECK(BrawlOnlineCore::ReplayLoadForPlayback(savedPath, loaded, loadErr));
+		BFG_CHECK(loaded.frames.size() == 1u);
+		BFG_CHECK(loaded.setupJson.find("\"allowCustomMiiSize\":true") != std::string::npos);
+		BFG_CHECK(loaded.setupJson.find(hex0) != std::string::npos);
+		BFG_CHECK(loaded.setupJson.find("\"hatId\":21") != std::string::npos);
+		BFG_CHECK(loaded.setupJson.find("\"outfitId\":44") != std::string::npos);
+
+		BrawlOnlineCore::Shutdown();
+		ForGloryOnline::CoreBackend::SetActive(false);
+		fs::remove_all(tmpDir, ec);
+	}
 } // namespace
 
 int main()
 {
 	try
 	{
-		std::printf("[1/6] TestDynamicScratchArenaNo4xmOverlap...\n");
+		std::printf("[1/8] TestDynamicScratchArenaNo4xmOverlap...\n");
 		std::fflush(stdout);
 		TestDynamicScratchArenaNo4xmOverlap();
-		std::printf("[2/6] TestOnlineMenuChromeAndRankedDenialPolicy...\n");
+		std::printf("[2/8] TestOnlineMenuChromeAndRankedDenialPolicy...\n");
 		std::fflush(stdout);
 		TestOnlineMenuChromeAndRankedDenialPolicy();
-		std::printf("[3/6] TestForGloryCoreBackendContract...\n");
+		std::printf("[3/8] TestForGloryCoreBackendContract...\n");
 		std::fflush(stdout);
 		TestForGloryCoreBackendContract();
-		std::printf("[4/6] TestModRulesetAndSaveUnlockDiskWriteSanitizer...\n");
+		std::printf("[4/8] TestModRulesetAndSaveUnlockDiskWriteSanitizer...\n");
 		std::fflush(stdout);
 		TestModRulesetAndSaveUnlockDiskWriteSanitizer();
-		std::printf("[5/6] TestHardeningP0P1Invariants...\n");
+		std::printf("[5/8] TestHardeningP0P1Invariants...\n");
 		std::fflush(stdout);
 		TestHardeningP0P1Invariants();
-		std::printf("[6/7] TestStubbedRoomTransportAnd2v2Doubles...\n");
+		std::printf("[6/8] TestStubbedRoomTransportAnd2v2Doubles...\n");
 		std::fflush(stdout);
 		TestStubbedRoomTransportAnd2v2Doubles();
-		std::printf("[7/7] TestHostRoomSlotSyncAnd4xmRuleset...\n");
+		std::printf("[7/8] TestHostRoomSlotSyncAnd4xmRuleset...\n");
 		std::fflush(stdout);
 		TestHostRoomSlotSyncAnd4xmRuleset();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 7 SUITES PASSED\n");
+		std::printf("[8/8] TestMiiReplayS4mtAndHandshakeBlob...\n");
+		std::fflush(stdout);
+		TestMiiReplayS4mtAndHandshakeBlob();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 8 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

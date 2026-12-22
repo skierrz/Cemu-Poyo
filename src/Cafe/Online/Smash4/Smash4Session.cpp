@@ -489,8 +489,8 @@ namespace Smash4Online
 		}
 		else if (out.codePrompt == CodePromptKind::JoinRoomCode)
 		{
-			out.codePromptTitle = "JOIN ROOM - 4-LETTER CODE";
-			out.codePromptHint = "Enter 4-letter room code (no vowels or Y, e.g. KFQB)";
+			out.codePromptTitle = "JOIN ROOM - ROOM CODE";
+			out.codePromptHint = "Enter 6-character room code (e.g. BMEMY7)";
 		}
 		else if (out.codePrompt == CodePromptKind::RoomRulesModal)
 		{
@@ -1822,12 +1822,22 @@ namespace Smash4Online
 				RestoreOfflineRulesIfSaved();
 				CloseS4pgSocket();
 				CloseS4cpSocket();
+				g_btn08Widget.store(0u, std::memory_order_release);
 				{
 					std::lock_guard lk(g_mtx);
 					g_onlineCssSession = false;
 					g_onCssLive = false;
 					g_cssAutoJoinedThisEntry = false;
 					g_cssUpdateFrame = 0;
+					g_btn08LastRepurposedWidget = 0u;
+					g_btn08LastRepurposedLine2.clear();
+					g_panelNothingCtrWidgets.fill(0u);
+					g_panelNothingCtrCount = 0u;
+					g_panelWinWidgets.fill(0u);
+					g_panelWinCount = 0u;
+					g_panelLastWins.fill(0xFFFFu);
+					g_panelNametagObj.fill(0u);
+					g_panelLumenDoc = 0u;
 					g_lastRoomLocalSlot = -1;
 					g_roomSlotTransitionFrame = 0;
 					g_panelP1McForced = false;
@@ -1880,6 +1890,8 @@ namespace Smash4Online
 			const bool menuSettled = (g_sceneMgrThis >= 0x01000000u && curScene == "MenuButtonSequenceScene");
 			const bool fgReadyForLauncherTransition =
 				(g_pendingReplaceSceneNameVa.load(std::memory_order_acquire) == 0u) &&
+				!g_pendingMenuSeqToCss.load(std::memory_order_acquire) &&
+				!g_pendingMenuViewExit.load(std::memory_order_acquire) &&
 				(curScene != "MeleeLocalSequenceScene") &&
 				(menuSettled || cssSettled || (!IsForGloryMode() && onCss && liveCssFrames >= 25u));
 			if (!g_launcherSeqInitialized)
@@ -2092,6 +2104,10 @@ namespace Smash4Online
 					g_roomLocalReady = false;
 					g_onlineCssLock = false;
 					g_onlineCssTransientError.clear();
+					g_charPickActive = false;
+					g_charPickMyLocked = false;
+					g_charPickPeerLocked = false;
+					g_charPickPeerName.clear();
 				}
 				if (ho.mode == BrawlOnlineCore::SearchMode::Ranked && BrawlOnlineCore::IsAvailable() && g_coreInited)
 					BrawlOnlineCore::RankedOnSessionStart(ho);
@@ -2667,8 +2683,14 @@ namespace Smash4Online
 					g_hasActiveHandover = false;
 					g_activeHandover = {};
 					g_pendingReenterStageSelectAfterCss = false;
+					g_charPickActive = false;
+					g_charPickMyLocked = false;
+					g_charPickPeerLocked = false;
+					g_charPickPeerName.clear();
 				}
 			}
+			if (!bo3NextGame && clearHandover)
+				CloseS4cpSocket();
 			if (!bo3NextGame && clearHandover && BrawlOnlineCore::IsAvailable() && g_coreInited)
 				BrawlOnlineCore::StageSetupEnd();
 			Rollback::DisengageGameplayMatchRollback();

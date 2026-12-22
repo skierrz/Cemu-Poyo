@@ -11,6 +11,7 @@
 //   5. RankedSssPlugin (16:9 Hero-Preview Ranked SSS + RankedOpponentVisibility)
 
 #include "smash4_online/guest_layout.h"
+#include "smash4_online/mii_sync.h"
 #include "smash4_online/plugins/online_menu_plugin.h"
 #include "smash4_online/wave1_policy.h"
 
@@ -209,4 +210,17 @@ namespace ForGloryOnline::Extensions
 	bool TryHandleRankedSssHook(uint32_t va, PoyoBridge::GuestHookContext& ctx,
 	                            PoyoBridge::GuestHookAction& outAction) noexcept;
 	bool TryHandleRankedSssMsbt(PoyoBridge::GuestHookContext& ctx) noexcept;
+
+	// ---- Mii Fighter runtime helpers (clean-room FFL DBs, BYOF FFLGetAdditionalInfo fallback, GuestMiiManager) ----
+	bool ReadLocalCssMii(uint32_t cssSlot,
+	                     uint8_t fighterId,
+	                     bool allowCustomSize,
+	                     smash4_online::CustomMiiSyncRecord& outRecord,
+	                     std::array<uint8_t, 4>& outSpecials) noexcept;
+
+	bool InjectGuestMiiManagerSlots(const std::array<bool, 8>& active,
+	                                const std::array<uint8_t, 8>& fighterIds,
+	                                const std::array<bool, 8>& hasMii,
+	                                const std::array<smash4_online::CustomMiiSyncRecord, 8>& miis,
+	                                bool allowCustomSize) noexcept;
 } // namespace ForGloryOnline::Extensions

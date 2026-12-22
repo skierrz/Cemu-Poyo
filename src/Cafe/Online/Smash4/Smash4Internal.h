@@ -321,6 +321,7 @@ namespace Smash4Online::Detail
 	extern MatchSetup g_queuedSetup;
 	extern uint8_t g_rememberedFighterId;
 	extern uint8_t g_rememberedCostumeId;
+	extern uint32_t g_rememberedMiiSlot;
 	extern bool g_hasRememberedPick;
 	extern bool g_restoredPickThisVisit;
 	extern bool g_restoredPickActive;
@@ -674,7 +675,7 @@ namespace Smash4Online::Detail
 	void PlayUiSfx(PoyoBridge::GuestHookContext& ctx, uint32_t seCode) noexcept;
 	void WriteRawUtf16Be(uint32_t dstVa, std::string_view utf8, size_t maxChars) noexcept;
 	void PrepareSlotEntry92(uint8_t* dst, int slotIdx, bool isLocalHeldEmpty, uint8_t kind,
-	                        uint8_t fid, uint8_t cid, uint8_t team) noexcept;
+	                        uint8_t fid, uint8_t cid, uint8_t team, uint32_t miiSlot = 0xFFFFFFFFu) noexcept;
 	uint32_t WriteMsbtPoolUtf16Be(uint32_t slotIdx, std::string_view utf8) noexcept;
 	uint32_t LookupMsbtOverrideGuestVa(uint32_t labelPtr) noexcept;
 	void SeedDefaultBrawlOnlineMsbtOverrides();
@@ -682,6 +683,7 @@ namespace Smash4Online::Detail
 	void DrainAndPollNativePopup(PoyoBridge::GuestHookContext& ctx) noexcept;
 	void UpdateSceneNameFromGuestArg(uint32_t strPtr) noexcept;
 	void HidePanelNothingCtrNative(PoyoBridge::GuestHookContext& ctx, uint32_t w) noexcept;
+	uint32_t ResolveBtn08WidgetFromCssScene(uint32_t cssThis) noexcept;
 	void ApplyNativeBtn08Repurpose(PoyoBridge::GuestHookContext& ctx, uint32_t widgetVa, const std::string& line2Utf8) noexcept;
 	bool ShouldHidePanelPrompt(int slotIdx, bool inRoom);
 	PoyoBridge::GuestHookAction HookReturnZero(PoyoBridge::GuestHookContext& ctx, void*) noexcept;

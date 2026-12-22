@@ -373,7 +373,7 @@ namespace
 		const char* descs[3] = {
 			"Connect to a friend using their connect code",
 			"Host a 2-4 player rollback room",
-			"Enter a 4-letter code to join a friend's room",
+			"Enter a 6-character code to join a friend's room",
 		};
 		const ImU32 accents[3] = { pal.accentUnranked, pal.accentAmber, pal.accentBlue };
 
@@ -1183,7 +1183,7 @@ namespace
 		{
 			const float secsLeft = std::max(0.0f, static_cast<float>(s4.desyncCountdownFrames) / 60.0f);
 			std::snprintf(subBuf, sizeof(subBuf),
-				(s4.desyncRecoveryCount < 3u) ? "Replaying game in %.1fs..." : "Match cancelled — returning in %.1fs...",
+				(s4.desyncRecoveryCount < 3u) ? "Replaying game in %.1fs..." : "Match cancelled - returning in %.1fs...",
 				secsLeft);
 		}
 		else

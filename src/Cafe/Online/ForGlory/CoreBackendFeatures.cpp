@@ -1,4 +1,5 @@
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+#include "smash4_online/mii_sync.h"
 
 #include <picojson.h>
 
@@ -543,6 +544,11 @@ namespace ForGloryOnline::CoreBackend
 				}
 				if (bl("teamAttack", true))
 					ms.ruleset_bits |= smash4_online::kRuleTeamAttack;
+				if (bl("allowCustomMiiSize", false))
+					ms.ruleset_bits |= smash4_online::kRuleCustomMiiSize;
+				if (bl("customSpecialsEnabled", false))
+					ms.ruleset_bits |= smash4_online::kRuleCustomsOn;
+				const bool allowCustomMiiSize = (ms.ruleset_bits & smash4_online::kRuleCustomMiiSize) != 0u;
 				ms.match_index = meta.gameNumber;
 				ms.set_game_number = static_cast<uint8_t>(std::clamp<uint32_t>(meta.gameNumber, 1u, smash4_online::kMatchSetupMaxSetGameNumber));
 				ms.mod_manifest_sha256 = Detail::g_activeManifestSha256;
@@ -603,6 +609,52 @@ namespace ForGloryOnline::CoreBackend
 						if (auto pit = po.find("nametag"); pit != po.end() && pit->second.is<std::string>())
 							rpm.display_name = pit->second.get<std::string>();
 						rm.players.push_back(std::move(rpm));
+
+						if (auto mit = po.find("mii"); mit != po.end() && mit->second.is<picojson::object>())
+						{
+							const auto& mo = mit->second.get<picojson::object>();
+							auto mnum = [&](const char* k, double d) -> double {
+								auto it2 = mo.find(k);
+								return (it2 != mo.end() && it2->second.is<double>()) ? it2->second.get<double>() : d;
+							};
+							auto mbl = [&](const char* k, bool d) -> bool {
+								auto it2 = mo.find(k);
+								return (it2 != mo.end() && it2->second.is<bool>()) ? it2->second.get<bool>() : d;
+							};
+							if (auto hit = mo.find("storeDataHex"); hit != mo.end() && hit->second.is<std::string>())
+							{
+								smash4_online::SlotMiiEntry sme{};
+								sme.slot = static_cast<uint8_t>(slot);
+								if (smash4_online::hex_to_bytes_exact(
+								        hit->second.get<std::string>(),
+								        sme.record.ffl_store_data.data(),
+								        sme.record.ffl_store_data.size()))
+								{
+									sme.record.mii_class = static_cast<uint8_t>(mnum(
+										"miiClass",
+										(mp.fighter_id >= 1u && mp.fighter_id <= 3u) ? static_cast<double>(mp.fighter_id - 1u) : 0.0));
+									sme.record.voice = static_cast<uint8_t>(mnum("voice", 0.0));
+									sme.record.hat_id = static_cast<uint16_t>(mnum("hatId", 0.0));
+									sme.record.outfit_id = static_cast<uint16_t>(mnum("outfitId", 0.0));
+									sme.record.fav_color = static_cast<uint8_t>(mnum("favColor", 0.0));
+									sme.record.flags = mbl("customSize", false) ? smash4_online::kMiiSyncFlagCustomSize : 0u;
+									if (auto sit = mo.find("specials"); sit != mo.end() && sit->second.is<picojson::array>())
+									{
+										const auto& sarr = sit->second.get<picojson::array>();
+										for (size_t si = 0u; si < 4u && si < sarr.size(); ++si)
+										{
+											if (sarr[si].is<double>())
+											{
+												const int v = static_cast<int>(sarr[si].get<double>());
+												sme.specials[si] = (v >= 0 && v <= 2) ? static_cast<uint8_t>(v) : 0u;
+											}
+										}
+									}
+									if (smash4_online::sanitize_custom_mii_sync_record(sme.record, allowCustomMiiSize))
+										rm.mii_entries.push_back(std::move(sme));
+								}
+							}
+						}
 					}
 				}
 				if (ms.players.size() >= 2u)
@@ -783,6 +835,12 @@ namespace ForGloryOnline::CoreBackend
 			const bool teamAttack = parsed.meta.has_match_setup
 				? ((parsed.meta.match_setup.ruleset_bits & smash4_online::kRuleTeamAttack) != 0u)
 				: true;
+			const bool allowCustomMiiSize = parsed.meta.has_match_setup
+				? ((parsed.meta.match_setup.ruleset_bits & smash4_online::kRuleCustomMiiSize) != 0u)
+				: false;
+			const bool customSpecialsEnabled = parsed.meta.has_match_setup
+				? ((parsed.meta.match_setup.ruleset_bits & smash4_online::kRuleCustomsOn) != 0u)
+				: false;
 			const uint64_t matchSeed = (parsed.meta.match_seed != 0ull)
 				? parsed.meta.match_seed
 				: (parsed.meta.has_match_setup ? parsed.meta.match_setup.match_seed : 0ull);
@@ -793,6 +851,8 @@ namespace ForGloryOnline::CoreBackend
 			o["timeMinutes"] = picojson::value(static_cast<double>(timeMinutes));
 			o["teamBattle"] = picojson::value(teamBattle);
 			o["teamAttack"] = picojson::value(teamAttack);
+			o["allowCustomMiiSize"] = picojson::value(allowCustomMiiSize);
+			o["customSpecialsEnabled"] = picojson::value(customSpecialsEnabled);
 			o["gcSlotMask"] = picojson::value(static_cast<double>(out.portsMask));
 			o["matchSeed"] = picojson::value(std::to_string(matchSeed));
 
@@ -849,6 +909,27 @@ namespace ForGloryOnline::CoreBackend
 				po["hasKeyConfig"] = picojson::value(hasKc);
 				if (hasKc)
 					po["keyConfig"] = picojson::value(Detail::BytesToHexLower(kc.data(), kc.size()));
+				for (const auto& sme : parsed.meta.mii_entries)
+				{
+					if (sme.slot == s)
+					{
+						picojson::object mo;
+						mo["miiClass"] = picojson::value(static_cast<double>(sme.record.mii_class));
+						mo["voice"] = picojson::value(static_cast<double>(sme.record.voice));
+						mo["hatId"] = picojson::value(static_cast<double>(sme.record.hat_id));
+						mo["outfitId"] = picojson::value(static_cast<double>(sme.record.outfit_id));
+						mo["favColor"] = picojson::value(static_cast<double>(sme.record.fav_color));
+						mo["customSize"] = picojson::value(sme.record.has_custom_size());
+						picojson::array spArr;
+						for (uint8_t sp : sme.specials)
+							spArr.emplace_back(static_cast<double>(sp <= 2u ? sp : 0u));
+						mo["specials"] = picojson::value(std::move(spArr));
+						mo["storeDataHex"] = picojson::value(
+							smash4_online::bytes_to_lower_hex(sme.record.ffl_store_data.data(), sme.record.ffl_store_data.size()));
+						po["mii"] = picojson::value(std::move(mo));
+						break;
+					}
+				}
 				parr.emplace_back(std::move(po));
 			}
 			o["players"] = picojson::value(std::move(parr));

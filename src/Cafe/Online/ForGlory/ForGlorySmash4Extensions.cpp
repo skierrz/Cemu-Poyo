@@ -1,6 +1,7 @@
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 
 #include "Cafe/CafeSystem.h"
+#include "Cafe/Filesystem/fsc.h"
 #include "Cafe/HW/Espresso/PoyoBridge.h"
 #include "Cafe/HW/MMU/MMU.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
@@ -13,6 +14,7 @@
 #include "config/ActiveSettings.h"
 
 #include "smash4_online/host.h"
+#include "smash4_online/mii_sync.h"
 #include "smash4_online/plugins/mod_ruleset_plugin.h"
 #include "smash4_online/plugins/ranked_sss_plugin.h"
 #include "smash4_online/save_unlock_plugin.h"
@@ -420,6 +422,190 @@ namespace ForGloryOnline::Extensions
 			std::vector<std::pair<size_t, std::vector<uint8_t>>> spans;
 		};
 
+		// Clean-room read-only in-memory virtual file for empty valid-CRC16 FFL_ODB.dat / FFL_HDB.dat.
+		// Never writes to host disk and never synthesizes copyrighted Nintendo FFLRes*.dat meshes/textures.
+		class CleanFflMemVirtualFile final : public FSCVirtualFile
+		{
+		public:
+			explicit CleanFflMemVirtualFile(std::vector<uint8_t> data)
+				: m_data(std::move(data))
+			{
+			}
+
+			sint32 fscGetType() override { return FSC_TYPE_FILE; }
+
+			uint64 fscQueryValueU64(uint32 id) override
+			{
+				if (id == FSC_QUERY_SIZE)
+					return m_data.size();
+				if (id == FSC_QUERY_WRITEABLE)
+					return 0u;
+				return 0u;
+			}
+
+			uint32 fscReadData(void* buffer, uint32 size) override
+			{
+				if (!buffer || size == 0u || m_seek >= m_data.size())
+					return 0u;
+				const uint64 avail = m_data.size() - m_seek;
+				const uint32 toCopy = static_cast<uint32>(std::min<uint64>(avail, size));
+				std::memcpy(buffer, m_data.data() + m_seek, toCopy);
+				m_seek += toCopy;
+				return toCopy;
+			}
+
+			uint32 fscWriteData(void* buffer, uint32 size) override
+			{
+				if (!buffer || size == 0u || m_seek >= m_data.size())
+					return 0u;
+				const uint64 avail = m_data.size() - m_seek;
+				const uint32 toCopy = static_cast<uint32>(std::min<uint64>(avail, size));
+				std::memcpy(m_data.data() + m_seek, buffer, toCopy);
+				m_seek += toCopy;
+				return toCopy;
+			}
+
+			void fscSetSeek(uint64 seek) override
+			{
+				m_seek = std::min<uint64>(seek, m_data.size());
+			}
+
+			uint64 fscGetSeek() override { return m_seek; }
+
+			void fscSetFileLength(uint64 /*endOffset*/) override {}
+
+		private:
+			std::vector<uint8_t> m_data;
+			uint64 m_seek = 0u;
+		};
+
+		// Mounted at FSC_PRIORITY_PATCH on Mii Maker db/ directories ONLY for missing FFL_{ODB,ODB_OLD,HDB}.dat.
+		// Always yields live to any real user Mii Maker DB present on host mlc01.
+		class CleanFflDbFscDevice final : public fscDeviceC
+		{
+		public:
+			CleanFflDbFscDevice()
+				: m_odb(smash4_online::build_clean_ffl_official_db())
+				, m_hdb(smash4_online::build_clean_ffl_hidden_db())
+			{
+			}
+
+			FSCVirtualFile* fscDeviceOpenByPath(std::string_view path, FSC_ACCESS_FLAG accessFlags, void* ctx, sint32* fscStatus) override
+			{
+				if (!HAS_FLAG(accessFlags, FSC_ACCESS_FLAG::OPEN_FILE) ||
+				    HAS_FLAG(accessFlags, FSC_ACCESS_FLAG::FILE_ALWAYS_CREATE))
+				{
+					*fscStatus = FSC_STATUS_FILE_NOT_FOUND;
+					return nullptr;
+				}
+				while (!path.empty() && (path.front() == '/' || path.front() == '\\'))
+					path.remove_prefix(1u);
+				std::string lower;
+				lower.reserve(path.size());
+				for (char c : path)
+				{
+					if (c == '\\') c = '/';
+					lower.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c);
+				}
+
+				const std::vector<uint8_t>* buf = nullptr;
+				const char* canonicalName = nullptr;
+				if (lower == "ffl_odb.dat")
+				{
+					buf = &m_odb;
+					canonicalName = "FFL_ODB.dat";
+				}
+				else if (lower == "ffl_odb_old.dat")
+				{
+					buf = &m_odb;
+					canonicalName = "FFL_ODB_OLD.dat";
+				}
+				else if (lower == "ffl_hdb.dat")
+				{
+					buf = &m_hdb;
+					canonicalName = "FFL_HDB.dat";
+				}
+				else
+				{
+					*fscStatus = FSC_STATUS_FILE_NOT_FOUND;
+					return nullptr;
+				}
+
+				if (ctx)
+				{
+					const auto* hostDbDir = static_cast<const std::filesystem::path*>(ctx);
+					std::error_code ec;
+					if (std::filesystem::is_regular_file(*hostDbDir / canonicalName, ec))
+					{
+						// Real user Mii Maker DB exists on disk; fall through to FSC_PRIORITY_BASE (HostFS).
+						*fscStatus = FSC_STATUS_FILE_NOT_FOUND;
+						return nullptr;
+					}
+				}
+
+				*fscStatus = FSC_STATUS_OK;
+				return new CleanFflMemVirtualFile(*buf);
+			}
+
+			bool fscDeviceCreateDir(std::string_view, void*, sint32* fscStatus) override
+			{
+				*fscStatus = FSC_STATUS_FILE_NOT_FOUND;
+				return false;
+			}
+			bool fscDeviceRemoveFileOrDir(std::string_view, void*, sint32* fscStatus) override
+			{
+				*fscStatus = FSC_STATUS_FILE_NOT_FOUND;
+				return false;
+			}
+			bool fscDeviceRename(std::string_view, std::string_view, void*, sint32* fscStatus) override
+			{
+				*fscStatus = FSC_STATUS_FILE_NOT_FOUND;
+				return false;
+			}
+
+		private:
+			std::vector<uint8_t> m_odb;
+			std::vector<uint8_t> m_hdb;
+		};
+
+		// Clean-room fallback for FFLGetAdditionalInfo (USA v304 0x0377DC00) when native FFLManager
+		// (*(be32*)0x1044D348) is NULL (no Nintendo FFLRes*.dat in mlc01) and dataSource == 4 (BUFFER).
+		// Delegates untouched to native nn_ffl whenever FFLManager != 0.
+		smash4_online::HookAction HookFflGetAdditionalInfoFallback(smash4_online::GuestCallContext& ctx, void* user) noexcept
+		{
+			auto* host = static_cast<ExtensionsHost*>(user);
+			if (!host || !ctx.gpr || ctx.gpr[4] != 4u)
+				return smash4_online::HookAction::kRunOriginal;
+
+			if (!host->mem().is_accessible(smash4_online::kAddrFflManagerPtr, 4u))
+				return smash4_online::HookAction::kRunOriginal;
+			const uint32_t fflMgr = host->mem().read_be32(smash4_online::kAddrFflManagerPtr);
+			if (fflMgr != 0u)
+				return smash4_online::HookAction::kRunOriginal;
+
+			const uint32_t outVa = ctx.gpr[3];
+			const uint32_t bufVa = ctx.gpr[5];
+			const uint32_t idx = ctx.gpr[6] & 0xFFFFu;
+			const uint64_t srcVa64 = static_cast<uint64_t>(bufVa) +
+			                         static_cast<uint64_t>(idx) * static_cast<uint64_t>(smash4_online::kFflStoreDataSize);
+			if (outVa == 0u || bufVa == 0u || srcVa64 > 0xFFFFFFFFull)
+				return smash4_online::HookAction::kRunOriginal;
+
+			std::array<uint8_t, smash4_online::kFflStoreDataSize> ffl{};
+			if (!host->mem().read_bytes(static_cast<uint32_t>(srcVa64), ffl.data(), ffl.size()))
+				return smash4_online::HookAction::kRunOriginal;
+
+			std::array<uint8_t, smash4_online::kFflAdditionalInfoSize> info{};
+			if (!smash4_online::decode_ffl_store_data_to_additional_info(ffl.data(), ffl.size(), info.data(), info.size()))
+				return smash4_online::HookAction::kRunOriginal;
+
+			if (!host->mem().write_bytes(outVa, info.data(), info.size()))
+				return smash4_online::HookAction::kRunOriginal;
+
+			ctx.gpr[3] = 0u; // FFL_RESULT_OK
+			return smash4_online::HookAction::kReturn;
+		}
+
 		struct ExtensionsState
 		{
 			ExtensionsHost host;
@@ -427,6 +613,9 @@ namespace ForGloryOnline::Extensions
 			smash4_online::plugins::SaveUnlockPlugin saveUnlock;
 			smash4_online::plugins::ModRulesetPlugin modRuleset;
 			smash4_online::plugins::RankedSssPlugin rankedSss;
+			CleanFflDbFscDevice cleanFflDbDevice;
+			std::array<std::filesystem::path, 3> fflDbHostDirs{};
+			std::vector<std::string> mountedFflDbPaths;
 
 			std::atomic<bool> armed{ false };
 			std::atomic<bool> pendingGpuRelease{ false };
@@ -492,6 +681,38 @@ namespace ForGloryOnline::Extensions
 		const bool modRulesActive = st.modRuleset.resolve_from_host_context();
 		st.saveUnlock.set_mod_ruleset_overlay_active(modRulesActive);
 
+		// Mount clean-room empty valid-CRC16 FFL_ODB.dat / FFL_HDB.dat fallbacks ONLY when missing on mlc01
+		// (USA 1004a100, JPN 1004a000, EUR 1004a200). Real user Mii Maker DBs always take priority.
+		{
+			static constexpr std::array<const char*, 3> kMiiMakerLowIds = { "1004a100", "1004a000", "1004a200" };
+			st.mountedFflDbPaths.clear();
+			for (size_t i = 0; i < kMiiMakerLowIds.size(); ++i)
+			{
+				const std::string relDb = std::string("usr/save/00050010/") + kMiiMakerLowIds[i] + "/user/common/db";
+				st.fflDbHostDirs[i] = ActiveSettings::GetMlcPath(relDb);
+				const std::string vfsDb = "/vol/storage_mlc01/" + relDb;
+				if (fsc_mount(vfsDb, "", &st.cleanFflDbDevice, &st.fflDbHostDirs[i], FSC_PRIORITY_PATCH) == FSC_STATUS_OK)
+					st.mountedFflDbPaths.push_back(vfsDb);
+			}
+			std::error_code ec;
+			const auto fflResDir = ActiveSettings::GetMlcPath("sys/title/0005001b/10056000/content");
+			const bool hasFflRes = std::filesystem::is_regular_file(fflResDir / "FFLResHigh.dat", ec) ||
+			                       std::filesystem::is_regular_file(fflResDir / "FFLResMiddle.dat", ec);
+			cemuLog_log(LogType::Force,
+				"[ForGlory:Ext] Mii FFL readiness: hasFflRes={} cleanDbMounts={}",
+				hasFflRes ? 1 : 0, st.mountedFflDbPaths.size());
+		}
+
+		// Install sig4-verified FFLGetAdditionalInfo (0x0377DC00) BYOF fallback hook (no-op when FFLManager != 0).
+		if (st.host.verify_sig4(smash4_online::kVaFflGetAdditionalInfo, smash4_online::kSig4FflGetAdditionalInfo))
+		{
+			(void)st.host.register_hook(
+				smash4_online::kVaFflGetAdditionalInfo,
+				&HookFflGetAdditionalInfoFallback,
+				&st.host,
+				0u);
+		}
+
 		// Install RankedSssPlugin (its 6 unique hooks install on PoyoBridge; the 5 shared VAs
 		// delegate from Smash4StageSelect.cpp via TryHandleRankedSssHook when active).
 		{
@@ -511,6 +732,9 @@ namespace ForGloryOnline::Extensions
 		// Clear armed BEFORE tearing down state so PrepareOverlay/RenderOverlay bail immediately.
 		if (!st.armed.exchange(false, std::memory_order_acq_rel))
 			return;
+		for (const auto& vfsDb : st.mountedFflDbPaths)
+			(void)fsc_unmount(vfsDb, FSC_PRIORITY_PATCH);
+		st.mountedFflDbPaths.clear();
 		{
 			std::lock_guard lk(st.rankedSssMtx);
 			st.rankedSss.clear_strike_set();
@@ -636,6 +860,7 @@ namespace ForGloryOnline::Extensions
 		for (const auto& span : kUnlockProtectedSpans)
 			snapshotSpan(span.start, span.end);
 		snapshotSpan(kModRulesetProtectedSpan.start, kOptionsNoticeFlagsOff + 4u);
+		snapshotSpan(kMiiFightersProtectedSpan.start, kMiiFightersProtectedSpan.end);
 		if (restore.spans.empty())
 			return;
 
@@ -826,5 +1051,189 @@ namespace ForGloryOnline::Extensions
 		const uint32_t hookVa = ctx.pc ? *ctx.pc : 0u;
 		smash4_online::GuestCallContext gctx = MakeGuestCallContext(hookVa, ctx);
 		return st.rankedSss.handle_msbt_get_text_by_label(gctx);
+	}
+
+	bool ReadLocalCssMii(uint32_t cssSlot,
+	                     uint8_t fighterId,
+	                     bool allowCustomSize,
+	                     smash4_online::CustomMiiSyncRecord& outRecord,
+	                     std::array<uint8_t, 4>& outSpecials) noexcept
+	{
+		outRecord = smash4_online::CustomMiiSyncRecord{};
+		outSpecials = { 0u, 0u, 0u, 0u };
+		if (fighterId < 1u || fighterId > 3u || cssSlot >= 8u)
+			return false;
+		const uint8_t expectedClass = static_cast<uint8_t>(fighterId - 1u);
+
+		const uint32_t selBase = smash4_online::guest_layout::kAddrLocalCssBlock +
+		                         cssSlot * static_cast<uint32_t>(smash4_online::guest_layout::kLocalCssSlotStride) +
+		                         static_cast<uint32_t>(smash4_online::guest_layout::kLocalCssFighterSelOff);
+		uint32_t miiSlot = 0xFFFFFFFFu;
+		if (memory_isAddressRangeAccessible(selBase + smash4_online::kCssSelCustomSpecialsOff, 4u))
+		{
+			const uint8_t* sp = reinterpret_cast<const uint8_t*>(
+				memory_getPointerFromVirtualOffset(selBase + smash4_online::kCssSelCustomSpecialsOff));
+			for (size_t i = 0u; i < 4u; ++i)
+				outSpecials[i] = (sp[i] <= smash4_online::kMaxMiiSpecialIdx) ? sp[i] : 0u;
+		}
+		if (memory_isAddressRangeAccessible(selBase + smash4_online::kCssSelMiiSlotOff, 4u))
+		{
+			const uint8_t* p = reinterpret_cast<const uint8_t*>(
+				memory_getPointerFromVirtualOffset(selBase + smash4_online::kCssSelMiiSlotOff));
+			miiSlot = (static_cast<uint32_t>(p[0]) << 24u) |
+			          (static_cast<uint32_t>(p[1]) << 16u) |
+			          (static_cast<uint32_t>(p[2]) << 8u) |
+			          static_cast<uint32_t>(p[3]);
+		}
+
+		// Try extracting from live SaveData Mii table if a valid slot is selected.
+		auto readBe32 = [](uint32_t va, uint32_t& v) noexcept -> bool {
+			if (!memory_isAddressRangeAccessible(va, 4u))
+				return false;
+			const uint8_t* p = reinterpret_cast<const uint8_t*>(memory_getPointerFromVirtualOffset(va));
+			v = (static_cast<uint32_t>(p[0]) << 24u) | (static_cast<uint32_t>(p[1]) << 16u) |
+			    (static_cast<uint32_t>(p[2]) << 8u) | static_cast<uint32_t>(p[3]);
+			return true;
+		};
+		uint32_t saveMgr = 0u;
+		uint32_t sysVa = 0u;
+		if (miiSlot < smash4_online::kMiiFighterSlotCount &&
+		    readBe32(smash4_online::plugins::save_layout::kSaveManagerPtrVa, saveMgr) &&
+		    saveMgr >= 0x10000000u && readBe32(saveMgr, sysVa) && sysVa >= 0x10000000u &&
+		    memory_isAddressRangeAccessible(sysVa, smash4_online::plugins::save_layout::kSystemDataSize))
+		{
+			const uint8_t* sysBuf = reinterpret_cast<const uint8_t*>(memory_getPointerFromVirtualOffset(sysVa));
+			std::array<uint8_t, 4> entrySpecials{ 0u, 0u, 0u, 0u };
+			smash4_online::CustomMiiSyncRecord rec{};
+			if (smash4_online::extract_mii_from_system_data_slot(
+			        sysBuf, smash4_online::plugins::save_layout::kSystemDataSize,
+			        miiSlot, rec, entrySpecials) &&
+			    rec.mii_class == expectedClass &&
+			    smash4_online::sanitize_custom_mii_sync_record(rec, allowCustomSize))
+			{
+				outRecord = rec;
+				const bool cssHasNonZero =
+					(outSpecials[0] | outSpecials[1] | outSpecials[2] | outSpecials[3]) != 0u;
+				if (!cssHasNonZero)
+					outSpecials = entrySpecials;
+				return true;
+			}
+		}
+
+		// Fall back cleanly to the canonical promotional 1/1/1/1 Guest Mii for this class.
+		return smash4_online::build_default_custom_mii_sync_record(expectedClass, outRecord);
+	}
+
+	bool InjectGuestMiiManagerSlots(const std::array<bool, 8>& active,
+	                                const std::array<uint8_t, 8>& fighterIds,
+	                                const std::array<bool, 8>& hasMii,
+	                                const std::array<smash4_online::CustomMiiSyncRecord, 8>& miis,
+	                                bool allowCustomSize) noexcept
+	{
+		auto readBe32 = [](uint32_t va, uint32_t& v) noexcept -> bool {
+			if (!memory_isAddressRangeAccessible(va, 4u))
+				return false;
+			const uint8_t* p = reinterpret_cast<const uint8_t*>(memory_getPointerFromVirtualOffset(va));
+			v = (static_cast<uint32_t>(p[0]) << 24u) | (static_cast<uint32_t>(p[1]) << 16u) |
+			    (static_cast<uint32_t>(p[2]) << 8u) | static_cast<uint32_t>(p[3]);
+			return true;
+		};
+
+		// Non-destructively ensure SaveData Mii table has at least the 3 default Guest Miis if blank.
+		uint32_t saveMgr = 0u;
+		uint32_t sysVa = 0u;
+		if (readBe32(smash4_online::plugins::save_layout::kSaveManagerPtrVa, saveMgr) &&
+		    saveMgr >= 0x10000000u && readBe32(saveMgr, sysVa) && sysVa >= 0x10000000u &&
+		    memory_isAddressRangeAccessible(sysVa, smash4_online::plugins::save_layout::kSystemDataSize))
+		{
+			uint8_t* sysBuf = reinterpret_cast<uint8_t*>(memory_getPointerFromVirtualOffset(sysVa));
+			bool anyActive = false;
+			for (uint32_t s = 0u; s < smash4_online::kMiiFighterSlotCount; ++s)
+			{
+				const size_t off = smash4_online::kMiiFightersTableOff +
+				                   static_cast<size_t>(s) * smash4_online::kMiiFighterEntryStride;
+				if ((sysBuf[off + 0xB0u] & 1u) != 0u)
+				{
+					anyActive = true;
+					break;
+				}
+			}
+			if (!anyActive)
+			{
+				Rollback::EnsureWritable(sysBuf + smash4_online::kMiiFightersTableOff,
+				                         3u * smash4_online::kMiiFighterEntryStride);
+				(void)smash4_online::seed_default_guest_miis_in_system_data(
+					sysBuf, smash4_online::plugins::save_layout::kSystemDataSize, nullptr);
+			}
+		}
+
+		// Populate GuestMiiManager (*(0x102F7350) -> inner -> buf (+0x10)[idx * 0x60]).
+		uint32_t miiMgr = 0u;
+		uint32_t inner = 0u;
+		uint32_t maxSlots = 0u;
+		uint32_t bufVa = 0u;
+		if (!readBe32(smash4_online::kAddrGuestMiiManagerPtr, miiMgr) || miiMgr < 0x10000000u ||
+		    !readBe32(miiMgr, inner) || inner < 0x10000000u ||
+		    !readBe32(inner + 0x74u, maxSlots) || maxSlots == 0u || maxSlots > 256u ||
+		    !readBe32(inner + 0x10u, bufVa) || bufVa < 0x10000000u)
+		{
+			return false;
+		}
+		constexpr uint32_t kSlotBytes = static_cast<uint32_t>(smash4_online::kFflStoreDataSize);
+		if (!memory_isAddressRangeAccessible(bufVa, maxSlots * kSlotBytes))
+			return false;
+
+		uint8_t* slotsBuf = reinterpret_cast<uint8_t*>(memory_getPointerFromVirtualOffset(bufVa));
+		for (uint8_t slot = 0u; slot < 8u; ++slot)
+		{
+			if (!active[slot] || fighterIds[slot] < 1u || fighterIds[slot] > 3u)
+				continue;
+			const uint32_t idx = static_cast<uint32_t>(slot) + 1u;
+			if (idx >= maxSlots)
+				continue;
+			smash4_online::CustomMiiSyncRecord resolved{};
+			const uint8_t cls = static_cast<uint8_t>(fighterIds[slot] - 1u);
+			if (hasMii[slot])
+			{
+				resolved = miis[slot];
+				resolved.mii_class = cls;
+				if (!smash4_online::sanitize_custom_mii_sync_record(resolved, allowCustomSize))
+					(void)smash4_online::build_default_custom_mii_sync_record(cls, resolved);
+			}
+			else
+			{
+				(void)smash4_online::build_default_custom_mii_sync_record(cls, resolved);
+			}
+			uint8_t* dst = slotsBuf + idx * kSlotBytes;
+			Rollback::EnsureWritable(dst, kSlotBytes);
+			std::memcpy(dst, resolved.ffl_store_data.data(), kSlotBytes);
+		}
+
+		// Non-destructively ensure slots 9..11 (SaveData Mii trio indices) are populated if zero.
+		for (uint8_t cls = 0u; cls < 3u; ++cls)
+		{
+			const uint32_t idx = 9u + static_cast<uint32_t>(cls);
+			if (idx >= maxSlots)
+				break;
+			uint8_t* dst = slotsBuf + idx * kSlotBytes;
+			bool allZero = true;
+			for (uint32_t b = 0u; b < kSlotBytes; ++b)
+			{
+				if (dst[b] != 0u)
+				{
+					allZero = false;
+					break;
+				}
+			}
+			if (!allZero)
+				continue;
+			std::array<uint8_t, smash4_online::kFflStoreDataSize> ffl{};
+			if (smash4_online::build_default_guest_mii_store_data(cls, ffl))
+			{
+				Rollback::EnsureWritable(dst, kSlotBytes);
+				std::memcpy(dst, ffl.data(), kSlotBytes);
+			}
+		}
+		return true;
 	}
 } // namespace ForGloryOnline::Extensions

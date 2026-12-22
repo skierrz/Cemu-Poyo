@@ -611,11 +611,20 @@ namespace ForGloryOnline::CoreBackend
 
 		std::string ActiveModRulesetKeyLocked()
 		{
-			if (const char* envMod = std::getenv("FORGLORY_MOD_KEY"); envMod && envMod[0])
+			const char* rawEnv = std::getenv("FORGLORY_MOD_KEY");
+			if (!rawEnv || !rawEnv[0])
+				rawEnv = std::getenv("FORGLORY_MOD_PROFILE");
+			if (rawEnv && rawEnv[0])
 			{
-				const std::string slug = ToLowerAscii(TrimAscii(envMod));
+				const std::string slug = ToLowerAscii(TrimAscii(rawEnv));
 				if (!slug.empty() && slug.size() <= 32u)
+				{
+					if (slug == "vanilla" || slug == "smash4" || slug == "default")
+						return std::string("smash4");
+					if (slug == "4xm" || slug.rfind("4xm", 0) == 0)
+						return std::string("4xm");
 					return slug;
+				}
 			}
 			return smash4_online::derive_non_vanilla_mod_active(g_activeManifestSha256)
 				? std::string("4xm")
@@ -666,14 +675,6 @@ namespace ForGloryOnline::CoreBackend
 				g_roomRulesetCatalog.push_back(MakeBuiltinRuleset(
 					"4GLORY2V2", "4Glory Doubles (Bo3)", "4Glory",
 					3u, 3u, 8u, true, false, "stage-strike", kStarters, kCounterpicks, kStrikes, 1u, true));
-				auto r4xm = MakeBuiltinRuleset(
-					"4XM1V1", "4xM Ruleset (4s/8m Bo3)", "4xM",
-					3u, 4u, 8u, true, false, "stage-strike", k4xmStarters, k4xmCounterpicks, kStrikes, 3u, true);
-				r4xm.modKey = "4xm";
-				r4xm.omegaStages = { 3u, 41u, 10u };
-				r4xm.handicap = true;
-				r4xm.handicapMaxPercent = 30u;
-				g_roomRulesetCatalog.push_back(std::move(r4xm));
 			}
 
 			if (g_onlineDir.empty())
@@ -1010,7 +1011,7 @@ namespace ForGloryOnline::CoreBackend
 				g_roomMatchStartRequested = false;
 				g_ipcAutoStartRoomHost = false;
 				g_directAutoCreatePending = false;
-				if (!g_hasStoredAssignment)
+				if (!g_hasStoredAssignment || g_storedAssignment.match_id != g_mmClient.match_assignment().match_id)
 				{
 					g_storedAssignment = g_mmClient.match_assignment();
 					g_hasStoredAssignment = true;
@@ -1055,11 +1056,14 @@ namespace ForGloryOnline::CoreBackend
 			else if (mmSt == smash4_online::MatchmakingState::kFailed)
 			{
 				g_lastSearchError = g_mmClient.last_error_notice();
-				if (g_room.joining)
+				g_roomMatchStartRequested = false;
+				g_ipcAutoStartRoomHost = false;
+				if (g_room.inRoom || g_room.joining)
 				{
 					g_room.joining = false;
 					g_room.inRoom = false;
 					g_room.error = true;
+					g_room.code.clear();
 					g_room.statusText = g_lastSearchError;
 				}
 			}
@@ -1505,6 +1509,11 @@ namespace ForGloryOnline::CoreBackend
 		if (!Detail::g_initialized)
 			return false;
 		Detail::ParseUserJsonFileLocked(false);
+		Detail::g_searchMode = BrawlOnlineCore::SearchMode::Teams;
+		Detail::g_activeDirectCode.clear();
+		Detail::g_directAutoCreatePending = false;
+		Detail::g_roomMatchStartRequested = false;
+		Detail::g_ipcAutoStartRoomHost = false;
 		(void)Detail::g_mmSock.EnsureOpen();
 		Detail::ConfigureMmClientLocked();
 		const std::string preferred = smash4_online::generate_room_code(Detail::MonotonicNowMs() ^ Detail::g_clientId);
@@ -1544,9 +1553,14 @@ namespace ForGloryOnline::CoreBackend
 		std::string norm;
 		if (!smash4_online::normalize_room_code(roomCode, norm))
 		{
-			if (errorOut) *errorOut = "Invalid 4-letter room code";
+			if (errorOut) *errorOut = "Invalid room code";
 			return false;
 		}
+		Detail::g_searchMode = BrawlOnlineCore::SearchMode::Teams;
+		Detail::g_activeDirectCode.clear();
+		Detail::g_directAutoCreatePending = false;
+		Detail::g_roomMatchStartRequested = false;
+		Detail::g_ipcAutoStartRoomHost = false;
 		(void)Detail::g_mmSock.EnsureOpen();
 		Detail::ConfigureMmClientLocked();
 		std::string err;
@@ -1643,7 +1657,10 @@ namespace ForGloryOnline::CoreBackend
 			return false;
 		if (Detail::g_room.slots.size() < 4u)
 			Detail::g_room.slots.resize(4u);
-		Detail::g_room.slots[Detail::g_room.localSlot].team = static_cast<uint8_t>(std::min<uint8_t>(team0to2, 2u));
+		const uint8_t maxTeam = (Detail::g_room.teamsMode == BrawlOnlineCore::RoomTeamsMode::Teams ||
+		                         Detail::g_room.teamsMode == BrawlOnlineCore::RoomTeamsMode::RandomTeams)
+			? 1u : 2u;
+		Detail::g_room.slots[Detail::g_room.localSlot].team = static_cast<uint8_t>(std::min<uint8_t>(team0to2, maxTeam));
 		return true;
 	}
 
@@ -1988,6 +2005,11 @@ namespace ForGloryOnline::CoreBackend
 				if (!Detail::g_mmClient.join_room(prevRoomCode, &rejoinErr))
 				{
 					Detail::EmitLog("Post-match room rejoin failed for " + prevRoomCode + ": " + rejoinErr);
+					Detail::g_room.inRoom = false;
+					Detail::g_room.joining = false;
+					Detail::g_room.error = true;
+					Detail::g_room.code.clear();
+					Detail::g_room.statusText = rejoinErr.empty() ? "Failed to rejoin room" : rejoinErr;
 				}
 				else
 				{

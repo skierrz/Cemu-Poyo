@@ -757,6 +757,9 @@ namespace Smash4Online::Detail
 
 		// Set native 4P Smash sound/mode tag at this + 964 (matching 0x02046A74)
 		WriteBE32(cssThis + 964u, 0x00370017u);
+		// Unlock Mii Fighter portraits, roster tile, and picker on Online/Room CSS (matches 4glory-jit + css_plugin.cpp).
+		if (memory_isAddressRangeAccessible(cssThis + 0x169u, 1u))
+			WriteU8(cssThis + 0x169u, 1u);
 
 		const uint32_t savedR3 = ctx.gpr[3];
 		const uint32_t savedR4 = ctx.gpr[4];
@@ -1361,6 +1364,8 @@ namespace Smash4Online::Detail
 			WriteU8(sb + 0x18u + 0x07u, liveFid);
 			WriteU8(sb + 0x18u + 0x08u, liveCid);
 			{
+				const uint32_t liveMiiSlot = (liveFid >= 1u && liveFid <= 3u && memory_isAddressRangeAccessible(sb + 0x18u + 0x40u, 4u))
+					? ReadBE32(sb + 0x18u + 0x40u) : 0xFFFFFFFFu;
 				std::lock_guard lk(g_mtx);
 				g_localCoinPlaced = true;
 				g_localLiveFighterId = liveFid;
@@ -1368,6 +1373,7 @@ namespace Smash4Online::Detail
 				g_hasRememberedPick = true;
 				g_rememberedFighterId = liveFid;
 				g_rememberedCostumeId = liveCid;
+				g_rememberedMiiSlot = liveMiiSlot;
 				g_restoredPickActive = true;
 				g_restoredPickThisVisit = true;
 				g_pendingSavePick = true;
@@ -1641,6 +1647,7 @@ namespace Smash4Online::Detail
 				bool transitioned = false;
 				uint8_t initFid = 0xFFu;
 				uint8_t initCid = 0u;
+				uint32_t initMiiSlot = 0xFFFFFFFFu;
 				{
 					std::lock_guard lk(g_mtx);
 					if (rmSlotProbe.localSlot != g_lastRoomLocalSlot)
@@ -1656,6 +1663,7 @@ namespace Smash4Online::Detail
 						{
 							initFid = g_rememberedFighterId;
 							initCid = g_rememberedCostumeId;
+							initMiiSlot = g_rememberedMiiSlot;
 						}
 						transitioned = true;
 					}
@@ -1668,6 +1676,8 @@ namespace Smash4Online::Detail
 					{
 						initFid = curNewFid;
 						initCid = ReadU8(sbNew + 0x18u + 0x04u);
+						if (initFid >= 1u && initFid <= 3u && memory_isAddressRangeAccessible(sbNew + 0x18u + 0x40u, 4u))
+							initMiiSlot = ReadBE32(sbNew + 0x18u + 0x40u);
 					}
 					const auto activeTeamsTop = (rmSlotProbe.inRoom && !hasOptTeamsTop) ? rmSlotProbe.teamsMode
 						: (hasOptTeamsTop ? optTeamsTop : rmSlotProbe.teamsMode);
@@ -1695,7 +1705,7 @@ namespace Smash4Online::Detail
 							PrepareSlotEntry92(dst, 0, false, 1u, 0xFFu, 0u, 0u);
 							PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, 0u, slotEntryVa);
 						}
-						PrepareSlotEntry92(dst, rmSlotProbe.localSlot, localHeldEmpty, 2u, initFid, initCid, initTeam);
+						PrepareSlotEntry92(dst, rmSlotProbe.localSlot, localHeldEmpty, 2u, initFid, initCid, initTeam, initMiiSlot);
 						PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, static_cast<uint32_t>(rmSlotProbe.localSlot), slotEntryVa);
 						g_inCommitSlotEntry = false;
 						ctx.gpr[3] = savedR3;
@@ -1767,6 +1777,7 @@ namespace Smash4Online::Detail
 		uint8_t restoreFid = 4u;
 		uint8_t restoreCid = 0u;
 		uint8_t restoreTeam = 0u;
+		uint32_t restoreMiiSlot = 0xFFFFFFFFu;
 		{
 			std::lock_guard lk(g_mtx);
 			const bool inRestoreWin = (cssF >= 26u && cssF <= 120u) ||
@@ -1779,6 +1790,7 @@ namespace Smash4Online::Detail
 				doRestorePick = true;
 				restoreFid = g_rememberedFighterId;
 				restoreCid = g_rememberedCostumeId;
+				restoreMiiSlot = g_rememberedMiiSlot;
 			}
 			else if (g_restoredPickActive && (!coinHeld || (liveFid != 0xFFu && liveFid != g_rememberedFighterId)))
 			{
@@ -1803,7 +1815,7 @@ namespace Smash4Online::Detail
 			if (g_hasCommitSlotEntry && !g_inCommitSlotEntry && slotEntryVa != 0u && memory_isAddressRangeAccessible(slotEntryVa, 92))
 			{
 				uint8_t* dst = memory_getPointerFromVirtualOffset(slotEntryVa);
-				PrepareSlotEntry92(dst, localSlotIdx, false, 2u, restoreFid, restoreCid, restoreTeam);
+				PrepareSlotEntry92(dst, localSlotIdx, false, 2u, restoreFid, restoreCid, restoreTeam, restoreMiiSlot);
 				const uint32_t savedR3 = ctx.gpr[3];
 				const uint32_t savedR4 = ctx.gpr[4];
 				g_inCommitSlotEntry = true;
@@ -1847,11 +1859,14 @@ namespace Smash4Online::Detail
 			g_localLiveCostumeId = liveCid;
 			if (coinPlaced)
 			{
+				const uint32_t liveMiiSlot = (liveFid >= 1u && liveFid <= 3u && memory_isAddressRangeAccessible(sb0 + 0x18u + 0x40u, 4u))
+					? ReadBE32(sb0 + 0x18u + 0x40u) : 0xFFFFFFFFu;
 				const bool changedPick = (liveFid != g_rememberedFighterId || liveCid != g_rememberedCostumeId || !g_hasRememberedPick);
 				g_hasRememberedPick = true;
 				g_restoredPickThisVisit = true;
 				g_rememberedFighterId = liveFid;
 				g_rememberedCostumeId = liveCid;
+				g_rememberedMiiSlot = liveMiiSlot;
 				if (changedPick && !mockActiveTop)
 				{
 					g_pendingSavePick = true;
@@ -2110,6 +2125,16 @@ namespace Smash4Online::Detail
 				}
 			}
 
+			if (cssF >= 2u && g_hasLumenMcSetVisible)
+			{
+				std::string line2Copy;
+				{
+					std::lock_guard lk(g_mtx);
+					line2Copy = g_cssHeaderLine2;
+				}
+				ApplyNativeBtn08Repurpose(ctx, ResolveBtn08WidgetFromCssScene(cssThis), line2Copy);
+			}
+
 			// Native Lumen polish on Room CSS (strictly change-driven after initial settle frames to avoid 60 Hz PPC stalls!)
 			if (cssF >= 20u && g_hasLumenMcSetVisible)
 			{
@@ -2200,13 +2225,6 @@ namespace Smash4Online::Detail
 						g_cssLastPanelWinVisMask = curWinMask;
 					}
 				}
-
-				std::string line2Copy;
-				{
-					std::lock_guard lk(g_mtx);
-					line2Copy = g_cssHeaderLine2;
-				}
-				ApplyNativeBtn08Repurpose(ctx, g_btn08Widget.load(std::memory_order_acquire), line2Copy);
 			}
 
 			// Immediate Game 1 live coin-drop broadcast so peers see "Choosing..." right away!
@@ -2258,6 +2276,15 @@ namespace Smash4Online::Detail
 				panelObj1 = g_panelNametagObj[1];
 				nothingWidget1 = g_panelNothingCtrWidgets[1];
 				needMcForce = !g_panelP1McForced;
+			}
+			if (cssF >= 2u && g_hasLumenMcSetVisible)
+			{
+				std::string line2Copy;
+				{
+					std::lock_guard lk(g_mtx);
+					line2Copy = g_cssHeaderLine2;
+				}
+				ApplyNativeBtn08Repurpose(ctx, ResolveBtn08WidgetFromCssScene(cssThis), line2Copy);
 			}
 			if (cssF >= 20u && g_hasLumenMcSetVisible)
 			{
@@ -2315,13 +2342,6 @@ namespace Smash4Online::Detail
 						g_cssLast1v1HideP2 = hideP2Val;
 					}
 				}
-
-				std::string line2Copy;
-				{
-					std::lock_guard lk(g_mtx);
-					line2Copy = g_cssHeaderLine2;
-				}
-				ApplyNativeBtn08Repurpose(ctx, g_btn08Widget.load(std::memory_order_acquire), line2Copy);
 			}
 			if (cssF >= 20u && panelDoc >= 0x10000000u && memory_isAddressRangeAccessible(panelDoc, 16))
 			{

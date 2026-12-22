@@ -62,6 +62,7 @@ namespace ForGloryOnline::CoreBackend
 			m_cfg.localSessionSeed = plan.session_seed;
 			m_cfg.explicitSessionSeed = (plan.session_seed != 0u);
 			m_cfg.contentManifestHash = plan.manifest_sha256;
+			m_cfg.localAppBlob = m_pendingLocalAppBlob;
 			m_cfg.relayExpiryS = relayExpiryS;
 			m_cfg.connectToken = connectToken;
 			m_cfg.listenPort = 0u;
@@ -187,6 +188,25 @@ namespace ForGloryOnline::CoreBackend
 			m_configured.store(false, std::memory_order_release);
 			m_savedFrame0 = false;
 			m_adapter.Shutdown();
+		}
+
+		void WiiuNetCoreTransport::SetLocalAppBlob(const uint8_t* data, size_t len) noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			m_pendingLocalAppBlob.clear();
+			if (data && len > 0u)
+				(void)m_pendingLocalAppBlob.assign(data, len);
+			m_cfg.localAppBlob = m_pendingLocalAppBlob;
+		}
+
+		bool WiiuNetCoreTransport::GetPeerAppBlob(int slot, std::vector<uint8_t>& out) const noexcept
+		{
+			out.clear();
+			const auto& blob = m_adapter.PeerAppBlob(slot);
+			if (blob.empty())
+				return false;
+			out.assign(blob.data.data(), blob.data.data() + blob.size());
+			return true;
 		}
 
 		bool WiiuNetCoreTransport::ResetForNextMatch(uint32_t nextMatchIndex, uint64_t nextMatchSeed, bool isSaltyRunback)
@@ -488,6 +508,16 @@ namespace ForGloryOnline::CoreBackend
 	bool ConnectHandoverPreMatch(uint64_t timeoutMs)
 	{
 		return Detail::g_netHost.connect_handover_pre_match(timeoutMs);
+	}
+
+	void SetLocalHandshakeAppBlob(const uint8_t* data, size_t len) noexcept
+	{
+		Detail::g_transport.SetLocalAppBlob(data, len);
+	}
+
+	bool GetPeerHandshakeAppBlob(int slot, std::vector<uint8_t>& out) noexcept
+	{
+		return Detail::g_transport.GetPeerAppBlob(slot, out);
 	}
 
 	bool SendSetupAction(uint8_t actionKind, uint8_t targetSlot,

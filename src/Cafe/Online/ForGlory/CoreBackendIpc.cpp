@@ -3,6 +3,8 @@
 #include <picojson.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <fstream>
 #include <sstream>
 
@@ -214,6 +216,60 @@ namespace ForGloryOnline::CoreBackend
 
 			const std::string reqId = getStr("id");
 			g_lastIpcReqId = reqId;
+
+			// Reject stale join-room.json files (createdAt older than 120s) so an abandoned
+			// launch attempt never replays an old room on a subsequent plain Play launch.
+			auto parseCreatedAtEpochMs = [](const picojson::value& v, int64_t& outMs) -> bool {
+				if (v.is<double>())
+				{
+					const double d = v.get<double>();
+					if (d > 1.0e12 && d < 1.0e15)
+					{
+						outMs = static_cast<int64_t>(d);
+						return true;
+					}
+					if (d > 1.0e9 && d < 1.0e12)
+					{
+						outMs = static_cast<int64_t>(d * 1000.0);
+						return true;
+					}
+					return false;
+				}
+				if (!v.is<std::string>())
+					return false;
+				const std::string& s = v.get<std::string>();
+				int yr = 0, mo = 0, dy = 0, hr = 0, mn = 0, sc = 0, ms = 0;
+				const int n = std::sscanf(s.c_str(), "%d-%d-%dT%d:%d:%d.%d", &yr, &mo, &dy, &hr, &mn, &sc, &ms);
+				if (n < 6 || yr < 2020 || yr > 2200 || mo < 1 || mo > 12 || dy < 1 || dy > 31 ||
+				    hr < 0 || hr > 23 || mn < 0 || mn > 59 || sc < 0 || sc > 60)
+					return false;
+				int y = yr - (mo <= 2 ? 1 : 0);
+				const int era = (y >= 0 ? y : y - 399) / 400;
+				const unsigned yoe = static_cast<unsigned>(y - era * 400);
+				const unsigned doy = (153u * static_cast<unsigned>(mo + (mo > 2 ? -3 : 9)) + 2u) / 5u + static_cast<unsigned>(dy) - 1u;
+				const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+				const int64_t days = static_cast<int64_t>(era) * 146097LL + static_cast<int64_t>(doe) - 719468LL;
+				const int64_t secs = days * 86400LL + static_cast<int64_t>(hr) * 3600LL + static_cast<int64_t>(mn) * 60LL + static_cast<int64_t>(sc);
+				outMs = secs * 1000LL + static_cast<int64_t>(std::clamp(ms, 0, 999));
+				return true;
+			};
+			if (auto it = obj.find("createdAt"); it != obj.end())
+			{
+				int64_t createdAtMs = 0;
+				if (parseCreatedAtEpochMs(it->second, createdAtMs))
+				{
+					constexpr int64_t kJoinRoomIpcTtlMs = 120'000;
+					const int64_t nowEpochMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+						std::chrono::system_clock::now().time_since_epoch()).count();
+					if (nowEpochMs > createdAtMs + kJoinRoomIpcTtlMs)
+					{
+						g_lastIpcStatus = "expired";
+						g_lastIpcMsg = "stale join-room request expired";
+						WriteGameStatusLocked(true);
+						return;
+					}
+				}
+			}
 
 			std::string targetManifestHex = getStr("targetManifestSha256");
 			if (targetManifestHex.empty())

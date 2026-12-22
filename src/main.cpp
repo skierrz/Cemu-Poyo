@@ -90,7 +90,8 @@ void reconfigureGLDrivers()
 #else
     _putenvSafe(nvCacheDirEnvOption.c_str());
 #endif
-    _putenvSafe("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1");
+	// Cap NVIDIA shader disk cache to 512 MiB instead of disabling driver cleanup (which allowed unbounded disk growth).
+	_putenvSafe("__GL_SHADER_DISK_CACHE_SIZE=536870912");
 #endif
 }
 

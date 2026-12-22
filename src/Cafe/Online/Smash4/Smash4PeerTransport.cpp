@@ -1,6 +1,7 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
+#include "smash4_online/mii_sync.h"
 #include "wiiunet/relay_client.h"
 #endif
 #include <memory>
@@ -67,11 +68,24 @@ namespace Smash4Online::Detail
 		uint8_t costumeId;
 		uint8_t hasKeyConfig;
 		uint8_t stageVote;
-		uint8_t reserved[2];     // reserved[0]: controllerType (0=VPAD/Pro, 1=GC); reserved[1]: bit0=charPickLocked, bit1=isCharPickSync
+		uint8_t reserved[2];     // reserved[0]: controllerType (0=VPAD/Pro, 1=GC); reserved[1]: bit0=charPickLocked, bit1=isCharPickSync, bit2=hasMiiCompanion
 		uint8_t keyConfig[60];
 		char nametag[16];
 	};
 	static_assert(sizeof(PreMatchPacket) == 88);
+
+	// Companion custom Mii sync packet ("S4MP" v1, 132B) carrying canonical 116-byte "S4M2" wire bytes + specials[4].
+	struct alignas(4) PreMatchMiiPacket
+	{
+		char magic[4];           // "S4MP"
+		uint8_t version;         // 1
+		uint8_t slot;            // 0..7
+		uint8_t specials[4];     // 0..2
+		uint8_t reserved[2];     // 0
+		uint8_t s4m2[116];       // canonical smash4_online S4M2 wire bytes
+		uint32_t crc32Be;        // big-endian IEEE CRC-32 over bytes [0..127]
+	};
+	static_assert(sizeof(PreMatchMiiPacket) == 132);
 
 	struct alignas(4) PingProbePacket
 	{
@@ -689,7 +703,8 @@ namespace Smash4Online::Detail
 			}
 		}
 
-		if (myAns == 0 && std::chrono::duration_cast<std::chrono::seconds>(now - openedAt).count() >= 15)
+		if ((myAns == 0 && std::chrono::duration_cast<std::chrono::seconds>(now - openedAt).count() >= 15) ||
+		    (peerAns == 0 && std::chrono::duration_cast<std::chrono::seconds>(now - openedAt).count() >= 20))
 		{
 			myAns = 2;
 			std::lock_guard lk(g_mtx);
@@ -833,9 +848,11 @@ namespace Smash4Online::Detail
 
 		bool autoLock = false;
 		bool bothLocked = false;
+		bool peerTimedOut = false;
 		BrawlOnlineCore::MatchHandover ho{};
 		MatchSetup setup{};
 		bool skipStrike = false;
+		const auto peerDeadline = deadline + std::chrono::seconds(8);
 		{
 			std::lock_guard lk(g_mtx);
 			if (!g_charPickMyLocked && now >= deadline)
@@ -847,7 +864,18 @@ namespace Smash4Online::Detail
 				g_activeSetup.players[mySlot].costumeId = g_rememberedCostumeId;
 				autoLock = true;
 			}
-			if (g_charPickMyLocked && g_charPickPeerLocked)
+			if (g_charPickMyLocked && !g_charPickPeerLocked && now >= peerDeadline)
+			{
+				peerTimedOut = true;
+				g_charPickActive = false;
+				g_charPickMyLocked = false;
+				g_charPickPeerLocked = false;
+				g_onlineCssLock = false;
+				g_hasActiveHandover = false;
+				g_activeHandover = {};
+				SetTransientCssErrorLocked("Opponent timed out during character select", 5);
+			}
+			else if (g_charPickMyLocked && g_charPickPeerLocked)
 			{
 				bothLocked = true;
 				ho = g_charPickHandover;
@@ -874,6 +902,18 @@ namespace Smash4Online::Detail
 		}
 		if (autoLock)
 			SendS4cpPacket();
+		if (peerTimedOut)
+		{
+			CloseS4cpSocket();
+			if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+			{
+				BrawlOnlineCore::RankedOnPeerGone(true);
+				BrawlOnlineCore::NotifyMatchSessionEnded();
+			}
+			g_state.store(State::LocalCssIdle, std::memory_order_release);
+			cemuLog_log(LogType::Force, "[Smash4S4CP] Peer lock timed out - aborting character pick to CSS");
+			return;
+		}
 		if (bothLocked)
 		{
 			for (int k = 0; k < 3; ++k)
@@ -961,6 +1001,63 @@ namespace Smash4Online::Detail
 			std::memcpy(localPkt.keyConfig, setup.players[localPkt.slot].keyConfig.data(), 60);
 		std::strncpy(localPkt.nametag, setup.players[localPkt.slot].nametag.c_str(), sizeof(localPkt.nametag) - 1);
 
+		bool hasLocalMiiPkt = false;
+		PreMatchMiiPacket localMiiPkt{};
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (localPkt.fighterId >= 1u && localPkt.fighterId <= 3u)
+		{
+			const auto& lp = setup.players[localPkt.slot];
+			smash4_online::CustomMiiSyncRecord rec{};
+			const uint8_t cls = static_cast<uint8_t>(localPkt.fighterId - 1u);
+			if (lp.hasMii)
+			{
+				rec.mii_class = cls;
+				rec.voice = lp.miiVoice;
+				rec.hat_id = lp.miiHatId;
+				rec.outfit_id = lp.miiOutfitId;
+				rec.fav_color = lp.miiFavColor;
+				rec.flags = lp.miiCustomSize ? smash4_online::kMiiSyncFlagCustomSize : 0u;
+				rec.ffl_store_data = lp.miiStoreData;
+				if (!smash4_online::sanitize_custom_mii_sync_record(rec, setup.allowCustomMiiSize))
+					(void)smash4_online::build_default_custom_mii_sync_record(cls, rec);
+			}
+			else
+			{
+				(void)smash4_online::build_default_custom_mii_sync_record(cls, rec);
+			}
+			std::vector<uint8_t> s4m2Wire;
+			if (smash4_online::encode_custom_mii_sync_wire(rec, s4m2Wire, setup.allowCustomMiiSize) &&
+			    s4m2Wire.size() == sizeof(localMiiPkt.s4m2))
+			{
+				std::memcpy(localMiiPkt.magic, "S4MP", 4);
+				localMiiPkt.version = 1u;
+				localMiiPkt.slot = localPkt.slot;
+				for (size_t i = 0u; i < 4u; ++i)
+					localMiiPkt.specials[i] = (lp.customSpecials[i] <= 2u) ? lp.customSpecials[i] : 0u;
+				std::memcpy(localMiiPkt.s4m2, s4m2Wire.data(), sizeof(localMiiPkt.s4m2));
+				const uint32_t crc = Crc32Bytes(reinterpret_cast<const uint8_t*>(&localMiiPkt), 128u);
+				auto* crcDst = reinterpret_cast<uint8_t*>(&localMiiPkt.crc32Be);
+				crcDst[0] = static_cast<uint8_t>((crc >> 24u) & 0xFFu);
+				crcDst[1] = static_cast<uint8_t>((crc >> 16u) & 0xFFu);
+				crcDst[2] = static_cast<uint8_t>((crc >> 8u) & 0xFFu);
+				crcDst[3] = static_cast<uint8_t>(crc & 0xFFu);
+				hasLocalMiiPkt = true;
+				localPkt.reserved[1] |= 0x04u;
+			}
+			// Publish canonical S4M2 into WiiuNet handshake localAppBlob for Cemu-Poyo <-> 4glory-jit crossplay!
+			if (IsForGloryMode())
+			{
+				std::vector<uint8_t> appBlob;
+				if (smash4_online::encode_handshake_app_blob(nullptr, &rec, appBlob, setup.allowCustomMiiSize))
+					ForGloryOnline::CoreBackend::SetLocalHandshakeAppBlob(appBlob.data(), appBlob.size());
+			}
+		}
+		else if (IsForGloryMode())
+		{
+			ForGloryOnline::CoreBackend::SetLocalHandshakeAppBlob(nullptr, 0u);
+		}
+#endif
+
 		Online::PeerUdpSocket sock;
 		if (!sock.OpenDualStack(ho.localPort) && (ho.localPort == 0u || !sock.OpenDualStack(0u)))
 		{
@@ -987,11 +1084,16 @@ namespace Smash4Online::Detail
 		}
 
 		std::array<bool, 8> received{};
+		std::array<bool, 8> expectMii{};
+		std::array<bool, 8> receivedMii{};
 		received[localPkt.slot] = true;
+		receivedMii[localPkt.slot] = true;
 		bool allPicksComplete = false;
-		cemuLog_log(LogType::Force, "[Smash4S4MS] Starting pick exchange on UDP {} (localSlot={}, fighter={}, costume={}, kc={}, ctrl={}, name='{}', remotes={})",
+		bool allBasePicksSeen = false;
+		auto miiGraceDeadline = std::chrono::steady_clock::time_point::max();
+		cemuLog_log(LogType::Force, "[Smash4S4MS] Starting pick exchange on UDP {} (localSlot={}, fighter={}, costume={}, kc={}, ctrl={}, mii={}, name='{}', remotes={})",
 			boundPort, localPkt.slot, localPkt.fighterId, localPkt.costumeId, localPkt.hasKeyConfig,
-			localPkt.reserved[0], localPkt.nametag, remotes.size());
+			localPkt.reserved[0], hasLocalMiiPkt ? 1 : 0, localPkt.nametag, remotes.size());
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4500);
 		auto nextSend = std::chrono::steady_clock::now();
 
@@ -1001,26 +1103,46 @@ namespace Smash4Online::Detail
 			if (now >= nextSend)
 			{
 				for (const auto& [rslot, ra] : remotes)
+				{
 					sock.SendTo(&localPkt, sizeof(localPkt), ra);
+					if (hasLocalMiiPkt)
+						sock.SendTo(&localMiiPkt, sizeof(localMiiPkt), ra);
+				}
 				nextSend = now + std::chrono::milliseconds(50);
 			}
 
-			bool allGot = true;
+			bool allGotBase = true;
+			bool allGotMii = true;
 			for (const auto& [rslot, ra] : remotes)
 			{
-				if (rslot >= 0 && rslot < 8 && !received[rslot])
+				if (rslot >= 0 && rslot < 8)
 				{
-					allGot = false;
-					break;
+					if (!received[rslot])
+					{
+						allGotBase = false;
+						allGotMii = false;
+						break;
+					}
+					if (expectMii[rslot] && !receivedMii[rslot])
+						allGotMii = false;
 				}
 			}
-			if (allGot)
+			if (allGotBase && !allBasePicksSeen)
+			{
+				allBasePicksSeen = true;
+				miiGraceDeadline = now + std::chrono::milliseconds(450);
+			}
+			if (allGotBase && (allGotMii || now >= miiGraceDeadline))
 			{
 				allPicksComplete = true;
 				// Send 3 final courtesy packets so the peer never times out waiting on ours.
 				for (int k = 0; k < 3; ++k)
 					for (const auto& [rslot, ra] : remotes)
+					{
 						sock.SendTo(&localPkt, sizeof(localPkt), ra);
+						if (hasLocalMiiPkt)
+							sock.SendTo(&localMiiPkt, sizeof(localMiiPkt), ra);
+					}
 				cemuLog_log(LogType::Force, "[Smash4S4MS] Pick exchange COMPLETE (P1 f={}/c={} t={}, P2 f={}/c={} t={}, P3 f={}/c={} t={}, P4 f={}/c={} t={}, teams={}, gcMask=0x{:x})",
 					setup.players[0].fighterId, setup.players[0].costumeId, setup.players[0].teamId,
 					setup.players[1].fighterId, setup.players[1].costumeId, setup.players[1].teamId,
@@ -1030,10 +1152,13 @@ namespace Smash4Online::Detail
 				break;
 			}
 
-			PreMatchPacket rx{};
-			const int n = sock.RecvFrom(&rx, sizeof(rx));
-			if (n == static_cast<int>(sizeof(rx)) && std::memcmp(rx.magic, "S4MS", 4) == 0 && rx.version == 1 && rx.slot < 8)
+			uint8_t rxRaw[256]{};
+			const int n = sock.RecvFrom(rxRaw, sizeof(rxRaw));
+			if (n == static_cast<int>(sizeof(PreMatchPacket)) &&
+			    std::memcmp(rxRaw, "S4MS", 4) == 0 && rxRaw[4] == 1 && rxRaw[5] < 8 && (rxRaw[11] & 2u) == 0u)
 			{
+				PreMatchPacket rx{};
+				std::memcpy(&rx, rxRaw, sizeof(rx));
 				if (!received[rx.slot])
 				{
 					received[rx.slot] = true;
@@ -1044,6 +1169,8 @@ namespace Smash4Online::Detail
 					dst.costumeId = rx.costumeId;
 					if (rx.reserved[0] == 1u && rx.slot < 4)
 						gcSlotMaskOut |= static_cast<uint8_t>(1u << rx.slot);
+					if ((rx.reserved[1] & 0x04u) != 0u || (dst.fighterId >= 1u && dst.fighterId <= 3u))
+						expectMii[rx.slot] = true;
 					if (rx.hasKeyConfig)
 					{
 						dst.hasKeyConfig = true;
@@ -1052,10 +1179,45 @@ namespace Smash4Online::Detail
 					rx.nametag[sizeof(rx.nametag) - 1] = '\0';
 					if (rx.nametag[0] != '\0')
 						dst.nametag = rx.nametag;
-					cemuLog_log(LogType::Force, "[Smash4S4MS] Received peer slot={} fighter={} costume={} kc={} ctrl={} name='{}'",
-						rx.slot, dst.fighterId, dst.costumeId, rx.hasKeyConfig, rx.reserved[0], dst.nametag);
+					cemuLog_log(LogType::Force, "[Smash4S4MS] Received peer slot={} fighter={} costume={} kc={} ctrl={} miiExpected={} name='{}'",
+						rx.slot, dst.fighterId, dst.costumeId, rx.hasKeyConfig, rx.reserved[0], expectMii[rx.slot] ? 1 : 0, dst.nametag);
 				}
 			}
+#if defined(ENABLE_4GLORY_PLUGIN)
+			else if (n == static_cast<int>(sizeof(PreMatchMiiPacket)) &&
+			         std::memcmp(rxRaw, "S4MP", 4) == 0 && rxRaw[4] == 1 && rxRaw[5] < 8)
+			{
+				PreMatchMiiPacket mrx{};
+				std::memcpy(&mrx, rxRaw, sizeof(mrx));
+				const uint32_t rxCrc =
+					(static_cast<uint32_t>(rxRaw[128]) << 24u) |
+					(static_cast<uint32_t>(rxRaw[129]) << 16u) |
+					(static_cast<uint32_t>(rxRaw[130]) << 8u) |
+					static_cast<uint32_t>(rxRaw[131]);
+				if (rxCrc == Crc32Bytes(rxRaw, 128u))
+				{
+					smash4_online::CustomMiiSyncRecord rec{};
+					if (smash4_online::decode_custom_mii_sync_wire(
+					        mrx.s4m2, sizeof(mrx.s4m2), rec, setup.allowCustomMiiSize))
+					{
+						receivedMii[mrx.slot] = true;
+						auto& dst = setup.players[mrx.slot];
+						dst.hasMii = true;
+						dst.miiClass = rec.mii_class;
+						dst.miiVoice = rec.voice;
+						dst.miiHatId = rec.hat_id;
+						dst.miiOutfitId = rec.outfit_id;
+						dst.miiFavColor = rec.fav_color;
+						dst.miiCustomSize = rec.has_custom_size();
+						dst.miiStoreData = rec.ffl_store_data;
+						for (size_t i = 0u; i < 4u; ++i)
+							dst.customSpecials[i] = (mrx.specials[i] <= 2u) ? mrx.specials[i] : 0u;
+						cemuLog_log(LogType::Force, "[Smash4S4MP] Received peer Mii slot={} class={} hat={} outfit={} fav={} size={}x{}",
+							mrx.slot, rec.mii_class, rec.hat_id, rec.outfit_id, rec.fav_color, rec.height(), rec.weight());
+					}
+				}
+			}
+#endif
 			else
 			{
 				sock.WaitReadable(20);
@@ -1096,8 +1258,14 @@ namespace Smash4Online::Detail
 		localSk.setupKey = localKey;
 
 		std::array<bool, 8> skGot{};
+		std::array<bool, 8> skPeerAckedUs{};
 		skGot[localPkt.slot] = true;
+		skPeerAckedUs[localPkt.slot] = true;
+		uint8_t localAckMask = static_cast<uint8_t>(1u << localPkt.slot);
+		localSk.reserved[0] = localAckMask;
 		bool allSkComplete = false;
+		bool allSkSeen = false;
+		auto skAckDrainDeadline = std::chrono::steady_clock::time_point::max();
 		bool mismatch = !allPicksComplete;
 		const auto skDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3500);
 		auto nextSkSend = std::chrono::steady_clock::now();
@@ -1105,6 +1273,7 @@ namespace Smash4Online::Detail
 		while (std::chrono::steady_clock::now() < skDeadline && !mismatch)
 		{
 			const auto now = std::chrono::steady_clock::now();
+			localSk.reserved[0] = localAckMask;
 			if (now >= nextSkSend)
 			{
 				for (const auto& [rslot, ra] : remotes)
@@ -1113,21 +1282,36 @@ namespace Smash4Online::Detail
 			}
 
 			bool allSk = true;
+			bool allAckedUs = true;
 			for (const auto& [rslot, ra] : remotes)
 			{
-				if (rslot >= 0 && rslot < 8 && !skGot[rslot])
+				if (rslot >= 0 && rslot < 8)
 				{
-					allSk = false;
-					break;
+					if (!skGot[rslot])
+					{
+						allSk = false;
+						allAckedUs = false;
+						break;
+					}
+					if (!skPeerAckedUs[rslot])
+						allAckedUs = false;
 				}
 			}
-			if (allSk)
+			if (allSk && !allSkSeen)
+			{
+				allSkSeen = true;
+				skAckDrainDeadline = now + std::chrono::milliseconds(200);
+				for (const auto& [rslot, ra] : remotes)
+					sock.SendTo(&localSk, sizeof(localSk), ra);
+			}
+			if (allSk && (allAckedUs || now >= skAckDrainDeadline))
 			{
 				allSkComplete = true;
 				for (int k = 0; k < 3; ++k)
 					for (const auto& [rslot, ra] : remotes)
 						sock.SendTo(&localSk, sizeof(localSk), ra);
-				cemuLog_log(LogType::Force, "[Smash4S4SK] Setup key matched: 0x{:016x}", static_cast<unsigned long long>(localKey));
+				cemuLog_log(LogType::Force, "[Smash4S4SK] Setup key matched: 0x{:016x} (acked={})",
+					static_cast<unsigned long long>(localKey), allAckedUs ? 1 : 0);
 				break;
 			}
 
@@ -1147,13 +1331,20 @@ namespace Smash4Online::Detail
 						break;
 					}
 					skGot[rxSk.slot] = true;
+					localAckMask |= static_cast<uint8_t>(1u << rxSk.slot);
+					if ((rxSk.reserved[0] & static_cast<uint8_t>(1u << localPkt.slot)) != 0u)
+						skPeerAckedUs[rxSk.slot] = true;
 				}
 			}
-			else if (n == static_cast<int>(sizeof(PreMatchPacket)) && std::memcmp(rxBuf, "S4MS", 4) == 0)
+			else if (n == static_cast<int>(sizeof(PreMatchPacket)) && std::memcmp(rxBuf, "S4MS", 4) == 0 && (rxBuf[11] & 2u) == 0u)
 			{
 				// Peer is still awaiting our S4MS pick packet (e.g. packet loss or late relay ACK): echo immediately!
 				for (const auto& [rslot, ra] : remotes)
+				{
 					sock.SendTo(&localPkt, sizeof(localPkt), ra);
+					if (hasLocalMiiPkt)
+						sock.SendTo(&localMiiPkt, sizeof(localMiiPkt), ra);
+				}
 			}
 			else
 			{
@@ -1198,26 +1389,35 @@ namespace Smash4Online::Detail
 				}
 				if (rtts.size() >= 8)
 					break;
-				PingProbePacket rx{};
+				uint8_t rxRaw[256]{};
 				Online::UdpEndpoint from{};
-				const int n = sock.RecvFrom(&rx, sizeof(rx), &from);
-				if (n == static_cast<int>(sizeof(rx)) && std::memcmp(rx.magic, "S4PG", 4) == 0 &&
-				    rx.version == 1 && rx.matchIdHash == matchHash)
+				const int n = sock.RecvFrom(rxRaw, sizeof(rxRaw), &from);
+				if (n == static_cast<int>(sizeof(SetupKeyPacket)) && std::memcmp(rxRaw, "S4SK", 4) == 0)
 				{
-					if (rx.kind == 0)
+					// Peer is still finishing the S4SK barrier after packet drop: echo our confirmed S4SK immediately!
+					sock.SendTo(&localSk, sizeof(localSk), from);
+				}
+				else if (n == static_cast<int>(sizeof(PingProbePacket)) && std::memcmp(rxRaw, "S4PG", 4) == 0)
+				{
+					PingProbePacket rx{};
+					std::memcpy(&rx, rxRaw, sizeof(rx));
+					if (rx.version == 1 && rx.matchIdHash == matchHash)
 					{
-						PingProbePacket pong = rx;
-						pong.kind = 1;
-						pong.slot = localPkt.slot;
-						sock.SendTo(&pong, sizeof(pong), from);
-					}
-					else if (rx.kind == 1 && rx.seq < 8 && !gotPong[rx.seq])
-					{
-						gotPong[rx.seq] = true;
-						const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
-							std::chrono::steady_clock::now() - sentAt[rx.seq]).count();
-						const uint32_t rttMs = std::max<uint32_t>(1u, static_cast<uint32_t>((us + 999) / 1000));
-						rtts.push_back(rttMs);
+						if (rx.kind == 0)
+						{
+							PingProbePacket pong = rx;
+							pong.kind = 1;
+							pong.slot = localPkt.slot;
+							sock.SendTo(&pong, sizeof(pong), from);
+						}
+						else if (rx.kind == 1 && rx.seq < 8 && !gotPong[rx.seq])
+						{
+							gotPong[rx.seq] = true;
+							const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+								std::chrono::steady_clock::now() - sentAt[rx.seq]).count();
+							const uint32_t rttMs = std::max<uint32_t>(1u, static_cast<uint32_t>((us + 999) / 1000));
+							rtts.push_back(rttMs);
+						}
 					}
 				}
 				else

@@ -46,6 +46,15 @@ namespace Smash4Online
 		std::string nametag;       // UTF-8 up to 10 chars (converted to UTF-16BE)
 		bool hasKeyConfig = false;
 		std::array<uint8_t, 60> keyConfig{};
+		bool hasMii = false;
+		uint8_t miiClass = 0;                 // 0=Brawler, 1=Swordfighter, 2=Gunner
+		uint8_t miiVoice = 0;                 // 0..4
+		uint16_t miiHatId = 0;                // 0..97
+		uint16_t miiOutfitId = 0;             // 0..124
+		uint8_t miiFavColor = 0;              // 0..11
+		bool miiCustomSize = false;
+		std::array<uint8_t, 96> miiStoreData{};
+		std::array<uint8_t, 4> customSpecials{ 0, 0, 0, 0 };
 	};
 
 	struct MatchSetup
@@ -63,6 +72,8 @@ namespace Smash4Online
 		bool saltyRunback = false;
 		bool rankedMode = false;
 		bool startNetSession = false;
+		bool allowCustomMiiSize = false;
+		bool customSpecialsEnabled = false;
 		uint64_t matchSeed = 0x534D345355533330ULL;
 		std::array<PlayerSetup, 8> players{};
 	};

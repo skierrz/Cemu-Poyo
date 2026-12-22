@@ -5,6 +5,8 @@
 
 namespace Smash4Online::Detail
 {
+	static uint32_t g_sssPeerTimeoutFrames = 0u;
+
 	std::string FormatSssHeaderText(const BrawlOnlineCore::StageSetupView& ss)
 	{
 		if (!ss.active)
@@ -255,6 +257,7 @@ namespace Smash4Online::Detail
 			g_sssLastHeaderText.clear();
 			g_sssDumpedStageTable = false;
 			g_sssBottomBarHiddenCount = 0u;
+			g_sssPeerTimeoutFrames = 0u;
 			if (striking)
 				g_currentScene = "StageSelectScene";
 		}
@@ -551,9 +554,10 @@ namespace Smash4Online::Detail
 			return PoyoBridge::GuestHookAction::RunOriginal;
 		}
 
-		// Enforce turn timeout so Stage Select can never deadlock!
+		// Enforce turn timeout on both local and remote turns so Stage Select can never deadlock!
 		if (ss.myTurn && ss.seconds == 0 && !ss.selectable.empty())
 		{
+			g_sssPeerTimeoutFrames = 0u;
 			const uint8_t autoStage = ss.selectable[0];
 			if (BrawlOnlineCore::StageSetupAct(autoStage))
 			{
@@ -568,6 +572,54 @@ namespace Smash4Online::Detail
 					return PoyoBridge::GuestHookAction::RunOriginal;
 				}
 			}
+		}
+		else if (!ss.myTurn && ss.seconds == 0)
+		{
+			if (++g_sssPeerTimeoutFrames >= 180u)
+			{
+				g_sssPeerTimeoutFrames = 0u;
+				CloseS4ssSocket();
+				g_inOnlineStageStrike.store(false, std::memory_order_release);
+				g_pendingEnterStageSelect.store(false, std::memory_order_release);
+				uint32_t seqThis = 0u;
+				{
+					std::lock_guard lk(g_mtx);
+					seqThis = g_seqSceneThis;
+					g_hasPendingNetHandover = false;
+					g_pendingNetHandover = {};
+					g_hasActiveHandover = false;
+					g_activeHandover = {};
+					g_pendingReenterStageSelectAfterCss = false;
+					g_roomLocalReady = false;
+					g_onlineCssLock = false;
+					SetTransientCssErrorLocked("Opponent timed out during stage strike", 5);
+				}
+				if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+				{
+					BrawlOnlineCore::StageSetupEnd();
+					BrawlOnlineCore::NotifyMatchSessionEnded();
+				}
+				g_state.store(State::ReturningToCss, std::memory_order_release);
+				cemuLog_log(LogType::Force, "[Smash4Online] Stage strike peer timeout (!myTurn, 0s + 3s grace) -> returning to CSS");
+				if (g_hasPopScene && seqThis >= 0x10000000u && memory_isAddressRangeAccessible(seqThis + 0x10u, 4u))
+				{
+					const uint32_t seqMgr = ReadBE32(seqThis + 0x10u);
+					if (seqMgr >= 0x10000000u)
+					{
+						const uint32_t sr3 = ctx.gpr[3], sr4 = ctx.gpr[4];
+						PoyoBridge::CallGuest(ctx, kVaSceneManagerPopScene, seqMgr);
+						if (g_hasStateStackReplaceTop)
+							PoyoBridge::CallGuest(ctx, kVaStateMachineRequestState, seqThis + 0xA0u, 1u);
+						ctx.gpr[3] = sr3;
+						ctx.gpr[4] = sr4;
+					}
+				}
+				return PoyoBridge::GuestHookAction::Return;
+			}
+		}
+		else
+		{
+			g_sssPeerTimeoutFrames = 0u;
 		}
 
 		const int sfx = g_sssPendingSfx.exchange(-1, std::memory_order_acq_rel);

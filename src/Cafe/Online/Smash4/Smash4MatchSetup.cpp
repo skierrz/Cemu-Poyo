@@ -1,10 +1,63 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
+#include "smash4_online/mii_sync.h"
 #endif
 
 namespace Smash4Online::Detail
 {
+	namespace
+	{
+		constexpr bool IsMiiUiFighterId(uint8_t fid) noexcept
+		{
+			return fid >= 1u && fid <= 3u;
+		}
+
+#if defined(ENABLE_4GLORY_PLUGIN)
+		smash4_online::CustomMiiSyncRecord PlayerSetupToMiiRecord(const PlayerSetup& p) noexcept
+		{
+			smash4_online::CustomMiiSyncRecord rec{};
+			rec.mii_class = p.miiClass;
+			rec.voice = p.miiVoice;
+			rec.hat_id = p.miiHatId;
+			rec.outfit_id = p.miiOutfitId;
+			rec.fav_color = p.miiFavColor;
+			rec.flags = p.miiCustomSize ? smash4_online::kMiiSyncFlagCustomSize : 0u;
+			rec.ffl_store_data = p.miiStoreData;
+			return rec;
+		}
+
+		void ApplyMiiRecordToPlayerSetup(const smash4_online::CustomMiiSyncRecord& rec, PlayerSetup& p) noexcept
+		{
+			p.hasMii = true;
+			p.miiClass = rec.mii_class;
+			p.miiVoice = rec.voice;
+			p.miiHatId = rec.hat_id;
+			p.miiOutfitId = rec.outfit_id;
+			p.miiFavColor = rec.fav_color;
+			p.miiCustomSize = rec.has_custom_size();
+			p.miiStoreData = rec.ffl_store_data;
+		}
+
+		bool ResolveEffectiveMiiForPlayer(const PlayerSetup& p,
+		                                  bool allowCustomSize,
+		                                  smash4_online::CustomMiiSyncRecord& out) noexcept
+		{
+			if (!IsMiiUiFighterId(p.fighterId))
+				return false;
+			const uint8_t cls = static_cast<uint8_t>(p.fighterId - 1u);
+			if (p.hasMii)
+			{
+				out = PlayerSetupToMiiRecord(p);
+				out.mii_class = cls;
+				if (smash4_online::sanitize_custom_mii_sync_record(out, allowCustomSize))
+					return true;
+			}
+			return smash4_online::build_default_custom_mii_sync_record(cls, out);
+		}
+#endif
+	} // namespace
 	uint32_t Crc32Bytes(const uint8_t* data, size_t len) noexcept
 	{
 		uint32_t crc = 0xFFFFFFFFu;
@@ -190,6 +243,24 @@ namespace Smash4Online::Detail
 			mixU8(static_cast<uint8_t>(p.padSlot));
 			mixU8(p.hasKeyConfig ? 1u : 0u);
 			mixU32(p.hasKeyConfig ? Crc32Bytes(p.keyConfig.data(), p.keyConfig.size()) : 0u);
+			if (IsMiiUiFighterId(p.fighterId))
+			{
+				mixU8(p.hasMii ? 1u : 0u);
+				if (p.hasMii)
+				{
+					mixU8(p.miiClass);
+					mixU8(p.miiVoice);
+					mixU8(static_cast<uint8_t>(p.miiHatId >> 8));
+					mixU8(static_cast<uint8_t>(p.miiHatId & 0xFFu));
+					mixU8(static_cast<uint8_t>(p.miiOutfitId >> 8));
+					mixU8(static_cast<uint8_t>(p.miiOutfitId & 0xFFu));
+					mixU8(p.miiFavColor);
+					mixU8(p.miiCustomSize ? 1u : 0u);
+					mixU32(Crc32Bytes(p.miiStoreData.data(), p.miiStoreData.size()));
+				}
+				for (uint8_t sp : p.customSpecials)
+					mixU8(sp <= 2u ? sp : 0u);
+			}
 		}
 		return h;
 	}
@@ -285,7 +356,7 @@ namespace Smash4Online::Detail
 			{
 				uint8_t slotHandicapIdx = 0u;
 				uint16_t slotHandicapDmg = 0u;
-				if (!setup.startNetSession && handicapMode == 2u && maxHandicapPct > 0u)
+				if (handicapMode == 2u && maxHandicapPct > 0u)
 				{
 					const uint8_t rawIdx = ReadU8(sb + 0x18u + 0x00u);
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -332,6 +403,27 @@ namespace Smash4Online::Detail
 		WriteBE32(kVaMasterPrng + 0x04u, sLo ? sLo : 0x9ABCDEF0u);
 		WriteBE32(kVaMasterPrng + 0x08u, (sHi ^ 0xA5A55A5Au) | 1u);
 		WriteBE32(kVaMasterPrng + 0x0Cu, (sLo ^ 0x5A5AA5A5u) | 1u);
+
+		// 4. Register synchronized Mii FFLStoreData into GuestMiiManager (*(0x102F7350)) slots 1..8 & 9..11
+		//    BEFORE BuildMatchFromCSS executes so native Mii construction sees every player's exact face/size.
+#if defined(ENABLE_4GLORY_PLUGIN)
+		{
+			std::array<bool, 8> act{};
+			std::array<uint8_t, 8> fids{};
+			std::array<bool, 8> hasMii{};
+			std::array<smash4_online::CustomMiiSyncRecord, 8> miis{};
+			for (size_t s = 0; s < 8u; ++s)
+			{
+				act[s] = setup.players[s].active;
+				fids[s] = setup.players[s].fighterId;
+				hasMii[s] = setup.players[s].hasMii;
+				if (hasMii[s])
+					miis[s] = PlayerSetupToMiiRecord(setup.players[s]);
+			}
+			(void)ForGloryOnline::Extensions::InjectGuestMiiManagerSlots(
+				act, fids, hasMii, miis, setup.allowCustomMiiSize);
+		}
+#endif
 	}
 
 	// Patch post-build MatchPlayerSetup[8] nametags, resolved costumes, and PRNG inside LaunchMelee.
@@ -362,7 +454,7 @@ namespace Smash4Online::Detail
 #endif
 				const uint16_t curDmg = ReadBE16(mpBase + 0x32u);
 				uint16_t safeDmg = 0u;
-				if (!setup.startNetSession && handicapMode == 2u && maxHandicapPct > 0u)
+				if (handicapMode == 2u && maxHandicapPct > 0u)
 				{
 #if defined(ENABLE_4GLORY_PLUGIN)
 					safeDmg = smash4_online::guest_layout::clamp_handicap_damage(curDmg, maxHandicapPct);
@@ -373,6 +465,76 @@ namespace Smash4Online::Detail
 				WriteBE16(mpBase + 0x32u, safeDmg);
 			}
 			WriteUtf16BeNametag(mpBase, p.nametag);
+
+			// Unconditionally enforce neutral equipment (zero stat buffs/bonuses online) and
+			// deterministic custom specials (+0x1D0..+0x1D3).
+			const bool allowSpecialsForSlot = setup.customSpecialsEnabled || IsMiiUiFighterId(p.fighterId);
+			for (uint32_t i = 0u; i < 4u; ++i)
+			{
+				const uint8_t sp = allowSpecialsForSlot ? std::min<uint8_t>(p.customSpecials[i], 2u) : 0u;
+				WriteU8(mpBase + 0x1D0u + i, sp);
+			}
+			WriteU8(mpBase + 0x1D4u, 0xFFu);
+			WriteU8(mpBase + 0x1D5u, 0xFFu);
+			WriteU8(mpBase + 0x1D6u, 0xFFu);
+			for (uint32_t i = 0u; i < 50u; ++i)
+				WriteBE32(mpBase + 0x1D8u + i * 4u, 0x3F800000u);
+
+#if defined(ENABLE_4GLORY_PLUGIN)
+			// Inject synchronized Mii Fighter FFLStoreData + outfit/hat/favColor into MatchPlayerSetup[slot]
+			// and keep GuestMiiManager[slot + 1] synchronized (including crossplay peer_app_blob S4M2/S4AB).
+			if (IsMiiUiFighterId(p.fighterId))
+			{
+				PlayerSetup effectivePlayer = p;
+				bool fromPeerAppBlob = false;
+				if (!effectivePlayer.hasMii && IsForGloryMode())
+				{
+					std::vector<uint8_t> peerBlob;
+					if (ForGloryOnline::CoreBackend::GetPeerHandshakeAppBlob(static_cast<int>(slot), peerBlob) &&
+					    !peerBlob.empty())
+					{
+						smash4_online::DecodedHandshakeAppBlob dec{};
+						if (smash4_online::decode_handshake_app_blob(
+						        peerBlob.data(), peerBlob.size(), dec, setup.allowCustomMiiSize) &&
+						    dec.has_custom_mii &&
+						    dec.custom_mii.mii_class == static_cast<uint8_t>(p.fighterId - 1u))
+						{
+							ApplyMiiRecordToPlayerSetup(dec.custom_mii, effectivePlayer);
+							fromPeerAppBlob = true;
+						}
+					}
+				}
+				smash4_online::CustomMiiSyncRecord resolved{};
+				if (ResolveEffectiveMiiForPlayer(effectivePlayer, setup.allowCustomMiiSize, resolved))
+				{
+					WriteU8(mpBase + smash4_online::kMpIsMiiOff, 1u);
+					const uint32_t fflVa = mpBase + smash4_online::kMpMiiStoreDataOff;
+					if (IsGuestWritable(fflVa, static_cast<uint32_t>(smash4_online::kFflStoreDataSize)))
+					{
+						uint8_t* dst = memory_getPointerFromVirtualOffset(fflVa);
+						Rollback::EnsureWritable(dst, smash4_online::kFflStoreDataSize);
+						std::memcpy(dst, resolved.ffl_store_data.data(), smash4_online::kFflStoreDataSize);
+					}
+					WriteBE16(mpBase + smash4_online::kMpMiiManagerSlotOff, static_cast<uint16_t>(slot + 1u));
+					WriteBE16(mpBase + smash4_online::kMpMiiOutfitIdOff, resolved.outfit_id);
+					WriteBE16(mpBase + smash4_online::kMpMiiHatIdOff, resolved.hat_id);
+					WriteBE16(mpBase + smash4_online::kMpMiiFavColorOff, static_cast<uint16_t>(resolved.fav_color));
+					if (fromPeerAppBlob)
+					{
+						std::array<bool, 8> act{};
+						std::array<uint8_t, 8> fids{};
+						std::array<bool, 8> hasMii{};
+						std::array<smash4_online::CustomMiiSyncRecord, 8> miis{};
+						act[slot] = true;
+						fids[slot] = p.fighterId;
+						hasMii[slot] = true;
+						miis[slot] = resolved;
+						(void)ForGloryOnline::Extensions::InjectGuestMiiManagerSlots(
+							act, fids, hasMii, miis, setup.allowCustomMiiSize);
+					}
+				}
+			}
+#endif
 		}
 		// Re-seed Master PRNG right before MeleeScene consumes it in BattleScene::InitMatchAndSeed
 		Smash4Online::ReseedMatchPrngNow();
@@ -589,6 +751,7 @@ namespace Smash4Online::Detail
 				rules.stocks = rm.rules.stocks;
 				rules.timeMinutes = rm.rules.timeMinutes;
 				rules.teamAttack = rm.rules.teamAttack;
+				rules.pauseNormal = rm.rules.pauseNormal;
 			}
 		}
 
@@ -682,6 +845,22 @@ namespace Smash4Online::Detail
 			}
 			dst.fighterId = p.isLocal ? g_rememberedFighterId : kDefaultRosterFighterIds[p.slot % 4];
 			dst.costumeId = p.isLocal ? g_rememberedCostumeId : 0u;
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (p.isLocal && IsMiiUiFighterId(dst.fighterId))
+			{
+				const uint32_t cssSlot = (inRoom && rm.localSlot >= 0 && rm.localSlot < 4)
+					? static_cast<uint32_t>(rm.localSlot)
+					: 0u;
+				smash4_online::CustomMiiSyncRecord localMii{};
+				std::array<uint8_t, 4> localSpecials{ 0u, 0u, 0u, 0u };
+				if (ForGloryOnline::Extensions::ReadLocalCssMii(
+				        cssSlot, dst.fighterId, s.allowCustomMiiSize, localMii, localSpecials))
+				{
+					ApplyMiiRecordToPlayerSetup(localMii, dst);
+					dst.customSpecials = localSpecials;
+				}
+			}
+#endif
 			if (p.isLocal && hasLiveKc)
 			{
 				dst.hasKeyConfig = true;

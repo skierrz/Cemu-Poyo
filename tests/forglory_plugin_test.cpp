@@ -9,6 +9,7 @@
 #include "Cafe/Online/OnlinePlugin.h"
 #include "Cafe/Online/Smash4/Smash4CssChromePlan.h"
 #include "smash4_online/adapters/engine_adapter_contract.h"
+#include "smash4_online/mii_sync.h"
 #include "smash4_online/online_session.h"
 #include "smash4_online/persistence.h"
 #include "smash4_online/replay_format.h"
@@ -990,7 +991,35 @@ int main()
 		FG_CHECK(FitHeaderModeLabel("FFA", 80.0f) == "FFA");
 	}
 
-	std::printf("CemuForGloryPluginTest: ALL PASSED (%u hooks, Gems 1-4, SaveSanitizer, Persistence, Replay, 8B crossplay wire, IPC, MenuGuard, Auto/Fixed Delay, CodeCaveArena, ModalQueue, StatusSnapshot)\n",
+	// 9. Native Mii Sync: clean-room empty FFL DBs, FFLAdditionalInfo fallback, S4M2/S4AB crossplay handshake blob.
+	{
+		const auto odb = smash4_online::build_clean_ffl_official_db();
+		const auto hdb = smash4_online::build_clean_ffl_hidden_db();
+		FG_CHECK(odb.size() == smash4_online::kFflOfficialDbSize);
+		FG_CHECK(hdb.size() == smash4_online::kFflHiddenDbSize);
+		FG_CHECK(smash4_online::classify_ffl_database_path(
+			"/vol/storage_mlc01/usr/save/00050010/1004a100/user/common/db/FFL_ODB.dat") == smash4_online::FflDbKind::kOfficial);
+		FG_CHECK(smash4_online::classify_ffl_database_path(
+			"/vol/storage_mlc01/sys/title/0005001b/10056000/content/FFLResHigh.dat") == smash4_online::FflDbKind::kNone);
+
+		smash4_online::CustomMiiSyncRecord rec{};
+		FG_CHECK(smash4_online::build_default_custom_mii_sync_record(smash4_online::kMiiClassBrawler, rec));
+		rec.hat_id = 17u;
+		rec.outfit_id = 33u;
+		rec.voice = 2u;
+		std::vector<uint8_t> appBlob;
+		FG_CHECK(smash4_online::encode_handshake_app_blob(nullptr, &rec, appBlob, false));
+		FG_CHECK(appBlob.size() == smash4_online::kMiiSyncWireBytes);
+		smash4_online::DecodedHandshakeAppBlob dec{};
+		FG_CHECK(smash4_online::decode_handshake_app_blob(appBlob.data(), appBlob.size(), dec, false));
+		FG_CHECK(dec.has_custom_mii && dec.custom_mii.hat_id == 17u && dec.custom_mii.outfit_id == 33u);
+
+		std::array<uint8_t, smash4_online::kFflAdditionalInfoSize> info{};
+		FG_CHECK(smash4_online::decode_ffl_store_data_to_additional_info(
+			rec.ffl_store_data.data(), rec.ffl_store_data.size(), info.data(), info.size()));
+	}
+
+	std::printf("CemuForGloryPluginTest: ALL PASSED (%u hooks, Gems 1-4, SaveSanitizer, Persistence, Replay, 8B crossplay wire, IPC, MenuGuard, Auto/Fixed Delay, CodeCaveArena, ModalQueue, StatusSnapshot, MiiSync)\n",
 		hooksInstalled);
 	return 0;
 }
