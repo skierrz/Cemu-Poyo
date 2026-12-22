@@ -1367,59 +1367,67 @@ namespace ForGloryOnline::CoreBackend
 				(void)g_mmSock.SendDatagram(dgram.data(), dgram.size());
 			}
 
-			// 4. Sync room snapshot from MatchmakingClient state
+			// 4. Sync room snapshot from MatchmakingClient state (skip mutating g_room during Direct 1v1 search)
 			const auto mmSt = g_mmClient.state();
 			if (mmSt == smash4_online::MatchmakingState::kInRoom)
 			{
-				g_room.inRoom = true;
-				g_room.joining = false;
-				g_room.error = false;
-				if (!g_mmClient.room_code().empty())
-					g_room.code = g_mmClient.room_code();
-				g_room.localSlot = static_cast<int>(g_mmClient.room_local_slot());
-				g_room.isHost = (g_room.localSlot == 0);
-				g_room.hostSlot = 0;
+				const bool isDirectRoom = (g_searchMode == BrawlOnlineCore::SearchMode::Direct && !g_activeDirectCode.empty());
 				const uint8_t maxP = std::clamp<uint8_t>(g_mmClient.room_max_players(), 2u, 4u);
 				const uint8_t curP = std::clamp<uint8_t>(g_mmClient.room_current_players(), 1u, maxP);
-				if (g_room.slots.size() < 4u)
-					g_room.slots.resize(4u);
-				for (int i = 0; i < 4; ++i)
+				const bool isRoomHost = (g_mmClient.room_local_slot() == 0u);
+				if (!isDirectRoom)
 				{
-					g_room.slots[i].open = (i < static_cast<int>(maxP));
-					g_room.slots[i].host = (i == 0);
-					if (i == g_room.localSlot)
+					g_room.inRoom = true;
+					g_room.joining = false;
+					g_room.error = false;
+					if (!g_mmClient.room_code().empty())
+						g_room.code = g_mmClient.room_code();
+					g_room.localSlot = static_cast<int>(g_mmClient.room_local_slot());
+					g_room.isHost = isRoomHost;
+					g_room.hostSlot = 0;
+					if (g_room.slots.size() < 4u)
+						g_room.slots.resize(4u);
+					for (int i = 0; i < 4; ++i)
 					{
-						g_room.slots[i].occupied = true;
-						g_room.slots[i].name = g_userIdentity.effective_player_tag();
-						g_room.slots[i].code = g_userIdentity.connect_code;
+						g_room.slots[i].open = (i < static_cast<int>(maxP));
+						g_room.slots[i].host = (i == 0);
+						if (i == g_room.localSlot)
+						{
+							g_room.slots[i].occupied = true;
+							g_room.slots[i].name = g_userIdentity.effective_player_tag();
+							g_room.slots[i].code = g_userIdentity.connect_code;
+						}
+						else if (i < static_cast<int>(curP))
+						{
+							g_room.slots[i].occupied = true;
+							if (g_room.slots[i].name.empty())
+								g_room.slots[i].name = "Player " + std::to_string(i + 1);
+						}
+						else
+						{
+							g_room.slots[i].occupied = false;
+							g_room.slots[i].ready = false;
+						}
 					}
-					else if (i < static_cast<int>(curP))
-					{
-						g_room.slots[i].occupied = true;
-						if (g_room.slots[i].name.empty())
-							g_room.slots[i].name = "Player " + std::to_string(i + 1);
-					}
-					else
-					{
-						g_room.slots[i].occupied = false;
-						g_room.slots[i].ready = false;
-					}
+					g_room.statusText = "Room " + g_room.code + " (" + std::to_string(curP) + "/" + std::to_string(maxP) + ")";
 				}
-				g_room.statusText = "Room " + g_room.code + " (" + std::to_string(curP) + "/" + std::to_string(maxP) + ")";
 
-				if ((g_roomMatchStartRequested || g_ipcAutoStartRoomHost) && g_room.isHost && curP >= 2u)
+				if ((g_roomMatchStartRequested || g_ipcAutoStartRoomHost || isDirectRoom) && isRoomHost && curP >= 2u)
 				{
 					const uint64_t now = MonotonicNowMs();
 					if (g_lastRoomStartTryMs == 0u || (now - g_lastRoomStartTryMs) >= 500u)
 					{
 						g_lastRoomStartTryMs = now;
 						uint16_t rflags = smash4_online::kRoomRulesetExplicitFlags;
-						if (g_room.rules.itemFrequency > 0u)
-							rflags |= smash4_online::kRoomRulesetItemsOn;
-						if (g_room.teams)
-							rflags |= smash4_online::kRoomRulesetTeams;
-						if (g_room.rules.hazards)
-							rflags |= smash4_online::kRoomRulesetHazardsOn;
+						if (!isDirectRoom)
+						{
+							if (g_room.rules.itemFrequency > 0u)
+								rflags |= smash4_online::kRoomRulesetItemsOn;
+							if (g_room.teams)
+								rflags |= smash4_online::kRoomRulesetTeams;
+							if (g_room.rules.hazards)
+								rflags |= smash4_online::kRoomRulesetHazardsOn;
+						}
 						std::string startErr;
 						if (g_mmClient.start_room_match(0u, rflags, 0u, nullptr, &startErr))
 						{
@@ -2274,6 +2282,10 @@ namespace ForGloryOnline::CoreBackend
 		g_activeDirectCode.clear();
 		g_ipcAutoStartRoomHost = false;
 		g_roomMatchStartRequested = false;
+		g_room.inRoom = false;
+		g_room.joining = false;
+		g_room.code.clear();
+		g_room.statusText.clear();
 		g_lastSearchError.clear();
 		g_hasStoredAssignment = false;
 		g_hasStoredHandoverPlan = false;
@@ -2327,6 +2339,9 @@ namespace ForGloryOnline::CoreBackend
 		if (!g_hasStoredAssignment || g_handoverConsumed)
 			return false;
 		out = BuildBrawlHandoverFromAssignmentLocked(g_storedAssignment);
+		// Release the IPv4 reservation socket immediately (keeping m_port recorded) so Windows Winsock
+		// never steals inbound IPv4 S4MS/S4SK/S4PG/S4SS/S4CP UDP datagrams from PeerUdpSocket's dual-stack bind.
+		(void)g_portRes.ReleaseForBind();
 		g_handoverConsumed = true;
 		return true;
 	}
@@ -2418,6 +2433,10 @@ namespace ForGloryOnline::CoreBackend
 		g_ipcAutoStartRoomHost = false;
 		g_directAutoCreatePending = false;
 		g_activeDirectCode.clear();
+		g_room.inRoom = false;
+		g_room.joining = false;
+		g_room.code.clear();
+		g_room.statusText.clear();
 		const uint8_t sJoin = g_room.launcherJoinSeq;
 		const uint8_t sCreate = g_room.launcherCreateSeq;
 		const uint8_t sDirect = g_room.launcherDirectSeq;
@@ -2607,6 +2626,10 @@ namespace ForGloryOnline::CoreBackend
 		g_ipcAutoStartRoomHost = false;
 		g_directAutoCreatePending = false;
 		g_activeDirectCode.clear();
+		g_room.inRoom = false;
+		g_room.joining = false;
+		g_room.code.clear();
+		g_room.statusText.clear();
 		if (g_initialized)
 		{
 			ConfigureMmClientLocked();
