@@ -192,6 +192,7 @@ namespace Smash4Online::Detail
 		bool practiceWaitStartRelease = false;
 		bool practiceBlockCssStart = false;
 		bool lastFrameConsumedByModal = false;
+		CssHoldZTracker holdZ{};
 	};
 
 	struct PanelLumenBinding
@@ -514,6 +515,12 @@ namespace Smash4Online::Detail
 	extern bool g_inTwosPartyMode;
 	extern bool g_directPeerConnected;
 	extern std::string g_directOpponentName;
+	extern bool g_pairedCssPeerActive;
+	extern std::string g_pairedCssOpponentName;
+	extern bool g_pairedCssLocalReady;
+	extern bool g_pairedCssRemoteReady;
+	extern std::atomic<int> g_cssDisconnectHoldFrames;
+	extern std::atomic<bool> g_quickChatOpen;
 	extern std::string g_rankedOpponentName;
 	extern bool g_roomBarFocused;
 	extern int g_roomBarFocusIdx;
@@ -643,6 +650,9 @@ namespace Smash4Online::Detail
 	extern bool g_hasBuildMatchFromCss;
 	extern bool g_hasStateStackReplaceTop;
 	extern bool g_hasEnterState2;
+	extern bool g_hasSssChangePage;
+	extern std::atomic<bool> g_sssPeerLeftRemote;
+	extern SssPageSyncCrdt g_sssPageSyncCrdt;
 	extern bool g_hasLumenSetTextUtf16BySlot;
 	extern bool g_hasUiSfxPlay;
 	extern bool g_hasUiSfxRelease;
@@ -727,6 +737,7 @@ namespace Smash4Online::Detail
 	void CloseS4ssSocket() noexcept;
 	void StartS4ssSocket(const BrawlOnlineCore::MatchHandover& ho, uint32_t matchHash) noexcept;
 	void SendS4ssPacket() noexcept;
+	void SendS4ssPeerLeaveBurst() noexcept;
 	bool PumpS4ssSocket() noexcept;
 	void SendS4cpPacket() noexcept;
 	void StartRankedCharPick(const BrawlOnlineCore::MatchHandover& ho, const MatchSetup& setup,

@@ -218,6 +218,7 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaMenuSequenceSceneName = 0x10004590u;
 	constexpr uint32_t kVaMeleeLocalSeqSceneName = 0x100CCB20u;
 	constexpr uint32_t kVaStageSelectSceneName = 0x10020CB0u;
+	constexpr uint32_t kVaStageSelectChangePage = 0x022455B0u;
 	// Dynamic CODE_CAVE scratch arena layout (allocated via RPLLoader_AllocateCodeCaveMem(16384, kScratchArenaTotalBytes)).
 	// 16 KiB alignment & padded size guarantee host scratch never shares a 4 KiB x86 / 16 KiB ARM64 CoW page
 	// with mod GraphicPack PatchGroup code caves.

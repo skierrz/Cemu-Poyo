@@ -548,6 +548,9 @@ namespace Smash4Online::Detail
 		{
 			bool inTwos = false;
 			bool directConn = false;
+			bool pairedActive = false;
+			bool pairedLocalReady = false;
+			std::string pairedOpp;
 			std::string directOpp;
 			std::string directCode;
 			bool cpActive = false;
@@ -560,6 +563,9 @@ namespace Smash4Online::Detail
 				std::lock_guard lk(g_mtx);
 				inTwos = g_inTwosPartyMode;
 				directConn = g_directPeerConnected;
+				pairedActive = g_pairedCssPeerActive;
+				pairedLocalReady = g_pairedCssLocalReady;
+				pairedOpp = g_pairedCssOpponentName;
 				directOpp = g_directOpponentName;
 				directCode = g_activeConnectCode;
 				cpActive = g_charPickActive;
@@ -638,6 +644,12 @@ namespace Smash4Online::Detail
 				bannerTxt = cbuf;
 				btn08Line2 = "Pick Fighter (" + std::to_string(cpSecs) + "s)";
 			}
+			else if (pairedActive && pairedLocalReady)
+			{
+				const std::string& oppLabel = !pairedOpp.empty() ? pairedOpp : (!directOpp.empty() ? directOpp : std::string("opponent"));
+				bannerTxt = "LOCKED - Waiting on " + oppLabel;
+				btn08Line2 = "Waiting...";
+			}
 			else if (locked)
 			{
 				std::chrono::steady_clock::time_point startedAt{};
@@ -665,6 +677,11 @@ namespace Smash4Online::Detail
 				btn08Line2 = directConn ? directOpp
 					: (!directCode.empty() ? directCode : "Direct Ready");
 			}
+			else if (sm == BrawlOnlineCore::SearchMode::Unranked && pairedActive && !pairedOpp.empty())
+			{
+				bannerTxt = "PLAYING: " + pairedOpp + " - START";
+				btn08Line2 = pairedOpp;
+			}
 			else
 			{
 				bannerTxt = "PRESS START TO SEARCH";
@@ -691,14 +708,15 @@ namespace Smash4Online::Detail
 			SetMsbtOverride("MmelChara_36", fitted1v1Mode);
 			SetMsbtOverride("MmelChara_37", fitted1v1Mode);
 			SetMsbtOverride("MmelChara_38", fitted1v1Mode);
-			const std::string p2PillText = locked ? std::string("Searching...")
+			const std::string p2PillText = (locked && !pairedActive) ? std::string("Searching...")
 				: (inTwos ? std::string("A: Enter Code")
 				: (isTwosQueue ? std::string("Searching...")
 				: ((cpActive && !cpPeerName.empty()) ? cpPeerName
 				: ((directConn && !directOpp.empty()) ? directOpp
+				: ((pairedActive && !pairedOpp.empty()) ? pairedOpp
 				: ((sm == BrawlOnlineCore::SearchMode::Direct)
 					? (!directCode.empty() ? directCode : std::string("Direct 1v1"))
-					: std::string("1v1 Opponent"))))));
+					: std::string("1v1 Opponent")))))));
 			SetMsbtOverride("MmelChara_46", p2PillText);
 			SetMsbtOverride("MmelChara_57", bannerTxt);
 			SetMsbtOverride("MmelChara_176", bannerTxt);

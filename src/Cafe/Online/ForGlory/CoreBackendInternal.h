@@ -262,7 +262,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 		                           std::string* errOut);
 
 		bool ConnectPreMatch(uint64_t timeoutMs);
-		void DisconnectHandover() noexcept;
+		void DisconnectHandover(bool sendDisconnectBurst = true) noexcept;
 		void NoteMeasuredPeerRttMs(const std::string& peerKey, float rttMs) noexcept;
 		void SetLocalAppBlob(const uint8_t* data, size_t len) noexcept;
 		bool GetPeerAppBlob(int slot, std::vector<uint8_t>& out) const noexcept;

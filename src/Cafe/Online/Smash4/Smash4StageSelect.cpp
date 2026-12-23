@@ -211,7 +211,18 @@ namespace Smash4Online::Detail
 		if (sssThis < 0x10000000u || !memory_isAddressRangeAccessible(sssThis + 0x160u, 0x30u))
 			return;
 		const uint32_t pageIdx = ReadBE32(sssThis + 0x18Cu);
-		g_s4ssLocalCursorPage.store((pageIdx <= 2u) ? static_cast<uint8_t>(pageIdx) : 0xFFu, std::memory_order_relaxed);
+		const uint8_t pageByte = (pageIdx <= 2u) ? static_cast<uint8_t>(pageIdx) : 0xFFu;
+		g_s4ssLocalCursorPage.store(pageByte, std::memory_order_relaxed);
+		if (pageByte <= 2u && g_sssAnyonePicksActive.load(std::memory_order_acquire))
+		{
+			bool turned = false;
+			{
+				std::lock_guard lk(g_mtx);
+				turned = g_sssPageSyncCrdt.ObserveLocalPage(pageByte);
+			}
+			if (turned)
+				SendS4ssPacket();
+		}
 
 		const uint32_t cursorPtr = ReadBE32(sssThis + 0x160u);
 		if (cursorPtr < 0x10000000u || !memory_isAddressRangeAccessible(cursorPtr + 0x08u, 0x10u))
@@ -385,6 +396,7 @@ namespace Smash4Online::Detail
 		g_sssLocksDirty.store(false, std::memory_order_release);
 		g_sssAnyonePicksActive.store(false, std::memory_order_release);
 		g_sssPendingRandomTrigger.store(false, std::memory_order_release);
+		g_sssPeerLeftRemote.store(false, std::memory_order_release);
 		g_s4ssLocalCursorValid.store(false, std::memory_order_release);
 		g_s4ssLocalCursorX.store(-1, std::memory_order_relaxed);
 		g_s4ssLocalCursorY.store(-1, std::memory_order_relaxed);
@@ -406,6 +418,7 @@ namespace Smash4Online::Detail
 		{
 			std::lock_guard lk(g_mtx);
 			g_sssAnyonePicksCoord.Clear();
+			g_sssPageSyncCrdt.Clear();
 			hasHo = g_hasPendingNetHandover;
 			if (hasHo)
 			{
@@ -829,9 +842,70 @@ namespace Smash4Online::Detail
 			g_sssPendingSfx.store(1, std::memory_order_release);
 		}
 
+		if (g_sssPeerLeftRemote.exchange(false, std::memory_order_acq_rel))
+		{
+			CloseS4ssSocket();
+			g_inOnlineStageStrike.store(false, std::memory_order_release);
+			g_pendingEnterStageSelect.store(false, std::memory_order_release);
+			g_sssAnyonePicksActive.store(false, std::memory_order_release);
+			g_sssPendingRandomTrigger.store(false, std::memory_order_release);
+			uint32_t seqThis = 0u;
+			{
+				std::lock_guard lk(g_mtx);
+				seqThis = g_seqSceneThis;
+				g_sssAnyonePicksCoord.Clear();
+				g_sssPageSyncCrdt.Clear();
+			}
+			if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+				BrawlOnlineCore::StageSetupEnd();
+			ClearMsbtOverride("MmelRule_36");
+			ClearMsbtOverride("MmelStage_55");
+			DisconnectPairedPeerStayOnCss(/*remoteInitiated=*/true);
+			if (g_hasPopScene && seqThis >= 0x10000000u && memory_isAddressRangeAccessible(seqThis, 4u))
+			{
+				const uint32_t seqMgr = ReadBE32(seqThis);
+				if (seqMgr >= 0x10000000u)
+				{
+					const uint32_t sr3 = ctx.gpr[3], sr4 = ctx.gpr[4];
+					PoyoBridge::CallGuest(ctx, kVaSceneManagerPopScene, seqMgr);
+					if (g_hasStateStackReplaceTop)
+						PoyoBridge::CallGuest(ctx, kVaStateMachineRequestState, seqThis + 0xA0u, 1u);
+					ctx.gpr[3] = sr3;
+					ctx.gpr[4] = sr4;
+				}
+			}
+			return PoyoBridge::GuestHookAction::Return;
+		}
+
 		bool hostAwaitingAck = false;
 		if (ss.anyonePicks)
 		{
+			uint8_t syncTargetPage = 0xFFu;
+			bool needPageSync = false;
+			{
+				std::lock_guard lk(g_mtx);
+				needPageSync = g_sssPageSyncCrdt.ConsumePendingSync(syncTargetPage);
+			}
+			if (needPageSync && syncTargetPage <= 2u && g_hasSssChangePage &&
+			    sssThis >= 0x10000000u && memory_isAddressRangeAccessible(sssThis + 0x18Cu, 4u))
+			{
+				const uint32_t curPage = ReadBE32(sssThis + 0x18Cu);
+				if (curPage != static_cast<uint32_t>(syncTargetPage))
+				{
+					const uint32_t sr3 = ctx.gpr[3], sr4 = ctx.gpr[4], sr5 = ctx.gpr[5];
+					PoyoBridge::CallGuest(ctx, kVaStageSelectChangePage, sssThis, static_cast<uint32_t>(syncTargetPage), 0u);
+					ctx.gpr[3] = sr3;
+					ctx.gpr[4] = sr4;
+					ctx.gpr[5] = sr5;
+					const uint32_t afterPage = ReadBE32(sssThis + 0x18Cu);
+					const uint8_t afterByte = (afterPage <= 2u) ? static_cast<uint8_t>(afterPage) : 0xFFu;
+					g_s4ssLocalCursorPage.store(afterByte, std::memory_order_relaxed);
+					{
+						std::lock_guard lk(g_mtx);
+						g_sssPageSyncCrdt.OnNativeSyncApplied(afterByte);
+					}
+				}
+			}
 			if (g_sssPendingRandomTrigger.exchange(false, std::memory_order_acq_rel))
 			{
 				const uint8_t curOmega = g_s4ssLocalIsOmega.load(std::memory_order_relaxed);
@@ -1371,6 +1445,7 @@ namespace Smash4Online
 		g_s4ssLocalCursorY.store(-1, std::memory_order_relaxed);
 		g_s4ssLocalCursorPage.store(0xFFu, std::memory_order_relaxed);
 		g_sssPendingRandomTrigger.store(false, std::memory_order_release);
+		g_sssPeerLeftRemote.store(false, std::memory_order_release);
 		g_sssAnyonePicksActive.store(isAnyonePicks, std::memory_order_release);
 
 		{
@@ -1379,7 +1454,9 @@ namespace Smash4Online
 			g_sssPrevPlusHeld = true;
 			if (isAnyonePicks)
 			{
-				g_sssAnyonePicksCoord.Reset(static_cast<uint8_t>(std::clamp(localPort, 0, 3)), remoteSlotMask);
+				const uint8_t clampedSlot = static_cast<uint8_t>(std::clamp(localPort, 0, 3));
+				g_sssAnyonePicksCoord.Reset(clampedSlot, remoteSlotMask);
+				g_sssPageSyncCrdt.Reset(clampedSlot);
 				if (g_directRandomStagePoolKey != poolSig || !g_directRandomStagePool.IsInitialized())
 				{
 					g_directRandomStagePool.Init(setup.matchSeed, randomPoolStages, is4xm);
@@ -1389,6 +1466,7 @@ namespace Smash4Online
 			else
 			{
 				g_sssAnyonePicksCoord.Clear();
+				g_sssPageSyncCrdt.Clear();
 			}
 			g_activeSetup = setup;
 			g_sssSceneThis = 0;
@@ -1504,6 +1582,7 @@ namespace Smash4Online
 		g_pendingEnterStageSelect.store(false, std::memory_order_release);
 		g_sssAnyonePicksActive.store(false, std::memory_order_release);
 		g_sssPendingRandomTrigger.store(false, std::memory_order_release);
+		g_sssPeerLeftRemote.store(false, std::memory_order_release);
 		g_s4ssLocalCursorValid.store(false, std::memory_order_release);
 		g_s4ssLocalCursorX.store(-1, std::memory_order_relaxed);
 		g_s4ssLocalCursorY.store(-1, std::memory_order_relaxed);
@@ -1511,6 +1590,7 @@ namespace Smash4Online
 		{
 			std::lock_guard lk(g_mtx);
 			g_sssAnyonePicksCoord.Clear();
+			g_sssPageSyncCrdt.Clear();
 		}
 		ClearMsbtOverride("MmelRule_36");
 		ClearMsbtOverride("MmelStage_55");

@@ -353,6 +353,12 @@ namespace Smash4Online::Detail
 	bool g_inTwosPartyMode = false;
 	bool g_directPeerConnected = false;
 	std::string g_directOpponentName;
+	bool g_pairedCssPeerActive = false;
+	std::string g_pairedCssOpponentName;
+	bool g_pairedCssLocalReady = false;
+	bool g_pairedCssRemoteReady = false;
+	std::atomic<int> g_cssDisconnectHoldFrames{ 0 };
+	std::atomic<bool> g_quickChatOpen{ false };
 	std::string g_rankedOpponentName;
 	bool g_roomBarFocused = false;
 	int g_roomBarFocusIdx = 0; // 0=Rules, 1=Teams, 2=Vis, 3=SitOut, 4..7=Slots P1..P4
@@ -490,6 +496,9 @@ namespace Smash4Online::Detail
 	bool g_hasBuildMatchFromCss = false;
 	bool g_hasStateStackReplaceTop = false;
 	bool g_hasEnterState2 = false;
+	bool g_hasSssChangePage = false;
+	std::atomic<bool> g_sssPeerLeftRemote{ false };
+	SssPageSyncCrdt g_sssPageSyncCrdt{};
 	bool g_hasLumenSetTextUtf16BySlot = false;
 	bool g_hasUiSfxPlay = false;
 	bool g_hasUiSfxRelease = false;

@@ -803,31 +803,46 @@ namespace Rollback
 		return wiiunet::RelayStats{};
 	}
 
-	void WiiuNetAdapter::Shutdown()
+	size_t WiiuNetAdapter::SendDisconnectBurst(uint32_t burstCount) noexcept
 	{
-		ClearCachedBarrierAck();
-		m_stallStartUs.store(0u, std::memory_order_release);
-		m_stopRequested.store(true, std::memory_order_release);
-		if (m_connected.exchange(false, std::memory_order_acq_rel) && m_transport.is_open())
+		if (!m_transport.is_open() || burstCount == 0u)
+			return 0u;
+		const uint32_t count = std::min<uint32_t>(burstCount, 8u);
+		const uint64_t nowUs = NowUs();
+		size_t sentTotal = 0u;
+		std::array<uint8_t, wiiunet::kMaxDatagramBytes> buf{};
+		for (uint32_t burst = 0u; burst < count; ++burst)
 		{
-			// Best-effort clean disconnect notification so remote peers do not stall on timeout.
 			wiiunet::WirePacket disc{};
 			disc.type = wiiunet::PacketType::kDisconnect;
 			disc.session_id = m_cfg.sessionId;
 			disc.sender_slot = static_cast<uint8_t>(m_cfg.localSlot);
-			disc.seq = 0u;
+			disc.seq = static_cast<uint16_t>(burst);
 			disc.ack_frame = m_session.confirmed_frame();
-			std::array<uint8_t, wiiunet::kMaxDatagramBytes> buf{};
 			size_t len = 0u;
-			if (wiiunet::encode_wire_packet(disc, buf, len, InputSizeBytes()))
+			if (!wiiunet::encode_wire_packet(disc, buf, len, InputSizeBytes()))
+				break;
+			for (const auto& ep : m_cfg.peers)
 			{
-				const uint64_t nowUs = NowUs();
-				for (const auto& ep : m_cfg.peers)
+				if (ep.slot >= 0 && ep.slot != m_cfg.localSlot)
 				{
-					if (ep.slot >= 0 && ep.slot != m_cfg.localSlot)
-						m_transport.send_to_slot(ep.slot, buf.data(), len, nowUs, /*bypass_impairment=*/true);
+					m_transport.send_to_slot(ep.slot, buf.data(), len, nowUs, /*bypass_impairment=*/true);
+					++sentTotal;
 				}
 			}
+		}
+		return sentTotal;
+	}
+
+	void WiiuNetAdapter::Shutdown(bool sendDisconnectBurst)
+	{
+		ClearCachedBarrierAck();
+		m_stallStartUs.store(0u, std::memory_order_release);
+		m_stopRequested.store(true, std::memory_order_release);
+		if (m_connected.exchange(false, std::memory_order_acq_rel) && m_transport.is_open() && sendDisconnectBurst)
+		{
+			// Send a 3-datagram kDisconnect burst so single-packet UDP loss never triggers a 7s stall.
+			(void)SendDisconnectBurst(kDisconnectBurstCount);
 		}
 		m_transport.close();
 		if (m_relayActive.exchange(false, std::memory_order_acq_rel))

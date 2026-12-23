@@ -7820,6 +7820,370 @@ namespace
 			BFG_CHECK(!rVpadRanked.blockAll && rVpadRanked.stripB && !rVpadRanked.stripPlus && !rVpadRanked.triggerRandom);
 		}
 	}
+
+	// 25. Slippi Hold-Z on Online CSS + 3x kDisconnect burst + Brawl Online CRDT SSS Page Sync
+	void TestSlippiHoldZCssDisconnectAndSssPageSyncCrdt()
+	{
+		using BrawlOnlineCore::SearchMode;
+		using Smash4Online::CodePromptKind;
+
+		// 25a. Exact 48-frame threshold (47f does not fire, 48f fires; waitRelease blocks double-fire).
+		{
+			Smash4Online::CssHoldZTracker tr{};
+			BFG_CHECK(Smash4Online::kCssDisconnectHoldFrames == 48);
+			BFG_CHECK(tr.holdFrames == 0 && !tr.waitRelease && tr.Progress() == 0.0f);
+
+			for (int f = 1; f <= 47; ++f)
+			{
+				const bool fired = tr.Step(/*eligible=*/true, /*zHeld=*/true, /*otherButtonsHeld=*/false);
+				BFG_CHECK(!fired);
+				BFG_CHECK(tr.holdFrames == f);
+			}
+			BFG_CHECK(std::fabs(tr.Progress() - (47.0f / 48.0f)) < 1e-5f);
+
+			// 48th clean held frame fires disconnect, clears counter, and latches waitRelease.
+			BFG_CHECK(tr.Step(/*eligible=*/true, /*zHeld=*/true, /*otherButtonsHeld=*/false));
+			BFG_CHECK(tr.holdFrames == 0);
+			BFG_CHECK(tr.waitRelease);
+			BFG_CHECK(tr.Progress() == 0.0f);
+
+			// Continuing to hold Z for 80 more frames MUST NOT re-trigger until released.
+			for (int f = 0; f < 80; ++f)
+			{
+				BFG_CHECK(!tr.Step(/*eligible=*/true, /*zHeld=*/true, /*otherButtonsHeld=*/false));
+				BFG_CHECK(tr.holdFrames == 0 && tr.waitRelease);
+			}
+
+			// Releasing Z clears waitRelease, allowing a fresh 48-frame hold.
+			BFG_CHECK(!tr.Step(/*eligible=*/true, /*zHeld=*/false, /*otherButtonsHeld=*/false));
+			BFG_CHECK(!tr.waitRelease && tr.holdFrames == 0);
+			for (int f = 1; f <= 47; ++f)
+				BFG_CHECK(!tr.Step(true, true, false));
+			BFG_CHECK(tr.Step(true, true, false));
+		}
+
+		// 25b. Combo-cancel guard & early release reset hold counter immediately.
+		{
+			Smash4Online::CssHoldZTracker tr{};
+			for (int f = 0; f < 40; ++f)
+				BFG_CHECK(!tr.Step(true, true, false));
+			BFG_CHECK(tr.holdFrames == 40);
+
+			// Any other action button pressed alongside Z/ZR resets counter to 0.
+			BFG_CHECK(!tr.Step(true, true, /*otherButtonsHeld=*/true));
+			BFG_CHECK(tr.holdFrames == 0 && !tr.waitRelease);
+
+			// Re-holding cleanly for 45f then releasing resets to 0.
+			for (int f = 0; f < 45; ++f)
+				BFG_CHECK(!tr.Step(true, true, false));
+			BFG_CHECK(tr.holdFrames == 45);
+			BFG_CHECK(!tr.Step(true, /*zHeld=*/false, false));
+			BFG_CHECK(tr.holdFrames == 0);
+
+			// Becoming ineligible mid-hold resets counter immediately.
+			for (int f = 0; f < 30; ++f)
+				BFG_CHECK(!tr.Step(true, true, false));
+			BFG_CHECK(tr.holdFrames == 30);
+			BFG_CHECK(!tr.Step(/*eligible=*/false, true, false));
+			BFG_CHECK(tr.holdFrames == 0);
+		}
+
+		// 25c. Strict mode guardrails: enabled ONLY in Unranked (paired) & Direct (paired/latched);
+		//      strictly BLOCKED in Ranked, Rooms, Teams/Twos, modals, QuickChat, and unpaired search.
+		{
+			// Unranked paired (unlocked OR locked-in waiting on opponent) -> ALLOWED.
+			BFG_CHECK(Smash4Online::CanHoldZDisconnectOnCss(
+				/*onOnlineCss=*/true, /*inRoom=*/false, SearchMode::Unranked,
+				CodePromptKind::None, /*quickChatOpen=*/false,
+				/*pairedPeerConnected=*/true, /*directCodeLatched=*/false, /*isSearchingUnpaired=*/false));
+			// Unranked idle unpaired -> NOT allowed.
+			BFG_CHECK(!Smash4Online::CanHoldZDisconnectOnCss(
+				true, false, SearchMode::Unranked, CodePromptKind::None, false, false, false, false));
+			// Unranked searching unpaired -> NOT allowed (tap Z cancels search instead).
+			BFG_CHECK(!Smash4Online::CanHoldZDisconnectOnCss(
+				true, false, SearchMode::Unranked, CodePromptKind::None, false, false, false, true));
+
+			// Direct connected OR idle with latched code -> ALLOWED.
+			BFG_CHECK(Smash4Online::CanHoldZDisconnectOnCss(
+				true, false, SearchMode::Direct, CodePromptKind::None, false, true, true, false));
+			BFG_CHECK(Smash4Online::CanHoldZDisconnectOnCss(
+				true, false, SearchMode::Direct, CodePromptKind::None, false, false, true, false));
+			// Direct idle with NO code latched -> NOT allowed.
+			BFG_CHECK(!Smash4Online::CanHoldZDisconnectOnCss(
+				true, false, SearchMode::Direct, CodePromptKind::None, false, false, false, false));
+			// Direct unpaired searching -> NOT allowed (tap Z cancels search).
+			BFG_CHECK(!Smash4Online::CanHoldZDisconnectOnCss(
+				true, false, SearchMode::Direct, CodePromptKind::None, false, false, true, true));
+
+			// Strictly BLOCKED in Ranked (all combinations).
+			for (int mask = 0; mask < 8; ++mask)
+			{
+				BFG_CHECK(!Smash4Online::CanHoldZDisconnectOnCss(
+					true, false, SearchMode::Ranked, CodePromptKind::None, false,
+					(mask & 1) != 0, (mask & 2) != 0, (mask & 4) != 0));
+			}
+
+			// Strictly BLOCKED in Rooms (all search modes & paired flags).
+			for (SearchMode m : { SearchMode::Unranked, SearchMode::Direct, SearchMode::Ranked, SearchMode::Teams, SearchMode::Twos })
+			{
+				BFG_CHECK(!Smash4Online::CanHoldZDisconnectOnCss(
+					true, /*inRoom=*/true, m, CodePromptKind::None, false, true, true, false));
+			}
+
+			// Strictly BLOCKED in Teams/Twos, modals, QuickChat, or off-CSS.
+			BFG_CHECK(!Smash4Online::CanHoldZDisconnectOnCss(
+				true, false, SearchMode::Twos, CodePromptKind::None, false, true, true, false));
+			BFG_CHECK(!Smash4Online::CanHoldZDisconnectOnCss(
+				true, false, SearchMode::Teams, CodePromptKind::None, false, true, true, false));
+			BFG_CHECK(!Smash4Online::CanHoldZDisconnectOnCss(
+				true, false, SearchMode::Direct, CodePromptKind::DirectConnectCode, false, true, true, false));
+			BFG_CHECK(!Smash4Online::CanHoldZDisconnectOnCss(
+				true, false, SearchMode::Unranked, CodePromptKind::None, /*quickChatOpen=*/true, true, false, false));
+			BFG_CHECK(!Smash4Online::CanHoldZDisconnectOnCss(
+				/*onOnlineCss=*/false, false, SearchMode::Unranked, CodePromptKind::None, false, true, false, false));
+
+			// Controller-matching Nintendo-native hint labels.
+			BFG_CHECK(std::strcmp(Smash4Online::CssHoldZButtonLabel(true), "Z") == 0);
+			BFG_CHECK(std::strcmp(Smash4Online::CssHoldZButtonLabel(false), "ZR") == 0);
+			BFG_CHECK(std::strcmp(Smash4Online::CssHoldZHintText(true), "Hold Z: Disconnect") == 0);
+			BFG_CHECK(std::strcmp(Smash4Online::CssHoldZHintText(false), "Hold ZR: Disconnect") == 0);
+		}
+
+		// 25d. Real WiiuNetAdapter loopback 3x kDisconnect burst + zero-7s-stall CSS remote detection
+		//      + silent Shutdown(false) preserving peer liveness on Game 2 transition.
+		{
+			auto pairLoopbackAdapters = [](Rollback::WiiuNetAdapter& a0, Rollback::WiiuNetAdapter& a1, uint32_t sid) {
+				Rollback::WiiuNetConfig c0{}, c1{};
+				c0.mode = c1.mode = Rollback::WiiuNetWireMode::Smash4CrossplayHpad;
+				c0.sessionId = c1.sessionId = sid;
+				c0.numPlayers = c1.numPlayers = 2;
+				c0.localSlot = 0;
+				c1.localSlot = 1;
+				c0.localDelay = c1.localDelay = 1;
+				c0.maxRollback = c1.maxRollback = 4;
+				c0.disconnectTimeoutUs = 7'000'000ull; // full 7s timeout to prove instant wire kDisconnect!
+				c1.disconnectTimeoutUs = 7'000'000ull;
+				c0.bindHost = c1.bindHost = "127.0.0.1";
+				c0.listenPort = c1.listenPort = 0u;
+				std::string e0, e1;
+				BFG_CHECK(a0.OpenSocket(c0, e0));
+				BFG_CHECK(a1.OpenSocket(c1, e1));
+				BFG_CHECK(a0.SetPeer({ 1, "127.0.0.1", a1.BoundPort() }, e0));
+				BFG_CHECK(a1.SetPeer({ 0, "127.0.0.1", a0.BoundPort() }, e1));
+				std::atomic<bool> ok0{ false }, ok1{ false };
+				std::thread t0([&] { ok0.store(a0.CompleteHandshake(e0)); });
+				std::thread t1([&] { ok1.store(a1.CompleteHandshake(e1)); });
+				t0.join();
+				t1.join();
+				BFG_CHECK(ok0.load() && ok1.load());
+			};
+
+			// Case 1: Hold-Z disconnect sends 3x kDisconnect burst; remote CSS peer detects immediately (<250ms).
+			{
+				Rollback::WiiuNetAdapter a0, a1;
+				pairLoopbackAdapters(a0, a1, 0x484F4C44u);
+				BFG_CHECK(a0.IsConnected() && a1.IsConnected());
+				BFG_CHECK(!a1.IsDisconnected());
+
+				const size_t burstSent = a0.SendDisconnectBurst(Rollback::WiiuNetAdapter::kDisconnectBurstCount);
+				BFG_CHECK(burstSent == 3u);
+				a0.Shutdown(/*sendDisconnectBurst=*/true);
+				BFG_CHECK(!a0.IsConnected());
+
+				const auto tStart = std::chrono::steady_clock::now();
+				bool detected = false;
+				for (int iter = 0; iter < 50; ++iter)
+				{
+					a1.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+					if (a1.IsDisconnected())
+					{
+						detected = true;
+						break;
+					}
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+				const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+					std::chrono::steady_clock::now() - tStart).count();
+				BFG_CHECK(detected);
+				BFG_CHECK(elapsedMs < 500);
+				a1.Shutdown(/*sendDisconnectBurst=*/false);
+			}
+
+			// Case 2: Silent Shutdown(false) (Game 2 START transition) sends ZERO kDisconnect datagrams.
+			{
+				Rollback::WiiuNetAdapter b0, b1;
+				pairLoopbackAdapters(b0, b1, 0x484F4C45u);
+				b0.Shutdown(/*sendDisconnectBurst=*/false);
+				for (int iter = 0; iter < 5; ++iter)
+				{
+					b1.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+				BFG_CHECK(!b1.IsDisconnected());
+				b1.Shutdown(/*sendDisconnectBurst=*/false);
+			}
+		}
+
+		// 25e. S4SS wire flags + PackS4ssCursorPad / UnpackS4ssPageOwnerSlot round-trip.
+		{
+			BFG_CHECK(Smash4Online::kS4ssFlagPageTurns == 0x40u);
+			BFG_CHECK(Smash4Online::kS4ssFlagPeerLeave == 0x80u);
+			for (uint8_t owner = 0u; owner < 4u; ++owner)
+			{
+				for (uint8_t pickedBy = 0u; pickedBy < 4u; ++pickedBy)
+				{
+					for (uint8_t pg = 0u; pg <= 2u; ++pg)
+					{
+						const uint8_t pad = Smash4Online::PackS4ssCursorPad(pg, pickedBy, true, owner);
+						uint8_t outPg = 0xFFu, outPicked = 0xFFu;
+						bool outHas = false;
+						Smash4Online::UnpackS4ssCursorPad(pad, outPg, outPicked, outHas);
+						BFG_CHECK(outHas && outPg == pg && outPicked == pickedBy);
+						BFG_CHECK(Smash4Online::UnpackS4ssPageOwnerSlot(pad) == owner);
+					}
+				}
+			}
+		}
+
+		// 25f. Brawl Online CRDT SssPageSyncCrdt: higher turns wins, equal turns -> lower port wins,
+		//      modular uint8_t wrap-around, non-spinning ConsumePendingSync, and 200-trial 2P/4P convergence.
+		{
+			// Direct tie-break & higher-turns unit checks.
+			Smash4Online::SssPageSyncCrdt p0{}, p1{};
+			p0.Reset(0u);
+			p1.Reset(1u);
+			BFG_CHECK(!p0.ObserveLocalPage(0u)); // initial page observation is not a user turn
+			BFG_CHECK(!p1.ObserveLocalPage(0u));
+			BFG_CHECK(p0.turns == 0u && p1.turns == 0u);
+
+			// Simultaneous page flip: P0 -> page 1 (turns=1, owner=0), P1 -> page 2 (turns=1, owner=1).
+			BFG_CHECK(p0.ObserveLocalPage(1u));
+			BFG_CHECK(p1.ObserveLocalPage(2u));
+			BFG_CHECK(p0.turns == 1u && p0.ownerSlot == 0u && p0.page == 1u);
+			BFG_CHECK(p1.turns == 1u && p1.ownerSlot == 1u && p1.page == 2u);
+
+			// Tie-break: lower port (P0) wins!
+			BFG_CHECK(!p0.ApplyRemotePage(1u, p1.page, p1.turns, p1.ownerSlot));
+			BFG_CHECK(p0.page == 1u && p0.turns == 1u && p0.ownerSlot == 0u);
+			BFG_CHECK(p1.ApplyRemotePage(0u, p0.page, p0.turns, p0.ownerSlot));
+			BFG_CHECK(p1.page == 1u && p1.turns == 1u && p1.ownerSlot == 0u);
+
+			// ConsumePendingSync fires ONCE and OnNativeSyncApplied does NOT bump local turns.
+			uint8_t targetPg = 0xFFu;
+			BFG_CHECK(p1.ConsumePendingSync(targetPg) && targetPg == 1u);
+			BFG_CHECK(!p1.ConsumePendingSync(targetPg)); // idempotent (no spin if page unavailable)
+			p1.OnNativeSyncApplied(1u);
+			BFG_CHECK(!p1.ObserveLocalPage(1u));
+			BFG_CHECK(p1.turns == 1u);
+
+			// Higher turns wins even from higher port (P1 flips to page 2 -> turns=2 > P0 turns=1).
+			BFG_CHECK(p1.ObserveLocalPage(2u));
+			BFG_CHECK(p1.turns == 2u && p1.ownerSlot == 1u && p1.page == 2u);
+			BFG_CHECK(p0.ApplyRemotePage(1u, p1.page, p1.turns, p1.ownerSlot));
+			BFG_CHECK(p0.page == 2u && p0.turns == 2u && p0.ownerSlot == 1u);
+			BFG_CHECK(p0.ConsumePendingSync(targetPg) && targetPg == 2u);
+
+			// Modular uint8_t wrap-around: 255 -> 0 beats 255 cleanly.
+			BFG_CHECK(Smash4Online::SssPageSyncCrdt::IsRemoteNewer(0u, 3u, 255u, 0u));
+			BFG_CHECK(!Smash4Online::SssPageSyncCrdt::IsRemoteNewer(255u, 0u, 0u, 3u));
+			BFG_CHECK(Smash4Online::SssPageSyncCrdt::IsRemoteNewer(5u, 0u, 5u, 2u));
+			BFG_CHECK(!Smash4Online::SssPageSyncCrdt::IsRemoteNewer(5u, 2u, 5u, 0u));
+
+			// 200-trial randomized 2P Direct & 4P Room convergence property test across arbitrary page-flip sequences.
+			uint64_t prng = 0x5353535041474531ULL;
+			uint32_t reachedHigherTurnsWin = 0u;
+			uint32_t reachedTieLowerPortWin = 0u;
+			uint32_t reachedWrapAround = 0u;
+			for (int trial = 0; trial < 200; ++trial)
+			{
+				const int numPeers = (trial % 2 == 0) ? 2 : 4;
+				std::array<Smash4Online::SssPageSyncCrdt, 4> nodes{};
+				for (int i = 0; i < numPeers; ++i)
+				{
+					nodes[i].Reset(static_cast<uint8_t>(i));
+					(void)nodes[i].ObserveLocalPage(0u);
+					if (trial == 199)
+					{
+						// Force boundary near uint8_t wrap-around on final trial.
+						nodes[i].turns = 254u;
+						nodes[i].ownerSlot = 0u;
+					}
+				}
+
+				const int steps = 12;
+				for (int step = 0; step < steps; ++step)
+				{
+					// Simultaneous random flips by 0..numPeers peers on the same tick.
+					uint8_t flippedMask = 0u;
+					for (int i = 0; i < numPeers; ++i)
+					{
+						if ((Smash4Online::SeededRandomStagePool::NextSplitMix64(prng) % 3u) == 0u)
+						{
+							const uint8_t cur = nodes[i].lastObservedGuestPage;
+							const uint8_t nextPg = static_cast<uint8_t>((cur + 1u + (Smash4Online::SeededRandomStagePool::NextSplitMix64(prng) % 2u)) % 3u);
+							const uint8_t prevTurns = nodes[i].turns;
+							BFG_CHECK(nodes[i].ObserveLocalPage(nextPg));
+							if (prevTurns == 255u && nodes[i].turns == 0u)
+								++reachedWrapAround;
+							flippedMask |= static_cast<uint8_t>(1u << i);
+						}
+					}
+
+					// Random partial/out-of-order deliveries during active flipping.
+					for (int msg = 0; msg < numPeers * 2; ++msg)
+					{
+						const int src = static_cast<int>(Smash4Online::SeededRandomStagePool::NextSplitMix64(prng) % static_cast<uint64_t>(numPeers));
+						const int dst = static_cast<int>(Smash4Online::SeededRandomStagePool::NextSplitMix64(prng) % static_cast<uint64_t>(numPeers));
+						if (src == dst)
+							continue;
+						const uint8_t beforeTurns = nodes[dst].turns;
+						const uint8_t beforeOwner = nodes[dst].ownerSlot;
+						if (nodes[dst].ApplyRemotePage(static_cast<uint8_t>(src), nodes[src].page, nodes[src].turns, nodes[src].ownerSlot))
+						{
+							if (nodes[src].turns == beforeTurns && nodes[src].ownerSlot < beforeOwner)
+								++reachedTieLowerPortWin;
+							else if (nodes[src].turns != beforeTurns)
+								++reachedHigherTurnsWin;
+							uint8_t sp = 0xFFu;
+							if (nodes[dst].ConsumePendingSync(sp))
+								nodes[dst].OnNativeSyncApplied(sp);
+						}
+					}
+					(void)flippedMask;
+				}
+
+				// Quiescence gossip rounds: every peer exchanges latest state -> ALL peers MUST converge identically!
+				for (int round = 0; round < 3; ++round)
+				{
+					for (int src = 0; src < numPeers; ++src)
+					{
+						for (int dst = 0; dst < numPeers; ++dst)
+						{
+							if (src == dst)
+								continue;
+							if (nodes[dst].ApplyRemotePage(static_cast<uint8_t>(src), nodes[src].page, nodes[src].turns, nodes[src].ownerSlot))
+							{
+								uint8_t sp = 0xFFu;
+								if (nodes[dst].ConsumePendingSync(sp))
+									nodes[dst].OnNativeSyncApplied(sp);
+							}
+						}
+					}
+				}
+
+				for (int i = 1; i < numPeers; ++i)
+				{
+					BFG_CHECK(nodes[i].page == nodes[0].page);
+					BFG_CHECK(nodes[i].turns == nodes[0].turns);
+					BFG_CHECK(nodes[i].ownerSlot == nodes[0].ownerSlot);
+					BFG_CHECK(nodes[i].lastObservedGuestPage == nodes[0].lastObservedGuestPage);
+				}
+			}
+			BFG_CHECK(reachedHigherTurnsWin > 0u);
+			BFG_CHECK(reachedTieLowerPortWin > 0u);
+			BFG_CHECK(reachedWrapAround > 0u);
+		}
+	}
 } // namespace
 
 int main()
@@ -7895,34 +8259,37 @@ int main()
 		std::printf("[23/31] TestPlaytest21To24Frame0RoomPortAndSoloCssInvariants...\n");
 		std::fflush(stdout);
 		TestPlaytest21To24Frame0RoomPortAndSoloCssInvariants();
-		std::printf("[24/31] TestV034HotfixInvariants...\n");
+		std::printf("[24/32] TestV034HotfixInvariants...\n");
 		std::fflush(stdout);
 		TestV034HotfixInvariants();
-		std::printf("[25/31] TestBrawlOnlineGemsTeardownPortColorSpectateAndHygiene...\n");
+		std::printf("[25/32] TestBrawlOnlineGemsTeardownPortColorSpectateAndHygiene...\n");
 		std::fflush(stdout);
 		TestBrawlOnlineGemsTeardownPortColorSpectateAndHygiene();
-		std::printf("[26/31] TestV034PortColorsRoomRosterAndColdBootPadSeeding...\n");
+		std::printf("[26/32] TestV034PortColorsRoomRosterAndColdBootPadSeeding...\n");
 		std::fflush(stdout);
 		TestV034PortColorsRoomRosterAndColdBootPadSeeding();
-		std::printf("[27/31] TestV0341GpuStreamOutDrainNametagKeyConfigAndFighterNames...\n");
+		std::printf("[27/32] TestV0341GpuStreamOutDrainNametagKeyConfigAndFighterNames...\n");
 		std::fflush(stdout);
 		TestV0341GpuStreamOutDrainNametagKeyConfigAndFighterNames();
-		std::printf("[28/31] TestV0341Rooms3pAndCursorFixes...\n");
+		std::printf("[28/32] TestV0341Rooms3pAndCursorFixes...\n");
 		std::fflush(stdout);
 		TestV0341Rooms3pAndCursorFixes();
-		std::printf("[29/31] TestV035RoomGuestCursorPortraitAndFlagsFixes...\n");
+		std::printf("[29/32] TestV035RoomGuestCursorPortraitAndFlagsFixes...\n");
 		std::fflush(stdout);
 		TestV035RoomGuestCursorPortraitAndFlagsFixes();
-		std::printf("[30/31] TestV035SystemLevelClockLifecycleNetcodeAndFuzzGuards...\n");
+		std::printf("[30/32] TestV035SystemLevelClockLifecycleNetcodeAndFuzzGuards...\n");
 		std::fflush(stdout);
 		TestV035SystemLevelClockLifecycleNetcodeAndFuzzGuards();
-		std::printf("[31/32] TestV035Hotfix58OneVOneCssTokenAndYGuard...\n");
+		std::printf("[31/33] TestV035Hotfix58OneVOneCssTokenAndYGuard...\n");
 		std::fflush(stdout);
 		TestV035Hotfix58OneVOneCssTokenAndYGuard();
-		std::printf("[32/32] TestDirectAnyonePicksStageSelectCursorsAndProtocol...\n");
+		std::printf("[32/33] TestDirectAnyonePicksStageSelectCursorsAndProtocol...\n");
 		std::fflush(stdout);
 		TestDirectAnyonePicksStageSelectCursorsAndProtocol();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 32 SUITES PASSED\n");
+		std::printf("[33/33] TestSlippiHoldZCssDisconnectAndSssPageSyncCrdt...\n");
+		std::fflush(stdout);
+		TestSlippiHoldZCssDisconnectAndSssPageSyncCrdt();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 33 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

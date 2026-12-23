@@ -21,6 +21,11 @@ namespace Smash4Online::Detail
 			bool locked = false;
 			bool barFocused = false;
 			CodePromptKind prompt = CodePromptKind::None;
+			BrawlOnlineCore::SearchMode searchMode = BrawlOnlineCore::SearchMode::Unranked;
+			bool pairedPeerConnected = false;
+			bool directCodeLatched = false;
+			bool isSearchingUnpaired = false;
+			bool quickChatOpen = false;
 		};
 
 		MenuFilterSnapshot SnapshotMenuFilterState(State curState)
@@ -43,10 +48,15 @@ namespace Smash4Online::Detail
 				snap.onlineCssSession = g_onlineCssSession;
 				snap.onCssLive = g_onCssLive;
 				snap.inRoom = g_inRoomSessionMode;
-				snap.locked = g_onlineCssLock || (curState == State::Searching) || g_roomLocalReady;
+				snap.locked = g_onlineCssLock || (curState == State::Searching) || g_roomLocalReady || g_pairedCssLocalReady;
 				snap.barFocused = g_roomBarFocused;
 				snap.prompt = g_codePrompt;
+				snap.searchMode = g_activeSearchMode;
+				snap.pairedPeerConnected = g_pairedCssPeerActive || g_directPeerConnected;
+				snap.directCodeLatched = !g_activeConnectCode.empty();
+				snap.isSearchingUnpaired = (curState == State::Searching) && !snap.pairedPeerConnected;
 			}
+			snap.quickChatOpen = g_quickChatOpen.load(std::memory_order_acquire);
 			if (frameNow != 0u)
 			{
 				s_hasCache = true;
@@ -1428,11 +1438,40 @@ namespace Smash4Online
 				}
 			};
 
+			// Slippi Hold-Z on Online CSS (Unranked paired & Direct connected/latched ONLY; strictly blocked in Ranked & Rooms).
+			const bool holdZEligible = CanHoldZDisconnectOnCss(
+				onCss, inRoom, snap.searchMode, prompt, snap.quickChatOpen,
+				snap.pairedPeerConnected, snap.directCodeLatched, snap.isSearchingUnpaired);
+			auto tickHoldZDisconnect = [&]() -> bool {
+				const bool zHeld = (hold & kBtnZR) != 0u;
+				const bool otherHeld = (hold & ~kBtnZR) != 0u;
+				const bool fired = st.holdZ.Step(holdZEligible, zHeld, otherHeld);
+				int maxFrames = 0;
+				for (const auto& s : g_srcInput)
+					maxFrames = std::max(maxFrames, s.holdZ.holdFrames);
+				g_cssDisconnectHoldFrames.store(maxFrames, std::memory_order_release);
+				if (fired)
+				{
+					DisconnectPairedPeerStayOnCss(/*remoteInitiated=*/false);
+					return true;
+				}
+				return false;
+			};
+
 			// ---- PRIORITY 4: Locked / Searching State on Online CSS ----
 			if (onCss && locked)
 			{
 				if (newFrame)
 				{
+					const int prevHoldZFrames = st.holdZ.holdFrames;
+					const bool prevHoldZWaitRelease = st.holdZ.waitRelease;
+					const bool holdZFired = tickHoldZDisconnect();
+					if (holdZFired)
+					{
+						st.bHoldFramesWhileLocked = 0;
+						zeroAll();
+						return true;
+					}
 					if (inRoom)
 						tickDirectKick();
 					if (inRoom && (edgePress & kBtnMinus))
@@ -1445,7 +1484,32 @@ namespace Smash4Online
 						if (rm.isHost) { RoomCycleVisibility(); g_pendingCssSfx.store(1u, std::memory_order_release); }
 						else g_pendingCssSfx.store(3u, std::memory_order_release);
 					}
-					else if (edgePress & kBtnZR)
+					else if (holdZEligible && (edgeRelease & kBtnZR) && !prevHoldZWaitRelease &&
+					         prevHoldZFrames > 0 && prevHoldZFrames < kCssDisconnectHoldFrames)
+					{
+						// Short tap Z while locked-in waiting on a paired opponent unreadies without disconnecting.
+						bool wasPairedLocked = false;
+						{
+							std::lock_guard lk(g_mtx);
+							if (g_pairedCssLocalReady)
+							{
+								g_pairedCssLocalReady = false;
+								g_onlineCssLock = false;
+								wasPairedLocked = true;
+							}
+						}
+						if (wasPairedLocked)
+						{
+							BumpFilterSnapEpoch();
+							UpdateOnlineCssMsbtOverrides();
+							g_pendingCssSfx.store(2u, std::memory_order_release);
+						}
+						else
+						{
+							CancelMatchmaking();
+						}
+					}
+					else if (!holdZEligible && (edgePress & kBtnZR))
 					{
 						if (inRoom) RoomSetReady(false);
 						else CancelMatchmaking();
@@ -1534,8 +1598,11 @@ namespace Smash4Online
 				}
 
 				bool consumedXY = false;
+				bool consumedHoldZ = false;
 				if (inRoom)
 				{
+					if (newFrame)
+						(void)tickHoldZDisconnect();
 					const auto activeTeams = (rm.inRoom && !hasOptTeams) ? rm.teamsMode : (hasOptTeams ? optTeams : rm.teamsMode);
 					const bool enforceTeamColors = (activeTeams == BrawlOnlineCore::RoomTeamsMode::Teams ||
 					                                activeTeams == BrawlOnlineCore::RoomTeamsMode::RandomTeams);
@@ -1623,20 +1690,39 @@ namespace Smash4Online
 							TriggerOnlineCssStart();
 					}
 				}
-				else if (newFrame)
+				else
 				{
-					if (st.practiceBlockCssStart)
+					if (holdZEligible && ((hold | trig | release) & kBtnZR))
+						consumedHoldZ = true;
+					if (newFrame)
 					{
-						if ((hold & kBtnPlus) == 0u)
-							st.practiceBlockCssStart = false;
-					}
-					else if (edgePress & kBtnPlus)
-					{
-						TriggerOnlineCssStart();
+						if (tickHoldZDisconnect())
+						{
+							hold &= ~kBtnZR;
+							trig &= ~kBtnZR;
+							release &= ~kBtnZR;
+							return true;
+						}
+						if (st.practiceBlockCssStart)
+						{
+							if ((hold & kBtnPlus) == 0u)
+								st.practiceBlockCssStart = false;
+						}
+						else if (edgePress & kBtnPlus)
+						{
+							TriggerOnlineCssStart();
+						}
 					}
 				}
 
 				bool modified = consumedQuickChat;
+				if (consumedHoldZ)
+				{
+					hold &= ~kBtnZR;
+					trig &= ~kBtnZR;
+					release &= ~kBtnZR;
+					modified = true;
+				}
 				if (consumedXY)
 				{
 					hold &= ~(kBtnX | kBtnY);

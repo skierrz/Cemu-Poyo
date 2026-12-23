@@ -442,9 +442,11 @@ namespace Smash4Online::Detail
 		}
 
 		AnyonePicksCoordinator coordCopy{};
+		SssPageSyncCrdt pageSyncCopy{};
 		{
 			std::lock_guard lk(g_mtx);
 			coordCopy = g_sssAnyonePicksCoord;
+			pageSyncCopy = g_sssPageSyncCrdt;
 			for (int s = 0; s < 4; ++s)
 			{
 				pkt.fighterIds[s] = g_activeSetup.players[s].active ? g_activeSetup.players[s].fighterId : 0xFFu;
@@ -453,9 +455,24 @@ namespace Smash4Online::Detail
 		}
 
 		uint8_t pickedByForPad = 0u;
+		uint8_t pageOwnerForPad = 0u;
+		uint8_t wirePage = localPage;
 		if (ss.anyonePicks || coordCopy.active)
 		{
 			pkt.flags |= kS4ssFlagAnyonePicks;
+			if (pageSyncCopy.active && pageSyncCopy.page <= 2u)
+			{
+				pkt.flags |= kS4ssFlagPageTurns;
+				pkt.dsrStageId = pageSyncCopy.turns;
+				pageOwnerForPad = pageSyncCopy.ownerSlot;
+				wirePage = pageSyncCopy.page;
+			}
+			else if (localPage <= 2u)
+			{
+				pkt.flags |= kS4ssFlagPageTurns;
+				pkt.dsrStageId = 0u;
+				pageOwnerForPad = coordCopy.localSlot;
+			}
 			if (coordCopy.isHost)
 			{
 				if (coordCopy.decided)
@@ -509,7 +526,7 @@ namespace Smash4Online::Detail
 				pkt.actionStages[i] = actions[i].stageId;
 			}
 		}
-		pkt.pad = PackS4ssCursorPad(localPage, pickedByForPad, localPage <= 2u);
+		pkt.pad = PackS4ssCursorPad(wirePage, pickedByForPad, wirePage <= 2u, pageOwnerForPad);
 
 		std::lock_guard lk(g_s4ssMtx);
 		if (!g_s4ssSock.IsOpen() || g_s4ssRemotes.empty())
@@ -518,6 +535,29 @@ namespace Smash4Online::Detail
 		pkt.matchIdHash = g_s4ssMatchHash;
 		g_s4ssSock.Broadcast(&pkt, sizeof(pkt), g_s4ssRemotes);
 		g_s4ssNextSend = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+	}
+
+	void SendS4ssPeerLeaveBurst() noexcept
+	{
+		const auto ss = BrawlOnlineCore::StageSetupCurrent();
+		StageStrikePacket pkt{};
+		std::memcpy(pkt.magic, "S4SS", 4);
+		pkt.version = 2;
+		pkt.gameNum = ss.active ? ss.game : 1u;
+		pkt.flags = kS4ssFlagPeerLeave;
+		pkt.hoverStageId = 0xFFu;
+		pkt.cursorX = -1;
+		pkt.cursorY = -1;
+		pkt.dsrStageId = 0xFFu;
+		pkt.pad = PackS4ssCursorPad(0xFFu, 0u, false, 0u);
+
+		std::lock_guard lk(g_s4ssMtx);
+		if (!g_s4ssSock.IsOpen() || g_s4ssRemotes.empty())
+			return;
+		pkt.actorSlot = static_cast<uint8_t>(g_s4ssLocalSlot);
+		pkt.matchIdHash = g_s4ssMatchHash;
+		for (int burst = 0; burst < 3; ++burst)
+			g_s4ssSock.Broadcast(&pkt, sizeof(pkt), g_s4ssRemotes);
 	}
 
 	bool PumpS4ssSocket() noexcept
@@ -570,6 +610,23 @@ namespace Smash4Online::Detail
 			bool hasRemotePage = false;
 			UnpackS4ssCursorPad(rx.pad, remotePage, padPickedBy, hasRemotePage);
 
+			// Peer initiated Hold-Z disconnect while we are on Direct/Anyone-Picks StageSelectScene.
+			if ((rx.flags & kS4ssFlagPeerLeave) != 0u && anyonePicksMode)
+			{
+				int localSlot = -1;
+				{
+					std::lock_guard lk(g_s4ssMtx);
+					localSlot = g_s4ssLocalSlot;
+				}
+				if (rx.actorSlot < 4u && static_cast<int>(rx.actorSlot) != localSlot)
+				{
+					g_sssPeerLeftRemote.store(true, std::memory_order_release);
+					cemuLog_log(LogType::Force, "[Smash4S4SS] Received kS4ssFlagPeerLeave from P{} -> exiting SSS to CSS",
+						static_cast<int>(rx.actorSlot) + 1);
+					return true;
+				}
+			}
+
 			const bool hasCursor = ((rx.flags & kS4ssFlagCursorValid) != 0u) &&
 			                       (rx.cursorX >= 0 && rx.cursorX <= 10000) &&
 			                       (rx.cursorY >= 0 && rx.cursorY <= 10000) &&
@@ -593,6 +650,21 @@ namespace Smash4Online::Detail
 
 			if (anyonePicksMode)
 			{
+				if ((rx.flags & kS4ssFlagPageTurns) != 0u && hasRemotePage && rx.actorSlot < 4u)
+				{
+					const uint8_t remoteOwner = UnpackS4ssPageOwnerSlot(rx.pad);
+					bool adopted = false;
+					{
+						std::lock_guard lk(g_mtx);
+						adopted = g_sssPageSyncCrdt.ApplyRemotePage(rx.actorSlot, remotePage, rx.dsrStageId, remoteOwner);
+					}
+					if (adopted)
+					{
+						cemuLog_log(LogType::Force, "[Smash4S4SS] CRDT page sync adopted page={} turns={} owner=P{} (from P{})",
+							static_cast<unsigned>(remotePage), static_cast<unsigned>(rx.dsrStageId),
+							static_cast<int>(remoteOwner) + 1, static_cast<int>(rx.actorSlot) + 1);
+					}
+				}
 				if ((rx.flags & kS4ssFlagHasPick) != 0u && rx.actorSlot < 4u)
 				{
 					const uint8_t propStage = rx.actionStages[0];

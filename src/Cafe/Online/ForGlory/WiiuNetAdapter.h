@@ -217,8 +217,11 @@ namespace Rollback
 		bool CompleteHandshake(std::string& outErr);
 		bool Start(const WiiuNetConfig& cfg, std::string& outErr);
 
+		static constexpr uint32_t kDisconnectBurstCount = 3u;
+
 		void RequestStop() noexcept { m_stopRequested.store(true, std::memory_order_release); }
-		void Shutdown();
+		size_t SendDisconnectBurst(uint32_t burstCount = kDisconnectBurstCount) noexcept;
+		void Shutdown(bool sendDisconnectBurst = true);
 
 		bool IsConnected() const noexcept { return m_connected.load(std::memory_order_acquire); }
 		bool IsDisconnected() const noexcept { return m_disconnected.load(std::memory_order_acquire); }

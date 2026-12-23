@@ -409,6 +409,7 @@ namespace Smash4Online
 	// Matchmaking controls (BrawlOnlineCore).
 	bool StartMatchmaking(BrawlOnlineCore::SearchMode mode, const std::string& connectCode = {});
 	void CancelMatchmaking();
+	void DisconnectPairedPeerStayOnCss(bool remoteInitiated) noexcept;
 
 	// Layer C Native Online UI helpers: synthetic NNID/FPD identity + runtime MSBT patching.
 	uint32_t GetSyntheticPrincipalId();
@@ -606,6 +607,9 @@ namespace Smash4Online
 		// Wave 2: Ranked ping check, char-first pick, 2v2 party, Stage Select cards/DSR/hovers, desync & pause hint
 		bool inTwosPartyMode = false;
 		bool directPeerConnected = false;
+		bool pairedCssPeerActive = false;
+		bool cssDisconnectPillActive = false;
+		float cssDisconnectHoldProgress = 0.0f;
 		uint32_t pingCheckRttMs = 0;
 		int pingCheckSecondsLeft = 0;
 		bool charPickActive = false;
@@ -1494,6 +1498,8 @@ namespace Smash4Online
 	inline constexpr uint8_t kS4ssFlagDecidedAck   = 0x08u;
 	inline constexpr uint8_t kS4ssFlagPickOmega    = 0x10u;
 	inline constexpr uint8_t kS4ssFlagAnyonePicks  = 0x20u;
+	inline constexpr uint8_t kS4ssFlagPageTurns    = 0x40u;
+	inline constexpr uint8_t kS4ssFlagPeerLeave    = 0x80u;
 
 	// Verified USA v304 StageSelectScene Lumen cursor bounds (0x03301E2C=1920, 0x03301E34=1080)
 	inline constexpr float kSssLumenWidth = 1920.0f;
@@ -1521,12 +1527,14 @@ namespace Smash4Online
 		return std::isfinite(outNorm);
 	}
 
-	inline constexpr uint8_t PackS4ssCursorPad(uint8_t cursorPage, uint8_t pickedBySlot, bool hasCursorPage) noexcept
+	inline constexpr uint8_t PackS4ssCursorPad(
+		uint8_t cursorPage, uint8_t pickedBySlot, bool hasCursorPage, uint8_t pageOwnerSlot = 0u) noexcept
 	{
 		const uint8_t pageBits = (hasCursorPage && cursorPage <= 2u) ? (cursorPage & 0x07u) : 0x07u;
 		const uint8_t slotBits = static_cast<uint8_t>((pickedBySlot & 0x03u) << 3u);
 		const uint8_t validBit = (hasCursorPage && cursorPage <= 2u) ? 0x20u : 0x00u;
-		return static_cast<uint8_t>(pageBits | slotBits | validBit);
+		const uint8_t ownerBits = static_cast<uint8_t>((pageOwnerSlot & 0x03u) << 6u);
+		return static_cast<uint8_t>(pageBits | slotBits | validBit | ownerBits);
 	}
 
 	inline constexpr void UnpackS4ssCursorPad(
@@ -1537,6 +1545,227 @@ namespace Smash4Online
 		outPage = outHasPage ? rawPage : 0xFFu;
 		outPickedBySlot = static_cast<uint8_t>((pad >> 3u) & 0x03u);
 	}
+
+	inline constexpr uint8_t UnpackS4ssPageOwnerSlot(uint8_t pad) noexcept
+	{
+		return static_cast<uint8_t>((pad >> 6u) & 0x03u);
+	}
+
+	// ---- Slippi Hold-Z on Online CSS (Unranked paired & Direct connected/latched ONLY; blocked in Ranked & Rooms) ----
+	inline constexpr int kCssDisconnectHoldFrames = 48; // ~800ms at 60Hz (Slippi DISCONNECT_HOLD_DELAY = 0x30)
+
+	inline constexpr bool CanHoldZDisconnectOnCss(
+		bool onOnlineCss,
+		bool inRoom,
+		BrawlOnlineCore::SearchMode mode,
+		CodePromptKind codePrompt,
+		bool quickChatOpen,
+		bool pairedPeerConnected,
+		bool directCodeLatched,
+		bool isSearchingUnpaired) noexcept
+	{
+		if (!onOnlineCss || inRoom)
+			return false;
+		if (codePrompt != CodePromptKind::None || quickChatOpen)
+			return false;
+		if (isSearchingUnpaired)
+			return false;
+		// Strictly disabled in Ranked (never allow a single-button hold to abandon a rated set)
+		// and strictly disabled in Rooms / Teams / 2v2.
+		if (mode == BrawlOnlineCore::SearchMode::Unranked)
+			return pairedPeerConnected;
+		if (mode == BrawlOnlineCore::SearchMode::Direct)
+			return pairedPeerConnected || directCodeLatched;
+		return false;
+	}
+
+	inline constexpr const char* CssHoldZButtonLabel(bool localPadIsGc) noexcept
+	{
+		return localPadIsGc ? "Z" : "ZR";
+	}
+
+	inline constexpr const char* CssHoldZHintText(bool localPadIsGc) noexcept
+	{
+		return localPadIsGc ? "Hold Z: Disconnect" : "Hold ZR: Disconnect";
+	}
+
+	struct CssHoldZTracker
+	{
+		int holdFrames = 0;
+		bool waitRelease = false;
+
+		void Reset(bool keepWaitRelease = false) noexcept
+		{
+			holdFrames = 0;
+			if (!keepWaitRelease)
+				waitRelease = false;
+		}
+
+		float Progress() const noexcept
+		{
+			return std::clamp(
+				static_cast<float>(holdFrames) / static_cast<float>(kCssDisconnectHoldFrames),
+				0.0f, 1.0f);
+		}
+
+		// Steps one 60Hz CSS frame. Fires on the exact 48th clean held frame.
+		// Combo-cancel guard: any other button pressed alongside Z/ZR resets holdFrames immediately.
+		bool Step(bool eligible, bool zHeld, bool otherButtonsHeld) noexcept
+		{
+			if (!eligible)
+			{
+				if (!zHeld)
+					waitRelease = false;
+				holdFrames = 0;
+				return false;
+			}
+			if (waitRelease)
+			{
+				if (!zHeld)
+					waitRelease = false;
+				holdFrames = 0;
+				return false;
+			}
+			if (!zHeld || otherButtonsHeld)
+			{
+				holdFrames = 0;
+				return false;
+			}
+			if (++holdFrames >= kCssDisconnectHoldFrames)
+			{
+				holdFrames = 0;
+				waitRelease = true;
+				return true;
+			}
+			return false;
+		}
+	};
+
+	// ---- Brawl Online CRDT Unified SSS Page Sync ("One page for everyone" in Anyone-Picks) ----
+	// Join-semilattice ordered by (turns [modular uint8_t], -ownerSlot): higher turns wins;
+	// on equal turns, lower ownerSlot wins. Converges identically across 2P Direct and 4P Rooms.
+	struct SssPageSyncCrdt
+	{
+		bool active = false;
+		uint8_t localSlot = 0u;
+		uint8_t page = 0xFFu;
+		uint8_t turns = 0u;
+		uint8_t ownerSlot = 0u;
+		uint8_t lastObservedGuestPage = 0xFFu;
+		bool hasPendingSync = false;
+		uint8_t pendingSyncPage = 0xFFu;
+		uint8_t lastConsumedSyncTurns = 0u;
+		uint8_t lastConsumedSyncOwner = 0xFFu;
+		uint8_t lastConsumedSyncPage = 0xFFu;
+
+		void Reset(uint8_t localSlotIn) noexcept
+		{
+			*this = {};
+			active = true;
+			localSlot = static_cast<uint8_t>(std::min<uint8_t>(localSlotIn, 3u));
+			ownerSlot = localSlot;
+		}
+
+		void Clear() noexcept { *this = {}; }
+
+		static constexpr bool IsRemoteNewer(uint8_t remoteTurns, uint8_t remoteOwner,
+		                                    uint8_t localTurns, uint8_t localOwner) noexcept
+		{
+			const int8_t diff = static_cast<int8_t>(remoteTurns - localTurns);
+			if (diff > 0)
+				return true;
+			if (diff < 0)
+				return false;
+			return remoteOwner < localOwner;
+		}
+
+		// Observes guest *(sssThis + 0x18C). Returns true if a local user-initiated page turn occurred.
+		bool ObserveLocalPage(uint8_t guestPage) noexcept
+		{
+			if (!active || guestPage > 2u)
+				return false;
+			if (lastObservedGuestPage > 2u)
+			{
+				lastObservedGuestPage = guestPage;
+				if (page > 2u)
+				{
+					page = guestPage;
+					ownerSlot = localSlot;
+				}
+				return false;
+			}
+			if (guestPage == lastObservedGuestPage)
+				return false;
+			lastObservedGuestPage = guestPage;
+			page = guestPage;
+			turns = static_cast<uint8_t>(turns + 1u);
+			ownerSlot = localSlot;
+			hasPendingSync = false;
+			pendingSyncPage = 0xFFu;
+			return true;
+		}
+
+		// Merges a peer's (page, turns, ownerSlot). Returns true if the CRDT state adopted the peer's page.
+		bool ApplyRemotePage(uint8_t remoteSlot, uint8_t remotePage, uint8_t remoteTurns, uint8_t remoteOwnerSlot) noexcept
+		{
+			if (!active || remoteSlot >= 4u || remoteSlot == localSlot || remotePage > 2u)
+				return false;
+			const uint8_t effOwner = (remoteOwnerSlot < 4u) ? remoteOwnerSlot : remoteSlot;
+			if (page > 2u)
+			{
+				if (remoteTurns == 0u)
+					return false;
+				page = remotePage;
+				turns = remoteTurns;
+				ownerSlot = effOwner;
+				if (lastObservedGuestPage != remotePage)
+				{
+					hasPendingSync = true;
+					pendingSyncPage = remotePage;
+				}
+				return true;
+			}
+			if (!IsRemoteNewer(remoteTurns, effOwner, turns, ownerSlot))
+				return false;
+			const bool pageChanged = (remotePage != page) || (lastObservedGuestPage <= 2u && lastObservedGuestPage != remotePage);
+			page = remotePage;
+			turns = remoteTurns;
+			ownerSlot = effOwner;
+			if (pageChanged)
+			{
+				hasPendingSync = true;
+				pendingSyncPage = remotePage;
+			}
+			return true;
+		}
+
+		// Consumes a pending remote-driven page sync once per unique (turns, ownerSlot, targetPage)
+		// so a console missing a page (e.g. Custom stages disabled) never retries in an infinite loop.
+		bool ConsumePendingSync(uint8_t& outTargetPage) noexcept
+		{
+			if (!active || !hasPendingSync || pendingSyncPage > 2u)
+				return false;
+			hasPendingSync = false;
+			if (lastConsumedSyncTurns == turns &&
+			    lastConsumedSyncOwner == ownerSlot &&
+			    lastConsumedSyncPage == pendingSyncPage)
+			{
+				return false;
+			}
+			lastConsumedSyncTurns = turns;
+			lastConsumedSyncOwner = ownerSlot;
+			lastConsumedSyncPage = pendingSyncPage;
+			outTargetPage = pendingSyncPage;
+			return true;
+		}
+
+		// Records the guest page after calling native StageSelectScene::changePage without bumping local turns.
+		void OnNativeSyncApplied(uint8_t resultingGuestPage) noexcept
+		{
+			if (resultingGuestPage <= 2u)
+				lastObservedGuestPage = resultingGuestPage;
+		}
+	};
 
 	struct SssRemoteCursorDisplayState
 	{

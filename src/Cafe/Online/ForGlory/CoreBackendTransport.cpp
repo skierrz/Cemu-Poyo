@@ -515,7 +515,7 @@ namespace ForGloryOnline::CoreBackend
 			return true;
 		}
 
-		void WiiuNetCoreTransport::DisconnectHandover() noexcept
+		void WiiuNetCoreTransport::DisconnectHandover(bool sendDisconnectBurst) noexcept
 		{
 			std::lock_guard lk(m_mtx);
 			RecordDirectConnectOutcomesLocked(/*allowFailureOnElapsed=*/false);
@@ -531,7 +531,7 @@ namespace ForGloryOnline::CoreBackend
 			m_savedFrame0 = false;
 			ResetChecksumRing();
 			g_routeLogTracker.Reset();
-			m_adapter.Shutdown();
+			m_adapter.Shutdown(sendDisconnectBurst);
 		}
 
 		void WiiuNetCoreTransport::NoteMeasuredPeerRttMs(const std::string& peerKey, float rttMs) noexcept
@@ -1326,5 +1326,10 @@ namespace ForGloryOnline::CoreBackend
 	void NoteMeasuredPeerRttMs(const std::string& peerKey, float rttMs) noexcept
 	{
 		Detail::g_transport.NoteMeasuredPeerRttMs(peerKey, rttMs);
+	}
+
+	void ShutdownPreservedTransportSilently() noexcept
+	{
+		Detail::g_transport.DisconnectHandover(/*sendDisconnectBurst=*/false);
 	}
 } // namespace ForGloryOnline::CoreBackend

@@ -1404,6 +1404,69 @@ namespace
 		v.dl->AddRect(ImVec2(kx0, ky0), ImVec2(kx1, ky1), FadeColor(pal.cardBorder, 0.60f), rad, 0, 1.0f);
 	}
 
+	void RenderCssHoldZDisconnectHint(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	{
+		if (!s4.onOnlineCss || !s4.cssDisconnectPillActive || s4.inRoomMode ||
+		    s4.codePrompt != Smash4Online::CodePromptKind::None || s4.quickChatOpen)
+		{
+			return;
+		}
+
+		const auto& pal = Pal();
+		const float prog = std::clamp(s4.cssDisconnectHoldProgress, 0.0f, 1.0f);
+		const bool holding = (prog > 0.005f);
+		const char* btnLbl = Smash4Online::CssHoldZButtonLabel(s4.localPadIsGc);
+
+		const float txtSz = std::clamp(v.smallSz * 0.86f, 11.5f, 36.0f);
+		const float badgeSz = txtSz * 0.90f;
+		const float badgeH = std::ceil(badgeSz * 1.30f);
+		const float wLead = v.small->CalcTextSizeA(txtSz, FLT_MAX, 0.0f, "Hold ").x;
+		const float wBtn = CalcButtonBadgeWidth(v.tiny, v.icons, badgeSz, btnLbl);
+		const float wTail = v.small->CalcTextSizeA(txtSz, FLT_MAX, 0.0f, ": Disconnect").x;
+		const float padX = std::round(12.0f * v.sc);
+		const float gapAfterBtn = std::round(2.0f * v.sc);
+		const float barW = std::round(wLead + wBtn + gapAfterBtn + wTail + padX * 2.0f);
+		const float barH = std::round(badgeH + 10.0f * v.sc);
+		const float x0 = std::round(v.px(0.50f) - barW * 0.5f);
+		const float y0 = std::round(v.py(0.946f) - barH * 0.5f);
+		const float x1 = x0 + barW;
+		const float y1 = y0 + barH;
+		const float bevel = std::round(3.0f * v.sc);
+
+		// Clean Nintendo-native Smash 4 CSS bottom hint bar (subtle charcoal strip, hairline bevel,
+		// zero cyan stripes, zero bulky rounded card).
+		v.dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), FadeColor(pal.cardFillSoft, 0.88f), bevel);
+		const ImU32 borderCol = holding
+			? FadeColor(pal.accentAmber, 0.92f)
+			: FadeColor(pal.cardBorder, 0.65f);
+		v.dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), borderCol, bevel, 0, holding ? 1.5f : 1.0f);
+
+		if (holding)
+		{
+			const float fillH = std::max(2.5f, std::round(3.0f * v.sc));
+			const float fillX0 = x0 + 1.0f;
+			const float fillMaxW = std::max(1.0f, barW - 2.0f);
+			const float fillW = std::max(3.0f, fillMaxW * prog);
+			v.dl->AddRectFilled(
+				ImVec2(fillX0, y1 - fillH - 1.0f),
+				ImVec2(fillX0 + fillW, y1 - 1.0f),
+				FadeColor(pal.accentAmber, 0.95f),
+				1.0f);
+		}
+
+		float cx = x0 + padX;
+		const float ty = std::round(y0 + (barH - txtSz) * 0.5f - (holding ? 1.0f * v.sc : 0.0f));
+		const float by = std::round(y0 + (barH - badgeH) * 0.5f - (holding ? 1.0f * v.sc : 0.0f));
+		const ImU32 leadCol = holding ? pal.accentAmber : pal.textPrimary;
+		const ImU32 badgeBg = holding ? pal.accentAmber : pal.cardRowSel;
+		const ImU32 badgeTxt = holding ? IM_COL32(18, 18, 22, 255) : pal.textPrimary;
+
+		AddShadowText(v.dl, v.small, txtSz, ImVec2(cx, ty), leadCol, "Hold ");
+		cx += wLead;
+		cx += DrawButtonBadge(v.dl, v.tiny, v.icons, badgeSz, ImVec2(cx, by), btnLbl, badgeBg, badgeTxt) + gapAfterBtn;
+		AddShadowText(v.dl, v.small, txtSz, ImVec2(cx, ty), pal.textSecondary, ": Disconnect");
+	}
+
 	void RenderStageSelectCursors(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
 	{
 		static std::array<Smash4Online::SssRemoteCursorDisplayState, 4> s_remoteDisplay{};
@@ -1588,6 +1651,7 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 	RenderModSafeZoneHeader(v, s4);
 	RenderRoomRulesToast(v, s4);
 	RenderRoomKickBar(v, s4);
+	RenderCssHoldZDisconnectHint(v, s4);
 
 	// 2. Network / ping telemetry & BrawlOnline-style in-match HUD player names
 	RenderPracticeQueuePill(v, s4);
