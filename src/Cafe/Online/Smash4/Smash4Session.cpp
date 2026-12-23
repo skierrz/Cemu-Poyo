@@ -141,6 +141,10 @@ namespace Smash4Online::Detail
 
 	bool IsRankedOpponentBlind() noexcept
 	{
+#if defined(ENABLE_4GLORY_PLUGIN)
+		return ForGloryOnline::Extensions::ResolveRankedOpponentVisibilityFromEnv() ==
+			smash4_online::stage_strike::RankedOpponentVisibility::kBlind;
+#else
 		static const bool kCached = []() noexcept {
 			const char* v = std::getenv("FORGLORY_RANKED_OPPONENT_VISIBILITY");
 			if (!v || !v[0])
@@ -153,6 +157,7 @@ namespace Smash4Online::Detail
 			return s == "blind" || s == "hidden" || s == "2";
 		}();
 		return kCached;
+#endif
 	}
 
 	namespace
@@ -2179,6 +2184,38 @@ namespace Smash4Online
 		// Remember local CSS pick & live NameTag KeyConfig while idling, searching on CSS, or in Ranked char-pick
 		State curState = g_state.load(std::memory_order_relaxed);
 		const bool inPractice = g_inPracticeQueue.load(std::memory_order_acquire);
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+		{
+			bool onlineSessFlag = false;
+			bool inRoomFlag = false;
+			{
+				std::lock_guard lk(g_mtx);
+				onlineSessFlag = g_onlineCssSession;
+				inRoomFlag = g_inRoomSessionMode;
+			}
+			const bool suppressOfflineDelay =
+				(curState != State::LocalCssIdle && curState != State::Booting) ||
+				onlineSessFlag ||
+				inRoomFlag ||
+				inPractice ||
+				g_inOnlineStageStrike.load(std::memory_order_acquire) ||
+				Rollback::IsSessionRunning() ||
+				Rollback::IsReplayPlaybackActive();
+			ForGloryOnline::Extensions::SetOfflineDelayOnlineSuppressed(suppressOfflineDelay);
+
+			static int s_lastNotifiedOnlineDelay = -1;
+			if (curState == State::InMatchRollback && Rollback::IsSessionRunning())
+			{
+				const int effDelay = Rollback::GetEffectiveInputDelay();
+				if (effDelay != s_lastNotifiedOnlineDelay)
+				{
+					s_lastNotifiedOnlineDelay = effDelay;
+					ForGloryOnline::Extensions::NotifyLastOnlineInputDelay(effDelay);
+				}
+			}
+		}
+#endif
 		if (!inPractice && (curState == State::LocalCssIdle || curState == State::Searching || curState == State::RankedCharPick))
 		{
 			uint8_t fid = 0xFF, cid = 0;
@@ -2757,6 +2794,10 @@ namespace Smash4Online
 				{
 					BrawlOnlineCore::StageSetupEnd();
 					BrawlOnlineCore::NotifyMatchSessionEnded();
+#if defined(ENABLE_4GLORY_PLUGIN)
+					if (IsForGloryMode())
+						ForGloryOnline::Extensions::ClearRankedSssSet();
+#endif
 				}
 			}
 			Rollback::DisengageGameplayMatchRollback(false);
@@ -3220,6 +3261,10 @@ namespace Smash4Online
 					BrawlOnlineCore::StageSetupEnd();
 					BrawlOnlineCore::NotifyMatchSessionEnded();
 				}
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (IsForGloryMode())
+					ForGloryOnline::Extensions::ClearRankedSssSet();
+#endif
 				g_abortingToCss.store(true, std::memory_order_release);
 				g_pendingMeleeAbortFlags.store(true, std::memory_order_release);
 				const uint32_t bc = g_battleCtrlThis.load(std::memory_order_acquire);
@@ -3291,6 +3336,10 @@ namespace Smash4Online
 				CloseS4cpSocket();
 			if (!bo3NextGame && clearHandover && BrawlOnlineCore::IsAvailable() && g_coreInited)
 				BrawlOnlineCore::StageSetupEnd();
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (!bo3NextGame && clearHandover && IsForGloryMode())
+				ForGloryOnline::Extensions::ClearRankedSssSet();
+#endif
 			Rollback::DisengageGameplayMatchRollback();
 			g_state.store(State::ReturningToCss, std::memory_order_release);
 			cemuLog_log(LogType::Force, "[Smash4Online] Gameplay Rollback DISENGAGED - returning to CSS (bo3Next={}, clearHo={})",

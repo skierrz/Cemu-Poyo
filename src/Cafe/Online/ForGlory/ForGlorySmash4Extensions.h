@@ -202,16 +202,48 @@ namespace ForGloryOnline::Extensions
 	HostAdapter::CemuVfsHost& GetVfsHost() noexcept;
 	HostAdapter::CemuOverlayHost& GetOverlayHost() noexcept;
 
+	struct RankedSssSetParams
+	{
+		uint64_t sessionSeed = 0u;
+		uint8_t localSide = 0u;
+		bool isRankedSet = true;
+		bool allowOmegaFdAlias = false; // Ignored (forced false) when isRankedSet == true
+		bool showOwnRanking = true;
+		smash4_online::stage_strike::RankedOpponentVisibility visibility =
+			smash4_online::stage_strike::RankedOpponentVisibility::kFull;
+		smash4_online::stage_strike::RankedSssPlayerCardInput p1{};
+		smash4_online::stage_strike::RankedSssPlayerCardInput p2{};
+		std::optional<smash4_online::stage_strike::RankedStageRulesetConfig> customRuleset;
+	};
+
+	using RankedSssStageDecidedFn = void (*)(uint16_t stageId, uint8_t stageForm);
+	using RankedSssLocalActionFn = void (*)(uint8_t actorSlot, uint16_t stageId, bool isOmega);
+
 	bool IsRankedSssActive() noexcept;
+	bool HasRankedSssSetState() noexcept;
 	void SetRankedSssEngaged(bool engaged) noexcept;
+	void SetRankedSssStageDecidedCallback(RankedSssStageDecidedFn cb) noexcept;
+	void SetRankedSssLocalActionCallback(RankedSssLocalActionFn cb) noexcept;
 	bool BeginRankedSssSet(uint64_t sessionSeed, uint8_t localSide,
 	                       const std::string& p1Name, const std::string& p1Code, uint8_t p1Fighter, uint8_t p1Costume,
 	                       const std::string& p2Name, const std::string& p2Code, uint8_t p2Fighter, uint8_t p2Costume);
+	bool BeginRankedSssSetEx(const RankedSssSetParams& params);
+	bool UpdateRankedSssSetCards(const smash4_online::stage_strike::RankedSssPlayerCardInput& p1,
+	                             const smash4_online::stage_strike::RankedSssPlayerCardInput& p2,
+	                             smash4_online::stage_strike::RankedOpponentVisibility vis);
 	bool BeginRankedSssSet2v2(uint64_t sessionSeed,
 	                          uint8_t localSlot,
 	                          const Teams2v2StageStrikePlan& plan,
 	                          const std::array<smash4_online::stage_strike::RankedSssPlayerCardInput, 4>& players,
-	                          const smash4_online::stage_strike::RankedStageRulesetConfig* customCfg = nullptr);
+	                          const smash4_online::stage_strike::RankedStageRulesetConfig* customCfg = nullptr,
+	                          bool allowOmegaFdAlias = false);
+	bool UpdateRankedSss2v2Cards(const Teams2v2StageStrikePlan& plan,
+	                             const std::array<smash4_online::stage_strike::RankedSssPlayerCardInput, 4>& players);
+	bool AdvanceRankedSssNextGame(uint8_t prevWinnerSide, uint16_t prevStageId, uint8_t prevStageForm);
+	bool ApplyRemoteRankedSss1v1Action(uint8_t actorSlot, uint16_t stageId, bool isOmega = false);
+	bool IsStageInRankedSssPool(uint16_t uiStageId) noexcept;
+	bool IsRankedSssOmegaTogglePermittedNow() noexcept;
+	smash4_online::stage_strike::RankedOpponentVisibility ResolveRankedOpponentVisibilityFromEnv() noexcept;
 	bool IsRankedSss2v2TeamsActive() noexcept;
 	Teams2v2StageStrikePlan GetActiveTeams2v2Plan() noexcept;
 	bool CanLocalSlotActOnRankedSss() noexcept;
@@ -256,6 +288,9 @@ namespace ForGloryOnline::Extensions
 	void ApplyOfflineGcPortsDelay(std::array<wiiunet::smash4::Smash4Pad, 4>& ports,
 	                              uint64_t nowUs = 0u) noexcept;
 	void ApplyOfflineGcPadSamplesDelay(std::array<OfflineGcPadSample, 4>& ports,
+	                                   uint64_t nowUs = 0u) noexcept;
+	bool ApplyOfflineGcPortSampleDelay(int port,
+	                                   OfflineGcPadSample& sample,
 	                                   uint64_t nowUs = 0u) noexcept;
 
 	// Delegates shared StageSelectScene VAs (0x02244A44, 0x02244CE0, 0x02245840, 0x02245B18, 0x02246218)

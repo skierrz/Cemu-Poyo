@@ -1,4 +1,7 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
+#endif
 
 namespace Smash4Online::Detail
 {
@@ -1597,9 +1600,21 @@ namespace Smash4Online
 				lx = ly = rx = ry = 0.0f;
 				return true;
 			}
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (IsForGloryMode() && ForGloryOnline::Extensions::GetEffectiveOfflineInputDelayFrames() > 0)
+				return ForGloryOnline::Extensions::ApplyOfflineVpadDelay(channel, hold, trig, release, lx, ly, rx, ry);
+#endif
 			return false;
 		}
-		return FilterCanonicalMenuInput(LocalPadSource::Vpad, -1, hold, trig, release, lx, ly, rx, ry);
+		const bool menuModified = FilterCanonicalMenuInput(LocalPadSource::Vpad, -1, hold, trig, release, lx, ly, rx, ry);
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode() && ForGloryOnline::Extensions::GetEffectiveOfflineInputDelayFrames() > 0)
+		{
+			if (ForGloryOnline::Extensions::ApplyOfflineVpadDelay(channel, hold, trig, release, lx, ly, rx, ry))
+				return true;
+		}
+#endif
+		return menuModified;
 	}
 
 	bool FilterKpadInput(int channel, uint8_t devType,
@@ -1620,19 +1635,30 @@ namespace Smash4Online
 				lx = ly = rx = ry = 0.0f;
 				return true;
 			}
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (IsForGloryMode() && ForGloryOnline::Extensions::GetEffectiveOfflineInputDelayFrames() > 0)
+				return ForGloryOnline::Extensions::ApplyOfflineKpadDelay(channel, hold, trig, release, lx, ly, rx, ry);
+#endif
 			return false;
 		}
 		(void)devType;
 		uint32_t ch = ProButtonsToCanonical(hold);
 		uint32_t ct = ProButtonsToCanonical(trig);
 		uint32_t cr = ProButtonsToCanonical(release);
-		const bool modified = FilterCanonicalMenuInput(LocalPadSource::Kpad, -1, ch, ct, cr, lx, ly, rx, ry);
+		bool modified = FilterCanonicalMenuInput(LocalPadSource::Kpad, -1, ch, ct, cr, lx, ly, rx, ry);
 		if (modified)
 		{
 			hold = CanonicalToProButtons(ch);
 			trig = CanonicalToProButtons(ct);
 			release = CanonicalToProButtons(cr);
 		}
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode() && ForGloryOnline::Extensions::GetEffectiveOfflineInputDelayFrames() > 0)
+		{
+			if (ForGloryOnline::Extensions::ApplyOfflineKpadDelay(channel, hold, trig, release, lx, ly, rx, ry))
+				modified = true;
+		}
+#endif
 		return modified;
 	}
 
@@ -1677,7 +1703,8 @@ namespace Smash4Online
 			}
 		}
 
-		// Fast path: when outside online CSS/modals/stage-strike/practice, only track active local pad source.
+		// Fast path: when outside online CSS/modals/stage-strike/practice, only track active local pad source
+		// (and apply optional local OfflineInputDelay strictly when GetEffectiveOfflineInputDelayFrames() > 0).
 		if (!blockOthers && !inPractice)
 		{
 			if (activePort >= 0 && activePort < static_cast<int>(GameCube::kNumPorts) && ports[activePort].IsConnected())
@@ -1693,6 +1720,81 @@ namespace Smash4Online
 					g_activeLocalGcPort.store(static_cast<uint32_t>(activePort), std::memory_order_release);
 				}
 			}
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (IsForGloryMode() && ForGloryOnline::Extensions::GetEffectiveOfflineInputDelayFrames() > 0)
+			{
+				bool anyPreProcessed = false;
+				bool anyUnprocessedConnected = false;
+				for (size_t p = 0u; p < GameCube::kNumPorts && p < 4u; ++p)
+				{
+					if (!ports[p].IsConnected())
+						continue;
+					if (ports[p].preProcessed)
+						anyPreProcessed = true;
+					else
+						anyUnprocessedConnected = true;
+				}
+				if (anyPreProcessed && anyUnprocessedConnected)
+				{
+					// Single-port USB subframe ring call from nn_hpad: delay ONLY the real preProcessed
+					// port(s) without disturbing other ports' rings via synthetic Neutral placeholders.
+					for (size_t p = 0u; p < GameCube::kNumPorts && p < 4u; ++p)
+					{
+						if (!ports[p].IsConnected() || !ports[p].preProcessed)
+							continue;
+						ForGloryOnline::OfflineGcPadSample s{};
+						s.connected = true;
+						s.buttons = ports[p].buttons;
+						s.stickX = ports[p].stickX;
+						s.stickY = ports[p].stickY;
+						s.cStickX = ports[p].cStickX;
+						s.cStickY = ports[p].cStickY;
+						s.triggerL = ports[p].triggerL;
+						s.triggerR = ports[p].triggerR;
+						if (ForGloryOnline::Extensions::ApplyOfflineGcPortSampleDelay(static_cast<int>(p), s))
+						{
+							ports[p].buttons = s.buttons;
+							ports[p].stickX = s.stickX;
+							ports[p].stickY = s.stickY;
+							ports[p].cStickX = s.cStickX;
+							ports[p].cStickY = s.cStickY;
+							ports[p].triggerL = s.triggerL;
+							ports[p].triggerR = s.triggerR;
+						}
+					}
+				}
+				else
+				{
+					std::array<ForGloryOnline::OfflineGcPadSample, 4> samples{};
+					for (size_t p = 0u; p < GameCube::kNumPorts && p < 4u; ++p)
+					{
+						if (!ports[p].IsConnected())
+							continue;
+						samples[p].connected = true;
+						samples[p].buttons = ports[p].buttons;
+						samples[p].stickX = ports[p].stickX;
+						samples[p].stickY = ports[p].stickY;
+						samples[p].cStickX = ports[p].cStickX;
+						samples[p].cStickY = ports[p].cStickY;
+						samples[p].triggerL = ports[p].triggerL;
+						samples[p].triggerR = ports[p].triggerR;
+					}
+					ForGloryOnline::Extensions::ApplyOfflineGcPadSamplesDelay(samples);
+					for (size_t p = 0u; p < GameCube::kNumPorts && p < 4u; ++p)
+					{
+						if (!ports[p].IsConnected() || !samples[p].connected)
+							continue;
+						ports[p].buttons = samples[p].buttons;
+						ports[p].stickX = samples[p].stickX;
+						ports[p].stickY = samples[p].stickY;
+						ports[p].cStickX = samples[p].cStickX;
+						ports[p].cStickY = samples[p].cStickY;
+						ports[p].triggerL = samples[p].triggerL;
+						ports[p].triggerR = samples[p].triggerR;
+					}
+				}
+			}
+#endif
 			return;
 		}
 

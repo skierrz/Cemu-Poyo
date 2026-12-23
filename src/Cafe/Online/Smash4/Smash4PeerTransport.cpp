@@ -489,6 +489,15 @@ namespace Smash4Online::Detail
 				if (BrawlOnlineCore::StageSetupSyncRemoteAction(rx.actionActors[i], rx.actionStages[i]))
 				{
 					anyApplied = true;
+#if defined(ENABLE_4GLORY_PLUGIN)
+					if (IsForGloryMode() &&
+					    ForGloryOnline::Extensions::IsRankedSssActive() &&
+					    !ForGloryOnline::Extensions::IsRankedSss2v2TeamsActive())
+					{
+						(void)ForGloryOnline::Extensions::ApplyRemoteRankedSss1v1Action(
+							rx.actionActors[i], rx.actionStages[i], rx.isOmega != 0u);
+					}
+#endif
 					cemuLog_log(LogType::Force, "[Smash4S4SS] Applied remote action idx={} actor=P{} stage={}",
 						i, static_cast<int>(rx.actionActors[i]) + 1, static_cast<int>(rx.actionStages[i]));
 				}

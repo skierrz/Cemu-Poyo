@@ -238,6 +238,26 @@ namespace ForGloryWave03Tests
 			W03_CHECK(gp.buttons == 0x0200u); // Flushed cleanly, NOT stale 0x0100!
 		}
 
+		// 1g-bis. Single-port GC ring isolation: delaying port 0 alone never clobbers port 1's buffered history!
+		{
+			OfflineInputDelayControllerBank bank;
+			OfflineGcPadSample p0a{}; p0a.connected = true; p0a.buttons = 0x0001u;
+			OfflineGcPadSample p1a{}; p1a.connected = true; p1a.buttons = 0x0004u;
+			W03_CHECK(bank.ApplyGcPort(0, 2u, 100000ull, p0a));
+			W03_CHECK(bank.ApplyGcPort(1, 2u, 100000ull, p1a));
+			OfflineGcPadSample p0b{}; p0b.connected = true; p0b.buttons = 0x0002u;
+			W03_CHECK(bank.ApplyGcPort(0, 2u, 116667ull, p0b));
+			OfflineGcPadSample p1b{}; p1b.connected = true; p1b.buttons = 0x0008u;
+			W03_CHECK(bank.ApplyGcPort(1, 2u, 116667ull, p1b));
+			// Advancing port 0 without touching port 1 must preserve port 1's 2f delayed sample (0x0004).
+			OfflineGcPadSample p0c{}; p0c.connected = true; p0c.buttons = 0x0010u;
+			W03_CHECK(bank.ApplyGcPort(0, 2u, 133334ull, p0c));
+			W03_CHECK(p0c.buttons == 0x0001u);
+			OfflineGcPadSample p1c{}; p1c.connected = true; p1c.buttons = 0x0020u;
+			W03_CHECK(bank.ApplyGcPort(1, 2u, 133334ull, p1c));
+			W03_CHECK(p1c.buttons == 0x0004u);
+		}
+
 		// 1h. InputDelay IPC payload parser (online + offlineDelay alone + matchOfflineDelay + rejects bad ranges).
 		{
 			const auto offOnly = ParseInputDelayIpcValues(std::nullopt, 3, std::nullopt);
@@ -758,6 +778,67 @@ namespace ForGloryWave03Tests
 			}
 			host.overlayHost.ReleaseAllGpuResources();
 			W03_CHECK(gpuCnt.destroys == 2 && host.overlayHost.LiveTextureCount() == 0u);
+
+			// 3d. Inactive PrepareOverlay cleanup + Owner-locked Ranked vs Room Omega / button rules:
+			//   - Ranked (Vanilla & 4xM): allow_omega_fd_alias = false; explicit Omega alt-stage tiles
+			//     {3, 41, 10} select directly in kStageFormOmega on A-commit without toggling modes;
+			//     B cancel is blocked; X (0x4000) performs Strike/Ban.
+			//   - Disengaging RankedSssPlugin and running PrepareOverlay outside render pass frees all GPU textures!
+			{
+				auto fxmCfg = smash4_online::stage_strike::RankedStageRulesetConfig::default_4xm_182_competitive();
+				W03_CHECK(!fxmCfg.allow_omega_fd_alias);
+				W03_CHECK(fxmCfg.has_explicit_omega_stages());
+				plugin.set_ranked_set(true);
+				auto pol = plugin.policy();
+				pol.allow_omega_fd_alias = false;
+				plugin.set_policy(pol);
+				plugin.set_online_engaged(true);
+				W03_CHECK(plugin.begin_strike_set(fxmCfg, 0xCAFEBABEull, 0u, false));
+
+				// Prepare textures outside render pass -> 2 textures created.
+				const int prevCreates = gpuCnt.creates;
+				const int prevDestroys = gpuCnt.destroys;
+				{
+					CemuOverlayHost::ScopedPreparePhase p1(host.overlayHost);
+					plugin.prepare_overlay(vp);
+				}
+				W03_CHECK(gpuCnt.creates == prevCreates + 2);
+				W03_CHECK(host.overlayHost.LiveTextureCount() == 2u);
+
+				// Disengage plugin -> next PrepareOverlay frees both textures cleanly outside render pass!
+				plugin.set_online_engaged(false);
+				{
+					CemuOverlayHost::ScopedPreparePhase p2(host.overlayHost);
+					plugin.prepare_overlay(vp);
+				}
+				W03_CHECK(gpuCnt.destroys == prevDestroys + 2);
+				W03_CHECK(host.overlayHost.LiveTextureCount() == 0u);
+				W03_CHECK(host.overlayHost.RenderPassCreateRejects() == 0u);
+
+				// Re-engage on Game 2 Pick phase (after winner bans 3 stages):
+				// Verify explicit Omega alt-stage Mario Galaxy (3) picks directly as kStageFormOmega!
+				plugin.set_online_engaged(true);
+				W03_CHECK(plugin.begin_next_game(1u, 1u, smash4_online::stage_strike::kStageFormNormal));
+				W03_CHECK(plugin.strike_state().submit_ban(1u, 19u, 2100ull, false) == smash4_online::stage_strike::StrikeRejectReason::kOk);
+				W03_CHECK(plugin.strike_state().submit_ban(1u, 22u, 2200ull, false) == smash4_online::stage_strike::StrikeRejectReason::kOk);
+				W03_CHECK(plugin.strike_state().submit_ban(1u, 30u, 2300ull, false) == smash4_online::stage_strike::StrikeRejectReason::kOk);
+				const auto pickSnap = plugin.current_snapshot();
+				W03_CHECK(pickSnap.phase == smash4_online::stage_strike::StageStrikePhase::kGame2PlusLoserPick);
+				W03_CHECK(!pickSnap.allow_omega_fd_alias);
+				// On 4xM Ranked, pressing A on explicit Omega counterpick Mario Galaxy (3) resolves to kStageFormOmega!
+				W03_CHECK(plugin.strike_state().submit_pick(0u, 3u, false, 2400ull) == smash4_online::stage_strike::StrikeRejectReason::kOk);
+				W03_CHECK(plugin.strike_state().decided_stage_id() == 3u);
+				W03_CHECK(plugin.strike_state().decided_stage_form() == smash4_online::stage_strike::kStageFormOmega);
+
+				// Clean up plugin state.
+				plugin.clear_strike_set();
+				{
+					CemuOverlayHost::ScopedPreparePhase p3(host.overlayHost);
+					plugin.prepare_overlay(vp);
+				}
+				host.overlayHost.ReleaseAllGpuResources();
+				W03_CHECK(host.overlayHost.LiveTextureCount() == 0u);
+			}
 		}
 	}
 

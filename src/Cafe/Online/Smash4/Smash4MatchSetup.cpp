@@ -1227,11 +1227,23 @@ namespace Smash4Online::Detail
 			{
 				g_pendingBo3NextGame = true;
 				g_pendingClearHandoverOnReturn = false;
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (IsForGloryMode())
+				{
+					const uint8_t winSide = (mr.winnerSlot == 1u) ? 1u : 0u;
+					(void)ForGloryOnline::Extensions::AdvanceRankedSssNextGame(
+						winSide, g_activeSetup.stageId, g_activeSetup.stageForm);
+				}
+#endif
 			}
 			else
 			{
 				g_pendingBo3NextGame = false;
 				g_pendingClearHandoverOnReturn = true;
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (IsForGloryMode())
+					ForGloryOnline::Extensions::ClearRankedSssSet();
+#endif
 			}
 		}
 		else if (g_inRoomSessionMode && validWinner && BrawlOnlineCore::IsAvailable() && g_coreInited)
@@ -1241,6 +1253,13 @@ namespace Smash4Online::Detail
 			{
 				const uint8_t winSide = (mr.winnerSlot == rm.set.sideSlots[1]) ? 1u : 0u;
 				BrawlOnlineCore::RoomReportSetGame(rm.set.game, winSide, g_activeSetup.stageId);
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (IsForGloryMode() && ForGloryOnline::Extensions::HasRankedSssSetState())
+				{
+					(void)ForGloryOnline::Extensions::AdvanceRankedSssNextGame(
+						winSide, g_activeSetup.stageId, g_activeSetup.stageForm);
+				}
+#endif
 			}
 		}
 
