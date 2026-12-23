@@ -299,12 +299,20 @@ namespace Smash4Online::Detail
 		}
 		if (striking)
 		{
-			const auto ss = BrawlOnlineCore::StageSetupCurrent();
-			std::string title;
-			std::string timer;
-			FormatSssHeaderSlots(ss, title, timer);
-			SetMsbtOverride("MmelStage_55", title);
-			SetMsbtOverride("MmelRule_36", timer);
+#if defined(ENABLE_4GLORY_PLUGIN)
+			const bool rankedPluginOwnsHeader = IsForGloryMode() && ForGloryOnline::Extensions::IsRankedSssActive();
+#else
+			const bool rankedPluginOwnsHeader = false;
+#endif
+			if (!rankedPluginOwnsHeader)
+			{
+				const auto ss = BrawlOnlineCore::StageSetupCurrent();
+				std::string title;
+				std::string timer;
+				FormatSssHeaderSlots(ss, title, timer);
+				SetMsbtOverride("MmelStage_55", title);
+				SetMsbtOverride("MmelRule_36", timer);
+			}
 			g_sssLocksDirty.store(true, std::memory_order_release);
 		}
 		cemuLog_log(LogType::Force, "[Smash4OnlineUI] StageSelectScene::ctor (0x0223FE40) entered (hits={}, striking={})",
@@ -865,6 +873,18 @@ namespace Smash4Online
 					bestOf = rm.set.bestOf;
 			}
 
+			auto parseEnvRating = [](const char* key, int32_t& outRating) noexcept -> bool {
+				const char* v = std::getenv(key);
+				if (!v || !v[0])
+					return false;
+				char* end = nullptr;
+				const long parsed = std::strtol(v, &end, 10);
+				if (end == v || parsed < 0 || parsed > 10000)
+					return false;
+				outRating = static_cast<int32_t>(parsed);
+				return true;
+			};
+
 			auto buildCard = [&](uint8_t slotIdx, uint8_t sideIdx) {
 				smash4_online::stage_strike::RankedSssPlayerCardInput card{};
 				const auto& ps = setup.players[slotIdx];
@@ -872,6 +892,12 @@ namespace Smash4Online
 				card.fighter_id = (ps.fighterId != 0xFFu) ? ps.fighterId : 0u;
 				card.costume_id = ps.costumeId;
 				card.is_random_locked = (ps.fighterId == 0u || ps.fighterId == 0xFFu);
+				if (!card.is_random_locked)
+				{
+					const char* fn = Smash4FighterName(static_cast<uint8_t>(card.fighter_id & 0xFFu));
+					if (fn && fn[0])
+						card.fighter_name = fn;
+				}
 				if (!ps.displayName.empty())
 					card.display_name = ps.displayName;
 				else if (!ps.connectCode.empty())
@@ -883,19 +909,44 @@ namespace Smash4Online
 				card.set_wins = winsCopy[sideIdx & 1u];
 				card.set_best_of = bestOf;
 
-				if (setup.rankedMode && static_cast<int>(slotIdx) == localPort)
+				if (setup.rankedMode)
 				{
-					const int32_t rating = (rk.state == 2u && rk.rating > 0.0f)
-						? static_cast<int32_t>(rk.rating + 0.5f)
-						: static_cast<int32_t>(acc.rankedRating + 0.5f);
-					const uint8_t setsToPlace = (rk.setsPlayed < 5u && rating <= 0)
-						? static_cast<uint8_t>(5u - std::min<uint32_t>(rk.setsPlayed, 5u))
-						: 0u;
-					card.rating = rating;
-					card.sets_to_place = setsToPlace;
-					card.is_placing = (setsToPlace > 0u);
-					card.rank_tier = smash4_online::stage_strike::rank_tier_from_rating(rating, setsToPlace);
-					card.rank_division = smash4_online::stage_strike::rank_division_from_rating(rating, setsToPlace);
+					int32_t envRating = -1;
+					const bool hasEnvRating =
+						(slotIdx == 0u && parseEnvRating("FORGLORY_RANKED_P1_RATING", envRating)) ||
+						(slotIdx == 1u && parseEnvRating("FORGLORY_RANKED_P2_RATING", envRating));
+					if (hasEnvRating)
+					{
+						card.rating = envRating;
+						card.sets_to_place = (envRating == 0) ? 5u : 0u;
+						card.is_placing = (envRating == 0);
+						card.rank_tier = smash4_online::stage_strike::rank_tier_from_rating(envRating, card.sets_to_place);
+						card.rank_division = smash4_online::stage_strike::rank_division_from_rating(envRating, card.sets_to_place);
+					}
+					else if (static_cast<int>(slotIdx) == localPort)
+					{
+						const int32_t rating = (rk.state == 2u && rk.rating > 0.0f)
+							? static_cast<int32_t>(rk.rating + 0.5f)
+							: static_cast<int32_t>(acc.rankedRating + 0.5f);
+						const uint8_t setsToPlace = (rk.setsPlayed < 5u && rating <= 0)
+							? static_cast<uint8_t>(5u - std::min<uint32_t>(rk.setsPlayed, 5u))
+							: 0u;
+						card.rating = rating;
+						card.sets_to_place = setsToPlace;
+						card.is_placing = (setsToPlace > 0u || rating <= 0);
+						card.rank_tier = smash4_online::stage_strike::rank_tier_from_rating(rating, setsToPlace);
+						card.rank_division = smash4_online::stage_strike::rank_division_from_rating(rating, setsToPlace);
+					}
+					else
+					{
+						// Opponent rating unknown prior to match result -> render Unplaced ('?')
+						// 4Glory-globe emblem when RankedOpponentVisibility == Full (omitted in Name-Only/Blind).
+						card.rating = 0;
+						card.sets_to_place = 5u;
+						card.is_placing = true;
+						card.rank_tier = smash4_online::stage_strike::RankTier::kUnplaced;
+						card.rank_division = 0u;
+					}
 				}
 				return card;
 			};
@@ -1013,14 +1064,18 @@ namespace Smash4Online
 		const auto ss = BrawlOnlineCore::StageSetupCurrent();
 #if defined(ENABLE_4GLORY_PLUGIN)
 		MountRankedSssPluginForStrike(setup, localPort, inRoom, rr, ss, starters, counterpicks, beginSetup);
+		const bool rankedPluginOwnsHeader = IsForGloryMode() && ForGloryOnline::Extensions::IsRankedSssActive();
+#else
+		const bool rankedPluginOwnsHeader = false;
 #endif
-		std::string title;
-		std::string timer;
-		FormatSssHeaderSlots(ss, title, timer);
-		SetMsbtOverride("MmelStage_55", title);
-		SetMsbtOverride("MmelRule_36", timer);
 		uint32_t hdrSlot = UINT32_MAX;
+		if (!rankedPluginOwnsHeader)
 		{
+			std::string title;
+			std::string timer;
+			FormatSssHeaderSlots(ss, title, timer);
+			SetMsbtOverride("MmelStage_55", title);
+			SetMsbtOverride("MmelRule_36", timer);
 			std::lock_guard mlk(g_msbtMtx);
 			if (auto it = g_msbtOverrides.find("MmelStage_55"); it != g_msbtOverrides.end())
 				hdrSlot = it->second.slotIdx;

@@ -604,6 +604,12 @@ namespace ForGloryOnline::CoreBackend
 		{
 			for (uint16_t s : Detail::g_room.ruleset.omegaStages)
 				Detail::g_stage.omegaStages.push_back(static_cast<uint8_t>(s & 0xFFu));
+			if (Detail::g_stage.omegaStages.empty() && Detail::ActiveModRulesetKeyLocked() == "4xm")
+			{
+				// Preserve 4xM 1.8.2's 3 explicit Omega counterpicks ({3, 41, 10}) in rooms when
+				// no custom ruleset JSON overrode omegaStages (including S4RM guest sync).
+				Detail::g_stage.omegaStages = { 3u, 41u, 10u };
+			}
 			if (Detail::g_room.teams && Detail::g_room.slots.size() >= 4u)
 			{
 				std::array<Teams2v2SeatInput, 4> seats{};

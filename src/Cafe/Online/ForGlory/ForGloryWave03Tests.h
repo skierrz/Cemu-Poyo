@@ -747,8 +747,9 @@ namespace ForGloryWave03Tests
 				CemuOverlayHost::ScopedPreparePhase prep(host.overlayHost);
 				plugin.prepare_overlay(vp);
 			}
-			W03_CHECK(gpuCnt.creates == 2 && gpuCnt.destroys == 0);
-			W03_CHECK(host.overlayHost.LiveTextureCount() == 2u);
+			W03_CHECK(gpuCnt.creates == 4 && gpuCnt.destroys == 0);
+			W03_CHECK(host.overlayHost.LiveTextureCount() == 4u);
+			W03_CHECK(plugin.center_overlay_texture() != nullptr && plugin.set_context_texture() != nullptr);
 			W03_CHECK(host.overlayHost.RenderPassCreateRejects() == 0u);
 
 			ImGuiContext* ctx = ImGui::CreateContext();
@@ -765,10 +766,10 @@ namespace ForGloryWave03Tests
 				CemuOverlayHost::ScopedRenderPhase ren(host.overlayHost, bgList, fgList);
 				plugin.render_overlay(vp, bgList, fgList);
 			}
-			W03_CHECK(host.overlayHost.DrawSubmissionsThisFrame() >= 2u);
+			W03_CHECK(host.overlayHost.DrawSubmissionsThisFrame() >= 4u);
 			W03_CHECK(host.overlayHost.RenderPassCreateRejects() == 0u);
 			W03_CHECK(host.overlayHost.OutOfPhaseDrawRejects() == 0u);
-			W03_CHECK(gpuCnt.creates == 2 && gpuCnt.destroys == 0);
+			W03_CHECK(gpuCnt.creates == 4 && gpuCnt.destroys == 0);
 			ImGui::EndFrame();
 			ImGui::DestroyContext(ctx);
 
@@ -777,7 +778,7 @@ namespace ForGloryWave03Tests
 				plugin.release_overlay_gpu_resources();
 			}
 			host.overlayHost.ReleaseAllGpuResources();
-			W03_CHECK(gpuCnt.destroys == 2 && host.overlayHost.LiveTextureCount() == 0u);
+			W03_CHECK(gpuCnt.destroys == 4 && host.overlayHost.LiveTextureCount() == 0u);
 
 			// 3d. Inactive PrepareOverlay cleanup + Owner-locked Ranked vs Room Omega / button rules:
 			//   - Ranked (Vanilla & 4xM): allow_omega_fd_alias = false; explicit Omega alt-stage tiles
@@ -795,23 +796,23 @@ namespace ForGloryWave03Tests
 				plugin.set_online_engaged(true);
 				W03_CHECK(plugin.begin_strike_set(fxmCfg, 0xCAFEBABEull, 0u, false));
 
-				// Prepare textures outside render pass -> 2 textures created.
+				// Prepare textures outside render pass -> 4 textures created (left, right, center, set_context).
 				const int prevCreates = gpuCnt.creates;
 				const int prevDestroys = gpuCnt.destroys;
 				{
 					CemuOverlayHost::ScopedPreparePhase p1(host.overlayHost);
 					plugin.prepare_overlay(vp);
 				}
-				W03_CHECK(gpuCnt.creates == prevCreates + 2);
-				W03_CHECK(host.overlayHost.LiveTextureCount() == 2u);
+				W03_CHECK(gpuCnt.creates == prevCreates + 4);
+				W03_CHECK(host.overlayHost.LiveTextureCount() == 4u);
 
-				// Disengage plugin -> next PrepareOverlay frees both textures cleanly outside render pass!
+				// Disengage plugin -> next PrepareOverlay frees all 4 textures cleanly outside render pass!
 				plugin.set_online_engaged(false);
 				{
 					CemuOverlayHost::ScopedPreparePhase p2(host.overlayHost);
 					plugin.prepare_overlay(vp);
 				}
-				W03_CHECK(gpuCnt.destroys == prevDestroys + 2);
+				W03_CHECK(gpuCnt.destroys == prevDestroys + 4);
 				W03_CHECK(host.overlayHost.LiveTextureCount() == 0u);
 				W03_CHECK(host.overlayHost.RenderPassCreateRejects() == 0u);
 

@@ -981,17 +981,19 @@ namespace ForGloryOnline::Extensions
 
 		// Install RankedSssPlugin (its 6 unique hooks install on PoyoBridge; the 5 shared VAs
 		// delegate from Smash4StageSelect.cpp via TryHandleRankedSssHook when active).
+		bool rankedSssHooksOk = false;
 		{
 			std::lock_guard lk(st.rankedSssMtx);
 			st.sssMsbtScratchVa = st.host.alloc_scratch(512u, 16u);
 			st.roomOmegaToggled = false;
-			(void)st.rankedSss.install_hooks();
+			st.rankedSss.set_room_omega_toggled(false);
+			rankedSssHooksOk = st.rankedSss.install_hooks();
 		}
 
 		st.armed.store(true, std::memory_order_release);
 		cemuLog_log(LogType::Force,
-			"[ForGlory:Ext] Armed SaveUnlockPlugin + ModRulesetPlugin(active={}) + RankedSssPlugin (gcTriggerFix={}, offlineDelay={}f)",
-			modRulesActive ? 1 : 0, gcPol.effective_enabled ? 1 : 0, GetEffectiveOfflineInputDelayFrames());
+			"[ForGlory:Ext] Armed SaveUnlockPlugin + ModRulesetPlugin(active={}) + RankedSssPlugin(hooks={}) (gcTriggerFix={}, offlineDelay={}f)",
+			modRulesActive ? 1 : 0, rankedSssHooksOk ? 1 : 0, gcPol.effective_enabled ? 1 : 0, GetEffectiveOfflineInputDelayFrames());
 	}
 
 	void Shutdown()
@@ -1211,7 +1213,10 @@ namespace ForGloryOnline::Extensions
 		std::lock_guard lk(st.rankedSssMtx);
 		st.rankedSss.set_online_engaged(engaged);
 		if (!engaged)
+		{
 			st.roomOmegaToggled = false;
+			st.rankedSss.set_room_omega_toggled(false);
+		}
 	}
 
 	void SetRankedSssStageDecidedCallback(RankedSssStageDecidedFn cb) noexcept
@@ -1412,6 +1417,7 @@ namespace ForGloryOnline::Extensions
 		if (!st.rankedSss.strike_state().active())
 			return false;
 		st.roomOmegaToggled = false;
+		st.rankedSss.set_room_omega_toggled(false);
 		st.sssReportedStruckMask = 0ull;
 		st.sssReportedBannedMask = 0ull;
 		st.sssReportedStageLocked = false;
@@ -1467,6 +1473,7 @@ namespace ForGloryOnline::Extensions
 			if (res == smash4_online::stage_strike::StrikeRejectReason::kOk)
 			{
 				applied = true;
+				st.rankedSss.notify_state_changed();
 				const auto after = st.rankedSss.current_snapshot();
 				st.sssReportedStruckMask |= after.struck_mask;
 				st.sssReportedBannedMask |= after.banned_mask;
@@ -1602,6 +1609,7 @@ namespace ForGloryOnline::Extensions
 		if (res != smash4_online::stage_strike::StrikeRejectReason::kOk)
 			return false;
 
+		st.rankedSss.notify_state_changed();
 		const auto after = st.rankedSss.current_snapshot();
 		(void)BroadcastTeams2v2SyncLocked(
 			st,
@@ -1653,6 +1661,7 @@ namespace ForGloryOnline::Extensions
 		if (res != smash4_online::stage_strike::StrikeRejectReason::kOk)
 			return false;
 
+		st.rankedSss.notify_state_changed();
 		st.teams2v2LastRxSeq = pkt.actionSequence;
 		(void)CoreBackend::StageSetupApplySyncPacket(pkt);
 		return true;
@@ -1697,6 +1706,7 @@ namespace ForGloryOnline::Extensions
 		st.teams2v2SyncSeq = 0u;
 		st.teams2v2LastRxSeq = 0u;
 		st.roomOmegaToggled = false;
+		st.rankedSss.set_room_omega_toggled(false);
 		st.sssReportedStruckMask = 0ull;
 		st.sssReportedBannedMask = 0ull;
 		st.sssReportedStageLocked = false;
@@ -2011,7 +2021,10 @@ namespace ForGloryOnline::Extensions
 				canLocalAct;
 
 			if (!omegaTogglePermittedBefore)
+			{
 				st.roomOmegaToggled = false;
+				st.rankedSss.set_room_omega_toggled(false);
+			}
 
 			// On A-button commit (SSS_CommitStage): explicit Omega alt-stage tiles (e.g. 4xM {3, 41, 10})
 			// select directly in form=OMEGA (r5=0) without mode flips; Room Y-toggled Omega applies
@@ -2079,7 +2092,10 @@ namespace ForGloryOnline::Extensions
 						afterV23Snap.omega_selectable_now &&
 						canActAfter;
 					if (!omegaToggleNow)
+					{
 						st.roomOmegaToggled = false;
+						st.rankedSss.set_room_omega_toggled(false);
+					}
 					roomOmegaToggledNow = st.roomOmegaToggled;
 					hasExplicitOmegaStages = afterV23Snap.has_explicit_omega_stages;
 					hovId = st.rankedSss.hovered_stage_id();
@@ -2118,6 +2134,7 @@ namespace ForGloryOnline::Extensions
 								std::lock_guard lk(st.rankedSssMtx);
 								st.roomOmegaToggled = !st.roomOmegaToggled;
 								roomOmegaToggledNow = st.roomOmegaToggled;
+								st.rankedSss.set_room_omega_toggled(roomOmegaToggledNow);
 								st.rankedSss.set_hovered_stage_id(hovId, hovExplicitOmega || roomOmegaToggledNow);
 							}
 						}
