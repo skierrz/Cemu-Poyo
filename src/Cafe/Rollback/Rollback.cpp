@@ -932,6 +932,11 @@ namespace Rollback
 		return g_net.IsGCMode();
 	}
 
+	bool IsSlotGC(int slot)
+	{
+		return g_net.IsSlotGC(slot);
+	}
+
 	uint8_t GetGCModeSlotMask()
 	{
 		return g_net.GcSlotMask();

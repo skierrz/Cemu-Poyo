@@ -359,9 +359,10 @@ namespace vpad
 		status->tpProcessed1.validity = VPAD_TP_VALIDITY_INVALID_XY;
 		status->tpProcessed2.validity = VPAD_TP_VALIDITY_INVALID_XY;
 
-		// In GC crossplay mode (HPAD), suppress GamePad channel 0 when GC rollback
-		// or GC adapter emulation is active so GC Port 0 binds to P1 cleanly.
-		if ((Rollback::IsNetConnected() && Rollback::IsGCMode() &&
+		// In GC crossplay mode (HPAD), suppress GamePad channel when that slot uses GC
+		// rollback or GC adapter emulation is active so GC ports bind cleanly without
+		// disconnecting a VPAD slot in non-4Glory mixed-controller matches.
+		if ((Rollback::IsNetConnected() && Rollback::IsSlotGC(channel) &&
 		     (Rollback::IsSessionRunning() || OnlinePlugin::IsGameplayRollbackEligible())) ||
 		    (OnlinePlugin::SuppressVpadInGcMode() && nsyshid::GameCubeAdapterDevice::IsEmulationEnabled()))
 		{

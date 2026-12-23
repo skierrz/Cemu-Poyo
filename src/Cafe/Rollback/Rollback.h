@@ -31,6 +31,7 @@ namespace Rollback
 	int GetNetNumPlayers();
 	uint8_t GetNetActiveSlotMask();
 	bool IsGCMode();
+	bool IsSlotGC(int slot);
 	uint8_t GetGCModeSlotMask();
 	uint32_t GetLocalGCPhysicalPort();
 	int GetEffectiveInputDelay();

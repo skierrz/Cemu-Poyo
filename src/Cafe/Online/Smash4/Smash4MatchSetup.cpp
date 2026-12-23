@@ -1058,7 +1058,9 @@ namespace Smash4Online::Detail
 		s.startNetSession = true;
 		s.matchSeed = Fnv1a64(ho.matchId);
 
-		const bool localIsGc = (static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire)) == LocalPadSource::GameCube);
+		const bool localIsGc = ResolveLocalIsGcForNetplay(
+			IsForGloryMode(),
+			static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire)));
 		uint8_t humanMask = 0u;
 		for (const auto& p : ho.players)
 		{
@@ -1112,7 +1114,7 @@ namespace Smash4Online::Detail
 			}
 			if (p.isBot)
 				dst.padSlot = -1;
-			else if (p.isLocal && localIsGc)
+			else if (IsForGloryMode() || (p.isLocal && localIsGc))
 				dst.padSlot = static_cast<int8_t>(9 + p.slot);
 			else
 				dst.padSlot = (p.slot == 0) ? 0 : static_cast<int8_t>(p.slot + 1); // 0=VPAD0, 2..4=KPAD0..2

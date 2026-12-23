@@ -366,6 +366,34 @@ namespace Smash4Online
 		Kpad = 1,
 		GameCube = 2,
 	};
+
+	// In 4Glory crossplay mode (Smash4CrossplayHpad), every human slot uses canonical
+	// HPAD GC mode (padSlot = 9 + slot, gcSlotMask bit set) regardless of whether the
+	// local host uses a GameCube adapter, GamePad (VPAD), Pro Controller, or keyboard
+	// (SampleLocalHostPad maps VPAD/Pro/KB inputs cleanly to GameCube::PadStatus).
+	inline constexpr bool ResolveLocalIsGcForNetplay(bool isForGloryMode, LocalPadSource activeSource) noexcept
+	{
+		return isForGloryMode || (activeSource == LocalPadSource::GameCube);
+	}
+
+	// Canonicalize active non-CPU human pad slots and gcSlotMask before computing S4SK:
+	// - In 4Glory mode, every active human slot sets its gcSlotMask bit and binds to HPAD GCC (9 + s).
+	// - Otherwise, GC slots bind to 9 + s and non-GC slots bind to VPAD0 (0) / KPAD (s + 1).
+	inline void CanonicalizeHumanPadSlotsForMatch(MatchSetup& setup, bool isForGloryMode, uint8_t& gcSlotMaskInOut) noexcept
+	{
+		for (int s = 0; s < 8; ++s)
+		{
+			auto& p = setup.players[s];
+			if (!p.active || p.isCpu)
+				continue;
+			if (isForGloryMode)
+				gcSlotMaskInOut |= static_cast<uint8_t>(1u << s);
+			if ((gcSlotMaskInOut & (1u << s)) != 0u)
+				p.padSlot = static_cast<int8_t>(9 + s);
+			else
+				p.padSlot = (s == 0) ? 0 : static_cast<int8_t>(s + 1);
+		}
+	}
 	LocalPadSource GetActiveLocalPadSource();
 	uint32_t GetActiveLocalGcPort();
 	bool FilterVpadInput(int channel, uint32_t& hold, uint32_t& trig, uint32_t& release,

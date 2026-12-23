@@ -527,7 +527,10 @@ namespace Smash4Online::Detail
 			pkt.fighterId = g_charPickMyLocked ? ps.fighterId : g_rememberedFighterId;
 			pkt.costumeId = g_charPickMyLocked ? ps.costumeId : g_rememberedCostumeId;
 			pkt.hasKeyConfig = ps.hasKeyConfig ? 1u : 0u;
-			pkt.reserved[0] = (static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire)) == LocalPadSource::GameCube) ? 1u : 0u;
+			const bool localIsGc = ResolveLocalIsGcForNetplay(
+				IsForGloryMode(),
+				static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire)));
+			pkt.reserved[0] = localIsGc ? 1u : 0u;
 			pkt.reserved[1] = static_cast<uint8_t>((g_charPickMyLocked ? 1u : 0u) | 2u);
 			if (pkt.hasKeyConfig)
 				std::memcpy(pkt.keyConfig, ps.keyConfig.data(), 60);
@@ -1008,7 +1011,9 @@ namespace Smash4Online::Detail
 	                                      bool enforceTeamColors, bool enableCharPick, bool skipPingCheck, bool skipStageStrike) noexcept
 	{
 		gcSlotMaskOut = 0u;
-		const bool localIsGc = (static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire)) == LocalPadSource::GameCube);
+		const bool localIsGc = ResolveLocalIsGcForNetplay(
+			IsForGloryMode(),
+			static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire)));
 		if (ho.localSlot >= 0 && ho.localSlot < 8 && localIsGc)
 			gcSlotMaskOut |= static_cast<uint8_t>(1u << ho.localSlot);
 
@@ -1016,6 +1021,7 @@ namespace Smash4Online::Detail
 		if ((ho.localPort == 0 && !hasRelayConfig) || ho.players.size() < 2)
 		{
 			ResolveRandomFighters(setup, ho.matchId);
+			CanonicalizeHumanPadSlotsForMatch(setup, IsForGloryMode(), gcSlotMaskOut);
 			ResolveColorClashes(setup, enforceTeamColors);
 			g_gcSlotMask.store(gcSlotMaskOut, std::memory_order_release);
 			return PreMatchOutcome::Ok;
@@ -1037,6 +1043,7 @@ namespace Smash4Online::Detail
 		if (!hasRemoteHuman)
 		{
 			ResolveRandomFighters(setup, ho.matchId);
+			CanonicalizeHumanPadSlotsForMatch(setup, IsForGloryMode(), gcSlotMaskOut);
 			ResolveColorClashes(setup, enforceTeamColors);
 			g_gcSlotMask.store(gcSlotMaskOut, std::memory_order_release);
 			return PreMatchOutcome::Ok;
@@ -1436,16 +1443,7 @@ namespace Smash4Online::Detail
 
 		// Canonicalize Random picks, padSlots (GC -> 9+s, VPAD -> 0, KPAD -> s+1), and color clashes before computing S4SK!
 		ResolveRandomFighters(setup, ho.matchId);
-		for (int s = 0; s < 8; ++s)
-		{
-			auto& p = setup.players[s];
-			if (!p.active || p.isCpu)
-				continue;
-			if ((gcSlotMaskOut & (1u << s)) != 0u)
-				p.padSlot = static_cast<int8_t>(9 + s);
-			else
-				p.padSlot = (s == 0) ? 0 : static_cast<int8_t>(s + 1);
-		}
+		CanonicalizeHumanPadSlotsForMatch(setup, IsForGloryMode(), gcSlotMaskOut);
 		ResolveColorClashes(setup, enforceTeamColors);
 		g_gcSlotMask.store(gcSlotMaskOut, std::memory_order_release);
 

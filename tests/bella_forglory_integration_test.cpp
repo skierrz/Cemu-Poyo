@@ -20,6 +20,7 @@ namespace fs = std::filesystem;
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/Online/Smash4/Smash4Addresses.h"
+#include "Cafe/Online/Smash4/Smash4Online.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
 #include "Cafe/Rollback/RollbackNet.h"
 
@@ -3638,6 +3639,119 @@ namespace
 			fs::remove_all(tmpDir, ec);
 		}
 	}
+
+	// 20. Flow 7 crossplay & mixed-controller regression test:
+	//     In 4Glory mode (Smash4CrossplayHpad), even when localPadSource == Vpad (no physical
+	//     GC adapter), localIsGc MUST be true, gcSlotMask MUST include every active human slot
+	//     (0x3 for 2P), and Slot 0 MUST bind to HPAD GCC 1 (padSlot = 9) matching 4glory-jit.
+	void TestForGloryCanonicalHpadCrossplayPadSlots()
+	{
+		using namespace Smash4Online;
+
+		// 1) ResolveLocalIsGcForNetplay forces GC HPAD mode in 4Glory regardless of local pad source.
+		BFG_CHECK(ResolveLocalIsGcForNetplay(/*isForGloryMode=*/true, LocalPadSource::Vpad) == true);
+		BFG_CHECK(ResolveLocalIsGcForNetplay(/*isForGloryMode=*/true, LocalPadSource::Kpad) == true);
+		BFG_CHECK(ResolveLocalIsGcForNetplay(/*isForGloryMode=*/true, LocalPadSource::GameCube) == true);
+		// Non-4Glory preserves raw local source selection.
+		BFG_CHECK(ResolveLocalIsGcForNetplay(/*isForGloryMode=*/false, LocalPadSource::Vpad) == false);
+		BFG_CHECK(ResolveLocalIsGcForNetplay(/*isForGloryMode=*/false, LocalPadSource::Kpad) == false);
+		BFG_CHECK(ResolveLocalIsGcForNetplay(/*isForGloryMode=*/false, LocalPadSource::GameCube) == true);
+
+		// 2) Flow 7 2P crossplay scenario: P0 (Cemu VPAD, no physical GC adapter) vs P1 (4glory-jit GC).
+		//    Even if pre-canonicalization gcSlotMask only had bit 1 (0x2) or was empty (0x0),
+		//    4Glory mode MUST force gcSlotMask = 0x3, Slot 0 -> padSlot = 9, Slot 1 -> padSlot = 10.
+		for (uint8_t initialMask : { uint8_t{ 0x0u }, uint8_t{ 0x2u }, uint8_t{ 0x1u }, uint8_t{ 0x3u } })
+		{
+			MatchSetup setup{};
+			setup.players[0].active = true;
+			setup.players[0].isCpu = false;
+			setup.players[0].padSlot = 0; // stale VPAD0 pre-fix state
+			setup.players[1].active = true;
+			setup.players[1].isCpu = false;
+			setup.players[1].padSlot = 10;
+
+			uint8_t gcMask = initialMask;
+			CanonicalizeHumanPadSlotsForMatch(setup, /*isForGloryMode=*/true, gcMask);
+			BFG_CHECK(gcMask == 0x03u);
+			BFG_CHECK(setup.players[0].padSlot == 9);
+			BFG_CHECK(setup.players[1].padSlot == 10);
+		}
+
+		// 3) 4P room with 3 humans + 1 CPU: CPU slot MUST NOT set its gcSlotMask bit or overwrite padSlot=-1.
+		{
+			MatchSetup setup{};
+			for (int s = 0; s < 4; ++s)
+			{
+				setup.players[s].active = true;
+				setup.players[s].isCpu = (s == 3);
+				setup.players[s].padSlot = (s == 3) ? -1 : 0;
+			}
+			uint8_t gcMask = 0u;
+			CanonicalizeHumanPadSlotsForMatch(setup, /*isForGloryMode=*/true, gcMask);
+			BFG_CHECK(gcMask == 0x07u);
+			BFG_CHECK(setup.players[0].padSlot == 9);
+			BFG_CHECK(setup.players[1].padSlot == 10);
+			BFG_CHECK(setup.players[2].padSlot == 11);
+			BFG_CHECK(setup.players[3].padSlot == -1);
+		}
+
+		// 4) Non-4Glory mixed-controller match (P0 VPAD, P1 GC -> gcMask = 0x2):
+		//    Slot 0 keeps VPAD0 (padSlot = 0), Slot 1 keeps HPAD GCC 2 (padSlot = 10),
+		//    and per-slot IsSlotGC(0) == false while IsSlotGC(1) == true so VPAD0 is never killed.
+		{
+			MatchSetup setup{};
+			setup.players[0].active = true;
+			setup.players[0].isCpu = false;
+			setup.players[1].active = true;
+			setup.players[1].isCpu = false;
+			uint8_t gcMask = 0x02u;
+			CanonicalizeHumanPadSlotsForMatch(setup, /*isForGloryMode=*/false, gcMask);
+			BFG_CHECK(gcMask == 0x02u);
+			BFG_CHECK(setup.players[0].padSlot == 0);
+			BFG_CHECK(setup.players[1].padSlot == 10);
+
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(
+				smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+			Rollback::ITransportAdapter* tr = ForGloryOnline::CoreBackend::GetTransportAdapter();
+			BFG_CHECK(tr != nullptr);
+
+			BrawlOnlineCore::MatchHandover ho{};
+			ho.matchId = "flow7-mixed-slot-gc-check";
+			ho.mode = BrawlOnlineCore::SearchMode::Direct;
+			ho.localSlot = 0;
+			ho.localPort = 47240u;
+			for (int s = 0; s < 2; ++s)
+			{
+				BrawlOnlineCore::MatchedPlayer mp{};
+				mp.slot = s;
+				mp.isLocal = (s == 0);
+				mp.displayName = "P" + std::to_string(s + 1);
+				mp.connectCode = "FG" + std::to_string(s + 1) + "#1";
+				if (!mp.isLocal)
+				{
+					mp.endpointIp = "127.0.0.1";
+					mp.endpointPort = 47241u;
+				}
+				ho.players.push_back(std::move(mp));
+			}
+
+			std::string err;
+			// Non-4Glory mixed mask 0x2: global IsGCMode() is true, but per-slot mask has bit 0 clear & bit 1 set.
+			BFG_CHECK(ForGloryOnline::CoreBackend::ConfigureWiiuNetHandover(ho, /*gcSlotMask=*/0x02u, &err));
+			BFG_CHECK(tr->IsGCMode() == true);
+			BFG_CHECK((tr->GcSlotMask() & (1u << 0)) == 0u);
+			BFG_CHECK((tr->GcSlotMask() & (1u << 1)) != 0u);
+			ForGloryOnline::CoreBackend::DisconnectWiiuNetHandover();
+
+			// Canonical 4Glory 2P mask 0x3: both Slot 0 and Slot 1 are GC HPAD.
+			BFG_CHECK(ForGloryOnline::CoreBackend::ConfigureWiiuNetHandover(ho, /*gcSlotMask=*/0x03u, &err));
+			BFG_CHECK(tr->IsGCMode() == true);
+			BFG_CHECK(tr->GcSlotMask() == 0x03u);
+			ForGloryOnline::CoreBackend::DisconnectWiiuNetHandover();
+			ForGloryOnline::CoreBackend::SetActive(false);
+		}
+	}
 } // namespace
 
 int main()
@@ -3698,10 +3812,13 @@ int main()
 		std::printf("[18/19] TestHpadParityRectangleHostileFloatAnd4xmRankedBans...\n");
 		std::fflush(stdout);
 		TestHpadParityRectangleHostileFloatAnd4xmRankedBans();
-		std::printf("[19/19] TestWave03OfflineInputDelayAnd2v2TeamsStageBanning...\n");
+		std::printf("[19/20] TestWave03OfflineInputDelayAnd2v2TeamsStageBanning...\n");
 		std::fflush(stdout);
 		ForGloryWave03Tests::RunCoreBackendOfflineDelayAnd2v2StageTests();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 19 SUITES PASSED\n");
+		std::printf("[20/20] TestForGloryCanonicalHpadCrossplayPadSlots...\n");
+		std::fflush(stdout);
+		TestForGloryCanonicalHpadCrossplayPadSlots();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 20 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)
