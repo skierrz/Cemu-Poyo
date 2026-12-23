@@ -88,7 +88,7 @@ private:
 #define FILECACHE_FILETABLE_FREE_NAME		0ULL
 
 constexpr uint32 kFileCacheMaxEntrySize = 256u * 1024u * 1024u;
-constexpr uint64 kFileCacheMaxTotalBytes = 512ull * 1024ull * 1024ull;
+constexpr uint64 kFileCacheMaxTotalBytes = 2048ull * 1024ull * 1024ull;
 
 FileCache* FileCache::Create(const fs::path& path, uint32 extraVersion)
 {

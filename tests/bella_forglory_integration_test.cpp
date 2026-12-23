@@ -2661,52 +2661,325 @@ namespace
 		ForGloryOnline::CoreBackend::SetActiveManifestSha256(vanillaManifest);
 		fs::remove_all(tmpDir, ec);
 	}
+
+	// =========================================================================
+	// Suite 14: Regression tests for:
+	//  - Non-GC VPAD/KPAD GcSlotMask == 0 preservation (prevents P1 -> f1 desync)
+	//  - Smash4CrossplayHpad <-> VPAD button unpack parity (A/B/X/Y/L/R/Z/START/DPad)
+	//  - Hard-kill disconnect watchdog non-blocking re-entry + stallMs telemetry
+	// =========================================================================
+	void TestGcSlotMaskVpadUnpackAndDisconnectWatchdog()
+	{
+		ForGloryOnline::CoreBackend::SetActive(true);
+		ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+		Rollback::ITransportAdapter* tr = ForGloryOnline::CoreBackend::GetTransportAdapter();
+		BFG_CHECK(tr != nullptr);
+
+		// 1) gcSlotMask == 0u MUST keep GcSlotMask() == 0u and IsGCMode() == false (never fall back to activeSlotMask!).
+		BrawlOnlineCore::MatchHandover ho{};
+		ho.matchId = "vpad-4p-no-gc-mask";
+		ho.mode = BrawlOnlineCore::SearchMode::Teams;
+		ho.teamBattle = true;
+		ho.localSlot = 0;
+		ho.localPort = 47220u;
+		for (int s = 0; s < 4; ++s)
+		{
+			BrawlOnlineCore::MatchedPlayer mp{};
+			mp.slot = s;
+			mp.isLocal = (s == 0);
+			mp.team = static_cast<uint8_t>(s & 1);
+			mp.displayName = "P" + std::to_string(s + 1);
+			mp.connectCode = "VP" + std::to_string(s + 1) + "#1";
+			if (!mp.isLocal)
+			{
+				mp.endpointIp = "127.0.0.1";
+				mp.endpointPort = static_cast<uint16_t>(47230 + s);
+			}
+			ho.players.push_back(std::move(mp));
+		}
+		std::string err;
+		BFG_CHECK(ForGloryOnline::CoreBackend::ConfigureWiiuNetHandover(ho, /*gcSlotMask=*/0u, &err));
+		BFG_CHECK(tr->NumPlayers() == 4);
+		BFG_CHECK(tr->ActiveSlotMask() == 0x0Fu);
+		BFG_CHECK(tr->GcSlotMask() == 0x00u);
+		BFG_CHECK(!tr->IsGCMode());
+		ForGloryOnline::CoreBackend::DisconnectWiiuNetHandover();
+
+		// 2) Mixed GC + VPAD mask (slots 0 & 2 GC, slots 1 & 3 VPAD/KPAD) preserves exact bitmask 0x05u.
+		BFG_CHECK(ForGloryOnline::CoreBackend::ConfigureWiiuNetHandover(ho, /*gcSlotMask=*/0x05u, &err));
+		BFG_CHECK(tr->ActiveSlotMask() == 0x0Fu);
+		BFG_CHECK(tr->GcSlotMask() == 0x05u);
+		BFG_CHECK(tr->IsGCMode());
+		ForGloryOnline::CoreBackend::DisconnectWiiuNetHandover();
+
+		// 3) VPAD <-> Smash4CrossplayHpad button bitmask round-trip (all face/shoulder/start/dpad buttons).
+		{
+			Rollback::PadInput in{};
+			in.hasRawGC = false;
+			in.buttons = 0x8000u | 0x4000u | 0x2000u | 0x1000u | // A, B, X, Y
+			             0x0800u | 0x0400u | 0x0200u | 0x0100u | // D-Pad L/R/U/D
+			             0x0008u | 0x0040u | 0x0010u | 0x0020u;  // START, ZR(Z), R, L
+			in.lx = 0.75f;
+			in.ly = -0.5f;
+			in.rx = -0.5f;
+			in.ry = 0.5f;
+			const auto blob = Rollback::PackPadInputToWiiuNetBlob(
+				in, Rollback::WiiuNetWireMode::Smash4CrossplayHpad, /*gcMode=*/false);
+			Rollback::PadInput outPad{};
+			GameCube::PadStatus outGc{};
+			Rollback::UnpackWiiuNetBlobToPadInput(
+				blob, Rollback::WiiuNetWireMode::Smash4CrossplayHpad, /*gcMode=*/false, outPad, outGc);
+			BFG_CHECK((outPad.buttons & 0x8000u) != 0u); // A
+			BFG_CHECK((outPad.buttons & 0x4000u) != 0u); // B
+			BFG_CHECK((outPad.buttons & 0x2000u) != 0u); // X
+			BFG_CHECK((outPad.buttons & 0x1000u) != 0u); // Y
+			BFG_CHECK((outPad.buttons & 0x0008u) != 0u); // START (Room pause & LRAS!)
+			BFG_CHECK((outPad.buttons & 0x0040u) != 0u); // Z -> ZR
+			BFG_CHECK((outPad.buttons & 0x0010u) != 0u); // R
+			BFG_CHECK((outPad.buttons & 0x0020u) != 0u); // L
+			BFG_CHECK((outPad.buttons & 0x0F00u) == 0x0F00u); // D-Pad L/R/U/D
+			BFG_CHECK(outPad.lx > 0.65f && outPad.ly < -0.4f);
+			BFG_CHECK((outGc.buttons & GameCube::BTN_START) != 0u);
+			BFG_CHECK((outGc.buttons & GameCube::BTN_A) != 0u);
+		}
+
+		// 4) Hard-kill stall watchdog: when peer vanishes mid-match, StepSession detects disconnect once,
+		//    and subsequent StepSession calls during the 90f disconnect banner return false immediately (<10ms).
+		{
+			Rollback::WiiuNetAdapter a0, a1;
+			Rollback::WiiuNetConfig c0{}, c1{};
+			c0.mode = c1.mode = Rollback::WiiuNetWireMode::Smash4CrossplayHpad;
+			c0.sessionId = c1.sessionId = 0x57485033u;
+			c0.numPlayers = c1.numPlayers = 2;
+			c0.localSlot = 0;
+			c1.localSlot = 1;
+			c0.localDelay = c1.localDelay = 1;
+			c0.maxRollback = c1.maxRollback = 4;
+			c0.disconnectTimeoutUs = 250'000ull; // fast 250ms watchdog for unit test
+			c1.disconnectTimeoutUs = 250'000ull;
+			c0.bindHost = c1.bindHost = "127.0.0.1";
+			c0.listenPort = c1.listenPort = 0u;
+			std::string e0, e1;
+			BFG_CHECK(a0.OpenSocket(c0, e0));
+			BFG_CHECK(a1.OpenSocket(c1, e1));
+			c0.peers = { { 1, "127.0.0.1", a1.BoundPort() } };
+			c1.peers = { { 0, "127.0.0.1", a0.BoundPort() } };
+			a0.Shutdown();
+			a1.Shutdown();
+			c0.listenPort = 0u;
+			c1.listenPort = 0u;
+			// Re-open on ephemeral ports and wire peer endpoints via loopback sockets.
+			wiiunet::udp::UdpSock probe0 = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			wiiunet::udp::UdpSock probe1 = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			sockaddr_in sa0{}, sa1{};
+			sa0.sin_family = sa1.sin_family = AF_INET;
+			sa0.sin_addr.s_addr = sa1.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			BFG_CHECK(::bind(probe0, reinterpret_cast<const sockaddr*>(&sa0), sizeof(sa0)) == 0);
+			BFG_CHECK(::bind(probe1, reinterpret_cast<const sockaddr*>(&sa1), sizeof(sa1)) == 0);
+			wiiunet::udp::SockLen l0 = sizeof(sa0), l1 = sizeof(sa1);
+			BFG_CHECK(::getsockname(probe0, reinterpret_cast<sockaddr*>(&sa0), &l0) == 0);
+			BFG_CHECK(::getsockname(probe1, reinterpret_cast<sockaddr*>(&sa1), &l1) == 0);
+			const uint16_t p0 = ntohs(sa0.sin_port);
+			const uint16_t p1 = ntohs(sa1.sin_port);
+			wiiunet::udp::close_sock(probe0);
+			wiiunet::udp::close_sock(probe1);
+			c0.listenPort = p0;
+			c1.listenPort = p1;
+			c0.peers = { { 1, "127.0.0.1", p1 } };
+			c1.peers = { { 0, "127.0.0.1", p0 } };
+			std::atomic<bool> ok0{ false }, ok1{ false };
+			std::thread t0([&] { ok0.store(a0.Start(c0, e0)); });
+			std::thread t1([&] { ok1.store(a1.Start(c1, e1)); });
+			t0.join();
+			t1.join();
+			BFG_CHECK(ok0.load() && ok1.load());
+			BFG_CHECK(a0.CurrentStallMs() == 0u);
+
+			// Advance 2 frames together, then simulate Peer 1 hard-kill (stop polling without sending kDisconnect!).
+			std::vector<Rollback::WiiuNetAdvanceOp> ops0, ops1;
+			Rollback::PadInput pad{};
+			for (int f = 0; f < 2; ++f)
+			{
+				const uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
+				BFG_CHECK(a0.StepSession(pad, nowUs, nullptr, ops0, true));
+				BFG_CHECK(a1.StepSession(pad, nowUs, nullptr, ops1, true));
+			}
+
+			// Step a0 past maxRollback (4) while a1 is silently dead -> watchdog trips m_disconnected!
+			bool tripped = false;
+			for (int i = 0; i < 12; ++i)
+			{
+				if (!a0.StepSession(pad, Rollback::WiiuNetAdapter::NowUs(), nullptr, ops0, true))
+				{
+					tripped = a0.IsDisconnected();
+					break;
+				}
+			}
+			BFG_CHECK(tripped);
+			BFG_CHECK(a0.IsDisconnected());
+
+			// Next 90 disconnect-banner frames MUST return false immediately (<50ms total, zero 250ms re-stalls!).
+			const auto tFast0 = std::chrono::steady_clock::now();
+			for (int i = 0; i < 90; ++i)
+			{
+				BFG_CHECK(!a0.StepSession(pad, Rollback::WiiuNetAdapter::NowUs(), nullptr, ops0, true));
+			}
+			const auto fastMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now() - tFast0).count();
+			BFG_CHECK(fastMs < 50);
+
+			a0.Shutdown();
+			a1.Shutdown();
+		}
+
+		ForGloryOnline::CoreBackend::SetActive(false);
+	}
+	void TestReplaySeedParityCapsAndPortMapping()
+	{
+		namespace fs = std::filesystem;
+		const fs::path tmpDir = fs::temp_directory_path() / "cemu_bfg_replay_seed_parity";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+
+		ForGloryOnline::CoreBackend::SetActive(true);
+		BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", 0u, "");
+		const uint64_t expectedBattleSeed = 0x464C4F5259000201ULL;
+
+		// 15a. Record a .sm4rep v2 with explicit matchSeed and non-contiguous ports (slot 0 & slot 2).
+		BrawlOnlineCore::ReplaySessionMeta meta{};
+		meta.matchId = "seed-parity-match";
+		meta.gameNumber = 2u;
+		meta.infoJson = "{\"matchId\":\"seed-parity-match\",\"game\":2}";
+		meta.setupJson = std::string(
+			"{\"stageId\":1,\"stageForm\":0,\"stockCount\":2,\"timeMinutes\":6,"
+			"\"teamBattle\":false,\"teamAttack\":true,\"allowCustomMiiSize\":false,"
+			"\"customSpecialsEnabled\":false,\"gcSlotMask\":5,"
+			"\"matchSeed\":\"") + std::to_string(expectedBattleSeed) + "\","
+			"\"players\":["
+			"{\"slot\":0,\"active\":true,\"isCpu\":false,\"fighterId\":4,\"costumeId\":0,\"teamId\":0,\"nametag\":\"Alpha\"},"
+			"{\"slot\":1,\"active\":false,\"isCpu\":false,\"fighterId\":255,\"costumeId\":0,\"teamId\":0,\"nametag\":\"\"},"
+			"{\"slot\":2,\"active\":true,\"isCpu\":false,\"fighterId\":12,\"costumeId\":1,\"teamId\":1,\"nametag\":\"Gamma\"}"
+			"]}";
+		BFG_CHECK(ForGloryOnline::CoreBackend::ReplayBeginGame(meta));
+		BrawlOnlineCore::ReplayFrameRecord fr{};
+		fr.frame = 0u;
+		fr.portsMask = 0x05u;
+		fr.checksum = 0x12345678u;
+		fr.padSlots[0][0] = 'S';
+		fr.padSlots[0][1] = 1u;
+		fr.padSlots[2][0] = 'S';
+		fr.padSlots[2][1] = 1u;
+		ForGloryOnline::CoreBackend::ReplayRecordFrame(fr);
+		ForGloryOnline::CoreBackend::ReplayEndGame("{\"aborted\":false,\"lastFrame\":0}", 0u);
+
+		bool recNow = false;
+		std::string repPathStr;
+		uint32_t framesRec = 0u;
+		uint32_t specChunks = 0u;
+		ForGloryOnline::CoreBackend::ReplayGetStats(recNow, repPathStr, framesRec, specChunks);
+		BFG_CHECK(!recNow && !repPathStr.empty() && framesRec == 1u);
+		const fs::path repPath(repPathStr);
+
+		// Verify raw .sm4rep v2 S4MS match_seed == header match_seed == exact battle seed.
+		std::ifstream rf(repPath, std::ios::in | std::ios::binary);
+		BFG_CHECK(rf.is_open());
+		std::vector<uint8_t> repBytes((std::istreambuf_iterator<char>(rf)), std::istreambuf_iterator<char>());
+		rf.close();
+		smash4_online::ParsedSm4Rep parsed{};
+		std::string parseErr;
+		BFG_CHECK(smash4_online::parse_sm4rep_bytes(repBytes.data(), repBytes.size(), parsed, &parseErr));
+		BFG_CHECK(parsed.meta.has_match_setup);
+		BFG_CHECK(parsed.meta.match_seed == expectedBattleSeed);
+		BFG_CHECK(parsed.meta.match_setup.match_seed == expectedBattleSeed);
+		BFG_CHECK(parsed.meta.match_setup.session_seed != 0ull);
+		BFG_CHECK(smash4_online::derive_match_seed_v1(
+			parsed.meta.match_setup.session_seed,
+			parsed.meta.match_setup.match_index) == expectedBattleSeed);
+
+		// 15b. ReplayLoadForPlayback must map non-contiguous port=3 -> slot 2 ("Gamma") without scrambling slot 1.
+		BrawlOnlineCore::LoadedReplay loaded{};
+		std::string loadErr;
+		BFG_CHECK(ForGloryOnline::CoreBackend::ReplayLoadForPlayback(repPathStr, loaded, loadErr));
+		picojson::value sv;
+		BFG_CHECK(picojson::parse(sv, loaded.setupJson).empty() && sv.is<picojson::object>());
+		const auto& so = sv.get<picojson::object>();
+		BFG_CHECK(so.at("matchSeed").get<std::string>() == std::to_string(expectedBattleSeed));
+		const auto& parr = so.at("players").get<picojson::array>();
+		BFG_CHECK(parr.size() >= 3u);
+		BFG_CHECK(parr[0].get<picojson::object>().at("nametag").get<std::string>() == "Alpha");
+		BFG_CHECK(parr[1].get<picojson::object>().at("nametag").get<std::string>().empty());
+		BFG_CHECK(parr[2].get<picojson::object>().at("nametag").get<std::string>() == "Gamma");
+
+		// 15c. ReplayLoadForPlayback must fail closed on files > 64 MiB BEFORE reading into RAM.
+		const fs::path bigPath = tmpDir / "oversized_65mb.sm4rep";
+		{
+			std::ofstream bf(bigPath, std::ios::out | std::ios::binary | std::ios::trunc);
+			BFG_CHECK(bf.is_open());
+			bf.put('X');
+		}
+		fs::resize_file(bigPath, smash4_online::kMaxReplayFileBytes + 1024ull, ec);
+		BFG_CHECK(!ec);
+		BrawlOnlineCore::LoadedReplay bigOut{};
+		std::string bigErr;
+		BFG_CHECK(!ForGloryOnline::CoreBackend::ReplayLoadForPlayback(bigPath.string(), bigOut, bigErr));
+		BFG_CHECK(bigErr.find("64 MiB") != std::string::npos);
+
+		BrawlOnlineCore::Shutdown();
+		fs::remove_all(tmpDir, ec);
+	}
 } // namespace
 
 int main()
 {
 	try
 	{
-		std::printf("[1/13] TestDynamicScratchArenaNo4xmOverlap...\n");
+		std::printf("[1/15] TestDynamicScratchArenaNo4xmOverlap...\n");
 		std::fflush(stdout);
 		TestDynamicScratchArenaNo4xmOverlap();
-		std::printf("[2/13] TestOnlineMenuChromeAndRankedDenialPolicy...\n");
+		std::printf("[2/15] TestOnlineMenuChromeAndRankedDenialPolicy...\n");
 		std::fflush(stdout);
 		TestOnlineMenuChromeAndRankedDenialPolicy();
-		std::printf("[3/13] TestForGloryCoreBackendContract...\n");
+		std::printf("[3/15] TestForGloryCoreBackendContract...\n");
 		std::fflush(stdout);
 		TestForGloryCoreBackendContract();
-		std::printf("[4/13] TestModRulesetAndSaveUnlockDiskWriteSanitizer...\n");
+		std::printf("[4/15] TestModRulesetAndSaveUnlockDiskWriteSanitizer...\n");
 		std::fflush(stdout);
 		TestModRulesetAndSaveUnlockDiskWriteSanitizer();
-		std::printf("[5/13] TestHardeningP0P1Invariants...\n");
+		std::printf("[5/15] TestHardeningP0P1Invariants...\n");
 		std::fflush(stdout);
 		TestHardeningP0P1Invariants();
-		std::printf("[6/13] TestStubbedRoomTransportAnd2v2Doubles...\n");
+		std::printf("[6/15] TestStubbedRoomTransportAnd2v2Doubles...\n");
 		std::fflush(stdout);
 		TestStubbedRoomTransportAnd2v2Doubles();
-		std::printf("[7/13] TestHostRoomSlotSyncAnd4xmRuleset...\n");
+		std::printf("[7/15] TestHostRoomSlotSyncAnd4xmRuleset...\n");
 		std::fflush(stdout);
 		TestHostRoomSlotSyncAnd4xmRuleset();
-		std::printf("[8/13] TestMiiReplayS4mtAndHandshakeBlob...\n");
+		std::printf("[8/15] TestMiiReplayS4mtAndHandshakeBlob...\n");
 		std::fflush(stdout);
 		TestMiiReplayS4mtAndHandshakeBlob();
-		std::printf("[9/13] TestRoomStageChoiceModes...\n");
+		std::printf("[9/15] TestRoomStageChoiceModes...\n");
 		std::fflush(stdout);
 		TestRoomStageChoiceModes();
-		std::printf("[10/13] TestCrossplayDigestV2PrngAndConfirmedChecksumFlush...\n");
+		std::printf("[10/15] TestCrossplayDigestV2PrngAndConfirmedChecksumFlush...\n");
 		std::fflush(stdout);
 		TestCrossplayDigestV2PrngAndConfirmedChecksumFlush();
-		std::printf("[11/13] TestSixAndEightPlayerTeamSetupAndHandover...\n");
+		std::printf("[11/15] TestSixAndEightPlayerTeamSetupAndHandover...\n");
 		std::fflush(stdout);
 		TestSixAndEightPlayerTeamSetupAndHandover();
-		std::printf("[12/13] TestFlow3StageTimerDirect2v2TwosAndRankedHttp...\n");
+		std::printf("[12/15] TestFlow3StageTimerDirect2v2TwosAndRankedHttp...\n");
 		std::fflush(stdout);
 		TestFlow3StageTimerDirect2v2TwosAndRankedHttp();
-		std::printf("[13/13] TestDiscordRichPresenceStatusParity...\n");
+		std::printf("[13/15] TestDiscordRichPresenceStatusParity...\n");
 		std::fflush(stdout);
 		TestDiscordRichPresenceStatusParity();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 13 SUITES PASSED\n");
+		std::printf("[14/15] TestGcSlotMaskVpadUnpackAndDisconnectWatchdog...\n");
+		std::fflush(stdout);
+		TestGcSlotMaskVpadUnpackAndDisconnectWatchdog();
+		std::printf("[15/15] TestReplaySeedParityCapsAndPortMapping...\n");
+		std::fflush(stdout);
+		TestReplaySeedParityCapsAndPortMapping();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 15 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

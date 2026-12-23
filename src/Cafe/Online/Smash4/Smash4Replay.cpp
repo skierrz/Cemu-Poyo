@@ -1,6 +1,8 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#include <cmath>
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "smash4_online/mii_sync.h"
+#include "smash4_online/replay_format.h"
 #endif
 
 namespace Smash4Online
@@ -56,13 +58,26 @@ namespace Smash4Online
 			}
 			else
 			{
+				auto sanitizeAxis = [](float v) noexcept -> float {
+					return std::isfinite(v) ? std::clamp(v, -1.0f, 1.0f) : 0.0f;
+				};
+				auto sanitizeTrigger = [](float v) noexcept -> float {
+					return std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 0.0f;
+				};
 				std::memcpy(&vpOut.buttons, in + 2, sizeof(vpOut.buttons));
-				std::memcpy(&vpOut.lx, in + 6, sizeof(float));
-				std::memcpy(&vpOut.ly, in + 10, sizeof(float));
-				std::memcpy(&vpOut.rx, in + 14, sizeof(float));
-				std::memcpy(&vpOut.ry, in + 18, sizeof(float));
-				std::memcpy(&vpOut.triggerL, in + 22, sizeof(float));
-				std::memcpy(&vpOut.triggerR, in + 26, sizeof(float));
+				float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f, tl = 0.0f, tr = 0.0f;
+				std::memcpy(&lx, in + 6, sizeof(float));
+				std::memcpy(&ly, in + 10, sizeof(float));
+				std::memcpy(&rx, in + 14, sizeof(float));
+				std::memcpy(&ry, in + 18, sizeof(float));
+				std::memcpy(&tl, in + 22, sizeof(float));
+				std::memcpy(&tr, in + 26, sizeof(float));
+				vpOut.lx = sanitizeAxis(lx);
+				vpOut.ly = sanitizeAxis(ly);
+				vpOut.rx = sanitizeAxis(rx);
+				vpOut.ry = sanitizeAxis(ry);
+				vpOut.triggerL = sanitizeTrigger(tl);
+				vpOut.triggerR = sanitizeTrigger(tr);
 			}
 		}
 
@@ -177,20 +192,31 @@ namespace Smash4Online
 			if (!picojson::parse(v, json).empty() || !v.is<picojson::object>())
 				return false;
 			const auto& o = v.get<picojson::object>();
+			auto safeInt = [](double raw, int lo, int hi, int fallback) noexcept -> int {
+				if (!std::isfinite(raw))
+					return fallback;
+				if (raw < static_cast<double>(lo))
+					return lo;
+				if (raw > static_cast<double>(hi))
+					return hi;
+				return static_cast<int>(raw);
+			};
 			auto num = [&](const char* k, double d) {
 				auto it = o.find(k);
-				return (it != o.end() && it->second.is<double>()) ? it->second.get<double>() : d;
+				return (it != o.end() && it->second.is<double>() && std::isfinite(it->second.get<double>()))
+					? it->second.get<double>()
+					: d;
 			};
 			auto bl = [&](const char* k, bool d) {
 				auto it = o.find(k);
 				return (it != o.end() && it->second.is<bool>()) ? it->second.get<bool>() : d;
 			};
 			out = {};
-			out.stageId = static_cast<uint8_t>(num("stageId", 1.0));
-			out.stageForm = static_cast<uint8_t>(num("stageForm", 0.0));
+			out.stageId = static_cast<uint8_t>(safeInt(num("stageId", 1.0), 0, 255, 1));
+			out.stageForm = static_cast<uint8_t>(safeInt(num("stageForm", 0.0), 0, 3, 0));
 			out.bgmId = 0xFFu;
-			out.stockCount = static_cast<uint8_t>(num("stockCount", 2.0));
-			out.timeMinutes = static_cast<uint8_t>(num("timeMinutes", 6.0));
+			out.stockCount = static_cast<uint8_t>(safeInt(num("stockCount", 2.0), 1, 99, 2));
+			out.timeMinutes = static_cast<uint8_t>(safeInt(num("timeMinutes", 6.0), 0, 99, 6));
 			out.teamBattle = bl("teamBattle", false);
 			out.teamAttack = bl("teamAttack", true);
 			out.allowCustomMiiSize = bl("allowCustomMiiSize", false);
@@ -200,7 +226,7 @@ namespace Smash4Online
 			out.saltyRunback = false;
 			out.rankedMode = false;
 			out.startNetSession = false;
-			gcMaskOut = static_cast<uint8_t>(num("gcSlotMask", 0.0));
+			gcMaskOut = static_cast<uint8_t>(safeInt(num("gcSlotMask", 0.0), 0, 255, 0));
 			if (auto it = o.find("matchSeed"); it != o.end() && it->second.is<std::string>())
 				out.matchSeed = std::strtoull(it->second.get<std::string>().c_str(), nullptr, 10);
 			if (auto it = o.find("players"); it != o.end() && it->second.is<picojson::array>())
@@ -211,29 +237,40 @@ namespace Smash4Online
 					const auto& po = pv.get<picojson::object>();
 					auto pnum = [&](const char* k, double d) {
 						auto pit = po.find(k);
-						return (pit != po.end() && pit->second.is<double>()) ? pit->second.get<double>() : d;
+						return (pit != po.end() && pit->second.is<double>() && std::isfinite(pit->second.get<double>()))
+							? pit->second.get<double>()
+							: d;
 					};
 					auto pbl = [&](const char* k, bool d) {
 						auto pit = po.find(k);
 						return (pit != po.end() && pit->second.is<bool>()) ? pit->second.get<bool>() : d;
 					};
-					const int slot = static_cast<int>(pnum("slot", -1.0));
+					const int slot = safeInt(pnum("slot", -1.0), -1, 7, -1);
 					if (slot < 0 || slot >= 4) continue;
 					auto& p = out.players[slot];
 					p.active = pbl("active", false);
 					p.isCpu = pbl("isCpu", false);
-					p.fighterId = static_cast<uint8_t>(pnum("fighterId", 0xFF));
-					p.costumeId = static_cast<uint8_t>(pnum("costumeId", 0.0));
-					p.teamId = static_cast<uint8_t>(pnum("teamId", 0.0));
-					p.cpuLevel = static_cast<uint8_t>(pnum("cpuLevel", 0.0));
-					p.padSlot = static_cast<int8_t>(pnum("padSlot", -1.0));
+					p.fighterId = static_cast<uint8_t>(safeInt(pnum("fighterId", 255.0), 0, 255, 255));
+					p.costumeId = static_cast<uint8_t>(safeInt(pnum("costumeId", 0.0), 0, 255, 0));
+					p.teamId = static_cast<uint8_t>(safeInt(pnum("teamId", 0.0), 0, 3, 0));
+					p.cpuLevel = static_cast<uint8_t>(safeInt(pnum("cpuLevel", 0.0), 0, 9, 0));
+					p.padSlot = static_cast<int8_t>(safeInt(pnum("padSlot", -1.0), -1, 15, -1));
 					if (auto pit = po.find("nametag"); pit != po.end() && pit->second.is<std::string>())
-						p.nametag = pit->second.get<std::string>();
+					{
+#if defined(ENABLE_4GLORY_PLUGIN)
+						p.nametag = smash4_online::sanitize_replay_display_text(pit->second.get<std::string>(), 32u);
+#else
+						p.nametag = pit->second.get<std::string>().substr(0, 32u);
+#endif
+					}
 					p.hasKeyConfig = pbl("hasKeyConfig", false);
 					if (p.hasKeyConfig)
 					{
 						if (auto pit = po.find("keyConfig"); pit != po.end() && pit->second.is<std::string>())
 							HexToBytes(pit->second.get<std::string>(), p.keyConfig.data(), p.keyConfig.size());
+#if defined(ENABLE_4GLORY_PLUGIN)
+						smash4_online::sanitize_key_config(p.keyConfig, false);
+#endif
 					}
 #if defined(ENABLE_4GLORY_PLUGIN)
 					if (auto mit = po.find("mii"); mit != po.end() && mit->second.is<picojson::object>())
@@ -241,7 +278,9 @@ namespace Smash4Online
 						const auto& mo = mit->second.get<picojson::object>();
 						auto mnum = [&](const char* k, double d) {
 							auto it2 = mo.find(k);
-							return (it2 != mo.end() && it2->second.is<double>()) ? it2->second.get<double>() : d;
+							return (it2 != mo.end() && it2->second.is<double>() && std::isfinite(it2->second.get<double>()))
+								? it2->second.get<double>()
+								: d;
 						};
 						auto mbl = [&](const char* k, bool d) {
 							auto it2 = mo.find(k);
@@ -255,13 +294,15 @@ namespace Smash4Online
 							        rec.ffl_store_data.data(),
 							        rec.ffl_store_data.size()))
 							{
-								rec.mii_class = static_cast<uint8_t>(mnum("miiClass", p.fighterId >= 1u && p.fighterId <= 3u ? static_cast<double>(p.fighterId - 1u) : 0.0));
-								rec.voice = static_cast<uint8_t>(mnum("voice", 0.0));
-								rec.hat_id = static_cast<uint16_t>(mnum("hatId", 0.0));
-								rec.outfit_id = static_cast<uint16_t>(mnum("outfitId", 0.0));
-								rec.fav_color = static_cast<uint8_t>(mnum("favColor", 0.0));
+								const int defCls = (p.fighterId >= 1u && p.fighterId <= 3u) ? static_cast<int>(p.fighterId - 1u) : 0;
+								rec.mii_class = static_cast<uint8_t>(safeInt(mnum("miiClass", static_cast<double>(defCls)), 0, 2, defCls));
+								rec.voice = static_cast<uint8_t>(safeInt(mnum("voice", 0.0), 0, 4, 0));
+								rec.hat_id = static_cast<uint16_t>(safeInt(mnum("hatId", 0.0), 0, 65535, 0));
+								rec.outfit_id = static_cast<uint16_t>(safeInt(mnum("outfitId", 0.0), 0, 65535, 0));
+								rec.fav_color = static_cast<uint8_t>(safeInt(mnum("favColor", 0.0), 0, 11, 0));
 								rec.flags = mbl("customSize", false) ? smash4_online::kMiiSyncFlagCustomSize : 0u;
-								if (smash4_online::sanitize_custom_mii_sync_record(rec, out.allowCustomMiiSize))
+								if (smash4_online::extract_ffl_fav_color(rec.ffl_store_data.data()) == rec.fav_color &&
+								    smash4_online::sanitize_custom_mii_sync_record(rec, out.allowCustomMiiSize))
 								{
 									p.hasMii = true;
 									p.miiClass = rec.mii_class;
@@ -281,8 +322,8 @@ namespace Smash4Online
 							{
 								if (sarr[si].is<double>())
 								{
-									const int v = static_cast<int>(sarr[si].get<double>());
-									p.customSpecials[si] = (v >= 0 && v <= 2) ? static_cast<uint8_t>(v) : 0u;
+									const int v = safeInt(sarr[si].get<double>(), 0, 2, 0);
+									p.customSpecials[si] = static_cast<uint8_t>(v);
 								}
 							}
 						}

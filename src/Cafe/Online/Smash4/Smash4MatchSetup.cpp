@@ -984,11 +984,17 @@ namespace Smash4Online::Detail
 
 	void ApplyMeleeAbortFlags(uint32_t meleePausePtr) noexcept
 	{
-		if (meleePausePtr < 0x10000000u || !memory_isAddressRangeAccessible(meleePausePtr + 0x18Cu, 1))
+		// Clear global PauseMgr active-pause mask (USA v304 0x10496A48) so aborting from
+		// Room/Direct Pause never leaves the match stranded in paused state.
+		constexpr uint32_t kVaGlobalPauseMask = 0x10496A48u;
+		if (memory_isAddressRangeAccessible(kVaGlobalPauseMask, 4u))
+			WriteBE32(kVaGlobalPauseMask, 0u);
+		if (meleePausePtr < 0x10000000u || !memory_isAddressRangeAccessible(meleePausePtr + 0x189u, 4u))
 			return;
-		WriteU8(meleePausePtr + 0x18Cu, 0u);
+		WriteU8(meleePausePtr + 0x189u, 1u); // forceQuit -> BeginQuit (0x02FC647C)
 		WriteU8(meleePausePtr + 0x18Au, 1u);
 		WriteU8(meleePausePtr + 0x18Bu, 1u);
+		WriteU8(meleePausePtr + 0x18Cu, 0u); // getQuitCode() == 4 (No Contest)
 		if (g_hasStateLrasDone && memory_isAddressRangeAccessible(meleePausePtr + 0x1F4u, 8))
 		{
 			const uint32_t curStateFn = ReadBE32(meleePausePtr + 0x1F8u);

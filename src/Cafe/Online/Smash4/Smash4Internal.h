@@ -319,6 +319,7 @@ namespace Smash4Online::Detail
 	extern uint32_t g_unpausedTickCount;
 	extern bool g_pendingReturnToCss;
 	extern bool g_pendingSaltyRunback;
+	extern std::atomic<bool> g_pendingResultsNetDetach;
 	extern MatchSetup g_activeSetup;
 	extern MatchSetup g_queuedSetup;
 	extern uint8_t g_rememberedFighterId;

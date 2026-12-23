@@ -59,7 +59,7 @@ namespace ForGloryOnline::CoreBackend
 			}
 			m_cfg.maxRollback = std::clamp<int>(plan.max_rollback, 1, 12);
 			m_cfg.gcMode = (gcSlotMask != 0u);
-			m_cfg.disconnectTimeoutUs = 15'000'000ull;
+			m_cfg.disconnectTimeoutUs = 7'000'000ull;
 			m_cfg.localSessionSeed = plan.session_seed;
 			m_cfg.explicitSessionSeed = (plan.session_seed != 0u);
 			m_cfg.contentManifestHash = plan.manifest_sha256;
@@ -68,7 +68,7 @@ namespace ForGloryOnline::CoreBackend
 			m_cfg.connectToken = connectToken;
 			m_cfg.listenPort = 0u;
 			m_activeSlotMask = static_cast<uint8_t>((1u << m_cfg.numPlayers) - 1u);
-			m_gcSlotMask = (gcSlotMask != 0u) ? gcSlotMask : m_activeSlotMask;
+			m_gcSlotMask = gcSlotMask;
 			m_remoteName.clear();
 			m_remoteCode.clear();
 
@@ -456,6 +456,11 @@ namespace ForGloryOnline::CoreBackend
 			const std::function<bool(int32_t frame)>& onLoad,
 			std::vector<Rollback::GekkoAdvanceOp>& outOps)
 		{
+			if (m_adapter.IsDisconnected())
+			{
+				outOps.clear();
+				return false;
+			}
 			if (!m_savedFrame0 && onSave)
 			{
 				m_savedFrame0 = true;
@@ -558,6 +563,7 @@ namespace ForGloryOnline::CoreBackend
 			m.inputDelay = m_cfg.localDelay;
 			m.desyncs = st.desyncsDetected;
 			m.simFrame = static_cast<uint64_t>(std::max<int32_t>(0, m_adapter.CurrentFrame()));
+			m.stallMs = m_adapter.CurrentStallMs();
 			return m;
 		}
 

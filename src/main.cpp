@@ -90,8 +90,10 @@ void reconfigureGLDrivers()
 #else
     _putenvSafe(nvCacheDirEnvOption.c_str());
 #endif
-	// Cap NVIDIA shader disk cache to 512 MiB instead of disabling driver cleanup (which allowed unbounded disk growth).
-	_putenvSafe("__GL_SHADER_DISK_CACHE_SIZE=536870912");
+	// Keep NVIDIA driver cleanup enabled and raise default disk cache budget to 2 GiB
+	// only when unset so full-roster multi-mod caches never thrash on a 512 MiB ceiling.
+	if (const char* curSize = std::getenv("__GL_SHADER_DISK_CACHE_SIZE"); !curSize || !curSize[0])
+		_putenvSafe("__GL_SHADER_DISK_CACHE_SIZE=2147483648");
 #endif
 }
 

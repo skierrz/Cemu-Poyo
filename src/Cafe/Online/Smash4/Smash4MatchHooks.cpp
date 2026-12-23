@@ -508,9 +508,20 @@ namespace Smash4Online::Detail
 		const State st = g_state.load(std::memory_order_relaxed);
 		if (st == State::InMatchRollback || st == State::ReturningToCss)
 		{
-			std::lock_guard lk(g_mtx);
-			if (g_activeSetup.autoSkipResults || g_abortingToCss.load(std::memory_order_relaxed))
+			bool autoSkip = false;
+			bool startNet = false;
+			{
+				std::lock_guard lk(g_mtx);
+				autoSkip = g_activeSetup.autoSkipResults;
+				startNet = g_activeSetup.startNetSession;
+			}
+			if (autoSkip || g_abortingToCss.load(std::memory_order_relaxed))
 				return PoyoBridge::GuestHookAction::Return;
+			// Phase (f): When viewing the Results screen locally (autoSkipResults == false),
+			// detach network rollback cleanly so a peer exiting/hard-killing on Results never
+			// stalls or force-aborts the surviving peer.
+			if (st == State::InMatchRollback && startNet)
+				g_pendingResultsNetDetach.store(true, std::memory_order_release);
 		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
@@ -707,6 +718,7 @@ namespace Smash4Online::Detail
 			WriteU8(sb0 + 0x18u + 0x08u, g_rememberedCostumeId);
 			g_pendingLrasAbort.store(false, std::memory_order_release);
 			g_pendingMeleeAbortFlags.store(false, std::memory_order_release);
+			g_pendingResultsNetDetach.store(false, std::memory_order_release);
 			g_loggedUnpausedAbort.store(false, std::memory_order_release);
 			g_loggedLrasFadeAbort.store(false, std::memory_order_release);
 			g_abortingToCss.store(false, std::memory_order_release);
@@ -788,12 +800,37 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookPauseUpdatePaused(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
-		if (ctx.gpr[3] >= 0x10000000u && g_battleCtrlThis.load(std::memory_order_relaxed) == 0u)
-			g_battleCtrlThis.store(ctx.gpr[3], std::memory_order_release);
-		if (g_state.load(std::memory_order_relaxed) == State::InMatchRollback)
+		const uint32_t meleePause = ctx.gpr[3];
+		if (meleePause >= 0x10000000u)
 		{
-			std::lock_guard lk(g_mtx);
-			if ((g_activeSetup.rankedMode || g_activeSetup.startNetSession) && !g_activeSetup.pauseEnabled)
+			if (g_battleCtrlThis.load(std::memory_order_relaxed) == 0u)
+				g_battleCtrlThis.store(meleePause, std::memory_order_release);
+			if (g_pendingMeleeAbortFlags.load(std::memory_order_acquire))
+			{
+				ApplyMeleeAbortFlags(meleePause);
+				return PoyoBridge::GuestHookAction::RunOriginal;
+			}
+		}
+		const State st = g_state.load(std::memory_order_relaxed);
+		if (st == State::InMatchRollback)
+		{
+			bool blockPause = false;
+			bool peerDisc = false;
+			{
+				std::lock_guard lk(g_mtx);
+				blockPause = (g_activeSetup.rankedMode || g_activeSetup.startNetSession) && !g_activeSetup.pauseEnabled;
+				peerDisc = g_peerDisconnectedLatched;
+			}
+			if (peerDisc || Rollback::HasPeerDisconnected())
+			{
+				// PreventPauseStranding: clear PauseMgr mask (0x10496A48 = 0) if the remote peer
+				// hard-killed while owning Room/Direct pause so Peer A resumes/aborts cleanly.
+				constexpr uint32_t kVaGlobalPauseMask = 0x10496A48u;
+				if (memory_isAddressRangeAccessible(kVaGlobalPauseMask, 4u))
+					WriteBE32(kVaGlobalPauseMask, 0u);
+				return PoyoBridge::GuestHookAction::RunOriginal;
+			}
+			if (blockPause)
 				return PoyoBridge::GuestHookAction::Return;
 		}
 		return PoyoBridge::GuestHookAction::RunOriginal;

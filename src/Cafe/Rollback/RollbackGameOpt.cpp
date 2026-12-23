@@ -48,9 +48,9 @@ namespace RollbackGameOpt
 			{ 0x02e08070u, false, "MeleeScene::preUpdate2_uiA" },
 			{ 0x02e080dcu, false, "MeleeScene::preUpdate2_uiB" },
 			{ 0x02d3092cu, false, "BattleApp::preRenderUi" },
-			{ 0x02b0fc18u, false, "EffectPreRenderPass1" },
 		};
 		constexpr ResimSkipHookDesc kSmash4UsaBaseLevel2Extra[] = {
+			{ 0x02b0fc18u, false, "EffectPreRenderPass1" },
 			{ 0x02d667e0u, false, "BattleApp::updateGraphicsAndEffects" },
 		};
 
@@ -74,13 +74,13 @@ namespace RollbackGameOpt
 			{ 0x0309bef4u, false, "MeleeScene::preUpdate2_uiA" },
 			{ 0x0309bf60u, false, "MeleeScene::preUpdate2_uiB" },
 			{ 0x02fbd46cu, false, "BattleApp::preRenderUi" },
-			{ 0x02d88b28u, false, "EffectPreRenderPass1" },
 			{ 0x02bf3c68u, false, "BattleObjectManager::updateVisuals" },
 			{ 0x028fa184u, false, "BattleUiManager::update" },
 			{ 0x02fca150u, false, "BattleApp::updateVisualList" },
 			{ 0x033fbe6cu, false, "BattleApp::runRenderCallbacks" },
 		};
 		constexpr ResimSkipHookDesc kSmash4UsaV304Level2Extra[] = {
+			{ 0x02d88b28u, false, "EffectPreRenderPass1" },
 			{ 0x02ff53fcu, false, "BattleApp::updateGraphicsAndEffects" },
 		};
 

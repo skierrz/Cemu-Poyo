@@ -1004,6 +1004,7 @@ namespace Smash4Online
 			g_inRoomSessionMode = false;
 			g_inNativeRuleFlow.store(false, std::memory_order_release);
 			g_pendingOpenNativeRules.store(false, std::memory_order_release);
+		g_pendingResultsNetDetach.store(false, std::memory_order_release);
 			g_lastRoomLocalSlot = -1;
 			g_roomSlotTransitionFrame = 0;
 			g_rulesSigInitialized = false;
@@ -1794,7 +1795,7 @@ namespace Smash4Online
 		}
 
 		// Remember local CSS pick & live NameTag KeyConfig while idling, searching on CSS, or in Ranked char-pick
-		const State curState = g_state.load(std::memory_order_relaxed);
+		State curState = g_state.load(std::memory_order_relaxed);
 		const bool inPractice = g_inPracticeQueue.load(std::memory_order_acquire);
 		if (!inPractice && (curState == State::LocalCssIdle || curState == State::Searching || curState == State::RankedCharPick))
 		{
@@ -2223,8 +2224,16 @@ namespace Smash4Online
 				{
 					if (g_inPracticeQueue.load(std::memory_order_acquire))
 						exitPracticeToCss(coreIndex);
-					std::lock_guard lk(g_mtx);
-					SetTransientCssErrorLocked("Match setup mismatch", 5);
+					{
+						std::lock_guard lk(g_mtx);
+						g_hasActiveHandover = false;
+						g_activeHandover = {};
+						g_hasPendingNetHandover = false;
+						g_pendingNetHandover = {};
+						g_roomLocalReady = false;
+						g_onlineCssLock = false;
+						SetTransientCssErrorLocked("Opponent timed out or setup mismatch", 5);
+					}
 					BrawlOnlineCore::NotifyMatchSessionEnded();
 					g_state.store(State::LocalCssIdle, std::memory_order_release);
 					return;
@@ -2297,6 +2306,52 @@ namespace Smash4Online
 				cemuLog_log(LogType::Force, "[Smash4Online] Bo3 advancing -> re-entering native StageSelectScene for next game (matchId={})", ho.matchId);
 				EnterStageSelectForStrike(setup, ho.localSlot, ho.starters, ho.stages, false);
 			}
+		}
+
+		// 1c-bis. Phase (f): Detach network rollback cleanly once the match ends and Results screen is shown locally.
+		if (curState == State::InMatchRollback &&
+		    !g_abortingToCss.load(std::memory_order_acquire) &&
+		    g_pendingResultsNetDetach.exchange(false, std::memory_order_acq_rel))
+		{
+			bool bo3Next = false;
+			{
+				std::lock_guard lk(g_mtx);
+				RecordMatchResultFromGuestLocked();
+				bo3Next = g_pendingBo3NextGame;
+				g_pendingBo3NextGame = false;
+				g_pendingClearHandoverOnReturn = false;
+				g_roomLocalReady = false;
+				if (bo3Next)
+				{
+					g_pendingReenterStageSelectAfterCss = true;
+				}
+				else
+				{
+					g_hasActiveHandover = false;
+					g_activeHandover = {};
+					g_pendingReenterStageSelectAfterCss = false;
+				}
+			}
+			if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+			{
+				Rollback::FlushReplayRecording();
+				const uint32_t lastF = static_cast<uint32_t>(Rollback::GetSimFrame());
+				picojson::object endObj;
+				endObj["aborted"] = picojson::value(false);
+				endObj["lastFrame"] = picojson::value(static_cast<double>(lastF));
+				BrawlOnlineCore::ReplayEndGame(picojson::value(endObj).serialize(), lastF);
+				BrawlOnlineCore::SpectateEndGame();
+				if (!bo3Next)
+				{
+					BrawlOnlineCore::StageSetupEnd();
+					BrawlOnlineCore::NotifyMatchSessionEnded();
+				}
+			}
+			Rollback::DisengageGameplayMatchRollback(false);
+			g_state.store(State::ReturningToCss, std::memory_order_release);
+			cemuLog_log(LogType::Force, "[Smash4Online] Results screen active - detached network rollback cleanly (bo3Next={})",
+				bo3Next ? 1 : 0);
+			curState = State::ReturningToCss;
 		}
 
 		// 1d. In-Match LRAS (L+R+A+START held 15f) & Peer Disconnect 90f Banner -> clean abort to CSS
@@ -2620,6 +2675,7 @@ namespace Smash4Online
 				g_pendingEnterStageSelect.store(false, std::memory_order_release);
 				g_abortingToCss.store(false, std::memory_order_release);
 				g_pendingMeleeAbortFlags.store(false, std::memory_order_release);
+				g_pendingResultsNetDetach.store(false, std::memory_order_release);
 				g_loggedUnpausedAbort.store(false, std::memory_order_release);
 				g_pendingForceLaunchGuest.store(true, std::memory_order_release);
 				g_state.store(State::LaunchingMatch, std::memory_order_release);
@@ -2707,6 +2763,45 @@ namespace Smash4Online
 						BrawlOnlineCore::SpectateBeginGame(mid, gnum, true);
 				}
 			}
+			else
+			{
+				// Phase (c) match-load disconnect recovery: NEVER leave State::LaunchingMatch armed
+				// (otherwise HookMeleePauseUnpaused would re-arm g_pendingOnSimStartEngage every frame!).
+				bool rankedNow = false;
+				{
+					std::lock_guard lk(g_mtx);
+					rankedNow = g_activeSetup.rankedMode;
+					g_unpausedTickCount = 0;
+					g_pendingOnSimStartEngage = false;
+					g_activeSetup.saltyRunback = false;
+					g_pendingSaltyRunback = false;
+					g_pendingBo3NextGame = false;
+					g_pendingClearHandoverOnReturn = true;
+					g_hasActiveHandover = false;
+					g_activeHandover = {};
+					g_hasPendingNetHandover = false;
+					g_pendingNetHandover = {};
+					g_roomLocalReady = false;
+					g_onlineCssLock = false;
+					g_pendingReturnToCss = true;
+					g_abortReturnDeadlineFrame = bootFrame + 180;
+					SetTransientCssErrorLocked("Opponent disconnected during match load", 5);
+				}
+				if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+				{
+					if (rankedNow)
+						BrawlOnlineCore::RankedOnPeerGone(false);
+					BrawlOnlineCore::StageSetupEnd();
+					BrawlOnlineCore::NotifyMatchSessionEnded();
+				}
+				g_abortingToCss.store(true, std::memory_order_release);
+				g_pendingMeleeAbortFlags.store(true, std::memory_order_release);
+				const uint32_t bc = g_battleCtrlThis.load(std::memory_order_acquire);
+				if (bc >= 0x10000000u)
+					ApplyMeleeAbortFlags(bc);
+				g_state.store(State::ReturningToCss, std::memory_order_release);
+				cemuLog_log(LogType::Force, "[Smash4Online] Frame-0 Gameplay Rollback engage failed (peer disconnected during match load) - aborting back to CSS");
+			}
 			return;
 		}
 
@@ -2793,6 +2888,7 @@ namespace Smash4Online
 		g_practiceFighterActivated.store(false, std::memory_order_release);
 		g_pendingExitPracticeToCss.store(false, std::memory_order_release);
 		g_pendingOpenNativeRules.store(false, std::memory_order_release);
+		g_pendingResultsNetDetach.store(false, std::memory_order_release);
 		g_nativePopupOpen.store(false, std::memory_order_release);
 		g_pendingCloseNativePopup.store(false, std::memory_order_release);
 		ClearNativeRuleMsbtOverrides();

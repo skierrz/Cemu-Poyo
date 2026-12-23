@@ -145,6 +145,7 @@ namespace Rollback
 
 		bool IsConnected() const noexcept { return m_connected.load(std::memory_order_acquire); }
 		bool IsDisconnected() const noexcept { return m_disconnected.load(std::memory_order_acquire); }
+		uint64_t CurrentStallMs() const noexcept;
 		uint16_t BoundPort() const noexcept { return m_transport.bound_port(); }
 		WiiuNetWireMode Mode() const noexcept { return m_cfg.mode; }
 		const WiiuNetConfig& Config() const noexcept { return m_cfg; }
@@ -251,6 +252,7 @@ namespace Rollback
 		uint64_t m_nextFrameWallUs = 0u;
 		uint64_t m_framesSimulated = 0u;
 		bool m_frame0BarrierPending = false;
+		std::atomic<uint64_t> m_stallStartUs{0u};
 		uint64_t m_stallWaits = 0u;
 		uint64_t m_suggestionsSent = 0u;
 		uint16_t m_earlySeq = 0u;

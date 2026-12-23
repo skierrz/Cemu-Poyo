@@ -78,6 +78,8 @@ struct _LogContext
 	std::ofstream file_stream;
 	std::vector<std::string> text_cache;
 	std::thread log_writer;
+	uint64_t bytes_written = 0;
+	std::atomic<bool> cap_reached = false;
 	std::atomic<bool> threadRunning = false;
 
 	~_LogContext()
@@ -145,10 +147,39 @@ void cemuLog_thread()
 		cache_copy.swap(LogContext.text_cache); // fast copy & clear
 		lock.unlock();
 
-		for (const auto& entry : cache_copy)
-			LogContext.file_stream.write(entry.data(), entry.size());
-
-		LogContext.file_stream.flush();
+		constexpr uint64_t kMaxLogFileBytes = 32ull * 1024ull * 1024ull;
+		if (!LogContext.cap_reached.load(std::memory_order_relaxed))
+		{
+			for (const auto& entry : cache_copy)
+			{
+				if (LogContext.bytes_written >= kMaxLogFileBytes)
+				{
+					static constexpr std::string_view kCapNotice =
+						"\n[CemuLog] 32 MiB log size cap reached; suppressing further file output for this run.\n";
+					LogContext.file_stream.write(kCapNotice.data(), static_cast<std::streamsize>(kCapNotice.size()));
+					LogContext.bytes_written += kCapNotice.size();
+					LogContext.cap_reached.store(true, std::memory_order_relaxed);
+					break;
+				}
+				const uint64_t remaining = kMaxLogFileBytes - LogContext.bytes_written;
+				const size_t toWrite = static_cast<size_t>(std::min<uint64_t>(entry.size(), remaining));
+				if (toWrite > 0)
+				{
+					LogContext.file_stream.write(entry.data(), static_cast<std::streamsize>(toWrite));
+					LogContext.bytes_written += toWrite;
+				}
+				if (LogContext.bytes_written >= kMaxLogFileBytes)
+				{
+					static constexpr std::string_view kCapNotice =
+						"\n[CemuLog] 32 MiB log size cap reached; suppressing further file output for this run.\n";
+					LogContext.file_stream.write(kCapNotice.data(), static_cast<std::streamsize>(kCapNotice.size()));
+					LogContext.bytes_written += kCapNotice.size();
+					LogContext.cap_reached.store(true, std::memory_order_relaxed);
+					break;
+				}
+			}
+			LogContext.file_stream.flush();
+		}
 	}
 }
 
@@ -186,6 +217,9 @@ void cemuLog_createLogFile(bool triggeredByCrash)
 void cemuLog_writeLineToLog(std::string_view text, bool date, bool new_line)
 {
 	std::unique_lock lock(LogContext.log_mutex);
+	constexpr size_t kMaxPendingLogEntries = 16384u;
+	if (LogContext.cap_reached.load(std::memory_order_relaxed) || LogContext.text_cache.size() >= kMaxPendingLogEntries)
+		return;
 
 	if (date)
 	{

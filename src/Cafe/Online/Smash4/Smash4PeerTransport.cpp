@@ -87,6 +87,34 @@ namespace Smash4Online::Detail
 	};
 	static_assert(sizeof(PreMatchMiiPacket) == 132);
 
+	// Companion Room Rules & Stage-Strike sync packet ("S4RM" v1, 64B) broadcast by Room Host (slot 0)
+	// alongside S4MS so Guests receive authoritative stocks/time/pause/stageChoice/starters/counterpicks/strikes
+	// BEFORE S4SK setup-key verification and StartAfterPreMatch().
+	struct alignas(4) PreMatchRoomRulesPacket
+	{
+		char magic[4];           // "S4RM"
+		uint8_t version;         // 1
+		uint8_t hostSlot;        // 0
+		uint8_t stocks;          // 1..99
+		uint8_t timeMinutes;     // 0..99
+		uint8_t damageRatio;     // 5..20 (x10)
+		uint8_t style;           // 0=Time, 1=Stock, 2=Coin
+		uint8_t itemFrequency;   // 0..4
+		uint8_t flags;           // bit0=teamAttack, bit1=pauseNormal, bit2=scoreDisplay, bit3=damageGauge, bit4=dsr, bit5=alternateStages
+		uint8_t stageChoice;     // 0=Choose, 1=Turns, 2=StageStrike, 3=Random, 4=LoserPicks
+		uint8_t bestOf;          // 0=FreePlay, 3=Bo3, 5=Bo5, 7=Bo7
+		uint8_t bans;            // 0..5
+		uint8_t starterCount;    // 0..16
+		uint8_t cpCount;         // 0..16
+		uint8_t strikeCount;     // 0..8
+		uint8_t reserved[2];     // 0
+		uint8_t starters[16];    // uiStageIds
+		uint8_t counterpicks[16];// uiStageIds
+		uint8_t strikes[8];      // strike counts per step
+		uint32_t crc32Be;        // big-endian IEEE CRC-32 over bytes [0..59]
+	};
+	static_assert(sizeof(PreMatchRoomRulesPacket) == 64);
+
 	struct alignas(4) PingProbePacket
 	{
 		char magic[4];          // "S4PG"
@@ -1001,6 +1029,57 @@ namespace Smash4Online::Detail
 			std::memcpy(localPkt.keyConfig, setup.players[localPkt.slot].keyConfig.data(), 60);
 		std::strncpy(localPkt.nametag, setup.players[localPkt.slot].nametag.c_str(), sizeof(localPkt.nametag) - 1);
 
+		bool hasLocalRoomRulesPkt = false;
+		PreMatchRoomRulesPacket localRoomRulesPkt{};
+		{
+			bool inRoomNow = false;
+			RoomRulesConfig rrCopy{};
+			{
+				std::lock_guard lk(g_mtx);
+				inRoomNow = g_inRoomSessionMode;
+				rrCopy = g_roomRules;
+			}
+			if (inRoomNow && localPkt.slot == 0u)
+			{
+				std::memcpy(localRoomRulesPkt.magic, "S4RM", 4);
+				localRoomRulesPkt.version = 1u;
+				localRoomRulesPkt.hostSlot = 0u;
+				localRoomRulesPkt.stocks = rrCopy.stocks;
+				localRoomRulesPkt.timeMinutes = rrCopy.timeMinutes;
+				localRoomRulesPkt.damageRatio = rrCopy.damageRatio;
+				localRoomRulesPkt.style = rrCopy.style;
+				localRoomRulesPkt.itemFrequency = rrCopy.itemFrequency;
+				uint8_t rflags = 0u;
+				if (rrCopy.teamAttack) rflags |= 0x01u;
+				if (rrCopy.pauseNormal) rflags |= 0x02u;
+				if (rrCopy.scoreDisplay) rflags |= 0x04u;
+				if (rrCopy.damageGauge) rflags |= 0x08u;
+				if (rrCopy.dsr) rflags |= 0x10u;
+				if (rrCopy.alternateStages) rflags |= 0x20u;
+				localRoomRulesPkt.flags = rflags;
+				localRoomRulesPkt.stageChoice = rrCopy.stageChoice;
+				localRoomRulesPkt.bestOf = rrCopy.bestOf;
+				localRoomRulesPkt.bans = rrCopy.bans;
+				localRoomRulesPkt.starterCount = static_cast<uint8_t>(std::min<size_t>(rrCopy.starters.size(), 16u));
+				for (uint8_t i = 0u; i < localRoomRulesPkt.starterCount; ++i)
+					localRoomRulesPkt.starters[i] = static_cast<uint8_t>(rrCopy.starters[i] & 0xFFu);
+				localRoomRulesPkt.cpCount = static_cast<uint8_t>(std::min<size_t>(rrCopy.counterpicks.size(), 16u));
+				for (uint8_t i = 0u; i < localRoomRulesPkt.cpCount; ++i)
+					localRoomRulesPkt.counterpicks[i] = static_cast<uint8_t>(rrCopy.counterpicks[i] & 0xFFu);
+				localRoomRulesPkt.strikeCount = static_cast<uint8_t>(std::min<size_t>(rrCopy.strikes.size(), 8u));
+				for (uint8_t i = 0u; i < localRoomRulesPkt.strikeCount; ++i)
+					localRoomRulesPkt.strikes[i] = rrCopy.strikes[i];
+				const uint32_t rcrc = Crc32Bytes(reinterpret_cast<const uint8_t*>(&localRoomRulesPkt), 60u);
+				auto* rcrcDst = reinterpret_cast<uint8_t*>(&localRoomRulesPkt.crc32Be);
+				rcrcDst[0] = static_cast<uint8_t>((rcrc >> 24u) & 0xFFu);
+				rcrcDst[1] = static_cast<uint8_t>((rcrc >> 16u) & 0xFFu);
+				rcrcDst[2] = static_cast<uint8_t>((rcrc >> 8u) & 0xFFu);
+				rcrcDst[3] = static_cast<uint8_t>(rcrc & 0xFFu);
+				hasLocalRoomRulesPkt = true;
+				localPkt.reserved[1] |= 0x08u;
+			}
+		}
+
 		bool hasLocalMiiPkt = false;
 		PreMatchMiiPacket localMiiPkt{};
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -1086,14 +1165,16 @@ namespace Smash4Online::Detail
 		std::array<bool, 8> received{};
 		std::array<bool, 8> expectMii{};
 		std::array<bool, 8> receivedMii{};
+		bool expectRoomRules = false;
+		bool receivedRoomRules = (localPkt.slot == 0u);
 		received[localPkt.slot] = true;
 		receivedMii[localPkt.slot] = true;
 		bool allPicksComplete = false;
 		bool allBasePicksSeen = false;
 		auto miiGraceDeadline = std::chrono::steady_clock::time_point::max();
-		cemuLog_log(LogType::Force, "[Smash4S4MS] Starting pick exchange on UDP {} (localSlot={}, fighter={}, costume={}, kc={}, ctrl={}, mii={}, name='{}', remotes={})",
+		cemuLog_log(LogType::Force, "[Smash4S4MS] Starting pick exchange on UDP {} (localSlot={}, fighter={}, costume={}, kc={}, ctrl={}, mii={}, rmRules={}, name='{}', remotes={})",
 			boundPort, localPkt.slot, localPkt.fighterId, localPkt.costumeId, localPkt.hasKeyConfig,
-			localPkt.reserved[0], hasLocalMiiPkt ? 1 : 0, localPkt.nametag, remotes.size());
+			localPkt.reserved[0], hasLocalMiiPkt ? 1 : 0, hasLocalRoomRulesPkt ? 1 : 0, localPkt.nametag, remotes.size());
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4500);
 		auto nextSend = std::chrono::steady_clock::now();
 
@@ -1107,6 +1188,8 @@ namespace Smash4Online::Detail
 					sock.SendTo(&localPkt, sizeof(localPkt), ra);
 					if (hasLocalMiiPkt)
 						sock.SendTo(&localMiiPkt, sizeof(localMiiPkt), ra);
+					if (hasLocalRoomRulesPkt)
+						sock.SendTo(&localRoomRulesPkt, sizeof(localRoomRulesPkt), ra);
 				}
 				nextSend = now + std::chrono::milliseconds(50);
 			}
@@ -1127,12 +1210,13 @@ namespace Smash4Online::Detail
 						allGotMii = false;
 				}
 			}
+			const bool gotRoomRulesOk = (!expectRoomRules || receivedRoomRules);
 			if (allGotBase && !allBasePicksSeen)
 			{
 				allBasePicksSeen = true;
 				miiGraceDeadline = now + std::chrono::milliseconds(450);
 			}
-			if (allGotBase && (allGotMii || now >= miiGraceDeadline))
+			if (allGotBase && ((allGotMii && gotRoomRulesOk) || now >= miiGraceDeadline))
 			{
 				allPicksComplete = true;
 				// Send 3 final courtesy packets so the peer never times out waiting on ours.
@@ -1142,6 +1226,8 @@ namespace Smash4Online::Detail
 						sock.SendTo(&localPkt, sizeof(localPkt), ra);
 						if (hasLocalMiiPkt)
 							sock.SendTo(&localMiiPkt, sizeof(localMiiPkt), ra);
+						if (hasLocalRoomRulesPkt)
+							sock.SendTo(&localRoomRulesPkt, sizeof(localRoomRulesPkt), ra);
 					}
 				cemuLog_log(LogType::Force, "[Smash4S4MS] Pick exchange COMPLETE (P1 f={}/c={} t={}, P2 f={}/c={} t={}, P3 f={}/c={} t={}, P4 f={}/c={} t={}, teams={}, gcMask=0x{:x})",
 					setup.players[0].fighterId, setup.players[0].costumeId, setup.players[0].teamId,
@@ -1171,6 +1257,8 @@ namespace Smash4Online::Detail
 						gcSlotMaskOut |= static_cast<uint8_t>(1u << rx.slot);
 					if ((rx.reserved[1] & 0x04u) != 0u || (dst.fighterId >= 1u && dst.fighterId <= 3u))
 						expectMii[rx.slot] = true;
+					if (rx.slot == 0u && localPkt.slot != 0u && (rx.reserved[1] & 0x08u) != 0u)
+						expectRoomRules = true;
 					if (rx.hasKeyConfig)
 					{
 						dst.hasKeyConfig = true;
@@ -1218,6 +1306,58 @@ namespace Smash4Online::Detail
 				}
 			}
 #endif
+			else if (n == static_cast<int>(sizeof(PreMatchRoomRulesPacket)) &&
+			         std::memcmp(rxRaw, "S4RM", 4) == 0 && rxRaw[4] == 1 && rxRaw[5] == 0u && localPkt.slot != 0u)
+			{
+				PreMatchRoomRulesPacket rrx{};
+				std::memcpy(&rrx, rxRaw, sizeof(rrx));
+				const uint32_t rxCrc =
+					(static_cast<uint32_t>(rxRaw[60]) << 24u) |
+					(static_cast<uint32_t>(rxRaw[61]) << 16u) |
+					(static_cast<uint32_t>(rxRaw[62]) << 8u) |
+					static_cast<uint32_t>(rxRaw[63]);
+				if (rxCrc == Crc32Bytes(rxRaw, 60u))
+				{
+					receivedRoomRules = true;
+					{
+						std::lock_guard lk(g_mtx);
+						g_roomRules.stocks = std::clamp<uint8_t>(rrx.stocks, 1u, 99u);
+						g_roomRules.timeMinutes = std::min<uint8_t>(rrx.timeMinutes, 99u);
+						g_roomRules.damageRatio = std::clamp<uint8_t>(rrx.damageRatio, 5u, 20u);
+						g_roomRules.style = std::min<uint8_t>(rrx.style, 2u);
+						g_roomRules.itemFrequency = std::min<uint8_t>(rrx.itemFrequency, 4u);
+						g_roomRules.teamAttack = (rrx.flags & 0x01u) != 0u;
+						g_roomRules.pauseNormal = (rrx.flags & 0x02u) != 0u;
+						g_roomRules.scoreDisplay = (rrx.flags & 0x04u) != 0u;
+						g_roomRules.damageGauge = (rrx.flags & 0x08u) != 0u;
+						g_roomRules.dsr = (rrx.flags & 0x10u) != 0u;
+						g_roomRules.alternateStages = (rrx.flags & 0x20u) != 0u;
+						g_roomRules.stageChoice = std::min<uint8_t>(rrx.stageChoice, 4u);
+						g_roomRules.bestOf = rrx.bestOf;
+						g_roomRules.bans = std::min<uint8_t>(rrx.bans, 5u);
+						const uint8_t sc = std::min<uint8_t>(rrx.starterCount, 16u);
+						if (sc > 0u)
+						{
+							g_roomRules.starters.assign(rrx.starters, rrx.starters + sc);
+						}
+						const uint8_t cc = std::min<uint8_t>(rrx.cpCount, 16u);
+						g_roomRules.counterpicks.assign(rrx.counterpicks, rrx.counterpicks + cc);
+						const uint8_t stc = std::min<uint8_t>(rrx.strikeCount, 8u);
+						g_roomRules.strikes.assign(rrx.strikes, rrx.strikes + stc);
+					}
+					setup.stockCount = std::clamp<uint8_t>(rrx.stocks, 1u, 99u);
+					setup.timeMinutes = std::min<uint8_t>(rrx.timeMinutes, 99u);
+					setup.teamAttack = (rrx.flags & 0x01u) != 0u;
+					setup.pauseEnabled = (rrx.flags & 0x02u) != 0u;
+					setup.saltyRunback = (rrx.bestOf <= 1u);
+					if (rrx.starterCount > 0u && rrx.starters[0] < 0xFFu)
+						setup.stageId = rrx.starters[0];
+					cemuLog_log(LogType::Force, "[Smash4S4RM] Applied Host room rules (stocks={}, mins={}, pause={}, stageChoice={}, bestOf={}, starters={}, cp={})",
+						setup.stockCount, setup.timeMinutes, setup.pauseEnabled ? 1 : 0,
+						static_cast<unsigned>(rrx.stageChoice), static_cast<unsigned>(rrx.bestOf),
+						static_cast<unsigned>(rrx.starterCount), static_cast<unsigned>(rrx.cpCount));
+				}
+			}
 			else
 			{
 				sock.WaitReadable(20);

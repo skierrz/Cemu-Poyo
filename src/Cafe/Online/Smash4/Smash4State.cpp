@@ -90,6 +90,7 @@ namespace Smash4Online::Detail
 	uint32_t g_unpausedTickCount = 0;
 	bool g_pendingReturnToCss = false;
 	bool g_pendingSaltyRunback = false;
+	std::atomic<bool> g_pendingResultsNetDetach{ false };
 	MatchSetup g_activeSetup{};
 	MatchSetup g_queuedSetup{};
 	uint8_t g_rememberedFighterId = 4u; // Mario CSS ID 4 (never Mii Brawler 0)

@@ -563,12 +563,15 @@ namespace Rollback
 			PadInput out{};
 			if (RollbackHarness::TryGetInjectedPad(g_net.LocalPlayer(), frameIdx, out))
 				return out;
+			if (g_net.LocalPlayer() != 0 && RollbackHarness::TryGetInjectedPad(0, frameIdx, out))
+				return out;
 			if (g_net.TryReadLocalScriptInput(frameIdx, subframePhase, out))
 				return out;
 			if (g_net.IsSlotGC(g_net.LocalPlayer()))
 			{
 				GameCube::PadStatus gc{};
-				if (RollbackHarness::TryGetInjectedGCPad(g_net.LocalPlayer(), frameIdx, gc))
+				if (RollbackHarness::TryGetInjectedGCPad(g_net.LocalPlayer(), frameIdx, gc) ||
+				    (g_net.LocalPlayer() != 0 && RollbackHarness::TryGetInjectedGCPad(0, frameIdx, gc)))
 				{
 					out.hasRawGC = true;
 					out.rawGC = gc;
@@ -2106,6 +2109,13 @@ namespace Rollback
 				g_simFrame = static_cast<uint64_t>(g_activeNetOp.frame);
 				g_simFrameAtomic.store(g_simFrame, std::memory_order_release);
 				g_resimulating.store(g_netOps.size() > 1, std::memory_order_relaxed);
+			}
+			else if (g_net.HasPeerDisconnected())
+			{
+				g_hasActiveNetOp = false;
+				g_netOps.clear();
+				g_netOpCursor = 0;
+				g_resimulating.store(false, std::memory_order_release);
 			}
 			return;
 		}

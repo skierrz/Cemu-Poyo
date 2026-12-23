@@ -13,6 +13,7 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <sstream>
@@ -1140,11 +1141,41 @@ namespace ForGloryOnline::CoreBackend
 				uint64_t parsedSeed = 0ull;
 				if (auto it = o.find("matchSeed"); it != o.end() && it->second.is<std::string>())
 					parsedSeed = std::strtoull(it->second.get<std::string>().c_str(), nullptr, 10);
-				ms.session_seed = (parsedSeed != 0ull) ? parsedSeed : (rm.start_unix_ms != 0ull ? rm.start_unix_ms : 1ull);
-				ms.match_seed = smash4_online::derive_match_seed_v1(ms.session_seed, ms.match_index);
+				// Invert SplitMix64 derive_match_seed_v1 so S4MS session_seed -> match_seed
+				// equals the exact battle RNG seed (parsedSeed) used on both Cemu-Poyo and 4glory-jit.
+				auto invertMatchSeedV1 = [](uint64_t targetMatchSeed, uint32_t matchIndex) noexcept -> uint64_t {
+					constexpr uint64_t kGolden = 0x9E3779B97F4A7C15ull;
+					constexpr uint64_t kInvMulB = 0x319642B2D24D8EC3ull;
+					constexpr uint64_t kInvMulA = 0x96DE1B173F119089ull;
+					uint64_t z = targetMatchSeed ^ (targetMatchSeed >> 31) ^ (targetMatchSeed >> 62);
+					z *= kInvMulB;
+					z = z ^ (z >> 27) ^ (z >> 54);
+					z *= kInvMulA;
+					z = z ^ (z >> 30) ^ (z >> 60);
+					return (z - kGolden) ^ (static_cast<uint64_t>(matchIndex) * kGolden);
+				};
+				if (parsedSeed != 0ull)
+				{
+					const uint64_t invSession = invertMatchSeedV1(parsedSeed, ms.match_index);
+					if (invSession != 0ull && smash4_online::derive_match_seed_v1(invSession, ms.match_index) == parsedSeed)
+					{
+						ms.session_seed = invSession;
+						ms.match_seed = parsedSeed;
+					}
+					else
+					{
+						ms.session_seed = (rm.start_unix_ms != 0ull) ? rm.start_unix_ms : 1ull;
+						ms.match_seed = smash4_online::derive_match_seed_v1(ms.session_seed, ms.match_index);
+					}
+				}
+				else
+				{
+					ms.session_seed = (rm.start_unix_ms != 0ull) ? rm.start_unix_ms : 1ull;
+					ms.match_seed = smash4_online::derive_match_seed_v1(ms.session_seed, ms.match_index);
+				}
 				rm.stage_id = ms.stage_id;
 				rm.session_seed = ms.session_seed;
-				rm.match_seed = (parsedSeed != 0ull) ? parsedSeed : ms.match_seed;
+				rm.match_seed = ms.match_seed;
 
 				uint8_t activeMask = 0u;
 				if (auto it = o.find("players"); it != o.end() && it->second.is<picojson::array>())
@@ -1387,13 +1418,31 @@ namespace ForGloryOnline::CoreBackend
 
 	bool ReplayLoadForPlayback(const std::string& path, BrawlOnlineCore::LoadedReplay& out, std::string& errOut)
 	{
+		std::error_code szEc;
+		const auto fileSize = std::filesystem::file_size(std::filesystem::path(path), szEc);
+		if (szEc)
+		{
+			errOut = "failed to stat replay file";
+			return false;
+		}
+		if (fileSize == 0ull || fileSize > smash4_online::kMaxReplayFileBytes)
+		{
+			errOut = "replay file size exceeds 64 MiB safety cap";
+			return false;
+		}
 		std::ifstream f(path, std::ios::in | std::ios::binary);
 		if (!f.is_open())
 		{
 			errOut = "failed to open replay file";
 			return false;
 		}
-		std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+		std::vector<uint8_t> bytes(static_cast<size_t>(fileSize));
+		f.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+		if (static_cast<uint64_t>(f.gcount()) != fileSize)
+		{
+			errOut = "failed to read replay file";
+			return false;
+		}
 		smash4_online::ParsedSm4Rep parsed{};
 		if (!smash4_online::parse_sm4rep_bytes(bytes.data(), bytes.size(), parsed, &errOut))
 			return false;
@@ -1469,9 +1518,20 @@ namespace ForGloryOnline::CoreBackend
 						}
 					}
 				}
-				if (s < parsed.meta.players.size())
+				const smash4_online::ReplayPlayerMeta* matchedRpm = nullptr;
+				for (const auto& candidate : parsed.meta.players)
 				{
-					const auto& rpm = parsed.meta.players[s];
+					if (candidate.port == static_cast<uint8_t>(s + 1u))
+					{
+						matchedRpm = &candidate;
+						break;
+					}
+				}
+				if (!matchedRpm && s < parsed.meta.players.size() && parsed.meta.players[s].port == 0u)
+					matchedRpm = &parsed.meta.players[s];
+				if (matchedRpm)
+				{
+					const auto& rpm = *matchedRpm;
 					if (fighterId == 4u && rpm.fighter_id != smash4_online::kReplayUnknownFighter)
 						fighterId = rpm.fighter_id;
 					if (costumeId == 0u && rpm.costume_id != smash4_online::kReplayUnknownCostume)

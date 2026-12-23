@@ -90,6 +90,24 @@ namespace Rollback
 			if (vpadBits & 0x0020u) h |= wiiunet::smash4::kBtnL;
 			return h;
 		}
+
+		uint32_t MapSmash4HpadToVpadButtons(uint16_t hpadBits) noexcept
+		{
+			uint32_t v = 0u;
+			if (hpadBits & wiiunet::smash4::kBtnA)     v |= 0x8000u;
+			if (hpadBits & wiiunet::smash4::kBtnB)     v |= 0x4000u;
+			if (hpadBits & wiiunet::smash4::kBtnX)     v |= 0x2000u;
+			if (hpadBits & wiiunet::smash4::kBtnY)     v |= 0x1000u;
+			if (hpadBits & wiiunet::smash4::kBtnLeft)  v |= 0x0800u;
+			if (hpadBits & wiiunet::smash4::kBtnRight) v |= 0x0400u;
+			if (hpadBits & wiiunet::smash4::kBtnUp)    v |= 0x0200u;
+			if (hpadBits & wiiunet::smash4::kBtnDown)  v |= 0x0100u;
+			if (hpadBits & wiiunet::smash4::kBtnStart) v |= 0x0008u;
+			if (hpadBits & wiiunet::smash4::kBtnZ)     v |= 0x0040u;
+			if (hpadBits & wiiunet::smash4::kBtnR)     v |= 0x0010u;
+			if (hpadBits & wiiunet::smash4::kBtnL)     v |= 0x0020u;
+			return v;
+		}
 		std::atomic<bool> g_localGcTriggerFixEffective{ false };
 		std::atomic<uint8_t> g_localGcTriggerFixThreshold{ wiiunet::smash4::kTriggerLine };
 	}
@@ -228,7 +246,7 @@ namespace Rollback
 
 			outPad.hasRawGC = true;
 			outPad.rawGC = outGc;
-			outPad.buttons = outGc.buttons;
+			outPad.buttons = MapSmash4HpadToVpadButtons(outGc.buttons);
 			outPad.lx = static_cast<float>(pad.sx) / static_cast<float>(wiiunet::smash4::kStickMax);
 			outPad.ly = static_cast<float>(pad.sy) / static_cast<float>(wiiunet::smash4::kStickMax);
 			outPad.rx = static_cast<float>(pad.cx) / static_cast<float>(wiiunet::smash4::kSubstickMax);
@@ -458,6 +476,7 @@ namespace Rollback
 		m_hasLastEarly = false;
 		m_framesSimulated = 0u;
 		m_frame0BarrierPending = false;
+		m_stallStartUs.store(0u, std::memory_order_release);
 		m_stallWaits = 0u;
 		m_suggestionsSent = 0u;
 		m_nextFrameWallUs = NowUs();
@@ -481,6 +500,7 @@ namespace Rollback
 	void WiiuNetAdapter::Shutdown()
 	{
 		ClearCachedBarrierAck();
+		m_stallStartUs.store(0u, std::memory_order_release);
 		m_stopRequested.store(true, std::memory_order_release);
 		if (m_connected.exchange(false, std::memory_order_acq_rel) && m_transport.is_open())
 		{
@@ -697,7 +717,9 @@ namespace Rollback
 	                                 bool blockingWait)
 	{
 		outOps.clear();
-		if (!m_connected.load(std::memory_order_acquire) || m_stopRequested.load(std::memory_order_acquire))
+		if (!m_connected.load(std::memory_order_acquire) ||
+		    m_stopRequested.load(std::memory_order_acquire) ||
+		    m_disconnected.load(std::memory_order_acquire))
 			return false;
 
 		const wiiunet::InputBlob localBlob = PackPadInputToWiiuNetBlob(localInput, m_cfg.mode, m_cfg.gcMode);
@@ -713,30 +735,37 @@ namespace Rollback
 		{
 			m_frame0BarrierPending = false;
 			const uint64_t barrierStartUs = NowUs();
+			m_stallStartUs.store(barrierStartUs, std::memory_order_release);
 			const uint64_t barrierTimeoutUs = (m_cfg.disconnectTimeoutUs > 0u)
 				? m_cfg.disconnectTimeoutUs
-				: 12'000'000ull;
+				: 7'000'000ull;
+			bool barrierTimedOut = false;
 			while (!m_stopRequested.load(std::memory_order_acquire) &&
 			       !m_session.all_remote_peers_confirmed_frame(0))
 			{
 				const uint64_t curUs = NowUs();
 				if (curUs > barrierStartUs && (curUs - barrierStartUs) >= barrierTimeoutUs)
+				{
+					barrierTimedOut = true;
 					break;
+				}
 				PollNetwork(curUs);
 				if (m_session.all_remote_peers_confirmed_frame(0) || m_session.any_peer_disconnected())
 					break;
 				m_transport.wait_readable(1);
 			}
-			if (m_session.any_peer_disconnected())
+			m_stallStartUs.store(0u, std::memory_order_release);
+			if (m_session.any_peer_disconnected() || barrierTimedOut)
 			{
 				m_disconnected.store(true, std::memory_order_release);
-				m_lastError = "remote peer disconnected at frame 0";
+				m_lastError = barrierTimedOut ? "frame 0 barrier timeout" : "remote peer disconnected at frame 0";
 				return false;
 			}
 			m_nextFrameWallUs = NowUs();
 		}
 
 		const uint64_t stallStartUs = nowUs;
+		bool stallingRecorded = false;
 		wiiunet::StepPlan plan{};
 		while (!m_stopRequested.load(std::memory_order_acquire))
 		{
@@ -746,10 +775,15 @@ namespace Rollback
 			FlushOutbox(curUs);
 
 			if (!plan.stalled && plan.step_count > 0)
+			{
+				if (stallingRecorded)
+					m_stallStartUs.store(0u, std::memory_order_release);
 				break;
+			}
 
 			if (m_session.any_peer_disconnected())
 			{
+				m_stallStartUs.store(0u, std::memory_order_release);
 				m_disconnected.store(true, std::memory_order_release);
 				m_lastError = "remote peer disconnected";
 				return false;
@@ -757,15 +791,23 @@ namespace Rollback
 			if (!blockingWait)
 				return false;
 
+			if (!stallingRecorded)
+			{
+				stallingRecorded = true;
+				m_stallStartUs.store(stallStartUs, std::memory_order_release);
+			}
 			m_stallWaits++;
 			if (m_cfg.disconnectTimeoutUs > 0u && curUs > stallStartUs && (curUs - stallStartUs) >= m_cfg.disconnectTimeoutUs)
 			{
+				m_stallStartUs.store(0u, std::memory_order_release);
 				m_disconnected.store(true, std::memory_order_release);
 				m_lastError = "rollback stall watchdog timeout";
 				return false;
 			}
 			m_transport.wait_readable(1);
 		}
+		if (stallingRecorded)
+			m_stallStartUs.store(0u, std::memory_order_release);
 
 		if (m_stopRequested.load(std::memory_order_acquire) || plan.step_count <= 0)
 			return false;
@@ -878,6 +920,7 @@ namespace Rollback
 		m_hasLastEarly = false;
 		m_framesSimulated = 0u;
 		m_frame0BarrierPending = false;
+		m_stallStartUs.store(0u, std::memory_order_release);
 		m_stallWaits = 0u;
 		m_suggestionsSent = 0u;
 		m_rxSetupActions.clear();
@@ -1144,6 +1187,15 @@ namespace Rollback
 		}
 		outInputCrc = inCrc;
 		return true;
+	}
+
+	uint64_t WiiuNetAdapter::CurrentStallMs() const noexcept
+	{
+		const uint64_t startUs = m_stallStartUs.load(std::memory_order_acquire);
+		if (startUs == 0u)
+			return 0u;
+		const uint64_t nowUs = NowUs();
+		return (nowUs > startUs) ? ((nowUs - startUs) / 1000ull) : 0u;
 	}
 
 	WiiuNetAdapterStats WiiuNetAdapter::AdapterStats() const noexcept
