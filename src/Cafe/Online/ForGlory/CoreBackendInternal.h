@@ -99,10 +99,14 @@ namespace ForGloryOnline::CoreBackend::Detail
 	inline constexpr uint8_t kMmRosterFlagSittingOut = 1u << 2u;
 	inline constexpr uint8_t kMmRosterFlagInGame = 1u << 3u;
 	inline constexpr uint8_t kMmRosterFlagIsHost = 1u << 4u;
+	inline constexpr uint8_t kMmRosterFlagRoomPublic = 1u << 5u;
+	inline constexpr uint8_t kMmRosterFlagRoomPrivate = 1u << 6u;
 
 	inline constexpr uint8_t kMmMemberStateReady = 1u << 0u;
 	inline constexpr uint8_t kMmMemberStateSittingOut = 1u << 1u;
 	inline constexpr uint8_t kMmMemberStateWantsRoster = 1u << 2u;
+	inline constexpr uint8_t kMmMemberStateRoomPublic = 1u << 3u;
+	inline constexpr uint8_t kMmMemberStateRoomPrivate = 1u << 4u;
 	inline constexpr uint8_t kMmMemberStateHasAccount = 1u << 7u;
 
 	struct RoomRosterMemberWire

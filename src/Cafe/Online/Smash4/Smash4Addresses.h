@@ -187,6 +187,10 @@ namespace Smash4Online::Addresses
 		{ 0x0204CC08u, { 0x9421FF50u, 0x7C0802A6u, 0xBF410098u, 0x7C9E2378u }, "CSS::onClickFighterIcon", false },
 		{ 0x0204CD6Cu, { 0x7C0802A6u, 0x9421FF90u, 0x93C10068u, 0x93E1006Cu }, "CSS::unselectFighter", false },
 		{ 0x0204F688u, { 0x7C0802A6u, 0x9421FFE0u, 0x93C10018u, 0x93A10014u }, "CSS::teleportCursorToFighter", false },
+		{ 0x0289EF8Cu, { 0x9421FFE0u, 0xBF61000Cu, 0x7C0802A6u, 0x7C9E2378u }, "CursorManager::tryJoinPad", false },
+		{ 0x0289EC94u, { 0x9421FD50u, 0xBEC10288u, 0x7C0802A6u, 0x7C9E2378u }, "CursorManager::activateCursor", false },
+		{ 0x0289F178u, { 0x9421FD58u, 0xBF010288u, 0x7C0802A6u, 0x7C7B1B78u }, "CursorManager::deactivateCursor", false },
+		{ 0x03372158u, { 0x89830000u, 0x2C0C0000u, 0x41820020u, 0x2804001Au }, "PadManager::getPad", false },
 	};
 
 	// Verified USA v304 guest RAM addresses & function VAs
@@ -290,6 +294,12 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaFixedStrDtor = 0x033FE694u;
 	constexpr uint32_t kVaCssBtn03ClickRules = 0x02049DF0u;
 	constexpr uint32_t kVaCommitSlotEntry = 0x0290ADA4u;
+	constexpr uint32_t kVaCursorMgrTryJoinPad = 0x0289EF8Cu;
+	constexpr uint32_t kVaCursorMgrActivateCursor = 0x0289EC94u;
+	constexpr uint32_t kVaCursorMgrDeactivateCursor = 0x0289F178u;
+	constexpr uint32_t kVaPadManagerGlobalPtr = 0x102F734Cu;
+	constexpr uint32_t kVaPadManagerGetPad = 0x03372158u;
+	constexpr uint32_t kCssPadSlotsOff = 0x4ACu;
 	constexpr uint32_t kVaLumenMcCopyHandle = 0x032671CCu;
 	constexpr uint32_t kVaLumenMcSetVisible = 0x03268704u;
 	constexpr uint32_t kVaLumenGetRoot = 0x0326C554u;

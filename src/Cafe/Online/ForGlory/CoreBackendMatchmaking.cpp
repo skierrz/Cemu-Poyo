@@ -127,6 +127,8 @@ namespace ForGloryOnline::CoreBackend
 				baseFlags |= kMmMemberStateReady;
 			if (sl.sittingOut)
 				baseFlags |= kMmMemberStateSittingOut;
+			if (g_room.isHost)
+				baseFlags |= g_room.isPublic ? kMmMemberStateRoomPublic : kMmMemberStateRoomPrivate;
 			const uint8_t teamId = g_room.teams
 				? std::min<uint8_t>(sl.team, 2u)
 				: smash4_online::kMatchNoTeam;
@@ -204,6 +206,9 @@ namespace ForGloryOnline::CoreBackend
 					++prevOccupiedSlots;
 			}
 			const uint8_t prevLastRoomPlayerCount = g_lastRoomPlayerCount;
+			const uint8_t prevMaxPlayers = g_room.maxPlayers;
+			const bool prevIsPublic = g_room.isPublic;
+			const auto prevVisibility = g_room.visibility;
 
 			g_lastRoomRosterSeq = roster.rosterSeq;
 			g_lastRoomRosterCode = normRosterCode;
@@ -242,8 +247,21 @@ namespace ForGloryOnline::CoreBackend
 			}
 			std::array<bool, wiiunet::kMaxPlayers> seenSlot{};
 			uint8_t occupiedCount = 0u;
+			bool hostSawVisFlag = false;
+			bool hostVisPublic = false;
+			bool anySawPublic = false;
+			bool anySawPrivate = false;
 			for (const auto& m : roster.members)
 			{
+				const bool flagPub = (m.flags & kMmRosterFlagRoomPublic) != 0u;
+				const bool flagPriv = (m.flags & kMmRosterFlagRoomPrivate) != 0u;
+				if (flagPub) anySawPublic = true;
+				if (flagPriv) anySawPrivate = true;
+				if (m.slot == roster.hostSlot && (flagPub != flagPriv))
+				{
+					hostSawVisFlag = true;
+					hostVisPublic = flagPub;
+				}
 				if (m.slot >= g_room.slots.size())
 					continue;
 				seenSlot[m.slot] = true;
@@ -311,9 +329,36 @@ namespace ForGloryOnline::CoreBackend
 			g_room.hostSlot = static_cast<int>(roster.hostSlot);
 			if (g_room.localSlot >= 0)
 				g_room.isHost = (g_room.localSlot == g_room.hostSlot);
-			const uint8_t mmMaxP = (g_mmClient.room_max_players() > 0u)
+			const bool hasConfirmedMmMax = (g_mmClient.room_max_players() > 0u);
+			const uint8_t mmMaxP = hasConfirmedMmMax
 				? std::clamp<uint8_t>(g_mmClient.room_max_players(), 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers))
 				: static_cast<uint8_t>(wiiunet::kMaxPlayers);
+			if (!g_room.isHost && hasConfirmedMmMax)
+			{
+				for (size_t i = 0u; i < g_room.slots.size(); ++i)
+					g_room.slots[i].open = (i < static_cast<size_t>(mmMaxP)) || g_room.slots[i].occupied;
+			}
+			if (!g_room.isHost)
+			{
+				if (hostSawVisFlag)
+				{
+					g_room.isPublic = hostVisPublic;
+					g_room.visibility = hostVisPublic
+						? BrawlOnlineCore::RoomVisibility::Public
+						: BrawlOnlineCore::RoomVisibility::Private;
+					g_room.friendsOnly = false;
+					g_room.inviteOnly = false;
+				}
+				else if (anySawPublic != anySawPrivate)
+				{
+					g_room.isPublic = anySawPublic;
+					g_room.visibility = anySawPublic
+						? BrawlOnlineCore::RoomVisibility::Public
+						: BrawlOnlineCore::RoomVisibility::Private;
+					g_room.friendsOnly = false;
+					g_room.inviteOnly = false;
+				}
+			}
 			if (g_room.isHost)
 			{
 				uint8_t openCnt = 0u;
@@ -337,8 +382,12 @@ namespace ForGloryOnline::CoreBackend
 			g_room.statusText = "Room " + g_room.code + " (" +
 				std::to_string(occupiedCount) + "/" + std::to_string(g_room.maxPlayers) + ")";
 			++g_chatSerial;
-			if ((occupiedCount != prevOccupiedSlots || occupiedCount != prevLastRoomPlayerCount) && g_initialized)
+			if ((occupiedCount != prevOccupiedSlots || occupiedCount != prevLastRoomPlayerCount ||
+			     g_room.maxPlayers != prevMaxPlayers || g_room.isPublic != prevIsPublic ||
+			     g_room.visibility != prevVisibility) && g_initialized)
+			{
 				WriteGameStatusLocked(true);
+			}
 			return true;
 		}
 
@@ -2271,8 +2320,9 @@ namespace ForGloryOnline::CoreBackend
 		Detail::PrepareNatAndIpv6ForMmLocked(250u);
 		Detail::ConfigureMmClientLocked();
 		const std::string preferred = smash4_online::generate_room_code(Detail::MonotonicNowMs() ^ Detail::g_clientId);
+		const uint8_t initialMaxPlayers = teams ? 4u : 2u;
 		std::string err;
-		if (!Detail::g_mmClient.create_room(preferred, 4u, !isPublic, &err))
+		if (!Detail::g_mmClient.create_room(preferred, initialMaxPlayers, !isPublic, &err))
 		{
 			Detail::g_room.error = true;
 			Detail::g_room.statusText = err.empty() ? Detail::g_mmClient.last_error_notice() : err;
@@ -2420,6 +2470,7 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_room.isPublic = (vis == BrawlOnlineCore::RoomVisibility::Public);
 		Detail::g_room.friendsOnly = (vis == BrawlOnlineCore::RoomVisibility::Friends);
 		Detail::g_room.inviteOnly = (vis == BrawlOnlineCore::RoomVisibility::Invite);
+		Detail::SendRoomMemberStateLocked(/*wantsRoster=*/true);
 		if (Detail::g_initialized)
 			Detail::WriteGameStatusLocked(true);
 		return true;

@@ -861,7 +861,7 @@ namespace Smash4Online
 
 	// Build the 8-slot appState + 0xB58 + s*12 + 0 pad-slot table when returning to CSS
 	// from a netplay match: bind retSlot to the local player's real physical padSlot and
-	// clear all non-local slots to 0xFF so CharacterSelectNormalScene activates cursor0 cleanly.
+	// clear all non-local slots to 0xFF so CharacterSelectNormalScene activates cursors[retSlot] cleanly.
 	inline constexpr std::array<uint8_t, 8> BuildPostMatchCssPadSlots(
 		int retSlot, LocalPadSource activeSrc, uint32_t activeGcPort) noexcept
 	{
@@ -870,6 +870,159 @@ namespace Smash4Online
 		slots[static_cast<size_t>(clampedSlot)] =
 			static_cast<uint8_t>(ResolveLocalPracticePadSlot(activeSrc, activeGcPort));
 		return slots;
+	}
+
+	// Build the 8-slot pad-slot table for Room CSS: when localSlot is 0..3, bind ONLY
+	// localSlot to the active physical padSlot and clear every other slot to 0xFF;
+	// when localSlot < 0 (Guest awaiting RoomReply), leave all slots 0xFF so
+	// CursorManager::Init never binds cursor 0 onto Host's Slot 0 prematurely.
+	inline constexpr std::array<uint8_t, 8> BuildRoomCssPadSlots(
+		int localSlot, LocalPadSource activeSrc, uint32_t activeGcPort) noexcept
+	{
+		if (localSlot < 0 || localSlot >= 8)
+			return { 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu };
+		return BuildPostMatchCssPadSlots(localSlot, activeSrc, activeGcPort);
+	}
+
+	// Resolve which native CursorManager::cursors[idx] belongs to the local player:
+	// 1v1 modes always use cursor 0; Room mode uses localSlot (0..3), or -1 while
+	// awaiting RoomReply (never falling back to Slot 0 on a Guest!).
+	inline constexpr int ResolveLocalCssCursorIdx(bool inRoom, int roomLocalSlot) noexcept
+	{
+		if (!inRoom)
+			return 0;
+		return (roomLocalSlot >= 0 && roomLocalSlot < 4) ? roomLocalSlot : -1;
+	}
+
+	// Resolve entry92[3] (holderSlot) for PrepareSlotEntry92 / CSS::commitSlotEntry:
+	// when a local slot holds its own empty coin, holderSlot MUST equal slotIdx (0..3)
+	// so CursorManager::syncCoins places coin[slotIdx] into cursors[slotIdx] (P1..P4).
+	inline constexpr uint8_t ResolveSlotEntryHolderSlot(int slotIdx, bool isLocalHeldEmpty) noexcept
+	{
+		return (isLocalHeldEmpty && slotIdx >= 0 && slotIdx < 8)
+			? static_cast<uint8_t>(slotIdx)
+			: 0xFFu;
+	}
+
+	// Gate CursorManager::tryJoinPad / CursorManager::activateCursor so a Room player can
+	// ONLY activate cursors[localSlot] (never Slot 0 or another player's cursor) and never
+	// activates a cursor while awaiting RoomReply or sitting out.
+	inline constexpr bool CanActivateRoomCssCursor(
+		bool inRoom, int roomLocalSlot, bool localSittingOut, uint32_t requestedCursorIdx) noexcept
+	{
+		if (!inRoom)
+			return requestedCursorIdx == 0u;
+		return roomLocalSlot >= 0 && roomLocalSlot < 4 &&
+		       !localSittingOut &&
+		       requestedCursorIdx == static_cast<uint32_t>(roomLocalSlot);
+	}
+
+	// Gate CSS fighter click / unselect handlers so a Room player can ONLY mutate their own
+	// localSlot (never Slot 0 on a Guest or any other player's slot).
+	inline constexpr bool CanEditRoomCssSlot(bool inRoom, int roomLocalSlot, uint32_t targetSlot) noexcept
+	{
+		if (!inRoom)
+			return targetSlot == 0u;
+		return roomLocalSlot >= 0 && roomLocalSlot < 4 &&
+		       targetSlot == static_cast<uint32_t>(roomLocalSlot);
+	}
+
+	// Choose the initial fighter/costume to commit into newLocalSlot on Room localSlot
+	// transitions (-1 -> 0..3 on join, or 1..3 -> 0 on Host-leave promotion):
+	// - Promotion from an owned oldLocalSlot preserves the local player's own live pick
+	//   (or keeps coin held in hand if oldCoinHeld) and NEVER inherits stale remote data
+	//   from newLocalSlot (e.g. departing Host's Slot 0 fighter).
+	// - Initial join (-1 -> newLocalSlot) uses the local player's remembered pick if any,
+	//   or starts with coin held (0xFF) if none.
+	inline constexpr void ResolveRoomSlotTransitionInitFighter(
+		int oldLocalSlot,
+		int newLocalSlot,
+		uint8_t oldSlotKind,
+		uint8_t oldSlotFid,
+		uint8_t oldSlotCid,
+		bool oldCoinHeld,
+		bool hasRememberedPick,
+		uint8_t rememberedFid,
+		uint8_t rememberedCid,
+		bool mockActive,
+		uint8_t& outFid,
+		uint8_t& outCid) noexcept
+	{
+		outFid = 0xFFu;
+		outCid = 0u;
+		if (oldLocalSlot >= 0 && oldLocalSlot < 4 && oldLocalSlot != newLocalSlot)
+		{
+			if (!oldCoinHeld && oldSlotKind == 2u && oldSlotFid != 0xFFu)
+			{
+				outFid = oldSlotFid;
+				outCid = oldSlotCid;
+			}
+			return;
+		}
+		if (hasRememberedPick && !mockActive && rememberedFid != 0xFFu)
+		{
+			outFid = rememberedFid;
+			outCid = rememberedCid;
+		}
+	}
+
+	// Remote occupied Room players' picked fighters render in their respective Room slots
+	// on Game 1+ whenever they are not sitting out or watching (no blind-pick blank cards).
+	inline constexpr bool ShouldRenderRemoteRoomSlotFighter(
+		bool occupied,
+		bool sittingOut,
+		bool watching,
+		uint8_t fighterId,
+		uint32_t /*gameNumber*/,
+		uint8_t /*roomStatus*/) noexcept
+	{
+		return occupied && !sittingOut && !watching && fighterId != 0xFFu;
+	}
+
+	// Determine fighter/costume to broadcast in RoomMemberState (0x27): broadcast the live
+	// localSlot pick when placed, 0xFF when unselected/holding coin (never leaking stale
+	// default Mario), and fall back to remembered fighter only if already locked ready.
+	inline constexpr void ResolveRoomMemberBroadcastFighter(
+		bool coinPlaced,
+		uint8_t liveFid,
+		uint8_t liveCid,
+		bool localReady,
+		uint8_t fallbackFid,
+		uint8_t fallbackCid,
+		uint8_t& outFid,
+		uint8_t& outCid) noexcept
+	{
+		if (coinPlaced && liveFid != 0xFFu)
+		{
+			outFid = liveFid;
+			outCid = liveCid;
+			return;
+		}
+		if (localReady && fallbackFid != 0xFFu)
+		{
+			outFid = fallbackFid;
+			outCid = fallbackCid;
+			return;
+		}
+		outFid = 0xFFu;
+		outCid = 0u;
+	}
+
+	// Gate native READY TO FIGHT! banner so Guests awaiting RoomReply or sitting out never
+	// see a false banner, and active players see it only when their own slot's coin is placed.
+	inline constexpr bool ShouldShowOnlineCssReadyBanner(
+		bool inRoom,
+		int roomLocalSlot,
+		bool localSittingOut,
+		bool coinPlaced,
+		bool onlineLocked,
+		bool roomLocalReady) noexcept
+	{
+		if (!coinPlaced || onlineLocked || roomLocalReady)
+			return false;
+		if (inRoom && (roomLocalSlot < 0 || roomLocalSlot >= 4 || localSittingOut))
+			return false;
+		return true;
 	}
 
 	// Only write cursor0 stateObj+0x14 = 9 (fighter-selected state) when cursor0 is already
