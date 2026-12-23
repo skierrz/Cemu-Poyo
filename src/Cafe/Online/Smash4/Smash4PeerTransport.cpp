@@ -2,6 +2,7 @@
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "smash4_online/mii_sync.h"
+#include "smash4_online/nametag_filter.h"
 #include "wiiunet/relay_client.h"
 #endif
 #include <memory>
@@ -506,7 +507,8 @@ namespace Smash4Online::Detail
 			pkt.reserved[1] = static_cast<uint8_t>((g_charPickMyLocked ? 1u : 0u) | 2u);
 			if (pkt.hasKeyConfig)
 				std::memcpy(pkt.keyConfig, ps.keyConfig.data(), 60);
-			std::strncpy(pkt.nametag, ps.nametag.c_str(), sizeof(pkt.nametag) - 1);
+			const std::string& cpName = !ps.displayName.empty() ? ps.displayName : ps.nametag;
+			std::strncpy(pkt.nametag, cpName.c_str(), sizeof(pkt.nametag) - 1);
 		}
 		std::lock_guard slk(g_s4cpMtx);
 		if (!g_s4cpSock.IsOpen() || g_s4cpRemotes.empty())
@@ -1027,7 +1029,14 @@ namespace Smash4Online::Detail
 		localPkt.reserved[0] = localIsGc ? 1u : 0u;
 		if (localPkt.hasKeyConfig)
 			std::memcpy(localPkt.keyConfig, setup.players[localPkt.slot].keyConfig.data(), 60);
-		std::strncpy(localPkt.nametag, setup.players[localPkt.slot].nametag.c_str(), sizeof(localPkt.nametag) - 1);
+		{
+			std::string outTag = setup.players[localPkt.slot].nametag;
+#if defined(ENABLE_4GLORY_PLUGIN)
+			outTag = smash4_online::filter_synced_custom_nametag(outTag);
+#endif
+			setup.players[localPkt.slot].nametag = outTag;
+			std::strncpy(localPkt.nametag, outTag.c_str(), sizeof(localPkt.nametag) - 1);
+		}
 
 		bool hasLocalRoomRulesPkt = false;
 		PreMatchRoomRulesPacket localRoomRulesPkt{};
@@ -1268,7 +1277,17 @@ namespace Smash4Online::Detail
 					}
 					rx.nametag[sizeof(rx.nametag) - 1] = '\0';
 					if (rx.nametag[0] != '\0')
+					{
+#if defined(ENABLE_4GLORY_PLUGIN)
+						dst.nametag = smash4_online::filter_synced_custom_nametag(rx.nametag);
+#else
 						dst.nametag = rx.nametag;
+#endif
+					}
+					else
+					{
+						dst.nametag.clear();
+					}
 					cemuLog_log(LogType::Force, "[Smash4S4MS] Received peer slot={} fighter={} costume={} kc={} ctrl={} miiExpected={} name='{}'",
 						rx.slot, dst.fighterId, dst.costumeId, rx.hasKeyConfig, rx.reserved[0], expectMii[rx.slot] ? 1 : 0, dst.nametag);
 				}

@@ -47,6 +47,7 @@ namespace ForGloryOnline::CoreBackend
 		std::string g_rankedMatchId;
 		int g_rankedLocalSlot = 0;
 		bool g_rankedEnteredStageSelect = false;
+		bool g_rankedAbortReported = false;
 		BrawlOnlineCore::RankedRankInfo g_rankedRankInfo{};
 
 		namespace
@@ -547,6 +548,7 @@ namespace ForGloryOnline::CoreBackend
 			g_rankedMatchId.clear();
 			g_rankedLocalSlot = 0;
 			g_rankedEnteredStageSelect = false;
+			g_rankedAbortReported = false;
 			g_rankedRankInfo = {};
 		}
 	} // namespace Detail
@@ -728,6 +730,7 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_rankedMatchId = handover.matchId;
 		Detail::g_rankedLocalSlot = std::clamp(handover.localSlot, 0, 7);
 		Detail::g_rankedEnteredStageSelect = false;
+		Detail::g_rankedAbortReported = false;
 		Detail::g_rankedSetOver = false;
 		Detail::g_rankedEndNotice.clear();
 	}
@@ -867,6 +870,49 @@ namespace ForGloryOnline::CoreBackend
 			});
 	}
 
+	void RankedOnMatchAbort(bool isDesyncAbort, bool isPeerDiscAbort, bool isLocalLrasAbort,
+	                        bool replayStage, uint32_t gameNumber, uint16_t stageId,
+	                        uint32_t simFrames, uint32_t desyncRecoveryCount, uint8_t localSlot)
+	{
+		if (isDesyncAbort)
+		{
+			if (replayStage)
+			{
+				StageSetupOnGameDesyncRestart(stageId);
+				return;
+			}
+			BrawlOnlineCore::ReportedGameResult rep{};
+			rep.end = 3u;
+			rep.game = std::max<uint32_t>(1u, gameNumber);
+			rep.stageId = stageId;
+			rep.frames = simFrames;
+			rep.cancelled = (desyncRecoveryCount >= 3u);
+			ForGloryOnline::CoreBackend::RankedOnGameResult(rep);
+			return;
+		}
+		if (!isPeerDiscAbort && !isLocalLrasAbort)
+			return;
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			if (Detail::g_rankedAbortReported)
+				return;
+			Detail::g_rankedAbortReported = true;
+			Detail::g_rankedEnteredStageSelect = true;
+		}
+		if (isPeerDiscAbort)
+		{
+			ForGloryOnline::CoreBackend::RankedOnPeerGone(simFrames < 1800u);
+			return;
+		}
+		BrawlOnlineCore::ReportedGameResult rep{};
+		rep.end = 1u;
+		rep.quitter = localSlot;
+		rep.game = std::max<uint32_t>(1u, gameNumber);
+		rep.stageId = stageId;
+		rep.frames = simFrames;
+		ForGloryOnline::CoreBackend::RankedOnGameResult(rep);
+	}
+
 	void RankedOnPingDeclined()
 	{
 		std::string baseUrl;
@@ -930,6 +976,7 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_rankedEndNotice.clear();
 		Detail::g_rankedMatchId.clear();
 		Detail::g_rankedEnteredStageSelect = false;
+		Detail::g_rankedAbortReported = false;
 	}
 
 	bool RankedIsSetOver()

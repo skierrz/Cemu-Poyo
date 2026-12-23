@@ -414,7 +414,7 @@ namespace ForGloryOnline::CoreBackend
 			                            getBool("teamBattle", false) ||
 			                            modeStr == "2v2" || modeStr == "teams" || modeStr == "doubles";
 			const bool teamAttackRequested = getBool("teamAttack", true);
-			const uint8_t defaultMaxPlayers = teamsRequested ? 4u : 4u;
+			const uint8_t defaultMaxPlayers = teamsRequested ? 4u : 2u;
 			uint8_t maxPlayers = std::clamp<uint8_t>(
 				getU8("maxPlayers", getU8("max_players", defaultMaxPlayers)), 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
 			if (teamsRequested && maxPlayers < 4u)
@@ -448,7 +448,8 @@ namespace ForGloryOnline::CoreBackend
 				ConfigureMmClientLocked();
 				g_directAutoCreatePending = false;
 				g_activeDirectCode.clear();
-				ok = g_mmClient.create_room(roomCode, maxPlayers, isPrivate, &err);
+				const uint8_t roomCapacity = std::max<uint8_t>(4u, maxPlayers);
+				ok = g_mmClient.create_room(roomCode, roomCapacity, isPrivate, &err);
 				if (ok)
 				{
 					g_room.isPublic = !isPrivate;

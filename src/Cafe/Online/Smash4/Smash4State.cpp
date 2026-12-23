@@ -167,6 +167,8 @@ namespace Smash4Online::Detail
 	bool g_hasLayoutGetMovieClip = false;
 	bool g_hasLumenTimelineTransform = false;
 	bool g_hasLumenTimelineFlush = false;
+	bool g_hasLumenSetAlpha = false;
+	bool g_hasBtn02Refresh = false;
 	bool g_hasCssSetupStockStepper = false;
 	bool g_hasCssBtnSetEnabled = false;
 	bool g_hasNativePopup = false;
@@ -255,6 +257,7 @@ namespace Smash4Online::Detail
 	uint8_t g_cssLastPanelOccMask = 0xFFu;
 	uint8_t g_cssLastPanelHidePromptMask = 0xFFu;
 	uint8_t g_cssLastPanelWinVisMask = 0xFFu;
+	uint8_t g_cssLastPanelClosedMask = 0xFFu;
 	int8_t g_cssLast1v1HideP2 = -1;
 	uint32_t g_cssLastRoomLockSig = 0u;
 	bool g_cssReadyBannerShown = false;

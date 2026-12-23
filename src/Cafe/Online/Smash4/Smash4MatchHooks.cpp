@@ -890,14 +890,18 @@ namespace Smash4Online::Detail
 		s.players[0].fighterId = 4u;
 		s.players[0].costumeId = 0;
 		s.players[0].padSlot = 0;
-		s.players[0].nametag = "P1TEST";
+		s.players[0].nametag.clear();
+		s.players[0].displayName = "P1TEST";
+		s.players[0].connectCode = "TEST#001";
 		// Slot 1: Luigi (CSS ID 12), Alt 0
 		s.players[1].active = true;
 		s.players[1].isCpu = false;
 		s.players[1].fighterId = 12u;
 		s.players[1].costumeId = 0;
 		s.players[1].padSlot = 1;
-		s.players[1].nametag = "P2TEST";
+		s.players[1].nametag.clear();
+		s.players[1].displayName = "P2TEST";
+		s.players[1].connectCode = "TEST#002";
 		return s;
 	}
 
@@ -1237,6 +1241,10 @@ namespace Smash4Online
 		g_hasLumenTimelineFlush =
 			PoyoBridge::VerifyGuestSig4(kVaDisplayListClear, { 0x7C0802A6u, 0x9421FFE8u, 0x93C10010u, 0x93810008u }) &&
 			PoyoBridge::VerifyGuestSig4(kVaMovieClipRebuildFrame, { 0x9421FFE0u, 0x7C0802A6u, 0xBF410008u, 0x7C7E1B78u });
+		g_hasLumenSetAlpha =
+			PoyoBridge::VerifyGuestSig4(kVaLumenSetAlpha, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x90010014u });
+		g_hasBtn02Refresh =
+			PoyoBridge::VerifyGuestSig4(kVaBtn02Refresh, { 0x7C0802A6u, 0x9421FFD8u, 0x93E10024u, 0x7C7F1B78u });
 		if (PoyoBridge::VerifyGuestSig4(kVaUiSfxPlay, { 0x80630000u, 0x4BFFFD84u, 0x9421FF70u, 0x7C0802A6u }))
 			g_hasUiSfxPlay = true;
 		if (PoyoBridge::VerifyGuestSig4(kVaUiSfxRelease, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x93C10008u }))

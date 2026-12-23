@@ -237,6 +237,7 @@ namespace BrawlOnlineCore
 		bool error = false;
 		int localSlot = -1; // 0-based (0..3)
 		int hostSlot = -1;  // 0-based (0..3)
+		uint8_t maxPlayers = 4; // Active room capacity / open slot cap (2..8)
 		uint32_t gameNumber = 1;
 		uint8_t stagePickersMask = 0;
 		uint8_t roomStatus = 0; // 0=Waiting, 1=Starting, 2=InGame, 3=Searching
@@ -394,6 +395,9 @@ namespace BrawlOnlineCore
 	void RankedOnStageSelect();
 	void RankedOnGameResult(const ReportedGameResult& res);
 	void RankedOnPeerGone(bool early);
+	void RankedOnMatchAbort(bool isDesyncAbort, bool isPeerDiscAbort, bool isLocalLrasAbort,
+	                        bool replayStage, uint32_t gameNumber, uint16_t stageId,
+	                        uint32_t simFrames, uint32_t desyncRecoveryCount, uint8_t localSlot);
 	void RankedOnPingDeclined();
 	void RankedOnSearch();
 	void RankedOnCleanup();

@@ -383,14 +383,13 @@ namespace
 		const std::string subtitle = s4.codePromptHint.empty() ? "Choose how to play with friends" : s4.codePromptHint;
 
 		const auto& pal = Pal();
-		constexpr int kOptionCount = 4;
-		// Keep indices aligned with Smash4Online.h: 0=Direct 1v1, 1=Create Room, 2=Join Room, 3=Direct 2v2
-		const char* titles[kOptionCount] = { "Direct 1v1", "Create Room (2-4P)", "Join Room", "Direct 2v2" };
+		constexpr int kOptionCount = 3;
+		// Keep indices aligned with Smash4Online.h: 0=Direct 1v1, 1=Create Room, 2=Join Room
+		const char* titles[kOptionCount] = { "Direct 1v1", "Create Room (2-4P)", "Join Room" };
 		const char* descs[kOptionCount] = {
 			"Connect to a friend using their connect code",
 			"Host a 2-4 player rollback room",
 			"Enter a 6-character code to join a friend's room",
-			"Connect with 3 friends for 2v2 teams using a shared code",
 		};
 
 		const float hiDpiScale = std::max(1.0f, v.sc / 1.5f);
@@ -1243,6 +1242,119 @@ namespace
 		AddShadowText(v.dl, v.big, sz, ImVec2(tx, ty), pal.accentGold, setText.c_str());
 	}
 
+	// BrawlOnline-style player Display Name & Connect Code cleanly underneath each fighter's
+	// bottom Smash 4 percent HUD card (frameless crisp Smash 4 Gothic font with dark outline,
+	// zero overlap with stocks, percent digits, or Mii class nameplate).
+	void RenderMatchHudPlayerNames(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	{
+		if (s4.state != Smash4Online::State::InMatchRollback || s4.matchHudPlayerCount == 0u)
+			return;
+		const uint8_t count = std::min<uint8_t>(s4.matchHudPlayerCount, 8u);
+		bool anyLabel = false;
+		for (uint8_t i = 0u; i < count; ++i)
+		{
+			if (s4.matchHudPlayers[i].active &&
+			    (!s4.matchHudPlayers[i].displayName.empty() || !s4.matchHudPlayers[i].connectCode.empty()))
+			{
+				anyLabel = true;
+				break;
+			}
+		}
+		if (!anyLabel)
+			return;
+
+		// Measured Smash 4 Wii U 16:9 percent HUD card horizontal centers (normalized 0..1).
+		static constexpr float kCenter2P[2] = { 0.3125f, 0.6875f };
+		static constexpr float kCenter3P[3] = { 0.2188f, 0.5000f, 0.7812f };
+		static constexpr float kCenter4P[4] = { 0.1719f, 0.3906f, 0.6094f, 0.8281f };
+
+		const bool compact8P = (count >= 5u);
+		const float nameSz = compact8P ? (v.tinySz * 0.84f) : (v.smallSz * 0.88f);
+		const float codeSz = nameSz * 0.86f;
+		ImFont* nameFont = compact8P ? v.tiny : v.small;
+		ImFont* codeFont = v.tiny;
+		const float maxCardW = (count == 1u) ? (v.gw * 0.24f)
+			: (count == 2u) ? (v.gw * 0.23f)
+			: (count == 3u) ? (v.gw * 0.21f)
+			: (count == 4u) ? (v.gw * 0.195f)
+			: (v.gw * 0.108f);
+		// Sits cleanly below Smash 4's stock head icons (y=0.92..0.952) and bottom nameplate bar
+		// so 2-stock, 3-stock, and 4-stock (4xM) cards never collide with player names/codes.
+		const float yBase = std::round(v.py(0.964f));
+		const float outOff = std::max(1.0f, std::round(1.35f * v.sc));
+		const ImU32 outlineCol = IM_COL32(6, 8, 12, 248);
+		const ImU32 nameCol = IM_COL32(250, 252, 255, 255);
+		const ImU32 codeCol = IM_COL32(232, 238, 248, 255);
+
+		auto drawOutlinedText = [&](ImFont* font, float sz, float x, float y, ImU32 col, const char* txt) {
+			const float rx = std::round(x);
+			const float ry = std::round(y);
+			v.dl->AddText(font, sz, ImVec2(rx - outOff, ry), outlineCol, txt);
+			v.dl->AddText(font, sz, ImVec2(rx + outOff, ry), outlineCol, txt);
+			v.dl->AddText(font, sz, ImVec2(rx, ry - outOff), outlineCol, txt);
+			v.dl->AddText(font, sz, ImVec2(rx, ry + outOff), outlineCol, txt);
+			v.dl->AddText(font, sz, ImVec2(rx - outOff, ry - outOff), outlineCol, txt);
+			v.dl->AddText(font, sz, ImVec2(rx + outOff, ry - outOff), outlineCol, txt);
+			v.dl->AddText(font, sz, ImVec2(rx - outOff, ry + outOff), outlineCol, txt);
+			v.dl->AddText(font, sz, ImVec2(rx + outOff, ry + outOff), outlineCol, txt);
+			v.dl->AddText(font, sz, ImVec2(rx, ry), col, txt);
+		};
+
+		auto fitText = [](ImFont* font, float sz, std::string text, float maxW) -> std::string {
+			if (text.empty() || maxW <= 8.0f)
+				return {};
+			if (font->CalcTextSizeA(sz, FLT_MAX, 0.0f, text.c_str()).x <= maxW)
+				return text;
+			while (text.size() > 1u)
+			{
+				text.pop_back();
+				std::string cand = text + "...";
+				if (font->CalcTextSizeA(sz, FLT_MAX, 0.0f, cand.c_str()).x <= maxW)
+					return cand;
+			}
+			return text;
+		};
+
+		for (uint8_t i = 0u; i < count; ++i)
+		{
+			const auto& hp = s4.matchHudPlayers[i];
+			if (!hp.active)
+				continue;
+			std::string disp = hp.displayName;
+			std::string code = (!compact8P && !hp.connectCode.empty() && hp.connectCode != disp)
+				? hp.connectCode : std::string{};
+			if (disp.empty() && !code.empty())
+			{
+				disp = code;
+				code.clear();
+			}
+			if (disp.empty())
+				continue;
+
+			float nx = 0.50f;
+			if (count == 2u) nx = kCenter2P[i];
+			else if (count == 3u) nx = kCenter3P[i];
+			else if (count == 4u) nx = kCenter4P[i];
+			else if (count >= 5u) nx = 0.088f + static_cast<float>(i) * (0.824f / static_cast<float>(count - 1u));
+			const float cx = v.px(nx);
+
+			const float codeGap = code.empty() ? 0.0f : (7.0f * v.sc);
+			const float codeW = code.empty() ? 0.0f : codeFont->CalcTextSizeA(codeSz, FLT_MAX, 0.0f, code.c_str()).x;
+			const float availNameW = std::max(28.0f * v.sc, maxCardW - codeW - codeGap);
+			disp = fitText(nameFont, nameSz, std::move(disp), availNameW);
+			const ImVec2 nSzPx = nameFont->CalcTextSizeA(nameSz, FLT_MAX, 0.0f, disp.c_str());
+			const float totalW = nSzPx.x + codeGap + codeW;
+			const float x0 = std::round(cx - totalW * 0.5f);
+
+			drawOutlinedText(nameFont, nameSz, x0, yBase, nameCol, disp.c_str());
+			if (!code.empty())
+			{
+				const float cy = yBase + (nameSz - codeSz) * 0.55f;
+				drawOutlinedText(codeFont, codeSz, x0 + nSzPx.x + codeGap, cy, codeCol, code.c_str());
+			}
+		}
+	}
+
 	void RenderNetworkNotices(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
 	{
 		const bool isDesync = s4.desyncDetectedInGame;
@@ -1547,9 +1659,10 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 	RenderRoomRulesToast(v, s4);
 	RenderRoomKickBar(v, s4);
 
-	// 2. Network / ping telemetry overlays
+	// 2. Network / ping telemetry & BrawlOnline-style in-match HUD player names
 	RenderPracticeQueuePill(v, s4);
 	RenderInMatchNetPill(v, s4);
+	RenderMatchHudPlayerNames(v, s4);
 	RenderNetworkNotices(v, s4);
 	RenderPauseQuitHint(v, s4);
 

@@ -464,6 +464,23 @@ namespace Smash4Online
 					out.roomBarHoverTooltip = "P" + std::to_string(out.roomBarFocusIdx - 3) + ": Hold A to Kick / Click to Toggle";
 			}
 			out.inMatchNet = (out.state == State::InMatchRollback && g_activeSetup.startNetSession);
+			if (out.state == State::InMatchRollback && g_inMeleeScene.load(std::memory_order_acquire))
+			{
+				uint8_t hudCount = 0u;
+				for (uint32_t s = 0u; s < 8u && hudCount < 8u; ++s)
+				{
+					const auto& ps = g_activeSetup.players[s];
+					if (!ps.active)
+						continue;
+					auto& dst = out.matchHudPlayers[hudCount++];
+					dst.active = true;
+					dst.slot = static_cast<uint8_t>(s);
+					dst.teamId = ps.teamId;
+					dst.displayName = ps.displayName;
+					dst.connectCode = ps.connectCode;
+				}
+				out.matchHudPlayerCount = hudCount;
+			}
 			out.setGameNumber = std::max<uint32_t>(1u, g_activeGameNumber);
 			out.setWinsP1 = g_setWins[0];
 			out.setWinsP2 = g_setWins[1];
@@ -650,7 +667,8 @@ namespace Smash4Online
 					if (!ps.active)
 						continue;
 					out.sssSlotActive[s] = true;
-					out.sssPlayerNames[s] = !ps.nametag.empty() ? ps.nametag : ("P" + std::to_string(s + 1));
+					out.sssPlayerNames[s] = !ps.displayName.empty() ? ps.displayName
+						: (!ps.nametag.empty() ? ps.nametag : ("P" + std::to_string(s + 1)));
 					out.sssFighterNames[s] = (ps.fighterId != 0xFFu) ? Smash4FighterName(ps.fighterId) : "Random";
 				}
 				if (!ss.dsrLocked.empty())
@@ -1127,26 +1145,34 @@ namespace Smash4Online
 			else if (BrawlOnlineCore::IsAvailable() && g_coreInited)
 				cur = BrawlOnlineCore::GetRoomSnapshot().teamsMode;
 		}
-		const auto next = static_cast<BrawlOnlineCore::RoomTeamsMode>((static_cast<uint8_t>(cur) + 1u) % 5u);
+		const auto next = (cur == BrawlOnlineCore::RoomTeamsMode::Ffa)
+			? BrawlOnlineCore::RoomTeamsMode::Teams
+			: BrawlOnlineCore::RoomTeamsMode::Ffa;
 		return Smash4Online::RoomSetTeamsMode(next);
 	}
 
 	bool RoomSetTeamColor(uint8_t team0to2)
 	{
+		uint8_t clampedTeam = static_cast<uint8_t>(team0to2 % 3u);
 		{
 			std::lock_guard lk(g_mtx);
+			const auto curMode = g_mockRoomActive ? g_mockRoomSnapshot.teamsMode
+				: (g_roomOptHasTeams ? g_roomOptTeamsMode
+				: ((BrawlOnlineCore::IsAvailable() && g_coreInited) ? BrawlOnlineCore::GetRoomSnapshot().teamsMode : BrawlOnlineCore::RoomTeamsMode::Ffa));
+			if (curMode == BrawlOnlineCore::RoomTeamsMode::Teams || curMode == BrawlOnlineCore::RoomTeamsMode::RandomTeams)
+				clampedTeam = static_cast<uint8_t>(team0to2 % 2u); // Strict Red (0) vs Blue (1) only
 			if (g_mockRoomActive)
 			{
 				const int ls = (g_mockRoomSnapshot.localSlot >= 0 && g_mockRoomSnapshot.localSlot < static_cast<int>(g_mockRoomSnapshot.slots.size()))
 					? g_mockRoomSnapshot.localSlot : 0;
 				if (ls < static_cast<int>(g_mockRoomSnapshot.slots.size()))
-					g_mockRoomSnapshot.slots[ls].team = static_cast<uint8_t>(team0to2 % 3u);
+					g_mockRoomSnapshot.slots[ls].team = clampedTeam;
 				++g_cssMockVersion;
 				g_cssMsbtRefreshPending = true;
 				return true;
 			}
 		}
-		return BrawlOnlineCore::IsAvailable() && g_coreInited ? BrawlOnlineCore::RoomSetTeamColor(team0to2) : false;
+		return BrawlOnlineCore::IsAvailable() && g_coreInited ? BrawlOnlineCore::RoomSetTeamColor(clampedTeam) : false;
 	}
 
 	bool RoomSetSitOut(int slot0to3, bool sitOut)
@@ -1805,6 +1831,8 @@ namespace Smash4Online
 				g_panelWinCount = 0u;
 				g_panelNametagObj.fill(0u);
 				g_panelLumenDoc = 0u;
+				g_panelTexts.fill({});
+				g_cssLastPanelClosedMask = 0xFFu;
 				g_cssBoundLumenTexts.clear();
 				g_panelLumenBindings.clear();
 				g_lastCommittedPanel.fill({});
@@ -1937,6 +1965,8 @@ namespace Smash4Online
 					g_panelLastWins.fill(0xFFFFu);
 					g_panelNametagObj.fill(0u);
 					g_panelLumenDoc = 0u;
+					g_panelTexts.fill({});
+					g_cssLastPanelClosedMask = 0xFFu;
 					g_lastRoomLocalSlot = -1;
 					g_roomSlotTransitionFrame = 0;
 					g_panelP1McForced = false;
@@ -2036,7 +2066,9 @@ namespace Smash4Online
 						g_panelLastWins.fill(0xFFFFu);
 						g_panelNametagObj.fill(0u);
 						g_panelLumenDoc = 0u;
+						g_panelTexts.fill({});
 						g_cssLastPanelOccMask = 0xFFu;
+						g_cssLastPanelClosedMask = 0xFFu;
 						g_cssLastPanelHidePromptMask = 0xFFu;
 						g_cssLastPanelWinVisMask = 0xFFu;
 						g_cssLast1v1HideP2 = -1;
@@ -2396,6 +2428,8 @@ namespace Smash4Online
 			}
 
 			bool fireAbort = g_pendingLrasAbort.exchange(false, std::memory_order_acq_rel);
+			bool isLocalLrasAbort = fireAbort;
+			bool isPeerDiscAbort = false;
 			const char* abortReason = fireAbort ? "harness LRAS" : nullptr;
 
 			if (!fireAbort && !Rollback::IsResimulating())
@@ -2469,6 +2503,7 @@ namespace Smash4Online
 					if (g_lrasHoldFrames >= 15)
 					{
 						fireAbort = true;
+						isLocalLrasAbort = true;
 						abortReason = "L+R+A+START held 15 frames";
 					}
 				}
@@ -2487,7 +2522,7 @@ namespace Smash4Online
 						g_desyncDetectedInGame = true;
 						g_desyncCountdownFrames = 90;
 						++g_desyncRecoveryCount;
-						cemuLog_log(LogType::Force, "[Smash4Online] In-game desync detected (netDesyncs={}, test={}, recoveryCount={}) — displaying banner for 90 frames",
+						cemuLog_log(LogType::Force, "[Smash4Online] In-game desync detected (netDesyncs={}, test={}, recoveryCount={}) - displaying banner for 90 frames",
 							static_cast<unsigned long long>(netHud.desyncs), testDesync ? 1 : 0, g_desyncRecoveryCount);
 					}
 					if (g_desyncDetectedInGame)
@@ -2510,7 +2545,7 @@ namespace Smash4Online
 					{
 						g_peerDisconnectedLatched = true;
 						g_disconnectCountdownFrames = 90;
-						cemuLog_log(LogType::Force, "[Smash4Online] Opponent disconnected (peerDisc={}, stallMs={}) — displaying banner for 90 frames",
+						cemuLog_log(LogType::Force, "[Smash4Online] Opponent disconnected (peerDisc={}, stallMs={}) - displaying banner for 90 frames",
 							netHud.peerDisconnected ? 1 : 0, netHud.stallMs);
 					}
 					if (g_peerDisconnectedLatched)
@@ -2520,6 +2555,7 @@ namespace Smash4Online
 						if (g_disconnectCountdownFrames <= 0)
 						{
 							fireAbort = true;
+							isPeerDiscAbort = true;
 							abortReason = "opponent disconnect timeout (90f banner elapsed)";
 						}
 					}
@@ -2528,7 +2564,7 @@ namespace Smash4Online
 
 			if (fireAbort)
 			{
-				cemuLog_log(LogType::Force, "[Smash4Online] Clean match abort triggered ({}) — setting MeleePause abort flags & returning to CSS",
+				cemuLog_log(LogType::Force, "[Smash4Online] Clean match abort triggered ({}) - setting MeleePause abort flags & returning to CSS",
 					abortReason ? abortReason : "abort");
 				g_abortingToCss.store(true, std::memory_order_release);
 				g_loggedUnpausedAbort.store(false, std::memory_order_release);
@@ -2542,14 +2578,21 @@ namespace Smash4Online
 				bool rankedNow = false;
 				uint32_t gameNumNow = 1u;
 				uint32_t recCount = 0u;
+				uint8_t localSlotNow = 0u;
 				{
 					std::lock_guard lk(g_mtx);
+					if (!isDesyncAbort && g_peerDisconnectedLatched)
+					{
+						isPeerDiscAbort = true;
+						isLocalLrasAbort = false;
+					}
 					g_activeSetup.saltyRunback = false;
 					g_pendingSaltyRunback = false;
 					curStageId = g_activeSetup.stageId;
 					rankedNow = g_activeSetup.rankedMode;
 					gameNumNow = std::max<uint32_t>(1u, g_activeGameNumber);
 					recCount = g_desyncRecoveryCount;
+					localSlotNow = static_cast<uint8_t>(std::clamp(g_activeHandover.localSlot, 0, 7));
 					replayStage = isDesyncAbort && (rankedNow || g_inRoomSessionMode) && (recCount < 3u);
 					if (replayStage)
 					{
@@ -2564,21 +2607,22 @@ namespace Smash4Online
 					g_pendingReturnToCss = true;
 					g_abortReturnDeadlineFrame = bootFrame + 300;
 				}
-				if (isDesyncAbort && BrawlOnlineCore::IsAvailable() && g_coreInited)
+				if (BrawlOnlineCore::IsAvailable() && g_coreInited)
 				{
-					if (replayStage)
+					if (isDesyncAbort && replayStage)
 					{
 						BrawlOnlineCore::StageSetupOnGameDesyncRestart(curStageId);
 					}
-					else if (rankedNow)
+					else if (rankedNow && (isDesyncAbort || isPeerDiscAbort || isLocalLrasAbort))
 					{
-						BrawlOnlineCore::ReportedGameResult rep{};
-						rep.end = 3u;
-						rep.game = gameNumNow;
-						rep.stageId = curStageId;
-						rep.frames = static_cast<uint32_t>(Rollback::GetSimFrame());
-						rep.cancelled = (recCount >= 3u);
-						BrawlOnlineCore::RankedOnGameResult(rep);
+						const uint32_t simFramesNow = static_cast<uint32_t>(Rollback::GetSimFrame());
+						cemuLog_log(LogType::Force, "[Smash4Online] Dispatching RankedOnMatchAbort (desync={} peerDisc={} lras={} simFrames={} localSlot={})",
+							isDesyncAbort ? 1 : 0, isPeerDiscAbort ? 1 : 0, isLocalLrasAbort ? 1 : 0,
+							simFramesNow, static_cast<unsigned>(localSlotNow));
+						BrawlOnlineCore::RankedOnMatchAbort(
+							isDesyncAbort, isPeerDiscAbort, isLocalLrasAbort,
+							false, gameNumNow, curStageId,
+							simFramesNow, recCount, localSlotNow);
 					}
 				}
 			}
@@ -2690,6 +2734,8 @@ namespace Smash4Online
 					g_panelWinCount = 0u;
 					g_panelNametagObj.fill(0u);
 					g_panelLumenDoc = 0u;
+					g_panelTexts.fill({});
+					g_cssLastPanelClosedMask = 0xFFu;
 					g_activeSetup = nextSetup;
 					g_activeMatchSeedAtomic.store(nextSetup.matchSeed, std::memory_order_release);
 					g_desyncDetectedInGame = false;

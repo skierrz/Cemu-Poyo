@@ -588,6 +588,7 @@ namespace ForGloryOnline::CoreBackend
 			g_lastReportedSetGame = 0u;
 			const uint8_t clampedMax = std::clamp<uint8_t>(maxPlayers, 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
 			const size_t slotCount = std::max<size_t>(4u, static_cast<size_t>(clampedMax));
+			g_room.maxPlayers = clampedMax;
 			g_room.slots.assign(slotCount, BrawlOnlineCore::RoomSlotInfo{});
 			for (size_t i = 0u; i < slotCount; ++i)
 			{
@@ -955,7 +956,10 @@ namespace ForGloryOnline::CoreBackend
 					}
 					for (size_t i = 0u; i < slotCount; ++i)
 					{
-						g_room.slots[i].open = (i < static_cast<size_t>(maxP));
+						if (!isRoomHost)
+							g_room.slots[i].open = (i < static_cast<size_t>(maxP));
+						else if (i < static_cast<size_t>(curP))
+							g_room.slots[i].open = true;
 						g_room.slots[i].host = (i == 0u);
 						if (static_cast<int>(i) == g_room.localSlot)
 						{
@@ -977,7 +981,52 @@ namespace ForGloryOnline::CoreBackend
 							g_room.slots[i].code.clear();
 						}
 					}
-					g_room.statusText = "Room " + g_room.code + " (" + std::to_string(curP) + "/" + std::to_string(maxP) + ")";
+					if (isRoomHost)
+					{
+						uint8_t openCnt = 0u;
+						for (const auto& sl : g_room.slots)
+							if (sl.open) ++openCnt;
+						g_room.maxPlayers = std::clamp<uint8_t>(openCnt, 2u, maxP);
+					}
+					else
+					{
+						g_room.maxPlayers = maxP;
+					}
+					g_room.statusText = "Room " + g_room.code + " (" + std::to_string(curP) + "/" + std::to_string(g_room.maxPlayers) + ")";
+				}
+
+				// Drain inbound S4RR (kRoomRulesetSync) from Host onto Guest clients so Team Battle & rule edits sync live.
+				if (!isDirectRoom && !isRoomHost && !g_stage.active && g_transport.IsConnected())
+				{
+					std::vector<smash4_online::ReceivedSetupAction> rxActions;
+					if (g_transport.DrainSetupActions(rxActions) > 0u)
+					{
+						for (const auto& act : rxActions)
+						{
+							if (act.action_kind != static_cast<uint8_t>(smash4_online::GameSetupActionKind::kRoomRulesetSync))
+								continue;
+							smash4_online::CustomRoomRuleset s4rr{};
+							if (!smash4_online::decode_custom_room_ruleset(act.payload.data(), act.payload.size(), s4rr))
+								continue;
+							g_room.teams = s4rr.teams_enabled;
+							g_room.teamsMode = s4rr.teams_enabled
+								? BrawlOnlineCore::RoomTeamsMode::Teams
+								: BrawlOnlineCore::RoomTeamsMode::Ffa;
+							g_room.teamColors = s4rr.teams_enabled;
+							g_room.randomTeams = false;
+							g_room.rules.valid = true;
+							g_room.rules.stocks = std::clamp<uint8_t>(s4rr.stock_count, 1u, 99u);
+							g_room.rules.timeMinutes = std::clamp<uint8_t>(s4rr.time_minutes, 1u, 99u);
+							g_room.rules.teamAttack = s4rr.team_attack;
+							g_room.rules.damageRatio = std::clamp<uint8_t>(s4rr.launch_rate_x10, 5u, 20u);
+							g_room.rules.itemFrequency = s4rr.items_enabled ? 3u : 0u;
+							g_room.rules.pauseNormal = (s4rr.extra_ruleset_bits & smash4_online::kRulePauseAllowed) != 0u;
+							g_room.rules.hazards = (s4rr.extra_ruleset_bits & smash4_online::kRuleHazardsOn) != 0u;
+							g_room.rules.stockControl = (s4rr.extra_ruleset_bits & smash4_online::kRuleStockControl) != 0u;
+							g_room.ruleset.bestOf = s4rr.best_of;
+							g_room.ruleset.alternateStages = (s4rr.extra_ruleset_bits & smash4_online::kRuleAlternateStages) != 0u;
+						}
+					}
 				}
 
 				uint8_t requiredPlayers = 2u;
@@ -1592,7 +1641,7 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_room.teamsMode = teams ? BrawlOnlineCore::RoomTeamsMode::Teams : BrawlOnlineCore::RoomTeamsMode::Ffa;
 		Detail::g_room.teamColors = teams;
 		Detail::g_ipcExpectedMinPlayers = teams ? 4u : 2u;
-		Detail::InitRoomSlotsLocked(4u, true, Detail::g_mmClient.room_code().empty() ? preferred : Detail::g_mmClient.room_code());
+		Detail::InitRoomSlotsLocked(teams ? 4u : 2u, true, Detail::g_mmClient.room_code().empty() ? preferred : Detail::g_mmClient.room_code());
 		Detail::FlushAndPumpMmLocked();
 		Detail::WriteGameStatusLocked(true);
 		return true;
@@ -1679,6 +1728,10 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_room.slots[slot0to3].open = open;
 		if (!open && slot0to3 != Detail::g_room.localSlot)
 			Detail::g_room.slots[slot0to3].occupied = false;
+		uint8_t openCnt = 0u;
+		for (const auto& sl : Detail::g_room.slots)
+			if (sl.open) ++openCnt;
+		Detail::g_room.maxPlayers = std::clamp<uint8_t>(openCnt, 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
 		if (Detail::g_initialized)
 			Detail::WriteGameStatusLocked(true);
 		return true;
@@ -1736,7 +1789,8 @@ namespace ForGloryOnline::CoreBackend
 		const uint8_t maxTeam = (Detail::g_room.teamsMode == BrawlOnlineCore::RoomTeamsMode::Teams ||
 		                         Detail::g_room.teamsMode == BrawlOnlineCore::RoomTeamsMode::RandomTeams)
 			? 1u : 2u;
-		Detail::g_room.slots[Detail::g_room.localSlot].team = static_cast<uint8_t>(std::min<uint8_t>(team0to2, maxTeam));
+		Detail::g_room.slots[Detail::g_room.localSlot].team =
+			(maxTeam == 1u) ? static_cast<uint8_t>(team0to2 & 1u) : std::min<uint8_t>(team0to2, 2u);
 		return true;
 	}
 

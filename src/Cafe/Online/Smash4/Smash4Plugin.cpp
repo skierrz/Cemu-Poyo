@@ -63,6 +63,7 @@ namespace Smash4Online
 				s.timeMinutes = static_cast<uint8_t>(GetNumArg(args, "time_minutes", 6.0));
 				s.saltyRunback = GetBoolArg(args, "salty_runback", false);
 				s.autoSkipResults = GetBoolArg(args, "auto_skip_results", true);
+				s.teamBattle = GetBoolArg(args, "team_battle", false);
 				s.rankedMode = GetBoolArg(args, "ranked", false);
 				s.startNetSession = GetBoolArg(args, "net", false);
 				const std::string seedStr = GetStrArg(args, "seed", "");
@@ -85,15 +86,24 @@ namespace Smash4Online
 						const double defFid = static_cast<double>(kDefaultHarnessFighters[i % kDefaultHarnessFighters.size()]);
 						dst.fighterId = static_cast<uint8_t>(GetNumArg(po, "fighter_id", defFid));
 						dst.costumeId = static_cast<uint8_t>(GetNumArg(po, "costume_id", 0.0));
+						dst.teamId = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(po, "team_id", static_cast<double>(i & 1u))), 0, 3));
 						dst.padSlot = static_cast<int8_t>(GetNumArg(po, "pad_slot", dst.isCpu ? -1.0 : static_cast<double>(i)));
 						dst.nametag = GetStrArg(po, "nametag", "");
+						dst.displayName = GetStrArg(po, "display_name", "");
+						dst.connectCode = GetStrArg(po, "connect_code", "");
 						anyPlayer = true;
 					}
 				}
 				if (!anyPlayer)
 				{
-					s.players[0] = { true, false, 4, 0, 0, 0, 0, "P1", false, {} };  // Mario
-					s.players[1] = { true, false, 12, 0, 0, 0, 1, "P2", false, {} }; // Luigi
+					s.players[0].active = true;
+					s.players[0].fighterId = 4u;
+					s.players[0].padSlot = 0;
+					s.players[0].displayName = "P1";
+					s.players[1].active = true;
+					s.players[1].fighterId = 12u;
+					s.players[1].padSlot = 1;
+					s.players[1].displayName = "P2";
 				}
 				if (!RequestMatchLaunch(s))
 				{
@@ -507,17 +517,24 @@ namespace Smash4Online
 				snap.gameNumber = static_cast<uint32_t>(std::max(1.0, GetNumArg(args, "game_number", 1.0)));
 				snap.roomStatus = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(args, "room_status", 0)), 0, 3));
 				snap.statusText = GetStrArg(args, "status_text", "");
+				const bool hasExplicitMaxP = (args.find("max_players") != args.end());
+				const uint8_t explicitMaxP = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(args, "max_players", 4)), 2, 8));
+				snap.maxPlayers = explicitMaxP;
 				snap.slots.resize(4);
 				if (auto it = args.find("slots"); it != args.end() && it->second.is<picojson::array>())
 				{
 					const auto& arr = it->second.get<picojson::array>();
+					uint8_t openCnt = 0u;
 					for (size_t i = 0; i < arr.size() && i < 4; ++i)
 					{
 						if (!arr[i].is<picojson::object>())
 							continue;
 						const auto& so = arr[i].get<picojson::object>();
 						auto& dst = snap.slots[i];
-						dst.open = GetBoolArg(so, "open", true);
+						dst.open = GetBoolArg(so, "open", !hasExplicitMaxP || i < static_cast<size_t>(explicitMaxP));
+						if (hasExplicitMaxP && i >= static_cast<size_t>(explicitMaxP))
+							dst.open = false;
+						if (dst.open) ++openCnt;
 						dst.host = GetBoolArg(so, "host", i == static_cast<size_t>(snap.hostSlot));
 						dst.occupied = GetBoolArg(so, "occupied", false);
 						dst.ready = GetBoolArg(so, "ready", false);
@@ -531,6 +548,13 @@ namespace Smash4Online
 						dst.name = GetStrArg(so, "name", "");
 						dst.code = GetStrArg(so, "code", "");
 					}
+					if (!hasExplicitMaxP)
+						snap.maxPlayers = std::clamp<uint8_t>(openCnt, 2u, 4u);
+				}
+				else
+				{
+					for (size_t i = 0; i < 4; ++i)
+						snap.slots[i].open = (i < static_cast<size_t>(explicitMaxP));
 				}
 				SetMockRoomState(snap);
 				res["mock_room_active"] = picojson::value(true);
@@ -708,6 +732,20 @@ namespace Smash4Online
 				if (!s4.active)
 					return false;
 				const bool showInMatchPill = (s4.state == State::InMatchRollback && s4.inMatchNet);
+				bool showMatchHudNames = false;
+				if (s4.state == State::InMatchRollback && s4.matchHudPlayerCount > 0u)
+				{
+					const uint8_t nHud = std::min<uint8_t>(s4.matchHudPlayerCount, 8u);
+					for (uint8_t i = 0u; i < nHud; ++i)
+					{
+						if (s4.matchHudPlayers[i].active &&
+						    (!s4.matchHudPlayers[i].displayName.empty() || !s4.matchHudPlayers[i].connectCode.empty()))
+						{
+							showMatchHudNames = true;
+							break;
+						}
+					}
+				}
 				const bool showCodePrompt =
 					s4.codePrompt == CodePromptKind::WithFriendsMenu ||
 					s4.codePrompt == CodePromptKind::DirectConnectCode ||
@@ -721,6 +759,7 @@ namespace Smash4Online
 					s4.onOnlineCss && !s4.cssChromePlan.useNativeBtn08 &&
 					(!s4.cssHeaderLine1.empty() || !s4.cssHeaderLine2.empty());
 				return showInMatchPill ||
+				       showMatchHudNames ||
 				       s4.inPracticeQueue ||
 				       s4.desyncDetectedInGame ||
 				       (s4.pauseQuitHintFrames > 0) ||

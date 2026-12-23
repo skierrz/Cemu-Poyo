@@ -2,6 +2,7 @@
 #include <cmath>
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "smash4_online/mii_sync.h"
+#include "smash4_online/nametag_filter.h"
 #include "smash4_online/replay_format.h"
 #endif
 
@@ -137,6 +138,10 @@ namespace Smash4Online
 				po["cpuLevel"] = picojson::value(static_cast<double>(p.cpuLevel));
 				po["padSlot"] = picojson::value(static_cast<double>(p.padSlot));
 				po["nametag"] = picojson::value(p.nametag);
+				if (!p.displayName.empty())
+					po["displayName"] = picojson::value(p.displayName);
+				if (!p.connectCode.empty())
+					po["connectCode"] = picojson::value(p.connectCode);
 				po["hasKeyConfig"] = picojson::value(p.hasKeyConfig);
 				if (p.hasKeyConfig)
 					po["keyConfig"] = picojson::value(BytesToHex(p.keyConfig.data(), p.keyConfig.size()));
@@ -259,9 +264,26 @@ namespace Smash4Online
 					if (auto pit = po.find("nametag"); pit != po.end() && pit->second.is<std::string>())
 					{
 #if defined(ENABLE_4GLORY_PLUGIN)
-						p.nametag = smash4_online::sanitize_replay_display_text(pit->second.get<std::string>(), 32u);
+						p.nametag = smash4_online::filter_synced_custom_nametag(
+							smash4_online::sanitize_replay_display_text(pit->second.get<std::string>(), 32u));
 #else
 						p.nametag = pit->second.get<std::string>().substr(0, 32u);
+#endif
+					}
+					if (auto pit = po.find("displayName"); pit != po.end() && pit->second.is<std::string>())
+					{
+#if defined(ENABLE_4GLORY_PLUGIN)
+						p.displayName = smash4_online::sanitize_replay_display_text(pit->second.get<std::string>(), 32u);
+#else
+						p.displayName = pit->second.get<std::string>().substr(0, 32u);
+#endif
+					}
+					if (auto pit = po.find("connectCode"); pit != po.end() && pit->second.is<std::string>())
+					{
+#if defined(ENABLE_4GLORY_PLUGIN)
+						p.connectCode = smash4_online::sanitize_replay_display_text(pit->second.get<std::string>(), 16u);
+#else
+						p.connectCode = pit->second.get<std::string>().substr(0, 16u);
 #endif
 					}
 					p.hasKeyConfig = pbl("hasKeyConfig", false);

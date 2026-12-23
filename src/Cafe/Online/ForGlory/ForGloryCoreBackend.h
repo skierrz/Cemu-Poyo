@@ -134,6 +134,9 @@ namespace ForGloryOnline::CoreBackend
 	void RankedOnStageSelect();
 	void RankedOnGameResult(const BrawlOnlineCore::ReportedGameResult& res);
 	void RankedOnPeerGone(bool early);
+	void RankedOnMatchAbort(bool isDesyncAbort, bool isPeerDiscAbort, bool isLocalLrasAbort,
+	                        bool replayStage, uint32_t gameNumber, uint16_t stageId,
+	                        uint32_t simFrames, uint32_t desyncRecoveryCount, uint8_t localSlot);
 	void RankedOnPingDeclined();
 	void RankedOnSearch();
 	void RankedOnCleanup();

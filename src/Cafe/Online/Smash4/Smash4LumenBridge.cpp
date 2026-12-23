@@ -561,17 +561,29 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookLumenSetTextByLabelBySlot(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
-		// leaf=false: override panel nameplate (textIdx 11..14) on Room/1v1/2v2 CSS; keep StageSelect logging intact.
-		if (!g_inPanelTextWrite && g_onlineCssSession && g_onCssLive)
+		// leaf=false: override panel nameplate (textIdx 11..14) on Room/1v1/2v2 CSS (even during onSetupLayout!);
+		// strictly gated on g_cssSceneThis != 0 so Menu/StageSelect Lumen docs can never pollute g_panelLumenDoc!
+		if (!g_inPanelTextWrite && g_onlineCssSession && ctx.gpr[4] >= 11u && ctx.gpr[4] <= 14u)
 		{
+			bool isCssLabel = false;
+			const uint32_t lblPtrCheck = ctx.gpr[5];
+			if (lblPtrCheck >= 0x02000000u && memory_isAddressRangeAccessible(lblPtrCheck, 10u))
+			{
+				const char* lblStr = reinterpret_cast<const char*>(memory_getPointerFromVirtualOffset(lblPtrCheck));
+				isCssLabel = (std::strncmp(lblStr, "MmelChara_", 10u) == 0);
+			}
 			bool inRoom = false;
 			uint32_t panelDoc = 0u;
+			uint32_t cssThisNow = 0u;
 			{
 				std::lock_guard lk(g_mtx);
 				inRoom = g_inRoomSessionMode;
+				cssThisNow = g_cssSceneThis;
+				if (cssThisNow != 0u && isCssLabel && g_panelLumenDoc == 0u && ctx.gpr[3] >= 0x10000000u)
+					g_panelLumenDoc = ctx.gpr[3];
 				panelDoc = g_panelLumenDoc;
 			}
-			if (panelDoc != 0u && ctx.gpr[3] == panelDoc && ctx.gpr[4] >= 11u && ctx.gpr[4] <= 14u)
+			if (cssThisNow != 0u && panelDoc != 0u && ctx.gpr[3] == panelDoc)
 			{
 				const int slot = static_cast<int>(ctx.gpr[4] - 11u);
 				if (inRoom || slot < 2)
@@ -704,7 +716,7 @@ namespace Smash4Online::Detail
 		if (slotIdx >= static_cast<int>(rm.slots.size()))
 			return true;
 		const auto& sl = rm.slots[slotIdx];
-		if (!sl.occupied && !sl.open)
+		if (!sl.occupied && !IsRoomSlotOpen(rm, slotIdx))
 			return true; // CLOSED
 		if (sl.occupied && (sl.sittingOut || sl.watching))
 			return true; // SIT OUT / WATCHING
@@ -996,10 +1008,11 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
-	void HidePanelNothingCtrNative(PoyoBridge::GuestHookContext& ctx, uint32_t w) noexcept
+	void SetPanelNothingCtrVisibleNative(PoyoBridge::GuestHookContext& ctx, uint32_t w, bool visible) noexcept
 	{
 		if (w < 0x10000000u || !g_hasLumenMcSetVisible)
 			return;
+		const uint32_t visArg = visible ? 1u : 0u;
 		const uint32_t sr3 = ctx.gpr[3], sr4 = ctx.gpr[4], sr5 = ctx.gpr[5], sr6 = ctx.gpr[6];
 		const uint32_t tmpVa = VaNothingTmpScratch();
 		const uint32_t childVa = VaNothingChildScratch();
@@ -1019,17 +1032,48 @@ namespace Smash4Online::Detail
 			{
 				PoyoBridge::CallGuest(ctx, kVaLumenMcGetChildByPath, childVa, tmpVa, nameVa);
 				if (ReadBE32(childVa) != 0u)
-					PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, childVa, 0u);
+					PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, childVa, visArg);
 				PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, childVa, 2u);
 			}
 			PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, tmpVa, 2u);
 		}
 		if (memory_isAddressRangeAccessible(w + 0x48u, 8u))
-			PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, w + 0x48u, 0u);
+			PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, w + 0x48u, visArg);
 		ctx.gpr[3] = sr3;
 		ctx.gpr[4] = sr4;
 		ctx.gpr[5] = sr5;
 		ctx.gpr[6] = sr6;
+	}
+
+	void HidePanelNothingCtrNative(PoyoBridge::GuestHookContext& ctx, uint32_t w) noexcept
+	{
+		SetPanelNothingCtrVisibleNative(ctx, w, false);
+	}
+
+	// Natively dims a CLOSED Room CSS slot's card + bottom nameplate pill via Lumen::SetAlpha
+	// (works identically on both Vanilla and modded 4xM chara_base.lm!).
+	void ApplyPanelClosedDimmingNative(PoyoBridge::GuestHookContext& ctx, uint32_t nametagWidgetVa, bool closed) noexcept
+	{
+		if (nametagWidgetVa < 0x10000000u || !g_hasLumenSetAlpha)
+			return;
+		const uint32_t sr3 = ctx.gpr[3], sr4 = ctx.gpr[4];
+		const double sf1 = PoyoBridge::ReadGuestFprPs0(ctx, 1u);
+		const double alphaPct[1] = { closed ? 38.0 : 100.0 };
+		if (memory_isAddressRangeAccessible(nametagWidgetVa + 0x24u, 8u) &&
+		    ReadBE32(nametagWidgetVa + 0x24u) >= 0x10000000u)
+		{
+			const uint32_t gpr1[1] = { nametagWidgetVa + 0x24u };
+			(void)PoyoBridge::CallGuestFull(ctx, kVaLumenSetAlpha, gpr1, 1u, alphaPct, 1u);
+		}
+		if (memory_isAddressRangeAccessible(nametagWidgetVa + 0x34u, 8u) &&
+		    ReadBE32(nametagWidgetVa + 0x34u) >= 0x10000000u)
+		{
+			const uint32_t gpr1[1] = { nametagWidgetVa + 0x34u };
+			(void)PoyoBridge::CallGuestFull(ctx, kVaLumenSetAlpha, gpr1, 1u, alphaPct, 1u);
+		}
+		ctx.gpr[3] = sr3;
+		ctx.gpr[4] = sr4;
+		PoyoBridge::WriteGuestFprPs0(ctx, 1u, sf1);
 	}
 
 	PoyoBridge::GuestHookAction HookPanelNothingSetVisible(PoyoBridge::GuestHookContext& ctx, void*) noexcept

@@ -390,40 +390,6 @@ namespace Smash4Online
 			cemuLog_log(LogType::Force, "[Smash4OnlineUI] With Friends -> Direct 1v1 -> jumping to Direct CSS (idle={})",
 				envCode.empty() ? 1 : 0);
 		}
-		else if (optionIndex == 3)
-		{
-			// Non-Room Direct 2v2 (shared connect code, 4P Teams):
-			// Jump into Direct CSS with 4P Teams direct search options armed.
-			std::string envCode;
-			if (const char* dc = std::getenv("CEMU_BRAWL_ONLINE_DIRECT_CODE"); dc && dc[0])
-				envCode = dc;
-			{
-				std::lock_guard lk(g_mtx);
-				g_codePrompt = CodePromptKind::None;
-				g_codePromptError.clear();
-				g_onlineCssSession = true;
-				g_onCssLive = false;
-				g_cssAutoJoinedThisEntry = false;
-				g_onlineCssLock = false;
-				g_roomBarFocused = false;
-				g_roomLocalReady = false;
-				g_inRoomSessionMode = false;
-				g_inTwosPartyMode = false;
-				g_activeSearchMode = BrawlOnlineCore::SearchMode::Direct;
-				g_activeConnectCode = envCode;
-				g_cssBoundLumenTexts.clear();
-				g_cssReadyBannerShown = false;
-			}
-			EnsureBrawlOnlineCoreInit();
-			BrawlOnlineCore::SetDirectSearchOptions(4u, true, 0xFFu);
-			UpdateOnlineCssMsbtOverrides();
-			WriteBE32(kVaGlobalModeId, 0x01u);
-			if (!envCode.empty())
-				StartMatchmaking(BrawlOnlineCore::SearchMode::Direct, envCode);
-			g_pendingReplaceSceneNameVa.store(kVaMeleeLocalSeqSceneName, std::memory_order_release);
-			cemuLog_log(LogType::Force, "[Smash4OnlineUI] With Friends -> Direct 2v2 -> jumping to Direct 2v2 CSS (idle={})",
-				envCode.empty() ? 1 : 0);
-		}
 		else if (optionIndex == 1)
 		{
 			// Create Room -> open 4-Panel Room CSS immediately & post ROOM_CREATE (public, slots 1-2 open, 3-4 closed)
@@ -446,7 +412,9 @@ namespace Smash4Online
 				g_panelLastWins.fill(0xFFFFu);
 				g_panelNametagObj.fill(0u);
 				g_panelLumenDoc = 0u;
+				g_panelTexts.fill({});
 				g_cssLastPanelOccMask = 0xFFu;
+				g_cssLastPanelClosedMask = 0xFFu;
 				g_cssLastPanelHidePromptMask = 0xFFu;
 				g_cssLastPanelWinVisMask = 0xFFu;
 				g_cssLast1v1HideP2 = -1;
@@ -583,7 +551,9 @@ namespace Smash4Online
 					g_panelLastWins.fill(0xFFFFu);
 					g_panelNametagObj.fill(0u);
 					g_panelLumenDoc = 0u;
+					g_panelTexts.fill({});
 					g_cssLastPanelOccMask = 0xFFu;
+					g_cssLastPanelClosedMask = 0xFFu;
 					g_cssLastPanelHidePromptMask = 0xFFu;
 					g_cssLastPanelWinVisMask = 0xFFu;
 					g_cssLast1v1HideP2 = -1;
@@ -947,8 +917,9 @@ namespace Smash4Online
 						int cur = 0;
 						{
 							std::lock_guard lk(g_mtx);
-							if (dirStep & kBtnUp) g_withFriendsCursor = (g_withFriendsCursor + 3) % 4;
-							else if (dirStep & kBtnDown) g_withFriendsCursor = (g_withFriendsCursor + 1) % 4;
+							if (dirStep & kBtnUp) g_withFriendsCursor = (g_withFriendsCursor + 2) % 3;
+							else if (dirStep & kBtnDown) g_withFriendsCursor = (g_withFriendsCursor + 1) % 3;
+							g_withFriendsCursor = std::clamp(g_withFriendsCursor, 0, 2);
 							cur = g_withFriendsCursor;
 						}
 						if (edgePress & (kBtnA | kBtnPlus))
@@ -1257,7 +1228,10 @@ namespace Smash4Online
 									}
 									else if (slotIdx == rm.localSlot && rm.teams)
 									{
-										RoomSetTeamColor(static_cast<uint8_t>((sl.team + 1u) % 3u));
+										const uint8_t teamMod = (rm.teamsMode == BrawlOnlineCore::RoomTeamsMode::Teams ||
+										                         rm.teamsMode == BrawlOnlineCore::RoomTeamsMode::RandomTeams)
+											? 2u : 3u;
+										RoomSetTeamColor(static_cast<uint8_t>((sl.team + 1u) % teamMod));
 									}
 								}
 							}
@@ -1467,7 +1441,10 @@ namespace Smash4Online
 						{
 							if (rm.teamsMode != BrawlOnlineCore::RoomTeamsMode::Ffa && rm.localSlot >= 0 && rm.localSlot < static_cast<int>(rm.slots.size()))
 							{
-								RoomSetTeamColor(static_cast<uint8_t>((rm.slots[rm.localSlot].team + 1u) % 3u));
+								const uint8_t teamMod = (rm.teamsMode == BrawlOnlineCore::RoomTeamsMode::Teams ||
+								                         rm.teamsMode == BrawlOnlineCore::RoomTeamsMode::RandomTeams)
+									? 2u : 3u;
+								RoomSetTeamColor(static_cast<uint8_t>((rm.slots[rm.localSlot].team + 1u) % teamMod));
 								g_pendingCssSfx.store(1u, std::memory_order_release);
 							}
 						}

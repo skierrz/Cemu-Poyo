@@ -1660,6 +1660,45 @@ namespace BrawlOnlineCore
 #endif
 	}
 
+	void RankedOnMatchAbort(bool isDesyncAbort, bool isPeerDiscAbort, bool isLocalLrasAbort,
+	                        bool replayStage, uint32_t gameNumber, uint16_t stageId,
+	                        uint32_t simFrames, uint32_t desyncRecoveryCount, uint8_t localSlot)
+	{
+		FORGLORY_DELEGATE_VOID(RankedOnMatchAbort, isDesyncAbort, isPeerDiscAbort, isLocalLrasAbort,
+			replayStage, gameNumber, stageId, simFrames, desyncRecoveryCount, localSlot);
+		if (isDesyncAbort)
+		{
+			if (replayStage)
+			{
+				StageSetupOnGameDesyncRestart(stageId);
+			}
+			else
+			{
+				ReportedGameResult rep{};
+				rep.end = 3u;
+				rep.game = std::max<uint32_t>(1u, gameNumber);
+				rep.stageId = stageId;
+				rep.frames = simFrames;
+				rep.cancelled = (desyncRecoveryCount >= 3u);
+				RankedOnGameResult(rep);
+			}
+		}
+		else if (isPeerDiscAbort)
+		{
+			RankedOnPeerGone(simFrames < 1800u);
+		}
+		else if (isLocalLrasAbort)
+		{
+			ReportedGameResult rep{};
+			rep.end = 1u;
+			rep.quitter = localSlot;
+			rep.game = std::max<uint32_t>(1u, gameNumber);
+			rep.stageId = stageId;
+			rep.frames = simFrames;
+			RankedOnGameResult(rep);
+		}
+	}
+
 	void RankedOnPingDeclined()
 	{
 		FORGLORY_DELEGATE_VOID(RankedOnPingDeclined);

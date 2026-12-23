@@ -390,6 +390,8 @@ namespace Smash4Online::Detail
 	extern bool g_hasLayoutGetMovieClip;
 	extern bool g_hasLumenTimelineTransform;
 	extern bool g_hasLumenTimelineFlush;
+	extern bool g_hasLumenSetAlpha;
+	extern bool g_hasBtn02Refresh;
 	extern bool g_hasCssSetupStockStepper;
 	extern bool g_hasCssBtnSetEnabled;
 	extern bool g_hasNativePopup;
@@ -471,6 +473,7 @@ namespace Smash4Online::Detail
 	extern uint8_t g_cssLastPanelOccMask;
 	extern uint8_t g_cssLastPanelHidePromptMask;
 	extern uint8_t g_cssLastPanelWinVisMask;
+	extern uint8_t g_cssLastPanelClosedMask;
 	extern int8_t g_cssLast1v1HideP2;
 	extern uint32_t g_cssLastRoomLockSig;
 	extern bool g_cssReadyBannerShown;
@@ -694,6 +697,8 @@ namespace Smash4Online::Detail
 	void DrainAndPollNativePopup(PoyoBridge::GuestHookContext& ctx) noexcept;
 	void UpdateSceneNameFromGuestArg(uint32_t strPtr) noexcept;
 	void HidePanelNothingCtrNative(PoyoBridge::GuestHookContext& ctx, uint32_t w) noexcept;
+	void SetPanelNothingCtrVisibleNative(PoyoBridge::GuestHookContext& ctx, uint32_t w, bool visible) noexcept;
+	void ApplyPanelClosedDimmingNative(PoyoBridge::GuestHookContext& ctx, uint32_t nametagWidgetVa, bool closed) noexcept;
 	uint32_t ResolveBtn08WidgetFromCssScene(uint32_t cssThis) noexcept;
 	void ApplyNativeBtn08Repurpose(PoyoBridge::GuestHookContext& ctx, uint32_t widgetVa, const std::string& line2Utf8) noexcept;
 	bool ShouldHidePanelPrompt(int slotIdx, bool inRoom);
@@ -733,6 +738,7 @@ namespace Smash4Online::Detail
 	// ---- Smash4Css.cpp ----
 	int RoomSlotToPanelIdx(const BrawlOnlineCore::RoomSnapshot&, int roomSlot) noexcept;
 	int PanelIdxToRoomSlot(const BrawlOnlineCore::RoomSnapshot&, int panelIdx) noexcept;
+	bool IsRoomSlotOpen(const BrawlOnlineCore::RoomSnapshot& rm, int rslot) noexcept;
 	std::string BuildNonRoomPanelDisplayName(int panelIdx);
 	std::string BuildPanelDisplayName(const BrawlOnlineCore::RoomSnapshot& rm, int panelIdx, bool localReady);
 	std::string BuildPanelStatusText(const BrawlOnlineCore::RoomSnapshot& rm, int panelIdx, bool localReady, bool localCoinPlaced);
@@ -748,6 +754,7 @@ namespace Smash4Online::Detail
 	bool IsLocalCoinHeldInHand() noexcept;
 	void SyncNativeTeamMode(PoyoBridge::GuestHookContext& ctx, bool wantTeamBattle) noexcept;
 	void SyncNativeRules(PoyoBridge::GuestHookContext& ctx, bool wantTeamBattle, const RoomRulesConfig& rules) noexcept;
+	void RefreshBtn02EmblemNative(PoyoBridge::GuestHookContext& ctx, uint32_t cssThis) noexcept;
 	void SyncCssHeaderRuleControls(PoyoBridge::GuestHookContext& ctx, uint32_t cssThis, bool canEditRules, bool isRoom) noexcept;
 	void TriggerOnlineCssStart();
 	PoyoBridge::GuestHookAction HookCursorIdxToSlot(PoyoBridge::GuestHookContext& ctx, void*) noexcept;

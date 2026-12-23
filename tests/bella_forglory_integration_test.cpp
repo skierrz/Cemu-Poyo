@@ -22,6 +22,7 @@ namespace fs = std::filesystem;
 #include "smash4_online/host.h"
 #include "smash4_online/matchmaking_client.h"
 #include "smash4_online/mii_sync.h"
+#include "smash4_online/nametag_filter.h"
 #include "smash4_online/plugins/mod_ruleset_plugin.h"
 #include "smash4_online/replay_format.h"
 #include "smash4_online/save_unlock_plugin.h"
@@ -2638,7 +2639,7 @@ namespace
 			BFG_CHECK(obj.count("setScore") == 0u);
 		}
 
-		// 2) Private room: structured room object MUST emit public=false (never bare string!).
+		// 2) Private FFA room: structured room object MUST emit public=false and default to 2P (slots 1-2 OPEN, 3-4 CLOSED).
 		BFG_CHECK(BrawlOnlineCore::RoomCreate(false, false));
 		{
 			const auto rs = BrawlOnlineCore::GetRoomSnapshot();
@@ -2651,13 +2652,14 @@ namespace
 			BFG_CHECK(room.at("code").get<std::string>() == rs.code);
 			BFG_CHECK(room.at("public").is<bool>() && room.at("public").get<bool>() == false);
 			BFG_CHECK(static_cast<int>(room.at("players").get<double>()) == 1);
-			BFG_CHECK(static_cast<int>(room.at("maxPlayers").get<double>()) == 4);
+			BFG_CHECK(static_cast<int>(room.at("maxPlayers").get<double>()) == 2);
 			BFG_CHECK(room.at("teams").is<bool>() && room.at("teams").get<bool>() == false);
+			BFG_CHECK(rs.slots.size() >= 4u && rs.slots[0].open && rs.slots[1].open && !rs.slots[2].open && !rs.slots[3].open);
 			BFG_CHECK(obj.count("queue") == 0u);
 			BFG_CHECK(obj.count("setScore") == 0u);
 		}
 
-		// 3) Visibility + slot count mutations flush immediately to game-status.json.
+		// 3) Visibility + dynamic 2P -> 3P -> 4P -> 2P slot mutations flush immediately to game-status.json.
 		BFG_CHECK(BrawlOnlineCore::RoomSetVisibility(BrawlOnlineCore::RoomVisibility::Public));
 		{
 			const auto obj = readStatusObj();
@@ -2675,6 +2677,18 @@ namespace
 			const auto obj = readStatusObj();
 			const auto& room = obj.at("room").get<picojson::object>();
 			BFG_CHECK(room.at("public").get<bool>() == false);
+		}
+		BFG_CHECK(BrawlOnlineCore::RoomSetSlot(2, true));
+		{
+			const auto obj = readStatusObj();
+			const auto& room = obj.at("room").get<picojson::object>();
+			BFG_CHECK(static_cast<int>(room.at("maxPlayers").get<double>()) == 3);
+		}
+		BFG_CHECK(BrawlOnlineCore::RoomSetSlot(3, true));
+		{
+			const auto obj = readStatusObj();
+			const auto& room = obj.at("room").get<picojson::object>();
+			BFG_CHECK(static_cast<int>(room.at("maxPlayers").get<double>()) == 4);
 		}
 		BFG_CHECK(BrawlOnlineCore::RoomSetSlot(2, false));
 		BFG_CHECK(BrawlOnlineCore::RoomSetSlot(3, false));
@@ -3055,58 +3069,283 @@ namespace
 		BrawlOnlineCore::Shutdown();
 		fs::remove_all(tmpDir, ec);
 	}
+
+	// 16. Flow 16 Ranked mid-match peer-disconnect report regression + local LRAS + idempotency +
+	//     custom nametag filter + Mii HUD prefix + 2P/3P/4P room slot & Red/Blue team clamp.
+	void TestWave03RankedPeerDisconnectAndNametagFilter()
+	{
+		const fs::path tmpDir = fs::temp_directory_path() / "forglory_wave03_flow16_test";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+
+		{
+			std::ofstream uf(tmpDir / "user.json", std::ios::out | std::ios::binary | std::ios::trunc);
+			uf << R"({"uid":"22222222-3333-4444-5555-666666666666","playKey":"pk-flow16-secret-0123456789abcdef","displayName":"FlowSixteen","connectCode":"FLOW#016"})";
+		}
+
+		// Loopback mock Ranked HTTP server for /v1/ranked/report-leave.
+		SOCKET httpListen = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		BFG_CHECK(httpListen != INVALID_SOCKET);
+		sockaddr_in httpBind{};
+		httpBind.sin_family = AF_INET;
+		httpBind.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		httpBind.sin_port = 0;
+		BFG_CHECK(::bind(httpListen, reinterpret_cast<const sockaddr*>(&httpBind), sizeof(httpBind)) == 0);
+		BFG_CHECK(::listen(httpListen, 8) == 0);
+		sockaddr_in httpBound{};
+		int httpLen = sizeof(httpBound);
+		BFG_CHECK(::getsockname(httpListen, reinterpret_cast<sockaddr*>(&httpBound), &httpLen) == 0);
+		const uint16_t httpPort = ntohs(httpBound.sin_port);
+		BFG_CHECK(httpPort != 0u);
+
+		struct CapReq
+		{
+			std::string method;
+			std::string path;
+			std::string body;
+		};
+		std::mutex recMtx;
+		std::vector<CapReq> reqs;
+		std::atomic<bool> stopHttp{ false };
+		std::thread httpThread([&]() {
+			while (!stopHttp.load(std::memory_order_acquire))
+			{
+				fd_set rfds;
+				FD_ZERO(&rfds);
+				FD_SET(httpListen, &rfds);
+				timeval tv{ 0, 50000 };
+				if (::select(0, &rfds, nullptr, nullptr, &tv) <= 0)
+					continue;
+				SOCKET cli = ::accept(httpListen, nullptr, nullptr);
+				if (cli == INVALID_SOCKET)
+					continue;
+				DWORD rto = 2000;
+				::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
+				std::string raw;
+				char buf[4096];
+				size_t headerEnd = std::string::npos;
+				size_t contentLen = 0u;
+				for (;;)
+				{
+					const int n = ::recv(cli, buf, sizeof(buf), 0);
+					if (n <= 0)
+						break;
+					raw.append(buf, static_cast<size_t>(n));
+					if (headerEnd == std::string::npos)
+					{
+						headerEnd = raw.find("\r\n\r\n");
+						if (headerEnd != std::string::npos)
+						{
+							const std::string hdrs = raw.substr(0, headerEnd);
+							std::string lower = hdrs;
+							for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+							const size_t clPos = lower.find("content-length:");
+							if (clPos != std::string::npos)
+								contentLen = static_cast<size_t>(std::strtoul(hdrs.c_str() + clPos + 15, nullptr, 10));
+						}
+					}
+					if (headerEnd != std::string::npos && raw.size() >= headerEnd + 4u + contentLen)
+						break;
+				}
+				CapReq cap{};
+				if (headerEnd != std::string::npos)
+				{
+					const std::string hdrs = raw.substr(0, headerEnd);
+					cap.body = raw.substr(headerEnd + 4u, contentLen);
+					const size_t le = hdrs.find("\r\n");
+					const std::string rl = (le != std::string::npos) ? hdrs.substr(0, le) : hdrs;
+					const size_t s1 = rl.find(' ');
+					const size_t s2 = (s1 != std::string::npos) ? rl.find(' ', s1 + 1u) : std::string::npos;
+					if (s1 != std::string::npos && s2 != std::string::npos)
+					{
+						cap.method = rl.substr(0, s1);
+						cap.path = rl.substr(s1 + 1u, s2 - s1 - 1u);
+					}
+				}
+				{
+					std::lock_guard lk(recMtx);
+					reqs.push_back(std::move(cap));
+				}
+				const std::string body = R"({"ok":true,"status":"ABANDONED"})";
+				const std::string resp =
+					"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+					std::to_string(body.size()) + "\r\n\r\n" + body;
+				(void)::send(cli, resp.data(), static_cast<int>(resp.size()), 0);
+				::closesocket(cli);
+			}
+		});
+
+		const std::string rankedUrl = "http://127.0.0.1:" + std::to_string(httpPort);
+		_putenv_s("FORGLORY_RANKED_API_URL", rankedUrl.c_str());
+		ForGloryOnline::CoreBackend::SetActive(true);
+		ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+		BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", 0u, rankedUrl);
+
+		// 16a. Flow 16 mid-match opponent disconnect MUST POST /v1/ranked/report-leave (opponent_left, beforeStageSelect=false, early=true).
+		BrawlOnlineCore::MatchHandover ho{};
+		ho.matchId = "ranked-flow16-disc-early";
+		ho.mode = BrawlOnlineCore::SearchMode::Ranked;
+		ho.localSlot = 0;
+		BrawlOnlineCore::RankedOnSessionStart(ho);
+		BrawlOnlineCore::RankedOnMatchAbort(
+			/*isDesyncAbort=*/false, /*isPeerDiscAbort=*/true, /*isLocalLrasAbort=*/false,
+			/*replayStage=*/false, /*gameNumber=*/1u, /*stageId=*/1u,
+			/*simFrames=*/420u, /*desyncRecoveryCount=*/0u, /*localSlot=*/0u);
+		// Duplicate call for same session must be suppressed by idempotent latch.
+		BrawlOnlineCore::RankedOnMatchAbort(
+			false, true, false, false, 1u, 1u, 421u, 0u, 0u);
+
+		// 16b. Late mid-match opponent disconnect (simFrames >= 1800) emits early=false.
+		ho.matchId = "ranked-flow16-disc-late";
+		BrawlOnlineCore::RankedOnSessionStart(ho);
+		BrawlOnlineCore::RankedOnMatchAbort(
+			false, true, false, false, 1u, 39u, 3600u, 0u, 0u);
+
+		// 16c. Local LRAS mid-match quit emits kind="left", beforeStageSelect=false, early=false.
+		ho.matchId = "ranked-flow16-local-lras";
+		BrawlOnlineCore::RankedOnSessionStart(ho);
+		BrawlOnlineCore::RankedOnMatchAbort(
+			false, false, true, false, 2u, 1u, 2400u, 0u, 0u);
+
+		bool got3 = false;
+		for (int i = 0; i < 120; ++i)
+		{
+			{
+				std::lock_guard lk(recMtx);
+				size_t postLeaves = 0u;
+				for (const auto& r : reqs)
+					if (r.method == "POST" && r.path == "/v1/ranked/report-leave")
+						++postLeaves;
+				if (postLeaves >= 3u)
+				{
+					got3 = true;
+					break;
+				}
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		}
+		BFG_CHECK(got3);
+		std::this_thread::sleep_for(std::chrono::milliseconds(80));
+		{
+			std::lock_guard lk(recMtx);
+			size_t postLeaveCount = 0u;
+			bool sawEarlyDisc = false;
+			bool sawLateDisc = false;
+			bool sawLocalLras = false;
+			for (const auto& r : reqs)
+			{
+				if (r.method != "POST" || r.path != "/v1/ranked/report-leave")
+					continue;
+				++postLeaveCount;
+				if (r.body.find("\"matchId\":\"ranked-flow16-disc-early\"") != std::string::npos)
+				{
+					BFG_CHECK(r.body.find("\"kind\":\"opponent_left\"") != std::string::npos);
+					BFG_CHECK(r.body.find("\"beforeStageSelect\":false") != std::string::npos);
+					BFG_CHECK(r.body.find("\"early\":true") != std::string::npos);
+					sawEarlyDisc = true;
+				}
+				else if (r.body.find("\"matchId\":\"ranked-flow16-disc-late\"") != std::string::npos)
+				{
+					BFG_CHECK(r.body.find("\"kind\":\"opponent_left\"") != std::string::npos);
+					BFG_CHECK(r.body.find("\"beforeStageSelect\":false") != std::string::npos);
+					BFG_CHECK(r.body.find("\"early\":false") != std::string::npos);
+					sawLateDisc = true;
+				}
+				else if (r.body.find("\"matchId\":\"ranked-flow16-local-lras\"") != std::string::npos)
+				{
+					BFG_CHECK(r.body.find("\"kind\":\"left\"") != std::string::npos);
+					BFG_CHECK(r.body.find("\"beforeStageSelect\":false") != std::string::npos);
+					BFG_CHECK(r.body.find("\"early\":false") != std::string::npos);
+					sawLocalLras = true;
+				}
+			}
+			BFG_CHECK(postLeaveCount == 3u); // proves duplicate peer-disc call was suppressed!
+			BFG_CHECK(sawEarlyDisc && sawLateDisc && sawLocalLras);
+		}
+
+		// 16d. Red/Blue strict team clamp in Team Battle room.
+		BFG_CHECK(BrawlOnlineCore::RoomCreate(false, true));
+		BFG_CHECK(BrawlOnlineCore::RoomSetTeamColor(1u));
+		BFG_CHECK(BrawlOnlineCore::GetRoomSnapshot().slots[0].team == 1u);
+		BFG_CHECK(BrawlOnlineCore::RoomSetTeamColor(2u));
+		BFG_CHECK(BrawlOnlineCore::GetRoomSnapshot().slots[0].team == 0u); // Green (2) wraps strictly to Red (0)
+		BFG_CHECK(BrawlOnlineCore::RoomLeave());
+
+		// 16e. Custom nametag filter + canonical Mii HUD / Results display name helper.
+		BFG_CHECK(smash4_online::filter_synced_custom_nametag("CLARK") == "CLARK");
+		BFG_CHECK(smash4_online::filter_synced_custom_nametag("Knight") == "Knight");
+		BFG_CHECK(smash4_online::filter_synced_custom_nametag("fuck") == "fuck");
+		BFG_CHECK(smash4_online::normalize_nametag_for_filter("Caf\xC3\xA9") == "cafe");
+		const std::array<uint8_t, 4> sp1111{ 0u, 0u, 0u, 0u };
+		BFG_CHECK(smash4_online::resolve_mii_hud_display_name(0u, sp1111, false) == "Mii BRAWLER");
+		BFG_CHECK(smash4_online::resolve_mii_hud_display_name(1u, sp1111, false) == "Mii SWORDFIGHTER");
+		BFG_CHECK(smash4_online::resolve_mii_hud_display_name(2u, sp1111, false) == "Mii GUNNER");
+		BFG_CHECK(smash4_online::resolve_mii_hud_display_name(0u, sp1111, true) == "BRAWL1111");
+
+		BrawlOnlineCore::Shutdown();
+		_putenv_s("FORGLORY_RANKED_API_URL", "");
+		stopHttp.store(true, std::memory_order_release);
+		httpThread.join();
+		::closesocket(httpListen);
+		ForGloryOnline::CoreBackend::SetActive(false);
+		fs::remove_all(tmpDir, ec);
+	}
 } // namespace
 
 int main()
 {
 	try
 	{
-		std::printf("[1/15] TestDynamicScratchArenaNo4xmOverlap...\n");
+		std::printf("[1/16] TestDynamicScratchArenaNo4xmOverlap...\n");
 		std::fflush(stdout);
 		TestDynamicScratchArenaNo4xmOverlap();
-		std::printf("[2/15] TestOnlineMenuChromeAndRankedDenialPolicy...\n");
+		std::printf("[2/16] TestOnlineMenuChromeAndRankedDenialPolicy...\n");
 		std::fflush(stdout);
 		TestOnlineMenuChromeAndRankedDenialPolicy();
-		std::printf("[3/15] TestForGloryCoreBackendContract...\n");
+		std::printf("[3/16] TestForGloryCoreBackendContract...\n");
 		std::fflush(stdout);
 		TestForGloryCoreBackendContract();
-		std::printf("[4/15] TestModRulesetAndSaveUnlockDiskWriteSanitizer...\n");
+		std::printf("[4/16] TestModRulesetAndSaveUnlockDiskWriteSanitizer...\n");
 		std::fflush(stdout);
 		TestModRulesetAndSaveUnlockDiskWriteSanitizer();
-		std::printf("[5/15] TestHardeningP0P1Invariants...\n");
+		std::printf("[5/16] TestHardeningP0P1Invariants...\n");
 		std::fflush(stdout);
 		TestHardeningP0P1Invariants();
-		std::printf("[6/15] TestStubbedRoomTransportAnd2v2Doubles...\n");
+		std::printf("[6/16] TestStubbedRoomTransportAnd2v2Doubles...\n");
 		std::fflush(stdout);
 		TestStubbedRoomTransportAnd2v2Doubles();
-		std::printf("[7/15] TestHostRoomSlotSyncAnd4xmRuleset...\n");
+		std::printf("[7/16] TestHostRoomSlotSyncAnd4xmRuleset...\n");
 		std::fflush(stdout);
 		TestHostRoomSlotSyncAnd4xmRuleset();
-		std::printf("[8/15] TestMiiReplayS4mtAndHandshakeBlob...\n");
+		std::printf("[8/16] TestMiiReplayS4mtAndHandshakeBlob...\n");
 		std::fflush(stdout);
 		TestMiiReplayS4mtAndHandshakeBlob();
-		std::printf("[9/15] TestRoomStageChoiceModes...\n");
+		std::printf("[9/16] TestRoomStageChoiceModes...\n");
 		std::fflush(stdout);
 		TestRoomStageChoiceModes();
-		std::printf("[10/15] TestCrossplayDigestV2PrngAndConfirmedChecksumFlush...\n");
+		std::printf("[10/16] TestCrossplayDigestV2PrngAndConfirmedChecksumFlush...\n");
 		std::fflush(stdout);
 		TestCrossplayDigestV2PrngAndConfirmedChecksumFlush();
-		std::printf("[11/15] TestSixAndEightPlayerTeamSetupAndHandover...\n");
+		std::printf("[11/16] TestSixAndEightPlayerTeamSetupAndHandover...\n");
 		std::fflush(stdout);
 		TestSixAndEightPlayerTeamSetupAndHandover();
-		std::printf("[12/15] TestFlow3StageTimerDirect2v2TwosAndRankedHttp...\n");
+		std::printf("[12/16] TestFlow3StageTimerDirect2v2TwosAndRankedHttp...\n");
 		std::fflush(stdout);
 		TestFlow3StageTimerDirect2v2TwosAndRankedHttp();
-		std::printf("[13/15] TestDiscordRichPresenceStatusParity...\n");
+		std::printf("[13/16] TestDiscordRichPresenceStatusParity...\n");
 		std::fflush(stdout);
 		TestDiscordRichPresenceStatusParity();
-		std::printf("[14/15] TestGcSlotMaskVpadUnpackAndDisconnectWatchdog...\n");
+		std::printf("[14/16] TestGcSlotMaskVpadUnpackAndDisconnectWatchdog...\n");
 		std::fflush(stdout);
 		TestGcSlotMaskVpadUnpackAndDisconnectWatchdog();
-		std::printf("[15/15] TestReplaySeedParityCapsAndPortMapping...\n");
+		std::printf("[15/16] TestReplaySeedParityCapsAndPortMapping...\n");
 		std::fflush(stdout);
 		TestReplaySeedParityCapsAndPortMapping();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 15 SUITES PASSED\n");
+		std::printf("[16/16] TestWave03RankedPeerDisconnectAndNametagFilter...\n");
+		std::fflush(stdout);
+		TestWave03RankedPeerDisconnectAndNametagFilter();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 16 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

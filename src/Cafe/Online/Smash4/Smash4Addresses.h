@@ -307,6 +307,8 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaLumenSetY = 0x03267F84u;
 	constexpr uint32_t kVaLumenSetScaleX = 0x03268164u;
 	constexpr uint32_t kVaLumenSetScaleY = 0x03268254u;
+	constexpr uint32_t kVaLumenSetAlpha = 0x03268434u;
+	constexpr uint32_t kVaBtn02Refresh = 0x028AD950u;
 	constexpr uint32_t kMovieClipDisplayListOff = 0xE4u;
 	constexpr uint32_t kMovieClipNeedsTimelineSyncOff = 0x15Au;
 	constexpr uint32_t kDisplayListTimelineVecOff = 0x28u;

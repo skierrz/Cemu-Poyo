@@ -157,7 +157,9 @@ namespace Smash4Online::Detail
 			g_panelLastWins.fill(0xFFFFu);
 			g_panelNametagObj.fill(0u);
 			g_panelLumenDoc = 0u;
+			g_panelTexts.fill({});
 			g_cssLastPanelOccMask = 0xFFu;
+			g_cssLastPanelClosedMask = 0xFFu;
 			g_cssLastPanelHidePromptMask = 0xFFu;
 			g_cssLastPanelWinVisMask = 0xFFu;
 			g_cssLast1v1HideP2 = -1;

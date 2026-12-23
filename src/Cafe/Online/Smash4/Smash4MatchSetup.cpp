@@ -3,6 +3,7 @@
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #include "smash4_online/mii_sync.h"
+#include "smash4_online/nametag_filter.h"
 #include "wiiunet/smash4/session_seed.h"
 #endif
 
@@ -197,7 +198,11 @@ namespace Smash4Online::Detail
 
 	void WriteUtf16BeNametag(uint32_t slotBase, const std::string& utf8) noexcept
 	{
-		if (utf8.empty())
+		std::string clean = utf8;
+#if defined(ENABLE_4GLORY_PLUGIN)
+		clean = smash4_online::filter_synced_custom_nametag(utf8);
+#endif
+		if (clean.empty())
 		{
 			WriteU8(slotBase + 0xE6u, 0u);
 			for (uint32_t i = 0; i < 11; ++i)
@@ -205,14 +210,37 @@ namespace Smash4Online::Detail
 			return;
 		}
 		WriteU8(slotBase + 0xE6u, 1u);
-		size_t outIdx = 0;
-		for (size_t i = 0; i < utf8.size() && outIdx < 10; ++i)
+		size_t outIdx = 0u;
+		for (size_t i = 0u; i < clean.size() && outIdx < 10u; )
 		{
-			const unsigned char ch = static_cast<unsigned char>(utf8[i]);
-			if (ch >= 0x20 && ch < 0x7F)
-				WriteBE16(slotBase + 0xE8u + static_cast<uint32_t>(outIdx++) * 2u, static_cast<uint16_t>(ch));
+			uint32_t cp = static_cast<unsigned char>(clean[i]);
+			if (cp < 0x80u)
+			{
+				++i;
+			}
+			else if ((cp & 0xE0u) == 0xC0u && i + 1u < clean.size())
+			{
+				cp = ((cp & 0x1Fu) << 6u) | (static_cast<unsigned char>(clean[i + 1u]) & 0x3Fu);
+				i += 2u;
+			}
+			else if ((cp & 0xF0u) == 0xE0u && i + 2u < clean.size())
+			{
+				cp = ((cp & 0x0Fu) << 12u) |
+				     ((static_cast<unsigned char>(clean[i + 1u]) & 0x3Fu) << 6u) |
+				     (static_cast<unsigned char>(clean[i + 2u]) & 0x3Fu);
+				i += 3u;
+			}
+			else
+			{
+				++i;
+				continue;
+			}
+			if (cp >= 0x20u && cp < 0x10000u && !(cp >= 0xD800u && cp <= 0xDFFFu))
+				WriteBE16(slotBase + 0xE8u + static_cast<uint32_t>(outIdx++) * 2u, static_cast<uint16_t>(cp));
 		}
-		for (; outIdx < 11; ++outIdx)
+		if (outIdx == 0u)
+			WriteU8(slotBase + 0xE6u, 0u);
+		for (; outIdx < 11u; ++outIdx)
 			WriteBE16(slotBase + 0xE8u + static_cast<uint32_t>(outIdx) * 2u, 0u);
 	}
 
@@ -630,7 +658,8 @@ namespace Smash4Online::Detail
 				for (size_t i = 0u; i < 4u; ++i)
 					slotSpecials[i] = std::min<uint8_t>(p.customSpecials[i], 2u);
 				const std::string hudName = smash4_online::resolve_mii_hud_display_name(
-					cls, slotSpecials, ForGloryOnline::Extensions::IsMiiMovesetNamesEnabled());
+					cls, slotSpecials,
+					ForGloryOnline::Extensions::IsMiiMovesetNamesEnabled());
 				WriteUtf16BeMiiName(mpBase, hudName);
 
 				bool fromPeerAppBlob = false;
@@ -922,8 +951,9 @@ namespace Smash4Online::Detail
 		s.bgmId = 0xFF;
 		s.stockCount = inRoom ? rules.stocks : defStocks;
 		s.timeMinutes = inRoom ? rules.timeMinutes : defMins;
-		s.teamBattle = ho.teamBattle || (inRoom && (rm.teamsMode != BrawlOnlineCore::RoomTeamsMode::Ffa));
-		s.teamAttack = inRoom ? rules.teamAttack : (ho.teamBattle ? ho.teamAttack : defTeamAtk);
+		const bool isTwosQueue = (!inRoom && ho.mode == BrawlOnlineCore::SearchMode::Twos);
+		s.teamBattle = isTwosQueue || ho.teamBattle || (inRoom && (rm.teamsMode != BrawlOnlineCore::RoomTeamsMode::Ffa));
+		s.teamAttack = inRoom ? rules.teamAttack : (s.teamBattle ? ho.teamAttack : defTeamAtk);
 		if (inRoom)
 		{
 			s.pauseEnabled = rules.pauseNormal;
@@ -962,7 +992,12 @@ namespace Smash4Online::Detail
 				humanMask |= static_cast<uint8_t>(1u << p.slot);
 			if (s.teamBattle)
 			{
-				if (p.team < 4u)
+				if (isTwosQueue)
+				{
+					// 2v2 Unranked queue strictly enforces Red (0) vs Blue (1) ONLY (zero Green team allowed).
+					dst.teamId = (p.team <= 1u) ? p.team : static_cast<uint8_t>(p.slot & 1);
+				}
+				else if (p.team < 4u)
 					dst.teamId = p.team;
 				else if (inRoom && p.slot < static_cast<int>(rm.slots.size()))
 					dst.teamId = rm.slots[p.slot].team;
@@ -1002,7 +1037,22 @@ namespace Smash4Online::Detail
 				dst.padSlot = static_cast<int8_t>(9 + p.slot);
 			else
 				dst.padSlot = (p.slot == 0) ? 0 : static_cast<int8_t>(p.slot + 1); // 0=VPAD0, 2..4=KPAD0..2
-			dst.nametag = !p.displayName.empty() ? p.displayName : (!liveTag.empty() && p.isLocal ? liveTag : p.connectCode);
+			dst.displayName = !p.displayName.empty() ? p.displayName : p.connectCode;
+			dst.connectCode = p.connectCode;
+			// Leave overhead nametag empty ("") so Smash 4 natively renders P1/P2/P3/P4 unless
+			// the player explicitly selected a local Smash 4 custom nametag on CSS (filtered).
+			if (p.isLocal && !liveTag.empty())
+			{
+#if defined(ENABLE_4GLORY_PLUGIN)
+				dst.nametag = smash4_online::filter_synced_custom_nametag(liveTag);
+#else
+				dst.nametag = liveTag;
+#endif
+			}
+			else
+			{
+				dst.nametag.clear();
+			}
 		}
 		g_activeHumanSlotMask.store(humanMask, std::memory_order_release);
 		return s;

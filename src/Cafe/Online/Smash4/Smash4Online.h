@@ -43,7 +43,9 @@ namespace Smash4Online
 		uint8_t teamId = 0;        // 0..3
 		uint8_t cpuLevel = 0;
 		int8_t padSlot = -1;       // 0..7 for human pads
-		std::string nametag;       // UTF-8 up to 10 chars (converted to UTF-16BE)
+		std::string nametag;       // Optional local Smash 4 custom nametag (UTF-8 up to 10 chars; empty -> native P1/P2)
+		std::string displayName;   // 4Glory online display name (rendered under percent HUD & SSS)
+		std::string connectCode;   // 4Glory online connect code (e.g. ABCD#123)
 		bool hasKeyConfig = false;
 		std::array<uint8_t, 60> keyConfig{};
 		bool hasMii = false;
@@ -140,7 +142,7 @@ namespace Smash4Online
 	enum class CodePromptKind : uint8_t
 	{
 		None = 0,
-		WithFriendsMenu = 1,   // 4-choice selector: Direct 1v1 / Create Room / Join Room / Direct 2v2
+		WithFriendsMenu = 1,   // 3-choice selector: Direct 1v1 / Create Room / Join Room
 		DirectConnectCode = 2, // Controller-driven keypad for opponent connect code (e.g. ABCD#123)
 		JoinRoomCode = 3,      // Controller-driven keypad for 4-letter room code (BCDFGHJKLMNPQRSTVWXZ)
 		RoomRulesModal = 4,    // Host/guest Room Rules & Set Format modal (6 tabs: RULES/MORE/MATCH/STAGES/ITEMS/LOCAL)
@@ -247,6 +249,17 @@ namespace Smash4Online
 		uint16_t setWinsP2 = 0;
 		bool peerDisconnected = false;
 		int disconnectCountdownFrames = 0;
+		struct HudPlayerBadge
+		{
+			bool active = false;
+			uint8_t slot = 0;
+			uint8_t teamId = 0;
+			bool isTeamBattle = false;
+			std::string displayName;
+			std::string connectCode;
+		};
+		std::array<HudPlayerBadge, 8> matchHudPlayers{};
+		uint8_t matchHudPlayerCount = 0;
 
 		// Controller-driven modal state (With Friends / Keypad / Room Rules / Ranked Ping Check)
 		CodePromptKind codePrompt = CodePromptKind::None;
@@ -353,7 +366,7 @@ namespace Smash4Online
 	void FilterGCAdapterPorts(std::array<GameCube::PadStatus, GameCube::kNumPorts>& ports);
 
 	void OpenCodePrompt(CodePromptKind kind);
-	void ChooseWithFriendsOption(int optionIndex); // 0=Direct 1v1, 1=Create Room, 2=Join Room, 3=Direct 2v2
+	void ChooseWithFriendsOption(int optionIndex); // 0=Direct 1v1, 1=Create Room, 2=Join Room
 	void SetKeypadText(const std::string& text);
 	void KeypadAppendChar(char ch);
 	void KeypadBackspace();
