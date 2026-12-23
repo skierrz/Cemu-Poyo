@@ -167,6 +167,13 @@ namespace nn::hpad
 			out.error = 0;
 		}
 
+		bool IsAdapter0Active() noexcept
+		{
+			return nsyshid::GameCubeAdapterDevice::IsEmulationEnabled() ||
+			       ((Rollback::IsNetConnected() || Rollback::IsSessionRunning()) &&
+			        ((Rollback::GetNetActiveSlotMask() & Rollback::GetGCModeSlotMask() & 0x0Fu) != 0u));
+		}
+
 		bool IsAdapter1RollbackActive() noexcept
 		{
 			return (Rollback::IsNetConnected() || Rollback::IsSessionRunning()) &&
@@ -192,7 +199,7 @@ namespace nn::hpad
 				}
 			}
 
-			const bool adapter0Connected = nsyshid::GameCubeAdapterDevice::IsEmulationEnabled();
+			const bool adapter0Connected = IsAdapter0Active();
 			const bool adapter1Connected = IsAdapter1RollbackActive();
 
 			// Notify GGGG connect & power supply state transitions.
@@ -319,7 +326,7 @@ namespace nn::hpad
 			FillHPADStatus(chan, rbPad, buffers[0]);
 			return 1;
 		}
-		if (ggggChan != 0 || !nsyshid::GameCubeAdapterDevice::IsEmulationEnabled())
+		if (ggggChan != 0 || !IsAdapter0Active())
 			return 0;
 
 		if (!nsyshid::GameCubeAdapterDevice::IsLiveSubframeRingAllowed())
@@ -462,7 +469,7 @@ namespace nn::hpad
 
 		Rollback::EnsureWritable(status, sizeof(HPADGGGGStatus));
 		const bool active = (ggggChan == 0)
-			? nsyshid::GameCubeAdapterDevice::IsEmulationEnabled()
+			? IsAdapter0Active()
 			: IsAdapter1RollbackActive();
 		status->connected = active ? 1u : 0u;
 		status->powerSupplyConnected = active ? 1u : 0u;

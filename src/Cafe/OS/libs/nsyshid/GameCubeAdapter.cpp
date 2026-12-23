@@ -42,9 +42,20 @@ namespace nsyshid
 		bool g_hpadHookInstalled = false;
 		std::atomic<GameCubeAdapterDevice::NetReportHook> g_netReportHook{nullptr};
 
+		bool IsPhysicalGcUsbDisabledByEnv() noexcept
+		{
+			if (const char* e = std::getenv("CEMU_GC_ADAPTER"); e && e[0] == '0')
+				return true;
+			if (const char* e = std::getenv("SM4SHNET_GC_USB"); e && e[0] == '0')
+				return true;
+			return false;
+		}
+
 		void SyncProviderReportHookLocked()
 		{
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
+			if (IsPhysicalGcUsbDisabledByEnv())
+				return;
 			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
 			{
 				auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
@@ -309,6 +320,10 @@ namespace nsyshid
 
 	bool GameCubeAdapterDevice::IsEmulationEnabled()
 	{
+		// Guarantee identical nsyshid WUP-028 & BaseSnapshot topology across peers during Smash 4 Online / Netplay,
+		// even when CEMU_GC_ADAPTER=0 / SM4SHNET_GC_USB=0 isolates physical host USB!
+		if (OnlinePlugin::IsGameplayRollbackEnabled() || Rollback::IsNetEnabled())
+			return true;
 		if (const char* e = std::getenv("CEMU_GC_ADAPTER"); e && e[0] == '0')
 			return false;
 		if (GetConfig().emulated_usb_devices.emulate_gamecube_adapter)
@@ -323,16 +338,16 @@ namespace nsyshid
 			return true;
 		if (const char* e = std::getenv("CEMU_GC_P1_SCRIPT"); e && e[0])
 			return true;
-		// Guarantee identical nsyshid WUP-028 & BaseSnapshot topology across peers during Smash 4 Online / Netplay!
-		if (OnlinePlugin::IsGameplayRollbackEnabled() || Rollback::IsNetEnabled())
-			return true;
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
 		// Auto-attach emulated WUP-028 if a physical USB GameCube adapter is currently connected.
-		if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+		if (!IsPhysicalGcUsbDisabledByEnv())
 		{
-			auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
-			if (prov->is_connected(0))
-				return true;
+			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+			{
+				auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
+				if (prov->is_connected(0))
+					return true;
+			}
 		}
 #endif
 		return false;
@@ -357,15 +372,18 @@ namespace nsyshid
 	uint32 GameCubeAdapterDevice::DetectFirstConnectedPhysicalPort()
 	{
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
-		if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+		if (!IsPhysicalGcUsbDisabledByEnv())
 		{
-			auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
-			if (prov->is_connected(0))
+			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
 			{
-				for (uint32 p = 0; p < GameCube::kNumPorts; ++p)
+				auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
+				if (prov->is_connected(0))
 				{
-					if (prov->device_connected(0, p))
-						return p;
+					for (uint32 p = 0; p < GameCube::kNumPorts; ++p)
+					{
+						if (prov->device_connected(0, p))
+							return p;
+					}
 				}
 			}
 		}
@@ -509,6 +527,8 @@ namespace nsyshid
 	                                               const GameCube::PadStatus& status,
 	                                               GameCube::Clock::time_point timestamp)
 	{
+		if (IsPhysicalGcUsbDisabledByEnv())
+			return;
 		const NetReportHook netHook = g_netReportHook.load(std::memory_order_acquire);
 		const bool pushRing = (adapter_index == 0u && port < GameCube::kNumPorts && IsLiveSubframeRingAllowed());
 		if (!pushRing && !netHook)
@@ -544,29 +564,32 @@ namespace nsyshid
 			return false;
 
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
-		if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+		if (!IsPhysicalGcUsbDisabledByEnv())
 		{
-			auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
-			if (prov->is_connected(0))
+			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
 			{
-				if (prov->device_connected(0, port))
+				auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
+				if (prov->is_connected(0))
 				{
-					GameCube::PadStatus raw = prov->input(0, port);
-					if (!raw.IsConnected())
-						return false;
-					const GameCube::PadStatus orig = prov->origin(0, port).value_or(GameCube::PadStatus::Neutral());
-					NormalizeLocalPhysicalPad(raw, orig);
-					outPad = raw;
-					return true;
-				}
-				// PhobGCC / rectangle all-zero boot-frame rejection: do not fall back to a
-				// mapped controller while physical port is booting; propagate bootZeroInvalid
-				// so nn_hpad HPADRead reports retail error = -6.
-				if (prov->peek(0, port).bootZeroInvalid)
-				{
-					outPad = GameCube::PadStatus{};
-					outPad.bootZeroInvalid = true;
-					return true;
+					if (prov->device_connected(0, port))
+					{
+						GameCube::PadStatus raw = prov->input(0, port);
+						if (!raw.IsConnected())
+							return false;
+						const GameCube::PadStatus orig = prov->origin(0, port).value_or(GameCube::PadStatus::Neutral());
+						NormalizeLocalPhysicalPad(raw, orig);
+						outPad = raw;
+						return true;
+					}
+					// PhobGCC / rectangle all-zero boot-frame rejection: do not fall back to a
+					// mapped controller while physical port is booting; propagate bootZeroInvalid
+					// so nn_hpad HPADRead reports retail error = -6.
+					if (prov->peek(0, port).bootZeroInvalid)
+					{
+						outPad = GameCube::PadStatus{};
+						outPad.bootZeroInvalid = true;
+						return true;
+					}
 				}
 			}
 		}
@@ -604,10 +627,13 @@ namespace nsyshid
 		{
 			m_pollingActive.store(false, std::memory_order_release);
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
-			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+			if (!IsPhysicalGcUsbDisabledByEnv())
 			{
-				auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
-				prov->reset_rumble(0);
+				if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+				{
+					auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
+					prov->reset_rumble(0);
+				}
 			}
 #endif
 		}
@@ -680,7 +706,7 @@ namespace nsyshid
 		if (port >= GameCube::kNumPorts)
 			return;
 		// Never buzz physical hardware motors during rollback re-simulation or automated/scripted runs.
-		if (ShouldSuppressHostRumble())
+		if (IsPhysicalGcUsbDisabledByEnv() || ShouldSuppressHostRumble())
 			return;
 		if (Rollback::IsNetConnected() && !Rollback::ShouldDeliverHostRumbleForSlot(static_cast<int>(port)))
 			return;
@@ -703,7 +729,7 @@ namespace nsyshid
 
 	void GameCubeAdapterDevice::SyncHostRumbleFromState()
 	{
-		if (ShouldSuppressHostRumble())
+		if (IsPhysicalGcUsbDisabledByEnv() || ShouldSuppressHostRumble())
 			return;
 		auto dev = GetActiveGameCubeAdapter();
 		if (!dev)
@@ -744,6 +770,8 @@ namespace nsyshid
 	void GameCubeAdapterDevice::StopAllHostRumble()
 	{
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
+		if (IsPhysicalGcUsbDisabledByEnv())
+			return;
 		if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
 		{
 			auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
@@ -792,7 +820,7 @@ namespace nsyshid
 					m_rumbleState[i] = data[1 + i];
 			}
 			// Never buzz physical hardware motors during rollback re-simulation or automated/scripted runs.
-			if (ShouldSuppressHostRumble())
+			if (IsPhysicalGcUsbDisabledByEnv() || ShouldSuppressHostRumble())
 				return;
 
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
@@ -841,11 +869,14 @@ namespace nsyshid
 		// Match real WUP-028 125 Hz (8ms) cadence, or faster (~2ms) if an overclocked physical adapter is active.
 		int sleepMs = 8;
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
-		if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+		if (!IsPhysicalGcUsbDisabledByEnv())
 		{
-			auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
-			if (prov->is_connected(0) && prov->get_poll_rate(0) > 200.0)
-				sleepMs = 2;
+			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+			{
+				auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
+				if (prov->is_connected(0) && prov->get_poll_rate(0) > 200.0)
+					sleepMs = 2;
+			}
 		}
 #endif
 		std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
