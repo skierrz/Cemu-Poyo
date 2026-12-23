@@ -37,8 +37,8 @@ namespace Smash4Online::Detail
 
 	bool IsDisabledOnlineButtonId(uint32_t btnId) noexcept
 	{
-		// MenuViewWifiScene unsupported Nintendo Online tiles:
-		// 15=Spectate, 16=Share, 17=Online Events, 18=Tourney, 19=Events, 20=Internet Options.
+		// Verified USA v304 MenuViewWifiScene unsupported Nintendo Online tiles (0x02C8CDDC..0x02C8CE40):
+		// 15=Conquest/Events, 16=Tourney, 17=Spectate, 18/19=Internet Options, 20=Share.
 		return btnId >= 15u && btnId <= 20u;
 	}
 
@@ -265,6 +265,56 @@ namespace Smash4Online::Detail
 		ctx.gpr[5] = savedR5;
 	}
 
+	static void CancelMenuViewDecisionAndFade(PoyoBridge::GuestHookContext& ctx, uint32_t viewThis) noexcept
+	{
+		// Clear MenuViewBase::pendingActionId (+0x138) and reset MenuLayoutController back to its
+		// exact active idle input state (0x0299F7A0, verified from 0x0299FAB8-0x0299FAD4).
+		// Must clear ctrl+72 (isFinished), ctrl+73 (isCancelling), AND ctrl+74 (isDecided)
+		// so MenuViewBase::update does not mistake (72=1, 74=0) for a B-cancel!
+		WriteBE32(viewThis + 0x138u, 0u);
+		const uint32_t ctrl = ReadBE32(viewThis + 0x228u);
+		if (ctrl >= 0x10000000u && memory_isAddressRangeAccessible(ctrl + 100u, 4u))
+		{
+			WriteU8(ctrl + 72u, 0u);
+			WriteU8(ctrl + 73u, 0u);
+			WriteU8(ctrl + 74u, 0u);
+			WriteBE16(ctrl + 92u, 0u);
+			WriteBE16(ctrl + 94u, 0xFFFFu);
+			WriteBE32(ctrl + 96u, 0x0299F7A0u);
+		}
+		// Belt-and-suspenders: if MenuViewBase::update (0x029ABE7C) already started FadeManager::StartFadeOut
+		// (0x03023B18 -> state=1) on a scene-transition tile like Internet Options, cancel it immediately
+		// via FadeManager::StartFadeInImmediate (0x03023AE8 -> state=0) so the screen never stays black.
+		constexpr uint32_t kVaFadeManagerPtr = 0x102F704Cu;
+		constexpr uint32_t kVaFadeManagerFadeInImmediate = 0x03023AE8u;
+		if (memory_isAddressRangeAccessible(kVaFadeManagerPtr, 4u))
+		{
+			const uint32_t fadeMgr = ReadBE32(kVaFadeManagerPtr);
+			if (fadeMgr >= 0x10000000u && memory_isAddressRangeAccessible(fadeMgr + 12u, 4u) &&
+			    ReadBE32(fadeMgr + 8u) == 1u)
+			{
+				const uint32_t sr3 = ctx.gpr[3];
+				const uint32_t sr4 = ctx.gpr[4];
+				const uint32_t sr5 = ctx.gpr[5];
+				const uint32_t sr6 = ctx.gpr[6];
+				PoyoBridge::CallGuest(ctx, kVaFadeManagerFadeInImmediate, fadeMgr);
+				ctx.gpr[3] = sr3;
+				ctx.gpr[4] = sr4;
+				ctx.gpr[5] = sr5;
+				ctx.gpr[6] = sr6;
+			}
+		}
+	}
+
+	bool ShouldKeepMenuOpenOnClick(uint32_t vtable, uint32_t globalButtonId) noexcept;
+	bool TryHandleInPlaceMenuDecision(PoyoBridge::GuestHookContext& ctx,
+	                                  uint32_t viewThis,
+	                                  uint32_t vtable,
+	                                  uint32_t slot,
+	                                  uint32_t buttonCount,
+	                                  uint32_t globalButtonId,
+	                                  uint32_t localActionId) noexcept;
+
 	PoyoBridge::GuestHookAction HookMenuViewUpdate(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		const uint32_t viewThis = ctx.gpr[3];
@@ -276,6 +326,36 @@ namespace Smash4Online::Detail
 		}
 		if (vtbl == 0x1010F20Cu && !IsForGloryMode())
 			HideDisabledWifiMenuTiles(ctx, viewThis);
+		// Pre-intercept in-place/blocked A-decide clicks BEFORE MenuViewBase::update (0x029ABE5C..0x029ABE7C)
+		// calls FadeManager::StartFadeOut (0x03023B18) on scene-transition tiles (e.g. Internet Options
+		// btnId=18/19), preventing the screen from fading to permanent black while keeping the menu alive.
+		if (viewThis >= 0x10000000u && memory_isAddressRangeAccessible(viewThis + 0x228u, 4u))
+		{
+			const uint32_t ctrl = ReadBE32(viewThis + 0x228u);
+			if (ctrl >= 0x10000000u && memory_isAddressRangeAccessible(ctrl + 75u, 1u) &&
+			    ReadBE32(ctrl + 0x20u) <= 3u && ReadU8(ctrl + 72u) != 0u && ReadU8(ctrl + 74u) != 0u)
+			{
+				const uint32_t buttonCount = ReadBE32(viewThis + 0x144u);
+				const uint32_t savedR3 = ctx.gpr[3];
+				const uint32_t savedR4 = ctx.gpr[4];
+				const uint32_t slotPtr = PoyoBridge::CallGuest(ctx, 0x0299F514u, ctrl);
+				ctx.gpr[3] = savedR3;
+				ctx.gpr[4] = savedR4;
+				const uint32_t slot = (slotPtr >= 0x10000000u && memory_isAddressRangeAccessible(slotPtr, 4u))
+					? (ReadBE32(slotPtr) & 0xFFu)
+					: 0xFFu;
+				const uint32_t globalButtonId = (slot < buttonCount && slot < 16u)
+					? ReadBE32(viewThis + 0x1E8u + slot * 4u)
+					: 0u;
+				if (ShouldKeepMenuOpenOnClick(vtbl, globalButtonId))
+				{
+					const uint32_t localActionId = (slot < buttonCount && slot < 16u)
+						? ReadBE32(viewThis + 0x148u + slot * 4u)
+						: 0u;
+					(void)TryHandleInPlaceMenuDecision(ctx, viewThis, vtbl, slot, buttonCount, globalButtonId, localActionId);
+				}
+			}
+		}
 		if (g_pendingMenuViewExit.exchange(false, std::memory_order_acq_rel))
 		{
 			if (viewThis >= 0x10000000u && memory_isAddressRangeAccessible(viewThis + 0x228u, 4))
@@ -363,6 +443,110 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
+	bool TryHandleInPlaceMenuDecision(PoyoBridge::GuestHookContext& ctx,
+	                                  uint32_t viewThis,
+	                                  uint32_t vtable,
+	                                  uint32_t slot,
+	                                  uint32_t buttonCount,
+	                                  uint32_t globalButtonId,
+	                                  uint32_t localActionId) noexcept
+	{
+		std::string curScene = GetCurrentSceneName();
+		cemuLog_log(LogType::Force, "[Smash4OnlineUI] MenuViewBase::onDecideSlot(scene='{}', vtbl=0x{:08x}, btnId={}, actionId={}, slot={}/{})",
+			curScene, vtable, globalButtonId, localActionId, slot, buttonCount);
+
+		// Ignore underlying menu clicks while a BrawlOnline modal prompt is open.
+		{
+			std::lock_guard lk(g_mtx);
+			if (g_codePrompt != CodePromptKind::None)
+			{
+				CancelMenuViewDecisionAndFade(ctx, viewThis);
+				return true;
+			}
+		}
+
+		// 1. 4Glory Wave 1 queue gate (in-place Ranked denial when FORGLORY_RANKED_ENABLED != 1,
+		//    mod public-queue gate, and retail "Coming soon!" dead-tile notice popups with zero softlock).
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+		{
+			std::string gateNotice;
+			const auto pol = ForGloryOnline::Extensions::GetWave1QueueGatePolicy();
+			if (ForGloryOnline::Extensions::EvaluateOnlineMenuButtonClick(vtable, globalButtonId, pol, gateNotice) ==
+			    ForGloryOnline::Extensions::OnlineMenuClickOutcome::BlockedWithPopup)
+			{
+				CancelMenuViewDecisionAndFade(ctx, viewThis);
+				g_pendingCssSfx.store(3u, std::memory_order_release);
+				QueueNativePopup(0u, gateNotice, 0u, NativePopupPurpose::OnlineMenuNotice);
+				{
+					std::lock_guard lk(g_mtx);
+					++g_disabledBtnBlockHits;
+					g_onlineMenuBlockedNotice = true;
+					g_onlineMenuBannerText = gateNotice;
+					g_onlineMenuBannerUntil = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+				}
+				cemuLog_log(LogType::Force, "[Smash4OnlineUI] 4Glory in-place menu gate blocked vtbl=0x{:08x} btnId={}: {}",
+					vtable, globalButtonId, gateNotice);
+				return true;
+			}
+		}
+#endif
+
+		// 1b. Block disabled/non-working options on MenuViewWifiScene (Conquest, Tourney, Spectate, Internet Options, Share).
+		if (vtable == 0x1010F20Cu && IsDisabledOnlineButtonId(globalButtonId))
+		{
+			CancelMenuViewDecisionAndFade(ctx, viewThis);
+			{
+				std::lock_guard lk(g_mtx);
+				++g_disabledBtnBlockHits;
+			}
+			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Blocked disabled Online button btnId={} on MenuViewWifiScene", globalButtonId);
+			return true;
+		}
+
+		// 2. With Friends (btnId=13 on MenuViewWifiScene): skip unnecessary "One Player / Two Players"
+		//    AND dead Wii U Friend List -> open BrawlOnline With Friends selector (Direct 1v1 / Create Room / Join Room).
+		if (vtable == 0x1010F20Cu && globalButtonId == 13u)
+		{
+			CancelMenuViewDecisionAndFade(ctx, viewThis);
+			std::string blockBanner;
+			if (ShouldBlockOnlineMenuAction(blockBanner))
+			{
+				g_pendingCssSfx.store(3u, std::memory_order_release);
+				QueueNativePopup(0u, blockBanner, 0u, NativePopupPurpose::OnlineMenuNotice);
+				std::lock_guard lk(g_mtx);
+				g_onlineMenuBlockedNotice = true;
+				g_onlineMenuBannerText = blockBanner;
+				g_onlineMenuBannerUntil = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+				cemuLog_log(LogType::Force, "[Smash4OnlineUI] Blocked With Friends (btnId=13): {}", blockBanner);
+				return true;
+			}
+			cemuLog_log(LogType::Force, "[Smash4OnlineUI] With Friends (btnId=13) -> opening {} With Friends menu (Direct 1v1 / Create Room / Join Room)", BrandName());
+			OpenCodePrompt(CodePromptKind::WithFriendsMenu);
+			return true;
+		}
+
+		// 3/4 blocked-login in-place check for For Fun (btnId=23) / For Glory (btnId=24)
+		if (vtable == 0x1010F05Cu && (globalButtonId == 23u || globalButtonId == 24u))
+		{
+			std::string blockBanner;
+			if (ShouldBlockOnlineMenuAction(blockBanner))
+			{
+				CancelMenuViewDecisionAndFade(ctx, viewThis);
+				g_pendingCssSfx.store(3u, std::memory_order_release);
+				QueueNativePopup(0u, blockBanner, 0u, NativePopupPurpose::OnlineMenuNotice);
+				std::lock_guard lk(g_mtx);
+				g_onlineMenuBlockedNotice = true;
+				g_onlineMenuBannerText = blockBanner;
+				g_onlineMenuBannerUntil = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+				cemuLog_log(LogType::Force, "[Smash4OnlineUI] Blocked Online queue button (btnId={}): {}", globalButtonId, blockBanner);
+				return true;
+			}
+		}
+
+		return false;
+	}
+
 	PoyoBridge::GuestHookAction HookMenuDecideSlot(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		const uint32_t viewThis = ctx.gpr[3];
@@ -378,27 +562,9 @@ namespace Smash4Online::Detail
 		const uint32_t localActionId = (slot < buttonCount && slot < 16u)
 			? ReadBE32(viewThis + 0x148u + slot * 4u)
 			: 0u;
-		std::string curScene = GetCurrentSceneName();
-		cemuLog_log(LogType::Force, "[Smash4OnlineUI] MenuViewBase::onDecideSlot(scene='{}', vtbl=0x{:08x}, btnId={}, actionId={}, slot={}/{})",
-			curScene, vtable, globalButtonId, localActionId, slot, buttonCount);
 
-		auto cancelAndKeepMenuIdle = [&]() {
-			// Clear MenuViewBase::pendingActionId (+0x138) and reset MenuLayoutController back to its
-			// exact active idle input state (0x0299F7A0, verified from 0x0299FAB8-0x0299FAD4).
-			// Must clear ctrl+72 (isFinished), ctrl+73 (isCancelling), AND ctrl+74 (isDecided)
-			// so MenuViewBase::update does not mistake (72=1, 74=0) for a B-cancel!
-			WriteBE32(viewThis + 0x138u, 0u);
-			const uint32_t ctrl = ReadBE32(viewThis + 0x228u);
-			if (ctrl >= 0x10000000u)
-			{
-				WriteU8(ctrl + 72u, 0u);
-				WriteU8(ctrl + 73u, 0u);
-				WriteU8(ctrl + 74u, 0u);
-				WriteBE16(ctrl + 92u, 0u);
-				WriteBE16(ctrl + 94u, 0xFFFFu);
-				WriteBE32(ctrl + 96u, 0x0299F7A0u);
-			}
-		};
+		if (TryHandleInPlaceMenuDecision(ctx, viewThis, vtable, slot, buttonCount, globalButtonId, localActionId))
+			return PoyoBridge::GuestHookAction::Return;
 
 		auto cancelWithoutReopen = [&]() {
 			WriteBE32(viewThis + 0x138u, 0u);
@@ -411,94 +577,10 @@ namespace Smash4Online::Detail
 			}
 		};
 
-		// Ignore underlying menu clicks while a BrawlOnline modal prompt is open.
-		{
-			std::lock_guard lk(g_mtx);
-			if (g_codePrompt != CodePromptKind::None)
-			{
-				cancelAndKeepMenuIdle();
-				return PoyoBridge::GuestHookAction::Return;
-			}
-		}
-
-		// 1. 4Glory Wave 1 queue gate (in-place Ranked denial when FORGLORY_RANKED_ENABLED != 1,
-		//    mod public-queue gate, and retail "Coming soon!" dead-tile notice popups with zero softlock).
-#if defined(ENABLE_4GLORY_PLUGIN)
-		if (IsForGloryMode())
-		{
-			std::string gateNotice;
-			const auto pol = ForGloryOnline::Extensions::GetWave1QueueGatePolicy();
-			if (ForGloryOnline::Extensions::EvaluateOnlineMenuButtonClick(vtable, globalButtonId, pol, gateNotice) ==
-			    ForGloryOnline::Extensions::OnlineMenuClickOutcome::BlockedWithPopup)
-			{
-				cancelAndKeepMenuIdle();
-				g_pendingCssSfx.store(3u, std::memory_order_release);
-				QueueNativePopup(0u, gateNotice, 0u, NativePopupPurpose::OnlineMenuNotice);
-				{
-					std::lock_guard lk(g_mtx);
-					++g_disabledBtnBlockHits;
-					g_onlineMenuBlockedNotice = true;
-					g_onlineMenuBannerText = gateNotice;
-					g_onlineMenuBannerUntil = std::chrono::steady_clock::now() + std::chrono::seconds(4);
-				}
-				cemuLog_log(LogType::Force, "[Smash4OnlineUI] 4Glory in-place menu gate blocked vtbl=0x{:08x} btnId={}: {}",
-					vtable, globalButtonId, gateNotice);
-				return PoyoBridge::GuestHookAction::Return;
-			}
-		}
-#endif
-
-		// 1b. Block disabled/non-working options on MenuViewWifiScene (Spectate, Share, Events, Internet Options).
-		if (vtable == 0x1010F20Cu && IsDisabledOnlineButtonId(globalButtonId))
-		{
-			cancelAndKeepMenuIdle();
-			{
-				std::lock_guard lk(g_mtx);
-				++g_disabledBtnBlockHits;
-			}
-			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Blocked disabled Online button btnId={} on MenuViewWifiScene", globalButtonId);
-			return PoyoBridge::GuestHookAction::Return;
-		}
-
-		// 2. With Friends (btnId=13 on MenuViewWifiScene): skip unnecessary "One Player / Two Players"
-		//    AND dead Wii U Friend List -> open BrawlOnline With Friends selector (Direct 1v1 / Create Room / Join Room).
-		if (vtable == 0x1010F20Cu && globalButtonId == 13u)
-		{
-			cancelAndKeepMenuIdle();
-			std::string blockBanner;
-			if (ShouldBlockOnlineMenuAction(blockBanner))
-			{
-				g_pendingCssSfx.store(3u, std::memory_order_release);
-				QueueNativePopup(0u, blockBanner, 0u, NativePopupPurpose::OnlineMenuNotice);
-				std::lock_guard lk(g_mtx);
-				g_onlineMenuBlockedNotice = true;
-				g_onlineMenuBannerText = blockBanner;
-				g_onlineMenuBannerUntil = std::chrono::steady_clock::now() + std::chrono::seconds(4);
-				cemuLog_log(LogType::Force, "[Smash4OnlineUI] Blocked With Friends (btnId=13): {}", blockBanner);
-				return PoyoBridge::GuestHookAction::Return;
-			}
-			cemuLog_log(LogType::Force, "[Smash4OnlineUI] With Friends (btnId=13) -> opening {} With Friends menu (Direct 1v1 / Create Room / Join Room)", BrandName());
-			OpenCodePrompt(CodePromptKind::WithFriendsMenu);
-			return PoyoBridge::GuestHookAction::Return;
-		}
-
 		// 3. With Anyone -> For Fun (btnId=23 on MenuViewWifiOtherScene, vtbl=0x1010F05C):
 		//    Skip unnecessary Smash / Team Smash sub-screen -> jump IMMEDIATELY to Unranked 1v1 CSS (IDLE until START)!
 		if (vtable == 0x1010F05Cu && globalButtonId == 23u)
 		{
-			std::string blockBanner;
-			if (ShouldBlockOnlineMenuAction(blockBanner))
-			{
-				cancelAndKeepMenuIdle();
-				g_pendingCssSfx.store(3u, std::memory_order_release);
-				QueueNativePopup(0u, blockBanner, 0u, NativePopupPurpose::OnlineMenuNotice);
-				std::lock_guard lk(g_mtx);
-				g_onlineMenuBlockedNotice = true;
-				g_onlineMenuBannerText = blockBanner;
-				g_onlineMenuBannerUntil = std::chrono::steady_clock::now() + std::chrono::seconds(4);
-				cemuLog_log(LogType::Force, "[Smash4OnlineUI] Blocked For Fun (btnId=23): {}", blockBanner);
-				return PoyoBridge::GuestHookAction::Return;
-			}
 			cancelWithoutReopen();
 			WriteBE32(kVaGlobalModeId, 0x01u);
 			{
@@ -530,19 +612,6 @@ namespace Smash4Online::Detail
 		//    Skip unnecessary Smash / Team Smash / 1-on-1 / Records sub-screen -> jump IMMEDIATELY to Ranked 1v1 CSS (IDLE until START)!
 		if (vtable == 0x1010F05Cu && globalButtonId == 24u)
 		{
-			std::string blockBanner;
-			if (ShouldBlockOnlineMenuAction(blockBanner))
-			{
-				cancelAndKeepMenuIdle();
-				g_pendingCssSfx.store(3u, std::memory_order_release);
-				QueueNativePopup(0u, blockBanner, 0u, NativePopupPurpose::OnlineMenuNotice);
-				std::lock_guard lk(g_mtx);
-				g_onlineMenuBlockedNotice = true;
-				g_onlineMenuBannerText = blockBanner;
-				g_onlineMenuBannerUntil = std::chrono::steady_clock::now() + std::chrono::seconds(4);
-				cemuLog_log(LogType::Force, "[Smash4OnlineUI] Blocked For Glory (btnId=24): {}", blockBanner);
-				return PoyoBridge::GuestHookAction::Return;
-			}
 			cancelWithoutReopen();
 			WriteBE32(kVaGlobalModeId, 0x01u);
 			{

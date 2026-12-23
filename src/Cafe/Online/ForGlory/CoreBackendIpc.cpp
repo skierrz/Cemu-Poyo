@@ -131,10 +131,17 @@ namespace ForGloryOnline::CoreBackend
 					maxPlayers = 4u;
 				maxPlayers = std::clamp<uint8_t>(maxPlayers, 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
 
-				uint8_t curPlayers = occupiedSlots;
-				if (mmSt == smash4_online::MatchmakingState::kInRoom && g_mmClient.room_current_players() > curPlayers)
-					curPlayers = g_mmClient.room_current_players();
-				curPlayers = std::clamp<uint8_t>(curPlayers == 0u ? 1u : curPlayers, 1u, maxPlayers);
+				const bool hasAuthoritativeRoster =
+					g_hasRoomRosterSnapshot &&
+					!g_lastRoomRosterCode.empty() &&
+					(ToUpperAscii(g_lastRoomRosterCode) == ToUpperAscii(roomCode));
+				const uint8_t curPlayers = ResolveRoomStatusPlayerCount(
+					hasAuthoritativeRoster,
+					occupiedSlots,
+					mmSt == smash4_online::MatchmakingState::kInRoom,
+					g_mmClient.room_current_players(),
+					g_roomReplyCountNewerThanRoster,
+					maxPlayers);
 
 				const bool roomIsPublic = g_room.isPublic &&
 				                          !g_room.inviteOnly &&

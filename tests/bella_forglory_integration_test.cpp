@@ -194,11 +194,26 @@ namespace
 		BFG_CHECK(EvaluateOnlineMenuButtonClick(kVtblMenuViewWifiOtherScene, 24u, wave2Unlocked, notice) ==
 		          OnlineMenuClickOutcome::PassThrough);
 
-		// Dead tiles on MenuViewWifiScene (e.g. Spectate btnId=15, Share btnId=16, Options btnId=20)
-		// block in-place with "Coming soon!" popup and zero softlock.
-		BFG_CHECK(EvaluateOnlineMenuButtonClick(kVtblMenuViewWifiScene, 15u, wave1Locked, notice) ==
-		          OnlineMenuClickOutcome::BlockedWithPopup);
-		BFG_CHECK(notice.find("Coming soon") != std::string::npos || notice.find("coming soon") != std::string::npos);
+		// Dead tiles on MenuViewWifiScene (USA v304 0x02C8CDDC..0x02C8CE40:
+		// 15=Conquest, 16=Tourney, 17=Spectate, 18/19=Internet Options, 20=Share)
+		// block in-place with exact "Coming soon!" popups and zero fade-to-black / softlock.
+		for (uint32_t deadBtn = 15u; deadBtn <= 20u; ++deadBtn)
+		{
+			BFG_CHECK(EvaluateOnlineMenuButtonClick(kVtblMenuViewWifiScene, deadBtn, wave1Locked, notice) ==
+			          OnlineMenuClickOutcome::BlockedWithPopup);
+			BFG_CHECK(notice.find("Coming soon") != std::string::npos || notice.find("coming soon") != std::string::npos);
+		}
+		BFG_CHECK(EvaluateOnlineMenuButtonClick(kVtblMenuViewWifiScene, 18u, wave1Locked, notice) ==
+		          OnlineMenuClickOutcome::BlockedWithPopup && notice.find("Options") != std::string::npos);
+		BFG_CHECK(EvaluateOnlineMenuButtonClick(kVtblMenuViewWifiScene, 19u, wave1Locked, notice) ==
+		          OnlineMenuClickOutcome::BlockedWithPopup && notice.find("Options") != std::string::npos);
+		BFG_CHECK(EvaluateOnlineMenuButtonClick(kVtblMenuViewWifiScene, 20u, wave1Locked, notice) ==
+		          OnlineMenuClickOutcome::BlockedWithPopup && notice.find("Share") != std::string::npos);
+		// Live tiles (13=With Friends, 14=With Anyone) pass through cleanly.
+		BFG_CHECK(EvaluateOnlineMenuButtonClick(kVtblMenuViewWifiScene, 13u, wave1Locked, notice) ==
+		          OnlineMenuClickOutcome::PassThrough);
+		BFG_CHECK(EvaluateOnlineMenuButtonClick(kVtblMenuViewWifiScene, 14u, wave1Locked, notice) ==
+		          OnlineMenuClickOutcome::PassThrough);
 	}
 
 	// 3. ForGloryCoreBackend behind BrawlOnlineCore contract (user.json, search, rooms, launcher IPC, RecentCodes, .sm4rep)
@@ -6126,94 +6141,429 @@ namespace
 			BFG_CHECK(std::string(CanonicalSmash4FighterName(59u)) == "Fighter");
 		}
 	}
+
+	void TestV0341Rooms3pAndCursorFixes()
+	{
+		// 1. #38: In-game Join Room keypad accepts kRoomAlphabet ("23456789ABCDEFGHJKLMNPQRSTUVWXYZ", maxLen=6)
+		//    and rejects only 0, 1, I, O, # while keeping RulesetCode consonant-only.
+		{
+			using namespace Smash4Online;
+			BFG_CHECK(kJoinRoomCodeMaxLen == 6u);
+			BFG_CHECK(KeypadMaxLenForPrompt(CodePromptKind::JoinRoomCode) == 6u);
+			BFG_CHECK(KeypadMaxLenForPrompt(CodePromptKind::RulesetCode) == 6u);
+
+			// Live 4Glory room codes with digits and vowels MUST be accepted character-for-character.
+			for (const std::string_view code : { std::string_view("AQTDX7"), std::string_view("K2WMSH"), std::string_view("2QU3VS") })
+			{
+				BFG_CHECK(code.size() == kJoinRoomCodeMaxLen);
+				for (char ch : code)
+				{
+					BFG_CHECK(IsJoinRoomCodeCharAllowed(ch));
+					BFG_CHECK(IsKeypadCharEnabledForPrompt(CodePromptKind::JoinRoomCode, ch));
+				}
+			}
+
+			// Exact 32-char kRoomAlphabet parity check across every printable ASCII char.
+			constexpr std::string_view kExpectedAlphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+			for (char ch = '0'; ch <= '9'; ++ch)
+			{
+				const bool expected = (kExpectedAlphabet.find(ch) != std::string_view::npos);
+				BFG_CHECK(IsJoinRoomCodeCharAllowed(ch) == expected);
+				BFG_CHECK(IsKeypadCharEnabledForPrompt(CodePromptKind::JoinRoomCode, ch) == expected);
+			}
+			for (char ch = 'A'; ch <= 'Z'; ++ch)
+			{
+				const bool expected = (kExpectedAlphabet.find(ch) != std::string_view::npos);
+				BFG_CHECK(IsJoinRoomCodeCharAllowed(ch) == expected);
+				BFG_CHECK(IsKeypadCharEnabledForPrompt(CodePromptKind::JoinRoomCode, ch) == expected);
+			}
+			// Specifically verify 0, 1, I, O, # are rejected for JoinRoomCode; special keys remain enabled.
+			for (char bad : { '0', '1', 'I', 'O', '#' })
+			{
+				BFG_CHECK(!IsJoinRoomCodeCharAllowed(bad));
+				BFG_CHECK(!IsKeypadCharEnabledForPrompt(CodePromptKind::JoinRoomCode, bad));
+			}
+			for (char sp : { '<', '!', '+' })
+				BFG_CHECK(IsKeypadCharEnabledForPrompt(CodePromptKind::JoinRoomCode, sp));
+
+			// RulesetCode remains consonant-only (rejecting digits & vowels).
+			BFG_CHECK(!IsKeypadCharEnabledForPrompt(CodePromptKind::RulesetCode, 'A'));
+			BFG_CHECK(!IsKeypadCharEnabledForPrompt(CodePromptKind::RulesetCode, '7'));
+			BFG_CHECK(IsKeypadCharEnabledForPrompt(CodePromptKind::RulesetCode, 'N'));
+		}
+
+		// 2. #39 (Room size/count drops 3 -> 2 cleanly on leave) & #42 (RoomStart kNotEnoughPlayers logging)
+		{
+			using namespace ForGloryOnline::CoreBackend::Detail;
+			wiiunet::udp::ensure_wsa();
+			wiiunet::udp::UdpSock mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			BFG_CHECK(mockMm != wiiunet::udp::kBadSock);
+			wiiunet::udp::set_nonblocking(mockMm);
+			sockaddr_in bindAddr{};
+			bindAddr.sin_family = AF_INET;
+			bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			bindAddr.sin_port = 0;
+			BFG_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0);
+			sockaddr_in bound{};
+			wiiunet::udp::SockLen boundLen = sizeof(bound);
+			BFG_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&bound), &boundLen) == 0);
+			const uint16_t mmPort = ntohs(bound.sin_port);
+
+			const fs::path tmpDir = fs::temp_directory_path() / "forglory_suite28_rooms_3p_fixes";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+			{
+				std::ofstream uf(tmpDir / "user.json", std::ios::binary | std::ios::trunc);
+				uf << R"({"uid":"11111111-2222-4333-8444-777777777777","playKey":"v1.test-play-key-suite28-rooms","connectCode":"HOST#10","displayName":"HostPlayer"})";
+			}
+
+			std::vector<std::string> capturedLogs;
+			std::mutex logMtx;
+			BrawlOnlineCore::HostCallbacks cbs{};
+			cbs.onScreenMessage = [&](const std::string& msg, uint32_t, uint32_t) {
+				std::lock_guard lk(logMtx);
+				capturedLogs.push_back(msg);
+			};
+
+			ForGloryOnline::CoreBackend::SetActive(true);
+			BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", mmPort, "http://127.0.0.1:1", cbs);
+			BFG_CHECK(BrawlOnlineCore::RoomCreate(/*isPublic=*/true, /*teams=*/false));
+
+			sockaddr_in clientAddr{};
+			wiiunet::udp::SockLen clientLen = sizeof(clientAddr);
+			std::string createdCode;
+			{
+				std::array<uint8_t, 2048> buf{};
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+				while (std::chrono::steady_clock::now() < deadline)
+				{
+					clientLen = sizeof(clientAddr);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0,
+					                         reinterpret_cast<sockaddr*>(&clientAddr), &clientLen);
+					smash4_online::MmPacket pkt{};
+					if (n > 0 && smash4_online::decode_mm_packet(buf.data(), static_cast<size_t>(n), pkt) &&
+					    pkt.type == smash4_online::MmMsgType::kRoomCreate)
+					{
+						createdCode = pkt.room_code;
+						break;
+					}
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+			}
+			BFG_CHECK(!createdCode.empty());
+
+			auto sendReply = [&](smash4_online::MatchmakingError st, uint8_t curP, uint8_t maxP, const std::string& detail = {}) {
+				smash4_online::MmPacket rep{};
+				rep.type = smash4_online::MmMsgType::kRoomReply;
+				rep.status = st;
+				rep.local_slot = 0u;
+				rep.current_players = curP;
+				rep.max_players = maxP;
+				rep.room_code = createdCode;
+				rep.detail = detail;
+				std::vector<uint8_t> wire;
+				BFG_CHECK(smash4_online::encode_mm_packet(rep, wire));
+				BFG_CHECK(::sendto(mockMm, reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()), 0,
+				                   reinterpret_cast<const sockaddr*>(&clientAddr), clientLen) == static_cast<int>(wire.size()));
+			};
+			auto sendRoster = [&](const RoomRosterPacket& pkt) {
+				std::vector<uint8_t> wire;
+				BFG_CHECK(EncodeRoomRoster(pkt, wire));
+				BFG_CHECK(::sendto(mockMm, reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()), 0,
+				                   reinterpret_cast<const sockaddr*>(&clientAddr), clientLen) == static_cast<int>(wire.size()));
+				std::this_thread::sleep_for(std::chrono::milliseconds(15));
+				(void)BrawlOnlineCore::GetRoomSnapshot();
+			};
+			auto readStatusRoomPlayers = [&]() -> int {
+				std::ifstream sf(tmpDir / "game-status.json", std::ios::binary);
+				BFG_CHECK(sf.good());
+				std::string raw((std::istreambuf_iterator<char>(sf)), std::istreambuf_iterator<char>());
+				picojson::value val;
+				BFG_CHECK(picojson::parse(val, raw).empty() && val.is<picojson::object>());
+				const auto& obj = val.get<picojson::object>();
+				auto it = obj.find("room");
+				BFG_CHECK(it != obj.end() && it->second.is<picojson::object>());
+				const auto& robj = it->second.get<picojson::object>();
+				auto pit = robj.find("players");
+				BFG_CHECK(pit != robj.end() && pit->second.is<double>());
+				return static_cast<int>(pit->second.get<double>());
+			};
+			auto drainAllMockRx = [&](bool& sawCatchupWantsRoster) {
+				std::array<uint8_t, 512> buf{};
+				for (int i = 0; i < 32; ++i)
+				{
+					sockaddr_in from{};
+					wiiunet::udp::SockLen flen = sizeof(from);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0,
+					                         reinterpret_cast<sockaddr*>(&from), &flen);
+					if (n <= 0)
+						break;
+					if (n == static_cast<int>(kMmRoomMemberStateAuthWireBytes) && buf[5] == kMmMsgRoomMemberState)
+					{
+						if ((buf[28] & kMmMemberStateWantsRoster) != 0u)
+							sawCatchupWantsRoster = true;
+					}
+				}
+			};
+
+			// Open all 4 slots so maxPlayers == 4 cleanly.
+			sendReply(smash4_online::MatchmakingError::kOk, 1u, 4u);
+			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			(void)BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(BrawlOnlineCore::RoomSetSlot(2, true));
+			BFG_CHECK(BrawlOnlineCore::RoomSetSlot(3, true));
+
+			// 3P join: RoomReply(3/4) + RoomRoster(seq=1, members=3)
+			sendReply(smash4_online::MatchmakingError::kOk, 3u, 4u);
+			RoomRosterPacket r3{};
+			r3.roomCode = createdCode;
+			r3.hostSlot = 0u;
+			r3.rosterSeq = 1u;
+			r3.members.push_back({ 0u, static_cast<uint8_t>(kMmRosterFlagOccupied | kMmRosterFlagIsHost), 0xFFu, 0xFFu, 0u, "HOST#10", "HostPlayer" });
+			r3.members.push_back({ 1u, kMmRosterFlagOccupied, 0xFFu, 0xFFu, 0u, "P2AA#20", "PlayerTwo" });
+			r3.members.push_back({ 2u, kMmRosterFlagOccupied, 0xFFu, 0xFFu, 0u, "P3BB#30", "PlayerThree" });
+			sendRoster(r3);
+			BFG_CHECK(readStatusRoomPlayers() == 3);
+			{
+				bool dummy = false;
+				drainAllMockRx(dummy);
+			}
+
+			// Case 39A: RoomRoster(seq=2, members=2) arrives BEFORE RoomReply drops (mm room_current_players still 3).
+			// game-status.json MUST drop 3 -> 2 immediately (no upward-only max clamp!).
+			RoomRosterPacket r2{};
+			r2.roomCode = createdCode;
+			r2.hostSlot = 0u;
+			r2.rosterSeq = 2u;
+			r2.members.push_back({ 0u, static_cast<uint8_t>(kMmRosterFlagOccupied | kMmRosterFlagIsHost), 0xFFu, 0xFFu, 0u, "HOST#10", "HostPlayer" });
+			r2.members.push_back({ 1u, kMmRosterFlagOccupied, 0xFFu, 0xFFu, 0u, "P2AA#20", "PlayerTwo" });
+			sendRoster(r2);
+			BFG_CHECK(readStatusRoomPlayers() == 2);
+			BFG_CHECK(BrawlOnlineCore::GetRoomSnapshot().statusText.find("(2/") != std::string::npos);
+
+			// Case 39B: Back to 3P, then ONLY RoomReply(2/4) arrives while RoomRoster is delayed.
+			// statusText & game-status.json MUST drop 3 -> 2 immediately AND request catch-up RoomMemberState(wantsRoster=1).
+			sendReply(smash4_online::MatchmakingError::kOk, 3u, 4u);
+			r3.rosterSeq = 3u;
+			sendRoster(r3);
+			BFG_CHECK(readStatusRoomPlayers() == 3);
+			{
+				bool dummy = false;
+				drainAllMockRx(dummy);
+			}
+			sendReply(smash4_online::MatchmakingError::kOk, 2u, 4u);
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+			const auto snapDrop = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(snapDrop.statusText.find("(2/") != std::string::npos);
+			BFG_CHECK(readStatusRoomPlayers() == 2);
+			bool sawCatchup = false;
+			drainAllMockRx(sawCatchup);
+			BFG_CHECK(sawCatchup);
+
+			// Case 42: RoomStart receiving kNotEnoughPlayers emits rate-limited log with detail instead of silent drop.
+			BrawlOnlineCore::RoomSetLocalLock(/*ready=*/true, /*game=*/1u, /*fighterId=*/4u, /*costumeId=*/0u);
+			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			(void)BrawlOnlineCore::GetRoomSnapshot();
+			{
+				std::lock_guard lk(logMtx);
+				capturedLogs.clear();
+			}
+			sendReply(smash4_online::MatchmakingError::kNotEnoughPlayers, 3u, 4u, "Waiting for players to confirm");
+			sendReply(smash4_online::MatchmakingError::kNotEnoughPlayers, 3u, 4u, "Waiting for players to confirm");
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+			(void)BrawlOnlineCore::GetRoomSnapshot();
+			int notEnoughLogs = 0;
+			{
+				std::lock_guard lk(logMtx);
+				for (const auto& l : capturedLogs)
+				{
+					if (l.find("kNotEnoughPlayers") != std::string::npos &&
+					    l.find("Waiting for players to confirm") != std::string::npos)
+					{
+						++notEnoughLogs;
+					}
+				}
+			}
+			BFG_CHECK(notEnoughLogs == 1);
+
+			BrawlOnlineCore::Shutdown();
+			ForGloryOnline::CoreBackend::SetActive(false);
+			wiiunet::udp::close_sock(mockMm);
+			fs::remove_all(tmpDir, ec);
+
+			// Pure ResolveRoomStatusPlayerCount matrix (no upward-only max clamping).
+			// Roster authoritative: 3 -> 2 drops to 2 even when mmCurrentPlayers is still 3.
+			BFG_CHECK(ResolveRoomStatusPlayerCount(true, 2u, true, 3u, false, 4u) == 2u);
+			// Roster authoritative: 2 -> 3 rises to 3 even when mmCurrentPlayers is still 2.
+			BFG_CHECK(ResolveRoomStatusPlayerCount(true, 3u, true, 2u, false, 4u) == 3u);
+			// Newer RoomReply drop (3 -> 2) before delayed RoomRoster drops immediately to 2.
+			BFG_CHECK(ResolveRoomStatusPlayerCount(true, 3u, true, 2u, true, 4u) == 2u);
+			// Without roster snapshot: trusts mmCurrentPlayers directly (can drop 3 -> 2).
+			BFG_CHECK(ResolveRoomStatusPlayerCount(false, 3u, true, 2u, false, 4u) == 2u);
+		}
+
+		// 3. #40: Post-game CSS cursor return (cssF < 22 gate + padEntry restore + curState != 0 guard + self-heal)
+		{
+			using namespace Smash4Online;
+			// (a) Room localSlot transition MUST stay gated on cssF >= 22 (never fire on cssF == 1..21).
+			for (uint32_t f = 0u; f < 22u; ++f)
+				BFG_CHECK(!ShouldCommitRoomLocalSlotTransition(true, 0, -1, f));
+			BFG_CHECK(ShouldCommitRoomLocalSlotTransition(true, 0, -1, 22u));
+			BFG_CHECK(ShouldCommitRoomLocalSlotTransition(true, 2, -1, 22u));
+			BFG_CHECK(!ShouldCommitRoomLocalSlotTransition(true, 0, 0, 22u));
+			BFG_CHECK(!ShouldCommitRoomLocalSlotTransition(false, 0, -1, 22u));
+
+			// (b) HookPushCss padEntry[s]+0 restore across VPAD / KPAD / GC ports 0..3 and retSlot 0..3.
+			for (int retSlot = 0; retSlot < 4; ++retSlot)
+			{
+				const auto vpadSlots = BuildPostMatchCssPadSlots(retSlot, LocalPadSource::Vpad, 0u);
+				const auto kpadSlots = BuildPostMatchCssPadSlots(retSlot, LocalPadSource::Kpad, 0u);
+				for (int s = 0; s < 8; ++s)
+				{
+					BFG_CHECK(vpadSlots[s] == ((s == retSlot) ? 0u : 0xFFu));
+					BFG_CHECK(kpadSlots[s] == ((s == retSlot) ? 2u : 0xFFu));
+				}
+				for (uint32_t gcPort = 0u; gcPort < 4u; ++gcPort)
+				{
+					const auto gcSlots = BuildPostMatchCssPadSlots(retSlot, LocalPadSource::GameCube, gcPort);
+					for (int s = 0; s < 8; ++s)
+						BFG_CHECK(gcSlots[s] == ((s == retSlot) ? static_cast<uint8_t>(9u + gcPort) : 0xFFu));
+				}
+			}
+
+			// (c) SyncLocalCursor0SelectedState guard: refuse stateObj+0x14 = 9 when cursor0 is inactive (0).
+			BFG_CHECK(!ShouldSyncLocalCursor0SelectedState(0u));
+			BFG_CHECK(ShouldSyncLocalCursor0SelectedState(1u));
+			BFG_CHECK(ShouldSyncLocalCursor0SelectedState(2u));
+			BFG_CHECK(ShouldSyncLocalCursor0SelectedState(9u));
+
+			// (d) Self-heal covers localSlotIdx >= 0 (Host slot 0 AND Guests 1..3) when cursor0 is inactive or unheld.
+			// Host slot 0 after game with kind0=2, liveFid=0 (Random), coinHeld=false, cursor0State=0 -> self-heals at cssF=30.
+			BFG_CHECK(!ShouldSelfHealRoomLocalCursor(true, 0, false, 2u, 0u, false, 0u, false, 15u));
+			BFG_CHECK(ShouldSelfHealRoomLocalCursor(true, 0, false, 2u, 0u, false, 0u, false, 30u));
+			// Active cursor0 with placed fighter (state=9, liveFid=0, coinHeld=false) -> MUST NOT disturb!
+			BFG_CHECK(!ShouldSelfHealRoomLocalCursor(true, 0, false, 2u, 0u, false, 9u, false, 30u));
+			// Active cursor0 holding coin (state=2, liveFid=0xFF, coinHeld=true) -> MUST NOT disturb!
+			BFG_CHECK(!ShouldSelfHealRoomLocalCursor(true, 0, false, 2u, 0xFFu, true, 2u, false, 30u));
+			// Unheld empty slot (kind0=2, liveFid=0xFF, coinHeld=false) on Host (0) or Guest (1) -> self-heals!
+			BFG_CHECK(ShouldSelfHealRoomLocalCursor(true, 0, false, 2u, 0xFFu, false, 2u, false, 30u));
+			BFG_CHECK(ShouldSelfHealRoomLocalCursor(true, 1, false, 2u, 0xFFu, false, 2u, false, 30u));
+			// Sitting out -> MUST NOT self-heal!
+			BFG_CHECK(!ShouldSelfHealRoomLocalCursor(true, 0, true, 2u, 0xFFu, false, 0u, false, 30u));
+		}
+
+		// 4. #41: Sitting out -> returning restores Human slot (kind=2) + held coin in cursor0's hand
+		{
+			using namespace Smash4Online;
+			// While sitting out: never re-activate Human slot.
+			BFG_CHECK(!ShouldRebindLocalRoomSlotAfterSitOut(60u, false, true, false, 1u, 0xFFu, false, 1u));
+			// Before cssF == 22 intro completes: wait so CursorManager finishes init.
+			BFG_CHECK(!ShouldRebindLocalRoomSlotAfterSitOut(18u, false, false, false, 1u, 0xFFu, false, 0u));
+			// sitOut toggled 1 -> 0 (kind0=1 Empty, liveFid=0xFF, coinHeld=false, lastCommittedPanel cleared to 0):
+			// MUST immediately rebind Human slot (kind=2) with coin in cursor0's hand!
+			BFG_CHECK(ShouldRebindLocalRoomSlotAfterSitOut(60u, false, false, false, 1u, 0xFFu, false, 0u));
+			BFG_CHECK(ShouldRebindLocalRoomSlotAfterSitOut(60u, false, false, false, 1u, 0xFFu, false, 1u));
+			// Stuck unheld empty after click cleared g_lastCommittedPanel (kind0=2, liveFid=0xFF, coinHeld=false, lastCommittedKind=0):
+			BFG_CHECK(ShouldRebindLocalRoomSlotAfterSitOut(60u, false, false, false, 2u, 0xFFu, false, 0u));
+			// Once restored (kind0=2, coinHeld=true) or coin placed: stop re-committing!
+			BFG_CHECK(!ShouldRebindLocalRoomSlotAfterSitOut(61u, false, false, false, 2u, 0xFFu, true, 2u));
+			BFG_CHECK(!ShouldRebindLocalRoomSlotAfterSitOut(61u, false, false, true, 2u, 4u, false, 2u));
+			// Already committed kind=2 on prior frame (avoid 60Hz spam; periodic self-heal retries every 15f):
+			BFG_CHECK(!ShouldRebindLocalRoomSlotAfterSitOut(61u, false, false, false, 2u, 0xFFu, false, 2u));
+		}
+	}
 } // namespace
 
 int main()
 {
 	try
 	{
-		std::printf("[1/27] TestDynamicScratchArenaNo4xmOverlap...\n");
+		std::printf("[1/28] TestDynamicScratchArenaNo4xmOverlap...\n");
 		std::fflush(stdout);
 		TestDynamicScratchArenaNo4xmOverlap();
-		std::printf("[2/27] TestOnlineMenuChromeAndRankedDenialPolicy...\n");
+		std::printf("[2/28] TestOnlineMenuChromeAndRankedDenialPolicy...\n");
 		std::fflush(stdout);
 		TestOnlineMenuChromeAndRankedDenialPolicy();
-		std::printf("[3/27] TestForGloryCoreBackendContract...\n");
+		std::printf("[3/28] TestForGloryCoreBackendContract...\n");
 		std::fflush(stdout);
 		TestForGloryCoreBackendContract();
-		std::printf("[4/27] TestModRulesetAndSaveUnlockDiskWriteSanitizer...\n");
+		std::printf("[4/28] TestModRulesetAndSaveUnlockDiskWriteSanitizer...\n");
 		std::fflush(stdout);
 		TestModRulesetAndSaveUnlockDiskWriteSanitizer();
-		std::printf("[5/27] TestHardeningP0P1Invariants...\n");
+		std::printf("[5/28] TestHardeningP0P1Invariants...\n");
 		std::fflush(stdout);
 		TestHardeningP0P1Invariants();
-		std::printf("[6/27] TestStubbedRoomTransportAnd2v2Doubles...\n");
+		std::printf("[6/28] TestStubbedRoomTransportAnd2v2Doubles...\n");
 		std::fflush(stdout);
 		TestStubbedRoomTransportAnd2v2Doubles();
-		std::printf("[7/27] TestHostRoomSlotSyncAnd4xmRuleset...\n");
+		std::printf("[7/28] TestHostRoomSlotSyncAnd4xmRuleset...\n");
 		std::fflush(stdout);
 		TestHostRoomSlotSyncAnd4xmRuleset();
-		std::printf("[8/27] TestMiiReplayS4mtAndHandshakeBlob...\n");
+		std::printf("[8/28] TestMiiReplayS4mtAndHandshakeBlob...\n");
 		std::fflush(stdout);
 		TestMiiReplayS4mtAndHandshakeBlob();
-		std::printf("[9/27] TestRoomStageChoiceModes...\n");
+		std::printf("[9/28] TestRoomStageChoiceModes...\n");
 		std::fflush(stdout);
 		TestRoomStageChoiceModes();
-		std::printf("[10/27] TestCrossplayDigestV2PrngAndConfirmedChecksumFlush...\n");
+		std::printf("[10/28] TestCrossplayDigestV2PrngAndConfirmedChecksumFlush...\n");
 		std::fflush(stdout);
 		TestCrossplayDigestV2PrngAndConfirmedChecksumFlush();
-		std::printf("[11/27] TestSixAndEightPlayerTeamSetupAndHandover...\n");
+		std::printf("[11/28] TestSixAndEightPlayerTeamSetupAndHandover...\n");
 		std::fflush(stdout);
 		TestSixAndEightPlayerTeamSetupAndHandover();
-		std::printf("[12/27] TestFlow3StageTimerDirect2v2TwosAndRankedHttp...\n");
+		std::printf("[12/28] TestFlow3StageTimerDirect2v2TwosAndRankedHttp...\n");
 		std::fflush(stdout);
 		TestFlow3StageTimerDirect2v2TwosAndRankedHttp();
-		std::printf("[13/27] TestDiscordRichPresenceStatusParity...\n");
+		std::printf("[13/28] TestDiscordRichPresenceStatusParity...\n");
 		std::fflush(stdout);
 		TestDiscordRichPresenceStatusParity();
-		std::printf("[14/27] TestGcSlotMaskVpadUnpackAndDisconnectWatchdog...\n");
+		std::printf("[14/28] TestGcSlotMaskVpadUnpackAndDisconnectWatchdog...\n");
 		std::fflush(stdout);
 		TestGcSlotMaskVpadUnpackAndDisconnectWatchdog();
-		std::printf("[15/27] TestReplaySeedParityCapsAndPortMapping...\n");
+		std::printf("[15/28] TestReplaySeedParityCapsAndPortMapping...\n");
 		std::fflush(stdout);
 		TestReplaySeedParityCapsAndPortMapping();
-		std::printf("[16/27] TestWave03RankedPeerDisconnectAndNametagFilter...\n");
+		std::printf("[16/28] TestWave03RankedPeerDisconnectAndNametagFilter...\n");
 		std::fflush(stdout);
 		TestWave03RankedPeerDisconnectAndNametagFilter();
-		std::printf("[17/27] TestWave03HudChatModAgnosticAndSuddenDeathInvariants...\n");
+		std::printf("[17/28] TestWave03HudChatModAgnosticAndSuddenDeathInvariants...\n");
 		std::fflush(stdout);
 		TestWave03HudChatModAgnosticAndSuddenDeathInvariants();
-		std::printf("[18/27] TestHpadParityRectangleHostileFloatAnd4xmRankedBans...\n");
+		std::printf("[18/28] TestHpadParityRectangleHostileFloatAnd4xmRankedBans...\n");
 		std::fflush(stdout);
 		TestHpadParityRectangleHostileFloatAnd4xmRankedBans();
-		std::printf("[19/27] TestWave03OfflineInputDelayAnd2v2TeamsStageBanning...\n");
+		std::printf("[19/28] TestWave03OfflineInputDelayAnd2v2TeamsStageBanning...\n");
 		std::fflush(stdout);
 		ForGloryWave03Tests::RunCoreBackendOfflineDelayAnd2v2StageTests();
-		std::printf("[20/27] TestForGloryCanonicalHpadCrossplayPadSlots...\n");
+		std::printf("[20/28] TestForGloryCanonicalHpadCrossplayPadSlots...\n");
 		std::fflush(stdout);
 		TestForGloryCanonicalHpadCrossplayPadSlots();
-		std::printf("[21/27] TestPerfResetStageRollDirectInviteAndPacingInvariants...\n");
+		std::printf("[21/28] TestPerfResetStageRollDirectInviteAndPacingInvariants...\n");
 		std::fflush(stdout);
 		TestPerfResetStageRollDirectInviteAndPacingInvariants();
-		std::printf("[22/27] TestLauncherQueueIdleCssHandoffAndS4msDisplayName...\n");
+		std::printf("[22/28] TestLauncherQueueIdleCssHandoffAndS4msDisplayName...\n");
 		std::fflush(stdout);
 		TestLauncherQueueIdleCssHandoffAndS4msDisplayName();
-		std::printf("[23/27] TestPlaytest21To24Frame0RoomPortAndSoloCssInvariants...\n");
+		std::printf("[23/28] TestPlaytest21To24Frame0RoomPortAndSoloCssInvariants...\n");
 		std::fflush(stdout);
 		TestPlaytest21To24Frame0RoomPortAndSoloCssInvariants();
-		std::printf("[24/27] TestV034HotfixInvariants...\n");
+		std::printf("[24/28] TestV034HotfixInvariants...\n");
 		std::fflush(stdout);
 		TestV034HotfixInvariants();
-		std::printf("[25/27] TestBrawlOnlineGemsTeardownPortColorSpectateAndHygiene...\n");
+		std::printf("[25/28] TestBrawlOnlineGemsTeardownPortColorSpectateAndHygiene...\n");
 		std::fflush(stdout);
 		TestBrawlOnlineGemsTeardownPortColorSpectateAndHygiene();
-		std::printf("[26/27] TestV034PortColorsRoomRosterAndColdBootPadSeeding...\n");
+		std::printf("[26/28] TestV034PortColorsRoomRosterAndColdBootPadSeeding...\n");
 		std::fflush(stdout);
 		TestV034PortColorsRoomRosterAndColdBootPadSeeding();
-		std::printf("[27/27] TestV0341GpuStreamOutDrainNametagKeyConfigAndFighterNames...\n");
+		std::printf("[27/28] TestV0341GpuStreamOutDrainNametagKeyConfigAndFighterNames...\n");
 		std::fflush(stdout);
 		TestV0341GpuStreamOutDrainNametagKeyConfigAndFighterNames();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 27 SUITES PASSED\n");
+		std::printf("[28/28] TestV0341Rooms3pAndCursorFixes...\n");
+		std::fflush(stdout);
+		TestV0341Rooms3pAndCursorFixes();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 28 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

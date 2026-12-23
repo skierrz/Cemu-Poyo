@@ -4,6 +4,7 @@
 #include "input/api/SDL/SDLControllerProvider.h"
 
 #include <SDL3/SDL_gamepad.h>
+#include <atomic>
 
 class SDLController : public Controller<SDLControllerProvider>
 {
@@ -53,6 +54,7 @@ private:
 	bool m_has_gyro = false;
 	bool m_has_accel = false;
 	bool m_has_rumble = false;
+	std::atomic<bool> m_rumbleActive{ false };
 	
 	std::array<bool, SDL_GAMEPAD_BUTTON_COUNT> m_buttons{};
 	std::array<bool, SDL_GAMEPAD_AXIS_COUNT> m_axis{};

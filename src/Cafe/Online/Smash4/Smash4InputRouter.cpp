@@ -94,16 +94,7 @@ namespace Smash4Online::Detail
 
 	bool IsRoomCodeCharAllowed(char c) noexcept
 	{
-		switch (c)
-		{
-		case 'B': case 'C': case 'D': case 'F': case 'G':
-		case 'H': case 'J': case 'K': case 'L': case 'M':
-		case 'N': case 'P': case 'Q': case 'R': case 'S':
-		case 'T': case 'V': case 'W': case 'X': case 'Z':
-			return true;
-		default:
-			return false;
-		}
+		return Smash4Online::IsConsonantRulesetCharAllowed(c);
 	}
 
 	bool IsKeypadCellEnabled(CodePromptKind kind, int r, int c) noexcept
@@ -111,11 +102,7 @@ namespace Smash4Online::Detail
 		if (r < 0 || r >= kKeypadRows || c < 0 || c >= kKeypadCols)
 			return false;
 		const char ch = kKeypadGrid[r][c];
-		if (ch == '<' || ch == '!' || ch == '+')
-			return true;
-		if (kind == CodePromptKind::JoinRoomCode || kind == CodePromptKind::RulesetCode)
-			return IsRoomCodeCharAllowed(ch);
-		return true; // DirectConnectCode allows A-Z, 0-9, #
+		return Smash4Online::IsKeypadCharEnabledForPrompt(kind, ch);
 	}
 
 
@@ -308,14 +295,18 @@ namespace Smash4Online
 		{
 			std::lock_guard lk(g_mtx);
 			std::string clean;
-			const size_t maxLen = (g_codePrompt == CodePromptKind::JoinRoomCode) ? 4u
-				: ((g_codePrompt == CodePromptKind::RulesetCode) ? 6u : 12u);
+			const size_t maxLen = Smash4Online::KeypadMaxLenForPrompt(g_codePrompt, /*isDirectAppend=*/false);
 			for (char raw : text)
 			{
 				char ch = static_cast<char>(std::toupper(static_cast<unsigned char>(raw)));
 				if (clean.size() >= maxLen)
 					break;
-				if (g_codePrompt == CodePromptKind::JoinRoomCode || g_codePrompt == CodePromptKind::RulesetCode)
+				if (g_codePrompt == CodePromptKind::JoinRoomCode)
+				{
+					if (Smash4Online::IsJoinRoomCodeCharAllowed(ch))
+						clean.push_back(ch);
+				}
+				else if (g_codePrompt == CodePromptKind::RulesetCode)
 				{
 					if (IsRoomCodeCharAllowed(ch))
 						clean.push_back(ch);
@@ -341,12 +332,12 @@ namespace Smash4Online
 			const char ch = static_cast<char>(std::toupper(static_cast<unsigned char>(raw)));
 			if (g_codePrompt == CodePromptKind::JoinRoomCode)
 			{
-				if (!IsRoomCodeCharAllowed(ch))
+				if (!Smash4Online::IsJoinRoomCodeCharAllowed(ch))
 				{
-					g_codePromptError = "Room codes use consonants only (no A, E, I, O, U, Y).";
+					g_codePromptError = "Room codes use A-Z (no I, O) and 2-9.";
 					return;
 				}
-				if (g_keypadText.size() < 4u)
+				if (g_keypadText.size() < Smash4Online::kJoinRoomCodeMaxLen)
 				{
 					g_keypadText.push_back(ch);
 					g_codePromptError.clear();

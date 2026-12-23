@@ -1580,10 +1580,12 @@ namespace Smash4Online
 		if (!BrawlOnlineCore::IsAvailable() || !g_coreInited)
 			return false;
 		const auto snap = BrawlOnlineCore::GetRoomSnapshot();
-		if (sitOut && slot0to3 == snap.localSlot)
 		{
 			std::lock_guard lk(g_mtx);
-			g_roomLocalReady = false;
+			if (slot0to3 >= 0 && slot0to3 < 4)
+				g_lastCommittedPanel[slot0to3] = {};
+			if (sitOut && slot0to3 == snap.localSlot)
+				g_roomLocalReady = false;
 		}
 		return BrawlOnlineCore::RoomSetSitOut(slot0to3, sitOut);
 	}

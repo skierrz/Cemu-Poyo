@@ -13,25 +13,6 @@ namespace Smash4Online::Detail
 	{
 		std::atomic<uint8_t> g_rememberedLocalPortColor{ 0xFFu };
 
-		// Resolve the physical Smash 4 Wii U PadManager device index (0x1057581C[0..25],
-		// verified in USA v304 PadManager::Init 0x03372014..0x033720EC) for local PracticeScene:
-		//   0      = VPAD 0 (Wii U GamePad)
-		//   2..8   = KPAD 0..6 (Pro Controller / Wii Remote)
-		//   9..16  = HPAD 0..7 (GameCube Adapter Ports 1..8)
-		int8_t ResolveLocalPracticePadSlot(LocalPadSource src, uint32_t gcPort) noexcept
-		{
-			switch (src)
-			{
-			case LocalPadSource::GameCube:
-				return static_cast<int8_t>(9u + (gcPort & 3u));
-			case LocalPadSource::Kpad:
-				return 2;
-			case LocalPadSource::Vpad:
-			default:
-				return 0;
-			}
-		}
-
 		bool SyncLivePracticeKeyConfigAndTag(std::array<uint8_t, 60>& kcOut, bool& hasKcOut, std::string& tagOut) noexcept
 		{
 			// Never wipe remembered nametag/KeyConfig if CSS re-entry restore has not yet run
@@ -960,6 +941,19 @@ namespace Smash4Online::Detail
 				const auto rm = GetEffectiveRoomSnapshot();
 				if (rm.localSlot >= 0 && rm.localSlot < 4)
 					retSlot = rm.localSlot;
+			}
+			// Restore appState + 0xB58 + retSlot*12 + 0 to the real local controller padSlot
+			// (clearing non-local slots to 0xFF) so CharacterSelectNormalScene activates cursor0
+			// on the player's actual pad rather than the canonical netplay GC padSlot from the match.
+			SeedInitialLocalPadSourceIfUnchosen();
+			const auto activeSrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
+			const uint32_t activeGcPort = g_activeLocalGcPort.load(std::memory_order_acquire);
+			const auto restoredPadSlots = BuildPostMatchCssPadSlots(retSlot, activeSrc, activeGcPort);
+			for (uint32_t s = 0u; s < 8u; ++s)
+			{
+				const uint32_t padEntry = kVaAppState + 0xB58u + s * 12u;
+				if (memory_isAddressRangeAccessible(padEntry, 1u))
+					WriteU8(padEntry + 0x00u, restoredPadSlots[s]);
 			}
 			const uint32_t sb0 = kVaCssSelectionBlock + static_cast<uint32_t>(retSlot) * kCssSlotStride;
 			WriteU8(sb0 + 0x18u + 0x02u, g_rememberedFighterId);

@@ -98,15 +98,18 @@ namespace ForGloryOnline::Extensions
 		outNotice.clear();
 		if (vtable == kVtblMenuViewWifiScene)
 		{
+			// Verified USA v304 MenuViewWifiScene::registerButtons (0x02C8CDB4..0x02C8CE40):
+			//   13=With Friends (3), 14=With Anyone (4), 15=Conquest/Events (5),
+			//   16=Tourney (6), 17=Spectate (7), 18/19=Internet Options (8), 20=Share (9).
 			uint32_t actionId = 0u;
 			switch (globalButtonId)
 			{
-			case 15u: actionId = smash4_online::kWifiTopActionSpectate; break;
-			case 16u: actionId = smash4_online::kWifiTopActionShare; break;
-			case 17u: actionId = smash4_online::kWifiTopActionEvents; break;
-			case 18u: actionId = smash4_online::kWifiTopActionTourney; break;
-			case 19u: actionId = smash4_online::kWifiTopActionEvents; break;
-			case 20u: actionId = smash4_online::kWifiTopActionOptions; break;
+			case 15u: actionId = smash4_online::kWifiTopActionEvents; break;
+			case 16u: actionId = smash4_online::kWifiTopActionTourney; break;
+			case 17u: actionId = smash4_online::kWifiTopActionSpectate; break;
+			case 18u: actionId = smash4_online::kWifiTopActionOptions; break;
+			case 19u: actionId = smash4_online::kWifiTopActionOptions; break;
+			case 20u: actionId = smash4_online::kWifiTopActionShare; break;
 			default: break;
 			}
 			if (actionId != 0u)

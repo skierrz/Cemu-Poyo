@@ -2,6 +2,20 @@
 
 #include "input/api/SDL/SDLControllerProvider.h"
 
+#include <cstdlib>
+
+namespace
+{
+	bool IsForGloryNoRumbleEnabled() noexcept
+	{
+		static const bool kNoRumble = []() noexcept -> bool {
+			const char* env = std::getenv("FORGLORY_NO_RUMBLE");
+			return env != nullptr && env[0] != '\0' && env[0] != '0';
+		}();
+		return kNoRumble;
+	}
+}
+
 SDLController::SDLController(const SDL_GUID& guid, size_t guid_index)
 	: base_type(fmt::format("{}_", guid_index), fmt::format("Controller {}", guid_index + 1)), m_guid_index(guid_index),
 	  m_guid(guid)
@@ -40,6 +54,7 @@ bool SDLController::is_connected()
 	{
 		SDL_CloseGamepad(m_controller);
 		m_controller = nullptr;
+		m_rumbleActive.store(false, std::memory_order_release);
 		return false;
 	}
 
@@ -52,6 +67,7 @@ bool SDLController::connect()
 		return true;
 
 	m_has_rumble = false;
+	m_rumbleActive.store(false, std::memory_order_release);
 	const auto index = m_provider->get_index(m_guid_index, m_guid);
 	std::scoped_lock lock(m_controller_mutex);
 
@@ -84,24 +100,35 @@ bool SDLController::connect()
 		m_has_accel = SDL_SetGamepadSensorEnabled(m_controller, SDL_SENSOR_ACCEL, true);
 	if (SDL_GamepadHasSensor(m_controller, SDL_SENSOR_GYRO))
 		m_has_gyro = SDL_SetGamepadSensorEnabled(m_controller, SDL_SENSOR_GYRO, true);
-	m_has_rumble = SDL_RumbleGamepad(m_controller, 0, 0, 0);
+	m_has_rumble = IsForGloryNoRumbleEnabled() ? false : SDL_RumbleGamepad(m_controller, 0, 0, 0);
+	m_rumbleActive.store(false, std::memory_order_release);
 	return true;
 }
 
 void SDLController::start_rumble()
 {
+	if (IsForGloryNoRumbleEnabled() || m_settings.rumble <= 0)
+		return;
 	std::scoped_lock lock(m_controller_mutex);
-	if (is_connected() && !m_has_rumble)
+	if (!is_connected() || !m_has_rumble)
 		return;
 	if (m_settings.rumble <= 0)
 		return;
-	SDL_RumbleGamepad(m_controller, (Uint16)(m_settings.rumble * 0xFFFF), (Uint16)(m_settings.rumble * 0xFFFF), 5 * 1000);
+	if (SDL_RumbleGamepad(m_controller, (Uint16)(m_settings.rumble * 0xFFFF), (Uint16)(m_settings.rumble * 0xFFFF), 5 * 1000))
+		m_rumbleActive.store(true, std::memory_order_release);
 }
 
 void SDLController::stop_rumble()
 {
+	if (IsForGloryNoRumbleEnabled() || m_settings.rumble <= 0)
+	{
+		m_rumbleActive.store(false, std::memory_order_release);
+		return;
+	}
+	if (!m_rumbleActive.exchange(false, std::memory_order_acq_rel))
+		return;
 	std::scoped_lock lock(m_controller_mutex);
-	if (is_connected() && !m_has_rumble)
+	if (!is_connected() || !m_has_rumble)
 		return;
 	SDL_RumbleGamepad(m_controller, 0, 0, 0);
 }

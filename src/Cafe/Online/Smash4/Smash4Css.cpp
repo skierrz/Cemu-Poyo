@@ -733,6 +733,22 @@ namespace Smash4Online::Detail
 		return ReadBE32(cursor0 + 0x20u) != 0u;
 	}
 
+	static uint32_t ReadLocalCursor0State() noexcept
+	{
+		if (!memory_isAddressRangeAccessible(kVaCssCursorManagerPtr, 4u))
+			return 0u;
+		const uint32_t cursorMgr = ReadBE32(kVaCssCursorManagerPtr);
+		if (cursorMgr < 0x10000000u || !memory_isAddressRangeAccessible(cursorMgr + 0x14u, 4u))
+			return 0u;
+		const uint32_t cursor0 = ReadBE32(cursorMgr + 0x14u);
+		if (cursor0 < 0x10000000u || !memory_isAddressRangeAccessible(cursor0 + 0x1Cu, 4u))
+			return 0u;
+		const uint32_t stateObj = ReadBE32(cursor0 + 0x1Cu);
+		if (stateObj < 0x10000000u || !memory_isAddressRangeAccessible(stateObj + 0x14u, 4u))
+			return 0u;
+		return ReadBE32(stateObj + 0x14u);
+	}
+
 	static void SyncLocalCursor0SelectedState() noexcept
 	{
 		if (!memory_isAddressRangeAccessible(kVaCssCursorManagerPtr, 4u))
@@ -745,7 +761,11 @@ namespace Smash4Online::Detail
 			return;
 		const uint32_t stateObj = ReadBE32(cursor0 + 0x1Cu);
 		if (stateObj >= 0x10000000u && memory_isAddressRangeAccessible(stateObj + 0x14u, 4u))
-			WriteBE32(stateObj + 0x14u, 9u);
+		{
+			const uint32_t curState = ReadBE32(stateObj + 0x14u);
+			if (ShouldSyncLocalCursor0SelectedState(curState))
+				WriteBE32(stateObj + 0x14u, 9u);
+		}
 	}
 
 
@@ -1424,12 +1444,22 @@ namespace Smash4Online::Detail
 			if (rslot == localSlot)
 			{
 				RoomSetSitOut(rslot, !sl.sittingOut);
+				{
+					std::lock_guard lk(g_mtx);
+					if (rslot >= 0 && rslot < 4)
+						g_lastCommittedPanel[rslot] = {};
+				}
 				g_pendingCssSfx.store(1u, std::memory_order_release);
 				cemuLog_log(LogType::Force, "[Smash4OnlineUI] Room panel P{} name clicked -> sitOut={}", rslot + 1, !sl.sittingOut ? 1 : 0);
 			}
 			else if (rm.isHost && sl.occupied && rm.roomStatus == 0)
 			{
 				RoomSetSitOut(rslot, !sl.sittingOut);
+				{
+					std::lock_guard lk(g_mtx);
+					if (rslot >= 0 && rslot < 4)
+						g_lastCommittedPanel[rslot] = {};
+				}
 				g_pendingCssSfx.store(1u, std::memory_order_release);
 				cemuLog_log(LogType::Force, "[Smash4OnlineUI] Host force sitOut P{} name clicked -> sitOut={}", rslot + 1, !sl.sittingOut ? 1 : 0);
 			}
@@ -2124,7 +2154,8 @@ namespace Smash4Online::Detail
 				optTeamsTop = g_roomOptTeamsMode;
 			}
 			// Guarantee joiner (localSlot 1..3) and host (0) transition cleanly on native type_1 4-panel Room CSS.
-			if (rmSlotProbe.inRoom && rmSlotProbe.localSlot >= 0 && rmSlotProbe.localSlot < 4)
+			// Gate on cssF >= 22u (after Smash 4's CSS intro initializes CursorManager::cursors[0]).
+			if (rmSlotProbe.inRoom && rmSlotProbe.localSlot >= 0 && rmSlotProbe.localSlot < 4 && cssF >= kRoomCssCursorReadyFrame)
 			{
 				int oldLocalSlot = -1;
 				bool transitioned = false;
@@ -2133,7 +2164,7 @@ namespace Smash4Online::Detail
 				uint32_t initMiiSlot = 0xFFFFFFFFu;
 				{
 					std::lock_guard lk(g_mtx);
-					if (rmSlotProbe.localSlot != g_lastRoomLocalSlot)
+					if (ShouldCommitRoomLocalSlotTransition(rmSlotProbe.inRoom, rmSlotProbe.localSlot, g_lastRoomLocalSlot, cssF))
 					{
 						oldLocalSlot = g_lastRoomLocalSlot;
 						g_lastRoomLocalSlot = rmSlotProbe.localSlot;
@@ -2389,10 +2420,13 @@ namespace Smash4Online::Detail
 		uint8_t liveFid = ReadU8(sb0 + 0x18u + 0x02u);
 		uint8_t liveCid = ReadU8(sb0 + 0x18u + 0x04u);
 		bool coinHeld = IsLocalCoinHeldInHand();
+		const uint32_t cursor0State = ReadLocalCursor0State();
+		const bool localSittingOut =
+			(inRoom && localSlotIdx >= 0 && localSlotIdx < static_cast<int>(rmSlotProbe.slots.size()) &&
+			 (rmSlotProbe.slots[localSlotIdx].sittingOut || rmSlotProbe.slots[localSlotIdx].watching));
 
-		// Self-heal Room Guest cursor0 if liveFid==0xFF && !coinHeld (re-bind coin to cursor0 via CommitSlotEntry).
-		if (inRoom && localSlotIdx > 0 && kind0 == 2u && liveFid == 0xFFu && !coinHeld &&
-		    !mockActiveTop && (cssF >= 15u) && ((cssF % 15u) == 0u) &&
+		// Self-heal local Room cursor0 (both Host slot 0 and Guests 1..3) if cursor0 is inactive or unheld while empty.
+		if (ShouldSelfHealRoomLocalCursor(inRoom, localSlotIdx, localSittingOut, kind0, liveFid, coinHeld, cursor0State, mockActiveTop, cssF) &&
 		    g_hasCommitSlotEntry && !g_inCommitSlotEntry)
 		{
 			const uint32_t healEntryVa = VaSlotEntry92Scratch();
@@ -2409,6 +2443,9 @@ namespace Smash4Online::Detail
 				g_inCommitSlotEntry = false;
 				ctx.gpr[3] = savedR3;
 				ctx.gpr[4] = savedR4;
+				kind0 = ReadU8(sb0 + 0x18u + 0x06u);
+				liveFid = ReadU8(sb0 + 0x18u + 0x02u);
+				liveCid = ReadU8(sb0 + 0x18u + 0x04u);
 				coinHeld = IsLocalCoinHeldInHand();
 			}
 		}
@@ -2710,9 +2747,53 @@ namespace Smash4Online::Detail
 						}
 						else
 						{
-							WriteU8(sb0 + 0x18u + 0x05u, t);
-							std::lock_guard lk(g_mtx);
-							g_panelPortraits[slotIdx] = 0xFFu;
+							uint8_t lastCommittedKind = 0u;
+							{
+								std::lock_guard lk(g_mtx);
+								if (localRoomSlot >= 0 && localRoomSlot < 4)
+									lastCommittedKind = g_lastCommittedPanel[localRoomSlot].kind;
+							}
+							if (ShouldRebindLocalRoomSlotAfterSitOut(
+								    cssF, mockActive, false, coinPlaced, kind0, liveFid, coinHeld, lastCommittedKind))
+							{
+								const uint32_t slotEntryVa = VaSlotEntry92Scratch();
+								if (g_hasCommitSlotEntry && !g_inCommitSlotEntry &&
+								    slotEntryVa != 0u && memory_isAddressRangeAccessible(slotEntryVa, 92u))
+								{
+									uint8_t* dst = memory_getPointerFromVirtualOffset(slotEntryVa);
+									PrepareSlotEntry92(dst, localRoomSlot, /*isLocalHeldEmpty=*/true, /*kind=*/2u, /*fid=*/0xFFu, 0u, t);
+									const uint32_t savedR3 = ctx.gpr[3];
+									const uint32_t savedR4 = ctx.gpr[4];
+									g_inCommitSlotEntry = true;
+									PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, static_cast<uint32_t>(localRoomSlot), slotEntryVa);
+									g_inCommitSlotEntry = false;
+									ctx.gpr[3] = savedR3;
+									ctx.gpr[4] = savedR4;
+								}
+								else
+								{
+									WriteU8(sb0 + 0x18u + 0x02u, 0xFFu);
+									WriteU8(sb0 + 0x18u + 0x03u, 0u);
+									WriteU8(sb0 + 0x18u + 0x04u, 0u);
+									WriteU8(sb0 + 0x18u + 0x05u, t);
+									WriteU8(sb0 + 0x18u + 0x06u, 2u);
+									WriteU8(sb0 + 0x18u + 0x07u, 0xFFu);
+									WriteU8(sb0 + 0x18u + 0x08u, 0u);
+									WriteU8(sb0 + 0x18u + 0x09u, static_cast<uint8_t>(localRoomSlot));
+								}
+								kind0 = ReadU8(sb0 + 0x18u + 0x06u);
+								liveFid = ReadU8(sb0 + 0x18u + 0x02u);
+								coinHeld = IsLocalCoinHeldInHand();
+								std::lock_guard lk(g_mtx);
+								g_lastCommittedPanel[localRoomSlot] = { 2u, 0xFFu, 0u, t, mockVer };
+								g_panelPortraits[slotIdx] = 0xFFu;
+							}
+							else
+							{
+								WriteU8(sb0 + 0x18u + 0x05u, t);
+								std::lock_guard lk(g_mtx);
+								g_panelPortraits[slotIdx] = 0xFFu;
+							}
 						}
 					}
 					else if (sl.occupied && sl.fighterId != 0xFFu && !hideBlind)

@@ -455,7 +455,8 @@ namespace
 	{
 		const bool isRoomJoin = (s4.codePrompt == Smash4Online::CodePromptKind::JoinRoomCode);
 		const bool isRulesetCode = (s4.codePrompt == Smash4Online::CodePromptKind::RulesetCode);
-		const bool isConsonantOnly = isRoomJoin || isRulesetCode;
+		const bool isConsonantOnly = isRulesetCode;
+		const bool isDirectConnect = !isRoomJoin && !isRulesetCode;
 
 		const auto& pal = Pal();
 		const float hiDpiScale = std::max(1.0f, v.sc / 1.5f);
@@ -464,7 +465,7 @@ namespace
 		const float gridW = static_cast<float>(kKeypadCols) * keySize + static_cast<float>(kKeypadCols - 1) * keyGap;
 		const float gridH = static_cast<float>(kKeypadRows) * keySize + static_cast<float>(kKeypadRows - 1) * keyGap;
 		const float dispH = std::clamp(v.gh * 0.074f, 44.0f, 68.0f * hiDpiScale);
-		const bool showRecent = !isConsonantOnly && !s4.recentCodes.empty();
+		const bool showRecent = isDirectConnect && !s4.recentCodes.empty();
 		const float recentH = showRecent ? (30.0f * v.sc) : 0.0f;
 		const float errH = !s4.codePromptError.empty() ? (22.0f * v.sc) : 0.0f;
 		const float titleSz = v.bigSz * 0.88f;
@@ -499,7 +500,7 @@ namespace
 		const bool blink = (static_cast<int>(ImGui::GetTime() * 2.0) % 2) == 0;
 		if (empty)
 		{
-			const char* placeholder = isRulesetCode ? "NQRBTW" : (isRoomJoin ? "KFQB" : "ABCD#123");
+			const char* placeholder = isRulesetCode ? "NQRBTW" : (isRoomJoin ? "AQTDX7" : "ABCD#123");
 			const ImVec2 psz = v.title->CalcTextSizeA(dispSz, FLT_MAX, 0.0f, placeholder);
 			v.dl->AddText(v.title, dispSz,
 				ImVec2(std::round(cx0 + (gridW - psz.x) * 0.5f), std::round(dispY0 + (dispH - psz.y) * 0.5f)),
@@ -623,7 +624,9 @@ namespace
 				{
 					const char raw = kKeypadGrid[r][c];
 					const bool isSpecial = (raw == '<' || raw == '!' || raw == '+');
-					const bool enabled = isSpecial || (!isConsonantOnly || IsConsonantCodeCharAllowed(raw));
+					const bool enabled = isSpecial ||
+						(isRoomJoin ? Smash4Online::IsJoinRoomCodeCharAllowed(raw)
+							: (!isConsonantOnly || IsConsonantCodeCharAllowed(raw)));
 					const float kx = static_cast<float>(c) * (keySize + keyGap);
 					const float ky = gridOffY + static_cast<float>(r) * (keySize + keyGap);
 					ImGui::SetCursorPos(ImVec2(kx, ky));
@@ -654,7 +657,9 @@ namespace
 			{
 				const char raw = kKeypadGrid[r][c];
 				const bool isSpecial = (raw == '<' || raw == '!' || raw == '+');
-				const bool enabled = isSpecial || (!isConsonantOnly || IsConsonantCodeCharAllowed(raw));
+				const bool enabled = isSpecial ||
+					(isRoomJoin ? Smash4Online::IsJoinRoomCodeCharAllowed(raw)
+						: (!isConsonantOnly || IsConsonantCodeCharAllowed(raw)));
 				const bool sel = (r == s4.keypadCursorRow && c == s4.keypadCursorCol) ||
 				                 (hoveredKey == r * kKeypadCols + c);
 				const float kx = cx0 + static_cast<float>(c) * (keySize + keyGap);
@@ -707,7 +712,7 @@ namespace
 		fx = DrawHintToken(v, fx, fy, "A", pal.accentUnranked, "Type", pal.textSecondary, fSz);
 		fx = DrawHintToken(v, fx, fy, "B", pal.accentRed, "Del/Back", pal.textSecondary, fSz);
 		fx = DrawHintToken(v, fx, fy, "X", pal.cardRowSel, "Clear", pal.textSecondary, fSz);
-		if (!isConsonantOnly && !s4.keypadGhostSuffix.empty())
+		if (isDirectConnect && !s4.keypadGhostSuffix.empty())
 			fx = DrawHintToken(v, fx, fy, "Z", pal.accentPurple, "Accept", pal.textSecondary, fSz);
 		DrawHintToken(v, fx, fy, "START", pal.accentUnranked,
 			isRoomJoin ? "Join" : (isRulesetCode ? "Apply" : "Search"), pal.textPrimary, fSz);

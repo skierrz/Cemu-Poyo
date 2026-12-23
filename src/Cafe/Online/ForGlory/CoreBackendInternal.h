@@ -473,6 +473,11 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern uint8_t g_ipcExpectedMinPlayers;
 	extern uint64_t g_roomCreatedAtMs;
 	extern uint64_t g_lastRoomStartTryMs;
+	extern bool g_hasRoomRosterSnapshot;
+	extern std::string g_lastRoomRosterCode;
+	extern bool g_roomReplyCountNewerThanRoster;
+	extern uint64_t g_lastRoomRosterCatchupReqMs;
+	extern uint64_t g_lastNotEnoughPlayersLogMs;
 	extern uint64_t g_ipcPollCounter;
 	extern uint64_t g_lastIpcPollMs;
 	extern uint64_t g_lastStatusWriteMs;
@@ -506,7 +511,38 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern uint32_t g_replayGameNum;
 
 	// ---- Cross-TU internal helpers (all require g_mtx held) ----
+	std::string ToUpperAscii(std::string_view raw);
 	void ParseUserJsonFileLocked(bool force);
+
+	// Resolve game-status.json room.players count cleanly without upward-only max clamping:
+	// - When an authoritative RoomRoster snapshot is active, trust occupiedSlots directly
+	//   (unless a strictly newer RoomReply already reported a lower count before delayed RoomRoster arrives).
+	// - Without an authoritative RoomRoster snapshot, trust mmCurrentPlayers (>0) when in room.
+	inline constexpr uint8_t ResolveRoomStatusPlayerCount(
+		bool hasAuthoritativeRoster,
+		uint8_t occupiedSlots,
+		bool mmInRoom,
+		uint8_t mmCurrentPlayers,
+		bool replyCountNewerThanRoster,
+		uint8_t maxPlayers) noexcept
+	{
+		uint8_t curPlayers = occupiedSlots;
+		if (hasAuthoritativeRoster)
+		{
+			if (replyCountNewerThanRoster && mmInRoom && mmCurrentPlayers > 0u && mmCurrentPlayers < curPlayers)
+				curPlayers = mmCurrentPlayers;
+		}
+		else if (mmInRoom && mmCurrentPlayers > 0u)
+		{
+			curPlayers = mmCurrentPlayers;
+		}
+		const uint8_t clampedMax = (maxPlayers < 2u) ? 2u : maxPlayers;
+		if (curPlayers == 0u)
+			curPlayers = 1u;
+		if (curPlayers > clampedMax)
+			curPlayers = clampedMax;
+		return curPlayers;
+	}
 	void ConfigureMmClientLocked();
 	void FlushAndPumpMmLocked();
 	BrawlOnlineCore::MatchHandover BuildBrawlHandoverFromAssignmentLocked(const smash4_online::MatchAssignment& ma);

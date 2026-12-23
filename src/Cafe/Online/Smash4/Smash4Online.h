@@ -149,7 +149,7 @@ namespace Smash4Online
 		None = 0,
 		WithFriendsMenu = 1,   // 3-choice selector: Direct 1v1 / Create Room / Join Room
 		DirectConnectCode = 2, // Controller-driven keypad for opponent connect code (e.g. ABCD#123)
-		JoinRoomCode = 3,      // Controller-driven keypad for 4-letter room code (BCDFGHJKLMNPQRSTVWXZ)
+		JoinRoomCode = 3,      // Controller-driven keypad for 6-character room code (2-9, A-Z except I/O)
 		RoomRulesModal = 4,    // Host/guest Room Rules & Set Format modal (6 tabs: RULES/MORE/MATCH/STAGES/ITEMS/LOCAL)
 		RankedPingPopup = 5,   // Ranked high-ping confirmation popup (PLAY / CANCEL)
 		RulesetCode = 6,       // Controller-driven keypad for 6-char consonant ruleset code
@@ -779,6 +779,145 @@ namespace Smash4Online
 		bool localNeedsPick, bool anyPeerNeedsPick, bool allPeersCapable) noexcept
 	{
 		return inRoom && playerCount == 2u && allPeersCapable && (localNeedsPick || anyPeerNeedsPick);
+	}
+
+	// Canonical 4Glory 6-character room code alphabet matching libs/smash4_online/src/matchmaking_client.cpp
+	// kRoomAlphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ" (digits 2-9 and A-Z excluding I, O).
+	inline constexpr size_t kJoinRoomCodeMaxLen = 6u;
+
+	inline constexpr bool IsJoinRoomCodeCharAllowed(char c) noexcept
+	{
+		const char u = (c >= 'a' && c <= 'z') ? static_cast<char>(c - ('a' - 'A')) : c;
+		return (u >= '2' && u <= '9') ||
+		       (u >= 'A' && u <= 'Z' && u != 'I' && u != 'O');
+	}
+
+	inline constexpr bool IsConsonantRulesetCharAllowed(char c) noexcept
+	{
+		const char u = (c >= 'a' && c <= 'z') ? static_cast<char>(c - ('a' - 'A')) : c;
+		switch (u)
+		{
+		case 'B': case 'C': case 'D': case 'F': case 'G':
+		case 'H': case 'J': case 'K': case 'L': case 'M':
+		case 'N': case 'P': case 'Q': case 'R': case 'S':
+		case 'T': case 'V': case 'W': case 'X': case 'Z':
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	inline constexpr bool IsKeypadCharEnabledForPrompt(CodePromptKind kind, char ch) noexcept
+	{
+		if (ch == '<' || ch == '!' || ch == '+')
+			return true;
+		if (kind == CodePromptKind::JoinRoomCode)
+			return IsJoinRoomCodeCharAllowed(ch);
+		if (kind == CodePromptKind::RulesetCode)
+			return IsConsonantRulesetCharAllowed(ch);
+		return (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '#';
+	}
+
+	inline constexpr size_t KeypadMaxLenForPrompt(CodePromptKind kind, bool isDirectAppend = false) noexcept
+	{
+		if (kind == CodePromptKind::JoinRoomCode)
+			return kJoinRoomCodeMaxLen;
+		if (kind == CodePromptKind::RulesetCode)
+			return 6u;
+		return isDirectAppend ? 10u : 12u;
+	}
+
+	// Minimum CSS update frame before Room localSlot CommitSlotEntry transition or
+	// cursor0 recovery may fire (after Smash 4's CSS intro activates CursorManager::cursors[0]).
+	inline constexpr uint32_t kRoomCssCursorReadyFrame = 22u;
+
+	inline constexpr bool ShouldCommitRoomLocalSlotTransition(
+		bool inRoom, int localSlot, int lastRoomLocalSlot, uint32_t cssF) noexcept
+	{
+		return inRoom &&
+		       localSlot >= 0 && localSlot < 4 &&
+		       localSlot != lastRoomLocalSlot &&
+		       cssF >= kRoomCssCursorReadyFrame;
+	}
+
+	// Resolve the physical Smash 4 Wii U PadManager device index (0x1057581C[0..25],
+	// verified in USA v304 PadManager::Init 0x03372014..0x033720EC):
+	//   0      = VPAD 0 (Wii U GamePad)
+	//   2..8   = KPAD 0..6 (Pro Controller / Wii Remote)
+	//   9..16  = HPAD 0..7 (GameCube Adapter Ports 1..8)
+	inline constexpr int8_t ResolveLocalPracticePadSlot(LocalPadSource src, uint32_t gcPort) noexcept
+	{
+		switch (src)
+		{
+		case LocalPadSource::GameCube:
+			return static_cast<int8_t>(9u + (gcPort & 3u));
+		case LocalPadSource::Kpad:
+			return 2;
+		case LocalPadSource::Vpad:
+		default:
+			return 0;
+		}
+	}
+
+	// Build the 8-slot appState + 0xB58 + s*12 + 0 pad-slot table when returning to CSS
+	// from a netplay match: bind retSlot to the local player's real physical padSlot and
+	// clear all non-local slots to 0xFF so CharacterSelectNormalScene activates cursor0 cleanly.
+	inline constexpr std::array<uint8_t, 8> BuildPostMatchCssPadSlots(
+		int retSlot, LocalPadSource activeSrc, uint32_t activeGcPort) noexcept
+	{
+		std::array<uint8_t, 8> slots{ 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu };
+		const int clampedSlot = (retSlot >= 0 && retSlot < 8) ? retSlot : 0;
+		slots[static_cast<size_t>(clampedSlot)] =
+			static_cast<uint8_t>(ResolveLocalPracticePadSlot(activeSrc, activeGcPort));
+		return slots;
+	}
+
+	// Only write cursor0 stateObj+0x14 = 9 (fighter-selected state) when cursor0 is already
+	// active (curState != 0u); never clobber an inactive/uninitialized cursor before spawn.
+	inline constexpr bool ShouldSyncLocalCursor0SelectedState(uint32_t curCursor0State) noexcept
+	{
+		return curCursor0State != 0u;
+	}
+
+	// Periodic Room CSS self-heal for localSlotIdx >= 0 (both Host slot 0 and Guests 1..3):
+	// re-bind coin into cursor0's hand when an active Human slot has cursor0 inactive (state==0)
+	// or coin unheld while no fighter is selected.
+	inline constexpr bool ShouldSelfHealRoomLocalCursor(
+		bool inRoom,
+		int localSlotIdx,
+		bool localSittingOutOrWatching,
+		uint8_t kind0,
+		uint8_t liveFid,
+		bool coinHeld,
+		uint32_t cursor0State,
+		bool mockActive,
+		uint32_t cssF) noexcept
+	{
+		if (!inRoom || localSlotIdx < 0 || localSlotIdx >= 4 || localSittingOutOrWatching || mockActive)
+			return false;
+		if (kind0 != 2u || cssF < kRoomCssCursorReadyFrame || (cssF % 15u) != 0u)
+			return false;
+		return (liveFid == 0xFFu && !coinHeld) || (cursor0State == 0u);
+	}
+
+	// When a local Room player is active (NOT sittingOut && NOT watching) and has no placed coin,
+	// determine whether HookCssUpdate must immediately call CommitSlotEntry(kind=2, isLocalHeldEmpty=true, fid=0xFF)
+	// to restore the Human slot and place the coin back into cursor0's hand (e.g. sitOut 1 -> 0).
+	inline constexpr bool ShouldRebindLocalRoomSlotAfterSitOut(
+		uint32_t cssF,
+		bool mockActive,
+		bool localSittingOutOrWatching,
+		bool coinPlaced,
+		uint8_t kind0,
+		uint8_t liveFid,
+		bool coinHeld,
+		uint8_t lastCommittedKind) noexcept
+	{
+		if (cssF < kRoomCssCursorReadyFrame || mockActive || localSittingOutOrWatching || coinPlaced)
+			return false;
+		if (kind0 != 2u)
+			return true;
+		return (liveFid == 0xFFu && !coinHeld && lastCommittedKind != 2u);
 	}
 
 	// Shutdown / reset state on emulator exit.
