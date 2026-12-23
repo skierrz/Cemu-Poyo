@@ -156,6 +156,12 @@ bool CubebAPI::Stop()
 	return ok;
 }
 
+void CubebAPI::NotifyDiscontinuity()
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	m_ring.NotifyDiscontinuity();
+}
+
 void CubebAPI::SetVolume(sint32 volume)
 {
 	IAudioAPI::SetVolume(volume);

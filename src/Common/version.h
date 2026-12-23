@@ -1,5 +1,15 @@
 #ifndef EMULATOR_NAME
 
+#if defined(__has_include)
+#if __has_include("git_hash.h")
+#include "git_hash.h"
+#endif
+#endif
+
+#ifndef EMULATOR_HASH
+#define EMULATOR_HASH unknown
+#endif
+
 #define EMULATOR_NAME					"Cemu"
 
 #define EMULATOR_VERSION_SUFFIX			""

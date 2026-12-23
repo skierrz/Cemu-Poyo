@@ -199,10 +199,39 @@ namespace nsyshid
 			if (!ctrl)
 				return false;
 
-			auto toAxisByte = [](float v) -> uint8_t {
-				const float clamped = std::isfinite(v) ? std::clamp(v, -1.0f, 1.0f) : 0.0f;
-				const int val = static_cast<int>(std::lround(128.0f + clamped * 100.0f));
-				return static_cast<uint8_t>(std::clamp(val, 0, 255));
+			auto mapNormalizedStick = [](float vx, float vy, int effMax, int maxRadius, int deadzone,
+			                             uint8_t& outX, uint8_t& outY) noexcept {
+#if defined(ENABLE_4GLORY_PLUGIN)
+				wiiunet::smash4::map_normalized_stick_to_gc_bytes(vx, vy, effMax, maxRadius, deadzone, outX, outY);
+#else
+				const float fx = std::isfinite(vx) ? std::clamp(vx, -1.0f, 1.0f) : 0.0f;
+				const float fy = std::isfinite(vy) ? std::clamp(vy, -1.0f, 1.0f) : 0.0f;
+				int ix = static_cast<int>(std::lround(fx * static_cast<float>(effMax)));
+				int iy = static_cast<int>(std::lround(fy * static_cast<float>(effMax)));
+				if (std::fabs(fx) >= 0.995f && iy == 0)
+					ix = (fx > 0.0f) ? maxRadius : -maxRadius;
+				else if (std::fabs(fy) >= 0.995f && ix == 0)
+					iy = (fy > 0.0f) ? maxRadius : -maxRadius;
+				int8_t sx = static_cast<int8_t>(std::clamp(ix, -maxRadius, maxRadius));
+				int8_t sy = static_cast<int8_t>(std::clamp(iy, -maxRadius, maxRadius));
+				const int r2 = static_cast<int>(sx) * static_cast<int>(sx) + static_cast<int>(sy) * static_cast<int>(sy);
+				if (maxRadius * maxRadius < r2)
+				{
+					const int len = static_cast<int>(std::sqrt(static_cast<float>(r2)));
+					if (len > 0)
+					{
+						sx = static_cast<int8_t>(std::clamp((static_cast<int>(sx) * maxRadius) / len, -maxRadius, maxRadius));
+						sy = static_cast<int8_t>(std::clamp((static_cast<int>(sy) * maxRadius) / len, -maxRadius, maxRadius));
+					}
+				}
+				auto unclampAxis = [deadzone](int8_t v) noexcept -> uint8_t {
+					if (v == 0) return 128u;
+					const int raw = (v > 0) ? (128 + static_cast<int>(v) + deadzone) : (128 + static_cast<int>(v) - deadzone);
+					return static_cast<uint8_t>(std::clamp(raw, 0, 255));
+				};
+				outX = unclampAxis(sx);
+				outY = unclampAxis(sy);
+#endif
 			};
 			auto toTrigByte = [](float v, bool digital) -> uint8_t {
 				if (digital)
@@ -210,6 +239,21 @@ namespace nsyshid
 				const float clamped = std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 0.0f;
 				return static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(clamped * 220.0f)), 0, 255));
 			};
+#if defined(ENABLE_4GLORY_PLUGIN)
+			constexpr int kEffStickMax = wiiunet::smash4::kSmash4EffectiveStickMax;
+			constexpr int kMaxStickRad = wiiunet::smash4::kStickMax;
+			constexpr int kStickDz = wiiunet::smash4::kStickDeadzone;
+			constexpr int kEffSubMax = wiiunet::smash4::kSmash4EffectiveSubstickMax;
+			constexpr int kMaxSubRad = wiiunet::smash4::kSubstickMax;
+			constexpr int kSubDz = wiiunet::smash4::kSubstickDeadzone;
+#else
+			constexpr int kEffStickMax = 51;
+			constexpr int kMaxStickRad = 56;
+			constexpr int kStickDz = 15;
+			constexpr int kEffSubMax = 41;
+			constexpr int kMaxSubRad = 44;
+			constexpr int kSubDz = 15;
+#endif
 
 			GameCube::PadStatus pad = GameCube::PadStatus::Neutral();
 			uint16_t btns = 0;
@@ -236,10 +280,8 @@ namespace nsyshid
 				const glm::vec2 cstick = vpad->get_rotation();
 				const glm::vec2 trig = vpad->get_trigger();
 				pad.buttons = btns;
-				pad.stickX = toAxisByte(stick.x);
-				pad.stickY = toAxisByte(stick.y);
-				pad.cStickX = toAxisByte(cstick.x);
-				pad.cStickY = toAxisByte(cstick.y);
+				mapNormalizedStick(stick.x, stick.y, kEffStickMax, kMaxStickRad, kStickDz, pad.stickX, pad.stickY);
+				mapNormalizedStick(cstick.x, cstick.y, kEffSubMax, kMaxSubRad, kSubDz, pad.cStickX, pad.cStickY);
 				pad.triggerL = toTrigByte(trig.x, lDown);
 				pad.triggerR = toTrigByte(trig.y, rDown);
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -280,10 +322,8 @@ namespace nsyshid
 				const glm::vec2 cstick = pro->get_rotation();
 				const glm::vec2 trig = pro->get_trigger();
 				pad.buttons = btns;
-				pad.stickX = toAxisByte(stick.x);
-				pad.stickY = toAxisByte(stick.y);
-				pad.cStickX = toAxisByte(cstick.x);
-				pad.cStickY = toAxisByte(cstick.y);
+				mapNormalizedStick(stick.x, stick.y, kEffStickMax, kMaxStickRad, kStickDz, pad.stickX, pad.stickY);
+				mapNormalizedStick(cstick.x, cstick.y, kEffSubMax, kMaxSubRad, kSubDz, pad.cStickX, pad.cStickY);
 				pad.triggerL = toTrigByte(trig.x, lDown);
 				pad.triggerR = toTrigByte(trig.y, rDown);
 #if defined(ENABLE_4GLORY_PLUGIN)

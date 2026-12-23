@@ -1,4 +1,6 @@
+#include "Cafe/CafeSystem.h"
 #include "Cafe/HW/Latte/Core/LatteConst.h"
+#include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteSmash4TangentFallback.h"
 #include "Cafe/HW/Latte/Core/LatteShaderAssembly.h"
 #include "Cafe/HW/Latte/ISA/RegDefines.h"
 #include "Cafe/OS/libs/gx2/GX2.h" // todo - remove dependency
@@ -4020,10 +4022,15 @@ void LatteDecompiler_emitGLSLShader(LatteDecompilerShaderContext* shaderContext,
 		}
 
 		LatteFetchShader* parsedFetchShader = shaderContext->fetchShader;
+		uint32 validFetchedSemanticMask = 0u;
 		for(auto& bufferGroup : parsedFetchShader->bufferGroups)
 		{
 			for(sint32 i=0; i<bufferGroup.attribCount; i++)
+			{
+				if (bufferGroup.attrib[i].semanticId < 32u)
+					validFetchedSemanticMask |= (1u << bufferGroup.attrib[i].semanticId);
 				LatteDecompiler_emitAttributeImport(shaderContext, bufferGroup.attrib[i]);
+			}
 		}
 		for (auto& bufferGroup : parsedFetchShader->bufferGroupsInvalid)
 		{
@@ -4031,6 +4038,20 @@ void LatteDecompiler_emitGLSLShader(LatteDecompilerShaderContext* shaderContext,
 			// todo - figure out how the hardware actually handles this, currently we assume the input values are zero
 			for (sint32 i = 0; i < bufferGroup.attribCount; i++)
 				LatteDecompiler_emitAttributeImport(shaderContext, bufferGroup.attrib[i]);
+		}
+		if (const auto tangentPlan = LatteSmash4TangentFallback::AnalyzeMissingTangentSemantics(
+			CafeSystem::GetForegroundTitleId(),
+			validFetchedSemanticMask,
+			shaderContext->contextRegisters + mmSQ_VTX_SEMANTIC_0,
+			shaderContext->analyzer.gprUseMask,
+			shaderContext->analyzer.usesRelativeGPRRead);
+			tangentPlan.Active())
+		{
+			const bool isSignedIntDefault = (shaderContext->typeTracker.defaultDataType == LATTE_DECOMPILER_DTYPE_SIGNED_INT);
+			const std::string snippet = LatteSmash4TangentFallback::BuildFallbackGlslSnippet(
+				tangentPlan, isSignedIntDefault, shaderContext->typeTracker.useArrayGPRs);
+			if (!snippet.empty())
+				src->add(snippet);
 		}
 	}
 	else if (shader->shaderType == LatteConst::ShaderType::Pixel)

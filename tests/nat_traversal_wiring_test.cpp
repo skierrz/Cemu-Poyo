@@ -801,9 +801,11 @@ namespace
 			s.natStatus.external_ip = "203.0.113.42"; // MUST NEVER appear in output!
 			s.ipv6Ready = true;
 			s.dslite = false;
+			s.peerHasIpv6 = true;
+			s.peerHasIpv4Cand = true;
 
 			const std::string line = FormatRouteDiagnosticLog(s);
-			NAT_CHECK(line == "[4GloryNet] route=direct-v4 rtt=24ms upnp=ok natpmp=none ipv6=ok dslite=0");
+			NAT_CHECK(line == "[4GloryNet] route=direct-v4 rtt=24ms upnp=ok natpmp=none ipv6=ok dslite=0 peer_v6=1 v4_cand=1");
 			NAT_CHECK(line.find("203.0.113.42") == std::string::npos);
 			NAT_CHECK(!std::regex_search(line, ipv4Regex));
 			NAT_CHECK(!std::regex_search(line, ipv6Regex));
@@ -819,10 +821,12 @@ namespace
 			s.natStatus.router_has_no_ipv4 = true;
 			s.ipv6Ready = true;
 			s.dslite = true;
+			s.peerHasIpv6 = true;
+			s.peerHasIpv4Cand = false;
 			s.switched = true;
 
 			const std::string line = FormatRouteDiagnosticLog(s);
-			NAT_CHECK(line == "[4GloryNet] route=direct-v6 rtt=19ms upnp=no-v4 natpmp=none ipv6=ok dslite=1 switched=1");
+			NAT_CHECK(line == "[4GloryNet] route=direct-v6 rtt=19ms upnp=no-v4 natpmp=none ipv6=ok dslite=1 peer_v6=1 v4_cand=0 switched=1");
 			NAT_CHECK(!std::regex_search(line, ipv4Regex));
 			NAT_CHECK(!std::regex_search(line, ipv6Regex));
 		}
@@ -840,7 +844,7 @@ namespace
 			s.dslite = true;
 
 			const std::string line = FormatRouteDiagnosticLog(s);
-			NAT_CHECK(line == "[4GloryNet] route=relay rtt=172ms upnp=none natpmp=pcp ipv6=cf-proxy dslite=1");
+			NAT_CHECK(line == "[4GloryNet] route=relay rtt=172ms upnp=none natpmp=pcp ipv6=cf-proxy dslite=1 peer_v6=0 v4_cand=0");
 			NAT_CHECK(line.find("100.64.0.9") == std::string::npos);
 			NAT_CHECK(!std::regex_search(line, ipv4Regex));
 		}
@@ -855,7 +859,7 @@ namespace
 			s.dslite = false;
 
 			const std::string line = FormatRouteDiagnosticLog(s);
-			NAT_CHECK(line == "[4GloryNet] route=direct-v4 rtt=na upnp=skip natpmp=skip ipv6=skip dslite=0");
+			NAT_CHECK(line == "[4GloryNet] route=direct-v4 rtt=na upnp=skip natpmp=skip ipv6=skip dslite=0 peer_v6=0 v4_cand=0");
 		}
 
 		// 4e. RouteLogTracker deduplication and transition detection
@@ -1404,6 +1408,40 @@ namespace
 		NAT_CHECK(qpkt2.local_port == ntohs(cliAddr2.sin_port));
 		NAT_CHECK((qpkt2.flags & smash4_online::kMmFlagHasIpv6) != 0u);
 		NAT_CHECK(qpkt2.local_ipv6.valid);
+		// Match 2+ MUST refresh SM46 IPv6 port rather than advertising Match 1's released socket port.
+		NAT_CHECK(qpkt2.local_ipv6.port == GlobalNatTraversal().Probe6BoundPort());
+
+		// Also verify ReleaseIpv6PortForBind() invalidates LocalIpv6ForMm() while keeping active match
+		// BuildRouteDiagnostic() ipv6Ready=true, and EnsureProbe6Active() refreshes to a brand-new SM46 reply!
+		{
+			NatTraversalManager m2;
+			NatTraversalConfig m2Cfg{};
+			m2Cfg.mmHost = "127.0.0.1";
+			m2Cfg.mmPort = 43113u;
+			m2Cfg.probe6Host = "::1";
+			m2Cfg.probe6Port = probe6Srv.port;
+			m2Cfg.disableSharedBootDiscovery = true;
+			m2.Init(m2Cfg);
+			NAT_CHECK(m2.WaitProbe6Reply(1500u));
+			const uint16_t p1Port = m2.LocalIpv6().port;
+			NAT_CHECK(p1Port != 0u && p1Port == m2.Probe6BoundPort());
+
+			const auto rel = m2.ReleaseIpv6PortForBind();
+			NAT_CHECK(rel.externalPort6 == p1Port);
+			// After release, MM advertisement is empty (no stale port!), while active Match 1 telemetry stays ipv6=ok!
+			NAT_CHECK(!m2.LocalIpv6().valid);
+			NAT_CHECK(!m2.LocalIpv6ForMm().valid);
+			const auto activeDiag = m2.BuildRouteDiagnostic(
+				wiiunet::RelayRouteKind::kDirectIPv6, 15, nullptr, false, false, true, true);
+			NAT_CHECK(activeDiag.ipv6Ready);
+
+			// Re-arm for Match 2: WaitProbe6Reply MUST wait for the new socket's SM46 reply!
+			m2.EnsureProbe6Active();
+			NAT_CHECK(m2.WaitProbe6Reply(1500u));
+			const uint16_t p2Port = m2.LocalIpv6().port;
+			NAT_CHECK(p2Port != 0u && p2Port == m2.Probe6BoundPort());
+			m2.Shutdown();
+		}
 
 		// Shutdown MUST cleanly tear down GlobalNatTraversal.
 		ForGloryOnline::CoreBackend::Shutdown();

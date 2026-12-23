@@ -6,8 +6,6 @@
 #include "wx/treectrl.h"
 #include <map>
 
-#define WXMAKINGDLL_CHECKTREE
-
 // dll export macros
 #ifdef WXMAKINGDLL_CHECKTREE
     #define WXDLLIMPEXP_CHECKTREE WXEXPORT

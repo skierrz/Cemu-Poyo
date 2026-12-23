@@ -72,6 +72,8 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		bool ipv6CloudflareProxy = false;
 		bool dslite = false;
 		bool switched = false;
+		bool peerHasIpv6 = false;
+		bool peerHasIpv4Cand = false;
 	};
 
 	const char* RelayRouteKindTag(wiiunet::RelayRouteKind route) noexcept;
@@ -192,7 +194,9 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		                                             int32_t rttMs,
 		                                             const wiiunet::NatMappingStatus* relayNatStatus,
 		                                             bool dslite,
-		                                             bool switched = false) const;
+		                                             bool switched = false,
+		                                             bool peerHasIpv6 = false,
+		                                             bool peerHasIpv4Cand = false) const;
 
 	private:
 		void StartDiscoveryLocked();
@@ -219,6 +223,7 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		bool m_probe6ServerLoopback = false;
 		uint16_t m_lastProbe6BoundPort = 0u;
 		wiiunet::Ipv6Endpoint m_localIpv6{};
+		bool m_ipv6PortReleasedForMatch = false;
 		uint64_t m_lastProbe6TxUs = 0u;
 	};
 

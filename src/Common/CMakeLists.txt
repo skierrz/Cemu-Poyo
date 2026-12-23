@@ -57,7 +57,10 @@ endif()
 
 # CemuCommon always builts the precompiled header
 target_precompile_headers(CemuCommon PRIVATE precompiled.h)
-target_include_directories(CemuCommon PUBLIC "../")
+target_include_directories(CemuCommon PUBLIC "../" "${CMAKE_BINARY_DIR}/generated")
+if(TARGET cemu_git_hash)
+	add_dependencies(CemuCommon cemu_git_hash)
+endif()
 
 target_link_libraries(CemuCommon PRIVATE
 	glm::glm

@@ -25,8 +25,12 @@ namespace wiiunet::smash4 {
 
 constexpr int kStickDeadzone = 15;
 constexpr int kStickMax = 56;
+// Retail Smash 4 3-stage pipeline (PadGc /54.88 -> BattleMapper *127 -> HumanController /118)
+// saturates ctrl_f to 1.000 at hpad_s8 == 51 (main) / 41 (C-stick), not 56 / 44.
+constexpr int kSmash4EffectiveStickMax = 51;
 constexpr int kSubstickDeadzone = 15;
 constexpr int kSubstickMax = 44;
+constexpr int kSmash4EffectiveSubstickMax = 41;
 constexpr int kTriggerDeadzone = 30;
 constexpr int kTriggerMax = 150;
 
@@ -363,18 +367,32 @@ inline Smash4Pad map_raw_gc_to_smash4_pad(uint16_t raw_buttons,
     }
 
     const int denom = (profile == RectangleProfile::ProjectPlus) ? 100 : 80;
-    auto scale_axis = [denom](uint8_t raw, int max_r) noexcept -> int8_t {
+    auto scale_axis = [denom](uint8_t raw, int eff_max) noexcept -> int8_t {
         const int d = std::clamp(static_cast<int>(raw) - 128, -denom, denom);
-        const int scaled = (d >= 0) ? ((d * max_r + denom / 2) / denom)
-                                    : -(((-d) * max_r + denom / 2) / denom);
-        return static_cast<int8_t>(std::clamp(scaled, -max_r, max_r));
+        const int scaled = (d >= 0) ? ((d * eff_max + denom / 2) / denom)
+                                    : -(((-d) * eff_max + denom / 2) / denom);
+        return static_cast<int8_t>(std::clamp(scaled, -eff_max, eff_max));
     };
 
-    pad.sx = scale_axis(raw_sx, kStickMax);
-    pad.sy = scale_axis(raw_sy, kStickMax);
+    const int dx = std::clamp(static_cast<int>(raw_sx) - 128, -denom, denom);
+    const int dy = std::clamp(static_cast<int>(raw_sy) - 128, -denom, denom);
+    pad.sx = scale_axis(raw_sx, kSmash4EffectiveStickMax);
+    pad.sy = scale_axis(raw_sy, kSmash4EffectiveStickMax);
+    // Pure cardinal full deflection hits kStickMax for full CSS cursor speed while ctrl_f == 1.000.
+    if (std::abs(dx) >= denom && dy == 0)
+        pad.sx = static_cast<int8_t>((dx > 0) ? kStickMax : -kStickMax);
+    else if (std::abs(dy) >= denom && dx == 0)
+        pad.sy = static_cast<int8_t>((dy > 0) ? kStickMax : -kStickMax);
     clamp_stick_circle_radius(pad.sx, pad.sy, kStickMax);
-    pad.cx = scale_axis(raw_cx, kSubstickMax);
-    pad.cy = scale_axis(raw_cy, kSubstickMax);
+
+    const int cdx = std::clamp(static_cast<int>(raw_cx) - 128, -denom, denom);
+    const int cdy = std::clamp(static_cast<int>(raw_cy) - 128, -denom, denom);
+    pad.cx = scale_axis(raw_cx, kSmash4EffectiveSubstickMax);
+    pad.cy = scale_axis(raw_cy, kSmash4EffectiveSubstickMax);
+    if (std::abs(cdx) >= denom && cdy == 0)
+        pad.cx = static_cast<int8_t>((cdx > 0) ? kSubstickMax : -kSubstickMax);
+    else if (std::abs(cdy) >= denom && cdx == 0)
+        pad.cy = static_cast<int8_t>((cdy > 0) ? kSubstickMax : -kSubstickMax);
     clamp_stick_circle_radius(pad.cx, pad.cy, kSubstickMax);
 
     auto map_trig = [](uint8_t raw) noexcept -> uint8_t {
@@ -397,6 +415,31 @@ inline Smash4Pad map_raw_gc_to_smash4_pad(uint16_t raw_buttons,
         }
     }
     return pad;
+}
+
+// Maps a normalized [-1, 1] 2D stick pair (e.g. from mapped HID/WFPP/Pro/Xbox/DS4/B0XX)
+// into raw retail GC bytes that round-trip through nn_hpad::ClampStickCircle with exact
+// Smash 4 linear scaling (eff_max = 51 main / 41 C-stick, pure cardinal -> max_radius).
+inline void map_normalized_stick_to_gc_bytes(float vx,
+                                             float vy,
+                                             int eff_max,
+                                             int max_radius,
+                                             int deadzone,
+                                             uint8_t& out_x,
+                                             uint8_t& out_y) noexcept {
+    const float fx = std::isfinite(vx) ? std::clamp(vx, -1.0f, 1.0f) : 0.0f;
+    const float fy = std::isfinite(vy) ? std::clamp(vy, -1.0f, 1.0f) : 0.0f;
+    int ix = static_cast<int>(std::lround(fx * static_cast<float>(eff_max)));
+    int iy = static_cast<int>(std::lround(fy * static_cast<float>(eff_max)));
+    if (std::fabs(fx) >= 0.995f && iy == 0)
+        ix = (fx > 0.0f) ? max_radius : -max_radius;
+    else if (std::fabs(fy) >= 0.995f && ix == 0)
+        iy = (fy > 0.0f) ? max_radius : -max_radius;
+    int8_t sx = static_cast<int8_t>(std::clamp(ix, -max_radius, max_radius));
+    int8_t sy = static_cast<int8_t>(std::clamp(iy, -max_radius, max_radius));
+    clamp_stick_circle_radius(sx, sy, max_radius);
+    out_x = unclamp_retail_stick_axis(sx, deadzone);
+    out_y = unclamp_retail_stick_axis(sy, deadzone);
 }
 
 inline void clamp_rest(Smash4Pad& pad) noexcept {

@@ -553,7 +553,7 @@ namespace Smash4Online
 						dst.inGame = GetBoolArg(so, "in_game", false);
 						dst.team = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(so, "team", 0)), 0, 2));
 						dst.fighterId = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(so, "fighter_id", 255)), 0, 255));
-						dst.costumeId = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(so, "costume_id", 0)), 0, 15));
+						dst.costumeId = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(so, "costume_id", 0)), 0, 254));
 						dst.wins = static_cast<uint16_t>(std::max(0.0, GetNumArg(so, "wins", 0.0)));
 						dst.name = GetStrArg(so, "name", "");
 						dst.code = GetStrArg(so, "code", "");

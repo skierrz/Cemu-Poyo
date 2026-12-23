@@ -1,4 +1,5 @@
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+#include "wiiunet/wire_io.h"
 
 #include <algorithm>
 #include <chrono>
@@ -377,6 +378,70 @@ namespace ForGloryOnline::CoreBackend
 			}
 		}
 
+		bool EncodePresenceHeartbeat(uint64_t clientId,
+		                             PresenceState state,
+		                             uint8_t flags,
+		                             const std::array<uint8_t, 32>& manifestSha256,
+		                             const std::array<uint8_t, smash4_online::kAccountUidBytes>& uid,
+		                             std::string_view playKey,
+		                             std::array<uint8_t, kMmPresenceHeartbeatWireBytes>& out) noexcept
+		{
+			if (clientId == 0ull || playKey.empty() || playKey.size() > smash4_online::kPlayKeyWireMax)
+				return false;
+			const uint8_t stVal = static_cast<uint8_t>(state);
+			if (stVal > static_cast<uint8_t>(PresenceState::kWaitingRoom))
+				return false;
+
+			out.fill(0u);
+			// 12B SM4M v1 header
+			wiiunet::wire::write_u32_le(out.data() + 0u, smash4_online::kMmMagic);
+			out[4] = smash4_online::kMmVersion;
+			out[5] = kMmMsgPresenceHeartbeat;
+			wiiunet::wire::write_u16_le(out.data() + 6u, static_cast<uint16_t>(kMmPresenceHeartbeatBodyBytes));
+
+			// 104B body: client_id(8) + state(1) + flags(1) + reserved(2) + manifest(32) + auth(16 + 44)
+			uint8_t* body = out.data() + smash4_online::kMmHeaderBytes;
+			wiiunet::wire::write_u64_le(body + 0u, clientId);
+			body[8] = stVal;
+			body[9] = flags;
+			wiiunet::wire::write_u16_le(body + 10u, 0u);
+			std::memcpy(body + 12u, manifestSha256.data(), 32u);
+			std::memcpy(body + 44u, uid.data(), smash4_online::kAccountUidBytes);
+			std::memcpy(body + 60u, playKey.data(), playKey.size());
+
+			const uint32_t c0 = wiiunet::crc32(out.data(), 8u, 0u);
+			const uint32_t crc = wiiunet::crc32(body, kMmPresenceHeartbeatBodyBytes, c0);
+			wiiunet::wire::write_u32_le(out.data() + 8u, crc);
+			return true;
+		}
+
+		bool EncodePresenceLeave(uint64_t clientId,
+		                         const std::array<uint8_t, smash4_online::kAccountUidBytes>& uid,
+		                         std::string_view playKey,
+		                         std::array<uint8_t, kMmPresenceLeaveWireBytes>& out) noexcept
+		{
+			if (clientId == 0ull || playKey.empty() || playKey.size() > smash4_online::kPlayKeyWireMax)
+				return false;
+
+			out.fill(0u);
+			// 12B SM4M v1 header
+			wiiunet::wire::write_u32_le(out.data() + 0u, smash4_online::kMmMagic);
+			out[4] = smash4_online::kMmVersion;
+			out[5] = kMmMsgPresenceLeave;
+			wiiunet::wire::write_u16_le(out.data() + 6u, static_cast<uint16_t>(kMmPresenceLeaveBodyBytes));
+
+			// 68B body: client_id(8) + auth(16 + 44)
+			uint8_t* body = out.data() + smash4_online::kMmHeaderBytes;
+			wiiunet::wire::write_u64_le(body + 0u, clientId);
+			std::memcpy(body + 8u, uid.data(), smash4_online::kAccountUidBytes);
+			std::memcpy(body + 24u, playKey.data(), playKey.size());
+
+			const uint32_t c0 = wiiunet::crc32(out.data(), 8u, 0u);
+			const uint32_t crc = wiiunet::crc32(body, kMmPresenceLeaveBodyBytes, c0);
+			wiiunet::wire::write_u32_le(out.data() + 8u, crc);
+			return true;
+		}
+
 		// ---- MmUdpSocket ----
 		MmUdpSocket::~MmUdpSocket()
 		{
@@ -391,6 +456,8 @@ namespace ForGloryOnline::CoreBackend
 			if (m_host == host && m_port == port && m_sock != wiiunet::udp::kBadSock && m_peerResolved)
 				return true;
 			Close();
+			m_lastPeerValid = false;
+			m_lastPeerAddrLen = 0;
 			m_host = host;
 			m_port = port;
 			return true;
@@ -471,6 +538,11 @@ namespace ForGloryOnline::CoreBackend
 			if (!m_peerResolved)
 				return false;
 
+			m_lastPeerAddr = m_peerAddr;
+			m_lastPeerAddrLen = m_peerAddrLen;
+			m_lastPeerFamily = m_family;
+			m_lastPeerValid = true;
+
 			m_sock = ::socket(m_family, SOCK_DGRAM, IPPROTO_UDP);
 			if (m_sock == wiiunet::udp::kBadSock)
 			{
@@ -527,6 +599,58 @@ namespace ForGloryOnline::CoreBackend
 				wiiunet::udp::kSendNoSigPipeFlags,
 				reinterpret_cast<const sockaddr*>(&m_peerAddr),
 				m_peerAddrLen);
+			if (sent > 0)
+			{
+				m_txCount.fetch_add(1u, std::memory_order_relaxed);
+				return true;
+			}
+			return false;
+		}
+
+		bool MmUdpSocket::SendFireAndForgetToConfiguredPeer(const uint8_t* data, size_t len) noexcept
+		{
+			if (!data || len == 0u)
+				return false;
+			if (IsOpen())
+				return SendDatagram(data, len);
+			if (!m_lastPeerValid || m_lastPeerAddrLen <= 0)
+				return false;
+
+			wiiunet::udp::ensure_wsa();
+			wiiunet::udp::UdpSock tmpSock = ::socket(m_lastPeerFamily, SOCK_DGRAM, IPPROTO_UDP);
+			if (tmpSock == wiiunet::udp::kBadSock)
+				return false;
+			wiiunet::udp::set_nonblocking(tmpSock);
+			wiiunet::udp::disable_connreset(tmpSock);
+			wiiunet::udp::disable_sigpipe(tmpSock);
+
+			const bool peerIsLoopback = IsLoopbackHost(m_host) || IsLoopbackSockAddr(m_lastPeerAddr, m_lastPeerFamily);
+			const bool useLoopbackBind = IsLoopbackBindRequested() || peerIsLoopback;
+			if (m_lastPeerFamily == AF_INET)
+			{
+				sockaddr_in bindAddr{};
+				bindAddr.sin_family = AF_INET;
+				bindAddr.sin_addr.s_addr = htonl(useLoopbackBind ? INADDR_LOOPBACK : INADDR_ANY);
+				bindAddr.sin_port = 0;
+				(void)::bind(tmpSock, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr));
+			}
+			else if (m_lastPeerFamily == AF_INET6)
+			{
+				sockaddr_in6 bindAddr6{};
+				bindAddr6.sin6_family = AF_INET6;
+				bindAddr6.sin6_addr = useLoopbackBind ? in6addr_loopback : in6addr_any;
+				bindAddr6.sin6_port = 0;
+				(void)::bind(tmpSock, reinterpret_cast<const sockaddr*>(&bindAddr6), sizeof(bindAddr6));
+			}
+
+			const int sent = ::sendto(
+				tmpSock,
+				reinterpret_cast<const char*>(data),
+				static_cast<int>(len),
+				wiiunet::udp::kSendNoSigPipeFlags,
+				reinterpret_cast<const sockaddr*>(&m_lastPeerAddr),
+				m_lastPeerAddrLen);
+			wiiunet::udp::close_sock(tmpSock);
 			if (sent > 0)
 			{
 				m_txCount.fetch_add(1u, std::memory_order_relaxed);

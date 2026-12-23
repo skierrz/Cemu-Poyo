@@ -888,6 +888,15 @@ namespace Smash4Online::Detail
 		bool isOnlineCss = false;
 		{
 			std::lock_guard lk(g_mtx);
+			g_cssSceneThis = 0u;
+			g_panelLumenDoc = 0u;
+			g_cssBoundLumenTexts.clear();
+			g_panelLumenBindings.clear();
+			if (!g_inOnlineStageStrike.load(std::memory_order_acquire))
+			{
+				g_sssSceneThis = 0u;
+				g_sssIconGridPtr = 0u;
+			}
 			g_btn08LastRepurposedWidget = 0u;
 			g_btn08LastRepurposedLine2.clear();
 			g_desyncDetectedInGame = false;

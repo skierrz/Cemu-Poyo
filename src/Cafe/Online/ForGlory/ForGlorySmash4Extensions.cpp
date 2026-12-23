@@ -887,7 +887,34 @@ namespace ForGloryOnline::Extensions
 
 		// Configure GC Trigger Fix hard-lock policy (OFF on Vanilla, auto-enabled on verified non-Vanilla mods).
 		const auto gcPol = smash4_online::resolve_gc_trigger_fix_policy(manifest, std::nullopt, &st.host);
-		Rollback::SetLocalGcTriggerFixPolicy(gcPol.effective_enabled, gcPol.threshold);
+		bool effectiveGcTriggerFix = gcPol.effective_enabled;
+		if (effectiveGcTriggerFix)
+		{
+			// Mod-agnostic auto-yield: if ANY guest .asm mod patches Smash 4's native trigger/pad-builder
+			// hooks (USA v304), yield host trigger-click synthesis so the mod's Hard Press / Light Shield
+			// code receives unmodified raw kBtnL/kBtnR + analog tl/tr (0..150) over S4NT.
+			static constexpr std::array<std::pair<uint32_t, uint32_t>, 3> kVanillaTriggerHookWords = {{
+				{ 0x030B8F08u, 0x9421FFB8u },
+				{ 0x03458680u, 0x2C030000u },
+				{ 0x02E71774u, 0x9421FF90u },
+			}};
+			for (const auto& [va, vanillaWord] : kVanillaTriggerHookWords)
+			{
+				if (st.host.is_accessible(va, 4u))
+				{
+					const uint32_t liveWord = memory_readU32(va);
+					if (liveWord != vanillaWord)
+					{
+						effectiveGcTriggerFix = false;
+						cemuLog_log(LogType::Force,
+							"[ForGlory:Ext] Guest mod patches trigger hook (VA=0x{:08x} word=0x{:08x} != 0x{:08x}) -> auto-yielding host GC trigger-click synthesis",
+							va, liveWord, vanillaWord);
+						break;
+					}
+				}
+			}
+		}
+		Rollback::SetLocalGcTriggerFixPolicy(effectiveGcTriggerFix, gcPol.threshold);
 
 		// Wire SaveUnlockPlugin + ModRulesetPlugin (Option 2: 4xM 4-stock / 8-min + legal random stage mask).
 		st.saveUnlock.refresh_from_env();

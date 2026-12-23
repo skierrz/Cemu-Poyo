@@ -326,6 +326,10 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		line += ipv6Tag;
 		line += " dslite=";
 		line += snap.dslite ? "1" : "0";
+		line += " peer_v6=";
+		line += snap.peerHasIpv6 ? "1" : "0";
+		line += " v4_cand=";
+		line += snap.peerHasIpv4Cand ? "1" : "0";
 		if (snap.switched)
 			line += " switched=1";
 		return line;
@@ -502,7 +506,11 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 			const std::string token = wiiunet::probe6_generate_token();
 			if (m_probe6.open(m_effectiveProbe6Host, m_effectiveProbe6Port, token, err))
 			{
-				m_lastProbe6BoundPort = m_probe6.bound_port();
+				const uint16_t bound = m_probe6.bound_port();
+				if (m_ipv6PortReleasedForMatch || (m_localIpv6.valid && m_localIpv6.port != bound))
+					m_localIpv6 = {};
+				m_ipv6PortReleasedForMatch = false;
+				m_lastProbe6BoundPort = bound;
 				m_probe6ServerCfProxy = m_probe6.server_is_cloudflare_proxy();
 				m_lastProbe6TxUs = nowUs;
 			}
@@ -530,7 +538,11 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		const std::string token = wiiunet::probe6_generate_token();
 		if (m_probe6.open(wiiunet::format_ipv6_addr(v6Srv.addr), v6Srv.port, token, err))
 		{
-			m_lastProbe6BoundPort = m_probe6.bound_port();
+			const uint16_t bound = m_probe6.bound_port();
+			if (m_ipv6PortReleasedForMatch || (m_localIpv6.valid && m_localIpv6.port != bound))
+				m_localIpv6 = {};
+			m_ipv6PortReleasedForMatch = false;
+			m_lastProbe6BoundPort = bound;
 			m_lastProbe6TxUs = nowUs;
 		}
 	}
@@ -618,6 +630,7 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 			if (seen.valid && seen.port != 0u && Ipv6BytesNonZero(seen.addr) && !(seen == m_localIpv6))
 			{
 				m_localIpv6 = seen;
+				m_ipv6PortReleasedForMatch = false;
 				updated = true;
 			}
 		}
@@ -638,7 +651,7 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 			if (!m_initialized || m_cfg.relayOnly)
 				return false;
 			TryOpenProbe6Locked(wiiunet::udp::steady_now_us());
-			if (m_localIpv6.valid && m_localIpv6.port != 0u)
+			if (!m_ipv6PortReleasedForMatch && m_localIpv6.valid && m_localIpv6.port != 0u)
 				return true;
 			if (!m_probe6.is_open())
 				return false;
@@ -652,6 +665,7 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 
 		std::lock_guard lk(m_mtx);
 		m_localIpv6 = seen;
+		m_ipv6PortReleasedForMatch = false;
 		return true;
 	}
 
@@ -685,6 +699,9 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 				(m_localIpv6.valid && wiiunet::is_ipv6_loopback(m_localIpv6.addr));
 			out.bindHost6 = isLoopbackV6 ? "::1" : "::";
 		}
+		// Mark released so Match 2+ never advertises Match 1's closed ephemeral port to mm.4glory.gg,
+		// while preserving m_localIpv6 for Match 1's active [4GloryNet] route diagnostic until re-armed.
+		m_ipv6PortReleasedForMatch = true;
 		return out;
 	}
 
@@ -696,6 +713,10 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		std::lock_guard lk(m_mtx);
 		if (!m_initialized || m_cfg.relayOnly || m_probe6Skipped || m_probe6.is_open())
 			return;
+		// Clear stale Match 1 IPv6 cache so Match 2+ always refreshes SM46 on its new ephemeral port.
+		m_localIpv6 = {};
+		m_lastProbe6BoundPort = 0u;
+		m_ipv6PortReleasedForMatch = false;
 		if (!m_explicitProbe6 && !m_autoProbe6Pending)
 			m_autoProbe6Pending = true;
 		TryOpenProbe6Locked(nowUs);
@@ -730,6 +751,7 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		m_probe6ServerLoopback = false;
 		m_lastProbe6BoundPort = 0u;
 		m_localIpv6 = {};
+		m_ipv6PortReleasedForMatch = false;
 		m_lastProbe6TxUs = 0u;
 	}
 
@@ -779,6 +801,8 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 	wiiunet::Ipv6Endpoint NatTraversalManager::LocalIpv6() const
 	{
 		std::lock_guard lk(m_mtx);
+		if (m_ipv6PortReleasedForMatch)
+			return {};
 		return m_localIpv6;
 	}
 
@@ -786,7 +810,7 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 	{
 		std::lock_guard lk(m_mtx);
 		smash4_online::MmIpv6Endpoint out{};
-		if (!m_cfg.relayOnly && m_localIpv6.valid && m_localIpv6.port != 0u &&
+		if (!m_cfg.relayOnly && !m_ipv6PortReleasedForMatch && m_localIpv6.valid && m_localIpv6.port != 0u &&
 		    Ipv6BytesNonZero(m_localIpv6.addr))
 		{
 			out.addr = m_localIpv6.addr;
@@ -969,13 +993,17 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		int32_t rttMs,
 		const wiiunet::NatMappingStatus* relayNatStatus,
 		bool dslite,
-		bool switched) const
+		bool switched,
+		bool peerHasIpv6,
+		bool peerHasIpv4Cand) const
 	{
 		RouteDiagnosticSnapshot snap{};
 		snap.route = route;
 		snap.rttMs = rttMs;
 		snap.dslite = dslite;
 		snap.switched = switched;
+		snap.peerHasIpv6 = peerHasIpv6;
+		snap.peerHasIpv4Cand = peerHasIpv4Cand;
 
 		const wiiunet::NatMappingStatus preMmStatus = m_mapper.status();
 		(void)MergeNatStatusPreferMapped(preMmStatus, relayNatStatus, snap.natStatus);

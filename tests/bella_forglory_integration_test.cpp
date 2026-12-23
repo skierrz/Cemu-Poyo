@@ -12,8 +12,10 @@
 namespace fs = std::filesystem;
 
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
+#include "Cafe/Online/ForGlory/CoreBackendInternal.h"
 #include "Cafe/Online/ForGlory/ForGloryChatText.h"
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
+#include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteSmash4TangentFallback.h"
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
 #define FORGLORY_WAVE03_WITH_CORE_BACKEND 1
 #include "Cafe/Online/ForGlory/ForGloryWave03Tests.h"
@@ -35,6 +37,7 @@ namespace fs = std::filesystem;
 #include "wiiunet/smash4/crossplay_digest.h"
 #include "wiiunet/smash4/session_seed.h"
 #include "wiiunet/udp_socket.h"
+#include "wiiunet/wire_io.h"
 
 #include <picojson.h>
 
@@ -3509,13 +3512,13 @@ namespace
 			Rollback::PadInput rawIn{};
 			rawIn.hasRawGC = true;
 			rawIn.rawGC = GameCube::PadStatus::Neutral();
-			rawIn.rawGC.stickX = 198u; // MX+H (+70) -> +39
+			rawIn.rawGC.stickX = 198u; // MX+H (+70) -> +36 (ctrl_f == 0.703)
 			rawIn.rawGC.stickY = 128u;
 			rawIn.rawGC.triggerL = 49u; // LS=49 in ProjectPlus -> lifted to shield line 48!
 			rawIn.rawGC.buttons = wiiunet::smash4::kBtnUp; // Taunt stays taunt when opt-in is OFF
 			const auto blobRaw = Rollback::PackPadInputToWiiuNetBlob(rawIn, Rollback::WiiuNetWireMode::Smash4CrossplayHpad, true);
 			const auto padRaw = wiiunet::smash4::unpack_smash4_blob(blobRaw);
-			BFG_CHECK(padRaw.sx == 39 && padRaw.sy == 0);
+			BFG_CHECK(padRaw.sx == 36 && padRaw.sy == 0);
 			BFG_CHECK(padRaw.tl == wiiunet::smash4::kTriggerLine);
 			BFG_CHECK((padRaw.buttons & wiiunet::smash4::kBtnUp) != 0u);
 
@@ -3531,20 +3534,20 @@ namespace
 			BFG_CHECK((padTaunt.buttons & (wiiunet::smash4::kBtnUp | wiiunet::smash4::kBtnDown)) == 0u);
 			BFG_CHECK(padTaunt.tl == wiiunet::smash4::kTriggerLine && padTaunt.tr == wiiunet::smash4::kTriggerLine);
 
-			// Already preProcessed by SampleLocalHostPad (unclamped to retail byte 128+39+15 = 182):
+			// Already preProcessed by SampleLocalHostPad (unclamped to retail byte 128+36+15 = 179):
 			// PackPadInputToWiiuNetBlob MUST NOT double-apply ProjectPlus scaling or taunt remap!
 			Rollback::PadInput preIn{};
 			preIn.hasRawGC = true;
 			preIn.rawGC = GameCube::PadStatus::Neutral();
-			preIn.rawGC.stickX = wiiunet::smash4::unclamp_retail_stick_axis(39, wiiunet::smash4::kStickDeadzone);
+			preIn.rawGC.stickX = wiiunet::smash4::unclamp_retail_stick_axis(36, wiiunet::smash4::kStickDeadzone);
 			preIn.rawGC.buttons = wiiunet::smash4::kBtnUp;
 			preIn.rawGC.preProcessed = true;
 			const auto blobPre = Rollback::PackPadInputToWiiuNetBlob(preIn, Rollback::WiiuNetWireMode::Smash4CrossplayHpad, true);
 			const auto padPre = wiiunet::smash4::unpack_smash4_blob(blobPre);
-			BFG_CHECK(padPre.sx == 39 && padPre.sy == 0);
+			BFG_CHECK(padPre.sx == 36 && padPre.sy == 0);
 			BFG_CHECK((padPre.buttons & wiiunet::smash4::kBtnUp) != 0u);
 
-			// Ultimate mode: MY+H (raw 154 -> +18), LS=49 -> tl=48, and dUp is NOT remapped even if flag is true!
+			// Ultimate mode: MY+H (raw 154 -> +17), LS=49 -> tl=48, and dUp is NOT remapped even if flag is true!
 			Rollback::SetLocalRectangleProfile(wiiunet::smash4::RectangleProfile::Ultimate);
 			Rollback::PadInput ultIn{};
 			ultIn.hasRawGC = true;
@@ -3554,7 +3557,7 @@ namespace
 			ultIn.rawGC.buttons = wiiunet::smash4::kBtnUp;
 			const auto blobUlt = Rollback::PackPadInputToWiiuNetBlob(ultIn, Rollback::WiiuNetWireMode::Smash4CrossplayHpad, true);
 			const auto padUlt = wiiunet::smash4::unpack_smash4_blob(blobUlt);
-			BFG_CHECK(padUlt.sx == 18 && padUlt.tl == wiiunet::smash4::kTriggerLine);
+			BFG_CHECK(padUlt.sx == 17 && padUlt.tl == wiiunet::smash4::kTriggerLine);
 			BFG_CHECK((padUlt.buttons & wiiunet::smash4::kBtnUp) != 0u);
 
 			Rollback::SetLocalRectanglePplusTauntShield(false);
@@ -4624,6 +4627,405 @@ namespace
 		wiiunet::udp::close_sock(mockMm);
 		fs::remove_all(tmpDir, ec);
 	}
+
+	// Suite 24: v0.3.4 Emergency Playability Hotfix invariants:
+	//   24a. B0XX Mod X + Mapped-Controller exact 3-stage Smash 4 stick pipeline & angle tolerances
+	//   24b. Rooms self-clone gate, vacated-slot scrub, unoccupied full scrub, and Chat serial updates
+	//   24c. SM4M 0x24 PresenceHeartbeat (116B) & 0x25 PresenceLeave (80B) wire codec, CRC32 & UDP lifecycle
+	//   24d. 4xM black Melee skins runtime tangent/binormal fallback (0-byte diff on Vanilla c00)
+	void TestV034HotfixInvariants()
+	{
+		// 24a. B0XX Mod X + Mapped-Controller 3-stage forward_smash4_ctrl_f unit & property tests
+		{
+			using namespace wiiunet::smash4;
+			auto forward_smash4_ctrl_f = [](int8_t hpad_s8) noexcept -> float {
+				const float pad_f = std::clamp(static_cast<float>(hpad_s8) / 54.88f, -1.0f, 1.0f);
+				const int8_t s8 = static_cast<int8_t>(static_cast<int32_t>(pad_f * 127.0f));
+				const float ctrl_f = std::clamp(static_cast<float>(s8) / 118.0f, -1.0f, 1.0f);
+				return (std::fabs(ctrl_f) <= 0.20f) ? 0.0f : ctrl_f;
+			};
+			auto angleDeg = [](float x, float y) noexcept -> double {
+				return std::atan2(static_cast<double>(y), static_cast<double>(x)) * (180.0 / 3.14159265358979323846);
+			};
+
+			// Project+ Mod X / Mod Y / Full Cardinal / Wavedash angles
+			const Smash4Pad ppMxH = map_raw_gc_to_smash4_pad(0u, 198u, 128u, 128u, 128u, 0u, 0u, RectangleProfile::ProjectPlus);
+			const float ppMxHf = forward_smash4_ctrl_f(ppMxH.sx);
+			BFG_CHECK(ppMxH.sx == 36);
+			BFG_CHECK(ppMxHf >= 0.69f && ppMxHf <= 0.72f); // Strictly < 0.83 Vanilla & < 0.85 4xM dash!
+
+			const Smash4Pad ppMxV = map_raw_gc_to_smash4_pad(0u, 128u, 188u, 128u, 128u, 0u, 0u, RectangleProfile::ProjectPlus);
+			BFG_CHECK(ppMxV.sy == 31 && forward_smash4_ctrl_f(ppMxV.sy) < 0.65f); // Strictly below 0.6625 tap-jump!
+
+			const Smash4Pad ppMyH = map_raw_gc_to_smash4_pad(0u, 163u, 128u, 128u, 128u, 0u, 0u, RectangleProfile::ProjectPlus);
+			const float ppMyHf = forward_smash4_ctrl_f(ppMyH.sx);
+			BFG_CHECK(ppMyH.sx == 18 && ppMyHf >= 0.33f && ppMyHf <= 0.37f);
+
+			const Smash4Pad ppFull = map_raw_gc_to_smash4_pad(0u, 228u, 128u, 128u, 128u, 0u, 0u, RectangleProfile::ProjectPlus);
+			BFG_CHECK(ppFull.sx == kStickMax && forward_smash4_ctrl_f(ppFull.sx) == 1.0f);
+
+			const Smash4Pad ppWdPico = map_raw_gc_to_smash4_pad(0u, 200u, 159u, 128u, 128u, 0u, 0u, RectangleProfile::ProjectPlus);
+			const double picoDeg = angleDeg(forward_smash4_ctrl_f(ppWdPico.sx), forward_smash4_ctrl_f(ppWdPico.sy));
+			BFG_CHECK(std::fabs(picoDeg - angleDeg(72.0f, 31.0f)) <= 1.0);
+
+			const Smash4Pad ppWdHay = map_raw_gc_to_smash4_pad(0u, 210u, 163u, 128u, 128u, 0u, 0u, RectangleProfile::ProjectPlus);
+			const double hayDeg = angleDeg(forward_smash4_ctrl_f(ppWdHay.sx), forward_smash4_ctrl_f(ppWdHay.sy));
+			BFG_CHECK(std::fabs(hayDeg - angleDeg(82.0f, 35.0f)) <= 1.0);
+
+			// Ultimate Mod X / Mod Y / Full Cardinal / Wavedash
+			const Smash4Pad ultMxH = map_raw_gc_to_smash4_pad(0u, 181u, 128u, 128u, 128u, 0u, 0u, RectangleProfile::Ultimate);
+			const float ultMxHf = forward_smash4_ctrl_f(ultMxH.sx);
+			BFG_CHECK(ultMxH.sx == 34 && ultMxHf >= 0.65f && ultMxHf <= 0.68f);
+
+			const Smash4Pad ultMyH = map_raw_gc_to_smash4_pad(0u, 155u, 128u, 128u, 128u, 0u, 0u, RectangleProfile::Ultimate);
+			const float ultMyHf = forward_smash4_ctrl_f(ultMyH.sx);
+			BFG_CHECK(ultMyH.sx == 17 && ultMyHf >= 0.32f && ultMyHf <= 0.35f);
+
+			const Smash4Pad ultFull = map_raw_gc_to_smash4_pad(0u, 208u, 128u, 128u, 128u, 0u, 0u, RectangleProfile::Ultimate);
+			BFG_CHECK(ultFull.sx == kStickMax && forward_smash4_ctrl_f(ultFull.sx) == 1.0f);
+
+			const Smash4Pad ultWd = map_raw_gc_to_smash4_pad(0u, 179u, 158u, 128u, 128u, 0u, 0u, RectangleProfile::Ultimate);
+			const double ultWdDeg = angleDeg(forward_smash4_ctrl_f(ultWd.sx), forward_smash4_ctrl_f(ultWd.sy));
+			BFG_CHECK(std::fabs(ultWdDeg - angleDeg(51.0f, 30.0f)) <= 1.0);
+
+			// Mapped controller (SampleFromMappedController): stick.x = 0.70f MUST yield [0.69, 0.72], NEVER 1.000!
+			uint8_t rawX = 0u, rawY = 0u;
+			map_normalized_stick_to_gc_bytes(0.70f, 0.0f, kSmash4EffectiveStickMax, kStickMax, kStickDeadzone, rawX, rawY);
+			int8_t cx = 0, cy = 0;
+			retail_clamp_stick_circle(rawX, rawY, kStickDeadzone, kStickMax, cx, cy);
+			BFG_CHECK(cx == 36 && cy == 0);
+			const float mapped70 = forward_smash4_ctrl_f(cx);
+			BFG_CHECK(mapped70 >= 0.69f && mapped70 <= 0.72f);
+
+			// Mapped full cardinal -> 56 -> ctrl_f == 1.000; hostile NaN/Inf -> neutral 128 -> 0
+			map_normalized_stick_to_gc_bytes(1.0f, 0.0f, kSmash4EffectiveStickMax, kStickMax, kStickDeadzone, rawX, rawY);
+			retail_clamp_stick_circle(rawX, rawY, kStickDeadzone, kStickMax, cx, cy);
+			BFG_CHECK(cx == kStickMax && forward_smash4_ctrl_f(cx) == 1.0f);
+			map_normalized_stick_to_gc_bytes(std::numeric_limits<float>::quiet_NaN(),
+			                                 std::numeric_limits<float>::infinity(),
+			                                 kSmash4EffectiveStickMax, kStickMax, kStickDeadzone, rawX, rawY);
+			BFG_CHECK(rawX == 128u && rawY == 128u);
+
+			// Property test: monotonicity across [0.25 .. 0.95] mapped floats with zero premature 1.0 clipping before 0.96
+			float prevCtrl = 0.0f;
+			for (int pct = 25; pct <= 95; pct += 5)
+			{
+				const float v = static_cast<float>(pct) / 100.0f;
+				map_normalized_stick_to_gc_bytes(v, 0.0f, kSmash4EffectiveStickMax, kStickMax, kStickDeadzone, rawX, rawY);
+				retail_clamp_stick_circle(rawX, rawY, kStickDeadzone, kStickMax, cx, cy);
+				const float cf = forward_smash4_ctrl_f(cx);
+				BFG_CHECK(cf >= prevCtrl);
+				if (pct <= 85)
+					BFG_CHECK(cf < 0.92f);
+				prevCtrl = cf;
+			}
+		}
+
+		// 24b. All 4 Rooms self-cloning, vacated-slot scrub, unoccupied full scrub & Chat serial regression tests
+		{
+			wiiunet::udp::ensure_wsa();
+			wiiunet::udp::UdpSock mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			BFG_CHECK(mockMm != wiiunet::udp::kBadSock);
+			wiiunet::udp::set_nonblocking(mockMm);
+			sockaddr_in bindAddr{};
+			bindAddr.sin_family = AF_INET;
+			bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			bindAddr.sin_port = 0;
+			BFG_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0);
+			sockaddr_in bound{};
+			wiiunet::udp::SockLen boundLen = sizeof(bound);
+			BFG_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&bound), &boundLen) == 0);
+			const uint16_t mmPort = ntohs(bound.sin_port);
+
+			const fs::path tmpDir = fs::temp_directory_path() / "forglory_suite24_rooms_and_presence";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+			{
+				std::ofstream uf(tmpDir / "user.json", std::ios::binary | std::ios::trunc);
+				uf << R"({"uid":"11111111-2222-4333-8444-555555555555","playKey":"test-play-key-v034-presence-ok","connectCode":"SEI#309","displayName":"Seimy"})";
+			}
+
+			ForGloryOnline::CoreBackend::SetActive(true);
+			BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", mmPort, "http://127.0.0.1:1");
+
+			// 24c live check part 1: Init() emits SM4M 0x24 PresenceHeartbeat (116B, MenuIdle) over UDP!
+			bool sawBootPresence = false;
+			sockaddr_in clientAddr{};
+			wiiunet::udp::SockLen clientLen = sizeof(clientAddr);
+			{
+				std::array<uint8_t, 512> buf{};
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+				while (std::chrono::steady_clock::now() < deadline)
+				{
+					clientLen = sizeof(clientAddr);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0,
+					                         reinterpret_cast<sockaddr*>(&clientAddr), &clientLen);
+					if (n == static_cast<int>(ForGloryOnline::CoreBackend::Detail::kMmPresenceHeartbeatWireBytes) &&
+					    buf[5] == ForGloryOnline::CoreBackend::Detail::kMmMsgPresenceHeartbeat)
+					{
+						BFG_CHECK(wiiunet::wire::rd_u32_le(buf.data()) == smash4_online::kMmMagic);
+						BFG_CHECK(buf[4] == smash4_online::kMmVersion);
+						BFG_CHECK(wiiunet::wire::rd_u16_le(buf.data() + 6) == ForGloryOnline::CoreBackend::Detail::kMmPresenceHeartbeatBodyBytes);
+						BFG_CHECK(buf[12 + 8] == static_cast<uint8_t>(ForGloryOnline::CoreBackend::Detail::PresenceState::kMenuIdle));
+						const uint32_t expectedCrc = wiiunet::crc32(
+							buf.data() + 12,
+							ForGloryOnline::CoreBackend::Detail::kMmPresenceHeartbeatBodyBytes,
+							wiiunet::crc32(buf.data(), 8u, 0u));
+						BFG_CHECK(wiiunet::wire::rd_u32_le(buf.data() + 8) == expectedCrc);
+						sawBootPresence = true;
+						break;
+					}
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+			}
+			BFG_CHECK(sawBootPresence);
+
+			// Room test 1: Guest RoomJoin() + immediate GetRoomSnapshot() BEFORE any RoomReply arrives!
+			std::string joinErr;
+			BFG_CHECK(BrawlOnlineCore::RoomJoin("7M3LHF", &joinErr));
+			const auto snapPending = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(snapPending.inRoom);
+			BFG_CHECK(snapPending.joining);
+			BFG_CHECK(!snapPending.isHost);
+			BFG_CHECK(snapPending.localSlot == -1);
+			BFG_CHECK(snapPending.slots.size() >= 4u);
+			BFG_CHECK(!snapPending.slots[0].occupied);
+			BFG_CHECK(snapPending.slots[0].name.empty());
+			BFG_CHECK(snapPending.slots[0].code.empty());
+
+			// Drain RoomJoin packet so we have exact client UDP endpoint
+			bool gotRoomJoin = false;
+			{
+				std::array<uint8_t, 2048> buf{};
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+				while (std::chrono::steady_clock::now() < deadline)
+				{
+					clientLen = sizeof(clientAddr);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0,
+					                         reinterpret_cast<sockaddr*>(&clientAddr), &clientLen);
+					smash4_online::MmPacket pkt{};
+					if (n > 0 && smash4_online::decode_mm_packet(buf.data(), static_cast<size_t>(n), pkt) &&
+					    pkt.type == smash4_online::MmMsgType::kRoomJoin)
+					{
+						gotRoomJoin = true;
+						break;
+					}
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+			}
+			BFG_CHECK(gotRoomJoin);
+
+			const auto sendRoomReply = [&](uint8_t localSlot, uint8_t curP, uint8_t maxP) {
+				smash4_online::MmPacket rep{};
+				rep.type = smash4_online::MmMsgType::kRoomReply;
+				rep.status = smash4_online::MatchmakingError::kOk;
+				rep.room_code = "7M3LHF";
+				rep.local_slot = localSlot;
+				rep.current_players = curP;
+				rep.max_players = maxP;
+				std::vector<uint8_t> wire;
+				BFG_CHECK(smash4_online::encode_mm_packet(rep, wire));
+				::sendto(mockMm, reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()), 0,
+				         reinterpret_cast<const sockaddr*>(&clientAddr), clientLen);
+				std::this_thread::sleep_for(std::chrono::milliseconds(20));
+			};
+
+			bool chatChanged = false;
+			const uint64_t chatSerBeforeJoin = BrawlOnlineCore::ChatGetView(0u, chatChanged).serial;
+
+			// Room test 2: Deliver kRoomReply(kOk, local_slot=1, cur=2, max=4) -> ZERO self-cloning!
+			sendRoomReply(1u, 2u, 4u);
+			const auto snapJoined = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(snapJoined.localSlot == 1);
+			BFG_CHECK(!snapJoined.joining);
+			BFG_CHECK(!snapJoined.isHost);
+			BFG_CHECK(snapJoined.slots[1].occupied && snapJoined.slots[1].name == "Seimy" && snapJoined.slots[1].code == "SEI#309");
+			BFG_CHECK(snapJoined.slots[0].occupied && snapJoined.slots[0].name != "Seimy" && snapJoined.slots[0].code != "SEI#309");
+			chatChanged = false;
+			const auto chatJoined = BrawlOnlineCore::ChatGetView(chatSerBeforeJoin, chatChanged);
+			BFG_CHECK(chatChanged && chatJoined.serial > chatSerBeforeJoin);
+			for (const auto& m : chatJoined.members)
+				if (!m.isMe)
+					BFG_CHECK(m.name != "Seimy");
+
+			// Room test 3: Ready local slot 1, then compact to local_slot=0 while cur=2 -> vacated slot 1 scrubbed!
+			BrawlOnlineCore::RoomSetLocalLock(true, 1u, 12u, 0u, 4u);
+			const auto snapReady = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(snapReady.slots[1].ready && snapReady.slots[1].fighterId == 12u);
+
+			const uint64_t chatSerBeforePromote = BrawlOnlineCore::ChatGetView(0u, chatChanged).serial;
+			sendRoomReply(0u, 2u, 4u);
+			const auto snapPromoted = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(snapPromoted.localSlot == 0 && snapPromoted.isHost);
+			BFG_CHECK(snapPromoted.slots[0].name == "Seimy" && snapPromoted.slots[0].code == "SEI#309");
+			BFG_CHECK(snapPromoted.slots[1].occupied);
+			BFG_CHECK(!snapPromoted.slots[1].ready);
+			BFG_CHECK(snapPromoted.slots[1].name != "Seimy");
+			BFG_CHECK(snapPromoted.slots[1].code != "SEI#309");
+			BFG_CHECK(snapPromoted.slots[1].fighterId == 0xFFu);
+			chatChanged = false;
+			const auto chatPromoted = BrawlOnlineCore::ChatGetView(chatSerBeforePromote, chatChanged);
+			BFG_CHECK(chatChanged && chatPromoted.serial > chatSerBeforePromote);
+
+			// Room test 4: Peer leaves -> kRoomReply(kOk, local_slot=0, cur=1, max=4) -> slot 1 fully scrubbed & Chat 0 remote members!
+			const uint64_t chatSerBeforeLeave = chatPromoted.serial;
+			sendRoomReply(0u, 1u, 4u);
+			const auto snapAlone = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(snapAlone.localSlot == 0);
+			BFG_CHECK(!snapAlone.slots[1].occupied);
+			BFG_CHECK(!snapAlone.slots[1].ready);
+			BFG_CHECK(snapAlone.slots[1].name.empty());
+			BFG_CHECK(snapAlone.slots[1].code.empty());
+			BFG_CHECK(snapAlone.slots[1].fighterId == 0xFFu);
+			BFG_CHECK(snapAlone.slots[1].costumeId == 0u);
+			BFG_CHECK(!snapAlone.slots[1].sittingOut);
+			BFG_CHECK(!snapAlone.slots[1].watching);
+			BFG_CHECK(!snapAlone.slots[1].inGame);
+			BFG_CHECK(snapAlone.slots[1].wins == 0u);
+			chatChanged = false;
+			const auto chatAlone = BrawlOnlineCore::ChatGetView(chatSerBeforeLeave, chatChanged);
+			BFG_CHECK(chatChanged && chatAlone.serial > chatSerBeforeLeave);
+			size_t remoteMembers = 0u;
+			for (const auto& m : chatAlone.members)
+				if (!m.isMe) ++remoteMembers;
+			BFG_CHECK(remoteMembers == 0u);
+
+			// 24c live check part 2: Shutdown() emits SM4M 0x25 PresenceLeave (80B) with valid CRC32!
+			BrawlOnlineCore::Shutdown();
+			bool sawPresenceLeave = false;
+			{
+				std::array<uint8_t, 512> buf{};
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+				while (std::chrono::steady_clock::now() < deadline)
+				{
+					sockaddr_in from{};
+					wiiunet::udp::SockLen flen = sizeof(from);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0,
+					                         reinterpret_cast<sockaddr*>(&from), &flen);
+					if (n == static_cast<int>(ForGloryOnline::CoreBackend::Detail::kMmPresenceLeaveWireBytes) &&
+					    buf[5] == ForGloryOnline::CoreBackend::Detail::kMmMsgPresenceLeave)
+					{
+						BFG_CHECK(wiiunet::wire::rd_u32_le(buf.data()) == smash4_online::kMmMagic);
+						BFG_CHECK(buf[4] == smash4_online::kMmVersion);
+						BFG_CHECK(wiiunet::wire::rd_u16_le(buf.data() + 6) == ForGloryOnline::CoreBackend::Detail::kMmPresenceLeaveBodyBytes);
+						const uint32_t expectedCrc = wiiunet::crc32(
+							buf.data() + 12,
+							ForGloryOnline::CoreBackend::Detail::kMmPresenceLeaveBodyBytes,
+							wiiunet::crc32(buf.data(), 8u, 0u));
+						BFG_CHECK(wiiunet::wire::rd_u32_le(buf.data() + 8) == expectedCrc);
+						sawPresenceLeave = true;
+						break;
+					}
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+			}
+			BFG_CHECK(sawPresenceLeave);
+
+			ForGloryOnline::CoreBackend::SetActive(false);
+			wiiunet::udp::close_sock(mockMm);
+			fs::remove_all(tmpDir, ec);
+		}
+
+		// 24c. Pure SM4M 0x24 / 0x25 wire codec validation & malformed rejection
+		{
+			using namespace ForGloryOnline::CoreBackend::Detail;
+			const std::array<uint8_t, 32> manifest{
+				0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
+				0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0, 0x01,
+				0x11, 0x21, 0x31, 0x41, 0x51, 0x61, 0x71, 0x81,
+				0x91, 0xA1, 0xB1, 0xC1, 0xD1, 0xE1, 0xF1, 0x02,
+			};
+			const std::array<uint8_t, smash4_online::kAccountUidBytes> uid{
+				0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x43, 0x33,
+				0x84, 0x44, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+			};
+			std::array<uint8_t, kMmPresenceHeartbeatWireBytes> hb{};
+			BFG_CHECK(EncodePresenceHeartbeat(0x123456789ABCDEF0ull, PresenceState::kInMatch, 0u, manifest, uid, "pk_live_012345", hb));
+			BFG_CHECK(hb.size() == 116u);
+			BFG_CHECK(wiiunet::wire::rd_u32_le(hb.data()) == smash4_online::kMmMagic);
+			BFG_CHECK(hb[4] == 1u && hb[5] == 0x24u);
+			BFG_CHECK(wiiunet::wire::rd_u16_le(hb.data() + 6u) == 104u);
+			BFG_CHECK(wiiunet::wire::rd_u64_le(hb.data() + 12u) == 0x123456789ABCDEF0ull);
+			BFG_CHECK(hb[20] == 1u && hb[21] == 0u && hb[22] == 0u && hb[23] == 0u);
+			BFG_CHECK(std::memcmp(hb.data() + 24u, manifest.data(), 32u) == 0);
+			BFG_CHECK(std::memcmp(hb.data() + 56u, uid.data(), 16u) == 0);
+			BFG_CHECK(std::memcmp(hb.data() + 72u, "pk_live_012345", 14u) == 0);
+			BFG_CHECK(hb[72u + 14u] == 0u && hb[115u] == 0u);
+			const uint32_t hbCrc = wiiunet::crc32(hb.data() + 12u, 104u, wiiunet::crc32(hb.data(), 8u, 0u));
+			BFG_CHECK(wiiunet::wire::rd_u32_le(hb.data() + 8u) == hbCrc);
+
+			// Invalid inputs fail closed
+			BFG_CHECK(!EncodePresenceHeartbeat(0ull, PresenceState::kMenuIdle, 0u, manifest, uid, "pk", hb));
+			BFG_CHECK(!EncodePresenceHeartbeat(1ull, static_cast<PresenceState>(3u), 0u, manifest, uid, "pk", hb));
+			BFG_CHECK(!EncodePresenceHeartbeat(1ull, PresenceState::kMenuIdle, 0u, manifest, uid, "", hb));
+			BFG_CHECK(!EncodePresenceHeartbeat(1ull, PresenceState::kMenuIdle, 0u, manifest, uid, std::string(45u, 'a'), hb));
+
+			std::array<uint8_t, kMmPresenceLeaveWireBytes> lv{};
+			BFG_CHECK(EncodePresenceLeave(0xCAFEBABEull, uid, "pk_live_012345", lv));
+			BFG_CHECK(lv.size() == 80u);
+			BFG_CHECK(lv[4] == 1u && lv[5] == 0x25u);
+			BFG_CHECK(wiiunet::wire::rd_u16_le(lv.data() + 6u) == 68u);
+			BFG_CHECK(wiiunet::wire::rd_u64_le(lv.data() + 12u) == 0xCAFEBABEull);
+			const uint32_t lvCrc = wiiunet::crc32(lv.data() + 12u, 68u, wiiunet::crc32(lv.data(), 8u, 0u));
+			BFG_CHECK(wiiunet::wire::rd_u32_le(lv.data() + 8u) == lvCrc);
+			BFG_CHECK(!EncodePresenceLeave(0ull, uid, "pk", lv));
+		}
+
+		// 24d. 4xM Black Melee Skins runtime safeguard (LatteSmash4TangentFallback) unit tests
+		{
+			using namespace LatteSmash4TangentFallback;
+			std::array<uint32_t, 32> semRegs{};
+			semRegs.fill(0xFFu);
+			semRegs[0] = 0u;  // R1 = a_Position
+			semRegs[1] = 1u;  // R2 = a_Normal
+			semRegs[2] = 2u;  // R3 = a_TexCoord0
+			semRegs[3] = 6u;  // R4 = a_Binormal
+			semRegs[4] = 7u;  // R5 = a_Tangent
+			std::array<uint8_t, 16> gprMask{};
+			for (uint32_t r : { 1u, 2u, 3u, 4u, 5u })
+				gprMask[r / 8u] |= static_cast<uint8_t>(1u << (r % 8u));
+
+			const uint32_t vanillaMask = (1u << 0u) | (1u << 1u) | (1u << 2u) | (1u << 6u) | (1u << 7u);
+			const uint32_t melee4xmMask = (1u << 0u) | (1u << 1u) | (1u << 2u); // vT=0x46 omits sem 6 & 7
+
+			// Non-Smash 4 game -> inactive (0-byte diff)
+			BFG_CHECK(!AnalyzeMissingTangentSemantics(0x00050000101C9400ull, melee4xmMask, semRegs.data(), gprMask.data(), false).Active());
+
+			// Vanilla Falco c00 (vT=0x47, sem 6 & 7 present) -> inactive (0-byte diff)
+			BFG_CHECK(!AnalyzeMissingTangentSemantics(kSmash4UsaTitleId, vanillaMask, semRegs.data(), gprMask.data(), false).Active());
+
+			// Non-normal-mapped eye mesh (VS does not read R4/R5) -> inactive
+			std::array<uint8_t, 16> eyeMask{};
+			for (uint32_t r : { 1u, 2u, 3u })
+				eyeMask[r / 8u] |= static_cast<uint8_t>(1u << (r % 8u));
+			BFG_CHECK(!AnalyzeMissingTangentSemantics(kSmash4UsaTitleId, melee4xmMask, semRegs.data(), eyeMask.data(), false).Active());
+
+			// 4xM Melee Falco/Fox c08 (vT=0x46) -> active for BOTH Binormal (R4) and Tangent (R5)!
+			const auto plan = AnalyzeMissingTangentSemantics(kSmash4UsaTitleId, melee4xmMask, semRegs.data(), gprMask.data(), false);
+			BFG_CHECK(plan.Active());
+			BFG_CHECK(plan.normalReg == 2u && plan.binormalReg == 4u && plan.tangentReg == 5u);
+
+			const std::string glslInt = BuildFallbackGlslSnippet(plan, true, false);
+			BFG_CHECK(glslInt.find("intBitsToFloat(R2i.xyz)") != std::string::npos);
+			BFG_CHECK(glslInt.find("R5i = floatBitsToInt(vec4(_fgT, 1.0));") != std::string::npos);
+			BFG_CHECK(glslInt.find("R4i = floatBitsToInt(vec4(_fgB, 1.0));") != std::string::npos);
+			BFG_CHECK(glslInt.find("1e-8") != std::string::npos);
+
+			const std::string glslFltArr = BuildFallbackGlslSnippet(plan, false, true);
+			BFG_CHECK(glslFltArr.find("Rf[2].xyz") != std::string::npos);
+			BFG_CHECK(glslFltArr.find("Rf[5] = vec4(_fgT, 1.0);") != std::string::npos);
+			BFG_CHECK(glslFltArr.find("Rf[4] = vec4(_fgB, 1.0);") != std::string::npos);
+
+			// Partial omission: only a_Tangent (sem 7) missing -> populates ONLY R5, leaves R4 untouched
+			const uint32_t onlyTangentMissingMask = (1u << 0u) | (1u << 1u) | (1u << 2u) | (1u << 6u);
+			const auto planPartial = AnalyzeMissingTangentSemantics(kSmash4UsaTitleId, onlyTangentMissingMask, semRegs.data(), gprMask.data(), false);
+			BFG_CHECK(planPartial.Active() && planPartial.binormalReg == 0u && planPartial.tangentReg == 5u);
+			const std::string glslPartial = BuildFallbackGlslSnippet(planPartial, true, false);
+			BFG_CHECK(glslPartial.find("R5i =") != std::string::npos);
+			BFG_CHECK(glslPartial.find("R4i =") == std::string::npos);
+		}
+	}
 } // namespace
 
 int main()
@@ -4696,10 +5098,13 @@ int main()
 		std::printf("[22/23] TestLauncherQueueIdleCssHandoffAndS4msDisplayName...\n");
 		std::fflush(stdout);
 		TestLauncherQueueIdleCssHandoffAndS4msDisplayName();
-		std::printf("[23/23] TestPlaytest21To24Frame0RoomPortAndSoloCssInvariants...\n");
+		std::printf("[23/24] TestPlaytest21To24Frame0RoomPortAndSoloCssInvariants...\n");
 		std::fflush(stdout);
 		TestPlaytest21To24Frame0RoomPortAndSoloCssInvariants();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 23 SUITES PASSED\n");
+		std::printf("[24/24] TestV034HotfixInvariants...\n");
+		std::fflush(stdout);
+		TestV034HotfixInvariants();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 24 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

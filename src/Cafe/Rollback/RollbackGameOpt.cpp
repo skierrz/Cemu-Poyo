@@ -149,11 +149,11 @@ namespace RollbackGameOpt
 					}
 				}
 			}
-			g_skipDsp.store(true, std::memory_order_release);
+			g_skipDsp.store(kDefaultAutoSkipDspOnResim, std::memory_order_release);
 			g_optLevel.store(reqLevel, std::memory_order_release);
 			cemuLog_log(LogType::Force,
-				"[RollbackGameOpt] Armed Smash 4 {} (rpxHash={:08x}) resim optimization level={} ({} leaf skip hooks, {} mod-skipped, autoSkipDsp=1)",
-				matched->versionLabel, rpxHash, reqLevel, g_activeHooks.size(), skippedModHooks);
+				"[RollbackGameOpt] Armed Smash 4 {} (rpxHash={:08x}) resim optimization level={} ({} leaf skip hooks, {} mod-skipped, autoSkipDsp={})",
+				matched->versionLabel, rpxHash, reqLevel, g_activeHooks.size(), skippedModHooks, kDefaultAutoSkipDspOnResim ? 1 : 0);
 		}
 	}
 

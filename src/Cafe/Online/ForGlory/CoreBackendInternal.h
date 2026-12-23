@@ -48,6 +48,35 @@ namespace ForGloryOnline::CoreBackend::Detail
 	inline constexpr const char* kDefaultAccountsUrl = "https://4glory.gg";
 	inline constexpr const char* kDefaultRegion = "us-east";
 
+	// SM4M v1 presence wire constants (matches server/crates/common/src/sm4m.rs bit-for-bit).
+	inline constexpr uint8_t kMmMsgPresenceHeartbeat = 0x24u;
+	inline constexpr uint8_t kMmMsgPresenceLeave = 0x25u;
+	inline constexpr size_t kMmPresenceHeartbeatBodyBytes = 104u;
+	inline constexpr size_t kMmPresenceHeartbeatWireBytes = smash4_online::kMmHeaderBytes + kMmPresenceHeartbeatBodyBytes; // 116B
+	inline constexpr size_t kMmPresenceLeaveBodyBytes = 68u;
+	inline constexpr size_t kMmPresenceLeaveWireBytes = smash4_online::kMmHeaderBytes + kMmPresenceLeaveBodyBytes; // 80B
+	inline constexpr uint64_t kPresenceHeartbeatIntervalMs = 10000ull;
+
+	enum class PresenceState : uint8_t
+	{
+		kMenuIdle = 0u,
+		kInMatch = 1u,
+		kWaitingRoom = 2u,
+	};
+
+	bool EncodePresenceHeartbeat(uint64_t clientId,
+	                             PresenceState state,
+	                             uint8_t flags,
+	                             const std::array<uint8_t, 32>& manifestSha256,
+	                             const std::array<uint8_t, smash4_online::kAccountUidBytes>& uid,
+	                             std::string_view playKey,
+	                             std::array<uint8_t, kMmPresenceHeartbeatWireBytes>& out) noexcept;
+
+	bool EncodePresenceLeave(uint64_t clientId,
+	                         const std::array<uint8_t, smash4_online::kAccountUidBytes>& uid,
+	                         std::string_view playKey,
+	                         std::array<uint8_t, kMmPresenceLeaveWireBytes>& out) noexcept;
+
 	// ---- Pure helpers (CoreBackendMmSocket.cpp) ----
 	const char* LookupEnv4Glory(const char* suffix) noexcept;
 	bool ParseEnvBool4Glory(const char* suffix, bool defVal) noexcept;
@@ -78,6 +107,9 @@ namespace ForGloryOnline::CoreBackend::Detail
 		bool EnsureOpen();
 		void Close() noexcept;
 		bool SendDatagram(const uint8_t* data, size_t len) noexcept;
+		// Fire-and-forget UDP send to the configured MM endpoint that reuses m_sock when open
+		// and otherwise uses an ephemeral socket so gameplay's shared UDP port is never disturbed.
+		bool SendFireAndForgetToConfiguredPeer(const uint8_t* data, size_t len) noexcept;
 		bool RecvDatagram(uint8_t* buf, size_t cap, size_t& outLen) noexcept;
 
 		uint32_t LocalIpv4Be() const noexcept { return m_localIpv4Be; }
@@ -113,6 +145,10 @@ namespace ForGloryOnline::CoreBackend::Detail
 		sockaddr_storage m_peerAddr{};
 		wiiunet::udp::SockLen m_peerAddrLen = 0;
 		bool m_peerResolved = false;
+		int m_lastPeerFamily = AF_INET;
+		sockaddr_storage m_lastPeerAddr{};
+		wiiunet::udp::SockLen m_lastPeerAddrLen = 0;
+		bool m_lastPeerValid = false;
 		std::string m_host;
 		uint16_t m_port = 0u;
 		uint32_t m_localIpv4Be = 0u;

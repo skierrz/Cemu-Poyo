@@ -2,6 +2,7 @@
 // for AudioLatencyRing (bounded low-latency audio, alt-tab/stall recovery, de-click ramps).
 
 #include "audio/AudioLatencyRing.h"
+#include "Cafe/Rollback/RollbackGameOpt.h"
 
 #include <algorithm>
 #include <array>
@@ -553,6 +554,187 @@ void TestRandomizedHostileFuzz()
 	std::printf("  [PASS] 500 hostile fuzz trials across 1/2/4/6/8 channels & wrap-around ring ops\n");
 }
 
+void TestRollbackAudioFixedPointMonotonicity()
+{
+	// Verify default RollbackGameOpt policy keeps autoSkipDsp=0 so AX advances monotonically
+	// during rollback resimulation (CEMU_ROLLBACK_SKIP_DSP=1 remains opt-in diagnostic only).
+	static_assert(!RollbackGameOpt::kDefaultAutoSkipDspOnResim,
+		"RollbackGameOpt must default autoSkipDsp to false to prevent the machine-gun audio trap");
+	CHECK(!RollbackGameOpt::kDefaultAutoSkipDspOnResim);
+
+	// Fixed-point rollback audio timeline model:
+	// On each rollback of depth D at cadence k <= D, RestoreToFrame(T - D) rewinds snap[T-D].audioCursor.
+	// With skipAx=true, resim frames [T-D .. T-1] save frozen audioCursor = snap[T-D].audioCursor ->
+	// live playback is pinned to T-D and replays the same k-frame slice ("machine gun") forever!
+	// With skipAx=false, AX advances every resim frame -> snap[F].audioCursor == F and playback is strictly monotonic.
+	auto runTimeline = [](bool skipAx, int& outBackwardsJumps, int& outRepeatedFrames, int& outTotalLive) {
+		std::vector<int> snapAudioCursor(800, 0);
+		int audioCursor = 0;
+		int lastPlayed = -1;
+		int maxPlayed = -1;
+		outBackwardsJumps = 0;
+		outRepeatedFrames = 0;
+		outTotalLive = 0;
+
+		int nextRollbackFrame = 20;
+		for (int t = 0; t < 600; ++t)
+		{
+			if (t == nextRollbackFrame)
+			{
+				const int depth = 4 + ((t / 5) % 5); // d in [4..8]
+				const int cadence = 1 + ((t / 7) % depth); // k in [1..d]
+				nextRollbackFrame = t + cadence;
+
+				const int restoreFrame = t - depth;
+				audioCursor = snapAudioCursor[static_cast<size_t>(restoreFrame)];
+				for (int rf = restoreFrame; rf < t; ++rf)
+				{
+					if (!skipAx)
+						++audioCursor;
+					snapAudioCursor[static_cast<size_t>(rf + 1)] = audioCursor;
+				}
+			}
+
+			// Live frame t plays from current audioCursor, then advances by 1 frame and saves snapshot t+1.
+			if (lastPlayed >= 0 && audioCursor < lastPlayed)
+				++outBackwardsJumps;
+			if (audioCursor <= maxPlayed)
+				++outRepeatedFrames;
+			lastPlayed = audioCursor;
+			if (audioCursor > maxPlayed)
+				maxPlayed = audioCursor;
+			++outTotalLive;
+			++audioCursor;
+			snapAudioCursor[static_cast<size_t>(t + 1)] = audioCursor;
+			if (!skipAx)
+				CHECK(snapAudioCursor[static_cast<size_t>(t + 1)] == t + 1);
+		}
+	};
+
+	int badBack = 0, badRep = 0, badTot = 0;
+	runTimeline(true, badBack, badRep, badTot);
+	CHECK(badBack > 0);
+	CHECK(badRep * 2 > badTot); // >50% of live frames trapped replaying stale audio!
+	REACHED("rollback_audio_trap_reproduced");
+
+	int goodBack = 0, goodRep = 0, goodTot = 0;
+	runTimeline(false, goodBack, goodRep, goodTot);
+	CHECK(goodBack == 0);
+	CHECK(goodRep == 0);
+	CHECK(goodTot == 600);
+	REACHED("rollback_audio_monotonic");
+
+	std::printf("  [PASS] Rollback audio monotonicity: skipAx=true trapped (%d/%d repeated, %d rewinds) -> skipAx=false monotonic (0 rewinds, 0 repeats)\n",
+		badRep, badTot, badBack);
+}
+
+void TestNotifyDiscontinuityAndRollbackBursts()
+{
+	// 1. Direct NotifyDiscontinuity() click-free 3 ms crossfade test
+	{
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		std::vector<int16_t> posBlk(kBlockFrames * kChannels, 16000);
+		std::vector<int16_t> negBlk(kBlockFrames * kChannels, -16000);
+		std::vector<int16_t> out(480 * kChannels, 0);
+
+		// Calling NotifyDiscontinuity() before any output is a safe no-op.
+		ring.NotifyDiscontinuity();
+		CHECK(ring.PushBlock(posBlk.data(), kDelayBlocks));
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+		CHECK(out[0] == 16000);
+		CHECK(out[479 * 2] == 16000);
+
+		// Drain remaining 96 frames from posBlk, then push negBlk and signal rollback discontinuity.
+		CHECK(ring.PushBlock(negBlk.data(), kDelayBlocks));
+		std::vector<int16_t> drain96(96 * kChannels, 0);
+		CHECK(ring.Pull(drain96.data(), 96, kDelayBlocks) == 96);
+		ring.NotifyDiscontinuity();
+
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+		// Must smoothly blend from +16000 to -16000 across 144 frames (3 ms @ 48 kHz) with zero step click!
+		const int32_t firstStep = std::abs(static_cast<int32_t>(out[0]) - 16000);
+		CHECK(firstStep <= 300);
+		int32_t maxAdjDiff = firstStep;
+		for (size_t f = 1; f < 160; ++f)
+			maxAdjDiff = std::max(maxAdjDiff, std::abs(static_cast<int32_t>(out[f * 2]) - static_cast<int32_t>(out[(f - 1) * 2])));
+		CHECK(maxAdjDiff <= 300);
+		CHECK(out[143 * 2] == -16000);
+		CHECK(out[200 * 2] == -16000);
+		REACHED("notify_discontinuity_crossfade");
+	}
+
+	// 2. 1000-frame rollback burst property test (d=4..8, 480-frame WASAPI pulls, 8-35 ms resim bursts)
+	{
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		std::vector<int16_t> blk(kBlockFrames * kChannels, 0);
+		std::vector<int16_t> pull(480 * kChannels, 0);
+
+		// Pre-fill nominal 2 blocks (24 ms)
+		uint32_t nextSeq = 1u;
+		auto pushSmoothBlock = [&]() {
+			for (size_t f = 0; f < kBlockFrames; ++f)
+			{
+				const int16_t v = static_cast<int16_t>(12000.0 * std::sin(static_cast<double>(nextSeq * kBlockFrames + f) * 0.05));
+				blk[f * 2 + 0] = v;
+				blk[f * 2 + 1] = v;
+			}
+			++nextSeq;
+			CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+		};
+		pushSmoothBlock();
+		pushSmoothBlock();
+
+		double simMs = 0.0;
+		double nextPushMs = 12.0;
+		double nextPullMs = 10.0;
+		for (int frame = 0; frame < 1000; ++frame)
+		{
+			const bool isRollbackFrame = (frame >= 20 && frame < 940 && (frame % 11 == 0));
+			const double burstMs = isRollbackFrame ? (8.0 + static_cast<double>((frame * 7) % 28)) : 16.6667;
+			const double targetMs = simMs + burstMs;
+
+			// During resim bursts, WASAPI continues pulling on real-time 10 ms cadence; on exit,
+			// Rollback calls NotifyDiscontinuity() and resumes pushing 12 ms AX blocks.
+			while (nextPullMs <= targetMs)
+			{
+				CHECK(ring.Pull(pull.data(), 480, kDelayBlocks) == 480);
+				nextPullMs += 10.0;
+			}
+			if (isRollbackFrame)
+				ring.NotifyDiscontinuity();
+			while (nextPushMs <= targetMs)
+			{
+				pushSmoothBlock();
+				nextPushMs += 12.0;
+			}
+			simMs = targetMs;
+		}
+		// Final 1s steady-state settle to confirm return to nominal ~24 ms target.
+		const double settleEnd = simMs + 1000.0;
+		while (simMs < settleEnd)
+		{
+			if (nextPushMs <= nextPullMs)
+			{
+				pushSmoothBlock();
+				simMs = nextPushMs;
+				nextPushMs += 12.0;
+			}
+			else
+			{
+				CHECK(ring.Pull(pull.data(), 480, kDelayBlocks) == 480);
+				simMs = nextPullMs;
+				nextPullMs += 10.0;
+			}
+		}
+
+		CHECK(ring.GetStats().peakBufferedFrames <= 2304u); // <= 48 ms strict ceiling
+		CHECK(ring.BufferedFrames() <= 1728u);              // <= 36 ms post-settle
+		CHECK(ring.BufferedFramesAtomic() == ring.BufferedFrames());
+		REACHED("rollback_burst_1000f_property");
+	}
+	std::printf("  [PASS] NotifyDiscontinuity() 3ms de-click crossfade + 1000-frame rollback burst property test\n");
+}
+
 } // namespace
 
 int main()
@@ -564,6 +746,8 @@ int main()
 	TestDeclickUnderrunAndCrossfadeRamps();
 	TestBluetooth20msAndEdgeCases();
 	TestRandomizedHostileFuzz();
+	TestRollbackAudioFixedPointMonotonicity();
+	TestNotifyDiscontinuityAndRollbackBursts();
 
 	// Verify all required deep-path REACHED() counters fired
 	const char* requiredTags[] = {
@@ -579,6 +763,10 @@ int main()
 		"need_additional_terminates",
 		"trim_to_target",
 		"fuzz_500_trials",
+		"rollback_audio_trap_reproduced",
+		"rollback_audio_monotonic",
+		"notify_discontinuity_crossfade",
+		"rollback_burst_1000f_property",
 	};
 	for (const char* tag : requiredTags)
 	{

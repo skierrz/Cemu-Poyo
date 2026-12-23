@@ -117,6 +117,14 @@ public:
 		m_bufferedFramesAtomic.store(0, std::memory_order_release);
 	}
 
+	// Signals a rollback or timeline discontinuity so the next Pull() applies
+	// a click-free kFadeMs (3 ms) crossfade from the last emitted sample.
+	void NotifyDiscontinuity() noexcept
+	{
+		if (m_hasOutput && !m_inUnderrun)
+			m_pendingCrossfade = true;
+	}
+
 	// Trims oldest frames down to effectiveTargetFrames (e.g. before starting stream playback).
 	size_t TrimToTarget(uint32_t delayBlocks) noexcept
 	{

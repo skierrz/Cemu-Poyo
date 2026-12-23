@@ -1616,23 +1616,51 @@ void test_loop_watch_os_stall_attribution() {
 		CHECK(parse_rectangle_profile("pplus") == RectangleProfile::ProjectPlus);
 		CHECK(parse_rectangle_profile("ultimate") == RectangleProfile::Ultimate);
 
+		// Exact retail Smash 4 3-stage stick pipeline:
+		//   PadGc::update (/54.88) -> BattleMapper (trunc(*127)) -> HumanController (/118, deadzone <= 0.20)
+		auto forward_smash4_ctrl_f = [](int8_t hpad_s8) noexcept -> float {
+			const float pad_f = std::clamp(static_cast<float>(hpad_s8) / 54.88f, -1.0f, 1.0f);
+			const int8_t s8 = static_cast<int8_t>(static_cast<int32_t>(pad_f * 127.0f));
+			const float ctrl_f = std::clamp(static_cast<float>(s8) / 118.0f, -1.0f, 1.0f);
+			return (std::fabs(ctrl_f) <= 0.20f) ? 0.0f : ctrl_f;
+		};
+
 		// Off = untouched retail nn_hpad
 		const Smash4Pad off = map_raw_gc_to_smash4_pad(0u, 198u, 128u, 128u, 128u, 49u, 0u, RectangleProfile::Off);
 		CHECK(off.sx == 55 && off.sy == 0 && off.tl == 19u);
 
-		// ProjectPlus golden vectors
-		CHECK(map_raw_gc_to_smash4_pad(0u, 198u, 128u, 128u, 128u, 0u, 0u, RectangleProfile::ProjectPlus).sx == 39);
-		CHECK(map_raw_gc_to_smash4_pad(0u, 163u, 128u, 128u, 128u, 0u, 0u, RectangleProfile::ProjectPlus).sx == 20);
-		CHECK(map_raw_gc_to_smash4_pad(0u, 128u, 188u, 128u, 128u, 0u, 0u, RectangleProfile::ProjectPlus).sy == 34);
+		// ProjectPlus golden vectors (kSmash4EffectiveStickMax = 51, pure cardinals -> kStickMax = 56)
+		const Smash4Pad ppFullR = map_raw_gc_to_smash4_pad(0u, 228u, 128u, 128u, 128u, 0u, 0u, RectangleProfile::ProjectPlus);
+		CHECK(ppFullR.sx == kStickMax && forward_smash4_ctrl_f(ppFullR.sx) == 1.0f);
+		const Smash4Pad ppMxH = map_raw_gc_to_smash4_pad(0u, 198u, 128u, 128u, 128u, 0u, 0u, RectangleProfile::ProjectPlus);
+		CHECK(ppMxH.sx == 36);
+		CHECK(forward_smash4_ctrl_f(ppMxH.sx) >= 0.69f && forward_smash4_ctrl_f(ppMxH.sx) <= 0.72f);
+		const Smash4Pad ppMyH = map_raw_gc_to_smash4_pad(0u, 163u, 128u, 128u, 128u, 0u, 0u, RectangleProfile::ProjectPlus);
+		CHECK(ppMyH.sx == 18);
+		CHECK(forward_smash4_ctrl_f(ppMyH.sx) >= 0.33f && forward_smash4_ctrl_f(ppMyH.sx) <= 0.37f);
+		const Smash4Pad ppMxV = map_raw_gc_to_smash4_pad(0u, 128u, 188u, 128u, 128u, 0u, 0u, RectangleProfile::ProjectPlus);
+		CHECK(ppMxV.sy == 31 && forward_smash4_ctrl_f(ppMxV.sy) < 0.65f);
 		const Smash4Pad ppDiag = map_raw_gc_to_smash4_pad(0u, 200u, 159u, 128u, 128u, 0u, 0u, RectangleProfile::ProjectPlus);
-		CHECK(ppDiag.sx == 40 && ppDiag.sy == 17);
+		CHECK(ppDiag.sx == 37 && ppDiag.sy == 16);
 
 		// Ultimate golden vectors + LS=49 -> 48 trigger lift
-		CHECK(map_raw_gc_to_smash4_pad(0u, 181u, 128u, 128u, 128u, 0u, 0u, RectangleProfile::Ultimate).sx == 37);
-		CHECK(map_raw_gc_to_smash4_pad(0u, 154u, 128u, 128u, 128u, 0u, 0u, RectangleProfile::Ultimate).sx == 18);
-		CHECK(map_raw_gc_to_smash4_pad(0u, 128u, 171u, 128u, 128u, 0u, 0u, RectangleProfile::Ultimate).sy == 30);
+		const Smash4Pad ultFullR = map_raw_gc_to_smash4_pad(0u, 208u, 128u, 128u, 128u, 0u, 0u, RectangleProfile::Ultimate);
+		CHECK(ultFullR.sx == kStickMax && forward_smash4_ctrl_f(ultFullR.sx) == 1.0f);
+		const Smash4Pad ultMxH = map_raw_gc_to_smash4_pad(0u, 181u, 128u, 128u, 128u, 0u, 0u, RectangleProfile::Ultimate);
+		CHECK(ultMxH.sx == 34);
+		CHECK(forward_smash4_ctrl_f(ultMxH.sx) >= 0.65f && forward_smash4_ctrl_f(ultMxH.sx) <= 0.68f);
+		CHECK(map_raw_gc_to_smash4_pad(0u, 154u, 128u, 128u, 128u, 0u, 0u, RectangleProfile::Ultimate).sx == 17);
+		CHECK(map_raw_gc_to_smash4_pad(0u, 128u, 171u, 128u, 128u, 0u, 0u, RectangleProfile::Ultimate).sy == 27);
 		const Smash4Pad ultDiag = map_raw_gc_to_smash4_pad(0u, 168u, 154u, 128u, 128u, 49u, 94u, RectangleProfile::Ultimate);
-		CHECK(ultDiag.sx == 28 && ultDiag.sy == 18 && ultDiag.tl == kTriggerLine && ultDiag.tr == 64u);
+		CHECK(ultDiag.sx == 26 && ultDiag.sy == 17 && ultDiag.tl == kTriggerLine && ultDiag.tr == 64u);
+
+		// Mapped controller normalized stick -> raw GC bytes -> retail ClampStickCircle round-trip
+		uint8_t mx = 0u, my = 0u;
+		map_normalized_stick_to_gc_bytes(0.70f, 0.0f, kSmash4EffectiveStickMax, kStickMax, kStickDeadzone, mx, my);
+		int8_t rx = 0, ry = 0;
+		retail_clamp_stick_circle(mx, my, kStickDeadzone, kStickMax, rx, ry);
+		CHECK(rx == 36 && ry == 0);
+		CHECK(forward_smash4_ctrl_f(rx) >= 0.69f && forward_smash4_ctrl_f(rx) <= 0.72f);
 
 		// Lossless unclamp bijection across entire valid main stick & C-stick disks and triggers.
 		for (int sx = -kStickMax; sx <= kStickMax; ++sx) {

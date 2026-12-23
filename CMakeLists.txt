@@ -12,13 +12,21 @@ set(EMULATOR_VERSION_PATCH "0" CACHE STRING "")
 
 set(THREADS_PREFER_PTHREAD_FLAG true) # needs to be set before vcpkg
 
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/generated")
 execute_process(
-		COMMAND git log --format=%h -1
-		WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR}
-		OUTPUT_VARIABLE GIT_HASH
-		OUTPUT_STRIP_TRAILING_WHITESPACE
+		COMMAND "${CMAKE_COMMAND}"
+			"-DGIT_DIR=${CMAKE_CURRENT_LIST_DIR}"
+			"-DOUT=${CMAKE_BINARY_DIR}/generated/git_hash.h"
+			-P "${CMAKE_CURRENT_LIST_DIR}/cmake/UpdateGitHash.cmake"
 )
-add_definitions(-DEMULATOR_HASH=${GIT_HASH})
+add_custom_target(cemu_git_hash ALL
+		COMMAND "${CMAKE_COMMAND}"
+			"-DGIT_DIR=${CMAKE_CURRENT_LIST_DIR}"
+			"-DOUT=${CMAKE_BINARY_DIR}/generated/git_hash.h"
+			-P "${CMAKE_CURRENT_LIST_DIR}/cmake/UpdateGitHash.cmake"
+		BYPRODUCTS "${CMAKE_BINARY_DIR}/generated/git_hash.h"
+		COMMENT "Updating git commit hash header"
+)
 
 if (ENABLE_VCPKG)
 	# check if vcpkg is shallow and unshallow it if necessary

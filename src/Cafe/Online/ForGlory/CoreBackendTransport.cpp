@@ -72,12 +72,25 @@ namespace ForGloryOnline::CoreBackend
 				const wiiunet::NatMappingStatus relayNat =
 					relayActive ? adapter.RelayNatMappingStatus() : wiiunet::NatMappingStatus{};
 				const int32_t rttMs = ResolveRouteRttMs(adapter, peerSlot, route, liveRttMs);
+				bool peerHasIpv6 = false;
+				bool peerHasIpv4Cand = false;
+				for (const auto& t : cfg.relayPeerTargets)
+				{
+					if (t.slot != peerSlot)
+						continue;
+					peerHasIpv6 = (!t.ipv6_host.empty() && t.ipv6_port != 0u);
+					peerHasIpv4Cand = (!t.external_host.empty() && t.external_port != 0u) ||
+						(!t.lan_host.empty() && t.lan_port != 0u);
+					break;
+				}
 				const auto snap = NatTraversal::GlobalNatTraversal().BuildRouteDiagnostic(
 					route,
 					rttMs,
 					relayActive ? &relayNat : nullptr,
 					cfg.carrierChangedPortDslite,
-					switched);
+					switched,
+					peerHasIpv6,
+					peerHasIpv4Cand);
 				EmitLog(NatTraversal::FormatRouteDiagnosticLog(snap));
 			}
 
@@ -670,6 +683,29 @@ namespace ForGloryOnline::CoreBackend
 			const uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
 			if (!m_adapter.StepSession(localInput, nowUs, onLoad, m_scratchOps, true))
 				return false;
+			// Edge-triggered mid-match route transition check (single atomic compare on steady state)
+			// so Relay -> Direct (switched=1) upgrades are logged even though PaceAndSampleSubframe
+			// bypasses RollbackNet::PollNetwork().
+			if (m_adapter.IsConnected())
+			{
+				const int peerSlot = PickPrimaryRemoteSlot(m_cfg);
+				const auto curRoute = m_adapter.PeerRoute(peerSlot);
+				if (curRoute != wiiunet::RelayRouteKind::kUnconnected &&
+				    curRoute != g_routeLogTracker.LastLoggedRoute())
+				{
+					Rollback::WiiuNetConfig cfgCopy{};
+					float logRtt = 0.0f;
+					{
+						std::lock_guard lk(m_mtx);
+						const float liveRtt = SampleLivePeerRttMsLocked();
+						if (liveRtt > 0.0f && std::isfinite(liveRtt))
+							m_lastMeasuredPeerRttMs = liveRtt;
+						cfgCopy = m_cfg;
+						logRtt = m_lastMeasuredPeerRttMs;
+					}
+					MaybeEmitRouteDiagnostic(m_adapter, cfgCopy, logRtt);
+				}
+			}
 			if (!m_scratchOps.empty())
 			{
 				const int32_t firstFrame = m_scratchOps.front().frame;

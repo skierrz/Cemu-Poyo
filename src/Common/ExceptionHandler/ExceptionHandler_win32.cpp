@@ -128,7 +128,10 @@ void DumpThreadStackTrace(const CONTEXT* context)
 	for (uint32 i = 0; i < frameCount; i++)
 	{
 		uint64 stackTraceOffset = stack[i];
-		if (!SymFromAddr(process, stackTraceOffset, 0, symbol))
+		DWORD64 displacement = 0;
+		const bool hasSym = SymFromAddr(process, stackTraceOffset, &displacement, symbol) != FALSE &&
+			displacement <= 0x10000ULL;
+		if (!hasSym)
 			symbol->Name[0] = '\0';
 		sprintf(dumpLine, "0x%016I64x ", (uint64)(size_t)stack[i]);
 		cemuLog_writePlainToLog(dumpLine);
@@ -164,7 +167,10 @@ void DumpThreadStackTrace(const CONTEXT* context)
 			cemuLog_writePlainToLog(dumpLine);
 		}
 		// function name
-		sprintf(dumpLine, " %s\n", symbol->Name);
+		if (hasSym && displacement != 0)
+			std::snprintf(dumpLine, sizeof(dumpLine), " %s+0x%llx\n", symbol->Name, (unsigned long long)displacement);
+		else
+			std::snprintf(dumpLine, sizeof(dumpLine), " %s\n", symbol->Name);
 		cemuLog_writePlainToLog(dumpLine);
 	}
 
@@ -363,18 +369,18 @@ LONG WINAPI FatalJitVectoredExceptionHandler(PEXCEPTION_POINTERS pExceptionInfo)
 	if (IsDebuggerPresent())
 		return EXCEPTION_CONTINUE_SEARCH;
 	// Registered with First=0 (tail of VEH list), so RollbackCow's CowVehHandler (First=1) always
-	// runs first and resolves CoW write faults. Only intercept faults in dynamic JIT / unmapped code
-	// outside all loaded PE modules and without Win64 .pdata unwind metadata, where RtlVirtualUnwind
-	// fails and kills the process before SetUnhandledExceptionFilter can run.
+	// runs first and resolves CoW write faults. Do NOT bail on RtlLookupFunctionEntry: Poyo JIT
+	// registers a blanket RtlAddFunctionTable over its dynamic arena, so Win64 RtlVirtualUnwind
+	// can still terminate via WER before SetUnhandledExceptionFilter runs.
 	const DWORD64 rip = pExceptionInfo->ContextRecord->Rip;
-	DWORD64 imageBase = 0;
 	HMODULE mod = nullptr;
-	if (RtlLookupFunctionEntry(rip, &imageBase, nullptr) != nullptr)
-		return EXCEPTION_CONTINUE_SEARCH;
-	if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-		                   reinterpret_cast<LPCSTR>(rip), &mod))
-		return EXCEPTION_CONTINUE_SEARCH;
-	createCrashlog(pExceptionInfo, pExceptionInfo->ContextRecord);
+	const bool inModule = GetModuleHandleExA(
+		GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+		reinterpret_cast<LPCSTR>(rip), &mod) != FALSE;
+	const bool inSelfExe = inModule && (mod == GetModuleHandleA(nullptr));
+	const bool hasActivePpc = (PPCInterpreter_getCurrentInstance() != nullptr);
+	if (!inModule || inSelfExe || hasActivePpc)
+		createCrashlog(pExceptionInfo, pExceptionInfo->ContextRecord);
 	return EXCEPTION_CONTINUE_SEARCH;
 }
 

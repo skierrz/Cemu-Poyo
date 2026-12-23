@@ -69,6 +69,66 @@ namespace ForGloryOnline::CoreBackend
 		uint8_t g_ipcExpectedMinPlayers = 2u;
 		uint64_t g_roomCreatedAtMs = 0u;
 		uint64_t g_lastRoomStartTryMs = 0u;
+		uint64_t g_lastPresenceTxMs = 0u;
+		uint8_t g_lastPresenceState = 0xFFu;
+
+		PresenceState ResolveCurrentPresenceStateLocked() noexcept
+		{
+			if (g_roomScreen == 5u || (g_handoverConsumed && g_transport.IsConnected()))
+				return PresenceState::kInMatch;
+			const auto mmSt = g_mmClient.state();
+			if (g_room.inRoom || mmSt == smash4_online::MatchmakingState::kInRoom ||
+			    mmSt == smash4_online::MatchmakingState::kQueuing ||
+			    g_roomScreen == 3u || g_roomScreen == 4u)
+			{
+				return PresenceState::kWaitingRoom;
+			}
+			return PresenceState::kMenuIdle;
+		}
+
+		void TickPresenceHeartbeatLocked(bool force)
+		{
+			if (!g_initialized || g_clientId == 0ull)
+				return;
+			if (!g_userIdentity.present || !g_userIdentity.uuid_valid || g_userIdentity.play_key.empty())
+				return;
+
+			const PresenceState curState = ResolveCurrentPresenceStateLocked();
+			const uint64_t nowMs = MonotonicNowMs();
+			const bool stateChanged = (static_cast<uint8_t>(curState) != g_lastPresenceState);
+			const bool duePeriodic = (g_lastPresenceTxMs == 0u) ||
+				(nowMs >= g_lastPresenceTxMs && (nowMs - g_lastPresenceTxMs) >= kPresenceHeartbeatIntervalMs);
+			const bool dueStateChange = stateChanged &&
+				(g_lastPresenceTxMs == 0u || (nowMs >= g_lastPresenceTxMs && (nowMs - g_lastPresenceTxMs) >= 1000ull));
+			if (!force && !duePeriodic && !dueStateChange)
+				return;
+
+			std::array<uint8_t, kMmPresenceHeartbeatWireBytes> wire{};
+			if (!EncodePresenceHeartbeat(g_clientId, curState, 0u, g_activeManifestSha256,
+			                             g_userIdentity.uuid, g_userIdentity.play_key, wire))
+			{
+				return;
+			}
+			if (g_mmSock.SendFireAndForgetToConfiguredPeer(wire.data(), wire.size()))
+			{
+				g_lastPresenceTxMs = nowMs;
+				g_lastPresenceState = static_cast<uint8_t>(curState);
+			}
+		}
+
+		void SendPresenceLeaveLocked()
+		{
+			if (!g_initialized || g_clientId == 0ull)
+				return;
+			if (!g_userIdentity.present || !g_userIdentity.uuid_valid || g_userIdentity.play_key.empty())
+				return;
+			std::array<uint8_t, kMmPresenceLeaveWireBytes> wire{};
+			if (!EncodePresenceLeave(g_clientId, g_userIdentity.uuid, g_userIdentity.play_key, wire))
+				return;
+			(void)g_mmSock.SendFireAndForgetToConfiguredPeer(wire.data(), wire.size());
+			g_lastPresenceTxMs = 0u;
+			g_lastPresenceState = 0xFFu;
+		}
 
 		namespace
 		{
@@ -661,6 +721,7 @@ namespace ForGloryOnline::CoreBackend
 				g_room.slots[0].name = g_userIdentity.effective_player_tag();
 				g_room.slots[0].code = g_userIdentity.connect_code;
 			}
+			++g_chatSerial;
 		}
 
 		std::string ActiveModRulesetKeyLocked()
@@ -983,16 +1044,35 @@ namespace ForGloryOnline::CoreBackend
 				(void)g_mmSock.SendDatagram(dgram.data(), dgram.size());
 			}
 
+			// 3b. Periodic 10s SM4M 0x24 PresenceHeartbeat while authenticated & online
+			TickPresenceHeartbeatLocked(false);
+
 			// 4. Sync room snapshot from MatchmakingClient state (skip mutating g_room during Direct 1v1 search)
 			const auto mmSt = g_mmClient.state();
 			if (mmSt == smash4_online::MatchmakingState::kInRoom)
 			{
 				const bool isDirectRoom = (g_searchMode == BrawlOnlineCore::SearchMode::Direct && !g_activeDirectCode.empty());
+				const uint8_t rawCurP = g_mmClient.room_current_players();
+				const bool roomConfirmed = (rawCurP > 0u);
 				const uint8_t maxP = std::clamp<uint8_t>(g_mmClient.room_max_players(), 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
-				const uint8_t curP = std::clamp<uint8_t>(g_mmClient.room_current_players(), 1u, maxP);
-				const bool isRoomHost = (g_mmClient.room_local_slot() == 0u);
-				if (!isDirectRoom)
+				const uint8_t curP = roomConfirmed ? std::clamp<uint8_t>(rawCurP, 1u, maxP) : 0u;
+				const bool isRoomHost = roomConfirmed ? (g_mmClient.room_local_slot() == 0u) : g_room.isHost;
+				if (!isDirectRoom && !roomConfirmed)
 				{
+					// Gate kInRoom slot sync strictly on a confirmed RoomReply (room_current_players() > 0u).
+					// While unconfirmed, preserve joining = !isHost and NEVER overwrite localSlot, isHost, or slots[0].
+					g_room.joining = !g_room.isHost;
+				}
+				else if (!isDirectRoom)
+				{
+					const std::string prevCode = g_room.code;
+					const int prevLocalSlot = g_room.localSlot;
+					const uint8_t prevCurP = g_lastRoomPlayerCount;
+					std::vector<std::pair<std::string, std::string>> prevSlotIds;
+					prevSlotIds.reserve(g_room.slots.size());
+					for (const auto& sl : g_room.slots)
+						prevSlotIds.emplace_back(sl.name, sl.code);
+
 					if (isRoomHost && !g_ipcAutoStartRoomHost &&
 					    g_lastRoomPlayerCount > 0u && curP > g_lastRoomPlayerCount)
 					{
@@ -1008,7 +1088,8 @@ namespace ForGloryOnline::CoreBackend
 					g_room.error = false;
 					if (!g_mmClient.room_code().empty())
 						g_room.code = g_mmClient.room_code();
-					g_room.localSlot = static_cast<int>(g_mmClient.room_local_slot());
+					const int newLocalSlot = static_cast<int>(g_mmClient.room_local_slot());
+					g_room.localSlot = newLocalSlot;
 					g_room.isHost = isRoomHost;
 					g_room.hostSlot = 0;
 					const size_t slotCount = std::max<size_t>(4u, static_cast<size_t>(maxP));
@@ -1019,6 +1100,20 @@ namespace ForGloryOnline::CoreBackend
 						for (size_t i = oldSz; i < slotCount; ++i)
 							g_room.slots[i].team = static_cast<uint8_t>(i & 1u);
 					}
+					if (prevLocalSlot >= 0 && prevLocalSlot < static_cast<int>(slotCount) && prevLocalSlot != newLocalSlot)
+					{
+						auto& vacated = g_room.slots[static_cast<size_t>(prevLocalSlot)];
+						vacated.ready = false;
+						vacated.name.clear();
+						vacated.code.clear();
+						vacated.fighterId = 0xFFu;
+						vacated.costumeId = 0u;
+						vacated.sittingOut = false;
+						vacated.watching = false;
+						vacated.inGame = false;
+					}
+					const std::string localTag = g_userIdentity.effective_player_tag();
+					const std::string localCode = g_userIdentity.connect_code;
 					for (size_t i = 0u; i < slotCount; ++i)
 					{
 						if (!isRoomHost)
@@ -1029,12 +1124,22 @@ namespace ForGloryOnline::CoreBackend
 						if (static_cast<int>(i) == g_room.localSlot)
 						{
 							g_room.slots[i].occupied = true;
-							g_room.slots[i].name = g_userIdentity.effective_player_tag();
-							g_room.slots[i].code = g_userIdentity.connect_code;
+							g_room.slots[i].name = localTag;
+							g_room.slots[i].code = localCode;
 						}
 						else if (i < static_cast<size_t>(curP))
 						{
 							g_room.slots[i].occupied = true;
+							// Defensive anti-self-clone guard: a remote slot never retains local name+code.
+							if (!localTag.empty() && g_room.slots[i].name == localTag &&
+							    (localCode.empty() || g_room.slots[i].code == localCode))
+							{
+								g_room.slots[i].name.clear();
+								g_room.slots[i].code.clear();
+								g_room.slots[i].ready = false;
+								g_room.slots[i].fighterId = 0xFFu;
+								g_room.slots[i].costumeId = 0u;
+							}
 							if (g_room.slots[i].name.empty())
 								g_room.slots[i].name = "Player " + std::to_string(i + 1u);
 						}
@@ -1044,8 +1149,33 @@ namespace ForGloryOnline::CoreBackend
 							g_room.slots[i].ready = false;
 							g_room.slots[i].name.clear();
 							g_room.slots[i].code.clear();
+							g_room.slots[i].fighterId = 0xFFu;
+							g_room.slots[i].costumeId = 0u;
+							g_room.slots[i].sittingOut = false;
+							g_room.slots[i].watching = false;
+							g_room.slots[i].inGame = false;
+							g_room.slots[i].wins = 0u;
 						}
 					}
+					bool chatRosterChanged =
+						(g_room.code != prevCode) ||
+						(g_room.localSlot != prevLocalSlot) ||
+						(curP != prevCurP) ||
+						(g_room.slots.size() != prevSlotIds.size());
+					if (!chatRosterChanged)
+					{
+						for (size_t i = 0u; i < g_room.slots.size(); ++i)
+						{
+							if (g_room.slots[i].name != prevSlotIds[i].first ||
+							    g_room.slots[i].code != prevSlotIds[i].second)
+							{
+								chatRosterChanged = true;
+								break;
+							}
+						}
+					}
+					if (chatRosterChanged)
+						++g_chatSerial;
 					if (isRoomHost)
 					{
 						uint8_t openCnt = 0u;
@@ -1477,7 +1607,10 @@ namespace ForGloryOnline::CoreBackend
 			NatTraversal::GlobalNatTraversal().Init(natCfg);
 		}
 		Detail::ConfigureMmClientLocked();
+		Detail::g_lastPresenceTxMs = 0u;
+		Detail::g_lastPresenceState = 0xFFu;
 		Detail::g_initialized = true;
+		Detail::TickPresenceHeartbeatLocked(true);
 		Detail::WriteGameStatusLocked(true);
 	}
 
@@ -1499,6 +1632,7 @@ namespace ForGloryOnline::CoreBackend
 				for (const auto& dgram : out)
 					(void)Detail::g_mmSock.SendDatagram(dgram.data(), dgram.size());
 			}
+			Detail::SendPresenceLeaveLocked();
 		}
 		Detail::g_mmClient.reset();
 		Detail::g_mmSock.Close();
@@ -1971,7 +2105,10 @@ namespace ForGloryOnline::CoreBackend
 		{
 			Detail::g_roomScreen = screen;
 			if (Detail::g_initialized)
+			{
+				Detail::TickPresenceHeartbeatLocked(false);
 				Detail::WriteGameStatusLocked(true);
+			}
 		}
 	}
 

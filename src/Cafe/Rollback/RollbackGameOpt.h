@@ -74,10 +74,15 @@ namespace RollbackGameOpt
 		return kSmash4UsaBaseLevel1Descs;
 	}
 
+	// Default auto-SKIP_DSP policy on resimulation. Kept false by default so AX/DSP voice
+	// cursors advance monotonically across rollback resimulation instead of pinning BGM/SFX
+	// at the restored frame (machine-gun replay trap); CEMU_ROLLBACK_SKIP_DSP=1 remains opt-in.
+	inline constexpr bool kDefaultAutoSkipDspOnResim = false;
+
 	// Resolve active game-specific resim optimization profile for the loaded title + RPX hash.
 	// Controlled by CEMU_ROLLBACK_GAME_OPT (or CEMU_SMASH4_RESIM_OPT):
 	//   0 = disabled (general rollback only)
-	//   1 = exact visuals (default ON for verified profiles; 0-byte 1080p pixel diff + auto SKIP_DSP)
+	//   1 = exact visuals (default ON for verified profiles; 0-byte 1080p pixel diff, autoSkipDsp=0)
 	//   2 = aggressive BrawlOnline ResimHide-style (also skips decorative VFX/cloth/UV-scroll prep during resim)
 	void OnRollbackArmed();
 

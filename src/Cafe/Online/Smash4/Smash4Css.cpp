@@ -875,6 +875,10 @@ namespace Smash4Online::Detail
 		g_btn08Widget.store(0u, std::memory_order_release);
 		{
 			std::lock_guard lk(g_mtx);
+			g_cssSceneThis = cssThis;
+			g_panelLumenDoc = 0u;
+			g_cssBoundLumenTexts.clear();
+			g_panelLumenBindings.clear();
 			g_cssBuiltForRoom = inRoom;
 			g_btn08LastRepurposedWidget = 0u;
 			g_btn08LastRepurposedLine2.clear();
@@ -2143,6 +2147,10 @@ namespace Smash4Online::Detail
 						g_roomSlotTransitionFrame = cssF;
 						g_restoredPickThisVisit = false;
 						g_restoredPortColorThisCssVisit = false;
+						g_roomLocalReady = false;
+						g_onlineCssLock = false;
+						g_panelTexts.fill({});
+						g_cssLastPanelOccMask = 0xFFu;
 						if (oldLocalSlot >= 0 && oldLocalSlot < 4)
 							g_lastCommittedPanel[oldLocalSlot] = {};
 						g_lastCommittedPanel[rmSlotProbe.localSlot] = {};
@@ -2186,11 +2194,16 @@ namespace Smash4Online::Detail
 						const uint32_t savedR3 = ctx.gpr[3];
 						const uint32_t savedR4 = ctx.gpr[4];
 						g_inCommitSlotEntry = true;
-						// Commit localSlot (Human) BEFORE releasing slot 0 (Empty) so CursorManager::syncCoins
+						// Commit localSlot (Human) BEFORE releasing vacated slots (Empty) so CursorManager::syncCoins
 						// never deactivates cursor 0 and leaves a Room Guest with coinHeld=0 / liveFid=255.
 						PrepareSlotEntry92(dst, rmSlotProbe.localSlot, localHeldEmpty, 2u, initFid, initCid, initTeam, initMiiSlot);
 						PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, static_cast<uint32_t>(rmSlotProbe.localSlot), slotEntryVa);
-						if (rmSlotProbe.localSlot > 0)
+						if (oldLocalSlot >= 0 && oldLocalSlot < 4 && oldLocalSlot != rmSlotProbe.localSlot)
+						{
+							PrepareSlotEntry92(dst, oldLocalSlot, false, 1u, 0xFFu, 0u, 0u);
+							PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, static_cast<uint32_t>(oldLocalSlot), slotEntryVa);
+						}
+						if (rmSlotProbe.localSlot > 0 && oldLocalSlot != 0)
 						{
 							PrepareSlotEntry92(dst, 0, false, 1u, 0xFFu, 0u, 0u);
 							PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, 0u, slotEntryVa);
@@ -2203,7 +2216,15 @@ namespace Smash4Online::Detail
 					}
 					else
 					{
-						if (rmSlotProbe.localSlot > 0)
+						if (oldLocalSlot >= 0 && oldLocalSlot < 4 && oldLocalSlot != rmSlotProbe.localSlot)
+						{
+							const uint32_t sbOld = kVaCssSelectionBlock + static_cast<uint32_t>(oldLocalSlot) * kCssSlotStride;
+							WriteU8(sbOld + 0x18u + 0x02u, 0xFFu);
+							WriteU8(sbOld + 0x18u + 0x03u, 0xFFu);
+							WriteU8(sbOld + 0x18u + 0x06u, 1u);
+							WriteU8(sbOld + 0x18u + 0x07u, 0xFFu);
+						}
+						if (rmSlotProbe.localSlot > 0 && oldLocalSlot != 0)
 							WriteU8(kVaCssSelectionBlock + 0x18u + 0x03u, 0xFFu);
 						WriteU8(sbNew + 0x18u + 0x02u, initFid);
 						WriteU8(sbNew + 0x18u + 0x03u, localHeldEmpty ? 0u : 0xFFu);
