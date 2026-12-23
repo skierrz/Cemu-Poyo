@@ -3752,6 +3752,299 @@ namespace
 			ForGloryOnline::CoreBackend::SetActive(false);
 		}
 	}
+
+	// 21. Regression suite for Report #16 + #18 + starter stage variety + involuntary rematch trap:
+	//   - Preserved transport StartSession() auto-resets Game 1 -> Game 2 to Frame 0 + re-arms Frame-0 barrier
+	//   - StepSession() onLoad failure fails closed (IsDisconnected() == true)
+	//   - PaceAndSampleSubframe() keeps 60 Hz pacing while disconnected (no 0.5s uncapped disconnect banner)
+	//     and wakes immediately on RequestStop()
+	//   - SelectDeterministicStarterStage() rolls all 5 legal starters deterministically across both peers
+	//   - Direct 1v1 invite join-room.json targets SearchMode::Direct with pre-filled connectCode
+	void TestPerfResetStageRollDirectInviteAndPacingInvariants()
+	{
+		// 21a. Deterministic starter stage variety across Vanilla and 4xM pools (never stuck on starters[0]!).
+		{
+			auto fnv1a64 = [](const std::string& s) noexcept -> uint64_t {
+				uint64_t h = 14695981039346656037ULL;
+				for (unsigned char c : s)
+				{
+					h ^= c;
+					h *= 1099511628211ULL;
+				}
+				return h ? h : 0x534D345355533330ULL;
+			};
+
+			const std::vector<uint16_t> vanillaStarters{ 1u, 2u, 20u, 29u, 30u };
+			const std::vector<uint16_t> mod4xmStarters{ 1u, 19u, 22u, 30u, 29u };
+
+			std::unordered_map<uint8_t, int> vanCounts;
+			std::unordered_map<uint8_t, int> modCounts;
+			for (int i = 0; i < 64; ++i)
+			{
+				const std::string matchId = std::to_string(56127490 + i);
+				const uint64_t seedA = fnv1a64(matchId);
+				const uint64_t seedB = fnv1a64(matchId);
+				const uint8_t svA = Smash4Online::SelectDeterministicStarterStage(vanillaStarters, seedA);
+				const uint8_t svB = Smash4Online::SelectDeterministicStarterStage(vanillaStarters, seedB);
+				BFG_CHECK(svA == svB);
+				vanCounts[svA]++;
+
+				const uint8_t smA = Smash4Online::SelectDeterministicStarterStage(mod4xmStarters, seedA);
+				const uint8_t smB = Smash4Online::SelectDeterministicStarterStage(mod4xmStarters, seedB);
+				BFG_CHECK(smA == smB);
+				modCounts[smA]++;
+			}
+			// Every legal starter in both Vanilla and 4xM pools MUST be rolled (not always Battlefield=1).
+			BFG_CHECK(vanCounts.size() == 5u);
+			BFG_CHECK(modCounts.size() == 5u);
+			for (uint16_t sid : vanillaStarters)
+				BFG_CHECK(vanCounts[static_cast<uint8_t>(sid)] > 0);
+			for (uint16_t sid : mod4xmStarters)
+				BFG_CHECK(modCounts[static_cast<uint8_t>(sid)] > 0);
+
+			// Invalid entries (>= 0xFF) are skipped; empty pool falls back to Battlefield (1).
+			BFG_CHECK(Smash4Online::SelectDeterministicStarterStage({ 0xFFFFu, 0xFFu, 29u }, 12345ULL) == 29u);
+			BFG_CHECK(Smash4Online::SelectDeterministicStarterStage({}, 12345ULL) == 1u);
+		}
+
+		// 21b. Real 2-peer loopback: Game 1 -> preserved transport StartSession() auto-resets Game 2 to Frame 0,
+		//      re-arms Frame-0 Ready Barrier, advances cleanly past Frame 15 with 0 errors, then tests
+		//      onLoad fail-closed and 60 Hz disconnect pacing + RequestStop() instant wakeup!
+		{
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(
+				smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+			Rollback::ITransportAdapter* tr0 = ForGloryOnline::CoreBackend::GetTransportAdapter();
+			BFG_CHECK(tr0 != nullptr);
+
+			const uint16_t port0 = 47410u;
+			const uint16_t port1 = 47411u;
+			const uint32_t sessionId = 56127498u;
+
+			BrawlOnlineCore::MatchHandover ho0{};
+			ho0.matchId = std::to_string(sessionId);
+			ho0.mode = BrawlOnlineCore::SearchMode::Direct;
+			ho0.localSlot = 0;
+			ho0.localPort = port0;
+			{
+				BrawlOnlineCore::MatchedPlayer p0{};
+				p0.slot = 0; p0.isLocal = true; p0.displayName = "P1"; p0.connectCode = "UMBR#237";
+				BrawlOnlineCore::MatchedPlayer p1{};
+				p1.slot = 1; p1.isLocal = false; p1.displayName = "P2"; p1.connectCode = "NOVA#170";
+				p1.endpointIp = "127.0.0.1"; p1.endpointPort = port1;
+				ho0.players.push_back(std::move(p0));
+				ho0.players.push_back(std::move(p1));
+			}
+			std::string cfgErr;
+			BFG_CHECK(ForGloryOnline::CoreBackend::ConfigureWiiuNetHandover(ho0, /*gcSlotMask=*/0x03u, &cfgErr));
+
+			Rollback::WiiuNetAdapter peer1;
+			Rollback::WiiuNetConfig cfg1{};
+			cfg1.mode = Rollback::WiiuNetWireMode::Smash4CrossplayHpad;
+			cfg1.sessionId = sessionId;
+			cfg1.localSlot = 1;
+			cfg1.numPlayers = 2;
+			cfg1.localDelay = 1;
+			cfg1.maxRollback = 8;
+			cfg1.gcMode = true;
+			cfg1.listenPort = port1;
+			cfg1.bindHost = "127.0.0.1";
+			cfg1.contentManifestHash = smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256;
+			cfg1.disconnectTimeoutUs = 5'000'000ull;
+			cfg1.peers.push_back(wiiunet::PeerEndpoint{ 0, "127.0.0.1", port0 });
+
+			std::atomic<bool> p1Started{ false };
+			std::atomic<bool> p1Game1Ok{ false };
+			std::atomic<bool> p1Game2Ok{ false };
+			std::atomic<bool> p1OnLoadFailClosedOk{ false };
+			std::atomic<bool> p0StartGame2{ false };
+			std::atomic<bool> p0TriggerRollback{ false };
+			std::atomic<bool> p1Done{ false };
+
+			std::thread t1([&]() {
+				std::string err1;
+				if (!peer1.Start(cfg1, err1))
+					return;
+				peer1.ArmFrame0ReadyBarrier();
+				p1Started.store(true, std::memory_order_release);
+
+				// Game 1: advance 12 frames.
+				std::vector<Rollback::WiiuNetAdvanceOp> ops1;
+				for (int f = 0; f < 12; ++f)
+				{
+					Rollback::PadInput in{};
+					in.hasRawGC = true;
+					in.rawGC = GameCube::PadStatus::Neutral();
+					in.rawGC.buttons = (f % 2 == 0) ? GameCube::BTN_A : 0u;
+					if (!peer1.StepSession(in, Rollback::WiiuNetAdapter::NowUs(), [](int32_t) { return true; }, ops1, true))
+						return;
+				}
+				if (peer1.CurrentFrame() != 12 || peer1.AdapterStats().framesSimulated != 12u)
+					return;
+				p1Game1Ok.store(true, std::memory_order_release);
+
+				// Wait until P0 finishes Game 1 and starts Game 2 reset.
+				while (!p0StartGame2.load(std::memory_order_acquire))
+				{
+					peer1.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				}
+
+				// Game 2: reset preserved transport to Frame 0 + re-arm Frame-0 barrier.
+				if (!peer1.ResetForNextMatchPreserveTransport(2u, 0xCAFEBABE12345678ULL, true))
+					return;
+				peer1.PreparePreservedTransportForFrame0();
+				if (peer1.CurrentFrame() != 0 || peer1.AdapterStats().framesSimulated != 0u || peer1.IsDisconnected())
+					return;
+
+				for (int f = 0; f < 16; ++f)
+				{
+					Rollback::PadInput in{};
+					in.hasRawGC = true;
+					in.rawGC = GameCube::PadStatus::Neutral();
+					if (!peer1.StepSession(in, Rollback::WiiuNetAdapter::NowUs(), [](int32_t) { return true; }, ops1, true))
+						return;
+				}
+				if (peer1.CurrentFrame() != 16 || peer1.AdapterStats().framesSimulated != 16u || peer1.IsDisconnected())
+					return;
+				p1Game2Ok.store(true, std::memory_order_release);
+
+				// Keep answering while P0 tests onLoad fail-closed (send a changing button so P0 rolls back).
+				while (!p0TriggerRollback.load(std::memory_order_acquire))
+				{
+					peer1.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				}
+				for (int f = 0; f < 4; ++f)
+				{
+					Rollback::PadInput in{};
+					in.hasRawGC = true;
+					in.rawGC = GameCube::PadStatus::Neutral();
+					in.rawGC.buttons = GameCube::BTN_B;
+					(void)peer1.StepSession(in, Rollback::WiiuNetAdapter::NowUs(), [](int32_t) { return true; }, ops1, false);
+					peer1.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+					std::this_thread::sleep_for(std::chrono::milliseconds(4));
+				}
+				p1OnLoadFailClosedOk.store(true, std::memory_order_release);
+				while (!p1Done.load(std::memory_order_acquire))
+					std::this_thread::sleep_for(std::chrono::milliseconds(2));
+				peer1.Shutdown();
+			});
+
+			// P0 Game 1 via WiiuNetCoreTransport::StartSession (fresh connect).
+			BFG_CHECK(tr0->StartSession(0u, 0u, 5000u));
+			std::vector<Rollback::GekkoAdvanceOp> ops0;
+			for (int f = 0; f < 12; ++f)
+			{
+				Rollback::PadInput in{};
+				in.hasRawGC = true;
+				in.rawGC = GameCube::PadStatus::Neutral();
+				BFG_CHECK(tr0->StepSession(in, [](int32_t, uint32_t*) {}, [](int32_t) { return true; }, ops0));
+			}
+			BFG_CHECK(tr0->CurrentFrame() == 12);
+
+			// P0 Game 2: intentionally call StartSession() DIRECTLY on the preserved connected transport
+			// (without explicit ResetForNextMatch) — MUST auto-reset CurrentFrame -> 0 and arm Frame-0 barrier!
+			p0StartGame2.store(true, std::memory_order_release);
+			BFG_CHECK(tr0->StartSession(0u, 0u, 5000u));
+			BFG_CHECK(tr0->CurrentFrame() == 0);
+			BFG_CHECK(tr0->Stats().framesSimulated == 0u);
+			BFG_CHECK(!tr0->HasPeerDisconnected());
+
+			for (int f = 0; f < 16; ++f)
+			{
+				Rollback::PadInput in{};
+				in.hasRawGC = true;
+				in.rawGC = GameCube::PadStatus::Neutral();
+				BFG_CHECK(tr0->StepSession(in, [](int32_t, uint32_t*) {}, [](int32_t) { return true; }, ops0));
+				BFG_CHECK(!ops0.empty());
+				// Game 2 frames MUST start at 0..15, NEVER stuck at Game 1's frame 12+!
+				BFG_CHECK(ops0.back().frame == f);
+			}
+			BFG_CHECK(tr0->CurrentFrame() == 16);
+			BFG_CHECK(!tr0->HasPeerDisconnected());
+
+			// Step P0 ahead by 3 predicted frames while P1 is paused, then let P1 send BTN_B to trigger rollback
+			// where P0's onLoad returns false -> StepSession MUST fail closed (HasPeerDisconnected() == true)!
+			for (int f = 0; f < 3; ++f)
+			{
+				Rollback::PadInput in{};
+				in.hasRawGC = true;
+				in.rawGC = GameCube::PadStatus::Neutral();
+				BFG_CHECK(tr0->StepSession(in, [](int32_t, uint32_t*) {}, [](int32_t) { return true; }, ops0));
+			}
+			p0TriggerRollback.store(true, std::memory_order_release);
+			bool sawFailClosed = false;
+			for (int tries = 0; tries < 20 && !sawFailClosed; ++tries)
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				Rollback::PadInput in{};
+				in.hasRawGC = true;
+				in.rawGC = GameCube::PadStatus::Neutral();
+				const bool ok = tr0->StepSession(in, [](int32_t, uint32_t*) {}, [](int32_t) { return false; }, ops0);
+				if (!ok && tr0->HasPeerDisconnected())
+					sawFailClosed = true;
+			}
+			BFG_CHECK(sawFailClosed);
+
+			// Verify 60 Hz pacing stays active while HasPeerDisconnected() == true (90f banner lasts ~1.5s,
+			// NOT 0.5s uncapped!), and wakes immediately when RequestStop() is called.
+			{
+				// Prime wall clock, then measure one paced frame while disconnected.
+				tr0->PaceAndSampleSubframe(100u, nullptr);
+				const auto tp0 = std::chrono::steady_clock::now();
+				tr0->PaceAndSampleSubframe(101u, nullptr);
+				const auto dtMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+					std::chrono::steady_clock::now() - tp0).count();
+				BFG_CHECK(dtMs >= 10); // ~16.7ms nominal, never 0ms uncapped!
+
+				tr0->RequestStop();
+				const auto tp1 = std::chrono::steady_clock::now();
+				tr0->PaceAndSampleSubframe(102u, nullptr);
+				const auto stopDtMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+					std::chrono::steady_clock::now() - tp1).count();
+				BFG_CHECK(stopDtMs < 10);
+			}
+
+			p1Done.store(true, std::memory_order_release);
+			t1.join();
+			BFG_CHECK(p1Started.load());
+			BFG_CHECK(p1Game1Ok.load());
+			BFG_CHECK(p1Game2Ok.load());
+			BFG_CHECK(p1OnLoadFailClosedOk.load());
+
+			ForGloryOnline::CoreBackend::DisconnectWiiuNetHandover();
+			ForGloryOnline::CoreBackend::SetActive(false);
+		}
+
+		// 21c. Bug #18 Direct 1v1 invite IPC: join-room.json { kind: "direct", connectCode: "NOVA#170" }
+		//      MUST surface launcherDirectQueue == 0 (SearchMode::Direct) and pre-filled code "NOVA#170"
+		//      so Smash4Session lands on Direct CSS with pre-filled code without auto-queuing.
+		{
+			const fs::path tmpDir = fs::temp_directory_path() / "cemu_bella_forglory_direct_invite_21c";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+			{
+				std::ofstream u(tmpDir / "user.json", std::ios::binary);
+				u << R"({"uid":"uid-p1","displayName":"UmbreonDiaz","connectCode":"UMBR#237"})";
+			}
+			{
+				std::ofstream j(tmpDir / "join-room.json", std::ios::binary);
+				j << R"({"version":1,"id":"inv-18","kind":"direct","connectCode":"NOVA#170"})";
+			}
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43113u, "https://4glory.gg");
+			ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+			const auto rm = ForGloryOnline::CoreBackend::GetRoomSnapshot();
+			BFG_CHECK(rm.launcherDirectSeq > 0u);
+			BFG_CHECK((rm.launcherDirectQueue & 0x7Fu) == 0u);
+			BFG_CHECK(rm.launcherDirectCode == "NOVA#170");
+			ForGloryOnline::CoreBackend::Shutdown();
+			ForGloryOnline::CoreBackend::SetActive(false);
+			fs::remove_all(tmpDir, ec);
+		}
+	}
 } // namespace
 
 int main()
@@ -3815,10 +4108,13 @@ int main()
 		std::printf("[19/20] TestWave03OfflineInputDelayAnd2v2TeamsStageBanning...\n");
 		std::fflush(stdout);
 		ForGloryWave03Tests::RunCoreBackendOfflineDelayAnd2v2StageTests();
-		std::printf("[20/20] TestForGloryCanonicalHpadCrossplayPadSlots...\n");
+		std::printf("[20/21] TestForGloryCanonicalHpadCrossplayPadSlots...\n");
 		std::fflush(stdout);
 		TestForGloryCanonicalHpadCrossplayPadSlots();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 20 SUITES PASSED\n");
+		std::printf("[21/21] TestPerfResetStageRollDirectInviteAndPacingInvariants...\n");
+		std::fflush(stdout);
+		TestPerfResetStageRollDirectInviteAndPacingInvariants();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 21 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)
