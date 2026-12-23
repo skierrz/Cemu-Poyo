@@ -18,12 +18,9 @@ namespace Smash4Online::Detail
 		{
 			bool canReadGuest = false;
 			std::string fallbackTag;
-			const bool inPractice = g_inPracticeQueue.load(std::memory_order_acquire);
-			const bool restoredTag = g_restoredNameTagThisCssVisit.load(std::memory_order_acquire);
 			{
 				std::lock_guard lk(g_mtx);
-				canReadGuest = g_onlineCssSession &&
-					ForGloryOnline::Hygiene::CanPollLiveCssNameTag(g_onCssLive, inPractice, restoredTag, g_testKeyConfigOverride);
+				canReadGuest = g_onlineCssSession && CanPollLiveCssNameTagLocked();
 				fallbackTag = g_rememberedNameTag;
 			}
 			if (!canReadGuest || slotIdx < 0 || slotIdx >= 8)
@@ -36,6 +33,8 @@ namespace Smash4Online::Detail
 			if (kcIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx)
 			{
 				std::lock_guard lk(g_mtx);
+				if (!g_onlineCssSession || !CanPollLiveCssNameTagLocked())
+					return g_rememberedNameTag;
 				g_rememberedNameTagIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
 				g_rememberedNameTag.clear();
 				g_hasRememberedKeyConfig = false;
@@ -44,6 +43,8 @@ namespace Smash4Online::Detail
 			}
 			{
 				std::lock_guard lk(g_mtx);
+				if (!g_onlineCssSession || !CanPollLiveCssNameTagLocked())
+					return g_rememberedNameTag;
 				g_rememberedNameTagIdx = kcIdx;
 				g_hasRememberedKeyConfig = true;
 				g_rememberedKeyConfig = liveKc;
@@ -2011,6 +2012,17 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookCssUpdate(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
+		const State entryState = g_state.load(std::memory_order_acquire);
+		if (!CanRunLiveOnlineCssUpdate(
+		        entryState,
+		        g_pendingForceLaunchGuest.load(std::memory_order_acquire),
+		        g_awaitingEnterState3.load(std::memory_order_acquire),
+		        g_awaitingPracticeLaunch.load(std::memory_order_acquire),
+		        g_inPracticeQueue.load(std::memory_order_acquire),
+		        g_inOnlineStageStrike.load(std::memory_order_acquire),
+		        g_pendingReplaceSceneNameVa.load(std::memory_order_acquire) != 0u))
+			return PoyoBridge::GuestHookAction::RunOriginal;
+
 		const uint32_t cssThis = ctx.gpr[3];
 		bool isOnlineCss = false;
 		bool inRoom = false;
@@ -2036,9 +2048,7 @@ namespace Smash4Online::Detail
 				}
 			}
 		}
-		if (!isOnlineCss || g_inOnlineStageStrike.load(std::memory_order_acquire) ||
-		    g_pendingReplaceSceneNameVa.load(std::memory_order_acquire) != 0u ||
-		    inRoom != builtForRoom)
+		if (!isOnlineCss || inRoom != builtForRoom)
 			return PoyoBridge::GuestHookAction::RunOriginal;
 
 		if (cssF == 1u)
@@ -2332,23 +2342,31 @@ namespace Smash4Online::Detail
 
 		// Preserve and restore remembered Smash 4 nametag + KeyConfig across BaseSnapshot
 		// restores, Waiting Room cancel, post-match CSS return, and Room localSlot transitions.
-		// Runs 1-shot restore at cssF >= 2 BEFORE allowing explicit user "No Name" (120) clears.
+		// Runs 1-shot restore at cssF >= 2 BEFORE allowing explicit user "No Name" (120) clears,
+		// and NEVER runs outside active interactive CSS/search/char-pick states or during transitions.
 		if (localSlotIdx >= 0 && localSlotIdx < 8)
 		{
+			const State syncState = g_state.load(std::memory_order_acquire);
+			const bool inPracticeNow = g_inPracticeQueue.load(std::memory_order_acquire);
+			bool canSyncNameTag = false;
+			bool testOverride = false;
+			ForGloryOnline::Hygiene::RememberedNameTagState remTag{};
+			{
+				std::lock_guard lk(g_mtx);
+				canSyncNameTag = g_onCssLive &&
+				                 IsInteractiveCssNameTagState(syncState) &&
+				                 !inPracticeNow &&
+				                 !IsCssNameTagTransitionPendingLocked();
+				testOverride = g_testKeyConfigOverride;
+				remTag.idx = g_rememberedNameTagIdx;
+				remTag.hasKeyConfig = g_hasRememberedKeyConfig;
+				remTag.keyConfig = g_rememberedKeyConfig;
+				remTag.nameTag = g_rememberedNameTag;
+			}
 			const uint32_t padEntry = kVaAppState + 0xB58u + static_cast<uint32_t>(localSlotIdx) * 12u;
-			if (memory_isAddressRangeAccessible(padEntry, 2u))
+			if (canSyncNameTag && memory_isAddressRangeAccessible(padEntry, 2u))
 			{
 				uint8_t liveTagIdx = ReadU8(padEntry + 1u);
-				bool testOverride = false;
-				ForGloryOnline::Hygiene::RememberedNameTagState remTag{};
-				{
-					std::lock_guard lk(g_mtx);
-					testOverride = g_testKeyConfigOverride;
-					remTag.idx = g_rememberedNameTagIdx;
-					remTag.hasKeyConfig = g_hasRememberedKeyConfig;
-					remTag.keyConfig = g_rememberedKeyConfig;
-					remTag.nameTag = g_rememberedNameTag;
-				}
 				remTag.restoredThisCssVisit = g_restoredNameTagThisCssVisit.load(std::memory_order_acquire);
 				const bool restoredNow = ForGloryOnline::Hygiene::SyncCssNameTagFrame(
 					liveTagIdx,
@@ -2359,21 +2377,32 @@ namespace Smash4Online::Detail
 					   std::array<uint8_t, 60>& outKc, std::string& outName) noexcept {
 						return LookupSaveDataNameTagEntry(prefIdx, expName, outIdx, outKc, outName);
 					});
-				if (restoredNow)
-				{
-					WriteU8(padEntry + 1u, liveTagIdx);
-					WriteLocalCssSlotNameTagUtf16Be(localSlotIdx, remTag.nameTag);
-				}
-				g_restoredNameTagThisCssVisit.store(remTag.restoredThisCssVisit, std::memory_order_release);
-				if (!testOverride && remTag.restoredThisCssVisit)
+				bool allowCommit = false;
 				{
 					std::lock_guard lk(g_mtx);
-					g_rememberedNameTagIdx = remTag.idx;
-					g_hasRememberedKeyConfig = remTag.hasKeyConfig;
-					g_rememberedKeyConfig = remTag.keyConfig;
-					g_rememberedNameTag = remTag.nameTag;
+					const State commitState = g_state.load(std::memory_order_acquire);
+					allowCommit = g_onCssLive &&
+					              IsInteractiveCssNameTagState(commitState) &&
+					              !g_inPracticeQueue.load(std::memory_order_acquire) &&
+					              !IsCssNameTagTransitionPendingLocked();
+					if (allowCommit && !testOverride && remTag.restoredThisCssVisit)
+					{
+						g_rememberedNameTagIdx = remTag.idx;
+						g_hasRememberedKeyConfig = remTag.hasKeyConfig;
+						g_rememberedKeyConfig = remTag.keyConfig;
+						g_rememberedNameTag = remTag.nameTag;
+						if (restoredNow)
+							g_cssMsbtRefreshPending = true;
+					}
+				}
+				if (allowCommit)
+				{
 					if (restoredNow)
-						g_cssMsbtRefreshPending = true;
+					{
+						WriteU8(padEntry + 1u, liveTagIdx);
+						WriteLocalCssSlotNameTagUtf16Be(localSlotIdx, remTag.nameTag);
+					}
+					g_restoredNameTagThisCssVisit.store(remTag.restoredThisCssVisit, std::memory_order_release);
 				}
 			}
 		}

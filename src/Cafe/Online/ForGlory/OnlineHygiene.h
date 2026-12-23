@@ -838,12 +838,25 @@ namespace ForGloryOnline::Hygiene
 		bool restoredThisCssVisit = false;
 	};
 
+	// Single-source-of-truth gate for polling or clearing live CSS nametag/KeyConfig
+	// from guest RAM (appState + 0xB58 + slot*12 + 1).
+	// Live CSS polling/clearing is ONLY permitted when on live CSS in an active
+	// interactive CSS/search/char-pick state, outside PracticeScene waiting room,
+	// after the 1-shot CSS visit restore has run, with zero pending launch or scene
+	// transitions (e.g. BaseSnapshot -> LaunchMelee), and without test override.
 	inline constexpr bool CanPollLiveCssNameTag(bool onCssLive,
+	                                            bool isActiveCssState,
 	                                            bool inPracticeQueue,
 	                                            bool restoredThisCssVisit,
+	                                            bool launchOrTransitionPending,
 	                                            bool testOverride) noexcept
 	{
-		return onCssLive && !inPracticeQueue && restoredThisCssVisit && !testOverride;
+		return onCssLive &&
+		       isActiveCssState &&
+		       !inPracticeQueue &&
+		       restoredThisCssVisit &&
+		       !launchOrTransitionPending &&
+		       !testOverride;
 	}
 
 	// Synchronizes the local CSS slot nametag index (appState + 0xB58 + slot*12 + 1)
@@ -927,7 +940,9 @@ namespace ForGloryOnline::Hygiene
 	// true when guest appState+0xB58 was readable (with idxOut == 120 meaning explicit No Name).
 	template <typename ReadLiveFn>
 	inline void SnapshotNameTagAndKeyConfigForMatch(bool onCssLive,
+	                                                bool isActiveCssState,
 	                                                bool inPracticeQueue,
+	                                                bool launchOrTransitionPending,
 	                                                bool testOverride,
 	                                                const std::array<uint8_t, 60>& testKc,
 	                                                RememberedNameTagState& rem,
@@ -943,7 +958,8 @@ namespace ForGloryOnline::Hygiene
 			tagOut.clear();
 			return;
 		}
-		if (CanPollLiveCssNameTag(onCssLive, inPracticeQueue, rem.restoredThisCssVisit, false))
+		if (CanPollLiveCssNameTag(onCssLive, isActiveCssState, inPracticeQueue,
+		                          rem.restoredThisCssVisit, launchOrTransitionPending, false))
 		{
 			uint8_t liveIdx = kNoNameTagIdx;
 			std::array<uint8_t, 60> liveKc{};

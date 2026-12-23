@@ -2178,6 +2178,8 @@ namespace Smash4Online
 			g_awaitingPracticeLaunch.store(false, std::memory_order_release);
 			g_awaitingEnterState3.store(false, std::memory_order_release);
 			g_practiceFighterActivated.store(false, std::memory_order_release);
+			g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
+			g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 			if (!Rollback::RestoreBaseSnapshot(ci))
 			{
 				g_inPracticeQueue.store(false, std::memory_order_release);
@@ -2229,10 +2231,11 @@ namespace Smash4Online
 				g_panelLumenBindings.clear();
 				g_lastCommittedPanel.fill({});
 			}
-			// Reset visit restore latch and pre-seed remembered nametag BEFORE clearing
+			// Reset visit restore latches and pre-seed remembered nametag BEFORE clearing
 			// g_inPracticeQueue so OnFrameBoundary never observes BaseSnapshot's 120 ("No Name")
 			// and wipes remembered nametag/KeyConfig.
 			g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
+			g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 			(void)RestoreRememberedNameTagToCssSlot(0);
 			g_btn08Widget.store(0u, std::memory_order_release);
 			g_inPracticeQueue.store(false, std::memory_order_release);
@@ -2283,7 +2286,7 @@ namespace Smash4Online
 			}
 		}
 #endif
-		if (!inPractice && (curState == State::LocalCssIdle || curState == State::Searching || curState == State::RankedCharPick))
+		if (!inPractice && IsInteractiveCssNameTagState(curState))
 		{
 			uint8_t fid = 0xFF, cid = 0;
 			if (ReadLocalCssPick(fid, cid))
@@ -2291,17 +2294,14 @@ namespace Smash4Online
 				g_rememberedFighterId = fid;
 				g_rememberedCostumeId = cid;
 			}
-			bool onCssLive = false;
-			bool testOverride = false;
+			bool canPollTag = false;
 			bool inRoomNow = false;
 			{
 				std::lock_guard lk(g_mtx);
-				onCssLive = g_onCssLive;
-				testOverride = g_testKeyConfigOverride;
+				canPollTag = CanPollLiveCssNameTagLocked();
 				inRoomNow = g_inRoomSessionMode;
 			}
-			const bool restoredTag = g_restoredNameTagThisCssVisit.load(std::memory_order_acquire);
-			if (ForGloryOnline::Hygiene::CanPollLiveCssNameTag(onCssLive, inPractice, restoredTag, testOverride))
+			if (canPollTag)
 			{
 				int localCssSlot = 0;
 				if (inRoomNow)
@@ -2316,19 +2316,22 @@ namespace Smash4Online
 				if (ReadLocalCssKeyConfigForSlot(localCssSlot, liveIdx, liveKc, liveTag))
 				{
 					std::lock_guard lk(g_mtx);
-					if (liveIdx < ForGloryOnline::Hygiene::kNoNameTagIdx)
+					if (CanPollLiveCssNameTagLocked())
 					{
-						g_rememberedNameTagIdx = liveIdx;
-						g_hasRememberedKeyConfig = true;
-						g_rememberedKeyConfig = liveKc;
-						g_rememberedNameTag = liveTag;
-					}
-					else
-					{
-						g_rememberedNameTagIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
-						g_hasRememberedKeyConfig = false;
-						g_rememberedKeyConfig.fill(0);
-						g_rememberedNameTag.clear();
+						if (liveIdx < ForGloryOnline::Hygiene::kNoNameTagIdx)
+						{
+							g_rememberedNameTagIdx = liveIdx;
+							g_hasRememberedKeyConfig = true;
+							g_rememberedKeyConfig = liveKc;
+							g_rememberedNameTag = liveTag;
+						}
+						else
+						{
+							g_rememberedNameTagIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+							g_hasRememberedKeyConfig = false;
+							g_rememberedKeyConfig.fill(0);
+							g_rememberedNameTag.clear();
+						}
 					}
 				}
 			}
@@ -3351,6 +3354,16 @@ namespace Smash4Online
 				doLaunch = true;
 				isSaltyRunbackLaunch = true;
 			}
+			if (doLaunch)
+			{
+				// Disarm live CSS polling BEFORE RestoreBaseSnapshot rewinds guest RAM
+				// appState+0xB58+1 back to 120 ("No Name") so no concurrent thread can
+				// observe BaseSnapshot RAM while g_onCssLive / restored latches are true.
+				g_onCssLive = false;
+				g_cssUpdateFrame = 0u;
+				g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
+				g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
+			}
 		}
 		if (doLaunch)
 		{
@@ -3370,6 +3383,8 @@ namespace Smash4Online
 					if (g_baseSnapshotSceneMgrThis >= 0x10000000u)
 						g_sceneMgrThis = g_baseSnapshotSceneMgrThis;
 					g_cssSceneThis = g_baseSnapshotCssSceneThis;
+					g_onCssLive = false;
+					g_cssUpdateFrame = 0u;
 					g_panelNothingCtrWidgets.fill(0u);
 					g_panelNothingCtrCount = 0u;
 					g_panelWinWidgets.fill(0u);
@@ -3387,6 +3402,8 @@ namespace Smash4Online
 					g_unpausedTickCount = 0;
 					g_pendingReturnToCss = false;
 				}
+				g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
+				g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 				g_btn08Widget.store(0u, std::memory_order_release);
 				g_inNativeRuleFlow.store(false, std::memory_order_release);
 				g_pendingEnterStageSelect.store(false, std::memory_order_release);

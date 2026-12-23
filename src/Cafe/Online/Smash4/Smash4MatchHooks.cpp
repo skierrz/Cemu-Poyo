@@ -905,12 +905,13 @@ namespace Smash4Online::Detail
 			g_panelWinCount = 0u;
 			g_panelLastWins.fill(0xFFFFu);
 			isOnlineCss = g_onlineCssSession;
+			g_onCssLive = false;
+			g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
+			g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 			if (isOnlineCss)
 			{
 				g_cssAutoJoinedThisEntry = false;
 				g_cssUpdateFrame = 0;
-				g_onCssLive = false;
-				g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 				g_lastRoomLocalSlot = -1;
 				g_roomSlotTransitionFrame = 0;
 				g_panelP1McForced = false;
@@ -960,6 +961,7 @@ namespace Smash4Online::Detail
 			WriteU8(sb0 + 0x18u + 0x04u, g_rememberedCostumeId);
 			WriteU8(sb0 + 0x18u + 0x07u, g_rememberedFighterId);
 			WriteU8(sb0 + 0x18u + 0x08u, g_rememberedCostumeId);
+			g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 			g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 			(void)RestoreRememberedNameTagToCssSlot(retSlot);
 			g_pendingLrasAbort.store(false, std::memory_order_release);

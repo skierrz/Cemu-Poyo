@@ -675,6 +675,8 @@ namespace Smash4Online::Detail
 	                                uint8_t& resolvedIdxOut, std::array<uint8_t, 60>& kcOut, std::string& tagUtf8Out) noexcept;
 	void WriteLocalCssSlotNameTagUtf16Be(int slotIdx, const std::string& utf8) noexcept;
 	bool RestoreRememberedNameTagToCssSlot(int slotIdx) noexcept;
+	bool IsCssNameTagTransitionPendingLocked() noexcept;
+	bool CanPollLiveCssNameTagLocked(bool includeTestOverride = true) noexcept;
 	void SnapshotLocalKeyConfigAndNameTagForMatch(int localCssSlot, bool projectForNetplay,
 	                                              bool& hasKcOut, std::array<uint8_t, 60>& kcOut, std::string& tagOut) noexcept;
 	uint32_t SnapshotGameplayState(std::string& descOut);

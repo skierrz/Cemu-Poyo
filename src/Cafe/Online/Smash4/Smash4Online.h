@@ -920,6 +920,42 @@ namespace Smash4Online
 		return (liveFid == 0xFFu && !coinHeld && lastCommittedKind != 2u);
 	}
 
+	// Only active interactive CSS/search/char-pick states permit live CSS nametag/KeyConfig
+	// polling or clearing. LaunchingMatch, InMatchRollback, ReturningToCss, StageStriking,
+	// Booting, and Disabled must NEVER poll guest appState+0xB58 (which holds BaseSnapshot's
+	// "No Name" 120 after RestoreBaseSnapshot).
+	inline constexpr bool IsInteractiveCssNameTagState(State s) noexcept
+	{
+		return s == State::LocalCssIdle ||
+		       s == State::Searching ||
+		       s == State::RankedCharPick;
+	}
+
+	// Determines whether HookCssUpdate may run live online CSS state sync (setting g_onCssLive,
+	// advancing g_cssUpdateFrame, syncing nametag/KeyConfig, port colors, and Lumen panels).
+	// Returns false during match launch/gameplay/return/stage-strike or any pending scene/launch
+	// handoff (including the post-RestoreBaseSnapshot -> LaunchMelee CSS pop window).
+	// State::Booting remains allowed so cold-boot CSS initializes normally before BaseSnapshot capture.
+	inline constexpr bool CanRunLiveOnlineCssUpdate(State curState,
+	                                                bool pendingForceLaunchGuest,
+	                                                bool awaitingEnterState3,
+	                                                bool awaitingPracticeLaunch,
+	                                                bool inPracticeQueue,
+	                                                bool inOnlineStageStrike,
+	                                                bool pendingReplaceScene) noexcept
+	{
+		if (curState == State::LaunchingMatch ||
+		    curState == State::InMatchRollback ||
+		    curState == State::ReturningToCss ||
+		    curState == State::StageStriking ||
+		    curState == State::Disabled)
+			return false;
+		if (pendingForceLaunchGuest || awaitingEnterState3 || awaitingPracticeLaunch ||
+		    inPracticeQueue || inOnlineStageStrike || pendingReplaceScene)
+			return false;
+		return true;
+	}
+
 	// Shutdown / reset state on emulator exit.
 	void PrepareShutdownBeforeTitleStop();
 	void Shutdown();

@@ -5968,7 +5968,8 @@ namespace
 			std::string tagOut;
 			std::array<uint8_t, 60> emptyTestKc{};
 			SnapshotNameTagAndKeyConfigForMatch(
-				/*onCssLive=*/false, /*inPracticeQueue=*/true, /*testOverride=*/false, emptyTestKc,
+				/*onCssLive=*/false, /*isActiveCssState=*/true, /*inPracticeQueue=*/true,
+				/*launchOrTransitionPending=*/false, /*testOverride=*/false, emptyTestKc,
 				rem, hasKcOut, kcOut, tagOut,
 				[&](uint8_t& idxOut, std::array<uint8_t, 60>&, std::string& liveTagOut) noexcept {
 					++readCalls;
@@ -6000,7 +6001,7 @@ namespace
 			// Frame 1 on CSS: restore has not fired yet -> MUST NOT wipe remembered state.
 			BFG_CHECK(!SyncCssNameTagFrame(liveSlotTagIdx, 1u, rem, false, lookupSaveData));
 			BFG_CHECK(!rem.restoredThisCssVisit);
-			BFG_CHECK(!CanPollLiveCssNameTag(true, false, rem.restoredThisCssVisit, false));
+			BFG_CHECK(!CanPollLiveCssNameTag(true, true, false, rem.restoredThisCssVisit, false, false));
 			BFG_CHECK(rem.idx == 2u && rem.hasKeyConfig && rem.nameTag == "TAG1");
 
 			// Frame 2 on CSS: 1-shot restore finds "TAG1" at shifted SaveData index 5, writes liveSlotTagIdx=5,
@@ -6018,6 +6019,163 @@ namespace
 			liveSlotTagIdx = kNoNameTagIdx;
 			BFG_CHECK(!SyncCssNameTagFrame(liveSlotTagIdx, 4u, rem, false, lookupSaveData));
 			BFG_CHECK(rem.idx == kNoNameTagIdx && !rem.hasKeyConfig && rem.nameTag.empty());
+		}
+
+		// 2b. Post-RestoreBaseSnapshot NameTag & KeyConfig persistence across all Smash4Online::State values
+		//     and pending launch/transition flags (regression gate for BaseSnapshot liveIdx=120 wipe).
+		{
+			using namespace ForGloryOnline::Hygiene;
+			using Smash4Online::State;
+			using Smash4Online::IsInteractiveCssNameTagState;
+			using Smash4Online::CanRunLiveOnlineCssUpdate;
+
+			// Exhaustive state gate matrix for CanPollLiveCssNameTag and CanRunLiveOnlineCssUpdate.
+			const std::array<State, 9> kAllStates = {
+				State::Disabled,
+				State::Booting,
+				State::LocalCssIdle,
+				State::Searching,
+				State::RankedCharPick,
+				State::StageStriking,
+				State::LaunchingMatch,
+				State::InMatchRollback,
+				State::ReturningToCss,
+			};
+			for (State st : kAllStates)
+			{
+				const bool expectedInteractive =
+					(st == State::LocalCssIdle || st == State::Searching || st == State::RankedCharPick);
+				BFG_CHECK(IsInteractiveCssNameTagState(st) == expectedInteractive);
+
+				// Active CSS poll allowed ONLY in interactive CSS states with zero transition flags.
+				BFG_CHECK(CanPollLiveCssNameTag(
+					/*onCssLive=*/true,
+					IsInteractiveCssNameTagState(st),
+					/*inPracticeQueue=*/false,
+					/*restoredThisCssVisit=*/true,
+					/*launchOrTransitionPending=*/false,
+					/*testOverride=*/false) == expectedInteractive);
+
+				// NEVER allow polling when g_pendingForceLaunchGuest / transition is pending,
+				// even if onCssLive=true and restoredThisCssVisit=true in an interactive state.
+				BFG_CHECK(!CanPollLiveCssNameTag(
+					/*onCssLive=*/true,
+					IsInteractiveCssNameTagState(st),
+					/*inPracticeQueue=*/false,
+					/*restoredThisCssVisit=*/true,
+					/*launchOrTransitionPending=*/true,
+					/*testOverride=*/false));
+
+				// HookCssUpdate live sync gate: Booting + interactive CSS allowed when idle;
+				// LaunchingMatch, InMatchRollback, ReturningToCss, StageStriking, Disabled NEVER allowed.
+				const bool expectedCssUpdate = expectedInteractive || (st == State::Booting);
+				BFG_CHECK(CanRunLiveOnlineCssUpdate(
+					st, false, false, false, false, false, false) == expectedCssUpdate);
+				// Any single transition flag MUST suppress HookCssUpdate live sync.
+				BFG_CHECK(!CanRunLiveOnlineCssUpdate(st, true,  false, false, false, false, false));
+				BFG_CHECK(!CanRunLiveOnlineCssUpdate(st, false, true,  false, false, false, false));
+				BFG_CHECK(!CanRunLiveOnlineCssUpdate(st, false, false, true,  false, false, false));
+				BFG_CHECK(!CanRunLiveOnlineCssUpdate(st, false, false, false, true,  false, false));
+				BFG_CHECK(!CanRunLiveOnlineCssUpdate(st, false, false, false, false, true,  false));
+				BFG_CHECK(!CanRunLiveOnlineCssUpdate(st, false, false, false, false, false, true));
+			}
+
+			// End-to-end BaseSnapshot liveIdx=120 frame cannot wipe remembered TEST4G + 60B KeyConfig
+			// during LaunchingMatch, InMatchRollback, ReturningToCss, or pendingForceLaunchGuest=true.
+			std::array<uint8_t, 60> test4gKc{};
+			for (size_t i = 0; i < test4gKc.size(); ++i)
+				test4gKc[i] = static_cast<uint8_t>((i * 7u + 3u) & 0xFFu);
+			test4gKc[0x0Bu] = 0u; // TapJump OFF
+
+			RememberedNameTagState rem{};
+			rem.idx = 0u;
+			rem.hasKeyConfig = true;
+			rem.keyConfig = test4gKc;
+			rem.nameTag = "TEST4G";
+			rem.restoredThisCssVisit = true; // Simulate worst-case stale true latch during transition
+
+			const std::array<std::pair<State, bool>, 5> kBlockedContexts = {{
+				{ State::LaunchingMatch,  false },
+				{ State::LaunchingMatch,  true  },
+				{ State::InMatchRollback, false },
+				{ State::ReturningToCss,  false },
+				{ State::LocalCssIdle,    true  }, // g_pendingForceLaunchGuest=true
+			}};
+			std::array<uint8_t, 60> emptyTestKc{};
+			for (const auto& [st, forceLaunch] : kBlockedContexts)
+			{
+				int readCalls = 0;
+				bool hasKcOut = false;
+				std::array<uint8_t, 60> kcOut{};
+				std::string tagOut;
+				SnapshotNameTagAndKeyConfigForMatch(
+					/*onCssLive=*/true,
+					IsInteractiveCssNameTagState(st),
+					/*inPracticeQueue=*/false,
+					/*launchOrTransitionPending=*/forceLaunch,
+					/*testOverride=*/false,
+					emptyTestKc,
+					rem,
+					hasKcOut,
+					kcOut,
+					tagOut,
+					[&](uint8_t& idxOut, std::array<uint8_t, 60>& liveKcOut, std::string& liveTagOut) noexcept {
+						++readCalls;
+						idxOut = kNoNameTagIdx; // BaseSnapshot "No Name" (120)
+						liveKcOut.fill(0);
+						liveTagOut.clear();
+						return true;
+					});
+				BFG_CHECK(readCalls == 0);
+				BFG_CHECK(hasKcOut && kcOut == test4gKc && tagOut == "TEST4G");
+				BFG_CHECK(rem.idx == 0u && rem.hasKeyConfig && rem.keyConfig == test4gKc && rem.nameTag == "TEST4G");
+			}
+
+			// Return from Game 1 -> HookPushCss resets restoredThisCssVisit=false -> CSS Frame 1..2 restores
+			// TEST4G + 60B KeyConfig cleanly -> Game 2 launch sends TEST4G + 60B KeyConfig intact!
+			rem.restoredThisCssVisit = false;
+			uint8_t postGameLiveIdx = kNoNameTagIdx;
+			auto lookupTest4g = [&](uint8_t prefIdx, const std::string& expName,
+			                        uint8_t& outIdx, std::array<uint8_t, 60>& outKc, std::string& outName) noexcept -> bool {
+				if (prefIdx == 0u || expName == "TEST4G")
+				{
+					outIdx = 0u;
+					outKc = test4gKc;
+					outName = "TEST4G";
+					return true;
+				}
+				return false;
+			};
+			BFG_CHECK(!SyncCssNameTagFrame(postGameLiveIdx, 1u, rem, false, lookupTest4g));
+			BFG_CHECK(!rem.restoredThisCssVisit && rem.idx == 0u && rem.hasKeyConfig && rem.nameTag == "TEST4G");
+			BFG_CHECK(SyncCssNameTagFrame(postGameLiveIdx, 2u, rem, false, lookupTest4g));
+			BFG_CHECK(postGameLiveIdx == 0u && rem.restoredThisCssVisit);
+			BFG_CHECK(rem.idx == 0u && rem.hasKeyConfig && rem.keyConfig == test4gKc && rem.nameTag == "TEST4G");
+
+			int g2Reads = 0;
+			bool g2HasKc = false;
+			std::array<uint8_t, 60> g2Kc{};
+			std::string g2Tag;
+			SnapshotNameTagAndKeyConfigForMatch(
+				/*onCssLive=*/true,
+				IsInteractiveCssNameTagState(State::LocalCssIdle),
+				/*inPracticeQueue=*/false,
+				/*launchOrTransitionPending=*/false,
+				/*testOverride=*/false,
+				emptyTestKc,
+				rem,
+				g2HasKc,
+				g2Kc,
+				g2Tag,
+				[&](uint8_t& idxOut, std::array<uint8_t, 60>& liveKcOut, std::string& liveTagOut) noexcept {
+					++g2Reads;
+					idxOut = postGameLiveIdx;
+					liveKcOut = test4gKc;
+					liveTagOut = "TEST4G";
+					return true;
+				});
+			BFG_CHECK(g2Reads == 1);
+			BFG_CHECK(g2HasKc && g2Kc == test4gKc && g2Tag == "TEST4G");
 		}
 
 		// 3. ProjectActiveControllerKeyConfigToGc matrix (VPAD/KPAD vs GC untouched vs GC-only edit)

@@ -974,16 +974,43 @@ namespace Smash4Online::Detail
 		       idx < ForGloryOnline::Hygiene::kNoNameTagIdx;
 	}
 
+	bool IsCssNameTagTransitionPendingLocked() noexcept
+	{
+		return g_pendingForceLaunchGuest.load(std::memory_order_acquire) ||
+		       g_awaitingEnterState3.load(std::memory_order_acquire) ||
+		       g_awaitingPracticeLaunch.load(std::memory_order_acquire) ||
+		       g_inOnlineStageStrike.load(std::memory_order_acquire) ||
+		       g_pendingReplaceSceneNameVa.load(std::memory_order_acquire) != 0u ||
+		       g_pendingLaunch ||
+		       g_pendingSaltyRunback;
+	}
+
+	bool CanPollLiveCssNameTagLocked(bool includeTestOverride) noexcept
+	{
+		const State curState = g_state.load(std::memory_order_acquire);
+		const bool isActiveCssState = IsInteractiveCssNameTagState(curState);
+		const bool inPractice = g_inPracticeQueue.load(std::memory_order_acquire);
+		const bool restoredTag = g_restoredNameTagThisCssVisit.load(std::memory_order_acquire);
+		const bool transitionPending = IsCssNameTagTransitionPendingLocked();
+		const bool testOverride = includeTestOverride && g_testKeyConfigOverride;
+		return ForGloryOnline::Hygiene::CanPollLiveCssNameTag(
+			g_onCssLive, isActiveCssState, inPractice, restoredTag, transitionPending, testOverride);
+	}
+
 	void SnapshotLocalKeyConfigAndNameTagForMatch(int localCssSlot, bool projectForNetplay,
 	                                              bool& hasKcOut, std::array<uint8_t, 60>& kcOut, std::string& tagOut) noexcept
 	{
 		bool onCssLive = false;
+		bool isActiveCssState = false;
+		bool transitionPending = false;
 		bool testOverride = false;
 		std::array<uint8_t, 60> testKc{};
 		ForGloryOnline::Hygiene::RememberedNameTagState rem{};
 		{
 			std::lock_guard lk(g_mtx);
 			onCssLive = g_onCssLive;
+			isActiveCssState = IsInteractiveCssNameTagState(g_state.load(std::memory_order_acquire));
+			transitionPending = IsCssNameTagTransitionPendingLocked();
 			testOverride = g_testKeyConfigOverride;
 			testKc = g_testKeyConfig;
 			rem.idx = g_rememberedNameTagIdx;
@@ -996,7 +1023,9 @@ namespace Smash4Online::Detail
 
 		ForGloryOnline::Hygiene::SnapshotNameTagAndKeyConfigForMatch(
 			onCssLive,
+			isActiveCssState,
 			inPractice,
+			transitionPending,
 			testOverride,
 			testKc,
 			rem,
@@ -1007,14 +1036,21 @@ namespace Smash4Online::Detail
 				return ReadLocalCssKeyConfigForSlot(localCssSlot, idxOut, liveKcOut, liveTagOut);
 			});
 
-		if (!testOverride && ForGloryOnline::Hygiene::CanPollLiveCssNameTag(onCssLive, inPractice, rem.restoredThisCssVisit, false))
+		if (!testOverride &&
+		    ForGloryOnline::Hygiene::CanPollLiveCssNameTag(
+		        onCssLive, isActiveCssState, inPractice, rem.restoredThisCssVisit, transitionPending, false))
 		{
 			std::lock_guard lk(g_mtx);
-			g_rememberedNameTagIdx = rem.idx;
-			g_hasRememberedKeyConfig = rem.hasKeyConfig;
-			if (rem.hasKeyConfig)
-				g_rememberedKeyConfig = rem.keyConfig;
-			g_rememberedNameTag = rem.nameTag;
+			if (CanPollLiveCssNameTagLocked())
+			{
+				g_rememberedNameTagIdx = rem.idx;
+				g_hasRememberedKeyConfig = rem.hasKeyConfig;
+				if (rem.hasKeyConfig)
+					g_rememberedKeyConfig = rem.keyConfig;
+				else
+					g_rememberedKeyConfig.fill(0);
+				g_rememberedNameTag = rem.nameTag;
+			}
 		}
 
 		if (projectForNetplay && hasKcOut && !testOverride)
