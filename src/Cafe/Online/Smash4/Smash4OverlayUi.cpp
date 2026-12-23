@@ -808,66 +808,136 @@ namespace
 			return;
 		}
 
-		ForGloryOnline::OnlineChatUi::FrameInput fi{};
-		fi.active = s4.chatActive;
-		fi.inMatch = (s4.state == Smash4Online::State::InMatchRollback);
-		fi.onCss = s4.onOnlineCss;
-		fi.isRoom = s4.chatIsRoom;
-		fi.isSpectate = s4.chatIsSpectate;
-		fi.groupNumber = s4.chatGroupNumber;
-		fi.serial = s4.chatSerial;
-		fi.lastMessageMs = s4.chatLastMessageMs;
-		fi.code = s4.chatCode;
+		// Skip entirely when chat and QuickChat are inactive and window is already hidden.
+		if (!s4.chatActive && !s4.quickChatOpen &&
+		    !ForGloryOnline::OnlineChatUi::IsShown() &&
+		    !ForGloryOnline::OnlineChatUi::IsTyping())
+		{
+			return;
+		}
 
-		fi.members.reserve(s4.chatMembers.size());
+		static ForGloryOnline::OnlineChatUi::FrameInput s_fi{};
+		static bool s_callbacksInit = false;
+		static bool s_linesValid = false;
+		static uint64_t s_cachedSerial = UINT64_MAX;
+		static bool s_cachedRankedBlind = false;
+		static size_t s_cachedLinesCount = 0u;
+		static uint64_t s_cachedLastLineId = 0u;
+		static bool s_membersValid = false;
+		static size_t s_cachedMembersCount = 0u;
+		static uint64_t s_cachedMembersHash = 0u;
+
+		if (!s_callbacksInit)
+		{
+			s_fi.sendFn = [](const std::string& text) { return Smash4Online::SendChatText(text); };
+			s_fi.blockKeyboardFn = [](bool typing) {
+				WindowSystem::GetWindowInfo().chat_typing.store(typing, std::memory_order_release);
+			};
+			s_callbacksInit = true;
+		}
+
+		s_fi.active = s4.chatActive;
+		s_fi.inMatch = (s4.state == Smash4Online::State::InMatchRollback);
+		s_fi.onCss = s4.onOnlineCss;
+		s_fi.isRoom = s4.chatIsRoom;
+		s_fi.isSpectate = s4.chatIsSpectate;
+		s_fi.groupNumber = s4.chatGroupNumber;
+		s_fi.serial = s4.chatSerial;
+		s_fi.lastMessageMs = s4.chatLastMessageMs;
+		if (s_fi.code != s4.chatCode)
+			s_fi.code = s4.chatCode;
+
+		// Rebuild cached members ONLY when membership or display fields actually change.
+		uint64_t membersHash = 14695981039346656037ULL;
+		const auto mixU64 = [&](uint64_t val) noexcept {
+			membersHash ^= val;
+			membersHash *= 1099511628211ULL;
+		};
+		const auto mixStr = [&](const std::string& str) noexcept {
+			for (unsigned char c : str)
+				mixU64(static_cast<uint64_t>(c));
+			mixU64(0xFFu);
+		};
 		for (const auto& m : s4.chatMembers)
 		{
-			ForGloryOnline::OnlineChatUi::MemberInfo dst{};
-			dst.uid = m.uid;
-			dst.name = m.name;
-			dst.code = m.code;
-			dst.isMe = m.isMe;
-			dst.hasKey = m.hasKey;
-			dst.hidden = m.hidden;
-			dst.color = m.color;
-			fi.members.push_back(std::move(dst));
+			mixStr(m.uid);
+			mixStr(m.name);
+			mixStr(m.code);
+			mixU64((m.isMe ? 1u : 0u) | (m.hasKey ? 2u : 0u) | (m.hidden ? 4u : 0u) |
+			       (static_cast<uint64_t>(static_cast<uint32_t>(m.color)) << 8));
 		}
-
-		fi.lines.reserve(s4.recentChatLines.size());
-		for (const auto& ln : s4.recentChatLines)
+		if (!s_membersValid || s_cachedMembersCount != s4.chatMembers.size() || s_cachedMembersHash != membersHash)
 		{
-			ForGloryOnline::OnlineChatUi::LineInfo dst{};
-			dst.id = ln.id;
-			dst.kind = ln.kind;
-			dst.uid = ln.uid;
-			dst.name = ln.sender;
-			dst.text = ln.text;
-			dst.color = ln.color;
-			fi.lines.push_back(std::move(dst));
+			s_fi.members.clear();
+			s_fi.members.reserve(s4.chatMembers.size());
+			for (const auto& m : s4.chatMembers)
+			{
+				ForGloryOnline::OnlineChatUi::MemberInfo dst{};
+				dst.uid = m.uid;
+				dst.name = m.name;
+				dst.code = m.code;
+				dst.isMe = m.isMe;
+				dst.hasKey = m.hasKey;
+				dst.hidden = m.hidden;
+				dst.color = m.color;
+				s_fi.members.push_back(std::move(dst));
+			}
+			s_cachedMembersCount = s4.chatMembers.size();
+			s_cachedMembersHash = membersHash;
+			s_membersValid = true;
 		}
 
-		fi.quickChat.open = s4.quickChatOpen;
-		fi.quickChat.group = s4.quickChatGroup;
-		fi.quickChat.groupPhrases = s4.quickChatGroupPhrases;
-		fi.quickChat.sinceMs = s4.quickChatSinceMs;
-		fi.quickChat.lastPressMs = s4.quickChatLastPressMs;
-		fi.quickChat.nowMs = s4.quickChatNowMs;
-		fi.quickChat.openMs = s4.quickChatOpenMs;
-		fi.quickChat.portSlot = s4.quickChatPortSlot;
-		fi.quickChat.errorNotice = s4.quickChatErrorNotice;
+		// Rebuild cached lines ONLY when chatSerial (or blind/count/tail id) changes.
+		const uint64_t lastLineId = s4.recentChatLines.empty() ? 0u : s4.recentChatLines.back().id;
+		if (!s_linesValid || s_cachedSerial != s4.chatSerial || s_cachedRankedBlind != s4.rankedBlindActive ||
+		    s_cachedLinesCount != s4.recentChatLines.size() || s_cachedLastLineId != lastLineId)
+		{
+			s_fi.lines.clear();
+			s_fi.lines.reserve(s4.recentChatLines.size());
+			for (const auto& ln : s4.recentChatLines)
+			{
+				ForGloryOnline::OnlineChatUi::LineInfo dst{};
+				dst.id = ln.id;
+				dst.kind = ln.kind;
+				dst.uid = ln.uid;
+				dst.name = ln.sender;
+				dst.text = ln.text;
+				dst.color = ln.color;
+				s_fi.lines.push_back(std::move(dst));
+			}
+			s_cachedSerial = s4.chatSerial;
+			s_cachedRankedBlind = s4.rankedBlindActive;
+			s_cachedLinesCount = s4.recentChatLines.size();
+			s_cachedLastLineId = lastLineId;
+			s_linesValid = true;
+		}
 
-		fi.safeX = v.gx;
-		fi.safeY = v.gy;
-		fi.safeW = v.gw;
-		fi.safeH = v.gh;
-		fi.scale = v.sc;
-		fi.fallbackFont = v.small;
-		fi.sendFn = [](const std::string& text) { return Smash4Online::SendChatText(text); };
-		fi.blockKeyboardFn = [](bool typing) {
-			WindowSystem::GetWindowInfo().chat_typing.store(typing, std::memory_order_release);
-		};
+		s_fi.quickChat.open = s4.quickChatOpen;
+		s_fi.quickChat.group = s4.quickChatGroup;
+		s_fi.quickChat.sinceMs = s4.quickChatSinceMs;
+		s_fi.quickChat.lastPressMs = s4.quickChatLastPressMs;
+		s_fi.quickChat.nowMs = s4.quickChatNowMs;
+		s_fi.quickChat.openMs = s4.quickChatOpenMs;
+		s_fi.quickChat.portSlot = s4.quickChatPortSlot;
+		if (s4.quickChatOpen)
+		{
+			for (size_t i = 0; i < s_fi.quickChat.groupPhrases.size(); ++i)
+			{
+				if (s_fi.quickChat.groupPhrases[i] != s4.quickChatGroupPhrases[i])
+					s_fi.quickChat.groupPhrases[i] = s4.quickChatGroupPhrases[i];
+			}
+		}
+		if (s_fi.quickChat.errorNotice != s4.quickChatErrorNotice)
+			s_fi.quickChat.errorNotice = s4.quickChatErrorNotice;
 
-		ForGloryOnline::OnlineChatUi::Display(fi);
+		s_fi.safeX = v.gx;
+		s_fi.safeY = v.gy;
+		s_fi.safeW = v.gw;
+		s_fi.safeH = v.gh;
+		s_fi.scale = v.sc;
+		s_fi.fallbackFont = v.small;
+
+		ForGloryOnline::OnlineChatUi::Display(s_fi);
 	}
 
 	// ---- 3. Network / Ping Telemetry Overlays ----

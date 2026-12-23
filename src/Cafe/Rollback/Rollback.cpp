@@ -1527,11 +1527,11 @@ namespace Rollback
 	{
 		std::lock_guard lk(g_replayPlayMtx);
 		g_replayPlaybackActive = active;
-		g_replayPlaybackActiveAtomic.store(active, std::memory_order_release);
 		g_replayPlaybackPortsMask = portsMask;
 		g_replayPlaybackGcMask = gcSlotMask;
 		g_replayPlaybackFrames = std::move(frames);
 		g_replayPlaybackMismatches = 0;
+		g_replayPlaybackActiveAtomic.store(active, std::memory_order_release);
 	}
 
 	bool IsReplayPlaybackActive() noexcept
@@ -1611,7 +1611,8 @@ namespace Rollback
 			out = g_activeNetOp.inputs[channel];
 			return true;
 		}
-		if (!g_net.IsConnected() && channel >= 0 && channel < 4)
+		if (!g_net.IsConnected() && channel >= 0 && channel < 4 &&
+		    g_replayPlaybackActiveAtomic.load(std::memory_order_acquire))
 		{
 			std::lock_guard lk(g_replayPlayMtx);
 			if (g_replayPlaybackActive && (g_replayPlaybackPortsMask & (1u << channel)) &&
@@ -1621,7 +1622,7 @@ namespace Rollback
 				return true;
 			}
 		}
-		if (!g_net.IsConnected() && channel >= 0 && channel < kMaxNetPlayers)
+		if (!g_net.IsConnected() && channel >= 0 && channel < kMaxNetPlayers && RollbackHarness::IsRunning())
 		{
 			if (RollbackHarness::TryGetInjectedPad(channel, g_bootSwapCountAtomic.load(std::memory_order_relaxed), out))
 				return true;
@@ -1709,7 +1710,8 @@ namespace Rollback
 			out = g_activeNetOp.gcInputs[port];
 			return true;
 		}
-		if (!g_net.IsConnected() && port >= 0 && port < 4)
+		if (!g_net.IsConnected() && port >= 0 && port < 4 &&
+		    g_replayPlaybackActiveAtomic.load(std::memory_order_acquire))
 		{
 			std::lock_guard lk(g_replayPlayMtx);
 			if (g_replayPlaybackActive && (g_replayPlaybackPortsMask & (1u << port)) &&
@@ -1719,7 +1721,7 @@ namespace Rollback
 				return true;
 			}
 		}
-		if (!g_net.IsConnected() && port >= 0 && port < kMaxNetPlayers)
+		if (!g_net.IsConnected() && port >= 0 && port < kMaxNetPlayers && RollbackHarness::IsRunning())
 		{
 			if (RollbackHarness::TryGetInjectedGCPad(port, g_bootSwapCountAtomic.load(std::memory_order_relaxed), out))
 				return true;

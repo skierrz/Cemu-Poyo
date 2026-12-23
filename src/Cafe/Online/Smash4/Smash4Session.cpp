@@ -141,15 +141,147 @@ namespace Smash4Online::Detail
 
 	bool IsRankedOpponentBlind() noexcept
 	{
-		const char* v = std::getenv("FORGLORY_RANKED_OPPONENT_VISIBILITY");
-		if (!v || !v[0])
-			v = std::getenv("SM4SHNET_RANKED_OPPONENT_VISIBILITY");
-		if (!v || !v[0])
+		static const bool kCached = []() noexcept {
+			const char* v = std::getenv("FORGLORY_RANKED_OPPONENT_VISIBILITY");
+			if (!v || !v[0])
+				v = std::getenv("SM4SHNET_RANKED_OPPONENT_VISIBILITY");
+			if (!v || !v[0])
+				return false;
+			std::string s(v);
+			for (char& c : s)
+				c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+			return s == "blind" || s == "hidden" || s == "2";
+		}();
+		return kCached;
+	}
+
+	namespace
+	{
+		struct CachedChatViewState
+		{
+			std::mutex mtx;
+			bool valid = false;
+			uint64_t serial = UINT64_MAX;
+			uint64_t contextSig = 0u;
+			uint64_t refreshedFrame = UINT64_MAX;
+			uint64_t refreshedMs = 0u;
+			BrawlOnlineCore::ChatViewSnapshot snap{};
+		};
+
+		CachedChatViewState g_chatViewCache{};
+		std::atomic<bool> g_chatCacheDirty{ false };
+		std::atomic<bool> g_chatHasLinesOrActive{ false };
+		std::atomic<bool> g_quickChatOpenCached{ false };
+
+		uint64_t NowMonotonicMs() noexcept
+		{
+			return static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::milliseconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count());
+		}
+
+		uint64_t ComputeChatContextSig(bool inRoomMode, const BrawlOnlineCore::RoomSnapshot& room,
+		                               const std::string& activeMatchId, bool inMatchNet) noexcept
+		{
+			uint64_t h = 14695981039346656037ULL;
+			auto mix = [&](uint64_t v) {
+				h ^= v;
+				h *= 1099511628211ULL;
+			};
+			auto mixStr = [&](const std::string& s) {
+				for (unsigned char c : s)
+					mix(static_cast<uint64_t>(c));
+				mix(0xFFu);
+			};
+			mix(inRoomMode ? 1u : 0u);
+			mix(room.inRoom ? 1u : 0u);
+			mix(inMatchNet ? 1u : 0u);
+			mix(static_cast<uint64_t>(room.localSlot + 1));
+			mixStr(room.code);
+			for (const auto& sl : room.slots)
+			{
+				mix(sl.occupied ? 1u : 0u);
+				if (sl.occupied)
+				{
+					mixStr(sl.name);
+					mixStr(sl.code);
+				}
+			}
+			mixStr(activeMatchId);
+			return h;
+		}
+	} // namespace
+
+	bool HasActiveChatFast() noexcept
+	{
+		if (!g_enabled.load(std::memory_order_relaxed))
 			return false;
-		std::string s(v);
-		for (char& c : s)
-			c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-		return s == "blind" || s == "hidden" || s == "2";
+		if (ForGloryOnline::OnlineChatUi::IsShown() || g_chatHasLinesOrActive.load(std::memory_order_acquire))
+			return true;
+		const State st = g_state.load(std::memory_order_acquire);
+		std::lock_guard lk(g_mtx);
+		if (g_inRoomSessionMode || g_hasActiveHandover || g_mockRoomActive)
+			return true;
+		const bool onOnlineCss = g_onlineCssSession && g_onCssLive &&
+			!g_inNativeRuleFlow.load(std::memory_order_acquire) &&
+			(st != State::LaunchingMatch && st != State::InMatchRollback && st != State::StageStriking);
+		if (onOnlineCss)
+			return true;
+		if (st == State::InMatchRollback && (g_activeSetup.startNetSession || g_inMeleeScene.load(std::memory_order_acquire)))
+			return true;
+		return false;
+	}
+
+	bool WantsOverlayRenderFast() noexcept
+	{
+		if (!g_enabled.load(std::memory_order_relaxed))
+			return false;
+		if (ForGloryOnline::OnlineChatUi::IsShown() ||
+		    g_inPracticeQueue.load(std::memory_order_acquire) ||
+		    g_pauseQuitHintFrames.load(std::memory_order_acquire) > 0 ||
+		    g_chatHasLinesOrActive.load(std::memory_order_acquire) ||
+		    g_quickChatOpenCached.load(std::memory_order_acquire))
+		{
+			return true;
+		}
+
+		const State st = g_state.load(std::memory_order_acquire);
+		const auto now = std::chrono::steady_clock::now();
+		std::lock_guard lk(g_mtx);
+		if (g_desyncDetectedInGame || g_inRoomSessionMode || g_hasActiveHandover || g_mockRoomActive)
+			return true;
+		if (g_codePrompt == CodePromptKind::WithFriendsMenu ||
+		    g_codePrompt == CodePromptKind::DirectConnectCode ||
+		    g_codePrompt == CodePromptKind::JoinRoomCode ||
+		    g_codePrompt == CodePromptKind::RulesetCode ||
+		    g_codePrompt == CodePromptKind::RankedPingPopup)
+		{
+			return true;
+		}
+		if (!g_quickChatBanner.empty() && now < g_quickChatUntil)
+			return true;
+		if (!g_roomRulesToast.empty() && now < g_roomRulesToastUntil)
+			return true;
+		const bool onOnlineCss = g_onlineCssSession && g_onCssLive &&
+			!g_inNativeRuleFlow.load(std::memory_order_acquire) &&
+			(st != State::LaunchingMatch && st != State::InMatchRollback && st != State::StageStriking);
+		if (onOnlineCss)
+			return true;
+		if (st == State::InMatchRollback)
+		{
+			if (g_activeSetup.startNetSession)
+				return true;
+			if (g_inMeleeScene.load(std::memory_order_acquire))
+			{
+				const bool rankedBlind = g_activeSetup.rankedMode && IsRankedOpponentBlind();
+				for (uint32_t s = 0u; s < 8u; ++s)
+				{
+					if (g_activeSetup.players[s].active && (!g_activeSetup.players[s].displayName.empty() || rankedBlind))
+						return true;
+				}
+			}
+		}
+		return false;
 	}
 
 	bool IsGameplayRollbackEnvSet()
@@ -792,20 +924,58 @@ namespace Smash4Online
 				for (int i = 0; i < 4; ++i)
 					out.quickChatGroupPhrases[i] = qc.messages[static_cast<size_t>(qc.group) * 4 + i];
 			}
+			g_quickChatOpenCached.store(out.quickChatOpen, std::memory_order_release);
 			// Milestone 3: Spectate / RoomWatch status
 			const auto sp = BrawlOnlineCore::GetSpectateStatus();
 			if (!sp.summary.empty())
 				out.spectateLine = sp.summary;
 			{
-				bool chatChangedDummy = false;
-				const auto cv = BrawlOnlineCore::ChatGetView(0, chatChangedDummy);
-				out.recentChatLines = cv.recentLines;
+				const uint64_t frameNow = Rollback::GetBootSwapCount();
+				const uint64_t nowMs = NowMonotonicMs();
+				const uint64_t ctxSig = ComputeChatContextSig(out.inRoomMode, out.roomSnapshot, activeMatchId, out.inMatchNet);
+				const bool forceDirty = g_chatCacheDirty.exchange(false, std::memory_order_acq_rel);
+
+				BrawlOnlineCore::ChatViewSnapshot cv{};
+				bool useCached = false;
+				uint64_t reqSerial = UINT64_MAX;
+				{
+					std::lock_guard clk(g_chatViewCache.mtx);
+					if (!forceDirty && g_chatViewCache.valid && g_chatViewCache.contextSig == ctxSig &&
+					    ((frameNow != 0u && g_chatViewCache.refreshedFrame == frameNow) ||
+					     (nowMs >= g_chatViewCache.refreshedMs && (nowMs - g_chatViewCache.refreshedMs) < 50u)))
+					{
+						cv = g_chatViewCache.snap;
+						useCached = true;
+					}
+					else if (g_chatViewCache.valid && g_chatViewCache.contextSig == ctxSig && !forceDirty)
+					{
+						reqSerial = g_chatViewCache.serial;
+					}
+				}
+				if (!useCached)
+				{
+					bool chatChanged = false;
+					auto fetched = BrawlOnlineCore::ChatGetView(reqSerial, chatChanged);
+					std::lock_guard clk(g_chatViewCache.mtx);
+					if (chatChanged || !g_chatViewCache.valid || g_chatViewCache.contextSig != ctxSig || forceDirty)
+					{
+						g_chatViewCache.snap = std::move(fetched);
+						g_chatViewCache.serial = g_chatViewCache.snap.serial;
+						g_chatViewCache.contextSig = ctxSig;
+						g_chatViewCache.valid = true;
+					}
+					g_chatViewCache.refreshedFrame = frameNow;
+					g_chatViewCache.refreshedMs = nowMs;
+					cv = g_chatViewCache.snap;
+				}
+				g_chatHasLinesOrActive.store(cv.active || !cv.recentLines.empty(), std::memory_order_release);
+				out.recentChatLines = std::move(cv.recentLines);
 				out.chatSerial = cv.serial;
 				out.chatLastMessageMs = cv.lastMessageMs;
 				out.chatIsRoom = cv.isRoom || out.inRoomMode;
 				out.chatIsSpectate = !out.spectateLine.empty();
-				out.chatCode = cv.code;
-				out.chatMembers = cv.members;
+				out.chatCode = std::move(cv.code);
+				out.chatMembers = std::move(cv.members);
 				out.chatActive = cv.active || out.inRoomMode || out.inMatchNet ||
 					(out.state == State::InMatchRollback && out.matchHudPlayerCount > 0u) ||
 					out.onOnlineCss || !out.recentChatLines.empty() ||
@@ -1063,7 +1233,11 @@ namespace Smash4Online
 		if (text.empty() || !BrawlOnlineCore::IsAvailable())
 			return false;
 		EnsureBrawlOnlineCoreInit();
-		return BrawlOnlineCore::ChatSend(text);
+		if (!BrawlOnlineCore::ChatSend(text))
+			return false;
+		g_chatCacheDirty.store(true, std::memory_order_release);
+		g_chatHasLinesOrActive.store(true, std::memory_order_release);
+		return true;
 	}
 
 	bool InjectPeerChatMessage(const std::string& sender, const std::string& code, const std::string& text, int color)
@@ -1071,7 +1245,11 @@ namespace Smash4Online
 		if (text.empty() || !BrawlOnlineCore::IsAvailable())
 			return false;
 		EnsureBrawlOnlineCoreInit();
-		return BrawlOnlineCore::ChatInjectPeerMessage(sender, code, text, color);
+		if (!BrawlOnlineCore::ChatInjectPeerMessage(sender, code, text, color))
+			return false;
+		g_chatCacheDirty.store(true, std::memory_order_release);
+		g_chatHasLinesOrActive.store(true, std::memory_order_release);
+		return true;
 	}
 
 	void SetChatForceOpen(bool open)
@@ -1392,6 +1570,8 @@ namespace Smash4Online
 		EnsureBrawlOnlineCoreInit();
 		if (!BrawlOnlineCore::QuickChatSendDirect(group, dir, sentTextOut))
 			return false;
+		g_chatCacheDirty.store(true, std::memory_order_release);
+		g_chatHasLinesOrActive.store(true, std::memory_order_release);
 		{
 			std::lock_guard lk(g_mtx);
 			g_quickChatBanner = sentTextOut;
@@ -2268,8 +2448,18 @@ namespace Smash4Online
 
 			// Poll Online::Chat / QuickChat wire messages for toast banner.
 			{
+				uint64_t pollSerial = g_lastChatSerial;
+				bool needInitialCache = false;
+				{
+					std::lock_guard clk(g_chatViewCache.mtx);
+					needInitialCache = !g_chatViewCache.valid;
+				}
+				if (needInitialCache)
+					pollSerial = UINT64_MAX;
 				bool chatChanged = false;
-				const auto chatSnap = BrawlOnlineCore::ChatGetView(g_lastChatSerial, chatChanged);
+				auto chatSnap = BrawlOnlineCore::ChatGetView(pollSerial, chatChanged);
+				const uint64_t frameNow = Rollback::GetBootSwapCount();
+				const uint64_t nowMs = NowMonotonicMs();
 				if (chatChanged)
 				{
 					g_lastChatSerial = chatSnap.serial;
@@ -2286,6 +2476,22 @@ namespace Smash4Online
 							}
 							break;
 						}
+					}
+					g_chatHasLinesOrActive.store(chatSnap.active || !chatSnap.recentLines.empty(), std::memory_order_release);
+					std::lock_guard clk(g_chatViewCache.mtx);
+					g_chatViewCache.snap = std::move(chatSnap);
+					g_chatViewCache.serial = g_chatViewCache.snap.serial;
+					g_chatViewCache.valid = true;
+					g_chatViewCache.refreshedFrame = frameNow;
+					g_chatViewCache.refreshedMs = nowMs;
+				}
+				else
+				{
+					std::lock_guard clk(g_chatViewCache.mtx);
+					if (g_chatViewCache.valid && g_chatViewCache.serial == g_lastChatSerial)
+					{
+						g_chatViewCache.refreshedFrame = frameNow;
+						g_chatViewCache.refreshedMs = nowMs;
 					}
 				}
 			}
@@ -3121,6 +3327,18 @@ namespace Smash4Online
 			std::lock_guard lk(g_mtx);
 			g_deferredQueue.Clear();
 		}
+		{
+			std::lock_guard clk(g_chatViewCache.mtx);
+			g_chatViewCache.valid = false;
+			g_chatViewCache.serial = UINT64_MAX;
+			g_chatViewCache.contextSig = 0u;
+			g_chatViewCache.refreshedFrame = UINT64_MAX;
+			g_chatViewCache.refreshedMs = 0u;
+			g_chatViewCache.snap = {};
+		}
+		g_chatCacheDirty.store(false, std::memory_order_release);
+		g_chatHasLinesOrActive.store(false, std::memory_order_release);
+		g_quickChatOpenCached.store(false, std::memory_order_release);
 		g_launcherSeqInitialized = false;
 		g_lastLauncherJoinSeq = 0u;
 		g_lastLauncherCreateSeq = 0u;

@@ -2,6 +2,58 @@
 
 namespace Smash4Online::Detail
 {
+	namespace
+	{
+		// Monotonic epoch bumped on local modal/session transitions in this TU so per-frame
+		// MenuFilterSnapshot caching invalidates immediately without taking g_mtx per sub-frame sample.
+		std::atomic<uint32_t> g_filterSnapEpoch{ 0u };
+
+		struct MenuFilterSnapshot
+		{
+			bool onlineCssSession = false;
+			bool onCssLive = false;
+			bool inRoom = false;
+			bool locked = false;
+			bool barFocused = false;
+			CodePromptKind prompt = CodePromptKind::None;
+		};
+
+		MenuFilterSnapshot SnapshotMenuFilterState(State curState)
+		{
+			const uint64_t frameNow = Rollback::GetBootSwapCount();
+			const uint32_t epochNow = g_filterSnapEpoch.load(std::memory_order_acquire);
+			thread_local bool s_hasCache = false;
+			thread_local uint64_t s_cachedFrame = UINT64_MAX;
+			thread_local uint32_t s_cachedEpoch = 0u;
+			thread_local State s_cachedState = State::Disabled;
+			thread_local MenuFilterSnapshot s_cached{};
+			if (s_hasCache && frameNow != 0u && s_cachedFrame == frameNow &&
+			    s_cachedEpoch == epochNow && s_cachedState == curState)
+			{
+				return s_cached;
+			}
+			MenuFilterSnapshot snap{};
+			{
+				std::lock_guard lk(g_mtx);
+				snap.onlineCssSession = g_onlineCssSession;
+				snap.onCssLive = g_onCssLive;
+				snap.inRoom = g_inRoomSessionMode;
+				snap.locked = g_onlineCssLock || (curState == State::Searching) || g_roomLocalReady;
+				snap.barFocused = g_roomBarFocused;
+				snap.prompt = g_codePrompt;
+			}
+			if (frameNow != 0u)
+			{
+				s_hasCache = true;
+				s_cachedFrame = frameNow;
+				s_cachedEpoch = epochNow;
+				s_cachedState = curState;
+				s_cached = snap;
+			}
+			return snap;
+		}
+	} // namespace
+
 	// 4x10 controller keypad table (shared with LatteOverlay rendering)
 	constexpr int kKeypadRows = 4;
 	constexpr int kKeypadCols = 10;
@@ -170,6 +222,7 @@ namespace Smash4Online
 				rttMs = g_pingCheckMeasuredMs;
 				g_codePrompt = CodePromptKind::None;
 				g_codePromptError.clear();
+				g_filterSnapEpoch.fetch_add(1u, std::memory_order_release);
 			}
 			QueueNativePopup(1u, "High Ping (" + std::to_string(rttMs) + " ms)\nPlay anyway?", 0u, NativePopupPurpose::RankedPingCheck);
 			return;
@@ -178,6 +231,7 @@ namespace Smash4Online
 			std::lock_guard lk(g_mtx);
 			g_codePrompt = kind;
 			g_codePromptError.clear();
+			g_filterSnapEpoch.fetch_add(1u, std::memory_order_release);
 			g_resetInputEdgesMask.store(0x07u, std::memory_order_release);
 			if (kind == CodePromptKind::WithFriendsMenu)
 			{
@@ -379,6 +433,7 @@ namespace Smash4Online
 				g_activeConnectCode = envCode;
 				g_cssBoundLumenTexts.clear();
 				g_cssReadyBannerShown = false;
+				g_filterSnapEpoch.fetch_add(1u, std::memory_order_release);
 			}
 			EnsureBrawlOnlineCoreInit();
 			BrawlOnlineCore::SetDirectSearchOptions(2u, false, 0xFFu);
@@ -431,6 +486,7 @@ namespace Smash4Online
 				g_lastCommittedPanel.fill({});
 				g_cssBoundLumenTexts.clear();
 				g_cssReadyBannerShown = false;
+				g_filterSnapEpoch.fetch_add(1u, std::memory_order_release);
 			}
 			WriteBE32(kVaGlobalModeId, 0x01u);
 			RoomCreate(true, false);
@@ -507,6 +563,7 @@ namespace Smash4Online
 				g_keypadGhostSuffix.clear();
 				g_inRoomSessionMode = false;
 				g_onlineCssSession = true;
+				g_filterSnapEpoch.fetch_add(1u, std::memory_order_release);
 			}
 			WriteBE32(kVaGlobalModeId, 0x01u);
 			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Submitted Direct Connect Code '{}' -> searching (onCss={})", *norm, alreadyOnCss ? 1 : 0);
@@ -537,6 +594,7 @@ namespace Smash4Online
 				g_onlineCssSession = true;
 				g_rulesSigInitialized = false;
 				g_lastSyncedRulesSig.clear();
+				g_filterSnapEpoch.fetch_add(1u, std::memory_order_release);
 				if (needRebuild)
 				{
 					g_btn08Widget.store(0u, std::memory_order_release);
@@ -622,6 +680,7 @@ namespace Smash4Online
 		std::lock_guard lk(g_mtx);
 		g_codePrompt = CodePromptKind::None;
 		g_codePromptError.clear();
+		g_filterSnapEpoch.fetch_add(1u, std::memory_order_release);
 	}
 
 
@@ -726,7 +785,8 @@ namespace Smash4Online
 
 		bool FilterCanonicalMenuInput(LocalPadSource src, int gcPort,
 		                              uint32_t& hold, uint32_t& trig, uint32_t& release,
-		                              float& lx, float& ly, float& rx, float& ry)
+		                              float& lx, float& ly, float& rx, float& ry,
+		                              const MenuFilterSnapshot* preSnap = nullptr)
 		{
 			if (!g_enabled.load(std::memory_order_relaxed))
 				return false;
@@ -842,19 +902,12 @@ namespace Smash4Online
 				lx = ly = rx = ry = 0.0f;
 			};
 
-			bool onCss = false;
-			bool inRoom = false;
-			bool locked = false;
-			bool barFocused = false;
-			CodePromptKind prompt = CodePromptKind::None;
-			{
-				std::lock_guard lk(g_mtx);
-				onCss = g_onlineCssSession && g_onCssLive;
-				inRoom = g_inRoomSessionMode;
-				locked = g_onlineCssLock || (curState == State::Searching) || g_roomLocalReady;
-				barFocused = g_roomBarFocused;
-				prompt = g_codePrompt;
-			}
+			const MenuFilterSnapshot snap = preSnap ? *preSnap : SnapshotMenuFilterState(curState);
+			const bool onCss = snap.onlineCssSession && snap.onCssLive;
+			const bool inRoom = snap.inRoom;
+			const bool locked = snap.locked;
+			const bool barFocused = snap.barFocused;
+			const CodePromptKind prompt = snap.prompt;
 
 			if (!onCss && prompt == CodePromptKind::None)
 				return false;
@@ -1534,12 +1587,10 @@ namespace Smash4Online
 			return false;
 		if (channel != 0)
 		{
-			bool block = false;
-			{
-				std::lock_guard lk(g_mtx);
-				block = g_onlineCssSession || g_codePrompt != CodePromptKind::None;
-			}
-			if (block || g_state.load(std::memory_order_acquire) == State::StageStriking ||
+			const State curState = g_state.load(std::memory_order_acquire);
+			const MenuFilterSnapshot snap = SnapshotMenuFilterState(curState);
+			const bool block = snap.onlineCssSession || snap.prompt != CodePromptKind::None;
+			if (block || curState == State::StageStriking ||
 			    g_inOnlineStageStrike.load(std::memory_order_acquire))
 			{
 				hold = trig = release = 0u;
@@ -1559,12 +1610,10 @@ namespace Smash4Online
 			return false;
 		if (channel != 0)
 		{
-			bool block = false;
-			{
-				std::lock_guard lk(g_mtx);
-				block = g_onlineCssSession || g_codePrompt != CodePromptKind::None;
-			}
-			if (block || g_state.load(std::memory_order_acquire) == State::StageStriking ||
+			const State curState = g_state.load(std::memory_order_acquire);
+			const MenuFilterSnapshot snap = SnapshotMenuFilterState(curState);
+			const bool block = snap.onlineCssSession || snap.prompt != CodePromptKind::None;
+			if (block || curState == State::StageStriking ||
 			    g_inOnlineStageStrike.load(std::memory_order_acquire))
 			{
 				hold = trig = release = 0u;
@@ -1609,13 +1658,10 @@ namespace Smash4Online
 			return;
 		}
 
-		bool blockOthers = false;
-		{
-			std::lock_guard lk(g_mtx);
-			blockOthers = g_onlineCssSession || g_codePrompt != CodePromptKind::None;
-		}
-		if (curState == State::StageStriking || g_inOnlineStageStrike.load(std::memory_order_acquire))
-			blockOthers = true;
+		const MenuFilterSnapshot snap = SnapshotMenuFilterState(curState);
+		const bool inStageStrike = (curState == State::StageStriking) || g_inOnlineStageStrike.load(std::memory_order_acquire);
+		const bool inPractice = g_inPracticeQueue.load(std::memory_order_acquire);
+		const bool blockOthers = snap.onlineCssSession || snap.prompt != CodePromptKind::None || inStageStrike;
 
 		int activePort = static_cast<int>(g_activeLocalGcPort.load(std::memory_order_acquire));
 		if (activePort < 0 || activePort >= static_cast<int>(GameCube::kNumPorts) || !ports[activePort].IsConnected())
@@ -1629,6 +1675,25 @@ namespace Smash4Online
 					break;
 				}
 			}
+		}
+
+		// Fast path: when outside online CSS/modals/stage-strike/practice, only track active local pad source.
+		if (!blockOthers && !inPractice)
+		{
+			if (activePort >= 0 && activePort < static_cast<int>(GameCube::kNumPorts) && ports[activePort].IsConnected())
+			{
+				const auto& pad = ports[activePort];
+				if (pad.buttons != 0u ||
+				    std::abs(static_cast<int>(pad.stickX) - 128) >= 35 ||
+				    std::abs(static_cast<int>(pad.stickY) - 128) >= 35 ||
+				    std::abs(static_cast<int>(pad.cStickX) - 128) >= 35 ||
+				    std::abs(static_cast<int>(pad.cStickY) - 128) >= 35)
+				{
+					g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::GameCube), std::memory_order_release);
+					g_activeLocalGcPort.store(static_cast<uint32_t>(activePort), std::memory_order_release);
+				}
+			}
+			return;
 		}
 
 		for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
@@ -1648,7 +1713,7 @@ namespace Smash4Online
 			float ly = std::clamp((static_cast<float>(pad.stickY) - 128.0f) / 100.0f, -1.0f, 1.0f);
 			float rx = std::clamp((static_cast<float>(pad.cStickX) - 128.0f) / 100.0f, -1.0f, 1.0f);
 			float ry = std::clamp((static_cast<float>(pad.cStickY) - 128.0f) / 100.0f, -1.0f, 1.0f);
-			if (FilterCanonicalMenuInput(LocalPadSource::GameCube, p, ch, ct, cr, lx, ly, rx, ry))
+			if (FilterCanonicalMenuInput(LocalPadSource::GameCube, p, ch, ct, cr, lx, ly, rx, ry, &snap))
 			{
 				if (ch == 0u && lx == 0.0f && ly == 0.0f && rx == 0.0f && ry == 0.0f)
 				{

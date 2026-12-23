@@ -19,6 +19,12 @@
 
 namespace Smash4Online
 {
+	namespace Detail
+	{
+		bool HasActiveChatFast() noexcept;
+		bool WantsOverlayRenderFast() noexcept;
+	}
+
 	namespace
 	{
 		std::string GetStrArg(const picojson::object& o, const char* key, const std::string& def = {})
@@ -737,13 +743,16 @@ namespace Smash4Online
 			{
 				if (padView)
 					return false;
-				return Smash4Online::GetOverlayHudState().active;
+				return Smash4Online::IsGameplayRollbackEnabled();
 			}
 
 			bool HasActiveChat() const override
 			{
-				const auto s4 = Smash4Online::GetOverlayHudState();
-				return s4.active && (s4.chatActive || ForGloryOnline::OnlineChatUi::IsShown());
+				if (!Smash4Online::IsGameplayRollbackEnabled())
+					return false;
+				if (ForGloryOnline::OnlineChatUi::IsShown())
+					return true;
+				return Smash4Online::Detail::HasActiveChatFast();
 			}
 
 			void ActivateChat() override
@@ -769,49 +778,11 @@ namespace Smash4Online
 				if (ForGloryOnline::Extensions::IsRankedSssActive())
 					return true;
 #endif
-				const auto s4 = Smash4Online::GetOverlayHudState();
-				if (!s4.active)
+				if (!Smash4Online::IsGameplayRollbackEnabled())
 					return false;
-				const bool showInMatchPill = (s4.state == State::InMatchRollback && s4.inMatchNet);
-				bool showMatchHudNames = false;
-				if (s4.state == State::InMatchRollback && s4.matchHudPlayerCount > 0u)
-				{
-					const uint8_t nHud = std::min<uint8_t>(s4.matchHudPlayerCount, 8u);
-					for (uint8_t i = 0u; i < nHud; ++i)
-					{
-						if (s4.matchHudPlayers[i].active && !s4.matchHudPlayers[i].displayName.empty())
-						{
-							showMatchHudNames = true;
-							break;
-						}
-					}
-				}
-				const bool showCodePrompt =
-					s4.codePrompt == CodePromptKind::WithFriendsMenu ||
-					s4.codePrompt == CodePromptKind::DirectConnectCode ||
-					s4.codePrompt == CodePromptKind::JoinRoomCode ||
-					s4.codePrompt == CodePromptKind::RulesetCode ||
-					s4.codePrompt == CodePromptKind::RankedPingPopup;
-				const bool showKickHold =
-					s4.onOnlineCss && s4.inRoomMode &&
-					s4.roomKickHoldSlot >= 0 && s4.roomKickHoldProgress > 0.01f;
-				const bool showModCssHeader =
-					s4.onOnlineCss && !s4.cssChromePlan.useNativeBtn08 &&
-					(!s4.cssHeaderLine1.empty() || !s4.cssHeaderLine2.empty());
-				return showInMatchPill ||
-				       showMatchHudNames ||
-				       s4.inPracticeQueue ||
-				       s4.desyncDetectedInGame ||
-				       (s4.pauseQuitHintFrames > 0) ||
-				       showCodePrompt ||
-				       s4.chatActive ||
-				       ForGloryOnline::OnlineChatUi::IsShown() ||
-				       s4.quickChatOpen ||
-				       !s4.quickChatBanner.empty() ||
-				       !s4.recentChatLines.empty() ||
-				       !s4.roomRulesToast.empty() ||
-				       showKickHold ||
-				       showModCssHeader;
+				if (ForGloryOnline::OnlineChatUi::IsShown())
+					return true;
+				return Smash4Online::Detail::WantsOverlayRenderFast();
 			}
 
 			void PrepareOverlay(bool padView, float presentX, float presentY,

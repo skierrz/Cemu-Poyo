@@ -342,32 +342,64 @@ namespace nn::hpad
 			port, ringSamples.data(), ringSamples.size());
 		if (n > 0u)
 		{
-			// Preserve other ports' connected status for OnlinePlugin::FilterGCAdapterPorts so
-			// active-port tracking never shifts while filtering drained samples during overlays/menus.
+			// Hoist online plugin check and connected-port mask ONCE outside the up-to-16-sample loop.
+			const bool filterActive = (OnlinePlugin::GetActive() != nullptr && OnlinePlugin::IsOverlayActive(false));
 			std::array<GameCube::PadStatus, GameCube::kNumPorts> baseConn{};
-#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
-			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+			if (filterActive)
 			{
-				auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
-				if (prov->is_connected(0))
+#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
+				if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
 				{
-					for (uint32 q = 0; q < GameCube::kNumPorts; ++q)
+					auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
+					if (prov->is_connected(0))
 					{
-						if (q != port && prov->device_connected(0, q))
-							baseConn[q] = GameCube::PadStatus::Neutral();
+						for (uint32 q = 0; q < GameCube::kNumPorts; ++q)
+						{
+							if (q != port && prov->device_connected(0, q))
+								baseConn[q] = GameCube::PadStatus::Neutral();
+						}
 					}
 				}
-			}
 #endif
+			}
+			const auto sameRawPad = [](const GameCube::PadStatus& a, const GameCube::PadStatus& b) noexcept -> bool {
+				return a.type == b.type &&
+				       a.buttons == b.buttons &&
+				       a.stickX == b.stickX &&
+				       a.stickY == b.stickY &&
+				       a.cStickX == b.cStickX &&
+				       a.cStickY == b.cStickY &&
+				       a.triggerL == b.triggerL &&
+				       a.triggerR == b.triggerR &&
+				       a.rumblePower == b.rumblePower &&
+				       a.bootZeroInvalid == b.bootZeroInvalid;
+			};
+
 			std::array<HPADStatus, nsyshid::GameCubeAdapterDevice::kSubframeRingCapacity> statuses{};
 			uint32 accumTrig = 0u;
 			uint32 accumRel = 0u;
+			GameCube::PadStatus prevRaw{};
+			GameCube::PadStatus prevFiltered{};
 			for (size_t i = 0u; i < n; ++i)
 			{
-				std::array<GameCube::PadStatus, GameCube::kNumPorts> filterPorts = baseConn;
-				filterPorts[port] = ringSamples[i];
-				OnlinePlugin::FilterGCAdapterPorts(filterPorts);
-				FillHPADStatus(chan, filterPorts[port], statuses[i]);
+				GameCube::PadStatus effectivePad = ringSamples[i];
+				if (filterActive)
+				{
+					if (i > 0u && sameRawPad(ringSamples[i], prevRaw))
+					{
+						effectivePad = prevFiltered;
+					}
+					else
+					{
+						std::array<GameCube::PadStatus, GameCube::kNumPorts> filterPorts = baseConn;
+						filterPorts[port] = ringSamples[i];
+						OnlinePlugin::FilterGCAdapterPorts(filterPorts);
+						prevRaw = ringSamples[i];
+						prevFiltered = filterPorts[port];
+						effectivePad = prevFiltered;
+					}
+				}
+				FillHPADStatus(chan, effectivePad, statuses[i]);
 				accumTrig |= static_cast<uint32>(static_cast<sint32>(statuses[i].trigger));
 				accumRel |= static_cast<uint32>(static_cast<sint32>(statuses[i].release));
 			}

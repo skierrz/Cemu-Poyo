@@ -2,6 +2,7 @@
 
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/Rollback/Rollback.h"
+#include "Cafe/Rollback/RollbackHarness.h"
 #include "Cafe/Online/OnlinePlugin.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
@@ -34,6 +35,7 @@ namespace nsyshid
 		// Host-only 16-entry per-port sub-frame ring buffer for live nn_hpad HPADRead
 		// (NEVER serialized in rollback savestates; flushed on rollback start & shutdown).
 		std::mutex g_subframeRingMutex;
+		std::atomic<bool> g_subframeRingHasData{false};
 		std::array<GameCube::SubframeRing<GameCube::PadStatus, GameCubeAdapterDevice::kSubframeRingCapacity>, GameCube::kNumPorts> g_subframeRings{};
 
 		std::mutex g_reportHookMutex;
@@ -448,21 +450,39 @@ namespace nsyshid
 			return;
 		std::scoped_lock lk(g_subframeRingMutex);
 		g_subframeRings[port].Push(pad);
+		g_subframeRingHasData.store(true, std::memory_order_release);
 	}
 
 	size_t GameCubeAdapterDevice::DrainSubframeRing(uint32 port, GameCube::PadStatus* outOldestFirst, size_t maxOut) noexcept
 	{
 		if (port >= GameCube::kNumPorts || !outOldestFirst || maxOut == 0u)
 			return 0u;
+		if (!g_subframeRingHasData.load(std::memory_order_acquire))
+			return 0u;
 		std::scoped_lock lk(g_subframeRingMutex);
-		return g_subframeRings[port].DrainOldestFirst(outOldestFirst, maxOut);
+		const size_t drained = g_subframeRings[port].DrainOldestFirst(outOldestFirst, maxOut);
+		bool anyLeft = false;
+		for (const auto& ring : g_subframeRings)
+		{
+			if (ring.Unread() != 0u)
+			{
+				anyLeft = true;
+				break;
+			}
+		}
+		if (!anyLeft)
+			g_subframeRingHasData.store(false, std::memory_order_release);
+		return drained;
 	}
 
 	void GameCubeAdapterDevice::FlushSubframeRings() noexcept
 	{
+		if (!g_subframeRingHasData.load(std::memory_order_acquire))
+			return;
 		std::scoped_lock lk(g_subframeRingMutex);
 		for (auto& ring : g_subframeRings)
 			ring.Clear();
+		g_subframeRingHasData.store(false, std::memory_order_release);
 	}
 
 	bool GameCubeAdapterDevice::IsLiveSubframeRingAllowed()
@@ -471,11 +491,16 @@ namespace nsyshid
 			return false;
 		if (GetScriptTable().hasAny)
 			return false;
-		for (uint32 p = 0; p < GameCube::kNumPorts; ++p)
+		if (Rollback::IsReplayPlaybackActive())
+			return false;
+		if (Rollback::IsNetConnected() || RollbackHarness::IsRunning())
 		{
-			GameCube::PadStatus rbPad{};
-			if (Rollback::TryGetRollbackGCInput(static_cast<int32_t>(p), rbPad))
-				return false;
+			for (uint32 p = 0; p < GameCube::kNumPorts; ++p)
+			{
+				GameCube::PadStatus rbPad{};
+				if (Rollback::TryGetRollbackGCInput(static_cast<int32_t>(p), rbPad))
+					return false;
+			}
 		}
 		return true;
 	}
@@ -484,9 +509,19 @@ namespace nsyshid
 	                                               const GameCube::PadStatus& status,
 	                                               GameCube::Clock::time_point timestamp)
 	{
+		const NetReportHook netHook = g_netReportHook.load(std::memory_order_acquire);
+		const bool pushRing = (adapter_index == 0u && port < GameCube::kNumPorts && IsLiveSubframeRingAllowed());
+		if (!pushRing && !netHook)
+			return;
+
 		GameCube::PadStatus processed = status;
 		if (adapter_index == 0u && port < GameCube::kNumPorts)
 		{
+			const bool needNetPort = (netHook != nullptr) &&
+				(!Rollback::IsNetConnected() || port == Rollback::GetLocalGCPhysicalPort());
+			if (!pushRing && !needNetPort)
+				return;
+
 			GameCube::PadStatus orig = GameCube::PadStatus::Neutral();
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
 			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
@@ -496,9 +531,10 @@ namespace nsyshid
 			}
 #endif
 			NormalizeLocalPhysicalPad(processed, orig);
-			PushSubframeSample(port, processed);
+			if (pushRing)
+				PushSubframeSample(port, processed);
 		}
-		if (const NetReportHook netHook = g_netReportHook.load(std::memory_order_acquire))
+		if (netHook)
 			netHook(adapter_index, port, processed, timestamp);
 	}
 
