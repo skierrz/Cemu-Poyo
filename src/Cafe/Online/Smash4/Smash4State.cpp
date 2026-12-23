@@ -103,6 +103,8 @@ namespace Smash4Online::Detail
 	bool g_restoredPickThisVisit = false;
 	bool g_restoredPickActive = false;
 	std::string g_rememberedNameTag;
+	uint8_t g_rememberedNameTagIdx = 120u;
+	std::atomic<bool> g_restoredNameTagThisCssVisit{ false };
 	std::atomic<uint64_t> g_activeMatchSeedAtomic{ 0 };
 	std::array<bool, 3> g_prevInMatchPlus{};
 	bool g_prevLocalNetPlus = false;
@@ -333,6 +335,9 @@ namespace Smash4Online::Detail
 	uint8_t g_charPickPeerFighter = 0xFF;
 	uint8_t g_charPickPeerCostume = 0;
 	uint8_t g_charPickPeerPortColor = 0xFF;
+	bool g_charPickPeerHasKeyConfig = false;
+	std::array<uint8_t, 60> g_charPickPeerKeyConfig{};
+	std::string g_charPickPeerNametag;
 	std::atomic<bool> g_restoredPortColorThisCssVisit{ false };
 	std::string g_charPickPeerName;
 	std::chrono::steady_clock::time_point g_charPickDeadline{};
@@ -506,67 +511,7 @@ namespace Smash4Online::Detail
 
 	const char* Smash4FighterName(uint8_t fid) noexcept
 	{
-		switch (fid)
-		{
-		case 0: case 200: return "Random";
-		case 1:  return "Mii Brawler";
-		case 2:  return "Mii Sword";
-		case 3:  return "Mii Gunner";
-		case 4:  return "Mario";
-		case 5:  return "Donkey Kong";
-		case 6:  return "Link";
-		case 7:  return "Samus";
-		case 8:  return "Yoshi";
-		case 9:  return "Kirby";
-		case 10: return "Fox";
-		case 11: return "Pikachu";
-		case 12: return "Luigi";
-		case 13: return "Captain Falcon";
-		case 14: return "Ness";
-		case 15: return "Peach";
-		case 16: return "Bowser";
-		case 17: return "Zelda";
-		case 18: return "Sheik";
-		case 19: return "Marth";
-		case 20: return "Ganondorf";
-		case 21: return "Falco";
-		case 22: return "Dr. Mario";
-		case 23: return "Jigglypuff";
-		case 24: return "Meta Knight";
-		case 25: return "Pit";
-		case 26: return "Zero Suit Samus";
-		case 27: return "Olimar";
-		case 28: return "Diddy Kong";
-		case 29: return "King Dedede";
-		case 30: return "Ike";
-		case 31: return "Lucario";
-		case 32: return "R.O.B.";
-		case 33: return "Toon Link";
-		case 34: return "Charizard";
-		case 35: return "Sonic";
-		case 36: return "Wii Fit Trainer";
-		case 37: return "Rosalina & Luma";
-		case 38: return "Villager";
-		case 39: return "Little Mac";
-		case 40: return "Greninja";
-		case 41: return "Palutena";
-		case 42: return "Pac-Man";
-		case 43: return "Robin";
-		case 44: return "Shulk";
-		case 45: return "Bowser Jr.";
-		case 46: return "Duck Hunt";
-		case 47: return "Mega Man";
-		case 48: return "Dark Pit";
-		case 49: return "Lucina";
-		case 50: return "Mewtwo";
-		case 51: return "Lucas";
-		case 52: return "Roy";
-		case 53: return "Ryu";
-		case 54: return "Cloud";
-		case 55: return "Corrin";
-		case 56: return "Bayonetta";
-		default: return "Fighter";
-		}
+		return CanonicalSmash4FighterName(fid);
 	}
 
 

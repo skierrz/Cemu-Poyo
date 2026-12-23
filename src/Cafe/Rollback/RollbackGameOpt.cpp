@@ -16,11 +16,6 @@ namespace RollbackGameOpt
 {
 	namespace
 	{
-		// Super Smash Bros. for Wii U (USA)
-		constexpr uint64_t kSmash4UsaTitleId = 0x0005000010144f00ULL;
-		constexpr uint32_t kSmash4UsaBaseRpxHash = 0xdf40dcd0u; // v16 (base disc / Rev 10)
-		constexpr uint32_t kSmash4UsaV304RpxHash = 0xc80dd694u; // v304 (v1.1.7 final update + DLC)
-
 		struct Smash4Profile
 		{
 			uint32_t rpxHash;
@@ -336,9 +331,60 @@ namespace RollbackGameOpt
 		cemuLog_log(LogType::Force, "[Smash4LoopTop] applied (cave=0x{:08x}, state=0x{:08x}, mode={})", caveMem.GetMPTR(), base, pacedHere ? "loop-top pacing" : "reorder only");
 	}
 
+	// Drains NU::GPUStreamOutSkinningManager inside NU::Graphics::flushQueues before
+	// CommandManager::+0x7C flips the 2-frame double-buffered bump arena so unskipped
+	// mid-match skinned spawns during Level-1 resimulation (when core0_scene_render is
+	// skipped) never leave stale head_cmd pointers across arena reuse (LR=0x0373141C UAF).
+	static void ApplySmash4GpuStreamOutDrainPatch()
+	{
+		const uint64_t titleId = CafeSystem::GetForegroundTitleId();
+		const uint32_t rpxHash = CafeSystem::GetRPXHashUpdated();
+		const Smash4GpuStreamOutDrainProfile* prof = ResolveSmash4GpuStreamOutDrainProfile(titleId, rpxHash);
+		if (!prof)
+			return;
+
+		if (!VerifyGuestSig4(prof->sig4Addr, prof->patchSig4) || !VerifyGuestSig4(prof->drainFn, prof->drainSig4))
+		{
+			cemuLog_log(LogType::Force, "[RollbackGameOpt] Smash 4 {} GPUStreamOut drain sig4 mismatch; not applied", prof->versionLabel);
+			return;
+		}
+
+		MEMPTR<void> caveMem = RPLLoader_AllocateCodeCaveMem(64, 128);
+		if (!caveMem)
+		{
+			cemuLog_log(LogType::Force, "[RollbackGameOpt] Smash 4 {} GPUStreamOut drain code cave alloc failed", prof->versionLabel);
+			return;
+		}
+		const uint32_t caveAddr = caveMem.GetMPTR();
+		auto readGuestU32 = [](uint32_t addr, uint32_t& out) noexcept -> bool {
+			if (!memory_isAddressRangeAccessible(addr, 4u))
+				return false;
+			out = memory_readU32(addr);
+			return true;
+		};
+		auto writeGuestU32 = [](uint32_t addr, uint32_t val) noexcept -> bool {
+			if (!memory_isAddressRangeAccessible(addr, 4u))
+				return false;
+			memory_writeU32(addr, val);
+			return true;
+		};
+		if (!TryInstallSmash4GpuStreamOutDrain(*prof, caveAddr, readGuestU32, writeGuestU32))
+		{
+			RPLLoader_ReleaseCodeCaveMem(caveMem);
+			cemuLog_log(LogType::Force,
+				"[RollbackGameOpt] Smash 4 {} GPUStreamOut drain install failed (cave=0x{:08x}, site=0x{:08x})",
+				prof->versionLabel, caveAddr, prof->patchSite);
+			return;
+		}
+		cemuLog_log(LogType::Force,
+			"[RollbackGameOpt] Applied Smash 4 {} GPUStreamOut drain cave (cave=0x{:08x}, site=0x{:08x}, drain=0x{:08x})",
+			prof->versionLabel, caveAddr, prof->patchSite, prof->drainFn);
+	}
+
 	void ApplyBootPatches()
 	{
 		ApplySmash4LoopTopPatch();
+		ApplySmash4GpuStreamOutDrainPatch();
 		OnlinePlugin::OnTitleLoaded();
 		g_bootToCssApplied.store(false, std::memory_order_relaxed);
 		g_competitiveRulesApplied.store(false, std::memory_order_relaxed);

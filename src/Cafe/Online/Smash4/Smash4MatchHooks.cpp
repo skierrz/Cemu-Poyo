@@ -34,44 +34,11 @@ namespace Smash4Online::Detail
 
 		bool SyncLivePracticeKeyConfigAndTag(std::array<uint8_t, 60>& kcOut, bool& hasKcOut, std::string& tagOut) noexcept
 		{
-			bool testOverride = false;
-			{
-				std::lock_guard lk(g_mtx);
-				testOverride = g_testKeyConfigOverride;
-				hasKcOut = g_hasRememberedKeyConfig;
-				kcOut = g_rememberedKeyConfig;
-				tagOut = g_rememberedNameTag;
-			}
-			if (testOverride)
-				return true;
-			const uint32_t padEntry = kVaAppState + 0xB58u;
-			if (!memory_isAddressRangeAccessible(padEntry, 2u))
-				return false;
-			const uint8_t kcIdx = ReadU8(padEntry + 1u);
-			if (kcIdx >= 120u)
-			{
-				hasKcOut = false;
-				kcOut.fill(0);
-				tagOut.clear();
-				std::lock_guard lk(g_mtx);
-				g_hasRememberedKeyConfig = false;
-				g_rememberedNameTag.clear();
-				return true;
-			}
-			std::array<uint8_t, 60> liveKc{};
-			std::string liveTag;
-			if (ReadLocalCssKeyConfig(liveKc, liveTag))
-			{
-				hasKcOut = true;
-				kcOut = liveKc;
-				tagOut = liveTag;
-				std::lock_guard lk(g_mtx);
-				g_hasRememberedKeyConfig = true;
-				g_rememberedKeyConfig = liveKc;
-				g_rememberedNameTag = liveTag;
-				return true;
-			}
-			return false;
+			// Never wipe remembered nametag/KeyConfig if CSS re-entry restore has not yet run
+			// or if we are already off live CSS / in Waiting Room. PracticeScene uses native
+			// local padSlot (VPAD=0 / KPAD=2 / GC=9+port), so keep raw unprojected SaveData KeyConfig.
+			SnapshotLocalKeyConfigAndNameTagForMatch(0, /*projectForNetplay=*/false, hasKcOut, kcOut, tagOut);
+			return true;
 		}
 	} // namespace
 
@@ -962,6 +929,7 @@ namespace Smash4Online::Detail
 				g_cssAutoJoinedThisEntry = false;
 				g_cssUpdateFrame = 0;
 				g_onCssLive = false;
+				g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 				g_lastRoomLocalSlot = -1;
 				g_roomSlotTransitionFrame = 0;
 				g_panelP1McForced = false;
@@ -998,6 +966,8 @@ namespace Smash4Online::Detail
 			WriteU8(sb0 + 0x18u + 0x04u, g_rememberedCostumeId);
 			WriteU8(sb0 + 0x18u + 0x07u, g_rememberedFighterId);
 			WriteU8(sb0 + 0x18u + 0x08u, g_rememberedCostumeId);
+			g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
+			(void)RestoreRememberedNameTagToCssSlot(retSlot);
 			g_pendingLrasAbort.store(false, std::memory_order_release);
 			g_pendingMeleeAbortFlags.store(false, std::memory_order_release);
 			g_pendingResultsNetDetach.store(false, std::memory_order_release);

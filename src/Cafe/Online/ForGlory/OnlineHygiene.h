@@ -776,4 +776,246 @@ namespace ForGloryOnline::Hygiene
 		}
 		return SanitizePortColor(rememberedLocalColor, maxCol);
 	}
+
+	// =========================================================================
+	// 5. Poyo ExitKind Rate-Limiter Key + Per-Session Cap
+	// =========================================================================
+	// Keying on (kind << 32) | LR (rather than prevPc) prevents a wild jump
+	// across heap memory from evicting the LRU table on every 4-byte word,
+	// while SessionLogCapGate guarantees a hard upper bound on lines per session.
+
+	inline constexpr uint64_t MakePoyoExitKindLogKey(uint32_t exitKind, uint32_t lr) noexcept
+	{
+		return (static_cast<uint64_t>(exitKind) << 32u) | static_cast<uint64_t>(lr);
+	}
+
+	enum class SessionCapDecision : uint8_t
+	{
+		Allow = 0,
+		EmitFinalNotice = 1,
+		Drop = 2,
+	};
+
+	class SessionLogCapGate
+	{
+	public:
+		explicit constexpr SessionLogCapGate(uint64_t maxLines = 256ull) noexcept
+			: m_maxLines(maxLines)
+		{
+		}
+
+		SessionCapDecision Acquire() noexcept
+		{
+			const uint64_t prev = m_count.fetch_add(1ull, std::memory_order_relaxed);
+			if (prev < m_maxLines)
+				return SessionCapDecision::Allow;
+			if (prev == m_maxLines)
+				return SessionCapDecision::EmitFinalNotice;
+			return SessionCapDecision::Drop;
+		}
+
+		void Reset() noexcept
+		{
+			m_count.store(0ull, std::memory_order_relaxed);
+		}
+
+	private:
+		uint64_t m_maxLines = 256ull;
+		std::atomic<uint64_t> m_count{ 0ull };
+	};
+
+	// =========================================================================
+	// 6. Remembered CSS Nametag & KeyConfig Lifecycle + S4CP Payload Helpers
+	// =========================================================================
+	inline constexpr uint8_t kNoNameTagIdx = 120u;
+
+	struct RememberedNameTagState
+	{
+		uint8_t idx = kNoNameTagIdx;
+		bool hasKeyConfig = false;
+		std::array<uint8_t, 60> keyConfig{};
+		std::string nameTag;
+		bool restoredThisCssVisit = false;
+	};
+
+	inline constexpr bool CanPollLiveCssNameTag(bool onCssLive,
+	                                            bool inPracticeQueue,
+	                                            bool restoredThisCssVisit,
+	                                            bool testOverride) noexcept
+	{
+		return onCssLive && !inPracticeQueue && restoredThisCssVisit && !testOverride;
+	}
+
+	// Synchronizes the local CSS slot nametag index (appState + 0xB58 + slot*12 + 1)
+	// with remembered state on each CSS frame:
+	// - Once per CSS visit (at cssFrame >= 2), if a nametag was remembered (idx < 120),
+	//   verifies/re-finds it in SaveData and writes the resolved index into liveSlotTagIdxInOut
+	//   BEFORE enabling live polling. Returns true when caller must write liveSlotTagIdxInOut
+	//   and UTF-16BE LocalCssBlock[slot]+0x5C back into guest RAM.
+	// - On steady-state frames after restore (restoredThisCssVisit == true), explicit user
+	//   selection of "No Name" (idx >= 120) cleanly clears remembered state, and selecting
+	//   any valid nametag (idx < 120) updates remembered idx/keyConfig/nameTag.
+	template <typename LookupSaveDataFn>
+	inline bool SyncCssNameTagFrame(uint8_t& liveSlotTagIdxInOut,
+	                                uint32_t cssFrame,
+	                                RememberedNameTagState& rem,
+	                                bool testOverride,
+	                                LookupSaveDataFn&& lookupSaveData) noexcept
+	{
+		if (testOverride)
+		{
+			if (!rem.restoredThisCssVisit && cssFrame >= 2u)
+				rem.restoredThisCssVisit = true;
+			return false;
+		}
+		if (!rem.restoredThisCssVisit)
+		{
+			if (cssFrame < 2u)
+				return false;
+			if (rem.idx < kNoNameTagIdx)
+			{
+				uint8_t resolvedIdx = kNoNameTagIdx;
+				std::array<uint8_t, 60> kc{};
+				std::string resolvedName;
+				if (lookupSaveData(rem.idx, rem.nameTag, resolvedIdx, kc, resolvedName) && resolvedIdx < kNoNameTagIdx)
+				{
+					liveSlotTagIdxInOut = resolvedIdx;
+					rem.idx = resolvedIdx;
+					rem.hasKeyConfig = true;
+					rem.keyConfig = kc;
+					rem.nameTag = std::move(resolvedName);
+					rem.restoredThisCssVisit = true;
+					return true;
+				}
+				rem.idx = kNoNameTagIdx;
+				rem.hasKeyConfig = false;
+				rem.keyConfig.fill(0);
+				rem.nameTag.clear();
+				rem.restoredThisCssVisit = true;
+				return false;
+			}
+			rem.restoredThisCssVisit = true;
+		}
+
+		// Steady-state live poll after 1-shot visit restore.
+		if (liveSlotTagIdxInOut >= kNoNameTagIdx)
+		{
+			rem.idx = kNoNameTagIdx;
+			rem.hasKeyConfig = false;
+			rem.keyConfig.fill(0);
+			rem.nameTag.clear();
+			return false;
+		}
+		uint8_t resolvedIdx = kNoNameTagIdx;
+		std::array<uint8_t, 60> kc{};
+		std::string resolvedName;
+		if (lookupSaveData(liveSlotTagIdxInOut, std::string{}, resolvedIdx, kc, resolvedName) &&
+		    resolvedIdx == liveSlotTagIdxInOut)
+		{
+			rem.idx = liveSlotTagIdxInOut;
+			rem.hasKeyConfig = true;
+			rem.keyConfig = kc;
+			rem.nameTag = std::move(resolvedName);
+		}
+		return false;
+	}
+
+	// Snapshots local nametag and KeyConfig for match setup / S4CP / Waiting Room launch.
+	// Only polls live guest CSS RAM when on live CSS, NOT in Waiting Room, and AFTER the
+	// 1-shot CSS re-entry restore has run; otherwise uses preserved remembered state directly.
+	// readLive(uint8_t& idxOut, std::array<uint8_t, 60>& kcOut, std::string& tagOut) returns
+	// true when guest appState+0xB58 was readable (with idxOut == 120 meaning explicit No Name).
+	template <typename ReadLiveFn>
+	inline void SnapshotNameTagAndKeyConfigForMatch(bool onCssLive,
+	                                                bool inPracticeQueue,
+	                                                bool testOverride,
+	                                                const std::array<uint8_t, 60>& testKc,
+	                                                RememberedNameTagState& rem,
+	                                                bool& hasKcOut,
+	                                                std::array<uint8_t, 60>& kcOut,
+	                                                std::string& tagOut,
+	                                                ReadLiveFn&& readLive) noexcept
+	{
+		if (testOverride)
+		{
+			hasKcOut = true;
+			kcOut = testKc;
+			tagOut.clear();
+			return;
+		}
+		if (CanPollLiveCssNameTag(onCssLive, inPracticeQueue, rem.restoredThisCssVisit, false))
+		{
+			uint8_t liveIdx = kNoNameTagIdx;
+			std::array<uint8_t, 60> liveKc{};
+			std::string liveTag;
+			if (readLive(liveIdx, liveKc, liveTag))
+			{
+				if (liveIdx < kNoNameTagIdx)
+				{
+					rem.idx = liveIdx;
+					rem.hasKeyConfig = true;
+					rem.keyConfig = liveKc;
+					rem.nameTag = std::move(liveTag);
+				}
+				else
+				{
+					rem.idx = kNoNameTagIdx;
+					rem.hasKeyConfig = false;
+					rem.keyConfig.fill(0);
+					rem.nameTag.clear();
+				}
+			}
+		}
+		hasKcOut = rem.hasKeyConfig;
+		kcOut = rem.hasKeyConfig ? rem.keyConfig : std::array<uint8_t, 60>{};
+		tagOut = rem.nameTag;
+	}
+
+	// Packs custom Smash 4 nametag and 60B KeyConfig into an S4CP PreMatchPacket without
+	// ever clobbering pktTagOut with account displayName.
+	inline void PackS4cpNameTagAndKeyConfig(bool hasKeyConfig,
+	                                        const std::array<uint8_t, 60>& keyConfig,
+	                                        std::string_view customNameTag,
+	                                        uint8_t& pktHasKcOut,
+	                                        uint8_t pktKcOut[60],
+	                                        char pktTagOut[16]) noexcept
+	{
+		pktHasKcOut = hasKeyConfig ? 1u : 0u;
+		if (pktKcOut)
+		{
+			if (hasKeyConfig)
+				std::memcpy(pktKcOut, keyConfig.data(), 60u);
+			else
+				std::memset(pktKcOut, 0, 60u);
+		}
+		if (pktTagOut)
+		{
+			std::memset(pktTagOut, 0, 16u);
+			const size_t n = std::min<size_t>(customNameTag.size(), 15u);
+			if (n > 0u)
+				std::memcpy(pktTagOut, customNameTag.data(), n);
+		}
+	}
+
+	inline void UnpackS4cpNameTagAndKeyConfig(uint8_t pktHasKc,
+	                                          const uint8_t pktKc[60],
+	                                          const char pktTag[16],
+	                                          bool& peerHasKcOut,
+	                                          std::array<uint8_t, 60>& peerKcOut,
+	                                          std::string& peerTagOut) noexcept
+	{
+		peerHasKcOut = (pktHasKc != 0u);
+		if (peerHasKcOut && pktKc)
+			std::memcpy(peerKcOut.data(), pktKc, 60u);
+		else
+			peerKcOut.fill(0);
+		peerTagOut.clear();
+		if (pktTag)
+		{
+			size_t len = 0u;
+			while (len < 15u && pktTag[len] != '\0')
+				++len;
+			peerTagOut.assign(pktTag, len);
+		}
+	}
 } // namespace ForGloryOnline::Hygiene

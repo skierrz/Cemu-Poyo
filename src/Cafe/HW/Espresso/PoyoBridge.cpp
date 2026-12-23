@@ -1405,25 +1405,37 @@ namespace PoyoBridge
 			{
 				const uint32_t prevPc = hCPU->instructionPointer;
 				static ForGloryOnline::Hygiene::KeyedLogRateLimiter<32u> s_exitKindLogLimiter(3u, 5000ull);
+				static ForGloryOnline::Hygiene::SessionLogCapGate s_exitKindSessionCap(256ull);
 				const uint64_t nowMs = static_cast<uint64_t>(
 					std::chrono::duration_cast<std::chrono::milliseconds>(
 						std::chrono::steady_clock::now().time_since_epoch()).count());
-				const uint64_t logKey = (static_cast<uint64_t>(static_cast<uint32_t>(res.kind)) << 32u) | prevPc;
+				const uint64_t logKey = ForGloryOnline::Hygiene::MakePoyoExitKindLogKey(
+					static_cast<uint32_t>(res.kind), hCPU->spr.LR);
 				uint64_t suppressed = 0ull;
 				if (s_exitKindLogLimiter.Allow(logKey, nowMs, suppressed))
 				{
-					const uint32_t insnWord = memory_isAddressRangeAccessible(prevPc, 4) ? memory_readU32(prevPc) : 0u;
-					if (suppressed > 0ull)
+					const auto capDecision = s_exitKindSessionCap.Acquire();
+					if (capDecision == ForGloryOnline::Hygiene::SessionCapDecision::Allow)
 					{
-						cemuLog_log(LogType::Force,
-							"[Poyo] ExitKind={} at PC 0x{:08x} word=0x{:08x} LR=0x{:08x}, stepping interpreter (suppressed {} repeats)",
-							(int)res.kind, prevPc, insnWord, hCPU->spr.LR, suppressed);
+						const uint32_t insnWord = memory_isAddressRangeAccessible(prevPc, 4) ? memory_readU32(prevPc) : 0u;
+						if (suppressed > 0ull)
+						{
+							cemuLog_log(LogType::Force,
+								"[Poyo] ExitKind={} at PC 0x{:08x} word=0x{:08x} LR=0x{:08x}, stepping interpreter (suppressed {} repeats)",
+								(int)res.kind, prevPc, insnWord, hCPU->spr.LR, suppressed);
+						}
+						else
+						{
+							cemuLog_log(LogType::Force,
+								"[Poyo] ExitKind={} at PC 0x{:08x} word=0x{:08x} LR=0x{:08x}, stepping interpreter",
+								(int)res.kind, prevPc, insnWord, hCPU->spr.LR);
+						}
 					}
-					else
+					else if (capDecision == ForGloryOnline::Hygiene::SessionCapDecision::EmitFinalNotice)
 					{
 						cemuLog_log(LogType::Force,
-							"[Poyo] ExitKind={} at PC 0x{:08x} word=0x{:08x} LR=0x{:08x}, stepping interpreter",
-							(int)res.kind, prevPc, insnWord, hCPU->spr.LR);
+							"[Poyo] ExitKind session log cap reached (256 lines); suppressing further ExitKind logs this session (last PC=0x{:08x} LR=0x{:08x})",
+							prevPc, hCPU->spr.LR);
 					}
 				}
 				PPCInterpreterSlim_executeInstruction(hCPU);

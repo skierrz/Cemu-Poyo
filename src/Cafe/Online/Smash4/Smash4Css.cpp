@@ -3,6 +3,7 @@
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
+#include "smash4_online/nametag_filter.h"
 #endif
 
 namespace Smash4Online::Detail
@@ -11,62 +12,39 @@ namespace Smash4Online::Detail
 	{
 
 		// Leaf-safe, deadlock-free sync of the live CSS slot nametag & keyconfig from appState + 0xB58 + slot*12 + 1.
-		// Returns the active custom tag (e.g. "WISE") when selected, or "" when "No Name" (idx >= 120) is active.
+		// Never reads or clears remembered state before CSS re-entry restore runs or while off-CSS / in Waiting Room.
+		// Returns the active custom tag (e.g. "TAG1") when selected, or "" when "No Name" (idx >= 120) is active.
 		std::string SyncLiveLocalCssNameTag(int slotIdx)
 		{
 			bool canReadGuest = false;
 			std::string fallbackTag;
+			const bool inPractice = g_inPracticeQueue.load(std::memory_order_acquire);
+			const bool restoredTag = g_restoredNameTagThisCssVisit.load(std::memory_order_acquire);
 			{
 				std::lock_guard lk(g_mtx);
-				canReadGuest = g_onlineCssSession && g_onCssLive && !g_testKeyConfigOverride;
+				canReadGuest = g_onlineCssSession &&
+					ForGloryOnline::Hygiene::CanPollLiveCssNameTag(g_onCssLive, inPractice, restoredTag, g_testKeyConfigOverride);
 				fallbackTag = g_rememberedNameTag;
 			}
 			if (!canReadGuest || slotIdx < 0 || slotIdx >= 8)
 				return fallbackTag;
-			const uint32_t padEntry = kVaAppState + 0xB58u + static_cast<uint32_t>(slotIdx) * 12u;
-			if (!memory_isAddressRangeAccessible(padEntry, 2u))
+			uint8_t kcIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+			std::array<uint8_t, 60> liveKc{};
+			std::string liveTag;
+			if (!ReadLocalCssKeyConfigForSlot(slotIdx, kcIdx, liveKc, liveTag))
 				return fallbackTag;
-			const uint8_t kcIdx = ReadU8(padEntry + 1u);
-			if (kcIdx >= 120u)
+			if (kcIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx)
 			{
 				std::lock_guard lk(g_mtx);
+				g_rememberedNameTagIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
 				g_rememberedNameTag.clear();
 				g_hasRememberedKeyConfig = false;
+				g_rememberedKeyConfig.fill(0);
 				return {};
-			}
-			const uint32_t table = memory_isAddressRangeAccessible(kVaNameTagTablePtr, 4u)
-				? ReadBE32(kVaNameTagTablePtr)
-				: 0u;
-			const uint32_t entryVa = table + static_cast<uint32_t>(kcIdx) * kNameTagEntryStride;
-			if (table < 0x10000000u || !memory_isAddressRangeAccessible(entryVa, kNameTagKeyConfigOff + 60u))
-				return fallbackTag;
-
-			std::array<uint8_t, 60> liveKc{};
-			std::memcpy(liveKc.data(), memory_getPointerFromVirtualOffset(entryVa + kNameTagKeyConfigOff), 60u);
-			std::string liveTag;
-			for (uint32_t i = 0; i < 10u; ++i)
-			{
-				const uint16_t ch = ReadBE16(entryVa + i * 2u);
-				if (ch == 0u)
-					break;
-				if (ch >= 0x20u && ch < 0x7Fu)
-				{
-					liveTag.push_back(static_cast<char>(ch));
-				}
-				else if (ch < 0x800u)
-				{
-					liveTag.push_back(static_cast<char>(0xC0u | (ch >> 6u)));
-					liveTag.push_back(static_cast<char>(0x80u | (ch & 0x3Fu)));
-				}
-				else if (!(ch >= 0xD800u && ch <= 0xDFFFu))
-				{
-					liveTag.push_back(static_cast<char>(0xE0u | (ch >> 12u)));
-					liveTag.push_back(static_cast<char>(0x80u | ((ch >> 6u) & 0x3Fu)));
-					liveTag.push_back(static_cast<char>(0x80u | (ch & 0x3Fu)));
-				}
 			}
 			{
 				std::lock_guard lk(g_mtx);
+				g_rememberedNameTagIdx = kcIdx;
 				g_hasRememberedKeyConfig = true;
 				g_rememberedKeyConfig = liveKc;
 				g_rememberedNameTag = liveTag;
@@ -1862,6 +1840,13 @@ namespace Smash4Online::Detail
 				SetTransientCssErrorLocked("Wait for winner to pick", 2);
 				return;
 			}
+			bool lockedHasKc = false;
+			std::array<uint8_t, 60> lockedKc{};
+			std::string lockedTag;
+			SnapshotLocalKeyConfigAndNameTagForMatch(localSlot, /*projectForNetplay=*/true, lockedHasKc, lockedKc, lockedTag);
+#if defined(ENABLE_4GLORY_PLUGIN)
+			lockedTag = smash4_online::filter_synced_custom_nametag(lockedTag);
+#endif
 			{
 				std::lock_guard lk(g_mtx);
 				g_charPickMyLocked = true;
@@ -1869,6 +1854,9 @@ namespace Smash4Online::Detail
 				g_activeSetup.players[cpMySlot].fighterId = (liveFid != 0xFFu) ? liveFid : 4u;
 				g_activeSetup.players[cpMySlot].costumeId = liveCid;
 				g_activeSetup.players[cpMySlot].portColor = lockedPortCol;
+				g_activeSetup.players[cpMySlot].hasKeyConfig = lockedHasKc;
+				g_activeSetup.players[cpMySlot].keyConfig = lockedHasKc ? lockedKc : std::array<uint8_t, 60>{};
+				g_activeSetup.players[cpMySlot].nametag = lockedTag;
 				g_cssMsbtRefreshPending = true;
 			}
 			SendS4cpPacket();
@@ -2024,7 +2012,10 @@ namespace Smash4Online::Detail
 			return PoyoBridge::GuestHookAction::RunOriginal;
 
 		if (cssF == 1u)
+		{
 			g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
+			g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
+		}
 
 		if (firstFrame)
 		{
@@ -2034,6 +2025,7 @@ namespace Smash4Online::Detail
 				g_restoredPickThisVisit = false;
 				g_restoredPickActive = false;
 				g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
+				g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 				g_lastRoomLocalSlot = -1;
 				g_roomSlotTransitionFrame = 0;
 				g_panelP1McForced = false;
@@ -2148,6 +2140,7 @@ namespace Smash4Online::Detail
 						g_roomSlotTransitionFrame = cssF;
 						g_restoredPickThisVisit = false;
 						g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
+						g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 						g_roomLocalReady = false;
 						g_onlineCssLock = false;
 						g_panelTexts.fill({});
@@ -2187,6 +2180,42 @@ namespace Smash4Online::Detail
 
 					cemuLog_log(LogType::Force, "[Smash4OnlineUI] Room localSlot transitioned {} -> {}",
 						oldLocalSlot, rmSlotProbe.localSlot);
+					// Migrate local player's nametag & KeyConfig index across Room slot transition
+					// (e.g. Guest 0 -> 1..3) BEFORE PrepareSlotEntry92 / CommitSlotEntry so the
+					// new slot inherits appState+0xB58+newSlot*12+1 and LocalCssBlock[newSlot]+0x5C.
+					if (oldLocalSlot >= 0 && oldLocalSlot < 4 && oldLocalSlot != rmSlotProbe.localSlot)
+					{
+						bool needCaptureOld = false;
+						{
+							std::lock_guard lk(g_mtx);
+							needCaptureOld = !g_testKeyConfigOverride &&
+								g_rememberedNameTagIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx;
+						}
+						if (needCaptureOld)
+						{
+							uint8_t oldIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+							std::array<uint8_t, 60> oldKc{};
+							std::string oldTag;
+							if (ReadLocalCssKeyConfigForSlot(oldLocalSlot, oldIdx, oldKc, oldTag) &&
+							    oldIdx < ForGloryOnline::Hygiene::kNoNameTagIdx)
+							{
+								std::lock_guard lk(g_mtx);
+								g_rememberedNameTagIdx = oldIdx;
+								g_hasRememberedKeyConfig = true;
+								g_rememberedKeyConfig = oldKc;
+								g_rememberedNameTag = oldTag;
+							}
+						}
+						WriteU8(kVaAppState + 0xB58u + static_cast<uint32_t>(oldLocalSlot) * 12u + 1u,
+							ForGloryOnline::Hygiene::kNoNameTagIdx);
+						WriteLocalCssSlotNameTagUtf16Be(oldLocalSlot, {});
+					}
+					if (rmSlotProbe.localSlot > 0 && oldLocalSlot != 0)
+					{
+						WriteU8(kVaAppState + 0xB58u + 1u, ForGloryOnline::Hygiene::kNoNameTagIdx);
+						WriteLocalCssSlotNameTagUtf16Be(0, {});
+					}
+					(void)RestoreRememberedNameTagToCssSlot(rmSlotProbe.localSlot);
 					const bool localHeldEmpty = (initFid == 0xFFu);
 					const uint32_t slotEntryVa = VaSlotEntry92Scratch();
 					if (g_hasCommitSlotEntry && !g_inCommitSlotEntry && slotEntryVa != 0u && memory_isAddressRangeAccessible(slotEntryVa, 92))
@@ -2267,6 +2296,54 @@ namespace Smash4Online::Detail
 				}
 				g_restoredPortColorThisCssVisit.store(restoredThisVisit, std::memory_order_release);
 				SetRememberedLocalPortColor(remCol);
+			}
+		}
+
+		// Preserve and restore remembered Smash 4 nametag + KeyConfig across BaseSnapshot
+		// restores, Waiting Room cancel, post-match CSS return, and Room localSlot transitions.
+		// Runs 1-shot restore at cssF >= 2 BEFORE allowing explicit user "No Name" (120) clears.
+		if (localSlotIdx >= 0 && localSlotIdx < 8)
+		{
+			const uint32_t padEntry = kVaAppState + 0xB58u + static_cast<uint32_t>(localSlotIdx) * 12u;
+			if (memory_isAddressRangeAccessible(padEntry, 2u))
+			{
+				uint8_t liveTagIdx = ReadU8(padEntry + 1u);
+				bool testOverride = false;
+				ForGloryOnline::Hygiene::RememberedNameTagState remTag{};
+				{
+					std::lock_guard lk(g_mtx);
+					testOverride = g_testKeyConfigOverride;
+					remTag.idx = g_rememberedNameTagIdx;
+					remTag.hasKeyConfig = g_hasRememberedKeyConfig;
+					remTag.keyConfig = g_rememberedKeyConfig;
+					remTag.nameTag = g_rememberedNameTag;
+				}
+				remTag.restoredThisCssVisit = g_restoredNameTagThisCssVisit.load(std::memory_order_acquire);
+				const bool restoredNow = ForGloryOnline::Hygiene::SyncCssNameTagFrame(
+					liveTagIdx,
+					cssF,
+					remTag,
+					testOverride,
+					[](uint8_t prefIdx, const std::string& expName, uint8_t& outIdx,
+					   std::array<uint8_t, 60>& outKc, std::string& outName) noexcept {
+						return LookupSaveDataNameTagEntry(prefIdx, expName, outIdx, outKc, outName);
+					});
+				if (restoredNow)
+				{
+					WriteU8(padEntry + 1u, liveTagIdx);
+					WriteLocalCssSlotNameTagUtf16Be(localSlotIdx, remTag.nameTag);
+				}
+				g_restoredNameTagThisCssVisit.store(remTag.restoredThisCssVisit, std::memory_order_release);
+				if (!testOverride && remTag.restoredThisCssVisit)
+				{
+					std::lock_guard lk(g_mtx);
+					g_rememberedNameTagIdx = remTag.idx;
+					g_hasRememberedKeyConfig = remTag.hasKeyConfig;
+					g_rememberedKeyConfig = remTag.keyConfig;
+					g_rememberedNameTag = remTag.nameTag;
+					if (restoredNow)
+						g_cssMsbtRefreshPending = true;
+				}
 			}
 		}
 

@@ -5806,91 +5806,414 @@ namespace
 			}
 		}
 	}
+
+	void TestV0341GpuStreamOutDrainNametagKeyConfigAndFighterNames()
+	{
+		// 1. RollbackGameOpt NU::GPUStreamOutSkinningManager drain cave (LR=0x0373141C UAF fix)
+		{
+			using namespace RollbackGameOpt;
+			BFG_CHECK(ResolveSmash4GpuStreamOutDrainProfile(0x0005000010144f01ULL, kSmash4UsaV304RpxHash) == nullptr);
+			BFG_CHECK(ResolveSmash4GpuStreamOutDrainProfile(kSmash4UsaTitleId, 0x12345678u) == nullptr);
+
+			const auto* profV304 = ResolveSmash4GpuStreamOutDrainProfile(kSmash4UsaTitleId, kSmash4UsaV304RpxHash);
+			const auto* profBase = ResolveSmash4GpuStreamOutDrainProfile(kSmash4UsaTitleId, kSmash4UsaBaseRpxHash);
+			BFG_CHECK(profV304 != nullptr && profBase != nullptr);
+			BFG_CHECK(profV304->patchSite == 0x0371F150u && profV304->origCallee == 0x036E7BE4u && profV304->drainFn == 0x036E981Cu);
+			BFG_CHECK(profBase->patchSite == 0x03487958u && profBase->origCallee == 0x03450AACu && profBase->drainFn == 0x034526E4u);
+
+			auto verifyProfile = [](const Smash4GpuStreamOutDrainProfile& prof) {
+				const auto cave = BuildSmash4GpuStreamOutDrainCave(prof.origCallee, prof.drainFn);
+				BFG_CHECK(cave.size() == 25u);
+				// Standard Wii U PowerPC EABI stack frame: adjust r1 BEFORE storing LR at 0x14(r1).
+				BFG_CHECK(cave[0] == 0x7c0802a6u); // mflr r0
+				BFG_CHECK(cave[1] == 0x9421fff0u); // stwu r1, -0x10(r1)
+				BFG_CHECK(cave[2] == 0x90010014u); // stw  r0, 0x14(r1)
+				// Original ShaderParameterBuffer flush call via CTR.
+				BFG_CHECK(cave[3] == (0x3d800000u | ((prof.origCallee >> 16u) & 0xffffu)));
+				BFG_CHECK(cave[4] == (0x618c0000u | (prof.origCallee & 0xffffu)));
+				BFG_CHECK(cave[5] == 0x7d8903a6u); // mtctr r12
+				BFG_CHECK(cave[6] == 0x4e800421u); // bctrl
+				// Load SkinningManagerContainer *(r31 + 0x158), null check -> epilogue [21] (+0x30).
+				BFG_CHECK(cave[7] == 0x807f0158u);
+				BFG_CHECK(cave[8] == 0x2c030000u);
+				BFG_CHECK(cave[9] == 0x41820030u);
+				// vtable[+0x24](r3, 2) -> GetSkinningManager(2), null check -> epilogue [21] (+0x14).
+				BFG_CHECK(cave[10] == 0x81830000u);
+				BFG_CHECK(cave[11] == 0x818c0024u);
+				BFG_CHECK(cave[12] == 0x7d8903a6u);
+				BFG_CHECK(cave[13] == 0x38800002u);
+				BFG_CHECK(cave[14] == 0x4e800421u);
+				BFG_CHECK(cave[15] == 0x2c030000u);
+				BFG_CHECK(cave[16] == 0x41820014u);
+				// DrainBeginStreamOut call via CTR + epilogue restore.
+				BFG_CHECK(cave[17] == (0x3d800000u | ((prof.drainFn >> 16u) & 0xffffu)));
+				BFG_CHECK(cave[18] == (0x618c0000u | (prof.drainFn & 0xffffu)));
+				BFG_CHECK(cave[19] == 0x7d8903a6u);
+				BFG_CHECK(cave[20] == 0x4e800421u);
+				BFG_CHECK(cave[21] == 0x80010014u); // lwz  r0, 0x14(r1)
+				BFG_CHECK(cave[22] == 0x7c0803a6u); // mtlr r0
+				BFG_CHECK(cave[23] == 0x38210010u); // addi r1, r1, 0x10
+				BFG_CHECK(cave[24] == 0x4e800020u); // blr
+
+				// Synthetic guest memory install + exact signed bl displacement verification.
+				std::unordered_map<uint32_t, uint32_t> mem;
+				for (uint32_t i = 0u; i < 4u; ++i)
+				{
+					mem[prof.sig4Addr + i * 4u] = prof.patchSig4[i];
+					mem[prof.drainFn + i * 4u] = prof.drainSig4[i];
+				}
+				auto reader = [&](uint32_t addr, uint32_t& out) noexcept {
+					auto it = mem.find(addr);
+					if (it == mem.end()) return false;
+					out = it->second;
+					return true;
+				};
+				auto writer = [&](uint32_t addr, uint32_t val) noexcept {
+					mem[addr] = val;
+					return true;
+				};
+
+				// Out-of-range and unaligned caves fail closed without touching patchSite.
+				BFG_CHECK(!TryInstallSmash4GpuStreamOutDrain(prof, 0x06000000u, reader, writer));
+				BFG_CHECK(!TryInstallSmash4GpuStreamOutDrain(prof, 0x01840002u, reader, writer));
+				BFG_CHECK(mem[prof.patchSite] == prof.patchSig4[1]);
+
+				// sig4 mismatch at patchSite fails closed.
+				mem[prof.patchSite] = 0x60000000u;
+				BFG_CHECK(!TryInstallSmash4GpuStreamOutDrain(prof, 0x01840000u, reader, writer));
+				BFG_CHECK(mem.find(0x01840000u) == mem.end());
+				mem[prof.patchSite] = prof.patchSig4[1];
+
+				// sig4 mismatch at drainFn fails closed.
+				mem[prof.drainFn] = 0x4e800020u;
+				BFG_CHECK(!TryInstallSmash4GpuStreamOutDrain(prof, 0x01840000u, reader, writer));
+				BFG_CHECK(mem[prof.patchSite] == prof.patchSig4[1]);
+				mem[prof.drainFn] = prof.drainSig4[0];
+
+				// Valid install emits all 25 instructions and exact signed bl to caveAddr.
+				constexpr uint32_t kCaveVa = 0x01840000u;
+				BFG_CHECK(IsPpcBranchInRange(prof.patchSite, kCaveVa));
+				BFG_CHECK(TryInstallSmash4GpuStreamOutDrain(prof, kCaveVa, reader, writer));
+				for (uint32_t i = 0u; i < static_cast<uint32_t>(cave.size()); ++i)
+					BFG_CHECK(mem[kCaveVa + i * 4u] == cave[i]);
+				const uint32_t patchedBl = mem[prof.patchSite];
+				BFG_CHECK((patchedBl & 0xfc000003u) == 0x48000001u);
+				int32_t disp = static_cast<int32_t>(patchedBl & 0x03fffffcu);
+				if (disp & 0x02000000)
+					disp -= 0x04000000;
+				BFG_CHECK(static_cast<uint32_t>(static_cast<int64_t>(prof.patchSite) + disp) == kCaveVa);
+			};
+
+			verifyProfile(*profV304);
+			verifyProfile(*profBase);
+
+			// PoyoBridge ExitKind=4 rate-limiter key stays constant on LR across wild heap PC walk,
+			// and SessionLogCapGate enforces the hard 256-line cap.
+			using namespace ForGloryOnline::Hygiene;
+			const uint64_t k1 = MakePoyoExitKindLogKey(4u, 0x0373141Cu);
+			const uint64_t k2 = MakePoyoExitKindLogKey(4u, 0x0373141Cu);
+			const uint64_t k3 = MakePoyoExitKindLogKey(4u, 0x03001234u);
+			BFG_CHECK(k1 == k2 && k1 != k3);
+			KeyedLogRateLimiter<32u> limiter(3u, 5000ull);
+			uint64_t allowedCount = 0ull;
+			for (uint32_t step = 0u; step < 5000u; ++step)
+			{
+				uint64_t supp = 0ull;
+				if (limiter.Allow(MakePoyoExitKindLogKey(4u, 0x0373141Cu), 1000ull + step, supp))
+					++allowedCount;
+			}
+			BFG_CHECK(allowedCount <= 6ull);
+			SessionLogCapGate capGate(256ull);
+			for (uint64_t i = 0ull; i < 256ull; ++i)
+				BFG_CHECK(capGate.Acquire() == SessionCapDecision::Allow);
+			BFG_CHECK(capGate.Acquire() == SessionCapDecision::EmitFinalNotice);
+			for (int i = 0; i < 1000; ++i)
+				BFG_CHECK(capGate.Acquire() == SessionCapDecision::Drop);
+		}
+
+		// 2. Waiting Room wipe regression + BaseSnapshot CSS re-entry restore + explicit "No Name" clear
+		{
+			using namespace ForGloryOnline::Hygiene;
+			std::array<uint8_t, 60> customKc{};
+			customKc.fill(0x5Au);
+			customKc[0x0Bu] = 0u; // TapJump OFF
+
+			RememberedNameTagState rem{};
+			rem.idx = 2u;
+			rem.hasKeyConfig = true;
+			rem.keyConfig = customKc;
+			rem.nameTag = "TAG1";
+			rem.restoredThisCssVisit = true;
+
+			// Waiting Room (inPracticeQueue=true, appState+0xB58+1 wiped to 120):
+			// SnapshotNameTagAndKeyConfigForMatch MUST NOT read live RAM or wipe remembered state.
+			int readCalls = 0;
+			bool hasKcOut = false;
+			std::array<uint8_t, 60> kcOut{};
+			std::string tagOut;
+			std::array<uint8_t, 60> emptyTestKc{};
+			SnapshotNameTagAndKeyConfigForMatch(
+				/*onCssLive=*/false, /*inPracticeQueue=*/true, /*testOverride=*/false, emptyTestKc,
+				rem, hasKcOut, kcOut, tagOut,
+				[&](uint8_t& idxOut, std::array<uint8_t, 60>&, std::string& liveTagOut) noexcept {
+					++readCalls;
+					idxOut = kNoNameTagIdx;
+					liveTagOut.clear();
+					return true;
+				});
+			BFG_CHECK(readCalls == 0);
+			BFG_CHECK(hasKcOut && kcOut == customKc && tagOut == "TAG1");
+			BFG_CHECK(rem.idx == 2u && rem.hasKeyConfig && rem.nameTag == "TAG1");
+
+			// BaseSnapshot restore resets guest liveSlotTagIdx=120 and rem.restoredThisCssVisit=false.
+			uint8_t liveSlotTagIdx = kNoNameTagIdx;
+			rem.restoredThisCssVisit = false;
+			std::array<uint8_t, 60> updatedKc = customKc;
+			updatedKc[0x08u] = 6u; // Tilt-Stick edit saved in SaveData slot 5 (SaveData shifted 2 -> 5)
+			auto lookupSaveData = [&](uint8_t prefIdx, const std::string& expName,
+			                          uint8_t& outIdx, std::array<uint8_t, 60>& outKc, std::string& outName) noexcept -> bool {
+				if (expName == "TAG1" || prefIdx == 5u)
+				{
+					outIdx = 5u;
+					outKc = updatedKc;
+					outName = "TAG1";
+					return true;
+				}
+				return false;
+			};
+
+			// Frame 1 on CSS: restore has not fired yet -> MUST NOT wipe remembered state.
+			BFG_CHECK(!SyncCssNameTagFrame(liveSlotTagIdx, 1u, rem, false, lookupSaveData));
+			BFG_CHECK(!rem.restoredThisCssVisit);
+			BFG_CHECK(!CanPollLiveCssNameTag(true, false, rem.restoredThisCssVisit, false));
+			BFG_CHECK(rem.idx == 2u && rem.hasKeyConfig && rem.nameTag == "TAG1");
+
+			// Frame 2 on CSS: 1-shot restore finds "TAG1" at shifted SaveData index 5, writes liveSlotTagIdx=5,
+			// refreshes KeyConfig from SaveData, and sets restoredThisCssVisit=true.
+			BFG_CHECK(SyncCssNameTagFrame(liveSlotTagIdx, 2u, rem, false, lookupSaveData));
+			BFG_CHECK(liveSlotTagIdx == 5u);
+			BFG_CHECK(rem.restoredThisCssVisit);
+			BFG_CHECK(rem.idx == 5u && rem.hasKeyConfig && rem.keyConfig == updatedKc && rem.nameTag == "TAG1");
+
+			// Frame 3 on CSS: player keeps "TAG1" -> stays intact.
+			BFG_CHECK(!SyncCssNameTagFrame(liveSlotTagIdx, 3u, rem, false, lookupSaveData));
+			BFG_CHECK(rem.idx == 5u && rem.hasKeyConfig && rem.nameTag == "TAG1");
+
+			// Frame 4 on CSS: player explicitly selects "No Name" (120) AFTER restore -> cleanly clears.
+			liveSlotTagIdx = kNoNameTagIdx;
+			BFG_CHECK(!SyncCssNameTagFrame(liveSlotTagIdx, 4u, rem, false, lookupSaveData));
+			BFG_CHECK(rem.idx == kNoNameTagIdx && !rem.hasKeyConfig && rem.nameTag.empty());
+		}
+
+		// 3. ProjectActiveControllerKeyConfigToGc matrix (VPAD/KPAD vs GC untouched vs GC-only edit)
+		{
+			using namespace Smash4Online;
+			// Build canonical 0x1014F2C0 default 60B KeyConfig.
+			auto makeDefaultKc = []() {
+				std::array<uint8_t, 60> kc{};
+				std::copy(kDefaultSmash4KeyConfigGcSlice.begin(), kDefaultSmash4KeyConfigGcSlice.end(), kc.begin());
+				std::copy(kDefaultSmash4KeyConfigProSlice.begin(), kDefaultSmash4KeyConfigProSlice.end(), kc.begin() + 0x21u);
+				kc[0x3Bu] = 0xF0u; // AB-Smash ON for all controller slices (bit 4 Pro, bit 6 GC)
+				return kc;
+			};
+
+			// Case A: VPAD & KPAD with TapJump=OFF, Tilt-Stick, L=Jump, ZR=Shield, R=Grab, X=Special, Y=Attack, ABSmash=OFF
+			for (LocalPadSource src : { LocalPadSource::Vpad, LocalPadSource::Kpad })
+			{
+				auto kc = makeDefaultKc();
+				kc[0x21u] = 0x02u; // L = Jump
+				kc[0x22u] = 0x04u; // R = Grab
+				kc[0x24u] = 0x03u; // ZR = Shield
+				kc[0x2Au] = 0x06u; // R-Stick = Tilt
+				kc[0x2Bu] = 0x01u; // X = Special
+				kc[0x2Cu] = 0x00u; // Y = Attack
+				kc[0x2Du] = 0x00u; // TapJump = OFF
+				kc[0x3Bu] &= static_cast<uint8_t>(~0x10u); // Pro AB-Smash = OFF
+
+				BFG_CHECK(!ResolveLocalKeyConfigForNetplay(kc, /*isForGloryMode=*/false, src));
+				BFG_CHECK(kc[0x0Bu] == 0x01u); // Untouched when not in 4Glory mode
+
+				BFG_CHECK(ResolveLocalKeyConfigForNetplay(kc, /*isForGloryMode=*/true, src));
+				BFG_CHECK(kc[0x00u] == 0x02u); // GC L <- L (Jump)
+				BFG_CHECK(kc[0x01u] == 0x03u); // GC R <- ZR (Shield)
+				BFG_CHECK(kc[0x02u] == 0x04u); // GC Z <- R (Grab)
+				BFG_CHECK(kc[0x08u] == 0x06u); // C-Stick <- R-Stick (Tilt)
+				BFG_CHECK(kc[0x09u] == 0x00u); // GC Y <- Pro Y (Attack)
+				BFG_CHECK(kc[0x0Au] == 0x01u); // GC X <- Pro X (Special)
+				BFG_CHECK(kc[0x0Bu] == 0x00u); // TapJump <- OFF
+				BFG_CHECK((kc[0x3Bu] & 0x40u) == 0u); // GC AB-Smash bit 6 <- Pro bit 4 (OFF)
+
+				// Projection is idempotent (calling twice yields byte-identical 60B KeyConfig).
+				const auto once = kc;
+				BFG_CHECK(ProjectActiveControllerKeyConfigToGc(kc, src));
+				BFG_CHECK(kc == once);
+			}
+
+			// Case B: VPAD with L default (0x03) and ZL customized to Jump (0x02) -> GC L gets ZL (0x02)
+			{
+				auto kc = makeDefaultKc();
+				kc[0x23u] = 0x02u; // ZL = Jump (L stays default 0x03)
+				BFG_CHECK(ProjectActiveControllerKeyConfigToGc(kc, LocalPadSource::Vpad));
+				BFG_CHECK(kc[0x00u] == 0x02u);
+			}
+
+			// Case C: VPAD host who explicitly edited ONLY the GameCube tab -> preserved untouched!
+			{
+				auto kc = makeDefaultKc();
+				kc[0x08u] = 0x06u; // GC C-Stick = Tilt
+				kc[0x0Bu] = 0x00u; // GC TapJump = OFF
+				const auto expected = kc;
+				BFG_CHECK(!ProjectActiveControllerKeyConfigToGc(kc, LocalPadSource::Vpad));
+				BFG_CHECK(kc == expected);
+			}
+
+			// Case D: Physical GameCube host -> kc[0x00..0x0B] + kc[0x3B] bit 6 left 100% untouched
+			{
+				auto kc = makeDefaultKc();
+				kc[0x00u] = 0x02u; // GC L = Jump
+				kc[0x0Bu] = 0x00u; // GC TapJump = OFF
+				kc[0x21u] = 0x07u; // Different Pro slice must be ignored for GC host
+				kc[0x2Du] = 0x01u;
+				kc[0x3Bu] &= static_cast<uint8_t>(~0x10u);
+				const auto expected = kc;
+				BFG_CHECK(!ProjectActiveControllerKeyConfigToGc(kc, LocalPadSource::GameCube));
+				BFG_CHECK(kc == expected);
+			}
+		}
+
+		// 4. S4CP pack/unpack round-trip preserves custom nametag + 60B KeyConfig without displayName clobber
+		{
+			using namespace ForGloryOnline::Hygiene;
+			std::array<uint8_t, 60> txKc{};
+			for (size_t i = 0u; i < 60u; ++i)
+				txKc[i] = static_cast<uint8_t>((i * 7u + 3u) & 0xFFu);
+			uint8_t pktHasKc = 0u;
+			uint8_t pktKc[60]{};
+			char pktTag[16]{};
+
+			// Account displayName ("HostDisplayName") must NEVER clobber custom nametag ("TAG1").
+			PackS4cpNameTagAndKeyConfig(true, txKc, "TAG1", pktHasKc, pktKc, pktTag);
+			BFG_CHECK(pktHasKc == 1u);
+			BFG_CHECK(std::string(pktTag) == "TAG1");
+			bool rxHasKc = false;
+			std::array<uint8_t, 60> rxKc{};
+			std::string rxTag;
+			UnpackS4cpNameTagAndKeyConfig(pktHasKc, pktKc, pktTag, rxHasKc, rxKc, rxTag);
+			BFG_CHECK(rxHasKc && rxKc == txKc && rxTag == "TAG1");
+
+			// Empty custom nametag ("No Name") stays empty on wire instead of sending displayName.
+			PackS4cpNameTagAndKeyConfig(false, txKc, "", pktHasKc, pktKc, pktTag);
+			BFG_CHECK(pktHasKc == 0u && pktTag[0] == '\0');
+			UnpackS4cpNameTagAndKeyConfig(pktHasKc, pktKc, pktTag, rxHasKc, rxKc, rxTag);
+			BFG_CHECK(!rxHasKc && rxTag.empty());
+		}
+
+		// 5. CanonicalSmash4FighterName 0..58 table parity with USA v304 ui_character_db / vfs_assets.cpp
+		{
+			using namespace Smash4Online;
+			BFG_CHECK(std::string(CanonicalSmash4FighterName(0u)) == "Random");
+			BFG_CHECK(std::string(CanonicalSmash4FighterName(200u)) == "Random");
+			BFG_CHECK(std::string(CanonicalSmash4FighterName(19u)) == "Marth");
+			BFG_CHECK(std::string(CanonicalSmash4FighterName(20u)) == "Mr. Game & Watch");
+			BFG_CHECK(std::string(CanonicalSmash4FighterName(21u)) == "Ganondorf");
+			BFG_CHECK(std::string(CanonicalSmash4FighterName(22u)) == "Falco");
+			BFG_CHECK(std::string(CanonicalSmash4FighterName(23u)) == "Wario");
+			BFG_CHECK(std::string(CanonicalSmash4FighterName(36u)) == "Jigglypuff");
+			BFG_CHECK(std::string(CanonicalSmash4FighterName(37u)) == "Dr. Mario");
+			BFG_CHECK(std::string(CanonicalSmash4FighterName(56u)) == "Cloud");
+			BFG_CHECK(std::string(CanonicalSmash4FighterName(57u)) == "Bayonetta");
+			BFG_CHECK(std::string(CanonicalSmash4FighterName(58u)) == "Corrin");
+			BFG_CHECK(std::string(CanonicalSmash4FighterName(59u)) == "Fighter");
+		}
+	}
 } // namespace
 
 int main()
 {
 	try
 	{
-		std::printf("[1/26] TestDynamicScratchArenaNo4xmOverlap...\n");
+		std::printf("[1/27] TestDynamicScratchArenaNo4xmOverlap...\n");
 		std::fflush(stdout);
 		TestDynamicScratchArenaNo4xmOverlap();
-		std::printf("[2/26] TestOnlineMenuChromeAndRankedDenialPolicy...\n");
+		std::printf("[2/27] TestOnlineMenuChromeAndRankedDenialPolicy...\n");
 		std::fflush(stdout);
 		TestOnlineMenuChromeAndRankedDenialPolicy();
-		std::printf("[3/26] TestForGloryCoreBackendContract...\n");
+		std::printf("[3/27] TestForGloryCoreBackendContract...\n");
 		std::fflush(stdout);
 		TestForGloryCoreBackendContract();
-		std::printf("[4/26] TestModRulesetAndSaveUnlockDiskWriteSanitizer...\n");
+		std::printf("[4/27] TestModRulesetAndSaveUnlockDiskWriteSanitizer...\n");
 		std::fflush(stdout);
 		TestModRulesetAndSaveUnlockDiskWriteSanitizer();
-		std::printf("[5/26] TestHardeningP0P1Invariants...\n");
+		std::printf("[5/27] TestHardeningP0P1Invariants...\n");
 		std::fflush(stdout);
 		TestHardeningP0P1Invariants();
-		std::printf("[6/26] TestStubbedRoomTransportAnd2v2Doubles...\n");
+		std::printf("[6/27] TestStubbedRoomTransportAnd2v2Doubles...\n");
 		std::fflush(stdout);
 		TestStubbedRoomTransportAnd2v2Doubles();
-		std::printf("[7/26] TestHostRoomSlotSyncAnd4xmRuleset...\n");
+		std::printf("[7/27] TestHostRoomSlotSyncAnd4xmRuleset...\n");
 		std::fflush(stdout);
 		TestHostRoomSlotSyncAnd4xmRuleset();
-		std::printf("[8/26] TestMiiReplayS4mtAndHandshakeBlob...\n");
+		std::printf("[8/27] TestMiiReplayS4mtAndHandshakeBlob...\n");
 		std::fflush(stdout);
 		TestMiiReplayS4mtAndHandshakeBlob();
-		std::printf("[9/26] TestRoomStageChoiceModes...\n");
+		std::printf("[9/27] TestRoomStageChoiceModes...\n");
 		std::fflush(stdout);
 		TestRoomStageChoiceModes();
-		std::printf("[10/26] TestCrossplayDigestV2PrngAndConfirmedChecksumFlush...\n");
+		std::printf("[10/27] TestCrossplayDigestV2PrngAndConfirmedChecksumFlush...\n");
 		std::fflush(stdout);
 		TestCrossplayDigestV2PrngAndConfirmedChecksumFlush();
-		std::printf("[11/26] TestSixAndEightPlayerTeamSetupAndHandover...\n");
+		std::printf("[11/27] TestSixAndEightPlayerTeamSetupAndHandover...\n");
 		std::fflush(stdout);
 		TestSixAndEightPlayerTeamSetupAndHandover();
-		std::printf("[12/26] TestFlow3StageTimerDirect2v2TwosAndRankedHttp...\n");
+		std::printf("[12/27] TestFlow3StageTimerDirect2v2TwosAndRankedHttp...\n");
 		std::fflush(stdout);
 		TestFlow3StageTimerDirect2v2TwosAndRankedHttp();
-		std::printf("[13/26] TestDiscordRichPresenceStatusParity...\n");
+		std::printf("[13/27] TestDiscordRichPresenceStatusParity...\n");
 		std::fflush(stdout);
 		TestDiscordRichPresenceStatusParity();
-		std::printf("[14/26] TestGcSlotMaskVpadUnpackAndDisconnectWatchdog...\n");
+		std::printf("[14/27] TestGcSlotMaskVpadUnpackAndDisconnectWatchdog...\n");
 		std::fflush(stdout);
 		TestGcSlotMaskVpadUnpackAndDisconnectWatchdog();
-		std::printf("[15/26] TestReplaySeedParityCapsAndPortMapping...\n");
+		std::printf("[15/27] TestReplaySeedParityCapsAndPortMapping...\n");
 		std::fflush(stdout);
 		TestReplaySeedParityCapsAndPortMapping();
-		std::printf("[16/26] TestWave03RankedPeerDisconnectAndNametagFilter...\n");
+		std::printf("[16/27] TestWave03RankedPeerDisconnectAndNametagFilter...\n");
 		std::fflush(stdout);
 		TestWave03RankedPeerDisconnectAndNametagFilter();
-		std::printf("[17/26] TestWave03HudChatModAgnosticAndSuddenDeathInvariants...\n");
+		std::printf("[17/27] TestWave03HudChatModAgnosticAndSuddenDeathInvariants...\n");
 		std::fflush(stdout);
 		TestWave03HudChatModAgnosticAndSuddenDeathInvariants();
-		std::printf("[18/26] TestHpadParityRectangleHostileFloatAnd4xmRankedBans...\n");
+		std::printf("[18/27] TestHpadParityRectangleHostileFloatAnd4xmRankedBans...\n");
 		std::fflush(stdout);
 		TestHpadParityRectangleHostileFloatAnd4xmRankedBans();
-		std::printf("[19/26] TestWave03OfflineInputDelayAnd2v2TeamsStageBanning...\n");
+		std::printf("[19/27] TestWave03OfflineInputDelayAnd2v2TeamsStageBanning...\n");
 		std::fflush(stdout);
 		ForGloryWave03Tests::RunCoreBackendOfflineDelayAnd2v2StageTests();
-		std::printf("[20/26] TestForGloryCanonicalHpadCrossplayPadSlots...\n");
+		std::printf("[20/27] TestForGloryCanonicalHpadCrossplayPadSlots...\n");
 		std::fflush(stdout);
 		TestForGloryCanonicalHpadCrossplayPadSlots();
-		std::printf("[21/26] TestPerfResetStageRollDirectInviteAndPacingInvariants...\n");
+		std::printf("[21/27] TestPerfResetStageRollDirectInviteAndPacingInvariants...\n");
 		std::fflush(stdout);
 		TestPerfResetStageRollDirectInviteAndPacingInvariants();
-		std::printf("[22/26] TestLauncherQueueIdleCssHandoffAndS4msDisplayName...\n");
+		std::printf("[22/27] TestLauncherQueueIdleCssHandoffAndS4msDisplayName...\n");
 		std::fflush(stdout);
 		TestLauncherQueueIdleCssHandoffAndS4msDisplayName();
-		std::printf("[23/26] TestPlaytest21To24Frame0RoomPortAndSoloCssInvariants...\n");
+		std::printf("[23/27] TestPlaytest21To24Frame0RoomPortAndSoloCssInvariants...\n");
 		std::fflush(stdout);
 		TestPlaytest21To24Frame0RoomPortAndSoloCssInvariants();
-		std::printf("[24/26] TestV034HotfixInvariants...\n");
+		std::printf("[24/27] TestV034HotfixInvariants...\n");
 		std::fflush(stdout);
 		TestV034HotfixInvariants();
-		std::printf("[25/26] TestBrawlOnlineGemsTeardownPortColorSpectateAndHygiene...\n");
+		std::printf("[25/27] TestBrawlOnlineGemsTeardownPortColorSpectateAndHygiene...\n");
 		std::fflush(stdout);
 		TestBrawlOnlineGemsTeardownPortColorSpectateAndHygiene();
-		std::printf("[26/26] TestV034PortColorsRoomRosterAndColdBootPadSeeding...\n");
+		std::printf("[26/27] TestV034PortColorsRoomRosterAndColdBootPadSeeding...\n");
 		std::fflush(stdout);
 		TestV034PortColorsRoomRosterAndColdBootPadSeeding();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 26 SUITES PASSED\n");
+		std::printf("[27/27] TestV0341GpuStreamOutDrainNametagKeyConfigAndFighterNames...\n");
+		std::fflush(stdout);
+		TestV0341GpuStreamOutDrainNametagKeyConfigAndFighterNames();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 27 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

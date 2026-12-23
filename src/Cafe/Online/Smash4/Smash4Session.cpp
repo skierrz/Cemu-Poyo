@@ -2227,6 +2227,11 @@ namespace Smash4Online
 				g_panelLumenBindings.clear();
 				g_lastCommittedPanel.fill({});
 			}
+			// Reset visit restore latch and pre-seed remembered nametag BEFORE clearing
+			// g_inPracticeQueue so OnFrameBoundary never observes BaseSnapshot's 120 ("No Name")
+			// and wipes remembered nametag/KeyConfig.
+			g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
+			(void)RestoreRememberedNameTagToCssSlot(0);
 			g_btn08Widget.store(0u, std::memory_order_release);
 			g_inPracticeQueue.store(false, std::memory_order_release);
 			UpdateOnlineCssMsbtOverrides();
@@ -2284,22 +2289,46 @@ namespace Smash4Online
 				g_rememberedFighterId = fid;
 				g_rememberedCostumeId = cid;
 			}
+			bool onCssLive = false;
 			bool testOverride = false;
+			bool inRoomNow = false;
 			{
 				std::lock_guard lk(g_mtx);
+				onCssLive = g_onCssLive;
 				testOverride = g_testKeyConfigOverride;
+				inRoomNow = g_inRoomSessionMode;
 			}
-			if (!testOverride)
+			const bool restoredTag = g_restoredNameTagThisCssVisit.load(std::memory_order_acquire);
+			if (ForGloryOnline::Hygiene::CanPollLiveCssNameTag(onCssLive, inPractice, restoredTag, testOverride))
 			{
+				int localCssSlot = 0;
+				if (inRoomNow)
+				{
+					const auto rmNow = GetEffectiveRoomSnapshot();
+					if (rmNow.localSlot >= 0 && rmNow.localSlot < 4)
+						localCssSlot = rmNow.localSlot;
+				}
+				uint8_t liveIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
 				std::array<uint8_t, 60> liveKc{};
 				std::string liveTag;
-				const bool hasKc = ReadLocalCssKeyConfig(liveKc, liveTag);
-				std::lock_guard lk(g_mtx);
-				g_hasRememberedKeyConfig = hasKc;
-				if (hasKc)
-					g_rememberedKeyConfig = liveKc;
-				if (!liveTag.empty())
-					g_rememberedNameTag = liveTag;
+				if (ReadLocalCssKeyConfigForSlot(localCssSlot, liveIdx, liveKc, liveTag))
+				{
+					std::lock_guard lk(g_mtx);
+					if (liveIdx < ForGloryOnline::Hygiene::kNoNameTagIdx)
+					{
+						g_rememberedNameTagIdx = liveIdx;
+						g_hasRememberedKeyConfig = true;
+						g_rememberedKeyConfig = liveKc;
+						g_rememberedNameTag = liveTag;
+					}
+					else
+					{
+						g_rememberedNameTagIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+						g_hasRememberedKeyConfig = false;
+						g_rememberedKeyConfig.fill(0);
+						g_rememberedNameTag.clear();
+					}
+				}
 			}
 		}
 
@@ -2408,6 +2437,9 @@ namespace Smash4Online
 					g_charPickActive = false;
 					g_charPickMyLocked = false;
 					g_charPickPeerLocked = false;
+					g_charPickPeerHasKeyConfig = false;
+					g_charPickPeerKeyConfig.fill(0);
+					g_charPickPeerNametag.clear();
 					g_pingCheckActive = false;
 					g_mockRoomActive = false;
 					if (g_codePrompt == CodePromptKind::RoomRulesModal ||
@@ -2791,6 +2823,9 @@ namespace Smash4Online
 					g_charPickActive = false;
 					g_charPickMyLocked = false;
 					g_charPickPeerLocked = false;
+					g_charPickPeerHasKeyConfig = false;
+					g_charPickPeerKeyConfig.fill(0);
+					g_charPickPeerNametag.clear();
 					g_charPickPeerName.clear();
 				}
 				if (ho.mode == BrawlOnlineCore::SearchMode::Ranked && BrawlOnlineCore::IsAvailable() && g_coreInited)
@@ -3545,6 +3580,9 @@ namespace Smash4Online
 					g_charPickActive = false;
 					g_charPickMyLocked = false;
 					g_charPickPeerLocked = false;
+					g_charPickPeerHasKeyConfig = false;
+					g_charPickPeerKeyConfig.fill(0);
+					g_charPickPeerNametag.clear();
 					g_charPickPeerName.clear();
 				}
 			}

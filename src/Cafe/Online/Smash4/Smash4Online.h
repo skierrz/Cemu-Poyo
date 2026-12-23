@@ -441,6 +441,160 @@ namespace Smash4Online
 				p.padSlot = (s == 0) ? 0 : static_cast<int8_t>(s + 1);
 		}
 	}
+
+	// Canonical retail Smash 4 USA v304 (0x1014F2C0) default 60-byte KeyConfig slices:
+	//   GC   [0x00..0x0B]: L, R, Z, DUp, DSide, DDown, A, B, CStick, Y, X, TapJump (ABSmash = kc[0x3B] bit 6)
+	//   Pro  [0x21..0x2D]: L, R, ZL, ZR, DUp, DSide, DDown, A, B, RStick, X, Y, TapJump (ABSmash = kc[0x3B] bit 4)
+	// Verified directly against PadGc::update (0x03458730..0x034587E8), BattleMapper::GC (0x030B76E8),
+	// VPAD decode (0x03370AA0..0x03370B8C), and BattleMapper::VPAD/Pro (0x030B7330).
+	inline constexpr std::array<uint8_t, 12> kDefaultSmash4KeyConfigGcSlice = {
+		0x03u, 0x03u, 0x04u, 0x0Au, 0x0Bu, 0x0Cu, 0x00u, 0x01u, 0x05u, 0x02u, 0x02u, 0x01u
+	};
+	inline constexpr std::array<uint8_t, 13> kDefaultSmash4KeyConfigProSlice = {
+		0x03u, 0x03u, 0x04u, 0x04u, 0x0Au, 0x0Bu, 0x0Cu, 0x00u, 0x01u, 0x05u, 0x02u, 0x02u, 0x01u
+	};
+
+	// Deterministic projection of a VPAD/KPAD (GamePad / Pro / Xbox / PS / Keyboard) host's
+	// Pro/GamePad KeyConfig slice (kc[0x21..0x2D] + kc[0x3B] bit 4) into the GC HPAD slice
+	// (kc[0x00..0x0B] + kc[0x3B] bit 6) before S4MS/S4CP/S4SK when 4Glory canonicalizes all
+	// human slots to HPAD (padSlot = 9 + slot). Matches GameCubeAdapter::SampleFromMappedController:
+	//   L / ZL -> GC L (kc[0x00])  (prefers customized L, else customized ZL, else L)
+	//   ZR     -> GC R (kc[0x01])
+	//   R      -> GC Z (kc[0x02])
+	//   DUp/DSide/DDown -> kc[0x03..0x05]
+	//   A -> kc[0x06], B -> kc[0x07], RStick -> kc[0x08]
+	//   Y (kc[0x2C]) -> GC Y (kc[0x09]), X (kc[0x2B]) -> GC X (kc[0x0A])
+	//   TapJump (kc[0x2D]) -> kc[0x0B], ABSmash (kc[0x3B] bit 4 -> bit 6)
+	// Leaves kc[0x00..0x0B] untouched when src == GameCube, or when the player left the
+	// Pro/GamePad tab at factory defaults and explicitly customized the GameCube tab instead.
+	inline bool ProjectActiveControllerKeyConfigToGc(std::array<uint8_t, 60>& kc, LocalPadSource src) noexcept
+	{
+		if (src == LocalPadSource::GameCube)
+			return false;
+
+		bool proEdited = ((kc[0x3Bu] & 0x10u) == 0u);
+		for (size_t i = 0u; i < kDefaultSmash4KeyConfigProSlice.size(); ++i)
+		{
+			if (kc[0x21u + i] != kDefaultSmash4KeyConfigProSlice[i])
+			{
+				proEdited = true;
+				break;
+			}
+		}
+		bool gcEdited = ((kc[0x3Bu] & 0x40u) == 0u);
+		for (size_t i = 0u; i < kDefaultSmash4KeyConfigGcSlice.size(); ++i)
+		{
+			if (kc[i] != kDefaultSmash4KeyConfigGcSlice[i])
+			{
+				gcEdited = true;
+				break;
+			}
+		}
+		if (!proEdited && gcEdited)
+			return false;
+
+		const uint8_t proL = kc[0x21u];
+		const uint8_t proR = kc[0x22u];
+		const uint8_t proZL = kc[0x23u];
+		const uint8_t proZR = kc[0x24u];
+		kc[0x00u] = (proL != kDefaultSmash4KeyConfigProSlice[0])
+			? proL
+			: ((proZL != kDefaultSmash4KeyConfigProSlice[2]) ? proZL : proL);
+		kc[0x01u] = proZR;
+		kc[0x02u] = proR;
+		kc[0x03u] = kc[0x25u]; // D-Up
+		kc[0x04u] = kc[0x26u]; // D-Side
+		kc[0x05u] = kc[0x27u]; // D-Down
+		kc[0x06u] = kc[0x28u]; // A
+		kc[0x07u] = kc[0x29u]; // B
+		kc[0x08u] = kc[0x2Au]; // R-Stick -> C-Stick
+		kc[0x09u] = kc[0x2Cu]; // Y -> GC Y (PadGc bit 8 -> 0x030C8388 -> kc[0x09])
+		kc[0x0Au] = kc[0x2Bu]; // X -> GC X (PadGc bit 7 -> 0x030C83A0 -> kc[0x0A])
+		kc[0x0Bu] = kc[0x2Du]; // Tap Jump
+		if ((kc[0x3Bu] & 0x10u) != 0u)
+			kc[0x3Bu] |= 0x40u;
+		else
+			kc[0x3Bu] &= static_cast<uint8_t>(~0x40u);
+		return true;
+	}
+
+	inline bool ResolveLocalKeyConfigForNetplay(std::array<uint8_t, 60>& kcInOut,
+	                                            bool isForGloryMode,
+	                                            LocalPadSource activeSrc) noexcept
+	{
+		if (!isForGloryMode)
+			return false;
+		return ProjectActiveControllerKeyConfigToGc(kcInOut, activeSrc);
+	}
+
+	// Verified USA v304 ui_character_db char_id (0..58, 200=Random) display names,
+	// matching libs/smash4_online/src/vfs_assets.cpp (kUsaV304Fighters).
+	inline constexpr const char* CanonicalSmash4FighterName(uint8_t fid) noexcept
+	{
+		switch (fid)
+		{
+		case 0: case 200: return "Random";
+		case 1:  return "Mii Brawler";
+		case 2:  return "Mii Swordfighter";
+		case 3:  return "Mii Gunner";
+		case 4:  return "Mario";
+		case 5:  return "Donkey Kong";
+		case 6:  return "Link";
+		case 7:  return "Samus";
+		case 8:  return "Yoshi";
+		case 9:  return "Kirby";
+		case 10: return "Fox";
+		case 11: return "Pikachu";
+		case 12: return "Luigi";
+		case 13: return "Captain Falcon";
+		case 14: return "Ness";
+		case 15: return "Peach";
+		case 16: return "Bowser";
+		case 17: return "Zelda";
+		case 18: return "Sheik";
+		case 19: return "Marth";
+		case 20: return "Mr. Game & Watch";
+		case 21: return "Ganondorf";
+		case 22: return "Falco";
+		case 23: return "Wario";
+		case 24: return "Meta Knight";
+		case 25: return "Pit";
+		case 26: return "Zero Suit Samus";
+		case 27: return "Olimar";
+		case 28: return "Diddy Kong";
+		case 29: return "King Dedede";
+		case 30: return "Ike";
+		case 31: return "Lucario";
+		case 32: return "R.O.B.";
+		case 33: return "Toon Link";
+		case 34: return "Charizard";
+		case 35: return "Sonic";
+		case 36: return "Jigglypuff";
+		case 37: return "Dr. Mario";
+		case 38: return "Lucina";
+		case 39: return "Dark Pit";
+		case 40: return "Rosalina & Luma";
+		case 41: return "Wii Fit Trainer";
+		case 42: return "Little Mac";
+		case 43: return "Villager";
+		case 44: return "Palutena";
+		case 45: return "Robin";
+		case 46: return "Duck Hunt";
+		case 47: return "Bowser Jr.";
+		case 48: return "Shulk";
+		case 49: return "Greninja";
+		case 50: return "Pac-Man";
+		case 51: return "Mega Man";
+		case 52: return "Mewtwo";
+		case 53: return "Ryu";
+		case 54: return "Lucas";
+		case 55: return "Roy";
+		case 56: return "Cloud";
+		case 57: return "Bayonetta";
+		case 58: return "Corrin";
+		default: return "Fighter";
+		}
+	}
 	LocalPadSource GetActiveLocalPadSource();
 	uint32_t GetActiveLocalGcPort();
 	bool FilterVpadInput(int channel, uint32_t& hold, uint32_t& trig, uint32_t& release,

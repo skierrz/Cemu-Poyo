@@ -97,6 +97,15 @@ namespace Smash4Online::Detail
 			dst[0x42u] = static_cast<uint8_t>((resolvedMii >> 8) & 0xFFu);
 			dst[0x43u] = static_cast<uint8_t>(resolvedMii & 0xFFu);
 		}
+		// Preserve existing LocalCssBlock[slot] + 0x5C (entry92 + 0x44..0x59, 22B UTF-16BE nametag)
+		// for Human slots so CommitSlotEntry (START auto-drop, restore pick, X/Y team shade, Room
+		// slot transitions) never wipes the player's selected nametag.
+		if (kind == 2u && slotIdx >= 0 && slotIdx < 8)
+		{
+			const uint32_t tagVa = kVaCssSelectionBlock + static_cast<uint32_t>(slotIdx) * kCssSlotStride + 0x5Cu;
+			if (memory_isAddressRangeAccessible(tagVa, 22u))
+				std::memcpy(dst + 0x44u, memory_getPointerFromVirtualOffset(tagVa), 22u);
+		}
 	}
 
 

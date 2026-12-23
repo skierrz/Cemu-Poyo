@@ -329,6 +329,8 @@ namespace Smash4Online::Detail
 	extern bool g_restoredPickThisVisit;
 	extern bool g_restoredPickActive;
 	extern std::string g_rememberedNameTag;
+	extern uint8_t g_rememberedNameTagIdx;
+	extern std::atomic<bool> g_restoredNameTagThisCssVisit;
 	extern std::atomic<uint64_t> g_activeMatchSeedAtomic;
 	extern std::array<bool, 3> g_prevInMatchPlus;
 	extern bool g_prevLocalNetPlus;
@@ -527,6 +529,9 @@ namespace Smash4Online::Detail
 	extern uint8_t g_charPickPeerFighter;
 	extern uint8_t g_charPickPeerCostume;
 	extern uint8_t g_charPickPeerPortColor;
+	extern bool g_charPickPeerHasKeyConfig;
+	extern std::array<uint8_t, 60> g_charPickPeerKeyConfig;
+	extern std::string g_charPickPeerNametag;
 	extern std::atomic<bool> g_restoredPortColorThisCssVisit;
 	extern std::string g_charPickPeerName;
 	extern std::chrono::steady_clock::time_point g_charPickDeadline;
@@ -665,6 +670,13 @@ namespace Smash4Online::Detail
 	void InjectPreBuildMatchSetup(const MatchSetup& setup) noexcept;
 	void ApplyPostBuildMatchSetup(const MatchSetup& setup) noexcept;
 	bool ReadLocalCssKeyConfig(std::array<uint8_t, 60>& kcOut, std::string& tagUtf8Out) noexcept;
+	bool ReadLocalCssKeyConfigForSlot(int localSlot, uint8_t& idxOut, std::array<uint8_t, 60>& kcOut, std::string& tagUtf8Out) noexcept;
+	bool LookupSaveDataNameTagEntry(uint8_t preferredIdx, const std::string& expectedTagUtf8,
+	                                uint8_t& resolvedIdxOut, std::array<uint8_t, 60>& kcOut, std::string& tagUtf8Out) noexcept;
+	void WriteLocalCssSlotNameTagUtf16Be(int slotIdx, const std::string& utf8) noexcept;
+	bool RestoreRememberedNameTagToCssSlot(int slotIdx) noexcept;
+	void SnapshotLocalKeyConfigAndNameTagForMatch(int localCssSlot, bool projectForNetplay,
+	                                              bool& hasKcOut, std::array<uint8_t, 60>& kcOut, std::string& tagOut) noexcept;
 	uint32_t SnapshotGameplayState(std::string& descOut);
 	MatchSetup BuildSetupFromHandover(const BrawlOnlineCore::MatchHandover& ho);
 	void RecordMatchResultFromGuestLocked() noexcept;

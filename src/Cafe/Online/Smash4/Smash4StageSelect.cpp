@@ -1117,18 +1117,7 @@ namespace Smash4Online
 			std::array<uint8_t, 60> liveKc{};
 			std::string liveTag;
 			bool hasKc = false;
-			{
-				std::lock_guard lk(g_mtx);
-				if (g_testKeyConfigOverride) { hasKc = true; liveKc = g_testKeyConfig; }
-			}
-			if (!hasKc)
-			{
-				hasKc = ReadLocalCssKeyConfig(liveKc, liveTag);
-				std::lock_guard lk(g_mtx);
-				g_hasRememberedKeyConfig = hasKc;
-				if (hasKc) g_rememberedKeyConfig = liveKc;
-				if (!liveTag.empty()) g_rememberedNameTag = liveTag;
-			}
+			SnapshotLocalKeyConfigAndNameTagForMatch(0, /*projectForNetplay=*/false, hasKc, liveKc, liveTag);
 			MatchSetup s{};
 			uint8_t fid = g_rememberedFighterId;
 			uint8_t cid = g_rememberedCostumeId;

@@ -552,10 +552,13 @@ namespace Smash4Online::Detail
 				: SnapshotLiveLocalPortColor(localCssSlot, g_onCssLive);
 			pkt.reserved[0] = ForGloryOnline::Hygiene::PackS4cpCtrlAndPortColor(
 				localIsGc, localPortCol, pkt.reserved[1]);
-			if (pkt.hasKeyConfig)
-				std::memcpy(pkt.keyConfig, ps.keyConfig.data(), 60);
-			const std::string& cpName = !ps.displayName.empty() ? ps.displayName : ps.nametag;
-			std::strncpy(pkt.nametag, cpName.c_str(), sizeof(pkt.nametag) - 1);
+			std::string outTag = ps.nametag;
+#if defined(ENABLE_4GLORY_PLUGIN)
+			outTag = smash4_online::filter_synced_custom_nametag(outTag);
+#endif
+			ForGloryOnline::Hygiene::PackS4cpNameTagAndKeyConfig(
+				ps.hasKeyConfig, ps.keyConfig, outTag,
+				pkt.hasKeyConfig, pkt.keyConfig, pkt.nametag);
 		}
 		std::lock_guard slk(g_s4cpMtx);
 		if (!g_s4cpSock.IsOpen() || g_s4cpRemotes.empty())
@@ -642,6 +645,9 @@ namespace Smash4Online::Detail
 			g_charPickPeerFighter = 0xFFu;
 			g_charPickPeerCostume = 0u;
 			g_charPickPeerPortColor = 0xFFu;
+			g_charPickPeerHasKeyConfig = false;
+			g_charPickPeerKeyConfig.fill(0);
+			g_charPickPeerNametag.clear();
 			g_charPickPeerName = peerName;
 			g_rankedOpponentName = peerName;
 			g_charPickDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
@@ -954,21 +960,36 @@ namespace Smash4Online::Detail
 								: 0u;
 						g_s4cpTeardown.OnPeerTerminal(rx.slot, peerAckMask);
 						const uint8_t peerPortCol = ForGloryOnline::Hygiene::UnpackS4cpPortColor(rx.reserved[0], rx.reserved[1]);
+						bool peerHasKc = false;
+						std::array<uint8_t, 60> peerKc{};
+						std::string peerCustomTag;
+						ForGloryOnline::Hygiene::UnpackS4cpNameTagAndKeyConfig(
+							rx.hasKeyConfig, rx.keyConfig, rx.nametag,
+							peerHasKc, peerKc, peerCustomTag);
+#if defined(ENABLE_4GLORY_PLUGIN)
+						peerCustomTag = smash4_online::filter_synced_custom_nametag(peerCustomTag);
+#endif
 						if (!g_charPickPeerLocked || g_charPickPeerFighter != rx.fighterId ||
 						    g_charPickPeerCostume != rx.costumeId ||
-						    g_charPickPeerPortColor != peerPortCol)
+						    g_charPickPeerPortColor != peerPortCol ||
+						    g_charPickPeerHasKeyConfig != peerHasKc ||
+						    g_charPickPeerKeyConfig != peerKc ||
+						    g_charPickPeerNametag != peerCustomTag)
 						{
 							g_charPickPeerLocked = true;
 							g_charPickPeerFighter = rx.fighterId;
 							g_charPickPeerCostume = rx.costumeId;
 							g_charPickPeerPortColor = peerPortCol;
-							rx.nametag[sizeof(rx.nametag) - 1] = '\0';
-							if (rx.nametag[0] != '\0')
-								g_charPickPeerName = rx.nametag;
+							g_charPickPeerHasKeyConfig = peerHasKc;
+							g_charPickPeerKeyConfig = peerKc;
+							g_charPickPeerNametag = peerCustomTag;
+							if (g_charPickPeerName.empty() && !peerCustomTag.empty())
+								g_charPickPeerName = peerCustomTag;
 							peerChanged = true;
-							cemuLog_log(LogType::Force, "[Smash4S4CP] Peer slot={} LOCKED fighter={} costume={} portCol={}",
+							cemuLog_log(LogType::Force, "[Smash4S4CP] Peer slot={} LOCKED fighter={} costume={} portCol={} kc={} tag='{}'",
 								rx.slot, rx.fighterId, rx.costumeId,
-								(g_charPickPeerPortColor != 0xFFu) ? static_cast<int>(g_charPickPeerPortColor) : -1);
+								(g_charPickPeerPortColor != 0xFFu) ? static_cast<int>(g_charPickPeerPortColor) : -1,
+								peerHasKc ? 1 : 0, peerCustomTag);
 						}
 					}
 				}
@@ -981,6 +1002,27 @@ namespace Smash4Online::Detail
 		}
 
 		bool autoLock = false;
+		bool needAutoLockSnap = false;
+		int autoLockCssSlot = 0;
+		{
+			std::lock_guard lk(g_mtx);
+			if (!g_charPickMyLocked && now >= deadline)
+			{
+				const int mySlot = std::clamp(g_charPickHandover.localSlot, 0, 7);
+				autoLockCssSlot = (g_inRoomSessionMode && mySlot >= 0 && mySlot < 8) ? mySlot : 0;
+				needAutoLockSnap = true;
+			}
+		}
+		bool autoHasKc = false;
+		std::array<uint8_t, 60> autoKc{};
+		std::string autoTag;
+		if (needAutoLockSnap)
+		{
+			SnapshotLocalKeyConfigAndNameTagForMatch(autoLockCssSlot, /*projectForNetplay=*/true, autoHasKc, autoKc, autoTag);
+#if defined(ENABLE_4GLORY_PLUGIN)
+			autoTag = smash4_online::filter_synced_custom_nametag(autoTag);
+#endif
+		}
 		bool bothLockedNow = false;
 		bool peerTimedOut = false;
 		bool wasRankedCharPick = false;
@@ -998,6 +1040,9 @@ namespace Smash4Online::Detail
 				g_activeSetup.players[mySlot].fighterId = (g_rememberedFighterId != 0xFFu) ? g_rememberedFighterId : 4u;
 				g_activeSetup.players[mySlot].costumeId = g_rememberedCostumeId;
 				g_activeSetup.players[mySlot].portColor = snappedPortCol;
+				g_activeSetup.players[mySlot].hasKeyConfig = autoHasKc;
+				g_activeSetup.players[mySlot].keyConfig = autoHasKc ? autoKc : std::array<uint8_t, 60>{};
+				g_activeSetup.players[mySlot].nametag = autoTag;
 				autoLock = true;
 			}
 			if (g_charPickMyLocked && !g_charPickPeerLocked && now >= peerDeadline)
@@ -1006,6 +1051,9 @@ namespace Smash4Online::Detail
 				g_charPickActive = false;
 				g_charPickMyLocked = false;
 				g_charPickPeerLocked = false;
+				g_charPickPeerHasKeyConfig = false;
+				g_charPickPeerKeyConfig.fill(0);
+				g_charPickPeerNametag.clear();
 				g_onlineCssLock = false;
 				g_hasActiveHandover = false;
 				g_activeHandover = {};
@@ -1070,6 +1118,11 @@ namespace Smash4Online::Detail
 						g_activeSetup.players[p.slot].fighterId = g_charPickPeerFighter;
 						g_activeSetup.players[p.slot].costumeId = g_charPickPeerCostume;
 						g_activeSetup.players[p.slot].portColor = g_charPickPeerPortColor;
+						g_activeSetup.players[p.slot].hasKeyConfig = g_charPickPeerHasKeyConfig;
+						g_activeSetup.players[p.slot].keyConfig = g_charPickPeerHasKeyConfig
+							? g_charPickPeerKeyConfig
+							: std::array<uint8_t, 60>{};
+						g_activeSetup.players[p.slot].nametag = g_charPickPeerNametag;
 						break;
 					}
 				}
@@ -1080,6 +1133,9 @@ namespace Smash4Online::Detail
 				g_charPickActive = false;
 				g_charPickMyLocked = false;
 				g_charPickPeerLocked = false;
+				g_charPickPeerHasKeyConfig = false;
+				g_charPickPeerKeyConfig.fill(0);
+				g_charPickPeerNametag.clear();
 				g_onlineCssLock = false;
 			}
 			for (int k = 0; k < 3; ++k)
