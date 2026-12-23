@@ -31,6 +31,12 @@ namespace Smash4Online::Detail
 			return "Stage Select";
 		if (ss.decidedStage != 0xFFFF)
 			return "Stage selected!";
+		if (ss.anyonePicks)
+		{
+			if (ss.isDoubles)
+				return "2v2 - Pick a Stage";
+			return ss.freePickAllStages ? "Direct 1v1 - Pick a Stage" : "Anyone Picks";
+		}
 		char buf[64]{};
 		const char* actor = (ss.actorSlot == 1) ? "P2" : "P1";
 		if (ss.type == BrawlOnlineCore::StageStepType::Strike)
@@ -99,7 +105,7 @@ namespace Smash4Online::Detail
 			if (!memory_isAddressRangeAccessible(entry, 16u))
 				break;
 			const uint8_t uiStageId = ReadU8(entry);
-			const bool isLegal = ss.active && IsStageInList(ss.selectable, uiStageId);
+			const bool isLegal = ss.active && (ss.freePickAllStages || IsStageInList(ss.selectable, uiStageId));
 			std::memset(memory_getPointerFromVirtualOffset(lockHandleVa), 0, 8);
 			PoyoBridge::CallGuest(ctx, kVaLumenMcGetChild, entry + 4u, lockHandleVa, kVaStrLock);
 			if (ReadBE32(lockHandleVa) != 0u)
@@ -117,6 +123,8 @@ namespace Smash4Online::Detail
 
 	bool IsOmegaAllowedForStage(const BrawlOnlineCore::StageSetupView& ss, uint8_t stageId) noexcept
 	{
+		if (ss.freePickAllStages)
+			return true;
 		return ss.alternateStages && IsStageInList(ss.omegaStages, stageId);
 	}
 
@@ -126,6 +134,12 @@ namespace Smash4Online::Detail
 			return "Stage Select";
 		if (ss.decidedStage != 0xFFFF)
 			return "Stage Selected!";
+		if (ss.anyonePicks)
+		{
+			if (ss.isDoubles)
+				return "2v2 - Pick a Stage";
+			return ss.freePickAllStages ? "Direct 1v1 - Pick a Stage" : "Anyone Picks";
+		}
 		char buf[64]{};
 		const char* actor = (ss.actorSlot == 1) ? "P2" : "P1";
 		if (ss.type == BrawlOnlineCore::StageStepType::Strike)
@@ -161,6 +175,13 @@ namespace Smash4Online::Detail
 	                          std::string& outTimer)
 	{
 		const std::string baseTitle = FormatSssBarTitle(ss);
+		if (ss.active && ss.anyonePicks)
+		{
+			FormatAnyonePicksHeaderSlots(
+				ss.isDoubles, ss.freePickAllStages, ss.decidedStage != 0xFFFF, Is4xmSssCompactHeader(),
+				outTitle, outTimer);
+			return;
+		}
 		const std::string rawTimer = (ss.active && ss.decidedStage == 0xFFFF)
 			? (std::to_string(ss.seconds) + "s")
 			: "1v1";
@@ -177,6 +198,132 @@ namespace Smash4Online::Detail
 		}
 		outTitle = baseTitle;
 		outTimer = rawTimer;
+	}
+
+	void SampleLocalSssCursorFromGuest(uint32_t sssThis) noexcept
+	{
+		// Verified USA v304 cross_f.rpx StageSelectScene offsets:
+		//   *(sssThis + 0x160) = CursorObj* (0x022462A8, 0x022448E8, 0x022451A8)
+		//     +0x08 = cursorMode (0=Normal, 1=Omega, 2=MyMusic; 0x0298C948 / 0x022453D8)
+		//     +0x10 = cursorX (f32 in 0..1920; 0x0298C724 / 0x03301E2C)
+		//     +0x14 = cursorY (f32 in 0..1080; 0x0298C724 / 0x03301E34)
+		//   *(sssThis + 0x18C) = pageIndex (u32 0..2: Normal / Extra / Custom; 0x02245168 / 0x02245690)
+		if (sssThis < 0x10000000u || !memory_isAddressRangeAccessible(sssThis + 0x160u, 0x30u))
+			return;
+		const uint32_t pageIdx = ReadBE32(sssThis + 0x18Cu);
+		g_s4ssLocalCursorPage.store((pageIdx <= 2u) ? static_cast<uint8_t>(pageIdx) : 0xFFu, std::memory_order_relaxed);
+
+		const uint32_t cursorPtr = ReadBE32(sssThis + 0x160u);
+		if (cursorPtr < 0x10000000u || !memory_isAddressRangeAccessible(cursorPtr + 0x08u, 0x10u))
+			return;
+		const uint32_t cursorMode = ReadBE32(cursorPtr + 0x08u);
+		g_s4ssLocalIsOmega.store((cursorMode == 1u) ? 1u : 0u, std::memory_order_relaxed);
+
+		const float cx = ReadBEFloat(cursorPtr + 0x10u);
+		const float cy = ReadBEFloat(cursorPtr + 0x14u);
+		const int16_t encX = EncodeSssCursorCoord(cx, kSssLumenWidth);
+		const int16_t encY = EncodeSssCursorCoord(cy, kSssLumenHeight);
+		if (encX >= 0 && encY >= 0 && !(encX == 0 && encY == 0))
+		{
+			g_s4ssLocalCursorX.store(encX, std::memory_order_relaxed);
+			g_s4ssLocalCursorY.store(encY, std::memory_order_relaxed);
+			g_s4ssLocalCursorValid.store(true, std::memory_order_release);
+		}
+	}
+
+	bool ShouldFinishOnlineStageStrikeNow(uint16_t& outStage, int8_t& outForm) noexcept
+	{
+		if (g_sssAnyonePicksActive.load(std::memory_order_acquire))
+		{
+			std::lock_guard lk(g_mtx);
+			if (g_sssAnyonePicksCoord.active && g_sssAnyonePicksCoord.decided && g_sssAnyonePicksCoord.readyToFinish)
+			{
+				outStage = g_sssAnyonePicksCoord.decidedStage;
+				outForm = static_cast<int8_t>(g_sssAnyonePicksCoord.decidedForm);
+				return true;
+			}
+			return false;
+		}
+		const auto ss = BrawlOnlineCore::StageSetupCurrent();
+		if (ss.active && ss.decidedStage != 0xFFFFu)
+		{
+			outStage = ss.decidedStage;
+			outForm = -1;
+			return true;
+		}
+		return false;
+	}
+
+	static void SubmitAnyonePicksLocalPick(PoyoBridge::GuestHookContext& ctx,
+	                                       uint32_t sssThis,
+	                                       uint8_t rawStageId,
+	                                       uint8_t stageForm) noexcept
+	{
+		uint8_t concreteStage = rawStageId;
+		bool wasRandom = false;
+		if (concreteStage == 0u)
+		{
+			wasRandom = true;
+			std::lock_guard lk(g_mtx);
+			if (!g_directRandomStagePool.IsInitialized())
+				g_directRandomStagePool.Init(g_activeSetup.matchSeed, {}, Is4xmSssCompactHeader());
+			concreteStage = g_directRandomStagePool.DrawNext();
+		}
+		if (concreteStage == 0u || concreteStage == 0xFFu)
+		{
+			PlayUiSfx(ctx, 3u);
+			return;
+		}
+
+		bool accepted = false;
+		bool hostDecidedNow = false;
+		bool hostReadyNow = false;
+		uint8_t pickedBy = 0u;
+		uint8_t effForm = (stageForm != 0u) ? 1u : 0u;
+		{
+			std::lock_guard lk(g_mtx);
+			accepted = g_sssAnyonePicksCoord.SubmitLocalPick(concreteStage, effForm);
+			if (accepted && g_sssAnyonePicksCoord.isHost && g_sssAnyonePicksCoord.decided)
+			{
+				hostDecidedNow = true;
+				hostReadyNow = g_sssAnyonePicksCoord.readyToFinish;
+				pickedBy = g_sssAnyonePicksCoord.pickedBySlot;
+				g_activeSetup.stageForm = g_sssAnyonePicksCoord.decidedForm;
+			}
+		}
+		if (!accepted)
+			return;
+
+		PlayUiSfx(ctx, 1u);
+		if (hostDecidedNow)
+		{
+			(void)BrawlOnlineCore::StageSetupForceDecided(pickedBy, concreteStage);
+			SendS4ssPacket();
+			SendS4ssPacket();
+			const auto next = BrawlOnlineCore::StageSetupCurrent();
+			std::string title;
+			std::string timer;
+			FormatSssHeaderSlots(next, title, timer);
+			UpdateSssHeaderNative(ctx, sssThis, next);
+			{
+				std::lock_guard lk(g_mtx);
+				g_sssLastHeaderText = title;
+				g_sssLastTimerText = timer;
+			}
+			cemuLog_log(LogType::Force, "[Smash4Online] AnyonePicks Host latched stage={} [{}] form={} random={} readyNow={}",
+				static_cast<unsigned>(concreteStage), Smash4StageShortName(concreteStage),
+				static_cast<unsigned>(effForm), wasRandom ? 1 : 0, hostReadyNow ? 1 : 0);
+			if (hostReadyNow)
+				FinishOnlineStageStrike(concreteStage, static_cast<int8_t>(effForm));
+		}
+		else
+		{
+			SendS4ssPacket();
+			SendS4ssPacket();
+			cemuLog_log(LogType::Force, "[Smash4Online] AnyonePicks Guest proposed stage={} [{}] form={} random={} (awaiting Host kFlagDecided)",
+				static_cast<unsigned>(concreteStage), Smash4StageShortName(concreteStage),
+				static_cast<unsigned>(effForm), wasRandom ? 1 : 0);
+		}
 	}
 
 	void UpdateSssHeaderNative(PoyoBridge::GuestHookContext& ctx, uint32_t sssThis, const BrawlOnlineCore::StageSetupView& ss) noexcept
@@ -219,7 +366,7 @@ namespace Smash4Online::Detail
 		ctx.gpr[5] = savedR5;
 	}
 
-	void FinishOnlineStageStrike(uint16_t decidedStage)
+	void FinishOnlineStageStrike(uint16_t decidedStage, int8_t decidedStageForm)
 	{
 		if (!g_inOnlineStageStrike.exchange(false, std::memory_order_acq_rel))
 			return;
@@ -231,11 +378,17 @@ namespace Smash4Online::Detail
 			ForGloryOnline::Extensions::SetRankedSssEngaged(false);
 		}
 #endif
-		// Courtesy burst before closing UDP socket so the peer never misses the final deciding strike!
+		// Courtesy burst before closing UDP socket so the peer never misses the final deciding packet!
 		for (int k = 0; k < 3; ++k)
 			SendS4ssPacket();
 		g_pendingEnterStageSelect.store(false, std::memory_order_release);
 		g_sssLocksDirty.store(false, std::memory_order_release);
+		g_sssAnyonePicksActive.store(false, std::memory_order_release);
+		g_sssPendingRandomTrigger.store(false, std::memory_order_release);
+		g_s4ssLocalCursorValid.store(false, std::memory_order_release);
+		g_s4ssLocalCursorX.store(-1, std::memory_order_relaxed);
+		g_s4ssLocalCursorY.store(-1, std::memory_order_relaxed);
+		g_s4ssLocalCursorPage.store(0xFFu, std::memory_order_relaxed);
 		// CRITICAL: Always close "S4SS" UDP socket BEFORE GekkoNet binds ho.localPort!
 		CloseS4ssSocket();
 		ClearMsbtOverride("MmelRule_36");
@@ -252,6 +405,7 @@ namespace Smash4Online::Detail
 		const auto ssNow = BrawlOnlineCore::StageSetupCurrent();
 		{
 			std::lock_guard lk(g_mtx);
+			g_sssAnyonePicksCoord.Clear();
 			hasHo = g_hasPendingNetHandover;
 			if (hasHo)
 			{
@@ -261,12 +415,15 @@ namespace Smash4Online::Detail
 				g_hasActiveHandover = true;
 			}
 			g_activeSetup.stageId = static_cast<uint8_t>(decidedStage);
+			if (decidedStageForm >= 0)
+				g_activeSetup.stageForm = (decidedStageForm != 0) ? 1u : 0u;
 			if (!IsOmegaAllowedForStage(ssNow, static_cast<uint8_t>(decidedStage & 0xFFu)))
 				g_activeSetup.stageForm = 0u;
 			setup = g_activeSetup;
 		}
-		cemuLog_log(LogType::Force, "[Smash4Online] Stage Strike COMPLETE -> decidedStage={} [{}] (hasNetHandover={}) — launching match!",
-			decidedStage, Smash4StageShortName(static_cast<uint8_t>(decidedStage)), hasHo ? 1 : 0);
+		cemuLog_log(LogType::Force, "[Smash4Online] Stage Strike COMPLETE -> decidedStage={} [{}] form={} (hasNetHandover={}) - launching match!",
+			decidedStage, Smash4StageShortName(static_cast<uint8_t>(decidedStage)),
+			static_cast<unsigned>(setup.stageForm), hasHo ? 1 : 0);
 
 		if (hasHo)
 		{
@@ -387,7 +544,7 @@ namespace Smash4Online::Detail
 				cemuLog_log(LogType::Force, "[Smash4Online] StageParamMgr::getMaxPlayers queried uiStageId={}", uiStageId);
 		}
 		const auto ss = BrawlOnlineCore::StageSetupCurrent();
-		if (!ss.active)
+		if (!ss.active || ss.freePickAllStages)
 			return PoyoBridge::GuestHookAction::RunOriginal;
 		const bool isLegal = (uiStageId < 256u) && IsStageInList(ss.selectable, static_cast<uint8_t>(uiStageId));
 		ctx.gpr[3] = isLegal ? 8u : 0u;
@@ -411,11 +568,18 @@ namespace Smash4Online::Detail
 		g_s4ssLocalHoverStage.store(static_cast<uint8_t>(uiStageId & 0xFFu), std::memory_order_relaxed);
 		g_s4ssLocalIsOmega.store(isNormal == 0u ? 1u : 0u, std::memory_order_relaxed);
 		const auto ss = BrawlOnlineCore::StageSetupCurrent();
+		if (ss.active && ss.freePickAllStages)
+		{
+			const bool ok = ss.myTurn && (uiStageId < 255u);
+			ctx.gpr[3] = ok ? 1u : 0u;
+			return PoyoBridge::GuestHookAction::Return;
+		}
 		const bool allowForm = (isNormal != 0u) ||
 			((uiStageId < 256u) && IsOmegaAllowedForStage(ss, static_cast<uint8_t>(uiStageId)));
 		const bool isDsr = (uiStageId < 256u) && IsStageInList(ss.dsrLocked, static_cast<uint8_t>(uiStageId));
+		const bool isRandomInAnyone = ss.anyonePicks && (uiStageId == 0u);
 		const bool ok = ss.active && ss.myTurn && allowForm && !isDsr &&
-		                (uiStageId < 256u) && IsStageInList(ss.selectable, static_cast<uint8_t>(uiStageId));
+		                (isRandomInAnyone || ((uiStageId < 256u) && IsStageInList(ss.selectable, static_cast<uint8_t>(uiStageId))));
 		ctx.gpr[3] = ok ? 1u : 0u;
 		return PoyoBridge::GuestHookAction::Return;
 	}
@@ -438,6 +602,34 @@ namespace Smash4Online::Detail
 		const auto ss = BrawlOnlineCore::StageSetupCurrent();
 		if (!ss.active)
 			return PoyoBridge::GuestHookAction::RunOriginal;
+		uint16_t readyStage = 0xFFFFu;
+		int8_t readyForm = -1;
+		if (ShouldFinishOnlineStageStrikeNow(readyStage, readyForm))
+		{
+			FinishOnlineStageStrike(readyStage, readyForm);
+			return PoyoBridge::GuestHookAction::Return;
+		}
+		if (ss.anyonePicks)
+		{
+			const bool isRandomTile = (stageId == 0u);
+			const bool allowStage = ss.freePickAllStages
+				? (stageId < 255u)
+				: (isRandomTile || IsStageInList(ss.selectable, stageId));
+			const bool allowForm = (isNormal != 0u) || ss.freePickAllStages ||
+			                       (isRandomTile ? ss.alternateStages : IsOmegaAllowedForStage(ss, stageId));
+			if (!allowStage || !allowForm)
+			{
+				{
+					std::lock_guard lk(g_mtx);
+					++g_sssIllegalClickRejects;
+				}
+				PlayUiSfx(ctx, 3u);
+				return PoyoBridge::GuestHookAction::Return;
+			}
+			const uint8_t pickedForm = (isNormal == 0u) ? 1u : 0u;
+			SubmitAnyonePicksLocalPick(ctx, sssThis, stageId, pickedForm);
+			return PoyoBridge::GuestHookAction::Return;
+		}
 		if (ss.decidedStage != 0xFFFF)
 		{
 			FinishOnlineStageStrike(ss.decidedStage);
@@ -507,7 +699,7 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
-	void HideSssNativeChrome(PoyoBridge::GuestHookContext& ctx, uint32_t sssThis, bool hideWholeBtnGroup) noexcept
+	void HideSssNativeChrome(PoyoBridge::GuestHookContext& ctx, uint32_t sssThis, bool hideWholeBtnGroup, bool hideRuleOn4xm = false) noexcept
 	{
 		++g_sssBottomBarHiddenCount;
 		const bool hideSssNow = (g_sssBottomBarHiddenCount <= 30u || (g_sssBottomBarHiddenCount % 15u) == 0u);
@@ -557,7 +749,7 @@ namespace Smash4Online::Detail
 			PoyoBridge::CallGuest(ctx, kVaLayoutGetMovieClip, layoutUi, rootHandleVa, childNameVa);
 			if (ReadBE32(rootHandleVa) != 0u)
 			{
-				const bool hideRuleSlot = hideWholeBtnGroup && Is4xmSssCompactHeader();
+				const bool hideRuleSlot = (hideWholeBtnGroup || hideRuleOn4xm) && Is4xmSssCompactHeader();
 				static constexpr const char* kRetNames[3] = { "return_btn", "return_btn_2", "rule" };
 				const size_t hideCount = hideRuleSlot ? 3u : 2u;
 				for (size_t i = 0u; i < hideCount; ++i)
@@ -596,12 +788,13 @@ namespace Smash4Online::Detail
 					std::lock_guard lk(g_mtx);
 					g_currentScene = "StageSelectScene";
 				}
+				SampleLocalSssCursorFromGuest(sssThis);
 				// Belt-and-suspenders: keep Smash 4's "B Go Back (Hold)" hidden across intro
 				// timeline ticks while letting RankedSssPlugin manage btn_group & title_group.
 				HideSssNativeChrome(ctx, sssThis, /*hideWholeBtnGroup=*/false);
 				if (PumpS4ssSocket())
 					g_sssPendingSfx.store(1, std::memory_order_release);
-				if ((++g_s4ssFrameTick % 4u) == 0u)
+				if ((++g_s4ssFrameTick % 3u) == 0u)
 					SendS4ssPacket();
 				const auto ssNow = BrawlOnlineCore::StageSetupCurrent();
 				if (ssNow.active && ssNow.decidedStage != 0xFFFF)
@@ -623,32 +816,59 @@ namespace Smash4Online::Detail
 			g_currentScene = "StageSelectScene";
 		}
 
-		// Hide Smash 4's vanilla bottom bar & "B Go Back (Hold)" button natively on StageSelectScene!
-		// Verified against StageSelectScene::onSetupLayout (gen304 shard_0026:17306-17405):
-		//   layoutUi = *(sssThis + 0x214);
-		//   LayoutWrapper::getMovieClip (0x0309A0B4)(layoutUi, &outHandle, name) -> LumenMC::setVisible(&outHandle, 0) -> release.
-		HideSssNativeChrome(ctx, sssThis, /*hideWholeBtnGroup=*/true);
+		SampleLocalSssCursorFromGuest(sssThis);
+
+		auto ss = BrawlOnlineCore::StageSetupCurrent();
+		// In Direct 1v1 freePickAllStages mode, hide ONLY return_btn / return_btn_2 / btn_group_mymusic
+		// (and title_group/rule on 4xM) while preserving native btn_group (X Omega toggle, page turns, Random).
+		HideSssNativeChrome(ctx, sssThis, /*hideWholeBtnGroup=*/!ss.freePickAllStages, /*hideRuleOn4xm=*/ss.freePickAllStages);
 
 		if (PumpS4ssSocket())
 		{
 			g_sssLocksDirty.store(true, std::memory_order_release);
 			g_sssPendingSfx.store(1, std::memory_order_release);
 		}
-		if ((++g_s4ssFrameTick % 4u) == 0u)
+
+		bool hostAwaitingAck = false;
+		if (ss.anyonePicks)
+		{
+			if (g_sssPendingRandomTrigger.exchange(false, std::memory_order_acq_rel))
+			{
+				const uint8_t curOmega = g_s4ssLocalIsOmega.load(std::memory_order_relaxed);
+				const uint8_t form = (curOmega != 0u && (ss.freePickAllStages || ss.alternateStages)) ? 1u : 0u;
+				SubmitAnyonePicksLocalPick(ctx, sssThis, 0u, form);
+				if (!g_inOnlineStageStrike.load(std::memory_order_acquire))
+					return PoyoBridge::GuestHookAction::RunOriginal;
+			}
+			{
+				std::lock_guard lk(g_mtx);
+				if (g_sssAnyonePicksCoord.active && g_sssAnyonePicksCoord.isHost &&
+				    g_sssAnyonePicksCoord.decided && !g_sssAnyonePicksCoord.readyToFinish)
+				{
+					(void)g_sssAnyonePicksCoord.TickHostAckWait();
+					hostAwaitingAck = !g_sssAnyonePicksCoord.readyToFinish;
+				}
+			}
+		}
+
+		const uint32_t sendCadence = hostAwaitingAck ? 2u : 3u;
+		if ((++g_s4ssFrameTick % sendCadence) == 0u)
 			SendS4ssPacket();
 
-		auto ss = BrawlOnlineCore::StageSetupCurrent();
+		ss = BrawlOnlineCore::StageSetupCurrent();
 		if (!ss.active)
 			return PoyoBridge::GuestHookAction::RunOriginal;
 
-		if (ss.decidedStage != 0xFFFF)
+		uint16_t readyStage = 0xFFFFu;
+		int8_t readyForm = -1;
+		if (ShouldFinishOnlineStageStrikeNow(readyStage, readyForm))
 		{
-			FinishOnlineStageStrike(ss.decidedStage);
+			FinishOnlineStageStrike(readyStage, readyForm);
 			return PoyoBridge::GuestHookAction::RunOriginal;
 		}
 
-		// Enforce turn timeout on both local and remote turns so Stage Select can never deadlock!
-		if (ss.myTurn && ss.seconds == 0 && !ss.selectable.empty())
+		// Enforce turn timeout on Ranked / turn-based strikes only (never in Direct / Anyone-Picks!).
+		if (!ss.anyonePicks && ss.myTurn && ss.seconds == 0 && !ss.selectable.empty())
 		{
 			g_sssPeerTimeoutFrames = 0u;
 			const uint8_t autoStage = ss.selectable[0];
@@ -666,7 +886,7 @@ namespace Smash4Online::Detail
 				}
 			}
 		}
-		else if (!ss.myTurn && ss.seconds == 0)
+		else if (!ss.anyonePicks && !ss.myTurn && ss.seconds == 0)
 		{
 			if (++g_sssPeerTimeoutFrames >= 180u)
 			{
@@ -1029,21 +1249,63 @@ namespace Smash4Online
 	void EnterStageSelectForStrike(const MatchSetup& setup, int localPort,
 	                               const std::vector<uint16_t>& starters,
 	                               const std::vector<uint16_t>& counterpicks,
-	                               bool beginSetup)
+	                               bool beginSetup,
+	                               bool directAnyonePicks)
 	{
 		if (!BrawlOnlineCore::IsAvailable())
 			return;
 		EnsureBrawlOnlineCoreInit();
 		bool inRoom = false;
 		RoomRulesConfig rr{};
+		uint8_t remoteSlotMask = 0u;
+		std::string randomPoolSessionKey;
 		{
 			std::lock_guard lk(g_mtx);
 			inRoom = g_inRoomSessionMode;
 			rr = g_roomRules;
+			const auto& hoRef = g_hasPendingNetHandover ? g_pendingNetHandover : g_activeHandover;
+			if (g_hasPendingNetHandover || g_hasActiveHandover)
+			{
+				for (const auto& p : hoRef.players)
+				{
+					if (!p.isLocal && !p.isBot && p.slot >= 0 && p.slot < 4)
+						remoteSlotMask |= static_cast<uint8_t>(1u << p.slot);
+				}
+			}
+			else
+			{
+				for (int s = 0; s < 4; ++s)
+				{
+					if (s != localPort && setup.players[s].active && !setup.players[s].isCpu)
+						remoteSlotMask |= static_cast<uint8_t>(1u << s);
+				}
+			}
+			randomPoolSessionKey = !g_activeConnectCode.empty()
+				? ("direct:" + g_activeConnectCode)
+				: ("match:" + g_activeMatchId);
 		}
+		const bool effectiveDirectAnyone = directAnyonePicks && !inRoom;
+		const bool roomAnyonePicks = inRoom && (rr.stageChoice == 4u);
+		const bool isDoublesMatch = setup.teamBattle;
 		if (beginSetup)
 		{
-			if (inRoom && !rr.starters.empty())
+			if (effectiveDirectAnyone)
+			{
+				BrawlOnlineCore::StageSetupBeginCustom(
+					localPort, 0u,
+					starters, counterpicks,
+					{}, 0u, false, true, true, true, isDoublesMatch);
+			}
+			else if (roomAnyonePicks)
+			{
+				const auto& effStarters = !rr.starters.empty() ? rr.starters : starters;
+				const auto& effCps = !rr.counterpicks.empty() ? rr.counterpicks : counterpicks;
+				BrawlOnlineCore::StageSetupBeginCustom(
+					localPort, rr.bestOf == 1u ? 0u : rr.bestOf,
+					effStarters, effCps,
+					{}, 0u, false, true, true, true, isDoublesMatch);
+			}
+			else if (inRoom && !rr.starters.empty())
 			{
 				const bool isStrikeMode = (rr.stageChoice == 2u);
 				if (isStrikeMode)
@@ -1052,7 +1314,7 @@ namespace Smash4Online
 				BrawlOnlineCore::StageSetupBeginCustom(localPort, rr.bestOf == 1u ? 0u : rr.bestOf,
 					starters.empty() ? rr.starters : starters,
 					counterpicks.empty() ? rr.counterpicks : counterpicks,
-					effectiveStrikes, rr.bans, rr.dsr, rr.stageChoice == 4u, rr.alternateStages);
+					effectiveStrikes, rr.bans, rr.dsr, false, rr.alternateStages, false, isDoublesMatch);
 			}
 			else
 			{
@@ -1062,8 +1324,20 @@ namespace Smash4Online
 		if (setup.rankedMode)
 			BrawlOnlineCore::RankedOnStageSelect();
 		const auto ss = BrawlOnlineCore::StageSetupCurrent();
+		const bool isAnyonePicks = effectiveDirectAnyone || ss.anyonePicks;
 #if defined(ENABLE_4GLORY_PLUGIN)
-		MountRankedSssPluginForStrike(setup, localPort, inRoom, rr, ss, starters, counterpicks, beginSetup);
+		if (!ShouldMountRankedSssForStageSelect(effectiveDirectAnyone, isAnyonePicks, ss.freePickAllStages))
+		{
+			if (IsForGloryMode())
+			{
+				ForGloryOnline::Extensions::SetRankedSssEngaged(false);
+				ForGloryOnline::Extensions::ClearRankedSssSet();
+			}
+		}
+		else
+		{
+			MountRankedSssPluginForStrike(setup, localPort, inRoom, rr, ss, starters, counterpicks, beginSetup);
+		}
 		const bool rankedPluginOwnsHeader = IsForGloryMode() && ForGloryOnline::Extensions::IsRankedSssActive();
 #else
 		const bool rankedPluginOwnsHeader = false;
@@ -1080,8 +1354,42 @@ namespace Smash4Online
 			if (auto it = g_msbtOverrides.find("MmelStage_55"); it != g_msbtOverrides.end())
 				hdrSlot = it->second.slotIdx;
 		}
+		const std::vector<uint16_t>& randomPoolStages =
+			(inRoom && !rr.counterpicks.empty()) ? rr.counterpicks
+			: ((inRoom && !rr.starters.empty()) ? rr.starters
+			: (!counterpicks.empty() ? counterpicks : starters));
+		const bool is4xm = Is4xmSssCompactHeader();
+		std::string poolSig = randomPoolSessionKey + (inRoom ? "|room|" : "|direct|") + (is4xm ? "4xm|" : "van|");
+		for (uint16_t sid : randomPoolStages)
+			poolSig += std::to_string(sid) + ",";
+
+		// Lock StageSelectScene cursor control strictly to the single active local controller.
+		g_sssLockedPadSource.store(g_activeLocalSource.load(std::memory_order_acquire), std::memory_order_release);
+		g_sssLockedGcPort.store(g_activeLocalGcPort.load(std::memory_order_acquire), std::memory_order_release);
+		g_s4ssLocalCursorValid.store(false, std::memory_order_release);
+		g_s4ssLocalCursorX.store(-1, std::memory_order_relaxed);
+		g_s4ssLocalCursorY.store(-1, std::memory_order_relaxed);
+		g_s4ssLocalCursorPage.store(0xFFu, std::memory_order_relaxed);
+		g_sssPendingRandomTrigger.store(false, std::memory_order_release);
+		g_sssAnyonePicksActive.store(isAnyonePicks, std::memory_order_release);
+
 		{
 			std::lock_guard lk(g_mtx);
+			g_sssStartNeedRelease = true;
+			g_sssPrevPlusHeld = true;
+			if (isAnyonePicks)
+			{
+				g_sssAnyonePicksCoord.Reset(static_cast<uint8_t>(std::clamp(localPort, 0, 3)), remoteSlotMask);
+				if (g_directRandomStagePoolKey != poolSig || !g_directRandomStagePool.IsInitialized())
+				{
+					g_directRandomStagePool.Init(setup.matchSeed, randomPoolStages, is4xm);
+					g_directRandomStagePoolKey = poolSig;
+				}
+			}
+			else
+			{
+				g_sssAnyonePicksCoord.Clear();
+			}
 			g_activeSetup = setup;
 			g_sssSceneThis = 0;
 			g_sssIconGridPtr = 0;
@@ -1101,8 +1409,9 @@ namespace Smash4Online
 		g_sssLocksDirty.store(true, std::memory_order_release);
 		TransitionPhase(MatchLifecyclePhase::StageStriking);
 		g_pendingEnterStageSelect.store(true, std::memory_order_release);
-		cemuLog_log(LogType::Force, "[Smash4Online] EnterStageSelectForStrike (localPort={}, starters={}, counterpicks={}) -> armed State::StageStriking",
-			localPort, starters.size(), counterpicks.size());
+		cemuLog_log(LogType::Force, "[Smash4Online] EnterStageSelectForStrike (localPort={}, starters={}, counterpicks={}, directAnyone={}, freePickAll={}, remoteMask=0x{:x}) -> armed State::StageStriking",
+			localPort, starters.size(), counterpicks.size(), effectiveDirectAnyone ? 1 : 0,
+			ss.freePickAllStages ? 1 : 0, static_cast<unsigned>(remoteSlotMask));
 	}
 
 	void StageSetupBegin(int localPort, const std::vector<uint16_t>& starters,
@@ -1193,6 +1502,16 @@ namespace Smash4Online
 		CloseS4ssSocket();
 		g_inOnlineStageStrike.store(false, std::memory_order_release);
 		g_pendingEnterStageSelect.store(false, std::memory_order_release);
+		g_sssAnyonePicksActive.store(false, std::memory_order_release);
+		g_sssPendingRandomTrigger.store(false, std::memory_order_release);
+		g_s4ssLocalCursorValid.store(false, std::memory_order_release);
+		g_s4ssLocalCursorX.store(-1, std::memory_order_relaxed);
+		g_s4ssLocalCursorY.store(-1, std::memory_order_relaxed);
+		g_s4ssLocalCursorPage.store(0xFFu, std::memory_order_relaxed);
+		{
+			std::lock_guard lk(g_mtx);
+			g_sssAnyonePicksCoord.Clear();
+		}
 		ClearMsbtOverride("MmelRule_36");
 		ClearMsbtOverride("MmelStage_55");
 		if (BrawlOnlineCore::IsAvailable())

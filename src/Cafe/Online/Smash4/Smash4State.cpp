@@ -505,6 +505,19 @@ namespace Smash4Online::Detail
 	std::array<RemoteSssHover, 4> g_s4ssRemoteHover{};
 	std::atomic<uint8_t> g_s4ssLocalHoverStage{ 0xFF };
 	std::atomic<uint8_t> g_s4ssLocalIsOmega{ 0 };
+	std::atomic<bool> g_s4ssLocalCursorValid{ false };
+	std::atomic<int16_t> g_s4ssLocalCursorX{ -1 };
+	std::atomic<int16_t> g_s4ssLocalCursorY{ -1 };
+	std::atomic<uint8_t> g_s4ssLocalCursorPage{ 0xFF };
+	std::atomic<bool> g_sssAnyonePicksActive{ false };
+	std::atomic<bool> g_sssPendingRandomTrigger{ false };
+	std::atomic<uint8_t> g_sssLockedPadSource{ 0 };
+	std::atomic<uint32_t> g_sssLockedGcPort{ 0 };
+	bool g_sssStartNeedRelease = true;
+	bool g_sssPrevPlusHeld = false;
+	AnyonePicksCoordinator g_sssAnyonePicksCoord{};
+	SeededRandomStagePool g_directRandomStagePool{};
+	std::string g_directRandomStagePoolKey{};
 	uint32_t g_s4ssFrameTick = 0;
 
 

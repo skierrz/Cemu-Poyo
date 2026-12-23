@@ -668,6 +668,8 @@ namespace ForGloryOnline::CoreBackend
 			v.game = g_stage.game;
 			v.anyonePicks = g_stage.anyonePicks;
 			v.alternateStages = g_stage.alternateStages;
+			v.freePickAllStages = g_stage.freePickAllStages;
+			v.isDoubles = g_stage.isDoubles || g_stage.teamsPlan.valid;
 			v.omegaStages = g_stage.omegaStages;
 			v.struck = g_stage.struck;
 			v.decidedStage = g_stage.decidedStage;
@@ -689,13 +691,21 @@ namespace ForGloryOnline::CoreBackend
 				v.type = BrawlOnlineCore::StageStepType::None;
 				return v;
 			}
-			const auto nowSteady = std::chrono::steady_clock::now();
-			const int64_t elapsedSec = (g_stage.stepStartSteady.time_since_epoch().count() != 0)
-				? std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::seconds>(nowSteady - g_stage.stepStartSteady).count())
-				: 0;
-			const int64_t remSec = static_cast<int64_t>(g_stage.stepTimeoutSeconds) - elapsedSec;
-			v.seconds = static_cast<uint8_t>(std::clamp<int64_t>(remSec, 0, 255));
-			v.timeUp = (remSec <= 0);
+			if (g_stage.anyonePicks)
+			{
+				v.seconds = 0u;
+				v.timeUp = false;
+			}
+			else
+			{
+				const auto nowSteady = std::chrono::steady_clock::now();
+				const int64_t elapsedSec = (g_stage.stepStartSteady.time_since_epoch().count() != 0)
+					? std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::seconds>(nowSteady - g_stage.stepStartSteady).count())
+					: 0;
+				const int64_t remSec = static_cast<int64_t>(g_stage.stepTimeoutSeconds) - elapsedSec;
+				v.seconds = static_cast<uint8_t>(std::clamp<int64_t>(remSec, 0, 255));
+				v.timeUp = (remSec <= 0);
+			}
 			if (g_stage.teamsPlan.valid && g_stage.currentActor >= 0 && g_stage.currentActor < 2)
 			{
 				const uint8_t activeSide = static_cast<uint8_t>(g_stage.currentActor);
@@ -797,7 +807,8 @@ namespace ForGloryOnline::CoreBackend
 	                           const std::vector<uint16_t>& starters,
 	                           const std::vector<uint16_t>& counterpicks,
 	                           const std::vector<uint8_t>& strikes,
-	                           uint8_t bans, bool dsr, bool anyonePicks, bool alternateStages)
+	                           uint8_t bans, bool dsr, bool anyonePicks, bool alternateStages,
+	                           bool freePickAllStages, bool isDoubles)
 	{
 		std::lock_guard lk(Detail::g_mtx);
 		Detail::g_stage = {};
@@ -808,6 +819,8 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_stage.dsr = dsr;
 		Detail::g_stage.anyonePicks = anyonePicks;
 		Detail::g_stage.alternateStages = alternateStages;
+		Detail::g_stage.freePickAllStages = freePickAllStages;
+		Detail::g_stage.isDoubles = isDoubles;
 		if (Detail::g_room.inRoom)
 		{
 			for (uint16_t s : Detail::g_room.ruleset.omegaStages)
@@ -893,8 +906,15 @@ namespace ForGloryOnline::CoreBackend
 		const auto view = Detail::BuildStageViewLocked();
 		if (!view.myTurn)
 			return false;
-		if (std::find(view.selectable.begin(), view.selectable.end(), stageId) == view.selectable.end())
+		if (Detail::g_stage.freePickAllStages)
+		{
+			if (stageId == 0u || stageId == 0xFFu)
+				return false;
+		}
+		else if (std::find(view.selectable.begin(), view.selectable.end(), stageId) == view.selectable.end())
+		{
 			return false;
+		}
 		const uint8_t activeSide = (Detail::g_stage.currentActor >= 0 && Detail::g_stage.currentActor < 2)
 			? static_cast<uint8_t>(Detail::g_stage.currentActor)
 			: 0u;
@@ -984,8 +1004,15 @@ namespace ForGloryOnline::CoreBackend
 			}
 		}
 		const auto view = Detail::BuildStageViewLocked();
-		if (std::find(view.selectable.begin(), view.selectable.end(), stageId) == view.selectable.end())
+		if (Detail::g_stage.freePickAllStages)
+		{
+			if (stageId == 0u || stageId == 0xFFu)
+				return false;
+		}
+		else if (std::find(view.selectable.begin(), view.selectable.end(), stageId) == view.selectable.end())
+		{
 			return false;
+		}
 		Detail::g_stage.actions.push_back({ static_cast<uint8_t>(actorSlot), stageId });
 		if (view.type == BrawlOnlineCore::StageStepType::Pick)
 		{
@@ -1005,6 +1032,16 @@ namespace ForGloryOnline::CoreBackend
 			Detail::g_stage.decidedStage = after.selectable[0];
 		else
 			Detail::g_stage.stepStartSteady = std::chrono::steady_clock::now();
+		return true;
+	}
+
+	bool StageSetupForceDecided(uint8_t actorSlot, uint8_t stageId)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (!Detail::g_stage.active || stageId == 0u || stageId == 0xFFu)
+			return false;
+		Detail::g_stage.decidedStage = stageId;
+		Detail::g_stage.actions.push_back({ actorSlot, stageId });
 		return true;
 	}
 

@@ -147,6 +147,14 @@ namespace Smash4Online::Detail
 		       static_cast<uint32_t>(p[3]);
 	}
 
+	inline float ReadBEFloat(uint32_t addr) noexcept
+	{
+		const uint32_t bits = ReadBE32(addr);
+		float v = 0.0f;
+		std::memcpy(&v, &bits, sizeof(v));
+		return v;
+	}
+
 	// ---- Internal shared structs ----
 	struct CommittedPanelState
 	{
@@ -247,8 +255,11 @@ namespace Smash4Online::Detail
 		bool valid = false;
 		uint8_t stageId = 0xFF;
 		uint8_t isOmega = 0;
-		int16_t cursorX = 0;
-		int16_t cursorY = 0;
+		int16_t cursorX = -1;
+		int16_t cursorY = -1;
+		bool hasCursor = false;
+		uint8_t cursorPage = 0xFF;
+		uint64_t lastCursorMs = 0;
 	};
 
 	enum class PreMatchOutcome : uint8_t
@@ -646,6 +657,19 @@ namespace Smash4Online::Detail
 	extern std::array<RemoteSssHover, 4> g_s4ssRemoteHover;
 	extern std::atomic<uint8_t> g_s4ssLocalHoverStage;
 	extern std::atomic<uint8_t> g_s4ssLocalIsOmega;
+	extern std::atomic<bool> g_s4ssLocalCursorValid;
+	extern std::atomic<int16_t> g_s4ssLocalCursorX;
+	extern std::atomic<int16_t> g_s4ssLocalCursorY;
+	extern std::atomic<uint8_t> g_s4ssLocalCursorPage;
+	extern std::atomic<bool> g_sssAnyonePicksActive;
+	extern std::atomic<bool> g_sssPendingRandomTrigger;
+	extern std::atomic<uint8_t> g_sssLockedPadSource;
+	extern std::atomic<uint32_t> g_sssLockedGcPort;
+	extern bool g_sssStartNeedRelease;
+	extern bool g_sssPrevPlusHeld;
+	extern AnyonePicksCoordinator g_sssAnyonePicksCoord;
+	extern SeededRandomStagePool g_directRandomStagePool;
+	extern std::string g_directRandomStagePoolKey;
 	extern uint32_t g_s4ssFrameTick;
 
 	extern std::mutex g_msbtMtx;
@@ -853,8 +877,13 @@ namespace Smash4Online::Detail
 	bool IsStageInList(const std::vector<uint8_t>& list, uint8_t stageId) noexcept;
 	void RefreshStageIconLocks(PoyoBridge::GuestHookContext& ctx, uint32_t sssThis) noexcept;
 	std::string FormatSssBarTitle(const BrawlOnlineCore::StageSetupView& ss);
+	void FormatSssHeaderSlots(const BrawlOnlineCore::StageSetupView& ss,
+	                          std::string& outTitle,
+	                          std::string& outTimer);
 	void UpdateSssHeaderNative(PoyoBridge::GuestHookContext& ctx, uint32_t sssThis, const BrawlOnlineCore::StageSetupView& ss) noexcept;
-	void FinishOnlineStageStrike(uint16_t decidedStage);
+	void SampleLocalSssCursorFromGuest(uint32_t sssThis) noexcept;
+	bool ShouldFinishOnlineStageStrikeNow(uint16_t& outStage, int8_t& outForm) noexcept;
+	void FinishOnlineStageStrike(uint16_t decidedStage, int8_t decidedStageForm = -1);
 	PoyoBridge::GuestHookAction HookStageSelectCtor(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookEnterState2(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookShouldEnterStageSelect(PoyoBridge::GuestHookContext& ctx, void*) noexcept;

@@ -421,23 +421,95 @@ namespace Smash4Online::Detail
 		std::memcpy(pkt.magic, "S4SS", 4);
 		pkt.version = 2;
 		pkt.gameNum = ss.game;
-		pkt.actionCount = static_cast<uint8_t>(std::min<size_t>(actions.size(), 16));
-		for (uint8_t i = 0; i < pkt.actionCount; ++i)
-		{
-			pkt.actionActors[i] = actions[i].actorSlot;
-			pkt.actionStages[i] = actions[i].stageId;
-		}
 		pkt.hoverStageId = g_s4ssLocalHoverStage.load(std::memory_order_relaxed);
 		pkt.isOmega = g_s4ssLocalIsOmega.load(std::memory_order_relaxed);
 		pkt.dsrStageId = !ss.dsrLocked.empty() ? ss.dsrLocked[0] : 0xFFu;
+
+		const bool cursorValid = g_s4ssLocalCursorValid.load(std::memory_order_relaxed);
+		const int16_t localCx = g_s4ssLocalCursorX.load(std::memory_order_relaxed);
+		const int16_t localCy = g_s4ssLocalCursorY.load(std::memory_order_relaxed);
+		const uint8_t localPage = g_s4ssLocalCursorPage.load(std::memory_order_relaxed);
+		if (cursorValid && localCx >= 0 && localCx <= 10000 && localCy >= 0 && localCy <= 10000 && !(localCx == 0 && localCy == 0))
+		{
+			pkt.flags |= kS4ssFlagCursorValid;
+			pkt.cursorX = localCx;
+			pkt.cursorY = localCy;
+		}
+		else
+		{
+			pkt.cursorX = -1;
+			pkt.cursorY = -1;
+		}
+
+		AnyonePicksCoordinator coordCopy{};
 		{
 			std::lock_guard lk(g_mtx);
+			coordCopy = g_sssAnyonePicksCoord;
 			for (int s = 0; s < 4; ++s)
 			{
 				pkt.fighterIds[s] = g_activeSetup.players[s].active ? g_activeSetup.players[s].fighterId : 0xFFu;
 				pkt.costumeIds[s] = g_activeSetup.players[s].costumeId;
 			}
 		}
+
+		uint8_t pickedByForPad = 0u;
+		if (ss.anyonePicks || coordCopy.active)
+		{
+			pkt.flags |= kS4ssFlagAnyonePicks;
+			if (coordCopy.isHost)
+			{
+				if (coordCopy.decided)
+				{
+					pkt.flags |= kS4ssFlagDecided;
+					if (coordCopy.decidedForm != 0u)
+						pkt.flags |= kS4ssFlagPickOmega;
+					pkt.actionCount = 1u;
+					pkt.actionStages[0] = coordCopy.decidedStage;
+					pkt.actionActors[0] = coordCopy.pickedBySlot;
+					pickedByForPad = coordCopy.pickedBySlot;
+				}
+				else
+				{
+					pkt.actionCount = 0u;
+				}
+			}
+			else
+			{
+				if (coordCopy.decided)
+				{
+					pkt.flags |= kS4ssFlagDecidedAck;
+					if (coordCopy.decidedForm != 0u)
+						pkt.flags |= kS4ssFlagPickOmega;
+					pkt.actionCount = 1u;
+					pkt.actionStages[0] = coordCopy.decidedStage;
+					pkt.actionActors[0] = coordCopy.pickedBySlot;
+					pickedByForPad = coordCopy.pickedBySlot;
+				}
+				else if (coordCopy.localProposed)
+				{
+					pkt.flags |= kS4ssFlagHasPick;
+					if (coordCopy.localProposedForm != 0u)
+						pkt.flags |= kS4ssFlagPickOmega;
+					pkt.actionCount = 0u;
+					pkt.actionStages[0] = coordCopy.localProposedStage;
+					pkt.actionActors[0] = coordCopy.localSlot;
+				}
+				else
+				{
+					pkt.actionCount = 0u;
+				}
+			}
+		}
+		else
+		{
+			pkt.actionCount = static_cast<uint8_t>(std::min<size_t>(actions.size(), 16));
+			for (uint8_t i = 0; i < pkt.actionCount; ++i)
+			{
+				pkt.actionActors[i] = actions[i].actorSlot;
+				pkt.actionStages[i] = actions[i].stageId;
+			}
+		}
+		pkt.pad = PackS4ssCursorPad(localPage, pickedByForPad, localPage <= 2u);
 
 		std::lock_guard lk(g_s4ssMtx);
 		if (!g_s4ssSock.IsOpen() || g_s4ssRemotes.empty())
@@ -470,6 +542,15 @@ namespace Smash4Online::Detail
 		if (!cur.active)
 			return false;
 
+		const uint64_t nowMs = static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count());
+		const bool anyonePicksMode = cur.anyonePicks || g_sssAnyonePicksActive.load(std::memory_order_acquire);
+
+		std::array<AnyonePicksCoordinator::PickProposal, 4> hostBatchProposals{};
+		bool anyHostProposalInBatch = false;
+		bool guestSendAckBurst = false;
+
 		for (int iter = 0; iter < 16; ++iter)
 		{
 			StageStrikePacket rx{};
@@ -484,16 +565,82 @@ namespace Smash4Online::Detail
 			    rx.matchIdHash != matchHash || rx.gameNum != cur.game || rx.actionCount > 16)
 				continue;
 
+			uint8_t remotePage = 0xFFu;
+			uint8_t padPickedBy = 0u;
+			bool hasRemotePage = false;
+			UnpackS4ssCursorPad(rx.pad, remotePage, padPickedBy, hasRemotePage);
+
+			const bool hasCursor = ((rx.flags & kS4ssFlagCursorValid) != 0u) &&
+			                       (rx.cursorX >= 0 && rx.cursorX <= 10000) &&
+			                       (rx.cursorY >= 0 && rx.cursorY <= 10000) &&
+			                       !(rx.cursorX == 0 && rx.cursorY == 0);
 			if (rx.actorSlot < 4)
 			{
 				std::lock_guard lk(g_mtx);
-				g_s4ssRemoteHover[rx.actorSlot] = {
-					rx.hoverStageId != 0xFFu,
-					rx.hoverStageId,
-					rx.isOmega,
-					rx.cursorX,
-					rx.cursorY
-				};
+				auto& dst = g_s4ssRemoteHover[rx.actorSlot];
+				dst.valid = (rx.hoverStageId != 0xFFu) || hasCursor;
+				dst.stageId = rx.hoverStageId;
+				dst.isOmega = rx.isOmega;
+				if (hasCursor)
+				{
+					dst.hasCursor = true;
+					dst.cursorX = rx.cursorX;
+					dst.cursorY = rx.cursorY;
+					dst.cursorPage = hasRemotePage ? remotePage : 0xFFu;
+					dst.lastCursorMs = nowMs;
+				}
+			}
+
+			if (anyonePicksMode)
+			{
+				if ((rx.flags & kS4ssFlagHasPick) != 0u && rx.actorSlot < 4u)
+				{
+					const uint8_t propStage = rx.actionStages[0];
+					const uint8_t propForm = ((rx.flags & kS4ssFlagPickOmega) != 0u) ? 1u : 0u;
+					const bool stageAllowed = (propStage != 0u && propStage != 0xFFu) &&
+					                          (cur.freePickAllStages || IsStageInList(cur.selectable, propStage));
+					const bool formAllowed = (propForm == 0u) || cur.freePickAllStages ||
+					                         (cur.alternateStages && IsStageInList(cur.omegaStages, propStage));
+					if (stageAllowed && formAllowed && !hostBatchProposals[rx.actorSlot].valid)
+					{
+						hostBatchProposals[rx.actorSlot] = { true, propStage, propForm };
+						anyHostProposalInBatch = true;
+					}
+				}
+				if ((rx.flags & kS4ssFlagDecidedAck) != 0u && rx.actorSlot < 4u)
+				{
+					std::lock_guard lk(g_mtx);
+					if (g_sssAnyonePicksCoord.ApplyRemoteAck(rx.actorSlot))
+					{
+						cemuLog_log(LogType::Force, "[Smash4S4SS] Host received kFlagDecidedAck from P{} (ackedMask=0x{:x}/0x{:x})",
+							static_cast<int>(rx.actorSlot) + 1,
+							static_cast<unsigned>(g_sssAnyonePicksCoord.ackedRemoteMask),
+							static_cast<unsigned>(g_sssAnyonePicksCoord.remoteSlotMask));
+					}
+				}
+				if ((rx.flags & kS4ssFlagDecided) != 0u && rx.actorSlot == 0u)
+				{
+					const uint8_t decStage = (rx.actionCount >= 1u) ? rx.actionStages[0] : 0xFFu;
+					const uint8_t decForm = ((rx.flags & kS4ssFlagPickOmega) != 0u) ? 1u : 0u;
+					const uint8_t pickedBy = (rx.actionCount >= 1u) ? rx.actionActors[0] : padPickedBy;
+					bool latched = false;
+					{
+						std::lock_guard lk(g_mtx);
+						latched = g_sssAnyonePicksCoord.ApplyHostDecision(rx.actorSlot, decStage, decForm, pickedBy);
+						if (latched)
+							g_activeSetup.stageForm = decForm;
+					}
+					if (latched)
+					{
+						(void)BrawlOnlineCore::StageSetupForceDecided(pickedBy, decStage);
+						guestSendAckBurst = true;
+						anyApplied = true;
+						cemuLog_log(LogType::Force, "[Smash4S4SS] Guest latched Host decision stage={} [{}] form={} pickedBy=P{}",
+							static_cast<unsigned>(decStage), Smash4StageShortName(decStage),
+							static_cast<unsigned>(decForm), static_cast<int>(pickedBy) + 1);
+					}
+				}
+				continue;
 			}
 
 			const auto localActions = BrawlOnlineCore::StageSetupGetActions();
@@ -521,6 +668,40 @@ namespace Smash4Online::Detail
 					break;
 				}
 			}
+		}
+
+		if (anyonePicksMode && anyHostProposalInBatch)
+		{
+			bool hostLatched = false;
+			uint8_t decStage = 0xFFu;
+			uint8_t decForm = 0u;
+			uint8_t pickedBy = 0u;
+			{
+				std::lock_guard lk(g_mtx);
+				if (g_sssAnyonePicksCoord.ApplySimultaneousProposals(hostBatchProposals))
+				{
+					hostLatched = true;
+					decStage = g_sssAnyonePicksCoord.decidedStage;
+					decForm = g_sssAnyonePicksCoord.decidedForm;
+					pickedBy = g_sssAnyonePicksCoord.pickedBySlot;
+					g_activeSetup.stageForm = decForm;
+				}
+			}
+			if (hostLatched)
+			{
+				(void)BrawlOnlineCore::StageSetupForceDecided(pickedBy, decStage);
+				SendS4ssPacket();
+				SendS4ssPacket();
+				anyApplied = true;
+				cemuLog_log(LogType::Force, "[Smash4S4SS] Host accepted first-pick-wins stage={} [{}] form={} pickedBy=P{}",
+					static_cast<unsigned>(decStage), Smash4StageShortName(decStage),
+					static_cast<unsigned>(decForm), static_cast<int>(pickedBy) + 1);
+			}
+		}
+		if (guestSendAckBurst)
+		{
+			for (int k = 0; k < 3; ++k)
+				SendS4ssPacket();
 		}
 		return anyApplied;
 	}
@@ -704,9 +885,8 @@ namespace Smash4Online::Detail
 			inRoomNow = g_inRoomSessionMode;
 			roomStageChoice = g_roomRules.stageChoice;
 		}
-		const bool useStageStrike = !skipStageStrike &&
-		                            ((ho.mode == BrawlOnlineCore::SearchMode::Ranked) ||
-		                             (inRoomNow && (roomStageChoice == 1u || roomStageChoice == 2u || roomStageChoice == 4u)));
+		const bool directAnyonePicks = IsDirectAnyonePicksMode(ho.mode, inRoomNow);
+		const bool useStageStrike = ShouldEnterStageSelectForMode(ho.mode, inRoomNow, roomStageChoice, skipStageStrike);
 		if ((ho.mode == BrawlOnlineCore::SearchMode::Ranked || inRoomNow) && enableCharPick)
 		{
 			const bool effectiveSkipStrike = skipStageStrike || !useStageStrike;
@@ -722,9 +902,9 @@ namespace Smash4Online::Detail
 			}
 			const uint32_t matchHash = static_cast<uint32_t>(Fnv1a64(ho.matchId) & 0xFFFFFFFFu);
 			StartS4ssSocket(ho, matchHash);
-			cemuLog_log(LogType::Force, "[Smash4Online] Match handover ready (matchId={}, localSlot={}, localPort={}) — entering native StageSelectScene for striking",
-				ho.matchId, ho.localSlot, ho.localPort);
-			EnterStageSelectForStrike(setup, ho.localSlot, ho.starters, ho.stages, true);
+			cemuLog_log(LogType::Force, "[Smash4Online] Match handover ready (matchId={}, localSlot={}, localPort={}, directAnyonePicks={}) - entering native StageSelectScene",
+				ho.matchId, ho.localSlot, ho.localPort, directAnyonePicks ? 1 : 0);
+			EnterStageSelectForStrike(setup, ho.localSlot, ho.starters, ho.stages, true, directAnyonePicks);
 		}
 		else
 		{

@@ -221,7 +221,10 @@ namespace BrawlOnlineCore
 			u32 game = 1;
 			bool anyonePicks = false;
 			bool alternateStages = false;
+			bool freePickAllStages = false;
+			bool isDoubles = false;
 			u16 forcedReplayStage = 0xFFFF;
+			u16 anyoneDecidedStage = 0xFFFF;
 			Online::GameSetup::Format format{};
 			Online::GameSetup::SetState setState{};
 			std::array<std::vector<u8>, 2> actions{};
@@ -1299,6 +1302,21 @@ namespace BrawlOnlineCore
 		std::lock_guard lk(g_mtx);
 		if (!g_stageSetup.active)
 			return false;
+		if (g_stageSetup.anyonePicks)
+		{
+			if (g_stageSetup.anyoneDecidedStage != 0xFFFFu || stageId == 0u || stageId == 0xFFu)
+				return false;
+			if (!g_stageSetup.freePickAllStages)
+			{
+				const auto& pool = (g_stageSetup.game == 1u) ? g_stageSetup.format.starters : g_stageSetup.format.counterpicks;
+				if (std::find(pool.begin(), pool.end(), static_cast<u16>(stageId)) == pool.end())
+					return false;
+			}
+			const uint8_t actor = static_cast<uint8_t>(std::clamp(g_stageSetup.localPort, 0, 3));
+			g_stageSetup.anyoneDecidedStage = stageId;
+			g_stageSetup.actionHistory.push_back({ actor, stageId });
+			return true;
+		}
 		const std::array<const std::vector<u8>*, 2> ptrs{ &g_stageSetup.actions[0], &g_stageSetup.actions[1] };
 		const auto steps = Online::GameSetup::EvaluateSteps(g_stageSetup.format, g_stageSetup.setState, g_stageSetup.game, ptrs);
 		if (steps.step_idx < 0 || steps.step_idx >= static_cast<int>(steps.steps.size()))
@@ -1328,7 +1346,23 @@ namespace BrawlOnlineCore
 		FORGLORY_DELEGATE_RET(StageSetupSyncRemoteAction, actorSlot, stageId);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		std::lock_guard lk(g_mtx);
-		if (!g_stageSetup.active || (actorSlot != 0 && actorSlot != 1))
+		if (!g_stageSetup.active)
+			return false;
+		if (g_stageSetup.anyonePicks)
+		{
+			if (g_stageSetup.anyoneDecidedStage != 0xFFFFu || actorSlot < 0 || actorSlot > 3 || stageId == 0u || stageId == 0xFFu)
+				return false;
+			if (!g_stageSetup.freePickAllStages)
+			{
+				const auto& pool = (g_stageSetup.game == 1u) ? g_stageSetup.format.starters : g_stageSetup.format.counterpicks;
+				if (std::find(pool.begin(), pool.end(), static_cast<u16>(stageId)) == pool.end())
+					return false;
+			}
+			g_stageSetup.anyoneDecidedStage = stageId;
+			g_stageSetup.actionHistory.push_back({ static_cast<uint8_t>(actorSlot), stageId });
+			return true;
+		}
+		if (actorSlot != 0 && actorSlot != 1)
 			return false;
 		const std::array<const std::vector<u8>*, 2> ptrs{ &g_stageSetup.actions[0], &g_stageSetup.actions[1] };
 		const auto steps = Online::GameSetup::EvaluateSteps(g_stageSetup.format, g_stageSetup.setState, g_stageSetup.game, ptrs);
@@ -1347,6 +1381,23 @@ namespace BrawlOnlineCore
 			g_stageSetup.lastStepIdx = nextSteps.step_idx;
 			g_stageSetup.stepStartedAt = std::chrono::steady_clock::now();
 		}
+		return true;
+#else
+		(void)actorSlot; (void)stageId;
+		return false;
+#endif
+	}
+
+	bool StageSetupForceDecided(uint8_t actorSlot, uint8_t stageId)
+	{
+		FORGLORY_DELEGATE_RET(StageSetupForceDecided, actorSlot, stageId);
+#ifdef CEMU_HAS_BRAWL_ONLINE_CORE
+		std::lock_guard lk(g_mtx);
+		if (!g_stageSetup.active || stageId == 0u || stageId == 0xFFu)
+			return false;
+		g_stageSetup.anyoneDecidedStage = stageId;
+		g_stageSetup.forcedReplayStage = stageId;
+		g_stageSetup.actionHistory.push_back({ actorSlot, stageId });
 		return true;
 #else
 		(void)actorSlot; (void)stageId;
@@ -1401,9 +1452,10 @@ namespace BrawlOnlineCore
 	                           const std::vector<uint16_t>& starters,
 	                           const std::vector<uint16_t>& counterpicks,
 	                           const std::vector<uint8_t>& strikes,
-	                           uint8_t bans, bool dsr, bool anyonePicks, bool alternateStages)
+	                           uint8_t bans, bool dsr, bool anyonePicks, bool alternateStages,
+	                           bool freePickAllStages, bool isDoubles)
 	{
-		FORGLORY_DELEGATE_VOID(StageSetupBeginCustom, localPort, bestOf, starters, counterpicks, strikes, bans, dsr, anyonePicks, alternateStages);
+		FORGLORY_DELEGATE_VOID(StageSetupBeginCustom, localPort, bestOf, starters, counterpicks, strikes, bans, dsr, anyonePicks, alternateStages, freePickAllStages, isDoubles);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
 		std::vector<u16> sList = starters.empty()
 			? std::vector<u16>{ 1u, 2u, 20u, 29u, 30u }
@@ -1418,6 +1470,8 @@ namespace BrawlOnlineCore
 		g_stageSetup.game = 1;
 		g_stageSetup.anyonePicks = anyonePicks;
 		g_stageSetup.alternateStages = alternateStages;
+		g_stageSetup.freePickAllStages = freePickAllStages;
+		g_stageSetup.isDoubles = isDoubles;
 		g_stageSetup.format = Online::GameSetup::RankedFormat(std::move(sList), std::move(cpList));
 		g_stageSetup.format.best_of = bestOf;
 		if (!strikes.empty())
@@ -1428,7 +1482,7 @@ namespace BrawlOnlineCore
 		g_stageSetup.lastStepIdx = 0;
 #else
 		(void)localPort; (void)bestOf; (void)starters; (void)counterpicks;
-		(void)strikes; (void)bans; (void)dsr; (void)anyonePicks; (void)alternateStages;
+		(void)strikes; (void)bans; (void)dsr; (void)anyonePicks; (void)alternateStages; (void)freePickAllStages; (void)isDoubles;
 #endif
 	}
 
@@ -1507,8 +1561,32 @@ namespace BrawlOnlineCore
 			return out;
 		out.anyonePicks = g_stageSetup.anyonePicks;
 		out.alternateStages = g_stageSetup.alternateStages;
+		out.freePickAllStages = g_stageSetup.freePickAllStages;
+		out.isDoubles = g_stageSetup.isDoubles;
 		for (u16 s : g_stageSetup.format.counterpicks)
 			out.page.push_back(static_cast<uint8_t>(s));
+		if (g_stageSetup.anyonePicks)
+		{
+			out.active = true;
+			out.game = g_stageSetup.game;
+			out.decidedStage = (g_stageSetup.anyoneDecidedStage != 0xFFFFu)
+				? g_stageSetup.anyoneDecidedStage
+				: g_stageSetup.forcedReplayStage;
+			const auto& pool = (g_stageSetup.game == 1u) ? g_stageSetup.format.starters : g_stageSetup.format.counterpicks;
+			for (u16 s : pool)
+				out.selectable.push_back(static_cast<uint8_t>(s & 0xFFu));
+			out.myTurn = (out.decidedStage == 0xFFFFu);
+			out.isStriking = false;
+			out.actorSlot = g_stageSetup.localPort;
+			out.toStageSelect = true;
+			out.seconds = 0u;
+			out.timeUp = false;
+			out.type = (out.decidedStage == 0xFFFFu) ? StageStepType::Pick : StageStepType::None;
+			out.text = (out.decidedStage == 0xFFFFu)
+				? (g_stageSetup.freePickAllStages ? "Direct 1v1 - Pick a Stage" : "Anyone Picks")
+				: "Stage selected";
+			return out;
+		}
 		if (g_stageSetup.forcedReplayStage != 0xFFFF)
 		{
 			out.active = true;

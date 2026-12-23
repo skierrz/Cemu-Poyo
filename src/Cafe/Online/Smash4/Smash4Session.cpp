@@ -279,6 +279,7 @@ namespace Smash4Online::Detail
 		if (!g_enabled.load(std::memory_order_relaxed))
 			return false;
 		if (ForGloryOnline::OnlineChatUi::IsShown() ||
+		    g_inOnlineStageStrike.load(std::memory_order_acquire) ||
 		    g_inPracticeQueue.load(std::memory_order_acquire) ||
 		    g_pauseQuitHintFrames.load(std::memory_order_acquire) > 0 ||
 		    g_chatHasLinesOrActive.load(std::memory_order_acquire) ||
@@ -947,11 +948,67 @@ namespace Smash4Online
 					}
 				}
 				out.sssRemoteHoverText = std::move(hov);
-				out.sssLegendText = ss.myTurn
-					? (ss.isStriking ? "A: Strike Starter" : (ss.type == BrawlOnlineCore::StageStepType::Ban ? "A: Ban Stage" : "A: Pick Stage"))
-					: "Waiting for opponent...";
-				if (ss.alternateStages && !ss.omegaStages.empty())
-					out.sssLegendText += "  |  X: Omega";
+				if (ss.anyonePicks)
+				{
+					out.sssLegendText = "A: Pick Stage  |  START: Random  |  X: Omega";
+				}
+				else
+				{
+					out.sssLegendText = ss.myTurn
+						? (ss.isStriking ? "A: Strike Starter" : (ss.type == BrawlOnlineCore::StageStepType::Ban ? "A: Ban Stage" : "A: Pick Stage"))
+						: "Waiting for opponent...";
+					if (ss.alternateStages && !ss.omegaStages.empty())
+						out.sssLegendText += "  |  X: Omega";
+				}
+			}
+
+			// Independent Stage Select cursors (Direct 1v1, Rooms, and Ranked SSS)
+			if (g_inOnlineStageStrike.load(std::memory_order_acquire) || out.state == State::StageStriking)
+			{
+				const uint64_t nowMs = static_cast<uint64_t>(
+					std::chrono::duration_cast<std::chrono::milliseconds>(
+						std::chrono::steady_clock::now().time_since_epoch()).count());
+				out.sssCursors.active = true;
+				out.sssCursors.nowMs = nowMs;
+				out.sssCursors.localPage = g_s4ssLocalCursorPage.load(std::memory_order_relaxed);
+				float lnx = -1.0f;
+				float lny = -1.0f;
+				if (g_s4ssLocalCursorValid.load(std::memory_order_acquire) &&
+				    DecodeSssCursorCoord(g_s4ssLocalCursorX.load(std::memory_order_relaxed), lnx) &&
+				    DecodeSssCursorCoord(g_s4ssLocalCursorY.load(std::memory_order_relaxed), lny) &&
+				    !(lnx == 0.0f && lny == 0.0f))
+				{
+					out.sssCursors.localValid = true;
+					out.sssCursors.localNormX = lnx;
+					out.sssCursors.localNormY = lny;
+				}
+				std::lock_guard lk(g_mtx);
+				int mySlot = 0;
+				if (g_hasPendingNetHandover)
+					mySlot = g_pendingNetHandover.localSlot;
+				else if (g_hasActiveHandover)
+					mySlot = g_activeHandover.localSlot;
+				else if (g_sssAnyonePicksCoord.active)
+					mySlot = static_cast<int>(g_sssAnyonePicksCoord.localSlot);
+				out.sssCursors.localSlot = std::clamp(mySlot, 0, 3);
+				for (int s = 0; s < 4; ++s)
+				{
+					const auto& rh = g_s4ssRemoteHover[s];
+					float rnx = -1.0f;
+					float rny = -1.0f;
+					if (s != out.sssCursors.localSlot && rh.hasCursor &&
+					    DecodeSssCursorCoord(rh.cursorX, rnx) &&
+					    DecodeSssCursorCoord(rh.cursorY, rny) &&
+					    !(rnx == 0.0f && rny == 0.0f))
+					{
+						out.sssCursors.remotes[s].valid = true;
+						out.sssCursors.remotes[s].normX = rnx;
+						out.sssCursors.remotes[s].normY = rny;
+						out.sssCursors.remotes[s].page = rh.cursorPage;
+						out.sssCursors.remotes[s].lastSeenMs = rh.lastCursorMs;
+						out.sssCursors.remotes[s].isOmega = (rh.isOmega != 0u);
+					}
+				}
 			}
 
 			out.cssChromePlan = Smash4Theme::GetCssChromePlan();
@@ -2472,6 +2529,7 @@ namespace Smash4Online
 					g_directPeerConnected = false;
 					g_directOpponentName.clear();
 					g_activeConnectCode.clear();
+					g_directRandomStagePoolKey.clear();
 					g_rankedOpponentName.clear();
 					g_charPickActive = false;
 					g_charPickMyLocked = false;
@@ -2632,6 +2690,7 @@ namespace Smash4Online
 							g_inTwosPartyMode = false;
 							g_directPeerConnected = false;
 							g_directOpponentName.clear();
+							g_directRandomStagePoolKey.clear();
 							g_rankedOpponentName.clear();
 							g_activeSearchMode = lmode;
 							g_activeConnectCode = (lmode == BrawlOnlineCore::SearchMode::Direct) ? lcode : std::string{};
@@ -2807,10 +2866,20 @@ namespace Smash4Online
 				if (PumpS4ssSocket())
 				{
 					g_sssLocksDirty.store(true, std::memory_order_release);
-					const auto ss = BrawlOnlineCore::StageSetupCurrent();
-					if (ss.decidedStage != 0xFFFF)
-						FinishOnlineStageStrike(ss.decidedStage);
 				}
+				if (g_sssAnyonePicksActive.load(std::memory_order_acquire))
+				{
+					std::lock_guard lk(g_mtx);
+					if (g_sssAnyonePicksCoord.active && g_sssAnyonePicksCoord.isHost &&
+					    g_sssAnyonePicksCoord.decided && !g_sssAnyonePicksCoord.readyToFinish)
+					{
+						(void)g_sssAnyonePicksCoord.TickHostAckWait();
+					}
+				}
+				uint16_t readyStage = 0xFFFFu;
+				int8_t readyForm = -1;
+				if (ShouldFinishOnlineStageStrikeNow(readyStage, readyForm))
+					FinishOnlineStageStrike(readyStage, readyForm);
 			}
 		}
 
@@ -2952,8 +3021,13 @@ namespace Smash4Online
 				}
 				if (g_inPracticeQueue.load(std::memory_order_acquire))
 				{
+					uint8_t roomStageChoiceNow = 0u;
+					{
+						std::lock_guard lk(g_mtx);
+						roomStageChoiceNow = g_roomRules.stageChoice;
+					}
 					const bool needsCharPick = ((ho.mode == BrawlOnlineCore::SearchMode::Ranked || wasRoomMode) && enableCharPick);
-					const bool needsStrike = !skipStageStrike && (ho.mode == BrawlOnlineCore::SearchMode::Ranked);
+					const bool needsStrike = ShouldEnterStageSelectForMode(ho.mode, wasRoomMode, roomStageChoiceNow, skipStageStrike);
 					if (needsCharPick)
 					{
 						exitPracticeToCss(coreIndex);
@@ -3035,10 +3109,17 @@ namespace Smash4Online
 				}
 				else
 				{
+					bool inRoomNow = false;
+					{
+						std::lock_guard lk(g_mtx);
+						inRoomNow = g_inRoomSessionMode;
+					}
+					const bool directAnyone = IsDirectAnyonePicksMode(ho.mode, inRoomNow);
 					const uint32_t matchHash = static_cast<uint32_t>(Fnv1a64(ho.matchId) & 0xFFFFFFFFu);
 					StartS4ssSocket(ho, matchHash);
-					cemuLog_log(LogType::Force, "[Smash4Online] Bo3 advancing -> re-entering native StageSelectScene for next game (matchId={})", ho.matchId);
-					EnterStageSelectForStrike(setup, ho.localSlot, ho.starters, ho.stages, false);
+					cemuLog_log(LogType::Force, "[Smash4Online] Advancing -> re-entering native StageSelectScene for next game (matchId={}, directAnyone={})",
+						ho.matchId, directAnyone ? 1 : 0);
+					EnterStageSelectForStrike(setup, ho.localSlot, ho.starters, ho.stages, directAnyone, directAnyone);
 				}
 			}
 		}

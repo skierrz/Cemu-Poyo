@@ -1403,6 +1403,142 @@ namespace
 		v.dl->AddRectFilled(ImVec2(kx0, ky0), ImVec2(kx0 + kw * prog, ky1), pal.accentRed, rad);
 		v.dl->AddRect(ImVec2(kx0, ky0), ImVec2(kx1, ky1), FadeColor(pal.cardBorder, 0.60f), rad, 0, 1.0f);
 	}
+
+	void RenderStageSelectCursors(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	{
+		static std::array<Smash4Online::SssRemoteCursorDisplayState, 4> s_remoteDisplay{};
+		const auto& cs = s4.sssCursors;
+		if (!cs.active)
+		{
+			for (auto& d : s_remoteDisplay)
+				d.Reset();
+			return;
+		}
+
+		// Canonical Smash 4 Wii U port colors: P1 Red, P2 Blue, P3 Yellow, P4 Green.
+		static constexpr ImU32 kPortColors[4] = {
+			IM_COL32(0xE6, 0x39, 0x39, 255), // P1 #E63939
+			IM_COL32(0x2B, 0x7C, 0xFF, 255), // P2 #2B7CFF
+			IM_COL32(0xF0, 0xB4, 0x29, 255), // P3 #F0B429
+			IM_COL32(0x27, 0xAE, 0x60, 255), // P4 #27AE60
+		};
+		static constexpr const char* kPortLabels[4] = { "P1", "P2", "P3", "P4" };
+
+		const auto drawPortBadge = [&](float anchorX, float anchorY, int portSlot, bool isLocal) {
+			const int p = std::clamp(portSlot, 0, 3);
+			const float alpha = isLocal ? 1.0f : 0.90f;
+			const ImU32 fillCol = FadeColor(kPortColors[p], alpha);
+			const ImU32 inkCol = FadeColor(IM_COL32(10, 11, 14, 255), alpha);
+			const ImU32 hiCol = FadeColor(IM_COL32(255, 255, 255, 90), alpha);
+			const ImU32 txtCol = FadeColor(IM_COL32(255, 255, 255, 255), alpha);
+
+			const char* lbl = kPortLabels[p];
+			const float fontSz = std::clamp((isLocal ? 17.0f : 15.5f) * v.sc, 12.0f, 40.0f);
+			const ImVec2 tsz = v.big->CalcTextSizeA(fontSz, FLT_MAX, 0.0f, lbl);
+			const float padX = std::round((isLocal ? 7.0f : 6.0f) * v.sc);
+			const float padY = std::round((isLocal ? 2.5f : 2.0f) * v.sc);
+			const float bw = std::round(tsz.x + padX * 2.0f);
+			const float bh = std::round(tsz.y + padY * 2.0f);
+			const float slant = std::round(bh * 0.22f);
+
+			// Tuck badge beside/below cursor without blocking the pointer tip; flip near edges.
+			float bx0 = std::round(anchorX + 18.0f * v.sc);
+			float by0 = std::round(anchorY + 14.0f * v.sc);
+			if (bx0 + bw + slant > v.gx + v.gw - 6.0f * v.sc)
+				bx0 = std::round(anchorX - 18.0f * v.sc - bw - slant);
+			if (by0 + bh > v.gy + v.gh - 6.0f * v.sc)
+				by0 = std::round(anchorY - 14.0f * v.sc - bh);
+
+			ImVec2 poly[4] = {
+				ImVec2(bx0 + slant, by0),
+				ImVec2(bx0 + bw + slant, by0),
+				ImVec2(bx0 + bw, by0 + bh),
+				ImVec2(bx0, by0 + bh),
+			};
+			const float sh = std::max(1.5f, std::round(2.0f * v.sc));
+			ImVec2 shPoly[4] = {
+				ImVec2(poly[0].x + sh, poly[0].y + sh),
+				ImVec2(poly[1].x + sh, poly[1].y + sh),
+				ImVec2(poly[2].x + sh, poly[2].y + sh),
+				ImVec2(poly[3].x + sh, poly[3].y + sh),
+			};
+			v.dl->AddConvexPolyFilled(shPoly, 4, FadeColor(IM_COL32(0, 0, 0, 145), alpha));
+			v.dl->AddConvexPolyFilled(poly, 4, fillCol);
+			v.dl->AddLine(ImVec2(poly[0].x + 1.0f, poly[0].y + 1.5f), ImVec2(poly[1].x - 1.0f, poly[1].y + 1.5f), hiCol, std::max(1.0f, 1.2f * v.sc));
+			v.dl->AddPolyline(poly, 4, inkCol, ImDrawFlags_Closed, std::max(1.5f, 2.0f * v.sc));
+
+			const float tx = std::round(bx0 + slant * 0.5f + (bw - tsz.x) * 0.5f);
+			const float ty = std::round(by0 + (bh - tsz.y) * 0.5f);
+			const float outOff = std::max(1.0f, std::round(1.3f * v.sc));
+			v.dl->AddText(v.big, fontSz, ImVec2(tx - outOff, ty), inkCol, lbl);
+			v.dl->AddText(v.big, fontSz, ImVec2(tx + outOff, ty), inkCol, lbl);
+			v.dl->AddText(v.big, fontSz, ImVec2(tx, ty - outOff), inkCol, lbl);
+			v.dl->AddText(v.big, fontSz, ImVec2(tx, ty + outOff), inkCol, lbl);
+			v.dl->AddText(v.big, fontSz, ImVec2(tx, ty), txtCol, lbl);
+		};
+
+		// 1. Layer REMOTE cursors behind the local cursor so players never confuse cursors.
+		for (int s = 0; s < 4; ++s)
+		{
+			if (s == cs.localSlot)
+			{
+				s_remoteDisplay[s].Reset();
+				continue;
+			}
+			const auto& rc = cs.remotes[s];
+			if (!Smash4Online::StepRemoteSssCursor(
+				    s_remoteDisplay[s],
+				    rc.valid, rc.normX, rc.normY,
+				    rc.page, cs.localPage,
+				    rc.lastSeenMs, cs.nowMs))
+			{
+				continue;
+			}
+
+			const float rx = std::round(v.px(s_remoteDisplay[s].curX));
+			const float ry = std::round(v.py(s_remoteDisplay[s].curY));
+			const float rOuter = std::round(15.0f * v.sc);
+			const float rInner = std::round(10.5f * v.sc);
+			const float tickOut = std::round(20.0f * v.sc);
+			const float tickIn = std::round(11.0f * v.sc);
+			const ImU32 portCol = FadeColor(kPortColors[s], 0.88f);
+			const ImU32 inkCol = IM_COL32(10, 11, 14, 210);
+			const ImU32 whiteCol = IM_COL32(255, 255, 255, 210);
+
+			// Smash 4-style target reticle: dark outline + port ring + cardinal ticks + open center pip.
+			v.dl->AddCircle(ImVec2(rx, ry), rOuter, inkCol, 28, std::max(3.5f, 5.2f * v.sc));
+			v.dl->AddCircle(ImVec2(rx, ry), rOuter, portCol, 28, std::max(2.0f, 3.0f * v.sc));
+			v.dl->AddCircle(ImVec2(rx, ry), rInner, whiteCol, 24, std::max(1.0f, 1.2f * v.sc));
+
+			const float tkDark = std::max(3.0f, 4.4f * v.sc);
+			const float tkCol = std::max(1.6f, 2.4f * v.sc);
+			const ImVec2 dirs[4] = { ImVec2(0.0f, -1.0f), ImVec2(0.0f, 1.0f), ImVec2(-1.0f, 0.0f), ImVec2(1.0f, 0.0f) };
+			for (const ImVec2& d : dirs)
+			{
+				const ImVec2 p0(rx + d.x * tickIn, ry + d.y * tickIn);
+				const ImVec2 p1(rx + d.x * tickOut, ry + d.y * tickOut);
+				v.dl->AddLine(p0, p1, inkCol, tkDark);
+				v.dl->AddLine(p0, p1, portCol, tkCol);
+			}
+			v.dl->AddCircleFilled(ImVec2(rx, ry), std::max(2.0f, 2.8f * v.sc), inkCol, 12);
+			v.dl->AddCircleFilled(ImVec2(rx, ry), std::max(1.2f, 1.8f * v.sc), whiteCol, 12);
+
+			drawPortBadge(rx, ry, s, /*isLocal=*/false);
+		}
+
+		// 2. Layer LOCAL cursor's port badge on top beside/below Smash 4's native cursor.
+		const bool localPosOk = cs.localValid &&
+			std::isfinite(cs.localNormX) && std::isfinite(cs.localNormY) &&
+			cs.localNormX >= 0.0f && cs.localNormX <= 1.0f &&
+			cs.localNormY >= 0.0f && cs.localNormY <= 1.0f &&
+			!(cs.localNormX == 0.0f && cs.localNormY == 0.0f);
+		if (localPosOk)
+		{
+			const float lx = std::round(v.px(cs.localNormX));
+			const float ly = std::round(v.py(cs.localNormY));
+			drawPortBadge(lx, ly, cs.localSlot, /*isLocal=*/true);
+		}
+	}
 } // namespace
 
 void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize, float fontSize)
@@ -1457,6 +1593,7 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 	RenderPracticeQueuePill(v, s4);
 	RenderInMatchNetPill(v, s4);
 	RenderMatchHudPlayerNames(v, s4);
+	RenderStageSelectCursors(v, s4);
 	RenderNetworkNotices(v, s4);
 	RenderPauseQuitHint(v, s4);
 

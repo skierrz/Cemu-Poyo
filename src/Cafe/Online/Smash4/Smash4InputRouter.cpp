@@ -809,15 +809,16 @@ namespace Smash4Online
 		{
 			if (!g_enabled.load(std::memory_order_relaxed))
 				return false;
-			if (HasActiveCanonicalInput(hold, lx, ly, rx, ry))
+			const MatchLifecyclePhase curPhase = GetMatchLifecyclePhase();
+			const State curState = MatchLifecyclePhaseToState(curPhase);
+			const bool inStageStrike = (curPhase == MatchLifecyclePhase::StageStriking) || g_inOnlineStageStrike.load(std::memory_order_acquire);
+			if (!inStageStrike && HasActiveCanonicalInput(hold, lx, ly, rx, ry))
 			{
 				g_activeLocalSource.store(static_cast<uint8_t>(src), std::memory_order_release);
 				if (src == LocalPadSource::GameCube && gcPort >= 0 && gcPort < 4)
 					g_activeLocalGcPort.store(static_cast<uint32_t>(gcPort), std::memory_order_release);
 				g_localSourceExplicitlyChosen.store(true, std::memory_order_release);
 			}
-			const MatchLifecyclePhase curPhase = GetMatchLifecyclePhase();
-			const State curState = MatchLifecyclePhaseToState(curPhase);
 			if (curPhase == MatchLifecyclePhase::LaunchingMatch)
 			{
 				// Neutralize all live host inputs while MeleeScene loads (RestoreBaseSnapshot through
@@ -918,18 +919,47 @@ namespace Smash4Online
 				return false;
 			}
 
-			// While striking stages on native StageSelectScene: allow stick/A cursor freely,
-			// strip B-cancel so accidental B-presses never leave Stage Select.
-			if (curState == State::StageStriking || g_inOnlineStageStrike.load(std::memory_order_acquire))
+			// While on native StageSelectScene (Direct 1v1, Rooms, or Ranked SSS):
+			// strictly enforce single-local-cursor ownership so zero secondary controllers or ports
+			// can hijack or fight over the local cursor; strip B-cancel, and in anyonePicks
+			// intercept START/+ rising edge for the seeded random stage pool.
+			if (inStageStrike)
 			{
-				if ((hold | trig | release) & kBtnB)
+				const LocalPadSource lockedSrc = static_cast<LocalPadSource>(g_sssLockedPadSource.load(std::memory_order_acquire));
+				const uint32_t lockedGc = g_sssLockedGcPort.load(std::memory_order_acquire);
+				const bool anyonePicks = g_sssAnyonePicksActive.load(std::memory_order_acquire);
+				const int chOrPort = (src == LocalPadSource::GameCube) ? gcPort : 0;
+				StageSelectInputFilterResult res{};
+				{
+					std::lock_guard lk(g_mtx);
+					res = EvaluateStageSelectControllerFilter(
+						src, chOrPort, lockedSrc, lockedGc, anyonePicks,
+						(hold & kBtnPlus) != 0u, g_sssStartNeedRelease, g_sssPrevPlusHeld);
+				}
+				if (res.blockAll)
+				{
+					hold = trig = release = 0u;
+					lx = ly = rx = ry = 0.0f;
+					return true;
+				}
+				bool modified = false;
+				if (res.stripB && ((hold | trig | release) & kBtnB))
 				{
 					hold &= ~kBtnB;
 					trig &= ~kBtnB;
 					release &= ~kBtnB;
-					return true;
+					modified = true;
 				}
-				return false;
+				if (res.stripPlus && ((hold | trig | release) & kBtnPlus))
+				{
+					hold &= ~kBtnPlus;
+					trig &= ~kBtnPlus;
+					release &= ~kBtnPlus;
+					modified = true;
+				}
+				if (res.triggerRandom)
+					g_sssPendingRandomTrigger.store(true, std::memory_order_release);
+				return modified;
 			}
 
 			auto zeroAll = [&]() {
@@ -1775,8 +1805,49 @@ namespace Smash4Online
 			       pad.triggerR >= 48u;
 		};
 
-		int activePort = static_cast<int>(g_activeLocalGcPort.load(std::memory_order_acquire));
-		if (activePort < 0 || activePort >= static_cast<int>(GameCube::kNumPorts) || !ports[activePort].IsConnected())
+		int activePort = static_cast<int>(inStageStrike
+			? g_sssLockedGcPort.load(std::memory_order_acquire)
+			: g_activeLocalGcPort.load(std::memory_order_acquire));
+		if (inStageStrike)
+		{
+			const LocalPadSource lockedSrc = static_cast<LocalPadSource>(g_sssLockedPadSource.load(std::memory_order_acquire));
+			if (lockedSrc != LocalPadSource::GameCube)
+			{
+				// Locked to VPAD or KPAD during StageSelectScene: neutralize ALL GC ports so zero
+				// GC stick drift or secondary plugs can fight over the local cursor.
+				for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
+				{
+					if (ports[p].IsConnected())
+						ports[p] = GameCube::PadStatus::Neutral(ports[p].type, ports[p].rumblePower);
+				}
+				return;
+			}
+			// Locked to GameCube: NEVER switch activePort unless the locked port was physically unplugged.
+			if (activePort < 0 || activePort >= static_cast<int>(GameCube::kNumPorts) || !ports[activePort].IsConnected())
+			{
+				int fallbackPort = -1;
+				for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
+				{
+					if (ports[p].IsConnected())
+					{
+						fallbackPort = p;
+						break;
+					}
+				}
+				if (fallbackPort >= 0)
+				{
+					activePort = fallbackPort;
+					g_sssLockedGcPort.store(static_cast<uint32_t>(activePort), std::memory_order_release);
+					g_activeLocalGcPort.store(static_cast<uint32_t>(activePort), std::memory_order_release);
+				}
+				else
+				{
+					g_sssLockedPadSource.store(static_cast<uint8_t>(LocalPadSource::Vpad), std::memory_order_release);
+					return;
+				}
+			}
+		}
+		else if (activePort < 0 || activePort >= static_cast<int>(GameCube::kNumPorts) || !ports[activePort].IsConnected())
 		{
 			for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
 			{
@@ -1905,7 +1976,7 @@ namespace Smash4Online
 					pad = GameCube::PadStatus::Neutral(pad.type, pad.rumblePower);
 				continue;
 			}
-			if (hasActiveGcInput(pad))
+			if (!inStageStrike && hasActiveGcInput(pad))
 			{
 				g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::GameCube), std::memory_order_release);
 				g_activeLocalGcPort.store(static_cast<uint32_t>(p), std::memory_order_release);

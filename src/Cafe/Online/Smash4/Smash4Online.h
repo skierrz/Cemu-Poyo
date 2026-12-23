@@ -10,7 +10,9 @@
 #include "Cafe/Online/Smash4/Smash4CssChromePlan.h"
 #include "input/api/GameCube/GCPadStatus.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -629,6 +631,29 @@ namespace Smash4Online
 		int sssRemoteHoverSlot = -1;
 		std::vector<uint8_t> sssStruckStages;
 		std::vector<uint8_t> sssDsrLockedStages;
+
+		// Independent Stage Select cursors (Direct 1v1, Rooms, and Ranked SSS)
+		struct SssCursorOverlayState
+		{
+			bool active = false;
+			int localSlot = 0;
+			bool localValid = false;
+			float localNormX = -1.0f;
+			float localNormY = -1.0f;
+			uint8_t localPage = 0xFFu;
+			uint64_t nowMs = 0u;
+			struct RemoteCursor
+			{
+				bool valid = false;
+				float normX = -1.0f;
+				float normY = -1.0f;
+				uint8_t page = 0xFFu;
+				uint64_t lastSeenMs = 0u;
+				bool isOmega = false;
+			};
+			std::array<RemoteCursor, 4> remotes{};
+		};
+		SssCursorOverlayState sssCursors{};
 	};
 	OverlayHudState GetOverlayHudState();
 
@@ -921,7 +946,8 @@ namespace Smash4Online
 	void EnterStageSelectForStrike(const MatchSetup& setup, int localPort,
 	                               const std::vector<uint16_t>& starters = {},
 	                               const std::vector<uint16_t>& counterpicks = {},
-	                               bool beginSetup = true);
+	                               bool beginSetup = true,
+	                               bool directAnyonePicks = false);
 	void StageSetupBegin(int localPort, const std::vector<uint16_t>& starters = {},
 	                     const std::vector<uint16_t>& counterpicks = {},
 	                     bool enterStageSelect = false);
@@ -1418,6 +1444,452 @@ namespace Smash4Online
 		    inPracticeQueue || inOnlineStageStrike || pendingReplaceScene)
 			return false;
 		return true;
+	}
+
+	// ---- Direct 1v1 Anyone-Picks Stage Select, Seeded Random Pool, S4SS Cursor Sync & Input Isolation ----
+	inline constexpr bool IsDirectAnyonePicksMode(BrawlOnlineCore::SearchMode mode, bool inRoom) noexcept
+	{
+		return !inRoom && mode == BrawlOnlineCore::SearchMode::Direct;
+	}
+
+	inline constexpr bool ShouldEnterStageSelectForMode(
+		BrawlOnlineCore::SearchMode mode, bool inRoom, uint8_t roomStageChoice, bool skipStageStrike) noexcept
+	{
+		if (skipStageStrike)
+			return false;
+		if (mode == BrawlOnlineCore::SearchMode::Ranked || IsDirectAnyonePicksMode(mode, inRoom))
+			return true;
+		return inRoom && (roomStageChoice == 1u || roomStageChoice == 2u || roomStageChoice == 4u);
+	}
+
+	inline constexpr bool ShouldMountRankedSssForStageSelect(
+		bool directAnyonePicks, bool anyonePicks, bool freePickAllStages) noexcept
+	{
+		return !directAnyonePicks && !anyonePicks && !freePickAllStages;
+	}
+
+	inline void FormatAnyonePicksHeaderSlots(
+		bool isDoubles, bool freePickAllStages, bool isDecided, bool is4xmCompact,
+		std::string& outTitle, std::string& outTimer)
+	{
+		if (isDecided)
+			outTitle = "Stage Selected!";
+		else if (isDoubles)
+			outTitle = "2v2 - Pick a Stage";
+		else
+			outTitle = freePickAllStages ? "Direct 1v1 - Pick a Stage" : "Anyone Picks";
+
+		if (is4xmCompact)
+			outTimer.clear();
+		else if (isDecided)
+			outTimer = isDoubles ? "2v2" : (freePickAllStages ? "Direct 1v1" : "Anyone Picks");
+		else
+			outTimer = freePickAllStages ? "Anyone Picks" : "Pick Stage";
+	}
+
+	// S4SS 64-byte StageStrikePacket::flags bit definitions (version 2 backward-compatible)
+	inline constexpr uint8_t kS4ssFlagCursorValid  = 0x01u;
+	inline constexpr uint8_t kS4ssFlagHasPick      = 0x02u;
+	inline constexpr uint8_t kS4ssFlagDecided      = 0x04u;
+	inline constexpr uint8_t kS4ssFlagDecidedAck   = 0x08u;
+	inline constexpr uint8_t kS4ssFlagPickOmega    = 0x10u;
+	inline constexpr uint8_t kS4ssFlagAnyonePicks  = 0x20u;
+
+	// Verified USA v304 StageSelectScene Lumen cursor bounds (0x03301E2C=1920, 0x03301E34=1080)
+	inline constexpr float kSssLumenWidth = 1920.0f;
+	inline constexpr float kSssLumenHeight = 1080.0f;
+	inline constexpr float kSssCursorFixedScale = 10000.0f;
+	inline constexpr uint64_t kSssRemoteCursorTimeoutMs = 1500u;
+	inline constexpr float kSssRemoteCursorSnapDist = 0.15f;
+	inline constexpr float kSssRemoteCursorLerpAlpha = 1.0f / 3.0f;
+
+	inline int16_t EncodeSssCursorCoord(float px, float maxPx) noexcept
+	{
+		if (!std::isfinite(px) || !std::isfinite(maxPx) || maxPx <= 0.0f)
+			return -1;
+		if (px < -64.0f || px > maxPx + 64.0f)
+			return -1;
+		const float norm = std::clamp(px / maxPx, 0.0f, 1.0f);
+		return static_cast<int16_t>(std::lround(norm * kSssCursorFixedScale));
+	}
+
+	inline bool DecodeSssCursorCoord(int16_t raw, float& outNorm) noexcept
+	{
+		if (raw < 0 || raw > static_cast<int16_t>(kSssCursorFixedScale))
+			return false;
+		outNorm = static_cast<float>(raw) / kSssCursorFixedScale;
+		return std::isfinite(outNorm);
+	}
+
+	inline constexpr uint8_t PackS4ssCursorPad(uint8_t cursorPage, uint8_t pickedBySlot, bool hasCursorPage) noexcept
+	{
+		const uint8_t pageBits = (hasCursorPage && cursorPage <= 2u) ? (cursorPage & 0x07u) : 0x07u;
+		const uint8_t slotBits = static_cast<uint8_t>((pickedBySlot & 0x03u) << 3u);
+		const uint8_t validBit = (hasCursorPage && cursorPage <= 2u) ? 0x20u : 0x00u;
+		return static_cast<uint8_t>(pageBits | slotBits | validBit);
+	}
+
+	inline constexpr void UnpackS4ssCursorPad(
+		uint8_t pad, uint8_t& outPage, uint8_t& outPickedBySlot, bool& outHasPage) noexcept
+	{
+		const uint8_t rawPage = static_cast<uint8_t>(pad & 0x07u);
+		outHasPage = ((pad & 0x20u) != 0u) && (rawPage <= 2u);
+		outPage = outHasPage ? rawPage : 0xFFu;
+		outPickedBySlot = static_cast<uint8_t>((pad >> 3u) & 0x03u);
+	}
+
+	struct SssRemoteCursorDisplayState
+	{
+		bool initialized = false;
+		bool visible = false;
+		float curX = -1.0f;
+		float curY = -1.0f;
+
+		void Reset() noexcept
+		{
+			initialized = false;
+			visible = false;
+			curX = -1.0f;
+			curY = -1.0f;
+		}
+	};
+
+	inline bool StepRemoteSssCursor(
+		SssRemoteCursorDisplayState& state,
+		bool targetValid,
+		float targetNormX,
+		float targetNormY,
+		uint8_t remotePage,
+		uint8_t localPage,
+		uint64_t lastSeenMs,
+		uint64_t nowMs) noexcept
+	{
+		const bool validPos = targetValid &&
+			std::isfinite(targetNormX) && std::isfinite(targetNormY) &&
+			targetNormX >= 0.0f && targetNormX <= 1.0f &&
+			targetNormY >= 0.0f && targetNormY <= 1.0f &&
+			!(targetNormX == 0.0f && targetNormY == 0.0f);
+		if (!validPos)
+		{
+			state.Reset();
+			return false;
+		}
+		if (nowMs < lastSeenMs || (nowMs - lastSeenMs) > kSssRemoteCursorTimeoutMs)
+		{
+			state.Reset();
+			return false;
+		}
+		if (localPage <= 2u && remotePage <= 2u && remotePage != localPage)
+		{
+			state.Reset();
+			return false;
+		}
+		const float dx = targetNormX - state.curX;
+		const float dy = targetNormY - state.curY;
+		const float dist = std::hypot(dx, dy);
+		if (!state.initialized || dist > kSssRemoteCursorSnapDist)
+		{
+			state.curX = targetNormX;
+			state.curY = targetNormY;
+			state.initialized = true;
+		}
+		else
+		{
+			state.curX += dx * kSssRemoteCursorLerpAlpha;
+			state.curY += dy * kSssRemoteCursorLerpAlpha;
+		}
+		state.visible = true;
+		return true;
+	}
+
+	// Deterministic non-repeating shuffle-bag random stage pool (Direct 1v1 START / Random tile).
+	struct SeededRandomStagePool
+	{
+		uint64_t seed = 0u;
+		uint32_t generation = 0u;
+		std::vector<uint8_t> basePool;
+		std::vector<uint8_t> bag;
+		size_t cursor = 0u;
+		uint8_t lastDrawn = 0xFFu;
+
+		static uint64_t NextSplitMix64(uint64_t& x) noexcept
+		{
+			uint64_t z = (x += 0x9E3779B97F4A7C15ULL);
+			z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+			z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
+			return z ^ (z >> 31u);
+		}
+
+		void Init(uint64_t seedIn, const std::vector<uint16_t>& activeStages, bool is4xm)
+		{
+			basePool.clear();
+			for (uint16_t sid : activeStages)
+			{
+				if (sid == 0u || sid >= 0xFFu)
+					continue;
+				const uint8_t b = static_cast<uint8_t>(sid);
+				if (std::find(basePool.begin(), basePool.end(), b) == basePool.end())
+					basePool.push_back(b);
+			}
+			if (basePool.empty())
+			{
+				if (is4xm)
+					basePool = { 1u, 19u, 22u, 30u, 29u, 3u, 41u, 10u, 21u, 54u };
+				else
+					basePool = { 1u, 2u, 20u, 29u, 30u, 39u, 48u };
+			}
+			seed = (seedIn != 0u) ? seedIn : 0x534D345355533330ULL;
+			generation = 0u;
+			cursor = 0u;
+			lastDrawn = 0xFFu;
+			bag.clear();
+			RefillBag();
+		}
+
+		bool IsInitialized() const noexcept { return !basePool.empty(); }
+
+		void RefillBag()
+		{
+			bag = basePool;
+			uint64_t st = seed ^ (static_cast<uint64_t>(generation) * 0x9E3779B97F4A7C15ULL);
+			if (bag.size() > 1u)
+			{
+				for (size_t i = bag.size() - 1u; i > 0u; --i)
+				{
+					const size_t j = static_cast<size_t>(NextSplitMix64(st) % static_cast<uint64_t>(i + 1u));
+					std::swap(bag[i], bag[j]);
+				}
+				if (lastDrawn != 0xFFu && bag[0] == lastDrawn)
+					std::swap(bag[0], bag[1]);
+			}
+			++generation;
+			cursor = 0u;
+		}
+
+		uint8_t DrawNext()
+		{
+			if (basePool.empty())
+				Init(seed, {}, false);
+			if (bag.empty() || cursor >= bag.size())
+				RefillBag();
+			const uint8_t picked = bag[cursor++];
+			lastDrawn = picked;
+			return picked;
+		}
+	};
+
+	// Host-authoritative first-pick-wins coordinator for Direct 1v1 and Room Anyone-Picks.
+	struct AnyonePicksCoordinator
+	{
+		static constexpr uint32_t kHostAckTimeoutFrames = 24u; // ~400ms at 60Hz
+
+		struct PickProposal
+		{
+			bool valid = false;
+			uint8_t stageId = 0xFFu;
+			uint8_t stageForm = 0u;
+		};
+
+		bool active = false;
+		uint8_t localSlot = 0u;
+		uint8_t remoteSlotMask = 0u;
+		bool isHost = true;
+
+		bool localProposed = false;
+		uint8_t localProposedStage = 0xFFu;
+		uint8_t localProposedForm = 0u;
+
+		bool decided = false;
+		uint8_t decidedStage = 0xFFu;
+		uint8_t decidedForm = 0u;
+		uint8_t pickedBySlot = 0xFFu;
+
+		uint8_t ackedRemoteMask = 0u;
+		uint32_t framesSinceDecided = 0u;
+		bool readyToFinish = false;
+
+		void Reset(uint8_t localSlotIn, uint8_t remoteSlotMaskIn) noexcept
+		{
+			*this = {};
+			active = true;
+			localSlot = static_cast<uint8_t>(std::min<uint8_t>(localSlotIn, 3u));
+			remoteSlotMask = static_cast<uint8_t>(remoteSlotMaskIn & static_cast<uint8_t>(~(1u << localSlot)));
+			isHost = (localSlot == 0u);
+		}
+
+		void Clear() noexcept { *this = {}; }
+
+		bool SubmitLocalPick(uint8_t stageId, uint8_t stageForm) noexcept
+		{
+			if (!active || decided || stageId == 0u || stageId == 0xFFu)
+				return false;
+			const uint8_t form = (stageForm != 0u) ? 1u : 0u;
+			if (isHost)
+			{
+				decided = true;
+				decidedStage = stageId;
+				decidedForm = form;
+				pickedBySlot = localSlot;
+				localProposed = true;
+				localProposedStage = stageId;
+				localProposedForm = form;
+				framesSinceDecided = 0u;
+				if (remoteSlotMask == 0u)
+					readyToFinish = true;
+				return true;
+			}
+			if (!localProposed)
+			{
+				localProposed = true;
+				localProposedStage = stageId;
+				localProposedForm = form;
+				return true;
+			}
+			return false;
+		}
+
+		bool ApplyRemoteProposal(uint8_t remoteSlot, uint8_t stageId, uint8_t stageForm) noexcept
+		{
+			if (!active || !isHost || decided || remoteSlot >= 4u || remoteSlot == localSlot)
+				return false;
+			if (stageId == 0u || stageId == 0xFFu)
+				return false;
+			decided = true;
+			decidedStage = stageId;
+			decidedForm = (stageForm != 0u) ? 1u : 0u;
+			pickedBySlot = remoteSlot;
+			framesSinceDecided = 0u;
+			if (remoteSlotMask == 0u)
+				readyToFinish = true;
+			return true;
+		}
+
+		// Deterministic lowest-slot tie-break across same-tick proposals (slots 0..3).
+		bool ApplySimultaneousProposals(const std::array<PickProposal, 4>& proposals) noexcept
+		{
+			if (!active || !isHost || decided)
+				return false;
+			for (uint8_t slot = 0u; slot < 4u; ++slot)
+			{
+				const auto& p = proposals[slot];
+				if (!p.valid || p.stageId == 0u || p.stageId == 0xFFu)
+					continue;
+				if (slot == localSlot)
+					return SubmitLocalPick(p.stageId, p.stageForm);
+				return ApplyRemoteProposal(slot, p.stageId, p.stageForm);
+			}
+			return false;
+		}
+
+		bool ApplyRemoteAck(uint8_t remoteSlot) noexcept
+		{
+			if (!active || !isHost || !decided || remoteSlot >= 4u)
+				return false;
+			if ((remoteSlotMask & static_cast<uint8_t>(1u << remoteSlot)) == 0u)
+				return false;
+			ackedRemoteMask |= static_cast<uint8_t>(1u << remoteSlot);
+			if ((ackedRemoteMask & remoteSlotMask) == remoteSlotMask)
+				readyToFinish = true;
+			return true;
+		}
+
+		bool ApplyHostDecision(uint8_t hostSlot, uint8_t stageId, uint8_t stageForm, uint8_t pickedBy) noexcept
+		{
+			if (!active || isHost || decided || hostSlot != 0u)
+				return false;
+			if (stageId == 0u || stageId == 0xFFu)
+				return false;
+			decided = true;
+			decidedStage = stageId;
+			decidedForm = (stageForm != 0u) ? 1u : 0u;
+			pickedBySlot = (pickedBy < 4u) ? pickedBy : 0u;
+			readyToFinish = true;
+			return true;
+		}
+
+		bool TickHostAckWait() noexcept
+		{
+			if (!active || !isHost || !decided)
+				return false;
+			if (readyToFinish)
+				return true;
+			if ((ackedRemoteMask & remoteSlotMask) == remoteSlotMask)
+			{
+				readyToFinish = true;
+				return true;
+			}
+			if (++framesSinceDecided >= kHostAckTimeoutFrames)
+			{
+				readyToFinish = true;
+				return true;
+			}
+			return false;
+		}
+	};
+
+	struct StageSelectInputFilterResult
+	{
+		bool blockAll = false;
+		bool stripB = false;
+		bool stripPlus = false;
+		bool triggerRandom = false;
+	};
+
+	// Strict single-local-cursor input isolation across ALL modes (Direct 1v1, Rooms, Ranked SSS).
+	inline StageSelectInputFilterResult EvaluateStageSelectControllerFilter(
+		LocalPadSource src,
+		int channelOrGcPort,
+		LocalPadSource lockedSource,
+		uint32_t lockedGcPort,
+		bool anyonePicks,
+		bool plusHeldNow,
+		bool& startNeedReleaseInOut,
+		bool& prevPlusHeldInOut) noexcept
+	{
+		StageSelectInputFilterResult res{};
+		if (src != lockedSource)
+		{
+			res.blockAll = true;
+			return res;
+		}
+		if (src == LocalPadSource::GameCube)
+		{
+			if (channelOrGcPort < 0 || static_cast<uint32_t>(channelOrGcPort) != lockedGcPort)
+			{
+				res.blockAll = true;
+				return res;
+			}
+		}
+		else
+		{
+			if (channelOrGcPort != 0)
+			{
+				res.blockAll = true;
+				return res;
+			}
+		}
+		res.stripB = true;
+		if (anyonePicks)
+		{
+			res.stripPlus = true;
+			if (startNeedReleaseInOut)
+			{
+				if (!plusHeldNow)
+					startNeedReleaseInOut = false;
+				prevPlusHeldInOut = plusHeldNow;
+			}
+			else
+			{
+				if (plusHeldNow && !prevPlusHeldInOut)
+					res.triggerRandom = true;
+				prevPlusHeldInOut = plusHeldNow;
+			}
+		}
+		else
+		{
+			prevPlusHeldInOut = plusHeldNow;
+		}
+		return res;
 	}
 
 	// Shutdown / reset state on emulator exit.

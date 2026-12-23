@@ -330,6 +330,8 @@ namespace BrawlOnlineCore
 		std::vector<uint8_t> page;
 		bool anyonePicks = false;
 		bool alternateStages = false;
+		bool freePickAllStages = false;
+		bool isDoubles = false;
 		std::vector<uint8_t> omegaStages;
 		uint16_t decidedStage = 0xFFFF;
 		std::string text;
@@ -348,12 +350,15 @@ namespace BrawlOnlineCore
 	                           const std::vector<uint16_t>& starters,
 	                           const std::vector<uint16_t>& counterpicks,
 	                           const std::vector<uint8_t>& strikes,
-	                           uint8_t bans, bool dsr, bool anyonePicks, bool alternateStages);
+	                           uint8_t bans, bool dsr, bool anyonePicks, bool alternateStages,
+	                           bool freePickAllStages = false,
+	                           bool isDoubles = false);
 	void StageSetupEnd();
 	bool StageSetupIsActive();
 	bool StageSetupSetDone();
 	bool StageSetupAct(uint8_t stageId);
 	bool StageSetupSyncRemoteAction(int actorSlot, uint8_t stageId);
+	bool StageSetupForceDecided(uint8_t actorSlot, uint8_t stageId);
 	std::vector<uint8_t> StageSetupGetStruckStages();
 	std::vector<StageSetupAction> StageSetupGetActions();
 	void StageSetupOnGameResult(uint8_t winnerPort, uint16_t stageId);

@@ -805,12 +805,12 @@ namespace Smash4Online
 
 			void RenderOverlay(float windowWidth, float windowHeight, float fontSize) override
 			{
-				const auto s4 = Smash4Online::GetOverlayHudState();
-				Smash4OverlayUi::Render(s4, Vector2f{ windowWidth, windowHeight }, fontSize);
 #if defined(ENABLE_4GLORY_PLUGIN)
 				if (LaunchSettings::IsForGloryEnabled())
 					ForGloryOnline::Extensions::RenderOverlay(windowWidth, windowHeight);
 #endif
+				const auto s4 = Smash4Online::GetOverlayHudState();
+				Smash4OverlayUi::Render(s4, Vector2f{ windowWidth, windowHeight }, fontSize);
 			}
 
 			void ReleaseOverlayGpuResources() override

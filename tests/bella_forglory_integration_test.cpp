@@ -42,6 +42,8 @@ namespace fs = std::filesystem;
 #include "wiiunet/udp_socket.h"
 #include "wiiunet/wire_io.h"
 
+#include <limits>
+#include <set>
 #include <picojson.h>
 
 #include <algorithm>
@@ -7480,6 +7482,344 @@ namespace
 		BFG_CHECK(!ShouldNormalizeCssUiInputActionMasks(true, false, false, true, 0x90u, 0x120u));
 		BFG_CHECK(!ShouldNormalizeCssUiInputActionMasks(true, false, false, false, 0u, 0u));
 	}
+
+	// 32. Direct 1v1 / 2v2 Anyone-Picks Stage Select, Seeded Random Stage Pool,
+	//     Host-Authoritative First-Pick-Wins + ACK Convergence, Independent Labeled Cursors,
+	//     and Strict Single-Local-Cursor Input Isolation (Vanilla + 4xM + custom mods).
+	void TestDirectAnyonePicksStageSelectCursorsAndProtocol()
+	{
+		// 24a. Mode entry predicates across all 8 SSS modes (Direct 1v1/2v2, Ranked 1v1/2v2, Rooms, Unranked).
+		BFG_CHECK(Smash4Online::IsDirectAnyonePicksMode(BrawlOnlineCore::SearchMode::Direct, false));
+		BFG_CHECK(!Smash4Online::IsDirectAnyonePicksMode(BrawlOnlineCore::SearchMode::Direct, true));
+		BFG_CHECK(!Smash4Online::IsDirectAnyonePicksMode(BrawlOnlineCore::SearchMode::Ranked, false));
+		BFG_CHECK(!Smash4Online::IsDirectAnyonePicksMode(BrawlOnlineCore::SearchMode::Unranked, false));
+
+		BFG_CHECK(Smash4Online::ShouldEnterStageSelectForMode(BrawlOnlineCore::SearchMode::Direct, false, 0u, false));
+		BFG_CHECK(!Smash4Online::ShouldEnterStageSelectForMode(BrawlOnlineCore::SearchMode::Direct, false, 0u, true));
+		BFG_CHECK(Smash4Online::ShouldEnterStageSelectForMode(BrawlOnlineCore::SearchMode::Ranked, false, 0u, false));
+		BFG_CHECK(!Smash4Online::ShouldEnterStageSelectForMode(BrawlOnlineCore::SearchMode::Unranked, false, 0u, false));
+		BFG_CHECK(Smash4Online::ShouldEnterStageSelectForMode(BrawlOnlineCore::SearchMode::Teams, true, 4u, false)); // Room Anyone-Picks
+		BFG_CHECK(Smash4Online::ShouldEnterStageSelectForMode(BrawlOnlineCore::SearchMode::Teams, true, 2u, false)); // Room Strike
+		BFG_CHECK(Smash4Online::ShouldEnterStageSelectForMode(BrawlOnlineCore::SearchMode::Teams, true, 1u, false)); // Room LoserPicksList
+		BFG_CHECK(!Smash4Online::ShouldEnterStageSelectForMode(BrawlOnlineCore::SearchMode::Teams, true, 3u, false)); // Room RandomLegal
+
+		// 24b. StageSetupBeginCustom with anyonePicks + freePickAllStages (Direct 1v1 & Direct 2v2)
+		//      + zero Ranked SSS modal policy + clean Vanilla/4xM headers + arbitrary custom mod stage IDs accepted.
+		{
+			BFG_CHECK(!Smash4Online::ShouldMountRankedSssForStageSelect(true, true, true));   // Direct 1v1 / 2v2
+			BFG_CHECK(!Smash4Online::ShouldMountRankedSssForStageSelect(false, true, true));  // Room Anyone-Picks
+			BFG_CHECK(!Smash4Online::ShouldMountRankedSssForStageSelect(false, true, false)); // Any anyonePicks
+			BFG_CHECK(Smash4Online::ShouldMountRankedSssForStageSelect(false, false, false)); // Ranked 1v1 / 2v2 / Room Strike
+
+			std::string hdrTitle, hdrTimer;
+			Smash4Online::FormatAnyonePicksHeaderSlots(false, true, false, false, hdrTitle, hdrTimer);
+			BFG_CHECK(hdrTitle == "Direct 1v1 - Pick a Stage" && hdrTimer == "Anyone Picks");
+			Smash4Online::FormatAnyonePicksHeaderSlots(false, true, false, true, hdrTitle, hdrTimer);
+			BFG_CHECK(hdrTitle == "Direct 1v1 - Pick a Stage" && hdrTimer.empty());
+			Smash4Online::FormatAnyonePicksHeaderSlots(true, true, false, false, hdrTitle, hdrTimer);
+			BFG_CHECK(hdrTitle == "2v2 - Pick a Stage" && hdrTimer == "Anyone Picks");
+			Smash4Online::FormatAnyonePicksHeaderSlots(true, true, false, true, hdrTitle, hdrTimer);
+			BFG_CHECK(hdrTitle == "2v2 - Pick a Stage" && hdrTimer.empty());
+
+			ForGloryOnline::CoreBackend::SetActive(true);
+
+			const std::vector<uint16_t> starters = { 1u, 2u, 20u, 29u, 30u };
+			const std::vector<uint16_t> stages = { 1u, 2u, 20u, 29u, 30u, 39u, 48u };
+			ForGloryOnline::CoreBackend::StageSetupBeginCustom(
+				0, 0u, starters, stages, {}, 0u, false, true, true, true, false);
+			auto v1 = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(v1.active);
+			BFG_CHECK(v1.anyonePicks);
+			BFG_CHECK(v1.freePickAllStages);
+			BFG_CHECK(v1.alternateStages);
+			BFG_CHECK(!v1.isDoubles);
+			BFG_CHECK(v1.myTurn);
+			BFG_CHECK(!v1.isStriking);
+			BFG_CHECK(v1.type == BrawlOnlineCore::StageStepType::Pick);
+			BFG_CHECK(v1.seconds == 0u);
+			BFG_CHECK(!v1.timeUp);
+			// Arbitrary custom mod stage ID (not in starters/stages) must be accepted in freePickAllStages!
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(147u));
+			v1 = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(v1.decidedStage == 147u);
+
+			// Doubles 2v2 Anyone-Picks (freePickAllStages=true, isDoubles=true) + custom stage 0xFE.
+			ForGloryOnline::CoreBackend::StageSetupBeginCustom(
+				2, 0u, starters, stages, {}, 0u, false, true, true, true, true);
+			auto v2 = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(v2.active && v2.anyonePicks && v2.freePickAllStages && v2.isDoubles && v2.myTurn);
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupForceDecided(3u, 0xFEu));
+			v2 = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(v2.decidedStage == 0xFEu);
+
+			// Random tile sentinel (0) and unknown (0xFF) must never be committed raw to StageSetup.
+			ForGloryOnline::CoreBackend::StageSetupBeginCustom(
+				0, 0u, starters, stages, {}, 0u, false, true, true, true, false);
+			BFG_CHECK(!ForGloryOnline::CoreBackend::StageSetupAct(0u));
+			BFG_CHECK(!ForGloryOnline::CoreBackend::StageSetupAct(0xFFu));
+			ForGloryOnline::CoreBackend::StageSetupEnd();
+			ForGloryOnline::CoreBackend::SetActive(false);
+		}
+
+		// 24c. Host-authoritative first-pick-wins + packet-loss safe ACK convergence + property tests.
+		{
+			// Case 1: Host picks first (Omega form) -> waits for Guest ACK -> converges.
+			Smash4Online::AnyonePicksCoordinator host{}, guest{};
+			host.Reset(0u, 0x02u);
+			guest.Reset(1u, 0x01u);
+			BFG_CHECK(host.SubmitLocalPick(51u, 1u));
+			BFG_CHECK(host.decided && host.decidedStage == 51u && host.decidedForm == 1u && host.pickedBySlot == 0u);
+			BFG_CHECK(!host.readyToFinish);
+			BFG_CHECK(guest.ApplyHostDecision(0u, host.decidedStage, host.decidedForm, host.pickedBySlot));
+			BFG_CHECK(guest.decided && guest.readyToFinish && guest.decidedStage == 51u && guest.decidedForm == 1u);
+			BFG_CHECK(host.ApplyRemoteAck(1u));
+			BFG_CHECK(host.readyToFinish);
+
+			// Case 2: Guest picks first -> MUST NOT prematurely finish locally!
+			host.Reset(0u, 0x02u);
+			guest.Reset(1u, 0x01u);
+			BFG_CHECK(guest.SubmitLocalPick(30u, 1u));
+			BFG_CHECK(guest.localProposed && guest.localProposedStage == 30u && guest.localProposedForm == 1u);
+			BFG_CHECK(!guest.decided && !guest.readyToFinish);
+			// Rogue non-host decision spoof must be ignored by Guest.
+			BFG_CHECK(!guest.ApplyHostDecision(1u, 1u, 0u, 1u));
+			BFG_CHECK(!guest.decided);
+			// Host receives Guest proposal -> latches -> broadcasts -> Guest receives -> Host gets ACK.
+			BFG_CHECK(host.ApplyRemoteProposal(1u, guest.localProposedStage, guest.localProposedForm));
+			BFG_CHECK(host.decided && host.decidedStage == 30u && host.decidedForm == 1u && host.pickedBySlot == 1u);
+			BFG_CHECK(!host.readyToFinish);
+			BFG_CHECK(guest.ApplyHostDecision(0u, host.decidedStage, host.decidedForm, host.pickedBySlot));
+			BFG_CHECK(guest.readyToFinish && guest.decidedStage == 30u && guest.decidedForm == 1u && guest.pickedBySlot == 1u);
+			BFG_CHECK(host.ApplyRemoteAck(1u));
+			BFG_CHECK(host.readyToFinish);
+
+			// Case 3: Simultaneous same-tick tie-break (lowest slot wins deterministically across 4 slots).
+			host.Reset(0u, 0x0Eu); // 4P Doubles Host
+			std::array<Smash4Online::AnyonePicksCoordinator::PickProposal, 4> sim{};
+			sim[3] = { true, 48u, 0u };
+			sim[1] = { true, 20u, 1u };
+			sim[2] = { true, 29u, 0u };
+			BFG_CHECK(host.ApplySimultaneousProposals(sim));
+			BFG_CHECK(host.decidedStage == 20u && host.decidedForm == 1u && host.pickedBySlot == 1u);
+			BFG_CHECK(!host.readyToFinish);
+			// Must wait for ALL 3 remote peers (P2, P3, P4) to ACK before finishing early.
+			BFG_CHECK(host.ApplyRemoteAck(1u));
+			BFG_CHECK(!host.readyToFinish);
+			BFG_CHECK(host.ApplyRemoteAck(2u));
+			BFG_CHECK(!host.readyToFinish);
+			BFG_CHECK(host.ApplyRemoteAck(3u));
+			BFG_CHECK(host.readyToFinish);
+
+			// Case 4: 100% ACK packet drop -> Host converges cleanly at exactly kHostAckTimeoutFrames (24f).
+			host.Reset(0u, 0x02u);
+			BFG_CHECK(host.SubmitLocalPick(2u, 0u));
+			for (uint32_t f = 1u; f < Smash4Online::AnyonePicksCoordinator::kHostAckTimeoutFrames; ++f)
+			{
+				BFG_CHECK(!host.TickHostAckWait());
+				BFG_CHECK(!host.readyToFinish);
+			}
+			BFG_CHECK(host.TickHostAckWait());
+			BFG_CHECK(host.readyToFinish);
+
+			// Case 5: Property test across 200 randomized scenarios with packet loss + simultaneous races.
+			uint64_t prng = 0x474C4F5259315631ULL;
+			uint32_t reachedHostFirst = 0u, reachedGuestFirst = 0u, reachedTieBreak = 0u, reachedTimeout = 0u;
+			for (int trial = 0; trial < 200; ++trial)
+			{
+				const uint8_t hStage = static_cast<uint8_t>(1u + (Smash4Online::SeededRandomStagePool::NextSplitMix64(prng) % 200u));
+				const uint8_t gStage = static_cast<uint8_t>(1u + (Smash4Online::SeededRandomStagePool::NextSplitMix64(prng) % 200u));
+				const uint8_t hForm = static_cast<uint8_t>(Smash4Online::SeededRandomStagePool::NextSplitMix64(prng) & 1u);
+				const uint8_t gForm = static_cast<uint8_t>(Smash4Online::SeededRandomStagePool::NextSplitMix64(prng) & 1u);
+				const uint64_t scenario = Smash4Online::SeededRandomStagePool::NextSplitMix64(prng) % 4u;
+
+				Smash4Online::AnyonePicksCoordinator h{}, g{};
+				h.Reset(0u, 0x02u);
+				g.Reset(1u, 0x01u);
+
+				if (scenario == 0u)
+				{
+					++reachedHostFirst;
+					BFG_CHECK(h.SubmitLocalPick(hStage, hForm));
+					(void)g.SubmitLocalPick(gStage, gForm);
+					BFG_CHECK(!g.decided);
+					BFG_CHECK(g.ApplyHostDecision(0u, h.decidedStage, h.decidedForm, h.pickedBySlot));
+					BFG_CHECK(h.ApplyRemoteAck(1u));
+				}
+				else if (scenario == 1u)
+				{
+					++reachedGuestFirst;
+					BFG_CHECK(g.SubmitLocalPick(gStage, gForm));
+					BFG_CHECK(h.ApplyRemoteProposal(1u, g.localProposedStage, g.localProposedForm));
+					BFG_CHECK(g.ApplyHostDecision(0u, h.decidedStage, h.decidedForm, h.pickedBySlot));
+					BFG_CHECK(h.ApplyRemoteAck(1u));
+				}
+				else if (scenario == 2u)
+				{
+					++reachedTieBreak;
+					std::array<Smash4Online::AnyonePicksCoordinator::PickProposal, 4> both{};
+					both[0] = { true, hStage, hForm };
+					both[1] = { true, gStage, gForm };
+					BFG_CHECK(g.SubmitLocalPick(gStage, gForm));
+					BFG_CHECK(h.ApplySimultaneousProposals(both));
+					BFG_CHECK(h.pickedBySlot == 0u);
+					BFG_CHECK(g.ApplyHostDecision(0u, h.decidedStage, h.decidedForm, h.pickedBySlot));
+					BFG_CHECK(h.ApplyRemoteAck(1u));
+				}
+				else
+				{
+					++reachedTimeout;
+					BFG_CHECK(h.SubmitLocalPick(hStage, hForm));
+					BFG_CHECK(g.ApplyHostDecision(0u, h.decidedStage, h.decidedForm, h.pickedBySlot));
+					for (uint32_t f = 0u; f < Smash4Online::AnyonePicksCoordinator::kHostAckTimeoutFrames; ++f)
+						(void)h.TickHostAckWait();
+				}
+				BFG_CHECK(h.readyToFinish && g.readyToFinish);
+				BFG_CHECK(h.decidedStage == g.decidedStage);
+				BFG_CHECK(h.decidedForm == g.decidedForm);
+				BFG_CHECK(h.pickedBySlot == g.pickedBySlot);
+			}
+			BFG_CHECK(reachedHostFirst > 0u && reachedGuestFirst > 0u && reachedTieBreak > 0u && reachedTimeout > 0u);
+		}
+
+		// 24d. Seeded non-repeating Random stage pool (Vanilla, 4xM, custom mods, cross-cycle refill).
+		{
+			Smash4Online::SeededRandomStagePool poolA{}, poolB{};
+			const std::vector<uint16_t> customModList = { 0u, 77u, 88u, 77u, 99u, 120u, 0xFFu };
+			poolA.Init(0x123456789ABCDEF0ULL, customModList, false);
+			poolB.Init(0x123456789ABCDEF0ULL, customModList, false);
+			BFG_CHECK(poolA.basePool.size() == 4u);
+
+			uint8_t prevLast = 0xFFu;
+			for (int cycle = 0; cycle < 4; ++cycle)
+			{
+				std::set<uint8_t> seen;
+				uint8_t firstOfCycle = 0xFFu;
+				uint8_t lastOfCycle = 0xFFu;
+				for (size_t i = 0u; i < poolA.basePool.size(); ++i)
+				{
+					const uint8_t a = poolA.DrawNext();
+					const uint8_t b = poolB.DrawNext();
+					BFG_CHECK(a == b);
+					BFG_CHECK(a == 77u || a == 88u || a == 99u || a == 120u);
+					BFG_CHECK(seen.insert(a).second);
+					if (i == 0u) firstOfCycle = a;
+					lastOfCycle = a;
+				}
+				if (prevLast != 0xFFu)
+					BFG_CHECK(firstOfCycle != prevLast);
+				prevLast = lastOfCycle;
+			}
+
+			// Default Vanilla vs 4xM fallback pools when active stage list is empty.
+			Smash4Online::SeededRandomStagePool vanPool{}, mod4xmPool{};
+			vanPool.Init(42ULL, {}, false);
+			mod4xmPool.Init(42ULL, {}, true);
+			BFG_CHECK(vanPool.basePool.size() == 7u);
+			BFG_CHECK(mod4xmPool.basePool.size() == 10u);
+		}
+
+		// 24e. Cursor sync encode/decode + pad pack/unpack + lerp + jump snap + page-mismatch + timeout + hostile floats.
+		{
+			const int16_t ex = Smash4Online::EncodeSssCursorCoord(960.0f, Smash4Online::kSssLumenWidth);
+			const int16_t ey = Smash4Online::EncodeSssCursorCoord(540.0f, Smash4Online::kSssLumenHeight);
+			BFG_CHECK(ex == 5000 && ey == 5000);
+			float dx = 0.0f, dy = 0.0f;
+			BFG_CHECK(Smash4Online::DecodeSssCursorCoord(ex, dx) && std::fabs(dx - 0.5f) < 0.0002f);
+			BFG_CHECK(Smash4Online::DecodeSssCursorCoord(ey, dy) && std::fabs(dy - 0.5f) < 0.0002f);
+
+			const float nanVal = std::numeric_limits<float>::quiet_NaN();
+			const float infVal = std::numeric_limits<float>::infinity();
+			BFG_CHECK(Smash4Online::EncodeSssCursorCoord(nanVal, 1920.0f) == -1);
+			BFG_CHECK(Smash4Online::EncodeSssCursorCoord(infVal, 1920.0f) == -1);
+			BFG_CHECK(Smash4Online::EncodeSssCursorCoord(-infVal, 1920.0f) == -1);
+			BFG_CHECK(Smash4Online::EncodeSssCursorCoord(-500.0f, 1920.0f) == -1);
+			BFG_CHECK(Smash4Online::EncodeSssCursorCoord(5000.0f, 1920.0f) == -1);
+			BFG_CHECK(!Smash4Online::DecodeSssCursorCoord(-1, dx));
+			BFG_CHECK(!Smash4Online::DecodeSssCursorCoord(10001, dx));
+
+			for (uint8_t slot = 0u; slot < 4u; ++slot)
+			{
+				for (uint8_t pg = 0u; pg <= 2u; ++pg)
+				{
+					const uint8_t packed = Smash4Online::PackS4ssCursorPad(pg, slot, true);
+					uint8_t outPg = 0xFFu, outSlot = 0xFFu;
+					bool outHas = false;
+					Smash4Online::UnpackS4ssCursorPad(packed, outPg, outSlot, outHas);
+					BFG_CHECK(outHas && outPg == pg && outSlot == slot);
+				}
+				const uint8_t packedUnknown = Smash4Online::PackS4ssCursorPad(0xFFu, slot, false);
+				uint8_t outPg = 0u, outSlot = 0xFFu;
+				bool outHas = true;
+				Smash4Online::UnpackS4ssCursorPad(packedUnknown, outPg, outSlot, outHas);
+				BFG_CHECK(!outHas && outPg == 0xFFu && outSlot == slot);
+			}
+
+			Smash4Online::SssRemoteCursorDisplayState rc{};
+			BFG_CHECK(!Smash4Online::StepRemoteSssCursor(rc, true, 0.0f, 0.0f, 0u, 0u, 1000u, 1050u));
+			BFG_CHECK(!Smash4Online::StepRemoteSssCursor(rc, true, nanVal, 0.5f, 0u, 0u, 1000u, 1050u));
+			BFG_CHECK(Smash4Online::StepRemoteSssCursor(rc, true, 0.30f, 0.40f, 0u, 0u, 1000u, 1050u));
+			BFG_CHECK(rc.visible && std::fabs(rc.curX - 0.30f) < 1e-5f && std::fabs(rc.curY - 0.40f) < 1e-5f);
+
+			// Small move (+0.09 X <= 0.15) -> 1/3 lerp to 0.33.
+			BFG_CHECK(Smash4Online::StepRemoteSssCursor(rc, true, 0.39f, 0.40f, 0u, 0u, 1050u, 1100u));
+			BFG_CHECK(std::fabs(rc.curX - 0.33f) < 1e-5f && std::fabs(rc.curY - 0.40f) < 1e-5f);
+
+			// Large jump (> 0.15) -> instant snap.
+			BFG_CHECK(Smash4Online::StepRemoteSssCursor(rc, true, 0.80f, 0.70f, 0u, 0u, 1100u, 1150u));
+			BFG_CHECK(std::fabs(rc.curX - 0.80f) < 1e-5f && std::fabs(rc.curY - 0.70f) < 1e-5f);
+
+			// Page mismatch -> hidden and state reset.
+			BFG_CHECK(!Smash4Online::StepRemoteSssCursor(rc, true, 0.80f, 0.70f, 1u, 0u, 1150u, 1200u));
+			BFG_CHECK(!rc.visible && !rc.initialized);
+
+			// Back on same page, fresh at 1500ms -> visible; at 1501ms -> hidden.
+			BFG_CHECK(Smash4Online::StepRemoteSssCursor(rc, true, 0.50f, 0.50f, 0u, 0u, 1200u, 2700u));
+			BFG_CHECK(rc.visible);
+			BFG_CHECK(!Smash4Online::StepRemoteSssCursor(rc, true, 0.50f, 0.50f, 0u, 0u, 1200u, 2701u));
+			BFG_CHECK(!rc.visible);
+		}
+
+		// 24f. Strict single-local-cursor input isolation across VPAD / KPAD / GameCube (all modes).
+		{
+			bool needRel = true;
+			bool prevPlus = true;
+			auto rVpad = Smash4Online::EvaluateStageSelectControllerFilter(
+				Smash4Online::LocalPadSource::Vpad, 0, Smash4Online::LocalPadSource::GameCube, 2u, true, false, needRel, prevPlus);
+			BFG_CHECK(rVpad.blockAll);
+			auto rKpad = Smash4Online::EvaluateStageSelectControllerFilter(
+				Smash4Online::LocalPadSource::Kpad, 0, Smash4Online::LocalPadSource::GameCube, 2u, true, false, needRel, prevPlus);
+			BFG_CHECK(rKpad.blockAll);
+			for (int p = 0; p < 4; ++p)
+			{
+				auto rGc = Smash4Online::EvaluateStageSelectControllerFilter(
+					Smash4Online::LocalPadSource::GameCube, p, Smash4Online::LocalPadSource::GameCube, 2u, true, true, needRel, prevPlus);
+				if (p != 2)
+					BFG_CHECK(rGc.blockAll);
+				else
+					BFG_CHECK(!rGc.blockAll && rGc.stripB && rGc.stripPlus && !rGc.triggerRandom);
+			}
+			auto rRel = Smash4Online::EvaluateStageSelectControllerFilter(
+				Smash4Online::LocalPadSource::GameCube, 2, Smash4Online::LocalPadSource::GameCube, 2u, true, false, needRel, prevPlus);
+			BFG_CHECK(!rRel.blockAll && !rRel.triggerRandom && !needRel);
+			auto rTrig = Smash4Online::EvaluateStageSelectControllerFilter(
+				Smash4Online::LocalPadSource::GameCube, 2, Smash4Online::LocalPadSource::GameCube, 2u, true, true, needRel, prevPlus);
+			BFG_CHECK(!rTrig.blockAll && rTrig.stripB && rTrig.stripPlus && rTrig.triggerRandom);
+			auto rHold = Smash4Online::EvaluateStageSelectControllerFilter(
+				Smash4Online::LocalPadSource::GameCube, 2, Smash4Online::LocalPadSource::GameCube, 2u, true, true, needRel, prevPlus);
+			BFG_CHECK(!rHold.blockAll && rHold.stripPlus && !rHold.triggerRandom);
+
+			bool rkRel = false, rkPrev = false;
+			BFG_CHECK(Smash4Online::EvaluateStageSelectControllerFilter(
+				Smash4Online::LocalPadSource::Vpad, 1, Smash4Online::LocalPadSource::Vpad, 0u, false, true, rkRel, rkPrev).blockAll);
+			BFG_CHECK(Smash4Online::EvaluateStageSelectControllerFilter(
+				Smash4Online::LocalPadSource::Kpad, 0, Smash4Online::LocalPadSource::Vpad, 0u, false, true, rkRel, rkPrev).blockAll);
+			BFG_CHECK(Smash4Online::EvaluateStageSelectControllerFilter(
+				Smash4Online::LocalPadSource::GameCube, 0, Smash4Online::LocalPadSource::Vpad, 0u, false, true, rkRel, rkPrev).blockAll);
+			auto rVpadRanked = Smash4Online::EvaluateStageSelectControllerFilter(
+				Smash4Online::LocalPadSource::Vpad, 0, Smash4Online::LocalPadSource::Vpad, 0u, false, true, rkRel, rkPrev);
+			BFG_CHECK(!rVpadRanked.blockAll && rVpadRanked.stripB && !rVpadRanked.stripPlus && !rVpadRanked.triggerRandom);
+		}
+	}
 } // namespace
 
 int main()
@@ -7552,34 +7892,37 @@ int main()
 		std::printf("[22/28] TestLauncherQueueIdleCssHandoffAndS4msDisplayName...\n");
 		std::fflush(stdout);
 		TestLauncherQueueIdleCssHandoffAndS4msDisplayName();
-		std::printf("[23/28] TestPlaytest21To24Frame0RoomPortAndSoloCssInvariants...\n");
+		std::printf("[23/31] TestPlaytest21To24Frame0RoomPortAndSoloCssInvariants...\n");
 		std::fflush(stdout);
 		TestPlaytest21To24Frame0RoomPortAndSoloCssInvariants();
-		std::printf("[24/28] TestV034HotfixInvariants...\n");
+		std::printf("[24/31] TestV034HotfixInvariants...\n");
 		std::fflush(stdout);
 		TestV034HotfixInvariants();
-		std::printf("[25/28] TestBrawlOnlineGemsTeardownPortColorSpectateAndHygiene...\n");
+		std::printf("[25/31] TestBrawlOnlineGemsTeardownPortColorSpectateAndHygiene...\n");
 		std::fflush(stdout);
 		TestBrawlOnlineGemsTeardownPortColorSpectateAndHygiene();
-		std::printf("[26/28] TestV034PortColorsRoomRosterAndColdBootPadSeeding...\n");
+		std::printf("[26/31] TestV034PortColorsRoomRosterAndColdBootPadSeeding...\n");
 		std::fflush(stdout);
 		TestV034PortColorsRoomRosterAndColdBootPadSeeding();
-		std::printf("[27/28] TestV0341GpuStreamOutDrainNametagKeyConfigAndFighterNames...\n");
+		std::printf("[27/31] TestV0341GpuStreamOutDrainNametagKeyConfigAndFighterNames...\n");
 		std::fflush(stdout);
 		TestV0341GpuStreamOutDrainNametagKeyConfigAndFighterNames();
-		std::printf("[28/29] TestV0341Rooms3pAndCursorFixes...\n");
+		std::printf("[28/31] TestV0341Rooms3pAndCursorFixes...\n");
 		std::fflush(stdout);
 		TestV0341Rooms3pAndCursorFixes();
-		std::printf("[29/30] TestV035RoomGuestCursorPortraitAndFlagsFixes...\n");
+		std::printf("[29/31] TestV035RoomGuestCursorPortraitAndFlagsFixes...\n");
 		std::fflush(stdout);
 		TestV035RoomGuestCursorPortraitAndFlagsFixes();
 		std::printf("[30/31] TestV035SystemLevelClockLifecycleNetcodeAndFuzzGuards...\n");
 		std::fflush(stdout);
 		TestV035SystemLevelClockLifecycleNetcodeAndFuzzGuards();
-		std::printf("[31/31] TestV035Hotfix58OneVOneCssTokenAndYGuard...\n");
+		std::printf("[31/32] TestV035Hotfix58OneVOneCssTokenAndYGuard...\n");
 		std::fflush(stdout);
 		TestV035Hotfix58OneVOneCssTokenAndYGuard();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 31 SUITES PASSED\n");
+		std::printf("[32/32] TestDirectAnyonePicksStageSelectCursorsAndProtocol...\n");
+		std::fflush(stdout);
+		TestDirectAnyonePicksStageSelectCursorsAndProtocol();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 32 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

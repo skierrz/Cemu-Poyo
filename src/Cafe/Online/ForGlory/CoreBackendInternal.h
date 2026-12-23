@@ -409,6 +409,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 		bool dsr = true;
 		bool anyonePicks = false;
 		bool alternateStages = false;
+		bool freePickAllStages = false;
+		bool isDoubles = false;
 		std::vector<uint8_t> omegaStages;
 		std::vector<uint8_t> starters{ 1u, 2u, 20u, 29u, 30u };
 		std::vector<uint8_t> counterpicks{ 1u, 2u, 20u, 29u, 30u, 39u, 48u };

@@ -136,7 +136,9 @@ namespace ForGloryOnline::CoreBackend
 	                           const std::vector<uint16_t>& starters,
 	                           const std::vector<uint16_t>& counterpicks,
 	                           const std::vector<uint8_t>& strikes,
-	                           uint8_t bans, bool dsr, bool anyonePicks, bool alternateStages);
+	                           uint8_t bans, bool dsr, bool anyonePicks, bool alternateStages,
+	                           bool freePickAllStages = false,
+	                           bool isDoubles = false);
 	void StageSetupConfigureTeams2v2(const Teams2v2StageStrikePlan& plan);
 	Teams2v2StageStrikePlan StageSetupGetTeams2v2Plan();
 	bool StageSetupApplySyncPacket(const Teams2v2StageSyncPacket& pkt);
@@ -145,6 +147,7 @@ namespace ForGloryOnline::CoreBackend
 	bool StageSetupSetDone();
 	bool StageSetupAct(uint8_t stageId);
 	bool StageSetupSyncRemoteAction(int actorSlot, uint8_t stageId);
+	bool StageSetupForceDecided(uint8_t actorSlot, uint8_t stageId);
 	std::vector<uint8_t> StageSetupGetStruckStages();
 	std::vector<BrawlOnlineCore::StageSetupAction> StageSetupGetActions();
 	void StageSetupOnGameResult(uint8_t winnerPort, uint16_t stageId);
