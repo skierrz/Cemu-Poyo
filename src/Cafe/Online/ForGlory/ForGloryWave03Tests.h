@@ -839,6 +839,31 @@ namespace ForGloryWave03Tests
 				host.overlayHost.ReleaseAllGpuResources();
 				W03_CHECK(host.overlayHost.LiveTextureCount() == 0u);
 			}
+
+			// 3e. Regression: first-striker alignment parity across odd/even match seeds.
+			{
+				const uint64_t sampleSeeds[] = {
+					0xaf0e2c58395a6e29ULL,
+					0x534D345355533330ULL,
+					0x0000000000000001ULL,
+					0xDEADBEEFCAFEBABEULL
+				};
+				for (uint64_t rawSeed : sampleSeeds)
+				{
+					for (uint8_t wantSide = 0u; wantSide < 2u; ++wantSide)
+					{
+						uint64_t aligned = rawSeed;
+						uint32_t iters = 0u;
+						while (smash4_online::stage_strike::deterministic_first_striker_side(aligned) != wantSide)
+						{
+							++aligned;
+							++iters;
+							W03_CHECK(iters < 64u);
+						}
+						W03_CHECK(smash4_online::stage_strike::deterministic_first_striker_side(aligned) == wantSide);
+					}
+				}
+			}
 		}
 	}
 

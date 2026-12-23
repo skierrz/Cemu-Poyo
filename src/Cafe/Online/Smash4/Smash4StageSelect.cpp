@@ -519,6 +519,12 @@ namespace Smash4Online::Detail
 					g_sssPendingSfx.store(1, std::memory_order_release);
 				if ((++g_s4ssFrameTick % 4u) == 0u)
 					SendS4ssPacket();
+				const auto ssNow = BrawlOnlineCore::StageSetupCurrent();
+				if (ssNow.active && ssNow.decidedStage != 0xFFFF)
+				{
+					FinishOnlineStageStrike(ssNow.decidedStage);
+					return PoyoBridge::GuestHookAction::RunOriginal;
+				}
 			}
 			PoyoBridge::GuestHookAction extAct{};
 			if (ForGloryOnline::Extensions::TryHandleRankedSssHook(0x02246218u, ctx, extAct))
@@ -880,7 +886,15 @@ namespace Smash4Online
 			};
 
 			const auto rulesetCfg = BuildModAgnosticSssRulesetConfig(setup, inRoom, rr, ss, starters, counterpicks);
-			const uint64_t seed = (setup.matchSeed != 0ull) ? setup.matchSeed : 0x534D345355533330ULL;
+			uint64_t seed = (setup.matchSeed != 0ull) ? setup.matchSeed : 0x534D345355533330ULL;
+			// Align RankedSssPlugin's deterministic first-striker coin flip with BrawlOnlineCore's
+			// authoritative Game 1 actorSlot so S4SS strikes and Hero-Preview turns never desync.
+			if (ss.active && ss.actorSlot < 2)
+			{
+				const uint8_t desiredFirstSide = static_cast<uint8_t>(ss.actorSlot & 1);
+				while (smash4_online::stage_strike::deterministic_first_striker_side(seed) != desiredFirstSide)
+					++seed;
+			}
 
 			// Check for 2v2 Teams mode (4 active seats split 2 vs 2).
 			std::array<ForGloryOnline::Teams2v2SeatInput, 4> seats{};
@@ -1089,9 +1103,20 @@ namespace Smash4Online
 	{
 		if (!BrawlOnlineCore::IsAvailable())
 			return false;
+		const auto before = BrawlOnlineCore::StageSetupCurrent();
 		const bool ok = BrawlOnlineCore::StageSetupAct(stageId);
 		if (ok && g_inOnlineStageStrike.load(std::memory_order_acquire))
 		{
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (IsForGloryMode() &&
+			    ForGloryOnline::Extensions::IsRankedSssActive() &&
+			    !ForGloryOnline::Extensions::IsRankedSss2v2TeamsActive() &&
+			    before.actorSlot < 2)
+			{
+				(void)ForGloryOnline::Extensions::ApplyRemoteRankedSss1v1Action(
+					static_cast<uint8_t>(before.actorSlot), stageId, false);
+			}
+#endif
 			SendS4ssPacket();
 			g_sssLocksDirty.store(true, std::memory_order_release);
 			g_sssPendingSfx.store(1, std::memory_order_release);

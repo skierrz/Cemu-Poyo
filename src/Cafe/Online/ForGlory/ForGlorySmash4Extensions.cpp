@@ -623,10 +623,14 @@ namespace ForGloryOnline::Extensions
 			std::atomic<bool> pendingGpuRelease{ false };
 			std::atomic<bool> hasNativeFflRes{ false };
 			std::mutex rankedSssMtx;
+			std::mutex rankedSssOverlayMtx;
 			RankedSssStageDecidedFn stageDecidedCb = nullptr;
 			RankedSssLocalActionFn localActionCb = nullptr;
 			uint32_t sssMsbtScratchVa = 0u;
 			bool roomOmegaToggled = false;
+			uint64_t sssReportedStruckMask = 0ull;
+			uint64_t sssReportedBannedMask = 0ull;
+			bool sssReportedStageLocked = false;
 			Teams2v2StageStrikePlan teams2v2Plan{};
 			uint8_t teams2v2LocalSlot = 0u;
 			uint16_t teams2v2SyncSeq = 0u;
@@ -1016,6 +1020,9 @@ namespace ForGloryOnline::Extensions
 			st.teams2v2LastRxSeq = 0u;
 			st.sssMsbtScratchVa = 0u;
 			st.roomOmegaToggled = false;
+			st.sssReportedStruckMask = 0ull;
+			st.sssReportedBannedMask = 0ull;
+			st.sssReportedStageLocked = false;
 			st.rankedSss.clear_strike_set();
 			st.rankedSss.uninstall_hooks();
 		}
@@ -1239,6 +1246,9 @@ namespace ForGloryOnline::Extensions
 		st.teams2v2SyncSeq = 0u;
 		st.teams2v2LastRxSeq = 0u;
 		st.roomOmegaToggled = false;
+		st.sssReportedStruckMask = 0ull;
+		st.sssReportedBannedMask = 0ull;
+		st.sssReportedStageLocked = false;
 
 		// Owner-locked Omega policy: Ranked ALWAYS keeps dynamic Omega toggling OFF;
 		// explicit Omega alt-stage entries (e.g. 4xM {3, 41, 10}) remain first-class legal tiles.
@@ -1314,6 +1324,9 @@ namespace ForGloryOnline::Extensions
 		st.teams2v2LastRxSeq = 0u;
 		st.teams2v2Players = players;
 		st.roomOmegaToggled = false;
+		st.sssReportedStruckMask = 0ull;
+		st.sssReportedBannedMask = 0ull;
+		st.sssReportedStageLocked = false;
 
 		auto pol = st.rankedSss.policy();
 		pol.allow_omega_fd_alias = allowOmegaFdAlias;
@@ -1399,6 +1412,9 @@ namespace ForGloryOnline::Extensions
 		if (!st.rankedSss.strike_state().active())
 			return false;
 		st.roomOmegaToggled = false;
+		st.sssReportedStruckMask = 0ull;
+		st.sssReportedBannedMask = 0ull;
+		st.sssReportedStageLocked = false;
 		return st.rankedSss.begin_next_game(prevWinnerSide, prevStageId, prevStageForm);
 	}
 
@@ -1452,6 +1468,10 @@ namespace ForGloryOnline::Extensions
 			{
 				applied = true;
 				const auto after = st.rankedSss.current_snapshot();
+				st.sssReportedStruckMask |= after.struck_mask;
+				st.sssReportedBannedMask |= after.banned_mask;
+				if (after.stage_locked)
+					st.sssReportedStageLocked = true;
 				if (after.stage_locked && after.decided_stage_id != smash4_online::stage_strike::kInvalidStageId)
 				{
 					decidedCb = st.stageDecidedCb;
@@ -1677,6 +1697,9 @@ namespace ForGloryOnline::Extensions
 		st.teams2v2SyncSeq = 0u;
 		st.teams2v2LastRxSeq = 0u;
 		st.roomOmegaToggled = false;
+		st.sssReportedStruckMask = 0ull;
+		st.sssReportedBannedMask = 0ull;
+		st.sssReportedStageLocked = false;
 		st.rankedSss.clear_strike_set();
 	}
 
@@ -1686,7 +1709,7 @@ namespace ForGloryOnline::Extensions
 		auto& st = State();
 		if (st.pendingGpuRelease.exchange(false, std::memory_order_acq_rel))
 		{
-			std::lock_guard lk(st.rankedSssMtx);
+			std::lock_guard lk(st.rankedSssOverlayMtx);
 			st.rankedSss.release_overlay_gpu_resources();
 			st.host.OverlayHost().ReleaseAllGpuResources();
 		}
@@ -1703,7 +1726,7 @@ namespace ForGloryOnline::Extensions
 			std::lock_guard lk(st.vpMtx);
 			st.lastViewport = vp;
 		}
-		std::lock_guard lk(st.rankedSssMtx);
+		std::lock_guard lk(st.rankedSssOverlayMtx);
 		HostAdapter::CemuOverlayHost::ScopedPreparePhase prepareScope(st.host.OverlayHost());
 		if (st.armed.load(std::memory_order_acquire))
 			st.rankedSss.prepare_overlay(vp);
@@ -1728,7 +1751,7 @@ namespace ForGloryOnline::Extensions
 			vp.window_w = windowW;
 			vp.window_h = windowH;
 		}
-		std::lock_guard lk(st.rankedSssMtx);
+		std::lock_guard lk(st.rankedSssOverlayMtx);
 		if (!st.armed.load(std::memory_order_acquire) || !st.rankedSss.is_active())
 			return;
 		ImDrawList* bgList = ImGui::GetBackgroundDrawList();
@@ -1743,7 +1766,7 @@ namespace ForGloryOnline::Extensions
 		const bool hadPending = st.pendingGpuRelease.exchange(false, std::memory_order_acq_rel);
 		if (!hadPending && !st.armed.load(std::memory_order_acquire))
 			return;
-		std::lock_guard lk(st.rankedSssMtx);
+		std::lock_guard lk(st.rankedSssOverlayMtx);
 		st.rankedSss.release_overlay_gpu_resources();
 		st.host.OverlayHost().ReleaseAllGpuResources();
 	}
@@ -1943,14 +1966,21 @@ namespace ForGloryOnline::Extensions
 		uint16_t pendingLocalActStage = smash4_online::stage_strike::kInvalidStageId;
 		bool pendingLocalActOmega = false;
 
+		smash4_online::GuestCallContext gctx = MakeGuestCallContext(va, ctx);
+		smash4_online::stage_strike::StageStrikeSnapshot beforeSnap{};
+		bool canLocalAct = false;
+
+		// Phase A: Inspect state under a short lock and RELEASE rankedSssMtx BEFORE
+		// dispatching into RankedSssPlugin::on_* (on_v23_step calls CallOriginal(), which
+		// synchronously re-enters CheckBackOrRules/CanSelectStage/CommitStage/OnCancel
+		// and MSBT::GetTextByLabel on this exact PPC thread).
 		{
 			std::lock_guard lk(st.rankedSssMtx);
 			if (!st.armed.load(std::memory_order_acquire) || !st.rankedSss.is_active())
 				return false;
-			smash4_online::GuestCallContext gctx = MakeGuestCallContext(va, ctx);
 
-			const auto beforeSnap = st.rankedSss.current_snapshot();
-			const bool canLocalAct = st.teams2v2Plan.valid
+			beforeSnap = st.rankedSss.current_snapshot();
+			canLocalAct = st.teams2v2Plan.valid
 				? st.teams2v2Plan.CanSlotActForSide(static_cast<int>(st.teams2v2LocalSlot), beforeSnap.active_turn_side)
 				: beforeSnap.is_local_turn;
 
@@ -1983,19 +2013,6 @@ namespace ForGloryOnline::Extensions
 			if (!omegaTogglePermittedBefore)
 				st.roomOmegaToggled = false;
 
-			auto inspectTileForms = [&](uint16_t sid, bool& outHasNormal, bool& outHasOmega) {
-				outHasNormal = false;
-				outHasOmega = false;
-				for (const auto& t : beforeSnap.tiles)
-				{
-					if (t.ui_stage_id == sid || t.stage_id == sid)
-					{
-						if (t.is_omega) outHasOmega = true;
-						else outHasNormal = true;
-					}
-				}
-			};
-
 			// On A-button commit (SSS_CommitStage): explicit Omega alt-stage tiles (e.g. 4xM {3, 41, 10})
 			// select directly in form=OMEGA (r5=0) without mode flips; Room Y-toggled Omega applies
 			// ONLY when omegaTogglePermittedBefore is true.
@@ -2003,7 +2020,14 @@ namespace ForGloryOnline::Extensions
 			{
 				const uint16_t commitId = static_cast<uint16_t>(ctx.gpr[4] & 0xFFFFu);
 				bool hasN = false, hasO = false;
-				inspectTileForms(commitId, hasN, hasO);
+				for (const auto& t : beforeSnap.tiles)
+				{
+					if (t.ui_stage_id == commitId || t.stage_id == commitId)
+					{
+						if (t.is_omega) hasO = true;
+						else hasN = true;
+					}
+				}
 				if (hasO && !hasN)
 					ctx.gpr[5] = 0u; // Omega
 				else if (omegaTogglePermittedBefore && st.roomOmegaToggled)
@@ -2011,161 +2035,196 @@ namespace ForGloryOnline::Extensions
 				else
 					ctx.gpr[5] = 1u; // Normal
 			}
+		}
 
-			smash4_online::HookAction act = smash4_online::HookAction::kRunOriginal;
-			if (va == kVaSssOnCancel)
-				act = st.rankedSss.on_cancel(gctx);
-			else if (va == kVaSssCheckBackOrRules)
-				act = st.rankedSss.on_check_back_or_rules(gctx);
-			else if (va == kVaSssCanSelectStage)
-				act = st.rankedSss.on_can_select_stage(gctx);
-			else if (va == kVaSssCommitStage)
-				act = st.rankedSss.on_commit_stage(gctx);
-			else if (va == kVaSssV23Step)
-				act = st.rankedSss.on_v23_step(gctx);
-			else
-				return false;
+		// Phase B: Run RankedSssPlugin hook handler strictly OUTSIDE rankedSssMtx.
+		// RankedSssPlugin guards its own state internally and never holds its mutex across guest calls.
+		smash4_online::HookAction act = smash4_online::HookAction::kRunOriginal;
+		if (va == kVaSssOnCancel)
+			act = st.rankedSss.on_cancel(gctx);
+		else if (va == kVaSssCheckBackOrRules)
+			act = st.rankedSss.on_check_back_or_rules(gctx);
+		else if (va == kVaSssCanSelectStage)
+			act = st.rankedSss.on_can_select_stage(gctx);
+		else if (va == kVaSssCommitStage)
+			act = st.rankedSss.on_commit_stage(gctx);
+		else if (va == kVaSssV23Step)
+			act = st.rankedSss.on_v23_step(gctx);
+		else
+			return false;
 
-			const auto afterSnap = st.rankedSss.current_snapshot();
-
-			// Enforce owner-locked Omega & button contract after v23_Step:
-			//   - X (0x4000) is strictly Strike/Ban everywhere (LockToggle=1, EnableXOmega=0).
-			//   - Ranked (Vanilla & 4xM & custom mods): Omega toggling OFF; explicit Omega tiles
-			//     show/commit Omega directly with A.
-			//   - Rooms with allow_omega_fd_alias ON: Y tap (0x8000) toggles Omega Form ONLY during Pick!
-			if (va == kVaSssV23Step && ctx.gpr)
+		// Phase C: Enforce owner-locked Omega & button contract after v23_Step.
+		// Poll guest ButtonMgr strictly OUTSIDE rankedSssMtx to avoid recursive lock or render stalls.
+		if (va == kVaSssV23Step && ctx.gpr)
+		{
+			const uint32_t sssThis = ctx.gpr[3];
+			bool omegaToggleNow = false;
+			bool roomOmegaToggledNow = false;
+			bool hasExplicitOmegaStages = false;
+			uint16_t hovId = smash4_online::stage_strike::kInvalidStageId;
+			bool hovExplicitOmega = false;
 			{
-				const uint32_t sssThis = ctx.gpr[3];
-				const bool canActAfter = st.teams2v2Plan.valid
-					? st.teams2v2Plan.CanSlotActForSide(static_cast<int>(st.teams2v2LocalSlot), afterSnap.active_turn_side)
-					: afterSnap.is_local_turn;
-				const bool omegaToggleNow =
-					!st.rankedSss.is_ranked_set() &&
-					st.rankedSss.policy().allow_omega_fd_alias &&
-					afterSnap.active && !afterSnap.stage_locked &&
-					afterSnap.phase == smash4_online::stage_strike::StageStrikePhase::kGame2PlusLoserPick &&
-					afterSnap.omega_selectable_now &&
-					canActAfter;
-				if (!omegaToggleNow)
-					st.roomOmegaToggled = false;
-
-				if (sssThis >= 0x1000u && st.host.is_accessible(sssThis + kSssFormCtrlOff, 4u))
+				std::lock_guard lk(st.rankedSssMtx);
+				if (st.armed.load(std::memory_order_acquire) && st.rankedSss.is_active())
 				{
-					const uint32_t formCtrl = st.host.mem().read_be32(sssThis + kSssFormCtrlOff);
-					if (formCtrl >= 0x1000u && st.host.is_accessible(formCtrl, kFormCtrlEnableXOmegaOff + 1u))
+					const auto afterV23Snap = st.rankedSss.current_snapshot();
+					const bool canActAfter = st.teams2v2Plan.valid
+						? st.teams2v2Plan.CanSlotActForSide(static_cast<int>(st.teams2v2LocalSlot), afterV23Snap.active_turn_side)
+						: afterV23Snap.is_local_turn;
+					omegaToggleNow =
+						!st.rankedSss.is_ranked_set() &&
+						st.rankedSss.policy().allow_omega_fd_alias &&
+						afterV23Snap.active && !afterV23Snap.stage_locked &&
+						afterV23Snap.phase == smash4_online::stage_strike::StageStrikePhase::kGame2PlusLoserPick &&
+						afterV23Snap.omega_selectable_now &&
+						canActAfter;
+					if (!omegaToggleNow)
+						st.roomOmegaToggled = false;
+					roomOmegaToggledNow = st.roomOmegaToggled;
+					hasExplicitOmegaStages = afterV23Snap.has_explicit_omega_stages;
+					hovId = st.rankedSss.hovered_stage_id();
+					bool hovN = false, hovO = false;
+					for (const auto& t : afterV23Snap.tiles)
 					{
-						// Always keep retail X-omega and Y-8player toggles locked out so X stays Strike/Ban!
-						(void)st.host.mem().write_u8(formCtrl + kFormCtrlLockToggleOff, 1u);
-						(void)st.host.mem().write_u8(formCtrl + kFormCtrlEnableXOmegaOff, 0u);
-
-						const uint16_t hovId = st.rankedSss.hovered_stage_id();
-						bool hovN = false, hovO = false;
-						inspectTileForms(hovId, hovN, hovO);
-						const bool hovExplicitOmega = (hovO && !hovN);
-
-						if (omegaToggleNow && st.host.is_accessible(sssThis + kSssButtonMgrOff, 4u))
+						if (t.ui_stage_id == hovId || t.stage_id == hovId)
 						{
-							const uint32_t btnMgr = st.host.mem().read_be32(sssThis + kSssButtonMgrOff);
-							if (btnMgr >= 0x1000u)
+							if (t.is_omega) hovO = true;
+							else hovN = true;
+						}
+					}
+					hovExplicitOmega = (hovO && !hovN);
+				}
+			}
+
+			if (sssThis >= 0x1000u && st.host.is_accessible(sssThis + kSssFormCtrlOff, 4u))
+			{
+				const uint32_t formCtrl = st.host.mem().read_be32(sssThis + kSssFormCtrlOff);
+				if (formCtrl >= 0x1000u && st.host.is_accessible(formCtrl, kFormCtrlEnableXOmegaOff + 1u))
+				{
+					// Always keep retail X-omega and Y-8player toggles locked out so X stays Strike/Ban!
+					(void)st.host.mem().write_u8(formCtrl + kFormCtrlLockToggleOff, 1u);
+					(void)st.host.mem().write_u8(formCtrl + kFormCtrlEnableXOmegaOff, 0u);
+
+					if (omegaToggleNow && st.host.is_accessible(sssThis + kSssButtonMgrOff, 4u))
+					{
+						const uint32_t btnMgr = st.host.mem().read_be32(sssThis + kSssButtonMgrOff);
+						if (btnMgr >= 0x1000u)
+						{
+							const uint32_t yTrig = st.host.hooks().call_u32(
+								gctx, kVaButtonMgrIsTriggered, btnMgr, kButtonMaskY, 0u);
+							if ((yTrig & 0xFFu) != 0u)
 							{
-								const uint32_t yTrig = st.host.hooks().call_u32(
-									gctx, kVaButtonMgrIsTriggered, btnMgr, kButtonMaskY, 0u);
-								if ((yTrig & 0xFFu) != 0u)
-								{
-									(void)st.host.hooks().call_u32(gctx, kVaButtonMgrConsumeInput, btnMgr);
-									st.roomOmegaToggled = !st.roomOmegaToggled;
-									st.rankedSss.set_hovered_stage_id(hovId, hovExplicitOmega || st.roomOmegaToggled);
-								}
+								(void)st.host.hooks().call_u32(gctx, kVaButtonMgrConsumeInput, btnMgr);
+								std::lock_guard lk(st.rankedSssMtx);
+								st.roomOmegaToggled = !st.roomOmegaToggled;
+								roomOmegaToggledNow = st.roomOmegaToggled;
+								st.rankedSss.set_hovered_stage_id(hovId, hovExplicitOmega || roomOmegaToggledNow);
 							}
 						}
-
-						const bool wantOmegaForm = hovExplicitOmega || (omegaToggleNow && st.roomOmegaToggled);
-						(void)st.host.mem().write_u8(formCtrl + kFormCtrlAllowOmegaOff,
-							(wantOmegaForm || omegaToggleNow || afterSnap.has_explicit_omega_stages) ? 1u : 0u);
-						(void)st.host.mem().write_be32(formCtrl + kFormCtrlCurrentFormOff, wantOmegaForm ? 1u : 0u);
 					}
+
+					const bool wantOmegaForm = hovExplicitOmega || (omegaToggleNow && roomOmegaToggledNow);
+					(void)st.host.mem().write_u8(formCtrl + kFormCtrlAllowOmegaOff,
+						(wantOmegaForm || omegaToggleNow || hasExplicitOmegaStages) ? 1u : 0u);
+					(void)st.host.mem().write_be32(formCtrl + kFormCtrlCurrentFormOff, wantOmegaForm ? 1u : 0u);
 				}
 			}
+		}
 
-			// Detect local stage strike/ban/pick mutations for BOTH 2v2 ("S4T2") and 1v1 ("S4SS") sync!
-			if ((va == kVaSssCommitStage || va == kVaSssV23Step) && canLocalAct)
+		// Phase D: Diff mutations under a short lock (at-most-once across nested v23_Step -> CommitStage).
+		{
+			std::lock_guard lk(st.rankedSssMtx);
+			if (st.armed.load(std::memory_order_acquire) && st.rankedSss.is_active())
 			{
-				const uint64_t newStruck = afterSnap.struck_mask & ~beforeSnap.struck_mask;
-				const uint64_t newBanned = afterSnap.banned_mask & ~beforeSnap.banned_mask;
-				const bool newlyPicked = (!beforeSnap.stage_locked && afterSnap.stage_locked &&
-				                          afterSnap.decided_stage_id != smash4_online::stage_strike::kInvalidStageId);
-				uint16_t actedStage = smash4_online::stage_strike::kInvalidStageId;
-				bool isBan = false;
-				bool isPick = false;
-				bool isOmega = false;
-				auto findStageFromBitmask = [&](uint64_t diffMask) {
-					for (size_t i = 0u; i < afterSnap.tiles.size() && i < 64u; ++i)
-					{
-						if ((diffMask & (1ull << i)) != 0ull)
+				const auto afterSnap = st.rankedSss.current_snapshot();
+
+				// Detect local stage strike/ban/pick mutations for BOTH 2v2 ("S4T2") and 1v1 ("S4SS") sync!
+				if ((va == kVaSssCommitStage || va == kVaSssV23Step) && canLocalAct)
+				{
+					const uint64_t newStruck = (afterSnap.struck_mask & ~beforeSnap.struck_mask) & ~st.sssReportedStruckMask;
+					const uint64_t newBanned = (afterSnap.banned_mask & ~beforeSnap.banned_mask) & ~st.sssReportedBannedMask;
+					const bool newlyPicked = (!beforeSnap.stage_locked && afterSnap.stage_locked &&
+					                          !st.sssReportedStageLocked &&
+					                          afterSnap.decided_stage_id != smash4_online::stage_strike::kInvalidStageId);
+					uint16_t actedStage = smash4_online::stage_strike::kInvalidStageId;
+					bool isBan = false;
+					bool isPick = false;
+					bool isOmega = false;
+					auto findStageFromBitmask = [&](uint64_t diffMask) {
+						for (size_t i = 0u; i < afterSnap.tiles.size() && i < 64u; ++i)
 						{
-							actedStage = (afterSnap.tiles[i].ui_stage_id != smash4_online::stage_strike::kInvalidStageId)
-								? afterSnap.tiles[i].ui_stage_id
-								: afterSnap.tiles[i].stage_id;
-							isOmega = afterSnap.tiles[i].is_omega;
-							break;
+							if ((diffMask & (1ull << i)) != 0ull)
+							{
+								actedStage = (afterSnap.tiles[i].ui_stage_id != smash4_online::stage_strike::kInvalidStageId)
+									? afterSnap.tiles[i].ui_stage_id
+									: afterSnap.tiles[i].stage_id;
+								isOmega = afterSnap.tiles[i].is_omega;
+								break;
+							}
+						}
+					};
+					if (newBanned != 0ull)
+					{
+						isBan = true;
+						findStageFromBitmask(newBanned);
+						st.sssReportedBannedMask |= newBanned;
+					}
+					else if (newStruck != 0ull)
+					{
+						findStageFromBitmask(newStruck);
+						st.sssReportedStruckMask |= newStruck;
+					}
+					else if (newlyPicked)
+					{
+						isPick = true;
+						actedStage = afterSnap.decided_stage_id;
+						isOmega = (afterSnap.decided_stage_form == smash4_online::stage_strike::kStageFormOmega);
+					}
+					if (actedStage != smash4_online::stage_strike::kInvalidStageId)
+					{
+						if (st.teams2v2Plan.valid)
+						{
+							(void)BroadcastTeams2v2SyncLocked(
+								st,
+								st.teams2v2LocalSlot,
+								beforeSnap.active_turn_side,
+								actedStage,
+								isBan,
+								isPick,
+								isOmega,
+								afterSnap.stage_locked,
+								beforeSnap.game_number,
+								static_cast<uint8_t>(beforeSnap.phase));
+						}
+						else if (st.localActionCb)
+						{
+							pendingLocalActCb = st.localActionCb;
+							pendingLocalActSlot = beforeSnap.local_side;
+							pendingLocalActStage = actedStage;
+							pendingLocalActOmega = isOmega;
 						}
 					}
-				};
-				if (newBanned != 0ull)
-				{
-					isBan = true;
-					findStageFromBitmask(newBanned);
 				}
-				else if (newStruck != 0ull)
+
+				// Detect final stage decision (local action OR anti-stall timer expiry) and notify after unlock!
+				if (!beforeSnap.stage_locked && afterSnap.stage_locked &&
+				    !st.sssReportedStageLocked &&
+				    afterSnap.decided_stage_id != smash4_online::stage_strike::kInvalidStageId)
 				{
-					findStageFromBitmask(newStruck);
-				}
-				else if (newlyPicked)
-				{
-					isPick = true;
-					actedStage = afterSnap.decided_stage_id;
-					isOmega = (afterSnap.decided_stage_form == smash4_online::stage_strike::kStageFormOmega);
-				}
-				if (actedStage != smash4_online::stage_strike::kInvalidStageId)
-				{
-					if (st.teams2v2Plan.valid)
+					st.sssReportedStageLocked = true;
+					if (st.stageDecidedCb)
 					{
-						(void)BroadcastTeams2v2SyncLocked(
-							st,
-							st.teams2v2LocalSlot,
-							beforeSnap.active_turn_side,
-							actedStage,
-							isBan,
-							isPick,
-							isOmega,
-							afterSnap.stage_locked,
-							beforeSnap.game_number,
-							static_cast<uint8_t>(beforeSnap.phase));
-					}
-					else if (st.localActionCb)
-					{
-						pendingLocalActCb = st.localActionCb;
-						pendingLocalActSlot = beforeSnap.local_side;
-						pendingLocalActStage = actedStage;
-						pendingLocalActOmega = isOmega;
+						pendingDecidedCb = st.stageDecidedCb;
+						pendingDecidedStage = afterSnap.decided_stage_id;
+						pendingDecidedForm = afterSnap.decided_stage_form;
 					}
 				}
 			}
-
-			// Detect final stage decision (local action OR anti-stall timer expiry) and notify after unlock!
-			if (!beforeSnap.stage_locked && afterSnap.stage_locked &&
-			    afterSnap.decided_stage_id != smash4_online::stage_strike::kInvalidStageId &&
-			    st.stageDecidedCb)
-			{
-				pendingDecidedCb = st.stageDecidedCb;
-				pendingDecidedStage = afterSnap.decided_stage_id;
-				pendingDecidedForm = afterSnap.decided_stage_form;
-			}
-
-			outAction = (act == smash4_online::HookAction::kReturn)
-				? PoyoBridge::GuestHookAction::Return
-				: PoyoBridge::GuestHookAction::RunOriginal;
 		}
+
+		outAction = (act == smash4_online::HookAction::kReturn)
+			? PoyoBridge::GuestHookAction::Return
+			: PoyoBridge::GuestHookAction::RunOriginal;
 
 		// Invoke callbacks strictly outside rankedSssMtx to avoid any re-entrancy deadlock.
 		if (pendingLocalActCb && pendingLocalActStage != smash4_online::stage_strike::kInvalidStageId)
