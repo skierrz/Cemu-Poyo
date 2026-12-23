@@ -121,6 +121,8 @@ namespace Smash4Online
 	std::string DescribeGameplayState();
 	std::string LookupGameplayChecksumTrace(int32_t simFrame);
 	void ReseedMatchPrngNow();
+	inline constexpr uint32_t kCanonicalMatchFrameAtUnpaused12 = 17u;
+	void CanonicalizePreFrame0MatchTimers() noexcept;
 
 	// Read local player's current CSS selection (slot 0) from 0x1048BDCC.
 	bool ReadLocalCssPick(uint8_t& fighterIdOut, uint8_t& costumeIdOut);
@@ -489,6 +491,95 @@ namespace Smash4Online
 		if (count == 0u)
 			return 1u;
 		return valid[static_cast<size_t>(matchSeed % static_cast<uint64_t>(count))];
+	}
+
+	// Codepoint-safe UTF-8 truncator so multi-byte Japanese/Unicode player names are never
+	// sliced mid-character when formatted for Smash 4 CSS panel headers.
+	inline std::string TruncateUtf8Codepoints(std::string_view utf8, size_t maxCodepoints)
+	{
+		if (maxCodepoints == 0u || utf8.empty())
+			return {};
+		size_t cpCount = 0u;
+		size_t bytePos = 0u;
+		const size_t n = utf8.size();
+		while (bytePos < n)
+		{
+			const uint8_t lead = static_cast<uint8_t>(utf8[bytePos]);
+			size_t cpLen = 1u;
+			if ((lead & 0x80u) == 0u)
+				cpLen = 1u;
+			else if ((lead & 0xE0u) == 0xC0u)
+				cpLen = 2u;
+			else if ((lead & 0xF0u) == 0xE0u)
+				cpLen = 3u;
+			else if ((lead & 0xF8u) == 0xF0u)
+				cpLen = 4u;
+			if (bytePos + cpLen > n)
+				break;
+			bool validCont = true;
+			for (size_t k = 1u; k < cpLen; ++k)
+			{
+				if ((static_cast<uint8_t>(utf8[bytePos + k]) & 0xC0u) != 0x80u)
+				{
+					validCont = false;
+					break;
+				}
+			}
+			if (!validCont)
+			{
+				++bytePos;
+				continue;
+			}
+			if (cpCount >= maxCodepoints)
+				break;
+			bytePos += cpLen;
+			++cpCount;
+		}
+		return std::string(utf8.substr(0u, bytePos));
+	}
+
+	// Pure helper writing canonical pre-Frame-0 GameFrameTimer counters (+0x14 MatchFrameCounter
+	// and +0x20 TotalFrameCounter) in big-endian into a 40-byte GameFrameTimer buffer.
+	inline void CanonicalizeMatchFrameTimerBuffer(uint8_t* timerBase40Bytes) noexcept
+	{
+		if (!timerBase40Bytes)
+			return;
+		auto writeBe32 = [](uint8_t* dst, uint32_t v) noexcept {
+			dst[0] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+			dst[1] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+			dst[2] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+			dst[3] = static_cast<uint8_t>(v & 0xFFu);
+		};
+		writeBe32(timerBase40Bytes + 0x14u, kCanonicalMatchFrameAtUnpaused12);
+		writeBe32(timerBase40Bytes + 0x20u, kCanonicalMatchFrameAtUnpaused12);
+	}
+
+	// Chat (T) is active ONLY in multi-peer contexts (Rooms, active match/stage-strike handover,
+	// or live online matches), never solo on Unranked/Ranked/2v2 CSS.
+	inline constexpr bool ResolveOnlineChatActive(
+		bool inRoom, bool hasActiveHandover, bool inMatchNet, bool inMatchWithPlayers) noexcept
+	{
+		return inRoom || hasActiveHandover || inMatchNet || inMatchWithPlayers;
+	}
+
+	// Free-Play Rooms (bestOf == 0, no active StageSetup) return cleanly to Room CSS on desync
+	// instead of entering an unsynced Game-2 StageSelectScene; Ranked and Bo3/Bo5 sets replay stage.
+	inline constexpr bool ShouldReplayStageOnDesync(
+		bool isDesyncAbort, bool rankedNow, bool inRoomNow,
+		uint8_t roomBestOf, bool stageSetupActive, uint32_t desyncRecoveryCount) noexcept
+	{
+		return isDesyncAbort &&
+		       (rankedNow || (inRoomNow && (roomBestOf >= 3u || stageSetupActive))) &&
+		       (desyncRecoveryCount < 3u);
+	}
+
+	// 1v1 Room S4MS negotiation: if a Room Guest was launched before picking a fighter and all
+	// peers advertise S4CP capability, route both peers cleanly into character pick instead of Mario.
+	inline constexpr bool ResolveRoomCharPickNegotiation(
+		bool inRoom, size_t playerCount,
+		bool localNeedsPick, bool anyPeerNeedsPick, bool allPeersCapable) noexcept
+	{
+		return inRoom && playerCount == 2u && allPeersCapable && (localNeedsPick || anyPeerNeedsPick);
 	}
 
 	// Shutdown / reset state on emulator exit.

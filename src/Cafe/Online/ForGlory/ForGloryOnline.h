@@ -406,6 +406,42 @@ namespace ForGloryOnline
 		return plan; // Invalid
 	}
 
+	// ---- Launcher Queue Handoff Idle-CSS Policy & S4MS Display-Name Helper ----
+	// Normal launcher clicks ("Play unranked", "Play ranked", "Play 2v2", Direct 1v1 invite)
+	// MUST ALWAYS land IDLE on the target mode's Online CSS so the player picks their fighter
+	// and explicitly presses START to search. Bit 7 (0x80) is strictly reserved for explicit
+	// automated harness opt-in (`"autoQueue": true` or `SM4SHNET_AUTO_QUEUE=1`).
+	inline constexpr uint8_t kLauncherDirectQueueAutoQueueBit = 0x80u;
+	inline constexpr uint8_t kLauncherDirectQueueModeMask = 0x7Fu;
+
+	struct LauncherQueueHandoffDecision
+	{
+		uint8_t queueCode = 0u;   // 0=Direct, 1=Unranked, 2=Ranked, 3=Twos
+		bool autoQueue = false;   // true ONLY for explicit harness opt-in
+		bool landIdleOnCss = true;
+	};
+
+	inline constexpr LauncherQueueHandoffDecision ResolveLauncherQueueHandoff(uint8_t rawLauncherDirectQueue) noexcept
+	{
+		const uint8_t code = static_cast<uint8_t>(rawLauncherDirectQueue & kLauncherDirectQueueModeMask);
+		const bool optInAutoQueue =
+			(code != 0u) && ((rawLauncherDirectQueue & kLauncherDirectQueueAutoQueueBit) != 0u);
+		return LauncherQueueHandoffDecision{ code, optInAutoQueue, !optInAutoQueue };
+	}
+
+	inline std::string ResolveS4msDisplayName(std::string_view setupDisplayName,
+	                                          std::string_view accDisplayName,
+	                                          std::string_view accConnectCode)
+	{
+		const std::string cur = detail::TrimAsciiCopy(setupDisplayName);
+		if (!cur.empty())
+			return cur;
+		const std::string accName = detail::TrimAsciiCopy(accDisplayName);
+		if (!accName.empty())
+			return accName;
+		return detail::TrimAsciiCopy(accConnectCode);
+	}
+
 	// ---- Strict Single-Shot Menu -> Online CSS Transition State Machine ----
 	// Prevents:
 	//   1. Double-fire OnButtonDecide re-entering MenuExit(0x03) or reopening views mid-exit.

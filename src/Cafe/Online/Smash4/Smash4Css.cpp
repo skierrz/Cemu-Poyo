@@ -6,6 +6,79 @@
 
 namespace Smash4Online::Detail
 {
+	uint32_t ResolvePatchPortColorTableVa() noexcept;
+	void SetRememberedLocalPortColor(uint8_t col) noexcept;
+	uint8_t GetRememberedLocalPortColor() noexcept;
+
+	namespace
+	{
+		bool g_restoredPortColorThisCssVisit = false;
+
+		// Leaf-safe, deadlock-free sync of the live CSS slot nametag & keyconfig from appState + 0xB58 + slot*12 + 1.
+		// Returns the active custom tag (e.g. "WISE") when selected, or "" when "No Name" (idx >= 120) is active.
+		std::string SyncLiveLocalCssNameTag(int slotIdx)
+		{
+			bool canReadGuest = false;
+			std::string fallbackTag;
+			{
+				std::lock_guard lk(g_mtx);
+				canReadGuest = g_onlineCssSession && g_onCssLive && !g_testKeyConfigOverride;
+				fallbackTag = g_rememberedNameTag;
+			}
+			if (!canReadGuest || slotIdx < 0 || slotIdx >= 8)
+				return fallbackTag;
+			const uint32_t padEntry = kVaAppState + 0xB58u + static_cast<uint32_t>(slotIdx) * 12u;
+			if (!memory_isAddressRangeAccessible(padEntry, 2u))
+				return fallbackTag;
+			const uint8_t kcIdx = ReadU8(padEntry + 1u);
+			if (kcIdx >= 120u)
+			{
+				std::lock_guard lk(g_mtx);
+				g_rememberedNameTag.clear();
+				g_hasRememberedKeyConfig = false;
+				return {};
+			}
+			const uint32_t table = memory_isAddressRangeAccessible(kVaNameTagTablePtr, 4u)
+				? ReadBE32(kVaNameTagTablePtr)
+				: 0u;
+			const uint32_t entryVa = table + static_cast<uint32_t>(kcIdx) * kNameTagEntryStride;
+			if (table < 0x10000000u || !memory_isAddressRangeAccessible(entryVa, kNameTagKeyConfigOff + 60u))
+				return fallbackTag;
+
+			std::array<uint8_t, 60> liveKc{};
+			std::memcpy(liveKc.data(), memory_getPointerFromVirtualOffset(entryVa + kNameTagKeyConfigOff), 60u);
+			std::string liveTag;
+			for (uint32_t i = 0; i < 10u; ++i)
+			{
+				const uint16_t ch = ReadBE16(entryVa + i * 2u);
+				if (ch == 0u)
+					break;
+				if (ch >= 0x20u && ch < 0x7Fu)
+				{
+					liveTag.push_back(static_cast<char>(ch));
+				}
+				else if (ch < 0x800u)
+				{
+					liveTag.push_back(static_cast<char>(0xC0u | (ch >> 6u)));
+					liveTag.push_back(static_cast<char>(0x80u | (ch & 0x3Fu)));
+				}
+				else if (!(ch >= 0xD800u && ch <= 0xDFFFu))
+				{
+					liveTag.push_back(static_cast<char>(0xE0u | (ch >> 12u)));
+					liveTag.push_back(static_cast<char>(0x80u | ((ch >> 6u) & 0x3Fu)));
+					liveTag.push_back(static_cast<char>(0x80u | (ch & 0x3Fu)));
+				}
+			}
+			{
+				std::lock_guard lk(g_mtx);
+				g_hasRememberedKeyConfig = true;
+				g_rememberedKeyConfig = liveKc;
+				g_rememberedNameTag = liveTag;
+			}
+			return liveTag;
+		}
+	} // namespace
+
 	int RoomSlotToPanelIdx(const BrawlOnlineCore::RoomSnapshot&, int roomSlot) noexcept
 	{
 		return (roomSlot >= 0 && roomSlot < 4) ? roomSlot : -1;
@@ -37,13 +110,19 @@ namespace Smash4Online::Detail
 		if (!sl.occupied)
 			return IsRoomSlotOpen(rm, rslot) ? "OPEN" : "CLOSED";
 		std::string baseName;
-		if (!sl.name.empty())
-			baseName = sl.name.substr(0, 10);
-		else if (rslot == rm.localSlot)
+		if (rslot == rm.localSlot)
+		{
+			const std::string localTag = SyncLiveLocalCssNameTag(rslot);
+			if (!localTag.empty())
+				baseName = TruncateUtf8Codepoints(localTag, 10u);
+		}
+		if (baseName.empty() && !sl.name.empty())
+			baseName = TruncateUtf8Codepoints(sl.name, 10u);
+		else if (baseName.empty() && rslot == rm.localSlot)
 		{
 			const auto acc = (BrawlOnlineCore::IsAvailable() && g_coreInited) ? BrawlOnlineCore::GetAccountInfo() : BrawlOnlineCore::AccountInfo{};
 			if (acc.loggedIn && !acc.displayName.empty())
-				baseName = acc.displayName.substr(0, 10);
+				baseName = TruncateUtf8Codepoints(acc.displayName, 10u);
 		}
 		if (baseName.empty())
 			baseName = "Player " + std::to_string(rslot + 1);
@@ -83,13 +162,9 @@ namespace Smash4Online::Detail
 	{
 		if (panelIdx == 0)
 		{
-			std::string tag;
-			{
-				std::lock_guard lk(g_mtx);
-				tag = g_rememberedNameTag;
-			}
+			const std::string tag = SyncLiveLocalCssNameTag(0);
 			if (!tag.empty())
-				return tag;
+				return TruncateUtf8Codepoints(tag, 10u);
 			if (BrawlOnlineCore::IsAvailable() && g_coreInited)
 			{
 				const auto acc = BrawlOnlineCore::GetAccountInfo();
@@ -106,7 +181,7 @@ namespace Smash4Online::Detail
 			if (g_inTwosPartyMode)
 				return "A: Enter Code";
 			if (g_activeSearchMode == BrawlOnlineCore::SearchMode::Twos)
-				return "Searching...";
+				return "2v2 Queue";
 			if (g_charPickActive && !g_charPickPeerName.empty())
 				return g_charPickPeerName;
 			if (g_directPeerConnected && !g_directOpponentName.empty())
@@ -684,6 +759,21 @@ namespace Smash4Online::Detail
 		return ReadBE32(cursor0 + 0x20u) != 0u;
 	}
 
+	static void SyncLocalCursor0SelectedState() noexcept
+	{
+		if (!memory_isAddressRangeAccessible(kVaCssCursorManagerPtr, 4u))
+			return;
+		const uint32_t cursorMgr = ReadBE32(kVaCssCursorManagerPtr);
+		if (cursorMgr < 0x10000000u || !memory_isAddressRangeAccessible(cursorMgr + 0x14u, 4u))
+			return;
+		const uint32_t cursor0 = ReadBE32(cursorMgr + 0x14u);
+		if (cursor0 < 0x10000000u || !memory_isAddressRangeAccessible(cursor0 + 0x1Cu, 4u))
+			return;
+		const uint32_t stateObj = ReadBE32(cursor0 + 0x1Cu);
+		if (stateObj >= 0x10000000u && memory_isAddressRangeAccessible(stateObj + 0x14u, 4u))
+			WriteBE32(stateObj + 0x14u, 9u);
+	}
+
 
 	PoyoBridge::GuestHookAction HookCursorIdxToSlot(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
@@ -748,6 +838,8 @@ namespace Smash4Online::Detail
 			std::lock_guard lk(g_mtx);
 			inRoom = g_inRoomSessionMode && g_onlineCssSession;
 			onCss = g_onCssLive;
+			if (onCss && g_onlineCssSession)
+				g_restoredPickActive = false;
 		}
 		if (inRoom && onCss && ctx.gpr[5] == 0u)
 		{
@@ -1800,6 +1892,24 @@ namespace Smash4Online::Detail
 					g_pendingCssSfx.store(3u, std::memory_order_release);
 					return;
 				}
+				if (rm.isHost)
+				{
+					uint8_t occupiedCnt = 0u;
+					for (const auto& sl : rm.slots)
+					{
+						if (sl.occupied)
+							++occupiedCnt;
+					}
+					if (occupiedCnt < 2u)
+					{
+						{
+							std::lock_guard lk(g_mtx);
+							SetTransientCssErrorLocked("Waiting for another player to join", 3);
+						}
+						g_pendingCssSfx.store(3u, std::memory_order_release);
+						return;
+					}
+				}
 				RoomSetReady(true);
 				g_pendingCssSfx.store(1u, std::memory_order_release);
 			}
@@ -1909,6 +2019,9 @@ namespace Smash4Online::Detail
 		    inRoom != builtForRoom)
 			return PoyoBridge::GuestHookAction::RunOriginal;
 
+		if (cssF == 1u)
+			g_restoredPortColorThisCssVisit = false;
+
 		if (firstFrame)
 		{
 			{
@@ -1916,6 +2029,7 @@ namespace Smash4Online::Detail
 				g_currentScene = "CharacterSelectNormalScene";
 				g_restoredPickThisVisit = false;
 				g_restoredPickActive = false;
+				g_restoredPortColorThisCssVisit = false;
 				g_lastRoomLocalSlot = -1;
 				g_roomSlotTransitionFrame = 0;
 				g_panelP1McForced = false;
@@ -2028,6 +2142,7 @@ namespace Smash4Online::Detail
 						g_lastRoomLocalSlot = rmSlotProbe.localSlot;
 						g_roomSlotTransitionFrame = cssF;
 						g_restoredPickThisVisit = false;
+						g_restoredPortColorThisCssVisit = false;
 						if (oldLocalSlot >= 0 && oldLocalSlot < 4)
 							g_lastCommittedPanel[oldLocalSlot] = {};
 						g_lastCommittedPanel[rmSlotProbe.localSlot] = {};
@@ -2071,15 +2186,18 @@ namespace Smash4Online::Detail
 						const uint32_t savedR3 = ctx.gpr[3];
 						const uint32_t savedR4 = ctx.gpr[4];
 						g_inCommitSlotEntry = true;
-						// Release coin[0] from cursor 0 when local player is in slot 1..3
+						// Commit localSlot (Human) BEFORE releasing slot 0 (Empty) so CursorManager::syncCoins
+						// never deactivates cursor 0 and leaves a Room Guest with coinHeld=0 / liveFid=255.
+						PrepareSlotEntry92(dst, rmSlotProbe.localSlot, localHeldEmpty, 2u, initFid, initCid, initTeam, initMiiSlot);
+						PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, static_cast<uint32_t>(rmSlotProbe.localSlot), slotEntryVa);
 						if (rmSlotProbe.localSlot > 0)
 						{
 							PrepareSlotEntry92(dst, 0, false, 1u, 0xFFu, 0u, 0u);
 							PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, 0u, slotEntryVa);
 						}
-						PrepareSlotEntry92(dst, rmSlotProbe.localSlot, localHeldEmpty, 2u, initFid, initCid, initTeam, initMiiSlot);
-						PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, static_cast<uint32_t>(rmSlotProbe.localSlot), slotEntryVa);
 						g_inCommitSlotEntry = false;
+						if (!localHeldEmpty)
+							SyncLocalCursor0SelectedState();
 						ctx.gpr[3] = savedR3;
 						ctx.gpr[4] = savedR4;
 					}
@@ -2099,6 +2217,28 @@ namespace Smash4Online::Detail
 					std::lock_guard lk(g_mtx);
 					g_lastCommittedPanel.fill({});
 					g_lastCommittedPanel[rmSlotProbe.localSlot] = { 2u, initFid, initCid, initTeam, g_cssMockVersion };
+				}
+			}
+		}
+
+		// Preserve mod CSS port color (e.g. LaunchMelee 0x02177310 port-color patch _pcrCol[slot])
+		// across BaseSnapshot restores so non-team online matches keep the player's chosen port color.
+		if (localSlotIdx >= 0 && localSlotIdx < 8)
+		{
+			const uint32_t pcrColVa = ResolvePatchPortColorTableVa();
+			if (pcrColVa != 0u && memory_isAddressRangeAccessible(pcrColVa, 8u))
+			{
+				const uint32_t slotVa = pcrColVa + static_cast<uint32_t>(localSlotIdx);
+				if (!g_restoredPortColorThisCssVisit && cssF >= 2u)
+				{
+					g_restoredPortColorThisCssVisit = true;
+					const uint8_t remCol = GetRememberedLocalPortColor();
+					if (remCol != 0xFFu && ReadU8(slotVa) == 0xFFu)
+						WriteU8(slotVa, remCol);
+				}
+				else if (cssF >= 20u)
+				{
+					SetRememberedLocalPortColor(ReadU8(slotVa));
 				}
 			}
 		}
@@ -2133,6 +2273,8 @@ namespace Smash4Online::Detail
 				g_inCommitSlotEntry = false;
 				ctx.gpr[3] = savedR3;
 				ctx.gpr[4] = savedR4;
+				if (cSlot == localSlotIdx && cFid != 0xFFu)
+					SyncLocalCursor0SelectedState();
 				std::lock_guard lk(g_mtx);
 				g_lastCommittedPanel[cSlot] = { 2u, cFid, cCid, cTeam, g_cssMockVersion };
 			}
@@ -2142,7 +2284,30 @@ namespace Smash4Online::Detail
 		uint8_t kind0 = ReadU8(sb0 + 0x18u + 0x06u);
 		uint8_t liveFid = ReadU8(sb0 + 0x18u + 0x02u);
 		uint8_t liveCid = ReadU8(sb0 + 0x18u + 0x04u);
-		const bool coinHeld = IsLocalCoinHeldInHand();
+		bool coinHeld = IsLocalCoinHeldInHand();
+
+		// Self-heal Room Guest cursor0 if liveFid==0xFF && !coinHeld (re-bind coin to cursor0 via CommitSlotEntry).
+		if (inRoom && localSlotIdx > 0 && kind0 == 2u && liveFid == 0xFFu && !coinHeld &&
+		    !mockActiveTop && (cssF >= 15u) && ((cssF % 15u) == 0u) &&
+		    g_hasCommitSlotEntry && !g_inCommitSlotEntry)
+		{
+			const uint32_t healEntryVa = VaSlotEntry92Scratch();
+			if (healEntryVa != 0u && memory_isAddressRangeAccessible(healEntryVa, 92u))
+			{
+				const uint8_t healTeam = (localSlotIdx < static_cast<int>(rmSlotProbe.slots.size()))
+					? rmSlotProbe.slots[localSlotIdx].team : 0u;
+				uint8_t* dst = memory_getPointerFromVirtualOffset(healEntryVa);
+				PrepareSlotEntry92(dst, localSlotIdx, true, 2u, 0xFFu, 0u, healTeam);
+				const uint32_t savedR3 = ctx.gpr[3];
+				const uint32_t savedR4 = ctx.gpr[4];
+				g_inCommitSlotEntry = true;
+				PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, static_cast<uint32_t>(localSlotIdx), healEntryVa);
+				g_inCommitSlotEntry = false;
+				ctx.gpr[3] = savedR3;
+				ctx.gpr[4] = savedR4;
+				coinHeld = IsLocalCoinHeldInHand();
+			}
+		}
 
 		// Restore remembered fighter/costume natively on BOTH 1v1 and Room CSS re-entry (skip only if mockActive).
 		bool doRestorePick = false;
@@ -2164,7 +2329,7 @@ namespace Smash4Online::Detail
 				restoreCid = g_rememberedCostumeId;
 				restoreMiiSlot = g_rememberedMiiSlot;
 			}
-			else if (g_restoredPickActive && (!coinHeld || (liveFid != 0xFFu && liveFid != g_rememberedFighterId)))
+			else if (g_restoredPickActive && (!coinHeld || liveFid == 0xFFu || liveFid != g_rememberedFighterId))
 			{
 				g_restoredPickActive = false;
 			}
@@ -2195,6 +2360,8 @@ namespace Smash4Online::Detail
 				g_inCommitSlotEntry = false;
 				ctx.gpr[3] = savedR3;
 				ctx.gpr[4] = savedR4;
+				// Match retail CSS::onClickFighterIcon (0x0204CCCC): set cursor0 state=9 so B deselects cleanly.
+				SyncLocalCursor0SelectedState();
 			}
 			else
 			{
@@ -2206,10 +2373,17 @@ namespace Smash4Online::Detail
 				WriteU8(sb0 + 0x18u + 0x07u, restoreFid);
 				WriteU8(sb0 + 0x18u + 0x08u, restoreCid);
 				WriteU8(sb0 + 0x18u + 0x09u, static_cast<uint8_t>(localSlotIdx));
+				SyncLocalCursor0SelectedState();
 			}
 			kind0 = ReadU8(sb0 + 0x18u + 0x06u);
 			liveFid = ReadU8(sb0 + 0x18u + 0x02u);
 			liveCid = ReadU8(sb0 + 0x18u + 0x04u);
+			coinHeld = IsLocalCoinHeldInHand();
+			if (!coinHeld)
+			{
+				std::lock_guard lk(g_mtx);
+				g_restoredPickActive = false;
+			}
 			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Restored remembered CSS pick (slot={}, fighter={}, costume={}) at cssF={}",
 				localSlotIdx, static_cast<unsigned>(restoreFid), static_cast<unsigned>(restoreCid), cssF);
 		}
@@ -2782,13 +2956,7 @@ namespace Smash4Online::Detail
 			}
 			if (cssF >= 20u && panelDoc >= 0x10000000u && memory_isAddressRangeAccessible(panelDoc, 16))
 			{
-				std::string wantP1 = "Player 1";
-				if (BrawlOnlineCore::IsAvailable() && g_coreInited)
-				{
-					const auto acc = BrawlOnlineCore::GetAccountInfo();
-					if (acc.loggedIn && !acc.displayName.empty())
-						wantP1 = acc.displayName;
-				}
+				std::string wantP1 = BuildNonRoomPanelDisplayName(0);
 				std::string wantP2 = "1v1 Opponent";
 				{
 					std::lock_guard lk(g_mtx);
@@ -2797,7 +2965,7 @@ namespace Smash4Online::Detail
 					else if (g_inTwosPartyMode)
 						wantP2 = "A: Enter Code";
 					else if (g_activeSearchMode == BrawlOnlineCore::SearchMode::Twos)
-						wantP2 = "Searching...";
+						wantP2 = "2v2 Queue";
 					else if (g_charPickActive && !g_charPickPeerName.empty())
 						wantP2 = g_charPickPeerName;
 					else if (g_directPeerConnected && !g_directOpponentName.empty())

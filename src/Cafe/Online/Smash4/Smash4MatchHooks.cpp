@@ -8,6 +8,149 @@
 
 namespace Smash4Online::Detail
 {
+	namespace
+	{
+		std::atomic<uint8_t> g_rememberedLocalPortColor{ 0xFFu };
+
+		// Resolve the physical Smash 4 Wii U PadManager device index (0x1057581C[0..25],
+		// verified in USA v304 PadManager::Init 0x03372014..0x033720EC) for local PracticeScene:
+		//   0      = VPAD 0 (Wii U GamePad)
+		//   2..8   = KPAD 0..6 (Pro Controller / Wii Remote)
+		//   9..16  = HPAD 0..7 (GameCube Adapter Ports 1..8)
+		int8_t ResolveLocalPracticePadSlot(LocalPadSource src, uint32_t gcPort) noexcept
+		{
+			switch (src)
+			{
+			case LocalPadSource::GameCube:
+				return static_cast<int8_t>(9u + (gcPort & 3u));
+			case LocalPadSource::Kpad:
+				return 2;
+			case LocalPadSource::Vpad:
+			default:
+				return 0;
+			}
+		}
+
+		bool SyncLivePracticeKeyConfigAndTag(std::array<uint8_t, 60>& kcOut, bool& hasKcOut, std::string& tagOut) noexcept
+		{
+			bool testOverride = false;
+			{
+				std::lock_guard lk(g_mtx);
+				testOverride = g_testKeyConfigOverride;
+				hasKcOut = g_hasRememberedKeyConfig;
+				kcOut = g_rememberedKeyConfig;
+				tagOut = g_rememberedNameTag;
+			}
+			if (testOverride)
+				return true;
+			const uint32_t padEntry = kVaAppState + 0xB58u;
+			if (!memory_isAddressRangeAccessible(padEntry, 2u))
+				return false;
+			const uint8_t kcIdx = ReadU8(padEntry + 1u);
+			if (kcIdx >= 120u)
+			{
+				hasKcOut = false;
+				kcOut.fill(0);
+				tagOut.clear();
+				std::lock_guard lk(g_mtx);
+				g_hasRememberedKeyConfig = false;
+				g_rememberedNameTag.clear();
+				return true;
+			}
+			std::array<uint8_t, 60> liveKc{};
+			std::string liveTag;
+			if (ReadLocalCssKeyConfig(liveKc, liveTag))
+			{
+				hasKcOut = true;
+				kcOut = liveKc;
+				tagOut = liveTag;
+				std::lock_guard lk(g_mtx);
+				g_hasRememberedKeyConfig = true;
+				g_rememberedKeyConfig = liveKc;
+				g_rememberedNameTag = liveTag;
+				return true;
+			}
+			return false;
+		}
+	} // namespace
+
+	void SetRememberedLocalPortColor(uint8_t col) noexcept
+	{
+		g_rememberedLocalPortColor.store(col, std::memory_order_release);
+	}
+
+	uint8_t GetRememberedLocalPortColor() noexcept
+	{
+		return g_rememberedLocalPortColor.load(std::memory_order_acquire);
+	}
+
+	// Mod-agnostic discovery of a LaunchMelee (0x02177310) port-color patch's 8-byte CSS chosen-color
+	// table (e.g. PortColors _pcrCol) so the local player's chosen CSS port color survives BaseSnapshot
+	// restore and maps to their online match slot without any hardcoded mod addresses.
+	uint32_t ResolvePatchPortColorTableVa() noexcept
+	{
+		constexpr uint32_t kVaLaunchMeleePatchSite = 0x02177310u;
+		constexpr uint32_t kVanillaInsn = 0x817E0000u; // lwz r11, 0(r30)
+		if (!memory_isAddressRangeAccessible(kVaLaunchMeleePatchSite, 4u))
+			return 0u;
+		const uint32_t insn = ReadBE32(kVaLaunchMeleePatchSite);
+		if (insn == kVanillaInsn || (insn & 0xFC000000u) != 0x48000000u)
+			return 0u;
+		int32_t li = static_cast<int32_t>(insn & 0x03FFFFFCu);
+		if (li & 0x02000000)
+			li -= 0x04000000;
+		const bool isAbs = (insn & 0x00000002u) != 0u;
+		const uint32_t targetVa = isAbs
+			? static_cast<uint32_t>(li)
+			: static_cast<uint32_t>(static_cast<int32_t>(kVaLaunchMeleePatchSite) + li);
+		if (targetVa < 0x01000000u)
+			return 0u;
+
+		for (uint32_t off = 0u; off < 160u * 4u; off += 4u)
+		{
+			const uint32_t pc = targetVa + off;
+			if (!memory_isAddressRangeAccessible(pc, 24u))
+				break;
+			const uint32_t w0 = ReadBE32(pc + 0u);
+			const uint32_t w1 = ReadBE32(pc + 4u);
+			const uint32_t w2 = ReadBE32(pc + 8u);
+			const uint32_t w3 = ReadBE32(pc + 12u);
+			const uint32_t w4 = ReadBE32(pc + 16u);
+			const uint32_t w5 = ReadBE32(pc + 20u);
+
+			// Match: lis rD, hi; addi/ori rD, rD, lo; lbzx rT, rD, rIdx; cmplwi rT, maxCol; bgt ...; stbx rT, rEff, rEntry
+			if ((w0 & 0xFC1F0000u) != 0x3C000000u)
+				continue;
+			const uint32_t rD = (w0 >> 21u) & 31u;
+			if (rD == 0u)
+				continue;
+			const bool isAddi = (w1 & 0xFFFF0000u) == (0x38000000u | (rD << 21u) | (rD << 16u));
+			const bool isOri = (w1 & 0xFFFF0000u) == (0x60000000u | (rD << 21u) | (rD << 16u));
+			if (!isAddi && !isOri)
+				continue;
+			if ((w2 & 0xFC0007FFu) != 0x7C0000AEu || ((w2 >> 16u) & 31u) != rD)
+				continue;
+			const uint32_t rT = (w2 >> 21u) & 31u;
+			if ((w3 & 0xFFFFFF00u) != (0x28000000u | (rT << 16u)))
+				continue;
+			const uint32_t maxCol = w3 & 0xFFu;
+			if (maxCol < 7u || maxCol > 64u)
+				continue;
+			if ((w4 & 0xFFFF0000u) != 0x41810000u)
+				continue;
+			if ((w5 & 0xFC0007FFu) != 0x7C0001AEu || ((w5 >> 21u) & 31u) != rT)
+				continue;
+
+			const uint32_t hi = (w0 & 0xFFFFu) << 16u;
+			const uint32_t colTableVa = isAddi
+				? static_cast<uint32_t>(static_cast<int32_t>(hi) + static_cast<int32_t>(static_cast<int16_t>(w1 & 0xFFFFu)))
+				: (hi | (w1 & 0xFFFFu));
+			if (colTableVa >= 0x01000000u && memory_isAddressRangeAccessible(colTableVa, 8u))
+				return colTableVa;
+		}
+		return 0u;
+	}
+
 	PoyoBridge::GuestHookAction HookSceneChange(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		// SceneManager::replaceScene(r3=mgr, r4=SceneRequest*) / pushScene(r3=mgr, r4=SceneRequest*)
@@ -54,7 +197,7 @@ namespace Smash4Online::Detail
 					g_pendingOnlineMenuIntent = false;
 					g_pendingDirectPromptOnCss = false;
 				}
-				cemuLog_log(LogType::Force, "[Smash4OnlineUI] Rewriting SceneManager::replaceScene('{}' -> 'MeleeLocalSequenceScene') for {} mode={}",
+				cemuLog_log(LogType::Force, "[Smash4OnlineUI] Rewriting SceneManager::replaceScene('{}' -> 'MeleeLocalSequenceScene') -> landing IDLE on {} Online CSS (mode={})",
 					targetScene, BrandName(), static_cast<int>(mode));
 				// Ensure GlobalGameContext mode ID is Regular 4P Smash (0x01) when entering local CSS from Online menus!
 				WriteBE32(kVaGlobalModeId, 0x01u);
@@ -65,10 +208,32 @@ namespace Smash4Online::Detail
 				ctx.gpr[3] = origR3;
 				ctx.gpr[4] = origR4;
 				UpdateSceneNameFromGuestArg(origR4 + 8u);
+				// ALWAYS land IDLE on Online CSS so the player picks their fighter first and presses START to search!
+				{
+					std::lock_guard lk(g_mtx);
+					g_deferredQueue.Clear();
+					g_onlineCssSession = true;
+					g_onCssLive = false;
+					g_cssAutoJoinedThisEntry = false;
+					g_cssUpdateFrame = 0;
+					g_onlineCssLock = false;
+					g_roomBarFocused = false;
+					g_roomLocalReady = false;
+					g_inRoomSessionMode = false;
+					g_inTwosPartyMode = false;
+					g_activeSearchMode = mode;
+					g_activeConnectCode = code;
+					g_codePrompt = CodePromptKind::None;
+					g_codePromptError.clear();
+					g_cssBoundLumenTexts.clear();
+					g_cssReadyBannerShown = false;
+					g_cssMsbtRefreshPending = true;
+					g_cssLastSearchSecRendered = UINT32_MAX;
+				}
+				EnsureBrawlOnlineCoreInit();
+				UpdateOnlineCssMsbtOverrides();
 				if (openPrompt)
 					OpenCodePrompt(CodePromptKind::DirectConnectCode);
-				else
-					StartMatchmaking(mode, code);
 			}
 			else if (targetScene == "MeleeFriendSequenceScene" && g_hasSceneReqSetName)
 			{
@@ -158,10 +323,11 @@ namespace Smash4Online::Detail
 					seqThis = g_seqSceneThis;
 					fid = g_rememberedFighterId;
 					cid = g_rememberedCostumeId;
-					tag = g_rememberedNameTag;
-					hasKc = g_hasRememberedKeyConfig;
-					kc = g_rememberedKeyConfig;
 				}
+				SyncLivePracticeKeyConfigAndTag(kc, hasKc, tag);
+				const auto activeSrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
+				const uint32_t activeGcPort = g_activeLocalGcPort.load(std::memory_order_acquire);
+				const int8_t practicePadSlot = ResolveLocalPracticePadSlot(activeSrc, activeGcPort);
 				if (fid == 0xFFu || IsRandomFighterId(fid))
 				{
 					const size_t n = std::size(kUnlockedStarterFighterIds);
@@ -201,7 +367,7 @@ namespace Smash4Online::Detail
 					ps.players[0].isCpu = false;
 					ps.players[0].fighterId = fid;
 					ps.players[0].costumeId = cid;
-					ps.players[0].padSlot = 0;
+					ps.players[0].padSlot = practicePadSlot;
 					ps.players[0].nametag = tag;
 					ps.players[0].hasKeyConfig = hasKc;
 					ps.players[0].keyConfig = kc;
@@ -224,11 +390,12 @@ namespace Smash4Online::Detail
 					PoyoBridge::CallGuest(ctx, kVaStateMachineRequestState, seqThis + 0xA0u, 3u);
 					ctx.gpr[3] = savedR3;
 					ctx.gpr[4] = savedR4;
-					cemuLog_log(LogType::Force, "[Smash4Online] Popping CSS -> staging PracticeScene waiting room (fid={}, cid={}, seq=0x{:08x}, mgr=0x{:08x})",
-						static_cast<unsigned>(fid), static_cast<unsigned>(cid), seqThis, seqMgr);
+					cemuLog_log(LogType::Force, "[Smash4Online] Popping CSS -> staging PracticeScene waiting room (fid={}, cid={}, padSlot={}, src={}, gcPort={}, seq=0x{:08x}, mgr=0x{:08x})",
+						static_cast<unsigned>(fid), static_cast<unsigned>(cid), static_cast<int>(practicePadSlot),
+						static_cast<unsigned>(activeSrc), activeGcPort, seqThis, seqMgr);
 					return PoyoBridge::GuestHookAction::RunOriginal;
 				}
-				cemuLog_log(LogType::Force, "[Smash4Online] Cannot enter PracticeScene (seq=0x{:08x} mgr=0x{:08x} build={} qClr={} qPush={} rep={} push={} setName={}) — staying on CSS",
+				cemuLog_log(LogType::Force, "[Smash4Online] Cannot enter PracticeScene (seq=0x{:08x} mgr=0x{:08x} build={} qClr={} qPush={} rep={} push={} setName={}) - staying on CSS",
 					seqThis, seqMgr, g_hasBuildMatchFromCss ? 1 : 0, g_hasStateQueueClear ? 1 : 0,
 					g_hasStateQueuePush ? 1 : 0, g_hasReplaceSceneIfNamed ? 1 : 0, g_hasScenePush ? 1 : 0,
 					g_hasSceneReqSetName ? 1 : 0);
@@ -239,34 +406,57 @@ namespace Smash4Online::Detail
 		// and zeroes FighterManager +0xA5/+0xAD during init, leaving fighters stuck at status 0xFF in PracticeScene.
 		// Once PracticeScene spawns P1 at status 0xFF, transition P1 cleanly into Wait and re-enable controls once.
 		if (g_inPracticeQueue.load(std::memory_order_acquire) &&
-		    !g_practiceFighterActivated.load(std::memory_order_acquire) &&
-		    g_state.load(std::memory_order_acquire) == State::Searching &&
-		    g_hasPracticeActivateHelpers)
+		    g_state.load(std::memory_order_acquire) == State::Searching)
 		{
-			const uint32_t frameNow = memory_isAddressRangeAccessible(kVaMatchFrameCounter, 4) ? ReadBE32(kVaMatchFrameCounter) : 0u;
-			const uint32_t fm = memory_isAddressRangeAccessible(kVaFighterManagerPtr, 4) ? ReadBE32(kVaFighterManagerPtr) : 0u;
-			const uint32_t fp0 = (fm >= 0x10000000u && memory_isAddressRangeAccessible(fm + 0x24u, 4)) ? ReadBE32(fm + 0x24u) : 0u;
-			const uint32_t subCnt = (fp0 >= 0x10000000u && memory_isAddressRangeAccessible(fp0 + 0xDB4u, 4)) ? ReadBE32(fp0 + 0xDB4u) : 0u;
-			const uint32_t sub = (subCnt > 0 && memory_isAddressRangeAccessible(fp0 + 0xDC0u, 4)) ? ReadBE32(fp0 + 0xDC0u) : 0u;
-			const uint32_t bObj = (sub >= 0x10000000u && memory_isAddressRangeAccessible(sub + 0x28u, 4)) ? ReadBE32(sub + 0x28u) : 0u;
-			const uint32_t stMod = (bObj >= 0x10000000u && memory_isAddressRangeAccessible(bObj + 0x20u, 4)) ? ReadBE32(bObj + 0x20u) : 0u;
-			if (frameNow >= 5u &&
-			    memory_isAddressRangeAccessible(fm + 0xA5u, 0x10u) &&
-			    stMod >= 0x10000000u && memory_isAddressRangeAccessible(stMod + 0x48u, 4) &&
-			    ReadBE32(stMod + 0x48u) == 0xFFu)
+			// Keep BattleMapper slot 0 pad binding (0x102F7038 -> +0x2F4) synced with the live local
+			// controller source (GameCube Port 1..4 = 9..12, Pro/KPAD 0 = 2, GamePad/VPAD 0 = 0) so
+			// players can control P1 immediately with GC/Pro/VPAD or hot-switch mid-Waiting-Room.
+			constexpr uint32_t kVaBattleMapperPtr = 0x102F7038u;
+			const auto liveSrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
+			const uint32_t liveGcPort = g_activeLocalGcPort.load(std::memory_order_acquire);
+			const uint32_t wantPadSlot = static_cast<uint32_t>(ResolveLocalPracticePadSlot(liveSrc, liveGcPort));
+			const uint32_t battleMapper = memory_isAddressRangeAccessible(kVaBattleMapperPtr, 4u)
+				? ReadBE32(kVaBattleMapperPtr)
+				: 0u;
+			if (battleMapper >= 0x10000000u && memory_isAddressRangeAccessible(battleMapper + 0x2F4u, 4u))
 			{
-				const uint32_t savedR3 = ctx.gpr[3];
-				const uint32_t savedR4 = ctx.gpr[4];
-				WriteU8(fm + 0xA5u, 1u);
-				WriteU8(fm + 0xADu, 1u);
-				PoyoBridge::CallGuest(ctx, kVaFighterForceWaitFromEntry, fp0);
-				PoyoBridge::CallGuest(ctx, kVaFighterEnableControls, fp0);
-				PoyoBridge::CallGuest(ctx, kVaFighterSetActive, fp0, 1u);
-				ctx.gpr[3] = savedR3;
-				ctx.gpr[4] = savedR4;
-				g_practiceFighterActivated.store(true, std::memory_order_release);
-				cemuLog_log(LogType::Force, "[Smash4Online] Activated PracticeScene P1 (fp0=0x{:08x} stAfter=0x{:x})",
-					fp0, ReadBE32(stMod + 0x48u));
+				const uint32_t boundPad = ReadBE32(battleMapper + 0x2F4u);
+				if (boundPad != wantPadSlot)
+				{
+					WriteBE32(battleMapper + 0x2F4u, wantPadSlot);
+					WriteU8(kVaMatchPlayerSetupBase + 0x09u, static_cast<uint8_t>(wantPadSlot));
+					cemuLog_log(LogType::Force, "[Smash4Online] Rebound PracticeScene P1 padSlot {} -> {} (src={}, gcPort={})",
+						boundPad, wantPadSlot, static_cast<unsigned>(liveSrc), liveGcPort);
+				}
+			}
+
+			if (!g_practiceFighterActivated.load(std::memory_order_acquire) && g_hasPracticeActivateHelpers)
+			{
+				const uint32_t frameNow = memory_isAddressRangeAccessible(kVaMatchFrameCounter, 4) ? ReadBE32(kVaMatchFrameCounter) : 0u;
+				const uint32_t fm = memory_isAddressRangeAccessible(kVaFighterManagerPtr, 4) ? ReadBE32(kVaFighterManagerPtr) : 0u;
+				const uint32_t fp0 = (fm >= 0x10000000u && memory_isAddressRangeAccessible(fm + 0x24u, 4)) ? ReadBE32(fm + 0x24u) : 0u;
+				const uint32_t subCnt = (fp0 >= 0x10000000u && memory_isAddressRangeAccessible(fp0 + 0xDB4u, 4)) ? ReadBE32(fp0 + 0xDB4u) : 0u;
+				const uint32_t sub = (subCnt > 0 && memory_isAddressRangeAccessible(fp0 + 0xDC0u, 4)) ? ReadBE32(fp0 + 0xDC0u) : 0u;
+				const uint32_t bObj = (sub >= 0x10000000u && memory_isAddressRangeAccessible(sub + 0x28u, 4)) ? ReadBE32(sub + 0x28u) : 0u;
+				const uint32_t stMod = (bObj >= 0x10000000u && memory_isAddressRangeAccessible(bObj + 0x20u, 4)) ? ReadBE32(bObj + 0x20u) : 0u;
+				if (frameNow >= 5u &&
+				    memory_isAddressRangeAccessible(fm + 0xA5u, 0x10u) &&
+				    stMod >= 0x10000000u && memory_isAddressRangeAccessible(stMod + 0x48u, 4) &&
+				    ReadBE32(stMod + 0x48u) == 0xFFu)
+				{
+					const uint32_t savedR3 = ctx.gpr[3];
+					const uint32_t savedR4 = ctx.gpr[4];
+					WriteU8(fm + 0xA5u, 1u);
+					WriteU8(fm + 0xADu, 1u);
+					PoyoBridge::CallGuest(ctx, kVaFighterForceWaitFromEntry, fp0);
+					PoyoBridge::CallGuest(ctx, kVaFighterEnableControls, fp0);
+					PoyoBridge::CallGuest(ctx, kVaFighterSetActive, fp0, 1u);
+					ctx.gpr[3] = savedR3;
+					ctx.gpr[4] = savedR4;
+					g_practiceFighterActivated.store(true, std::memory_order_release);
+					cemuLog_log(LogType::Force, "[Smash4Online] Activated PracticeScene P1 (fp0=0x{:08x} padSlot={} stAfter=0x{:x})",
+						fp0, wantPadSlot, ReadBE32(stMod + 0x48u));
+				}
 			}
 		}
 
@@ -359,11 +549,13 @@ namespace Smash4Online::Detail
 					}
 					InjectPreBuildMatchSetup(ps);
 					WriteBE32(kVaGlobalModeId, 0x37u);
-					ApplyPostBuildMatchSetup(ps);
 					// Invoke PracticeScene's own match/stage setup helpers (from 0x02177290 & 0x02fdcb54).
+					// kVaStageSetPractice (0x03014D3C) rebuilds MatchPlayerSetup[0..7] via BuildMatchFromCSS (0x03012D34),
+					// so ApplyPostBuildMatchSetup MUST run after it to preserve padSlot, nametag, specials, and Mii FFL.
 					PoyoBridge::CallGuest(ctx, kVaStageInit1, 0u);
 					PoyoBridge::CallGuest(ctx, kVaStageInit2);
 					PoyoBridge::CallGuest(ctx, kVaStageSetPractice, 1u);
+					ApplyPostBuildMatchSetup(ps);
 					PoyoBridge::CallGuest(ctx, kVaStageInit3);
 
 					PoyoBridge::CallGuest(ctx, kVaStateQueueClear, seqThis + 0x8Cu);
@@ -402,15 +594,36 @@ namespace Smash4Online::Detail
 		if (g_state.load(std::memory_order_relaxed) == State::LaunchingMatch)
 		{
 			MatchSetup setupCopy;
+			int localMatchSlot = 0;
 			{
 				std::lock_guard lk(g_mtx);
 				setupCopy = g_activeSetup;
+				if (g_hasActiveHandover && g_activeHandover.localSlot >= 0 && g_activeHandover.localSlot < 8)
+					localMatchSlot = g_activeHandover.localSlot;
 			}
 			InjectPreBuildMatchSetup(setupCopy);
 			ApplyPostBuildMatchSetup(setupCopy);
-			cemuLog_log(LogType::Force, "[Smash4Online] MeleeLocalSequenceScene::LaunchMelee fired (stage={} form={} seed=0x{:016x})",
-				setupCopy.stageId, setupCopy.stageForm, setupCopy.matchSeed);
-			// Guard synced team bytes against mod patches hooked inside LaunchMelee (e.g. PortColors _pcrForce at 0x02177310).
+			// Restore the local player's chosen CSS port color across BaseSnapshot restore into
+			// any LaunchMelee (0x02177310) port-color patch table (e.g. PortColors _pcrCol) for
+			// non-team matches, mapped to the local player's online match slot. Keep Team Battle
+			// clean (0xFF) so team colors stay canonical.
+			const uint32_t pcrColVa = ResolvePatchPortColorTableVa();
+			const uint8_t localPortCol = GetRememberedLocalPortColor();
+			if (pcrColVa != 0u && IsGuestWritable(pcrColVa, 8u))
+			{
+				uint8_t* colPtr = memory_getPointerFromVirtualOffset(pcrColVa);
+				Rollback::EnsureWritable(colPtr, 8u);
+				std::memset(colPtr, 0xFF, 8u);
+				if (!setupCopy.teamBattle && localPortCol != 0xFFu && localMatchSlot >= 0 && localMatchSlot < 8)
+					colPtr[localMatchSlot] = localPortCol;
+			}
+			cemuLog_log(LogType::Force, "[Smash4Online] MeleeLocalSequenceScene::LaunchMelee fired (stage={} form={} seed=0x{:016x} teamBattle={} localSlot={} portCol={})",
+				setupCopy.stageId, setupCopy.stageForm, setupCopy.matchSeed,
+				setupCopy.teamBattle ? 1 : 0, localMatchSlot,
+				(pcrColVa != 0u && !setupCopy.teamBattle && localPortCol != 0xFFu) ? static_cast<int>(localPortCol) : -1);
+			// Guard synced gameplay team bytes (MatchPlayerSetup[i] + 0x0F) against unsynced mod mutations
+			// inside LaunchMelee (0x02177310). +0x0F determines teammate hit detection even in FFA, while
+			// modern port-color mods store cosmetic colors in their own table (populated above).
 			if (memory_isAddressRangeAccessible(0x02177310u, 4u) && ReadBE32(0x02177310u) != 0x817E0000u)
 			{
 				std::array<uint8_t, 8> savedTeam{};
@@ -740,6 +953,7 @@ namespace Smash4Online::Detail
 				g_peerDisconnectedLatched = false;
 				g_disconnectCountdownFrames = 0;
 				g_abortReturnDeadlineFrame = 0;
+				g_deferredQueue.Clear();
 				g_onlineCssLock = false;
 				g_roomLocalReady = false;
 				g_finalizeWinnerSeen = false;
@@ -801,6 +1015,7 @@ namespace Smash4Online::Detail
 			if (shouldArmNet)
 			{
 				Smash4Online::ReseedMatchPrngNow();
+				Smash4Online::CanonicalizePreFrame0MatchTimers();
 				cemuLog_log(LogType::Force, "[Smash4Online] Post-load MeleePause::State_Unpaused tick={} (0x{:08x}) at bootFrame={} loopTopDrained={} - arming Frame-0 Rollback!",
 					unpausedTick, meleePause, Rollback::GetBootSwapCount(), GX2::IsLoopTopDrained() ? 1 : 0);
 			}

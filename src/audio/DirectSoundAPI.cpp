@@ -159,20 +159,30 @@ bool DirectSoundAPI::Play()
 
 bool DirectSoundAPI::Stop()
 {
-	if (!m_playing)
-		return true;
-
-	m_playing = FAILED(m_sound_buffer->Stop());
-	return m_playing;
+	bool ok = true;
+	if (m_playing)
+	{
+		m_playing = FAILED(m_sound_buffer->Stop());
+		ok = !m_playing;
+	}
+	{
+		std::unique_lock lock(m_mutex);
+		while (!m_buffer.empty())
+			m_buffer.pop();
+	}
+	return ok;
 }
 
 bool DirectSoundAPI::FeedBlock(sint16* data)
 {
-	std::lock_guard lock(m_mutex);
-	if (m_buffer.size() > kBlockCount)
+	std::unique_lock lock(m_mutex);
+	const uint32 delayBlocks = GetAudioDelay();
+	const uint32 maxBlocks = ComputeMaxQueuedBlocks(delayBlocks);
+	const uint32 keepBlocks = std::max<uint32>(1u, delayBlocks);
+	if (m_buffer.size() >= maxBlocks)
 	{
-		cemuLog_logDebug(LogType::Force, "dropped direct sound block since too many buffers are queued");
-		return false;
+		while (m_buffer.size() >= keepBlocks)
+			m_buffer.pop();
 	}
 
 	auto tmp = std::make_unique<uint8[]>(m_bytesPerBlock);

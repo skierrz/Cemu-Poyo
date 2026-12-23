@@ -1,4 +1,5 @@
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+#include "Cafe/Online/ForGlory/CoreBackendNatTraversal.h"
 #include "smash4_online/plugins/mod_ruleset_plugin.h"
 
 #include <picojson.h>
@@ -62,6 +63,8 @@ namespace ForGloryOnline::CoreBackend
 		std::vector<RoomRulesetDefinition> g_roomRulesetCatalog;
 		uint32_t g_lastReportedSetGame = 0u;
 		bool g_roomMatchStartRequested = false;
+		uint8_t g_lastRoomPlayerCount = 0u;
+		uint16_t g_sharedMmGameplayPort = 0u;
 		bool g_ipcAutoStartRoomHost = false;
 		uint8_t g_ipcExpectedMinPlayers = 2u;
 		uint64_t g_roomCreatedAtMs = 0u;
@@ -545,12 +548,29 @@ namespace ForGloryOnline::CoreBackend
 					if (g_mmHost == "127.0.0.1" || g_mmHost == "::1" || g_mmHost == "localhost")
 						g_region = "local";
 					(void)g_mmSock.ConfigureEndpoint(g_mmHost, g_mmPort);
+					NatTraversal::GlobalNatTraversal().UpdateEndpoint(g_mmHost, g_mmPort, g_relayOnly);
 				}
 				if (identityChanged)
 					g_clientId = GenerateClientId(g_userIdentity.uid_str, g_userIdentity.effective_player_tag());
 				if (endpointChanged || identityChanged)
 					ConfigureMmClientLocked();
 			}
+		}
+
+		void PrepareNatAndIpv6ForMmLocked(uint32_t headstartMs)
+		{
+			if (g_relayOnly)
+				return;
+			auto& nat = NatTraversal::GlobalNatTraversal();
+			if (!nat.IsInitialized())
+				return;
+			nat.EnsureProbe6Active();
+			const uint16_t port = (g_sharedMmGameplayPort != 0u) ? g_sharedMmGameplayPort : g_mmSock.LocalPort();
+			if (port != 0u && nat.IsNatTraversalActive())
+				(void)nat.MapUdpPort(port, g_mmSock.PeerIpv4Be(), headstartMs);
+			if (headstartMs > 0u && !nat.Probe6WasSkipped() && !nat.LocalIpv6().valid)
+				(void)nat.WaitProbe6Reply(std::min<uint32_t>(headstartMs, 150u));
+			(void)nat.Poll();
 		}
 
 		void ConfigureMmClientLocked()
@@ -569,8 +589,31 @@ namespace ForGloryOnline::CoreBackend
 			cfg.gameplay_only = true;
 			cfg.netcode_version = smash4_online::kCurrentNetcodeVersion;
 			cfg.identity = g_userIdentity;
+			if (!g_handoverConsumed)
+			{
+				if (!g_mmSock.IsOpen())
+					(void)g_mmSock.EnsureOpen();
+				const uint16_t mmPort = g_mmSock.LocalPort();
+				if (mmPort != 0u)
+					g_sharedMmGameplayPort = mmPort;
+			}
+			const uint16_t effectiveLocalPort = g_relayOnly
+				? 0u
+				: (g_sharedMmGameplayPort != 0u ? g_sharedMmGameplayPort : g_portRes.EnsureReserved());
+			if (!g_relayOnly && effectiveLocalPort != 0u)
+			{
+				auto& nat = NatTraversal::GlobalNatTraversal();
+				if (nat.IsInitialized())
+				{
+					(void)nat.MapUdpPort(effectiveLocalPort, g_mmSock.PeerIpv4Be(), /*waitHeadstartMs=*/0u);
+					(void)nat.Poll();
+				}
+			}
 			cfg.local_ipv4_be = g_relayOnly ? 0u : g_mmSock.LocalIpv4Be();
-			cfg.local_port = g_relayOnly ? 0u : g_portRes.EnsureReserved();
+			cfg.local_port = effectiveLocalPort;
+			cfg.local_ipv6 = g_relayOnly
+				? smash4_online::MmIpv6Endpoint{}
+				: NatTraversal::GlobalNatTraversal().LocalIpv6ForMm();
 			g_mmClient.configure(cfg);
 		}
 
@@ -589,6 +632,7 @@ namespace ForGloryOnline::CoreBackend
 			g_room.roomStatus = 0u;
 			g_room.set = BrawlOnlineCore::RoomSetSnapshot{};
 			g_lastReportedSetGame = 0u;
+			g_lastRoomPlayerCount = isHost ? 1u : 0u;
 			const uint8_t clampedMax = std::clamp<uint8_t>(maxPlayers, 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
 			const size_t slotCount = std::max<size_t>(4u, static_cast<size_t>(clampedMax));
 			g_room.maxPlayers = clampedMax;
@@ -837,6 +881,14 @@ namespace ForGloryOnline::CoreBackend
 			if (!g_initialized)
 				return;
 
+			// 0. Poll async IPv6 AAAA discovery & SM46 reflexive probe replies (zero blocking)
+			if (!g_relayOnly && NatTraversal::GlobalNatTraversal().Poll())
+			{
+				smash4_online::MatchmakingClientConfig cfg = g_mmClient.config();
+				cfg.local_ipv6 = NatTraversal::GlobalNatTraversal().LocalIpv6ForMm();
+				g_mmClient.configure(cfg);
+			}
+
 			// 1. Drain inbound UDP SM4M datagrams into MatchmakingClient
 			std::array<uint8_t, 2048> rxBuf{};
 			for (int i = 0; i < 32; ++i)
@@ -941,6 +993,16 @@ namespace ForGloryOnline::CoreBackend
 				const bool isRoomHost = (g_mmClient.room_local_slot() == 0u);
 				if (!isDirectRoom)
 				{
+					if (isRoomHost && !g_ipcAutoStartRoomHost &&
+					    g_lastRoomPlayerCount > 0u && curP > g_lastRoomPlayerCount)
+					{
+						// A new Guest just joined: clear any stale Host-ready start flag so the
+						// room never launches before the Guest has picked a fighter on Room CSS.
+						g_roomMatchStartRequested = false;
+						if (!g_room.slots.empty())
+							g_room.slots[0].ready = false;
+					}
+					g_lastRoomPlayerCount = curP;
 					g_room.inRoom = true;
 					g_room.joining = false;
 					g_room.error = false;
@@ -1146,12 +1208,18 @@ namespace ForGloryOnline::CoreBackend
 			ho.mode = QueueModeToSearchMode(ma.queue_mode);
 			ho.localSlot = static_cast<int>(ma.local_slot);
 			ho.isHost = (ma.local_slot == 0u);
-			ho.localPort = g_portRes.Port();
+			ho.localPort = (g_sharedMmGameplayPort != 0u) ? g_sharedMmGameplayPort : g_portRes.Port();
 			ho.connectMs = MonotonicNowMs();
 			ho.relayRoomId = (ma.match_id != 0u) ? ma.match_id : 1u;
 			ho.relayExpiryS = ma.relay_expiry_s;
 			ho.connectToken = ma.connect_token;
 			ho.relayOnly = g_relayOnly || ma.relay_only;
+			if (!ho.relayOnly)
+			{
+				const auto localV6 = NatTraversal::GlobalNatTraversal().LocalIpv6();
+				if (localV6.valid && localV6.port != 0u)
+					ho.localIp6 = wiiunet::format_ipv6_endpoint(localV6);
+			}
 			const bool isDirectMatch = (g_searchMode == BrawlOnlineCore::SearchMode::Direct && !g_activeDirectCode.empty());
 			ho.teamBattle = ma.teams_enabled || (!isDirectMatch && g_room.inRoom && g_room.teams);
 			ho.teamAttack = g_room.rules.valid ? g_room.rules.teamAttack : true;
@@ -1198,6 +1266,8 @@ namespace ForGloryOnline::CoreBackend
 
 			for (const auto& peer : ma.peers)
 			{
+				if (peer.slot == ma.local_slot)
+					continue;
 				BrawlOnlineCore::MatchedPlayer mp{};
 				mp.slot = static_cast<int>(peer.slot);
 				mp.isLocal = false;
@@ -1394,8 +1464,18 @@ namespace ForGloryOnline::CoreBackend
 
 		Detail::RefreshRoomRulesetCatalogLocked();
 		Detail::g_mmClient.reset();
+		Detail::g_sharedMmGameplayPort = 0u;
+		Detail::g_lastRoomPlayerCount = 0u;
 		(void)Detail::g_mmSock.ConfigureEndpoint(Detail::g_mmHost, Detail::g_mmPort);
 		(void)Detail::g_mmSock.EnsureOpen();
+		{
+			NatTraversal::NatTraversalConfig natCfg{};
+			natCfg.mmHost = Detail::g_mmHost;
+			natCfg.mmPort = Detail::g_mmPort;
+			natCfg.relayOnly = Detail::g_relayOnly;
+			natCfg.enableNatTraversal = true;
+			NatTraversal::GlobalNatTraversal().Init(natCfg);
+		}
 		Detail::ConfigureMmClientLocked();
 		Detail::g_initialized = true;
 		Detail::WriteGameStatusLocked(true);
@@ -1405,10 +1485,28 @@ namespace ForGloryOnline::CoreBackend
 	{
 		Detail::StopHttpWorker();
 		std::lock_guard lk(Detail::g_mtx);
+		if (Detail::g_initialized)
+		{
+			const auto mmSt = Detail::g_mmClient.state();
+			bool sentGracefulLeave = false;
+			if (mmSt == smash4_online::MatchmakingState::kInRoom)
+				sentGracefulLeave = Detail::g_mmClient.leave_room();
+			else if (mmSt == smash4_online::MatchmakingState::kQueuing)
+				sentGracefulLeave = Detail::g_mmClient.cancel_queue();
+			if (sentGracefulLeave)
+			{
+				const auto out = Detail::g_mmClient.poll_outbound_datagrams();
+				for (const auto& dgram : out)
+					(void)Detail::g_mmSock.SendDatagram(dgram.data(), dgram.size());
+			}
+		}
 		Detail::g_mmClient.reset();
 		Detail::g_mmSock.Close();
+		Detail::g_sharedMmGameplayPort = 0u;
+		Detail::g_lastRoomPlayerCount = 0u;
 		Detail::g_portRes.Release();
 		Detail::g_netHost.disconnect_handover();
+		NatTraversal::GlobalNatTraversal().Shutdown();
 		Detail::ResetFeatureStateLocked();
 		Detail::g_room = {};
 		Detail::g_roomRulesetCatalog.clear();
@@ -1481,6 +1579,7 @@ namespace ForGloryOnline::CoreBackend
 		if (Detail::g_mmClient.state() != smash4_online::MatchmakingState::kIdle)
 			Detail::g_mmClient.reset();
 		(void)Detail::g_mmSock.EnsureOpen();
+		Detail::PrepareNatAndIpv6ForMmLocked(250u);
 		Detail::ConfigureMmClientLocked();
 
 		std::string err;
@@ -1568,7 +1667,9 @@ namespace ForGloryOnline::CoreBackend
 		out.mode = Detail::g_searchMode;
 		if (!Detail::g_initialized)
 			return out;
-		out.localPort = Detail::g_portRes.Port();
+		out.localPort = (Detail::g_sharedMmGameplayPort != 0u)
+			? Detail::g_sharedMmGameplayPort
+			: Detail::g_portRes.Port();
 		out.ticketCount = static_cast<int>(Detail::g_mmClient.queue_ticket());
 		switch (Detail::g_mmClient.state())
 		{
@@ -1604,9 +1705,14 @@ namespace ForGloryOnline::CoreBackend
 		Detail::FlushAndPumpMmLocked();
 		if (!Detail::g_hasStoredAssignment || Detail::g_handoverConsumed)
 			return false;
+		const uint16_t mmPort = Detail::g_mmSock.LocalPort();
+		if (mmPort != 0u)
+			Detail::g_sharedMmGameplayPort = mmPort;
 		out = Detail::BuildBrawlHandoverFromAssignmentLocked(Detail::g_storedAssignment);
-		// Release the IPv4 reservation socket immediately (keeping m_port recorded) so Windows Winsock
-		// never steals inbound IPv4 S4MS/S4SK/S4PG/S4SS/S4CP UDP datagrams from PeerUdpSocket's dual-stack bind.
+		// Close the SM4M UDP socket before S4MS / WiiuNetAdapter binds so gameplay reuses
+		// the exact NAT-mapped local UDP port observed by mm.4glory.gg (critical for Cone NAT
+		// and Game-2 rematches) and Windows Winsock never steals inbound peer datagrams.
+		Detail::g_mmSock.Close();
 		(void)Detail::g_portRes.ReleaseForBind();
 		Detail::g_handoverConsumed = true;
 		return true;
@@ -1639,7 +1745,11 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_directAutoCreatePending = false;
 		Detail::g_roomMatchStartRequested = false;
 		Detail::g_ipcAutoStartRoomHost = false;
+		Detail::g_handoverConsumed = false;
+		Detail::g_hasStoredAssignment = false;
+		Detail::g_hasStoredHandoverPlan = false;
 		(void)Detail::g_mmSock.EnsureOpen();
+		Detail::PrepareNatAndIpv6ForMmLocked(250u);
 		Detail::ConfigureMmClientLocked();
 		const std::string preferred = smash4_online::generate_room_code(Detail::MonotonicNowMs() ^ Detail::g_clientId);
 		std::string err;
@@ -1688,7 +1798,11 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_directAutoCreatePending = false;
 		Detail::g_roomMatchStartRequested = false;
 		Detail::g_ipcAutoStartRoomHost = false;
+		Detail::g_handoverConsumed = false;
+		Detail::g_hasStoredAssignment = false;
+		Detail::g_hasStoredHandoverPlan = false;
 		(void)Detail::g_mmSock.EnsureOpen();
+		Detail::PrepareNatAndIpv6ForMmLocked(250u);
 		Detail::ConfigureMmClientLocked();
 		std::string err;
 		if (!Detail::g_mmClient.join_room(norm, &err))
@@ -1718,9 +1832,12 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_roomMatchStartRequested = false;
 		Detail::g_ipcAutoStartRoomHost = false;
 		Detail::g_ipcExpectedMinPlayers = 2u;
+		Detail::g_lastRoomPlayerCount = 0u;
 		Detail::g_directAutoCreatePending = false;
 		Detail::g_activeDirectCode.clear();
 		Detail::g_lastReportedSetGame = 0u;
+		Detail::g_chatLines.clear();
+		++Detail::g_chatSerial;
 		const uint8_t sJoin = Detail::g_room.launcherJoinSeq;
 		const uint8_t sCreate = Detail::g_room.launcherCreateSeq;
 		const uint8_t sDirect = Detail::g_room.launcherDirectSeq;
@@ -1835,7 +1952,13 @@ namespace ForGloryOnline::CoreBackend
 		sl.fighterId = fighterId;
 		sl.costumeId = costumeId;
 		Detail::g_room.gameNumber = std::max<uint32_t>(1u, game);
-		if (ready && Detail::g_room.isHost)
+		uint8_t occupiedCount = 0u;
+		for (const auto& s : Detail::g_room.slots)
+		{
+			if (s.occupied)
+				++occupiedCount;
+		}
+		if (ready && Detail::g_room.isHost && occupiedCount >= 2u)
 			Detail::g_roomMatchStartRequested = true;
 		else if (!ready)
 			Detail::g_roomMatchStartRequested = false;
@@ -2126,11 +2249,23 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_hasStoredAssignment = false;
 		Detail::g_hasStoredHandoverPlan = false;
 		Detail::g_handoverConsumed = false;
+		Detail::g_sharedMmGameplayPort = 0u;
+		Detail::g_lastRoomPlayerCount = 0u;
 		Detail::g_roomMatchStartRequested = false;
 		Detail::g_ipcAutoStartRoomHost = false;
 		Detail::g_ipcExpectedMinPlayers = 2u;
 		Detail::g_directAutoCreatePending = false;
 		Detail::g_activeDirectCode.clear();
+		if (Detail::g_initialized)
+		{
+			// Unmap the finished match's UDP port, re-arm SM46 IPv6 probing, and reopen
+			// SM4M UDP on a fresh ephemeral port for Game 2+ so ConfigureMmClientLocked()
+			// maps and registers the exact new shared port with mm.4glory.gg.
+			NatTraversal::GlobalNatTraversal().UnmapUdpPort();
+			NatTraversal::GlobalNatTraversal().EnsureProbe6Active();
+			Detail::g_mmSock.Close();
+			(void)Detail::g_mmSock.EnsureOpen();
+		}
 		if (keepRoom)
 		{
 			// Return cleanly to the same persistent room for rematches: clear ready flags
@@ -2173,6 +2308,8 @@ namespace ForGloryOnline::CoreBackend
 			Detail::g_room.code.clear();
 			Detail::g_room.statusText.clear();
 			Detail::g_room.set = BrawlOnlineCore::RoomSetSnapshot{};
+			Detail::g_chatLines.clear();
+			++Detail::g_chatSerial;
 			if (Detail::g_initialized)
 			{
 				Detail::ConfigureMmClientLocked();

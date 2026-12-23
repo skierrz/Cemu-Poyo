@@ -850,6 +850,7 @@ namespace ForGloryOnline::CoreBackend
 	void StageSetupOnGameDesyncRestart(uint16_t stageId)
 	{
 		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_stage.active = true;
 		Detail::g_stage.decidedStage = stageId;
 	}
 

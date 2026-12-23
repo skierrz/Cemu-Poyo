@@ -3,6 +3,8 @@
 #include "config/ActiveSettings.h"
 #include "Cafe/Account/Account.h"
 
+#include <algorithm>
+
 void CemuConfig::SetMLCPath(fs::path path, bool save)
 {
 	mlc_path.SetValue(_pathToUtf8(path));
@@ -201,7 +203,7 @@ XMLConfigParser CemuConfig::Load(XMLConfigParser& parser)
 #else
 	audio_api = audio.get("api", 0);
 #endif
-	audio_delay = audio.get("delay", 2);
+	audio_delay = std::clamp<sint32>(audio.get("delay", 2), 0, 23);
 	tv_channels = audio.get("TVChannels", kStereo);
 	pad_channels = audio.get("PadChannels", kStereo);
 	input_channels = audio.get("InputChannels", kMono);

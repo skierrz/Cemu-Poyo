@@ -17,6 +17,7 @@
 #include "wxgui/input/HotkeySettings.h"
 #include "wxgui/debugger/DebuggerWindow2.h"
 #include <wx/language.h>
+#include <cstdlib>
 
 #if ( BOOST_OS_LINUX || BOOST_OS_BSD ) && HAS_WAYLAND
 #include "wxgui/helpers/wxWayland.h"
@@ -87,6 +88,27 @@ fs::path GetAppDataRoamingPath()
 }
 #endif
 
+static fs::path GetPortableDirEnvOverride()
+{
+	std::error_code ec;
+#if BOOST_OS_WINDOWS
+	wxString envVal;
+	if (wxGetEnv("CEMU_PORTABLE_DIR", &envVal) && !envVal.empty())
+	{
+		fs::path p = wxHelper::MakeFSPath(envVal);
+		if (fs::is_directory(p, ec))
+			return p;
+	}
+#endif
+	if (const char* raw = std::getenv("CEMU_PORTABLE_DIR"); raw && raw[0] != '\0')
+	{
+		fs::path p = _utf8ToPath(raw);
+		if (fs::is_directory(p, ec))
+			return p;
+	}
+	return {};
+}
+
 #if BOOST_OS_WINDOWS
 void CemuApp::DeterminePaths(std::set<fs::path>& failedWriteAccess) // for Windows
 {
@@ -97,6 +119,13 @@ void CemuApp::DeterminePaths(std::set<fs::path>& failedWriteAccess) // for Windo
 	fs::path exePath(wxHelper::MakeFSPath(standardPaths.GetExecutablePath()));
 	fs::path portablePath = exePath.parent_path() / "portable";
 	data_path = exePath.parent_path(); // the data path is always the same as the exe path
+	fs::path portableOverride = GetPortableDirEnvOverride();
+	if (!portableOverride.empty())
+	{
+		isPortable = true;
+		user_data_path = config_path = cache_path = portableOverride;
+	}
+	else
 #ifdef CEMU_ALLOW_PORTABLE
 	if (fs::is_directory(portablePath, ec))
 	{
@@ -140,6 +169,15 @@ void CemuApp::DeterminePaths(std::set<fs::path>& failedWriteAccess) // for Linux
 		exePath = wxHelper::MakeFSPath(appImagePath);
 		portablePath = exePath.parent_path() / "portable";
 	}
+	fs::path portableOverride = GetPortableDirEnvOverride();
+	if (!portableOverride.empty())
+	{
+		isPortable = true;
+		user_data_path = config_path = cache_path = portableOverride;
+		// in portable mode assume the data directories (resources, gameProfiles/default/) are next to the executable
+		data_path = exePath.parent_path();
+	}
+	else
 #ifdef CEMU_ALLOW_PORTABLE
 	if (fs::is_directory(portablePath, ec))
 	{
@@ -183,6 +221,14 @@ void CemuApp::DeterminePaths(std::set<fs::path>& failedWriteAccess) // for MacOS
     // If run from an app bundle, use its parent directory
 	fs::path appPath = exePath.parent_path().parent_path().parent_path();
 	fs::path portablePath = appPath.extension() == ".app" ? appPath.parent_path() / "portable" : exePath.parent_path() / "portable";
+	fs::path portableOverride = GetPortableDirEnvOverride();
+	if (!portableOverride.empty())
+	{
+		isPortable = true;
+		user_data_path = config_path = cache_path = portableOverride;
+		data_path = exePath.parent_path();
+	}
+	else
 #ifdef CEMU_ALLOW_PORTABLE
 	if (fs::is_directory(portablePath, ec))
 	{

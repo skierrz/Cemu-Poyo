@@ -18,11 +18,15 @@ namespace RollbackGameOpt
 	// NOTE: 0x028FA184 (BattleUiManager::update) is intentionally EXCLUDED because it updates
 	// Banner::syncLayoutActiveFlag (bannerLayout+0x2B), which MeleeRule::SuddenDeathCheck polls
 	// via BattleUiManager::getActiveBannerId() across TIME! -> Sudden Death transitions.
+	// NOTE: 0x033027B4 (SceneManager::prepareRender2) is intentionally EXCLUDED because it calls
+	// 0x03338554 -> 0x03340B7C to drain and free (0x03341674) the per-frame 20-byte std::list of
+	// deferred scene-object registration/update/removal ops. Skipping it across multi-frame rollback
+	// resimulation bursts leaves freed objects queued, causing a use-after-free 0xC0000005 crash
+	// dereferencing vtable+0x9c in 0x0372FAAC on the next rendered frame.
 	inline constexpr ResimSkipHookDesc kSmash4UsaV304Level1Descs[] = {
 		{ 0x03333a48u, false, "core0_scene_render",                 { 0x9421ffb0u, 0xbee1000cu, 0xdbc10030u, 0x13def4a0u } },
 		{ 0x03333060u, false, "RenderManager::renderMainCore1",     { 0x7c2b0b78u, 0x9421fef0u, 0xbeabffd4u, 0x7c0802a6u } },
 		{ 0x03302748u, false, "SceneManager::prepareRender1",       { 0x7c0802a6u, 0x9421fff0u, 0x93e1000cu, 0x7c7f1b78u } },
-		{ 0x033027b4u, false, "SceneManager::prepareRender2",       { 0x7c0802a6u, 0x9421fff0u, 0x93e1000cu, 0x7c7f1b78u } },
 		{ 0x0333100cu, false, "endRenderWait_gx2Flush",             { 0x7c0802a6u, 0x9421ffe0u, 0x93c10018u, 0x93e1001cu } },
 		{ 0x037173ecu, false, "NU::CommandDrawModel::execute",      { 0x9421ffe0u, 0xbf410008u, 0x7c0802a6u, 0x7c7c1b78u } },
 		{ 0x03717748u, false, "NU::CommandDrawCustomDraw::execute", { 0x9421ffe0u, 0x7c0802a6u, 0xbf61000cu, 0x7c7e1b78u } },
@@ -40,9 +44,34 @@ namespace RollbackGameOpt
 		{ 0x033fbe6cu, false, "BattleApp::runRenderCallbacks",      { 0x7c0802a6u, 0x9421fff0u, 0x93e1000cu, 0x7c7f1b78u } },
 	};
 
+	// Verified USA Base v16 (cross_f.rpx hash 0xdf40dcd0) Level 1 table.
+	// NOTE: 0x030792FC (SceneManager::prepareRender2) is likewise EXCLUDED to prevent deferred queue UAF.
+	inline constexpr ResimSkipHookDesc kSmash4UsaBaseLevel1Descs[] = {
+		{ 0x030a9f90u, false, "core0_scene_render" },
+		{ 0x030a95c8u, false, "RenderManager::renderMainCore1" },
+		{ 0x03079290u, false, "SceneManager::prepareRender1" },
+		{ 0x030a7588u, false, "endRenderWait_gx2Flush" },
+		{ 0x0347fbf4u, false, "NU::CommandDrawModel::execute" },
+		{ 0x0347ff50u, false, "NU::CommandDrawCustomDraw::execute" },
+		{ 0x03447b8cu, false, "NU3G::drawSubmitA" },
+		{ 0x03447f04u, false, "NU3G::drawSubmitB" },
+		{ 0x022d3e60u, false, "MeleeScene::preUpdate1" },
+		{ 0x02736c6cu, false, "MeleeScene::preUpdate2_submitA" },
+		{ 0x02d8f460u, false, "MeleeScene::preUpdate2_submitB" },
+		{ 0x0269be24u, false, "MeleeScene::preUpdate2_submitC" },
+		{ 0x02e08070u, false, "MeleeScene::preUpdate2_uiA" },
+		{ 0x02e080dcu, false, "MeleeScene::preUpdate2_uiB" },
+		{ 0x02d3092cu, false, "BattleApp::preRenderUi" },
+	};
+
 	inline constexpr std::span<const ResimSkipHookDesc> GetSmash4UsaV304Level1Descs() noexcept
 	{
 		return kSmash4UsaV304Level1Descs;
+	}
+
+	inline constexpr std::span<const ResimSkipHookDesc> GetSmash4UsaBaseLevel1Descs() noexcept
+	{
+		return kSmash4UsaBaseLevel1Descs;
 	}
 
 	// Resolve active game-specific resim optimization profile for the loaded title + RPX hash.

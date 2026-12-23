@@ -61,13 +61,26 @@ namespace Rollback
 		wiiunet::AppBlob localAppBlob{};
 		std::string bindHost = "0.0.0.0";
 		uint16_t listenPort = 0u;
+		std::string bindHost6;
+		uint16_t externalPort6 = 0u;
 		std::vector<wiiunet::PeerEndpoint> peers;
+		std::vector<wiiunet::RelayPeerTarget> relayPeerTargets;
 		std::string relayHost;
 		uint16_t relayPort = 0u;
 		uint64_t relayToken = 0u;
 		uint64_t connectToken = 0u;
 		uint32_t relayRoomId = 0u;
 		uint32_t relayExpiryS = 0u;
+		uint32_t mmObservedIpv4Be = 0u;
+		uint16_t mmObservedPort = 0u;
+		std::array<uint64_t, wiiunet::kMaxPlayers> peerConnectTokens{};
+		bool relayOnly = false;
+		bool carrierChangedPortDslite = false;
+		uint32_t peerFirstWaitMs = 1000u;
+		bool enableUpnpNatpmp = true;
+		bool enableLowTtlOpener = true;
+		bool enableLowPortPunch = true;
+		bool enablePortStridePrediction = true;
 		wiiunet::NetImpairmentConfig impairment{};
 	};
 
@@ -120,6 +133,11 @@ namespace Rollback
 	// Runtime backend selection helper (CEMU_ROLLBACK_BACKEND=wiiunet|legacy; default wiiunet in crossplay mode).
 	bool UseWiiuNetBackend() noexcept;
 
+	// Resolves effective IPv4 bind host for WiiuNetAdapter sockets.
+	// Returns "127.0.0.1" when cfg.bindHost is wildcard (""/"0.0.0.0"/"*") and either
+	// FORGLORY_LOOPBACK_BIND is enabled or every configured relay/peer endpoint is loopback.
+	std::string ResolveEffectiveBindHost(const WiiuNetConfig& cfg);
+
 	// Local pre-wire GC Trigger Fix policy (hard-locked OFF on Vanilla; updated by ForGlorySmash4Extensions).
 	void SetLocalGcTriggerFixPolicy(bool effectiveEnabled, uint8_t threshold) noexcept;
 	bool IsLocalGcTriggerFixEffective() noexcept;
@@ -169,6 +187,18 @@ namespace Rollback
 		bool IsDisconnected() const noexcept { return m_disconnected.load(std::memory_order_acquire); }
 		uint64_t CurrentStallMs() const noexcept;
 		uint16_t BoundPort() const noexcept { return m_transport.bound_port(); }
+		bool RelayActive() const noexcept { return m_relayActive.load(std::memory_order_acquire); }
+		uint16_t ExternalBoundPort() const noexcept;
+		uint16_t ExternalBoundPort6() const noexcept;
+		bool RelayRegistered() const noexcept;
+		wiiunet::RelayRouteKind PeerRoute(int remoteSlot) const noexcept;
+		bool PeerUsingIpv6(int remoteSlot) const noexcept;
+		uint16_t PeerDirectRttMs(int remoteSlot) const noexcept;
+		uint16_t PeerRelayedRttMs(int remoteSlot) const noexcept;
+		uint16_t ActiveRelayRttMs() const noexcept;
+		wiiunet::NatMappingStatus RelayNatMappingStatus() const noexcept;
+		wiiunet::RelayStats RelayStats() const noexcept;
+		const std::string& EffectiveBindHost() const noexcept { return m_effectiveBindHost; }
 		WiiuNetWireMode Mode() const noexcept { return m_cfg.mode; }
 		const WiiuNetConfig& Config() const noexcept { return m_cfg; }
 		const wiiunet::HandshakeResult& Handshake() const noexcept { return m_handshake; }
@@ -263,7 +293,7 @@ namespace Rollback
 		wiiunet::RollbackSession m_session;
 		wiiunet::RollbackTransport m_transport;
 		wiiunet::RelayClient m_relay;
-		bool m_relayActive = false;
+		std::atomic<bool> m_relayActive{false};
 		wiiunet::HandshakeResult m_handshake{};
 		wiiunet::GenericFollowUpThrottle m_earlyThrottle{};
 		wiiunet::GenericEarlySendDamper m_earlyDamper{};
@@ -291,6 +321,7 @@ namespace Rollback
 		std::array<uint8_t, 32> m_cachedBarrierSetupKey{};
 		std::array<uint8_t, wiiunet::kMaxDatagramBytes> m_cachedBarrierAckBuf{};
 		size_t m_cachedBarrierAckLen = 0u;
+		std::string m_effectiveBindHost;
 		std::string m_lastError;
 	};
 }

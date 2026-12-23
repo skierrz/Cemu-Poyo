@@ -1,5 +1,6 @@
 #include "Cafe/Online/PeerUdpSocket.h"
 
+#include <cstdlib>
 #include <cstring>
 
 #if BOOST_OS_LINUX || BOOST_OS_MACOS || BOOST_OS_BSD
@@ -20,6 +21,44 @@ namespace Online
 			::ioctlsocket(sock, FIONBIO, &nb);
 #elif BOOST_OS_LINUX || BOOST_OS_MACOS || BOOST_OS_BSD
 			::fcntl(sock, F_SETFL, O_NONBLOCK);
+#endif
+		}
+
+		bool IsTruthyAsciiFlag(const char* raw) noexcept
+		{
+			if (!raw || !raw[0])
+				return false;
+			auto eqIgnoreCase = [](const char* a, const char* b) noexcept -> bool {
+				while (*a && *b)
+				{
+					char ca = *a++;
+					char cb = *b++;
+					if (ca >= 'A' && ca <= 'Z')
+						ca = static_cast<char>(ca + ('a' - 'A'));
+					if (cb >= 'A' && cb <= 'Z')
+						cb = static_cast<char>(cb + ('a' - 'A'));
+					if (ca != cb)
+						return false;
+				}
+				return *a == '\0' && *b == '\0';
+			};
+			return eqIgnoreCase(raw, "1") || eqIgnoreCase(raw, "true") || eqIgnoreCase(raw, "yes") || eqIgnoreCase(raw, "on");
+		}
+
+		bool IsEnvTruthy(const char* name) noexcept
+		{
+			if (!name || !name[0])
+				return false;
+#if defined(_WIN32)
+			char* raw = nullptr;
+			size_t len = 0u;
+			if (_dupenv_s(&raw, &len, name) != 0 || !raw)
+				return false;
+			const bool ok = IsTruthyAsciiFlag(raw);
+			std::free(raw);
+			return ok;
+#else
+			return IsTruthyAsciiFlag(std::getenv(name));
 #endif
 		}
 	} // namespace
@@ -74,38 +113,49 @@ namespace Online
 		return 0u;
 	}
 
-	bool PeerUdpSocket::OpenDualStack(uint16_t localPort) noexcept
+	bool PeerUdpSocket::IsLoopbackBindRequested() noexcept
+	{
+		return IsEnvTruthy("FORGLORY_LOOPBACK_BIND")
+			|| IsEnvTruthy("FOURGLORY_LOOPBACK_BIND")
+			|| IsEnvTruthy("SM4SHNET_LOOPBACK_BIND");
+	}
+
+	bool PeerUdpSocket::OpenDualStack(uint16_t localPort, bool loopbackOnly) noexcept
 	{
 		Close();
-		SOCKET sock = ::socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
-		if (sock != INVALID_SOCKET)
+		const bool bindLoopback = loopbackOnly || IsLoopbackBindRequested();
+		if (!bindLoopback)
 		{
-			int reuse = 1;
-			::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-			int v6only = 0;
-			::setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only));
-			sockaddr_in6 bindAddr6{};
-			bindAddr6.sin6_family = AF_INET6;
-			bindAddr6.sin6_addr = in6addr_any;
-			bindAddr6.sin6_port = htons(localPort);
-			if (::bind(sock, reinterpret_cast<const sockaddr*>(&bindAddr6), sizeof(bindAddr6)) == 0)
+			SOCKET sock = ::socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+			if (sock != INVALID_SOCKET)
 			{
-				SetNonBlocking(sock);
-				m_sock = sock;
-				m_isV6 = true;
-				return true;
+				int reuse = 1;
+				::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+				int v6only = 0;
+				::setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only));
+				sockaddr_in6 bindAddr6{};
+				bindAddr6.sin6_family = AF_INET6;
+				bindAddr6.sin6_addr = in6addr_any;
+				bindAddr6.sin6_port = htons(localPort);
+				if (::bind(sock, reinterpret_cast<const sockaddr*>(&bindAddr6), sizeof(bindAddr6)) == 0)
+				{
+					SetNonBlocking(sock);
+					m_sock = sock;
+					m_isV6 = true;
+					return true;
+				}
+				closesocket(sock);
 			}
-			closesocket(sock);
 		}
 
-		sock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+		SOCKET sock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 		if (sock == INVALID_SOCKET)
 			return false;
 		int reuse = 1;
 		::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
 		sockaddr_in bindAddr{};
 		bindAddr.sin_family = AF_INET;
-		bindAddr.sin_addr.s_addr = INADDR_ANY;
+		bindAddr.sin_addr.s_addr = htonl(bindLoopback ? INADDR_LOOPBACK : INADDR_ANY);
 		bindAddr.sin_port = htons(localPort);
 		if (::bind(sock, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) != 0)
 		{

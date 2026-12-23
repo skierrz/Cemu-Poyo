@@ -683,7 +683,8 @@ namespace Smash4Online::Detail
 	void PumpS4pgSocket() noexcept;
 	void PumpS4cpSocket() noexcept;
 	PreMatchOutcome ExchangePreMatchPicks(const BrawlOnlineCore::MatchHandover& ho, MatchSetup& setup, uint8_t& gcSlotMaskOut,
-	                                      bool enforceTeamColors, bool enableCharPick, bool skipPingCheck, bool skipStageStrike) noexcept;
+	                                      bool enforceTeamColors, bool enableCharPick, bool skipPingCheck, bool skipStageStrike,
+	                                      bool localNeedsRoomCharPick = false, bool* needRoomCharPickOut = nullptr) noexcept;
 
 	// ---- Smash4LumenBridge.cpp ----
 	void PlayUiSfx(PoyoBridge::GuestHookContext& ctx, uint32_t seCode) noexcept;

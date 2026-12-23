@@ -1,4 +1,5 @@
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+#include "Cafe/Online/ForGlory/CoreBackendNatTraversal.h"
 
 #include <algorithm>
 #include <cmath>
@@ -10,6 +11,89 @@ namespace ForGloryOnline::CoreBackend
 	namespace Detail
 	{
 		WiiuNetCoreTransport g_transport;
+
+		namespace
+		{
+			NatTraversal::RouteLogTracker g_routeLogTracker;
+
+			int PickPrimaryRemoteSlot(const Rollback::WiiuNetConfig& cfg) noexcept
+			{
+				const int numP = std::clamp(cfg.numPlayers, 2, wiiunet::kMaxPlayers);
+				for (int s = 0; s < numP; ++s)
+				{
+					if (s != cfg.localSlot)
+						return s;
+				}
+				return (cfg.localSlot == 0) ? 1 : 0;
+			}
+
+			int32_t ResolveRouteRttMs(const Rollback::WiiuNetAdapter& adapter,
+			                          int peerSlot,
+			                          wiiunet::RelayRouteKind route,
+			                          float fallbackRttMs) noexcept
+			{
+				if (adapter.RelayActive())
+				{
+					if (route == wiiunet::RelayRouteKind::kDirectP2P ||
+					    route == wiiunet::RelayRouteKind::kDirectIPv6)
+					{
+						const uint16_t d = adapter.PeerDirectRttMs(peerSlot);
+						if (d != 0xFFFFu)
+							return static_cast<int32_t>(d);
+					}
+					else if (route == wiiunet::RelayRouteKind::kRegionalRelay)
+					{
+						const uint16_t r = adapter.PeerRelayedRttMs(peerSlot);
+						if (r != 0xFFFFu)
+							return static_cast<int32_t>(r);
+						const uint16_t leg = adapter.ActiveRelayRttMs();
+						if (leg != 0xFFFFu)
+							return static_cast<int32_t>(leg);
+					}
+				}
+				if (fallbackRttMs > 0.0f && std::isfinite(fallbackRttMs))
+					return static_cast<int32_t>(std::lround(fallbackRttMs));
+				return -1;
+			}
+
+			void MaybeEmitRouteDiagnostic(const Rollback::WiiuNetAdapter& adapter,
+			                              const Rollback::WiiuNetConfig& cfg,
+			                              float liveRttMs)
+			{
+				if (!adapter.IsConnected())
+					return;
+				const int peerSlot = PickPrimaryRemoteSlot(cfg);
+				const wiiunet::RelayRouteKind route = adapter.PeerRoute(peerSlot);
+				bool switched = false;
+				if (!g_routeLogTracker.ShouldLogTransition(route, switched))
+					return;
+
+				const bool relayActive = adapter.RelayActive();
+				const wiiunet::NatMappingStatus relayNat =
+					relayActive ? adapter.RelayNatMappingStatus() : wiiunet::NatMappingStatus{};
+				const int32_t rttMs = ResolveRouteRttMs(adapter, peerSlot, route, liveRttMs);
+				const auto snap = NatTraversal::GlobalNatTraversal().BuildRouteDiagnostic(
+					route,
+					rttMs,
+					relayActive ? &relayNat : nullptr,
+					cfg.carrierChangedPortDslite,
+					switched);
+				EmitLog(NatTraversal::FormatRouteDiagnosticLog(snap));
+			}
+
+			wiiunet::RelayPeerTarget& FindOrAddTarget(std::vector<wiiunet::RelayPeerTarget>& targets, int slot)
+			{
+				for (auto& t : targets)
+				{
+					if (t.slot == slot)
+						return t;
+				}
+				wiiunet::RelayPeerTarget added{};
+				added.slot = slot;
+				targets.push_back(std::move(added));
+				return targets.back();
+			}
+		} // namespace
 
 		void WiiuNetCoreTransport::ConfigureDelayPolicy(const DelayPolicyConfig& pol) noexcept
 		{
@@ -66,11 +150,13 @@ namespace ForGloryOnline::CoreBackend
 			m_cfg.localAppBlob = m_pendingLocalAppBlob;
 			m_cfg.relayExpiryS = relayExpiryS;
 			m_cfg.connectToken = connectToken;
-			m_cfg.listenPort = 0u;
+			m_cfg.relayOnly = plan.relay_only;
+			m_cfg.listenPort = (g_sharedMmGameplayPort != 0u) ? g_sharedMmGameplayPort : 0u;
 			m_activeSlotMask = static_cast<uint8_t>((1u << m_cfg.numPlayers) - 1u);
 			m_gcSlotMask = gcSlotMask;
 			m_remoteName.clear();
 			m_remoteCode.clear();
+			g_routeLogTracker.Reset();
 
 			for (const auto& peer : plan.peers)
 			{
@@ -90,14 +176,35 @@ namespace ForGloryOnline::CoreBackend
 				}
 				if (!plan.relay_only && !peer.direct_host.empty() && peer.direct_port != 0u)
 				{
-					wiiunet::PeerEndpoint ep{};
-					ep.slot = static_cast<int>(peer.slot);
-					ep.host = peer.direct_host;
-					ep.port = peer.direct_port;
-					m_cfg.peers.push_back(std::move(ep));
+					auto& tgt = FindOrAddTarget(m_cfg.relayPeerTargets, static_cast<int>(peer.slot));
+					if (peer.is_ipv6)
+					{
+						tgt.ipv6_host = peer.direct_host;
+						tgt.ipv6_port = peer.direct_port;
+					}
+					else
+					{
+						wiiunet::PeerEndpoint ep{};
+						ep.slot = static_cast<int>(peer.slot);
+						ep.host = peer.direct_host;
+						ep.port = peer.direct_port;
+						m_cfg.peers.push_back(std::move(ep));
+						tgt.external_host = peer.direct_host;
+						tgt.external_port = peer.direct_port;
+					}
 				}
 			}
-			if (m_cfg.peers.empty() && m_cfg.relayHost.empty())
+
+			const smash4_online::MatchAssignment* matchingAssignment =
+				(g_hasStoredAssignment && g_storedAssignment.match_id == plan.match_id)
+					? &g_storedAssignment
+					: nullptr;
+			const uint16_t reservedPort =
+				(m_cfg.listenPort != 0u) ? m_cfg.listenPort : (portRes ? portRes->Port() : 0u);
+			NatTraversal::GlobalNatTraversal().ApplyToWiiuNetConfig(
+				m_cfg, matchingAssignment, reservedPort, /*releaseProbe6Socket=*/false);
+
+			if (m_cfg.peers.empty() && m_cfg.relayPeerTargets.empty() && m_cfg.relayHost.empty())
 			{
 				if (errOut)
 					*errOut = "handover has no direct or relay peer endpoint";
@@ -130,8 +237,22 @@ namespace ForGloryOnline::CoreBackend
 				hp.is_local = p.isLocal;
 				hp.display_name = p.displayName;
 				hp.connect_code = p.connectCode;
-				hp.direct_host = p.endpointIp;
-				hp.direct_port = p.endpointPort;
+				if (!p.endpointIp.empty() && p.endpointPort != 0u)
+				{
+					hp.direct_host = p.endpointIp;
+					hp.direct_port = p.endpointPort;
+				}
+				else if (!p.lanIp.empty() && p.lanPort != 0u)
+				{
+					hp.direct_host = p.lanIp;
+					hp.direct_port = p.lanPort;
+				}
+				else if (!p.endpointIp6.empty() && p.endpointPort6 != 0u)
+				{
+					hp.direct_host = p.endpointIp6;
+					hp.direct_port = p.endpointPort6;
+					hp.is_ipv6 = true;
+				}
 				if (!p.isLocal && !ho.relayHost.empty() && ho.relayPort != 0u)
 				{
 					hp.relay_host = ho.relayHost;
@@ -141,10 +262,40 @@ namespace ForGloryOnline::CoreBackend
 				plan.peers.push_back(std::move(hp));
 			}
 			const bool ok = ConfigureFromPlan(plan, ho.relayExpiryS, ho.connectToken, gcSlotMask, portRes, errOut);
-			if (ok && ho.localPort != 0u)
+			if (ok)
 			{
 				std::lock_guard lk(m_mtx);
-				m_cfg.listenPort = ho.localPort;
+				if (ho.localPort != 0u)
+					m_cfg.listenPort = ho.localPort;
+				if (!ho.relayOnly)
+				{
+					for (const auto& p : ho.players)
+					{
+						if (p.isLocal)
+							continue;
+						auto& tgt = FindOrAddTarget(m_cfg.relayPeerTargets, p.slot);
+						if (!p.endpointIp.empty() && p.endpointPort != 0u)
+						{
+							tgt.external_host = p.endpointIp;
+							tgt.external_port = p.endpointPort;
+						}
+						if (!p.lanIp.empty() && p.lanPort != 0u)
+						{
+							tgt.lan_host = p.lanIp;
+							tgt.lan_port = p.lanPort;
+						}
+						if (!p.endpointIp6.empty() && p.endpointPort6 != 0u)
+						{
+							tgt.ipv6_host = p.endpointIp6;
+							tgt.ipv6_port = p.endpointPort6;
+						}
+					}
+					const uint16_t effPort = (m_cfg.listenPort != 0u)
+						? m_cfg.listenPort
+						: (portRes ? portRes->Port() : 0u);
+					NatTraversal::GlobalNatTraversal().ApplyToWiiuNetConfig(
+						m_cfg, nullptr, effPort, /*releaseProbe6Socket=*/false);
+				}
 			}
 			return ok;
 		}
@@ -168,6 +319,24 @@ namespace ForGloryOnline::CoreBackend
 				{
 					(void)m_portReservation->ReleaseForBind();
 				}
+				if (!m_cfg.relayOnly)
+				{
+					const auto v6Bind = NatTraversal::GlobalNatTraversal().ReleaseIpv6PortForBind();
+					if (v6Bind.externalPort6 != 0u)
+					{
+						m_cfg.externalPort6 = v6Bind.externalPort6;
+						if (m_cfg.bindHost6.empty())
+							m_cfg.bindHost6 = v6Bind.bindHost6;
+					}
+					if (m_cfg.mmObservedPort != 0u && m_cfg.listenPort != 0u)
+					{
+						m_cfg.carrierChangedPortDslite =
+							NatTraversal::GlobalNatTraversal()
+								.EvaluateDsLite(m_cfg.listenPort, m_cfg.mmObservedIpv4Be, m_cfg.mmObservedPort)
+								.carrierChangedPortDslite;
+					}
+				}
+				g_routeLogTracker.Reset();
 				cfgCopy = m_cfg;
 				cfgCopy.handshakeTimeoutMs = static_cast<uint32_t>(std::clamp<uint64_t>(timeoutMs, 200u, 30000u));
 			}
@@ -179,6 +348,7 @@ namespace ForGloryOnline::CoreBackend
 			}
 			m_savedFrame0 = false;
 			ResetChecksumRing();
+			MaybeEmitRouteDiagnostic(m_adapter, cfgCopy, PeerRttMs());
 			return true;
 		}
 
@@ -190,6 +360,7 @@ namespace ForGloryOnline::CoreBackend
 			m_configured.store(false, std::memory_order_release);
 			m_savedFrame0 = false;
 			ResetChecksumRing();
+			g_routeLogTracker.Reset();
 			m_adapter.Shutdown();
 		}
 
@@ -444,22 +615,38 @@ namespace ForGloryOnline::CoreBackend
 				return;
 			m_adapter.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
 			MaybeLogDesync();
-			std::lock_guard lk(m_mtx);
-			const float liveRtt = SampleLivePeerRttMsLocked();
-			if (liveRtt > 0.0f && std::isfinite(liveRtt))
+			bool needRouteLog = false;
+			Rollback::WiiuNetConfig cfgCopy{};
+			float logRtt = 0.0f;
 			{
-				m_lastMeasuredPeerRttMs = liveRtt;
-				if (!m_autoDelayAppliedForMatch && !m_userDelayOverridden &&
-				    m_delayPolicy.mode == DelayMode::Auto && m_adapter.CurrentFrame() <= 0)
+				std::lock_guard lk(m_mtx);
+				const float liveRtt = SampleLivePeerRttMsLocked();
+				if (liveRtt > 0.0f && std::isfinite(liveRtt))
 				{
-					const int nextDelay = ComputeEffectiveLocalDelay(
-						DelayMode::Auto, m_delayPolicy.profile, m_delayPolicy.fixedFrames,
-						liveRtt, m_lastMmDefaultDelay);
-					m_autoDelayAppliedForMatch = true;
-					if (nextDelay != m_cfg.localDelay && m_adapter.UpdateLocalDelayBeforeStart(nextDelay))
-						m_cfg.localDelay = nextDelay;
+					m_lastMeasuredPeerRttMs = liveRtt;
+					if (!m_autoDelayAppliedForMatch && !m_userDelayOverridden &&
+					    m_delayPolicy.mode == DelayMode::Auto && m_adapter.CurrentFrame() <= 0)
+					{
+						const int nextDelay = ComputeEffectiveLocalDelay(
+							DelayMode::Auto, m_delayPolicy.profile, m_delayPolicy.fixedFrames,
+							liveRtt, m_lastMmDefaultDelay);
+						m_autoDelayAppliedForMatch = true;
+						if (nextDelay != m_cfg.localDelay && m_adapter.UpdateLocalDelayBeforeStart(nextDelay))
+							m_cfg.localDelay = nextDelay;
+					}
+				}
+				const int peerSlot = PickPrimaryRemoteSlot(m_cfg);
+				const auto curRoute = m_adapter.PeerRoute(peerSlot);
+				if (curRoute != wiiunet::RelayRouteKind::kUnconnected &&
+				    curRoute != g_routeLogTracker.LastLoggedRoute())
+				{
+					needRouteLog = true;
+					cfgCopy = m_cfg;
+					logRtt = (liveRtt > 0.0f && std::isfinite(liveRtt)) ? liveRtt : m_lastMeasuredPeerRttMs;
 				}
 			}
+			if (needRouteLog)
+				MaybeEmitRouteDiagnostic(m_adapter, cfgCopy, logRtt);
 		}
 
 		bool WiiuNetCoreTransport::StepSession(

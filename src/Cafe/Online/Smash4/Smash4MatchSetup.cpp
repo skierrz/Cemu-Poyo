@@ -546,11 +546,15 @@ namespace Smash4Online::Detail
 				WriteBE16(kVaCssSelectionBlock + 0x448u + slot * 2u, slotHandicapDmg);
 				WriteU8(sb + 0x18u + 0x01u, p.isCpu ? p.cpuLevel : 0u);
 				WriteU8(sb + 0x18u + 0x02u, p.fighterId); // display fighterId
+				WriteU8(sb + 0x18u + 0x03u, 0xFFu);       // coin placed (not held in hand)
 				WriteU8(sb + 0x18u + 0x04u, p.costumeId); // display costumeId
 				WriteU8(sb + 0x18u + 0x05u, setup.teamBattle ? p.teamId : 0u);
 				WriteU8(sb + 0x18u + 0x06u, p.isCpu ? 0u : 2u); // CSS Selection Block: 0=CPU, 1=Empty, 2=HUMAN, 3=amiibo
 				WriteU8(sb + 0x18u + 0x07u, p.fighterId);
 				WriteU8(sb + 0x18u + 0x08u, p.costumeId);
+				WriteU8(sb + 0x18u + 0x09u, static_cast<uint8_t>(slot));
+				for (uint32_t i = 0u; i < 6u; ++i)
+					WriteU8(sb + 0x18u + 0x10u + i, 0u); // zero equipment stat modifiers
 
 				// Write custom specials (+0x0C..+0x0F) and Mii outfit/hat/favColor (+0x1A/+0x1C/+0x1E)
 				// BEFORE BuildMatchFromCSS (0x03013228..0x0301325C) copies & preloads fighter assets.
@@ -596,20 +600,30 @@ namespace Smash4Online::Detail
 					WriteBE32(sb + 0x18u + smash4_online::kCssSelMiiSlotOff, 0xFFFFFFFFu);
 				}
 #endif
-				// Also bind pad slot in appState + 0xB58 (8 x 12B)
+				// Also bind pad slot in appState + 0xB58 (8 x 12B) and zero trailing bytes
 				const uint32_t padEntry = kVaAppState + 0xB58u + slot * 12u;
 				WriteU8(padEntry + 0x00u, static_cast<uint8_t>(p.isCpu ? -1 : (p.padSlot >= 0 ? p.padSlot : static_cast<int8_t>(slot))));
 				WriteU8(padEntry + 0x01u, 120u); // default keyconfig idx (overridden by SetSlotKeyConfig hook)
+				for (uint32_t i = 0x02u; i < 12u; ++i)
+					WriteU8(padEntry + i, 0u);
 			}
 			else
 			{
+				WriteU8(sb + 0x18u + 0x00u, 0u);
+				WriteBE16(kVaCssSelectionBlock + 0x448u + slot * 2u, 0u);
+				WriteU8(sb + 0x18u + 0x01u, 0u);
 				WriteU8(sb + 0x18u + 0x02u, 0xFFu);
+				WriteU8(sb + 0x18u + 0x03u, 0xFFu);
 				WriteU8(sb + 0x18u + 0x04u, 0u);
+				WriteU8(sb + 0x18u + 0x05u, 0u);
 				WriteU8(sb + 0x18u + 0x06u, 1u); // 1=Empty/Disabled
 				WriteU8(sb + 0x18u + 0x07u, 0xFFu);
 				WriteU8(sb + 0x18u + 0x08u, 0u);
+				WriteU8(sb + 0x18u + 0x09u, static_cast<uint8_t>(slot));
 				for (uint32_t i = 0u; i < 4u; ++i)
 					WriteU8(sb + 0x18u + 0x0Cu + i, 0u);
+				for (uint32_t i = 0u; i < 6u; ++i)
+					WriteU8(sb + 0x18u + 0x10u + i, 0u);
 #if defined(ENABLE_4GLORY_PLUGIN)
 				WriteBE16(sb + 0x18u + smash4_online::kCssSelMiiOutfitIdOff, 0u);
 				WriteBE16(sb + 0x18u + smash4_online::kCssSelMiiHatIdOff, 0u);
@@ -620,6 +634,8 @@ namespace Smash4Online::Detail
 				const uint32_t padEntry = kVaAppState + 0xB58u + slot * 12u;
 				WriteU8(padEntry + 0x00u, static_cast<uint8_t>(-1));
 				WriteU8(padEntry + 0x01u, 120u);
+				for (uint32_t i = 0x02u; i < 12u; ++i)
+					WriteU8(padEntry + i, 0u);
 			}
 			writeStage12(sb + 0x74u);
 		}
@@ -1061,6 +1077,9 @@ namespace Smash4Online::Detail
 		const bool localIsGc = ResolveLocalIsGcForNetplay(
 			IsForGloryMode(),
 			static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire)));
+		uint8_t liveCssFid = 0xFFu;
+		uint8_t liveCssCid = 0u;
+		const bool hasLiveCssPick = ReadLocalCssPick(liveCssFid, liveCssCid);
 		uint8_t humanMask = 0u;
 		for (const auto& p : ho.players)
 		{
@@ -1089,8 +1108,8 @@ namespace Smash4Online::Detail
 			{
 				dst.teamId = rm.slots[p.slot].team;
 			}
-			dst.fighterId = p.isLocal ? g_rememberedFighterId : kDefaultRosterFighterIds[p.slot % 4];
-			dst.costumeId = p.isLocal ? g_rememberedCostumeId : 0u;
+			dst.fighterId = p.isLocal ? (hasLiveCssPick ? liveCssFid : g_rememberedFighterId) : kDefaultRosterFighterIds[p.slot % 4];
+			dst.costumeId = p.isLocal ? (hasLiveCssPick ? liveCssCid : g_rememberedCostumeId) : 0u;
 #if defined(ENABLE_4GLORY_PLUGIN)
 			if (p.isLocal && IsMiiUiFighterId(dst.fighterId))
 			{
@@ -1374,6 +1393,26 @@ namespace Smash4Online
 			g_lastLoggedChkFrame = -1;
 			for (auto& e : g_gpTraceRing)
 				e.frame = -1;
+		}
+	}
+
+	void CanonicalizePreFrame0MatchTimers() noexcept
+	{
+		// Retail MeleeScene State 0x60 (0x02FF2994) zeroes GameFrameTimer (+0x14 MatchFrameCounter
+		// and +0x20 TotalFrameCounter) BEFORE State 0x61 dispatches async asset loading, while
+		// State 0x63 polls completion on Core 1 and increments both counters every frame.
+		// Canonicalize both counters to kCanonicalMatchFrameAtUnpaused12 (17u) at tick=12,
+		// matching 4glory-jit bit-exact regardless of SSD/CPU/shader-compile load speed.
+		if (IsGuestWritable(0x10470D00u, 0x28u))
+		{
+			uint8_t* dst = memory_getPointerFromVirtualOffset(0x10470D00u);
+			Rollback::EnsureWritable(dst, 0x28u);
+			CanonicalizeMatchFrameTimerBuffer(dst);
+		}
+		else
+		{
+			WriteBE32(0x10470D14u, kCanonicalMatchFrameAtUnpaused12);
+			WriteBE32(0x10470D20u, kCanonicalMatchFrameAtUnpaused12);
 		}
 	}
 

@@ -19,6 +19,45 @@ namespace ForGloryOnline::CoreBackend
 	{
 		MmUdpSocket g_mmSock;
 		GameplayPortReservation g_portRes;
+		static std::atomic<bool> g_activeMmHostIsLoopback{ false };
+
+		static bool IsLoopbackBindRequested() noexcept
+		{
+			return ParseEnvBool4Glory("LOOPBACK_BIND", false);
+		}
+
+		static bool IsLoopbackHost(std::string_view rawHost) noexcept
+		{
+			std::string s = ToLowerAscii(rawHost);
+			if (s.size() >= 2u && s.front() == '[' && s.back() == ']')
+				s = s.substr(1u, s.size() - 2u);
+			if (s.empty())
+				return false;
+			if (s == "localhost" || s == "::1" || s == "0:0:0:0:0:0:0:1")
+				return true;
+			in_addr v4{};
+			if (::inet_pton(AF_INET, s.c_str(), &v4) == 1)
+				return (ntohl(v4.s_addr) >> 24) == 127u;
+			in6_addr v6{};
+			if (::inet_pton(AF_INET6, s.c_str(), &v6) == 1)
+				return IN6_IS_ADDR_LOOPBACK(&v6) != 0;
+			return false;
+		}
+
+		static bool IsLoopbackSockAddr(const sockaddr_storage& ss, int family) noexcept
+		{
+			if (family == AF_INET)
+			{
+				const auto* s4 = reinterpret_cast<const sockaddr_in*>(&ss);
+				return (ntohl(s4->sin_addr.s_addr) >> 24) == 127u;
+			}
+			if (family == AF_INET6)
+			{
+				const auto* s6 = reinterpret_cast<const sockaddr_in6*>(&ss);
+				return IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr) != 0;
+			}
+			return false;
+		}
 
 		static const char* LookupEnvExact(const char* name) noexcept
 		{
@@ -348,6 +387,7 @@ namespace ForGloryOnline::CoreBackend
 		{
 			if (host.empty() || port == 0u)
 				return false;
+			g_activeMmHostIsLoopback.store(IsLoopbackHost(host), std::memory_order_relaxed);
 			if (m_host == host && m_port == port && m_sock != wiiunet::udp::kBadSock && m_peerResolved)
 				return true;
 			Close();
@@ -441,11 +481,15 @@ namespace ForGloryOnline::CoreBackend
 			wiiunet::udp::disable_connreset(m_sock);
 			wiiunet::udp::disable_sigpipe(m_sock);
 
+			const bool peerIsLoopback = IsLoopbackHost(m_host) || IsLoopbackSockAddr(m_peerAddr, m_family);
+			g_activeMmHostIsLoopback.store(peerIsLoopback, std::memory_order_relaxed);
+			const bool useLoopbackBind = IsLoopbackBindRequested() || peerIsLoopback;
+
 			if (m_family == AF_INET)
 			{
 				sockaddr_in bindAddr{};
 				bindAddr.sin_family = AF_INET;
-				bindAddr.sin_addr.s_addr = htonl(INADDR_ANY);
+				bindAddr.sin_addr.s_addr = htonl(useLoopbackBind ? INADDR_LOOPBACK : INADDR_ANY);
 				bindAddr.sin_port = 0;
 				(void)::bind(m_sock, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr));
 			}
@@ -453,7 +497,7 @@ namespace ForGloryOnline::CoreBackend
 			{
 				sockaddr_in6 bindAddr6{};
 				bindAddr6.sin6_family = AF_INET6;
-				bindAddr6.sin6_addr = in6addr_any;
+				bindAddr6.sin6_addr = useLoopbackBind ? in6addr_loopback : in6addr_any;
 				bindAddr6.sin6_port = 0;
 				(void)::bind(m_sock, reinterpret_cast<const sockaddr*>(&bindAddr6), sizeof(bindAddr6));
 			}
@@ -551,9 +595,22 @@ namespace ForGloryOnline::CoreBackend
 			wiiunet::udp::UdpSock s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 			if (s == wiiunet::udp::kBadSock)
 				return 0u;
+			bool useLoopbackBind = IsLoopbackBindRequested() || g_activeMmHostIsLoopback.load(std::memory_order_relaxed);
+			if (!useLoopbackBind)
+			{
+				if (const char* mmHostEnv = LookupEnv4Glory("MM_HOST"))
+					useLoopbackBind = IsLoopbackHost(mmHostEnv);
+				else if (const char* mmServerEnv = LookupEnv4Glory("MM_SERVER"))
+				{
+					std::string parsedHost;
+					uint16_t parsedPort = 0u;
+					if (ParseHostPort(mmServerEnv, parsedHost, parsedPort, kDefaultMmPort))
+						useLoopbackBind = IsLoopbackHost(parsedHost);
+				}
+			}
 			sockaddr_in addr{};
 			addr.sin_family = AF_INET;
-			addr.sin_addr.s_addr = htonl(INADDR_ANY);
+			addr.sin_addr.s_addr = htonl(useLoopbackBind ? INADDR_LOOPBACK : INADDR_ANY);
 			addr.sin_port = 0;
 			if (::bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0)
 			{

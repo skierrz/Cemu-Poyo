@@ -30,8 +30,10 @@ namespace Online
 		PeerUdpSocket(PeerUdpSocket&& other) noexcept;
 		PeerUdpSocket& operator=(PeerUdpSocket&& other) noexcept;
 
-		bool OpenDualStack(uint16_t localPort) noexcept;
+		bool OpenDualStack(uint16_t localPort, bool loopbackOnly = false) noexcept;
 		void Close() noexcept;
+
+		static bool IsLoopbackBindRequested() noexcept;
 
 		bool IsOpen() const noexcept { return m_sock != INVALID_SOCKET; }
 		bool IsV6() const noexcept { return m_isV6; }

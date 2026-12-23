@@ -30,25 +30,7 @@ namespace RollbackGameOpt
 		};
 
 		// ---- USA Base v16 (cross_f.rpx hash 0xdf40dcd0) ----
-		// Level 1: 100% 0-byte 1080p pixel-exact pure-render skips (verified over 1,200f / 113 rollbacks).
-		constexpr ResimSkipHookDesc kSmash4UsaBaseLevel1[] = {
-			{ 0x030a9f90u, false, "core0_scene_render" },
-			{ 0x030a95c8u, false, "RenderManager::renderMainCore1" },
-			{ 0x03079290u, false, "SceneManager::prepareRender1" },
-			{ 0x030792fcu, false, "SceneManager::prepareRender2" },
-			{ 0x030a7588u, false, "endRenderWait_gx2Flush" },
-			{ 0x0347fbf4u, false, "NU::CommandDrawModel::execute" },
-			{ 0x0347ff50u, false, "NU::CommandDrawCustomDraw::execute" },
-			{ 0x03447b8cu, false, "NU3G::drawSubmitA" },
-			{ 0x03447f04u, false, "NU3G::drawSubmitB" },
-			{ 0x022d3e60u, false, "MeleeScene::preUpdate1" },
-			{ 0x02736c6cu, false, "MeleeScene::preUpdate2_submitA" },
-			{ 0x02d8f460u, false, "MeleeScene::preUpdate2_submitB" },
-			{ 0x0269be24u, false, "MeleeScene::preUpdate2_submitC" },
-			{ 0x02e08070u, false, "MeleeScene::preUpdate2_uiA" },
-			{ 0x02e080dcu, false, "MeleeScene::preUpdate2_uiB" },
-			{ 0x02d3092cu, false, "BattleApp::preRenderUi" },
-		};
+		// Level 1 table lives in RollbackGameOpt.h (kSmash4UsaBaseLevel1Descs) as single source of truth.
 		constexpr ResimSkipHookDesc kSmash4UsaBaseLevel2Extra[] = {
 			{ 0x02b0fc18u, false, "EffectPreRenderPass1" },
 			{ 0x02d667e0u, false, "BattleApp::updateGraphicsAndEffects" },
@@ -76,7 +58,7 @@ namespace RollbackGameOpt
 		}
 
 		constexpr Smash4Profile kSmash4UsaProfiles[] = {
-			{ kSmash4UsaBaseRpxHash, "USA base v16",  kSmash4UsaBaseLevel1, kSmash4UsaBaseLevel2Extra },
+			{ kSmash4UsaBaseRpxHash, "USA base v16",  kSmash4UsaBaseLevel1Descs, kSmash4UsaBaseLevel2Extra },
 			{ kSmash4UsaV304RpxHash, "USA v304/1.1.7", kSmash4UsaV304Level1Descs, kSmash4UsaV304Level2Extra },
 		};
 

@@ -1704,6 +1704,25 @@ namespace Smash4Online
 					ports[p].triggerR = 0u;
 				}
 			}
+			if (curState == State::LaunchingMatch)
+			{
+				// Present identical connected-neutral HPAD port topology across all PCs during
+				// pre-Frame-0 MeleeScene load (State 0x60..0x63 -> State_Unpaused tick=1..12) so
+				// 1-controller vs 2-controller / VPAD PCs never diverge via ports[1] hot-plug at Frame 0.
+				const uint8_t activeGcMask = static_cast<uint8_t>(
+					g_activeHumanSlotMask.load(std::memory_order_acquire) &
+					g_gcSlotMask.load(std::memory_order_acquire));
+				if (activeGcMask != 0u)
+				{
+					for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
+					{
+						if (p < 8 && (activeGcMask & (1u << p)) != 0u)
+							ports[p] = GameCube::PadStatus::Neutral();
+						else
+							ports[p] = GameCube::PadStatus{};
+					}
+				}
+			}
 			return;
 		}
 
@@ -1711,6 +1730,16 @@ namespace Smash4Online
 		const bool inStageStrike = (curState == State::StageStriking) || g_inOnlineStageStrike.load(std::memory_order_acquire);
 		const bool inPractice = g_inPracticeQueue.load(std::memory_order_acquire);
 		const bool blockOthers = snap.onlineCssSession || snap.prompt != CodePromptKind::None || inStageStrike;
+
+		const auto hasActiveGcInput = [](const GameCube::PadStatus& pad) noexcept -> bool {
+			return pad.buttons != 0u ||
+			       std::abs(static_cast<int>(pad.stickX) - 128) >= 35 ||
+			       std::abs(static_cast<int>(pad.stickY) - 128) >= 35 ||
+			       std::abs(static_cast<int>(pad.cStickX) - 128) >= 35 ||
+			       std::abs(static_cast<int>(pad.cStickY) - 128) >= 35 ||
+			       pad.triggerL >= 48u ||
+			       pad.triggerR >= 48u;
+		};
 
 		int activePort = static_cast<int>(g_activeLocalGcPort.load(std::memory_order_acquire));
 		if (activePort < 0 || activePort >= static_cast<int>(GameCube::kNumPorts) || !ports[activePort].IsConnected())
@@ -1725,6 +1754,19 @@ namespace Smash4Online
 				}
 			}
 		}
+		else if (!hasActiveGcInput(ports[activePort]))
+		{
+			for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
+			{
+				if (p != activePort && ports[p].IsConnected() && hasActiveGcInput(ports[p]))
+				{
+					activePort = p;
+					g_activeLocalGcPort.store(static_cast<uint32_t>(p), std::memory_order_release);
+					g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::GameCube), std::memory_order_release);
+					break;
+				}
+			}
+		}
 
 		// Fast path: when outside online CSS/modals/stage-strike/practice, only track active local pad source
 		// (and apply optional local OfflineInputDelay strictly when GetEffectiveOfflineInputDelayFrames() > 0).
@@ -1732,12 +1774,7 @@ namespace Smash4Online
 		{
 			if (activePort >= 0 && activePort < static_cast<int>(GameCube::kNumPorts) && ports[activePort].IsConnected())
 			{
-				const auto& pad = ports[activePort];
-				if (pad.buttons != 0u ||
-				    std::abs(static_cast<int>(pad.stickX) - 128) >= 35 ||
-				    std::abs(static_cast<int>(pad.stickY) - 128) >= 35 ||
-				    std::abs(static_cast<int>(pad.cStickX) - 128) >= 35 ||
-				    std::abs(static_cast<int>(pad.cStickY) - 128) >= 35)
+				if (hasActiveGcInput(ports[activePort]))
 				{
 					g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::GameCube), std::memory_order_release);
 					g_activeLocalGcPort.store(static_cast<uint32_t>(activePort), std::memory_order_release);
@@ -1831,6 +1868,11 @@ namespace Smash4Online
 				if (blockOthers)
 					pad = GameCube::PadStatus::Neutral(pad.type, pad.rumblePower);
 				continue;
+			}
+			if (hasActiveGcInput(pad))
+			{
+				g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::GameCube), std::memory_order_release);
+				g_activeLocalGcPort.store(static_cast<uint32_t>(p), std::memory_order_release);
 			}
 			uint32_t ch = GcButtonsToCanonical(pad.buttons);
 			uint32_t ct = 0u, cr = 0u;

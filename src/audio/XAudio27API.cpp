@@ -196,11 +196,12 @@ void XAudio27API::VoiceDeleter::operator()(IXAudio2Voice* ptr) const
 
 bool XAudio27API::FeedBlock(sint16* data)
 {
-	// check if we queued too many blocks
-	if(m_blocks_queued >= kBlockCount)
+	const uint32 maxBlocks = ComputeMaxQueuedBlocks(GetAudioDelay());
+	m_blocks_queued = GetQueuedBuffers();
+	if (m_blocks_queued >= maxBlocks)
 	{
+		m_source_voice->FlushSourceBuffers();
 		m_blocks_queued = GetQueuedBuffers();
-
 		if (m_blocks_queued >= kBlockCount)
 		{
 			cemuLog_logDebug(LogType::Force, "dropped xaudio2 block since too many buffers are queued");

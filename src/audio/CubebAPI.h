@@ -1,10 +1,13 @@
 #pragma once
 
+#include "AudioLatencyRing.h"
 #include "IAudioAPI.h"
 
 #include <cubeb/cubeb.h>
 
+#include <atomic>
 #include <memory>
+#include <mutex>
 
 class CubebAPI : public IAudioAPI
 {
@@ -44,9 +47,11 @@ private:
 	inline static cubeb* s_context = nullptr;
 
 	cubeb_stream* m_stream = nullptr;
-	bool m_is_playing = false;
+	std::atomic<bool> m_is_playing{false};
+	std::atomic<bool> m_stream_error{false};
 
-	mutable std::shared_mutex m_mutex;
-	std::vector<uint8> m_buffer;
+	mutable std::mutex m_mutex;
+	AudioLatencyRing m_ring;
 	static long data_cb(cubeb_stream* stream, void* user, const void* inputbuffer, void* outputbuffer, long nframes);
+	static void state_cb(cubeb_stream* stream, void* user, cubeb_state state);
 };

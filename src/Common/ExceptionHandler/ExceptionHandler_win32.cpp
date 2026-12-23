@@ -5,6 +5,7 @@
 #include <Windows.h>
 #include <Dbghelp.h>
 #include <shellapi.h>
+#include <cstdlib>
 
 #include "config/ActiveSettings.h"
 #include "config/CemuConfig.h"
@@ -177,12 +178,26 @@ void DumpThreadStackTrace()
 	DumpThreadStackTrace(&context);
 }
 
+namespace
+{
+	CrashDump GetEffectiveCrashDumpMode()
+	{
+		const auto cfgMode = GetConfig().crash_dump.GetValue();
+		if (cfgMode != CrashDump::Disabled)
+			return cfgMode;
+		const char* env = std::getenv("CEMU_FORGLORY_CRASH_DUMP");
+		if (env && env[0] != '\0' && env[0] != '0')
+			return CrashDump::Lite;
+		return CrashDump::Disabled;
+	}
+}
+
 void createCrashlog(EXCEPTION_POINTERS* e, PCONTEXT context)
 {
     if(!CrashLog_Create())
         return; // give up if crashlog was already created
 
-	const auto crash_dump = GetConfig().crash_dump.GetValue();
+	const auto crash_dump = GetEffectiveCrashDumpMode();
 	const auto dump_written = CreateMiniDump(crash_dump, e);
 	if (!dump_written)
 		cemuLog_writeLineToLog(fmt::format("couldn't write minidump {:#x}", GetLastError()), false, true);
@@ -200,10 +215,11 @@ void createCrashlog(EXCEPTION_POINTERS* e, PCONTEXT context)
 
 	DumpThreadStackTrace(context);
 	// info about exception
-	if (e->ExceptionRecord)
+	bool faultOutsideModules = false;
+	if (e && e->ExceptionRecord)
 	{
 		HMODULE exceptionModule;
-		if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCSTR)(e->ExceptionRecord->ExceptionAddress), &exceptionModule))
+		if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)(e->ExceptionRecord->ExceptionAddress), &exceptionModule))
 		{
 			char moduleName[512];
 			moduleName[0] = '\0';
@@ -223,10 +239,17 @@ void createCrashlog(EXCEPTION_POINTERS* e, PCONTEXT context)
 		}
 		else
 		{
-			sprintf(dumpLine, "Exception 0x%08x at 0x%I64x\n", (uint32)e->ExceptionRecord->ExceptionCode, (uint64)e->ExceptionRecord->ExceptionAddress);
+			faultOutsideModules = true;
+			sprintf(dumpLine, "Exception 0x%08x at 0x%I64x (unmapped/JIT)\n", (uint32)e->ExceptionRecord->ExceptionCode, (uint64)e->ExceptionRecord->ExceptionAddress);
 			cemuLog_writePlainToLog(dumpLine);
 		}
-
+		if (e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && e->ExceptionRecord->NumberParameters >= 2)
+		{
+			const ULONG_PTR op = e->ExceptionRecord->ExceptionInformation[0];
+			const char* opName = (op == 0) ? "READ" : ((op == 1) ? "WRITE" : ((op == 8) ? "DEP" : "OP"));
+			sprintf(dumpLine, "AccessViolation: %s at 0x%016I64x\n", opName, (uint64)e->ExceptionRecord->ExceptionInformation[1]);
+			cemuLog_writePlainToLog(dumpLine);
+		}
 	}
 	sprintf(dumpLine, "cemu.exe at 0x%I64x\n", (uint64)GetModuleHandle(NULL));
 	cemuLog_writePlainToLog(dumpLine);
@@ -241,6 +264,28 @@ void createCrashlog(EXCEPTION_POINTERS* e, PCONTEXT context)
 	cemuLog_writePlainToLog(dumpLine);
 	sprintf(dumpLine, "R12=%016I64x R13=%016I64x R14=%016I64x R15=%016I64x\n", context->R12, context->R13, context->R14, context->R15);
 	cemuLog_writePlainToLog(dumpLine);
+	if (faultOutsideModules && context->Rsp != 0)
+	{
+		MEMORY_BASIC_INFORMATION mbi{};
+		if (VirtualQuery(reinterpret_cast<LPCVOID>(context->Rsp), &mbi, sizeof(mbi)) != 0 &&
+		    mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) != 0)
+		{
+			const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+			const size_t availBytes = (regionEnd > context->Rsp) ? std::min<size_t>(regionEnd - context->Rsp, 384u) : 0u;
+			const size_t nQwords = availBytes / sizeof(uint64);
+			const auto* sp = reinterpret_cast<const uint64*>(context->Rsp);
+			cemuLog_writePlainToLog("JIT stack scan (guest PPC return addresses / qwords):\n");
+			for (size_t i = 0; i < nQwords; ++i)
+			{
+				const uint64 v = sp[i];
+				if (v >= 0x02000000ULL && v <= 0x0FFFFFFFULL)
+				{
+					sprintf(dumpLine, "  [RSP+0x%03zx] 0x%08I64x (guest-code)\n", i * sizeof(uint64), v);
+					cemuLog_writePlainToLog(dumpLine);
+				}
+			}
+		}
+	}
 
     CrashLog_SetOutputChannels(false, true);
     ExceptionHandler_LogGeneralInfo();
@@ -248,22 +293,29 @@ void createCrashlog(EXCEPTION_POINTERS* e, PCONTEXT context)
 
 	cemuLog_waitForFlush();
 
-	// save log with the dump
-	if (dump_written && crash_dump != CrashDump::Disabled)
+	// Save a copy of the active log into crashdump/log_*.txt whenever crash dumps are enabled
+	// (even if MiniDumpWriteDump failed) using cemuLog_GetLogFilePath() so --log-file runs are captured.
+	if (crash_dump != CrashDump::Disabled)
 	{
 		const auto now = std::chrono::system_clock::now();
 		const auto temp_time = std::chrono::system_clock::to_time_t(now);
 		const auto& time = *std::gmtime(&temp_time);
 
 		fs::path p = ActiveSettings::GetUserDataPath("crashdump");
+		std::error_code ec;
+		fs::create_directories(p, ec);
 		p /= fmt::format("log_{:04d}{:02d}{:02d}_{:02d}{:02d}{:02d}.txt", 1900 + time.tm_year, time.tm_mon + 1, time.tm_mday, time.tm_hour, time.tm_min, time.tm_sec);
 
-		std::error_code ec;
-		fs::copy_file(ActiveSettings::GetUserDataPath("log.txt"), p, ec);
+		fs::path srcLog = cemuLog_GetLogFilePath();
+		if (!fs::exists(srcLog, ec))
+			srcLog = ActiveSettings::GetUserDataPath("log.txt");
+		fs::copy_file(srcLog, p, fs::copy_options::overwrite_existing, ec);
 	}
 
-	exit(0);
-
+	const UINT exitCode = (e && e->ExceptionRecord && e->ExceptionRecord->ExceptionCode != 0)
+		? static_cast<UINT>(e->ExceptionRecord->ExceptionCode)
+		: 1u;
+	TerminateProcess(GetCurrentProcess(), exitCode);
 	return;
 }
 
@@ -297,6 +349,35 @@ LONG WINAPI VectoredExceptionHandler(PEXCEPTION_POINTERS pExceptionInfo)
 	return EXCEPTION_CONTINUE_SEARCH;
 }
 
+LONG WINAPI FatalJitVectoredExceptionHandler(PEXCEPTION_POINTERS pExceptionInfo)
+{
+	if (!pExceptionInfo || !pExceptionInfo->ExceptionRecord || !pExceptionInfo->ContextRecord)
+		return EXCEPTION_CONTINUE_SEARCH;
+	const DWORD code = pExceptionInfo->ExceptionRecord->ExceptionCode;
+	if (code != EXCEPTION_ACCESS_VIOLATION &&
+		code != EXCEPTION_ILLEGAL_INSTRUCTION &&
+		code != EXCEPTION_INT_DIVIDE_BY_ZERO &&
+		code != EXCEPTION_PRIV_INSTRUCTION)
+		return EXCEPTION_CONTINUE_SEARCH;
+	// Allow attached native debuggers to receive second-chance exceptions normally.
+	if (IsDebuggerPresent())
+		return EXCEPTION_CONTINUE_SEARCH;
+	// Registered with First=0 (tail of VEH list), so RollbackCow's CowVehHandler (First=1) always
+	// runs first and resolves CoW write faults. Only intercept faults in dynamic JIT / unmapped code
+	// outside all loaded PE modules and without Win64 .pdata unwind metadata, where RtlVirtualUnwind
+	// fails and kills the process before SetUnhandledExceptionFilter can run.
+	const DWORD64 rip = pExceptionInfo->ContextRecord->Rip;
+	DWORD64 imageBase = 0;
+	HMODULE mod = nullptr;
+	if (RtlLookupFunctionEntry(rip, &imageBase, nullptr) != nullptr)
+		return EXCEPTION_CONTINUE_SEARCH;
+	if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+		                   reinterpret_cast<LPCSTR>(rip), &mod))
+		return EXCEPTION_CONTINUE_SEARCH;
+	createCrashlog(pExceptionInfo, pExceptionInfo->ContextRecord);
+	return EXCEPTION_CONTINUE_SEARCH;
+}
+
 LONG WINAPI cemu_unhandledExceptionFilter(EXCEPTION_POINTERS* pExceptionInfo)
 {
 	createCrashlog(pExceptionInfo, pExceptionInfo->ContextRecord);
@@ -307,5 +388,6 @@ void ExceptionHandler_Init()
 {
 	SetUnhandledExceptionFilter(cemu_unhandledExceptionFilter);
 	AddVectoredExceptionHandler(1, VectoredExceptionHandler);
+	AddVectoredExceptionHandler(0, FatalJitVectoredExceptionHandler);
 	SetErrorMode(SEM_FAILCRITICALERRORS);
 }

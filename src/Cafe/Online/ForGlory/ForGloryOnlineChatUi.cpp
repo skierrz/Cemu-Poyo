@@ -1099,7 +1099,7 @@ namespace
 
 	void DrawLinesMenu(const FrameInput& f)
 	{
-		if (!ImGui::BeginPopup("##linesmenu"))
+		if (!ImGui::BeginPopup("##linesmenu", ImGuiWindowFlags_NoNav))
 			return;
 		if (ImGui::MenuItem("Copy", fmt::format("{}C", kShortcutPrefix).c_str()))
 		{
@@ -1246,7 +1246,7 @@ namespace
 			ImGui::OpenPopup("##member");
 			s.openMenu = false;
 		}
-		if (!ImGui::BeginPopup("##member"))
+		if (!ImGui::BeginPopup("##member", ImGuiWindowFlags_NoNav))
 			return;
 		const MemberInfo* m = FindMember(f, s.menuUid);
 		if (!m || ImGui::IsKeyPressed(ImGuiKey_Escape, false))
@@ -1484,6 +1484,11 @@ void Configure(const std::filesystem::path& onlineDir)
 	std::string keyExpr = "T";
 	{
 		std::lock_guard lk(g_cfgMtx);
+		g_cfgTextSize = 100;
+		g_cfgWindow.clear();
+		g_cfgDisableChat = false;
+		g_cfgChatKey = "T";
+		g_cfgPath.clear();
 		if (!onlineDir.empty())
 		{
 			g_cfgPath = onlineDir / "chat-ui.ini";
@@ -1685,10 +1690,17 @@ void Display(const FrameInput& f)
 	(void)prevFontScale;
 
 	const ImGuiIO& io = ImGui::GetIO();
-	const ImGuiWindow* const existingWin = ImGui::FindWindowByName(kWindowId);
+	ImGuiWindow* const existingWin = ImGui::FindWindowByName(kWindowId);
 	bool collapsed = existingWin && (existingWin->Collapsed != existingWin->WantCollapseToggle);
 	if (existingWin && existingWin->WantCollapseToggle)
+	{
 		s.peek = false;
+		// ImGui 1.89.5 applies SetNextWindowCollapsed BEFORE processing WantCollapseToggle
+		// inside Begin(), without clearing WantCollapseToggle in SetWindowCollapsed().
+		// Consume WantCollapseToggle here now that `collapsed` has incorporated it, so
+		// Begin() does not double-toggle window->Collapsed right back to its previous state.
+		existingWin->WantCollapseToggle = false;
+	}
 
 	bool place = false;
 	if (!s.placed || io.DisplaySize.x != s.display.x || io.DisplaySize.y != s.display.y)
@@ -1730,6 +1742,8 @@ void Display(const FrameInput& f)
 		if (collapsed)
 			s.peek = true;
 		collapsed = false;
+		// Prevent any stray character from the chat hotkey frame from landing in ##input.
+		ImGui::GetIO().ClearInputCharacters();
 		s.focusInput = true;
 		s.refocusFrames = kRefocusFrames;
 	}
@@ -1742,7 +1756,9 @@ void Display(const FrameInput& f)
 	{
 		const ImGuiStyle& style = ImGui::GetStyle();
 		const float pad = 8.0f * f.scale;
-		const float rawW = 3.0f * style.FramePadding.x + ImGui::GetFontSize() + style.ItemInnerSpacing.x +
+		const float framePadX = std::round(6.0f * f.scale);
+		const float framePadY = std::round(4.0f * f.scale);
+		const float rawW = 3.0f * framePadX + ImGui::GetFontSize() + style.ItemInnerSpacing.x +
 		                   ImGui::CalcTextSize(title.c_str()).x +
 		                   (quickFolded ? (DPadWidth() + 2.0f * style.ItemInnerSpacing.x) : 0.0f);
 		const float maxPillW = std::max(40.0f, f.safeW - 2.0f * pad);
@@ -1751,7 +1767,7 @@ void Display(const FrameInput& f)
 			? (f.safeX + f.safeW - pad - w)
 			: (f.safeX + pad);
 		ImGui::SetNextWindowPos(ImVec2(pillX, f.safeY + pad), ImGuiCond_Always);
-		ImGui::SetNextWindowSize(ImVec2(w, ImGui::GetFrameHeight()), ImGuiCond_Always);
+		ImGui::SetNextWindowSize(ImVec2(w, ImGui::GetFontSize() + 2.0f * framePadY), ImGuiCond_Always);
 	}
 	else
 	{
@@ -1815,10 +1831,13 @@ void Display(const FrameInput& f)
 		s.peek = false;
 		if (!nowCollapsed)
 		{
-			ImGui::SetWindowPos(s.applied.pos, ImGuiCond_Always);
-			ImGui::SetWindowSize(s.applied.size, ImGuiCond_Always);
+			const Geometry clamped = ClampGeometry(s.applied, f, fontPx);
+			ImGui::SetWindowPos(clamped.pos, ImGuiCond_Always);
+			ImGui::SetWindowSize(clamped.size, ImGuiCond_Always);
 		}
 	}
+	if (nowCollapsed && !s.drawnCollapsed && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows))
+		ImGui::SetWindowFocus(nullptr);
 
 	if (open)
 	{
@@ -1876,8 +1895,17 @@ void Display(const FrameInput& f)
 		ImGui::SetNextItemWidth(-FLT_MIN);
 		if (s.focusInput)
 		{
-			ImGui::SetKeyboardFocusHere();
-			s.focusInput = false;
+			if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+			{
+				s.focusInput = false;
+				s.refocusFrames = 0;
+				s.edit = Edit::None;
+			}
+			else
+			{
+				ImGui::SetKeyboardFocusHere();
+				s.focusInput = false;
+			}
 		}
 		s.deleteWord = ControlKeyDown() && !io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_W, true);
 		const bool enter = ImGui::InputTextWithHint(
@@ -1886,11 +1914,31 @@ void Display(const FrameInput& f)
 			ImGuiInputTextFlags_CallbackAlways,
 			BoxCallback);
 		s.deleteWord = false;
-		const bool active = ImGui::IsItemActive();
+		bool active = ImGui::IsItemActive();
+		if (active && ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+		{
+			// ImGui 1.89.5 InputTextEx routes Esc via Shortcut() which takes 2 frames after
+			// activation to warm up RoutingCurr; clear focus directly so Esc always exits typing.
+			ImGui::ClearActiveID();
+			ImGui::SetWindowFocus(nullptr);
+			active = false;
+			s.refocusFrames = 0;
+			s.edit = Edit::None;
+		}
 		if (active)
 			s.refocusFrames = 0;
-		else if (s.refocusFrames > 0 && --s.refocusFrames == 0)
-			s.edit = Edit::None;
+		else if (s.refocusFrames > 0)
+		{
+			if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+			{
+				s.refocusFrames = 0;
+				s.edit = Edit::None;
+			}
+			else if (--s.refocusFrames == 0)
+			{
+				s.edit = Edit::None;
+			}
+		}
 		typing = active || (s.refocusFrames > 0);
 		if (DrawBoxMenu() && s.menuWasTyping)
 			typing = true;

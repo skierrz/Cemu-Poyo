@@ -221,20 +221,14 @@ namespace Smash4Online::Detail
 	{
 		if (!g_enabled.load(std::memory_order_relaxed))
 			return false;
-		if (ForGloryOnline::OnlineChatUi::IsShown() || g_chatHasLinesOrActive.load(std::memory_order_acquire))
-			return true;
 		const State st = g_state.load(std::memory_order_acquire);
 		std::lock_guard lk(g_mtx);
-		if (g_inRoomSessionMode || g_hasActiveHandover || g_mockRoomActive)
-			return true;
-		const bool onOnlineCss = g_onlineCssSession && g_onCssLive &&
-			!g_inNativeRuleFlow.load(std::memory_order_acquire) &&
-			(st != State::LaunchingMatch && st != State::InMatchRollback && st != State::StageStriking);
-		if (onOnlineCss)
-			return true;
-		if (st == State::InMatchRollback && (g_activeSetup.startNetSession || g_inMeleeScene.load(std::memory_order_acquire)))
-			return true;
-		return false;
+		const bool inChatSession = ResolveOnlineChatActive(
+			g_inRoomSessionMode || g_mockRoomActive,
+			g_hasActiveHandover,
+			st == State::InMatchRollback && g_activeSetup.startNetSession,
+			st == State::InMatchRollback && g_inMeleeScene.load(std::memory_order_acquire));
+		return inChatSession;
 	}
 
 	bool WantsOverlayRenderFast() noexcept
@@ -973,18 +967,33 @@ namespace Smash4Online
 					g_chatViewCache.refreshedMs = nowMs;
 					cv = g_chatViewCache.snap;
 				}
-				g_chatHasLinesOrActive.store(cv.active || !cv.recentLines.empty(), std::memory_order_release);
-				out.recentChatLines = std::move(cv.recentLines);
-				out.chatSerial = cv.serial;
-				out.chatLastMessageMs = cv.lastMessageMs;
-				out.chatIsRoom = cv.isRoom || out.inRoomMode;
-				out.chatIsSpectate = !out.spectateLine.empty();
-				out.chatCode = std::move(cv.code);
-				out.chatMembers = std::move(cv.members);
-				out.chatActive = cv.active || out.inRoomMode || out.inMatchNet ||
-					(out.state == State::InMatchRollback && out.matchHudPlayerCount > 0u) ||
-					out.onOnlineCss || !out.recentChatLines.empty() ||
-					ForGloryOnline::OnlineChatUi::IsShown();
+				const bool chatSessionOpen = ResolveOnlineChatActive(
+					out.inRoomMode || out.roomSnapshot.inRoom,
+					!activeMatchId.empty(),
+					out.inMatchNet,
+					out.state == State::InMatchRollback && out.matchHudPlayerCount > 0u);
+				out.chatActive = chatSessionOpen;
+				g_chatHasLinesOrActive.store(chatSessionOpen && (cv.active || !cv.recentLines.empty()), std::memory_order_release);
+				if (chatSessionOpen)
+				{
+					out.recentChatLines = std::move(cv.recentLines);
+					out.chatSerial = cv.serial;
+					out.chatLastMessageMs = cv.lastMessageMs;
+					out.chatIsRoom = cv.isRoom || out.inRoomMode;
+					out.chatIsSpectate = !out.spectateLine.empty();
+					out.chatCode = std::move(cv.code);
+					out.chatMembers = std::move(cv.members);
+				}
+				else
+				{
+					out.recentChatLines.clear();
+					out.chatMembers.clear();
+					out.chatCode.clear();
+					out.chatIsRoom = false;
+					out.chatIsSpectate = false;
+					if (ForGloryOnline::OnlineChatUi::IsShown())
+						ForGloryOnline::OnlineChatUi::SetForceOpen(false);
+				}
 
 				bool hasRemoteChatMember = false;
 				for (const auto& cm : out.chatMembers)
@@ -1358,7 +1367,15 @@ namespace Smash4Online
 			g_directKickHoldSlot = -1;
 			g_directKickHoldFrames = 0;
 		}
-		return BrawlOnlineCore::IsAvailable() ? BrawlOnlineCore::RoomLeave() : false;
+		g_chatHasLinesOrActive.store(false, std::memory_order_release);
+		g_chatCacheDirty.store(true, std::memory_order_release);
+		ForGloryOnline::OnlineChatUi::SetForceOpen(false);
+		if (BrawlOnlineCore::IsAvailable())
+		{
+			BrawlOnlineCore::ChatLeaveMatchGroup();
+			return BrawlOnlineCore::RoomLeave();
+		}
+		return false;
 	}
 
 	void RoomSetReady(bool ready)
@@ -2455,27 +2472,43 @@ namespace Smash4Online
 				else if (room.launcherDirectSeq != g_lastLauncherDirectSeq)
 				{
 					g_lastLauncherDirectSeq = room.launcherDirectSeq;
-					const uint8_t q = room.launcherDirectQueue & 0x7Fu;
+#if defined(ENABLE_4GLORY_PLUGIN)
+					const auto handoff = ForGloryOnline::ResolveLauncherQueueHandoff(room.launcherDirectQueue);
+					const uint8_t q = handoff.queueCode;
+					const bool autoQueueOptIn = handoff.autoQueue;
+#else
+					const uint8_t q = static_cast<uint8_t>(room.launcherDirectQueue & 0x7Fu);
+					const bool autoQueueOptIn = (q != 0u) && ((room.launcherDirectQueue & 0x80u) != 0u);
+#endif
 					BrawlOnlineCore::SearchMode lmode = BrawlOnlineCore::SearchMode::Direct;
 					std::string lcode = room.launcherDirectCode;
 					if (q == 1u) { lmode = BrawlOnlineCore::SearchMode::Unranked; lcode.clear(); }
 					else if (q == 2u) { lmode = BrawlOnlineCore::SearchMode::Ranked; lcode.clear(); }
 					else if (q == 3u) { lmode = BrawlOnlineCore::SearchMode::Twos; lcode.clear(); }
-					if (lmode == BrawlOnlineCore::SearchMode::Direct)
+
+					if (!autoQueueOptIn || lmode == BrawlOnlineCore::SearchMode::Direct)
 					{
+						// Normal launcher handoffs (Unranked / Ranked / 2v2 / Direct 1v1 invite) ALWAYS
+						// land IDLE on the target mode's Online CSS so the player picks their fighter
+						// first and presses START to search (zero auto-queue before character selection!).
 						if (room.inRoom || room.joining)
 							RoomLeave();
 						if (curState == State::Searching)
 							CancelMatchmaking();
 						EnsureBrawlOnlineCoreInit();
-						BrawlOnlineCore::SetDirectSearchOptions(
-							room.launcherDirectMaxPlayers,
-							room.launcherDirectTeams,
-							room.launcherDirectTeamId);
+						if (lmode == BrawlOnlineCore::SearchMode::Direct)
+						{
+							BrawlOnlineCore::SetDirectSearchOptions(
+								room.launcherDirectMaxPlayers,
+								room.launcherDirectTeams,
+								room.launcherDirectTeamId);
+						}
 						bool needCssRebuild = false;
 						{
 							std::lock_guard lk(g_mtx);
-							needCssRebuild = !onCss || g_inRoomSessionMode || g_inTwosPartyMode;
+							const bool wasTwos = g_inTwosPartyMode || (g_activeSearchMode == BrawlOnlineCore::SearchMode::Twos);
+							const bool wantTwos = (lmode == BrawlOnlineCore::SearchMode::Twos);
+							needCssRebuild = !onCss || g_inRoomSessionMode || g_inTwosPartyMode || (wasTwos != wantTwos);
 							g_deferredQueue.Clear();
 							g_onlineCssSession = true;
 							g_onlineCssLock = false;
@@ -2485,13 +2518,15 @@ namespace Smash4Online
 							g_inTwosPartyMode = false;
 							g_directPeerConnected = false;
 							g_directOpponentName.clear();
-							g_activeSearchMode = BrawlOnlineCore::SearchMode::Direct;
-							g_activeConnectCode = lcode;
+							g_rankedOpponentName.clear();
+							g_activeSearchMode = lmode;
+							g_activeConnectCode = (lmode == BrawlOnlineCore::SearchMode::Direct) ? lcode : std::string{};
 							g_codePrompt = CodePromptKind::None;
 							g_codePromptError.clear();
 							g_cssBoundLumenTexts.clear();
 							g_cssReadyBannerShown = false;
 							g_cssMsbtRefreshPending = true;
+							g_cssLastSearchSecRendered = UINT32_MAX;
 							if (needCssRebuild)
 							{
 								g_btn08Widget.store(0u, std::memory_order_release);
@@ -2524,8 +2559,16 @@ namespace Smash4Online
 						WriteBE32(kVaGlobalModeId, 0x01u);
 						if (needCssRebuild)
 							g_pendingReplaceSceneNameVa.store(kVaMeleeLocalSeqSceneName, std::memory_order_release);
-						cemuLog_log(LogType::Force, "[Smash4OnlineUI] Launcher Direct 1v1 invite '{}' -> landing on Direct CSS (pre-filled; press START to connect, rebuild={})",
-							lcode, needCssRebuild ? 1 : 0);
+						if (lmode == BrawlOnlineCore::SearchMode::Direct)
+						{
+							cemuLog_log(LogType::Force, "[Smash4OnlineUI] Launcher Direct 1v1 invite '{}' -> landing IDLE on Direct CSS (pre-filled; press START to connect, rebuild={})",
+								lcode, needCssRebuild ? 1 : 0);
+						}
+						else
+						{
+							cemuLog_log(LogType::Force, "[Smash4OnlineUI] Launcher queue handoff (mode={}) -> landing IDLE on Online CSS (pick character and press START to search, rebuild={})",
+								static_cast<int>(lmode), needCssRebuild ? 1 : 0);
+						}
 					}
 					else if (StartMatchmaking(lmode, lcode))
 					{
@@ -2534,11 +2577,14 @@ namespace Smash4Online
 							g_onlineCssSession = true;
 							g_cssAutoJoinedThisEntry = false;
 							g_inRoomSessionMode = false;
+							g_inTwosPartyMode = false;
 							g_codePrompt = CodePromptKind::None;
 						}
 						WriteBE32(kVaGlobalModeId, 0x01u);
 						if (!onCss)
 							g_pendingReplaceSceneNameVa.store(kVaMeleeLocalSeqSceneName, std::memory_order_release);
+						cemuLog_log(LogType::Force, "[Smash4OnlineUI] Explicit harness autoQueue opt-in (mode={}) -> starting matchmaking",
+							static_cast<int>(lmode));
 					}
 				}
 			}
@@ -2645,6 +2691,7 @@ namespace Smash4Online
 		{
 			BrawlOnlineCore::MatchHandover ho{};
 			bool gotHandover = false;
+			bool wasInjectedTest = false;
 			bool skipStageStrike = false;
 			bool enableCharPick = false;
 			bool skipPingCheck = false;
@@ -2654,6 +2701,7 @@ namespace Smash4Online
 				{
 					ho = std::move(g_injectedTestHandover);
 					g_hasInjectedTestHandover = false;
+					wasInjectedTest = true;
 					skipStageStrike = g_injectedSkipStageStrike;
 					g_injectedSkipStageStrike = false;
 					enableCharPick = g_injectedEnableCharPick;
@@ -2668,8 +2716,14 @@ namespace Smash4Online
 
 			if (gotHandover)
 			{
+				bool wasRoomMode = false;
+				bool wasRoomReady = false;
+				bool hadLocalCoin = false;
 				{
 					std::lock_guard lk(g_mtx);
+					wasRoomMode = g_inRoomSessionMode;
+					wasRoomReady = g_roomLocalReady;
+					hadLocalCoin = g_localCoinPlaced;
 					g_activeMatchId = ho.matchId;
 					g_activeGameNumber = 0;
 					g_recordedResultForGame = 0;
@@ -2726,9 +2780,20 @@ namespace Smash4Online
 						                     rmNow.teamsMode == BrawlOnlineCore::RoomTeamsMode::RandomTeams);
 					}
 				}
+				uint8_t liveCheckFid = 0xFFu, liveCheckCid = 0u;
+				const bool hasLivePickNow = ReadLocalCssPick(liveCheckFid, liveCheckCid);
+				const bool localNeedsRoomCharPick =
+					wasRoomMode && !wasInjectedTest && !wasRoomReady && (!hadLocalCoin || !hasLivePickNow);
+				bool needRoomCharPick = false;
 				uint8_t gcMask = 0u;
 				const PreMatchOutcome pm = ExchangePreMatchPicks(ho, setup, gcMask, enforceTeamColors,
-					enableCharPick, skipPingCheck, skipStageStrike);
+					enableCharPick, skipPingCheck, skipStageStrike,
+					localNeedsRoomCharPick, &needRoomCharPick);
+				if (needRoomCharPick)
+				{
+					enableCharPick = true;
+					cemuLog_log(LogType::Force, "[Smash4Online] Room Guest had no locked pick - routing to S4CP character pick instead of default Mario");
+				}
 				if (pm == PreMatchOutcome::Mismatch)
 				{
 					if (g_inPracticeQueue.load(std::memory_order_acquire))
@@ -2755,7 +2820,7 @@ namespace Smash4Online
 				}
 				if (g_inPracticeQueue.load(std::memory_order_acquire))
 				{
-					const bool needsCharPick = (ho.mode == BrawlOnlineCore::SearchMode::Ranked && enableCharPick);
+					const bool needsCharPick = ((ho.mode == BrawlOnlineCore::SearchMode::Ranked || wasRoomMode) && enableCharPick);
 					const bool needsStrike = !skipStageStrike && (ho.mode == BrawlOnlineCore::SearchMode::Ranked);
 					if (needsCharPick)
 					{
@@ -2810,10 +2875,39 @@ namespace Smash4Online
 			}
 			if (doReenterStrike)
 			{
-				const uint32_t matchHash = static_cast<uint32_t>(Fnv1a64(ho.matchId) & 0xFFFFFFFFu);
-				StartS4ssSocket(ho, matchHash);
-				cemuLog_log(LogType::Force, "[Smash4Online] Bo3 advancing -> re-entering native StageSelectScene for next game (matchId={})", ho.matchId);
-				EnterStageSelectForStrike(setup, ho.localSlot, ho.starters, ho.stages, false);
+				const auto ss = (BrawlOnlineCore::IsAvailable() && g_coreInited)
+					? BrawlOnlineCore::StageSetupCurrent()
+					: BrawlOnlineCore::StageSetupView{};
+				if (ss.active && ss.decidedStage != 0xFFFFu)
+				{
+					{
+						std::lock_guard lk(g_mtx);
+						g_hasPendingNetHandover = false;
+						g_activeSetup.stageId = static_cast<uint8_t>(ss.decidedStage & 0xFFu);
+						setup = g_activeSetup;
+					}
+					const uint8_t gcMask = g_gcSlotMask.load(std::memory_order_acquire);
+					if (auto err = ConfigureGameplayNetForActiveEngine(ho, gcMask))
+					{
+						cemuLog_log(LogType::Force, "[Smash4Online] Desync replay netplay configure failed: {}", *err);
+						BrawlOnlineCore::StageSetupEnd();
+						BrawlOnlineCore::NotifyMatchSessionEnded();
+						g_state.store(State::LocalCssIdle, std::memory_order_release);
+					}
+					else
+					{
+						cemuLog_log(LogType::Force, "[Smash4Online] Desync replay stage={} decided - relaunching directly (matchId={})",
+							static_cast<unsigned>(setup.stageId), ho.matchId);
+						RequestMatchLaunch(setup);
+					}
+				}
+				else
+				{
+					const uint32_t matchHash = static_cast<uint32_t>(Fnv1a64(ho.matchId) & 0xFFFFFFFFu);
+					StartS4ssSocket(ho, matchHash);
+					cemuLog_log(LogType::Force, "[Smash4Online] Bo3 advancing -> re-entering native StageSelectScene for next game (matchId={})", ho.matchId);
+					EnterStageSelectForStrike(setup, ho.localSlot, ho.starters, ho.stages, false);
+				}
 			}
 		}
 
@@ -3045,7 +3139,11 @@ namespace Smash4Online
 					gameNumNow = std::max<uint32_t>(1u, g_activeGameNumber);
 					recCount = g_desyncRecoveryCount;
 					localSlotNow = static_cast<uint8_t>(std::clamp(g_activeHandover.localSlot, 0, 7));
-					replayStage = isDesyncAbort && (rankedNow || g_inRoomSessionMode) && (recCount < 3u);
+					const bool stageSetupActiveNow =
+						(BrawlOnlineCore::IsAvailable() && g_coreInited) && BrawlOnlineCore::StageSetupIsActive();
+					replayStage = ShouldReplayStageOnDesync(
+						isDesyncAbort, rankedNow, g_inRoomSessionMode,
+						g_roomRules.bestOf, stageSetupActiveNow, recCount);
 					if (replayStage)
 					{
 						g_pendingBo3NextGame = true;
@@ -3480,6 +3578,7 @@ namespace Smash4Online
 			BrawlOnlineCore::Shutdown();
 		}
 		ForGloryOnline::OnlineChatUi::Reset();
+		Smash4Theme::ClearAtlasRefs();
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
 		{

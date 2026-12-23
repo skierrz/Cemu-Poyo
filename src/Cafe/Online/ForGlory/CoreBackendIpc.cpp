@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 
@@ -651,11 +652,11 @@ namespace ForGloryOnline::CoreBackend
 						if (!rsCode.empty())
 							appliedRuleset = ApplyRoomRulesetCodeLocked(rsCode);
 					}
-					// Keep 2P 1v1 interactive Rooms on Room CSS until the Host readies up
-					// (RoomSetLocalLock) so Host & Guest can configure rules (Stage Strike, Bo3)
-					// and pick fighters before SM4M RoomStart fires. Preserve auto-start for
-					// 4P 2v2 Doubles and 6P/8P team rooms once all expected peers join.
-					const bool autoStartRoom = (maxPlayers >= 4u || teamsRequested);
+					// Keep interactive FFA Rooms (including 4-slot FFA) on Room CSS until the Host
+					// explicitly starts once players are ready, so Guests can pick a fighter instead
+					// of being launched as default Mario 1s after joining. Preserve auto-start only
+					// when explicitly requested via autoStart=true or for 4P+/6P/8P Team rooms.
+					const bool autoStartRoom = getBool("autoStart", false) || (teamsRequested && maxPlayers >= 4u);
 					g_ipcAutoStartRoomHost = autoStartRoom;
 					g_ipcExpectedMinPlayers = minPlayers;
 					g_roomMatchStartRequested = autoStartRoom;
@@ -738,17 +739,35 @@ namespace ForGloryOnline::CoreBackend
 						EmitLog("[ForGlory:IPC] Refused queue '" + plan.queueToken + "': " + gateNotice);
 						return;
 					}
+					bool autoQueueOptIn = getBool("autoQueue", false);
+					if (!autoQueueOptIn)
+					{
+#if defined(_WIN32)
+						char* envBuf = nullptr;
+						size_t envLen = 0u;
+						if (_dupenv_s(&envBuf, &envLen, "SM4SHNET_AUTO_QUEUE") == 0 && envBuf)
+						{
+							autoQueueOptIn = (envBuf[0] == '1' && envBuf[1] == '\0');
+							std::free(envBuf);
+						}
+#else
+						if (const char* envAutoQueue = std::getenv("SM4SHNET_AUTO_QUEUE"))
+							autoQueueOptIn = (envAutoQueue[0] == '1' && envAutoQueue[1] == '\0');
+#endif
+					}
 					g_room.launcherDirectCode.clear();
+					uint8_t queueCode = 1u;
 					if (qmode == smash4_online::MatchQueueMode::kRanked1v1)
-						g_room.launcherDirectQueue = 2u;
+						queueCode = 2u;
 					else if (qmode == smash4_online::MatchQueueMode::kForGloryTeam ||
 					         qmode == smash4_online::MatchQueueMode::kForFunTeam)
-						g_room.launcherDirectQueue = 3u;
-					else
-						g_room.launcherDirectQueue = 1u;
+						queueCode = 3u;
+					g_room.launcherDirectQueue =
+						static_cast<uint8_t>(queueCode | (autoQueueOptIn ? ForGloryOnline::kLauncherDirectQueueAutoQueueBit : 0u));
 					++g_room.launcherDirectSeq;
 					ok = true;
 					EmitLog("[ForGlory:IPC] queue(mode=" + std::string(smash4_online::queue_mode_name(qmode)) +
+						", autoQueue=" + std::string(autoQueueOptIn ? "1" : "0") +
 						", mm=" + g_mmHost + ":" + std::to_string(g_mmPort) + ")");
 				}
 				else

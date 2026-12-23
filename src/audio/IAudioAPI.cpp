@@ -77,7 +77,7 @@ void IAudioAPI::InitWFX(sint32 samplerate, sint32 channels, sint32 bits_per_samp
 
 void IAudioAPI::InitializeStatic()
 {
-	s_audioDelay = GetConfig().audio_delay;
+	s_audioDelay = static_cast<uint32>(std::clamp<sint32>(GetConfig().audio_delay, 0, static_cast<sint32>(kBlockCount - 1)));
 
 #if BOOST_OS_WINDOWS
 	s_availableApis[DirectSound] = true;
@@ -223,6 +223,12 @@ std::vector<IAudioAPI::DeviceDescriptionPtr> IAudioAPI::GetDevices(AudioAPI api)
 	}
 }
 
+uint32 IAudioAPI::ComputeMaxQueuedBlocks(uint32 targetDelayBlocks)
+{
+	const uint32 clampedTarget = std::min<uint32>(std::max<uint32>(1u, targetDelayBlocks), kBlockCount - 1u);
+	return std::min<uint32>(kBlockCount, clampedTarget + kMaxSurplusBlocks);
+}
+
 void IAudioAPI::SetAudioDelayOverride(uint32 delay)
 {
 	m_audioDelayOverride = delay;
@@ -230,7 +236,8 @@ void IAudioAPI::SetAudioDelayOverride(uint32 delay)
 
 uint32 IAudioAPI::GetAudioDelay() const
 {
-	return m_audioDelayOverride > 0 ? m_audioDelayOverride : s_audioDelay;
+	const uint32 raw = m_audioDelayOverride > 0 ? m_audioDelayOverride : s_audioDelay;
+	return std::min<uint32>(raw, kBlockCount - 1u);
 }
 
 AudioChannels IAudioAPI::AudioTypeToChannels(AudioType type)

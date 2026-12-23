@@ -123,6 +123,7 @@ bool XAudio2API::Stop()
 
 	m_playing = FAILED(m_source_voice->Stop());
 	m_source_voice->FlushSourceBuffers();
+	m_blocks_queued = 0;
 
 	return m_playing;
 }
@@ -250,11 +251,13 @@ const std::vector<XAudio2API::DeviceDescriptionPtr>& XAudio2API::RefreshDevices(
 
 bool XAudio2API::FeedBlock(sint16* data)
 {
-	// check if we queued too many blocks
-	if (m_blocks_queued >= kBlockCount)
+	const uint32 maxBlocks = ComputeMaxQueuedBlocks(GetAudioDelay());
+	m_blocks_queued = GetQueuedBuffers();
+	if (m_blocks_queued >= maxBlocks)
 	{
+		// FlushSourceBuffers discards pending backlog while keeping the active buffer playing.
+		m_source_voice->FlushSourceBuffers();
 		m_blocks_queued = GetQueuedBuffers();
-
 		if (m_blocks_queued >= kBlockCount)
 		{
 			cemuLog_logDebug(LogType::Force, "dropped xaudio2 block since too many buffers are queued");

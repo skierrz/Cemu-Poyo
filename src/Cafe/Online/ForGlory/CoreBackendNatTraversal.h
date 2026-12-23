@@ -1,0 +1,226 @@
+#pragma once
+
+// Standalone NAT traversal, dual-stack IPv6 SM46 reflexive probing, DS-Lite
+// carrier port-change detection, and zero-PII route diagnostic formatting for
+// Cemu-Poyo's 4Glory online backend.
+//
+// Strictly skips all UPnP/PCP/NAT-PMP and WAN IPv6 discovery on loopback
+// matchmaking hosts (127.0.0.0/8, ::1, localhost), relay-only IP privacy mode,
+// or when NAT traversal is disabled via environment variables.
+
+#include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
+#include "smash4_online/matchmaking_client.h"
+#include "wiiunet/nat_traversal.h"
+#include "wiiunet/relay_client.h"
+
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <string_view>
+
+namespace ForGloryOnline::CoreBackend::NatTraversal
+{
+	// ---- Loopback, Privacy, and Environment Guards ----
+
+	bool IsLoopbackHostString(std::string_view rawHost) noexcept;
+	bool IsIpv4LiteralHost(std::string_view rawHost) noexcept;
+	bool IsNatTraversalEnvDisabled() noexcept;
+
+	// Returns true only when mmHost is non-loopback, relayOnly is false,
+	// NAT traversal is not disabled by env/config, and targetIpv4Be (if non-zero)
+	// is a valid non-loopback unicast IPv4 address.
+	bool ShouldEnableNatTraversalForHost(std::string_view mmHost,
+	                                     uint32_t targetIpv4Be,
+	                                     bool relayOnly,
+	                                     bool explicitEnable = true) noexcept;
+
+	// ---- DS-Lite Carrier Port-Change Detection ----
+
+	struct DsLiteDetectionInput
+	{
+		wiiunet::NatMappingStatus natStatus{};
+		uint16_t localUdpPort = 0u;
+		uint32_t mmObservedIpv4Be = 0u;
+		uint16_t mmObservedPort = 0u;
+		bool relayOnly = false;
+		bool isLoopback = false;
+	};
+
+	struct DsLiteDetectionResult
+	{
+		bool carrierChangedPortDslite = false;
+		bool routerHasNoIpv4 = false;
+		bool routerExternalIpPrivate = false;
+		bool doubleNatDetected = false;
+		bool observedPortChanged = false;
+	};
+
+	DsLiteDetectionResult EvaluateDsLiteCarrierPortChange(const DsLiteDetectionInput& in) noexcept;
+
+	// ---- Zero-PII Route Diagnostic Logging ----
+
+	struct RouteDiagnosticSnapshot
+	{
+		wiiunet::RelayRouteKind route = wiiunet::RelayRouteKind::kUnconnected;
+		int32_t rttMs = -1; // < 0 means unmeasured ("na")
+		wiiunet::NatMappingStatus natStatus{};
+		bool natSkipped = false;
+		bool ipv6Ready = false;
+		bool ipv6Pending = false;
+		bool ipv6Skipped = false;
+		bool ipv6CloudflareProxy = false;
+		bool dslite = false;
+		bool switched = false;
+	};
+
+	const char* RelayRouteKindTag(wiiunet::RelayRouteKind route) noexcept;
+
+	// Formats a single-line diagnostic entry for cemu_log.txt:
+	//   [4GloryNet] route=direct-v4|direct-v6|relay rtt=...ms upnp=... natpmp=... ipv6=... dslite=...
+	// Guaranteed to emit ZERO raw IPv4 or IPv6 addresses.
+	std::string FormatRouteDiagnosticLog(const RouteDiagnosticSnapshot& snap);
+
+	// Lock-free route transition gate so PollNetwork() only emits logs on initial
+	// connect and genuine mid-match route switches (direct <-> relay, v4 <-> v6).
+	class RouteLogTracker
+	{
+	public:
+		void Reset() noexcept;
+		bool ShouldLogTransition(wiiunet::RelayRouteKind route, bool& outSwitched) noexcept;
+		wiiunet::RelayRouteKind LastLoggedRoute() const noexcept;
+
+	private:
+		std::atomic<uint8_t> m_lastLogged{ static_cast<uint8_t>(wiiunet::RelayRouteKind::kUnconnected) };
+	};
+
+	// ---- NAT Traversal + IPv6 SM46 Manager ----
+
+	struct NatTraversalConfig
+	{
+		std::string mmHost;
+		uint16_t mmPort = 43113u;
+		bool relayOnly = false;
+		bool enableNatTraversal = true;
+		// Optional explicit SM46 probe6 server (or FORGLORY_PROBE6_HOST/PORT env).
+		// When empty, auto-discovers AAAA for mmHost:mmPort on non-loopback hostnames.
+		std::string probe6Host;
+		uint16_t probe6Port = 0u;
+		// Deterministic loopback-safe test overrides for NatPortMapper (zero LAN multicast).
+		bool useTestNatOverrides = false;
+		wiiunet::NatMapperTestOverrides testNatOverrides{};
+		// Opt out of process-wide shared boot discovery (for isolated unit tests).
+		bool disableSharedBootDiscovery = false;
+	};
+
+	struct Ipv6HandoverBinding
+	{
+		std::string bindHost6;
+		uint16_t externalPort6 = 0u;
+		wiiunet::Ipv6Endpoint reflexive{};
+	};
+
+	class NatTraversalManager
+	{
+	public:
+		NatTraversalManager();
+		~NatTraversalManager();
+
+		NatTraversalManager(const NatTraversalManager&) = delete;
+		NatTraversalManager& operator=(const NatTraversalManager&) = delete;
+
+		// Initializes configuration, starts non-blocking boot UPnP/gateway discovery
+		// and IPv6 AAAA pre-warm when target is non-loopback and relayOnly is false.
+		void Init(const NatTraversalConfig& cfg);
+
+		// Updates MM host/port/relayOnly (e.g. after user.json reload).
+		void UpdateEndpoint(const std::string& mmHost, uint16_t mmPort, bool relayOnly);
+
+		// Pre-MM UDP port mapping for the reserved/shared P2P+MM port.
+		// Strictly no-op (returns false, zero LAN/WAN traffic) on loopback, relayOnly,
+		// or disabled env unless useTestNatOverrides is active.
+		bool MapUdpPort(uint16_t localPort, uint32_t targetIpv4Be, uint32_t waitHeadstartMs = 0u);
+
+		// Non-blocking poll for async IPv6 AAAA discovery and SM46 probe6 replies.
+		// Returns true when local_ipv6 newly becomes available or changes.
+		bool Poll(uint64_t nowUs = 0u);
+
+		// Bounded wait for an active SM46 probe6 reply (for pre-MM headstart or tests).
+		bool WaitProbe6Reply(uint32_t timeoutMs);
+
+		// Closes the active Ipv6ProbeClient socket right before RelayClient binds
+		// externalPort6, returning the exact bound port and appropriate bindHost6.
+		Ipv6HandoverBinding ReleaseIpv6PortForBind();
+
+		// Re-arms SM46 probing when returning to matchmaking after a match ends.
+		void EnsureProbe6Active(uint64_t nowUs = 0u);
+
+		// Unmaps any active UPnP/PCP/NAT-PMP mapping and stops background workers.
+		void UnmapUdpPort();
+
+		// Full teardown on backend shutdown.
+		void Shutdown();
+
+		bool IsInitialized() const noexcept;
+		bool IsLoopbackTarget() const noexcept;
+		bool IsNatTraversalActive() const noexcept;
+		bool IsBootDiscoveryStarted() const noexcept;
+		bool HasMappedPort(uint16_t port) const noexcept;
+		uint16_t MappedPort() const noexcept;
+		wiiunet::NatMappingStatus NatStatus() const;
+		wiiunet::Ipv6Endpoint LocalIpv6() const;
+		smash4_online::MmIpv6Endpoint LocalIpv6ForMm() const;
+		uint16_t Probe6BoundPort() const noexcept;
+		bool Probe6IsPending() const noexcept;
+		bool Probe6ServerIsCloudflareProxy() const noexcept;
+		bool Probe6WasSkipped() const noexcept;
+		bool Probe6ServerIsLoopback() const noexcept;
+
+		DsLiteDetectionResult EvaluateDsLite(uint16_t localUdpPort,
+		                                     uint32_t mmObservedIpv4Be,
+		                                     uint16_t mmObservedPort) const;
+
+		// Enriches WiiuNetConfig with peer WAN/LAN/IPv6 targets, MM-observed reflexive
+		// IPv4/port, IPv6 bindHost6/externalPort6, DS-Lite peer-first holdback, and
+		// UPnP deduplication flag.
+		void ApplyToWiiuNetConfig(Rollback::WiiuNetConfig& cfg,
+		                          const smash4_online::MatchAssignment* assignment,
+		                          uint16_t localUdpPort,
+		                          bool releaseProbe6Socket = false);
+
+		RouteDiagnosticSnapshot BuildRouteDiagnostic(wiiunet::RelayRouteKind route,
+		                                             int32_t rttMs,
+		                                             const wiiunet::NatMappingStatus* relayNatStatus,
+		                                             bool dslite,
+		                                             bool switched = false) const;
+
+	private:
+		void StartDiscoveryLocked();
+		void TryOpenProbe6Locked(uint64_t nowUs);
+
+		mutable std::mutex m_mtx;
+		bool m_initialized = false;
+		NatTraversalConfig m_cfg{};
+		bool m_isLoopback = true;
+		bool m_natActive = false;
+		bool m_bootDiscoveryStarted = false;
+		uint16_t m_mappedPort = 0u;
+
+		wiiunet::NatPortMapper m_mapper;
+		wiiunet::AsyncIpv6Discovery m_ipv6Discovery;
+		wiiunet::Ipv6ProbeClient m_probe6;
+
+		bool m_explicitProbe6 = false;
+		std::string m_effectiveProbe6Host;
+		uint16_t m_effectiveProbe6Port = 0u;
+		bool m_probe6Skipped = true;
+		bool m_autoProbe6Pending = false;
+		bool m_probe6ServerCfProxy = false;
+		bool m_probe6ServerLoopback = false;
+		uint16_t m_lastProbe6BoundPort = 0u;
+		wiiunet::Ipv6Endpoint m_localIpv6{};
+		uint64_t m_lastProbe6TxUs = 0u;
+	};
+
+	NatTraversalManager& GlobalNatTraversal() noexcept;
+} // namespace ForGloryOnline::CoreBackend::NatTraversal

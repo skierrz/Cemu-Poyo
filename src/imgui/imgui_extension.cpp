@@ -172,12 +172,14 @@ ImFont* ImGui_GetFont(float size)
 
 void ImGui_UpdateWindowInformation(bool mainWindow)
 {
-	static std::map<uint32, ImGuiKey> keyboard_mapping;
 	auto& windowInfo = WindowSystem::GetWindowInfo();
-	static uint32 current_key = 0;
 	ImGuiIO& io = ImGui::GetIO();
 	io.BackendFlags |= ImGuiBackendFlags_HasMouseCursors;
-	io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+	const bool chatTyping = windowInfo.chat_typing.load(std::memory_order_acquire);
+	if (chatTyping)
+		io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
+	else
+		io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
 #if BOOST_OS_WINDOWS
 	io.ImeWindowHandle = mainWindow ? windowInfo.window_main.surface : windowInfo.window_pad.surface;
 #else
@@ -193,7 +195,10 @@ void ImGui_UpdateWindowInformation(bool mainWindow)
 
 	bool padDown;
 	const auto pos = instance.get_left_down_mouse_info(&padDown);
-	io.MouseDown[0] = padDown != mainWindow && pos.has_value();
+	const bool leftDown = padDown != mainWindow && pos.has_value();
+	if (leftDown)
+		io.MousePos = { (float)pos->x, (float)pos->y };
+	io.MouseDown[0] = leftDown;
 
 	bool rPadDown = false;
 	const auto rPos = instance.get_right_down_mouse_info(&rPadDown);
@@ -268,20 +273,9 @@ void ImGui_UpdateWindowInformation(bool mainWindow)
 			io.AddInputCharacter(cp);
 	}
 
-	auto get_mapping = [&](uint32 key_code)
-	{
-		auto key = keyboard_mapping.find(key_code);
-		if (key != keyboard_mapping.end())
-			return key->second;
-		ImGuiKey mapped_key = (ImGuiKey)((uint32)current_key + ImGuiKey_NamedKey_BEGIN);
-		current_key = (current_key + 1) % (uint32)ImGuiKey_NamedKey_COUNT;
-		keyboard_mapping[key_code] = mapped_key;
-		return mapped_key;
-	};
-	if (!windowInfo.chat_typing)
-		windowInfo.iter_keystates([&](auto&& el){ io.AddKeyEvent(get_mapping(el.first), el.second); });
-
-	// printf("%f %f %d\n", io.MousePos.x, io.MousePos.y, io.MouseDown[0]);
+	// Do not feed gamepad navigation into ImGui while typing in the online chat input box.
+	if (chatTyping)
+		return;
 
 	for (auto i = 0; i < InputManager::kMaxController; ++i)
 	{

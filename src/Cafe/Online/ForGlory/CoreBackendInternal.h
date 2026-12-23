@@ -81,6 +81,26 @@ namespace ForGloryOnline::CoreBackend::Detail
 		bool RecvDatagram(uint8_t* buf, size_t cap, size_t& outLen) noexcept;
 
 		uint32_t LocalIpv4Be() const noexcept { return m_localIpv4Be; }
+		uint32_t PeerIpv4Be() const noexcept
+		{
+			if (!m_peerResolved || m_family != AF_INET)
+				return 0u;
+			return reinterpret_cast<const sockaddr_in*>(&m_peerAddr)->sin_addr.s_addr;
+		}
+		uint16_t LocalPort() const noexcept
+		{
+			if (m_sock == wiiunet::udp::kBadSock)
+				return 0u;
+			sockaddr_storage ss{};
+			wiiunet::udp::SockLen slen = static_cast<wiiunet::udp::SockLen>(sizeof(ss));
+			if (::getsockname(m_sock, reinterpret_cast<sockaddr*>(&ss), &slen) != 0)
+				return 0u;
+			if (ss.ss_family == AF_INET)
+				return ntohs(reinterpret_cast<const sockaddr_in*>(&ss)->sin_port);
+			if (ss.ss_family == AF_INET6)
+				return ntohs(reinterpret_cast<const sockaddr_in6*>(&ss)->sin6_port);
+			return 0u;
+		}
 		uint64_t TxCount() const noexcept { return m_txCount.load(std::memory_order_relaxed); }
 		uint64_t RxCount() const noexcept { return m_rxCount.load(std::memory_order_relaxed); }
 		bool IsOpen() const noexcept { return m_sock != wiiunet::udp::kBadSock && m_peerResolved; }
@@ -315,6 +335,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern CoreNetHost g_netHost;
 	extern smash4_online::MatchmakingClient g_mmClient;
 	extern MmUdpSocket g_mmSock;
+	extern uint16_t g_sharedMmGameplayPort;
 	extern GameplayPortReservation g_portRes;
 	extern WiiuNetCoreTransport g_transport;
 
@@ -342,6 +363,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern std::vector<RoomRulesetDefinition> g_roomRulesetCatalog;
 	extern uint32_t g_lastReportedSetGame;
 	extern bool g_roomMatchStartRequested;
+	extern uint8_t g_lastRoomPlayerCount;
 	extern bool g_ipcAutoStartRoomHost;
 	extern uint8_t g_ipcExpectedMinPlayers;
 	extern uint64_t g_roomCreatedAtMs;

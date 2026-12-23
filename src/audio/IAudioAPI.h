@@ -49,6 +49,9 @@ public:
 		AudioAPIEnd,
 	};
 	static constexpr uint32 kBlockCount = 24;
+	static constexpr uint32 kDefaultAudioDelay = 2;
+	static constexpr uint32 kMaxSurplusBlocks = 2;
+	static uint32 ComputeMaxQueuedBlocks(uint32 targetDelayBlocks);
 	
 	IAudioAPI(uint32 samplerate, uint32 channels, uint32 samples_per_block, uint32 bits_per_sample);
 	virtual ~IAudioAPI() = default;

@@ -196,8 +196,74 @@ namespace Rollback
 			return ap == bp && std::memcmp(a6, b6, 16) == 0;
 		}
 
+		bool IsLoopbackBindRequested() noexcept
+		{
+			auto isTruthy = [](const char* name) noexcept -> bool {
+				auto eqIgnoreCase = [](const char* a, const char* b) noexcept -> bool {
+					while (*a && *b)
+					{
+						char ca = *a++;
+						char cb = *b++;
+						if (ca >= 'A' && ca <= 'Z')
+							ca = static_cast<char>(ca + ('a' - 'A'));
+						if (cb >= 'A' && cb <= 'Z')
+							cb = static_cast<char>(cb + ('a' - 'A'));
+						if (ca != cb)
+							return false;
+					}
+					return *a == '\0' && *b == '\0';
+				};
+#if defined(_WIN32)
+				char* raw = nullptr;
+				size_t len = 0u;
+				if (_dupenv_s(&raw, &len, name) != 0 || !raw)
+					return false;
+				const bool ok = eqIgnoreCase(raw, "1") || eqIgnoreCase(raw, "true") || eqIgnoreCase(raw, "yes") || eqIgnoreCase(raw, "on");
+				std::free(raw);
+				return ok;
+#else
+				const char* raw = std::getenv(name);
+				if (!raw || !raw[0])
+					return false;
+				return eqIgnoreCase(raw, "1") || eqIgnoreCase(raw, "true") || eqIgnoreCase(raw, "yes") || eqIgnoreCase(raw, "on");
+#endif
+			};
+			return isTruthy("FORGLORY_LOOPBACK_BIND")
+				|| isTruthy("FOURGLORY_LOOPBACK_BIND")
+				|| isTruthy("SM4SHNET_LOOPBACK_BIND");
+		}
+
+		bool IsLoopbackHostString(const std::string& rawHost) noexcept
+		{
+			std::string s = rawHost;
+			while (!s.empty() && (s.front() == ' ' || s.front() == '\t'))
+				s.erase(s.begin());
+			while (!s.empty() && (s.back() == ' ' || s.back() == '\t'))
+				s.pop_back();
+			if (s.size() >= 2 && s.front() == '[' && s.back() == ']')
+				s = s.substr(1, s.size() - 2);
+			for (char& c : s)
+			{
+				if (c >= 'A' && c <= 'Z')
+					c = static_cast<char>(c + ('a' - 'A'));
+			}
+			if (s.empty())
+				return false;
+			if (s == "localhost" || s == "::1" || s == "0:0:0:0:0:0:0:1")
+				return true;
+			in_addr v4{};
+			if (::inet_pton(AF_INET, s.c_str(), &v4) == 1)
+				return (ntohl(v4.s_addr) >> 24) == 127u;
+			in6_addr v6{};
+			if (::inet_pton(AF_INET6, s.c_str(), &v6) == 1)
+				return IN6_IS_ADDR_LOOPBACK(&v6) != 0;
+			return false;
+		}
+
 		std::string DetectLanIp()
 		{
+			if (IsLoopbackBindRequested())
+				return "127.0.0.1";
 #if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
 			SOCKET s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 			if (s == INVALID_SOCKET)
@@ -595,26 +661,52 @@ namespace Rollback
 			m_wsaStarted = true;
 		}
 #endif
-		SOCKET s = ::socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
-		bool isV6 = false;
-		if (s != INVALID_SOCKET)
+		bool bindLoopback = IsLoopbackBindRequested();
+		if (!bindLoopback)
 		{
-			int reuse = 1;
-			::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-			int v6only = 0;
-			::setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only));
-			sockaddr_in6 localAddr6{};
-			localAddr6.sin6_family = AF_INET6;
-			localAddr6.sin6_addr = in6addr_any;
-			localAddr6.sin6_port = htons(static_cast<uint16_t>(m_localPort));
-			if (::bind(s, reinterpret_cast<sockaddr*>(&localAddr6), sizeof(localAddr6)) == 0)
+			std::lock_guard lk(m_metaMtx);
+			bool anyRemote = false;
+			bool allRemoteLoopback = true;
+			for (const auto& ps : m_peers)
 			{
-				isV6 = true;
+				if (!ps.active || ps.isLocal)
+					continue;
+				anyRemote = true;
+				const bool h4Ok = ps.host.empty() || IsLoopbackHostString(ps.host);
+				const bool h6Ok = ps.host6.empty() || IsLoopbackHostString(ps.host6);
+				if (!h4Ok || !h6Ok || (ps.host.empty() && ps.host6.empty()))
+				{
+					allRemoteLoopback = false;
+					break;
+				}
 			}
-			else
+			if (anyRemote && allRemoteLoopback)
+				bindLoopback = true;
+		}
+		SOCKET s = INVALID_SOCKET;
+		bool isV6 = false;
+		if (!bindLoopback)
+		{
+			s = ::socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+			if (s != INVALID_SOCKET)
 			{
-				::closesocket(s);
-				s = INVALID_SOCKET;
+				int reuse = 1;
+				::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+				int v6only = 0;
+				::setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only));
+				sockaddr_in6 localAddr6{};
+				localAddr6.sin6_family = AF_INET6;
+				localAddr6.sin6_addr = in6addr_any;
+				localAddr6.sin6_port = htons(static_cast<uint16_t>(m_localPort));
+				if (::bind(s, reinterpret_cast<sockaddr*>(&localAddr6), sizeof(localAddr6)) == 0)
+				{
+					isV6 = true;
+				}
+				else
+				{
+					::closesocket(s);
+					s = INVALID_SOCKET;
+				}
 			}
 		}
 		if (s == INVALID_SOCKET)
@@ -630,7 +722,7 @@ namespace Rollback
 			::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
 			sockaddr_in localAddr{};
 			localAddr.sin_family = AF_INET;
-			localAddr.sin_addr.s_addr = INADDR_ANY;
+			localAddr.sin_addr.s_addr = htonl(bindLoopback ? INADDR_LOOPBACK : INADDR_ANY);
 			localAddr.sin_port = htons(static_cast<uint16_t>(m_localPort));
 			if (::bind(s, reinterpret_cast<sockaddr*>(&localAddr), sizeof(localAddr)) == SOCKET_ERROR)
 			{

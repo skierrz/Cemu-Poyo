@@ -71,7 +71,7 @@ namespace Smash4Online::Detail
 		uint8_t costumeId;
 		uint8_t hasKeyConfig;
 		uint8_t stageVote;
-		uint8_t reserved[2];     // reserved[0]: bits 0..1=controllerType (0=VPAD/Pro, 1=GC), bits 2..7=handicapIdx (0..63); reserved[1]: bit0=charPickLocked, bit1=isCharPickSync, bit2=hasMiiCompanion, bit3=hasRoomRules, bit4=hasHandicapSync
+		uint8_t reserved[2];     // reserved[0]: bits 0..1=controllerType (0=VPAD/Pro, 1=GC), bits 2..7=handicapIdx (0..63); reserved[1]: bit0=charPickLocked, bit1=isCharPickSync, bit2=hasMiiCompanion, bit3=hasRoomRules, bit4=hasHandicapSync, bit5=needRoomCharPick, bit6=roomCharPickCapable
 		uint8_t keyConfig[60];
 		char nametag[16];
 
@@ -657,12 +657,6 @@ namespace Smash4Online::Detail
 			}
 		}
 
-		if (ho.mode == BrawlOnlineCore::SearchMode::Ranked && enableCharPick)
-		{
-			StartRankedCharPick(ho, setup, -1, skipStageStrike);
-			return;
-		}
-
 		bool inRoomNow = false;
 		uint8_t roomStageChoice = 0u;
 		{
@@ -673,6 +667,12 @@ namespace Smash4Online::Detail
 		const bool useStageStrike = !skipStageStrike &&
 		                            ((ho.mode == BrawlOnlineCore::SearchMode::Ranked) ||
 		                             (inRoomNow && (roomStageChoice == 1u || roomStageChoice == 2u || roomStageChoice == 4u)));
+		if ((ho.mode == BrawlOnlineCore::SearchMode::Ranked || inRoomNow) && enableCharPick)
+		{
+			const bool effectiveSkipStrike = skipStageStrike || !useStageStrike;
+			StartRankedCharPick(ho, setup, -1, effectiveSkipStrike);
+			return;
+		}
 		if (useStageStrike && g_seqSceneThis >= 0x10000000u && g_hasBuildMatchFromCss && g_hasStateStackReplaceTop)
 		{
 			{
@@ -906,12 +906,14 @@ namespace Smash4Online::Detail
 		bool autoLock = false;
 		bool bothLocked = false;
 		bool peerTimedOut = false;
+		bool wasRankedCharPick = false;
 		BrawlOnlineCore::MatchHandover ho{};
 		MatchSetup setup{};
 		bool skipStrike = false;
 		const auto peerDeadline = deadline + std::chrono::seconds(8);
 		{
 			std::lock_guard lk(g_mtx);
+			wasRankedCharPick = (g_charPickHandover.mode == BrawlOnlineCore::SearchMode::Ranked);
 			if (!g_charPickMyLocked && now >= deadline)
 			{
 				const int mySlot = std::clamp(g_charPickHandover.localSlot, 0, 7);
@@ -948,7 +950,7 @@ namespace Smash4Online::Detail
 				}
 				(void)mySlot;
 				ResolveRandomFighters(g_activeSetup, ho.matchId);
-				ResolveColorClashes(g_activeSetup, false);
+				ResolveColorClashes(g_activeSetup, g_activeSetup.teamBattle);
 				setup = g_activeSetup;
 				skipStrike = g_charPickSkipStageStrike;
 				g_charPickActive = false;
@@ -964,7 +966,8 @@ namespace Smash4Online::Detail
 			CloseS4cpSocket();
 			if (BrawlOnlineCore::IsAvailable() && g_coreInited)
 			{
-				BrawlOnlineCore::RankedOnPeerGone(true);
+				if (wasRankedCharPick)
+					BrawlOnlineCore::RankedOnPeerGone(true);
 				BrawlOnlineCore::NotifyMatchSessionEnded();
 			}
 			g_state.store(State::LocalCssIdle, std::memory_order_release);
@@ -1008,8 +1011,11 @@ namespace Smash4Online::Detail
 	// Fast pre-match UDP pick/KeyConfig/controller exchange + S4SK 16-byte setup-key barrier
 	// + optional Ranked S4PG ping-check burst on the punched localPort before GekkoNet binds it.
 	PreMatchOutcome ExchangePreMatchPicks(const BrawlOnlineCore::MatchHandover& ho, MatchSetup& setup, uint8_t& gcSlotMaskOut,
-	                                      bool enforceTeamColors, bool enableCharPick, bool skipPingCheck, bool skipStageStrike) noexcept
+	                                      bool enforceTeamColors, bool enableCharPick, bool skipPingCheck, bool skipStageStrike,
+	                                      bool localNeedsRoomCharPick, bool* needRoomCharPickOut) noexcept
 	{
+		if (needRoomCharPickOut)
+			*needRoomCharPickOut = false;
 		gcSlotMaskOut = 0u;
 		const bool localIsGc = ResolveLocalIsGcForNetplay(
 			IsForGloryMode(),
@@ -1053,6 +1059,19 @@ namespace Smash4Online::Detail
 		std::memcpy(localPkt.magic, "S4MS", 4);
 		localPkt.version = 1;
 		localPkt.slot = static_cast<uint8_t>(std::clamp(ho.localSlot, 0, 7));
+		if (setup.players[localPkt.slot].displayName.empty() && BrawlOnlineCore::IsAvailable() && g_coreInited)
+		{
+			const auto acc = BrawlOnlineCore::GetAccountInfo();
+#if defined(ENABLE_4GLORY_PLUGIN)
+			setup.players[localPkt.slot].displayName = ForGloryOnline::ResolveS4msDisplayName(
+				setup.players[localPkt.slot].displayName, acc.displayName, acc.connectCode);
+#else
+			if (!acc.displayName.empty())
+				setup.players[localPkt.slot].displayName = acc.displayName;
+			else if (!acc.connectCode.empty())
+				setup.players[localPkt.slot].displayName = acc.connectCode;
+#endif
+		}
 		localPkt.fighterId = setup.players[localPkt.slot].fighterId;
 		localPkt.costumeId = setup.players[localPkt.slot].costumeId;
 		localPkt.hasKeyConfig = setup.players[localPkt.slot].hasKeyConfig ? 1u : 0u;
@@ -1081,6 +1100,17 @@ namespace Smash4Online::Detail
 		}
 		localPkt.reserved[0] = PreMatchPacket::PackCtrlAndHandicap(localIsGc, localHandicapIdx);
 		localPkt.reserved[1] |= 0x10u; // bit4=hasHandicapSync
+		bool inRoomForCharPick = false;
+		{
+			std::lock_guard lk(g_mtx);
+			inRoomForCharPick = g_inRoomSessionMode;
+		}
+		if (inRoomForCharPick && ho.players.size() == 2u)
+		{
+			localPkt.reserved[1] |= 0x40u; // bit6=roomCharPickCapable
+			if (localNeedsRoomCharPick)
+				localPkt.reserved[1] |= 0x20u; // bit5=needRoomCharPick
+		}
 		if (localPkt.hasKeyConfig)
 			std::memcpy(localPkt.keyConfig, setup.players[localPkt.slot].keyConfig.data(), 60);
 		{
@@ -1231,16 +1261,21 @@ namespace Smash4Online::Detail
 		std::array<bool, 8> received{};
 		std::array<bool, 8> expectMii{};
 		std::array<bool, 8> receivedMii{};
+		std::array<bool, 8> peerNeedRoomCharPick{};
+		std::array<bool, 8> peerRoomCharPickCapable{};
 		bool expectRoomRules = false;
 		bool receivedRoomRules = (localPkt.slot == 0u);
 		received[localPkt.slot] = true;
 		receivedMii[localPkt.slot] = true;
+		peerNeedRoomCharPick[localPkt.slot] = localNeedsRoomCharPick;
+		peerRoomCharPickCapable[localPkt.slot] = (inRoomForCharPick && ho.players.size() == 2u);
 		bool allPicksComplete = false;
 		bool allBasePicksSeen = false;
 		auto miiGraceDeadline = std::chrono::steady_clock::time_point::max();
-		cemuLog_log(LogType::Force, "[Smash4S4MS] Starting pick exchange on UDP {} (localSlot={}, fighter={}, costume={}, kc={}, ctrl={}, mii={}, rmRules={}, name='{}', remotes={})",
+		cemuLog_log(LogType::Force, "[Smash4S4MS] Starting pick exchange on UDP {} (localSlot={}, fighter={}, costume={}, kc={}, ctrl={}, mii={}, rmRules={}, display='{}', tag='{}', remotes={})",
 			boundPort, localPkt.slot, localPkt.fighterId, localPkt.costumeId, localPkt.hasKeyConfig,
-			localPkt.reserved[0], hasLocalMiiPkt ? 1 : 0, hasLocalRoomRulesPkt ? 1 : 0, localPkt.nametag, remotes.size());
+			localPkt.reserved[0], hasLocalMiiPkt ? 1 : 0, hasLocalRoomRulesPkt ? 1 : 0,
+			setup.players[localPkt.slot].displayName, localPkt.nametag, remotes.size());
 		// Cold-boot modded peers (e.g. 4xM BaseSnapshot) can take >6s before reaching S4MS;
 		// allow 12s across all player counts so slow first boots never falsely time out.
 		constexpr int s4msTimeoutMs = 12000;
@@ -1332,6 +1367,8 @@ namespace Smash4Online::Detail
 						expectMii[rx.slot] = true;
 					if (rx.slot == 0u && localPkt.slot != 0u && (rx.reserved[1] & 0x08u) != 0u)
 						expectRoomRules = true;
+					peerNeedRoomCharPick[rx.slot] = (rx.reserved[1] & 0x20u) != 0u;
+					peerRoomCharPickCapable[rx.slot] = (rx.reserved[1] & 0x40u) != 0u;
 					if (rx.hasKeyConfig)
 					{
 						dst.hasKeyConfig = true;
@@ -1350,8 +1387,9 @@ namespace Smash4Online::Detail
 					{
 						dst.nametag.clear();
 					}
-					cemuLog_log(LogType::Force, "[Smash4S4MS] Received peer slot={} fighter={} costume={} kc={} ctrl={} miiExpected={} name='{}'",
-						rx.slot, dst.fighterId, dst.costumeId, rx.hasKeyConfig, rx.reserved[0], expectMii[rx.slot] ? 1 : 0, dst.nametag);
+					cemuLog_log(LogType::Force, "[Smash4S4MS] Received peer slot={} fighter={} costume={} kc={} ctrl={} miiExpected={} display='{}' tag='{}'",
+						rx.slot, dst.fighterId, dst.costumeId, rx.hasKeyConfig, rx.reserved[0], expectMii[rx.slot] ? 1 : 0,
+						dst.displayName, dst.nametag);
 				}
 			}
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -1464,6 +1502,24 @@ namespace Smash4Online::Detail
 		}
 
 		// Canonicalize Random picks, padSlots (GC -> 9+s, VPAD -> 0, KPAD -> s+1), and color clashes before computing S4SK!
+		if (needRoomCharPickOut && allPicksComplete && inRoomForCharPick)
+		{
+			bool anyPeerNeedsPick = false;
+			bool allPeersCapable = true;
+			for (const auto& [rslot, ra] : remotes)
+			{
+				if (rslot >= 0 && rslot < 8)
+				{
+					if (peerNeedRoomCharPick[rslot])
+						anyPeerNeedsPick = true;
+					if (!peerRoomCharPickCapable[rslot])
+						allPeersCapable = false;
+				}
+			}
+			*needRoomCharPickOut = ResolveRoomCharPickNegotiation(
+				inRoomForCharPick, ho.players.size(),
+				localNeedsRoomCharPick, anyPeerNeedsPick, allPeersCapable);
+		}
 		ResolveRandomFighters(setup, ho.matchId);
 		CanonicalizeHumanPadSlotsForMatch(setup, IsForGloryMode(), gcSlotMaskOut);
 		ResolveColorClashes(setup, enforceTeamColors);
