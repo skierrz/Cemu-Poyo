@@ -1609,6 +1609,48 @@ void test_loop_watch_os_stall_attribution() {
                 static_cast<long long>(burn_cpu_ms), static_cast<long long>(sleep_cpu_ms));
 }
 
+	void test_rectangle_profile_and_bijection() {
+		using namespace wiiunet::smash4;
+		CHECK(parse_rectangle_profile(nullptr) == RectangleProfile::Off);
+		CHECK(parse_rectangle_profile("off") == RectangleProfile::Off);
+		CHECK(parse_rectangle_profile("pplus") == RectangleProfile::ProjectPlus);
+		CHECK(parse_rectangle_profile("ultimate") == RectangleProfile::Ultimate);
+
+		// Off = untouched retail nn_hpad
+		const Smash4Pad off = map_raw_gc_to_smash4_pad(0u, 198u, 128u, 128u, 128u, 49u, 0u, RectangleProfile::Off);
+		CHECK(off.sx == 55 && off.sy == 0 && off.tl == 19u);
+
+		// ProjectPlus golden vectors
+		CHECK(map_raw_gc_to_smash4_pad(0u, 198u, 128u, 128u, 128u, 0u, 0u, RectangleProfile::ProjectPlus).sx == 39);
+		CHECK(map_raw_gc_to_smash4_pad(0u, 163u, 128u, 128u, 128u, 0u, 0u, RectangleProfile::ProjectPlus).sx == 20);
+		CHECK(map_raw_gc_to_smash4_pad(0u, 128u, 188u, 128u, 128u, 0u, 0u, RectangleProfile::ProjectPlus).sy == 34);
+		const Smash4Pad ppDiag = map_raw_gc_to_smash4_pad(0u, 200u, 159u, 128u, 128u, 0u, 0u, RectangleProfile::ProjectPlus);
+		CHECK(ppDiag.sx == 40 && ppDiag.sy == 17);
+
+		// Ultimate golden vectors + LS=49 -> 48 trigger lift
+		CHECK(map_raw_gc_to_smash4_pad(0u, 181u, 128u, 128u, 128u, 0u, 0u, RectangleProfile::Ultimate).sx == 37);
+		CHECK(map_raw_gc_to_smash4_pad(0u, 154u, 128u, 128u, 128u, 0u, 0u, RectangleProfile::Ultimate).sx == 18);
+		CHECK(map_raw_gc_to_smash4_pad(0u, 128u, 171u, 128u, 128u, 0u, 0u, RectangleProfile::Ultimate).sy == 30);
+		const Smash4Pad ultDiag = map_raw_gc_to_smash4_pad(0u, 168u, 154u, 128u, 128u, 49u, 94u, RectangleProfile::Ultimate);
+		CHECK(ultDiag.sx == 28 && ultDiag.sy == 18 && ultDiag.tl == kTriggerLine && ultDiag.tr == 64u);
+
+		// Lossless unclamp bijection across entire valid main stick & C-stick disks and triggers.
+		for (int sx = -kStickMax; sx <= kStickMax; ++sx) {
+			for (int sy = -kStickMax; sy <= kStickMax; ++sy) {
+				if (sx * sx + sy * sy > kStickMax * kStickMax) continue;
+				int8_t ox = 0, oy = 0;
+				retail_clamp_stick_circle(unclamp_retail_stick_axis(static_cast<int8_t>(sx), kStickDeadzone),
+				                          unclamp_retail_stick_axis(static_cast<int8_t>(sy), kStickDeadzone),
+				                          kStickDeadzone, kStickMax, ox, oy);
+				CHECK(ox == sx && oy == sy);
+			}
+		}
+		for (int t = 0; t <= kTriggerMax; ++t) {
+			CHECK(retail_clamp_trigger(unclamp_retail_trigger(static_cast<uint8_t>(t))) == static_cast<uint8_t>(t));
+		}
+		std::printf("[PASS] test_rectangle_profile_and_bijection\n");
+	}
+
 } // namespace
 
 int main() {
@@ -1623,9 +1665,10 @@ int main() {
     test_dslite_aftr_detection_and_peer_first_holdback();
     test_ttl2_open_lead_and_midmatch_low_port_repunch();
     test_loop_watch_os_stall_attribution();
+    test_rectangle_profile_and_bijection();
 
     if (g_failures == 0) {
-        std::printf("[PASS] wiiunet_core_test: all 11 suites passed (0 allocs on hot path, NAT+LoopWatch)\n");
+        std::printf("[PASS] wiiunet_core_test: all 12 suites passed (0 allocs on hot path, NAT+LoopWatch+RectangleProfile)\n");
         return 0;
     }
     std::fprintf(stderr, "[FAIL] wiiunet_core_test: %d failure(s)\n", g_failures);

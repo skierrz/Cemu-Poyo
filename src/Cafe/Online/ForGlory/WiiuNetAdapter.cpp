@@ -12,65 +12,16 @@ namespace Rollback
 {
 	namespace
 	{
-		// Exact retail nn_hpad per-axis inner deadzone (15) + integer circular clamp
-		// matching sm4shnet-jit wup028.cpp and Cemu nn_hpad.cpp.
-		void RetailClampStickCircle(uint8_t rawX, uint8_t rawY, int deadzone, int maxRadius, int8_t& outX, int8_t& outY) noexcept
-		{
-			int x = std::clamp(static_cast<int>(rawX) - 128, -128, 127);
-			int y = std::clamp(static_cast<int>(rawY) - 128, -128, 127);
-			if (-deadzone < x && x < deadzone)
-				x = 0;
-			else if (x > 0)
-				x -= deadzone;
-			else
-				x += deadzone;
-
-			if (-deadzone < y && y < deadzone)
-				y = 0;
-			else if (y > 0)
-				y -= deadzone;
-			else
-				y += deadzone;
-
-			const int r2 = x * x + y * y;
-			if (maxRadius * maxRadius < r2)
-			{
-				const int len = static_cast<int>(std::sqrt(static_cast<float>(r2)));
-				if (len > 0)
-				{
-					x = (x * maxRadius) / len;
-					y = (y * maxRadius) / len;
-				}
-			}
-			outX = static_cast<int8_t>(std::clamp(x, -maxRadius, maxRadius));
-			outY = static_cast<int8_t>(std::clamp(y, -maxRadius, maxRadius));
-		}
-
 		// Inverse of RetailClampStickCircle for already-clamped HPAD axis values:
 		// round-trips through nn_hpad.cpp ClampStickCircle with 0 precision loss.
 		uint8_t UnclampRetailStickAxis(int8_t clamped, int deadzone) noexcept
 		{
-			if (clamped == 0)
-				return GameCube::kMainStickCenter;
-			const int raw = 128 + static_cast<int>(clamped) + (clamped > 0 ? deadzone : -deadzone);
-			return static_cast<uint8_t>(std::clamp(raw, 0, 255));
-		}
-
-		uint8_t RetailClampTrigger(uint8_t raw) noexcept
-		{
-			constexpr int kDeadzone = wiiunet::smash4::kTriggerDeadzone;
-			constexpr int kMax = wiiunet::smash4::kTriggerMax;
-			const int v = static_cast<int>(raw);
-			if (v <= kDeadzone)
-				return 0u;
-			return static_cast<uint8_t>(std::min(v - kDeadzone, kMax));
+			return wiiunet::smash4::unclamp_retail_stick_axis(clamped, deadzone);
 		}
 
 		uint8_t UnclampRetailTrigger(uint8_t clamped) noexcept
 		{
-			if (clamped == 0u)
-				return 0u;
-			return static_cast<uint8_t>(std::min(255, static_cast<int>(clamped) + wiiunet::smash4::kTriggerDeadzone));
+			return wiiunet::smash4::unclamp_retail_trigger(clamped);
 		}
 
 		uint16_t MapVpadButtonsToSmash4Hpad(uint32_t vpadBits) noexcept
@@ -108,8 +59,14 @@ namespace Rollback
 			if (hpadBits & wiiunet::smash4::kBtnL)     v |= 0x0020u;
 			return v;
 		}
+		inline float SanitizeFiniteFloat(float v, float lo, float hi) noexcept
+		{
+			return std::isfinite(v) ? std::clamp(v, lo, hi) : 0.0f;
+		}
+
 		std::atomic<bool> g_localGcTriggerFixEffective{ false };
 		std::atomic<uint8_t> g_localGcTriggerFixThreshold{ wiiunet::smash4::kTriggerLine };
+		std::atomic<uint8_t> g_localRectangleProfile{ 0xFFu }; // 0xFF = lazy-init from FORGLORY_RECTANGLE_MODE
 	}
 
 	void SetLocalGcTriggerFixPolicy(bool effectiveEnabled, uint8_t threshold) noexcept
@@ -126,6 +83,27 @@ namespace Rollback
 	uint8_t GetLocalGcTriggerFixThreshold() noexcept
 	{
 		return g_localGcTriggerFixThreshold.load(std::memory_order_acquire);
+	}
+
+	void SetLocalRectangleProfile(wiiunet::smash4::RectangleProfile profile) noexcept
+	{
+		g_localRectangleProfile.store(static_cast<uint8_t>(profile), std::memory_order_release);
+	}
+
+	wiiunet::smash4::RectangleProfile GetLocalRectangleProfile() noexcept
+	{
+		uint8_t v = g_localRectangleProfile.load(std::memory_order_acquire);
+		if (v == 0xFFu)
+		{
+			const auto parsed = wiiunet::smash4::rectangle_profile_from_env();
+			const uint8_t pv = static_cast<uint8_t>(parsed);
+			uint8_t expected = 0xFFu;
+			(void)g_localRectangleProfile.compare_exchange_strong(expected, pv, std::memory_order_acq_rel);
+			v = g_localRectangleProfile.load(std::memory_order_acquire);
+		}
+		if (v > static_cast<uint8_t>(wiiunet::smash4::RectangleProfile::Ultimate))
+			return wiiunet::smash4::RectangleProfile::Off;
+		return static_cast<wiiunet::smash4::RectangleProfile>(v);
 	}
 
 	bool UseWiiuNetBackend() noexcept
@@ -154,17 +132,19 @@ namespace Rollback
 			wiiunet::smash4::Smash4Pad pad{};
 			if (in.hasRawGC)
 			{
-				pad.buttons = static_cast<uint16_t>(in.rawGC.buttons & 0x0FFFu);
-				RetailClampStickCircle(in.rawGC.stickX, in.rawGC.stickY,
-				                       wiiunet::smash4::kStickDeadzone, wiiunet::smash4::kStickMax,
-				                       pad.sx, pad.sy);
-				RetailClampStickCircle(in.rawGC.cStickX, in.rawGC.cStickY,
-				                       wiiunet::smash4::kSubstickDeadzone, wiiunet::smash4::kSubstickMax,
-				                       pad.cx, pad.cy);
-				pad.tl = RetailClampTrigger(in.rawGC.triggerL);
-				pad.tr = RetailClampTrigger(in.rawGC.triggerR);
+				// Avoid double-applying RectangleProfile if SampleLocalHostPad already normalized
+				// raw hardware bytes into retail-equivalent space (preProcessed == true).
+				const auto effectiveProfile = in.rawGC.preProcessed
+					? wiiunet::smash4::RectangleProfile::Off
+					: GetLocalRectangleProfile();
+				pad = wiiunet::smash4::map_raw_gc_to_smash4_pad(
+					in.rawGC.buttons,
+					in.rawGC.stickX, in.rawGC.stickY,
+					in.rawGC.cStickX, in.rawGC.cStickY,
+					in.rawGC.triggerL, in.rawGC.triggerR,
+					effectiveProfile);
 				// Pre-wire desync-immune per-player GC Trigger Fix (hard-locked OFF on Vanilla;
-				// applied strictly to local outgoing input BEFORE wire packing).
+				// applied strictly to local outgoing input BEFORE wire packing; idempotent).
 				wiiunet::smash4::apply_local_gc_trigger_fix(
 					pad,
 					IsLocalGcTriggerFixEffective(),
@@ -173,19 +153,19 @@ namespace Rollback
 			else
 			{
 				pad.buttons = MapVpadButtonsToSmash4Hpad(in.buttons);
-				pad.sx = static_cast<int8_t>(std::clamp<int>(static_cast<int>(std::lrint(std::clamp(in.lx, -1.0f, 1.0f) * wiiunet::smash4::kStickMax)),
+				pad.sx = static_cast<int8_t>(std::clamp<int>(static_cast<int>(std::lrint(SanitizeFiniteFloat(in.lx, -1.0f, 1.0f) * wiiunet::smash4::kStickMax)),
 				                                             -wiiunet::smash4::kStickMax, wiiunet::smash4::kStickMax));
-				pad.sy = static_cast<int8_t>(std::clamp<int>(static_cast<int>(std::lrint(std::clamp(in.ly, -1.0f, 1.0f) * wiiunet::smash4::kStickMax)),
+				pad.sy = static_cast<int8_t>(std::clamp<int>(static_cast<int>(std::lrint(SanitizeFiniteFloat(in.ly, -1.0f, 1.0f) * wiiunet::smash4::kStickMax)),
 				                                             -wiiunet::smash4::kStickMax, wiiunet::smash4::kStickMax));
 				wiiunet::smash4::clamp_stick_circle_radius(pad.sx, pad.sy, wiiunet::smash4::kStickMax);
-				pad.cx = static_cast<int8_t>(std::clamp<int>(static_cast<int>(std::lrint(std::clamp(in.rx, -1.0f, 1.0f) * wiiunet::smash4::kSubstickMax)),
+				pad.cx = static_cast<int8_t>(std::clamp<int>(static_cast<int>(std::lrint(SanitizeFiniteFloat(in.rx, -1.0f, 1.0f) * wiiunet::smash4::kSubstickMax)),
 				                                             -wiiunet::smash4::kSubstickMax, wiiunet::smash4::kSubstickMax));
-				pad.cy = static_cast<int8_t>(std::clamp<int>(static_cast<int>(std::lrint(std::clamp(in.ry, -1.0f, 1.0f) * wiiunet::smash4::kSubstickMax)),
+				pad.cy = static_cast<int8_t>(std::clamp<int>(static_cast<int>(std::lrint(SanitizeFiniteFloat(in.ry, -1.0f, 1.0f) * wiiunet::smash4::kSubstickMax)),
 				                                             -wiiunet::smash4::kSubstickMax, wiiunet::smash4::kSubstickMax));
 				wiiunet::smash4::clamp_stick_circle_radius(pad.cx, pad.cy, wiiunet::smash4::kSubstickMax);
-				pad.tl = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lrint(std::clamp(in.triggerL, 0.0f, 1.0f) * wiiunet::smash4::kTriggerMax)),
+				pad.tl = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lrint(SanitizeFiniteFloat(in.triggerL, 0.0f, 1.0f) * wiiunet::smash4::kTriggerMax)),
 				                                              0, wiiunet::smash4::kTriggerMax));
-				pad.tr = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lrint(std::clamp(in.triggerR, 0.0f, 1.0f) * wiiunet::smash4::kTriggerMax)),
+				pad.tr = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lrint(SanitizeFiniteFloat(in.triggerR, 0.0f, 1.0f) * wiiunet::smash4::kTriggerMax)),
 				                                              0, wiiunet::smash4::kTriggerMax));
 				wiiunet::smash4::apply_local_gc_trigger_fix(
 					pad,
@@ -210,15 +190,15 @@ namespace Rollback
 		else
 		{
 			auto qAxis = [](float v) noexcept -> int16_t {
-				return static_cast<int16_t>(std::lrint(std::clamp(v, -1.0f, 1.0f) * 32767.0f));
+				return static_cast<int16_t>(std::lrint(SanitizeFiniteFloat(v, -1.0f, 1.0f) * 32767.0f));
 			};
 			wire.buttons = in.buttons;
 			wire.lx = qAxis(in.lx);
 			wire.ly = qAxis(in.ly);
 			wire.rx = qAxis(in.rx);
 			wire.ry = qAxis(in.ry);
-			wire.tl = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lrint(std::clamp(in.triggerL, 0.0f, 1.0f) * 255.0f)), 0, 255));
-			wire.tr = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lrint(std::clamp(in.triggerR, 0.0f, 1.0f) * 255.0f)), 0, 255));
+			wire.tl = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lrint(SanitizeFiniteFloat(in.triggerL, 0.0f, 1.0f) * 255.0f)), 0, 255));
+			wire.tr = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lrint(SanitizeFiniteFloat(in.triggerR, 0.0f, 1.0f) * 255.0f)), 0, 255));
 		}
 		return wiiunet::smash4::pack_vpad_blob(wire, wiiunet::kInputFlagConnected);
 	}
@@ -1169,14 +1149,14 @@ namespace Rollback
 				GameCube::PadStatus gc{};
 				UnpackWiiuNetBlobToPadInput(blob, m_cfg.mode, m_cfg.gcMode, pi, gc);
 				pad.buttons = static_cast<uint16_t>(gc.buttons & 0x0FFFu);
-				RetailClampStickCircle(gc.stickX, gc.stickY,
-				                       wiiunet::smash4::kStickDeadzone, wiiunet::smash4::kStickMax,
-				                       pad.sx, pad.sy);
-				RetailClampStickCircle(gc.cStickX, gc.cStickY,
-				                       wiiunet::smash4::kSubstickDeadzone, wiiunet::smash4::kSubstickMax,
-				                       pad.cx, pad.cy);
-				pad.tl = RetailClampTrigger(gc.triggerL);
-				pad.tr = RetailClampTrigger(gc.triggerR);
+				wiiunet::smash4::retail_clamp_stick_circle(gc.stickX, gc.stickY,
+				                                           wiiunet::smash4::kStickDeadzone, wiiunet::smash4::kStickMax,
+				                                           pad.sx, pad.sy);
+				wiiunet::smash4::retail_clamp_stick_circle(gc.cStickX, gc.cStickY,
+				                                           wiiunet::smash4::kSubstickDeadzone, wiiunet::smash4::kSubstickMax,
+				                                           pad.cx, pad.cy);
+				pad.tl = wiiunet::smash4::retail_clamp_trigger(gc.triggerL);
+				pad.tr = wiiunet::smash4::retail_clamp_trigger(gc.triggerR);
 			}
 			outPads[static_cast<size_t>(s)] = pad;
 			outFlags[static_cast<size_t>(s)] = blob.flags;

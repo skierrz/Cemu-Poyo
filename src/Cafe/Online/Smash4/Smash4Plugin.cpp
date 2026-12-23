@@ -903,6 +903,8 @@ namespace Smash4Online
 					return false;
 				const char* env = std::getenv("FORGLORY_DISABLE_RUMBLE");
 				if (!env || !env[0])
+					env = std::getenv("FORGLORY_NO_RUMBLE");
+				if (!env || !env[0])
 					env = std::getenv("SM4SHNET_DISABLE_RUMBLE");
 				return env && env[0] && env[0] != '0';
 #else

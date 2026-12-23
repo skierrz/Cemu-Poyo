@@ -58,6 +58,8 @@ namespace GameCube
 		ControllerType type = ControllerType::None;
 		bool rumblePower = false;
 		bool isOrigin = false;
+		bool bootZeroInvalid = false; // Host-only transient flag: PhobGCC/rectangle all-zero boot frame (nn_hpad error -6)
+		bool preProcessed = false;    // Host-only transient flag: local recenter/RectangleProfile/trigger-fix already applied
 		uint16_t buttons = 0;
 		uint8_t stickX = kMainStickCenter;
 		uint8_t stickY = kMainStickCenter;
@@ -118,7 +120,8 @@ namespace GameCube
 	{
 		if (statusByte & 0x10u)
 			return ControllerType::Wired;
-		if (statusByte & 0x20u)
+		// Retail nn_hpad.rpl requires bit 5 (0x20, WaveBird receiver) AND bit 1 (0x02, paired transmitter).
+		if ((statusByte & 0x20u) && (statusByte & 0x02u))
 			return ControllerType::Wireless;
 		return ControllerType::None;
 	}
@@ -130,6 +133,14 @@ namespace GameCube
 		pad.rumblePower = (portBytes[0] & 0x04u) != 0;
 		if (pad.type != ControllerType::None)
 		{
+			// Retail nn_hpad.rpl rejects PhobGCC / rectangle all-zero stick boot frames so bogus
+			// (0,0,0,0) origins are never latched and HPADRead reports error = -6 until valid.
+			if ((portBytes[3] | portBytes[4] | portBytes[5] | portBytes[6]) == 0u)
+			{
+				pad.type = ControllerType::None;
+				pad.bootZeroInvalid = true;
+				return pad;
+			}
 			pad.buttons = static_cast<uint16_t>(
 				(static_cast<uint16_t>(portBytes[1]) | (static_cast<uint16_t>(portBytes[2]) << 8)) & BTN_MASK);
 			pad.stickX = portBytes[3];
@@ -150,7 +161,7 @@ namespace GameCube
 				outPortBytes[i] = 0;
 			return;
 		}
-		uint8_t status = (pad.type == ControllerType::Wireless) ? 0x20u : 0x10u;
+		uint8_t status = (pad.type == ControllerType::Wireless) ? 0x22u : 0x10u;
 		if (pad.rumblePower)
 			status |= 0x04u;
 		outPortBytes[0] = status;
@@ -213,5 +224,47 @@ namespace GameCube
 		std::array<Entry, N> m_entries{};
 		size_t m_next = 0;
 		size_t m_size = 0;
+	};
+
+	// Host-only sub-frame sample ring buffer (capacity N=16 for retail nn_hpad HPADRead).
+	// Push overwrites oldest unread sample once full; Drain returns unread samples oldest-first.
+	template<typename T, size_t N>
+	class SubframeRing
+	{
+	public:
+		static constexpr size_t kCapacity = N;
+
+		void Push(const T& value) noexcept
+		{
+			m_samples[m_head] = value;
+			m_head = (m_head + 1u) % N;
+			if (m_unread < N)
+				++m_unread;
+		}
+
+		size_t DrainOldestFirst(T* out, size_t maxOut) noexcept
+		{
+			if (!out || maxOut == 0u || m_unread == 0u)
+				return 0u;
+			const size_t n = std::min(m_unread, std::min(maxOut, N));
+			const size_t start = (m_head + N - n) % N;
+			for (size_t i = 0u; i < n; ++i)
+				out[i] = m_samples[(start + i) % N];
+			m_unread = 0u;
+			return n;
+		}
+
+		void Clear() noexcept
+		{
+			m_head = 0u;
+			m_unread = 0u;
+		}
+
+		size_t Unread() const noexcept { return m_unread; }
+
+	private:
+		std::array<T, N> m_samples{};
+		size_t m_head = 0u;
+		size_t m_unread = 0u;
 	};
 } // namespace GameCube

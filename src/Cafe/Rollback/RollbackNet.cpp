@@ -353,7 +353,12 @@ namespace Rollback
 			if (p.hasRawGC)
 				return GCPadToWire(p.rawGC);
 			auto toGCStick = [](float v) -> uint8_t {
-				return static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(128.0f + std::clamp(v, -1.0f, 1.0f) * 100.0f)), 0, 255));
+				const float safe = std::isfinite(v) ? std::clamp(v, -1.0f, 1.0f) : 0.0f;
+				return static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(128.0f + safe * 100.0f)), 0, 255));
+			};
+			auto toGCTrig = [](float v) -> uint8_t {
+				const float safe = std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 0.0f;
+				return static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(safe * 220.0f)), 0, 255));
 			};
 			GameCube::PadStatus gc = GameCube::PadStatus::Neutral();
 			gc.buttons = VpadMaskToGCButtons(p.buttons);
@@ -361,17 +366,20 @@ namespace Rollback
 			gc.stickY = toGCStick(p.ly);
 			gc.cStickX = toGCStick(p.rx);
 			gc.cStickY = toGCStick(p.ry);
-			gc.triggerL = (gc.buttons & GameCube::BTN_L) ? 220u : static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(p.triggerL * 220.0f)), 0, 255));
-			gc.triggerR = (gc.buttons & GameCube::BTN_R) ? 220u : static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(p.triggerR * 220.0f)), 0, 255));
+			gc.triggerL = (gc.buttons & GameCube::BTN_L) ? 220u : toGCTrig(p.triggerL);
+			gc.triggerR = (gc.buttons & GameCube::BTN_R) ? 220u : toGCTrig(p.triggerR);
 			return GCPadToWire(gc);
 		}
 		auto q = [](float v) -> int16_t {
-			v = std::clamp(v, -1.0f, 1.0f);
-			return static_cast<int16_t>(std::lrint(v * 32767.0f));
+			const float safe = std::isfinite(v) ? std::clamp(v, -1.0f, 1.0f) : 0.0f;
+			return static_cast<int16_t>(std::lrint(safe * 32767.0f));
+		};
+		auto qTrig = [](float v) -> uint8_t {
+			const float safe = std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 0.0f;
+			return static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(safe * 255.0f)), 0, 255));
 		};
 		return {p.buttons, q(p.lx), q(p.ly), q(p.rx), q(p.ry),
-		        static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(p.triggerL * 255.0f)), 0, 255)),
-		        static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(p.triggerR * 255.0f)), 0, 255))};
+		        qTrig(p.triggerL), qTrig(p.triggerR)};
 	}
 
 	PadInput RollbackNet::UnpackInputForSlot(const WireInput& w, int slot) const
@@ -1253,13 +1261,7 @@ namespace Rollback
 		m_stallStartNs.store(0, std::memory_order_release);
 		m_lastSimFrame.store(0, std::memory_order_release);
 		StopIoThread();
-#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
-		if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
-		{
-			auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
-			prov->set_report_hook(nullptr);
-		}
-#endif
+		nsyshid::GameCubeAdapterDevice::SetNetReportHook(nullptr);
 		{
 			std::lock_guard lk(m_metaMtx);
 			if (m_gekko)
@@ -1709,6 +1711,7 @@ namespace Rollback
 
 	bool RollbackNet::StartSession(uint64_t localRamHash, uint64_t localThrHash, uint64_t timeoutMs)
 	{
+		nsyshid::GameCubeAdapterDevice::FlushSubframeRings();
 		if (m_transport)
 			return m_transport->StartSession(localRamHash, localThrHash, timeoutMs);
 		if (!m_configured.load(std::memory_order_acquire))
@@ -2035,17 +2038,12 @@ namespace Rollback
 		}
 		m_connected.store(true, std::memory_order_release);
 		m_nextFrameWallNs = NowNs();
+		nsyshid::GameCubeAdapterDevice::FlushSubframeRings();
 		StartIoThread();
-#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
 		if (IsSlotGC(m_localPlayer) && m_subframeEnabled)
 		{
-			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
-			{
-				auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
-				prov->set_report_hook(&RollbackNet::OnHardwareGCReport);
-			}
+			nsyshid::GameCubeAdapterDevice::SetNetReportHook(&RollbackNet::OnHardwareGCReport);
 		}
-#endif
 		PushTelemetryToBridge();
 		return true;
 	}
@@ -2262,6 +2260,18 @@ namespace Rollback
 		return !outOps.empty();
 	}
 
+	int64_t RollbackNet::ComputePacingAdjustmentNs(float rawAhead) noexcept
+	{
+		if (!std::isfinite(rawAhead))
+			return 0;
+		const float ahead = std::clamp(rawAhead, -4.0f, 4.0f);
+		if (ahead > 0.5f)
+			return std::min<int64_t>(2'000'000LL, static_cast<int64_t>(ahead * 750'000.0f));
+		if (ahead < -0.5f)
+			return std::max<int64_t>(-1'500'000LL, static_cast<int64_t>(ahead * 750'000.0f));
+		return 0;
+	}
+
 	void RollbackNet::PaceAndSampleSubframe(uint64_t nextInputFrame, const std::function<PadInput(double phase)>& sampleLocal)
 	{
 		if (m_transport)
@@ -2271,11 +2281,7 @@ namespace Rollback
 		}
 		constexpr uint64_t kBaseFrameNs = 16'666'667ULL;
 		const float ahead = m_gekko ? gekko_frames_ahead(m_gekko) : 0.0f;
-		int64_t adjNs = 0;
-		if (ahead > 0.5f)
-			adjNs = std::min<int64_t>(2'000'000LL, static_cast<int64_t>(ahead * 750'000.0f));
-		else if (ahead < -0.5f)
-			adjNs = std::max<int64_t>(-1'500'000LL, static_cast<int64_t>(ahead * 750'000.0f));
+		const int64_t adjNs = ComputePacingAdjustmentNs(ahead);
 
 		const uint64_t frameStartNs = m_nextFrameWallNs;
 		const uint64_t periodNs = static_cast<uint64_t>(static_cast<int64_t>(kBaseFrameNs) + adjNs);
@@ -2330,7 +2336,8 @@ namespace Rollback
 		o["slot"] = picojson::value(static_cast<double>(m_localPlayer));
 		o["delay"] = picojson::value(static_cast<double>(m_inputDelay));
 		o["stall_polls"] = picojson::value(static_cast<double>(m_stats.stallWaits));
-		o["frames_ahead"] = picojson::value(static_cast<double>(m_gekko ? gekko_frames_ahead(m_gekko) : 0.0f));
+		const float rawAheadTel = m_gekko ? gekko_frames_ahead(m_gekko) : 0.0f;
+		o["frames_ahead"] = picojson::value(std::isfinite(rawAheadTel) ? static_cast<double>(rawAheadTel) : 0.0);
 		o["rollbacks"] = picojson::value(static_cast<double>(m_stats.rollbacksTriggered));
 		o["frames_resimulated"] = picojson::value(static_cast<double>(m_stats.rollbackFramesTotal));
 		o["max_rollback_depth"] = picojson::value(static_cast<double>(m_stats.maxRollbackDepth));
@@ -2524,13 +2531,8 @@ namespace Rollback
 	{
 		if (m_transport)
 			m_transport->Shutdown();
-#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
-		if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
-		{
-			auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
-			prov->set_report_hook(nullptr);
-		}
-#endif
+		nsyshid::GameCubeAdapterDevice::SetNetReportHook(nullptr);
+		nsyshid::GameCubeAdapterDevice::FlushSubframeRings();
 		m_stopRequested.store(true, std::memory_order_release);
 		m_connected.store(false, std::memory_order_release);
 		StopIoThread();

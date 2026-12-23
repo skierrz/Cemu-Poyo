@@ -43,6 +43,8 @@ namespace fs = std::filesystem;
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
+#include <limits>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -3371,9 +3373,22 @@ namespace
 			BFG_CHECK(non4xmRoom.rules.timeMinutes == 6u);
 			BFG_CHECK(BrawlOnlineCore::RoomLeave());
 
-			// Canonical 4xM 12-20-2026 Beta manifest MUST activate 4xM 4-stock / 8-minute ruleset!
+			// Official 4xM 1.8.2 digest activates 4xM 4-stock / 8-minute ruleset even with empty FORGLORY_MOD_KEY.
 			ForGloryOnline::CoreBackend::SetActiveManifestSha256(
-				smash4_online::kCanonicalListedModManifests[4]);
+				smash4_online::kCanonicalListedModManifests[0]);
+			_putenv_s("FORGLORY_MOD_KEY", "");
+			BFG_CHECK(BrawlOnlineCore::RoomCreate(false, false));
+			const auto official4xmRoom = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(official4xmRoom.inRoom);
+			BFG_CHECK(official4xmRoom.rules.stocks == 4u);
+			BFG_CHECK(official4xmRoom.rules.timeMinutes == 8u);
+			BFG_CHECK(BrawlOnlineCore::RoomLeave());
+
+			// Local/private 4xM dev build digest activates 4xM ruleset via FORGLORY_MOD_KEY without hardcoding its hash.
+			std::array<uint8_t, 32> local4xmDevManifest{};
+			local4xmDevManifest.fill(0x4Bu);
+			BFG_CHECK(!smash4_online::is_canonical_listed_mod_manifest(local4xmDevManifest));
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(local4xmDevManifest);
 			_putenv_s("FORGLORY_MOD_KEY", "4xm-beta");
 			BFG_CHECK(BrawlOnlineCore::RoomCreate(false, false));
 			const auto beta4xmRoom = BrawlOnlineCore::GetRoomSnapshot();
@@ -3381,6 +3396,237 @@ namespace
 			BFG_CHECK(beta4xmRoom.rules.stocks == 4u);
 			BFG_CHECK(beta4xmRoom.rules.timeMinutes == 8u);
 			BFG_CHECK(BrawlOnlineCore::RoomLeave());
+
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(
+				smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+			_putenv_s("FORGLORY_MOD_KEY", "");
+			BrawlOnlineCore::Shutdown();
+			ForGloryOnline::CoreBackend::SetActive(false);
+			fs::remove_all(tmpDir, ec);
+		}
+	}
+
+	void TestHpadParityRectangleHostileFloatAnd4xmRankedBans()
+	{
+		// 18a. Retail nn_hpad WaveBird bit-1 paired check (0x20 rejected, 0x22 accepted + round-trip).
+		{
+			BFG_CHECK(GameCube::IdentifyControllerType(0x10u) == GameCube::ControllerType::Wired);
+			BFG_CHECK(GameCube::IdentifyControllerType(0x20u) == GameCube::ControllerType::None);
+			BFG_CHECK(GameCube::IdentifyControllerType(0x22u) == GameCube::ControllerType::Wireless);
+
+			uint8_t wbUnpaired[9]{ 0x20u, 0, 0, 128, 128, 128, 128, 0, 0 };
+			const GameCube::PadStatus pUnpaired = GameCube::DecodePortPayload(wbUnpaired);
+			BFG_CHECK(!pUnpaired.IsConnected() && !pUnpaired.bootZeroInvalid);
+
+			uint8_t wbPaired[9]{ 0x22u, 0x01u, 0, 128, 128, 128, 128, 0, 0 };
+			const GameCube::PadStatus pPaired = GameCube::DecodePortPayload(wbPaired);
+			BFG_CHECK(pPaired.type == GameCube::ControllerType::Wireless);
+			BFG_CHECK((pPaired.buttons & GameCube::BTN_A) != 0u);
+			uint8_t encoded[9]{};
+			GameCube::EncodePortPayload(pPaired, encoded);
+			BFG_CHECK((encoded[0] & 0x22u) == 0x22u);
+			const GameCube::PadStatus rt = GameCube::DecodePortPayload(encoded);
+			BFG_CHECK(rt == pPaired);
+		}
+
+		// 18b. PhobGCC / rectangle all-zero boot-frame rejection (bootZeroInvalid -> nn_hpad error -6).
+		{
+			uint8_t zeroBoot[9]{ 0x10u, 0, 0, 0, 0, 0, 0, 0, 0 };
+			const GameCube::PadStatus pZero = GameCube::DecodePortPayload(zeroBoot);
+			BFG_CHECK(!pZero.IsConnected());
+			BFG_CHECK(pZero.bootZeroInvalid);
+
+			uint8_t validBoot[9]{ 0x10u, 0, 0, 128, 128, 128, 128, 0, 0 };
+			const GameCube::PadStatus pValid = GameCube::DecodePortPayload(validBoot);
+			BFG_CHECK(pValid.IsConnected());
+			BFG_CHECK(!pValid.bootZeroInvalid);
+		}
+
+		// 18c. 16-entry sub-frame ring buffer wrap-around + oldest-first drain + trigger/release OR-accumulation.
+		{
+			GameCube::SubframeRing<GameCube::PadStatus, 16> ring;
+			for (int i = 0; i < 20; ++i)
+			{
+				GameCube::PadStatus s = GameCube::PadStatus::Neutral();
+				// Sample 17 presses A, sample 18 releases A, sample 19 is neutral -> sub-frame tap!
+				if (i == 17) s.buttons = GameCube::BTN_A;
+				s.stickX = static_cast<uint8_t>(128 + i);
+				ring.Push(s);
+			}
+			BFG_CHECK(ring.Unread() == 16u);
+			std::array<GameCube::PadStatus, 16> drained{};
+			const size_t n = ring.DrainOldestFirst(drained.data(), drained.size());
+			BFG_CHECK(n == 16u && ring.Unread() == 0u);
+			// Oldest retained sample is i=4 (128+4=132), newest is i=19 (128+19=147).
+			BFG_CHECK(drained[0].stickX == 132u && drained[15].stickX == 147u);
+			uint32_t prevHold = 0u, accumTrig = 0u, accumRel = 0u;
+			for (size_t i = 0u; i < n; ++i)
+			{
+				const uint32_t hold = static_cast<uint32_t>(drained[i].buttons);
+				accumTrig |= (hold & ~prevHold);
+				accumRel |= ((~hold) & prevHold);
+				prevHold = hold;
+			}
+			BFG_CHECK((accumTrig & GameCube::BTN_A) != 0u);
+			BFG_CHECK((accumRel & GameCube::BTN_A) != 0u);
+			BFG_CHECK(prevHold == 0u); // Sub-frame tap caught in BOTH trigger & release even when final hold == 0!
+		}
+
+		// 18d. Shared B0XX / pico-rectangle RectangleProfile + no double-apply in PackPadInputToWiiuNetBlob.
+		{
+			Rollback::SetLocalGcTriggerFixPolicy(false, wiiunet::smash4::kTriggerLine);
+			Rollback::SetLocalRectangleProfile(wiiunet::smash4::RectangleProfile::ProjectPlus);
+			Rollback::PadInput rawIn{};
+			rawIn.hasRawGC = true;
+			rawIn.rawGC = GameCube::PadStatus::Neutral();
+			rawIn.rawGC.stickX = 198u; // MX+H (+70) -> +39
+			rawIn.rawGC.stickY = 128u;
+			const auto blobRaw = Rollback::PackPadInputToWiiuNetBlob(rawIn, Rollback::WiiuNetWireMode::Smash4CrossplayHpad, true);
+			const auto padRaw = wiiunet::smash4::unpack_smash4_blob(blobRaw);
+			BFG_CHECK(padRaw.sx == 39 && padRaw.sy == 0);
+
+			// Already preProcessed by SampleLocalHostPad (unclamped to retail byte 128+39+15 = 182):
+			// PackPadInputToWiiuNetBlob MUST NOT double-apply ProjectPlus scaling!
+			Rollback::PadInput preIn{};
+			preIn.hasRawGC = true;
+			preIn.rawGC = GameCube::PadStatus::Neutral();
+			preIn.rawGC.stickX = wiiunet::smash4::unclamp_retail_stick_axis(39, wiiunet::smash4::kStickDeadzone);
+			preIn.rawGC.preProcessed = true;
+			const auto blobPre = Rollback::PackPadInputToWiiuNetBlob(preIn, Rollback::WiiuNetWireMode::Smash4CrossplayHpad, true);
+			const auto padPre = wiiunet::smash4::unpack_smash4_blob(blobPre);
+			BFG_CHECK(padPre.sx == 39 && padPre.sy == 0);
+
+			// Ultimate mode: MY+H (raw 154 -> +18) and LS=49 -> tl=48 (shield line!).
+			Rollback::SetLocalRectangleProfile(wiiunet::smash4::RectangleProfile::Ultimate);
+			Rollback::PadInput ultIn{};
+			ultIn.hasRawGC = true;
+			ultIn.rawGC = GameCube::PadStatus::Neutral();
+			ultIn.rawGC.stickX = 154u;
+			ultIn.rawGC.triggerL = 49u;
+			const auto blobUlt = Rollback::PackPadInputToWiiuNetBlob(ultIn, Rollback::WiiuNetWireMode::Smash4CrossplayHpad, true);
+			const auto padUlt = wiiunet::smash4::unpack_smash4_blob(blobUlt);
+			BFG_CHECK(padUlt.sx == 18 && padUlt.tl == wiiunet::smash4::kTriggerLine);
+
+			Rollback::SetLocalRectangleProfile(wiiunet::smash4::RectangleProfile::Off);
+		}
+
+		// 18e. P1-3 hostileFloat() guards: Rollback pacing & WiiuNetAdapter input packing NEVER produce UB/wrap/-kStickMax.
+		{
+			const float hostile[] = {
+				std::numeric_limits<float>::quiet_NaN(),
+				-std::numeric_limits<float>::quiet_NaN(),
+				std::numeric_limits<float>::infinity(),
+				-std::numeric_limits<float>::infinity(),
+				std::numeric_limits<float>::max(),
+				-std::numeric_limits<float>::max(),
+				-0.0f,
+				std::numeric_limits<float>::denorm_min(),
+			};
+			for (float hf : hostile)
+			{
+				const int64_t adj = Rollback::ComputeRollbackPacingAdjustmentNs(hf);
+				BFG_CHECK(adj >= -1'500'000LL && adj <= 2'000'000LL);
+				if (!std::isfinite(hf))
+					BFG_CHECK(adj == 0LL);
+
+				Rollback::PadInput pin{};
+				pin.hasRawGC = false;
+				pin.lx = hf;
+				pin.ly = hf;
+				pin.rx = hf;
+				pin.ry = hf;
+				pin.triggerL = hf;
+				pin.triggerR = hf;
+				const auto s4Blob = Rollback::PackPadInputToWiiuNetBlob(pin, Rollback::WiiuNetWireMode::Smash4CrossplayHpad, false);
+				const auto s4Pad = wiiunet::smash4::unpack_smash4_blob(s4Blob);
+				if (!std::isfinite(hf))
+				{
+					BFG_CHECK(s4Pad.sx == 0 && s4Pad.sy == 0 && s4Pad.cx == 0 && s4Pad.cy == 0);
+					BFG_CHECK(s4Pad.tl == 0u && s4Pad.tr == 0u);
+				}
+				const auto vBlob = Rollback::PackPadInputToWiiuNetBlob(pin, Rollback::WiiuNetWireMode::WholeCatalogueVpad, false);
+				const auto vPad = wiiunet::smash4::unpack_vpad_blob(vBlob);
+				if (!std::isfinite(hf))
+				{
+					BFG_CHECK(vPad.lx == 0 && vPad.ly == 0 && vPad.rx == 0 && vPad.ry == 0);
+					BFG_CHECK(vPad.tl == 0u && vPad.tr == 0u);
+				}
+			}
+		}
+
+		// 18f. #950: CoreBackendFeatures::StageSetupBegin gives Vanilla 2 bans + alternateStages=false,
+		//      and 4xM Ranked 3 bans + alternateStages=true + omegaStages={3, 41, 10}.
+		{
+			const fs::path tmpDir = fs::temp_directory_path() / "forglory_suite18_ranked_stage";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+			ForGloryOnline::CoreBackend::SetActive(true);
+			BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", 39991, "http://127.0.0.1:1");
+
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(
+				smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+			_putenv_s("FORGLORY_MOD_KEY", "");
+			BrawlOnlineCore::StageSetupBegin(0, { 1u, 2u, 20u, 29u, 30u }, { 1u, 2u, 20u, 29u, 30u, 39u, 48u });
+			const auto vanView = BrawlOnlineCore::StageSetupCurrent();
+			BFG_CHECK(vanView.active);
+			BFG_CHECK(!vanView.alternateStages);
+			BrawlOnlineCore::StageSetupOnGameResult(0u, 1u);
+			const auto vanG2 = BrawlOnlineCore::StageSetupCurrent();
+			BFG_CHECK(vanG2.active && vanG2.type == BrawlOnlineCore::StageStepType::Ban && vanG2.count == 2u);
+			BrawlOnlineCore::StageSetupEnd();
+
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(
+				smash4_online::kCanonicalListedModManifests[0]);
+			BrawlOnlineCore::StageSetupBegin(0, { 1u, 19u, 22u, 30u, 29u }, { 1u, 19u, 22u, 30u, 29u, 3u, 41u, 10u, 21u, 54u });
+			const auto fourxmView = BrawlOnlineCore::StageSetupCurrent();
+			BFG_CHECK(fourxmView.active);
+			BFG_CHECK(fourxmView.alternateStages);
+			BFG_CHECK(fourxmView.omegaStages.size() == 3u);
+			BFG_CHECK(fourxmView.omegaStages[0] == 3u && fourxmView.omegaStages[1] == 41u && fourxmView.omegaStages[2] == 10u);
+			BrawlOnlineCore::StageSetupOnGameResult(0u, 1u);
+			const auto fourxmG2 = BrawlOnlineCore::StageSetupCurrent();
+			BFG_CHECK(fourxmG2.active && fourxmG2.type == BrawlOnlineCore::StageStepType::Ban && fourxmG2.count == 3u);
+			BrawlOnlineCore::StageSetupEnd();
+
+			// 18g. P2-4: CoreBackendIpc ISO-8601 single-digit fractional second (.5Z -> 500ms, not 5ms).
+			{
+				const auto nowTp = std::chrono::system_clock::now() - std::chrono::seconds(5);
+				const std::time_t tt = std::chrono::system_clock::to_time_t(nowTp);
+				std::tm utcTm{};
+				gmtime_s(&utcTm, &tt);
+				char isoBuf[64]{};
+				std::snprintf(isoBuf, sizeof(isoBuf), "%04d-%02d-%02dT%02d:%02d:%02d.5Z",
+					utcTm.tm_year + 1900, utcTm.tm_mon + 1, utcTm.tm_mday,
+					utcTm.tm_hour, utcTm.tm_min, utcTm.tm_sec);
+				const fs::path jrPath = tmpDir / "join-room.json";
+				{
+					std::ofstream f(jrPath, std::ios::binary | std::ios::trunc);
+					f << "{\"kind\":\"direct\",\"code\":\"ABC#123\",\"createdAt\":\"" << isoBuf << "\"}\n";
+				}
+				ForGloryOnline::CoreBackend::SetActiveManifestSha256(
+					smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+				ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+				BFG_CHECK(!fs::exists(jrPath));
+				BFG_CHECK(ForGloryOnline::CoreBackend::GetLastIpcStatus() != "expired");
+
+				// Also verify a 125s-old ".5Z" timestamp is rejected as "expired".
+				const auto oldTp = std::chrono::system_clock::now() - std::chrono::seconds(125);
+				const std::time_t oldTt = std::chrono::system_clock::to_time_t(oldTp);
+				std::tm oldTm{};
+				gmtime_s(&oldTm, &oldTt);
+				char oldIso[64]{};
+				std::snprintf(oldIso, sizeof(oldIso), "%04d-%02d-%02dT%02d:%02d:%02d.5Z",
+					oldTm.tm_year + 1900, oldTm.tm_mon + 1, oldTm.tm_mday,
+					oldTm.tm_hour, oldTm.tm_min, oldTm.tm_sec);
+				{
+					std::ofstream f(jrPath, std::ios::binary | std::ios::trunc);
+					f << "{\"kind\":\"direct\",\"code\":\"ABC#123\",\"createdAt\":\"" << oldIso << "\"}\n";
+				}
+				ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+				BFG_CHECK(!fs::exists(jrPath));
+				BFG_CHECK(ForGloryOnline::CoreBackend::GetLastIpcStatus() == "expired");
+			}
 
 			ForGloryOnline::CoreBackend::SetActiveManifestSha256(
 				smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
@@ -3444,10 +3690,13 @@ int main()
 		std::printf("[16/17] TestWave03RankedPeerDisconnectAndNametagFilter...\n");
 		std::fflush(stdout);
 		TestWave03RankedPeerDisconnectAndNametagFilter();
-		std::printf("[17/17] TestWave03HudChatModAgnosticAndSuddenDeathInvariants...\n");
+		std::printf("[17/18] TestWave03HudChatModAgnosticAndSuddenDeathInvariants...\n");
 		std::fflush(stdout);
 		TestWave03HudChatModAgnosticAndSuddenDeathInvariants();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 17 SUITES PASSED\n");
+		std::printf("[18/18] TestHpadParityRectangleHostileFloatAnd4xmRankedBans...\n");
+		std::fflush(stdout);
+		TestHpadParityRectangleHostileFloatAnd4xmRankedBans();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 18 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

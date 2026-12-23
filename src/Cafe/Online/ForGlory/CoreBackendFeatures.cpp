@@ -558,7 +558,16 @@ namespace ForGloryOnline::CoreBackend
 	void StageSetupBegin(int localPort, const std::vector<uint16_t>& starters,
 	                     const std::vector<uint16_t>& counterpicks)
 	{
-		StageSetupBeginCustom(localPort, 3u, starters, counterpicks, { 1u, 2u, 1u }, 2u, true, false, false);
+		bool is4xm = false;
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			is4xm = (Detail::ActiveModRulesetKeyLocked() == "4xm");
+		}
+		// 4xM Ranked uses 3 bans and enables its 3 Omega counterpicks ({3, 41, 10});
+		// Vanilla Ranked uses 2 bans and keeps alternateStages disabled.
+		const uint8_t bans = is4xm ? 3u : 2u;
+		const bool alternateStages = is4xm;
+		StageSetupBeginCustom(localPort, 3u, starters, counterpicks, { 1u, 2u, 1u }, bans, true, false, alternateStages);
 	}
 
 	void StageSetupBeginCustom(int localPort, uint8_t bestOf,

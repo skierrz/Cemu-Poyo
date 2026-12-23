@@ -3,6 +3,9 @@
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/Rollback/Rollback.h"
 #include "Cafe/Online/OnlinePlugin.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
+#endif
 #include "config/CemuConfig.h"
 #include "input/InputManager.h"
 #include "input/api/GameCube/GameCubeControllerProvider.h"
@@ -27,6 +30,27 @@ namespace nsyshid
 	{
 		std::mutex g_activeAdapterMutex;
 		std::weak_ptr<GameCubeAdapterDevice> g_activeAdapter;
+
+		// Host-only 16-entry per-port sub-frame ring buffer for live nn_hpad HPADRead
+		// (NEVER serialized in rollback savestates; flushed on rollback start & shutdown).
+		std::mutex g_subframeRingMutex;
+		std::array<GameCube::SubframeRing<GameCube::PadStatus, GameCubeAdapterDevice::kSubframeRingCapacity>, GameCube::kNumPorts> g_subframeRings{};
+
+		std::mutex g_reportHookMutex;
+		bool g_hpadHookInstalled = false;
+		std::atomic<GameCubeAdapterDevice::NetReportHook> g_netReportHook{nullptr};
+
+		void SyncProviderReportHookLocked()
+		{
+#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
+			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+			{
+				auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
+				const bool want = g_hpadHookInstalled || (g_netReportHook.load(std::memory_order_acquire) != nullptr);
+				prov->set_report_hook(want ? &GameCubeAdapterDevice::OnHardwareGCReport : nullptr);
+			}
+#endif
+		}
 
 		struct GCScriptEntry
 		{
@@ -163,14 +187,14 @@ namespace nsyshid
 				return false;
 
 			auto toAxisByte = [](float v) -> uint8_t {
-				const float clamped = std::clamp(v, -1.0f, 1.0f);
+				const float clamped = std::isfinite(v) ? std::clamp(v, -1.0f, 1.0f) : 0.0f;
 				const int val = static_cast<int>(std::lround(128.0f + clamped * 100.0f));
 				return static_cast<uint8_t>(std::clamp(val, 0, 255));
 			};
 			auto toTrigByte = [](float v, bool digital) -> uint8_t {
 				if (digital)
 					return 220;
-				const float clamped = std::clamp(v, 0.0f, 1.0f);
+				const float clamped = std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 0.0f;
 				return static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(clamped * 220.0f)), 0, 255));
 			};
 
@@ -205,6 +229,19 @@ namespace nsyshid
 				pad.cStickY = toAxisByte(cstick.y);
 				pad.triggerL = toTrigByte(trig.x, lDown);
 				pad.triggerR = toTrigByte(trig.y, rDown);
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (Rollback::IsLocalGcTriggerFixEffective())
+				{
+					wiiunet::smash4::Smash4Pad s4 = wiiunet::smash4::map_raw_gc_to_smash4_pad(
+						pad.buttons, pad.stickX, pad.stickY, pad.cStickX, pad.cStickY,
+						pad.triggerL, pad.triggerR, wiiunet::smash4::RectangleProfile::Off);
+					wiiunet::smash4::apply_local_gc_trigger_fix(s4, true, Rollback::GetLocalGcTriggerFixThreshold());
+					pad.buttons = s4.buttons;
+					pad.triggerL = wiiunet::smash4::unclamp_retail_trigger(s4.tl);
+					pad.triggerR = wiiunet::smash4::unclamp_retail_trigger(s4.tr);
+				}
+				pad.preProcessed = true;
+#endif
 				outPad = pad;
 				return true;
 			}
@@ -236,6 +273,19 @@ namespace nsyshid
 				pad.cStickY = toAxisByte(cstick.y);
 				pad.triggerL = toTrigByte(trig.x, lDown);
 				pad.triggerR = toTrigByte(trig.y, rDown);
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (Rollback::IsLocalGcTriggerFixEffective())
+				{
+					wiiunet::smash4::Smash4Pad s4 = wiiunet::smash4::map_raw_gc_to_smash4_pad(
+						pad.buttons, pad.stickX, pad.stickY, pad.cStickX, pad.cStickY,
+						pad.triggerL, pad.triggerR, wiiunet::smash4::RectangleProfile::Off);
+					wiiunet::smash4::apply_local_gc_trigger_fix(s4, true, Rollback::GetLocalGcTriggerFixThreshold());
+					pad.buttons = s4.buttons;
+					pad.triggerL = wiiunet::smash4::unclamp_retail_trigger(s4.tl);
+					pad.triggerR = wiiunet::smash4::unclamp_retail_trigger(s4.tr);
+				}
+				pad.preProcessed = true;
+#endif
 				outPad = pad;
 				return true;
 			}
@@ -321,6 +371,137 @@ namespace nsyshid
 		return 0u;
 	}
 
+	void GameCubeAdapterDevice::NormalizeLocalPhysicalPad(GameCube::PadStatus& raw, const GameCube::PadStatus& orig) noexcept
+	{
+		if (!raw.IsConnected())
+			return;
+#if defined(ENABLE_4GLORY_PLUGIN)
+		const auto profile = Rollback::GetLocalRectangleProfile();
+		const bool trigFix = Rollback::IsLocalGcTriggerFixEffective();
+		const uint8_t trigThresh = Rollback::GetLocalGcTriggerFixThreshold();
+		if (profile == wiiunet::smash4::RectangleProfile::Off)
+		{
+			// Real GCC: recenter relative to connect-time sanitized origin.
+			RecenterRawPad(raw, orig);
+			if (!trigFix)
+			{
+				raw.preProcessed = true;
+				return; // 100% untouched retail GCC bytes on Vanilla / non-4Glory.
+			}
+			// Non-Vanilla with GC Trigger Fix enabled: apply pre-wire trigger fix cleanly
+			// in offline/CSS AND online paths without perturbing GCC sticks.
+			wiiunet::smash4::Smash4Pad s4 = wiiunet::smash4::map_raw_gc_to_smash4_pad(
+				raw.buttons, raw.stickX, raw.stickY, raw.cStickX, raw.cStickY,
+				raw.triggerL, raw.triggerR, wiiunet::smash4::RectangleProfile::Off);
+			wiiunet::smash4::apply_local_gc_trigger_fix(s4, true, trigThresh);
+			raw.buttons = s4.buttons;
+			raw.triggerL = wiiunet::smash4::unclamp_retail_trigger(s4.tl);
+			raw.triggerR = wiiunet::smash4::unclamp_retail_trigger(s4.tr);
+			raw.preProcessed = true;
+			return;
+		}
+
+		// B0XX / pico-rectangle profile: fixed digital origin (128,128,128,128,0,0) -
+		// never subtract connect-time origin (mode selection holds buttons at plug-in).
+		wiiunet::smash4::Smash4Pad s4 = wiiunet::smash4::map_raw_gc_to_smash4_pad(
+			raw.buttons, raw.stickX, raw.stickY, raw.cStickX, raw.cStickY,
+			raw.triggerL, raw.triggerR, profile);
+		wiiunet::smash4::apply_local_gc_trigger_fix(s4, trigFix, trigThresh);
+		raw.buttons = s4.buttons;
+		raw.stickX = wiiunet::smash4::unclamp_retail_stick_axis(s4.sx, wiiunet::smash4::kStickDeadzone);
+		raw.stickY = wiiunet::smash4::unclamp_retail_stick_axis(s4.sy, wiiunet::smash4::kStickDeadzone);
+		raw.cStickX = wiiunet::smash4::unclamp_retail_stick_axis(s4.cx, wiiunet::smash4::kSubstickDeadzone);
+		raw.cStickY = wiiunet::smash4::unclamp_retail_stick_axis(s4.cy, wiiunet::smash4::kSubstickDeadzone);
+		raw.triggerL = wiiunet::smash4::unclamp_retail_trigger(s4.tl);
+		raw.triggerR = wiiunet::smash4::unclamp_retail_trigger(s4.tr);
+		raw.preProcessed = true;
+#else
+		RecenterRawPad(raw, orig);
+		raw.preProcessed = true;
+#endif
+	}
+
+	void GameCubeAdapterDevice::InstallHardwareReportHook()
+	{
+		std::scoped_lock lk(g_reportHookMutex);
+		g_hpadHookInstalled = true;
+		SyncProviderReportHookLocked();
+	}
+
+	void GameCubeAdapterDevice::UninstallHardwareReportHook()
+	{
+		std::scoped_lock lk(g_reportHookMutex);
+		g_hpadHookInstalled = false;
+		SyncProviderReportHookLocked();
+	}
+
+	void GameCubeAdapterDevice::SetNetReportHook(NetReportHook hook)
+	{
+		std::scoped_lock lk(g_reportHookMutex);
+		g_netReportHook.store(hook, std::memory_order_release);
+		SyncProviderReportHookLocked();
+	}
+
+	void GameCubeAdapterDevice::PushSubframeSample(uint32 port, const GameCube::PadStatus& pad) noexcept
+	{
+		if (port >= GameCube::kNumPorts)
+			return;
+		std::scoped_lock lk(g_subframeRingMutex);
+		g_subframeRings[port].Push(pad);
+	}
+
+	size_t GameCubeAdapterDevice::DrainSubframeRing(uint32 port, GameCube::PadStatus* outOldestFirst, size_t maxOut) noexcept
+	{
+		if (port >= GameCube::kNumPorts || !outOldestFirst || maxOut == 0u)
+			return 0u;
+		std::scoped_lock lk(g_subframeRingMutex);
+		return g_subframeRings[port].DrainOldestFirst(outOldestFirst, maxOut);
+	}
+
+	void GameCubeAdapterDevice::FlushSubframeRings() noexcept
+	{
+		std::scoped_lock lk(g_subframeRingMutex);
+		for (auto& ring : g_subframeRings)
+			ring.Clear();
+	}
+
+	bool GameCubeAdapterDevice::IsLiveSubframeRingAllowed()
+	{
+		if (Rollback::IsSessionRunning() || (Rollback::IsNetConnected() && OnlinePlugin::IsGameplayRollbackEligible()))
+			return false;
+		if (GetScriptTable().hasAny)
+			return false;
+		for (uint32 p = 0; p < GameCube::kNumPorts; ++p)
+		{
+			GameCube::PadStatus rbPad{};
+			if (Rollback::TryGetRollbackGCInput(static_cast<int32_t>(p), rbPad))
+				return false;
+		}
+		return true;
+	}
+
+	void GameCubeAdapterDevice::OnHardwareGCReport(uint32 adapter_index, uint32 port,
+	                                               const GameCube::PadStatus& status,
+	                                               GameCube::Clock::time_point timestamp)
+	{
+		GameCube::PadStatus processed = status;
+		if (adapter_index == 0u && port < GameCube::kNumPorts)
+		{
+			GameCube::PadStatus orig = GameCube::PadStatus::Neutral();
+#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
+			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+			{
+				auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
+				orig = prov->origin(0, port).value_or(GameCube::PadStatus::Neutral());
+			}
+#endif
+			NormalizeLocalPhysicalPad(processed, orig);
+			PushSubframeSample(port, processed);
+		}
+		if (const NetReportHook netHook = g_netReportHook.load(std::memory_order_acquire))
+			netHook(adapter_index, port, processed, timestamp);
+	}
+
 	bool GameCubeAdapterDevice::SampleLocalHostPad(uint32 port, GameCube::PadStatus& outPad, bool allowMappedFallback)
 	{
 		if (port >= GameCube::kNumPorts)
@@ -330,16 +511,27 @@ namespace nsyshid
 		if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
 		{
 			auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
-			if (prov->is_connected(0) && prov->device_connected(0, port))
+			if (prov->is_connected(0))
 			{
-				GameCube::PadStatus raw = prov->input(0, port);
-				if (!raw.IsConnected())
-					return false;
-				// Recenter raw analog values relative to sanitized origin so 128/0 is always exact rest.
-				const GameCube::PadStatus orig = prov->origin(0, port).value_or(GameCube::PadStatus::Neutral());
-				RecenterRawPad(raw, orig);
-				outPad = raw;
-				return true;
+				if (prov->device_connected(0, port))
+				{
+					GameCube::PadStatus raw = prov->input(0, port);
+					if (!raw.IsConnected())
+						return false;
+					const GameCube::PadStatus orig = prov->origin(0, port).value_or(GameCube::PadStatus::Neutral());
+					NormalizeLocalPhysicalPad(raw, orig);
+					outPad = raw;
+					return true;
+				}
+				// PhobGCC / rectangle all-zero boot-frame rejection: do not fall back to a
+				// mapped controller while physical port is booting; propagate bootZeroInvalid
+				// so nn_hpad HPADRead reports retail error = -6.
+				if (prov->peek(0, port).bootZeroInvalid)
+				{
+					outPad = GameCube::PadStatus{};
+					outPad.bootZeroInvalid = true;
+					return true;
+				}
 			}
 		}
 #endif

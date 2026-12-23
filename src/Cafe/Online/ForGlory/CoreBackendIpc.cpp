@@ -319,6 +319,8 @@ namespace ForGloryOnline::CoreBackend
 				if (v.is<double>())
 				{
 					const double d = v.get<double>();
+					if (!std::isfinite(d))
+						return false;
 					if (d > 1.0e12 && d < 1.0e15)
 					{
 						outMs = static_cast<int64_t>(d);

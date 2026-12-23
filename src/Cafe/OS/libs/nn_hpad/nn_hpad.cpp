@@ -129,7 +129,7 @@ namespace nn::hpad
 			if (!pad.IsConnected())
 			{
 				out.status = 0;
-				out.error = -1;
+				out.error = pad.bootZeroInvalid ? -6 : -1;
 				g_hpad.rt.prevHold[chan] = 0;
 				return;
 			}
@@ -162,7 +162,7 @@ namespace nn::hpad
 			out.substickY = cy;
 			out.triggerL = ClampTrigger(pad.triggerL);
 			out.triggerR = ClampTrigger(pad.triggerR);
-			out.status = 1;
+			out.status = (pad.type == GameCube::ControllerType::Wireless) ? 2u : 1u;
 			out.pad = 0;
 			out.error = 0;
 		}
@@ -284,6 +284,7 @@ namespace nn::hpad
 			cemuLog_log(LogType::Force, "[nn_hpad] HPADInit() (adapterEnabled={})",
 				nsyshid::GameCubeAdapterDevice::IsEmulationEnabled());
 		}
+		nsyshid::GameCubeAdapterDevice::InstallHardwareReportHook();
 		StartAlarm();
 		return 0;
 	}
@@ -291,6 +292,8 @@ namespace nn::hpad
 	sint32 HPADShutdown()
 	{
 		StopAlarm();
+		nsyshid::GameCubeAdapterDevice::UninstallHardwareReportHook();
+		nsyshid::GameCubeAdapterDevice::FlushSubframeRings();
 		for (uint32 p = 0; p < GameCube::kNumPorts; ++p)
 			nsyshid::GameCubeAdapterDevice::ForwardPortRumble(p, false);
 		g_hpad.rt.initialized = false;
@@ -319,6 +322,66 @@ namespace nn::hpad
 		if (ggggChan != 0 || !nsyshid::GameCubeAdapterDevice::IsEmulationEnabled())
 			return 0;
 
+		if (!nsyshid::GameCubeAdapterDevice::IsLiveSubframeRingAllowed())
+		{
+			// Rollback or headless script path: flush host ring and use deterministic single sample.
+			nsyshid::GameCubeAdapterDevice::FlushSubframeRings();
+			std::array<GameCube::PadStatus, GameCube::kNumPorts> ports{};
+			nsyshid::GameCubeAdapterDevice::SampleEffectivePorts(ports);
+
+			Rollback::EnsureWritable(buffers, sizeof(HPADStatus));
+			FillHPADStatus(chan, ports[port], buffers[0]);
+			return 1;
+		}
+
+		// Live adapter 0: drain 16-entry sub-frame hardware ring oldest -> newest,
+		// OR-accumulate trigger/release edges so sub-frame taps/releases are never dropped,
+		// and write newest-first into buffers[0..min(n,count)-1].
+		std::array<GameCube::PadStatus, nsyshid::GameCubeAdapterDevice::kSubframeRingCapacity> ringSamples{};
+		const size_t n = nsyshid::GameCubeAdapterDevice::DrainSubframeRing(
+			port, ringSamples.data(), ringSamples.size());
+		if (n > 0u)
+		{
+			// Preserve other ports' connected status for OnlinePlugin::FilterGCAdapterPorts so
+			// active-port tracking never shifts while filtering drained samples during overlays/menus.
+			std::array<GameCube::PadStatus, GameCube::kNumPorts> baseConn{};
+#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
+			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+			{
+				auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
+				if (prov->is_connected(0))
+				{
+					for (uint32 q = 0; q < GameCube::kNumPorts; ++q)
+					{
+						if (q != port && prov->device_connected(0, q))
+							baseConn[q] = GameCube::PadStatus::Neutral();
+					}
+				}
+			}
+#endif
+			std::array<HPADStatus, nsyshid::GameCubeAdapterDevice::kSubframeRingCapacity> statuses{};
+			uint32 accumTrig = 0u;
+			uint32 accumRel = 0u;
+			for (size_t i = 0u; i < n; ++i)
+			{
+				std::array<GameCube::PadStatus, GameCube::kNumPorts> filterPorts = baseConn;
+				filterPorts[port] = ringSamples[i];
+				OnlinePlugin::FilterGCAdapterPorts(filterPorts);
+				FillHPADStatus(chan, filterPorts[port], statuses[i]);
+				accumTrig |= static_cast<uint32>(static_cast<sint32>(statuses[i].trigger));
+				accumRel |= static_cast<uint32>(static_cast<sint32>(statuses[i].release));
+			}
+			const sint32 outCount = std::min<sint32>(count, static_cast<sint32>(n));
+			Rollback::EnsureWritable(buffers, static_cast<size_t>(outCount) * sizeof(HPADStatus));
+			for (sint32 i = 0; i < outCount; ++i)
+				buffers[i] = statuses[n - 1u - static_cast<size_t>(i)];
+			buffers[0].trigger = static_cast<sint32>(accumTrig);
+			buffers[0].release = static_cast<sint32>(accumRel);
+			return outCount;
+		}
+
+		// Fallback when unread == 0 (first connection frame clearing is_new_connection,
+		// PhobGCC bootZeroInvalid -6, disconnects, or mapped controller fallback).
 		std::array<GameCube::PadStatus, GameCube::kNumPorts> ports{};
 		nsyshid::GameCubeAdapterDevice::SampleEffectivePorts(ports);
 
@@ -481,6 +544,8 @@ namespace nn::hpad
 		void RPLUnmapped() override
 		{
 			StopAlarm();
+			nsyshid::GameCubeAdapterDevice::UninstallHardwareReportHook();
+			nsyshid::GameCubeAdapterDevice::FlushSubframeRings();
 			for (uint32 p = 0; p < GameCube::kNumPorts; ++p)
 				nsyshid::GameCubeAdapterDevice::ForwardPortRumble(p, false);
 			ResetRuntimeState();

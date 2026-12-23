@@ -61,9 +61,28 @@ namespace nsyshid
 		// Sample the local host GameCube controller for `port` (physical USB adapter preferred,
 		// falling back to mapped EmulatedController if configured). Used by RollbackNet for
 		// local input submission and subframe suggestions.
+		static constexpr size_t kSubframeRingCapacity = 16;
+		using NetReportHook = void (*)(uint32 adapter_index, uint32 port,
+		                               const GameCube::PadStatus& status,
+		                               GameCube::Clock::time_point timestamp);
+
 		static void RecenterRawPad(GameCube::PadStatus& raw, const GameCube::PadStatus& orig) noexcept;
+		static void NormalizeLocalPhysicalPad(GameCube::PadStatus& raw, const GameCube::PadStatus& orig) noexcept;
 		static bool SampleLocalHostPad(uint32 port, GameCube::PadStatus& outPad, bool allowMappedFallback = true);
 		static uint32 DetectFirstConnectedPhysicalPort();
+
+		// Persistent hardware report hook (chains RollbackNet subframe hook cleanly without clobbering
+		// the host-only 16-entry sub-frame nn_hpad ring). Never serialized in rollback savestates.
+		static void InstallHardwareReportHook();
+		static void UninstallHardwareReportHook();
+		static void SetNetReportHook(NetReportHook hook);
+		static void OnHardwareGCReport(uint32 adapter_index, uint32 port,
+		                               const GameCube::PadStatus& status,
+		                               GameCube::Clock::time_point timestamp);
+		static void PushSubframeSample(uint32 port, const GameCube::PadStatus& pad) noexcept;
+		static size_t DrainSubframeRing(uint32 port, GameCube::PadStatus* outOldestFirst, size_t maxOut) noexcept;
+		static void FlushSubframeRings() noexcept;
+		static bool IsLiveSubframeRingAllowed();
 
 		// Sample all 4 effective GameCube controller ports (priority: rollback -> script ->
 		// live physical USB adapter / mapped fallback). Shared by nsyshid WUP-028 & nn_hpad.

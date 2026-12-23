@@ -20,8 +20,10 @@
 #include "wiiunet/smash4/hpad_policy.h"
 #include "wiiunet/transport.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -122,6 +124,23 @@ namespace Rollback
 	void SetLocalGcTriggerFixPolicy(bool effectiveEnabled, uint8_t threshold) noexcept;
 	bool IsLocalGcTriggerFixEffective() noexcept;
 	uint8_t GetLocalGcTriggerFixThreshold() noexcept;
+
+	// Hostile-float-safe pacing adjustment helper (shared with RollbackNet::PaceAndSampleSubframe).
+	inline int64_t ComputeRollbackPacingAdjustmentNs(float rawAhead) noexcept
+	{
+		if (!std::isfinite(rawAhead))
+			return 0;
+		const float ahead = std::clamp(rawAhead, -4.0f, 4.0f);
+		if (ahead > 0.5f)
+			return std::min<int64_t>(2'000'000LL, static_cast<int64_t>(ahead * 750'000.0f));
+		if (ahead < -0.5f)
+			return std::max<int64_t>(-1'500'000LL, static_cast<int64_t>(ahead * 750'000.0f));
+		return 0;
+	}
+
+	// Local pre-wire B0XX / pico-rectangle profile (default Off; env FORGLORY_RECTANGLE_MODE=off|pplus|ultimate).
+	void SetLocalRectangleProfile(wiiunet::smash4::RectangleProfile profile) noexcept;
+	wiiunet::smash4::RectangleProfile GetLocalRectangleProfile() noexcept;
 
 	class WiiuNetAdapter
 	{

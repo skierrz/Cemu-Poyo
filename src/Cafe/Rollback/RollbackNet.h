@@ -251,6 +251,8 @@ namespace Rollback
 		PadInput UnpackInputForSlot(const WireInput& w, int slot) const;
 		static GameCube::PadStatus WireToGCPad(const WireInput& w);
 		static WireInput GCPadToWire(const GameCube::PadStatus& gc);
+		// Hostile-float-safe frame pacing adjustment in nanoseconds (guards NaN/Inf before int64_t cast).
+		static int64_t ComputePacingAdjustmentNs(float rawAhead) noexcept;
 		static bool MeaningfulChange(const WireInput& prev, const WireInput& next, bool gcMode);
 		static unsigned int SuggestionWorseCost(const unsigned char* prevBytes,
 		                                        const unsigned char* suggBytes,

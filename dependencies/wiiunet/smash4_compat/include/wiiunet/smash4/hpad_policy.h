@@ -180,6 +180,169 @@ inline void apply_local_gc_trigger_fix(Smash4Pad& pad,
     }
 }
 
+// Exact retail nn_hpad per-axis inner deadzone (15) + integer circular clamp.
+inline void retail_clamp_stick_circle(uint8_t raw_x, uint8_t raw_y, int deadzone, int max_radius,
+                                      int8_t& out_x, int8_t& out_y) noexcept {
+    int x = std::clamp(static_cast<int>(raw_x) - 128, -128, 127);
+    int y = std::clamp(static_cast<int>(raw_y) - 128, -128, 127);
+    if (-deadzone < x && x < deadzone) x = 0;
+    else if (x > 0) x -= deadzone;
+    else x += deadzone;
+
+    if (-deadzone < y && y < deadzone) y = 0;
+    else if (y > 0) y -= deadzone;
+    else y += deadzone;
+
+    const int r2 = x * x + y * y;
+    if (max_radius * max_radius < r2) {
+        const int len = static_cast<int>(std::sqrt(static_cast<float>(r2)));
+        if (len > 0) {
+            x = (x * max_radius) / len;
+            y = (y * max_radius) / len;
+        }
+    }
+    out_x = static_cast<int8_t>(std::clamp(x, -max_radius, max_radius));
+    out_y = static_cast<int8_t>(std::clamp(y, -max_radius, max_radius));
+}
+
+// Exact inverse of retail_clamp_stick_circle for already-clamped HPAD axis values
+// within the valid radius disk (round-trips through nn_hpad ClampStickCircle with 0 loss).
+inline uint8_t unclamp_retail_stick_axis(int8_t clamped, int deadzone) noexcept {
+    if (clamped == 0) return 128u;
+    const int raw = 128 + static_cast<int>(clamped) + (clamped > 0 ? deadzone : -deadzone);
+    return static_cast<uint8_t>(std::clamp(raw, 0, 255));
+}
+
+inline uint8_t retail_clamp_trigger(uint8_t raw) noexcept {
+    const int v = static_cast<int>(raw);
+    if (v <= kTriggerDeadzone) return 0u;
+    return static_cast<uint8_t>(std::min(v - kTriggerDeadzone, kTriggerMax));
+}
+
+inline uint8_t unclamp_retail_trigger(uint8_t clamped) noexcept {
+    if (clamped == 0u) return 0u;
+    return static_cast<uint8_t>(std::min(255, static_cast<int>(clamped) + kTriggerDeadzone));
+}
+
+// Shared pre-wire B0XX / pico-rectangle input profile (100% desync-immune because applied
+// strictly pre-wire on local input). Default Off leaves real GCC retail nn_hpad 100% untouched.
+enum class RectangleProfile : uint8_t {
+    Off = 0,
+    ProjectPlus = 1,
+    Ultimate = 2,
+};
+
+inline RectangleProfile parse_rectangle_profile(const char* raw) noexcept {
+    if (!raw || !raw[0]) return RectangleProfile::Off;
+    char buf[32]{};
+    size_t n = 0u;
+    for (; raw[n] != '\0' && n + 1u < sizeof(buf); ++n) {
+        const unsigned char c = static_cast<unsigned char>(raw[n]);
+        buf[n] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+    }
+    buf[n] = '\0';
+    if (std::strcmp(buf, "pplus") == 0 || std::strcmp(buf, "projectplus") == 0 ||
+        std::strcmp(buf, "project_plus") == 0 || std::strcmp(buf, "project+") == 0 ||
+        std::strcmp(buf, "4xm") == 0 || std::strcmp(buf, "1") == 0) {
+        return RectangleProfile::ProjectPlus;
+    }
+    if (std::strcmp(buf, "ultimate") == 0 || std::strcmp(buf, "ult") == 0 ||
+        std::strcmp(buf, "2") == 0) {
+        return RectangleProfile::Ultimate;
+    }
+    return RectangleProfile::Off;
+}
+
+inline RectangleProfile rectangle_profile_from_env() noexcept {
+#if defined(_MSC_VER)
+    auto read_var = [](const char* name) noexcept -> RectangleProfile {
+        char* buf = nullptr;
+        size_t len = 0u;
+        if (_dupenv_s(&buf, &len, name) == 0 && buf != nullptr) {
+            const RectangleProfile p = parse_rectangle_profile(buf);
+            const bool non_empty = (buf[0] != '\0');
+            std::free(buf);
+            if (non_empty) return p;
+        }
+        return RectangleProfile::Off;
+    };
+    {
+        char* buf = nullptr;
+        size_t len = 0u;
+        if (_dupenv_s(&buf, &len, "FORGLORY_RECTANGLE_MODE") == 0 && buf != nullptr) {
+            const bool has = (buf[0] != '\0');
+            const RectangleProfile p = parse_rectangle_profile(buf);
+            std::free(buf);
+            if (has) return p;
+        }
+    }
+    return read_var("SM4SHNET_RECTANGLE_MODE");
+#else
+    const char* env = std::getenv("FORGLORY_RECTANGLE_MODE");
+    if (!env || !env[0]) env = std::getenv("SM4SHNET_RECTANGLE_MODE");
+    return parse_rectangle_profile(env);
+#endif
+}
+
+// Maps raw WUP-028 GC pad bytes into canonical Smash4Pad HPAD space using the selected
+// RectangleProfile (Off = exact retail nn_hpad; ProjectPlus/Ultimate = fixed digital origin
+// (128,128,128,128,0,0), exact linear stick scaling + circular clamp, and Ultimate LS trigger lift).
+inline Smash4Pad map_raw_gc_to_smash4_pad(uint16_t raw_buttons,
+                                          uint8_t raw_sx,
+                                          uint8_t raw_sy,
+                                          uint8_t raw_cx,
+                                          uint8_t raw_cy,
+                                          uint8_t raw_tl,
+                                          uint8_t raw_tr,
+                                          RectangleProfile profile = RectangleProfile::Off,
+                                          bool remap_pplus_taunts_to_shield = false) noexcept {
+    Smash4Pad pad{};
+    pad.buttons = static_cast<uint16_t>(raw_buttons & 0x0FFFu);
+    if (profile == RectangleProfile::Off) {
+        retail_clamp_stick_circle(raw_sx, raw_sy, kStickDeadzone, kStickMax, pad.sx, pad.sy);
+        retail_clamp_stick_circle(raw_cx, raw_cy, kSubstickDeadzone, kSubstickMax, pad.cx, pad.cy);
+        pad.tl = retail_clamp_trigger(raw_tl);
+        pad.tr = retail_clamp_trigger(raw_tr);
+        return pad;
+    }
+
+    const int denom = (profile == RectangleProfile::ProjectPlus) ? 100 : 80;
+    auto scale_axis = [denom](uint8_t raw, int max_r) noexcept -> int8_t {
+        const int d = std::clamp(static_cast<int>(raw) - 128, -denom, denom);
+        const int scaled = (d >= 0) ? ((d * max_r + denom / 2) / denom)
+                                    : -(((-d) * max_r + denom / 2) / denom);
+        return static_cast<int8_t>(std::clamp(scaled, -max_r, max_r));
+    };
+
+    pad.sx = scale_axis(raw_sx, kStickMax);
+    pad.sy = scale_axis(raw_sy, kStickMax);
+    clamp_stick_circle_radius(pad.sx, pad.sy, kStickMax);
+    pad.cx = scale_axis(raw_cx, kSubstickMax);
+    pad.cy = scale_axis(raw_cy, kSubstickMax);
+    clamp_stick_circle_radius(pad.cx, pad.cy, kSubstickMax);
+
+    auto map_trig = [profile](uint8_t raw) noexcept -> uint8_t {
+        if (profile == RectangleProfile::Ultimate && raw >= 40u && raw <= 77u) {
+            return kTriggerLine; // Lift LS=49 (raw [40..77]) to retail shield line 48
+        }
+        return retail_clamp_trigger(raw);
+    };
+    pad.tl = map_trig(raw_tl);
+    pad.tr = map_trig(raw_tr);
+
+    if (profile == RectangleProfile::ProjectPlus && remap_pplus_taunts_to_shield) {
+        if ((pad.buttons & kBtnUp) != 0u) {
+            pad.buttons = static_cast<uint16_t>(pad.buttons & ~kBtnUp);
+            if (pad.tl < kTriggerLine) pad.tl = kTriggerLine;
+        }
+        if ((pad.buttons & kBtnDown) != 0u) {
+            pad.buttons = static_cast<uint16_t>(pad.buttons & ~kBtnDown);
+            if (pad.tr < kTriggerLine) pad.tr = kTriggerLine;
+        }
+    }
+    return pad;
+}
+
 inline void clamp_rest(Smash4Pad& pad) noexcept {
     if (pad.sx >= -2 && pad.sx <= 2 && pad.sy >= -2 && pad.sy <= 2) {
         pad.sx = 0;

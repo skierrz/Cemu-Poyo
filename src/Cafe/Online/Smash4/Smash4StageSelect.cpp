@@ -1,11 +1,29 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
+#include "smash4_online/plugins/mod_ruleset_plugin.h"
 #endif
 
 namespace Smash4Online::Detail
 {
 	static uint32_t g_sssPeerTimeoutFrames = 0u;
+
+	bool Is4xmSssCompactHeader() noexcept
+	{
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (smash4_online::plugins::mod_ruleset_v304::is_canonical_4xm_manifest(
+		        ForGloryOnline::Extensions::ResolveActiveManifestSha256()))
+			return true;
+		if (const char* mk = std::getenv("FORGLORY_MOD_KEY"); mk && mk[0])
+		{
+			std::string low;
+			for (const unsigned char* p = reinterpret_cast<const unsigned char*>(mk); *p; ++p)
+				low.push_back((*p >= 'A' && *p <= 'Z') ? static_cast<char>(*p - 'A' + 'a') : static_cast<char>(*p));
+			return low == "4xm" || low.rfind("4xm-", 0) == 0 || low.rfind("4xm_", 0) == 0 || low.rfind("4xm ", 0) == 0;
+		}
+#endif
+		return false;
+	}
 
 	std::string FormatSssHeaderText(const BrawlOnlineCore::StageSetupView& ss)
 	{
@@ -138,10 +156,34 @@ namespace Smash4Online::Detail
 		return "Stage Select";
 	}
 
+	void FormatSssHeaderSlots(const BrawlOnlineCore::StageSetupView& ss,
+	                          std::string& outTitle,
+	                          std::string& outTimer)
+	{
+		const std::string baseTitle = FormatSssBarTitle(ss);
+		const std::string rawTimer = (ss.active && ss.decidedStage == 0xFFFF)
+			? (std::to_string(ss.seconds) + "s")
+			: "1v1";
+		if (Is4xmSssCompactHeader())
+		{
+			// 4xM's custom stage_select.lm moves the stage preview image directly over
+			// title_group/rule (MmelRule_36 + player icon). Fold the countdown cleanly
+			// into MmelStage_55 on the dark upper-left canvas and blank MmelRule_36.
+			outTitle = (ss.active && ss.decidedStage == 0xFFFF)
+				? (baseTitle + " (" + rawTimer + ")")
+				: baseTitle;
+			outTimer.clear();
+			return;
+		}
+		outTitle = baseTitle;
+		outTimer = rawTimer;
+	}
+
 	void UpdateSssHeaderNative(PoyoBridge::GuestHookContext& ctx, uint32_t sssThis, const BrawlOnlineCore::StageSetupView& ss) noexcept
 	{
-		const std::string title = FormatSssBarTitle(ss);
-		const std::string timer = (ss.active && ss.decidedStage == 0xFFFF) ? (std::to_string(ss.seconds) + "s") : "1v1";
+		std::string title;
+		std::string timer;
+		FormatSssHeaderSlots(ss, title, timer);
 		const uint32_t titleVa = WriteMsbtPoolUtf16Be(kSssHeaderPoolSlot, title);
 		const uint32_t timerVa = WriteMsbtPoolUtf16Be(kSssHeaderPoolSlot + 1u, timer);
 		SetMsbtOverride("MmelStage_55", title);
@@ -250,8 +292,11 @@ namespace Smash4Online::Detail
 		if (striking)
 		{
 			const auto ss = BrawlOnlineCore::StageSetupCurrent();
-			SetMsbtOverride("MmelStage_55", FormatSssBarTitle(ss));
-			SetMsbtOverride("MmelRule_36", std::to_string(ss.seconds) + "s");
+			std::string title;
+			std::string timer;
+			FormatSssHeaderSlots(ss, title, timer);
+			SetMsbtOverride("MmelStage_55", title);
+			SetMsbtOverride("MmelRule_36", timer);
 			g_sssLocksDirty.store(true, std::memory_order_release);
 		}
 		cemuLog_log(LogType::Force, "[Smash4OnlineUI] StageSelectScene::ctor (0x0223FE40) entered (hits={}, striking={})",
@@ -402,8 +447,9 @@ namespace Smash4Online::Detail
 		PlayUiSfx(ctx, 1u); // confirm SFX
 		RefreshStageIconLocks(ctx, sssThis);
 		const auto next = BrawlOnlineCore::StageSetupCurrent();
-		const std::string title = FormatSssBarTitle(next);
-		const std::string timer = (next.active && next.decidedStage == 0xFFFF) ? (std::to_string(next.seconds) + "s") : "1v1";
+		std::string title;
+		std::string timer;
+		FormatSssHeaderSlots(next, title, timer);
 		UpdateSssHeaderNative(ctx, sssThis, next);
 		{
 			std::lock_guard lk(g_mtx);
@@ -502,9 +548,12 @@ namespace Smash4Online::Detail
 					PoyoBridge::CallGuest(ctx, kVaLayoutGetMovieClip, layoutUi, rootHandleVa, childNameVa);
 					if (ReadBE32(rootHandleVa) != 0u)
 					{
-						static constexpr const char* kRetNames[2] = { "return_btn", "return_btn_2" };
-						for (const char* rn : kRetNames)
+						const bool hideRuleSlot = Is4xmSssCompactHeader();
+						static constexpr const char* kRetNames[3] = { "return_btn", "return_btn_2", "rule" };
+						const size_t hideCount = hideRuleSlot ? 3u : 2u;
+						for (size_t i = 0u; i < hideCount; ++i)
 						{
+							const char* rn = kRetNames[i];
 							std::memset(nmDst, 0, 32u);
 							std::strncpy(nmDst, rn, 31u);
 							std::memset(memory_getPointerFromVirtualOffset(handleVa), 0, 8u);
@@ -616,8 +665,9 @@ namespace Smash4Online::Detail
 		if (g_sssLocksDirty.exchange(false, std::memory_order_acq_rel))
 			RefreshStageIconLocks(ctx, sssThis);
 
-		const std::string title = FormatSssBarTitle(ss);
-		const std::string timer = (ss.active && ss.decidedStage == 0xFFFF) ? (std::to_string(ss.seconds) + "s") : "1v1";
+		std::string title;
+		std::string timer;
+		FormatSssHeaderSlots(ss, title, timer);
 		bool hdrChanged = false;
 		{
 			std::lock_guard lk(g_mtx);
@@ -677,8 +727,11 @@ namespace Smash4Online
 		if (setup.rankedMode)
 			BrawlOnlineCore::RankedOnStageSelect();
 		const auto ss = BrawlOnlineCore::StageSetupCurrent();
-		SetMsbtOverride("MmelStage_55", FormatSssBarTitle(ss));
-		SetMsbtOverride("MmelRule_36", std::to_string(ss.seconds) + "s");
+		std::string title;
+		std::string timer;
+		FormatSssHeaderSlots(ss, title, timer);
+		SetMsbtOverride("MmelStage_55", title);
+		SetMsbtOverride("MmelRule_36", timer);
 		uint32_t hdrSlot = UINT32_MAX;
 		{
 			std::lock_guard mlk(g_msbtMtx);
