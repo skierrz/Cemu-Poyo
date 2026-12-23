@@ -353,6 +353,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern LocalStageSetupState g_stage;
 	extern uint64_t g_chatSerial;
 	extern uint64_t g_nextChatMsgId;
+	extern uint64_t g_chatLastMessageMs;
 	extern std::vector<BrawlOnlineCore::ChatMessageView> g_chatLines;
 	extern bool g_qcOnCss;
 	extern std::vector<std::string> g_qcPhrases;

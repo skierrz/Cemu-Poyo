@@ -105,6 +105,12 @@ namespace OnlinePlugin
 		virtual bool ShouldSuppressEmptySdDuringBoot() const { return false; }
 		virtual bool ShouldForceSyncPipelineCompile() const { return false; }
 
+		// Interactive in-game chat (T hotkey + keyboard focus blocking)
+		virtual bool HasActiveChat() const { return false; }
+		virtual void ActivateChat() {}
+		virtual int GetChatHotkeyWxCode() const { return 'T'; }
+		virtual bool IsChatTyping() const { return false; }
+
 		// Harness IPC dispatch
 		virtual HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,
 		                                           picojson::object& res, std::string& errOut) = 0;
@@ -166,6 +172,10 @@ namespace OnlinePlugin
 	bool IsRumbleDisabled();
 	bool ShouldSuppressEmptySdDuringBoot();
 	bool ShouldForceSyncPipelineCompile();
+	bool HasActiveChat();
+	void ActivateChat();
+	int GetChatHotkeyWxCode();
+	bool IsChatTyping();
 
 	HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,
 	                                   picojson::object& res, std::string& errOut);

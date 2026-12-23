@@ -1775,6 +1775,16 @@ namespace BrawlOnlineCore
 #endif
 	}
 
+	bool ChatInjectPeerMessage(const std::string& sender, const std::string& code, const std::string& text, int color)
+	{
+		FORGLORY_DELEGATE_RET(ChatInjectPeerMessage, sender, code, text, color);
+		(void)sender;
+		(void)code;
+		(void)text;
+		(void)color;
+		return false;
+	}
+
 	ChatViewSnapshot ChatGetView(uint64_t knownSerial, bool& changedOut)
 	{
 		FORGLORY_DELEGATE_RET(ChatGetView, knownSerial, changedOut);

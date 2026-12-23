@@ -12,11 +12,13 @@
 namespace fs = std::filesystem;
 
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
+#include "Cafe/Online/ForGlory/ForGloryChatText.h"
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/Online/Smash4/Smash4Addresses.h"
+#include "Cafe/Rollback/RollbackGameOpt.h"
 #include "Cafe/Rollback/RollbackNet.h"
 
 #include "smash4_online/host.h"
@@ -1425,8 +1427,7 @@ namespace
 				static_cast<int>(wire.size()), 0, reinterpret_cast<const sockaddr*>(&toAddr), sizeof(toAddr));
 		};
 
-		std::array<uint8_t, 32> mod4xmManifest{};
-		mod4xmManifest.fill(0x4Du);
+		const auto mod4xmManifest = smash4_online::plugins::mod_ruleset_v304::kCanonical4xm182Manifests[0];
 		ForGloryOnline::CoreBackend::SetActive(true);
 		ForGloryOnline::CoreBackend::SetActiveManifestSha256(mod4xmManifest);
 		BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", mmPort, "https://4glory.gg", {});
@@ -2776,9 +2777,7 @@ namespace
 		BrawlOnlineCore::CancelSearch();
 
 		// 7) 4xM manifest + IPC private room create with ruleset emits modKey="4xm", public=false, ruleset="PRVXM".
-		std::array<uint8_t, 32> modManifest{};
-		modManifest[0] = 0x4Du;
-		modManifest[1] = 0x58u;
+		const auto modManifest = smash4_online::plugins::mod_ruleset_v304::kCanonical4xm182Manifests[0];
 		ForGloryOnline::CoreBackend::SetActiveManifestSha256(modManifest);
 		{
 			std::ofstream jf(tmpDir / "join-room.json", std::ios::out | std::ios::binary | std::ios::trunc);
@@ -3291,61 +3290,164 @@ namespace
 		ForGloryOnline::CoreBackend::SetActive(false);
 		fs::remove_all(tmpDir, ec);
 	}
+
+	// 17. Wave 0.3 Mod-Agnostic P0/P1, Sudden Death Resim-Skip Exclusion, 16 KiB Code-Cave Page
+	//     Isolation, BrawlOnline ChatText/CoreBackend Chat, and Non-4xM Ruleset Non-Bleed!
+	void TestWave03HudChatModAgnosticAndSuddenDeathInvariants()
+	{
+		// 17a. Verify 0x028FA184 (BattleUiManager::update) is strictly excluded from USA v304 L1
+		//      resim-skip hooks (Flow 19 Sudden Death TIME! banner sync) and every entry has sig4!
+		const auto l1 = RollbackGameOpt::GetSmash4UsaV304Level1Descs();
+		BFG_CHECK(!l1.empty());
+		for (const auto& desc : l1)
+		{
+			BFG_CHECK(desc.pc != 0x028FA184u);
+			BFG_CHECK(desc.sig4[0] != 0u || desc.sig4[1] != 0u || desc.sig4[2] != 0u || desc.sig4[3] != 0u);
+		}
+
+		// 17b. Verify 16 KiB host OS page alignment & padded size on Smash4 scratch arena so
+		//      mod PatchGroup code caves and host scratch arenas NEVER share a CoW page (G7.2).
+		BFG_CHECK(Smash4Online::Addresses::kScratchArenaAlignment == 16384u);
+		BFG_CHECK((Smash4Online::Addresses::kScratchArenaTotalBytes % 16384u) == 0u);
+		const auto alignUp = [](uint32_t v, uint32_t a) noexcept -> uint32_t {
+			return (v + (a - 1u)) & ~(a - 1u);
+		};
+		uint32_t bump = 0x01800000u;
+		const uint32_t syntheticCaveBase = alignUp(bump, 16384u);
+		bump = syntheticCaveBase + alignUp(0x180u, 16384u);
+		const uint32_t scratchBase = alignUp(bump, Smash4Online::Addresses::kScratchArenaAlignment);
+		BFG_CHECK((syntheticCaveBase & 0x3FFFu) == 0u);
+		BFG_CHECK((scratchBase & 0x3FFFu) == 0u);
+		BFG_CHECK((syntheticCaveBase & ~0x3FFFu) != (scratchBase & ~0x3FFFu));
+
+		// 17c. Verify ForGloryChatText utilities (BrawlOnline 1:1 clean/truncate/word-rubout).
+		{
+			const auto clean = ForGloryOnline::ChatText::Clean("  GGs   wp! \r\n\t ");
+			BFG_CHECK(clean.has_value() && *clean == "GGs wp!");
+			BFG_CHECK(!ForGloryOnline::ChatText::Clean("   \t\r\n  ").has_value());
+			BFG_CHECK(ForGloryOnline::ChatText::WordRuboutStart("hello world", 11) == 6);
+			BFG_CHECK(ForGloryOnline::ChatText::WordRuboutStart("hello   ", 8) == 0);
+			BFG_CHECK(ForGloryOnline::ChatText::Truncate("abcdef", 4, 4) == "abcd");
+		}
+
+		// 17d. Verify BrawlOnlineCore / ForGloryCoreBackend ChatSend + ChatInjectPeerMessage +
+		//      ChatGetView returns port-colored lines, opponent members, code, and lastMessageMs!
+		{
+			const fs::path tmpDir = fs::temp_directory_path() / "cemu_bella_forglory_wave03_chat";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+			{
+				std::ofstream u(tmpDir / "user.json", std::ios::out | std::ios::binary | std::ios::trunc);
+				u << R"({"uid":"11111111-2222-3333-4444-555555555555","playKey":"test_play_key_value_0123456789abcdef","displayName":"Clark","connectCode":"CLRK#420"})";
+			}
+			ForGloryOnline::CoreBackend::SetActive(true);
+			BrawlOnlineCore::HostCallbacks cb{};
+			BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", 43113, "http://127.0.0.1:1", std::move(cb));
+			BFG_CHECK(BrawlOnlineCore::ChatSend("GGs! Ready for runback?"));
+			BFG_CHECK(BrawlOnlineCore::ChatInjectPeerMessage("Rival", "RIVL#888", "Let's go!", 1));
+			bool changed = false;
+			const auto snap = BrawlOnlineCore::ChatGetView(0, changed);
+			BFG_CHECK(changed);
+			BFG_CHECK(snap.active);
+			BFG_CHECK(snap.lastMessageMs > 0u);
+			BFG_CHECK(snap.recentLines.size() >= 2u);
+			BFG_CHECK(snap.recentLines[snap.recentLines.size() - 2u].kind == 1u);
+			BFG_CHECK(snap.recentLines[snap.recentLines.size() - 2u].text == "GGs! Ready for runback?");
+			BFG_CHECK(snap.recentLines.back().kind == 0u);
+			BFG_CHECK(snap.recentLines.back().sender == "Rival");
+			BFG_CHECK(snap.recentLines.back().text == "Let's go!");
+			BFG_CHECK(snap.recentLines.back().color == 1);
+
+			// 17e. Non-4xM arbitrary mod must NOT inherit 4xM 4-stock / 8-minute room ruleset!
+			std::array<uint8_t, 32> non4xmManifest{};
+			non4xmManifest.fill(0xDDu);
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(non4xmManifest);
+			_putenv_s("FORGLORY_MOD_KEY", "hdr-test");
+			BFG_CHECK(BrawlOnlineCore::RoomCreate(false, false));
+			const auto non4xmRoom = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(non4xmRoom.inRoom);
+			BFG_CHECK(non4xmRoom.rules.stocks == 2u);
+			BFG_CHECK(non4xmRoom.rules.timeMinutes == 6u);
+			BFG_CHECK(BrawlOnlineCore::RoomLeave());
+
+			// Canonical 4xM 12-20-2026 Beta manifest MUST activate 4xM 4-stock / 8-minute ruleset!
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(
+				smash4_online::kCanonicalListedModManifests[4]);
+			_putenv_s("FORGLORY_MOD_KEY", "4xm-beta");
+			BFG_CHECK(BrawlOnlineCore::RoomCreate(false, false));
+			const auto beta4xmRoom = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(beta4xmRoom.inRoom);
+			BFG_CHECK(beta4xmRoom.rules.stocks == 4u);
+			BFG_CHECK(beta4xmRoom.rules.timeMinutes == 8u);
+			BFG_CHECK(BrawlOnlineCore::RoomLeave());
+
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(
+				smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+			_putenv_s("FORGLORY_MOD_KEY", "");
+			BrawlOnlineCore::Shutdown();
+			ForGloryOnline::CoreBackend::SetActive(false);
+			fs::remove_all(tmpDir, ec);
+		}
+	}
 } // namespace
 
 int main()
 {
 	try
 	{
-		std::printf("[1/16] TestDynamicScratchArenaNo4xmOverlap...\n");
+		std::printf("[1/17] TestDynamicScratchArenaNo4xmOverlap...\n");
 		std::fflush(stdout);
 		TestDynamicScratchArenaNo4xmOverlap();
-		std::printf("[2/16] TestOnlineMenuChromeAndRankedDenialPolicy...\n");
+		std::printf("[2/17] TestOnlineMenuChromeAndRankedDenialPolicy...\n");
 		std::fflush(stdout);
 		TestOnlineMenuChromeAndRankedDenialPolicy();
-		std::printf("[3/16] TestForGloryCoreBackendContract...\n");
+		std::printf("[3/17] TestForGloryCoreBackendContract...\n");
 		std::fflush(stdout);
 		TestForGloryCoreBackendContract();
-		std::printf("[4/16] TestModRulesetAndSaveUnlockDiskWriteSanitizer...\n");
+		std::printf("[4/17] TestModRulesetAndSaveUnlockDiskWriteSanitizer...\n");
 		std::fflush(stdout);
 		TestModRulesetAndSaveUnlockDiskWriteSanitizer();
-		std::printf("[5/16] TestHardeningP0P1Invariants...\n");
+		std::printf("[5/17] TestHardeningP0P1Invariants...\n");
 		std::fflush(stdout);
 		TestHardeningP0P1Invariants();
-		std::printf("[6/16] TestStubbedRoomTransportAnd2v2Doubles...\n");
+		std::printf("[6/17] TestStubbedRoomTransportAnd2v2Doubles...\n");
 		std::fflush(stdout);
 		TestStubbedRoomTransportAnd2v2Doubles();
-		std::printf("[7/16] TestHostRoomSlotSyncAnd4xmRuleset...\n");
+		std::printf("[7/17] TestHostRoomSlotSyncAnd4xmRuleset...\n");
 		std::fflush(stdout);
 		TestHostRoomSlotSyncAnd4xmRuleset();
-		std::printf("[8/16] TestMiiReplayS4mtAndHandshakeBlob...\n");
+		std::printf("[8/17] TestMiiReplayS4mtAndHandshakeBlob...\n");
 		std::fflush(stdout);
 		TestMiiReplayS4mtAndHandshakeBlob();
-		std::printf("[9/16] TestRoomStageChoiceModes...\n");
+		std::printf("[9/17] TestRoomStageChoiceModes...\n");
 		std::fflush(stdout);
 		TestRoomStageChoiceModes();
-		std::printf("[10/16] TestCrossplayDigestV2PrngAndConfirmedChecksumFlush...\n");
+		std::printf("[10/17] TestCrossplayDigestV2PrngAndConfirmedChecksumFlush...\n");
 		std::fflush(stdout);
 		TestCrossplayDigestV2PrngAndConfirmedChecksumFlush();
-		std::printf("[11/16] TestSixAndEightPlayerTeamSetupAndHandover...\n");
+		std::printf("[11/17] TestSixAndEightPlayerTeamSetupAndHandover...\n");
 		std::fflush(stdout);
 		TestSixAndEightPlayerTeamSetupAndHandover();
-		std::printf("[12/16] TestFlow3StageTimerDirect2v2TwosAndRankedHttp...\n");
+		std::printf("[12/17] TestFlow3StageTimerDirect2v2TwosAndRankedHttp...\n");
 		std::fflush(stdout);
 		TestFlow3StageTimerDirect2v2TwosAndRankedHttp();
-		std::printf("[13/16] TestDiscordRichPresenceStatusParity...\n");
+		std::printf("[13/17] TestDiscordRichPresenceStatusParity...\n");
 		std::fflush(stdout);
 		TestDiscordRichPresenceStatusParity();
-		std::printf("[14/16] TestGcSlotMaskVpadUnpackAndDisconnectWatchdog...\n");
+		std::printf("[14/17] TestGcSlotMaskVpadUnpackAndDisconnectWatchdog...\n");
 		std::fflush(stdout);
 		TestGcSlotMaskVpadUnpackAndDisconnectWatchdog();
-		std::printf("[15/16] TestReplaySeedParityCapsAndPortMapping...\n");
+		std::printf("[15/17] TestReplaySeedParityCapsAndPortMapping...\n");
 		std::fflush(stdout);
 		TestReplaySeedParityCapsAndPortMapping();
-		std::printf("[16/16] TestWave03RankedPeerDisconnectAndNametagFilter...\n");
+		std::printf("[16/17] TestWave03RankedPeerDisconnectAndNametagFilter...\n");
 		std::fflush(stdout);
 		TestWave03RankedPeerDisconnectAndNametagFilter();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 16 SUITES PASSED\n");
+		std::printf("[17/17] TestWave03HudChatModAgnosticAndSuddenDeathInvariants...\n");
+		std::fflush(stdout);
+		TestWave03HudChatModAgnosticAndSuddenDeathInvariants();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 17 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

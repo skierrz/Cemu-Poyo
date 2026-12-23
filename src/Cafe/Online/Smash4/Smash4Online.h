@@ -41,6 +41,7 @@ namespace Smash4Online
 		uint8_t fighterId = 0xFF;  // Smash 4 CSS UI fighter ID (0 = Mario, 1 = Luigi, ...)
 		uint8_t costumeId = 0;     // 0..7 (0..15 for Little Mac)
 		uint8_t teamId = 0;        // 0..3
+		uint8_t handicapIdx = 0;   // 0..30 (synced via S4MS for handicap-enabled mods like 4xM)
 		uint8_t cpuLevel = 0;
 		int8_t padSlot = -1;       // 0..7 for human pads
 		std::string nametag;       // Optional local Smash 4 custom nametag (UTF-8 up to 10 chars; empty -> native P1/P2)
@@ -239,6 +240,15 @@ namespace Smash4Online
 		uint8_t quickChatPortSlot = 0;
 		std::string quickChatErrorNotice;
 		std::vector<BrawlOnlineCore::ChatMessageView> recentChatLines;
+		bool chatActive = false;
+		bool chatIsRoom = false;
+		bool chatIsSpectate = false;
+		uint64_t chatSerial = 0;
+		uint64_t chatGroupNumber = 0;
+		uint64_t chatLastMessageMs = 0;
+		std::string chatCode;
+		std::vector<BrawlOnlineCore::ChatMemberView> chatMembers;
+		bool rankedBlindActive = false;
 
 		// In-match online HUD & disconnect state (rendered ONLY when state == InMatchRollback && inMatchNet)
 		bool inMatchNet = false;
@@ -380,6 +390,8 @@ namespace Smash4Online
 	void SetPingCheckThresholdMs(uint32_t ms);
 	void TriggerTestDesync(bool enabled);
 	bool SendChatText(const std::string& text);
+	bool InjectPeerChatMessage(const std::string& sender, const std::string& code, const std::string& text, int color);
+	void SetChatForceOpen(bool open);
 	void OnConfirmedReplayFrame(uint32_t frame, uint8_t activeSlotMask, uint8_t gcSlotMask,
 	                            const Rollback::PadInput inputs[4], const GameCube::PadStatus gcInputs[4],
 	                            uint32_t checksum);

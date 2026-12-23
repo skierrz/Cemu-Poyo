@@ -38,6 +38,7 @@ namespace ForGloryOnline::CoreBackend
 
 		uint64_t g_chatSerial = 0u;
 		uint64_t g_nextChatMsgId = 1u;
+		uint64_t g_chatLastMessageMs = 0u;
 		std::vector<BrawlOnlineCore::ChatMessageView> g_chatLines;
 		bool g_qcOnCss = false;
 		std::vector<std::string> g_qcPhrases;
@@ -1008,11 +1009,34 @@ namespace ForGloryOnline::CoreBackend
 		BrawlOnlineCore::ChatMessageView m{};
 		m.id = Detail::g_nextChatMsgId++;
 		m.kind = 1u;
+		m.uid = Detail::g_userIdentity.uid_str;
 		m.sender = Detail::g_userIdentity.effective_player_tag();
 		m.text = text;
+		m.color = (Detail::g_room.inRoom && Detail::g_room.localSlot >= 0) ? Detail::g_room.localSlot : 0;
 		Detail::g_chatLines.push_back(std::move(m));
-		if (Detail::g_chatLines.size() > 32u)
+		if (Detail::g_chatLines.size() > 100u)
 			Detail::g_chatLines.erase(Detail::g_chatLines.begin());
+		Detail::g_chatLastMessageMs = Detail::MonotonicNowMs();
+		++Detail::g_chatSerial;
+		return true;
+	}
+
+	bool ChatInjectPeerMessage(const std::string& sender, const std::string& code, const std::string& text, int color)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (text.empty())
+			return false;
+		BrawlOnlineCore::ChatMessageView m{};
+		m.id = Detail::g_nextChatMsgId++;
+		m.kind = 0u;
+		m.uid = !code.empty() ? code : sender;
+		m.sender = sender.empty() ? "Opponent" : sender;
+		m.text = text;
+		m.color = std::max(0, color);
+		Detail::g_chatLines.push_back(std::move(m));
+		if (Detail::g_chatLines.size() > 100u)
+			Detail::g_chatLines.erase(Detail::g_chatLines.begin());
+		Detail::g_chatLastMessageMs = Detail::MonotonicNowMs();
 		++Detail::g_chatSerial;
 		return true;
 	}
@@ -1022,10 +1046,43 @@ namespace ForGloryOnline::CoreBackend
 		std::lock_guard lk(Detail::g_mtx);
 		changedOut = (Detail::g_chatSerial != knownSerial);
 		BrawlOnlineCore::ChatViewSnapshot snap{};
-		snap.active = Detail::g_room.inRoom;
+		snap.active = Detail::g_room.inRoom || Detail::g_hasStoredHandoverPlan || !Detail::g_chatLines.empty();
 		snap.isRoom = Detail::g_room.inRoom;
 		snap.serial = Detail::g_chatSerial;
+		snap.lastMessageMs = Detail::g_chatLastMessageMs;
+		snap.code = Detail::g_room.inRoom ? Detail::g_room.code : std::string{};
 		snap.title = Detail::g_room.inRoom ? ("Room " + Detail::g_room.code) : "4Glory Chat";
+		if (Detail::g_room.inRoom)
+		{
+			for (size_t i = 0; i < Detail::g_room.slots.size(); ++i)
+			{
+				const auto& sl = Detail::g_room.slots[i];
+				if (!sl.occupied)
+					continue;
+				BrawlOnlineCore::ChatMemberView cm{};
+				cm.uid = !sl.code.empty() ? sl.code : ("slot" + std::to_string(i));
+				cm.name = sl.name.empty() ? ("Player " + std::to_string(i + 1)) : sl.name;
+				cm.code = sl.code;
+				cm.isMe = (static_cast<int>(i) == Detail::g_room.localSlot);
+				cm.color = static_cast<int>(i);
+				snap.members.push_back(std::move(cm));
+			}
+		}
+		else if (Detail::g_hasStoredHandoverPlan)
+		{
+			for (const auto& p : Detail::g_storedHandoverPlan.peers)
+			{
+				BrawlOnlineCore::ChatMemberView cm{};
+				cm.uid = !p.connect_code.empty() ? p.connect_code : ("slot" + std::to_string(p.slot));
+				cm.name = p.display_name.empty() ? ("Player " + std::to_string(p.slot + 1u)) : p.display_name;
+				cm.code = p.connect_code;
+				cm.isMe = p.is_local;
+				cm.color = static_cast<int>(p.slot);
+				if (!p.is_local && snap.code.empty() && !p.connect_code.empty())
+					snap.code = p.connect_code;
+				snap.members.push_back(std::move(cm));
+			}
+		}
 		snap.recentLines = Detail::g_chatLines;
 		return snap;
 	}
@@ -1040,8 +1097,9 @@ namespace ForGloryOnline::CoreBackend
 		m.kind = 2u;
 		m.text = text;
 		Detail::g_chatLines.push_back(std::move(m));
-		if (Detail::g_chatLines.size() > 32u)
+		if (Detail::g_chatLines.size() > 100u)
 			Detail::g_chatLines.erase(Detail::g_chatLines.begin());
+		Detail::g_chatLastMessageMs = Detail::MonotonicNowMs();
 		++Detail::g_chatSerial;
 	}
 
@@ -1049,6 +1107,7 @@ namespace ForGloryOnline::CoreBackend
 	{
 		std::lock_guard lk(Detail::g_mtx);
 		Detail::g_chatLines.clear();
+		Detail::g_chatLastMessageMs = 0u;
 		++Detail::g_chatSerial;
 	}
 

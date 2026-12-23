@@ -44,6 +44,44 @@ namespace WindowSystem
 
 		std::atomic_bool is_fullscreen;
 		std::atomic_bool debugger_focused;
+		std::atomic_bool chat_typing{ false };
+
+		struct QueuedImGuiKey
+		{
+			int wxKeyCode = 0;
+			bool down = false;
+			bool ctrl = false;
+			bool shift = false;
+			bool alt = false;
+		};
+
+		void push_imgui_key(int wxKeyCode, bool down, bool ctrl, bool shift, bool alt)
+		{
+			const std::lock_guard<std::mutex> lock(imgui_input_mutex);
+			if (m_imgui_keys.size() < 256)
+				m_imgui_keys.push_back(QueuedImGuiKey{ wxKeyCode, down, ctrl, shift, alt });
+		}
+
+		void drain_imgui_keys(std::vector<QueuedImGuiKey>& out)
+		{
+			const std::lock_guard<std::mutex> lock(imgui_input_mutex);
+			out.swap(m_imgui_keys);
+			m_imgui_keys.clear();
+		}
+
+		void push_imgui_char(uint32_t codepoint)
+		{
+			const std::lock_guard<std::mutex> lock(imgui_input_mutex);
+			if (m_imgui_chars.size() < 256)
+				m_imgui_chars.push_back(codepoint);
+		}
+
+		void drain_imgui_chars(std::vector<uint32_t>& out)
+		{
+			const std::lock_guard<std::mutex> lock(imgui_input_mutex);
+			out.swap(m_imgui_chars);
+			m_imgui_chars.clear();
+		}
 
 		void set_keystate(uint32 keycode, bool state)
 		{
@@ -83,6 +121,9 @@ namespace WindowSystem
 	  private:
 		std::mutex keycode_mutex;
 		std::unordered_map<uint32, bool> m_keydown;
+		std::mutex imgui_input_mutex;
+		std::vector<QueuedImGuiKey> m_imgui_keys;
+		std::vector<uint32_t> m_imgui_chars;
 	};
 
 	enum class ErrorCategory

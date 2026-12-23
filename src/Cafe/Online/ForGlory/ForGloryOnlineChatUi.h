@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+
+// BrawlOnline 1:1 interactive in-game Chat (T) window + Quick-Chat 4-way D-pad compass
+// ported cleanly into Cemu-Poyo (ImGui 1.89.5 + ForGlory / Smash4Online).
+//
+// Features:
+//   - Press T (or configured FORGLORY_CHAT_KEY / ChatKey) to open & focus input box
+//   - Draggable, resizable, collapsible Chat (T) ImGui window with unread badge
+//   - Idle 8s fade to 0.35 opacity during active matches
+//   - Port-colored sender names, clickable opponent Display Names + Connect Code display
+//   - Mouse text selection (drag/double-click/triple-click) + right-click Copy
+//   - Input box Ctrl+C / Ctrl+V / Ctrl+X / Ctrl+A / Ctrl+W word-rubout + Win32 clipboard
+//   - Options -> Increase / Decrease / Reset font size (70%..200% stepped, persisted)
+//   - Blocks game keyboard input while typing (via typing callback / WindowSystem::chat_typing)
+//   - Exact BrawlOnline Quick-Chat 4-way D-pad compass overlay
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+struct ImFont;
+
+namespace ForGloryOnline::OnlineChatUi
+{
+	struct MemberInfo
+	{
+		std::string uid;
+		std::string name;
+		std::string code;
+		bool isMe = false;
+		bool hasKey = true;
+		bool hidden = false;
+		int color = 0; // 0=P1 red, 1=P2 blue, 2=P3 yellow, 3=P4 green
+	};
+
+	struct LineInfo
+	{
+		uint64_t id = 0;
+		uint8_t kind = 0; // 0=Peer Message, 1=Own Message, 2=System
+		std::string uid;
+		std::string name;
+		std::string text;
+		int color = 0;
+	};
+
+	struct QuickChatFrame
+	{
+		bool open = false;
+		int group = 0;
+		std::array<std::string, 4> groupPhrases{};
+		uint64_t sinceMs = 0;
+		uint64_t lastPressMs = 0;
+		uint64_t nowMs = 0;
+		uint64_t openMs = 3000;
+		uint8_t portSlot = 0;
+		std::string errorNotice;
+	};
+
+	struct FrameInput
+	{
+		bool active = false;
+		bool inMatch = false;
+		bool onCss = false;
+		bool isRoom = false;
+		bool isSpectate = false;
+		uint64_t groupNumber = 0;
+		uint64_t serial = 0;
+		uint64_t lastMessageMs = 0;
+		std::string code; // Opponent connect code in 1v1, or room code in Rooms
+		std::vector<MemberInfo> members;
+		std::vector<LineInfo> lines;
+		QuickChatFrame quickChat{};
+
+		// 16:9 gameplay safe rect in window pixels
+		float safeX = 0.0f;
+		float safeY = 0.0f;
+		float safeW = 1280.0f;
+		float safeH = 720.0f;
+		float scale = 1.0f;
+		ImFont* fallbackFont = nullptr;
+
+		std::function<bool(const std::string&)> sendFn;
+		std::function<void(const std::string&, bool)> setHiddenFn;
+		std::function<bool(const std::string&)> isHiddenFn;
+		std::function<bool(const std::string&)> reportFn;
+		std::function<void(bool)> blockKeyboardFn;
+	};
+
+	// Configure persistence path (<onlineDir>/chat-ui.ini) and optional env chat key.
+	void Configure(const std::filesystem::path& onlineDir);
+
+	// Convert raw chat hotkey expression ("T", "`T`", "RETURN", "GRAVE") to short UI label.
+	std::string KeyLabel(std::string_view expression);
+
+	// Configure chat key expression (e.g. "T", "RETURN", "`T`"). Thread-safe.
+	void SetChatKey(std::string_view expression);
+
+	// Returns wxWidgets key code matching the configured chat key (default 'T'). Thread-safe.
+	int GetChatKeyWxCode() noexcept;
+
+	// Activate/open the chat input box (triggered by T hotkey or harness). Thread-safe.
+	void Activate() noexcept;
+
+	// Explicitly expand or collapse the chat window (e.g. harness). Thread-safe.
+	void SetForceOpen(bool open) noexcept;
+
+	// Render interactive Chat (T) window and Quick-Chat compass for this ImGui frame.
+	void Display(const FrameInput& frame);
+
+	// True when the chat input box currently owns keyboard focus (block game keyboard input!).
+	bool IsTyping() noexcept;
+
+	// True when the chat window is currently drawn open (not collapsed).
+	bool ShowsLines() noexcept;
+
+	// True when chat has been rendered active on the last frame (or explicitly activated).
+	bool IsShown() noexcept;
+
+	// Reset state on title unload / shutdown.
+	void Reset() noexcept;
+} // namespace ForGloryOnline::OnlineChatUi

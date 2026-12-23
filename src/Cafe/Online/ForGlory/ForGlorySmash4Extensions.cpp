@@ -159,7 +159,9 @@ namespace ForGloryOnline::Extensions
 			bool AllocateScratch() noexcept
 			{
 				ReleaseScratch();
-				MEMPTR<void> mem = RPLLoader_AllocateCodeCaveMem(256u, kExtScratchPoolBytes);
+				constexpr uint32_t kExtScratchPageAlign = 16384u; // 16 KiB host CoW page isolation
+				const uint32_t allocBytes = (kExtScratchPoolBytes + kExtScratchPageAlign - 1u) & ~(kExtScratchPageAlign - 1u);
+				MEMPTR<void> mem = RPLLoader_AllocateCodeCaveMem(kExtScratchPageAlign, allocBytes);
 				const uint32_t base = mem.GetMPTR();
 				if (base == 0u || !memory_isAddressRangeAccessible(base, kExtScratchPoolBytes))
 				{

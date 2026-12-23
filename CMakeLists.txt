@@ -417,6 +417,7 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		src/Cafe/Online/ForGlory/CoreBackendMatchmaking.cpp
 		src/Cafe/Online/ForGlory/CoreBackendIpc.cpp
 		src/Cafe/Online/ForGlory/CoreBackendFeatures.cpp
+		src/Cafe/Online/ForGlory/ForGloryChatText.cpp
 		src/Cafe/Online/ForGlory/WiiuNetAdapter.cpp
 	)
 	target_compile_definitions(CemuBellaForGloryIntegrationTest PRIVATE ENABLE_4GLORY_PLUGIN=1)

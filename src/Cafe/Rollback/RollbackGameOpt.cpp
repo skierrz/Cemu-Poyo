@@ -55,38 +55,29 @@ namespace RollbackGameOpt
 		};
 
 		// ---- USA Update v304 / v1.1.7 (cross_f.rpx hash 0xc80dd694) ----
-		// Level 1: 100% 0-byte 1080p pixel-exact pure-render skips (including the 4 verified
-		// pixel-exact sub-calls split out of BattleApp::updateGraphicsAndEffects).
-		constexpr ResimSkipHookDesc kSmash4UsaV304Level1[] = {
-			{ 0x03333a48u, false, "core0_scene_render" },
-			{ 0x03333060u, false, "RenderManager::renderMainCore1" },
-			{ 0x03302748u, false, "SceneManager::prepareRender1" },
-			{ 0x033027b4u, false, "SceneManager::prepareRender2" },
-			{ 0x0333100cu, false, "endRenderWait_gx2Flush" },
-			{ 0x037173ecu, false, "NU::CommandDrawModel::execute" },
-			{ 0x03717748u, false, "NU::CommandDrawCustomDraw::execute" },
-			{ 0x036decc4u, false, "NU3G::drawSubmitA" },
-			{ 0x036df03cu, false, "NU3G::drawSubmitB" },
-			{ 0x023a7fe0u, false, "MeleeScene::preUpdate1" },
-			{ 0x02919e48u, false, "MeleeScene::preUpdate2_submitA" },
-			{ 0x03023dc8u, false, "MeleeScene::preUpdate2_submitB" },
-			{ 0x0287e96cu, false, "MeleeScene::preUpdate2_submitC" },
-			{ 0x0309bef4u, false, "MeleeScene::preUpdate2_uiA" },
-			{ 0x0309bf60u, false, "MeleeScene::preUpdate2_uiB" },
-			{ 0x02fbd46cu, false, "BattleApp::preRenderUi" },
-			{ 0x02bf3c68u, false, "BattleObjectManager::updateVisuals" },
-			{ 0x028fa184u, false, "BattleUiManager::update" },
-			{ 0x02fca150u, false, "BattleApp::updateVisualList" },
-			{ 0x033fbe6cu, false, "BattleApp::runRenderCallbacks" },
-		};
+		// Level 1 table lives in RollbackGameOpt.h (kSmash4UsaV304Level1Descs) as single source of truth.
 		constexpr ResimSkipHookDesc kSmash4UsaV304Level2Extra[] = {
-			{ 0x02d88b28u, false, "EffectPreRenderPass1" },
-			{ 0x02ff53fcu, false, "BattleApp::updateGraphicsAndEffects" },
+			{ 0x02d88b28u, false, "EffectPreRenderPass1",               { 0x3d801035u, 0x8c0c256au, 0x2c000000u, 0x4c820020u } },
+			{ 0x02ff53fcu, false, "BattleApp::updateGraphicsAndEffects",{ 0x7c0802a6u, 0x9421ffe8u, 0x93e10014u, 0x93a1000cu } },
 		};
+
+		bool VerifyGuestSig4(uint32_t pc, const std::array<uint32_t, 4>& sig4) noexcept
+		{
+			if (sig4[0] == 0u && sig4[1] == 0u && sig4[2] == 0u && sig4[3] == 0u)
+				return true;
+			if (!memory_isAddressRangeAccessible(pc, 16u))
+				return false;
+			for (uint32_t i = 0u; i < 4u; ++i)
+			{
+				if (memory_readU32(pc + i * 4u) != sig4[i])
+					return false;
+			}
+			return true;
+		}
 
 		constexpr Smash4Profile kSmash4UsaProfiles[] = {
 			{ kSmash4UsaBaseRpxHash, "USA base v16",  kSmash4UsaBaseLevel1, kSmash4UsaBaseLevel2Extra },
-			{ kSmash4UsaV304RpxHash, "USA v304/1.1.7", kSmash4UsaV304Level1, kSmash4UsaV304Level2Extra },
+			{ kSmash4UsaV304RpxHash, "USA v304/1.1.7", kSmash4UsaV304Level1Descs, kSmash4UsaV304Level2Extra },
 		};
 
 		std::vector<ResimSkipHookDesc> g_activeHooks;
@@ -152,18 +143,35 @@ namespace RollbackGameOpt
 					titleId, rpxHash);
 				return;
 			}
+			size_t skippedModHooks = 0u;
 			for (const auto& h : matched->level1)
-				g_activeHooks.push_back(h);
+			{
+				if (VerifyGuestSig4(h.pc, h.sig4))
+					g_activeHooks.push_back(h);
+				else
+				{
+					++skippedModHooks;
+					cemuLog_log(LogType::Force, "[RollbackGameOpt] Skipping mod-patched Level 1 VA 0x{:08x} ({})", h.pc, h.label);
+				}
+			}
 			if (reqLevel >= 2)
 			{
 				for (const auto& h : matched->level2Extra)
-					g_activeHooks.push_back(h);
+				{
+					if (VerifyGuestSig4(h.pc, h.sig4))
+						g_activeHooks.push_back(h);
+					else
+					{
+						++skippedModHooks;
+						cemuLog_log(LogType::Force, "[RollbackGameOpt] Skipping mod-patched Level 2 VA 0x{:08x} ({})", h.pc, h.label);
+					}
+				}
 			}
 			g_skipDsp.store(true, std::memory_order_release);
 			g_optLevel.store(reqLevel, std::memory_order_release);
 			cemuLog_log(LogType::Force,
-				"[RollbackGameOpt] Armed Smash 4 {} (rpxHash={:08x}) resim optimization level={} ({} leaf skip hooks, autoSkipDsp=1)",
-				matched->versionLabel, rpxHash, reqLevel, g_activeHooks.size());
+				"[RollbackGameOpt] Armed Smash 4 {} (rpxHash={:08x}) resim optimization level={} ({} leaf skip hooks, {} mod-skipped, autoSkipDsp=1)",
+				matched->versionLabel, rpxHash, reqLevel, g_activeHooks.size(), skippedModHooks);
 		}
 	}
 

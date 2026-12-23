@@ -2748,7 +2748,15 @@ SimpleHeap<uint32, uint32> heapCodeCaveArea(MEMORY_CODECAVEAREA_ADDR, MEMORY_COD
 
 MEMPTR<void> RPLLoader_AllocateCodeCaveMem(uint32 alignment, uint32 size)
 {
-	uint32 addr = heapCodeCaveArea.alloc(size, 256);
+	uint32 effAlignment = (alignment > 256u) ? alignment : 256u;
+	if ((effAlignment & (effAlignment - 1u)) != 0u)
+	{
+		uint32 p2 = 256u;
+		while (p2 < effAlignment && p2 < 0x100000u)
+			p2 <<= 1u;
+		effAlignment = p2;
+	}
+	uint32 addr = heapCodeCaveArea.alloc(size, effAlignment);
 	return MEMPTR<void>{addr};
 }
 

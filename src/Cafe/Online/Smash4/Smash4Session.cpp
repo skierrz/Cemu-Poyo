@@ -1,5 +1,6 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 #include "Cafe/Online/Smash4/Smash4Theme.h"
+#include "Cafe/Online/ForGlory/ForGloryOnlineChatUi.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
@@ -125,6 +126,7 @@ namespace Smash4Online::Detail
 			std::lock_guard lk(g_mtx);
 			g_onlineDir = onlineDir;
 		}
+		ForGloryOnline::OnlineChatUi::Configure(onlineDir);
 		BrawlOnlineCore::Init(onlineDir, mmHost, mmPort, accountsUrl, std::move(cb));
 		const auto acc = BrawlOnlineCore::GetAccountInfo();
 		EnsurePersistedPickLoaded(acc.uid);
@@ -135,6 +137,19 @@ namespace Smash4Online::Detail
 	{
 		const char* v = std::getenv("CEMU_SMASH4_GP_TEST");
 		return v && v[0] && v[0] != '0';
+	}
+
+	bool IsRankedOpponentBlind() noexcept
+	{
+		const char* v = std::getenv("FORGLORY_RANKED_OPPONENT_VISIBILITY");
+		if (!v || !v[0])
+			v = std::getenv("SM4SHNET_RANKED_OPPONENT_VISIBILITY");
+		if (!v || !v[0])
+			return false;
+		std::string s(v);
+		for (char& c : s)
+			c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		return s == "blind" || s == "hidden" || s == "2";
 	}
 
 	bool IsGameplayRollbackEnvSet()
@@ -393,6 +408,9 @@ namespace Smash4Online
 		std::string code;
 		std::chrono::steady_clock::time_point searchStart{};
 		std::string transientErr;
+		int activeLocalSlot = 0;
+		std::string activeMatchId;
+		MatchSetup snapSetup{};
 		{
 			std::lock_guard lk(g_mtx);
 			sm = g_activeSearchMode;
@@ -464,22 +482,55 @@ namespace Smash4Online
 					out.roomBarHoverTooltip = "P" + std::to_string(out.roomBarFocusIdx - 3) + ": Hold A to Kick / Click to Toggle";
 			}
 			out.inMatchNet = (out.state == State::InMatchRollback && g_activeSetup.startNetSession);
+			const bool rankedBlind = g_activeSetup.rankedMode && IsRankedOpponentBlind();
+			out.rankedBlindActive = rankedBlind;
+			activeLocalSlot = (!g_activeHandover.matchId.empty())
+				? std::clamp(g_activeHandover.localSlot, 0, 7)
+				: ((g_inRoomSessionMode && g_lastRoomLocalSlot >= 0) ? g_lastRoomLocalSlot : 0);
+			activeMatchId = g_activeHandover.matchId;
+			snapSetup = g_activeSetup;
 			if (out.state == State::InMatchRollback && g_inMeleeScene.load(std::memory_order_acquire))
 			{
-				uint8_t hudCount = 0u;
-				for (uint32_t s = 0u; s < 8u && hudCount < 8u; ++s)
+				bool hasOnlinePlayerIdentity = g_activeSetup.startNetSession || g_onlineCssSession ||
+					g_inRoomSessionMode || !g_activeHandover.matchId.empty();
+				if (!hasOnlinePlayerIdentity)
 				{
-					const auto& ps = g_activeSetup.players[s];
-					if (!ps.active)
-						continue;
-					auto& dst = out.matchHudPlayers[hudCount++];
-					dst.active = true;
-					dst.slot = static_cast<uint8_t>(s);
-					dst.teamId = ps.teamId;
-					dst.displayName = ps.displayName;
-					dst.connectCode = ps.connectCode;
+					for (uint32_t s = 0u; s < 8u; ++s)
+					{
+						if (g_activeSetup.players[s].active && !g_activeSetup.players[s].displayName.empty())
+						{
+							hasOnlinePlayerIdentity = true;
+							break;
+						}
+					}
 				}
-				out.matchHudPlayerCount = hudCount;
+				if (hasOnlinePlayerIdentity)
+				{
+					uint8_t hudCount = 0u;
+					for (uint32_t s = 0u; s < 8u && hudCount < 8u; ++s)
+					{
+						const auto& ps = g_activeSetup.players[s];
+						if (!ps.active)
+							continue;
+						auto& dst = out.matchHudPlayers[hudCount++];
+						dst.active = true;
+						dst.slot = static_cast<uint8_t>(s);
+						dst.teamId = ps.teamId;
+						dst.isTeamBattle = g_activeSetup.teamBattle;
+						if (rankedBlind && static_cast<int>(s) != activeLocalSlot)
+						{
+							dst.displayName = "[Hidden]";
+							dst.connectCode.clear();
+						}
+						else
+						{
+							// BrawlOnline match_hud.cpp parity: Display Name ONLY under percent HUD (zero connect code).
+							dst.displayName = !ps.displayName.empty() ? ps.displayName : ps.connectCode;
+							dst.connectCode.clear();
+						}
+					}
+					out.matchHudPlayerCount = hudCount;
+				}
 			}
 			out.setGameNumber = std::max<uint32_t>(1u, g_activeGameNumber);
 			out.setWinsP1 = g_setWins[0];
@@ -741,16 +792,97 @@ namespace Smash4Online
 				for (int i = 0; i < 4; ++i)
 					out.quickChatGroupPhrases[i] = qc.messages[static_cast<size_t>(qc.group) * 4 + i];
 			}
-			{
-				bool chatChangedDummy = false;
-				const auto cv = BrawlOnlineCore::ChatGetView(0, chatChangedDummy);
-				out.recentChatLines = cv.recentLines;
-			}
-
 			// Milestone 3: Spectate / RoomWatch status
 			const auto sp = BrawlOnlineCore::GetSpectateStatus();
 			if (!sp.summary.empty())
 				out.spectateLine = sp.summary;
+			{
+				bool chatChangedDummy = false;
+				const auto cv = BrawlOnlineCore::ChatGetView(0, chatChangedDummy);
+				out.recentChatLines = cv.recentLines;
+				out.chatSerial = cv.serial;
+				out.chatLastMessageMs = cv.lastMessageMs;
+				out.chatIsRoom = cv.isRoom || out.inRoomMode;
+				out.chatIsSpectate = !out.spectateLine.empty();
+				out.chatCode = cv.code;
+				out.chatMembers = cv.members;
+				out.chatActive = cv.active || out.inRoomMode || out.inMatchNet ||
+					(out.state == State::InMatchRollback && out.matchHudPlayerCount > 0u) ||
+					out.onOnlineCss || !out.recentChatLines.empty() ||
+					ForGloryOnline::OnlineChatUi::IsShown();
+
+				bool hasRemoteChatMember = false;
+				for (const auto& cm : out.chatMembers)
+				{
+					if (!cm.isMe)
+					{
+						hasRemoteChatMember = true;
+						break;
+					}
+				}
+				if (!hasRemoteChatMember && out.state == State::InMatchRollback && out.matchHudPlayerCount > 0u)
+				{
+					out.chatMembers.clear();
+					out.chatCode.clear();
+					for (uint32_t s = 0u; s < 8u; ++s)
+					{
+						const auto& ps = snapSetup.players[s];
+						if (!ps.active)
+							continue;
+						BrawlOnlineCore::ChatMemberView cm{};
+						const bool isLocal = (static_cast<int>(s) == activeLocalSlot);
+						cm.isMe = isLocal;
+						cm.color = static_cast<int>(s);
+						cm.name = !ps.displayName.empty() ? ps.displayName : ("Player " + std::to_string(s + 1u));
+						cm.code = ps.connectCode;
+						cm.uid = !ps.connectCode.empty() ? ps.connectCode : ("slot" + std::to_string(s));
+						if (!isLocal && out.chatCode.empty() && !ps.connectCode.empty())
+							out.chatCode = ps.connectCode;
+						out.chatMembers.push_back(std::move(cm));
+					}
+				}
+				if (out.chatCode.empty() && !out.opponentCode.empty())
+					out.chatCode = out.opponentCode;
+
+				if (out.rankedBlindActive)
+				{
+					for (auto& cm : out.chatMembers)
+					{
+						if (!cm.isMe)
+						{
+							cm.name = "[Hidden]";
+							cm.code.clear();
+						}
+					}
+					if (!out.chatIsRoom)
+						out.chatCode.clear();
+					for (auto& ln : out.recentChatLines)
+					{
+						if (ln.kind == 0u)
+							ln.sender = "[Hidden]";
+					}
+				}
+
+				uint64_t groupHash = 14695981039346656037ULL;
+				const auto mixStr = [&](const std::string& str) {
+					for (unsigned char c : str)
+					{
+						groupHash ^= static_cast<uint64_t>(c);
+						groupHash *= 1099511628211ULL;
+					}
+				};
+				if (out.chatIsRoom && !out.roomSnapshot.code.empty())
+					mixStr("room:" + out.roomSnapshot.code);
+				else if (!activeMatchId.empty())
+					mixStr("match:" + activeMatchId);
+				else if (!out.chatCode.empty())
+					mixStr("code:" + out.chatCode);
+				else if (out.chatActive)
+					groupHash = 1u;
+				else
+					groupHash = 0u;
+				out.chatGroupNumber = groupHash;
+			}
 		}
 		else
 		{
@@ -932,6 +1064,19 @@ namespace Smash4Online
 			return false;
 		EnsureBrawlOnlineCoreInit();
 		return BrawlOnlineCore::ChatSend(text);
+	}
+
+	bool InjectPeerChatMessage(const std::string& sender, const std::string& code, const std::string& text, int color)
+	{
+		if (text.empty() || !BrawlOnlineCore::IsAvailable())
+			return false;
+		EnsureBrawlOnlineCoreInit();
+		return BrawlOnlineCore::ChatInjectPeerMessage(sender, code, text, color);
+	}
+
+	void SetChatForceOpen(bool open)
+	{
+		ForGloryOnline::OnlineChatUi::SetForceOpen(open);
 	}
 
 
@@ -2984,6 +3129,7 @@ namespace Smash4Online
 		{
 			BrawlOnlineCore::Shutdown();
 		}
+		ForGloryOnline::OnlineChatUi::Reset();
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
 		{

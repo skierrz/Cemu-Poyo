@@ -673,6 +673,9 @@ namespace
 	Palette g_palette{};
 	Smash4Online::CssHeaderLayoutMetrics g_cssHeaderMetrics{};
 	Smash4Online::CssChromePlan g_cssChromePlan{};
+	std::array<uint8_t, 256> g_uiCharDbCostumeCounts{};
+	std::atomic<bool> g_uiCharDbProbed{ false };
+	std::atomic<uint64_t> g_uiCharDbPackSig{ UINT64_MAX };
 	std::atomic<bool> g_cssMetricsProbed{ false };
 	std::atomic<bool> g_cssMetricsFromPatch{ false };
 	std::atomic<uint64_t> g_cssMetricsPackSig{ UINT64_MAX };
@@ -774,6 +777,119 @@ namespace
 			static_cast<int>(metrics.btn08Line1W), static_cast<int>(metrics.btn08Line1H),
 			static_cast<int>(metrics.btn08Line2W), static_cast<int>(metrics.btn08Line2H),
 			metrics.RightMarginNorm());
+	}
+
+	bool ParseUiCharacterDbCostumeCounts(const std::vector<uint8_t>& raw, std::array<uint8_t, 256>& out) noexcept
+	{
+		if (raw.size() < 16u || raw[0] != 0xFFu || raw[1] != 0xFFu || raw[8] != 0x20u)
+			return false;
+		const uint32_t gCnt = ReadBE32(raw.data() + 9u);
+		if (gCnt < 10u || gCnt > 256u)
+			return false;
+		size_t off = 13u;
+		std::vector<uint32_t> vals;
+		vals.reserve(static_cast<size_t>(gCnt) * 53u);
+		while (off < raw.size())
+		{
+			const uint8_t t = raw[off++];
+			if (t == 1u || t == 2u)
+			{
+				if (off + 1u > raw.size()) break;
+				vals.push_back(raw[off]);
+				off += 1u;
+			}
+			else if (t == 3u || t == 4u)
+			{
+				if (off + 2u > raw.size()) break;
+				vals.push_back(ReadBE16(raw.data() + off));
+				off += 2u;
+			}
+			else if (t == 5u || t == 6u || t == 7u)
+			{
+				if (off + 4u > raw.size()) break;
+				vals.push_back(ReadBE32(raw.data() + off));
+				off += 4u;
+			}
+			else if (t == 8u)
+			{
+				if (off + 4u > raw.size()) break;
+				const uint32_t slen = ReadBE32(raw.data() + off);
+				off += 4u;
+				if (slen > raw.size() - off) break;
+				off += slen;
+				vals.push_back(0u);
+			}
+			else
+			{
+				break;
+			}
+		}
+		if (vals.empty() || (vals.size() % gCnt) != 0u)
+			return false;
+		const size_t pe = vals.size() / gCnt;
+		if (pe < 8u)
+			return false;
+		out.fill(0u);
+		bool anyValid = false;
+		for (uint32_t e = 0u; e < gCnt; ++e)
+		{
+			const uint32_t cid = vals[static_cast<size_t>(e) * pe + 0u];
+			const uint32_t colorNum = vals[static_cast<size_t>(e) * pe + 7u];
+			if (cid < 256u && colorNum >= 1u && colorNum <= 254u)
+			{
+				out[cid] = static_cast<uint8_t>(colorNum);
+				anyValid = true;
+			}
+		}
+		return anyValid;
+	}
+
+	void ProbeUiCharacterDbCostumeCounts(const std::unordered_map<std::string, ResEntry>* resMap,
+	                                     const std::unordered_map<uint32_t, LsEntry>* lsMap)
+	{
+		std::lock_guard probeLk(g_probeMtx);
+		const uint64_t packSig = ComputeActiveGraphicPackSig();
+		if (g_uiCharDbProbed.load(std::memory_order_acquire) &&
+		    g_uiCharDbPackSig.load(std::memory_order_acquire) == packSig &&
+		    resMap == nullptr)
+			return;
+
+		std::array<uint8_t, 256> parsedCounts{};
+		bool ok = false;
+		static constexpr const char* kLooseCandidates[] = {
+			"/vol/content/patch/data(us_en)/param/ui/ui_character_db.bin",
+			"/vol/content/patch/data/param/ui/ui_character_db.bin",
+		};
+		for (const char* path : kLooseCandidates)
+		{
+			if (!fsc_doesFileExist(path))
+				continue;
+			auto blob = fsc_extractFile(path);
+			if (blob && !blob->empty() && ParseUiCharacterDbCostumeCounts(*blob, parsedCounts))
+			{
+				ok = true;
+				break;
+			}
+		}
+		if (!ok && resMap && lsMap)
+		{
+			std::vector<uint8_t> pack;
+			std::string packKey;
+			std::vector<uint8_t> db;
+			if (ReadResourceBlob(*resMap, *lsMap, "/param/ui/ui_character_db.bin",
+			                     "data/param/packed", pack, packKey, db) &&
+			    ParseUiCharacterDbCostumeCounts(db, parsedCounts))
+			{
+				ok = true;
+			}
+		}
+		if (ok)
+		{
+			std::lock_guard lk(g_mtx);
+			g_uiCharDbCostumeCounts = parsedCounts;
+		}
+		g_uiCharDbPackSig.store(packSig, std::memory_order_release);
+		g_uiCharDbProbed.store(true, std::memory_order_release);
 	}
 
 	void ExtractPaletteFromGame(const std::unordered_map<std::string, ResEntry>& resMap,
@@ -925,6 +1041,7 @@ namespace
 		Palette pal{};
 		ExtractPaletteFromGame(resMap, lsMap, pal);
 		ProbeCharaLmHeaderMetrics(&resMap, &lsMap);
+		ProbeUiCharacterDbCostumeCounts(&resMap, &lsMap);
 
 		size_t nFolk = 0, nGothicBody = 0, nGothicSmall = 0, nIcons = 0;
 		{
@@ -1058,6 +1175,21 @@ Smash4Online::CssChromePlan GetCssChromePlan() noexcept
 		ProbeCharaLmHeaderMetrics(nullptr, nullptr);
 	std::lock_guard lk(g_mtx);
 	return g_cssChromePlan;
+}
+
+uint8_t GetFighterCostumeCount(uint8_t fighterId) noexcept
+{
+	if (!g_uiCharDbProbed.load(std::memory_order_acquire) ||
+	    g_uiCharDbPackSig.load(std::memory_order_acquire) != ComputeActiveGraphicPackSig())
+		ProbeUiCharacterDbCostumeCounts(nullptr, nullptr);
+	uint8_t cnt = 0u;
+	{
+		std::lock_guard lk(g_mtx);
+		cnt = g_uiCharDbCostumeCounts[fighterId];
+	}
+	if (cnt >= 1u && cnt <= 254u)
+		return cnt;
+	return (fighterId == 39u) ? 16u : 8u;
 }
 
 Fonts GetFonts() noexcept

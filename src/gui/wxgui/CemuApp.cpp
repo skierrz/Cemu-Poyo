@@ -35,6 +35,7 @@
 #include "Cafe/TitleList/TitleList.h"
 #include "Cafe/TitleList/SaveList.h"
 #include "Cafe/CafeSystem.h"
+#include "Cafe/Online/OnlinePlugin.h"
 
 wxIMPLEMENT_APP_NO_MAIN(CemuApp);
 
@@ -470,11 +471,32 @@ int CemuApp::FilterEvent(wxEvent& event)
 	if(event.GetEventType() == wxEVT_KEY_DOWN)
 	{
 		const auto& key_event = (wxKeyEvent&)event;
-		g_window_info.set_keystate(fix_raw_keycode(key_event.GetRawKeyCode(), key_event.GetRawKeyFlags()), true);
+		const int wxCode = key_event.GetKeyCode();
+		const bool ctrl = key_event.ControlDown();
+		const bool shift = key_event.ShiftDown();
+		const bool alt = key_event.AltDown();
+		if (!g_window_info.debugger_focused && !g_window_info.chat_typing &&
+		    !ctrl && !alt && !key_event.MetaDown() &&
+		    OnlinePlugin::HasActiveChat())
+		{
+			const int chatKey = OnlinePlugin::GetChatHotkeyWxCode();
+			const int normCode = (wxCode >= 'a' && wxCode <= 'z') ? (wxCode - 'a' + 'A') : wxCode;
+			if (chatKey != 0 && normCode == chatKey)
+			{
+				OnlinePlugin::ActivateChat();
+				return Event_Processed;
+			}
+		}
+		g_window_info.push_imgui_key(wxCode, true, ctrl, shift, alt);
+		if (g_window_info.chat_typing)
+			g_window_info.set_keystatesup();
+		else
+			g_window_info.set_keystate(fix_raw_keycode(key_event.GetRawKeyCode(), key_event.GetRawKeyFlags()), true);
 	}
 	else if(event.GetEventType() == wxEVT_KEY_UP)
 	{
 		const auto& key_event = (wxKeyEvent&)event;
+		g_window_info.push_imgui_key(key_event.GetKeyCode(), false, key_event.ControlDown(), key_event.ShiftDown(), key_event.AltDown());
 		g_window_info.set_keystate(fix_raw_keycode(key_event.GetRawKeyCode(), key_event.GetRawKeyFlags()), false);
 	}
 	else if(event.GetEventType() == wxEVT_ACTIVATE_APP)

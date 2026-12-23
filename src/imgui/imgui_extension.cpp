@@ -194,6 +194,80 @@ void ImGui_UpdateWindowInformation(bool mainWindow)
 	bool padDown;
 	const auto pos = instance.get_left_down_mouse_info(&padDown);
 	io.MouseDown[0] = padDown != mainWindow && pos.has_value();
+
+	bool rPadDown = false;
+	const auto rPos = instance.get_right_down_mouse_info(&rPadDown);
+	io.MouseDown[1] = rPadDown != mainWindow && rPos.has_value();
+
+	if (mainWindow)
+	{
+		const float wheel = instance.m_mouse_wheel.exchange(0.0f);
+		if (wheel != 0.0f)
+			io.AddMouseWheelEvent(0.0f, wheel);
+	}
+
+	auto mapWxToImGuiKey = [](int k) -> ImGuiKey {
+		if (k >= 'A' && k <= 'Z')
+			return static_cast<ImGuiKey>(ImGuiKey_A + (k - 'A'));
+		if (k >= 'a' && k <= 'z')
+			return static_cast<ImGuiKey>(ImGuiKey_A + (k - 'a'));
+		if (k >= '0' && k <= '9')
+			return static_cast<ImGuiKey>(ImGuiKey_0 + (k - '0'));
+		switch (k)
+		{
+		case 8:   return ImGuiKey_Backspace;
+		case 9:   return ImGuiKey_Tab;
+		case 13:  return ImGuiKey_Enter;
+		case 27:  return ImGuiKey_Escape;
+		case 32:  return ImGuiKey_Space;
+		case 127: return ImGuiKey_Delete;
+		case 306: return ImGuiKey_LeftShift;   // WXK_SHIFT
+		case 307: return ImGuiKey_LeftAlt;     // WXK_ALT
+		case 308: return ImGuiKey_LeftCtrl;    // WXK_CONTROL
+		case 312: return ImGuiKey_End;         // WXK_END
+		case 313: return ImGuiKey_Home;        // WXK_HOME
+		case 314: return ImGuiKey_LeftArrow;   // WXK_LEFT
+		case 315: return ImGuiKey_UpArrow;     // WXK_UP
+		case 316: return ImGuiKey_RightArrow;  // WXK_RIGHT
+		case 317: return ImGuiKey_DownArrow;   // WXK_DOWN
+		case 322: return ImGuiKey_Insert;      // WXK_INSERT
+		case 366: return ImGuiKey_PageUp;      // WXK_PAGEUP
+		case 367: return ImGuiKey_PageDown;    // WXK_PAGEDOWN
+		case 370: return ImGuiKey_KeypadEnter; // WXK_NUMPAD_ENTER
+		case '-': return ImGuiKey_Minus;
+		case '=': return ImGuiKey_Equal;
+		case '[': return ImGuiKey_LeftBracket;
+		case ']': return ImGuiKey_RightBracket;
+		case '\\': return ImGuiKey_Backslash;
+		case ';': return ImGuiKey_Semicolon;
+		case '\'': return ImGuiKey_Apostrophe;
+		case ',': return ImGuiKey_Comma;
+		case '.': return ImGuiKey_Period;
+		case '/': return ImGuiKey_Slash;
+		case '`': return ImGuiKey_GraveAccent;
+		default:  return ImGuiKey_None;
+		}
+	};
+
+	std::vector<WindowSystem::WindowInfo::QueuedImGuiKey> queuedKeys;
+	windowInfo.drain_imgui_keys(queuedKeys);
+	for (const auto& ev : queuedKeys)
+	{
+		io.AddKeyEvent(ImGuiMod_Ctrl, ev.ctrl);
+		io.AddKeyEvent(ImGuiMod_Shift, ev.shift);
+		io.AddKeyEvent(ImGuiMod_Alt, ev.alt);
+		const ImGuiKey ik = mapWxToImGuiKey(ev.wxKeyCode);
+		if (ik != ImGuiKey_None)
+			io.AddKeyEvent(ik, ev.down);
+	}
+	std::vector<uint32_t> queuedChars;
+	windowInfo.drain_imgui_chars(queuedChars);
+	for (uint32_t cp : queuedChars)
+	{
+		if (cp >= 0x20u && cp != 0x7Fu)
+			io.AddInputCharacter(cp);
+	}
+
 	auto get_mapping = [&](uint32 key_code)
 	{
 		auto key = keyboard_mapping.find(key_code);
@@ -204,7 +278,8 @@ void ImGui_UpdateWindowInformation(bool mainWindow)
 		keyboard_mapping[key_code] = mapped_key;
 		return mapped_key;
 	};
-	windowInfo.iter_keystates([&](auto&& el){ io.AddKeyEvent(get_mapping(el.first), el.second); });
+	if (!windowInfo.chat_typing)
+		windowInfo.iter_keystates([&](auto&& el){ io.AddKeyEvent(get_mapping(el.first), el.second); });
 
 	// printf("%f %f %d\n", io.MousePos.x, io.MousePos.y, io.MouseDown[0]);
 

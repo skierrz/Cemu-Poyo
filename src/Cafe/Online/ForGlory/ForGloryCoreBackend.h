@@ -145,6 +145,7 @@ namespace ForGloryOnline::CoreBackend
 	BrawlOnlineCore::RankedRankInfo GetRankedRankInfo();
 
 	bool ChatSend(const std::string& text);
+	bool ChatInjectPeerMessage(const std::string& sender, const std::string& code, const std::string& text, int color);
 	BrawlOnlineCore::ChatViewSnapshot ChatGetView(uint64_t knownSerial, bool& changedOut);
 	void ChatAddNotice(const std::string& text);
 	void ChatLeaveMatchGroup();

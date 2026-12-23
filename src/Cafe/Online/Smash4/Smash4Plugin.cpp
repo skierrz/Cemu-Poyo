@@ -1,4 +1,5 @@
 #include "Cafe/Online/OnlinePlugin.h"
+#include "Cafe/Online/ForGlory/ForGloryOnlineChatUi.h"
 #include "Cafe/Online/Smash4/Smash4Online.h"
 #include "Cafe/Online/Smash4/Smash4OverlayUi.h"
 #include "Cafe/Rollback/Rollback.h"
@@ -625,6 +626,25 @@ namespace Smash4Online
 				return OnlinePlugin::HarnessResult::Ok;
 			}
 
+			if (cmd == "smash4_chat_open")
+			{
+				const bool open = GetBoolArg(args, "open", true);
+				SetChatForceOpen(open);
+				res["open"] = picojson::value(open);
+				return OnlinePlugin::HarnessResult::Ok;
+			}
+
+			if (cmd == "smash4_chat_inject_peer")
+			{
+				const std::string sender = GetStrArg(args, "sender", "Opponent");
+				const std::string code = GetStrArg(args, "code", "");
+				const std::string text = GetStrArg(args, "text", "");
+				const int color = static_cast<int>(GetNumArg(args, "color", 1.0));
+				const bool ok = InjectPeerChatMessage(sender, code, text, color);
+				res["injected"] = picojson::value(ok);
+				return OnlinePlugin::HarnessResult::Ok;
+			}
+
 			if (cmd == "smash4_play_replay")
 			{
 				const std::string path = GetStrArg(args, "path", "");
@@ -720,6 +740,27 @@ namespace Smash4Online
 				return Smash4Online::GetOverlayHudState().active;
 			}
 
+			bool HasActiveChat() const override
+			{
+				const auto s4 = Smash4Online::GetOverlayHudState();
+				return s4.active && (s4.chatActive || ForGloryOnline::OnlineChatUi::IsShown());
+			}
+
+			void ActivateChat() override
+			{
+				ForGloryOnline::OnlineChatUi::Activate();
+			}
+
+			int GetChatHotkeyWxCode() const override
+			{
+				return ForGloryOnline::OnlineChatUi::GetChatKeyWxCode();
+			}
+
+			bool IsChatTyping() const override
+			{
+				return ForGloryOnline::OnlineChatUi::IsTyping();
+			}
+
 			bool WantsOverlayRender(bool padView) const override
 			{
 				if (padView)
@@ -738,8 +779,7 @@ namespace Smash4Online
 					const uint8_t nHud = std::min<uint8_t>(s4.matchHudPlayerCount, 8u);
 					for (uint8_t i = 0u; i < nHud; ++i)
 					{
-						if (s4.matchHudPlayers[i].active &&
-						    (!s4.matchHudPlayers[i].displayName.empty() || !s4.matchHudPlayers[i].connectCode.empty()))
+						if (s4.matchHudPlayers[i].active && !s4.matchHudPlayers[i].displayName.empty())
 						{
 							showMatchHudNames = true;
 							break;
@@ -764,6 +804,8 @@ namespace Smash4Online
 				       s4.desyncDetectedInGame ||
 				       (s4.pauseQuitHintFrames > 0) ||
 				       showCodePrompt ||
+				       s4.chatActive ||
+				       ForGloryOnline::OnlineChatUi::IsShown() ||
 				       s4.quickChatOpen ||
 				       !s4.quickChatBanner.empty() ||
 				       !s4.recentChatLines.empty() ||

@@ -406,10 +406,22 @@ namespace BrawlOnlineCore
 	RankedRankInfo GetRankedRankInfo();
 
 	// ---- Wave 2: Chat & QuickChat Wire Transport (Online::Chat) ----
+	struct ChatMemberView
+	{
+		std::string uid;
+		std::string name;
+		std::string code;
+		bool isMe = false;
+		bool hasKey = true;
+		bool hidden = false;
+		int color = 0;
+	};
+
 	struct ChatMessageView
 	{
 		uint64_t id = 0;
 		uint8_t kind = 0; // 0=Message, 1=Own, 2=System
+		std::string uid;
 		std::string sender;
 		std::string text;
 		int color = 0;
@@ -420,11 +432,15 @@ namespace BrawlOnlineCore
 		bool active = false;
 		bool isRoom = false;
 		uint64_t serial = 0;
+		uint64_t lastMessageMs = 0;
+		std::string code;
 		std::string title;
+		std::vector<ChatMemberView> members;
 		std::vector<ChatMessageView> recentLines;
 	};
 
 	bool ChatSend(const std::string& text);
+	bool ChatInjectPeerMessage(const std::string& sender, const std::string& code, const std::string& text, int color);
 	ChatViewSnapshot ChatGetView(uint64_t knownSerial, bool& changedOut);
 	void ChatAddNotice(const std::string& text);
 	void ChatLeaveMatchGroup();

@@ -1,6 +1,7 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 #include <cmath>
 #if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "smash4_online/mii_sync.h"
 #include "smash4_online/nametag_filter.h"
 #include "smash4_online/replay_format.h"
@@ -124,6 +125,13 @@ namespace Smash4Online
 			o["customSpecialsEnabled"] = picojson::value(s.customSpecialsEnabled);
 			o["gcSlotMask"] = picojson::value(static_cast<double>(gcMask));
 			o["matchSeed"] = picojson::value(std::to_string(s.matchSeed));
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (IsForGloryMode())
+			{
+				const auto manifest = ForGloryOnline::CoreBackend::GetActiveManifestSha256();
+				o["manifestSha256"] = picojson::value(BytesToHex(manifest.data(), manifest.size()));
+			}
+#endif
 			picojson::array parr;
 			for (int i = 0; i < 4; ++i)
 			{

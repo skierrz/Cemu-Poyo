@@ -1,6 +1,8 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
+#include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
+#include "smash4_online/guest_layout.h"
 #include "smash4_online/mii_sync.h"
 #include "smash4_online/nametag_filter.h"
 #include "wiiunet/relay_client.h"
@@ -60,18 +62,31 @@ namespace Smash4Online::Detail
 	};
 	static_assert(sizeof(StageStrikePacket) == 64);
 
-	struct alignas(4) PreMatchPacket
+	struct PreMatchPacket
 	{
-		char magic[4];           // "S4MS"
+		alignas(4) char magic[4];           // "S4MS"
 		uint8_t version;         // 1
 		uint8_t slot;            // 0..7
 		uint8_t fighterId;
 		uint8_t costumeId;
 		uint8_t hasKeyConfig;
 		uint8_t stageVote;
-		uint8_t reserved[2];     // reserved[0]: controllerType (0=VPAD/Pro, 1=GC); reserved[1]: bit0=charPickLocked, bit1=isCharPickSync, bit2=hasMiiCompanion
+		uint8_t reserved[2];     // reserved[0]: bits 0..1=controllerType (0=VPAD/Pro, 1=GC), bits 2..7=handicapIdx (0..63); reserved[1]: bit0=charPickLocked, bit1=isCharPickSync, bit2=hasMiiCompanion, bit3=hasRoomRules, bit4=hasHandicapSync
 		uint8_t keyConfig[60];
 		char nametag[16];
+
+		static constexpr uint8_t PackCtrlAndHandicap(bool isGc, uint8_t handicapIdx) noexcept
+		{
+			return static_cast<uint8_t>((isGc ? 1u : 0u) | ((handicapIdx & 0x3Fu) << 2u));
+		}
+		static constexpr uint8_t UnpackCtrlType(uint8_t r0) noexcept
+		{
+			return static_cast<uint8_t>(r0 & 0x03u);
+		}
+		static constexpr uint8_t UnpackHandicapIdx(uint8_t r0) noexcept
+		{
+			return static_cast<uint8_t>((r0 >> 2u) & 0x3Fu);
+		}
 	};
 	static_assert(sizeof(PreMatchPacket) == 88);
 
@@ -1026,7 +1041,30 @@ namespace Smash4Online::Detail
 		localPkt.costumeId = setup.players[localPkt.slot].costumeId;
 		localPkt.hasKeyConfig = setup.players[localPkt.slot].hasKeyConfig ? 1u : 0u;
 		localPkt.stageVote = setup.stageId;
-		localPkt.reserved[0] = localIsGc ? 1u : 0u;
+		uint8_t localHandicapIdx = 0u;
+		{
+			uint8_t handicapMode = 0u;
+			uint16_t maxHandicapPct = 0u;
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (IsForGloryMode())
+				ForGloryOnline::Extensions::GetDefaultOnlineHandicapPolicy(handicapMode, maxHandicapPct);
+#endif
+			if (handicapMode == 2u && maxHandicapPct > 0u)
+			{
+				const uint32_t localCssSlot = (g_inRoomSessionMode && ho.localSlot >= 0 && ho.localSlot < 8)
+					? static_cast<uint32_t>(ho.localSlot)
+					: 0u;
+				const uint8_t rawIdx = ReadU8(kVaCssSelectionBlock + localCssSlot * kCssSlotStride + 0x18u + 0x00u);
+#if defined(ENABLE_4GLORY_PLUGIN)
+				localHandicapIdx = smash4_online::guest_layout::clamp_handicap_idx(rawIdx, maxHandicapPct);
+#else
+				localHandicapIdx = (rawIdx > 3u) ? 3u : rawIdx;
+#endif
+			}
+			setup.players[localPkt.slot].handicapIdx = localHandicapIdx;
+		}
+		localPkt.reserved[0] = PreMatchPacket::PackCtrlAndHandicap(localIsGc, localHandicapIdx);
+		localPkt.reserved[1] |= 0x10u; // bit4=hasHandicapSync
 		if (localPkt.hasKeyConfig)
 			std::memcpy(localPkt.keyConfig, setup.players[localPkt.slot].keyConfig.data(), 60);
 		{
@@ -1264,8 +1302,10 @@ namespace Smash4Online::Detail
 					if (rx.fighterId != 0xFF)
 						dst.fighterId = rx.fighterId;
 					dst.costumeId = rx.costumeId;
-					if (rx.reserved[0] == 1u && rx.slot < 8)
+					const uint8_t rxCtrl = PreMatchPacket::UnpackCtrlType(rx.reserved[0]);
+					if (rxCtrl == 1u && rx.slot < 8)
 						gcSlotMaskOut |= static_cast<uint8_t>(1u << rx.slot);
+					dst.handicapIdx = PreMatchPacket::UnpackHandicapIdx(rx.reserved[0]);
 					if ((rx.reserved[1] & 0x04u) != 0u || (dst.fighterId >= 1u && dst.fighterId <= 3u))
 						expectMii[rx.slot] = true;
 					if (rx.slot == 0u && localPkt.slot != 0u && (rx.reserved[1] & 0x08u) != 0u)

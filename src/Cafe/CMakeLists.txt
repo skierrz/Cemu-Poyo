@@ -143,6 +143,10 @@ add_library(CemuCafe
   Online/Smash4/Smash4Online.h
   Online/Smash4/Smash4OverlayUi.cpp
   Online/Smash4/Smash4OverlayUi.h
+  Online/ForGlory/ForGloryChatText.h
+  Online/ForGlory/ForGloryChatText.cpp
+  Online/ForGlory/ForGloryOnlineChatUi.h
+  Online/ForGlory/ForGloryOnlineChatUi.cpp
   Online/Smash4/Smash4PeerTransport.cpp
   Online/Smash4/Smash4Persistence.cpp
   Online/Smash4/Smash4Persistence.h

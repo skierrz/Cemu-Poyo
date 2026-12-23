@@ -134,7 +134,7 @@ namespace Smash4Online::Detail
 		Smash4Persistence::SavedCssPick saved{};
 		if (Smash4Persistence::LoadCssPick(onlineDir, uid, saved) && saved.fighterId != 0xFFu)
 		{
-			const uint8_t cid = saved.costumeId % CostumeCountForFighter(saved.fighterId);
+			const uint8_t cid = (saved.costumeId < 0xFFu) ? saved.costumeId : 0u;
 			std::lock_guard lk(g_mtx);
 			g_hasRememberedPick = true;
 			g_rememberedFighterId = saved.fighterId;
@@ -834,6 +834,7 @@ namespace Smash4Online::Detail
 			}
 		};
 
+		const auto cssMetrics = Smash4Theme::GetCssHeaderLayoutMetrics();
 		if (inRoom)
 		{
 			// 4-Panel Room CSS: 1 local hand cursor (P1), 4 player panels (type_1), native Online bg_2 header,
@@ -842,9 +843,11 @@ namespace Smash4Online::Detail
 			// preserves a standalone 2-line custom header button (Case A).
 			WriteBE32(cssThis + 0x154u, 1u); // 1 local cursor (P1 only!)
 			WriteBE32(cssThis + 0x158u, 4u); // 4 panels (Room slots 1-4)
-			PoyoBridge::CallGuest(ctx, 0x02047658u, cssThis, 1u); // btn_02 -> Teams mode toggle (hooked in 0x028AD898)
-			PoyoBridge::CallGuest(ctx, 0x020479C4u, cssThis);     // btn_03 -> native Smash 4 Rules (hooked in 0x02049DF0)
-			if (g_hasCssSetupStockStepper)
+			if (!cssMetrics.parsed || cssMetrics.hasBtn02)
+				PoyoBridge::CallGuest(ctx, 0x02047658u, cssThis, 1u); // btn_02 -> Teams mode toggle (hooked in 0x028AD898)
+			if (!cssMetrics.parsed || cssMetrics.hasBtn03)
+				PoyoBridge::CallGuest(ctx, 0x020479C4u, cssThis);     // btn_03 -> native Smash 4 Rules (hooked in 0x02049DF0)
+			if (g_hasCssSetupStockStepper && (!cssMetrics.parsed || cssMetrics.hasStockStepper))
 				PoyoBridge::CallGuest(ctx, kVaCssSetupStockStepper, cssThis); // btn_04/05/06 -> native Stock < N > stepper
 			if (cssChromePlan.useNativeBtn08)
 			{
@@ -898,9 +901,11 @@ namespace Smash4Online::Detail
 			WriteBE32(cssThis + 0x154u, 1u); // 1 local cursor (P1 only!)
 			WriteBE32(cssThis + 0x158u, 2u); // 2 panels (P1 + P2 Opponent)
 			WriteU8(cssThis + 0x360u, 1u);
-			PoyoBridge::CallGuest(ctx, 0x02047658u, cssThis, 1u); // vibrant red btn_02 (locked non-clickable below)
-			PoyoBridge::CallGuest(ctx, 0x020479C4u, cssThis);     // btn_03 (dimmed read-only below)
-			if (g_hasCssSetupStockStepper)
+			if (!cssMetrics.parsed || cssMetrics.hasBtn02)
+				PoyoBridge::CallGuest(ctx, 0x02047658u, cssThis, 1u); // vibrant red btn_02 (locked non-clickable below)
+			if (!cssMetrics.parsed || cssMetrics.hasBtn03)
+				PoyoBridge::CallGuest(ctx, 0x020479C4u, cssThis);     // btn_03 (dimmed read-only below)
+			if (g_hasCssSetupStockStepper && (!cssMetrics.parsed || cssMetrics.hasStockStepper))
 				PoyoBridge::CallGuest(ctx, kVaCssSetupStockStepper, cssThis); // btn_06 read-only stock count (< > hidden below)
 			if (cssChromePlan.useNativeBtn08)
 			{

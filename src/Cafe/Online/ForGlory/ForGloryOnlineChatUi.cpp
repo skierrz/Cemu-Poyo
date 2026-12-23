@@ -1,0 +1,1952 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "Cafe/Online/ForGlory/ForGloryOnlineChatUi.h"
+#include "Cafe/Online/ForGlory/ForGloryChatText.h"
+
+#include "imgui/imgui_extension.h"
+
+#include <imgui.h>
+#include <imgui_internal.h>
+
+#include <fmt/format.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <cfloat>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+namespace ForGloryOnline::OnlineChatUi
+{
+namespace
+{
+	constexpr float kFadedAlpha = 0.35f;
+	constexpr uint64_t kFadeAfterMs = 8000;
+	constexpr uint64_t kNoticeMs = 3000;
+	constexpr int kGeometryVersion = 2;
+	constexpr int kGeometryUnit = 10000;
+	constexpr int kRefocusFrames = 4;
+	constexpr const char* kWindowId = "###OnlineChat";
+
+	// BrawlOnline port colors (P1 red, P2 blue, P3 yellow, P4 green).
+	constexpr std::array<ImU32, 4> kNameColors = {
+		IM_COL32(255, 110, 110, 255),
+		IM_COL32(110, 160, 255, 255),
+		IM_COL32(245, 215, 90, 255),
+		IM_COL32(110, 215, 120, 255),
+	};
+	constexpr ImU32 kSystemColor = IM_COL32(170, 170, 180, 255);
+	constexpr ImU32 kSpoilerColor = IM_COL32(58, 60, 68, 255);
+	constexpr ImU32 kSpoilerHoverColor = IM_COL32(78, 80, 90, 255);
+
+	constexpr float kFontBasePx = 17.5f;
+	constexpr float kFontBaseHeight = 720.0f;
+	constexpr float kFontGrowth = 0.25f;
+	constexpr float kMinFontPx = 15.0f;
+	constexpr float kMaxFontPx = 26.0f;
+	constexpr std::array<int, 9> kTextSizeSteps = { 70, 80, 90, 100, 110, 125, 150, 175, 200 };
+
+#ifdef __APPLE__
+	constexpr const char* kShortcutPrefix = "Cmd+";
+#else
+	constexpr const char* kShortcutPrefix = "Ctrl+";
+#endif
+
+	uint64_t NowSteadyMs() noexcept
+	{
+		return static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count());
+	}
+
+	ImU32 ColorOf(int color) noexcept
+	{
+		return kNameColors[static_cast<size_t>(color < 0 ? 0 : color) % kNameColors.size()];
+	}
+
+	ImU32 FadeColor(ImU32 col, float alpha) noexcept
+	{
+		const float a = static_cast<float>((col >> IM_COL32_A_SHIFT) & 0xFFu) * std::clamp(alpha, 0.0f, 1.0f);
+		return (col & ~IM_COL32_A_MASK) | (static_cast<ImU32>(a + 0.5f) << IM_COL32_A_SHIFT);
+	}
+
+	// ---- Lightweight INI config persistence (<onlineDir>/chat-ui.ini) ----
+	std::mutex g_cfgMtx;
+	std::filesystem::path g_cfgPath;
+	int g_cfgTextSize = 100;
+	std::string g_cfgWindow;
+	bool g_cfgDisableChat = false;
+	std::string g_cfgChatKey = "T";
+
+	std::string TrimAscii(std::string s)
+	{
+		while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n'))
+			s.erase(s.begin());
+		while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
+			s.pop_back();
+		return s;
+	}
+
+	void SaveConfigLocked()
+	{
+		if (g_cfgPath.empty())
+			return;
+		std::error_code ec;
+		std::filesystem::create_directories(g_cfgPath.parent_path(), ec);
+		std::ofstream f(g_cfgPath, std::ios::trunc);
+		if (!f)
+			return;
+		f << "[Online]\n";
+		f << "ChatTextSize = " << g_cfgTextSize << "\n";
+		f << "ChatWindow = " << g_cfgWindow << "\n";
+		f << "DisableChat = " << (g_cfgDisableChat ? "true" : "false") << "\n";
+		f << "ChatKey = " << g_cfgChatKey << "\n";
+	}
+
+	void LoadConfigLocked()
+	{
+		if (g_cfgPath.empty())
+			return;
+		std::ifstream f(g_cfgPath);
+		if (!f)
+			return;
+		std::string line;
+		while (std::getline(f, line))
+		{
+			const std::string t = TrimAscii(line);
+			if (t.empty() || t[0] == '#' || t[0] == ';' || t[0] == '[')
+				continue;
+			const size_t eq = t.find('=');
+			if (eq == std::string::npos)
+				continue;
+			const std::string k = TrimAscii(t.substr(0, eq));
+			const std::string v = TrimAscii(t.substr(eq + 1));
+			if (k == "ChatTextSize")
+				g_cfgTextSize = std::clamp(std::atoi(v.c_str()), kTextSizeSteps.front(), kTextSizeSteps.back());
+			else if (k == "ChatWindow")
+				g_cfgWindow = v;
+			else if (k == "DisableChat")
+				g_cfgDisableChat = (v == "1" || v == "true" || v == "True" || v == "TRUE");
+			else if (k == "ChatKey" && !v.empty())
+				g_cfgChatKey = v;
+		}
+	}
+
+	int TextSizePercent()
+	{
+		std::lock_guard lk(g_cfgMtx);
+		return std::clamp(g_cfgTextSize, kTextSizeSteps.front(), kTextSizeSteps.back());
+	}
+
+	int NextTextSize(int percent, bool up)
+	{
+		if (up)
+		{
+			const auto it = std::upper_bound(kTextSizeSteps.begin(), kTextSizeSteps.end(), percent);
+			return it == kTextSizeSteps.end() ? kTextSizeSteps.back() : *it;
+		}
+		const auto it = std::lower_bound(kTextSizeSteps.begin(), kTextSizeSteps.end(), percent);
+		return it == kTextSizeSteps.begin() ? kTextSizeSteps.front() : *std::prev(it);
+	}
+
+	void SetTextSize(int percent)
+	{
+		std::lock_guard lk(g_cfgMtx);
+		g_cfgTextSize = std::clamp(percent, kTextSizeSteps.front(), kTextSizeSteps.back());
+		SaveConfigLocked();
+	}
+
+	// ---- Win32 Clipboard integration for ImGui 1.89.5 ----
+	std::string g_clipCache;
+
+	const char* Win32GetClipboardText(void*)
+	{
+		g_clipCache.clear();
+#if defined(_WIN32)
+		if (!::OpenClipboard(nullptr))
+			return g_clipCache.c_str();
+		HANDLE h = ::GetClipboardData(CF_UNICODETEXT);
+		if (h)
+		{
+			const wchar_t* ws = static_cast<const wchar_t*>(::GlobalLock(h));
+			if (ws)
+			{
+				const int len = ::WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+				if (len > 1)
+				{
+					g_clipCache.resize(static_cast<size_t>(len - 1));
+					::WideCharToMultiByte(CP_UTF8, 0, ws, -1, g_clipCache.data(), len, nullptr, nullptr);
+				}
+				::GlobalUnlock(h);
+			}
+		}
+		::CloseClipboard();
+#endif
+		return g_clipCache.c_str();
+	}
+
+	void Win32SetClipboardText(void*, const char* text)
+	{
+#if defined(_WIN32)
+		if (!text)
+			text = "";
+		const int wlen = ::MultiByteToWideChar(CP_UTF8, 0, text, -1, nullptr, 0);
+		if (wlen <= 0)
+			return;
+		HGLOBAL h = ::GlobalAlloc(GMEM_MOVEABLE, static_cast<size_t>(wlen) * sizeof(wchar_t));
+		if (!h)
+			return;
+		wchar_t* dst = static_cast<wchar_t*>(::GlobalLock(h));
+		if (!dst)
+		{
+			::GlobalFree(h);
+			return;
+		}
+		::MultiByteToWideChar(CP_UTF8, 0, text, -1, dst, wlen);
+		::GlobalUnlock(h);
+		if (::OpenClipboard(nullptr))
+		{
+			::EmptyClipboard();
+			if (!::SetClipboardData(CF_UNICODETEXT, h))
+				::GlobalFree(h);
+			::CloseClipboard();
+		}
+		else
+		{
+			::GlobalFree(h);
+		}
+#else
+		(void)text;
+#endif
+	}
+
+	void EnsureClipboardInstalled()
+	{
+		ImGuiIO& io = ImGui::GetIO();
+		if (io.GetClipboardTextFn != &Win32GetClipboardText)
+		{
+			io.GetClipboardTextFn = &Win32GetClipboardText;
+			io.SetClipboardTextFn = &Win32SetClipboardText;
+		}
+	}
+
+	// ---- Hotkey state ----
+	std::mutex g_keyMtx;
+	std::string g_keyLabel = "T";
+	std::atomic<int> g_chatKeyWxCode{ 'T' };
+	std::atomic<bool> g_activate{ false };
+	std::atomic<int> g_forceOpenReq{ 0 }; // 0=none, 1=force open, -1=force collapse
+	std::atomic<bool> g_typing{ false };
+	std::atomic<bool> g_linesShown{ false };
+	std::atomic<bool> g_shown{ false };
+
+	struct Geometry
+	{
+		ImVec2 pos{};
+		ImVec2 size{};
+		bool collapsed = false;
+	};
+
+	enum class Edit : uint8_t
+	{
+		None = 0,
+		Cut,
+		Paste,
+		SelectAll,
+		Restore,
+		End,
+	};
+
+	struct SelPoint
+	{
+		uint64_t id = 0;
+		size_t offset = 0;
+	};
+
+	struct Run
+	{
+		size_t line = 0;
+		size_t offset = 0;
+		std::string text;
+		ImVec2 pos{};
+		float width = 0.0f;
+	};
+
+	struct UiState
+	{
+		std::set<uint64_t> revealed;
+		std::set<std::string> localHiddenUids;
+		std::array<char, ChatText::kMaxMessageBytes + 1> input{};
+		bool focusInput = false;
+		int refocusFrames = 0;
+		bool wasTyping = false;
+		bool hovered = false;
+		bool atBottom = true;
+		bool scrollToBottom = false;
+		uint64_t newestLine = 0;
+
+		bool deleteWord = false;
+		Edit edit = Edit::None;
+		int selStart = 0;
+		int selEnd = 0;
+		bool menuWasTyping = false;
+
+		bool placed = false;
+		ImVec2 display{};
+		Geometry applied{};
+		bool interacting = false;
+
+		bool drawnCollapsed = false;
+		bool peek = false;
+		bool foldBack = false;
+		uint64_t readUpTo = 0;
+
+		uint64_t groupNumber = 0;
+		bool allIgnored = false;
+		bool collapse = false;
+		bool expand = false;
+		bool autoCollapsed = false;
+
+		bool openMenu = false;
+		std::string menuUid;
+		bool confirmReport = false;
+		ImGuiID namePressId = 0;
+		int namePressButton = -1;
+
+		std::optional<SelPoint> selAnchor;
+		SelPoint selHead{};
+		bool selecting = false;
+		bool selectingChars = false;
+		uint64_t menuLine = 0;
+		std::vector<Run> runs;
+
+		std::string notice;
+		uint64_t noticeUntil = 0;
+	};
+
+	UiState s;
+
+	void SetNotice(std::string text)
+	{
+		s.notice = std::move(text);
+		s.noticeUntil = NowSteadyMs() + kNoticeMs;
+	}
+
+	float FontPx(float safeH, float scale) noexcept
+	{
+		const float dpi = scale > 0.0f ? scale : 1.0f;
+		const float logicalH = std::max(safeH / dpi, 1.0f);
+		return dpi * std::clamp(kFontBasePx * std::pow(logicalH / kFontBaseHeight, kFontGrowth),
+			kMinFontPx, kMaxFontPx);
+	}
+
+	std::optional<Geometry> LoadGeometry(ImVec2 display)
+	{
+		std::string text;
+		{
+			std::lock_guard lk(g_cfgMtx);
+			text = g_cfgWindow;
+		}
+		int version = 0, x = 0, y = 0, w = 0, h = 0, c = 0;
+		if (text.size() > 64 ||
+		    std::sscanf(text.c_str(), "%d %d %d %d %d %d", &version, &x, &y, &w, &h, &c) != 6 ||
+		    version != kGeometryVersion)
+			return std::nullopt;
+		auto inRange = [](int v) { return v >= 0 && v <= kGeometryUnit; };
+		if (!inRange(x) || !inRange(y) || !inRange(w) || !inRange(h) ||
+		    w < kGeometryUnit / 50 || h < kGeometryUnit / 50)
+			return std::nullopt;
+		auto frac = [](int v, float total) { return static_cast<float>(v) * total / static_cast<float>(kGeometryUnit); };
+		return Geometry{ { frac(x, display.x), frac(y, display.y) },
+			             { frac(w, display.x), frac(h, display.y) }, c != 0 };
+	}
+
+	void SaveGeometry(const Geometry& g, ImVec2 display)
+	{
+		if (display.x <= 0.0f || display.y <= 0.0f)
+			return;
+		auto unit = [](float v, float total) {
+			return std::clamp(static_cast<int>(v / total * static_cast<float>(kGeometryUnit) + 0.5f), 0, kGeometryUnit);
+		};
+		std::lock_guard lk(g_cfgMtx);
+		g_cfgWindow = fmt::format("{} {} {} {} {} {}", kGeometryVersion,
+			unit(g.pos.x, display.x), unit(g.pos.y, display.y),
+			unit(g.size.x, display.x), unit(g.size.y, display.y), g.collapsed ? 1 : 0);
+		SaveConfigLocked();
+	}
+
+	Geometry ClampGeometry(Geometry g, const FrameInput& f, float fontPx) noexcept
+	{
+		const float minW = std::min(10.0f * fontPx, std::max(1.0f, f.safeW));
+		const float minH = std::min(6.0f * fontPx, std::max(1.0f, f.safeH));
+		const float maxW = std::max(minW, f.safeW);
+		const float maxH = std::max(minH, f.safeH);
+		g.size.x = std::clamp(g.size.x, minW, maxW);
+		g.size.y = std::clamp(g.size.y, minH, maxH);
+		const float maxX = std::max(f.safeX, f.safeX + f.safeW - g.size.x);
+		const float maxY = std::max(f.safeY, f.safeY + f.safeH - g.size.y);
+		g.pos.x = std::clamp(g.pos.x, f.safeX, maxX);
+		g.pos.y = std::clamp(g.pos.y, f.safeY, maxY);
+		return g;
+	}
+
+	Geometry DefaultGeometry(const FrameInput& f, float fontPx) noexcept
+	{
+		Geometry g{};
+		g.pos = { f.safeX + 12.0f * f.scale, f.safeY + 12.0f * f.scale };
+		g.size = { std::min(25.0f * fontPx, f.safeW * 0.38f), std::min(13.0f * fontPx, f.safeH * 0.38f) };
+		g.collapsed = false;
+		return ClampGeometry(g, f, fontPx);
+	}
+
+	bool Differs(const Geometry& a, const Geometry& b) noexcept
+	{
+		auto apart = [](float x, float y) { return std::abs(x - y) > 1.0f; };
+		return apart(a.pos.x, b.pos.x) || apart(a.pos.y, b.pos.y) ||
+		       apart(a.size.x, b.size.x) || apart(a.size.y, b.size.y) ||
+		       a.collapsed != b.collapsed;
+	}
+
+	const MemberInfo* FindMember(const FrameInput& f, std::string_view uid) noexcept
+	{
+		for (const auto& m : f.members)
+		{
+			if (m.uid == uid)
+				return &m;
+		}
+		return nullptr;
+	}
+
+	bool IsUidHidden(const FrameInput& f, const std::string& uid)
+	{
+		if (const auto* m = FindMember(f, uid))
+		{
+			if (m->hidden)
+				return true;
+		}
+		if (f.isHiddenFn && f.isHiddenFn(uid))
+			return true;
+		return s.localHiddenUids.contains(uid);
+	}
+
+	bool AllOthersIgnored(const FrameInput& f)
+	{
+		bool anyone = false;
+		for (const auto& m : f.members)
+		{
+			if (m.isMe)
+				continue;
+			if (!IsUidHidden(f, m.uid))
+				return false;
+			anyone = true;
+		}
+		return anyone;
+	}
+
+	int UnreadCount(const FrameInput& f)
+	{
+		int unread = 0;
+		for (auto it = f.lines.rbegin(); it != f.lines.rend() && it->id > s.readUpTo; ++it)
+		{
+			if (it->kind != 0u)
+				continue;
+			if (!IsUidHidden(f, it->uid))
+				++unread;
+		}
+		return unread;
+	}
+
+	std::string MakeTitle(int unread)
+	{
+		std::string key;
+		{
+			std::lock_guard lk(g_keyMtx);
+			key = g_keyLabel;
+		}
+		std::string title = key.empty() ? "Chat" : fmt::format("Chat ({})", key);
+		if (unread > 0)
+			title += fmt::format(" - {} unread", unread);
+		return title;
+	}
+
+	bool ControlKeyDown() noexcept
+	{
+		const ImGuiIO& io = ImGui::GetIO();
+		return io.ConfigMacOSXBehaviors ? io.KeySuper : io.KeyCtrl;
+	}
+
+	// ---- Exact BrawlOnline Quick-Chat 4-Way D-Pad Compass ----
+	struct WrappedQc
+	{
+		std::vector<std::pair<const char*, const char*>> lines;
+		float w = 0.0f;
+		float h = 0.0f;
+	};
+
+	WrappedQc WrapQc(ImFont* font, float size, const std::string& text, float maxW, float lineH)
+	{
+		WrappedQc out;
+		if (!font || text.empty())
+			return out;
+		const float fontScale = (font->FontSize > 0.0f) ? (size / font->FontSize) : 1.0f;
+		const char* p = text.data();
+		const char* const end = p + text.size();
+		while (p < end)
+		{
+			const char* e = font->CalcWordWrapPositionA(fontScale, p, end, std::max(8.0f, maxW));
+			if (e <= p)
+			{
+				size_t step = 1;
+				const unsigned char b = static_cast<unsigned char>(*p);
+				if ((b & 0xE0u) == 0xC0u) step = 2;
+				else if ((b & 0xF0u) == 0xE0u) step = 3;
+				else if ((b & 0xF8u) == 0xF0u) step = 4;
+				e = p + std::min(step, static_cast<size_t>(end - p));
+			}
+			const char* lineEnd = e;
+			while (lineEnd > p && lineEnd[-1] == ' ')
+				--lineEnd;
+			out.w = std::max(out.w, font->CalcTextSizeA(size, FLT_MAX, 0.0f, p, lineEnd).x);
+			out.lines.emplace_back(p, lineEnd);
+			p = e;
+			while (p < end && *p == ' ')
+				++p;
+		}
+		out.h = static_cast<float>(out.lines.size()) * lineH;
+		return out;
+	}
+
+	void DrawQuickChatCompass(const FrameInput& f, ImFont* font, float fontPx)
+	{
+		const auto& qc = f.quickChat;
+		if (!qc.open || !font)
+			return;
+		constexpr float kTextScale = 1.35f;
+		constexpr float kArm = 1.05f;
+		constexpr float kPad = 1.0f;
+		constexpr float kGap = 0.8f;
+		constexpr float kSideMax = 10.5f;
+		constexpr float kUpDownMin = 20.0f;
+		constexpr float kMaxWidth = 40.0f;
+		constexpr uint64_t kAppearMs = 120;
+
+		const uint64_t nowMs = qc.nowMs ? qc.nowMs : NowSteadyMs();
+		const uint64_t elapsed = (nowMs >= qc.sinceMs) ? (nowMs - qc.sinceMs) : 0u;
+		const float alpha = std::min(1.0f, static_cast<float>(elapsed) / static_cast<float>(kAppearMs));
+
+		ImDrawList* dl = ImGui::GetForegroundDrawList();
+		const float cx = f.safeX + f.safeW * 0.5f;
+		const float cy = f.safeY + f.safeH * 0.5f;
+		const float t = std::round(fontPx * kTextScale);
+		const float lineH = std::ceil(font->CalcTextSizeA(t, FLT_MAX, 0.0f, "Ag").y);
+		const float arm = std::round(kArm * t);
+		const float dpad = 3.0f * arm;
+		const float pad = kPad * t;
+		const float gap = kGap * t;
+		const float maxW = std::min(f.safeW * 0.78f, kMaxWidth * t);
+		const float sideMax = std::max(4.0f * t, std::min(kSideMax * t, (maxW - 2.0f * pad - dpad - 2.0f * gap) * 0.5f));
+
+		// Directions: 0=Up, 1=Right, 2=Down, 3=Left
+		std::array<WrappedQc, 4> w;
+		w[3] = WrapQc(font, t, qc.groupPhrases[3], sideMax, lineH);
+		w[1] = WrapQc(font, t, qc.groupPhrases[1], sideMax, lineH);
+		const float dash = 1.2f * t;
+		const float sideW = std::max({ w[3].w, w[1].w, dash });
+		const float middleW = 2.0f * sideW + 2.0f * gap + dpad;
+		const float upDownMax = std::max(middleW, std::min(maxW - 2.0f * pad, kUpDownMin * t));
+		w[0] = WrapQc(font, t, qc.groupPhrases[0], upDownMax, lineH);
+		w[2] = WrapQc(font, t, qc.groupPhrases[2], upDownMax, lineH);
+
+		const float noticeT = std::round(t * 0.85f);
+		const float noticeLineH = std::ceil(font->CalcTextSizeA(noticeT, FLT_MAX, 0.0f, "Ag").y);
+		const float innerW = std::max({ middleW, w[0].w, w[2].w });
+		const WrappedQc noticeW = WrapQc(font, noticeT, qc.errorNotice, innerW, noticeLineH);
+
+		const float upH = std::max(w[0].h, lineH);
+		const float downH = std::max(w[2].h, lineH);
+		const float middleH = std::max({ dpad, w[3].h, w[1].h });
+		const float timerH = std::max(2.0f * f.scale, std::round(0.12f * t));
+		float innerH = upH + gap + middleH + gap + downH;
+		if (!qc.errorNotice.empty())
+			innerH += gap * 0.8f + noticeW.h;
+
+		const float panelW = std::ceil(innerW + 2.0f * pad);
+		const float panelH = std::ceil(innerH + 2.0f * pad);
+		const float x0 = std::clamp(std::round(cx - panelW * 0.5f), f.safeX, std::max(f.safeX, f.safeX + f.safeW - panelW));
+		const float y0 = std::clamp(std::round(cy - panelH * 0.5f), f.safeY, std::max(f.safeY, f.safeY + f.safeH - panelH));
+		const float x1 = x0 + panelW;
+		const float y1 = y0 + panelH;
+		const float radius = std::round(0.55f * t);
+
+		for (int i = 3; i >= 1; --i)
+		{
+			const float grow = static_cast<float>(i) * 2.0f * f.scale;
+			dl->AddRectFilled(ImVec2(x0 - grow, y0 - grow + 2.0f * f.scale),
+				ImVec2(x1 + grow, y1 + grow + 2.0f * f.scale),
+				FadeColor(IM_COL32(0, 0, 0, 40), alpha), radius + grow);
+		}
+		dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), FadeColor(IM_COL32(17, 18, 23, 238), alpha), radius);
+		dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), FadeColor(IM_COL32(255, 255, 255, 26), alpha), radius, 0, std::max(1.0f, f.scale));
+
+		const float gx = std::round(x0 + pad + innerW * 0.5f);
+		const float gy = std::round(y0 + pad + upH + gap + middleH * 0.5f);
+		const float h = arm * 0.5f;
+		const float big = arm * 1.5f;
+		const float rnd = std::round(0.22f * arm);
+		const ImU32 armCol = FadeColor(IM_COL32(64, 68, 80, 255), alpha);
+		const ImU32 accent = ColorOf(qc.portSlot);
+		dl->AddRectFilled(ImVec2(gx - h, gy - big), ImVec2(gx + h, gy + big), armCol, rnd);
+		dl->AddRectFilled(ImVec2(gx - big, gy - h), ImVec2(gx + big, gy + h), armCol, rnd);
+
+		struct ArmDesc { ImVec2 a, b; ImDrawFlags corners; ImVec2 dir; };
+		const std::array<ArmDesc, 4> arms = {{
+			{ { gx - h, gy - big }, { gx + h, gy - h }, ImDrawFlags_RoundCornersTop, { 0, -1 } },
+			{ { gx + h, gy - h }, { gx + big, gy + h }, ImDrawFlags_RoundCornersRight, { 1, 0 } },
+			{ { gx - h, gy + h }, { gx + h, gy + big }, ImDrawFlags_RoundCornersBottom, { 0, 1 } },
+			{ { gx - big, gy - h }, { gx - h, gy + h }, ImDrawFlags_RoundCornersLeft, { -1, 0 } },
+		}};
+		const float notch = 0.3f * arm;
+		for (int d = 0; d < 4; ++d)
+		{
+			const auto& a = arms[static_cast<size_t>(d)];
+			const bool lit = (d == qc.group);
+			if (lit)
+				dl->AddRectFilled(a.a, a.b, FadeColor(accent, alpha), rnd, a.corners);
+			const ImVec2 c((a.a.x + a.b.x) * 0.5f + a.dir.x * 0.08f * arm,
+				(a.a.y + a.b.y) * 0.5f + a.dir.y * 0.08f * arm);
+			const ImVec2 tip(c.x + a.dir.x * notch * 0.6f, c.y + a.dir.y * notch * 0.6f);
+			const ImVec2 side(-a.dir.y * notch * 0.7f, a.dir.x * notch * 0.7f);
+			const ImVec2 base(c.x - a.dir.x * notch * 0.4f, c.y - a.dir.y * notch * 0.4f);
+			dl->AddTriangleFilled(tip,
+				ImVec2(base.x + side.x, base.y + side.y),
+				ImVec2(base.x - side.x, base.y - side.y),
+				FadeColor(lit ? IM_COL32(17, 18, 23, 220) : IM_COL32(150, 155, 172, 255), alpha));
+		}
+		dl->AddCircleFilled(ImVec2(gx, gy), 0.2f * arm, FadeColor(IM_COL32(44, 47, 56, 255), alpha));
+
+		auto drawLines = [&](const WrappedQc& wt, float x, float top, float lh, int align, float sz, ImU32 col) {
+			float y = top;
+			for (const auto& [b, e] : wt.lines)
+			{
+				const float lw = font->CalcTextSizeA(sz, FLT_MAX, 0.0f, b, e).x;
+				const float lx = (align == 0) ? x : (align == 1 ? x - lw * 0.5f : x - lw);
+				dl->AddText(font, sz, ImVec2(std::round(lx), std::round(y)), col, b, e);
+				y += lh;
+			}
+		};
+
+		struct Place { float x, top; int align; }; // 0=left, 1=center, 2=right
+		const std::array<Place, 4> places = {{
+			{ gx, y0 + pad + upH - std::max(w[0].h, lineH), 1 },
+			{ gx + big + gap, gy - std::max(w[1].h, lineH) * 0.5f, 0 },
+			{ gx, y0 + pad + upH + gap + middleH + gap, 1 },
+			{ gx - big - gap, gy - std::max(w[3].h, lineH) * 0.5f, 2 },
+		}};
+		const ImU32 textCol = FadeColor(IM_COL32(236, 238, 244, 255), alpha);
+		const ImU32 dashCol = FadeColor(IM_COL32(86, 90, 104, 255), alpha);
+		for (int d = 0; d < 4; ++d)
+		{
+			const auto& pl = places[static_cast<size_t>(d)];
+			const auto& m = w[static_cast<size_t>(d)];
+			if (m.lines.empty())
+			{
+				const float dx = (pl.align == 0) ? pl.x : (pl.align == 1 ? pl.x - dash * 0.5f : pl.x - dash);
+				const float dy = std::round(pl.top + lineH * 0.5f);
+				const float thick = std::max(2.0f * f.scale, std::round(0.1f * t));
+				dl->AddRectFilled(ImVec2(dx, dy - thick * 0.5f), ImVec2(dx + dash, dy + thick * 0.5f), dashCol, thick * 0.5f);
+				continue;
+			}
+			drawLines(m, pl.x, pl.top, lineH, pl.align, t, textCol);
+		}
+		if (!qc.errorNotice.empty())
+		{
+			const float top = y0 + pad + upH + gap + middleH + gap + downH + gap * 0.8f;
+			drawLines(noticeW, gx, top, noticeLineH, 1, noticeT, FadeColor(IM_COL32(255, 176, 128, 255), alpha));
+		}
+
+		// Remaining-time progress bar at bottom of panel
+		const uint64_t openMs = qc.openMs ? qc.openMs : 3000u;
+		const uint64_t sinceLast = (nowMs >= qc.lastPressMs) ? (nowMs - qc.lastPressMs) : 0u;
+		const float fill = std::clamp(1.0f - static_cast<float>(sinceLast) / static_cast<float>(openMs), 0.0f, 1.0f);
+		const float left = x0 + radius;
+		const float right = x1 - radius;
+		const float ty = y1 - timerH * 1.5f;
+		const float mid = (left + right) * 0.5f;
+		const float half = (right - left) * 0.5f * fill;
+		dl->AddRectFilled(ImVec2(mid - half, ty - timerH * 0.5f), ImVec2(mid + half, ty + timerH * 0.5f),
+			FadeColor(accent, alpha * 0.85f), timerH * 0.5f);
+	}
+
+	// ---- Chat window drawing helpers ----
+	void DrawTextSizeItems()
+	{
+		const int percent = TextSizePercent();
+		ImGui::PushItemFlag(ImGuiItemFlags_SelectableDontClosePopup, true);
+		if (ImGui::MenuItem("Increase font size", nullptr, false, percent < kTextSizeSteps.back()))
+			SetTextSize(NextTextSize(percent, true));
+		if (ImGui::MenuItem("Decrease font size", nullptr, false, percent > kTextSizeSteps.front()))
+			SetTextSize(NextTextSize(percent, false));
+		if (ImGui::MenuItem(fmt::format("Reset font size ({}%)", percent).c_str(), nullptr, false, percent != 100))
+			SetTextSize(100);
+		ImGui::PopItemFlag();
+	}
+
+	void NameButton(std::string_view text, ImU32 color, const std::string& uid, bool clickable,
+	                float yOffset = 0.0f, std::optional<size_t> line = std::nullopt)
+	{
+		const ImVec2 size = ImGui::CalcTextSize(text.data(), text.data() + text.size());
+		ImVec2 pos = ImGui::GetCursorScreenPos();
+		ImGui::InvisibleButton("##name", ImVec2(std::max(size.x, 1.0f), size.y + yOffset),
+			ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
+		const ImGuiID id = ImGui::GetItemID();
+		const bool hovered = clickable && !s.selecting &&
+		                     ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem |
+		                                          ImGuiHoveredFlags_AllowWhenBlockedByPopup);
+		bool clicked = false;
+		for (const ImGuiMouseButton button : { ImGuiMouseButton_Left, ImGuiMouseButton_Right })
+		{
+			if (hovered && ImGui::IsMouseClicked(button))
+			{
+				s.namePressId = id;
+				s.namePressButton = button;
+			}
+			if (s.namePressId == id && s.namePressButton == button && ImGui::IsMouseReleased(button))
+			{
+				s.namePressId = 0;
+				clicked = hovered;
+			}
+		}
+		pos.y += yOffset;
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		const ImU32 col = ImGui::GetColorU32(color);
+		draw->AddText(pos, col, text.data(), text.data() + text.size());
+		if (line)
+		{
+			const float width = ImGui::GetFont()
+				->CalcTextSizeA(ImGui::GetFontSize(), FLT_MAX, 0.0f, text.data(), text.data() + text.size()).x;
+			s.runs.push_back({ *line, 0, std::string(text), pos, width });
+		}
+		if (hovered)
+			draw->AddLine({ pos.x, pos.y + size.y }, { pos.x + size.x, pos.y + size.y }, col);
+		if (clicked && clickable)
+		{
+			s.openMenu = true;
+			s.menuUid = uid;
+			s.confirmReport = false;
+		}
+	}
+
+	std::string CopyText(const FrameInput& f, const LineInfo& line)
+	{
+		if (line.kind == 2u)
+			return line.text;
+		const bool hidden = (line.kind == 0u) && !s.revealed.contains(line.id) && IsUidHidden(f, line.uid);
+		return hidden ? (line.name + ":") : (line.name + ": " + line.text);
+	}
+
+	size_t TextOffset(const LineInfo& line) noexcept
+	{
+		return (line.kind == 2u) ? 0u : (line.name.size() + 2u);
+	}
+
+	void DrawWrappedChatText(const std::string& text, ImU32 color, size_t line, size_t offset)
+	{
+		ImGuiWindow* const window = ImGui::GetCurrentWindow();
+		ImFont* const font = ImGui::GetFont();
+		const float size = ImGui::GetFontSize();
+		const float fontScale = (font->FontSize > 0.0f) ? (size / font->FontSize) : 1.0f;
+		const ImVec2 at(window->DC.CursorPos.x, window->DC.CursorPos.y + window->DC.CurrLineTextBaseOffset);
+		const float wrap = std::max(16.0f, ImGui::CalcWrapWidthForPos(window->DC.CursorPos, 0.0f));
+		const size_t firstRun = s.runs.size();
+		const char* const begin = text.data();
+		const char* const end = begin + text.size();
+		float y = at.y;
+		float widest = 0.0f;
+		const char* p = begin;
+		do
+		{
+			const char* const newline = std::find(p, end, '\n');
+			const char* row = p;
+			do
+			{
+				const char* eol = font->CalcWordWrapPositionA(fontScale, row, newline, wrap);
+				if (eol <= row && row < newline)
+				{
+					size_t step = 1;
+					const unsigned char b = static_cast<unsigned char>(*row);
+					if ((b & 0xE0u) == 0xC0u) step = 2;
+					else if ((b & 0xF0u) == 0xE0u) step = 3;
+					else if ((b & 0xF8u) == 0xF0u) step = 4;
+					eol = row + std::min(step, static_cast<size_t>(newline - row));
+				}
+				const float w = font->CalcTextSizeA(size, FLT_MAX, 0.0f, row, eol).x;
+				widest = std::max(widest, w);
+				s.runs.push_back({ line, offset + static_cast<size_t>(row - begin), std::string(row, eol), ImVec2(at.x, y), w });
+				y += size;
+				row = eol;
+				while (row < newline && (*row == ' ' || *row == '\t'))
+					++row;
+			} while (row < newline);
+			p = (newline < end) ? (newline + 1) : end;
+		} while (p < end);
+
+		const ImVec2 textSize(std::trunc(widest + 0.99999f), y - at.y);
+		const ImRect bb(at, ImVec2(at.x + textSize.x, at.y + textSize.y));
+		ImGui::ItemSize(textSize, 0.0f);
+		if (!ImGui::ItemAdd(bb, 0))
+			return;
+		const ImU32 col = ImGui::GetColorU32(color);
+		ImDrawList* const draw = ImGui::GetWindowDrawList();
+		for (size_t i = firstRun; i < s.runs.size(); ++i)
+		{
+			const Run& r = s.runs[i];
+			draw->AddText(font, size, r.pos, col, r.text.data(), r.text.data() + r.text.size());
+		}
+	}
+
+	void DrawLine(const FrameInput& f, const LineInfo& line, size_t index)
+	{
+		if (line.kind == 2u)
+		{
+			DrawWrappedChatText(line.text, kSystemColor, index, 0);
+			return;
+		}
+		ImGui::PushID(static_cast<int>(line.id));
+		const bool own = (line.kind == 1u);
+		const std::string prefix = line.name.empty() ? (own ? "You:" : "Peer:") : (line.name + ":");
+		NameButton(prefix, ColorOf(line.color), line.uid, !own && !line.uid.empty(), 0.0f, index);
+		ImGui::SameLine(0.0f, ImGui::CalcTextSize(" ").x);
+
+		const bool ignored = !own && !line.uid.empty() && IsUidHidden(f, line.uid) && !s.revealed.contains(line.id);
+		if (ignored)
+		{
+			const float avail = std::max(ImGui::GetContentRegionAvail().x, 1.0f);
+			ImVec2 size = ImGui::CalcTextSize(line.text.data(), line.text.data() + line.text.size(), false, avail);
+			size.x = std::max(size.x, 8.0f * f.scale);
+			const ImVec2 pos = ImGui::GetCursorScreenPos();
+			if (ImGui::InvisibleButton("##spoiler", size))
+				s.revealed.insert(line.id);
+			ImGui::GetWindowDrawList()->AddRectFilled(pos, { pos.x + size.x, pos.y + size.y },
+				ImGui::GetColorU32(ImGui::IsItemHovered() ? kSpoilerHoverColor : kSpoilerColor),
+				4.0f * f.scale);
+		}
+		else
+		{
+			DrawWrappedChatText(line.text, ImGui::GetColorU32(ImGuiCol_Text), index, TextOffset(line));
+		}
+		ImGui::PopID();
+	}
+
+	const LineInfo* FindLine(const FrameInput& f, uint64_t id) noexcept
+	{
+		for (const auto& l : f.lines)
+		{
+			if (l.id == id)
+				return &l;
+		}
+		return nullptr;
+	}
+
+	float RunWidth(const Run& r, size_t bytes)
+	{
+		return ImGui::GetFont()
+			->CalcTextSizeA(ImGui::GetFontSize(), FLT_MAX, 0.0f, r.text.data(),
+				r.text.data() + std::min(bytes, r.text.size())).x;
+	}
+
+	size_t RunByteAt(const Run& r, float x)
+	{
+		float left = 0.0f;
+		size_t pos = 0;
+		while (pos < r.text.size())
+		{
+			size_t next = pos + 1;
+			while (next < r.text.size() && (static_cast<uint8_t>(r.text[next]) & 0xC0u) == 0x80u)
+				++next;
+			const float right = RunWidth(r, next);
+			if (x < (left + right) * 0.5f)
+				return pos;
+			left = right;
+			pos = next;
+		}
+		return r.text.size();
+	}
+
+	std::optional<SelPoint> HitTest(const FrameInput& f, ImVec2 m)
+	{
+		if (s.runs.empty())
+			return std::nullopt;
+		auto point = [&](const Run& r, size_t at) {
+			return SelPoint{ f.lines[r.line].id, r.offset + at };
+		};
+		const Run& last = s.runs.back();
+		if (m.y < s.runs.front().pos.y)
+			return point(s.runs.front(), 0);
+		if (m.y >= last.pos.y + ImGui::GetFontSize())
+			return point(last, last.text.size());
+		size_t i = s.runs.size() - 1;
+		while (i > 0 && s.runs[i].pos.y > m.y)
+			--i;
+		size_t first = i;
+		while (first > 0 && s.runs[first - 1].pos.y == s.runs[i].pos.y)
+			--first;
+		for (size_t k = first; k <= i; ++k)
+		{
+			const Run& r = s.runs[k];
+			if (m.x < r.pos.x)
+			{
+				if (k == first)
+					return point(r, 0);
+				const Run& prev = s.runs[k - 1];
+				return (m.x - (prev.pos.x + prev.width) < r.pos.x - m.x)
+					? point(prev, prev.text.size())
+					: point(r, 0);
+			}
+			if (m.x < r.pos.x + r.width)
+				return point(r, RunByteAt(r, m.x - r.pos.x));
+		}
+		return point(s.runs[i], s.runs[i].text.size());
+	}
+
+	struct Selected
+	{
+		size_t fromLine = 0, from = 0, toLine = 0, to = 0;
+	};
+
+	std::optional<Selected> GetSelection(const FrameInput& f)
+	{
+		if (!s.selAnchor)
+			return std::nullopt;
+		auto indexOf = [&](uint64_t id) -> std::optional<size_t> {
+			for (size_t i = 0; i < f.lines.size(); ++i)
+			{
+				if (f.lines[i].id == id)
+					return i;
+			}
+			return std::nullopt;
+		};
+		const auto a = indexOf(s.selAnchor->id);
+		const auto b = indexOf(s.selHead.id);
+		if (!a || !b)
+		{
+			s.selAnchor.reset();
+			return std::nullopt;
+		}
+		Selected sel{ *a, s.selAnchor->offset, *b, s.selHead.offset };
+		if (std::pair(sel.toLine, sel.to) < std::pair(sel.fromLine, sel.from))
+			sel = { sel.toLine, sel.to, sel.fromLine, sel.from };
+		if (sel.fromLine == sel.toLine && sel.from == sel.to)
+			return std::nullopt;
+		return sel;
+	}
+
+	std::string SelectedText(const FrameInput& f, const Selected& sel)
+	{
+		std::string out;
+		for (size_t i = sel.fromLine; i <= sel.toLine; ++i)
+		{
+			const std::string text = CopyText(f, f.lines[i]);
+			const size_t from = std::min(i == sel.fromLine ? sel.from : size_t{ 0 }, text.size());
+			const size_t to = std::min(i == sel.toLine ? sel.to : text.size(), text.size());
+			if (from < to)
+				out.append(text, from, to - from);
+			if (i < sel.toLine)
+				out += '\n';
+		}
+		return out;
+	}
+
+	void DrawSelection(const Selected& sel)
+	{
+		ImDrawList* const draw = ImGui::GetWindowDrawList();
+		const ImU32 col = ImGui::GetColorU32(ImGuiCol_TextSelectedBg);
+		const float h = ImGui::GetFontSize();
+		const float space = ImGui::GetFont()->CalcTextSizeA(h, FLT_MAX, 0.0f, " ").x;
+		for (size_t k = 0; k < s.runs.size(); ++k)
+		{
+			const Run& r = s.runs[k];
+			if (r.line < sel.fromLine || r.line > sel.toLine)
+				continue;
+			const size_t from = (r.line == sel.fromLine) ? sel.from : 0u;
+			const size_t to = (r.line == sel.toLine) ? sel.to : SIZE_MAX;
+			const size_t end = r.offset + r.text.size();
+			const size_t a = std::max(from, r.offset);
+			const size_t b = std::min(to, end);
+			const bool through = to > end;
+			if (a > end || (a >= b && !through))
+				continue;
+			const float x0 = r.pos.x + RunWidth(r, a - r.offset);
+			float x1 = r.pos.x + RunWidth(r, b - r.offset);
+			if (through)
+			{
+				const bool nextOnRow = (k + 1 < s.runs.size() && s.runs[k + 1].pos.y == r.pos.y);
+				x1 = nextOnRow ? s.runs[k + 1].pos.x : (x1 + space);
+			}
+			draw->AddRectFilled({ x0, r.pos.y }, { x1, r.pos.y + h }, col);
+		}
+	}
+
+	void SelectText(const FrameInput& f)
+	{
+		ImGuiWindow* const window = ImGui::GetCurrentWindow();
+		const ImGuiIO& io = ImGui::GetIO();
+		bool pressed = false;
+		if (!s.runs.empty())
+		{
+			const ImGuiID id = window->GetID("##select");
+			const ImRect rows(window->InnerRect.Min.x, s.runs.front().pos.y,
+				window->InnerRect.Max.x, s.runs.back().pos.y + ImGui::GetFontSize());
+			if (ImGui::ItemAdd(rows, id, nullptr, ImGuiItemFlags_NoNav))
+			{
+				bool hovered = false;
+				bool held = false;
+				pressed = ImGui::ButtonBehavior(rows, id, &hovered, &held,
+					ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight |
+					ImGuiButtonFlags_PressedOnClick);
+			}
+		}
+		const auto at = pressed ? HitTest(f, io.MousePos) : std::nullopt;
+		if (at && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+		{
+			const int clicks = ImGui::GetMouseClickedCount(ImGuiMouseButton_Left);
+			s.selAnchor = *at;
+			s.selHead = *at;
+			s.selecting = true;
+			s.selectingChars = (clicks < 2);
+			if (clicks >= 2)
+			{
+				if (const LineInfo* ln = FindLine(f, at->id))
+				{
+					const std::string text = CopyText(f, *ln);
+					size_t a = std::min(at->offset, text.size());
+					size_t b = a;
+					if (clicks == 2)
+					{
+						while (a > 0 && text[a - 1] != ' ') --a;
+						while (b < text.size() && text[b] != ' ') ++b;
+					}
+					else
+					{
+						a = 0;
+						b = text.size();
+					}
+					s.selAnchor->offset = a;
+					s.selHead.offset = b;
+				}
+			}
+		}
+		else if (at && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
+		{
+			s.menuLine = at->id;
+			ImGui::OpenPopup("##linesmenu");
+		}
+		else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGui::IsPopupOpen("##linesmenu"))
+		{
+			s.selAnchor.reset();
+		}
+
+		if (s.selecting && ImGui::IsMouseDown(ImGuiMouseButton_Left))
+		{
+			if (s.selectingChars)
+			{
+				if (const auto p = HitTest(f, io.MousePos))
+					s.selHead = *p;
+			}
+			const ImRect inner = window->InnerRect;
+			const float out = (io.MousePos.y < inner.Min.y) ? (io.MousePos.y - inner.Min.y)
+				: (io.MousePos.y > inner.Max.y ? (io.MousePos.y - inner.Max.y) : 0.0f);
+			if (out != 0.0f)
+			{
+				const float speed = (std::abs(out) + ImGui::GetFontSize()) * 8.0f * io.DeltaTime;
+				ImGui::SetScrollY(std::clamp(ImGui::GetScrollY() + std::copysign(speed, out), 0.0f, ImGui::GetScrollMaxY()));
+			}
+		}
+		else
+		{
+			s.selecting = false;
+		}
+
+		if (!s.wasTyping && ControlKeyDown() && !io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_C, false))
+		{
+			if (const auto sel = GetSelection(f))
+				ImGui::SetClipboardText(SelectedText(f, *sel).c_str());
+		}
+	}
+
+	void DrawLinesMenu(const FrameInput& f)
+	{
+		if (!ImGui::BeginPopup("##linesmenu"))
+			return;
+		if (ImGui::MenuItem("Copy", fmt::format("{}C", kShortcutPrefix).c_str()))
+		{
+			if (const auto sel = GetSelection(f))
+				ImGui::SetClipboardText(SelectedText(f, *sel).c_str());
+			else if (const LineInfo* line = FindLine(f, s.menuLine))
+				ImGui::SetClipboardText(CopyText(f, *line).c_str());
+		}
+		if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+			ImGui::CloseCurrentPopup();
+		ImGui::EndPopup();
+	}
+
+	void LockIcon(float scale)
+	{
+		const float h = ImGui::GetTextLineHeight();
+		const float w = 0.75f * h;
+		const ImVec2 item = ImGui::GetCursorScreenPos();
+		ImGui::InvisibleButton("##lock", ImVec2(w, h));
+		if (ImGui::IsItemHovered())
+		{
+			ImGui::BeginTooltip();
+			ImGui::TextUnformatted("Chat is E2E encrypted.");
+			ImGui::EndTooltip();
+		}
+		const ImVec2 p{ item.x, item.y + ImGui::GetStyle().FramePadding.y };
+		const ImU32 col = ImGui::GetColorU32(kSystemColor);
+		ImDrawList* draw = ImGui::GetWindowDrawList();
+		const float bodyTop = p.y + 0.45f * h;
+		const float cx = p.x + 0.5f * w;
+		const float r = 0.3f * w;
+		const float thick = std::max(1.5f * scale, 0.1f * h);
+		draw->PathLineTo({ cx - r, bodyTop });
+		draw->PathArcTo({ cx, p.y + 0.3f * h }, r, 3.14159265f, 2.0f * 3.14159265f);
+		draw->PathLineTo({ cx + r, bodyTop });
+		draw->PathStroke(col, ImDrawFlags_None, thick);
+		draw->AddRectFilled({ p.x, bodyTop }, { p.x + w, p.y + h }, col, 0.12f * h);
+		draw->AddCircleFilled({ cx, bodyTop + 0.27f * h }, 0.09f * h, ImGui::GetColorU32(ImGuiCol_MenuBarBg));
+	}
+
+	void DrawDPadGlyph(ImDrawList* draw, ImVec2 p, float h, ImU32 col, ImU32 hole)
+	{
+		const float arm = std::round(h / 3.0f);
+		const float x = std::round(p.x);
+		const float y = std::round(p.y + (h - 3.0f * arm) * 0.5f);
+		const float rnd = 0.3f * arm;
+		draw->AddRectFilled({ x + arm, y }, { x + 2.0f * arm, y + 3.0f * arm }, col, rnd);
+		draw->AddRectFilled({ x, y + arm }, { x + 3.0f * arm, y + 2.0f * arm }, col, rnd);
+		draw->AddCircleFilled({ x + 1.5f * arm, y + 1.5f * arm }, 0.28f * arm, hole);
+	}
+
+	float DPadWidth()
+	{
+		return 3.0f * std::round(0.8f * ImGui::GetTextLineHeight() / 3.0f);
+	}
+
+	void QuickChatIcon()
+	{
+		const float h = ImGui::GetTextLineHeight();
+		const float w = DPadWidth();
+		const ImVec2 item = ImGui::GetCursorScreenPos();
+		ImGui::InvisibleButton("##quickchat", ImVec2(w, h));
+		if (ImGui::IsItemHovered())
+		{
+			ImGui::BeginTooltip();
+			ImGui::TextUnformatted("Quick Chat (D-Pad)");
+			ImGui::EndTooltip();
+		}
+		DrawDPadGlyph(ImGui::GetWindowDrawList(),
+			{ item.x, item.y + ImGui::GetStyle().FramePadding.y + 0.1f * h },
+			0.8f * h, ImGui::GetColorU32(kSystemColor), ImGui::GetColorU32(ImGuiCol_MenuBarBg));
+	}
+
+	void DrawMenuBarPlayers(const FrameInput& f)
+	{
+		bool anyone = false;
+		for (const auto& m : f.members)
+		{
+			if (m.isMe)
+				continue;
+			anyone = true;
+			ImGui::PushID(m.uid.c_str());
+			const bool hidden = IsUidHidden(f, m.uid);
+			NameButton(m.name, ColorOf(m.color), m.uid, !m.uid.empty(), ImGui::GetStyle().FramePadding.y);
+			if (hidden || !m.hasKey)
+			{
+				ImGui::PushStyleColor(ImGuiCol_Text, kSystemColor);
+				ImGui::TextUnformatted(hidden ? "(ignored)" : "(connecting)");
+				ImGui::PopStyleColor();
+			}
+			ImGui::PopID();
+		}
+		if (!anyone)
+		{
+			ImGui::PushStyleColor(ImGuiCol_Text, kSystemColor);
+			ImGui::TextUnformatted("Nobody else here yet");
+			ImGui::PopStyleColor();
+		}
+
+		const float gap = 6.0f * f.scale;
+		const float lockW = 0.75f * ImGui::GetTextLineHeight();
+		const float codeW = f.code.empty()
+			? 0.0f
+			: ImGui::CalcTextSize(f.code.data(), f.code.data() + f.code.size()).x;
+		const bool quick = f.onCss && !f.isSpectate;
+		const float right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
+		const float minStart = ImGui::GetCursorPosX() + 8.0f * f.scale;
+		bool showCode = !f.code.empty();
+		bool showLock = !f.isSpectate;
+		auto calcStart = [&] {
+			const float afterQuick = (showCode ? (codeW + gap) : 0.0f) + (showLock ? lockW : 0.0f);
+			const float quickW = quick ? (DPadWidth() + (afterQuick > 0.0f ? 2.0f * gap : 0.0f)) : 0.0f;
+			return right - quickW - afterQuick;
+		};
+		if (calcStart() <= minStart)
+			showCode = false;
+		if (quick && calcStart() <= minStart)
+			showLock = false;
+		if (calcStart() <= minStart)
+			return;
+		ImGui::SetCursorPosX(calcStart());
+		if (quick)
+		{
+			QuickChatIcon();
+			if (showCode || showLock)
+				ImGui::SameLine(0.0f, 2.0f * gap);
+		}
+		if (showCode)
+		{
+			ImGui::PushStyleColor(ImGuiCol_Text, kSystemColor);
+			ImGui::TextUnformatted(f.code.data(), f.code.data() + f.code.size());
+			ImGui::PopStyleColor();
+			if (showLock)
+				ImGui::SameLine(0.0f, gap);
+		}
+		if (showLock)
+			LockIcon(f.scale);
+	}
+
+	void DrawMemberMenu(const FrameInput& f)
+	{
+		if (s.openMenu)
+		{
+			ImGui::OpenPopup("##member");
+			s.openMenu = false;
+		}
+		if (!ImGui::BeginPopup("##member"))
+			return;
+		const MemberInfo* m = FindMember(f, s.menuUid);
+		if (!m || ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+		{
+			ImGui::CloseCurrentPopup();
+			ImGui::EndPopup();
+			return;
+		}
+		const std::string who = m->code.empty() ? m->name : fmt::format("{} ({})", m->name, m->code);
+		ImGui::PushStyleColor(ImGuiCol_Text, ColorOf(m->color));
+		ImGui::TextUnformatted(who.data(), who.data() + who.size());
+		ImGui::PopStyleColor();
+		ImGui::Separator();
+		const bool hidden = IsUidHidden(f, m->uid);
+		if (!s.confirmReport)
+		{
+			if (ImGui::MenuItem(hidden ? "Unignore user" : "Ignore user"))
+			{
+				const bool nextHidden = !hidden;
+				if (nextHidden)
+				{
+					s.revealed.clear();
+					s.localHiddenUids.insert(m->uid);
+				}
+				else
+				{
+					s.localHiddenUids.erase(m->uid);
+				}
+				if (f.setHiddenFn)
+					f.setHiddenFn(m->uid, nextHidden);
+				ImGui::CloseCurrentPopup();
+			}
+			ImGui::PushItemFlag(ImGuiItemFlags_SelectableDontClosePopup, true);
+			if (ImGui::MenuItem("Report..."))
+				s.confirmReport = true;
+			ImGui::PopItemFlag();
+		}
+		else
+		{
+			ImGui::TextUnformatted("Send their recent messages to the moderators?");
+			if (ImGui::Button("Report"))
+			{
+				if (!f.reportFn || !f.reportFn(m->uid))
+					SetNotice("Nothing to report.");
+				ImGui::CloseCurrentPopup();
+			}
+			ImGui::SameLine();
+			if (ImGui::Button("Cancel"))
+				ImGui::CloseCurrentPopup();
+		}
+		ImGui::EndPopup();
+	}
+
+	std::string ForTheBox(std::string_view clip, size_t maxCodePoints, size_t maxBytes)
+	{
+		std::string out;
+		size_t codePoints = 0;
+		size_t pos = 0;
+		while (pos < clip.size() && codePoints < maxCodePoints)
+		{
+			const size_t start = pos;
+			const auto c = ChatText::DecodeUtf8(clip, &pos);
+			if (!c)
+			{
+				++pos;
+				continue;
+			}
+			std::string_view bytes = clip.substr(start, pos - start);
+			if (*c == '\n' || *c == '\r' || *c == '\t')
+				bytes = " ";
+			else if (*c < 0x20 || *c == 0x7F)
+				continue;
+			if (out.size() + bytes.size() > maxBytes)
+				break;
+			out.append(bytes);
+			++codePoints;
+		}
+		return out;
+	}
+
+	int BoxCallback(ImGuiInputTextCallbackData* data)
+	{
+		const auto text = [data] {
+			return std::string_view(data->Buf, static_cast<size_t>(data->BufTextLen));
+		};
+		if (s.edit != Edit::None)
+		{
+			const int a = std::clamp(std::min(s.selStart, s.selEnd), 0, data->BufTextLen);
+			const int b = std::clamp(std::max(s.selStart, s.selEnd), 0, data->BufTextLen);
+			switch (s.edit)
+			{
+			case Edit::Cut:
+				data->DeleteChars(a, b - a);
+				break;
+			case Edit::Paste:
+			{
+				const char* clip = ImGui::GetClipboardText();
+				data->DeleteChars(a, b - a);
+				data->CursorPos = a;
+				const size_t usedBytes = text().size();
+				const size_t usedCp = ChatText::CountCodePoints(text());
+				const std::string paste = ForTheBox(clip ? clip : "",
+					ChatText::kMaxMessageCodePoints - std::min(usedCp, ChatText::kMaxMessageCodePoints),
+					ChatText::kMaxMessageBytes - std::min(usedBytes, ChatText::kMaxMessageBytes));
+				data->InsertChars(a, paste.data(), paste.data() + paste.size());
+				break;
+			}
+			case Edit::SelectAll:
+				data->SelectAll();
+				data->CursorPos = data->BufTextLen;
+				break;
+			case Edit::Restore:
+				data->SelectionStart = a;
+				data->SelectionEnd = b;
+				data->CursorPos = b;
+				break;
+			case Edit::End:
+				data->CursorPos = data->BufTextLen;
+				data->SelectionStart = data->SelectionEnd = data->CursorPos;
+				break;
+			case Edit::None:
+				break;
+			}
+			s.edit = Edit::None;
+		}
+		if (s.deleteWord)
+		{
+			s.deleteWord = false;
+			if (data->HasSelection())
+			{
+				const int a = std::min(data->SelectionStart, data->SelectionEnd);
+				data->DeleteChars(a, std::abs(data->SelectionEnd - data->SelectionStart));
+			}
+			else
+			{
+				const int cursor = std::clamp(data->CursorPos, 0, data->BufTextLen);
+				const int start = static_cast<int>(ChatText::WordRuboutStart(text(), static_cast<size_t>(cursor)));
+				data->DeleteChars(start, cursor - start);
+			}
+		}
+		const std::string_view kept = ChatText::Truncate(text(), ChatText::kMaxMessageCodePoints, ChatText::kMaxMessageBytes);
+		if (kept.size() < text().size())
+			data->DeleteChars(static_cast<int>(kept.size()), static_cast<int>(text().size() - kept.size()));
+		s.selStart = data->SelectionStart;
+		s.selEnd = data->SelectionEnd;
+		return 0;
+	}
+
+	bool DrawBoxMenu()
+	{
+		if (ImGui::IsItemClicked(ImGuiMouseButton_Right))
+			s.menuWasTyping = s.wasTyping;
+		if (!ImGui::BeginPopupContextItem("##boxmenu"))
+			return false;
+		const std::string_view text(s.input.data());
+		const int len = static_cast<int>(text.size());
+		const int a = std::clamp(std::min(s.selStart, s.selEnd), 0, len);
+		const int b = std::clamp(std::max(s.selStart, s.selEnd), 0, len);
+		const bool selection = s.menuWasTyping && a < b;
+		const std::string selected(text.substr(static_cast<size_t>(a), static_cast<size_t>(b - a)));
+		const char* clip = ImGui::GetClipboardText();
+		const bool canPaste = clip && clip[0] != '\0' && len < static_cast<int>(ChatText::kMaxMessageBytes);
+		auto item = [](const char* label, char key, bool enabled) {
+			return ImGui::MenuItem(label, fmt::format("{}{}", kShortcutPrefix, key).c_str(), false, enabled);
+		};
+		Edit edit = Edit::None;
+		bool chosen = false;
+		if (item("Cut", 'X', selection))
+		{
+			ImGui::SetClipboardText(selected.c_str());
+			edit = Edit::Cut;
+			chosen = true;
+		}
+		if (item("Copy", 'C', selection))
+		{
+			ImGui::SetClipboardText(selected.c_str());
+			edit = Edit::Restore;
+			chosen = true;
+		}
+		if (item("Paste", 'V', canPaste))
+		{
+			if (!s.menuWasTyping)
+				s.selStart = s.selEnd = len;
+			edit = Edit::Paste;
+			chosen = true;
+		}
+		ImGui::Separator();
+		if (item("Select all", 'A', len > 0))
+		{
+			edit = Edit::SelectAll;
+			chosen = true;
+		}
+		if (chosen)
+		{
+			s.edit = edit;
+			s.focusInput = true;
+			s.refocusFrames = kRefocusFrames;
+		}
+		if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+			ImGui::CloseCurrentPopup();
+		ImGui::EndPopup();
+		return true;
+	}
+
+	void StopTyping(const FrameInput& f)
+	{
+		s.wasTyping = false;
+		s.refocusFrames = 0;
+		s.edit = Edit::None;
+		g_typing.store(false, std::memory_order_release);
+		if (f.blockKeyboardFn)
+			f.blockKeyboardFn(false);
+	}
+
+	int ParseWxKeyCodeFromLabel(std::string_view label) noexcept
+	{
+		if (label.empty())
+			return 'T';
+		if (label.size() == 1)
+		{
+			const unsigned char c = static_cast<unsigned char>(label[0]);
+			if (c >= 'a' && c <= 'z')
+				return static_cast<int>(c - 'a' + 'A');
+			return static_cast<int>(c);
+		}
+		if (label == "Enter") return 13; // WXK_RETURN
+		if (label == "Tab") return 9;    // WXK_TAB
+		if (label == "Space") return 32; // WXK_SPACE
+		return 'T';
+	}
+} // namespace
+
+void Configure(const std::filesystem::path& onlineDir)
+{
+	std::string keyExpr = "T";
+	{
+		std::lock_guard lk(g_cfgMtx);
+		if (!onlineDir.empty())
+		{
+			g_cfgPath = onlineDir / "chat-ui.ini";
+			LoadConfigLocked();
+		}
+		keyExpr = g_cfgChatKey;
+		if (const char* envKey = std::getenv("FORGLORY_CHAT_KEY"); envKey && envKey[0])
+			keyExpr = envKey;
+		else if (const char* envKey2 = std::getenv("SM4SHNET_CHAT_KEY"); envKey2 && envKey2[0])
+			keyExpr = envKey2;
+		if (const char* envDis = std::getenv("FORGLORY_DISABLE_CHAT"); envDis && envDis[0])
+			g_cfgDisableChat = (std::strcmp(envDis, "1") == 0 || std::strcmp(envDis, "true") == 0);
+	}
+	SetChatKey(keyExpr);
+}
+
+std::string KeyLabel(std::string_view expression)
+{
+	constexpr std::string_view kSpaces = " \t\r\n";
+	const size_t first = expression.find_first_not_of(kSpaces);
+	if (first == std::string_view::npos)
+		return "";
+	expression = expression.substr(first, expression.find_last_not_of(kSpaces) - first + 1);
+	std::string_view name;
+	if (expression.size() >= 2 && expression.front() == '`' && expression.back() == '`' &&
+	    expression.substr(1, expression.size() - 2).find('`') == std::string_view::npos)
+	{
+		name = expression.substr(1, expression.size() - 2);
+	}
+	else if (std::all_of(expression.begin(), expression.end(), [](char c) {
+		return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+	}))
+	{
+		name = expression;
+	}
+	else
+	{
+		return std::string(expression);
+	}
+	const size_t colon = name.rfind(':');
+	if (colon != std::string_view::npos)
+		name = name.substr(colon + 1);
+	if (name.size() == 1 && std::isalnum(static_cast<unsigned char>(name[0])))
+		return std::string(1, static_cast<char>(std::toupper(static_cast<unsigned char>(name[0]))));
+	using Pair = std::pair<std::string_view, std::string_view>;
+	static constexpr Pair kNames[] = {
+		{ "RETURN", "Enter" }, { "Return", "Enter" }, { "TAB", "Tab" },
+		{ "SPACE", "Space" }, { "space", "Space" }, { "GRAVE", "`" },
+		{ "Tilde", "`" }, { "grave", "`" }, { "MINUS", "-" }, { "EQUALS", "=" },
+		{ "LBRACKET", "[" }, { "RBRACKET", "]" }, { "BACKSLASH", "\\" },
+		{ "SEMICOLON", ";" }, { "APOSTROPHE", "'" }, { "COMMA", "," },
+		{ "PERIOD", "." }, { "SLASH", "/" },
+	};
+	for (const auto& [k, v] : kNames)
+	{
+		if (name == k)
+			return std::string(v);
+	}
+	return std::string(name);
+}
+
+void SetChatKey(std::string_view expression)
+{
+	std::string label = KeyLabel(expression);
+	if (label.find("##") != std::string::npos)
+		label.clear();
+	g_chatKeyWxCode.store(ParseWxKeyCodeFromLabel(label), std::memory_order_release);
+	std::lock_guard lk(g_keyMtx);
+	g_keyLabel = std::move(label);
+}
+
+int GetChatKeyWxCode() noexcept
+{
+	return g_chatKeyWxCode.load(std::memory_order_acquire);
+}
+
+void Activate() noexcept
+{
+	g_activate.store(true, std::memory_order_release);
+}
+
+void SetForceOpen(bool open) noexcept
+{
+	g_forceOpenReq.store(open ? 1 : -1, std::memory_order_release);
+}
+
+bool IsTyping() noexcept
+{
+	return g_typing.load(std::memory_order_acquire);
+}
+
+bool ShowsLines() noexcept
+{
+	return g_linesShown.load(std::memory_order_acquire);
+}
+
+bool IsShown() noexcept
+{
+	return g_shown.load(std::memory_order_acquire);
+}
+
+void Reset() noexcept
+{
+	s = UiState{};
+	g_activate.store(false, std::memory_order_release);
+	g_forceOpenReq.store(0, std::memory_order_release);
+	g_typing.store(false, std::memory_order_release);
+	g_linesShown.store(false, std::memory_order_release);
+	g_shown.store(false, std::memory_order_release);
+}
+
+void Display(const FrameInput& f)
+{
+	EnsureClipboardInstalled();
+	if (!ImGui::IsMouseDown(ImGuiMouseButton_Left))
+		s.selecting = false;
+
+	bool disabled = false;
+	{
+		std::lock_guard lk(g_cfgMtx);
+		disabled = g_cfgDisableChat;
+	}
+
+	const uint64_t now = NowSteadyMs();
+	const float fontPx = FontPx(std::max(1.0f, f.safeH), f.scale) * static_cast<float>(TextSizePercent()) / 100.0f;
+
+	// Quick-Chat compass draws even when chat text window is collapsed or inactive on CSS.
+	if (f.quickChat.open)
+	{
+		ImFont* qcFont = f.fallbackFont ? f.fallbackFont : ImGui::GetFont();
+		DrawQuickChatCompass(f, qcFont, fontPx);
+	}
+
+	if (!f.active || disabled)
+	{
+		g_linesShown.store(false, std::memory_order_release);
+		g_shown.store(false, std::memory_order_release);
+		g_activate.store(false, std::memory_order_release);
+		StopTyping(f);
+		if (s.peek)
+		{
+			s.peek = false;
+			s.foldBack = true;
+		}
+		return;
+	}
+
+	// Track newest line for auto-scroll & unread badge
+	const uint64_t newest = f.lines.empty() ? 0u : f.lines.back().id;
+	if (newest != s.newestLine)
+	{
+		s.newestLine = newest;
+		if (s.atBottom)
+			s.scrollToBottom = true;
+	}
+	// Track ignored-all auto-collapse transitions per group
+	const bool ignoredAll = AllOthersIgnored(f);
+	if (f.groupNumber != s.groupNumber)
+	{
+		s.groupNumber = f.groupNumber;
+		s.collapse = ignoredAll;
+		s.expand = !ignoredAll && s.autoCollapsed;
+	}
+	else if (ignoredAll && !s.allIgnored)
+	{
+		s.collapse = true;
+		s.expand = false;
+	}
+	s.allIgnored = ignoredAll;
+
+	// Pick crisp ImGui font sized to fontPx (precaches native TTF font at exact pixel height).
+	ImFont* chatFont = ImGui_GetFont(std::round(fontPx));
+	if (!chatFont)
+		chatFont = f.fallbackFont ? f.fallbackFont : ImGui::GetFont();
+	ImGui::PushFont(chatFont);
+	const float prevFontScale = ImGui::GetCurrentWindowRead() ? 1.0f : 1.0f;
+	(void)prevFontScale;
+
+	const ImGuiIO& io = ImGui::GetIO();
+	const ImGuiWindow* const existingWin = ImGui::FindWindowByName(kWindowId);
+	bool collapsed = existingWin && (existingWin->Collapsed != existingWin->WantCollapseToggle);
+	if (existingWin && existingWin->WantCollapseToggle)
+		s.peek = false;
+
+	bool place = false;
+	if (!s.placed || io.DisplaySize.x != s.display.x || io.DisplaySize.y != s.display.y)
+	{
+		s.display = io.DisplaySize;
+		s.applied = ClampGeometry(LoadGeometry(io.DisplaySize).value_or(DefaultGeometry(f, fontPx)), f, fontPx);
+		collapsed = (s.applied.collapsed || s.autoCollapsed) && !s.peek;
+		s.placed = true;
+		place = true;
+	}
+	if (s.foldBack)
+	{
+		collapsed = true;
+		s.foldBack = false;
+	}
+	if (s.collapse)
+	{
+		collapsed = true;
+		s.autoCollapsed = true;
+		s.collapse = false;
+		s.peek = false;
+	}
+	else if (s.expand)
+	{
+		collapsed = s.applied.collapsed && !s.peek;
+		s.autoCollapsed = false;
+		s.expand = false;
+	}
+	if (const int forceReq = g_forceOpenReq.exchange(0, std::memory_order_acq_rel); forceReq != 0)
+	{
+		collapsed = (forceReq < 0);
+		s.peek = false;
+		s.autoCollapsed = false;
+		s.applied.collapsed = collapsed;
+		place = true;
+	}
+	if (g_activate.exchange(false, std::memory_order_acq_rel))
+	{
+		if (collapsed)
+			s.peek = true;
+		collapsed = false;
+		s.focusInput = true;
+		s.refocusFrames = kRefocusFrames;
+	}
+
+	const int unread = collapsed ? UnreadCount(f) : 0;
+	const bool quickFolded = collapsed && f.onCss && !f.isSpectate;
+	const std::string title = MakeTitle(unread);
+	ImGui::SetNextWindowCollapsed(collapsed, ImGuiCond_Always);
+	if (collapsed)
+	{
+		const ImGuiStyle& style = ImGui::GetStyle();
+		const float pad = 8.0f * f.scale;
+		const float rawW = 3.0f * style.FramePadding.x + ImGui::GetFontSize() + style.ItemInnerSpacing.x +
+		                   ImGui::CalcTextSize(title.c_str()).x +
+		                   (quickFolded ? (DPadWidth() + 2.0f * style.ItemInnerSpacing.x) : 0.0f);
+		const float maxPillW = std::max(40.0f, f.safeW - 2.0f * pad);
+		const float w = std::min(std::ceil(rawW), maxPillW);
+		ImGui::SetNextWindowPos(ImVec2(f.safeX + pad, f.safeY + pad), ImGuiCond_Always);
+		ImGui::SetNextWindowSize(ImVec2(w, ImGui::GetFrameHeight()), ImGuiCond_Always);
+	}
+	else
+	{
+		if (place || s.drawnCollapsed)
+		{
+			const Geometry clamped = ClampGeometry(s.applied, f, fontPx);
+			ImGui::SetNextWindowPos(clamped.pos, ImGuiCond_Always);
+			ImGui::SetNextWindowSize(clamped.size, ImGuiCond_Always);
+		}
+		ImGui::SetNextWindowSizeConstraints(
+			ImVec2(10.0f * fontPx, 6.0f * fontPx),
+			ImVec2(std::max(10.0f * fontPx, f.safeW), std::max(6.0f * fontPx, f.safeH)));
+	}
+
+	const uint64_t lastMsgMs = (f.lastMessageMs > 0u) ? f.lastMessageMs : now;
+	const bool faded = f.inMatch && !collapsed && !s.wasTyping && !s.hovered && !s.interacting &&
+	                   (now >= lastMsgMs && (now - lastMsgMs) >= kFadeAfterMs) &&
+	                   !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
+	if (faded)
+		ImGui::PushStyleVar(ImGuiStyleVar_Alpha, kFadedAlpha);
+	ImGui::SetNextWindowBgAlpha(f.inMatch ? 0.55f : 0.85f);
+
+	// Crisp BrawlOnline dark charcoal ImGui styling scoped strictly to the Chat window.
+	ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.067f, 0.071f, 0.090f, 1.0f));
+	ImGui::PushStyleColor(ImGuiCol_TitleBg, ImVec4(0.086f, 0.094f, 0.122f, 0.94f));
+	ImGui::PushStyleColor(ImGuiCol_TitleBgActive, ImVec4(0.114f, 0.125f, 0.165f, 0.96f));
+	ImGui::PushStyleColor(ImGuiCol_TitleBgCollapsed, ImVec4(0.086f, 0.094f, 0.122f, 0.88f));
+	ImGui::PushStyleColor(ImGuiCol_MenuBarBg, ImVec4(0.102f, 0.110f, 0.141f, 0.95f));
+	ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.125f, 0.133f, 0.165f, 0.92f));
+	ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.12f));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, std::round(6.0f * f.scale));
+	ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, std::round(4.0f * f.scale));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(std::round(8.0f * f.scale), std::round(6.0f * f.scale)));
+	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(std::round(6.0f * f.scale), std::round(4.0f * f.scale)));
+	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(std::round(8.0f * f.scale), std::round(4.0f * f.scale)));
+
+	const ImGuiWindowFlags flags =
+		ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings |
+		ImGuiWindowFlags_MenuBar | ImGuiWindowFlags_NoNav |
+		(collapsed ? ImGuiWindowFlags_NoMove : ImGuiWindowFlags_None);
+
+	bool typing = false;
+	const bool open = ImGui::Begin(fmt::format("{}{}", title, kWindowId).c_str(), nullptr, flags);
+	if (chatFont && chatFont->FontSize > 0.0f && std::abs(chatFont->FontSize - fontPx) > 1.5f)
+		ImGui::SetWindowFontScale(std::clamp(fontPx / chatFont->FontSize, 0.55f, 2.0f));
+
+	const bool nowCollapsed = ImGui::IsWindowCollapsed();
+	if (nowCollapsed && quickFolded)
+	{
+		ImGuiWindow* const w = ImGui::GetCurrentWindow();
+		const ImRect bar = w->TitleBarRect();
+		const float h = 0.8f * ImGui::GetTextLineHeight();
+		const float x = bar.Max.x - ImGui::GetStyle().FramePadding.x - DPadWidth();
+		w->DrawList->PushClipRect(bar.Min, bar.Max);
+		DrawDPadGlyph(w->DrawList, { x, bar.Min.y + (bar.GetHeight() - h) * 0.5f }, h,
+			ImGui::GetColorU32(kSystemColor), ImGui::GetColorU32(ImGuiCol_TitleBgCollapsed));
+		w->DrawList->PopClipRect();
+	}
+	if (nowCollapsed != collapsed)
+	{
+		s.peek = false;
+		if (!nowCollapsed)
+		{
+			ImGui::SetWindowPos(s.applied.pos, ImGuiCond_Always);
+			ImGui::SetWindowSize(s.applied.size, ImGuiCond_Always);
+		}
+	}
+
+	if (open)
+	{
+		if (!s.peek)
+			s.autoCollapsed = false;
+		s.readUpTo = s.newestLine;
+
+		if (ImGui::BeginMenuBar())
+		{
+			if (ImGui::BeginMenu("Options"))
+			{
+				DrawTextSizeItems();
+				ImGui::EndMenu();
+			}
+			DrawMenuBarPlayers(f);
+			ImGui::EndMenuBar();
+		}
+
+		const bool hasNotice = (now < s.noticeUntil);
+		const float inputH = ImGui::GetFrameHeightWithSpacing() +
+		                     (hasNotice ? ImGui::GetTextLineHeightWithSpacing() : 0.0f);
+		if (ImGui::BeginChild("##lines", ImVec2(0.0f, -inputH), false, ImGuiWindowFlags_NoNav))
+		{
+			s.runs.clear();
+			ImDrawList* const draw = ImGui::GetWindowDrawList();
+			draw->ChannelsSplit(2);
+			draw->ChannelsSetCurrent(1);
+			for (size_t i = 0; i < f.lines.size(); ++i)
+				DrawLine(f, f.lines[i], i);
+			SelectText(f);
+			draw->ChannelsSetCurrent(0);
+			if (const auto sel = GetSelection(f))
+				DrawSelection(*sel);
+			draw->ChannelsMerge();
+			DrawLinesMenu(f);
+			if (s.scrollToBottom)
+			{
+				ImGui::SetScrollHereY(1.0f);
+				s.scrollToBottom = false;
+			}
+			s.atBottom = (ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 1.0f);
+		}
+		ImGui::EndChild();
+
+		if (hasNotice)
+		{
+			ImGui::PushStyleColor(ImGuiCol_Text, kSystemColor);
+			ImGui::TextUnformatted(s.notice.data(), s.notice.data() + s.notice.size());
+			ImGui::PopStyleColor();
+		}
+
+		ImGui::SetNextItemWidth(-FLT_MIN);
+		if (s.focusInput)
+		{
+			ImGui::SetKeyboardFocusHere();
+			s.focusInput = false;
+		}
+		s.deleteWord = ControlKeyDown() && !io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_W, true);
+		const bool enter = ImGui::InputTextWithHint(
+			"##input", "Message", s.input.data(), s.input.size(),
+			ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackEdit |
+			ImGuiInputTextFlags_CallbackAlways,
+			BoxCallback);
+		s.deleteWord = false;
+		const bool active = ImGui::IsItemActive();
+		if (active)
+			s.refocusFrames = 0;
+		else if (s.refocusFrames > 0 && --s.refocusFrames == 0)
+			s.edit = Edit::None;
+		typing = active || (s.refocusFrames > 0);
+		if (DrawBoxMenu() && s.menuWasTyping)
+			typing = true;
+
+		if (enter)
+		{
+			const auto cleaned = ChatText::Clean(s.input.data());
+			if (!cleaned)
+			{
+				s.input.fill(0);
+				ImGui::SetWindowFocus(nullptr);
+				s.refocusFrames = 0;
+				s.edit = Edit::None;
+				typing = false;
+			}
+			else
+			{
+				if (f.sendFn && f.sendFn(*cleaned))
+					s.input.fill(0);
+				else
+					SetNotice("Message could not be sent.");
+				s.focusInput = true;
+				s.refocusFrames = kRefocusFrames;
+				s.edit = Edit::End;
+				typing = true;
+			}
+		}
+		DrawMemberMenu(f);
+	}
+
+	Geometry nowGeom = s.applied;
+	if (!nowCollapsed)
+	{
+		nowGeom.pos = ImGui::GetWindowPos();
+		nowGeom.size = ImGui::GetWindowSize();
+	}
+	if (!s.autoCollapsed && !s.peek && nowCollapsed != s.applied.collapsed)
+	{
+		s.applied.collapsed = nowCollapsed;
+		SaveGeometry(s.applied, io.DisplaySize);
+	}
+	nowGeom.collapsed = s.applied.collapsed;
+	s.drawnCollapsed = nowCollapsed;
+	g_linesShown.store(!nowCollapsed, std::memory_order_release);
+	g_shown.store(true, std::memory_order_release);
+
+	s.hovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows |
+		ImGuiHoveredFlags_AllowWhenBlockedByActiveItem |
+		ImGuiHoveredFlags_AllowWhenBlockedByPopup);
+	if (ImGui::IsMouseDown(ImGuiMouseButton_Left) && (s.hovered || s.interacting))
+	{
+		s.interacting = true;
+	}
+	else if (s.interacting)
+	{
+		s.interacting = false;
+		if (Differs(nowGeom, s.applied))
+		{
+			s.applied = nowGeom;
+			SaveGeometry(nowGeom, io.DisplaySize);
+		}
+	}
+
+	ImGui::End();
+	ImGui::PopStyleVar(5);
+	ImGui::PopStyleColor(7);
+	if (faded)
+		ImGui::PopStyleVar();
+	ImGui::PopFont();
+
+	if (!typing)
+		s.refocusFrames = 0;
+	const bool guard = s.wasTyping && !typing &&
+		(ImGui::IsKeyDown(ImGuiKey_Enter) || ImGui::IsKeyDown(ImGuiKey_KeypadEnter) ||
+		 ImGui::IsKeyDown(ImGuiKey_Escape));
+	const bool wasTyping = s.wasTyping;
+	s.wasTyping = typing || guard;
+	g_typing.store(s.wasTyping, std::memory_order_release);
+	if (s.peek && wasTyping && !s.wasTyping)
+	{
+		s.peek = false;
+		s.foldBack = !(s.hovered && (ImGui::IsMouseDown(ImGuiMouseButton_Left) ||
+		                             ImGui::IsMouseReleased(ImGuiMouseButton_Left)));
+	}
+	if (f.blockKeyboardFn)
+		f.blockKeyboardFn(s.wasTyping);
+}
+
+} // namespace ForGloryOnline::OnlineChatUi

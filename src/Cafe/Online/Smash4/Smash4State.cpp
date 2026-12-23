@@ -12,7 +12,10 @@ namespace Smash4Online::Detail
 	{
 		ReleaseScratchArena();
 		std::lock_guard lk(g_scratchArenaMtx);
-		MEMPTR<void> mem = RPLLoader_AllocateCodeCaveMem(kScratchArenaAlignment, kScratchArenaTotalBytes);
+		constexpr uint32_t kPageIsolateAlign = 16384u; // 16 KiB alignment & size rounding (4K x86 / 16K ARM64 CoW isolation)
+		const uint32_t alignBytes = std::max<uint32_t>(kScratchArenaAlignment, kPageIsolateAlign);
+		const uint32_t paddedBytes = (kScratchArenaTotalBytes + alignBytes - 1u) & ~(alignBytes - 1u);
+		MEMPTR<void> mem = RPLLoader_AllocateCodeCaveMem(alignBytes, paddedBytes);
 		const uint32_t base = mem.GetMPTR();
 		if (base == 0u || !memory_isAddressRangeAccessible(base, kScratchArenaTotalBytes))
 		{

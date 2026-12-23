@@ -293,6 +293,30 @@ namespace OnlinePlugin
 		return p ? p->ShouldForceSyncPipelineCompile() : false;
 	}
 
+	bool HasActiveChat()
+	{
+		auto* p = g_active.load(std::memory_order_acquire);
+		return p ? p->HasActiveChat() : false;
+	}
+
+	void ActivateChat()
+	{
+		if (auto* p = g_active.load(std::memory_order_acquire))
+			p->ActivateChat();
+	}
+
+	int GetChatHotkeyWxCode()
+	{
+		auto* p = g_active.load(std::memory_order_acquire);
+		return p ? p->GetChatHotkeyWxCode() : 'T';
+	}
+
+	bool IsChatTyping()
+	{
+		auto* p = g_active.load(std::memory_order_acquire);
+		return p ? p->IsChatTyping() : false;
+	}
+
 	HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,
 	                                   picojson::object& res, std::string& errOut)
 	{

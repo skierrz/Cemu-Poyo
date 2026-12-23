@@ -214,9 +214,10 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaMenuSequenceSceneName = 0x10004590u;
 	constexpr uint32_t kVaMeleeLocalSeqSceneName = 0x100CCB20u;
 	constexpr uint32_t kVaStageSelectSceneName = 0x10020CB0u;
-	// Dynamic CODE_CAVE scratch arena layout (allocated via RPLLoader_AllocateCodeCaveMem(256, kScratchArenaTotalBytes)).
-	// Never hardcode 0x0181xxxx / 0x0182xxxx so 4xM patches.txt and GraphicPack code caves are never overwritten.
-	constexpr uint32_t kScratchArenaAlignment = 256u;
+	// Dynamic CODE_CAVE scratch arena layout (allocated via RPLLoader_AllocateCodeCaveMem(16384, kScratchArenaTotalBytes)).
+	// 16 KiB alignment & padded size guarantee host scratch never shares a 4 KiB x86 / 16 KiB ARM64 CoW page
+	// with mod GraphicPack PatchGroup code caves.
+	constexpr uint32_t kScratchArenaAlignment = 16384u;
 	constexpr uint32_t kMsbtPoolSlotBytes = 512u;
 	constexpr uint32_t kMsbtPoolMaxSlots = 128u;
 	constexpr uint32_t kOffMsbtPoolBase = 0x00000u;         // 64 KiB runtime MSBT UTF-16BE scratch pool (128 * 512B)
@@ -237,7 +238,7 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kOffBtn08ChildHandleScratch = 0x102B0u; // 8-byte btn_08/custom strong timeline child handle
 	constexpr uint32_t kOffCssRuleBoolScratch = 0x102B8u;   // 4-byte bool scratch for CssHeaderButton::setEnabled
 	constexpr uint32_t kOffPopupParamScratch = 0x12000u;    // 0xAC4-byte PopupParam
-	constexpr uint32_t kScratchArenaTotalBytes = 0x13000u;  // 76 KiB total arena
+	constexpr uint32_t kScratchArenaTotalBytes = 0x14000u;  // 80 KiB total arena (16 KiB multiple for CoW page isolation)
 
 	struct ScratchArenaLayout
 	{

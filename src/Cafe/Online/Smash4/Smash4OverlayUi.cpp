@@ -1,6 +1,8 @@
 #include "Cafe/Online/Smash4/Smash4OverlayUi.h"
 #include "Cafe/Online/Smash4/Smash4Theme.h"
+#include "Cafe/Online/ForGlory/ForGloryOnlineChatUi.h"
 
+#include "gui/interface/WindowSystem.h"
 #include "imgui/imgui_extension.h"
 
 #include <imgui.h>
@@ -30,16 +32,6 @@ namespace
 		{ '4', '5', '6', '7', '8', '9', '0', '<', '!', '+' },
 	};
 
-	// QuickChat compass sizing (ported from brawlonline.net/core/ui/src/QuickChatUI.cpp)
-	constexpr float kQcTextScale = 1.35f;
-	constexpr float kQcArm = 1.05f;
-	constexpr float kQcPad = 1.0f;
-	constexpr float kQcGap = 0.8f;
-	constexpr float kQcSideMax = 10.5f;
-	constexpr float kQcUpDownMin = 20.0f;
-	constexpr float kQcMaxWidth = 40.0f;
-	constexpr uint64_t kQcAppearMs = 120;
-
 	// Active Smash 4 palette (extracted from mounted game files when available, with Smash 4 sampled defaults)
 	const Smash4Theme::Palette& Pal() noexcept { return Smash4Theme::GetPalette(); }
 
@@ -55,13 +47,6 @@ namespace
 		default:
 			return false;
 		}
-	}
-
-	ImU32 PortColorU32(int slot, uint8_t alpha = 255) noexcept
-	{
-		const auto& pal = Pal();
-		ImU32 c = (slot >= 0 && slot < 4) ? pal.portColors[static_cast<size_t>(slot)] : IM_COL32(206, 212, 224, 255);
-		return (c & ~IM_COL32_A_MASK) | (static_cast<ImU32>(alpha) << IM_COL32_A_SHIFT);
 	}
 
 	ImU32 MixColor(ImU32 a, ImU32 b, float t) noexcept
@@ -187,76 +172,6 @@ namespace
 		const ImVec2 tp(std::round(pos.x + (w - tsz.x) * 0.5f), std::round(pos.y + (h - tsz.y) * 0.5f));
 		dl->AddText(font, size, tp, textCol, label);
 		return w;
-	}
-
-	struct WrappedText
-	{
-		std::vector<std::pair<const char*, const char*>> lines;
-		float w = 0.0f;
-		float h = 0.0f;
-	};
-
-	size_t Utf8Step(const char* s, const char* end) noexcept
-	{
-		if (s >= end) return 0;
-		const unsigned char b = static_cast<unsigned char>(*s);
-		size_t n = 1;
-		if ((b & 0xE0u) == 0xC0u) n = 2;
-		else if ((b & 0xF0u) == 0xE0u) n = 3;
-		else if ((b & 0xF8u) == 0xF0u) n = 4;
-		return std::min(n, static_cast<size_t>(end - s));
-	}
-
-	WrappedText WrapText(ImFont* font, float size, const std::string& text, float maxW, float lineH)
-	{
-		WrappedText out;
-		if (text.empty())
-			return out;
-		const float fontScale = (font->FontSize > 0.0f) ? (size / font->FontSize) : 1.0f;
-		const char* s = text.data();
-		const char* const end = s + text.size();
-		while (s < end)
-		{
-			const char* hardNl = static_cast<const char*>(std::memchr(s, '\n', static_cast<size_t>(end - s)));
-			const char* segEnd = hardNl ? hardNl : end;
-			if (s == segEnd)
-			{
-				out.lines.emplace_back(s, s);
-				s = hardNl + 1;
-				continue;
-			}
-			const char* e = font->CalcWordWrapPositionA(fontScale, s, segEnd, std::max(8.0f, maxW));
-			if (e <= s)
-				e = s + std::max<size_t>(1, Utf8Step(s, segEnd));
-			const char* lineEnd = e;
-			while (lineEnd > s && lineEnd[-1] == ' ')
-				--lineEnd;
-			out.w = std::max(out.w, font->CalcTextSizeA(size, FLT_MAX, 0.0f, s, lineEnd).x);
-			out.lines.emplace_back(s, lineEnd);
-			s = e;
-			while (s < segEnd && *s == ' ')
-				++s;
-			if (hardNl && s == hardNl)
-				s = hardNl + 1;
-		}
-		out.h = static_cast<float>(out.lines.size()) * lineH;
-		return out;
-	}
-
-	enum class TextAlign : uint8_t { Left, Center, Right };
-
-	void DrawWrappedLines(ImDrawList* dl, ImFont* font, float size, const WrappedText& wt,
-	                      float x, float top, float lineH, TextAlign align, ImU32 color)
-	{
-		float y = top;
-		for (const auto& [b, e] : wt.lines)
-		{
-			const float lw = font->CalcTextSizeA(size, FLT_MAX, 0.0f, b, e).x;
-			const float lx = (align == TextAlign::Left) ? x
-				: (align == TextAlign::Center ? x - lw * 0.5f : x - lw);
-			dl->AddText(font, size, ImVec2(std::round(lx), std::round(y)), color, b, e);
-			y += lineH;
-		}
 	}
 
 	struct ViewportCtx
@@ -884,257 +799,75 @@ namespace
 	}
 
 	// ---- 2. Social / Chat Overlay ----
-	// Exact QuickChatUI.cpp port (brawlonline.net/core/ui/src/QuickChatUI.cpp)
-	void RenderQuickChatCompass(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	// Full 1:1 BrawlOnline interactive Chat (T) ImGui window + QuickChat 4-way D-pad compass.
+	void RenderInteractiveChat(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
 	{
-		if (!s4.quickChatOpen)
-			return;
-
-		const uint64_t nowMs = s4.quickChatNowMs;
-		const float alpha = (nowMs > 0 && nowMs >= s4.quickChatSinceMs)
-			? std::min(1.0f, static_cast<float>(nowMs - s4.quickChatSinceMs) / static_cast<float>(kQcAppearMs))
-			: 1.0f;
-
-		const ImU32 accent = PortColorU32(static_cast<int>(s4.quickChatPortSlot), 255);
-		ImFont* const font = v.med;
-		const float t = std::round(std::clamp(v.gh * 0.022f, 13.0f, 48.0f) * kQcTextScale);
-		const float lineH = std::ceil(font->CalcTextSizeA(t, FLT_MAX, 0.0f, "Ag").y);
-		const float arm = std::round(kQcArm * t);
-		const float dpad = 3.0f * arm;
-		const float pad = kQcPad * t;
-		const float gap = kQcGap * t;
-		const float maxW = std::min(v.gw * 0.78f, kQcMaxWidth * t);
-		const float sideMax = std::max(4.0f * t, std::min(kQcSideMax * t, (maxW - 2.0f * pad - dpad - 2.0f * gap) * 0.5f));
-
-		// Directions: 0=Up, 1=Right, 2=Down, 3=Left
-		std::array<WrappedText, 4> w;
-		w[3] = WrapText(font, t, s4.quickChatGroupPhrases[3], sideMax, lineH);
-		w[1] = WrapText(font, t, s4.quickChatGroupPhrases[1], sideMax, lineH);
-		const float dash = 1.2f * t;
-		const float sideW = std::max({ w[3].w, w[1].w, dash });
-		const float middleW = 2.0f * sideW + 2.0f * gap + dpad;
-		const float upDownMax = std::max(middleW, std::min(maxW - 2.0f * pad, kQcUpDownMin * t));
-		w[0] = WrapText(font, t, s4.quickChatGroupPhrases[0], upDownMax, lineH);
-		w[2] = WrapText(font, t, s4.quickChatGroupPhrases[2], upDownMax, lineH);
-
-		const float noticeT = std::round(t * 0.85f);
-		const float noticeLineH = std::ceil(font->CalcTextSizeA(noticeT, FLT_MAX, 0.0f, "Ag").y);
-		const float innerW = std::max({ middleW, w[0].w, w[2].w });
-		const WrappedText noticeW = WrapText(font, noticeT, s4.quickChatErrorNotice, innerW, noticeLineH);
-
-		const float upH = std::max(w[0].h, lineH);
-		const float downH = std::max(w[2].h, lineH);
-		const float middleH = std::max({ dpad, w[3].h, w[1].h });
-		const float timerH = std::max(2.0f * v.sc, std::round(0.12f * t));
-		float innerH = upH + gap + middleH + gap + downH;
-		if (!s4.quickChatErrorNotice.empty())
-			innerH += gap * 0.8f + noticeW.h;
-
-		const float panelW = std::ceil(innerW + 2.0f * pad);
-		const float panelH = std::ceil(innerH + 2.0f * pad);
-		float x0 = std::round(v.px(0.50f) - panelW * 0.5f);
-		float y0 = std::round(v.py(0.50f) - panelH * 0.5f);
-		x0 = std::clamp(x0, 0.0f, std::max(0.0f, v.winW - panelW));
-		y0 = std::clamp(y0, 0.0f, std::max(0.0f, v.winH - panelH));
-		const float x1 = x0 + panelW;
-		const float y1 = y0 + panelH;
-		const float radius = std::round(0.55f * t);
-
-		const auto& pal = Pal();
-		AddTranslucentCard(v.dl, ImVec2(x0, y0), ImVec2(x1, y1), radius, v.sc,
-			FadeColor(pal.cardFill, alpha), FadeColor(pal.cardBorder, alpha), std::max(1.0f, v.sc), alpha);
-
-		// 4-arm D-pad
-		const float cx = std::round(x0 + pad + innerW * 0.5f);
-		const float cy = std::round(y0 + pad + upH + gap + middleH * 0.5f);
-		const float h = arm * 0.5f;
-		const float big = arm * 1.5f;
-		const float round = std::round(0.22f * arm);
-		const ImU32 armCol = FadeColor(IM_COL32(64, 68, 80, 255), alpha);
-		v.dl->AddRectFilled(ImVec2(cx - h, cy - big), ImVec2(cx + h, cy + big), armCol, round);
-		v.dl->AddRectFilled(ImVec2(cx - big, cy - h), ImVec2(cx + big, cy + h), armCol, round);
-
-		struct ArmDesc
-		{
-			ImVec2 a, b;
-			ImDrawFlags corners;
-			ImVec2 dir;
-		};
-		const std::array<ArmDesc, 4> arms = {{
-			{ ImVec2(cx - h, cy - big), ImVec2(cx + h, cy - h), ImDrawFlags_RoundCornersTop, ImVec2(0.0f, -1.0f) },
-			{ ImVec2(cx + h, cy - h), ImVec2(cx + big, cy + h), ImDrawFlags_RoundCornersRight, ImVec2(1.0f, 0.0f) },
-			{ ImVec2(cx - h, cy + h), ImVec2(cx + h, cy + big), ImDrawFlags_RoundCornersBottom, ImVec2(0.0f, 1.0f) },
-			{ ImVec2(cx - big, cy - h), ImVec2(cx - h, cy + h), ImDrawFlags_RoundCornersLeft, ImVec2(-1.0f, 0.0f) },
-		}};
-		const int activeGrp = std::clamp(s4.quickChatGroup, 0, 3);
-		const float notch = 0.3f * arm;
-		for (int d = 0; d < 4; ++d)
-		{
-			const ArmDesc& a = arms[d];
-			const bool lit = (d == activeGrp);
-			if (lit)
-				v.dl->AddRectFilled(a.a, a.b, FadeColor(accent, alpha), round, a.corners);
-			const ImVec2 nc((a.a.x + a.b.x) * 0.5f + a.dir.x * 0.08f * arm,
-			                (a.a.y + a.b.y) * 0.5f + a.dir.y * 0.08f * arm);
-			const ImVec2 tip(nc.x + a.dir.x * notch * 0.6f, nc.y + a.dir.y * notch * 0.6f);
-			const ImVec2 side(-a.dir.y * notch * 0.7f, a.dir.x * notch * 0.7f);
-			const ImVec2 base(nc.x - a.dir.x * notch * 0.4f, nc.y - a.dir.y * notch * 0.4f);
-			v.dl->AddTriangleFilled(
-				tip,
-				ImVec2(base.x + side.x, base.y + side.y),
-				ImVec2(base.x - side.x, base.y - side.y),
-				FadeColor(lit ? IM_COL32(17, 18, 23, 220) : IM_COL32(150, 155, 172, 255), alpha));
-		}
-		v.dl->AddCircleFilled(ImVec2(cx, cy), 0.2f * arm, FadeColor(IM_COL32(44, 47, 56, 255), alpha));
-
-		// Phrases (or short dash if empty)
-		const ImU32 dashCol = IM_COL32(86, 90, 104, 255);
-		struct Place
-		{
-			float x, top;
-			TextAlign align;
-		};
-		std::array<Place, 4> places{};
-		places[0] = { cx, y0 + pad + upH - std::max(w[0].h, lineH), TextAlign::Center };
-		places[2] = { cx, y0 + pad + upH + gap + middleH + gap, TextAlign::Center };
-		places[3] = { cx - big - gap, cy - std::max(w[3].h, lineH) * 0.5f, TextAlign::Right };
-		places[1] = { cx + big + gap, cy - std::max(w[1].h, lineH) * 0.5f, TextAlign::Left };
-
-		for (int d = 0; d < 4; ++d)
-		{
-			const Place& p = places[d];
-			const WrappedText& m = w[d];
-			if (m.lines.empty())
-			{
-				const float dx = (p.align == TextAlign::Left) ? p.x
-					: (p.align == TextAlign::Center ? p.x - dash * 0.5f : p.x - dash);
-				const float dy = std::round(p.top + lineH * 0.5f);
-				const float thick = std::max(2.0f * v.sc, std::round(0.1f * t));
-				v.dl->AddRectFilled(ImVec2(dx, dy - thick * 0.5f), ImVec2(dx + dash, dy + thick * 0.5f),
-					FadeColor(dashCol, alpha), thick * 0.5f);
-				continue;
-			}
-			DrawWrappedLines(v.dl, font, t, m, p.x, p.top, lineH, p.align, FadeColor(pal.textPrimary, alpha));
-		}
-
-		if (!s4.quickChatErrorNotice.empty())
-		{
-			const float top = y0 + pad + upH + gap + middleH + gap + downH + gap * 0.8f;
-			DrawWrappedLines(v.dl, font, noticeT, noticeW, cx, top, noticeLineH,
-				TextAlign::Center, FadeColor(pal.accentAmber, alpha));
-		}
-
-		// Centered shrinking decay bar along bottom edge
-		const float left = x0 + radius;
-		const float right = x1 - radius;
-		const float ty = y1 - std::round(pad * 0.42f);
-		float fill = 1.0f;
-		if (s4.quickChatOpenMs > 0 && nowMs > 0 && s4.quickChatLastPressMs > 0)
-		{
-			const uint64_t elapsed = (nowMs >= s4.quickChatLastPressMs) ? (nowMs - s4.quickChatLastPressMs) : 0;
-			const uint64_t remain = (s4.quickChatOpenMs > elapsed) ? (s4.quickChatOpenMs - elapsed) : 0;
-			fill = static_cast<float>(remain) / static_cast<float>(s4.quickChatOpenMs);
-		}
-		v.dl->AddRectFilled(ImVec2(left, ty - timerH * 0.5f), ImVec2(right, ty + timerH * 0.5f),
-			FadeColor(IM_COL32(255, 255, 255, 18), alpha), timerH * 0.5f);
-		const float mid = (left + right) * 0.5f;
-		const float half = (right - left) * 0.5f * fill;
-		v.dl->AddRectFilled(ImVec2(mid - half, ty - timerH * 0.5f), ImVec2(mid + half, ty + timerH * 0.5f),
-			FadeColor(accent, alpha * 0.85f), timerH * 0.5f);
-	}
-
-	void RenderChatFeed(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
-	{
-		if (s4.recentChatLines.empty() && s4.quickChatBanner.empty())
-			return;
 		if (s4.codePrompt != Smash4Online::CodePromptKind::None)
+		{
+			WindowSystem::GetWindowInfo().chat_typing.store(false, std::memory_order_release);
 			return;
+		}
 
-		// Top-left during matches; bottom-left above character portraits/nameplates otherwise
-		const bool growDown = (s4.state == Smash4Online::State::InMatchRollback && s4.inMatchNet);
-		const float anchorX = v.px(0.020f);
-		const float anchorY = growDown ? v.py(0.032f) : v.py(0.594f);
+		ForGloryOnline::OnlineChatUi::FrameInput fi{};
+		fi.active = s4.chatActive;
+		fi.inMatch = (s4.state == Smash4Online::State::InMatchRollback);
+		fi.onCss = s4.onOnlineCss;
+		fi.isRoom = s4.chatIsRoom;
+		fi.isSpectate = s4.chatIsSpectate;
+		fi.groupNumber = s4.chatGroupNumber;
+		fi.serial = s4.chatSerial;
+		fi.lastMessageMs = s4.chatLastMessageMs;
+		fi.code = s4.chatCode;
 
-		const auto& pal = Pal();
-		const float fontSz = v.smallSz * 0.90f;
-		const float padX = 11.0f * v.sc;
-		const float padY = 5.0f * v.sc;
-		const float gap = 4.0f * v.sc;
-		const float maxW = v.gw * 0.40f;
-		const float rad = std::round(6.0f * v.sc);
-
-		struct FeedEntry
+		fi.members.reserve(s4.chatMembers.size());
+		for (const auto& m : s4.chatMembers)
 		{
-			std::string prefix;
-			std::string text;
-			ImU32 senderCol = 0;
-			ImU32 bodyCol = 0;
+			ForGloryOnline::OnlineChatUi::MemberInfo dst{};
+			dst.uid = m.uid;
+			dst.name = m.name;
+			dst.code = m.code;
+			dst.isMe = m.isMe;
+			dst.hasKey = m.hasKey;
+			dst.hidden = m.hidden;
+			dst.color = m.color;
+			fi.members.push_back(std::move(dst));
+		}
+
+		fi.lines.reserve(s4.recentChatLines.size());
+		for (const auto& ln : s4.recentChatLines)
+		{
+			ForGloryOnline::OnlineChatUi::LineInfo dst{};
+			dst.id = ln.id;
+			dst.kind = ln.kind;
+			dst.uid = ln.uid;
+			dst.name = ln.sender;
+			dst.text = ln.text;
+			dst.color = ln.color;
+			fi.lines.push_back(std::move(dst));
+		}
+
+		fi.quickChat.open = s4.quickChatOpen;
+		fi.quickChat.group = s4.quickChatGroup;
+		fi.quickChat.groupPhrases = s4.quickChatGroupPhrases;
+		fi.quickChat.sinceMs = s4.quickChatSinceMs;
+		fi.quickChat.lastPressMs = s4.quickChatLastPressMs;
+		fi.quickChat.nowMs = s4.quickChatNowMs;
+		fi.quickChat.openMs = s4.quickChatOpenMs;
+		fi.quickChat.portSlot = s4.quickChatPortSlot;
+		fi.quickChat.errorNotice = s4.quickChatErrorNotice;
+
+		fi.safeX = v.gx;
+		fi.safeY = v.gy;
+		fi.safeW = v.gw;
+		fi.safeH = v.gh;
+		fi.scale = v.sc;
+		fi.fallbackFont = v.small;
+		fi.sendFn = [](const std::string& text) { return Smash4Online::SendChatText(text); };
+		fi.blockKeyboardFn = [](bool typing) {
+			WindowSystem::GetWindowInfo().chat_typing.store(typing, std::memory_order_release);
 		};
-		std::vector<FeedEntry> entries;
-		if (!s4.recentChatLines.empty())
-		{
-			const size_t start = s4.recentChatLines.size() > 3 ? (s4.recentChatLines.size() - 3) : 0;
-			for (size_t i = start; i < s4.recentChatLines.size(); ++i)
-			{
-				const auto& msg = s4.recentChatLines[i];
-				FeedEntry fe;
-				fe.senderCol = pal.textPrimary;
-				fe.bodyCol = pal.textPrimary;
-				if (msg.kind == 2) // System
-				{
-					fe.senderCol = pal.accentGold;
-					fe.bodyCol = IM_COL32(252, 236, 188, 255);
-				}
-				else if (msg.kind == 1) // Own
-				{
-					fe.senderCol = pal.accentBlue;
-					fe.prefix = msg.sender.empty() ? "You: " : (msg.sender + ": ");
-				}
-				else // Peer
-				{
-					fe.senderCol = (msg.color > 0) ? PortColorU32(msg.color - 1, 255) : pal.textPrimary;
-					fe.prefix = msg.sender.empty() ? "" : (msg.sender + ": ");
-				}
-				fe.text = msg.text;
-				entries.push_back(std::move(fe));
-			}
-		}
-		else
-		{
-			FeedEntry fe;
-			fe.senderCol = pal.accentUnranked;
-			fe.bodyCol = IM_COL32(210, 248, 222, 255);
-			fe.text = s4.quickChatBanner;
-			entries.push_back(std::move(fe));
-		}
 
-		float curY = anchorY;
-		const int count = static_cast<int>(entries.size());
-		for (int k = 0; k < count; ++k)
-		{
-			const FeedEntry& e = growDown ? entries[static_cast<size_t>(k)]
-			                              : entries[static_cast<size_t>(count - 1 - k)];
-			const float prefW = e.prefix.empty() ? 0.0f : v.small->CalcTextSizeA(fontSz, FLT_MAX, 0.0f, e.prefix.c_str()).x;
-			const float bodyW = v.small->CalcTextSizeA(fontSz, FLT_MAX, 0.0f, e.text.c_str()).x;
-			const float boxW = std::min(maxW, prefW + bodyW + padX * 2.0f + 3.0f * v.sc);
-			const float boxH = fontSz + padY * 2.0f;
-			const float by0 = growDown ? curY : (curY - boxH);
-
-			v.dl->AddRectFilled(ImVec2(anchorX, by0), ImVec2(anchorX + boxW, by0 + boxH), IM_COL32(17, 18, 23, 212), rad);
-			v.dl->AddRectFilled(ImVec2(anchorX, by0 + 4.0f * v.sc), ImVec2(anchorX + 2.5f * v.sc, by0 + boxH - 4.0f * v.sc),
-				FadeColor(e.senderCol, 0.85f), 1.5f * v.sc);
-			v.dl->AddRect(ImVec2(anchorX, by0), ImVec2(anchorX + boxW, by0 + boxH), IM_COL32(255, 255, 255, 24), rad, 0, 1.0f);
-
-			const float ty = by0 + padY;
-			const float textX = anchorX + padX;
-			if (!e.prefix.empty())
-				AddShadowText(v.dl, v.small, fontSz, ImVec2(textX, ty), e.senderCol, e.prefix.c_str());
-			v.dl->PushClipRect(ImVec2(textX + prefW, by0), ImVec2(anchorX + boxW - padX * 0.6f, by0 + boxH), true);
-			AddShadowText(v.dl, v.small, fontSz, ImVec2(textX + prefW, ty), e.bodyCol, e.text.c_str());
-			v.dl->PopClipRect();
-
-			curY = growDown ? (by0 + boxH + gap) : (by0 - gap);
-		}
+		ForGloryOnline::OnlineChatUi::Display(fi);
 	}
 
 	// ---- 3. Network / Ping Telemetry Overlays ----
@@ -1242,9 +975,9 @@ namespace
 		AddShadowText(v.dl, v.big, sz, ImVec2(tx, ty), pal.accentGold, setText.c_str());
 	}
 
-	// BrawlOnline-style player Display Name & Connect Code cleanly underneath each fighter's
-	// bottom Smash 4 percent HUD card (frameless crisp Smash 4 Gothic font with dark outline,
-	// zero overlap with stocks, percent digits, or Mii class nameplate).
+	// BrawlOnline-exact enlarged centered Display-Name-Only HUD directly beneath each fighter's
+	// Smash 4 percent HUD card (match_hud.cpp L159-295 parity: zero connect code, full vertical
+	// height with horizontal-only condensing when wider than maxCardW, crisp dark alpha-255 outline).
 	void RenderMatchHudPlayerNames(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
 	{
 		if (s4.state != Smash4Online::State::InMatchRollback || s4.matchHudPlayerCount == 0u)
@@ -1253,8 +986,7 @@ namespace
 		bool anyLabel = false;
 		for (uint8_t i = 0u; i < count; ++i)
 		{
-			if (s4.matchHudPlayers[i].active &&
-			    (!s4.matchHudPlayers[i].displayName.empty() || !s4.matchHudPlayers[i].connectCode.empty()))
+			if (s4.matchHudPlayers[i].active && !s4.matchHudPlayers[i].displayName.empty())
 			{
 				anyLabel = true;
 				break;
@@ -1263,72 +995,64 @@ namespace
 		if (!anyLabel)
 			return;
 
-		// Measured Smash 4 Wii U 16:9 percent HUD card horizontal centers (normalized 0..1).
-		static constexpr float kCenter2P[2] = { 0.3125f, 0.6875f };
-		static constexpr float kCenter3P[3] = { 0.2188f, 0.5000f, 0.7812f };
-		static constexpr float kCenter4P[4] = { 0.1719f, 0.3906f, 0.6094f, 0.8281f };
+		// Measured Smash 4 Wii U 16:9 visual percent HUD card horizontal centers (normalized 0..1)
+		// calibrated directly against live 1920x1080 2P and 4P captures (portrait + % + stock row).
+		static constexpr float kCenter2P[2] = { 0.2950f, 0.6700f };
+		static constexpr float kCenter3P[3] = { 0.2015f, 0.4828f, 0.7640f };
+		static constexpr float kCenter4P[4] = { 0.1542f, 0.3729f, 0.5917f, 0.8104f };
 
 		const bool compact8P = (count >= 5u);
-		const float nameSz = compact8P ? (v.tinySz * 0.84f) : (v.smallSz * 0.88f);
-		const float codeSz = nameSz * 0.86f;
-		ImFont* nameFont = compact8P ? v.tiny : v.small;
-		ImFont* codeFont = v.tiny;
+		// Enlarged ~26.3px at 1080p / ~17.5px at 720p (v.smallSz = 22.68px -> 26.3px) for BrawlOnline bold clarity.
+		const float nameSz = compact8P
+			? std::clamp(v.smallSz * 0.94f, 12.0f, 38.0f)
+			: std::clamp(v.smallSz * 1.16f, 15.0f, 52.0f);
+		ImFont* const nameFont = compact8P ? (v.small ? v.small : v.tiny) : (v.med ? v.med : v.small);
 		const float maxCardW = (count == 1u) ? (v.gw * 0.24f)
-			: (count == 2u) ? (v.gw * 0.23f)
-			: (count == 3u) ? (v.gw * 0.21f)
+			: (count == 2u) ? (v.gw * 0.235f)
+			: (count == 3u) ? (v.gw * 0.215f)
 			: (count == 4u) ? (v.gw * 0.195f)
 			: (v.gw * 0.108f);
-		// Sits cleanly below Smash 4's stock head icons (y=0.92..0.952) and bottom nameplate bar
-		// so 2-stock, 3-stock, and 4-stock (4xM) cards never collide with player names/codes.
-		const float yBase = std::round(v.py(0.964f));
-		const float outOff = std::max(1.0f, std::round(1.35f * v.sc));
-		const ImU32 outlineCol = IM_COL32(6, 8, 12, 248);
-		const ImU32 nameCol = IM_COL32(250, 252, 255, 255);
-		const ImU32 codeCol = IM_COL32(232, 238, 248, 255);
 
-		auto drawOutlinedText = [&](ImFont* font, float sz, float x, float y, ImU32 col, const char* txt) {
-			const float rx = std::round(x);
+		// Positioned cleanly below all 4 stock head icons (Falcon/Bowser chin bottoms at y=0.964)
+		// with zero stock-icon outline overlap and clean margin above the bottom screen edge.
+		const float yBase = std::round(v.py(0.969f));
+		const float outOff = std::max(1.6f * v.sc, std::round(1.75f * v.sc));
+		const ImU32 outlineCol = IM_COL32(4, 6, 10, 255);
+		const ImU32 dropCol = IM_COL32(0, 0, 0, 215);
+		const ImU32 nameCol = IM_COL32(252, 253, 255, 255);
+
+		auto drawOutlinedCentered = [&](float cx, float y, const std::string& txt) {
+			const ImVec2 rawSz = nameFont->CalcTextSizeA(nameSz, FLT_MAX, 0.0f, txt.c_str());
+			const float scaleX = (rawSz.x > maxCardW && rawSz.x > 1.0f) ? (maxCardW / rawSz.x) : 1.0f;
+			const float rx = std::round(cx - rawSz.x * 0.5f);
 			const float ry = std::round(y);
-			v.dl->AddText(font, sz, ImVec2(rx - outOff, ry), outlineCol, txt);
-			v.dl->AddText(font, sz, ImVec2(rx + outOff, ry), outlineCol, txt);
-			v.dl->AddText(font, sz, ImVec2(rx, ry - outOff), outlineCol, txt);
-			v.dl->AddText(font, sz, ImVec2(rx, ry + outOff), outlineCol, txt);
-			v.dl->AddText(font, sz, ImVec2(rx - outOff, ry - outOff), outlineCol, txt);
-			v.dl->AddText(font, sz, ImVec2(rx + outOff, ry - outOff), outlineCol, txt);
-			v.dl->AddText(font, sz, ImVec2(rx - outOff, ry + outOff), outlineCol, txt);
-			v.dl->AddText(font, sz, ImVec2(rx + outOff, ry + outOff), outlineCol, txt);
-			v.dl->AddText(font, sz, ImVec2(rx, ry), col, txt);
-		};
+			const int vtxStart = v.dl->VtxBuffer.Size;
 
-		auto fitText = [](ImFont* font, float sz, std::string text, float maxW) -> std::string {
-			if (text.empty() || maxW <= 8.0f)
-				return {};
-			if (font->CalcTextSizeA(sz, FLT_MAX, 0.0f, text.c_str()).x <= maxW)
-				return text;
-			while (text.size() > 1u)
+			// Subtle downward drop shadow + strong 8-way alpha-255 dark outline for high contrast on bright stages.
+			v.dl->AddText(nameFont, nameSz, ImVec2(rx, ry + outOff * 1.45f), dropCol, txt.c_str());
+			v.dl->AddText(nameFont, nameSz, ImVec2(rx - outOff, ry), outlineCol, txt.c_str());
+			v.dl->AddText(nameFont, nameSz, ImVec2(rx + outOff, ry), outlineCol, txt.c_str());
+			v.dl->AddText(nameFont, nameSz, ImVec2(rx, ry - outOff), outlineCol, txt.c_str());
+			v.dl->AddText(nameFont, nameSz, ImVec2(rx, ry + outOff), outlineCol, txt.c_str());
+			v.dl->AddText(nameFont, nameSz, ImVec2(rx - outOff, ry - outOff), outlineCol, txt.c_str());
+			v.dl->AddText(nameFont, nameSz, ImVec2(rx + outOff, ry - outOff), outlineCol, txt.c_str());
+			v.dl->AddText(nameFont, nameSz, ImVec2(rx - outOff, ry + outOff), outlineCol, txt.c_str());
+			v.dl->AddText(nameFont, nameSz, ImVec2(rx + outOff, ry + outOff), outlineCol, txt.c_str());
+			v.dl->AddText(nameFont, nameSz, ImVec2(rx, ry), nameCol, txt.c_str());
+
+			// Horizontal-only condense ONLY when wider than maxCardW, preserving full vertical height.
+			if (scaleX < 0.999f)
 			{
-				text.pop_back();
-				std::string cand = text + "...";
-				if (font->CalcTextSizeA(sz, FLT_MAX, 0.0f, cand.c_str()).x <= maxW)
-					return cand;
+				const int vtxEnd = v.dl->VtxBuffer.Size;
+				for (int vi = vtxStart; vi < vtxEnd; ++vi)
+					v.dl->VtxBuffer[vi].pos.x = cx + (v.dl->VtxBuffer[vi].pos.x - cx) * scaleX;
 			}
-			return text;
 		};
 
 		for (uint8_t i = 0u; i < count; ++i)
 		{
 			const auto& hp = s4.matchHudPlayers[i];
-			if (!hp.active)
-				continue;
-			std::string disp = hp.displayName;
-			std::string code = (!compact8P && !hp.connectCode.empty() && hp.connectCode != disp)
-				? hp.connectCode : std::string{};
-			if (disp.empty() && !code.empty())
-			{
-				disp = code;
-				code.clear();
-			}
-			if (disp.empty())
+			if (!hp.active || hp.displayName.empty())
 				continue;
 
 			float nx = 0.50f;
@@ -1336,22 +1060,9 @@ namespace
 			else if (count == 3u) nx = kCenter3P[i];
 			else if (count == 4u) nx = kCenter4P[i];
 			else if (count >= 5u) nx = 0.088f + static_cast<float>(i) * (0.824f / static_cast<float>(count - 1u));
-			const float cx = v.px(nx);
+			const float cx = std::round(v.px(nx));
 
-			const float codeGap = code.empty() ? 0.0f : (7.0f * v.sc);
-			const float codeW = code.empty() ? 0.0f : codeFont->CalcTextSizeA(codeSz, FLT_MAX, 0.0f, code.c_str()).x;
-			const float availNameW = std::max(28.0f * v.sc, maxCardW - codeW - codeGap);
-			disp = fitText(nameFont, nameSz, std::move(disp), availNameW);
-			const ImVec2 nSzPx = nameFont->CalcTextSizeA(nameSz, FLT_MAX, 0.0f, disp.c_str());
-			const float totalW = nSzPx.x + codeGap + codeW;
-			const float x0 = std::round(cx - totalW * 0.5f);
-
-			drawOutlinedText(nameFont, nameSz, x0, yBase, nameCol, disp.c_str());
-			if (!code.empty())
-			{
-				const float cy = yBase + (nameSz - codeSz) * 0.55f;
-				drawOutlinedText(codeFont, codeSz, x0 + nSzPx.x + codeGap, cy, codeCol, code.c_str());
-			}
+			drawOutlinedCentered(cx, yBase, hp.displayName);
 		}
 	}
 
@@ -1666,11 +1377,7 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 	RenderNetworkNotices(v, s4);
 	RenderPauseQuitHint(v, s4);
 
-	// 3. Social / chat overlay (feed stack & QuickChat 4-way D-pad compass)
-	RenderChatFeed(v, s4);
-	RenderQuickChatCompass(v, s4);
-
-	// 4. Room selection, code entry & minimal Ranked high-ping fallback
+	// 3. Room selection, code entry & minimal Ranked high-ping fallback
 	switch (s4.codePrompt)
 	{
 	case Smash4Online::CodePromptKind::WithFriendsMenu:
@@ -1689,6 +1396,9 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 	}
 
 	ImGui::PopFont();
+
+	// 4. Full 1:1 BrawlOnline interactive Chat (T) window + QuickChat 4-way D-pad compass
+	RenderInteractiveChat(v, s4);
 }
 
 } // namespace Smash4OverlayUi

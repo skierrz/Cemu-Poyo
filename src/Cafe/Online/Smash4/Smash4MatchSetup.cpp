@@ -1,4 +1,5 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#include "Cafe/Online/Smash4/Smash4Theme.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
@@ -244,6 +245,13 @@ namespace Smash4Online::Detail
 			WriteBE16(slotBase + 0xE8u + static_cast<uint32_t>(outIdx) * 2u, 0u);
 	}
 
+	uint8_t ResolveFighterCostumeCount(uint8_t fighterId) noexcept
+	{
+		// Query live mounted ui_character_db.bin costume count (falls back to 16 for Little Mac, 8 otherwise).
+		const uint8_t dbCount = Smash4Theme::GetFighterCostumeCount(fighterId);
+		return (dbCount >= 1u && dbCount <= 254u) ? dbCount : ((fighterId == kLittleMacFighterId) ? 16u : 8u);
+	}
+
 	// Deterministically resolve Random picks (0 or 200) across all peers into guaranteed unlocked base starters.
 	void ResolveRandomFighters(MatchSetup& setup, const std::string& matchId) noexcept
 	{
@@ -256,7 +264,7 @@ namespace Smash4Online::Detail
 			const std::string key = matchId + ":rand:" + std::to_string(s);
 			const uint64_t h = Fnv1a64Bytes(reinterpret_cast<const uint8_t*>(key.data()), key.size());
 			p.fighterId = kUnlockedStarterFighterIds[h % kNumStarters];
-			p.costumeId = static_cast<uint8_t>((h >> 16) % CostumeCountForFighter(p.fighterId));
+			p.costumeId = static_cast<uint8_t>((h >> 16) % ResolveFighterCostumeCount(p.fighterId));
 			cemuLog_log(LogType::Force, "[Smash4Online] Resolved Random slot {} -> fighter={} costume={}", s, p.fighterId, p.costumeId);
 		}
 	}
@@ -281,6 +289,7 @@ namespace Smash4Online::Detail
 	}
 
 	// Resolve identical (fighterId, costumeId) collisions deterministically; team-aware in plain Team Colors mode.
+	// Preserves valid mod-expanded costume IDs (0..254) without modulo-wrapping against stock 8-skin limits.
 	void ResolveColorClashes(MatchSetup& setup, bool enforceTeamColors) noexcept
 	{
 		for (size_t i = 0; i < setup.players.size(); ++i)
@@ -288,11 +297,13 @@ namespace Smash4Online::Detail
 			auto& p = setup.players[i];
 			if (!p.active || p.fighterId == 0xFF)
 				continue;
-			const uint8_t maxCostumes = CostumeCountForFighter(p.fighterId);
+			const uint8_t dbCostumes = ResolveFighterCostumeCount(p.fighterId);
+			if (p.costumeId >= 0xFFu)
+				p.costumeId = 0u;
+			const uint8_t maxCostumes = std::max<uint8_t>(
+				dbCostumes, static_cast<uint8_t>(std::min<uint32_t>(254u, static_cast<uint32_t>(p.costumeId) + 1u)));
 			if (enforceTeamColors && setup.teamBattle)
 				p.costumeId = PickTeamColorCostume(p.teamId, p.costumeId, maxCostumes);
-			else
-				p.costumeId %= maxCostumes;
 
 			for (uint8_t tries = 0; tries < maxCostumes; ++tries)
 			{
@@ -326,6 +337,39 @@ namespace Smash4Online::Detail
 			mixU8(static_cast<uint8_t>((v >> 8) & 0xFFu));
 			mixU8(static_cast<uint8_t>(v & 0xFFu));
 		};
+		// Mix full 32-byte active mod manifest SHA-256 so mismatched patch_*.asm / content mods never pass S4SK.
+		std::array<uint8_t, 32> manifestSha256{};
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+			manifestSha256 = ForGloryOnline::CoreBackend::GetActiveManifestSha256();
+#endif
+		for (uint8_t b : manifestSha256)
+			mixU8(b);
+
+		// Mix active ruleset & handicap policy so peers with different rules/handicap never launch into Frame-0 desync.
+		uint8_t style = 1u;
+		uint8_t damageRatio = 10u;
+		uint8_t itemFrequency = 0u;
+		bool scoreDisplay = false;
+		bool damageGauge = true;
+		bool pauseEnabled = setup.pauseEnabled;
+		(void)GetRoomRuleOverridesForMatch(style, damageRatio, itemFrequency, scoreDisplay, damageGauge, pauseEnabled);
+		uint8_t handicapMode = 0u;
+		uint16_t maxHandicapPct = 0u;
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+			ForGloryOnline::Extensions::GetDefaultOnlineHandicapPolicy(handicapMode, maxHandicapPct);
+#endif
+		mixU8(style);
+		mixU8(damageRatio);
+		mixU8(itemFrequency);
+		mixU8(scoreDisplay ? 1u : 0u);
+		mixU8(damageGauge ? 1u : 0u);
+		mixU8(setup.customSpecialsEnabled ? 1u : 0u);
+		mixU8(handicapMode);
+		mixU8(static_cast<uint8_t>(maxHandicapPct & 0xFFu));
+		mixU8(static_cast<uint8_t>((maxHandicapPct >> 8u) & 0xFFu));
+
 		mixU8(setup.stageId);
 		mixU8(setup.stageForm);
 		mixU8(static_cast<uint8_t>(setup.substageVariant));
@@ -333,7 +377,7 @@ namespace Smash4Online::Detail
 		mixU8(setup.timeMinutes);
 		mixU8(setup.teamBattle ? 1u : 0u);
 		mixU8(setup.teamAttack ? 1u : 0u);
-		mixU8(setup.pauseEnabled ? 1u : 0u);
+		mixU8(pauseEnabled ? 1u : 0u);
 		mixU8(gcSlotMask);
 		mixU32(static_cast<uint32_t>((setup.matchSeed >> 32) & 0xFFFFFFFFu));
 		mixU32(static_cast<uint32_t>(setup.matchSeed & 0xFFFFFFFFu));
@@ -350,6 +394,7 @@ namespace Smash4Online::Detail
 			mixU8(p.fighterId);
 			mixU8(p.costumeId);
 			mixU8(p.teamId);
+			mixU8((handicapMode == 2u && maxHandicapPct > 0u) ? p.handicapIdx : 0u);
 			mixU8(p.isCpu ? 1u : 0u);
 			mixU8(static_cast<uint8_t>(p.padSlot));
 			mixU8(p.hasKeyConfig ? 1u : 0u);
@@ -486,7 +531,9 @@ namespace Smash4Online::Detail
 				uint16_t slotHandicapDmg = 0u;
 				if (handicapMode == 2u && maxHandicapPct > 0u)
 				{
-					const uint8_t rawIdx = ReadU8(sb + 0x18u + 0x00u);
+					// Use S4MS-synced per-slot handicapIdx for online netplay (deterministic across peers);
+					// fall back to local CSS block only for offline/harness launches.
+					const uint8_t rawIdx = setup.startNetSession ? p.handicapIdx : ReadU8(sb + 0x18u + 0x00u);
 #if defined(ENABLE_4GLORY_PLUGIN)
 					slotHandicapIdx = smash4_online::guest_layout::clamp_handicap_idx(rawIdx, maxHandicapPct);
 					slotHandicapDmg = smash4_online::guest_layout::handicap_damage_for_idx(slotHandicapIdx);
@@ -578,9 +625,19 @@ namespace Smash4Online::Detail
 		}
 		writeStage12(kVaCssSelectionBlock + kCssStageBlockOff);
 
-		// 3. Seed Master PRNG (0x105759C0..0x105759CF)
-		const uint32_t sHi = static_cast<uint32_t>((setup.matchSeed >> 32) & 0xFFFFFFFFu);
-		const uint32_t sLo = static_cast<uint32_t>(setup.matchSeed & 0xFFFFFFFFu);
+		// 3. Seed Master PRNG (0x105759C0..0x105759CF) and deterministic BattleScene::OnSimStart
+		//    battleInitSeed in LocalCssBlock + 0x48C (0x1048C258) so BuildMatchFromCSS copies an
+		//    identical seed into MatchRuleSetup + 0xA8 (0x10470DD8) before Stage::ShuffleSpawnPoints.
+		const uint64_t seed64 = (setup.matchSeed != 0ull) ? setup.matchSeed : 0x534D345355533330ULL;
+		const uint32_t sHi = static_cast<uint32_t>((seed64 >> 32) & 0xFFFFFFFFu);
+		const uint32_t sLo = static_cast<uint32_t>(seed64 & 0xFFFFFFFFu);
+#if defined(ENABLE_4GLORY_PLUGIN)
+		const uint32_t battleInitSeed = wiiunet::smash4::seed::seed_low32_nonzero(
+			wiiunet::smash4::seed::derive_subseed(seed64, wiiunet::smash4::seed::kDomainGuestMatch));
+#else
+		const uint32_t battleInitSeed = sLo ? sLo : 0x9ABCDEF0u;
+#endif
+		WriteBE32(kVaCssSelectionBlock + 0x48Cu, battleInitSeed);
 		WriteBE32(kVaMasterPrng + 0x00u, sHi ? sHi : 0x12345678u);
 		WriteBE32(kVaMasterPrng + 0x04u, sLo ? sLo : 0x9ABCDEF0u);
 		WriteBE32(kVaMasterPrng + 0x08u, (sHi ^ 0xA5A55A5Au) | 1u);
@@ -695,6 +752,21 @@ namespace Smash4Online::Detail
 			}
 #endif
 		}
+		// Stamp shared canonical battleInitSeed into MatchRuleSetup + 0xA8 (0x10470DD8) and
+		// clear +0xAC (0x10470DDC = 0) so BattleScene::OnSimStart -> 0x02D87E00 -> Stage::ShuffleSpawnPoints
+		// produces bit-identical spawn positions across Cemu-Poyo <-> Cemu-Poyo and Cemu-Poyo <-> 4glory-jit.
+		{
+			const uint64_t seed64 = (setup.matchSeed != 0ull) ? setup.matchSeed : 0x534D345355533330ULL;
+#if defined(ENABLE_4GLORY_PLUGIN)
+			const uint32_t battleInitSeed = wiiunet::smash4::seed::seed_low32_nonzero(
+				wiiunet::smash4::seed::derive_subseed(seed64, wiiunet::smash4::seed::kDomainGuestMatch));
+#else
+			const uint32_t sLo = static_cast<uint32_t>(seed64 & 0xFFFFFFFFu);
+			const uint32_t battleInitSeed = sLo ? sLo : 0x9ABCDEF0u;
+#endif
+			WriteBE32(0x10470DD8u, battleInitSeed);
+			WriteU8(0x10470DDCu, 0u);
+		}
 		// Re-seed Master PRNG right before MeleeScene consumes it in BattleScene::InitMatchAndSeed
 		Smash4Online::ReseedMatchPrngNow();
 		// MatchSetup base is 0x10470D30 (sub_02FFFF4C): +0x60=timeFrames, +0x64=stocks
@@ -786,7 +858,14 @@ namespace Smash4Online::Detail
 
 	uint32_t SnapshotGameplayState(std::string& descOut)
 	{
-		const uint32_t matchCtrl = g_matchCtrlThis.load(std::memory_order_acquire);
+		// Prefer deterministic guest RAM MeleeRule singleton pointer (USA v304 0x10415684, verified in 0x02FD7CE8)
+		// over non-snapshotted host atomic g_matchCtrlThis so rollback checksums stay 100% deterministic.
+		constexpr uint32_t kVaMeleeRulePtr = 0x10415684u;
+		uint32_t matchCtrl = memory_isAddressRangeAccessible(kVaMeleeRulePtr, 4u)
+			? ReadBE32(kVaMeleeRulePtr)
+			: 0u;
+		if (matchCtrl < 0x10000000u)
+			matchCtrl = g_matchCtrlThis.load(std::memory_order_acquire);
 		uint32_t remainingFrames = 0;
 		uint32_t liveMatchFrame = 0;
 		if (matchCtrl >= 0x10000000u && memory_isAddressRangeAccessible(matchCtrl + 0x310u, 0x18u))
@@ -1069,6 +1148,19 @@ namespace Smash4Online::Detail
 		if (!memory_isAddressRangeAccessible(kVaMatchResult, 0x28u))
 			return;
 
+		// Guard against premature result latching on TIME! ties entering Sudden Death:
+		// retail MeleeRule::SuddenDeathCheck (0x02FD59FC) writes MatchResult+0x127D4 = 7 on tie
+		// (normal/SD finish writes 8 at 0x02FD5D44 before MatchResult::FinalizeWinner 0x02FD5158).
+		const uint8_t endReason = memory_isAddressRangeAccessible(kVaMatchResult + 0x127D4u, 1u)
+			? ReadU8(kVaMatchResult + 0x127D4u)
+			: 0u;
+		if (endReason == 7u)
+		{
+			cemuLog_log(LogType::Force,
+				"[Smash4Online] MatchResult game={} deferring latch (Sudden Death tie endReason=7)", gameNum);
+			return;
+		}
+
 		MatchResultSummary mr{};
 		mr.valid = true;
 		mr.gameNumber = gameNum;
@@ -1078,6 +1170,14 @@ namespace Smash4Online::Detail
 		mr.winnerTeam = ReadU8(kVaMatchResult + 0x23u);
 		mr.displayWinnerSlot = ReadU8(kVaMatchResult + 0x24u);
 		mr.lastPlaceSlot = ReadU8(kVaMatchResult + 0x25u);
+
+		if (mr.numWinners != 1u && !mr.isTeamBattle && g_inMeleeScene.load(std::memory_order_acquire))
+		{
+			cemuLog_log(LogType::Force,
+				"[Smash4Online] MatchResult game={} deferring latch (non-unique numWinners={} while MeleeScene active)",
+				gameNum, mr.numWinners);
+			return;
+		}
 
 		for (uint32_t s = 0; s < 8u; ++s)
 		{

@@ -1,4 +1,5 @@
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+#include "smash4_online/plugins/mod_ruleset_plugin.h"
 
 #include <picojson.h>
 
@@ -573,6 +574,8 @@ namespace ForGloryOnline::CoreBackend
 			g_mmClient.configure(cfg);
 		}
 
+		std::string ActiveModRulesetKeyLocked();
+
 		void InitRoomSlotsLocked(uint8_t maxPlayers, bool isHost, const std::string& code)
 		{
 			g_room.inRoom = true;
@@ -601,9 +604,9 @@ namespace ForGloryOnline::CoreBackend
 			{
 				g_room.rules.valid = true;
 				g_room.rules.style = 1u;
-				const bool isNonVanilla = smash4_online::derive_non_vanilla_mod_active(g_activeManifestSha256);
-				g_room.rules.stocks = isNonVanilla ? 4u : 2u;
-				g_room.rules.timeMinutes = isNonVanilla ? 8u : 6u;
+				const bool is4xm = (ActiveModRulesetKeyLocked() == "4xm");
+				g_room.rules.stocks = is4xm ? 4u : 2u;
+				g_room.rules.timeMinutes = is4xm ? 8u : 6u;
 				g_room.rules.damageRatio = 10u;
 				g_room.rules.teamAttack = true;
 				g_room.rules.damageGauge = true;
@@ -628,12 +631,12 @@ namespace ForGloryOnline::CoreBackend
 				{
 					if (slug == "vanilla" || slug == "smash4" || slug == "default")
 						return std::string("smash4");
-					if (slug == "4xm" || slug.rfind("4xm", 0) == 0)
+					if (slug == "4xm" || slug.rfind("4xm-", 0) == 0 || slug.rfind("4xm_", 0) == 0)
 						return std::string("4xm");
 					return slug;
 				}
 			}
-			return smash4_online::derive_non_vanilla_mod_active(g_activeManifestSha256)
+			return smash4_online::plugins::mod_ruleset_v304::is_canonical_4xm_manifest(g_activeManifestSha256)
 				? std::string("4xm")
 				: std::string("smash4");
 		}
@@ -1165,7 +1168,7 @@ namespace ForGloryOnline::CoreBackend
 					}
 				}
 			}
-			if (smash4_online::derive_non_vanilla_mod_active(g_activeManifestSha256))
+			if (ActiveModRulesetKeyLocked() == "4xm")
 			{
 				ho.starters = { 1u, 19u, 22u, 30u, 29u };
 				ho.stages = { 1u, 19u, 22u, 30u, 29u, 3u, 41u, 10u, 21u, 54u };

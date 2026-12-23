@@ -180,12 +180,29 @@ namespace Rollback
 								continue;
 							const uint64_t pgBase = pg->getCodeCaveBase();
 							const uint64_t pgSize = pg->getCodeCaveSize();
-							if (pgBase == 0 || pgSize == 0)
-								continue;
-							const uint64_t a = std::max<uint64_t>(caveBase, pgBase & ~4095ULL);
-							const uint64_t b = std::min<uint64_t>(caveEnd, (pgBase + pgSize + 4095ULL) & ~4095ULL);
-							if (b > a)
-								pgRanges.emplace_back(a, b);
+							if (pgBase != 0 && pgSize != 0)
+							{
+								const uint64_t a = std::max<uint64_t>(caveBase, pgBase & ~4095ULL);
+								const uint64_t b = std::min<uint64_t>(caveEnd, (pgBase + pgSize + 4095ULL) & ~4095ULL);
+								if (b > a)
+									pgRanges.emplace_back(a, b);
+							}
+							// Also cover explicit CODE_CAVE PatchEntryInstruction pages (e.g. mods writing
+							// directly to 0x018xxxxx without `.origin = codecave`).
+							for (PatchEntry* pe : pg->getPatches())
+							{
+								auto* instr = dynamic_cast<PatchEntryInstruction*>(pe);
+								if (!instr)
+									continue;
+								const uint64_t va = instr->getRelocatedAddr();
+								const uint64_t sz = instr->getSize();
+								if (sz == 0 || va < caveBase || va >= caveEnd)
+									continue;
+								const uint64_t a = std::max<uint64_t>(caveBase, va & ~4095ULL);
+								const uint64_t b = std::min<uint64_t>(caveEnd, (va + sz + 4095ULL) & ~4095ULL);
+								if (b > a)
+									pgRanges.emplace_back(a, b);
+							}
 						}
 					}
 					if (!pgRanges.empty())

@@ -56,6 +56,9 @@ namespace Smash4Online
 		float btn08Line2W = 120.0f;
 		float btn08Line2H = 52.0f;
 		float btn08Line2FontPx = 48.0f;
+		bool hasBtn02 = true;
+		bool hasBtn03 = true;
+		bool hasStockStepper = true;
 		float btn02TextW = 180.0f;
 		constexpr float Btn08BgWidth() const noexcept { return btn08BgX1 - btn08BgX0; }
 		constexpr float Btn08BgHeight() const noexcept { return btn08BgY1 - btn08BgY0; }

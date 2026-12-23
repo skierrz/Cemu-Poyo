@@ -1469,7 +1469,7 @@ void MainWindow::OnKeyUp(wxKeyEvent& event)
 {
 	event.Skip();
 
-	if (swkbd_hasKeyboardInputHook())
+	if (swkbd_hasKeyboardInputHook() || WindowSystem::GetWindowInfo().chat_typing)
 		return;
 
 	HotkeySettings::CaptureInput(event);
@@ -1500,6 +1500,12 @@ void MainWindow::OnChar(wxKeyEvent& event)
 {
 	if (swkbd_hasKeyboardInputHook())
 		swkbd_keyInput(event.GetUnicodeKey());
+	else if (WindowSystem::GetWindowInfo().chat_typing)
+	{
+		const wxChar uc = event.GetUnicodeKey();
+		if (uc != WXK_NONE && static_cast<uint32_t>(uc) >= 0x20u && static_cast<uint32_t>(uc) != 0x7Fu)
+			WindowSystem::GetWindowInfo().push_imgui_char(static_cast<uint32_t>(uc));
+	}
 
 	// event.Skip();
 }

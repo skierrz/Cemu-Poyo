@@ -435,7 +435,8 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookOnSimStart(PoyoBridge::GuestHookContext&, void*) noexcept
 	{
-		g_matchCtrlThis.store(0u, std::memory_order_release);
+		if (g_state.load(std::memory_order_acquire) != State::InMatchRollback)
+			g_matchCtrlThis.store(0u, std::memory_order_release);
 		g_liveMatchFrameCached.store(0u, std::memory_order_release);
 		g_inMeleeScene.store(true, std::memory_order_release);
 		if (g_state.load(std::memory_order_relaxed) == State::LaunchingMatch)
@@ -554,14 +555,16 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
-	PoyoBridge::GuestHookAction HookFinalizeWinner(PoyoBridge::GuestHookContext&, void*) noexcept
+	PoyoBridge::GuestHookAction HookFinalizeWinner(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
+		PoyoBridge::CallOriginal(ctx);
 		if (g_state.load(std::memory_order_relaxed) == State::InMatchRollback)
 		{
 			std::lock_guard lk(g_mtx);
 			g_finalizeWinnerSeen = true;
+			RecordMatchResultFromGuestLocked();
 		}
-		return PoyoBridge::GuestHookAction::RunOriginal;
+		return PoyoBridge::GuestHookAction::Return;
 	}
 
 	PoyoBridge::GuestHookAction HookOnMatchEnd(PoyoBridge::GuestHookContext&, void*) noexcept
@@ -661,7 +664,8 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookPushCss(PoyoBridge::GuestHookContext&, void*) noexcept
 	{
-		g_matchCtrlThis.store(0u, std::memory_order_release);
+		if (g_state.load(std::memory_order_acquire) != State::InMatchRollback)
+			g_matchCtrlThis.store(0u, std::memory_order_release);
 		g_liveMatchFrameCached.store(0u, std::memory_order_release);
 		g_inMeleeScene.store(false, std::memory_order_release);
 		g_activeMatchPauseEnabled.store(false, std::memory_order_release);
@@ -975,7 +979,7 @@ namespace Smash4Online
 			PoyoBridge::RegisterGuestHook(0x02FC5D54u, &HookMeleePauseUnpaused, nullptr, true);
 		// Layer A/C Phase 4: MatchResult winner finalization, BattleController end & LRAS/abort hooks
 		if (PoyoBridge::VerifyGuestSig4(0x02FD5158u, { 0x7C0802A6u, 0x9421FFE8u, 0x93A1000Cu, 0x93C10010u }))
-			PoyoBridge::RegisterGuestHook(0x02FD5158u, &HookFinalizeWinner, nullptr, true);
+			PoyoBridge::RegisterGuestHook(0x02FD5158u, &HookFinalizeWinner, nullptr, false);
 		if (PoyoBridge::VerifyGuestSig4(0x02FD6420u, { 0x9421FFE0u, 0xBF61000Cu, 0x7C0802A6u, 0x7C7F1B78u }))
 			PoyoBridge::RegisterGuestHook(0x02FD6420u, &HookOnMatchEnd, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(0x02FD53ACu, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }))

@@ -63,6 +63,8 @@ namespace Smash4Theme
 	Fonts GetFonts() noexcept;
 	Smash4Online::CssHeaderLayoutMetrics GetCssHeaderLayoutMetrics() noexcept;
 	Smash4Online::CssChromePlan GetCssChromePlan() noexcept;
+	// Live costume count parsed from mounted ui_character_db.bin (fallback 16 for Little Mac, 8 otherwise).
+	uint8_t GetFighterCostumeCount(uint8_t fighterId) noexcept;
 
 	// Maps short badge labels ("A", "B", "X", "Y", "L", "R", "D-Pad", "+", "-") to lumen_extra PUA codepoints.
 	ImWchar ButtonIconCodepoint(const char* label) noexcept;
