@@ -605,7 +605,7 @@ namespace ForGloryOnline::CoreBackend
 				ConfigureMmClientLocked();
 				g_directAutoCreatePending = false;
 				g_activeDirectCode.clear();
-				const uint8_t roomCapacity = std::clamp<uint8_t>(maxPlayers, 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
+				const uint8_t roomCapacity = std::max<uint8_t>(4u, maxPlayers);
 				ok = g_mmClient.create_room(roomCode, roomCapacity, isPrivate, &err);
 				if (ok)
 				{

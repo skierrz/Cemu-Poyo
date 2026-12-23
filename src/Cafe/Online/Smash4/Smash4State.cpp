@@ -213,9 +213,6 @@ namespace Smash4Online::Detail
 	std::array<CommittedPanelState, 4> g_lastCommittedPanel{};
 	std::array<bool, 4> g_prevRoomOccupied{};
 	bool g_hasCommitSlotEntry = false;
-	bool g_hasCursorMgrActivate = false;
-	bool g_hasCursorMgrDeactivate = false;
-	bool g_hasPadMgrGetPad = false;
 	bool g_hasCssBtn03ClickRules = false;
 	bool g_hasLumenMcCopyHandle = false;
 	bool g_hasLumenMcSetVisible = false;

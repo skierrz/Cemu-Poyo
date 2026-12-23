@@ -69,16 +69,16 @@ namespace Smash4Online::Detail
 
 	// Prepare 92-byte payload for CSS::commitSlotEntry (0x0290ADA4).
 	// Selection entries stay 1:1 with visual panels (entry[slot].field9 = slot = roomSlot 0..3).
-	// entry92[3] (sb + 0x1B) is holderSlot: 0xFF = placed on grid / empty / remote; slotIdx = held by cursors[slotIdx].
-	// CursorManager (0x0289FF88) maps holderSlot -> cursors[sub_02909BB4(holderSlot)], so holderSlot=slotIdx puts
-	// coin[slotIdx] directly into cursors[slotIdx]'s hand (P1..P4)!
+	// entry92[3] (sb + 0x1B) is holderSlot: 0xFF = placed on grid / empty / remote; 0 = held by local cursor 0.
+	// CursorManager (0x0289FF88) maps holderSlot -> cursors[sub_02909BB4(holderSlot)], so holderSlot=0 puts
+	// coin[localRoomSlot] directly into local cursor 0's hand!
 	void PrepareSlotEntry92(uint8_t* dst, int slotIdx, bool isLocalHeldEmpty, uint8_t kind, uint8_t fid, uint8_t cid, uint8_t team, uint32_t miiSlot) noexcept
 	{
 		std::memset(dst, 0, 92);
 		dst[0] = 0u; // handicap
 		dst[1] = 0u; // cpuLevel (dial hidden)
 		dst[2] = fid;
-		dst[3] = ResolveSlotEntryHolderSlot(slotIdx, isLocalHeldEmpty);
+		dst[3] = isLocalHeldEmpty ? 0u : 0xFFu;
 		dst[4] = cid;
 		dst[5] = team;
 		dst[6] = kind;
