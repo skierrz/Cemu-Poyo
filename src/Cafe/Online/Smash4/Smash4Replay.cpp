@@ -154,7 +154,8 @@ namespace Smash4Online
 						rec.fav_color = p.miiFavColor;
 						rec.flags = p.miiCustomSize ? smash4_online::kMiiSyncFlagCustomSize : 0u;
 						rec.ffl_store_data = p.miiStoreData;
-						if (!smash4_online::sanitize_custom_mii_sync_record(rec, s.allowCustomMiiSize))
+						if (!smash4_online::scrub_custom_mii_sync_record_name(rec) ||
+						    !smash4_online::sanitize_custom_mii_sync_record(rec, s.allowCustomMiiSize))
 							(void)smash4_online::build_default_custom_mii_sync_record(cls, rec);
 					}
 					else

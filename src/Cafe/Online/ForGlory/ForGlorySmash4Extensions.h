@@ -212,6 +212,10 @@ namespace ForGloryOnline::Extensions
 	bool TryHandleRankedSssMsbt(PoyoBridge::GuestHookContext& ctx) noexcept;
 
 	// ---- Mii Fighter runtime helpers (clean-room FFL DBs, BYOF FFLGetAdditionalInfo fallback, GuestMiiManager) ----
+	bool HasNativeFflResources() noexcept;
+	bool ShouldForceDefaultMiiAppearance() noexcept;
+	bool IsMiiMovesetNamesEnabled() noexcept;
+
 	bool ReadLocalCssMii(uint32_t cssSlot,
 	                     uint8_t fighterId,
 	                     bool allowCustomSize,

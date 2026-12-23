@@ -436,6 +436,7 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookOnSimStart(PoyoBridge::GuestHookContext&, void*) noexcept
 	{
 		g_matchCtrlThis.store(0u, std::memory_order_release);
+		g_liveMatchFrameCached.store(0u, std::memory_order_release);
 		g_inMeleeScene.store(true, std::memory_order_release);
 		if (g_state.load(std::memory_order_relaxed) == State::LaunchingMatch)
 		{
@@ -545,7 +546,11 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookCheckMatchEnd(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		if (ctx.gpr[3] >= 0x10000000u)
+		{
 			g_matchCtrlThis.store(ctx.gpr[3], std::memory_order_release);
+			if (memory_isAddressRangeAccessible(ctx.gpr[3] + 0x314u, 4u))
+				g_liveMatchFrameCached.store(ReadBE32(ctx.gpr[3] + 0x314u), std::memory_order_release);
+		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
@@ -657,6 +662,7 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookPushCss(PoyoBridge::GuestHookContext&, void*) noexcept
 	{
 		g_matchCtrlThis.store(0u, std::memory_order_release);
+		g_liveMatchFrameCached.store(0u, std::memory_order_release);
 		g_inMeleeScene.store(false, std::memory_order_release);
 		g_activeMatchPauseEnabled.store(false, std::memory_order_release);
 		g_inNativeRuleFlow.store(false, std::memory_order_release);
@@ -836,6 +842,27 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
+	PoyoBridge::GuestHookAction HookCanTakeSnapshot(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+	{
+		// Suppress Pause-menu screenshot/snapshot trigger during online netplay matches so
+		// Wii U Album/SD writes never stall or desync rollback.
+		const State st = g_state.load(std::memory_order_relaxed);
+		if (st == State::InMatchRollback || st == State::LaunchingMatch || st == State::ReturningToCss)
+		{
+			bool blockSnapshot = false;
+			{
+				std::lock_guard lk(g_mtx);
+				blockSnapshot = g_activeSetup.startNetSession || g_activeSetup.rankedMode;
+			}
+			if (blockSnapshot)
+			{
+				ctx.gpr[3] = 0u;
+				return PoyoBridge::GuestHookAction::Return;
+			}
+		}
+		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
 	PoyoBridge::GuestHookAction HookPracticeUpdateMatchState(PoyoBridge::GuestHookContext&, void*) noexcept
 	{
 		// Prevent PracticeScene's native NEX matchmaking state machine from interfering while queuing online.
@@ -853,7 +880,7 @@ namespace Smash4Online::Detail
 		s.stockCount = 2;
 		s.timeMinutes = 6;
 		s.pauseEnabled = false;
-		s.autoSkipResults = true;
+		s.autoSkipResults = ResolveDefaultAutoSkipResults();
 		s.saltyRunback = false;
 		s.startNetSession = false;
 		s.matchSeed = 0x534D345300000001ULL;
@@ -938,6 +965,8 @@ namespace Smash4Online
 		PoyoBridge::RegisterGuestHook(0x021773A8u, &HookState5ReturnToCss, nullptr, true);
 		PoyoBridge::RegisterGuestHook(0x02176FACu, &HookPushCss, nullptr, true);
 		PoyoBridge::RegisterGuestHook(0x02FC5A24u, &HookPauseUpdatePaused, nullptr, true);
+		if (PoyoBridge::VerifyGuestSig4(0x02677778u, { 0x7C0802A6u, 0x90010004u, 0x9421FFF8u, 0x489A9695u }))
+			PoyoBridge::RegisterGuestHook(0x02677778u, &HookCanTakeSnapshot, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(0x02FC5D54u, { 0x9421FFC0u, 0xBF210024u, 0x7C0802A6u, 0x7C7E1B78u }))
 			PoyoBridge::RegisterGuestHook(0x02FC5D54u, &HookMeleePauseUnpaused, nullptr, true);
 		// Layer A/C Phase 4: MatchResult winner finalization, BattleController end & LRAS/abort hooks

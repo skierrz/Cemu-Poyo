@@ -1097,7 +1097,8 @@ namespace Smash4Online::Detail
 				rec.fav_color = lp.miiFavColor;
 				rec.flags = lp.miiCustomSize ? smash4_online::kMiiSyncFlagCustomSize : 0u;
 				rec.ffl_store_data = lp.miiStoreData;
-				if (!smash4_online::sanitize_custom_mii_sync_record(rec, setup.allowCustomMiiSize))
+				if (!smash4_online::scrub_custom_mii_sync_record_name(rec) ||
+				    !smash4_online::sanitize_custom_mii_sync_record(rec, setup.allowCustomMiiSize))
 					(void)smash4_online::build_default_custom_mii_sync_record(cls, rec);
 			}
 			else
@@ -1175,7 +1176,8 @@ namespace Smash4Online::Detail
 		cemuLog_log(LogType::Force, "[Smash4S4MS] Starting pick exchange on UDP {} (localSlot={}, fighter={}, costume={}, kc={}, ctrl={}, mii={}, rmRules={}, name='{}', remotes={})",
 			boundPort, localPkt.slot, localPkt.fighterId, localPkt.costumeId, localPkt.hasKeyConfig,
 			localPkt.reserved[0], hasLocalMiiPkt ? 1 : 0, hasLocalRoomRulesPkt ? 1 : 0, localPkt.nametag, remotes.size());
-		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4500);
+		const int s4msTimeoutMs = (ho.players.size() > 4u) ? 12000 : 6000;
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(s4msTimeoutMs);
 		auto nextSend = std::chrono::steady_clock::now();
 
 		while (std::chrono::steady_clock::now() < deadline)
@@ -1407,7 +1409,8 @@ namespace Smash4Online::Detail
 		bool allSkSeen = false;
 		auto skAckDrainDeadline = std::chrono::steady_clock::time_point::max();
 		bool mismatch = !allPicksComplete;
-		const auto skDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3500);
+		const int skTimeoutMs = (ho.players.size() > 4u) ? 6000 : 3500;
+		const auto skDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(skTimeoutMs);
 		auto nextSkSend = std::chrono::steady_clock::now();
 
 		while (std::chrono::steady_clock::now() < skDeadline && !mismatch)

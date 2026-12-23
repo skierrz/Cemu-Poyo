@@ -387,6 +387,7 @@ namespace Smash4Online::Detail
 	std::atomic<bool> g_abortingToCss{ false };
 	std::atomic<uint32_t> g_battleCtrlThis{ 0 };
 	std::atomic<uint32_t> g_matchCtrlThis{ 0 };
+	std::atomic<uint32_t> g_liveMatchFrameCached{ 0 };
 
 
 	std::mutex g_gpTraceMtx;
@@ -583,10 +584,15 @@ namespace Smash4Online
 	bool ShouldForceSyncPipelineCompile() noexcept
 	{
 		const State st = g_state.load(std::memory_order_acquire);
-		if (st == State::Disabled || st == State::InMatchRollback)
+		if (st == State::Disabled)
 			return false;
-		if (g_inPracticeQueue.load(std::memory_order_acquire) || g_inMeleeScene.load(std::memory_order_acquire))
+		if (g_inPracticeQueue.load(std::memory_order_acquire))
 			return false;
+		// Keep sync compilation armed through MeleeScene's pre-GO intro (liveMatchFrame < 15)
+		// so one-shot Battle HUD portrait bakes (including MiiHudBust 0x029C7188) never drop draws
+		// on a cold Vulkan pipeline cache, while keeping active gameplay 100% async.
+		if (g_inMeleeScene.load(std::memory_order_acquire) || st == State::InMatchRollback)
+			return g_liveMatchFrameCached.load(std::memory_order_acquire) < 15u;
 		return true;
 	}
 

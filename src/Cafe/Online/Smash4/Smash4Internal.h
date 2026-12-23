@@ -581,6 +581,7 @@ namespace Smash4Online::Detail
 	extern std::atomic<bool> g_abortingToCss;
 	extern std::atomic<uint32_t> g_battleCtrlThis;
 	extern std::atomic<uint32_t> g_matchCtrlThis;
+	extern std::atomic<uint32_t> g_liveMatchFrameCached;
 
 	extern std::mutex g_gpTraceMtx;
 	extern std::array<GameplayTraceEntry, 64> g_gpTraceRing;
@@ -840,6 +841,7 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookPushCss(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookMeleePauseUnpaused(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookPauseUpdatePaused(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
+	PoyoBridge::GuestHookAction HookCanTakeSnapshot(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookPracticeUpdateMatchState(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	MatchSetup BuildSelfTestSetup();
 
@@ -852,6 +854,7 @@ namespace Smash4Online::Detail
 	void EnsureBrawlOnlineCoreInit();
 	bool IsSelfTestEnvSet();
 	bool IsGameplayRollbackEnvSet();
+	bool ResolveDefaultAutoSkipResults() noexcept;
 
 	// ---- Smash4PeerTransport.cpp ----
 	std::optional<std::string> ConfigureGameplayNetForActiveEngine(const BrawlOnlineCore::MatchHandover& ho, uint8_t gcMask);

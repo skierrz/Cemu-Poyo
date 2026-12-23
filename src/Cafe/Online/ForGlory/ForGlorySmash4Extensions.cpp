@@ -27,10 +27,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -719,6 +721,7 @@ namespace ForGloryOnline::Extensions
 
 			std::atomic<bool> armed{ false };
 			std::atomic<bool> pendingGpuRelease{ false };
+			std::atomic<bool> hasNativeFflRes{ false };
 			std::mutex rankedSssMtx;
 			std::mutex saveRestoreMtx;
 			std::unordered_map<const void*, PendingSaveRestore> pendingSaveRestores;
@@ -744,6 +747,121 @@ namespace ForGloryOnline::Extensions
 		std::array<uint8_t, 32> ResolveActiveManifestSha256Impl() noexcept
 		{
 			return ResolveManifestSha256FromEnv();
+		}
+
+		bool IsEnvFlagTruthy(const char* v) noexcept
+		{
+			return v && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
+		}
+
+		std::string AsciiLower(std::string s)
+		{
+			for (char& ch : s)
+			{
+				if (ch >= 'A' && ch <= 'Z')
+					ch = static_cast<char>(ch - 'A' + 'a');
+			}
+			return s;
+		}
+
+		std::vector<smash4_online::ImportedMiiFile> ScanCustomMiisFromDirs(
+			const std::filesystem::path& onlineDir,
+			std::filesystem::path& outSourceDir)
+		{
+			outSourceDir.clear();
+			std::vector<std::filesystem::path> candidateDirs;
+			if (const char* envDir = LookupEnv4Glory("MII_DIR"); envDir && envDir[0])
+				candidateDirs.emplace_back(envDir);
+			if (const char* envDir = LookupEnv4Glory("MIIS_DIR"); envDir && envDir[0])
+				candidateDirs.emplace_back(envDir);
+			if (const char* envDir = std::getenv("SMASH_MIIS_DIR"); envDir && envDir[0])
+				candidateDirs.emplace_back(envDir);
+			if (!onlineDir.empty())
+				candidateDirs.push_back(onlineDir / "miis");
+#if defined(_WIN32)
+			if (const char* localApp = std::getenv("LOCALAPPDATA"); localApp && localApp[0])
+			{
+				candidateDirs.push_back(std::filesystem::path(localApp) / "4Glory" / "miis");
+				candidateDirs.push_back(std::filesystem::path(localApp) / "Sm4shNet" / "miis");
+			}
+#else
+			if (const char* xdg = std::getenv("XDG_DATA_HOME"); xdg && xdg[0])
+			{
+				candidateDirs.push_back(std::filesystem::path(xdg) / "4glory" / "miis");
+				candidateDirs.push_back(std::filesystem::path(xdg) / "sm4shnet" / "miis");
+			}
+			else if (const char* home = std::getenv("HOME"); home && home[0])
+			{
+				candidateDirs.push_back(std::filesystem::path(home) / ".local" / "share" / "4glory" / "miis");
+				candidateDirs.push_back(std::filesystem::path(home) / ".local" / "share" / "sm4shnet" / "miis");
+			}
+#endif
+
+			std::vector<smash4_online::ImportedMiiFile> out;
+			for (const auto& dir : candidateDirs)
+			{
+				std::error_code ec;
+				if (dir.empty() || !std::filesystem::is_directory(dir, ec) || ec)
+					continue;
+				struct Entry
+				{
+					std::string sortKey;
+					std::string stemLower;
+					std::filesystem::path path;
+				};
+				std::vector<Entry> files;
+				for (const auto& de : std::filesystem::directory_iterator(
+				         dir, std::filesystem::directory_options::skip_permission_denied, ec))
+				{
+					if (ec)
+						break;
+					const auto p = de.path();
+					std::error_code sec;
+					const auto st = std::filesystem::symlink_status(p, sec);
+					if (sec || std::filesystem::is_symlink(st) || !std::filesystem::is_regular_file(st))
+						continue;
+					const std::string extLower = AsciiLower(p.extension().string());
+					if (extLower != ".ffsd" && extLower != ".cfsd")
+						continue;
+					const auto fsz = std::filesystem::file_size(p, sec);
+					if (sec || fsz != smash4_online::kFflStoreDataSize)
+						continue;
+					files.push_back(Entry{
+						AsciiLower(p.filename().string()),
+						AsciiLower(p.stem().string()),
+						p,
+					});
+				}
+				if (files.empty())
+					continue;
+				std::sort(files.begin(), files.end(), [](const Entry& a, const Entry& b) {
+					return a.sortKey < b.sortKey;
+				});
+				for (const auto& f : files)
+				{
+					if (out.size() >= smash4_online::kMiiFighterSlotCount)
+						break;
+					std::ifstream in(f.path, std::ios::binary);
+					if (!in)
+						continue;
+					smash4_online::ImportedMiiFile item{};
+					in.read(reinterpret_cast<char*>(item.store_data.data()),
+					        static_cast<std::streamsize>(item.store_data.size()));
+					if (in.gcount() != static_cast<std::streamsize>(item.store_data.size()))
+						continue;
+					if (!smash4_online::validate_ffl_store_data(item.store_data.data(), item.store_data.size()))
+						continue;
+					smash4_online::classify_mii_filename(
+						f.stemLower, item.preferred_class, item.class_override, item.account_only);
+					out.push_back(item);
+				}
+				if (!out.empty())
+				{
+					outSourceDir = dir;
+					break;
+				}
+			}
+			return out;
 		}
 	} // namespace
 
@@ -772,6 +890,18 @@ namespace ForGloryOnline::Extensions
 
 		// Wire SaveUnlockPlugin + ModRulesetPlugin (Option 2: 4xM 4-stock / 8-min + legal random stage mask).
 		st.saveUnlock.refresh_from_env();
+		{
+			std::filesystem::path importedDir;
+			auto importedMiis = ScanCustomMiisFromDirs(onlineDir, importedDir);
+			const size_t importedCount = importedMiis.size();
+			st.saveUnlock.set_imported_miis(std::move(importedMiis));
+			if (importedCount > 0u)
+			{
+				cemuLog_log(LogType::Force,
+					"[ForGlory:Ext] Auto-imported {} custom Mii file(s) from {}",
+					importedCount, importedDir.string());
+			}
+		}
 		st.modRuleset.set_before_sys_buf_write_callback([&st]() {
 			(void)st.saveUnlock.capture_live_baseline_if_needed();
 		});
@@ -799,9 +929,10 @@ namespace ForGloryOnline::Extensions
 			const auto fflResDir = ActiveSettings::GetMlcPath("sys/title/0005001b/10056000/content");
 			const bool hasFflRes = std::filesystem::is_regular_file(fflResDir / "FFLResHigh.dat", ec) ||
 			                       std::filesystem::is_regular_file(fflResDir / "FFLResMiddle.dat", ec);
+			st.hasNativeFflRes.store(hasFflRes, std::memory_order_release);
 			cemuLog_log(LogType::Force,
-				"[ForGlory:Ext] Mii FFL readiness: hasFflRes={} cleanDbMounts={}",
-				hasFflRes ? 1 : 0, st.mountedFflDbPaths.size());
+				"[ForGlory:Ext] Mii FFL readiness: hasFflRes={} cleanDbMounts={} defaultMiisOnly={}",
+				hasFflRes ? 1 : 0, st.mountedFflDbPaths.size(), ShouldForceDefaultMiiAppearance() ? 1 : 0);
 		}
 
 		// Install sig4-verified FFLGetAdditionalInfo (0x0377DC00) BYOF fallback hook (no-op when FFLManager != 0).
@@ -1166,6 +1297,25 @@ namespace ForGloryOnline::Extensions
 		return st.rankedSss.handle_msbt_get_text_by_label(gctx);
 	}
 
+	bool HasNativeFflResources() noexcept
+	{
+		return State().hasNativeFflRes.load(std::memory_order_acquire);
+	}
+
+	bool ShouldForceDefaultMiiAppearance() noexcept
+	{
+		if (IsEnvFlagTruthy(LookupEnv4Glory("TEST_ALLOW_CUSTOM_COSTUME_WITHOUT_FFLRES")))
+			return false;
+		if (IsEnvFlagTruthy(LookupEnv4Glory("DEFAULT_MIIS_ONLY")))
+			return true;
+		return !HasNativeFflResources();
+	}
+
+	bool IsMiiMovesetNamesEnabled() noexcept
+	{
+		return IsEnvFlagTruthy(LookupEnv4Glory("MII_MOVESET_NAMES"));
+	}
+
 	bool ReadLocalCssMii(uint32_t cssSlot,
 	                     uint8_t fighterId,
 	                     bool allowCustomSize,
@@ -1222,6 +1372,7 @@ namespace ForGloryOnline::Extensions
 			        sysBuf, smash4_online::plugins::save_layout::kSystemDataSize,
 			        miiSlot, rec, entrySpecials) &&
 			    rec.mii_class == expectedClass &&
+			    smash4_online::scrub_custom_mii_sync_record_name(rec) &&
 			    smash4_online::sanitize_custom_mii_sync_record(rec, allowCustomSize))
 			{
 				outRecord = rec;
@@ -1310,7 +1461,8 @@ namespace ForGloryOnline::Extensions
 			{
 				resolved = miis[slot];
 				resolved.mii_class = cls;
-				if (!smash4_online::sanitize_custom_mii_sync_record(resolved, allowCustomSize))
+				if (!smash4_online::scrub_custom_mii_sync_record_name(resolved) ||
+				    !smash4_online::sanitize_custom_mii_sync_record(resolved, allowCustomSize))
 					(void)smash4_online::build_default_custom_mii_sync_record(cls, resolved);
 			}
 			else

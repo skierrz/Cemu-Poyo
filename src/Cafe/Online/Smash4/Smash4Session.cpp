@@ -698,7 +698,7 @@ namespace Smash4Online
 				out.sssLegendText = ss.myTurn
 					? (ss.isStriking ? "A: Strike Starter" : (ss.type == BrawlOnlineCore::StageStepType::Ban ? "A: Ban Stage" : "A: Pick Stage"))
 					: "Waiting for opponent...";
-				if (ss.alternateStages)
+				if (ss.alternateStages && !ss.omegaStages.empty())
 					out.sssLegendText += "  |  X: Omega";
 			}
 
@@ -1651,6 +1651,35 @@ namespace Smash4Online
 		std::lock_guard lk(g_mtx);
 		g_activeSetup.saltyRunback = enabled;
 	}
+
+	namespace Detail
+	{
+		bool ResolveDefaultAutoSkipResults() noexcept
+		{
+			auto parseEnv = [](const char* key, bool& out) noexcept -> bool {
+				const char* v = std::getenv(key);
+				if (!v || !v[0])
+					return false;
+				if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N')
+				{
+					out = false;
+					return true;
+				}
+				if (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y')
+				{
+					out = true;
+					return true;
+				}
+				return false;
+			};
+			bool val = true; // BrawlOnline default: skip Results straight back to Online CSS
+			if (parseEnv("FORGLORY_SKIP_RESULTS", val))
+				return val;
+			if (parseEnv("SM4SHNET_SKIP_RESULTS", val))
+				return val;
+			return true;
+		}
+	} // namespace Detail
 
 	void SetAutoSkipResults(bool enabled)
 	{

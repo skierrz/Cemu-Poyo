@@ -220,10 +220,12 @@ bool VulkanRenderer::IsAsyncPipelineAllowed(uint32 numIndices)
 
 	if (currentFBO->hasDepthBuffer())
 	{
-		// During CSS tile baking, single-quad passes with depth testing disabled (Z_ENABLE=0)
-		// can bake persistent offscreen textures even while a depth attachment remains bound.
-		if (OnlinePlugin::ShouldForceSyncPipelineCompile() &&
-		    numIndices <= 6 && !LatteGPUState.contextNew.DB_DEPTH_CONTROL.get_Z_ENABLE())
+		// During CSS tile baking and pre-GO match intro (Smash 4 MiiHudBust 0x029C7188),
+		// one-shot offscreen 3D portrait / tile captures become permanently blank if async
+		// shader compilation skips their draws on a cold Vulkan pipeline cache.
+		// ShouldForceSyncPipelineCompile() is only true on CSS and pre-GO (liveMatchFrame < 15),
+		// keeping active gameplay 100% async with zero frame-time regression.
+		if (OnlinePlugin::ShouldForceSyncPipelineCompile())
 			return false;
 		return true; // aggressive filter but seems to work well so far
 	}

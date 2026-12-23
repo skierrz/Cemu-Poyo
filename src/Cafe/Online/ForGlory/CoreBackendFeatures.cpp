@@ -106,6 +106,7 @@ namespace ForGloryOnline::CoreBackend
 
 				if (!smash4_online::is_allowed_https_endpoint(job.url))
 				{
+					EmitLog("[ForGlory:Ranked] HTTP blocked (non-https non-loopback url): " + job.url);
 					resp.error = "disallowed non-https ranked url";
 					return resp;
 				}
@@ -465,6 +466,7 @@ namespace ForGloryOnline::CoreBackend
 			v.game = g_stage.game;
 			v.anyonePicks = g_stage.anyonePicks;
 			v.alternateStages = g_stage.alternateStages;
+			v.omegaStages = g_stage.omegaStages;
 			v.struck = g_stage.struck;
 			v.decidedStage = g_stage.decidedStage;
 			v.page = (g_stage.game == 1u) ? g_stage.starters : g_stage.counterpicks;
@@ -571,6 +573,15 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_stage.dsr = dsr;
 		Detail::g_stage.anyonePicks = anyonePicks;
 		Detail::g_stage.alternateStages = alternateStages;
+		if (Detail::g_room.inRoom)
+		{
+			for (uint16_t s : Detail::g_room.ruleset.omegaStages)
+				Detail::g_stage.omegaStages.push_back(static_cast<uint8_t>(s & 0xFFu));
+		}
+		else if (Detail::ActiveModRulesetKeyLocked() == "4xm")
+		{
+			Detail::g_stage.omegaStages = { 3u, 41u, 10u };
+		}
 		if (!starters.empty())
 		{
 			Detail::g_stage.starters.clear();
@@ -748,7 +759,12 @@ namespace ForGloryOnline::CoreBackend
 			getHeaders = Detail::BuildRankedHeadersLocked(false);
 		}
 		if (baseUrl.empty() || matchId.empty())
+		{
+			Detail::EmitLog("[ForGlory:Ranked] RankedOnGameResult skipped (baseUrlEmpty=" +
+				std::to_string(baseUrl.empty() ? 1 : 0) + " matchIdEmpty=" +
+				std::to_string(matchId.empty() ? 1 : 0) + " end=" + std::to_string(res.end) + ")");
 			return;
+		}
 
 		// Desync (end==3) or local quit (end==1 && quitter==localSlot) -> report-leave.
 		if (res.end == 3u || (res.end == 1u && res.quitter == static_cast<uint8_t>(localSlot)))
@@ -762,6 +778,8 @@ namespace ForGloryOnline::CoreBackend
 			if (res.end == 1u)
 				o["early"] = picojson::value(res.frames < 1800u);
 			o["cause"] = picojson::value(res.end == 3u ? "in_game_desync" : "local_quit");
+			Detail::EmitLog("[ForGlory:Ranked] POST " + baseUrl + "/v1/ranked/report-leave (matchId=" + matchId +
+				" kind=" + std::string(res.end == 3u ? "desync" : "left") + ")");
 			Detail::EnqueueHttpRequestAsync(
 				"POST", baseUrl + "/v1/ranked/report-leave", picojson::value(o).serialize(), std::move(postHeaders),
 				[baseUrl, matchId, uid, playKey, getHeaders](smash4_online::HttpPostResponse resp) {
@@ -795,6 +813,9 @@ namespace ForGloryOnline::CoreBackend
 		if (!chars.empty())
 			o["characters"] = picojson::value(std::move(chars));
 
+		Detail::EmitLog("[ForGlory:Ranked] POST " + baseUrl + "/v1/ranked/report-game (matchId=" + matchId +
+			" game=" + std::to_string(std::max<uint32_t>(1u, res.game)) +
+			" winner=" + std::to_string(res.winner) + ")");
 		Detail::EnqueueHttpRequestAsync(
 			"POST", baseUrl + "/v1/ranked/report-game", picojson::value(o).serialize(), std::move(postHeaders),
 			[baseUrl, matchId, uid, playKey, getHeaders](smash4_online::HttpPostResponse resp) {
@@ -823,7 +844,12 @@ namespace ForGloryOnline::CoreBackend
 			getHeaders = Detail::BuildRankedHeadersLocked(false);
 		}
 		if (baseUrl.empty() || matchId.empty())
+		{
+			Detail::EmitLog("[ForGlory:Ranked] RankedOnPeerGone skipped (baseUrlEmpty=" +
+				std::to_string(baseUrl.empty() ? 1 : 0) + " matchIdEmpty=" +
+				std::to_string(matchId.empty() ? 1 : 0) + ")");
 			return;
+		}
 		picojson::object o;
 		if (!uid.empty()) o["uid"] = picojson::value(uid);
 		if (!playKey.empty()) o["playKey"] = picojson::value(playKey);
@@ -832,6 +858,8 @@ namespace ForGloryOnline::CoreBackend
 		o["beforeStageSelect"] = picojson::value(beforeSss);
 		o["early"] = picojson::value(early);
 		o["cause"] = picojson::value(early ? "peer_disconnect_early" : "peer_disconnect");
+		Detail::EmitLog("[ForGlory:Ranked] POST " + baseUrl + "/v1/ranked/report-leave (matchId=" + matchId +
+			" kind=opponent_left early=" + std::to_string(early ? 1 : 0) + ")");
 		Detail::EnqueueHttpRequestAsync(
 			"POST", baseUrl + "/v1/ranked/report-leave", picojson::value(o).serialize(), std::move(postHeaders),
 			[baseUrl, matchId, uid, playKey, getHeaders](smash4_online::HttpPostResponse resp) {
@@ -1266,7 +1294,8 @@ namespace ForGloryOnline::CoreBackend
 											}
 										}
 									}
-									if (smash4_online::sanitize_custom_mii_sync_record(sme.record, allowCustomMiiSize))
+									if (smash4_online::scrub_custom_mii_sync_record_name(sme.record) &&
+									    smash4_online::sanitize_custom_mii_sync_record(sme.record, allowCustomMiiSize))
 										rm.mii_entries.push_back(std::move(sme));
 								}
 							}

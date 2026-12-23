@@ -331,6 +331,7 @@ namespace ForGloryOnline::CoreBackend
 				def.ruleset.version = version;
 				def.modKey = entryModKey;
 				def.omegaStages = std::move(omegaStages);
+				def.ruleset.omegaStages = def.omegaStages;
 				def.handicap = handicap;
 				def.handicapMaxPercent = static_cast<uint16_t>(std::min<uint32_t>(hcMaxRaw, 300u));
 
@@ -653,6 +654,7 @@ namespace ForGloryOnline::CoreBackend
 					3u, 4u, 8u, true, false, "stage-strike", k4xmStarters, k4xmCounterpicks, kStrikes, 3u, true);
 				r1.modKey = "4xm";
 				r1.omegaStages = { 3u, 41u, 10u };
+				r1.ruleset.omegaStages = r1.omegaStages;
 				r1.handicap = true;
 				r1.handicapMaxPercent = 30u;
 				g_roomRulesetCatalog.push_back(std::move(r1));
@@ -662,6 +664,7 @@ namespace ForGloryOnline::CoreBackend
 					3u, 4u, 8u, true, false, "stage-strike", k4xmStarters, k4xmCounterpicks, kStrikes, 3u, true);
 				r2.modKey = "4xm";
 				r2.omegaStages = { 3u, 41u, 10u };
+				r2.ruleset.omegaStages = r2.omegaStages;
 				r2.handicap = true;
 				r2.handicapMaxPercent = 30u;
 				g_roomRulesetCatalog.push_back(std::move(r2));

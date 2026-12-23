@@ -97,59 +97,45 @@ namespace Smash4Online::Detail
 	}
 
 
+	bool IsOmegaAllowedForStage(const BrawlOnlineCore::StageSetupView& ss, uint8_t stageId) noexcept
+	{
+		return ss.alternateStages && IsStageInList(ss.omegaStages, stageId);
+	}
+
 	std::string FormatSssBarTitle(const BrawlOnlineCore::StageSetupView& ss)
 	{
 		if (!ss.active)
 			return "Stage Select";
 		if (ss.decidedStage != 0xFFFF)
 			return "Stage Selected!";
-		uint32_t gameNum = 1u;
-		uint16_t w0 = 0u, w1 = 0u;
-		std::string f0, f1;
-		{
-			std::lock_guard lk(g_mtx);
-			gameNum = std::max<uint32_t>(1u, g_activeGameNumber);
-			w0 = g_setWins[0];
-			w1 = g_setWins[1];
-			if (g_activeSetup.players[0].active && g_activeSetup.players[0].fighterId != 0xFFu)
-				f0 = Smash4FighterName(g_activeSetup.players[0].fighterId);
-			if (g_activeSetup.players[1].active && g_activeSetup.players[1].fighterId != 0xFFu)
-				f1 = Smash4FighterName(g_activeSetup.players[1].fighterId);
-		}
-		char buf[96]{};
+		char buf[64]{};
 		const char* actor = (ss.actorSlot == 1) ? "P2" : "P1";
 		if (ss.type == BrawlOnlineCore::StageStepType::Strike)
 		{
 			const char* verb = ss.isStriking ? "Strike" : "Ban";
 			if (ss.myTurn)
-				std::snprintf(buf, sizeof(buf), "%s: %s %u (%us) | G%u %u-%u",
-					actor, verb, static_cast<unsigned>(ss.count), static_cast<unsigned>(ss.seconds),
-					gameNum, static_cast<unsigned>(w0), static_cast<unsigned>(w1));
+				std::snprintf(buf, sizeof(buf), "%s: %s %u", actor, verb, static_cast<unsigned>(ss.count));
 			else
-				std::snprintf(buf, sizeof(buf), "Wait: %s %s %u (%us) | G%u %u-%u",
-					actor, verb, static_cast<unsigned>(ss.count), static_cast<unsigned>(ss.seconds),
-					gameNum, static_cast<unsigned>(w0), static_cast<unsigned>(w1));
+				std::snprintf(buf, sizeof(buf), "Wait: %s %s %u", actor, verb, static_cast<unsigned>(ss.count));
+			return buf;
 		}
-		else if (ss.type == BrawlOnlineCore::StageStepType::Pick)
+		if (ss.type == BrawlOnlineCore::StageStepType::Ban)
 		{
 			if (ss.myTurn)
-				std::snprintf(buf, sizeof(buf), "%s: Counterpick (%us) | G%u %u-%u",
-					actor, static_cast<unsigned>(ss.seconds),
-					gameNum, static_cast<unsigned>(w0), static_cast<unsigned>(w1));
+				std::snprintf(buf, sizeof(buf), "%s: Ban %u", actor, static_cast<unsigned>(ss.count));
 			else
-				std::snprintf(buf, sizeof(buf), "Wait: %s Pick (%us) | G%u %u-%u",
-					actor, static_cast<unsigned>(ss.seconds),
-					gameNum, static_cast<unsigned>(w0), static_cast<unsigned>(w1));
+				std::snprintf(buf, sizeof(buf), "Wait: %s Ban %u", actor, static_cast<unsigned>(ss.count));
+			return buf;
 		}
-		else
+		if (ss.type == BrawlOnlineCore::StageStepType::Pick)
 		{
-			std::snprintf(buf, sizeof(buf), "Stage Select | G%u %u-%u",
-				gameNum, static_cast<unsigned>(w0), static_cast<unsigned>(w1));
+			if (ss.myTurn)
+				std::snprintf(buf, sizeof(buf), "%s: Pick Stage", actor);
+			else
+				std::snprintf(buf, sizeof(buf), "Wait: %s Pick", actor);
+			return buf;
 		}
-		std::string out(buf);
-		if (!f0.empty() && !f1.empty() && out.size() + f0.size() + f1.size() + 7u <= 54u)
-			out += " | " + f0 + " v " + f1;
-		return out;
+		return "Stage Select";
 	}
 
 	void UpdateSssHeaderNative(PoyoBridge::GuestHookContext& ctx, uint32_t sssThis, const BrawlOnlineCore::StageSetupView& ss) noexcept
@@ -225,7 +211,7 @@ namespace Smash4Online::Detail
 				g_hasActiveHandover = true;
 			}
 			g_activeSetup.stageId = static_cast<uint8_t>(decidedStage);
-			if (!ssNow.alternateStages)
+			if (!IsOmegaAllowedForStage(ssNow, static_cast<uint8_t>(decidedStage & 0xFFu)))
 				g_activeSetup.stageForm = 0u;
 			setup = g_activeSetup;
 		}
@@ -355,7 +341,8 @@ namespace Smash4Online::Detail
 		g_s4ssLocalHoverStage.store(static_cast<uint8_t>(uiStageId & 0xFFu), std::memory_order_relaxed);
 		g_s4ssLocalIsOmega.store(isNormal == 0u ? 1u : 0u, std::memory_order_relaxed);
 		const auto ss = BrawlOnlineCore::StageSetupCurrent();
-		const bool allowForm = (isNormal != 0u) || ss.alternateStages;
+		const bool allowForm = (isNormal != 0u) ||
+			((uiStageId < 256u) && IsOmegaAllowedForStage(ss, static_cast<uint8_t>(uiStageId)));
 		const bool isDsr = (uiStageId < 256u) && IsStageInList(ss.dsrLocked, static_cast<uint8_t>(uiStageId));
 		const bool ok = ss.active && ss.myTurn && allowForm && !isDsr &&
 		                (uiStageId < 256u) && IsStageInList(ss.selectable, static_cast<uint8_t>(uiStageId));
@@ -386,7 +373,7 @@ namespace Smash4Online::Detail
 			FinishOnlineStageStrike(ss.decidedStage);
 			return PoyoBridge::GuestHookAction::Return;
 		}
-		const bool allowForm = (isNormal != 0u) || ss.alternateStages;
+		const bool allowForm = (isNormal != 0u) || IsOmegaAllowedForStage(ss, stageId);
 		const bool isDsr = IsStageInList(ss.dsrLocked, stageId);
 		const bool isLegal = ss.myTurn && allowForm && !isDsr && IsStageInList(ss.selectable, stageId);
 		if (!isLegal)
@@ -404,7 +391,7 @@ namespace Smash4Online::Detail
 		}
 		{
 			std::lock_guard lk(g_mtx);
-			g_activeSetup.stageForm = (isNormal == 0u && ss.alternateStages) ? 1u : 0u;
+			g_activeSetup.stageForm = (isNormal == 0u && IsOmegaAllowedForStage(ss, stageId)) ? 1u : 0u;
 		}
 		if (!BrawlOnlineCore::StageSetupAct(stageId))
 		{
@@ -757,7 +744,7 @@ namespace Smash4Online
 			s.stockCount = 2;
 			s.timeMinutes = 6;
 			s.pauseEnabled = false;
-			s.autoSkipResults = true;
+			s.autoSkipResults = ResolveDefaultAutoSkipResults();
 			s.rankedMode = true;
 			s.startNetSession = false;
 			s.players[0].active = true;

@@ -192,6 +192,7 @@ namespace BrawlOnlineCore
 		uint8_t bans = 0;
 		bool dsr = false;
 		bool alternateStages = false;
+		std::vector<uint16_t> omegaStages;
 	};
 
 	struct RoomRulesetEntry
@@ -328,6 +329,7 @@ namespace BrawlOnlineCore
 		std::vector<uint8_t> page;
 		bool anyonePicks = false;
 		bool alternateStages = false;
+		std::vector<uint8_t> omegaStages;
 		uint16_t decidedStage = 0xFFFF;
 		std::string text;
 		uint32_t game = 0;
