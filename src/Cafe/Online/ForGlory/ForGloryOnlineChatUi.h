@@ -66,6 +66,7 @@ namespace ForGloryOnline::OnlineChatUi
 		bool active = false;
 		bool inMatch = false;
 		bool onCss = false;
+		bool onStageSelect = false;
 		bool isRoom = false;
 		bool isSpectate = false;
 		uint64_t groupNumber = 0;

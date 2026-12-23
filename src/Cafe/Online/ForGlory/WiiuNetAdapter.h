@@ -171,6 +171,7 @@ namespace Rollback
 		const wiiunet::HandshakeResult& Handshake() const noexcept { return m_handshake; }
 		int32_t CurrentFrame() const noexcept { return m_session.current_frame(); }
 		int32_t ConfirmedFrame() const noexcept { return m_session.confirmed_frame(); }
+		uint32_t MatchIndex() const noexcept { return m_matchIndex; }
 		const wiiunet::DesyncInfo& Desync() const noexcept { return m_session.desync_info(); }
 		wiiunet::SessionStats SessionStats() const noexcept { return m_session.stats(); }
 		wiiunet::TransportStats TransportStats() const noexcept { return m_transport.stats(); }

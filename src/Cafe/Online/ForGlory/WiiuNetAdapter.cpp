@@ -671,17 +671,20 @@ namespace Rollback
 		if (now0 > m_nextFrameWallUs + baseUs)
 			m_nextFrameWallUs = now0;
 
-		while (!m_stopRequested.load(std::memory_order_acquire) && !m_disconnected.load(std::memory_order_acquire))
+		while (!m_stopRequested.load(std::memory_order_acquire))
 		{
 			const uint64_t now = NowUs();
-			PollNetwork(now);
-			if (m_cfg.enableEarlyInputs && sampleLocal && periodUs > 0u)
+			if (!m_disconnected.load(std::memory_order_acquire))
 			{
-				const double phase = std::clamp(
-					(now > frameStartUs) ? static_cast<double>(now - frameStartUs) / static_cast<double>(periodUs) : 0.0,
-					0.0, 0.99);
-				if (phase >= 0.05)
-					MaybeSendEarlyInput(nextInputFrame, sampleLocal(phase), now);
+				PollNetwork(now);
+				if (m_cfg.enableEarlyInputs && sampleLocal && periodUs > 0u)
+				{
+					const double phase = std::clamp(
+						(now > frameStartUs) ? static_cast<double>(now - frameStartUs) / static_cast<double>(periodUs) : 0.0,
+						0.0, 0.99);
+					if (phase >= 0.05)
+						MaybeSendEarlyInput(nextInputFrame, sampleLocal(phase), now);
+				}
 			}
 			if (now >= m_nextFrameWallUs)
 				break;
@@ -797,6 +800,7 @@ namespace Rollback
 			if (!onLoad(plan.rollback_target_frame))
 			{
 				m_lastError = "failed to restore rollback snapshot";
+				m_disconnected.store(true, std::memory_order_release);
 				return false;
 			}
 		}

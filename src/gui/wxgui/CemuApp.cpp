@@ -407,6 +407,7 @@ int CemuApp::OnExit()
 	wxApp::OnExit();
 	wxTheClipboard->Flush();
 	InputManager::instance().Shutdown();
+	cemuLog_waitForFlush();
 	int retValue = 0;
 	if (auto r = CafeSystem::GetForegroundTitleReturnStatus(); (LaunchSettings::GetLoadFile() || LaunchSettings::GetLoadTitleID()) && r)
 		retValue = *r;
@@ -433,7 +434,7 @@ int CemuApp::OnExit()
 #endif
 	}
 #if BOOST_OS_WINDOWS
-	ExitProcess(retValue);
+	TerminateProcess(GetCurrentProcess(), static_cast<UINT>(retValue));
 #else
 	_Exit(retValue);
 #endif

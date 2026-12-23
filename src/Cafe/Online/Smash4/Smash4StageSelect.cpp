@@ -499,6 +499,79 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
+	void HideSssNativeChrome(PoyoBridge::GuestHookContext& ctx, uint32_t sssThis, bool hideWholeBtnGroup) noexcept
+	{
+		++g_sssBottomBarHiddenCount;
+		const bool hideSssNow = (g_sssBottomBarHiddenCount <= 30u || (g_sssBottomBarHiddenCount % 15u) == 0u);
+		const uint32_t childNameVa = VaSssChildNameScratch();
+		const uint32_t handleVa = VaSssHandleScratch();
+		const uint32_t rootHandleVa = VaSssRootHandleScratch();
+		if (!(hideSssNow && g_hasLumenMcSetVisible && g_hasLayoutGetMovieClip && g_hasLumenMcReleaseHandle &&
+		      sssThis >= 0x10000000u &&
+		      childNameVa != 0u && memory_isAddressRangeAccessible(childNameVa, 32u) &&
+		      handleVa != 0u && memory_isAddressRangeAccessible(handleVa, 8u) &&
+		      memory_isAddressRangeAccessible(sssThis + 0x214u, 4u)))
+		{
+			return;
+		}
+		const uint32_t layoutUi = ReadBE32(sssThis + 0x214u);
+		if (layoutUi < 0x10000000u)
+			return;
+
+		const uint32_t sr3 = ctx.gpr[3], sr4 = ctx.gpr[4], sr5 = ctx.gpr[5], sr6 = ctx.gpr[6];
+		static constexpr const char* kAllHideNames[5] = {
+			"btn_group", "btn_group_eight", "btn_group_mymusic",
+			"return_btn", "return_btn_2"
+		};
+		static constexpr const char* kReturnOnlyHideNames[3] = {
+			"btn_group_mymusic", "return_btn", "return_btn_2"
+		};
+		const char* const* hideList = hideWholeBtnGroup ? kAllHideNames : kReturnOnlyHideNames;
+		const size_t hideListCount = hideWholeBtnGroup ? 5u : 3u;
+		for (size_t i = 0u; i < hideListCount; ++i)
+		{
+			const char* name = hideList[i];
+			char* nmDst = reinterpret_cast<char*>(memory_getPointerFromVirtualOffset(childNameVa));
+			std::memset(nmDst, 0, 32u);
+			std::strncpy(nmDst, name, 31u);
+			std::memset(memory_getPointerFromVirtualOffset(handleVa), 0, 8u);
+			PoyoBridge::CallGuest(ctx, kVaLayoutGetMovieClip, layoutUi, handleVa, childNameVa);
+			if (ReadBE32(handleVa) != 0u)
+				PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, handleVa, 0u);
+			PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, handleVa, 2u);
+		}
+		if (g_hasLumenMcGetChildByPath && rootHandleVa != 0u && memory_isAddressRangeAccessible(rootHandleVa, 8u))
+		{
+			char* nmDst = reinterpret_cast<char*>(memory_getPointerFromVirtualOffset(childNameVa));
+			std::memset(nmDst, 0, 32u);
+			std::strncpy(nmDst, "title_group", 31u);
+			std::memset(memory_getPointerFromVirtualOffset(rootHandleVa), 0, 8u);
+			PoyoBridge::CallGuest(ctx, kVaLayoutGetMovieClip, layoutUi, rootHandleVa, childNameVa);
+			if (ReadBE32(rootHandleVa) != 0u)
+			{
+				const bool hideRuleSlot = hideWholeBtnGroup && Is4xmSssCompactHeader();
+				static constexpr const char* kRetNames[3] = { "return_btn", "return_btn_2", "rule" };
+				const size_t hideCount = hideRuleSlot ? 3u : 2u;
+				for (size_t i = 0u; i < hideCount; ++i)
+				{
+					const char* rn = kRetNames[i];
+					std::memset(nmDst, 0, 32u);
+					std::strncpy(nmDst, rn, 31u);
+					std::memset(memory_getPointerFromVirtualOffset(handleVa), 0, 8u);
+					PoyoBridge::CallGuest(ctx, kVaLumenMcGetChildByPath, handleVa, rootHandleVa, childNameVa);
+					if (ReadBE32(handleVa) != 0u)
+						PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, handleVa, 0u);
+					PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, handleVa, 2u);
+				}
+			}
+			PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, rootHandleVa, 2u);
+		}
+		ctx.gpr[3] = sr3;
+		ctx.gpr[4] = sr4;
+		ctx.gpr[5] = sr5;
+		ctx.gpr[6] = sr6;
+	}
+
 	PoyoBridge::GuestHookAction HookStageSelectUpdate(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		const uint32_t sssThis = ctx.gpr[3];
@@ -515,6 +588,9 @@ namespace Smash4Online::Detail
 					std::lock_guard lk(g_mtx);
 					g_currentScene = "StageSelectScene";
 				}
+				// Belt-and-suspenders: keep Smash 4's "B Go Back (Hold)" hidden across intro
+				// timeline ticks while letting RankedSssPlugin manage btn_group & title_group.
+				HideSssNativeChrome(ctx, sssThis, /*hideWholeBtnGroup=*/false);
 				if (PumpS4ssSocket())
 					g_sssPendingSfx.store(1, std::memory_order_release);
 				if ((++g_s4ssFrameTick % 4u) == 0u)
@@ -543,68 +619,7 @@ namespace Smash4Online::Detail
 		// Verified against StageSelectScene::onSetupLayout (gen304 shard_0026:17306-17405):
 		//   layoutUi = *(sssThis + 0x214);
 		//   LayoutWrapper::getMovieClip (0x0309A0B4)(layoutUi, &outHandle, name) -> LumenMC::setVisible(&outHandle, 0) -> release.
-		++g_sssBottomBarHiddenCount;
-		const bool hideSssNow = (g_sssBottomBarHiddenCount <= 30u || (g_sssBottomBarHiddenCount % 15u) == 0u);
-		const uint32_t childNameVa = VaSssChildNameScratch();
-		const uint32_t handleVa = VaSssHandleScratch();
-		const uint32_t rootHandleVa = VaSssRootHandleScratch();
-		if (hideSssNow && g_hasLumenMcSetVisible && g_hasLayoutGetMovieClip && g_hasLumenMcReleaseHandle &&
-		    sssThis >= 0x10000000u &&
-		    childNameVa != 0u && memory_isAddressRangeAccessible(childNameVa, 32u) &&
-		    handleVa != 0u && memory_isAddressRangeAccessible(handleVa, 8u) &&
-		    memory_isAddressRangeAccessible(sssThis + 0x214u, 4u))
-		{
-			const uint32_t layoutUi = ReadBE32(sssThis + 0x214u);
-			if (layoutUi >= 0x10000000u)
-			{
-				const uint32_t sr3 = ctx.gpr[3], sr4 = ctx.gpr[4], sr5 = ctx.gpr[5], sr6 = ctx.gpr[6];
-				static constexpr const char* kSssHideNames[5] = {
-					"btn_group", "btn_group_eight", "btn_group_mymusic",
-					"return_btn", "return_btn_2"
-				};
-				for (const char* name : kSssHideNames)
-				{
-					char* nmDst = reinterpret_cast<char*>(memory_getPointerFromVirtualOffset(childNameVa));
-					std::memset(nmDst, 0, 32u);
-					std::strncpy(nmDst, name, 31u);
-					std::memset(memory_getPointerFromVirtualOffset(handleVa), 0, 8u);
-					PoyoBridge::CallGuest(ctx, kVaLayoutGetMovieClip, layoutUi, handleVa, childNameVa);
-					if (ReadBE32(handleVa) != 0u)
-						PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, handleVa, 0u);
-					PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, handleVa, 2u);
-				}
-				if (g_hasLumenMcGetChildByPath && rootHandleVa != 0u && memory_isAddressRangeAccessible(rootHandleVa, 8u))
-				{
-					char* nmDst = reinterpret_cast<char*>(memory_getPointerFromVirtualOffset(childNameVa));
-					std::memset(nmDst, 0, 32u);
-					std::strncpy(nmDst, "title_group", 31u);
-					std::memset(memory_getPointerFromVirtualOffset(rootHandleVa), 0, 8u);
-					PoyoBridge::CallGuest(ctx, kVaLayoutGetMovieClip, layoutUi, rootHandleVa, childNameVa);
-					if (ReadBE32(rootHandleVa) != 0u)
-					{
-						const bool hideRuleSlot = Is4xmSssCompactHeader();
-						static constexpr const char* kRetNames[3] = { "return_btn", "return_btn_2", "rule" };
-						const size_t hideCount = hideRuleSlot ? 3u : 2u;
-						for (size_t i = 0u; i < hideCount; ++i)
-						{
-							const char* rn = kRetNames[i];
-							std::memset(nmDst, 0, 32u);
-							std::strncpy(nmDst, rn, 31u);
-							std::memset(memory_getPointerFromVirtualOffset(handleVa), 0, 8u);
-							PoyoBridge::CallGuest(ctx, kVaLumenMcGetChildByPath, handleVa, rootHandleVa, childNameVa);
-							if (ReadBE32(handleVa) != 0u)
-								PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, handleVa, 0u);
-							PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, handleVa, 2u);
-						}
-					}
-					PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, rootHandleVa, 2u);
-				}
-				ctx.gpr[3] = sr3;
-				ctx.gpr[4] = sr4;
-				ctx.gpr[5] = sr5;
-				ctx.gpr[6] = sr6;
-			}
-		}
+		HideSssNativeChrome(ctx, sssThis, /*hideWholeBtnGroup=*/true);
 
 		if (PumpS4ssSocket())
 		{

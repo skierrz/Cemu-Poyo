@@ -673,6 +673,7 @@ namespace Smash4Online
 		public:
 			void OnTitleLoaded() override { Smash4Online::OnTitleLoaded(); }
 			void OnFrameBoundary(int32_t& coreIndex) override { Smash4Online::OnFrameBoundary(coreIndex); }
+			void PrepareShutdownBeforeTitleStop() override { Smash4Online::PrepareShutdownBeforeTitleStop(); }
 			void Shutdown() override { Smash4Online::Shutdown(); }
 
 			bool IsGameplayRollbackEnabled() const override { return Smash4Online::IsGameplayRollbackEnabled(); }

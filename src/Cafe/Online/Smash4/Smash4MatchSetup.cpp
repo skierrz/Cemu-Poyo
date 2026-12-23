@@ -1025,7 +1025,9 @@ namespace Smash4Online::Detail
 			ForGloryOnline::Extensions::GetDefaultOnlineRules(defStocks, defMins, defTeamAtk, defPause);
 #endif
 		MatchSetup s{};
-		s.stageId = (!ho.starters.empty() && ho.starters[0] < 0xFF) ? static_cast<uint8_t>(ho.starters[0]) : 1u;
+		s.matchSeed = Fnv1a64(ho.matchId);
+		const auto& starterPool = (inRoom && !rules.starters.empty()) ? rules.starters : ho.starters;
+		s.stageId = SelectDeterministicStarterStage(starterPool, s.matchSeed);
 		s.stageForm = 0;
 		s.bgmId = 0xFF;
 		s.stockCount = inRoom ? rules.stocks : defStocks;
@@ -1052,11 +1054,9 @@ namespace Smash4Online::Detail
 			s.pauseEnabled = defPause;
 		}
 		s.autoSkipResults = ResolveDefaultAutoSkipResults();
-		s.saltyRunback = inRoom ? (rules.bestOf <= 1u)
-			: (ho.mode == BrawlOnlineCore::SearchMode::Unranked || ho.mode == BrawlOnlineCore::SearchMode::Direct);
+		s.saltyRunback = false;
 		s.rankedMode = (!inRoom && ho.mode == BrawlOnlineCore::SearchMode::Ranked);
 		s.startNetSession = true;
-		s.matchSeed = Fnv1a64(ho.matchId);
 
 		const bool localIsGc = ResolveLocalIsGcForNetplay(
 			IsForGloryMode(),

@@ -47,6 +47,7 @@ namespace OnlinePlugin
 		// Lifecycle
 		virtual void OnTitleLoaded() = 0;
 		virtual void OnFrameBoundary(int32_t& coreIndex) = 0;
+		virtual void PrepareShutdownBeforeTitleStop() {}
 		virtual void Shutdown() = 0;
 
 		// Gameplay-only rollback state
@@ -123,6 +124,7 @@ namespace OnlinePlugin
 
 	void OnTitleLoaded();
 	void OnFrameBoundary(int32_t& coreIndex);
+	void PrepareShutdownBeforeTitleStop();
 	void Shutdown();
 
 	bool IsGameplayRollbackEnabled();

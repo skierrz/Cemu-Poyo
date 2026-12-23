@@ -853,6 +853,7 @@ namespace Smash4Online::Detail
 	MatchSetup BuildSelfTestSetup();
 
 	// ---- Smash4InputRouter.cpp ----
+	void BumpFilterSnapEpoch() noexcept;
 	bool IsRoomCodeCharAllowed(char c) noexcept;
 	bool IsKeypadCellEnabled(CodePromptKind kind, int r, int c) noexcept;
 	void UpdateKeypadSuggestion(uint8_t scrollMode);

@@ -174,6 +174,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 		void OnFrameChecksum(int32_t frame, uint64_t ramHash, uint32_t gameplayCrc) override;
 		Rollback::NetHudMetrics BuildNetHudMetrics() const override;
 		Rollback::NetStats Stats() const override;
+		void RequestStop() noexcept override;
 		void Shutdown() override;
 
 	private:

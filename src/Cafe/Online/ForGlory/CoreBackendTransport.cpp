@@ -405,6 +405,18 @@ namespace ForGloryOnline::CoreBackend
 			ResetChecksumRing();
 			if (m_adapter.IsConnected())
 			{
+				const auto st = m_adapter.AdapterStats();
+				if (m_adapter.CurrentFrame() > 0 || st.framesSimulated > 0u || m_adapter.IsDisconnected())
+				{
+					const uint32_t nextIdx = m_adapter.MatchIndex() + 1u;
+					uint64_t nextSeed = 0u;
+					{
+						std::lock_guard lk(m_mtx);
+						nextSeed = m_cfg.localSessionSeed + 0x9E3779B97F4A7C15ULL;
+					}
+					if (!ResetForNextMatch(nextIdx, nextSeed, /*isSaltyRunback=*/true))
+						return false;
+				}
 				m_adapter.PreparePreservedTransportForFrame0();
 				return true;
 			}
@@ -582,6 +594,11 @@ namespace ForGloryOnline::CoreBackend
 			ns.suggestionsReceived = st.suggestionsReceived;
 			ns.desyncsDetected = st.desyncsDetected;
 			return ns;
+		}
+
+		void WiiuNetCoreTransport::RequestStop() noexcept
+		{
+			m_adapter.RequestStop();
 		}
 
 		void WiiuNetCoreTransport::Shutdown()
@@ -780,6 +797,11 @@ namespace ForGloryOnline::CoreBackend
 	size_t DrainSetupActions(std::vector<smash4_online::ReceivedSetupAction>& out)
 	{
 		return Detail::g_netHost.drain_setup_actions(out);
+	}
+
+	bool ResetWiiuNetForNextMatch(uint32_t nextMatchIndex, uint64_t nextMatchSeed, bool isSaltyRunback)
+	{
+		return Detail::g_transport.ResetForNextMatch(nextMatchIndex, nextMatchSeed, isSaltyRunback);
 	}
 
 	void DisconnectWiiuNetHandover() noexcept

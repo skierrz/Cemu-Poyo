@@ -57,6 +57,11 @@ namespace Smash4Online::Detail
 		}
 	} // namespace
 
+	void BumpFilterSnapEpoch() noexcept
+	{
+		g_filterSnapEpoch.fetch_add(1u, std::memory_order_release);
+	}
+
 	// 4x10 controller keypad table (shared with LatteOverlay rendering)
 	constexpr int kKeypadRows = 4;
 	constexpr int kKeypadCols = 10;
@@ -800,10 +805,18 @@ namespace Smash4Online
 					g_activeLocalGcPort.store(static_cast<uint32_t>(gcPort), std::memory_order_release);
 			}
 			const State curState = g_state.load(std::memory_order_acquire);
-			if (curState == State::InMatchRollback || curState == State::LaunchingMatch)
+			if (curState == State::LaunchingMatch)
 			{
-				if (curState == State::InMatchRollback &&
-				    static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire)) == src &&
+				// Neutralize all live host inputs while MeleeScene loads (RestoreBaseSnapshot through
+				// MeleePause::State_Unpaused tick 12) so button presses or stick drift during stage load
+				// never leak unsynchronized into FighterControlModule before Frame-0 Rollback engages.
+				hold = trig = release = 0u;
+				lx = ly = rx = ry = 0.0f;
+				return true;
+			}
+			if (curState == State::InMatchRollback)
+			{
+				if (static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire)) == src &&
 				    (src != LocalPadSource::GameCube || static_cast<uint32_t>(gcPort) == g_activeLocalGcPort.load(std::memory_order_acquire)))
 				{
 					g_lastInMatchVpadHold.store(hold, std::memory_order_relaxed);
@@ -1588,12 +1601,12 @@ namespace Smash4Online
 	{
 		if (!g_enabled.load(std::memory_order_relaxed))
 			return false;
+		const State curState = g_state.load(std::memory_order_acquire);
 		if (channel != 0)
 		{
-			const State curState = g_state.load(std::memory_order_acquire);
 			const MenuFilterSnapshot snap = SnapshotMenuFilterState(curState);
 			const bool block = snap.onlineCssSession || snap.prompt != CodePromptKind::None;
-			if (block || curState == State::StageStriking ||
+			if (block || curState == State::StageStriking || curState == State::LaunchingMatch ||
 			    g_inOnlineStageStrike.load(std::memory_order_acquire))
 			{
 				hold = trig = release = 0u;
@@ -1608,7 +1621,7 @@ namespace Smash4Online
 		}
 		const bool menuModified = FilterCanonicalMenuInput(LocalPadSource::Vpad, -1, hold, trig, release, lx, ly, rx, ry);
 #if defined(ENABLE_4GLORY_PLUGIN)
-		if (IsForGloryMode() && ForGloryOnline::Extensions::GetEffectiveOfflineInputDelayFrames() > 0)
+		if (curState != State::LaunchingMatch && IsForGloryMode() && ForGloryOnline::Extensions::GetEffectiveOfflineInputDelayFrames() > 0)
 		{
 			if (ForGloryOnline::Extensions::ApplyOfflineVpadDelay(channel, hold, trig, release, lx, ly, rx, ry))
 				return true;
@@ -1623,12 +1636,12 @@ namespace Smash4Online
 	{
 		if (!g_enabled.load(std::memory_order_relaxed))
 			return false;
+		const State curState = g_state.load(std::memory_order_acquire);
 		if (channel != 0)
 		{
-			const State curState = g_state.load(std::memory_order_acquire);
 			const MenuFilterSnapshot snap = SnapshotMenuFilterState(curState);
 			const bool block = snap.onlineCssSession || snap.prompt != CodePromptKind::None;
-			if (block || curState == State::StageStriking ||
+			if (block || curState == State::StageStriking || curState == State::LaunchingMatch ||
 			    g_inOnlineStageStrike.load(std::memory_order_acquire))
 			{
 				hold = trig = release = 0u;
@@ -1653,7 +1666,7 @@ namespace Smash4Online
 			release = CanonicalToProButtons(cr);
 		}
 #if defined(ENABLE_4GLORY_PLUGIN)
-		if (IsForGloryMode() && ForGloryOnline::Extensions::GetEffectiveOfflineInputDelayFrames() > 0)
+		if (curState != State::LaunchingMatch && IsForGloryMode() && ForGloryOnline::Extensions::GetEffectiveOfflineInputDelayFrames() > 0)
 		{
 			if (ForGloryOnline::Extensions::ApplyOfflineKpadDelay(channel, hold, trig, release, lx, ly, rx, ry))
 				modified = true;
@@ -1679,6 +1692,16 @@ namespace Smash4Online
 					g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::GameCube), std::memory_order_release);
 					g_activeLocalGcPort.store(static_cast<uint32_t>(p), std::memory_order_release);
 					g_lastPrimaryHoldCanonical.store(GcButtonsToCanonical(ports[p].buttons), std::memory_order_relaxed);
+				}
+				if (curState == State::LaunchingMatch)
+				{
+					ports[p].buttons = 0u;
+					ports[p].stickX = 128u;
+					ports[p].stickY = 128u;
+					ports[p].cStickX = 128u;
+					ports[p].cStickY = 128u;
+					ports[p].triggerL = 0u;
+					ports[p].triggerR = 0u;
 				}
 			}
 			return;

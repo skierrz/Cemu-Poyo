@@ -1239,7 +1239,9 @@ namespace Smash4Online::Detail
 		cemuLog_log(LogType::Force, "[Smash4S4MS] Starting pick exchange on UDP {} (localSlot={}, fighter={}, costume={}, kc={}, ctrl={}, mii={}, rmRules={}, name='{}', remotes={})",
 			boundPort, localPkt.slot, localPkt.fighterId, localPkt.costumeId, localPkt.hasKeyConfig,
 			localPkt.reserved[0], hasLocalMiiPkt ? 1 : 0, hasLocalRoomRulesPkt ? 1 : 0, localPkt.nametag, remotes.size());
-		const int s4msTimeoutMs = (ho.players.size() > 4u) ? 12000 : 6000;
+		// Cold-boot modded peers (e.g. 4xM BaseSnapshot) can take >6s before reaching S4MS;
+		// allow 12s across all player counts so slow first boots never falsely time out.
+		constexpr int s4msTimeoutMs = 12000;
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(s4msTimeoutMs);
 		auto nextSend = std::chrono::steady_clock::now();
 
@@ -1426,9 +1428,13 @@ namespace Smash4Online::Detail
 					setup.timeMinutes = std::min<uint8_t>(rrx.timeMinutes, 99u);
 					setup.teamAttack = (rrx.flags & 0x01u) != 0u;
 					setup.pauseEnabled = (rrx.flags & 0x02u) != 0u;
-					setup.saltyRunback = (rrx.bestOf <= 1u);
-					if (rrx.starterCount > 0u && rrx.starters[0] < 0xFFu)
-						setup.stageId = rrx.starters[0];
+					setup.saltyRunback = false;
+					if (rrx.starterCount > 0u)
+					{
+						const uint8_t sc = std::min<uint8_t>(rrx.starterCount, 16u);
+						std::vector<uint16_t> roomStarters(rrx.starters, rrx.starters + sc);
+						setup.stageId = SelectDeterministicStarterStage(roomStarters, setup.matchSeed);
+					}
 					cemuLog_log(LogType::Force, "[Smash4S4RM] Applied Host room rules (stocks={}, mins={}, pause={}, stageChoice={}, bestOf={}, starters={}, cp={})",
 						setup.stockCount, setup.timeMinutes, setup.pauseEnabled ? 1 : 0,
 						static_cast<unsigned>(rrx.stageChoice), static_cast<unsigned>(rrx.bestOf),

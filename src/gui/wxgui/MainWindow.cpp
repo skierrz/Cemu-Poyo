@@ -439,7 +439,7 @@ wxString MainWindow::GetInitialWindowTitle()
 
 void MainWindow::OnClose(wxCloseEvent& event)
 {
-	Rollback::ShutdownAll();
+	Rollback::PrepareShutdownBeforeTitleStop();
 
 	if (m_debugger_window)
 	{
@@ -461,6 +461,7 @@ void MainWindow::OnClose(wxCloseEvent& event)
 
     CafeSystem::Shutdown();
 	DestroyCanvas();
+	Rollback::ShutdownAll();
 }
 
 bool MainWindow::InstallUpdate(const fs::path& metaFilePath)

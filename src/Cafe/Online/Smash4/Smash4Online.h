@@ -476,7 +476,23 @@ namespace Smash4Online
 	// Telemetry snapshot for RollbackHarness (`smash4_status`).
 	void FillHarnessStatusJson(picojson::object& out);
 
+	// Deterministic starter stage selector shared by matchmaking handover and room rules sync.
+	inline uint8_t SelectDeterministicStarterStage(const std::vector<uint16_t>& starters, uint64_t matchSeed) noexcept
+	{
+		uint8_t valid[32]{};
+		size_t count = 0u;
+		for (uint16_t sid : starters)
+		{
+			if (sid < 0xFFu && count < std::size(valid))
+				valid[count++] = static_cast<uint8_t>(sid);
+		}
+		if (count == 0u)
+			return 1u;
+		return valid[static_cast<size_t>(matchSeed % static_cast<uint64_t>(count))];
+	}
+
 	// Shutdown / reset state on emulator exit.
+	void PrepareShutdownBeforeTitleStop();
 	void Shutdown();
 
 	// Generic OnlinePlugin::IPlugin singleton registered into OnlinePlugin.

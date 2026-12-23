@@ -81,6 +81,12 @@ namespace OnlinePlugin
 			p->OnFrameBoundary(coreIndex);
 	}
 
+	void PrepareShutdownBeforeTitleStop()
+	{
+		if (auto* p = g_active.load(std::memory_order_acquire))
+			p->PrepareShutdownBeforeTitleStop();
+	}
+
 	void Shutdown()
 	{
 		g_active.store(nullptr, std::memory_order_release);

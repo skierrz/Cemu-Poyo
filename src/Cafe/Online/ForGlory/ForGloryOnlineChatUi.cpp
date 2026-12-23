@@ -325,6 +325,8 @@ namespace
 
 		uint64_t groupNumber = 0;
 		bool allIgnored = false;
+		bool onStageSelect = false;
+		bool stageSelectAutoCollapsed = false;
 		bool collapse = false;
 		bool expand = false;
 		bool autoCollapsed = false;
@@ -1643,7 +1645,7 @@ void Display(const FrameInput& f)
 	{
 		s.groupNumber = f.groupNumber;
 		s.collapse = ignoredAll;
-		s.expand = !ignoredAll && s.autoCollapsed;
+		s.expand = !ignoredAll && s.autoCollapsed && !f.onStageSelect;
 	}
 	else if (ignoredAll && !s.allIgnored)
 	{
@@ -1651,6 +1653,28 @@ void Display(const FrameInput& f)
 		s.expand = false;
 	}
 	s.allIgnored = ignoredAll;
+
+	// Auto-collapse Chat (T) on Stage Select so it never covers the native header or stage preview;
+	// players can still expand it anytime with T or by clicking the top-right pill.
+	if (f.onStageSelect && (!s.onStageSelect || !s.placed))
+	{
+		if (!s.wasTyping && !s.peek)
+		{
+			s.collapse = true;
+			s.expand = false;
+			s.stageSelectAutoCollapsed = true;
+		}
+	}
+	else if (!f.onStageSelect && s.onStageSelect)
+	{
+		if (s.stageSelectAutoCollapsed)
+		{
+			s.stageSelectAutoCollapsed = false;
+			if (!ignoredAll)
+				s.expand = true;
+		}
+	}
+	s.onStageSelect = f.onStageSelect;
 
 	// Pick crisp ImGui font sized to fontPx (precaches native TTF font at exact pixel height).
 	ImFont* chatFont = ImGui_GetFont(std::round(fontPx));
@@ -1723,7 +1747,10 @@ void Display(const FrameInput& f)
 		                   (quickFolded ? (DPadWidth() + 2.0f * style.ItemInnerSpacing.x) : 0.0f);
 		const float maxPillW = std::max(40.0f, f.safeW - 2.0f * pad);
 		const float w = std::min(std::ceil(rawW), maxPillW);
-		ImGui::SetNextWindowPos(ImVec2(f.safeX + pad, f.safeY + pad), ImGuiCond_Always);
+		const float pillX = f.onStageSelect
+			? (f.safeX + f.safeW - pad - w)
+			: (f.safeX + pad);
+		ImGui::SetNextWindowPos(ImVec2(pillX, f.safeY + pad), ImGuiCond_Always);
 		ImGui::SetNextWindowSize(ImVec2(w, ImGui::GetFrameHeight()), ImGuiCond_Always);
 	}
 	else
@@ -1796,7 +1823,10 @@ void Display(const FrameInput& f)
 	if (open)
 	{
 		if (!s.peek)
+		{
 			s.autoCollapsed = false;
+			s.stageSelectAutoCollapsed = false;
+		}
 		s.readUpTo = s.newestLine;
 
 		if (ImGui::BeginMenuBar())

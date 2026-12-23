@@ -471,6 +471,7 @@ namespace Smash4Online::Detail
 			bool inTwos = false;
 			bool directConn = false;
 			std::string directOpp;
+			std::string directCode;
 			bool cpActive = false;
 			bool cpMyLock = false;
 			int cpWinSlot = -1;
@@ -482,6 +483,7 @@ namespace Smash4Online::Detail
 				inTwos = g_inTwosPartyMode;
 				directConn = g_directPeerConnected;
 				directOpp = g_directOpponentName;
+				directCode = g_activeConnectCode;
 				cpActive = g_charPickActive;
 				cpMyLock = g_charPickMyLocked;
 				cpWinSlot = g_charPickWinnerSlot;
@@ -580,8 +582,10 @@ namespace Smash4Online::Detail
 			}
 			else if (sm == BrawlOnlineCore::SearchMode::Direct)
 			{
-				bannerTxt = directConn ? ("PLAYING: " + directOpp + " - START") : "PRESS START FOR CODE";
-				btn08Line2 = directConn ? directOpp : "Direct Ready";
+				bannerTxt = directConn ? ("PLAYING: " + directOpp + " - START")
+					: (!directCode.empty() ? ("DIRECT: " + directCode + " - START") : "PRESS START FOR CODE");
+				btn08Line2 = directConn ? directOpp
+					: (!directCode.empty() ? directCode : "Direct Ready");
 			}
 			else
 			{
@@ -614,7 +618,9 @@ namespace Smash4Online::Detail
 				: (isTwosQueue ? std::string("Searching...")
 				: ((cpActive && !cpPeerName.empty()) ? cpPeerName
 				: ((directConn && !directOpp.empty()) ? directOpp
-				: ((sm == BrawlOnlineCore::SearchMode::Direct) ? std::string("Direct 1v1") : std::string("1v1 Opponent"))))));
+				: ((sm == BrawlOnlineCore::SearchMode::Direct)
+					? (!directCode.empty() ? directCode : std::string("Direct 1v1"))
+					: std::string("1v1 Opponent"))))));
 			SetMsbtOverride("MmelChara_46", p2PillText);
 			SetMsbtOverride("MmelChara_57", bannerTxt);
 			SetMsbtOverride("MmelChara_176", bannerTxt);
@@ -1800,11 +1806,23 @@ namespace Smash4Online::Detail
 		}
 		else if (mode == BrawlOnlineCore::SearchMode::Direct)
 		{
+			std::string activeDirectCode;
 			{
 				std::lock_guard lk(g_mtx);
-				g_keypadOpenedFromCss = true;
+				activeDirectCode = g_activeConnectCode;
 			}
-			OpenCodePrompt(CodePromptKind::DirectConnectCode);
+			if (!activeDirectCode.empty())
+			{
+				StartMatchmaking(BrawlOnlineCore::SearchMode::Direct, activeDirectCode);
+			}
+			else
+			{
+				{
+					std::lock_guard lk(g_mtx);
+					g_keypadOpenedFromCss = true;
+				}
+				OpenCodePrompt(CodePromptKind::DirectConnectCode);
+			}
 		}
 		else
 		{
@@ -2785,7 +2803,7 @@ namespace Smash4Online::Detail
 					else if (g_directPeerConnected && !g_directOpponentName.empty())
 						wantP2 = g_directOpponentName;
 					else if (g_activeSearchMode == BrawlOnlineCore::SearchMode::Direct)
-						wantP2 = "Direct 1v1";
+						wantP2 = !g_activeConnectCode.empty() ? g_activeConnectCode : "Direct 1v1";
 				}
 				bool changed0 = false;
 				bool changed1 = false;

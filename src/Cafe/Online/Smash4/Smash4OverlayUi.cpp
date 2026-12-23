@@ -1,6 +1,9 @@
 #include "Cafe/Online/Smash4/Smash4OverlayUi.h"
 #include "Cafe/Online/Smash4/Smash4Theme.h"
 #include "Cafe/Online/ForGlory/ForGloryOnlineChatUi.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
+#endif
 
 #include "gui/interface/WindowSystem.h"
 #include "imgui/imgui_extension.h"
@@ -839,6 +842,11 @@ namespace
 		s_fi.active = s4.chatActive;
 		s_fi.inMatch = (s4.state == Smash4Online::State::InMatchRollback);
 		s_fi.onCss = s4.onOnlineCss;
+		s_fi.onStageSelect = (s4.state == Smash4Online::State::StageStriking)
+#if defined(ENABLE_4GLORY_PLUGIN)
+			|| ForGloryOnline::Extensions::IsRankedSssActive()
+#endif
+			;
 		s_fi.isRoom = s4.chatIsRoom;
 		s_fi.isSpectate = s4.chatIsSpectate;
 		s_fi.groupNumber = s4.chatGroupNumber;

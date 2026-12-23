@@ -84,6 +84,7 @@ namespace Rollback
 		virtual void OnFrameChecksum(int32_t /*frame*/, uint64_t /*ramHash*/, uint32_t /*gameplayCrc*/) {}
 		virtual NetHudMetrics BuildNetHudMetrics() const = 0;
 		virtual NetStats Stats() const = 0;
+		virtual void RequestStop() noexcept {}
 		virtual void Shutdown() = 0;
 	};
 
@@ -102,6 +103,11 @@ namespace Rollback
 		{
 			if (m_transport)
 				m_transport->OnFrameChecksum(frame, ramHash, gameplayCrc);
+		}
+		void RequestStop() noexcept
+		{
+			if (m_transport)
+				m_transport->RequestStop();
 		}
 		bool InitFromEnv();
 		bool IsConfigured() const { return m_transport ? m_transport->IsConfigured() : m_configured.load(std::memory_order_acquire); }

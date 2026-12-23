@@ -1166,7 +1166,7 @@ namespace Smash4Online
 			if (!out.localCoinPlaced)
 				out.statusLine = "Select your character";
 			else if (sm == BrawlOnlineCore::SearchMode::Direct)
-				out.statusLine = "Press START to enter code";
+				out.statusLine = !code.empty() ? ("Press START to connect to " + code) : "Press START to enter code";
 			else
 				out.statusLine = "Press START to search";
 		}
@@ -2343,6 +2343,7 @@ namespace Smash4Online
 					g_inTwosPartyMode = false;
 					g_directPeerConnected = false;
 					g_directOpponentName.clear();
+					g_activeConnectCode.clear();
 					g_rankedOpponentName.clear();
 					g_charPickActive = false;
 					g_charPickMyLocked = false;
@@ -2462,12 +2463,71 @@ namespace Smash4Online
 					else if (q == 3u) { lmode = BrawlOnlineCore::SearchMode::Twos; lcode.clear(); }
 					if (lmode == BrawlOnlineCore::SearchMode::Direct)
 					{
+						if (room.inRoom || room.joining)
+							RoomLeave();
+						if (curState == State::Searching)
+							CancelMatchmaking();
+						EnsureBrawlOnlineCoreInit();
 						BrawlOnlineCore::SetDirectSearchOptions(
 							room.launcherDirectMaxPlayers,
 							room.launcherDirectTeams,
 							room.launcherDirectTeamId);
+						bool needCssRebuild = false;
+						{
+							std::lock_guard lk(g_mtx);
+							needCssRebuild = !onCss || g_inRoomSessionMode || g_inTwosPartyMode;
+							g_deferredQueue.Clear();
+							g_onlineCssSession = true;
+							g_onlineCssLock = false;
+							g_roomBarFocused = false;
+							g_roomLocalReady = false;
+							g_inRoomSessionMode = false;
+							g_inTwosPartyMode = false;
+							g_directPeerConnected = false;
+							g_directOpponentName.clear();
+							g_activeSearchMode = BrawlOnlineCore::SearchMode::Direct;
+							g_activeConnectCode = lcode;
+							g_codePrompt = CodePromptKind::None;
+							g_codePromptError.clear();
+							g_cssBoundLumenTexts.clear();
+							g_cssReadyBannerShown = false;
+							g_cssMsbtRefreshPending = true;
+							if (needCssRebuild)
+							{
+								g_btn08Widget.store(0u, std::memory_order_release);
+								g_onCssLive = false;
+								g_cssAutoJoinedThisEntry = false;
+								g_cssUpdateFrame = 0;
+								g_cssSceneThis = 0u;
+								g_btn08LastRepurposedWidget = 0u;
+								g_btn08LastRepurposedLine2.clear();
+								g_panelNothingCtrWidgets.fill(0u);
+								g_panelNothingCtrCount = 0u;
+								g_panelWinWidgets.fill(0u);
+								g_panelWinCount = 0u;
+								g_panelLastWins.fill(0xFFFFu);
+								g_panelNametagObj.fill(0u);
+								g_panelLumenDoc = 0u;
+								g_panelTexts.fill({});
+								g_cssLastPanelOccMask = 0xFFu;
+								g_cssLastPanelClosedMask = 0xFFu;
+								g_cssLastPanelHidePromptMask = 0xFFu;
+								g_cssLastPanelWinVisMask = 0xFFu;
+								g_cssLast1v1HideP2 = -1;
+								g_lastCommittedPanel.fill({});
+								g_rulesSigInitialized = false;
+								g_lastSyncedRulesSig.clear();
+							}
+						}
+						BumpFilterSnapEpoch();
+						UpdateOnlineCssMsbtOverrides();
+						WriteBE32(kVaGlobalModeId, 0x01u);
+						if (needCssRebuild)
+							g_pendingReplaceSceneNameVa.store(kVaMeleeLocalSeqSceneName, std::memory_order_release);
+						cemuLog_log(LogType::Force, "[Smash4OnlineUI] Launcher Direct 1v1 invite '{}' -> landing on Direct CSS (pre-filled; press START to connect, rebuild={})",
+							lcode, needCssRebuild ? 1 : 0);
 					}
-					if (StartMatchmaking(lmode, lcode))
+					else if (StartMatchmaking(lmode, lcode))
 					{
 						{
 							std::lock_guard lk(g_mtx);
@@ -3092,6 +3152,8 @@ namespace Smash4Online
 
 		// 3. Process pending Match Launch (or Salty Runback) via atomic BaseSnapshot restore!
 		bool doLaunch = false;
+		bool isSaltyRunbackLaunch = false;
+		uint32_t nextGameNum = 1u;
 		MatchSetup nextSetup{};
 		{
 			std::lock_guard lk(g_mtx);
@@ -3106,11 +3168,20 @@ namespace Smash4Online
 				g_pendingSaltyRunback = false;
 				g_activeSetup.matchSeed += 0x9E3779B97F4A7C15ULL;
 				nextSetup = g_activeSetup;
+				nextGameNum = g_activeGameNumber + 1u;
 				doLaunch = true;
+				isSaltyRunbackLaunch = true;
 			}
 		}
 		if (doLaunch)
 		{
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (isSaltyRunbackLaunch && IsForGloryMode() && nextSetup.startNetSession)
+			{
+				(void)ForGloryOnline::CoreBackend::ResetWiiuNetForNextMatch(
+					nextGameNum, nextSetup.matchSeed, true);
+			}
+#endif
 			if (Rollback::RestoreBaseSnapshot(coreIndex))
 			{
 				{
@@ -3344,6 +3415,18 @@ namespace Smash4Online
 			g_state.store(State::ReturningToCss, std::memory_order_release);
 			cemuLog_log(LogType::Force, "[Smash4Online] Gameplay Rollback DISENGAGED - returning to CSS (bo3Next={}, clearHo={})",
 				bo3NextGame ? 1 : 0, clearHandover ? 1 : 0);
+		}
+	}
+
+	void PrepareShutdownBeforeTitleStop()
+	{
+		FlushPendingSavedPick();
+		RestoreOfflineRulesIfSaved();
+		{
+			std::lock_guard lk(g_mtx);
+			g_pendingLaunch = false;
+			g_pendingSaltyRunback = false;
+			g_pendingOnSimStartEngage = false;
 		}
 	}
 
