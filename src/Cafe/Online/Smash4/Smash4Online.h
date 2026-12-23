@@ -42,6 +42,7 @@ namespace Smash4Online
 		uint8_t costumeId = 0;     // 0..7 (0..15 for Little Mac)
 		uint8_t teamId = 0;        // 0..3
 		uint8_t handicapIdx = 0;   // 0..30 (synced via S4MS for handicap-enabled mods like 4xM)
+		uint8_t portColor = 0xFF;  // 0xFF=default, 0..64=opt-in mod CSS port color (synced via S4MS/S4CP)
 		uint8_t cpuLevel = 0;
 		int8_t padSlot = -1;       // 0..7 for human pads
 		std::string nametag;       // Optional local Smash 4 custom nametag (UTF-8 up to 10 chars; empty -> native P1/P2)
@@ -105,6 +106,7 @@ namespace Smash4Online
 	bool IsGameplayRollbackEnabled();
 	bool IsGameplayRollbackEligible();
 	bool IsActiveMatchPauseEnabled() noexcept;
+	bool IsOnlineSessionActive() noexcept;
 	bool ShouldForceSyncPipelineCompile() noexcept;
 	State GetState();
 	const char* StateToString(State s);
@@ -376,6 +378,49 @@ namespace Smash4Online
 	inline constexpr bool ResolveLocalIsGcForNetplay(bool isForGloryMode, LocalPadSource activeSource) noexcept
 	{
 		return isForGloryMode || (activeSource == LocalPadSource::GameCube);
+	}
+
+	struct InitialLocalPadSelection
+	{
+		LocalPadSource source = LocalPadSource::Vpad;
+		uint32_t gcPort = 0u;
+	};
+
+	// Resolves the initial local pad source before any explicit human button/stick input
+	// (e.g. cold-boot launcher join-room.json handoff directly to Online CSS or Practice):
+	// - Preserves explicit human choice when already made.
+	// - Prefers a connected physical WUP-028 GameCube port over GamePad fallback.
+	// - Uses KPAD0 (Pro/Wiimote) when no VPAD0 is configured and KPAD0 is configured.
+	// - Defaults to VPAD0 otherwise (including headless CI where CEMU_GC_ADAPTER=0).
+	inline constexpr InitialLocalPadSelection ResolveInitialLocalPadSource(
+		bool hasExplicitHumanInput,
+		LocalPadSource currentSource,
+		uint32_t currentGcPort,
+		bool hasPhysicalGc,
+		uint32_t firstPhysicalGcPort,
+		bool hasConfiguredVpad0,
+		bool hasConfiguredKpad0) noexcept
+	{
+		if (hasExplicitHumanInput)
+			return { currentSource, currentGcPort & 3u };
+		if (hasPhysicalGc)
+			return { LocalPadSource::GameCube, firstPhysicalGcPort & 3u };
+		if (!hasConfiguredVpad0 && hasConfiguredKpad0)
+			return { LocalPadSource::Kpad, 0u };
+		return { LocalPadSource::Vpad, 0u };
+	}
+
+	inline constexpr bool ShouldInjectCssAutoJoinA(LocalPadSource callSrc,
+	                                               uint32_t callGcPort,
+	                                               LocalPadSource primarySrc,
+	                                               uint32_t primaryGcPort,
+	                                               bool inAutoJoinWindow,
+	                                               bool slotAlreadyJoined,
+	                                               uint32_t hold) noexcept
+	{
+		const bool isPrimary = (primarySrc == callSrc) &&
+		                       (callSrc != LocalPadSource::GameCube || (callGcPort & 3u) == (primaryGcPort & 3u));
+		return isPrimary && inAutoJoinWindow && !slotAlreadyJoined && hold == 0u;
 	}
 
 	// Canonicalize active non-CPU human pad slots and gcSlotMask before computing S4SK:

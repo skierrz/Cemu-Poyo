@@ -1,4 +1,5 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
@@ -70,8 +71,8 @@ namespace Smash4Online::Detail
 		uint8_t fighterId;
 		uint8_t costumeId;
 		uint8_t hasKeyConfig;
-		uint8_t stageVote;
-		uint8_t reserved[2];     // reserved[0]: bits 0..1=controllerType (0=VPAD/Pro, 1=GC), bits 2..7=handicapIdx (0..63); reserved[1]: bit0=charPickLocked, bit1=isCharPickSync, bit2=hasMiiCompanion, bit3=hasRoomRules, bit4=hasHandicapSync, bit5=needRoomCharPick, bit6=roomCharPickCapable
+		uint8_t stageVote;       // S4MS: cosmetic portColor when reserved[1]&0x80 (else stageId); S4CP: ackSlotMask when reserved[1]&0x04
+		uint8_t reserved[2];     // reserved[0]: bits 0..1=controllerType (0=VPAD/Pro, 1=GC), bits 2..7=handicapIdx (S4MS) or portColor+1 (S4CP); reserved[1]: bit0=charPickLocked, bit1=isCharPickSync, bit2=hasMiiCompanion/s4cpPeerLockAck, bit3=hasRoomRules, bit4=hasHandicapSync, bit5=needRoomCharPick, bit6=roomCharPickCapable, bit7=hasPortColor
 		uint8_t keyConfig[60];
 		char nametag[16];
 
@@ -250,6 +251,8 @@ namespace Smash4Online::Detail
 	std::vector<Online::UdpEndpoint> g_s4pgRemotes;
 	uint32_t g_s4pgMatchHash = 0;
 	int g_s4pgLocalSlot = 0;
+	ForGloryOnline::Hygiene::MutualAckTeardownState g_s4pgTeardown{};
+	uint8_t g_s4pgTeardownDecision = 0u; // 0=none, 1=accept, 2=cancel
 
 	std::mutex g_s4cpMtx;
 	Online::PeerUdpSocket g_s4cpSock;
@@ -258,6 +261,14 @@ namespace Smash4Online::Detail
 #endif
 	std::vector<std::pair<int, Online::UdpEndpoint>> g_s4cpRemotes;
 	std::chrono::steady_clock::time_point g_s4cpNextSend{};
+	ForGloryOnline::Hygiene::MutualAckTeardownState g_s4cpTeardown{};
+
+	uint64_t SteadyNowMs() noexcept
+	{
+		return static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count());
+	}
 
 	void CloseS4pgSocket() noexcept
 	{
@@ -272,6 +283,8 @@ namespace Smash4Online::Detail
 #endif
 			g_s4pgRemotes.clear();
 			g_s4pgMatchHash = 0;
+			g_s4pgTeardown.Reset(0u, 0u);
+			g_s4pgTeardownDecision = 0u;
 		}
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (relayToClose)
@@ -291,6 +304,7 @@ namespace Smash4Online::Detail
 			relayToClose = std::move(g_s4cpRelay);
 #endif
 			g_s4cpRemotes.clear();
+			g_s4cpTeardown.Reset(0u, 0u);
 		}
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (relayToClose)
@@ -310,6 +324,7 @@ namespace Smash4Online::Detail
 		pkt.slot = static_cast<uint8_t>(std::clamp(g_s4pgLocalSlot, 0, 3));
 		pkt.answer = answer;
 		pkt.matchIdHash = g_s4pgMatchHash;
+		pkt.seq = static_cast<uint32_t>(g_s4pgTeardown.LocalAckMask());
 		pkt.reportedRttMs = rttMs;
 		g_s4pgSock.Broadcast(&pkt, sizeof(pkt), g_s4pgRemotes);
 	}
@@ -530,8 +545,13 @@ namespace Smash4Online::Detail
 			const bool localIsGc = ResolveLocalIsGcForNetplay(
 				IsForGloryMode(),
 				static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire)));
-			pkt.reserved[0] = localIsGc ? 1u : 0u;
 			pkt.reserved[1] = static_cast<uint8_t>((g_charPickMyLocked ? 1u : 0u) | 2u);
+			const int localCssSlot = (g_inRoomSessionMode && mySlot >= 0 && mySlot < 8) ? mySlot : 0;
+			const uint8_t localPortCol = g_charPickMyLocked
+				? ps.portColor
+				: SnapshotLiveLocalPortColor(localCssSlot, g_onCssLive);
+			pkt.reserved[0] = ForGloryOnline::Hygiene::PackS4cpCtrlAndPortColor(
+				localIsGc, localPortCol, pkt.reserved[1]);
 			if (pkt.hasKeyConfig)
 				std::memcpy(pkt.keyConfig, ps.keyConfig.data(), 60);
 			const std::string& cpName = !ps.displayName.empty() ? ps.displayName : ps.nametag;
@@ -540,6 +560,12 @@ namespace Smash4Online::Detail
 		std::lock_guard slk(g_s4cpMtx);
 		if (!g_s4cpSock.IsOpen() || g_s4cpRemotes.empty())
 			return;
+		const uint8_t ackMask = g_s4cpTeardown.LocalAckMask();
+		if (g_s4cpTeardown.receivedPeerMask != 0u)
+		{
+			pkt.reserved[1] |= ForGloryOnline::Hygiene::kS4cpFlagPeerLockAck;
+			pkt.stageVote = ackMask;
+		}
 		for (const auto& [rslot, ua] : g_s4cpRemotes)
 			g_s4cpSock.SendTo(&pkt, sizeof(pkt), ua);
 		g_s4cpNextSend = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
@@ -590,6 +616,12 @@ namespace Smash4Online::Detail
 				break;
 			}
 		}
+		uint8_t expectedPeerMask = 0u;
+		for (const auto& [rslot, ua] : remotes)
+		{
+			if (rslot >= 0 && rslot < 8 && rslot != ho.localSlot)
+				expectedPeerMask |= static_cast<uint8_t>(1u << rslot);
+		}
 		{
 			std::lock_guard slk(g_s4cpMtx);
 			g_s4cpSock = std::move(sock);
@@ -598,6 +630,7 @@ namespace Smash4Online::Detail
 #endif
 			g_s4cpRemotes = std::move(remotes);
 			g_s4cpNextSend = std::chrono::steady_clock::now();
+			g_s4cpTeardown.Reset(static_cast<uint8_t>(std::clamp(ho.localSlot, 0, 7)), expectedPeerMask);
 		}
 		{
 			std::lock_guard lk(g_mtx);
@@ -608,6 +641,7 @@ namespace Smash4Online::Detail
 			g_charPickWinnerSlot = winnerSlot;
 			g_charPickPeerFighter = 0xFFu;
 			g_charPickPeerCostume = 0u;
+			g_charPickPeerPortColor = 0xFFu;
 			g_charPickPeerName = peerName;
 			g_rankedOpponentName = peerName;
 			g_charPickDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
@@ -753,6 +787,7 @@ namespace Smash4Online::Detail
 					else if (rx.kind == 2 && rx.slot != static_cast<uint8_t>(g_s4pgLocalSlot) && (rx.answer == 1 || rx.answer == 2))
 					{
 						peerAns = rx.answer;
+						g_s4pgTeardown.OnPeerTerminal(rx.slot, static_cast<uint8_t>(rx.seq & 0xFFu));
 						std::lock_guard lk(g_mtx);
 						g_pingCheckPeerAnswer = rx.answer;
 					}
@@ -768,54 +803,81 @@ namespace Smash4Online::Detail
 			g_pingCheckMyAnswer = 2;
 		}
 
+		const uint64_t nowMs = SteadyNowMs();
+		uint8_t decisionNow = 0u;
 		if (myAns == 2 || peerAns == 2)
+			decisionNow = 2u;
+		else if (myAns == 1 && peerAns == 1)
+			decisionNow = 1u;
+
+		if (decisionNow != 0u)
 		{
-			for (int k = 0; k < 3; ++k)
-				SendS4pgAnswer(myAns ? myAns : 2u, measuredMs);
-			CloseS4pgSocket();
+			bool shouldResend = false;
+			bool drainComplete = false;
+			bool ackedByPeer = false;
 			{
-				std::lock_guard lk(g_mtx);
-				g_pingCheckActive = false;
-				g_pingCheckMyAnswer = 0;
-				g_pingCheckPeerAnswer = 0;
-				g_codePrompt = CodePromptKind::None;
-				g_codePromptError.clear();
-				if (g_pendingNativePopup.purpose == NativePopupPurpose::RankedPingCheck)
-					g_pendingNativePopup.valid = false;
-				g_onlineCssLock = false;
-				g_hasActiveHandover = false;
-				g_activeHandover = {};
-				SetTransientCssErrorLocked("Match cancelled (high ping)", 4);
-			}
-			if (g_nativePopupOpen.load(std::memory_order_acquire))
-				g_pendingCloseNativePopup.store(true, std::memory_order_release);
-			if (BrawlOnlineCore::IsAvailable() && g_coreInited)
-			{
-				BrawlOnlineCore::RankedOnPingDeclined();
-				BrawlOnlineCore::NotifyMatchSessionEnded();
-			}
-			const bool requeued = StartMatchmaking(BrawlOnlineCore::SearchMode::Ranked, {});
-			{
-				std::lock_guard lk(g_mtx);
-				if (requeued)
+				std::lock_guard slk(g_s4pgMtx);
+				if (!g_s4pgTeardown.armed)
 				{
-					SetTransientCssErrorLocked("Match cancelled (high ping) - searching again", 4);
+					g_s4pgTeardownDecision = decisionNow;
+					g_s4pgTeardown.Arm(nowMs);
 				}
-				else
+				shouldResend = g_s4pgTeardown.ShouldSend(nowMs);
+				drainComplete = g_s4pgTeardown.ShouldComplete(nowMs);
+				ackedByPeer = g_s4pgTeardown.AllPeersAckedUs();
+			}
+			const uint8_t txAns = (decisionNow == 2u) ? (myAns ? myAns : 2u) : 1u;
+			if (shouldResend)
+				SendS4pgAnswer(txAns, measuredMs);
+			if (!drainComplete)
+				return;
+
+			if (decisionNow == 2u)
+			{
+				for (int k = 0; k < 3; ++k)
+					SendS4pgAnswer(txAns, measuredMs);
+				CloseS4pgSocket();
 				{
+					std::lock_guard lk(g_mtx);
+					g_pingCheckActive = false;
+					g_pingCheckMyAnswer = 0;
+					g_pingCheckPeerAnswer = 0;
+					g_codePrompt = CodePromptKind::None;
+					g_codePromptError.clear();
+					if (g_pendingNativePopup.purpose == NativePopupPurpose::RankedPingCheck)
+						g_pendingNativePopup.valid = false;
 					g_onlineCssLock = false;
+					g_hasActiveHandover = false;
+					g_activeHandover = {};
 					SetTransientCssErrorLocked("Match cancelled (high ping)", 4);
 				}
+				if (g_nativePopupOpen.load(std::memory_order_acquire))
+					g_pendingCloseNativePopup.store(true, std::memory_order_release);
+				if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+				{
+					BrawlOnlineCore::RankedOnPingDeclined();
+					BrawlOnlineCore::NotifyMatchSessionEnded();
+				}
+				const bool requeued = StartMatchmaking(BrawlOnlineCore::SearchMode::Ranked, {});
+				{
+					std::lock_guard lk(g_mtx);
+					if (requeued)
+					{
+						SetTransientCssErrorLocked("Match cancelled (high ping) - searching again", 4);
+					}
+					else
+					{
+						g_onlineCssLock = false;
+						SetTransientCssErrorLocked("Match cancelled (high ping)", 4);
+					}
+				}
+				if (!requeued)
+					g_state.store(State::LocalCssIdle, std::memory_order_release);
+				cemuLog_log(LogType::Force, "[Smash4S4PG] High-ping match cancelled (myAns={}, peerAns={}, rtt={}ms, acked={}, requeued={})",
+					myAns, peerAns, measuredMs, ackedByPeer ? 1 : 0, requeued ? 1 : 0);
+				return;
 			}
-			if (!requeued)
-				g_state.store(State::LocalCssIdle, std::memory_order_release);
-			cemuLog_log(LogType::Force, "[Smash4S4PG] High-ping match cancelled (myAns={}, peerAns={}, rtt={}ms, requeued={})",
-				myAns, peerAns, measuredMs, requeued ? 1 : 0);
-			return;
-		}
 
-		if (myAns == 1 && peerAns == 1)
-		{
 			for (int k = 0; k < 3; ++k)
 				SendS4pgAnswer(1u, measuredMs);
 			CloseS4pgSocket();
@@ -839,7 +901,8 @@ namespace Smash4Online::Detail
 			}
 			if (g_nativePopupOpen.load(std::memory_order_acquire))
 				g_pendingCloseNativePopup.store(true, std::memory_order_release);
-			cemuLog_log(LogType::Force, "[Smash4S4PG] High-ping match accepted by both peers (rtt={}ms) — proceeding", measuredMs);
+			cemuLog_log(LogType::Force, "[Smash4S4PG] High-ping match accepted by both peers (rtt={}ms, acked={}) - proceeding",
+				measuredMs, ackedByPeer ? 1 : 0);
 			StartAfterPreMatch(ho, setup, enableCp, skipStrike);
 		}
 	}
@@ -883,16 +946,30 @@ namespace Smash4Online::Detail
 					if (rx.slot == static_cast<uint8_t>(g_charPickHandover.localSlot))
 						continue;
 					const bool locked = (rx.reserved[1] & 1u) != 0u;
-					if (locked && (!g_charPickPeerLocked || g_charPickPeerFighter != rx.fighterId || g_charPickPeerCostume != rx.costumeId))
+					if (locked)
 					{
-						g_charPickPeerLocked = true;
-						g_charPickPeerFighter = rx.fighterId;
-						g_charPickPeerCostume = rx.costumeId;
-						rx.nametag[sizeof(rx.nametag) - 1] = '\0';
-						if (rx.nametag[0] != '\0')
-							g_charPickPeerName = rx.nametag;
-						peerChanged = true;
-						cemuLog_log(LogType::Force, "[Smash4S4CP] Peer slot={} LOCKED fighter={} costume={}", rx.slot, rx.fighterId, rx.costumeId);
+						const uint8_t peerAckMask =
+							((rx.reserved[1] & ForGloryOnline::Hygiene::kS4cpFlagPeerLockAck) != 0u)
+								? rx.stageVote
+								: 0u;
+						g_s4cpTeardown.OnPeerTerminal(rx.slot, peerAckMask);
+						const uint8_t peerPortCol = ForGloryOnline::Hygiene::UnpackS4cpPortColor(rx.reserved[0], rx.reserved[1]);
+						if (!g_charPickPeerLocked || g_charPickPeerFighter != rx.fighterId ||
+						    g_charPickPeerCostume != rx.costumeId ||
+						    g_charPickPeerPortColor != peerPortCol)
+						{
+							g_charPickPeerLocked = true;
+							g_charPickPeerFighter = rx.fighterId;
+							g_charPickPeerCostume = rx.costumeId;
+							g_charPickPeerPortColor = peerPortCol;
+							rx.nametag[sizeof(rx.nametag) - 1] = '\0';
+							if (rx.nametag[0] != '\0')
+								g_charPickPeerName = rx.nametag;
+							peerChanged = true;
+							cemuLog_log(LogType::Force, "[Smash4S4CP] Peer slot={} LOCKED fighter={} costume={} portCol={}",
+								rx.slot, rx.fighterId, rx.costumeId,
+								(g_charPickPeerPortColor != 0xFFu) ? static_cast<int>(g_charPickPeerPortColor) : -1);
+						}
 					}
 				}
 			}
@@ -904,12 +981,9 @@ namespace Smash4Online::Detail
 		}
 
 		bool autoLock = false;
-		bool bothLocked = false;
+		bool bothLockedNow = false;
 		bool peerTimedOut = false;
 		bool wasRankedCharPick = false;
-		BrawlOnlineCore::MatchHandover ho{};
-		MatchSetup setup{};
-		bool skipStrike = false;
 		const auto peerDeadline = deadline + std::chrono::seconds(8);
 		{
 			std::lock_guard lk(g_mtx);
@@ -917,10 +991,13 @@ namespace Smash4Online::Detail
 			if (!g_charPickMyLocked && now >= deadline)
 			{
 				const int mySlot = std::clamp(g_charPickHandover.localSlot, 0, 7);
+				const int localCssSlot = (g_inRoomSessionMode && mySlot >= 0 && mySlot < 8) ? mySlot : 0;
+				const uint8_t snappedPortCol = SnapshotLiveLocalPortColor(localCssSlot, g_onCssLive);
 				g_charPickMyLocked = true;
 				g_onlineCssLock = true;
 				g_activeSetup.players[mySlot].fighterId = (g_rememberedFighterId != 0xFFu) ? g_rememberedFighterId : 4u;
 				g_activeSetup.players[mySlot].costumeId = g_rememberedCostumeId;
+				g_activeSetup.players[mySlot].portColor = snappedPortCol;
 				autoLock = true;
 			}
 			if (g_charPickMyLocked && !g_charPickPeerLocked && now >= peerDeadline)
@@ -936,27 +1013,7 @@ namespace Smash4Online::Detail
 			}
 			else if (g_charPickMyLocked && g_charPickPeerLocked)
 			{
-				bothLocked = true;
-				ho = g_charPickHandover;
-				const int mySlot = std::clamp(ho.localSlot, 0, 7);
-				for (const auto& p : ho.players)
-				{
-					if (!p.isLocal && p.slot >= 0 && p.slot < 8 && g_charPickPeerFighter != 0xFFu)
-					{
-						g_activeSetup.players[p.slot].fighterId = g_charPickPeerFighter;
-						g_activeSetup.players[p.slot].costumeId = g_charPickPeerCostume;
-						break;
-					}
-				}
-				(void)mySlot;
-				ResolveRandomFighters(g_activeSetup, ho.matchId);
-				ResolveColorClashes(g_activeSetup, g_activeSetup.teamBattle);
-				setup = g_activeSetup;
-				skipStrike = g_charPickSkipStageStrike;
-				g_charPickActive = false;
-				g_charPickMyLocked = false;
-				g_charPickPeerLocked = false;
-				g_onlineCssLock = false;
+				bothLockedNow = true;
 			}
 		}
 		if (autoLock)
@@ -974,12 +1031,62 @@ namespace Smash4Online::Detail
 			cemuLog_log(LogType::Force, "[Smash4S4CP] Peer lock timed out - aborting character pick to CSS");
 			return;
 		}
-		if (bothLocked)
+		if (bothLockedNow)
 		{
+			// S4SK-style mutual-ACK bounded-linger drain so a dropped final lock packet never strands peer.
+			const uint64_t nowMs = SteadyNowMs();
+			bool shouldResend = false;
+			bool drainComplete = false;
+			bool ackedByPeer = false;
+			{
+				std::lock_guard slk(g_s4cpMtx);
+				if (!g_s4cpTeardown.armed)
+					g_s4cpTeardown.Arm(nowMs);
+				shouldResend = g_s4cpTeardown.ShouldSend(nowMs);
+				drainComplete = g_s4cpTeardown.ShouldComplete(nowMs);
+				ackedByPeer = g_s4cpTeardown.AllPeersAckedUs();
+			}
+			if (shouldResend)
+				SendS4cpPacket();
+			if (!drainComplete)
+				return;
+
+			BrawlOnlineCore::MatchHandover ho{};
+			MatchSetup setup{};
+			bool skipStrike = false;
+			{
+				std::lock_guard lk(g_mtx);
+				ho = g_charPickHandover;
+				const int mySlot = std::clamp(ho.localSlot, 0, 7);
+				const int localCssSlot = (g_inRoomSessionMode && mySlot >= 0 && mySlot < 8) ? mySlot : 0;
+				const uint8_t localPortCol = g_charPickMyLocked
+					? g_activeSetup.players[mySlot].portColor
+					: SnapshotLiveLocalPortColor(localCssSlot, g_onCssLive);
+				g_activeSetup.players[mySlot].portColor = localPortCol;
+				for (const auto& p : ho.players)
+				{
+					if (!p.isLocal && p.slot >= 0 && p.slot < 8 && g_charPickPeerFighter != 0xFFu)
+					{
+						g_activeSetup.players[p.slot].fighterId = g_charPickPeerFighter;
+						g_activeSetup.players[p.slot].costumeId = g_charPickPeerCostume;
+						g_activeSetup.players[p.slot].portColor = g_charPickPeerPortColor;
+						break;
+					}
+				}
+				ResolveRandomFighters(g_activeSetup, ho.matchId);
+				ResolveColorClashes(g_activeSetup, g_activeSetup.teamBattle);
+				setup = g_activeSetup;
+				skipStrike = g_charPickSkipStageStrike;
+				g_charPickActive = false;
+				g_charPickMyLocked = false;
+				g_charPickPeerLocked = false;
+				g_onlineCssLock = false;
+			}
 			for (int k = 0; k < 3; ++k)
 				SendS4cpPacket();
 			CloseS4cpSocket();
-			cemuLog_log(LogType::Force, "[Smash4S4CP] Both players locked — advancing to Stage Select (skipStrike={})", skipStrike ? 1 : 0);
+			cemuLog_log(LogType::Force, "[Smash4S4CP] Both players locked (acked={}) - advancing to Stage Select (skipStrike={})",
+				ackedByPeer ? 1 : 0, skipStrike ? 1 : 0);
 			if (!skipStrike && g_seqSceneThis >= 0x10000000u && g_hasBuildMatchFromCss && g_hasStateStackReplaceTop)
 			{
 				{
@@ -1075,7 +1182,18 @@ namespace Smash4Online::Detail
 		localPkt.fighterId = setup.players[localPkt.slot].fighterId;
 		localPkt.costumeId = setup.players[localPkt.slot].costumeId;
 		localPkt.hasKeyConfig = setup.players[localPkt.slot].hasKeyConfig ? 1u : 0u;
-		localPkt.stageVote = setup.stageId;
+		bool onCssLive = false;
+		bool inRoomMode = false;
+		{
+			std::lock_guard lk(g_mtx);
+			onCssLive = g_onCssLive;
+			inRoomMode = g_inRoomSessionMode;
+		}
+		const int localCssSlot = (inRoomMode && ho.localSlot >= 0 && ho.localSlot < 8) ? ho.localSlot : 0;
+		const uint8_t localPortCol = SnapshotLiveLocalPortColor(localCssSlot, onCssLive);
+		setup.players[localPkt.slot].portColor = localPortCol;
+		ForGloryOnline::Hygiene::PackS4msPortColor(
+			localPortCol, setup.stageId, localPkt.stageVote, localPkt.reserved[1]);
 		uint8_t localHandicapIdx = 0u;
 		{
 			uint8_t handicapMode = 0u;
@@ -1363,6 +1481,7 @@ namespace Smash4Online::Detail
 					if (rxCtrl == 1u && rx.slot < 8)
 						gcSlotMaskOut |= static_cast<uint8_t>(1u << rx.slot);
 					dst.handicapIdx = PreMatchPacket::UnpackHandicapIdx(rx.reserved[0]);
+					dst.portColor = ForGloryOnline::Hygiene::UnpackS4msPortColor(rx.stageVote, rx.reserved[1]);
 					if ((rx.reserved[1] & 0x04u) != 0u || (dst.fighterId >= 1u && dst.fighterId <= 3u))
 						expectMii[rx.slot] = true;
 					if (rx.slot == 0u && localPkt.slot != 0u && (rx.reserved[1] & 0x08u) != 0u)
@@ -1719,7 +1838,14 @@ namespace Smash4Online::Detail
 				myRtt = rtts[rtts.size() / 2];
 			}
 			uint32_t peerRtt = 0;
-			bool gotPeerSummary = false;
+			ForGloryOnline::Hygiene::MutualAckTeardownState sumDrain{};
+			uint8_t sumExpectedPeers = 0u;
+			for (const auto& [rslot, ra] : remotes)
+			{
+				if (rslot >= 0 && rslot < 8 && rslot != static_cast<int>(localPkt.slot))
+					sumExpectedPeers |= static_cast<uint8_t>(1u << rslot);
+			}
+			sumDrain.Reset(localPkt.slot, sumExpectedPeers);
 			PingProbePacket sum{};
 			std::memcpy(sum.magic, "S4PG", 4);
 			sum.version = 1;
@@ -1729,18 +1855,25 @@ namespace Smash4Online::Detail
 			sum.matchIdHash = matchHash;
 			sum.reportedRttMs = myRtt;
 			auto nextSum = std::chrono::steady_clock::now();
-			const auto sumDeadline = nextSum + std::chrono::milliseconds(250);
+			const auto sumDeadline = nextSum + std::chrono::milliseconds(400);
 			while (std::chrono::steady_clock::now() < sumDeadline)
 			{
 				const auto now = std::chrono::steady_clock::now();
+				const uint64_t nowMs = SteadyNowMs();
+				sum.seq = static_cast<uint32_t>(sumDrain.LocalAckMask());
 				if (now >= nextSum)
 				{
 					for (const auto& [rslot, ra] : remotes)
 						sock.SendTo(&sum, sizeof(sum), ra);
 					nextSum = now + std::chrono::milliseconds(40);
 				}
-				if (gotPeerSummary)
+				if (sumDrain.ShouldComplete(nowMs))
+				{
+					for (int k = 0; k < 2; ++k)
+						for (const auto& [rslot, ra] : remotes)
+							sock.SendTo(&sum, sizeof(sum), ra);
 					break;
+				}
 				PingProbePacket rx{};
 				Online::UdpEndpoint from{};
 				const int n = sock.RecvFrom(&rx, sizeof(rx), &from);
@@ -1757,10 +1890,14 @@ namespace Smash4Online::Detail
 					else if (rx.kind == 2 && rx.slot != localPkt.slot)
 					{
 						peerRtt = rx.reportedRttMs;
-						gotPeerSummary = true;
-						for (int k = 0; k < 2; ++k)
+						sumDrain.OnPeerTerminal(rx.slot, static_cast<uint8_t>(rx.seq & 0xFFu));
+						if (sumDrain.AllPeersReceived() && !sumDrain.armed)
+						{
+							sumDrain.Arm(nowMs, 200ull);
+							sum.seq = static_cast<uint32_t>(sumDrain.LocalAckMask());
 							for (const auto& [rslot, ra] : remotes)
 								sock.SendTo(&sum, sizeof(sum), ra);
+						}
 					}
 				}
 				else
@@ -1782,10 +1919,17 @@ namespace Smash4Online::Detail
 					g_s4pgRelay = std::move(preRelay);
 #endif
 					g_s4pgRemotes.clear();
+					uint8_t pgExpectedPeers = 0u;
 					for (const auto& [rslot, ra] : remotes)
+					{
 						g_s4pgRemotes.push_back(ra);
+						if (rslot >= 0 && rslot < 8 && rslot != static_cast<int>(localPkt.slot))
+							pgExpectedPeers |= static_cast<uint8_t>(1u << rslot);
+					}
 					g_s4pgMatchHash = matchHash;
 					g_s4pgLocalSlot = localPkt.slot;
+					g_s4pgTeardown.Reset(localPkt.slot, pgExpectedPeers);
+					g_s4pgTeardownDecision = 0u;
 				}
 				{
 					std::lock_guard lk(g_mtx);

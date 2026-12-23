@@ -409,8 +409,9 @@ namespace nsyshid
 		raw.triggerR = recenterTrig(raw.triggerR, orig.triggerR);
 	}
 
-	uint32 GameCubeAdapterDevice::DetectFirstConnectedPhysicalPort()
+	bool GameCubeAdapterDevice::TryDetectFirstConnectedPhysicalPort(uint32& outPort)
 	{
+		outPort = 0u;
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
 		if (!IsPhysicalGcUsbDisabledByEnv())
 		{
@@ -422,13 +423,23 @@ namespace nsyshid
 					for (uint32 p = 0; p < GameCube::kNumPorts; ++p)
 					{
 						if (prov->device_connected(0, p))
-							return p;
+						{
+							outPort = p;
+							return true;
+						}
 					}
 				}
 			}
 		}
 #endif
-		return 0u;
+		return false;
+	}
+
+	uint32 GameCubeAdapterDevice::DetectFirstConnectedPhysicalPort()
+	{
+		uint32 port = 0u;
+		(void)TryDetectFirstConnectedPhysicalPort(port);
+		return port;
 	}
 
 	void GameCubeAdapterDevice::NormalizeLocalPhysicalPad(GameCube::PadStatus& raw, const GameCube::PadStatus& orig) noexcept

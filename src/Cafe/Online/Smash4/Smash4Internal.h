@@ -340,6 +340,7 @@ namespace Smash4Online::Detail
 	extern std::atomic<uint8_t> g_activeHumanSlotMask;
 	extern std::atomic<uint8_t> g_activeLocalSource;
 	extern std::atomic<uint32_t> g_activeLocalGcPort;
+	extern std::atomic<bool> g_localSourceExplicitlyChosen;
 	extern std::atomic<uint32_t> g_lastPrimaryHoldCanonical;
 	extern std::atomic<uint32_t> g_pendingCssSfx;
 	extern int g_roomRulesTab;
@@ -525,6 +526,8 @@ namespace Smash4Online::Detail
 	extern int g_charPickWinnerSlot;
 	extern uint8_t g_charPickPeerFighter;
 	extern uint8_t g_charPickPeerCostume;
+	extern uint8_t g_charPickPeerPortColor;
+	extern std::atomic<bool> g_restoredPortColorThisCssVisit;
 	extern std::string g_charPickPeerName;
 	extern std::chrono::steady_clock::time_point g_charPickDeadline;
 	extern BrawlOnlineCore::MatchHandover g_charPickHandover;
@@ -671,6 +674,11 @@ namespace Smash4Online::Detail
 	void CloseS4pgSocket() noexcept;
 	void CloseS4cpSocket() noexcept;
 	void SendS4pgAnswer(uint8_t answer, uint32_t rttMs) noexcept;
+	void SetRememberedLocalPortColor(uint8_t col) noexcept;
+	uint8_t GetRememberedLocalPortColor() noexcept;
+	uint32_t ResolvePatchPortColorTableVa() noexcept;
+	uint32_t ResolvePatchPortColorTableVaAndMax(uint8_t& outMaxCol) noexcept;
+	uint8_t SnapshotLiveLocalPortColor(int localCssSlot, bool onCssLive) noexcept;
 	void CloseS4ssSocket() noexcept;
 	void StartS4ssSocket(const BrawlOnlineCore::MatchHandover& ho, uint32_t matchHash) noexcept;
 	void SendS4ssPacket() noexcept;
@@ -854,6 +862,7 @@ namespace Smash4Online::Detail
 	MatchSetup BuildSelfTestSetup();
 
 	// ---- Smash4InputRouter.cpp ----
+	void SeedInitialLocalPadSourceIfUnchosen() noexcept;
 	void BumpFilterSnapEpoch() noexcept;
 	bool IsRoomCodeCharAllowed(char c) noexcept;
 	bool IsKeypadCellEnabled(CodePromptKind kind, int r, int c) noexcept;

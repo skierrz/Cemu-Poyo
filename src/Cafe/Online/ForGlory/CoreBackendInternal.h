@@ -77,6 +77,70 @@ namespace ForGloryOnline::CoreBackend::Detail
 	                         std::string_view playKey,
 	                         std::array<uint8_t, kMmPresenceLeaveWireBytes>& out) noexcept;
 
+	// SM4M v1 RoomRoster (0x26) & RoomMemberState (0x27) wire constants (matches server/crates/common/src/sm4m.rs bit-for-bit).
+	inline constexpr uint16_t kMmFlagRoomRoster = static_cast<uint16_t>(1u << 15u); // 0x8000
+	inline constexpr uint8_t kMmMsgRoomRoster = 0x26u;
+	inline constexpr uint8_t kMmMsgRoomMemberState = 0x27u;
+	inline constexpr uint8_t kMmFighterNone = 0xFFu;
+	inline constexpr size_t kMmConnectCodeWireMax = 12u;
+	inline constexpr size_t kMmRoomRosterFixedBodyBytes = smash4_online::kMmRoomCodeMax + 1u + 1u + 4u; // 14B
+	inline constexpr size_t kMmRoomRosterEntryBytes = 5u + kMmConnectCodeWireMax + smash4_online::kMmPlayerTagMax; // 41B
+	inline constexpr size_t kMmRoomRosterMaxWireBytes =
+		smash4_online::kMmHeaderBytes + kMmRoomRosterFixedBodyBytes +
+		static_cast<size_t>(wiiunet::kMaxPlayers) * kMmRoomRosterEntryBytes; // 354B
+	inline constexpr size_t kMmRoomMemberStateFixedBodyBytes = 8u + smash4_online::kMmRoomCodeMax + 4u; // 20B
+	inline constexpr size_t kMmRoomMemberStateMinWireBytes =
+		smash4_online::kMmHeaderBytes + kMmRoomMemberStateFixedBodyBytes; // 32B
+	inline constexpr size_t kMmRoomMemberStateAuthWireBytes =
+		kMmRoomMemberStateMinWireBytes + smash4_online::kAccountUidBytes + smash4_online::kPlayKeyWireMax; // 92B
+
+	inline constexpr uint8_t kMmRosterFlagOccupied = 1u << 0u;
+	inline constexpr uint8_t kMmRosterFlagReady = 1u << 1u;
+	inline constexpr uint8_t kMmRosterFlagSittingOut = 1u << 2u;
+	inline constexpr uint8_t kMmRosterFlagInGame = 1u << 3u;
+	inline constexpr uint8_t kMmRosterFlagIsHost = 1u << 4u;
+
+	inline constexpr uint8_t kMmMemberStateReady = 1u << 0u;
+	inline constexpr uint8_t kMmMemberStateSittingOut = 1u << 1u;
+	inline constexpr uint8_t kMmMemberStateWantsRoster = 1u << 2u;
+	inline constexpr uint8_t kMmMemberStateHasAccount = 1u << 7u;
+
+	struct RoomRosterMemberWire
+	{
+		uint8_t slot = 0u;
+		uint8_t flags = 0u;
+		uint8_t teamId = smash4_online::kMatchNoTeam;
+		uint8_t fighterId = kMmFighterNone;
+		uint8_t costumeId = 0u;
+		std::string connectCode;
+		std::string displayName;
+	};
+
+	struct RoomRosterPacket
+	{
+		std::string roomCode;
+		uint8_t hostSlot = 0u;
+		uint32_t rosterSeq = 0u;
+		std::vector<RoomRosterMemberWire> members;
+	};
+
+	bool StampRoomRosterFlagOnOutboundSm4m(std::vector<uint8_t>& dgram) noexcept;
+
+	bool EncodeRoomMemberState(uint64_t clientId,
+	                           std::string_view roomCode,
+	                           uint8_t flags,
+	                           uint8_t fighterId,
+	                           uint8_t costumeId,
+	                           uint8_t teamId,
+	                           bool hasAccount,
+	                           const std::array<uint8_t, smash4_online::kAccountUidBytes>& uid,
+	                           std::string_view playKey,
+	                           std::vector<uint8_t>& out) noexcept;
+
+	bool EncodeRoomRoster(const RoomRosterPacket& pkt, std::vector<uint8_t>& out) noexcept;
+
+	bool DecodeRoomRoster(const uint8_t* data, size_t len, RoomRosterPacket& out) noexcept;
+
 	// ---- Pure helpers (CoreBackendMmSocket.cpp) ----
 	const char* LookupEnv4Glory(const char* suffix) noexcept;
 	bool ParseEnvBool4Glory(const char* suffix, bool defVal) noexcept;
@@ -251,10 +315,15 @@ namespace ForGloryOnline::CoreBackend::Detail
 		void InvalidateChecksumsFrom(int32_t fromFrame) noexcept;
 		void FlushConfirmedChecksums(int32_t maxSafeFrame, uint64_t nowUs) noexcept;
 		void MaybeLogDesync() const noexcept;
+		void RecordDirectConnectOutcomesLocked(bool allowFailureOnElapsed) noexcept;
 
 		mutable std::mutex m_mtx;
 		std::atomic<bool> m_configured{ false };
 		Rollback::WiiuNetConfig m_cfg{};
+		std::array<std::string, wiiunet::kMaxPlayers> m_remotePeerKeys{};
+		uint64_t m_connectAttemptStartMs = 0ull;
+		uint8_t m_directConnectSucceededMask = 0u;
+		bool m_connectOutcomeRecorded = false;
 		DelayPolicyConfig m_delayPolicy{};
 		int m_lastMmDefaultDelay = 1;
 		float m_lastMeasuredPeerRttMs = 0.0f;
@@ -460,6 +529,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	void RebuildStageStepLocked();
 	BrawlOnlineCore::StageSetupView BuildStageViewLocked();
 	void StageSetupOnGameResultLocked(uint8_t winnerPort, uint16_t stageId);
+	void SpectatePumpOnceLocked(uint64_t nowUs);
 	void ResetFeatureStateLocked();
 	void EnqueueHttpRequestAsync(std::string method,
 	                             std::string url,

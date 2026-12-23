@@ -1,18 +1,14 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 #include "Cafe/Online/Smash4/Smash4Theme.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #endif
 
 namespace Smash4Online::Detail
 {
-	uint32_t ResolvePatchPortColorTableVa() noexcept;
-	void SetRememberedLocalPortColor(uint8_t col) noexcept;
-	uint8_t GetRememberedLocalPortColor() noexcept;
-
 	namespace
 	{
-		bool g_restoredPortColorThisCssVisit = false;
 
 		// Leaf-safe, deadlock-free sync of the live CSS slot nametag & keyconfig from appState + 0xB58 + slot*12 + 1.
 		// Returns the active custom tag (e.g. "WISE") when selected, or "" when "No Name" (idx >= 120) is active.
@@ -1855,6 +1851,9 @@ namespace Smash4Online::Detail
 			SetTransientCssErrorLocked("Select your character first", 2);
 			return;
 		}
+		// Snapshot live _pcrCol[localSlot] at lock-in BEFORE any BaseSnapshot restore so fast
+		// color cycling or resetting back to default 0xFF sends the exact live color.
+		const uint8_t lockedPortCol = SnapshotLiveLocalPortColor(localSlot, true);
 		if (charPick)
 		{
 			if (cpWinSlot >= 0 && cpWinSlot != cpMySlot && cpPeerFid == 0xFFu)
@@ -1869,6 +1868,7 @@ namespace Smash4Online::Detail
 				g_onlineCssLock = true;
 				g_activeSetup.players[cpMySlot].fighterId = (liveFid != 0xFFu) ? liveFid : 4u;
 				g_activeSetup.players[cpMySlot].costumeId = liveCid;
+				g_activeSetup.players[cpMySlot].portColor = lockedPortCol;
 				g_cssMsbtRefreshPending = true;
 			}
 			SendS4cpPacket();
@@ -2024,7 +2024,7 @@ namespace Smash4Online::Detail
 			return PoyoBridge::GuestHookAction::RunOriginal;
 
 		if (cssF == 1u)
-			g_restoredPortColorThisCssVisit = false;
+			g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 
 		if (firstFrame)
 		{
@@ -2033,12 +2033,13 @@ namespace Smash4Online::Detail
 				g_currentScene = "CharacterSelectNormalScene";
 				g_restoredPickThisVisit = false;
 				g_restoredPickActive = false;
-				g_restoredPortColorThisCssVisit = false;
+				g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 				g_lastRoomLocalSlot = -1;
 				g_roomSlotTransitionFrame = 0;
 				g_panelP1McForced = false;
 				g_lastCommittedPanel.fill({});
 			}
+			SeedInitialLocalPadSourceIfUnchosen();
 			ApplyOnlineCssRulesAndAutoJoin(true);
 			UpdateOnlineCssMsbtOverrides();
 			if (inRoom && BrawlOnlineCore::IsAvailable() && g_coreInited)
@@ -2146,7 +2147,7 @@ namespace Smash4Online::Detail
 						g_lastRoomLocalSlot = rmSlotProbe.localSlot;
 						g_roomSlotTransitionFrame = cssF;
 						g_restoredPickThisVisit = false;
-						g_restoredPortColorThisCssVisit = false;
+						g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 						g_roomLocalReady = false;
 						g_onlineCssLock = false;
 						g_panelTexts.fill({});
@@ -2244,23 +2245,28 @@ namespace Smash4Online::Detail
 
 		// Preserve mod CSS port color (e.g. LaunchMelee 0x02177310 port-color patch _pcrCol[slot])
 		// across BaseSnapshot restores so non-team online matches keep the player's chosen port color.
+		// On CSS re-entry, unconditionally clear non-local slots to 0xFF and restore remCol to
+		// localSlotIdx regardless of prior byte; immediately poll every frame thereafter.
 		if (localSlotIdx >= 0 && localSlotIdx < 8)
 		{
-			const uint32_t pcrColVa = ResolvePatchPortColorTableVa();
+			uint8_t patchMaxCol = ForGloryOnline::Hygiene::kS4msMaxPortColor;
+			const uint32_t pcrColVa = ResolvePatchPortColorTableVaAndMax(patchMaxCol);
 			if (pcrColVa != 0u && memory_isAddressRangeAccessible(pcrColVa, 8u))
 			{
-				const uint32_t slotVa = pcrColVa + static_cast<uint32_t>(localSlotIdx);
-				if (!g_restoredPortColorThisCssVisit && cssF >= 2u)
+				std::array<uint8_t, 8> table{};
+				for (uint32_t i = 0u; i < 8u; ++i)
+					table[i] = ReadU8(pcrColVa + i);
+				bool restoredThisVisit = g_restoredPortColorThisCssVisit.load(std::memory_order_acquire);
+				uint8_t remCol = GetRememberedLocalPortColor();
+				const bool wroteTable = ForGloryOnline::Hygiene::SyncCssPortColorFrame(
+					table.data(), localSlotIdx, cssF, restoredThisVisit, remCol, patchMaxCol);
+				if (wroteTable)
 				{
-					g_restoredPortColorThisCssVisit = true;
-					const uint8_t remCol = GetRememberedLocalPortColor();
-					if (remCol != 0xFFu && ReadU8(slotVa) == 0xFFu)
-						WriteU8(slotVa, remCol);
+					for (uint32_t i = 0u; i < 8u; ++i)
+						WriteU8(pcrColVa + i, table[i]);
 				}
-				else if (cssF >= 20u)
-				{
-					SetRememberedLocalPortColor(ReadU8(slotVa));
-				}
+				g_restoredPortColorThisCssVisit.store(restoredThisVisit, std::memory_order_release);
+				SetRememberedLocalPortColor(remCol);
 			}
 		}
 

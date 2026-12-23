@@ -165,6 +165,12 @@ namespace ForGloryOnline::CoreBackend
 			m_cfg.connectToken = connectToken;
 			m_cfg.relayOnly = plan.relay_only;
 			m_cfg.listenPort = (g_sharedMmGameplayPort != 0u) ? g_sharedMmGameplayPort : 0u;
+			m_cfg.matchIdStr = std::to_string(m_cfg.sessionId);
+			m_cfg.localPeerKey.clear();
+			m_remotePeerKeys.fill({});
+			m_connectAttemptStartMs = 0ull;
+			m_directConnectSucceededMask = 0u;
+			m_connectOutcomeRecorded = false;
 			m_activeSlotMask = static_cast<uint8_t>((1u << m_cfg.numPlayers) - 1u);
 			m_gcSlotMask = gcSlotMask;
 			m_remoteName.clear();
@@ -174,7 +180,18 @@ namespace ForGloryOnline::CoreBackend
 			for (const auto& peer : plan.peers)
 			{
 				if (peer.is_local)
+				{
+					m_cfg.localPeerKey = !peer.connect_code.empty()
+						? peer.connect_code
+						: (!peer.display_name.empty() ? peer.display_name : ("slot:" + std::to_string(peer.slot)));
 					continue;
+				}
+				if (peer.slot < wiiunet::kMaxPlayers)
+				{
+					m_remotePeerKeys[peer.slot] = !peer.connect_code.empty()
+						? peer.connect_code
+						: (!peer.display_name.empty() ? peer.display_name : ("slot:" + std::to_string(peer.slot)));
+				}
 				if (m_remoteName.empty())
 				{
 					m_remoteName = peer.display_name;
@@ -278,14 +295,29 @@ namespace ForGloryOnline::CoreBackend
 			if (ok)
 			{
 				std::lock_guard lk(m_mtx);
+				if (!ho.matchId.empty())
+					m_cfg.matchIdStr = ho.matchId;
 				if (ho.localPort != 0u)
 					m_cfg.listenPort = ho.localPort;
 				if (!ho.relayOnly)
 				{
+					NatTraversal::ConnectOrderEndpoint selfEp{};
+					selfEp.peerKey = m_cfg.localPeerKey;
+					selfEp.localPort = m_cfg.listenPort;
+					selfEp.observedPort = m_cfg.mmObservedPort;
+					std::vector<NatTraversal::ConnectOrderEndpoint> remoteEps;
 					for (const auto& p : ho.players)
 					{
 						if (p.isLocal)
+						{
+							if (selfEp.peerKey.empty())
+								selfEp.peerKey = !p.connectCode.empty() ? p.connectCode : ("slot:" + std::to_string(p.slot));
+							if (selfEp.observedPort == 0u && p.endpointPort != 0u)
+								selfEp.observedPort = p.endpointPort;
+							if (selfEp.localPort == 0u && p.lanPort != 0u)
+								selfEp.localPort = p.lanPort;
 							continue;
+						}
 						auto& tgt = FindOrAddTarget(m_cfg.relayPeerTargets, p.slot);
 						if (!p.endpointIp.empty() && p.endpointPort != 0u)
 						{
@@ -302,15 +334,57 @@ namespace ForGloryOnline::CoreBackend
 							tgt.ipv6_host = p.endpointIp6;
 							tgt.ipv6_port = p.endpointPort6;
 						}
+						NatTraversal::ConnectOrderEndpoint rep{};
+						rep.peerKey = !p.connectCode.empty()
+							? p.connectCode
+							: (!p.displayName.empty() ? p.displayName : ("slot:" + std::to_string(p.slot)));
+						rep.observedPort = p.endpointPort;
+						rep.localPort = p.lanPort;
+						if (p.slot >= 0 && p.slot < wiiunet::kMaxPlayers)
+							m_remotePeerKeys[static_cast<size_t>(p.slot)] = rep.peerKey;
+						remoteEps.push_back(std::move(rep));
 					}
+					if (selfEp.peerKey.empty())
+						selfEp.peerKey = "slot:" + std::to_string(m_cfg.localSlot);
 					const uint16_t effPort = (m_cfg.listenPort != 0u)
 						? m_cfg.listenPort
 						: (portRes ? portRes->Port() : 0u);
 					NatTraversal::GlobalNatTraversal().ApplyToWiiuNetConfig(
 						m_cfg, nullptr, effPort, /*releaseProbe6Socket=*/false);
+					(void)NatTraversal::GlobalNatTraversal().ApplyConnectOrderToWiiuNetConfig(
+						m_cfg, m_cfg.matchIdStr, selfEp, remoteEps);
 				}
 			}
 			return ok;
+		}
+
+		void WiiuNetCoreTransport::RecordDirectConnectOutcomesLocked(bool allowFailureOnElapsed) noexcept
+		{
+			if (m_cfg.relayOnly || m_connectOutcomeRecorded)
+				return;
+			const uint64_t nowMs = MonotonicNowMs();
+			const bool elapsedEnough =
+				(m_connectAttemptStartMs != 0ull) &&
+				(nowMs >= m_connectAttemptStartMs) &&
+				((nowMs - m_connectAttemptStartMs) >= NatTraversal::kConnectFailedAfterMs);
+			if (!allowFailureOnElapsed && !elapsedEnough)
+				return;
+			for (int s = 0; s < m_cfg.numPlayers && s < wiiunet::kMaxPlayers; ++s)
+			{
+				if (s == m_cfg.localSlot)
+					continue;
+				const std::string& peerKey = m_remotePeerKeys[static_cast<size_t>(s)];
+				if (peerKey.empty())
+					continue;
+				const auto route = m_adapter.PeerRoute(s);
+				const bool directOk =
+					((m_directConnectSucceededMask & static_cast<uint8_t>(1u << s)) != 0u) ||
+					(route == wiiunet::RelayRouteKind::kDirectP2P) ||
+					(route == wiiunet::RelayRouteKind::kDirectIPv6);
+				if (directOk || elapsedEnough || allowFailureOnElapsed)
+					NatTraversal::GlobalNatTraversal().NoteDirectConnectOutcome(peerKey, directOk);
+			}
+			m_connectOutcomeRecorded = true;
 		}
 
 		bool WiiuNetCoreTransport::ConnectPreMatch(uint64_t timeoutMs)
@@ -350,14 +424,46 @@ namespace ForGloryOnline::CoreBackend
 					}
 				}
 				g_routeLogTracker.Reset();
+				m_connectAttemptStartMs = MonotonicNowMs();
+				m_directConnectSucceededMask = 0u;
+				m_connectOutcomeRecorded = false;
 				cfgCopy = m_cfg;
 				cfgCopy.handshakeTimeoutMs = static_cast<uint32_t>(std::clamp<uint64_t>(timeoutMs, 200u, 30000u));
+			}
+			if (cfgCopy.peerFirstHoldback && !cfgCopy.relayOnly)
+			{
+				EmitLog("[4GloryNet] ConnectOrder: holding outbound direct IPv4 punches up to " +
+					std::to_string(cfgCopy.peerFirstWaitMs) + "ms so peer initiates first");
 			}
 			std::string err;
 			if (!m_adapter.Start(cfgCopy, err))
 			{
+				{
+					std::lock_guard lk(m_mtx);
+					RecordDirectConnectOutcomesLocked(/*allowFailureOnElapsed=*/true);
+				}
 				EmitLog("WiiuNet pre-match connect failed: " + err);
 				return false;
+			}
+			{
+				std::lock_guard lk(m_mtx);
+				if (!m_cfg.relayOnly)
+				{
+					for (int s = 0; s < m_cfg.numPlayers && s < wiiunet::kMaxPlayers; ++s)
+					{
+						if (s == m_cfg.localSlot)
+							continue;
+						const auto route = m_adapter.PeerRoute(s);
+						if (route == wiiunet::RelayRouteKind::kDirectP2P ||
+						    route == wiiunet::RelayRouteKind::kDirectIPv6)
+						{
+							m_directConnectSucceededMask |= static_cast<uint8_t>(1u << s);
+							if (!m_remotePeerKeys[static_cast<size_t>(s)].empty())
+								NatTraversal::GlobalNatTraversal().NoteDirectConnectOutcome(
+									m_remotePeerKeys[static_cast<size_t>(s)], true);
+						}
+					}
+				}
 			}
 			m_savedFrame0 = false;
 			ResetChecksumRing();
@@ -368,6 +474,7 @@ namespace ForGloryOnline::CoreBackend
 		void WiiuNetCoreTransport::DisconnectHandover() noexcept
 		{
 			std::lock_guard lk(m_mtx);
+			RecordDirectConnectOutcomesLocked(/*allowFailureOnElapsed=*/false);
 			m_lastMeasuredPeerRttMs = 0.0f;
 			m_autoDelayAppliedForMatch = false;
 			m_configured.store(false, std::memory_order_release);
@@ -617,6 +724,7 @@ namespace ForGloryOnline::CoreBackend
 			ResetChecksumRing();
 			if (!preserveTransport)
 			{
+				RecordDirectConnectOutcomesLocked(/*allowFailureOnElapsed=*/false);
 				m_configured.store(false, std::memory_order_release);
 				m_adapter.Shutdown();
 			}
@@ -650,6 +758,27 @@ namespace ForGloryOnline::CoreBackend
 				}
 				const int peerSlot = PickPrimaryRemoteSlot(m_cfg);
 				const auto curRoute = m_adapter.PeerRoute(peerSlot);
+				if (!m_cfg.relayOnly)
+				{
+					for (int s = 0; s < m_cfg.numPlayers && s < wiiunet::kMaxPlayers; ++s)
+					{
+						if (s == m_cfg.localSlot)
+							continue;
+						const uint8_t bit = static_cast<uint8_t>(1u << s);
+						if ((m_directConnectSucceededMask & bit) == 0u)
+						{
+							const auto r = m_adapter.PeerRoute(s);
+							if (r == wiiunet::RelayRouteKind::kDirectP2P ||
+							    r == wiiunet::RelayRouteKind::kDirectIPv6)
+							{
+								m_directConnectSucceededMask |= bit;
+								if (!m_remotePeerKeys[static_cast<size_t>(s)].empty())
+									NatTraversal::GlobalNatTraversal().NoteDirectConnectOutcome(
+										m_remotePeerKeys[static_cast<size_t>(s)], true);
+							}
+						}
+					}
+				}
 				if (curRoute != wiiunet::RelayRouteKind::kUnconnected &&
 				    curRoute != g_routeLogTracker.LastLoggedRoute())
 				{

@@ -14,6 +14,8 @@
 #include "wxgui/debugger/DumpWindow.h"
 
 #include "Cafe/HW/Espresso/Debugger/Debugger.h"
+#include "Cafe/Online/OnlinePlugin.h"
+#include "Cafe/Rollback/Rollback.h"
 
 #include "Cafe/OS/RPL/rpl.h"
 #include "wxgui/debugger/DisasmCtrl.h"
@@ -721,14 +723,26 @@ void DebuggerWindow2::OnToolClicked(wxCommandEvent& event)
 	case TOOL_ID_PAUSE:
 		if (debugger_isTrapped())
 			debugger_stepCommand(DebuggerStepCommand::Run);
+		else if (OnlinePlugin::IsOnlineSessionActive() || Rollback::IsNetConnected())
+			cemuLog_log(LogType::Force, "[Online] Pausing is disabled in an online session");
 		else
 			debugger_requestBreak();
 		break;
 	case TOOL_ID_STEP_INTO:
+		if (OnlinePlugin::IsOnlineSessionActive() || Rollback::IsNetConnected())
+		{
+			cemuLog_log(LogType::Force, "[Online] Stepping is disabled in an online session");
+			break;
+		}
 		if (debugger_isTrapped())
 			debugger_stepCommand(DebuggerStepCommand::StepInto);
 		break;
 	case TOOL_ID_STEP_OVER:
+		if (OnlinePlugin::IsOnlineSessionActive() || Rollback::IsNetConnected())
+		{
+			cemuLog_log(LogType::Force, "[Online] Stepping is disabled in an online session");
+			break;
+		}
 		if (debugger_isTrapped())
 			debugger_stepCommand(DebuggerStepCommand::StepOver);
 		break;

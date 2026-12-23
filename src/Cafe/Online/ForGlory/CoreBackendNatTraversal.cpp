@@ -250,6 +250,85 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		return res;
 	}
 
+	bool PortChangedOnTheWay(std::string_view seenAddrPort, std::string_view ownAddrPort) noexcept
+	{
+		const size_t seen = seenAddrPort.rfind(':');
+		const size_t own = ownAddrPort.rfind(':');
+		return seen != std::string_view::npos && own != std::string_view::npos &&
+		       seenAddrPort.substr(seen) != ownAddrPort.substr(own);
+	}
+
+	bool LetsPeerSendFirst(std::string_view matchId,
+	                       const ConnectOrderEndpoint& self,
+	                       const ConnectOrderEndpoint& peer,
+	                       uint32_t consecutiveFailures) noexcept
+	{
+		if (consecutiveFailures == 0u)
+			return false;
+		// First the peer whose port was kept holds back: the other peer's port changes
+		// in a carrier NAT past its home router, which a low-TTL opener does not reach.
+		const bool selfChanged = self.PortChangedOnTheWay();
+		const bool peerChanged = peer.PortChangedOnTheWay();
+		const bool selfFirst = (selfChanged != peerChanged)
+			? !selfChanged
+			: (self.peerKey < peer.peerKey);
+		if (consecutiveFailures == 1u)
+			return selfFirst;
+		if (consecutiveFailures == 2u)
+			return !selfFirst;
+		uint32_t h = 2166136261u; // FNV-1a 32-bit
+		for (const char c : matchId)
+		{
+			h ^= static_cast<uint8_t>(c);
+			h *= 16777619u;
+		}
+		return (((h >> 16u) & 1u) != 0u) == selfFirst;
+	}
+
+	uint32_t ConnectFailureTracker::ConsecutiveFailures(std::string_view peerKey) const
+	{
+		if (peerKey.empty())
+			return 0u;
+		std::lock_guard lk(m_mtx);
+		const auto it = m_failures.find(std::string(peerKey));
+		return (it != m_failures.end()) ? it->second : 0u;
+	}
+
+	void ConnectFailureTracker::NoteOutcome(std::string_view peerKey, bool directConnected)
+	{
+		if (peerKey.empty())
+			return;
+		std::lock_guard lk(m_mtx);
+		const std::string key(peerKey);
+		if (directConnected)
+		{
+			m_failures.erase(key);
+			return;
+		}
+		auto it = m_failures.find(key);
+		if (it != m_failures.end())
+		{
+			if (it->second < UINT32_MAX)
+				++it->second;
+			return;
+		}
+		if (m_failures.size() >= kMaxTrackedPeers)
+			m_failures.erase(m_failures.begin());
+		m_failures.emplace(key, 1u);
+	}
+
+	void ConnectFailureTracker::Clear()
+	{
+		std::lock_guard lk(m_mtx);
+		m_failures.clear();
+	}
+
+	size_t ConnectFailureTracker::Size() const
+	{
+		std::lock_guard lk(m_mtx);
+		return m_failures.size();
+	}
+
 	const char* RelayRouteKindTag(wiiunet::RelayRouteKind route) noexcept
 	{
 		switch (route)
@@ -877,6 +956,48 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		return EvaluateDsLiteCarrierPortChange(in);
 	}
 
+	uint32_t NatTraversalManager::ConsecutiveDirectFailures(std::string_view peerKey) const
+	{
+		return m_connectFailures.ConsecutiveFailures(peerKey);
+	}
+
+	void NatTraversalManager::NoteDirectConnectOutcome(std::string_view peerKey, bool directConnected)
+	{
+		m_connectFailures.NoteOutcome(peerKey, directConnected);
+	}
+
+	void NatTraversalManager::ClearDirectConnectFailures()
+	{
+		m_connectFailures.Clear();
+	}
+
+	bool NatTraversalManager::ApplyConnectOrderToWiiuNetConfig(
+		Rollback::WiiuNetConfig& cfg,
+		std::string_view matchId,
+		const ConnectOrderEndpoint& self,
+		const std::vector<ConnectOrderEndpoint>& remotes) const
+	{
+		if (cfg.relayOnly)
+		{
+			cfg.peerFirstHoldback = false;
+			return false;
+		}
+		bool shouldHold = false;
+		for (const auto& peer : remotes)
+		{
+			const uint32_t failures = m_connectFailures.ConsecutiveFailures(peer.peerKey);
+			if (failures > 0u && LetsPeerSendFirst(matchId, self, peer, failures))
+			{
+				shouldHold = true;
+				break;
+			}
+		}
+		cfg.peerFirstHoldback = shouldHold;
+		if (cfg.peerFirstWaitMs == 0u)
+			cfg.peerFirstWaitMs = kConnectOrderPeerFirstWaitMs;
+		return shouldHold;
+	}
+
 	void NatTraversalManager::ApplyToWiiuNetConfig(Rollback::WiiuNetConfig& cfg,
 	                                               const smash4_online::MatchAssignment* assignment,
 	                                               uint16_t localUdpPort,
@@ -894,6 +1015,7 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 			cfg.mmObservedIpv4Be = 0u;
 			cfg.mmObservedPort = 0u;
 			cfg.carrierChangedPortDslite = false;
+			cfg.peerFirstHoldback = false;
 			cfg.enableUpnpNatpmp = false;
 			cfg.enableLowTtlOpener = false;
 			cfg.enableLowPortPunch = false;
@@ -977,7 +1099,45 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		const DsLiteDetectionResult dslite =
 			EvaluateDsLite(effectiveLocalPort, cfg.mmObservedIpv4Be, cfg.mmObservedPort);
 		cfg.carrierChangedPortDslite = dslite.carrierChangedPortDslite;
-		cfg.peerFirstWaitMs = 1000u;
+		cfg.peerFirstWaitMs = kConnectOrderPeerFirstWaitMs;
+
+		// Apply ConnectOrder failed-connect P2P order reversal (#990) when assignment metadata is present.
+		if (assignment)
+		{
+			ConnectOrderEndpoint selfEp{};
+			selfEp.peerKey = cfg.localPeerKey;
+			selfEp.observedPort = cfg.mmObservedPort;
+			selfEp.localPort = effectiveLocalPort;
+			std::vector<ConnectOrderEndpoint> remoteEps;
+			for (const auto& peer : assignment->peers)
+			{
+				if (peer.slot == assignment->local_slot)
+				{
+					if (selfEp.peerKey.empty() && !peer.player_tag.empty())
+						selfEp.peerKey = peer.player_tag;
+					if (selfEp.localPort == 0u && peer.lan_port != 0u)
+						selfEp.localPort = peer.lan_port;
+					if (selfEp.observedPort == 0u && peer.ext_port != 0u)
+						selfEp.observedPort = peer.ext_port;
+					continue;
+				}
+				if (peer.slot >= assignment->num_players)
+					continue;
+				ConnectOrderEndpoint rep{};
+				rep.peerKey = !peer.player_tag.empty()
+					? peer.player_tag
+					: ("slot:" + std::to_string(peer.slot));
+				rep.observedPort = peer.ext_port;
+				rep.localPort = peer.lan_port;
+				remoteEps.push_back(std::move(rep));
+			}
+			if (selfEp.peerKey.empty())
+				selfEp.peerKey = "slot:" + std::to_string(assignment->local_slot);
+			const std::string matchIdStr = !cfg.matchIdStr.empty()
+				? cfg.matchIdStr
+				: std::to_string(assignment->match_id);
+			(void)ApplyConnectOrderToWiiuNetConfig(cfg, matchIdStr, selfEp, remoteEps);
+		}
 
 		const bool envDisabled = IsNatTraversalEnvDisabled();
 		const bool alreadyMappedThisPort = HasMappedPort(effectiveLocalPort);

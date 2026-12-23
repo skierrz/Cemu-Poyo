@@ -69,6 +69,7 @@ namespace nsyshid
 		static void RecenterRawPad(GameCube::PadStatus& raw, const GameCube::PadStatus& orig) noexcept;
 		static void NormalizeLocalPhysicalPad(GameCube::PadStatus& raw, const GameCube::PadStatus& orig) noexcept;
 		static bool SampleLocalHostPad(uint32 port, GameCube::PadStatus& outPad, bool allowMappedFallback = true);
+		static bool TryDetectFirstConnectedPhysicalPort(uint32& outPort);
 		static uint32 DetectFirstConnectedPhysicalPort();
 
 		// Persistent hardware report hook (chains RollbackNet subframe hook cleanly without clobbering

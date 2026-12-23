@@ -503,7 +503,7 @@ namespace Rollback
 			rcfg.mm_observed_ipv4_be = m_cfg.relayOnly ? 0u : m_cfg.mmObservedIpv4Be;
 			rcfg.mm_observed_port = m_cfg.relayOnly ? 0u : m_cfg.mmObservedPort;
 			rcfg.peer_connect_tokens = m_cfg.peerConnectTokens;
-			rcfg.carrier_changed_port_dslite = !m_cfg.relayOnly && m_cfg.carrierChangedPortDslite;
+			rcfg.carrier_changed_port_dslite = !m_cfg.relayOnly && (m_cfg.carrierChangedPortDslite || m_cfg.peerFirstHoldback);
 			rcfg.peer_first_wait_ms = m_cfg.peerFirstWaitMs;
 			rcfg.enable_upnp_natpmp = !m_cfg.relayOnly && m_cfg.enableUpnpNatpmp;
 			rcfg.enable_low_ttl_opener = !m_cfg.relayOnly && m_cfg.enableLowTtlOpener;

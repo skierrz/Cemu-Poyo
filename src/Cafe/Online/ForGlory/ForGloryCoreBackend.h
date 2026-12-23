@@ -13,9 +13,11 @@
 
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
+#include "smash4_online/spectate_stream.h"
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -184,6 +186,15 @@ namespace ForGloryOnline::CoreBackend
 	void SpectateEndGame();
 	void SpectateAbortWatch();
 	BrawlOnlineCore::SpectateStatus GetSpectateStatus();
+
+	// Bounded live spectate uploader controls (zero impact when disabled/idle).
+	using SpectateChunkSinkFn = std::function<bool(smash4_online::SpectateChunkKind kind,
+	                                               uint32_t chunkSeq,
+	                                               const std::vector<uint8_t>& chunkBytes)>;
+	void SetSpectateChunkSink(SpectateChunkSinkFn sink);
+	void SetSpectateUploadEnabled(bool enabled);
+	void SpectatePumpOnce(uint64_t nowUs = 0ull);
+	smash4_online::SpectateUploaderStats GetSpectateUploaderStats();
 
 	bool ReplayBeginGame(const BrawlOnlineCore::ReplaySessionMeta& meta);
 	void ReplayRecordFrame(const BrawlOnlineCore::ReplayFrameRecord& rec);

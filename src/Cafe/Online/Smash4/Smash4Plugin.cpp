@@ -901,6 +901,11 @@ namespace Smash4Online
 				return Smash4Online::ShouldForceSyncPipelineCompile();
 			}
 
+			bool IsOnlineSessionActive() const override
+			{
+				return Smash4Online::IsOnlineSessionActive();
+			}
+
 			OnlinePlugin::HarnessResult HandleHarnessCommand(
 				const std::string& cmd, const picojson::object& args,
 				picojson::object& res, std::string& errOut) override

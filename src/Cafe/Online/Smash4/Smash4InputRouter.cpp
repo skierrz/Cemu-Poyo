@@ -1,4 +1,6 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
+#include "input/InputManager.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #endif
@@ -56,6 +58,24 @@ namespace Smash4Online::Detail
 			return snap;
 		}
 	} // namespace
+
+	void SeedInitialLocalPadSourceIfUnchosen() noexcept
+	{
+		if (g_localSourceExplicitlyChosen.load(std::memory_order_acquire))
+			return;
+		uint32 physGcPort = 0u;
+		const bool hasPhysGc = nsyshid::GameCubeAdapterDevice::TryDetectFirstConnectedPhysicalPort(physGcPort);
+		const auto& im = InputManager::instance();
+		const bool hasVpad0 = (im.get_vpad_controller(0) != nullptr);
+		const bool hasKpad0 = (im.get_wpad_controller(0) != nullptr);
+		const auto curSrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
+		const uint32_t curGcPort = g_activeLocalGcPort.load(std::memory_order_acquire);
+		const auto resolved = ResolveInitialLocalPadSource(
+			false, curSrc, curGcPort, hasPhysGc, physGcPort, hasVpad0, hasKpad0);
+		g_activeLocalSource.store(static_cast<uint8_t>(resolved.source), std::memory_order_release);
+		if (resolved.source == LocalPadSource::GameCube)
+			g_activeLocalGcPort.store(resolved.gcPort, std::memory_order_release);
+	}
 
 	void BumpFilterSnapEpoch() noexcept
 	{
@@ -803,6 +823,7 @@ namespace Smash4Online
 				g_activeLocalSource.store(static_cast<uint8_t>(src), std::memory_order_release);
 				if (src == LocalPadSource::GameCube && gcPort >= 0 && gcPort < 4)
 					g_activeLocalGcPort.store(static_cast<uint32_t>(gcPort), std::memory_order_release);
+				g_localSourceExplicitlyChosen.store(true, std::memory_order_release);
 			}
 			const State curState = g_state.load(std::memory_order_acquire);
 			if (curState == State::LaunchingMatch)
@@ -1433,8 +1454,9 @@ namespace Smash4Online
 			// ---- PRIORITY 5: Unlocked Online CSS (Choosing Fighter/Costume/Tag) ----
 			if (onCss && !locked)
 			{
-				const bool isPrimary = (static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire)) == src) &&
-				                       (src != LocalPadSource::GameCube || static_cast<uint32_t>(gcPort) == g_activeLocalGcPort.load(std::memory_order_acquire));
+				SeedInitialLocalPadSourceIfUnchosen();
+				const auto primarySrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
+				const uint32_t primaryGcPort = g_activeLocalGcPort.load(std::memory_order_acquire);
 				uint32_t cssF = 0;
 				uint32_t transF = 0;
 				bool hasOptTeams = false;
@@ -1456,8 +1478,16 @@ namespace Smash4Online
 				}
 				const bool inInitialAutoJoin = (cssF >= 22u && cssF <= 160u);
 				const bool inTransitionAutoJoin = (inRoom && transF > 0u && cssF >= transF && cssF <= transF + 120u);
-				if (isPrimary && (inInitialAutoJoin || inTransitionAutoJoin) &&
-				    ReadU8(kVaCssSelectionBlock + static_cast<uint32_t>(localSlot) * kCssSlotStride + 0x1Eu) != 2u && hold == 0u)
+				const bool slotAlreadyJoined =
+					(ReadU8(kVaCssSelectionBlock + static_cast<uint32_t>(localSlot) * kCssSlotStride + 0x1Eu) == 2u);
+				if (ShouldInjectCssAutoJoinA(
+						src,
+						static_cast<uint32_t>(std::max(gcPort, 0)),
+						primarySrc,
+						primaryGcPort,
+						inInitialAutoJoin || inTransitionAutoJoin,
+						slotAlreadyJoined,
+						hold))
 				{
 					const uint32_t baseF = inInitialAutoJoin ? 22u : transF;
 					const uint32_t phase = (cssF - baseF) % 16u;
@@ -1691,6 +1721,7 @@ namespace Smash4Online
 				{
 					g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::GameCube), std::memory_order_release);
 					g_activeLocalGcPort.store(static_cast<uint32_t>(p), std::memory_order_release);
+					g_localSourceExplicitlyChosen.store(true, std::memory_order_release);
 					g_lastPrimaryHoldCanonical.store(GcButtonsToCanonical(ports[p].buttons), std::memory_order_relaxed);
 				}
 				if (curState == State::LaunchingMatch)
@@ -1763,6 +1794,7 @@ namespace Smash4Online
 					activePort = p;
 					g_activeLocalGcPort.store(static_cast<uint32_t>(p), std::memory_order_release);
 					g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::GameCube), std::memory_order_release);
+					g_localSourceExplicitlyChosen.store(true, std::memory_order_release);
 					break;
 				}
 			}
@@ -1778,6 +1810,7 @@ namespace Smash4Online
 				{
 					g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::GameCube), std::memory_order_release);
 					g_activeLocalGcPort.store(static_cast<uint32_t>(activePort), std::memory_order_release);
+					g_localSourceExplicitlyChosen.store(true, std::memory_order_release);
 				}
 			}
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -1873,6 +1906,7 @@ namespace Smash4Online
 			{
 				g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::GameCube), std::memory_order_release);
 				g_activeLocalGcPort.store(static_cast<uint32_t>(p), std::memory_order_release);
+				g_localSourceExplicitlyChosen.store(true, std::memory_order_release);
 			}
 			uint32_t ch = GcButtonsToCanonical(pad.buttons);
 			uint32_t ct = 0u, cr = 0u;

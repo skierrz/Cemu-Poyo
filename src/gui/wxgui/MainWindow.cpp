@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "Cafe/Online/OnlinePlugin.h"
 #include "Cafe/Rollback/Rollback.h"
 
 // subwindows
@@ -1077,20 +1078,36 @@ void MainWindow::OnDebugSetting(wxCommandEvent& event)
 			}
 		}
 	}
-	else if (event.GetId() == MAINFRAME_MENU_ID_TIMER_SPEED_8X)
-		ActiveSettings::SetTimerShiftFactor(0);
-	else if (event.GetId() == MAINFRAME_MENU_ID_TIMER_SPEED_4X)
-		ActiveSettings::SetTimerShiftFactor(1);
-	else if (event.GetId() == MAINFRAME_MENU_ID_TIMER_SPEED_2X)
-		ActiveSettings::SetTimerShiftFactor(2);
-	else if (event.GetId() == MAINFRAME_MENU_ID_TIMER_SPEED_1X)
-		ActiveSettings::SetTimerShiftFactor(3);
-	else if (event.GetId() == MAINFRAME_MENU_ID_TIMER_SPEED_05X)
-		ActiveSettings::SetTimerShiftFactor(4);
-	else if (event.GetId() == MAINFRAME_MENU_ID_TIMER_SPEED_025X)
-		ActiveSettings::SetTimerShiftFactor(5);
-	else if (event.GetId() == MAINFRAME_MENU_ID_TIMER_SPEED_0125X)
-		ActiveSettings::SetTimerShiftFactor(6);
+	else if (event.GetId() == MAINFRAME_MENU_ID_TIMER_SPEED_8X ||
+	         event.GetId() == MAINFRAME_MENU_ID_TIMER_SPEED_4X ||
+	         event.GetId() == MAINFRAME_MENU_ID_TIMER_SPEED_2X ||
+	         event.GetId() == MAINFRAME_MENU_ID_TIMER_SPEED_1X ||
+	         event.GetId() == MAINFRAME_MENU_ID_TIMER_SPEED_05X ||
+	         event.GetId() == MAINFRAME_MENU_ID_TIMER_SPEED_025X ||
+	         event.GetId() == MAINFRAME_MENU_ID_TIMER_SPEED_0125X)
+	{
+		if ((OnlinePlugin::IsOnlineSessionActive() || Rollback::IsNetConnected()) &&
+		    event.GetId() != MAINFRAME_MENU_ID_TIMER_SPEED_1X)
+		{
+			ActiveSettings::SetTimerShiftFactor(3);
+			cemuLog_log(LogType::Force, "[Online] Emulation speed changes are disabled in an online session");
+			return;
+		}
+		if (event.GetId() == MAINFRAME_MENU_ID_TIMER_SPEED_8X)
+			ActiveSettings::SetTimerShiftFactor(0);
+		else if (event.GetId() == MAINFRAME_MENU_ID_TIMER_SPEED_4X)
+			ActiveSettings::SetTimerShiftFactor(1);
+		else if (event.GetId() == MAINFRAME_MENU_ID_TIMER_SPEED_2X)
+			ActiveSettings::SetTimerShiftFactor(2);
+		else if (event.GetId() == MAINFRAME_MENU_ID_TIMER_SPEED_1X)
+			ActiveSettings::SetTimerShiftFactor(3);
+		else if (event.GetId() == MAINFRAME_MENU_ID_TIMER_SPEED_05X)
+			ActiveSettings::SetTimerShiftFactor(4);
+		else if (event.GetId() == MAINFRAME_MENU_ID_TIMER_SPEED_025X)
+			ActiveSettings::SetTimerShiftFactor(5);
+		else if (event.GetId() == MAINFRAME_MENU_ID_TIMER_SPEED_0125X)
+			ActiveSettings::SetTimerShiftFactor(6);
+	}
 	else
 		cemu_assert_debug(false);
 

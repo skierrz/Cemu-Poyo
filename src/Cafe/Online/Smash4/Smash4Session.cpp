@@ -1,6 +1,8 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Online/Smash4/Smash4Theme.h"
 #include "Cafe/Online/ForGlory/ForGloryOnlineChatUi.h"
+#include "Cafe/TitleList/TitleList.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
@@ -8,6 +10,47 @@
 
 namespace Smash4Online::Detail
 {
+	namespace
+	{
+		ForGloryOnline::Hygiene::DriveKeepAwake g_driveKeepAwake;
+
+		std::filesystem::path ResolveForegroundGameKeepAwakePath() noexcept
+		{
+			const TitleId tid = CafeSystem::GetForegroundTitleId();
+			if (tid != 0u)
+			{
+				TitleInfo ti{};
+				if (CafeTitleList::GetFirstByTitleId(tid, ti) && ti.IsValid())
+				{
+					const fs::path p = ti.GetPath();
+					if (!p.empty())
+						return p;
+				}
+			}
+			if (const auto loadFile = LaunchSettings::GetLoadFile(); loadFile.has_value() && !loadFile->empty())
+				return *loadFile;
+			return {};
+		}
+
+		void StartMatchDriveKeepAwake() noexcept
+		{
+			const std::filesystem::path target = ResolveForegroundGameKeepAwakePath();
+			if (target.empty())
+				return;
+			(void)g_driveKeepAwake.Start(
+				target,
+				ForGloryOnline::Hygiene::kDriveKeepAwakeDefaultIntervalMs,
+				[](const std::string& msg) {
+					cemuLog_log(LogType::Force, "{}", msg);
+				});
+		}
+
+		void StopMatchDriveKeepAwake() noexcept
+		{
+			g_driveKeepAwake.Stop();
+		}
+	} // namespace
+
 #if defined(ENABLE_4GLORY_PLUGIN)
 	static bool ReadGuestMemForCrossplayDigest(uint32_t va, size_t len, uint8_t* dst) noexcept
 	{
@@ -2955,6 +2998,7 @@ namespace Smash4Online
 				}
 			}
 			Rollback::DisengageGameplayMatchRollback(false);
+			StopMatchDriveKeepAwake();
 			g_state.store(State::ReturningToCss, std::memory_order_release);
 			cemuLog_log(LogType::Force, "[Smash4Online] Results screen active - detached network rollback cleanly (bo3Next={})",
 				bo3Next ? 1 : 0);
@@ -3371,6 +3415,9 @@ namespace Smash4Online
 				}
 				cemuLog_log(LogType::Force, "[Smash4Online] Frame-0 Gameplay Rollback ENGAGED (net={}, liveFrame={})",
 					startNet ? 1 : 0, ReadBE32(kVaLiveMatchFrame));
+				if (startNet && ActiveSettings::GetTimerShiftFactor() != 3)
+					ActiveSettings::SetTimerShiftFactor(3);
+				StartMatchDriveKeepAwake();
 				if (startNet && BrawlOnlineCore::IsAvailable() && g_coreInited)
 				{
 					std::string mid;
@@ -3510,6 +3557,7 @@ namespace Smash4Online
 				ForGloryOnline::Extensions::ClearRankedSssSet();
 #endif
 			Rollback::DisengageGameplayMatchRollback();
+			StopMatchDriveKeepAwake();
 			g_state.store(State::ReturningToCss, std::memory_order_release);
 			cemuLog_log(LogType::Force, "[Smash4Online] Gameplay Rollback DISENGAGED - returning to CSS (bo3Next={}, clearHo={})",
 				bo3NextGame ? 1 : 0, clearHandover ? 1 : 0);
@@ -3518,6 +3566,7 @@ namespace Smash4Online
 
 	void PrepareShutdownBeforeTitleStop()
 	{
+		StopMatchDriveKeepAwake();
 		FlushPendingSavedPick();
 		RestoreOfflineRulesIfSaved();
 		{
@@ -3530,6 +3579,7 @@ namespace Smash4Online
 
 	void Shutdown()
 	{
+		StopMatchDriveKeepAwake();
 		FlushPendingSavedPick();
 		CloseS4ssSocket();
 		CloseS4pgSocket();
@@ -3592,6 +3642,9 @@ namespace Smash4Online
 		ReleaseScratchArena();
 		g_inMeleeScene.store(false, std::memory_order_release);
 		g_activeMatchPauseEnabled.store(false, std::memory_order_release);
+		g_localSourceExplicitlyChosen.store(false, std::memory_order_release);
+		g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::Vpad), std::memory_order_release);
+		g_activeLocalGcPort.store(0u, std::memory_order_release);
 		g_enabled.store(false, std::memory_order_release);
 		g_eligible.store(false, std::memory_order_release);
 		g_state.store(State::Disabled, std::memory_order_release);

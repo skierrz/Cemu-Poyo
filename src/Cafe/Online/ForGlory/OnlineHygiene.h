@@ -1,0 +1,779 @@
+#pragma once
+
+// Standalone stability, latency hygiene, mutual-ACK teardown, and opt-in
+// cosmetic port-color sync helpers for 4Glory Cemu-Poyo online netplay.
+//
+// Zero dependency on CemuCafe, wxWidgets, or renderer headers so both the
+// main Cemu build and standalone unit test executables share exact logic.
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <string>
+#include <string_view>
+#include <thread>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__linux__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace ForGloryOnline::Hygiene
+{
+	// =========================================================================
+	// 1. HDD Keep-Awake Background Pulse (Brawl Online bug #947)
+	// =========================================================================
+	// Periodically reads one 4 KiB page-aligned block of the mounted game file
+	// past the OS file cache at a random offset during active matches so
+	// secondary laptop HDDs never spin down mid-match and stall audio/stage I/O.
+	// Runs on a detached worker thread so a stalled drive never blocks match
+	// teardown or shutdown.
+
+	inline constexpr uint32_t kDriveKeepAwakeBlockBytes = 4096u;
+	inline constexpr uint32_t kDriveKeepAwakeDefaultIntervalMs = 10000u;
+	inline constexpr uint64_t kDriveKeepAwakeSlowReadUs = 1'000'000ull;
+
+	inline std::filesystem::path ResolveKeepAwakeFilePath(const std::filesystem::path& targetPath) noexcept
+	{
+		if (targetPath.empty())
+			return {};
+
+		std::error_code ec;
+		if (std::filesystem::is_regular_file(targetPath, ec) && !ec)
+		{
+			const auto sz = std::filesystem::file_size(targetPath, ec);
+			if (!ec && sz >= kDriveKeepAwakeBlockBytes)
+				return targetPath;
+			return {};
+		}
+
+		if (!std::filesystem::is_directory(targetPath, ec) || ec)
+			return {};
+
+		// Extracted Wii U title folder: prefer large Smash 4 data archives or RPX.
+		static constexpr const char* kPreferredRelPaths[] = {
+			"content/dt00",
+			"content/dt01",
+			"code/cross_f.rpx",
+			"content/ls",
+		};
+		for (const char* rel : kPreferredRelPaths)
+		{
+			const std::filesystem::path candidate = targetPath / rel;
+			ec.clear();
+			if (std::filesystem::is_regular_file(candidate, ec) && !ec)
+			{
+				const auto sz = std::filesystem::file_size(candidate, ec);
+				if (!ec && sz >= kDriveKeepAwakeBlockBytes)
+					return candidate;
+			}
+		}
+
+		// Mod/game-agnostic fallback: scan top entries of content/, code/, and root.
+		const std::array<std::filesystem::path, 3> scanDirs = {
+			targetPath / "content",
+			targetPath / "code",
+			targetPath,
+		};
+		for (const auto& dir : scanDirs)
+		{
+			ec.clear();
+			if (!std::filesystem::is_directory(dir, ec) || ec)
+				continue;
+			size_t inspected = 0u;
+			for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
+			{
+				if (ec || inspected++ >= 64u)
+					break;
+				std::error_code fEc;
+				if (entry.is_regular_file(fEc) && !fEc)
+				{
+					const auto sz = entry.file_size(fEc);
+					if (!fEc && sz >= kDriveKeepAwakeBlockBytes)
+						return entry.path();
+				}
+			}
+		}
+		return {};
+	}
+
+	class UncachedBlockReader
+	{
+	public:
+		UncachedBlockReader() = default;
+		UncachedBlockReader(const UncachedBlockReader&) = delete;
+		UncachedBlockReader& operator=(const UncachedBlockReader&) = delete;
+
+		~UncachedBlockReader()
+		{
+			Close();
+		}
+
+		void Close() noexcept
+		{
+#if defined(_WIN32)
+			if (m_handle != INVALID_HANDLE_VALUE)
+			{
+				::CloseHandle(m_handle);
+				m_handle = INVALID_HANDLE_VALUE;
+			}
+			if (m_buffer != nullptr)
+			{
+				::VirtualFree(m_buffer, 0, MEM_RELEASE);
+				m_buffer = nullptr;
+			}
+#else
+			if (m_fd >= 0)
+			{
+				::close(m_fd);
+				m_fd = -1;
+			}
+			if (m_buffer != nullptr)
+			{
+				std::free(m_buffer);
+				m_buffer = nullptr;
+			}
+#endif
+			m_size = 0ull;
+		}
+
+		bool Open(const std::filesystem::path& filePath) noexcept
+		{
+			Close();
+			if (filePath.empty())
+				return false;
+#if defined(_WIN32)
+			const std::wstring wpath = filePath.wstring();
+			m_handle = ::CreateFileW(
+				wpath.c_str(),
+				GENERIC_READ,
+				FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+				nullptr,
+				OPEN_EXISTING,
+				FILE_FLAG_NO_BUFFERING,
+				nullptr);
+			if (m_handle == INVALID_HANDLE_VALUE)
+				return false;
+			LARGE_INTEGER sz{};
+			if (!::GetFileSizeEx(m_handle, &sz) || sz.QuadPart < static_cast<LONGLONG>(kDriveKeepAwakeBlockBytes))
+			{
+				Close();
+				return false;
+			}
+			m_size = static_cast<uint64_t>(sz.QuadPart);
+			m_buffer = ::VirtualAlloc(nullptr, kDriveKeepAwakeBlockBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+			if (!m_buffer)
+			{
+				Close();
+				return false;
+			}
+			return true;
+#elif defined(__linux__) || defined(__APPLE__)
+			const std::string spath = filePath.string();
+#if defined(__linux__)
+			m_fd = ::open(spath.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+#else
+			m_fd = ::open(spath.c_str(), O_RDONLY | O_CLOEXEC);
+			if (m_fd >= 0 && ::fcntl(m_fd, F_NOCACHE, 1) == -1)
+			{
+				Close();
+				return false;
+			}
+#endif
+			if (m_fd < 0)
+				return false;
+			struct stat st{};
+			if (::fstat(m_fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+			    static_cast<uint64_t>(st.st_size) < kDriveKeepAwakeBlockBytes)
+			{
+				Close();
+				return false;
+			}
+			m_size = static_cast<uint64_t>(st.st_size);
+			if (::posix_memalign(&m_buffer, kDriveKeepAwakeBlockBytes, kDriveKeepAwakeBlockBytes) != 0)
+			{
+				m_buffer = nullptr;
+				Close();
+				return false;
+			}
+			return true;
+#else
+			(void)filePath;
+			return false;
+#endif
+		}
+
+		bool ReadBlock(uint64_t blockIdx) noexcept
+		{
+			const uint64_t blocks = BlockCount();
+			if (blocks == 0ull || !m_buffer)
+				return false;
+			const uint64_t offset = (blockIdx % blocks) * kDriveKeepAwakeBlockBytes;
+#if defined(_WIN32)
+			if (m_handle == INVALID_HANDLE_VALUE)
+				return false;
+			OVERLAPPED ov{};
+			ov.Offset = static_cast<DWORD>(offset & 0xFFFFFFFFull);
+			ov.OffsetHigh = static_cast<DWORD>((offset >> 32u) & 0xFFFFFFFFull);
+			DWORD bytesRead = 0;
+			return ::ReadFile(m_handle, m_buffer, kDriveKeepAwakeBlockBytes, &bytesRead, &ov) != 0 && bytesRead > 0;
+#elif defined(__linux__) || defined(__APPLE__)
+			if (m_fd < 0)
+				return false;
+			return ::pread(m_fd, m_buffer, kDriveKeepAwakeBlockBytes, static_cast<off_t>(offset)) > 0;
+#else
+			(void)offset;
+			return false;
+#endif
+		}
+
+		uint64_t BlockCount() const noexcept
+		{
+			return m_size / kDriveKeepAwakeBlockBytes;
+		}
+
+	private:
+#if defined(_WIN32)
+		HANDLE m_handle = INVALID_HANDLE_VALUE;
+#else
+		int m_fd = -1;
+#endif
+		void* m_buffer = nullptr;
+		uint64_t m_size = 0ull;
+	};
+
+	class DriveKeepAwake
+	{
+	public:
+		using LogFn = std::function<void(const std::string&)>;
+
+		DriveKeepAwake() = default;
+		~DriveKeepAwake() { Stop(); }
+
+		DriveKeepAwake(const DriveKeepAwake&) = delete;
+		DriveKeepAwake& operator=(const DriveKeepAwake&) = delete;
+
+		bool Start(const std::filesystem::path& gameOrFilePath,
+		           uint32_t intervalMs = kDriveKeepAwakeDefaultIntervalMs,
+		           LogFn logFn = nullptr)
+		{
+			Stop();
+			const std::filesystem::path filePath = ResolveKeepAwakeFilePath(gameOrFilePath);
+			if (filePath.empty())
+				return false;
+
+			auto st = std::make_shared<State>();
+			st->intervalMs = std::max<uint32_t>(intervalMs, 10u);
+			{
+				std::lock_guard lk(m_mtx);
+				m_state = st;
+			}
+			// Detached worker so a sleeping drive that stalls ReadFile never blocks match teardown.
+			std::thread([st, filePath, logFn = std::move(logFn)]() {
+				UncachedBlockReader reader;
+				if (!reader.Open(filePath) || reader.BlockCount() == 0ull)
+				{
+					st->exited.store(true, std::memory_order_release);
+					return;
+				}
+				std::mt19937_64 rng(std::random_device{}());
+				std::unique_lock lk(st->mtx);
+				while (!st->cv.wait_for(lk, std::chrono::milliseconds(st->intervalMs),
+				                        [&]() { return st->stop; }))
+				{
+					lk.unlock();
+					const auto t0 = std::chrono::steady_clock::now();
+					const bool ok = reader.ReadBlock(rng() % reader.BlockCount());
+					const uint64_t tookUs = static_cast<uint64_t>(
+						std::chrono::duration_cast<std::chrono::microseconds>(
+							std::chrono::steady_clock::now() - t0).count());
+					lk.lock();
+					if (st->stop)
+						break;
+					const uint64_t count = st->readsCompleted.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
+					if (!ok)
+					{
+						if (logFn)
+							logFn("[DriveKeepAwake] Stopped: uncached read failed after " + std::to_string(count) + " read(s)");
+						break;
+					}
+					if (tookUs >= kDriveKeepAwakeSlowReadUs && logFn)
+					{
+						logFn("[DriveKeepAwake] Slow uncached read took " +
+							std::to_string(tookUs / 1000ull) + " ms (read #" + std::to_string(count) + ")");
+					}
+				}
+				st->exited.store(true, std::memory_order_release);
+			}).detach();
+			return true;
+		}
+
+		void Stop() noexcept
+		{
+			std::shared_ptr<State> st;
+			{
+				std::lock_guard lk(m_mtx);
+				st = std::move(m_state);
+			}
+			if (!st)
+				return;
+			{
+				std::lock_guard slk(st->mtx);
+				st->stop = true;
+			}
+			st->cv.notify_all();
+		}
+
+		bool IsActive() const noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			return m_state && !m_state->exited.load(std::memory_order_acquire);
+		}
+
+		uint64_t ReadsCompleted() const noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			return m_state ? m_state->readsCompleted.load(std::memory_order_acquire) : 0ull;
+		}
+
+	private:
+		struct State
+		{
+			std::mutex mtx;
+			std::condition_variable cv;
+			bool stop = false;
+			uint32_t intervalMs = kDriveKeepAwakeDefaultIntervalMs;
+			std::atomic<bool> exited{ false };
+			std::atomic<uint64_t> readsCompleted{ 0ull };
+		};
+
+		mutable std::mutex m_mtx;
+		std::shared_ptr<State> m_state;
+	};
+
+	// =========================================================================
+	// 2. Bounded Hot-Path Error Log Rate Limiter
+	// =========================================================================
+	// Allows an initial burst of N occurrences immediately, then suppresses
+	// duplicates until the cooldown window elapses and reports the exact
+	// suppressed count on the next allowed emission. Fixed-size key table
+	// guarantees O(1) memory with zero heap allocations.
+
+	class LogRateLimiter
+	{
+	public:
+		explicit constexpr LogRateLimiter(uint32_t burstLimit = 5u, uint64_t windowMs = 2000ull) noexcept
+			: m_burstLimit(burstLimit > 0u ? burstLimit : 1u)
+			, m_windowMs(windowMs > 0ull ? windowMs : 1ull)
+		{
+		}
+
+		void Reset() noexcept
+		{
+			m_initialized = false;
+			m_windowStartMs = 0ull;
+			m_windowCount = 0u;
+			m_suppressed = 0ull;
+		}
+
+		bool Allow(uint64_t nowMs, uint64_t& suppressedOut) noexcept
+		{
+			suppressedOut = 0ull;
+			if (!m_initialized || nowMs < m_windowStartMs || (nowMs - m_windowStartMs) >= m_windowMs)
+			{
+				suppressedOut = m_suppressed;
+				m_initialized = true;
+				m_windowStartMs = nowMs;
+				m_windowCount = 1u;
+				m_suppressed = 0ull;
+				return true;
+			}
+			if (m_windowCount < m_burstLimit)
+			{
+				++m_windowCount;
+				return true;
+			}
+			++m_suppressed;
+			return false;
+		}
+
+		uint64_t PendingSuppressed() const noexcept { return m_suppressed; }
+
+	private:
+		uint32_t m_burstLimit = 5u;
+		uint64_t m_windowMs = 2000ull;
+		bool m_initialized = false;
+		uint64_t m_windowStartMs = 0ull;
+		uint32_t m_windowCount = 0u;
+		uint64_t m_suppressed = 0ull;
+	};
+
+	template <size_t Capacity = 32u>
+	class KeyedLogRateLimiter
+	{
+	public:
+		explicit KeyedLogRateLimiter(uint32_t burstLimit = 5u, uint64_t windowMs = 2000ull) noexcept
+			: m_burstLimit(burstLimit > 0u ? burstLimit : 1u)
+			, m_windowMs(windowMs > 0ull ? windowMs : 1ull)
+		{
+		}
+
+		static constexpr uint64_t HashText(std::string_view s) noexcept
+		{
+			uint64_t h = 14695981039346656037ull;
+			for (char c : s)
+			{
+				h ^= static_cast<uint8_t>(c);
+				h *= 1099511628211ull;
+			}
+			return h ^ (static_cast<uint64_t>(s.size()) << 32u);
+		}
+
+		void Reset() noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			for (auto& slot : m_slots)
+				slot = Entry{};
+		}
+
+		bool Allow(uint64_t key, uint64_t nowMs, uint64_t& suppressedOut) noexcept
+		{
+			suppressedOut = 0ull;
+			std::lock_guard lk(m_mtx);
+			size_t matchIdx = Capacity;
+			size_t emptyIdx = Capacity;
+			size_t oldestIdx = 0u;
+			uint64_t oldestTs = UINT64_MAX;
+			for (size_t i = 0u; i < Capacity; ++i)
+			{
+				if (m_slots[i].used && m_slots[i].key == key)
+				{
+					matchIdx = i;
+					break;
+				}
+				if (!m_slots[i].used && emptyIdx == Capacity)
+					emptyIdx = i;
+				if (m_slots[i].used && m_slots[i].lastSeenMs < oldestTs)
+				{
+					oldestTs = m_slots[i].lastSeenMs;
+					oldestIdx = i;
+				}
+			}
+			const size_t idx = (matchIdx != Capacity) ? matchIdx : ((emptyIdx != Capacity) ? emptyIdx : oldestIdx);
+			if (matchIdx == Capacity)
+			{
+				m_slots[idx] = Entry{};
+				m_slots[idx].used = true;
+				m_slots[idx].key = key;
+				m_slots[idx].limiter = LogRateLimiter(m_burstLimit, m_windowMs);
+			}
+			m_slots[idx].lastSeenMs = nowMs;
+			return m_slots[idx].limiter.Allow(nowMs, suppressedOut);
+		}
+
+	private:
+		struct Entry
+		{
+			bool used = false;
+			uint64_t key = 0ull;
+			uint64_t lastSeenMs = 0ull;
+			LogRateLimiter limiter{};
+		};
+
+		uint32_t m_burstLimit = 5u;
+		uint64_t m_windowMs = 2000ull;
+		std::mutex m_mtx;
+		std::array<Entry, Capacity> m_slots{};
+	};
+
+	// =========================================================================
+	// 3. S4SK-Style Mutual-ACK Bounded-Linger Teardown Drain (S4PG & S4CP)
+	// =========================================================================
+	// Prevents a single dropped final UDP packet from stranding the remote peer
+	// when closing pre-match sockets. Completes in ~1 RTT when both sides ACK,
+	// or falls back cleanly at the bounded linger deadline for legacy peers.
+
+	struct MutualAckTeardownState
+	{
+		static constexpr uint64_t kDefaultLingerMs = 250ull;
+		static constexpr uint64_t kDefaultResendMs = 40ull;
+
+		uint8_t localSlot = 0u;
+		uint8_t expectedPeerMask = 0u;
+		uint8_t receivedPeerMask = 0u;
+		uint8_t peerAckedUsMask = 0u;
+		bool armed = false;
+		bool completed = false;
+		uint64_t lingerDeadlineMs = 0ull;
+		uint64_t nextSendMs = 0ull;
+
+		void Reset(uint8_t localSlot_, uint8_t expectedPeerMask_) noexcept
+		{
+			localSlot = (localSlot_ < 8u) ? localSlot_ : 0u;
+			expectedPeerMask = static_cast<uint8_t>(expectedPeerMask_ & ~(1u << localSlot));
+			receivedPeerMask = 0u;
+			peerAckedUsMask = 0u;
+			armed = false;
+			completed = false;
+			lingerDeadlineMs = 0ull;
+			nextSendMs = 0ull;
+		}
+
+		uint8_t LocalAckMask() const noexcept
+		{
+			return static_cast<uint8_t>((1u << localSlot) | receivedPeerMask);
+		}
+
+		void OnPeerTerminal(uint8_t peerSlot, uint8_t peerAckMask) noexcept
+		{
+			if (peerSlot >= 8u || peerSlot == localSlot)
+				return;
+			const uint8_t peerBit = static_cast<uint8_t>(1u << peerSlot);
+			receivedPeerMask |= peerBit;
+			if ((peerAckMask & static_cast<uint8_t>(1u << localSlot)) != 0u)
+				peerAckedUsMask |= peerBit;
+		}
+
+		void Arm(uint64_t nowMs, uint64_t lingerMs = kDefaultLingerMs) noexcept
+		{
+			if (armed)
+				return;
+			armed = true;
+			completed = false;
+			lingerDeadlineMs = nowMs + lingerMs;
+			nextSendMs = nowMs;
+		}
+
+		bool AllPeersReceived() const noexcept
+		{
+			return (receivedPeerMask & expectedPeerMask) == expectedPeerMask;
+		}
+
+		bool AllPeersAckedUs() const noexcept
+		{
+			return expectedPeerMask == 0u || ((peerAckedUsMask & expectedPeerMask) == expectedPeerMask);
+		}
+
+		bool ShouldSend(uint64_t nowMs, uint64_t resendIntervalMs = kDefaultResendMs) noexcept
+		{
+			if (!armed || completed || nowMs < nextSendMs)
+				return false;
+			nextSendMs = nowMs + resendIntervalMs;
+			return true;
+		}
+
+		bool ShouldComplete(uint64_t nowMs) noexcept
+		{
+			if (!armed)
+				return false;
+			if (completed)
+				return true;
+			if (AllPeersAckedUs() || nowMs >= lingerDeadlineMs)
+			{
+				completed = true;
+				return true;
+			}
+			return false;
+		}
+	};
+
+	// =========================================================================
+	// 4. Opt-In S4MS / S4CP Mod-Agnostic Port-Color Sync Codec (R19)
+	// =========================================================================
+	// Backwards-compatible opt-in encoding inside existing 88-byte PreMatchPacket:
+	//   - S4MS (isCharPickSync == 0):
+	//       reserved[1] bit 7 (0x80) = hasPortColor
+	//       stageVote                = cosmetic portColor (0..64, or 0xFF=unset)
+	//     Legacy clients leave bit 7 == 0 (receiver decodes 0xFF) and ignore
+	//     stageVote on receive (100% forward & backward compatible).
+	//   - S4CP (isCharPickSync == 1):
+	//       reserved[1] bit 2 (0x04) = hasPeerLockAck (stageVote carries ackSlotMask)
+	//       reserved[1] bit 7 (0x80) = hasPortColor
+	//       reserved[0] bits 2..7    = portColor + 1 (1..63 -> 0..62; 0 -> unset)
+
+	inline constexpr uint8_t kS4msFlagHasPortColor = 0x80u;
+	inline constexpr uint8_t kS4cpFlagPeerLockAck = 0x04u;
+	inline constexpr uint8_t kS4cpFlagHasPortColor = 0x80u;
+	inline constexpr uint8_t kS4msPortColorUnset = 0xFFu;
+	inline constexpr uint8_t kS4msMaxPortColor = 64u;
+
+	inline constexpr uint8_t SanitizePortColor(uint8_t rawCol, uint8_t maxCol = kS4msMaxPortColor) noexcept
+	{
+		const uint8_t cap = std::min<uint8_t>(maxCol, kS4msMaxPortColor);
+		return (rawCol <= cap) ? rawCol : kS4msPortColorUnset;
+	}
+
+	inline constexpr void PackS4msPortColor(uint8_t portColor,
+	                                        uint8_t fallbackStageVote,
+	                                        uint8_t& stageVoteOut,
+	                                        uint8_t& reserved1InOut) noexcept
+	{
+		const uint8_t clean = SanitizePortColor(portColor);
+		if (clean != kS4msPortColorUnset)
+		{
+			stageVoteOut = clean;
+			reserved1InOut |= kS4msFlagHasPortColor;
+		}
+		else
+		{
+			stageVoteOut = fallbackStageVote;
+			reserved1InOut &= static_cast<uint8_t>(~kS4msFlagHasPortColor);
+		}
+	}
+
+	inline constexpr uint8_t UnpackS4msPortColor(uint8_t stageVote,
+	                                             uint8_t reserved1,
+	                                             uint8_t maxCol = kS4msMaxPortColor) noexcept
+	{
+		if ((reserved1 & kS4msFlagHasPortColor) == 0u)
+			return kS4msPortColorUnset;
+		return SanitizePortColor(stageVote, maxCol);
+	}
+
+	inline constexpr uint8_t PackS4cpCtrlAndPortColor(bool isGc,
+	                                                  uint8_t portColor,
+	                                                  uint8_t& reserved1InOut) noexcept
+	{
+		uint8_t r0 = isGc ? 1u : 0u;
+		const uint8_t clean = SanitizePortColor(portColor, 62u);
+		if (clean != kS4msPortColorUnset)
+		{
+			r0 |= static_cast<uint8_t>(((clean + 1u) & 0x3Fu) << 2u);
+			reserved1InOut |= kS4cpFlagHasPortColor;
+		}
+		else
+		{
+			reserved1InOut &= static_cast<uint8_t>(~kS4cpFlagHasPortColor);
+		}
+		return r0;
+	}
+
+	inline constexpr uint8_t UnpackS4cpPortColor(uint8_t reserved0,
+	                                             uint8_t reserved1,
+	                                             uint8_t maxCol = kS4msMaxPortColor) noexcept
+	{
+		if ((reserved1 & kS4cpFlagHasPortColor) == 0u)
+			return kS4msPortColorUnset;
+		const uint8_t encoded = static_cast<uint8_t>((reserved0 >> 2u) & 0x3Fu);
+		if (encoded == 0u)
+			return kS4msPortColorUnset;
+		return SanitizePortColor(static_cast<uint8_t>(encoded - 1u), maxCol);
+	}
+
+	inline void ApplySyncedPortColorsToTable(uint8_t tableOut[8],
+	                                         const std::array<uint8_t, 8>& slotColors,
+	                                         int localSlot,
+	                                         uint8_t localFallbackColor,
+	                                         bool teamBattle,
+	                                         uint8_t maxCol = kS4msMaxPortColor) noexcept
+	{
+		if (!tableOut)
+			return;
+		std::memset(tableOut, 0xFF, 8u);
+		if (teamBattle)
+			return;
+		for (int s = 0; s < 8; ++s)
+		{
+			uint8_t col = slotColors[static_cast<size_t>(s)];
+			if (s == localSlot && col == kS4msPortColorUnset)
+				col = localFallbackColor;
+			col = SanitizePortColor(col, maxCol);
+			if (col != kS4msPortColorUnset)
+				tableOut[s] = col;
+		}
+	}
+
+	inline void SaveAndApplySyncedPortColorsToTable(uint8_t tableInOut[8],
+	                                                std::array<uint8_t, 8>& savedOut,
+	                                                const std::array<uint8_t, 8>& slotColors,
+	                                                int localSlot,
+	                                                uint8_t localFallbackColor,
+	                                                bool teamBattle,
+	                                                uint8_t maxCol = kS4msMaxPortColor) noexcept
+	{
+		if (!tableInOut)
+			return;
+		std::memcpy(savedOut.data(), tableInOut, 8u);
+		ApplySyncedPortColorsToTable(tableInOut, slotColors, localSlot, localFallbackColor, teamBattle, maxCol);
+	}
+
+	inline void RestorePortColorTable(uint8_t tableOut[8], const std::array<uint8_t, 8>& saved) noexcept
+	{
+		if (!tableOut)
+			return;
+		std::memcpy(tableOut, saved.data(), 8u);
+	}
+
+	// Synchronizes a mod's 8-byte CSS chosen-color table (_pcrCol[0..7]) on each Online CSS frame:
+	// - Once per CSS visit (at cssFrame >= 2), unconditionally clears all non-local slots to 0xFF
+	//   and writes rememberedLocalColor into localSlotIdx regardless of any prior byte (preventing
+	//   a Guest's slot 0 from inheriting the Host's color after Match 1).
+	// - On every subsequent CSS frame after the 1-shot restore, polls table[localSlotIdx] immediately
+	//   (no cssFrame >= 20 delay) so quick color changes or resets back to 0xFF are never missed.
+	inline bool SyncCssPortColorFrame(uint8_t table[8],
+	                                  int localSlotIdx,
+	                                  uint32_t cssFrame,
+	                                  bool& restoredThisVisit,
+	                                  uint8_t& rememberedLocalColor,
+	                                  uint8_t maxCol = kS4msMaxPortColor) noexcept
+	{
+		if (!table || localSlotIdx < 0 || localSlotIdx >= 8)
+			return false;
+		if (!restoredThisVisit && cssFrame >= 2u)
+		{
+			restoredThisVisit = true;
+			const uint8_t remCol = SanitizePortColor(rememberedLocalColor, maxCol);
+			for (int i = 0; i < 8; ++i)
+			{
+				if (i != localSlotIdx)
+					table[i] = kS4msPortColorUnset;
+			}
+			table[localSlotIdx] = remCol;
+			rememberedLocalColor = remCol;
+			return true;
+		}
+		if (restoredThisVisit)
+		{
+			rememberedLocalColor = SanitizePortColor(table[localSlotIdx], maxCol);
+		}
+		return false;
+	}
+
+	// Snapshots live _pcrCol[localSlotIdx] at Ready / S4CP lock-in BEFORE BaseSnapshot restore.
+	// When on CSS after the 1-shot visit restore, the live table byte is authoritative even when
+	// reset back to 0xFF (default).
+	inline uint8_t SnapshotCssPortColorAtLockIn(const uint8_t table[8],
+	                                            int localSlotIdx,
+	                                            bool onCssLive,
+	                                            bool restoredThisVisit,
+	                                            uint8_t& rememberedLocalColor,
+	                                            uint8_t maxCol = kS4msMaxPortColor) noexcept
+	{
+		if (table && localSlotIdx >= 0 && localSlotIdx < 8 && onCssLive && restoredThisVisit)
+		{
+			const uint8_t live = SanitizePortColor(table[localSlotIdx], maxCol);
+			rememberedLocalColor = live;
+			return live;
+		}
+		return SanitizePortColor(rememberedLocalColor, maxCol);
+	}
+} // namespace ForGloryOnline::Hygiene

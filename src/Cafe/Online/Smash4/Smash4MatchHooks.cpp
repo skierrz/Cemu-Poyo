@@ -1,4 +1,5 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Online/Smash4/Smash4Theme.h"
 #include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -84,11 +85,34 @@ namespace Smash4Online::Detail
 		return g_rememberedLocalPortColor.load(std::memory_order_acquire);
 	}
 
-	// Mod-agnostic discovery of a LaunchMelee (0x02177310) port-color patch's 8-byte CSS chosen-color
-	// table (e.g. PortColors _pcrCol) so the local player's chosen CSS port color survives BaseSnapshot
-	// restore and maps to their online match slot without any hardcoded mod addresses.
-	uint32_t ResolvePatchPortColorTableVa() noexcept
+	uint8_t SnapshotLiveLocalPortColor(int localCssSlot, bool onCssLive) noexcept
 	{
+		uint8_t remembered = GetRememberedLocalPortColor();
+		const bool restored = g_restoredPortColorThisCssVisit.load(std::memory_order_acquire);
+		if (onCssLive && restored && localCssSlot >= 0 && localCssSlot < 8)
+		{
+			uint8_t maxCol = ForGloryOnline::Hygiene::kS4msMaxPortColor;
+			const uint32_t pcrColVa = ResolvePatchPortColorTableVaAndMax(maxCol);
+			if (pcrColVa != 0u && memory_isAddressRangeAccessible(pcrColVa, 8u))
+			{
+				std::array<uint8_t, 8> liveTable{};
+				for (uint32_t i = 0u; i < 8u; ++i)
+					liveTable[i] = ReadU8(pcrColVa + i);
+				const uint8_t snapped = ForGloryOnline::Hygiene::SnapshotCssPortColorAtLockIn(
+					liveTable.data(), localCssSlot, true, true, remembered, maxCol);
+				SetRememberedLocalPortColor(snapped);
+				return snapped;
+			}
+		}
+		return ForGloryOnline::Hygiene::SanitizePortColor(remembered);
+	}
+
+	// Mod-agnostic discovery of a LaunchMelee (0x02177310) port-color patch's 8-byte CSS chosen-color
+	// table (e.g. PortColors _pcrCol) so local & peer CSS port colors survive BaseSnapshot
+	// restore and map to their online match slots without any hardcoded mod addresses.
+	uint32_t ResolvePatchPortColorTableVaAndMax(uint8_t& outMaxCol) noexcept
+	{
+		outMaxCol = ForGloryOnline::Hygiene::kS4msMaxPortColor;
 		constexpr uint32_t kVaLaunchMeleePatchSite = 0x02177310u;
 		constexpr uint32_t kVanillaInsn = 0x817E0000u; // lwz r11, 0(r30)
 		if (!memory_isAddressRangeAccessible(kVaLaunchMeleePatchSite, 4u))
@@ -146,9 +170,18 @@ namespace Smash4Online::Detail
 				? static_cast<uint32_t>(static_cast<int32_t>(hi) + static_cast<int32_t>(static_cast<int16_t>(w1 & 0xFFFFu)))
 				: (hi | (w1 & 0xFFFFu));
 			if (colTableVa >= 0x01000000u && memory_isAddressRangeAccessible(colTableVa, 8u))
+			{
+				outMaxCol = static_cast<uint8_t>(maxCol);
 				return colTableVa;
+			}
 		}
 		return 0u;
+	}
+
+	uint32_t ResolvePatchPortColorTableVa() noexcept
+	{
+		uint8_t maxCol = ForGloryOnline::Hygiene::kS4msMaxPortColor;
+		return ResolvePatchPortColorTableVaAndMax(maxCol);
 	}
 
 	PoyoBridge::GuestHookAction HookSceneChange(PoyoBridge::GuestHookContext& ctx, void*) noexcept
@@ -325,6 +358,7 @@ namespace Smash4Online::Detail
 					cid = g_rememberedCostumeId;
 				}
 				SyncLivePracticeKeyConfigAndTag(kc, hasKc, tag);
+				SeedInitialLocalPadSourceIfUnchosen();
 				const auto activeSrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
 				const uint32_t activeGcPort = g_activeLocalGcPort.load(std::memory_order_acquire);
 				const int8_t practicePadSlot = ResolveLocalPracticePadSlot(activeSrc, activeGcPort);
@@ -603,28 +637,38 @@ namespace Smash4Online::Detail
 			}
 			InjectPreBuildMatchSetup(setupCopy);
 			ApplyPostBuildMatchSetup(setupCopy);
-			// Restore the local player's chosen CSS port color across BaseSnapshot restore into
+			// Restore local and synced opponent CSS port colors across BaseSnapshot restore into
 			// any LaunchMelee (0x02177310) port-color patch table (e.g. PortColors _pcrCol) for
-			// non-team matches, mapped to the local player's online match slot. Keep Team Battle
+			// non-team matches, mapped to each player's online match slot. Keep Team Battle
 			// clean (0xFF) so team colors stay canonical.
-			const uint32_t pcrColVa = ResolvePatchPortColorTableVa();
+			uint8_t patchMaxCol = ForGloryOnline::Hygiene::kS4msMaxPortColor;
+			const uint32_t pcrColVa = ResolvePatchPortColorTableVaAndMax(patchMaxCol);
 			const uint8_t localPortCol = GetRememberedLocalPortColor();
+			std::array<uint8_t, 8> savedPortCol{};
+			bool hasSavedPortCol = false;
 			if (pcrColVa != 0u && IsGuestWritable(pcrColVa, 8u))
 			{
 				uint8_t* colPtr = memory_getPointerFromVirtualOffset(pcrColVa);
 				Rollback::EnsureWritable(colPtr, 8u);
-				std::memset(colPtr, 0xFF, 8u);
-				if (!setupCopy.teamBattle && localPortCol != 0xFFu && localMatchSlot >= 0 && localMatchSlot < 8)
-					colPtr[localMatchSlot] = localPortCol;
+				std::array<uint8_t, 8> slotColors{};
+				for (size_t i = 0u; i < 8u; ++i)
+					slotColors[i] = setupCopy.players[i].portColor;
+				ForGloryOnline::Hygiene::SaveAndApplySyncedPortColorsToTable(
+					colPtr, savedPortCol, slotColors, localMatchSlot, localPortCol, setupCopy.teamBattle, patchMaxCol);
+				hasSavedPortCol = true;
 			}
-			cemuLog_log(LogType::Force, "[Smash4Online] MeleeLocalSequenceScene::LaunchMelee fired (stage={} form={} seed=0x{:016x} teamBattle={} localSlot={} portCol={})",
+			cemuLog_log(LogType::Force, "[Smash4Online] MeleeLocalSequenceScene::LaunchMelee fired (stage={} form={} seed=0x{:016x} teamBattle={} localSlot={} portCol=[{},{},{},{}])",
 				setupCopy.stageId, setupCopy.stageForm, setupCopy.matchSeed,
 				setupCopy.teamBattle ? 1 : 0, localMatchSlot,
-				(pcrColVa != 0u && !setupCopy.teamBattle && localPortCol != 0xFFu) ? static_cast<int>(localPortCol) : -1);
+				(pcrColVa != 0u && !setupCopy.teamBattle && setupCopy.players[0].portColor != 0xFFu) ? static_cast<int>(setupCopy.players[0].portColor) : -1,
+				(pcrColVa != 0u && !setupCopy.teamBattle && setupCopy.players[1].portColor != 0xFFu) ? static_cast<int>(setupCopy.players[1].portColor) : -1,
+				(pcrColVa != 0u && !setupCopy.teamBattle && setupCopy.players[2].portColor != 0xFFu) ? static_cast<int>(setupCopy.players[2].portColor) : -1,
+				(pcrColVa != 0u && !setupCopy.teamBattle && setupCopy.players[3].portColor != 0xFFu) ? static_cast<int>(setupCopy.players[3].portColor) : -1);
 			// Guard synced gameplay team bytes (MatchPlayerSetup[i] + 0x0F) against unsynced mod mutations
-			// inside LaunchMelee (0x02177310). +0x0F determines teammate hit detection even in FFA, while
-			// modern port-color mods store cosmetic colors in their own table (populated above).
-			if (memory_isAddressRangeAccessible(0x02177310u, 4u) && ReadBE32(0x02177310u) != 0x817E0000u)
+			// inside LaunchMelee (0x02177310), and restore _pcrCol[0..7] immediately after LaunchMelee
+			// returns (_pcrForce has already populated _pcrEff[0..7]) so Host's slot-0 color never
+			// leaks into Guest's local CSS slot 0 or offline Smash.
+			if (hasSavedPortCol || (memory_isAddressRangeAccessible(0x02177310u, 4u) && ReadBE32(0x02177310u) != 0x817E0000u))
 			{
 				std::array<uint8_t, 8> savedTeam{};
 				for (uint32_t i = 0; i < 8u; ++i)
@@ -634,6 +678,12 @@ namespace Smash4Online::Detail
 						savedTeam[i] = ReadU8(va);
 				}
 				PoyoBridge::CallOriginal(ctx);
+				if (hasSavedPortCol && IsGuestWritable(pcrColVa, 8u))
+				{
+					uint8_t* restorePtr = memory_getPointerFromVirtualOffset(pcrColVa);
+					Rollback::EnsureWritable(restorePtr, 8u);
+					ForGloryOnline::Hygiene::RestorePortColorTable(restorePtr, savedPortCol);
+				}
 				for (uint32_t i = 0; i < 8u; ++i)
 				{
 					const uint32_t va = kVaMatchPlayerSetupBase + i * kMatchPlayerSetupStride + 0x0Fu;
@@ -1181,6 +1231,9 @@ namespace Smash4Online
 			cemuLog_log(LogType::Force, "[Smash4Online] Dynamic CODE_CAVE scratch arena allocation failed - failing closed");
 			return;
 		}
+		g_localSourceExplicitlyChosen.store(false, std::memory_order_release);
+		g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::Vpad), std::memory_order_release);
+		g_activeLocalGcPort.store(0u, std::memory_order_release);
 
 		// Install hooks (MainLoopSeam and SceneChange use leaf=false because they invoke guest helpers).
 		PoyoBridge::RegisterGuestHook(0x033F3868u, &HookMainLoopSeam, nullptr, false);

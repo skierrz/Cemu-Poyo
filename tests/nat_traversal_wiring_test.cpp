@@ -1451,6 +1451,151 @@ namespace
 		std::filesystem::remove_all(tmpDir, ec);
 		std::printf("  [PASS] 7. End-to-end CoreBackendMatchmaking NAT + IPv6 + Game-2 lifecycle\n");
 	}
+
+	// =========================================================================
+	// 8. ConnectOrder failed-connect P2P order reversal (Brawl Online #990)
+	// =========================================================================
+	void TestConnectOrderReversalAndFailureTracking()
+	{
+		using namespace ForGloryOnline::CoreBackend::NatTraversal;
+
+		// String host:port port-change detection parity with Brawl Online ConnectOrder.h
+		NAT_CHECK(!PortChangedOnTheWay("192.0.2.7:44348", "192.168.1.2:44348"));
+		NAT_CHECK(PortChangedOnTheWay("198.51.100.222:64735", "192.168.1.8:44311"));
+		NAT_CHECK(!PortChangedOnTheWay("203.0.113.10:42000", ""));
+
+		const ConnectOrderEndpoint kept{ "VELV#391", 44348u, 44348u };
+		const ConnectOrderEndpoint changed{ "RAV#65", 64735u, 44311u };
+		const ConnectOrderEndpoint otherKept{ "AAA#1", 42000u, 42000u };
+		const ConnectOrderEndpoint noLan{ "BBB#2", 42000u, 0u };
+
+		NAT_CHECK(!kept.PortChangedOnTheWay());
+		NAT_CHECK(changed.PortChangedOnTheWay());
+		NAT_CHECK(!noLan.PortChangedOnTheWay());
+
+		// First try (0 failures): simultaneous connect as before (neither holds back).
+		NAT_CHECK(!LetsPeerSendFirst("m", kept, changed, 0u));
+		NAT_CHECK(!LetsPeerSendFirst("m", changed, kept, 0u));
+
+		// After 1 failure: kept-port peer holds back first so carrier-NAT peer opens outbound first.
+		NAT_CHECK(LetsPeerSendFirst("m", kept, changed, 1u));
+		NAT_CHECK(!LetsPeerSendFirst("m", changed, kept, 1u));
+
+		// After 2 failures: reverse order.
+		NAT_CHECK(!LetsPeerSendFirst("m", kept, changed, 2u));
+		NAT_CHECK(LetsPeerSendFirst("m", changed, kept, 2u));
+
+		// Across 200 match IDs & 3 peer profiles, strictly one peer waits for failures >= 1,
+		// mismatched failure counts >= 3 still agree, and each peer gets balanced turns.
+		for (const ConnectOrderEndpoint& peer : { changed, otherKept, noLan })
+		{
+			int keptWaits = 0;
+			for (uint32_t i = 0u; i < 200u; ++i)
+			{
+				const std::string id =
+					"mode.room-CVBV-2026-12-23T11:54:" + std::to_string(i % 60u) + ".112Z-" + std::to_string(0x8578u + i);
+				for (uint32_t f : { 1u, 2u, 3u, 9u })
+				{
+					NAT_CHECK(LetsPeerSendFirst(id, kept, peer, f) != LetsPeerSendFirst(id, peer, kept, f));
+				}
+				NAT_CHECK(LetsPeerSendFirst(id, kept, peer, 3u) != LetsPeerSendFirst(id, peer, kept, 7u));
+				if (LetsPeerSendFirst(id, kept, peer, 3u))
+					++keptWaits;
+			}
+			NAT_CHECK(keptWaits > 50 && keptWaits < 150);
+		}
+
+		// ConnectFailureTracker lifecycle & bounded map cap.
+		ConnectFailureTracker tracker;
+		NAT_CHECK(tracker.ConsecutiveFailures("RAV#65") == 0u);
+		tracker.NoteOutcome("RAV#65", false);
+		NAT_CHECK(tracker.ConsecutiveFailures("RAV#65") == 1u);
+		tracker.NoteOutcome("RAV#65", false);
+		NAT_CHECK(tracker.ConsecutiveFailures("RAV#65") == 2u);
+		tracker.NoteOutcome("RAV#65", true);
+		NAT_CHECK(tracker.ConsecutiveFailures("RAV#65") == 0u);
+		for (uint32_t i = 0u; i < 600u; ++i)
+			tracker.NoteOutcome("PEER#" + std::to_string(i), false);
+		NAT_CHECK(tracker.Size() <= ConnectFailureTracker::kMaxTrackedPeers);
+
+		// NatTraversalManager wiring into WiiuNetConfig & WiiuNetAdapter.
+		NatTraversalManager mgr;
+		NatTraversalConfig ncfg{};
+		ncfg.mmHost = "127.0.0.1";
+		ncfg.mmPort = 43113u;
+		ncfg.disableSharedBootDiscovery = true;
+		mgr.Init(ncfg);
+
+		smash4_online::MatchAssignment ma{};
+		ma.match_id = 777u;
+		ma.local_slot = 0u;
+		ma.num_players = 2u;
+		ma.self_observed_ext_ipv4_be = MakeIpv4Be(192, 0, 2, 7);
+		ma.self_observed_ext_port = 44348u;
+		smash4_online::MatchedPeerInfo mp0{};
+		mp0.slot = 0u;
+		mp0.ext_ipv4_be = MakeIpv4Be(192, 0, 2, 7);
+		mp0.ext_port = 44348u;
+		mp0.lan_port = 44348u;
+		mp0.player_tag = "VELV#391";
+		smash4_online::MatchedPeerInfo mp1{};
+		mp1.slot = 1u;
+		mp1.ext_ipv4_be = MakeIpv4Be(198, 51, 100, 222);
+		mp1.ext_port = 64735u;
+		mp1.lan_port = 44311u;
+		mp1.player_tag = "RAV#65";
+		ma.peers = { mp0, mp1 };
+
+		// 0 failures -> no holdback
+		Rollback::WiiuNetConfig wcfg0{};
+		wcfg0.localSlot = 0;
+		wcfg0.numPlayers = 2;
+		wcfg0.listenPort = 44348u;
+		mgr.ApplyToWiiuNetConfig(wcfg0, &ma, 44348u, false);
+		NAT_CHECK(!wcfg0.peerFirstHoldback);
+
+		// 1 failure -> kept-port peer holds back (peerFirstHoldback = true)
+		mgr.NoteDirectConnectOutcome("RAV#65", false);
+		Rollback::WiiuNetConfig wcfg1{};
+		wcfg1.localSlot = 0;
+		wcfg1.numPlayers = 2;
+		wcfg1.listenPort = 44348u;
+		mgr.ApplyToWiiuNetConfig(wcfg1, &ma, 44348u, false);
+		NAT_CHECK(wcfg1.peerFirstHoldback);
+		NAT_CHECK(wcfg1.peerFirstWaitMs == kConnectOrderPeerFirstWaitMs);
+
+		// 2 failures -> order reverses (kept-port peer sends first, peerFirstHoldback = false)
+		mgr.NoteDirectConnectOutcome("RAV#65", false);
+		Rollback::WiiuNetConfig wcfg2{};
+		wcfg2.localSlot = 0;
+		wcfg2.numPlayers = 2;
+		wcfg2.listenPort = 44348u;
+		mgr.ApplyToWiiuNetConfig(wcfg2, &ma, 44348u, false);
+		NAT_CHECK(!wcfg2.peerFirstHoldback);
+
+		// Relay-only strictly disables peerFirstHoldback even with prior failures.
+		mgr.NoteDirectConnectOutcome("RAV#65", true);
+		mgr.NoteDirectConnectOutcome("RAV#65", false);
+		Rollback::WiiuNetConfig wcfgRelay{};
+		wcfgRelay.localSlot = 0;
+		wcfgRelay.numPlayers = 2;
+		wcfgRelay.relayOnly = true;
+		mgr.ApplyToWiiuNetConfig(wcfgRelay, &ma, 44348u, false);
+		NAT_CHECK(!wcfgRelay.peerFirstHoldback);
+
+		// Direct success clears failures -> back to simultaneous first try.
+		mgr.NoteDirectConnectOutcome("RAV#65", true);
+		NAT_CHECK(mgr.ConsecutiveDirectFailures("RAV#65") == 0u);
+		Rollback::WiiuNetConfig wcfgCleared{};
+		wcfgCleared.localSlot = 0;
+		wcfgCleared.numPlayers = 2;
+		wcfgCleared.listenPort = 44348u;
+		mgr.ApplyToWiiuNetConfig(wcfgCleared, &ma, 44348u, false);
+		NAT_CHECK(!wcfgCleared.peerFirstHoldback);
+
+		mgr.Shutdown();
+		std::printf("  [PASS] 8. ConnectOrder failed-connect P2P order reversal (#990)\n");
+	}
 } // namespace
 
 int main()
@@ -1463,6 +1608,7 @@ int main()
 	TestLiveIpv6AdapterAndCoreBackendTransportWiring();
 	TestRelayOnlyPrivacyAndAutoDirectRouteTelemetry();
 	TestCoreBackendMatchmakingNatAndIpv6Lifecycle();
+	TestConnectOrderReversalAndFailureTracking();
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "CemuNatTraversalWiringTest FAILED (%d failures)\n", g_failures);

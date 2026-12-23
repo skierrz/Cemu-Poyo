@@ -1,4 +1,5 @@
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "wiiunet/wire_io.h"
 
 #include <algorithm>
@@ -280,13 +281,24 @@ namespace ForGloryOnline::CoreBackend
 
 		void EmitLog(const std::string& msg)
 		{
+			static Hygiene::KeyedLogRateLimiter<32u> s_emitLogLimiter(5u, 2000ull);
+			uint64_t suppressed = 0ull;
+			const uint64_t key = Hygiene::KeyedLogRateLimiter<32u>::HashText(msg);
+			if (!s_emitLogLimiter.Allow(key, MonotonicNowMs(), suppressed))
+				return;
+
 			BrawlOnlineCore::HostCallbacks cb;
 			{
 				std::lock_guard lk(g_cbMtx);
 				cb = g_callbacks;
 			}
 			if (cb.onScreenMessage)
-				cb.onScreenMessage(msg, 3000u, 0xFFFFFFFFu);
+			{
+				if (suppressed > 0ull)
+					cb.onScreenMessage(msg + " (suppressed " + std::to_string(suppressed) + " repeats)", 3000u, 0xFFFFFFFFu);
+				else
+					cb.onScreenMessage(msg, 3000u, 0xFFFFFFFFu);
+			}
 		}
 
 		bool ParseQueueModeFromName(std::string_view raw, smash4_online::MatchQueueMode& outMode, uint8_t& outMaxPlayers) noexcept
@@ -439,6 +451,275 @@ namespace ForGloryOnline::CoreBackend
 			const uint32_t c0 = wiiunet::crc32(out.data(), 8u, 0u);
 			const uint32_t crc = wiiunet::crc32(body, kMmPresenceLeaveBodyBytes, c0);
 			wiiunet::wire::write_u32_le(out.data() + 8u, crc);
+			return true;
+		}
+
+		static bool HasControlOrBidiChars(std::string_view s) noexcept
+		{
+			for (size_t i = 0u; i < s.size(); ++i)
+			{
+				const unsigned char c = static_cast<unsigned char>(s[i]);
+				if (c < 0x20u || c == 0x7Fu)
+					return true;
+				// Reject UTF-8 bidi override/isolate codepoints (U+202A..U+202E, U+2066..U+2069)
+				if (c == 0xE2u && i + 2u < s.size())
+				{
+					const unsigned char b1 = static_cast<unsigned char>(s[i + 1u]);
+					const unsigned char b2 = static_cast<unsigned char>(s[i + 2u]);
+					if ((b1 == 0x80u && b2 >= 0xAAu && b2 <= 0xAEu) ||
+					    (b1 == 0x81u && b2 >= 0xA6u && b2 <= 0xA9u))
+					{
+						return true;
+					}
+				}
+			}
+			return false;
+		}
+
+		static bool ReadFixedWireString(const uint8_t* src, size_t maxLen, std::string& out) noexcept
+		{
+			out.clear();
+			if (!src || maxLen == 0u)
+				return false;
+			size_t n = 0u;
+			while (n < maxLen && src[n] != 0u)
+				++n;
+			const std::string_view sv(reinterpret_cast<const char*>(src), n);
+			if (HasControlOrBidiChars(sv))
+				return false;
+			out.assign(sv.data(), sv.size());
+			return true;
+		}
+
+		bool StampRoomRosterFlagOnOutboundSm4m(std::vector<uint8_t>& dgram) noexcept
+		{
+			if (dgram.size() < smash4_online::kMmHeaderBytes + 12u)
+				return false;
+			if (wiiunet::wire::rd_u32_le(dgram.data() + 0u) != smash4_online::kMmMagic ||
+			    dgram[4] != smash4_online::kMmVersion)
+			{
+				return false;
+			}
+			const uint16_t bodyLen = wiiunet::wire::rd_u16_le(dgram.data() + 6u);
+			if (smash4_online::kMmHeaderBytes + static_cast<size_t>(bodyLen) != dgram.size())
+				return false;
+			const uint8_t msgType = dgram[5];
+			size_t flagsOff = 0u;
+			if (msgType == static_cast<uint8_t>(smash4_online::MmMsgType::kRoomCreate))
+				flagsOff = smash4_online::kMmHeaderBytes + 10u; // client_id(8) + queue_mode(1) + max_players(1)
+			else if (msgType == static_cast<uint8_t>(smash4_online::MmMsgType::kRoomJoin))
+				flagsOff = smash4_online::kMmHeaderBytes + 8u;  // client_id(8)
+			else
+				return false;
+			if (flagsOff + 2u > dgram.size())
+				return false;
+			uint16_t flags = wiiunet::wire::rd_u16_le(dgram.data() + flagsOff);
+			flags = static_cast<uint16_t>(flags | kMmFlagRoomRoster);
+			wiiunet::wire::write_u16_le(dgram.data() + flagsOff, flags);
+			const uint32_t c0 = wiiunet::crc32(dgram.data(), 8u, 0u);
+			const uint32_t crc = wiiunet::crc32(dgram.data() + smash4_online::kMmHeaderBytes, bodyLen, c0);
+			wiiunet::wire::write_u32_le(dgram.data() + 8u, crc);
+			return true;
+		}
+
+		bool EncodeRoomMemberState(uint64_t clientId,
+		                           std::string_view roomCode,
+		                           uint8_t flags,
+		                           uint8_t fighterId,
+		                           uint8_t costumeId,
+		                           uint8_t teamId,
+		                           bool hasAccount,
+		                           const std::array<uint8_t, smash4_online::kAccountUidBytes>& uid,
+		                           std::string_view playKey,
+		                           std::vector<uint8_t>& out) noexcept
+		{
+			out.clear();
+			if (clientId == 0ull || roomCode.empty() || roomCode.size() > smash4_online::kMmRoomCodeMax ||
+			    HasControlOrBidiChars(roomCode))
+			{
+				return false;
+			}
+			if (hasAccount && (playKey.empty() || playKey.size() > smash4_online::kPlayKeyWireMax ||
+			                   HasControlOrBidiChars(playKey)))
+			{
+				return false;
+			}
+			const size_t bodyLen = kMmRoomMemberStateFixedBodyBytes +
+				(hasAccount ? (smash4_online::kAccountUidBytes + smash4_online::kPlayKeyWireMax) : 0u);
+			const size_t totalLen = smash4_online::kMmHeaderBytes + bodyLen;
+			out.assign(totalLen, 0u);
+
+			// 12B SM4M v1 header
+			wiiunet::wire::write_u32_le(out.data() + 0u, smash4_online::kMmMagic);
+			out[4] = smash4_online::kMmVersion;
+			out[5] = kMmMsgRoomMemberState;
+			wiiunet::wire::write_u16_le(out.data() + 6u, static_cast<uint16_t>(bodyLen));
+
+			// 20B fixed body + optional 60B AccountAuth trailer
+			uint8_t* body = out.data() + smash4_online::kMmHeaderBytes;
+			wiiunet::wire::write_u64_le(body + 0u, clientId);
+			std::memcpy(body + 8u, roomCode.data(), roomCode.size());
+			const uint8_t effFlags = hasAccount
+				? static_cast<uint8_t>(flags | kMmMemberStateHasAccount)
+				: static_cast<uint8_t>(flags & static_cast<uint8_t>(~kMmMemberStateHasAccount));
+			body[16] = effFlags;
+			body[17] = fighterId;
+			body[18] = costumeId;
+			body[19] = teamId;
+			if (hasAccount)
+			{
+				std::memcpy(body + 20u, uid.data(), smash4_online::kAccountUidBytes);
+				std::memcpy(body + 20u + smash4_online::kAccountUidBytes, playKey.data(), playKey.size());
+			}
+
+			const uint32_t c0 = wiiunet::crc32(out.data(), 8u, 0u);
+			const uint32_t crc = wiiunet::crc32(body, bodyLen, c0);
+			wiiunet::wire::write_u32_le(out.data() + 8u, crc);
+			return true;
+		}
+
+		bool EncodeRoomRoster(const RoomRosterPacket& pkt, std::vector<uint8_t>& out) noexcept
+		{
+			out.clear();
+			if (pkt.roomCode.empty() || pkt.roomCode.size() > smash4_online::kMmRoomCodeMax ||
+			    HasControlOrBidiChars(pkt.roomCode))
+			{
+				return false;
+			}
+			if (pkt.hostSlot >= static_cast<uint8_t>(wiiunet::kMaxPlayers) ||
+			    pkt.members.size() > static_cast<size_t>(wiiunet::kMaxPlayers))
+			{
+				return false;
+			}
+			uint8_t usedSlots = 0u;
+			for (const auto& m : pkt.members)
+			{
+				if (m.slot >= static_cast<uint8_t>(wiiunet::kMaxPlayers))
+					return false;
+				const uint8_t bit = static_cast<uint8_t>(1u << m.slot);
+				if ((usedSlots & bit) != 0u)
+					return false;
+				usedSlots |= bit;
+				if (HasControlOrBidiChars(m.connectCode) || HasControlOrBidiChars(m.displayName))
+					return false;
+			}
+
+			const size_t bodyLen = kMmRoomRosterFixedBodyBytes + pkt.members.size() * kMmRoomRosterEntryBytes;
+			const size_t totalLen = smash4_online::kMmHeaderBytes + bodyLen;
+			if (totalLen > kMmRoomRosterMaxWireBytes)
+				return false;
+			out.assign(totalLen, 0u);
+
+			wiiunet::wire::write_u32_le(out.data() + 0u, smash4_online::kMmMagic);
+			out[4] = smash4_online::kMmVersion;
+			out[5] = kMmMsgRoomRoster;
+			wiiunet::wire::write_u16_le(out.data() + 6u, static_cast<uint16_t>(bodyLen));
+
+			uint8_t* body = out.data() + smash4_online::kMmHeaderBytes;
+			std::memcpy(body + 0u, pkt.roomCode.data(), pkt.roomCode.size());
+			body[8] = pkt.hostSlot;
+			body[9] = static_cast<uint8_t>(pkt.members.size());
+			wiiunet::wire::write_u32_le(body + 10u, pkt.rosterSeq);
+
+			size_t off = kMmRoomRosterFixedBodyBytes;
+			for (const auto& m : pkt.members)
+			{
+				body[off + 0u] = m.slot;
+				body[off + 1u] = m.flags;
+				body[off + 2u] = m.teamId;
+				body[off + 3u] = m.fighterId;
+				body[off + 4u] = m.costumeId;
+				const size_t ccLen = std::min(m.connectCode.size(), kMmConnectCodeWireMax);
+				if (ccLen > 0u)
+					std::memcpy(body + off + 5u, m.connectCode.data(), ccLen);
+				const size_t dnLen = std::min(m.displayName.size(), smash4_online::kMmPlayerTagMax);
+				if (dnLen > 0u)
+					std::memcpy(body + off + 5u + kMmConnectCodeWireMax, m.displayName.data(), dnLen);
+				off += kMmRoomRosterEntryBytes;
+			}
+
+			const uint32_t c0 = wiiunet::crc32(out.data(), 8u, 0u);
+			const uint32_t crc = wiiunet::crc32(body, bodyLen, c0);
+			wiiunet::wire::write_u32_le(out.data() + 8u, crc);
+			return true;
+		}
+
+		bool DecodeRoomRoster(const uint8_t* data, size_t len, RoomRosterPacket& out) noexcept
+		{
+			out = {};
+			if (!data || len < smash4_online::kMmHeaderBytes + kMmRoomRosterFixedBodyBytes ||
+			    len > smash4_online::kMmMaxDatagramBytes)
+			{
+				return false;
+			}
+			if (wiiunet::wire::rd_u32_le(data + 0u) != smash4_online::kMmMagic ||
+			    data[4] != smash4_online::kMmVersion ||
+			    data[5] != kMmMsgRoomRoster)
+			{
+				return false;
+			}
+			const uint16_t bodyLen = wiiunet::wire::rd_u16_le(data + 6u);
+			if (smash4_online::kMmHeaderBytes + static_cast<size_t>(bodyLen) != len)
+				return false;
+			const uint8_t* body = data + smash4_online::kMmHeaderBytes;
+			const uint32_t wireCrc = wiiunet::wire::rd_u32_le(data + 8u);
+			const uint32_t calcCrc = wiiunet::crc32(body, bodyLen, wiiunet::crc32(data, 8u, 0u));
+			if (wireCrc != calcCrc)
+				return false;
+
+			std::string code;
+			if (!ReadFixedWireString(body + 0u, smash4_online::kMmRoomCodeMax, code) || code.empty())
+				return false;
+			const uint8_t hostSlot = body[8];
+			const uint8_t memberCount = body[9];
+			if (hostSlot >= static_cast<uint8_t>(wiiunet::kMaxPlayers) ||
+			    memberCount > static_cast<uint8_t>(wiiunet::kMaxPlayers))
+			{
+				return false;
+			}
+			const size_t expectedBody = kMmRoomRosterFixedBodyBytes + static_cast<size_t>(memberCount) * kMmRoomRosterEntryBytes;
+			if (bodyLen != expectedBody)
+				return false;
+			const uint32_t rosterSeq = wiiunet::wire::rd_u32_le(body + 10u);
+
+			out.roomCode = std::move(code);
+			out.hostSlot = hostSlot;
+			out.rosterSeq = rosterSeq;
+			out.members.reserve(memberCount);
+
+			uint8_t usedSlots = 0u;
+			size_t off = kMmRoomRosterFixedBodyBytes;
+			for (uint8_t i = 0u; i < memberCount; ++i)
+			{
+				const uint8_t slot = body[off + 0u];
+				if (slot >= static_cast<uint8_t>(wiiunet::kMaxPlayers))
+				{
+					out = {};
+					return false;
+				}
+				const uint8_t bit = static_cast<uint8_t>(1u << slot);
+				if ((usedSlots & bit) != 0u)
+				{
+					out = {};
+					return false;
+				}
+				usedSlots |= bit;
+
+				RoomRosterMemberWire m{};
+				m.slot = slot;
+				m.flags = body[off + 1u];
+				m.teamId = body[off + 2u];
+				m.fighterId = body[off + 3u];
+				m.costumeId = body[off + 4u];
+				if (!ReadFixedWireString(body + off + 5u, kMmConnectCodeWireMax, m.connectCode) ||
+				    !ReadFixedWireString(body + off + 5u + kMmConnectCodeWireMax, smash4_online::kMmPlayerTagMax, m.displayName))
+				{
+					out = {};
+					return false;
+				}
+				out.members.push_back(std::move(m));
+				off += kMmRoomRosterEntryBytes;
+			}
 			return true;
 		}
 

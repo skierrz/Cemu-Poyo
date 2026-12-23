@@ -1,5 +1,6 @@
 #include "CemuLogging.h"
 #include "Common/precompiled.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "util/helpers/helpers.h"
 #include "config/CemuConfig.h"
 #include "config/ActiveSettings.h"
@@ -216,6 +217,20 @@ void cemuLog_createLogFile(bool triggeredByCrash)
 
 void cemuLog_writeLineToLog(std::string_view text, bool date, bool new_line)
 {
+	// Rate-limit repeated identical hot-path lines (e.g. per-draw GX2 attribute warnings)
+	// so multi-MB log floods cannot stall matches or inflate bug-report zips.
+	uint64_t suppressed = 0ull;
+	if (!text.empty() && text != "\n")
+	{
+		static ForGloryOnline::Hygiene::KeyedLogRateLimiter<64u> s_hotPathLogLimiter(8u, 2000ull);
+		const uint64_t nowMs = static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count());
+		const uint64_t key = ForGloryOnline::Hygiene::KeyedLogRateLimiter<64u>::HashText(text);
+		if (!s_hotPathLogLimiter.Allow(key, nowMs, suppressed))
+			return;
+	}
+
 	std::unique_lock lock(LogContext.log_mutex);
 	constexpr size_t kMaxPendingLogEntries = 16384u;
 	if (LogContext.cap_reached.load(std::memory_order_relaxed) || LogContext.text_cache.size() >= kMaxPendingLogEntries)
@@ -233,7 +248,10 @@ void cemuLog_writeLineToLog(std::string_view text, bool date, bool new_line)
 		LogContext.text_cache.emplace_back(std::move(time_str));
 	}
 
-	LogContext.text_cache.emplace_back(text);
+	if (suppressed > 0ull)
+		LogContext.text_cache.emplace_back(fmt::format("{} (suppressed {} repeats)", text, suppressed));
+	else
+		LogContext.text_cache.emplace_back(text);
 
 	if (new_line)
 		LogContext.text_cache.emplace_back("\n");

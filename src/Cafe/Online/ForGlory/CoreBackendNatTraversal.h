@@ -18,6 +18,8 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <vector>
 
 namespace ForGloryOnline::CoreBackend::NatTraversal
 {
@@ -57,6 +59,56 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 	};
 
 	DsLiteDetectionResult EvaluateDsLiteCarrierPortChange(const DsLiteDetectionInput& in) noexcept;
+
+	// ---- Failed-Connect P2P Order Reversal (Brawl Online ConnectOrder.h / bug #990) ----
+	// When direct hole-punching between a peer pair fails (e.g. home router + carrier NAT),
+	// reversing which peer initiates first on retry lets the carrier-NAT peer open its
+	// outbound mapping before the other peer's packets hit it.
+
+	inline constexpr uint32_t kConnectOrderPeerFirstWaitMs = 1000u;
+	inline constexpr uint32_t kConnectFailedAfterMs = 4000u;
+
+	struct ConnectOrderEndpoint
+	{
+		std::string peerKey;      // Stable peer identifier (connect code, uid, or slot tag)
+		uint16_t observedPort = 0u; // Server-observed external UDP port
+		uint16_t localPort = 0u;    // Local/LAN UDP port
+
+		bool PortChangedOnTheWay() const noexcept
+		{
+			return observedPort != 0u && localPort != 0u && observedPort != localPort;
+		}
+	};
+
+	// String "host:port" variant matching Brawl Online's ConnectOrder::PortChangedOnTheWay.
+	bool PortChangedOnTheWay(std::string_view seenAddrPort, std::string_view ownAddrPort) noexcept;
+
+	// Returns true when `self` should hold its outbound direct IPv4 punches for `peer`
+	// up to kConnectOrderPeerFirstWaitMs until `peer` is heard from:
+	//   - failures == 0: false (first try is simultaneous as before)
+	//   - failures == 1: the peer whose port was kept waits first
+	//   - failures == 2: the other peer waits
+	//   - failures >= 3: deterministic FNV-1a(matchId) parity (tolerates mismatched counts)
+	bool LetsPeerSendFirst(std::string_view matchId,
+	                       const ConnectOrderEndpoint& self,
+	                       const ConnectOrderEndpoint& peer,
+	                       uint32_t consecutiveFailures) noexcept;
+
+	// Bounded per-peer consecutive direct-connect failure tracker (cleared on direct success).
+	class ConnectFailureTracker
+	{
+	public:
+		static constexpr size_t kMaxTrackedPeers = 512u;
+
+		uint32_t ConsecutiveFailures(std::string_view peerKey) const;
+		void NoteOutcome(std::string_view peerKey, bool directConnected);
+		void Clear();
+		size_t Size() const;
+
+	private:
+		mutable std::mutex m_mtx;
+		std::unordered_map<std::string, uint32_t> m_failures;
+	};
 
 	// ---- Zero-PII Route Diagnostic Logging ----
 
@@ -182,9 +234,21 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		                                     uint32_t mmObservedIpv4Be,
 		                                     uint16_t mmObservedPort) const;
 
+		// Per-peer failed-connect tracking for ConnectOrder P2P order reversal (#990).
+		uint32_t ConsecutiveDirectFailures(std::string_view peerKey) const;
+		void NoteDirectConnectOutcome(std::string_view peerKey, bool directConnected);
+		void ClearDirectConnectFailures();
+
+		// Evaluates ConnectOrder across all remote peers and sets cfg.peerFirstHoldback
+		// when any peer pair has prior direct failures and LetsPeerSendFirst() selects us.
+		bool ApplyConnectOrderToWiiuNetConfig(Rollback::WiiuNetConfig& cfg,
+		                                      std::string_view matchId,
+		                                      const ConnectOrderEndpoint& self,
+		                                      const std::vector<ConnectOrderEndpoint>& remotes) const;
+
 		// Enriches WiiuNetConfig with peer WAN/LAN/IPv6 targets, MM-observed reflexive
-		// IPv4/port, IPv6 bindHost6/externalPort6, DS-Lite peer-first holdback, and
-		// UPnP deduplication flag.
+		// IPv4/port, IPv6 bindHost6/externalPort6, DS-Lite + ConnectOrder peer-first holdback,
+		// and UPnP deduplication flag.
 		void ApplyToWiiuNetConfig(Rollback::WiiuNetConfig& cfg,
 		                          const smash4_online::MatchAssignment* assignment,
 		                          uint16_t localUdpPort,
@@ -225,6 +289,7 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		wiiunet::Ipv6Endpoint m_localIpv6{};
 		bool m_ipv6PortReleasedForMatch = false;
 		uint64_t m_lastProbe6TxUs = 0u;
+		ConnectFailureTracker m_connectFailures;
 	};
 
 	NatTraversalManager& GlobalNatTraversal() noexcept;

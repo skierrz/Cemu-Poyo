@@ -1,5 +1,6 @@
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
 #include "smash4_online/mii_sync.h"
+#include "smash4_online/spectate_stream.h"
 
 #include <picojson.h>
 
@@ -422,6 +423,203 @@ namespace ForGloryOnline::CoreBackend
 		std::string g_replayMatchId;
 		uint32_t g_replayGameNum = 1u;
 
+		// Bounded live spectate uploader state (zero allocation/work when idle).
+		smash4_online::SpectateUploader g_spectateUploader;
+		bool g_spectateWatching = false;
+		bool g_spectateUploadEnabled = false;
+		std::string g_spectateStreamId;
+		uint32_t g_spectateGameNum = 1u;
+		uint8_t g_spectateNumPlayers = 2u;
+		uint32_t g_spectateLastChunksEmitted = 0u;
+		SpectateChunkSinkFn g_spectateChunkSink;
+		std::atomic<uint32_t> g_spectatePendingHttpJobs{ 0u };
+		constexpr uint32_t kMaxPendingSpectateHttpJobs = 16u;
+
+		uint64_t MonotonicNowUs() noexcept
+		{
+			return static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::microseconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count());
+		}
+
+		uint32_t ParseSpectateMatchIdNum(std::string_view raw) noexcept
+		{
+			if (!raw.empty())
+			{
+				char* endPtr = nullptr;
+				const std::string s(raw);
+				const unsigned long parsed = std::strtoul(s.c_str(), &endPtr, 10);
+				if (endPtr && *endPtr == '\0' && parsed > 0ul)
+					return static_cast<uint32_t>(parsed);
+			}
+			uint32_t h = 2166136261u;
+			for (char c : raw)
+			{
+				h ^= static_cast<uint8_t>(c);
+				h *= 16777619u;
+			}
+			return (h == 0u) ? 1u : h;
+		}
+
+		void StartSpectateUploaderLocked(const std::string& matchId,
+		                                 uint32_t game,
+		                                 bool listed,
+		                                 const smash4_online::MatchSetupPacket* setupOpt,
+		                                 const std::string& metaJson)
+		{
+			if (g_spectateUploader.active())
+			{
+				g_spectateUploader.stop(nullptr, MonotonicNowUs());
+				g_spectateLastChunksEmitted =
+					static_cast<uint32_t>(std::min<uint64_t>(g_spectateUploader.stats().chunks_emitted, UINT32_MAX));
+			}
+			g_spectateStreamId = matchId.empty() ? std::string("smash4") : matchId;
+			g_spectateGameNum = std::max<uint32_t>(1u, game);
+			g_spectateNumPlayers = setupOpt
+				? std::clamp<uint8_t>(static_cast<uint8_t>(setupOpt->players.size()), 2u, 4u)
+				: 2u;
+
+			const bool wantUpload = listed &&
+				(g_spectateUploadEnabled ||
+				 static_cast<bool>(g_spectateChunkSink) ||
+				 ParseEnvBool4Glory("SPECTATE_UPLOAD", false));
+			if (!wantUpload)
+				return;
+
+			smash4_online::MatchSetupPacket setup{};
+			if (setupOpt && setupOpt->players.size() >= 2u)
+			{
+				setup = *setupOpt;
+			}
+			else
+			{
+				setup.mode = smash4_online::kMatchModeDirect;
+				setup.stage_id = 1u;
+				setup.stock_count = 2u;
+				setup.time_seconds = 360u;
+				setup.ruleset_bits = smash4_online::kRuleSkipResults;
+				setup.match_index = g_spectateGameNum;
+				setup.set_game_number = static_cast<uint8_t>(
+					std::clamp<uint32_t>(g_spectateGameNum, 1u, smash4_online::kMatchSetupMaxSetGameNumber));
+				setup.session_seed = 1ull;
+				setup.match_seed = smash4_online::derive_match_seed_v1(setup.session_seed, setup.match_index);
+				setup.mod_manifest_sha256 = g_activeManifestSha256;
+				setup.active_player_mask = static_cast<uint8_t>((1u << g_spectateNumPlayers) - 1u);
+				for (uint8_t s = 0u; s < g_spectateNumPlayers; ++s)
+				{
+					smash4_online::MatchPlayerSetup mp{};
+					mp.slot = s;
+					mp.pad_type = smash4_online::PadType::kGcc;
+					mp.fighter_id = 4u;
+					mp.team_id = smash4_online::kMatchTeamNone;
+					setup.players.push_back(mp);
+				}
+			}
+
+			std::vector<uint8_t> s4msBytes;
+			if (!smash4_online::encode_match_setup_packet(setup, s4msBytes))
+				return;
+
+			smash4_online::SpectateStreamHeader hdr{};
+			hdr.match_id = ParseSpectateMatchIdNum(g_spectateStreamId);
+			hdr.game_number = g_spectateGameNum;
+			hdr.game_uid = smash4_online::compute_spectate_game_uid(
+				hdr.match_id, setup.session_seed, hdr.game_number, s4msBytes);
+			hdr.sim_version = smash4_online::kSm4RepSimVersion;
+			hdr.engine_version = smash4_online::kSm4RepEngineVersion;
+			hdr.mod_abi_version = smash4_online::kSm4RepModAbiVersion;
+			hdr.boot_epoch_ticks = 0ll;
+			hdr.match_setup_bytes = std::move(s4msBytes);
+			hdr.meta_json = metaJson;
+
+			smash4_online::SpectateUploaderConfig ucfg{};
+			ucfg.initial_role = smash4_online::SpectateRole::kPrimary;
+			ucfg.num_players = g_spectateNumPlayers;
+			ucfg.chunk_frames = smash4_online::kSpectateDefaultChunkFrames;
+			ucfg.enable_xor_rle = true;
+			ucfg.max_queue_bytes = smash4_online::kSpectateMaxQueueBytes;
+			ucfg.max_unacked_bytes = smash4_online::kSpectateMaxUnackedBytes;
+
+			const std::string baseUrl = g_accountsUrl;
+			const std::string streamId = g_spectateStreamId;
+			const std::string playKey = g_userIdentity.play_key;
+			const SpectateChunkSinkFn sinkCopy = g_spectateChunkSink;
+
+			smash4_online::SpectateUploaderCallbacks cbs{};
+			cbs.on_chunk = [baseUrl, streamId, playKey, sinkCopy](
+				smash4_online::SpectateChunkKind kind,
+				uint32_t chunkSeq,
+				const std::vector<uint8_t>& chunkBytes) -> bool {
+				if (chunkBytes.empty() || chunkBytes.size() > smash4_online::kSpectateMaxChunkBytes)
+					return false;
+				if (sinkCopy)
+				{
+					const bool accepted = sinkCopy(kind, chunkSeq, chunkBytes);
+					if (accepted)
+						g_spectateUploader.ack_bytes(chunkBytes.size());
+					return accepted;
+				}
+				if (baseUrl.empty() || playKey.empty())
+					return false;
+				const uint32_t inFlight = g_spectatePendingHttpJobs.load(std::memory_order_acquire);
+				if (inFlight >= kMaxPendingSpectateHttpJobs)
+					return false;
+				g_spectatePendingHttpJobs.fetch_add(1u, std::memory_order_acq_rel);
+				const size_t byteLen = chunkBytes.size();
+				const uint64_t sentUs = MonotonicNowUs();
+				std::string url = baseUrl + "/v1/live/" + UrlEncodeQuery(streamId) + "/chunk";
+				std::string rawBody(reinterpret_cast<const char*>(chunkBytes.data()), chunkBytes.size());
+				std::vector<std::pair<std::string, std::string>> headers = {
+					{ "Content-Type", "application/octet-stream" },
+					{ "X-Play-Key", playKey },
+				};
+				EnqueueHttpRequestAsync(
+					"POST", std::move(url), std::move(rawBody), std::move(headers),
+					[byteLen, sentUs](smash4_online::HttpPostResponse resp) {
+						g_spectatePendingHttpJobs.fetch_sub(1u, std::memory_order_acq_rel);
+						g_spectateUploader.ack_bytes(byteLen);
+						if (resp.transport_ok && resp.http_status >= 200 && resp.http_status < 300)
+						{
+							const uint64_t nowUs = MonotonicNowUs();
+							const float rttMs = (nowUs > sentUs)
+								? static_cast<float>(nowUs - sentUs) / 1000.0f
+								: 1.0f;
+							smash4_online::SpectateLinkTelemetry tel{};
+							tel.ingest_rtt_ms = rttMs;
+							g_spectateUploader.update_telemetry(tel);
+						}
+					});
+				return true;
+			};
+
+			g_spectateLastChunksEmitted = 0u;
+			(void)g_spectateUploader.start(ucfg, hdr, std::move(cbs), MonotonicNowUs());
+		}
+
+		void SpectatePumpOnceLocked(uint64_t nowUs)
+		{
+			if (!g_spectateUploader.active())
+				return;
+			const uint64_t effNowUs = (nowUs != 0ull) ? nowUs : MonotonicNowUs();
+			g_spectateUploader.pump_once(effNowUs);
+			g_spectateLastChunksEmitted =
+				static_cast<uint32_t>(std::min<uint64_t>(g_spectateUploader.stats().chunks_emitted, UINT32_MAX));
+		}
+
+		void StopSpectateUploaderLocked(uint32_t finalFrame, bool completed)
+		{
+			if (!g_spectateUploader.active())
+				return;
+			smash4_online::ReplayEndSummary summary{};
+			summary.final_frame = finalFrame;
+			summary.end_flags = completed
+				? smash4_online::kReplayEndFlagCompleted
+				: smash4_online::kReplayEndFlagAborted;
+			g_spectateUploader.stop(&summary, MonotonicNowUs());
+			g_spectateLastChunksEmitted =
+				static_cast<uint32_t>(std::min<uint64_t>(g_spectateUploader.stats().chunks_emitted, UINT32_MAX));
+		}
+
 		void RebuildStageStepLocked()
 		{
 			if (!g_stage.active)
@@ -556,6 +754,14 @@ namespace ForGloryOnline::CoreBackend
 
 		void ResetFeatureStateLocked()
 		{
+			StopSpectateUploaderLocked(g_replayFramesRecorded, false);
+			g_spectateWatching = false;
+			g_spectateUploadEnabled = false;
+			g_spectateStreamId.clear();
+			g_spectateGameNum = 1u;
+			g_spectateNumPlayers = 2u;
+			g_spectateLastChunksEmitted = 0u;
+			g_spectateChunkSink = nullptr;
 			g_replayRecorder.reset();
 			g_replayRecording = false;
 			g_stage = {};
@@ -1349,10 +1555,69 @@ namespace ForGloryOnline::CoreBackend
 	}
 
 	// ---- Spectate ----
-	void SpectateBeginGame(const std::string&, uint32_t, bool) {}
-	void SpectateEndGame() {}
-	void SpectateAbortWatch() {}
-	BrawlOnlineCore::SpectateStatus GetSpectateStatus() { return {}; }
+	void SpectateBeginGame(const std::string& matchId, uint32_t game, bool listed)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::StartSpectateUploaderLocked(matchId, game, listed, nullptr, {});
+	}
+
+	void SpectateEndGame()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::StopSpectateUploaderLocked(Detail::g_replayFramesRecorded, true);
+	}
+
+	void SpectateAbortWatch()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_spectateWatching = false;
+		Detail::StopSpectateUploaderLocked(Detail::g_replayFramesRecorded, false);
+	}
+
+	BrawlOnlineCore::SpectateStatus GetSpectateStatus()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		BrawlOnlineCore::SpectateStatus st{};
+		st.watching = Detail::g_spectateWatching;
+		st.uploading = Detail::g_spectateUploader.active();
+		if (st.uploading)
+		{
+			const auto stats = Detail::g_spectateUploader.stats();
+			if (stats.paused_for_congestion)
+				st.summary = "Live spectate paused (congestion)";
+			else
+				st.summary = "Live spectate stream active (" + std::to_string(stats.chunks_emitted) + " chunks)";
+		}
+		else if (st.watching)
+		{
+			st.summary = "Watching live match";
+		}
+		return st;
+	}
+
+	void SetSpectateChunkSink(SpectateChunkSinkFn sink)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_spectateChunkSink = std::move(sink);
+	}
+
+	void SetSpectateUploadEnabled(bool enabled)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_spectateUploadEnabled = enabled;
+	}
+
+	void SpectatePumpOnce(uint64_t nowUs)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::SpectatePumpOnceLocked(nowUs);
+	}
+
+	smash4_online::SpectateUploaderStats GetSpectateUploaderStats()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		return Detail::g_spectateUploader.stats();
+	}
 
 	// ---- .sm4rep v2 Replay Recording & Playback ----
 	bool ReplayBeginGame(const BrawlOnlineCore::ReplaySessionMeta& meta)
@@ -1562,6 +1827,12 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_replayFramesRecorded = 0u;
 		Detail::g_replayMatchId = meta.matchId.empty() ? "smash4" : meta.matchId;
 		Detail::g_replayGameNum = meta.gameNumber;
+		Detail::StartSpectateUploaderLocked(
+			Detail::g_replayMatchId,
+			meta.gameNumber,
+			meta.listed,
+			rm.has_match_setup ? &rm.match_setup : nullptr,
+			meta.infoJson);
 		return true;
 	}
 
@@ -1625,11 +1896,22 @@ namespace ForGloryOnline::CoreBackend
 		}
 		if (Detail::g_replayRecorder.on_confirmed_replay_frame(static_cast<int32_t>(rec.frame), pads, 0ull, rec.checksum))
 			++Detail::g_replayFramesRecorded;
+		if (Detail::g_spectateUploader.active())
+		{
+			(void)Detail::g_spectateUploader.OnConfirmedReplayFrame(
+				static_cast<int32_t>(rec.frame),
+				pads,
+				0ull,
+				rec.checksum,
+				rec.checksum != 0u,
+				Detail::g_spectateNumPlayers);
+		}
 	}
 
 	void ReplayEndGame(const std::string& /*endgJson*/, uint32_t lastFrame)
 	{
 		std::lock_guard lk(Detail::g_mtx);
+		Detail::StopSpectateUploaderLocked(lastFrame, true);
 		if (!Detail::g_replayRecording)
 			return;
 		Detail::g_replayRecording = false;
@@ -1885,6 +2167,9 @@ namespace ForGloryOnline::CoreBackend
 		recording = Detail::g_replayRecording;
 		lastPath = Detail::g_lastReplayPath;
 		framesRecorded = Detail::g_replayFramesRecorded;
-		spectateChunks = 0u;
+		const uint64_t liveChunks = Detail::g_spectateUploader.active()
+			? Detail::g_spectateUploader.stats().chunks_emitted
+			: static_cast<uint64_t>(Detail::g_spectateLastChunksEmitted);
+		spectateChunks = static_cast<uint32_t>(std::min<uint64_t>(liveChunks, UINT32_MAX));
 	}
 } // namespace ForGloryOnline::CoreBackend

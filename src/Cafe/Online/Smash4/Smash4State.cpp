@@ -114,6 +114,7 @@ namespace Smash4Online::Detail
 	std::atomic<uint8_t> g_activeHumanSlotMask{ 0u };
 	std::atomic<uint8_t> g_activeLocalSource{ static_cast<uint8_t>(LocalPadSource::Vpad) };
 	std::atomic<uint32_t> g_activeLocalGcPort{ 0u };
+	std::atomic<bool> g_localSourceExplicitlyChosen{ false };
 	std::atomic<uint32_t> g_lastPrimaryHoldCanonical{ 0u };
 	std::atomic<uint32_t> g_pendingCssSfx{ 0u };
 	int g_roomRulesTab = 0; // 0=RULES, 1=MORE RULES, 2=MATCH SETUP, 3=STAGE SWITCH, 4=ITEMS, 5=LOCAL
@@ -331,6 +332,8 @@ namespace Smash4Online::Detail
 	int g_charPickWinnerSlot = -1; // -1 = Game 1 blind, >=0 = Game 2+ winner-first
 	uint8_t g_charPickPeerFighter = 0xFF;
 	uint8_t g_charPickPeerCostume = 0;
+	uint8_t g_charPickPeerPortColor = 0xFF;
+	std::atomic<bool> g_restoredPortColorThisCssVisit{ false };
 	std::string g_charPickPeerName;
 	std::chrono::steady_clock::time_point g_charPickDeadline{};
 	BrawlOnlineCore::MatchHandover g_charPickHandover{};
@@ -585,6 +588,22 @@ namespace Smash4Online
 	bool IsActiveMatchPauseEnabled() noexcept
 	{
 		return g_activeMatchPauseEnabled.load(std::memory_order_acquire);
+	}
+
+	bool IsOnlineSessionActive() noexcept
+	{
+		const State st = g_state.load(std::memory_order_acquire);
+		if (st == State::RankedCharPick ||
+		    st == State::StageStriking ||
+		    st == State::LaunchingMatch ||
+		    st == State::InMatchRollback)
+		{
+			return true;
+		}
+		if (Rollback::IsNetConnected())
+			return true;
+		std::lock_guard lk(g_mtx);
+		return g_pingCheckActive || g_charPickActive || g_inRoomSessionMode || g_directPeerConnected;
 	}
 
 	bool ShouldForceSyncPipelineCompile() noexcept

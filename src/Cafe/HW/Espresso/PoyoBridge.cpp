@@ -8,6 +8,7 @@
 #include "Cafe/OS/libs/gx2/GX2_Command.h"
 #include "Cafe/Rollback/Rollback.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cemu/Logging/CemuLogging.h"
 #include "config/LaunchSettings.h"
 
@@ -1403,8 +1404,28 @@ namespace PoyoBridge
 			case poyo::ExitKind::Invalid:
 			{
 				const uint32_t prevPc = hCPU->instructionPointer;
-				cemuLog_log(LogType::Force, "[Poyo] ExitKind={} at PC 0x{:08x} word=0x{:08x} LR=0x{:08x}, stepping interpreter",
-					(int)res.kind, prevPc, memory_isAddressRangeAccessible(prevPc, 4) ? memory_readU32(prevPc) : 0u, hCPU->spr.LR);
+				static ForGloryOnline::Hygiene::KeyedLogRateLimiter<32u> s_exitKindLogLimiter(3u, 5000ull);
+				const uint64_t nowMs = static_cast<uint64_t>(
+					std::chrono::duration_cast<std::chrono::milliseconds>(
+						std::chrono::steady_clock::now().time_since_epoch()).count());
+				const uint64_t logKey = (static_cast<uint64_t>(static_cast<uint32_t>(res.kind)) << 32u) | prevPc;
+				uint64_t suppressed = 0ull;
+				if (s_exitKindLogLimiter.Allow(logKey, nowMs, suppressed))
+				{
+					const uint32_t insnWord = memory_isAddressRangeAccessible(prevPc, 4) ? memory_readU32(prevPc) : 0u;
+					if (suppressed > 0ull)
+					{
+						cemuLog_log(LogType::Force,
+							"[Poyo] ExitKind={} at PC 0x{:08x} word=0x{:08x} LR=0x{:08x}, stepping interpreter (suppressed {} repeats)",
+							(int)res.kind, prevPc, insnWord, hCPU->spr.LR, suppressed);
+					}
+					else
+					{
+						cemuLog_log(LogType::Force,
+							"[Poyo] ExitKind={} at PC 0x{:08x} word=0x{:08x} LR=0x{:08x}, stepping interpreter",
+							(int)res.kind, prevPc, insnWord, hCPU->spr.LR);
+					}
+				}
 				PPCInterpreterSlim_executeInstruction(hCPU);
 				hCPU->remainingCycles--;
 				if (hCPU->instructionPointer == prevPc)

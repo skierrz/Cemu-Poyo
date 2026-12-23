@@ -76,7 +76,10 @@ namespace Rollback
 		std::array<uint64_t, wiiunet::kMaxPlayers> peerConnectTokens{};
 		bool relayOnly = false;
 		bool carrierChangedPortDslite = false;
+		bool peerFirstHoldback = false; // ConnectOrder (#990) failed-connect P2P order reversal holdback
 		uint32_t peerFirstWaitMs = 1000u;
+		std::string matchIdStr;
+		std::string localPeerKey;
 		bool enableUpnpNatpmp = true;
 		bool enableLowTtlOpener = true;
 		bool enableLowPortPunch = true;
@@ -188,6 +191,7 @@ namespace Rollback
 		uint64_t CurrentStallMs() const noexcept;
 		uint16_t BoundPort() const noexcept { return m_transport.bound_port(); }
 		bool RelayActive() const noexcept { return m_relayActive.load(std::memory_order_acquire); }
+		bool EffectivePeerFirstHoldback() const noexcept { return !m_cfg.relayOnly && (m_cfg.carrierChangedPortDslite || m_cfg.peerFirstHoldback); }
 		uint16_t ExternalBoundPort() const noexcept;
 		uint16_t ExternalBoundPort6() const noexcept;
 		bool RelayRegistered() const noexcept;

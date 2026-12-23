@@ -1,5 +1,7 @@
 #include "wxgui/input/HotkeySettings.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
+#include "Cafe/Online/OnlinePlugin.h"
+#include "Cafe/Rollback/Rollback.h"
 #include "interface/WindowSystem.h"
 #include <config/ActiveSettings.h>
 #include "input/InputManager.h"
@@ -195,6 +197,8 @@ void HotkeySettings::Init(MainWindow* mainWindowFrame)
 				 g_renderer->RequestScreenshot(SaveScreenshot);
 		 }},
 		{&s_cfgHotkeys.toggleFastForward, [](void) {
+			 if (OnlinePlugin::IsOnlineSessionActive() || Rollback::IsNetConnected())
+				 return;
 			 ActiveSettings::SetTimerShiftFactor((ActiveSettings::GetTimerShiftFactor() < 3) ? 3 : 1);
 		 }},
 		{&s_cfgHotkeys.exitApplication, [](void) {
