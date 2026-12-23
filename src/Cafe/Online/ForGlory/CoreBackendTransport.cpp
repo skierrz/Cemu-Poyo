@@ -622,11 +622,100 @@ namespace ForGloryOnline::CoreBackend
 	void ConfigureDelayPolicy(const DelayPolicyConfig& policy) noexcept
 	{
 		Detail::g_transport.ConfigureDelayPolicy(policy);
+		OfflineDelayChangedFn cb = nullptr;
+		OfflineDelayPolicyConfig offCopy{};
+		DelayPolicyConfig onCopy{};
+		std::optional<int> lastOnCopy{};
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			Detail::NotifyOfflineDelayPolicyChangedLocked(cb, offCopy, onCopy, lastOnCopy);
+		}
+		if (cb)
+			cb(offCopy, onCopy, lastOnCopy);
 	}
 
 	DelayPolicyConfig GetDelayPolicy() noexcept
 	{
 		return Detail::g_transport.ActiveDelayPolicy();
+	}
+
+	void ConfigureOfflineDelayPolicy(const OfflineDelayPolicyConfig& policy) noexcept
+	{
+		OfflineDelayChangedFn cb = nullptr;
+		OfflineDelayPolicyConfig offCopy = policy;
+		offCopy.explicitFrames = std::clamp<int>(offCopy.explicitFrames, kMinInputDelayFrames, kMaxInputDelayFrames);
+		DelayPolicyConfig onCopy{};
+		std::optional<int> lastOnCopy{};
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			Detail::g_offlineDelayPolicy = offCopy;
+			Detail::NotifyOfflineDelayPolicyChangedLocked(cb, offCopy, onCopy, lastOnCopy);
+			if (Detail::g_initialized)
+				Detail::WriteGameStatusLocked(true);
+		}
+		if (cb)
+			cb(offCopy, onCopy, lastOnCopy);
+	}
+
+	OfflineDelayPolicyConfig GetOfflineDelayPolicy() noexcept
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		return Detail::g_offlineDelayPolicy;
+	}
+
+	void SetOfflineInputDelayFrames(int frames) noexcept
+	{
+		const int clamped = std::clamp<int>(frames, kMinInputDelayFrames, kMaxInputDelayFrames);
+		OfflineDelayPolicyConfig pol{};
+		pol.enabled = (clamped > 0);
+		pol.matchOnlineDelay = false;
+		pol.explicitFrames = clamped;
+		ConfigureOfflineDelayPolicy(pol);
+	}
+
+	void NotifyLastOnlineInputDelay(int frames) noexcept
+	{
+		const int clamped = std::clamp<int>(frames, kMinInputDelayFrames, kMaxInputDelayFrames);
+		OfflineDelayChangedFn cb = nullptr;
+		OfflineDelayPolicyConfig offCopy{};
+		DelayPolicyConfig onCopy{};
+		std::optional<int> lastOnCopy{};
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			Detail::g_lastOnlineDelayFrames = clamped;
+			Detail::NotifyOfflineDelayPolicyChangedLocked(cb, offCopy, onCopy, lastOnCopy);
+			if (Detail::g_initialized)
+				Detail::WriteGameStatusLocked(true);
+		}
+		if (cb)
+			cb(offCopy, onCopy, lastOnCopy);
+	}
+
+	int GetEffectiveOfflineDelayFrames() noexcept
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		return ComputeEffectiveOfflineDelayFrames(
+			Detail::g_offlineDelayPolicy,
+			Detail::g_transport.ActiveDelayPolicy(),
+			Detail::g_lastOnlineDelayFrames,
+			Detail::CurrentOfflineDelayRuntimeLocked());
+	}
+
+	void SetOfflineDelayChangedCallback(OfflineDelayChangedFn cb) noexcept
+	{
+		OfflineDelayChangedFn toCall = cb;
+		OfflineDelayPolicyConfig offCopy{};
+		DelayPolicyConfig onCopy{};
+		std::optional<int> lastOnCopy{};
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			Detail::g_offlineDelayChangedCb = cb;
+			offCopy = Detail::g_offlineDelayPolicy;
+			onCopy = Detail::g_transport.ActiveDelayPolicy();
+			lastOnCopy = Detail::g_lastOnlineDelayFrames;
+		}
+		if (toCall)
+			toCall(offCopy, onCopy, lastOnCopy);
 	}
 
 	Rollback::ITransportAdapter* GetTransportAdapter() noexcept
@@ -686,6 +775,11 @@ namespace ForGloryOnline::CoreBackend
 			? std::span<const uint8_t>(payload, payloadLen)
 			: std::span<const uint8_t>{};
 		return Detail::g_netHost.send_setup_action(actionKind, targetSlot, sp, matchIndex);
+	}
+
+	size_t DrainSetupActions(std::vector<smash4_online::ReceivedSetupAction>& out)
+	{
+		return Detail::g_netHost.drain_setup_actions(out);
 	}
 
 	void DisconnectWiiuNetHandover() noexcept

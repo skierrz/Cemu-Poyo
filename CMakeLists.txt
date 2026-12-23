@@ -375,13 +375,14 @@ if(CEMU_BUILD_TESTS AND WIN32)
 		add_executable(CemuForGloryPluginTest
 			tests/forglory_plugin_test.cpp
 			src/Cafe/Online/OnlinePlugin.cpp
+			src/Cafe/Online/ForGlory/ForGlorySmash4HostAdapter.cpp
 			src/Cafe/Online/ForGlory/WiiuNetAdapter.cpp
 			dependencies/imgui/imgui.cpp
 			dependencies/imgui/imgui_draw.cpp
 			dependencies/imgui/imgui_tables.cpp
 			dependencies/imgui/imgui_widgets.cpp
 		)
-		target_compile_definitions(CemuForGloryPluginTest PRIVATE CEMU_ONLINE_PLUGIN_NO_BUILTINS=1 ENABLE_4GLORY_PLUGIN=1)
+		target_compile_definitions(CemuForGloryPluginTest PRIVATE CEMU_ONLINE_PLUGIN_NO_BUILTINS=1 ENABLE_4GLORY_PLUGIN=1 FORGLORY_HOST_ADAPTER_STANDALONE=1)
 		target_include_directories(CemuForGloryPluginTest PRIVATE
 			${CMAKE_CURRENT_SOURCE_DIR}/src
 			${CMAKE_CURRENT_SOURCE_DIR}/dependencies/imgui

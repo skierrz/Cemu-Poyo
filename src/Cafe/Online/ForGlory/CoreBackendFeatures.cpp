@@ -496,8 +496,17 @@ namespace ForGloryOnline::CoreBackend
 			const int64_t remSec = static_cast<int64_t>(g_stage.stepTimeoutSeconds) - elapsedSec;
 			v.seconds = static_cast<uint8_t>(std::clamp<int64_t>(remSec, 0, 255));
 			v.timeUp = (remSec <= 0);
-			v.actorSlot = g_stage.currentActor;
-			v.myTurn = g_stage.anyonePicks || (g_stage.currentActor == g_stage.localPort);
+			if (g_stage.teamsPlan.valid && g_stage.currentActor >= 0 && g_stage.currentActor < 2)
+			{
+				const uint8_t activeSide = static_cast<uint8_t>(g_stage.currentActor);
+				v.actorSlot = static_cast<int>(g_stage.teamsPlan.CaptainSlotForSide(activeSide));
+				v.myTurn = g_stage.anyonePicks || g_stage.teamsPlan.CanSlotActForSide(g_stage.localPort, activeSide);
+			}
+			else
+			{
+				v.actorSlot = g_stage.currentActor;
+				v.myTurn = g_stage.anyonePicks || (g_stage.currentActor == g_stage.localPort);
+			}
 			v.count = g_stage.stepRemaining;
 			if (g_stage.game == 1u && !g_stage.anyonePicks && !g_stage.strikePattern.empty())
 			{
@@ -521,9 +530,15 @@ namespace ForGloryOnline::CoreBackend
 		{
 			if (!g_stage.active)
 				return;
-			if (winnerPort < 2u)
-				g_stage.wonStages[winnerPort].push_back(static_cast<uint8_t>(stageId & 0xFFu));
-			g_stage.winnerPrev = winnerPort;
+			uint8_t winnerSide = winnerPort;
+			if (g_stage.teamsPlan.valid)
+			{
+				const int side = g_stage.teamsPlan.SideOfSlot(static_cast<int>(winnerPort));
+				winnerSide = (side >= 0 && side < 2) ? static_cast<uint8_t>(side) : 0xFEu;
+			}
+			if (winnerSide < 2u)
+				g_stage.wonStages[winnerSide].push_back(static_cast<uint8_t>(stageId & 0xFFu));
+			g_stage.winnerPrev = winnerSide;
 			++g_stage.game;
 			g_stage.stepIdx = 0u;
 			g_stage.struck.clear();
@@ -589,6 +604,18 @@ namespace ForGloryOnline::CoreBackend
 		{
 			for (uint16_t s : Detail::g_room.ruleset.omegaStages)
 				Detail::g_stage.omegaStages.push_back(static_cast<uint8_t>(s & 0xFFu));
+			if (Detail::g_room.teams && Detail::g_room.slots.size() >= 4u)
+			{
+				std::array<Teams2v2SeatInput, 4> seats{};
+				for (size_t i = 0u; i < 4u; ++i)
+				{
+					seats[i].active = Detail::g_room.slots[i].occupied;
+					seats[i].team = Detail::g_room.slots[i].team;
+				}
+				const auto plan = ResolveTeams2v2StageStrikePlan(seats);
+				if (plan.valid)
+					Detail::g_stage.teamsPlan = plan;
+			}
 		}
 		else if (Detail::ActiveModRulesetKeyLocked() == "4xm")
 		{
@@ -612,6 +639,18 @@ namespace ForGloryOnline::CoreBackend
 			Detail::g_stage.strikePattern = strikes;
 		Detail::RebuildStageStepLocked();
 		Detail::g_stage.stepStartSteady = std::chrono::steady_clock::now();
+	}
+
+	void StageSetupConfigureTeams2v2(const Teams2v2StageStrikePlan& plan)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_stage.teamsPlan = plan;
+	}
+
+	Teams2v2StageStrikePlan StageSetupGetTeams2v2Plan()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		return Detail::g_stage.teamsPlan;
 	}
 
 	void StageSetupEnd()
@@ -642,25 +681,71 @@ namespace ForGloryOnline::CoreBackend
 			return false;
 		if (std::find(view.selectable.begin(), view.selectable.end(), stageId) == view.selectable.end())
 			return false;
-		Detail::g_stage.actions.push_back({ static_cast<uint8_t>(Detail::g_stage.currentActor), stageId });
-		if (view.type == BrawlOnlineCore::StageStepType::Pick)
+		const uint8_t activeSide = (Detail::g_stage.currentActor >= 0 && Detail::g_stage.currentActor < 2)
+			? static_cast<uint8_t>(Detail::g_stage.currentActor)
+			: 0u;
+		const uint8_t recordActorSlot = Detail::g_stage.teamsPlan.valid
+			? static_cast<uint8_t>(std::clamp(Detail::g_stage.localPort, 0, 3))
+			: activeSide;
+		const uint8_t stepBefore = static_cast<uint8_t>(Detail::g_stage.stepIdx & 0xFFu);
+		const bool isPickStep = (view.type == BrawlOnlineCore::StageStepType::Pick);
+		const bool isBanStep = (view.type == BrawlOnlineCore::StageStepType::Ban);
+		Detail::g_stage.actions.push_back({ recordActorSlot, stageId });
+		if (isPickStep)
 		{
 			Detail::g_stage.decidedStage = stageId;
-			return true;
 		}
-		Detail::g_stage.struck.push_back(stageId);
-		if (Detail::g_stage.stepRemaining > 0u)
-			--Detail::g_stage.stepRemaining;
-		if (Detail::g_stage.stepRemaining == 0u)
-		{
-			++Detail::g_stage.stepIdx;
-			Detail::RebuildStageStepLocked();
-		}
-		const auto after = Detail::BuildStageViewLocked();
-		if (after.selectable.size() == 1u && Detail::g_stage.game == 1u)
-			Detail::g_stage.decidedStage = after.selectable[0];
 		else
-			Detail::g_stage.stepStartSteady = std::chrono::steady_clock::now();
+		{
+			Detail::g_stage.struck.push_back(stageId);
+			if (Detail::g_stage.stepRemaining > 0u)
+				--Detail::g_stage.stepRemaining;
+			if (Detail::g_stage.stepRemaining == 0u)
+			{
+				++Detail::g_stage.stepIdx;
+				Detail::RebuildStageStepLocked();
+			}
+			const auto after = Detail::BuildStageViewLocked();
+			if (after.selectable.size() == 1u && Detail::g_stage.game == 1u)
+				Detail::g_stage.decidedStage = after.selectable[0];
+			else
+				Detail::g_stage.stepStartSteady = std::chrono::steady_clock::now();
+		}
+
+		// Broadcast 2v2 Teams captain stage-strike sync packet to all connected peers.
+		if (Detail::g_stage.teamsPlan.valid && Detail::g_transport.IsConnected())
+		{
+			Teams2v2StageSyncPacket pkt{};
+			pkt.version = 1u;
+			pkt.flags = kTeams2v2SyncFlagIs2v2;
+			if (isPickStep)
+				pkt.flags |= kTeams2v2SyncFlagIsPick;
+			if (isBanStep)
+				pkt.flags |= kTeams2v2SyncFlagIsBan;
+			if (Detail::g_stage.decidedStage != 0xFFFFu)
+				pkt.flags |= kTeams2v2SyncFlagIsDecision;
+			pkt.gameNumber = static_cast<uint8_t>(std::min<uint32_t>(Detail::g_stage.game, 255u));
+			pkt.stepIndex = stepBefore;
+			pkt.actorSlot = recordActorSlot;
+			pkt.actorSide = activeSide;
+			pkt.stageId = stageId;
+			pkt.captainSlots = Detail::g_stage.teamsPlan.captainSlot;
+			pkt.teamMasks = {
+				Detail::g_stage.teamsPlan.TeamMaskForSide(0u),
+				Detail::g_stage.teamsPlan.TeamMaskForSide(1u),
+			};
+			pkt.actionSequence = ++Detail::g_stage.syncSeq;
+			std::array<uint8_t, kTeams2v2StageSyncPacketBytes> wire{};
+			if (EncodeTeams2v2StageSyncPacket(pkt, wire))
+			{
+				const uint8_t kind = isPickStep
+					? static_cast<uint8_t>(smash4_online::GameSetupActionKind::kStagePick)
+					: (isBanStep
+						? static_cast<uint8_t>(smash4_online::GameSetupActionKind::kStageBan)
+						: static_cast<uint8_t>(smash4_online::GameSetupActionKind::kStageStrike));
+				(void)Detail::g_transport.SendSetupAction(kind, 0xFFu, wire, Detail::g_stage.game);
+			}
+		}
 		return true;
 	}
 
@@ -669,8 +754,21 @@ namespace ForGloryOnline::CoreBackend
 		std::lock_guard lk(Detail::g_mtx);
 		if (!Detail::g_stage.active || Detail::g_stage.decidedStage != 0xFFFFu)
 			return false;
-		if (!Detail::g_stage.anyonePicks && actorSlot != Detail::g_stage.currentActor)
-			return false;
+		if (!Detail::g_stage.anyonePicks)
+		{
+			if (Detail::g_stage.teamsPlan.valid)
+			{
+				const uint8_t activeSide = (Detail::g_stage.currentActor >= 0 && Detail::g_stage.currentActor < 2)
+					? static_cast<uint8_t>(Detail::g_stage.currentActor)
+					: 0xFFu;
+				if (!Detail::g_stage.teamsPlan.CanSlotActForSide(actorSlot, activeSide))
+					return false;
+			}
+			else if (actorSlot != Detail::g_stage.currentActor)
+			{
+				return false;
+			}
+		}
 		const auto view = Detail::BuildStageViewLocked();
 		if (std::find(view.selectable.begin(), view.selectable.end(), stageId) == view.selectable.end())
 			return false;
@@ -694,6 +792,28 @@ namespace ForGloryOnline::CoreBackend
 		else
 			Detail::g_stage.stepStartSteady = std::chrono::steady_clock::now();
 		return true;
+	}
+
+	bool StageSetupApplySyncPacket(const Teams2v2StageSyncPacket& pkt)
+	{
+		if ((pkt.flags & kTeams2v2SyncFlagIs2v2) == 0u || pkt.stageId > 0xFFu)
+			return false;
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			if (!Detail::g_stage.active || Detail::g_stage.decidedStage != 0xFFFFu)
+				return false;
+			if (pkt.gameNumber != static_cast<uint8_t>(std::min<uint32_t>(Detail::g_stage.game, 255u)))
+				return false;
+			if (Detail::g_stage.teamsPlan.valid)
+			{
+				if (pkt.captainSlots != Detail::g_stage.teamsPlan.captainSlot)
+					return false;
+				const int slotSide = Detail::g_stage.teamsPlan.SideOfSlot(static_cast<int>(pkt.actorSlot));
+				if (slotSide < 0 || static_cast<uint8_t>(slotSide) != pkt.actorSide)
+					return false;
+			}
+		}
+		return StageSetupSyncRemoteAction(static_cast<int>(pkt.actorSlot), static_cast<uint8_t>(pkt.stageId & 0xFFu));
 	}
 
 	std::vector<uint8_t> StageSetupGetStruckStages()

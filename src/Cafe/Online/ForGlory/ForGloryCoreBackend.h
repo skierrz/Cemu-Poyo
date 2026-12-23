@@ -24,6 +24,11 @@ namespace Rollback
 	class ITransportAdapter;
 }
 
+namespace smash4_online
+{
+	struct ReceivedSetupAction;
+}
+
 namespace ForGloryOnline::CoreBackend
 {
 	// True when --4glory (non-legacy) is enabled or explicitly activated for tests.
@@ -34,9 +39,18 @@ namespace ForGloryOnline::CoreBackend
 	void SetActiveManifestSha256(const std::array<uint8_t, 32>& sha256) noexcept;
 	std::array<uint8_t, 32> GetActiveManifestSha256() noexcept;
 
-	// Delay policy configuration (auto/fixed 0..6f).
+	// Delay policy configuration (auto/fixed 0..6f) & offline input delay ("Match Online Delay", 0..6f).
 	void ConfigureDelayPolicy(const DelayPolicyConfig& policy) noexcept;
 	DelayPolicyConfig GetDelayPolicy() noexcept;
+	void ConfigureOfflineDelayPolicy(const OfflineDelayPolicyConfig& policy) noexcept;
+	OfflineDelayPolicyConfig GetOfflineDelayPolicy() noexcept;
+	void SetOfflineInputDelayFrames(int frames) noexcept;
+	void NotifyLastOnlineInputDelay(int frames) noexcept;
+	int GetEffectiveOfflineDelayFrames() noexcept;
+	using OfflineDelayChangedFn = void (*)(const OfflineDelayPolicyConfig& offlinePolicy,
+	                                       const DelayPolicyConfig& onlinePolicy,
+	                                       std::optional<int> lastOnlineDelay) noexcept;
+	void SetOfflineDelayChangedCallback(OfflineDelayChangedFn cb) noexcept;
 
 	// Returns the active Rollback::ITransportAdapter backed by Rollback::WiiuNetAdapter
 	// (nullptr when compiled in standalone test mode without RollbackNet).
@@ -54,6 +68,7 @@ namespace ForGloryOnline::CoreBackend
 	bool ConnectHandoverPreMatch(uint64_t timeoutMs);
 	bool SendSetupAction(uint8_t actionKind, uint8_t targetSlot,
 	                     const uint8_t* payload, size_t payloadLen, uint32_t matchIndex);
+	size_t DrainSetupActions(std::vector<smash4_online::ReceivedSetupAction>& out);
 	void DisconnectWiiuNetHandover() noexcept;
 
 	// Diagnostics & explicit IPC helpers (also driven automatically by GetRoomSnapshot/GetSearchStatus).
@@ -118,6 +133,9 @@ namespace ForGloryOnline::CoreBackend
 	                           const std::vector<uint16_t>& counterpicks,
 	                           const std::vector<uint8_t>& strikes,
 	                           uint8_t bans, bool dsr, bool anyonePicks, bool alternateStages);
+	void StageSetupConfigureTeams2v2(const Teams2v2StageStrikePlan& plan);
+	Teams2v2StageStrikePlan StageSetupGetTeams2v2Plan();
+	bool StageSetupApplySyncPacket(const Teams2v2StageSyncPacket& pkt);
 	void StageSetupEnd();
 	bool StageSetupIsActive();
 	bool StageSetupSetDone();

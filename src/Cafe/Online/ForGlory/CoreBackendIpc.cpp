@@ -25,6 +25,37 @@ namespace ForGloryOnline::CoreBackend
 		std::string g_lastIpcReqId;
 		std::string g_lastIpcStatus;
 		std::string g_lastIpcMsg;
+		std::string g_lastDelayIpcReqId;
+		OfflineDelayPolicyConfig g_offlineDelayPolicy{};
+		std::optional<int> g_lastOnlineDelayFrames{};
+		OfflineDelayChangedFn g_offlineDelayChangedCb = nullptr;
+
+		OfflineDelayRuntimeState CurrentOfflineDelayRuntimeLocked() noexcept
+		{
+			OfflineDelayRuntimeState st{};
+			const auto mmSt = g_mmClient.state();
+			st.inOnlineSession = g_transport.IsConnected() || g_hasStoredHandoverPlan || (g_roomScreen == 5u);
+			st.searching = (mmSt == smash4_online::MatchmakingState::kQueuing) ||
+			               (g_roomScreen == 4u) ||
+			               g_directAutoCreatePending;
+			st.inOnlineMenuOrRoom = (mmSt == smash4_online::MatchmakingState::kInRoom) ||
+			                        g_room.inRoom ||
+			                        g_stage.active ||
+			                        (g_roomScreen == 2u) ||
+			                        (g_roomScreen == 3u);
+			return st;
+		}
+
+		void NotifyOfflineDelayPolicyChangedLocked(OfflineDelayChangedFn& cbOut,
+		                                           OfflineDelayPolicyConfig& offlineOut,
+		                                           DelayPolicyConfig& onlineOut,
+		                                           std::optional<int>& lastOnlineOut) noexcept
+		{
+			cbOut = g_offlineDelayChangedCb;
+			offlineOut = g_offlineDelayPolicy;
+			onlineOut = g_transport.ActiveDelayPolicy();
+			lastOnlineOut = g_lastOnlineDelayFrames;
+		}
 
 		void WriteGameStatusLocked(bool force)
 		{
@@ -171,8 +202,22 @@ namespace ForGloryOnline::CoreBackend
 			}
 			root["pid"] = picojson::value(static_cast<double>(pid));
 			{
+				const int curOnlineDelay = g_transport.InputDelay();
+				const auto onlinePol = g_transport.ActiveDelayPolicy();
+				const int configuredOffline = g_offlineDelayPolicy.enabled
+					? (g_offlineDelayPolicy.matchOnlineDelay
+						? ComputeMatchedOnlineDelayFrames(onlinePol, g_lastOnlineDelayFrames)
+						: std::clamp<int>(g_offlineDelayPolicy.explicitFrames, kMinInputDelayFrames, kMaxInputDelayFrames))
+					: 0;
+				const int effectiveOfflineNow = ComputeEffectiveOfflineDelayFrames(
+					g_offlineDelayPolicy, onlinePol, g_lastOnlineDelayFrames, CurrentOfflineDelayRuntimeLocked());
 				picojson::object delayObj;
-				delayObj["current"] = picojson::value(static_cast<double>(g_transport.InputDelay()));
+				delayObj["current"] = picojson::value(static_cast<double>(curOnlineDelay));
+				delayObj["offline"] = picojson::value(static_cast<double>(configuredOffline));
+				delayObj["offlineNow"] = picojson::value(static_cast<double>(effectiveOfflineNow));
+				delayObj["matchOnline"] = picojson::value(g_offlineDelayPolicy.matchOnlineDelay);
+				if (!g_lastDelayIpcReqId.empty())
+					delayObj["request"] = picojson::value(g_lastDelayIpcReqId);
 				root["inputDelay"] = picojson::value(delayObj);
 			}
 			root["scene"] = picojson::value(g_currentScene);
@@ -238,6 +283,104 @@ namespace ForGloryOnline::CoreBackend
 			}
 		}
 
+		void PollInputDelayIpcLocked(bool force)
+		{
+			(void)force;
+			if (g_onlineDir.empty())
+				return;
+			std::error_code ec;
+			const std::filesystem::path ipcPath = g_onlineDir / "input-delay.json";
+			if (!std::filesystem::exists(ipcPath, ec) || ec)
+				return;
+			++g_ipcPollCounter;
+			const std::filesystem::path consumedPath =
+				g_onlineDir / ("input-delay.json.consumed." + std::to_string(g_ipcPollCounter));
+			std::filesystem::rename(ipcPath, consumedPath, ec);
+			const std::filesystem::path readPath = ec ? ipcPath : consumedPath;
+			std::string raw;
+			{
+				std::ifstream in(readPath, std::ios::in | std::ios::binary);
+				if (in.is_open())
+				{
+					std::ostringstream ss;
+					ss << in.rdbuf();
+					raw = ss.str();
+				}
+			}
+			std::filesystem::remove(readPath, ec);
+			if (raw.empty() || raw.size() > 8192u)
+				return;
+
+			picojson::value rootVal;
+			if (!picojson::parse(rootVal, raw).empty() || !rootVal.is<picojson::object>())
+				return;
+			const auto& obj = rootVal.get<picojson::object>();
+			auto getVal = [&](const char* k) -> const picojson::value* {
+				const auto it = obj.find(k);
+				return (it == obj.end()) ? nullptr : &it->second;
+			};
+
+			const auto* ver = getVal("version");
+			const auto* id = getVal("id");
+			if (!ver || !ver->is<double>() || ver->get<double>() != 1.0 ||
+			    !id || !id->is<std::string>() || id->get<std::string>().empty() ||
+			    id->get<std::string>().size() > 100u)
+			{
+				return;
+			}
+
+			auto parseIntField = [&](const char* k, bool& badType) -> std::optional<int> {
+				const auto* v = getVal(k);
+				if (!v || v->is<picojson::null>())
+					return std::nullopt;
+				if (!v->is<double>())
+				{
+					badType = true;
+					return std::nullopt;
+				}
+				const double d = v->get<double>();
+				if (!std::isfinite(d) || d != static_cast<double>(static_cast<int>(d)))
+				{
+					badType = true;
+					return std::nullopt;
+				}
+				return static_cast<int>(d);
+			};
+
+			bool badType = false;
+			const auto rawOnline = parseIntField("inputDelay", badType);
+			const auto rawOffline = parseIntField("offlineDelay", badType);
+			std::optional<bool> rawMatchOffline;
+			if (const auto* mv = getVal("matchOfflineDelay"); mv && !mv->is<picojson::null>())
+			{
+				if (mv->is<bool>())
+					rawMatchOffline = mv->get<bool>();
+				else
+					badType = true;
+			}
+			if (badType)
+				return;
+
+			const auto dec = ParseInputDelayIpcValues(rawOnline, rawOffline, rawMatchOffline);
+			if (!dec.valid)
+				return;
+
+			g_lastDelayIpcReqId = id->get<std::string>();
+			if (dec.hasOnlineSetting)
+				g_transport.ConfigureDelayPolicy(dec.onlinePolicy);
+			if (dec.hasOfflineSetting)
+				g_offlineDelayPolicy = dec.offlinePolicy;
+
+			OfflineDelayChangedFn cb = nullptr;
+			OfflineDelayPolicyConfig offCopy{};
+			DelayPolicyConfig onCopy{};
+			std::optional<int> lastOnCopy{};
+			NotifyOfflineDelayPolicyChangedLocked(cb, offCopy, onCopy, lastOnCopy);
+			WriteGameStatusLocked(true);
+			if (cb)
+				cb(offCopy, onCopy, lastOnCopy);
+		}
+
 		void PollJoinRoomIpcLocked(bool force)
 		{
 			if (g_onlineDir.empty())
@@ -246,6 +389,7 @@ namespace ForGloryOnline::CoreBackend
 			if (!force && (now - g_lastIpcPollMs) < 150u)
 				return;
 			g_lastIpcPollMs = now;
+			PollInputDelayIpcLocked(force);
 
 			std::error_code ec;
 			std::filesystem::path ipcPath = g_onlineDir / "join-room.json";

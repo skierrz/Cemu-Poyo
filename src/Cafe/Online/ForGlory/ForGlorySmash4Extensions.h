@@ -10,10 +10,15 @@
 //   4. ModRulesetPlugin (Option 2 4xM 4-stock / 8-min + legal random stage mask)
 //   5. RankedSssPlugin (16:9 Hero-Preview Ranked SSS + RankedOpponentVisibility)
 
+#include "Cafe/Online/ForGlory/ForGloryOnline.h"
+#include "Cafe/Online/ForGlory/ForGlorySmash4HostAdapter.h"
+
 #include "smash4_online/guest_layout.h"
 #include "smash4_online/mii_sync.h"
 #include "smash4_online/plugins/online_menu_plugin.h"
+#include "smash4_online/stage_strike_state.h"
 #include "smash4_online/wave1_policy.h"
+#include "smash4_online/wiiunet_compat.h"
 
 #include <array>
 #include <cstddef>
@@ -194,16 +199,64 @@ namespace ForGloryOnline::Extensions
 	void OnSaveDataWriteEnd(const void* token);
 
 	// RankedSssPlugin lifecycle & two-phase Vulkan-safe overlay contract.
+	HostAdapter::CemuVfsHost& GetVfsHost() noexcept;
+	HostAdapter::CemuOverlayHost& GetOverlayHost() noexcept;
+
 	bool IsRankedSssActive() noexcept;
 	void SetRankedSssEngaged(bool engaged) noexcept;
 	bool BeginRankedSssSet(uint64_t sessionSeed, uint8_t localSide,
 	                       const std::string& p1Name, const std::string& p1Code, uint8_t p1Fighter, uint8_t p1Costume,
 	                       const std::string& p2Name, const std::string& p2Code, uint8_t p2Fighter, uint8_t p2Costume);
+	bool BeginRankedSssSet2v2(uint64_t sessionSeed,
+	                          uint8_t localSlot,
+	                          const Teams2v2StageStrikePlan& plan,
+	                          const std::array<smash4_online::stage_strike::RankedSssPlayerCardInput, 4>& players,
+	                          const smash4_online::stage_strike::RankedStageRulesetConfig* customCfg = nullptr);
+	bool IsRankedSss2v2TeamsActive() noexcept;
+	Teams2v2StageStrikePlan GetActiveTeams2v2Plan() noexcept;
+	bool CanLocalSlotActOnRankedSss() noexcept;
+	std::string FormatRankedSss2v2StatusLine() noexcept;
+	bool SubmitLocalRankedSss2v2Action(uint16_t stageId, bool isPick, bool isOmega = false);
+	bool ApplyRemoteRankedSss2v2Sync(const Teams2v2StageSyncPacket& pkt);
+	size_t PumpTeams2v2StageSync();
 	void ClearRankedSssSet() noexcept;
 	void PrepareOverlay(float presentX, float presentY, float presentW, float presentH,
 	                    float windowW, float windowH);
 	void RenderOverlay(float windowW, float windowH);
 	void ReleaseOverlayGpuResources();
+
+	// ---- Local / Offline Input Delay ("Match Online Delay", 0..6f, 0f default) ----
+	void SetOfflineInputDelayPolicy(const OfflineDelayPolicyConfig& policy) noexcept;
+	OfflineDelayPolicyConfig GetOfflineInputDelayPolicy() noexcept;
+	void SetOfflineInputDelayFrames(int frames) noexcept;
+	void NotifyLastOnlineInputDelay(int frames) noexcept;
+	void SetOfflineDelayOnlineSuppressed(bool suppressed) noexcept;
+	int GetEffectiveOfflineInputDelayFrames() noexcept;
+	void ResetOfflineInputDelayBuffers() noexcept;
+
+	// Zero-overhead fast-path offline input delay filters (returns false immediately when effective delay == 0).
+	bool ApplyOfflineVpadDelay(int channel,
+	                           uint32_t& hold,
+	                           uint32_t& trig,
+	                           uint32_t& release,
+	                           float& lx,
+	                           float& ly,
+	                           float& rx,
+	                           float& ry,
+	                           uint64_t nowUs = 0u) noexcept;
+	bool ApplyOfflineKpadDelay(int channel,
+	                           uint32_t& hold,
+	                           uint32_t& trig,
+	                           uint32_t& release,
+	                           float& lx,
+	                           float& ly,
+	                           float& rx,
+	                           float& ry,
+	                           uint64_t nowUs = 0u) noexcept;
+	void ApplyOfflineGcPortsDelay(std::array<wiiunet::smash4::Smash4Pad, 4>& ports,
+	                              uint64_t nowUs = 0u) noexcept;
+	void ApplyOfflineGcPadSamplesDelay(std::array<OfflineGcPadSample, 4>& ports,
+	                                   uint64_t nowUs = 0u) noexcept;
 
 	// Delegates shared StageSelectScene VAs (0x02244A44, 0x02244CE0, 0x02245840, 0x02245B18, 0x02246218)
 	// and MSBT labels to RankedSssPlugin when Ranked SSS is active.

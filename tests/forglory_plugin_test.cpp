@@ -5,6 +5,8 @@
 //   3. WiiuNetAdapter 8-byte Smash4Pad crossplay wire packing/unpacking & loopback handshake
 
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
+#define FORGLORY_WAVE03_WITH_HOST_ADAPTER 1
+#include "Cafe/Online/ForGlory/ForGloryWave03Tests.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/Online/OnlinePlugin.h"
 #include "Cafe/Online/Smash4/Smash4CssChromePlan.h"
@@ -1106,7 +1108,10 @@ int main()
 		}
 	}
 
-	std::printf("CemuForGloryPluginTest: ALL PASSED (%u hooks, Gems 1-4, SaveSanitizer, Persistence, Replay, 8B crossplay wire, IPC, MenuGuard, Auto/Fixed Delay, CodeCaveArena, ModalQueue, StatusSnapshot, MiiSync, DeferredQueueGate)\n",
+	// 11. Validate Wave 0.3 OfflineInputDelay, 2v2 Teams Room stage banning, and CemuVfsHost/CemuOverlayHost adapter.
+	ForGloryWave03Tests::RunPluginAndAdapterTests();
+
+	std::printf("CemuForGloryPluginTest: ALL PASSED (%u hooks, Gems 1-4, SaveSanitizer, Persistence, Replay, 8B crossplay wire, IPC, MenuGuard, Auto/Fixed/Offline Delay, 2v2 StageBan, HostAdapter, CodeCaveArena, ModalQueue, StatusSnapshot, MiiSync, DeferredQueueGate)\n",
 		hooksInstalled);
 	return 0;
 }

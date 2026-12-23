@@ -8,11 +8,13 @@
 //   - Online match Start pause & camera mode policy
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -854,4 +856,778 @@ namespace ForGloryOnline
 		OnlineOverlayStatusSnapshot m_snap{};
 		std::atomic<bool> m_wantsStatusStrip{ false };
 	};
+
+	// ---- Local / Offline Input Delay ("Match Online Delay", 0..6f, 0f default) ----
+	// Exact parity with BrawlOnline's OfflineInputDelay:
+	//   - Configurable 0..6f, default 0f when disabled.
+	//   - Optional "Match Online Delay" mirrors the player's online fixed delay (or last
+	//     online game's delay / Auto profile usual delay when on Auto).
+	//   - Automatically drops to 0f with zero overhead whenever rollback or any online
+	//     activity (search, connected session, online CSS/Room, replay playback) is active.
+	struct OfflineDelayPolicyConfig
+	{
+		bool enabled = false;
+		bool matchOnlineDelay = false;
+		int explicitFrames = 0; // clamped to 0..6 when !matchOnlineDelay
+	};
+
+	struct OfflineDelayRuntimeState
+	{
+		bool rollbackActive = false;
+		bool inOnlineSession = false;
+		bool searching = false;
+		bool inOnlineMenuOrRoom = false;
+		bool replayPlayback = false;
+
+		constexpr bool IsOnlineSuppressed() const noexcept
+		{
+			return rollbackActive || inOnlineSession || searching ||
+			       inOnlineMenuOrRoom || replayPlayback;
+		}
+	};
+
+	namespace detail
+	{
+		inline bool ParseOptionalBoolToken(std::string_view raw, bool& out) noexcept
+		{
+			const std::string s = TrimLowerAscii(raw);
+			if (s == "1" || s == "true" || s == "yes" || s == "on" || s == "enabled")
+			{
+				out = true;
+				return true;
+			}
+			if (s == "0" || s == "false" || s == "no" || s == "off" || s == "disabled" || s == "none")
+			{
+				out = false;
+				return true;
+			}
+			return false;
+		}
+	} // namespace detail
+
+	// Resolves offline input delay policy from launcher env vars and optional config overrides:
+	//   - offlineDelayEnv: FORGLORY_OFFLINE_INPUT_DELAY (or SM4SHNET_OFFLINE_INPUT_DELAY):
+	//       * "0".."6" -> explicit fixed frames (0 disables)
+	//       * "match" / "match_online" / "match-online" / "auto" / "true" / "on" -> matchOnlineDelay=true
+	//       * "off" / "false" / "none" -> disabled (0f)
+	//   - matchOnlineEnv: FORGLORY_MATCH_OFFLINE_DELAY / FORGLORY_OFFLINE_MATCH_ONLINE_DELAY:
+	//       * truthy -> matchOnlineDelay=true (unless an explicit >0 numeric offlineDelayEnv overrides)
+	inline OfflineDelayPolicyConfig ResolveOfflineDelayPolicy(
+		std::string_view offlineDelayEnv,
+		std::string_view matchOnlineEnv,
+		std::optional<int> configOfflineFrames = std::nullopt,
+		std::optional<bool> configMatchOnline = std::nullopt) noexcept
+	{
+		OfflineDelayPolicyConfig cfg{};
+
+		if (configMatchOnline.has_value() && *configMatchOnline)
+		{
+			cfg.enabled = true;
+			cfg.matchOnlineDelay = true;
+		}
+		else if (configOfflineFrames.has_value())
+		{
+			const int f = std::clamp<int>(*configOfflineFrames, kMinInputDelayFrames, kMaxInputDelayFrames);
+			cfg.explicitFrames = f;
+			cfg.enabled = (f > 0);
+			cfg.matchOnlineDelay = false;
+		}
+
+		bool matchFlag = false;
+		if (detail::ParseOptionalBoolToken(matchOnlineEnv, matchFlag))
+		{
+			cfg.matchOnlineDelay = matchFlag;
+			if (matchFlag)
+				cfg.enabled = true;
+			else if (cfg.explicitFrames <= 0)
+				cfg.enabled = false;
+		}
+
+		const std::string raw = detail::TrimLowerAscii(offlineDelayEnv);
+		if (!raw.empty())
+		{
+			int parsedFrames = 0;
+			if (ParseClampedDelayFrames(raw, parsedFrames))
+			{
+				cfg.explicitFrames = parsedFrames;
+				cfg.matchOnlineDelay = false;
+				cfg.enabled = (parsedFrames > 0);
+			}
+			else if (raw == "match" || raw == "match_online" || raw == "match-online" ||
+			         raw == "matchoffline" || raw == "auto" || raw == "true" || raw == "on" || raw == "yes")
+			{
+				cfg.enabled = true;
+				cfg.matchOnlineDelay = true;
+				cfg.explicitFrames = 0;
+			}
+			else if (raw == "off" || raw == "false" || raw == "no" || raw == "none" || raw == "disabled")
+			{
+				cfg.enabled = false;
+				cfg.matchOnlineDelay = false;
+				cfg.explicitFrames = 0;
+			}
+		}
+
+		return cfg;
+	}
+
+	// Returns the online delay (0..6f) that offline practice matches when Match Online Delay is active:
+	//   - Fixed mode: exact clamped online fixedFrames (0..6).
+	//   - Auto mode: lastOnlineDelayFrames if known, else profile usual frames (Smooth -> 2f, Normal/Aggressive -> 1f).
+	inline int ComputeMatchedOnlineDelayFrames(const DelayPolicyConfig& onlinePolicy,
+	                                           std::optional<int> lastOnlineDelayFrames = std::nullopt) noexcept
+	{
+		if (onlinePolicy.mode == DelayMode::Fixed)
+			return std::clamp<int>(onlinePolicy.fixedFrames, kMinInputDelayFrames, kMaxInputDelayFrames);
+
+		if (lastOnlineDelayFrames.has_value())
+			return std::clamp<int>(*lastOnlineDelayFrames, kMinInputDelayFrames, kMaxInputDelayFrames);
+
+		return (onlinePolicy.profile == AutoDelayProfile::Smooth) ? 2 : 1;
+	}
+
+	// Computes live offline input delay frames (0..6).
+	// Strictly returns 0 whenever disabled OR whenever any online / rollback / replay state is active.
+	inline int ComputeEffectiveOfflineDelayFrames(const OfflineDelayPolicyConfig& offlinePolicy,
+	                                              const DelayPolicyConfig& onlinePolicy,
+	                                              std::optional<int> lastOnlineDelayFrames,
+	                                              const OfflineDelayRuntimeState& runtime) noexcept
+	{
+		if (!offlinePolicy.enabled || runtime.IsOnlineSuppressed())
+			return 0;
+
+		if (offlinePolicy.matchOnlineDelay)
+			return ComputeMatchedOnlineDelayFrames(onlinePolicy, lastOnlineDelayFrames);
+
+		return std::clamp<int>(offlinePolicy.explicitFrames, kMinInputDelayFrames, kMaxInputDelayFrames);
+	}
+
+	// BrawlOnline-compatible input-delay.json payload classification (supports online delay,
+	// offlineDelay alone, or both together without disturbing an active online match).
+	struct InputDelayIpcDecision
+	{
+		bool valid = false;
+		bool hasOnlineSetting = false;
+		DelayPolicyConfig onlinePolicy{};
+		bool hasOfflineSetting = false;
+		OfflineDelayPolicyConfig offlinePolicy{};
+	};
+
+	inline InputDelayIpcDecision ParseInputDelayIpcValues(
+		std::optional<int> rawInputDelaySetting,
+		std::optional<int> rawOfflineDelayFrames,
+		std::optional<bool> rawMatchOfflineDelay) noexcept
+	{
+		InputDelayIpcDecision out{};
+		if (rawInputDelaySetting.has_value())
+		{
+			const int s = *rawInputDelaySetting;
+			// BrawlOnline encoding: -3 -> Fixed 0f, -2 -> Auto Smooth, -1 -> Auto Aggressive,
+			// 0 -> Auto Normal, 1..6 -> Fixed N frames (also clamp 7..9 -> 6f).
+			if (s == -3)
+			{
+				out.hasOnlineSetting = true;
+				out.onlinePolicy.mode = DelayMode::Fixed;
+				out.onlinePolicy.fixedFrames = 0;
+			}
+			else if (s == -2)
+			{
+				out.hasOnlineSetting = true;
+				out.onlinePolicy.mode = DelayMode::Auto;
+				out.onlinePolicy.profile = AutoDelayProfile::Smooth;
+			}
+			else if (s == -1)
+			{
+				out.hasOnlineSetting = true;
+				out.onlinePolicy.mode = DelayMode::Auto;
+				out.onlinePolicy.profile = AutoDelayProfile::Aggressive;
+			}
+			else if (s == 0)
+			{
+				out.hasOnlineSetting = true;
+				out.onlinePolicy.mode = DelayMode::Auto;
+				out.onlinePolicy.profile = AutoDelayProfile::Normal;
+			}
+			else if (s >= 1 && s <= 9)
+			{
+				out.hasOnlineSetting = true;
+				out.onlinePolicy.mode = DelayMode::Fixed;
+				out.onlinePolicy.fixedFrames = std::clamp<int>(s, kMinInputDelayFrames, kMaxInputDelayFrames);
+			}
+			else
+			{
+				return out;
+			}
+		}
+
+		if (rawMatchOfflineDelay.has_value())
+		{
+			out.hasOfflineSetting = true;
+			out.offlinePolicy.enabled = *rawMatchOfflineDelay;
+			out.offlinePolicy.matchOnlineDelay = *rawMatchOfflineDelay;
+			out.offlinePolicy.explicitFrames = 0;
+		}
+		if (rawOfflineDelayFrames.has_value())
+		{
+			const int f = *rawOfflineDelayFrames;
+			if (f < 0 || f > 9)
+				return InputDelayIpcDecision{};
+			const int clamped = std::clamp<int>(f, kMinInputDelayFrames, kMaxInputDelayFrames);
+			out.hasOfflineSetting = true;
+			out.offlinePolicy.enabled = (clamped > 0);
+			out.offlinePolicy.matchOnlineDelay = false;
+			out.offlinePolicy.explicitFrames = clamped;
+		}
+
+		out.valid = out.hasOnlineSetting || out.hasOfflineSetting;
+		return out;
+	}
+
+	// Deterministic, zero-allocation local/offline input delay ring buffer.
+	// - Exact fast-path zero overhead when delayFrames == 0 (single branch, returns sample untouched).
+	// - Supports both exact frame-stepped advancement (TakeAtFrame) and BrawlOnline's monotonic
+	//   nearest-neighbor timestamp lookup (TakeAtTick, preventing jitter frame-skip/double-emit).
+	// - Resets cleanly on clock rewind (boot/savestate) or stale polling gap.
+	template <typename T, size_t Capacity = 512u>
+	class OfflineInputDelayRing
+	{
+	public:
+		static_assert(Capacity >= 16u, "OfflineInputDelayRing capacity must cover >= 6 frames");
+
+		struct TakeResult
+		{
+			T sample{};
+			uint64_t sampleSeq = 0u;
+			bool advanced = true;
+		};
+
+		TakeResult TakeAtTick(uint64_t nowTicks,
+		                      uint32_t delayFrames,
+		                      uint64_t ticksPerFrame,
+		                      uint64_t staleTicks,
+		                      const T& sample) noexcept
+		{
+			if (delayFrames == 0u || ticksPerFrame == 0u)
+			{
+				if (m_count != 0u)
+					Clear();
+				return TakeResult{ sample, ++m_seqGen, true };
+			}
+
+			const uint32_t clampedFrames =
+				std::min<uint32_t>(delayFrames, static_cast<uint32_t>(kMaxInputDelayFrames));
+			const uint64_t delayTicks = static_cast<uint64_t>(clampedFrames) * ticksPerFrame;
+
+			if (m_count != 0u)
+			{
+				const uint64_t lastTicks = At(m_count - 1u).ticks;
+				if (lastTicks > nowTicks || (staleTicks > 0u && (nowTicks - lastTicks) > staleTicks))
+					Clear();
+			}
+
+			if (m_count == Capacity)
+				PopOldest();
+
+			const uint64_t seq = ++m_seqGen;
+			At(m_count++) = Entry{ nowTicks, seq, sample };
+
+			if (nowTicks >= delayTicks)
+			{
+				const uint64_t target = nowTicks - delayTicks;
+				while (m_count > 1u && At(1u).ticks <= target)
+					PopOldest();
+				// Nearest-neighbor selection (BrawlOnline bug #638 fix):
+				// if the next sample is strictly closer to `now - delay` than At(0),
+				// advance to it monotonically so jitter never skips/doubles frames.
+				if (m_count > 1u && At(0u).ticks <= target &&
+				    (At(1u).ticks - target) < (target - At(0u).ticks))
+				{
+					PopOldest();
+				}
+			}
+
+			const Entry& chosen = At(0u);
+			const bool advanced = (!m_hasEmitted || chosen.seq != m_lastEmittedSeq);
+			m_hasEmitted = true;
+			m_lastEmittedSeq = chosen.seq;
+			return TakeResult{ chosen.sample, chosen.seq, advanced };
+		}
+
+		TakeResult TakeAtFrame(uint64_t frameIndex, uint32_t delayFrames, const T& sample) noexcept
+		{
+			return TakeAtTick(frameIndex, delayFrames, 1ull, 30ull, sample);
+		}
+
+		void Clear() noexcept
+		{
+			m_head = 0u;
+			m_count = 0u;
+			m_hasEmitted = false;
+			m_lastEmittedSeq = 0u;
+		}
+
+		size_t Count() const noexcept { return m_count; }
+
+	private:
+		struct Entry
+		{
+			uint64_t ticks = 0u;
+			uint64_t seq = 0u;
+			T sample{};
+		};
+
+		Entry& At(size_t idx) noexcept { return m_ring[(m_head + idx) % Capacity]; }
+		const Entry& At(size_t idx) const noexcept { return m_ring[(m_head + idx) % Capacity]; }
+
+		void PopOldest() noexcept
+		{
+			m_head = (m_head + 1u) % Capacity;
+			--m_count;
+		}
+
+		std::array<Entry, Capacity> m_ring{};
+		size_t m_head = 0u;
+		size_t m_count = 0u;
+		uint64_t m_seqGen = 0u;
+		uint64_t m_lastEmittedSeq = 0u;
+		bool m_hasEmitted = false;
+	};
+
+	struct OfflineDigitalAnalogSample
+	{
+		uint32_t hold = 0u;
+		float lx = 0.0f;
+		float ly = 0.0f;
+		float rx = 0.0f;
+		float ry = 0.0f;
+	};
+
+	struct OfflineGcPadSample
+	{
+		bool connected = false;
+		uint16_t buttons = 0u;
+		uint8_t stickX = 128u;
+		uint8_t stickY = 128u;
+		uint8_t cStickX = 128u;
+		uint8_t cStickY = 128u;
+		uint8_t triggerL = 0u;
+		uint8_t triggerR = 0u;
+	};
+
+	// Zero-heap-allocation controller bank for offline input delay across VPAD (2), KPAD (4), and GC (4).
+	// Preserves exact zero-overhead bypass when delayFrames == 0 and guarantees coherent VPAD/KPAD
+	// edge-triggered (trig/release) masks when delayFrames > 0.
+	class OfflineInputDelayControllerBank
+	{
+	public:
+		// 60 Hz video field period in microseconds (16,667 us) and 500 ms stale reset threshold.
+		static constexpr uint64_t kDefaultFramePeriodUs = 16667ull;
+		static constexpr uint64_t kDefaultStaleGapUs = 500000ull;
+
+		void ResetAll() noexcept
+		{
+			for (auto& ch : m_vpad)
+				ch.Reset();
+			for (auto& ch : m_kpad)
+				ch.Reset();
+			for (auto& p : m_gc)
+				p.Clear();
+		}
+
+		bool ApplyVpad(int channel,
+		               uint32_t delayFrames,
+		               uint64_t nowUs,
+		               uint32_t& hold,
+		               uint32_t& trig,
+		               uint32_t& release,
+		               float& lx,
+		               float& ly,
+		               float& rx,
+		               float& ry,
+		               uint64_t framePeriodUs = kDefaultFramePeriodUs) noexcept
+		{
+			if (delayFrames == 0u || channel < 0 || channel >= static_cast<int>(m_vpad.size()))
+			{
+				if (channel >= 0 && channel < static_cast<int>(m_vpad.size()) && m_vpad[channel].ring.Count() != 0u)
+					m_vpad[channel].Reset();
+				return false;
+			}
+			return m_vpad[channel].Apply(delayFrames, nowUs, framePeriodUs, hold, trig, release, lx, ly, rx, ry);
+		}
+
+		bool ApplyKpad(int channel,
+		               uint32_t delayFrames,
+		               uint64_t nowUs,
+		               uint32_t& hold,
+		               uint32_t& trig,
+		               uint32_t& release,
+		               float& lx,
+		               float& ly,
+		               float& rx,
+		               float& ry,
+		               uint64_t framePeriodUs = kDefaultFramePeriodUs) noexcept
+		{
+			if (delayFrames == 0u || channel < 0 || channel >= static_cast<int>(m_kpad.size()))
+			{
+				if (channel >= 0 && channel < static_cast<int>(m_kpad.size()) && m_kpad[channel].ring.Count() != 0u)
+					m_kpad[channel].Reset();
+				return false;
+			}
+			return m_kpad[channel].Apply(delayFrames, nowUs, framePeriodUs, hold, trig, release, lx, ly, rx, ry);
+		}
+
+		bool ApplyGcPort(int port,
+		                 uint32_t delayFrames,
+		                 uint64_t nowUs,
+		                 OfflineGcPadSample& pad,
+		                 uint64_t framePeriodUs = kDefaultFramePeriodUs) noexcept
+		{
+			if (port < 0 || port >= static_cast<int>(m_gc.size()))
+				return false;
+			if (delayFrames == 0u || !pad.connected)
+			{
+				if (m_gc[port].Count() != 0u)
+					m_gc[port].Clear();
+				return false;
+			}
+			const auto res = m_gc[port].TakeAtTick(nowUs, delayFrames, framePeriodUs, kDefaultStaleGapUs, pad);
+			pad = res.sample;
+			pad.connected = true;
+			return true;
+		}
+
+	private:
+		struct ChannelDelayState
+		{
+			OfflineInputDelayRing<OfflineDigitalAnalogSample, 512u> ring{};
+			uint32_t prevEmittedHold = 0u;
+			bool hasPrevEmitted = false;
+
+			void Reset() noexcept
+			{
+				ring.Clear();
+				prevEmittedHold = 0u;
+				hasPrevEmitted = false;
+			}
+
+			bool Apply(uint32_t delayFrames,
+			           uint64_t nowUs,
+			           uint64_t framePeriodUs,
+			           uint32_t& hold,
+			           uint32_t& trig,
+			           uint32_t& release,
+			           float& lx,
+			           float& ly,
+			           float& rx,
+			           float& ry) noexcept
+			{
+				const OfflineDigitalAnalogSample live{ hold, lx, ly, rx, ry };
+				const auto res = ring.TakeAtTick(nowUs, delayFrames, framePeriodUs, kDefaultStaleGapUs, live);
+				hold = res.sample.hold;
+				lx = res.sample.lx;
+				ly = res.sample.ly;
+				rx = res.sample.rx;
+				ry = res.sample.ry;
+				if (!res.advanced)
+				{
+					trig = 0u;
+					release = 0u;
+				}
+				else
+				{
+					const uint32_t prev = hasPrevEmitted ? prevEmittedHold : 0u;
+					trig = hold & ~prev;
+					release = prev & ~hold;
+					prevEmittedHold = hold;
+					hasPrevEmitted = true;
+				}
+				return true;
+			}
+		};
+
+		std::array<ChannelDelayState, 2> m_vpad{};
+		std::array<ChannelDelayState, 4> m_kpad{};
+		std::array<OfflineInputDelayRing<OfflineGcPadSample, 512u>, 4> m_gc{};
+	};
+
+	// ---- BrawlOnline-Aligned 2v2 Teams Room Stage Banning Plumbing ----
+	// Resolves deterministic Team Red (side 0) vs Team Blue (side 1) captains & observer roles
+	// from any 4-player 2v2 room seat layout, plus a 18-byte little-endian "S4T2" sync codec
+	// so all 4 players (both captains + both non-captain teammates) stay 100% synced.
+	struct Teams2v2SeatInput
+	{
+		bool active = false;
+		uint8_t team = 0xFFu; // 0=Red, 1=Blue, 2=Green
+	};
+
+	enum class Teams2v2Role : uint8_t
+	{
+		None = 0,
+		CaptainActiveTurn = 1,  // Active side's captain: may submit strikes/bans/picks now
+		CaptainWaitingTurn = 2, // Other side's captain: waiting for opponent captain
+		ObserverTeammate = 3,   // Non-captain teammate observing own captain (or opponent)
+		ObserverOpponent = 4,   // Non-captain on opposing team observing live state
+	};
+
+	struct Teams2v2StageStrikePlan
+	{
+		bool valid = false;
+		bool allowTeammateSharedPress = false; // false = Team Captain authority; true = BrawlOnline shared-press
+		std::array<uint8_t, 2> teamColor{ 0u, 1u };
+		std::array<uint8_t, 2> captainSlot{ 0u, 1u };
+		std::array<std::array<uint8_t, 2>, 2> memberSlots{ { { 0u, 2u }, { 1u, 3u } } };
+		std::array<uint8_t, 4> sideOfSlot{ 0xFFu, 0xFFu, 0xFFu, 0xFFu };
+
+		int SideOfSlot(int slot) const noexcept
+		{
+			if (!valid || slot < 0 || slot >= 4)
+				return -1;
+			const uint8_t s = sideOfSlot[static_cast<size_t>(slot)];
+			return (s < 2u) ? static_cast<int>(s) : -1;
+		}
+
+		bool IsCaptain(int slot) const noexcept
+		{
+			const int side = SideOfSlot(slot);
+			return side >= 0 && captainSlot[static_cast<size_t>(side)] == static_cast<uint8_t>(slot);
+		}
+
+		uint8_t CaptainSlotForSide(uint8_t side) const noexcept
+		{
+			return (valid && side < 2u) ? captainSlot[side] : 0xFFu;
+		}
+
+		int PartnerSlotOf(int slot) const noexcept
+		{
+			const int side = SideOfSlot(slot);
+			if (side < 0)
+				return -1;
+			const auto& members = memberSlots[static_cast<size_t>(side)];
+			if (members[0] == static_cast<uint8_t>(slot))
+				return static_cast<int>(members[1]);
+			if (members[1] == static_cast<uint8_t>(slot))
+				return static_cast<int>(members[0]);
+			return -1;
+		}
+
+		bool CanSlotActForSide(int slot, uint8_t activeTurnSide) const noexcept
+		{
+			if (!valid || activeTurnSide >= 2u)
+				return false;
+			const int side = SideOfSlot(slot);
+			if (side != static_cast<int>(activeTurnSide))
+				return false;
+			if (allowTeammateSharedPress)
+				return true;
+			return captainSlot[activeTurnSide] == static_cast<uint8_t>(slot);
+		}
+
+		Teams2v2Role RoleForSlot(int slot, uint8_t activeTurnSide) const noexcept
+		{
+			if (!valid || activeTurnSide >= 2u)
+				return Teams2v2Role::None;
+			const int side = SideOfSlot(slot);
+			if (side < 0)
+				return Teams2v2Role::None;
+			const bool isMySide = (side == static_cast<int>(activeTurnSide));
+			if (CanSlotActForSide(slot, activeTurnSide))
+				return Teams2v2Role::CaptainActiveTurn;
+			if (IsCaptain(slot))
+				return Teams2v2Role::CaptainWaitingTurn;
+			return isMySide ? Teams2v2Role::ObserverTeammate : Teams2v2Role::ObserverOpponent;
+		}
+
+		uint8_t TeamMaskForSide(uint8_t side) const noexcept
+		{
+			if (!valid || side >= 2u)
+				return 0u;
+			uint8_t mask = 0u;
+			for (uint8_t s : memberSlots[side])
+			{
+				if (s < 4u)
+					mask |= static_cast<uint8_t>(1u << s);
+			}
+			return mask;
+		}
+
+		const char* TeamLabelForSide(uint8_t side) const noexcept
+		{
+			if (!valid || side >= 2u)
+				return (side == 1u) ? "Team Blue" : "Team Red";
+			switch (teamColor[side])
+			{
+			case 0u:  return "Team Red";
+			case 1u:  return "Team Blue";
+			case 2u:  return "Team Green";
+			default:  return (side == 1u) ? "Team Blue" : "Team Red";
+			}
+		}
+
+		std::string FormatStatusPrompt(int localSlot,
+		                               uint8_t activeTurnSide,
+		                               bool isBan,
+		                               bool isPick,
+		                               uint8_t count) const
+		{
+			if (!valid || activeTurnSide >= 2u)
+				return "Stage Select";
+			const char* teamLabel = TeamLabelForSide(activeTurnSide);
+			const Teams2v2Role role = RoleForSlot(localSlot, activeTurnSide);
+			const char* verb = isPick ? "Pick stage" : (isBan ? "Ban" : "Strike");
+			if (role == Teams2v2Role::CaptainActiveTurn)
+			{
+				if (isPick)
+					return std::string(teamLabel) + " Captain: Pick stage";
+				return std::string(teamLabel) + " Captain: " + verb + " " + std::to_string(count);
+			}
+			if (isPick)
+				return std::string("Waiting for ") + teamLabel + " Captain to pick";
+			return std::string("Waiting for ") + teamLabel + " Captain to " +
+			       (isBan ? "ban " : "strike ") + std::to_string(count);
+		}
+	};
+
+	// Builds a deterministic 2v2 Teams stage-strike plan when exact 4 seats form 2 teams of 2.
+	// Side 0 is always the team containing the lowest active slot (or Team Red when Red/Blue exist
+	// with equal priority; lowest slot tie-break matches BrawlOnline SetTicket::members).
+	inline Teams2v2StageStrikePlan ResolveTeams2v2StageStrikePlan(
+		const std::array<Teams2v2SeatInput, 4>& seats,
+		std::array<uint8_t, 2> explicitCaptainSlots = { 0xFFu, 0xFFu },
+		bool allowTeammateSharedPress = false) noexcept
+	{
+		Teams2v2StageStrikePlan plan{};
+		std::array<std::vector<uint8_t>, 3> colorMembers{};
+		size_t activeCount = 0u;
+		for (uint8_t slot = 0u; slot < 4u; ++slot)
+		{
+			if (!seats[slot].active)
+				continue;
+			if (seats[slot].team >= 3u)
+				return plan;
+			++activeCount;
+			colorMembers[seats[slot].team].push_back(slot);
+		}
+		if (activeCount != 4u)
+			return plan;
+
+		std::array<uint8_t, 2> activeColors{ 0xFFu, 0xFFu };
+		size_t foundColors = 0u;
+		for (uint8_t c = 0u; c < 3u; ++c)
+		{
+			if (colorMembers[c].empty())
+				continue;
+			if (colorMembers[c].size() != 2u || foundColors >= 2u)
+				return plan;
+			activeColors[foundColors++] = c;
+		}
+		if (foundColors != 2u)
+			return plan;
+
+		// Order sides canonically: prefer Team Red (color 0) as Side 0 when Red & Blue play;
+		// otherwise order by lowest member slot (BrawlOnline SetTicket rule).
+		uint8_t side0Color = activeColors[0];
+		uint8_t side1Color = activeColors[1];
+		if (!(side0Color == 0u && side1Color == 1u))
+		{
+			if (colorMembers[side1Color][0] < colorMembers[side0Color][0])
+				std::swap(side0Color, side1Color);
+		}
+
+		plan.valid = true;
+		plan.allowTeammateSharedPress = allowTeammateSharedPress;
+		plan.teamColor = { side0Color, side1Color };
+		plan.memberSlots[0] = { colorMembers[side0Color][0], colorMembers[side0Color][1] };
+		plan.memberSlots[1] = { colorMembers[side1Color][0], colorMembers[side1Color][1] };
+		for (uint8_t side = 0u; side < 2u; ++side)
+		{
+			const uint8_t m0 = plan.memberSlots[side][0];
+			const uint8_t m1 = plan.memberSlots[side][1];
+			plan.sideOfSlot[m0] = side;
+			plan.sideOfSlot[m1] = side;
+			const uint8_t reqCap = explicitCaptainSlots[side];
+			plan.captainSlot[side] = (reqCap == m0 || reqCap == m1) ? reqCap : m0;
+		}
+		return plan;
+	}
+
+	// Compact 18-byte little-endian network sync packet ("S4T2") forwarded over
+	// GameSetupAction (kStageStrike / kStageBan / kStagePick) so all 4 players in a
+	// 2v2 Teams Room stay 100% synced on captain strikes, bans, picks, and decisions.
+	inline constexpr size_t kTeams2v2StageSyncPacketBytes = 18u;
+	inline constexpr uint8_t kTeams2v2SyncFlagIs2v2 = 1u << 0;
+	inline constexpr uint8_t kTeams2v2SyncFlagIsOmega = 1u << 1;
+	inline constexpr uint8_t kTeams2v2SyncFlagIsPick = 1u << 2;
+	inline constexpr uint8_t kTeams2v2SyncFlagIsDecision = 1u << 3;
+	inline constexpr uint8_t kTeams2v2SyncFlagIsBan = 1u << 4;
+
+	struct Teams2v2StageSyncPacket
+	{
+		uint8_t version = 1u;
+		uint8_t flags = kTeams2v2SyncFlagIs2v2;
+		uint8_t gameNumber = 1u;
+		uint8_t stepIndex = 0u;
+		uint8_t actorSlot = 0u;   // 0..3
+		uint8_t actorSide = 0u;   // 0=Side0/Red, 1=Side1/Blue
+		uint16_t stageId = 0xFFFFu;
+		std::array<uint8_t, 2> captainSlots{ 0u, 1u };
+		std::array<uint8_t, 2> teamMasks{ 0x05u, 0x0Au };
+		uint16_t actionSequence = 0u;
+	};
+
+	inline bool EncodeTeams2v2StageSyncPacket(const Teams2v2StageSyncPacket& pkt,
+	                                          std::array<uint8_t, kTeams2v2StageSyncPacketBytes>& out) noexcept
+	{
+		if (pkt.version != 1u || pkt.actorSlot >= 4u || pkt.actorSide >= 2u ||
+		    pkt.captainSlots[0] >= 4u || pkt.captainSlots[1] >= 4u)
+		{
+			return false;
+		}
+		out[0] = 'S';
+		out[1] = '4';
+		out[2] = 'T';
+		out[3] = '2';
+		out[4] = pkt.version;
+		out[5] = pkt.flags;
+		out[6] = pkt.gameNumber;
+		out[7] = pkt.stepIndex;
+		out[8] = pkt.actorSlot;
+		out[9] = pkt.actorSide;
+		out[10] = static_cast<uint8_t>(pkt.stageId & 0xFFu);
+		out[11] = static_cast<uint8_t>((pkt.stageId >> 8u) & 0xFFu);
+		out[12] = pkt.captainSlots[0];
+		out[13] = pkt.captainSlots[1];
+		out[14] = pkt.teamMasks[0];
+		out[15] = pkt.teamMasks[1];
+		out[16] = static_cast<uint8_t>(pkt.actionSequence & 0xFFu);
+		out[17] = static_cast<uint8_t>((pkt.actionSequence >> 8u) & 0xFFu);
+		return true;
+	}
+
+	inline bool DecodeTeams2v2StageSyncPacket(const uint8_t* data,
+	                                          size_t len,
+	                                          Teams2v2StageSyncPacket& out) noexcept
+	{
+		if (!data || len < kTeams2v2StageSyncPacketBytes)
+			return false;
+		if (data[0] != 'S' || data[1] != '4' || data[2] != 'T' || data[3] != '2')
+			return false;
+		if (data[4] != 1u)
+			return false;
+		if (data[8] >= 4u || data[9] >= 2u || data[12] >= 4u || data[13] >= 4u)
+			return false;
+		out = Teams2v2StageSyncPacket{};
+		out.version = data[4];
+		out.flags = data[5];
+		out.gameNumber = data[6];
+		out.stepIndex = data[7];
+		out.actorSlot = data[8];
+		out.actorSide = data[9];
+		out.stageId = static_cast<uint16_t>(data[10]) | (static_cast<uint16_t>(data[11]) << 8u);
+		out.captainSlots[0] = data[12];
+		out.captainSlots[1] = data[13];
+		out.teamMasks[0] = data[14];
+		out.teamMasks[1] = data[15];
+		out.actionSequence = static_cast<uint16_t>(data[16]) | (static_cast<uint16_t>(data[17]) << 8u);
+		return true;
+	}
 } // namespace ForGloryOnline

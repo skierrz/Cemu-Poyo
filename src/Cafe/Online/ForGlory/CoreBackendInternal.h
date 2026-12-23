@@ -285,6 +285,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 		uint16_t decidedStage = 0xFFFFu;
 		std::chrono::steady_clock::time_point stepStartSteady{};
 		uint8_t stepTimeoutSeconds = 25u;
+		Teams2v2StageStrikePlan teamsPlan{};
+		uint16_t syncSeq = 0u;
 	};
 
 	// ---- Shared global state (defined in CoreBackendMatchmaking.cpp / MmSocket / Transport / Features) ----
@@ -349,6 +351,10 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern std::string g_lastIpcReqId;
 	extern std::string g_lastIpcStatus;
 	extern std::string g_lastIpcMsg;
+	extern std::string g_lastDelayIpcReqId;
+	extern OfflineDelayPolicyConfig g_offlineDelayPolicy;
+	extern std::optional<int> g_lastOnlineDelayFrames;
+	extern OfflineDelayChangedFn g_offlineDelayChangedCb;
 
 	extern LocalStageSetupState g_stage;
 	extern uint64_t g_chatSerial;
@@ -385,6 +391,12 @@ namespace ForGloryOnline::CoreBackend::Detail
 
 	void WriteGameStatusLocked(bool force);
 	void PollJoinRoomIpcLocked(bool force);
+	void PollInputDelayIpcLocked(bool force);
+	OfflineDelayRuntimeState CurrentOfflineDelayRuntimeLocked() noexcept;
+	void NotifyOfflineDelayPolicyChangedLocked(OfflineDelayChangedFn& cbOut,
+	                                           OfflineDelayPolicyConfig& offlineOut,
+	                                           DelayPolicyConfig& onlineOut,
+	                                           std::optional<int>& lastOnlineOut) noexcept;
 
 	void RebuildStageStepLocked();
 	BrawlOnlineCore::StageSetupView BuildStageViewLocked();

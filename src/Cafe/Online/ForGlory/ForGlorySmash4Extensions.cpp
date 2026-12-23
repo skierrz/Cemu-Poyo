@@ -8,11 +8,13 @@
 #include "Cafe/OS/RPL/rpl.h"
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
+#include "Cafe/Online/ForGlory/ForGlorySmash4HostAdapter.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/Rollback/Rollback.h"
 #include "Cemu/Logging/CemuLogging.h"
 #include "config/ActiveSettings.h"
 
+#include "smash4_online/game_setup_session.h"
 #include "smash4_online/host.h"
 #include "smash4_online/mii_sync.h"
 #include "smash4_online/mii_trophy_ffl.h"
@@ -142,19 +144,29 @@ namespace ForGloryOnline::Extensions
 			: public smash4_online::ISmash4Host
 			, public smash4_online::IGuestMemHost
 			, public smash4_online::IHookHost
-			, public smash4_online::IVfsHost
-			, public smash4_online::IOverlayHost
 			, public smash4_online::INetHost
 			, public smash4_online::IRollbackHost
 		{
 		public:
+			ExtensionsHost()
+			{
+				m_vfsHost.BindCemuRuntimeDefaults();
+				m_overlayHost.BindCemuRuntimeDefaults();
+			}
+
 			void Configure(const std::filesystem::path& onlineDir,
 			               const std::array<uint8_t, 32>& manifestSha256)
 			{
 				m_onlineDir = onlineDir;
 				m_manifestSha256 = manifestSha256;
 				m_nonVanillaMod = smash4_online::derive_non_vanilla_mod_active(manifestSha256);
+				m_vfsHost.BindCemuRuntimeDefaults();
+				m_vfsHost.ConfigurePaths(onlineDir);
+				m_overlayHost.BindCemuRuntimeDefaults();
 			}
+
+			HostAdapter::CemuVfsHost& VfsHost() noexcept { return m_vfsHost; }
+			HostAdapter::CemuOverlayHost& OverlayHost() noexcept { return m_overlayHost; }
 
 			bool AllocateScratch() noexcept
 			{
@@ -207,8 +219,8 @@ namespace ForGloryOnline::Extensions
 			const char* engine_name() const noexcept override { return "cemu-poyo"; }
 			smash4_online::IGuestMemHost& mem() noexcept override { return *this; }
 			smash4_online::IHookHost& hooks() noexcept override { return *this; }
-			smash4_online::IVfsHost& vfs() noexcept override { return *this; }
-			smash4_online::IOverlayHost& overlay() noexcept override { return *this; }
+			smash4_online::IVfsHost& vfs() noexcept override { return m_vfsHost; }
+			smash4_online::IOverlayHost& overlay() noexcept override { return m_overlayHost; }
 			smash4_online::INetHost& net() noexcept override { return *this; }
 			smash4_online::IRollbackHost& rollback() noexcept override { return *this; }
 			const char* get_env_4glory(const char* suffix) const noexcept override { return LookupEnv4Glory(suffix); }
@@ -330,130 +342,6 @@ namespace ForGloryOnline::Extensions
 				PoyoBridge::CallOriginal(poyoCtx);
 			}
 
-			// ---- IVfsHost ----
-			bool read_whole(std::string_view vfsPath, std::vector<uint8_t>& out, size_t maxBytes) const override
-			{
-				out.clear();
-				if (vfsPath.empty() || maxBytes == 0u ||
-				    vfsPath.find("..") != std::string_view::npos ||
-				    vfsPath.find('\0') != std::string_view::npos)
-				{
-					return false;
-				}
-				const std::string pathStr(vfsPath);
-				sint32 fscStatus = FSC_STATUS_UNDEFINED;
-				FSCVirtualFile* f = fsc_open(
-					pathStr.c_str(),
-					FSC_ACCESS_FLAG::OPEN_FILE | FSC_ACCESS_FLAG::READ_PERMISSION,
-					&fscStatus,
-					FSC_PRIORITY_MAX);
-				if (!f)
-					return false;
-				if (!fsc_isFile(f))
-				{
-					fsc_close(f);
-					return false;
-				}
-				const uint64_t fileSize = f->fscQueryValueU64(FSC_QUERY_SIZE);
-				if (fileSize == 0u || fileSize > static_cast<uint64_t>(maxBytes))
-				{
-					fsc_close(f);
-					return false;
-				}
-				out.resize(static_cast<size_t>(fileSize));
-				uint64_t got = 0u;
-				while (got < fileSize)
-				{
-					const uint32_t step = static_cast<uint32_t>(
-						std::min<uint64_t>(fileSize - got, 32ull * 1024ull * 1024ull));
-					const uint32_t n = fsc_readFile(f, out.data() + got, step);
-					if (n == 0u)
-					{
-						out.clear();
-						fsc_close(f);
-						return false;
-					}
-					got += n;
-				}
-				fsc_close(f);
-				return true;
-			}
-
-			bool read_slice(std::string_view vfsPath, uint64_t offset, uint32_t len, std::vector<uint8_t>& out) const override
-			{
-				out.clear();
-				if (vfsPath.empty() ||
-				    vfsPath.find("..") != std::string_view::npos ||
-				    vfsPath.find('\0') != std::string_view::npos)
-				{
-					return false;
-				}
-				const std::string pathStr(vfsPath);
-				sint32 fscStatus = FSC_STATUS_UNDEFINED;
-				FSCVirtualFile* f = fsc_open(
-					pathStr.c_str(),
-					FSC_ACCESS_FLAG::OPEN_FILE | FSC_ACCESS_FLAG::READ_PERMISSION,
-					&fscStatus,
-					FSC_PRIORITY_MAX);
-				if (!f)
-					return false;
-				if (!fsc_isFile(f))
-				{
-					fsc_close(f);
-					return false;
-				}
-				const uint64_t fileSize = f->fscQueryValueU64(FSC_QUERY_SIZE);
-				if (offset > fileSize || static_cast<uint64_t>(len) > (fileSize - offset))
-				{
-					fsc_close(f);
-					return false;
-				}
-				if (len == 0u)
-				{
-					fsc_close(f);
-					return true;
-				}
-				f->fscSetSeek(offset);
-				out.resize(len);
-				uint32_t got = 0u;
-				while (got < len)
-				{
-					const uint32_t step = std::min<uint32_t>(len - got, 32u * 1024u * 1024u);
-					const uint32_t n = fsc_readFile(f, out.data() + got, step);
-					if (n == 0u)
-					{
-						out.clear();
-						fsc_close(f);
-						return false;
-					}
-					got += n;
-				}
-				fsc_close(f);
-				return true;
-			}
-			bool detile_gx2_surface(const smash4_online::Gx2DetileParams&, const uint8_t*, size_t, uint8_t*, size_t) const noexcept override { return false; }
-			std::filesystem::path online_dir() const override { return m_onlineDir; }
-			std::filesystem::path replay_dir() const override { return m_onlineDir / "replays"; }
-			std::filesystem::path font_assets_dir() const override { return ActiveSettings::GetUserDataPath("4glory/fonts"); }
-
-			// ---- IOverlayHost ----
-			smash4_online::OverlayTextureId create_rgba_texture(uint32_t width, uint32_t height,
-			                                                    const uint8_t* straight_rgba8) override
-			{
-				if (!g_renderer || !straight_rgba8 || width == 0u || height == 0u)
-					return nullptr;
-				const size_t bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
-				std::vector<uint8> rgba(straight_rgba8, straight_rgba8 + bytes);
-				return reinterpret_cast<smash4_online::OverlayTextureId>(
-					g_renderer->GenerateTextureRGBA(rgba, Vector2i{ static_cast<int>(width), static_cast<int>(height) }));
-			}
-			void destroy_texture(smash4_online::OverlayTextureId tex) override
-			{
-				if (!tex || !g_renderer)
-					return;
-				g_renderer->DeleteTexture(reinterpret_cast<ImTextureID>(tex));
-			}
-
 			// ---- INetHost ----
 			uint64_t monotonic_now_ms() const noexcept override
 			{
@@ -470,8 +358,15 @@ namespace ForGloryOnline::Extensions
 			bool is_transport_connected() const noexcept override { return false; }
 			bool is_peer_disconnected() const noexcept override { return false; }
 			void poll_transport_only() override {}
-			bool send_setup_action(uint8_t, uint8_t, std::span<const uint8_t>, uint32_t) override { return false; }
-			size_t drain_setup_actions(std::vector<smash4_online::ReceivedSetupAction>&) override { return 0u; }
+			bool send_setup_action(uint8_t actionKind, uint8_t targetSlot,
+			                       std::span<const uint8_t> payload, uint32_t matchIndex) override
+			{
+				return CoreBackend::SendSetupAction(actionKind, targetSlot, payload.data(), payload.size(), matchIndex);
+			}
+			size_t drain_setup_actions(std::vector<smash4_online::ReceivedSetupAction>& out) override
+			{
+				return CoreBackend::DrainSetupActions(out);
+			}
 			void post_json_https_async(smash4_online::HttpPostRequest,
 			                           std::function<void(smash4_online::HttpPostResponse)> cb) override
 			{
@@ -510,6 +405,8 @@ namespace ForGloryOnline::Extensions
 			uint32_t active_local_gc_port() const noexcept override { return 0u; }
 
 		private:
+			HostAdapter::CemuVfsHost m_vfsHost;
+			HostAdapter::CemuOverlayHost m_overlayHost;
 			std::filesystem::path m_onlineDir;
 			std::array<uint8_t, 32> m_manifestSha256{};
 			bool m_nonVanillaMod = false;
@@ -725,13 +622,28 @@ namespace ForGloryOnline::Extensions
 			std::atomic<bool> pendingGpuRelease{ false };
 			std::atomic<bool> hasNativeFflRes{ false };
 			std::mutex rankedSssMtx;
+			Teams2v2StageStrikePlan teams2v2Plan{};
+			uint8_t teams2v2LocalSlot = 0u;
+			uint16_t teams2v2SyncSeq = 0u;
+			uint16_t teams2v2LastRxSeq = 0u;
+			std::array<smash4_online::stage_strike::RankedSssPlayerCardInput, 4> teams2v2Players{};
+
+			// Offline Input Delay state ("Match Online Delay", 0..6f, 0f fast-path default).
+			std::atomic<int> effectiveOfflineDelayFrames{ 0 };
+			std::atomic<bool> offlineDelayOnlineSuppressed{ false };
+			std::mutex offlineDelayMtx;
+			OfflineDelayPolicyConfig offlineDelayPolicy{};
+			DelayPolicyConfig cachedOnlineDelayPolicy{};
+			std::optional<int> cachedLastOnlineDelay{};
+			OfflineInputDelayControllerBank offlineDelayBank{};
+
 			std::mutex saveRestoreMtx;
 			std::unordered_map<const void*, PendingSaveRestore> pendingSaveRestores;
 			smash4_online::OverlayViewport lastViewport{};
 			std::mutex vpMtx;
 
 			ExtensionsState()
-				: vfsCache(host)
+				: vfsCache(host.VfsHost())
 				, saveUnlock(host)
 				, modRuleset(host)
 				, rankedSss(host, &vfsCache)
@@ -744,6 +656,83 @@ namespace ForGloryOnline::Extensions
 		{
 			static ExtensionsState s_state;
 			return s_state;
+		}
+
+		uint64_t SteadyNowUs() noexcept
+		{
+			return static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::microseconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count());
+		}
+
+		void RecomputeEffectiveOfflineDelayLocked(ExtensionsState& st) noexcept
+		{
+			OfflineDelayRuntimeState rt{};
+			rt.rollbackActive = Rollback::IsSessionRunning();
+			rt.inOnlineMenuOrRoom = st.offlineDelayOnlineSuppressed.load(std::memory_order_acquire);
+			const int frames = ComputeEffectiveOfflineDelayFrames(
+				st.offlineDelayPolicy, st.cachedOnlineDelayPolicy, st.cachedLastOnlineDelay, rt);
+			const int prev = st.effectiveOfflineDelayFrames.exchange(frames, std::memory_order_release);
+			if (frames == 0 && prev != 0)
+				st.offlineDelayBank.ResetAll();
+		}
+
+		void OnCoreBackendOfflineDelayChanged(const OfflineDelayPolicyConfig& offlinePol,
+		                                      const DelayPolicyConfig& onlinePol,
+		                                      std::optional<int> lastOnline) noexcept
+		{
+			auto& st = State();
+			std::lock_guard lk(st.offlineDelayMtx);
+			st.offlineDelayPolicy = offlinePol;
+			st.cachedOnlineDelayPolicy = onlinePol;
+			st.cachedLastOnlineDelay = lastOnline;
+			RecomputeEffectiveOfflineDelayLocked(st);
+		}
+
+		bool BroadcastTeams2v2SyncLocked(ExtensionsState& st,
+		                                 uint8_t actorSlot,
+		                                 uint8_t actorSide,
+		                                 uint16_t stageId,
+		                                 bool isBan,
+		                                 bool isPick,
+		                                 bool isOmega,
+		                                 bool isDecision,
+		                                 uint8_t gameNum,
+		                                 uint8_t stepIdx) noexcept
+		{
+			if (!st.teams2v2Plan.valid)
+				return false;
+			Teams2v2StageSyncPacket pkt{};
+			pkt.version = 1u;
+			pkt.flags = kTeams2v2SyncFlagIs2v2;
+			if (isOmega)
+				pkt.flags |= kTeams2v2SyncFlagIsOmega;
+			if (isPick)
+				pkt.flags |= kTeams2v2SyncFlagIsPick;
+			if (isBan)
+				pkt.flags |= kTeams2v2SyncFlagIsBan;
+			if (isDecision)
+				pkt.flags |= kTeams2v2SyncFlagIsDecision;
+			pkt.gameNumber = gameNum;
+			pkt.stepIndex = stepIdx;
+			pkt.actorSlot = actorSlot;
+			pkt.actorSide = actorSide;
+			pkt.stageId = stageId;
+			pkt.captainSlots = st.teams2v2Plan.captainSlot;
+			pkt.teamMasks = {
+				st.teams2v2Plan.TeamMaskForSide(0u),
+				st.teams2v2Plan.TeamMaskForSide(1u),
+			};
+			pkt.actionSequence = ++st.teams2v2SyncSeq;
+			std::array<uint8_t, kTeams2v2StageSyncPacketBytes> wire{};
+			if (!EncodeTeams2v2StageSyncPacket(pkt, wire))
+				return false;
+			const uint8_t kind = isPick
+				? static_cast<uint8_t>(smash4_online::GameSetupActionKind::kStagePick)
+				: (isBan
+					? static_cast<uint8_t>(smash4_online::GameSetupActionKind::kStageBan)
+					: static_cast<uint8_t>(smash4_online::GameSetupActionKind::kStageStrike));
+			return CoreBackend::SendSetupAction(kind, 0xFFu, wire.data(), wire.size(), gameNum);
 		}
 
 		std::array<uint8_t, 32> ResolveActiveManifestSha256Impl() noexcept
@@ -958,6 +947,28 @@ namespace ForGloryOnline::Extensions
 				trophyOk ? "ready (3 official Trophy heads from /vol/content)" : trophyErr);
 		}
 
+		// Resolve local/offline input delay policy (0..6f, default 0f when disabled, Match Online Delay parity).
+		{
+			const char* offEnv = LookupEnv4Glory("OFFLINE_INPUT_DELAY");
+			const char* matchEnv = LookupEnv4Glory("MATCH_OFFLINE_DELAY");
+			if (!matchEnv || !matchEnv[0])
+				matchEnv = LookupEnv4Glory("OFFLINE_MATCH_ONLINE_DELAY");
+			const auto offPol = ResolveOfflineDelayPolicy(
+				offEnv ? std::string_view(offEnv) : std::string_view{},
+				matchEnv ? std::string_view(matchEnv) : std::string_view{});
+			const auto onPol = CoreBackend::GetDelayPolicy();
+			{
+				std::lock_guard lk(st.offlineDelayMtx);
+				st.offlineDelayPolicy = offPol;
+				st.cachedOnlineDelayPolicy = onPol;
+				st.cachedLastOnlineDelay.reset();
+				st.offlineDelayBank.ResetAll();
+				RecomputeEffectiveOfflineDelayLocked(st);
+			}
+			CoreBackend::ConfigureOfflineDelayPolicy(offPol);
+			CoreBackend::SetOfflineDelayChangedCallback(&OnCoreBackendOfflineDelayChanged);
+		}
+
 		// Install RankedSssPlugin (its 6 unique hooks install on PoyoBridge; the 5 shared VAs
 		// delegate from Smash4StageSelect.cpp via TryHandleRankedSssHook when active).
 		{
@@ -967,8 +978,8 @@ namespace ForGloryOnline::Extensions
 
 		st.armed.store(true, std::memory_order_release);
 		cemuLog_log(LogType::Force,
-			"[ForGlory:Ext] Armed SaveUnlockPlugin + ModRulesetPlugin(active={}) + RankedSssPlugin (gcTriggerFix={})",
-			modRulesActive ? 1 : 0, gcPol.effective_enabled ? 1 : 0);
+			"[ForGlory:Ext] Armed SaveUnlockPlugin + ModRulesetPlugin(active={}) + RankedSssPlugin (gcTriggerFix={}, offlineDelay={}f)",
+			modRulesActive ? 1 : 0, gcPol.effective_enabled ? 1 : 0, GetEffectiveOfflineInputDelayFrames());
 	}
 
 	void Shutdown()
@@ -977,16 +988,28 @@ namespace ForGloryOnline::Extensions
 		// Clear armed BEFORE tearing down state so PrepareOverlay/RenderOverlay bail immediately.
 		if (!st.armed.exchange(false, std::memory_order_acq_rel))
 			return;
+		CoreBackend::SetOfflineDelayChangedCallback(nullptr);
+		{
+			std::lock_guard lk(st.offlineDelayMtx);
+			st.effectiveOfflineDelayFrames.store(0, std::memory_order_release);
+			st.offlineDelayOnlineSuppressed.store(false, std::memory_order_release);
+			st.offlineDelayBank.ResetAll();
+		}
 		for (const auto& vfsDb : st.mountedFflDbPaths)
 			(void)fsc_unmount(vfsDb, FSC_PRIORITY_PATCH);
 		st.mountedFflDbPaths.clear();
 		{
 			std::lock_guard lk(st.rankedSssMtx);
+			st.teams2v2Plan = Teams2v2StageStrikePlan{};
+			st.teams2v2LocalSlot = 0u;
+			st.teams2v2SyncSeq = 0u;
+			st.teams2v2LastRxSeq = 0u;
 			st.rankedSss.clear_strike_set();
 			st.rankedSss.uninstall_hooks();
 		}
 		// Never call g_renderer->DeleteTexture() off the Vulkan render thread:
 		// defer GPU texture release to ReleaseOverlayGpuResources() on the render thread.
+		st.host.OverlayHost().RequestDeferredReleaseAll();
 		st.pendingGpuRelease.store(true, std::memory_order_release);
 		st.miiTrophyFallback.shutdown();
 		st.modRuleset.uninstall_hooks();
@@ -1133,6 +1156,16 @@ namespace ForGloryOnline::Extensions
 			std::memcpy(restore.ptr + off, bytes.data(), bytes.size());
 	}
 
+	HostAdapter::CemuVfsHost& GetVfsHost() noexcept
+	{
+		return State().host.VfsHost();
+	}
+
+	HostAdapter::CemuOverlayHost& GetOverlayHost() noexcept
+	{
+		return State().host.OverlayHost();
+	}
+
 	bool IsRankedSssActive() noexcept
 	{
 		auto& st = State();
@@ -1159,6 +1192,10 @@ namespace ForGloryOnline::Extensions
 		if (!st.armed.load(std::memory_order_acquire))
 			return false;
 		std::lock_guard lk(st.rankedSssMtx);
+		st.teams2v2Plan = Teams2v2StageStrikePlan{};
+		st.teams2v2LocalSlot = localSide;
+		st.teams2v2SyncSeq = 0u;
+		st.teams2v2LastRxSeq = 0u;
 		st.rankedSss.set_online_engaged(true);
 		smash4_online::stage_strike::RankedSssPlayerCardInput p1{};
 		p1.port_index = 0u;
@@ -1183,12 +1220,244 @@ namespace ForGloryOnline::Extensions
 		return st.rankedSss.begin_strike_set(cfg, sessionSeed, localSide, false);
 	}
 
+	bool BeginRankedSssSet2v2(uint64_t sessionSeed,
+	                          uint8_t localSlot,
+	                          const Teams2v2StageStrikePlan& plan,
+	                          const std::array<smash4_online::stage_strike::RankedSssPlayerCardInput, 4>& players,
+	                          const smash4_online::stage_strike::RankedStageRulesetConfig* customCfg)
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire) || !plan.valid || localSlot >= 4u)
+			return false;
+		const int localSideInt = plan.SideOfSlot(static_cast<int>(localSlot));
+		if (localSideInt < 0 || localSideInt >= 2)
+			return false;
+
+		std::lock_guard lk(st.rankedSssMtx);
+		st.teams2v2Plan = plan;
+		st.teams2v2LocalSlot = localSlot;
+		st.teams2v2SyncSeq = 0u;
+		st.teams2v2LastRxSeq = 0u;
+		st.teams2v2Players = players;
+
+		st.rankedSss.set_online_engaged(true);
+		st.rankedSss.set_ranked_set(false);
+		auto buildTeamCard = [&](uint8_t side) {
+			smash4_online::stage_strike::RankedSssTeamCardInput tc{};
+			tc.is_2v2 = true;
+			tc.team_side = side;
+			tc.member_count = 2u;
+			const uint8_t m0 = plan.memberSlots[side][0];
+			const uint8_t m1 = plan.memberSlots[side][1];
+			tc.members[0] = players[m0];
+			tc.members[1] = players[m1];
+			tc.captain_member_index = (plan.captainSlot[side] == m1) ? 1u : 0u;
+			return tc;
+		};
+		st.rankedSss.set_team_card_inputs(
+			buildTeamCard(0u),
+			buildTeamCard(1u),
+			smash4_online::stage_strike::RankedOpponentVisibility::kFull);
+
+		auto cfg = customCfg
+			? *customCfg
+			: (st.modRuleset.is_overlay_active()
+				? st.modRuleset.config().to_ranked_stage_ruleset_config()
+				: smash4_online::stage_strike::RankedStageRulesetConfig::default_smash4_competitive());
+		cfg.is_2v2_teams = true;
+		cfg.team_captain_slot = plan.captainSlot;
+
+		const bool ok = st.rankedSss.begin_team_strike_set(
+			cfg,
+			sessionSeed,
+			localSlot,
+			static_cast<uint8_t>(localSideInt),
+			plan.captainSlot[0],
+			plan.captainSlot[1],
+			false);
+		if (ok)
+			CoreBackend::StageSetupConfigureTeams2v2(plan);
+		return ok;
+	}
+
+	bool IsRankedSss2v2TeamsActive() noexcept
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return false;
+		std::lock_guard lk(st.rankedSssMtx);
+		return st.teams2v2Plan.valid && st.rankedSss.is_active();
+	}
+
+	Teams2v2StageStrikePlan GetActiveTeams2v2Plan() noexcept
+	{
+		auto& st = State();
+		std::lock_guard lk(st.rankedSssMtx);
+		return st.teams2v2Plan;
+	}
+
+	bool CanLocalSlotActOnRankedSss() noexcept
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return false;
+		std::lock_guard lk(st.rankedSssMtx);
+		if (!st.rankedSss.is_active())
+			return false;
+		const auto snap = st.rankedSss.current_snapshot();
+		if (!snap.active || snap.stage_locked)
+			return false;
+		if (st.teams2v2Plan.valid)
+			return st.teams2v2Plan.CanSlotActForSide(static_cast<int>(st.teams2v2LocalSlot), snap.active_turn_side);
+		return snap.is_local_turn;
+	}
+
+	std::string FormatRankedSss2v2StatusLine() noexcept
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return {};
+		std::lock_guard lk(st.rankedSssMtx);
+		if (!st.teams2v2Plan.valid || !st.rankedSss.is_active())
+			return {};
+		const auto snap = st.rankedSss.current_snapshot();
+		if (snap.stage_locked)
+			return "Stage Selected!";
+		const bool isBan = (snap.phase == smash4_online::stage_strike::StageStrikePhase::kGame2PlusWinnerBan);
+		const bool isPick = (snap.phase == smash4_online::stage_strike::StageStrikePhase::kGame2PlusLoserPick);
+		const uint8_t rem = isBan ? snap.bans_remaining : snap.strikes_remaining_this_turn;
+		return st.teams2v2Plan.FormatStatusPrompt(
+			static_cast<int>(st.teams2v2LocalSlot), snap.active_turn_side, isBan, isPick, rem);
+	}
+
+	bool SubmitLocalRankedSss2v2Action(uint16_t stageId, bool isPick, bool isOmega)
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return false;
+		std::lock_guard lk(st.rankedSssMtx);
+		if (!st.teams2v2Plan.valid || !st.rankedSss.is_active())
+			return false;
+		const auto snap = st.rankedSss.current_snapshot();
+		if (!snap.active || snap.stage_locked || snap.active_turn_side >= 2u)
+			return false;
+		if (!st.teams2v2Plan.CanSlotActForSide(static_cast<int>(st.teams2v2LocalSlot), snap.active_turn_side))
+			return false;
+
+		const uint64_t nowMs = st.host.monotonic_now_ms();
+		auto& strike = st.rankedSss.strike_state();
+		const bool isBan = (snap.phase == smash4_online::stage_strike::StageStrikePhase::kGame2PlusWinnerBan);
+		smash4_online::stage_strike::StrikeRejectReason res =
+			smash4_online::stage_strike::StrikeRejectReason::kWrongPhase;
+		if (isPick || snap.phase == smash4_online::stage_strike::StageStrikePhase::kGame2PlusLoserPick)
+		{
+			res = strike.submit_pick_for_slot(st.teams2v2LocalSlot, snap.active_turn_side, stageId, isOmega, nowMs);
+		}
+		else if (isBan)
+		{
+			res = strike.submit_ban_for_slot(st.teams2v2LocalSlot, snap.active_turn_side, stageId, nowMs, isOmega);
+		}
+		else
+		{
+			res = strike.submit_strike_for_slot(st.teams2v2LocalSlot, snap.active_turn_side, stageId, nowMs, isOmega);
+		}
+		if (res != smash4_online::stage_strike::StrikeRejectReason::kOk)
+			return false;
+
+		const auto after = st.rankedSss.current_snapshot();
+		(void)BroadcastTeams2v2SyncLocked(
+			st,
+			st.teams2v2LocalSlot,
+			snap.active_turn_side,
+			stageId,
+			isBan,
+			isPick || snap.phase == smash4_online::stage_strike::StageStrikePhase::kGame2PlusLoserPick,
+			isOmega,
+			after.stage_locked,
+			snap.game_number,
+			static_cast<uint8_t>(snap.phase));
+		return true;
+	}
+
+	bool ApplyRemoteRankedSss2v2Sync(const Teams2v2StageSyncPacket& pkt)
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire) || (pkt.flags & kTeams2v2SyncFlagIs2v2) == 0u)
+			return false;
+		std::lock_guard lk(st.rankedSssMtx);
+		if (!st.teams2v2Plan.valid || !st.rankedSss.is_active())
+			return false;
+		if (pkt.captainSlots != st.teams2v2Plan.captainSlot)
+			return false;
+		if (pkt.actionSequence != 0u && pkt.actionSequence <= st.teams2v2LastRxSeq)
+			return false;
+		const auto snap = st.rankedSss.current_snapshot();
+		if (!snap.active || snap.stage_locked || snap.game_number != pkt.gameNumber)
+			return false;
+		if (pkt.actorSide != snap.active_turn_side)
+			return false;
+		if (!st.teams2v2Plan.CanSlotActForSide(static_cast<int>(pkt.actorSlot), pkt.actorSide))
+			return false;
+
+		const uint64_t nowMs = st.host.monotonic_now_ms();
+		const bool isOmega = (pkt.flags & kTeams2v2SyncFlagIsOmega) != 0u;
+		const bool isPick = (pkt.flags & kTeams2v2SyncFlagIsPick) != 0u;
+		const bool isBan = (pkt.flags & kTeams2v2SyncFlagIsBan) != 0u;
+		auto& strike = st.rankedSss.strike_state();
+		smash4_online::stage_strike::StrikeRejectReason res =
+			smash4_online::stage_strike::StrikeRejectReason::kWrongPhase;
+		if (isPick || snap.phase == smash4_online::stage_strike::StageStrikePhase::kGame2PlusLoserPick)
+			res = strike.submit_pick_for_slot(pkt.actorSlot, pkt.actorSide, pkt.stageId, isOmega, nowMs);
+		else if (isBan || snap.phase == smash4_online::stage_strike::StageStrikePhase::kGame2PlusWinnerBan)
+			res = strike.submit_ban_for_slot(pkt.actorSlot, pkt.actorSide, pkt.stageId, nowMs, isOmega);
+		else
+			res = strike.submit_strike_for_slot(pkt.actorSlot, pkt.actorSide, pkt.stageId, nowMs, isOmega);
+		if (res != smash4_online::stage_strike::StrikeRejectReason::kOk)
+			return false;
+
+		st.teams2v2LastRxSeq = pkt.actionSequence;
+		(void)CoreBackend::StageSetupApplySyncPacket(pkt);
+		return true;
+	}
+
+	size_t PumpTeams2v2StageSync()
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return 0u;
+		std::vector<smash4_online::ReceivedSetupAction> rx;
+		if (CoreBackend::DrainSetupActions(rx) == 0u)
+			return 0u;
+		size_t applied = 0u;
+		for (const auto& act : rx)
+		{
+			const bool isStageKind =
+				act.action_kind == static_cast<uint8_t>(smash4_online::GameSetupActionKind::kStageStrike) ||
+				act.action_kind == static_cast<uint8_t>(smash4_online::GameSetupActionKind::kStageBan) ||
+				act.action_kind == static_cast<uint8_t>(smash4_online::GameSetupActionKind::kStagePick);
+			if (!isStageKind)
+				continue;
+			Teams2v2StageSyncPacket pkt{};
+			if (!DecodeTeams2v2StageSyncPacket(act.payload.data(), act.payload.size(), pkt))
+				continue;
+			if (ApplyRemoteRankedSss2v2Sync(pkt))
+				++applied;
+			else if (CoreBackend::StageSetupApplySyncPacket(pkt))
+				++applied;
+		}
+		return applied;
+	}
+
 	void ClearRankedSssSet() noexcept
 	{
 		auto& st = State();
 		if (!st.armed.load(std::memory_order_acquire))
 			return;
 		std::lock_guard lk(st.rankedSssMtx);
+		st.teams2v2Plan = Teams2v2StageStrikePlan{};
+		st.teams2v2LocalSlot = 0u;
+		st.teams2v2SyncSeq = 0u;
+		st.teams2v2LastRxSeq = 0u;
 		st.rankedSss.clear_strike_set();
 	}
 
@@ -1200,6 +1469,7 @@ namespace ForGloryOnline::Extensions
 		{
 			std::lock_guard lk(st.rankedSssMtx);
 			st.rankedSss.release_overlay_gpu_resources();
+			st.host.OverlayHost().ReleaseAllGpuResources();
 		}
 		if (!st.armed.load(std::memory_order_acquire))
 			return;
@@ -1215,6 +1485,7 @@ namespace ForGloryOnline::Extensions
 			st.lastViewport = vp;
 		}
 		std::lock_guard lk(st.rankedSssMtx);
+		HostAdapter::CemuOverlayHost::ScopedPreparePhase prepareScope(st.host.OverlayHost());
 		if (st.armed.load(std::memory_order_acquire) && st.rankedSss.is_active())
 			st.rankedSss.prepare_overlay(vp);
 	}
@@ -1241,7 +1512,10 @@ namespace ForGloryOnline::Extensions
 		std::lock_guard lk(st.rankedSssMtx);
 		if (!st.armed.load(std::memory_order_acquire) || !st.rankedSss.is_active())
 			return;
-		st.rankedSss.render_overlay(vp, ImGui::GetBackgroundDrawList(), ImGui::GetForegroundDrawList());
+		ImDrawList* bgList = ImGui::GetBackgroundDrawList();
+		ImDrawList* fgList = ImGui::GetForegroundDrawList();
+		HostAdapter::CemuOverlayHost::ScopedRenderPhase renderScope(st.host.OverlayHost(), bgList, fgList);
+		st.rankedSss.render_overlay(vp, bgList, fgList);
 	}
 
 	void ReleaseOverlayGpuResources()
@@ -1252,6 +1526,165 @@ namespace ForGloryOnline::Extensions
 			return;
 		std::lock_guard lk(st.rankedSssMtx);
 		st.rankedSss.release_overlay_gpu_resources();
+		st.host.OverlayHost().ReleaseAllGpuResources();
+	}
+
+	// ---- Local / Offline Input Delay ("Match Online Delay", 0..6f, 0f fast-path default) ----
+	void SetOfflineInputDelayPolicy(const OfflineDelayPolicyConfig& policy) noexcept
+	{
+		auto& st = State();
+		{
+			std::lock_guard lk(st.offlineDelayMtx);
+			st.offlineDelayPolicy = policy;
+			st.offlineDelayPolicy.explicitFrames =
+				std::clamp<int>(st.offlineDelayPolicy.explicitFrames, kMinInputDelayFrames, kMaxInputDelayFrames);
+			RecomputeEffectiveOfflineDelayLocked(st);
+		}
+		CoreBackend::ConfigureOfflineDelayPolicy(policy);
+	}
+
+	OfflineDelayPolicyConfig GetOfflineInputDelayPolicy() noexcept
+	{
+		auto& st = State();
+		std::lock_guard lk(st.offlineDelayMtx);
+		return st.offlineDelayPolicy;
+	}
+
+	void SetOfflineInputDelayFrames(int frames) noexcept
+	{
+		const int clamped = std::clamp<int>(frames, kMinInputDelayFrames, kMaxInputDelayFrames);
+		OfflineDelayPolicyConfig pol{};
+		pol.enabled = (clamped > 0);
+		pol.matchOnlineDelay = false;
+		pol.explicitFrames = clamped;
+		SetOfflineInputDelayPolicy(pol);
+	}
+
+	void NotifyLastOnlineInputDelay(int frames) noexcept
+	{
+		const int clamped = std::clamp<int>(frames, kMinInputDelayFrames, kMaxInputDelayFrames);
+		auto& st = State();
+		{
+			std::lock_guard lk(st.offlineDelayMtx);
+			st.cachedLastOnlineDelay = clamped;
+			RecomputeEffectiveOfflineDelayLocked(st);
+		}
+		CoreBackend::NotifyLastOnlineInputDelay(clamped);
+	}
+
+	void SetOfflineDelayOnlineSuppressed(bool suppressed) noexcept
+	{
+		auto& st = State();
+		const bool prev = st.offlineDelayOnlineSuppressed.exchange(suppressed, std::memory_order_acq_rel);
+		if (prev != suppressed)
+		{
+			std::lock_guard lk(st.offlineDelayMtx);
+			RecomputeEffectiveOfflineDelayLocked(st);
+		}
+	}
+
+	int GetEffectiveOfflineInputDelayFrames() noexcept
+	{
+		auto& st = State();
+		const int cached = st.effectiveOfflineDelayFrames.load(std::memory_order_relaxed);
+		if (cached <= 0)
+			return 0;
+		if (Rollback::IsSessionRunning() || st.offlineDelayOnlineSuppressed.load(std::memory_order_acquire))
+			return 0;
+		return cached;
+	}
+
+	void ResetOfflineInputDelayBuffers() noexcept
+	{
+		auto& st = State();
+		std::lock_guard lk(st.offlineDelayMtx);
+		st.offlineDelayBank.ResetAll();
+	}
+
+	bool ApplyOfflineVpadDelay(int channel,
+	                           uint32_t& hold,
+	                           uint32_t& trig,
+	                           uint32_t& release,
+	                           float& lx,
+	                           float& ly,
+	                           float& rx,
+	                           float& ry,
+	                           uint64_t nowUs) noexcept
+	{
+		const int delayFrames = GetEffectiveOfflineInputDelayFrames();
+		if (delayFrames <= 0)
+			return false;
+		auto& st = State();
+		const uint64_t ts = (nowUs != 0u) ? nowUs : SteadyNowUs();
+		std::lock_guard lk(st.offlineDelayMtx);
+		return st.offlineDelayBank.ApplyVpad(
+			channel, static_cast<uint32_t>(delayFrames), ts, hold, trig, release, lx, ly, rx, ry);
+	}
+
+	bool ApplyOfflineKpadDelay(int channel,
+	                           uint32_t& hold,
+	                           uint32_t& trig,
+	                           uint32_t& release,
+	                           float& lx,
+	                           float& ly,
+	                           float& rx,
+	                           float& ry,
+	                           uint64_t nowUs) noexcept
+	{
+		const int delayFrames = GetEffectiveOfflineInputDelayFrames();
+		if (delayFrames <= 0)
+			return false;
+		auto& st = State();
+		const uint64_t ts = (nowUs != 0u) ? nowUs : SteadyNowUs();
+		std::lock_guard lk(st.offlineDelayMtx);
+		return st.offlineDelayBank.ApplyKpad(
+			channel, static_cast<uint32_t>(delayFrames), ts, hold, trig, release, lx, ly, rx, ry);
+	}
+
+	void ApplyOfflineGcPortsDelay(std::array<wiiunet::smash4::Smash4Pad, 4>& ports,
+	                              uint64_t nowUs) noexcept
+	{
+		const int delayFrames = GetEffectiveOfflineInputDelayFrames();
+		if (delayFrames <= 0)
+			return;
+		auto& st = State();
+		const uint64_t ts = (nowUs != 0u) ? nowUs : SteadyNowUs();
+		std::lock_guard lk(st.offlineDelayMtx);
+		for (int p = 0; p < 4; ++p)
+		{
+			OfflineGcPadSample s{};
+			s.connected = true;
+			s.buttons = ports[p].buttons;
+			s.stickX = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(ports[p].sx) + 128, 0, 255));
+			s.stickY = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(ports[p].sy) + 128, 0, 255));
+			s.cStickX = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(ports[p].cx) + 128, 0, 255));
+			s.cStickY = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(ports[p].cy) + 128, 0, 255));
+			s.triggerL = ports[p].tl;
+			s.triggerR = ports[p].tr;
+			if (st.offlineDelayBank.ApplyGcPort(p, static_cast<uint32_t>(delayFrames), ts, s))
+			{
+				ports[p].buttons = s.buttons;
+				ports[p].sx = static_cast<int8_t>(std::clamp<int>(static_cast<int>(s.stickX) - 128, -128, 127));
+				ports[p].sy = static_cast<int8_t>(std::clamp<int>(static_cast<int>(s.stickY) - 128, -128, 127));
+				ports[p].cx = static_cast<int8_t>(std::clamp<int>(static_cast<int>(s.cStickX) - 128, -128, 127));
+				ports[p].cy = static_cast<int8_t>(std::clamp<int>(static_cast<int>(s.cStickY) - 128, -128, 127));
+				ports[p].tl = s.triggerL;
+				ports[p].tr = s.triggerR;
+			}
+		}
+	}
+
+	void ApplyOfflineGcPadSamplesDelay(std::array<OfflineGcPadSample, 4>& ports,
+	                                   uint64_t nowUs) noexcept
+	{
+		const int delayFrames = GetEffectiveOfflineInputDelayFrames();
+		if (delayFrames <= 0)
+			return;
+		auto& st = State();
+		const uint64_t ts = (nowUs != 0u) ? nowUs : SteadyNowUs();
+		std::lock_guard lk(st.offlineDelayMtx);
+		for (int p = 0; p < 4; ++p)
+			(void)st.offlineDelayBank.ApplyGcPort(p, static_cast<uint32_t>(delayFrames), ts, ports[p]);
 	}
 
 	bool TryHandleRankedSssHook(uint32_t va, PoyoBridge::GuestHookContext& ctx,
@@ -1260,12 +1693,35 @@ namespace ForGloryOnline::Extensions
 		auto& st = State();
 		if (!st.armed.load(std::memory_order_acquire))
 			return false;
+		using namespace smash4_online::plugins::sss_v304;
+		if (va == kVaSssV23Step)
+			(void)PumpTeams2v2StageSync();
+
 		std::lock_guard lk(st.rankedSssMtx);
 		if (!st.armed.load(std::memory_order_acquire) || !st.rankedSss.is_active())
 			return false;
 		smash4_online::GuestCallContext gctx = MakeGuestCallContext(va, ctx);
 
-		using namespace smash4_online::plugins::sss_v304;
+		// In 2v2 Teams Room mode, non-captain observers NEVER commit or select stages locally;
+		// they observe live state synced from Team Red / Team Blue captains.
+		const auto beforeSnap = st.rankedSss.current_snapshot();
+		if (st.teams2v2Plan.valid &&
+		    !st.teams2v2Plan.CanSlotActForSide(static_cast<int>(st.teams2v2LocalSlot), beforeSnap.active_turn_side))
+		{
+			if (va == kVaSssCanSelectStage)
+			{
+				if (ctx.gpr)
+					ctx.gpr[3] = 0u;
+				outAction = PoyoBridge::GuestHookAction::Return;
+				return true;
+			}
+			if (va == kVaSssCommitStage)
+			{
+				outAction = PoyoBridge::GuestHookAction::Return;
+				return true;
+			}
+		}
+
 		smash4_online::HookAction act = smash4_online::HookAction::kRunOriginal;
 		if (va == kVaSssOnCancel)
 			act = st.rankedSss.on_cancel(gctx);
@@ -1279,6 +1735,65 @@ namespace ForGloryOnline::Extensions
 			act = st.rankedSss.on_v23_step(gctx);
 		else
 			return false;
+
+		// If a 2v2 captain's local action mutated the stage-strike masks or locked a stage,
+		// forward the compact "S4T2" sync packet to all 3 peers immediately.
+		if (st.teams2v2Plan.valid &&
+		    (va == kVaSssCommitStage || va == kVaSssV23Step) &&
+		    st.teams2v2Plan.CanSlotActForSide(static_cast<int>(st.teams2v2LocalSlot), beforeSnap.active_turn_side))
+		{
+			const auto afterSnap = st.rankedSss.current_snapshot();
+			const uint64_t newStruck = afterSnap.struck_mask & ~beforeSnap.struck_mask;
+			const uint64_t newBanned = afterSnap.banned_mask & ~beforeSnap.banned_mask;
+			const bool newlyPicked = (!beforeSnap.stage_locked && afterSnap.stage_locked &&
+			                          afterSnap.decided_stage_id != smash4_online::stage_strike::kInvalidStageId);
+			uint16_t actedStage = smash4_online::stage_strike::kInvalidStageId;
+			bool isBan = false;
+			bool isPick = false;
+			bool isOmega = false;
+			auto findStageFromBitmask = [&](uint64_t diffMask) {
+				for (size_t i = 0u; i < afterSnap.tiles.size() && i < 64u; ++i)
+				{
+					if ((diffMask & (1ull << i)) != 0ull)
+					{
+						actedStage = (afterSnap.tiles[i].ui_stage_id != smash4_online::stage_strike::kInvalidStageId)
+							? afterSnap.tiles[i].ui_stage_id
+							: afterSnap.tiles[i].stage_id;
+						isOmega = afterSnap.tiles[i].is_omega;
+						break;
+					}
+				}
+			};
+			if (newBanned != 0ull)
+			{
+				isBan = true;
+				findStageFromBitmask(newBanned);
+			}
+			else if (newStruck != 0ull)
+			{
+				findStageFromBitmask(newStruck);
+			}
+			else if (newlyPicked)
+			{
+				isPick = true;
+				actedStage = afterSnap.decided_stage_id;
+				isOmega = (afterSnap.decided_stage_form == smash4_online::stage_strike::kStageFormOmega);
+			}
+			if (actedStage != smash4_online::stage_strike::kInvalidStageId)
+			{
+				(void)BroadcastTeams2v2SyncLocked(
+					st,
+					st.teams2v2LocalSlot,
+					beforeSnap.active_turn_side,
+					actedStage,
+					isBan,
+					isPick,
+					isOmega,
+					afterSnap.stage_locked,
+					beforeSnap.game_number,
+					static_cast<uint8_t>(beforeSnap.phase));
+			}
+		}
 
 		outAction = (act == smash4_online::HookAction::kReturn)
 			? PoyoBridge::GuestHookAction::Return

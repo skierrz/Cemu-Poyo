@@ -1379,6 +1379,19 @@ namespace ForGloryOnline::CoreBackend
 			std::nullopt);
 		Detail::g_transport.ConfigureDelayPolicy(delayPol);
 
+		// Offline input delay policy from env (0..6f or "Match Online Delay", default 0f when disabled).
+		const char* offlineDelayEnv = Detail::LookupEnv4Glory("OFFLINE_INPUT_DELAY");
+		const char* matchOfflineEnv = Detail::LookupEnv4Glory("MATCH_OFFLINE_DELAY");
+		if (!matchOfflineEnv || !matchOfflineEnv[0])
+			matchOfflineEnv = Detail::LookupEnv4Glory("OFFLINE_MATCH_ONLINE_DELAY");
+		Detail::g_offlineDelayPolicy = ResolveOfflineDelayPolicy(
+			offlineDelayEnv ? std::string_view(offlineDelayEnv) : std::string_view{},
+			matchOfflineEnv ? std::string_view(matchOfflineEnv) : std::string_view{});
+		Detail::g_lastOnlineDelayFrames.reset();
+		Detail::g_lastDelayIpcReqId.clear();
+		if (Detail::g_offlineDelayChangedCb)
+			Detail::g_offlineDelayChangedCb(Detail::g_offlineDelayPolicy, delayPol, Detail::g_lastOnlineDelayFrames);
+
 		Detail::RefreshRoomRulesetCatalogLocked();
 		Detail::g_mmClient.reset();
 		(void)Detail::g_mmSock.ConfigureEndpoint(Detail::g_mmHost, Detail::g_mmPort);

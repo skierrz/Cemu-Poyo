@@ -15,6 +15,8 @@ namespace fs = std::filesystem;
 #include "Cafe/Online/ForGlory/ForGloryChatText.h"
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
+#define FORGLORY_WAVE03_WITH_CORE_BACKEND 1
+#include "Cafe/Online/ForGlory/ForGloryWave03Tests.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/Online/Smash4/Smash4Addresses.h"
@@ -3693,10 +3695,13 @@ int main()
 		std::printf("[17/18] TestWave03HudChatModAgnosticAndSuddenDeathInvariants...\n");
 		std::fflush(stdout);
 		TestWave03HudChatModAgnosticAndSuddenDeathInvariants();
-		std::printf("[18/18] TestHpadParityRectangleHostileFloatAnd4xmRankedBans...\n");
+		std::printf("[18/19] TestHpadParityRectangleHostileFloatAnd4xmRankedBans...\n");
 		std::fflush(stdout);
 		TestHpadParityRectangleHostileFloatAnd4xmRankedBans();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 18 SUITES PASSED\n");
+		std::printf("[19/19] TestWave03OfflineInputDelayAnd2v2TeamsStageBanning...\n");
+		std::fflush(stdout);
+		ForGloryWave03Tests::RunCoreBackendOfflineDelayAnd2v2StageTests();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 19 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)
