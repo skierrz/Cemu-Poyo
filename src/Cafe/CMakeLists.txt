@@ -543,6 +543,8 @@ add_library(CemuCafe
   TitleList/TitleInfo.h
   TitleList/TitleList.cpp
   TitleList/TitleList.h
+  TitleList/WuaCliConverter.cpp
+  TitleList/WuaCliConverter.h
 )
 
 if (ENABLE_OPENGL)
@@ -576,6 +578,7 @@ if (ENABLE_VULKAN)
     HW/Latte/Renderer/Vulkan/LatteTextureViewVk.h
     HW/Latte/Renderer/Vulkan/LatteTextureVk.cpp
     HW/Latte/Renderer/Vulkan/LatteTextureVk.h
+    HW/Latte/Renderer/Vulkan/PresentHold.h
     HW/Latte/Renderer/Vulkan/RendererShaderVk.cpp
     HW/Latte/Renderer/Vulkan/RendererShaderVk.h
     HW/Latte/Renderer/Vulkan/SwapchainInfoVk.cpp

@@ -2144,7 +2144,9 @@ namespace ForGloryOnline::Extensions
 				const uint32_t formCtrl = st.host.mem().read_be32(sssThis + kSssFormCtrlOff);
 				if (formCtrl >= 0x1000u && st.host.is_accessible(formCtrl, kFormCtrlEnableXOmegaOff + 1u))
 				{
-					// Always keep retail X-omega and Y-8player toggles locked out so X stays Strike/Ban!
+					// Always keep retail My Music, X-omega, and Y-8player toggles locked out so X stays Strike/Ban
+					// and Y never opens My Music on online SSS.
+					(void)st.host.mem().write_u8(formCtrl + 0x30u, 0u);
 					(void)st.host.mem().write_u8(formCtrl + kFormCtrlLockToggleOff, 1u);
 					(void)st.host.mem().write_u8(formCtrl + kFormCtrlEnableXOmegaOff, 0u);
 

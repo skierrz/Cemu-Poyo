@@ -1,4 +1,5 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/PresentHold.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/RendererShaderVk.h"
@@ -903,7 +904,7 @@ VulkanRenderer::~VulkanRenderer()
 	WaitDeviceIdle();
 	WaitCommandBufferFinished(GetCurrentCommandBufferId());
 	// shut down pipeline save thread
-	m_destructionRequested = true;
+	m_destructionRequested.store(true, std::memory_order_release);
 	m_pipeline_cache_semaphore.notify();
 	m_pipeline_cache_save_thread.join();
 
@@ -1873,8 +1874,11 @@ struct VulkanRenderer::DecoupledPresentState
 		VkDeviceMemory memory = VK_NULL_HANDLE;
 		VkImageView view = VK_NULL_HANDLE;
 		VkFramebuffer framebuffer = VK_NULL_HANDLE;
+		VkFence renderDoneFence = VK_NULL_HANDLE;
 		VkExtent2D extent{};
 		bool hasDefinedImage = false;
+		bool hasRenderFence = false;
+		int64_t frameDueNs = 0;
 	};
 
 	VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
@@ -1904,6 +1908,11 @@ struct VulkanRenderer::DecoupledPresentState
 			vkDestroyFramebuffer(device, s.framebuffer, nullptr);
 			s.framebuffer = VK_NULL_HANDLE;
 		}
+		if (s.renderDoneFence != VK_NULL_HANDLE)
+		{
+			vkDestroyFence(device, s.renderDoneFence, nullptr);
+			s.renderDoneFence = VK_NULL_HANDLE;
+		}
 		if (s.view != VK_NULL_HANDLE)
 		{
 			vkDestroyImageView(device, s.view, nullptr);
@@ -1921,6 +1930,8 @@ struct VulkanRenderer::DecoupledPresentState
 		}
 		s.extent = { 0, 0 };
 		s.hasDefinedImage = false;
+		s.hasRenderFence = false;
+		s.frameDueNs = 0;
 	}
 
 	bool CreateSlot(VulkanRenderer& renderer, Slot& s, VkExtent2D ext)
@@ -1999,8 +2010,19 @@ struct VulkanRenderer::DecoupledPresentState
 			return false;
 		}
 
+		VkFenceCreateInfo renderFenceInfo{};
+		renderFenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+		renderFenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+		if (vkCreateFence(device, &renderFenceInfo, nullptr, &s.renderDoneFence) != VK_SUCCESS)
+		{
+			DestroySlot(device, s);
+			return false;
+		}
+
 		s.extent = ext;
 		s.hasDefinedImage = false;
+		s.hasRenderFence = false;
+		s.frameDueNs = 0;
 		return true;
 	}
 };
@@ -2218,6 +2240,39 @@ void VulkanRenderer::PublishOffscreenSlot()
 	const size_t currentFrameCmdBufferID = GetCurrentCommandBufferId();
 	SubmitCommandBuffer();
 
+	// When opt-in PresentHold is enabled during live rollback, record a per-slot GPU
+	// completion fence (0-submit fence signal happens-after the SubmitCommandBuffer above)
+	// so vkPresentThread measures true current-frame GPU completion without touching
+	// LatteThread-owned command buffer sync state. Zero overhead when PresentHold is OFF.
+	bool slotFenceArmed = false;
+	int64_t slotFrameDueNs = 0;
+	if (!st.nullPresent && slot.renderDoneFence != VK_NULL_HANDLE && m_mainSwapchainInfo)
+	{
+		const auto phPol = cafe::host::PresentHold::resolve_live_cemu_policy(
+			Rollback::IsActive(),
+			false,
+			m_mainSwapchainInfo->m_presentMode == VK_PRESENT_MODE_FIFO_KHR,
+			GetConfig().present_hold_ms.GetValue());
+		if (phPol.enabled)
+		{
+			if (slot.hasRenderFence)
+				vkWaitForFences(m_logicalDevice, 1, &slot.renderDoneFence, VK_TRUE, 100'000'000ULL);
+			if (vkResetFences(m_logicalDevice, 1, &slot.renderDoneFence) == VK_SUCCESS)
+			{
+				VkResult sigRes = VK_SUCCESS;
+				{
+					std::lock_guard<std::mutex> queueLock(m_queueSubmitMutex);
+					sigRes = vkQueueSubmit(m_graphicsQueue, 0, nullptr, slot.renderDoneFence);
+				}
+				if (sigRes == VK_SUCCESS)
+				{
+					slotFenceArmed = true;
+					slotFrameDueNs = Rollback::GetCurrentFrameDueNs();
+				}
+			}
+		}
+	}
+
 	// Bound LatteThread to <= 1 frame of GPU work ahead (pure GPU render time, never WSI VBlank)
 	WaitCommandBufferFinished(m_commandBufferIDOfPrevFrame);
 	m_commandBufferIDOfPrevFrame = currentFrameCmdBufferID;
@@ -2225,6 +2280,8 @@ void VulkanRenderer::PublishOffscreenSlot()
 	{
 		std::lock_guard<std::mutex> lock(st.stateMutex);
 		slot.hasDefinedImage = false;
+		slot.hasRenderFence = slotFenceArmed;
+		slot.frameDueNs = slotFrameDueNs;
 		st.latestSlot = st.drawingSlot;
 		st.drawingSlot = -1;
 		++st.publishedSeq;
@@ -2274,10 +2331,27 @@ void VulkanRenderer::DecoupledPresentThreadFunc()
 	SetThreadName("vkPresentThread");
 	auto& st = *m_mainDecoupledPresent;
 
+	cafe::host::PresentHold presentHold;
+	int64_t smoothedHoldNs = 0;
+	bool holdPrimed = false;
+	bool wasRollbackActive = false;
+	uint64_t prevPresentedSeq = 0;
+	VkSwapchainKHR lastSwapchain = VK_NULL_HANDLE;
+
+	auto resetPresentHold = [&] {
+		presentHold.reset();
+		presentHold.set_online(false);
+		smoothedHoldNs = 0;
+		holdPrimed = false;
+	};
+
 	while (true)
 	{
 		VkImage srcImage = VK_NULL_HANDLE;
 		VkExtent2D srcExtent{};
+		VkFence srcRenderFence = VK_NULL_HANDLE;
+		int64_t srcFrameDueNs = 0;
+		uint64_t curPublishedSeq = 0;
 		{
 			std::unique_lock<std::mutex> lock(st.stateMutex);
 			st.stateCv.wait(lock, [&] { return st.stopRequested || st.latestSlot != -1; });
@@ -2286,9 +2360,18 @@ void VulkanRenderer::DecoupledPresentThreadFunc()
 			st.presentingSlot = st.latestSlot;
 			st.latestSlot = -1;
 			st.presentedSeq = st.publishedSeq;
+			curPublishedSeq = st.publishedSeq;
 			srcImage = st.slots[st.presentingSlot].image;
 			srcExtent = st.slots[st.presentingSlot].extent;
+			srcRenderFence = st.slots[st.presentingSlot].hasRenderFence
+				? st.slots[st.presentingSlot].renderDoneFence
+				: VK_NULL_HANDLE;
+			srcFrameDueNs = st.slots[st.presentingSlot].frameDueNs;
 		}
+		const uint64_t skippedDelta = (prevPresentedSeq > 0 && curPublishedSeq > prevPresentedSeq)
+			? (curPublishedSeq - prevPresentedSeq)
+			: 1u;
+		prevPresentedSeq = curPublishedSeq;
 
 		auto releaseSlot = [&] {
 			std::lock_guard<std::mutex> lock(st.stateMutex);
@@ -2298,17 +2381,100 @@ void VulkanRenderer::DecoupledPresentThreadFunc()
 
 		if (st.nullPresent || srcImage == VK_NULL_HANDLE || !m_mainSwapchainInfo)
 		{
+			resetPresentHold();
 			releaseSlot();
 			continue;
 		}
 
 		if (!UpdatePresentSwapchain())
 		{
+			resetPresentHold();
 			releaseSlot();
 			continue;
 		}
 
 		auto& chainInfo = *m_mainSwapchainInfo;
+		const bool rollbackActive = Rollback::IsActive();
+		const bool isFifo = (chainInfo.m_presentMode == VK_PRESENT_MODE_FIFO_KHR);
+		const bool swapchainChanged = (chainInfo.m_swapchain != lastSwapchain);
+		if (rollbackActive != wasRollbackActive || swapchainChanged || isFifo)
+		{
+			resetPresentHold();
+			wasRollbackActive = rollbackActive;
+			lastSwapchain = chainInfo.m_swapchain;
+		}
+
+		const auto phPol = cafe::host::PresentHold::resolve_live_cemu_policy(
+			rollbackActive,
+			st.nullPresent,
+			isFifo,
+			GetConfig().present_hold_ms.GetValue());
+		if (phPol.enabled && srcFrameDueNs > 0)
+		{
+			presentHold.set_online(true);
+			presentHold.set_max_hold_ns(phPol.cap_ns);
+
+			// Critical: wait for THIS frame's GPU render completion before measuring elapsedNs.
+			if (srcRenderFence != VK_NULL_HANDLE)
+				vkWaitForFences(m_logicalDevice, 1, &srcRenderFence, VK_TRUE, 100'000'000ULL);
+
+			const int64_t nowNs = Rollback::SteadyClockNs();
+			const int64_t elapsedNs = nowNs - srcFrameDueNs;
+			presentHold.record_render_duration(elapsedNs, /*is_hidden_resim=*/false);
+
+			bool newerQueued = false;
+			{
+				std::lock_guard<std::mutex> lock(st.stateMutex);
+				newerQueued = (st.latestSlot != -1) || st.stopRequested;
+			}
+			const size_t qDepth = (skippedDelta > 1u || newerQueued) ? 2u : 1u;
+			if (!presentHold.consume_backlog_pause(qDepth))
+			{
+				smoothedHoldNs = cafe::host::PresentHold::slew_smoothed_hold_ns(
+					smoothedHoldNs,
+					presentHold.adaptive_deadline_offset_ns(),
+					cafe::host::PresentHold::kMaxAdaptiveDeadlineNs,
+					!holdPrimed);
+				holdPrimed = true;
+				const int64_t desiredSleepNs = (srcFrameDueNs + smoothedHoldNs) - nowNs;
+				const int64_t sleepNs = cafe::host::PresentHold::clamp_hold_to_slack_ns(
+					desiredSleepNs,
+					phPol.cap_ns,
+					presentHold.available_cpu_slack_ns(elapsedNs));
+				if (sleepNs > 0)
+				{
+					const int64_t wakeNs = nowNs + sleepNs;
+					constexpr int64_t kSpinTailNs = 500'000LL; // 0.5 ms high-precision spin tail
+					if (sleepNs > kSpinTailNs)
+					{
+						const auto cvWakeTp = std::chrono::steady_clock::time_point(
+							std::chrono::nanoseconds(wakeNs - kSpinTailNs));
+						std::unique_lock<std::mutex> lock(st.stateMutex);
+						st.stateCv.wait_until(lock, cvWakeTp, [&] {
+							return st.stopRequested || st.latestSlot != -1;
+						});
+					}
+					while (Rollback::SteadyClockNs() < wakeNs)
+					{
+						{
+							std::lock_guard<std::mutex> lock(st.stateMutex);
+							if (st.stopRequested || st.latestSlot != -1)
+								break;
+						}
+						std::this_thread::yield();
+					}
+				}
+			}
+			else
+			{
+				smoothedHoldNs = cafe::host::PresentHold::decay_smoothed_hold_on_pause_ns(smoothedHoldNs);
+			}
+		}
+		else if (presentHold.online() || smoothedHoldNs != 0)
+		{
+			resetPresentHold();
+		}
+
 		if (!chainInfo.AcquireImage())
 		{
 			releaseSlot();
@@ -3168,14 +3334,14 @@ void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 
 	while (true)
 	{
-		if (!m_destructionRequested)
+		if (!m_destructionRequested.load(std::memory_order_acquire))
 			m_pipeline_cache_semaphore.wait();
-		const bool shuttingDown = m_destructionRequested;
+		const bool shuttingDown = m_destructionRequested.load(std::memory_order_acquire);
 		if (!shuttingDown)
 		{
 			for (sint32 i = 0; i < 15 * 4; i++)
 			{
-				if (m_destructionRequested)
+				if (m_destructionRequested.load(std::memory_order_acquire))
 					break;
 				std::this_thread::sleep_for(std::chrono::milliseconds(250));
 			}
@@ -3184,7 +3350,7 @@ void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 		// always prioritize the compiler threads over this thread
 		// avoid calling stalling lock() since it will block other threads from entering even when the lock is currently held in shared mode
 		while (!m_pipeline_cache_save_mutex.try_lock())
-			std::this_thread::sleep_for(std::chrono::milliseconds(m_destructionRequested ? 10 : 250));
+			std::this_thread::sleep_for(std::chrono::milliseconds(m_destructionRequested.load(std::memory_order_acquire) ? 10 : 250));
 
 		size_t size = 0;
 		VkResult res = vkGetPipelineCacheData(m_logicalDevice, m_pipeline_cache, &size, nullptr);
@@ -3259,7 +3425,7 @@ void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 			m_pipeline_cache_semaphore.reset();
 			m_pipeline_cache_save_mutex.unlock();
 		}
-		if (shuttingDown || m_destructionRequested)
+		if (shuttingDown || m_destructionRequested.load(std::memory_order_acquire))
 			return;
 	}
 }

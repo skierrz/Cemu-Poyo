@@ -1020,6 +1020,7 @@ namespace Rollback
 			if (!m_disconnected.load(std::memory_order_acquire))
 				PollNetwork(now);
 			m_nextFrameWallUs = now;
+			Rollback::SetCurrentFrameDueNs(static_cast<int64_t>(m_nextFrameWallUs) * 1000LL);
 			return;
 		}
 
@@ -1049,6 +1050,7 @@ namespace Rollback
 			const uint64_t remUs = m_nextFrameWallUs - now;
 			std::this_thread::sleep_for(std::chrono::microseconds(std::min<uint64_t>(remUs, 1000ull)));
 		}
+		Rollback::SetCurrentFrameDueNs(static_cast<int64_t>(m_nextFrameWallUs) * 1000LL);
 	}
 
 	bool WiiuNetAdapter::StepSession(const PadInput& localInput,

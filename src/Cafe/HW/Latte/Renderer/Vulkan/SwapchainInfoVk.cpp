@@ -406,6 +406,7 @@ VkSwapchainCreateInfoKHR SwapchainInfoVk::CreateSwapchainCreateInfo(VkSurfaceKHR
 	createInfo.preTransform = swapchainSupport.capabilities.currentTransform;
 	createInfo.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
 	createInfo.presentMode = ChoosePresentMode(swapchainSupport.presentModes);
+	m_presentMode = createInfo.presentMode;
 	createInfo.clipped = VK_TRUE;
 
 	cemuLog_logDebug(LogType::Force, "vulkan presentation mode: {}", createInfo.presentMode);

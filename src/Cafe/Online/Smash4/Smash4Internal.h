@@ -325,6 +325,15 @@ namespace Smash4Online::Detail
 	extern bool g_hasPracticeActivateHelpers;
 	extern std::atomic<bool> g_bootToOnlinePending;
 	extern std::atomic<bool> g_bootToOnlineWantWifiView;
+	extern std::atomic<bool> g_bootJoinCurtainActive;
+	extern bool g_bootJoinCurtainFading;
+	extern std::chrono::steady_clock::time_point g_bootJoinCurtainArmedAt;
+	extern std::chrono::steady_clock::time_point g_bootJoinCurtainFadeStartAt;
+	extern std::string g_bootJoinCurtainLabel;
+	void ArmBootJoinCurtain(const char* label) noexcept;
+	void BeginBootJoinCurtainFadeOut() noexcept;
+	void ClearBootJoinCurtain() noexcept;
+	EffectiveHandicapPolicy GetActiveOnlineHandicapPolicy() noexcept;
 	extern std::atomic<int32_t> g_activeMenuViewId;
 	extern std::atomic<uint32_t> g_activeMenuViewVtbl;
 	extern std::atomic<uint32_t> g_wifiHiddenBtnMask;

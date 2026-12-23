@@ -127,7 +127,7 @@ namespace BrawlOnlineCore
 	// the exact same punched UDP port). Returns false if no completed match is waiting.
 	bool TakeCompletedMatch(MatchHandover& out);
 
-	// ---- Milestone 3: 2-4P Rooms (Online::Rooms — matches docs/design/rooms.md) ----
+	// ---- Milestone 3: 2-4P Rooms (Online::Rooms - matches docs/design/rooms.md) ----
 	enum class RoomVisibility : uint8_t
 	{
 		Public = 0,
@@ -176,6 +176,8 @@ namespace BrawlOnlineCore
 		bool scoreDisplay = false;
 		bool damageGauge = true;
 		bool stockControl = false;
+		bool handicap = false;
+		uint16_t handicapMaxPercent = 0u;
 	};
 
 	struct RoomRulesetSnapshot

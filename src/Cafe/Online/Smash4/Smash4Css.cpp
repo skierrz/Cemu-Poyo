@@ -262,7 +262,7 @@ namespace Smash4Online::Detail
 	}
 
 	// Write locked BrawlOnline competitive rules into appState (0x10488240).
-	// Note: Do NOT overwrite slot 0 in 0x1048BDCC directly before Smash 4 binds VPAD 0 —
+	// Note: Do NOT overwrite slot 0 in 0x1048BDCC directly before Smash 4 binds VPAD 0 -
 	// P1 joins cleanly via Smash 4's native controller join so it gets a real red P1 panel & hand cursor!
 	void SaveOfflineRulesIfNeeded() noexcept
 	{
@@ -337,16 +337,16 @@ namespace Smash4Online::Detail
 		uint8_t defMins = 6u;
 		bool defTeamAtk = true;
 		bool defPauseNorm = false;
-		uint8_t handicapMode = 0u;
-		uint16_t maxHandicapPct = 0u;
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
 		{
 			ForGloryOnline::Extensions::SetModRulesetSuspendedForOnlineRoom(isRoom);
 			ForGloryOnline::Extensions::GetDefaultOnlineRules(defStocks, defMins, defTeamAtk, defPauseNorm);
-			ForGloryOnline::Extensions::GetDefaultOnlineHandicapPolicy(handicapMode, maxHandicapPct);
 		}
 #endif
+		const EffectiveHandicapPolicy hcPol = GetActiveOnlineHandicapPolicy();
+		const uint8_t handicapMode = hcPol.handicapMode;
+		const uint16_t maxHandicapPct = hcPol.maxHandicapPct;
 		const uint8_t style = isRoom ? rules.style : 1u;
 		const uint8_t stocks = isRoom ? rules.stocks : defStocks;
 		const uint8_t mins = isRoom ? rules.timeMinutes : defMins;
@@ -386,7 +386,7 @@ namespace Smash4Online::Detail
 		WriteCssRuleBlock(!isRoom, false, stocks, mins, teamAtk, pauseNorm, style, dmgRatio, scoreDisp, dmgGauge, handicapMode);
 		if (handicapMode == 2u && maxHandicapPct > 0u)
 		{
-			// Enforce legal handicap cap (e.g. 4xM 1.8.2 <= 30% / idx <= 3, blocking >= 40% Turbo Mode).
+			// Enforce legal handicap cap (Direct <= 30%, Rooms/Custom 0..80% enabling Turbo).
 			for (uint32_t slot = 0u; slot < 8u; ++slot)
 			{
 				const uint32_t sb = kVaCssSelectionBlock + slot * kCssSlotStride;
@@ -395,11 +395,22 @@ namespace Smash4Online::Detail
 				const uint8_t clampedIdx = smash4_online::guest_layout::clamp_handicap_idx(curIdx, maxHandicapPct);
 				const uint16_t clampedDmg = smash4_online::guest_layout::handicap_damage_for_idx(clampedIdx);
 #else
-				const uint8_t clampedIdx = (curIdx > 3u) ? 3u : curIdx;
+				const uint8_t maxIdx = static_cast<uint8_t>(std::min<uint16_t>(maxHandicapPct / 10u, 8u));
+				const uint8_t clampedIdx = (curIdx > maxIdx) ? maxIdx : curIdx;
 				const uint16_t clampedDmg = static_cast<uint16_t>(clampedIdx * 10u);
 #endif
 				WriteU8(sb + 0x18u + 0x00u, clampedIdx);
 				WriteBE16(kVaCssSelectionBlock + 0x448u + slot * 2u, clampedDmg);
+			}
+		}
+		else
+		{
+			// Ranked / Unranked (1v1 & 2v2) and Vanilla: hard-enforce 0% handicap across all 8 CSS slots.
+			for (uint32_t slot = 0u; slot < 8u; ++slot)
+			{
+				const uint32_t sb = kVaCssSelectionBlock + slot * kCssSlotStride;
+				WriteU8(sb + 0x18u + 0x00u, 0u);
+				WriteBE16(kVaCssSelectionBlock + 0x448u + slot * 2u, 0u);
 			}
 		}
 

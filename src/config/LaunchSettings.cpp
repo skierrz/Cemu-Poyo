@@ -97,7 +97,10 @@ std::optional<int> LaunchSettings::HandleCommandline(const std::vector<std::wstr
 		("mute-audio", po::value<bool>()->implicit_value(true), "Mute host audio output (auto-enabled with --harness-port unless PPR_HARNESS_AUDIO=1)")
 		("log-file", po::wvalue<std::wstring>(), "Write Cemu log output to a custom file path")
 		("4glory", po::value<bool>()->implicit_value(true), "Enable 4Glory Smash 4 Online plugin (modular Smash4 + libs/smash4_online + libwiiunet)")
-		("4glory-config", po::wvalue<std::wstring>(), "Optional JSON configuration path for 4Glory Smash 4 Online mode");
+		("4glory-config", po::wvalue<std::wstring>(), "Optional JSON configuration path for 4Glory Smash 4 Online mode")
+		("convert-wua", po::value<bool>()->implicit_value(true), "Headlessly convert title inputs to a .wua archive and exit")
+		("wua-input", po::wvalue<std::vector<std::wstring>>()->composing(), "Input title.tmd, unpacked title directory, or WUD/WUX path (repeatable)")
+		("wua-output", po::wvalue<std::wstring>(), "Output .wua archive file path");
 
 	po::options_description hidden{ "Hidden options" };
 	hidden.add_options()
@@ -336,6 +339,27 @@ std::optional<int> LaunchSettings::HandleCommandline(const std::vector<std::wstr
 				tmp.erase(tmp.begin());
 			s_forglory_config = tmp;
 			s_forglory_mode = true;
+		}
+		if (vm.count("convert-wua"))
+			s_convert_wua = vm["convert-wua"].as<bool>();
+		if (vm.count("wua-input"))
+		{
+			s_wua_inputs.clear();
+			for (std::wstring tmp : vm["wua-input"].as<std::vector<std::wstring>>())
+			{
+				if (!tmp.empty() && tmp.front() == L'=')
+					tmp.erase(tmp.begin());
+				if (!tmp.empty())
+					s_wua_inputs.emplace_back(tmp);
+			}
+		}
+		if (vm.count("wua-output"))
+		{
+			std::wstring tmp = vm["wua-output"].as<std::wstring>();
+			if (!tmp.empty() && tmp.front() == L'=')
+				tmp.erase(tmp.begin());
+			if (!tmp.empty())
+				s_wua_output = tmp;
 		}
 
 		if (vm.count("forward-console-logging"))

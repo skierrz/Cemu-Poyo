@@ -225,9 +225,17 @@ namespace Smash4Online::Detail
 		}
 
 		const uint32_t cursorPtr = ReadBE32(sssThis + 0x160u);
-		if (cursorPtr < 0x10000000u || !memory_isAddressRangeAccessible(cursorPtr + 0x08u, 0x10u))
+		if (cursorPtr < 0x10000000u || !memory_isAddressRangeAccessible(cursorPtr + 0x08u, 0x30u))
 			return;
-		const uint32_t cursorMode = ReadBE32(cursorPtr + 0x08u);
+		// Explicitly suppress My Music (StageFormController +0x30 = allowMyMusic) on ALL online SSS
+		// so pressing Y never opens client-side My Music or stalls/desyncs online stage select.
+		WriteU8(cursorPtr + 0x30u, 0u);
+		uint32_t cursorMode = ReadBE32(cursorPtr + 0x08u);
+		if (cursorMode == 2u)
+		{
+			WriteBE32(cursorPtr + 0x08u, 0u);
+			cursorMode = 0u;
+		}
 		g_s4ssLocalIsOmega.store((cursorMode == 1u) ? 1u : 0u, std::memory_order_relaxed);
 
 		const float cx = ReadBEFloat(cursorPtr + 0x10u);

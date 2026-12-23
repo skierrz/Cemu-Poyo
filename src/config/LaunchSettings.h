@@ -61,6 +61,9 @@ public:
 	static bool HasBrawlOnlineRollbackMode();
 	static bool IsForGloryEnabled();
 	static std::optional<fs::path> GetForGloryConfigPath() { return s_forglory_config; }
+	static bool ConvertWuaEnabled() { return s_convert_wua; }
+	static const std::vector<fs::path>& GetWuaInputs() { return s_wua_inputs; }
+	static std::optional<fs::path> GetWuaOutput() { return s_wua_output; }
 
 private:
 	inline static std::optional<fs::path> s_load_game_file{};
@@ -84,6 +87,9 @@ private:
 	inline static std::optional<fs::path> s_log_file{};
 	inline static bool s_forglory_mode = false;
 	inline static std::optional<fs::path> s_forglory_config{};
+	inline static bool s_convert_wua = false;
+	inline static std::vector<fs::path> s_wua_inputs{};
+	inline static std::optional<fs::path> s_wua_output{};
 
 	inline static std::optional<bool> s_render_upside_down{};
 	inline static std::optional<bool> s_fullscreen{};

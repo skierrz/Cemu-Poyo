@@ -150,7 +150,7 @@ namespace BrawlOnline
 
 		void PushLogLocked(std::string line)
 		{
-			cemuLog_log(LogType::Force, "[BrawlOnline] {}", line);
+			cemuLog_log(LogType::Force, "[4Glory] {}", line);
 			if (g_s.logLines.size() >= 64)
 				g_s.logLines.pop_front();
 			g_s.logLines.push_back(std::move(line));
@@ -1043,7 +1043,7 @@ namespace BrawlOnline
 		std::string err;
 		const bool hasRoom = ParseModsRoomConfig(cfg, &err);
 		if (!hasRoom && !err.empty())
-			cemuLog_log(LogType::Force, "[BrawlOnline] {}", err);
+			cemuLog_log(LogType::Force, "[4Glory] {}", err);
 
 		{
 			std::lock_guard slk(g_s.mtx);
@@ -1052,7 +1052,7 @@ namespace BrawlOnline
 				if (enet_initialize() == 0)
 					g_s.enetInitialized = true;
 				else
-					cemuLog_log(LogType::Force, "[BrawlOnline] enet_initialize() failed");
+					cemuLog_log(LogType::Force, "[4Glory] enet_initialize() failed");
 			}
 			g_s.cfg = cfg;
 			g_s.done = false;

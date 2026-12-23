@@ -989,7 +989,7 @@ namespace Smash4Online::Detail
 			}
 			else
 			{
-				cemuLog_log(LogType::Force, "[Smash4Online] Matchmaking/Room handover ready (matchId={}, localSlot={}, localPort={}, players={}) — launching match",
+				cemuLog_log(LogType::Force, "[Smash4Online] Matchmaking/Room handover ready (matchId={}, localSlot={}, localPort={}, players={}) - launching match",
 					ho.matchId, ho.localSlot, ho.localPort, ho.players.size());
 				RequestMatchLaunch(setup);
 			}
@@ -1505,12 +1505,9 @@ namespace Smash4Online::Detail
 			localPortCol, setup.stageId, localPkt.stageVote, localPkt.reserved[1]);
 		uint8_t localHandicapIdx = 0u;
 		{
-			uint8_t handicapMode = 0u;
-			uint16_t maxHandicapPct = 0u;
-#if defined(ENABLE_4GLORY_PLUGIN)
-			if (IsForGloryMode())
-				ForGloryOnline::Extensions::GetDefaultOnlineHandicapPolicy(handicapMode, maxHandicapPct);
-#endif
+			const EffectiveHandicapPolicy hcPol = GetActiveOnlineHandicapPolicy();
+			const uint8_t handicapMode = hcPol.handicapMode;
+			const uint16_t maxHandicapPct = hcPol.maxHandicapPct;
 			if (handicapMode == 2u && maxHandicapPct > 0u)
 			{
 				const uint32_t localCssSlot = (g_inRoomSessionMode && ho.localSlot >= 0 && ho.localSlot < 8)
@@ -1520,7 +1517,8 @@ namespace Smash4Online::Detail
 #if defined(ENABLE_4GLORY_PLUGIN)
 				localHandicapIdx = smash4_online::guest_layout::clamp_handicap_idx(rawIdx, maxHandicapPct);
 #else
-				localHandicapIdx = (rawIdx > 3u) ? 3u : rawIdx;
+				const uint8_t maxIdx = static_cast<uint8_t>(std::min<uint16_t>(maxHandicapPct / 10u, 8u));
+				localHandicapIdx = (rawIdx > maxIdx) ? maxIdx : rawIdx;
 #endif
 			}
 			setup.players[localPkt.slot].handicapIdx = localHandicapIdx;

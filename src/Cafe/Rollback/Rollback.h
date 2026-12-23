@@ -1,6 +1,8 @@
 #pragma once
 
 #include "input/api/GameCube/GCPadStatus.h"
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -107,6 +109,30 @@ namespace Rollback
 	bool IsTestWaitingStart();
 	void PrepareShutdownBeforeTitleStop();
 	void ShutdownAll();
+
+	// Monotonic steady-clock anchor for opt-in Vulkan PresentHold pacing.
+	inline std::atomic<int64_t>& CurrentFrameDueNsStorage() noexcept
+	{
+		static std::atomic<int64_t> s_currentFrameDueNs{0};
+		return s_currentFrameDueNs;
+	}
+
+	inline int64_t SteadyClockNs() noexcept
+	{
+		return static_cast<int64_t>(
+			std::chrono::duration_cast<std::chrono::nanoseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count());
+	}
+
+	inline void SetCurrentFrameDueNs(int64_t dueNs) noexcept
+	{
+		CurrentFrameDueNsStorage().store(dueNs, std::memory_order_release);
+	}
+
+	inline int64_t GetCurrentFrameDueNs() noexcept
+	{
+		return CurrentFrameDueNsStorage().load(std::memory_order_acquire);
+	}
 
 	// ---- Gameplay-Only Rollback (Layer A: BaseSnapshot + per-match engage/disengage) ----
 	// All four lifecycle calls execute on g_idleLoopFiber[0] inside HandleBoundary().

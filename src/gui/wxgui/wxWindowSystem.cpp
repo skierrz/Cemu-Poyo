@@ -23,8 +23,10 @@
 #include "wxgui/MainWindow.h"
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "config/ActiveSettings.h"
+#include "config/LaunchSettings.h"
 #include "config/NetworkSettings.h"
 #include "config/CemuConfig.h"
+#include <iostream>
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Cafe/CafeSystem.h"
 
@@ -58,6 +60,11 @@ void WindowSystem::Create()
 
 void WindowSystem::ShowErrorDialog(std::string_view message, std::string_view title, std::optional<WindowSystem::ErrorCategory> /*errorId*/)
 {
+	if (LaunchSettings::ConvertWuaEnabled())
+	{
+		std::cerr << "[WUA] " << message << std::endl;
+		return;
+	}
 	wxString caption;
 	if (title.empty())
 		caption = wxASCII_STR(wxMessageBoxCaptionStr);

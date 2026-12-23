@@ -938,13 +938,19 @@ namespace Smash4Online
 				const LocalPadSource lockedSrc = static_cast<LocalPadSource>(g_sssLockedPadSource.load(std::memory_order_acquire));
 				const uint32_t lockedGc = g_sssLockedGcPort.load(std::memory_order_acquire);
 				const bool anyonePicks = g_sssAnyonePicksActive.load(std::memory_order_acquire);
+				bool allowYOmegaToggle = false;
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (IsForGloryMode())
+					allowYOmegaToggle = ForGloryOnline::Extensions::IsRankedSssOmegaTogglePermittedNow();
+#endif
 				const int chOrPort = (src == LocalPadSource::GameCube) ? gcPort : 0;
 				StageSelectInputFilterResult res{};
 				{
 					std::lock_guard lk(g_mtx);
 					res = EvaluateStageSelectControllerFilter(
 						src, chOrPort, lockedSrc, lockedGc, anyonePicks,
-						(hold & kBtnPlus) != 0u, g_sssStartNeedRelease, g_sssPrevPlusHeld);
+						(hold & kBtnPlus) != 0u, g_sssStartNeedRelease, g_sssPrevPlusHeld,
+						allowYOmegaToggle);
 				}
 				if (res.blockAll)
 				{
@@ -958,6 +964,13 @@ namespace Smash4Online
 					hold &= ~kBtnB;
 					trig &= ~kBtnB;
 					release &= ~kBtnB;
+					modified = true;
+				}
+				if (res.stripY && ((hold | trig | release) & kBtnY))
+				{
+					hold &= ~kBtnY;
+					trig &= ~kBtnY;
+					release &= ~kBtnY;
 					modified = true;
 				}
 				if (res.stripPlus && ((hold | trig | release) & kBtnPlus))

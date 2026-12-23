@@ -1467,6 +1467,28 @@ namespace
 		AddShadowText(v.dl, v.small, txtSz, ImVec2(cx, ty), pal.textSecondary, ": Disconnect");
 	}
 
+	void RenderBootJoinCurtain(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	{
+		const float alpha = std::clamp(s4.bootJoinCurtainAlpha, 0.0f, 1.0f);
+		if (alpha <= 0.005f)
+			return;
+
+		// Muted dark transition curtain suppressing rapid menu-zoom visuals during join-room.json CSS boot.
+		const ImU32 matteCol = FadeColor(IM_COL32(10, 12, 17, 255), alpha);
+		v.dl->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(v.winW, v.winH), matteCol);
+
+		const std::string& lbl = s4.bootJoinCurtainLabel;
+		if (!lbl.empty())
+		{
+			const float fs = std::clamp(v.smallSz * 0.96f, 12.0f, 34.0f);
+			const ImVec2 tsz = v.small->CalcTextSizeA(fs, FLT_MAX, 0.0f, lbl.c_str());
+			const float tx = std::round(v.gx + v.gw - tsz.x - 28.0f * v.sc);
+			const float ty = std::round(v.gy + v.gh - tsz.y - 24.0f * v.sc);
+			const ImU32 txtCol = FadeColor(IM_COL32(203, 213, 225, 225), alpha);
+			AddShadowText(v.dl, v.small, fs, ImVec2(tx, ty), txtCol, lbl.c_str());
+		}
+	}
+
 	void RenderStageSelectCursors(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
 	{
 		static std::array<Smash4Online::SssRemoteCursorDisplayState, 4> s_remoteDisplay{};
@@ -1478,66 +1500,69 @@ namespace
 			return;
 		}
 
-		// Canonical Smash 4 Wii U port colors: P1 Red, P2 Blue, P3 Yellow, P4 Green.
+		// Canonical Smash 4 Wii U port/team colors: 0=Red, 1=Blue, 2=Yellow, 3=Green.
 		static constexpr ImU32 kPortColors[4] = {
-			IM_COL32(0xE6, 0x39, 0x39, 255), // P1 #E63939
-			IM_COL32(0x2B, 0x7C, 0xFF, 255), // P2 #2B7CFF
-			IM_COL32(0xF0, 0xB4, 0x29, 255), // P3 #F0B429
-			IM_COL32(0x27, 0xAE, 0x60, 255), // P4 #27AE60
+			IM_COL32(0xE6, 0x39, 0x39, 255), // P1 / Red Team   #E63939
+			IM_COL32(0x2B, 0x7C, 0xFF, 255), // P2 / Blue Team  #2B7CFF
+			IM_COL32(0xF0, 0xB4, 0x29, 255), // P3 / Yellow     #F0B429
+			IM_COL32(0x27, 0xAE, 0x60, 255), // P4 / Green Team #27AE60
 		};
 		static constexpr const char* kPortLabels[4] = { "P1", "P2", "P3", "P4" };
 
-		const auto drawPortBadge = [&](float anchorX, float anchorY, int portSlot, bool isLocal) {
+		// Brawl Online / P+ style cursor reticle with centered P1-P4 marker directly ON TOP of each cursor:
+		// normalized scale across P1..P4, crisp dark outer contrast ring, port-colored in 1v1/FFA,
+		// team-colored in 2v2 Teams, and strictly clamped within viewport margins so no reticle clips off-edge.
+		const float rOuter = std::round(19.5f * v.sc);
+		const float rInner = std::round(14.5f * v.sc);
+		const float tickIn = std::round(15.5f * v.sc);
+		const float tickOut = std::round(25.5f * v.sc);
+		const float edgePad = std::round(28.0f * v.sc);
+
+		const auto drawCenteredCursor = [&](float rawX, float rawY, int portSlot, bool isLocal, float alpha) {
 			const int p = std::clamp(portSlot, 0, 3);
-			const float alpha = isLocal ? 1.0f : 0.90f;
-			const ImU32 fillCol = FadeColor(kPortColors[p], alpha);
-			const ImU32 inkCol = FadeColor(IM_COL32(10, 11, 14, 255), alpha);
-			const ImU32 hiCol = FadeColor(IM_COL32(255, 255, 255, 90), alpha);
-			const ImU32 txtCol = FadeColor(IM_COL32(255, 255, 255, 255), alpha);
+			const int colIdx = Smash4Online::ResolveSssCursorColorIndex(p, cs.teamBattle, cs.slotTeamIds[p]);
+			const float cx = std::round(std::clamp(rawX, v.gx + edgePad, v.gx + v.gw - edgePad));
+			const float cy = std::round(std::clamp(rawY, v.gy + edgePad, v.gy + v.gh - edgePad));
 
+			const ImU32 accentCol = FadeColor(kPortColors[colIdx], alpha);
+			const ImU32 inkCol = FadeColor(IM_COL32(8, 10, 14, 240), alpha);
+			const ImU32 whiteCol = FadeColor(IM_COL32(255, 255, 255, 235), alpha);
+			const ImU32 discFill = FadeColor(IM_COL32(10, 12, 18, 210), alpha);
+
+			// 1. Smash 4-proportion crosshair ring + 4 cardinal ticks (uniform scale for P1..P4).
+			const float ringInkW = std::max(4.0f, 5.8f * v.sc);
+			const float ringColW = std::max(2.4f, 3.4f * v.sc);
+			v.dl->AddCircle(ImVec2(cx, cy), rOuter, inkCol, 32, ringInkW);
+			v.dl->AddCircle(ImVec2(cx, cy), rOuter, accentCol, 32, ringColW);
+			v.dl->AddCircle(ImVec2(cx, cy), rInner, whiteCol, 28, std::max(1.0f, 1.3f * v.sc));
+
+			const float tkDark = std::max(3.4f, 4.8f * v.sc);
+			const float tkCol = std::max(1.8f, 2.6f * v.sc);
+			const ImVec2 dirs[4] = { ImVec2(0.0f, -1.0f), ImVec2(0.0f, 1.0f), ImVec2(-1.0f, 0.0f), ImVec2(1.0f, 0.0f) };
+			for (const ImVec2& d : dirs)
+			{
+				const ImVec2 p0(cx + d.x * tickIn, cy + d.y * tickIn);
+				const ImVec2 p1(cx + d.x * tickOut, cy + d.y * tickOut);
+				v.dl->AddLine(p0, p1, inkCol, tkDark);
+				v.dl->AddLine(p0, p1, accentCol, tkCol);
+			}
+
+			// 2. Centered Brawl Online / P+ style P1-P4 medallion directly ON TOP of the reticle center.
 			const char* lbl = kPortLabels[p];
-			const float fontSz = std::clamp((isLocal ? 17.0f : 15.5f) * v.sc, 12.0f, 40.0f);
+			const float fontSz = std::clamp((isLocal ? 15.0f : 14.5f) * v.sc, 11.0f, 36.0f);
 			const ImVec2 tsz = v.big->CalcTextSizeA(fontSz, FLT_MAX, 0.0f, lbl);
-			const float padX = std::round((isLocal ? 7.0f : 6.0f) * v.sc);
-			const float padY = std::round((isLocal ? 2.5f : 2.0f) * v.sc);
-			const float bw = std::round(tsz.x + padX * 2.0f);
-			const float bh = std::round(tsz.y + padY * 2.0f);
-			const float slant = std::round(bh * 0.22f);
+			const float discR = std::max(rInner - 1.5f * v.sc, std::round(std::max(tsz.x, tsz.y) * 0.56f));
+			v.dl->AddCircleFilled(ImVec2(cx, cy), discR, discFill, 24);
+			v.dl->AddCircle(ImVec2(cx, cy), discR, accentCol, 24, std::max(1.4f, 1.8f * v.sc));
 
-			// Tuck badge beside/below cursor without blocking the pointer tip; flip near edges.
-			float bx0 = std::round(anchorX + 18.0f * v.sc);
-			float by0 = std::round(anchorY + 14.0f * v.sc);
-			if (bx0 + bw + slant > v.gx + v.gw - 6.0f * v.sc)
-				bx0 = std::round(anchorX - 18.0f * v.sc - bw - slant);
-			if (by0 + bh > v.gy + v.gh - 6.0f * v.sc)
-				by0 = std::round(anchorY - 14.0f * v.sc - bh);
-
-			ImVec2 poly[4] = {
-				ImVec2(bx0 + slant, by0),
-				ImVec2(bx0 + bw + slant, by0),
-				ImVec2(bx0 + bw, by0 + bh),
-				ImVec2(bx0, by0 + bh),
-			};
-			const float sh = std::max(1.5f, std::round(2.0f * v.sc));
-			ImVec2 shPoly[4] = {
-				ImVec2(poly[0].x + sh, poly[0].y + sh),
-				ImVec2(poly[1].x + sh, poly[1].y + sh),
-				ImVec2(poly[2].x + sh, poly[2].y + sh),
-				ImVec2(poly[3].x + sh, poly[3].y + sh),
-			};
-			v.dl->AddConvexPolyFilled(shPoly, 4, FadeColor(IM_COL32(0, 0, 0, 145), alpha));
-			v.dl->AddConvexPolyFilled(poly, 4, fillCol);
-			v.dl->AddLine(ImVec2(poly[0].x + 1.0f, poly[0].y + 1.5f), ImVec2(poly[1].x - 1.0f, poly[1].y + 1.5f), hiCol, std::max(1.0f, 1.2f * v.sc));
-			v.dl->AddPolyline(poly, 4, inkCol, ImDrawFlags_Closed, std::max(1.5f, 2.0f * v.sc));
-
-			const float tx = std::round(bx0 + slant * 0.5f + (bw - tsz.x) * 0.5f);
-			const float ty = std::round(by0 + (bh - tsz.y) * 0.5f);
-			const float outOff = std::max(1.0f, std::round(1.3f * v.sc));
+			const float tx = std::round(cx - tsz.x * 0.5f);
+			const float ty = std::round(cy - tsz.y * 0.5f);
+			const float outOff = std::max(1.0f, std::round(1.2f * v.sc));
 			v.dl->AddText(v.big, fontSz, ImVec2(tx - outOff, ty), inkCol, lbl);
 			v.dl->AddText(v.big, fontSz, ImVec2(tx + outOff, ty), inkCol, lbl);
 			v.dl->AddText(v.big, fontSz, ImVec2(tx, ty - outOff), inkCol, lbl);
 			v.dl->AddText(v.big, fontSz, ImVec2(tx, ty + outOff), inkCol, lbl);
-			v.dl->AddText(v.big, fontSz, ImVec2(tx, ty), txtCol, lbl);
+			v.dl->AddText(v.big, fontSz, ImVec2(tx, ty), whiteCol, lbl);
 		};
 
 		// 1. Layer REMOTE cursors behind the local cursor so players never confuse cursors.
@@ -1557,39 +1582,10 @@ namespace
 			{
 				continue;
 			}
-
-			const float rx = std::round(v.px(s_remoteDisplay[s].curX));
-			const float ry = std::round(v.py(s_remoteDisplay[s].curY));
-			const float rOuter = std::round(15.0f * v.sc);
-			const float rInner = std::round(10.5f * v.sc);
-			const float tickOut = std::round(20.0f * v.sc);
-			const float tickIn = std::round(11.0f * v.sc);
-			const ImU32 portCol = FadeColor(kPortColors[s], 0.88f);
-			const ImU32 inkCol = IM_COL32(10, 11, 14, 210);
-			const ImU32 whiteCol = IM_COL32(255, 255, 255, 210);
-
-			// Smash 4-style target reticle: dark outline + port ring + cardinal ticks + open center pip.
-			v.dl->AddCircle(ImVec2(rx, ry), rOuter, inkCol, 28, std::max(3.5f, 5.2f * v.sc));
-			v.dl->AddCircle(ImVec2(rx, ry), rOuter, portCol, 28, std::max(2.0f, 3.0f * v.sc));
-			v.dl->AddCircle(ImVec2(rx, ry), rInner, whiteCol, 24, std::max(1.0f, 1.2f * v.sc));
-
-			const float tkDark = std::max(3.0f, 4.4f * v.sc);
-			const float tkCol = std::max(1.6f, 2.4f * v.sc);
-			const ImVec2 dirs[4] = { ImVec2(0.0f, -1.0f), ImVec2(0.0f, 1.0f), ImVec2(-1.0f, 0.0f), ImVec2(1.0f, 0.0f) };
-			for (const ImVec2& d : dirs)
-			{
-				const ImVec2 p0(rx + d.x * tickIn, ry + d.y * tickIn);
-				const ImVec2 p1(rx + d.x * tickOut, ry + d.y * tickOut);
-				v.dl->AddLine(p0, p1, inkCol, tkDark);
-				v.dl->AddLine(p0, p1, portCol, tkCol);
-			}
-			v.dl->AddCircleFilled(ImVec2(rx, ry), std::max(2.0f, 2.8f * v.sc), inkCol, 12);
-			v.dl->AddCircleFilled(ImVec2(rx, ry), std::max(1.2f, 1.8f * v.sc), whiteCol, 12);
-
-			drawPortBadge(rx, ry, s, /*isLocal=*/false);
+			drawCenteredCursor(v.px(s_remoteDisplay[s].curX), v.py(s_remoteDisplay[s].curY), s, /*isLocal=*/false, 0.92f);
 		}
 
-		// 2. Layer LOCAL cursor's port badge on top beside/below Smash 4's native cursor.
+		// 2. Layer LOCAL cursor reticle + centered P1-P4 marker directly ON TOP of Smash 4's cursor.
 		const bool localPosOk = cs.localValid &&
 			std::isfinite(cs.localNormX) && std::isfinite(cs.localNormY) &&
 			cs.localNormX >= 0.0f && cs.localNormX <= 1.0f &&
@@ -1597,9 +1593,8 @@ namespace
 			!(cs.localNormX == 0.0f && cs.localNormY == 0.0f);
 		if (localPosOk)
 		{
-			const float lx = std::round(v.px(cs.localNormX));
-			const float ly = std::round(v.py(cs.localNormY));
-			drawPortBadge(lx, ly, cs.localSlot, /*isLocal=*/true);
+			const float localAlpha = (cs.rankedModal && !cs.isLocalTurn) ? 0.78f : 1.0f;
+			drawCenteredCursor(v.px(cs.localNormX), v.py(cs.localNormY), cs.localSlot, /*isLocal=*/true, localAlpha);
 		}
 	}
 } // namespace
@@ -1683,6 +1678,9 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 
 	// 4. Full 1:1 BrawlOnline interactive Chat (T) window + QuickChat 4-way D-pad compass
 	RenderInteractiveChat(v, s4);
+
+	// 5. Muted dark transition curtain during launcher join-room.json CSS boot (above menus until CSS settles)
+	RenderBootJoinCurtain(v, s4);
 }
 
 } // namespace Smash4OverlayUi

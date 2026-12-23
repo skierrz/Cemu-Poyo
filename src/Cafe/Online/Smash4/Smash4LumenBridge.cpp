@@ -483,7 +483,7 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookLumenSetTextUtf16BySlot(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
-		// leaf=true: NEVER call CallGuest here — substitute ctx.gpr[5] in place!
+		// leaf=true: NEVER call CallGuest here - substitute ctx.gpr[5] in place!
 		if (g_inPanelTextWrite || !g_onlineCssSession || !g_onCssLive)
 			return PoyoBridge::GuestHookAction::RunOriginal;
 		bool inRoom = false;

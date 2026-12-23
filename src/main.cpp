@@ -16,6 +16,7 @@
 #include "Cafe/Rollback/RollbackHarness.h"
 #include "Cafe/TitleList/TitleList.h"
 #include "Cafe/TitleList/SaveList.h"
+#include "Cafe/TitleList/WuaCliConverter.h"
 
 #include "Common/ExceptionHandler/ExceptionHandler.h"
 #include "Common/cpu_features.h"
@@ -241,6 +242,8 @@ int wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int
 	auto parse_rc = LaunchSettings::HandleCommandline(lpCmdLine);
 	if (parse_rc.has_value())
 		return *parse_rc;
+	if (LaunchSettings::ConvertWuaEnabled())
+		return WuaCliConverter::RunFromLaunchSettings();
 	BrawlOnline::Start();
 	RollbackHarness::Start();
 	WindowSystem::Create();
@@ -259,6 +262,8 @@ int main(int argc, char* argv[])
 	auto parse_rc = LaunchSettings::HandleCommandline(argc, argv);
 	if (parse_rc.has_value())
 		return *parse_rc;
+	if (LaunchSettings::ConvertWuaEnabled())
+		return WuaCliConverter::RunFromLaunchSettings();
 	BrawlOnline::Start();
 	RollbackHarness::Start();
 	WindowSystem::Create();
@@ -282,6 +287,8 @@ int main(int argc, char *argv[])
 	auto parse_rc = LaunchSettings::HandleCommandline(argc, argv);
   if (parse_rc.has_value())
 		return *parse_rc;
+	if (LaunchSettings::ConvertWuaEnabled())
+		return WuaCliConverter::RunFromLaunchSettings();
 	BrawlOnline::Start();
 	RollbackHarness::Start();
 	WindowSystem::Create();

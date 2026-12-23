@@ -280,6 +280,7 @@ namespace Smash4Online::Detail
 		if (!g_enabled.load(std::memory_order_relaxed))
 			return false;
 		if (ForGloryOnline::OnlineChatUi::IsShown() ||
+		    g_bootJoinCurtainActive.load(std::memory_order_acquire) ||
 		    g_inOnlineStageStrike.load(std::memory_order_acquire) ||
 		    g_inPracticeQueue.load(std::memory_order_acquire) ||
 		    g_pauseQuitHintFrames.load(std::memory_order_acquire) > 0 ||
@@ -1115,15 +1116,16 @@ namespace Smash4Online
 				out.sssRemoteHoverText = std::move(hov);
 				if (ss.anyonePicks)
 				{
-					out.sssLegendText = "A: Pick Stage  |  START: Random  |  X: Omega";
+					out.sssLegendText = "A: Pick Stage  |  START: Random  |  L/R: Pages";
 				}
 				else
 				{
 					out.sssLegendText = ss.myTurn
-						? (ss.isStriking ? "A: Strike Starter" : (ss.type == BrawlOnlineCore::StageStepType::Ban ? "A: Ban Stage" : "A: Pick Stage"))
+						? (ss.isStriking ? "X: Strike Starter" : (ss.type == BrawlOnlineCore::StageStepType::Ban ? "X: Ban Stage" : "A: Pick Stage"))
 						: "Waiting for opponent...";
-					if (ss.alternateStages && !ss.omegaStages.empty())
-						out.sssLegendText += "  |  X: Omega";
+					if (out.inRoomMode && ss.myTurn && !ss.isStriking && ss.type == BrawlOnlineCore::StageStepType::Pick &&
+					    ss.alternateStages && !ss.omegaStages.empty())
+						out.sssLegendText += "  |  Y: Omega";
 				}
 			}
 
@@ -1136,6 +1138,13 @@ namespace Smash4Online
 				out.sssCursors.active = true;
 				out.sssCursors.nowMs = nowMs;
 				out.sssCursors.localPage = g_s4ssLocalCursorPage.load(std::memory_order_relaxed);
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (IsForGloryMode() && ForGloryOnline::Extensions::IsRankedSssActive())
+				{
+					out.sssCursors.rankedModal = true;
+					out.sssCursors.isLocalTurn = ForGloryOnline::Extensions::CanLocalSlotActOnRankedSss();
+				}
+#endif
 				float lnx = -1.0f;
 				float lny = -1.0f;
 				if (g_s4ssLocalCursorValid.load(std::memory_order_acquire) &&
@@ -1156,8 +1165,17 @@ namespace Smash4Online
 				else if (g_sssAnyonePicksCoord.active)
 					mySlot = static_cast<int>(g_sssAnyonePicksCoord.localSlot);
 				out.sssCursors.localSlot = std::clamp(mySlot, 0, 3);
+				bool isDoublesSss = g_activeSetup.teamBattle;
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (IsForGloryMode() && ForGloryOnline::Extensions::IsRankedSss2v2TeamsActive())
+					isDoublesSss = true;
+#endif
+				out.sssCursors.teamBattle = isDoublesSss;
 				for (int s = 0; s < 4; ++s)
 				{
+					out.sssCursors.slotTeamIds[s] = g_activeSetup.players[s].active
+						? g_activeSetup.players[s].teamId
+						: static_cast<uint8_t>(s);
 					const auto& rh = g_s4ssRemoteHover[s];
 					float rnx = -1.0f;
 					float rny = -1.0f;
@@ -1173,6 +1191,35 @@ namespace Smash4Online
 						out.sssCursors.remotes[s].lastSeenMs = rh.lastCursorMs;
 						out.sssCursors.remotes[s].isOmega = (rh.isOmega != 0u);
 					}
+				}
+			}
+
+			// Muted dark transition curtain during launcher join-room.json / direct CSS boot
+			if (g_bootJoinCurtainActive.load(std::memory_order_acquire))
+			{
+				const auto nowTp = std::chrono::steady_clock::now();
+				bool fading = false;
+				uint64_t armedMs = 0u;
+				uint64_t fadeMs = 0u;
+				std::string label;
+				{
+					std::lock_guard lk(g_mtx);
+					fading = g_bootJoinCurtainFading;
+					if (nowTp >= g_bootJoinCurtainArmedAt)
+						armedMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(nowTp - g_bootJoinCurtainArmedAt).count());
+					if (fading && nowTp >= g_bootJoinCurtainFadeStartAt)
+						fadeMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(nowTp - g_bootJoinCurtainFadeStartAt).count());
+					label = g_bootJoinCurtainLabel;
+				}
+				const float alpha = ComputeBootJoinCurtainAlpha(true, fading, armedMs, fadeMs);
+				if (alpha <= 0.001f)
+				{
+					ClearBootJoinCurtain();
+				}
+				else
+				{
+					out.bootJoinCurtainAlpha = alpha;
+					out.bootJoinCurtainLabel = std::move(label);
 				}
 			}
 
@@ -2776,13 +2823,53 @@ namespace Smash4Online
 					g_lastLauncherDirectSeq = room.launcherDirectSeq;
 				}
 			}
+			// Arm muted dark transition curtain immediately during cold-boot join-room.json
+			// progression (Title -> MenuSequence -> MenuButtonSequence -> MeleeLocalSequence -> CSS)
+			// so rapid menu-zoom transitions are smoothly masked until Online CSS settles.
+			const bool pendingLauncherBootIpc =
+				(room.launcherJoinSeq != g_lastLauncherJoinSeq) ||
+				(room.launcherCreateSeq != g_lastLauncherCreateSeq) ||
+				(room.launcherDirectSeq != g_lastLauncherDirectSeq);
+			if (IsForGloryMode() && pendingLauncherBootIpc && !onCss &&
+			    !g_bootJoinCurtainActive.load(std::memory_order_acquire) &&
+			    !g_inMeleeScene.load(std::memory_order_acquire))
+			{
+				const char* lbl = "Entering Online CSS...";
+				if (room.launcherJoinSeq != g_lastLauncherJoinSeq)
+					lbl = "Joining Room...";
+				else if (room.launcherCreateSeq != g_lastLauncherCreateSeq)
+					lbl = "Creating Room...";
+				else if (room.launcherDirectSeq != g_lastLauncherDirectSeq)
+				{
+					const uint8_t qCode = static_cast<uint8_t>(room.launcherDirectQueue & 0x7Fu);
+					if (qCode == 1u) lbl = "Entering Unranked CSS...";
+					else if (qCode == 2u) lbl = "Entering Ranked CSS...";
+					else if (qCode == 3u) lbl = "Entering 2v2 CSS...";
+					else lbl = "Entering Direct CSS...";
+				}
+				ArmBootJoinCurtain(lbl);
+			}
+			if (g_bootJoinCurtainActive.load(std::memory_order_acquire))
+			{
+				if (g_inMeleeScene.load(std::memory_order_acquire) || curState == State::StageStriking)
+				{
+					ClearBootJoinCurtain();
+				}
+				else if (onCss && liveCssFrames >= 16u && !pendingLauncherBootIpc &&
+				         g_pendingReplaceSceneNameVa.load(std::memory_order_acquire) == 0u)
+				{
+					BeginBootJoinCurtainFadeOut();
+				}
+			}
 			if (fgReadyForLauncherTransition &&
 			    CanAcceptLauncherIpc(GetMatchLifecyclePhase(), g_inMeleeScene.load(std::memory_order_acquire)))
 			{
 				if (room.launcherJoinSeq != g_lastLauncherJoinSeq || room.launcherCreateSeq != g_lastLauncherCreateSeq)
 				{
+					const bool isJoinReq = (room.launcherJoinSeq != g_lastLauncherJoinSeq);
 					g_lastLauncherJoinSeq = room.launcherJoinSeq;
 					g_lastLauncherCreateSeq = room.launcherCreateSeq;
+					ArmBootJoinCurtain(isJoinReq ? "Joining Room..." : "Creating Room...");
 					g_btn08Widget.store(0u, std::memory_order_release);
 					{
 						std::lock_guard lk(g_mtx);
@@ -2919,7 +3006,15 @@ namespace Smash4Online
 						UpdateOnlineCssMsbtOverrides();
 						WriteBE32(kVaGlobalModeId, 0x01u);
 						if (needCssRebuild)
+						{
+							const char* lbl = "Entering Online CSS...";
+							if (lmode == BrawlOnlineCore::SearchMode::Unranked) lbl = "Entering Unranked CSS...";
+							else if (lmode == BrawlOnlineCore::SearchMode::Ranked) lbl = "Entering Ranked CSS...";
+							else if (lmode == BrawlOnlineCore::SearchMode::Twos) lbl = "Entering 2v2 CSS...";
+							else if (lmode == BrawlOnlineCore::SearchMode::Direct) lbl = "Entering Direct CSS...";
+							ArmBootJoinCurtain(lbl);
 							g_pendingReplaceSceneNameVa.store(kVaMeleeLocalSeqSceneName, std::memory_order_release);
+						}
 						if (lmode == BrawlOnlineCore::SearchMode::Direct)
 						{
 							cemuLog_log(LogType::Force, "[Smash4OnlineUI] Launcher Direct 1v1 invite '{}' -> landing IDLE on Direct CSS (pre-filled; press START to connect, rebuild={})",
@@ -3700,7 +3795,7 @@ namespace Smash4Online
 				if (simF >= 90)
 				{
 					g_selfTest.game1HashAt60 = Rollback::GetCurrentMatchRamHash();
-					cemuLog_log(LogType::Force, "[Smash4OnlineTest] Game 1 reached simFrame={} (liveFrame={}) RAM hash=0x{:016x} — triggering Salty Runback (Game 2)",
+					cemuLog_log(LogType::Force, "[Smash4OnlineTest] Game 1 reached simFrame={} (liveFrame={}) RAM hash=0x{:016x} - triggering Salty Runback (Game 2)",
 						simF, liveFrame, g_selfTest.game1HashAt60);
 					g_selfTest.stage = 3;
 					RequestMatchLaunch(BuildSelfTestSetup());
@@ -3821,7 +3916,7 @@ namespace Smash4Online
 						cemuLog_log(LogType::Force, "[Smash4OnlineTest] Post-RestoreBaseSnapshot: thr=0x{:016x} (g1=0x{:016x}) {}",
 							prThr, g_selfTest.game1ThrPostRestore, prThr == g_selfTest.game1ThrPostRestore ? "EXACT" : "DIFF!");
 				}
-				cemuLog_log(LogType::Force, "[Smash4Online] BaseSnapshot restored — armed guest LaunchMelee transition (stage={}, seed=0x{:016x})",
+				cemuLog_log(LogType::Force, "[Smash4Online] BaseSnapshot restored - armed guest LaunchMelee transition (stage={}, seed=0x{:016x})",
 					nextSetup.stageId, nextSetup.matchSeed);
 			}
 			return;
@@ -4141,6 +4236,7 @@ namespace Smash4Online
 		g_lastLauncherJoinSeq = 0u;
 		g_lastLauncherCreateSeq = 0u;
 		g_lastLauncherDirectSeq = 0u;
+		ClearBootJoinCurtain();
 		if (g_coreInited.exchange(false, std::memory_order_acq_rel))
 		{
 			BrawlOnlineCore::Shutdown();

@@ -800,7 +800,7 @@ MTL::BlitOption GetBlitOptionForTexture(const LatteTextureMtl* texture) {
 
         case MTL::PixelFormatDepth24Unorm_Stencil8:
         case MTL::PixelFormatDepth32Float_Stencil8:
-            // Can't copy both in one call — caller must specify.
+            // Can't copy both in one call - caller must specify.
             // Default to depth
             return MTL::BlitOptionDepthFromDepthStencil;
 

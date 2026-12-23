@@ -1,0 +1,248 @@
+#pragma once
+
+// Opt-in adaptive online presentation hold controller for smooth frame cadence.
+//
+// Cemu-Poyo policy (strictly opt-in, default OFF = Raw 0 ms):
+// - OFF (0 ms) by default unless user explicitly opts in via config
+//   (PresentHoldMs: 0 = Off, 4 = Balanced 4ms, 8 = Smooth 8ms) or env
+//   CEMU_PRESENT_HOLD_MS=0|4|8.
+// - Active ONLY during live paced online rollback matches (Rollback::IsActive()),
+//   never in menus, offline play, unpaced benchmarks, or nullPresent mode.
+// - Auto-bypasses when the active Vulkan swapchain uses VK_PRESENT_MODE_FIFO_KHR.
+// - Runs exclusively on vkPresentThread after waiting for the current frame's
+//   GPU completion fence, with zero impact on PPC/Rollback determinism.
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+
+namespace cafe::host {
+
+struct PresentHoldPolicy {
+    bool enabled = false;
+    int64_t cap_ns = 0;
+};
+
+class PresentHold {
+public:
+    static constexpr size_t kWindowSize = 120;
+    static constexpr int64_t kStallRejectNs = 16683333LL;       // 16.683 ms (1001/60000 s)
+    static constexpr int64_t kMaxHoldNs = 8000000LL;            // 8.0 ms max added hold cap
+    static constexpr int64_t kBalancedHoldNs = 4000000LL;       // 4.0 ms balanced preset
+    static constexpr int64_t kOnlineMaxHoldNs = kMaxHoldNs;
+    static constexpr int64_t kOfflineVrrMaxHoldNs = 2500000LL;  // 2.5 ms offline VRR cap
+    static constexpr int64_t kSlackReserveNs = 1000000LL;       // 1.0 ms safety reserve before frame budget
+    static constexpr int64_t kMaxAdaptiveDeadlineNs = kStallRejectNs - kSlackReserveNs; // 15.683 ms
+    static constexpr uint32_t kMinBacklogPauseFrames = 30u;     // anti-thrash pause after backlogged present
+    static constexpr uint32_t kMaxBacklogPauseFrames = 120u;
+    static constexpr int64_t kMaxSlewUpPerFrameNs = 250000LL;   // +0.25 ms/frame upward slew cap
+    static constexpr int64_t kMaxSlewDownPerFrameNs = 150000LL; // -0.15 ms/frame downward slew cap
+
+    static int64_t slew_smoothed_hold_ns(int64_t prev_smoothed_ns, int64_t raw_target_ns,
+                                         int64_t cap_ns, bool allow_instant_lock = true) noexcept {
+        const int64_t clamped_target = std::clamp<int64_t>(raw_target_ns, 0, std::max<int64_t>(0, cap_ns));
+        if (clamped_target <= 0) return 0;
+        if (prev_smoothed_ns <= 0) {
+            return allow_instant_lock ? clamped_target : std::min(clamped_target, kMaxSlewUpPerFrameNs);
+        }
+        if (clamped_target > prev_smoothed_ns) {
+            return std::min(clamped_target, prev_smoothed_ns + kMaxSlewUpPerFrameNs);
+        }
+        return std::max(clamped_target, prev_smoothed_ns - kMaxSlewDownPerFrameNs);
+    }
+
+    static int64_t decay_smoothed_hold_on_pause_ns(int64_t prev_smoothed_ns) noexcept {
+        if (prev_smoothed_ns <= kMaxSlewDownPerFrameNs) return 0;
+        return prev_smoothed_ns - kMaxSlewDownPerFrameNs;
+    }
+
+    static bool is_disable_string(const char* v) noexcept {
+        if (v == nullptr || *v == '\0') return false;
+        if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "off") == 0 ||
+            std::strcmp(v, "OFF") == 0) {
+            return true;
+        }
+        char* end = nullptr;
+        const double ms = std::strtod(v, &end);
+        return end != v && *end == '\0' && std::isfinite(ms) && ms <= 0.0;
+    }
+
+    static int64_t parse_cap_ms_to_ns(const char* text, int64_t hard_cap_ns = kMaxHoldNs) noexcept {
+        if (text == nullptr || *text == '\0' || hard_cap_ns <= 0) return 0;
+        if (is_disable_string(text)) return 0;
+        char* end = nullptr;
+        const double ms = std::strtod(text, &end);
+        if (end == text || !std::isfinite(ms) || ms <= 0.0) return 0;
+        const double clamped_ns = std::clamp(ms * 1000000.0, 0.0, static_cast<double>(hard_cap_ns));
+        return static_cast<int64_t>(std::llround(clamped_ns));
+    }
+
+    // Resolves Cemu-Poyo opt-in presentation hold policy (strictly OFF by default = 0 ms).
+    // Presets: 0 (Off), 4 (Balanced), 8 (Smooth). Env override: CEMU_PRESENT_HOLD_MS=0|4|8.
+    static PresentHoldPolicy resolve_cemu_opt_in_policy(
+        bool rollback_active,
+        bool null_present,
+        bool is_fifo_present_mode,
+        int config_preset_ms,
+        const char* env_override = nullptr) noexcept {
+        if (!rollback_active || null_present || is_fifo_present_mode) {
+            return {false, 0};
+        }
+        int64_t cap_ns = 0;
+        if (env_override != nullptr && env_override[0] != '\0') {
+            cap_ns = parse_cap_ms_to_ns(env_override, kMaxHoldNs);
+        } else if (config_preset_ms > 0) {
+            const int clamped_ms = std::clamp(config_preset_ms, 0, 8);
+            cap_ns = static_cast<int64_t>(clamped_ms) * 1000000LL;
+        }
+        return cap_ns > 0 ? PresentHoldPolicy{true, cap_ns} : PresentHoldPolicy{false, 0};
+    }
+
+    static PresentHoldPolicy resolve_live_cemu_policy(
+        bool rollback_active,
+        bool null_present,
+        bool is_fifo_present_mode,
+        int config_preset_ms) noexcept {
+        return resolve_cemu_opt_in_policy(
+            rollback_active,
+            null_present,
+            is_fifo_present_mode,
+            config_preset_ms,
+            std::getenv("CEMU_PRESENT_HOLD_MS"));
+    }
+
+    void set_online(bool online) noexcept {
+        if (online_ == online) return;
+        online_ = online;
+        if (!online_) {
+            target_hold_ns_ = 0;
+            adaptive_deadline_offset_ns_ = 0;
+        } else {
+            recompute_target();
+        }
+    }
+
+    void set_max_hold_ns(int64_t cap_ns) noexcept {
+        const int64_t clamped = std::clamp<int64_t>(cap_ns, 0, kMaxHoldNs);
+        if (max_hold_ns_ == clamped) return;
+        max_hold_ns_ = clamped;
+        if (online_) recompute_target();
+    }
+
+    int64_t max_hold_ns() const noexcept { return max_hold_ns_; }
+    bool online() const noexcept { return online_; }
+
+    void reset() noexcept {
+        count_ = 0;
+        cursor_ = 0;
+        target_hold_ns_ = 0;
+        adaptive_deadline_offset_ns_ = 0;
+        median_render_ns_ = 0;
+        backlog_pause_remaining_ = 0u;
+        backlog_pause_window_ = kMinBacklogPauseFrames;
+        clean_frames_after_pause_ = 0u;
+    }
+
+    bool record_render_duration(int64_t duration_ns, bool is_hidden_resim = false) noexcept {
+        if (is_hidden_resim || duration_ns < 0 || duration_ns > kStallRejectNs) return false;
+        window_[cursor_ % kWindowSize] = duration_ns;
+        ++cursor_;
+        if (count_ < kWindowSize) ++count_;
+        recompute_target();
+        return true;
+    }
+
+    int64_t target_hold_ns() const noexcept { return online_ ? target_hold_ns_ : 0; }
+    int64_t adaptive_deadline_offset_ns() const noexcept { return online_ ? adaptive_deadline_offset_ns_ : 0; }
+    int64_t median_render_ns() const noexcept { return median_render_ns_; }
+    size_t sample_count() const noexcept { return count_; }
+
+    int64_t hold_deadline(int64_t frame_start_ns) const noexcept {
+        if (!online_) return frame_start_ns;
+        return frame_start_ns + target_hold_ns_;
+    }
+
+    int64_t available_cpu_slack_ns(int64_t current_elapsed_ns,
+                                   int64_t frame_budget_ns = kStallRejectNs) const noexcept {
+        const int64_t safe_elapsed = std::max<int64_t>(0, current_elapsed_ns);
+        const int64_t frame_slack = std::max<int64_t>(0, frame_budget_ns - kSlackReserveNs - safe_elapsed);
+        if (count_ == 0) return frame_slack;
+        const int64_t steady_slack = std::max<int64_t>(0, frame_budget_ns - kSlackReserveNs - median_render_ns_);
+        return std::min(frame_slack, steady_slack);
+    }
+
+    static int64_t clamp_hold_to_slack_ns(int64_t desired_sleep_ns, int64_t max_hold_ns,
+                                          int64_t cpu_slack_ns) noexcept {
+        if (desired_sleep_ns <= 0 || max_hold_ns <= 0 || cpu_slack_ns <= 0) return 0;
+        return std::min({desired_sleep_ns, max_hold_ns, cpu_slack_ns});
+    }
+
+    static bool should_skip_backlogged(size_t queue_depth) noexcept { return queue_depth > 1; }
+
+    bool consume_backlog_pause(size_t queue_depth) noexcept {
+        if (should_skip_backlogged(queue_depth)) {
+            backlog_pause_remaining_ = backlog_pause_window_;
+            backlog_pause_window_ = std::min(backlog_pause_window_ * 2u, kMaxBacklogPauseFrames);
+            clean_frames_after_pause_ = 0u;
+            return true;
+        }
+        if (backlog_pause_remaining_ > 0u) {
+            --backlog_pause_remaining_;
+            return true;
+        }
+        if (backlog_pause_window_ > kMinBacklogPauseFrames) {
+            ++clean_frames_after_pause_;
+            if (clean_frames_after_pause_ >= kWindowSize) {
+                backlog_pause_window_ = kMinBacklogPauseFrames;
+                clean_frames_after_pause_ = 0u;
+            }
+        }
+        return false;
+    }
+
+    uint32_t backlog_pause_remaining() const noexcept { return backlog_pause_remaining_; }
+
+private:
+    void recompute_target() noexcept {
+        if (count_ == 0) {
+            target_hold_ns_ = 0;
+            adaptive_deadline_offset_ns_ = 0;
+            median_render_ns_ = 0;
+            return;
+        }
+        std::array<int64_t, kWindowSize> sorted{};
+        std::copy_n(window_.data(), count_, sorted.data());
+        std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(count_));
+        median_render_ns_ = sorted[count_ / 2u];
+        if (!online_ || max_hold_ns_ <= 0) {
+            target_hold_ns_ = 0;
+            adaptive_deadline_offset_ns_ = 0;
+            return;
+        }
+        const size_t rank = (count_ * 99 + 99) / 100;
+        const size_t p99_idx = rank > 0 ? std::min(count_ - 1, rank - 1) : 0;
+        const int64_t raw_p99 = sorted[p99_idx];
+        target_hold_ns_ = std::clamp<int64_t>(raw_p99, 0, max_hold_ns_);
+        const int64_t max_from_median =
+            std::min<int64_t>(kMaxAdaptiveDeadlineNs, median_render_ns_ + max_hold_ns_);
+        adaptive_deadline_offset_ns_ = std::clamp<int64_t>(raw_p99, 0, max_from_median);
+    }
+
+    bool online_ = false;
+    int64_t max_hold_ns_ = kMaxHoldNs;
+    std::array<int64_t, kWindowSize> window_{};
+    size_t count_ = 0;
+    size_t cursor_ = 0;
+    int64_t target_hold_ns_ = 0;
+    int64_t adaptive_deadline_offset_ns_ = 0;
+    int64_t median_render_ns_ = 0;
+    uint32_t backlog_pause_remaining_ = 0u;
+    uint32_t backlog_pause_window_ = kMinBacklogPauseFrames;
+    uint32_t clean_frames_after_pause_ = 0u;
+};
+
+} // namespace cafe::host

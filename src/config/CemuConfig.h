@@ -443,6 +443,7 @@ struct CemuConfig
 	std::array<uint8, 16> vk_graphic_device_uuid;
 	uint64 mtl_graphic_device_uuid{ 0 };
 	ConfigValue<int> vsync{ 0 }; // 0 = off, 1+ = depending on render backend
+	ConfigValue<int> present_hold_ms{ 0 }; // opt-in online presentation hold: 0 = Off (default), 4 = 4ms, 8 = 8ms
 	ConfigValue<bool> gx2drawdone_sync { true };
 	ConfigValue<bool> render_upside_down{ false };
 	ConfigValue<bool> async_compile{ true };

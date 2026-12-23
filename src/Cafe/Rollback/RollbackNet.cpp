@@ -2256,7 +2256,7 @@ namespace Rollback
 			}
 			else if (nowNs - stallEnteredNs >= 5'000'000'000ULL)
 			{
-				cemuLog_log(LogType::Force, "[RollbackNet] P{} peer stall exceeded 5000ms — marking peer disconnected", m_localPlayer);
+				cemuLog_log(LogType::Force, "[RollbackNet] P{} peer stall exceeded 5000ms - marking peer disconnected", m_localPlayer);
 				m_peerDisconnected.store(true, std::memory_order_release);
 				m_stallStartNs.store(0, std::memory_order_release);
 				return false;
@@ -2413,6 +2413,7 @@ namespace Rollback
 			const uint64_t rem = m_nextFrameWallNs - now;
 			std::this_thread::sleep_for(std::chrono::nanoseconds(std::min<uint64_t>(rem, 1'000'000ULL)));
 		}
+		Rollback::SetCurrentFrameDueNs(static_cast<int64_t>(m_nextFrameWallNs));
 	}
 
 	picojson::object RollbackNet::BuildSessionJson() const

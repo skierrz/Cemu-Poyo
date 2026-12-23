@@ -1,4 +1,7 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
+#endif
 
 namespace Smash4Online::Detail
 {
@@ -133,6 +136,80 @@ namespace Smash4Online::Detail
 	bool g_hasPracticeActivateHelpers = false;
 	std::atomic<bool> g_bootToOnlinePending{ false };
 	std::atomic<bool> g_bootToOnlineWantWifiView{ false };
+	std::atomic<bool> g_bootJoinCurtainActive{ false };
+	bool g_bootJoinCurtainFading = false;
+	std::chrono::steady_clock::time_point g_bootJoinCurtainArmedAt{};
+	std::chrono::steady_clock::time_point g_bootJoinCurtainFadeStartAt{};
+	std::string g_bootJoinCurtainLabel;
+
+	void ArmBootJoinCurtain(const char* label) noexcept
+	{
+		std::lock_guard lk(g_mtx);
+		const auto now = std::chrono::steady_clock::now();
+		g_bootJoinCurtainArmedAt = now;
+		g_bootJoinCurtainFadeStartAt = {};
+		g_bootJoinCurtainFading = false;
+		g_bootJoinCurtainLabel = (label && label[0]) ? std::string(label) : std::string("Entering Online CSS...");
+		g_bootJoinCurtainActive.store(true, std::memory_order_release);
+	}
+
+	void BeginBootJoinCurtainFadeOut() noexcept
+	{
+		if (!g_bootJoinCurtainActive.load(std::memory_order_acquire))
+			return;
+		std::lock_guard lk(g_mtx);
+		if (!g_bootJoinCurtainFading)
+		{
+			g_bootJoinCurtainFading = true;
+			g_bootJoinCurtainFadeStartAt = std::chrono::steady_clock::now();
+		}
+	}
+
+	void ClearBootJoinCurtain() noexcept
+	{
+		g_bootJoinCurtainActive.store(false, std::memory_order_release);
+		std::lock_guard lk(g_mtx);
+		g_bootJoinCurtainFading = false;
+		g_bootJoinCurtainLabel.clear();
+	}
+
+	EffectiveHandicapPolicy GetActiveOnlineHandicapPolicy() noexcept
+	{
+		BrawlOnlineCore::SearchMode searchMode = BrawlOnlineCore::SearchMode::Unranked;
+		bool inRoom = false;
+		bool roomHandicap = false;
+		uint16_t roomMaxPct = 0u;
+		bool hasRulesetCode = false;
+		{
+			std::lock_guard lk(g_mtx);
+			searchMode = g_activeSearchMode;
+			inRoom = g_inRoomSessionMode;
+			roomHandicap = g_roomRules.handicap;
+			roomMaxPct = g_roomRules.handicapMaxPercent;
+			hasRulesetCode = !g_roomRules.rulesetCode.empty();
+		}
+		uint8_t modMode = 0u;
+		uint16_t modMaxPct = 0u;
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+			ForGloryOnline::Extensions::GetDefaultOnlineHandicapPolicy(modMode, modMaxPct);
+#endif
+		const bool modAllows = (modMode == 2u && modMaxPct > 0u);
+		if (inRoom)
+		{
+			if (roomHandicap)
+			{
+				const uint16_t req = (roomMaxPct > 0u) ? roomMaxPct : (modAllows ? modMaxPct : kMaxDirectHandicapPct);
+				return ResolveEffectiveHandicapPolicy(searchMode, /*inRoom=*/true, /*modOrRulesetEnabled=*/true, req);
+			}
+			if (!hasRulesetCode && modAllows)
+			{
+				return ResolveEffectiveHandicapPolicy(searchMode, /*inRoom=*/true, /*modOrRulesetEnabled=*/true, modMaxPct);
+			}
+			return { 0u, 0u };
+		}
+		return ResolveEffectiveHandicapPolicy(searchMode, /*inRoom=*/false, modAllows, modMaxPct);
+	}
 	std::atomic<int32_t> g_activeMenuViewId{ -1 };
 	std::atomic<uint32_t> g_activeMenuViewVtbl{ 0u };
 	std::atomic<uint32_t> g_wifiHiddenBtnMask{ 0u };

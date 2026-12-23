@@ -689,14 +689,16 @@ namespace ForGloryOnline::CoreBackend
 				if (!fDsr) dsr = getBoolFrom(&obj, "dsr", true, &fDsr);
 
 				bool fHc = false;
-				bool handicap = getBoolFrom(rulesObj, "handicap", is4xm, &fHc);
-				if (!fHc) handicap = getBoolFrom(&obj, "handicap", is4xm, &fHc);
+				bool handicap = getBoolFrom(rulesObj, "handicap", false, &fHc);
+				if (!fHc) handicap = getBoolFrom(&obj, "handicap", false, &fHc);
 
 				bool fHcMax = false;
-				uint32_t hcMaxRaw = getU32From(rulesObj, "handicapMaxPercent", is4xm ? 30u : 0u, &fHcMax);
-				if (!fHcMax) hcMaxRaw = getU32From(&obj, "handicapMaxPercent", is4xm ? 30u : 0u, &fHcMax);
-				if (is4xm && hcMaxRaw > 30u)
-					hcMaxRaw = 30u; // Hard cap <= 30% on 4xM to block >= 40% Turbo Mode!
+				uint32_t hcMaxRaw = getU32From(rulesObj, "handicapMaxPercent", 0u, &fHcMax);
+				if (!fHcMax) hcMaxRaw = getU32From(&obj, "handicapMaxPercent", 0u, &fHcMax);
+				// Custom / Room rulesets support 0..80% (80% enables 4xM Turbo Mode); mode policy
+				// (0% Ranked/Unranked, <= 30% Direct, 0..80% Rooms) is enforced via ResolveEffectiveHandicapPolicy().
+				if (hcMaxRaw > 80u)
+					hcMaxRaw = 80u;
 
 				RoomRulesetDefinition def = MakeBuiltinRuleset(
 					code.c_str(), name.c_str(), by.c_str(),
@@ -707,8 +709,10 @@ namespace ForGloryOnline::CoreBackend
 				def.modKey = entryModKey;
 				def.omegaStages = std::move(omegaStages);
 				def.ruleset.omegaStages = def.omegaStages;
-				def.handicap = handicap;
-				def.handicapMaxPercent = static_cast<uint16_t>(std::min<uint32_t>(hcMaxRaw, 300u));
+				def.handicap = handicap && hcMaxRaw > 0u;
+				def.handicapMaxPercent = def.handicap ? static_cast<uint16_t>(hcMaxRaw) : 0u;
+				def.rules.handicap = def.handicap;
+				def.rules.handicapMaxPercent = def.handicapMaxPercent;
 
 				if (outParsed)
 					*outParsed = def;
@@ -1077,8 +1081,10 @@ namespace ForGloryOnline::CoreBackend
 				r1.modKey = "4xm";
 				r1.omegaStages = { 3u, 41u, 10u };
 				r1.ruleset.omegaStages = r1.omegaStages;
-				r1.handicap = true;
-				r1.handicapMaxPercent = 30u;
+				r1.handicap = false;
+				r1.handicapMaxPercent = 0u;
+				r1.rules.handicap = false;
+				r1.rules.handicapMaxPercent = 0u;
 				g_roomRulesetCatalog.push_back(std::move(r1));
 
 				auto r2 = MakeBuiltinRuleset(
@@ -1087,8 +1093,10 @@ namespace ForGloryOnline::CoreBackend
 				r2.modKey = "4xm";
 				r2.omegaStages = { 3u, 41u, 10u };
 				r2.ruleset.omegaStages = r2.omegaStages;
-				r2.handicap = true;
-				r2.handicapMaxPercent = 30u;
+				r2.handicap = false;
+				r2.handicapMaxPercent = 0u;
+				r2.rules.handicap = false;
+				r2.rules.handicapMaxPercent = 0u;
 				g_roomRulesetCatalog.push_back(std::move(r2));
 			}
 			else

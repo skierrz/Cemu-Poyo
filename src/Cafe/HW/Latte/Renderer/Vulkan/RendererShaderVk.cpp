@@ -6,6 +6,8 @@
 #include "util/helpers/ConcurrentQueue.h"
 #include "Cemu/FileCache/FileCache.h"
 
+#include <algorithm>
+#include <thread>
 #include <glslang/Public/ShaderLang.h>
 #include <glslang/SPIRV/GlslangToSpv.h>
 #include "util/helpers/helpers.h"
@@ -132,8 +134,8 @@ public:
 	{
 		if (m_threadsActive.exchange(true))
 			return;
-		// create thread pool
-		const uint32 threadCount = 2;
+		// create thread pool scaled to host hardware concurrency (bounded 2..8)
+		const uint32 threadCount = std::clamp<uint32>(std::thread::hardware_concurrency() / 2u, 2u, 8u);
 		for (uint32 i = 0; i < threadCount; ++i)
 			s_threads.emplace_back(&_ShaderVkThreadPool::CompilerThreadFunc, this);
 	}

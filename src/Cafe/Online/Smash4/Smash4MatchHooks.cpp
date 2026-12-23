@@ -677,12 +677,12 @@ namespace Smash4Online::Detail
 			Smash4Online::ReseedMatchPrngNow();
 			if (!deferToUnpaused)
 			{
-				cemuLog_log(LogType::Force, "[Smash4Online] BattleScene::OnSimStart (0x02FF69A8) reached at bootFrame={} — arming Frame-0 Local Gameplay Rollback",
+				cemuLog_log(LogType::Force, "[Smash4Online] BattleScene::OnSimStart (0x02FF69A8) reached at bootFrame={} - arming Frame-0 Local Gameplay Rollback",
 					Rollback::GetBootSwapCount());
 			}
 			else
 			{
-				cemuLog_log(LogType::Force, "[Smash4Online] BattleScene::OnSimStart (0x02FF69A8) reached at bootFrame={} — waiting for post-load MeleePause::State_Unpaused to arm Network/Replay Rollback",
+				cemuLog_log(LogType::Force, "[Smash4Online] BattleScene::OnSimStart (0x02FF69A8) reached at bootFrame={} - waiting for post-load MeleePause::State_Unpaused to arm Network/Replay Rollback",
 					Rollback::GetBootSwapCount());
 			}
 		}
@@ -940,7 +940,7 @@ namespace Smash4Online::Detail
 				g_seenCssEnterState = true;
 				g_cssEnteredBootFrame = Rollback::GetBootSwapCount();
 				g_pendingBaseCapture = true;
-				cemuLog_log(LogType::Force, "[Smash4Online] MeleeLocalSequenceScene::PushCSS (0x02176FAC) at bootFrame={} (this=0x{:08x}) — arming BaseSnapshot capture",
+				cemuLog_log(LogType::Force, "[Smash4Online] MeleeLocalSequenceScene::PushCSS (0x02176FAC) at bootFrame={} (this=0x{:08x}) - arming BaseSnapshot capture",
 					g_cssEnteredBootFrame, g_seqSceneThis);
 			}
 		}
@@ -1177,7 +1177,7 @@ namespace Smash4Online
 			return;
 		if (!PoyoBridge::IsEnabled())
 		{
-			cemuLog_log(LogType::Force, "[Smash4Online] Gameplay-only rollback requires Poyo JIT — staying disabled");
+			cemuLog_log(LogType::Force, "[Smash4Online] Gameplay-only rollback requires Poyo JIT - staying disabled");
 			return;
 		}
 
@@ -1185,7 +1185,7 @@ namespace Smash4Online
 		const uint32_t updHash = CafeSystem::GetRPXHashUpdated();
 		if (titleId != kSmash4UsaTitleId || updHash != kSmash4UsaV304RpxHash)
 		{
-			cemuLog_log(LogType::Force, "[Smash4Online] Title/RPX mismatch (titleId={:016x} updHash={:08x}) — failing closed to whole-machine rollback",
+			cemuLog_log(LogType::Force, "[Smash4Online] Title/RPX mismatch (titleId={:016x} updHash={:08x}) - failing closed to whole-machine rollback",
 				titleId, updHash);
 			return;
 		}
@@ -1196,7 +1196,7 @@ namespace Smash4Online
 		{
 			if (!PoyoBridge::VerifyGuestSig4(h.va, h.sig4))
 			{
-				cemuLog_log(LogType::Force, "[Smash4Online] sig4 mismatch at 0x{:08x} ({}) — failing closed to whole-machine rollback",
+				cemuLog_log(LogType::Force, "[Smash4Online] sig4 mismatch at 0x{:08x} ({}) - failing closed to whole-machine rollback",
 					h.va, h.name);
 				if (h.required)
 					return;
@@ -1309,7 +1309,7 @@ namespace Smash4Online
 		// Layer C: Native Online CSS integration hooks
 		if (PoyoBridge::VerifyGuestSig4(0x020469A0u, { 0x9421FFC8u, 0xBF410020u, 0x7C0802A6u, 0x7C7F1B78u }))
 			PoyoBridge::RegisterGuestHook(0x020469A0u, &HookCssNormalSetupLayout, nullptr, false);
-		// Note: 0x02049D14 is a shared 31-vtable CSS event lookup, NOT btn_03 — never hook/block it!
+		// Note: 0x02049D14 is a shared 31-vtable CSS event lookup, NOT btn_03 - never hook/block it!
 		if (PoyoBridge::VerifyGuestSig4(kVaCssBtn03ClickRules, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }))
 		{
 			PoyoBridge::RegisterGuestHook(kVaCssBtn03ClickRules, &HookCssBtn03ClickRules, nullptr, true);

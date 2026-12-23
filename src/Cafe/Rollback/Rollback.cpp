@@ -1823,7 +1823,7 @@ namespace Rollback
 		// Honor BrawlOnline room quit request (e.g. launcher clicked Leave / kicked / join refused)
 		if (BrawlOnline::TakeQuitRequest())
 		{
-			cemuLog_log(LogType::Force, "[BrawlOnline] Quit requested by room state; exiting cleanly");
+			cemuLog_log(LogType::Force, "[4Glory] Quit requested by room state; exiting cleanly");
 			ShutdownAll();
 			std::_Exit(0);
 		}
@@ -2022,7 +2022,7 @@ namespace Rollback
 			}
 			if (playDone)
 			{
-				cemuLog_log(LogType::Force, "[Smash4Replay] Playback COMPLETE (frames={}, mismatches={}) — returning to CSS",
+				cemuLog_log(LogType::Force, "[Smash4Replay] Playback COMPLETE (frames={}, mismatches={}) - returning to CSS",
 					playTotal, playMismatches);
 				OnlinePlugin::RequestReturnToCss();
 			}

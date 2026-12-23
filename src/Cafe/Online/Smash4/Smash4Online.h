@@ -452,6 +452,8 @@ namespace Smash4Online
 		uint8_t itemFrequency = 0; // 0=Off, 1=VeryLow, 2=Low, 3=Medium, 4=High, 5=VeryHigh
 		bool hazards = false;
 		bool stockControl = false;
+		bool handicap = false;
+		uint16_t handicapMaxPercent = 0u;
 		uint8_t bestOf = 1;        // 1=FreePlay, 3=Bo3, 5=Bo5, 7=Bo7
 		uint8_t stageChoice = 0;   // 0=LoserPicks, 1=LoserPicksList, 2=StageStrike, 3=RandomLegal, 4=AnyonePicks
 		uint8_t bans = 1;          // 0..3
@@ -645,6 +647,10 @@ namespace Smash4Online
 			float localNormX = -1.0f;
 			float localNormY = -1.0f;
 			uint8_t localPage = 0xFFu;
+			bool teamBattle = false;
+			bool rankedModal = false;
+			bool isLocalTurn = true;
+			std::array<uint8_t, 4> slotTeamIds{ 0u, 1u, 2u, 3u };
 			uint64_t nowMs = 0u;
 			struct RemoteCursor
 			{
@@ -658,6 +664,10 @@ namespace Smash4Online
 			std::array<RemoteCursor, 4> remotes{};
 		};
 		SssCursorOverlayState sssCursors{};
+
+		// Muted dark transition curtain during launcher join-room.json CSS boot
+		float bootJoinCurtainAlpha = 0.0f;
+		std::string bootJoinCurtainLabel;
 	};
 	OverlayHudState GetOverlayHudState();
 
@@ -1476,19 +1486,116 @@ namespace Smash4Online
 		bool isDoubles, bool freePickAllStages, bool isDecided, bool is4xmCompact,
 		std::string& outTitle, std::string& outTimer)
 	{
+		if (is4xmCompact)
+		{
+			// 4xM stage_select.lm has a compact upper-left header lane before the central preview.
+			// Keep titles <= 14 chars and leave outTimer empty so text NEVER collides with stage art.
+			if (isDecided)
+				outTitle = "Stage Selected";
+			else if (isDoubles)
+				outTitle = "2v2 Stage";
+			else
+				outTitle = freePickAllStages ? "Pick a Stage" : "Anyone Picks";
+			outTimer.clear();
+			return;
+		}
+
+		// Vanilla title_group/mode fits <= 16 chars cleanly with zero horizontal squishing;
+		// title_group/rule (MmelRule_36) is a ~35px badge beside the silhouette icon built for <= 4 chars ("1v1"/"2v2").
 		if (isDecided)
 			outTitle = "Stage Selected!";
 		else if (isDoubles)
-			outTitle = "2v2 - Pick a Stage";
+			outTitle = "2v2 Pick Stage";
 		else
-			outTitle = freePickAllStages ? "Direct 1v1 - Pick a Stage" : "Anyone Picks";
+			outTitle = freePickAllStages ? "Pick a Stage" : "Anyone Picks";
 
-		if (is4xmCompact)
-			outTimer.clear();
-		else if (isDecided)
-			outTimer = isDoubles ? "2v2" : (freePickAllStages ? "Direct 1v1" : "Anyone Picks");
+		outTimer = isDoubles ? "2v2" : "1v1";
+	}
+
+	// Port-colored in 1v1/FFA (0=Red, 1=Blue, 2=Yellow, 3=Green);
+	// Team-colored in 2v2 Teams (team 0=Red, 1=Blue, 2=Green, 3=Yellow -> palette index 0,1,3,2).
+	inline constexpr int ResolveSssCursorColorIndex(int slot, bool teamBattle, uint8_t teamId) noexcept
+	{
+		if (!teamBattle)
+			return (slot >= 0 && slot < 4) ? slot : 0;
+		switch (teamId)
+		{
+		case 0u: return 0; // Red team
+		case 1u: return 1; // Blue team
+		case 2u: return 3; // Green team (palette index 3 = #27AE60)
+		case 3u: return 2; // Yellow team (palette index 2 = #F0B429)
+		default: return 0;
+		}
+	}
+
+	// Owner-locked v0.3.6 Handicap / Turbo Mode Policy (inclusive of Singles 1v1 & Doubles 2v2):
+	// - Ranked & Unranked (1v1 & 2v2 / Twos): 0% hard-enforced (disabled).
+	// - Direct (1v1 & 2v2): capped at <= 30% (discrete 0..30).
+	// - Rooms / Custom rulesets (Singles & Doubles): 0..80% (80% enables 4xM Turbo Mode).
+	struct EffectiveHandicapPolicy
+	{
+		uint8_t handicapMode = 0u;    // 0=Off, 2=On/Custom
+		uint16_t maxHandicapPct = 0u; // Discrete 0..80
+	};
+
+	inline constexpr std::array<uint16_t, 8> kFourXmHandicapOptions = { 0u, 10u, 20u, 30u, 40u, 50u, 60u, 80u };
+	inline constexpr uint16_t kMaxQueueHandicapPct = 0u;
+	inline constexpr uint16_t kMaxDirectHandicapPct = 30u;
+	inline constexpr uint16_t kMaxRoomCustomHandicapPct = 80u;
+	inline constexpr uint16_t kTurboHandicapPct = 80u;
+
+	inline constexpr EffectiveHandicapPolicy ResolveEffectiveHandicapPolicy(
+		BrawlOnlineCore::SearchMode mode,
+		bool inRoom,
+		bool modOrRulesetEnabled,
+		uint16_t requestedMaxPct) noexcept
+	{
+		if (!modOrRulesetEnabled)
+			return { 0u, 0u };
+		uint16_t modeCap = kMaxQueueHandicapPct;
+		if (inRoom)
+			modeCap = kMaxRoomCustomHandicapPct;
+		else if (mode == BrawlOnlineCore::SearchMode::Direct)
+			modeCap = kMaxDirectHandicapPct;
 		else
-			outTimer = freePickAllStages ? "Anyone Picks" : "Pick Stage";
+			modeCap = kMaxQueueHandicapPct; // Ranked, Unranked, Twos (1v1 & 2v2) -> 0% hard-enforced!
+
+		if (modeCap == 0u || requestedMaxPct == 0u)
+			return { 0u, 0u };
+		const uint16_t target = (requestedMaxPct < modeCap) ? requestedMaxPct : modeCap;
+		uint16_t snapped = 0u;
+		for (uint16_t opt : kFourXmHandicapOptions)
+		{
+			if (opt <= target)
+				snapped = opt;
+		}
+		if (snapped == 0u)
+			return { 0u, 0u };
+		return { 2u, snapped };
+	}
+
+	// Muted dark transition curtain opacity during launcher join-room.json CSS boot.
+	// Holds opaque (1.0) while booting through rapid menu scenes until CSS settles,
+	// then fades smoothly to 0.0 over kFadeMs, with a hard kMaxHoldMs fail-open timeout.
+	inline constexpr uint64_t kBootJoinCurtainFadeMs = 220u;
+	inline constexpr uint64_t kBootJoinCurtainMaxHoldMs = 12000u;
+
+	inline float ComputeBootJoinCurtainAlpha(
+		bool active,
+		bool fadingOut,
+		uint64_t elapsedArmedMs,
+		uint64_t elapsedFadeMs) noexcept
+	{
+		if (!active)
+			return 0.0f;
+		if (elapsedArmedMs >= kBootJoinCurtainMaxHoldMs)
+			return 0.0f;
+		if (!fadingOut)
+			return 1.0f;
+		if (elapsedFadeMs >= kBootJoinCurtainFadeMs)
+			return 0.0f;
+		const float t = static_cast<float>(elapsedFadeMs) / static_cast<float>(kBootJoinCurtainFadeMs);
+		return std::clamp(1.0f - t, 0.0f, 1.0f);
 	}
 
 	// S4SS 64-byte StageStrikePacket::flags bit definitions (version 2 backward-compatible)
@@ -2061,10 +2168,13 @@ namespace Smash4Online
 		bool blockAll = false;
 		bool stripB = false;
 		bool stripPlus = false;
+		bool stripY = false;
 		bool triggerRandom = false;
 	};
 
 	// Strict single-local-cursor input isolation across ALL modes (Direct 1v1, Rooms, Ranked SSS).
+	// Explicitly suppresses Y (My Music) on online SSS unless allowYOmegaToggle is active
+	// (Rooms with "Allow Omega variants on FD" ON during Pick phase).
 	inline StageSelectInputFilterResult EvaluateStageSelectControllerFilter(
 		LocalPadSource src,
 		int channelOrGcPort,
@@ -2073,7 +2183,8 @@ namespace Smash4Online
 		bool anyonePicks,
 		bool plusHeldNow,
 		bool& startNeedReleaseInOut,
-		bool& prevPlusHeldInOut) noexcept
+		bool& prevPlusHeldInOut,
+		bool allowYOmegaToggle = false) noexcept
 	{
 		StageSelectInputFilterResult res{};
 		if (src != lockedSource)
@@ -2098,6 +2209,7 @@ namespace Smash4Online
 			}
 		}
 		res.stripB = true;
+		res.stripY = !allowYOmegaToggle;
 		if (anyonePicks)
 		{
 			res.stripPlus = true;

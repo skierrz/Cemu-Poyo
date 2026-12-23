@@ -16,6 +16,7 @@ namespace fs = std::filesystem;
 #include "Cafe/Online/ForGlory/ForGloryChatText.h"
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteSmash4TangentFallback.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/PresentHold.h"
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #define FORGLORY_WAVE03_WITH_CORE_BACKEND 1
@@ -4015,7 +4016,7 @@ namespace
 			BFG_CHECK(tr0->CurrentFrame() == 12);
 
 			// P0 Game 2: intentionally call StartSession() DIRECTLY on the preserved connected transport
-			// (without explicit ResetForNextMatch) — MUST auto-reset CurrentFrame -> 0 and arm Frame-0 barrier!
+			// (without explicit ResetForNextMatch) - MUST auto-reset CurrentFrame -> 0 and arm Frame-0 barrier!
 			p0StartGame2.store(true, std::memory_order_release);
 			BFG_CHECK(tr0->StartSession(0u, 0u, 5000u));
 			BFG_CHECK(tr0->CurrentFrame() == 0);
@@ -7513,13 +7514,17 @@ namespace
 
 			std::string hdrTitle, hdrTimer;
 			Smash4Online::FormatAnyonePicksHeaderSlots(false, true, false, false, hdrTitle, hdrTimer);
-			BFG_CHECK(hdrTitle == "Direct 1v1 - Pick a Stage" && hdrTimer == "Anyone Picks");
+			BFG_CHECK(hdrTitle == "Pick a Stage" && hdrTimer == "1v1" && hdrTitle.size() <= 16u && hdrTimer.size() <= 3u);
 			Smash4Online::FormatAnyonePicksHeaderSlots(false, true, false, true, hdrTitle, hdrTimer);
-			BFG_CHECK(hdrTitle == "Direct 1v1 - Pick a Stage" && hdrTimer.empty());
+			BFG_CHECK(hdrTitle == "Pick a Stage" && hdrTimer.empty() && hdrTitle.size() <= 14u);
 			Smash4Online::FormatAnyonePicksHeaderSlots(true, true, false, false, hdrTitle, hdrTimer);
-			BFG_CHECK(hdrTitle == "2v2 - Pick a Stage" && hdrTimer == "Anyone Picks");
+			BFG_CHECK(hdrTitle == "2v2 Pick Stage" && hdrTimer == "2v2" && hdrTitle.size() <= 16u && hdrTimer.size() <= 3u);
 			Smash4Online::FormatAnyonePicksHeaderSlots(true, true, false, true, hdrTitle, hdrTimer);
-			BFG_CHECK(hdrTitle == "2v2 - Pick a Stage" && hdrTimer.empty());
+			BFG_CHECK(hdrTitle == "2v2 Stage" && hdrTimer.empty() && hdrTitle.size() <= 14u);
+			Smash4Online::FormatAnyonePicksHeaderSlots(false, true, true, false, hdrTitle, hdrTimer);
+			BFG_CHECK(hdrTitle == "Stage Selected!" && hdrTimer == "1v1");
+			Smash4Online::FormatAnyonePicksHeaderSlots(false, true, true, true, hdrTitle, hdrTimer);
+			BFG_CHECK(hdrTitle == "Stage Selected" && hdrTimer.empty());
 
 			ForGloryOnline::CoreBackend::SetActive(true);
 
@@ -8184,6 +8189,158 @@ namespace
 			BFG_CHECK(reachedWrapAround > 0u);
 		}
 	}
+
+	void TestV036SssChromeHandicapCurtainAndPresentHold()
+	{
+		// 33a. SSS cursor color resolution: port-colored in 1v1/FFA, team-colored in 2v2 Teams.
+		{
+			for (int slot = 0; slot < 4; ++slot)
+			{
+				BFG_CHECK(Smash4Online::ResolveSssCursorColorIndex(slot, false, 1u) == slot);
+			}
+			// 2v2 Teams: team 0=Red(0), team 1=Blue(1), team 2=Green(3), team 3=Yellow(2), invalid->0
+			BFG_CHECK(Smash4Online::ResolveSssCursorColorIndex(0, true, 0u) == 0);
+			BFG_CHECK(Smash4Online::ResolveSssCursorColorIndex(2, true, 0u) == 0);
+			BFG_CHECK(Smash4Online::ResolveSssCursorColorIndex(1, true, 1u) == 1);
+			BFG_CHECK(Smash4Online::ResolveSssCursorColorIndex(3, true, 1u) == 1);
+			BFG_CHECK(Smash4Online::ResolveSssCursorColorIndex(2, true, 2u) == 3);
+			BFG_CHECK(Smash4Online::ResolveSssCursorColorIndex(2, true, 3u) == 2);
+			BFG_CHECK(Smash4Online::ResolveSssCursorColorIndex(2, true, 0xFFu) == 0);
+		}
+
+		// 33b. Owner-locked SSS input filter: Y My Music suppressed everywhere except Room Pick Omega toggle.
+		{
+			bool needRel = false;
+			bool prevPlus = false;
+			const auto directRes = Smash4Online::EvaluateStageSelectControllerFilter(
+				Smash4Online::LocalPadSource::GameCube, 0,
+				Smash4Online::LocalPadSource::GameCube, 0u,
+				/*anyonePicks=*/true, /*plusHeldNow=*/false, needRel, prevPlus, /*allowYOmegaToggle=*/false);
+			BFG_CHECK(!directRes.blockAll);
+			BFG_CHECK(directRes.stripB);
+			BFG_CHECK(directRes.stripY);
+			BFG_CHECK(directRes.stripPlus);
+
+			const auto rankedRes = Smash4Online::EvaluateStageSelectControllerFilter(
+				Smash4Online::LocalPadSource::Vpad, 0,
+				Smash4Online::LocalPadSource::Vpad, 0u,
+				/*anyonePicks=*/false, /*plusHeldNow=*/false, needRel, prevPlus, /*allowYOmegaToggle=*/false);
+			BFG_CHECK(!rankedRes.blockAll);
+			BFG_CHECK(rankedRes.stripB);
+			BFG_CHECK(rankedRes.stripY);
+
+			const auto roomPickOmegaRes = Smash4Online::EvaluateStageSelectControllerFilter(
+				Smash4Online::LocalPadSource::Vpad, 0,
+				Smash4Online::LocalPadSource::Vpad, 0u,
+				/*anyonePicks=*/false, /*plusHeldNow=*/false, needRel, prevPlus, /*allowYOmegaToggle=*/true);
+			BFG_CHECK(!roomPickOmegaRes.blockAll);
+			BFG_CHECK(roomPickOmegaRes.stripB);
+			BFG_CHECK(!roomPickOmegaRes.stripY);
+
+			// Secondary GC port is completely blocked (zero cursor fighting)
+			const auto secondaryRes = Smash4Online::EvaluateStageSelectControllerFilter(
+				Smash4Online::LocalPadSource::GameCube, 1,
+				Smash4Online::LocalPadSource::GameCube, 0u,
+				/*anyonePicks=*/true, /*plusHeldNow=*/true, needRel, prevPlus, /*allowYOmegaToggle=*/true);
+			BFG_CHECK(secondaryRes.blockAll);
+		}
+
+		// 33c. Muted dark transition curtain opacity during launcher join-room.json CSS boot.
+		{
+			BFG_CHECK(Smash4Online::ComputeBootJoinCurtainAlpha(false, false, 0u, 0u) == 0.0f);
+			BFG_CHECK(Smash4Online::ComputeBootJoinCurtainAlpha(true, false, 500u, 0u) == 1.0f);
+			const float midAlpha = Smash4Online::ComputeBootJoinCurtainAlpha(
+				true, true, 1200u, Smash4Online::kBootJoinCurtainFadeMs / 2u);
+			BFG_CHECK(midAlpha > 0.45f && midAlpha < 0.55f);
+			BFG_CHECK(Smash4Online::ComputeBootJoinCurtainAlpha(
+				true, true, 1500u, Smash4Online::kBootJoinCurtainFadeMs) == 0.0f);
+			// Hard fail-open timeout prevents permanent black screen if CSS boot stalls
+			BFG_CHECK(Smash4Online::ComputeBootJoinCurtainAlpha(
+				true, false, Smash4Online::kBootJoinCurtainMaxHoldMs, 0u) == 0.0f);
+		}
+
+		// 33d. Handicap policy: 0% Ranked/Unranked (1v1 & 2v2), <= 30% Direct, 0..80% Rooms/Custom (Turbo).
+		{
+			using SM = BrawlOnlineCore::SearchMode;
+			// Ranked / Unranked / Twos (1v1 & 2v2) ALWAYS 0%
+			for (SM m : { SM::Ranked, SM::Unranked, SM::Twos })
+			{
+				const auto p30 = Smash4Online::ResolveEffectiveHandicapPolicy(m, false, true, 30u);
+				const auto p80 = Smash4Online::ResolveEffectiveHandicapPolicy(m, false, true, 80u);
+				BFG_CHECK(p30.handicapMode == 0u && p30.maxHandicapPct == 0u);
+				BFG_CHECK(p80.handicapMode == 0u && p80.maxHandicapPct == 0u);
+			}
+			// Direct (1v1 & 2v2): <= 30% on handicap-enabled mod, 0% on Vanilla
+			const auto dirVanilla = Smash4Online::ResolveEffectiveHandicapPolicy(SM::Direct, false, false, 30u);
+			BFG_CHECK(dirVanilla.handicapMode == 0u && dirVanilla.maxHandicapPct == 0u);
+			const auto dir30 = Smash4Online::ResolveEffectiveHandicapPolicy(SM::Direct, false, true, 30u);
+			BFG_CHECK(dir30.handicapMode == 2u && dir30.maxHandicapPct == 30u);
+			const auto dirClamp80 = Smash4Online::ResolveEffectiveHandicapPolicy(SM::Direct, false, true, 80u);
+			BFG_CHECK(dirClamp80.handicapMode == 2u && dirClamp80.maxHandicapPct == 30u);
+			// Rooms / Custom rulesets: 0..80% enabling Turbo Mode (discrete snapping)
+			const auto roomTurbo = Smash4Online::ResolveEffectiveHandicapPolicy(SM::Teams, true, true, 80u);
+			BFG_CHECK(roomTurbo.handicapMode == 2u && roomTurbo.maxHandicapPct == 80u);
+			const auto roomSnap75 = Smash4Online::ResolveEffectiveHandicapPolicy(SM::Teams, true, true, 75u);
+			BFG_CHECK(roomSnap75.handicapMode == 2u && roomSnap75.maxHandicapPct == 60u);
+			const auto roomClamp200 = Smash4Online::ResolveEffectiveHandicapPolicy(SM::Teams, true, true, 200u);
+			BFG_CHECK(roomClamp200.handicapMode == 2u && roomClamp200.maxHandicapPct == 80u);
+			const auto roomOff = Smash4Online::ResolveEffectiveHandicapPolicy(SM::Teams, true, false, 80u);
+			BFG_CHECK(roomOff.handicapMode == 0u && roomOff.maxHandicapPct == 0u);
+		}
+
+		// 33e. Opt-in PresentHold (Off / 4ms / 8ms, default OFF) + 5 plan.md verification invariants.
+		{
+			using PH = cafe::host::PresentHold;
+			// (1) Default-OFF policy
+			const auto defPol = PH::resolve_cemu_opt_in_policy(true, false, false, 0, nullptr);
+			BFG_CHECK(!defPol.enabled && defPol.cap_ns == 0);
+			const auto balPol = PH::resolve_cemu_opt_in_policy(true, false, false, 4, nullptr);
+			BFG_CHECK(balPol.enabled && balPol.cap_ns == 4'000'000LL);
+			const auto smoothPol = PH::resolve_cemu_opt_in_policy(true, false, false, 8, nullptr);
+			BFG_CHECK(smoothPol.enabled && smoothPol.cap_ns == 8'000'000LL);
+			const auto envOffPol = PH::resolve_cemu_opt_in_policy(true, false, false, 8, "0");
+			BFG_CHECK(!envOffPol.enabled && envOffPol.cap_ns == 0);
+			const auto env4Pol = PH::resolve_cemu_opt_in_policy(true, false, false, 0, "4");
+			BFG_CHECK(env4Pol.enabled && env4Pol.cap_ns == 4'000'000LL);
+
+			// (2) FIFO & nullPresent auto-bypass
+			const auto fifoPol = PH::resolve_cemu_opt_in_policy(true, false, /*isFifo=*/true, 8, "8");
+			BFG_CHECK(!fifoPol.enabled && fifoPol.cap_ns == 0);
+			const auto nullPol = PH::resolve_cemu_opt_in_policy(true, /*nullPresent=*/true, false, 8, "8");
+			BFG_CHECK(!nullPol.enabled && nullPol.cap_ns == 0);
+
+			// (3) Heavy-GPU slack clamping (sleepNs <= max(0, 15.683ms - elapsedNs))
+			PH hold;
+			hold.set_online(true);
+			hold.set_max_hold_ns(8'000'000LL);
+			for (int i = 0; i < 60; ++i)
+				hold.record_render_duration(12'000'000LL, false);
+			const int64_t heavyElapsed = 14'500'000LL;
+			const int64_t slack = hold.available_cpu_slack_ns(heavyElapsed);
+			BFG_CHECK(slack == (PH::kStallRejectNs - PH::kSlackReserveNs - heavyElapsed));
+			const int64_t clampedSleep = PH::clamp_hold_to_slack_ns(6'000'000LL, 8'000'000LL, slack);
+			BFG_CHECK(clampedSleep == slack && clampedSleep <= 1'200'000LL);
+			BFG_CHECK(PH::clamp_hold_to_slack_ns(6'000'000LL, 8'000'000LL, hold.available_cpu_slack_ns(16'000'000LL)) == 0);
+
+			// (4) Backlog pause trigger & smooth decay on queueDepth > 1
+			BFG_CHECK(!hold.consume_backlog_pause(1u));
+			BFG_CHECK(hold.consume_backlog_pause(2u));
+			BFG_CHECK(hold.backlog_pause_remaining() == PH::kMinBacklogPauseFrames);
+			BFG_CHECK(hold.consume_backlog_pause(1u)); // still cooling down
+			const int64_t decayed = PH::decay_smoothed_hold_on_pause_ns(4'000'000LL);
+			BFG_CHECK(decayed == 4'000'000LL - PH::kMaxSlewDownPerFrameNs);
+			BFG_CHECK(PH::decay_smoothed_hold_on_pause_ns(100'000LL) == 0);
+
+			// (5) Match-end reset to 0 ms in menus
+			const auto menuPol = PH::resolve_cemu_opt_in_policy(/*rollbackActive=*/false, false, false, 8, "8");
+			BFG_CHECK(!menuPol.enabled && menuPol.cap_ns == 0);
+			hold.reset();
+			hold.set_online(false);
+			BFG_CHECK(hold.target_hold_ns() == 0);
+			BFG_CHECK(hold.adaptive_deadline_offset_ns() == 0);
+			BFG_CHECK(hold.sample_count() == 0u);
+		}
+	}
 } // namespace
 
 int main()
@@ -8280,16 +8437,19 @@ int main()
 		std::printf("[30/32] TestV035SystemLevelClockLifecycleNetcodeAndFuzzGuards...\n");
 		std::fflush(stdout);
 		TestV035SystemLevelClockLifecycleNetcodeAndFuzzGuards();
-		std::printf("[31/33] TestV035Hotfix58OneVOneCssTokenAndYGuard...\n");
+		std::printf("[31/34] TestV035Hotfix58OneVOneCssTokenAndYGuard...\n");
 		std::fflush(stdout);
 		TestV035Hotfix58OneVOneCssTokenAndYGuard();
-		std::printf("[32/33] TestDirectAnyonePicksStageSelectCursorsAndProtocol...\n");
+		std::printf("[32/34] TestDirectAnyonePicksStageSelectCursorsAndProtocol...\n");
 		std::fflush(stdout);
 		TestDirectAnyonePicksStageSelectCursorsAndProtocol();
-		std::printf("[33/33] TestSlippiHoldZCssDisconnectAndSssPageSyncCrdt...\n");
+		std::printf("[33/34] TestSlippiHoldZCssDisconnectAndSssPageSyncCrdt...\n");
 		std::fflush(stdout);
 		TestSlippiHoldZCssDisconnectAndSssPageSyncCrdt();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 33 SUITES PASSED\n");
+		std::printf("[34/34] TestV036SssChromeHandicapCurtainAndPresentHold...\n");
+		std::fflush(stdout);
+		TestV036SssChromeHandicapCurtainAndPresentHold();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 34 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

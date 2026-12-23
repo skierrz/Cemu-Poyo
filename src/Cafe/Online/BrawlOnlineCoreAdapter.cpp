@@ -610,7 +610,7 @@ namespace BrawlOnlineCore
 #endif
 	}
 
-	// ---- Milestone 3: 2-4P Rooms (Online::Rooms — matches docs/design/rooms.md) ----
+	// ---- Milestone 3: 2-4P Rooms (Online::Rooms - matches docs/design/rooms.md) ----
 	std::optional<std::string> NormalizeRoomCode(const std::string& raw)
 	{
 		FORGLORY_DELEGATE_RET(NormalizeRoomCode, raw);

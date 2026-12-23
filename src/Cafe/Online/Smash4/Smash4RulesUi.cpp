@@ -76,7 +76,9 @@ namespace Smash4Online::Detail
 		     std::to_string(room.rules.hazards ? 1 : 0) + ":" +
 		     std::to_string(room.rules.scoreDisplay ? 1 : 0) + ":" +
 		     std::to_string(room.rules.damageGauge ? 1 : 0) + ":" +
-		     std::to_string(room.rules.stockControl ? 1 : 0) + "|";
+		     std::to_string(room.rules.stockControl ? 1 : 0) + ":" +
+		     std::to_string(room.rules.handicap ? 1 : 0) + ":" +
+		     std::to_string(room.rules.handicapMaxPercent) + "|";
 		s += room.ruleset.code + ":" + std::to_string(room.ruleset.bestOf) + ":" +
 		     room.ruleset.stageChoice + ":" + std::to_string(room.ruleset.bans) + ":" +
 		     std::to_string(room.ruleset.dsr ? 1 : 0) + ":" +
@@ -128,6 +130,8 @@ namespace Smash4Online::Detail
 				g_roomRules.scoreDisplay = room.rules.scoreDisplay;
 				g_roomRules.damageGauge = room.rules.damageGauge;
 				g_roomRules.stockControl = room.rules.stockControl;
+				g_roomRules.handicap = room.rules.handicap;
+				g_roomRules.handicapMaxPercent = room.rules.handicapMaxPercent;
 			}
 			if (hasAnyRuleset)
 			{

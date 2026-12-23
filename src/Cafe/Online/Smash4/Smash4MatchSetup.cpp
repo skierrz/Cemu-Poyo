@@ -355,12 +355,9 @@ namespace Smash4Online::Detail
 		bool damageGauge = true;
 		bool pauseEnabled = setup.pauseEnabled;
 		(void)GetRoomRuleOverridesForMatch(style, damageRatio, itemFrequency, scoreDisplay, damageGauge, pauseEnabled);
-		uint8_t handicapMode = 0u;
-		uint16_t maxHandicapPct = 0u;
-#if defined(ENABLE_4GLORY_PLUGIN)
-		if (IsForGloryMode())
-			ForGloryOnline::Extensions::GetDefaultOnlineHandicapPolicy(handicapMode, maxHandicapPct);
-#endif
+		const EffectiveHandicapPolicy hcPol = GetActiveOnlineHandicapPolicy();
+		const uint8_t handicapMode = hcPol.handicapMode;
+		const uint16_t maxHandicapPct = hcPol.maxHandicapPct;
 		mixU8(style);
 		mixU8(damageRatio);
 		mixU8(itemFrequency);
@@ -451,12 +448,9 @@ namespace Smash4Online::Detail
 		bool damageGauge = true;
 		bool pauseEnabled = setup.pauseEnabled;
 		(void)GetRoomRuleOverridesForMatch(style, damageRatio, itemFreq, scoreDisplay, damageGauge, pauseEnabled);
-		uint8_t handicapMode = 0u;
-		uint16_t maxHandicapPct = 0u;
-#if defined(ENABLE_4GLORY_PLUGIN)
-		if (IsForGloryMode())
-			ForGloryOnline::Extensions::GetDefaultOnlineHandicapPolicy(handicapMode, maxHandicapPct);
-#endif
+		const EffectiveHandicapPolicy hcPol = GetActiveOnlineHandicapPolicy();
+		const uint8_t handicapMode = hcPol.handicapMode;
+		const uint16_t maxHandicapPct = hcPol.maxHandicapPct;
 
 		// 1. Ruleset (live +0x00 and backup +0x4C pair inside appState)
 		for (const uint32_t off : { kAppRuleLiveOff, kAppRuleBackupOff })
@@ -688,12 +682,9 @@ namespace Smash4Online::Detail
 				WriteU8(mpBase + 0x09u, static_cast<uint8_t>(p.padSlot));
 			WriteU8(mpBase + 0x26u, 120u); // default keyconfig idx so sub_030195F8 never dereferences stale local SaveData before HookSetSlotKeyConfig
 			{
-				uint8_t handicapMode = 0u;
-				uint16_t maxHandicapPct = 0u;
-#if defined(ENABLE_4GLORY_PLUGIN)
-				if (IsForGloryMode())
-					ForGloryOnline::Extensions::GetDefaultOnlineHandicapPolicy(handicapMode, maxHandicapPct);
-#endif
+				const EffectiveHandicapPolicy hcPol = GetActiveOnlineHandicapPolicy();
+				const uint8_t handicapMode = hcPol.handicapMode;
+				const uint16_t maxHandicapPct = hcPol.maxHandicapPct;
 				const uint16_t curDmg = ReadBE16(mpBase + 0x32u);
 				uint16_t safeDmg = 0u;
 				if (handicapMode == 2u && maxHandicapPct > 0u)
