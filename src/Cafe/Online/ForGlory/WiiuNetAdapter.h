@@ -138,9 +138,12 @@ namespace Rollback
 		return 0;
 	}
 
-	// Local pre-wire B0XX / pico-rectangle profile (default Off; env FORGLORY_RECTANGLE_MODE=off|pplus|ultimate).
+	// Local pre-wire B0XX / pico-rectangle profile (default Off; env FORGLORY_RECTANGLE_MODE=off|pplus|ultimate,
+	// optional FORGLORY_RECTANGLE_PPLUS_TAUNT_SHIELD=1 in pplus mode).
 	void SetLocalRectangleProfile(wiiunet::smash4::RectangleProfile profile) noexcept;
 	wiiunet::smash4::RectangleProfile GetLocalRectangleProfile() noexcept;
+	void SetLocalRectanglePplusTauntShield(bool enabled) noexcept;
+	bool GetLocalRectanglePplusTauntShield() noexcept;
 
 	class WiiuNetAdapter
 	{

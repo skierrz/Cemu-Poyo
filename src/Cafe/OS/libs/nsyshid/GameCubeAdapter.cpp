@@ -423,9 +423,12 @@ namespace nsyshid
 
 		// B0XX / pico-rectangle profile: fixed digital origin (128,128,128,128,0,0) -
 		// never subtract connect-time origin (mode selection holds buttons at plug-in).
+		const bool remapPplusTaunts =
+			(profile == wiiunet::smash4::RectangleProfile::ProjectPlus) &&
+			Rollback::GetLocalRectanglePplusTauntShield();
 		wiiunet::smash4::Smash4Pad s4 = wiiunet::smash4::map_raw_gc_to_smash4_pad(
 			raw.buttons, raw.stickX, raw.stickY, raw.cStickX, raw.cStickY,
-			raw.triggerL, raw.triggerR, profile);
+			raw.triggerL, raw.triggerR, profile, remapPplusTaunts);
 		wiiunet::smash4::apply_local_gc_trigger_fix(s4, trigFix, trigThresh);
 		raw.buttons = s4.buttons;
 		raw.stickX = wiiunet::smash4::unclamp_retail_stick_axis(s4.sx, wiiunet::smash4::kStickDeadzone);

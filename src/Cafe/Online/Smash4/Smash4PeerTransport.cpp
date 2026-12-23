@@ -1094,7 +1094,7 @@ namespace Smash4Online::Detail
 
 		bool hasLocalRoomRulesPkt = false;
 		PreMatchRoomRulesPacket localRoomRulesPkt{};
-		{
+		auto refreshLocalRoomRulesPkt = [&]() {
 			bool inRoomNow = false;
 			RoomRulesConfig rrCopy{};
 			{
@@ -1102,46 +1102,48 @@ namespace Smash4Online::Detail
 				inRoomNow = g_inRoomSessionMode;
 				rrCopy = g_roomRules;
 			}
-			if (inRoomNow && localPkt.slot == 0u)
-			{
-				std::memcpy(localRoomRulesPkt.magic, "S4RM", 4);
-				localRoomRulesPkt.version = 1u;
-				localRoomRulesPkt.hostSlot = 0u;
-				localRoomRulesPkt.stocks = rrCopy.stocks;
-				localRoomRulesPkt.timeMinutes = rrCopy.timeMinutes;
-				localRoomRulesPkt.damageRatio = rrCopy.damageRatio;
-				localRoomRulesPkt.style = rrCopy.style;
-				localRoomRulesPkt.itemFrequency = rrCopy.itemFrequency;
-				uint8_t rflags = 0u;
-				if (rrCopy.teamAttack) rflags |= 0x01u;
-				if (rrCopy.pauseNormal) rflags |= 0x02u;
-				if (rrCopy.scoreDisplay) rflags |= 0x04u;
-				if (rrCopy.damageGauge) rflags |= 0x08u;
-				if (rrCopy.dsr) rflags |= 0x10u;
-				if (rrCopy.alternateStages) rflags |= 0x20u;
-				localRoomRulesPkt.flags = rflags;
-				localRoomRulesPkt.stageChoice = rrCopy.stageChoice;
-				localRoomRulesPkt.bestOf = rrCopy.bestOf;
-				localRoomRulesPkt.bans = rrCopy.bans;
-				localRoomRulesPkt.starterCount = static_cast<uint8_t>(std::min<size_t>(rrCopy.starters.size(), 16u));
-				for (uint8_t i = 0u; i < localRoomRulesPkt.starterCount; ++i)
-					localRoomRulesPkt.starters[i] = static_cast<uint8_t>(rrCopy.starters[i] & 0xFFu);
-				localRoomRulesPkt.cpCount = static_cast<uint8_t>(std::min<size_t>(rrCopy.counterpicks.size(), 16u));
-				for (uint8_t i = 0u; i < localRoomRulesPkt.cpCount; ++i)
-					localRoomRulesPkt.counterpicks[i] = static_cast<uint8_t>(rrCopy.counterpicks[i] & 0xFFu);
-				localRoomRulesPkt.strikeCount = static_cast<uint8_t>(std::min<size_t>(rrCopy.strikes.size(), 8u));
-				for (uint8_t i = 0u; i < localRoomRulesPkt.strikeCount; ++i)
-					localRoomRulesPkt.strikes[i] = rrCopy.strikes[i];
-				const uint32_t rcrc = Crc32Bytes(reinterpret_cast<const uint8_t*>(&localRoomRulesPkt), 60u);
-				auto* rcrcDst = reinterpret_cast<uint8_t*>(&localRoomRulesPkt.crc32Be);
-				rcrcDst[0] = static_cast<uint8_t>((rcrc >> 24u) & 0xFFu);
-				rcrcDst[1] = static_cast<uint8_t>((rcrc >> 16u) & 0xFFu);
-				rcrcDst[2] = static_cast<uint8_t>((rcrc >> 8u) & 0xFFu);
-				rcrcDst[3] = static_cast<uint8_t>(rcrc & 0xFFu);
-				hasLocalRoomRulesPkt = true;
-				localPkt.reserved[1] |= 0x08u;
-			}
-		}
+			if (!inRoomNow || localPkt.slot != 0u)
+				return;
+			PreMatchRoomRulesPacket pkt{};
+			std::memcpy(pkt.magic, "S4RM", 4);
+			pkt.version = 1u;
+			pkt.hostSlot = 0u;
+			pkt.stocks = rrCopy.stocks;
+			pkt.timeMinutes = rrCopy.timeMinutes;
+			pkt.damageRatio = rrCopy.damageRatio;
+			pkt.style = rrCopy.style;
+			pkt.itemFrequency = rrCopy.itemFrequency;
+			uint8_t rflags = 0u;
+			if (rrCopy.teamAttack) rflags |= 0x01u;
+			if (rrCopy.pauseNormal) rflags |= 0x02u;
+			if (rrCopy.scoreDisplay) rflags |= 0x04u;
+			if (rrCopy.damageGauge) rflags |= 0x08u;
+			if (rrCopy.dsr) rflags |= 0x10u;
+			if (rrCopy.alternateStages) rflags |= 0x20u;
+			pkt.flags = rflags;
+			pkt.stageChoice = rrCopy.stageChoice;
+			pkt.bestOf = rrCopy.bestOf;
+			pkt.bans = rrCopy.bans;
+			pkt.starterCount = static_cast<uint8_t>(std::min<size_t>(rrCopy.starters.size(), 16u));
+			for (uint8_t i = 0u; i < pkt.starterCount; ++i)
+				pkt.starters[i] = static_cast<uint8_t>(rrCopy.starters[i] & 0xFFu);
+			pkt.cpCount = static_cast<uint8_t>(std::min<size_t>(rrCopy.counterpicks.size(), 16u));
+			for (uint8_t i = 0u; i < pkt.cpCount; ++i)
+				pkt.counterpicks[i] = static_cast<uint8_t>(rrCopy.counterpicks[i] & 0xFFu);
+			pkt.strikeCount = static_cast<uint8_t>(std::min<size_t>(rrCopy.strikes.size(), 8u));
+			for (uint8_t i = 0u; i < pkt.strikeCount; ++i)
+				pkt.strikes[i] = rrCopy.strikes[i];
+			const uint32_t rcrc = Crc32Bytes(reinterpret_cast<const uint8_t*>(&pkt), 60u);
+			auto* rcrcDst = reinterpret_cast<uint8_t*>(&pkt.crc32Be);
+			rcrcDst[0] = static_cast<uint8_t>((rcrc >> 24u) & 0xFFu);
+			rcrcDst[1] = static_cast<uint8_t>((rcrc >> 16u) & 0xFFu);
+			rcrcDst[2] = static_cast<uint8_t>((rcrc >> 8u) & 0xFFu);
+			rcrcDst[3] = static_cast<uint8_t>(rcrc & 0xFFu);
+			localRoomRulesPkt = pkt;
+			hasLocalRoomRulesPkt = true;
+			localPkt.reserved[1] |= 0x08u;
+		};
+		refreshLocalRoomRulesPkt();
 
 		bool hasLocalMiiPkt = false;
 		PreMatchMiiPacket localMiiPkt{};
@@ -1250,6 +1252,7 @@ namespace Smash4Online::Detail
 			const auto now = std::chrono::steady_clock::now();
 			if (now >= nextSend)
 			{
+				refreshLocalRoomRulesPkt();
 				for (const auto& [rslot, ra] : remotes)
 				{
 					sock.SendTo(&localPkt, sizeof(localPkt), ra);
@@ -1286,6 +1289,7 @@ namespace Smash4Online::Detail
 			if (allGotBase && ((allGotMii && gotRoomRulesOk) || now >= miiGraceDeadline))
 			{
 				allPicksComplete = true;
+				refreshLocalRoomRulesPkt();
 				// Send 3 final courtesy packets so the peer never times out waiting on ours.
 				for (int k = 0; k < 3; ++k)
 					for (const auto& [rslot, ra] : remotes)
@@ -1398,6 +1402,7 @@ namespace Smash4Online::Detail
 				if (rxCrc == Crc32Bytes(rxRaw, 60u))
 				{
 					receivedRoomRules = true;
+					RoomRulesConfig syncedGuestRules{};
 					{
 						std::lock_guard lk(g_mtx);
 						g_roomRules.stocks = std::clamp<uint8_t>(rrx.stocks, 1u, 99u);
@@ -1423,6 +1428,17 @@ namespace Smash4Online::Detail
 						g_roomRules.counterpicks.assign(rrx.counterpicks, rrx.counterpicks + cc);
 						const uint8_t stc = std::min<uint8_t>(rrx.strikeCount, 8u);
 						g_roomRules.strikes.assign(rrx.strikes, rrx.strikes + stc);
+						syncedGuestRules = g_roomRules;
+					}
+					// Mirror authoritative S4RM stageChoice/pool back into local CoreBackend snapshot so
+					// subsequent guest RoomSnapshot polls never overwrite stageChoice back to "loser-picks".
+					if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+					{
+						BrawlOnlineCore::RoomSetStages(syncedGuestRules.starters, syncedGuestRules.counterpicks,
+							StageChoiceToWire(syncedGuestRules.stageChoice));
+						BrawlOnlineCore::RoomSetFormat(StageChoiceToWire(syncedGuestRules.stageChoice),
+							syncedGuestRules.strikes, syncedGuestRules.bans, syncedGuestRules.dsr,
+							syncedGuestRules.alternateStages);
 					}
 					setup.stockCount = std::clamp<uint8_t>(rrx.stocks, 1u, 99u);
 					setup.timeMinutes = std::min<uint8_t>(rrx.timeMinutes, 99u);

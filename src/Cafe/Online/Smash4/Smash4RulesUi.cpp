@@ -223,8 +223,12 @@ namespace Smash4Online::Detail
 		wr.scoreDisplay = cfg.scoreDisplay;
 		wr.damageGauge = cfg.damageGauge;
 		wr.stockControl = cfg.stockControl;
-		BrawlOnlineCore::RoomSetRules(wr);
-		BrawlOnlineCore::RoomSetBestOf(cfg.bestOf == 1u ? 0u : cfg.bestOf);
+		// Update stage list and format BEFORE rules/bestOf so the first S4RR broadcast and any
+		// concurrent RoomSnapshot poll already see the authoritative stageChoice and stage pool.
+		if (pushStages)
+		{
+			BrawlOnlineCore::RoomSetStages(cfg.starters, cfg.counterpicks, StageChoiceToWire(cfg.stageChoice));
+		}
 		if (pushFormat)
 		{
 			RoomRulesConfig fixed = cfg;
@@ -232,9 +236,17 @@ namespace Smash4Online::Detail
 			BrawlOnlineCore::RoomSetFormat(StageChoiceToWire(fixed.stageChoice), fixed.strikes,
 				fixed.bans, fixed.dsr, fixed.alternateStages);
 		}
-		if (pushStages)
+		BrawlOnlineCore::RoomSetRules(wr);
+		BrawlOnlineCore::RoomSetBestOf(cfg.bestOf == 1u ? 0u : cfg.bestOf);
+		const auto updatedRoom = BrawlOnlineCore::GetRoomSnapshot();
+		if (updatedRoom.inRoom && updatedRoom.isHost)
 		{
-			BrawlOnlineCore::RoomSetStages(cfg.starters, cfg.counterpicks, StageChoiceToWire(cfg.stageChoice));
+			const std::string updatedSig = ComputeRoomRulesSignature(updatedRoom);
+			std::lock_guard lk(g_mtx);
+			if (!updatedRoom.ruleset.code.empty() && g_roomRules.rulesetCode.empty())
+				g_roomRules.rulesetCode = updatedRoom.ruleset.code;
+			g_lastSyncedRulesSig = updatedSig;
+			g_rulesSigInitialized = true;
 		}
 	}
 
@@ -747,7 +759,12 @@ namespace Smash4Online
 		EnsureValidStrikesForStarters(fixed);
 		{
 			std::lock_guard lk(g_mtx);
+			if (fixed.rulesetCode.empty() && !g_roomRules.rulesetCode.empty())
+				fixed.rulesetCode = g_roomRules.rulesetCode;
+			if (fixed.rulesetName.empty() && !g_roomRules.rulesetName.empty())
+				fixed.rulesetName = g_roomRules.rulesetName;
 			g_roomRules = fixed;
+			g_rulesSigInitialized = true;
 		}
 		ApplyOnlineCssRulesAndAutoJoin(false);
 		PushRoomRulesToWire(fixed, true, true);

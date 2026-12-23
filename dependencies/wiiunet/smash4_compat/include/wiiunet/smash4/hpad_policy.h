@@ -232,51 +232,80 @@ enum class RectangleProfile : uint8_t {
     Ultimate = 2,
 };
 
-inline RectangleProfile parse_rectangle_profile(const char* raw) noexcept {
-    if (!raw || !raw[0]) return RectangleProfile::Off;
+inline bool try_parse_rectangle_profile(const char* raw, RectangleProfile& out) noexcept {
+    out = RectangleProfile::Off;
+    if (!raw || !raw[0]) return false;
     char buf[32]{};
     size_t n = 0u;
-    for (; raw[n] != '\0' && n + 1u < sizeof(buf); ++n) {
-        const unsigned char c = static_cast<unsigned char>(raw[n]);
-        buf[n] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+    for (size_t i = 0u; raw[i] != '\0'; ++i) {
+        const unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if (n + 1u >= sizeof(buf)) return false;
+        buf[n++] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
     }
     buf[n] = '\0';
+    if (n == 0u) return false;
+    if (std::strcmp(buf, "off") == 0 || std::strcmp(buf, "0") == 0 || std::strcmp(buf, "none") == 0) {
+        out = RectangleProfile::Off;
+        return true;
+    }
     if (std::strcmp(buf, "pplus") == 0 || std::strcmp(buf, "projectplus") == 0 ||
-        std::strcmp(buf, "project_plus") == 0 || std::strcmp(buf, "project+") == 0 ||
+        std::strcmp(buf, "project_plus") == 0 || std::strcmp(buf, "project-plus") == 0 ||
+        std::strcmp(buf, "project+") == 0 || std::strcmp(buf, "p+") == 0 ||
         std::strcmp(buf, "4xm") == 0 || std::strcmp(buf, "1") == 0) {
-        return RectangleProfile::ProjectPlus;
+        out = RectangleProfile::ProjectPlus;
+        return true;
     }
     if (std::strcmp(buf, "ultimate") == 0 || std::strcmp(buf, "ult") == 0 ||
-        std::strcmp(buf, "2") == 0) {
-        return RectangleProfile::Ultimate;
+        std::strcmp(buf, "melee") == 0 || std::strcmp(buf, "2") == 0) {
+        out = RectangleProfile::Ultimate;
+        return true;
+    }
+    return false;
+}
+
+inline RectangleProfile parse_rectangle_profile(const char* raw) noexcept {
+    RectangleProfile out = RectangleProfile::Off;
+    if (try_parse_rectangle_profile(raw, out)) {
+        return out;
     }
     return RectangleProfile::Off;
 }
 
+inline bool parse_rectangle_bool(const char* raw) noexcept {
+    if (!raw || !raw[0]) return false;
+    char buf[16]{};
+    size_t n = 0u;
+    for (size_t i = 0u; raw[i] != '\0'; ++i) {
+        const unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if (n + 1u >= sizeof(buf)) return false;
+        buf[n++] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+    }
+    buf[n] = '\0';
+    return std::strcmp(buf, "1") == 0 || std::strcmp(buf, "true") == 0 ||
+           std::strcmp(buf, "on") == 0 || std::strcmp(buf, "yes") == 0;
+}
+
 inline RectangleProfile rectangle_profile_from_env() noexcept {
 #if defined(_MSC_VER)
-    auto read_var = [](const char* name) noexcept -> RectangleProfile {
+    auto read_var = [](const char* name, bool& found) noexcept -> RectangleProfile {
+        found = false;
         char* buf = nullptr;
         size_t len = 0u;
         if (_dupenv_s(&buf, &len, name) == 0 && buf != nullptr) {
+            found = (buf[0] != '\0');
             const RectangleProfile p = parse_rectangle_profile(buf);
-            const bool non_empty = (buf[0] != '\0');
             std::free(buf);
-            if (non_empty) return p;
+            return p;
         }
         return RectangleProfile::Off;
     };
-    {
-        char* buf = nullptr;
-        size_t len = 0u;
-        if (_dupenv_s(&buf, &len, "FORGLORY_RECTANGLE_MODE") == 0 && buf != nullptr) {
-            const bool has = (buf[0] != '\0');
-            const RectangleProfile p = parse_rectangle_profile(buf);
-            std::free(buf);
-            if (has) return p;
-        }
-    }
-    return read_var("SM4SHNET_RECTANGLE_MODE");
+    bool has_primary = false;
+    const RectangleProfile primary = read_var("FORGLORY_RECTANGLE_MODE", has_primary);
+    if (has_primary) return primary;
+    bool has_legacy = false;
+    return read_var("SM4SHNET_RECTANGLE_MODE", has_legacy);
 #else
     const char* env = std::getenv("FORGLORY_RECTANGLE_MODE");
     if (!env || !env[0]) env = std::getenv("SM4SHNET_RECTANGLE_MODE");
@@ -284,9 +313,36 @@ inline RectangleProfile rectangle_profile_from_env() noexcept {
 #endif
 }
 
+inline bool rectangle_pplus_taunt_shield_from_env() noexcept {
+#if defined(_MSC_VER)
+    auto read_var = [](const char* name, bool& found) noexcept -> bool {
+        found = false;
+        char* buf = nullptr;
+        size_t len = 0u;
+        if (_dupenv_s(&buf, &len, name) == 0 && buf != nullptr) {
+            found = (buf[0] != '\0');
+            const bool enabled = parse_rectangle_bool(buf);
+            std::free(buf);
+            return enabled;
+        }
+        return false;
+    };
+    bool has_primary = false;
+    const bool primary = read_var("FORGLORY_RECTANGLE_PPLUS_TAUNT_SHIELD", has_primary);
+    if (has_primary) return primary;
+    bool has_legacy = false;
+    return read_var("SM4SHNET_RECTANGLE_PPLUS_TAUNT_SHIELD", has_legacy);
+#else
+    const char* env = std::getenv("FORGLORY_RECTANGLE_PPLUS_TAUNT_SHIELD");
+    if (!env || !env[0]) env = std::getenv("SM4SHNET_RECTANGLE_PPLUS_TAUNT_SHIELD");
+    return parse_rectangle_bool(env);
+#endif
+}
+
 // Maps raw WUP-028 GC pad bytes into canonical Smash4Pad HPAD space using the selected
 // RectangleProfile (Off = exact retail nn_hpad; ProjectPlus/Ultimate = fixed digital origin
-// (128,128,128,128,0,0), exact linear stick scaling + circular clamp, and Ultimate LS trigger lift).
+// (128,128,128,128,0,0), exact linear stick scaling + circular clamp, LS=49 trigger lift in
+// both rectangle profiles, and optional opt-in ProjectPlus dUp/dDown -> shield remap).
 inline Smash4Pad map_raw_gc_to_smash4_pad(uint16_t raw_buttons,
                                           uint8_t raw_sx,
                                           uint8_t raw_sy,
@@ -321,9 +377,9 @@ inline Smash4Pad map_raw_gc_to_smash4_pad(uint16_t raw_buttons,
     pad.cy = scale_axis(raw_cy, kSubstickMax);
     clamp_stick_circle_radius(pad.cx, pad.cy, kSubstickMax);
 
-    auto map_trig = [profile](uint8_t raw) noexcept -> uint8_t {
-        if (profile == RectangleProfile::Ultimate && raw >= 40u && raw <= 77u) {
-            return kTriggerLine; // Lift LS=49 (raw [40..77]) to retail shield line 48
+    auto map_trig = [](uint8_t raw) noexcept -> uint8_t {
+        if (raw >= 40u && raw <= 77u) {
+            return kTriggerLine; // Lift LS=49 / trueZPress=false (raw [40..77]) to retail shield line 48
         }
         return retail_clamp_trigger(raw);
     };

@@ -268,23 +268,26 @@ namespace Smash4Online
 
 			if (cmd == "smash4_room_set_rules")
 			{
-				RoomRulesConfig cfg{};
-				cfg.style = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(args, "style", 1.0)), 0, 2));
-				cfg.stocks = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(args, "stocks", 2.0)), 1, 99));
-				cfg.timeMinutes = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(args, "time_minutes", 6.0)), 0, 99));
-				cfg.damageRatio = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(args, "damage_ratio", 10.0)), 5, 20));
-				cfg.teamAttack = GetBoolArg(args, "team_attack", true);
-				cfg.pauseNormal = GetBoolArg(args, "pause_normal", false);
-				cfg.scoreDisplay = GetBoolArg(args, "score_display", false);
-				cfg.damageGauge = GetBoolArg(args, "damage_gauge", true);
-				cfg.itemFrequency = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(args, "item_frequency", 0.0)), 0, 5));
-				cfg.hazards = GetBoolArg(args, "hazards", false);
-				cfg.stockControl = GetBoolArg(args, "stock_control", false);
-				cfg.bestOf = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(args, "best_of", 3.0)), 1, 7));
-				cfg.stageChoice = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(args, "stage_choice", 0.0)), 0, 4));
-				cfg.bans = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(args, "bans", 1.0)), 0, 3));
-				cfg.dsr = GetBoolArg(args, "dsr", false);
-				cfg.alternateStages = GetBoolArg(args, "alternate_stages", false);
+				// Preserve current room ruleset metadata & stage pools (e.g. rulesetCode, starters,
+				// counterpicks, strikes) while overriding the fields passed in args so host poll
+				// never sees an empty rulesetCode mismatch and reverts stageChoice to 0.
+				RoomRulesConfig cfg = GetOverlayHudState().roomRules;
+				cfg.style = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(args, "style", static_cast<double>(cfg.style))), 0, 2));
+				cfg.stocks = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(args, "stocks", static_cast<double>(cfg.stocks))), 1, 99));
+				cfg.timeMinutes = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(args, "time_minutes", static_cast<double>(cfg.timeMinutes))), 0, 99));
+				cfg.damageRatio = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(args, "damage_ratio", static_cast<double>(cfg.damageRatio))), 5, 20));
+				cfg.teamAttack = GetBoolArg(args, "team_attack", cfg.teamAttack);
+				cfg.pauseNormal = GetBoolArg(args, "pause_normal", cfg.pauseNormal);
+				cfg.scoreDisplay = GetBoolArg(args, "score_display", cfg.scoreDisplay);
+				cfg.damageGauge = GetBoolArg(args, "damage_gauge", cfg.damageGauge);
+				cfg.itemFrequency = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(args, "item_frequency", static_cast<double>(cfg.itemFrequency))), 0, 5));
+				cfg.hazards = GetBoolArg(args, "hazards", cfg.hazards);
+				cfg.stockControl = GetBoolArg(args, "stock_control", cfg.stockControl);
+				cfg.bestOf = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(args, "best_of", static_cast<double>(cfg.bestOf))), 1, 7));
+				cfg.stageChoice = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(args, "stage_choice", static_cast<double>(cfg.stageChoice))), 0, 4));
+				cfg.bans = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(args, "bans", static_cast<double>(cfg.bans))), 0, 3));
+				cfg.dsr = GetBoolArg(args, "dsr", cfg.dsr);
+				cfg.alternateStages = GetBoolArg(args, "alternate_stages", cfg.alternateStages);
 				SetRoomRules(cfg);
 				FillHarnessStatusJson(res);
 				return OnlinePlugin::HarnessResult::Ok;

@@ -651,9 +651,14 @@ namespace ForGloryOnline::CoreBackend
 						if (!rsCode.empty())
 							appliedRuleset = ApplyRoomRulesetCodeLocked(rsCode);
 					}
-					g_ipcAutoStartRoomHost = true;
+					// Keep 2P 1v1 interactive Rooms on Room CSS until the Host readies up
+					// (RoomSetLocalLock) so Host & Guest can configure rules (Stage Strike, Bo3)
+					// and pick fighters before SM4M RoomStart fires. Preserve auto-start for
+					// 4P 2v2 Doubles and 6P/8P team rooms once all expected peers join.
+					const bool autoStartRoom = (maxPlayers >= 4u || teamsRequested);
+					g_ipcAutoStartRoomHost = autoStartRoom;
 					g_ipcExpectedMinPlayers = minPlayers;
-					g_roomMatchStartRequested = true;
+					g_roomMatchStartRequested = autoStartRoom;
 					g_roomCreatedAtMs = MonotonicNowMs();
 					g_lastRoomStartTryMs = 0u;
 					++g_room.launcherCreateSeq;

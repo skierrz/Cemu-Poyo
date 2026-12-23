@@ -6,6 +6,9 @@
 #include "Cafe/OS/libs/coreinit/coreinit_Time.h"
 #include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
 #include "Cafe/Online/OnlinePlugin.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
+#endif
 #include "Cafe/Rollback/Rollback.h"
 #include "input/InputManager.h"
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
@@ -64,7 +67,12 @@ namespace nn::hpad
 		//   C-stick:    deadzone=15, max=44 (HPAD_SUBSTICK_AXIS_MAX)
 		void ClampStickCircle(uint8_t rawX, uint8_t rawY, int deadzone, int maxRadius, sint8& outX, sint8& outY)
 		{
-			if (OnlinePlugin::UseRetailHpadClamp())
+			bool useRetailClamp = OnlinePlugin::UseRetailHpadClamp();
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (!useRetailClamp && Rollback::GetLocalRectangleProfile() != wiiunet::smash4::RectangleProfile::Off)
+				useRetailClamp = true;
+#endif
+			if (useRetailClamp)
 			{
 				int x = std::clamp(static_cast<int>(rawX) - 128, -128, 127);
 				int y = std::clamp(static_cast<int>(rawY) - 128, -128, 127);

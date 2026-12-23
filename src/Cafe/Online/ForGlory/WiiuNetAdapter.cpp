@@ -67,6 +67,7 @@ namespace Rollback
 		std::atomic<bool> g_localGcTriggerFixEffective{ false };
 		std::atomic<uint8_t> g_localGcTriggerFixThreshold{ wiiunet::smash4::kTriggerLine };
 		std::atomic<uint8_t> g_localRectangleProfile{ 0xFFu }; // 0xFF = lazy-init from FORGLORY_RECTANGLE_MODE
+		std::atomic<uint8_t> g_localRectanglePplusTauntShield{ 0xFFu }; // 0xFF = lazy-init from FORGLORY_RECTANGLE_PPLUS_TAUNT_SHIELD
 	}
 
 	void SetLocalGcTriggerFixPolicy(bool effectiveEnabled, uint8_t threshold) noexcept
@@ -106,6 +107,24 @@ namespace Rollback
 		return static_cast<wiiunet::smash4::RectangleProfile>(v);
 	}
 
+	void SetLocalRectanglePplusTauntShield(bool enabled) noexcept
+	{
+		g_localRectanglePplusTauntShield.store(enabled ? 1u : 0u, std::memory_order_release);
+	}
+
+	bool GetLocalRectanglePplusTauntShield() noexcept
+	{
+		uint8_t v = g_localRectanglePplusTauntShield.load(std::memory_order_acquire);
+		if (v == 0xFFu)
+		{
+			const uint8_t parsed = wiiunet::smash4::rectangle_pplus_taunt_shield_from_env() ? 1u : 0u;
+			uint8_t expected = 0xFFu;
+			(void)g_localRectanglePplusTauntShield.compare_exchange_strong(expected, parsed, std::memory_order_acq_rel);
+			v = g_localRectanglePplusTauntShield.load(std::memory_order_acquire);
+		}
+		return v != 0u;
+	}
+
 	bool UseWiiuNetBackend() noexcept
 	{
 		const char* env = std::getenv("CEMU_ROLLBACK_BACKEND");
@@ -137,12 +156,17 @@ namespace Rollback
 				const auto effectiveProfile = in.rawGC.preProcessed
 					? wiiunet::smash4::RectangleProfile::Off
 					: GetLocalRectangleProfile();
+				const bool effectiveTauntShield =
+					(!in.rawGC.preProcessed &&
+					 effectiveProfile == wiiunet::smash4::RectangleProfile::ProjectPlus &&
+					 GetLocalRectanglePplusTauntShield());
 				pad = wiiunet::smash4::map_raw_gc_to_smash4_pad(
 					in.rawGC.buttons,
 					in.rawGC.stickX, in.rawGC.stickY,
 					in.rawGC.cStickX, in.rawGC.cStickY,
 					in.rawGC.triggerL, in.rawGC.triggerR,
-					effectiveProfile);
+					effectiveProfile,
+					effectiveTauntShield);
 				// Pre-wire desync-immune per-player GC Trigger Fix (hard-locked OFF on Vanilla;
 				// applied strictly to local outgoing input BEFORE wire packing; idempotent).
 				wiiunet::smash4::apply_local_gc_trigger_fix(

@@ -3475,41 +3475,64 @@ namespace
 			BFG_CHECK(prevHold == 0u); // Sub-frame tap caught in BOTH trigger & release even when final hold == 0!
 		}
 
-		// 18d. Shared B0XX / pico-rectangle RectangleProfile + no double-apply in PackPadInputToWiiuNetBlob.
+		// 18d. Shared B0XX / pico-rectangle RectangleProfile + LS=49 trigger lift in BOTH profiles
+		//      + opt-in Project+ taunt->shield remap + no double-apply in PackPadInputToWiiuNetBlob.
 		{
 			Rollback::SetLocalGcTriggerFixPolicy(false, wiiunet::smash4::kTriggerLine);
 			Rollback::SetLocalRectangleProfile(wiiunet::smash4::RectangleProfile::ProjectPlus);
+			Rollback::SetLocalRectanglePplusTauntShield(false);
 			Rollback::PadInput rawIn{};
 			rawIn.hasRawGC = true;
 			rawIn.rawGC = GameCube::PadStatus::Neutral();
 			rawIn.rawGC.stickX = 198u; // MX+H (+70) -> +39
 			rawIn.rawGC.stickY = 128u;
+			rawIn.rawGC.triggerL = 49u; // LS=49 in ProjectPlus -> lifted to shield line 48!
+			rawIn.rawGC.buttons = wiiunet::smash4::kBtnUp; // Taunt stays taunt when opt-in is OFF
 			const auto blobRaw = Rollback::PackPadInputToWiiuNetBlob(rawIn, Rollback::WiiuNetWireMode::Smash4CrossplayHpad, true);
 			const auto padRaw = wiiunet::smash4::unpack_smash4_blob(blobRaw);
 			BFG_CHECK(padRaw.sx == 39 && padRaw.sy == 0);
+			BFG_CHECK(padRaw.tl == wiiunet::smash4::kTriggerLine);
+			BFG_CHECK((padRaw.buttons & wiiunet::smash4::kBtnUp) != 0u);
+
+			// Project+ opt-in taunt->shield remap (FORGLORY_RECTANGLE_PPLUS_TAUNT_SHIELD=1):
+			// dUp -> tl >= 48 (dUp cleared), dDown -> tr >= 48 (dDown cleared).
+			Rollback::SetLocalRectanglePplusTauntShield(true);
+			Rollback::PadInput tauntIn{};
+			tauntIn.hasRawGC = true;
+			tauntIn.rawGC = GameCube::PadStatus::Neutral();
+			tauntIn.rawGC.buttons = static_cast<uint16_t>(wiiunet::smash4::kBtnUp | wiiunet::smash4::kBtnDown);
+			const auto blobTaunt = Rollback::PackPadInputToWiiuNetBlob(tauntIn, Rollback::WiiuNetWireMode::Smash4CrossplayHpad, true);
+			const auto padTaunt = wiiunet::smash4::unpack_smash4_blob(blobTaunt);
+			BFG_CHECK((padTaunt.buttons & (wiiunet::smash4::kBtnUp | wiiunet::smash4::kBtnDown)) == 0u);
+			BFG_CHECK(padTaunt.tl == wiiunet::smash4::kTriggerLine && padTaunt.tr == wiiunet::smash4::kTriggerLine);
 
 			// Already preProcessed by SampleLocalHostPad (unclamped to retail byte 128+39+15 = 182):
-			// PackPadInputToWiiuNetBlob MUST NOT double-apply ProjectPlus scaling!
+			// PackPadInputToWiiuNetBlob MUST NOT double-apply ProjectPlus scaling or taunt remap!
 			Rollback::PadInput preIn{};
 			preIn.hasRawGC = true;
 			preIn.rawGC = GameCube::PadStatus::Neutral();
 			preIn.rawGC.stickX = wiiunet::smash4::unclamp_retail_stick_axis(39, wiiunet::smash4::kStickDeadzone);
+			preIn.rawGC.buttons = wiiunet::smash4::kBtnUp;
 			preIn.rawGC.preProcessed = true;
 			const auto blobPre = Rollback::PackPadInputToWiiuNetBlob(preIn, Rollback::WiiuNetWireMode::Smash4CrossplayHpad, true);
 			const auto padPre = wiiunet::smash4::unpack_smash4_blob(blobPre);
 			BFG_CHECK(padPre.sx == 39 && padPre.sy == 0);
+			BFG_CHECK((padPre.buttons & wiiunet::smash4::kBtnUp) != 0u);
 
-			// Ultimate mode: MY+H (raw 154 -> +18) and LS=49 -> tl=48 (shield line!).
+			// Ultimate mode: MY+H (raw 154 -> +18), LS=49 -> tl=48, and dUp is NOT remapped even if flag is true!
 			Rollback::SetLocalRectangleProfile(wiiunet::smash4::RectangleProfile::Ultimate);
 			Rollback::PadInput ultIn{};
 			ultIn.hasRawGC = true;
 			ultIn.rawGC = GameCube::PadStatus::Neutral();
 			ultIn.rawGC.stickX = 154u;
 			ultIn.rawGC.triggerL = 49u;
+			ultIn.rawGC.buttons = wiiunet::smash4::kBtnUp;
 			const auto blobUlt = Rollback::PackPadInputToWiiuNetBlob(ultIn, Rollback::WiiuNetWireMode::Smash4CrossplayHpad, true);
 			const auto padUlt = wiiunet::smash4::unpack_smash4_blob(blobUlt);
 			BFG_CHECK(padUlt.sx == 18 && padUlt.tl == wiiunet::smash4::kTriggerLine);
+			BFG_CHECK((padUlt.buttons & wiiunet::smash4::kBtnUp) != 0u);
 
+			Rollback::SetLocalRectanglePplusTauntShield(false);
 			Rollback::SetLocalRectangleProfile(wiiunet::smash4::RectangleProfile::Off);
 		}
 
