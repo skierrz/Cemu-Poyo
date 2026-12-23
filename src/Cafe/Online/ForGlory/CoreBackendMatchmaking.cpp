@@ -989,7 +989,7 @@ namespace ForGloryOnline::CoreBackend
 					if (g_ipcAutoStartRoomHost)
 						requiredPlayers = std::clamp<uint8_t>(g_ipcExpectedMinPlayers, 2u, maxP);
 					else if (g_room.teams && !g_roomMatchStartRequested && openSlots >= 4u && maxP >= 4u)
-						requiredPlayers = 4u;
+						requiredPlayers = std::clamp<uint8_t>(std::min<uint8_t>(openSlots, maxP), 4u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
 				}
 				if ((g_roomMatchStartRequested || g_ipcAutoStartRoomHost || isDirectRoom) && isRoomHost && curP >= requiredPlayers)
 				{
@@ -1033,8 +1033,8 @@ namespace ForGloryOnline::CoreBackend
 					g_hasStoredHandoverPlan = smash4_online::build_match_handover_plan(
 						g_storedAssignment, opts, g_storedHandoverPlan, nullptr);
 
-					// Synchronize 2v2 team battle & per-slot team assignments on ALL peers (host + guests)
-					// directly from SM4M MatchFound so S4SK setup keys match identically across all 4 clients.
+					// Synchronize team battle & per-slot team assignments on ALL peers (host + guests)
+					// directly from SM4M MatchFound so S4SK setup keys match identically across all 2..8 clients.
 					if (g_storedAssignment.teams_enabled)
 					{
 						g_room.teams = true;
@@ -1042,21 +1042,25 @@ namespace ForGloryOnline::CoreBackend
 							g_room.teamsMode = BrawlOnlineCore::RoomTeamsMode::Teams;
 						g_room.teamColors = (g_room.teamsMode == BrawlOnlineCore::RoomTeamsMode::Teams ||
 						                     g_room.teamsMode == BrawlOnlineCore::RoomTeamsMode::RandomTeams);
-						if (g_room.slots.size() < 4u)
-							g_room.slots.resize(4u);
-						if (g_storedAssignment.local_slot < 4u)
+						const size_t teamSlotCount = std::max<size_t>(
+							4u,
+							static_cast<size_t>(std::clamp<uint8_t>(
+								g_storedAssignment.num_players, 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers))));
+						if (g_room.slots.size() < teamSlotCount)
+							g_room.slots.resize(teamSlotCount);
+						if (g_storedAssignment.local_slot < g_room.slots.size())
 						{
 							g_room.slots[g_storedAssignment.local_slot].team =
-								(g_storedAssignment.local_team_id < 3u)
+								(g_storedAssignment.local_team_id < 4u)
 									? g_storedAssignment.local_team_id
 									: static_cast<uint8_t>(g_storedAssignment.local_slot & 1u);
 						}
 						for (const auto& peer : g_storedAssignment.peers)
 						{
-							if (peer.slot < 4u)
+							if (peer.slot < g_room.slots.size())
 							{
 								g_room.slots[peer.slot].team =
-									(peer.team_id < 3u)
+									(peer.team_id < 4u)
 										? peer.team_id
 										: static_cast<uint8_t>(peer.slot & 1u);
 							}
@@ -1664,10 +1668,11 @@ namespace ForGloryOnline::CoreBackend
 	bool RoomSetSlot(int slot0to3, bool open)
 	{
 		std::lock_guard lk(Detail::g_mtx);
-		if (!Detail::g_room.inRoom || !Detail::g_room.isHost || slot0to3 < 0 || slot0to3 >= 4)
+		if (!Detail::g_room.inRoom || !Detail::g_room.isHost || slot0to3 < 0 || slot0to3 >= wiiunet::kMaxPlayers)
 			return false;
-		if (Detail::g_room.slots.size() < 4u)
-			Detail::g_room.slots.resize(4u);
+		const size_t minSlots = std::max<size_t>(4u, static_cast<size_t>(slot0to3) + 1u);
+		if (Detail::g_room.slots.size() < minSlots)
+			Detail::g_room.slots.resize(minSlots);
 		Detail::g_room.slots[slot0to3].open = open;
 		if (!open && slot0to3 != Detail::g_room.localSlot)
 			Detail::g_room.slots[slot0to3].occupied = false;
@@ -1720,10 +1725,11 @@ namespace ForGloryOnline::CoreBackend
 	bool RoomSetTeamColor(uint8_t team0to2)
 	{
 		std::lock_guard lk(Detail::g_mtx);
-		if (!Detail::g_room.inRoom || Detail::g_room.localSlot < 0 || Detail::g_room.localSlot >= 4)
+		if (!Detail::g_room.inRoom || Detail::g_room.localSlot < 0 || Detail::g_room.localSlot >= wiiunet::kMaxPlayers)
 			return false;
-		if (Detail::g_room.slots.size() < 4u)
-			Detail::g_room.slots.resize(4u);
+		const size_t minSlots = std::max<size_t>(4u, static_cast<size_t>(Detail::g_room.localSlot) + 1u);
+		if (Detail::g_room.slots.size() < minSlots)
+			Detail::g_room.slots.resize(minSlots);
 		const uint8_t maxTeam = (Detail::g_room.teamsMode == BrawlOnlineCore::RoomTeamsMode::Teams ||
 		                         Detail::g_room.teamsMode == BrawlOnlineCore::RoomTeamsMode::RandomTeams)
 			? 1u : 2u;
@@ -1734,10 +1740,11 @@ namespace ForGloryOnline::CoreBackend
 	bool RoomSetSitOut(int slot0to3, bool sitOut)
 	{
 		std::lock_guard lk(Detail::g_mtx);
-		if (!Detail::g_room.inRoom || slot0to3 < 0 || slot0to3 >= 4)
+		if (!Detail::g_room.inRoom || slot0to3 < 0 || slot0to3 >= wiiunet::kMaxPlayers)
 			return false;
-		if (Detail::g_room.slots.size() < 4u)
-			Detail::g_room.slots.resize(4u);
+		const size_t minSlots = std::max<size_t>(4u, static_cast<size_t>(slot0to3) + 1u);
+		if (Detail::g_room.slots.size() < minSlots)
+			Detail::g_room.slots.resize(minSlots);
 		Detail::g_room.slots[slot0to3].sittingOut = sitOut;
 		return true;
 	}
@@ -1745,10 +1752,11 @@ namespace ForGloryOnline::CoreBackend
 	void RoomSetLocalLock(bool ready, uint32_t game, uint8_t fighterId, uint8_t costumeId, uint8_t /*stocks*/)
 	{
 		std::lock_guard lk(Detail::g_mtx);
-		if (!Detail::g_room.inRoom || Detail::g_room.localSlot < 0 || Detail::g_room.localSlot >= 4)
+		if (!Detail::g_room.inRoom || Detail::g_room.localSlot < 0 || Detail::g_room.localSlot >= wiiunet::kMaxPlayers)
 			return;
-		if (Detail::g_room.slots.size() < 4u)
-			Detail::g_room.slots.resize(4u);
+		const size_t minSlots = std::max<size_t>(4u, static_cast<size_t>(Detail::g_room.localSlot) + 1u);
+		if (Detail::g_room.slots.size() < minSlots)
+			Detail::g_room.slots.resize(minSlots);
 		auto& sl = Detail::g_room.slots[Detail::g_room.localSlot];
 		sl.ready = ready;
 		sl.fighterId = fighterId;

@@ -419,8 +419,11 @@ namespace ForGloryOnline::CoreBackend
 				getU8("maxPlayers", getU8("max_players", defaultMaxPlayers)), 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
 			if (teamsRequested && maxPlayers < 4u)
 				maxPlayers = 4u;
+			const uint8_t defaultMinPlayers = (maxPlayers > 4u)
+				? maxPlayers
+				: (teamsRequested ? 4u : 2u);
 			const uint8_t minPlayers = std::clamp<uint8_t>(
-				getU8("minPlayers", getU8("min_players", teamsRequested ? 4u : 2u)), 2u, maxPlayers);
+				getU8("minPlayers", getU8("min_players", defaultMinPlayers)), 2u, maxPlayers);
 			const bool isPrivate = !getBool("public", true) || getBool("private", false) || getBool("isPrivate", false);
 			const bool explicitPublic = (obj.find("public") != obj.end() && obj.at("public").is<bool>() && obj.at("public").get<bool>()) &&
 			                            !getBool("private", false) && !getBool("isPrivate", false);

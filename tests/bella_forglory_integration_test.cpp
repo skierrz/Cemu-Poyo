@@ -2119,13 +2119,53 @@ namespace
 				std::ofstream uf(tmpDir / "user.json", std::ios::out | std::ios::binary | std::ios::trunc);
 				uf << R"({"uid":"host8","displayName":"Host8P","connectCode":"HST#8","authToken":"tok","accountToken":"acct"})";
 			}
-			BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", 43996u, "https://4glory.gg", {});
+			// 11d. Flow 17 regression: 6P & 8P rooms created WITHOUT explicit minPlayers must NOT auto-start at 4 players!
+			// They must wait for full 6 / 8 players, then auto-start and build full 6P/8P handover with relay details & teams.
+			wiiunet::udp::UdpSock mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			BFG_CHECK(mockMm != wiiunet::udp::kBadSock);
+			wiiunet::udp::set_nonblocking(mockMm);
+			sockaddr_in mmBind{};
+			mmBind.sin_family = AF_INET;
+			mmBind.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			mmBind.sin_port = 0;
+			BFG_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&mmBind), sizeof(mmBind)) == 0);
+			sockaddr_in mmBound{};
+			wiiunet::udp::SockLen mmLen = sizeof(mmBound);
+			BFG_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&mmBound), &mmLen) == 0);
+			const uint16_t mmPort = ntohs(mmBound.sin_port);
+			BFG_CHECK(mmPort != 0u);
+
+			auto recvMockPkt = [&](smash4_online::MmPacket& outPkt, sockaddr_in& fromOut, int maxTries) -> bool {
+				std::array<uint8_t, 2048> buf{};
+				for (int tries = 0; tries < maxTries; ++tries)
+				{
+					wiiunet::udp::SockLen flen = sizeof(fromOut);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()),
+						static_cast<int>(buf.size()), 0, reinterpret_cast<sockaddr*>(&fromOut), &flen);
+					if (n > 0 && smash4_online::decode_mm_packet(buf.data(), static_cast<size_t>(n), outPkt))
+						return true;
+					BrawlOnlineCore::GameAliveBeat();
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+				return false;
+			};
+			auto sendMockPkt = [&](const smash4_online::MmPacket& pkt, const sockaddr_in& dst) {
+				std::vector<uint8_t> raw;
+				BFG_CHECK(smash4_online::encode_mm_packet(pkt, raw));
+				const int sent = ::sendto(mockMm, reinterpret_cast<const char*>(raw.data()),
+					static_cast<int>(raw.size()), 0, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+				BFG_CHECK(sent == static_cast<int>(raw.size()));
+			};
+
+			BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", mmPort, "https://4glory.gg", {});
 			{
 				std::ofstream jf(tmpDir / "join-room.json", std::ios::out | std::ios::binary | std::ios::trunc);
-				jf << R"({"id":"req-)" << playerCount << R"(p","kind":"create","code":"KFRM","teams":true,"maxPlayers":)"
-				   << playerCount << R"(,"minPlayers":)" << playerCount << R"(})";
+				// Intentionally omit minPlayers (exact Flow 17 launcher payload): host MUST wait for playerCount (6 / 8).
+				jf << R"({"id":"req-flow17-)" << playerCount << R"(p","kind":"create","code":"KFRM","teams":true,"maxPlayers":)"
+				   << playerCount << R"(})";
 			}
 			ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+
 			const auto snap = BrawlOnlineCore::GetRoomSnapshot();
 			BFG_CHECK(snap.inRoom && snap.isHost && snap.teams);
 			BFG_CHECK(snap.slots.size() == static_cast<size_t>(playerCount));
@@ -2138,7 +2178,94 @@ namespace
 				else if (snap.slots[static_cast<size_t>(s)].team == 1u) ++blueCount;
 			}
 			BFG_CHECK(redCount == playerCount / 2 && blueCount == playerCount / 2);
+
+			smash4_online::MmPacket rxCreate{};
+			sockaddr_in clientAddr{};
+			BFG_CHECK(recvMockPkt(rxCreate, clientAddr, 50));
+			BFG_CHECK(rxCreate.type == smash4_online::MmMsgType::kRoomCreate);
+			BFG_CHECK(rxCreate.room_code == "KFRM");
+			BFG_CHECK(rxCreate.max_players == static_cast<uint8_t>(playerCount));
+
+			// At 4/6 or 4/8 (and at playerCount - 1), host MUST NOT send kRoomStart prematurely!
+			for (uint8_t partial : { static_cast<uint8_t>(4u), static_cast<uint8_t>(playerCount - 1) })
+			{
+				smash4_online::MmPacket okPartial{};
+				okPartial.type = smash4_online::MmMsgType::kRoomReply;
+				okPartial.status = smash4_online::MatchmakingError::kOk;
+				okPartial.client_id = rxCreate.client_id;
+				okPartial.room_code = "KFRM";
+				okPartial.local_slot = 0u;
+				okPartial.current_players = partial;
+				okPartial.max_players = static_cast<uint8_t>(playerCount);
+				sendMockPkt(okPartial, clientAddr);
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+				BrawlOnlineCore::GameAliveBeat();
+
+				smash4_online::MmPacket unexpected{};
+				BFG_CHECK(!recvMockPkt(unexpected, clientAddr, 8));
+			}
+
+			// Once all 6/6 or 8/8 players have joined, host auto-sends kRoomStart!
+			smash4_online::MmPacket okFull{};
+			okFull.type = smash4_online::MmMsgType::kRoomReply;
+			okFull.status = smash4_online::MatchmakingError::kOk;
+			okFull.client_id = rxCreate.client_id;
+			okFull.room_code = "KFRM";
+			okFull.local_slot = 0u;
+			okFull.current_players = static_cast<uint8_t>(playerCount);
+			okFull.max_players = static_cast<uint8_t>(playerCount);
+			sendMockPkt(okFull, clientAddr);
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			BrawlOnlineCore::GameAliveBeat();
+
+			smash4_online::MmPacket rxStart{};
+			BFG_CHECK(recvMockPkt(rxStart, clientAddr, 50));
+			BFG_CHECK(rxStart.type == smash4_online::MmMsgType::kRoomStart);
+			BFG_CHECK((rxStart.ruleset_flags & smash4_online::kRoomRulesetTeams) != 0u);
+
+			// Server sends full 6P/8P kMatchFound -> ConsumeMatchHandover MUST succeed with relay & all 6/8 team slots!
+			smash4_online::MmPacket mf{};
+			mf.type = smash4_online::MmMsgType::kMatchFound;
+			mf.status = smash4_online::MatchmakingError::kOk;
+			mf.client_id = rxCreate.client_id;
+			mf.room_code = "KFRM";
+			mf.match.match_id = static_cast<uint32_t>(0x6000u + playerCount);
+			mf.match.rng_seed = 0x13572468u;
+			mf.match.session_seed = 0xAABBCCDDEEFF0011ull + static_cast<uint64_t>(playerCount);
+			mf.match.local_slot = 0u;
+			mf.match.num_players = static_cast<uint8_t>(playerCount);
+			mf.match.queue_mode = smash4_online::MatchQueueMode::kWithFriends;
+			mf.match.relay_ipv4_be = smash4_online::parse_ipv4_be("127.0.0.1");
+			mf.match.relay_port = 43114u;
+			mf.match.relay_token = 0xCAFE000012345678ull;
+			mf.match.relay_only = true;
+			mf.match.teams_enabled = true;
+			mf.match.local_team_id = 0u;
+			mf.match.manifest_sha256 = smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256;
+			for (uint8_t s = 1u; s < static_cast<uint8_t>(playerCount); ++s)
+			{
+				smash4_online::MatchedPeerInfo peer{};
+				peer.slot = s;
+				peer.team_id = static_cast<uint8_t>(s & 1u);
+				peer.player_tag = "Peer" + std::to_string(s + 1u);
+				mf.match.peers.push_back(peer);
+			}
+			sendMockPkt(mf, clientAddr);
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			BrawlOnlineCore::GameAliveBeat();
+
+			BrawlOnlineCore::MatchHandover ho{};
+			BFG_CHECK(BrawlOnlineCore::TakeCompletedMatch(ho));
+			BFG_CHECK(ho.players.size() == static_cast<size_t>(playerCount));
+			BFG_CHECK(ho.teamBattle);
+			BFG_CHECK(ho.relayHost == "127.0.0.1" && ho.relayPort == 43114u && ho.relayToken == 0xCAFE000012345678ull);
+			const auto postSnap = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(postSnap.slots.size() >= static_cast<size_t>(playerCount));
+			for (int s = 0; s < playerCount; ++s)
+				BFG_CHECK(postSnap.slots[static_cast<size_t>(s)].team == static_cast<uint8_t>(s & 1u));
+
 			BrawlOnlineCore::Shutdown();
+			wiiunet::udp::close_sock(mockMm);
 			fs::remove_all(tmpDir, ec);
 		}
 		ForGloryOnline::CoreBackend::SetActive(false);
