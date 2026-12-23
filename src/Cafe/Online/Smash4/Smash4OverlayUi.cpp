@@ -383,38 +383,55 @@ namespace
 		const std::string subtitle = s4.codePromptHint.empty() ? "Choose how to play with friends" : s4.codePromptHint;
 
 		const auto& pal = Pal();
-		const float modalW = std::clamp(v.gw * 0.36f, 380.0f, 560.0f);
-		const float titleSz = v.bigSz * 0.88f;
-		const float subSz = v.tinySz * 0.96f;
-		const float hdrH = 18.0f * v.sc + titleSz + 4.0f * v.sc + subSz + 13.0f * v.sc + 14.0f * v.sc;
-		const float rowH = std::clamp(v.gh * 0.088f, 52.0f, 76.0f);
-		const float rowGap = 10.0f * v.sc;
-		const float footerH = 42.0f * v.sc;
-		const float modalH = hdrH + 4.0f * rowH + 3.0f * rowGap + 16.0f * v.sc + footerH;
-
-		float cx0 = 0.0f, cy0 = 0.0f, innerW = 0.0f;
-		RenderModalCardShell(v, v.px(0.50f), v.py(0.50f), modalW, modalH,
-			title, subtitle, 0u, 0u, cx0, cy0, innerW);
-
+		constexpr int kOptionCount = 4;
 		// Keep indices aligned with Smash4Online.h: 0=Direct 1v1, 1=Create Room, 2=Join Room, 3=Direct 2v2
-		const char* titles[4] = { "Direct 1v1", "Create Room (2-4P)", "Join Room", "Direct 2v2" };
-		const char* descs[4] = {
+		const char* titles[kOptionCount] = { "Direct 1v1", "Create Room (2-4P)", "Join Room", "Direct 2v2" };
+		const char* descs[kOptionCount] = {
 			"Connect to a friend using their connect code",
 			"Host a 2-4 player rollback room",
 			"Enter a 6-character code to join a friend's room",
 			"Connect with 3 friends for 2v2 teams using a shared code",
 		};
 
+		const float hiDpiScale = std::max(1.0f, v.sc / 1.5f);
+		const float titleSz = v.bigSz * 0.88f;
+		const float subSz = v.tinySz * 0.96f;
+		const float rowTitleSz = v.medSz * 0.94f;
+		const float rowDescSz = v.tinySz * 0.94f;
+		const float shellPad = 22.0f * v.sc;
+		float reqModalW = std::clamp(v.gw * 0.36f, 380.0f, 560.0f * hiDpiScale);
+		reqModalW = std::max(reqModalW, 2.0f * shellPad + v.big->CalcTextSizeA(titleSz, FLT_MAX, 0.0f, title.c_str()).x + 16.0f * v.sc);
+		if (!subtitle.empty())
+			reqModalW = std::max(reqModalW, 2.0f * shellPad + v.tiny->CalcTextSizeA(subSz, FLT_MAX, 0.0f, subtitle.c_str()).x + 16.0f * v.sc);
+		for (int i = 0; i < kOptionCount; ++i)
+		{
+			const float tw = v.big->CalcTextSizeA(rowTitleSz, FLT_MAX, 0.0f, titles[i]).x;
+			const float dw = v.tiny->CalcTextSizeA(rowDescSz, FLT_MAX, 0.0f, descs[i]).x;
+			reqModalW = std::max(reqModalW, 2.0f * shellPad + 54.0f * v.sc + std::max(tw, dw));
+		}
+		const float modalW = std::min(v.gw * 0.82f, std::ceil(reqModalW));
+		const float hdrH = 18.0f * v.sc + titleSz + 4.0f * v.sc + subSz + 13.0f * v.sc + 14.0f * v.sc;
+		const float rowH = std::clamp(v.gh * 0.088f, 52.0f, 76.0f * hiDpiScale);
+		const float rowGap = 10.0f * v.sc;
+		const float rowsH = static_cast<float>(kOptionCount) * rowH + static_cast<float>(kOptionCount - 1) * rowGap;
+		const float footerTopGap = 14.0f * v.sc;
+		const float footerH = 42.0f * v.sc;
+		const float modalH = hdrH + rowsH + footerTopGap + footerH;
+
+		float cx0 = 0.0f, cy0 = 0.0f, innerW = 0.0f;
+		RenderModalCardShell(v, v.px(0.50f), v.py(0.50f), modalW, modalH,
+			title, subtitle, 0u, 0u, cx0, cy0, innerW);
+
 		int hovered = -1;
 		ImGui::SetNextWindowPos(ImVec2(cx0, cy0), ImGuiCond_Always);
-		ImGui::SetNextWindowSize(ImVec2(innerW, 4.0f * rowH + 3.0f * rowGap + 2.0f), ImGuiCond_Always);
+		ImGui::SetNextWindowSize(ImVec2(innerW, rowsH + 2.0f), ImGuiCond_Always);
 		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
 		constexpr ImGuiWindowFlags flags =
 			ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoDecoration |
 			ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove;
 		if (ImGui::Begin("##Smash4WithFriendsModal", nullptr, flags))
 		{
-			for (int i = 0; i < 4; ++i)
+			for (int i = 0; i < kOptionCount; ++i)
 			{
 				ImGui::SetCursorPos(ImVec2(0.0f, static_cast<float>(i) * (rowH + rowGap)));
 				ImGui::PushID(400 + i);
@@ -431,11 +448,9 @@ namespace
 		ImGui::PopStyleVar();
 
 		const float rowRad = std::round(6.0f * v.sc);
-		const float rowTitleSz = v.medSz * 0.94f;
-		const float rowDescSz = v.tinySz * 0.94f;
 		const ImU32 frameBlack = IM_COL32(8, 9, 13, 255);
 		const float rowSlashDx = std::round(rowH * 0.36397f); // Exact +20 deg Smash 4 parallel slash
-		for (int i = 0; i < 4; ++i)
+		for (int i = 0; i < kOptionCount; ++i)
 		{
 			const bool sel = (s4.withFriendsCursor == i) || (hovered == i);
 			const float y = std::round(cy0 + static_cast<float>(i) * (rowH + rowGap));
@@ -509,7 +524,7 @@ namespace
 		}
 
 		// Recessed Smash 4 controller hints footer with crisp runtime-extracted A/B/D-Pad glyphs
-		const float divFootY = std::round(cy0 + 3.0f * rowH + 2.0f * rowGap + 12.0f * v.sc);
+		const float divFootY = std::round(cy0 + rowsH + footerTopGap);
 		v.dl->AddLine(ImVec2(cx0, divFootY), ImVec2(cx0 + innerW, divFootY), IM_COL32(150, 162, 184, 48), 1.0f);
 		const float fy = divFootY + 11.0f * v.sc;
 		const float fSz = v.tinySz * 0.92f;
@@ -526,11 +541,12 @@ namespace
 		const bool isConsonantOnly = isRoomJoin || isRulesetCode;
 
 		const auto& pal = Pal();
-		const float keySize = std::clamp(v.gw * 0.040f, 38.0f, 62.0f);
+		const float hiDpiScale = std::max(1.0f, v.sc / 1.5f);
+		const float keySize = std::clamp(v.gw * 0.040f, 38.0f, 62.0f * hiDpiScale);
 		const float keyGap = 6.0f * v.sc;
 		const float gridW = static_cast<float>(kKeypadCols) * keySize + static_cast<float>(kKeypadCols - 1) * keyGap;
 		const float gridH = static_cast<float>(kKeypadRows) * keySize + static_cast<float>(kKeypadRows - 1) * keyGap;
-		const float dispH = std::clamp(v.gh * 0.074f, 44.0f, 68.0f);
+		const float dispH = std::clamp(v.gh * 0.074f, 44.0f, 68.0f * hiDpiScale);
 		const bool showRecent = !isConsonantOnly && !s4.recentCodes.empty();
 		const float recentH = showRecent ? (30.0f * v.sc) : 0.0f;
 		const float errH = !s4.codePromptError.empty() ? (22.0f * v.sc) : 0.0f;
@@ -882,7 +898,7 @@ namespace
 
 		const ImU32 accent = PortColorU32(static_cast<int>(s4.quickChatPortSlot), 255);
 		ImFont* const font = v.med;
-		const float t = std::round(std::clamp(v.gh * 0.022f, 13.0f, 28.0f) * kQcTextScale);
+		const float t = std::round(std::clamp(v.gh * 0.022f, 13.0f, 48.0f) * kQcTextScale);
 		const float lineH = std::ceil(font->CalcTextSizeA(t, FLT_MAX, 0.0f, "Ag").y);
 		const float arm = std::round(kQcArm * t);
 		const float dpad = 3.0f * arm;
@@ -1505,11 +1521,11 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 	v.gy = (v.winH - v.gh) * 0.5f;
 	v.sc = std::clamp(v.gh / 720.0f, 0.55f, 3.0f);
 
-	v.tinySz  = std::clamp(v.gh * 0.0175f, 11.0f, 22.0f);
-	v.smallSz = std::clamp(v.gh * 0.0210f, 12.0f, 26.0f);
-	v.medSz   = std::clamp(v.gh * 0.0255f, 14.0f, 32.0f);
-	v.bigSz   = std::clamp(v.gh * 0.0340f, 18.0f, 44.0f);
-	v.titleSz = std::clamp(v.gh * 0.0440f, 22.0f, 56.0f);
+	v.tinySz  = std::clamp(v.gh * 0.0175f, 11.0f, 38.0f);
+	v.smallSz = std::clamp(v.gh * 0.0210f, 12.0f, 46.0f);
+	v.medSz   = std::clamp(v.gh * 0.0255f, 14.0f, 56.0f);
+	v.bigSz   = std::clamp(v.gh * 0.0340f, 18.0f, 74.0f);
+	v.titleSz = std::clamp(v.gh * 0.0440f, 22.0f, 96.0f);
 
 	const auto s4f = Smash4Theme::GetFonts();
 	v.tiny  = s4f.small   ? s4f.small   : ImGui_GetFont(v.tinySz);
