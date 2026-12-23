@@ -95,6 +95,276 @@ namespace Smash4Online
 		ReturningToCss,      // Disengaging rollback -> back to zero-rollback CSS
 	};
 
+	// Authoritative unified online match lifecycle phase (replaces scattered end-of-match /
+	// return booleans with one phase enum + ExitDisposition + single TransitionPhase choke point).
+	enum class MatchLifecyclePhase : uint8_t
+	{
+		Disabled = 0,
+		Booting,
+		CssInteractive,
+		Searching,
+		CharPick,
+		StageStriking,
+		LaunchingMatch,
+		InMatchActive,
+		MatchEndedPendingExit,
+		ReturningToCss,
+	};
+
+	enum class ExitDisposition : uint8_t
+	{
+		None = 0,
+		ReturnToCssClear,
+		ReturnToCssBo3Next,
+		SaltyRunback,
+	};
+
+	inline State MatchLifecyclePhaseToState(MatchLifecyclePhase phase) noexcept
+	{
+		switch (phase)
+		{
+		case MatchLifecyclePhase::Disabled:              return State::Disabled;
+		case MatchLifecyclePhase::Booting:               return State::Booting;
+		case MatchLifecyclePhase::CssInteractive:        return State::LocalCssIdle;
+		case MatchLifecyclePhase::Searching:             return State::Searching;
+		case MatchLifecyclePhase::CharPick:              return State::RankedCharPick;
+		case MatchLifecyclePhase::StageStriking:         return State::StageStriking;
+		case MatchLifecyclePhase::LaunchingMatch:        return State::LaunchingMatch;
+		case MatchLifecyclePhase::InMatchActive:         return State::InMatchRollback;
+		case MatchLifecyclePhase::MatchEndedPendingExit: return State::InMatchRollback;
+		case MatchLifecyclePhase::ReturningToCss:        return State::ReturningToCss;
+		default:                                         return State::Disabled;
+		}
+	}
+
+	inline const char* MatchLifecyclePhaseToString(MatchLifecyclePhase phase) noexcept
+	{
+		switch (phase)
+		{
+		case MatchLifecyclePhase::Disabled:              return "disabled";
+		case MatchLifecyclePhase::Booting:               return "booting";
+		case MatchLifecyclePhase::CssInteractive:        return "css_interactive";
+		case MatchLifecyclePhase::Searching:             return "searching";
+		case MatchLifecyclePhase::CharPick:              return "char_pick";
+		case MatchLifecyclePhase::StageStriking:         return "stage_striking";
+		case MatchLifecyclePhase::LaunchingMatch:        return "launching_match";
+		case MatchLifecyclePhase::InMatchActive:         return "in_match_active";
+		case MatchLifecyclePhase::MatchEndedPendingExit: return "match_ended_pending_exit";
+		case MatchLifecyclePhase::ReturningToCss:        return "returning_to_css";
+		default:                                         return "unknown";
+		}
+	}
+
+	// Sudden-Death-safe game-result predicate (RecordMatchResultFromGuestLocked defers on
+	// endReason == 7 TIME! ties and allows numWinners == 2 for Team Battle).
+	inline bool IsCurrentGameResultDecided(uint32_t activeGameNumber, uint32_t recordedResultForGame) noexcept
+	{
+		const uint32_t curGame = (activeGameNumber == 0u) ? 1u : activeGameNumber;
+		return recordedResultForGame == curGame;
+	}
+
+	// Derived phase predicates (never independent writable booleans).
+	inline bool IsOnCssInteractive(MatchLifecyclePhase phase, bool onCssLive, bool inMeleeScene) noexcept
+	{
+		return !inMeleeScene && onCssLive &&
+		       (phase == MatchLifecyclePhase::CssInteractive ||
+		        phase == MatchLifecyclePhase::Searching ||
+		        phase == MatchLifecyclePhase::CharPick);
+	}
+
+	inline bool CanRouteOnlineCssInput(MatchLifecyclePhase phase,
+	                                   bool onlineCssSession,
+	                                   bool onCssLive,
+	                                   bool inMeleeScene) noexcept
+	{
+		if (inMeleeScene || !onlineCssSession || !onCssLive)
+			return false;
+		return phase == MatchLifecyclePhase::Booting ||
+		       phase == MatchLifecyclePhase::CssInteractive ||
+		       phase == MatchLifecyclePhase::Searching ||
+		       phase == MatchLifecyclePhase::CharPick;
+	}
+
+	inline bool CanStartMatchmaking(MatchLifecyclePhase phase, bool inMeleeScene) noexcept
+	{
+		return !inMeleeScene &&
+		       (phase == MatchLifecyclePhase::Booting ||
+		        phase == MatchLifecyclePhase::CssInteractive);
+	}
+
+	inline bool CanTriggerOnlineCssStart(MatchLifecyclePhase phase, bool inMeleeScene) noexcept
+	{
+		return !inMeleeScene &&
+		       (phase == MatchLifecyclePhase::CssInteractive ||
+		        phase == MatchLifecyclePhase::CharPick);
+	}
+
+	inline bool CanAcceptLauncherIpc(MatchLifecyclePhase phase, bool inMeleeScene) noexcept
+	{
+		return !inMeleeScene &&
+		       (phase == MatchLifecyclePhase::Booting ||
+		        phase == MatchLifecyclePhase::CssInteractive ||
+		        phase == MatchLifecyclePhase::Searching);
+	}
+
+	inline bool CanDetectDisconnectOrLras(MatchLifecyclePhase phase,
+	                                      uint32_t activeGameNumber,
+	                                      uint32_t recordedResultForGame) noexcept
+	{
+		return phase == MatchLifecyclePhase::InMatchActive &&
+		       !IsCurrentGameResultDecided(activeGameNumber, recordedResultForGame);
+	}
+
+	inline bool ShouldSuppressDisconnectUi(MatchLifecyclePhase phase,
+	                                       uint32_t activeGameNumber,
+	                                       uint32_t recordedResultForGame) noexcept
+	{
+		return phase == MatchLifecyclePhase::MatchEndedPendingExit ||
+		       phase == MatchLifecyclePhase::ReturningToCss ||
+		       IsCurrentGameResultDecided(activeGameNumber, recordedResultForGame);
+	}
+
+	inline ExitDisposition ComputeExitDisposition(bool bo3NextGame,
+	                                              bool saltyRunback,
+	                                              bool abortingToCss) noexcept
+	{
+		if (abortingToCss)
+			return bo3NextGame ? ExitDisposition::ReturnToCssBo3Next : ExitDisposition::ReturnToCssClear;
+		if (bo3NextGame)
+			return ExitDisposition::ReturnToCssBo3Next;
+		if (saltyRunback)
+			return ExitDisposition::SaltyRunback;
+		return ExitDisposition::ReturnToCssClear;
+	}
+
+	inline constexpr uint64_t kAbortReturnFallbackDeadlineFrames = 180u;
+
+	inline bool ShouldArmAbortReturnFallback(MatchLifecyclePhase phase,
+	                                         bool inMeleeScene,
+	                                         bool abortingToCss) noexcept
+	{
+		return abortingToCss && (phase == MatchLifecyclePhase::ReturningToCss || inMeleeScene);
+	}
+
+	// Self-contained pure lifecycle state machine for deterministic unit testing and invariant checks.
+	struct MatchLifecycleModel
+	{
+		MatchLifecyclePhase phase = MatchLifecyclePhase::Booting;
+		ExitDisposition disposition = ExitDisposition::None;
+		bool onCssLive = false;
+		bool inMeleeScene = false;
+		bool abortingToCss = false;
+		bool hasActiveHandover = false;
+		bool peerDisconnectedLatched = false;
+		int disconnectCountdownFrames = 0;
+		int lrasHoldFrames = 0;
+		uint32_t activeGameNumber = 0u;
+		uint32_t recordedResultForGame = 0u;
+		bool quitBannerShown = false;
+
+		void Transition(MatchLifecyclePhase next, ExitDisposition disp = ExitDisposition::None) noexcept
+		{
+			phase = next;
+			if (disp != ExitDisposition::None || next == MatchLifecyclePhase::CssInteractive || next == MatchLifecyclePhase::LaunchingMatch)
+				disposition = disp;
+			if (next == MatchLifecyclePhase::StageStriking ||
+			    next == MatchLifecyclePhase::LaunchingMatch ||
+			    next == MatchLifecyclePhase::InMatchActive ||
+			    next == MatchLifecyclePhase::MatchEndedPendingExit ||
+			    next == MatchLifecyclePhase::ReturningToCss)
+			{
+				onCssLive = false;
+			}
+			if (next == MatchLifecyclePhase::LaunchingMatch)
+			{
+				abortingToCss = false;
+				peerDisconnectedLatched = false;
+				disconnectCountdownFrames = 0;
+				lrasHoldFrames = 0;
+				recordedResultForGame = 0u;
+				quitBannerShown = false;
+			}
+			else if (next == MatchLifecyclePhase::MatchEndedPendingExit)
+			{
+				peerDisconnectedLatched = false;
+				disconnectCountdownFrames = 0;
+				lrasHoldFrames = 0;
+			}
+			else if (next == MatchLifecyclePhase::CssInteractive)
+			{
+				inMeleeScene = false;
+				abortingToCss = false;
+				peerDisconnectedLatched = false;
+				disconnectCountdownFrames = 0;
+				lrasHoldFrames = 0;
+				disposition = ExitDisposition::None;
+			}
+		}
+
+		bool OnMatchResultDecided(uint32_t gameNum, bool bo3NextGame, bool saltyRunback, uint8_t endReason = 8u) noexcept
+		{
+			if (abortingToCss || endReason == 7u)
+				return false;
+			const uint32_t gn = (gameNum == 0u) ? 1u : gameNum;
+			if (recordedResultForGame == gn)
+				return false;
+			activeGameNumber = gn;
+			recordedResultForGame = gn;
+			Transition(MatchLifecyclePhase::MatchEndedPendingExit,
+			           ComputeExitDisposition(bo3NextGame, saltyRunback, false));
+			return true;
+		}
+
+		bool OnPeerDisconnectObserved() noexcept
+		{
+			if (!CanDetectDisconnectOrLras(phase, activeGameNumber, recordedResultForGame))
+				return false;
+			peerDisconnectedLatched = true;
+			disconnectCountdownFrames = 90;
+			return true;
+		}
+
+		bool OverlayShowsPeerDisconnected(bool liveNetPeerDisconnected) const noexcept
+		{
+			return !ShouldSuppressDisconnectUi(phase, activeGameNumber, recordedResultForGame) &&
+			       (peerDisconnectedLatched || liveNetPeerDisconnected);
+		}
+
+		void ExecuteReturnToCss(bool inRoomMode) noexcept
+		{
+			const bool bo3Next = (disposition == ExitDisposition::ReturnToCssBo3Next);
+			const bool clearHandover = !bo3Next;
+			if (peerDisconnectedLatched && !inRoomMode &&
+			    !IsCurrentGameResultDecided(activeGameNumber, recordedResultForGame))
+			{
+				quitBannerShown = true;
+			}
+			if (clearHandover)
+				hasActiveHandover = false;
+			Transition(MatchLifecyclePhase::ReturningToCss, disposition);
+		}
+
+		bool TryStartMatchmaking() noexcept
+		{
+			if (!CanStartMatchmaking(phase, inMeleeScene))
+				return false;
+			Transition(MatchLifecyclePhase::Searching);
+			return true;
+		}
+
+		bool TryTriggerOnlineCssStart() noexcept
+		{
+			if (!CanTriggerOnlineCssStart(phase, inMeleeScene))
+				return false;
+			return true;
+		}
+
+		bool TryAcceptLauncherIpc() const noexcept
+		{
+			return CanAcceptLauncherIpc(phase, inMeleeScene);
+		}
+	};
+
 	// Called once after RPLLoader_Link() (from RollbackGameOpt::ApplyBootPatches) to verify sig4
 	// signatures and install Layer A guest hooks when USA v304 is loaded and gameplay rollback is enabled.
 	void OnTitleLoaded();
@@ -109,6 +379,7 @@ namespace Smash4Online
 	bool IsOnlineSessionActive() noexcept;
 	bool ShouldForceSyncPipelineCompile() noexcept;
 	State GetState();
+	MatchLifecyclePhase GetMatchLifecyclePhase() noexcept;
 	const char* StateToString(State s);
 	std::string GetCurrentSceneName();
 	uint8_t GetActiveHumanSlotMask();

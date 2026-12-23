@@ -1033,7 +1033,7 @@ namespace
 		const float pillH = sz + 11.0f * v.sc;
 		const float x1 = std::round(v.px(0.980f));
 		const float x0 = x1 - pillW;
-		const float y0 = std::round(v.py(0.088f)); // Just below Smash 4's top-right match timer
+		const float y0 = std::round(v.py(0.114f)); // Clean +16px clearance below Smash 4's top-right match timer glow
 		const float rad = pillH * 0.5f;
 
 		AddTranslucentCard(v.dl, ImVec2(x0, y0), ImVec2(x1, y0 + pillH), rad, v.sc,

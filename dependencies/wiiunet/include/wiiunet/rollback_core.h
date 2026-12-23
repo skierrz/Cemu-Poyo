@@ -490,6 +490,7 @@ public:
     void reset(const SessionConfig& cfg) noexcept;
     const SessionConfig& config() const noexcept { return cfg_; }
     void set_skip_final_resim_draw(bool skip) noexcept { cfg_.skip_final_resim_draw = skip; }
+    bool set_local_delay_before_start(int delay) noexcept;
 
     void set_peer_capabilities(int slot, uint8_t caps) noexcept;
     void set_all_peer_capabilities(uint8_t caps) noexcept;
@@ -698,6 +699,7 @@ private:
         uint8_t rtt_recent_cursor = 0;
         uint64_t last_rx_us = 0;
         uint64_t last_pong_rx_us = 0;
+        uint64_t last_pong_tx_us = 0;
         uint64_t last_ping_tx_us = 0;
         uint64_t last_input_tx_us = 0;
         uint64_t last_adv_ack_tx_us = 0;

@@ -24,6 +24,8 @@ namespace fs = std::filesystem;
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/Online/Smash4/Smash4Addresses.h"
 #include "Cafe/Online/Smash4/Smash4Online.h"
+#include "Cafe/Online/Smash4/Smash4Persistence.h"
+#include "Cafe/Rollback/Rollback.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
 #include "Cafe/Rollback/RollbackNet.h"
 
@@ -6981,6 +6983,328 @@ namespace
 			fs::remove_all(tmpDir, ec);
 		}
 	}
+
+	// 30. v0.3.5 System-Level Fixes:
+	//     (a) PPCTimer virtual-clock continuity & BaseSnapshot graveyard pruning
+	//     (b) MatchLifecyclePhase Doubles post-MatchResult DC immunity & #50 ReturningToCss exclusivity
+	//     (c) Auto Input Delay (110ms -> 3f + CSS rematch persistence + pre-Frame-0 probe) & peer_follow pacing
+	//     (d) JSON nesting-depth & float-cast-overflow fuzz guards (Smash4Persistence + CoreBackendIpc)
+	void TestV035SystemLevelClockLifecycleNetcodeAndFuzzGuards()
+	{
+		// (a1) Virtual-clock continuity invariant on g_active: true -> false (zero +clock_lag jump)
+		{
+			struct TimerModel
+			{
+				uint64_t rdtscLast = 0;
+				uint64_t acc = 0;
+				uint64_t tickSummary = 0;
+				bool rollbackActive = false;
+				uint64_t virtualCycles = 0;
+
+				void syncFromVirtualCycles(uint64_t vcyc, uint64_t rdtscNow) noexcept
+				{
+					rdtscLast = rdtscNow;
+					acc = 0;
+					tickSummary = vcyc;
+				}
+				uint64_t getCycles(uint64_t rdtscNow, uint64_t ticksPerSec) noexcept
+				{
+					if (rollbackActive)
+						return virtualCycles;
+					const uint64_t dt = (rdtscNow > rdtscLast) ? (rdtscNow - rdtscLast) : 0;
+					rdtscLast = rdtscNow;
+					tickSummary += (dt * 62156250ull) / ticksPerSec;
+					return tickSummary;
+				}
+				void disengage(uint64_t rdtscNow) noexcept
+				{
+					if (rollbackActive)
+					{
+						syncFromVirtualCycles(virtualCycles, rdtscNow);
+						rollbackActive = false;
+					}
+				}
+			};
+			constexpr uint64_t kTscHz = 3'000'000'000ull;
+			TimerModel tm{};
+			tm.tickSummary = 17'661'433'755ull;
+			tm.rdtscLast = 100ull * kTscHz;
+			// RestoreBaseSnapshot rewinds virtualCycles to boot T_base while wall RDTSC advances 3600s (+1 hour!)
+			tm.virtualCycles = 17'661'433'755ull + 60ull * 62'156'250ull;
+			tm.rollbackActive = true;
+			const uint64_t rdtscAtDisengage = (100ull + 3600ull) * kTscHz;
+			const uint64_t beforeDisengage = tm.getCycles(rdtscAtDisengage, kTscHz);
+			tm.disengage(rdtscAtDisengage);
+			const uint64_t immediatelyAfter = tm.getCycles(rdtscAtDisengage, kTscHz);
+			BFG_CHECK(immediatelyAfter == beforeDisengage); // 0.000 ms clock jump -> zero periodic alarm storm!
+			// Double disengage after 10s of free-running menus MUST NOT rewind the clock!
+			const uint64_t tenSecLater = tm.getCycles(rdtscAtDisengage + 10ull * kTscHz, kTscHz);
+			BFG_CHECK(tenSecLater > immediatelyAfter);
+			tm.disengage(rdtscAtDisengage + 10ull * kTscHz);
+			const uint64_t afterDoubleDisengage = tm.getCycles(rdtscAtDisengage + 10ull * kTscHz, kTscHz);
+			BFG_CHECK(afterDoubleDisengage == tenSecLater);
+		}
+
+		// (a2) Graveyard pruning with pinnedBaseEpoch:
+		//      - BaseSnapshot thread/alarm (create=0 < base=1) destroyed mid-match survives prune!
+		//      - Post-base transient threads/alarms (create >= base=1, destroy < oldestRetained) prune cleanly!
+		{
+			constexpr uint64_t kBaseEpoch = 1ull;
+			constexpr uint64_t kHistoryFront = 20ull;
+			// BaseSnapshot entry destroyed at epoch 15: MUST survive prune so RestoreBaseSnapshot stays valid.
+			BFG_CHECK(!Rollback::CanPruneGraveyardEntry(/*create=*/0ull, /*destroy=*/15ull, kHistoryFront, kBaseEpoch));
+			// BaseSnapshot entry restored for Match 2 (destroy=UINT64_MAX) and destroyed again at 5050: MUST still survive!
+			BFG_CHECK(!Rollback::CanPruneGraveyardEntry(/*create=*/0ull, /*destroy=*/5050ull, /*front=*/5080ull, kBaseEpoch));
+			// Match-load transient created at epoch 1 (after CaptureBaseSnapshot's ++epoch) & destroyed at 15: PRUNED!
+			BFG_CHECK(Rollback::CanPruneGraveyardEntry(/*create=*/1ull, /*destroy=*/15ull, kHistoryFront, kBaseEpoch));
+			// Mid-match transient created at epoch 10 & destroyed at 15 (< 20): PRUNED!
+			BFG_CHECK(Rollback::CanPruneGraveyardEntry(/*create=*/10ull, /*destroy=*/15ull, kHistoryFront, kBaseEpoch));
+			// Live-history transient created at epoch 10 & destroyed at 22 (>= 20): MUST survive!
+			BFG_CHECK(!Rollback::CanPruneGraveyardEntry(/*create=*/10ull, /*destroy=*/22ull, kHistoryFront, kBaseEpoch));
+			// Pre-base entry already dead before BaseSnapshot (destroy=0 < base=1): PRUNED!
+			BFG_CHECK(Rollback::CanPruneGraveyardEntry(/*create=*/0ull, /*destroy=*/0ull, kHistoryFront, kBaseEpoch));
+			// Without BaseSnapshot (pinnedBaseEpoch=0): standard destroy < front rule applies.
+			BFG_CHECK(Rollback::CanPruneGraveyardEntry(/*create=*/0ull, /*destroy=*/15ull, kHistoryFront, 0ull));
+			BFG_CHECK(!Rollback::CanPruneGraveyardEntry(/*create=*/0ull, /*destroy=*/20ull, kHistoryFront, 0ull));
+		}
+
+		// (b) Unified MatchLifecyclePhase state machine: Doubles post-MatchResult DC immunity & #50 exclusivity
+		{
+			using namespace Smash4Online;
+			MatchLifecycleModel m{};
+			m.Transition(MatchLifecyclePhase::CssInteractive);
+			m.onCssLive = true;
+			BFG_CHECK(m.TryStartMatchmaking());
+			BFG_CHECK(m.phase == MatchLifecyclePhase::Searching);
+
+			// Launch Doubles Game 1
+			m.hasActiveHandover = true;
+			m.Transition(MatchLifecyclePhase::LaunchingMatch);
+			BFG_CHECK(!m.onCssLive);
+			BFG_CHECK(!m.TryStartMatchmaking());
+			BFG_CHECK(!m.TryTriggerOnlineCssStart());
+			BFG_CHECK(!m.TryAcceptLauncherIpc());
+
+			m.inMeleeScene = true;
+			m.activeGameNumber = 1u;
+			m.Transition(MatchLifecyclePhase::InMatchActive);
+			BFG_CHECK(CanDetectDisconnectOrLras(m.phase, m.activeGameNumber, m.recordedResultForGame));
+
+			// Sudden Death TIME! tie (endReason=7) MUST defer result latch so DC/LRAS stays active in SD!
+			BFG_CHECK(!m.OnMatchResultDecided(1u, /*bo3Next=*/false, /*saltyRunback=*/false, /*endReason=*/7u));
+			BFG_CHECK(m.phase == MatchLifecyclePhase::InMatchActive);
+			BFG_CHECK(!IsCurrentGameResultDecided(m.activeGameNumber, m.recordedResultForGame));
+
+			// Real Doubles Game 1 winner latches (endReason=8): enters MatchEndedPendingExit atomically.
+			m.peerDisconnectedLatched = true; // even a race-latched flag must be cleared atomically!
+			m.disconnectCountdownFrames = 85;
+			m.lrasHoldFrames = 14;
+			BFG_CHECK(m.OnMatchResultDecided(1u, /*bo3Next=*/false, /*saltyRunback=*/false, /*endReason=*/8u));
+			BFG_CHECK(m.phase == MatchLifecyclePhase::MatchEndedPendingExit);
+			BFG_CHECK(m.disposition == ExitDisposition::ReturnToCssClear);
+			BFG_CHECK(IsCurrentGameResultDecided(m.activeGameNumber, m.recordedResultForGame));
+			BFG_CHECK(!m.peerDisconnectedLatched && m.disconnectCountdownFrames == 0 && m.lrasHoldFrames == 0);
+
+			// Peer closes socket 220ms later during GAME! -> onExitResult tail: MUST NOT trip DC banner or quit toast!
+			BFG_CHECK(!m.OnPeerDisconnectObserved());
+			BFG_CHECK(!m.OverlayShowsPeerDisconnected(/*liveNetPeerDisconnected=*/true));
+			m.ExecuteReturnToCss(/*inRoomMode=*/false);
+			BFG_CHECK(m.phase == MatchLifecyclePhase::ReturningToCss);
+			BFG_CHECK(!m.quitBannerShown);
+			BFG_CHECK(!m.hasActiveHandover); // clearHandover = !bo3NextGame (fixed stale clearHo=0!)
+
+			// #50 White-Screen Immunity: ReturningToCss / inMeleeScene hard-blocks CSS input, StartMatchmaking, IPC!
+			m.abortingToCss = true;
+			BFG_CHECK(!m.TryStartMatchmaking());
+			BFG_CHECK(!m.TryTriggerOnlineCssStart());
+			BFG_CHECK(!m.TryAcceptLauncherIpc());
+			BFG_CHECK(!CanRouteOnlineCssInput(m.phase, /*onlineCss=*/true, /*onCssLive=*/true, m.inMeleeScene));
+			BFG_CHECK(ShouldArmAbortReturnFallback(m.phase, m.inMeleeScene, m.abortingToCss));
+			// Even if phase were non-ReturningToCss while still inside MeleeScene + aborting, fallback stays armed!
+			BFG_CHECK(ShouldArmAbortReturnFallback(MatchLifecyclePhase::Searching, /*inMeleeScene=*/true, /*aborting=*/true));
+
+			// Exclusively on PushCSS -> CssInteractive: controls re-enable cleanly!
+			m.Transition(MatchLifecyclePhase::CssInteractive);
+			m.onCssLive = true;
+			BFG_CHECK(!m.inMeleeScene && !m.abortingToCss);
+			BFG_CHECK(m.TryTriggerOnlineCssStart());
+			BFG_CHECK(m.TryStartMatchmaking());
+			BFG_CHECK(m.TryAcceptLauncherIpc());
+		}
+
+		// (c1) Auto Input Delay: 110ms -> 3f (Brawl Online curve), pre-Frame-0 probe, and CSS rematch persistence!
+		{
+			using namespace ForGloryOnline;
+			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 40.0f, 1) == 1);
+			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 95.0f, 1) == 2);
+			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 110.0f, 1) == 3);
+			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 150.0f, 1) == 4);
+
+			CoreBackend::Detail::WiiuNetCoreTransport tr;
+			DelayPolicyConfig pol{};
+			pol.mode = DelayMode::Auto;
+			pol.profile = AutoDelayProfile::Normal;
+			tr.ConfigureDelayPolicy(pol);
+
+			// Seed measured 110ms RTT for WISE#653 (as from S4PG / preRelay / prior match).
+			tr.NoteMeasuredPeerRttMs("WISE#653", 110.0f);
+
+			smash4_online::MatchHandoverPlan plan{};
+			plan.match_id = 1284287387u;
+			plan.local_slot = 0u;
+			plan.num_players = 2u;
+			plan.input_delay = 1u;
+			plan.max_rollback = 8u;
+			plan.relay_only = false;
+			smash4_online::HandoverPeerSpec p0{};
+			p0.slot = 0u; p0.is_local = true; p0.connect_code = "TIRE#19"; p0.display_name = "tired";
+			smash4_online::HandoverPeerSpec p1{};
+			p1.slot = 1u; p1.is_local = false; p1.connect_code = "WISE#653"; p1.display_name = "wiseman";
+			p1.direct_host = "127.0.0.1"; p1.direct_port = 41234u;
+			plan.peers = { p0, p1 };
+
+			std::string cfgErr;
+			BFG_CHECK(tr.ConfigureFromPlan(plan, 0u, 0x1234ull, 0x03u, nullptr, &cfgErr));
+			BFG_CHECK(tr.InputDelay() == 3); // 110ms -> 3f immediately (NOT stuck at 1f!)
+
+			// DisconnectHandover + CSS rematch with the same opponent MUST retain cached 110ms -> 3f!
+			tr.DisconnectHandover();
+			BFG_CHECK(tr.ConfigureFromPlan(plan, 0u, 0x5678ull, 0x03u, nullptr, &cfgErr));
+			BFG_CHECK(tr.InputDelay() == 3);
+			tr.DisconnectHandover();
+		}
+
+		// (c2) Live 2-peer loopback WiiuNetAdapter MeasurePreMatchRttMs + UpdateLocalDelayBeforeStart
+		{
+			Rollback::WiiuNetAdapter a0, a1;
+			Rollback::WiiuNetConfig c0{}, c1{};
+			c0.sessionId = c1.sessionId = 0x55110035u;
+			c0.localSlot = 0; c1.localSlot = 1;
+			c0.numPlayers = c1.numPlayers = 2;
+			c0.localDelay = c1.localDelay = 1;
+			c0.maxRollback = c1.maxRollback = 8;
+			c0.bindHost = c1.bindHost = "127.0.0.1";
+			c0.handshakeTimeoutMs = c1.handshakeTimeoutMs = 1500u;
+
+			std::string err0, err1;
+			BFG_CHECK(a0.OpenSocket(c0, err0));
+			BFG_CHECK(a1.OpenSocket(c1, err1));
+			wiiunet::PeerEndpoint ep1{}; ep1.slot = 1; ep1.host = "127.0.0.1"; ep1.port = a1.BoundPort();
+			wiiunet::PeerEndpoint ep0{}; ep0.slot = 0; ep0.host = "127.0.0.1"; ep0.port = a0.BoundPort();
+			BFG_CHECK(a0.SetPeer(ep1, err0));
+			BFG_CHECK(a1.SetPeer(ep0, err1));
+
+			bool ok0 = false, ok1 = false;
+			float rtt0 = 0.0f, rtt1 = 0.0f;
+			std::thread t1([&]() {
+				ok1 = a1.CompleteHandshake(err1);
+				if (ok1) rtt1 = a1.MeasurePreMatchRttMs(250u);
+			});
+			ok0 = a0.CompleteHandshake(err0);
+			if (ok0) rtt0 = a0.MeasurePreMatchRttMs(250u);
+			t1.join();
+
+			BFG_CHECK(ok0 && ok1);
+			BFG_CHECK(rtt0 > 0.0f && rtt1 > 0.0f);
+			BFG_CHECK(a0.UpdateLocalDelayBeforeStart(3));
+			BFG_CHECK(a1.UpdateLocalDelayBeforeStart(3));
+			BFG_CHECK(a0.Config().localDelay == 3 && a1.Config().localDelay == 3);
+			a0.Shutdown();
+			a1.Shutdown();
+		}
+
+		// (c3) WiiuNetAdapter peer_follow speed-scale, HardTimeSync stall, and discrete catch-up pacing
+		{
+			constexpr uint64_t kBase = 16667ull;
+			// peer_follow at 0.80x -> period = round(16667 / 0.80) = 20834 us (NOT ignored 16667 us!)
+			BFG_CHECK(Rollback::ComputePacedFramePeriodUs(kBase, true, 0.80, 0, 0, false) == 20834ull);
+			// Lower clamp at 0.50x -> 33334 us
+			BFG_CHECK(Rollback::ComputePacedFramePeriodUs(kBase, true, 0.10, 0, 0, false) == 33334ull);
+			// Hostile float (NaN / Inf / negative) -> safely defaults to nominal base
+			BFG_CHECK(Rollback::ComputePacedFramePeriodUs(kBase, true, std::numeric_limits<double>::quiet_NaN(), 0, 0, false) == kBase);
+			BFG_CHECK(Rollback::ComputePacedFramePeriodUs(kBase, true, -2.0, 0, 0, false) == kBase);
+			// HardTimeSync startup stall (2 frames) -> (1 + 2) * base
+			BFG_CHECK(Rollback::ComputePacedFramePeriodUs(kBase, false, 1.0, 0, 2, false) == 3ull * kBase);
+			// Discrete catch-up frame -> 0 us wait
+			BFG_CHECK(Rollback::ComputePacedFramePeriodUs(kBase, false, 1.0, 0, 0, true) == 0ull);
+			// Steady-state EMA delta when not following peer
+			BFG_CHECK(Rollback::ComputePacedFramePeriodUs(kBase, false, 1.0, 83, 0, false) == kBase + 83ull);
+		}
+
+		// (d) Live fuzz bug regressions: 4KB JSON nesting bomb + float-cast-overflow (1e30)
+		{
+			using namespace ForGloryOnline::Hygiene;
+			// Exact #1417 reproducer: 4096-byte '[' * 2048 + ']' * 2048 MUST fail depth guard cleanly!
+			const std::string jsonBomb = std::string(2048u, '[') + std::string(2048u, ']');
+			BFG_CHECK(!ValidateJsonNestingDepth(jsonBomb));
+			// 64 nested arrays allowed; 65 rejected!
+			BFG_CHECK(ValidateJsonNestingDepth(std::string(64u, '[') + std::string(64u, ']')));
+			BFG_CHECK(!ValidateJsonNestingDepth(std::string(65u, '[') + std::string(65u, ']')));
+			// Brackets inside JSON string literals do NOT count toward nesting depth!
+			const std::string quotedBrackets = std::string("{\"s\":\"") + std::string(200u, '[') + "\\\"}\"}";
+			BFG_CHECK(ValidateJsonNestingDepth(quotedBrackets));
+
+			// Exact #1417 float-cast-overflow reproducer values
+			int64_t i64 = 0;
+			BFG_CHECK(TryDoubleToInt64Clamped(1e30, i64) && i64 == std::numeric_limits<int64_t>::max());
+			BFG_CHECK(TryDoubleToInt64Clamped(-1e30, i64) && i64 == std::numeric_limits<int64_t>::min());
+			BFG_CHECK(!TryDoubleToInt64Clamped(std::numeric_limits<double>::quiet_NaN(), i64));
+			BFG_CHECK(!TryDoubleToInt64Clamped(std::numeric_limits<double>::infinity(), i64));
+
+			int i32 = 0;
+			BFG_CHECK(!TryDoubleToExactInt(1e30, i32));
+			BFG_CHECK(!TryDoubleToExactInt(-1e30, i32));
+			BFG_CHECK(!TryDoubleToExactInt(2.5, i32));
+			BFG_CHECK(!TryDoubleToExactInt(std::numeric_limits<double>::quiet_NaN(), i32));
+			BFG_CHECK(TryDoubleToExactInt(3.0, i32) && i32 == 3);
+
+			// Live Smash4Persistence::LoadDirectCodes & LoadCssPick against both exact fuzz reproducers!
+			const fs::path tmpDir = fs::temp_directory_path() / "cemu_bfg_v035_fuzz_guards";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir / "fuzzuid", ec);
+
+			{
+				std::ofstream f(tmpDir / "fuzzuid" / "direct-codes.json", std::ios::binary);
+				f << "[{\"connectCode\":\"AB#12\",\"lastPlayed\":1e30}]";
+			}
+			const auto codes = Smash4Persistence::LoadDirectCodes(tmpDir.string(), "fuzzuid");
+			BFG_CHECK(codes.size() == 1u && codes[0] == "AB#12");
+
+			{
+				std::ofstream f(tmpDir / "fuzzuid" / "direct-codes.json", std::ios::binary);
+				f << jsonBomb;
+			}
+			BFG_CHECK(Smash4Persistence::LoadDirectCodes(tmpDir.string(), "fuzzuid").empty());
+
+			{
+				std::ofstream f(tmpDir / "fuzzuid" / "css-picks.json", std::ios::binary);
+				f << jsonBomb;
+			}
+			Smash4Persistence::SavedCssPick pick{};
+			BFG_CHECK(!Smash4Persistence::LoadCssPick(tmpDir.string(), "fuzzuid", pick));
+
+			// Live CoreBackendIpc input-delay.json & join-room.json against 1e30 + 4KB JSON bomb!
+			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 0u, "", {});
+			{
+				std::ofstream f(tmpDir / "input-delay.json", std::ios::binary);
+				f << "{\"version\":1,\"id\":\"fuzz1\",\"inputDelay\":1e30}";
+			}
+			ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+			{
+				std::ofstream f(tmpDir / "input-delay.json", std::ios::binary);
+				f << jsonBomb;
+			}
+			ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+			{
+				std::ofstream f(tmpDir / "join-room.json", std::ios::binary);
+				f << jsonBomb;
+			}
+			ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+			ForGloryOnline::CoreBackend::Shutdown();
+			fs::remove_all(tmpDir, ec);
+		}
+	}
 } // namespace
 
 int main()
@@ -7071,10 +7395,13 @@ int main()
 		std::printf("[28/29] TestV0341Rooms3pAndCursorFixes...\n");
 		std::fflush(stdout);
 		TestV0341Rooms3pAndCursorFixes();
-		std::printf("[29/29] TestV035RoomGuestCursorPortraitAndFlagsFixes...\n");
+		std::printf("[29/30] TestV035RoomGuestCursorPortraitAndFlagsFixes...\n");
 		std::fflush(stdout);
 		TestV035RoomGuestCursorPortraitAndFlagsFixes();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 29 SUITES PASSED\n");
+		std::printf("[30/30] TestV035SystemLevelClockLifecycleNetcodeAndFuzzGuards...\n");
+		std::fflush(stdout);
+		TestV035SystemLevelClockLifecycleNetcodeAndFuzzGuards();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 30 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

@@ -657,7 +657,7 @@ namespace Smash4Online::Detail
 			g_onlineCssTransientError.clear();
 			g_cssMsbtRefreshPending = true;
 		}
-		g_state.store(State::RankedCharPick, std::memory_order_release);
+		TransitionPhase(MatchLifecyclePhase::CharPick);
 		SendS4cpPacket();
 		UpdateOnlineCssMsbtOverrides();
 		cemuLog_log(LogType::Force, "[Smash4S4CP] Entered State::RankedCharPick (localSlot={}, localPort={}, winnerSlot={}, peer='{}')",
@@ -733,7 +733,7 @@ namespace Smash4Online::Detail
 			{
 				cemuLog_log(LogType::Force, "[Smash4Online] Match handover netplay configure failed: {}", *err);
 				BrawlOnlineCore::NotifyMatchSessionEnded();
-				g_state.store(State::LocalCssIdle, std::memory_order_release);
+				TransitionPhase(MatchLifecyclePhase::CssInteractive);
 			}
 			else
 			{
@@ -864,6 +864,7 @@ namespace Smash4Online::Detail
 					BrawlOnlineCore::RankedOnPingDeclined();
 					BrawlOnlineCore::NotifyMatchSessionEnded();
 				}
+				TransitionPhase(MatchLifecyclePhase::CssInteractive);
 				const bool requeued = StartMatchmaking(BrawlOnlineCore::SearchMode::Ranked, {});
 				{
 					std::lock_guard lk(g_mtx);
@@ -878,7 +879,7 @@ namespace Smash4Online::Detail
 					}
 				}
 				if (!requeued)
-					g_state.store(State::LocalCssIdle, std::memory_order_release);
+					TransitionPhase(MatchLifecyclePhase::CssInteractive);
 				cemuLog_log(LogType::Force, "[Smash4S4PG] High-ping match cancelled (myAns={}, peerAns={}, rtt={}ms, acked={}, requeued={})",
 					myAns, peerAns, measuredMs, ackedByPeer ? 1 : 0, requeued ? 1 : 0);
 				return;
@@ -1075,7 +1076,7 @@ namespace Smash4Online::Detail
 					BrawlOnlineCore::RankedOnPeerGone(true);
 				BrawlOnlineCore::NotifyMatchSessionEnded();
 			}
-			g_state.store(State::LocalCssIdle, std::memory_order_release);
+			TransitionPhase(MatchLifecyclePhase::CssInteractive);
 			cemuLog_log(LogType::Force, "[Smash4S4CP] Peer lock timed out - aborting character pick to CSS");
 			return;
 		}
@@ -1161,7 +1162,7 @@ namespace Smash4Online::Detail
 				{
 					cemuLog_log(LogType::Force, "[Smash4S4CP] Post-char-pick netplay configure failed: {}", *err);
 					BrawlOnlineCore::NotifyMatchSessionEnded();
-					g_state.store(State::LocalCssIdle, std::memory_order_release);
+					TransitionPhase(MatchLifecyclePhase::CssInteractive);
 				}
 				else
 				{
@@ -1963,6 +1964,20 @@ namespace Smash4Online::Detail
 			}
 			const uint32_t agreedRtt = std::max(myRtt, peerRtt);
 			const uint32_t threshMs = g_pingCheckThresholdMs.load(std::memory_order_acquire);
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (IsForGloryMode() && agreedRtt > 0u)
+			{
+				for (const auto& p : ho.players)
+				{
+					if (p.isLocal)
+						continue;
+					const std::string key = !p.connectCode.empty()
+						? p.connectCode
+						: (!p.displayName.empty() ? p.displayName : ("slot:" + std::to_string(p.slot)));
+					ForGloryOnline::CoreBackend::NoteMeasuredPeerRttMs(key, static_cast<float>(agreedRtt));
+				}
+			}
+#endif
 			cemuLog_log(LogType::Force, "[Smash4S4PG] Ranked ping check: my={}ms peer={}ms agreed={}ms threshold={}ms (samples={})",
 				myRtt, peerRtt, agreedRtt, threshMs, rtts.size());
 			if (agreedRtt >= threshMs)
@@ -2010,7 +2025,33 @@ namespace Smash4Online::Detail
 		sock.Close();
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (preRelay)
+		{
+			// Harvest verified 2-leg peer RTT from the S4MS/S4SK pre-match RelayClient before closing
+			// (never 1-leg relay RTT and never 0ms) so Auto Input Delay has a warm seed before Frame 0.
+			if (!mismatch && IsForGloryMode())
+			{
+				for (const auto& p : ho.players)
+				{
+					if (p.isLocal)
+						continue;
+					const auto route = preRelay->peer_route(p.slot);
+					uint16_t rttMs = 0xFFFFu;
+					if (route == wiiunet::RelayRouteKind::kDirectP2P ||
+					    route == wiiunet::RelayRouteKind::kDirectIPv6)
+						rttMs = preRelay->peer_direct_rtt_ms(p.slot);
+					else if (route == wiiunet::RelayRouteKind::kRegionalRelay)
+						rttMs = preRelay->peer_relayed_rtt_ms(p.slot);
+					if (rttMs != 0xFFFFu && rttMs > 0u)
+					{
+						const std::string key = !p.connectCode.empty()
+							? p.connectCode
+							: (!p.displayName.empty() ? p.displayName : ("slot:" + std::to_string(p.slot)));
+						ForGloryOnline::CoreBackend::NoteMeasuredPeerRttMs(key, static_cast<float>(rttMs));
+					}
+				}
+			}
 			preRelay->close();
+		}
 #endif
 		return mismatch ? PreMatchOutcome::Mismatch : PreMatchOutcome::Ok;
 	}

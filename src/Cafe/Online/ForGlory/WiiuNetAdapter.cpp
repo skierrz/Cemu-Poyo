@@ -986,9 +986,27 @@ namespace Rollback
 	void WiiuNetAdapter::PaceAndSampleSubframe(int32_t nextInputFrame, const std::function<PadInput(double phase)>& sampleLocal)
 	{
 		const uint64_t baseUs = static_cast<uint64_t>(m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16667u);
-		const int32_t deltaUs = m_session.recommended_pace_delta_us();
-		const int64_t adjUs = std::clamp<int64_t>(static_cast<int64_t>(deltaUs), -1500ll, 1500ll);
-		const uint64_t periodUs = static_cast<uint64_t>(static_cast<int64_t>(baseUs) + adjUs);
+		const bool isDisconnected = m_disconnected.load(std::memory_order_acquire);
+		const int hardStallFrames = isDisconnected ? 0 : m_session.recommended_hard_sync_stall_frames();
+		const bool discreteCatchup = !isDisconnected && (hardStallFrames <= 0) && m_session.consume_discrete_catchup_frame();
+		const uint64_t periodUs = isDisconnected
+			? baseUs
+			: ComputePacedFramePeriodUs(
+				baseUs,
+				m_session.following_peer(),
+				m_session.recommended_speed_scale(),
+				m_session.recommended_pace_delta_us(),
+				hardStallFrames,
+				discreteCatchup);
+
+		if (discreteCatchup || periodUs == 0ull)
+		{
+			const uint64_t now = NowUs();
+			if (!m_disconnected.load(std::memory_order_acquire))
+				PollNetwork(now);
+			m_nextFrameWallUs = now;
+			return;
+		}
 
 		const uint64_t frameStartUs = m_nextFrameWallUs;
 		m_nextFrameWallUs += periodUs;
@@ -1261,19 +1279,82 @@ namespace Rollback
 		m_cfg.localDelay = clamped;
 		if (!m_connected.load(std::memory_order_acquire))
 			return true;
-		if (m_framesSimulated > 0u || m_session.all_remote_peers_confirmed_frame(0))
+		if (m_framesSimulated > 0u)
 			return false;
-		wiiunet::SessionConfig scfg = m_session.config();
-		if (scfg.local_delay == clamped)
-			return true;
-		scfg.local_delay = clamped;
-		m_session.reset(scfg);
-		for (int s = 0; s < m_cfg.numPlayers && s < wiiunet::kMaxPlayers; ++s)
+		return m_session.set_local_delay_before_start(clamped);
+	}
+
+	float WiiuNetAdapter::SampleVerifiedPeerRttMs() const noexcept
+	{
+		if (!m_connected.load(std::memory_order_acquire))
+			return 0.0f;
+		const auto st = m_session.stats();
+		float worstSessionRtt = 0.0f;
+		for (int i = 0; i < m_cfg.numPlayers && i < wiiunet::kMaxPlayers; ++i)
 		{
-			if (s != m_cfg.localSlot)
-				m_session.set_peer_capabilities(s, m_handshake.peer_caps[static_cast<size_t>(s)]);
+			if (i == m_cfg.localSlot)
+				continue;
+			if (st.peers[static_cast<size_t>(i)].connected &&
+			    st.peers[static_cast<size_t>(i)].rtt_ms > 0.0f &&
+			    std::isfinite(st.peers[static_cast<size_t>(i)].rtt_ms))
+			{
+				worstSessionRtt = std::max(worstSessionRtt, st.peers[static_cast<size_t>(i)].rtt_ms);
+			}
 		}
-		return true;
+		if (worstSessionRtt > 0.0f)
+			return worstSessionRtt;
+
+		// Fallback to verified 2-leg RelayClient RTT (direct P2P or 2-leg S4RP relayed e2e).
+		// NEVER use 1-leg ActiveRelayRttMs() and NEVER accept 0ms!
+		if (m_relayActive.load(std::memory_order_acquire))
+		{
+			float worstRelayRtt = 0.0f;
+			for (int i = 0; i < m_cfg.numPlayers && i < wiiunet::kMaxPlayers; ++i)
+			{
+				if (i == m_cfg.localSlot)
+					continue;
+				const auto route = m_relay.peer_route(i);
+				uint16_t rttMs = 0xFFFFu;
+				if (route == wiiunet::RelayRouteKind::kDirectP2P || route == wiiunet::RelayRouteKind::kDirectIPv6)
+				{
+					rttMs = m_relay.peer_direct_rtt_ms(i);
+				}
+				else if (route == wiiunet::RelayRouteKind::kRegionalRelay)
+				{
+					rttMs = m_relay.peer_relayed_rtt_ms(i);
+				}
+				if (rttMs != 0xFFFFu && rttMs > 0u)
+					worstRelayRtt = std::max(worstRelayRtt, static_cast<float>(rttMs));
+			}
+			return worstRelayRtt;
+		}
+		return 0.0f;
+	}
+
+	float WiiuNetAdapter::MeasurePreMatchRttMs(uint32_t maxWaitMs) noexcept
+	{
+		if (!m_connected.load(std::memory_order_acquire) || m_stopRequested.load(std::memory_order_acquire))
+			return 0.0f;
+
+		const float existing = SampleVerifiedPeerRttMs();
+		if (existing > 0.0f)
+			return existing;
+
+		const uint64_t startUs = NowUs();
+		const uint64_t deadlineUs = startUs + static_cast<uint64_t>(std::min<uint32_t>(maxWaitMs, 1000u)) * 1000ull;
+		while (!m_stopRequested.load(std::memory_order_acquire) &&
+		       !m_disconnected.load(std::memory_order_acquire))
+		{
+			const uint64_t nowUs = NowUs();
+			PollNetwork(nowUs);
+			const float sampled = SampleVerifiedPeerRttMs();
+			if (sampled > 0.0f)
+				return sampled;
+			if (nowUs >= deadlineUs)
+				break;
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		}
+		return SampleVerifiedPeerRttMs();
 	}
 
 	bool WiiuNetAdapter::SendGameSetupAction(uint8_t actionKind,

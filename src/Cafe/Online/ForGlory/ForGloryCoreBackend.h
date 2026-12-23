@@ -73,6 +73,7 @@ namespace ForGloryOnline::CoreBackend
 	size_t DrainSetupActions(std::vector<smash4_online::ReceivedSetupAction>& out);
 	bool ResetWiiuNetForNextMatch(uint32_t nextMatchIndex, uint64_t nextMatchSeed, bool isSaltyRunback);
 	void DisconnectWiiuNetHandover() noexcept;
+	void NoteMeasuredPeerRttMs(const std::string& peerKey, float rttMs) noexcept;
 
 	// Diagnostics & explicit IPC helpers (also driven automatically by GetRoomSnapshot/GetSearchStatus).
 	void PollLauncherIpcNow();

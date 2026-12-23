@@ -1,7 +1,12 @@
 #pragma once
 
-// Bounded low-latency circular audio ring buffer with surplus trimming,
-// sustained drift recovery, and click-free 3 ms fade/crossfade ramps.
+// Bounded low-latency circular audio ring buffer with:
+//   - 4-tap Catmull-Rom +/-0.5% PI clock-skew resampler (zero-lookahead circular ring,
+//     bit-exact unity passthrough inside steady-state deadband, 1..8 channels)
+//   - Temporary 32 ms rollback burst cushion (1 s hold, -1 ms / 500 ms decay back to
+//     base latency in <= 5 s, zero permanent latency ratcheting)
+//   - Strict <= 48 ms steady-state latency ceiling (at delay=2) and click-free 3 ms
+//     underrun fade-out / resume / discontinuity crossfade ramps.
 // Pure header-only utility shared by CubebAPI and headless audio unit tests.
 
 #include <algorithm>
@@ -21,6 +26,25 @@ public:
 	static constexpr uint32_t kMaxChannels = 8;
 	static constexpr size_t kPullWindowSize = 16;
 
+	// 4-tap Catmull-Rom PI clock-skew controller parameters (+/-0.5% ~= +/-8.6 cents).
+	// Sized for +/-0.15%..+/-0.40% online peer-follow drift with zero steady-state offset
+	// and critically damped settling (zeta ~= 1.06, peak transient excursion ~5 ms).
+	static constexpr double kMaxRateShift = 0.005;
+	static constexpr double kMaxSkewIntegral = 0.0045;
+	static constexpr double kSkewKp = 0.60;
+	static constexpr double kSkewKi = 0.08;
+	static constexpr double kFillAvgTauSec = 0.25;
+	static constexpr double kRateSmoothTauSec = 0.20;
+	static constexpr double kSkewEngageDeadbandSec = 0.0015;
+	static constexpr double kSkewDisengageDeadbandSec = 0.0005;
+	static constexpr double kSoftTrimFallbackHoldSec = 1.5;
+
+	// Temporary rollback burst cushion policy (mirrors AudioBufferPolicy::note_rollback).
+	static constexpr uint32_t kMaxRollbackFloorMs = 32u;
+	static constexpr uint32_t kMaxRollbackExtraMs = 8u;
+	static constexpr uint32_t kRollbackHoldMs = 1000u;
+	static constexpr uint32_t kRollbackDecayStepMs = 500u;
+
 	struct Stats
 	{
 		uint64_t hardTrims = 0;
@@ -29,6 +53,8 @@ public:
 		uint64_t underrunEvents = 0;
 		uint64_t underrunFrames = 0;
 		size_t peakBufferedFrames = 0;
+		uint64_t resampledOutputFrames = 0;
+		uint64_t rollbackNotes = 0;
 	};
 
 	struct LatencyPolicy
@@ -58,6 +84,12 @@ public:
 	uint32_t GetBytesPerFrame() const noexcept { return m_bytesPerFrame; }
 	size_t GetCapacityFrames() const noexcept { return m_capacityFrames; }
 
+	double GetSkewRate() const noexcept { return m_skewRate; }
+	double GetSkewIntegral() const noexcept { return m_skewIntegral; }
+	bool IsSkewEngaged() const noexcept { return m_skewEngaged; }
+	uint32_t GetRollbackExtraMs() const noexcept { return m_rollbackExtraMs; }
+	bool InRollbackGuard() const noexcept { return m_rollbackSuppressFrames > 0u; }
+
 	// Lock-free buffered frame query (safe to call from AXOut_update without contending with WASAPI data_cb).
 	size_t BufferedFramesAtomic() const noexcept
 	{
@@ -67,7 +99,17 @@ public:
 	bool NeedAdditionalBlocks(uint32_t delayBlocks) const noexcept
 	{
 		const uint32_t clampedDelay = std::min<uint32_t>(delayBlocks, m_capacityBlocks - 1u);
-		const size_t threshold = static_cast<size_t>(clampedDelay) * m_samplesPerBlock;
+		const size_t baseThreshold = static_cast<size_t>(clampedDelay) * m_samplesPerBlock;
+		size_t threshold = baseThreshold;
+		const uint32_t extraMs = m_rollbackExtraMsAtomic.load(std::memory_order_acquire);
+		if (extraMs > 0u && clampedDelay > 0u)
+		{
+			const size_t maxTarget = (m_capacityFrames > m_samplesPerBlock) ? (m_capacityFrames - m_samplesPerBlock) : m_samplesPerBlock;
+			const size_t maxRbFrames = static_cast<size_t>((static_cast<uint64_t>(m_sampleRate) * kMaxRollbackFloorMs) / 1000ull);
+			const size_t extraFrames = static_cast<size_t>((static_cast<uint64_t>(m_sampleRate) * extraMs) / 1000ull);
+			const size_t rbThreshold = std::min<size_t>(maxTarget, std::min<size_t>(maxRbFrames, baseThreshold + extraFrames));
+			threshold = std::max(baseThreshold, rbThreshold);
+		}
 		return BufferedFramesAtomic() < threshold;
 	}
 
@@ -79,7 +121,7 @@ public:
 	{
 		LatencyPolicy p{};
 		const uint32_t clampedDelay = std::min<uint32_t>(delayBlocks, m_capacityBlocks - 1u);
-		p.needThresholdFrames = static_cast<size_t>(clampedDelay) * m_samplesPerBlock;
+		const size_t baseThreshold = static_cast<size_t>(clampedDelay) * m_samplesPerBlock;
 
 		const size_t baseTarget = std::max<size_t>(1u, clampedDelay) * m_samplesPerBlock;
 		size_t recentMaxPull = 0;
@@ -88,11 +130,34 @@ public:
 
 		const size_t pullFloor = (recentMaxPull > 0) ? (recentMaxPull + (m_samplesPerBlock / 2u)) : 0u;
 		const size_t maxTarget = (m_capacityFrames > m_samplesPerBlock) ? (m_capacityFrames - m_samplesPerBlock) : m_samplesPerBlock;
-		p.effectiveTargetFrames = std::min(maxTarget, std::max(baseTarget, pullFloor));
+		const size_t steadyTarget = std::min(maxTarget, std::max(baseTarget, pullFloor));
+
+		const size_t baseHardMax = std::min(
+			m_capacityFrames,
+			std::max<size_t>(m_samplesPerBlock, steadyTarget + static_cast<size_t>(kHardSurplusBlocks) * m_samplesPerBlock));
+
+		size_t effectiveTarget = steadyTarget;
+		size_t needThreshold = baseThreshold;
+		if (m_rollbackExtraMs > 0u)
+		{
+			const size_t maxRbFrames = static_cast<size_t>((static_cast<uint64_t>(m_sampleRate) * kMaxRollbackFloorMs) / 1000ull);
+			const size_t extraFrames = static_cast<size_t>((static_cast<uint64_t>(m_sampleRate) * m_rollbackExtraMs) / 1000ull);
+			const size_t rbTarget = std::min<size_t>(maxTarget, std::min<size_t>(maxRbFrames, steadyTarget + extraFrames));
+			effectiveTarget = std::max(steadyTarget, rbTarget);
+			if (clampedDelay > 0u)
+			{
+				const size_t rbNeed = std::min<size_t>(maxTarget, std::min<size_t>(maxRbFrames, baseThreshold + extraFrames));
+				needThreshold = std::max(baseThreshold, rbNeed);
+			}
+		}
+
+		p.needThresholdFrames = needThreshold;
+		p.effectiveTargetFrames = effectiveTarget;
 		p.softSurplusFrames = std::min(m_capacityFrames, p.effectiveTargetFrames + (m_samplesPerBlock / 2u));
+		// Keep hardMax bounded by baseHardMax (48 ms at delay=2) while ensuring >= 1 block above target.
 		p.hardMaxFrames = std::min(
 			m_capacityFrames,
-			std::max<size_t>(m_samplesPerBlock, p.effectiveTargetFrames + static_cast<size_t>(kHardSurplusBlocks) * m_samplesPerBlock));
+			std::max<size_t>(baseHardMax, p.effectiveTargetFrames + m_samplesPerBlock));
 		return p;
 	}
 
@@ -104,6 +169,22 @@ public:
 		m_postPullAvgFrames = 0.0;
 		m_postPullAvgInit = false;
 		m_sustainedSurplusFrames = 0;
+
+		m_skewRate = 1.0;
+		m_skewIntegral = 0.0;
+		m_fracPhase = 0.0;
+		m_skewEngaged = false;
+		m_fillAvgFrames = 0.0;
+		m_fillAvgInit = false;
+		m_hasPrevSample = false;
+		m_prevSample.fill(0);
+
+		m_rollbackExtraMs = 0u;
+		m_rollbackSuppressFrames = 0u;
+		m_rollbackHoldFrames = 0u;
+		m_rollbackDecayFrames = 0u;
+		m_rollbackExtraMsAtomic.store(0u, std::memory_order_release);
+
 		m_hasOutput = false;
 		m_inUnderrun = false;
 		m_pendingCrossfade = false;
@@ -117,12 +198,38 @@ public:
 		m_bufferedFramesAtomic.store(0, std::memory_order_release);
 	}
 
+	// Arms a temporary rollback burst cushion (up to 32 ms total target), held for 1 s
+	// and decayed at -1 ms / 500 ms back to nominal base latency (<= 5 s, zero ratcheting).
+	void NoteRollback(uint32_t rollbackFrames) noexcept
+	{
+		if (m_sampleRate == 0u)
+			return;
+		const uint32_t clampedRb = std::clamp<uint32_t>(rollbackFrames, 1u, 16u);
+		const uint32_t suppressMs = std::clamp<uint32_t>(150u + clampedRb * 25u, 200u, 600u);
+		const uint64_t suppressNeeded = (static_cast<uint64_t>(m_sampleRate) * suppressMs) / 1000ull;
+		if (suppressNeeded > m_rollbackSuppressFrames)
+			m_rollbackSuppressFrames = suppressNeeded;
+
+		const uint32_t extraMs = std::min<uint32_t>(kMaxRollbackExtraMs, clampedRb);
+		if (extraMs > m_rollbackExtraMs)
+			m_rollbackExtraMs = extraMs;
+		m_rollbackHoldFrames = (static_cast<uint64_t>(m_sampleRate) * kRollbackHoldMs) / 1000ull;
+		m_rollbackDecayFrames = 0u;
+		m_rollbackExtraMsAtomic.store(m_rollbackExtraMs, std::memory_order_release);
+		++m_stats.rollbackNotes;
+	}
+
 	// Signals a rollback or timeline discontinuity so the next Pull() applies
 	// a click-free kFadeMs (3 ms) crossfade from the last emitted sample.
-	void NotifyDiscontinuity() noexcept
+	// When rollbackFrames > 0, also arms the temporary rollback burst cushion.
+	void NotifyDiscontinuity(uint32_t rollbackFrames = 0u) noexcept
 	{
+		m_fracPhase = 0.0;
+		m_hasPrevSample = false;
 		if (m_hasOutput && !m_inUnderrun)
 			m_pendingCrossfade = true;
+		if (rollbackFrames > 0u)
+			NoteRollback(rollbackFrames);
 	}
 
 	// Trims oldest frames down to effectiveTargetFrames (e.g. before starting stream playback).
@@ -133,17 +240,23 @@ public:
 			return 0;
 		const size_t dropFrames = m_sizeFrames - p.effectiveTargetFrames;
 		DiscardOldestFrames(dropFrames);
+		m_fracPhase = 0.0;
+		m_hasPrevSample = false;
 		if (m_hasOutput && !m_inUnderrun)
 			m_pendingCrossfade = true;
 		m_postPullAvgFrames = static_cast<double>(m_sizeFrames);
+		m_fillAvgFrames = static_cast<double>(m_sizeFrames);
+		m_fillAvgInit = true;
 		m_sustainedSurplusFrames = 0;
 		m_bufferedFramesAtomic.store(m_sizeFrames, std::memory_order_release);
 		return dropFrames;
 	}
 
 	// Producer: appends one block (m_samplesPerBlock frames).
-	// On latency ceiling breach, discards oldest stale frames down to effectiveTargetFrames
-	// rather than dropping newest audio, keeping latency strictly bounded.
+	// On latency ceiling breach, discards oldest stale frames rather than dropping newest audio,
+	// keeping latency strictly bounded <= hardMaxFrames (48 ms at delay=2).
+	// During an active rollback burst cushion, caps cleanly to hardMaxFrames so minor catch-up
+	// spikes do not discard the temporary cushion and provoke follow-up underruns.
 	bool PushBlock(const void* data, uint32_t delayBlocks) noexcept
 	{
 		if (!data)
@@ -152,7 +265,9 @@ public:
 		const LatencyPolicy p = ComputePolicy(delayBlocks);
 		if (m_sizeFrames + m_samplesPerBlock > p.hardMaxFrames)
 		{
-			const size_t desiredPostPush = std::min(p.hardMaxFrames, std::max<size_t>(p.effectiveTargetFrames, m_samplesPerBlock));
+			const size_t desiredPostPush = (m_rollbackExtraMs > 0u)
+				? p.hardMaxFrames
+				: std::min(p.hardMaxFrames, std::max<size_t>(p.effectiveTargetFrames, m_samplesPerBlock));
 			const size_t keepExisting = (desiredPostPush > m_samplesPerBlock) ? (desiredPostPush - m_samplesPerBlock) : 0u;
 			if (m_sizeFrames > keepExisting)
 			{
@@ -161,7 +276,11 @@ public:
 				++m_stats.hardTrims;
 				m_stats.droppedOldFrames += dropFrames;
 				m_postPullAvgFrames = static_cast<double>(keepExisting);
+				m_fillAvgFrames = static_cast<double>(desiredPostPush);
+				m_fillAvgInit = true;
 				m_sustainedSurplusFrames = 0;
+				m_fracPhase = 0.0;
+				m_hasPrevSample = false;
 				if (m_hasOutput && !m_inUnderrun)
 					m_pendingCrossfade = true;
 			}
@@ -172,6 +291,8 @@ public:
 		{
 			const size_t needed = (m_sizeFrames + m_samplesPerBlock) - m_capacityFrames;
 			DiscardOldestFrames(std::min(needed, m_sizeFrames));
+			m_fracPhase = 0.0;
+			m_hasPrevSample = false;
 			if (m_hasOutput && !m_inUnderrun)
 				m_pendingCrossfade = true;
 		}
@@ -183,9 +304,9 @@ public:
 		return true;
 	}
 
-	// Consumer: fills `nframes` frames into `outputBuffer` with click-free 3 ms
-	// fade-out on underrun, fade-in on resume, crossfade on surplus trim, and
-	// sustained mild-drift recovery. Returns `nframes`.
+	// Consumer: fills `nframes` frames into `outputBuffer` with smooth +/-0.5%
+	// 4-tap Catmull-Rom PI clock-skew tracking, temporary rollback burst cushion,
+	// and click-free 3 ms fade-out / resume / crossfade ramps. Returns `nframes`.
 	size_t Pull(void* outputBuffer, size_t nframes, uint32_t delayBlocks) noexcept
 	{
 		if (!outputBuffer || nframes == 0)
@@ -195,18 +316,36 @@ public:
 		m_recentPulls[m_pullWindowIdx] = std::min(nframes, maxTrackedPull);
 		m_pullWindowIdx = (m_pullWindowIdx + 1u) % kPullWindowSize;
 
-		const size_t available = m_sizeFrames;
-		const size_t toRead = std::min(available, nframes);
 		auto* outBytes = static_cast<uint8_t*>(outputBuffer);
-
 		const bool canRampS16 = (m_bitsPerSample == 16u && m_bytesPerSample == 2u && m_channels <= kMaxChannels);
 		const uint32_t fadeLen = std::max<uint32_t>(1u, (m_sampleRate * kFadeMs) / 1000u);
 
-		if (toRead > 0)
-		{
-			ReadFrames(outBytes, toRead);
+		const size_t prePullFrames = m_sizeFrames;
+		const bool useResampler = canRampS16 && (m_skewEngaged || m_fracPhase != 0.0 || m_skewRate != 1.0);
+		size_t produced = 0;
 
-			if (canRampS16)
+		if (m_sizeFrames > 0)
+		{
+			if (!useResampler)
+			{
+				produced = std::min(m_sizeFrames, nframes);
+				ReadFrames(outBytes, produced);
+				if (canRampS16 && produced > 0)
+				{
+					const auto* outS16 = reinterpret_cast<const int16_t*>(outBytes);
+					const int16_t* rawLast = outS16 + (produced - 1u) * m_channels;
+					for (uint32_t ch = 0; ch < m_channels; ++ch)
+						m_prevSample[ch] = rawLast[ch];
+					m_hasPrevSample = true;
+				}
+			}
+			else
+			{
+				produced = RenderCubicS16(reinterpret_cast<int16_t*>(outBytes), nframes);
+				m_stats.resampledOutputFrames += produced;
+			}
+
+			if (canRampS16 && produced > 0)
 			{
 				auto* outS16 = reinterpret_cast<int16_t*>(outBytes);
 
@@ -229,7 +368,7 @@ public:
 
 				if (m_crossfadeRem > 0)
 				{
-					const size_t rampFrames = std::min<size_t>(toRead, m_crossfadeRem);
+					const size_t rampFrames = std::min<size_t>(produced, m_crossfadeRem);
 					const float invTotal = 1.0f / static_cast<float>(std::max<uint32_t>(1u, m_crossfadeTotal));
 					for (size_t f = 0; f < rampFrames; ++f)
 					{
@@ -242,26 +381,32 @@ public:
 						{
 							const float blended = static_cast<float>(m_crossfadeFrom[ch]) * invAlpha +
 								static_cast<float>(framePtr[ch]) * alpha;
-							const int32_t rounded = static_cast<int32_t>(std::lround(blended));
-							framePtr[ch] = static_cast<int16_t>(std::clamp<int32_t>(rounded, -32768, 32767));
+							framePtr[ch] = RoundClampS16(blended);
 						}
 					}
 				}
 
-				const int16_t* lastFrame = outS16 + (toRead - 1u) * m_channels;
+				const int16_t* lastFrame = outS16 + (produced - 1u) * m_channels;
 				for (uint32_t ch = 0; ch < m_channels; ++ch)
 					m_lastOut[ch] = lastFrame[ch];
 				m_hasOutput = true;
 			}
 		}
 
-		if (toRead < nframes)
+		if (produced < nframes)
 		{
-			const size_t missing = nframes - toRead;
+			const size_t missing = nframes - produced;
 			++m_stats.underrunEvents;
 			m_stats.underrunFrames += missing;
 			m_postPullAvgFrames = 0.0;
 			m_sustainedSurplusFrames = 0;
+			m_fracPhase = 0.0;
+			m_hasPrevSample = false;
+
+			// Freeze skew integral across starvation stalls so shader/CPU pauses never wind up pitch.
+			const double dt = std::clamp(static_cast<double>(nframes) / static_cast<double>(m_sampleRate), 0.0, 0.1);
+			const double relaxRate = std::clamp(1.0 + m_skewIntegral, 1.0 - kMaxRateShift, 1.0 + kMaxRateShift);
+			m_skewRate += (relaxRate - m_skewRate) * std::min(1.0, dt / kRateSmoothTauSec);
 
 			if (canRampS16)
 			{
@@ -283,7 +428,7 @@ public:
 					}
 				}
 
-				auto* outS16 = reinterpret_cast<int16_t*>(outBytes) + toRead * m_channels;
+				auto* outS16 = reinterpret_cast<int16_t*>(outBytes) + produced * m_channels;
 				size_t filled = 0;
 				if (m_underrunFadeRem > 0)
 				{
@@ -296,8 +441,7 @@ public:
 						int16_t* framePtr = outS16 + f * m_channels;
 						for (uint32_t ch = 0; ch < m_channels; ++ch)
 						{
-							const int32_t scaled = static_cast<int32_t>(std::lround(static_cast<float>(m_underrunStart[ch]) * gain));
-							const int16_t s = static_cast<int16_t>(std::clamp<int32_t>(scaled, -32768, 32767));
+							const int16_t s = RoundClampS16(static_cast<float>(m_underrunStart[ch]) * gain);
 							framePtr[ch] = s;
 							m_lastOut[ch] = s;
 						}
@@ -312,20 +456,25 @@ public:
 			}
 			else
 			{
-				std::memset(outBytes + toRead * m_bytesPerFrame, 0, missing * m_bytesPerFrame);
+				std::memset(outBytes + produced * m_bytesPerFrame, 0, missing * m_bytesPerFrame);
 			}
 		}
 		else
 		{
-			// Sustained mild clock-drift recovery: track a 200 ms EMA of post-pull
-			// buffer depth (smoothing over the 12 ms AX / 10 ms WASAPI beat cycle).
-			// If average post-pull depth stays above effectiveTarget + 0.5 block
-			// continuously for >= 250 ms, trim oldest surplus cleanly back to target.
 			const LatencyPolicy p = ComputePolicy(delayBlocks);
-			const double curLevel = static_cast<double>(m_sizeFrames);
+			const double dt = std::clamp(static_cast<double>(nframes) / static_cast<double>(m_sampleRate), 0.0, 0.1);
+			const double postLevel = static_cast<double>(m_sizeFrames);
+			const double midLevel = 0.5 * (static_cast<double>(prePullFrames) + postLevel);
+			const double target = static_cast<double>(p.effectiveTargetFrames);
+
+			if (canRampS16)
+				UpdateSkewController(midLevel, target, dt);
+
+			// Bounded-latency soft-trim safety backstop ONLY if surplus persists while
+			// the skew resampler is already saturated (> +0.5% runaway producer drift).
 			if (!m_postPullAvgInit)
 			{
-				m_postPullAvgFrames = curLevel;
+				m_postPullAvgFrames = postLevel;
 				m_postPullAvgInit = true;
 			}
 			else
@@ -333,19 +482,25 @@ public:
 				const double tauFrames = std::max<double>(static_cast<double>(m_samplesPerBlock) * 2.0,
 					static_cast<double>(m_sampleRate) * 0.20);
 				const double alpha = std::min(1.0, static_cast<double>(nframes) / tauFrames);
-				m_postPullAvgFrames += (curLevel - m_postPullAvgFrames) * alpha;
+				m_postPullAvgFrames += (postLevel - m_postPullAvgFrames) * alpha;
 			}
 
-			if (m_postPullAvgFrames > static_cast<double>(p.softSurplusFrames))
+			const bool resamplerSaturated = !canRampS16 || (m_skewRate >= 1.0 + kMaxRateShift * 0.85);
+			if (m_postPullAvgFrames > static_cast<double>(p.softSurplusFrames) && resamplerSaturated && m_rollbackExtraMs == 0u)
 			{
 				m_sustainedSurplusFrames += nframes;
-				const size_t holdFrames = std::max<size_t>(static_cast<size_t>(m_samplesPerBlock) * 4u, m_sampleRate / 4u);
+				const size_t holdFrames = std::max<size_t>(
+					static_cast<size_t>(m_samplesPerBlock) * 4u,
+					static_cast<size_t>(static_cast<double>(m_sampleRate) * kSoftTrimFallbackHoldSec));
 				if (m_sustainedSurplusFrames >= holdFrames && m_sizeFrames > p.effectiveTargetFrames)
 				{
 					const size_t dropFrames = m_sizeFrames - p.effectiveTargetFrames;
 					DiscardOldestFrames(dropFrames);
 					m_postPullAvgFrames = static_cast<double>(m_sizeFrames);
+					m_fillAvgFrames = static_cast<double>(m_sizeFrames);
 					m_sustainedSurplusFrames = 0;
+					m_fracPhase = 0.0;
+					m_hasPrevSample = false;
 					++m_stats.softTrims;
 					m_stats.droppedOldFrames += dropFrames;
 					if (m_hasOutput)
@@ -358,11 +513,233 @@ public:
 			}
 		}
 
+		AdvanceRollbackCushion(nframes);
 		m_bufferedFramesAtomic.store(m_sizeFrames, std::memory_order_release);
 		return nframes;
 	}
 
 private:
+	static inline int16_t RoundClampS16(float v) noexcept
+	{
+		if (v >= 32767.0f)
+			return 32767;
+		if (v <= -32768.0f)
+			return -32768;
+		return static_cast<int16_t>(v >= 0.0f ? (v + 0.5f) : (v - 0.5f));
+	}
+
+	void UpdateSkewController(double midLevel, double target, double dt) noexcept
+	{
+		if (m_sampleRate == 0u || dt <= 0.0)
+			return;
+
+		// Seed EMA from nominal target so transient startup pulls do not pitch-shift on Pull #1.
+		const double fillAlpha = std::min(1.0, dt / kFillAvgTauSec);
+		if (!m_fillAvgInit)
+		{
+			m_fillAvgFrames = target + (midLevel - target) * fillAlpha;
+			m_fillAvgInit = true;
+		}
+		else
+		{
+			m_fillAvgFrames += (midLevel - m_fillAvgFrames) * fillAlpha;
+		}
+
+		const double errorSec = (m_fillAvgFrames - target) / static_cast<double>(m_sampleRate);
+
+		if (!m_skewEngaged)
+		{
+			if (m_rollbackExtraMs == 0u && std::abs(errorSec) < kSkewEngageDeadbandSec)
+			{
+				m_skewRate = 1.0;
+				m_skewIntegral = 0.0;
+				m_fracPhase = 0.0;
+				return;
+			}
+			m_skewEngaged = true;
+		}
+
+		// Anti-windup PI clock-skew update.
+		const double rawShift = errorSec * kSkewKp + m_skewIntegral;
+		const bool pushingUpperSat = (rawShift >= kMaxRateShift && errorSec > 0.0);
+		const bool pushingLowerSat = (rawShift <= -kMaxRateShift && errorSec < 0.0);
+		if (!pushingUpperSat && !pushingLowerSat)
+		{
+			m_skewIntegral = std::clamp(
+				m_skewIntegral + errorSec * dt * kSkewKi,
+				-kMaxSkewIntegral,
+				kMaxSkewIntegral);
+		}
+
+		const double targetRate = 1.0 + std::clamp(
+			errorSec * kSkewKp + m_skewIntegral,
+			-kMaxRateShift,
+			kMaxRateShift);
+		const double rateAlpha = std::min(1.0, dt / kRateSmoothTauSec);
+		m_skewRate += (targetRate - m_skewRate) * rateAlpha;
+		m_skewRate = std::clamp(m_skewRate, 1.0 - kMaxRateShift, 1.0 + kMaxRateShift);
+
+		// Return cleanly to bit-exact unity passthrough once drift and offset settle.
+		if (m_rollbackExtraMs == 0u &&
+			std::abs(errorSec) < kSkewDisengageDeadbandSec &&
+			std::abs(m_skewRate - 1.0) < 2e-5 &&
+			std::abs(m_skewIntegral) < 2e-5 &&
+			m_fracPhase < 1e-4)
+		{
+			m_skewEngaged = false;
+			m_skewRate = 1.0;
+			m_skewIntegral = 0.0;
+			m_fracPhase = 0.0;
+		}
+	}
+
+	void AdvanceRollbackCushion(size_t outputFrames) noexcept
+	{
+		if (outputFrames == 0u || m_sampleRate == 0u)
+			return;
+
+		if (m_rollbackSuppressFrames > 0u)
+		{
+			m_rollbackSuppressFrames = (outputFrames >= m_rollbackSuppressFrames)
+				? 0u
+				: (m_rollbackSuppressFrames - outputFrames);
+		}
+
+		if (m_rollbackExtraMs == 0u)
+		{
+			m_rollbackHoldFrames = 0u;
+			m_rollbackDecayFrames = 0u;
+			return;
+		}
+
+		if (m_rollbackHoldFrames > 0u)
+		{
+			if (outputFrames >= m_rollbackHoldFrames)
+			{
+				const uint64_t rem = static_cast<uint64_t>(outputFrames) - m_rollbackHoldFrames;
+				m_rollbackHoldFrames = 0u;
+				m_rollbackDecayFrames += rem;
+			}
+			else
+			{
+				m_rollbackHoldFrames -= outputFrames;
+				return;
+			}
+		}
+		else
+		{
+			m_rollbackDecayFrames += outputFrames;
+		}
+
+		const uint64_t stepFrames = std::max<uint64_t>(
+			1ull, (static_cast<uint64_t>(m_sampleRate) * kRollbackDecayStepMs) / 1000ull);
+		uint32_t newExtra = m_rollbackExtraMs;
+		while (m_rollbackDecayFrames >= stepFrames && newExtra > 0u)
+		{
+			m_rollbackDecayFrames -= stepFrames;
+			--newExtra;
+		}
+		if (newExtra == 0u)
+			m_rollbackDecayFrames = 0u;
+		if (newExtra != m_rollbackExtraMs)
+		{
+			m_rollbackExtraMs = newExtra;
+			m_rollbackExtraMsAtomic.store(newExtra, std::memory_order_release);
+		}
+	}
+
+	size_t RenderCubicS16(int16_t* outS16, size_t nframes) noexcept
+	{
+		const int16_t* ringS16 = reinterpret_cast<const int16_t*>(m_storage.data());
+		const size_t cap = m_capacityFrames;
+		const uint32_t chCount = m_channels;
+		const double step = m_skewRate;
+
+		size_t produced = 0;
+		for (size_t f = 0; f < nframes; ++f)
+		{
+			if (m_sizeFrames == 0u)
+				break;
+
+			const size_t idx1 = m_readFrame;
+			const int16_t* p1 = ringS16 + idx1 * chCount;
+			if (!m_hasPrevSample)
+			{
+				for (uint32_t ch = 0; ch < chCount; ++ch)
+					m_prevSample[ch] = p1[ch];
+				m_hasPrevSample = true;
+			}
+
+			size_t idx2 = idx1;
+			if (m_sizeFrames >= 2u)
+			{
+				idx2 = idx1 + 1u;
+				if (idx2 == cap)
+					idx2 = 0u;
+			}
+			size_t idx3 = idx2;
+			if (m_sizeFrames >= 3u)
+			{
+				idx3 = idx2 + 1u;
+				if (idx3 == cap)
+					idx3 = 0u;
+			}
+
+			const int16_t* p2 = ringS16 + idx2 * chCount;
+			const int16_t* p3 = ringS16 + idx3 * chCount;
+
+			const float t = static_cast<float>(m_fracPhase);
+			const float t2 = t * t;
+			const float t3 = t2 * t;
+			const float w0 = -0.5f * t + t2 - 0.5f * t3;
+			const float w1 = 1.0f - 2.5f * t2 + 1.5f * t3;
+			const float w2 = 0.5f * t + 2.0f * t2 - 1.5f * t3;
+			const float w3 = -0.5f * t2 + 0.5f * t3;
+
+			int16_t* dst = outS16 + f * chCount;
+			if (chCount == 2u)
+			{
+				const float v0 = w0 * static_cast<float>(m_prevSample[0]) + w1 * static_cast<float>(p1[0]) +
+					w2 * static_cast<float>(p2[0]) + w3 * static_cast<float>(p3[0]);
+				const float v1 = w0 * static_cast<float>(m_prevSample[1]) + w1 * static_cast<float>(p1[1]) +
+					w2 * static_cast<float>(p2[1]) + w3 * static_cast<float>(p3[1]);
+				dst[0] = RoundClampS16(v0);
+				dst[1] = RoundClampS16(v1);
+			}
+			else
+			{
+				for (uint32_t ch = 0; ch < chCount; ++ch)
+				{
+					const float v = w0 * static_cast<float>(m_prevSample[ch]) + w1 * static_cast<float>(p1[ch]) +
+						w2 * static_cast<float>(p2[ch]) + w3 * static_cast<float>(p3[ch]);
+					dst[ch] = RoundClampS16(v);
+				}
+			}
+
+			++produced;
+			m_fracPhase += step;
+			while (m_fracPhase >= 1.0)
+			{
+				m_fracPhase -= 1.0;
+				const int16_t* consumed = ringS16 + m_readFrame * chCount;
+				for (uint32_t ch = 0; ch < chCount; ++ch)
+					m_prevSample[ch] = consumed[ch];
+				m_hasPrevSample = true;
+				++m_readFrame;
+				if (m_readFrame == cap)
+					m_readFrame = 0u;
+				--m_sizeFrames;
+				if (m_sizeFrames == 0u)
+				{
+					m_fracPhase = 0.0;
+					break;
+				}
+			}
+		}
+
+		return produced;
+	}
+
 	void DiscardOldestFrames(size_t count) noexcept
 	{
 		const size_t n = std::min(count, m_sizeFrames);
@@ -416,6 +793,23 @@ private:
 	double m_postPullAvgFrames = 0.0;
 	bool m_postPullAvgInit = false;
 	size_t m_sustainedSurplusFrames = 0;
+
+	// 4-tap Catmull-Rom PI clock-skew controller state.
+	double m_skewRate = 1.0;
+	double m_skewIntegral = 0.0;
+	double m_fracPhase = 0.0;
+	bool m_skewEngaged = false;
+	double m_fillAvgFrames = 0.0;
+	bool m_fillAvgInit = false;
+	bool m_hasPrevSample = false;
+	std::array<int16_t, kMaxChannels> m_prevSample{};
+
+	// Temporary rollback burst cushion state.
+	uint32_t m_rollbackExtraMs = 0u;
+	uint64_t m_rollbackSuppressFrames = 0u;
+	uint64_t m_rollbackHoldFrames = 0u;
+	uint64_t m_rollbackDecayFrames = 0u;
+	std::atomic<uint32_t> m_rollbackExtraMsAtomic{0u};
 
 	bool m_hasOutput = false;
 	bool m_inUnderrun = false;

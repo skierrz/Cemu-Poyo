@@ -320,7 +320,8 @@ namespace ForGloryOnline::CoreBackend
 				return;
 
 			picojson::value rootVal;
-			if (!picojson::parse(rootVal, raw).empty() || !rootVal.is<picojson::object>())
+			if (!Hygiene::ValidateJsonNestingDepth(raw) ||
+			    !picojson::parse(rootVal, raw).empty() || !rootVal.is<picojson::object>())
 				return;
 			const auto& obj = rootVal.get<picojson::object>();
 			auto getVal = [&](const char* k) -> const picojson::value* {
@@ -347,12 +348,13 @@ namespace ForGloryOnline::CoreBackend
 					return std::nullopt;
 				}
 				const double d = v->get<double>();
-				if (!std::isfinite(d) || d != static_cast<double>(static_cast<int>(d)))
+				int parsedInt = 0;
+				if (!Hygiene::TryDoubleToExactInt(d, parsedInt))
 				{
 					badType = true;
 					return std::nullopt;
 				}
-				return static_cast<int>(d);
+				return parsedInt;
 			};
 
 			bool badType = false;
@@ -433,7 +435,8 @@ namespace ForGloryOnline::CoreBackend
 				return;
 
 			picojson::value root;
-			if (!picojson::parse(root, payload).empty() || !root.is<picojson::object>())
+			if (!Hygiene::ValidateJsonNestingDepth(payload) ||
+			    !picojson::parse(root, payload).empty() || !root.is<picojson::object>())
 			{
 				g_lastIpcReqId.clear();
 				g_lastIpcStatus = "failed";
@@ -456,7 +459,7 @@ namespace ForGloryOnline::CoreBackend
 				if (it != obj.end() && it->second.is<double>())
 				{
 					const double v = it->second.get<double>();
-					if (v >= 0.0 && v <= 255.0)
+					if (std::isfinite(v) && v >= 0.0 && v <= 255.0)
 						return static_cast<uint8_t>(v);
 				}
 				return def;

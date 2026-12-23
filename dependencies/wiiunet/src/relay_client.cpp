@@ -521,21 +521,16 @@ bool decode_s4rp_probe(const uint8_t* data, size_t len, uint8_t& out_kind, uint6
 
 bool extract_s4nt_disconnect_slot(const uint8_t* data, size_t len, uint8_t src_slot, int& out_slot) {
     out_slot = -1;
-    if (!is_s4nt_header(data, len)) return false;
+    if (!is_s4nt_header(data, len) || len < 20u) return false;
+    // Verify wire CRC32 and sender_slot binding so spoofed or corrupted relay packets
+    // cannot force a peer disconnect (and never act on single-peer unverified kDisconnectClaim).
+    if (data[6] != src_slot || src_slot >= kMaxPlayers) return false;
+    const uint32_t expected_crc = wire::rd_u32_be(data + len - 4u);
+    if (wiiunet::crc32(data, len - 4u) != expected_crc) return false;
     const uint8_t ptype = data[5];
-    if (ptype == 7u) { // kDisconnect
-        if (src_slot < kMaxPlayers) {
-            out_slot = static_cast<int>(src_slot);
-            return true;
-        }
-        return false;
-    }
-    if (ptype == 10u && len >= 20u) { // kDisconnectClaim: body[0] = dropped_slot
-        const uint8_t dropped = data[16];
-        if (dropped < kMaxPlayers) {
-            out_slot = static_cast<int>(dropped);
-            return true;
-        }
+    if (ptype == 7u) { // kDisconnect from the disconnecting peer itself
+        out_slot = static_cast<int>(src_slot);
+        return true;
     }
     return false;
 }
@@ -1696,33 +1691,22 @@ struct RelayClient::Impl {
             return false;
         }
         if (!has_relay || active_relay_idx >= relays.size()) return true;
-        const RelayEndpointState& rs = relays[active_relay_idx];
         const uint64_t dir_rtt_us = is_v6 ? pb.direct6_rtt_us : pb.direct_rtt_us;
-        if (dir_rtt_us == 0u) return true;
-
         // Compare true 2-leg end-to-end relayed RTT (A <-> Relay <-> B) against 2-leg
-        // direct P2P RTT (A <-> B). If end-to-end relayed RTT has not been sampled yet,
-        // estimate symmetric 2-leg RTT as 2 * (A <-> Relay) rather than 1-leg RTT!
-        uint64_t relayed_e2e_us = pb.relayed_e2e_rtt_us;
-        if (relayed_e2e_us == 0u) {
-            if (rs.measured_rtt_ms == 0xFFFFu) {
-                return true;
-            }
-            const uint64_t one_leg_us =
-                (rs.measured_rtt_us > 0u) ? rs.measured_rtt_us : (uint64_t(rs.measured_rtt_ms) * 1000ull);
-            if (one_leg_us == 0u) return true;
-            relayed_e2e_us = one_leg_us * 2ull;
-        }
-        if (relayed_e2e_us <= 4'000ull) {
-            // Local loopback: both paths are sub-4 ms, so prefer direct cleanly.
-            return dir_rtt_us <= relayed_e2e_us + 2'000ull;
-        }
-        const uint64_t hyst_us = uint64_t(cfg.direct_rtt_hysteresis_ms) * 1000ull;
-        return (dir_rtt_us + hyst_us) <= relayed_e2e_us;
+        // direct P2P RTT (A <-> B). Never estimate 2-leg relay RTT as 2 * one_leg_us:
+        // asymmetric peer distances to the relay (e.g. 15ms + 90ms) otherwise compute
+        // 2 * 15ms = 30ms and trap the closer peer on relay forever!
+        // When relayed_e2e_rtt_us == 0, allow direct upgrade immediately, and prefer
+        // Direct P2P on ties/near-ties (dir_rtt_us <= relayed_e2e_us + margin).
+        return RelayClient::should_prefer_direct_over_relay(
+            dir_rtt_us, pb.relayed_e2e_rtt_us, cfg.direct_rtt_hysteresis_ms);
     }
 
     static void record_punch_tx(PeerBridge& pb, uint16_t attempt, uint64_t now_us) {
         const size_t idx = static_cast<size_t>(attempt & 15u);
+        if (pb.punch_tx_attempt[idx] == attempt && pb.punch_tx_us[idx] != 0u) {
+            return;
+        }
         pb.punch_tx_attempt[idx] = attempt;
         pb.punch_tx_us[idx] = now_us;
     }
@@ -2360,15 +2344,16 @@ struct RelayClient::Impl {
                     if (!pb.direct_ready && !pb.seen_peer_punch_ack &&
                         (pb.last_recip_punch_us == 0u ||
                          (now_us >= pb.last_recip_punch_us && (now_us - pb.last_recip_punch_us) >= 50'000ull))) {
+                        const uint16_t recip_attempt = punch_attempt++;
                         RelayPacket rp{};
                         rp.type = RelayMsgType::kPunch;
                         rp.match_id = cfg.match_id;
                         rp.token = slot_tok;
                         rp.slot = static_cast<uint8_t>(cfg.local_slot);
                         rp.dst_slot = pkt.slot;
-                        rp.attempt = punch_attempt;
+                        rp.attempt = recip_attempt;
                         if (encode_relay_packet_stack(rp, tx_wire.data(), tx_len)) {
-                            record_punch_tx(pb, punch_attempt, now_us);
+                            record_punch_tx(pb, recip_attempt, now_us);
                             send_ext_raw(from, tx_wire.data(), tx_len);
                             ++stats.punch_tx_packets;
                         }
@@ -2957,7 +2942,11 @@ struct RelayClient::Impl {
                 if (s == cfg.local_slot) continue;
                 PeerBridge& pb = peers[static_cast<size_t>(s)];
                 if (!pb.active) continue;
-                if (pb.route != RelayRouteKind::kDirectP2P && pb.route != RelayRouteKind::kDirectIPv6) continue;
+                // Keep direct links alive even while local route is kRegionalRelay (split-route protection)
+                // so a peer on kDirectP2P/kDirectIPv6 does not falsely trip direct_failover_quiet_ms!
+                const bool on_direct =
+                    (pb.route == RelayRouteKind::kDirectP2P || pb.route == RelayRouteKind::kDirectIPv6);
+                if (!on_direct && !pb.direct_ready && !pb.direct6_ready) continue;
                 if (pb.last_direct_ka_tx_us != 0u && now_us >= pb.last_direct_ka_tx_us &&
                     (now_us - pb.last_direct_ka_tx_us) < direct_ka_interval_us) {
                     continue;
@@ -2970,8 +2959,15 @@ struct RelayClient::Impl {
                 if (encode_relay_packet_stack(ka, tx_wire.data(), tx_len)) {
                     if (pb.route == RelayRouteKind::kDirectIPv6 && ext_sock6 != kBadSock && pb.direct6_ready) {
                         send_ext6_raw(pb.direct6_addr, tx_wire.data(), tx_len);
-                    } else if (pb.direct_ready) {
+                    } else if (pb.route == RelayRouteKind::kDirectP2P && pb.direct_ready) {
                         send_ext_raw(pb.direct_addr, tx_wire.data(), tx_len);
+                    } else {
+                        if (pb.direct_ready) {
+                            send_ext_raw(pb.direct_addr, tx_wire.data(), tx_len);
+                        }
+                        if (ext_sock6 != kBadSock && pb.direct6_ready) {
+                            send_ext6_raw(pb.direct6_addr, tx_wire.data(), tx_len);
+                        }
                     }
                 }
                 pb.last_direct_ka_tx_us = now_us;
@@ -3063,15 +3059,16 @@ struct RelayClient::Impl {
                     if (!pb.direct6_ready && !pb.seen_peer_punch6_ack &&
                         (pb.last_recip_punch6_us == 0u ||
                          (now_us >= pb.last_recip_punch6_us && (now_us - pb.last_recip_punch6_us) >= 50'000ull))) {
+                        const uint16_t recip_attempt = punch_attempt++;
                         RelayPacket rp{};
                         rp.type = RelayMsgType::kPunch;
                         rp.match_id = cfg.match_id;
                         rp.token = slot_tok6;
                         rp.slot = static_cast<uint8_t>(cfg.local_slot);
                         rp.dst_slot = pkt.slot;
-                        rp.attempt = punch_attempt;
+                        rp.attempt = recip_attempt;
                         if (encode_relay_packet_stack(rp, tx_wire.data(), tx_len)) {
-                            record_punch_tx(pb, punch_attempt, now_us);
+                            record_punch_tx(pb, recip_attempt, now_us);
                             send_ext6_raw(from6, tx_wire.data(), tx_len);
                             ++stats.punch_tx_packets;
                         }

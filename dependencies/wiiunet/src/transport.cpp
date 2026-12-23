@@ -88,8 +88,6 @@ struct RollbackTransport::Impl {
         sockaddr_in addr{};
     };
     std::array<PeerAddr, kMaxPlayers> peers{};
-    std::array<uint64_t, kMaxPlayers> last_late_hs_reply_us{};
-    uint32_t late_hs_reply_total = 0u;
     NetImpairmentConfig impairment{};
     uint64_t rng_state = 0x9E3779B97F4A7C15ull;
 
@@ -111,6 +109,7 @@ struct RollbackTransport::Impl {
     int cached_hs_local_slot = -1;
     std::array<uint8_t, kMaxDatagramBytes> cached_hs_ack_buf{};
     size_t cached_hs_ack_len = 0;
+    std::array<uint64_t, kMaxPlayers> last_late_hs_ack_us{};
 
     static void copy_queued(QueuedDatagram& dst, const QueuedDatagram& src) {
         dst.deliver_at_us = src.deliver_at_us;
@@ -258,6 +257,7 @@ void RollbackTransport::close() {
         impl_->delayed_pool.clear();
         impl_->has_cached_hs_ack = false;
         impl_->cached_hs_ack_len = 0;
+        impl_->last_late_hs_ack_us.fill(0ull);
         for (auto& p : impl_->peers) p = {};
     }
     bound_port_ = 0;
@@ -439,18 +439,14 @@ void RollbackTransport::maybe_reply_late_handshake(const uint8_t* data, size_t l
     } else {
         ack.handshake_status = kHandshakeStatusOk;
     }
-    if (impl_) {
-        const size_t slot_idx = static_cast<size_t>(pkt.sender_slot);
-        constexpr uint64_t kLateHsCooldownUs = 100'000ull;
-        constexpr uint32_t kMaxLateHsReplies = 10u;
-        if (impl_->late_hs_reply_total >= kMaxLateHsReplies) return;
-        if (impl_->last_late_hs_reply_us[slot_idx] != 0ull &&
-            now_us >= impl_->last_late_hs_reply_us[slot_idx] &&
-            (now_us - impl_->last_late_hs_reply_us[slot_idx]) < kLateHsCooldownUs) {
+    // Anti-amplification rate limit on late handshake replies (<= 40 Hz per peer slot).
+    if (impl_ && pkt.sender_slot < kMaxPlayers) {
+        constexpr uint64_t kMinLateHsAckSpacingUs = 25'000ull;
+        uint64_t& last_us = impl_->last_late_hs_ack_us[static_cast<size_t>(pkt.sender_slot)];
+        if (last_us != 0ull && now_us >= last_us && (now_us - last_us) < kMinLateHsAckSpacingUs) {
             return;
         }
-        impl_->last_late_hs_reply_us[slot_idx] = now_us;
-        impl_->late_hs_reply_total++;
+        last_us = now_us;
     }
     if (ack.handshake_status == kHandshakeStatusOk && impl_ && impl_->has_cached_hs_ack &&
         impl_->cached_hs_session_id == session_id && impl_->cached_hs_local_slot == local_slot &&
@@ -557,17 +553,8 @@ HandshakeResult RollbackTransport::perform_handshake(const HandshakeConfig& cfg)
     uint32_t seq = 1;
     uint8_t rx_buf[kMaxDatagramBytes];
     std::array<uint8_t, kMaxDatagramBytes> tx_buf{};
-    std::array<uint64_t, kMaxPlayers> last_ack_tx_us{};
 
     const auto send_ack = [&](int target_slot, uint8_t status, uint64_t now_us, int burst = 1) {
-        if (status == kHandshakeStatusOk && target_slot >= 0 && target_slot < kMaxPlayers) {
-            const uint64_t prev = last_ack_tx_us[static_cast<size_t>(target_slot)];
-            if (prev != 0ull && now_us >= prev && (now_us - prev) < 50'000ull) {
-                return;
-            }
-            last_ack_tx_us[static_cast<size_t>(target_slot)] = now_us;
-            burst = 1;
-        }
         WirePacket ack{};
         ack.type = PacketType::kHandshakeAck;
         ack.session_id = cfg.session_id;
@@ -602,13 +589,14 @@ HandshakeResult RollbackTransport::perform_handshake(const HandshakeConfig& cfg)
             all_peers_ext = false;
             return true;
         }
+        // RenderSkipMode spans kNone(0)..kLayerResim2(6); checksum_mode spans 0..2.
+        if (pkt.render_skip_mode > 6u || pkt.checksum_mode > kChecksumModeCrossplayV2) {
+            return false;
+        }
         if (cfg.local_sim_version != 0u && pkt.sim_version != 0u && pkt.sim_version != cfg.local_sim_version) {
             return false;
         }
         if (use_ext) {
-            if (pkt.checksum_mode > kChecksumModeCrossplayV2) {
-                return false;
-            }
             if (pkt.render_skip_mode < agreed_render_skip) {
                 agreed_render_skip = pkt.render_skip_mode;
             }
@@ -646,6 +634,7 @@ HandshakeResult RollbackTransport::perform_handshake(const HandshakeConfig& cfg)
         return true;
     };
 
+    std::array<uint64_t, kMaxPlayers> last_hs_ack_tx_us{};
     for (;;) {
         const uint64_t now_us = steady_now_us();
 
@@ -667,7 +656,12 @@ HandshakeResult RollbackTransport::perform_handshake(const HandshakeConfig& cfg)
 
         size_t rx_len = 0u;
         int from_slot = -1;
-        for (int rx_iter = 0; rx_iter < 64 && recv_packet_into(rx_buf, sizeof(rx_buf), rx_len, &from_slot); ++rx_iter) {
+        // Bound per-iteration drain count & re-check deadline so continuous UDP floods cannot
+        // spin forever or bypass timeout_ms.
+        constexpr size_t kMaxDrainPacketsPerTick = 64u;
+        size_t drained = 0u;
+        while (drained < kMaxDrainPacketsPerTick && recv_packet_into(rx_buf, sizeof(rx_buf), rx_len, &from_slot)) {
+            ++drained;
             if (steady_now_us() >= deadline_us) break;
             WirePacket pkt{};
             if (!decode_wire_packet(std::span<const uint8_t>(rx_buf, rx_len), pkt)) continue;
@@ -678,7 +672,7 @@ HandshakeResult RollbackTransport::perform_handshake(const HandshakeConfig& cfg)
 
             if (pkt.type == PacketType::kHandshake) {
                 if (pkt.manifest_sha256 != cfg.content_manifest_hash) {
-                    send_ack(slot, kHandshakeStatusManifestMismatch, now_us, 3);
+                    send_ack(slot, kHandshakeStatusManifestMismatch, now_us, 1);
                     res.ok = false;
                     res.manifest_mismatch = true;
                     res.mismatch_slot = slot;
@@ -689,7 +683,7 @@ HandshakeResult RollbackTransport::perform_handshake(const HandshakeConfig& cfg)
                     return res;
                 }
                 if (pkt.num_players != cfg.num_players || pkt.max_rollback != cfg.max_rollback) {
-                    send_ack(slot, kHandshakeStatusConfigMismatch, now_us, 3);
+                    send_ack(slot, kHandshakeStatusConfigMismatch, now_us, 1);
                     res.ok = false;
                     res.config_mismatch = true;
                     res.mismatch_slot = slot;
@@ -697,7 +691,7 @@ HandshakeResult RollbackTransport::perform_handshake(const HandshakeConfig& cfg)
                     return res;
                 }
                 if (!reconcile_peer_seed(slot, pkt)) {
-                    send_ack(slot, kHandshakeStatusConfigMismatch, now_us, 3);
+                    send_ack(slot, kHandshakeStatusConfigMismatch, now_us, 1);
                     res.ok = false;
                     res.config_mismatch = true;
                     res.mismatch_slot = slot;
@@ -705,7 +699,7 @@ HandshakeResult RollbackTransport::perform_handshake(const HandshakeConfig& cfg)
                     return res;
                 }
                 if (!reconcile_peer_ext(slot, pkt)) {
-                    send_ack(slot, kHandshakeStatusConfigMismatch, now_us, 3);
+                    send_ack(slot, kHandshakeStatusConfigMismatch, now_us, 1);
                     res.ok = false;
                     res.config_mismatch = true;
                     res.mismatch_slot = slot;
@@ -715,7 +709,12 @@ HandshakeResult RollbackTransport::perform_handshake(const HandshakeConfig& cfg)
                 seen_peer_hs[static_cast<size_t>(slot)] = true;
                 res.peer_caps[static_cast<size_t>(slot)] =
                     static_cast<uint8_t>(pkt.header_flags & adv_caps);
-                send_ack(slot, kHandshakeStatusOk, now_us, 2);
+                const uint64_t ack_now = steady_now_us();
+                uint64_t& last_ack = last_hs_ack_tx_us[static_cast<size_t>(slot)];
+                if (last_ack == 0ull || (ack_now >= last_ack && (ack_now - last_ack) >= 25'000ull)) {
+                    send_ack(slot, kHandshakeStatusOk, ack_now, 1);
+                    last_ack = ack_now;
+                }
             } else if (pkt.type == PacketType::kHandshakeAck) {
                 if (pkt.handshake_status == kHandshakeStatusManifestMismatch) {
                     res.ok = false;
@@ -734,12 +733,22 @@ HandshakeResult RollbackTransport::perform_handshake(const HandshakeConfig& cfg)
                     res.error = "peer slot " + std::to_string(slot) + " rejected rollback config";
                     return res;
                 }
+                if (pkt.handshake_status != kHandshakeStatusOk) {
+                    continue;
+                }
                 if (pkt.manifest_sha256 != cfg.content_manifest_hash) {
                     res.ok = false;
                     res.manifest_mismatch = true;
                     res.mismatch_slot = slot;
                     res.remote_manifest_hex = manifest_hash_to_hex(pkt.manifest_sha256);
                     res.error = "content manifest mismatch in ack from slot " + std::to_string(slot);
+                    return res;
+                }
+                if (pkt.num_players != cfg.num_players || pkt.max_rollback != cfg.max_rollback) {
+                    res.ok = false;
+                    res.config_mismatch = true;
+                    res.mismatch_slot = slot;
+                    res.error = "rollback config mismatch in ack from slot " + std::to_string(slot);
                     return res;
                 }
                 if (!reconcile_peer_seed(slot, pkt)) {
@@ -756,10 +765,22 @@ HandshakeResult RollbackTransport::perform_handshake(const HandshakeConfig& cfg)
                     res.error = "simulation version mismatch in ack from slot " + std::to_string(slot);
                     return res;
                 }
+                // A validated kHandshakeAck(Ok) carries the peer's full verified handshake fields
+                // and proves the peer already validated our kHandshake. If the peer exited
+                // perform_handshake() first (e.g. slice rollover or dropped initial kHandshake),
+                // it only replies via maybe_reply_late_handshake() with kHandshakeAck(Ok).
+                const bool first_from_peer = !seen_peer_hs[static_cast<size_t>(slot)];
                 seen_peer_ack[static_cast<size_t>(slot)] = true;
-                if (!seen_peer_hs[static_cast<size_t>(slot)]) {
+                seen_peer_hs[static_cast<size_t>(slot)] = true;
+                if (first_from_peer) {
                     res.peer_caps[static_cast<size_t>(slot)] =
                         static_cast<uint8_t>(pkt.header_flags & adv_caps);
+                    const uint64_t ack_now = steady_now_us();
+                    uint64_t& last_ack = last_hs_ack_tx_us[static_cast<size_t>(slot)];
+                    if (last_ack == 0ull || (ack_now >= last_ack && (ack_now - last_ack) >= 25'000ull)) {
+                        send_ack(slot, kHandshakeStatusOk, ack_now, 1);
+                        last_ack = ack_now;
+                    }
                 } else {
                     res.peer_caps[static_cast<size_t>(slot)] &=
                         static_cast<uint8_t>(pkt.header_flags & adv_caps);

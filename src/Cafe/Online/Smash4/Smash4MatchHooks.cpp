@@ -451,6 +451,8 @@ namespace Smash4Online::Detail
 			std::lock_guard lk(g_mtx);
 			if (!g_pendingForceLaunchGuest.exchange(false, std::memory_order_acq_rel))
 				return PoyoBridge::GuestHookAction::RunOriginal;
+			g_onCssLive = false;
+			BumpFilterSnapEpoch();
 			sceneThis = g_seqSceneThis;
 			setupCopy = g_activeSetup;
 		}
@@ -579,6 +581,8 @@ namespace Smash4Online::Detail
 			int localMatchSlot = 0;
 			{
 				std::lock_guard lk(g_mtx);
+				g_onCssLive = false;
+				BumpFilterSnapEpoch();
 				setupCopy = g_activeSetup;
 				if (g_hasActiveHandover && g_activeHandover.localSlot >= 0 && g_activeHandover.localSlot < 8)
 					localMatchSlot = g_activeHandover.localSlot;
@@ -650,6 +654,11 @@ namespace Smash4Online::Detail
 			g_matchCtrlThis.store(0u, std::memory_order_release);
 		g_liveMatchFrameCached.store(0u, std::memory_order_release);
 		g_inMeleeScene.store(true, std::memory_order_release);
+		{
+			std::lock_guard lk(g_mtx);
+			g_onCssLive = false;
+			BumpFilterSnapEpoch();
+		}
 		if (g_state.load(std::memory_order_relaxed) == State::LaunchingMatch)
 		{
 			bool deferToUnpaused = false;
@@ -718,31 +727,40 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookUpdateResult(PoyoBridge::GuestHookContext&, void*) noexcept
 	{
-		const State st = g_state.load(std::memory_order_relaxed);
-		if (st == State::InMatchRollback || st == State::ReturningToCss)
+		const MatchLifecyclePhase phase = GetMatchLifecyclePhase();
+		if (phase == MatchLifecyclePhase::InMatchActive ||
+		    phase == MatchLifecyclePhase::MatchEndedPendingExit ||
+		    phase == MatchLifecyclePhase::ReturningToCss)
 		{
 			bool autoSkip = false;
 			bool startNet = false;
+			bool saltyRunback = false;
 			{
 				std::lock_guard lk(g_mtx);
 				autoSkip = g_activeSetup.autoSkipResults;
 				startNet = g_activeSetup.startNetSession;
+				saltyRunback = g_activeSetup.saltyRunback;
+			}
+			// Detach network rollback BEFORE the autoSkip early-return so both auto-skip and
+			// manual Results paths cleanly disconnect before peers finish onExitResult (~310-400ms tail),
+			// eliminating false Doubles / 1v1 post-game "Opponent disconnected" banners.
+			if ((phase == MatchLifecyclePhase::InMatchActive || phase == MatchLifecyclePhase::MatchEndedPendingExit) &&
+			    startNet && !saltyRunback && !g_abortingToCss.load(std::memory_order_relaxed))
+			{
+				g_pendingResultsNetDetach.store(true, std::memory_order_release);
 			}
 			if (autoSkip || g_abortingToCss.load(std::memory_order_relaxed))
 				return PoyoBridge::GuestHookAction::Return;
-			// Phase (f): When viewing the Results screen locally (autoSkipResults == false),
-			// detach network rollback cleanly so a peer exiting/hard-killing on Results never
-			// stalls or force-aborts the surviving peer.
-			if (st == State::InMatchRollback && startNet)
-				g_pendingResultsNetDetach.store(true, std::memory_order_release);
 		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
 	PoyoBridge::GuestHookAction HookIsResultFinished(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
-		const State st = g_state.load(std::memory_order_relaxed);
-		if (st == State::InMatchRollback || st == State::ReturningToCss)
+		const MatchLifecyclePhase phase = GetMatchLifecyclePhase();
+		if (phase == MatchLifecyclePhase::InMatchActive ||
+		    phase == MatchLifecyclePhase::MatchEndedPendingExit ||
+		    phase == MatchLifecyclePhase::ReturningToCss)
 		{
 			std::lock_guard lk(g_mtx);
 			if (g_activeSetup.autoSkipResults || g_abortingToCss.load(std::memory_order_relaxed))
@@ -873,7 +891,7 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
-	PoyoBridge::GuestHookAction HookPushCss(PoyoBridge::GuestHookContext&, void*) noexcept
+	PoyoBridge::GuestHookAction HookPushCss(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		if (g_state.load(std::memory_order_acquire) != State::InMatchRollback)
 			g_matchCtrlThis.store(0u, std::memory_order_release);
@@ -928,8 +946,10 @@ namespace Smash4Online::Detail
 		}
 		if (isOnlineCss)
 			ApplyOnlineCssRulesAndAutoJoin(true);
-		if (g_state.load(std::memory_order_relaxed) == State::ReturningToCss)
+		if (GetMatchLifecyclePhase() == MatchLifecyclePhase::ReturningToCss)
 		{
+			// Guarantee FadeManager is never left faded out (solid white from 0x02FC6300 LRAS abort) on CSS entry.
+			ClearStuckFadeOutIfNeeded(ctx);
 			// Restore remembered local player CSS selection on return to local CSS.
 			int retSlot = 0;
 			bool inRoomNow = false;
@@ -974,8 +994,8 @@ namespace Smash4Online::Detail
 				g_roomLocalReady = false;
 				g_finalizeWinnerSeen = false;
 				g_matchEndedSeen = false;
+				TransitionPhaseLocked(MatchLifecyclePhase::CssInteractive, ExitDisposition::None);
 			}
-			g_state.store(State::LocalCssIdle, std::memory_order_release);
 			cemuLog_log(LogType::Force, "[Smash4Online] Native return complete: PushCSS entered (state -> local_css_idle)");
 			if (isOnlineCss)
 				UpdateOnlineCssMsbtOverrides();
@@ -1554,7 +1574,7 @@ namespace Smash4Online
 		g_wifiHiddenBtnMask.store(0u, std::memory_order_release);
 		g_eligible.store(true, std::memory_order_release);
 		g_enabled.store(true, std::memory_order_release);
-		g_state.store(State::Booting, std::memory_order_release);
+		TransitionPhase(MatchLifecyclePhase::Booting);
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
 			ForGloryOnline::CoreBackend::SetActive(true);

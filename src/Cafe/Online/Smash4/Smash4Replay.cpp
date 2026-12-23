@@ -1,4 +1,5 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include <cmath>
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
@@ -203,7 +204,8 @@ namespace Smash4Online
 		bool DeserializeMatchSetupJson(const std::string& json, MatchSetup& out, uint8_t& gcMaskOut)
 		{
 			picojson::value v;
-			if (!picojson::parse(v, json).empty() || !v.is<picojson::object>())
+			if (!ForGloryOnline::Hygiene::ValidateJsonNestingDepth(json) ||
+			    !picojson::parse(v, json).empty() || !v.is<picojson::object>())
 				return false;
 			const auto& o = v.get<picojson::object>();
 			auto safeInt = [](double raw, int lo, int hi, int fallback) noexcept -> int {

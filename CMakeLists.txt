@@ -421,6 +421,7 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 	add_executable(CemuBellaForGloryIntegrationTest
 		tests/bella_forglory_integration_test.cpp
 		src/Cafe/Online/BrawlOnlineCoreAdapter.cpp
+		src/Cafe/Online/Smash4/Smash4Persistence.cpp
 		src/Cafe/Online/ForGlory/CoreBackendMmSocket.cpp
 		src/Cafe/Online/ForGlory/CoreBackendNatTraversal.cpp
 		src/Cafe/Online/ForGlory/CoreBackendTransport.cpp

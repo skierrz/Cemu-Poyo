@@ -113,6 +113,37 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
+	void ClearStuckFadeOutIfNeeded(PoyoBridge::GuestHookContext& ctx) noexcept
+	{
+		// USA v304 FadeManager singleton (0x102F704C) & StartFadeInImmediate (0x03023AE8):
+		// MeleePause::State_LrasDone (0x02FC6300) fades to ColorPreset1 RGBA(1,1,1,1) SOLID WHITE
+		// (+0x00 active != 0 or +0x08 state == 1). Reset immediately on SceneReplace / PushCSS
+		// so an aborted or forced return can never leave the screen stuck solid white.
+		constexpr uint32_t kVaFadeManagerPtr = 0x102F704Cu;
+		constexpr uint32_t kVaFadeManagerFadeInImmediate = 0x03023AE8u;
+		if (!memory_isAddressRangeAccessible(kVaFadeManagerPtr, 4u))
+			return;
+		const uint32_t fadeMgr = ReadBE32(kVaFadeManagerPtr);
+		if (fadeMgr < 0x10000000u || !memory_isAddressRangeAccessible(fadeMgr, 12u))
+			return;
+		const uint8_t active = ReadU8(fadeMgr + 0u);
+		const uint32_t state = ReadBE32(fadeMgr + 8u);
+		if (active != 0u || state == 1u)
+		{
+			const uint32_t sr3 = ctx.gpr[3];
+			const uint32_t sr4 = ctx.gpr[4];
+			const uint32_t sr5 = ctx.gpr[5];
+			const uint32_t sr6 = ctx.gpr[6];
+			PoyoBridge::CallGuest(ctx, kVaFadeManagerFadeInImmediate, fadeMgr);
+			ctx.gpr[3] = sr3;
+			ctx.gpr[4] = sr4;
+			ctx.gpr[5] = sr5;
+			ctx.gpr[6] = sr6;
+			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Cleared stuck FadeManager fade-out (mgr=0x{:08x} active={} state={})",
+				fadeMgr, static_cast<unsigned>(active), state);
+		}
+	}
+
 	bool TryConsumePendingSceneReplace(PoyoBridge::GuestHookContext& ctx) noexcept
 	{
 		const uint32_t peekVa = g_pendingReplaceSceneNameVa.load(std::memory_order_acquire);
@@ -179,6 +210,7 @@ namespace Smash4Online::Detail
 			PoyoBridge::CallGuest(ctx, kVaSceneManagerReplaceScene, mgr, sceneReqVa);
 			if (g_hasMenuTearDown && curScene == "MenuButtonSequenceScene")
 				PoyoBridge::CallGuest(ctx, kVaMenuTearDown);
+			ClearStuckFadeOutIfNeeded(ctx);
 			ctx.gpr[3] = savedR3;
 			ctx.gpr[4] = savedR4;
 			return true;

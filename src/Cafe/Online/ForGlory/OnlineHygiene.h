@@ -10,12 +10,14 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -1033,5 +1035,98 @@ namespace ForGloryOnline::Hygiene
 				++len;
 			peerTagOut.assign(pktTag, len);
 		}
+	}
+
+	// =========================================================================
+	// 5. Untrusted JSON Nesting-Depth & Float-to-Int Overflow Guards
+	// =========================================================================
+	// picojson parses arrays/objects recursively; a 4 KiB "[[[[..." payload overflows
+	// the Windows 1 MiB stack (0xC0000005). Bound size and structural nesting before
+	// invoking picojson::parse on any disk, replay, IPC, or HTTP JSON payload.
+
+	inline constexpr size_t kDefaultMaxJsonNestingDepth = 64u;
+	inline constexpr size_t kDefaultMaxJsonBytes = 1024u * 1024u;
+
+	inline bool ValidateJsonNestingDepth(std::string_view json,
+	                                     size_t maxDepth = kDefaultMaxJsonNestingDepth,
+	                                     size_t maxBytes = kDefaultMaxJsonBytes) noexcept
+	{
+		if (json.empty() || json.size() > maxBytes)
+			return false;
+		size_t depth = 0u;
+		bool inString = false;
+		bool escaped = false;
+		for (const char ch : json)
+		{
+			if (inString)
+			{
+				if (escaped)
+				{
+					escaped = false;
+				}
+				else if (ch == '\\')
+				{
+					escaped = true;
+				}
+				else if (ch == '"')
+				{
+					inString = false;
+				}
+				continue;
+			}
+			if (ch == '"')
+			{
+				inString = true;
+				continue;
+			}
+			if (ch == '{' || ch == '[')
+			{
+				if (++depth > maxDepth)
+					return false;
+			}
+			else if (ch == '}' || ch == ']')
+			{
+				if (depth == 0u)
+					return false;
+				--depth;
+			}
+		}
+		return !inString && depth == 0u;
+	}
+
+	// Clamps any finite IEEE-754 double safely into int64_t range without UB.
+	inline bool TryDoubleToInt64Clamped(double raw, int64_t& out) noexcept
+	{
+		if (!std::isfinite(raw))
+			return false;
+		constexpr double kMinI64 = -9223372036854775808.0;       // -2^63 (exact in IEEE-754 double)
+		constexpr double kMaxI64Exact = 9223372036854774784.0;  // 2^63 - 1024 (largest double < 2^63)
+		if (raw <= kMinI64)
+		{
+			out = std::numeric_limits<int64_t>::min();
+			return true;
+		}
+		if (raw >= kMaxI64Exact)
+		{
+			out = std::numeric_limits<int64_t>::max();
+			return true;
+		}
+		out = static_cast<int64_t>(raw);
+		return true;
+	}
+
+	// Checks finiteness, int range, and integral value BEFORE casting double -> int (zero UB).
+	inline bool TryDoubleToExactInt(double raw, int& out) noexcept
+	{
+		if (!std::isfinite(raw))
+			return false;
+		constexpr double kMinInt = static_cast<double>(std::numeric_limits<int>::min());
+		constexpr double kMaxInt = static_cast<double>(std::numeric_limits<int>::max());
+		if (raw < kMinInt || raw > kMaxInt)
+			return false;
+		if (std::trunc(raw) != raw)
+			return false;
+		out = static_cast<int>(raw);
+		return true;
 	}
 } // namespace ForGloryOnline::Hygiene

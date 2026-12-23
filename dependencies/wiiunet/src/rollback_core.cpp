@@ -1133,6 +1133,28 @@ void RollbackSession::reset(const SessionConfig& cfg) noexcept {
     }
 }
 
+bool RollbackSession::set_local_delay_before_start(int delay) noexcept {
+    if (current_frame_ > 0 || last_local_submitted_frame_ >= cfg_.local_delay) {
+        return false;
+    }
+    const int clamped = std::clamp(delay, 0, kMaxLocalDelay);
+    if (clamped == cfg_.local_delay) {
+        return true;
+    }
+    cfg_.local_delay = clamped;
+    PeerState& local = storage_->peers[static_cast<size_t>(cfg_.local_slot)];
+    for (auto& slot : local.confirmed) {
+        slot = InputSlot{};
+    }
+    local.last_confirmed_frame = -1;
+    last_local_submitted_frame_ = -1;
+    for (int f = 0; f < cfg_.local_delay; ++f) {
+        store_confirmed_input(local, f, neutral_input());
+        last_local_submitted_frame_ = f;
+    }
+    return true;
+}
+
 void RollbackSession::set_peer_capabilities(int slot, uint8_t caps) noexcept {
     if (slot < 0 || slot >= cfg_.num_players || slot == cfg_.local_slot) return;
     storage_->peers[static_cast<size_t>(slot)].capabilities = static_cast<uint8_t>(caps & kWireCapAll);
@@ -2059,13 +2081,15 @@ bool RollbackSession::process_decoded_packet(const WirePacket& pkt, uint64_t now
         if (clamped_ack > peer.last_acked_by_peer) {
             peer.last_acked_by_peer = clamped_ack;
         }
-        peer.last_remote_adv_q8 = pkt.remote_adv_q8;
-        peer.has_remote_adv = true;
-        peer.last_remote_adv_us = now_us;
-        if (cfg_.num_players >= 3 && peer.last_confirmed_frame >= 0 && !last_step_stalled_) {
-            const float local_adv = effective_local_advantage(peer, now_us);
-            const float remote_adv = static_cast<float>(peer.last_remote_adv_q8) / 256.0f;
-            peer.advantage.push((local_adv - remote_adv) * 0.5f);
+        if (pkt.remote_adv_q8 != kRemoteAdvOmitted) {
+            peer.last_remote_adv_q8 = pkt.remote_adv_q8;
+            peer.has_remote_adv = true;
+            peer.last_remote_adv_us = now_us;
+            if (cfg_.num_players >= 3 && peer.last_confirmed_frame >= 0 && !last_step_stalled_) {
+                const float local_adv = effective_local_advantage(peer, now_us);
+                const float remote_adv = static_cast<float>(peer.last_remote_adv_q8) / 256.0f;
+                peer.advantage.push((local_adv - remote_adv) * 0.5f);
+            }
         }
         return true;
     }
@@ -2156,6 +2180,13 @@ bool RollbackSession::process_decoded_packet(const WirePacket& pkt, uint64_t now
         return true;
     }
     case PacketType::kPing: {
+        // Rate-limit kPong replies per peer (>= 20 ms spacing -> max 50 Hz) to block ping-flood amplification.
+        constexpr uint64_t kMinPongTxSpacingUs = 20'000ull;
+        if (peer.last_pong_tx_us != 0u && now_us >= peer.last_pong_tx_us &&
+            (now_us - peer.last_pong_tx_us) < kMinPongTxSpacingUs) {
+            return true;
+        }
+        peer.last_pong_tx_us = now_us;
         WirePacket pong{};
         pong.type = PacketType::kPong;
         pong.session_id = cfg_.session_id;
@@ -2328,8 +2359,8 @@ bool RollbackSession::process_decoded_packet(const WirePacket& pkt, uint64_t now
         // If first_frame > last_confirmed_frame + 1 (gap), buffer out-of-order tail inputs
         // without advancing last_confirmed_frame across unpopulated gap slots.
         if (pkt.input_count > 0 && pkt.latest_frame >= 0) {
-            const int64_t first_frame = latest64 - static_cast<int64_t>(pkt.input_count) + 1ll;
-            const int64_t next_expected = static_cast<int64_t>(dropped.last_confirmed_frame) + 1ll;
+            const int64_t first_frame = latest64 - static_cast<int64_t>(pkt.input_count) + int64_t{1};
+            const int64_t next_expected = static_cast<int64_t>(dropped.last_confirmed_frame) + int64_t{1};
             const int64_t ingest_end = std::min(latest64, ring_limit);
             if (first_frame <= next_expected) {
                 for (int64_t f = next_expected; f <= ingest_end; ++f) {
@@ -2340,7 +2371,7 @@ bool RollbackSession::process_decoded_packet(const WirePacket& pkt, uint64_t now
                 drain_pending_claim_inputs(dropped, static_cast<int>(pkt.dropped_slot));
             } else {
                 const int64_t max_buf_frame =
-                    std::min(ring_limit, next_expected + static_cast<int64_t>(kInputHistoryCapacity) - 1ll);
+                    std::min(ring_limit, next_expected + static_cast<int64_t>(kInputHistoryCapacity) - int64_t{1});
                 const int64_t end_f = std::min(latest64, max_buf_frame);
                 for (int64_t f = first_frame; f <= end_f; ++f) {
                     const size_t idx = static_cast<size_t>(f - first_frame);

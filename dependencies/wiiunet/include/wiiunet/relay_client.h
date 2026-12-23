@@ -237,12 +237,12 @@ struct RelayConfig {
     int num_players = 2;
 
     RelayPolicy policy = RelayPolicy::kAuto;
-    uint32_t direct_prefer_ms = 1200;           // In kAuto, hold kUnconnected up to this window so 180-300ms WAN direct punches succeed before relay fallback
+    uint32_t direct_prefer_ms = 3500;           // In kAuto, hold kUnconnected up to this window so asymmetric PC load skew (desktop vs laptop) + WAN direct punches succeed before relay fallback
     uint32_t direct_failover_quiet_ms = 1500;   // In kAuto, fail over to warm regional relay if direct path goes silent > this window (>1000ms IPv4->IPv6 failover)
     uint32_t punch_timeout_ms = 2500;
     uint32_t upgrade_punch_initial_ms = 500;    // Mid-match background upgrade punch initial interval (doubles up to upgrade_punch_max_ms)
     uint32_t upgrade_punch_max_ms = 10000;      // Mid-match background upgrade punch max backoff interval
-    uint32_t direct_rtt_hysteresis_ms = 3;      // Require direct RTT + hysteresis <= end-to-end relayed RTT before mid-match Relay->Direct hot-swap
+    uint32_t direct_rtt_hysteresis_ms = 5;      // Prefer Direct P2P on ties/near-ties: allow upgrade whenever direct RTT <= relayed e2e RTT + margin
     uint32_t direct_reupgrade_cooldown_ms = 1500; // Anti-flap cooldown after a direct blackout failover before re-upgrading to direct
     uint32_t ipv4_first_ms = 2000;
     bool enable_low_ttl_opener = true;          // IP_TTL=2 router pinhole opener (disabled on loopback/relay-only)
@@ -310,6 +310,17 @@ public:
 
     RelayClient(const RelayClient&) = delete;
     RelayClient& operator=(const RelayClient&) = delete;
+
+    // Pure symmetric Direct-over-Relay route decision helper (unit-testable).
+    // Never estimates 2-leg relay RTT from 1-leg RTT; when relayed_e2e_rtt_us == 0,
+    // allows direct upgrade immediately, and prefers Direct P2P on ties/near-ties.
+    static bool should_prefer_direct_over_relay(uint64_t direct_rtt_us,
+                                                uint64_t relayed_e2e_rtt_us,
+                                                uint32_t direct_prefer_margin_ms = 5u) noexcept {
+        if (direct_rtt_us == 0u || relayed_e2e_rtt_us == 0u) return true;
+        const uint64_t margin_us = uint64_t(direct_prefer_margin_ms) * 1000ull;
+        return direct_rtt_us <= (relayed_e2e_rtt_us + margin_us);
+    }
 
     // Opens the external UDP socket and allocates one local loopback UDP bridge
     // socket (127.0.0.1:ephemeral) per remote peer slot.

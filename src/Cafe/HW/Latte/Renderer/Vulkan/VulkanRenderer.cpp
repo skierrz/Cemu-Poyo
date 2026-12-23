@@ -3168,22 +3168,23 @@ void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 
 	while (true)
 	{
-		if (m_destructionRequested)
-			return;
-		m_pipeline_cache_semaphore.wait();
-		if (m_destructionRequested)
-			return;
-		for (sint32 i = 0; i < 15 * 4; i++)
+		if (!m_destructionRequested)
+			m_pipeline_cache_semaphore.wait();
+		const bool shuttingDown = m_destructionRequested;
+		if (!shuttingDown)
 		{
-			if (m_destructionRequested)
-				return;
-			std::this_thread::sleep_for(std::chrono::milliseconds(250));
+			for (sint32 i = 0; i < 15 * 4; i++)
+			{
+				if (m_destructionRequested)
+					break;
+				std::this_thread::sleep_for(std::chrono::milliseconds(250));
+			}
 		}
 
 		// always prioritize the compiler threads over this thread
 		// avoid calling stalling lock() since it will block other threads from entering even when the lock is currently held in shared mode
 		while (!m_pipeline_cache_save_mutex.try_lock())
-			std::this_thread::sleep_for(std::chrono::milliseconds(250));
+			std::this_thread::sleep_for(std::chrono::milliseconds(m_destructionRequested ? 10 : 250));
 
 		size_t size = 0;
 		VkResult res = vkGetPipelineCacheData(m_logicalDevice, m_pipeline_cache, &size, nullptr);
@@ -3258,6 +3259,8 @@ void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 			m_pipeline_cache_semaphore.reset();
 			m_pipeline_cache_save_mutex.unlock();
 		}
+		if (shuttingDown || m_destructionRequested)
+			return;
 	}
 }
 

@@ -1429,10 +1429,17 @@ namespace Smash4Online::Detail
 
 		g_recordedResultForGame = gameNum;
 		g_lastMatchResult = mr;
+		// Clear any race-latched disconnect / LRAS timers the instant a non-Sudden-Death result latches.
+		g_peerDisconnectedLatched = false;
+		g_disconnectCountdownFrames = 0;
+		g_lrasHoldFrames = 0;
 
 		const bool validWinner = (mr.winnerSlot < 8u);
 		if (validWinner)
 			g_setWins[mr.winnerSlot]++;
+
+		g_pendingBo3NextGame = false;
+		g_pendingClearHandoverOnReturn = true;
 
 		if (g_activeSetup.rankedMode && validWinner && BrawlOnlineCore::IsAvailable() && g_coreInited)
 		{
@@ -1495,6 +1502,13 @@ namespace Smash4Online::Detail
 #endif
 			}
 		}
+
+		// Atomically enter MatchEndedPendingExit with explicit ExitDisposition so post-game
+		// disconnect banners, LRAS aborts, and stale handovers are permanently suppressed for this game.
+		const ExitDisposition exitDisp =
+			ComputeExitDisposition(g_pendingBo3NextGame, g_activeSetup.saltyRunback, false);
+		if (GetMatchLifecyclePhase() == MatchLifecyclePhase::InMatchActive)
+			TransitionPhaseLocked(MatchLifecyclePhase::MatchEndedPendingExit, exitDisp);
 
 		cemuLog_log(LogType::Force,
 			"[Smash4Online] MatchResult game={} winnerSlot={} teams={} numWinners={} setWins=[{},{}] ranked={} bo3Next={} stage={}",

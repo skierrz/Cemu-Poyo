@@ -1,4 +1,5 @@
 #include "Cafe/Online/Smash4/Smash4Persistence.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 
 #include <picojson.h>
 
@@ -166,7 +167,8 @@ namespace Smash4Persistence
                 return false;
 
             picojson::value root;
-            if (!picojson::parse(root, contents).empty() || !root.is<picojson::object>())
+            if (!ForGloryOnline::Hygiene::ValidateJsonNestingDepth(contents) ||
+                !picojson::parse(root, contents).empty() || !root.is<picojson::object>())
                 return false;
 
             const auto& obj = root.get<picojson::object>();
@@ -217,7 +219,8 @@ namespace Smash4Persistence
                 return {};
 
             picojson::value root;
-            if (!picojson::parse(root, contents).empty() || !root.is<picojson::array>())
+            if (!ForGloryOnline::Hygiene::ValidateJsonNestingDepth(contents) ||
+                !picojson::parse(root, contents).empty() || !root.is<picojson::array>())
                 return {};
 
             struct Entry
@@ -246,8 +249,8 @@ namespace Smash4Persistence
                 e.code = NormalizeCode(codeVal->get<std::string>());
                 if (e.code.empty())
                     continue;
-                if (timeVal && timeVal->is<double>() && std::isfinite(timeVal->get<double>()))
-                    e.lastPlayed = static_cast<int64_t>(timeVal->get<double>());
+                if (timeVal && timeVal->is<double>())
+                    (void)ForGloryOnline::Hygiene::TryDoubleToInt64Clamped(timeVal->get<double>(), e.lastPlayed);
                 entries.push_back(std::move(e));
             }
 

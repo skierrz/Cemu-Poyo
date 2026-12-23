@@ -304,7 +304,8 @@ namespace ForGloryOnline::CoreBackend
 						if (!resp.transport_ok || resp.http_status < 200 || resp.http_status >= 300 || resp.body.empty())
 							return;
 						picojson::value v;
-						if (!picojson::parse(v, resp.body).empty() || !v.is<picojson::object>())
+						if (!Hygiene::ValidateJsonNestingDepth(resp.body) ||
+						    !picojson::parse(v, resp.body).empty() || !v.is<picojson::object>())
 							return;
 						const auto& o = v.get<picojson::object>();
 						const auto itSettled = o.find("settled");
@@ -351,7 +352,8 @@ namespace ForGloryOnline::CoreBackend
 					return;
 				}
 				picojson::value v;
-				if (!picojson::parse(v, resp.body).empty() || !v.is<picojson::object>())
+				if (!Hygiene::ValidateJsonNestingDepth(resp.body) ||
+				    !picojson::parse(v, resp.body).empty() || !v.is<picojson::object>())
 					return;
 				const auto& o = v.get<picojson::object>();
 				std::string status;
@@ -1640,12 +1642,15 @@ namespace ForGloryOnline::CoreBackend
 		if (!meta.setupJson.empty())
 		{
 			picojson::value sv;
-			if (picojson::parse(sv, meta.setupJson).empty() && sv.is<picojson::object>())
+			if (Hygiene::ValidateJsonNestingDepth(meta.setupJson) &&
+			    picojson::parse(sv, meta.setupJson).empty() && sv.is<picojson::object>())
 			{
 				const auto& o = sv.get<picojson::object>();
 				auto num = [&](const char* k, double d) -> double {
 					auto it = o.find(k);
-					return (it != o.end() && it->second.is<double>()) ? it->second.get<double>() : d;
+					return (it != o.end() && it->second.is<double>() && std::isfinite(it->second.get<double>()))
+						? it->second.get<double>()
+						: d;
 				};
 				auto bl = [&](const char* k, bool d) -> bool {
 					auto it = o.find(k);
@@ -1653,8 +1658,8 @@ namespace ForGloryOnline::CoreBackend
 				};
 				smash4_online::MatchSetupPacket ms{};
 				ms.mode = smash4_online::kMatchModeDirect;
-				ms.stage_id = static_cast<uint16_t>(num("stageId", 1.0));
-				ms.stage_form = static_cast<uint8_t>(num("stageForm", 0.0));
+				ms.stage_id = static_cast<uint16_t>(std::clamp(num("stageId", 1.0), 0.0, 65535.0));
+				ms.stage_form = static_cast<uint8_t>(std::clamp(num("stageForm", 0.0), 0.0, 255.0));
 				ms.stock_count = static_cast<uint8_t>(std::clamp(num("stockCount", 2.0), 1.0, 99.0));
 				ms.time_seconds = static_cast<uint16_t>(std::clamp(num("timeMinutes", 6.0), 0.0, 99.0) * 60.0);
 				ms.ruleset_bits = smash4_online::kRuleSkipResults;

@@ -140,20 +140,7 @@ namespace ForGloryOnline::CoreBackend
 			m_cfg.localSlot = static_cast<int>(plan.local_slot);
 			m_cfg.numPlayers = std::clamp<int>(plan.num_players, 2, wiiunet::kMaxPlayers);
 			m_lastMmDefaultDelay = std::clamp<int>(plan.input_delay, kMinInputDelayFrames, kMaxInputDelayFrames);
-			const float liveRtt = SampleLivePeerRttMsLocked();
-			if (liveRtt > 0.0f && std::isfinite(liveRtt))
-				m_lastMeasuredPeerRttMs = liveRtt;
 			m_autoDelayAppliedForMatch = false;
-			if (m_userDelayOverridden)
-			{
-				m_cfg.localDelay = std::clamp<int>(m_userOverrideDelayFrames, kMinInputDelayFrames, kMaxInputDelayFrames);
-			}
-			else
-			{
-				m_cfg.localDelay = ComputeEffectiveLocalDelay(
-					m_delayPolicy.mode, m_delayPolicy.profile, m_delayPolicy.fixedFrames,
-					m_lastMeasuredPeerRttMs, m_lastMmDefaultDelay);
-			}
 			m_cfg.maxRollback = std::clamp<int>(plan.max_rollback, 1, 12);
 			m_cfg.gcMode = (gcSlotMask != 0u);
 			m_cfg.disconnectTimeoutUs = 7'000'000ull;
@@ -223,6 +210,27 @@ namespace ForGloryOnline::CoreBackend
 						tgt.external_port = peer.direct_port;
 					}
 				}
+			}
+
+			// Seed RTT from live link or per-peer CSS rematch / S4PG cache (never 0ms or 1-leg relay).
+			const float liveRtt = SampleLivePeerRttMsLocked();
+			const float cachedRtt = LookupCachedPeerRttLocked();
+			if (liveRtt > 0.0f && std::isfinite(liveRtt))
+				m_lastMeasuredPeerRttMs = liveRtt;
+			else if (cachedRtt > 0.0f && std::isfinite(cachedRtt))
+				m_lastMeasuredPeerRttMs = cachedRtt;
+			else
+				m_lastMeasuredPeerRttMs = 0.0f;
+
+			if (m_userDelayOverridden)
+			{
+				m_cfg.localDelay = std::clamp<int>(m_userOverrideDelayFrames, kMinInputDelayFrames, kMaxInputDelayFrames);
+			}
+			else
+			{
+				m_cfg.localDelay = ComputeEffectiveLocalDelay(
+					m_delayPolicy.mode, m_delayPolicy.profile, m_delayPolicy.fixedFrames,
+					m_lastMeasuredPeerRttMs, m_lastMmDefaultDelay);
 			}
 
 			const smash4_online::MatchAssignment* matchingAssignment =
@@ -445,8 +453,36 @@ namespace ForGloryOnline::CoreBackend
 				EmitLog("WiiuNet pre-match connect failed: " + err);
 				return false;
 			}
+			// Measure real 2-leg peer RTT right after handshake (BEFORE Frame 0 starts!)
+			// so Auto Input Delay locks to the true ping curve (e.g. 3f at 110ms) instead of 1f!
+			const float preMatchRtt = m_adapter.MeasurePreMatchRttMs(250u);
+			int appliedDelay = cfgCopy.localDelay;
+			float appliedRtt = 0.0f;
+			bool logAutoDelay = false;
+			AutoDelayProfile appliedProfile = AutoDelayProfile::Normal;
 			{
 				std::lock_guard lk(m_mtx);
+				if (preMatchRtt > 0.0f && std::isfinite(preMatchRtt))
+				{
+					m_lastMeasuredPeerRttMs = preMatchRtt;
+					CachePeerRttLocked(preMatchRtt);
+				}
+				const float effectiveRtt =
+					(m_lastMeasuredPeerRttMs > 0.0f && std::isfinite(m_lastMeasuredPeerRttMs))
+						? m_lastMeasuredPeerRttMs
+						: LookupCachedPeerRttLocked();
+				if (effectiveRtt > 0.0f)
+				{
+					const int beforeDelay = m_cfg.localDelay;
+					ApplyAutoDelayIfReadyLocked(effectiveRtt);
+					if (!m_userDelayOverridden && m_delayPolicy.mode == DelayMode::Auto)
+					{
+						appliedDelay = m_cfg.localDelay;
+						appliedRtt = effectiveRtt;
+						appliedProfile = m_delayPolicy.profile;
+						logAutoDelay = (m_cfg.localDelay != beforeDelay || m_autoDelayAppliedForMatch);
+					}
+				}
 				if (!m_cfg.relayOnly)
 				{
 					for (int s = 0; s < m_cfg.numPlayers && s < wiiunet::kMaxPlayers; ++s)
@@ -465,6 +501,14 @@ namespace ForGloryOnline::CoreBackend
 					}
 				}
 			}
+			if (logAutoDelay)
+			{
+				char buf[192]{};
+				std::snprintf(buf, sizeof(buf),
+					"[4GloryNet] Auto input delay resolved pre-Frame-0: delay=%df (rtt=%.1fms, profile=%s)",
+					appliedDelay, static_cast<double>(appliedRtt), AutoDelayProfileName(appliedProfile));
+				EmitLog(buf);
+			}
 			m_savedFrame0 = false;
 			ResetChecksumRing();
 			MaybeEmitRouteDiagnostic(m_adapter, cfgCopy, PeerRttMs());
@@ -475,6 +519,12 @@ namespace ForGloryOnline::CoreBackend
 		{
 			std::lock_guard lk(m_mtx);
 			RecordDirectConnectOutcomesLocked(/*allowFailureOnElapsed=*/false);
+			// Persist final live peer RTT into m_peerRttCacheByKey for CSS rematches before shutdown!
+			const float liveRtt = SampleLivePeerRttMsLocked();
+			if (liveRtt > 0.0f && std::isfinite(liveRtt))
+				CachePeerRttLocked(liveRtt);
+			else if (m_lastMeasuredPeerRttMs > 0.0f && std::isfinite(m_lastMeasuredPeerRttMs))
+				CachePeerRttLocked(m_lastMeasuredPeerRttMs);
 			m_lastMeasuredPeerRttMs = 0.0f;
 			m_autoDelayAppliedForMatch = false;
 			m_configured.store(false, std::memory_order_release);
@@ -482,6 +532,16 @@ namespace ForGloryOnline::CoreBackend
 			ResetChecksumRing();
 			g_routeLogTracker.Reset();
 			m_adapter.Shutdown();
+		}
+
+		void WiiuNetCoreTransport::NoteMeasuredPeerRttMs(const std::string& peerKey, float rttMs) noexcept
+		{
+			if (peerKey.empty() || !(rttMs > 0.0f) || !std::isfinite(rttMs))
+				return;
+			std::lock_guard lk(m_mtx);
+			if (m_peerRttCacheByKey.size() >= 64u && m_peerRttCacheByKey.find(peerKey) == m_peerRttCacheByKey.end())
+				m_peerRttCacheByKey.erase(m_peerRttCacheByKey.begin());
+			m_peerRttCacheByKey[peerKey] = std::clamp(rttMs, 1.0f, 1000.0f);
 		}
 
 		void WiiuNetCoreTransport::SetLocalAppBlob(const uint8_t* data, size_t len) noexcept
@@ -707,6 +767,18 @@ namespace ForGloryOnline::CoreBackend
 					}
 					if (!ResetForNextMatch(nextIdx, nextSeed, /*isSaltyRunback=*/true))
 						return false;
+				}
+				{
+					std::lock_guard lk(m_mtx);
+					const float liveRtt = SampleLivePeerRttMsLocked();
+					if (liveRtt > 0.0f && std::isfinite(liveRtt))
+					{
+						m_lastMeasuredPeerRttMs = liveRtt;
+						CachePeerRttLocked(liveRtt);
+					}
+					const float effRtt = (m_lastMeasuredPeerRttMs > 0.0f) ? m_lastMeasuredPeerRttMs : LookupCachedPeerRttLocked();
+					if (effRtt > 0.0f && !m_autoDelayAppliedForMatch)
+						ApplyAutoDelayIfReadyLocked(effRtt);
 				}
 				m_adapter.PreparePreservedTransportForFrame0();
 				return true;
@@ -948,6 +1020,60 @@ namespace ForGloryOnline::CoreBackend
 			return ns;
 		}
 
+		void WiiuNetCoreTransport::LogSummary() const
+		{
+			std::lock_guard lk(m_mtx);
+			const auto st = m_adapter.AdapterStats();
+			const auto sess = m_adapter.SessionStats();
+			const int peerSlot = PickPrimaryRemoteSlot(m_cfg);
+			const auto route = m_adapter.PeerRoute(peerSlot);
+			const char* routeName = "direct-udp";
+			if (m_adapter.RelayActive())
+			{
+				switch (route)
+				{
+				case wiiunet::RelayRouteKind::kDirectP2P:     routeName = "direct-v4"; break;
+				case wiiunet::RelayRouteKind::kDirectIPv6:    routeName = "direct-v6"; break;
+				case wiiunet::RelayRouteKind::kRegionalRelay: routeName = "relay"; break;
+				default:                                      routeName = "unconnected"; break;
+				}
+			}
+			float worstRtt = PeerRttMsLocked();
+			float worstJitter = 0.0f;
+			for (int i = 0; i < m_cfg.numPlayers && i < wiiunet::kMaxPlayers; ++i)
+			{
+				if (i == m_cfg.localSlot)
+					continue;
+				if (sess.peers[static_cast<size_t>(i)].jitter_ms > worstJitter &&
+				    std::isfinite(sess.peers[static_cast<size_t>(i)].jitter_ms))
+				{
+					worstJitter = sess.peers[static_cast<size_t>(i)].jitter_ms;
+				}
+			}
+			const double avgDepth = st.rollbacksTriggered
+				? (static_cast<double>(st.rollbackFramesTotal) / static_cast<double>(st.rollbacksTriggered))
+				: 0.0;
+			char buf[384]{};
+			std::snprintf(buf, sizeof(buf),
+				"[RollbackNet] P%d SUMMARY (4Glory/WiiuNet %dP route=%s): frames=%llu confirmed=%d delay=%df (%s) rtt=%.1fms jitter=%.1fms rollbacks=%llu (avgDepth=%.2f maxDepth=%llu) stalls=%llu desyncs=%llu peerFollowFrames=%llu tx=%llu rx=%llu",
+				m_cfg.localSlot, m_cfg.numPlayers, routeName,
+				static_cast<unsigned long long>(st.framesSimulated),
+				m_adapter.ConfirmedFrame(),
+				m_cfg.localDelay,
+				DelayModeName(m_delayPolicy.mode),
+				static_cast<double>(worstRtt),
+				static_cast<double>(worstJitter),
+				static_cast<unsigned long long>(st.rollbacksTriggered),
+				avgDepth,
+				static_cast<unsigned long long>(st.maxRollbackDepth),
+				static_cast<unsigned long long>(st.stallWaits),
+				static_cast<unsigned long long>(st.desyncsDetected),
+				static_cast<unsigned long long>(sess.followed_frames),
+				static_cast<unsigned long long>(st.packetsSent),
+				static_cast<unsigned long long>(st.packetsReceived));
+			EmitLog(buf);
+		}
+
 		void WiiuNetCoreTransport::RequestStop() noexcept
 		{
 			m_adapter.RequestStop();
@@ -972,19 +1098,55 @@ namespace ForGloryOnline::CoreBackend
 
 		float WiiuNetCoreTransport::SampleLivePeerRttMsLocked() const noexcept
 		{
-			if (!m_adapter.IsConnected())
-				return 0.0f;
-			const auto st = m_adapter.SessionStats();
-			float worstRtt = 0.0f;
-			for (int i = 0; i < wiiunet::kMaxPlayers; ++i)
+			return m_adapter.SampleVerifiedPeerRttMs();
+		}
+
+		float WiiuNetCoreTransport::LookupCachedPeerRttLocked() const noexcept
+		{
+			float worst = 0.0f;
+			for (int s = 0; s < m_cfg.numPlayers && s < wiiunet::kMaxPlayers; ++s)
 			{
-				if (i != m_cfg.localSlot && st.peers[i].connected &&
-				    st.peers[i].rtt_ms > 0.0f && std::isfinite(st.peers[i].rtt_ms))
-				{
-					worstRtt = std::max(worstRtt, st.peers[i].rtt_ms);
-				}
+				if (s == m_cfg.localSlot || m_remotePeerKeys[static_cast<size_t>(s)].empty())
+					continue;
+				const auto it = m_peerRttCacheByKey.find(m_remotePeerKeys[static_cast<size_t>(s)]);
+				if (it != m_peerRttCacheByKey.end() && it->second > 0.0f && std::isfinite(it->second))
+					worst = std::max(worst, it->second);
 			}
-			return worstRtt;
+			return worst;
+		}
+
+		void WiiuNetCoreTransport::CachePeerRttLocked(float rttMs) noexcept
+		{
+			if (!(rttMs > 0.0f) || !std::isfinite(rttMs))
+				return;
+			const float clamped = std::clamp(rttMs, 1.0f, 1000.0f);
+			for (int s = 0; s < m_cfg.numPlayers && s < wiiunet::kMaxPlayers; ++s)
+			{
+				if (s == m_cfg.localSlot)
+					continue;
+				const std::string& key = m_remotePeerKeys[static_cast<size_t>(s)];
+				if (key.empty())
+					continue;
+				if (m_peerRttCacheByKey.size() >= 64u && m_peerRttCacheByKey.find(key) == m_peerRttCacheByKey.end())
+					m_peerRttCacheByKey.erase(m_peerRttCacheByKey.begin());
+				m_peerRttCacheByKey[key] = clamped;
+			}
+		}
+
+		void WiiuNetCoreTransport::ApplyAutoDelayIfReadyLocked(float rttMs) noexcept
+		{
+			if (m_userDelayOverridden || m_delayPolicy.mode != DelayMode::Auto)
+				return;
+			if (!(rttMs > 0.0f) || !std::isfinite(rttMs))
+				return;
+			const int nextDelay = ComputeEffectiveLocalDelay(
+				DelayMode::Auto, m_delayPolicy.profile, m_delayPolicy.fixedFrames,
+				rttMs, m_lastMmDefaultDelay);
+			if (m_adapter.UpdateLocalDelayBeforeStart(nextDelay))
+			{
+				m_cfg.localDelay = nextDelay;
+				m_autoDelayAppliedForMatch = true;
+			}
 		}
 	} // namespace Detail
 
@@ -1159,5 +1321,10 @@ namespace ForGloryOnline::CoreBackend
 	void DisconnectWiiuNetHandover() noexcept
 	{
 		Detail::g_netHost.disconnect_handover();
+	}
+
+	void NoteMeasuredPeerRttMs(const std::string& peerKey, float rttMs) noexcept
+	{
+		Detail::g_transport.NoteMeasuredPeerRttMs(peerKey, rttMs);
 	}
 } // namespace ForGloryOnline::CoreBackend

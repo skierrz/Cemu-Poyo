@@ -275,7 +275,7 @@ namespace Smash4Online::Detail
 			{
 				cemuLog_log(LogType::Force, "[Smash4Online] Post-strike netplay configure failed: {}", *err);
 				BrawlOnlineCore::NotifyMatchSessionEnded();
-				g_state.store(State::LocalCssIdle, std::memory_order_release);
+				TransitionPhase(MatchLifecyclePhase::CssInteractive);
 				return;
 			}
 		}
@@ -696,7 +696,7 @@ namespace Smash4Online::Detail
 				if (IsForGloryMode())
 					ForGloryOnline::Extensions::ClearRankedSssSet();
 #endif
-				g_state.store(State::ReturningToCss, std::memory_order_release);
+				TransitionPhase(MatchLifecyclePhase::ReturningToCss, ExitDisposition::ReturnToCssClear);
 				cemuLog_log(LogType::Force, "[Smash4Online] Stage strike peer timeout (!myTurn, 0s + 3s grace) -> returning to CSS");
 				if (g_hasPopScene && seqThis >= 0x10000000u && memory_isAddressRangeAccessible(seqThis, 4u))
 				{
@@ -1099,7 +1099,7 @@ namespace Smash4Online
 		}
 		g_inOnlineStageStrike.store(true, std::memory_order_release);
 		g_sssLocksDirty.store(true, std::memory_order_release);
-		g_state.store(State::StageStriking, std::memory_order_release);
+		TransitionPhase(MatchLifecyclePhase::StageStriking);
 		g_pendingEnterStageSelect.store(true, std::memory_order_release);
 		cemuLog_log(LogType::Force, "[Smash4Online] EnterStageSelectForStrike (localPort={}, starters={}, counterpicks={}) -> armed State::StageStriking",
 			localPort, starters.size(), counterpicks.size());

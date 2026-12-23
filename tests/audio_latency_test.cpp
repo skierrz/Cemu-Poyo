@@ -1,5 +1,6 @@
 // Regression, discrete-event ax_out/WASAPI simulation, and randomized property tests
-// for AudioLatencyRing (bounded low-latency audio, alt-tab/stall recovery, de-click ramps).
+// for AudioLatencyRing (bounded low-latency audio, +/-0.5% 4-tap Catmull-Rom PI clock-skew
+// resampler, temporary 32 ms rollback burst cushion with ~5 s decay, alt-tab recovery, de-click ramps).
 
 #include "audio/AudioLatencyRing.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
@@ -219,7 +220,7 @@ struct RingSink
 
 void TestBootShaderStallAndAltTabRatchet()
 {
-	// Reproduces Clark's exact v0.3.2 log: 189 ms shader cache stall at boot + 3 alt-tab stalls (80-180 ms)
+	// Reproduces v0.3.2 log: 189 ms shader cache stall at boot + 3 alt-tab stalls (80-180 ms)
 	// + a 300 ms WASAPI reconfigure pause while FeedBlock keeps pushing.
 	AxOutSimConfig cfg{};
 	cfg.totalMs = 6000.0;
@@ -241,7 +242,7 @@ void TestBootShaderStallAndAltTabRatchet()
 	CHECK(legacyM.blocksDroppedByPush > 0);
 	REACHED("legacy_regression_reproduced");
 
-	// 2. Prove AudioLatencyRing strictly caps peak <= 48 ms and recovers to <= 32 ms immediately!
+	// 2. Prove AudioLatencyRing strictly caps peak <= 48 ms and recovers to <= 36 ms immediately!
 	RingSink fixed;
 	const AxOutSimMetrics fixedM = RunAxOutSimulation(cfg, fixed);
 	const double fixedPeakMs = static_cast<double>(fixedM.peakBufferedFrames) * 1000.0 / kRate;
@@ -263,7 +264,7 @@ void TestBootShaderStallAndAltTabRatchet()
 void TestCleanSteadyStateBitExactZeroUnderrun()
 {
 	// 60 seconds of clean 12 ms blocks + 10 ms WASAPI callbacks at delay=2:
-	// MUST have ZERO underruns, ZERO hard/soft trims, and bit-exact PCM passthrough!
+	// MUST have ZERO underruns, ZERO hard/soft trims, ZERO resampled frames, and bit-exact PCM passthrough!
 	AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
 	std::vector<int16_t> inBlock(kBlockFrames * kChannels);
 	std::vector<int16_t> outPull(480 * kChannels);
@@ -317,16 +318,17 @@ void TestCleanSteadyStateBitExactZeroUnderrun()
 	CHECK(ring.GetStats().underrunEvents == 0);
 	CHECK(ring.GetStats().hardTrims == 0);
 	CHECK(ring.GetStats().softTrims == 0);
+	CHECK(ring.GetStats().resampledOutputFrames == 0);
 	CHECK(totalFramesVerified >= 480 * 5990);
 	REACHED("steady_state_bit_exact");
-	std::printf("  [PASS] Clean 60s steady-state: %llu frames bit-exact, 0 underruns, 0 trims\n",
+	std::printf("  [PASS] Clean 60s steady-state: %llu frames bit-exact, 0 underruns, 0 trims, 0 resampled\n",
 		static_cast<unsigned long long>(totalFramesVerified));
 }
 
 void TestClockSkewAndRollbackBursts()
 {
-	// 120 seconds with +0.3% crystal clock skew (QPC faster than DAC -> ~360 ms total drift if unmitigated!)
-	// PLUS periodic rollback catch-up bursts (pushing extra blocks faster than real-time).
+	// 1. 120 seconds with +0.3% crystal clock skew (QPC faster than DAC -> ~360 ms total drift if unmitigated!):
+	//    4-tap Catmull-Rom PI resampler MUST track seamlessly with ZERO softTrims, ZERO hardTrims, ZERO underruns!
 	AxOutSimConfig cfg{};
 	cfg.totalMs = 120000.0;
 	cfg.wasapiPeriodMs = 10.0;
@@ -339,22 +341,86 @@ void TestClockSkewAndRollbackBursts()
 	CHECK(peakMs <= 48.01);
 	CHECK(endMs <= 46.01);
 	CHECK(m.meanBufferedMs <= 30.0);
-	CHECK(fixed.ring.GetStats().softTrims >= 1);
+	CHECK(fixed.ring.GetStats().softTrims == 0);
 	CHECK(fixed.ring.GetStats().hardTrims == 0);
-	REACHED("soft_drift_trim");
+	// At most 1 startup underrun at t=10.0ms before AXOut_update pushes block #1 at t=11.6ms.
+	CHECK(fixed.ring.GetStats().underrunEvents <= 1);
+	CHECK(fixed.ring.GetStats().resampledOutputFrames > 0);
 
-	// Also test direct rollback catch-up burst (10 consecutive 12 ms blocks pushed back-to-back = 120 ms surge!)
+	// 2. Deterministic online peer-follow drift sweep (+/-0.15%, +/-0.30%, +/-0.40%, dynamic +/-0.35%):
+	//    Zero trims, zero underruns, strict <= 48 ms peak, smooth sine waveform with zero click spikes!
+	constexpr double kPi = 3.14159265358979323846;
+	const double drifts[] = {+0.0015, -0.0015, +0.0030, -0.0030, +0.0040, -0.0040};
+	for (double drift : drifts)
+	{
+		AudioLatencyRing r(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		std::vector<int16_t> blk(kBlockFrames * kChannels, 0);
+		std::vector<int16_t> out(480 * kChannels, 0);
+		uint64_t idx = 0;
+		const double w = 2.0 * kPi * 1000.0 / static_cast<double>(kRate);
+		auto pushSine = [&]() {
+			for (size_t f = 0; f < kBlockFrames; ++f)
+			{
+				const int16_t v = static_cast<int16_t>(std::lround(23000.0 * std::sin(w * static_cast<double>(idx++))));
+				blk[f * 2 + 0] = v;
+				blk[f * 2 + 1] = v;
+			}
+			CHECK(r.PushBlock(blk.data(), kDelayBlocks));
+		};
+		pushSine();
+		pushSine();
+
+		double tPush = 12.0;
+		double tPull = 10.0;
+		double max2ndDiff = 0.0;
+		int16_t prev2 = 0, prev1 = 0;
+		bool havePrev = false;
+		uint64_t sampleOut = 0;
+		while (tPush <= 30000.0 || tPull <= 30000.0)
+		{
+			if (tPush <= tPull)
+			{
+				pushSine();
+				tPush += 12.0 / (1.0 + drift);
+			}
+			else
+			{
+				CHECK(r.Pull(out.data(), 480, kDelayBlocks) == 480);
+				for (size_t f = 0; f < 480; ++f)
+				{
+					const int16_t cur = out[f * 2];
+					if (havePrev && sampleOut > 2400)
+					{
+						const double d2 = std::abs(static_cast<double>(cur) - 2.0 * static_cast<double>(prev1) + static_cast<double>(prev2));
+						max2ndDiff = std::max(max2ndDiff, d2);
+					}
+					prev2 = prev1;
+					prev1 = cur;
+					if (++sampleOut >= 2)
+						havePrev = true;
+				}
+				tPull += 10.0;
+			}
+		}
+
+		CHECK(r.GetStats().softTrims == 0);
+		CHECK(r.GetStats().hardTrims == 0);
+		CHECK(r.GetStats().underrunEvents == 0);
+		CHECK(r.GetStats().peakBufferedFrames <= 2304u); // <= 48 ms
+		CHECK(max2ndDiff <= 700.0); // 1 kHz @ 23000 amp theoretical max 2nd-diff is ~398; trim/click jumps > 1500
+	}
+	REACHED("cubic_skew_zero_trim_drift");
+
+	// 3. Direct rollback catch-up burst (10 consecutive 12 ms blocks pushed back-to-back = 120 ms surge!)
 	AudioLatencyRing rbRing(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
 	std::vector<int16_t> blk(kBlockFrames * kChannels, 0);
 	std::vector<int16_t> out(480 * kChannels, 0);
-	// Establish active output first
 	for (int b = 1; b <= 2; ++b)
 	{
 		std::fill(blk.begin(), blk.end(), static_cast<int16_t>(b * 1000));
 		rbRing.PushBlock(blk.data(), kDelayBlocks);
 	}
 	rbRing.Pull(out.data(), 480, kDelayBlocks);
-	// Now burst 10 consecutive rollback catch-up blocks (blocks 3..12)
 	for (int b = 3; b <= 12; ++b)
 	{
 		std::fill(blk.begin(), blk.end(), static_cast<int16_t>(b * 1000));
@@ -374,10 +440,8 @@ void TestClockSkewAndRollbackBursts()
 	}
 	CHECK(sawNewest);
 	REACHED("newest_preserved_on_overflow");
-	std::printf("  [PASS] 120s +0.3%% clock skew + rollback burst: peak=%.1fms end=%.1fms mean=%.1fms (softTrims=%llu hardTrims=%llu)\n",
-		peakMs, endMs, m.meanBufferedMs,
-		static_cast<unsigned long long>(fixed.ring.GetStats().softTrims),
-		static_cast<unsigned long long>(fixed.ring.GetStats().hardTrims));
+	std::printf("  [PASS] 120s +0.3%% + +/-0.15..0.40%% drift (0 trims, 0 underruns, peak=%.1fms mean=%.1fms) + rollback surge\n",
+		peakMs, m.meanBufferedMs);
 }
 
 void TestDeclickUnderrunAndCrossfadeRamps()
@@ -436,6 +500,8 @@ void TestDeclickUnderrunAndCrossfadeRamps()
 	ring.Clear();
 	CHECK(ring.BufferedFrames() == 0);
 	CHECK(ring.BufferedFramesAtomic() == 0);
+	CHECK(ring.GetRollbackExtraMs() == 0u);
+	CHECK(!ring.IsSkewEngaged());
 	std::printf("  [PASS] Click-free 3ms ramps: underrunStep=%d resumeStep=%d crossfadeStep=%d\n",
 		maxUnderrunStep, maxResumeStep, maxCrossfadeStep);
 }
@@ -473,18 +539,17 @@ void TestBluetooth20msAndEdgeCases()
 	}
 	REACHED("need_additional_terminates");
 
-	// 3. Soft drift trim explicitly verified when hovering at target + 1 block (36 ms) for >= 250 ms
+	// 3. Soft drift trim safety backstop verified when runaway surplus (> +0.5% resampler ceiling)
+	//    stays pinned above softSurplus for >= 1.5 s even while skew rate saturates at +0.5%.
 	AudioLatencyRing driftRing(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
 	std::vector<int16_t> blk(kBlockFrames * kChannels, 1234);
 	std::vector<int16_t> out(480 * kChannels, 0);
-	// Start at 3.5 blocks (~42 ms, below 48 ms hardMax, above 30 ms softSurplus)
 	for (int i = 0; i < 4; ++i)
 		driftRing.PushBlock(blk.data(), kDelayBlocks);
-	// Pull 480 (10 ms) & push 576 (12 ms) while keeping post-pull around ~34..42 ms for 300 ms
-	for (int step = 0; step < 30; ++step)
+	for (int step = 0; step < 300; ++step)
 	{
 		driftRing.Pull(out.data(), 480, kDelayBlocks);
-		if (driftRing.BufferedFrames() <= 1500 && driftRing.GetStats().softTrims == 0)
+		if (driftRing.BufferedFrames() <= 1700 && driftRing.GetStats().softTrims == 0)
 			driftRing.PushBlock(blk.data(), kDelayBlocks);
 	}
 	CHECK(driftRing.GetStats().softTrims >= 1);
@@ -499,7 +564,7 @@ void TestBluetooth20msAndEdgeCases()
 	CHECK(trimmed == 2u * kBlockFrames);
 	CHECK(prePlayRing.BufferedFrames() == 2u * kBlockFrames);
 	REACHED("trim_to_target");
-	std::printf("  [PASS] 20ms Bluetooth adapt, delay=0..999 termination, soft-drift trim, and TrimToTarget\n");
+	std::printf("  [PASS] 20ms Bluetooth adapt, delay=0..999 termination, runaway soft-trim backstop, and TrimToTarget\n");
 }
 
 void TestRandomizedHostileFuzz()
@@ -527,18 +592,26 @@ void TestRandomizedHostileFuzz()
 		for (int op = 0; op < 80; ++op)
 		{
 			const uint64_t r = nextRand() % 100;
-			if (r < 50)
+			if (r < 46)
 			{
 				CHECK(ring.PushBlock(blk.data(), delay));
 				const auto policy = ring.ComputePolicy(delay);
 				CHECK(ring.BufferedFrames() <= policy.hardMaxFrames);
 			}
-			else if (r < 92)
+			else if (r < 84)
 			{
 				const size_t n = 1u + static_cast<size_t>(nextRand() % 1200u);
 				CHECK(ring.Pull(out.data(), n, delay) == n);
 			}
-			else if (r < 96)
+			else if (r < 90)
+			{
+				ring.NoteRollback(static_cast<uint32_t>(1u + (nextRand() % 12u)));
+			}
+			else if (r < 94)
+			{
+				ring.NotifyDiscontinuity(static_cast<uint32_t>(nextRand() % 9u));
+			}
+			else if (r < 97)
 			{
 				ring.TrimToTarget(delay);
 			}
@@ -548,10 +621,13 @@ void TestRandomizedHostileFuzz()
 			}
 			CHECK(ring.BufferedFrames() <= ring.GetCapacityFrames());
 			CHECK(ring.BufferedFramesAtomic() == ring.BufferedFrames());
+			CHECK(std::isfinite(ring.GetSkewRate()));
+			CHECK(ring.GetSkewRate() >= 1.0 - AudioLatencyRing::kMaxRateShift - 1e-9);
+			CHECK(ring.GetSkewRate() <= 1.0 + AudioLatencyRing::kMaxRateShift + 1e-9);
 		}
 	}
 	REACHED("fuzz_500_trials");
-	std::printf("  [PASS] 500 hostile fuzz trials across 1/2/4/6/8 channels & wrap-around ring ops\n");
+	std::printf("  [PASS] 500 hostile fuzz trials across 1/2/4/6/8 channels, skew, rollback cushion & wrap-around ops\n");
 }
 
 void TestRollbackAudioFixedPointMonotonicity()
@@ -562,11 +638,6 @@ void TestRollbackAudioFixedPointMonotonicity()
 		"RollbackGameOpt must default autoSkipDsp to false to prevent the machine-gun audio trap");
 	CHECK(!RollbackGameOpt::kDefaultAutoSkipDspOnResim);
 
-	// Fixed-point rollback audio timeline model:
-	// On each rollback of depth D at cadence k <= D, RestoreToFrame(T - D) rewinds snap[T-D].audioCursor.
-	// With skipAx=true, resim frames [T-D .. T-1] save frozen audioCursor = snap[T-D].audioCursor ->
-	// live playback is pinned to T-D and replays the same k-frame slice ("machine gun") forever!
-	// With skipAx=false, AX advances every resim frame -> snap[F].audioCursor == F and playback is strictly monotonic.
 	auto runTimeline = [](bool skipAx, int& outBackwardsJumps, int& outRepeatedFrames, int& outTotalLive) {
 		std::vector<int> snapAudioCursor(800, 0);
 		int audioCursor = 0;
@@ -595,7 +666,6 @@ void TestRollbackAudioFixedPointMonotonicity()
 				}
 			}
 
-			// Live frame t plays from current audioCursor, then advances by 1 frame and saves snapshot t+1.
 			if (lastPlayed >= 0 && audioCursor < lastPlayed)
 				++outBackwardsJumps;
 			if (audioCursor <= maxPlayed)
@@ -614,7 +684,7 @@ void TestRollbackAudioFixedPointMonotonicity()
 	int badBack = 0, badRep = 0, badTot = 0;
 	runTimeline(true, badBack, badRep, badTot);
 	CHECK(badBack > 0);
-	CHECK(badRep * 2 > badTot); // >50% of live frames trapped replaying stale audio!
+	CHECK(badRep * 2 > badTot);
 	REACHED("rollback_audio_trap_reproduced");
 
 	int goodBack = 0, goodRep = 0, goodTot = 0;
@@ -630,28 +700,25 @@ void TestRollbackAudioFixedPointMonotonicity()
 
 void TestNotifyDiscontinuityAndRollbackBursts()
 {
-	// 1. Direct NotifyDiscontinuity() click-free 3 ms crossfade test
+	// 1. Direct NotifyDiscontinuity() click-free 3 ms crossfade test (unity)
 	{
 		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
 		std::vector<int16_t> posBlk(kBlockFrames * kChannels, 16000);
 		std::vector<int16_t> negBlk(kBlockFrames * kChannels, -16000);
 		std::vector<int16_t> out(480 * kChannels, 0);
 
-		// Calling NotifyDiscontinuity() before any output is a safe no-op.
 		ring.NotifyDiscontinuity();
 		CHECK(ring.PushBlock(posBlk.data(), kDelayBlocks));
 		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
 		CHECK(out[0] == 16000);
 		CHECK(out[479 * 2] == 16000);
 
-		// Drain remaining 96 frames from posBlk, then push negBlk and signal rollback discontinuity.
 		CHECK(ring.PushBlock(negBlk.data(), kDelayBlocks));
 		std::vector<int16_t> drain96(96 * kChannels, 0);
 		CHECK(ring.Pull(drain96.data(), 96, kDelayBlocks) == 96);
 		ring.NotifyDiscontinuity();
 
 		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
-		// Must smoothly blend from +16000 to -16000 across 144 frames (3 ms @ 48 kHz) with zero step click!
 		const int32_t firstStep = std::abs(static_cast<int32_t>(out[0]) - 16000);
 		CHECK(firstStep <= 300);
 		int32_t maxAdjDiff = firstStep;
@@ -663,13 +730,154 @@ void TestNotifyDiscontinuityAndRollbackBursts()
 		REACHED("notify_discontinuity_crossfade");
 	}
 
-	// 2. 1000-frame rollback burst property test (d=4..8, 480-frame WASAPI pulls, 8-35 ms resim bursts)
+	// 2. NotifyDiscontinuity() under active +0.4% skew: zero Catmull-Rom overshoot, exact 3 ms ramp
+	{
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		std::vector<int16_t> posBlk(kBlockFrames * kChannels, 16000);
+		std::vector<int16_t> negBlk(kBlockFrames * kChannels, -16000);
+		std::vector<int16_t> out(480 * kChannels, 0);
+		for (int i = 0; i < 3; ++i)
+			CHECK(ring.PushBlock(posBlk.data(), kDelayBlocks));
+		double tp = 12.0, tr = 10.0;
+		while (tr <= 5000.0)
+		{
+			if (tp <= tr) { CHECK(ring.PushBlock(posBlk.data(), kDelayBlocks)); tp += 12.0 / 1.004; }
+			else { CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480); tr += 10.0; }
+		}
+		CHECK(ring.IsSkewEngaged());
+		CHECK(ring.GetSkewRate() > 1.002);
+		while (ring.BufferedFrames() > 0)
+		{
+			int16_t tmp[2];
+			ring.Pull(tmp, 1, kDelayBlocks);
+		}
+		CHECK(ring.PushBlock(negBlk.data(), kDelayBlocks));
+		CHECK(ring.PushBlock(negBlk.data(), kDelayBlocks));
+		ring.NotifyDiscontinuity(6u);
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+		const int32_t firstStep = std::abs(static_cast<int32_t>(out[0]) - 16000);
+		CHECK(firstStep <= 300);
+		int32_t maxAdjDiff = firstStep;
+		for (size_t f = 1; f < 160; ++f)
+		{
+			CHECK(out[f * 2] >= -16000 && out[f * 2] <= 16000); // zero cubic ringing overshoot
+			maxAdjDiff = std::max(maxAdjDiff, std::abs(static_cast<int32_t>(out[f * 2]) - static_cast<int32_t>(out[(f - 1) * 2])));
+		}
+		CHECK(maxAdjDiff <= 300);
+		CHECK(out[143 * 2] == -16000);
+		REACHED("discontinuity_under_active_skew");
+	}
+
+	// 3. NoteRollback(d=4..8) temporary 32 ms cushion -> 1 s hold + -1 ms/500 ms decay back to 24 ms in ~5 s (0 ratcheting)
+	{
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		std::vector<int16_t> blk(kBlockFrames * kChannels, 0);
+		std::vector<int16_t> pull(480 * kChannels, 0);
+		for (size_t f = 0; f < kBlockFrames; ++f)
+		{
+			const int16_t v = static_cast<int16_t>(12000.0 * std::sin(static_cast<double>(f) * 0.05));
+			blk[f * 2 + 0] = v;
+			blk[f * 2 + 1] = v;
+		}
+		CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+		CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+
+		// Arm 8-frame rollback cushion: target must rise from 24 ms (1152) to 32 ms (1536) while hardMax stays <= 48 ms (2304)!
+		ring.NoteRollback(8u);
+		const auto pArmed = ring.ComputePolicy(kDelayBlocks);
+		CHECK(pArmed.effectiveTargetFrames == 1536u); // 32 ms
+		CHECK(pArmed.hardMaxFrames == 2304u);         // strict <= 48 ms ceiling!
+		CHECK(ring.GetRollbackExtraMs() == 8u);
+
+		// Drive active rollback bursts for 10 s, then verify clean 1 s hold + 4 s decay (5 s total) back to 24 ms.
+		double nowMs = 0.0, nextPush = 12.0, nextPull = 10.0, nextRb = 500.0;
+		int rbIdx = 0;
+		while (nowMs < 10000.0)
+		{
+			if (nowMs >= nextRb)
+			{
+				const uint32_t d = 4u + static_cast<uint32_t>((rbIdx * 3) % 5);
+				const double pauseMs = 16.0 + static_cast<double>(d - 4u) * 2.5; // 16..26 ms
+				++rbIdx;
+				const double resumeMs = nowMs + pauseMs;
+				while (nextPull <= resumeMs)
+				{
+					CHECK(ring.Pull(pull.data(), 480, kDelayBlocks) == 480);
+					nextPull += 10.0;
+				}
+				ring.NotifyDiscontinuity(d);
+				int pushed = 0;
+				while (nextPush <= resumeMs && pushed < 3)
+				{
+					CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+					nextPush += 12.0;
+					++pushed;
+				}
+				if (nextPush < resumeMs)
+					nextPush = resumeMs + 4.0;
+				nowMs = resumeMs;
+				nextRb = nowMs + 500.0;
+			}
+			else if (nextPush <= nextPull && nextPush < nextRb)
+			{
+				CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+				nowMs = nextPush;
+				nextPush += 12.0;
+			}
+			else if (nextPull <= nextRb)
+			{
+				CHECK(ring.Pull(pull.data(), 480, kDelayBlocks) == 480);
+				nowMs = nextPull;
+				nextPull += 10.0;
+			}
+			else
+			{
+				nowMs = nextRb;
+			}
+		}
+		// Refresh full 8 ms cushion at end of bursts, then run 6 s quiet settle.
+		ring.NoteRollback(8u);
+		const uint64_t underrunsAfterBursts = ring.GetStats().underrunEvents;
+		const double quietStart = nowMs;
+		double avgAtPlus6s = 0.0;
+		uint64_t avgCnt = 0;
+		while (nowMs < quietStart + 6000.0)
+		{
+			if (nextPush <= nextPull)
+			{
+				CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+				nowMs = nextPush;
+				nextPush += 12.0;
+			}
+			else
+			{
+				const size_t pre = ring.BufferedFrames();
+				CHECK(ring.Pull(pull.data(), 480, kDelayBlocks) == 480);
+				const size_t post = ring.BufferedFrames();
+				if (nowMs >= quietStart + 5500.0)
+				{
+					avgAtPlus6s += 0.5 * static_cast<double>(pre + post) * 1000.0 / static_cast<double>(kRate);
+					++avgCnt;
+				}
+				nowMs = nextPull;
+				nextPull += 10.0;
+			}
+		}
+		avgAtPlus6s = (avgCnt > 0) ? (avgAtPlus6s / static_cast<double>(avgCnt)) : 0.0;
+		CHECK(ring.GetRollbackExtraMs() == 0u);                                    // decayed completely within 5 s
+		CHECK(ring.ComputePolicy(kDelayBlocks).effectiveTargetFrames == 1152u);    // back to 24 ms base target
+		CHECK(ring.GetStats().peakBufferedFrames <= 2304u);                        // strict <= 48 ms ceiling
+		CHECK(ring.GetStats().underrunEvents == underrunsAfterBursts);             // zero underruns during decay
+		CHECK(avgAtPlus6s >= 20.0 && avgAtPlus6s <= 26.5);                         // clean return to ~24 ms, 0 ratcheting
+		REACHED("rollback_cushion_decay");
+	}
+
+	// 4. 1000-frame rollback burst property test (d=4..8, 480-frame WASAPI pulls, 8-35 ms resim bursts)
 	{
 		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
 		std::vector<int16_t> blk(kBlockFrames * kChannels, 0);
 		std::vector<int16_t> pull(480 * kChannels, 0);
 
-		// Pre-fill nominal 2 blocks (24 ms)
 		uint32_t nextSeq = 1u;
 		auto pushSmoothBlock = [&]() {
 			for (size_t f = 0; f < kBlockFrames; ++f)
@@ -693,15 +901,13 @@ void TestNotifyDiscontinuityAndRollbackBursts()
 			const double burstMs = isRollbackFrame ? (8.0 + static_cast<double>((frame * 7) % 28)) : 16.6667;
 			const double targetMs = simMs + burstMs;
 
-			// During resim bursts, WASAPI continues pulling on real-time 10 ms cadence; on exit,
-			// Rollback calls NotifyDiscontinuity() and resumes pushing 12 ms AX blocks.
 			while (nextPullMs <= targetMs)
 			{
 				CHECK(ring.Pull(pull.data(), 480, kDelayBlocks) == 480);
 				nextPullMs += 10.0;
 			}
 			if (isRollbackFrame)
-				ring.NotifyDiscontinuity();
+				ring.NotifyDiscontinuity(4u + static_cast<uint32_t>((frame / 11) % 5));
 			while (nextPushMs <= targetMs)
 			{
 				pushSmoothBlock();
@@ -709,8 +915,8 @@ void TestNotifyDiscontinuityAndRollbackBursts()
 			}
 			simMs = targetMs;
 		}
-		// Final 1s steady-state settle to confirm return to nominal ~24 ms target.
-		const double settleEnd = simMs + 1000.0;
+		// Final 6 s steady-state settle to confirm cushion decay back to nominal ~24 ms target.
+		const double settleEnd = simMs + 6000.0;
 		while (simMs < settleEnd)
 		{
 			if (nextPushMs <= nextPullMs)
@@ -729,10 +935,11 @@ void TestNotifyDiscontinuityAndRollbackBursts()
 
 		CHECK(ring.GetStats().peakBufferedFrames <= 2304u); // <= 48 ms strict ceiling
 		CHECK(ring.BufferedFrames() <= 1728u);              // <= 36 ms post-settle
+		CHECK(ring.GetRollbackExtraMs() == 0u);             // cushion cleanly decayed
 		CHECK(ring.BufferedFramesAtomic() == ring.BufferedFrames());
 		REACHED("rollback_burst_1000f_property");
 	}
-	std::printf("  [PASS] NotifyDiscontinuity() 3ms de-click crossfade + 1000-frame rollback burst property test\n");
+	std::printf("  [PASS] NotifyDiscontinuity() 3ms crossfade (unity + active skew), rollback cushion decay, + 1000f property test\n");
 }
 
 } // namespace
@@ -754,6 +961,7 @@ int main()
 		"legacy_regression_reproduced",
 		"hard_surplus_trim",
 		"steady_state_bit_exact",
+		"cubic_skew_zero_trim_drift",
 		"soft_drift_trim",
 		"newest_preserved_on_overflow",
 		"underrun_fade_out",
@@ -766,6 +974,8 @@ int main()
 		"rollback_audio_trap_reproduced",
 		"rollback_audio_monotonic",
 		"notify_discontinuity_crossfade",
+		"discontinuity_under_active_skew",
+		"rollback_cushion_decay",
 		"rollback_burst_1000f_property",
 	};
 	for (const char* tag : requiredTags)

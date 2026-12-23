@@ -872,7 +872,8 @@ namespace ForGloryOnline::CoreBackend
 			}
 
 			picojson::value root;
-			if (picojson::parse(root, text).empty() && root.is<picojson::object>())
+			if (Hygiene::ValidateJsonNestingDepth(text) &&
+			    picojson::parse(root, text).empty() && root.is<picojson::object>())
 			{
 				const auto& obj = root.get<picojson::object>();
 				auto getStr = [&](const char* k) -> std::string {
@@ -1118,8 +1119,9 @@ namespace ForGloryOnline::CoreBackend
 					return;
 				std::ostringstream ss;
 				ss << f.rdbuf();
+				const std::string rawJson = ss.str();
 				picojson::value root;
-				if (!picojson::parse(root, ss.str()).empty())
+				if (!Hygiene::ValidateJsonNestingDepth(rawJson) || !picojson::parse(root, rawJson).empty())
 					return;
 				if (root.is<picojson::array>())
 				{
@@ -1202,7 +1204,8 @@ namespace ForGloryOnline::CoreBackend
 		bool ApplyRulesetJsonLocked(const std::string& jsonText)
 		{
 			picojson::value v;
-			if (!picojson::parse(v, jsonText).empty() || !v.is<picojson::object>())
+			if (!Hygiene::ValidateJsonNestingDepth(jsonText) ||
+			    !picojson::parse(v, jsonText).empty() || !v.is<picojson::object>())
 				return false;
 			const std::string activeModKey = ActiveModRulesetKeyLocked();
 			RoomRulesetDefinition parsed{};

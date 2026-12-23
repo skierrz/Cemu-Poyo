@@ -159,6 +159,40 @@ namespace Rollback
 		return 0;
 	}
 
+	// Unified frame pacing period calculator for WiiuNetAdapter::PaceAndSampleSubframe:
+	// handles startup HardTimeSync stalls (frames 1..120), discrete catch-up frames,
+	// peer_follow speed scaling (1.0 / speedScale), and steady-state EMA drift delta.
+	inline uint64_t ComputePacedFramePeriodUs(uint64_t baseUs,
+	                                          bool followingPeer,
+	                                          double speedScale,
+	                                          int32_t paceDeltaUs,
+	                                          int hardSyncStallFrames,
+	                                          bool discreteCatchupFrame) noexcept
+	{
+		const uint64_t clampedBase = (baseUs > 0u) ? baseUs : 16667ull;
+		if (hardSyncStallFrames > 0)
+		{
+			const uint64_t extraFrames = static_cast<uint64_t>(std::clamp(hardSyncStallFrames, 1, 5));
+			return clampedBase * (1ull + extraFrames);
+		}
+		if (discreteCatchupFrame)
+		{
+			return 0ull;
+		}
+		if (followingPeer)
+		{
+			const double safeScale = (std::isfinite(speedScale) && speedScale > 0.0)
+				? std::clamp(speedScale, 0.50, 1.0)
+				: 1.0;
+			const double scaled = static_cast<double>(clampedBase) / safeScale;
+			return std::clamp<uint64_t>(static_cast<uint64_t>(std::llround(scaled)),
+			                            clampedBase,
+			                            clampedBase * 2ull);
+		}
+		const int64_t adjUs = std::clamp<int64_t>(static_cast<int64_t>(paceDeltaUs), -1500ll, 1500ll);
+		return static_cast<uint64_t>(std::max<int64_t>(1000ll, static_cast<int64_t>(clampedBase) + adjUs));
+	}
+
 	// Local pre-wire B0XX / pico-rectangle profile (default Off; env FORGLORY_RECTANGLE_MODE=off|pplus|ultimate,
 	// optional FORGLORY_RECTANGLE_PPLUS_TAUNT_SHIELD=1 in pplus mode).
 	void SetLocalRectangleProfile(wiiunet::smash4::RectangleProfile profile) noexcept;
@@ -249,6 +283,14 @@ namespace Rollback
 		// Updates local input delay safely before Frame 0 steps (or queues it for the next match in a set).
 		// Returns true if the active session config was updated immediately (or not yet started).
 		bool UpdateLocalDelayBeforeStart(int delay) noexcept;
+
+		// Samples verified 2-leg peer RTT in ms (from RollbackSession kPing/kPong or verified
+		// RelayClient direct/relayed e2e RTT; never 1-leg relay RTT and never 0ms).
+		float SampleVerifiedPeerRttMs() const noexcept;
+
+		// Actively pumps kPing/kPong up to maxWaitMs right after handshake so Auto Input Delay
+		// resolves real peer RTT before Frame 0 (returns immediately once verified RTT is known).
+		float MeasurePreMatchRttMs(uint32_t maxWaitMs = 250u) noexcept;
 
 		// Sends an authenticated kGameSetupAction packet (LRAS 0x13, Salty Runback 0x14, MatchResult 0x15, S4RR/S4RQ).
 		bool SendGameSetupAction(uint8_t actionKind,

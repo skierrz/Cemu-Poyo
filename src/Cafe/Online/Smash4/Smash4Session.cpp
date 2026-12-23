@@ -356,6 +356,11 @@ namespace Smash4Online
 		return g_state.load(std::memory_order_acquire);
 	}
 
+	MatchLifecyclePhase GetMatchLifecyclePhase() noexcept
+	{
+		return g_lifecyclePhase.load(std::memory_order_acquire);
+	}
+
 	const char* StateToString(State s)
 	{
 		switch (s)
@@ -459,12 +464,15 @@ namespace Smash4Online
 		}
 		std::lock_guard lk(g_mtx);
 		g_pendingReturnToCss = true;
-		g_abortReturnDeadlineFrame = Rollback::GetBootSwapCount() + 300;
+		g_abortReturnDeadlineFrame = Rollback::GetBootSwapCount() + kAbortReturnFallbackDeadlineFrames;
 	}
 
 	static bool StartMatchmakingInternal(BrawlOnlineCore::SearchMode mode, const std::string& connectCode, bool allowPracticeQueue)
 	{
 		if (!g_eligible.load(std::memory_order_acquire) || !BrawlOnlineCore::IsAvailable())
+			return false;
+		// Fail closed outside Booting / CssInteractive or while inside MeleeScene (prevents #50 white-screen hijack).
+		if (!CanStartMatchmaking(GetMatchLifecyclePhase(), g_inMeleeScene.load(std::memory_order_acquire)))
 			return false;
 		EnsureBrawlOnlineCoreInit();
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -521,7 +529,7 @@ namespace Smash4Online
 		}
 		if (deferred)
 		{
-			g_state.store(State::Searching, std::memory_order_release);
+			TransitionPhase(MatchLifecyclePhase::Searching);
 			UpdateOnlineCssMsbtOverrides();
 			cemuLog_log(LogType::Force, "[Smash4Online] Deferred SM4M queue start (mode={}) until CSS BaseSnapshot is ready",
 				static_cast<int>(mode));
@@ -535,7 +543,7 @@ namespace Smash4Online
 			SetTransientCssErrorLocked("Could not start matchmaking (sign in via launcher)");
 			return false;
 		}
-		g_state.store(State::Searching, std::memory_order_release);
+		TransitionPhase(MatchLifecyclePhase::Searching);
 		if (canPracticeQueue)
 			g_pendingEnterPractice.store(true, std::memory_order_release);
 		UpdateOnlineCssMsbtOverrides();
@@ -562,8 +570,8 @@ namespace Smash4Online
 			g_onlineCssLock = wasInPractice;
 			g_onlineCssTransientError.clear();
 		}
-		if (g_state.load(std::memory_order_acquire) == State::Searching)
-			g_state.store(Rollback::HasBaseSnapshot() ? State::LocalCssIdle : State::Booting, std::memory_order_release);
+		if (GetMatchLifecyclePhase() == MatchLifecyclePhase::Searching)
+			TransitionPhase(Rollback::HasBaseSnapshot() ? MatchLifecyclePhase::CssInteractive : MatchLifecyclePhase::Booting);
 		UpdateOnlineCssMsbtOverrides();
 	}
 
@@ -574,7 +582,8 @@ namespace Smash4Online
 		if (!g_enabled.load(std::memory_order_relaxed))
 			return out;
 		out.active = true;
-		out.state = g_state.load(std::memory_order_acquire);
+		const MatchLifecyclePhase curPhase = GetMatchLifecyclePhase();
+		out.state = MatchLifecyclePhaseToState(curPhase);
 
 		const auto netHud = (out.state == State::InMatchRollback) ? Rollback::GetNetHudMetrics() : Rollback::NetHudMetrics{};
 		const auto now = std::chrono::steady_clock::now();
@@ -592,9 +601,8 @@ namespace Smash4Online
 			searchStart = g_searchStartedAt;
 			out.searchMode = sm;
 			out.onlineCssSession = g_onlineCssSession;
-			out.onOnlineCss = g_onlineCssSession && g_onCssLive &&
-				!g_inNativeRuleFlow.load(std::memory_order_acquire) &&
-				(out.state != State::LaunchingMatch && out.state != State::InMatchRollback && out.state != State::StageStriking);
+			out.onOnlineCss = !g_inNativeRuleFlow.load(std::memory_order_acquire) &&
+				CanRouteOnlineCssInput(curPhase, g_onlineCssSession, g_onCssLive, g_inMeleeScene.load(std::memory_order_acquire));
 			out.inRoomMode = g_inRoomSessionMode;
 			out.inPracticeQueue = g_inPracticeQueue.load(std::memory_order_acquire);
 			out.cssLocked = g_onlineCssLock || (out.state == State::Searching) || g_roomLocalReady;
@@ -709,8 +717,9 @@ namespace Smash4Online
 			out.setGameNumber = std::max<uint32_t>(1u, g_activeGameNumber);
 			out.setWinsP1 = g_setWins[0];
 			out.setWinsP2 = g_setWins[1];
-			out.peerDisconnected = g_peerDisconnectedLatched || netHud.peerDisconnected;
-			out.disconnectCountdownFrames = g_disconnectCountdownFrames;
+			const bool matchDecided = ShouldSuppressDisconnectUi(curPhase, g_activeGameNumber, g_recordedResultForGame);
+			out.peerDisconnected = !matchDecided && (g_peerDisconnectedLatched || netHud.peerDisconnected);
+			out.disconnectCountdownFrames = matchDecided ? 0 : g_disconnectCountdownFrames;
 			out.inTwosPartyMode = g_inTwosPartyMode;
 			out.directPeerConnected = g_directPeerConnected;
 			out.pingCheckRttMs = g_pingCheckMeasuredMs;
@@ -2156,11 +2165,11 @@ namespace Smash4Online
 					g_baseSnapshotSeqSceneThis = g_seqSceneThis;
 					g_baseSnapshotSceneMgrThis = g_sceneMgrThis;
 					g_baseSnapshotCssSceneThis = g_cssSceneThis;
+					// Preserve Searching if the user entered CSS from Online -> Ranked/Unranked/Direct!
+					if (GetMatchLifecyclePhase() == MatchLifecyclePhase::Booting)
+						TransitionPhaseLocked(MatchLifecyclePhase::CssInteractive);
 				}
-				// Preserve State::Searching if the user entered CSS from Online -> Ranked/Unranked/Direct!
-				State expected = State::Booting;
-				g_state.compare_exchange_strong(expected, State::LocalCssIdle, std::memory_order_acq_rel);
-				cemuLog_log(LogType::Force, "[Smash4Online] BaseSnapshot captured at bootFrame={} (scene={}, state={}, seq=0x{:08x}) — ready",
+				cemuLog_log(LogType::Force, "[Smash4Online] BaseSnapshot captured at bootFrame={} (scene={}, state={}, seq=0x{:08x}) - ready",
 					bootFrame, GetCurrentSceneName(), StateToString(g_state.load(std::memory_order_acquire)), g_baseSnapshotSeqSceneThis);
 			}
 		}
@@ -2174,9 +2183,10 @@ namespace Smash4Online
 			bool flushDeferred = false;
 			{
 				std::lock_guard lk(g_mtx);
-				if (g_state.load(std::memory_order_acquire) == State::Searching &&
+				if (GetMatchLifecyclePhase() == MatchLifecyclePhase::Searching &&
 				    g_deferredQueue.TakeIfReady(true, deferredMode, deferredCode, deferredAllowPractice))
 				{
+					TransitionPhaseLocked(MatchLifecyclePhase::CssInteractive);
 					flushDeferred = true;
 				}
 			}
@@ -2186,8 +2196,7 @@ namespace Smash4Online
 					static_cast<int>(deferredMode));
 				if (!StartMatchmakingInternal(deferredMode, deferredCode, deferredAllowPractice))
 				{
-					State expectedSearch = State::Searching;
-					g_state.compare_exchange_strong(expectedSearch, State::LocalCssIdle, std::memory_order_acq_rel);
+					TransitionPhase(MatchLifecyclePhase::CssInteractive);
 					UpdateOnlineCssMsbtOverrides();
 				}
 			}
@@ -2526,7 +2535,7 @@ namespace Smash4Online
 				}
 			}
 			if (fgReadyForLauncherTransition &&
-			    curState != State::InMatchRollback && curState != State::LaunchingMatch && curState != State::StageStriking)
+			    CanAcceptLauncherIpc(GetMatchLifecyclePhase(), g_inMeleeScene.load(std::memory_order_acquire)))
 			{
 				if (room.launcherJoinSeq != g_lastLauncherJoinSeq || room.launcherCreateSeq != g_lastLauncherCreateSeq)
 				{
@@ -2932,7 +2941,7 @@ namespace Smash4Online
 						SetTransientCssErrorLocked("Opponent timed out or setup mismatch", 5);
 					}
 					BrawlOnlineCore::NotifyMatchSessionEnded();
-					g_state.store(State::LocalCssIdle, std::memory_order_release);
+					TransitionPhase(MatchLifecyclePhase::CssInteractive);
 					return;
 				}
 				if (pm == PreMatchOutcome::PendingPingCheck)
@@ -2957,7 +2966,7 @@ namespace Smash4Online
 							std::lock_guard lk(g_mtx);
 							g_activeSetup = setup;
 							g_pendingReenterStageSelectAfterCss = true;
-							g_state.store(State::LocalCssIdle, std::memory_order_release);
+							TransitionPhaseLocked(MatchLifecyclePhase::CssInteractive);
 						}
 						else
 						{
@@ -3015,7 +3024,7 @@ namespace Smash4Online
 						cemuLog_log(LogType::Force, "[Smash4Online] Desync replay netplay configure failed: {}", *err);
 						BrawlOnlineCore::StageSetupEnd();
 						BrawlOnlineCore::NotifyMatchSessionEnded();
-						g_state.store(State::LocalCssIdle, std::memory_order_release);
+						TransitionPhase(MatchLifecyclePhase::CssInteractive);
 					}
 					else
 					{
@@ -3034,8 +3043,9 @@ namespace Smash4Online
 			}
 		}
 
-		// 1c-bis. Phase (f): Detach network rollback cleanly once the match ends and Results screen is shown locally.
-		if (curState == State::InMatchRollback &&
+		// 1c-bis. Phase (f): Detach network rollback cleanly once the match ends and Results screen is shown (or auto-skipped).
+		MatchLifecyclePhase curPhase = GetMatchLifecyclePhase();
+		if ((curPhase == MatchLifecyclePhase::InMatchActive || curPhase == MatchLifecyclePhase::MatchEndedPendingExit) &&
 		    !g_abortingToCss.load(std::memory_order_acquire) &&
 		    g_pendingResultsNetDetach.exchange(false, std::memory_order_acq_rel))
 		{
@@ -3058,6 +3068,8 @@ namespace Smash4Online
 					g_pendingReenterStageSelectAfterCss = false;
 				}
 			}
+			if (!bo3Next)
+				CloseS4cpSocket();
 			if (BrawlOnlineCore::IsAvailable() && g_coreInited)
 			{
 				Rollback::FlushReplayRecording();
@@ -3079,14 +3091,21 @@ namespace Smash4Online
 			}
 			Rollback::DisengageGameplayMatchRollback(false);
 			StopMatchDriveKeepAwake();
-			g_state.store(State::ReturningToCss, std::memory_order_release);
+			TransitionPhase(MatchLifecyclePhase::ReturningToCss,
+			                bo3Next ? ExitDisposition::ReturnToCssBo3Next : ExitDisposition::ReturnToCssClear);
 			cemuLog_log(LogType::Force, "[Smash4Online] Results screen active - detached network rollback cleanly (bo3Next={})",
 				bo3Next ? 1 : 0);
 			curState = State::ReturningToCss;
+			curPhase = MatchLifecyclePhase::ReturningToCss;
 		}
 
 		// 1d. In-Match LRAS (L+R+A+START held 15f) & Peer Disconnect 90f Banner -> clean abort to CSS
-		if (curState == State::InMatchRollback && !g_abortingToCss.load(std::memory_order_acquire))
+		bool allowWatchdog = false;
+		{
+			std::lock_guard lk(g_mtx);
+			allowWatchdog = CanDetectDisconnectOrLras(curPhase, g_activeGameNumber, g_recordedResultForGame);
+		}
+		if (allowWatchdog && !g_abortingToCss.load(std::memory_order_acquire))
 		{
 			bool startNet = false;
 			std::array<bool, 8> activeHuman{};
@@ -3279,7 +3298,7 @@ namespace Smash4Online
 						g_pendingClearHandoverOnReturn = true;
 					}
 					g_pendingReturnToCss = true;
-					g_abortReturnDeadlineFrame = bootFrame + 300;
+					g_abortReturnDeadlineFrame = bootFrame + kAbortReturnFallbackDeadlineFrames;
 				}
 				if (BrawlOnlineCore::IsAvailable() && g_coreInited)
 				{
@@ -3302,8 +3321,11 @@ namespace Smash4Online
 			}
 		}
 
-		// Safety fallback: if LRAS/disconnect abort hasn't reached CSS within 300 frames, force scene replace!
-		if (curState == State::ReturningToCss && g_abortingToCss.load(std::memory_order_acquire))
+		// Safety fallback: if LRAS/disconnect abort hasn't reached CSS within 180 frames, force scene replace!
+		// Stays armed whenever (ReturningToCss || g_inMeleeScene) && g_abortingToCss so no transition can disarm it.
+		if (ShouldArmAbortReturnFallback(GetMatchLifecyclePhase(),
+		                                 g_inMeleeScene.load(std::memory_order_acquire),
+		                                 g_abortingToCss.load(std::memory_order_acquire)))
 		{
 			bool forceReplace = false;
 			{
@@ -3362,7 +3384,7 @@ namespace Smash4Online
 						exactMatch ? "BIT-EXACT MATCH (0 DRIFT ACROSS SALTY RUNBACK)" : "MISMATCH");
 					g_selfTest.stage = 5;
 					Rollback::DisengageGameplayMatchRollback();
-					g_state.store(State::LocalCssIdle, std::memory_order_release);
+					TransitionPhase(MatchLifecyclePhase::CssInteractive);
 					if (const char* ae = std::getenv("CEMU_ROLLBACK_TEST_AUTOEXIT"); ae && ae[0] && ae[0] != '0')
 					{
 						cemuLog_waitForFlush();
@@ -3452,7 +3474,7 @@ namespace Smash4Online
 				g_pendingResultsNetDetach.store(false, std::memory_order_release);
 				g_loggedUnpausedAbort.store(false, std::memory_order_release);
 				g_pendingForceLaunchGuest.store(true, std::memory_order_release);
-				g_state.store(State::LaunchingMatch, std::memory_order_release);
+				TransitionPhase(MatchLifecyclePhase::LaunchingMatch);
 				if (g_selfTest.enabled)
 				{
 					const uint64_t prThr = coreinit::Rollback_HashThreads();
@@ -3484,7 +3506,7 @@ namespace Smash4Online
 		{
 			if (Rollback::EngageGameplayMatchRollback(coreIndex, startNet))
 			{
-				g_state.store(State::InMatchRollback, std::memory_order_release);
+				TransitionPhase(MatchLifecyclePhase::InMatchActive);
 				if (g_selfTest.enabled)
 				{
 					const uint64_t h0 = Rollback::GetCurrentMatchRamHash();
@@ -3561,7 +3583,7 @@ namespace Smash4Online
 					g_roomLocalReady = false;
 					g_onlineCssLock = false;
 					g_pendingReturnToCss = true;
-					g_abortReturnDeadlineFrame = bootFrame + 180;
+					g_abortReturnDeadlineFrame = bootFrame + kAbortReturnFallbackDeadlineFrames;
 					SetTransientCssErrorLocked("Opponent disconnected during match load", 5);
 				}
 				if (BrawlOnlineCore::IsAvailable() && g_coreInited)
@@ -3580,7 +3602,7 @@ namespace Smash4Online
 				const uint32_t bc = g_battleCtrlThis.load(std::memory_order_acquire);
 				if (bc >= 0x10000000u)
 					ApplyMeleeAbortFlags(bc);
-				g_state.store(State::ReturningToCss, std::memory_order_release);
+				TransitionPhase(MatchLifecyclePhase::ReturningToCss, ExitDisposition::ReturnToCssClear);
 				cemuLog_log(LogType::Force, "[Smash4Online] Frame-0 Gameplay Rollback engage failed (peer disconnected during match load) - aborting back to CSS");
 			}
 			return;
@@ -3597,7 +3619,7 @@ namespace Smash4Online
 				g_pendingReturnToCss = false;
 				doReturn = true;
 				bo3NextGame = g_pendingBo3NextGame && (!g_abortingToCss.load(std::memory_order_relaxed) || g_desyncDetectedInGame);
-				clearHandover = g_pendingClearHandoverOnReturn || (g_abortingToCss.load(std::memory_order_relaxed) && !bo3NextGame);
+				clearHandover = !bo3NextGame;
 				g_pendingBo3NextGame = false;
 				g_pendingClearHandoverOnReturn = false;
 			}
@@ -3620,7 +3642,8 @@ namespace Smash4Online
 			{
 				std::lock_guard lk(g_mtx);
 				g_roomLocalReady = false;
-				if (g_peerDisconnectedLatched && !g_inRoomSessionMode)
+				if (g_peerDisconnectedLatched && !g_inRoomSessionMode &&
+				    !IsCurrentGameResultDecided(g_activeGameNumber, g_recordedResultForGame))
 				{
 					const std::string oppName = !g_directOpponentName.empty() ? g_directOpponentName
 						: (!g_rankedOpponentName.empty() ? g_rankedOpponentName
@@ -3655,7 +3678,8 @@ namespace Smash4Online
 #endif
 			Rollback::DisengageGameplayMatchRollback();
 			StopMatchDriveKeepAwake();
-			g_state.store(State::ReturningToCss, std::memory_order_release);
+			TransitionPhase(MatchLifecyclePhase::ReturningToCss,
+			                bo3NextGame ? ExitDisposition::ReturnToCssBo3Next : ExitDisposition::ReturnToCssClear);
 			cemuLog_log(LogType::Force, "[Smash4Online] Gameplay Rollback DISENGAGED - returning to CSS (bo3Next={}, clearHo={})",
 				bo3NextGame ? 1 : 0, clearHandover ? 1 : 0);
 		}
@@ -3744,7 +3768,7 @@ namespace Smash4Online
 		g_activeLocalGcPort.store(0u, std::memory_order_release);
 		g_enabled.store(false, std::memory_order_release);
 		g_eligible.store(false, std::memory_order_release);
-		g_state.store(State::Disabled, std::memory_order_release);
+		TransitionPhase(MatchLifecyclePhase::Disabled, ExitDisposition::None);
 	}
 
 } // namespace Smash4Online

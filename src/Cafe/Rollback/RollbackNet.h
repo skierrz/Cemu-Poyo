@@ -84,6 +84,7 @@ namespace Rollback
 		virtual void OnFrameChecksum(int32_t /*frame*/, uint64_t /*ramHash*/, uint32_t /*gameplayCrc*/) {}
 		virtual NetHudMetrics BuildNetHudMetrics() const = 0;
 		virtual NetStats Stats() const = 0;
+		virtual void LogSummary() const {}
 		virtual void RequestStop() noexcept {}
 		virtual void Shutdown() = 0;
 	};

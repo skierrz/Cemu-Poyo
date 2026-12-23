@@ -356,15 +356,12 @@ namespace Rollback
 			}
 			if (dropped && !g_history.empty())
 			{
-				uint64_t pruneThreadEpoch = g_history.front().threadEpoch;
-				uint64_t pruneAlarmEpoch = g_history.front().alarmEpoch;
-				if (g_baseRam.IsValid())
-				{
-					pruneThreadEpoch = std::min(pruneThreadEpoch, g_baseHle.threadEpoch);
-					pruneAlarmEpoch = std::min(pruneAlarmEpoch, g_baseHle.alarmEpoch);
-				}
-				coreinit::Rollback_PruneThreads(pruneThreadEpoch);
-				coreinit::Rollback_PruneAlarms(pruneAlarmEpoch);
+				const uint64_t pruneThreadEpoch = g_history.front().threadEpoch;
+				const uint64_t pruneAlarmEpoch = g_history.front().alarmEpoch;
+				const uint64_t pinnedBaseThreadEpoch = g_baseRam.IsValid() ? g_baseHle.threadEpoch : 0;
+				const uint64_t pinnedBaseAlarmEpoch = g_baseRam.IsValid() ? g_baseHle.alarmEpoch : 0;
+				coreinit::Rollback_PruneThreads(pruneThreadEpoch, pinnedBaseThreadEpoch);
+				coreinit::Rollback_PruneAlarms(pruneAlarmEpoch, pinnedBaseAlarmEpoch);
 			}
 		}
 
@@ -1322,7 +1319,10 @@ namespace Rollback
 
 		const bool ok = g_baseRam.Capture(memory_base, CollectWritableSpans());
 		if (!wasActive)
-			g_active.store(false, std::memory_order_release);
+		{
+			PPCTimer_syncFromVirtualCycles(g_virtualCycles.load(std::memory_order_acquire));
+			g_active.store(false, std::memory_order_seq_cst);
+		}
 		if (!ok)
 			return false;
 
@@ -1490,6 +1490,8 @@ namespace Rollback
 
 	void DisengageGameplayMatchRollback(bool preserveTransport)
 	{
+		if (g_net.IsConnected() || g_net.Stats().framesSimulated > 0)
+			g_net.LogSummary();
 		g_net.StopSession(preserveTransport);
 		nsyshid::GameCubeAdapterDevice::StopAllHostRumble();
 		if (auto c = InputManager::instance().get_vpad_controller(0))
@@ -1510,7 +1512,11 @@ namespace Rollback
 		ClearHistory();
 		if (g_cow.IsArmed())
 			g_cow.Shutdown();
-		g_active.store(false, std::memory_order_release);
+		if (g_active.load(std::memory_order_acquire))
+		{
+			PPCTimer_syncFromVirtualCycles(g_virtualCycles.load(std::memory_order_acquire));
+			g_active.store(false, std::memory_order_seq_cst);
+		}
 		coreinit::SetSingleThreadSchedulerBypass(false);
 		cemuLog_log(LogType::Force, "[RollbackBase] Disengaged per-match Gameplay Rollback (net stopped, CoW disarmed, free-running menus)");
 	}
@@ -1834,7 +1840,15 @@ namespace Rollback
 		}
 
 		// Honor Smash4Online Gameplay-Only Rollback transitions cleanly off all guest fiber stacks
+		const bool wasSessionRunning = g_sessionRunning.load(std::memory_order_relaxed);
 		OnlinePlugin::OnFrameBoundary(coreIndex);
+		if (!wasSessionRunning && g_sessionRunning.load(std::memory_order_relaxed) &&
+		    !g_gameplayLocalMatch && !g_net.IsConnected())
+		{
+			// EngageGameplayMatchRollback() just captured S0 (simFrame=0) for deterministic
+			// test/fuzz runs; return immediately so RunA executes 1 real frame before simFrame=1.
+			return;
+		}
 
 		if (!g_sessionRunning.load(std::memory_order_relaxed))
 		{
@@ -1907,7 +1921,8 @@ namespace Rollback
 				if (g_cow.Init(memory_base, CollectWritableSpans()) == 0)
 				{
 					coreinit::SetSingleThreadSchedulerBypass(false);
-					g_active.store(false, std::memory_order_release);
+					PPCTimer_syncFromVirtualCycles(g_virtualCycles.load(std::memory_order_acquire));
+					g_active.store(false, std::memory_order_seq_cst);
 					g_test.phase = TestPhase::Done;
 					return;
 				}

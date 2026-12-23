@@ -324,13 +324,13 @@ public:
     }
 
     bool patch_u32_be(size_t offset, uint32_t v) noexcept {
-        if (offset + 4u > pos_) return false;
+        if (offset > pos_ || (pos_ - offset) < 4u) return false;
         wire::write_u32_be(dst_ + offset, v);
         return true;
     }
 
     bool patch_u32_le(size_t offset, uint32_t v) noexcept {
-        if (offset + 4u > pos_) return false;
+        if (offset > pos_ || (pos_ - offset) < 4u) return false;
         wire::write_u32_le(dst_ + offset, v);
         return true;
     }

@@ -2584,6 +2584,11 @@ namespace Rollback
 
 	void RollbackNet::LogSummary() const
 	{
+		if (m_transport)
+		{
+			m_transport->LogSummary();
+			return;
+		}
 		double avgPing = 0.0;
 		int pingCount = 0;
 		GekkoSuggestionStats ss{};

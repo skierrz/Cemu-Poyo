@@ -816,8 +816,9 @@ namespace Smash4Online
 					g_activeLocalGcPort.store(static_cast<uint32_t>(gcPort), std::memory_order_release);
 				g_localSourceExplicitlyChosen.store(true, std::memory_order_release);
 			}
-			const State curState = g_state.load(std::memory_order_acquire);
-			if (curState == State::LaunchingMatch)
+			const MatchLifecyclePhase curPhase = GetMatchLifecyclePhase();
+			const State curState = MatchLifecyclePhaseToState(curPhase);
+			if (curPhase == MatchLifecyclePhase::LaunchingMatch)
 			{
 				// Neutralize all live host inputs while MeleeScene loads (RestoreBaseSnapshot through
 				// MeleePause::State_Unpaused tick 12) so button presses or stick drift during stage load
@@ -826,7 +827,15 @@ namespace Smash4Online
 				lx = ly = rx = ry = 0.0f;
 				return true;
 			}
-			if (curState == State::InMatchRollback)
+			if (curPhase == MatchLifecyclePhase::ReturningToCss ||
+			    curPhase == MatchLifecyclePhase::MatchEndedPendingExit ||
+			    (g_inMeleeScene.load(std::memory_order_acquire) && curPhase != MatchLifecyclePhase::InMatchActive))
+			{
+				// Hard-guard ReturningToCss, MatchEndedPendingExit, and MeleeScene: NEVER route CSS/menu
+				// inputs (such as START/LRAS held at match end) into TriggerOnlineCssStart / StartMatchmaking!
+				return false;
+			}
+			if (curPhase == MatchLifecyclePhase::InMatchActive)
 			{
 				if (static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire)) == src &&
 				    (src != LocalPadSource::GameCube || static_cast<uint32_t>(gcPort) == g_activeLocalGcPort.load(std::memory_order_acquire)))
@@ -931,7 +940,8 @@ namespace Smash4Online
 			};
 
 			const MenuFilterSnapshot snap = preSnap ? *preSnap : SnapshotMenuFilterState(curState);
-			const bool onCss = snap.onlineCssSession && snap.onCssLive;
+			const bool onCss = CanRouteOnlineCssInput(
+				curPhase, snap.onlineCssSession, snap.onCssLive, g_inMeleeScene.load(std::memory_order_acquire));
 			const bool inRoom = snap.inRoom;
 			const bool locked = snap.locked;
 			const bool barFocused = snap.barFocused;

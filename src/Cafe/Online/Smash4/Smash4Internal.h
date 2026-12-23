@@ -284,6 +284,10 @@ namespace Smash4Online::Detail
 	extern std::atomic<bool> g_inMeleeScene;
 	extern std::atomic<bool> g_coreInited;
 	extern std::atomic<State> g_state;
+	extern std::atomic<MatchLifecyclePhase> g_lifecyclePhase;
+	extern ExitDisposition g_exitDisposition;
+	void TransitionPhaseLocked(MatchLifecyclePhase next, ExitDisposition disp = ExitDisposition::None) noexcept;
+	void TransitionPhase(MatchLifecyclePhase next, ExitDisposition disp = ExitDisposition::None) noexcept;
 	extern std::string g_currentScene;
 	extern uint32_t g_seqSceneThis;
 	extern uint32_t g_sceneMgrThis;
@@ -749,6 +753,7 @@ namespace Smash4Online::Detail
 	// ---- Smash4BootAndMenu.cpp ----
 	bool ShouldBlockOnlineMenuAction(std::string& bannerOut);
 	void HideDisabledWifiMenuTiles(PoyoBridge::GuestHookContext& ctx, uint32_t viewThis) noexcept;
+	void ClearStuckFadeOutIfNeeded(PoyoBridge::GuestHookContext& ctx) noexcept;
 	bool TryConsumePendingSceneReplace(PoyoBridge::GuestHookContext& ctx) noexcept;
 	PoyoBridge::GuestHookAction HookFriendListCtor(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookIsMenuButtonEnabled(PoyoBridge::GuestHookContext& ctx, void*) noexcept;

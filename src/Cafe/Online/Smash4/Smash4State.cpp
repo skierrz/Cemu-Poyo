@@ -58,6 +58,56 @@ namespace Smash4Online::Detail
 	std::atomic<bool> g_inMeleeScene{ false };
 	std::atomic<bool> g_coreInited{ false };
 	std::atomic<State> g_state{ State::Disabled };
+	std::atomic<MatchLifecyclePhase> g_lifecyclePhase{ MatchLifecyclePhase::Disabled };
+	ExitDisposition g_exitDisposition = ExitDisposition::None;
+
+	void TransitionPhaseLocked(MatchLifecyclePhase next, ExitDisposition disp) noexcept
+	{
+		g_lifecyclePhase.store(next, std::memory_order_release);
+		g_state.store(MatchLifecyclePhaseToState(next), std::memory_order_release);
+		if (disp != ExitDisposition::None ||
+		    next == MatchLifecyclePhase::CssInteractive ||
+		    next == MatchLifecyclePhase::LaunchingMatch ||
+		    next == MatchLifecyclePhase::Disabled)
+		{
+			g_exitDisposition = disp;
+		}
+		if (next == MatchLifecyclePhase::StageStriking ||
+		    next == MatchLifecyclePhase::LaunchingMatch ||
+		    next == MatchLifecyclePhase::InMatchActive ||
+		    next == MatchLifecyclePhase::MatchEndedPendingExit ||
+		    next == MatchLifecyclePhase::ReturningToCss)
+		{
+			g_onCssLive = false;
+			BumpFilterSnapEpoch();
+		}
+		if (next == MatchLifecyclePhase::LaunchingMatch)
+		{
+			g_recordedResultForGame = 0u;
+			g_finalizeWinnerSeen = false;
+			g_matchEndedSeen = false;
+			g_peerDisconnectedLatched = false;
+			g_disconnectCountdownFrames = 0;
+			g_lrasHoldFrames = 0;
+			g_lrasLastSimFrame = UINT64_MAX;
+		}
+		else if (next == MatchLifecyclePhase::MatchEndedPendingExit)
+		{
+			g_peerDisconnectedLatched = false;
+			g_disconnectCountdownFrames = 0;
+			g_lrasHoldFrames = 0;
+		}
+		else if (next == MatchLifecyclePhase::CssInteractive)
+		{
+			g_exitDisposition = ExitDisposition::None;
+		}
+	}
+
+	void TransitionPhase(MatchLifecyclePhase next, ExitDisposition disp) noexcept
+	{
+		std::lock_guard lk(g_mtx);
+		TransitionPhaseLocked(next, disp);
+	}
 	std::string g_currentScene;
 	uint32_t g_seqSceneThis = 0;
 	uint32_t g_sceneMgrThis = 0;

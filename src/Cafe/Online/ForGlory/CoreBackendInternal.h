@@ -15,6 +15,7 @@
 namespace fs = std::filesystem;
 
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/Rollback/RollbackNet.h"
 
@@ -262,6 +263,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 
 		bool ConnectPreMatch(uint64_t timeoutMs);
 		void DisconnectHandover() noexcept;
+		void NoteMeasuredPeerRttMs(const std::string& peerKey, float rttMs) noexcept;
 		void SetLocalAppBlob(const uint8_t* data, size_t len) noexcept;
 		bool GetPeerAppBlob(int slot, std::vector<uint8_t>& out) const noexcept;
 		void SetGuestMemReader(GuestMemReadFn reader) noexcept;
@@ -298,6 +300,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 		void OnFrameChecksum(int32_t frame, uint64_t ramHash, uint32_t gameplayCrc) override;
 		Rollback::NetHudMetrics BuildNetHudMetrics() const override;
 		Rollback::NetStats Stats() const override;
+		void LogSummary() const override;
 		void RequestStop() noexcept override;
 		void Shutdown() override;
 
@@ -315,6 +318,9 @@ namespace ForGloryOnline::CoreBackend::Detail
 		float PeerRttMsLocked() const noexcept;
 		float PeerRttMs() const noexcept;
 		float SampleLivePeerRttMsLocked() const noexcept;
+		float LookupCachedPeerRttLocked() const noexcept;
+		void CachePeerRttLocked(float rttMs) noexcept;
+		void ApplyAutoDelayIfReadyLocked(float rttMs) noexcept;
 		void ResetChecksumRing() noexcept;
 		void InvalidateChecksumsFrom(int32_t fromFrame) noexcept;
 		void FlushConfirmedChecksums(int32_t maxSafeFrame, uint64_t nowUs) noexcept;
@@ -331,6 +337,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 		DelayPolicyConfig m_delayPolicy{};
 		int m_lastMmDefaultDelay = 1;
 		float m_lastMeasuredPeerRttMs = 0.0f;
+		std::unordered_map<std::string, float> m_peerRttCacheByKey;
 		bool m_autoDelayAppliedForMatch = false;
 		bool m_userDelayOverridden = false;
 		int m_userOverrideDelayFrames = 2;

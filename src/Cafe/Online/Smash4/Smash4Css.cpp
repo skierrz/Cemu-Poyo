@@ -1944,6 +1944,9 @@ namespace Smash4Online::Detail
 
 	void TriggerOnlineCssStart()
 	{
+		// Fail closed outside CssInteractive / CharPick or while inside MeleeScene (prevents #50 white-screen hijack).
+		if (!CanTriggerOnlineCssStart(GetMatchLifecyclePhase(), g_inMeleeScene.load(std::memory_order_acquire)))
+			return;
 		bool coinPlaced = false;
 		bool inRoom = false;
 		bool locked = false;
