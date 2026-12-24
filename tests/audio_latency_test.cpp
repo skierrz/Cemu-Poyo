@@ -2028,6 +2028,122 @@ void TestBgmSpeculativeStopDeferralAndClassification()
 		static_cast<unsigned long long>(st.pinsReleased));
 }
 
+void TestMatchStartWarmupAndCssLoadTransitionCushion()
+{
+	// 1. Replays EngageGameplayMatchRollback() -> NotifyTransitionFade() -> 270 ms RollbackCow::Init()
+	//    freeze -> NoteRollback(kMaxRollbackExtraMs) warmup cushion -> simFrame=0..60 CoW cold-page
+	//    fault spikes (26-30 ms frame stalls during 3..2..1..GO!) -> clean 60 fps gameplay.
+	//    Proves:
+	//      a) NotifyTransitionFade() arms the temporary 32 ms transition cushion (without bumping rollbackNotes).
+	//      b) With the 32 ms warmup cushion active, 26-30 ms CoW fault spikes survive with 0 underruns.
+	//      c) After 6 s of clean playback, cushion decays completely back to 24 ms (0 ratcheting, <= 48 ms peak).
+	{
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		std::vector<int16_t> blk(kBlockFrames * kChannels, 9000);
+		std::vector<int16_t> out(480 * kChannels, 0);
+
+		CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+		CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+
+		const uint64_t rbNotesBefore = ring.GetStats().rollbackNotes;
+		ring.NotifyTransitionFade();
+		CHECK(ring.GetStats().rollbackNotes == rbNotesBefore);
+		CHECK(ring.GetRollbackExtraMs() == AudioLatencyRing::kMaxRollbackExtraMs);
+		CHECK(ring.ComputePolicy(kDelayBlocks).effectiveTargetFrames == 1536u); // 32 ms
+
+		// Simulate 270 ms RollbackCow::Init() silence, then refresh match-start warmup cushion.
+		for (int i = 0; i < 27; ++i)
+			CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+		ring.NoteRollback(AudioLatencyRing::kMaxRollbackExtraMs);
+
+		// Prime to 32 ms target (3 blocks = 36 ms) via NeedAdditionalBlocks() fast catch-up.
+		CHECK(ring.NeedAdditionalBlocks(kDelayBlocks));
+		CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+		CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+		CHECK(ring.NeedAdditionalBlocks(kDelayBlocks)); // Still asks for block #3 to reach 32 ms cushion!
+		CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+		CHECK(!ring.NeedAdditionalBlocks(kDelayBlocks));
+
+		const uint64_t underrunsBeforeIntro = ring.GetStats().underrunEvents;
+		// Survive a 30 ms CoW cold-page fault stall (3 consecutive 10 ms WASAPI pulls = 1440 frames < 1728 buffered)!
+		for (int p = 0; p < 3; ++p)
+			CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+		CHECK(ring.GetStats().underrunEvents == underrunsBeforeIntro); // ZERO underruns during 30 ms 3..2..1..GO! hitch!
+
+		// Run 6 s of clean 60 fps playback and prove full decay back to 24 ms base target.
+		double tPush = 12.0;
+		double tPull = 10.0;
+		while (tPull <= 6000.0)
+		{
+			if (tPush <= tPull)
+			{
+				CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+				tPush += 12.0;
+			}
+			else
+			{
+				CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+				tPull += 10.0;
+			}
+		}
+		CHECK(ring.GetRollbackExtraMs() == 0u);
+		CHECK(ring.ComputePolicy(kDelayBlocks).effectiveTargetFrames == 1152u); // exact 24 ms steady target
+		CHECK(ring.GetStats().peakBufferedFrames <= 2304u);                    // strict <= 48 ms ceiling
+		REACHED("match_start_warmup_cushion");
+	}
+
+	// 2. Repeated underruns during heavy 35-40 ms/frame CSS loading step reprimeThresholdFrames up
+	//    from 24 ms (2 blocks) to 32 ms (3 blocks) so audio waits for a full 32 ms cushion before
+	//    fading back in, then resets back to 24 ms after >= 1.0 s of clean uninterrupted playback.
+	{
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		std::vector<int16_t> blk(kBlockFrames * kChannels, 14000);
+		std::vector<int16_t> out(480 * kChannels, 0);
+
+		CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+		// Underrun #1 -> reprime stays at 2 blocks (24 ms) for brisk single-stall recovery.
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+		CHECK(ring.IsRepriming());
+		CHECK(ring.ComputePolicy(kDelayBlocks).reprimeThresholdFrames == 1152u);
+
+		// Resume with 2 blocks, then hit Underrun #2 within < 1 s (sustained CSS load stall!).
+		CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+		CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+		CHECK(!ring.IsRepriming());
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480); // drains remaining 192 -> Underrun #2!
+		CHECK(ring.IsRepriming());
+		CHECK(ring.ComputePolicy(kDelayBlocks).reprimeThresholdFrames == 1536u); // stepped up to 32 ms (3 blocks)!
+
+		// Pushing only 2 blocks (1152 < 1536) MUST remain silently re-priming!
+		CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+		CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+		CHECK(ring.IsRepriming());
+
+		// Pushing block #3 (1728 >= 1536) resumes smoothly with full 32 ms safety cushion!
+		CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+		CHECK(!ring.IsRepriming());
+
+		// After >= 1.0 s of clean playback, consecutive underrun hysteresis resets back to 24 ms.
+		double tPush = 12.0;
+		double tPull = 10.0;
+		while (tPull <= 1200.0)
+		{
+			if (tPush <= tPull) { CHECK(ring.PushBlock(blk.data(), kDelayBlocks)); tPush += 12.0; }
+			else { CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480); tPull += 10.0; }
+		}
+		CHECK(ring.ComputePolicy(kDelayBlocks).reprimeThresholdFrames == 1152u);
+		REACHED("consecutive_underrun_32ms_reprime");
+	}
+
+	std::printf("  [PASS] Match-start 3..2..1..GO! warmup cushion & consecutive-underrun 32ms re-prime hysteresis\n");
+}
+
 } // namespace
 
 int main()
@@ -2043,6 +2159,7 @@ int main()
 	TestRollbackAudioFixedPointMonotonicity();
 	TestNotifyDiscontinuityAndRollbackBursts();
 	TestMenuTransitionStallAndReprimeSmoothness();
+	TestMatchStartWarmupAndCssLoadTransitionCushion();
 	TestSmash4RollbackFreeAudio1600Rollbacks();
 	TestNuscPlayRegisterAbiAndScratchWriteback();
 	TestBgmSpeculativeStopDeferralAndClassification();
@@ -2070,6 +2187,8 @@ int main()
 		"rollback_cushion_decay",
 		"rollback_burst_1000f_property",
 		"menu_transition_smooth_reprime",
+		"match_start_warmup_cushion",
+		"consecutive_underrun_32ms_reprime",
 		"external_queue_fade_drain",
 		"fiber_depth_table",
 		"cow_4k_page_carving",
