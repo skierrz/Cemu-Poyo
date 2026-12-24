@@ -607,6 +607,13 @@ namespace ForGloryOnline::CoreBackend
 			m_savedFrame0 = false;
 			ResetChecksumRing();
 			MaybeEmitRouteDiagnostic(m_adapter, cfgCopy, PeerRttMs(), &m_everSwitchedToDirect);
+			if (IsLocalChatDisabled())
+			{
+				const uint8_t flag[1] = { 1u };
+				(void)m_adapter.SendGameSetupAction(
+					kSetupActionChatDisabled, 0xFFu, std::span<const uint8_t>(flag, 1u),
+					0u, Rollback::WiiuNetAdapter::NowUs());
+			}
 			return true;
 		}
 
@@ -811,9 +818,21 @@ namespace ForGloryOnline::CoreBackend
 				return 0u;
 			std::vector<Rollback::ReceivedSetupAction> raw;
 			const size_t n = m_adapter.DrainReceivedSetupActions(raw);
+			std::string remoteNameFallback;
+			{
+				std::lock_guard lk(m_mtx);
+				remoteNameFallback = m_remoteName;
+			}
 			out.reserve(out.size() + raw.size());
+			size_t forwarded = 0u;
 			for (const auto& a : raw)
 			{
+				if (a.actionKind == kSetupActionChatDisabled)
+				{
+					const bool peerDisabled = (a.payloadLen > 0u && a.payload[0] != 0u);
+					OnPeerChatDisabledSignal(static_cast<int>(a.fromSlot), remoteNameFallback, peerDisabled);
+					continue;
+				}
 				smash4_online::ReceivedSetupAction dst{};
 				dst.from_slot = a.fromSlot;
 				dst.action_kind = a.actionKind;
@@ -821,8 +840,9 @@ namespace ForGloryOnline::CoreBackend
 				dst.match_index = a.matchIndex;
 				dst.payload.assign(a.payload.data(), a.payload.data() + a.payloadLen);
 				out.push_back(std::move(dst));
+				++forwarded;
 			}
-			return n;
+			return forwarded;
 		}
 
 		uint16_t WiiuNetCoreTransport::BoundPort() const noexcept

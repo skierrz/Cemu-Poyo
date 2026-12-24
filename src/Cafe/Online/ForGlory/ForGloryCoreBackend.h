@@ -272,6 +272,15 @@ namespace ForGloryOnline::CoreBackend
 	void ChatAddNotice(const std::string& text);
 	void ChatLeaveMatchGroup();
 
+	// Disable-chat peer signaling & grey system-message feedback ("<OpponentName> has chat disabled").
+	inline constexpr uint8_t kSetupActionChatDisabled = 0x52u;
+	void SetLocalChatDisabled(bool disabled) noexcept;
+	bool IsLocalChatDisabled() noexcept;
+	void OnPeerChatDisabledSignal(int slot, const std::string& peerName, bool disabled);
+	void ResetPeerChatDisabledState() noexcept;
+	bool IsPeerChatDisabled(int slot) noexcept;
+	std::string FormatPeerChatDisabledNotice(std::string_view opponentName, bool rankedBlindActive = false);
+
 	void QuickChatSetOnCss(bool onCss);
 	void QuickChatSetDefaultPhrasesIfEmpty();
 	void QuickChatFilterPad(int chan, uint16_t* gcButtons);
