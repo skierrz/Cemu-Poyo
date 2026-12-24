@@ -67,6 +67,17 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 
 	inline constexpr uint32_t kConnectOrderPeerFirstWaitMs = 1000u;
 	inline constexpr uint32_t kConnectFailedAfterMs = 4000u;
+	inline constexpr uint32_t kPreMmNatHeadstartMs = 450u;
+	inline constexpr uint32_t kPreMmProbe6WaitCapMs = 400u;
+
+	// Pure pre-Frame-0 RTT wait budget and honest 2-leg vs 1-leg route RTT helpers.
+	uint32_t ComputePreMatchRttWaitMs(uint16_t activeRelayRttMs) noexcept;
+	int32_t ResolveRouteRttMs(wiiunet::RelayRouteKind route,
+	                          uint16_t peerDirectRttMs,
+	                          uint16_t peerRelayedRttMs,
+	                          float fallbackRttMs) noexcept;
+	int32_t ResolveRouteRelayLegMs(wiiunet::RelayRouteKind route,
+	                               uint16_t activeRelayRttMs) noexcept;
 
 	struct ConnectOrderEndpoint
 	{
@@ -115,7 +126,8 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 	struct RouteDiagnosticSnapshot
 	{
 		wiiunet::RelayRouteKind route = wiiunet::RelayRouteKind::kUnconnected;
-		int32_t rttMs = -1; // < 0 means unmeasured ("na")
+		int32_t rttMs = -1;       // < 0 means unmeasured ("na"); strictly 2-leg peer RTT
+		int32_t relayLegRttMs = -1; // < 0 means omitted; 1-leg local->relay RTT on kRegionalRelay
 		wiiunet::NatMappingStatus natStatus{};
 		bool natSkipped = false;
 		bool ipv6Ready = false;
@@ -260,7 +272,8 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		                                             bool dslite,
 		                                             bool switched = false,
 		                                             bool peerHasIpv6 = false,
-		                                             bool peerHasIpv4Cand = false) const;
+		                                             bool peerHasIpv4Cand = false,
+		                                             int32_t relayLegRttMs = -1) const;
 
 	private:
 		void StartDiscoveryLocked();

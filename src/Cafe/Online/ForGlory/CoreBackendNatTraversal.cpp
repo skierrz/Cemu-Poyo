@@ -329,6 +329,48 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		return m_failures.size();
 	}
 
+	uint32_t ComputePreMatchRttWaitMs(uint16_t activeRelayRttMs) noexcept
+	{
+		if (activeRelayRttMs == 0xFFFFu || activeRelayRttMs == 0u)
+			return 600u;
+		const uint32_t est = static_cast<uint32_t>(activeRelayRttMs) * 2u + 250u;
+		return std::clamp<uint32_t>(est, 600u, 900u);
+	}
+
+	int32_t ResolveRouteRttMs(wiiunet::RelayRouteKind route,
+	                          uint16_t peerDirectRttMs,
+	                          uint16_t peerRelayedRttMs,
+	                          float fallbackRttMs) noexcept
+	{
+		if (route == wiiunet::RelayRouteKind::kDirectP2P ||
+		    route == wiiunet::RelayRouteKind::kDirectIPv6)
+		{
+			if (peerDirectRttMs != 0xFFFFu)
+				return static_cast<int32_t>(peerDirectRttMs);
+		}
+		else if (route == wiiunet::RelayRouteKind::kRegionalRelay)
+		{
+			// Strictly 2-leg peer relayed RTT; NEVER report 1-leg ActiveRelayRttMs() as peer rtt=.
+			if (peerRelayedRttMs != 0xFFFFu)
+				return static_cast<int32_t>(peerRelayedRttMs);
+		}
+		if (fallbackRttMs > 0.0f && std::isfinite(fallbackRttMs))
+		{
+			const double rounded = std::round(static_cast<double>(fallbackRttMs));
+			if (rounded >= 0.0 && rounded <= 65534.0)
+				return static_cast<int32_t>(rounded);
+		}
+		return -1;
+	}
+
+	int32_t ResolveRouteRelayLegMs(wiiunet::RelayRouteKind route,
+	                               uint16_t activeRelayRttMs) noexcept
+	{
+		if (route != wiiunet::RelayRouteKind::kRegionalRelay || activeRelayRttMs == 0xFFFFu)
+			return -1;
+		return static_cast<int32_t>(activeRelayRttMs);
+	}
+
 	const char* RelayRouteKindTag(wiiunet::RelayRouteKind route) noexcept
 	{
 		switch (route)
@@ -392,11 +434,17 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 			ipv6Tag = "pending";
 
 		std::string line;
-		line.reserve(128u);
+		line.reserve(144u);
 		line += "[4GloryNet] route=";
 		line += routeTag;
 		line += " rtt=";
 		line += rttStr;
+		if (snap.route == wiiunet::RelayRouteKind::kRegionalRelay && snap.relayLegRttMs >= 0)
+		{
+			line += " relay_leg=";
+			line += std::to_string(snap.relayLegRttMs);
+			line += "ms";
+		}
 		line += " upnp=";
 		line += upnpTag;
 		line += " natpmp=";
@@ -1155,11 +1203,13 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		bool dslite,
 		bool switched,
 		bool peerHasIpv6,
-		bool peerHasIpv4Cand) const
+		bool peerHasIpv4Cand,
+		int32_t relayLegRttMs) const
 	{
 		RouteDiagnosticSnapshot snap{};
 		snap.route = route;
 		snap.rttMs = rttMs;
+		snap.relayLegRttMs = (route == wiiunet::RelayRouteKind::kRegionalRelay) ? relayLegRttMs : -1;
 		snap.dslite = dslite;
 		snap.switched = switched;
 		snap.peerHasIpv6 = peerHasIpv6;
