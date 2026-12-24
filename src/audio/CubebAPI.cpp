@@ -174,6 +174,13 @@ void CubebAPI::NotifyTransitionFade()
 	m_ring.NotifyTransitionFade();
 }
 
+bool CubebAPI::GetRingStats(AudioLatencyRing::Stats& outStats) const
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	outStats = m_ring.GetStats();
+	return true;
+}
+
 void CubebAPI::SetVolume(sint32 volume)
 {
 	IAudioAPI::SetVolume(volume);

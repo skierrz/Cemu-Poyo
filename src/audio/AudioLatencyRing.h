@@ -63,6 +63,26 @@ public:
 		uint64_t transitionFades = 0;
 	};
 
+	static Stats ComputeStatsDelta(const Stats& end, const Stats& start) noexcept
+	{
+		auto diffU64 = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
+			return (a >= b) ? (a - b) : a;
+		};
+		Stats d{};
+		d.hardTrims = diffU64(end.hardTrims, start.hardTrims);
+		d.softTrims = diffU64(end.softTrims, start.softTrims);
+		d.droppedOldFrames = diffU64(end.droppedOldFrames, start.droppedOldFrames);
+		d.underrunEvents = diffU64(end.underrunEvents, start.underrunEvents);
+		d.underrunFrames = diffU64(end.underrunFrames, start.underrunFrames);
+		d.reprimeEvents = diffU64(end.reprimeEvents, start.reprimeEvents);
+		d.reprimeSilenceFrames = diffU64(end.reprimeSilenceFrames, start.reprimeSilenceFrames);
+		d.peakBufferedFrames = end.peakBufferedFrames;
+		d.resampledOutputFrames = diffU64(end.resampledOutputFrames, start.resampledOutputFrames);
+		d.rollbackNotes = diffU64(end.rollbackNotes, start.rollbackNotes);
+		d.transitionFades = diffU64(end.transitionFades, start.transitionFades);
+		return d;
+	}
+
 	struct LatencyPolicy
 	{
 		size_t needThresholdFrames = 0;

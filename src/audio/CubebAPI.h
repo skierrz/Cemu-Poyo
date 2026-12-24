@@ -39,6 +39,7 @@ public:
 	void NotifyDiscontinuity(uint32 rollbackFrames = 0u) override;
 	void NotifyRollbackBurst(uint32 rollbackFrames) override;
 	void NotifyTransitionFade() override;
+	bool GetRingStats(AudioLatencyRing::Stats& outStats) const override;
 	void SetVolume(sint32 volume) override;
 
 	static std::vector<DeviceDescriptionPtr> GetDevices();

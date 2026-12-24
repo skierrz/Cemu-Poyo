@@ -356,6 +356,13 @@ void XAudio2API::NotifyTransitionFade()
 		SubmitPendingLocked(true);
 }
 
+bool XAudio2API::GetRingStats(AudioLatencyRing::Stats& outStats) const
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	outStats = m_ring.GetStats();
+	return true;
+}
+
 uint32 XAudio2API::GetQueuedBuffers() const
 {
 	XAUDIO2_VOICE_STATE state{};
