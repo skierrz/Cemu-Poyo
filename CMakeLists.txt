@@ -4,6 +4,9 @@ option(ENABLE_VCPKG "Enable the vcpkg package manager" ON)
 option(MACOS_BUNDLE "The executable when built on macOS will be created as an application bundle" OFF)
 option(ALLOW_PORTABLE "Allow Cemu to be run in portable mode" ON)
 option(CEMU_BUILD_TESTS "Build Cemu regression tests" OFF)
+if(CEMU_BUILD_TESTS)
+	enable_testing()
+endif()
 
 # used by CI script to set version:
 set(EMULATOR_VERSION_MAJOR "0" CACHE STRING "")
@@ -407,6 +410,20 @@ if(CEMU_BUILD_TESTS AND WIN32)
 		endif()
 		add_test(NAME CemuForGloryPlugin COMMAND CemuForGloryPluginTest)
 	endif()
+endif()
+
+if(CEMU_BUILD_TESTS)
+	enable_testing()
+	add_executable(CemuRollbackCodeCaveSpansTest
+		tests/rollback_codecave_spans_test.cpp
+	)
+	target_include_directories(CemuRollbackCodeCaveSpansTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	if(MSVC)
+		set_property(TARGET CemuRollbackCodeCaveSpansTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuRollbackCodeCaveSpans COMMAND CemuRollbackCodeCaveSpansTest)
 endif()
 
 set(NO_ASIO_BUILD ON CACHE BOOL "" FORCE)

@@ -279,11 +279,12 @@ namespace Rollback
 				const auto id = r->areaId;
 				if (id == MMU_MEM_AREA_ID::CODE_CAVE)
 				{
-					// Track ONLY allocated graphic-pack PatchGroup code caves (e.g. mod per-fighter runtime
-					// state like HardPressAirdodge _hpaData) while keeping host/online scratch excluded.
+					// Track only allocated graphic-pack PatchGroup code caves (e.g. .asm mods
+					// storing mutable runtime state in a code cave) while keeping host/online
+					// scratch caves excluded.
 					const uint64_t caveBase = r->getBase();
 					const uint64_t caveEnd = caveBase + static_cast<uint64_t>(r->getSize());
-					std::vector<std::pair<uint64_t, uint64_t>> pgRanges;
+					std::vector<CodeCaveRegion> regions;
 					for (const auto& gp : GraphicPack2::GetActiveGraphicPacks())
 					{
 						if (!gp)
@@ -295,12 +296,7 @@ namespace Rollback
 							const uint64_t pgBase = pg->getCodeCaveBase();
 							const uint64_t pgSize = pg->getCodeCaveSize();
 							if (pgBase != 0 && pgSize != 0)
-							{
-								const uint64_t a = std::max<uint64_t>(caveBase, pgBase & ~4095ULL);
-								const uint64_t b = std::min<uint64_t>(caveEnd, (pgBase + pgSize + 4095ULL) & ~4095ULL);
-								if (b > a)
-									pgRanges.emplace_back(a, b);
-							}
+								regions.push_back({pgBase, pgSize});
 							// Also cover explicit CODE_CAVE PatchEntryInstruction pages (e.g. mods writing
 							// directly to 0x018xxxxx without `.origin = codecave`).
 							for (PatchEntry* pe : pg->getPatches())
@@ -310,52 +306,17 @@ namespace Rollback
 									continue;
 								const uint64_t va = instr->getRelocatedAddr();
 								const uint64_t sz = instr->getSize();
-								if (sz == 0 || va < caveBase || va >= caveEnd)
-									continue;
-								const uint64_t a = std::max<uint64_t>(caveBase, va & ~4095ULL);
-								const uint64_t b = std::min<uint64_t>(caveEnd, (va + sz + 4095ULL) & ~4095ULL);
-								if (b > a)
-									pgRanges.emplace_back(a, b);
+								if (sz != 0 && va >= caveBase && va < caveEnd)
+									regions.push_back({va, sz});
 							}
 						}
 					}
-					if (!pgRanges.empty())
+					uint64_t totalCaveBytes = 0;
+					const size_t mergedCount = CollectCodeCaveSpans(caveBase, caveEnd, regions, mergedExcl, spans, &totalCaveBytes);
+					if (mergedCount > 0)
 					{
-						std::sort(pgRanges.begin(), pgRanges.end());
-						std::vector<std::pair<uint64_t, uint64_t>> mergedPg;
-						for (const auto& pr : pgRanges)
-						{
-							if (!mergedPg.empty() && pr.first <= mergedPg.back().second)
-								mergedPg.back().second = std::max(mergedPg.back().second, pr.second);
-							else
-								mergedPg.push_back(pr);
-						}
-						uint64_t totalCaveBytes = 0;
-						for (const auto& pr : mergedPg)
-						{
-							uint64_t cur = pr.first;
-							const uint64_t end = pr.second;
-							for (const auto& ex : mergedExcl)
-							{
-								if (static_cast<uint64_t>(ex.second) <= cur)
-									continue;
-								if (static_cast<uint64_t>(ex.first) >= end)
-									break;
-								if (static_cast<uint64_t>(ex.first) > cur)
-								{
-									spans.push_back({static_cast<uint32_t>(cur), static_cast<uint32_t>(static_cast<uint64_t>(ex.first) - cur)});
-									totalCaveBytes += static_cast<uint64_t>(ex.first) - cur;
-								}
-								cur = std::max<uint64_t>(cur, ex.second);
-							}
-							if (cur < end)
-							{
-								spans.push_back({static_cast<uint32_t>(cur), static_cast<uint32_t>(end - cur)});
-								totalCaveBytes += end - cur;
-							}
-						}
 						cemuLog_log(LogType::Force, "[RollbackCow] Tracking {} graphic-pack PatchGroup CODE_CAVE span(s) ({} KiB)",
-							mergedPg.size(), totalCaveBytes / 1024u);
+							mergedCount, totalCaveBytes / 1024u);
 					}
 					continue;
 				}
