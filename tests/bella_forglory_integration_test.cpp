@@ -6633,6 +6633,357 @@ namespace
 			BFG_CHECK(!ShouldRebindLocalRoomSlotAfterSitOut(61u, false, false, false, 2u, 0xFFu, false, 2u));
 		}
 	}
+
+	void TestV035RoomGuestCursorPortraitAndFlagsFixes()
+	{
+		using namespace ForGloryOnline::CoreBackend::Detail;
+
+		// 1. Bug #1: Guest localSlot = 1..3 native cursor/pad/slot isolation + Host-leave promotion 1 -> 0.
+		{
+			using namespace Smash4Online;
+
+			// 1a. ResolveLocalCssCursorIdx: 1v1 always 0; Room returns 0..3 when assigned, -1 when awaiting RoomReply.
+			BFG_CHECK(ResolveLocalCssCursorIdx(false, -1) == 0);
+			BFG_CHECK(ResolveLocalCssCursorIdx(false, 2) == 0);
+			BFG_CHECK(ResolveLocalCssCursorIdx(true, -1) == -1);
+			BFG_CHECK(ResolveLocalCssCursorIdx(true, 4) == -1);
+			for (int s = 0; s < 4; ++s)
+				BFG_CHECK(ResolveLocalCssCursorIdx(true, s) == s);
+
+			// 1b. BuildRoomCssPadSlots: awaiting RoomReply (-1) clears ALL 8 slots to 0xFF (no premature Slot 0 bind);
+			// Guest localSlot=1 binds ONLY padEntry[1]+0 = activePad and clears padEntry[0]+0 = 0xFF!
+			{
+				const auto pendingPads = BuildRoomCssPadSlots(-1, LocalPadSource::GameCube, 0u);
+				for (int s = 0; s < 8; ++s)
+					BFG_CHECK(pendingPads[s] == 0xFFu);
+
+				const auto guest1Gc = BuildRoomCssPadSlots(1, LocalPadSource::GameCube, 0u);
+				BFG_CHECK(guest1Gc[0] == 0xFFu);
+				BFG_CHECK(guest1Gc[1] == 9u);
+				for (int s = 2; s < 8; ++s)
+					BFG_CHECK(guest1Gc[s] == 0xFFu);
+
+				const auto guest2Vpad = BuildRoomCssPadSlots(2, LocalPadSource::Vpad, 0u);
+				BFG_CHECK(guest2Vpad[0] == 0xFFu && guest2Vpad[1] == 0xFFu && guest2Vpad[2] == 0u && guest2Vpad[3] == 0xFFu);
+
+				// Host-leave promotion 1 -> 0 moves pad binding cleanly from Slot 1 -> Slot 0.
+				const auto promotedHost = BuildRoomCssPadSlots(0, LocalPadSource::GameCube, 1u);
+				BFG_CHECK(promotedHost[0] == 10u);
+				for (int s = 1; s < 8; ++s)
+					BFG_CHECK(promotedHost[s] == 0xFFu);
+			}
+
+			// 1c. ResolveSlotEntryHolderSlot: local held empty puts coin[slotIdx] into cursors[slotIdx] (NEVER hardcoded 0!).
+			for (int s = 0; s < 4; ++s)
+			{
+				BFG_CHECK(ResolveSlotEntryHolderSlot(s, true) == static_cast<uint8_t>(s));
+				BFG_CHECK(ResolveSlotEntryHolderSlot(s, false) == 0xFFu);
+			}
+			BFG_CHECK(ResolveSlotEntryHolderSlot(-1, true) == 0xFFu);
+
+			// 1d. Cursor activation & slot edit ownership gates: Guest (localSlot=1) can ONLY activate cursor 1
+			// and edit Slot 1 - NEVER Slot 0 (Host) or Slots 2..3, and NEVER while awaiting RoomReply or sitting out.
+			BFG_CHECK(!CanActivateRoomCssCursor(true, -1, false, 0u));
+			BFG_CHECK(!CanActivateRoomCssCursor(true, 1, false, 0u));
+			BFG_CHECK(CanActivateRoomCssCursor(true, 1, false, 1u));
+			BFG_CHECK(!CanActivateRoomCssCursor(true, 1, false, 2u));
+			BFG_CHECK(!CanActivateRoomCssCursor(true, 1, true, 1u)); // sitting out blocked
+			BFG_CHECK(CanActivateRoomCssCursor(true, 0, false, 0u));
+			BFG_CHECK(!CanActivateRoomCssCursor(true, 0, false, 1u));
+			BFG_CHECK(CanActivateRoomCssCursor(false, -1, false, 0u));
+			BFG_CHECK(!CanActivateRoomCssCursor(false, -1, false, 1u));
+
+			BFG_CHECK(!CanEditRoomCssSlot(true, -1, 0u));
+			BFG_CHECK(!CanEditRoomCssSlot(true, 1, 0u));
+			BFG_CHECK(CanEditRoomCssSlot(true, 1, 1u));
+			BFG_CHECK(!CanEditRoomCssSlot(true, 1, 2u));
+			BFG_CHECK(CanEditRoomCssSlot(true, 0, 0u));
+			BFG_CHECK(!CanEditRoomCssSlot(true, 0, 1u));
+
+			// 1e. Room localSlot transition fighter init:
+			// - Initial Guest join (-1 -> 1): uses remembered pick (not Host's Slot 0 fighter).
+			// - Host-leave promotion (1 -> 0): preserves Guest's OWN live Slot 1 pick (Little Mac = 49)
+			//   or keeps coin held (0xFF) if Guest was holding coin, NEVER inheriting Host's Slot 0 Dedede!
+			uint8_t initFid = 0u, initCid = 0u;
+			ResolveRoomSlotTransitionInitFighter(-1, 1, 1u, 0xFFu, 0u, false, true, 14u, 2u, false, initFid, initCid);
+			BFG_CHECK(initFid == 14u && initCid == 2u);
+			ResolveRoomSlotTransitionInitFighter(-1, 1, 1u, 0xFFu, 0u, false, false, 4u, 0u, false, initFid, initCid);
+			BFG_CHECK(initFid == 0xFFu && initCid == 0u);
+			// Promotion 1 -> 0 with Little Mac placed on Slot 1:
+			ResolveRoomSlotTransitionInitFighter(1, 0, 2u, 49u, 3u, false, true, 14u, 2u, false, initFid, initCid);
+			BFG_CHECK(initFid == 49u && initCid == 3u);
+			// Promotion 1 -> 0 while Guest is holding coin in hand: keeps coin held (0xFF):
+			ResolveRoomSlotTransitionInitFighter(1, 0, 2u, 49u, 3u, true, true, 14u, 2u, false, initFid, initCid);
+			BFG_CHECK(initFid == 0xFFu && initCid == 0u);
+
+			// 1f. READY TO FIGHT! banner gate: never fires while awaiting RoomReply (-1), sitting out, holding coin, or locked.
+			BFG_CHECK(!ShouldShowOnlineCssReadyBanner(true, -1, false, true, false, false));
+			BFG_CHECK(!ShouldShowOnlineCssReadyBanner(true, 1, true, true, false, false));
+			BFG_CHECK(!ShouldShowOnlineCssReadyBanner(true, 1, false, false, false, false));
+			BFG_CHECK(!ShouldShowOnlineCssReadyBanner(true, 1, false, true, false, true));
+			BFG_CHECK(ShouldShowOnlineCssReadyBanner(true, 1, false, true, false, false));
+			BFG_CHECK(ShouldShowOnlineCssReadyBanner(false, -1, false, true, false, false));
+		}
+
+		// 2. Bug #2: Remote Room players' picked fighters render on Game 1 (no blind-pick blank card!)
+		// and local RoomMemberState broadcasts 0xFF when unselected/holding coin (no stale Mario leak).
+		{
+			using namespace Smash4Online;
+
+			// Game 1 Lobby (gameNumber=1, roomStatus=0): remote occupied player with Dedede (29) / Luigi (14) MUST render!
+			BFG_CHECK(ShouldRenderRemoteRoomSlotFighter(true, false, false, 29u, 1u, 0u));
+			BFG_CHECK(ShouldRenderRemoteRoomSlotFighter(true, false, false, 14u, 1u, 0u));
+			BFG_CHECK(ShouldRenderRemoteRoomSlotFighter(true, false, false, 49u, 2u, 0u));
+			// Unpicked (0xFF), sitting out, watching, or unoccupied MUST NOT render a fighter card.
+			BFG_CHECK(!ShouldRenderRemoteRoomSlotFighter(true, false, false, 0xFFu, 1u, 0u));
+			BFG_CHECK(!ShouldRenderRemoteRoomSlotFighter(true, true, false, 29u, 1u, 0u));
+			BFG_CHECK(!ShouldRenderRemoteRoomSlotFighter(true, false, true, 29u, 1u, 0u));
+			BFG_CHECK(!ShouldRenderRemoteRoomSlotFighter(false, false, false, 29u, 1u, 0u));
+
+			// RoomMemberState broadcast fighter selection:
+			uint8_t txFid = 0u, txCid = 0u;
+			// Placed coin on Little Mac (49, costume 5) -> broadcasts 49/5.
+			ResolveRoomMemberBroadcastFighter(true, 49u, 5u, false, 4u, 0u, txFid, txCid);
+			BFG_CHECK(txFid == 49u && txCid == 5u);
+			// Coin held in hand / unselected (!coinPlaced, !ready) -> broadcasts 0xFF (NOT stale fallback Mario 4!).
+			ResolveRoomMemberBroadcastFighter(false, 0xFFu, 0u, false, 4u, 0u, txFid, txCid);
+			BFG_CHECK(txFid == 0xFFu && txCid == 0u);
+			// Ready with placed coin -> broadcasts placed fighter.
+			ResolveRoomMemberBroadcastFighter(true, 29u, 2u, true, 4u, 0u, txFid, txCid);
+			BFG_CHECK(txFid == 29u && txCid == 2u);
+			// Ready fallback if liveFid unavailable -> uses remembered fallback.
+			ResolveRoomMemberBroadcastFighter(false, 0xFFu, 0u, true, 29u, 2u, txFid, txCid);
+			BFG_CHECK(txFid == 29u && txCid == 2u);
+		}
+
+		// 3. Bug #3: maxPlayers (2 vs 4) and Public/Private visibility survive create_room -> RoomReply / RoomRoster.
+		{
+			namespace fs = std::filesystem;
+			const fs::path tmpDir = fs::temp_directory_path() / "forglory_test_v035_room_flags";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+
+			{
+				std::ofstream uf(tmpDir / "user.json", std::ios::binary);
+				uf << R"({"uid":"33333333-3333-4333-8333-333333333333","connectCode":"HOST#49","displayName":"BZCharon","playKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"})";
+			}
+
+			wiiunet::udp::ensure_wsa();
+			wiiunet::udp::UdpSock mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			BFG_CHECK(mockMm != wiiunet::udp::kBadSock);
+			sockaddr_in bindAddr{};
+			bindAddr.sin_family = AF_INET;
+			bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			bindAddr.sin_port = 0;
+			BFG_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0);
+			sockaddr_in boundAddr{};
+			wiiunet::udp::SockLen boundLen = sizeof(boundAddr);
+			BFG_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&boundAddr), &boundLen) == 0);
+			const uint16_t mmPort = ntohs(boundAddr.sin_port);
+			BFG_CHECK(wiiunet::udp::set_nonblocking(mockMm));
+
+			BrawlOnlineCore::HostCallbacks cbs{};
+			ForGloryOnline::CoreBackend::SetActive(true);
+			BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", mmPort, "http://127.0.0.1:1", cbs);
+
+			auto recvCreatePkt = [&](smash4_online::MmPacket& outPkt, sockaddr_in& outAddr) -> bool {
+				std::array<uint8_t, 2048> buf{};
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+				while (std::chrono::steady_clock::now() < deadline)
+				{
+					BrawlOnlineCore::GameAliveBeat();
+					wiiunet::udp::SockLen alen = sizeof(outAddr);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0,
+					                         reinterpret_cast<sockaddr*>(&outAddr), &alen);
+					if (n > 0 && smash4_online::decode_mm_packet(buf.data(), static_cast<size_t>(n), outPkt) &&
+					    outPkt.type == smash4_online::MmMsgType::kRoomCreate)
+					{
+						return true;
+					}
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+				return false;
+			};
+
+			// 3a. Launcher IPC create_room(code=QAG9WT, maxPlayers=2, teams=false, public=true) MUST wire max_players=2 (not 4!).
+			{
+				std::ofstream jf(tmpDir / "join-room.json", std::ios::binary | std::ios::trunc);
+				jf << R"({"id":"ipc-qag9wt-2p","kind":"create","code":"QAG9WT","maxPlayers":2,"teams":false,"public":true})";
+			}
+			smash4_online::MmPacket rxIpcCreate{};
+			sockaddr_in ipcAddr{};
+			BFG_CHECK(recvCreatePkt(rxIpcCreate, ipcAddr));
+			BFG_CHECK(rxIpcCreate.room_code == "QAG9WT");
+			BFG_CHECK(rxIpcCreate.max_players == 2u);
+			BFG_CHECK((rxIpcCreate.flags & smash4_online::kMmFlagRoomPrivate) == 0u);
+			// Host RoomSetVisibility(Private) -> emits RoomMemberState (0x27) carrying kMmMemberStateRoomPrivate.
+			{
+				smash4_online::MmPacket rep{};
+				rep.type = smash4_online::MmMsgType::kRoomReply;
+				rep.status = smash4_online::MatchmakingError::kOk;
+				rep.local_slot = 0u;
+				rep.current_players = 1u;
+				rep.max_players = 2u;
+				rep.room_code = "QAG9WT";
+				std::vector<uint8_t> wire;
+				BFG_CHECK(smash4_online::encode_mm_packet(rep, wire));
+				BFG_CHECK(::sendto(mockMm, reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()), 0,
+				                   reinterpret_cast<const sockaddr*>(&ipcAddr), sizeof(ipcAddr)) == static_cast<int>(wire.size()));
+				std::this_thread::sleep_for(std::chrono::milliseconds(15));
+				(void)BrawlOnlineCore::GetRoomSnapshot();
+			}
+			BFG_CHECK(BrawlOnlineCore::RoomSetVisibility(BrawlOnlineCore::RoomVisibility::Private));
+			{
+				bool sawPrivMemberState = false;
+				std::array<uint8_t, 512> buf{};
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+				while (std::chrono::steady_clock::now() < deadline && !sawPrivMemberState)
+				{
+					sockaddr_in from{};
+					wiiunet::udp::SockLen flen = sizeof(from);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0,
+					                         reinterpret_cast<sockaddr*>(&from), &flen);
+					if (n >= static_cast<int>(kMmRoomMemberStateMinWireBytes) && buf[5] == kMmMsgRoomMemberState)
+					{
+						const uint8_t mflags = buf[smash4_online::kMmHeaderBytes + 16u];
+						if ((mflags & kMmMemberStateRoomPrivate) != 0u && (mflags & kMmMemberStateRoomPublic) == 0u)
+							sawPrivMemberState = true;
+					}
+					else
+					{
+						std::this_thread::sleep_for(std::chrono::milliseconds(5));
+					}
+				}
+				BFG_CHECK(sawPrivMemberState);
+			}
+			BFG_CHECK(BrawlOnlineCore::RoomLeave());
+
+			// 3b. In-game RoomCreate(isPublic=true, teams=false) MUST wire max_players=2 (matching 2 open slots),
+			// while RoomCreate(isPublic=false, teams=true) wires max_players=4 + kMmFlagRoomPrivate.
+			BFG_CHECK(BrawlOnlineCore::RoomCreate(/*isPublic=*/true, /*teams=*/false));
+			smash4_online::MmPacket rxInGame2p{};
+			sockaddr_in igAddr{};
+			BFG_CHECK(recvCreatePkt(rxInGame2p, igAddr));
+			BFG_CHECK(rxInGame2p.max_players == 2u);
+			BFG_CHECK((rxInGame2p.flags & smash4_online::kMmFlagRoomPrivate) == 0u);
+			BFG_CHECK(BrawlOnlineCore::RoomLeave());
+
+			BFG_CHECK(BrawlOnlineCore::RoomCreate(/*isPublic=*/false, /*teams=*/true));
+			smash4_online::MmPacket rxInGame4p{};
+			BFG_CHECK(recvCreatePkt(rxInGame4p, igAddr));
+			BFG_CHECK(rxInGame4p.max_players == 4u);
+			BFG_CHECK((rxInGame4p.flags & smash4_online::kMmFlagRoomPrivate) != 0u);
+			BFG_CHECK(BrawlOnlineCore::RoomLeave());
+
+			// 3c. Guest RoomJoin("QAG9WT") receiving RoomReply(local_slot=1, 2/2) + RoomRoster:
+			// - Legacy server (no Public/Private bits) stays fail-closed Private.
+			// - Server with kMmRosterFlagRoomPublic sets Guest isPublic=true / Public AND closes slots[2..3].
+			// - Server with kMmRosterFlagRoomPrivate flips Guest back to Private.
+			BFG_CHECK(BrawlOnlineCore::RoomJoin("QAG9WT", nullptr));
+			sockaddr_in guestAddr{};
+			bool gotJoin = false;
+			{
+				std::array<uint8_t, 2048> buf{};
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+				while (std::chrono::steady_clock::now() < deadline)
+				{
+					BrawlOnlineCore::GameAliveBeat();
+					wiiunet::udp::SockLen alen = sizeof(guestAddr);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0,
+					                         reinterpret_cast<sockaddr*>(&guestAddr), &alen);
+					smash4_online::MmPacket pkt{};
+					if (n > 0 && smash4_online::decode_mm_packet(buf.data(), static_cast<size_t>(n), pkt) &&
+					    pkt.type == smash4_online::MmMsgType::kRoomJoin)
+					{
+						gotJoin = true;
+						break;
+					}
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+			}
+			BFG_CHECK(gotJoin);
+			BFG_CHECK(!BrawlOnlineCore::GetRoomSnapshot().isPublic);
+
+			{
+				smash4_online::MmPacket rep{};
+				rep.type = smash4_online::MmMsgType::kRoomReply;
+				rep.status = smash4_online::MatchmakingError::kOk;
+				rep.local_slot = 1u;
+				rep.current_players = 2u;
+				rep.max_players = 2u;
+				rep.room_code = "QAG9WT";
+				std::vector<uint8_t> wire;
+				BFG_CHECK(smash4_online::encode_mm_packet(rep, wire));
+				BFG_CHECK(::sendto(mockMm, reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()), 0,
+				                   reinterpret_cast<const sockaddr*>(&guestAddr), sizeof(guestAddr)) == static_cast<int>(wire.size()));
+			}
+			{
+				// Legacy server RoomRoster (seq=1, neither visibility bit set): stays fail-closed Private, maxPlayers=2.
+				// Use distinct Host identity ("REBC#49", "Rebecca") vs local Guest user.json ("HOST#49", "BZCharon").
+				RoomRosterPacket rLegacy{};
+				rLegacy.roomCode = "QAG9WT";
+				rLegacy.hostSlot = 0u;
+				rLegacy.rosterSeq = 1u;
+				rLegacy.members.push_back({ 0u, static_cast<uint8_t>(kMmRosterFlagOccupied | kMmRosterFlagIsHost), 0xFFu, 29u, 0u, "REBC#49", "Rebecca" });
+				rLegacy.members.push_back({ 1u, kMmRosterFlagOccupied, 0xFFu, 0xFFu, 0u, "HOST#49", "BZCharon" });
+				std::vector<uint8_t> wire;
+				BFG_CHECK(EncodeRoomRoster(rLegacy, wire));
+				BFG_CHECK(::sendto(mockMm, reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()), 0,
+				                   reinterpret_cast<const sockaddr*>(&guestAddr), sizeof(guestAddr)) == static_cast<int>(wire.size()));
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(25));
+			const auto snapGuestLegacy = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(snapGuestLegacy.inRoom && !snapGuestLegacy.isHost && snapGuestLegacy.localSlot == 1);
+			BFG_CHECK(snapGuestLegacy.maxPlayers == 2u);
+			BFG_CHECK(snapGuestLegacy.slots.size() >= 4u);
+			BFG_CHECK(snapGuestLegacy.slots[0].open && snapGuestLegacy.slots[1].open);
+			BFG_CHECK(!snapGuestLegacy.slots[2].open && !snapGuestLegacy.slots[3].open);
+			BFG_CHECK(!snapGuestLegacy.isPublic && snapGuestLegacy.visibility == BrawlOnlineCore::RoomVisibility::Private);
+
+			{
+				RoomRosterPacket rPub{};
+				rPub.roomCode = "QAG9WT";
+				rPub.hostSlot = 0u;
+				rPub.rosterSeq = 2u;
+				rPub.members.push_back({ 0u, static_cast<uint8_t>(kMmRosterFlagOccupied | kMmRosterFlagIsHost | kMmRosterFlagRoomPublic), 0xFFu, 29u, 0u, "REBC#49", "Rebecca" });
+				rPub.members.push_back({ 1u, static_cast<uint8_t>(kMmRosterFlagOccupied | kMmRosterFlagRoomPublic), 0xFFu, 0xFFu, 0u, "HOST#49", "BZCharon" });
+				std::vector<uint8_t> wire;
+				BFG_CHECK(EncodeRoomRoster(rPub, wire));
+				BFG_CHECK(::sendto(mockMm, reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()), 0,
+				                   reinterpret_cast<const sockaddr*>(&guestAddr), sizeof(guestAddr)) == static_cast<int>(wire.size()));
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(25));
+			const auto snapGuestPub = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(snapGuestPub.maxPlayers == 2u);
+			BFG_CHECK(!snapGuestPub.slots[2].open && !snapGuestPub.slots[3].open);
+			BFG_CHECK(snapGuestPub.slots[0].fighterId == 29u);
+			BFG_CHECK(snapGuestPub.slots[0].name == "Rebecca");
+			BFG_CHECK(snapGuestPub.isPublic && snapGuestPub.visibility == BrawlOnlineCore::RoomVisibility::Public);
+
+			{
+				RoomRosterPacket rPriv{};
+				rPriv.roomCode = "QAG9WT";
+				rPriv.hostSlot = 0u;
+				rPriv.rosterSeq = 3u;
+				rPriv.members.push_back({ 0u, static_cast<uint8_t>(kMmRosterFlagOccupied | kMmRosterFlagIsHost | kMmRosterFlagRoomPrivate), 0xFFu, 29u, 0u, "REBC#49", "Rebecca" });
+				rPriv.members.push_back({ 1u, static_cast<uint8_t>(kMmRosterFlagOccupied | kMmRosterFlagRoomPrivate), 0xFFu, 0xFFu, 0u, "HOST#49", "BZCharon" });
+				std::vector<uint8_t> wire;
+				BFG_CHECK(EncodeRoomRoster(rPriv, wire));
+				BFG_CHECK(::sendto(mockMm, reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()), 0,
+				                   reinterpret_cast<const sockaddr*>(&guestAddr), sizeof(guestAddr)) == static_cast<int>(wire.size()));
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(25));
+			const auto snapGuestPriv = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(!snapGuestPriv.isPublic && snapGuestPriv.visibility == BrawlOnlineCore::RoomVisibility::Private);
+
+			BrawlOnlineCore::Shutdown();
+			ForGloryOnline::CoreBackend::SetActive(false);
+			wiiunet::udp::close_sock(mockMm);
+			fs::remove_all(tmpDir, ec);
+		}
+	}
+
 	// 30. v0.3.5 System-Level Fixes:
 	//     (a) PPCTimer virtual-clock continuity & BaseSnapshot graveyard pruning
 	//     (b) MatchLifecyclePhase Doubles post-MatchResult DC immunity & #50 ReturningToCss exclusivity
@@ -6954,6 +7305,181 @@ namespace
 			fs::remove_all(tmpDir, ec);
 		}
 	}
+
+	void TestV035Hotfix58OneVOneCssTokenAndYGuard()
+	{
+		using namespace Smash4Online;
+
+		// 1. Hotfix #58a: BuildOnlineCssEntryPadSlots must NEVER pre-bind GameState+0x4AC
+		// on an Empty (kind != 2) slot across GC (ports 0..3), Pro (Kpad), or GamePad (Vpad).
+		// Simulate retail CursorManager::Init + tryJoinAllPads for both 1v1 (maxCursors=1) and Room (maxCursors=4).
+		struct SimPadSource
+		{
+			LocalPadSource src;
+			uint32_t gcPort;
+			uint8_t expectedPadSlot;
+		};
+		constexpr SimPadSource kSources[] = {
+			{ LocalPadSource::Vpad,     0u, 0u  },
+			{ LocalPadSource::Kpad,     0u, 2u  },
+			{ LocalPadSource::GameCube, 0u, 9u  },
+			{ LocalPadSource::GameCube, 1u, 10u },
+			{ LocalPadSource::GameCube, 2u, 11u },
+			{ LocalPadSource::GameCube, 3u, 12u },
+		};
+
+		auto simulateCursorMgrInitAndJoin = [](const std::array<uint8_t, 8>& gsPadSlots,
+		                                       uint8_t initialKind0,
+		                                       uint32_t maxCursors,
+		                                       uint32_t& outActiveCursors,
+		                                       uint8_t& outKind0,
+		                                       bool& outCoinHeld) {
+			outActiveCursors = 0u;
+			outKind0 = initialKind0;
+			outCoinHeld = false;
+			// CursorManager::Init (0x0289EBB0..0x0289EC04): binds any non-0xFF slot without changing kind.
+			for (uint32_t s = 0u; s < maxCursors && s < 8u; ++s)
+			{
+				if (gsPadSlots[s] != 0xFFu)
+					++outActiveCursors;
+			}
+			// CursorManager::tryJoinAllPads (0x0289F0AC): bails if activeCursorCount >= maxCursors.
+			if (outActiveCursors < maxCursors)
+			{
+				++outActiveCursors;
+				outKind0 = 2u; // CSS::commitSlotEntry(kind=2, held=true)
+				outCoinHeld = true;
+			}
+		};
+
+		for (const auto& s : kSources)
+		{
+			// 1a. Cold 1v1 CSS entry (kind0=1 Empty): all 8 GameState+0x4AC slots MUST be 0xFF
+			// so CursorManager::Init leaves activeCursorCount=0 and tryJoinAllPads activates P1 token!
+			const auto cold1v1 = BuildOnlineCssEntryPadSlots(0, /*slotAlreadyHuman=*/false, s.src, s.gcPort);
+			for (int i = 0; i < 8; ++i)
+				BFG_CHECK(cold1v1[static_cast<size_t>(i)] == 0xFFu);
+
+			uint32_t activeCursors = 0u;
+			uint8_t finalKind0 = 0u;
+			bool coinHeld = false;
+			simulateCursorMgrInitAndJoin(cold1v1, /*initialKind0=*/1u, /*maxCursors=*/1u,
+				activeCursors, finalKind0, coinHeld);
+			BFG_CHECK(activeCursors == 1u);
+			BFG_CHECK(finalKind0 == 2u);
+			BFG_CHECK(coinHeld);
+
+			// Contrast (proves regression mode): unconditionally pre-binding Slot 0 while kind0=1 traps 1v1!
+			const auto badPrebind = BuildRoomCssPadSlots(0, s.src, s.gcPort);
+			simulateCursorMgrInitAndJoin(badPrebind, /*initialKind0=*/1u, /*maxCursors=*/1u,
+				activeCursors, finalKind0, coinHeld);
+			BFG_CHECK(activeCursors == 1u);
+			BFG_CHECK(finalKind0 == 1u); // trapped Empty!
+			BFG_CHECK(!coinHeld);
+
+			// 1b. Post-match 1v1 return (kind0=2 Human): Slot 0 binds physical padSlot, 1..7 are 0xFF.
+			const auto return1v1 = BuildOnlineCssEntryPadSlots(0, /*slotAlreadyHuman=*/true, s.src, s.gcPort);
+			BFG_CHECK(return1v1[0] == s.expectedPadSlot);
+			for (int i = 1; i < 8; ++i)
+				BFG_CHECK(return1v1[static_cast<size_t>(i)] == 0xFFu);
+
+			// 1c. Room Guest awaiting RoomReply (-1): ALL 0xFF regardless of slotAlreadyHuman.
+			const auto pendingGuestFalse = BuildOnlineCssEntryPadSlots(-1, false, s.src, s.gcPort);
+			const auto pendingGuestTrue = BuildOnlineCssEntryPadSlots(-1, true, s.src, s.gcPort);
+			for (int i = 0; i < 8; ++i)
+			{
+				BFG_CHECK(pendingGuestFalse[static_cast<size_t>(i)] == 0xFFu);
+				BFG_CHECK(pendingGuestTrue[static_cast<size_t>(i)] == 0xFFu);
+			}
+
+			// 1d. Room Host/Guest (slots 0..3): cold Empty -> all 0xFF; post-match Human -> ONLY localSlot bound.
+			for (int slot = 0; slot < 4; ++slot)
+			{
+				const auto coldRoom = BuildOnlineCssEntryPadSlots(slot, false, s.src, s.gcPort);
+				const auto humanRoom = BuildOnlineCssEntryPadSlots(slot, true, s.src, s.gcPort);
+				for (int i = 0; i < 8; ++i)
+				{
+					BFG_CHECK(coldRoom[static_cast<size_t>(i)] == 0xFFu);
+					BFG_CHECK(humanRoom[static_cast<size_t>(i)] == ((i == slot) ? s.expectedPadSlot : 0xFFu));
+				}
+			}
+
+			// 1e. Auto-join A fires on cold 1v1 entry for the active controller once Slot 0 is not yet joined.
+			BFG_CHECK(ShouldInjectCssAutoJoinA(s.src, s.gcPort, s.src, s.gcPort, true, false, 0u));
+			BFG_CHECK(!ShouldInjectCssAutoJoinA(s.src, s.gcPort, s.src, s.gcPort, true, true, 0u));
+		}
+
+		// 2. Hotfix #58b: CSS UiInput actionMasks normalization prevents Y (0x100) from triggering
+		// CSS::handleCancelInput -> CSS::unselectFighter after RuleViewScene / Mii / NameEntry / Popup
+		// clobber GlobalUiInput action 2 to 0x120 (B|Y) or 0x5120 (B|Y|L|ZL).
+		constexpr uint32_t kPadBitB = 0x0020u;
+		constexpr uint32_t kPadBitX = 0x0080u;
+		constexpr uint32_t kPadBitY = 0x0100u;
+		constexpr uint32_t kCostumePrevMask = 0x1100u; // L | Y (Cursor::setupButtonMasks 0x0289D264)
+		constexpr uint32_t kCostumeNextMask = 0x2080u; // R | X (Cursor::setupButtonMasks 0x0289D268)
+
+		auto simulateCssHandleCursorInput = [](uint32_t cancelActionMask,
+		                                       uint32_t padTrigBits,
+		                                       uint8_t& fid,
+		                                       uint8_t& cid,
+		                                       bool& coinPlaced) {
+			// Retail CSS::handleCursorInput (0x02053138) runs handleCancelInput BEFORE handleCostumeCycle.
+			if (coinPlaced && (padTrigBits & cancelActionMask) != 0u)
+			{
+				fid = 0xFFu;
+				coinPlaced = false;
+				return; // handleCancelInput returned 0 -> skips handleCostumeCycle!
+			}
+			if (coinPlaced)
+			{
+				if ((padTrigBits & kCostumePrevMask) != 0u)
+					cid = static_cast<uint8_t>((cid + 7u) % 8u);
+				else if ((padTrigBits & kCostumeNextMask) != 0u)
+					cid = static_cast<uint8_t>((cid + 1u) % 8u);
+			}
+		};
+
+		// Red-before-fix contrast: ScopedUiKeyAssign::dtor (0x90/0x120) & resetDefaults (0x90/0x5120)
+		// make Y deselect fighter instead of cycling costume!
+		for (const uint32_t clobberedCancel : { 0x0120u, 0x5120u })
+		{
+			uint8_t fid = 55u;
+			uint8_t cid = 0u;
+			bool coinPlaced = true;
+			simulateCssHandleCursorInput(clobberedCancel, kPadBitY, fid, cid, coinPlaced);
+			BFG_CHECK(fid == 0xFFu && !coinPlaced); // demonstrates unguarded regression
+
+			// Green-after-fix: ShouldNormalizeCssUiInputActionMasks catches the clobber and restores 0x10 / 0x20.
+			uint32_t confirmMask = 0x0090u;
+			uint32_t cancelMask = clobberedCancel;
+			BFG_CHECK(ShouldNormalizeCssUiInputActionMasks(true, false, false, false, confirmMask, cancelMask));
+			confirmMask = kCssUiActionMaskConfirm;
+			cancelMask = kCssUiActionMaskCancel;
+			BFG_CHECK(!ShouldNormalizeCssUiInputActionMasks(true, false, false, false, confirmMask, cancelMask));
+
+			fid = 55u;
+			cid = 0u;
+			coinPlaced = true;
+			// Pressing Y cycles costume backward (0 -> 7 -> 6) and NEVER deselects!
+			simulateCssHandleCursorInput(cancelMask, kPadBitY, fid, cid, coinPlaced);
+			BFG_CHECK(fid == 55u && cid == 7u && coinPlaced);
+			simulateCssHandleCursorInput(cancelMask, kPadBitY, fid, cid, coinPlaced);
+			BFG_CHECK(fid == 55u && cid == 6u && coinPlaced);
+			// Pressing X cycles costume forward (6 -> 7) and stays selected.
+			simulateCssHandleCursorInput(cancelMask, kPadBitX, fid, cid, coinPlaced);
+			BFG_CHECK(fid == 55u && cid == 7u && coinPlaced);
+			// Pressing B still cleanly unselects the fighter!
+			simulateCssHandleCursorInput(cancelMask, kPadBitB, fid, cid, coinPlaced);
+			BFG_CHECK(fid == 0xFFu && !coinPlaced);
+		}
+
+		// Guards: never normalize off-CSS, during native popup, during native rules, with sub-dialog open, or uninitialized (0,0).
+		BFG_CHECK(!ShouldNormalizeCssUiInputActionMasks(false, false, false, false, 0x90u, 0x120u));
+		BFG_CHECK(!ShouldNormalizeCssUiInputActionMasks(true, true, false, false, 0x90u, 0x120u));
+		BFG_CHECK(!ShouldNormalizeCssUiInputActionMasks(true, false, true, false, 0x90u, 0x120u));
+		BFG_CHECK(!ShouldNormalizeCssUiInputActionMasks(true, false, false, true, 0x90u, 0x120u));
+		BFG_CHECK(!ShouldNormalizeCssUiInputActionMasks(true, false, false, false, 0u, 0u));
+	}
 } // namespace
 
 int main()
@@ -7041,13 +7567,19 @@ int main()
 		std::printf("[27/28] TestV0341GpuStreamOutDrainNametagKeyConfigAndFighterNames...\n");
 		std::fflush(stdout);
 		TestV0341GpuStreamOutDrainNametagKeyConfigAndFighterNames();
-		std::printf("[28/28] TestV0341Rooms3pAndCursorFixes...\n");
+		std::printf("[28/29] TestV0341Rooms3pAndCursorFixes...\n");
 		std::fflush(stdout);
 		TestV0341Rooms3pAndCursorFixes();
-		std::printf("[29/29] TestV035SystemLevelClockLifecycleNetcodeAndFuzzGuards...\n");
+		std::printf("[29/30] TestV035RoomGuestCursorPortraitAndFlagsFixes...\n");
+		std::fflush(stdout);
+		TestV035RoomGuestCursorPortraitAndFlagsFixes();
+		std::printf("[30/31] TestV035SystemLevelClockLifecycleNetcodeAndFuzzGuards...\n");
 		std::fflush(stdout);
 		TestV035SystemLevelClockLifecycleNetcodeAndFuzzGuards();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 29 SUITES PASSED\n");
+		std::printf("[31/31] TestV035Hotfix58OneVOneCssTokenAndYGuard...\n");
+		std::fflush(stdout);
+		TestV035Hotfix58OneVOneCssTokenAndYGuard();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 31 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

@@ -387,6 +387,9 @@ namespace Smash4Online::Detail
 	extern std::array<CommittedPanelState, 4> g_lastCommittedPanel;
 	extern std::array<bool, 4> g_prevRoomOccupied;
 	extern bool g_hasCommitSlotEntry;
+	extern bool g_hasCursorMgrActivate;
+	extern bool g_hasCursorMgrDeactivate;
+	extern bool g_hasPadMgrGetPad;
 	extern bool g_hasCssBtn03ClickRules;
 	extern bool g_hasLumenMcCopyHandle;
 	extern bool g_hasLumenMcSetVisible;
@@ -780,12 +783,18 @@ namespace Smash4Online::Detail
 	void UpdateOnlineCssMsbtOverrides();
 	void ClearOnlineCssMsbtOverrides();
 	bool IsLocalCoinHeldInHand() noexcept;
+	bool IsLocalCoinHeldInHandForSlot(int slotIdx) noexcept;
+	bool IsLocalCursorActiveForSlot(int slotIdx) noexcept;
+	void WriteCssPadSlotsToGuest(int localSlot, bool slotAlreadyHuman = true) noexcept;
+	void ClearCssPadSlotsToGuest() noexcept;
 	void SyncNativeTeamMode(PoyoBridge::GuestHookContext& ctx, bool wantTeamBattle) noexcept;
 	void SyncNativeRules(PoyoBridge::GuestHookContext& ctx, bool wantTeamBattle, const RoomRulesConfig& rules) noexcept;
 	void RefreshBtn02EmblemNative(PoyoBridge::GuestHookContext& ctx, uint32_t cssThis) noexcept;
 	void SyncCssHeaderRuleControls(PoyoBridge::GuestHookContext& ctx, uint32_t cssThis, bool canEditRules, bool isRoom) noexcept;
 	void TriggerOnlineCssStart();
 	PoyoBridge::GuestHookAction HookCursorIdxToSlot(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
+	PoyoBridge::GuestHookAction HookCursorMgrTryJoinPad(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
+	PoyoBridge::GuestHookAction HookCursorMgrActivateCursor(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCssOnClickFighter(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCssUnselectFighter(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCssNormalSetupLayout(PoyoBridge::GuestHookContext& ctx, void*) noexcept;

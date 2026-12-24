@@ -963,24 +963,20 @@ namespace Smash4Online::Detail
 				if (rm.localSlot >= 0 && rm.localSlot < 4)
 					retSlot = rm.localSlot;
 			}
-			// Restore appState + 0xB58 + retSlot*12 + 0 to the real local controller padSlot
-			// (clearing non-local slots to 0xFF) so CharacterSelectNormalScene activates cursor0
-			// on the player's actual pad rather than the canonical netplay GC padSlot from the match.
-			SeedInitialLocalPadSourceIfUnchosen();
-			const auto activeSrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
-			const uint32_t activeGcPort = g_activeLocalGcPort.load(std::memory_order_acquire);
-			const auto restoredPadSlots = BuildPostMatchCssPadSlots(retSlot, activeSrc, activeGcPort);
-			for (uint32_t s = 0u; s < 8u; ++s)
-			{
-				const uint32_t padEntry = kVaAppState + 0xB58u + s * 12u;
-				if (memory_isAddressRangeAccessible(padEntry, 1u))
-					WriteU8(padEntry + 0x00u, restoredPadSlots[s]);
-			}
+			// Restore appState + 0xB58 + retSlot*12 + 0 AND GameState + 0x4AC + retSlot to the real
+			// local controller padSlot ONLY when retSlot is already Human (kind == 2), clearing all
+			// other slots to 0xFF so CharacterSelectNormalScene activates cursors[retSlot] cleanly
+			// without ever saturating 1v1 maxCursors==1 on an Empty slot.
 			const uint32_t sb0 = kVaCssSelectionBlock + static_cast<uint32_t>(retSlot) * kCssSlotStride;
-			WriteU8(sb0 + 0x18u + 0x02u, g_rememberedFighterId);
-			WriteU8(sb0 + 0x18u + 0x04u, g_rememberedCostumeId);
-			WriteU8(sb0 + 0x18u + 0x07u, g_rememberedFighterId);
-			WriteU8(sb0 + 0x18u + 0x08u, g_rememberedCostumeId);
+			const bool retSlotIsHuman = (ReadU8(sb0 + 0x18u + 0x06u) == 2u);
+			WriteCssPadSlotsToGuest(retSlot, retSlotIsHuman);
+			if (retSlotIsHuman)
+			{
+				WriteU8(sb0 + 0x18u + 0x02u, g_rememberedFighterId);
+				WriteU8(sb0 + 0x18u + 0x04u, g_rememberedCostumeId);
+				WriteU8(sb0 + 0x18u + 0x07u, g_rememberedFighterId);
+				WriteU8(sb0 + 0x18u + 0x08u, g_rememberedCostumeId);
+			}
 			g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 			g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 			(void)RestoreRememberedNameTagToCssSlot(retSlot);
@@ -1405,10 +1401,20 @@ namespace Smash4Online
 			PoyoBridge::RegisterGuestHook(0x028961FCu, &HookLumenSetTextByLabelFmtBySlot, nullptr, false);
 		if (PoyoBridge::VerifyGuestSig4(kVaCommitSlotEntry, { 0x9421F5F0u, 0x7C0802A6u, 0xBF0109F0u, 0x7C7E1B79u }))
 			g_hasCommitSlotEntry = true;
-		// Keep 0x029098C4/0x02909BB4 unhooked (1:1 entry[slot].field9 == slot == visual panel);
-		// hook only 0x0290953C + 0x0204CC08 + 0x0204CD6C so local cursor 0 drives entry[localRoomSlot] & coin[localRoomSlot]!
-		if (PoyoBridge::VerifyGuestSig4(0x0290953Cu, { 0x7C0802A6u, 0x9421FFF0u, 0xBFC10008u, 0x7C7F1B78u }))
-			PoyoBridge::RegisterGuestHook(0x0290953Cu, &HookCursorIdxToSlot, nullptr, true);
+		// Native 1:1 Room CSS cursor architecture: keep 0x0290953C/0x029098C4/0x02909BB4 unhooked (identity
+		// cursorIdx == slot == visual panel), gate CursorManager::tryJoinPad & activateCursor strictly to
+		// cursors[localSlot] (P1..P4), and enforce ownership guards on fighter click/unselect!
+		if (PoyoBridge::VerifyGuestSig4(kVaCursorMgrTryJoinPad, { 0x9421FFE0u, 0xBF61000Cu, 0x7C0802A6u, 0x7C9E2378u }))
+			PoyoBridge::RegisterGuestHook(kVaCursorMgrTryJoinPad, &HookCursorMgrTryJoinPad, nullptr, false);
+		if (PoyoBridge::VerifyGuestSig4(kVaCursorMgrActivateCursor, { 0x9421FD50u, 0xBEC10288u, 0x7C0802A6u, 0x7C9E2378u }))
+		{
+			PoyoBridge::RegisterGuestHook(kVaCursorMgrActivateCursor, &HookCursorMgrActivateCursor, nullptr, true);
+			g_hasCursorMgrActivate = true;
+		}
+		if (PoyoBridge::VerifyGuestSig4(kVaCursorMgrDeactivateCursor, { 0x9421FD58u, 0xBF010288u, 0x7C0802A6u, 0x7C7B1B78u }))
+			g_hasCursorMgrDeactivate = true;
+		if (PoyoBridge::VerifyGuestSig4(kVaPadManagerGetPad, { 0x89830000u, 0x2C0C0000u, 0x41820020u, 0x2804001Au }))
+			g_hasPadMgrGetPad = true;
 		if (PoyoBridge::VerifyGuestSig4(0x0204CC08u, { 0x9421FF50u, 0x7C0802A6u, 0xBF410098u, 0x7C9E2378u }))
 			PoyoBridge::RegisterGuestHook(0x0204CC08u, &HookCssOnClickFighter, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(0x0204CD6Cu, { 0x7C0802A6u, 0x9421FF90u, 0x93C10068u, 0x93E1006Cu }))

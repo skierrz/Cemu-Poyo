@@ -1470,17 +1470,19 @@ namespace Smash4Online
 					optTeams = g_roomOptTeamsMode;
 				}
 				BrawlOnlineCore::RoomSnapshot rm{};
-				int localSlot = 0;
 				if (inRoom)
-				{
 					rm = GetEffectiveRoomSnapshot();
-					if (rm.localSlot >= 0 && rm.localSlot < 4)
-						localSlot = rm.localSlot;
-				}
+				const int localSlot = ResolveLocalCssCursorIdx(inRoom, rm.localSlot);
+				const bool localSittingOut =
+					(inRoom && localSlot >= 0 && localSlot < static_cast<int>(rm.slots.size()) &&
+					 (rm.slots[localSlot].sittingOut || rm.slots[localSlot].watching));
 				const bool inInitialAutoJoin = (cssF >= 22u && cssF <= 160u);
 				const bool inTransitionAutoJoin = (inRoom && transF > 0u && cssF >= transF && cssF <= transF + 120u);
 				const bool slotAlreadyJoined =
-					(ReadU8(kVaCssSelectionBlock + static_cast<uint32_t>(localSlot) * kCssSlotStride + 0x1Eu) == 2u);
+					(localSlot < 0) ||
+					localSittingOut ||
+					((ReadU8(kVaCssSelectionBlock + static_cast<uint32_t>(localSlot) * kCssSlotStride + 0x1Eu) == 2u) &&
+					 IsLocalCursorActiveForSlot(localSlot));
 				if (ShouldInjectCssAutoJoinA(
 						src,
 						static_cast<uint32_t>(std::max(gcPort, 0)),
@@ -1548,7 +1550,7 @@ namespace Smash4Online
 								g_pendingCssSfx.store(1u, std::memory_order_release);
 							}
 						}
-						if (enforceTeamColors && (edgePress & (kBtnX | kBtnY)))
+						if (enforceTeamColors && localSlot >= 0 && (edgePress & (kBtnX | kBtnY)))
 						{
 							const uint32_t sb = kVaCssSelectionBlock + static_cast<uint32_t>(localSlot) * kCssSlotStride;
 							const uint8_t fid = ReadU8(sb + 0x18u + 0x02u);

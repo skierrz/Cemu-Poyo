@@ -1432,15 +1432,40 @@ namespace Smash4Online
 
 	void RoomSetReady(bool ready)
 	{
+		bool coinPlaced = false;
+		uint8_t liveFid = 0xFFu;
+		uint8_t liveCid = 0u;
+		uint8_t remFid = 0xFFu;
+		uint8_t remCid = 0u;
+		uint8_t stocks = 2u;
 		{
 			std::lock_guard lk(g_mtx);
 			g_roomLocalReady = ready;
 			g_onlineCssLock = ready;
+			coinPlaced = g_localCoinPlaced;
+			liveFid = g_localLiveFighterId;
+			liveCid = g_localLiveCostumeId;
+			remFid = g_rememberedFighterId;
+			remCid = g_rememberedCostumeId;
+			stocks = g_roomRules.stocks;
 		}
 		if (BrawlOnlineCore::IsAvailable() && g_coreInited)
 		{
 			const auto snap = BrawlOnlineCore::GetRoomSnapshot();
-			BrawlOnlineCore::RoomSetLocalLock(ready, snap.gameNumber, g_rememberedFighterId, g_rememberedCostumeId, g_roomRules.stocks);
+			uint8_t pickFid = 0xFFu;
+			uint8_t pickCid = 0u;
+			if (!coinPlaced || liveFid == 0xFFu)
+			{
+				if (ReadLocalCssPick(pickFid, pickCid))
+				{
+					liveFid = pickFid;
+					liveCid = pickCid;
+				}
+			}
+			uint8_t sendFid = 0xFFu;
+			uint8_t sendCid = 0u;
+			ResolveRoomMemberBroadcastFighter(coinPlaced, liveFid, liveCid, ready, remFid, remCid, sendFid, sendCid);
+			BrawlOnlineCore::RoomSetLocalLock(ready, snap.gameNumber, sendFid, sendCid, stocks);
 		}
 		UpdateOnlineCssMsbtOverrides();
 	}
@@ -2739,24 +2764,39 @@ namespace Smash4Online
 					g_quickChatBanner = sentQc;
 					g_quickChatUntil = std::chrono::steady_clock::now() + std::chrono::seconds(4);
 				}
-				if (room.inRoom && !g_mockRoomActive)
+				if (room.inRoom && !g_mockRoomActive && room.localSlot >= 0 && room.localSlot < 4)
 				{
-					// Report both placed coin (ready=false -> "Choosing...") and locked-in ready (ready=true -> "Ready"),
+					// Report placed coin (ready=false -> "Choosing...") and locked-in ready (ready=true -> "Ready"),
 					// strictly change-driven to avoid 60 Hz mutex/lock spam on Room CSS.
+					bool coinPlacedSnap = false;
+					bool localReadySnap = false;
+					uint8_t remFidSnap = 0xFFu;
+					uint8_t remCidSnap = 0u;
+					uint8_t stocksSnap = 2u;
+					{
+						std::lock_guard lk(g_mtx);
+						coinPlacedSnap = g_localCoinPlaced;
+						localReadySnap = g_roomLocalReady;
+						remFidSnap = g_rememberedFighterId;
+						remCidSnap = g_rememberedCostumeId;
+						stocksSnap = g_roomRules.stocks;
+					}
 					uint8_t coinFid = 0xFF, coinCid = 0;
 					const bool hasCoin = ReadLocalCssPick(coinFid, coinCid);
-					const uint8_t reportFid = hasCoin ? coinFid : g_rememberedFighterId;
-					const uint8_t reportCid = hasCoin ? coinCid : g_rememberedCostumeId;
+					uint8_t reportFid = 0xFFu;
+					uint8_t reportCid = 0u;
+					ResolveRoomMemberBroadcastFighter(
+						coinPlacedSnap && hasCoin, coinFid, coinCid, localReadySnap, remFidSnap, remCidSnap, reportFid, reportCid);
 					const uint32_t lockSig =
-						(g_roomLocalReady ? 0x80000000u : 0u) ^
+						(localReadySnap ? 0x80000000u : 0u) ^
 						((room.gameNumber & 0xFFu) << 20) ^
 						(static_cast<uint32_t>(reportFid) << 12) ^
 						(static_cast<uint32_t>(reportCid) << 4) ^
-						static_cast<uint32_t>(g_roomRules.stocks & 0x0Fu);
+						static_cast<uint32_t>(stocksSnap & 0x0Fu);
 					if (lockSig != g_cssLastRoomLockSig)
 					{
 						g_cssLastRoomLockSig = lockSig;
-						BrawlOnlineCore::RoomSetLocalLock(g_roomLocalReady, room.gameNumber, reportFid, reportCid, g_roomRules.stocks);
+						BrawlOnlineCore::RoomSetLocalLock(localReadySnap, room.gameNumber, reportFid, reportCid, stocksSnap);
 					}
 				}
 			}
