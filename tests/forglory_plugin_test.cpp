@@ -636,14 +636,100 @@ int main()
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 160.0f, 1) == 3);
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 160.1f, 1) == 4);
 
-		// Normal curve: <=50 -> 1f, <=100 -> 2f, <=140 -> 3f, >140 -> 4f.
+		// Normal curve: <50 -> 1f, <=100 -> 2f, <=140 -> 3f, >140 -> 4f.
+		// 50+ ms RTT (one-way >= 25ms = 1.5f + ~0.5f 60fps poll) must NEVER drop to 1f.
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 12.0f, 1) == 1);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 50.0f, 1) == 1);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 24.9f, 1) == 1);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 49.9f, 1) == 1);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 50.0f, 1) == 2);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 50.1f, 1) == 2);
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 50.1f, 1) == 2);
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 100.0f, 1) == 2);
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 100.1f, 1) == 3);
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 140.0f, 1) == 3);
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 140.1f, 1) == 4);
+
+		// #92 Regression: replay Clark's exact G1-G8 set vs Thracia 776 (44-55 ms RTT,
+		// G2 30.5 ms jitter spike, G8 brief 46.5 ms / 0.2 ms probe before 35.1 ms spike).
+		// Must NEVER drop to 1f on G8 after a lucky 2-sample probe, and must recover smoothly
+		// from G3's 3f back to 2f on G4-G8 instead of ratcheting permanently at 3f.
+		{
+			struct GameTrace
+			{
+				float probeRtt;
+				float probeJit;
+				float summaryRtt;
+				float summaryJit;
+				int expectedDelay;
+			};
+			const GameTrace thraciaTrace[] = {
+				{50.2f, 2.1f, 50.2f,  3.9f, 2}, // G1
+				{51.2f, 3.9f, 53.9f, 30.5f, 2}, // G2 (jitter spikes to 30.5ms)
+				{44.0f, 0.0f, 48.9f,  6.8f, 3}, // G3 (3f -> 0 rollbacks!)
+				{54.8f, 2.9f, 52.5f,  8.2f, 2}, // G4 (recovers smoothly from 3f -> 2f)
+				{49.6f, 3.3f, 51.9f, 11.7f, 2}, // G5
+				{52.9f, 7.5f, 52.2f,  5.5f, 2}, // G6
+				{53.1f, 0.9f, 49.6f,  3.6f, 2}, // G7
+				{46.5f, 0.2f, 54.5f, 35.1f, 2}, // G8 (#92: lucky 0.2ms probe MUST stay 2f, NOT 1f!)
+			};
+			ForGloryOnline::PeerLinkQualityState peerHist{};
+			for (size_t i = 0; i < std::size(thraciaTrace); ++i)
+			{
+				const auto& g = thraciaTrace[i];
+				const auto est = peerHist.ObserveProbe(g.probeRtt, g.probeJit);
+				const int delay = ComputeEffectiveLocalDelay(
+					DelayMode::Auto, AutoDelayProfile::Normal, 2,
+					est.effectiveRttMs, est.effectiveJitterMs, 1);
+				FG_CHECK(delay == g.expectedDelay);
+				if (i == 7) // G8: lucky 0.2ms probe must NOT erase G1-G7 retained jitter!
+				{
+					FG_CHECK(est.retainedJitterMs >= 4.0f);
+					FG_CHECK(est.effectiveJitterMs >= 4.0f);
+					FG_CHECK(delay >= 2);
+				}
+				peerHist.ObserveMatch(g.summaryRtt, g.summaryJit, g.summaryJit);
+			}
+		}
+
+		// Fast <25 ms stable LAN/regional links MUST still cleanly pick 1f every game.
+		{
+			ForGloryOnline::PeerLinkQualityState lanHist{};
+			for (int g = 0; g < 8; ++g)
+			{
+				const auto est = lanHist.ObserveProbe(18.0f + static_cast<float>(g % 5), 1.2f);
+				const int delay = ComputeEffectiveLocalDelay(
+					DelayMode::Auto, AutoDelayProfile::Normal, 2,
+					est.effectiveRttMs, est.effectiveJitterMs, 1);
+				FG_CHECK(delay == 1);
+				lanHist.ObserveMatch(20.0f + static_cast<float>(g % 4), 1.8f, 2.5f);
+			}
+		}
+
+		// Genuine >= 25% route upgrade (e.g. 110 ms relay -> 22 ms direct P2P) immediately adopts lower RTT.
+		{
+			ForGloryOnline::PeerLinkQualityState routeHist{};
+			routeHist.ObserveMatch(110.0f, 2.0f, 2.0f);
+			const auto upgraded = routeHist.ObserveProbe(22.0f, 0.8f);
+			FG_CHECK(upgraded.effectiveRttMs <= 22.5f);
+			FG_CHECK(ComputeEffectiveLocalDelay(
+				DelayMode::Auto, AutoDelayProfile::Normal, 2,
+				upgraded.effectiveRttMs, upgraded.effectiveJitterMs, 1) == 1);
+		}
+
+		// Hostile non-finite / zero inputs must never poison PeerLinkQualityState.
+		{
+			ForGloryOnline::PeerLinkQualityState hostile{};
+			hostile.ObserveMatch(52.0f, 12.0f, 15.0f);
+			const float nanV = std::numeric_limits<float>::quiet_NaN();
+			const float infV = std::numeric_limits<float>::infinity();
+			const auto e1 = hostile.ObserveProbe(nanV, infV);
+			FG_CHECK(std::isfinite(e1.effectiveRttMs) && e1.effectiveRttMs >= 50.0f);
+			FG_CHECK(std::isfinite(e1.effectiveJitterMs) && e1.effectiveJitterMs >= 15.0f);
+			hostile.ObserveMatch(-5.0f, nanV, -infV);
+			const auto e2 = hostile.ResolveEffective(0.0f, 0.0f);
+			FG_CHECK(std::isfinite(e2.effectiveRttMs) && e2.effectiveRttMs >= 50.0f);
+			FG_CHECK(std::isfinite(e2.effectiveJitterMs) && e2.effectiveJitterMs >= 15.0f);
+		}
 
 		// Smooth curve: <=35 -> 1f, <=75 -> 2f, <=115 -> 3f, <=155 -> 4f, >155 -> 5f.
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 12.0f, 1) == 1);

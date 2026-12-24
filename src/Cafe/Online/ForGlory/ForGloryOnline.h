@@ -201,10 +201,12 @@ namespace ForGloryOnline
 
 	// Pure, unit-testable local input delay selector (0..6f).
 	// - Fixed mode: clamped fixedFrames (0..6).
-	// - Auto mode: BrawlOnline/Slippi-grade ping + jitter P95 curves when peer rttMs > 0
-	//   (effectiveRttMs = rttMs + 2.0 * jitterMs so jittery 42-47ms + 18.5ms links pick 2f
-	//   while clean low-jitter 15ms links stay at 1f);
-	//   falls back cleanly to clamped mmDefaultDelay when RTT is unknown (<= 0 or non-finite).
+	// - Auto mode: ping + 2x jitter P95 curves when peer rttMs > 0
+	//   (effectiveRttMs = rttMs + 2.0 * jitterMs). On Normal, 50+ ms effective RTT
+	//   (>= 25 ms one-way wire latency = 1.5f + ~0.5f average 60fps poll phase ~= 2.0+ frames)
+	//   selects >= 2f so 50+ ms links never drop to 1f, while clean low-jitter LAN/regional
+	//   and fast NA links (< 50 ms effective RTT, e.g. 15-40 ms + low jitter) cleanly pick 1f.
+	//   Falls back cleanly to clamped mmDefaultDelay when RTT is unknown (<= 0 or non-finite).
 	inline int ComputeEffectiveLocalDelay(DelayMode mode,
 	                                      AutoDelayProfile profile,
 	                                      int fixedFrames,
@@ -238,7 +240,7 @@ namespace ForGloryOnline
 			return 5;
 		case AutoDelayProfile::Normal:
 		default:
-			if (effRttMs <= 50.0f)  return 1;
+			if (effRttMs < 50.0f)   return 1;
 			if (effRttMs <= 100.0f) return 2;
 			if (effRttMs <= 140.0f) return 3;
 			return 4;
@@ -253,6 +255,123 @@ namespace ForGloryOnline
 	{
 		return ComputeEffectiveLocalDelay(mode, profile, fixedFrames, rttMs, 0.0f, mmDefaultDelay);
 	}
+
+	// Cross-game per-peer RTT & jitter retention for Auto Input Delay.
+	// Prevents a brief lucky 2-sample pre-match probe (e.g. 0.2 ms jitter / -4 ms RTT dip)
+	// from erasing known set jitter or RTT, while allowing smooth cross-game decay once a
+	// link genuinely stabilizes and instant adoption when a route upgrade drops RTT >= 25%.
+	struct PeerLinkQualityEstimate
+	{
+		float effectiveRttMs = 0.0f;
+		float effectiveJitterMs = 0.0f;
+		float retainedJitterMs = 0.0f;
+	};
+
+	struct PeerLinkQualityState
+	{
+		static constexpr float kMatchRttEwmaAlpha = 0.40f;
+		static constexpr float kRouteUpgradeDropRatio = 0.75f;
+		static constexpr float kProbeRttFloorRatio = 0.92f;
+		static constexpr float kMatchJitterDecayFactor = 0.65f;
+
+		float ewmaRttMs = 0.0f;
+		float retainedJitterMs = 0.0f;
+		uint32_t matchCount = 0u;
+
+		static float SanitizeRtt(float rttMs) noexcept
+		{
+			return (std::isfinite(rttMs) && rttMs > 0.0f) ? std::clamp(rttMs, 1.0f, 1000.0f) : 0.0f;
+		}
+
+		static float SanitizeJitter(float jitterMs) noexcept
+		{
+			return (std::isfinite(jitterMs) && jitterMs > 0.0f) ? std::clamp(jitterMs, 0.1f, 150.0f) : 0.0f;
+		}
+
+		void SeedRtt(float rttMs) noexcept
+		{
+			const float r = SanitizeRtt(rttMs);
+			if (!(r > 0.0f))
+				return;
+			if (!(ewmaRttMs > 0.0f))
+				ewmaRttMs = r;
+			else if (r <= ewmaRttMs * kRouteUpgradeDropRatio)
+				ewmaRttMs = r;
+			else
+				ewmaRttMs = ewmaRttMs + kMatchRttEwmaAlpha * (r - ewmaRttMs);
+		}
+
+		// Called once per completed match (or stay-paired reset) with sustained match RTT
+		// and max(endJitter, matchPeakJitter): fast-attack on spikes, slow 0.65x decay per
+		// clean game so a noisy peer never drops to 1f after one calm probe.
+		void ObserveMatch(float rttMs, float endJitterMs, float peakJitterMs = 0.0f) noexcept
+		{
+			const float r = SanitizeRtt(rttMs);
+			if (r > 0.0f)
+			{
+				if (!(ewmaRttMs > 0.0f) || r <= ewmaRttMs * kRouteUpgradeDropRatio)
+					ewmaRttMs = r;
+				else
+					ewmaRttMs = ewmaRttMs + kMatchRttEwmaAlpha * (r - ewmaRttMs);
+			}
+
+			const float obsJit = std::max(SanitizeJitter(endJitterMs), SanitizeJitter(peakJitterMs));
+			if (obsJit > 0.0f)
+			{
+				if (obsJit >= retainedJitterMs)
+					retainedJitterMs = obsJit;
+				else
+					retainedJitterMs = std::max(obsJit, retainedJitterMs * kMatchJitterDecayFactor);
+			}
+			++matchCount;
+		}
+
+		// Called on short pre-match probes (2-3 samples before Frame 0): NEVER erases or
+		// decays retained jitter/RTT! Only raises retainedJitterMs on an active spike and
+		// resets ewmaRttMs on a genuine >= 25% route upgrade (e.g. relay -> direct P2P).
+		PeerLinkQualityEstimate ObserveProbe(float probeRttMs, float probeJitterMs) noexcept
+		{
+			const float r = SanitizeRtt(probeRttMs);
+			const float j = SanitizeJitter(probeJitterMs);
+
+			if (r > 0.0f)
+			{
+				if (!(ewmaRttMs > 0.0f) || r <= ewmaRttMs * kRouteUpgradeDropRatio)
+					ewmaRttMs = r;
+			}
+			if (j > retainedJitterMs)
+				retainedJitterMs = j;
+
+			return ResolveEffective(r, j);
+		}
+
+		// Pure read-only conservative combiner for auto-delay selection.
+		PeerLinkQualityEstimate ResolveEffective(float liveRttMs, float liveJitterMs) const noexcept
+		{
+			const float r = SanitizeRtt(liveRttMs);
+			const float j = SanitizeJitter(liveJitterMs);
+			PeerLinkQualityEstimate est{};
+			est.retainedJitterMs = retainedJitterMs;
+			est.effectiveJitterMs = std::max(j, retainedJitterMs);
+
+			if (r > 0.0f && ewmaRttMs > 0.0f)
+			{
+				if (r <= ewmaRttMs * kRouteUpgradeDropRatio)
+					est.effectiveRttMs = r;
+				else
+					est.effectiveRttMs = std::max(r, ewmaRttMs * kProbeRttFloorRatio);
+			}
+			else if (r > 0.0f)
+			{
+				est.effectiveRttMs = r;
+			}
+			else
+			{
+				est.effectiveRttMs = ewmaRttMs;
+			}
+			return est;
+		}
+	};
 
 	// Opt-in advanced in-match network telemetry gate (RB depth, jitter, route, delay).
 	// Default OFF so Track 1 players only see a clean top-left ping readout like Brawl Online.
