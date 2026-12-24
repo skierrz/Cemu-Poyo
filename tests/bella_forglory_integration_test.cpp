@@ -8351,14 +8351,23 @@ namespace
 	// =========================================================================
 	void TestV037UxGameEndRematchDelayAndChatInvariants()
 	{
-		// 1) KILL CSS Auto-Prefill / Auto-Select Remembered Character:
-		//    Online CSS must never pre-select a remembered fighter on entry or post-match return.
+		// 1) Retail Smash 4 CSS fighter retention modality:
+		//    - Cold / first entry NEVER auto-prefills a remembered fighter (coin starts in hand).
+		//    - Between matches in Rooms & Unranked/Direct stay-paired rematch, retains the fighter
+		//      just played so players can press START immediately or press B to pick up the coin.
 		{
 			BFG_CHECK(!Smash4Online::kAutoRestoreRememberedCssPick);
 			BFG_CHECK(!Smash4Online::ShouldAutoRestoreRememberedCssPick());
 			BFG_CHECK(Smash4Online::ComputePostMatchCssSlotFighter(0u) == 0xFFu);
 			BFG_CHECK(Smash4Online::ComputePostMatchCssSlotFighter(26u) == 0xFFu);
 			BFG_CHECK(Smash4Online::ComputePostMatchCssSlotFighter(57u) == 0xFFu);
+			BFG_CHECK(Smash4Online::ShouldPreserveFighterOnPostMatchCssReturn(/*inRoom=*/true, /*stayPaired=*/false, /*wasAbort=*/false));
+			BFG_CHECK(Smash4Online::ShouldPreserveFighterOnPostMatchCssReturn(/*inRoom=*/false, /*stayPaired=*/true, /*wasAbort=*/false));
+			BFG_CHECK(!Smash4Online::ShouldPreserveFighterOnPostMatchCssReturn(/*inRoom=*/false, /*stayPaired=*/false, /*wasAbort=*/false));
+			BFG_CHECK(!Smash4Online::ShouldPreserveFighterOnPostMatchCssReturn(/*inRoom=*/true, /*stayPaired=*/true, /*wasAbort=*/true));
+			BFG_CHECK(Smash4Online::ComputePostMatchCssSlotFighter(26u, /*preserveBetweenMatches=*/true) == 26u);
+			BFG_CHECK(Smash4Online::ComputePostMatchCssSlotFighter(57u, /*preserveBetweenMatches=*/true) == 57u);
+			BFG_CHECK(Smash4Online::ComputePostMatchCssSlotFighter(0xFFu, /*preserveBetweenMatches=*/true) == 0xFFu);
 		}
 
 		// 2) Restore FULL "GAME!" / "TIME!" slow-mo + announcer BEFORE skipping Results screen:
@@ -8610,6 +8619,157 @@ namespace
 			ForGloryOnline::CoreBackend::SetActive(false);
 		}
 	}
+
+	// =========================================================================
+	// Suite 36: Ranked SSS crash / PracticeScene staging atomicity, PracticeScene
+	//           START cancel, VPAD->HPAD shoulder parity, Canonical Ranked matchId,
+	//           and Mode-Aware Vanilla Unranked (3s/8m) + 4xM Input Buffer Notice.
+	// =========================================================================
+	void TestV037RankedSssCrashPracticeCancelShoulderAndRulesInvariants()
+	{
+		// 1) ResolveSssTransitionAction exhaustive matrix (prevents NULL+0x2c crash on finalized CSS or live SSS):
+		{
+			using Smash4Online::ResolveSssTransitionAction;
+			using Smash4Online::SssTransitionAction;
+			constexpr uint32_t kSeq = 0x115F0CC8u;
+			constexpr uint32_t kMgr = 0x0E2012B0u;
+			constexpr uint32_t kCss = 0x115F24C8u;
+			constexpr uint32_t kBanner = 0x12A01000u;
+
+			// Live CSS with non-null readyBanner and no live StageSelectScene -> native CSS exit.
+			BFG_CHECK(ResolveSssTransitionAction(kSeq, kMgr, kCss, kBanner, false, true, true, true) ==
+			          SssTransitionAction::TriggerNativeCssExit);
+
+			// Finalized / stale CSS whose +0x1D4 readyBanner was zeroed (exact 0x028AE254(0) crash site!) -> NEVER TriggerNativeCssExit.
+			BFG_CHECK(ResolveSssTransitionAction(kSeq, kMgr, kCss, 0u, false, true, true, true) ==
+			          SssTransitionAction::PopTopSceneAndState2);
+
+			// Already-live StageSelectScene (2nd smash4_stage_begin / regular->ranked transition) -> pop SSS via seqMgr & RequestState(2).
+			BFG_CHECK(ResolveSssTransitionAction(kSeq, kMgr, kCss, kBanner, true, true, true, true) ==
+			          SssTransitionAction::PopTopSceneAndState2);
+			BFG_CHECK(ResolveSssTransitionAction(kSeq, kMgr, 0u, 0u, true, true, true, true) ==
+			          SssTransitionAction::PopTopSceneAndState2);
+
+			// Bare MeleeLocalSequenceScene (CSS finalized & cleared, no SSS live) -> RequestState2Direct.
+			BFG_CHECK(ResolveSssTransitionAction(kSeq, kMgr, 0u, 0u, false, true, true, true) ==
+			          SssTransitionAction::RequestState2Direct);
+
+			// Missing prerequisites fail closed to None.
+			BFG_CHECK(ResolveSssTransitionAction(0u, kMgr, kCss, kBanner, false, true, true, true) == SssTransitionAction::None);
+			BFG_CHECK(ResolveSssTransitionAction(kSeq, kMgr, kCss, kBanner, false, false, true, true) == SssTransitionAction::None);
+			BFG_CHECK(ResolveSssTransitionAction(kSeq, kMgr, kCss, kBanner, false, true, false, true) == SssTransitionAction::None);
+			BFG_CHECK(ResolveSssTransitionAction(kSeq, 0u, 0u, 0u, true, true, true, true) == SssTransitionAction::None);
+			BFG_CHECK(ResolveSssTransitionAction(kSeq, kMgr, 0u, 0u, true, true, true, false) == SssTransitionAction::None);
+
+			// PracticeScene staging atomicity (localSlot=1 instant-match race where awaitingPracticeLaunch==true && inPracticeQueue==false).
+			BFG_CHECK(!Smash4Online::NeedsPracticeExitToCss(false, false));
+			BFG_CHECK(Smash4Online::NeedsPracticeExitToCss(true, false));
+			BFG_CHECK(Smash4Online::NeedsPracticeExitToCss(false, true));
+			BFG_CHECK(Smash4Online::NeedsPracticeExitToCss(true, true));
+		}
+
+		// 2) PracticeScene START cancel (both crisp tap >= 2f and short hold >= 12f cancel after entry release):
+		{
+			bool waitRel = true;
+			int holdF = 0;
+			// Holding START from CSS must never cancel before release.
+			for (int i = 0; i < 40; ++i)
+				BFG_CHECK(!Smash4Online::EvaluatePracticeCancelStart(true, waitRel, holdF));
+			BFG_CHECK(waitRel && holdF == 0);
+			// Release clears waitRel without cancelling.
+			BFG_CHECK(!Smash4Online::EvaluatePracticeCancelStart(false, waitRel, holdF));
+			BFG_CHECK(!waitRel && holdF == 0);
+			// Single-frame bounce noise ignored.
+			BFG_CHECK(!Smash4Online::EvaluatePracticeCancelStart(true, waitRel, holdF));
+			BFG_CHECK(!Smash4Online::EvaluatePracticeCancelStart(false, waitRel, holdF));
+			// Deliberate 2-frame tap cancels on release.
+			BFG_CHECK(!Smash4Online::EvaluatePracticeCancelStart(true, waitRel, holdF));
+			BFG_CHECK(!Smash4Online::EvaluatePracticeCancelStart(true, waitRel, holdF));
+			BFG_CHECK(Smash4Online::EvaluatePracticeCancelStart(false, waitRel, holdF));
+			BFG_CHECK(holdF == 0);
+			// Continuous hold cancels on frame kPracticeCancelHoldThresholdFrames without waiting for release.
+			for (int i = 1; i < Smash4Online::kPracticeCancelHoldThresholdFrames; ++i)
+				BFG_CHECK(!Smash4Online::EvaluatePracticeCancelStart(true, waitRel, holdF));
+			BFG_CHECK(Smash4Online::EvaluatePracticeCancelStart(true, waitRel, holdF));
+			BFG_CHECK(holdF == 0);
+		}
+
+		// 3) VPAD -> Smash4CrossplayHpad individual shoulder button parity (matches GameCubeAdapter & ProjectActiveControllerKeyConfigToGc):
+		{
+			auto packSingleBtn = [](uint32_t vpadBtn) -> uint16_t {
+				Rollback::PadInput in{};
+				in.hasRawGC = false;
+				in.buttons = vpadBtn;
+				const auto blob = Rollback::PackPadInputToWiiuNetBlob(
+					in, Rollback::WiiuNetWireMode::Smash4CrossplayHpad, /*gcMode=*/false);
+				Rollback::PadInput outPad{};
+				GameCube::PadStatus outGc{};
+				Rollback::UnpackWiiuNetBlobToPadInput(
+					blob, Rollback::WiiuNetWireMode::Smash4CrossplayHpad, /*gcMode=*/true, outPad, outGc);
+				return outGc.buttons;
+			};
+			// Left trigger (ZL=0x0080) and L (0x0020) MUST map strictly to GC L (NEVER GC Z!).
+			BFG_CHECK(packSingleBtn(0x0080u) == GameCube::BTN_L);
+			BFG_CHECK(packSingleBtn(0x0020u) == GameCube::BTN_L);
+			// Right trigger (ZR=0x0040) MUST map strictly to GC R (NEVER GC Z!).
+			BFG_CHECK(packSingleBtn(0x0040u) == GameCube::BTN_R);
+			// Right bumper (R=0x0010) and Minus (0x0004) MUST map strictly to GC Z (NEVER GC R!).
+			BFG_CHECK(packSingleBtn(0x0010u) == GameCube::BTN_Z);
+			BFG_CHECK(packSingleBtn(0x0004u) == GameCube::BTN_Z);
+
+			// ProGCC/Pro with BOTH L=Jump (0x02) and ZL=Shield (0x03) customized -> Left Trigger (ZL) takes priority for GC L.
+			std::array<uint8_t, 60> kc{};
+			std::copy(Smash4Online::kDefaultSmash4KeyConfigGcSlice.begin(), Smash4Online::kDefaultSmash4KeyConfigGcSlice.end(), kc.begin());
+			std::copy(Smash4Online::kDefaultSmash4KeyConfigProSlice.begin(), Smash4Online::kDefaultSmash4KeyConfigProSlice.end(), kc.begin() + 0x21u);
+			kc[0x3Bu] = 0xF0u;
+			kc[0x21u] = 0x02u; // L = Jump
+			kc[0x22u] = 0x02u; // R = Jump
+			kc[0x23u] = 0x03u; // ZL = Shield (customized from default 0x04 Grab)
+			kc[0x24u] = 0x03u; // ZR = Shield
+			BFG_CHECK(Smash4Online::ProjectActiveControllerKeyConfigToGc(kc, Smash4Online::LocalPadSource::Vpad));
+			BFG_CHECK(kc[0x00u] == 0x03u); // GC L <- ZL (Shield)
+			BFG_CHECK(kc[0x01u] == 0x03u); // GC R <- ZR (Shield)
+			BFG_CHECK(kc[0x02u] == 0x02u); // GC Z <- R (Jump)
+		}
+
+		// 4) Canonical Ranked matchId resolution ("m-{match_id}-{session_seed:016x}"):
+		{
+			using ForGloryOnline::ResolveCanonicalRankedMatchId;
+			BFG_CHECK(ResolveCanonicalRankedMatchId("658386183", true, 658386183u, "m-658386183-0123456789abcdef") ==
+			          "m-658386183-0123456789abcdef");
+			BFG_CHECK(ResolveCanonicalRankedMatchId("m-658386183-0123456789abcdef", true, 658386183u, "m-658386183-0123456789abcdef") ==
+			          "m-658386183-0123456789abcdef");
+			// Unrelated assignment never overwrites a distinct handover matchId.
+			BFG_CHECK(ResolveCanonicalRankedMatchId("999999", true, 658386183u, "m-658386183-0123456789abcdef") ==
+			          "999999");
+			BFG_CHECK(ResolveCanonicalRankedMatchId("658386183", false, 658386183u, "m-658386183-0123456789abcdef") ==
+			          "658386183");
+		}
+
+		// 5) Mode-aware Vanilla Unranked (3 stock / 8 min) vs Ranked (2 stock / 6 min) + 4xM Input Buffer warning:
+		{
+			using SM = BrawlOnlineCore::SearchMode;
+			uint8_t st = 0u, mn = 0u;
+			Smash4Online::ResolveDefaultOnlineModeRules(SM::Unranked, false, 2u, 6u, st, mn);
+			BFG_CHECK(st == 3u && mn == 8u);
+			Smash4Online::ResolveDefaultOnlineModeRules(SM::Ranked, false, 2u, 6u, st, mn);
+			BFG_CHECK(st == 2u && mn == 6u);
+			Smash4Online::ResolveDefaultOnlineModeRules(SM::Unranked, true, 4u, 8u, st, mn);
+			BFG_CHECK(st == 4u && mn == 8u);
+			Smash4Online::ResolveDefaultOnlineModeRules(SM::Ranked, true, 4u, 8u, st, mn);
+			BFG_CHECK(st == 4u && mn == 8u);
+
+			BFG_CHECK(Smash4Online::FormatFourXmInputBufferWarning(false, 1u).empty());
+			BFG_CHECK(Smash4Online::FormatFourXmInputBufferWarning(true, 0u).empty());
+			BFG_CHECK(!Smash4Online::FormatFourXmInputBufferWarning(true, 1u).empty());
+			BFG_CHECK(!Smash4Online::FormatFourXmInputBufferWarning(true, 2u).empty());
+			BFG_CHECK(!Smash4Online::FormatFourXmInputBufferWarning(true, 3u).empty());
+			BFG_CHECK(Smash4Online::FormatFourXmInputBufferWarning(true, 4u).empty());
+			BFG_CHECK(Smash4Online::FormatFourXmInputBufferWarning(true, 7u).empty()); // 80% Turbo is per-player
+		}
+
+		std::printf("  [PASS] Suite 36: Ranked SSS Crash, Practice Cancel, Shoulder Parity, Ranked MatchId & Rules Invariants\n");
+	}
 } // namespace
 
 int main()
@@ -8718,10 +8878,13 @@ int main()
 		std::printf("[34/35] TestV036SssChromeHandicapCurtainAndPresentHold...\n");
 		std::fflush(stdout);
 		TestV036SssChromeHandicapCurtainAndPresentHold();
-		std::printf("[35/35] TestV037UxGameEndRematchDelayAndChatInvariants...\n");
+		std::printf("[35/36] TestV037UxGameEndRematchDelayAndChatInvariants...\n");
 		std::fflush(stdout);
 		TestV037UxGameEndRematchDelayAndChatInvariants();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 35 SUITES PASSED\n");
+		std::printf("[36/36] TestV037RankedSssCrashPracticeCancelShoulderAndRulesInvariants...\n");
+		std::fflush(stdout);
+		TestV037RankedSssCrashPracticeCancelShoulderAndRulesInvariants();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 36 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

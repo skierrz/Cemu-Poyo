@@ -87,7 +87,9 @@ namespace ForGloryOnline::Extensions
 		bool IsSharedStageSelectVa(uint32_t va) noexcept
 		{
 			using namespace smash4_online::plugins::sss_v304;
-			return va == kVaSssOnCancel ||
+			return va == kVaSssV11Init ||
+			       va == kVaSssV15Finalize ||
+			       va == kVaSssOnCancel ||
 			       va == kVaSssCheckBackOrRules ||
 			       va == kVaSssCanSelectStage ||
 			       va == kVaSssCommitStage ||
@@ -864,11 +866,57 @@ namespace ForGloryOnline::Extensions
 			}
 			return out;
 		}
+		bool HasGuestTriggerPatchApplied(const ExtensionsHost& host, uint32_t& outVa, uint32_t& outLiveWord, uint32_t& outVanillaWord) noexcept
+		{
+			// Mod-agnostic auto-yield: if ANY guest .asm mod (including Sm4shGccTriggers_v304 or
+			// 4xM HardPress/LightShield) patches Smash 4's native PadGc/BattleMapper trigger hooks,
+			// yield host trigger-click synthesis so the mod receives raw digital/analog inputs.
+			static constexpr std::array<std::pair<uint32_t, uint32_t>, 6> kVanillaTriggerHookWords = {{
+				{ 0x030B8F08u, 0x9421FFB8u },
+				{ 0x03458680u, 0x2C030000u },
+				{ 0x02E71774u, 0x9421FF90u },
+				{ 0x03458C34u, 0x915F0000u }, // Sm4shGccTriggers_v304 PadGc::update store
+				{ 0x030B8F60u, 0x8183007Cu }, // Sm4shGccTriggers_v304 sub_030B8F08 mapper check
+				{ 0x030B7724u, 0x811A0000u }, // Sm4shGccTriggers_v304 sub_030B76E8 gc map enter
+			}};
+			for (const auto& [va, vanillaWord] : kVanillaTriggerHookWords)
+			{
+				if (host.is_accessible(va, 4u))
+				{
+					const uint32_t liveWord = memory_readU32(va);
+					if (liveWord != vanillaWord)
+					{
+						outVa = va;
+						outLiveWord = liveWord;
+						outVanillaWord = vanillaWord;
+						return true;
+					}
+				}
+			}
+			return false;
+		}
 	} // namespace
 
 	std::array<uint8_t, 32> ResolveActiveManifestSha256() noexcept
 	{
 		return ResolveActiveManifestSha256Impl();
+	}
+
+	void RefreshGcTriggerFixAutoYield() noexcept
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return;
+		if (!Rollback::IsLocalGcTriggerFixEffective())
+			return;
+		uint32_t va = 0u, liveWord = 0u, vanillaWord = 0u;
+		if (HasGuestTriggerPatchApplied(st.host, va, liveWord, vanillaWord))
+		{
+			Rollback::SetLocalGcTriggerFixPolicy(false, Rollback::GetLocalGcTriggerFixThreshold());
+			cemuLog_log(LogType::Force,
+				"[ForGlory:Ext] Guest mod patches trigger hook (VA=0x{:08x} word=0x{:08x} != 0x{:08x}) -> auto-yielding host GC trigger-click synthesis",
+				va, liveWord, vanillaWord);
+		}
 	}
 
 	void OnTitleLoaded(const std::filesystem::path& onlineDir)
@@ -890,28 +938,13 @@ namespace ForGloryOnline::Extensions
 		bool effectiveGcTriggerFix = gcPol.effective_enabled;
 		if (effectiveGcTriggerFix)
 		{
-			// Mod-agnostic auto-yield: if ANY guest .asm mod patches Smash 4's native trigger/pad-builder
-			// hooks (USA v304), yield host trigger-click synthesis so the mod's Hard Press / Light Shield
-			// code receives unmodified raw kBtnL/kBtnR + analog tl/tr (0..150) over S4NT.
-			static constexpr std::array<std::pair<uint32_t, uint32_t>, 3> kVanillaTriggerHookWords = {{
-				{ 0x030B8F08u, 0x9421FFB8u },
-				{ 0x03458680u, 0x2C030000u },
-				{ 0x02E71774u, 0x9421FF90u },
-			}};
-			for (const auto& [va, vanillaWord] : kVanillaTriggerHookWords)
+			uint32_t va = 0u, liveWord = 0u, vanillaWord = 0u;
+			if (HasGuestTriggerPatchApplied(st.host, va, liveWord, vanillaWord))
 			{
-				if (st.host.is_accessible(va, 4u))
-				{
-					const uint32_t liveWord = memory_readU32(va);
-					if (liveWord != vanillaWord)
-					{
-						effectiveGcTriggerFix = false;
-						cemuLog_log(LogType::Force,
-							"[ForGlory:Ext] Guest mod patches trigger hook (VA=0x{:08x} word=0x{:08x} != 0x{:08x}) -> auto-yielding host GC trigger-click synthesis",
-							va, liveWord, vanillaWord);
-						break;
-					}
-				}
+				effectiveGcTriggerFix = false;
+				cemuLog_log(LogType::Force,
+					"[ForGlory:Ext] Guest mod patches trigger hook (VA=0x{:08x} word=0x{:08x} != 0x{:08x}) -> auto-yielding host GC trigger-click synthesis",
+					va, liveWord, vanillaWord);
 			}
 		}
 		Rollback::SetLocalGcTriggerFixPolicy(effectiveGcTriggerFix, gcPol.threshold);
@@ -2004,6 +2037,27 @@ namespace ForGloryOnline::Extensions
 		bool pendingLocalActOmega = false;
 
 		smash4_online::GuestCallContext gctx = MakeGuestCallContext(va, ctx);
+
+		// v11_Init and v15_Finalize manage paired Lumen UV / scene teardown state; dispatch them
+		// directly outside rankedSssMtx even if online_engaged was paused during a scene pop so
+		// v15_Finalize always restores patched UVs cleanly.
+		if (va == kVaSssV11Init)
+		{
+			const smash4_online::HookAction act = st.rankedSss.on_v11_init(gctx);
+			outAction = (act == smash4_online::HookAction::kReturn)
+				? PoyoBridge::GuestHookAction::Return
+				: PoyoBridge::GuestHookAction::RunOriginal;
+			return true;
+		}
+		if (va == kVaSssV15Finalize)
+		{
+			const smash4_online::HookAction act = st.rankedSss.on_v15_finalize(gctx);
+			outAction = (act == smash4_online::HookAction::kReturn)
+				? PoyoBridge::GuestHookAction::Return
+				: PoyoBridge::GuestHookAction::RunOriginal;
+			return true;
+		}
+
 		smash4_online::stage_strike::StageStrikeSnapshot beforeSnap{};
 		bool canLocalAct = false;
 

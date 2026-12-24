@@ -36,9 +36,14 @@ namespace Rollback
 			if (vpadBits & 0x0200u) h |= wiiunet::smash4::kBtnUp;
 			if (vpadBits & 0x0100u) h |= wiiunet::smash4::kBtnDown;
 			if (vpadBits & 0x0008u) h |= wiiunet::smash4::kBtnStart;
-			if (vpadBits & 0x00C0u) h |= wiiunet::smash4::kBtnZ;
-			if (vpadBits & 0x0010u) h |= wiiunet::smash4::kBtnR;
-			if (vpadBits & 0x0020u) h |= wiiunet::smash4::kBtnL;
+			// Canonical shoulder mapping matching GameCubeAdapter::SampleFromMappedController,
+			// RollbackNet::VpadMaskToGCButtons, and ProjectActiveControllerKeyConfigToGc:
+			//   R (0x0010) | Minus (0x0004) -> GC Z (kc[0x02] <- proR)
+			//   ZR (0x0040)                 -> GC R (kc[0x01] <- proZR)
+			//   ZL (0x0080) | L (0x0020)    -> GC L (kc[0x00] <- proZL / proL)
+			if (vpadBits & (0x0010u | 0x0004u)) h |= wiiunet::smash4::kBtnZ;
+			if (vpadBits & 0x0040u)             h |= wiiunet::smash4::kBtnR;
+			if (vpadBits & (0x0080u | 0x0020u)) h |= wiiunet::smash4::kBtnL;
 			return h;
 		}
 
@@ -54,8 +59,8 @@ namespace Rollback
 			if (hpadBits & wiiunet::smash4::kBtnUp)    v |= 0x0200u;
 			if (hpadBits & wiiunet::smash4::kBtnDown)  v |= 0x0100u;
 			if (hpadBits & wiiunet::smash4::kBtnStart) v |= 0x0008u;
-			if (hpadBits & wiiunet::smash4::kBtnZ)     v |= 0x0040u;
-			if (hpadBits & wiiunet::smash4::kBtnR)     v |= 0x0010u;
+			if (hpadBits & wiiunet::smash4::kBtnZ)     v |= 0x0010u;
+			if (hpadBits & wiiunet::smash4::kBtnR)     v |= 0x0040u;
 			if (hpadBits & wiiunet::smash4::kBtnL)     v |= 0x0020u;
 			return v;
 		}

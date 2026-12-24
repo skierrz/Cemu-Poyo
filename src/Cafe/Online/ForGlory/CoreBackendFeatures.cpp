@@ -1109,7 +1109,11 @@ namespace ForGloryOnline::CoreBackend
 	void RankedOnSessionStart(const BrawlOnlineCore::MatchHandover& handover)
 	{
 		std::lock_guard lk(Detail::g_mtx);
-		Detail::g_rankedMatchId = handover.matchId;
+		Detail::g_rankedMatchId = ResolveCanonicalRankedMatchId(
+			handover.matchId,
+			Detail::g_hasStoredAssignment,
+			Detail::g_storedAssignment.match_id,
+			Detail::g_storedAssignment.canonical_match_id);
 		Detail::g_rankedLocalSlot = std::clamp(handover.localSlot, 0, 7);
 		Detail::g_rankedEnteredStageSelect = false;
 		Detail::g_rankedAbortReported = false;

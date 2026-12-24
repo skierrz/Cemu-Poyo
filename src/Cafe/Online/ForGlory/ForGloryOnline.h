@@ -476,6 +476,24 @@ namespace ForGloryOnline
 		return detail::TrimAsciiCopy(accConnectCode);
 	}
 
+	// Prefer the canonical "m-{match_id}-{session_seed:016x}" identifier from the active
+	// matchmaking assignment when reporting Ranked game/leave results to accounts so
+	// POST /v1/ranked/report-game and /v1/ranked/report-leave match mm_matches.match_id directly.
+	inline std::string ResolveCanonicalRankedMatchId(std::string_view handoverMatchId,
+	                                                 bool hasStoredAssignment,
+	                                                 uint32_t storedMatchId,
+	                                                 std::string_view storedCanonicalMatchId)
+	{
+		const std::string ho = detail::TrimAsciiCopy(handoverMatchId);
+		const std::string canon = detail::TrimAsciiCopy(storedCanonicalMatchId);
+		if (hasStoredAssignment && !canon.empty())
+		{
+			if (ho.empty() || ho == canon || ho == std::to_string(storedMatchId))
+				return canon;
+		}
+		return ho;
+	}
+
 	// ---- Strict Single-Shot Menu -> Online CSS Transition State Machine ----
 	// Prevents:
 	//   1. Double-fire OnButtonDecide re-entering MenuExit(0x03) or reopening views mid-exit.

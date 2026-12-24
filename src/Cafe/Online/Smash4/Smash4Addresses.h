@@ -87,6 +87,7 @@ namespace Smash4Online::Addresses
 		{ 0x028AB1B8u, { 0x7C0802A6u, 0x90010004u, 0x9421FFB0u, 0x3D801049u }, "CSS::btn08_onClick", false },
 		{ 0x02051650u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }, "CSS::exitToStageSelectA", false },
 		{ 0x020523B8u, { 0x9421F518u, 0x7C0802A6u, 0xBF610AD4u, 0x7C7B1B78u }, "CSS::exitToStageSelectB", false },
+		{ 0x02050D74u, { 0x9421FDB8u, 0xBF610234u, 0x7C0802A6u, 0x9001024Cu }, "CharacterSelectBaseScene::finalize", false },
 		{ 0x020532A4u, { 0x9421FFD8u, 0xBF410010u, 0x7C0802A6u, 0x7C7F1B78u }, "CharacterSelectBaseScene::update", false },
 		{ 0x02051A58u, { 0x7C0802A6u, 0x9421FFB8u, 0x93C10040u, 0x93A1003Cu }, "CSS::onReadyBannerPressed", false },
 		{ 0x0290CD88u, { 0x7C0802A6u, 0x9421FFF0u, 0xBFC10008u, 0x90010014u }, "CSS::isReadyToFight", false },
@@ -113,6 +114,8 @@ namespace Smash4Online::Addresses
 		{ 0x02FC6374u, { 0x7C0802A6u, 0x9421FFC0u, 0x93C10038u, 0x7C7E1B78u }, "BattleController::State_CheckLRAS", false },
 		{ 0x02FC577Cu, { 0x8803018Cu, 0x2C000000u, 0x4182000Cu, 0x38600000u }, "BattleController::GetQuitState", false },
 		{ 0x0301B858u, { 0x9421FFE8u, 0xBF810008u, 0x7C0802A6u, 0x9001001Cu }, "ShouldEnterStageSelectScene", false },
+		{ 0x022421F4u, { 0x9421FDD0u, 0xBE4101F8u, 0x7C0802A6u, 0x90010234u }, "StageSelectSceneBase::v11_Init", false },
+		{ 0x0224456Cu, { 0x7C0802A6u, 0x9421FFE0u, 0xBF810010u, 0x90010024u }, "StageSelectSceneBase::v15_Finalize", false },
 		{ 0x02246218u, { 0x9421FFE0u, 0xBF810010u, 0x7C0802A6u, 0x7C7F1B78u }, "StageSelectScene::update", false },
 		{ 0x02245B18u, { 0x9421FF30u, 0xBE210084u, 0xDBE100C0u, 0x13FFFCA0u }, "StageSelectScene::decideStage", false },
 		{ 0x02245840u, { 0x9421FFE8u, 0xBF810008u, 0x7C0802A6u, 0x7CBF2B78u }, "StageSelectScene::canSelectStage", false },
@@ -297,6 +300,9 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaPopupManagerClose = 0x0288221Cu;
 	constexpr uint32_t kVaPopupManagerIsBusy = 0x02882340u;
 	constexpr uint32_t kVaFixedStrDtor = 0x033FE694u;
+	constexpr uint32_t kVaCssBaseFinalize = 0x02050D74u;
+	constexpr uint32_t kVaStageSelectV11Init = 0x022421F4u;
+	constexpr uint32_t kVaStageSelectV15Finalize = 0x0224456Cu;
 	constexpr uint32_t kVaCssBtn03ClickRules = 0x02049DF0u;
 	constexpr uint32_t kVaCommitSlotEntry = 0x0290ADA4u;
 	constexpr uint32_t kVaCursorMgrTryJoinPad = 0x0289EF8Cu;

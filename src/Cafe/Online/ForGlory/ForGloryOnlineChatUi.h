@@ -84,6 +84,8 @@ namespace ForGloryOnline::OnlineChatUi
 		float safeY = 0.0f;
 		float safeW = 1280.0f;
 		float safeH = 720.0f;
+		// Optional vertical clearance reserved above top-left Chat (T) (e.g. minimal in-match Ping HUD).
+		float topOffsetPx = 0.0f;
 		float scale = 1.0f;
 		ImFont* fallbackFont = nullptr;
 
@@ -131,6 +133,22 @@ namespace ForGloryOnline::OnlineChatUi
 			kMinFontPx, kMaxFontPx);
 		const int pct = std::clamp(textSizePercent, 70, 200);
 		return basePx * static_cast<float>(pct) / 100.0f;
+	}
+
+	// Minimal top-left in-match Ping pill height & vertical clearance below it so Chat (T)
+	// stacks cleanly underneath Ping on the left edge with zero overlap.
+	inline float ComputeTopLeftPingPillHeight(float safeH, float dpiScale) noexcept
+	{
+		const float sc = (std::isfinite(dpiScale) && dpiScale > 0.0f) ? std::clamp(dpiScale, 0.75f, 3.0f) : 1.0f;
+		const float sz = ComputeChatFontPx(safeH, sc, 100);
+		const float padY = std::floor(4.0f * sc + 0.5f);
+		return sz + padY * 2.0f;
+	}
+
+	inline float ComputeTopLeftChatOffsetBelowPing(float safeH, float dpiScale) noexcept
+	{
+		const float sc = (std::isfinite(dpiScale) && dpiScale > 0.0f) ? std::clamp(dpiScale, 0.75f, 3.0f) : 1.0f;
+		return std::floor(ComputeTopLeftPingPillHeight(safeH, sc) + 6.0f * sc + 0.5f);
 	}
 
 	// Render interactive Chat (T) window and Quick-Chat compass for this ImGui frame.

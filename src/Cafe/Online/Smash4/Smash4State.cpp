@@ -131,6 +131,7 @@ namespace Smash4Online::Detail
 	std::atomic<bool> g_practiceFighterActivated{ false };
 	std::atomic<bool> g_pendingExitPracticeToCss{ false };
 	std::atomic<bool> g_awaitingEnterState3{ false };
+	std::atomic<SssSceneLifecycle> g_sssLifecycle{ SssSceneLifecycle::Inactive };
 	bool g_hasReplaceSceneIfNamed = false;
 	bool g_hasScenePush = false;
 	bool g_hasStateQueueClear = false;

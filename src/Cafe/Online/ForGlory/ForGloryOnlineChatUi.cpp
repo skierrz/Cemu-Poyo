@@ -411,23 +411,27 @@ namespace
 
 	Geometry ClampGeometry(Geometry g, const FrameInput& f, float fontPx) noexcept
 	{
+		const float topClr = f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx);
+		const float minY = f.safeY + topClr;
+		const float availH = std::max(1.0f, f.safeH - topClr);
 		const float minW = std::min(10.0f * fontPx, std::max(1.0f, f.safeW));
-		const float minH = std::min(6.0f * fontPx, std::max(1.0f, f.safeH));
+		const float minH = std::min(6.0f * fontPx, availH);
 		const float maxW = std::max(minW, f.safeW);
-		const float maxH = std::max(minH, f.safeH);
+		const float maxH = std::max(minH, availH);
 		g.size.x = std::clamp(g.size.x, minW, maxW);
 		g.size.y = std::clamp(g.size.y, minH, maxH);
 		const float maxX = std::max(f.safeX, f.safeX + f.safeW - g.size.x);
-		const float maxY = std::max(f.safeY, f.safeY + f.safeH - g.size.y);
+		const float maxY = std::max(minY, f.safeY + f.safeH - g.size.y);
 		g.pos.x = std::clamp(g.pos.x, f.safeX, maxX);
-		g.pos.y = std::clamp(g.pos.y, f.safeY, maxY);
+		g.pos.y = std::clamp(g.pos.y, minY, maxY);
 		return g;
 	}
 
 	Geometry DefaultGeometry(const FrameInput& f, float fontPx) noexcept
 	{
+		const float topClr = f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx);
 		Geometry g{};
-		g.pos = { f.safeX + 12.0f * f.scale, f.safeY + 12.0f * f.scale };
+		g.pos = { f.safeX + 12.0f * f.scale, f.safeY + 12.0f * f.scale + topClr };
 		g.size = { std::min(22.0f * fontPx, f.safeW * 0.32f), std::min(12.0f * fontPx, f.safeH * 0.35f) };
 		g.collapsed = false;
 		return ClampGeometry(g, f, fontPx);
@@ -1789,12 +1793,16 @@ void Display(const FrameInput& f)
 		const float pillX = f.onStageSelect
 			? (f.safeX + f.safeW - pad - w)
 			: (f.safeX + pad);
-		ImGui::SetNextWindowPos(ImVec2(pillX, f.safeY + pad), ImGuiCond_Always);
+		const float pillY = f.safeY + pad + (f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx));
+		ImGui::SetNextWindowPos(ImVec2(pillX, pillY), ImGuiCond_Always);
 		ImGui::SetNextWindowSize(ImVec2(w, ImGui::GetFontSize() + 2.0f * framePadY), ImGuiCond_Always);
 	}
 	else
 	{
-		if (place || s.drawnCollapsed)
+		const float minY = f.safeY + (f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx));
+		const bool needsTopOffsetClamp = (!f.onStageSelect && f.topOffsetPx > 0.0f &&
+			((existingWin && existingWin->Pos.y < minY - 0.5f) || s.applied.pos.y < minY - 0.5f));
+		if (place || s.drawnCollapsed || needsTopOffsetClamp)
 		{
 			const Geometry clamped = ClampGeometry(s.applied, f, fontPx);
 			ImGui::SetNextWindowPos(clamped.pos, ImGuiCond_Always);

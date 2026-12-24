@@ -2850,6 +2850,7 @@ void VulkanRenderer::UnrecoverableError(const char* errMsg) const
 {
 	cemuLog_log(LogType::Force, "Unrecoverable error in Vulkan renderer");
 	cemuLog_log(LogType::Force, "Msg: {}", errMsg);
+	cemuLog_waitForFlush();
 	throw std::runtime_error(errMsg);
 }
 

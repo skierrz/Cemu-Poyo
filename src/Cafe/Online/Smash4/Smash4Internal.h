@@ -317,8 +317,17 @@ namespace Smash4Online::Detail
 	extern std::atomic<bool> g_awaitingPracticeLaunch;
 	extern std::atomic<bool> g_inPracticeQueue;
 	extern std::atomic<bool> g_practiceFighterActivated;
+	enum class SssSceneLifecycle : uint8_t
+	{
+		Inactive = 0,
+		Live = 1,
+		AwaitingState2 = 2,
+		AwaitingState2ReengageRanked = 3,
+	};
+
 	extern std::atomic<bool> g_pendingExitPracticeToCss;
 	extern std::atomic<bool> g_awaitingEnterState3;
+	extern std::atomic<SssSceneLifecycle> g_sssLifecycle;
 	extern bool g_hasReplaceSceneIfNamed;
 	extern bool g_hasScenePush;
 	extern bool g_hasStateQueueClear;
@@ -928,6 +937,8 @@ namespace Smash4Online::Detail
 	bool ShouldFinishOnlineStageStrikeNow(uint16_t& outStage, int8_t& outForm) noexcept;
 	void FinishOnlineStageStrike(uint16_t decidedStage, int8_t decidedStageForm = -1);
 	PoyoBridge::GuestHookAction HookStageSelectCtor(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
+	PoyoBridge::GuestHookAction HookStageSelectInit(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
+	PoyoBridge::GuestHookAction HookStageSelectFinalize(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookEnterState2(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookShouldEnterStageSelect(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookStageIconGridSetup(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
@@ -955,6 +966,7 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookOnExitResult(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookState5ReturnToCss(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookPushCss(PoyoBridge::GuestHookContext&, void*) noexcept;
+	PoyoBridge::GuestHookAction HookCssFinalize(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookMeleePauseUnpaused(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookPauseUpdatePaused(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCanTakeSnapshot(PoyoBridge::GuestHookContext& ctx, void*) noexcept;

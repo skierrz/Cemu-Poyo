@@ -590,12 +590,15 @@ namespace Smash4Online
 		if (BrawlOnlineCore::IsAvailable())
 			BrawlOnlineCore::CancelSearch();
 		g_pendingEnterPractice.store(false, std::memory_order_release);
-		const bool wasInPractice = g_inPracticeQueue.load(std::memory_order_acquire) ||
-		                           g_awaitingPracticeLaunch.exchange(false, std::memory_order_acq_rel);
+		const bool inPracticeNow = g_inPracticeQueue.load(std::memory_order_acquire);
+		const bool awaitingPracticeNow = g_awaitingPracticeLaunch.exchange(false, std::memory_order_acq_rel);
+		const bool wasInPractice = NeedsPracticeExitToCss(inPracticeNow, awaitingPracticeNow);
 		if (wasInPractice)
 			g_pendingExitPracticeToCss.store(true, std::memory_order_release);
+		BrawlOnlineCore::SearchMode modeCopy = BrawlOnlineCore::SearchMode::Unranked;
 		{
 			std::lock_guard lk(g_mtx);
+			modeCopy = g_activeSearchMode;
 			g_deferredQueue.Clear();
 			g_onlineCssLock = wasInPractice;
 			g_pairedCssLocalReady = false;
@@ -605,6 +608,8 @@ namespace Smash4Online
 			TransitionPhase(Rollback::HasBaseSnapshot() ? MatchLifecyclePhase::CssInteractive : MatchLifecyclePhase::Booting);
 		BumpFilterSnapEpoch();
 		UpdateOnlineCssMsbtOverrides();
+		cemuLog_log(LogType::Force, "[Smash4Online] CancelMatchmaking (mode={}, inPractice={}, awaitingPractice={})",
+			static_cast<int>(modeCopy), inPracticeNow ? 1 : 0, awaitingPracticeNow ? 1 : 0);
 	}
 
 	void DisconnectPairedPeerStayOnCss(bool remoteInitiated) noexcept
@@ -2523,6 +2528,7 @@ namespace Smash4Online
 			g_pendingExitPracticeToCss.store(false, std::memory_order_release);
 			g_awaitingPracticeLaunch.store(false, std::memory_order_release);
 			g_awaitingEnterState3.store(false, std::memory_order_release);
+			g_sssLifecycle.store(SssSceneLifecycle::Inactive, std::memory_order_release);
 			g_practiceFighterActivated.store(false, std::memory_order_release);
 			g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 			g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
@@ -3339,6 +3345,8 @@ namespace Smash4Online
 
 			if (gotHandover)
 			{
+				// Prevent MainLoopSeam from staging PracticeScene once a match has already been found.
+				g_pendingEnterPractice.store(false, std::memory_order_release);
 				bool wasRoomMode = false;
 				bool wasRoomReady = false;
 				bool hadLocalCoin = false;
@@ -3433,9 +3441,12 @@ namespace Smash4Online
 					enableCharPick = true;
 					cemuLog_log(LogType::Force, "[Smash4Online] Room Guest had no locked pick - routing to S4CP character pick instead of default Mario");
 				}
+				const bool practiceActiveOrStaged = NeedsPracticeExitToCss(
+					g_inPracticeQueue.load(std::memory_order_acquire),
+					g_awaitingPracticeLaunch.load(std::memory_order_acquire));
 				if (pm == PreMatchOutcome::Mismatch)
 				{
-					if (g_inPracticeQueue.load(std::memory_order_acquire))
+					if (practiceActiveOrStaged)
 						exitPracticeToCss(coreIndex);
 					{
 						std::lock_guard lk(g_mtx);
@@ -3453,11 +3464,11 @@ namespace Smash4Online
 				}
 				if (pm == PreMatchOutcome::PendingPingCheck)
 				{
-					if (g_inPracticeQueue.load(std::memory_order_acquire))
+					if (practiceActiveOrStaged)
 						exitPracticeToCss(coreIndex);
 					return;
 				}
-				if (g_inPracticeQueue.load(std::memory_order_acquire))
+				if (practiceActiveOrStaged)
 				{
 					uint8_t roomStageChoiceNow = 0u;
 					{
@@ -4341,6 +4352,7 @@ namespace Smash4Online
 		RestoreOfflineRulesIfSaved();
 		g_inOnlineStageStrike.store(false, std::memory_order_release);
 		g_pendingEnterStageSelect.store(false, std::memory_order_release);
+		g_sssLifecycle.store(SssSceneLifecycle::Inactive, std::memory_order_release);
 		g_inNativeRuleFlow.store(false, std::memory_order_release);
 		g_pendingEnterPractice.store(false, std::memory_order_release);
 		g_awaitingPracticeLaunch.store(false, std::memory_order_release);

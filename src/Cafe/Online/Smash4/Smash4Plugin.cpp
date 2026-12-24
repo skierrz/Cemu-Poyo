@@ -456,6 +456,9 @@ namespace Smash4Online
 			{
 				const int localPort = static_cast<int>(GetNumArg(args, "local_port", 0));
 				const bool enterSss = GetBoolArg(args, "enter_sss", true);
+				const bool ranked = GetBoolArg(args, "ranked", true);
+				const bool anyonePicks = GetBoolArg(args, "anyone_picks", false);
+				const bool teamBattle = GetBoolArg(args, "team_battle", false);
 				std::vector<uint16_t> starters;
 				std::vector<uint16_t> counterpicks;
 				if (auto it = args.find("starters"); it != args.end() && it->second.is<picojson::array>())
@@ -468,7 +471,7 @@ namespace Smash4Online
 					for (const auto& v : it->second.get<picojson::array>())
 						if (v.is<double>()) counterpicks.push_back(static_cast<uint16_t>(v.get<double>()));
 				}
-				StageSetupBegin(localPort, starters, counterpicks, enterSss);
+				StageSetupBegin(localPort, starters, counterpicks, enterSss, ranked, anyonePicks, teamBattle);
 				FillHarnessStatusJson(res);
 				return OnlinePlugin::HarnessResult::Ok;
 			}

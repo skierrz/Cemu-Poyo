@@ -6,6 +6,7 @@
 #include <Dbghelp.h>
 #include <shellapi.h>
 #include <cstdlib>
+#include <exception>
 
 #include "config/ActiveSettings.h"
 #include "config/CemuConfig.h"
@@ -390,9 +391,58 @@ LONG WINAPI cemu_unhandledExceptionFilter(EXCEPTION_POINTERS* pExceptionInfo)
 	return EXCEPTION_NONCONTINUABLE_EXCEPTION;
 }
 
+[[noreturn]] void cemu_terminateHandler()
+{
+	std::string msg = "std::terminate called without an active C++ exception";
+	if (auto eptr = std::current_exception())
+	{
+		try
+		{
+			std::rethrow_exception(eptr);
+		}
+		catch (const std::exception& ex)
+		{
+			msg = std::string("Uncaught C++ exception: ") + (ex.what() ? ex.what() : "(null)");
+		}
+		catch (...)
+		{
+			msg = "Uncaught non-std C++ exception";
+		}
+	}
+	cemuLog_log(LogType::Force, "Fatal C++ terminate: {}", msg);
+	if (CrashLog_Create())
+	{
+		char header[512];
+		std::snprintf(header, sizeof(header), "\nCrashlog for %s (std::terminate)\n%s\n",
+			BUILD_VERSION_WITH_NAME_STRING, msg.c_str());
+		cemuLog_writePlainToLog(header);
+		DumpThreadStackTrace();
+		cemuLog_waitForFlush();
+
+		std::time_t time_t_now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+		std::tm time{};
+		gmtime_s(&time, &time_t_now);
+		fs::path p = ActiveSettings::GetUserDataPath("crashdump");
+		std::error_code ec;
+		fs::create_directories(p, ec);
+		p /= fmt::format("log_{:04d}{:02d}{:02d}_{:02d}{:02d}{:02d}.txt",
+			1900 + time.tm_year, time.tm_mon + 1, time.tm_mday, time.tm_hour, time.tm_min, time.tm_sec);
+		fs::path srcLog = cemuLog_GetLogFilePath();
+		if (!fs::exists(srcLog, ec))
+			srcLog = ActiveSettings::GetUserDataPath("log.txt");
+		fs::copy_file(srcLog, p, fs::copy_options::overwrite_existing, ec);
+	}
+	else
+	{
+		cemuLog_waitForFlush();
+	}
+	TerminateProcess(GetCurrentProcess(), 0xC0000409u);
+}
+
 void ExceptionHandler_Init()
 {
 	SetUnhandledExceptionFilter(cemu_unhandledExceptionFilter);
+	std::set_terminate(cemu_terminateHandler);
 	AddVectoredExceptionHandler(1, VectoredExceptionHandler);
 	AddVectoredExceptionHandler(0, FatalJitVectoredExceptionHandler);
 	SetErrorMode(SEM_FAILCRITICALERRORS);

@@ -1239,10 +1239,17 @@ namespace Smash4Online::Detail
 		uint8_t defMins = 6u;
 		bool defTeamAtk = true;
 		bool defPause = false;
+		bool modOverlayActive = false;
+		uint8_t modStocks = 2u;
+		uint8_t modMins = 6u;
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
-			ForGloryOnline::Extensions::GetDefaultOnlineRules(defStocks, defMins, defTeamAtk, defPause);
+		{
+			modOverlayActive = ForGloryOnline::Extensions::IsModRulesetOverlayActive();
+			ForGloryOnline::Extensions::GetDefaultOnlineRules(modStocks, modMins, defTeamAtk, defPause);
+		}
 #endif
+		ResolveDefaultOnlineModeRules(ho.mode, modOverlayActive, modStocks, modMins, defStocks, defMins);
 		MatchSetup s{};
 		s.matchSeed = Fnv1a64(ho.matchId);
 		const auto& starterPool = (inRoom && !rules.starters.empty()) ? rules.starters : ho.starters;

@@ -498,8 +498,67 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
+	PoyoBridge::GuestHookAction HookStageSelectInit(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+	{
+		const uint32_t sssThis = ctx.gpr[3];
+		{
+			std::lock_guard lk(g_mtx);
+			g_sssSceneThis = sssThis;
+			if (g_inOnlineStageStrike.load(std::memory_order_acquire))
+				g_currentScene = "StageSelectScene";
+		}
+		g_sssLifecycle.store(SssSceneLifecycle::Live, std::memory_order_release);
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+		{
+			PoyoBridge::GuestHookAction extAct{};
+			if (ForGloryOnline::Extensions::TryHandleRankedSssHook(kVaStageSelectV11Init, ctx, extAct))
+				return extAct;
+		}
+#endif
+		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
+	PoyoBridge::GuestHookAction HookStageSelectFinalize(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+	{
+		const uint32_t sssThis = ctx.gpr[3];
+		// Preserve AwaitingState2* across the dying SSS's v15_Finalize so EnterState2 still re-engages RankedSss.
+		const SssSceneLifecycle curLc = g_sssLifecycle.load(std::memory_order_acquire);
+		if (curLc == SssSceneLifecycle::Live)
+			g_sssLifecycle.store(SssSceneLifecycle::Inactive, std::memory_order_release);
+		{
+			std::lock_guard lk(g_mtx);
+			if (g_sssSceneThis == sssThis || sssThis == 0u)
+			{
+				g_sssSceneThis = 0u;
+				g_sssIconGridPtr = 0u;
+			}
+		}
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+		{
+			PoyoBridge::GuestHookAction extAct{};
+			if (ForGloryOnline::Extensions::TryHandleRankedSssHook(kVaStageSelectV15Finalize, ctx, extAct))
+				return extAct;
+		}
+#endif
+		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
 	PoyoBridge::GuestHookAction HookEnterState2(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
+		const SssSceneLifecycle prevLc = g_sssLifecycle.exchange(SssSceneLifecycle::Inactive, std::memory_order_acq_rel);
+		{
+			std::lock_guard lk(g_mtx);
+			g_cssSceneThis = 0u;
+			g_onCssLive = false;
+		}
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (prevLc == SssSceneLifecycle::AwaitingState2ReengageRanked && IsForGloryMode())
+			ForGloryOnline::Extensions::SetRankedSssEngaged(true);
+#else
+		(void)prevLc;
+#endif
 		cemuLog_log(LogType::Force, "[Smash4Online] EnterState2_StageSelect (0x02176FF0) entered (seqThis=0x{:08x}, striking={})",
 			ctx.gpr[3], g_inOnlineStageStrike.load(std::memory_order_acquire) ? 1 : 0);
 		return PoyoBridge::GuestHookAction::RunOriginal;
@@ -796,6 +855,11 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookStageSelectUpdate(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		const uint32_t sssThis = ctx.gpr[3];
+		const SssSceneLifecycle sssLc = g_sssLifecycle.load(std::memory_order_acquire);
+		if (sssLc == SssSceneLifecycle::AwaitingState2 ||
+		    sssLc == SssSceneLifecycle::AwaitingState2ReengageRanked)
+			return PoyoBridge::GuestHookAction::RunOriginal;
+		g_sssLifecycle.store(SssSceneLifecycle::Live, std::memory_order_release);
 		{
 			std::lock_guard lk(g_mtx);
 			g_sssSceneThis = sssThis;
@@ -1502,7 +1566,10 @@ namespace Smash4Online
 
 	void StageSetupBegin(int localPort, const std::vector<uint16_t>& starters,
 	                     const std::vector<uint16_t>& counterpicks,
-	                     bool enterStageSelect)
+	                     bool enterStageSelect,
+	                     bool rankedMode,
+	                     bool directAnyonePicks,
+	                     bool teamBattle)
 	{
 		if (!BrawlOnlineCore::IsAvailable())
 			return;
@@ -1524,13 +1591,15 @@ namespace Smash4Online
 			s.timeMinutes = 6;
 			s.pauseEnabled = false;
 			s.autoSkipResults = ResolveDefaultAutoSkipResults();
-			s.rankedMode = true;
+			s.rankedMode = rankedMode;
+			s.teamBattle = teamBattle;
 			s.startNetSession = false;
 			s.players[0].active = true;
 			s.players[0].isCpu = false;
 			s.players[0].fighterId = (fid != 0xFFu) ? fid : 4u;
 			s.players[0].costumeId = cid;
 			s.players[0].padSlot = 0;
+			s.players[0].teamId = 0u;
 			s.players[0].nametag = !liveTag.empty() ? liveTag : "P1";
 			if (hasKc) { s.players[0].hasKeyConfig = true; s.players[0].keyConfig = liveKc; }
 			s.players[1].active = true;
@@ -1539,13 +1608,33 @@ namespace Smash4Online
 			s.players[1].fighterId = (s.players[0].fighterId == 4u) ? 12u : 4u;
 			s.players[1].costumeId = 0;
 			s.players[1].padSlot = -1;
+			s.players[1].teamId = teamBattle ? 0u : 1u;
 			s.players[1].nametag = "P2";
+			if (teamBattle)
+			{
+				s.players[2].active = true;
+				s.players[2].isCpu = true;
+				s.players[2].cpuLevel = 3;
+				s.players[2].fighterId = 10u;
+				s.players[2].costumeId = 0;
+				s.players[2].padSlot = -1;
+				s.players[2].teamId = 1u;
+				s.players[2].nametag = "P3";
+				s.players[3].active = true;
+				s.players[3].isCpu = true;
+				s.players[3].cpuLevel = 3;
+				s.players[3].fighterId = 19u;
+				s.players[3].costumeId = 0;
+				s.players[3].padSlot = -1;
+				s.players[3].teamId = 1u;
+				s.players[3].nametag = "P4";
+			}
 			{
 				std::lock_guard lk(g_mtx);
 				g_hasPendingNetHandover = false;
 			}
 			CloseS4ssSocket();
-			EnterStageSelectForStrike(s, localPort, starters, counterpicks);
+			EnterStageSelectForStrike(s, localPort, starters, counterpicks, true, directAnyonePicks);
 			return;
 		}
 		BrawlOnlineCore::StageSetupBegin(localPort, starters, counterpicks);

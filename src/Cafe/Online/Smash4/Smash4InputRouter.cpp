@@ -910,7 +910,9 @@ namespace Smash4Online
 			(void)kBtnY;
 
 			// While waiting in Online Training (PracticeScene) during Unranked/Ranked search:
-			// allow full fighter control, swallow START/+ taps so Pause never opens, and cancel on 30f hold.
+			// allow full fighter control, swallow START/+ so native Pause never opens, and cancel
+			// reliably on either a crisp START press-and-release or short hold once initial entry
+			// START has been released.
 			if (g_inPracticeQueue.load(std::memory_order_acquire))
 			{
 				const uint32_t srcIdx = std::min<uint32_t>(static_cast<uint32_t>(src), 2u);
@@ -920,25 +922,11 @@ namespace Smash4Online
 				if (newFrame)
 				{
 					st.lastTickFrame = frameNow;
-					if (st.practiceWaitStartRelease)
+					if (EvaluatePracticeCancelStart((hold & kBtnPlus) != 0u, st.practiceWaitStartRelease, st.practiceCancelHoldFrames))
 					{
-						if ((hold & kBtnPlus) == 0u)
-							st.practiceWaitStartRelease = false;
-						st.practiceCancelHoldFrames = 0;
-					}
-					else if (hold & kBtnPlus)
-					{
-						if (++st.practiceCancelHoldFrames >= 30)
-						{
-							st.practiceCancelHoldFrames = 0;
-							st.practiceBlockCssStart = true;
-							g_pendingCssSfx.store(2u, std::memory_order_release);
-							CancelMatchmaking();
-						}
-					}
-					else
-					{
-						st.practiceCancelHoldFrames = 0;
+						st.practiceBlockCssStart = (hold & kBtnPlus) != 0u;
+						g_pendingCssSfx.store(2u, std::memory_order_release);
+						CancelMatchmaking();
 					}
 				}
 				if ((hold | trig | release) & kBtnPlus)
@@ -1602,6 +1590,12 @@ namespace Smash4Online
 							CancelMatchmaking();
 						}
 					}
+					else if (!inRoom && !pairedRematchLocked && curState == State::Searching && (edgePress & kBtnPlus))
+					{
+						st.practiceBlockCssStart = true;
+						g_pendingCssSfx.store(2u, std::memory_order_release);
+						CancelMatchmaking();
+					}
 					else if (!holdZEligible && (edgePress & kBtnZR))
 					{
 						if (inRoom) RoomSetReady(false);
@@ -2177,6 +2171,20 @@ namespace Smash4Online
 			return;
 		}
 
+		// Detect single-port USB subframe ring calls from nn_hpad (where the active drained port
+		// has preProcessed==true while other connected ports are synthetic Neutral placeholders with
+		// preProcessed==false) so draining another port never feeds a fake Neutral() into
+		// FilterCanonicalMenuInput and resets active hold/cancel counters (practiceCancelHoldFrames, holdZ).
+		bool anyPreProcessedPort = false;
+		for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
+		{
+			if (ports[p].IsConnected() && ports[p].preProcessed)
+			{
+				anyPreProcessedPort = true;
+				break;
+			}
+		}
+
 		for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
 		{
 			auto& pad = ports[p];
@@ -2188,6 +2196,8 @@ namespace Smash4Online
 					pad = GameCube::PadStatus::Neutral(pad.type, pad.rumblePower);
 				continue;
 			}
+			if (anyPreProcessedPort && !pad.preProcessed)
+				continue;
 			if (!inStageStrike && hasActiveGcInput(pad))
 			{
 				g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::GameCube), std::memory_order_release);

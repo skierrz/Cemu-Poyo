@@ -409,6 +409,28 @@ namespace
 		CHAT_CHECK(vis && collapsed);
 		CHAT_CHECK(x1 > x0 && y1 > y0 && (y1 - y0) < 60.0f);
 
+		// Top-left vertical stack: when topOffsetPx reserves space for the in-match minimal Ping HUD
+		// ABOVE Chat (T), both collapsed and expanded Chat (T) sit cleanly below Ping on the left edge.
+		const float pingH = ForGloryOnline::OnlineChatUi::ComputeTopLeftPingPillHeight(1080.0f, 1.0f);
+		const float chatOffset = ForGloryOnline::OnlineChatUi::ComputeTopLeftChatOffsetBelowPing(1080.0f, 1.0f);
+		CHAT_CHECK(pingH >= 20.0f && pingH < 40.0f);
+		CHAT_CHECK(chatOffset >= pingH + 5.0f);
+		const float pingBottomY = 8.0f + pingH;
+		h.frame.topOffsetPx = chatOffset;
+		h.StepFrame();
+		h.StepFrame();
+		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
+		CHAT_CHECK(vis && collapsed);
+		CHAT_CHECK(x0 >= 7.0f && x0 <= 12.0f); // Left-aligned directly under Ping
+		CHAT_CHECK(y0 >= pingBottomY + 4.0f);  // Zero vertical overlap with Ping strip above
+
+		ForGloryOnline::OnlineChatUi::SetForceOpen(true);
+		h.StepFrame();
+		h.StepFrame();
+		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
+		CHAT_CHECK(vis && !collapsed);
+		CHAT_CHECK(y0 >= chatOffset - 0.5f);   // Expanded Chat also clears Ping above
+
 		std::printf("[PASS] TestBrawlOnlineFontScaleAndRenderedRect\n");
 	}
 } // namespace

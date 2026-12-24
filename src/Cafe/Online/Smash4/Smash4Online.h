@@ -945,9 +945,12 @@ namespace Smash4Online
 		const uint8_t proR = kc[0x22u];
 		const uint8_t proZL = kc[0x23u];
 		const uint8_t proZR = kc[0x24u];
-		kc[0x00u] = (proL != kDefaultSmash4KeyConfigProSlice[0])
-			? proL
-			: ((proZL != kDefaultSmash4KeyConfigProSlice[2]) ? proZL : proL);
+		// Left trigger (ZL) pairs with right trigger (ZR -> GC R); prefer explicitly customized ZL
+		// over L when both are edited so Pro/ProGCC trigger bindings stay primary, while preserving
+		// L-only custom bindings when ZL remains at default.
+		kc[0x00u] = (proZL != kDefaultSmash4KeyConfigProSlice[2])
+			? proZL
+			: ((proL != kDefaultSmash4KeyConfigProSlice[0]) ? proL : proL);
 		kc[0x01u] = proZR;
 		kc[0x02u] = proR;
 		kc[0x03u] = kc[0x25u]; // D-Up
@@ -1102,7 +1105,10 @@ namespace Smash4Online
 	                               bool directAnyonePicks = false);
 	void StageSetupBegin(int localPort, const std::vector<uint16_t>& starters = {},
 	                     const std::vector<uint16_t>& counterpicks = {},
-	                     bool enterStageSelect = false);
+	                     bool enterStageSelect = false,
+	                     bool rankedMode = true,
+	                     bool directAnyonePicks = false,
+	                     bool teamBattle = false);
 	bool StageSetupAct(uint8_t stageId);
 	void StageSetupEnd();
 	bool SendQuickChat(uint8_t group, uint8_t dir, std::string& sentTextOut);
@@ -1710,6 +1716,119 @@ namespace Smash4Online
 		if (snapped == 0u)
 			return { 0u, 0u };
 		return { 2u, snapped };
+	}
+
+	// Mode-aware default online rules:
+	// - When a non-vanilla mod ruleset overlay is active (e.g. 4xM 1.8.2): use mod defaults (4 stock, 8 min).
+	// - Vanilla Unranked 1v1: 3 stocks, 8 minutes.
+	// - Vanilla Ranked 1v1 (and Twos / Direct defaults): 2 stocks, 6 minutes.
+	inline constexpr void ResolveDefaultOnlineModeRules(
+		BrawlOnlineCore::SearchMode mode,
+		bool modOverlayActive,
+		uint8_t modStocks,
+		uint8_t modTimeMinutes,
+		uint8_t& outStocks,
+		uint8_t& outTimeMinutes) noexcept
+	{
+		if (modOverlayActive)
+		{
+			outStocks = (modStocks >= 1u && modStocks <= 99u) ? modStocks : 4u;
+			outTimeMinutes = (modTimeMinutes <= 99u) ? modTimeMinutes : 8u;
+			return;
+		}
+		if (mode == BrawlOnlineCore::SearchMode::Unranked)
+		{
+			outStocks = 3u;
+			outTimeMinutes = 8u;
+			return;
+		}
+		outStocks = 2u;
+		outTimeMinutes = 6u;
+	}
+
+	// 4xM match-wide Input Buffer warning: handicap 10%/20%/30% (idx 1..3) sets match-wide
+	// Input Buffer (1f/2f/3f) for all players, whereas Turbo (80%) & Auto L-Cancel are per-player.
+	inline std::string FormatFourXmInputBufferWarning(bool modHandicapActive, uint8_t handicapIdx)
+	{
+		if (!modHandicapActive || handicapIdx < 1u || handicapIdx > 3u)
+			return {};
+		const unsigned pct = static_cast<unsigned>(handicapIdx) * 10u;
+		return "Input Buffer " + std::to_string(pct) + "% is match-wide (affects all players)";
+	}
+
+	// Formal transition selector for MainLoopSeam entering native StageSelectScene.
+	// Prevents dereferencing a finalized CSS scene (whose +0x1D4 readyBannerPtr is zeroed by
+	// CharacterSelectBaseScene::finalize at 0x02050D74) or double-pushing StageSelectScene.
+	enum class SssTransitionAction : uint8_t
+	{
+		None = 0,
+		TriggerNativeCssExit,  // Live CSS with non-null readyBannerPtr and no live StageSelectScene
+		PopTopSceneAndState2,  // Live StageSelectScene or CSS missing readyBanner -> PopScene(seqMgr) + RequestState(2)
+		RequestState2Direct,   // Bare MeleeLocalSequenceScene (no CSS/SSS on top) -> RequestState(2)
+	};
+
+	inline constexpr SssTransitionAction ResolveSssTransitionAction(
+		uint32_t seqThis,
+		uint32_t seqMgr,
+		uint32_t cssThis,
+		uint32_t readyBannerPtr,
+		bool sssLive,
+		bool hasBuildMatchFromCss,
+		bool hasStateStackReplaceTop,
+		bool hasPopScene) noexcept
+	{
+		if (seqThis < 0x10000000u || !hasBuildMatchFromCss || !hasStateStackReplaceTop)
+			return SssTransitionAction::None;
+		if (!sssLive && cssThis >= 0x10000000u && readyBannerPtr >= 0x10000000u)
+			return SssTransitionAction::TriggerNativeCssExit;
+		if (sssLive || cssThis >= 0x10000000u)
+		{
+			if (seqMgr >= 0x01000000u && hasPopScene)
+				return SssTransitionAction::PopTopSceneAndState2;
+			return SssTransitionAction::None;
+		}
+		return SssTransitionAction::RequestState2Direct;
+	}
+
+	// PracticeScene waiting-room staging atomicity: once MainLoopSeam has popped CSS to stage
+	// PracticeScene (awaitingPracticeLaunch) OR entered PracticeScene (inPracticeQueue), CSS is
+	// no longer live and BaseSnapshot MUST be restored before entering StageSelect or Match.
+	inline constexpr bool NeedsPracticeExitToCss(bool inPracticeQueue, bool awaitingPracticeLaunch) noexcept
+	{
+		return inPracticeQueue || awaitingPracticeLaunch;
+	}
+
+	// PracticeScene START/+ search-cancel detector:
+	// Waits for initial START release from CSS, then cancels cleanly on either a short hold
+	// (>= 12 frames ~200ms) OR a deliberate press-and-release (>= 2 frames), preventing
+	// accidental 1-frame noise while ensuring both taps and holds cancel reliably.
+	inline constexpr int kPracticeCancelHoldThresholdFrames = 12;
+	inline constexpr int kPracticeCancelTapMinFrames = 2;
+
+	inline constexpr bool EvaluatePracticeCancelStart(
+		bool plusHeld,
+		bool& waitStartRelease,
+		int& holdFrames) noexcept
+	{
+		if (waitStartRelease)
+		{
+			if (!plusHeld)
+				waitStartRelease = false;
+			holdFrames = 0;
+			return false;
+		}
+		if (plusHeld)
+		{
+			if (++holdFrames >= kPracticeCancelHoldThresholdFrames)
+			{
+				holdFrames = 0;
+				return true;
+			}
+			return false;
+		}
+		const bool tapped = (holdFrames >= kPracticeCancelTapMinFrames);
+		holdFrames = 0;
+		return tapped;
 	}
 
 	// Muted dark transition curtain opacity during launcher join-room.json CSS boot.

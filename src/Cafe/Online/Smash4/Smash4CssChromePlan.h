@@ -109,9 +109,11 @@ namespace Smash4Online
 
 namespace Smash4Online
 {
-	// Online CSS NEVER auto-prefills or auto-selects a remembered character on entry or post-match return.
-	// Retail Smash 4's natural flow keeps the coin in hand (coinHeld=1, fighterId=0xFF) so B/picking
-	// always work cleanly with zero ghost-restored fighter or stuck input.
+	// Cold / first entry to Online CSS NEVER auto-prefills a remembered character from prior sessions:
+	// coin starts cleanly in hand (coinHeld=1, fighterId=0xFF).
+	// Between matches (returning from a completed match back to CSS in Unranked/Direct stay-paired
+	// rematch & Rooms), retail Smash 4 retains the fighter + costume just played so players can
+	// press START immediately or press B to pick the coin back up cleanly.
 	inline constexpr bool kAutoRestoreRememberedCssPick = false;
 
 	inline constexpr bool ShouldAutoRestoreRememberedCssPick() noexcept
@@ -119,8 +121,22 @@ namespace Smash4Online
 		return kAutoRestoreRememberedCssPick;
 	}
 
-	inline constexpr uint8_t ComputePostMatchCssSlotFighter(uint8_t /*rememberedFid*/) noexcept
+	inline constexpr bool ShouldPreserveFighterOnPostMatchCssReturn(
+		bool inRoom,
+		bool stayPairedActive,
+		bool wasAbortReturn) noexcept
 	{
-		return 0xFFu;
+		if (wasAbortReturn)
+			return false;
+		return inRoom || stayPairedActive;
+	}
+
+	inline constexpr uint8_t ComputePostMatchCssSlotFighter(
+		uint8_t rememberedFid,
+		bool preserveBetweenMatches = false) noexcept
+	{
+		if (!preserveBetweenMatches || rememberedFid == 0xFFu)
+			return 0xFFu;
+		return rememberedFid;
 	}
 } // namespace Smash4Online

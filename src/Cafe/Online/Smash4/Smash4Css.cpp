@@ -285,6 +285,11 @@ namespace Smash4Online::Detail
 
 	static RoomRulesConfig Effective1v1Rules() noexcept
 	{
+		BrawlOnlineCore::SearchMode mode = BrawlOnlineCore::SearchMode::Unranked;
+		{
+			std::lock_guard lk(g_mtx);
+			mode = g_activeSearchMode;
+		}
 		RoomRulesConfig cfg{};
 		cfg.style = 1u; // Stock
 		cfg.stocks = 2u;
@@ -294,13 +299,18 @@ namespace Smash4Online::Detail
 		cfg.pauseNormal = false;
 		cfg.scoreDisplay = false;
 		cfg.damageGauge = true;
+		bool modOverlayActive = false;
+		uint8_t modStocks = 2u;
+		uint8_t modMins = 6u;
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
 		{
+			modOverlayActive = ForGloryOnline::Extensions::IsModRulesetOverlayActive();
 			ForGloryOnline::Extensions::GetDefaultOnlineRules(
-				cfg.stocks, cfg.timeMinutes, cfg.teamAttack, cfg.pauseNormal);
+				modStocks, modMins, cfg.teamAttack, cfg.pauseNormal);
 		}
 #endif
+		ResolveDefaultOnlineModeRules(mode, modOverlayActive, modStocks, modMins, cfg.stocks, cfg.timeMinutes);
 		return cfg;
 	}
 
@@ -315,22 +325,29 @@ namespace Smash4Online::Detail
 			SaveOfflineRulesIfNeeded();
 		RoomRulesConfig rules{};
 		bool isRoom = false;
+		BrawlOnlineCore::SearchMode searchMode = BrawlOnlineCore::SearchMode::Unranked;
 		{
 			std::lock_guard lk(g_mtx);
 			rules = g_roomRules;
 			isRoom = g_inRoomSessionMode;
+			searchMode = g_activeSearchMode;
 		}
 		uint8_t defStocks = 2u;
 		uint8_t defMins = 6u;
 		bool defTeamAtk = true;
 		bool defPauseNorm = false;
+		bool modOverlayActive = false;
+		uint8_t modStocks = 2u;
+		uint8_t modMins = 6u;
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
 		{
 			ForGloryOnline::Extensions::SetModRulesetSuspendedForOnlineRoom(isRoom);
-			ForGloryOnline::Extensions::GetDefaultOnlineRules(defStocks, defMins, defTeamAtk, defPauseNorm);
+			modOverlayActive = ForGloryOnline::Extensions::IsModRulesetOverlayActive();
+			ForGloryOnline::Extensions::GetDefaultOnlineRules(modStocks, modMins, defTeamAtk, defPauseNorm);
 		}
 #endif
+		ResolveDefaultOnlineModeRules(searchMode, modOverlayActive, modStocks, modMins, defStocks, defMins);
 		const EffectiveHandicapPolicy hcPol = GetActiveOnlineHandicapPolicy();
 		const uint8_t handicapMode = hcPol.handicapMode;
 		const uint16_t maxHandicapPct = hcPol.maxHandicapPct;
@@ -2926,6 +2943,25 @@ namespace Smash4Online::Detail
 		{
 			WriteU8(sb0 + 0x18u + 0x07u, liveFid);
 			WriteU8(sb0 + 0x18u + 0x08u, liveCid);
+		}
+
+		// Surface clear match-wide Input Buffer notice whenever 4xM 10%/20%/30% Handicap is selected on CSS.
+		{
+			static uint8_t s_lastWarnedHandicapIdx = 0u;
+			const EffectiveHandicapPolicy hcPol = GetActiveOnlineHandicapPolicy();
+			const bool modHcActive = (hcPol.handicapMode == 2u && hcPol.maxHandicapPct > 0u);
+			const uint8_t curHcIdx = (modHcActive && sb0 != 0u) ? ReadU8(sb0 + 0x18u + 0x00u) : 0u;
+			if (curHcIdx != s_lastWarnedHandicapIdx)
+			{
+				s_lastWarnedHandicapIdx = curHcIdx;
+				const std::string warn = FormatFourXmInputBufferWarning(modHcActive, curHcIdx);
+				if (!warn.empty())
+				{
+					std::lock_guard lk(g_mtx);
+					g_roomRulesToast = warn;
+					g_roomRulesToastUntil = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+				}
+			}
 		}
 
 		if (cssF == 40u)

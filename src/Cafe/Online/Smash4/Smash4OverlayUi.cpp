@@ -947,6 +947,12 @@ namespace
 		s_fi.safeY = v.gy;
 		s_fi.safeW = v.gw;
 		s_fi.safeH = v.gh;
+		// Reserve clean top-left vertical slot ABOVE Chat (T) when in-match minimal Ping HUD is visible
+		// so Ping sits at top-left and Chat (T) stacks directly underneath it with zero overlap.
+		const bool showInMatchPing = (s4.state == Smash4Online::State::InMatchRollback && s4.inMatchNet);
+		s_fi.topOffsetPx = showInMatchPing
+			? ForGloryOnline::OnlineChatUi::ComputeTopLeftChatOffsetBelowPing(v.gh, dpiScale)
+			: 0.0f;
 		// Pass true OS DPI scale (fontSize / 15.0f), NOT viewport height / 720, so Chat (T)
 		// matches BrawlOnline's crisp 12-18px font proportions across 720p/1080p/1440p/4K!
 		s_fi.scale = dpiScale;
@@ -976,7 +982,7 @@ namespace
 		const float sepW = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, "  |  ").x;
 		const float wMode = v.big->CalcTextSizeA(modeSz, FLT_MAX, 0.0f, modeLbl.c_str()).x;
 		const float wStatus = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, statusLbl.c_str()).x;
-		const float wHold = v.tiny->CalcTextSizeA(sz, FLT_MAX, 0.0f, "Hold ").x;
+		const float wHold = v.tiny->CalcTextSizeA(sz, FLT_MAX, 0.0f, "Press ").x;
 		const float wBtn = CalcButtonBadgeWidth(v.tiny, v.icons, bSz, cancelBtn);
 		const float wTail = v.tiny->CalcTextSizeA(sz, FLT_MAX, 0.0f, " to cancel").x;
 		const float padX = 16.0f * v.sc;
@@ -1000,14 +1006,14 @@ namespace
 		tx += wStatus;
 		v.dl->AddText(v.small, sz, ImVec2(std::round(tx), std::round(ty)), pal.textMuted, "  |  ");
 		tx += sepW;
-		v.dl->AddText(v.tiny, sz, ImVec2(std::round(tx), std::round(ty)), pal.textSecondary, "Hold ");
+		v.dl->AddText(v.tiny, sz, ImVec2(std::round(tx), std::round(ty)), pal.textSecondary, "Press ");
 		tx += wHold;
 		tx += DrawButtonBadge(v.dl, v.tiny, v.icons, bSz, ImVec2(tx, py0 + (pillH - badgeH) * 0.5f), cancelBtn, pal.accentRed, pal.textPrimary);
 		v.dl->AddText(v.tiny, sz, ImVec2(std::round(tx), std::round(ty)), pal.textSecondary, " to cancel");
 	}
 
 	// BrawlOnline-parity TOP-LEFT minimal Ping HUD (default: green/yellow/red dot + "XX ms" only,
-	// sitting cleanly alongside Chat (T) with ZERO rollback depth clutter!).
+	// left-aligned strictly ABOVE Chat (T) with ZERO rollback depth clutter!).
 	// Advanced stats (RB Xf, jitter, delay, route) render ONLY when opt-in FORGLORY_ADVANCED_NET_STATS=1.
 	void RenderInMatchNetPill(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4, float dpiScale)
 	{
@@ -1038,32 +1044,14 @@ namespace
 		const float wPing = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, pingText.c_str()).x;
 		const float wAdv = advTail.empty() ? 0.0f : v.tiny->CalcTextSizeA(sz * 0.92f, FLT_MAX, 0.0f, advTail.c_str()).x;
 		const float padX = std::round(8.0f * sc);
-		const float padY = std::round(4.0f * sc);
 		const float pillW = dotArea + wPing + wAdv + padX * 2.0f;
-		const float pillH = sz + padY * 2.0f;
+		const float pillH = ForGloryOnline::OnlineChatUi::ComputeTopLeftPingPillHeight(v.gh, sc);
 
-		// Sit cleanly beside Chat (T) in the TOP-LEFT corner (never overlapping Chat (T) or top-right timer).
-		bool chatVis = false;
-		bool chatCollapsed = false;
-		float cx0 = 0.0f, cy0 = 0.0f, cx1 = 0.0f, cy1 = 0.0f;
-		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(chatVis, chatCollapsed, cx0, cy0, cx1, cy1);
+		// Anchor strictly at TOP-LEFT, directly ABOVE Chat (T) on the left edge (Chat (T) reserves
+		// ComputeTopLeftChatOffsetBelowPing(v.gh, sc) vertical clearance below this strip).
 		const float padEdge = std::round(8.0f * sc);
-		float x0 = std::round(v.gx + padEdge);
-		float y0 = std::round(v.gy + padEdge);
-		if (chatVis && cx0 < (v.gx + v.gw * 0.5f) && cy0 < (v.gy + v.gh * 0.25f))
-		{
-			const float besideX = std::round(cx1 + 8.0f * sc);
-			if (besideX + pillW <= v.gx + v.gw * 0.72f)
-			{
-				x0 = besideX;
-				y0 = std::round(cy0);
-			}
-			else
-			{
-				x0 = std::round(cx0);
-				y0 = std::round(cy1 + 6.0f * sc);
-			}
-		}
+		const float x0 = std::round(v.gx + padEdge);
+		const float y0 = std::round(v.gy + padEdge);
 
 		// Whisper-quiet BrawlOnline dark translucent strip (matching Chat (T) title bar alpha, zero accent bars).
 		const float rad = std::round(4.0f * sc);

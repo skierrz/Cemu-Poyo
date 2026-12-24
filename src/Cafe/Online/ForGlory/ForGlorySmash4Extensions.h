@@ -189,6 +189,9 @@ namespace ForGloryOnline::Extensions
 	// Current resolved policies.
 	smash4_online::Wave1QueueGatePolicy GetWave1QueueGatePolicy() noexcept;
 	smash4_online::GcTriggerFixPolicy GetGcTriggerFixPolicy() noexcept;
+	// Re-scans USA v304 guest trigger hook sites after graphic packs apply (e.g. Sm4shGccTriggers_v304)
+	// and auto-yields host trigger-click synthesis if a guest .asm mod owns trigger separation.
+	void RefreshGcTriggerFixAutoYield() noexcept;
 	bool IsModRulesetOverlayActive() noexcept;
 	void GetDefaultOnlineRules(uint8_t& outStocks, uint8_t& outTimeMinutes,
 	                           bool& outTeamAttack, bool& outPauseAllowed) noexcept;
