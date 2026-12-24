@@ -403,6 +403,7 @@ void VulkanRenderer::GetDeviceFeatures()
 	if (!UseAttachmentFeedbackLoop())
 		cemuLog_log(LogType::Force, "VK_EXT_attachment_feedback_loop_layout(_dynamic_state) not supported");
 
+	m_featureControl.gplEnabledByEnv = IsGplEnabledByEnvironment();
 	m_featureControl.gplDisabledByEnv = IsGplDisabledByEnvironment();
 	GplDeviceCapabilities gplCaps{};
 	gplCaps.hasPipelineLibraryExtension = m_featureControl.deviceExtensions.pipeline_library;
@@ -411,18 +412,20 @@ void VulkanRenderer::GetDeviceFeatures()
 	gplCaps.fastLinking = (gplProperties.graphicsPipelineLibraryFastLinking == VK_TRUE);
 	gplCaps.independentInterpolation = (gplProperties.graphicsPipelineLibraryIndependentInterpolationDecoration == VK_TRUE);
 	gplCaps.tracingToolActive = IsTracingToolEnabled();
+	gplCaps.enabledByEnv = m_featureControl.gplEnabledByEnv;
 	gplCaps.disabledByEnv = m_featureControl.gplDisabledByEnv;
 	m_featureControl.deviceExtensions.graphics_pipeline_library_fast_linking = gplCaps.fastLinking;
 	m_featureControl.deviceExtensions.graphics_pipeline_library_independent_interpolation = gplCaps.independentInterpolation;
 	m_featureControl.deviceExtensions.graphics_pipeline_library = gplCaps.ShouldEnable();
 	cemuLog_log(LogType::Force,
-		"Vulkan: graphics_pipeline_library: {} (ext={} feature={} fastLinking={} indepInterp={} tracing={} envDisabled={})",
+		"Vulkan: graphics_pipeline_library: {} (ext={} feature={} fastLinking={} indepInterp={} tracing={} envEnabled={} envDisabled={})",
 		m_featureControl.deviceExtensions.graphics_pipeline_library ? "enabled" : "disabled (monolithic fallback)",
 		(gplCaps.hasPipelineLibraryExtension && gplCaps.hasGraphicsPipelineLibraryExtension) ? 1 : 0,
 		gplCaps.featureGraphicsPipelineLibrary ? 1 : 0,
 		gplCaps.fastLinking ? 1 : 0,
 		gplCaps.independentInterpolation ? 1 : 0,
 		gplCaps.tracingToolActive ? 1 : 0,
+		gplCaps.enabledByEnv ? 1 : 0,
 		gplCaps.disabledByEnv ? 1 : 0);
 
 	// get limits

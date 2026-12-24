@@ -525,6 +525,24 @@ namespace Smash4Online::Detail
 		const uint32_t seqMgr = memory_isAddressRangeAccessible(sceneThis, 4) ? ReadBE32(sceneThis) : 0u;
 		const uint32_t savedR3 = ctx.gpr[3];
 		const uint32_t savedR4 = ctx.gpr[4];
+		{
+			// Synchronize kVaSetTeamRules (0x0290D068) identically on Host and Guests before
+			// InjectPreBuildMatchSetup + kVaBuildMatchFromCss so asymmetric BaseSnapshots
+			// (Host Room CSS teams=true vs Guest 1v1 CSS teams=false) enter BuildMatchFromCss
+			// with identical native rule state.
+			RoomRulesConfig launchRules{};
+			launchRules.stocks = setupCopy.stockCount;
+			launchRules.timeMinutes = setupCopy.timeMinutes;
+			launchRules.teamAttack = setupCopy.teamAttack;
+			launchRules.pauseNormal = setupCopy.pauseEnabled;
+			(void)GetRoomRuleOverridesForMatch(
+				launchRules.style, launchRules.damageRatio, launchRules.itemFrequency,
+				launchRules.scoreDisplay, launchRules.damageGauge, launchRules.pauseNormal);
+			launchRules.stocks = setupCopy.stockCount;
+			launchRules.timeMinutes = setupCopy.timeMinutes;
+			launchRules.teamAttack = setupCopy.teamAttack;
+			SyncNativeRules(ctx, setupCopy.teamBattle, launchRules);
+		}
 		InjectPreBuildMatchSetup(setupCopy);
 		PoyoBridge::CallGuest(ctx, kVaBuildMatchFromCss, sceneThis);
 		if (seqMgr >= 0x01000000u && memory_isAddressRangeAccessible(seqMgr, 0x48u) && g_hasPopScene && g_hasStateStackReplaceTop)

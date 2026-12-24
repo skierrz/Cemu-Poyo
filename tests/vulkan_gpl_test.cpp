@@ -136,7 +136,11 @@ namespace
 			for (uint32_t i = 0; i < ci.pDynamicState->dynamicStateCount; ++i)
 			{
 				if (ci.pDynamicState->pDynamicStates[i] == VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT)
+				{
 					++g_mockVk->feedbackLoopDynSeen;
+					if (libInfo && libInfo->flags != VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT)
+						g_mockVk->FailValidation("VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT must only be specified on FragmentOutput library");
+				}
 			}
 		}
 
@@ -340,6 +344,7 @@ namespace
 		full.fastLinking = true;
 		full.independentInterpolation = true;
 		full.tracingToolActive = false;
+		full.enabledByEnv = true;
 		full.disabledByEnv = false;
 		EXPECT_TRUE(full.ShouldEnable());
 
@@ -355,9 +360,18 @@ namespace
 		checkDisabled([](auto& c) { c.fastLinking = false; });
 		checkDisabled([](auto& c) { c.independentInterpolation = false; });
 		checkDisabled([](auto& c) { c.tracingToolActive = true; });
-		checkDisabled([](auto& c) { c.disabledByEnv = true; });
+		checkDisabled([](auto& c) { c.enabledByEnv = false; }); // Default opt-in OFF unless CEMU_ENABLE_VK_GPL=1
+		checkDisabled([](auto& c) { c.disabledByEnv = true; }); // CEMU_DISABLE_VK_GPL=1 overrides opt-in
 
-		std::printf("[PASS] Suite 1: GPL capability gating & fallback matrix\n");
+		// Pipeline state eligibility: reject rasterizerDiscard, VK_POLYGON_MODE_FILL_RECTANGLE_NV
+		// (Smash 4 RECTS post-process/KO bloom passes), and logic-op draws cleanly to monolithic.
+		EXPECT_TRUE(IsGplPipelineStateEligible(VK_FALSE, VK_POLYGON_MODE_FILL, VK_FALSE));
+		EXPECT_TRUE(IsGplPipelineStateEligible(VK_FALSE, VK_POLYGON_MODE_LINE, VK_FALSE));
+		EXPECT_TRUE(!IsGplPipelineStateEligible(VK_TRUE, VK_POLYGON_MODE_FILL, VK_FALSE));
+		EXPECT_TRUE(!IsGplPipelineStateEligible(VK_FALSE, VK_POLYGON_MODE_FILL_RECTANGLE_NV, VK_FALSE));
+		EXPECT_TRUE(!IsGplPipelineStateEligible(VK_FALSE, VK_POLYGON_MODE_FILL, VK_TRUE));
+
+		std::printf("[PASS] Suite 1: GPL capability gating, opt-in default OFF & pipeline state eligibility\n");
 	}
 
 	// -------------------------------------------------------------------------
@@ -534,7 +548,9 @@ namespace
 			mock.driverCacheHasLibraries = false;
 		}
 
-		// Attachment feedback loop dynamic state propagation test
+		// Attachment feedback loop dynamic state propagation test:
+		// VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT must ONLY be set on FragmentOutput
+		// (never duplicated across PreRast / FragShader, avoiding VUID-06617).
 		{
 			auto req = MakeBaseMockRequest(10, 10, 0, 0);
 			req.preRastKey.useAttachmentFeedbackLoop = true;
@@ -546,7 +562,7 @@ namespace
 			const uint64_t fbBefore = mock.feedbackLoopDynSeen;
 			auto res = cache.CompileAndLink(req);
 			EXPECT_TRUE(res.status == GplLinkStatus::LinkedAfterCompile);
-			EXPECT_EQ(mock.feedbackLoopDynSeen - fbBefore, 3ull); // PreRast + FragShader + FragOutput
+			EXPECT_EQ(mock.feedbackLoopDynSeen - fbBefore, 1ull); // Strictly FragmentOutput only!
 			linkedPipelines.push_back(res.pipeline);
 		}
 
@@ -1231,15 +1247,20 @@ namespace
 				std::printf("  [HW-FALLBACK] %s (%s): monolithic VkPipeline OK\n", props2.properties.deviceName, label);
 			};
 
-			if (!caps.ShouldEnable())
+			// Default opt-in safety gate: caps.enabledByEnv defaults to false (monolithic fallback).
+			EXPECT_TRUE(!caps.ShouldEnable());
+
+			GplDeviceCapabilities optInCaps = caps;
+			optInCaps.enabledByEnv = true;
+			if (!optInCaps.ShouldEnable())
 			{
 				runMonolithicFallbackOnDevice("native no-GPL driver");
 				continue;
 			}
 
-			// Test BOTH forced-disabled fallback AND real GPL fast-linking on GPL-capable hardware!
+			// Test BOTH default/forced-disabled fallback AND opt-in GPL fast-linking on GPL-capable hardware!
 			{
-				GplDeviceCapabilities forcedOff = caps;
+				GplDeviceCapabilities forcedOff = optInCaps;
 				forcedOff.disabledByEnv = true;
 				EXPECT_TRUE(!forcedOff.ShouldEnable());
 				runMonolithicFallbackOnDevice("forced GPL-off fallback");

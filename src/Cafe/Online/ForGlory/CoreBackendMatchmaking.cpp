@@ -261,6 +261,9 @@ namespace ForGloryOnline::CoreBackend
 			bool hostVisPublic = false;
 			bool anySawPublic = false;
 			bool anySawPrivate = false;
+			bool hostPresentInRoster = false;
+			bool hostHasTeamId = false;
+			bool anyPeerHasTeamId = false;
 			for (const auto& m : roster.members)
 			{
 				const bool flagPub = (m.flags & kMmRosterFlagRoomPublic) != 0u;
@@ -271,6 +274,14 @@ namespace ForGloryOnline::CoreBackend
 				{
 					hostSawVisFlag = true;
 					hostVisPublic = flagPub;
+				}
+				const bool memberHasTeam = (m.teamId != smash4_online::kMatchNoTeam);
+				if (memberHasTeam)
+					anyPeerHasTeamId = true;
+				if (m.slot == roster.hostSlot)
+				{
+					hostPresentInRoster = true;
+					hostHasTeamId = memberHasTeam;
 				}
 				if (m.slot >= g_room.slots.size())
 					continue;
@@ -352,6 +363,13 @@ namespace ForGloryOnline::CoreBackend
 			}
 			if (!g_room.isHost)
 			{
+				uint8_t teamsModeRaw = static_cast<uint8_t>(g_room.teamsMode);
+				if (Hygiene::SyncGuestRoomTeamsFromRoster(
+				        /*isHost=*/false, hostPresentInRoster, hostHasTeamId, anyPeerHasTeamId,
+				        g_room.teams, teamsModeRaw, g_room.teamColors))
+				{
+					g_room.teamsMode = static_cast<BrawlOnlineCore::RoomTeamsMode>(teamsModeRaw);
+				}
 				if (hostSawVisFlag)
 				{
 					g_room.isPublic = hostVisPublic;
@@ -3155,7 +3173,27 @@ namespace ForGloryOnline::CoreBackend
 		const bool prevIsHost = Detail::g_room.isHost;
 		const uint32_t prevGameNum = Detail::g_room.gameNumber;
 		Detail::g_netHost.disconnect_handover();
+		Detail::g_transport.SetLocalAppBlob(nullptr, 0u);
+		if (!keepRoom && Detail::g_initialized)
+		{
+			const auto mmSt = Detail::g_mmClient.state();
+			bool sentLeave = false;
+			if (mmSt == smash4_online::MatchmakingState::kInRoom)
+				sentLeave = Detail::g_mmClient.leave_room();
+			else if (mmSt == smash4_online::MatchmakingState::kQueuing)
+				sentLeave = Detail::g_mmClient.cancel_queue();
+			if (sentLeave)
+			{
+				const auto out = Detail::g_mmClient.poll_outbound_datagrams();
+				for (const auto& dgram : out)
+					(void)Detail::g_mmSock.SendDatagram(dgram.data(), dgram.size());
+			}
+		}
 		Detail::g_mmClient.reset();
+		Detail::g_searchAckWatchdog.Reset();
+		Detail::g_searchAckTimedOut = false;
+		Detail::g_searchAckRebindCount = 0u;
+		Detail::g_lastSearchError.clear();
 		Detail::g_hasStoredAssignment = false;
 		Detail::g_hasStoredHandoverPlan = false;
 		Detail::g_handoverConsumed = false;

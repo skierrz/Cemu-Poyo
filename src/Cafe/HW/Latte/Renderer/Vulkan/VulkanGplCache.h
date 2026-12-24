@@ -19,6 +19,7 @@ struct GplDeviceCapabilities
 	bool fastLinking = false;
 	bool independentInterpolation = false;
 	bool tracingToolActive = false;
+	bool enabledByEnv = false;
 	bool disabledByEnv = false;
 
 	bool ShouldEnable() const noexcept
@@ -29,11 +30,29 @@ struct GplDeviceCapabilities
 		       fastLinking &&
 		       independentInterpolation &&
 		       !tracingToolActive &&
+		       enabledByEnv &&
 		       !disabledByEnv;
 	}
 };
 
+bool IsGplEnabledByEnvironment() noexcept;
 bool IsGplDisabledByEnvironment() noexcept;
+
+inline bool IsGplPipelineStateEligible(VkBool32 rasterizerDiscardEnable,
+                                       VkPolygonMode polygonMode,
+                                       VkBool32 logicOpEnable) noexcept
+{
+	if (rasterizerDiscardEnable != VK_FALSE)
+		return false;
+	// Fullscreen RECTS post-process passes on NVIDIA use VK_POLYGON_MODE_FILL_RECTANGLE_NV
+	// (VK_NV_fill_rectangle), and logic-op draws interact with blend/output state; route
+	// both cleanly to the monolithic VkPipeline path.
+	if (polygonMode == VK_POLYGON_MODE_FILL_RECTANGLE_NV)
+		return false;
+	if (logicOpEnable != VK_FALSE)
+		return false;
+	return true;
+}
 
 struct GplVkDispatch
 {

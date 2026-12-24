@@ -904,14 +904,15 @@ bool PipelineCompiler::InitFromCurrentGPUState(PipelineInfo* pipelineInfo, const
 	InitBlendState(latteRegister, pipelineInfo, usesBlendConstants, renderPassObj);
 	InitDescriptorSetLayouts(vkRenderer, pipelineInfo, pipelineInfo->vertexShader, pipelineInfo->pixelShader, pipelineInfo->geometryShader);
 
-	// GPL applies to standard VS+PS pipelines with rasterization enabled; depth-only and transform-feedback-only pipelines use monolithic path.
+	// GPL applies to standard VS+PS pipelines with rasterization enabled; depth-only, transform-feedback-only,
+	// VK_NV_fill_rectangle RECTS post-process passes, and logic-op pipelines use the monolithic path.
 	m_gplEligible = vkRenderer->UseGraphicsPipelineLibrary() &&
 	                vkRenderer->GetGplCache() != nullptr &&
 	                m_vkVertexShader != nullptr &&
 	                m_vkPixelShader != nullptr &&
 	                pipelineInfo->vertexShader != nullptr &&
 	                pipelineInfo->pixelShader != nullptr &&
-	                rasterizer.rasterizerDiscardEnable == VK_FALSE &&
+	                IsGplPipelineStateEligible(rasterizer.rasterizerDiscardEnable, rasterizer.polygonMode, colorBlending.logicOpEnable) &&
 	                m_renderPassObj != nullptr &&
 	                m_renderPassObj->m_renderPass != VK_NULL_HANDLE;
 
@@ -994,7 +995,7 @@ bool PipelineCompiler::InitFromCurrentGPUState(PipelineInfo* pipelineInfo, const
 		m_gplRequest.preRastKey.lineWidthBits = std::bit_cast<uint32_t>(rasterizer.lineWidth);
 		m_gplRequest.preRastKey.hasDepthClipExt = vkRenderer->m_featureControl.deviceExtensions.depth_clip_enable;
 		m_gplRequest.preRastKey.depthClipEnable = rasterizerExt.depthClipEnable;
-		m_gplRequest.preRastKey.useAttachmentFeedbackLoop = vkRenderer->UseAttachmentFeedbackLoop();
+		m_gplRequest.preRastKey.useAttachmentFeedbackLoop = false;
 		m_gplRequest.preRastKey.robustBufferAccess = m_requestRobustBufferAccess;
 		m_gplRequest.preRastKey.renderPassKey = rpKey;
 
@@ -1026,7 +1027,7 @@ bool PipelineCompiler::InitFromCurrentGPUState(PipelineInfo* pipelineInfo, const
 		};
 		m_gplRequest.fragShaderKey.rasterizationSamples = multisampling.rasterizationSamples;
 		m_gplRequest.fragShaderKey.sampleShadingEnable = multisampling.sampleShadingEnable;
-		m_gplRequest.fragShaderKey.useAttachmentFeedbackLoop = vkRenderer->UseAttachmentFeedbackLoop();
+		m_gplRequest.fragShaderKey.useAttachmentFeedbackLoop = false;
 		m_gplRequest.fragShaderKey.robustBufferAccess = m_requestRobustBufferAccess;
 		m_gplRequest.fragShaderKey.renderPassKey = rpKey;
 		CanonicalizeFragmentShaderKey(m_gplRequest.fragShaderKey);

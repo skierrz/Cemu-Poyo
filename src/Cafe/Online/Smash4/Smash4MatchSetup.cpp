@@ -470,6 +470,13 @@ namespace Smash4Online::Detail
 			WriteU8(r + 0x0Du, scoreDisplay ? 1u : 0u);
 			WriteU8(r + 0x0Fu, damageGauge ? 1u : 0u);
 			WriteU8(r + 0x10u, 0xFFu); // SD penalty -1
+			const size_t tailLen = (off == kAppRuleLiveOff) ? 0x1Bu : 0x18u;
+			if (IsGuestWritable(r, static_cast<uint32_t>(tailLen)))
+			{
+				uint8_t* rPtr = memory_getPointerFromVirtualOffset(r);
+				Rollback::EnsureWritable(rPtr, tailLen);
+				CanonicalizePreBuildAppStateTailBytes(rPtr, tailLen);
+			}
 		}
 		// Items (0=Off in competitive 1v1; room rules may override frequency)
 		WriteU8(kVaAppState + 0xE4u, itemFreq);
@@ -520,6 +527,12 @@ namespace Smash4Online::Detail
 		for (uint32_t slot = 0; slot < 8; ++slot)
 		{
 			const uint32_t sb = kVaCssSelectionBlock + slot * kCssSlotStride;
+			if (IsGuestWritable(sb, kCssSlotStride))
+			{
+				uint8_t* sbPtr = memory_getPointerFromVirtualOffset(sb);
+				Rollback::EnsureWritable(sbPtr, kCssSlotStride);
+				CanonicalizePreBuildCssSlotResidualBytes(sbPtr);
+			}
 			const auto& p = setup.players[slot];
 			if (p.active && p.fighterId != 0xFF)
 			{
@@ -636,6 +649,12 @@ namespace Smash4Online::Detail
 			writeStage12(sb + 0x74u);
 		}
 		writeStage12(kVaCssSelectionBlock + kCssStageBlockOff);
+		if (IsGuestWritable(kVaCssSelectionBlock, 0x4B4u))
+		{
+			uint8_t* cssPtr = memory_getPointerFromVirtualOffset(kVaCssSelectionBlock);
+			Rollback::EnsureWritable(cssPtr, 0x4B4u);
+			CanonicalizePreBuildCssRulePaddingAndPadTable(cssPtr, 0x4B4u, setup);
+		}
 
 		// 3. Seed Master PRNG (0x105759C0..0x105759CF) and deterministic BattleScene::OnSimStart
 		//    battleInitSeed in LocalCssBlock + 0x48C (0x1048C258) so BuildMatchFromCSS copies an
@@ -673,9 +692,17 @@ namespace Smash4Online::Detail
 		{
 			const auto& p = setup.players[slot];
 			const uint32_t mpBase = kVaMatchPlayerSetupBase + slot * kMatchPlayerSetupStride;
-			if (!p.active || p.fighterId == 0xFF)
+			const bool isActive = (p.active && p.fighterId != 0xFFu);
+			if (IsGuestWritable(mpBase, kMatchPlayerSetupStride))
+			{
+				uint8_t* mpPtr = memory_getPointerFromVirtualOffset(mpBase);
+				Rollback::EnsureWritable(mpPtr, kMatchPlayerSetupStride);
+				CanonicalizePostBuildMatchPlayerSlotTeamAndInactive(
+					mpPtr, kMatchPlayerSetupStride, static_cast<uint8_t>(slot),
+					isActive, p.isCpu, setup.teamBattle, p.teamId);
+			}
+			if (!isActive)
 				continue;
-			WriteU8(mpBase + 0x02u, p.isCpu ? 1u : 0u); // MatchPlayerSetup kind: 0=Human, 1=CPU, 2=Empty
 			WriteU8(mpBase + 0x05u, (style == 1u) ? setup.stockCount : 0u); // MatchPlayerSetup +0x05 = per-player stockCount (0=Time/Coin, >0=Stock)
 			WriteU8(mpBase + 0x06u, p.costumeId);
 			WriteU8(mpBase + 0x08u, p.costumeId);
@@ -779,10 +806,14 @@ namespace Smash4Online::Detail
 		// Re-seed Master PRNG right before MeleeScene consumes it in BattleScene::InitMatchAndSeed
 		Smash4Online::ReseedMatchPrngNow();
 		// MatchSetup base is 0x10470D30 (sub_02FFFF4C): +0x60=timeFrames, +0x64=stocks
-		cemuLog_log(LogType::Force, "[Smash4Online] MatchSetup post-build: stocks={} timeFrames={} teamBattle={} ruleMode={} mode={} bits0=0x{:08x} bits1=0x{:08x} teamW={}",
+		cemuLog_log(LogType::Force, "[Smash4Online] MatchSetup post-build: stocks={} timeFrames={} teamBattle={} ruleMode={} mode={} bits0=0x{:08x} bits1=0x{:08x} teamW={} teams=[{},{},{},{}]",
 			ReadBE32(0x10470D94u), ReadBE32(0x10470D90u), setup.teamBattle ? 1 : 0,
 			static_cast<unsigned>(ReadU8(kVaCssSelectionBlock + 0x45Bu)),
-			ReadBE32(0x10470D30u), ReadBE32(0x10470D44u), ReadBE32(0x10470D48u), ReadBE32(0x10470D88u));
+			ReadBE32(0x10470D30u), ReadBE32(0x10470D44u), ReadBE32(0x10470D48u), ReadBE32(0x10470D88u),
+			ReadBE32(kVaMatchPlayerSetupBase + 0u * kMatchPlayerSetupStride + 0x0Cu),
+			ReadBE32(kVaMatchPlayerSetupBase + 1u * kMatchPlayerSetupStride + 0x0Cu),
+			ReadBE32(kVaMatchPlayerSetupBase + 2u * kMatchPlayerSetupStride + 0x0Cu),
+			ReadBE32(kVaMatchPlayerSetupBase + 3u * kMatchPlayerSetupStride + 0x0Cu));
 	}
 
 	namespace

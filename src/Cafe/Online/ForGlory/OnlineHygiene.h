@@ -1352,4 +1352,65 @@ namespace ForGloryOnline::Hygiene
 
 		return res;
 	}
+
+	// =========================================================================
+	// RoomRoster -> Guest Team-Mode Synchronization
+	// =========================================================================
+	// Propagates the room host's authoritative Teams/FFA state from SM4M
+	// RoomRoster (0x26) member team_id fields onto guest clients BEFORE
+	// RoomSetTeamColor() or MatchFound so guests transmit valid team IDs
+	// instead of kMatchNoTeam (0xFF) and render 2v2 Room CSS symmetrically.
+	// teamsModeRawInOut matches BrawlOnlineCore::RoomTeamsMode (0=Ffa, 1=Teams).
+	inline constexpr bool SyncGuestRoomTeamsFromRoster(
+		bool isHost,
+		bool hostPresentInRoster,
+		bool hostHasTeamId,
+		bool anyPeerHasTeamId,
+		bool& roomTeamsInOut,
+		uint8_t& teamsModeRawInOut,
+		bool& teamColorsInOut) noexcept
+	{
+		if (isHost)
+			return false;
+		const bool wantTeams = hostPresentInRoster ? hostHasTeamId : anyPeerHasTeamId;
+		bool changed = false;
+		if (wantTeams)
+		{
+			if (!roomTeamsInOut)
+			{
+				roomTeamsInOut = true;
+				changed = true;
+			}
+			if (teamsModeRawInOut == 0u)
+			{
+				teamsModeRawInOut = 1u;
+				changed = true;
+			}
+			const bool wantColors = (teamsModeRawInOut == 1u || teamsModeRawInOut == 2u);
+			if (teamColorsInOut != wantColors)
+			{
+				teamColorsInOut = wantColors;
+				changed = true;
+			}
+		}
+		else if (hostPresentInRoster)
+		{
+			if (roomTeamsInOut)
+			{
+				roomTeamsInOut = false;
+				changed = true;
+			}
+			if (teamsModeRawInOut != 0u)
+			{
+				teamsModeRawInOut = 0u;
+				changed = true;
+			}
+			if (teamColorsInOut)
+			{
+				teamColorsInOut = false;
+				changed = true;
+			}
+		}
+		return changed;
+	}
 } // namespace ForGloryOnline::Hygiene

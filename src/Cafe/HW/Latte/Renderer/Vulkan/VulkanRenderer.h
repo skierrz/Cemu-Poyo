@@ -528,6 +528,7 @@ private:
 		bool usingDebugMarkerTool{ false }; // validation layer or other tool capable of handling debug markers is used
 		bool usingTracingTool{ false }; // frame debugger or other API replaying tool is used
 		bool disableMultithreadedCompilation{ false }; // for old nvidia drivers
+		bool gplEnabledByEnv{ false }; // CEMU_ENABLE_VK_GPL=1 (opt-in)
 		bool gplDisabledByEnv{ false }; // CEMU_DISABLE_VK_GPL=1
 
 	}m_featureControl{};

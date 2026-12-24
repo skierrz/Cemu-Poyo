@@ -67,33 +67,46 @@ namespace
 		info.images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DEVICE_DEFAULT_EXT;
 		return info;
 	}
+	inline bool ParseGplEnvBool(const char* name) noexcept
+	{
+#if defined(_WIN32)
+		char* buf = nullptr;
+		size_t len = 0;
+		if (_dupenv_s(&buf, &len, name) != 0 || !buf)
+			return false;
+		const bool truthy =
+			(buf[0] == '1') ||
+			(std::strcmp(buf, "true") == 0) ||
+			(std::strcmp(buf, "TRUE") == 0) ||
+			(std::strcmp(buf, "yes") == 0) ||
+			(std::strcmp(buf, "YES") == 0) ||
+			(std::strcmp(buf, "on") == 0) ||
+			(std::strcmp(buf, "ON") == 0);
+		std::free(buf);
+		return truthy;
+#else
+		const char* val = std::getenv(name);
+		if (!val || val[0] == '\0')
+			return false;
+		return (val[0] == '1') ||
+		       (std::strcmp(val, "true") == 0) ||
+		       (std::strcmp(val, "TRUE") == 0) ||
+		       (std::strcmp(val, "yes") == 0) ||
+		       (std::strcmp(val, "YES") == 0) ||
+		       (std::strcmp(val, "on") == 0) ||
+		       (std::strcmp(val, "ON") == 0);
+#endif
+	}
 } // namespace
+
+bool IsGplEnabledByEnvironment() noexcept
+{
+	return ParseGplEnvBool("CEMU_ENABLE_VK_GPL");
+}
 
 bool IsGplDisabledByEnvironment() noexcept
 {
-#if defined(_WIN32)
-	char* buf = nullptr;
-	size_t len = 0;
-	if (_dupenv_s(&buf, &len, "CEMU_DISABLE_VK_GPL") != 0 || !buf)
-		return false;
-	const bool disabled =
-		(buf[0] == '1') ||
-		(std::strcmp(buf, "true") == 0) ||
-		(std::strcmp(buf, "TRUE") == 0) ||
-		(std::strcmp(buf, "yes") == 0) ||
-		(std::strcmp(buf, "YES") == 0);
-	std::free(buf);
-	return disabled;
-#else
-	const char* val = std::getenv("CEMU_DISABLE_VK_GPL");
-	if (!val || val[0] == '\0')
-		return false;
-	return (val[0] == '1') ||
-	       (std::strcmp(val, "true") == 0) ||
-	       (std::strcmp(val, "TRUE") == 0) ||
-	       (std::strcmp(val, "yes") == 0) ||
-	       (std::strcmp(val, "YES") == 0);
-#endif
+	return ParseGplEnvBool("CEMU_DISABLE_VK_GPL");
 }
 
 void CanonicalizeFragmentShaderKey(GplFragmentShaderKey& key) noexcept
@@ -897,14 +910,12 @@ std::shared_ptr<VulkanGplCache::OwnedPipeline> VulkanGplCache::GetOrCreatePreRas
 	rasterizer.depthBiasEnable = key.depthBiasEnable;
 	rasterizer.lineWidth = std::bit_cast<float>(key.lineWidthBits);
 
-	std::array<VkDynamicState, 4> dynStates{};
+	std::array<VkDynamicState, 3> dynStates{};
 	uint32_t dynCount = 0;
 	dynStates[dynCount++] = VK_DYNAMIC_STATE_VIEWPORT;
 	dynStates[dynCount++] = VK_DYNAMIC_STATE_SCISSOR;
 	if (key.depthBiasEnable != VK_FALSE)
 		dynStates[dynCount++] = VK_DYNAMIC_STATE_DEPTH_BIAS;
-	if (key.useAttachmentFeedbackLoop)
-		dynStates[dynCount++] = VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT;
 
 	VkPipelineDynamicStateCreateInfo dynState{};
 	dynState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
@@ -1034,15 +1045,6 @@ std::shared_ptr<VulkanGplCache::OwnedPipeline> VulkanGplCache::GetOrCreateFragme
 	dsState.back.writeMask = key.back.writeMask;
 	dsState.back.reference = key.back.reference;
 
-	VkDynamicState feedbackDyn = VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT;
-	VkPipelineDynamicStateCreateInfo dynState{};
-	dynState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-	if (key.useAttachmentFeedbackLoop)
-	{
-		dynState.dynamicStateCount = 1;
-		dynState.pDynamicStates = &feedbackDyn;
-	}
-
 	const void* nextChain = nullptr;
 	VkPipelineRobustnessCreateInfoEXT robustnessInfo{};
 	if (useRobustnessExt && key.robustBufferAccess)
@@ -1066,7 +1068,7 @@ std::shared_ptr<VulkanGplCache::OwnedPipeline> VulkanGplCache::GetOrCreateFragme
 	createInfo.pStages = &stage;
 	createInfo.pMultisampleState = &multisampling;
 	createInfo.pDepthStencilState = &dsState;
-	createInfo.pDynamicState = key.useAttachmentFeedbackLoop ? &dynState : nullptr;
+	createInfo.pDynamicState = nullptr;
 	createInfo.layout = libLayout;
 	createInfo.renderPass = canonicalRp;
 	createInfo.subpass = 0;

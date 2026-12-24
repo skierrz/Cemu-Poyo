@@ -317,6 +317,7 @@ namespace Smash4Online::Detail
 	extern uint32_t g_baseSnapshotSeqSceneThis;
 	extern uint32_t g_baseSnapshotSceneMgrThis;
 	extern uint32_t g_baseSnapshotCssSceneThis;
+	extern bool g_baseSnapshotCssBuiltForRoom;
 	extern uint64_t g_cssEnteredBootFrame;
 	extern bool g_seenCssEnterState;
 	extern bool g_pendingBaseCapture;
@@ -1014,6 +1015,7 @@ namespace Smash4Online::Detail
 	bool IsSelfTestEnvSet();
 	bool IsGameplayRollbackEnvSet();
 	bool ResolveDefaultAutoSkipResults() noexcept;
+	void ClearMatchSessionHandoverStateLocked() noexcept;
 
 	// ---- Smash4PeerTransport.cpp ----
 	std::optional<std::string> ConfigureGameplayNetForActiveEngine(const BrawlOnlineCore::MatchHandover& ho, uint8_t gcMask);
