@@ -364,6 +364,7 @@ namespace Smash4Online::Detail
 		mixU8(scoreDisplay ? 1u : 0u);
 		mixU8(damageGauge ? 1u : 0u);
 		mixU8(setup.customSpecialsEnabled ? 1u : 0u);
+		mixU8(setup.allowCustomMiiSize ? 1u : 0u);
 		mixU8(handicapMode);
 		mixU8(static_cast<uint8_t>(maxHandicapPct & 0xFFu));
 		mixU8(static_cast<uint8_t>((maxHandicapPct >> 8u) & 0xFFu));
@@ -1291,6 +1292,7 @@ namespace Smash4Online::Detail
 		s.saltyRunback = false;
 		s.rankedMode = (!inRoom && ho.mode == BrawlOnlineCore::SearchMode::Ranked);
 		s.startNetSession = true;
+		s.allowCustomMiiSize = GetActiveOnlineCustomMiiSize();
 
 		const bool localIsGc = ResolveLocalIsGcForNetplay(
 			IsForGloryMode(),

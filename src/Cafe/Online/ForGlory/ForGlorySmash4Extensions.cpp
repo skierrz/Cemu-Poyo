@@ -1172,6 +1172,17 @@ namespace ForGloryOnline::Extensions
 		outMaxHandicapPct = cfg.max_handicap_pct;
 	}
 
+	bool GetDefaultOnlineCustomMiiSize() noexcept
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return false;
+		const auto cfg = st.modRuleset.config();
+		if (!st.modRuleset.is_overlay_active() && cfg.mod_key == "vanilla")
+			return false;
+		return cfg.custom_mii_size;
+	}
+
 	void SetModRulesetSuspendedForOnlineRoom(bool suspended) noexcept
 	{
 		auto& st = State();

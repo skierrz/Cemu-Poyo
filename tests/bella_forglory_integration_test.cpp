@@ -655,9 +655,9 @@ namespace
 		uint64_t monotonic_now_ms() const noexcept override { return 1000u; }
 		std::array<uint8_t, 32> active_manifest_sha256() const noexcept override
 		{
-			return smash4_online::plugins::mod_ruleset_v304::kCanonical4xm182Manifests[0];
+			return m_manifestSha;
 		}
-		bool is_non_vanilla_mod_active() const noexcept override { return true; }
+		bool is_non_vanilla_mod_active() const noexcept override { return m_nonVanilla; }
 		bool configure_handover(const smash4_online::MatchHandoverPlan&, std::string*) override { return false; }
 		bool connect_handover_pre_match(uint64_t) override { return false; }
 		void disconnect_handover() override {}
@@ -704,6 +704,9 @@ namespace
 
 		std::vector<uint8_t> m_appState;
 		std::vector<uint8_t> m_sysBlock;
+		std::array<uint8_t, 32> m_manifestSha =
+			smash4_online::plugins::mod_ruleset_v304::kCanonical4xm182Manifests[0];
+		bool m_nonVanilla = true;
 	};
 
 	void TestModRulesetAndSaveUnlockDiskWriteSanitizer()
@@ -9546,6 +9549,106 @@ namespace
 
 		std::printf("  [PASS] Suite 41: #1651 CSS Re-enter mode=35 Generation Lifecycle Guard\n");
 	}
+
+	// Suite 42: #80 Custom Mii Size Mod-Ruleset Policy (4xM default ON, Vanilla default OFF,
+	//           Room override S4RM wire flags, ModRulesetPlugin room-suspend resilience, S4M2 size parity).
+	void TestV037CustomMiiSizeModRulesetAndSetupKeyParity()
+	{
+		using namespace Smash4Online;
+
+		// 42a. Exhaustive ResolveOnlineCustomMiiSize truth table.
+		// Vanilla (modDefault=false): OFF in queues/Direct/default Rooms; ON only with explicit room override.
+		BFG_CHECK(!ResolveOnlineCustomMiiSize(false, false, false, false));
+		BFG_CHECK(!ResolveOnlineCustomMiiSize(false, false, true, true));   // non-room ignores stale room override
+		BFG_CHECK(!ResolveOnlineCustomMiiSize(false, true, false, false));
+		BFG_CHECK(!ResolveOnlineCustomMiiSize(false, true, false, true));   // hasOverride=false ignores roomCustomMiiSize
+		BFG_CHECK(!ResolveOnlineCustomMiiSize(false, true, true, false));
+		BFG_CHECK(ResolveOnlineCustomMiiSize(false, true, true, true));
+
+		// 4xM / custom-size mod (modDefault=true): ON in queues/Direct/default Rooms; OFF only with explicit room override.
+		BFG_CHECK(ResolveOnlineCustomMiiSize(true, false, false, false));
+		BFG_CHECK(ResolveOnlineCustomMiiSize(true, false, true, false));    // non-room ignores stale room override
+		BFG_CHECK(ResolveOnlineCustomMiiSize(true, true, false, false));    // 4xM room default preserves created Mii sizes
+		BFG_CHECK(ResolveOnlineCustomMiiSize(true, true, false, true));
+		BFG_CHECK(!ResolveOnlineCustomMiiSize(true, true, true, false));    // explicit room override can disable on 4xM
+		BFG_CHECK(ResolveOnlineCustomMiiSize(true, true, true, true));
+
+		// 42b. S4RM wire flag bit packing/unpacking (bits 6..7) + backward compatibility with old peers.
+		{
+			bool hasOv = true, customSz = true;
+			UnpackS4rmCustomMiiSizeFlags(0x3Fu, hasOv, customSz);
+			BFG_CHECK(!hasOv && !customSz);
+
+			const uint8_t fNone = PackS4rmCustomMiiSizeFlags(false, true);
+			BFG_CHECK(fNone == 0x00u);
+			UnpackS4rmCustomMiiSizeFlags(static_cast<uint8_t>(0x3Fu | fNone), hasOv, customSz);
+			BFG_CHECK(!hasOv && !customSz);
+
+			const uint8_t fOff = PackS4rmCustomMiiSizeFlags(true, false);
+			BFG_CHECK(fOff == kS4rmFlagHasCustomMiiSizeOverride);
+			UnpackS4rmCustomMiiSizeFlags(static_cast<uint8_t>(0x15u | fOff), hasOv, customSz);
+			BFG_CHECK(hasOv && !customSz);
+
+			const uint8_t fOn = PackS4rmCustomMiiSizeFlags(true, true);
+			BFG_CHECK(fOn == (kS4rmFlagHasCustomMiiSizeOverride | kS4rmFlagCustomMiiSize));
+			UnpackS4rmCustomMiiSizeFlags(static_cast<uint8_t>(0x2Au | fOn), hasOv, customSz);
+			BFG_CHECK(hasOv && customSz);
+		}
+
+		// 42c. End-to-end ModRulesetPlugin (4xM vs Vanilla, including Room suspend) + S4M2 size round-trip.
+		{
+			smash4_online::CustomMiiSyncRecord tallMii{};
+			BFG_CHECK(smash4_online::build_default_custom_mii_sync_record(smash4_online::kMiiClassBrawler, tallMii));
+			BFG_CHECK(smash4_online::apply_mii_size_to_store_data(
+				tallMii.ffl_store_data.data(), tallMii.ffl_store_data.size(), 110u, 20u));
+			tallMii.flags = smash4_online::kMiiSyncFlagCustomSize;
+
+			// 4xM manifest: custom_mii_size == true even when suspended for an Online Room!
+			MiniSaveRulesHost fxmHost;
+			smash4_online::plugins::ModRulesetPlugin fxmMod(fxmHost);
+			BFG_CHECK(fxmMod.resolve_from_host_context());
+			BFG_CHECK(fxmMod.config().mod_key == "4xm");
+			BFG_CHECK(fxmMod.config().custom_mii_size);
+			fxmMod.set_suspended_for_online_room(true);
+			BFG_CHECK(fxmMod.config().mod_key == "4xm");
+			BFG_CHECK(fxmMod.config().custom_mii_size);
+
+			const bool fxmAllowRoom = ResolveOnlineCustomMiiSize(fxmMod.config().custom_mii_size, true, false, false);
+			BFG_CHECK(fxmAllowRoom);
+			std::vector<uint8_t> fxmWire;
+			BFG_CHECK(smash4_online::encode_custom_mii_sync_wire(tallMii, fxmWire, fxmAllowRoom));
+			smash4_online::CustomMiiSyncRecord fxmDec{};
+			BFG_CHECK(smash4_online::decode_custom_mii_sync_wire(fxmWire.data(), fxmWire.size(), fxmDec, fxmAllowRoom));
+			BFG_CHECK(fxmDec.height() == 110u && fxmDec.weight() == 20u && fxmDec.has_custom_size());
+
+			// Vanilla manifest: default OFF (clamps to 64/64), Room explicit override ON preserves (110/20).
+			MiniSaveRulesHost vanHost;
+			vanHost.m_manifestSha = smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256;
+			vanHost.m_nonVanilla = false;
+			smash4_online::plugins::ModRulesetPlugin vanMod(vanHost);
+			(void)vanMod.resolve_from_host_context();
+			BFG_CHECK(vanMod.config().mod_key == "vanilla");
+			BFG_CHECK(!vanMod.config().custom_mii_size);
+
+			const bool vanAllowDefault = ResolveOnlineCustomMiiSize(vanMod.config().custom_mii_size, false, false, false);
+			BFG_CHECK(!vanAllowDefault);
+			std::vector<uint8_t> vanWire;
+			BFG_CHECK(smash4_online::encode_custom_mii_sync_wire(tallMii, vanWire, vanAllowDefault));
+			smash4_online::CustomMiiSyncRecord vanDec{};
+			BFG_CHECK(smash4_online::decode_custom_mii_sync_wire(vanWire.data(), vanWire.size(), vanDec, vanAllowDefault));
+			BFG_CHECK(vanDec.height() == 64u && vanDec.weight() == 64u && !vanDec.has_custom_size());
+
+			const bool vanAllowRoomOverride = ResolveOnlineCustomMiiSize(vanMod.config().custom_mii_size, true, true, true);
+			BFG_CHECK(vanAllowRoomOverride);
+			std::vector<uint8_t> vanOvWire;
+			BFG_CHECK(smash4_online::encode_custom_mii_sync_wire(tallMii, vanOvWire, vanAllowRoomOverride));
+			smash4_online::CustomMiiSyncRecord vanOvDec{};
+			BFG_CHECK(smash4_online::decode_custom_mii_sync_wire(vanOvWire.data(), vanOvWire.size(), vanOvDec, vanAllowRoomOverride));
+			BFG_CHECK(vanOvDec.height() == 110u && vanOvDec.weight() == 20u && vanOvDec.has_custom_size());
+		}
+
+		std::printf("  [PASS] Suite 42: #80 Custom Mii Size Mod-Ruleset Policy, S4RM Flags & S4M2 Parity\n");
+	}
 } // namespace
 
 int main()
@@ -9672,10 +9775,13 @@ int main()
 		std::printf("[40/41] TestV037L4PracticeCancelHandoffRaceStayPairedPingAndRoster...\n");
 		std::fflush(stdout);
 		TestV037L4PracticeCancelHandoffRaceStayPairedPingAndRoster();
-		std::printf("[41/41] TestV037CssReenterMode35GenerationGuard...\n");
+		std::printf("[41/42] TestV037CssReenterMode35GenerationGuard...\n");
 		std::fflush(stdout);
 		TestV037CssReenterMode35GenerationGuard();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 41 SUITES PASSED\n");
+		std::printf("[42/42] TestV037CustomMiiSizeModRulesetAndSetupKeyParity...\n");
+		std::fflush(stdout);
+		TestV037CustomMiiSizeModRulesetAndSetupKeyParity();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 42 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

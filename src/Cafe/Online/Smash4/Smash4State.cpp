@@ -214,6 +214,25 @@ namespace Smash4Online::Detail
 		}
 		return ResolveEffectiveHandicapPolicy(searchMode, /*inRoom=*/false, modAllows, modMaxPct);
 	}
+
+	bool GetActiveOnlineCustomMiiSize() noexcept
+	{
+		bool inRoom = false;
+		bool hasRoomOverride = false;
+		bool roomCustomMiiSize = false;
+		{
+			std::lock_guard lk(g_mtx);
+			inRoom = g_inRoomSessionMode;
+			hasRoomOverride = g_roomRules.hasCustomMiiSizeOverride;
+			roomCustomMiiSize = g_roomRules.customMiiSize;
+		}
+		bool modDefault = false;
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+			modDefault = ForGloryOnline::Extensions::GetDefaultOnlineCustomMiiSize();
+#endif
+		return ResolveOnlineCustomMiiSize(modDefault, inRoom, hasRoomOverride, roomCustomMiiSize);
+	}
 	std::atomic<int32_t> g_activeMenuViewId{ -1 };
 	std::atomic<uint32_t> g_activeMenuViewVtbl{ 0u };
 	std::atomic<uint32_t> g_wifiHiddenBtnMask{ 0u };

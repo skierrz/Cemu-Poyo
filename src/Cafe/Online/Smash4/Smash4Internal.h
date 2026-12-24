@@ -353,6 +353,7 @@ namespace Smash4Online::Detail
 	void BeginBootJoinCurtainFadeOut() noexcept;
 	void ClearBootJoinCurtain() noexcept;
 	EffectiveHandicapPolicy GetActiveOnlineHandicapPolicy() noexcept;
+	bool GetActiveOnlineCustomMiiSize() noexcept;
 	extern std::atomic<int32_t> g_activeMenuViewId;
 	extern std::atomic<uint32_t> g_activeMenuViewVtbl;
 	extern std::atomic<uint32_t> g_wifiHiddenBtnMask;

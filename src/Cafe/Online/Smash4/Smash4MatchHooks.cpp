@@ -364,8 +364,8 @@ namespace Smash4Online::Detail
 					fid = g_rememberedFighterId;
 					cid = g_rememberedCostumeId;
 					remMiiSlot = g_rememberedMiiSlot;
-					allowCustomMiiSize = g_activeSetup.allowCustomMiiSize;
 				}
+				allowCustomMiiSize = GetActiveOnlineCustomMiiSize();
 				SyncLivePracticeKeyConfigAndTag(kc, hasKc, tag);
 				SeedInitialLocalPadSourceIfUnchosen();
 				const auto activeSrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));

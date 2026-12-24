@@ -196,6 +196,7 @@ namespace ForGloryOnline::Extensions
 	void GetDefaultOnlineRules(uint8_t& outStocks, uint8_t& outTimeMinutes,
 	                           bool& outTeamAttack, bool& outPauseAllowed) noexcept;
 	void GetDefaultOnlineHandicapPolicy(uint8_t& outHandicapMode, uint16_t& outMaxHandicapPct) noexcept;
+	bool GetDefaultOnlineCustomMiiSize() noexcept;
 	void SetModRulesetSuspendedForOnlineRoom(bool suspended) noexcept;
 	std::array<uint8_t, 32> ResolveActiveManifestSha256() noexcept;
 

@@ -2031,6 +2031,7 @@ namespace Smash4Online::Detail
 			if (rrCopy.damageGauge) rflags |= 0x08u;
 			if (rrCopy.dsr) rflags |= 0x10u;
 			if (rrCopy.alternateStages) rflags |= 0x20u;
+			rflags |= PackS4rmCustomMiiSizeFlags(rrCopy.hasCustomMiiSizeOverride, rrCopy.customMiiSize);
 			pkt.flags = rflags;
 			pkt.stageChoice = rrCopy.stageChoice;
 			pkt.bestOf = rrCopy.bestOf;
@@ -2338,6 +2339,7 @@ namespace Smash4Online::Detail
 						g_roomRules.damageGauge = (rrx.flags & 0x08u) != 0u;
 						g_roomRules.dsr = (rrx.flags & 0x10u) != 0u;
 						g_roomRules.alternateStages = (rrx.flags & 0x20u) != 0u;
+						UnpackS4rmCustomMiiSizeFlags(rrx.flags, g_roomRules.hasCustomMiiSizeOverride, g_roomRules.customMiiSize);
 						g_roomRules.stageChoice = std::min<uint8_t>(rrx.stageChoice, 4u);
 						g_roomRules.bestOf = rrx.bestOf;
 						g_roomRules.bans = std::min<uint8_t>(rrx.bans, 5u);
@@ -2377,6 +2379,7 @@ namespace Smash4Online::Detail
 					setup.timeMinutes = std::min<uint8_t>(rrx.timeMinutes, 99u);
 					setup.teamAttack = (rrx.flags & 0x01u) != 0u;
 					setup.pauseEnabled = (rrx.flags & 0x02u) != 0u;
+					setup.allowCustomMiiSize = GetActiveOnlineCustomMiiSize();
 					setup.saltyRunback = false;
 					if (rrx.starterCount > 0u)
 					{

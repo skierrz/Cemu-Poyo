@@ -674,6 +674,8 @@ namespace Smash4Online
 		bool stockControl = false;
 		bool handicap = false;
 		uint16_t handicapMaxPercent = 0u;
+		bool customMiiSize = false;
+		bool hasCustomMiiSizeOverride = false;
 		uint8_t bestOf = 1;        // 1=FreePlay, 3=Bo3, 5=Bo5, 7=Bo7
 		uint8_t stageChoice = 0;   // 0=LoserPicks, 1=LoserPicksList, 2=StageStrike, 3=RandomLegal, 4=AnyonePicks
 		uint8_t bans = 1;          // 0..3
@@ -1968,6 +1970,46 @@ namespace Smash4Online
 		}
 		outStocks = 2u;
 		outTimeMinutes = 6u;
+	}
+
+	// Authoritative online Mii size policy:
+	// - In a Room with an explicit room ruleset override (e.g. customMiiSize set in custom ruleset / S4RM):
+	//   honor the room override.
+	// - Otherwise use the active mod ruleset default (true on 4xM 1.8.2; false on Vanilla Smash 4).
+	inline constexpr bool ResolveOnlineCustomMiiSize(
+		bool modDefaultCustomMiiSize,
+		bool inRoom,
+		bool hasRoomCustomMiiSizeOverride,
+		bool roomCustomMiiSize) noexcept
+	{
+		if (inRoom && hasRoomCustomMiiSizeOverride)
+			return roomCustomMiiSize;
+		return modDefaultCustomMiiSize;
+	}
+
+	// PreMatchRoomRulesPacket (S4RM) wire flag bits for explicit room custom Mii size override.
+	inline constexpr uint8_t kS4rmFlagHasCustomMiiSizeOverride = 0x40u;
+	inline constexpr uint8_t kS4rmFlagCustomMiiSize = 0x80u;
+
+	inline constexpr uint8_t PackS4rmCustomMiiSizeFlags(
+		bool hasOverride,
+		bool customMiiSize) noexcept
+	{
+		uint8_t bits = 0u;
+		if (hasOverride)
+			bits |= kS4rmFlagHasCustomMiiSizeOverride;
+		if (hasOverride && customMiiSize)
+			bits |= kS4rmFlagCustomMiiSize;
+		return bits;
+	}
+
+	inline constexpr void UnpackS4rmCustomMiiSizeFlags(
+		uint8_t flags,
+		bool& outHasOverride,
+		bool& outCustomMiiSize) noexcept
+	{
+		outHasOverride = (flags & kS4rmFlagHasCustomMiiSizeOverride) != 0u;
+		outCustomMiiSize = outHasOverride && ((flags & kS4rmFlagCustomMiiSize) != 0u);
 	}
 
 	// 4xM match-wide Input Buffer warning: handicap 10%/20%/30% (idx 1..3) sets match-wide
