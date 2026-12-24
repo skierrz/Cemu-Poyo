@@ -991,6 +991,7 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookPauseUpdatePaused(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCanTakeSnapshot(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookPracticeUpdateMatchState(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
+	void EmitVulkanShaderMatchSummaryOnce() noexcept;
 	MatchSetup BuildSelfTestSetup();
 
 	// ---- Smash4InputRouter.cpp ----
