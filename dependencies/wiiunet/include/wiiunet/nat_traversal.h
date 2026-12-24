@@ -22,7 +22,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -122,28 +121,8 @@ SoapHttpRequest build_soap_delete_port_mapping(const ParsedHttpUrl& ctrl,
 SoapHttpRequest build_soap_get_external_ip(const ParsedHttpUrl& ctrl, std::string_view service_type);
 bool parse_soap_response(std::string_view http_raw, SoapResponse& out);
 
-inline constexpr uint32_t kDefaultUpnpSsdpDiscoveryTimeoutMs = 2000u;
-
-inline constexpr std::array<const char*, 5> kUpnpSsdpSearchTargets = {
-    "urn:schemas-upnp-org:device:InternetGatewayDevice:1",
-    "urn:schemas-upnp-org:device:InternetGatewayDevice:2",
-    "urn:schemas-upnp-org:service:WANIPConnection:1",
-    "urn:schemas-upnp-org:service:WANPPPConnection:1",
-    "upnp:rootdevice",
-};
-
 // Live bounded-timeout UPnP IGD operations (never call on loopback/test targets).
-bool upnp_discover_igd(IgdServiceInfo& out_service,
-                       std::string& out_lan_ip,
-                       uint32_t timeout_ms = kDefaultUpnpSsdpDiscoveryTimeoutMs);
-// Loopback-safe SSDP + HTTP XML discovery helper for live-socket tests (sends the exact
-// production SSDP M-SEARCH targets to a local loopback test responder).
-bool upnp_discover_igd_for_test(uint32_t ssdp_dst_ipv4_be,
-                                uint16_t ssdp_dst_port,
-                                IgdServiceInfo& out_service,
-                                std::string& out_lan_ip,
-                                uint32_t timeout_ms = 0u,
-                                const std::atomic<bool>* abort_flag = nullptr);
+bool upnp_discover_igd(IgdServiceInfo& out_service, std::string& out_lan_ip, uint32_t timeout_ms = 750);
 bool upnp_add_udp_mapping(const IgdServiceInfo& svc,
                           std::string_view lan_ip,
                           uint16_t port,
@@ -291,9 +270,6 @@ struct NatMapperTestOverrides {
     bool enable_upnp = false;
     IgdServiceInfo upnp_service{};
     std::string upnp_lan_ip;
-    // Optional loopback SSDP responder endpoint for full live SSDP -> XML -> SOAP tests.
-    uint32_t upnp_ssdp_ipv4_be = 0;
-    uint16_t upnp_ssdp_port = 0;
 
     bool enable_pcp = false;
     uint32_t pcp_gateway_be = 0;

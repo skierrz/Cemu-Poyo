@@ -1332,8 +1332,18 @@ namespace Smash4Online
 				return card;
 			};
 
-			// Resolve 2v2 Teams plan BEFORE coin-flip alignment so Team Blue captain (e.g. slot 2 = P3)
-			// maps to desiredFirstSide = 1 cleanly (never dropped by actorSlot < 2!).
+			const auto rulesetCfg = BuildModAgnosticSssRulesetConfig(setup, effectiveInRoom, rr, ss, starters, counterpicks);
+			uint64_t seed = (setup.matchSeed != 0ull) ? setup.matchSeed : 0x534D345355533330ULL;
+			// Align RankedSssPlugin's deterministic first-striker coin flip with BrawlOnlineCore's
+			// authoritative Game 1 actorSlot so S4SS strikes and Hero-Preview turns never desync.
+			if (ss.active && ss.actorSlot < 2)
+			{
+				const uint8_t desiredFirstSide = static_cast<uint8_t>(ss.actorSlot & 1);
+				while (smash4_online::stage_strike::deterministic_first_striker_side(seed) != desiredFirstSide)
+					++seed;
+			}
+
+			// Check for 2v2 Teams mode (4 active seats split 2 vs 2).
 			std::array<ForGloryOnline::Teams2v2SeatInput, 4> seats{};
 			for (size_t s = 0u; s < 4u; ++s)
 			{
@@ -1343,25 +1353,6 @@ namespace Smash4Online
 			const auto teamsPlan = setup.teamBattle
 				? ForGloryOnline::ResolveTeams2v2StageStrikePlan(seats)
 				: ForGloryOnline::Teams2v2StageStrikePlan{};
-
-			const auto rulesetCfg = BuildModAgnosticSssRulesetConfig(setup, effectiveInRoom, rr, ss, starters, counterpicks);
-			uint64_t seed = (setup.matchSeed != 0ull) ? setup.matchSeed : 0x534D345355533330ULL;
-			// Align RankedSssPlugin's deterministic first-striker coin flip with BrawlOnlineCore's
-			// authoritative Game 1 actorSlot so S4SS strikes and Hero-Preview turns never desync.
-			if (ss.active && ss.actorSlot >= 0 && ss.actorSlot < 4)
-			{
-				int desiredSideInt = -1;
-				if (teamsPlan.valid)
-					desiredSideInt = teamsPlan.SideOfSlot(ss.actorSlot);
-				else if (ss.actorSlot < 2)
-					desiredSideInt = (ss.actorSlot & 1);
-				if (desiredSideInt == 0 || desiredSideInt == 1)
-				{
-					const uint8_t desiredFirstSide = static_cast<uint8_t>(desiredSideInt);
-					while (smash4_online::stage_strike::deterministic_first_striker_side(seed) != desiredFirstSide)
-						++seed;
-				}
-			}
 
 			if (teamsPlan.valid)
 			{
@@ -1646,7 +1637,6 @@ namespace Smash4Online
 			s.rankedMode = rankedMode;
 			s.teamBattle = teamBattle;
 			s.startNetSession = false;
-			s.allowCustomMiiSize = GetActiveOnlineCustomMiiSize();
 			s.players[0].active = true;
 			s.players[0].isCpu = false;
 			s.players[0].fighterId = (fid != 0xFFu) ? fid : 4u;

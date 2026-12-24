@@ -80,7 +80,6 @@ public:
 
 #if BOOST_OS_WINDOWS
 	WXLRESULT MSWWindowProc(WXUINT nMsg, WXWPARAM wParam, WXLPARAM lParam) override;
-	std::atomic<bool> m_deviceChangePending{false};
 #endif
 	void OpenSettings();
 
@@ -242,8 +241,6 @@ private:
 	wxMenu* m_debugMenu{};
 	wxMenu* m_loggingSubmenu{};
 	wxMenuItem* m_asyncCompile{};
-
-	bool m_isClosing{ false };
 
 wxDECLARE_EVENT_TABLE();
 };

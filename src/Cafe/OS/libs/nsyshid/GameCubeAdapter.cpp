@@ -233,11 +233,11 @@ namespace nsyshid
 				outY = unclampAxis(sy);
 #endif
 			};
-			// Wii U GamePad (VPAD) and ProController have digital-only triggers offline;
-			// gate online mapped trigger bytes strictly on digital activation so partial
-			// analog pulls on XInput/ProGCC triggers never fire ghost shields online.
-			auto toDigitalTrigByte = [](bool digital) noexcept -> uint8_t {
-				return digital ? 220u : 0u;
+			auto toTrigByte = [](float v, bool digital) -> uint8_t {
+				if (digital)
+					return 220;
+				const float clamped = std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 0.0f;
+				return static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(clamped * 220.0f)), 0, 255));
 			};
 #if defined(ENABLE_4GLORY_PLUGIN)
 			constexpr int kEffStickMax = wiiunet::smash4::kSmash4EffectiveStickMax;
@@ -278,11 +278,12 @@ namespace nsyshid
 
 				const glm::vec2 stick = vpad->get_axis();
 				const glm::vec2 cstick = vpad->get_rotation();
+				const glm::vec2 trig = vpad->get_trigger();
 				pad.buttons = btns;
 				mapNormalizedStick(stick.x, stick.y, kEffStickMax, kMaxStickRad, kStickDz, pad.stickX, pad.stickY);
 				mapNormalizedStick(cstick.x, cstick.y, kEffSubMax, kMaxSubRad, kSubDz, pad.cStickX, pad.cStickY);
-				pad.triggerL = toDigitalTrigByte(lDown);
-				pad.triggerR = toDigitalTrigByte(rDown);
+				pad.triggerL = toTrigByte(trig.x, lDown);
+				pad.triggerR = toTrigByte(trig.y, rDown);
 #if defined(ENABLE_4GLORY_PLUGIN)
 				if (Rollback::IsLocalGcTriggerFixEffective())
 				{
@@ -319,11 +320,12 @@ namespace nsyshid
 
 				const glm::vec2 stick = pro->get_axis();
 				const glm::vec2 cstick = pro->get_rotation();
+				const glm::vec2 trig = pro->get_trigger();
 				pad.buttons = btns;
 				mapNormalizedStick(stick.x, stick.y, kEffStickMax, kMaxStickRad, kStickDz, pad.stickX, pad.stickY);
 				mapNormalizedStick(cstick.x, cstick.y, kEffSubMax, kMaxSubRad, kSubDz, pad.cStickX, pad.cStickY);
-				pad.triggerL = toDigitalTrigByte(lDown);
-				pad.triggerR = toDigitalTrigByte(rDown);
+				pad.triggerL = toTrigByte(trig.x, lDown);
+				pad.triggerR = toTrigByte(trig.y, rDown);
 #if defined(ENABLE_4GLORY_PLUGIN)
 				if (Rollback::IsLocalGcTriggerFixEffective())
 				{
@@ -448,35 +450,16 @@ namespace nsyshid
 		const auto profile = Rollback::GetLocalRectangleProfile();
 		const bool trigFix = Rollback::IsLocalGcTriggerFixEffective();
 		const uint8_t trigThresh = Rollback::GetLocalGcTriggerFixThreshold();
-		const bool digitalClickPassthrough = Rollback::IsLocalGcDigitalClickPassthroughEffective();
 		if (profile == wiiunet::smash4::RectangleProfile::Off)
 		{
 			// Real GCC: recenter relative to connect-time sanitized origin.
 			RecenterRawPad(raw, orig);
 			if (!trigFix)
 			{
-				// Vanilla / trigger-fix-OFF path: apply digital-click-only pass-through when NOT
-				// auto-yielded by a guest mod trigger patch. Only mutates raw.triggerL/R if digital
-				// click is pressed while clamped analog < kTriggerLine (48) -> 100% untouched bytes
-				// on every spring-intact OEM GCC input!
-				if (digitalClickPassthrough)
-				{
-					const uint8_t origTl = wiiunet::smash4::retail_clamp_trigger(raw.triggerL);
-					const uint8_t origTr = wiiunet::smash4::retail_clamp_trigger(raw.triggerR);
-					wiiunet::smash4::Smash4Pad s4{};
-					s4.buttons = static_cast<uint16_t>(raw.buttons & 0x0FFFu);
-					s4.tl = origTl;
-					s4.tr = origTr;
-					wiiunet::smash4::apply_local_gc_digital_click_passthrough(s4, true);
-					if (s4.tl != origTl)
-						raw.triggerL = wiiunet::smash4::unclamp_retail_trigger(s4.tl);
-					if (s4.tr != origTr)
-						raw.triggerR = wiiunet::smash4::unclamp_retail_trigger(s4.tr);
-				}
 				raw.preProcessed = true;
-				return;
+				return; // 100% untouched retail GCC bytes on Vanilla / non-4Glory.
 			}
-			// Non-Vanilla or Room-toggled GC Trigger Fix enabled: apply pre-wire trigger fix cleanly
+			// Non-Vanilla with GC Trigger Fix enabled: apply pre-wire trigger fix cleanly
 			// in offline/CSS AND online paths without perturbing GCC sticks.
 			wiiunet::smash4::Smash4Pad s4 = wiiunet::smash4::map_raw_gc_to_smash4_pad(
 				raw.buttons, raw.stickX, raw.stickY, raw.cStickX, raw.cStickY,
@@ -497,10 +480,7 @@ namespace nsyshid
 		wiiunet::smash4::Smash4Pad s4 = wiiunet::smash4::map_raw_gc_to_smash4_pad(
 			raw.buttons, raw.stickX, raw.stickY, raw.cStickX, raw.cStickY,
 			raw.triggerL, raw.triggerR, profile, remapPplusTaunts);
-		if (trigFix)
-			wiiunet::smash4::apply_local_gc_trigger_fix(s4, true, trigThresh);
-		else if (digitalClickPassthrough)
-			wiiunet::smash4::apply_local_gc_digital_click_passthrough(s4, true);
+		wiiunet::smash4::apply_local_gc_trigger_fix(s4, trigFix, trigThresh);
 		raw.buttons = s4.buttons;
 		raw.stickX = wiiunet::smash4::unclamp_retail_stick_axis(s4.sx, wiiunet::smash4::kStickDeadzone);
 		raw.stickY = wiiunet::smash4::unclamp_retail_stick_axis(s4.sy, wiiunet::smash4::kStickDeadzone);

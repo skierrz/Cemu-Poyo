@@ -279,12 +279,11 @@ namespace Rollback
 				const auto id = r->areaId;
 				if (id == MMU_MEM_AREA_ID::CODE_CAVE)
 				{
-					// Track only allocated graphic-pack PatchGroup code caves (e.g. .asm mods
-					// storing mutable runtime state in a code cave) while keeping host/online
-					// scratch caves excluded.
+					// Track ONLY allocated graphic-pack PatchGroup code caves (e.g. mod per-fighter runtime
+					// state like HardPressAirdodge _hpaData) while keeping host/online scratch excluded.
 					const uint64_t caveBase = r->getBase();
 					const uint64_t caveEnd = caveBase + static_cast<uint64_t>(r->getSize());
-					std::vector<CodeCaveRegion> regions;
+					std::vector<std::pair<uint64_t, uint64_t>> pgRanges;
 					for (const auto& gp : GraphicPack2::GetActiveGraphicPacks())
 					{
 						if (!gp)
@@ -296,7 +295,12 @@ namespace Rollback
 							const uint64_t pgBase = pg->getCodeCaveBase();
 							const uint64_t pgSize = pg->getCodeCaveSize();
 							if (pgBase != 0 && pgSize != 0)
-								regions.push_back({pgBase, pgSize});
+							{
+								const uint64_t a = std::max<uint64_t>(caveBase, pgBase & ~4095ULL);
+								const uint64_t b = std::min<uint64_t>(caveEnd, (pgBase + pgSize + 4095ULL) & ~4095ULL);
+								if (b > a)
+									pgRanges.emplace_back(a, b);
+							}
 							// Also cover explicit CODE_CAVE PatchEntryInstruction pages (e.g. mods writing
 							// directly to 0x018xxxxx without `.origin = codecave`).
 							for (PatchEntry* pe : pg->getPatches())
@@ -306,17 +310,52 @@ namespace Rollback
 									continue;
 								const uint64_t va = instr->getRelocatedAddr();
 								const uint64_t sz = instr->getSize();
-								if (sz != 0 && va >= caveBase && va < caveEnd)
-									regions.push_back({va, sz});
+								if (sz == 0 || va < caveBase || va >= caveEnd)
+									continue;
+								const uint64_t a = std::max<uint64_t>(caveBase, va & ~4095ULL);
+								const uint64_t b = std::min<uint64_t>(caveEnd, (va + sz + 4095ULL) & ~4095ULL);
+								if (b > a)
+									pgRanges.emplace_back(a, b);
 							}
 						}
 					}
-					uint64_t totalCaveBytes = 0;
-					const size_t mergedCount = CollectCodeCaveSpans(caveBase, caveEnd, regions, mergedExcl, spans, &totalCaveBytes);
-					if (mergedCount > 0)
+					if (!pgRanges.empty())
 					{
+						std::sort(pgRanges.begin(), pgRanges.end());
+						std::vector<std::pair<uint64_t, uint64_t>> mergedPg;
+						for (const auto& pr : pgRanges)
+						{
+							if (!mergedPg.empty() && pr.first <= mergedPg.back().second)
+								mergedPg.back().second = std::max(mergedPg.back().second, pr.second);
+							else
+								mergedPg.push_back(pr);
+						}
+						uint64_t totalCaveBytes = 0;
+						for (const auto& pr : mergedPg)
+						{
+							uint64_t cur = pr.first;
+							const uint64_t end = pr.second;
+							for (const auto& ex : mergedExcl)
+							{
+								if (static_cast<uint64_t>(ex.second) <= cur)
+									continue;
+								if (static_cast<uint64_t>(ex.first) >= end)
+									break;
+								if (static_cast<uint64_t>(ex.first) > cur)
+								{
+									spans.push_back({static_cast<uint32_t>(cur), static_cast<uint32_t>(static_cast<uint64_t>(ex.first) - cur)});
+									totalCaveBytes += static_cast<uint64_t>(ex.first) - cur;
+								}
+								cur = std::max<uint64_t>(cur, ex.second);
+							}
+							if (cur < end)
+							{
+								spans.push_back({static_cast<uint32_t>(cur), static_cast<uint32_t>(end - cur)});
+								totalCaveBytes += end - cur;
+							}
+						}
 						cemuLog_log(LogType::Force, "[RollbackCow] Tracking {} graphic-pack PatchGroup CODE_CAVE span(s) ({} KiB)",
-							mergedCount, totalCaveBytes / 1024u);
+							mergedPg.size(), totalCaveBytes / 1024u);
 					}
 					continue;
 				}
@@ -1607,6 +1646,10 @@ namespace Rollback
 		g_activeNetRollbackDepth = 0u;
 		g_prevRenderedHostMarker = 0;
 
+		RollbackGameOpt::OnRollbackArmed();
+		if (PoyoBridge::IsEnabled())
+			PoyoBridge::InstallResimSkipHooks();
+
 		if (startNetSession && g_net.IsConfigured())
 		{
 			ClearReplayRecording();
@@ -1667,10 +1710,6 @@ namespace Rollback
 		}
 		const uint64_t initHash = g_cow.GetRamXorHash();
 		g_lastMatchRamHashAtomic.store(initHash, std::memory_order_release);
-		// Refresh a bounded temporary 32 ms audio warmup cushion (1 s hold, decays cleanly back
-		// to 24 ms base target in <= 5 s) right as simFrame=0 begins so first-touch CoW page
-		// faults during fighter intros & 3..2..1..GO! do not starve host audio.
-		NotifyHostAudioRollbackBurst(AudioLatencyRing::kMaxRollbackExtraMs);
 		cemuLog_log(LogType::Force, "[RollbackBase] Engaged per-match Gameplay Rollback (net={}, opt={}, ramHash0=0x{:016x})",
 			startNetSession ? 1 : 0, RollbackGameOpt::GetActiveOptLevel(), initHash);
 		return true;

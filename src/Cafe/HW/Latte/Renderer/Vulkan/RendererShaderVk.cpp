@@ -1,7 +1,6 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/RendererShaderVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
-#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanShaderObs.h"
 #include "config/ActiveSettings.h"
 #include "config/CemuConfig.h"
 #include "util/helpers/ConcurrentQueue.h"
@@ -389,11 +388,8 @@ void RendererShaderVk::CompileInternal(bool isRenderThread)
 	// count compiled shader
 	if (!s_isLoadingShadersVk)
 	{
-		if (m_isGameShader)
-		{
+		if( m_isGameShader )
 			++g_compiled_shaders_total;
-			VulkanShaderObs::RecordRuntimeShaderCompiled();
-		}
 	}
 
 	FinishCompilation();

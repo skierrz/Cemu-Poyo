@@ -620,31 +620,21 @@ namespace ForGloryOnline::CoreBackend
 					g_room.rules.teamAttack = teamAttackRequested;
 					// Pre-staged custom ruleset from launcher (inline rulesetData/ruleset JSON object,
 					// safe rulesetPath inside onlineDir, or ruleset/rulesetCode lookup in mod-separated store).
-					std::string rsFallbackCode = getStr("rulesetCode");
-					if (rsFallbackCode.empty())
-						rsFallbackCode = getStr("ruleset_code");
-					if (rsFallbackCode.empty())
-						rsFallbackCode = getStr("ruleset");
-					const std::string rsPathStr = getStr("rulesetPath");
-					if (rsFallbackCode.empty() && !rsPathStr.empty())
-						rsFallbackCode = std::filesystem::path(rsPathStr).stem().string();
-					if (rsFallbackCode.empty())
-						rsFallbackCode = "CUSTOM";
-
 					bool appliedRuleset = false;
 					if (auto rdit = obj.find("rulesetData"); rdit != obj.end() && rdit->second.is<picojson::object>())
 					{
-						appliedRuleset = ApplyRulesetJsonLocked(rdit->second.serialize(), rsFallbackCode);
+						appliedRuleset = ApplyRulesetJsonLocked(rdit->second.serialize());
 					}
 					if (!appliedRuleset)
 					{
 						if (auto rit = obj.find("ruleset"); rit != obj.end() && rit->second.is<picojson::object>())
 						{
-							appliedRuleset = ApplyRulesetJsonLocked(rit->second.serialize(), rsFallbackCode);
+							appliedRuleset = ApplyRulesetJsonLocked(rit->second.serialize());
 						}
 					}
 					if (!appliedRuleset)
 					{
+						const std::string rsPathStr = getStr("rulesetPath");
 						if (!rsPathStr.empty() && rsPathStr.find("..") == std::string::npos &&
 						    rsPathStr[0] != '/' && rsPathStr[0] != '\\' && rsPathStr.find(':') == std::string::npos)
 						{
@@ -657,14 +647,20 @@ namespace ForGloryOnline::CoreBackend
 								{
 									std::ostringstream rss;
 									rss << rsf.rdbuf();
-									appliedRuleset = ApplyRulesetJsonLocked(rss.str(), rsFallbackCode);
+									appliedRuleset = ApplyRulesetJsonLocked(rss.str());
 								}
 							}
 						}
 					}
-					if (!appliedRuleset && rsFallbackCode != "CUSTOM")
+					if (!appliedRuleset)
 					{
-						appliedRuleset = ApplyRoomRulesetCodeLocked(rsFallbackCode);
+						std::string rsCode = getStr("rulesetCode");
+						if (rsCode.empty())
+							rsCode = getStr("ruleset_code");
+						if (rsCode.empty())
+							rsCode = getStr("ruleset");
+						if (!rsCode.empty())
+							appliedRuleset = ApplyRoomRulesetCodeLocked(rsCode);
 					}
 					// Keep interactive FFA Rooms (including 4-slot FFA) on Room CSS until the Host
 					// explicitly starts once players are ready, so Guests can pick a fighter instead
@@ -681,9 +677,6 @@ namespace ForGloryOnline::CoreBackend
 					EmitLog("[ForGlory:IPC] create_room(code=" + g_room.code + ", maxP=" + std::to_string(maxPlayers) +
 						", teams=" + std::to_string(teamsRequested ? 1 : 0) +
 						", ruleset=" + (appliedRuleset ? g_room.ruleset.code : std::string("default")) +
-						", stocks=" + std::to_string(g_room.rules.stocks) +
-						", time=" + std::to_string(g_room.rules.timeMinutes) +
-						", hc=" + std::to_string(g_room.rules.handicap ? 1 : 0) + "/" + std::to_string(g_room.rules.handicapMaxPercent) + "%" +
 						", mm=" + g_mmHost + ":" + std::to_string(g_mmPort) + ")");
 				}
 			}

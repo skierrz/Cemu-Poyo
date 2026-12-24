@@ -1176,7 +1176,6 @@ struct RelayClient::Impl {
         size_t low_ports_remaining = 0u;
         size_t stride_port_cursor = 0u;
         size_t birthday_port_cursor = 0u;
-        int32_t peer_port_stride = 0;
         uint8_t extra_probe_phase = 0u;
         bool ttl2_opener_sent = false;
         uint64_t ttl2_opener_sent_us = 0u;
@@ -1205,7 +1204,6 @@ struct RelayClient::Impl {
     RelayStats stats{};
     std::atomic<LoopWatch*> loop_watch{nullptr};
     uint64_t last_loop_watch_poll_us = 0u;
-    RelayClient::V4TxHookFn v4_tx_hook;
 
     static bool should_update_direct_addr(const PeerBridge& pb, const sockaddr_in& from, uint64_t now_us) {
         return should_prefer_ipv4_direct_addr(pb.direct_addr.sin_addr.s_addr, from.sin_addr.s_addr,
@@ -1501,9 +1499,6 @@ struct RelayClient::Impl {
 
     void send_ext_raw(const sockaddr_in& dst, const uint8_t* data, size_t len) {
         if (ext_sock == kBadSock || !data || len == 0u) return;
-        if (v4_tx_hook) {
-            v4_tx_hook(dst.sin_addr.s_addr, ntohs(dst.sin_port), data, len);
-        }
         sendto(ext_sock, reinterpret_cast<const char*>(data), static_cast<int>(len), kSendNoSigPipeFlags,
                reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
     }
@@ -2092,7 +2087,7 @@ struct RelayClient::Impl {
             const NatPunchPlan plan = build_nat_punch_plan(
                 ext_ip, ntohs(pb.ext_candidate.sin_port), pb.v4_punch_attempts,
                 low_ports_due, allow_ttl2 && cfg.enable_low_ttl_opener, cfg.enable_low_port_punch,
-                cfg.enable_port_stride_prediction, false, pb.peer_port_stride);
+                cfg.enable_port_stride_prediction, false, cfg.observed_port_stride);
 
             const bool want_ttl2 =
                 (plan.send_ttl2_opener || (allow_ttl2 && cfg.enable_low_ttl_opener && is_wan_v4 && pb.bg_ttl2_reopen_pending)) &&
@@ -2293,8 +2288,6 @@ struct RelayClient::Impl {
                     stats.relay_registered = true;
                     observed_ipv4_be = pkt.observed_ipv4_be;
                     observed_port = pkt.observed_port;
-                    // Record our own router's local port stride strictly for local telemetry;
-                    // never feed local router stride into remote peer build_nat_punch_plan().
                     if (cfg.observed_port_stride == 0 && cfg.mm_observed_port != 0u && observed_port != 0u &&
                         observed_port != cfg.mm_observed_port) {
                         const int32_t delta =
@@ -2779,8 +2772,7 @@ struct RelayClient::Impl {
         //    - Aggressive 60ms cadence during [0, punch_timeout_ms] (or always in kDirectOnly).
         //    - Background mid-match direct-upgrade punching (2s -> 10s backoff) for any peer on kRegionalRelay in kAuto.
         if (cfg.policy != RelayPolicy::kRelayOnly) {
-            const uint32_t eff_punch_ms = RelayClient::effective_punch_timeout_ms(cfg);
-            const uint64_t punch_deadline = open_us + uint64_t(eff_punch_ms) * 1000ull;
+            const uint64_t punch_deadline = open_us + uint64_t(cfg.punch_timeout_ms) * 1000ull;
             const bool within_window = (cfg.policy == RelayPolicy::kDirectOnly) || (now_us <= punch_deadline);
             if (within_window) {
                 bool have_paced_queue = false;
@@ -3383,7 +3375,6 @@ bool RelayClient::open(const RelayConfig& cfg, std::string& err) {
         for (const auto& target : cfg.peers) {
             if (target.slot < 0 || target.slot >= cfg.num_players || target.slot == cfg.local_slot) continue;
             auto& pb = impl_->peers[static_cast<size_t>(target.slot)];
-            pb.peer_port_stride = std::clamp<int32_t>(target.peer_port_stride, -64, 64);
             std::string perr;
             if (!target.external_host.empty() && target.external_port != 0u) {
                 pb.has_ext_candidate = resolve_ipv4(target.external_host, target.external_port, pb.ext_candidate, perr);
@@ -3841,11 +3832,6 @@ uint16_t RelayClient::observed_external_port() const {
 int32_t RelayClient::observed_port_stride() const {
     std::lock_guard lock(impl_->mutex);
     return impl_->cfg.observed_port_stride;
-}
-
-void RelayClient::set_v4_tx_hook_for_test(V4TxHookFn hook) {
-    std::lock_guard lock(impl_->mutex);
-    impl_->v4_tx_hook = std::move(hook);
 }
 
 RelayStats RelayClient::stats() const {

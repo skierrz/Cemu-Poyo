@@ -4,9 +4,6 @@ option(ENABLE_VCPKG "Enable the vcpkg package manager" ON)
 option(MACOS_BUNDLE "The executable when built on macOS will be created as an application bundle" OFF)
 option(ALLOW_PORTABLE "Allow Cemu to be run in portable mode" ON)
 option(CEMU_BUILD_TESTS "Build Cemu regression tests" OFF)
-if(CEMU_BUILD_TESTS)
-	enable_testing()
-endif()
 
 # used by CI script to set version:
 set(EMULATOR_VERSION_MAJOR "0" CACHE STRING "")
@@ -412,20 +409,6 @@ if(CEMU_BUILD_TESTS AND WIN32)
 	endif()
 endif()
 
-if(CEMU_BUILD_TESTS)
-	enable_testing()
-	add_executable(CemuRollbackCodeCaveSpansTest
-		tests/rollback_codecave_spans_test.cpp
-	)
-	target_include_directories(CemuRollbackCodeCaveSpansTest PRIVATE
-		${CMAKE_CURRENT_SOURCE_DIR}/src
-	)
-	if(MSVC)
-		set_property(TARGET CemuRollbackCodeCaveSpansTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-	endif()
-	add_test(NAME CemuRollbackCodeCaveSpans COMMAND CemuRollbackCodeCaveSpansTest)
-endif()
-
 set(NO_ASIO_BUILD ON CACHE BOOL "" FORCE)
 set(BUILD_DOCS OFF CACHE BOOL "" FORCE)
 add_subdirectory("dependencies/gekkonet/GekkoLib" EXCLUDE_FROM_ALL)
@@ -536,36 +519,6 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		set_property(TARGET CemuNatTraversalWiringTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuNatTraversalWiring COMMAND CemuNatTraversalWiringTest)
-
-	add_executable(CemuNatPunchSimTest
-		tests/nat_punch_sim_test.cpp
-		src/Cafe/Online/BrawlOnlineCoreAdapter.cpp
-		src/Cafe/Online/ForGlory/CoreBackendMmSocket.cpp
-		src/Cafe/Online/ForGlory/CoreBackendNatTraversal.cpp
-		src/Cafe/Online/ForGlory/CoreBackendTransport.cpp
-		src/Cafe/Online/ForGlory/CoreBackendMatchmaking.cpp
-		src/Cafe/Online/ForGlory/CoreBackendIpc.cpp
-		src/Cafe/Online/ForGlory/CoreBackendFeatures.cpp
-		src/Cafe/Online/ForGlory/ForGloryChatText.cpp
-		src/Cafe/Online/ForGlory/WiiuNetAdapter.cpp
-	)
-	target_compile_definitions(CemuNatPunchSimTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
-	target_include_directories(CemuNatPunchSimTest PRIVATE
-		${CMAKE_CURRENT_SOURCE_DIR}/src
-	)
-	target_link_libraries(CemuNatPunchSimTest PRIVATE
-		smash4_online::all
-		wiiunet::rollback_core
-		wiiunet::transport
-		wiiunet::smash4_compat
-		brawlonline::picojson
-		ws2_32
-		winhttp
-	)
-	if(MSVC)
-		set_property(TARGET CemuNatPunchSimTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-	endif()
-	add_test(NAME CemuNatPunchSim COMMAND CemuNatPunchSimTest)
 endif()
 
 if(CEMU_BUILD_TESTS)
@@ -579,23 +532,6 @@ if(CEMU_BUILD_TESTS)
 		set_property(TARGET CemuAudioLatencyTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuAudioLatency COMMAND CemuAudioLatencyTest)
-
-	if(ENABLE_VULKAN)
-		add_executable(CemuVulkanGplTest
-			tests/vulkan_gpl_test.cpp
-			src/Cafe/HW/Latte/Renderer/Vulkan/VulkanGplCache.cpp
-		)
-		target_include_directories(CemuVulkanGplTest PRIVATE
-			${CMAKE_CURRENT_SOURCE_DIR}/src
-			${CMAKE_CURRENT_SOURCE_DIR}/dependencies/Vulkan-Headers/include
-		)
-		if(MSVC)
-			set_property(TARGET CemuVulkanGplTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-		elseif(UNIX AND NOT APPLE)
-			target_link_libraries(CemuVulkanGplTest PRIVATE ${CMAKE_DL_LIBS})
-		endif()
-		add_test(NAME CemuVulkanGpl COMMAND CemuVulkanGplTest)
-	endif()
 endif()
 
 add_subdirectory(src)

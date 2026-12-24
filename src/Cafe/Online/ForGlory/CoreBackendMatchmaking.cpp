@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -261,9 +260,6 @@ namespace ForGloryOnline::CoreBackend
 			bool hostVisPublic = false;
 			bool anySawPublic = false;
 			bool anySawPrivate = false;
-			bool hostPresentInRoster = false;
-			bool hostHasTeamId = false;
-			bool anyPeerHasTeamId = false;
 			for (const auto& m : roster.members)
 			{
 				const bool flagPub = (m.flags & kMmRosterFlagRoomPublic) != 0u;
@@ -274,14 +270,6 @@ namespace ForGloryOnline::CoreBackend
 				{
 					hostSawVisFlag = true;
 					hostVisPublic = flagPub;
-				}
-				const bool memberHasTeam = (m.teamId != smash4_online::kMatchNoTeam);
-				if (memberHasTeam)
-					anyPeerHasTeamId = true;
-				if (m.slot == roster.hostSlot)
-				{
-					hostPresentInRoster = true;
-					hostHasTeamId = memberHasTeam;
 				}
 				if (m.slot >= g_room.slots.size())
 					continue;
@@ -363,13 +351,6 @@ namespace ForGloryOnline::CoreBackend
 			}
 			if (!g_room.isHost)
 			{
-				uint8_t teamsModeRaw = static_cast<uint8_t>(g_room.teamsMode);
-				if (Hygiene::SyncGuestRoomTeamsFromRoster(
-				        /*isHost=*/false, hostPresentInRoster, hostHasTeamId, anyPeerHasTeamId,
-				        g_room.teams, teamsModeRaw, g_room.teamColors))
-				{
-					g_room.teamsMode = static_cast<BrawlOnlineCore::RoomTeamsMode>(teamsModeRaw);
-				}
 				if (hostSawVisFlag)
 				{
 					g_room.isPublic = hostVisPublic;
@@ -532,8 +513,7 @@ namespace ForGloryOnline::CoreBackend
 			}
 
 			bool ParseCustomRulesetEntry(const picojson::object& obj, std::vector<RoomRulesetDefinition>& catalog,
-			                             const std::string& activeModKey, RoomRulesetDefinition* outParsed = nullptr,
-			                             const std::string& fallbackCode = {})
+			                             const std::string& activeModKey, RoomRulesetDefinition* outParsed = nullptr)
 			{
 				const picojson::object* rulesObj = nullptr;
 				if (auto it = obj.find("rules"); it != obj.end() && it->second.is<picojson::object>())
@@ -629,8 +609,6 @@ namespace ForGloryOnline::CoreBackend
 				if (code.empty())
 					code = ToUpperAscii(getStrFrom(&obj, "id"));
 				if (code.empty())
-					code = ToUpperAscii(TrimAscii(fallbackCode));
-				if (code.empty())
 					return false;
 
 				std::string name = getStrFrom(&obj, "name");
@@ -723,118 +701,20 @@ namespace ForGloryOnline::CoreBackend
 
 				bool fHc = false;
 				bool handicap = getBoolFrom(rulesObj, "handicap", false, &fHc);
-				if (!fHc)
-				{
-					const std::string hStr = ToLowerAscii(getStrFrom(rulesObj, "handicap"));
-					if (!hStr.empty())
-					{
-						fHc = true;
-						handicap = (hStr == "on" || hStr == "custom" || hStr == "manual" || hStr == "2" || hStr == "true");
-					}
-				}
 				if (!fHc) handicap = getBoolFrom(&obj, "handicap", false, &fHc);
-				if (!fHc)
-				{
-					const std::string hStr = ToLowerAscii(getStrFrom(&obj, "handicap"));
-					if (!hStr.empty())
-					{
-						fHc = true;
-						handicap = (hStr == "on" || hStr == "custom" || hStr == "manual" || hStr == "2" || hStr == "true");
-					}
-				}
 
 				bool fHcMax = false;
 				uint32_t hcMaxRaw = getU32From(rulesObj, "handicapMaxPercent", 0u, &fHcMax);
 				if (!fHcMax) hcMaxRaw = getU32From(&obj, "handicapMaxPercent", 0u, &fHcMax);
-				if (!fHcMax) hcMaxRaw = getU32From(rulesObj, "maxHandicapPct", 0u, &fHcMax);
-				if (!fHcMax) hcMaxRaw = getU32From(&obj, "maxHandicapPct", 0u, &fHcMax);
-				if (handicap && !fHcMax)
-					hcMaxRaw = 30u;
 				// Custom / Room rulesets support 0..80% (80% enables 4xM Turbo Mode); mode policy
 				// (0% Ranked/Unranked, <= 30% Direct, 0..80% Rooms) is enforced via ResolveEffectiveHandicapPolicy().
 				if (hcMaxRaw > 80u)
 					hcMaxRaw = 80u;
 
-				uint8_t style = 1u;
-				{
-					std::string styleStr = ToLowerAscii(getStrFrom(rulesObj, "style"));
-					if (styleStr.empty()) styleStr = ToLowerAscii(getStrFrom(&obj, "style"));
-					if (styleStr == "time") style = 0u;
-					else if (styleStr == "coin") style = 2u;
-					else if (styleStr == "stock") style = 1u;
-					else
-					{
-						bool fStyle = false;
-						const uint32_t stVal = getU32From(rulesObj, "style", 1u, &fStyle);
-						if (fStyle && stVal <= 2u) style = static_cast<uint8_t>(stVal);
-					}
-				}
-
-				uint8_t damageRatio = 10u;
-				{
-					auto parseDmgRatio = [](const picojson::object* src, uint8_t& outRatio) -> bool {
-						if (!src) return false;
-						if (auto it = src->find("damageRatioX10"); it != src->end() && it->second.is<double>())
-						{
-							const double v = it->second.get<double>();
-							if (v >= 5.0 && v <= 20.0)
-							{
-								outRatio = static_cast<uint8_t>(std::lround(v));
-								return true;
-							}
-						}
-						if (auto it = src->find("damageRatio"); it != src->end() && it->second.is<double>())
-						{
-							const double v = it->second.get<double>();
-							if (v >= 0.49 && v <= 2.01)
-							{
-								outRatio = static_cast<uint8_t>(std::clamp<long>(std::lround(v * 10.0), 5L, 20L));
-								return true;
-							}
-							if (v >= 5.0 && v <= 20.0)
-							{
-								outRatio = static_cast<uint8_t>(std::lround(v));
-								return true;
-							}
-						}
-						return false;
-					};
-					if (!parseDmgRatio(rulesObj, damageRatio))
-						(void)parseDmgRatio(&obj, damageRatio);
-				}
-
-				bool fItem = false;
-				uint32_t itemFreqRaw = getU32From(rulesObj, "itemFrequency", 0u, &fItem);
-				if (!fItem) itemFreqRaw = getU32From(&obj, "itemFrequency", 0u, &fItem);
-				const uint8_t itemFreq = static_cast<uint8_t>(std::min<uint32_t>(itemFreqRaw, 3u));
-
-				bool fHaz = false;
-				bool hazards = getBoolFrom(rulesObj, "hazards", false, &fHaz);
-				if (!fHaz) hazards = getBoolFrom(&obj, "hazards", false, &fHaz);
-
-				bool fScore = false;
-				bool scoreDisplay = getBoolFrom(rulesObj, "scoreDisplay", false, &fScore);
-				if (!fScore) scoreDisplay = getBoolFrom(&obj, "scoreDisplay", false, &fScore);
-
-				bool fGauge = false;
-				bool damageGauge = getBoolFrom(rulesObj, "damageGauge", true, &fGauge);
-				if (!fGauge) damageGauge = getBoolFrom(&obj, "damageGauge", true, &fGauge);
-
-				bool fStockCtrl = false;
-				bool stockControl = getBoolFrom(rulesObj, "stockControl", false, &fStockCtrl);
-				if (!fStockCtrl) stockControl = getBoolFrom(&obj, "stockControl", false, &fStockCtrl);
-
 				RoomRulesetDefinition def = MakeBuiltinRuleset(
 					code.c_str(), name.c_str(), by.c_str(),
 					bestOf, stocks, timeMinutes, teamAttack, pauseNormal,
 					stageChoice.c_str(), starters, counterpicks, strikes, bans, dsr);
-				def.rules.style = style;
-				def.rules.damageRatio = damageRatio;
-				def.rules.itemFrequency = itemFreq;
-				def.rules.hazards = hazards;
-				def.rules.scoreDisplay = scoreDisplay;
-				def.rules.damageGauge = damageGauge;
-				def.rules.stockControl = stockControl;
 				def.entry.version = version;
 				def.ruleset.version = version;
 				def.modKey = entryModKey;
@@ -996,9 +876,6 @@ namespace ForGloryOnline::CoreBackend
 			const std::string prevHost = g_mmHost;
 			const uint16_t prevPort = g_mmPort;
 			const std::string prevUid = g_userIdentity.uid_str;
-			const std::string prevPlayKey = g_userIdentity.play_key;
-			const std::string prevConnectCode = g_userIdentity.connect_code;
-			const std::string prevDisplayName = g_userIdentity.display_name;
 			const std::string prevTag = g_userIdentity.effective_player_tag();
 
 			smash4_online::UserIdentity parsed{};
@@ -1052,11 +929,7 @@ namespace ForGloryOnline::CoreBackend
 			{
 				const bool endpointChanged = (g_mmHost != prevHost || g_mmPort != prevPort);
 				const bool identityChanged =
-					(g_userIdentity.uid_str != prevUid ||
-					 g_userIdentity.play_key != prevPlayKey ||
-					 g_userIdentity.connect_code != prevConnectCode ||
-					 g_userIdentity.display_name != prevDisplayName ||
-					 g_userIdentity.effective_player_tag() != prevTag);
+					(g_userIdentity.uid_str != prevUid || g_userIdentity.effective_player_tag() != prevTag);
 				if (endpointChanged)
 				{
 					if (g_mmHost == "127.0.0.1" || g_mmHost == "::1" || g_mmHost == "localhost")
@@ -1064,16 +937,10 @@ namespace ForGloryOnline::CoreBackend
 					(void)g_mmSock.ConfigureEndpoint(g_mmHost, g_mmPort);
 					NatTraversal::GlobalNatTraversal().UpdateEndpoint(g_mmHost, g_mmPort, g_relayOnly);
 				}
-				const bool safeToReconfigureMm =
-					(g_mmClient.state() == smash4_online::MatchmakingState::kIdle &&
-					 !g_netHost.is_transport_connected() &&
-					 !g_netHost.has_active_handover());
-				if (identityChanged && safeToReconfigureMm)
-					g_clientId = GenerateClientId(g_userIdentity.uid_str, g_userIdentity.effective_player_tag());
-				if (endpointChanged || (identityChanged && safeToReconfigureMm))
-					ConfigureMmClientLocked();
 				if (identityChanged)
-					WriteGameStatusLocked(true);
+					g_clientId = GenerateClientId(g_userIdentity.uid_str, g_userIdentity.effective_player_tag());
+				if (endpointChanged || identityChanged)
+					ConfigureMmClientLocked();
 			}
 		}
 
@@ -1085,27 +952,11 @@ namespace ForGloryOnline::CoreBackend
 			if (!nat.IsInitialized())
 				return;
 			nat.EnsureProbe6Active();
-			const bool probe6AlreadyOpen = (nat.Probe6BoundPort() != 0u);
-			const uint64_t startUs = wiiunet::udp::steady_now_us();
 			const uint16_t port = (g_sharedMmGameplayPort != 0u) ? g_sharedMmGameplayPort : g_mmSock.LocalPort();
 			if (port != 0u && nat.IsNatTraversalActive())
 				(void)nat.MapUdpPort(port, g_mmSock.PeerIpv4Be(), headstartMs);
-			(void)nat.Poll();
 			if (headstartMs > 0u && !nat.Probe6WasSkipped() && !nat.LocalIpv6().valid)
-			{
-				const uint32_t probe6CapMs = std::min<uint32_t>(headstartMs, NatTraversal::kPreMmProbe6WaitCapMs);
-				uint32_t waitMs = probe6CapMs;
-				if (probe6AlreadyOpen)
-				{
-					const uint64_t nowUs = wiiunet::udp::steady_now_us();
-					const uint32_t elapsedMs = (nowUs > startUs)
-						? static_cast<uint32_t>((nowUs - startUs) / 1000ull)
-						: 0u;
-					waitMs = (elapsedMs < probe6CapMs) ? (probe6CapMs - elapsedMs) : 0u;
-				}
-				if (waitMs > 0u)
-					(void)nat.WaitProbe6Reply(waitMs);
-			}
+				(void)nat.WaitProbe6Reply(std::min<uint32_t>(headstartMs, 150u));
 			(void)nat.Poll();
 		}
 
@@ -1278,7 +1129,7 @@ namespace ForGloryOnline::CoreBackend
 			if (g_onlineDir.empty())
 				return;
 
-			auto parseJsonFile = [&](const std::filesystem::path& path, const std::string& fallbackCode) {
+			auto parseJsonFile = [&](const std::filesystem::path& path) {
 				std::error_code ec;
 				if (!std::filesystem::is_regular_file(path, ec))
 					return;
@@ -1291,58 +1142,11 @@ namespace ForGloryOnline::CoreBackend
 				picojson::value root;
 				if (!Hygiene::ValidateJsonNestingDepth(rawJson) || !picojson::parse(root, rawJson).empty())
 					return;
-				auto ingestIndexOrFullItem = [&](const picojson::object& itemObj) {
-					// Launcher rulesets.json index entries contain metadata + safe relative `path`
-					// (e.g. `rulesets/4xm/local-xxx.json`) without inline `rules`/`stages`; load
-					// the referenced JSON file instead of creating a default-filled stub!
-					const bool hasInlineRules = (itemObj.find("rules") != itemObj.end() && itemObj.at("rules").is<picojson::object>());
-					std::string refCode;
-					if (auto cit = itemObj.find("code"); cit != itemObj.end() && cit->second.is<std::string>())
-						refCode = TrimAscii(cit->second.get<std::string>());
-					if (refCode.empty())
-					{
-						if (auto iit = itemObj.find("id"); iit != itemObj.end() && iit->second.is<std::string>())
-							refCode = TrimAscii(iit->second.get<std::string>());
-					}
-					if (!hasInlineRules)
-					{
-						if (auto pit = itemObj.find("path"); pit != itemObj.end() && pit->second.is<std::string>())
-						{
-							const std::string relPath = TrimAscii(pit->second.get<std::string>());
-							if (!relPath.empty() && relPath.find("..") == std::string::npos &&
-							    relPath[0] != '/' && relPath[0] != '\\' && relPath.find(':') == std::string::npos)
-							{
-								const std::filesystem::path fullRef = g_onlineDir / relPath;
-								std::error_code refEc;
-								if (std::filesystem::is_regular_file(fullRef, refEc))
-								{
-									std::ifstream rf(fullRef, std::ios::in | std::ios::binary);
-									if (rf.is_open())
-									{
-										std::ostringstream rss;
-										rss << rf.rdbuf();
-										const std::string refRaw = rss.str();
-										picojson::value refRoot;
-										if (Hygiene::ValidateJsonNestingDepth(refRaw) &&
-										    picojson::parse(refRoot, refRaw).empty() &&
-										    refRoot.is<picojson::object>())
-										{
-											(void)ParseCustomRulesetEntry(
-												refRoot.get<picojson::object>(), g_roomRulesetCatalog, activeModKey, nullptr, refCode);
-											return;
-										}
-									}
-								}
-							}
-						}
-					}
-					(void)ParseCustomRulesetEntry(itemObj, g_roomRulesetCatalog, activeModKey, nullptr, refCode);
-				};
 				if (root.is<picojson::array>())
 				{
 					for (const auto& item : root.get<picojson::array>())
 						if (item.is<picojson::object>())
-							ingestIndexOrFullItem(item.get<picojson::object>());
+							(void)ParseCustomRulesetEntry(item.get<picojson::object>(), g_roomRulesetCatalog, activeModKey);
 				}
 				else if (root.is<picojson::object>())
 				{
@@ -1351,7 +1155,7 @@ namespace ForGloryOnline::CoreBackend
 					{
 						for (const auto& item : it->second.get<picojson::array>())
 							if (item.is<picojson::object>())
-								ingestIndexOrFullItem(item.get<picojson::object>());
+								(void)ParseCustomRulesetEntry(item.get<picojson::object>(), g_roomRulesetCatalog, activeModKey);
 					}
 					else if (auto em = obj.find("entriesByMod"); em != obj.end() && em->second.is<picojson::object>())
 					{
@@ -1360,7 +1164,7 @@ namespace ForGloryOnline::CoreBackend
 						{
 							for (const auto& item : mit->second.get<picojson::array>())
 								if (item.is<picojson::object>())
-									ingestIndexOrFullItem(item.get<picojson::object>());
+									(void)ParseCustomRulesetEntry(item.get<picojson::object>(), g_roomRulesetCatalog, activeModKey);
 						}
 					}
 					else if (auto bm = obj.find("byMod"); bm != obj.end() && bm->second.is<picojson::object>())
@@ -1370,18 +1174,18 @@ namespace ForGloryOnline::CoreBackend
 						{
 							for (const auto& item : mit->second.get<picojson::array>())
 								if (item.is<picojson::object>())
-									ingestIndexOrFullItem(item.get<picojson::object>());
+									(void)ParseCustomRulesetEntry(item.get<picojson::object>(), g_roomRulesetCatalog, activeModKey);
 						}
 					}
 					else
 					{
-						(void)ParseCustomRulesetEntry(obj, g_roomRulesetCatalog, activeModKey, nullptr, fallbackCode);
+						(void)ParseCustomRulesetEntry(obj, g_roomRulesetCatalog, activeModKey);
 					}
 				}
 			};
 
 			// 1. Top-level index (<onlineDir>/rulesets.json)
-			parseJsonFile(g_onlineDir / "rulesets.json", {});
+			parseJsonFile(g_onlineDir / "rulesets.json");
 
 			// 2. Mod-separated local store (<onlineDir>/rulesets/<activeModKey>/*.json)
 			std::error_code dirEc;
@@ -1393,7 +1197,7 @@ namespace ForGloryOnline::CoreBackend
 					if (dirEc)
 						break;
 					if (ent.is_regular_file(dirEc) && ToLowerAscii(ent.path().extension().string()) == ".json")
-						parseJsonFile(ent.path(), ent.path().stem().string());
+						parseJsonFile(ent.path());
 				}
 			}
 		}
@@ -1416,7 +1220,7 @@ namespace ForGloryOnline::CoreBackend
 			return false;
 		}
 
-		bool ApplyRulesetJsonLocked(const std::string& jsonText, const std::string& fallbackCode)
+		bool ApplyRulesetJsonLocked(const std::string& jsonText)
 		{
 			picojson::value v;
 			if (!Hygiene::ValidateJsonNestingDepth(jsonText) ||
@@ -1424,7 +1228,7 @@ namespace ForGloryOnline::CoreBackend
 				return false;
 			const std::string activeModKey = ActiveModRulesetKeyLocked();
 			RoomRulesetDefinition parsed{};
-			if (!ParseCustomRulesetEntry(v.get<picojson::object>(), g_roomRulesetCatalog, activeModKey, &parsed, fallbackCode))
+			if (!ParseCustomRulesetEntry(v.get<picojson::object>(), g_roomRulesetCatalog, activeModKey, &parsed))
 				return false;
 			g_room.ruleset = parsed.ruleset;
 			g_room.rules = parsed.rules;
@@ -2474,7 +2278,7 @@ namespace ForGloryOnline::CoreBackend
 		if (Detail::g_mmClient.state() != smash4_online::MatchmakingState::kIdle)
 			Detail::g_mmClient.reset();
 		(void)Detail::g_mmSock.EnsureOpen();
-		Detail::PrepareNatAndIpv6ForMmLocked(NatTraversal::kPreMmNatHeadstartMs);
+		Detail::PrepareNatAndIpv6ForMmLocked(250u);
 		Detail::ConfigureMmClientLocked();
 
 		std::string err;
@@ -2667,7 +2471,7 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_hasStoredAssignment = false;
 		Detail::g_hasStoredHandoverPlan = false;
 		(void)Detail::g_mmSock.EnsureOpen();
-		Detail::PrepareNatAndIpv6ForMmLocked(NatTraversal::kPreMmNatHeadstartMs);
+		Detail::PrepareNatAndIpv6ForMmLocked(250u);
 		Detail::ConfigureMmClientLocked();
 		const std::string preferred = smash4_online::generate_room_code(Detail::MonotonicNowMs() ^ Detail::g_clientId);
 		const uint8_t initialMaxPlayers = teams ? 4u : 2u;
@@ -2721,7 +2525,7 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_hasStoredAssignment = false;
 		Detail::g_hasStoredHandoverPlan = false;
 		(void)Detail::g_mmSock.EnsureOpen();
-		Detail::PrepareNatAndIpv6ForMmLocked(NatTraversal::kPreMmNatHeadstartMs);
+		Detail::PrepareNatAndIpv6ForMmLocked(250u);
 		Detail::ConfigureMmClientLocked();
 		std::string err;
 		if (!Detail::g_mmClient.join_room(norm, &err))
@@ -2961,7 +2765,8 @@ namespace ForGloryOnline::CoreBackend
 	bool RoomSetRuleset(const std::string& code)
 	{
 		std::lock_guard lk(Detail::g_mtx);
-		Detail::RefreshRoomRulesetCatalogLocked();
+		if (Detail::g_roomRulesetCatalog.empty())
+			Detail::RefreshRoomRulesetCatalogLocked();
 		const std::string norm = Detail::ToUpperAscii(code);
 		Detail::g_room.ruleset.code = norm.empty() ? code : norm;
 		for (const auto& def : Detail::g_roomRulesetCatalog)
@@ -3173,27 +2978,7 @@ namespace ForGloryOnline::CoreBackend
 		const bool prevIsHost = Detail::g_room.isHost;
 		const uint32_t prevGameNum = Detail::g_room.gameNumber;
 		Detail::g_netHost.disconnect_handover();
-		Detail::g_transport.SetLocalAppBlob(nullptr, 0u);
-		if (!keepRoom && Detail::g_initialized)
-		{
-			const auto mmSt = Detail::g_mmClient.state();
-			bool sentLeave = false;
-			if (mmSt == smash4_online::MatchmakingState::kInRoom)
-				sentLeave = Detail::g_mmClient.leave_room();
-			else if (mmSt == smash4_online::MatchmakingState::kQueuing)
-				sentLeave = Detail::g_mmClient.cancel_queue();
-			if (sentLeave)
-			{
-				const auto out = Detail::g_mmClient.poll_outbound_datagrams();
-				for (const auto& dgram : out)
-					(void)Detail::g_mmSock.SendDatagram(dgram.data(), dgram.size());
-			}
-		}
 		Detail::g_mmClient.reset();
-		Detail::g_searchAckWatchdog.Reset();
-		Detail::g_searchAckTimedOut = false;
-		Detail::g_searchAckRebindCount = 0u;
-		Detail::g_lastSearchError.clear();
 		Detail::g_hasStoredAssignment = false;
 		Detail::g_hasStoredHandoverPlan = false;
 		Detail::g_handoverConsumed = false;
@@ -3272,7 +3057,6 @@ namespace ForGloryOnline::CoreBackend
 		std::lock_guard lk(Detail::g_mtx);
 		if (Detail::g_initialized)
 		{
-			Detail::ParseUserJsonFileLocked(false);
 			Detail::PollJoinRoomIpcLocked(false);
 			Detail::FlushAndPumpMmLocked();
 			Detail::WriteGameStatusLocked(false);

@@ -93,7 +93,6 @@ namespace OnlinePlugin
 		                            float /*presentW*/, float /*presentH*/,
 		                            float /*windowW*/, float /*windowH*/) {}
 		virtual void RenderOverlay(float windowWidth, float windowHeight, float fontSize) = 0;
-		virtual float GetBottomRightReservedHeightPx(bool /*padView*/) const { return 0.0f; }
 		virtual void ReleaseOverlayGpuResources() {}
 
 		// Optional save-data baseline capture & write sanitization hooks (no-ops by default)
@@ -179,7 +178,6 @@ namespace OnlinePlugin
 	                    float presentW, float presentH,
 	                    float windowW, float windowH);
 	void RenderOverlay(float windowWidth, float windowHeight, float fontSize);
-	float GetBottomRightReservedHeightPx(bool padView);
 	void ReleaseOverlayGpuResources();
 
 	void OnSaveDataRead(uint64_t filePos, const uint8_t* data, size_t len);

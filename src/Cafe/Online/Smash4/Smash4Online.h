@@ -9,7 +9,6 @@
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
 #include "Cafe/Online/Smash4/Smash4CssChromePlan.h"
 #include "input/api/GameCube/GCPadStatus.h"
-#include "smash4_online/match_end_rules.h"
 
 #include <algorithm>
 #include <array>
@@ -81,8 +80,6 @@ namespace Smash4Online
 		bool startNetSession = false;
 		bool allowCustomMiiSize = false;
 		bool customSpecialsEnabled = false;
-		smash4_online::match_end::CompetitiveTiePolicy competitiveTiePolicy =
-			smash4_online::match_end::CompetitiveTiePolicy::kRecordExactTie;
 		uint64_t matchSeed = 0x534D345355533330ULL;
 		std::array<PlayerSetup, 8> players{};
 	};
@@ -326,18 +323,11 @@ namespace Smash4Online
 		return ExitDisposition::ReturnToCssClear;
 	}
 
-	// Shared SSOT deterministic match-end gate & competitive Smash 4 timeout rules
-	// (lives in libs/smash4_online/include/smash4_online/match_end_rules.h).
-	using MatchEndResultGateState = smash4_online::match_end::MatchEndResultGateState;
-	using UpdateResultAction = smash4_online::match_end::UpdateResultAction;
-	using IsResultFinishedAction = smash4_online::match_end::IsResultFinishedAction;
-	using CompetitiveTiePolicy = smash4_online::match_end::CompetitiveTiePolicy;
-	using TimeoutTieOutcome = smash4_online::match_end::TimeoutTieOutcome;
-	using CompetitiveTimeoutInput = smash4_online::match_end::CompetitiveTimeoutInput;
-	using CompetitiveTimeoutResolution = smash4_online::match_end::CompetitiveTimeoutResolution;
-
-	// Legacy helper retained for backward-compatible unit tests; live MeleeScene::updateResult
-	// and isResultFinished are governed by MatchEndResultGateState (zero wall-clock gating).
+	// Full retail "GAME!" / "TIME!" slow-mo + announcer completion gate before Results auto-skip.
+	// Retail MeleeScene::onEnterResult sets +0xA6=1 (keep battle scene drawing) and +0x3EC=1
+	// (waiting for xscene_result wipe) as soon as ~404ms after MatchResult::FinalizeWinner.
+	// Skipping Results immediately chops off "GAME!" and the announcer; wait until the full
+	// slow-mo & announcer window finishes (~135-150 frames / >= 2400 ms) unless aborting via LRAS/DC.
 	inline constexpr uint32_t kMinGameEndSlowMoMs = 2400u;
 	inline constexpr uint32_t kMinGameEndWaitTicks = 135u;
 	inline constexpr uint32_t kMaxGameEndWaitTicks = 180u;
@@ -604,36 +594,12 @@ namespace Smash4Online
 	// Called at every frame swap boundary on g_idleLoopFiber[0] (off all guest fiber stacks).
 	void OnFrameBoundary(int32_t& coreIndex);
 
-	// Rollback confirmation / rewind hooks (forwarded from Smash4Plugin) driving speculative-safe
-	// MatchResult latching and pre-xscene_result symmetric rollback detach.
-	void OnRollbackConfirmedFrame(int32_t confirmedFrame) noexcept;
-	void OnRollbackBeforeRestore(int32_t targetSimFrame) noexcept;
-
 	// Eligibility & current state diagnostics.
 	bool IsGameplayRollbackEnabled();
 	bool IsGameplayRollbackEligible();
 	bool IsActiveMatchPauseEnabled() noexcept;
 	bool IsOnlineSessionActive() noexcept;
 	bool ShouldForceSyncPipelineCompile() noexcept;
-
-	// Pure S4CP peer Mii sync hold predicate: when a locked peer picked a Mii Fighter (1..3)
-	// in S4CP (stay-paired rematch or Ranked char-pick), wait up to graceMs (450ms, matching S4MS)
-	// for the companion S4MP packet with matching mii_class before advancing to match launch.
-	inline constexpr uint64_t kS4cpPeerMiiGraceMs = 450u;
-	inline constexpr bool ShouldWaitForS4cpPeerMii(bool peerLocked,
-	                                               uint8_t peerFighterId,
-	                                               bool peerHasMii,
-	                                               uint8_t peerMiiClass,
-	                                               uint64_t waitElapsedMs,
-	                                               uint64_t graceMs = kS4cpPeerMiiGraceMs) noexcept
-	{
-		if (!peerLocked || peerFighterId < 1u || peerFighterId > 3u)
-			return false;
-		const uint8_t expectedClass = static_cast<uint8_t>(peerFighterId - 1u);
-		if (peerHasMii && peerMiiClass == expectedClass)
-			return false;
-		return waitElapsedMs < graceMs;
-	}
 	State GetState();
 	MatchLifecyclePhase GetMatchLifecyclePhase() noexcept;
 	const char* StateToString(State s);
@@ -708,8 +674,6 @@ namespace Smash4Online
 		bool stockControl = false;
 		bool handicap = false;
 		uint16_t handicapMaxPercent = 0u;
-		bool customMiiSize = false;
-		bool hasCustomMiiSizeOverride = false;
 		uint8_t bestOf = 1;        // 1=FreePlay, 3=Bo3, 5=Bo5, 7=Bo7
 		uint8_t stageChoice = 0;   // 0=LoserPicks, 1=LoserPicksList, 2=StageStrike, 3=RandomLegal, 4=AnyonePicks
 		uint8_t bans = 1;          // 0..3
@@ -816,7 +780,6 @@ namespace Smash4Online
 		int roomRulesCursor = 0;     // row cursor inside active tab
 		int roomRulesTab = 0;        // 0=RULES, 1=MORE RULES, 2=MATCH SETUP, 3=STAGE SWITCH, 4=ITEMS, 5=LOCAL
 		int roomStageSwitchCursor = 0;
-		bool roomGcTriggerFix = false; // Local Room GC Trigger Fix toggle (Vanilla default OFF, 4xM default ON)
 		std::string roomRulesToast;
 		std::vector<BrawlOnlineCore::RoomRulesetEntry> availableRulesets;
 		int selectedRulesetIdx = 0;
@@ -893,12 +856,10 @@ namespace Smash4Online
 		float holdZDisconnectProgress = 0.0f;
 		uint32_t pairedGamesPlayed = 0u;
 
-		// Minimal in-match HUD telemetry gate (default OFF -> top-left Ping only) + async pre-match & stall wait OSD
+		// Minimal in-match HUD telemetry gate (default OFF -> top-left Ping only) + async pre-match wait notice
 		bool showAdvancedNetStats = false;
 		float liveJitterMs = 0.0f;
 		std::string liveNetRoute;
-		uint64_t liveSimFrame = 0u;
-		uint64_t liveStallMs = 0u;
 		bool preMatchWaitingPeer = false;
 		uint32_t preMatchWaitSeconds = 0u;
 		bool hasRankedRatingChange = false;
@@ -925,7 +886,6 @@ namespace Smash4Online
 			bool teamBattle = false;
 			bool rankedModal = false;
 			bool isLocalTurn = true;
-			int activeTurnSlot = -1; // 0..3 when a specific slot/captain holds the turn, -1 when anyone-picks/none
 			std::array<uint8_t, 4> slotTeamIds{ 0u, 1u, 2u, 3u };
 			uint64_t nowMs = 0u;
 			struct RemoteCursor
@@ -1084,12 +1044,11 @@ namespace Smash4Online
 		const uint8_t proZL = kc[0x23u];
 		const uint8_t proZR = kc[0x24u];
 		// Left trigger (ZL) pairs with right trigger (ZR -> GC R); prefer explicitly customized ZL
-		// over L when both are edited so Pro/ProGCC trigger bindings stay primary, preserve
-		// L-only custom bindings when ZL remains at default, and fall back to proZL (default Grab)
-		// when neither is customized so ZL matches offline Pro/GamePad behavior.
+		// over L when both are edited so Pro/ProGCC trigger bindings stay primary, while preserving
+		// L-only custom bindings when ZL remains at default.
 		kc[0x00u] = (proZL != kDefaultSmash4KeyConfigProSlice[2])
 			? proZL
-			: ((proL != kDefaultSmash4KeyConfigProSlice[0]) ? proL : proZL);
+			: ((proL != kDefaultSmash4KeyConfigProSlice[0]) ? proL : proL);
 		kc[0x01u] = proZR;
 		kc[0x02u] = proR;
 		kc[0x03u] = kc[0x25u]; // D-Up
@@ -1205,9 +1164,6 @@ namespace Smash4Online
 	void SetRoomRules(const RoomRulesConfig& rules);
 	void SetRoomRulesTab(int tab);
 	void CycleRoomRuleRow(int row, int delta);
-	void SetRoomGcTriggerFix(bool enabled);
-	bool IsRoomGcTriggerFixEnabled() noexcept;
-	void SyncRoomGcTriggerFixPolicy() noexcept;
 	void RespondRankedPingCheck(bool accept);
 	void SetPingCheckThresholdMs(uint32_t ms);
 	void TriggerTestDesync(bool enabled);
@@ -1860,199 +1816,6 @@ namespace Smash4Online
 		return std::to_string(pingMs) + " ms";
 	}
 
-	// Cemu ScreenPosition enum values mirrored for pure layout testing:
-	// 0=Disabled, 1=TopLeft, 2=TopCenter, 3=TopRight, 4=BottomLeft, 5=BottomCenter, 6=BottomRight.
-	inline constexpr int ResolveEffectiveCemuNotificationPosition(int configuredPos, bool onlinePluginActive) noexcept
-	{
-		if (onlinePluginActive && configuredPos == 1)
-			return 6;
-		return configuredPos;
-	}
-
-	enum class PeerWaitKind : uint8_t
-	{
-		None = 0,
-		Connecting = 1,       // Pre-match async peer handshake / connect
-		FrameZeroBarrier = 2, // In-match Frame-0 barrier waiting for peer first frame
-		MidMatchStall = 3,    // In-match peer stall above flicker threshold
-	};
-
-	inline constexpr uint64_t kFrameZeroBarrierWaitThresholdMs = 250u;
-	inline constexpr uint64_t kMidMatchPeerStallThresholdMs = 450u;
-
-	inline constexpr PeerWaitKind ResolvePeerWaitState(
-		bool preMatchWaitingPeer,
-		uint32_t preMatchWaitSeconds,
-		bool inMatchRollbackActive,
-		bool inMatchNet,
-		bool peerDisconnected,
-		bool desyncDetectedInGame,
-		uint64_t liveSimFrame,
-		uint64_t liveStallMs,
-		uint32_t& outWaitSeconds) noexcept
-	{
-		outWaitSeconds = 0u;
-		if (preMatchWaitingPeer)
-		{
-			outWaitSeconds = preMatchWaitSeconds;
-			return PeerWaitKind::Connecting;
-		}
-		if (!inMatchRollbackActive || !inMatchNet || peerDisconnected || desyncDetectedInGame)
-			return PeerWaitKind::None;
-		if (liveSimFrame == 0u && liveStallMs >= kFrameZeroBarrierWaitThresholdMs)
-		{
-			outWaitSeconds = static_cast<uint32_t>(liveStallMs / 1000u);
-			return PeerWaitKind::FrameZeroBarrier;
-		}
-		if (liveSimFrame > 0u && liveStallMs >= kMidMatchPeerStallThresholdMs)
-		{
-			outWaitSeconds = static_cast<uint32_t>(liveStallMs / 1000u);
-			return PeerWaitKind::MidMatchStall;
-		}
-		return PeerWaitKind::None;
-	}
-
-	inline std::string FormatPeerWaitOsdText(
-		PeerWaitKind kind,
-		std::string_view peerName,
-		bool rankedBlindActive,
-		int pingMs,
-		uint32_t waitSeconds)
-	{
-		if (kind == PeerWaitKind::None)
-			return {};
-
-		std::string cleanName;
-		if (!rankedBlindActive)
-		{
-			cleanName.reserve(std::min<size_t>(peerName.size(), 32u));
-			for (char ch : peerName)
-			{
-				const unsigned char u = static_cast<unsigned char>(ch);
-				if (u < 0x20u || u == 0x7Fu)
-					continue;
-				cleanName.push_back(ch);
-				if (cleanName.size() >= 32u)
-					break;
-			}
-			while (!cleanName.empty() && cleanName.front() == ' ')
-				cleanName.erase(cleanName.begin());
-			while (!cleanName.empty() && cleanName.back() == ' ')
-				cleanName.pop_back();
-		}
-		if (cleanName.empty())
-			cleanName = "opponent";
-
-		const char* prefix = (kind == PeerWaitKind::Connecting) ? "Connecting to " : "Waiting for ";
-		if (pingMs >= 0)
-			return std::string(prefix) + cleanName + " (" + std::to_string(pingMs) + " ms)";
-		if (waitSeconds > 0u)
-			return std::string(prefix) + cleanName + "... (" + std::to_string(waitSeconds) + "s)";
-		return std::string(prefix) + cleanName + "...";
-	}
-
-	struct BottomRightOsdLayout
-	{
-		float waitAnchorX = 0.0f;      // Right edge (px) of frameless peer-wait text
-		float waitAnchorY = 0.0f;      // Bottom edge (px) of frameless peer-wait text
-		float cemuNotifAnchorX = 0.0f; // Right edge (px) for Cemu bottom-right notifications (pivot x=1)
-		float cemuNotifAnchorY = 0.0f; // Bottom edge (px) for Cemu bottom-right notifications (pivot y=1)
-		float reservedHeightPx = 0.0f; // Vertical clearance subtracted from Cemu bottom-right anchor
-	};
-
-	inline BottomRightOsdLayout ComputeBottomRightOsdLayout(
-		float winW,
-		float winH,
-		float dpiScale,
-		float waitTextHeightPx,
-		bool waitOsdActive) noexcept
-	{
-		BottomRightOsdLayout out{};
-		const float safeWinW = (std::isfinite(winW) && winW > 0.0f) ? winW : 1280.0f;
-		const float safeWinH = (std::isfinite(winH) && winH > 0.0f) ? winH : 720.0f;
-		const float sc = std::clamp(std::isfinite(dpiScale) ? dpiScale : 1.0f, 0.5f, 4.0f);
-
-		float gw = safeWinW;
-		float gh = safeWinW * (9.0f / 16.0f);
-		if (gh > safeWinH)
-		{
-			gh = safeWinH;
-			gw = safeWinH * (16.0f / 9.0f);
-		}
-		const float gx = (safeWinW - gw) * 0.5f;
-		const float gy = (safeWinH - gh) * 0.5f;
-
-		const float marginX = std::max(14.0f, std::round(18.0f * sc));
-		const float marginY = std::max(14.0f, std::round(16.0f * sc));
-		out.waitAnchorX = std::round(gx + gw - marginX);
-		out.waitAnchorY = std::round(gy + gh - marginY);
-
-		const float cleanH = (std::isfinite(waitTextHeightPx) && waitTextHeightPx > 0.0f) ? waitTextHeightPx : 0.0f;
-		if (waitOsdActive && cleanH > 0.0f)
-		{
-			const float stackGap = std::max(6.0f, std::round(8.0f * sc));
-			const float letterboxBottom = std::max(0.0f, safeWinH - (gy + gh));
-			out.reservedHeightPx = std::round(letterboxBottom + cleanH + stackGap);
-		}
-		out.cemuNotifAnchorX = std::round(safeWinW - marginX);
-		out.cemuNotifAnchorY = std::round(std::max(marginY, safeWinH - marginY - out.reservedHeightPx));
-		return out;
-	}
-
-	inline constexpr const char* ResolveMatchTelemetryMode(
-		bool rankedMode,
-		bool inRoomMode,
-		bool inTwosPartyMode,
-		BrawlOnlineCore::SearchMode searchMode,
-		bool teamBattle,
-		int activePlayers) noexcept
-	{
-		if (rankedMode || searchMode == BrawlOnlineCore::SearchMode::Ranked)
-			return "ranked";
-		if (inRoomMode)
-			return "with_friends";
-		if (inTwosPartyMode || searchMode == BrawlOnlineCore::SearchMode::Twos ||
-		    searchMode == BrawlOnlineCore::SearchMode::Teams)
-			return "for_glory_team";
-		if (searchMode == BrawlOnlineCore::SearchMode::Direct)
-			return "direct";
-		if (teamBattle)
-			return "for_glory_team";
-		if (activePlayers > 2)
-			return "for_glory_smash";
-		return "for_glory_1v1";
-	}
-
-	inline constexpr const char* ResolveMatchTelemetryEndReason(
-		bool desyncDetected,
-		bool peerDisconnected,
-		bool localLrasAbort,
-		bool matchEndedNormally,
-		bool preMatchTimedOut) noexcept
-	{
-		if (preMatchTimedOut)
-			return "timeout";
-		if (desyncDetected)
-			return "desync";
-		if (peerDisconnected && !matchEndedNormally)
-			return "disconnect";
-		if (localLrasAbort && !matchEndedNormally)
-			return "lras";
-		if (matchEndedNormally)
-			return "complete";
-		return "unknown";
-	}
-
-	inline constexpr uint64_t ComputeAvgRollbackDepthX100(
-		uint64_t rollbacksTriggered,
-		uint64_t rollbackFramesTotal) noexcept
-	{
-		if (rollbacksTriggered == 0u)
-			return 0u;
-		const uint64_t scaled = (rollbackFramesTotal * 100u + (rollbacksTriggered / 2u)) / rollbacksTriggered;
-		return (scaled > 6000u) ? 6000u : scaled;
-	}
-
 	// Instant CSS token-to-hand snap predicate:
 	// On Online CSS entry (initial 60f window, Room localSlot transition window, or whenever a
 	// newly spawned coin sits at (0,0) far from the active hand), snap the coin directly into the
@@ -2205,46 +1968,6 @@ namespace Smash4Online
 		}
 		outStocks = 2u;
 		outTimeMinutes = 6u;
-	}
-
-	// Authoritative online Mii size policy:
-	// - In a Room with an explicit room ruleset override (e.g. customMiiSize set in custom ruleset / S4RM):
-	//   honor the room override.
-	// - Otherwise use the active mod ruleset default (true on 4xM 1.8.2; false on Vanilla Smash 4).
-	inline constexpr bool ResolveOnlineCustomMiiSize(
-		bool modDefaultCustomMiiSize,
-		bool inRoom,
-		bool hasRoomCustomMiiSizeOverride,
-		bool roomCustomMiiSize) noexcept
-	{
-		if (inRoom && hasRoomCustomMiiSizeOverride)
-			return roomCustomMiiSize;
-		return modDefaultCustomMiiSize;
-	}
-
-	// PreMatchRoomRulesPacket (S4RM) wire flag bits for explicit room custom Mii size override.
-	inline constexpr uint8_t kS4rmFlagHasCustomMiiSizeOverride = 0x40u;
-	inline constexpr uint8_t kS4rmFlagCustomMiiSize = 0x80u;
-
-	inline constexpr uint8_t PackS4rmCustomMiiSizeFlags(
-		bool hasOverride,
-		bool customMiiSize) noexcept
-	{
-		uint8_t bits = 0u;
-		if (hasOverride)
-			bits |= kS4rmFlagHasCustomMiiSizeOverride;
-		if (hasOverride && customMiiSize)
-			bits |= kS4rmFlagCustomMiiSize;
-		return bits;
-	}
-
-	inline constexpr void UnpackS4rmCustomMiiSizeFlags(
-		uint8_t flags,
-		bool& outHasOverride,
-		bool& outCustomMiiSize) noexcept
-	{
-		outHasOverride = (flags & kS4rmFlagHasCustomMiiSizeOverride) != 0u;
-		outCustomMiiSize = outHasOverride && ((flags & kS4rmFlagCustomMiiSize) != 0u);
 	}
 
 	// 4xM match-wide Input Buffer warning: handicap 10%/20%/30% (idx 1..3) sets match-wide
@@ -2525,11 +2248,9 @@ namespace Smash4Online
 		uint64_t bootFrameNow,
 		bool hasPendingReplace,
 		bool pendingMenuSeqToCss,
-		bool pendingMenuViewExit,
-		bool inMeleeScene = false) noexcept
+		bool pendingMenuViewExit) noexcept
 	{
-		(void)wasOnCss;
-		if (inMeleeScene)
+		if (!wasOnCss)
 			return false;
 		if (IsOnlineCssEntryTransitionGuarded(
 		        lc, bootFrameNow, hasPendingReplace, pendingMenuSeqToCss, pendingMenuViewExit))
@@ -2541,29 +2262,6 @@ namespace Smash4Online
 		if (hasCssBaseFinalizeHook && onCssLive)
 			return false;
 		return true;
-	}
-
-	// Only arm the dark transition curtain for a pending launcher IPC when the transition
-	// can actually dispatch now (fgReadyForLauncherTransition) or during cold boot, so a
-	// launcher room/queue request arriving on an unready sub-scene never blacks out the screen.
-	inline bool ShouldArmPendingLauncherBootCurtain(
-		bool isForGloryMode,
-		bool pendingLauncherIpc,
-		bool onCss,
-		bool inMeleeScene,
-		bool fgReadyForLauncherTransition,
-		bool bootToOnlinePending,
-		std::string_view curScene) noexcept
-	{
-		if (!isForGloryMode || !pendingLauncherIpc || onCss || inMeleeScene)
-			return false;
-		if (fgReadyForLauncherTransition)
-			return true;
-		if (bootToOnlinePending || curScene.empty())
-			return true;
-		return curScene.rfind("Boot", 0u) == 0u ||
-		       curScene == "MenuSequenceScene" ||
-		       curScene == "MeleeLocalSequenceScene";
 	}
 
 	inline constexpr bool ShouldRunOnlineCssExitOnMenuReturn(
@@ -2616,61 +2314,6 @@ namespace Smash4Online
 		const bool tapped = (holdFrames >= kPracticeCancelTapMinFrames);
 		holdFrames = 0;
 		return tapped;
-	}
-
-	// Auto-dismisses WithFriendsMenu whenever the game has left MenuButtonSequenceScene /
-	// MenuViewWifiScene (vtbl=0x1010F20C, viewId=2) or entered an active online session state,
-	// preventing the With Friends modal from ever staying drawn over other menus or gameplay.
-	inline constexpr bool ShouldAutoDismissWithFriendsModal(
-		CodePromptKind prompt,
-		std::string_view curScene,
-		uint32_t activeMenuViewVtbl,
-		int32_t activeMenuViewId,
-		State curState) noexcept
-	{
-		if (prompt != CodePromptKind::WithFriendsMenu)
-			return false;
-		if (curState != State::LocalCssIdle)
-			return true;
-		if (!curScene.empty() && curScene != "MenuButtonSequenceScene")
-			return true;
-		if (activeMenuViewVtbl != 0u && activeMenuViewVtbl != 0x1010F20Cu)
-			return true;
-		if (activeMenuViewId >= 0 && activeMenuViewId != 2)
-			return true;
-		return false;
-	}
-
-	// Allows active secondary KPAD/VPAD channels (e.g. XInput configured on Controller 2+)
-	// to cancel PracticeScene waiting room search and navigate/dismiss online modals instead
-	// of being silenced and softlocking the player.
-	inline constexpr bool ShouldRouteSecondaryPadChannelToOnlineFilter(
-		int channel,
-		bool inPracticeQueue,
-		CodePromptKind prompt) noexcept
-	{
-		if (channel == 0)
-			return true;
-		return inPracticeQueue || prompt != CodePromptKind::None;
-	}
-
-	inline bool HasUserIdentityChanged(
-		std::string_view prevUid,
-		std::string_view prevPlayKey,
-		std::string_view prevConnectCode,
-		std::string_view prevDisplayName,
-		std::string_view prevTag,
-		std::string_view curUid,
-		std::string_view curPlayKey,
-		std::string_view curConnectCode,
-		std::string_view curDisplayName,
-		std::string_view curTag) noexcept
-	{
-		return prevUid != curUid ||
-		       prevPlayKey != curPlayKey ||
-		       prevConnectCode != curConnectCode ||
-		       prevDisplayName != curDisplayName ||
-		       prevTag != curTag;
 	}
 
 	// Muted dark transition curtain opacity during launcher join-room.json CSS boot.
@@ -3330,216 +2973,6 @@ namespace Smash4Online
 			prevPlusHeldInOut = plusHeldNow;
 		}
 		return res;
-	}
-
-	// ---- Pre-build / Post-build MatchSetup Canonicalization (Host-vs-Guest BaseSnapshot Symmetry) ----
-	inline constexpr bool ShouldSkipCssUpdateDuringLaunch(
-		State curState,
-		bool pendingForceLaunchGuest,
-		bool awaitingEnterState3) noexcept
-	{
-		return !CanRunLiveOnlineCssUpdate(
-			curState,
-			pendingForceLaunchGuest,
-			awaitingEnterState3,
-			/*awaitingPracticeLaunch=*/false,
-			/*inPracticeQueue=*/false,
-			/*inOnlineStageStrike=*/false,
-			/*pendingReplaceScene=*/false);
-	}
-
-	// Canonicalizes all residual bytes inside one 0x80-byte LocalCssBlock player slot
-	// (0x1048BDCC + slot * 0x80) that kVaBuildMatchFromCss (sub_0301491c + sub_03012d34)
-	// copies verbatim from BaseSnapshot (which differs between Host type_1 4-panel Room CSS
-	// with kVaCommitSlotEntry vs Guest type_3 2-panel CSS).
-	inline void CanonicalizePreBuildCssSlotResidualBytes(uint8_t* slotBuf128) noexcept
-	{
-		if (!slotBuf128)
-			return;
-		// +0x00..+0x17: 24-byte slot display/profile name copied into MatchPlayerSetup + 0x10.
-		std::memset(slotBuf128, 0, 0x18u);
-		uint8_t* sel = slotBuf128 + 0x18u;
-		// +0x18+0x0A..+0x0B: unused/alignment bytes inside the 92-byte selection record.
-		sel[0x0Au] = 0u;
-		sel[0x0Bu] = 0u;
-		// +0x18+0x16..+0x18: equipment bonus effect IDs (0xFF = none), +0x19 padding.
-		sel[0x16u] = 0xFFu;
-		sel[0x17u] = 0xFFu;
-		sel[0x18u] = 0xFFu;
-		sel[0x19u] = 0u;
-		// +0x18+0x20..+0x3F: Mii / custom fighter display name & scratch bytes.
-		std::memset(sel + 0x20u, 0, 0x20u);
-		// +0x18+0x44..+0x5B (slot +0x5C..+0x73): UTF-16 nametag checked at 0x03013164.
-		std::memset(sel + 0x44u, 0, 0x18u);
-	}
-
-	// Canonicalizes LocalCssBlock residual regions outside the 8 slots and rule fields:
-	// - +0x400..+0x447: CSS auxiliary table (+0x404 read by sub_0301491c, copied by kVaSetTeamRules).
-	// - +0x45D..+0x45F, +0x464..+0x466, +0x46D..+0x46F: 24-byte rule-block padding bytes.
-	// - +0x490..+0x497: portIndex identity map {0..7} read by sub_02909bb4 -> MatchPlayerSetup +0x03.
-	// - +0x4AC..+0x4B3: GameState + 0x4AC session pad ID table.
-	inline void CanonicalizePreBuildCssRulePaddingAndPadTable(
-		uint8_t* cssBlock,
-		size_t blockSize,
-		const MatchSetup& setup) noexcept
-	{
-		if (!cssBlock || blockSize < 0x4B4u)
-			return;
-		std::memset(cssBlock + 0x400u, 0, 0x48u);
-		cssBlock[0x45Du] = 0u;
-		cssBlock[0x45Eu] = 0u;
-		cssBlock[0x45Fu] = 0u;
-		cssBlock[0x464u] = 0u;
-		cssBlock[0x465u] = 0u;
-		cssBlock[0x466u] = 0u;
-		cssBlock[0x46Du] = 0u;
-		cssBlock[0x46Eu] = 0u;
-		cssBlock[0x46Fu] = 0u;
-		for (uint32_t slot = 0u; slot < 8u; ++slot)
-		{
-			cssBlock[0x490u + slot] = static_cast<uint8_t>(slot);
-			const auto& p = setup.players[slot];
-			if (p.active && p.fighterId != 0xFFu && !p.isCpu && p.padSlot >= 0)
-				cssBlock[0x4ACu + slot] = static_cast<uint8_t>(p.padSlot);
-			else
-				cssBlock[0x4ACu + slot] = 0xFFu;
-		}
-	}
-
-	// Canonicalizes appState rule-slice padding & Special Smash tail bytes (+0x07..+0x08, +0x0E,
-	// +0x11..+0x1A) copied by sub_0301347c and sub_0301491c (into slot +0x8E -> sub_02ffab88/sub_02ffdac8).
-	inline void CanonicalizePreBuildAppStateTailBytes(uint8_t* appRuleBuf, size_t len) noexcept
-	{
-		if (!appRuleBuf)
-			return;
-		if (len > 0x07u) appRuleBuf[0x07u] = 0u;
-		if (len > 0x08u) appRuleBuf[0x08u] = 0u;
-		if (len > 0x0Eu) appRuleBuf[0x0Eu] = 0u;
-		for (size_t i = 0x11u; i < len && i < 0x1Bu; ++i)
-			appRuleBuf[i] = 0u;
-	}
-
-	// Canonicalizes MatchPlayerSetup[slot] (0x10472888 + slot * 0x3A0) port/slot identity,
-	// BE32 teamId (+0x0C..+0x0F, verified in USA v304 sub_03012d34 @ 0x03012ea0), and inactive slots
-	// without touching active slots' stockCount byte (+0x05, verified @ 0x03012e3c).
-	inline void CanonicalizePostBuildMatchPlayerSlotTeamAndInactive(
-		uint8_t* mpSlot,
-		size_t stride,
-		uint8_t slotIndex,
-		bool active,
-		bool isCpu,
-		bool teamBattle,
-		uint8_t teamId) noexcept
-	{
-		if (!mpSlot || stride < 0xE8u)
-			return;
-		mpSlot[0x03u] = slotIndex;
-		mpSlot[0x04u] = slotIndex;
-		mpSlot[0x0Au] = slotIndex;
-		const uint32_t effTeam = (active && teamBattle) ? static_cast<uint32_t>(teamId) : static_cast<uint32_t>(slotIndex);
-		mpSlot[0x0Cu] = static_cast<uint8_t>((effTeam >> 24u) & 0xFFu);
-		mpSlot[0x0Du] = static_cast<uint8_t>((effTeam >> 16u) & 0xFFu);
-		mpSlot[0x0Eu] = static_cast<uint8_t>((effTeam >> 8u) & 0xFFu);
-		mpSlot[0x0Fu] = static_cast<uint8_t>(effTeam & 0xFFu);
-		if (!active)
-		{
-			mpSlot[0x00u] = 0xFFu;
-			mpSlot[0x01u] = 0xFFu;
-			mpSlot[0x02u] = 2u; // Empty/Absent
-			mpSlot[0x05u] = 0u;
-			mpSlot[0x09u] = 0xFFu;
-			mpSlot[0x26u] = 120u; // Default KeyConfig
-			mpSlot[0x32u] = 0u;
-			mpSlot[0x33u] = 0u;
-			mpSlot[0xE6u] = 0u;
-			return;
-		}
-		mpSlot[0x02u] = isCpu ? 1u : 0u;
-	}
-
-	// ---- Post-Desync Session Teardown & Active Search Health Guard ----
-	struct PostDesyncSessionFlags
-	{
-		bool pairedCssPeerActive = false;
-		bool pairedCssLocalReady = false;
-		bool pairedCssRemoteReady = false;
-		bool directPeerConnected = false;
-		std::string directOpponentName;
-		std::string rankedOpponentName;
-		std::string pairedOpponentName;
-		bool hasActiveHandover = false;
-		bool hasPendingNetHandover = false;
-		bool pendingReenterStageSelectAfterCss = false;
-		bool pendingBo3NextGame = false;
-		bool pendingClearHandoverOnReturn = false;
-		bool roomLocalReady = false;
-		bool onlineCssLock = false;
-		bool desyncDetectedInGame = false;
-		int desyncCountdownFrames = 0;
-		uint32_t desyncRecoveryCount = 0u;
-		uint32_t pairedRematchCount = 0u;
-		uint8_t pairedLastStageId = 0xFFu;
-		bool charPickActive = false;
-		bool charPickMyLocked = false;
-		bool charPickPeerLocked = false;
-		bool inOnlineStageStrike = false;
-		bool pendingEnterStageSelect = false;
-		bool sssAnyonePicksActive = false;
-	};
-
-	inline void ResetPostDesyncSessionFlags(PostDesyncSessionFlags& s, bool clearHandover) noexcept
-	{
-		s.roomLocalReady = false;
-		s.desyncDetectedInGame = false;
-		s.desyncCountdownFrames = 0;
-		if (!clearHandover)
-			return;
-		s.pairedCssPeerActive = false;
-		s.pairedCssLocalReady = false;
-		s.pairedCssRemoteReady = false;
-		s.directPeerConnected = false;
-		s.directOpponentName.clear();
-		s.rankedOpponentName.clear();
-		s.pairedOpponentName.clear();
-		s.hasActiveHandover = false;
-		s.hasPendingNetHandover = false;
-		s.pendingReenterStageSelectAfterCss = false;
-		s.pendingBo3NextGame = false;
-		s.pendingClearHandoverOnReturn = false;
-		s.onlineCssLock = false;
-		s.desyncRecoveryCount = 0u;
-		s.pairedRematchCount = 0u;
-		s.pairedLastStageId = 0xFFu;
-		s.charPickActive = false;
-		s.charPickMyLocked = false;
-		s.charPickPeerLocked = false;
-		s.inOnlineStageStrike = false;
-		s.pendingEnterStageSelect = false;
-		s.sssAnyonePicksActive = false;
-	}
-
-	enum class ActiveSearchHealthAction : uint8_t
-	{
-		KeepSearching = 0,
-		AbortError = 1,
-		AbortUnexpectedIdle = 2,
-	};
-
-	inline constexpr uint64_t kUnexpectedIdleSearchGraceMs = 1500ull;
-
-	inline constexpr ActiveSearchHealthAction EvaluateActiveSearchHealth(
-		State curState,
-		bool deferredQueuePending,
-		BrawlOnlineCore::SearchState coreState,
-		uint64_t elapsedMs) noexcept
-	{
-		if (curState != State::Searching || deferredQueuePending)
-			return ActiveSearchHealthAction::KeepSearching;
-		if (coreState == BrawlOnlineCore::SearchState::ErrorEncountered)
-			return ActiveSearchHealthAction::AbortError;
-		if (coreState == BrawlOnlineCore::SearchState::Idle && elapsedMs >= kUnexpectedIdleSearchGraceMs)
-			return ActiveSearchHealthAction::AbortUnexpectedIdle;
-		return ActiveSearchHealthAction::KeepSearching;
 	}
 
 	// Shutdown / reset state on emulator exit.

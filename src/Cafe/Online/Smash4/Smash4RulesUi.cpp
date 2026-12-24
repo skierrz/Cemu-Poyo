@@ -1,8 +1,4 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
-#if defined(ENABLE_4GLORY_PLUGIN)
-#include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
-#include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
-#endif
 
 namespace Smash4Online::Detail
 {
@@ -231,8 +227,6 @@ namespace Smash4Online::Detail
 		wr.scoreDisplay = cfg.scoreDisplay;
 		wr.damageGauge = cfg.damageGauge;
 		wr.stockControl = cfg.stockControl;
-		wr.handicap = cfg.handicap;
-		wr.handicapMaxPercent = cfg.handicapMaxPercent;
 		// Update stage list and format BEFORE rules/bestOf so the first S4RR broadcast and any
 		// concurrent RoomSnapshot poll already see the authoritative stageChoice and stage pool.
 		if (pushStages)
@@ -476,12 +470,10 @@ namespace Smash4Online::Detail
 				g_roomRules = cfg;
 				g_cssMsbtRefreshPending = true;
 			}
-			// Reset repurposed rows so Customs/StageChoice never leak into matches,
-			// while preserving the active room's legal Handicap/Input-Buffer mode!
-			const uint8_t activeHcMode = GetActiveOnlineHandicapPolicy().handicapMode;
+			// Reset repurposed rows so Customs/Handicap/StageChoice never leak into matches!
 			for (const uint32_t off : { kAppRuleLiveOff, kAppRuleBackupOff })
 			{
-				WriteU8(kVaAppState + off + 0x03u, activeHcMode);
+				WriteU8(kVaAppState + off + 0x03u, 0u);
 				WriteU8(kVaAppState + off + 0x05u, 0u);
 				WriteU8(kVaAppState + off + 0x06u, 0u);
 			}
@@ -489,10 +481,9 @@ namespace Smash4Online::Detail
 		}
 		else
 		{
-			const uint8_t activeHcMode = GetActiveOnlineHandicapPolicy().handicapMode;
 			for (const uint32_t off : { kAppRuleLiveOff, kAppRuleBackupOff })
 			{
-				WriteU8(kVaAppState + off + 0x03u, activeHcMode);
+				WriteU8(kVaAppState + off + 0x03u, 0u);
 				WriteU8(kVaAppState + off + 0x05u, 0u);
 				WriteU8(kVaAppState + off + 0x06u, 0u);
 			}
@@ -783,54 +774,6 @@ namespace Smash4Online
 		PushRoomRulesToWire(fixed, true, true);
 	}
 
-	void SyncRoomGcTriggerFixPolicy() noexcept
-	{
-		bool inRoom = false;
-		std::optional<bool> roomToggle;
-		{
-			std::lock_guard lk(g_mtx);
-			inRoom = g_inRoomSessionMode;
-			roomToggle = g_roomGcTriggerFixToggle;
-		}
-#if defined(ENABLE_4GLORY_PLUGIN)
-		ForGloryOnline::Extensions::SyncEffectiveGcTriggerFixPolicy(inRoom, roomToggle);
-#else
-		(void)inRoom;
-		(void)roomToggle;
-#endif
-	}
-
-	void SetRoomGcTriggerFix(bool enabled)
-	{
-		{
-			std::lock_guard lk(g_mtx);
-			g_roomGcTriggerFixToggle = enabled;
-		}
-		SyncRoomGcTriggerFixPolicy();
-	}
-
-	bool IsRoomGcTriggerFixEnabled() noexcept
-	{
-		bool inRoom = false;
-		std::optional<bool> roomToggle;
-		{
-			std::lock_guard lk(g_mtx);
-			inRoom = g_inRoomSessionMode;
-			roomToggle = g_roomGcTriggerFixToggle;
-		}
-#if defined(ENABLE_4GLORY_PLUGIN)
-		if (Rollback::IsGuestTriggerPatchDetected())
-			return false;
-		if (!inRoom)
-			return Rollback::IsLocalGcTriggerFixEffective();
-		if (roomToggle.has_value())
-			return *roomToggle;
-		return ForGloryOnline::Extensions::GetDefaultRoomGcTriggerFixEnabled();
-#else
-		return inRoom && roomToggle.value_or(false);
-#endif
-	}
-
 	void CycleRoomRuleRow(int row, int delta)
 	{
 		int tab = 0;
@@ -840,17 +783,10 @@ namespace Smash4Online
 			tab = g_roomRulesTab;
 			cfg = g_roomRules;
 		}
-		if (tab == 5) // LOCAL tab: Input Delay 0..9f + Room GC Trigger Fix (always editable by host & guest!)
+		if (tab == 5) // LOCAL tab: Input Delay 0..9f (always editable by both host & guest!)
 		{
 			if (row == 0)
-			{
 				Rollback::SetUserInputDelay(std::clamp(Rollback::GetEffectiveInputDelay() + delta, 0, 9));
-			}
-			else if (row == 1)
-			{
-				SetRoomGcTriggerFix(!IsRoomGcTriggerFixEnabled());
-				g_pendingCssSfx.store(1u, std::memory_order_release);
-			}
 			return;
 		}
 		const auto rm = GetEffectiveRoomSnapshot();

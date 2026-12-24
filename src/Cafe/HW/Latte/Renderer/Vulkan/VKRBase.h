@@ -1,6 +1,5 @@
 #pragma once
 #include "Cafe/HW/Latte/ISA/LatteReg.h"
-#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanShaderObs.h"
 #include "util/math/vector2.h"
 
 class VKRMoveableRefCounterRef
@@ -196,7 +195,6 @@ public:
 	VkRenderPass m_renderPass{ VK_NULL_HANDLE };
 	VkFormat m_colorAttachmentFormat[Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS];
 	VkFormat m_depthAttachmentFormat;
-	sint32 m_colorAttachmentCount{ Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS };
 	uint64 m_hashForPipeline; // helper var. Holds hash of all the renderpass creation parameters (mainly the formats) that affect the pipeline state
 };
 
@@ -216,24 +214,13 @@ public:
 	~VKRObjectPipeline() override;
 
 	void SetPipeline(VkPipeline newPipeline);
-	void SetAsyncCompilePending(bool pending) noexcept { m_asyncCompilePending.store(pending, std::memory_order_relaxed); }
-	VkPipeline GetPipeline() const
-	{
-		const VkPipeline p = m_pipeline.load(std::memory_order_acquire);
-		if (p == VK_NULL_HANDLE) [[unlikely]]
-		{
-			if (m_asyncCompilePending.load(std::memory_order_relaxed))
-				VulkanShaderObs::RecordAsyncDrawSkip();
-		}
-		return p;
-	}
+	VkPipeline GetPipeline() const { return m_pipeline; }
 
 	VkDescriptorSetLayout m_vertexDSL = VK_NULL_HANDLE, m_pixelDSL = VK_NULL_HANDLE, m_geometryDSL = VK_NULL_HANDLE;
 	VkPipelineLayout m_pipelineLayout = VK_NULL_HANDLE;
 
 private:
-	std::atomic<VkPipeline> m_pipeline{ VK_NULL_HANDLE };
-	std::atomic<bool> m_asyncCompilePending{ false };
+	VkPipeline m_pipeline = VK_NULL_HANDLE;
 };
 
 class VKRObjectDescriptorSet : public VKRDestructibleObject

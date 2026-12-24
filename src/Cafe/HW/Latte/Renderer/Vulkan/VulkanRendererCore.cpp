@@ -12,7 +12,6 @@
 #include "Cafe/HW/Latte/Core/LatteIndices.h"
 #include "Cafe/HW/Latte/Core/LatteSoftware.h"
 #include "Cafe/HW/MMU/MMU.h"
-#include "Cafe/Online/OnlinePlugin.h"
 #include "imgui/imgui_impl_vulkan.h"
 #include "Cafe/GameProfile/GameProfile.h"
 #include "util/helpers/helpers.h"
@@ -217,16 +216,6 @@ bool VulkanRenderer::IsAsyncPipelineAllowed(uint32 numIndices)
 
 	if (fboExtend.width == 1600 && fboExtend.height == 1600)
 		return false; // Splatoon ink mechanics use 1600x1600 R8 and R8G8 framebuffers, this resolution is rare enough that we can just blacklist it globally
-
-	// One-shot offscreen Mii face-mask (FFLInitCharModelGPUStep, up to 1024x1024) and
-	// Battle % HUD 3D bust (MiiHudBust 0x029C7188) color RTTs must compile synchronously
-	// during the bounded Mii bake window so cold caches never bake headless HUDs or glitched faces.
-	// Strictly excludes TV (1280x720 / 1920x1080), DRC (854x480), and depth-only shadow maps.
-	if (currentFBO->calculateNumColorBuffers() > 0 &&
-	    fboExtend.width <= 1024 && fboExtend.height <= 1024 &&
-	    !(fboExtend.width == 854 && fboExtend.height == 480) &&
-	    OnlinePlugin::ShouldForceSyncPipelineCompile())
-		return false;
 
 	if (currentFBO->hasDepthBuffer())
 		return true; // aggressive filter but seems to work well so far

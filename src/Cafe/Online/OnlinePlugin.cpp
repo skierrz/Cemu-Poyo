@@ -239,12 +239,6 @@ namespace OnlinePlugin
 			p->RenderOverlay(windowWidth, windowHeight, fontSize);
 	}
 
-	float GetBottomRightReservedHeightPx(bool padView)
-	{
-		auto* p = g_active.load(std::memory_order_acquire);
-		return p ? p->GetBottomRightReservedHeightPx(padView) : 0.0f;
-	}
-
 	void ReleaseOverlayGpuResources()
 	{
 		if (auto* p = g_active.load(std::memory_order_acquire))

@@ -245,7 +245,6 @@ namespace Smash4Online::Detail
 	{
 		bool valid = false;
 		bool isTeamBattle = false;
-		bool isExactTie = false;
 		uint8_t numWinners = 0;
 		uint8_t winnerSlot = 0xFF;
 		uint8_t winnerTeam = 0xFF;
@@ -317,7 +316,6 @@ namespace Smash4Online::Detail
 	extern uint32_t g_baseSnapshotSeqSceneThis;
 	extern uint32_t g_baseSnapshotSceneMgrThis;
 	extern uint32_t g_baseSnapshotCssSceneThis;
-	extern bool g_baseSnapshotCssBuiltForRoom;
 	extern uint64_t g_cssEnteredBootFrame;
 	extern bool g_seenCssEnterState;
 	extern bool g_pendingBaseCapture;
@@ -355,7 +353,6 @@ namespace Smash4Online::Detail
 	void BeginBootJoinCurtainFadeOut() noexcept;
 	void ClearBootJoinCurtain() noexcept;
 	EffectiveHandicapPolicy GetActiveOnlineHandicapPolicy() noexcept;
-	bool GetActiveOnlineCustomMiiSize() noexcept;
 	extern std::atomic<int32_t> g_activeMenuViewId;
 	extern std::atomic<uint32_t> g_activeMenuViewVtbl;
 	extern std::atomic<uint32_t> g_wifiHiddenBtnMask;
@@ -565,7 +562,6 @@ namespace Smash4Online::Detail
 	extern int g_roomKickHoldFrames;
 	extern int g_roomKickHoldSlot;
 	extern RoomRulesConfig g_roomRules;
-	extern std::optional<bool> g_roomGcTriggerFixToggle;
 	extern int g_withFriendsCursor;
 	extern int g_roomRulesCursor;
 	extern int g_pingPopupCursor;
@@ -980,16 +976,11 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookLaunchMelee(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookOnSimStart(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookSetSlotKeyConfig(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
-	PoyoBridge::GuestHookAction HookOnEnterResult(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookUpdateResult(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookIsResultFinished(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCheckMatchEnd(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
-	PoyoBridge::GuestHookAction HookComputeRankings(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
-	PoyoBridge::GuestHookAction HookNeedsSuddenDeath(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookFinalizeWinner(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookOnMatchEnd(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
-	void ResetMatchEndGateLocked() noexcept;
-	void CommitConfirmedMatchResultIfReadyLocked(bool forceOnExit = false) noexcept;
 	PoyoBridge::GuestHookAction HookCheckLras(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookGetQuitState(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookOnExitResult(PoyoBridge::GuestHookContext&, void*) noexcept;
@@ -1000,8 +991,6 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookPauseUpdatePaused(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCanTakeSnapshot(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookPracticeUpdateMatchState(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
-	void EmitVulkanShaderMatchSummaryOnce() noexcept;
-	void EmitPostMatchTelemetryOnce(bool preMatchTimedOut = false) noexcept;
 	MatchSetup BuildSelfTestSetup();
 
 	// ---- Smash4InputRouter.cpp ----
@@ -1016,7 +1005,6 @@ namespace Smash4Online::Detail
 	bool IsSelfTestEnvSet();
 	bool IsGameplayRollbackEnvSet();
 	bool ResolveDefaultAutoSkipResults() noexcept;
-	void ClearMatchSessionHandoverStateLocked() noexcept;
 
 	// ---- Smash4PeerTransport.cpp ----
 	std::optional<std::string> ConfigureGameplayNetForActiveEngine(const BrawlOnlineCore::MatchHandover& ho, uint8_t gcMask);

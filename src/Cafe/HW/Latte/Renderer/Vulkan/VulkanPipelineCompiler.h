@@ -1,6 +1,5 @@
 #pragma once
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
-#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanGplCache.h"
 #include "VKRBase.h"
 
 class PipelineCompiler : public VKRMoveableRefCounter
@@ -10,21 +9,13 @@ private:
 	VkFormat GetVertexFormat(Latte::E_HWFMT format);
 	bool ConsumesBlendConstants(VkBlendFactor blendFactor);
 
-	void CreateDescriptorSetLayout(VulkanRenderer* vkRenderer, LatteDecompilerShader* shader, VkDescriptorSetLayout& layout, PipelineInfo* vkrPipelineInfo, GplDescriptorSetLayoutKey* outGplLayoutKey = nullptr);
+	void CreateDescriptorSetLayout(VulkanRenderer* vkRenderer, LatteDecompilerShader* shader, VkDescriptorSetLayout& layout, PipelineInfo* vkrPipelineInfo);
 
 private:
 
 	/* shader stages (requires compiled shader) */
 
 	RendererShaderVk* m_rectEmulationGS{};
-	uint64_t m_rectEmulationGsHashLo{ 0 };
-	uint64_t m_rectEmulationGsHashHi{ 0 };
-	GplDescriptorSetLayoutKey m_gplVertexLayout{};
-	GplDescriptorSetLayoutKey m_gplPixelLayout{};
-	GplDescriptorSetLayoutKey m_gplGeometryLayout{};
-	bool m_gplHasGeometryLayout{ false };
-	bool m_gplEligible{ false };
-	GplCompileRequest m_gplRequest{};
 
 	bool InitShaderStages(VulkanRenderer* vkRenderer, RendererShaderVk* vkVertexShader, RendererShaderVk* vkPixelShader, RendererShaderVk* vkGeometryShader);
 

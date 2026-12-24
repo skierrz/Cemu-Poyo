@@ -562,15 +562,8 @@ void GraphicPack2::ApplyPatchGroups(std::vector<PatchGroup*>& groups, const RPLM
 			return;
 		}
 	}
-	// Align and pad PatchGroup code caves to the CoW page granularity so mod code-cave
-	// pages never share a write-protected CoW page with adjacent host scratch caves.
-	// Uses 4 KiB on x86/x86_64 (up to 1,024 groups in the 4 MiB CODE_CAVE pool) and
-	// 16 KiB on ARM64 (e.g. Apple Silicon 16 KiB host pages, up to 256 groups).
-#if defined(__aarch64__) || defined(_M_ARM64)
+	// allocate code cave for every group (16 KiB aligned & padded for 4K x86 / 16K ARM64 CoW page isolation)
 	constexpr uint32 kCodeCavePageAlign = 16384u;
-#else
-	constexpr uint32 kCodeCavePageAlign = 4096u;
-#endif
 	for (auto patchGroup : groups)
 	{
 		if (patchGroup->codeCaveSize > 0)

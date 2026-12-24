@@ -364,7 +364,6 @@ namespace Smash4Online::Detail
 		mixU8(scoreDisplay ? 1u : 0u);
 		mixU8(damageGauge ? 1u : 0u);
 		mixU8(setup.customSpecialsEnabled ? 1u : 0u);
-		mixU8(setup.allowCustomMiiSize ? 1u : 0u);
 		mixU8(handicapMode);
 		mixU8(static_cast<uint8_t>(maxHandicapPct & 0xFFu));
 		mixU8(static_cast<uint8_t>((maxHandicapPct >> 8u) & 0xFFu));
@@ -470,13 +469,6 @@ namespace Smash4Online::Detail
 			WriteU8(r + 0x0Du, scoreDisplay ? 1u : 0u);
 			WriteU8(r + 0x0Fu, damageGauge ? 1u : 0u);
 			WriteU8(r + 0x10u, 0xFFu); // SD penalty -1
-			const size_t tailLen = (off == kAppRuleLiveOff) ? 0x1Bu : 0x18u;
-			if (IsGuestWritable(r, static_cast<uint32_t>(tailLen)))
-			{
-				uint8_t* rPtr = memory_getPointerFromVirtualOffset(r);
-				Rollback::EnsureWritable(rPtr, tailLen);
-				CanonicalizePreBuildAppStateTailBytes(rPtr, tailLen);
-			}
 		}
 		// Items (0=Off in competitive 1v1; room rules may override frequency)
 		WriteU8(kVaAppState + 0xE4u, itemFreq);
@@ -527,12 +519,6 @@ namespace Smash4Online::Detail
 		for (uint32_t slot = 0; slot < 8; ++slot)
 		{
 			const uint32_t sb = kVaCssSelectionBlock + slot * kCssSlotStride;
-			if (IsGuestWritable(sb, kCssSlotStride))
-			{
-				uint8_t* sbPtr = memory_getPointerFromVirtualOffset(sb);
-				Rollback::EnsureWritable(sbPtr, kCssSlotStride);
-				CanonicalizePreBuildCssSlotResidualBytes(sbPtr);
-			}
 			const auto& p = setup.players[slot];
 			if (p.active && p.fighterId != 0xFF)
 			{
@@ -649,12 +635,6 @@ namespace Smash4Online::Detail
 			writeStage12(sb + 0x74u);
 		}
 		writeStage12(kVaCssSelectionBlock + kCssStageBlockOff);
-		if (IsGuestWritable(kVaCssSelectionBlock, 0x4B4u))
-		{
-			uint8_t* cssPtr = memory_getPointerFromVirtualOffset(kVaCssSelectionBlock);
-			Rollback::EnsureWritable(cssPtr, 0x4B4u);
-			CanonicalizePreBuildCssRulePaddingAndPadTable(cssPtr, 0x4B4u, setup);
-		}
 
 		// 3. Seed Master PRNG (0x105759C0..0x105759CF) and deterministic BattleScene::OnSimStart
 		//    battleInitSeed in LocalCssBlock + 0x48C (0x1048C258) so BuildMatchFromCSS copies an
@@ -692,17 +672,9 @@ namespace Smash4Online::Detail
 		{
 			const auto& p = setup.players[slot];
 			const uint32_t mpBase = kVaMatchPlayerSetupBase + slot * kMatchPlayerSetupStride;
-			const bool isActive = (p.active && p.fighterId != 0xFFu);
-			if (IsGuestWritable(mpBase, kMatchPlayerSetupStride))
-			{
-				uint8_t* mpPtr = memory_getPointerFromVirtualOffset(mpBase);
-				Rollback::EnsureWritable(mpPtr, kMatchPlayerSetupStride);
-				CanonicalizePostBuildMatchPlayerSlotTeamAndInactive(
-					mpPtr, kMatchPlayerSetupStride, static_cast<uint8_t>(slot),
-					isActive, p.isCpu, setup.teamBattle, p.teamId);
-			}
-			if (!isActive)
+			if (!p.active || p.fighterId == 0xFF)
 				continue;
+			WriteU8(mpBase + 0x02u, p.isCpu ? 1u : 0u); // MatchPlayerSetup kind: 0=Human, 1=CPU, 2=Empty
 			WriteU8(mpBase + 0x05u, (style == 1u) ? setup.stockCount : 0u); // MatchPlayerSetup +0x05 = per-player stockCount (0=Time/Coin, >0=Stock)
 			WriteU8(mpBase + 0x06u, p.costumeId);
 			WriteU8(mpBase + 0x08u, p.costumeId);
@@ -806,14 +778,10 @@ namespace Smash4Online::Detail
 		// Re-seed Master PRNG right before MeleeScene consumes it in BattleScene::InitMatchAndSeed
 		Smash4Online::ReseedMatchPrngNow();
 		// MatchSetup base is 0x10470D30 (sub_02FFFF4C): +0x60=timeFrames, +0x64=stocks
-		cemuLog_log(LogType::Force, "[Smash4Online] MatchSetup post-build: stocks={} timeFrames={} teamBattle={} ruleMode={} mode={} bits0=0x{:08x} bits1=0x{:08x} teamW={} teams=[{},{},{},{}]",
+		cemuLog_log(LogType::Force, "[Smash4Online] MatchSetup post-build: stocks={} timeFrames={} teamBattle={} ruleMode={} mode={} bits0=0x{:08x} bits1=0x{:08x} teamW={}",
 			ReadBE32(0x10470D94u), ReadBE32(0x10470D90u), setup.teamBattle ? 1 : 0,
 			static_cast<unsigned>(ReadU8(kVaCssSelectionBlock + 0x45Bu)),
-			ReadBE32(0x10470D30u), ReadBE32(0x10470D44u), ReadBE32(0x10470D48u), ReadBE32(0x10470D88u),
-			ReadBE32(kVaMatchPlayerSetupBase + 0u * kMatchPlayerSetupStride + 0x0Cu),
-			ReadBE32(kVaMatchPlayerSetupBase + 1u * kMatchPlayerSetupStride + 0x0Cu),
-			ReadBE32(kVaMatchPlayerSetupBase + 2u * kMatchPlayerSetupStride + 0x0Cu),
-			ReadBE32(kVaMatchPlayerSetupBase + 3u * kMatchPlayerSetupStride + 0x0Cu));
+			ReadBE32(0x10470D30u), ReadBE32(0x10470D44u), ReadBE32(0x10470D48u), ReadBE32(0x10470D88u));
 	}
 
 	namespace
@@ -1323,7 +1291,6 @@ namespace Smash4Online::Detail
 		s.saltyRunback = false;
 		s.rankedMode = (!inRoom && ho.mode == BrawlOnlineCore::SearchMode::Ranked);
 		s.startNetSession = true;
-		s.allowCustomMiiSize = GetActiveOnlineCustomMiiSize();
 
 		const bool localIsGc = ResolveLocalIsGcForNetplay(
 			IsForGloryMode(),
@@ -1454,54 +1421,35 @@ namespace Smash4Online::Detail
 		if (!memory_isAddressRangeAccessible(kVaMatchResult, 0x28u))
 			return;
 
-		const uint8_t ruleMode = ReadU8(kVaMatchResult + smash4_online::match_end::kMatchResultRuleModeOff);
+		// Guard against premature result latching on TIME! ties entering Sudden Death:
+		// retail MeleeRule::SuddenDeathCheck (0x02FD59FC) writes MatchResult+0x127D4 = 7 on tie
+		// (normal/SD finish writes 8 at 0x02FD5D44 before MatchResult::FinalizeWinner 0x02FD5158).
 		const uint8_t endReason = memory_isAddressRangeAccessible(kVaMatchResult + 0x127D4u, 1u)
 			? ReadU8(kVaMatchResult + 0x127D4u)
 			: 0u;
+		if (endReason == 7u)
+		{
+			cemuLog_log(LogType::Force,
+				"[Smash4Online] MatchResult game={} deferring latch (Sudden Death tie endReason=7)", gameNum);
+			return;
+		}
 
 		MatchResultSummary mr{};
 		mr.valid = true;
 		mr.gameNumber = gameNum;
 		mr.isTeamBattle = (ReadU8(kVaMatchResult + 0x02u) != 0u);
 		mr.numWinners = ReadU8(kVaMatchResult + 0x12u);
-		const uint8_t numWinningTeams = ReadU8(kVaMatchResult + 0x13u);
 		mr.winnerSlot = ReadU8(kVaMatchResult + 0x22u);
 		mr.winnerTeam = ReadU8(kVaMatchResult + 0x23u);
 		mr.displayWinnerSlot = ReadU8(kVaMatchResult + 0x24u);
 		mr.lastPlaceSlot = ReadU8(kVaMatchResult + 0x25u);
 
-		const bool isCompetitiveExactTie = smash4_online::match_end::should_suppress_sudden_death(
-			/*is_online_match=*/true,
-			ruleMode == smash4_online::match_end::kRuleModeStock,
-			endReason == smash4_online::match_end::kEndReasonNoContest,
-			mr.isTeamBattle,
-			mr.numWinners,
-			numWinningTeams,
-			g_activeSetup.competitiveTiePolicy);
-
-		// Guard against premature result latching on non-competitive Sudden Death ties
-		// (when Sudden Death will actually run). Under competitive no-300%-SD policy,
-		// exact ties latch cleanly as isExactTie without entering 300% Sudden Death.
-		if (!isCompetitiveExactTie && endReason == 7u)
-		{
-			cemuLog_log(LogType::Force,
-				"[Smash4Online] MatchResult game={} deferring latch (Sudden Death tie endReason=7)", gameNum);
-			return;
-		}
-		if (!isCompetitiveExactTie && mr.numWinners != 1u && !mr.isTeamBattle && g_inMeleeScene.load(std::memory_order_acquire))
+		if (mr.numWinners != 1u && !mr.isTeamBattle && g_inMeleeScene.load(std::memory_order_acquire))
 		{
 			cemuLog_log(LogType::Force,
 				"[Smash4Online] MatchResult game={} deferring latch (non-unique numWinners={} while MeleeScene active)",
 				gameNum, mr.numWinners);
 			return;
-		}
-
-		if (isCompetitiveExactTie)
-		{
-			mr.isExactTie = true;
-			mr.winnerSlot = 0xFFu;
-			mr.winnerTeam = 0xFFu;
-			mr.displayWinnerSlot = 0xFFu;
 		}
 
 		for (uint32_t s = 0; s < 8u; ++s)
@@ -1526,12 +1474,12 @@ namespace Smash4Online::Detail
 				std::chrono::steady_clock::now().time_since_epoch()).count());
 		g_resultUpdateTicks = 0u;
 		g_gameEndSlowMoCompleted = false;
-		// Clear any race-latched disconnect / LRAS timers the instant a result latches.
+		// Clear any race-latched disconnect / LRAS timers the instant a non-Sudden-Death result latches.
 		g_peerDisconnectedLatched = false;
 		g_disconnectCountdownFrames = 0;
 		g_lrasHoldFrames = 0;
 
-		const bool validWinner = (!mr.isExactTie && mr.winnerSlot < 8u);
+		const bool validWinner = (mr.winnerSlot < 8u);
 		if (validWinner)
 			g_setWins[mr.winnerSlot]++;
 
@@ -1539,15 +1487,7 @@ namespace Smash4Online::Detail
 		g_pairedRematchState = PairedRematchState::Idle;
 		g_pendingClearHandoverOnReturn = true;
 
-		if (mr.isExactTie && g_activeSetup.rankedMode && BrawlOnlineCore::IsAvailable() && g_coreInited)
-		{
-			// Competitive exact tie in Ranked: do not award a set point or Elo change;
-			// replay the current game cleanly without entering Wii U's 300% Sudden Death.
-			BrawlOnlineCore::StageSetupOnGameNotCounted();
-			g_pendingBo3NextGame = true;
-			g_pendingClearHandoverOnReturn = false;
-		}
-		else if (g_activeSetup.rankedMode && validWinner && BrawlOnlineCore::IsAvailable() && g_coreInited)
+		if (g_activeSetup.rankedMode && validWinner && BrawlOnlineCore::IsAvailable() && g_coreInited)
 		{
 			BrawlOnlineCore::ReportedGameResult rep{};
 			rep.end = 0u;
@@ -1626,8 +1566,8 @@ namespace Smash4Online::Detail
 			TransitionPhaseLocked(MatchLifecyclePhase::MatchEndedPendingExit, exitDisp);
 
 		cemuLog_log(LogType::Force,
-			"[Smash4Online] MatchResult game={} winnerSlot={} exactTie={} teams={} numWinners={} setWins=[{},{}] ranked={} bo3Next={} stayPaired={} stage={}",
-			gameNum, mr.winnerSlot, mr.isExactTie ? 1 : 0, mr.isTeamBattle ? 1 : 0, mr.numWinners,
+			"[Smash4Online] MatchResult game={} winnerSlot={} teams={} numWinners={} setWins=[{},{}] ranked={} bo3Next={} stayPaired={} stage={}",
+			gameNum, mr.winnerSlot, mr.isTeamBattle ? 1 : 0, mr.numWinners,
 			g_setWins[0], g_setWins[1], g_activeSetup.rankedMode ? 1 : 0,
 			g_pendingBo3NextGame ? 1 : 0, stayPaired ? 1 : 0, g_activeSetup.stageId);
 	}

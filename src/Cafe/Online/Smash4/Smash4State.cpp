@@ -120,7 +120,6 @@ namespace Smash4Online::Detail
 	uint32_t g_baseSnapshotSeqSceneThis = 0;
 	uint32_t g_baseSnapshotSceneMgrThis = 0;
 	uint32_t g_baseSnapshotCssSceneThis = 0;
-	bool g_baseSnapshotCssBuiltForRoom = false;
 	uint64_t g_cssEnteredBootFrame = 0;
 	bool g_seenCssEnterState = false;
 	bool g_pendingBaseCapture = false;
@@ -214,25 +213,6 @@ namespace Smash4Online::Detail
 			return { 0u, 0u };
 		}
 		return ResolveEffectiveHandicapPolicy(searchMode, /*inRoom=*/false, modAllows, modMaxPct);
-	}
-
-	bool GetActiveOnlineCustomMiiSize() noexcept
-	{
-		bool inRoom = false;
-		bool hasRoomOverride = false;
-		bool roomCustomMiiSize = false;
-		{
-			std::lock_guard lk(g_mtx);
-			inRoom = g_inRoomSessionMode;
-			hasRoomOverride = g_roomRules.hasCustomMiiSizeOverride;
-			roomCustomMiiSize = g_roomRules.customMiiSize;
-		}
-		bool modDefault = false;
-#if defined(ENABLE_4GLORY_PLUGIN)
-		if (IsForGloryMode())
-			modDefault = ForGloryOnline::Extensions::GetDefaultOnlineCustomMiiSize();
-#endif
-		return ResolveOnlineCustomMiiSize(modDefault, inRoom, hasRoomOverride, roomCustomMiiSize);
 	}
 	std::atomic<int32_t> g_activeMenuViewId{ -1 };
 	std::atomic<uint32_t> g_activeMenuViewVtbl{ 0u };
@@ -484,7 +464,6 @@ namespace Smash4Online::Detail
 	int g_roomKickHoldFrames = 0;
 	int g_roomKickHoldSlot = -1;
 	RoomRulesConfig g_roomRules{};
-	std::optional<bool> g_roomGcTriggerFixToggle{};
 	int g_withFriendsCursor = 0;
 	int g_roomRulesCursor = 0;
 	int g_pingPopupCursor = 1;
@@ -763,15 +742,9 @@ namespace Smash4Online
 
 	bool ShouldForceSyncPipelineCompile() noexcept
 	{
-		// Keep upstream Cemu-Poyo async Vulkan pipeline compilation enabled across CSS and
-		// gameplay; only compile tiny <=1024x1024 offscreen color RTTs synchronously during
-		// the bounded 2.5s Mii face/HUD bust bake window (FFLInitCharModel{CPU,GPU}Step and
-		// MiiHudBust 0x029C7188) so one-shot Mii portraits and faces never drop draws.
-#if defined(ENABLE_4GLORY_PLUGIN)
-		return ForGloryOnline::Extensions::IsMiiOffscreenBakeWindowActive();
-#else
+		// Keep upstream Cemu-Poyo async Vulkan pipeline compilation enabled everywhere
+		// so cold shader caches never block the Latte thread at 0 FPS or cause 30s handshake timeouts.
 		return false;
-#endif
 	}
 
 	const std::vector<StageCatalogEntry>& GetStageCatalog()

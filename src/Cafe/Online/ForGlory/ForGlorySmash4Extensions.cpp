@@ -571,20 +571,6 @@ namespace ForGloryOnline::Extensions
 			std::vector<uint8_t> m_hdb;
 		};
 
-		// Observe-only hook (always kRunOriginal) for one-shot Mii offscreen GPU bakes
-		// (MiiHudBust 0x029C7188, and FFLInitCharModel{CPU,GPU}Step if MiiTrophyFFL wasn't armed)
-		// so Vulkan compiles <=1024x1024 Mii color RTT pipelines synchronously without dropping draws.
-		smash4_online::HookAction HookObserveMiiBakeActivity(smash4_online::GuestCallContext&, void*) noexcept
-		{
-			NotifyMiiOffscreenBakeActivity();
-			return smash4_online::HookAction::kRunOriginal;
-		}
-
-		void OnMiiTrophyBakeActivity(void*) noexcept
-		{
-			NotifyMiiOffscreenBakeActivity();
-		}
-
 		// Clean-room fallback for FFLGetAdditionalInfo (USA v304 0x0377DC00) when native FFLManager
 		// (*(be32*)0x1044D348) is NULL (no Nintendo FFLRes*.dat in mlc01) and dataSource == 4 (BUFFER).
 		// Delegates untouched to native nn_ffl whenever FFLManager != 0.
@@ -638,7 +624,6 @@ namespace ForGloryOnline::Extensions
 			std::atomic<bool> armed{ false };
 			std::atomic<bool> pendingGpuRelease{ false };
 			std::atomic<bool> hasNativeFflRes{ false };
-			std::atomic<uint64_t> miiOffscreenBakeUntilMs{ 0u };
 			std::mutex rankedSssMtx;
 			std::mutex rankedSssOverlayMtx;
 			RankedSssStageDecidedFn stageDecidedCb = nullptr;
@@ -883,25 +868,34 @@ namespace ForGloryOnline::Extensions
 		}
 		bool HasGuestTriggerPatchApplied(const ExtensionsHost& host, uint32_t& outVa, uint32_t& outLiveWord, uint32_t& outVanillaWord) noexcept
 		{
-			// Mod-agnostic auto-yield: if ANY guest .asm mod (including Sm4shGccTriggers_v304,
-			// Project 4, or 4xM dev HardPress/LightShield) patches Smash 4's native PadGc/BattleMapper
-			// trigger hooks, yield BOTH full host trigger-click synthesis AND digital-click pass-through
-			// so the mod receives 100% raw digital/analog inputs.
-			return DetectGuestTriggerPatchWithReader(
-				[&host](uint32_t va, uint32_t& outWord) noexcept -> bool {
-					if (!host.is_accessible(va, 4u))
-						return false;
-					outWord = memory_readU32(va);
-					return true;
-				},
-				outVa, outLiveWord, outVanillaWord);
+			// Mod-agnostic auto-yield: if ANY guest .asm mod (including Sm4shGccTriggers_v304 or
+			// 4xM HardPress/LightShield) patches Smash 4's native PadGc/BattleMapper trigger hooks,
+			// yield host trigger-click synthesis so the mod receives raw digital/analog inputs.
+			static constexpr std::array<std::pair<uint32_t, uint32_t>, 6> kVanillaTriggerHookWords = {{
+				{ 0x030B8F08u, 0x9421FFB8u },
+				{ 0x03458680u, 0x2C030000u },
+				{ 0x02E71774u, 0x9421FF90u },
+				{ 0x03458C34u, 0x915F0000u }, // Sm4shGccTriggers_v304 PadGc::update store
+				{ 0x030B8F60u, 0x8183007Cu }, // Sm4shGccTriggers_v304 sub_030B8F08 mapper check
+				{ 0x030B7724u, 0x811A0000u }, // Sm4shGccTriggers_v304 sub_030B76E8 gc map enter
+			}};
+			for (const auto& [va, vanillaWord] : kVanillaTriggerHookWords)
+			{
+				if (host.is_accessible(va, 4u))
+				{
+					const uint32_t liveWord = memory_readU32(va);
+					if (liveWord != vanillaWord)
+					{
+						outVa = va;
+						outLiveWord = liveWord;
+						outVanillaWord = vanillaWord;
+						return true;
+					}
+				}
+			}
+			return false;
 		}
 	} // namespace
-
-	const std::array<VanillaTriggerHookSite, 11>& GetVanillaTriggerHookSites() noexcept
-	{
-		return kVanillaTriggerHookSites;
-	}
 
 	std::array<uint8_t, 32> ResolveActiveManifestSha256() noexcept
 	{
@@ -913,40 +907,16 @@ namespace ForGloryOnline::Extensions
 		auto& st = State();
 		if (!st.armed.load(std::memory_order_acquire))
 			return;
-		if (Rollback::IsGuestTriggerPatchDetected())
+		if (!Rollback::IsLocalGcTriggerFixEffective())
 			return;
 		uint32_t va = 0u, liveWord = 0u, vanillaWord = 0u;
 		if (HasGuestTriggerPatchApplied(st.host, va, liveWord, vanillaWord))
 		{
-			Rollback::SetGuestTriggerPatchDetected(true);
 			Rollback::SetLocalGcTriggerFixPolicy(false, Rollback::GetLocalGcTriggerFixThreshold());
 			cemuLog_log(LogType::Force,
-				"[ForGlory:Ext] Guest mod patches trigger hook (VA=0x{:08x} word=0x{:08x} != 0x{:08x}) -> auto-yielding host GC trigger-click synthesis & digital-click pass-through",
+				"[ForGlory:Ext] Guest mod patches trigger hook (VA=0x{:08x} word=0x{:08x} != 0x{:08x}) -> auto-yielding host GC trigger-click synthesis",
 				va, liveWord, vanillaWord);
 		}
-	}
-
-	bool GetDefaultRoomGcTriggerFixEnabled() noexcept
-	{
-		const auto manifest = CoreBackend::GetActiveManifestSha256();
-		return smash4_online::is_canonical_listed_mod_manifest(manifest);
-	}
-
-	void SyncEffectiveGcTriggerFixPolicy(bool inRoom, std::optional<bool> roomUserToggle) noexcept
-	{
-		auto& st = State();
-		const bool armed = st.armed.load(std::memory_order_acquire);
-		if (armed)
-			RefreshGcTriggerFixAutoYield();
-		const auto manifest = CoreBackend::GetActiveManifestSha256();
-		const bool guestPatched = Rollback::IsGuestTriggerPatchDetected();
-		const auto gcPol = smash4_online::resolve_room_gc_trigger_fix_policy(
-			manifest,
-			inRoom,
-			roomUserToggle,
-			guestPatched,
-			armed ? &st.host : nullptr);
-		Rollback::SetLocalGcTriggerFixPolicy(gcPol.effective_enabled, gcPol.threshold);
 	}
 
 	void OnTitleLoaded(const std::filesystem::path& onlineDir)
@@ -963,21 +933,21 @@ namespace ForGloryOnline::Extensions
 			return;
 		}
 
-		// Configure GC Trigger Fix policy (OFF on Vanilla outside Rooms, auto-enabled on canonical 4xM)
-		// and unconditionally probe guest cross_f.rpx trigger hooks so Project 4 / 4xM dev auto-yields
-		// BOTH full gcTriggerFix AND digital-click-only pass-through!
-		uint32_t va = 0u, liveWord = 0u, vanillaWord = 0u;
-		const bool guestPatched = HasGuestTriggerPatchApplied(st.host, va, liveWord, vanillaWord);
-		Rollback::SetGuestTriggerPatchDetected(guestPatched);
-		if (guestPatched)
+		// Configure GC Trigger Fix hard-lock policy (OFF on Vanilla, auto-enabled on verified non-Vanilla mods).
+		const auto gcPol = smash4_online::resolve_gc_trigger_fix_policy(manifest, std::nullopt, &st.host);
+		bool effectiveGcTriggerFix = gcPol.effective_enabled;
+		if (effectiveGcTriggerFix)
 		{
-			cemuLog_log(LogType::Force,
-				"[ForGlory:Ext] Guest mod patches trigger hook (VA=0x{:08x} word=0x{:08x} != 0x{:08x}) -> auto-yielding host GC trigger-click synthesis & digital-click pass-through",
-				va, liveWord, vanillaWord);
+			uint32_t va = 0u, liveWord = 0u, vanillaWord = 0u;
+			if (HasGuestTriggerPatchApplied(st.host, va, liveWord, vanillaWord))
+			{
+				effectiveGcTriggerFix = false;
+				cemuLog_log(LogType::Force,
+					"[ForGlory:Ext] Guest mod patches trigger hook (VA=0x{:08x} word=0x{:08x} != 0x{:08x}) -> auto-yielding host GC trigger-click synthesis",
+					va, liveWord, vanillaWord);
+			}
 		}
-		const auto gcPol = smash4_online::resolve_room_gc_trigger_fix_policy(
-			manifest, /*is_in_room=*/false, std::nullopt, guestPatched, &st.host);
-		Rollback::SetLocalGcTriggerFixPolicy(gcPol.effective_enabled, gcPol.threshold);
+		Rollback::SetLocalGcTriggerFixPolicy(effectiveGcTriggerFix, gcPol.threshold);
 
 		// Wire SaveUnlockPlugin + ModRulesetPlugin (Option 2: 4xM 4-stock / 8-min + legal random stage mask).
 		st.saveUnlock.refresh_from_env();
@@ -1038,46 +1008,13 @@ namespace ForGloryOnline::Extensions
 
 		// Install game-native Smash 4 Trophy Mii FFL fallback (11 sig4-verified hooks strictly gated
 		// on *(be32*)0x1044D348 == 0; yields untouched to native nn_ffl whenever NAND FFLRes*.dat exists).
-		// Always arm the lock-free Mii offscreen bake window observer for BOTH native nn_ffl and fallback.
 		{
-			st.miiOffscreenBakeUntilMs.store(0u, std::memory_order_release);
-			st.miiTrophyFallback.set_mii_bake_activity_callback(&OnMiiTrophyBakeActivity, nullptr);
 			std::string trophyErr;
 			const bool trophyOk = st.miiTrophyFallback.install_hooks(&trophyErr);
 			cemuLog_log(LogType::Force,
 				"[ForGlory:Ext] MiiTrophyFFL fallback: armed={} detail={}",
 				trophyOk ? 1 : 0,
 				trophyOk ? "ready (3 official Trophy heads from /vol/content)" : trophyErr);
-			if (st.host.verify_sig4(smash4_online::mii_trophy::kVaMiiHudBust,
-			                        smash4_online::mii_trophy::kSigMiiHudBust))
-			{
-				(void)st.host.register_hook(
-					smash4_online::mii_trophy::kVaMiiHudBust,
-					&HookObserveMiiBakeActivity,
-					nullptr,
-					smash4_online::kHookFlagLeaf);
-			}
-			if (!trophyOk)
-			{
-				if (st.host.verify_sig4(smash4_online::mii_trophy::kVaFflInitCharModelCpuStep,
-				                        smash4_online::mii_trophy::kSigFflInitCharModelCpuStep))
-				{
-					(void)st.host.register_hook(
-						smash4_online::mii_trophy::kVaFflInitCharModelCpuStep,
-						&HookObserveMiiBakeActivity,
-						nullptr,
-						smash4_online::kHookFlagLeaf);
-				}
-				if (st.host.verify_sig4(smash4_online::mii_trophy::kVaFflInitCharModelGpuStep,
-				                        smash4_online::mii_trophy::kSigFflInitCharModelGpuStep))
-				{
-					(void)st.host.register_hook(
-						smash4_online::mii_trophy::kVaFflInitCharModelGpuStep,
-						&HookObserveMiiBakeActivity,
-						nullptr,
-						smash4_online::kHookFlagLeaf);
-				}
-			}
 		}
 
 		// Resolve local/offline input delay policy (0..6f, default 0f when disabled, Match Online Delay parity).
@@ -1115,8 +1052,8 @@ namespace ForGloryOnline::Extensions
 
 		st.armed.store(true, std::memory_order_release);
 		cemuLog_log(LogType::Force,
-			"[ForGlory:Ext] Armed SaveUnlockPlugin + ModRulesetPlugin({}) + RankedSssPlugin(hooks={}) (gcTriggerFix={}, offlineDelay={}f)",
-			st.modRuleset.format_log_summary(), rankedSssHooksOk ? 1 : 0, gcPol.effective_enabled ? 1 : 0, GetEffectiveOfflineInputDelayFrames());
+			"[ForGlory:Ext] Armed SaveUnlockPlugin + ModRulesetPlugin(active={}) + RankedSssPlugin(hooks={}) (gcTriggerFix={}, offlineDelay={}f)",
+			modRulesActive ? 1 : 0, rankedSssHooksOk ? 1 : 0, gcPol.effective_enabled ? 1 : 0, GetEffectiveOfflineInputDelayFrames());
 	}
 
 	void Shutdown()
@@ -1155,12 +1092,9 @@ namespace ForGloryOnline::Extensions
 		// defer GPU texture release to ReleaseOverlayGpuResources() on the render thread.
 		st.host.OverlayHost().RequestDeferredReleaseAll();
 		st.pendingGpuRelease.store(true, std::memory_order_release);
-		st.miiOffscreenBakeUntilMs.store(0u, std::memory_order_release);
-		st.miiTrophyFallback.set_mii_bake_activity_callback(nullptr, nullptr);
 		st.miiTrophyFallback.shutdown();
 		st.modRuleset.uninstall_hooks();
 		st.host.UnregisterAllHooks();
-		Rollback::SetGuestTriggerPatchDetected(false);
 		{
 			std::lock_guard lk(st.saveRestoreMtx);
 			st.pendingSaveRestores.clear();
@@ -1179,14 +1113,7 @@ namespace ForGloryOnline::Extensions
 		if (!st.armed.load(std::memory_order_acquire))
 			return;
 		st.saveUnlock.on_scene_change(sceneName);
-		const uint32_t beforeApply = st.modRuleset.apply_count();
 		st.modRuleset.on_scene_change(sceneName);
-		if (st.modRuleset.apply_count() != beforeApply)
-		{
-			cemuLog_log(LogType::Force,
-				"[ForGlory:Ext] ModRulesetPlugin applied ({})",
-				st.modRuleset.format_log_summary());
-		}
 	}
 
 	smash4_online::Wave1QueueGatePolicy GetWave1QueueGatePolicy() noexcept
@@ -1245,31 +1172,11 @@ namespace ForGloryOnline::Extensions
 		outMaxHandicapPct = cfg.max_handicap_pct;
 	}
 
-	bool GetDefaultOnlineCustomMiiSize() noexcept
-	{
-		auto& st = State();
-		if (!st.armed.load(std::memory_order_acquire))
-			return false;
-		const auto cfg = st.modRuleset.config();
-		if (!st.modRuleset.is_overlay_active() && cfg.mod_key == "vanilla")
-			return false;
-		return cfg.custom_mii_size;
-	}
-
 	void SetModRulesetSuspendedForOnlineRoom(bool suspended) noexcept
 	{
 		auto& st = State();
-		if (!st.armed.load(std::memory_order_acquire))
-			return;
-		const bool prev = st.modRuleset.is_suspended_for_online_room();
-		st.modRuleset.set_suspended_for_online_room(suspended);
-		if (prev != suspended)
-		{
-			cemuLog_log(LogType::Force,
-				"[ForGlory:Ext] ModRulesetPlugin {} ({})",
-				suspended ? "suspended" : "resumed",
-				st.modRuleset.format_log_summary());
-		}
+		if (st.armed.load(std::memory_order_acquire))
+			st.modRuleset.set_suspended_for_online_room(suspended);
 	}
 
 	void OnSaveDataRead(uint64_t filePos, const uint8_t* data, size_t len)
@@ -1711,35 +1618,6 @@ namespace ForGloryOnline::Extensions
 		return snap.is_local_turn;
 	}
 
-	int GetRankedSssLocalSlot() noexcept
-	{
-		auto& st = State();
-		if (!st.armed.load(std::memory_order_acquire))
-			return -1;
-		std::lock_guard lk(st.rankedSssMtx);
-		if (!st.rankedSss.is_active())
-			return -1;
-		if (st.teams2v2Plan.valid)
-			return static_cast<int>(st.teams2v2LocalSlot);
-		return static_cast<int>(st.rankedSss.current_snapshot().local_side);
-	}
-
-	int GetRankedSssActiveTurnSlot() noexcept
-	{
-		auto& st = State();
-		if (!st.armed.load(std::memory_order_acquire))
-			return -1;
-		std::lock_guard lk(st.rankedSssMtx);
-		if (!st.rankedSss.is_active())
-			return -1;
-		const auto snap = st.rankedSss.current_snapshot();
-		if (!snap.active || snap.stage_locked || snap.active_turn_side > 1u)
-			return -1;
-		if (st.teams2v2Plan.valid)
-			return static_cast<int>(st.teams2v2Plan.CaptainSlotForSide(snap.active_turn_side));
-		return static_cast<int>(snap.active_turn_side);
-	}
-
 	std::string FormatRankedSss2v2StatusLine() noexcept
 	{
 		auto& st = State();
@@ -1808,134 +1686,46 @@ namespace ForGloryOnline::Extensions
 		return true;
 	}
 
-	bool ApplyRemoteRankedSss2v2Action(uint8_t actorSlot, uint16_t stageId, bool isOmega)
-	{
-		auto& st = State();
-		if (!st.armed.load(std::memory_order_acquire))
-			return false;
-		RankedSssStageDecidedFn decidedCb = nullptr;
-		uint16_t decidedStage = smash4_online::stage_strike::kInvalidStageId;
-		uint8_t decidedForm = smash4_online::stage_strike::kStageFormNormal;
-		bool applied = false;
-		{
-			std::lock_guard lk(st.rankedSssMtx);
-			if (!st.teams2v2Plan.valid || !st.rankedSss.is_active())
-				return false;
-			const auto before = st.rankedSss.current_snapshot();
-			if (!before.active || before.stage_locked || before.active_turn_side > 1u)
-				return false;
-			if (!st.teams2v2Plan.CanSlotActForSide(static_cast<int>(actorSlot), before.active_turn_side))
-				return false;
-
-			bool effOmega = isOmega;
-			bool hasNormal = false;
-			bool hasOmega = false;
-			for (const auto& t : before.tiles)
-			{
-				if (t.ui_stage_id == stageId || t.stage_id == stageId)
-				{
-					if (t.is_omega) hasOmega = true;
-					else hasNormal = true;
-				}
-			}
-			if (hasOmega && !hasNormal)
-				effOmega = true;
-			else if (!before.allow_omega_fd_alias && !hasOmega)
-				effOmega = false;
-
-			const uint64_t nowMs = st.host.monotonic_now_ms();
-			auto& strike = st.rankedSss.strike_state();
-			smash4_online::stage_strike::StrikeRejectReason res =
-				smash4_online::stage_strike::StrikeRejectReason::kWrongPhase;
-			if (before.phase == smash4_online::stage_strike::StageStrikePhase::kGame1StarterStrike)
-				res = strike.submit_strike_for_slot(actorSlot, before.active_turn_side, stageId, nowMs, effOmega);
-			else if (before.phase == smash4_online::stage_strike::StageStrikePhase::kGame2PlusWinnerBan)
-				res = strike.submit_ban_for_slot(actorSlot, before.active_turn_side, stageId, nowMs, effOmega);
-			else if (before.phase == smash4_online::stage_strike::StageStrikePhase::kGame2PlusLoserPick)
-				res = strike.submit_pick_for_slot(actorSlot, before.active_turn_side, stageId, effOmega, nowMs);
-
-			if (res == smash4_online::stage_strike::StrikeRejectReason::kOk)
-			{
-				applied = true;
-				st.rankedSss.notify_state_changed();
-				const auto after = st.rankedSss.current_snapshot();
-				st.sssReportedStruckMask |= after.struck_mask;
-				st.sssReportedBannedMask |= after.banned_mask;
-				if (after.stage_locked)
-					st.sssReportedStageLocked = true;
-				if (after.stage_locked && after.decided_stage_id != smash4_online::stage_strike::kInvalidStageId)
-				{
-					decidedCb = st.stageDecidedCb;
-					decidedStage = after.decided_stage_id;
-					decidedForm = after.decided_stage_form;
-				}
-			}
-		}
-		if (applied && decidedCb && decidedStage != smash4_online::stage_strike::kInvalidStageId)
-			decidedCb(decidedStage, decidedForm);
-		return applied;
-	}
-
 	bool ApplyRemoteRankedSss2v2Sync(const Teams2v2StageSyncPacket& pkt)
 	{
 		auto& st = State();
 		if (!st.armed.load(std::memory_order_acquire) || (pkt.flags & kTeams2v2SyncFlagIs2v2) == 0u)
 			return false;
-		RankedSssStageDecidedFn decidedCb = nullptr;
-		uint16_t decidedStage = smash4_online::stage_strike::kInvalidStageId;
-		uint8_t decidedForm = smash4_online::stage_strike::kStageFormNormal;
-		bool applied = false;
-		{
-			std::lock_guard lk(st.rankedSssMtx);
-			if (!st.teams2v2Plan.valid || !st.rankedSss.is_active())
-				return false;
-			if (pkt.captainSlots != st.teams2v2Plan.captainSlot)
-				return false;
-			if (pkt.actionSequence != 0u && pkt.actionSequence <= st.teams2v2LastRxSeq)
-				return false;
-			const auto snap = st.rankedSss.current_snapshot();
-			if (!snap.active || snap.stage_locked || snap.game_number != pkt.gameNumber)
-				return false;
-			if (pkt.actorSide != snap.active_turn_side)
-				return false;
-			if (!st.teams2v2Plan.CanSlotActForSide(static_cast<int>(pkt.actorSlot), pkt.actorSide))
-				return false;
+		std::lock_guard lk(st.rankedSssMtx);
+		if (!st.teams2v2Plan.valid || !st.rankedSss.is_active())
+			return false;
+		if (pkt.captainSlots != st.teams2v2Plan.captainSlot)
+			return false;
+		if (pkt.actionSequence != 0u && pkt.actionSequence <= st.teams2v2LastRxSeq)
+			return false;
+		const auto snap = st.rankedSss.current_snapshot();
+		if (!snap.active || snap.stage_locked || snap.game_number != pkt.gameNumber)
+			return false;
+		if (pkt.actorSide != snap.active_turn_side)
+			return false;
+		if (!st.teams2v2Plan.CanSlotActForSide(static_cast<int>(pkt.actorSlot), pkt.actorSide))
+			return false;
 
-			const uint64_t nowMs = st.host.monotonic_now_ms();
-			const bool isOmega = (pkt.flags & kTeams2v2SyncFlagIsOmega) != 0u;
-			const bool isPick = (pkt.flags & kTeams2v2SyncFlagIsPick) != 0u;
-			const bool isBan = (pkt.flags & kTeams2v2SyncFlagIsBan) != 0u;
-			auto& strike = st.rankedSss.strike_state();
-			smash4_online::stage_strike::StrikeRejectReason res =
-				smash4_online::stage_strike::StrikeRejectReason::kWrongPhase;
-			if (isPick || snap.phase == smash4_online::stage_strike::StageStrikePhase::kGame2PlusLoserPick)
-				res = strike.submit_pick_for_slot(pkt.actorSlot, pkt.actorSide, pkt.stageId, isOmega, nowMs);
-			else if (isBan || snap.phase == smash4_online::stage_strike::StageStrikePhase::kGame2PlusWinnerBan)
-				res = strike.submit_ban_for_slot(pkt.actorSlot, pkt.actorSide, pkt.stageId, nowMs, isOmega);
-			else
-				res = strike.submit_strike_for_slot(pkt.actorSlot, pkt.actorSide, pkt.stageId, nowMs, isOmega);
-			if (res != smash4_online::stage_strike::StrikeRejectReason::kOk)
-				return false;
+		const uint64_t nowMs = st.host.monotonic_now_ms();
+		const bool isOmega = (pkt.flags & kTeams2v2SyncFlagIsOmega) != 0u;
+		const bool isPick = (pkt.flags & kTeams2v2SyncFlagIsPick) != 0u;
+		const bool isBan = (pkt.flags & kTeams2v2SyncFlagIsBan) != 0u;
+		auto& strike = st.rankedSss.strike_state();
+		smash4_online::stage_strike::StrikeRejectReason res =
+			smash4_online::stage_strike::StrikeRejectReason::kWrongPhase;
+		if (isPick || snap.phase == smash4_online::stage_strike::StageStrikePhase::kGame2PlusLoserPick)
+			res = strike.submit_pick_for_slot(pkt.actorSlot, pkt.actorSide, pkt.stageId, isOmega, nowMs);
+		else if (isBan || snap.phase == smash4_online::stage_strike::StageStrikePhase::kGame2PlusWinnerBan)
+			res = strike.submit_ban_for_slot(pkt.actorSlot, pkt.actorSide, pkt.stageId, nowMs, isOmega);
+		else
+			res = strike.submit_strike_for_slot(pkt.actorSlot, pkt.actorSide, pkt.stageId, nowMs, isOmega);
+		if (res != smash4_online::stage_strike::StrikeRejectReason::kOk)
+			return false;
 
-			applied = true;
-			st.rankedSss.notify_state_changed();
-			st.teams2v2LastRxSeq = pkt.actionSequence;
-			const auto after = st.rankedSss.current_snapshot();
-			st.sssReportedStruckMask |= after.struck_mask;
-			st.sssReportedBannedMask |= after.banned_mask;
-			if (after.stage_locked)
-				st.sssReportedStageLocked = true;
-			if (after.stage_locked && after.decided_stage_id != smash4_online::stage_strike::kInvalidStageId)
-			{
-				decidedCb = st.stageDecidedCb;
-				decidedStage = after.decided_stage_id;
-				decidedForm = after.decided_stage_form;
-			}
-			(void)CoreBackend::StageSetupApplySyncPacket(pkt);
-		}
-		if (applied && decidedCb && decidedStage != smash4_online::stage_strike::kInvalidStageId)
-			decidedCb(decidedStage, decidedForm);
-		return applied;
+		st.rankedSss.notify_state_changed();
+		st.teams2v2LastRxSeq = pkt.actionSequence;
+		(void)CoreBackend::StageSetupApplySyncPacket(pkt);
+		return true;
 	}
 
 	size_t PumpTeams2v2StageSync()
@@ -2507,14 +2297,10 @@ namespace ForGloryOnline::Extensions
 								beforeSnap.game_number,
 								static_cast<uint8_t>(beforeSnap.phase));
 						}
-						// Also invoke localActionCb in BOTH 1v1 and 2v2 so CoreBackend::StageSetupAct
-						// advances locally and S4SS UDP broadcasts immediately to all 3 remote peers!
-						if (st.localActionCb)
+						else if (st.localActionCb)
 						{
 							pendingLocalActCb = st.localActionCb;
-							pendingLocalActSlot = st.teams2v2Plan.valid
-								? st.teams2v2LocalSlot
-								: beforeSnap.local_side;
+							pendingLocalActSlot = beforeSnap.local_side;
 							pendingLocalActStage = actedStage;
 							pendingLocalActOmega = isOmega;
 						}
@@ -2635,29 +2421,6 @@ namespace ForGloryOnline::Extensions
 	bool IsMiiMovesetNamesEnabled() noexcept
 	{
 		return IsEnvFlagTruthy(LookupEnv4Glory("MII_MOVESET_NAMES"));
-	}
-
-	void NotifyMiiOffscreenBakeActivity() noexcept
-	{
-		const uint64_t nowMs = static_cast<uint64_t>(
-			std::chrono::duration_cast<std::chrono::milliseconds>(
-				std::chrono::steady_clock::now().time_since_epoch()).count());
-		State().miiOffscreenBakeUntilMs.store(
-			nowMs + kMiiOffscreenBakeWindowMs, std::memory_order_release);
-	}
-
-	bool IsMiiOffscreenBakeWindowActive() noexcept
-	{
-		auto& st = State();
-		if (!st.armed.load(std::memory_order_acquire))
-			return false;
-		const uint64_t untilMs = st.miiOffscreenBakeUntilMs.load(std::memory_order_acquire);
-		if (untilMs == 0u)
-			return false;
-		const uint64_t nowMs = static_cast<uint64_t>(
-			std::chrono::duration_cast<std::chrono::milliseconds>(
-				std::chrono::steady_clock::now().time_since_epoch()).count());
-		return IsMiiOffscreenBakeWindowActiveAt(nowMs, untilMs);
 	}
 
 	bool ReadLocalCssMii(uint32_t cssSlot,

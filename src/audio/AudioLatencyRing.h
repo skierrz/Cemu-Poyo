@@ -63,26 +63,6 @@ public:
 		uint64_t transitionFades = 0;
 	};
 
-	static Stats ComputeStatsDelta(const Stats& end, const Stats& start) noexcept
-	{
-		auto diffU64 = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
-			return (a >= b) ? (a - b) : a;
-		};
-		Stats d{};
-		d.hardTrims = diffU64(end.hardTrims, start.hardTrims);
-		d.softTrims = diffU64(end.softTrims, start.softTrims);
-		d.droppedOldFrames = diffU64(end.droppedOldFrames, start.droppedOldFrames);
-		d.underrunEvents = diffU64(end.underrunEvents, start.underrunEvents);
-		d.underrunFrames = diffU64(end.underrunFrames, start.underrunFrames);
-		d.reprimeEvents = diffU64(end.reprimeEvents, start.reprimeEvents);
-		d.reprimeSilenceFrames = diffU64(end.reprimeSilenceFrames, start.reprimeSilenceFrames);
-		d.peakBufferedFrames = end.peakBufferedFrames;
-		d.resampledOutputFrames = diffU64(end.resampledOutputFrames, start.resampledOutputFrames);
-		d.rollbackNotes = diffU64(end.rollbackNotes, start.rollbackNotes);
-		d.transitionFades = diffU64(end.transitionFades, start.transitionFades);
-		return d;
-	}
-
 	struct LatencyPolicy
 	{
 		size_t needThresholdFrames = 0;
@@ -199,23 +179,12 @@ public:
 
 		p.needThresholdFrames = needThreshold;
 		p.effectiveTargetFrames = effectiveTarget;
-		// Re-prime threshold after an underrun or scene-transition fade:
-		//   - Single transition or isolated underrun: wait for steadyTarget (24 ms = 2 blocks
-		//     at delay=2) so clean transitions resume briskly while needThreshold builds up
-		//     any active 32 ms transition/warmup cushion.
-		//   - Repeated underrun burst (>= 2 consecutive underruns during a 30-50 ms/frame
-		//     CSS load or 3..2..1..GO! CoW page-fault storm): step re-prime up to 32 ms
-		//     (3 blocks at delay=2) so audio waits for a full safety cushion before resuming
-		//     without mutating steady-state effectiveTargetFrames or alt-tab overflow trimming.
-		const size_t baseReprime = std::min(p.effectiveTargetFrames, std::max<size_t>(m_samplesPerBlock, steadyTarget));
-		const size_t burstReprimeFloor = std::min<size_t>(
-			maxTarget,
-			std::max<size_t>(
-				p.effectiveTargetFrames,
-				static_cast<size_t>((static_cast<uint64_t>(m_sampleRate) * kMaxRollbackFloorMs) / 1000ull)));
-		p.reprimeThresholdFrames = (m_consecutiveUnderruns >= 2u)
-			? std::max<size_t>(baseReprime, burstReprimeFloor)
-			: baseReprime;
+		// Re-prime threshold after an underrun or scene-transition fade: wait until at least
+		// effectiveTarget (24 ms = 2 blocks at delay=2, or 1 block at delay<=1) is buffered so
+		// intermittent loading trickles never cause 30-50 Hz fade-in/fade-out chopper buzz.
+		p.reprimeThresholdFrames = std::min(
+			p.effectiveTargetFrames,
+			std::max<size_t>(m_samplesPerBlock, steadyTarget));
 		p.softSurplusFrames = std::min(m_capacityFrames, p.effectiveTargetFrames + (m_samplesPerBlock / 2u));
 		// Keep hardMax bounded by baseHardMax (48 ms at delay=2) while ensuring >= 1 block above target.
 		p.hardMaxFrames = std::min(
@@ -247,8 +216,6 @@ public:
 		m_rollbackHoldFrames = 0u;
 		m_rollbackDecayFrames = 0u;
 		m_rollbackExtraMsAtomic.store(0u, std::memory_order_release);
-		m_consecutiveUnderruns = 0u;
-		m_cleanPlaybackFrames = 0u;
 
 		m_hasOutput = false;
 		m_inUnderrun = false;
@@ -313,9 +280,7 @@ public:
 
 	// Signals a coarse scene or BaseSnapshot transition: discards stale pre-transition
 	// buffered frames, smoothly Hann-fades active audio out to silence over kFadeMs (6 ms),
-	// holds re-priming silence until fresh post-transition audio fills to target, and arms
-	// a bounded temporary 32 ms transition cushion (decays cleanly back to base target in <= 5 s)
-	// so 25-35 ms/frame CSS loads and 3..2..1..GO! CoW warmup frames do not immediately starve.
+	// and holds re-priming silence until fresh post-transition audio fills to target.
 	void NotifyTransitionFade() noexcept
 	{
 		if (m_sizeFrames > 0u)
@@ -330,9 +295,6 @@ public:
 		m_discontinuityFramesAhead = kNoDiscontinuitySeam;
 		m_trimAfterHardOverflow = false;
 		m_crossfadeRem = 0;
-		m_cleanPlaybackFrames = 0u;
-
-		ArmTemporaryCushion(kMaxRollbackExtraMs, 250u);
 
 		const uint32_t fadeLen = std::max<uint32_t>(1u, (m_sampleRate * kFadeMs) / 1000u);
 		if (m_hasOutput && !m_inUnderrun)
@@ -689,9 +651,6 @@ public:
 					m_underrunFadeRem = fadeLen;
 					m_repriming = true;
 					++m_stats.reprimeEvents;
-					if (m_consecutiveUnderruns < 16u)
-						++m_consecutiveUnderruns;
-					m_cleanPlaybackFrames = 0u;
 				}
 				else
 				{
@@ -703,24 +662,12 @@ public:
 			{
 				m_repriming = true;
 				++m_stats.reprimeEvents;
-				if (m_consecutiveUnderruns < 16u)
-					++m_consecutiveUnderruns;
-				m_cleanPlaybackFrames = 0u;
 			}
 
 			EmitUnderrunFadeAndSilence(outBytes, produced, missing, canRampS16);
 		}
 		else
 		{
-			if (m_consecutiveUnderruns > 0u)
-			{
-				m_cleanPlaybackFrames += nframes;
-				if (m_cleanPlaybackFrames >= m_sampleRate)
-				{
-					m_consecutiveUnderruns = 0u;
-					m_cleanPlaybackFrames = 0u;
-				}
-			}
 			const double dt = std::clamp(static_cast<double>(nframes) / static_cast<double>(m_sampleRate), 0.0, 0.1);
 			const double postLevel = static_cast<double>(m_sizeFrames);
 			const double midLevel = 0.5 * (static_cast<double>(prePullFrames) + postLevel);
@@ -1127,31 +1074,12 @@ private:
 	bool m_hasPrevSample = false;
 	std::array<int16_t, kMaxChannels> m_prevSample{};
 
-	void ArmTemporaryCushion(uint32_t extraMs, uint32_t suppressMs) noexcept
-	{
-		if (m_sampleRate == 0u)
-			return;
-		const uint32_t clampedExtra = std::min<uint32_t>(kMaxRollbackExtraMs, extraMs);
-		if (clampedExtra == 0u)
-			return;
-		const uint64_t suppressNeeded = (static_cast<uint64_t>(m_sampleRate) * suppressMs) / 1000ull;
-		if (suppressNeeded > m_rollbackSuppressFrames)
-			m_rollbackSuppressFrames = suppressNeeded;
-		if (clampedExtra > m_rollbackExtraMs)
-			m_rollbackExtraMs = clampedExtra;
-		m_rollbackHoldFrames = (static_cast<uint64_t>(m_sampleRate) * kRollbackHoldMs) / 1000ull;
-		m_rollbackDecayFrames = 0u;
-		m_rollbackExtraMsAtomic.store(m_rollbackExtraMs, std::memory_order_release);
-	}
-
 	// Temporary rollback burst cushion state.
 	uint32_t m_rollbackExtraMs = 0u;
 	uint64_t m_rollbackSuppressFrames = 0u;
 	uint64_t m_rollbackHoldFrames = 0u;
 	uint64_t m_rollbackDecayFrames = 0u;
 	std::atomic<uint32_t> m_rollbackExtraMsAtomic{0u};
-	uint32_t m_consecutiveUnderruns = 0u;
-	uint64_t m_cleanPlaybackFrames = 0u;
 
 	static constexpr size_t kNoDiscontinuitySeam = ~static_cast<size_t>(0u);
 	bool m_hasOutput = false;

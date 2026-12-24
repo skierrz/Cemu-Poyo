@@ -326,9 +326,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 		float SampleLivePeerJitterMsLocked() const noexcept;
 		float LookupCachedPeerRttLocked() const noexcept;
 		float LookupCachedPeerJitterLocked() const noexcept;
-		PeerLinkQualityEstimate ObservePeerProbeLocked(float probeRttMs, float probeJitterMs) noexcept;
-		PeerLinkQualityEstimate ResolvePeerQualityLocked(float liveRttMs, float liveJitterMs) const noexcept;
-		void RecordPeerMatchQualityLocked(float rttMs, float endJitterMs, float peakJitterMs) noexcept;
+		void CachePeerRttLocked(float rttMs) noexcept;
+		void CachePeerJitterLocked(float jitterMs) noexcept;
 		void ApplyAutoDelayIfReadyLocked(float rttMs, float jitterMs = 0.0f) noexcept;
 		void JoinAsyncConnectThread() noexcept;
 		void ResetChecksumRing() noexcept;
@@ -348,12 +347,11 @@ namespace ForGloryOnline::CoreBackend::Detail
 		int m_lastMmDefaultDelay = 1;
 		float m_lastMeasuredPeerRttMs = 0.0f;
 		float m_lastMeasuredPeerJitterMs = 0.0f;
-		float m_matchPeakJitterMs = 0.0f;
 		float m_lastLiveRttForSummaryMs = 0.0f;
 		std::string m_lastLiveRouteForSummary;
-		mutable std::atomic<bool> m_everSwitchedToDirect{ false };
 		mutable std::atomic<bool> m_summaryLoggedForMatch{ false };
-		std::unordered_map<std::string, PeerLinkQualityState> m_peerQualityCacheByKey;
+		std::unordered_map<std::string, float> m_peerRttCacheByKey;
+		std::unordered_map<std::string, float> m_peerJitterCacheByKey;
 		mutable std::mutex m_asyncMtx;
 		std::thread m_asyncConnectThread;
 		std::atomic<Rollback::PreMatchConnectState> m_asyncConnectState{ Rollback::PreMatchConnectState::Idle };
@@ -591,7 +589,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	std::string ActiveModRulesetKeyLocked();
 	void RefreshRoomRulesetCatalogLocked();
 	bool ApplyRoomRulesetCodeLocked(const std::string& code);
-	bool ApplyRulesetJsonLocked(const std::string& jsonText, const std::string& fallbackCode = {});
+	bool ApplyRulesetJsonLocked(const std::string& jsonText);
 	void BroadcastRoomRulesS4rrLocked();
 
 	void WriteGameStatusLocked(bool force);
@@ -612,7 +610,6 @@ namespace ForGloryOnline::CoreBackend::Detail
 	                             std::string url,
 	                             std::string bodyJson,
 	                             std::vector<std::pair<std::string, std::string>> headers,
-	                             std::function<void(smash4_online::HttpPostResponse)> cb,
-	                             uint32_t timeoutMs = 5000u);
+	                             std::function<void(smash4_online::HttpPostResponse)> cb);
 	void StopHttpWorker() noexcept;
 } // namespace ForGloryOnline::CoreBackend::Detail

@@ -76,8 +76,7 @@ namespace Smash4Online::Detail
 			        Rollback::GetBootSwapCount(),
 			        hasPendingReplace,
 			        g_pendingMenuSeqToCss.load(std::memory_order_acquire),
-			        g_pendingMenuViewExit.load(std::memory_order_acquire),
-			        g_inMeleeScene.load(std::memory_order_acquire)))
+			        g_pendingMenuViewExit.load(std::memory_order_acquire)))
 			{
 				g_currentScene = "MenuButtonSequenceScene";
 			}
@@ -383,16 +382,6 @@ namespace Smash4Online::Detail
 		{
 			vtbl = ReadBE32(viewThis + 0x54u);
 			g_activeMenuViewVtbl.store(vtbl, std::memory_order_release);
-			if (vtbl != 0u && vtbl != 0x1010F20Cu)
-			{
-				std::lock_guard lk(g_mtx);
-				if (g_codePrompt == CodePromptKind::WithFriendsMenu)
-				{
-					g_codePrompt = CodePromptKind::None;
-					g_codePromptError.clear();
-					BumpFilterSnapEpoch();
-				}
-			}
 		}
 		if (vtbl == 0x1010F20Cu && !IsForGloryMode())
 			HideDisabledWifiMenuTiles(ctx, viewThis);
@@ -737,16 +726,6 @@ namespace Smash4Online::Detail
 			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Boot-to-Online: opening MenuViewWifiScene (viewId=2) directly");
 		}
 		g_activeMenuViewId.store(static_cast<int32_t>(ctx.gpr[4]), std::memory_order_release);
-		if (ctx.gpr[4] != 2u)
-		{
-			std::lock_guard lk(g_mtx);
-			if (g_codePrompt == CodePromptKind::WithFriendsMenu)
-			{
-				g_codePrompt = CodePromptKind::None;
-				g_codePromptError.clear();
-				BumpFilterSnapEpoch();
-			}
-		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 

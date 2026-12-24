@@ -2505,11 +2505,8 @@ namespace Rollback
 		m.connected = m_connected.load(std::memory_order_acquire);
 		m.peerDisconnected = m_peerDisconnected.load(std::memory_order_acquire);
 		m.localSlot = m_localPlayer;
-		m.framesPlayed = m_stats.framesSimulated;
 		m.maxRollbackDepth = m_stats.maxRollbackDepth;
 		m.rollbacksTriggered = m_stats.rollbacksTriggered;
-		m.rollbackFramesTotal = m_stats.rollbackFramesTotal;
-		m.stallWaits = m_stats.stallWaits;
 		m.inputDelay = m_inputDelay;
 		m.desyncs = m_stats.desyncsDetected;
 		m.simFrame = m_lastSimFrame.load(std::memory_order_acquire);

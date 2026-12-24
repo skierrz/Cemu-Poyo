@@ -167,15 +167,10 @@ namespace Rollback
 		std::string remoteName;
 		std::string remoteCode;
 		int avgPingMs = -1;
-		int32_t relayLegMs = -1;
 		float jitterMs = 0.0f;
 		std::string route;
-		bool switchedToDirect = false;
-		uint64_t framesPlayed = 0;
 		uint64_t maxRollbackDepth = 0;
 		uint64_t rollbacksTriggered = 0;
-		uint64_t rollbackFramesTotal = 0;
-		uint64_t stallWaits = 0;
 		int inputDelay = 0;
 		uint64_t desyncs = 0;
 		uint64_t simFrame = 0;
