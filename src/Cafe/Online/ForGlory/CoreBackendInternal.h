@@ -351,6 +351,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 		float m_matchPeakJitterMs = 0.0f;
 		float m_lastLiveRttForSummaryMs = 0.0f;
 		std::string m_lastLiveRouteForSummary;
+		mutable std::atomic<bool> m_everSwitchedToDirect{ false };
 		mutable std::atomic<bool> m_summaryLoggedForMatch{ false };
 		std::unordered_map<std::string, PeerLinkQualityState> m_peerQualityCacheByKey;
 		mutable std::mutex m_asyncMtx;
@@ -611,6 +612,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	                             std::string url,
 	                             std::string bodyJson,
 	                             std::vector<std::pair<std::string, std::string>> headers,
-	                             std::function<void(smash4_online::HttpPostResponse)> cb);
+	                             std::function<void(smash4_online::HttpPostResponse)> cb,
+	                             uint32_t timeoutMs = 5000u);
 	void StopHttpWorker() noexcept;
 } // namespace ForGloryOnline::CoreBackend::Detail

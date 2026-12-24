@@ -609,6 +609,12 @@ void LatteOverlay_render(bool pad_view)
 	ImVec2 position{}, pivot{};
 	sint32 direction{};
 
+	const bool onlinePluginActive = (OnlinePlugin::GetActive() != nullptr);
+	const ScreenPosition effectiveNotifPos =
+		(onlinePluginActive && config.notification.position == ScreenPosition::kTopLeft)
+			? ScreenPosition::kBottomRight
+			: config.notification.position;
+
 	if (config.overlay.position != ScreenPosition::kDisabled)
 	{
 		LatteOverlay_translateScreenPosition(config.overlay.position, window_size, position, pivot, direction);
@@ -616,10 +622,28 @@ void LatteOverlay_render(bool pad_view)
 	}
 	
 
-	if (config.notification.position != ScreenPosition::kDisabled)
+	if (effectiveNotifPos != ScreenPosition::kDisabled)
 	{
-		if(config.overlay.position != config.notification.position)
-			LatteOverlay_translateScreenPosition(config.notification.position, window_size, position, pivot, direction);
+		if (config.overlay.position != effectiveNotifPos)
+			LatteOverlay_translateScreenPosition(effectiveNotifPos, window_size, position, pivot, direction);
+
+		if (effectiveNotifPos == ScreenPosition::kBottomRight && onlinePluginActive)
+		{
+			// Keep Cemu shader-compilation and system notifications cleanly inside 1080p/720p
+			// title-safe bottom-right margins and stacked above any active online peer-wait OSD.
+			const float safeMarginX = std::max(14.0f, std::round(18.0f * fontDPIScale));
+			const float safeMarginY = std::max(14.0f, std::round(16.0f * fontDPIScale));
+			const float reservedH = OnlinePlugin::GetBottomRightReservedHeightPx(pad_view);
+			if (config.overlay.position != effectiveNotifPos)
+			{
+				position.x = std::round(window_size.x - safeMarginX);
+				position.y = std::round(window_size.y - safeMarginY - reservedH);
+			}
+			else if (reservedH > 0.0f)
+			{
+				position.y = std::round(std::min(position.y, window_size.y - safeMarginY - reservedH));
+			}
+		}
 
 		LatteOverlay_RenderNotifications(position, pivot, direction, notificationsFontSize, pad_view);
 	}

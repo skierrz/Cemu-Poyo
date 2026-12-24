@@ -24,6 +24,7 @@ namespace Smash4Online
 	{
 		bool HasActiveChatFast() noexcept;
 		bool WantsOverlayRenderFast() noexcept;
+		void EmitPostMatchTelemetryOnce(bool preMatchTimedOut = false) noexcept;
 	}
 
 	namespace
@@ -817,6 +818,13 @@ namespace Smash4Online
 				Smash4OverlayUi::Render(s4, Vector2f{ windowWidth, windowHeight }, fontSize);
 			}
 
+			float GetBottomRightReservedHeightPx(bool padView) const override
+			{
+				if (padView)
+					return 0.0f;
+				return Smash4OverlayUi::GetBottomRightReservedHeightPx();
+			}
+
 			void ReleaseOverlayGpuResources() override
 			{
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -923,6 +931,7 @@ namespace Smash4Online
 			void OnRollbackMatchEnd() override
 			{
 				Smash4AudioRollback::OnMatchEnd();
+				Smash4Online::Detail::EmitPostMatchTelemetryOnce(/*preMatchTimedOut=*/false);
 			}
 
 			void OnBeforeRollbackRestore(int32_t targetFrame) override
