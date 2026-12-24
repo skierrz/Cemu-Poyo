@@ -2,6 +2,8 @@
 #include "Cafe/HW/Latte/Core/FetchShader.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineStableCache.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanShaderObs.h"
+#include <chrono>
 #include "Cafe/HW/Latte/Core/LatteShader.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #include "Cafe/OS/libs/gx2/GX2.h"
@@ -1008,6 +1010,8 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 
 	pipelineInfo.pNext = prevStruct;
 
+	const bool measureCompile = (forceCompile && showInOverlay);
+	const auto compileStart = measureCompile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 	VkPipeline pipeline = VK_NULL_HANDLE;
 	VkResult result;
 	uint8 retryCount = 0;
@@ -1037,12 +1041,15 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 	}
 	vkRenderer->m_pipeline_cache_semaphore.notify();
 
+	bool hasFeedbackHit = false;
+	bool feedbackValid = false;
 	if (vkRenderer->m_featureControl.deviceExtensions.pipeline_feedback)
 	{
 		if (HAS_FLAG(creationFeedback.flags, VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT))
 		{
-			bool hasCacheHit = HAS_FLAG(creationFeedback.flags, VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT_EXT);
-			if (!hasCacheHit)
+			feedbackValid = true;
+			hasFeedbackHit = HAS_FLAG(creationFeedback.flags, VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT_EXT);
+			if (!hasFeedbackHit)
 			{
 				if (showInOverlay)
 				{
@@ -1053,6 +1060,23 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 					g_compiling_pipelines++;
 				}
 			}
+		}
+	}
+
+	if (showInOverlay)
+	{
+		const bool isCacheHit = feedbackValid ? hasFeedbackHit : !forceCompile;
+		if (isCacheHit)
+		{
+			VulkanShaderObs::RecordPipelineCacheHit();
+		}
+		else
+		{
+			const uint64_t elapsedUs = measureCompile
+				? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+					  std::chrono::steady_clock::now() - compileStart).count())
+				: 0ull;
+			VulkanShaderObs::RecordPipelineCacheMiss(isRenderThread, elapsedUs);
 		}
 	}
 	return true;
@@ -1113,6 +1137,8 @@ static void compilePipeline_thread(sint32 threadIndex)
 		if (!request)
 			continue;
 		request->Compile(true, false, true);
+		if (request->m_vkrObjPipeline)
+			request->m_vkrObjPipeline->SetAsyncCompilePending(false);
 		delete request;
 	}
 }
@@ -1159,5 +1185,7 @@ void PipelineCompiler::CompileThreadPool_Stop()
 
 void PipelineCompiler::CompileThreadPool_QueueCompilation(PipelineCompiler* v)
 {
+	if (v && v->m_vkrObjPipeline)
+		v->m_vkrObjPipeline->SetAsyncCompilePending(true);
 	s_pipelineCompileRequests.push(v);
 }
