@@ -616,6 +616,7 @@ namespace Smash4Online::Detail
 	extern uint8_t g_lastObservedStageId;
 	extern std::string g_activeMatchId;
 	extern uint32_t g_activeGameNumber;
+	extern uint16_t g_roomMatchSeq;
 	extern std::string g_lastReportedRoomScene;
 	extern uint8_t g_lastReportedRoomScreen;
 

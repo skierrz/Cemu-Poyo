@@ -14,9 +14,11 @@
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
 #include "smash4_online/spectate_stream.h"
+#include "smash4_online/wave1_policy.h"
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <string>
 #include <vector>
@@ -206,4 +208,46 @@ namespace ForGloryOnline::CoreBackend
 	void ReplayEndGame(const std::string& endgJson, uint32_t lastFrame);
 	bool ReplayLoadForPlayback(const std::string& path, BrawlOnlineCore::LoadedReplay& out, std::string& errOut);
 	void ReplayGetStats(bool& recording, std::string& lastPath, uint32_t& framesRecorded, uint32_t& spectateChunks);
+
+	// Resolves Wave 1/2 queue gate policy for cemu-poyo: curated listed mods
+	// (4xM 1.8.2 + 4xM 1.8.2 Trigger Fix af58749f...) are enabled for both Ranked and
+	// Unranked public queues unless explicitly disabled via FORGLORY_RANKED_ENABLED=0
+	// or FORGLORY_MODS_ROOMS_ONLY=1, while unlisted custom mods stay Rooms + Direct only.
+	inline smash4_online::Wave1QueueGatePolicy ResolveEffectiveQueueGatePolicy(
+		const std::array<uint8_t, 32>& manifestSha256,
+		const smash4_online::ISmash4Host* host = nullptr) noexcept
+	{
+		auto pol = smash4_online::resolve_wave1_queue_gate_policy(manifestSha256, host);
+		if (pol.listed_mod_profile_active)
+		{
+			bool explicitRanked = false;
+			bool hasExplicitRanked = false;
+			if (host != nullptr)
+			{
+				hasExplicitRanked = smash4_online::parse_bool_flag(host->get_env_4glory("RANKED_ENABLED"), explicitRanked);
+			}
+			else
+			{
+				auto checkEnv = [&](const char* key) noexcept -> bool {
+#if defined(_WIN32)
+					char* buf = nullptr;
+					size_t len = 0u;
+					if (_dupenv_s(&buf, &len, key) == 0 && buf)
+					{
+						const bool parsed = smash4_online::parse_bool_flag(buf, explicitRanked);
+						std::free(buf);
+						return parsed;
+					}
+					return false;
+#else
+					return smash4_online::parse_bool_flag(std::getenv(key), explicitRanked);
+#endif
+				};
+				hasExplicitRanked = checkEnv("FORGLORY_RANKED_ENABLED") || checkEnv("SM4SHNET_RANKED_ENABLED");
+			}
+			if (!hasExplicitRanked)
+				pol.ranked_enabled = true;
+		}
+		return pol;
+	}
 } // namespace ForGloryOnline::CoreBackend

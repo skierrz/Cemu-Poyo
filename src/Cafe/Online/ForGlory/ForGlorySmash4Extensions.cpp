@@ -1119,7 +1119,7 @@ namespace ForGloryOnline::Extensions
 	smash4_online::Wave1QueueGatePolicy GetWave1QueueGatePolicy() noexcept
 	{
 		auto& st = State();
-		return smash4_online::resolve_wave1_queue_gate_policy(
+		return CoreBackend::ResolveEffectiveQueueGatePolicy(
 			CoreBackend::GetActiveManifestSha256(),
 			st.armed.load(std::memory_order_acquire) ? &st.host : nullptr);
 	}

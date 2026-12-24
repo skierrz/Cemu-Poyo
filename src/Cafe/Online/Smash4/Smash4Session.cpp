@@ -1663,6 +1663,7 @@ namespace Smash4Online
 			g_onlineCssSession = true;
 			g_rulesSigInitialized = false;
 			g_lastSyncedRulesSig.clear();
+			g_roomMatchSeq = 0u;
 			if (wasOn1v1Css)
 			{
 				g_onCssLive = false;
@@ -1700,6 +1701,7 @@ namespace Smash4Online
 			g_onlineCssSession = true;
 			g_rulesSigInitialized = false;
 			g_lastSyncedRulesSig.clear();
+			g_roomMatchSeq = 0u;
 			if (wasOn1v1Css)
 			{
 				g_onCssLive = false;
@@ -1733,6 +1735,7 @@ namespace Smash4Online
 			g_roomSlotTransitionFrame = 0;
 			g_rulesSigInitialized = false;
 			g_lastSyncedRulesSig.clear();
+			g_roomMatchSeq = 0u;
 			g_directKickHoldSlot = -1;
 			g_directKickHoldFrames = 0;
 		}

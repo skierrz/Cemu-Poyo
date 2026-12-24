@@ -8770,6 +8770,147 @@ namespace
 
 		std::printf("  [PASS] Suite 36: Ranked SSS Crash, Practice Cancel, Shoulder Parity, Ranked MatchId & Rules Invariants\n");
 	}
+
+	// 37. v0.3.7 Room default LoserPicks SSS entry, Random stage variety across games,
+	//     and curated 4xM 1.8.2 Ranked + Unranked queue gate (while unknown mods stay private-only).
+	void TestV037RoomDefaultSssRandomVarietyAndCurated4xmQueueGate()
+	{
+		using SM = BrawlOnlineCore::SearchMode;
+		// 37a. Default Room stageChoice=0 (LoserPicks) MUST enter Stage Select Screen;
+		//      only explicit RandomLegal (3) skips SSS; Ranked/Unranked/Direct untouched.
+		BFG_CHECK(Smash4Online::ShouldEnterStageSelectForMode(SM::Teams, true, 0u, false));  // Room LoserPicks (default!)
+		BFG_CHECK(Smash4Online::ShouldEnterStageSelectForMode(SM::Teams, true, 1u, false));  // Room LoserPicksList
+		BFG_CHECK(Smash4Online::ShouldEnterStageSelectForMode(SM::Teams, true, 2u, false));  // Room StageStrike
+		BFG_CHECK(!Smash4Online::ShouldEnterStageSelectForMode(SM::Teams, true, 3u, false)); // Room RandomLegal (skips SSS)
+		BFG_CHECK(Smash4Online::ShouldEnterStageSelectForMode(SM::Teams, true, 4u, false));  // Room AnyonePicks
+		BFG_CHECK(!Smash4Online::ShouldEnterStageSelectForMode(SM::Teams, true, 0u, true));  // skipStageStrike honored
+
+		// Non-room modes 100% untouched.
+		BFG_CHECK(Smash4Online::ShouldEnterStageSelectForMode(SM::Ranked, false, 0u, false));
+		BFG_CHECK(Smash4Online::ShouldEnterStageSelectForMode(SM::Direct, false, 0u, false));
+		BFG_CHECK(!Smash4Online::ShouldEnterStageSelectForMode(SM::Unranked, false, 0u, false));
+		BFG_CHECK(!Smash4Online::ShouldEnterStageSelectForMode(SM::Twos, false, 0u, false));
+		BFG_CHECK(!Smash4Online::ShouldEnterStageSelectForMode(SM::Ranked, false, 0u, true));
+		BFG_CHECK(!Smash4Online::ShouldEnterStageSelectForMode(SM::Direct, false, 0u, true));
+
+		// 37b. Repeated Room Random games sharing the exact same matchId MUST vary across all starters
+		//      instead of locking onto Lylat (20), while preserving gameCounter=0 backward compatibility.
+		{
+			const std::vector<uint16_t> vanillaStarters{ 1u, 2u, 20u, 29u, 30u };
+			const std::vector<uint16_t> mod4xmStarters{ 1u, 19u, 22u, 30u, 29u };
+			// Empty matchId FNV-1a64 offset basis (14695981039346656037 % 5 == 2 -> Lylat 20).
+			const uint64_t constantRoomSeed = 14695981039346656037ULL;
+			BFG_CHECK(Smash4Online::SelectDeterministicStarterStage(vanillaStarters, constantRoomSeed, 0u) == 20u);
+			BFG_CHECK(Smash4Online::MixMatchSeedWithGameCounter(constantRoomSeed, 0u) == constantRoomSeed);
+
+			std::unordered_map<uint8_t, int> vanCounts;
+			std::unordered_map<uint8_t, int> modCounts;
+			for (uint32_t gameSeq = 1u; gameSeq <= 32u; ++gameSeq)
+			{
+				const uint64_t hostSeed = Smash4Online::MixMatchSeedWithGameCounter(constantRoomSeed, gameSeq);
+				const uint64_t guestSeed = Smash4Online::MixMatchSeedWithGameCounter(constantRoomSeed, gameSeq);
+				BFG_CHECK(hostSeed == guestSeed);
+				const uint8_t svHost = Smash4Online::SelectDeterministicStarterStage(vanillaStarters, hostSeed);
+				const uint8_t svGuest = Smash4Online::SelectDeterministicStarterStage(vanillaStarters, constantRoomSeed, gameSeq);
+				BFG_CHECK(svHost == svGuest);
+				vanCounts[svHost]++;
+
+				const uint8_t smHost = Smash4Online::SelectDeterministicStarterStage(mod4xmStarters, hostSeed);
+				const uint8_t smGuest = Smash4Online::SelectDeterministicStarterStage(mod4xmStarters, constantRoomSeed, gameSeq);
+				BFG_CHECK(smHost == smGuest);
+				modCounts[smHost]++;
+			}
+			// Must roll every legal starter across repeated games (never stuck on Lylat=20).
+			BFG_CHECK(vanCounts.size() == 5u);
+			BFG_CHECK(modCounts.size() == 5u);
+			for (uint16_t sid : vanillaStarters)
+				BFG_CHECK(vanCounts[static_cast<uint8_t>(sid)] > 0);
+			for (uint16_t sid : mod4xmStarters)
+				BFG_CHECK(modCounts[static_cast<uint8_t>(sid)] > 0);
+		}
+
+		// 37c. Room LoserPicks (stageChoice=0) enters Regular SSS (never mounts Ranked 5-stage overlay),
+		//      supports all stages + Omega, and advances cleanly from Game 1 Host pick to Game 2 Loser pick.
+		{
+			ForGloryOnline::CoreBackend::SetActive(true);
+			const std::vector<uint16_t> starters = { 1u, 2u, 20u, 29u, 30u };
+			const std::vector<uint16_t> cps = { 39u, 48u };
+
+			// Free Play (bestOf=0): anyonePicks=true, freePickAllStages=true -> Regular SSS, all stages clickable.
+			ForGloryOnline::CoreBackend::StageSetupBeginCustom(
+				1, 0u, starters, cps, {}, 0u, false, true, true, true, false);
+			{
+				const auto v = ForGloryOnline::CoreBackend::StageSetupCurrent();
+				BFG_CHECK(v.active && v.anyonePicks && v.freePickAllStages && v.myTurn);
+				BFG_CHECK(!Smash4Online::ShouldMountRankedSssForStageSelect(false, v.anyonePicks, v.freePickAllStages));
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(41u)); // Arbitrary non-starter stage allowed
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupCurrent().decidedStage == 41u);
+			}
+			ForGloryOnline::CoreBackend::StageSetupEnd();
+
+			// Bo3 LoserPicks (bestOf=3): freePickAllStages=true, anyonePicks=false -> Regular SSS,
+			// Game 1 Host (P0) picks any stage, Game 2 Loser (P1 after P0 wins) picks any stage.
+			ForGloryOnline::CoreBackend::StageSetupBeginCustom(
+				0, 3u, starters, cps, {}, 0u, false, false, true, true, false);
+			{
+				const auto g1 = ForGloryOnline::CoreBackend::StageSetupCurrent();
+				BFG_CHECK(g1.active && !g1.anyonePicks && g1.freePickAllStages && g1.myTurn && g1.actorSlot == 0);
+				BFG_CHECK(!Smash4Online::ShouldMountRankedSssForStageSelect(false, g1.anyonePicks, g1.freePickAllStages));
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(54u)); // Non-starter stage accepted
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupCurrent().decidedStage == 54u);
+			}
+			// P0 wins Game 1 -> Game 2 actor is P1 (loser).
+			ForGloryOnline::CoreBackend::StageSetupOnGameResult(0u, 54u);
+			{
+				const auto g2 = ForGloryOnline::CoreBackend::StageSetupCurrent();
+				BFG_CHECK(g2.active && g2.game == 2u && g2.freePickAllStages);
+				BFG_CHECK(g2.type == BrawlOnlineCore::StageStepType::Pick);
+				BFG_CHECK(g2.actorSlot == 1 && !g2.myTurn); // localPort=0 waits for loser P1
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(1, 33u));
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupCurrent().decidedStage == 33u);
+			}
+			ForGloryOnline::CoreBackend::StageSetupEnd();
+			ForGloryOnline::CoreBackend::SetActive(false);
+		}
+
+		// 37d. Curated 4xM 1.8.2 + 4xM 1.8.2 Trigger Fix (af58749f...) allowed in Ranked & Unranked;
+		//      unknown non-whitelisted custom mod refused for Ranked & Unranked, allowed for Rooms & Direct.
+		{
+			const auto& fourXmBase = smash4_online::kCanonicalListedModManifests[0];
+			const auto& fourXmTriggerFix = smash4_online::kCanonicalListedModManifests[4];
+			std::array<uint8_t, 32> unknownMod{};
+			unknownMod.fill(0xA5u);
+
+			auto checkCurated = [](const std::array<uint8_t, 32>& manifest) {
+				const auto pol = ForGloryOnline::CoreBackend::ResolveEffectiveQueueGatePolicy(manifest, nullptr);
+				std::string notice;
+				BFG_CHECK(pol.non_vanilla_mod_active);
+				BFG_CHECK(pol.listed_mod_profile_active);
+				BFG_CHECK(pol.ranked_enabled);
+				BFG_CHECK(smash4_online::evaluate_wave1_queue_gate(smash4_online::MatchQueueMode::kForGlory1v1, pol, notice));
+				BFG_CHECK(smash4_online::evaluate_wave1_queue_gate(smash4_online::MatchQueueMode::kForGloryTeam, pol, notice));
+				BFG_CHECK(smash4_online::evaluate_wave1_queue_gate(smash4_online::MatchQueueMode::kRanked1v1, pol, notice));
+				BFG_CHECK(smash4_online::evaluate_wave1_queue_gate(smash4_online::MatchQueueMode::kWithFriends, pol, notice));
+				BFG_CHECK(smash4_online::evaluate_wave1_queue_gate(smash4_online::MatchQueueMode::kDirect, pol, notice));
+			};
+			checkCurated(fourXmBase);
+			checkCurated(fourXmTriggerFix);
+
+			const auto unkPol = ForGloryOnline::CoreBackend::ResolveEffectiveQueueGatePolicy(unknownMod, nullptr);
+			std::string unkNotice;
+			BFG_CHECK(unkPol.non_vanilla_mod_active);
+			BFG_CHECK(!unkPol.listed_mod_profile_active);
+			BFG_CHECK(!unkPol.ranked_enabled);
+			BFG_CHECK(!smash4_online::evaluate_wave1_queue_gate(smash4_online::MatchQueueMode::kForGlory1v1, unkPol, unkNotice));
+			BFG_CHECK(!unkNotice.empty());
+			BFG_CHECK(!smash4_online::evaluate_wave1_queue_gate(smash4_online::MatchQueueMode::kRanked1v1, unkPol, unkNotice));
+			BFG_CHECK(!unkNotice.empty());
+			BFG_CHECK(smash4_online::evaluate_wave1_queue_gate(smash4_online::MatchQueueMode::kWithFriends, unkPol, unkNotice));
+			BFG_CHECK(smash4_online::evaluate_wave1_queue_gate(smash4_online::MatchQueueMode::kDirect, unkPol, unkNotice));
+		}
+
+		std::printf("  [PASS] Suite 37: Room Default LoserPicks SSS, Random Variety & Curated 4xM Queue Gate\n");
+	}
 } // namespace
 
 int main()
@@ -8881,10 +9022,13 @@ int main()
 		std::printf("[35/36] TestV037UxGameEndRematchDelayAndChatInvariants...\n");
 		std::fflush(stdout);
 		TestV037UxGameEndRematchDelayAndChatInvariants();
-		std::printf("[36/36] TestV037RankedSssCrashPracticeCancelShoulderAndRulesInvariants...\n");
+		std::printf("[36/37] TestV037RankedSssCrashPracticeCancelShoulderAndRulesInvariants...\n");
 		std::fflush(stdout);
 		TestV037RankedSssCrashPracticeCancelShoulderAndRulesInvariants();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 36 SUITES PASSED\n");
+		std::printf("[37/37] TestV037RoomDefaultSssRandomVarietyAndCurated4xmQueueGate...\n");
+		std::fflush(stdout);
+		TestV037RoomDefaultSssRandomVarietyAndCurated4xmQueueGate();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 37 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

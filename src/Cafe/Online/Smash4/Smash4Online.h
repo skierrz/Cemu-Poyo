@@ -1132,8 +1132,26 @@ namespace Smash4Online
 	// Telemetry snapshot for RollbackHarness (`smash4_status`).
 	void FillHarnessStatusJson(picojson::object& out);
 
+	// Mixes a per-game counter into a base match seed using SplitMix64 finalizer so
+	// repeated Room games sharing the same matchId never lock onto the same starter stage or PRNG seed.
+	// gameCounter == 0 returns baseSeed unchanged for backward compatibility with older peers.
+	inline constexpr uint64_t MixMatchSeedWithGameCounter(uint64_t baseSeed, uint32_t gameCounter) noexcept
+	{
+		if (gameCounter == 0u)
+			return (baseSeed != 0ull) ? baseSeed : 0x534D345355533330ULL;
+		uint64_t s = baseSeed ^ (static_cast<uint64_t>(gameCounter) * 0x9E3779B97F4A7C15ULL);
+		s ^= (s >> 30);
+		s *= 0xBF58476D1CE4E5B9ULL;
+		s ^= (s >> 27);
+		s *= 0x94D049BB133111EBULL;
+		s ^= (s >> 31);
+		return (s != 0ull) ? s : 0x534D345355533330ULL;
+	}
+
 	// Deterministic starter stage selector shared by matchmaking handover and room rules sync.
-	inline uint8_t SelectDeterministicStarterStage(const std::vector<uint16_t>& starters, uint64_t matchSeed) noexcept
+	inline uint8_t SelectDeterministicStarterStage(const std::vector<uint16_t>& starters,
+	                                               uint64_t matchSeed,
+	                                               uint32_t gameCounter = 0u) noexcept
 	{
 		uint8_t valid[32]{};
 		size_t count = 0u;
@@ -1144,7 +1162,10 @@ namespace Smash4Online
 		}
 		if (count == 0u)
 			return 1u;
-		return valid[static_cast<size_t>(matchSeed % static_cast<uint64_t>(count))];
+		const uint64_t effectiveSeed = (gameCounter != 0u)
+			? MixMatchSeedWithGameCounter(matchSeed, gameCounter)
+			: matchSeed;
+		return valid[static_cast<size_t>(effectiveSeed % static_cast<uint64_t>(count))];
 	}
 
 	// Codepoint-safe UTF-8 truncator so multi-byte Japanese/Unicode player names are never
@@ -1617,7 +1638,9 @@ namespace Smash4Online
 			return false;
 		if (mode == BrawlOnlineCore::SearchMode::Ranked || IsDirectAnyonePicksMode(mode, inRoom))
 			return true;
-		return inRoom && (roomStageChoice == 1u || roomStageChoice == 2u || roomStageChoice == 4u);
+		// Room stageChoice: 0=LoserPicks, 1=LoserPicksList, 2=StageStrike, 3=RandomLegal, 4=AnyonePicks.
+		// Only explicit RandomLegal (3) skips Stage Select Screen.
+		return inRoom && (roomStageChoice == 0u || roomStageChoice == 1u || roomStageChoice == 2u || roomStageChoice == 4u);
 	}
 
 	inline constexpr bool ShouldMountRankedSssForStageSelect(

@@ -118,13 +118,13 @@ namespace Smash4Online::Detail
 		uint8_t style;           // 0=Time, 1=Stock, 2=Coin
 		uint8_t itemFrequency;   // 0..4
 		uint8_t flags;           // bit0=teamAttack, bit1=pauseNormal, bit2=scoreDisplay, bit3=damageGauge, bit4=dsr, bit5=alternateStages
-		uint8_t stageChoice;     // 0=Choose, 1=Turns, 2=StageStrike, 3=Random, 4=LoserPicks
+		uint8_t stageChoice;     // 0=LoserPicks, 1=LoserPicksList, 2=StageStrike, 3=RandomLegal, 4=AnyonePicks
 		uint8_t bestOf;          // 0=FreePlay, 3=Bo3, 5=Bo5, 7=Bo7
 		uint8_t bans;            // 0..5
 		uint8_t starterCount;    // 0..16
 		uint8_t cpCount;         // 0..16
 		uint8_t strikeCount;     // 0..8
-		uint8_t reserved[2];     // 0
+		uint8_t reserved[2];     // LE u16 roomMatchSeq (0=legacy, >=1 mixes into Room matchSeed)
 		uint8_t starters[16];    // uiStageIds
 		uint8_t counterpicks[16];// uiStageIds
 		uint8_t strikes[8];      // strike counts per step
@@ -723,6 +723,13 @@ namespace Smash4Online::Detail
 				if (BrawlOnlineCore::StageSetupSyncRemoteAction(rx.actionActors[i], rx.actionStages[i]))
 				{
 					anyApplied = true;
+					const auto afterSync = BrawlOnlineCore::StageSetupCurrent();
+					if (afterSync.active && afterSync.decidedStage != 0xFFFFu &&
+					    (afterSync.freePickAllStages || afterSync.alternateStages))
+					{
+						std::lock_guard lk(g_mtx);
+						g_activeSetup.stageForm = (rx.isOmega != 0u) ? 1u : 0u;
+					}
 #if defined(ENABLE_4GLORY_PLUGIN)
 					if (IsForGloryMode() &&
 					    ForGloryOnline::Extensions::IsRankedSssActive() &&
@@ -1825,10 +1832,12 @@ namespace Smash4Online::Detail
 		auto refreshLocalRoomRulesPkt = [&]() {
 			bool inRoomNow = false;
 			RoomRulesConfig rrCopy{};
+			uint16_t hostRoomSeq = 0u;
 			{
 				std::lock_guard lk(g_mtx);
 				inRoomNow = g_inRoomSessionMode;
 				rrCopy = g_roomRules;
+				hostRoomSeq = g_roomMatchSeq;
 			}
 			if (!inRoomNow || localPkt.slot != 0u)
 				return;
@@ -1861,6 +1870,8 @@ namespace Smash4Online::Detail
 			pkt.strikeCount = static_cast<uint8_t>(std::min<size_t>(rrCopy.strikes.size(), 8u));
 			for (uint8_t i = 0u; i < pkt.strikeCount; ++i)
 				pkt.strikes[i] = rrCopy.strikes[i];
+			pkt.reserved[0] = static_cast<uint8_t>(hostRoomSeq & 0xFFu);
+			pkt.reserved[1] = static_cast<uint8_t>((hostRoomSeq >> 8u) & 0xFFu);
 			const uint32_t rcrc = Crc32Bytes(reinterpret_cast<const uint8_t*>(&pkt), 60u);
 			auto* rcrcDst = reinterpret_cast<uint8_t*>(&pkt.crc32Be);
 			rcrcDst[0] = static_cast<uint8_t>((rcrc >> 24u) & 0xFFu);
@@ -2177,6 +2188,17 @@ namespace Smash4Online::Detail
 							syncedGuestRules.strikes, syncedGuestRules.bans, syncedGuestRules.dsr,
 							syncedGuestRules.alternateStages);
 					}
+					const uint16_t hostRoomSeq =
+						static_cast<uint16_t>(rrx.reserved[0]) |
+						(static_cast<uint16_t>(rrx.reserved[1]) << 8u);
+					if (hostRoomSeq != 0u)
+					{
+						{
+							std::lock_guard lk(g_mtx);
+							g_roomMatchSeq = hostRoomSeq;
+						}
+						setup.matchSeed = MixMatchSeedWithGameCounter(Fnv1a64(ho.matchId), hostRoomSeq);
+					}
 					setup.stockCount = std::clamp<uint8_t>(rrx.stocks, 1u, 99u);
 					setup.timeMinutes = std::min<uint8_t>(rrx.timeMinutes, 99u);
 					setup.teamAttack = (rrx.flags & 0x01u) != 0u;
@@ -2188,10 +2210,15 @@ namespace Smash4Online::Detail
 						std::vector<uint16_t> roomStarters(rrx.starters, rrx.starters + sc);
 						setup.stageId = SelectDeterministicStarterStage(roomStarters, setup.matchSeed);
 					}
-					cemuLog_log(LogType::Force, "[Smash4S4RM] Applied Host room rules (stocks={}, mins={}, pause={}, stageChoice={}, bestOf={}, starters={}, cp={})",
+					else if (hostRoomSeq != 0u)
+					{
+						setup.stageId = SelectDeterministicStarterStage(ho.starters, setup.matchSeed);
+					}
+					cemuLog_log(LogType::Force, "[Smash4S4RM] Applied Host room rules (stocks={}, mins={}, pause={}, stageChoice={}, bestOf={}, starters={}, cp={}, seq={})",
 						setup.stockCount, setup.timeMinutes, setup.pauseEnabled ? 1 : 0,
 						static_cast<unsigned>(rrx.stageChoice), static_cast<unsigned>(rrx.bestOf),
-						static_cast<unsigned>(rrx.starterCount), static_cast<unsigned>(rrx.cpCount));
+						static_cast<unsigned>(rrx.starterCount), static_cast<unsigned>(rrx.cpCount),
+						static_cast<unsigned>(hostRoomSeq));
 				}
 			}
 			else

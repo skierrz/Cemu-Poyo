@@ -715,9 +715,11 @@ namespace Smash4Online::Detail
 			FinishOnlineStageStrike(ss.decidedStage);
 			return PoyoBridge::GuestHookAction::Return;
 		}
+		const bool isRandomTile = ss.freePickAllStages && (stageId == 0u);
 		const bool allowForm = (isNormal != 0u) || IsOmegaAllowedForStage(ss, stageId);
-		const bool isDsr = IsStageInList(ss.dsrLocked, stageId);
-		const bool isLegal = ss.myTurn && allowForm && !isDsr && IsStageInList(ss.selectable, stageId);
+		const bool isDsr = !isRandomTile && IsStageInList(ss.dsrLocked, stageId);
+		const bool stageAllowed = ss.freePickAllStages ? (stageId < 255u) : IsStageInList(ss.selectable, stageId);
+		const bool isLegal = ss.myTurn && allowForm && !isDsr && stageAllowed;
 		if (!isLegal)
 		{
 			{
@@ -731,11 +733,23 @@ namespace Smash4Online::Detail
 			PlayUiSfx(ctx, 3u); // error SFX
 			return PoyoBridge::GuestHookAction::Return;
 		}
+		uint8_t chosenStage = stageId;
+		if (isRandomTile)
 		{
 			std::lock_guard lk(g_mtx);
-			g_activeSetup.stageForm = (isNormal == 0u && IsOmegaAllowedForStage(ss, stageId)) ? 1u : 0u;
+			if (!g_directRandomStagePool.IsInitialized())
+				g_directRandomStagePool.Init(g_activeSetup.matchSeed, {}, Is4xmSssCompactHeader());
+			chosenStage = g_directRandomStagePool.DrawNext();
+			if (chosenStage == 0u || chosenStage == 0xFFu)
+				chosenStage = 1u;
 		}
-		if (!BrawlOnlineCore::StageSetupAct(stageId))
+		const uint8_t pickedForm = (isNormal == 0u && IsOmegaAllowedForStage(ss, chosenStage)) ? 1u : 0u;
+		{
+			std::lock_guard lk(g_mtx);
+			g_activeSetup.stageForm = pickedForm;
+		}
+		g_s4ssLocalIsOmega.store(pickedForm, std::memory_order_relaxed);
+		if (!BrawlOnlineCore::StageSetupAct(chosenStage))
 		{
 			PlayUiSfx(ctx, 3u);
 			return PoyoBridge::GuestHookAction::Return;
@@ -1432,6 +1446,7 @@ namespace Smash4Online
 		}
 		const bool effectiveDirectAnyone = directAnyonePicks && !inRoom;
 		const bool roomAnyonePicks = inRoom && (rr.stageChoice == 4u);
+		const bool roomLoserPicksAll = inRoom && (rr.stageChoice == 0u);
 		const bool isDoublesMatch = setup.teamBattle;
 		if (beginSetup)
 		{
@@ -1450,6 +1465,19 @@ namespace Smash4Online
 					localPort, rr.bestOf == 1u ? 0u : rr.bestOf,
 					effStarters, effCps,
 					{}, 0u, false, true, true, true, isDoublesMatch);
+			}
+			else if (roomLoserPicksAll)
+			{
+				// Default Room stageChoice=0 (LoserPicks): enter Regular SSS with all stages + Omega unlocked.
+				// Free Play (bestOf <= 1) lets anyone pick on Game 1; sets (Bo3/Bo5/Bo7) let Host pick Game 1
+				// and the previous game's loser pick Game 2+.
+				const auto& effStarters = !rr.starters.empty() ? rr.starters : starters;
+				const auto& effCps = !rr.counterpicks.empty() ? rr.counterpicks : (!counterpicks.empty() ? counterpicks : effStarters);
+				const bool game1Anyone = (rr.bestOf <= 1u);
+				BrawlOnlineCore::StageSetupBeginCustom(
+					localPort, rr.bestOf == 1u ? 0u : rr.bestOf,
+					effStarters, effCps,
+					{}, 0u, rr.dsr, game1Anyone, true, true, isDoublesMatch);
 			}
 			else if (inRoom && !rr.starters.empty())
 			{
@@ -1529,16 +1557,17 @@ namespace Smash4Online
 				const uint8_t clampedSlot = static_cast<uint8_t>(std::clamp(localPort, 0, 3));
 				g_sssAnyonePicksCoord.Reset(clampedSlot, remoteSlotMask);
 				g_sssPageSyncCrdt.Reset(clampedSlot);
-				if (g_directRandomStagePoolKey != poolSig || !g_directRandomStagePool.IsInitialized())
-				{
-					g_directRandomStagePool.Init(setup.matchSeed, randomPoolStages, is4xm);
-					g_directRandomStagePoolKey = poolSig;
-				}
 			}
 			else
 			{
 				g_sssAnyonePicksCoord.Clear();
 				g_sssPageSyncCrdt.Clear();
+			}
+			if ((isAnyonePicks || ss.freePickAllStages) &&
+			    (g_directRandomStagePoolKey != poolSig || !g_directRandomStagePool.IsInitialized()))
+			{
+				g_directRandomStagePool.Init(setup.matchSeed, randomPoolStages, is4xm);
+				g_directRandomStagePoolKey = poolSig;
 			}
 			g_activeSetup = setup;
 			g_sssSceneThis = 0;

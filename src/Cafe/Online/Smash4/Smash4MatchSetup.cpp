@@ -1251,7 +1251,15 @@ namespace Smash4Online::Detail
 #endif
 		ResolveDefaultOnlineModeRules(ho.mode, modOverlayActive, modStocks, modMins, defStocks, defMins);
 		MatchSetup s{};
-		s.matchSeed = Fnv1a64(ho.matchId);
+		const uint64_t baseSeed = Fnv1a64(ho.matchId);
+		uint16_t roomMatchSeq = 0u;
+		if (inRoom && ho.localSlot == 0)
+		{
+			std::lock_guard lk(g_mtx);
+			g_roomMatchSeq = (g_roomMatchSeq == 0xFFFFu) ? 1u : static_cast<uint16_t>(g_roomMatchSeq + 1u);
+			roomMatchSeq = g_roomMatchSeq;
+		}
+		s.matchSeed = (roomMatchSeq != 0u) ? MixMatchSeedWithGameCounter(baseSeed, roomMatchSeq) : baseSeed;
 		const auto& starterPool = (inRoom && !rules.starters.empty()) ? rules.starters : ho.starters;
 		s.stageId = SelectDeterministicStarterStage(starterPool, s.matchSeed);
 		s.stageForm = 0;

@@ -2136,7 +2136,7 @@ namespace ForGloryOnline::CoreBackend
 
 		uint8_t maxPlayers = 2u;
 		const auto qmode = Detail::SearchModeToQueueMode(mode, maxPlayers);
-		const auto pol = smash4_online::resolve_wave1_queue_gate_policy(Detail::g_activeManifestSha256, nullptr);
+		const auto pol = ResolveEffectiveQueueGatePolicy(Detail::g_activeManifestSha256, nullptr);
 		std::string gateNotice;
 		if (!smash4_online::evaluate_wave1_queue_gate(qmode, pol, gateNotice))
 		{

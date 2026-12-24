@@ -739,7 +739,7 @@ namespace ForGloryOnline::CoreBackend
 				uint8_t defMax = 2u;
 				if (ParseQueueModeFromName(plan.queueToken, qmode, defMax))
 				{
-					const auto pol = smash4_online::resolve_wave1_queue_gate_policy(g_activeManifestSha256, nullptr);
+					const auto pol = ResolveEffectiveQueueGatePolicy(g_activeManifestSha256, nullptr);
 					std::string gateNotice;
 					if (!smash4_online::evaluate_wave1_queue_gate(qmode, pol, gateNotice))
 					{

@@ -518,6 +518,7 @@ namespace Smash4Online::Detail
 	uint8_t g_lastObservedStageId = 0xFF;
 	std::string g_activeMatchId;
 	uint32_t g_activeGameNumber = 0;
+	uint16_t g_roomMatchSeq = 0u;
 	std::string g_lastReportedRoomScene;
 	uint8_t g_lastReportedRoomScreen = 0xFF;
 
