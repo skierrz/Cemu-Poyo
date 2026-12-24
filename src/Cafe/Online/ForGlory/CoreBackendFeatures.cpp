@@ -41,6 +41,9 @@ namespace ForGloryOnline::CoreBackend
 		uint64_t g_nextChatMsgId = 1u;
 		uint64_t g_chatLastMessageMs = 0u;
 		std::vector<BrawlOnlineCore::ChatMessageView> g_chatLines;
+		std::atomic<bool> g_localChatDisabled{ false };
+		std::array<bool, 4> g_peerChatDisabledSlot{};
+		std::array<std::string, 4> g_peerChatDisabledName{};
 		bool g_qcOnCss = false;
 		std::vector<std::string> g_qcPhrases;
 
@@ -1396,6 +1399,68 @@ namespace ForGloryOnline::CoreBackend
 	}
 
 	// ---- Chat & QuickChat ----
+	void SetLocalChatDisabled(bool disabled) noexcept
+	{
+		Detail::g_localChatDisabled.store(disabled, std::memory_order_release);
+	}
+
+	bool IsLocalChatDisabled() noexcept
+	{
+		return Detail::g_localChatDisabled.load(std::memory_order_acquire);
+	}
+
+	void OnPeerChatDisabledSignal(int slot, const std::string& peerName, bool disabled)
+	{
+		if (slot < 0 || slot >= 4)
+			return;
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_peerChatDisabledSlot[static_cast<size_t>(slot)] = disabled;
+		if (disabled)
+			Detail::g_peerChatDisabledName[static_cast<size_t>(slot)] = peerName;
+		else
+			Detail::g_peerChatDisabledName[static_cast<size_t>(slot)].clear();
+	}
+
+	void ResetPeerChatDisabledState() noexcept
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_peerChatDisabledSlot.fill(false);
+		Detail::g_peerChatDisabledName.fill({});
+	}
+
+	bool IsPeerChatDisabled(int slot) noexcept
+	{
+		if (slot < 0 || slot >= 4)
+			return false;
+		std::lock_guard lk(Detail::g_mtx);
+		return Detail::g_peerChatDisabledSlot[static_cast<size_t>(slot)];
+	}
+
+	std::string FormatPeerChatDisabledNotice(std::string_view opponentName, bool rankedBlindActive)
+	{
+		std::string clean;
+		if (!rankedBlindActive)
+		{
+			clean.reserve(std::min<size_t>(opponentName.size(), 32u));
+			for (char ch : opponentName)
+			{
+				const unsigned char u = static_cast<unsigned char>(ch);
+				if (u < 0x20u || u == 0x7Fu)
+					continue;
+				clean.push_back(ch);
+				if (clean.size() >= 32u)
+					break;
+			}
+			while (!clean.empty() && clean.front() == ' ')
+				clean.erase(clean.begin());
+			while (!clean.empty() && clean.back() == ' ')
+				clean.pop_back();
+		}
+		if (clean.empty())
+			clean = "Opponent";
+		return clean + " has chat disabled";
+	}
+
 	bool ChatSend(const std::string& text)
 	{
 		std::lock_guard lk(Detail::g_mtx);
@@ -1409,7 +1474,27 @@ namespace ForGloryOnline::CoreBackend
 		m.text = text;
 		m.color = (Detail::g_room.inRoom && Detail::g_room.localSlot >= 0) ? Detail::g_room.localSlot : 0;
 		Detail::g_chatLines.push_back(std::move(m));
-		if (Detail::g_chatLines.size() > 100u)
+
+		// If a connected peer has chat disabled, still record/send the sender's message and append
+		// a grey system notice ("<OpponentName> has chat disabled") in the sender's chat modal.
+		for (size_t i = 0; i < Detail::g_peerChatDisabledSlot.size(); ++i)
+		{
+			if (!Detail::g_peerChatDisabledSlot[i])
+				continue;
+			std::string oppName = Detail::g_peerChatDisabledName[i];
+			if (oppName.empty() && Detail::g_room.inRoom && i < Detail::g_room.slots.size() &&
+			    Detail::g_room.slots[i].occupied)
+			{
+				oppName = Detail::g_room.slots[i].name;
+			}
+			BrawlOnlineCore::ChatMessageView sys{};
+			sys.id = Detail::g_nextChatMsgId++;
+			sys.kind = 2u; // Grey system notice (kSystemColor)
+			sys.text = FormatPeerChatDisabledNotice(oppName, /*rankedBlindActive=*/false);
+			Detail::g_chatLines.push_back(std::move(sys));
+		}
+
+		while (Detail::g_chatLines.size() > 100u)
 			Detail::g_chatLines.erase(Detail::g_chatLines.begin());
 		Detail::g_chatLastMessageMs = Detail::MonotonicNowMs();
 		++Detail::g_chatSerial;
@@ -1501,6 +1586,8 @@ namespace ForGloryOnline::CoreBackend
 	void ChatLeaveMatchGroup()
 	{
 		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_peerChatDisabledSlot.fill(false);
+		Detail::g_peerChatDisabledName.fill({});
 		Detail::g_chatLines.clear();
 		Detail::g_chatLastMessageMs = 0u;
 		++Detail::g_chatSerial;

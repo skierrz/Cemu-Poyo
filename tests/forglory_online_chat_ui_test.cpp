@@ -383,21 +383,21 @@ namespace
 
 	void TestBrawlOnlineFontScaleAndRenderedRect()
 	{
-		// Crisp BrawlOnline scale: 14px at 720p, ~16.8px at 1080p, ~19.1px at 1440p,
-		// capped at 22px at 4K (100% OS DPI) so text is crisp and readable at 1080p.
+		// Exact BrawlOnline OnlineChatUI.cpp scale: 13.0px at 720p, ~14.7px at 1080p,
+		// ~16.0px at 1440p, capped at 18.0px at 4K (100% OS DPI).
 		const float px720 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(720.0f, 1.0f, 100);
 		const float px1080 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(1080.0f, 1.0f, 100);
 		const float px1440 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(1440.0f, 1.0f, 100);
 		const float px4k = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(2160.0f, 1.0f, 100);
-		CHAT_CHECK(std::fabs(px720 - 14.0f) < 0.05f);
-		CHAT_CHECK(px1080 > 16.4f && px1080 < 17.3f);
-		CHAT_CHECK(px1440 > 18.6f && px1440 < 19.6f);
-		CHAT_CHECK(std::fabs(px4k - 22.0f) < 0.05f);
+		CHAT_CHECK(std::fabs(px720 - 13.0f) < 0.05f);
+		CHAT_CHECK(px1080 > 14.4f && px1080 < 15.0f);
+		CHAT_CHECK(px1440 > 15.7f && px1440 < 16.3f);
+		CHAT_CHECK(std::fabs(px4k - 18.0f) < 0.05f);
 
 		// Hostile float safety (NaN / Inf / negative / zero).
 		const float pxNan = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(
 			std::numeric_limits<float>::quiet_NaN(), -1.0f, 100);
-		CHAT_CHECK(std::isfinite(pxNan) && pxNan >= 13.5f && pxNan <= 22.0f);
+		CHAT_CHECK(std::isfinite(pxNan) && pxNan >= 12.0f && pxNan <= 18.0f);
 
 		// Default state across CSS, SSS, and in-match is COLLAPSED compact 1-line bar.
 		Harness h;
@@ -409,33 +409,113 @@ namespace
 		CHAT_CHECK(vis && collapsed);
 		CHAT_CHECK(x0 >= 5.0f && x0 <= 9.0f);  // Clean CSS left inset without touching Go Back
 		CHAT_CHECK(y0 >= 4.0f && y0 <= 7.0f);  // Clean 4-6px CSS top bezel margin
-		CHAT_CHECK(x1 > x0 && y1 > y0 && (y1 - y0) < 48.0f);
+		CHAT_CHECK(x1 > x0 && y1 > y0 && (y1 - y0) < 40.0f);
 
-		// In-match default also starts collapsed directly below top-left Ping with clean 6-8px gap.
+		// In-match single-line BrawlOnline taskbar-chip layout: collapsed "> Chat (T)" sits cleanly
+		// to the RIGHT of the top-left Ping pill on the EXACT same top row!
 		h.frame.onCss = false;
 		h.frame.inMatch = true;
 		const float pingH = ForGloryOnline::OnlineChatUi::ComputeTopLeftPingPillHeight(1080.0f, 1.0f);
 		const float chatOffset = ForGloryOnline::OnlineChatUi::ComputeTopLeftChatOffsetBelowPing(1080.0f, 1.0f);
-		CHAT_CHECK(pingH >= 20.0f && pingH < 40.0f);
+		CHAT_CHECK(pingH >= 18.0f && pingH < 36.0f);
 		CHAT_CHECK(chatOffset >= pingH + 7.0f);
-		const float pingBottomY = 8.0f + pingH;
+		const float pingRightX = 96.0f;
+		h.frame.topLeftBoxRightPx = pingRightX;
 		h.frame.topOffsetPx = chatOffset;
 		h.StepFrame();
 		h.StepFrame();
 		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
 		CHAT_CHECK(vis && collapsed);
-		CHAT_CHECK(x0 >= 7.0f && x0 <= 12.0f); // Left-aligned directly under Ping
-		CHAT_CHECK(y0 >= pingBottomY + 6.0f);  // Clean 6-8px vertical gap below Ping strip above
+		CHAT_CHECK(x0 >= pingRightX + 7.0f && x0 <= pingRightX + 10.0f); // Directly beside Ping pill
+		CHAT_CHECK(y0 >= 7.0f && y0 <= 10.0f);                           // Same compact top-left row as Ping!
 
+		// Expanded Chat opens below the top-left Ping pill so Ping stays unobstructed.
 		ForGloryOnline::OnlineChatUi::SetForceOpen(true);
 		h.StepFrame();
 		h.StepFrame();
 		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
 		CHAT_CHECK(vis && !collapsed);
 		CHAT_CHECK(x0 >= 0.0f && x1 > x0 + 100.0f && y0 >= chatOffset - 0.5f && y1 > y0 + 50.0f);
-		CHAT_CHECK(x1 < 1920.0f * 0.45f); // Default width stays compact top-left, never half the screen.
+		CHAT_CHECK(x1 < 1920.0f * 0.45f);
 
 		std::printf("[PASS] TestBrawlOnlineFontScaleAndRenderedRect\n");
+	}
+
+	void TestPerSessionCollapsePersistenceUnreadBadgeAndDisableChat()
+	{
+		Harness h;
+		h.StepFrame();
+		h.StepFrame();
+
+		// 1. User expands, then explicitly collapses chat -> persists across match/CSS/group transitions!
+		ForGloryOnline::OnlineChatUi::SetForceOpen(true);
+		h.StepFrame();
+		h.StepFrame();
+		ImGuiWindow* win = h.ChatWindow();
+		CHAT_CHECK(win != nullptr && !win->Collapsed);
+
+		// Simulate user clicking collapse triangle while open.
+		win->WantCollapseToggle = true;
+		h.StepFrame();
+		h.StepFrame();
+		CHAT_CHECK(win->Collapsed);
+
+		// Simulate match end (active=false), CSS return, Stage Select, and Match 2 (new groupNumber).
+		h.frame.active = false;
+		h.StepFrame();
+		h.frame.active = true;
+		h.frame.groupNumber = 2u;
+		h.frame.onCss = false;
+		h.frame.onStageSelect = true;
+		h.StepFrame();
+		h.frame.onStageSelect = false;
+		h.frame.inMatch = true;
+		h.StepFrame();
+		h.StepFrame();
+		CHAT_CHECK(win->Collapsed); // MUST remain minimized across matches until explicitly reopened!
+
+		// 2. Unread badge on minimized "> Chat (T)" pill widens the bar for peer messages and clears on open.
+		bool vis = false, collapsed = false;
+		float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
+		const float baseCollapsedW = x1 - x0;
+
+		ForGloryOnline::OnlineChatUi::LineInfo peerMsg{};
+		peerMsg.id = 10u;
+		peerMsg.kind = 0u; // Peer message
+		peerMsg.uid = "p2";
+		peerMsg.name = "Opponent";
+		peerMsg.text = "ggs";
+		h.frame.lines.push_back(peerMsg);
+		h.StepFrame();
+		h.StepFrame();
+		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
+		CHAT_CHECK(vis && collapsed);
+		CHAT_CHECK((x1 - x0) > baseCollapsedW + 20.0f); // Title now includes " - 1 unread"
+
+		// Expanding clears unread count; re-collapsing returns to base compact width.
+		ForGloryOnline::OnlineChatUi::SetForceOpen(true);
+		h.StepFrame();
+		h.StepFrame();
+		ForGloryOnline::OnlineChatUi::SetForceOpen(false);
+		h.StepFrame();
+		h.StepFrame();
+		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
+		CHAT_CHECK(vis && collapsed);
+		CHAT_CHECK(std::fabs((x1 - x0) - baseCollapsedW) < 2.0f);
+
+		// 3. Disable In-Game Chat hides BOTH chat window and Quick-Chat compass.
+		ForGloryOnline::OnlineChatUi::SetDisabledForTest(true);
+		CHAT_CHECK(ForGloryOnline::OnlineChatUi::IsDisabled());
+		h.frame.quickChat.open = true;
+		h.StepFrame();
+		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
+		CHAT_CHECK(!vis);
+		CHAT_CHECK(!ForGloryOnline::OnlineChatUi::IsShown());
+		ForGloryOnline::OnlineChatUi::SetDisabledForTest(false);
+		CHAT_CHECK(!ForGloryOnline::OnlineChatUi::IsDisabled());
+
+		std::printf("[PASS] TestPerSessionCollapsePersistenceUnreadBadgeAndDisableChat\n");
 	}
 } // namespace
 
@@ -449,6 +529,7 @@ int main()
 	TestSimultaneousToggleAndProgrammaticOverride();
 	TestEscapeDuringRefocusWindow();
 	TestBrawlOnlineFontScaleAndRenderedRect();
-	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (8/8)\n");
+	TestPerSessionCollapsePersistenceUnreadBadgeAndDisableChat();
+	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (9/9)\n");
 	return 0;
 }

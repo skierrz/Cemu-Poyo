@@ -1509,9 +1509,23 @@ void Configure(const std::filesystem::path& onlineDir)
 		else if (const char* envKey2 = std::getenv("SM4SHNET_CHAT_KEY"); envKey2 && envKey2[0])
 			keyExpr = envKey2;
 		if (const char* envDis = std::getenv("FORGLORY_DISABLE_CHAT"); envDis && envDis[0])
-			g_cfgDisableChat = (std::strcmp(envDis, "1") == 0 || std::strcmp(envDis, "true") == 0);
+			g_cfgDisableChat = (std::strcmp(envDis, "1") == 0 || std::strcmp(envDis, "true") == 0 || std::strcmp(envDis, "yes") == 0);
+		else if (const char* envDis2 = std::getenv("SM4SHNET_DISABLE_CHAT"); envDis2 && envDis2[0])
+			g_cfgDisableChat = (std::strcmp(envDis2, "1") == 0 || std::strcmp(envDis2, "true") == 0 || std::strcmp(envDis2, "yes") == 0);
 	}
 	SetChatKey(keyExpr);
+}
+
+bool IsDisabled() noexcept
+{
+	std::lock_guard lk(g_cfgMtx);
+	return g_cfgDisableChat;
+}
+
+void SetDisabledForTest(bool disabled) noexcept
+{
+	std::lock_guard lk(g_cfgMtx);
+	g_cfgDisableChat = disabled;
 }
 
 std::string KeyLabel(std::string_view expression)
@@ -1636,6 +1650,17 @@ void Display(const FrameInput& f)
 	const uint64_t now = NowSteadyMs();
 	const float fontPx = ComputeChatFontPx(std::max(1.0f, f.safeH), f.scale, TextSizePercent());
 
+	// Suppress both text chat and Quick-Chat compass cleanly when Disable In-Game Chat is active.
+	if (disabled)
+	{
+		g_linesShown.store(false, std::memory_order_release);
+		g_shown.store(false, std::memory_order_release);
+		g_lastRect = {};
+		g_activate.store(false, std::memory_order_release);
+		StopTyping(f);
+		return;
+	}
+
 	// Quick-Chat compass draws even when chat text window is collapsed or inactive on CSS.
 	if (f.quickChat.open)
 	{
@@ -1643,7 +1668,7 @@ void Display(const FrameInput& f)
 		DrawQuickChatCompass(f, qcFont, fontPx);
 	}
 
-	if (!f.active || disabled)
+	if (!f.active)
 	{
 		g_linesShown.store(false, std::memory_order_release);
 		g_shown.store(false, std::memory_order_release);
@@ -1713,15 +1738,22 @@ void Display(const FrameInput& f)
 
 	const ImGuiIO& io = ImGui::GetIO();
 	ImGuiWindow* const existingWin = ImGui::FindWindowByName(kWindowId);
+	const bool userToggled = (existingWin != nullptr && existingWin->WantCollapseToggle);
 	bool collapsed = existingWin && (existingWin->Collapsed != existingWin->WantCollapseToggle);
-	if (existingWin && existingWin->WantCollapseToggle)
+	if (userToggled)
 	{
 		s.peek = false;
+		s.autoCollapsed = false;
+		s.stageSelectAutoCollapsed = false;
 		// ImGui 1.89.5 applies SetNextWindowCollapsed BEFORE processing WantCollapseToggle
 		// inside Begin(), without clearing WantCollapseToggle in SetWindowCollapsed().
 		// Consume WantCollapseToggle here now that `collapsed` has incorporated it, so
 		// Begin() does not double-toggle window->Collapsed right back to its previous state.
 		existingWin->WantCollapseToggle = false;
+		// Persist user's explicit collapse/expand choice immediately for the rest of the session
+		// (and to chat-ui.ini when configured) so matches/CSS transitions never pop it back open.
+		s.applied.collapsed = collapsed;
+		SaveGeometry(s.applied, io.DisplaySize);
 	}
 
 	bool place = false;
@@ -1785,15 +1817,22 @@ void Display(const FrameInput& f)
 		                   (quickFolded ? (DPadWidth() + 2.0f * style.ItemInnerSpacing.x) : 0.0f);
 		const float maxPillW = std::max(40.0f, f.safeW - 2.0f * pad);
 		const float w = std::min(std::ceil(rawW), maxPillW);
-		const bool tuckCssTopLeft = f.onCss && !f.onStageSelect && !f.inMatch && f.topOffsetPx <= 0.0f;
+		const bool tuckCssTopLeft = f.onCss && !f.onStageSelect && !f.inMatch &&
+		                            f.topLeftBoxRightPx <= 0.0f && f.topOffsetPx <= 0.0f;
 		const float cssPadX = tuckCssTopLeft ? (6.0f * f.scale) : pad;
 		const float cssPadY = tuckCssTopLeft ? (5.0f * f.scale) : pad;
+		const bool sitBesidePing = (!f.onStageSelect && f.topLeftBoxRightPx > 0.0f);
 		const float pillX = f.onStageSelect
 			? (f.safeX + f.safeW - pad - w)
-			: (f.safeX + cssPadX);
-		const float pillY = f.safeY + cssPadY + (f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx));
+			: (sitBesidePing ? std::round(f.topLeftBoxRightPx + pad) : (f.safeX + cssPadX));
+		const float pillY = sitBesidePing
+			? std::round(f.safeY + pad)
+			: (f.safeY + cssPadY + (f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx)));
+		const float fitW = sitBesidePing
+			? std::min(w, std::max(40.0f, (f.safeX + f.safeW - pad) - pillX))
+			: w;
 		ImGui::SetNextWindowPos(ImVec2(pillX, pillY), ImGuiCond_Always);
-		ImGui::SetNextWindowSize(ImVec2(w, ImGui::GetFontSize() + 2.0f * framePadY), ImGuiCond_Always);
+		ImGui::SetNextWindowSize(ImVec2(fitW, ImGui::GetFontSize() + 2.0f * framePadY), ImGuiCond_Always);
 	}
 	else
 	{
