@@ -2621,6 +2621,9 @@ namespace Smash4Online
 	// Auto-dismisses WithFriendsMenu whenever the game has left MenuButtonSequenceScene /
 	// MenuViewWifiScene (vtbl=0x1010F20C, viewId=2) or entered an active online session state,
 	// preventing the With Friends modal from ever staying drawn over other menus or gameplay.
+	// Note: Before BaseSnapshot is captured (e.g. fresh Boot-to-Online on MenuViewWifiScene),
+	// curState is State::Booting; BOTH State::Booting and State::LocalCssIdle are valid idle
+	// menu states where the With Friends modal MUST stay open.
 	inline constexpr bool ShouldAutoDismissWithFriendsModal(
 		CodePromptKind prompt,
 		std::string_view curScene,
@@ -2630,7 +2633,7 @@ namespace Smash4Online
 	{
 		if (prompt != CodePromptKind::WithFriendsMenu)
 			return false;
-		if (curState != State::LocalCssIdle)
+		if (curState != State::Booting && curState != State::LocalCssIdle)
 			return true;
 		if (!curScene.empty() && curScene != "MenuButtonSequenceScene")
 			return true;

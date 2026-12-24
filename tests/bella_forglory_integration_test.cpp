@@ -10898,10 +10898,15 @@ namespace
 
 	void TestV038WithFriendsGuardSecondaryPadRoutingAndLiveUserJsonSync()
 	{
-		// 1. #81: WithFriendsMenu stays open ONLY on MenuButtonSequenceScene + MenuViewWifiScene
-		//    (vtbl=0x1010F20C, viewId=2) while LocalCssIdle; auto-dismisses on any other view/scene/state.
+		// 1. #81 & 0.3.9 regression: WithFriendsMenu MUST stay open on MenuButtonSequenceScene +
+		//    MenuViewWifiScene (vtbl=0x1010F20C, viewId=2) in BOTH State::Booting (fresh Boot-to-Online
+		//    before BaseSnapshot capture!) AND State::LocalCssIdle; auto-dismisses on any other view/scene/state.
+		BFG_CHECK(!Smash4Online::ShouldAutoDismissWithFriendsModal(
+			Smash4Online::CodePromptKind::WithFriendsMenu, "MenuButtonSequenceScene", 0x1010F20Cu, 2, Smash4Online::State::Booting));
 		BFG_CHECK(!Smash4Online::ShouldAutoDismissWithFriendsModal(
 			Smash4Online::CodePromptKind::WithFriendsMenu, "MenuButtonSequenceScene", 0x1010F20Cu, 2, Smash4Online::State::LocalCssIdle));
+		BFG_CHECK(Smash4Online::ShouldAutoDismissWithFriendsModal(
+			Smash4Online::CodePromptKind::WithFriendsMenu, "MenuButtonSequenceScene", 0x1010F20Cu, 2, Smash4Online::State::Searching));
 		BFG_CHECK(!Smash4Online::ShouldAutoDismissWithFriendsModal(
 			Smash4Online::CodePromptKind::None, "MeleeScene", 0x1010E208u, 0, Smash4Online::State::InMatchRollback));
 		BFG_CHECK(Smash4Online::ShouldAutoDismissWithFriendsModal(

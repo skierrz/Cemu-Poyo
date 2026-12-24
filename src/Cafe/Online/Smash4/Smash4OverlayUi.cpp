@@ -349,8 +349,15 @@ namespace
 			title, subtitle, 0u, 0u, cx0, cy0, innerW);
 
 		// Global Escape or click outside the modal card cleanly dismisses With Friends.
+		// Guard against dismissing on the exact first frame the modal opens (e.g. a mouse
+		// click on the top-left With Friends tile outside the centered modal card bounds).
+		static int s_wfLastRenderedFrame = -100;
+		const int curImGuiFrame = ImGui::GetFrameCount();
+		const bool wfJustOpened = (s_wfLastRenderedFrame + 1 < curImGuiFrame);
+		s_wfLastRenderedFrame = curImGuiFrame;
+
 		bool dismissModal = ImGui::IsKeyPressed(ImGuiKey_Escape, false);
-		if (!dismissModal && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+		if (!dismissModal && !wfJustOpened && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
 		{
 			const ImVec2 mp = ImGui::GetMousePos();
 			if (mp.x < cardX0 || mp.x > cardX1 || mp.y < cardY0 || mp.y > cardY1)

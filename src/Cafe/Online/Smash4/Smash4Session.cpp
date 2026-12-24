@@ -888,13 +888,18 @@ namespace Smash4Online
 			out.localFighterId = g_localLiveFighterId;
 			out.localCostumeId = g_localLiveCostumeId;
 			out.targetCode = code;
+			const uint32_t activeVtbl = g_activeMenuViewVtbl.load(std::memory_order_acquire);
+			const int32_t activeViewId = g_activeMenuViewId.load(std::memory_order_acquire);
 			if (ShouldAutoDismissWithFriendsModal(
 			        g_codePrompt,
 			        g_currentScene,
-			        g_activeMenuViewVtbl.load(std::memory_order_acquire),
-			        g_activeMenuViewId.load(std::memory_order_acquire),
+			        activeVtbl,
+			        activeViewId,
 			        out.state))
 			{
+				cemuLog_log(LogType::Force,
+					"[Smash4OnlineUI] Auto-dismissing WithFriendsMenu (scene='{}', vtbl=0x{:08x}, viewId={}, state={})",
+					g_currentScene, activeVtbl, activeViewId, static_cast<int>(out.state));
 				g_codePrompt = CodePromptKind::None;
 				g_codePromptError.clear();
 				BumpFilterSnapEpoch();
