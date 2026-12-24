@@ -16,6 +16,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -219,6 +220,8 @@ struct RelayPeerTarget {
     uint16_t lan_port = 0;
     std::string ipv6_host;
     uint16_t ipv6_port = 0;
+    // Optional signaled remote peer NAT port stride (0 = unknown; never inferred from local router).
+    int32_t peer_port_stride = 0;
 };
 
 struct RelayConfig {
@@ -239,7 +242,7 @@ struct RelayConfig {
     RelayPolicy policy = RelayPolicy::kAuto;
     uint32_t direct_prefer_ms = 3500;           // In kAuto, hold kUnconnected up to this window so asymmetric PC load skew (desktop vs laptop) + WAN direct punches succeed before relay fallback
     uint32_t direct_failover_quiet_ms = 1500;   // In kAuto, fail over to warm regional relay if direct path goes silent > this window (>1000ms IPv4->IPv6 failover)
-    uint32_t punch_timeout_ms = 2500;
+    uint32_t punch_timeout_ms = 4000;           // Must be >= direct_prefer_ms so initial punching never goes dark before relay fallback or during CoW load skew
     uint32_t upgrade_punch_initial_ms = 500;    // Mid-match background upgrade punch initial interval (doubles up to upgrade_punch_max_ms)
     uint32_t upgrade_punch_max_ms = 10000;      // Mid-match background upgrade punch max backoff interval
     uint32_t direct_rtt_hysteresis_ms = 5;      // Prefer Direct P2P on ties/near-ties: allow upgrade whenever direct RTT <= relayed e2e RTT + margin
@@ -252,8 +255,8 @@ struct RelayConfig {
     bool enable_qos = true;                     // Windows qWave Voice DSCP + MediaStreamingMode (WAN only; auto-unmarks after 3s silence)
     bool enable_midmatch_upgrade = true;        // Mid-match relay -> direct background upgrade (overridable via SM4SHNET_P2P_MIDMATCH_UPGRADE=0)
     uint32_t mm_observed_ipv4_be = 0;           // MM-observed reflexive public IPv4 (gates RFC1918 LAN punching to same-NAT peers)
-    uint16_t mm_observed_port = 0;              // MM-observed reflexive UDP port (compared with relay ack to infer observed_port_stride)
-    int32_t observed_port_stride = 0;
+    uint16_t mm_observed_port = 0;              // MM-observed reflexive UDP port (compared with relay ack to measure local router stride)
+    int32_t observed_port_stride = 0;           // Local router observed port stride (telemetry only; never applied to remote peer punch plans)
     std::vector<RelayPeerTarget> peers;
     // Optional per-slot direct P2P authentication tokens (0 = fall back to match connect_token).
     std::array<uint64_t, kMaxPlayers> peer_connect_tokens{};
@@ -322,6 +325,22 @@ public:
         return direct_rtt_us <= (relayed_e2e_rtt_us + margin_us);
     }
 
+    // Computes the effective initial aggressive hole-punching window in ms.
+    // Guarantees:
+    //   1. Never shorter than direct_prefer_ms (eliminates any zero-punch blackout
+    //      while peers are still kUnconnected awaiting direct_prefer_ms expiry).
+    //   2. When peer-first holdback (DS-Lite AFTR or ConnectOrder retry) delays
+    //      outbound IPv4 punches by peer_first_wait_ms, extends the punch window
+    //      by peer_first_wait_ms so the peer still receives the full punch budget.
+    static uint32_t effective_punch_timeout_ms(const RelayConfig& cfg) noexcept {
+        uint32_t base_ms = std::max<uint32_t>(cfg.punch_timeout_ms, cfg.direct_prefer_ms);
+        if (cfg.carrier_changed_port_dslite && cfg.peer_first_wait_ms > 0u) {
+            const uint64_t extended = uint64_t(base_ms) + uint64_t(cfg.peer_first_wait_ms);
+            base_ms = static_cast<uint32_t>(std::min<uint64_t>(extended, 60'000ull));
+        }
+        return base_ms;
+    }
+
     // Opens the external UDP socket and allocates one local loopback UDP bridge
     // socket (127.0.0.1:ephemeral) per remote peer slot.
     bool open(const RelayConfig& cfg, std::string& err);
@@ -346,6 +365,9 @@ public:
                                     uint32_t src_ipv4_be,
                                     uint16_t src_port,
                                     uint64_t now_us);
+
+    using V4TxHookFn = std::function<void(uint32_t dst_ipv4_be, uint16_t dst_port, const uint8_t* data, size_t len)>;
+    void set_v4_tx_hook_for_test(V4TxHookFn hook);
 
     uint64_t opened_at_us() const;
 

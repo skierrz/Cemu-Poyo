@@ -2570,6 +2570,103 @@ void test_sa_110ms_direct_preference_monotonic_punch_rtt_and_delay_update() {
     std::printf("[PASS] test_sa_110ms_direct_preference_monotonic_punch_rtt_and_delay_update\n");
 }
 
+void test_jp_pppoe_ssdp_punch_window_and_stride_isolation() {
+    // 1. SSDP search targets include WANPPPConnection:1 and upnp:rootdevice, and default timeout is 2000ms.
+    CHECK(kDefaultUpnpSsdpDiscoveryTimeoutMs == 2000u);
+    bool has_wanppp = false;
+    bool has_rootdev = false;
+    for (const char* st : kUpnpSsdpSearchTargets) {
+        if (std::string_view(st) == "urn:schemas-upnp-org:service:WANPPPConnection:1") has_wanppp = true;
+        if (std::string_view(st) == "upnp:rootdevice") has_rootdev = true;
+    }
+    CHECK(has_wanppp);
+    CHECK(has_rootdev);
+
+    // 2. Default punch_timeout_ms >= direct_prefer_ms and effective_punch_timeout_ms extends by peer_first_wait_ms.
+    {
+        RelayConfig def{};
+        CHECK(def.punch_timeout_ms >= def.direct_prefer_ms);
+        CHECK(RelayClient::effective_punch_timeout_ms(def) == def.punch_timeout_ms);
+
+        RelayConfig lowered{};
+        lowered.direct_prefer_ms = 3500u;
+        lowered.punch_timeout_ms = 2500u;
+        CHECK(RelayClient::effective_punch_timeout_ms(lowered) == 3500u);
+
+        lowered.carrier_changed_port_dslite = true;
+        lowered.peer_first_wait_ms = 1000u;
+        CHECK(RelayClient::effective_punch_timeout_ms(lowered) == 4500u);
+    }
+
+    // 3. Local router observed_port_stride (+17) NEVER pollutes remote peer's punch plan;
+    //    explicitly signaled RelayPeerTarget::peer_port_stride (+3) DOES apply to that peer.
+    {
+        RelayConfig cfg{};
+        cfg.bind_host = "127.0.0.1";
+        cfg.relay_host = "127.0.0.1";
+        cfg.relay_port = 43298u;
+        cfg.match_id = 0x57310905u;
+        cfg.relay_token = 0x1111222233334444ull;
+        cfg.connect_token = 0x5555666677778888ull;
+        cfg.local_slot = 0;
+        cfg.num_players = 3;
+        cfg.policy = RelayPolicy::kAuto;
+        cfg.mm_observed_port = 40000u;
+        cfg.enable_low_ttl_opener = false;
+        cfg.enable_low_port_punch = false;
+        cfg.enable_port_stride_prediction = true;
+        cfg.enable_upnp_natpmp = false;
+        cfg.enable_qos = false;
+
+        RelayPeerTarget p1{1, "198.51.100.31", 50000u, "", 0u, "", 0u, 0};  // unknown remote stride
+        RelayPeerTarget p2{2, "198.51.100.32", 52000u, "", 0u, "", 0u, 3};  // signaled remote stride +3
+        cfg.peers.push_back(p1);
+        cfg.peers.push_back(p2);
+
+        RelayClient rc;
+        std::string err;
+        CHECK(rc.open(cfg, err));
+
+        const uint32_t ip1 = htonl((198u << 24) | (51u << 16) | (100u << 8) | 31u);
+        const uint32_t ip2 = htonl((198u << 24) | (51u << 16) | (100u << 8) | 32u);
+        std::vector<uint16_t> ports1, ports2;
+        rc.set_v4_tx_hook_for_test([&](uint32_t dst_ip, uint16_t dst_port, const uint8_t* data, size_t len) {
+            RelayPacket pkt{};
+            if (!decode_relay_packet(data, len, pkt) || pkt.type != RelayMsgType::kPunch) return;
+            if (dst_ip == ip1) ports1.push_back(dst_port);
+            if (dst_ip == ip2) ports2.push_back(dst_port);
+        });
+
+        const uint64_t t0 = rc.opened_at_us();
+        RelayPacket rack{};
+        rack.type = RelayMsgType::kRelayRegisterAck;
+        rack.match_id = cfg.match_id;
+        rack.slot = 0u;
+        rack.status = 0u;
+        rack.observed_ipv4_be = htonl((203u << 24) | (0u << 16) | (113u << 8) | 9u);
+        rack.observed_port = 40017u; // local stride = +17
+        std::vector<uint8_t> wire;
+        CHECK(encode_relay_packet(rack, wire));
+        rc.inject_inbound_v4_for_test(wire.data(), wire.size(), htonl(INADDR_LOOPBACK), cfg.relay_port, t0 + 5'000ull);
+        CHECK(rc.observed_port_stride() == 17);
+
+        uint64_t now = t0 + 10'000ull;
+        for (int s = 0; s < 6; ++s) {
+            rc.poll_once(now);
+            now += 70'000ull;
+        }
+        // Peer 1 (unknown stride): must probe +1 (50001) and NEVER local router's +17 (50017).
+        CHECK(std::find(ports1.begin(), ports1.end(), uint16_t(50001u)) != ports1.end());
+        CHECK(std::find(ports1.begin(), ports1.end(), uint16_t(50017u)) == ports1.end());
+        // Peer 2 (explicitly signaled stride +3): must probe +3 (52003) and NEVER local +17 (52017).
+        CHECK(std::find(ports2.begin(), ports2.end(), uint16_t(52003u)) != ports2.end());
+        CHECK(std::find(ports2.begin(), ports2.end(), uint16_t(52017u)) == ports2.end());
+        rc.close();
+    }
+
+    std::printf("[PASS] test_jp_pppoe_ssdp_punch_window_and_stride_isolation\n");
+}
+
 } // namespace
 
 int main() {
@@ -2588,9 +2685,10 @@ int main() {
     test_rectangle_profile_ssot_and_bijection();
     test_handshake_late_peer_cached_ack_no_deadlock();
     test_sa_110ms_direct_preference_monotonic_punch_rtt_and_delay_update();
+    test_jp_pppoe_ssdp_punch_window_and_stride_isolation();
 
     if (g_failures == 0) {
-        std::printf("[PASS] wiiunet_core_test: all 15 suites passed (0 allocs on hot path, 25k torture, NAT+LoopWatch+RectangleProfile+LateAck+SA110ms)\n");
+        std::printf("[PASS] wiiunet_core_test: all 16 suites passed (0 allocs on hot path, 25k torture, NAT+LoopWatch+RectangleProfile+LateAck+SA110ms+JpPppoeStride)\n");
         return 0;
     }
     std::fprintf(stderr, "[FAIL] wiiunet_core_test: %d failure(s)\n", g_failures);
