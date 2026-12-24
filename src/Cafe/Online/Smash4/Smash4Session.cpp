@@ -1,4 +1,5 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#include "Cafe/Online/Smash4/Smash4AudioRollback.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Online/Smash4/Smash4Theme.h"
 #include "Cafe/Online/ForGlory/ForGloryOnlineChatUi.h"
@@ -4182,6 +4183,7 @@ namespace Smash4Online
 
 	void Shutdown()
 	{
+		Smash4AudioRollback::Shutdown();
 		StopMatchDriveKeepAwake();
 		FlushPendingSavedPick();
 		CloseS4ssSocket();

@@ -5,7 +5,11 @@
 #include <mmreg.h>
 #include <dsound.h>
 
+#include "AudioLatencyRing.h"
 #include "IAudioAPI.h"
+
+#include <atomic>
+#include <mutex>
 
 struct IXAudio2;
 struct IXAudio2Voice;
@@ -41,13 +45,19 @@ public:
 	bool Stop() override;
 	bool FeedBlock(sint16* data) override;
 	bool NeedAdditionalBlocks() const override;
+	void NotifyDiscontinuity(uint32 rollbackFrames = 0u) override;
+	void NotifyRollbackBurst(uint32 rollbackFrames) override;
+	void NotifyTransitionFade() override;
 
 	static bool InitializeStatic();
 	static void Destroy();
 	static std::vector<DeviceDescriptionPtr> GetDevices();
 
 private:
+	struct VoiceCallback;
 	uint32 GetQueuedBuffers() const;
+	void SubmitPendingLocked(bool allowFadeDrain);
+	void OnVoiceBufferEnd();
 
 	struct XAudioDeleter
 	{
@@ -64,10 +74,14 @@ private:
 
 	std::unique_ptr<IXAudio2, XAudioDeleter> m_xaudio;
 	std::wstring m_device_id;
+	std::unique_ptr<uint8[]> m_audio_buffer[kBlockCount];
+	std::unique_ptr<VoiceCallback> m_voice_callback;
 	std::unique_ptr<IXAudio2MasteringVoice, VoiceDeleter> m_mastering_voice;
 	std::unique_ptr<IXAudio2SourceVoice, VoiceDeleter> m_source_voice;
-	
-	std::unique_ptr<uint8[]> m_audio_buffer[kBlockCount];
+
+	mutable std::mutex m_mutex;
+	AudioLatencyRing m_ring;
+	std::atomic<bool> m_accept_callbacks{ false };
 	DWORD m_sound_buffer_size = 0;
 	uint32_t m_offset = 0;
 	uint32_t m_blocks_queued = 0;

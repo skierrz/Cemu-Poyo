@@ -1,5 +1,6 @@
 #include "Cafe/Online/OnlinePlugin.h"
 #include "Cafe/Online/ForGlory/ForGloryOnlineChatUi.h"
+#include "Cafe/Online/Smash4/Smash4AudioRollback.h"
 #include "Cafe/Online/Smash4/Smash4Online.h"
 #include "Cafe/Online/Smash4/Smash4OverlayUi.h"
 #include "Cafe/Rollback/Rollback.h"
@@ -904,6 +905,52 @@ namespace Smash4Online
 			bool IsOnlineSessionActive() const override
 			{
 				return Smash4Online::IsOnlineSessionActive();
+			}
+
+			bool IsRollbackFreeAudioActive() const override
+			{
+				return Smash4AudioRollback::IsActive();
+			}
+
+			void OnRollbackMatchBegin(bool isGameplayMode, bool isFullRamVerify, uint32_t axIstThreadVa) override
+			{
+				Smash4AudioRollback::OnMatchBegin(isGameplayMode, isFullRamVerify, axIstThreadVa);
+			}
+
+			void OnRollbackMatchEnd() override
+			{
+				Smash4AudioRollback::OnMatchEnd();
+			}
+
+			void OnBeforeRollbackRestore(int32_t targetFrame) override
+			{
+				Smash4AudioRollback::OnBeforeRestore(targetFrame);
+			}
+
+			void OnRollbackFrameBegin(int32_t frame, bool isResim) override
+			{
+				Smash4AudioRollback::OnFrameBegin(frame, isResim);
+			}
+
+			void OnRollbackFrameEnd(int32_t frame, bool isResim) override
+			{
+				Smash4AudioRollback::OnFrameEnd(frame, isResim);
+			}
+
+			void OnRollbackConfirmedFrame(int32_t confirmedFrame) override
+			{
+				Smash4AudioRollback::OnConfirmedFrame(confirmedFrame);
+			}
+
+			void CollectRollbackExcludedAudioRam(std::vector<std::pair<uint32_t, uint32_t>>& pageExcludedOut,
+			                                     std::vector<std::pair<uint32_t, uint32_t>>& subPagePreservedOut) const override
+			{
+				Smash4AudioRollback::CollectExcludedRam(pageExcludedOut, subPagePreservedOut);
+			}
+
+			void CollectRollbackExcludedAudioThreads(std::vector<uint32_t>& threadGuestVasOut) const override
+			{
+				Smash4AudioRollback::CollectExcludedThreads(threadGuestVasOut);
 			}
 
 			OnlinePlugin::HarnessResult HandleHarnessCommand(

@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace picojson
 {
@@ -114,6 +116,18 @@ namespace OnlinePlugin
 		virtual int GetChatHotkeyWxCode() const { return 'T'; }
 		virtual bool IsChatTyping() const { return false; }
 
+		// Optional rollback-free audio lifecycle hooks (no-ops/false by default)
+		virtual bool IsRollbackFreeAudioActive() const { return false; }
+		virtual void OnRollbackMatchBegin(bool /*isGameplayMode*/, bool /*isFullRamVerify*/, uint32_t /*axIstThreadVa*/) {}
+		virtual void OnRollbackMatchEnd() {}
+		virtual void OnBeforeRollbackRestore(int32_t /*targetFrame*/) {}
+		virtual void OnRollbackFrameBegin(int32_t /*frame*/, bool /*isResim*/) {}
+		virtual void OnRollbackFrameEnd(int32_t /*frame*/, bool /*isResim*/) {}
+		virtual void OnRollbackConfirmedFrame(int32_t /*confirmedFrame*/) {}
+		virtual void CollectRollbackExcludedAudioRam(std::vector<std::pair<uint32_t, uint32_t>>& /*pageExcludedOut*/,
+		                                             std::vector<std::pair<uint32_t, uint32_t>>& /*subPagePreservedOut*/) const {}
+		virtual void CollectRollbackExcludedAudioThreads(std::vector<uint32_t>& /*threadGuestVasOut*/) const {}
+
 		// Harness IPC dispatch
 		virtual HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,
 		                                           picojson::object& res, std::string& errOut) = 0;
@@ -181,6 +195,17 @@ namespace OnlinePlugin
 	void ActivateChat();
 	int GetChatHotkeyWxCode();
 	bool IsChatTyping();
+
+	bool IsRollbackFreeAudioActive();
+	void OnRollbackMatchBegin(bool isGameplayMode, bool isFullRamVerify, uint32_t axIstThreadVa);
+	void OnRollbackMatchEnd();
+	void OnBeforeRollbackRestore(int32_t targetFrame);
+	void OnRollbackFrameBegin(int32_t frame, bool isResim);
+	void OnRollbackFrameEnd(int32_t frame, bool isResim);
+	void OnRollbackConfirmedFrame(int32_t confirmedFrame);
+	void CollectRollbackExcludedAudioRam(std::vector<std::pair<uint32_t, uint32_t>>& pageExcludedOut,
+	                                     std::vector<std::pair<uint32_t, uint32_t>>& subPagePreservedOut);
+	void CollectRollbackExcludedAudioThreads(std::vector<uint32_t>& threadGuestVasOut);
 
 	HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,
 	                                   picojson::object& res, std::string& errOut);

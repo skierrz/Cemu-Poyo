@@ -21,12 +21,15 @@ public:
 	void Allocate();
 	void Deallocate();
 	bool IsAllocated() const { return m_allocation != nullptr; }
+	void* GetAllocationPtr() const { return m_allocation; }
+	uint32 GetAllocationSize() const { return m_allocationSize; }
 
 	static bool HasAnyAllocations();
 private:
 	friend class CafeStaticVarBase;
 	std::vector<CafeStaticVarBase*>* m_vars{}; // pointer to make this class constinit compatible
 	void* m_allocation{};
+	uint32 m_allocationSize{};
 	Mode m_mode;
 };
 

@@ -72,6 +72,8 @@ namespace Smash4Online::Detail
 	inline uint32_t VaNothingNameScratch() noexcept { return ResolveScratchVa(kOffNothingNameScratch); }
 	inline uint32_t VaBtn08ChildHandleScratch() noexcept { return ResolveScratchVa(kOffBtn08ChildHandleScratch); }
 	inline uint32_t VaCssRuleBoolScratch() noexcept { return ResolveScratchVa(kOffCssRuleBoolScratch); }
+	inline uint32_t VaNusPlayTempHandleScratch() noexcept { return ResolveScratchVa(kOffNusPlayTempHandleScratch); }
+	inline uint32_t VaNusStopTempHandleScratch() noexcept { return ResolveScratchVa(kOffNusStopTempHandleScratch); }
 	inline uint32_t VaPopupParamScratch() noexcept { return ResolveScratchVa(kOffPopupParamScratch); }
 
 	inline bool IsForGloryMode() noexcept

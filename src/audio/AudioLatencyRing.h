@@ -5,9 +5,12 @@
 //     bit-exact unity passthrough inside steady-state deadband, 1..8 channels)
 //   - Temporary 32 ms rollback burst cushion (1 s hold, -1 ms / 500 ms decay back to
 //     base latency in <= 5 s, zero permanent latency ratcheting)
-//   - Strict <= 48 ms steady-state latency ceiling (at delay=2) and click-free 3 ms
-//     underrun fade-out / resume / discontinuity crossfade ramps.
-// Pure header-only utility shared by CubebAPI and headless audio unit tests.
+//   - Strict <= 48 ms steady-state latency ceiling (at delay=2)
+//   - Click-free 6 ms raised-cosine (Hann, C1-smooth) fade-out / resume / crossfade ramps
+//   - Post-underrun and scene-transition re-priming hysteresis (eliminates 30-50 Hz
+//     chopper/buzzsaw static during heavy menu/scene load stalls)
+// Pure header-only utility shared by CubebAPI, DirectSoundAPI, XAudio2API, XAudio27API,
+// and standalone audio unit tests.
 
 #include <algorithm>
 #include <array>
@@ -22,7 +25,7 @@ class AudioLatencyRing
 {
 public:
 	static constexpr uint32_t kHardSurplusBlocks = 2;
-	static constexpr uint32_t kFadeMs = 3;
+	static constexpr uint32_t kFadeMs = 6;
 	static constexpr uint32_t kMaxChannels = 8;
 	static constexpr size_t kPullWindowSize = 16;
 
@@ -52,15 +55,19 @@ public:
 		uint64_t droppedOldFrames = 0;
 		uint64_t underrunEvents = 0;
 		uint64_t underrunFrames = 0;
+		uint64_t reprimeEvents = 0;
+		uint64_t reprimeSilenceFrames = 0;
 		size_t peakBufferedFrames = 0;
 		uint64_t resampledOutputFrames = 0;
 		uint64_t rollbackNotes = 0;
+		uint64_t transitionFades = 0;
 	};
 
 	struct LatencyPolicy
 	{
 		size_t needThresholdFrames = 0;
 		size_t effectiveTargetFrames = 0;
+		size_t reprimeThresholdFrames = 0;
 		size_t softSurplusFrames = 0;
 		size_t hardMaxFrames = 0;
 	};
@@ -89,14 +96,33 @@ public:
 	bool IsSkewEngaged() const noexcept { return m_skewEngaged; }
 	uint32_t GetRollbackExtraMs() const noexcept { return m_rollbackExtraMs; }
 	bool InRollbackGuard() const noexcept { return m_rollbackSuppressFrames > 0u; }
+	bool IsRepriming() const noexcept { return m_repriming; }
+	bool NeedsFadeOutDrain() const noexcept
+	{
+		if (m_underrunFadeRem > 0u)
+			return true;
+		if (!m_hasOutput || m_inUnderrun)
+			return false;
+		for (uint32_t ch = 0; ch < m_channels; ++ch)
+		{
+			if (m_lastOut[ch] != 0)
+				return true;
+		}
+		return false;
+	}
 
-	// Lock-free buffered frame query (safe to call from AXOut_update without contending with WASAPI data_cb).
+	// Lock-free buffered frame query (safe to call from AXOut_update without contending with audio callback).
 	size_t BufferedFramesAtomic() const noexcept
 	{
 		return m_bufferedFramesAtomic.load(std::memory_order_acquire);
 	}
 
 	bool NeedAdditionalBlocks(uint32_t delayBlocks) const noexcept
+	{
+		return NeedAdditionalBlocksWithExternal(delayBlocks, 0u);
+	}
+
+	bool NeedAdditionalBlocksWithExternal(uint32_t delayBlocks, size_t externalBufferedFrames) const noexcept
 	{
 		const uint32_t clampedDelay = std::min<uint32_t>(delayBlocks, m_capacityBlocks - 1u);
 		const size_t baseThreshold = static_cast<size_t>(clampedDelay) * m_samplesPerBlock;
@@ -110,7 +136,7 @@ public:
 			const size_t rbThreshold = std::min<size_t>(maxTarget, std::min<size_t>(maxRbFrames, baseThreshold + extraFrames));
 			threshold = std::max(baseThreshold, rbThreshold);
 		}
-		return BufferedFramesAtomic() < threshold;
+		return (BufferedFramesAtomic() + externalBufferedFrames) < threshold;
 	}
 
 	// Must be called with external lock held (or single-threaded in unit tests).
@@ -153,6 +179,12 @@ public:
 
 		p.needThresholdFrames = needThreshold;
 		p.effectiveTargetFrames = effectiveTarget;
+		// Re-prime threshold after an underrun or scene-transition fade: wait until at least
+		// effectiveTarget (24 ms = 2 blocks at delay=2, or 1 block at delay<=1) is buffered so
+		// intermittent loading trickles never cause 30-50 Hz fade-in/fade-out chopper buzz.
+		p.reprimeThresholdFrames = std::min(
+			p.effectiveTargetFrames,
+			std::max<size_t>(m_samplesPerBlock, steadyTarget));
 		p.softSurplusFrames = std::min(m_capacityFrames, p.effectiveTargetFrames + (m_samplesPerBlock / 2u));
 		// Keep hardMax bounded by baseHardMax (48 ms at delay=2) while ensuring >= 1 block above target.
 		p.hardMaxFrames = std::min(
@@ -187,7 +219,9 @@ public:
 
 		m_hasOutput = false;
 		m_inUnderrun = false;
+		m_repriming = false;
 		m_pendingCrossfade = false;
+		m_trimAfterHardOverflow = false;
 		m_crossfadeTotal = 0;
 		m_crossfadeRem = 0;
 		m_underrunFadeTotal = 0;
@@ -200,6 +234,7 @@ public:
 
 	// Arms a temporary rollback burst cushion (up to 32 ms total target), held for 1 s
 	// and decayed at -1 ms / 500 ms back to nominal base latency (<= 5 s, zero ratcheting).
+	// Does NOT inject a crossfade when the audio stream itself is continuous (rollback-free audio).
 	void NoteRollback(uint32_t rollbackFrames) noexcept
 	{
 		if (m_sampleRate == 0u)
@@ -220,7 +255,7 @@ public:
 	}
 
 	// Signals a rollback or timeline discontinuity so the next Pull() applies
-	// a click-free kFadeMs (3 ms) crossfade from the last emitted sample.
+	// a click-free kFadeMs (6 ms) Hann crossfade from the last emitted sample.
 	// When rollbackFrames > 0, also arms the temporary rollback burst cushion.
 	void NotifyDiscontinuity(uint32_t rollbackFrames = 0u) noexcept
 	{
@@ -230,6 +265,38 @@ public:
 			m_pendingCrossfade = true;
 		if (rollbackFrames > 0u)
 			NoteRollback(rollbackFrames);
+	}
+
+	// Signals a coarse scene or BaseSnapshot transition: discards stale pre-transition
+	// buffered frames, smoothly Hann-fades active audio out to silence over kFadeMs (6 ms),
+	// and holds re-priming silence until fresh post-transition audio fills to target.
+	void NotifyTransitionFade() noexcept
+	{
+		if (m_sizeFrames > 0u)
+			DiscardOldestFrames(m_sizeFrames);
+		m_postPullAvgFrames = 0.0;
+		m_postPullAvgInit = false;
+		m_sustainedSurplusFrames = 0;
+		m_fracPhase = 0.0;
+		m_hasPrevSample = false;
+		m_fillAvgInit = false;
+		m_pendingCrossfade = false;
+		m_trimAfterHardOverflow = false;
+		m_crossfadeRem = 0;
+
+		const uint32_t fadeLen = std::max<uint32_t>(1u, (m_sampleRate * kFadeMs) / 1000u);
+		if (m_hasOutput && !m_inUnderrun)
+		{
+			m_inUnderrun = true;
+			m_underrunStart = m_lastOut;
+			m_underrunFadeTotal = fadeLen;
+			m_underrunFadeRem = fadeLen;
+		}
+		if (m_hasOutput)
+			m_repriming = true;
+
+		++m_stats.transitionFades;
+		m_bufferedFramesAtomic.store(0, std::memory_order_release);
 	}
 
 	// Trims oldest frames down to effectiveTargetFrames (e.g. before starting stream playback).
@@ -275,12 +342,12 @@ public:
 				DiscardOldestFrames(dropFrames);
 				++m_stats.hardTrims;
 				m_stats.droppedOldFrames += dropFrames;
-				m_postPullAvgFrames = static_cast<double>(keepExisting);
-				m_fillAvgFrames = static_cast<double>(desiredPostPush);
-				m_fillAvgInit = true;
+				m_postPullAvgInit = false;
+				m_fillAvgInit = false;
 				m_sustainedSurplusFrames = 0;
 				m_fracPhase = 0.0;
 				m_hasPrevSample = false;
+				m_trimAfterHardOverflow = (m_rollbackExtraMs == 0u);
 				if (m_hasOutput && !m_inUnderrun)
 					m_pendingCrossfade = true;
 			}
@@ -306,7 +373,8 @@ public:
 
 	// Consumer: fills `nframes` frames into `outputBuffer` with smooth +/-0.5%
 	// 4-tap Catmull-Rom PI clock-skew tracking, temporary rollback burst cushion,
-	// and click-free 3 ms fade-out / resume / crossfade ramps. Returns `nframes`.
+	// post-underrun re-priming hysteresis, and click-free 6 ms Hann fade-out / resume /
+	// crossfade ramps. Returns `nframes`.
 	size_t Pull(void* outputBuffer, size_t nframes, uint32_t delayBlocks) noexcept
 	{
 		if (!outputBuffer || nframes == 0)
@@ -319,6 +387,47 @@ public:
 		auto* outBytes = static_cast<uint8_t*>(outputBuffer);
 		const bool canRampS16 = (m_bitsPerSample == 16u && m_bytesPerSample == 2u && m_channels <= kMaxChannels);
 		const uint32_t fadeLen = std::max<uint32_t>(1u, (m_sampleRate * kFadeMs) / 1000u);
+		const LatencyPolicy p = ComputePolicy(delayBlocks);
+
+		// Post-underrun / scene-transition re-priming hysteresis:
+		// Wait cleanly in silence (after finishing any in-flight Hann fade-out) until
+		// at least reprimeThresholdFrames (24 ms at delay=2) is buffered before resuming.
+		if (m_repriming)
+		{
+			if (m_sizeFrames >= p.reprimeThresholdFrames && m_sizeFrames > 0u)
+			{
+				m_repriming = false;
+			}
+			else
+			{
+				const double dt = std::clamp(static_cast<double>(nframes) / static_cast<double>(m_sampleRate), 0.0, 0.1);
+				const double relaxRate = std::clamp(1.0 + m_skewIntegral, 1.0 - kMaxRateShift, 1.0 + kMaxRateShift);
+				m_skewRate += (relaxRate - m_skewRate) * std::min(1.0, dt / kRateSmoothTauSec);
+				EmitUnderrunFadeAndSilence(outBytes, 0u, nframes, canRampS16);
+				m_stats.reprimeSilenceFrames += nframes;
+				AdvanceRollbackCushion(nframes);
+				m_bufferedFramesAtomic.store(m_sizeFrames, std::memory_order_release);
+				return nframes;
+			}
+		}
+
+		// If PushBlock() overflowed while the consumer was paused (e.g. alt-tab / WASAPI
+		// reconfigure), snap any remaining stale surplus down to effectiveTargetFrames on the
+		// first consumer Pull(), folded seamlessly into the single scheduled Hann crossfade.
+		if (m_trimAfterHardOverflow)
+		{
+			m_trimAfterHardOverflow = false;
+			if (m_rollbackExtraMs == 0u && m_sizeFrames > p.effectiveTargetFrames)
+			{
+				const size_t dropFrames = m_sizeFrames - p.effectiveTargetFrames;
+				DiscardOldestFrames(dropFrames);
+				m_stats.droppedOldFrames += dropFrames;
+				m_fracPhase = 0.0;
+				m_hasPrevSample = false;
+				if (m_hasOutput && !m_inUnderrun)
+					m_pendingCrossfade = true;
+			}
+		}
 
 		const size_t prePullFrames = m_sizeFrames;
 		const bool useResampler = canRampS16 && (m_skewEngaged || m_fracPhase != 0.0 || m_skewRate != 1.0);
@@ -369,12 +478,12 @@ public:
 				if (m_crossfadeRem > 0)
 				{
 					const size_t rampFrames = std::min<size_t>(produced, m_crossfadeRem);
-					const float invTotal = 1.0f / static_cast<float>(std::max<uint32_t>(1u, m_crossfadeTotal));
+					const uint32_t total = std::max<uint32_t>(1u, m_crossfadeTotal);
 					for (size_t f = 0; f < rampFrames; ++f)
 					{
 						const uint32_t done = (m_crossfadeTotal - m_crossfadeRem) + 1u;
 						--m_crossfadeRem;
-						const float alpha = static_cast<float>(done) * invTotal;
+						const float alpha = HannSmoothstep(done, total);
 						const float invAlpha = 1.0f - alpha;
 						int16_t* framePtr = outS16 + f * m_channels;
 						for (uint32_t ch = 0; ch < m_channels; ++ch)
@@ -408,60 +517,35 @@ public:
 			const double relaxRate = std::clamp(1.0 + m_skewIntegral, 1.0 - kMaxRateShift, 1.0 + kMaxRateShift);
 			m_skewRate += (relaxRate - m_skewRate) * std::min(1.0, dt / kRateSmoothTauSec);
 
-			if (canRampS16)
+			if (canRampS16 && !m_inUnderrun)
 			{
-				if (!m_inUnderrun)
+				m_inUnderrun = true;
+				m_crossfadeRem = 0;
+				m_pendingCrossfade = false;
+				if (m_hasOutput)
 				{
-					m_inUnderrun = true;
-					m_crossfadeRem = 0;
-					m_pendingCrossfade = false;
-					if (m_hasOutput)
-					{
-						m_underrunStart = m_lastOut;
-						m_underrunFadeTotal = fadeLen;
-						m_underrunFadeRem = fadeLen;
-					}
-					else
-					{
-						m_underrunFadeTotal = 0;
-						m_underrunFadeRem = 0;
-					}
+					m_underrunStart = m_lastOut;
+					m_underrunFadeTotal = fadeLen;
+					m_underrunFadeRem = fadeLen;
+					m_repriming = true;
+					++m_stats.reprimeEvents;
 				}
+				else
+				{
+					m_underrunFadeTotal = 0;
+					m_underrunFadeRem = 0;
+				}
+			}
+			else if (!canRampS16 && m_hasOutput && !m_repriming)
+			{
+				m_repriming = true;
+				++m_stats.reprimeEvents;
+			}
 
-				auto* outS16 = reinterpret_cast<int16_t*>(outBytes) + produced * m_channels;
-				size_t filled = 0;
-				if (m_underrunFadeRem > 0)
-				{
-					const size_t rampFrames = std::min<size_t>(missing, m_underrunFadeRem);
-					const float invTotal = 1.0f / static_cast<float>(std::max<uint32_t>(1u, m_underrunFadeTotal));
-					for (size_t f = 0; f < rampFrames; ++f)
-					{
-						--m_underrunFadeRem;
-						const float gain = static_cast<float>(m_underrunFadeRem) * invTotal;
-						int16_t* framePtr = outS16 + f * m_channels;
-						for (uint32_t ch = 0; ch < m_channels; ++ch)
-						{
-							const int16_t s = RoundClampS16(static_cast<float>(m_underrunStart[ch]) * gain);
-							framePtr[ch] = s;
-							m_lastOut[ch] = s;
-						}
-					}
-					filled = rampFrames;
-				}
-				if (filled < missing)
-				{
-					std::memset(outS16 + filled * m_channels, 0, (missing - filled) * m_bytesPerFrame);
-					m_lastOut.fill(0);
-				}
-			}
-			else
-			{
-				std::memset(outBytes + produced * m_bytesPerFrame, 0, missing * m_bytesPerFrame);
-			}
+			EmitUnderrunFadeAndSilence(outBytes, produced, missing, canRampS16);
 		}
 		else
 		{
-			const LatencyPolicy p = ComputePolicy(delayBlocks);
 			const double dt = std::clamp(static_cast<double>(nframes) / static_cast<double>(m_sampleRate), 0.0, 0.1);
 			const double postLevel = static_cast<double>(m_sizeFrames);
 			const double midLevel = 0.5 * (static_cast<double>(prePullFrames) + postLevel);
@@ -519,6 +603,19 @@ public:
 	}
 
 private:
+	static constexpr float kPiF = 3.14159265358979323846f;
+
+	// C1-smooth raised-cosine (Hann) ramp from 0.0 at step=0 to 1.0 at step=total.
+	static inline float HannSmoothstep(uint32_t step, uint32_t total) noexcept
+	{
+		if (total == 0u || step >= total)
+			return 1.0f;
+		if (step == 0u)
+			return 0.0f;
+		const float t = static_cast<float>(step) / static_cast<float>(total);
+		return 0.5f * (1.0f - std::cos(kPiF * t));
+	}
+
 	static inline int16_t RoundClampS16(float v) noexcept
 	{
 		if (v >= 32767.0f)
@@ -526,6 +623,44 @@ private:
 		if (v <= -32768.0f)
 			return -32768;
 		return static_cast<int16_t>(v >= 0.0f ? (v + 0.5f) : (v - 0.5f));
+	}
+
+	void EmitUnderrunFadeAndSilence(uint8_t* outBytes, size_t produced, size_t missing, bool canRampS16) noexcept
+	{
+		if (missing == 0u)
+			return;
+		if (canRampS16)
+		{
+			auto* outS16 = reinterpret_cast<int16_t*>(outBytes) + produced * m_channels;
+			size_t filled = 0;
+			if (m_underrunFadeRem > 0u)
+			{
+				const size_t rampFrames = std::min<size_t>(missing, m_underrunFadeRem);
+				const uint32_t total = std::max<uint32_t>(1u, m_underrunFadeTotal);
+				for (size_t f = 0; f < rampFrames; ++f)
+				{
+					--m_underrunFadeRem;
+					const float gain = HannSmoothstep(m_underrunFadeRem, total);
+					int16_t* framePtr = outS16 + f * m_channels;
+					for (uint32_t ch = 0; ch < m_channels; ++ch)
+					{
+						const int16_t s = RoundClampS16(static_cast<float>(m_underrunStart[ch]) * gain);
+						framePtr[ch] = s;
+						m_lastOut[ch] = s;
+					}
+				}
+				filled = rampFrames;
+			}
+			if (filled < missing)
+			{
+				std::memset(outS16 + filled * m_channels, 0, (missing - filled) * m_bytesPerFrame);
+				m_lastOut.fill(0);
+			}
+		}
+		else
+		{
+			std::memset(outBytes + produced * m_bytesPerFrame, 0, missing * m_bytesPerFrame);
+		}
 	}
 
 	void UpdateSkewController(double midLevel, double target, double dt) noexcept
@@ -813,7 +948,9 @@ private:
 
 	bool m_hasOutput = false;
 	bool m_inUnderrun = false;
+	bool m_repriming = false;
 	bool m_pendingCrossfade = false;
+	bool m_trimAfterHardOverflow = false;
 	uint32_t m_crossfadeTotal = 0;
 	uint32_t m_crossfadeRem = 0;
 	uint32_t m_underrunFadeTotal = 0;

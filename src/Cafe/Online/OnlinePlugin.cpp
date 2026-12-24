@@ -329,6 +329,61 @@ namespace OnlinePlugin
 		return p ? p->IsChatTyping() : false;
 	}
 
+	bool IsRollbackFreeAudioActive()
+	{
+		auto* p = g_active.load(std::memory_order_acquire);
+		return p ? p->IsRollbackFreeAudioActive() : false;
+	}
+
+	void OnRollbackMatchBegin(bool isGameplayMode, bool isFullRamVerify, uint32_t axIstThreadVa)
+	{
+		if (auto* p = g_active.load(std::memory_order_acquire))
+			p->OnRollbackMatchBegin(isGameplayMode, isFullRamVerify, axIstThreadVa);
+	}
+
+	void OnRollbackMatchEnd()
+	{
+		if (auto* p = g_active.load(std::memory_order_acquire))
+			p->OnRollbackMatchEnd();
+	}
+
+	void OnBeforeRollbackRestore(int32_t targetFrame)
+	{
+		if (auto* p = g_active.load(std::memory_order_acquire))
+			p->OnBeforeRollbackRestore(targetFrame);
+	}
+
+	void OnRollbackFrameBegin(int32_t frame, bool isResim)
+	{
+		if (auto* p = g_active.load(std::memory_order_acquire))
+			p->OnRollbackFrameBegin(frame, isResim);
+	}
+
+	void OnRollbackFrameEnd(int32_t frame, bool isResim)
+	{
+		if (auto* p = g_active.load(std::memory_order_acquire))
+			p->OnRollbackFrameEnd(frame, isResim);
+	}
+
+	void OnRollbackConfirmedFrame(int32_t confirmedFrame)
+	{
+		if (auto* p = g_active.load(std::memory_order_acquire))
+			p->OnRollbackConfirmedFrame(confirmedFrame);
+	}
+
+	void CollectRollbackExcludedAudioRam(std::vector<std::pair<uint32_t, uint32_t>>& pageExcludedOut,
+	                                     std::vector<std::pair<uint32_t, uint32_t>>& subPagePreservedOut)
+	{
+		if (auto* p = g_active.load(std::memory_order_acquire))
+			p->CollectRollbackExcludedAudioRam(pageExcludedOut, subPagePreservedOut);
+	}
+
+	void CollectRollbackExcludedAudioThreads(std::vector<uint32_t>& threadGuestVasOut)
+	{
+		if (auto* p = g_active.load(std::memory_order_acquire))
+			p->CollectRollbackExcludedAudioThreads(threadGuestVasOut);
+	}
+
 	HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,
 	                                   picojson::object& res, std::string& errOut)
 	{

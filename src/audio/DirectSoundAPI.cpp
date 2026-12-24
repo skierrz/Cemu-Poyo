@@ -13,6 +13,8 @@ std::wstring DirectSoundAPI::DirectSoundDeviceDescription::GetIdentifier() const
 
 DirectSoundAPI::DirectSoundAPI(GUID* guid, sint32 samplerate, sint32 channels, sint32 samples_per_block, sint32 bits_per_sample)
 	: IAudioAPI(samplerate, channels, samples_per_block, bits_per_sample)
+	, m_ring(samplerate, channels, samples_per_block, bits_per_sample, kBlockCount)
+	, m_pull_scratch(m_bytesPerBlock, 0u)
 {
 	if (DirectSoundCreate8(guid, &m_direct_sound, nullptr) != DS_OK)
 		throw std::runtime_error("can't create directsound device");
@@ -107,24 +109,15 @@ void DirectSoundAPI::AudioThread()
 			}
 
 			{
-				std::unique_lock lock(m_mutex);
-				if (m_buffer.empty())
+				std::lock_guard<std::mutex> lock(m_mutex);
+				m_ring.Pull(m_pull_scratch.data(), m_samplesPerBlock, GetAudioDelay());
+				const DWORD copy1 = std::min<DWORD>(bytes1, static_cast<DWORD>(m_pull_scratch.size()));
+				if (ptr1 && copy1 > 0)
+					memcpy(ptr1, m_pull_scratch.data(), copy1);
+				if (ptr2 && bytes2 > 0 && copy1 < m_pull_scratch.size())
 				{
-					//cemuLog_logDebug(LogType::Force, "DirectSound: writing silence");
-
-					// we got no data, just write silence
-					memset(ptr1, 0x00, bytes1);
-					if (ptr2)
-						memset(ptr2, 0x00, bytes2);
-				}
-				else
-				{
-					const auto& buffer = m_buffer.front();
-					memcpy(ptr1, buffer.get(), bytes1);
-					if (ptr2)
-						memcpy(ptr2, buffer.get() + bytes1, bytes2);
-
-					m_buffer.pop();
+					const DWORD copy2 = std::min<DWORD>(bytes2, static_cast<DWORD>(m_pull_scratch.size()) - copy1);
+					memcpy(ptr2, m_pull_scratch.data() + copy1, copy2);
 				}
 			}
 
@@ -153,6 +146,10 @@ bool DirectSoundAPI::Play()
 	if (m_playing)
 		return true;
 
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		m_ring.TrimToTarget(GetAudioDelay());
+	}
 	m_playing = SUCCEEDED(m_sound_buffer->Play(0, 0, DSBPLAY_LOOPING));
 	return m_playing;
 }
@@ -166,29 +163,36 @@ bool DirectSoundAPI::Stop()
 		ok = !m_playing;
 	}
 	{
-		std::unique_lock lock(m_mutex);
-		while (!m_buffer.empty())
-			m_buffer.pop();
+		std::lock_guard<std::mutex> lock(m_mutex);
+		m_ring.Clear();
 	}
 	return ok;
 }
 
 bool DirectSoundAPI::FeedBlock(sint16* data)
 {
-	std::unique_lock lock(m_mutex);
-	const uint32 delayBlocks = GetAudioDelay();
-	const uint32 maxBlocks = ComputeMaxQueuedBlocks(delayBlocks);
-	const uint32 keepBlocks = std::max<uint32>(1u, delayBlocks);
-	if (m_buffer.size() >= maxBlocks)
-	{
-		while (m_buffer.size() >= keepBlocks)
-			m_buffer.pop();
-	}
+	std::lock_guard<std::mutex> lock(m_mutex);
+	const uint32 delay = GetAudioDelay();
+	const uint32 boundedDelay = std::min<uint32>(delay, ComputeMaxQueuedBlocks(delay));
+	return m_ring.PushBlock(data, boundedDelay);
+}
 
-	auto tmp = std::make_unique<uint8[]>(m_bytesPerBlock);
-	memcpy(tmp.get(), data, m_bytesPerBlock);
-	m_buffer.emplace(std::move(tmp));
-	return true;
+void DirectSoundAPI::NotifyDiscontinuity(uint32 rollbackFrames)
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	m_ring.NotifyDiscontinuity(rollbackFrames);
+}
+
+void DirectSoundAPI::NotifyRollbackBurst(uint32 rollbackFrames)
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	m_ring.NoteRollback(rollbackFrames);
+}
+
+void DirectSoundAPI::NotifyTransitionFade()
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	m_ring.NotifyTransitionFade();
 }
 
 void DirectSoundAPI::SetVolume(sint32 volume)
@@ -201,8 +205,7 @@ void DirectSoundAPI::SetVolume(sint32 volume)
 
 bool DirectSoundAPI::NeedAdditionalBlocks() const
 {
-	std::shared_lock lock(m_mutex);
-	return m_buffer.size() < GetAudioDelay();
+	return m_ring.NeedAdditionalBlocks(GetAudioDelay());
 }
 
 std::vector<DirectSoundAPI::DeviceDescriptionPtr> DirectSoundAPI::GetDevices()

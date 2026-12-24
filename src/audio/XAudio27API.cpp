@@ -7,8 +7,28 @@ static_assert(IAudioAPI::kBlockCount < XAUDIO2_MAX_QUEUED_BUFFERS, "too many xau
 HMODULE XAudio27API::s_xaudio_dll = nullptr;
 std::unique_ptr<IXAudio2, XAudio27API::XAudioDeleter> XAudio27API::s_xaudio;
 
+struct XAudio27API::VoiceCallback final : public IXAudio2VoiceCallback
+{
+	XAudio27API* owner = nullptr;
+	explicit VoiceCallback(XAudio27API* o) : owner(o) {}
+
+	STDMETHOD_(void, OnVoiceProcessingPassStart)(UINT32) override {}
+	STDMETHOD_(void, OnVoiceProcessingPassEnd)() override {}
+	STDMETHOD_(void, OnStreamEnd)() override {}
+	STDMETHOD_(void, OnBufferStart)(void*) override {}
+	STDMETHOD_(void, OnBufferEnd)(void*) override
+	{
+		if (owner)
+			owner->OnVoiceBufferEnd();
+	}
+	STDMETHOD_(void, OnLoopEnd)(void*) override {}
+	STDMETHOD_(void, OnVoiceError)(void*, HRESULT) override {}
+};
+
 XAudio27API::XAudio27API(uint32 device_id, uint32 samplerate, uint32 channels, uint32 samples_per_block, uint32 bits_per_sample)
 	: IAudioAPI(samplerate, channels, samples_per_block, bits_per_sample)
+	, m_voice_callback(std::make_unique<VoiceCallback>(this))
+	, m_ring(samplerate, channels, samples_per_block, bits_per_sample, kBlockCount)
 {
 	if (!s_xaudio)
 		throw std::runtime_error("xaudio 2.7 not initialized!");
@@ -59,7 +79,7 @@ XAudio27API::XAudio27API(uint32 device_id, uint32 samplerate, uint32 channels, u
 	}
 
 	IXAudio2SourceVoice* source_voice;
-	if (FAILED((hres = m_xaudio->CreateSourceVoice(&source_voice, &m_wfx.Format, 0, 1.0f))))
+	if (FAILED((hres = m_xaudio->CreateSourceVoice(&source_voice, &m_wfx.Format, 0, 1.0f, m_voice_callback.get()))))
 		throw std::runtime_error(fmt::format("can't create xaudio source voice (hres: {:#x})", hres));
 	m_source_voice = decltype(m_source_voice)(source_voice);
 
@@ -73,6 +93,7 @@ XAudio27API::XAudio27API(uint32 device_id, uint32 samplerate, uint32 channels, u
 
 XAudio27API::~XAudio27API()
 {
+	m_accept_callbacks.store(false, std::memory_order_release);
 	if(m_xaudio)
 		m_xaudio->StopEngine();
 
@@ -91,22 +112,37 @@ void XAudio27API::SetVolume(sint32 volume)
 
 bool XAudio27API::Play()
 {
+	std::lock_guard<std::mutex> lock(m_mutex);
 	if (m_playing)
 		return true;
 
+	m_ring.TrimToTarget(GetAudioDelay());
+	m_accept_callbacks.store(true, std::memory_order_release);
 	m_playing = SUCCEEDED(m_source_voice->Start());
+	if (m_playing)
+		SubmitPendingLocked(false);
+	else
+		m_accept_callbacks.store(false, std::memory_order_release);
 	return m_playing;
 }
 
 bool XAudio27API::Stop()
 {
-	if (!m_playing)
+	m_accept_callbacks.store(false, std::memory_order_release);
+	bool wasPlaying = false;
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		wasPlaying = m_playing;
+		m_playing = false;
+		m_ring.Clear();
+		m_blocks_queued = 0;
+	}
+	if (!wasPlaying)
 		return true;
 
-	m_playing = FAILED(m_source_voice->Stop());
+	const bool stopped = SUCCEEDED(m_source_voice->Stop());
 	m_source_voice->FlushSourceBuffers();
-
-	return m_playing;
+	return stopped;
 }
 
 bool XAudio27API::InitializeStatic()
@@ -194,31 +230,73 @@ void XAudio27API::VoiceDeleter::operator()(IXAudio2Voice* ptr) const
 		ptr->DestroyVoice();
 }
 
+void XAudio27API::SubmitPendingLocked(bool allowFadeDrain)
+{
+	if (!m_source_voice || !m_playing)
+		return;
+	const uint32 delay = GetAudioDelay();
+	const uint32 maxQueued = ComputeMaxQueuedBlocks(delay);
+	const uint32 targetHwBlocks = std::clamp<uint32>(delay, 1u, std::min<uint32>(3u, maxQueued));
+	const auto policy = m_ring.ComputePolicy(delay);
+	uint32 queued = GetQueuedBuffers();
+	while (queued < targetHwBlocks)
+	{
+		const size_t buffered = m_ring.BufferedFrames();
+		const bool needsFade = allowFadeDrain && m_ring.NeedsFadeOutDrain();
+		if (buffered == 0u && !needsFade)
+			break;
+		if (m_ring.IsRepriming() && !needsFade && buffered < policy.reprimeThresholdFrames)
+			break;
+
+		m_ring.Pull(m_audio_buffer[m_offset].get(), m_samplesPerBlock, delay);
+		XAUDIO2_BUFFER buffer{};
+		buffer.AudioBytes = m_bytesPerBlock;
+		buffer.pAudioData = m_audio_buffer[m_offset].get();
+		if (FAILED(m_source_voice->SubmitSourceBuffer(&buffer)))
+			break;
+		m_offset = (m_offset + 1u) % kBlockCount;
+		++queued;
+	}
+	m_blocks_queued = queued;
+}
+
+void XAudio27API::OnVoiceBufferEnd()
+{
+	if (!m_accept_callbacks.load(std::memory_order_acquire))
+		return;
+	std::lock_guard<std::mutex> lock(m_mutex);
+	if (!m_accept_callbacks.load(std::memory_order_acquire))
+		return;
+	SubmitPendingLocked(true);
+}
+
 bool XAudio27API::FeedBlock(sint16* data)
 {
-	const uint32 maxBlocks = ComputeMaxQueuedBlocks(GetAudioDelay());
-	m_blocks_queued = GetQueuedBuffers();
-	if (m_blocks_queued >= maxBlocks)
-	{
-		m_source_voice->FlushSourceBuffers();
-		m_blocks_queued = GetQueuedBuffers();
-		if (m_blocks_queued >= kBlockCount)
-		{
-			cemuLog_logDebug(LogType::Force, "dropped xaudio2 block since too many buffers are queued");
-			return false;
-		}
-	}
+	std::lock_guard<std::mutex> lock(m_mutex);
+	const bool ok = m_ring.PushBlock(data, GetAudioDelay());
+	if (m_playing)
+		SubmitPendingLocked(false);
+	return ok;
+}
 
-	memcpy(m_audio_buffer[m_offset].get(), data, m_bytesPerBlock);
+void XAudio27API::NotifyDiscontinuity(uint32 rollbackFrames)
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	m_ring.NotifyDiscontinuity(rollbackFrames);
+}
 
-	XAUDIO2_BUFFER buffer{};
-	buffer.AudioBytes = m_bytesPerBlock;
-	buffer.pAudioData = m_audio_buffer[m_offset].get();
-	m_source_voice->SubmitSourceBuffer(&buffer);
+void XAudio27API::NotifyRollbackBurst(uint32 rollbackFrames)
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	m_ring.NoteRollback(rollbackFrames);
+}
 
-	m_offset = (m_offset + 1) % kBlockCount;
-	m_blocks_queued++;
-	return true;
+void XAudio27API::NotifyTransitionFade()
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	m_ring.NotifyTransitionFade();
+	if (m_playing)
+		SubmitPendingLocked(true);
 }
 
 uint32 XAudio27API::GetQueuedBuffers() const
@@ -230,5 +308,6 @@ uint32 XAudio27API::GetQueuedBuffers() const
 
 bool XAudio27API::NeedAdditionalBlocks() const
 {
-	return GetQueuedBuffers() < GetAudioDelay();
+	const size_t hwFrames = static_cast<size_t>(GetQueuedBuffers()) * m_samplesPerBlock;
+	return m_ring.NeedAdditionalBlocksWithExternal(GetAudioDelay(), hwFrames);
 }

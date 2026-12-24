@@ -133,6 +133,9 @@ add_library(CemuCafe
   Online/PeerUdpSocket.cpp
   Online/PeerUdpSocket.h
   Online/Smash4/Smash4Addresses.h
+  Online/Smash4/Smash4AudioRollback.cpp
+  Online/Smash4/Smash4AudioRollback.h
+  Online/Smash4/Smash4AudioRollbackCore.h
   Online/Smash4/Smash4BootAndMenu.cpp
   Online/Smash4/Smash4Css.cpp
   Online/Smash4/Smash4InputRouter.cpp

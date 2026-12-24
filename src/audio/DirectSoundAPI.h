@@ -5,7 +5,11 @@
 #include <dsound.h>
 #include <wrl/client.h>
 
+#include "AudioLatencyRing.h"
 #include "IAudioAPI.h"
+
+#include <mutex>
+#include <vector>
 
 class DirectSoundAPI : public IAudioAPI
 {
@@ -36,6 +40,9 @@ public:
 	bool FeedBlock(sint16* data) override;
 	void SetVolume(sint32 volume) override;
 	bool NeedAdditionalBlocks() const override;
+	void NotifyDiscontinuity(uint32 rollbackFrames = 0u) override;
+	void NotifyRollbackBurst(uint32 rollbackFrames) override;
+	void NotifyTransitionFade() override;
 
 	static std::vector<DeviceDescriptionPtr> GetDevices();
 	static std::vector<DeviceDescriptionPtr> GetInputDevices();
@@ -52,9 +59,10 @@ private:
 
 	static const uint32 kBufferCount = 4;
 	std::array<HANDLE, kBufferCount> m_notify_event{};
-	mutable std::shared_mutex m_mutex;
+	mutable std::mutex m_mutex;
 
-	std::queue<std::unique_ptr<uint8[]>> m_buffer;
+	AudioLatencyRing m_ring;
+	std::vector<uint8> m_pull_scratch;
 	std::thread m_thread;
 	std::atomic_bool m_running = false;
 	void AudioThread();

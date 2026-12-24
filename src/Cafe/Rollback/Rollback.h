@@ -8,7 +8,9 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace picojson
@@ -252,13 +254,18 @@ namespace coreinit
 	struct RollbackThreadsSnapshot;
 	uint64_t Rollback_CaptureThreads(std::shared_ptr<RollbackThreadsSnapshot>& out);
 	void Rollback_RestoreThreads(const std::shared_ptr<RollbackThreadsSnapshot>& in);
-	void Rollback_RestoreThreadsHostState(const std::shared_ptr<RollbackThreadsSnapshot>& in);
+	void Rollback_RestoreThreadsHostState(const std::shared_ptr<RollbackThreadsSnapshot>& in,
+	                                      std::span<const uint32_t> excludedThreadVas = {});
+	void Rollback_UnlinkExcludedThreadsFromRunQueues(std::span<const uint32_t> excludedThreadVas);
+	void Rollback_RelinkExcludedThreadsToRunQueues(std::span<const uint32_t> excludedThreadVas,
+	                                               std::span<const uint8_t> liveCoreMasks);
 	void Rollback_RebuildCoreRunQueueCounts();
 	void Rollback_PruneThreads(uint64_t oldestRetainedEpoch, uint64_t pinnedBaseEpoch = 0);
 	size_t Rollback_GetThreadsSnapshotBytes(const std::shared_ptr<RollbackThreadsSnapshot>& in);
 	uint64_t Rollback_HashThreads();
 	uint64_t Rollback_CaptureAlarms(std::vector<uint8_t>& out);
-	void Rollback_RestoreAlarms(const std::vector<uint8_t>& in);
+	void Rollback_RestoreAlarms(const std::vector<uint8_t>& in,
+	                            std::span<const std::pair<uint32_t, uint32_t>> excludedRamRanges = {});
 	void Rollback_PruneAlarms(uint64_t oldestRetainedEpoch, uint64_t pinnedBaseEpoch = 0);
 	uint64_t Rollback_GetSoonestAlarmTick();
 }

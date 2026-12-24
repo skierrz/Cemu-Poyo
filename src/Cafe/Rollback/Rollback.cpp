@@ -5,6 +5,7 @@
 #include "Cafe/Rollback/RollbackHarness.h"
 #include "Cafe/Rollback/RollbackNet.h"
 #include "Cafe/Online/OnlinePlugin.h"
+#include "Cafe/Online/Smash4/Smash4AudioRollbackCore.h"
 #include "Cafe/GraphicPack/GraphicPack2.h"
 #include "Cafe/GraphicPack/GraphicPack2Patches.h"
 #include "Cafe/HW/Espresso/PPCState.h"
@@ -20,6 +21,8 @@
 #include "Cafe/OS/libs/gx2/GX2_Command.h"
 #include "Cafe/OS/libs/nn_hpad/nn_hpad.h"
 #include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
+#include "Cafe/OS/libs/snd_core/ax_internal.h"
+#include "Common/CafeStaticVar.h"
 #include "audio/IAudioAPI.h"
 #include "Cemu/Logging/CemuLogging.h"
 #include "config/CemuConfig.h"
@@ -29,6 +32,7 @@
 #include "input/emulated/WPADController.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -38,6 +42,7 @@
 #include <deque>
 #include <mutex>
 #include <shared_mutex>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -101,9 +106,116 @@ namespace Rollback
 			std::shared_ptr<iosu::fsa::RollbackSnapshot> fsaSnap;
 		};
 
+		struct ActiveAudioExclusionLayout
+		{
+			Smash4AudioRollback::ExclusionLayout ram;
+			std::vector<uint32_t> excludedThreads;
+		};
+
+		uint32_t GetAxIstThreadGuestVa() noexcept
+		{
+			OSThread_t* t = snd_core::AXIst_GetThread();
+			if (!t || !MMU_IsInPPCMemorySpace(t))
+				return 0u;
+			return memory_getVirtualOffsetFromPointer(t);
+		}
+
+		ActiveAudioExclusionLayout CollectActiveAudioExclusionLayout()
+		{
+			ActiveAudioExclusionLayout out{};
+			if (!OnlinePlugin::IsRollbackFreeAudioActive())
+				return out;
+
+			std::vector<std::pair<uint32_t, uint32_t>> rawPageExcl;
+			std::vector<std::pair<uint32_t, uint32_t>> rawSubPage;
+			OnlinePlugin::CollectRollbackExcludedAudioRam(rawPageExcl, rawSubPage);
+			OnlinePlugin::CollectRollbackExcludedAudioThreads(out.excludedThreads);
+
+			if (void* sndPtr = snd_core::g_sndStaticData.GetAllocationPtr())
+			{
+				const size_t sndSize = snd_core::g_sndStaticData.GetAllocationSize();
+				if (sndSize > 0 && MMU_IsInPPCMemorySpace(sndPtr))
+				{
+					const uint32_t sndVa = memory_getVirtualOffsetFromPointer(sndPtr);
+					const uint64_t sndEnd64 = static_cast<uint64_t>(sndVa) + static_cast<uint64_t>(sndSize);
+					if (sndEnd64 <= 0x100000000ULL)
+					{
+						Smash4AudioRollback::SplitSpanFor4KiBCow(
+							sndVa, static_cast<uint32_t>(sndEnd64), rawPageExcl, rawSubPage);
+					}
+				}
+			}
+
+			std::vector<std::pair<uint32_t, uint32_t>> threadStructRanges;
+			threadStructRanges.reserve(out.excludedThreads.size());
+			for (uint32_t tVa : out.excludedThreads)
+			{
+				if (tVa == 0u || !memory_isAddressRangeAccessible(tVa, sizeof(OSThread_t)))
+					continue;
+				threadStructRanges.emplace_back(tVa, tVa + static_cast<uint32_t>(sizeof(OSThread_t)));
+				const OSThread_t* t = MEMPTR<OSThread_t>(tVa).GetPtr();
+				if (!t)
+					continue;
+				const uint32_t stackEnd = t->stackEnd.GetMPTR();
+				const uint32_t stackBase = t->stackBase.GetMPTR();
+				if (stackBase > stackEnd && (stackBase - stackEnd) <= (4u * 1024u * 1024u) &&
+				    memory_isAddressRangeAccessible(stackEnd, stackBase - stackEnd))
+				{
+					Smash4AudioRollback::SplitSpanFor4KiBCow(stackEnd, stackBase, rawPageExcl, rawSubPage);
+				}
+			}
+
+			out.ram = Smash4AudioRollback::BuildAudioExclusionLayout(rawPageExcl, rawSubPage, threadStructRanges);
+			return out;
+		}
+
+		void NotifyHostAudioTransitionFade()
+		{
+			std::shared_lock<std::shared_mutex> audioLock(g_audioMutex);
+			if (g_tvAudio)
+				g_tvAudio->NotifyTransitionFade();
+			if (g_padAudio)
+				g_padAudio->NotifyTransitionFade();
+		}
+
+		void NotifyHostAudioRollbackBurst(uint32_t rollbackFrames)
+		{
+			std::shared_lock<std::shared_mutex> audioLock(g_audioMutex);
+			if (g_tvAudio)
+				g_tvAudio->NotifyRollbackBurst(rollbackFrames);
+			if (g_padAudio)
+				g_padAudio->NotifyRollbackBurst(rollbackFrames);
+		}
+
+		void NotifyHostAudioDiscontinuity(uint32_t rollbackFrames)
+		{
+			std::shared_lock<std::shared_mutex> audioLock(g_audioMutex);
+			if (g_tvAudio)
+				g_tvAudio->NotifyDiscontinuity(rollbackFrames);
+			if (g_padAudio)
+				g_padAudio->NotifyDiscontinuity(rollbackFrames);
+		}
+
 		std::vector<WritableSpan> CollectWritableSpans()
 		{
 			std::vector<std::pair<uint32_t, uint32_t>> exclusions;
+			if (OnlinePlugin::IsRollbackFreeAudioActive())
+			{
+				const ActiveAudioExclusionLayout audioExcl = CollectActiveAudioExclusionLayout();
+				size_t totalAudioExclBytes = 0;
+				for (const auto& r : audioExcl.ram.pageExcluded)
+				{
+					exclusions.push_back(r);
+					totalAudioExclBytes += (r.second - r.first);
+				}
+				if (totalAudioExclBytes > 0)
+				{
+					cemuLog_log(LogType::Force,
+						"[RollbackCow] Excluding rollback-free audio RAM ({} spans, {:.1f} KiB) + preserving {} sub-page spans & {} audio threads",
+						audioExcl.ram.pageExcluded.size(), static_cast<double>(totalAudioExclBytes) / 1024.0,
+						audioExcl.ram.subPagePreserved.size(), audioExcl.excludedThreads.size());
+				}
+			}
 			uint32_t poolBase = 0;
 			uint32_t poolSize = 0;
 			if (GX2::GetCommandBufferPoolRange(poolBase, poolSize))
@@ -371,6 +483,7 @@ namespace Rollback
 		size_t g_netOpCursor = 0;
 		GekkoAdvanceOp g_activeNetOp{};
 		bool g_hasActiveNetOp = false;
+		uint32_t g_activeNetRollbackDepth = 0u;
 		bool g_netFinishedLogged = false;
 
 		struct ReplayRingEntry
@@ -674,20 +787,25 @@ namespace Rollback
 			snap.fsaSnap = iosu::fsa::Rollback_CaptureState();
 		}
 
-		void RestoreHleBlobsHostState(const FrameSnapshot& snap)
+		void RestoreHleBlobsHostState(const FrameSnapshot& snap,
+		                              bool preserveAudio = false,
+		                              std::span<const uint32_t> excludedAudioThreads = {},
+		                              std::span<const std::pair<uint32_t, uint32_t>> excludedAudioRam = {})
 		{
-			coreinit::Rollback_RestoreThreadsHostState(snap.threadsSnap);
-			coreinit::Rollback_RestoreAlarms(snap.alarmsBlob);
+			coreinit::Rollback_RestoreThreadsHostState(snap.threadsSnap, excludedAudioThreads);
+			coreinit::Rollback_RestoreAlarms(snap.alarmsBlob, excludedAudioRam);
 			GX2::Rollback_RestoreState(snap.gx2Blob);
 			TCL::Rollback_RestoreState(snap.tclBlob);
-			snd_core::Rollback_RestoreState(snap.audioBlob);
+			if (!preserveAudio)
+				snd_core::Rollback_RestoreState(snap.audioBlob);
 			vpad::Rollback_RestoreState(snap.vpadBlob);
 			padscore::Rollback_RestoreState(snap.padscoreBlob);
 			nsyshid::Rollback_RestoreState(snap.hidBlob);
 			nn::hpad::Rollback_RestoreState(snap.hpadBlob);
 			LatteTiming_RestoreRollbackState(snap.latteTimingBlob);
 			H264::Rollback_RestoreState(snap.h264Snap);
-			iosu::fsa::Rollback_RestoreState(snap.fsaSnap);
+			if (!preserveAudio)
+				iosu::fsa::Rollback_RestoreState(snap.fsaSnap);
 		}
 
 		void RestoreHleBlobs(const FrameSnapshot& snap)
@@ -809,9 +927,61 @@ namespace Rollback
 			CowRestoreProfile cowProf{};
 			double hleMs = 0.0;
 
+			// Rollback-free audio preservation: reconcile speculative NUSound2 refcounts and snapshot
+			// live sub-page audio bytes + excluded audio OSThread_t structs BEFORE g_cow.Restore().
+			const bool preserveAudio = OnlinePlugin::IsRollbackFreeAudioActive();
+			ActiveAudioExclusionLayout audioLayout{};
+			struct SavedByteSpan
+			{
+				uint32_t va = 0u;
+				std::vector<uint8_t> bytes;
+			};
+			struct SavedAudioThread
+			{
+				uint32_t va = 0u;
+				uint8_t liveCoreMask = 0u;
+				std::array<uint8_t, sizeof(OSThread_t)> bytes{};
+			};
+			std::vector<SavedByteSpan> savedSubPages;
+			std::vector<SavedAudioThread> savedAudioThreads;
+			if (preserveAudio)
+			{
+				OnlinePlugin::OnBeforeRollbackRestore(static_cast<int32_t>(targetSimFrame));
+				audioLayout = CollectActiveAudioExclusionLayout();
+				savedSubPages.reserve(audioLayout.ram.subPagePreserved.size());
+				for (const auto& [s0, s1] : audioLayout.ram.subPagePreserved)
+				{
+					if (s1 <= s0 || !memory_isAddressRangeAccessible(s0, s1 - s0))
+						continue;
+					SavedByteSpan sb{};
+					sb.va = s0;
+					sb.bytes.resize(s1 - s0);
+					std::memcpy(sb.bytes.data(), memory_base + s0, sb.bytes.size());
+					savedSubPages.push_back(std::move(sb));
+				}
+				savedAudioThreads.reserve(audioLayout.excludedThreads.size());
+				for (uint32_t tVa : audioLayout.excludedThreads)
+				{
+					if (tVa == 0u || !memory_isAddressRangeAccessible(tVa, sizeof(OSThread_t)))
+						continue;
+					const OSThread_t* t = MEMPTR<OSThread_t>(tVa).GetPtr();
+					if (!t)
+						continue;
+					SavedAudioThread st{};
+					st.va = tVa;
+					for (sint32 c = 0; c < Espresso::CORE_COUNT; ++c)
+					{
+						if (!t->currentRunQueue[c].IsNull())
+							st.liveCoreMask |= static_cast<uint8_t>(1u << c);
+					}
+					std::memcpy(st.bytes.data(), t, sizeof(OSThread_t));
+					savedAudioThreads.push_back(st);
+				}
+			}
+
 			// Overlap pure-host HLE restore (fibers, Poyo state, alarms, GX2, TCL, audio, input, H264, FSA)
-			// on part 0 concurrently with helper threads rewinding guest RAM! Then rebuild guest-RAM-dependent
-			// g_coreRunQueueThreadCount[0..2] (~0.5us) once guest RAM is restored.
+			// on part 0 concurrently with helper threads rewinding guest RAM! Then restore preserved audio
+			// sub-pages/OSThread_t structs and rebuild g_coreRunQueueThreadCount[0..2] once guest RAM is restored.
 			const bool effectiveLiveClean = liveCleanHint && !gpuWroteBeforeDrain && !gpuWroteDuringDrain;
 			auto restoreHostAlongside = [&]() {
 				const uint64_t th0 = NowNs();
@@ -823,22 +993,59 @@ namespace Rollback
 				ppcMainThreadDECCycleStart = snap.decStart;
 				ppcMainThreadDECCycleValue = snap.decValue;
 				ppcCyclesSince2000TimerClock = snap.cyclesSince2000Timer;
-				RestoreHleBlobsHostState(snap);
+				RestoreHleBlobsHostState(snap, preserveAudio, audioLayout.excludedThreads, audioLayout.ram.allExcludedRam);
 				hleMs = static_cast<double>(NowNs() - th0) / 1e6;
 			};
 			if (OverlapHleEnabled())
 			{
 				if (!g_cow.Restore(snap.cowSnapId, effectiveLiveClean, &cowProf, restoreHostAlongside))
 					return false;
-				coreinit::Rollback_RebuildCoreRunQueueCounts();
 			}
 			else
 			{
 				if (!g_cow.Restore(snap.cowSnapId, effectiveLiveClean, &cowProf))
 					return false;
 				restoreHostAlongside();
-				coreinit::Rollback_RebuildCoreRunQueueCounts();
 			}
+
+			if (preserveAudio)
+			{
+				// 1) Capture each excluded thread's restored activeThreadChain (keeps g_activeThreadQueue valid)
+				//    and cleanly unlink excluded threads from the snapshot's restored core run queues.
+				std::vector<coreinit::OSThreadLink> restoredActiveChains;
+				std::vector<uint32_t> savedThreadVas;
+				std::vector<uint8_t> savedCoreMasks;
+				restoredActiveChains.reserve(savedAudioThreads.size());
+				savedThreadVas.reserve(savedAudioThreads.size());
+				savedCoreMasks.reserve(savedAudioThreads.size());
+				for (const auto& st : savedAudioThreads)
+				{
+					const OSThread_t* tRestored = MEMPTR<OSThread_t>(st.va).GetPtr();
+					restoredActiveChains.push_back(tRestored->activeThreadChain);
+					savedThreadVas.push_back(st.va);
+					savedCoreMasks.push_back(st.liveCoreMask);
+				}
+				coreinit::Rollback_UnlinkExcludedThreadsFromRunQueues(savedThreadVas);
+
+				// 2) Restore live sub-page audio bytes (disjoint from excluded OSThread_t structs).
+				for (const auto& sb : savedSubPages)
+				{
+					g_cow.EnsureWritableRange(memory_base + sb.va, sb.bytes.size());
+					std::memcpy(memory_base + sb.va, sb.bytes.data(), sb.bytes.size());
+				}
+
+				// 3) Restore live excluded OSThread_t structs, keep restored activeThreadChain, and relink run queues.
+				for (size_t i = 0; i < savedAudioThreads.size(); ++i)
+				{
+					const auto& st = savedAudioThreads[i];
+					OSThread_t* tDst = MEMPTR<OSThread_t>(st.va).GetPtr();
+					g_cow.EnsureWritableRange(tDst, sizeof(OSThread_t));
+					std::memcpy(tDst, st.bytes.data(), sizeof(OSThread_t));
+					tDst->activeThreadChain = restoredActiveChains[i];
+				}
+				coreinit::Rollback_RelinkExcludedThreadsToRunQueues(savedThreadVas, savedCoreMasks);
+			}
+			coreinit::Rollback_RebuildCoreRunQueueCounts();
 
 			// Defer snapshot slot teardown off the restore critical path (drained on next TrimHistory).
 			while (g_history.size() > targetIdx + 1)
@@ -1044,9 +1251,15 @@ namespace Rollback
 
 	namespace
 	{
+		inline bool WantsSkipAxOnResim()
+		{
+			return g_resimulating.load(std::memory_order_relaxed) &&
+			       (OnlinePlugin::IsRollbackFreeAudioActive() || IsSkipDspOnResimEnabled());
+		}
+
 		inline bool ShouldSkipAxNow(uint64_t cur)
 		{
-			if (!IsSkipDspOnResimEnabled() || !g_resimulating.load(std::memory_order_relaxed))
+			if (!WantsSkipAxOnResim())
 				return false;
 			if (cur > g_resimFrameStartCycle && (cur - g_resimFrameStartCycle) >= kResimSkipAxMaxCycles)
 				return false;
@@ -1091,7 +1304,7 @@ namespace Rollback
 		if (!g_active.load(std::memory_order_relaxed))
 			return;
 		const uint64_t cur = g_virtualCycles.load(std::memory_order_relaxed);
-		const bool wantSkipAx = IsSkipDspOnResimEnabled() && g_resimulating.load(std::memory_order_relaxed);
+		const bool wantSkipAx = WantsSkipAxOnResim();
 		const bool skipAx = ShouldSkipAxNow(cur);
 		if (skipAx)
 		{
@@ -1283,6 +1496,7 @@ namespace Rollback
 
 	bool CaptureBaseSnapshot(int32_t coreIndex)
 	{
+		NotifyHostAudioTransitionFade();
 		const uint64_t t0 = NowNs();
 		// Freeze virtual clock and async host VSync/AX timers BEFORE draining GPU and copying RAM/HLE,
 		// otherwise LatteThread / host timers can mutate flip counters or queues mid-capture.
@@ -1348,12 +1562,15 @@ namespace Rollback
 		if (!g_baseRam.IsValid())
 			return false;
 
+		NotifyHostAudioTransitionFade();
+		OnlinePlugin::OnRollbackMatchEnd();
 		const uint64_t t0 = NowNs();
 		// Stop any active per-match CoW tracker before restoring the base RAM image.
 		g_gameplayLocalMatch = false;
 		g_sessionRunning.store(false, std::memory_order_release);
 		g_resimulating.store(false, std::memory_order_release);
 		g_hasActiveNetOp = false;
+		g_activeNetRollbackDepth = 0u;
 		g_netOps.clear();
 		g_netOpCursor = 0;
 		ClearHistory();
@@ -1391,6 +1608,7 @@ namespace Rollback
 
 	bool EngageGameplayMatchRollback(int32_t coreIndex, bool startNetSession)
 	{
+		NotifyHostAudioTransitionFade();
 		TCL::Rollback_WaitGpuIdle();
 		RollbackGameOpt::OnRollbackArmed();
 		if (PoyoBridge::IsEnabled())
@@ -1412,12 +1630,20 @@ namespace Rollback
 		}
 		coreinit::SetSingleThreadSchedulerBypass(!coreinit::__CemuIsMulticoreMode());
 
+		const bool isGameplayMode = OnlinePlugin::IsGameplayRollbackEnabled();
+		const bool wantRollbackFreeAudio = startNetSession && g_net.IsConfigured() && isGameplayMode;
+		OnlinePlugin::OnRollbackMatchBegin(isGameplayMode, !wantRollbackFreeAudio, GetAxIstThreadGuestVa());
+
 		if (g_cow.Init(memory_base, CollectWritableSpans()) == 0)
+		{
+			OnlinePlugin::OnRollbackMatchEnd();
 			return false;
+		}
 
 		g_simFrame = 0;
 		g_simFrameAtomic.store(0, std::memory_order_release);
 		g_resimulating.store(false, std::memory_order_release);
+		g_activeNetRollbackDepth = 0u;
 		g_prevRenderedHostMarker = 0;
 
 		RollbackGameOpt::OnRollbackArmed();
@@ -1442,6 +1668,7 @@ namespace Rollback
 			}
 			if (!g_net.StartSession(ramHash0, thrHash0))
 			{
+				OnlinePlugin::OnRollbackMatchEnd();
 				g_cow.Shutdown();
 				return false;
 			}
@@ -1490,6 +1717,8 @@ namespace Rollback
 
 	void DisengageGameplayMatchRollback(bool preserveTransport)
 	{
+		NotifyHostAudioTransitionFade();
+		OnlinePlugin::OnRollbackMatchEnd();
 		if (g_net.IsConnected() || g_net.Stats().framesSimulated > 0)
 			g_net.LogSummary();
 		g_net.StopSession(preserveTransport);
@@ -1507,6 +1736,7 @@ namespace Rollback
 		g_resimulating.store(false, std::memory_order_release);
 		g_lastMatchRamHashAtomic.store(0, std::memory_order_release);
 		g_hasActiveNetOp = false;
+		g_activeNetRollbackDepth = 0u;
 		g_netOps.clear();
 		g_netOpCursor = 0;
 		ClearHistory();
@@ -2099,6 +2329,10 @@ namespace Rollback
 				}
 			};
 
+			// Finish the just-executed frame before advancing cursor or stepping GekkoNet.
+			if (g_hasActiveNetOp)
+				OnlinePlugin::OnRollbackFrameEnd(g_activeNetOp.frame, g_resimulating.load(std::memory_order_relaxed));
+
 			// Complete any SaveEvent deferred until after the just-finished AdvanceEvent.
 			if (g_hasActiveNetOp && g_activeNetOp.saveAfter)
 			{
@@ -2118,12 +2352,21 @@ namespace Rollback
 				if (wasResim && !stillResim)
 				{
 					nsyshid::GameCubeAdapterDevice::SyncHostRumbleFromState();
-					std::shared_lock<std::shared_mutex> audioLock(g_audioMutex);
-					if (g_tvAudio)
-						g_tvAudio->NotifyDiscontinuity();
+					const uint32_t depth = g_activeNetRollbackDepth;
+					g_activeNetRollbackDepth = 0u;
+					if (OnlinePlugin::IsRollbackFreeAudioActive())
+						NotifyHostAudioRollbackBurst(depth);
+					else
+						NotifyHostAudioDiscontinuity(depth);
 				}
+				OnlinePlugin::OnRollbackFrameBegin(g_activeNetOp.frame, stillResim);
 				return;
 			}
+
+			// Release rollback-free audio pins and trim history for all confirmed frames.
+			const int32_t confirmedFrame = g_net.ConfirmedGekkoFrame();
+			if (confirmedFrame >= 0)
+				OnlinePlugin::OnRollbackConfirmedFrame(confirmedFrame);
 
 			// Finished the current frame/burst! Check if test session frame target is reached.
 			const uint64_t completedFrames = g_net.Stats().framesSimulated;
@@ -2151,7 +2394,9 @@ namespace Rollback
 				return SampleLocalNetInput(curLocalIdx, phase);
 			});
 
+			bool didLoad = false;
 			auto onLoad = [&](int32_t frame) -> bool {
+				didLoad = true;
 				return RestoreToFrame(static_cast<uint64_t>(static_cast<int64_t>(frame)), coreIndex, true);
 			};
 
@@ -2163,11 +2408,22 @@ namespace Rollback
 				g_hasActiveNetOp = true;
 				g_simFrame = static_cast<uint64_t>(g_activeNetOp.frame);
 				g_simFrameAtomic.store(g_simFrame, std::memory_order_release);
-				g_resimulating.store(g_netOps.size() > 1, std::memory_order_relaxed);
+				const bool isResim = (g_netOps.size() > 1);
+				g_activeNetRollbackDepth = isResim ? static_cast<uint32_t>(g_netOps.size() - 1u) : 0u;
+				g_resimulating.store(isResim, std::memory_order_relaxed);
+				if (didLoad && !isResim)
+				{
+					if (OnlinePlugin::IsRollbackFreeAudioActive())
+						NotifyHostAudioRollbackBurst(1u);
+					else
+						NotifyHostAudioDiscontinuity(1u);
+				}
+				OnlinePlugin::OnRollbackFrameBegin(g_activeNetOp.frame, isResim);
 			}
 			else if (g_net.HasPeerDisconnected())
 			{
 				g_hasActiveNetOp = false;
+				g_activeNetRollbackDepth = 0u;
 				g_netOps.clear();
 				g_netOpCursor = 0;
 				g_resimulating.store(false, std::memory_order_release);

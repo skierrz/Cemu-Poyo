@@ -242,6 +242,8 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kOffNothingNameScratch = 0x102A0u;   // 16-byte ASCII "nothing_mc"
 	constexpr uint32_t kOffBtn08ChildHandleScratch = 0x102B0u; // 8-byte btn_08/custom strong timeline child handle
 	constexpr uint32_t kOffCssRuleBoolScratch = 0x102B8u;   // 4-byte bool scratch for CssHeaderButton::setEnabled
+	constexpr uint32_t kOffNusPlayTempHandleScratch = 0x102C0u; // 16-byte temp NUSound2 handle for fire-and-forget Play
+	constexpr uint32_t kOffNusStopTempHandleScratch = 0x102D0u; // 16-byte temp NUSound2 handle for mispredicted Stop
 	constexpr uint32_t kOffPopupParamScratch = 0x12000u;    // 0xAC4-byte PopupParam
 	constexpr uint32_t kScratchArenaTotalBytes = 0x14000u;  // 80 KiB total arena (16 KiB multiple for CoW page isolation)
 
@@ -272,6 +274,8 @@ namespace Smash4Online::Addresses
 		constexpr uint32_t VaNothingNameScratch() const noexcept { return Resolve(kOffNothingNameScratch); }
 		constexpr uint32_t VaBtn08ChildHandleScratch() const noexcept { return Resolve(kOffBtn08ChildHandleScratch); }
 		constexpr uint32_t VaCssRuleBoolScratch() const noexcept { return Resolve(kOffCssRuleBoolScratch); }
+		constexpr uint32_t VaNusPlayTempHandleScratch() const noexcept { return Resolve(kOffNusPlayTempHandleScratch); }
+		constexpr uint32_t VaNusStopTempHandleScratch() const noexcept { return Resolve(kOffNusStopTempHandleScratch); }
 		constexpr uint32_t VaPopupParamScratch() const noexcept { return Resolve(kOffPopupParamScratch); }
 		constexpr bool OverlapsRange(uint32_t rangeStart, uint32_t rangeSize) const noexcept
 		{

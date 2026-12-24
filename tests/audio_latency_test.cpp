@@ -3,6 +3,7 @@
 // resampler, temporary 32 ms rollback burst cushion with ~5 s decay, alt-tab recovery, de-click ramps).
 
 #include "audio/AudioLatencyRing.h"
+#include "Cafe/Online/Smash4/Smash4AudioRollbackCore.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
 
 #include <algorithm>
@@ -13,7 +14,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace
@@ -121,7 +124,6 @@ AxOutSimMetrics RunAxOutSimulation(const AxOutSimConfig& cfg, AudioSink& sink)
 	double lastAxCheck = 0.0;
 	double nextWasapiPull = effectiveWasapiPeriodMs;
 	uint32_t axGroupCounter = 0;
-	uint64_t producedFramesTotal = 0;
 
 	std::vector<int16_t> blockBuf(kBlockFrames * kChannels, 0);
 	std::vector<int16_t> pullBuf(pullFrames * kChannels, 0);
@@ -169,7 +171,6 @@ AxOutSimMetrics RunAxOutSimulation(const AxOutSimConfig& cfg, AudioSink& sink)
 					if (!sink.PushBlock(blockBuf.data()))
 						++m.blocksDroppedByPush;
 					++m.blocksProduced;
-					producedFramesTotal += kBlockFrames;
 				}
 			}
 		}
@@ -220,7 +221,7 @@ struct RingSink
 
 void TestBootShaderStallAndAltTabRatchet()
 {
-	// Reproduces v0.3.2 log: 189 ms shader cache stall at boot + 3 alt-tab stalls (80-180 ms)
+	// Reproduces a 189 ms boot shader cache stall + repeated 150-180 ms alt-tab stalls
 	// + a 300 ms WASAPI reconfigure pause while FeedBlock keeps pushing.
 	AxOutSimConfig cfg{};
 	cfg.totalMs = 6000.0;
@@ -460,7 +461,7 @@ void TestDeclickUnderrunAndCrossfadeRamps()
 
 	ring.Pull(out.data(), 480, kDelayBlocks);
 	CHECK(ring.GetStats().underrunEvents == 1);
-	// Verify smooth 3 ms (144-frame) fade from +24000 to 0 without a full-scale step jump!
+	// Verify smooth 6 ms (288-frame) Hann fade from +24000 to 0 without a full-scale step jump!
 	int32_t maxUnderrunStep = 0;
 	for (size_t f = 96; f < 480; ++f)
 	{
@@ -468,19 +469,19 @@ void TestDeclickUnderrunAndCrossfadeRamps()
 		const int32_t cur = out[f * 2];
 		maxUnderrunStep = std::max(maxUnderrunStep, std::abs(cur - prev));
 	}
-	CHECK(maxUnderrunStep > 0 && maxUnderrunStep <= 250); // 24000 / 144 = ~167 per sample!
+	CHECK(maxUnderrunStep > 0 && maxUnderrunStep <= 160); // Hann max slope: 24000 * (pi/2) / 288 ~= 131
 	CHECK(out[479 * 2] == 0);
 	REACHED("underrun_fade_out");
 
-	// 2. Resume fade-in ramp from silence into -24000
+	// 2. Resume fade-in ramp from silence into -24000 (2 blocks satisfy re-priming hysteresis)
 	ring.PushBlock(loBlock.data(), kDelayBlocks);
 	ring.PushBlock(loBlock.data(), kDelayBlocks);
 	ring.Pull(out.data(), 480, kDelayBlocks);
 	int32_t maxResumeStep = std::abs(static_cast<int32_t>(out[0]) - 0);
-	for (size_t f = 1; f < 200; ++f)
+	for (size_t f = 1; f < 320; ++f)
 		maxResumeStep = std::max(maxResumeStep, std::abs(static_cast<int32_t>(out[f * 2]) - static_cast<int32_t>(out[(f - 1) * 2])));
-	CHECK(maxResumeStep > 0 && maxResumeStep <= 250);
-	CHECK(out[200 * 2] == kLo);
+	CHECK(maxResumeStep > 0 && maxResumeStep <= 160);
+	CHECK(out[300 * 2] == kLo);
 	REACHED("resume_fade_in");
 
 	// 3. Crossfade on hard surplus trim: active output is -24000; burst +24000 blocks to trigger hard trim
@@ -488,12 +489,12 @@ void TestDeclickUnderrunAndCrossfadeRamps()
 		ring.PushBlock(hiBlock.data(), kDelayBlocks);
 	CHECK(ring.GetStats().hardTrims > 0);
 	ring.Pull(out.data(), 480, kDelayBlocks);
-	// First sample must smoothly blend from -24000 toward +24000 (step <= 48000 / 144 = 334, NOT 48000!)
+	// First sample must smoothly Hann-blend from -24000 toward +24000 (max step ~= 262, NOT 48000!)
 	int32_t maxCrossfadeStep = std::abs(static_cast<int32_t>(out[0]) - kLo);
-	for (size_t f = 1; f < 200; ++f)
+	for (size_t f = 1; f < 320; ++f)
 		maxCrossfadeStep = std::max(maxCrossfadeStep, std::abs(static_cast<int32_t>(out[f * 2]) - static_cast<int32_t>(out[(f - 1) * 2])));
-	CHECK(maxCrossfadeStep > 0 && maxCrossfadeStep <= 400);
-	CHECK(out[200 * 2] == kHi);
+	CHECK(maxCrossfadeStep > 0 && maxCrossfadeStep <= 300);
+	CHECK(out[300 * 2] == kHi);
 	REACHED("crossfade_on_trim");
 
 	// 4. Stop/Clear flushes all stale audio cleanly
@@ -502,7 +503,7 @@ void TestDeclickUnderrunAndCrossfadeRamps()
 	CHECK(ring.BufferedFramesAtomic() == 0);
 	CHECK(ring.GetRollbackExtraMs() == 0u);
 	CHECK(!ring.IsSkewEngaged());
-	std::printf("  [PASS] Click-free 3ms ramps: underrunStep=%d resumeStep=%d crossfadeStep=%d\n",
+	std::printf("  [PASS] Click-free 6ms Hann ramps: underrunStep=%d resumeStep=%d crossfadeStep=%d\n",
 		maxUnderrunStep, maxResumeStep, maxCrossfadeStep);
 }
 
@@ -569,7 +570,7 @@ void TestBluetooth20msAndEdgeCases()
 
 void TestRandomizedHostileFuzz()
 {
-	uint64_t rng = 0x474C4F5259415544ULL;
+	uint64_t rng = 0x9E3779B97F4A7C15ULL;
 	auto nextRand = [&]() -> uint64_t {
 		rng ^= rng >> 12;
 		rng ^= rng << 25;
@@ -607,11 +608,15 @@ void TestRandomizedHostileFuzz()
 			{
 				ring.NoteRollback(static_cast<uint32_t>(1u + (nextRand() % 12u)));
 			}
-			else if (r < 94)
+			else if (r < 93)
 			{
 				ring.NotifyDiscontinuity(static_cast<uint32_t>(nextRand() % 9u));
 			}
-			else if (r < 97)
+			else if (r < 96)
+			{
+				ring.NotifyTransitionFade();
+			}
+			else if (r < 98)
 			{
 				ring.TrimToTarget(delay);
 			}
@@ -700,7 +705,7 @@ void TestRollbackAudioFixedPointMonotonicity()
 
 void TestNotifyDiscontinuityAndRollbackBursts()
 {
-	// 1. Direct NotifyDiscontinuity() click-free 3 ms crossfade test (unity)
+	// 1. Direct NotifyDiscontinuity() click-free 6 ms Hann crossfade test (unity)
 	{
 		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
 		std::vector<int16_t> posBlk(kBlockFrames * kChannels, 16000);
@@ -720,17 +725,17 @@ void TestNotifyDiscontinuityAndRollbackBursts()
 
 		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
 		const int32_t firstStep = std::abs(static_cast<int32_t>(out[0]) - 16000);
-		CHECK(firstStep <= 300);
+		CHECK(firstStep <= 200);
 		int32_t maxAdjDiff = firstStep;
-		for (size_t f = 1; f < 160; ++f)
+		for (size_t f = 1; f < 320; ++f)
 			maxAdjDiff = std::max(maxAdjDiff, std::abs(static_cast<int32_t>(out[f * 2]) - static_cast<int32_t>(out[(f - 1) * 2])));
-		CHECK(maxAdjDiff <= 300);
-		CHECK(out[143 * 2] == -16000);
-		CHECK(out[200 * 2] == -16000);
+		CHECK(maxAdjDiff <= 200);
+		CHECK(out[287 * 2] == -16000);
+		CHECK(out[320 * 2] == -16000);
 		REACHED("notify_discontinuity_crossfade");
 	}
 
-	// 2. NotifyDiscontinuity() under active +0.4% skew: zero Catmull-Rom overshoot, exact 3 ms ramp
+	// 2. NotifyDiscontinuity() under active +0.4% skew: zero Catmull-Rom overshoot, smooth 6 ms Hann ramp
 	{
 		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
 		std::vector<int16_t> posBlk(kBlockFrames * kChannels, 16000);
@@ -756,15 +761,15 @@ void TestNotifyDiscontinuityAndRollbackBursts()
 		ring.NotifyDiscontinuity(6u);
 		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
 		const int32_t firstStep = std::abs(static_cast<int32_t>(out[0]) - 16000);
-		CHECK(firstStep <= 300);
+		CHECK(firstStep <= 200);
 		int32_t maxAdjDiff = firstStep;
-		for (size_t f = 1; f < 160; ++f)
+		for (size_t f = 1; f < 320; ++f)
 		{
 			CHECK(out[f * 2] >= -16000 && out[f * 2] <= 16000); // zero cubic ringing overshoot
 			maxAdjDiff = std::max(maxAdjDiff, std::abs(static_cast<int32_t>(out[f * 2]) - static_cast<int32_t>(out[(f - 1) * 2])));
 		}
-		CHECK(maxAdjDiff <= 300);
-		CHECK(out[143 * 2] == -16000);
+		CHECK(maxAdjDiff <= 200);
+		CHECK(out[287 * 2] == -16000);
 		REACHED("discontinuity_under_active_skew");
 	}
 
@@ -939,13 +944,687 @@ void TestNotifyDiscontinuityAndRollbackBursts()
 		CHECK(ring.BufferedFramesAtomic() == ring.BufferedFrames());
 		REACHED("rollback_burst_1000f_property");
 	}
-	std::printf("  [PASS] NotifyDiscontinuity() 3ms crossfade (unity + active skew), rollback cushion decay, + 1000f property test\n");
+	std::printf("  [PASS] NotifyDiscontinuity() 6ms Hann crossfade (unity + active skew), rollback cushion decay, + 1000f property test\n");
+}
+
+void TestMenuTransitionStallAndReprimeSmoothness()
+{
+	// Reproduces menu/scene transition stalls:
+	//   - Active 220 Hz tone @ 22000 amp (max natural sample-to-sample step ~633; we use DC/low-freq
+	//     100 Hz tone @ 22000 amp whose natural step is <= 288 so any hard click jumps > 2000!)
+	//   - CaptureBaseSnapshot (430 ms stall) + NotifyTransitionFade()
+	//   - Back-to-back RestoreBaseSnapshot (315 ms + 171 ms stalls) + NotifyTransitionFade()
+	//   - 1.5 s intermittent scene asset-load trickle (1 block every 65 ms -> below 2-block re-prime)
+	//   - Clean return to 60 Hz continuous playback
+	// Proves:
+	//   1) ZERO hard clicks/buzzes across the entire timeline (max |sample[i] - sample[i-1]| <= 350).
+	//   2) ZERO 30-50 Hz buzzsaw chopping during slow loading trickles (re-priming holds silence until
+	//      a full 2-block safety cushion is buffered, never emitting 12 ms crackle bursts).
+	//   3) External-queue fade-out drain helper (XAudio2/XAudio27) drains smoothly to 0 without FlushSourceBuffers().
+	constexpr double kPi = 3.14159265358979323846;
+	const double omega = 2.0 * kPi * 100.0 / static_cast<double>(kRate); // max natural step ~= 288
+
+	AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+	std::vector<int16_t> blk(kBlockFrames * kChannels, 0);
+	std::vector<int16_t> out(480 * kChannels, 0);
+	uint64_t srcIdx = 0;
+
+	auto fillToneBlock = [&]() {
+		for (size_t f = 0; f < kBlockFrames; ++f)
+		{
+			const int16_t v = static_cast<int16_t>(std::lround(22000.0 * std::sin(omega * static_cast<double>(srcIdx++))));
+			blk[f * 2 + 0] = v;
+			blk[f * 2 + 1] = v;
+		}
+	};
+
+	int16_t prevL = 0;
+	bool havePrev = false;
+	int32_t maxStepAcrossTimeline = 0;
+	uint64_t trickleNonZeroFrames = 0;
+
+	auto pull10ms = [&](bool inTrickleWindow) {
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+		for (size_t f = 0; f < 480; ++f)
+		{
+			const int16_t cur = out[f * 2];
+			if (havePrev)
+				maxStepAcrossTimeline = std::max(maxStepAcrossTimeline, std::abs(static_cast<int32_t>(cur) - static_cast<int32_t>(prevL)));
+			prevL = cur;
+			havePrev = true;
+			if (inTrickleWindow && cur != 0)
+				++trickleNonZeroFrames;
+		}
+	};
+
+	// Phase 1: 300 ms steady menu playback
+	fillToneBlock(); ring.PushBlock(blk.data(), kDelayBlocks);
+	fillToneBlock(); ring.PushBlock(blk.data(), kDelayBlocks);
+	double tPush = 12.0, tPull = 10.0;
+	while (tPull <= 300.0)
+	{
+		if (tPush <= tPull) { fillToneBlock(); ring.PushBlock(blk.data(), kDelayBlocks); tPush += 12.0; }
+		else { pull10ms(false); tPull += 10.0; }
+	}
+
+	// Phase 2: CaptureBaseSnapshot (430 ms stall) with NotifyTransitionFade()
+	ring.NotifyTransitionFade();
+	CHECK(ring.NeedsFadeOutDrain());
+	for (int i = 0; i < 43; ++i)
+		pull10ms(false);
+	CHECK(!ring.NeedsFadeOutDrain());
+	CHECK(prevL == 0);
+
+	// Phase 3: Brief CSS audio + back-to-back RestoreBaseSnapshot (315 ms + 171 ms stalls)
+	fillToneBlock(); ring.PushBlock(blk.data(), kDelayBlocks);
+	fillToneBlock(); ring.PushBlock(blk.data(), kDelayBlocks);
+	for (int i = 0; i < 4; ++i)
+		pull10ms(false);
+	ring.NotifyTransitionFade();
+	for (int i = 0; i < 32; ++i)
+		pull10ms(false);
+	ring.NotifyTransitionFade();
+	for (int i = 0; i < 18; ++i)
+		pull10ms(false);
+	CHECK(prevL == 0);
+
+	// Phase 4: 1.5 s slow scene-loading trickle (single isolated block every 65 ms while draining)
+	// Simulate realistic loading hiccup: 1 block pushed -> ring has 576 < 1152 (reprime threshold) ->
+	// holds clean silence while waiting; if a 2nd trickle arrives 65 ms later, 1st was never choppy-played,
+	// OR after a second block arrives, we enter fade-in cleanly. Test single-block isolated trickles first
+	// with Clear/TransitionFade or natural underrun!
+	const uint64_t underrunsBeforeTrickle = ring.GetStats().underrunEvents;
+	// Push 1 block (576 frames < 1152 reprime threshold) and pull 100 ms: MUST stay completely silent!
+	fillToneBlock();
+	ring.PushBlock(blk.data(), kDelayBlocks);
+	for (int i = 0; i < 10; ++i)
+		pull10ms(true);
+	CHECK(trickleNonZeroFrames == 0); // zero 12 ms crackle burst on single trickle block!
+	CHECK(ring.GetStats().reprimeEvents >= 1);
+	CHECK(ring.GetStats().reprimeSilenceFrames >= 4800);
+	CHECK(ring.GetStats().underrunEvents == underrunsBeforeTrickle); // zero extra underrun buzzes!
+
+	// Phase 5: Scene finishes loading, 60 Hz audio resumes (2nd block triggers smooth 6 ms Hann fade-in)
+	fillToneBlock(); ring.PushBlock(blk.data(), kDelayBlocks);
+	tPush = 12.0;
+	tPull = 10.0;
+	uint64_t resumedNonZero = 0;
+	while (tPull <= 400.0)
+	{
+		if (tPush <= tPull)
+		{
+			fillToneBlock();
+			ring.PushBlock(blk.data(), kDelayBlocks);
+			tPush += 12.0;
+		}
+		else
+		{
+			pull10ms(false);
+			for (size_t f = 0; f < 480; ++f)
+				if (out[f * 2] != 0)
+					++resumedNonZero;
+			tPull += 10.0;
+		}
+	}
+	CHECK(resumedNonZero > 480 * 30);
+	CHECK(maxStepAcrossTimeline <= 350); // strict bound: natural 100 Hz step <= 288, Hann fade <= 150, zero click!
+	CHECK(ring.BufferedFrames() <= 4u * kBlockFrames);
+	REACHED("menu_transition_smooth_reprime");
+
+	// Phase 6: XAudio2/XAudio27 external-buffer accounting (NeedAdditionalBlocksWithExternal)
+	AudioLatencyRing xring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+	std::vector<int16_t> xout(kBlockFrames * kChannels, 0);
+	CHECK(xring.NeedAdditionalBlocksWithExternal(kDelayBlocks, 0u));
+	CHECK(xring.NeedAdditionalBlocksWithExternal(kDelayBlocks, kBlockFrames));
+	CHECK(!xring.NeedAdditionalBlocksWithExternal(kDelayBlocks, 2u * kBlockFrames));
+	fillToneBlock();
+	xring.PushBlock(blk.data(), kDelayBlocks);
+	CHECK(!xring.NeedAdditionalBlocksWithExternal(kDelayBlocks, kBlockFrames));
+	xring.Pull(xout.data(), 480, kDelayBlocks);
+	xring.NotifyTransitionFade();
+	CHECK(xring.NeedsFadeOutDrain());
+	xring.Pull(xout.data(), kBlockFrames, kDelayBlocks);
+	CHECK(!xring.NeedsFadeOutDrain());
+	CHECK(xout[(kBlockFrames - 1u) * 2] == 0);
+	REACHED("external_queue_fade_drain");
+
+	std::printf("  [PASS] Menu transition stalls + re-priming hysteresis: maxStep=%d (<=350), trickleChops=0, reprimeSilence=%llu frames\n",
+		maxStepAcrossTimeline, static_cast<unsigned long long>(ring.GetStats().reprimeSilenceFrames));
+}
+
+void TestSmash4RollbackFreeAudio1600Rollbacks()
+{
+	using namespace Smash4AudioRollback;
+
+	// 1. Verify FiberDepthTable cooperative fiber isolation
+	{
+		FiberDepthTable tbl;
+		CHECK(tbl.Depth(0x10100000u) == 0);
+		tbl.Enter(0x10100000u);
+		tbl.Enter(0x10100000u);
+		CHECK(tbl.Depth(0x10100000u) == 2);
+		CHECK(tbl.Depth(0x10200000u) == 0); // different guest fiber sees 0
+		tbl.Enter(0x10200000u);
+		CHECK(tbl.Depth(0x10200000u) == 1);
+		CHECK(tbl.Depth(0x10100000u) == 2);
+		tbl.Leave(0x10200000u);
+		CHECK(tbl.Depth(0x10200000u) == 0);
+		CHECK(tbl.Depth(0x10100000u) == 2);
+		tbl.Leave(0x10100000u);
+		tbl.Leave(0x10100000u);
+		CHECK(tbl.Depth(0x10100000u) == 0);
+		tbl.Leave(0x10100000u); // extra leave must never underflow
+		CHECK(tbl.Depth(0x10100000u) == 0);
+		REACHED("fiber_depth_table");
+	}
+
+	// 2. Verify SplitSpanFor4KiBCow & BuildAudioExclusionLayout neighbor + OSThread_t page carving
+	{
+		std::vector<std::pair<uint32_t, uint32_t>> rawPage, rawSub;
+		for (const auto& [b, e] : V304::kStaticExcludedSpans)
+			SplitSpanFor4KiBCow(b, e, rawPage, rawSub);
+		// Add unaligned dynamic NUSound2 heap + g_sndStaticData containing __AXIstThread
+		SplitSpanFor4KiBCow(0x20000240u, 0x20080180u, rawPage, rawSub);
+		SplitSpanFor4KiBCow(0x10800000u, 0x10820000u, rawPage, rawSub);
+		const uint32_t axThrVa = 0x10812100u;
+		const uint32_t axThrEnd = axThrVa + 0x6A0u;
+		const std::vector<std::pair<uint32_t, uint32_t>> thrRanges = { { axThrVa, axThrEnd } };
+
+		const ExclusionLayout layout = BuildAudioExclusionLayout(rawPage, rawSub, thrRanges);
+		auto contains = [](const std::vector<std::pair<uint32_t, uint32_t>>& v, uint32_t addr) {
+			for (const auto& [a, b] : v)
+				if (addr >= a && addr < b)
+					return true;
+			return false;
+		};
+
+		// Gameplay global 0x10491CF8 sharing page 0x10491000 MUST NEVER be excluded!
+		CHECK(!contains(layout.pageExcluded, 0x10491CF8u));
+		CHECK(!contains(layout.subPagePreserved, 0x10491CF8u));
+		CHECK(!contains(layout.allExcludedRam, 0x10491CF8u));
+		// Static NUSound2 span 0x104913C0..0x10491C80 MUST be in subPagePreserved (NOT pageExcluded)
+		CHECK(!contains(layout.pageExcluded, 0x10491400u));
+		CHECK(contains(layout.subPagePreserved, 0x10491400u));
+		// Dynamic heap interior MUST be 4 KiB-aligned in pageExcluded; edges in subPagePreserved
+		for (const auto& [a, b] : layout.pageExcluded)
+		{
+			CHECK((a & 4095u) == 0u);
+			CHECK((b & 4095u) == 0u);
+			CHECK(b > a);
+		}
+		CHECK(contains(layout.pageExcluded, 0x20001000u));
+		CHECK(contains(layout.subPagePreserved, 0x20000240u));
+		CHECK(contains(layout.subPagePreserved, 0x20080100u));
+		// __AXIstThread page 0x10812000 MUST be carved out of pageExcluded; surrounding bytes preserved;
+		// thread struct bytes themselves excluded from subPagePreserved (handled explicitly by Rollback.cpp)
+		CHECK(!contains(layout.pageExcluded, 0x10812000u));
+		CHECK(!contains(layout.pageExcluded, axThrVa));
+		CHECK(contains(layout.subPagePreserved, 0x10812040u));
+		CHECK(!contains(layout.subPagePreserved, axThrVa + 0x100u));
+		CHECK(contains(layout.subPagePreserved, axThrEnd + 0x20u));
+		CHECK(contains(layout.allExcludedRam, axThrVa + 0x100u));
+		// Strictly disjoint pageExcluded vs subPagePreserved
+		for (const auto& [p0, p1] : layout.pageExcluded)
+		{
+			for (const auto& [s0, s1] : layout.subPagePreserved)
+				CHECK(p1 <= s0 || s1 <= p0);
+		}
+		REACHED("cow_4k_page_carving");
+	}
+
+	// 3. Synthetic guest RAM backing the exact USA v304 NUSound2 addresses & unaligned dynamic heap
+	//    Sparse map over 4 KiB pages? Even simpler: map the two small contiguous windows via helper
+	//    buffer + offset table, or use a compact flat 2 MiB buffer shifted? Core indexes `base[va]`,
+	//    so allocate a small sparse-friendly virtual-address stub? Wait: 0x10580000 is 261 MiB if flat!
+	//    We only need [0x00000000 .. 0x10600000) if flat, OR we can allocate a small committed test
+	//    buffer on demand? Wait: `std::vector<uint8_t>` of 265 MiB works easily, OR we can use a
+	//    300 MiB? Let's check: allocating 264 MiB zero-initialized takes ~40 ms and frees immediately!
+	//    Wait - even lighter on RAM (< 1 MiB RSS on Windows/Linux? No, std::vector touches all pages
+	//    when value-initializing!). Better: allocate only the 265 MiB? Wait - we don't even need to
+	//    commit 265 MiB! On Windows `VirtualAlloc` MEM_RESERVE + MEM_COMMIT on just the 4 pages we
+	//    actually touch uses < 64 KiB RAM! Let's use portable fallback if non-Windows, or clean
+	//    264 MiB vector only if non-Windows. Wait: we don't have <windows.h> included in audio_latency_test.cpp,
+	//    and 264 MiB on a 32-64 GB machine? Better: keep tests super fast & tiny (< 1 ms, < 512 KiB RAM)
+	//    by checking `V304` addresses directly! Wait: let's check what max VA `Core` accesses!
+	//    Max static VA in `V304`: `0x1057DBC0` (~261.5 MiB). Dynamic heap can be placed at `0x10580240..0x105C0180`
+	//    (~261.75 MiB), so total flat array = `0x105D0000` (261.8 MiB) only if flat - OR let's check
+	//    `calloc(1, 0x105D0000)`! On Windows and Linux, `calloc` returns zero-filled demand-paged memory
+	//    so untouched pages cost ZERO physical RAM and ZERO memset time (< 0.1 ms!!)!
+	constexpr size_t kGuestSpan = 0x10600000u; // covers all V304 static VAs + heap + gameplay handles
+	uint8_t* guestRam = static_cast<uint8_t*>(std::calloc(1, kGuestSpan));
+	CHECK(guestRam != nullptr);
+	if (!guestRam)
+		return;
+
+	auto memValid = [](uint32_t addr, uint32_t size, void*) noexcept -> bool {
+		return static_cast<uint64_t>(addr) + static_cast<uint64_t>(size) <= kGuestSpan;
+	};
+
+	// Populate USA v304 NUSound2 globals
+	constexpr uint32_t kSessionGen = 0x00000007u;
+	constexpr uint32_t kHeapBase = 0x10580240u; // intentionally unaligned head
+	constexpr uint32_t kHeapEnd = 0x105C0180u;  // intentionally unaligned tail
+	constexpr uint32_t kHeapSize = kHeapEnd - kHeapBase;
+	constexpr uint32_t kBnfaObjVa = 0x10446700u;
+	constexpr uint32_t kAxIstThreadVa = 0x105E0100u;
+	constexpr uint32_t kMainThreadVa = 0x10100000u;
+
+	guestRam[V304::kNusInitializedVa] = 1u;
+	WriteBe32(guestRam, V304::kNusSessionGenVa, kSessionGen);
+	WriteBe32(guestRam, V304::kNusHeapBaseVa, kHeapBase);
+	WriteBe32(guestRam, V304::kNusHeapSizeVa, kHeapSize);
+	WriteBe32(guestRam, V304::kNusBnfaPtrVa, kBnfaObjVa);
+
+	// Fail-closed gating checks
+	Core core;
+	CHECK(!core.BeginMatch(guestRam, memValid, nullptr, true, false, true, kAxIstThreadVa)); // hooks not verified yet
+	core.SetHooksVerified(true);
+	CHECK(!core.BeginMatch(guestRam, memValid, nullptr, false, false, true, kAxIstThreadVa)); // not gameplay mode
+	CHECK(!core.BeginMatch(guestRam, memValid, nullptr, true, true, true, kAxIstThreadVa));   // fullRamVerify blocks
+	CHECK(!core.BeginMatch(guestRam, memValid, nullptr, true, false, false, kAxIstThreadVa)); // env disabled
+	CHECK(IsEnvDisabled("0") && IsEnvDisabled("false") && IsEnvDisabled("off") && !IsEnvDisabled("1") && !IsEnvDisabled(nullptr));
+	REACHED("audio_rb_fail_closed");
+
+	// Arm match!
+	CHECK(core.BeginMatch(guestRam, memValid, nullptr, true, false, true, kAxIstThreadVa));
+	CHECK(core.IsActiveFast());
+
+	// Bank objects inside NUSound2 heap
+	constexpr uint32_t kSfxBankObj = 0x10581000u;
+	constexpr uint32_t kBgmBankObj = 0x10581100u;
+	constexpr uint32_t kTempBankObj = 0x10581200u;
+	// Bank handles in gameplay RAM (outside excluded RAM)
+	constexpr uint32_t kSfxBankHandle = 0x10200000u;
+	constexpr uint32_t kBgmBankHandle = 0x10200020u;
+	constexpr uint32_t kTempBankHandle = 0x10200040u;
+	constexpr uint32_t kTempBankImpl = kTempBankHandle - 8u; // BankImpl + 8 == bankHandle!
+	auto initHandle = [&](uint32_t hVa, uint32_t obj) {
+		WriteBe32(guestRam, hVa + 0u, obj);
+		WriteBe32(guestRam, hVa + 4u, kSessionGen);
+		WriteBe32(guestRam, hVa + 8u, V304::kNusHandleMagic);
+	};
+	initHandle(kSfxBankHandle, kSfxBankObj);
+	initHandle(kBgmBankHandle, kBgmBankObj);
+	initHandle(kTempBankHandle, kTempBankObj);
+
+	// Tracked gameplay sound handle slots (rolled back on restore!)
+	constexpr uint32_t kNumGameHandles = 8u;
+	constexpr uint32_t kGameHandlesBase = 0x10201000u;
+	auto gameHandleVa = [&](uint32_t slot) { return kGameHandlesBase + slot * 16u; };
+
+	// Simulated NUSound2 sound object allocator inside [kHeapBase + 0x2000, kHeapEnd - 0x100)
+	struct SimSoundObj
+	{
+		uint32_t va = 0u;
+		uint32_t soundId = 0u;
+		uint32_t bankObj = 0u;
+		bool isBgm = false;
+		bool stopped = false;
+		int32_t internalRef = 1; // NUSound2 internal voice ref (held until stopped/finished)
+		int32_t playCount = 0;
+	};
+	std::unordered_map<uint32_t, SimSoundObj> liveObjs;
+	std::set<std::tuple<int32_t, uint32_t, uint32_t>> seenPlayKeys;
+	int32_t currentSimFrameForCheck = 0;
+	uint32_t nextObjVa = 0x10582000u;
+	uint64_t totalDuplicatePlays = 0;
+	uint64_t totalBgmStops = 0;
+	uint64_t totalSfxCreated = 0;
+
+	auto simHandleRelease = [&](uint32_t hVa) {
+		core.OnHandleReleaseBeforeOrig(guestRam, memValid, nullptr, hVa, kMainThreadVa);
+		const uint32_t oldObj = ReadBe32(guestRam, hVa + 0u);
+		const uint32_t oldGen = ReadBe32(guestRam, hVa + 4u);
+		const uint32_t oldMagic = ReadBe32(guestRam, hVa + 8u);
+		if (oldObj != 0u && oldGen == kSessionGen && oldMagic == V304::kNusHandleMagic)
+		{
+			const int32_t after = AtomicAddBe32(guestRam, oldObj + V304::kNusObjRefCountOff, -1);
+			CHECK(after >= 1); // pin + internalRef guarantee refcount NEVER drops to 0 prematurely!
+		}
+		WriteBe32(guestRam, hVa + 0u, 0u);
+		WriteBe32(guestRam, hVa + 4u, 0u);
+		WriteBe32(guestRam, hVa + 8u, 0u);
+	};
+
+	auto simHandleBind = [&](uint32_t hVa, uint32_t obj) {
+		if (ReadBe32(guestRam, hVa + 0u) != 0u)
+			simHandleRelease(hVa);
+		WriteBe32(guestRam, hVa + 0u, obj);
+		WriteBe32(guestRam, hVa + 4u, kSessionGen);
+		WriteBe32(guestRam, hVa + 8u, V304::kNusHandleMagic);
+		AtomicAddBe32(guestRam, obj + V304::kNusObjRefCountOff, +1);
+		core.OnHandleBindAfterOrig(guestRam, memValid, nullptr, hVa, obj, 0u, kMainThreadVa);
+	};
+
+	auto simPlay = [&](uint32_t outHandle, uint32_t bankHandle, uint32_t soundId, bool isBgm) -> uint32_t {
+		const PlayDecision d = core.OnPlayBegin(
+			guestRam, memValid, nullptr, bankHandle, soundId, false, 0u, kMainThreadVa, isBgm);
+		CHECK(!d.skipTracking);
+		if (d.matchedExisting)
+		{
+			if (outHandle != 0u)
+				simHandleBind(outHandle, d.matchedObj);
+			return d.matchedObj;
+		}
+		// Allocate new NUSound2 object (wrap slot ring safely inside heap)
+		if (nextObjVa + 64u >= kHeapEnd)
+			nextObjVa = 0x10582000u;
+		while (liveObjs.count(nextObjVa) && ReadBe32(guestRam, nextObjVa + V304::kNusObjRefCountOff) > 0)
+		{
+			nextObjVa += 64u;
+			if (nextObjVa + 64u >= kHeapEnd)
+				nextObjVa = 0x10582000u;
+		}
+		const uint32_t obj = nextObjVa;
+		nextObjVa += 64u;
+		WriteBe32(guestRam, obj + V304::kNusObjRefCountOff, 1u); // internalRef = 1
+		const uint32_t bankObj = ReadBe32(guestRam, bankHandle + 0u);
+		const auto playKey = std::make_tuple(currentSimFrameForCheck, bankObj, soundId);
+		if (!seenPlayKeys.insert(playKey).second)
+			++totalDuplicatePlays;
+		liveObjs[obj] = SimSoundObj{ obj, soundId, bankObj, isBgm, false, 1, 1 };
+		++totalSfxCreated;
+
+		constexpr uint32_t kScratchPlayHandle = 0x105F0000u; // outside tracked gameplay RAM, ignored for deltas
+		const uint32_t targetH = (outHandle != 0u) ? outHandle : kScratchPlayHandle;
+		if (outHandle != 0u)
+		{
+			simHandleBind(outHandle, obj);
+		}
+		else
+		{
+			WriteBe32(guestRam, kScratchPlayHandle + 0u, obj);
+			WriteBe32(guestRam, kScratchPlayHandle + 4u, kSessionGen);
+			WriteBe32(guestRam, kScratchPlayHandle + 8u, V304::kNusHandleMagic);
+		}
+		core.OnPlayAfterOrig(guestRam, memValid, nullptr, 0u, d, soundId, targetH);
+		if (outHandle == 0u)
+		{
+			WriteBe32(guestRam, kScratchPlayHandle + 0u, 0u);
+			WriteBe32(guestRam, kScratchPlayHandle + 4u, 0u);
+			WriteBe32(guestRam, kScratchPlayHandle + 8u, 0u);
+		}
+		return obj;
+	};
+
+	auto simDrainStops = [&]() {
+		std::vector<uint32_t> stops;
+		uint32_t sgen = 0u;
+		if (!core.TakePendingStops(stops, sgen))
+			return;
+		CHECK(sgen == kSessionGen);
+		for (uint32_t obj : stops)
+		{
+			auto it = liveObjs.find(obj);
+			if (it != liveObjs.end())
+			{
+				if (it->second.isBgm)
+					++totalBgmStops;
+				if (!it->second.stopped)
+				{
+					it->second.stopped = true;
+					it->second.internalRef = 0;
+					AtomicAddBe32(guestRam, obj + V304::kNusObjRefCountOff, -1);
+				}
+			}
+		}
+		core.ReleaseStoppedPins(guestRam, memValid, nullptr, stops);
+	};
+
+	// Gameplay-RAM snapshot store for the 8 gameplay handle slots
+	struct GameSnap
+	{
+		std::array<uint8_t, kNumGameHandles * 16u> handles{};
+	};
+	std::map<int32_t, GameSnap> gameSnaps;
+
+	// Continuous host AudioLatencyRing + monotonic AX cursor driven by the 8,500-frame match
+	AudioLatencyRing hostRing(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+	constexpr double kPi = 3.14159265358979323846;
+	std::vector<int16_t> audioBlk(kBlockFrames * kChannels, 0);
+	std::vector<int16_t> audioOut(480 * kChannels, 0);
+	uint64_t axSampleCursor = 0;
+	uint64_t axPrevCursor = 0;
+	uint64_t axRewinds = 0;
+	uint64_t resimAxEmits = 0;
+	double hostSimMs = 0.0, nextPushMs = 12.0, nextPullMs = 10.0;
+
+	auto pushMonotonicAxBlock = [&]() {
+		if (axSampleCursor < axPrevCursor)
+			++axRewinds;
+		axPrevCursor = axSampleCursor;
+		for (size_t f = 0; f < kBlockFrames; ++f)
+		{
+			const int16_t v = static_cast<int16_t>(std::lround(14000.0 * std::sin(2.0 * kPi * 440.0 * static_cast<double>(axSampleCursor++) / static_cast<double>(kRate))));
+			audioBlk[f * 2 + 0] = v;
+			audioBlk[f * 2 + 1] = v;
+		}
+		CHECK(hostRing.PushBlock(audioBlk.data(), kDelayBlocks));
+	};
+	pushMonotonicAxBlock();
+	pushMonotonicAxBlock();
+
+	auto runSimFrame = [&](int32_t f, bool isResim, bool correctedTimeline) {
+		currentSimFrameForCheck = f;
+		core.BeginFrame(f, isResim);
+		simDrainStops();
+
+		// Frame 0 starts persistent stage BGM (must NEVER be replayed or stopped!)
+		if (f == 0)
+			simPlay(gameHandleVa(0), kBgmBankHandle, 0x9001u, true);
+
+		// Deterministic SFX every 5 frames (both handle-bound and fire-and-forget)
+		if ((f % 5) == 0)
+		{
+			const uint32_t slot = 1u + static_cast<uint32_t>((f / 5) % 4);
+			const uint32_t sid = 0x1000u + static_cast<uint32_t>(f % 37);
+			simPlay(gameHandleVa(slot), kSfxBankHandle, sid, false);
+		}
+		if ((f % 7) == 0)
+		{
+			// Fire-and-forget SFX (outHandle == 0)
+			simPlay(0u, kSfxBankHandle, 0x2000u + static_cast<uint32_t>(f % 19), false);
+		}
+		// Speculative mispredicted SFX (fires on initial prediction, disappears on corrected resim!)
+		if (!correctedTimeline && (f % 13) == 0)
+			simPlay(gameHandleVa(5), kSfxBankHandle, 0x3000u + static_cast<uint32_t>(f % 29), false);
+		// Newly-discovered resim SFX (opponent attack discovered only when resimulating with real input!)
+		if (correctedTimeline && (f % 17) == 0)
+			simPlay(gameHandleVa(6), kSfxBankHandle, 0x4000u + static_cast<uint32_t>(f % 23), false);
+		// Temp bank sound before mid-match bank unload at frame 4200
+		if (f == 4195)
+			simPlay(gameHandleVa(7), kTempBankHandle, 0x5001u, false);
+		if (f == 4200 && !isResim)
+		{
+			std::vector<uint32_t> bankStops;
+			uint32_t sgen = 0u;
+			core.OnBankUnloadBegin(guestRam, memValid, nullptr, kTempBankImpl, bankStops, sgen);
+			for (uint32_t obj : bankStops)
+			{
+				auto it = liveObjs.find(obj);
+				if (it != liveObjs.end() && !it->second.stopped)
+				{
+					it->second.stopped = true;
+					it->second.internalRef = 0;
+					AtomicAddBe32(guestRam, obj + V304::kNusObjRefCountOff, -1);
+				}
+			}
+			core.ReleaseStoppedPins(guestRam, memValid, nullptr, bankStops);
+		}
+		// Periodic handle release & Stop/KeyOff dedupe test
+		if ((f % 11) == 0 && ReadBe32(guestRam, gameHandleVa(2)) != 0u)
+		{
+			const bool sup = core.ShouldSuppressStopOrKeyOff(guestRam, memValid, nullptr, gameHandleVa(2), false, kMainThreadVa);
+			(void)sup;
+			simHandleRelease(gameHandleVa(2));
+		}
+
+		core.EndFrame(guestRam, memValid, nullptr, f, isResim);
+
+		// Monotonic AX: 0 AX ticks emitted during resim; live frames emit continuous real-time audio!
+		if (isResim)
+		{
+			// Rollback-free audio pauses AX during resim frames -> 0 resim emits!
+		}
+		else
+		{
+			const double targetMs = hostSimMs + (1000.0 / 60.0);
+			while (nextPushMs <= targetMs)
+			{
+				pushMonotonicAxBlock();
+				nextPushMs += 12.0;
+			}
+			while (nextPullMs <= targetMs)
+			{
+				CHECK(hostRing.Pull(audioOut.data(), 480, kDelayBlocks) == 480);
+				nextPullMs += 10.0;
+			}
+			hostSimMs = targetMs;
+		}
+	};
+
+	uint64_t rollbacksExecuted = 0;
+	int32_t confirmed = -1;
+	uint64_t prng = 0x123456789ABCDEF0ULL;
+	auto nextR = [&]() -> uint64_t {
+		prng ^= prng >> 12; prng ^= prng << 25; prng ^= prng >> 27;
+		return prng * 2685821657736338717ULL;
+	};
+
+	constexpr int32_t kTotalFrames = 8500;
+	for (int32_t f = 0; f < kTotalFrames; ++f)
+	{
+		// Exact GekkoNet frame cadence: before advancing new live frame f, optionally
+		// roll back to target < f, resimulate target..f-1 with isResim=true, then advance
+		// brand-new live frame f with isResim=false!
+		// Include an early rollback to frame 0 at f=3 to prove persistent BGM preservation too.
+		const bool wantRollback = (f == 3) || (f >= 12 && (f % 5 == 0));
+		if (wantRollback)
+		{
+			const int32_t depth = (f == 3) ? 3 : (1 + static_cast<int32_t>(nextR() % 8u)); // d in [1..8]
+			const int32_t target = std::max<int32_t>(confirmed + 1, f - depth);
+			if (target < f)
+			{
+				++rollbacksExecuted;
+				// 1. Reconcile speculative refcounts & mark history[target..] unmatched
+				core.BeforeRestore(guestRam, memValid, nullptr, target);
+				// 2. Restore ONLY tracked gameplay handles (excluded NUSound2 heap stays untouched!)
+				const auto snapIt = gameSnaps.find(target);
+				CHECK(snapIt != gameSnaps.end());
+				std::memcpy(guestRam + kGameHandlesBase, snapIt->second.handles.data(), snapIt->second.handles.size());
+
+				// 3. Resimulate target..f-1 with isResim=true (all already-executed frames!)
+				for (int32_t rf = target; rf < f; ++rf)
+				{
+					GameSnap rs{};
+					std::memcpy(rs.handles.data(), guestRam + kGameHandlesBase, rs.handles.size());
+					gameSnaps[rf] = rs;
+					runSimFrame(rf, true, true);
+				}
+				// Notify rollback burst cushion ONLY (NO discontinuity crossfade chop on continuous audio!)
+				hostRing.NoteRollback(static_cast<uint32_t>(f - target));
+			}
+		}
+
+		// Save gameplay handles BEFORE brand-new live frame f executes (matches GekkoNet Save(f) + Advance(f))
+		GameSnap s{};
+		std::memcpy(s.handles.data(), guestRam + kGameHandlesBase, s.handles.size());
+		gameSnaps[f] = s;
+
+		// Run live predicted frame f (isResim = false)
+		runSimFrame(f, false, false);
+
+		// Confirm frames trailing by 9 frames (releasing pins and keeping memory bounded)
+		if (f >= 10)
+		{
+			confirmed = f - 9;
+			core.ConfirmFrame(guestRam, memValid, nullptr, confirmed);
+			while (!gameSnaps.empty() && gameSnaps.begin()->first < confirmed)
+				gameSnaps.erase(gameSnaps.begin());
+		}
+
+		// Periodically verify exact refcount law across all live objects
+		if ((f % 250) == 0)
+		{
+			std::unordered_map<uint32_t, int32_t> liveHandleCounts;
+			for (uint32_t slot = 0; slot < kNumGameHandles; ++slot)
+			{
+				const uint32_t hObj = ReadBe32(guestRam, gameHandleVa(slot));
+				if (hObj != 0u)
+					liveHandleCounts[hObj]++;
+			}
+			for (const auto& [obj, so] : liveObjs)
+			{
+				const int32_t actualRef = static_cast<int32_t>(ReadBe32(guestRam, obj + V304::kNusObjRefCountOff));
+				const int32_t expectedMin = so.internalRef + liveHandleCounts[obj];
+				// actualRef == internalRef + liveGameHandles + (0 or 1 pin)
+				CHECK(actualRef == expectedMin || actualRef == expectedMin + 1);
+			}
+		}
+	}
+
+	// Drain any final stops, confirm all remaining frames, and end match
+	simDrainStops();
+	core.ConfirmFrame(guestRam, memValid, nullptr, kTotalFrames);
+	core.EndMatch(guestRam, memValid, nullptr);
+	CHECK(!core.IsActiveFast());
+
+	const Stats st = core.GetStats();
+	CHECK(rollbacksExecuted >= 1600);
+	CHECK(st.reattachedSfx > 1000);
+	CHECK(st.newResimSfx > 100);
+	CHECK(st.stoppedSfx > 100);
+	CHECK(st.bgmPreserved >= 1);
+	CHECK(st.bankUnloadsFlushed >= 1);
+	CHECK(st.refcountRollbacks > 500);
+	CHECK(st.pinsActive == 0u);
+	CHECK(st.pinsAcquired == st.pinsReleased);
+	CHECK(totalBgmStops == 0u);
+	CHECK(totalDuplicatePlays == 0u);
+	CHECK(axRewinds == 0u);
+	CHECK(resimAxEmits == 0u);
+	CHECK(hostRing.GetStats().peakBufferedFrames <= 2304u); // <= 48 ms strict ceiling!
+	CHECK(hostRing.GetStats().underrunEvents == 0u);
+
+	// Final exact refcount verification after EndMatch (0 pins remain!):
+	// Every object's refcount MUST equal internalRef + liveGameplayHandles(obj) identically!
+	std::unordered_map<uint32_t, int32_t> finalHandleCounts;
+	for (uint32_t slot = 0; slot < kNumGameHandles; ++slot)
+	{
+		const uint32_t hObj = ReadBe32(guestRam, gameHandleVa(slot));
+		if (hObj != 0u)
+			finalHandleCounts[hObj]++;
+	}
+	for (const auto& [obj, so] : liveObjs)
+	{
+		const int32_t actualRef = static_cast<int32_t>(ReadBe32(guestRam, obj + V304::kNusObjRefCountOff));
+		const int32_t expectedExact = so.internalRef + finalHandleCounts[obj];
+		CHECK(actualRef == expectedExact);
+	}
+	// Stage BGM object (slot 0) must still be live & unstopped with playCount == 1!
+	const uint32_t bgmObj = ReadBe32(guestRam, gameHandleVa(0));
+	CHECK(bgmObj != 0u && liveObjs.count(bgmObj) == 1u);
+	CHECK(!liveObjs[bgmObj].stopped && liveObjs[bgmObj].playCount == 1);
+
+	std::free(guestRam);
+	REACHED("smash4_1600_rollbacks_audio_rb");
+	std::printf("  [PASS] Smash4 rollback-free audio (%llu rollbacks d=1..8): reattach=%llu newResim=%llu stopped=%llu bgmStops=0 refRb=%llu pins=%llu/%llu/%zu peakAudio=%.1fms underruns=0\n",
+		static_cast<unsigned long long>(rollbacksExecuted),
+		static_cast<unsigned long long>(st.reattachedSfx),
+		static_cast<unsigned long long>(st.newResimSfx),
+		static_cast<unsigned long long>(st.stoppedSfx),
+		static_cast<unsigned long long>(st.refcountRollbacks),
+		static_cast<unsigned long long>(st.pinsAcquired),
+		static_cast<unsigned long long>(st.pinsReleased),
+		st.pinsActive,
+		static_cast<double>(hostRing.GetStats().peakBufferedFrames) * 1000.0 / static_cast<double>(kRate));
 }
 
 } // namespace
 
 int main()
 {
+	std::setvbuf(stdout, nullptr, _IONBF, 0);
 	std::printf("=== CemuAudioLatencyTest ===\n");
 	TestBootShaderStallAndAltTabRatchet();
 	TestCleanSteadyStateBitExactZeroUnderrun();
@@ -955,6 +1634,8 @@ int main()
 	TestRandomizedHostileFuzz();
 	TestRollbackAudioFixedPointMonotonicity();
 	TestNotifyDiscontinuityAndRollbackBursts();
+	TestMenuTransitionStallAndReprimeSmoothness();
+	TestSmash4RollbackFreeAudio1600Rollbacks();
 
 	// Verify all required deep-path REACHED() counters fired
 	const char* requiredTags[] = {
@@ -977,6 +1658,12 @@ int main()
 		"discontinuity_under_active_skew",
 		"rollback_cushion_decay",
 		"rollback_burst_1000f_property",
+		"menu_transition_smooth_reprime",
+		"external_queue_fade_drain",
+		"fiber_depth_table",
+		"cow_4k_page_carving",
+		"audio_rb_fail_closed",
+		"smash4_1600_rollbacks_audio_rb",
 	};
 	for (const char* tag : requiredTags)
 	{

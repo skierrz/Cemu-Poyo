@@ -80,6 +80,7 @@ void CafeStaticData::Allocate()
 		m_allocation = MEMPTR<void>(allocOffset).GetPtr();
 	}
 	cemu_assert(m_allocation);
+	m_allocationSize = size;
 	uint32 offset = 0;
 	for (auto& var : *m_vars)
 	{
@@ -108,6 +109,7 @@ void CafeStaticData::Deallocate()
 		coreinit_freeToSysArea(MEMPTR<void>(m_allocation).GetMPTR());
 	}
 	m_allocation = nullptr;
+	m_allocationSize = 0;
 	s_iosuStaticDataBlocks.erase(this);
 }
 

@@ -156,10 +156,22 @@ bool CubebAPI::Stop()
 	return ok;
 }
 
-void CubebAPI::NotifyDiscontinuity()
+void CubebAPI::NotifyDiscontinuity(uint32 rollbackFrames)
 {
 	std::lock_guard<std::mutex> lock(m_mutex);
-	m_ring.NotifyDiscontinuity();
+	m_ring.NotifyDiscontinuity(rollbackFrames);
+}
+
+void CubebAPI::NotifyRollbackBurst(uint32 rollbackFrames)
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	m_ring.NoteRollback(rollbackFrames);
+}
+
+void CubebAPI::NotifyTransitionFade()
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	m_ring.NotifyTransitionFade();
 }
 
 void CubebAPI::SetVolume(sint32 volume)

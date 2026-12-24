@@ -1,0 +1,1121 @@
+#pragma once
+
+// Rollback-free Namco NUSound2 (nusc) audio isolation, deduplicated SFX
+// resimulation, refcount-reconciled SoundHandle lifetime tracking, and
+// 4 KiB CoW page-exclusion / sub-page preservation span splitter for
+// Smash 4 Wii U (USA v304 / v1.1.7).
+//
+// Header-only core shared by Cemu-Poyo (Smash4AudioRollback.cpp) and
+// standalone headless audio unit tests (tests/audio_latency_test.cpp).
+//
+// Refcount Reconciliation Invariant:
+//   *(be32*)(obj + 24) = R_internal(obj) + R_committed(obj)
+//                      + sum_{F > C} delta[F][obj] + pin(obj)
+// where:
+//   - R_internal is held by NUSound2 internals inside excluded audio RAM.
+//   - R_committed is net external SoundHandle refs from confirmed frames <= C.
+//   - delta[F][obj] is net external HandleBind/HandleRelease delta on frame F > C.
+//   - pin(obj) in {0, 1} is 1 iff pin_refs[obj] > 0 (held across any unconfirmed
+//     delta[F], snd_history[F], or pending_stops entry).
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace Smash4AudioRollback
+{
+	struct HookSpec
+	{
+		uint32_t va;
+		std::array<uint32_t, 4> sig4;
+		const char* name;
+	};
+
+	namespace V304
+	{
+		// Verified USA v304 cross_f.rpx Namco NUSound2 / app::NusBankImpl / BGM hooks.
+		inline constexpr uint32_t kNuscPlayVa = 0x03672300u;
+		inline constexpr uint32_t kNuscPlayExVa = 0x036723E8u;
+		inline constexpr uint32_t kNuscStopVa = 0x03672D0Cu;
+		inline constexpr uint32_t kNuscKeyOffVa = 0x03672538u;
+		inline constexpr uint32_t kNuscHandleBindVa = 0x03673424u;
+		inline constexpr uint32_t kNuscHandleReleaseVa = 0x036733C0u;
+		inline constexpr uint32_t kAppNusBankUnloadVa = 0x033EBC0Cu;
+		inline constexpr uint32_t kAppBgmPlayVa = 0x0312086Cu;
+
+		inline constexpr std::array<uint32_t, 4> kSigNuscPlay = {
+			0x7C0802A6u, 0x9421FFE0u, 0x93C10018u, 0x93E1001Cu
+		};
+		inline constexpr std::array<uint32_t, 4> kSigNuscPlayEx = {
+			0x7C0802A6u, 0x9421FFE0u, 0x93E1001Cu, 0x93C10018u
+		};
+		inline constexpr std::array<uint32_t, 4> kSigNuscStop = {
+			0x7C0802A6u, 0x9421FFE8u, 0x93E10014u, 0x3FE08000u
+		};
+		inline constexpr std::array<uint32_t, 4> kSigNuscKeyOff = {
+			0x7C0802A6u, 0x9421FFE8u, 0x93E10014u, 0x3FE08000u
+		};
+		inline constexpr std::array<uint32_t, 4> kSigNuscHandleBind = {
+			0x7C0802A6u, 0x9421FFF0u, 0x93C10008u, 0x7C7E1B78u
+		};
+		inline constexpr std::array<uint32_t, 4> kSigNuscHandleRelease = {
+			0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u
+		};
+		inline constexpr std::array<uint32_t, 4> kSigAppNusBankUnload = {
+			0x7C0802A6u, 0x9421FFE8u, 0x93C10010u, 0x7C7E1B78u
+		};
+		inline constexpr std::array<uint32_t, 4> kSigAppBgmPlay = {
+			0x9421FF30u, 0xDBE100C0u, 0xBDE1007Cu, 0x7C791B78u
+		};
+
+		inline constexpr size_t kAudioHookCount = 8u;
+		inline constexpr std::array<HookSpec, kAudioHookCount> kAudioHooks = {{
+			{ kNuscPlayVa, kSigNuscPlay, "nusc::Bank::Play" },
+			{ kNuscPlayExVa, kSigNuscPlayEx, "nusc::Bank::PlayEx" },
+			{ kNuscStopVa, kSigNuscStop, "nusc::SoundHandle::Stop" },
+			{ kNuscKeyOffVa, kSigNuscKeyOff, "nusc::SoundHandle::KeyOff" },
+			{ kNuscHandleBindVa, kSigNuscHandleBind, "nusc::SoundHandle::Bind" },
+			{ kNuscHandleReleaseVa, kSigNuscHandleRelease, "nusc::SoundHandle::Release" },
+			{ kAppNusBankUnloadVa, kSigAppNusBankUnload, "app::NusBankImpl::Unload" },
+			{ kAppBgmPlayVa, kSigAppBgmPlay, "app::Bgm::Play" },
+		}};
+
+		// Verified NUSound2 guest runtime globals and static RAM spans.
+		inline constexpr uint32_t kNusSessionGenVa = 0x10446614u;
+		inline constexpr uint32_t kNusHeapBaseVa = 0x1044662Cu;
+		inline constexpr uint32_t kNusHeapSizeVa = 0x10446630u;
+		inline constexpr uint32_t kNusInitializedVa = 0x104466B8u;
+		inline constexpr uint32_t kNusBnfaPtrVa = 0x10446B5Cu;
+		inline constexpr uint32_t kNusBnfaThreadOff = 112u;
+		inline constexpr uint32_t kNusDeviceThreadVa = 0x104913C0u;
+		inline constexpr uint32_t kNusFsClientVa = 0x1057BA28u;
+		inline constexpr uint32_t kNusHandleMagic = 0x00876500u;
+		inline constexpr uint32_t kNusObjRefCountOff = 24u;
+
+		// Static audio-only intervals (0x10491C80 stops strictly before gameplay global 0x10491CF8).
+		inline constexpr std::array<std::pair<uint32_t, uint32_t>, 3> kStaticExcludedSpans = {{
+			{ 0x10446600u, 0x10446C00u },
+			{ 0x104913C0u, 0x10491C80u },
+			{ 0x1057B4C0u, 0x1057DBC0u },
+		}};
+	} // namespace V304
+
+	// Splits a byte span [begin, end) into:
+	//   - Full interior 4 KiB-page-aligned span [alignedBegin, alignedEnd) safe to exclude
+	//     directly from RollbackCow (never touches neighboring gameplay variables on shared pages).
+	//   - Sub-page head/tail edge spans to save before g_cow.Restore() and restore right after.
+	inline void SplitSpanFor4KiBCow(
+		uint32_t begin,
+		uint32_t end,
+		std::vector<std::pair<uint32_t, uint32_t>>& pageExcludedOut,
+		std::vector<std::pair<uint32_t, uint32_t>>& subPagePreservedOut)
+	{
+		if (end <= begin)
+			return;
+		constexpr uint32_t kPageMask = 4095u;
+		const uint64_t alignedBegin64 = (static_cast<uint64_t>(begin) + kPageMask) & ~static_cast<uint64_t>(kPageMask);
+		const uint64_t alignedEnd64 = static_cast<uint64_t>(end) & ~static_cast<uint64_t>(kPageMask);
+		if (alignedBegin64 < alignedEnd64)
+		{
+			const uint32_t a = static_cast<uint32_t>(alignedBegin64);
+			const uint32_t b = static_cast<uint32_t>(alignedEnd64);
+			if (begin < a)
+				subPagePreservedOut.emplace_back(begin, a);
+			pageExcludedOut.emplace_back(a, b);
+			if (b < end)
+				subPagePreservedOut.emplace_back(b, end);
+		}
+		else
+		{
+			subPagePreservedOut.emplace_back(begin, end);
+		}
+	}
+
+	struct ExclusionLayout
+	{
+		std::vector<std::pair<uint32_t, uint32_t>> pageExcluded;
+		std::vector<std::pair<uint32_t, uint32_t>> subPagePreserved;
+		std::vector<std::pair<uint32_t, uint32_t>> allExcludedRam;
+	};
+
+	inline void MergeIntervals(std::vector<std::pair<uint32_t, uint32_t>>& ranges)
+	{
+		if (ranges.empty())
+			return;
+		std::sort(ranges.begin(), ranges.end());
+		size_t out = 0u;
+		for (size_t i = 0u; i < ranges.size(); ++i)
+		{
+			if (ranges[i].second <= ranges[i].first)
+				continue;
+			if (out > 0u && ranges[i].first <= ranges[out - 1u].second)
+				ranges[out - 1u].second = std::max(ranges[out - 1u].second, ranges[i].second);
+			else
+				ranges[out++] = ranges[i];
+		}
+		ranges.resize(out);
+	}
+
+	inline std::vector<std::pair<uint32_t, uint32_t>> SubtractIntervals(
+		const std::vector<std::pair<uint32_t, uint32_t>>& base,
+		const std::vector<std::pair<uint32_t, uint32_t>>& cut,
+		std::vector<std::pair<uint32_t, uint32_t>>* carvedOut = nullptr)
+	{
+		std::vector<std::pair<uint32_t, uint32_t>> result;
+		result.reserve(base.size());
+		for (const auto& [b0, b1] : base)
+		{
+			uint32_t cur = b0;
+			for (const auto& [c0, c1] : cut)
+			{
+				if (c1 <= cur)
+					continue;
+				if (c0 >= b1)
+					break;
+				if (c0 > cur)
+					result.emplace_back(cur, c0);
+				if (carvedOut)
+				{
+					const uint32_t ov0 = std::max(cur, c0);
+					const uint32_t ov1 = std::min(b1, c1);
+					if (ov1 > ov0)
+						carvedOut->emplace_back(ov0, ov1);
+				}
+				cur = std::max(cur, c1);
+			}
+			if (cur < b1)
+				result.emplace_back(cur, b1);
+		}
+		return result;
+	}
+
+	// Build a 4 KiB-page-aligned CoW exclusion layout from raw audio spans while carving out
+	// the 4 KiB pages that contain excluded OSThread_t structs so g_cow.Restore() restores
+	// OSThread_t runQueue/activeThreadChain links bit-exactly before Rollback.cpp unlinks,
+	// byte-restores surrounding subPagePreserved audio bytes, and relinks live OSThread_t.
+	inline ExclusionLayout BuildAudioExclusionLayout(
+		const std::vector<std::pair<uint32_t, uint32_t>>& rawPageExcluded,
+		const std::vector<std::pair<uint32_t, uint32_t>>& rawSubPagePreserved,
+		const std::vector<std::pair<uint32_t, uint32_t>>& threadStructRanges)
+	{
+		ExclusionLayout out{};
+		out.pageExcluded = rawPageExcluded;
+		out.subPagePreserved = rawSubPagePreserved;
+		MergeIntervals(out.pageExcluded);
+		MergeIntervals(out.subPagePreserved);
+
+		std::vector<std::pair<uint32_t, uint32_t>> threadRanges = threadStructRanges;
+		MergeIntervals(threadRanges);
+
+		std::vector<std::pair<uint32_t, uint32_t>> threadPages;
+		threadPages.reserve(threadRanges.size());
+		for (const auto& [t0, t1] : threadRanges)
+		{
+			if (t1 <= t0)
+				continue;
+			const uint32_t p0 = t0 & ~4095u;
+			const uint64_t p1_64 = (static_cast<uint64_t>(t1) + 4095ULL) & ~4095ULL;
+			const uint32_t p1 = (p1_64 >= 0x100000000ULL) ? 0xFFFFF000u : static_cast<uint32_t>(p1_64);
+			if (p1 > p0)
+				threadPages.emplace_back(p0, p1);
+		}
+		MergeIntervals(threadPages);
+
+		// Any pageExcluded bytes lying on a thread's 4 KiB page become subPagePreserved
+		// (minus the OSThread_t struct bytes themselves, which are restored explicitly).
+		std::vector<std::pair<uint32_t, uint32_t>> carved;
+		out.pageExcluded = SubtractIntervals(out.pageExcluded, threadPages, &carved);
+		for (const auto& r : carved)
+			out.subPagePreserved.push_back(r);
+		MergeIntervals(out.pageExcluded);
+		MergeIntervals(out.subPagePreserved);
+
+		// Keep subPagePreserved strictly disjoint from pageExcluded and threadRanges.
+		std::vector<std::pair<uint32_t, uint32_t>> subCut = out.pageExcluded;
+		for (const auto& r : threadRanges)
+			subCut.push_back(r);
+		MergeIntervals(subCut);
+		out.subPagePreserved = SubtractIntervals(out.subPagePreserved, subCut);
+
+		out.allExcludedRam.reserve(out.pageExcluded.size() + out.subPagePreserved.size() + threadRanges.size());
+		for (const auto& r : out.pageExcluded)
+			out.allExcludedRam.push_back(r);
+		for (const auto& r : out.subPagePreserved)
+			out.allExcludedRam.push_back(r);
+		for (const auto& r : threadRanges)
+			out.allExcludedRam.push_back(r);
+		MergeIntervals(out.allExcludedRam);
+		return out;
+	}
+
+	inline bool IsEnvDisabled(const char* val) noexcept
+	{
+		if (!val || !val[0])
+			return false;
+		std::string s;
+		for (const char* p = val; *p != '\0'; ++p)
+		{
+			const unsigned char c = static_cast<unsigned char>(*p);
+			if (!std::isspace(c))
+				s.push_back(static_cast<char>(std::tolower(c)));
+		}
+		return s == "0" || s == "false" || s == "off" || s == "no";
+	}
+
+	inline uint32_t SwapBe32(uint32_t v) noexcept
+	{
+		return ((v & 0x000000FFu) << 24u) |
+		       ((v & 0x0000FF00u) << 8u) |
+		       ((v & 0x00FF0000u) >> 8u) |
+		       ((v & 0xFF000000u) >> 24u);
+	}
+
+	inline uint32_t ReadBe32(const uint8_t* base, uint32_t addr) noexcept
+	{
+		uint32_t raw = 0u;
+		std::memcpy(&raw, base + addr, sizeof(raw));
+		return SwapBe32(raw);
+	}
+
+	inline void WriteBe32(uint8_t* base, uint32_t addr, uint32_t val) noexcept
+	{
+		const uint32_t raw = SwapBe32(val);
+		std::memcpy(base + addr, &raw, sizeof(raw));
+	}
+
+	// Atomic BE32 add matching PowerPC lwarx/stwcx CAS semantics.
+	inline uint32_t AtomicAddBe32(uint8_t* base, uint32_t addr, int32_t delta) noexcept
+	{
+		if (delta == 0)
+			return ReadBe32(base, addr);
+		auto* atom = reinterpret_cast<std::atomic<uint32_t>*>(base + addr);
+		uint32_t raw = atom->load(std::memory_order_seq_cst);
+		for (;;)
+		{
+			const uint32_t cur = SwapBe32(raw);
+			const uint32_t next = static_cast<uint32_t>(static_cast<int32_t>(cur) + delta);
+			const uint32_t nextRaw = SwapBe32(next);
+			if (atom->compare_exchange_weak(raw, nextRaw, std::memory_order_seq_cst, std::memory_order_seq_cst))
+				return next;
+		}
+	}
+
+	// Cooperative-fiber-safe per-guest-thread nesting depth table (avoids thread_local
+	// bleeding across Windows fibers when a guest mutex yields inside CallOriginal).
+	class FiberDepthTable
+	{
+	public:
+		static constexpr size_t kCapacity = 16u;
+
+		void Enter(uint32_t threadVa) noexcept
+		{
+			for (size_t i = 0; i < m_count; ++i)
+			{
+				if (m_entries[i].threadVa == threadVa)
+				{
+					++m_entries[i].depth;
+					return;
+				}
+			}
+			if (m_count < kCapacity)
+				m_entries[m_count++] = { threadVa, 1 };
+		}
+
+		void Leave(uint32_t threadVa) noexcept
+		{
+			for (size_t i = 0; i < m_count; ++i)
+			{
+				if (m_entries[i].threadVa == threadVa)
+				{
+					if (m_entries[i].depth > 1)
+					{
+						--m_entries[i].depth;
+					}
+					else
+					{
+						m_entries[i] = m_entries[--m_count];
+					}
+					return;
+				}
+			}
+		}
+
+		int Depth(uint32_t threadVa) const noexcept
+		{
+			for (size_t i = 0; i < m_count; ++i)
+			{
+				if (m_entries[i].threadVa == threadVa)
+					return m_entries[i].depth;
+			}
+			return 0;
+		}
+
+		void Clear() noexcept { m_count = 0; }
+
+	private:
+		struct Entry
+		{
+			uint32_t threadVa = 0u;
+			int depth = 0;
+		};
+		std::array<Entry, kCapacity> m_entries{};
+		size_t m_count = 0;
+	};
+
+	struct Stats
+	{
+		bool hooksArmed = false;
+		uint32_t heapBase = 0u;
+		uint32_t heapSize = 0u;
+		uint32_t bnfaThreadVa = 0u;
+		uint64_t playsRecorded = 0u;
+		uint64_t reattachedSfx = 0u;
+		uint64_t newResimSfx = 0u;
+		uint64_t stoppedSfx = 0u;
+		uint64_t suppressedStops = 0u;
+		uint64_t bgmPreserved = 0u;
+		uint64_t bankUnloadsFlushed = 0u;
+		uint64_t pinsAcquired = 0u;
+		uint64_t pinsReleased = 0u;
+		uint64_t pinsActive = 0u;
+		uint64_t refcountRollbacks = 0u;
+		uint64_t bindOps = 0u;
+		uint64_t releaseOps = 0u;
+	};
+
+	struct PlayDecision
+	{
+		bool skipTracking = false;
+		bool matchedExisting = false;
+		bool bankValid = false;
+		bool isBgm = false;
+		uint32_t matchedObj = 0u;
+		uint32_t bankObj = 0u;
+		uint32_t sessionGen = 0u;
+	};
+
+	// Pure, host-independent core for Smash 4 USA v304 rollback-free NUSound2 audio.
+	class Core
+	{
+	public:
+		using MemValidFn = bool (*)(uint32_t addr, uint32_t size, void* user) noexcept;
+		using WritePrepFn = void (*)(uint32_t addr, uint32_t size, void* user) noexcept;
+
+		void SetWritePrep(WritePrepFn fn, void* user = nullptr) noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			m_writePrep = fn;
+			m_writePrepUser = user;
+		}
+
+		struct SoundEntry
+		{
+			uint32_t bankObj = 0u;
+			uint32_t soundId = 0u;
+			uint32_t objPtr = 0u;
+			bool isBgm = false;
+			bool matched = false;
+		};
+
+		void SetHooksVerified(bool verified) noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			m_hooksVerified = verified;
+		}
+
+		bool AreHooksVerified() const noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			return m_hooksVerified;
+		}
+
+		bool IsActiveFast() const noexcept
+		{
+			return m_activeAtomic.load(std::memory_order_acquire);
+		}
+
+		void Reset() noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			ClearTrackingLocked(nullptr, nullptr, nullptr, false);
+			m_active = false;
+			m_inFrame = false;
+			m_curFrame = 0;
+			m_curIsResim = false;
+			m_hooksVerified = false;
+			m_sessionGen = 0u;
+			m_heapBase = 0u;
+			m_heapEnd = 0u;
+			m_bnfaThreadVa = 0u;
+			m_exclCount = 0u;
+			m_excludedThreadsCount = 0u;
+			m_pendingStops.clear();
+			m_stats = Stats{};
+			m_activeAtomic.store(false, std::memory_order_release);
+		}
+
+		bool BeginMatch(uint8_t* base, MemValidFn memValid, void* user,
+		                bool gameplayMode, bool fullRamVerify,
+		                bool envEnabled = true, uint32_t axIstThreadVa = 0u) noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			ClearTrackingLocked(base, memValid, user, m_active && NusGenValidLocked(base, memValid, user));
+			m_active = false;
+			m_inFrame = false;
+			m_pendingStops.clear();
+			m_stats = Stats{};
+			m_excludedThreadsCount = 0u;
+			m_activeAtomic.store(false, std::memory_order_release);
+
+			if (!gameplayMode || fullRamVerify || !envEnabled || !m_hooksVerified || !base)
+				return false;
+			if (!CheckMem(memValid, user, V304::kNusSessionGenVa, 4u) ||
+			    !CheckMem(memValid, user, V304::kNusHeapBaseVa, 8u) ||
+			    !CheckMem(memValid, user, V304::kNusInitializedVa, 1u) ||
+			    !CheckMem(memValid, user, V304::kNusBnfaPtrVa, 4u))
+				return false;
+			if (base[V304::kNusInitializedVa] == 0u)
+				return false;
+
+			const uint32_t heapBase = ReadBe32(base, V304::kNusHeapBaseVa);
+			const uint32_t heapSize = ReadBe32(base, V304::kNusHeapSizeVa);
+			const uint32_t sgen = ReadBe32(base, V304::kNusSessionGenVa);
+			if (heapBase == 0u || heapSize < 4096u || !CheckMem(memValid, user, heapBase, heapSize))
+				return false;
+
+			m_sessionGen = sgen;
+			m_heapBase = heapBase;
+			m_heapEnd = heapBase + heapSize;
+			m_exclCount = 0u;
+			for (const auto& [b, e] : V304::kStaticExcludedSpans)
+			{
+				m_exclBegin[m_exclCount] = b;
+				m_exclEnd[m_exclCount] = e;
+				++m_exclCount;
+			}
+			m_exclBegin[m_exclCount] = m_heapBase;
+			m_exclEnd[m_exclCount] = m_heapEnd;
+			++m_exclCount;
+
+			m_excludedThreads[m_excludedThreadsCount++] = V304::kNusDeviceThreadVa;
+			if (axIstThreadVa != 0u)
+				m_excludedThreads[m_excludedThreadsCount++] = axIstThreadVa;
+
+			m_bnfaThreadVa = 0u;
+			const uint32_t bnfa = ReadBe32(base, V304::kNusBnfaPtrVa);
+			if (bnfa != 0u)
+			{
+				const uint64_t thr64 = static_cast<uint64_t>(bnfa) + V304::kNusBnfaThreadOff;
+				if (thr64 <= UINT32_MAX && CheckMem(memValid, user, static_cast<uint32_t>(thr64), 0x6A0u))
+				{
+					m_bnfaThreadVa = static_cast<uint32_t>(thr64);
+					m_excludedThreads[m_excludedThreadsCount++] = m_bnfaThreadVa;
+				}
+			}
+
+			m_stats.hooksArmed = true;
+			m_stats.heapBase = heapBase;
+			m_stats.heapSize = heapSize;
+			m_stats.bnfaThreadVa = m_bnfaThreadVa;
+			m_active = true;
+			m_activeAtomic.store(true, std::memory_order_release);
+			return true;
+		}
+
+		void CollectExcludedRamSpans(
+			std::vector<std::pair<uint32_t, uint32_t>>& pageExcludedOut,
+			std::vector<std::pair<uint32_t, uint32_t>>& subPagePreservedOut) const
+		{
+			std::lock_guard lk(m_mtx);
+			if (!m_active)
+				return;
+			for (const auto& [b, e] : V304::kStaticExcludedSpans)
+				SplitSpanFor4KiBCow(b, e, pageExcludedOut, subPagePreservedOut);
+			SplitSpanFor4KiBCow(m_heapBase, m_heapEnd, pageExcludedOut, subPagePreservedOut);
+		}
+
+		void CollectExcludedThreads(std::vector<uint32_t>& out) const
+		{
+			std::lock_guard lk(m_mtx);
+			if (!m_active)
+				return;
+			for (size_t i = 0; i < m_excludedThreadsCount; ++i)
+			{
+				if (m_excludedThreads[i] != 0u)
+					out.push_back(m_excludedThreads[i]);
+			}
+		}
+
+		void BeforeRestore(uint8_t* base, MemValidFn memValid, void* user, int32_t targetFrame) noexcept
+		{
+			if (!IsActiveFast())
+				return;
+			std::lock_guard lk(m_mtx);
+			if (!m_active)
+				return;
+			if (!NusGenValidLocked(base, memValid, user))
+			{
+				ClearTrackingLocked(base, memValid, user, false);
+				return;
+			}
+
+			// Undo speculative external-handle refcount deltas for discarded frames F >= targetFrame.
+			for (auto it = m_deltas.lower_bound(targetFrame); it != m_deltas.end();)
+			{
+				for (const auto& [obj, d] : it->second)
+				{
+					if (d != 0 && InHeapLocked(obj))
+					{
+						AtomicAddRefLocked(base, obj, -d);
+						++m_stats.refcountRollbacks;
+					}
+					ReleasePinRefLocked(base, obj, true);
+				}
+				it = m_deltas.erase(it);
+			}
+
+			// Keep history entries pinned with matched=false so resimulation re-attaches or stops them.
+			for (auto it = m_history.lower_bound(targetFrame); it != m_history.end(); ++it)
+			{
+				for (SoundEntry& e : it->second)
+					e.matched = false;
+			}
+			m_inFrame = false;
+		}
+
+		void BeginFrame(int32_t frame, bool isResim) noexcept
+		{
+			if (!IsActiveFast())
+				return;
+			std::lock_guard lk(m_mtx);
+			if (!m_active)
+				return;
+			m_curFrame = frame;
+			m_curIsResim = isResim;
+			m_inFrame = true;
+		}
+
+		// Marks end of frame; on resim, moves unmatched non-BGM entries into pending_stops
+		// while keeping their pin_refs held until guest Stop completes.
+		void EndFrame(uint8_t* base, MemValidFn memValid, void* user, int32_t frame, bool isResim) noexcept
+		{
+			if (!IsActiveFast())
+				return;
+			std::lock_guard lk(m_mtx);
+			if (!m_active)
+				return;
+			m_inFrame = false;
+			if (!isResim)
+				return;
+			if (!NusGenValidLocked(base, memValid, user))
+			{
+				ClearTrackingLocked(base, memValid, user, false);
+				return;
+			}
+
+			const auto hit = m_history.find(frame);
+			if (hit == m_history.end())
+				return;
+			auto& vec = hit->second;
+			size_t keep = 0u;
+			for (size_t i = 0; i < vec.size(); ++i)
+			{
+				if (vec[i].matched)
+				{
+					vec[keep++] = vec[i];
+				}
+				else if (vec[i].isBgm)
+				{
+					// Never stop an unmatched BGM stream during resimulation.
+					++m_stats.bgmPreserved;
+					vec[i].matched = true;
+					vec[keep++] = vec[i];
+				}
+				else
+				{
+					m_pendingStops.push_back(vec[i].objPtr);
+					++m_stats.stoppedSfx;
+				}
+			}
+			vec.resize(keep);
+			if (vec.empty())
+				m_history.erase(hit);
+		}
+
+		bool TakePendingStops(std::vector<uint32_t>& outObjs, uint32_t& outSessionGen) noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			if (m_pendingStops.empty())
+				return false;
+			outObjs.swap(m_pendingStops);
+			outSessionGen = m_sessionGen;
+			return true;
+		}
+
+		void ReleaseStoppedPins(uint8_t* base, MemValidFn memValid, void* user,
+		                        const std::vector<uint32_t>& stoppedObjs) noexcept
+		{
+			if (stoppedObjs.empty())
+				return;
+			std::lock_guard lk(m_mtx);
+			const bool genOk = NusGenValidLocked(base, memValid, user);
+			for (uint32_t obj : stoppedObjs)
+				ReleasePinRefLocked(base, obj, genOk);
+		}
+
+		void ConfirmFrame(uint8_t* base, MemValidFn memValid, void* user, int32_t confirmedFrame) noexcept
+		{
+			if (!IsActiveFast())
+				return;
+			std::lock_guard lk(m_mtx);
+			if (!m_active)
+				return;
+			if (!NusGenValidLocked(base, memValid, user))
+			{
+				ClearTrackingLocked(base, memValid, user, false);
+				return;
+			}
+
+			for (auto it = m_deltas.begin(); it != m_deltas.end() && it->first <= confirmedFrame;)
+			{
+				for (const auto& [obj, d] : it->second)
+				{
+					(void)d;
+					ReleasePinRefLocked(base, obj, true);
+				}
+				it = m_deltas.erase(it);
+			}
+
+			for (auto it = m_history.begin(); it != m_history.end() && it->first <= confirmedFrame;)
+			{
+				for (const SoundEntry& e : it->second)
+					ReleasePinRefLocked(base, e.objPtr, true);
+				it = m_history.erase(it);
+			}
+		}
+
+		// Collects any remaining unmatched speculative non-BGM objects so the caller
+		// can stop them if a live guest context is available, then clears all tracking
+		// and releases every remaining pin ref (guaranteeing pinsActive == 0).
+		void EndMatch(uint8_t* base, MemValidFn memValid, void* user,
+		              std::vector<uint32_t>* outUnmatchedToStop = nullptr,
+		              uint32_t* outSessionGen = nullptr) noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			if (!m_active)
+				return;
+			const bool genOk = NusGenValidLocked(base, memValid, user);
+			if (outUnmatchedToStop)
+			{
+				outUnmatchedToStop->clear();
+				if (genOk)
+				{
+					for (uint32_t obj : m_pendingStops)
+					{
+						if (InHeapLocked(obj))
+							outUnmatchedToStop->push_back(obj);
+					}
+					for (const auto& [frameIdx, vec] : m_history)
+					{
+						(void)frameIdx;
+						for (const SoundEntry& e : vec)
+						{
+							if (!e.isBgm && !e.matched && InHeapLocked(e.objPtr))
+							{
+								outUnmatchedToStop->push_back(e.objPtr);
+								++m_stats.stoppedSfx;
+							}
+						}
+					}
+				}
+			}
+			if (outSessionGen)
+				*outSessionGen = m_sessionGen;
+			m_pendingStops.clear();
+			ClearTrackingLocked(base, memValid, user, genOk);
+			m_active = false;
+			m_inFrame = false;
+			m_activeAtomic.store(false, std::memory_order_release);
+		}
+
+		PlayDecision OnPlayBegin(const uint8_t* base, MemValidFn memValid, void* user,
+		                         uint32_t bankHandle, uint32_t soundId,
+		                         bool isPlayEx, uint32_t paramsHandle,
+		                         uint32_t curThreadVa, bool isBgmContext) noexcept
+		{
+			PlayDecision d{};
+			if (!IsActiveFast() || !base || (isPlayEx && paramsHandle == 0u))
+			{
+				d.skipTracking = true;
+				return d;
+			}
+			std::lock_guard lk(m_mtx);
+			if (!m_active || !m_inFrame || IsExcludedThreadLocked(curThreadVa) ||
+			    !NusGenValidLocked(base, memValid, user))
+			{
+				d.skipTracking = true;
+				return d;
+			}
+
+			d.sessionGen = m_sessionGen;
+			d.isBgm = isBgmContext;
+			if (CheckMem(memValid, user, bankHandle, 12u))
+			{
+				const uint32_t bankObj = ReadBe32(base, bankHandle + 0u);
+				const uint32_t bgen = ReadBe32(base, bankHandle + 4u);
+				if (bgen == m_sessionGen && InHeapLocked(bankObj))
+				{
+					d.bankObj = bankObj;
+					d.bankValid = true;
+				}
+			}
+			if (d.bankValid && m_bgmBanks.find(d.bankObj) != m_bgmBanks.end())
+				d.isBgm = true;
+
+			if (d.bankValid && m_curIsResim)
+			{
+				const auto hit = m_history.find(m_curFrame);
+				if (hit != m_history.end())
+				{
+					for (SoundEntry& e : hit->second)
+					{
+						if (!e.matched && e.bankObj == d.bankObj && e.soundId == soundId)
+						{
+							e.matched = true;
+							d.matchedExisting = true;
+							d.matchedObj = e.objPtr;
+							if (e.isBgm || d.isBgm)
+							{
+								e.isBgm = true;
+								++m_stats.bgmPreserved;
+							}
+							else
+							{
+								++m_stats.reattachedSfx;
+							}
+							break;
+						}
+					}
+				}
+			}
+			return d;
+		}
+
+		void OnPlayAfterOrig(uint8_t* base, MemValidFn memValid, void* user,
+		                     uint32_t rc, const PlayDecision& d, uint32_t soundId,
+		                     uint32_t readHandle) noexcept
+		{
+			if (rc != 0u || !d.bankValid || readHandle == 0u || !base)
+				return;
+			std::lock_guard lk(m_mtx);
+			if (!m_active || !m_inFrame || !NusGenValidLocked(base, memValid, user) ||
+			    !CheckMem(memValid, user, readHandle, 12u))
+				return;
+			const uint32_t objPtr = ReadBe32(base, readHandle + 0u);
+			const uint32_t hgen = ReadBe32(base, readHandle + 4u);
+			if (hgen == m_sessionGen && InHeapLocked(objPtr))
+			{
+				AcquirePinRefLocked(base, objPtr, true);
+				if (d.isBgm)
+					m_bgmBanks.insert(d.bankObj);
+				m_history[m_curFrame].push_back(SoundEntry{ d.bankObj, soundId, objPtr, d.isBgm, true });
+				++m_stats.playsRecorded;
+				if (m_curIsResim && !d.isBgm)
+					++m_stats.newResimSfx;
+			}
+		}
+
+		bool ShouldSuppressStopOrKeyOff(const uint8_t* base, MemValidFn memValid, void* user,
+		                                uint32_t handle, bool isKeyOff, uint32_t curThreadVa) noexcept
+		{
+			if (!IsActiveFast() || !base)
+				return false;
+			const uint8_t bit = isKeyOff ? 2u : 1u;
+			std::lock_guard lk(m_mtx);
+			if (!m_active || !m_inFrame || IsExcludedThreadLocked(curThreadVa) ||
+			    !NusGenValidLocked(base, memValid, user) || !CheckMem(memValid, user, handle, 12u))
+				return false;
+			const uint32_t obj = ReadBe32(base, handle + 0u);
+			const uint32_t hgen = ReadBe32(base, handle + 4u);
+			if (hgen != m_sessionGen || !InHeapLocked(obj))
+				return false;
+			if (m_curIsResim)
+			{
+				const auto it = m_stoppedMask.find(obj);
+				if (it != m_stoppedMask.end() && (it->second & bit) != 0u)
+				{
+					++m_stats.suppressedStops;
+					return true;
+				}
+			}
+			if (m_pinRefs.find(obj) != m_pinRefs.end())
+				m_stoppedMask[obj] |= bit;
+			return false;
+		}
+
+		void OnHandleBindAfterOrig(uint8_t* base, MemValidFn memValid, void* user,
+		                           uint32_t handle, uint32_t obj, uint32_t rc,
+		                           uint32_t curThreadVa) noexcept
+		{
+			if (!IsActiveFast() || rc != 0u || !base)
+				return;
+			std::lock_guard lk(m_mtx);
+			if (!m_active || !m_inFrame || IsExcludedThreadLocked(curThreadVa) ||
+			    !NusGenValidLocked(base, memValid, user))
+				return;
+			if (InExcludedRamLocked(handle) || !InHeapLocked(obj))
+				return;
+			AddDeltaLocked(base, obj, +1, true);
+			++m_stats.bindOps;
+		}
+
+		void OnHandleReleaseBeforeOrig(uint8_t* base, MemValidFn memValid, void* user,
+		                               uint32_t handle, uint32_t curThreadVa) noexcept
+		{
+			if (!IsActiveFast() || !base)
+				return;
+			std::lock_guard lk(m_mtx);
+			if (!m_active || !m_inFrame || IsExcludedThreadLocked(curThreadVa) ||
+			    InExcludedRamLocked(handle) || !NusGenValidLocked(base, memValid, user) ||
+			    !CheckMem(memValid, user, handle, 12u))
+				return;
+			const uint32_t obj = ReadBe32(base, handle + 0u);
+			const uint32_t hgen = ReadBe32(base, handle + 4u);
+			const uint32_t hmagic = ReadBe32(base, handle + 8u);
+			if (obj != 0u && hgen == m_sessionGen && hmagic == V304::kNusHandleMagic && InHeapLocked(obj))
+			{
+				// Pin BEFORE Release_orig decrements refcount so 1 -> 2 -> 1 (never hits 0).
+				AddDeltaLocked(base, obj, -1, true);
+				++m_stats.releaseOps;
+			}
+		}
+
+		void OnBankUnloadBegin(const uint8_t* base, MemValidFn memValid, void* user,
+		                       uint32_t bankImpl,
+		                       std::vector<uint32_t>& outToStop,
+		                       uint32_t& outSessionGen) noexcept
+		{
+			outToStop.clear();
+			outSessionGen = 0u;
+			if (!IsActiveFast() || !base || bankImpl == 0u)
+				return;
+			std::lock_guard lk(m_mtx);
+			const uint64_t bankHdr64 = static_cast<uint64_t>(bankImpl) + 8u;
+			if (!m_active || !NusGenValidLocked(base, memValid, user) ||
+			    bankHdr64 > UINT32_MAX || !CheckMem(memValid, user, static_cast<uint32_t>(bankHdr64), 12u))
+				return;
+			const uint32_t bankHdr = static_cast<uint32_t>(bankHdr64);
+			const uint32_t bankObj = ReadBe32(base, bankHdr + 0u);
+			const uint32_t bgen = ReadBe32(base, bankHdr + 4u);
+			if (bgen != m_sessionGen || !InHeapLocked(bankObj))
+				return;
+			outSessionGen = m_sessionGen;
+			m_bgmBanks.erase(bankObj);
+			for (auto hit = m_history.begin(); hit != m_history.end();)
+			{
+				auto& vec = hit->second;
+				size_t keep = 0u;
+				for (size_t i = 0; i < vec.size(); ++i)
+				{
+					if (vec[i].bankObj == bankObj)
+						outToStop.push_back(vec[i].objPtr);
+					else
+						vec[keep++] = vec[i];
+				}
+				vec.resize(keep);
+				if (vec.empty())
+					hit = m_history.erase(hit);
+				else
+					++hit;
+			}
+			if (!outToStop.empty())
+				++m_stats.bankUnloadsFlushed;
+		}
+
+		Stats GetStats() const noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			return m_stats;
+		}
+
+		size_t PendingStopCount() const noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			return m_pendingStops.size();
+		}
+
+	private:
+		static bool CheckMem(MemValidFn memValid, void* user, uint32_t addr, uint32_t size) noexcept
+		{
+			if (size == 0u || static_cast<uint64_t>(addr) + static_cast<uint64_t>(size) > 0x100000000ULL)
+				return false;
+			return memValid == nullptr || memValid(addr, size, user);
+		}
+
+		bool InHeapLocked(uint32_t addr, uint32_t size = V304::kNusObjRefCountOff + 4u) const noexcept
+		{
+			if (m_heapEnd <= m_heapBase)
+				return false;
+			if (addr < m_heapBase || addr >= m_heapEnd)
+				return false;
+			if (static_cast<uint64_t>(addr) + static_cast<uint64_t>(size) > static_cast<uint64_t>(m_heapEnd))
+				return false;
+			return (addr & 3u) == 0u;
+		}
+
+		bool InExcludedRamLocked(uint32_t addr) const noexcept
+		{
+			for (size_t i = 0; i < m_exclCount; ++i)
+			{
+				if (addr >= m_exclBegin[i] && addr < m_exclEnd[i])
+					return true;
+			}
+			return false;
+		}
+
+		bool IsExcludedThreadLocked(uint32_t threadVa) const noexcept
+		{
+			if (threadVa == 0u)
+				return false;
+			for (size_t i = 0; i < m_excludedThreadsCount; ++i)
+			{
+				if (m_excludedThreads[i] == threadVa)
+					return true;
+			}
+			return false;
+		}
+
+		bool NusGenValidLocked(const uint8_t* base, MemValidFn memValid, void* user) const noexcept
+		{
+			if (!base)
+				return false;
+			if (!CheckMem(memValid, user, V304::kNusInitializedVa, 1u) ||
+			    !CheckMem(memValid, user, V304::kNusSessionGenVa, 4u))
+				return false;
+			return base[V304::kNusInitializedVa] != 0u &&
+			       ReadBe32(base, V304::kNusSessionGenVa) == m_sessionGen;
+		}
+
+		void AtomicAddRefLocked(uint8_t* base, uint32_t obj, int32_t delta) const noexcept
+		{
+			const uint32_t addr = obj + V304::kNusObjRefCountOff;
+			if (m_writePrep)
+				m_writePrep(addr, 4u, m_writePrepUser);
+			AtomicAddBe32(base, addr, delta);
+		}
+
+		void AcquirePinRefLocked(uint8_t* base, uint32_t obj, bool genOk) noexcept
+		{
+			uint32_t& cnt = m_pinRefs[obj];
+			if (cnt == 0u)
+			{
+				if (genOk && base && InHeapLocked(obj))
+					AtomicAddRefLocked(base, obj, +1);
+				++m_stats.pinsAcquired;
+				m_stats.pinsActive = m_pinRefs.size();
+			}
+			++cnt;
+		}
+
+		void ReleasePinRefLocked(uint8_t* base, uint32_t obj, bool genOk) noexcept
+		{
+			const auto it = m_pinRefs.find(obj);
+			if (it == m_pinRefs.end())
+				return;
+			if (it->second > 1u)
+			{
+				--it->second;
+				return;
+			}
+			m_pinRefs.erase(it);
+			m_stoppedMask.erase(obj);
+			if (genOk && base && InHeapLocked(obj))
+				AtomicAddRefLocked(base, obj, -1);
+			++m_stats.pinsReleased;
+			m_stats.pinsActive = m_pinRefs.size();
+		}
+
+		void AddDeltaLocked(uint8_t* base, uint32_t obj, int32_t diff, bool genOk) noexcept
+		{
+			if (diff == 0)
+				return;
+			auto& fmap = m_deltas[m_curFrame];
+			const auto it = fmap.find(obj);
+			if (it == fmap.end())
+			{
+				AcquirePinRefLocked(base, obj, genOk);
+				fmap.emplace(obj, diff);
+			}
+			else
+			{
+				it->second += diff;
+				if (it->second == 0)
+				{
+					fmap.erase(it);
+					ReleasePinRefLocked(base, obj, genOk);
+				}
+			}
+			if (fmap.empty())
+				m_deltas.erase(m_curFrame);
+		}
+
+		void ClearTrackingLocked(uint8_t* base, MemValidFn /*memValid*/, void* /*user*/, bool releaseGuestPins) noexcept
+		{
+			if (releaseGuestPins && base)
+			{
+				for (const auto& [obj, cnt] : m_pinRefs)
+				{
+					if (cnt > 0u && InHeapLocked(obj))
+						AtomicAddRefLocked(base, obj, -1);
+					++m_stats.pinsReleased;
+				}
+			}
+			m_pinRefs.clear();
+			m_deltas.clear();
+			m_history.clear();
+			m_stoppedMask.clear();
+			m_bgmBanks.clear();
+			m_stats.pinsActive = 0u;
+		}
+
+		mutable std::mutex m_mtx;
+		WritePrepFn m_writePrep = nullptr;
+		void* m_writePrepUser = nullptr;
+		std::atomic<bool> m_activeAtomic{ false };
+		bool m_hooksVerified = false;
+		bool m_active = false;
+		uint32_t m_sessionGen = 0u;
+		uint32_t m_heapBase = 0u;
+		uint32_t m_heapEnd = 0u;
+		uint32_t m_bnfaThreadVa = 0u;
+		std::array<uint32_t, 4> m_exclBegin{};
+		std::array<uint32_t, 4> m_exclEnd{};
+		size_t m_exclCount = 0u;
+		std::array<uint32_t, 4> m_excludedThreads{};
+		size_t m_excludedThreadsCount = 0u;
+
+		int32_t m_curFrame = 0;
+		bool m_curIsResim = false;
+		bool m_inFrame = false;
+
+		std::map<int32_t, std::unordered_map<uint32_t, int32_t>> m_deltas;
+		std::map<int32_t, std::vector<SoundEntry>> m_history;
+		std::unordered_map<uint32_t, uint32_t> m_pinRefs;
+		std::unordered_map<uint32_t, uint8_t> m_stoppedMask; // bit 0 = Stop, bit 1 = KeyOff
+		std::unordered_set<uint32_t> m_bgmBanks;
+		std::vector<uint32_t> m_pendingStops;
+
+		Stats m_stats{};
+	};
+} // namespace Smash4AudioRollback

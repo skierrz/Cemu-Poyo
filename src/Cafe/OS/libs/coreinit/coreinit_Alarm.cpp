@@ -7,6 +7,9 @@
 #include "Cafe/OS/RPL/rpl.h"
 #include "Cafe/Rollback/Rollback.h"
 
+#include <span>
+#include <utility>
+
 // #define ALARM_LOGGING
 
 namespace coreinit
@@ -716,11 +719,60 @@ namespace coreinit
 		return captureEpoch;
 	}
 
-	void Rollback_RestoreAlarms(const std::vector<uint8_t>& in)
+	void Rollback_RestoreAlarms(const std::vector<uint8_t>& in,
+	                            std::span<const std::pair<uint32_t, uint32_t>> excludedRamRanges)
 	{
 		if (in.size() < sizeof(uint32_t) * 2)
 			return;
 		__OSLockScheduler();
+
+		auto ptrInExcludedRanges = [&](const void* ptr) noexcept -> bool {
+			if (excludedRamRanges.empty() || !ptr || !MMU_IsInPPCMemorySpace(const_cast<void*>(ptr)))
+				return false;
+			const uint32_t va = memory_getVirtualOffsetFromPointer(const_cast<void*>(ptr));
+			for (const auto& [begin, end] : excludedRamRanges)
+			{
+				if (va >= begin && va < end)
+					return true;
+			}
+			return false;
+		};
+
+		// Preserve live alarms belonging to excluded audio RAM / audio thread stacks.
+		std::vector<SavedHostAlarm> preservedHostAlarms;
+		std::vector<SavedMapEntry> preservedMapEntries;
+		if (!excludedRamRanges.empty())
+		{
+			for (const auto& [aPtr, ha] : g_activeAlarms)
+			{
+				if (ptrInExcludedRanges(aPtr) || (ha && ptrInExcludedRanges(ha->getContext())))
+					preservedMapEntries.push_back({ aPtr, ha });
+			}
+			auto isPreservedHost = [&](OSHostAlarm* ha) noexcept -> bool {
+				if (!ha)
+					return false;
+				if (ptrInExcludedRanges(ha->getContext()))
+					return true;
+				for (const auto& m : preservedMapEntries)
+				{
+					if (m.hostAlarm == ha)
+						return true;
+				}
+				return false;
+			};
+			for (OSHostAlarm* ha : s_liveHostAlarms)
+			{
+				if (isPreservedHost(ha))
+				{
+					preservedHostAlarms.push_back({
+						ha, ha->getNextFire(), ha->getPeriod(),
+						ha->isActive() ? uint8{ 1 } : uint8{ 0 },
+						ha->getCallback(), ha->getContext()
+					});
+				}
+			}
+		}
+
 		OSHostAlarm::ClearActiveListForRollback();
 		g_activeAlarms.clear();
 		s_liveHostAlarms.clear();
@@ -730,24 +782,55 @@ namespace coreinit
 		std::memcpy(&nHost, p, sizeof(uint32_t)); p += sizeof(uint32_t);
 		std::memcpy(&nMap, p, sizeof(uint32_t)); p += sizeof(uint32_t);
 
-		s_liveHostAlarms.reserve(nHost);
+		auto hostAlreadyPreserved = [&](OSHostAlarm* ha) noexcept -> bool {
+			for (const auto& pe : preservedHostAlarms)
+			{
+				if (pe.hostAlarm == ha)
+					return true;
+			}
+			return false;
+		};
+		auto alarmKeyExcluded = [&](const OSAlarm_t* aPtr, OSHostAlarm* ha) noexcept -> bool {
+			if (ptrInExcludedRanges(aPtr) || hostAlreadyPreserved(ha))
+				return true;
+			for (const auto& pm : preservedMapEntries)
+			{
+				if (pm.alarm == aPtr)
+					return true;
+			}
+			return false;
+		};
+
+		s_liveHostAlarms.reserve(nHost + preservedHostAlarms.size());
 		for (uint32_t i = 0; i < nHost; ++i)
 		{
 			SavedHostAlarm e;
 			std::memcpy(&e, p, sizeof(SavedHostAlarm)); p += sizeof(SavedHostAlarm);
-			if (e.hostAlarm)
+			if (e.hostAlarm && !hostAlreadyPreserved(e.hostAlarm) && !ptrInExcludedRanges(e.context))
 			{
 				e.hostAlarm->restoreForRollback(e.nextFire, e.period, e.isActive != 0, e.callback, e.context);
 				e.hostAlarm->setDestroyEpoch(std::numeric_limits<uint64_t>::max());
 				s_liveHostAlarms.push_back(e.hostAlarm);
 			}
 		}
+		for (const auto& pe : preservedHostAlarms)
+		{
+			if (pe.hostAlarm)
+			{
+				pe.hostAlarm->restoreForRollback(pe.nextFire, pe.period, pe.isActive != 0, pe.callback, pe.context);
+				pe.hostAlarm->setDestroyEpoch(std::numeric_limits<uint64_t>::max());
+				s_liveHostAlarms.push_back(pe.hostAlarm);
+			}
+		}
 		for (uint32_t i = 0; i < nMap; ++i)
 		{
 			SavedMapEntry m;
 			std::memcpy(&m, p, sizeof(SavedMapEntry)); p += sizeof(SavedMapEntry);
-			g_activeAlarms.emplace(m.alarm, m.hostAlarm);
+			if (!alarmKeyExcluded(m.alarm, m.hostAlarm))
+				g_activeAlarms.emplace(m.alarm, m.hostAlarm);
 		}
+		for (const auto& pm : preservedMapEntries)
+			g_activeAlarms.emplace(pm.alarm, pm.hostAlarm);
 		OSHostAlarm::updateEarliestAlarmAtomic();
 		__OSUnlockScheduler();
 	}

@@ -36,7 +36,9 @@ public:
 	bool FeedBlock(sint16* data) override;
 	bool Play() override;
 	bool Stop() override;
-	void NotifyDiscontinuity() override;
+	void NotifyDiscontinuity(uint32 rollbackFrames = 0u) override;
+	void NotifyRollbackBurst(uint32 rollbackFrames) override;
+	void NotifyTransitionFade() override;
 	void SetVolume(sint32 volume) override;
 
 	static std::vector<DeviceDescriptionPtr> GetDevices();

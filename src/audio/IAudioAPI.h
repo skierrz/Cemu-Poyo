@@ -49,7 +49,6 @@ public:
 		AudioAPIEnd,
 	};
 	static constexpr uint32 kBlockCount = 24;
-	static constexpr uint32 kDefaultAudioDelay = 2;
 	static constexpr uint32 kMaxSurplusBlocks = 2;
 	static uint32 ComputeMaxQueuedBlocks(uint32 targetDelayBlocks);
 	
@@ -67,7 +66,9 @@ public:
 	virtual bool FeedBlock(sint16* data) = 0;
 	virtual bool Play() = 0;
 	virtual bool Stop() = 0;
-	virtual void NotifyDiscontinuity() {}
+	virtual void NotifyDiscontinuity(uint32 rollbackFrames = 0u) {}
+	virtual void NotifyRollbackBurst(uint32 rollbackFrames) {}
+	virtual void NotifyTransitionFade() {}
 	void SetAudioDelayOverride(uint32 delay);
 	uint32 GetAudioDelay() const;
 

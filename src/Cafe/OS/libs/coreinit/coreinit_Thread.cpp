@@ -19,6 +19,9 @@
 
 #include "util/helpers/helpers.h"
 
+#include <span>
+#include <utility>
+
 #ifdef __arm64__
 #if defined(__clang__)
 #include <arm_acle.h>
@@ -1965,12 +1968,39 @@ namespace coreinit
 		return captureEpoch;
 	}
 
-	void Rollback_RestoreThreadsHostState(const std::shared_ptr<RollbackThreadsSnapshot>& in)
+	void Rollback_RestoreThreadsHostState(const std::shared_ptr<RollbackThreadsSnapshot>& in,
+	                                      std::span<const uint32_t> excludedThreadVas)
 	{
 		if (!in)
 			return;
 		const RollbackThreadsSnapshot& snap = *in;
 		__OSLockScheduler();
+
+		auto isExcludedThread = [&](OSThread_t* t) noexcept -> bool {
+			if (excludedThreadVas.empty() || !t || !MMU_IsInPPCMemorySpace(t))
+				return false;
+			const uint32_t va = memory_getVirtualOffsetFromPointer(t);
+			for (uint32_t exVa : excludedThreadVas)
+			{
+				if (exVa != 0u && exVa == va)
+					return true;
+			}
+			return false;
+		};
+
+		// Preserve live OSHostThread fibers for excluded audio threads across rollback restore.
+		std::vector<std::pair<OSThread_t*, OSHostThread*>> preservedLive;
+		if (!excludedThreadVas.empty())
+		{
+			preservedLive.reserve(excludedThreadVas.size());
+			for (OSThread_t* t : s_activeThreads)
+			{
+				if (!isExcludedThread(t))
+					continue;
+				auto it = s_threadToFiber.find(t);
+				preservedLive.emplace_back(t, (it != s_threadToFiber.end()) ? it->second : nullptr);
+			}
+		}
 
 		for (int i = 0; i < PPC_CORE_COUNT; ++i)
 			s_lehmer_lcg[i] = snap.lehmerLcg[i];
@@ -1982,7 +2012,7 @@ namespace coreinit
 		s_threadToFiber.clear();
 
 		std::vector<const void*> livePoyoStates;
-		livePoyoStates.reserve(snap.entries.size());
+		livePoyoStates.reserve(snap.entries.size() + preservedLive.size());
 
 		for (const auto& entry : snap.entries)
 		{
@@ -1990,6 +2020,22 @@ namespace coreinit
 			OSHostThread* ht = entry.hostThread;
 			if (!ht || !entry.blob)
 				continue;
+			if (isExcludedThread(entry.thread))
+			{
+				for (const auto& [pt, pht] : preservedLive)
+				{
+					if (pt == entry.thread && pht)
+					{
+						ht = pht;
+						break;
+					}
+				}
+				s_threadToFiber.emplace(entry.thread, ht);
+				ht->destroyEpoch = std::numeric_limits<uint64_t>::max();
+				if (ht->poyoState)
+					livePoyoStates.push_back(ht->poyoState);
+				continue;
+			}
 			s_threadToFiber.emplace(entry.thread, ht);
 			ht->destroyEpoch = std::numeric_limits<uint64_t>::max();
 			const ThreadFiberBlob& blob = *entry.blob;
@@ -2010,11 +2056,88 @@ namespace coreinit
 			if (ht->poyoState)
 				livePoyoStates.push_back(ht->poyoState);
 		}
+		for (const auto& [pt, pht] : preservedLive)
+		{
+			if (!pt || s_threadToFiber.find(pt) != s_threadToFiber.end())
+				continue;
+			s_activeThreads.push_back(pt);
+			if (pht)
+			{
+				s_threadToFiber.emplace(pt, pht);
+				pht->destroyEpoch = std::numeric_limits<uint64_t>::max();
+				if (pht->poyoState)
+					livePoyoStates.push_back(pht->poyoState);
+			}
+		}
 		s_activeThreadListSRWLock.UnlockWrite();
 
 		if (PoyoBridge::IsEnabled())
 			PoyoBridge::RebuildActivations(livePoyoStates.data(), livePoyoStates.size());
 
+		__OSUnlockScheduler();
+	}
+
+	void Rollback_UnlinkExcludedThreadsFromRunQueues(std::span<const uint32_t> excludedThreadVas)
+	{
+		if (excludedThreadVas.empty())
+			return;
+		__OSLockScheduler();
+		for (uint32_t va : excludedThreadVas)
+		{
+			if (va == 0u || !memory_isAddressRangeAccessible(va, sizeof(OSThread_t)))
+				continue;
+			OSThread_t* t = MEMPTR<OSThread_t>(va).GetPtr();
+			if (!t)
+				continue;
+			for (sint32 c = 0; c < Espresso::CORE_COUNT; ++c)
+			{
+				if (t->currentRunQueue[c].IsNull())
+					continue;
+				OSThreadQueue* rq = g_coreRunQueue.GetPtr() + c;
+				Rollback::EnsureWritable(rq, sizeof(OSThreadQueue));
+				Rollback::EnsureWritable(t, sizeof(OSThread_t));
+				if (!t->linkRun[c].prev.IsNull())
+					Rollback::EnsureWritable(t->linkRun[c].prev.GetPtr(), sizeof(OSThread_t));
+				if (!t->linkRun[c].next.IsNull())
+					Rollback::EnsureWritable(t->linkRun[c].next.GetPtr(), sizeof(OSThread_t));
+				rq->removeThread(t, t->linkRun + c);
+				t->currentRunQueue[c] = nullptr;
+			}
+		}
+		__OSUnlockScheduler();
+	}
+
+	void Rollback_RelinkExcludedThreadsToRunQueues(std::span<const uint32_t> excludedThreadVas,
+	                                               std::span<const uint8_t> liveCoreMasks)
+	{
+		if (excludedThreadVas.empty())
+			return;
+		const size_t n = std::min(excludedThreadVas.size(), liveCoreMasks.size());
+		__OSLockScheduler();
+		for (size_t i = 0; i < n; ++i)
+		{
+			const uint32_t va = excludedThreadVas[i];
+			if (va == 0u || !memory_isAddressRangeAccessible(va, sizeof(OSThread_t)))
+				continue;
+			OSThread_t* t = MEMPTR<OSThread_t>(va).GetPtr();
+			if (!t)
+				continue;
+			Rollback::EnsureWritable(t, sizeof(OSThread_t));
+			for (sint32 c = 0; c < Espresso::CORE_COUNT; ++c)
+			{
+				t->currentRunQueue[c] = nullptr;
+				t->linkRun[c].next = nullptr;
+				t->linkRun[c].prev = nullptr;
+				if ((liveCoreMasks[i] & (1u << c)) == 0u)
+					continue;
+				OSThreadQueue* rq = g_coreRunQueue.GetPtr() + c;
+				Rollback::EnsureWritable(rq, sizeof(OSThreadQueue));
+				if (!rq->tail.IsNull())
+					Rollback::EnsureWritable(rq->tail.GetPtr(), sizeof(OSThread_t));
+				rq->addThread(t, t->linkRun + c);
+				t->currentRunQueue[c] = rq;
+			}
+		}
 		__OSUnlockScheduler();
 	}
 

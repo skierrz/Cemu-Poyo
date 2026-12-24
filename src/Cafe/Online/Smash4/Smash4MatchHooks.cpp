@@ -1,4 +1,5 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#include "Cafe/Online/Smash4/Smash4AudioRollback.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Online/Smash4/Smash4Theme.h"
 #include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h"
@@ -242,6 +243,7 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookMainLoopSeam(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
+		Smash4AudioRollback::DrainPendingStops(ctx);
 		DrainAndPollNativePopup(ctx);
 		if (TryConsumePendingSceneReplace(ctx))
 			return PoyoBridge::GuestHookAction::RunOriginal;
@@ -1600,6 +1602,7 @@ namespace Smash4Online
 #endif
 		SeedDefaultBrawlOnlineMsbtOverrides();
 		Smash4Theme::RequestLoad();
+		Smash4AudioRollback::ArmHooks();
 
 		// Emit a clean Cafe OS loader trampoline at USA v304 0x04B7B710 -> relocated GX2Invalidate HLE stub
 		// so mods calling the raw RPX trampoline address (e.g. PortColors_US_v288 _pcrHandFlushC) resolve
