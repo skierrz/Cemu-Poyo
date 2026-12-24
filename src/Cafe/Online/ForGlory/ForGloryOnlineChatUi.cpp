@@ -1785,10 +1785,13 @@ void Display(const FrameInput& f)
 		                   (quickFolded ? (DPadWidth() + 2.0f * style.ItemInnerSpacing.x) : 0.0f);
 		const float maxPillW = std::max(40.0f, f.safeW - 2.0f * pad);
 		const float w = std::min(std::ceil(rawW), maxPillW);
+		const bool tuckCssTopLeft = f.onCss && !f.onStageSelect && !f.inMatch && f.topOffsetPx <= 0.0f;
+		const float cssPadX = tuckCssTopLeft ? (4.0f * f.scale) : pad;
+		const float cssPadY = tuckCssTopLeft ? (2.0f * f.scale) : pad;
 		const float pillX = f.onStageSelect
 			? (f.safeX + f.safeW - pad - w)
-			: (f.safeX + pad);
-		const float pillY = f.safeY + pad + (f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx));
+			: (f.safeX + cssPadX);
+		const float pillY = f.safeY + cssPadY + (f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx));
 		ImGui::SetNextWindowPos(ImVec2(pillX, pillY), ImGuiCond_Always);
 		ImGui::SetNextWindowSize(ImVec2(w, ImGui::GetFontSize() + 2.0f * framePadY), ImGuiCond_Always);
 	}

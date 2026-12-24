@@ -514,6 +514,8 @@ namespace Smash4Online::Detail
 	extern bool g_pendingRoomKickSync;
 	extern bool g_onlineCssSession;
 	extern bool g_onCssLive;
+	extern bool g_cssExitingToMenu;
+	extern InPlaceLauncherHandoffState g_inPlaceLauncherHandoff;
 	extern bool g_cssAutoJoinedThisEntry;
 	extern bool g_onlineCssLock;
 	extern bool g_localCoinPlaced;

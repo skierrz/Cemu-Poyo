@@ -2532,6 +2532,7 @@ namespace Smash4Online
 			g_pendingExitPracticeToCss.store(false, std::memory_order_release);
 			g_awaitingPracticeLaunch.store(false, std::memory_order_release);
 			g_awaitingEnterState3.store(false, std::memory_order_release);
+			g_inMeleeScene.store(false, std::memory_order_release);
 			g_sssLifecycle.store(SssSceneLifecycle::Inactive, std::memory_order_release);
 			g_practiceFighterActivated.store(false, std::memory_order_release);
 			g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
@@ -2726,11 +2727,14 @@ namespace Smash4Online
 				BrawlOnlineCore::RoomSetScene(curScene);
 			}
 			bool onCssLiveFlag = false;
+			bool cssExitingFlag = false;
 			{
 				std::lock_guard lk(g_mtx);
 				onCssLiveFlag = g_onCssLive;
+				cssExitingFlag = g_cssExitingToMenu;
 			}
 			const bool onCss = !inPractice &&
+			                   !cssExitingFlag &&
 			                   (curState == State::LocalCssIdle || curState == State::Searching || curState == State::RankedCharPick) &&
 			                   (curScene == "CharacterSelectNormalScene" || onCssLiveFlag);
 			const auto room = BrawlOnlineCore::GetRoomSnapshot();
@@ -2852,8 +2856,24 @@ namespace Smash4Online
 				g_cssDisconnectHoldFrames.store(0, std::memory_order_release);
 				for (auto& s : g_srcInput)
 					s.holdZ.Reset(false);
+				bool reenterAfterInPlaceHandoff = false;
+				BrawlOnlineCore::SearchMode reenterMode = BrawlOnlineCore::SearchMode::Unranked;
+				std::string reenterCode;
+				uint8_t reenterMaxP = 2u;
+				bool reenterTeams = false;
+				uint8_t reenterTeamId = 0xFFu;
 				{
 					std::lock_guard lk(g_mtx);
+					g_cssExitingToMenu = false;
+					if (g_inPlaceLauncherHandoff.ConsumeReenterOnMenuReturn(Rollback::GetBootSwapCount()))
+					{
+						reenterAfterInPlaceHandoff = true;
+						reenterMode = g_inPlaceLauncherHandoff.mode;
+						reenterCode = g_inPlaceLauncherHandoff.code;
+						reenterMaxP = g_inPlaceLauncherHandoff.maxPlayers;
+						reenterTeams = g_inPlaceLauncherHandoff.teams;
+						reenterTeamId = g_inPlaceLauncherHandoff.teamId;
+					}
 					g_onlineCssSession = false;
 					g_deferredQueue.Clear();
 					g_onCssLive = false;
@@ -2918,6 +2938,47 @@ namespace Smash4Online
 				if (IsForGloryMode())
 					ForGloryOnline::Extensions::SetModRulesetSuspendedForOnlineRoom(false);
 #endif
+				if (reenterAfterInPlaceHandoff)
+				{
+					EnsureBrawlOnlineCoreInit();
+					if (reenterMode == BrawlOnlineCore::SearchMode::Direct)
+						BrawlOnlineCore::SetDirectSearchOptions(reenterMaxP, reenterTeams, reenterTeamId);
+					{
+						std::lock_guard lk(g_mtx);
+						g_deferredQueue.Clear();
+						g_onlineCssSession = true;
+						g_onlineCssLock = false;
+						g_roomBarFocused = false;
+						g_roomLocalReady = false;
+						g_inRoomSessionMode = false;
+						g_inTwosPartyMode = false;
+						g_activeSearchMode = reenterMode;
+						g_activeConnectCode = (reenterMode == BrawlOnlineCore::SearchMode::Direct) ? reenterCode : std::string{};
+						g_codePrompt = CodePromptKind::None;
+						g_codePromptError.clear();
+						g_cssBoundLumenTexts.clear();
+						g_cssReadyBannerShown = false;
+						g_cssMsbtRefreshPending = true;
+						g_cssLastSearchSecRendered = UINT32_MAX;
+						g_onCssLive = false;
+						g_cssAutoJoinedThisEntry = false;
+						g_cssUpdateFrame = 0;
+						g_cssSceneThis = 0u;
+						g_lastCommittedPanel.fill({});
+					}
+					BumpFilterSnapEpoch();
+					UpdateOnlineCssMsbtOverrides();
+					WriteBE32(kVaGlobalModeId, 0x01u);
+					const char* lbl = "Entering Online CSS...";
+					if (reenterMode == BrawlOnlineCore::SearchMode::Unranked) lbl = "Entering Unranked CSS...";
+					else if (reenterMode == BrawlOnlineCore::SearchMode::Ranked) lbl = "Entering Ranked CSS...";
+					else if (reenterMode == BrawlOnlineCore::SearchMode::Twos) lbl = "Entering 2v2 CSS...";
+					else if (reenterMode == BrawlOnlineCore::SearchMode::Direct) lbl = "Entering Direct CSS...";
+					ArmBootJoinCurtain(lbl);
+					g_pendingReplaceSceneNameVa.store(kVaMeleeLocalSeqSceneName, std::memory_order_release);
+					cemuLog_log(LogType::Force, "[Smash4OnlineUI] Re-arming launcher queue handoff (mode={}) after mid-exit CSS teardown -> re-entering Online CSS",
+						static_cast<int>(reenterMode));
+				}
 			}
 
 			// Wait until MenuButtonSequenceScene or a settled CSS (cssUpdateFrame >= 25) is live before triggering
@@ -2926,8 +2987,10 @@ namespace Smash4Online
 			{
 				std::lock_guard lk(g_mtx);
 				liveCssFrames = g_cssUpdateFrame;
+				cssExitingFlag = g_cssExitingToMenu;
+				onCssLiveFlag = g_onCssLive;
 			}
-			const bool cssSettled = (curScene == "CharacterSelectNormalScene" && onCss && liveCssFrames >= 25u);
+			const bool cssSettled = IsCssSettledForLauncherHandoff(curScene, onCssLiveFlag, cssExitingFlag, liveCssFrames);
 			const bool menuSettled = (g_sceneMgrThis >= 0x01000000u && curScene == "MenuButtonSequenceScene");
 			const bool fgReadyForLauncherTransition =
 				(g_pendingReplaceSceneNameVa.load(std::memory_order_acquire) == 0u) &&
@@ -3106,6 +3169,7 @@ namespace Smash4Online
 							g_cssLastSearchSecRendered = UINT32_MAX;
 							if (needCssRebuild)
 							{
+								g_inPlaceLauncherHandoff.Reset();
 								g_btn08Widget.store(0u, std::memory_order_release);
 								g_onCssLive = false;
 								g_cssAutoJoinedThisEntry = false;
@@ -3129,6 +3193,16 @@ namespace Smash4Online
 								g_lastCommittedPanel.fill({});
 								g_rulesSigInitialized = false;
 								g_lastSyncedRulesSig.clear();
+							}
+							else
+							{
+								g_inPlaceLauncherHandoff.Arm(
+									lmode,
+									(lmode == BrawlOnlineCore::SearchMode::Direct) ? lcode : std::string{},
+									room.launcherDirectMaxPlayers,
+									room.launcherDirectTeams,
+									room.launcherDirectTeamId,
+									Rollback::GetBootSwapCount());
 							}
 						}
 						BumpFilterSnapEpoch();
@@ -4238,13 +4312,20 @@ namespace Smash4Online
 				g_pendingReturnToCss = false;
 				doReturn = true;
 				const bool abortingNow = g_abortingToCss.load(std::memory_order_relaxed);
-				bo3NextGame = g_pendingBo3NextGame && (!abortingNow || g_desyncDetectedInGame);
-				stayPairedNext = !bo3NextGame &&
-					(g_pairedRematchState == PairedRematchState::StayAfterGameEnd ||
-					 (abortingNow && ShouldStayPairedAfterMatch(
-						g_activeSetup.rankedMode, g_inRoomSessionMode,
-						g_activeHandover.mode, g_hasActiveHandover,
-						g_peerDisconnectedLatched, g_desyncDetectedInGame)));
+				const bool stayOnAbort = abortingNow && ShouldStayPairedAfterMatch(
+					g_activeSetup.rankedMode, g_inRoomSessionMode,
+					g_activeHandover.mode, g_hasActiveHandover,
+					g_peerDisconnectedLatched, g_desyncDetectedInGame);
+				ResolveReturnToCssPreservation(
+					g_pendingBo3NextGame,
+					g_pendingReenterStageSelectAfterCss,
+					abortingNow,
+					g_desyncDetectedInGame,
+					g_pairedRematchState == PairedRematchState::StayAfterGameEnd,
+					g_pairedRematchState == PairedRematchState::PendingCssEntry,
+					stayOnAbort,
+					bo3NextGame,
+					stayPairedNext);
 				clearHandover = !bo3NextGame && !stayPairedNext;
 				g_pendingBo3NextGame = false;
 				g_pairedRematchState = PairedRematchState::Idle;
@@ -4377,6 +4458,8 @@ namespace Smash4Online
 		{
 			std::lock_guard lk(g_mtx);
 			g_deferredQueue.Clear();
+			g_cssExitingToMenu = false;
+			g_inPlaceLauncherHandoff.Reset();
 			g_pairedCssPeerActive = false;
 			g_pairedCssOpponentName.clear();
 			g_pairedCssLocalReady = false;

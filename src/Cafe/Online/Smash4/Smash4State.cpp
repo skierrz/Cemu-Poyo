@@ -388,6 +388,8 @@ namespace Smash4Online::Detail
 	// Milestone 3 & Full Online CSS state: Rooms, Stage Striking, QuickChat, Controller Keypad & CSS Lock
 	bool g_onlineCssSession = false;
 	bool g_onCssLive = false;
+	bool g_cssExitingToMenu = false;
+	InPlaceLauncherHandoffState g_inPlaceLauncherHandoff{};
 	bool g_cssAutoJoinedThisEntry = false;
 	bool g_onlineCssLock = false;
 	bool g_localCoinPlaced = false;

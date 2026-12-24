@@ -620,6 +620,7 @@ namespace Smash4Online::Detail
 						}
 					}
 					g_practiceFighterActivated.store(false, std::memory_order_release);
+					g_inMeleeScene.store(false, std::memory_order_release);
 					g_inPracticeQueue.store(true, std::memory_order_release);
 					cemuLog_log(LogType::Force, "[Smash4Online] LaunchMelee redirected -> PracticeScene waiting room (fid={}, cid={}, seq=0x{:08x}, mgr=0x{:08x})",
 						static_cast<unsigned>(ps.players[0].fighterId), static_cast<unsigned>(ps.players[0].costumeId),
@@ -706,7 +707,8 @@ namespace Smash4Online::Detail
 		if (g_state.load(std::memory_order_acquire) != State::InMatchRollback)
 			g_matchCtrlThis.store(0u, std::memory_order_release);
 		g_liveMatchFrameCached.store(0u, std::memory_order_release);
-		g_inMeleeScene.store(true, std::memory_order_release);
+		if (!g_inPracticeQueue.load(std::memory_order_acquire))
+			g_inMeleeScene.store(true, std::memory_order_release);
 		{
 			std::lock_guard lk(g_mtx);
 			g_onCssLive = false;
@@ -1127,6 +1129,8 @@ namespace Smash4Online::Detail
 		{
 			g_cssSceneThis = 0u;
 			g_onCssLive = false;
+			g_cssUpdateFrame = 0u;
+			g_cssExitingToMenu = true;
 			g_panelLumenDoc = 0u;
 			g_cssBoundLumenTexts.clear();
 			g_panelLumenBindings.clear();

@@ -1155,7 +1155,8 @@ namespace ForGloryOnline::CoreBackend
 			m.remoteCode = m_remoteCode;
 			const float rtt = PeerRttMsLocked();
 			const auto sess = m_adapter.SessionStats();
-			bool hasRemoteTraffic = (st.packetsReceived > 0u || st.framesSimulated > 0u);
+			bool hasRemoteTraffic = (st.packetsReceived > 0u || st.framesSimulated > 0u ||
+			                         (m.connected && m_adapter.Handshake().ok));
 			if (!hasRemoteTraffic)
 			{
 				for (int s = 0; s < m_cfg.numPlayers && s < wiiunet::kMaxPlayers; ++s)

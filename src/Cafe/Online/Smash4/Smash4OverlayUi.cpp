@@ -1021,7 +1021,7 @@ namespace
 			return;
 
 		const auto& pal = Pal();
-		const std::string pingText = (s4.opponentPingMs >= 0) ? (std::to_string(s4.opponentPingMs) + " ms") : "-- ms";
+		const std::string pingText = Smash4Online::FormatInMatchPingText(s4.opponentPingMs);
 		const auto dotKind = Smash4Online::ResolveInMatchPingDotColor(s4.opponentPingMs);
 		ImU32 dotCol = pal.textSecondary;
 		ImU32 textCol = pal.textSecondary;

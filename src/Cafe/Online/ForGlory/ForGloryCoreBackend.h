@@ -317,6 +317,27 @@ namespace ForGloryOnline::CoreBackend
 		return -1;
 	}
 
+	// Deterministic 500ms RoomRoster (0x26) catch-up predicate:
+	// Request an authoritative roster whenever we are in a room with a known localSlot AND either
+	// we have not yet received an authoritative 0x26 RoomRoster snapshot (e.g. initial Guest join
+	// where Host already locked a fighter!) OR RoomReply reported a newer player count than our roster.
+	inline constexpr uint64_t kRoomRosterCatchupIntervalMs = 500u;
+
+	inline constexpr bool ShouldRequestRoomRosterCatchup(
+		bool inRoom,
+		int localSlot,
+		bool hasAuthoritativeRoster,
+		bool replyCountMismatch,
+		uint64_t nowMs,
+		uint64_t lastReqMs) noexcept
+	{
+		if (!inRoom || localSlot < 0)
+			return false;
+		if (hasAuthoritativeRoster && !replyCountMismatch)
+			return false;
+		return lastReqMs == 0u || (nowMs >= lastReqMs && (nowMs - lastReqMs) >= kRoomRosterCatchupIntervalMs);
+	}
+
 	// Resolves Wave 1/2 queue gate policy for cemu-poyo: curated listed mods
 	// (4xM 1.8.2 + 4xM 1.8.2 Trigger Fix af58749f...) are enabled for both Ranked and
 	// Unranked public queues unless explicitly disabled via FORGLORY_RANKED_ENABLED=0

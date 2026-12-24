@@ -9315,6 +9315,154 @@ namespace
 
 		std::printf("  [PASS] Suite 39: Analog+Digital Trigger LRAS, Custom Mii Slot & SearchAckWatchdog (#73/#74)\n");
 	}
+
+	// 40. v0.3.7 Final Hardware L4 Fixes (#65 PracticeScene START/+ cancel, Go Back -> Launcher queue handoff race,
+	//     QUEUE_UNRANKED stayPaired across 1c-bis->step5, in-match Ping <1ms/green, RoomRoster 500ms catchup).
+	void TestV037L4PracticeCancelHandoffRaceStayPairedPingAndRoster()
+	{
+		// 40a. P0 #65: PracticeScene START/+ cancel MUST NEVER be blocked by g_inMeleeScene!
+		{
+			using Phase = Smash4Online::MatchLifecyclePhase;
+			// In PracticeScene waiting room (Searching + inPracticeQueue=true), even if a MeleeSim hook fired,
+			// canonical input routing MUST stay open so EvaluatePracticeCancelStart runs every frame!
+			BFG_CHECK(!Smash4Online::ShouldBlockCanonicalInputForMeleeScene(Phase::Searching, true, true));
+			BFG_CHECK(!Smash4Online::ShouldBlockCanonicalInputForMeleeScene(Phase::Searching, false, true));
+			// Outside PracticeScene, real MeleeScene (outside InMatchActive), ReturningToCss, and
+			// MatchEndedPendingExit MUST remain strictly blocked!
+			BFG_CHECK(Smash4Online::ShouldBlockCanonicalInputForMeleeScene(Phase::Searching, true, false));
+			BFG_CHECK(Smash4Online::ShouldBlockCanonicalInputForMeleeScene(Phase::CssInteractive, true, false));
+			BFG_CHECK(Smash4Online::ShouldBlockCanonicalInputForMeleeScene(Phase::ReturningToCss, false, false));
+			BFG_CHECK(Smash4Online::ShouldBlockCanonicalInputForMeleeScene(Phase::MatchEndedPendingExit, true, false));
+			BFG_CHECK(!Smash4Online::ShouldBlockCanonicalInputForMeleeScene(Phase::InMatchActive, true, false));
+			BFG_CHECK(!Smash4Online::ShouldBlockCanonicalInputForMeleeScene(Phase::CssInteractive, false, false));
+
+			// End-to-end PracticeScene cancel + scene exit trigger (NeedsPracticeExitToCss):
+			bool waitRel = true;
+			int holdF = 0;
+			BFG_CHECK(!Smash4Online::EvaluatePracticeCancelStart(false, waitRel, holdF));
+			BFG_CHECK(!waitRel);
+			bool cancelled = false;
+			for (int f = 0; f < Smash4Online::kPracticeCancelHoldThresholdFrames; ++f)
+			{
+				if (Smash4Online::EvaluatePracticeCancelStart(true, waitRel, holdF))
+				{
+					cancelled = true;
+					break;
+				}
+			}
+			BFG_CHECK(cancelled);
+			BFG_CHECK(Smash4Online::NeedsPracticeExitToCss(true, false));
+			BFG_CHECK(Smash4Online::NeedsPracticeExitToCss(false, true));
+			BFG_CHECK(!Smash4Online::NeedsPracticeExitToCss(false, false));
+		}
+
+		// 40b. P1 Go Back (Hold) -> immediate Launcher queue handoff (mode=1) race:
+		{
+			// Settled live CSS allows in-place handoff.
+			BFG_CHECK(Smash4Online::IsCssSettledForLauncherHandoff("CharacterSelectNormalScene", true, false, 25u));
+			BFG_CHECK(!Smash4Online::IsCssSettledForLauncherHandoff("CharacterSelectNormalScene", true, false, 24u));
+			// Finalized CSS (g_onCssLive=false or g_cssExitingToMenu=true while curScene still reads CSS) MUST defer!
+			BFG_CHECK(!Smash4Online::IsCssSettledForLauncherHandoff("CharacterSelectNormalScene", false, false, 100u));
+			BFG_CHECK(!Smash4Online::IsCssSettledForLauncherHandoff("CharacterSelectNormalScene", true, true, 100u));
+			BFG_CHECK(!Smash4Online::IsCssSettledForLauncherHandoff("MenuButtonSequenceScene", false, true, 0u));
+
+			// Pre-finalize Go Back animation: in-place handoff followed by unexpected CSS exit within guard window
+			// MUST re-arm CSS entry; explicit new user B-hold or expired guard window MUST NOT re-enter!
+			BFG_CHECK(Smash4Online::ShouldReenterCssAfterInPlaceLauncherHandoffExit(true, 0u, false));
+			BFG_CHECK(Smash4Online::ShouldReenterCssAfterInPlaceLauncherHandoffExit(
+				true, Smash4Online::kInPlaceLauncherHandoffGuardFrames, false));
+			BFG_CHECK(!Smash4Online::ShouldReenterCssAfterInPlaceLauncherHandoffExit(
+				true, Smash4Online::kInPlaceLauncherHandoffGuardFrames + 1u, false));
+			BFG_CHECK(!Smash4Online::ShouldReenterCssAfterInPlaceLauncherHandoffExit(true, 30u, true));
+			BFG_CHECK(!Smash4Online::ShouldReenterCssAfterInPlaceLauncherHandoffExit(false, 10u, false));
+
+			Smash4Online::InPlaceLauncherHandoffState hs{};
+			hs.Arm(BrawlOnlineCore::SearchMode::Unranked, "", 2u, false, 0xFFu, 1000u);
+			// Residual B hold within 15 frames of handoff MUST NOT cancel re-entry.
+			for (uint64_t f = 1001u; f <= 1015u; ++f)
+				hs.TickCssInput(f, true);
+			BFG_CHECK(hs.ConsumeReenterOnMenuReturn(1020u));
+			BFG_CHECK(!hs.pending);
+			// Fresh deliberate B hold starting > 15 frames after handoff cancels re-entry.
+			hs.Arm(BrawlOnlineCore::SearchMode::Unranked, "", 2u, false, 0xFFu, 2000u);
+			for (uint64_t f = 2020u; f < 2040u; ++f)
+				hs.TickCssInput(f, true);
+			BFG_CHECK(!hs.ConsumeReenterOnMenuReturn(2045u));
+		}
+
+		// 40c. P1 QUEUE_UNRANKED stayPaired preserved across 1c-bis (StayAfterGameEnd -> PendingCssEntry) + step 5:
+		{
+			// Normal Unranked 1v1 and Direct 1v1 ALWAYS stay paired by default (no separate QUEUE_UNRANKED_PAIRED).
+			BFG_CHECK(Smash4Online::ShouldStayPairedAfterMatch(
+				false, false, BrawlOnlineCore::SearchMode::Unranked, true, false, false));
+			BFG_CHECK(Smash4Online::ShouldStayPairedAfterMatch(
+				false, false, BrawlOnlineCore::SearchMode::Direct, true, false, false));
+			BFG_CHECK(!Smash4Online::ShouldStayPairedAfterMatch(
+				true, false, BrawlOnlineCore::SearchMode::Ranked, true, false, false));
+			BFG_CHECK(!Smash4Online::ShouldStayPairedAfterMatch(
+				false, true, BrawlOnlineCore::SearchMode::Teams, true, false, false));
+
+			// Exact 1c-bis -> step 5 race: 1c-bis already moved StayAfterGameEnd -> PendingCssEntry;
+			// step 5 MUST preserve stayPairedNext=true instead of clearing the handover!
+			bool bo3Next = false;
+			bool stayPaired = false;
+			Smash4Online::ResolveReturnToCssPreservation(
+				/*pendingBo3NextGame=*/false,
+				/*pendingReenterStageSelectAfterCss=*/false,
+				/*abortingNow=*/false,
+				/*desyncDetectedInGame=*/false,
+				/*stayAfterGameEnd=*/false,
+				/*pendingCssEntry=*/true,
+				/*shouldStayPairedOnAbort=*/false,
+				bo3Next,
+				stayPaired);
+			BFG_CHECK(!bo3Next);
+			BFG_CHECK(stayPaired);
+
+			// Ranked Bo3 1c-bis -> step 5 race: 1c-bis moved pendingBo3NextGame -> pendingReenterStageSelectAfterCss.
+			Smash4Online::ResolveReturnToCssPreservation(
+				false, true, false, false, false, false, false, bo3Next, stayPaired);
+			BFG_CHECK(bo3Next);
+			BFG_CHECK(!stayPaired);
+
+			// Clean non-paired Ranked final game clears cleanly.
+			Smash4Online::ResolveReturnToCssPreservation(
+				false, false, false, false, false, false, false, bo3Next, stayPaired);
+			BFG_CHECK(!bo3Next);
+			BFG_CHECK(!stayPaired);
+		}
+
+		// 40d. P1 In-match Ping HUD formatting (<1 ms + Green dot on sub-ms loopback, numeric ms, -- ms unconnected):
+		{
+			BFG_CHECK(Smash4Online::FormatInMatchPingText(-1) == "-- ms");
+			BFG_CHECK(Smash4Online::FormatInMatchPingText(0) == "<1 ms");
+			BFG_CHECK(Smash4Online::FormatInMatchPingText(1) == "1 ms");
+			BFG_CHECK(Smash4Online::FormatInMatchPingText(34) == "34 ms");
+			BFG_CHECK(Smash4Online::ResolveInMatchPingDotColor(0) == Smash4Online::PingDotColor::Green);
+			BFG_CHECK(Smash4Online::ResolveInMatchPingDotColor(-1) == Smash4Online::PingDotColor::Unknown);
+		}
+
+		// 40e. P1 Room Guest initial RoomRoster (0x26) 500ms catch-up predicate + Host fighter portrait sync:
+		{
+			// Guest in room without authoritative roster MUST request catch-up immediately (lastReqMs=0)
+			// and retry every 500ms until 0x26 RoomRoster arrives!
+			BFG_CHECK(ForGloryOnline::CoreBackend::ShouldRequestRoomRosterCatchup(true, 1, false, false, 1000u, 0u));
+			BFG_CHECK(!ForGloryOnline::CoreBackend::ShouldRequestRoomRosterCatchup(true, 1, false, false, 1499u, 1000u));
+			BFG_CHECK(ForGloryOnline::CoreBackend::ShouldRequestRoomRosterCatchup(true, 1, false, false, 1500u, 1000u));
+			// Once authoritative roster arrived with matching count, stop polling.
+			BFG_CHECK(!ForGloryOnline::CoreBackend::ShouldRequestRoomRosterCatchup(true, 1, true, false, 2000u, 0u));
+			// If RoomReply player count diverges from roster, resume 500ms catch-up.
+			BFG_CHECK(ForGloryOnline::CoreBackend::ShouldRequestRoomRosterCatchup(true, 1, true, true, 2000u, 1400u));
+			// Not in room or localSlot unknown -> never fire.
+			BFG_CHECK(!ForGloryOnline::CoreBackend::ShouldRequestRoomRosterCatchup(false, 1, false, false, 2000u, 0u));
+			BFG_CHECK(!ForGloryOnline::CoreBackend::ShouldRequestRoomRosterCatchup(true, -1, false, false, 2000u, 0u));
+			// Verify remote Host P1 slot (fighter=9) renders on Guest CSS once RoomRoster populates it.
+			BFG_CHECK(Smash4Online::ShouldRenderRemoteRoomSlotFighter(true, false, false, 9u, 1u, 0u));
+			BFG_CHECK(!Smash4Online::ShouldRenderRemoteRoomSlotFighter(true, false, false, 0xFFu, 1u, 0u));
+		}
+
+		std::printf("  [PASS] Suite 40: v0.3.7 L4 PracticeCancel, HandoffRace, StayPaired, Ping & RoomRoster\n");
+	}
 } // namespace
 
 int main()
@@ -9435,10 +9583,13 @@ int main()
 		std::printf("[38/39] TestV037VisualBlockersRankedSssPingAndInstantCssCoin...\n");
 		std::fflush(stdout);
 		TestV037VisualBlockersRankedSssPingAndInstantCssCoin();
-		std::printf("[39/39] TestV037LrasTriggersCustomMiiSlotAndSearchAckWatchdog...\n");
+		std::printf("[39/40] TestV037LrasTriggersCustomMiiSlotAndSearchAckWatchdog...\n");
 		std::fflush(stdout);
 		TestV037LrasTriggersCustomMiiSlotAndSearchAckWatchdog();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 39 SUITES PASSED\n");
+		std::printf("[40/40] TestV037L4PracticeCancelHandoffRaceStayPairedPingAndRoster...\n");
+		std::fflush(stdout);
+		TestV037L4PracticeCancelHandoffRaceStayPairedPingAndRoster();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 40 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

@@ -1322,6 +1322,7 @@ namespace Smash4Online::Detail
 		{
 			std::lock_guard lk(g_mtx);
 			g_cssSceneThis = cssThis;
+			g_cssExitingToMenu = false;
 			g_panelLumenDoc = 0u;
 			g_cssBoundLumenTexts.clear();
 			g_panelLumenBindings.clear();
@@ -2564,6 +2565,7 @@ namespace Smash4Online::Detail
 			if (isOnlineCss)
 			{
 				g_onCssLive = true;
+				g_cssExitingToMenu = false;
 				cssF = ++g_cssUpdateFrame;
 				if (!g_cssAutoJoinedThisEntry)
 				{

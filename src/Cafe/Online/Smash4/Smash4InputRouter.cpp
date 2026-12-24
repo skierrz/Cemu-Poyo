@@ -872,7 +872,10 @@ namespace Smash4Online
 			}
 			if (curPhase == MatchLifecyclePhase::ReturningToCss ||
 			    curPhase == MatchLifecyclePhase::MatchEndedPendingExit ||
-			    (g_inMeleeScene.load(std::memory_order_acquire) && curPhase != MatchLifecyclePhase::InMatchActive))
+			    ShouldBlockCanonicalInputForMeleeScene(
+			        curPhase,
+			        g_inMeleeScene.load(std::memory_order_acquire),
+			        g_inPracticeQueue.load(std::memory_order_acquire)))
 			{
 				// Hard-guard ReturningToCss, MatchEndedPendingExit, and MeleeScene: NEVER route CSS/menu
 				// inputs (such as START/LRAS held at match end) into TriggerOnlineCssStart / StartMatchmaking!
@@ -1843,6 +1846,10 @@ namespace Smash4Online
 						{
 							TriggerOnlineCssStart();
 						}
+						{
+							std::lock_guard lk(g_mtx);
+							g_inPlaceLauncherHandoff.TickCssInput(Rollback::GetBootSwapCount(), (hold & kBtnB) != 0u);
+						}
 					}
 				}
 
@@ -2086,17 +2093,36 @@ namespace Smash4Online
 				}
 			}
 		}
-		else if (!hasActiveGcInput(ports[activePort]))
+		else
 		{
-			for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
+			bool switchedToPracticeStart = false;
+			if (inPractice && (ports[activePort].buttons & GameCube::BTN_START) == 0u)
 			{
-				if (p != activePort && ports[p].IsConnected() && hasActiveGcInput(ports[p]))
+				for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
 				{
-					activePort = p;
-					g_activeLocalGcPort.store(static_cast<uint32_t>(p), std::memory_order_release);
-					g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::GameCube), std::memory_order_release);
-					g_localSourceExplicitlyChosen.store(true, std::memory_order_release);
-					break;
+					if (p != activePort && ports[p].IsConnected() && (ports[p].buttons & GameCube::BTN_START) != 0u)
+					{
+						activePort = p;
+						g_activeLocalGcPort.store(static_cast<uint32_t>(p), std::memory_order_release);
+						g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::GameCube), std::memory_order_release);
+						g_localSourceExplicitlyChosen.store(true, std::memory_order_release);
+						switchedToPracticeStart = true;
+						break;
+					}
+				}
+			}
+			if (!switchedToPracticeStart && !hasActiveGcInput(ports[activePort]))
+			{
+				for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
+				{
+					if (p != activePort && ports[p].IsConnected() && hasActiveGcInput(ports[p]))
+					{
+						activePort = p;
+						g_activeLocalGcPort.store(static_cast<uint32_t>(p), std::memory_order_release);
+						g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::GameCube), std::memory_order_release);
+						g_localSourceExplicitlyChosen.store(true, std::memory_order_release);
+						break;
+					}
 				}
 			}
 		}

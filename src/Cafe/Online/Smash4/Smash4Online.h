@@ -366,6 +366,28 @@ namespace Smash4Online
 		       mode == BrawlOnlineCore::SearchMode::Direct;
 	}
 
+	// Authoritative Return-to-CSS handover preservation helper shared across 1c-bis (Results net detach)
+	// and step 5 (g_pendingReturnToCss disengage). When 1c-bis already transitioned StayAfterGameEnd ->
+	// PendingCssEntry (or pendingBo3NextGame -> pendingReenterStageSelectAfterCss) on the same or
+	// preceding frame, step 5 MUST preserve that state instead of clearing the handover!
+	inline constexpr void ResolveReturnToCssPreservation(
+		bool pendingBo3NextGame,
+		bool pendingReenterStageSelectAfterCss,
+		bool abortingNow,
+		bool desyncDetectedInGame,
+		bool stayAfterGameEnd,
+		bool pendingCssEntry,
+		bool shouldStayPairedOnAbort,
+		bool& outBo3NextGame,
+		bool& outStayPairedNext) noexcept
+	{
+		outBo3NextGame = (pendingBo3NextGame || pendingReenterStageSelectAfterCss) &&
+		                 (!abortingNow || desyncDetectedInGame);
+		outStayPairedNext = !outBo3NextGame &&
+		                    (stayAfterGameEnd || pendingCssEntry ||
+		                     (abortingNow && shouldStayPairedOnAbort));
+	}
+
 	struct HoldZDisconnectTracker
 	{
 		int holdFrames = 0;
@@ -1785,6 +1807,15 @@ namespace Smash4Online
 		return PingDotColor::Red;
 	}
 
+	inline std::string FormatInMatchPingText(int pingMs)
+	{
+		if (pingMs < 0)
+			return "-- ms";
+		if (pingMs == 0)
+			return "<1 ms";
+		return std::to_string(pingMs) + " ms";
+	}
+
 	// Instant CSS token-to-hand snap predicate:
 	// On Online CSS entry (initial 60f window, Room localSlot transition window, or whenever a
 	// newly spawned coin sits at (0,0) far from the active hand), snap the coin directly into the
@@ -1997,6 +2028,115 @@ namespace Smash4Online
 	// accidental 1-frame noise while ensuring both taps and holds cancel reliably.
 	inline constexpr int kPracticeCancelHoldThresholdFrames = 12;
 	inline constexpr int kPracticeCancelTapMinFrames = 2;
+
+	// Input router guard: block CSS/menu routing while returning from a match, pending match exit,
+	// or inside a real MeleeScene outside active rollback - NEVER block PracticeScene waiting room!
+	inline constexpr bool ShouldBlockCanonicalInputForMeleeScene(
+		MatchLifecyclePhase phase,
+		bool inMeleeScene,
+		bool inPracticeQueue) noexcept
+	{
+		if (inPracticeQueue)
+			return false;
+		return phase == MatchLifecyclePhase::ReturningToCss ||
+		       phase == MatchLifecyclePhase::MatchEndedPendingExit ||
+		       (inMeleeScene && phase != MatchLifecyclePhase::InMatchActive);
+	}
+
+	// Launcher IPC CSS readiness guard: a finalized/exiting CSS (HookCssFinalize cleared g_onCssLive
+	// or set g_cssExitingToMenu while g_currentScene still reads CharacterSelectNormalScene) MUST NOT
+	// be treated as settled for an in-place (rebuild=0) launcher queue handoff.
+	inline constexpr uint32_t kInPlaceLauncherHandoffGuardFrames = 180u;
+
+	inline bool IsCssSettledForLauncherHandoff(
+		std::string_view curScene,
+		bool onCssLiveFlag,
+		bool cssExitingToMenu,
+		uint32_t liveCssFrames) noexcept
+	{
+		return curScene == "CharacterSelectNormalScene" &&
+		       onCssLiveFlag &&
+		       !cssExitingToMenu &&
+		       liveCssFrames >= 25u;
+	}
+
+	// If an in-place (rebuild=0) launcher queue handoff arrived during Go Back (Hold) exit animation
+	// before HookCssFinalize fired, and CSS then exits to MenuButtonSequenceScene within the guard
+	// window without a fresh user B-hold after the handoff, re-enter Online CSS cleanly instead of
+	// dropping the launcher handoff.
+	inline constexpr bool ShouldReenterCssAfterInPlaceLauncherHandoffExit(
+		bool pendingInPlaceHandoff,
+		uint64_t framesSinceHandoff,
+		bool userHeldBackAfterHandoff) noexcept
+	{
+		return pendingInPlaceHandoff &&
+		       !userHeldBackAfterHandoff &&
+		       framesSinceHandoff <= kInPlaceLauncherHandoffGuardFrames;
+	}
+
+	struct InPlaceLauncherHandoffState
+	{
+		bool pending = false;
+		BrawlOnlineCore::SearchMode mode = BrawlOnlineCore::SearchMode::Unranked;
+		std::string code;
+		uint8_t maxPlayers = 2u;
+		bool teams = false;
+		uint8_t teamId = 0xFFu;
+		uint64_t armedFrame = 0u;
+		bool userHeldBack = false;
+		uint32_t backHoldFrames = 0u;
+
+		void Reset() noexcept
+		{
+			pending = false;
+			userHeldBack = false;
+			backHoldFrames = 0u;
+		}
+
+		void Arm(BrawlOnlineCore::SearchMode m, const std::string& c,
+		         uint8_t maxP, bool tm, uint8_t tid, uint64_t frameNow)
+		{
+			pending = true;
+			mode = m;
+			code = c;
+			maxPlayers = maxP;
+			teams = tm;
+			teamId = tid;
+			armedFrame = frameNow;
+			userHeldBack = false;
+			backHoldFrames = 0u;
+		}
+
+		void TickCssInput(uint64_t frameNow, bool bHeld) noexcept
+		{
+			if (!pending)
+				return;
+			if (frameNow > armedFrame + kInPlaceLauncherHandoffGuardFrames)
+			{
+				Reset();
+				return;
+			}
+			if (bHeld)
+			{
+				if (frameNow > armedFrame + 15u && ++backHoldFrames >= 18u)
+					userHeldBack = true;
+			}
+			else
+			{
+				backHoldFrames = 0u;
+			}
+		}
+
+		bool ConsumeReenterOnMenuReturn(uint64_t frameNow) noexcept
+		{
+			if (!pending)
+				return false;
+			const uint64_t elapsed = (frameNow >= armedFrame) ? (frameNow - armedFrame) : 0u;
+			const bool reenter = ShouldReenterCssAfterInPlaceLauncherHandoffExit(pending, elapsed, userHeldBack);
+			Reset();
+			return reenter;
+		}
+	};
 
 	inline constexpr bool EvaluatePracticeCancelStart(
 		bool plusHeld,
