@@ -1646,10 +1646,6 @@ namespace Rollback
 		g_activeNetRollbackDepth = 0u;
 		g_prevRenderedHostMarker = 0;
 
-		RollbackGameOpt::OnRollbackArmed();
-		if (PoyoBridge::IsEnabled())
-			PoyoBridge::InstallResimSkipHooks();
-
 		if (startNetSession && g_net.IsConfigured())
 		{
 			ClearReplayRecording();
@@ -1710,6 +1706,10 @@ namespace Rollback
 		}
 		const uint64_t initHash = g_cow.GetRamXorHash();
 		g_lastMatchRamHashAtomic.store(initHash, std::memory_order_release);
+		// Refresh a bounded temporary 32 ms audio warmup cushion (1 s hold, decays cleanly back
+		// to 24 ms base target in <= 5 s) right as simFrame=0 begins so first-touch CoW page
+		// faults during fighter intros & 3..2..1..GO! do not starve host audio.
+		NotifyHostAudioRollbackBurst(AudioLatencyRing::kMaxRollbackExtraMs);
 		cemuLog_log(LogType::Force, "[RollbackBase] Engaged per-match Gameplay Rollback (net={}, opt={}, ramHash0=0x{:016x})",
 			startNetSession ? 1 : 0, RollbackGameOpt::GetActiveOptLevel(), initHash);
 		return true;
