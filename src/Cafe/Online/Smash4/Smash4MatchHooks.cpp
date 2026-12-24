@@ -196,6 +196,9 @@ namespace Smash4Online::Detail
 					g_deferredQueue.Clear();
 					g_onlineCssSession = true;
 					g_onCssLive = false;
+					g_wasOnCss = false;
+					g_cssExitingToMenu = false;
+					g_cssEntryLifecycle.ArmEntry(Rollback::GetBootSwapCount());
 					g_cssAutoJoinedThisEntry = false;
 					g_cssUpdateFrame = 0;
 					g_onlineCssLock = false;
@@ -1026,6 +1029,11 @@ namespace Smash4Online::Detail
 			g_panelLastWins.fill(0xFFFFu);
 			isOnlineCss = g_onlineCssSession;
 			g_onCssLive = false;
+			if (isOnlineCss)
+			{
+				g_cssExitingToMenu = false;
+				g_cssEntryLifecycle.OnCssPush(Rollback::GetBootSwapCount());
+			}
 			g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 			g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 			if (isOnlineCss)
@@ -1131,6 +1139,7 @@ namespace Smash4Online::Detail
 			g_onCssLive = false;
 			g_cssUpdateFrame = 0u;
 			g_cssExitingToMenu = true;
+			g_cssEntryLifecycle.OnCssFinalize();
 			g_panelLumenDoc = 0u;
 			g_cssBoundLumenTexts.clear();
 			g_panelLumenBindings.clear();
@@ -1464,7 +1473,10 @@ namespace Smash4Online
 		if (PoyoBridge::VerifyGuestSig4(0x020523B8u, { 0x9421F518u, 0x7C0802A6u, 0xBF610AD4u, 0x7C7B1B78u }))
 			PoyoBridge::RegisterGuestHook(0x020523B8u, &HookCssBlockOfflineExitVoid, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(kVaCssBaseFinalize, { 0x9421FDB8u, 0xBF610234u, 0x7C0802A6u, 0x9001024Cu }))
+		{
+			g_hasCssBaseFinalize = true;
 			PoyoBridge::RegisterGuestHook(kVaCssBaseFinalize, &HookCssFinalize, nullptr, true);
+		}
 		if (PoyoBridge::VerifyGuestSig4(0x020532A4u, { 0x9421FFD8u, 0xBF410010u, 0x7C0802A6u, 0x7C7F1B78u }))
 			PoyoBridge::RegisterGuestHook(0x020532A4u, &HookCssUpdate, nullptr, false);
 		if (PoyoBridge::VerifyGuestSig4(0x02051A58u, { 0x7C0802A6u, 0x9421FFB8u, 0x93C10040u, 0x93A1003Cu }))

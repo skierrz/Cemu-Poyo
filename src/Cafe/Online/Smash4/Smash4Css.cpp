@@ -1859,6 +1859,11 @@ namespace Smash4Online::Detail
 			wasLocked = g_onlineCssLock || g_roomLocalReady;
 			wasInRoom = g_inRoomSessionMode;
 			wasPaired = (g_pairedRematchState == PairedRematchState::ActiveOnCss);
+			if (wasOnline)
+			{
+				g_cssExitingToMenu = true;
+				g_cssEntryLifecycle.OnCssExitCommitted();
+			}
 		}
 		if (!wasOnline)
 			return PoyoBridge::GuestHookAction::RunOriginal;
@@ -2565,13 +2570,15 @@ namespace Smash4Online::Detail
 			if (isOnlineCss)
 			{
 				g_onCssLive = true;
-				g_cssExitingToMenu = false;
 				cssF = ++g_cssUpdateFrame;
 				if (!g_cssAutoJoinedThisEntry)
 				{
 					g_cssAutoJoinedThisEntry = true;
+					g_cssExitingToMenu = false;
 					firstFrame = true;
 				}
+				if (!g_cssExitingToMenu)
+					g_cssEntryLifecycle.OnCssUpdateLive(cssF);
 			}
 		}
 		if (!isOnlineCss || inRoom != builtForRoom)

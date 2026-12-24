@@ -9463,6 +9463,89 @@ namespace
 
 		std::printf("  [PASS] Suite 40: v0.3.7 L4 PracticeCancel, HandoffRace, StayPaired, Ping & RoomRoster\n");
 	}
+
+	// =========================================================================
+	// Suite 41: #1651 MenuSequenceScene::executeTransition (mode=35) -> +330ms
+	// stale MenuButtonSequenceScene Online CSS exit race regression guard.
+	// =========================================================================
+	void TestV037CssReenterMode35GenerationGuard()
+	{
+		using namespace Smash4Online;
+
+		// 41a. Exact #1651 live trace (vanilla step 16 / 4xm-182 step 11):
+		// Go Back (Hold) -> CSS finalize -> MenuButtonSequenceScene exit #1 ->
+		// Launcher queue handoff (mode=1, rebuild=1) -> MenuSequenceScene::executeTransition (mode=35)
+		// (clears g_pendingMenuSeqToCss=false immediately!) -> +330ms (20f) stale
+		// MenuButtonSequenceScene update / OnFrameBoundary MUST NOT clobber the newer
+		// mode=35 Online CSS entry or fire a second RestoreOfflineRulesIfSaved!
+		OnlineCssEntryLifecycle lc{};
+		// Initial CSS visit settles on gen=1.
+		lc.ArmEntry(100u);
+		lc.OnMenuSeqExecuteTransitionMode35(110u);
+		lc.OnCssUpdateLive(1u);
+		lc.OnCssUpdateLive(25u);
+		BFG_CHECK(!IsOnlineCssEntryTransitionGuarded(lc, 140u, false, false, false));
+
+		// Legitimate Go Back (Hold) commits exit + HookCssFinalize fires -> menu exit #1 ALLOWED!
+		lc.OnCssExitCommitted();
+		lc.OnCssFinalize();
+		BFG_CHECK(ShouldMenuBtnSeqMarkMenuScene(true, false, true, lc, 180u, false, false, false));
+		BFG_CHECK(ShouldRunOnlineCssExitOnMenuReturn(true, true, false, true, lc, 180u, false, false, false));
+		lc.OnMenuExitCompleted();
+
+		// Immediate Launcher queue handoff (mode=1, rebuild=1) arms gen=2 -> mode=35 executes at frame 200.
+		lc.ArmEntry(185u);
+		lc.OnMenuSeqExecuteTransitionMode35(200u);
+		BFG_CHECK(lc.armedEntryGen == 2u);
+		BFG_CHECK(lc.liveCssGen == 1u);
+		BFG_CHECK(lc.menuSeqTransitionInFlight);
+
+		// +20 frames (~330ms) after mode=35, g_pendingMenuSeqToCss is already false:
+		// (i) Before HookCssUpdate runs on gen=2: stale MenuButtonSequenceScene MUST be suppressed!
+		BFG_CHECK(IsOnlineCssEntryTransitionGuarded(lc, 220u, false, false, false));
+		BFG_CHECK(!ShouldMenuBtnSeqMarkMenuScene(true, false, true, lc, 220u, false, false, false));
+		BFG_CHECK(!ShouldRunOnlineCssExitOnMenuReturn(true, true, false, true, lc, 220u, false, false, false));
+
+		// (ii) During early HookCssUpdate frames (1..14) on gen=2: still guarded!
+		lc.OnCssUpdateLive(1u);
+		BFG_CHECK(lc.liveCssGen == 2u);
+		BFG_CHECK(IsOnlineCssEntryTransitionGuarded(lc, 222u, false, false, false));
+		BFG_CHECK(!ShouldMenuBtnSeqMarkMenuScene(true, true, true, lc, 222u, false, false, false));
+		BFG_CHECK(!ShouldRunOnlineCssExitOnMenuReturn(true, true, true, true, lc, 222u, false, false, false));
+
+		// (iii) Even after settle (frame >= 15), while gen=2 CSS is live & unfinalized,
+		// a trailing MenuButtonSequenceScene name CANNOT tear down the active CSS!
+		lc.OnCssUpdateLive(20u);
+		BFG_CHECK(!IsOnlineCssEntryTransitionGuarded(lc, 245u, false, false, false));
+		BFG_CHECK(!ShouldMenuBtnSeqMarkMenuScene(true, true, true, lc, 245u, false, false, false));
+		BFG_CHECK(!ShouldRunOnlineCssExitOnMenuReturn(true, true, true, true, lc, 245u, false, false, false));
+
+		// (iv) Once user legitimately holds B again and HookCssFinalize runs on gen=2, exit IS allowed!
+		lc.OnCssExitCommitted();
+		lc.OnCssFinalize();
+		BFG_CHECK(lc.finalizedCssGen == 2u);
+		BFG_CHECK(ShouldMenuBtnSeqMarkMenuScene(true, false, true, lc, 280u, false, false, false));
+		BFG_CHECK(ShouldRunOnlineCssExitOnMenuReturn(true, true, false, true, lc, 280u, false, false, false));
+		lc.OnMenuExitCompleted();
+
+		// 41b. Match return via PushCSS bumps generation past finalizedCssGen (from pre-match CSS),
+		// protects live post-match CSS, and still allows subsequent Go Back (Hold).
+		lc.OnCssPush(400u);
+		BFG_CHECK(lc.armedEntryGen == 3u);
+		lc.OnCssUpdateLive(1u);
+		BFG_CHECK(!ShouldRunOnlineCssExitOnMenuReturn(true, true, true, true, lc, 410u, false, false, false));
+		lc.OnCssExitCommitted();
+		lc.OnCssFinalize();
+		BFG_CHECK(ShouldRunOnlineCssExitOnMenuReturn(true, true, false, true, lc, 450u, false, false, false));
+
+		// 41c. Safety bound: a genuinely aborted transition never wedges past kCssEntryTransitionGuardFrames.
+		lc.ArmEntry(600u);
+		lc.OnMenuSeqExecuteTransitionMode35(605u);
+		BFG_CHECK(IsOnlineCssEntryTransitionGuarded(lc, 605u + kCssEntryTransitionGuardFrames, false, false, false));
+		BFG_CHECK(!IsOnlineCssEntryTransitionGuarded(lc, 605u + kCssEntryTransitionGuardFrames + 1u, false, false, false));
+
+		std::printf("  [PASS] Suite 41: #1651 CSS Re-enter mode=35 Generation Lifecycle Guard\n");
+	}
 } // namespace
 
 int main()
@@ -9586,10 +9669,13 @@ int main()
 		std::printf("[39/40] TestV037LrasTriggersCustomMiiSlotAndSearchAckWatchdog...\n");
 		std::fflush(stdout);
 		TestV037LrasTriggersCustomMiiSlotAndSearchAckWatchdog();
-		std::printf("[40/40] TestV037L4PracticeCancelHandoffRaceStayPairedPingAndRoster...\n");
+		std::printf("[40/41] TestV037L4PracticeCancelHandoffRaceStayPairedPingAndRoster...\n");
 		std::fflush(stdout);
 		TestV037L4PracticeCancelHandoffRaceStayPairedPingAndRoster();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 40 SUITES PASSED\n");
+		std::printf("[41/41] TestV037CssReenterMode35GenerationGuard...\n");
+		std::fflush(stdout);
+		TestV037CssReenterMode35GenerationGuard();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 41 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

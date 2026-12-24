@@ -487,6 +487,7 @@ namespace Smash4Online::Detail
 	extern bool g_hasPopScene;
 	extern bool g_hasMenuSeqTransition;
 	extern bool g_hasMenuBtnSeqUpdate;
+	extern bool g_hasCssBaseFinalize;
 	extern bool g_hasSetTeamRules;
 	extern bool g_hasGetGameState;
 	extern bool g_hasResolveAppState;
@@ -516,6 +517,8 @@ namespace Smash4Online::Detail
 	extern bool g_onCssLive;
 	extern bool g_cssExitingToMenu;
 	extern InPlaceLauncherHandoffState g_inPlaceLauncherHandoff;
+	extern OnlineCssEntryLifecycle g_cssEntryLifecycle;
+	void ArmPendingOnlineCssReplace(uint32_t sceneNameVa) noexcept;
 	extern bool g_cssAutoJoinedThisEntry;
 	extern bool g_onlineCssLock;
 	extern bool g_localCoinPlaced;

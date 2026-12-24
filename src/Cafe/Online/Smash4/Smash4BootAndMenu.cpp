@@ -62,9 +62,21 @@ namespace Smash4Online::Detail
 	{
 		// Track clean return from Online CSS back to MenuButtonSequenceScene (e.g. via Go Back Hold-B)
 		// even when SceneManager pops back without calling replaceScene.
+		// Never overwrite g_currentScene back to MenuButtonSequenceScene while a newer Online CSS
+		// entry transition (pending replace / menu exit / mode=35 handoff) is in flight or live!
 		{
 			std::lock_guard lk(g_mtx);
-			if (g_wasOnCss && g_onCssLive && g_pendingReplaceSceneNameVa.load(std::memory_order_acquire) == 0u)
+			const bool hasPendingReplace =
+				(g_pendingReplaceSceneNameVa.load(std::memory_order_acquire) != 0u);
+			if (ShouldMenuBtnSeqMarkMenuScene(
+			        g_wasOnCss,
+			        g_onCssLive,
+			        g_hasCssBaseFinalize,
+			        g_cssEntryLifecycle,
+			        Rollback::GetBootSwapCount(),
+			        hasPendingReplace,
+			        g_pendingMenuSeqToCss.load(std::memory_order_acquire),
+			        g_pendingMenuViewExit.load(std::memory_order_acquire)))
 			{
 				g_currentScene = "MenuButtonSequenceScene";
 			}
@@ -79,6 +91,12 @@ namespace Smash4Online::Detail
 			const uint32_t menuBtnSeq = ctx.gpr[3];
 			if (menuBtnSeq >= 0x10000000u && memory_isAddressRangeAccessible(menuBtnSeq + 168u, 4))
 			{
+				{
+					std::lock_guard lk(g_mtx);
+					g_cssEntryLifecycle.ArmEntry(Rollback::GetBootSwapCount());
+					g_wasOnCss = false;
+					g_cssExitingToMenu = false;
+				}
 				g_pendingReplaceSceneNameVa.store(0u, std::memory_order_release);
 				g_pendingMenuSeqToCss.store(true, std::memory_order_release);
 				g_pendingMenuViewExit.store(true, std::memory_order_release);
@@ -103,6 +121,15 @@ namespace Smash4Online::Detail
 			const uint32_t menuSeq = ctx.gpr[3];
 			if (menuSeq >= 0x10000000u && memory_isAddressRangeAccessible(menuSeq + 140u, 4))
 			{
+				g_pendingMenuViewExit.store(false, std::memory_order_release);
+				{
+					std::lock_guard lk(g_mtx);
+					g_cssEntryLifecycle.OnMenuSeqExecuteTransitionMode35(Rollback::GetBootSwapCount());
+					g_wasOnCss = false;
+					g_onCssLive = false;
+					g_cssExitingToMenu = false;
+					g_currentScene = "MeleeLocalSequenceScene";
+				}
 				WriteBE32(menuSeq + 140u, 35u);
 				WriteBE32(kVaGlobalModeId, 0x01u);
 				ApplyOnlineCssRulesAndAutoJoin(true);
@@ -636,7 +663,7 @@ namespace Smash4Online::Detail
 			EnsureBrawlOnlineCoreInit();
 			UpdateOnlineCssMsbtOverrides();
 			cemuLog_log(LogType::Force, "[Smash4OnlineUI] For Fun (btnId=23) -> jumping IMMEDIATELY to {} Unranked 1v1 CSS (idle; press START to search)", BrandName());
-			g_pendingReplaceSceneNameVa.store(kVaMeleeLocalSeqSceneName, std::memory_order_release);
+			ArmPendingOnlineCssReplace(kVaMeleeLocalSeqSceneName);
 			return PoyoBridge::GuestHookAction::Return;
 		}
 
@@ -667,7 +694,7 @@ namespace Smash4Online::Detail
 			EnsureBrawlOnlineCoreInit();
 			UpdateOnlineCssMsbtOverrides();
 			cemuLog_log(LogType::Force, "[Smash4OnlineUI] For Glory (btnId=24) -> jumping IMMEDIATELY to {} Ranked 1v1 CSS (idle; press START to search)", BrandName());
-			g_pendingReplaceSceneNameVa.store(kVaMeleeLocalSeqSceneName, std::memory_order_release);
+			ArmPendingOnlineCssReplace(kVaMeleeLocalSeqSceneName);
 			return PoyoBridge::GuestHookAction::Return;
 		}
 

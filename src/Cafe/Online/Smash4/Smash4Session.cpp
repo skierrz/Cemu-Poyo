@@ -1679,7 +1679,7 @@ namespace Smash4Online
 			}
 		}
 		if (wasOn1v1Css)
-			g_pendingReplaceSceneNameVa.store(kVaMeleeLocalSeqSceneName, std::memory_order_release);
+			ArmPendingOnlineCssReplace(kVaMeleeLocalSeqSceneName);
 		return BrawlOnlineCore::RoomCreate(isPublic, teams);
 	}
 
@@ -1717,7 +1717,7 @@ namespace Smash4Online
 			}
 		}
 		if (wasOn1v1Css)
-			g_pendingReplaceSceneNameVa.store(kVaMeleeLocalSeqSceneName, std::memory_order_release);
+			ArmPendingOnlineCssReplace(kVaMeleeLocalSeqSceneName);
 		return true;
 	}
 
@@ -2564,6 +2564,9 @@ namespace Smash4Online
 				WriteU8(sb0 + 0x18u + 0x08u, cid);
 				g_onlineCssSession = true;
 				g_onCssLive = true;
+				g_cssExitingToMenu = false;
+				g_cssEntryLifecycle.OnCssPush(Rollback::GetBootSwapCount());
+				g_cssEntryLifecycle.OnCssUpdateLive(1u);
 				g_onlineCssLock = false;
 				g_localCoinPlaced = true;
 				g_localLiveFighterId = fid;
@@ -2820,15 +2823,56 @@ namespace Smash4Online
 				BrawlOnlineCore::RoomSetScreen(screenCode);
 			}
 
-			if (onCss)
-				g_wasOnCss = true;
-			// Leaving Online CSS back to menus automatically cancels search, unlocks CSS, and leaves active room.
-			if (g_wasOnCss && curScene == "MenuButtonSequenceScene" &&
-			    g_pendingReplaceSceneNameVa.load(std::memory_order_acquire) == 0u &&
-			    !g_pendingMenuSeqToCss.load(std::memory_order_acquire) &&
-			    !g_pendingMenuViewExit.load(std::memory_order_acquire))
+			const uint64_t bootFrameNow = Rollback::GetBootSwapCount();
+			const bool hasPendingReplace =
+				(g_pendingReplaceSceneNameVa.load(std::memory_order_acquire) != 0u);
+			const bool pendingMenuSeqToCss =
+				g_pendingMenuSeqToCss.load(std::memory_order_acquire);
+			const bool pendingMenuViewExit =
+				g_pendingMenuViewExit.load(std::memory_order_acquire);
+			bool shouldRunCssExit = false;
+			bool suppressedCssExit = false;
+			OnlineCssEntryLifecycle lcSnap{};
 			{
-				g_wasOnCss = false;
+				std::lock_guard lk(g_mtx);
+				lcSnap = g_cssEntryLifecycle;
+				if (onCss && (g_cssEntryLifecycle.armedEntryGen == 0u ||
+				              g_cssEntryLifecycle.liveCssGen >= g_cssEntryLifecycle.armedEntryGen))
+				{
+					g_wasOnCss = true;
+				}
+				const bool onMenuButton = (curScene == "MenuButtonSequenceScene");
+				shouldRunCssExit = ShouldRunOnlineCssExitOnMenuReturn(
+					g_wasOnCss,
+					onMenuButton,
+					g_onCssLive,
+					g_hasCssBaseFinalize,
+					g_cssEntryLifecycle,
+					bootFrameNow,
+					hasPendingReplace,
+					pendingMenuSeqToCss,
+					pendingMenuViewExit);
+				if (shouldRunCssExit)
+				{
+					g_wasOnCss = false;
+					g_cssEntryLifecycle.OnMenuExitCompleted();
+				}
+				else if (g_wasOnCss && onMenuButton && !hasPendingReplace &&
+				         !pendingMenuSeqToCss && !pendingMenuViewExit)
+				{
+					suppressedCssExit = true;
+				}
+			}
+			if (suppressedCssExit)
+			{
+				cemuLog_log(LogType::Force,
+					"[Smash4OnlineUI] Suppressed stale Online CSS exit on MenuButtonSequenceScene (gen={}/live={}/fin={} inFlight={} onCssLive={})",
+					lcSnap.armedEntryGen, lcSnap.liveCssGen, lcSnap.finalizedCssGen,
+					lcSnap.menuSeqTransitionInFlight ? 1 : 0, onCssLiveFlag ? 1 : 0);
+			}
+			// Leaving Online CSS back to menus automatically cancels search, unlocks CSS, and leaves active room.
+			if (shouldRunCssExit)
+			{
 				{
 					bool wasPaired = false;
 					bool hadLegacyPaired = false;
@@ -2975,7 +3019,7 @@ namespace Smash4Online
 					else if (reenterMode == BrawlOnlineCore::SearchMode::Twos) lbl = "Entering 2v2 CSS...";
 					else if (reenterMode == BrawlOnlineCore::SearchMode::Direct) lbl = "Entering Direct CSS...";
 					ArmBootJoinCurtain(lbl);
-					g_pendingReplaceSceneNameVa.store(kVaMeleeLocalSeqSceneName, std::memory_order_release);
+					ArmPendingOnlineCssReplace(kVaMeleeLocalSeqSceneName);
 					cemuLog_log(LogType::Force, "[Smash4OnlineUI] Re-arming launcher queue handoff (mode={}) after mid-exit CSS teardown -> re-entering Online CSS",
 						static_cast<int>(reenterMode));
 				}
@@ -2984,18 +3028,23 @@ namespace Smash4Online
 			// Wait until MenuButtonSequenceScene or a settled CSS (cssUpdateFrame >= 25) is live before triggering
 			// launcher room/queue hand-off so we NEVER replace MeleeLocalSequenceScene / CharacterSelectNormalScene mid-load!
 			uint32_t liveCssFrames = 0u;
+			bool cssEntryTransitionGuarded = false;
 			{
 				std::lock_guard lk(g_mtx);
 				liveCssFrames = g_cssUpdateFrame;
 				cssExitingFlag = g_cssExitingToMenu;
 				onCssLiveFlag = g_onCssLive;
+				cssEntryTransitionGuarded = IsOnlineCssEntryTransitionGuarded(
+					g_cssEntryLifecycle,
+					Rollback::GetBootSwapCount(),
+					g_pendingReplaceSceneNameVa.load(std::memory_order_acquire) != 0u,
+					g_pendingMenuSeqToCss.load(std::memory_order_acquire),
+					g_pendingMenuViewExit.load(std::memory_order_acquire));
 			}
 			const bool cssSettled = IsCssSettledForLauncherHandoff(curScene, onCssLiveFlag, cssExitingFlag, liveCssFrames);
 			const bool menuSettled = (g_sceneMgrThis >= 0x01000000u && curScene == "MenuButtonSequenceScene");
 			const bool fgReadyForLauncherTransition =
-				(g_pendingReplaceSceneNameVa.load(std::memory_order_acquire) == 0u) &&
-				!g_pendingMenuSeqToCss.load(std::memory_order_acquire) &&
-				!g_pendingMenuViewExit.load(std::memory_order_acquire) &&
+				!cssEntryTransitionGuarded &&
 				(curScene != "MeleeLocalSequenceScene") &&
 				(menuSettled || cssSettled || (!IsForGloryMode() && onCss && liveCssFrames >= 25u));
 			if (!g_launcherSeqInitialized)
@@ -3102,7 +3151,7 @@ namespace Smash4Online
 						g_codePrompt = CodePromptKind::None;
 					}
 					WriteBE32(kVaGlobalModeId, 0x01u);
-					g_pendingReplaceSceneNameVa.store(kVaMeleeLocalSeqSceneName, std::memory_order_release);
+					ArmPendingOnlineCssReplace(kVaMeleeLocalSeqSceneName);
 				}
 				else if (room.launcherDirectSeq != g_lastLauncherDirectSeq)
 				{
@@ -3216,7 +3265,7 @@ namespace Smash4Online
 							else if (lmode == BrawlOnlineCore::SearchMode::Twos) lbl = "Entering 2v2 CSS...";
 							else if (lmode == BrawlOnlineCore::SearchMode::Direct) lbl = "Entering Direct CSS...";
 							ArmBootJoinCurtain(lbl);
-							g_pendingReplaceSceneNameVa.store(kVaMeleeLocalSeqSceneName, std::memory_order_release);
+							ArmPendingOnlineCssReplace(kVaMeleeLocalSeqSceneName);
 						}
 						if (lmode == BrawlOnlineCore::SearchMode::Direct)
 						{
@@ -3241,7 +3290,7 @@ namespace Smash4Online
 						}
 						WriteBE32(kVaGlobalModeId, 0x01u);
 						if (!onCss)
-							g_pendingReplaceSceneNameVa.store(kVaMeleeLocalSeqSceneName, std::memory_order_release);
+							ArmPendingOnlineCssReplace(kVaMeleeLocalSeqSceneName);
 						cemuLog_log(LogType::Force, "[Smash4OnlineUI] Explicit harness autoQueue opt-in (mode={}) -> starting matchmaking",
 							static_cast<int>(lmode));
 					}
@@ -3980,7 +4029,7 @@ namespace Smash4Online
 			if (forceReplace)
 			{
 				cemuLog_log(LogType::Force, "[Smash4Online] Abort return fallback: forcing scene replace to MeleeLocalSequenceScene");
-				g_pendingReplaceSceneNameVa.store(kVaMeleeLocalSeqSceneName, std::memory_order_release);
+				ArmPendingOnlineCssReplace(kVaMeleeLocalSeqSceneName);
 			}
 		}
 
@@ -4459,7 +4508,9 @@ namespace Smash4Online
 			std::lock_guard lk(g_mtx);
 			g_deferredQueue.Clear();
 			g_cssExitingToMenu = false;
+			g_wasOnCss = false;
 			g_inPlaceLauncherHandoff.Reset();
+			g_cssEntryLifecycle.Reset();
 			g_pairedCssPeerActive = false;
 			g_pairedCssOpponentName.clear();
 			g_pairedCssLocalReady = false;

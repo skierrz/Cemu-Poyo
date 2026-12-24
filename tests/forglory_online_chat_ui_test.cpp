@@ -407,15 +407,17 @@ namespace
 		float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
 		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
 		CHAT_CHECK(vis && collapsed);
+		CHAT_CHECK(x0 >= 5.0f && x0 <= 9.0f);  // Clean CSS left inset without touching Go Back
+		CHAT_CHECK(y0 >= 4.0f && y0 <= 7.0f);  // Clean 4-6px CSS top bezel margin
 		CHAT_CHECK(x1 > x0 && y1 > y0 && (y1 - y0) < 48.0f);
 
-		// In-match default also starts collapsed directly below top-left Ping with zero overlap.
+		// In-match default also starts collapsed directly below top-left Ping with clean 6-8px gap.
 		h.frame.onCss = false;
 		h.frame.inMatch = true;
 		const float pingH = ForGloryOnline::OnlineChatUi::ComputeTopLeftPingPillHeight(1080.0f, 1.0f);
 		const float chatOffset = ForGloryOnline::OnlineChatUi::ComputeTopLeftChatOffsetBelowPing(1080.0f, 1.0f);
 		CHAT_CHECK(pingH >= 20.0f && pingH < 40.0f);
-		CHAT_CHECK(chatOffset >= pingH + 5.0f);
+		CHAT_CHECK(chatOffset >= pingH + 7.0f);
 		const float pingBottomY = 8.0f + pingH;
 		h.frame.topOffsetPx = chatOffset;
 		h.StepFrame();
@@ -423,7 +425,7 @@ namespace
 		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
 		CHAT_CHECK(vis && collapsed);
 		CHAT_CHECK(x0 >= 7.0f && x0 <= 12.0f); // Left-aligned directly under Ping
-		CHAT_CHECK(y0 >= pingBottomY + 4.0f);  // Zero vertical overlap with Ping strip above
+		CHAT_CHECK(y0 >= pingBottomY + 6.0f);  // Clean 6-8px vertical gap below Ping strip above
 
 		ForGloryOnline::OnlineChatUi::SetForceOpen(true);
 		h.StepFrame();

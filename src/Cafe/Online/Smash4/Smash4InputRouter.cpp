@@ -470,7 +470,7 @@ namespace Smash4Online
 			WriteBE32(kVaGlobalModeId, 0x01u);
 			if (!envCode.empty())
 				StartMatchmaking(BrawlOnlineCore::SearchMode::Direct, envCode);
-			g_pendingReplaceSceneNameVa.store(kVaMeleeLocalSeqSceneName, std::memory_order_release);
+			ArmPendingOnlineCssReplace(kVaMeleeLocalSeqSceneName);
 			cemuLog_log(LogType::Force, "[Smash4OnlineUI] With Friends -> Direct 1v1 -> jumping to Direct CSS (idle={})",
 				envCode.empty() ? 1 : 0);
 		}
@@ -534,7 +534,7 @@ namespace Smash4Online
 			WriteBE32(kVaGlobalModeId, 0x01u);
 			RoomCreate(true, false);
 			UpdateOnlineCssMsbtOverrides();
-			g_pendingReplaceSceneNameVa.store(kVaMeleeLocalSeqSceneName, std::memory_order_release);
+			ArmPendingOnlineCssReplace(kVaMeleeLocalSeqSceneName);
 			cemuLog_log(LogType::Force, "[Smash4OnlineUI] With Friends -> Create Room -> jumping immediately to 4-Panel Room CSS");
 		}
 		else if (optionIndex == 2)
@@ -612,7 +612,7 @@ namespace Smash4Online
 			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Submitted Direct Connect Code '{}' -> searching (onCss={})", *norm, alreadyOnCss ? 1 : 0);
 			StartMatchmaking(BrawlOnlineCore::SearchMode::Direct, *norm);
 			if (!alreadyOnCss)
-				g_pendingReplaceSceneNameVa.store(kVaMeleeLocalSeqSceneName, std::memory_order_release);
+				ArmPendingOnlineCssReplace(kVaMeleeLocalSeqSceneName);
 		}
 		else if (kind == CodePromptKind::JoinRoomCode)
 		{
@@ -681,7 +681,7 @@ namespace Smash4Online
 			UpdateOnlineCssMsbtOverrides();
 			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Submitted Join Room Code '{}' -> joining room (rebuildCss={})", code, needRebuild ? 1 : 0);
 			if (needRebuild)
-				g_pendingReplaceSceneNameVa.store(kVaMeleeLocalSeqSceneName, std::memory_order_release);
+				ArmPendingOnlineCssReplace(kVaMeleeLocalSeqSceneName);
 		}
 		else if (kind == CodePromptKind::RulesetCode)
 		{

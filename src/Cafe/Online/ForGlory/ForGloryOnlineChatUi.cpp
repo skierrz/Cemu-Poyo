@@ -1781,13 +1781,13 @@ void Display(const FrameInput& f)
 		const float framePadX = std::round(6.0f * f.scale);
 		const float framePadY = std::round(4.0f * f.scale);
 		const float rawW = 3.0f * framePadX + ImGui::GetFontSize() + style.ItemInnerSpacing.x +
-		                   ImGui::CalcTextSize(title.c_str()).x +
+		                   ImGui::CalcTextSize(title.c_str()).x + 4.0f * f.scale +
 		                   (quickFolded ? (DPadWidth() + 2.0f * style.ItemInnerSpacing.x) : 0.0f);
 		const float maxPillW = std::max(40.0f, f.safeW - 2.0f * pad);
 		const float w = std::min(std::ceil(rawW), maxPillW);
 		const bool tuckCssTopLeft = f.onCss && !f.onStageSelect && !f.inMatch && f.topOffsetPx <= 0.0f;
-		const float cssPadX = tuckCssTopLeft ? (4.0f * f.scale) : pad;
-		const float cssPadY = tuckCssTopLeft ? (2.0f * f.scale) : pad;
+		const float cssPadX = tuckCssTopLeft ? (6.0f * f.scale) : pad;
+		const float cssPadY = tuckCssTopLeft ? (5.0f * f.scale) : pad;
 		const float pillX = f.onStageSelect
 			? (f.safeX + f.safeW - pad - w)
 			: (f.safeX + cssPadX);
@@ -1823,10 +1823,16 @@ void Display(const FrameInput& f)
 	ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.067f, 0.071f, 0.090f, 1.0f));
 	ImGui::PushStyleColor(ImGuiCol_TitleBg, ImVec4(0.086f, 0.094f, 0.122f, 0.94f));
 	ImGui::PushStyleColor(ImGuiCol_TitleBgActive, ImVec4(0.114f, 0.125f, 0.165f, 0.96f));
-	ImGui::PushStyleColor(ImGuiCol_TitleBgCollapsed, ImVec4(0.086f, 0.094f, 0.122f, 0.88f));
+	ImGui::PushStyleColor(ImGuiCol_TitleBgCollapsed, ImVec4(0.075f, 0.082f, 0.110f, 0.95f));
 	ImGui::PushStyleColor(ImGuiCol_MenuBarBg, ImVec4(0.102f, 0.110f, 0.141f, 0.95f));
 	ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.125f, 0.133f, 0.165f, 0.92f));
-	ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.12f));
+	ImGui::PushStyleColor(ImGuiCol_Border, collapsed
+		? ImVec4(1.0f, 1.0f, 1.0f, 0.34f)
+		: ImVec4(1.0f, 1.0f, 1.0f, 0.14f));
+	ImGui::PushStyleColor(ImGuiCol_Text, collapsed
+		? ImVec4(0.96f, 0.97f, 1.0f, 1.0f)
+		: ImVec4(0.92f, 0.93f, 0.96f, 1.0f));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, std::round(6.0f * f.scale));
 	ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, std::round(4.0f * f.scale));
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(std::round(8.0f * f.scale), std::round(6.0f * f.scale)));
@@ -1852,7 +1858,7 @@ void Display(const FrameInput& f)
 		const float x = bar.Max.x - ImGui::GetStyle().FramePadding.x - DPadWidth();
 		w->DrawList->PushClipRect(bar.Min, bar.Max);
 		DrawDPadGlyph(w->DrawList, { x, bar.Min.y + (bar.GetHeight() - h) * 0.5f }, h,
-			ImGui::GetColorU32(kSystemColor), ImGui::GetColorU32(ImGuiCol_TitleBgCollapsed));
+			IM_COL32(228, 232, 242, 255), ImGui::GetColorU32(ImGuiCol_TitleBgCollapsed));
 		w->DrawList->PopClipRect();
 	}
 	if (nowCollapsed != collapsed)
@@ -2040,8 +2046,8 @@ void Display(const FrameInput& f)
 	}
 
 	ImGui::End();
-	ImGui::PopStyleVar(5);
-	ImGui::PopStyleColor(7);
+	ImGui::PopStyleVar(6);
+	ImGui::PopStyleColor(8);
 	if (faded)
 		ImGui::PopStyleVar();
 	ImGui::PopFont();

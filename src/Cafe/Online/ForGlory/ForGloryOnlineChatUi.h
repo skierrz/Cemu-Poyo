@@ -148,7 +148,7 @@ namespace ForGloryOnline::OnlineChatUi
 	inline float ComputeTopLeftChatOffsetBelowPing(float safeH, float dpiScale) noexcept
 	{
 		const float sc = (std::isfinite(dpiScale) && dpiScale > 0.0f) ? std::clamp(dpiScale, 0.75f, 3.0f) : 1.0f;
-		return std::floor(ComputeTopLeftPingPillHeight(safeH, sc) + 6.0f * sc + 0.5f);
+		return std::floor(ComputeTopLeftPingPillHeight(safeH, sc) + 8.0f * sc + 0.5f);
 	}
 
 	// Render interactive Chat (T) window and Quick-Chat compass for this ImGui frame.

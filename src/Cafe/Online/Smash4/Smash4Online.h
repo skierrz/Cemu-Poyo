@@ -2138,6 +2138,158 @@ namespace Smash4Online
 		}
 	};
 
+	// Monotonic Online CSS entry generation lifecycle guard:
+	// Prevents a stale MenuButtonSequenceScene update or trailing Go Back (Hold) teardown
+	// from firing RestoreOfflineRulesIfSaved() / clearing g_onlineCssSession ~330-393ms after
+	// a newer Launcher queue handoff / MenuSequenceScene::executeTransition (mode=35) has
+	// already armed or launched a fresh Online CSS entry!
+	inline constexpr uint64_t kCssEntryTransitionGuardFrames = 180u;
+	inline constexpr uint32_t kCssEntrySettleFrames = 15u;
+
+	struct OnlineCssEntryLifecycle
+	{
+		uint64_t armedEntryGen = 0u;
+		uint64_t liveCssGen = 0u;
+		uint64_t finalizedCssGen = 0u;
+		uint64_t armedBootFrame = 0u;
+		bool menuSeqTransitionInFlight = false;
+
+		void Reset() noexcept
+		{
+			armedEntryGen = 0u;
+			liveCssGen = 0u;
+			finalizedCssGen = 0u;
+			armedBootFrame = 0u;
+			menuSeqTransitionInFlight = false;
+		}
+
+		void ArmEntry(uint64_t bootFrameNow) noexcept
+		{
+			++armedEntryGen;
+			armedBootFrame = bootFrameNow;
+			menuSeqTransitionInFlight = true;
+		}
+
+		void OnMenuSeqExecuteTransitionMode35(uint64_t bootFrameNow) noexcept
+		{
+			if (armedEntryGen == 0u || liveCssGen >= armedEntryGen || finalizedCssGen >= armedEntryGen)
+				++armedEntryGen;
+			armedBootFrame = bootFrameNow;
+			menuSeqTransitionInFlight = true;
+		}
+
+		void OnCssPush(uint64_t bootFrameNow) noexcept
+		{
+			if (armedEntryGen == 0u || finalizedCssGen >= armedEntryGen)
+			{
+				++armedEntryGen;
+				armedBootFrame = bootFrameNow;
+			}
+		}
+
+		void OnCssUpdateLive(uint32_t cssUpdateFrame) noexcept
+		{
+			if (armedEntryGen == 0u)
+				armedEntryGen = 1u;
+			liveCssGen = armedEntryGen;
+			if (cssUpdateFrame >= kCssEntrySettleFrames)
+				menuSeqTransitionInFlight = false;
+		}
+
+		void OnCssExitCommitted() noexcept
+		{
+			menuSeqTransitionInFlight = false;
+		}
+
+		void OnCssFinalize() noexcept
+		{
+			if (liveCssGen > finalizedCssGen)
+				finalizedCssGen = liveCssGen;
+			else if (armedEntryGen > finalizedCssGen && !menuSeqTransitionInFlight)
+				finalizedCssGen = armedEntryGen;
+		}
+
+		void OnMenuExitCompleted() noexcept
+		{
+			menuSeqTransitionInFlight = false;
+		}
+	};
+
+	inline constexpr bool IsOnlineCssEntryTransitionGuarded(
+		const OnlineCssEntryLifecycle& lc,
+		uint64_t bootFrameNow,
+		bool hasPendingReplaceToCss,
+		bool pendingMenuSeqToCss,
+		bool pendingMenuViewExit) noexcept
+	{
+		if (hasPendingReplaceToCss || pendingMenuSeqToCss || pendingMenuViewExit)
+			return true;
+		if (lc.armedEntryGen == 0u)
+			return false;
+		const bool withinGuardWindow =
+			(bootFrameNow >= lc.armedBootFrame) &&
+			((bootFrameNow - lc.armedBootFrame) <= kCssEntryTransitionGuardFrames);
+		if (!withinGuardWindow)
+			return false;
+		// Guard while the newest armed entry has not yet reached live HookCssUpdate,
+		// OR while a mode=35 handoff is still settling on an unfinalized CSS.
+		if (lc.liveCssGen < lc.armedEntryGen)
+			return true;
+		if (lc.menuSeqTransitionInFlight && lc.finalizedCssGen < lc.armedEntryGen)
+			return true;
+		return false;
+	}
+
+	inline constexpr bool ShouldMenuBtnSeqMarkMenuScene(
+		bool wasOnCss,
+		bool onCssLive,
+		bool hasCssBaseFinalizeHook,
+		const OnlineCssEntryLifecycle& lc,
+		uint64_t bootFrameNow,
+		bool hasPendingReplace,
+		bool pendingMenuSeqToCss,
+		bool pendingMenuViewExit) noexcept
+	{
+		if (!wasOnCss)
+			return false;
+		if (IsOnlineCssEntryTransitionGuarded(
+		        lc, bootFrameNow, hasPendingReplace, pendingMenuSeqToCss, pendingMenuViewExit))
+		{
+			return false;
+		}
+		// When HookCssFinalize is installed (USA v304), a live unfinalized CSS must never be
+		// overwritten to MenuButtonSequenceScene by a trailing menu update tick.
+		if (hasCssBaseFinalizeHook && onCssLive)
+			return false;
+		return true;
+	}
+
+	inline constexpr bool ShouldRunOnlineCssExitOnMenuReturn(
+		bool wasOnCss,
+		bool onMenuButtonScene,
+		bool onCssLive,
+		bool hasCssBaseFinalizeHook,
+		const OnlineCssEntryLifecycle& lc,
+		uint64_t bootFrameNow,
+		bool hasPendingReplace,
+		bool pendingMenuSeqToCss,
+		bool pendingMenuViewExit) noexcept
+	{
+		if (!wasOnCss || !onMenuButtonScene)
+			return false;
+		if (hasPendingReplace || pendingMenuSeqToCss || pendingMenuViewExit)
+			return false;
+		if (IsOnlineCssEntryTransitionGuarded(lc, bootFrameNow, false, false, false))
+			return false;
+		if (hasCssBaseFinalizeHook && onCssLive &&
+		    lc.armedEntryGen > 0u && lc.liveCssGen == lc.armedEntryGen &&
+		    lc.finalizedCssGen < lc.armedEntryGen)
+		{
+			return false;
+		}
+		return true;
+	}
+
 	inline constexpr bool EvaluatePracticeCancelStart(
 		bool plusHeld,
 		bool& waitStartRelease,

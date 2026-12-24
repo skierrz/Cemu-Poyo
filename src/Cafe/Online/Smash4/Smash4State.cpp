@@ -357,6 +357,7 @@ namespace Smash4Online::Detail
 	bool g_hasPopScene = false;
 	bool g_hasMenuSeqTransition = false;
 	bool g_hasMenuBtnSeqUpdate = false;
+	bool g_hasCssBaseFinalize = false;
 	bool g_hasSetTeamRules = false;
 	bool g_hasGetGameState = false;
 	bool g_hasResolveAppState = false;
@@ -390,6 +391,19 @@ namespace Smash4Online::Detail
 	bool g_onCssLive = false;
 	bool g_cssExitingToMenu = false;
 	InPlaceLauncherHandoffState g_inPlaceLauncherHandoff{};
+	OnlineCssEntryLifecycle g_cssEntryLifecycle{};
+
+	void ArmPendingOnlineCssReplace(uint32_t sceneNameVa) noexcept
+	{
+		if (sceneNameVa == kVaMeleeLocalSeqSceneName)
+		{
+			std::lock_guard lk(g_mtx);
+			g_cssEntryLifecycle.ArmEntry(Rollback::GetBootSwapCount());
+			g_wasOnCss = false;
+			g_cssExitingToMenu = false;
+		}
+		g_pendingReplaceSceneNameVa.store(sceneNameVa, std::memory_order_release);
+	}
 	bool g_cssAutoJoinedThisEntry = false;
 	bool g_onlineCssLock = false;
 	bool g_localCoinPlaced = false;
