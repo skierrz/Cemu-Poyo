@@ -2,6 +2,7 @@
 #include "Cafe/Online/Smash4/Smash4AudioRollbackCore.h"
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 
+#include "audio/IAudioAPI.h"
 #include "Cafe/HW/Espresso/PoyoBridge.h"
 #include "Cafe/HW/MMU/MMU.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
@@ -11,6 +12,7 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#include <shared_mutex>
 
 namespace Smash4AudioRollback
 {
@@ -19,7 +21,18 @@ namespace Smash4AudioRollback
 		Core g_core;
 		FiberDepthTable g_bgmDepth;
 		FiberDepthTable g_internalDepth;
+		FiberDepthTable g_bankUnloadDepth;
 		bool g_hooksRegistered = false;
+		AudioLatencyRing::Stats g_ringStatsAtMatchBegin{};
+		bool g_hasRingStatsAtMatchBegin = false;
+
+		bool SnapshotTvRingStats(AudioLatencyRing::Stats& outStats) noexcept
+		{
+			std::shared_lock<std::shared_mutex> audioLock(g_audioMutex);
+			if (!g_tvAudio)
+				return false;
+			return g_tvAudio->GetRingStats(outStats);
+		}
 
 		bool MemValidCb(uint32_t addr, uint32_t size, void*) noexcept
 		{
@@ -50,13 +63,13 @@ namespace Smash4AudioRollback
 		}
 
 		void InvokeGuestStops(PoyoBridge::GuestHookContext& ctx,
-		                      const std::vector<uint32_t>& objs,
+		                      const std::vector<PendingStopCmd>& cmds,
 		                      uint32_t sessionGen) noexcept
 		{
-			if (objs.empty() || !memory_base)
+			if (cmds.empty() || !memory_base)
 				return;
 			const uint32_t stopScratchVa = Smash4Online::Detail::VaNusStopTempHandleScratch();
-			if (stopScratchVa == 0u || !memory_isAddressRangeAccessible(stopScratchVa, 12u))
+			if (stopScratchVa == 0u || !memory_isAddressRangeAccessible(stopScratchVa, 16u))
 				return;
 
 			std::array<uint32_t, 8> savedGpr{};
@@ -69,17 +82,75 @@ namespace Smash4AudioRollback
 
 			const uint32_t curThreadVa = CurrentGuestThreadVa();
 			g_internalDepth.Enter(curThreadVa);
-			for (uint32_t obj : objs)
+			for (const PendingStopCmd& cmd : cmds)
 			{
-				Rollback::EnsureWritable(memory_base + stopScratchVa, 12u);
-				WriteBe32(memory_base, stopScratchVa + 0u, obj);
-				WriteBe32(memory_base, stopScratchVa + 4u, sessionGen);
-				WriteBe32(memory_base, stopScratchVa + 8u, V304::kNusHandleMagic);
-				PoyoBridge::CallGuest(ctx, V304::kNuscStopVa, stopScratchVa, 0u);
+				Rollback::EnsureWritable(memory_base + stopScratchVa, 16u);
+				PrepareTempSoundHandle(memory_base, stopScratchVa, cmd.objPtr, sessionGen);
+				const uint32_t stopVa = cmd.isBankHandle
+					? (cmd.isKeyOff ? V304::kNuscKeyOffVa : V304::kNuscStopVa)
+					: (cmd.isKeyOff ? V304::kNuscSoundKeyOffVa : V304::kNuscSoundStopVa);
+				PoyoBridge::CallGuest(ctx, stopVa, stopScratchVa, cmd.fadeMs);
 			}
-			Rollback::EnsureWritable(memory_base + stopScratchVa, 12u);
-			std::memset(memory_base + stopScratchVa, 0, 12u);
+			Rollback::EnsureWritable(memory_base + stopScratchVa, 16u);
+			std::memset(memory_base + stopScratchVa, 0, 16u);
 			g_internalDepth.Leave(curThreadVa);
+
+			for (uint32_t i = 0; i < 8u; ++i)
+			{
+				ctx.gpr[3u + i] = savedGpr[i];
+				PoyoBridge::WriteGuestFprPs0(ctx, 1u + i, savedFpr[i]);
+			}
+		}
+
+		void InvokeGuestStops(PoyoBridge::GuestHookContext& ctx,
+		                      const std::vector<uint32_t>& objs,
+		                      uint32_t sessionGen) noexcept
+		{
+			if (objs.empty())
+				return;
+			std::vector<PendingStopCmd> cmds;
+			cmds.reserve(objs.size());
+			for (uint32_t obj : objs)
+				cmds.push_back(PendingStopCmd{ obj, 0u, false, false, false });
+			InvokeGuestStops(ctx, cmds, sessionGen);
+		}
+
+		void InvokeGuestBankUnloads(PoyoBridge::GuestHookContext& ctx,
+		                            const std::vector<uint32_t>& bankImpls) noexcept
+		{
+			if (bankImpls.empty() || !memory_base)
+				return;
+
+			std::array<uint32_t, 8> savedGpr{};
+			std::array<double, 8> savedFpr{};
+			for (uint32_t i = 0; i < 8u; ++i)
+			{
+				savedGpr[i] = ctx.gpr[3u + i];
+				savedFpr[i] = PoyoBridge::ReadGuestFprPs0(ctx, 1u + i);
+			}
+
+			const uint32_t curThreadVa = CurrentGuestThreadVa();
+			for (uint32_t bankImpl : bankImpls)
+			{
+				if (bankImpl == 0u ||
+				    !memory_isAddressRangeAccessible(bankImpl, V304::kAppNusBankImplLoadedFlagOff + 1u))
+					continue;
+				if (memory_base[bankImpl + V304::kAppNusBankImplLoadedFlagOff] == 0u)
+					continue;
+				std::vector<uint32_t> toStop;
+				uint32_t sessionGen = 0u;
+				g_core.OnBankUnloadBegin(memory_base, &MemValidCb, nullptr, bankImpl, toStop, sessionGen, nullptr, true);
+				if (!toStop.empty())
+				{
+					InvokeGuestStops(ctx, toStop, sessionGen);
+					g_core.ReleaseStoppedPins(memory_base, &MemValidCb, nullptr, toStop);
+				}
+				g_internalDepth.Enter(curThreadVa);
+				g_bankUnloadDepth.Enter(curThreadVa);
+				PoyoBridge::CallGuest(ctx, V304::kAppNusBankUnloadVa, bankImpl);
+				g_bankUnloadDepth.Leave(curThreadVa);
+				g_internalDepth.Leave(curThreadVa);
+			}
 
 			for (uint32_t i = 0; i < 8u; ++i)
 			{
@@ -90,32 +161,48 @@ namespace Smash4AudioRollback
 
 		PoyoBridge::GuestHookAction HandleNuscPlayCommon(PoyoBridge::GuestHookContext& ctx, bool isPlayEx) noexcept
 		{
-			if (!g_core.IsActiveFast() || !memory_base)
+			if (!memory_base)
 				return PoyoBridge::GuestHookAction::RunOriginal;
 			const uint32_t curThreadVa = CurrentGuestThreadVa();
 			if (g_internalDepth.Depth(curThreadVa) > 0)
 				return PoyoBridge::GuestHookAction::RunOriginal;
 
-			const uint32_t outHandle = ctx.gpr[3];
-			const uint32_t bankHandle = ctx.gpr[4];
-			const uint32_t soundId = ctx.gpr[5];
-			const uint32_t paramsHandle = isPlayEx ? ctx.gpr[6] : 0u;
+			const PlayCallArgs args = DecodePlayCallArgs(ctx.gpr, isPlayEx);
 			const bool isBgmCtx = (g_bgmDepth.Depth(curThreadVa) > 0);
+
+			// Pre-match BGM starts during stage loading before OnMatchBegin arms rollback.
+			// Observe bank + voice handle so BGM protection covers pre-match music too.
+			if (!g_core.IsActiveFast())
+			{
+				if (!isBgmCtx)
+					return PoyoBridge::GuestHookAction::RunOriginal;
+				PoyoBridge::CallOriginal(ctx);
+				if (ctx.gpr[3] == 0u)
+					g_core.ObservePreMatchBgmPlay(memory_base, &MemValidCb, nullptr, args.bankHandle, args.outHandle);
+				return PoyoBridge::GuestHookAction::Return;
+			}
 
 			const PlayDecision d = g_core.OnPlayBegin(
 				memory_base, &MemValidCb, nullptr,
-				bankHandle, soundId, isPlayEx, paramsHandle, curThreadVa, isBgmCtx);
+				args.bankHandle, args.soundId, isPlayEx, args.paramsHandle, curThreadVa, isBgmCtx);
 			if (d.skipTracking)
-				return PoyoBridge::GuestHookAction::RunOriginal;
+			{
+				if (!d.observeExcludedBgm || args.outHandle == 0u)
+					return PoyoBridge::GuestHookAction::RunOriginal;
+				PoyoBridge::CallOriginal(ctx);
+				if (ctx.gpr[3] == 0u)
+					g_core.ObserveBgmSoundHandle(memory_base, &MemValidCb, nullptr, args.outHandle);
+				return PoyoBridge::GuestHookAction::Return;
+			}
 
 			if (d.matchedExisting)
 			{
-				if (outHandle != 0u && memory_isAddressRangeAccessible(outHandle, 12u))
+				if (args.outHandle != 0u && memory_isAddressRangeAccessible(args.outHandle, 12u))
 				{
 					// Re-attach caller handle to already-playing NUSound2 object without re-triggering audio.
 					// Keep g_internalDepth at 0 so HandleBind/HandleRelease track the exact refcount delta.
 					const uint32_t bindRc = PoyoBridge::CallGuest(
-						ctx, V304::kNuscHandleBindVa, outHandle, d.matchedObj, d.sessionGen);
+						ctx, V304::kNuscHandleBindVa, args.outHandle, d.matchedObj);
 					ctx.gpr[3] = bindRc;
 				}
 				else
@@ -126,27 +213,29 @@ namespace Smash4AudioRollback
 			}
 
 			const uint32_t playScratchVa = Smash4Online::Detail::VaNusPlayTempHandleScratch();
-			const bool useTmp = (outHandle == 0u && d.bankValid && playScratchVa != 0u &&
-			                     memory_isAddressRangeAccessible(playScratchVa, 12u));
+			const bool useTmp = (args.outHandle == 0u && d.bankValid && playScratchVa != 0u &&
+			                     memory_isAddressRangeAccessible(playScratchVa, 16u));
 			if (useTmp)
 			{
-				Rollback::EnsureWritable(memory_base + playScratchVa, 12u);
-				std::memset(memory_base + playScratchVa, 0, 12u);
-				ctx.gpr[3] = playScratchVa;
+				Rollback::EnsureWritable(memory_base + playScratchVa, 16u);
+				PrepareTempSoundHandle(memory_base, playScratchVa, 0u, 0u);
+				ctx.gpr[args.outHandleGprIndex] = playScratchVa;
 			}
 
 			PoyoBridge::CallOriginal(ctx);
 			const uint32_t rc = ctx.gpr[3];
-			const uint32_t readHandle = useTmp ? playScratchVa : outHandle;
+			const uint32_t readHandle = useTmp ? playScratchVa : args.outHandle;
 			if (rc == 0u && d.bankValid && readHandle != 0u)
-				g_core.OnPlayAfterOrig(memory_base, &MemValidCb, nullptr, rc, d, soundId, readHandle);
+				g_core.OnPlayAfterOrig(memory_base, &MemValidCb, nullptr, rc, d, args.soundId, readHandle);
 
 			if (useTmp)
 			{
-				// Release temporary scratch handle cleanly (playScratchVa is excluded from delta tracking).
+				// Release temporary scratch handle cleanly AFTER pinning objPtr (playScratchVa is excluded from delta tracking).
+				g_internalDepth.Enter(curThreadVa);
 				PoyoBridge::CallGuest(ctx, V304::kNuscHandleReleaseVa, playScratchVa);
-				Rollback::EnsureWritable(memory_base + playScratchVa, 12u);
-				std::memset(memory_base + playScratchVa, 0, 12u);
+				g_internalDepth.Leave(curThreadVa);
+				Rollback::EnsureWritable(memory_base + playScratchVa, 16u);
+				std::memset(memory_base + playScratchVa, 0, 16u);
 				ctx.gpr[3] = rc;
 			}
 			return PoyoBridge::GuestHookAction::Return;
@@ -162,14 +251,19 @@ namespace Smash4AudioRollback
 			return HandleNuscPlayCommon(ctx, true);
 		}
 
-		PoyoBridge::GuestHookAction HookNuscStop(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+		PoyoBridge::GuestHookAction HandleNuscStopCommon(PoyoBridge::GuestHookContext& ctx,
+		                                                 bool isKeyOff,
+		                                                 bool isBankHandle) noexcept
 		{
 			if (!g_core.IsActiveFast() || !memory_base)
 				return PoyoBridge::GuestHookAction::RunOriginal;
 			const uint32_t curThreadVa = CurrentGuestThreadVa();
-			if (g_internalDepth.Depth(curThreadVa) > 0)
+			if (g_internalDepth.Depth(curThreadVa) > 0 || g_bankUnloadDepth.Depth(curThreadVa) > 0)
 				return PoyoBridge::GuestHookAction::RunOriginal;
-			if (g_core.ShouldSuppressStopOrKeyOff(memory_base, &MemValidCb, nullptr, ctx.gpr[3], false, curThreadVa))
+			const StopAction action = g_core.EvaluateStopOrKeyOff(
+				memory_base, &MemValidCb, nullptr,
+				ctx.gpr[3], ctx.gpr[4], isKeyOff, isBankHandle, curThreadVa);
+			if (action != StopAction::AllowImmediate)
 			{
 				ctx.gpr[3] = 0u;
 				return PoyoBridge::GuestHookAction::Return;
@@ -177,19 +271,24 @@ namespace Smash4AudioRollback
 			return PoyoBridge::GuestHookAction::RunOriginal;
 		}
 
+		PoyoBridge::GuestHookAction HookNuscStop(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+		{
+			return HandleNuscStopCommon(ctx, false, true);
+		}
+
 		PoyoBridge::GuestHookAction HookNuscKeyOff(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 		{
-			if (!g_core.IsActiveFast() || !memory_base)
-				return PoyoBridge::GuestHookAction::RunOriginal;
-			const uint32_t curThreadVa = CurrentGuestThreadVa();
-			if (g_internalDepth.Depth(curThreadVa) > 0)
-				return PoyoBridge::GuestHookAction::RunOriginal;
-			if (g_core.ShouldSuppressStopOrKeyOff(memory_base, &MemValidCb, nullptr, ctx.gpr[3], true, curThreadVa))
-			{
-				ctx.gpr[3] = 0u;
-				return PoyoBridge::GuestHookAction::Return;
-			}
-			return PoyoBridge::GuestHookAction::RunOriginal;
+			return HandleNuscStopCommon(ctx, true, true);
+		}
+
+		PoyoBridge::GuestHookAction HookNuscSoundStop(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+		{
+			return HandleNuscStopCommon(ctx, false, false);
+		}
+
+		PoyoBridge::GuestHookAction HookNuscSoundKeyOff(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+		{
+			return HandleNuscStopCommon(ctx, true, false);
 		}
 
 		PoyoBridge::GuestHookAction HookNuscHandleBind(PoyoBridge::GuestHookContext& ctx, void*) noexcept
@@ -230,25 +329,40 @@ namespace Smash4AudioRollback
 		{
 			if (!g_core.IsActiveFast() || !memory_base)
 				return PoyoBridge::GuestHookAction::RunOriginal;
+			const uint32_t curThreadVa = CurrentGuestThreadVa();
+			if (g_internalDepth.Depth(curThreadVa) > 0)
+				return PoyoBridge::GuestHookAction::RunOriginal;
 			std::vector<uint32_t> toStop;
 			uint32_t sessionGen = 0u;
-			g_core.OnBankUnloadBegin(memory_base, &MemValidCb, nullptr, ctx.gpr[3], toStop, sessionGen);
+			bool deferUnload = false;
+			g_core.OnBankUnloadBegin(memory_base, &MemValidCb, nullptr, ctx.gpr[3], toStop, sessionGen, &deferUnload, false);
+			if (deferUnload)
+				return PoyoBridge::GuestHookAction::Return;
 			if (!toStop.empty())
 			{
 				InvokeGuestStops(ctx, toStop, sessionGen);
 				g_core.ReleaseStoppedPins(memory_base, &MemValidCb, nullptr, toStop);
 			}
-			return PoyoBridge::GuestHookAction::RunOriginal;
+			g_bankUnloadDepth.Enter(curThreadVa);
+			PoyoBridge::CallOriginal(ctx);
+			g_bankUnloadDepth.Leave(curThreadVa);
+			return PoyoBridge::GuestHookAction::Return;
 		}
 
 		PoyoBridge::GuestHookAction HookBgmPlay(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 		{
-			if (!g_core.IsActiveFast())
+			if (!memory_base)
 				return PoyoBridge::GuestHookAction::RunOriginal;
 			const uint32_t curThreadVa = CurrentGuestThreadVa();
+			const uint32_t bgmMgrVa = ctx.gpr[3];
+			const uint32_t outAppHandleVa = ctx.gpr[4];
+			g_core.ObserveBgmManager(memory_base, &MemValidCb, nullptr, bgmMgrVa);
 			g_bgmDepth.Enter(curThreadVa);
 			PoyoBridge::CallOriginal(ctx);
 			g_bgmDepth.Leave(curThreadVa);
+			g_core.ObserveBgmManager(memory_base, &MemValidCb, nullptr, bgmMgrVa);
+			if (outAppHandleVa != 0u && static_cast<uint64_t>(outAppHandleVa) + 4u <= UINT32_MAX)
+				g_core.ObserveBgmSoundHandle(memory_base, &MemValidCb, nullptr, outAppHandleVa + 4u);
 			return PoyoBridge::GuestHookAction::Return;
 		}
 	} // namespace
@@ -278,6 +392,8 @@ namespace Smash4AudioRollback
 			PoyoBridge::RegisterGuestHook(V304::kNuscPlayExVa, &HookNuscPlayEx, nullptr, false) &&
 			PoyoBridge::RegisterGuestHook(V304::kNuscStopVa, &HookNuscStop, nullptr, false) &&
 			PoyoBridge::RegisterGuestHook(V304::kNuscKeyOffVa, &HookNuscKeyOff, nullptr, false) &&
+			PoyoBridge::RegisterGuestHook(V304::kNuscSoundStopVa, &HookNuscSoundStop, nullptr, false) &&
+			PoyoBridge::RegisterGuestHook(V304::kNuscSoundKeyOffVa, &HookNuscSoundKeyOff, nullptr, false) &&
 			PoyoBridge::RegisterGuestHook(V304::kNuscHandleBindVa, &HookNuscHandleBind, nullptr, false) &&
 			PoyoBridge::RegisterGuestHook(V304::kNuscHandleReleaseVa, &HookNuscHandleRelease, nullptr, false) &&
 			PoyoBridge::RegisterGuestHook(V304::kAppNusBankUnloadVa, &HookBankUnload, nullptr, false) &&
@@ -293,8 +409,8 @@ namespace Smash4AudioRollback
 
 		g_hooksRegistered = true;
 		g_core.SetHooksVerified(true);
-		cemuLog_log(LogType::Force, "[Smash4AudioRb] Verified & armed 8/8 USA v304 NUSound2 rollback-free audio hooks (env={})",
-			IsRollbackFreeAudioEnvEnabled() ? "on" : "off");
+		cemuLog_log(LogType::Force, "[Smash4AudioRb] Verified & armed {}/{} USA v304 NUSound2 rollback-free audio hooks (env={})",
+			V304::kAudioHookCount, V304::kAudioHookCount, IsRollbackFreeAudioEnvEnabled() ? "on" : "off");
 	}
 
 	void Shutdown() noexcept
@@ -309,6 +425,9 @@ namespace Smash4AudioRollback
 		}
 		g_bgmDepth.Clear();
 		g_internalDepth.Clear();
+		g_bankUnloadDepth.Clear();
+		g_hasRingStatsAtMatchBegin = false;
+		g_ringStatsAtMatchBegin = AudioLatencyRing::Stats{};
 		g_core.Reset();
 	}
 
@@ -321,6 +440,9 @@ namespace Smash4AudioRollback
 	{
 		g_bgmDepth.Clear();
 		g_internalDepth.Clear();
+		g_bankUnloadDepth.Clear();
+		g_ringStatsAtMatchBegin = AudioLatencyRing::Stats{};
+		g_hasRingStatsAtMatchBegin = SnapshotTvRingStats(g_ringStatsAtMatchBegin);
 		const bool envEnabled = IsRollbackFreeAudioEnvEnabled();
 		const bool armed = g_core.BeginMatch(
 			memory_base, &MemValidCb, nullptr,
@@ -350,16 +472,31 @@ namespace Smash4AudioRollback
 		g_core.EndMatch(memory_base, &MemValidCb, nullptr);
 		g_bgmDepth.Clear();
 		g_internalDepth.Clear();
+		g_bankUnloadDepth.Clear();
 		if (wasActive)
 		{
+			AudioLatencyRing::Stats ringDelta{};
+			AudioLatencyRing::Stats ringEnd{};
+			if (SnapshotTvRingStats(ringEnd))
+			{
+				ringDelta = g_hasRingStatsAtMatchBegin
+					? AudioLatencyRing::ComputeStatsDelta(ringEnd, g_ringStatsAtMatchBegin)
+					: ringEnd;
+			}
 			const Stats st = g_core.GetStats();
 			cemuLog_log(LogType::Force,
-				"[Smash4AudioRb] Match summary: plays={} reattach={} newResim={} stopped={} bgmKept={} supStops={} bind={} rel={} refRb={} bankFlush={} pins={}/{}/{}",
+				"[Smash4AudioRb] Match summary: plays={} reattach={} newResim={} stopped={} bgmKept={} supStops={} bind={} rel={} refRb={} bankFlush={} pins={}/{}/{} bgmDefer={} bgmCancel={} bgmExec={} bgmBankDefer={} ringUnderrun={} ringOverflow={} ringSoftTrim={} ringReprime={} ringFade={} ringRb={}",
 				st.playsRecorded, st.reattachedSfx, st.newResimSfx, st.stoppedSfx,
 				st.bgmPreserved, st.suppressedStops, st.bindOps, st.releaseOps,
 				st.refcountRollbacks, st.bankUnloadsFlushed,
-				st.pinsAcquired, st.pinsReleased, st.pinsActive);
+				st.pinsAcquired, st.pinsReleased, st.pinsActive,
+				st.bgmStopsDeferred, st.bgmStopsCancelledOnRollback, st.bgmStopsExecuted,
+				st.bgmBankUnloadsDeferred,
+				ringDelta.underrunEvents, ringDelta.hardTrims, ringDelta.softTrims,
+				ringDelta.reprimeEvents, ringDelta.transitionFades, ringDelta.rollbackNotes);
 		}
+		g_hasRingStatsAtMatchBegin = false;
+		g_ringStatsAtMatchBegin = AudioLatencyRing::Stats{};
 	}
 
 	void OnBeforeRestore(int32_t targetFrame) noexcept
@@ -386,12 +523,16 @@ namespace Smash4AudioRollback
 	{
 		if (!g_core.IsActiveFast() || g_core.PendingStopCount() == 0u)
 			return;
-		std::vector<uint32_t> objs;
+		std::vector<PendingStopCmd> cmds;
 		uint32_t sessionGen = 0u;
-		if (!g_core.TakePendingStops(objs, sessionGen))
-			return;
-		InvokeGuestStops(ctx, objs, sessionGen);
-		g_core.ReleaseStoppedPins(memory_base, &MemValidCb, nullptr, objs);
+		if (g_core.TakePendingStopCmds(cmds, sessionGen))
+		{
+			InvokeGuestStops(ctx, cmds, sessionGen);
+			g_core.ReleaseStoppedCmdPins(memory_base, &MemValidCb, nullptr, cmds);
+		}
+		std::vector<uint32_t> bankImpls;
+		if (g_core.TakePendingBankUnloads(bankImpls))
+			InvokeGuestBankUnloads(ctx, bankImpls);
 	}
 
 	void CollectExcludedRam(std::vector<std::pair<uint32_t, uint32_t>>& pageExcludedOut,
