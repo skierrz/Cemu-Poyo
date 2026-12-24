@@ -233,11 +233,11 @@ namespace nsyshid
 				outY = unclampAxis(sy);
 #endif
 			};
-			auto toTrigByte = [](float v, bool digital) -> uint8_t {
-				if (digital)
-					return 220;
-				const float clamped = std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 0.0f;
-				return static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(clamped * 220.0f)), 0, 255));
+			// Wii U GamePad (VPAD) and ProController have digital-only triggers offline;
+			// gate online mapped trigger bytes strictly on digital activation so partial
+			// analog pulls on XInput/ProGCC triggers never fire ghost shields online.
+			auto toDigitalTrigByte = [](bool digital) noexcept -> uint8_t {
+				return digital ? 220u : 0u;
 			};
 #if defined(ENABLE_4GLORY_PLUGIN)
 			constexpr int kEffStickMax = wiiunet::smash4::kSmash4EffectiveStickMax;
@@ -278,12 +278,11 @@ namespace nsyshid
 
 				const glm::vec2 stick = vpad->get_axis();
 				const glm::vec2 cstick = vpad->get_rotation();
-				const glm::vec2 trig = vpad->get_trigger();
 				pad.buttons = btns;
 				mapNormalizedStick(stick.x, stick.y, kEffStickMax, kMaxStickRad, kStickDz, pad.stickX, pad.stickY);
 				mapNormalizedStick(cstick.x, cstick.y, kEffSubMax, kMaxSubRad, kSubDz, pad.cStickX, pad.cStickY);
-				pad.triggerL = toTrigByte(trig.x, lDown);
-				pad.triggerR = toTrigByte(trig.y, rDown);
+				pad.triggerL = toDigitalTrigByte(lDown);
+				pad.triggerR = toDigitalTrigByte(rDown);
 #if defined(ENABLE_4GLORY_PLUGIN)
 				if (Rollback::IsLocalGcTriggerFixEffective())
 				{
@@ -320,12 +319,11 @@ namespace nsyshid
 
 				const glm::vec2 stick = pro->get_axis();
 				const glm::vec2 cstick = pro->get_rotation();
-				const glm::vec2 trig = pro->get_trigger();
 				pad.buttons = btns;
 				mapNormalizedStick(stick.x, stick.y, kEffStickMax, kMaxStickRad, kStickDz, pad.stickX, pad.stickY);
 				mapNormalizedStick(cstick.x, cstick.y, kEffSubMax, kMaxSubRad, kSubDz, pad.cStickX, pad.cStickY);
-				pad.triggerL = toTrigByte(trig.x, lDown);
-				pad.triggerR = toTrigByte(trig.y, rDown);
+				pad.triggerL = toDigitalTrigByte(lDown);
+				pad.triggerR = toDigitalTrigByte(rDown);
 #if defined(ENABLE_4GLORY_PLUGIN)
 				if (Rollback::IsLocalGcTriggerFixEffective())
 				{

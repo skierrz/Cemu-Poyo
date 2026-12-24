@@ -1100,8 +1100,8 @@ namespace ForGloryOnline::Extensions
 
 		st.armed.store(true, std::memory_order_release);
 		cemuLog_log(LogType::Force,
-			"[ForGlory:Ext] Armed SaveUnlockPlugin + ModRulesetPlugin(active={}) + RankedSssPlugin(hooks={}) (gcTriggerFix={}, offlineDelay={}f)",
-			modRulesActive ? 1 : 0, rankedSssHooksOk ? 1 : 0, gcPol.effective_enabled ? 1 : 0, GetEffectiveOfflineInputDelayFrames());
+			"[ForGlory:Ext] Armed SaveUnlockPlugin + ModRulesetPlugin({}) + RankedSssPlugin(hooks={}) (gcTriggerFix={}, offlineDelay={}f)",
+			st.modRuleset.format_log_summary(), rankedSssHooksOk ? 1 : 0, gcPol.effective_enabled ? 1 : 0, GetEffectiveOfflineInputDelayFrames());
 	}
 
 	void Shutdown()
@@ -1163,7 +1163,14 @@ namespace ForGloryOnline::Extensions
 		if (!st.armed.load(std::memory_order_acquire))
 			return;
 		st.saveUnlock.on_scene_change(sceneName);
+		const uint32_t beforeApply = st.modRuleset.apply_count();
 		st.modRuleset.on_scene_change(sceneName);
+		if (st.modRuleset.apply_count() != beforeApply)
+		{
+			cemuLog_log(LogType::Force,
+				"[ForGlory:Ext] ModRulesetPlugin applied ({})",
+				st.modRuleset.format_log_summary());
+		}
 	}
 
 	smash4_online::Wave1QueueGatePolicy GetWave1QueueGatePolicy() noexcept
@@ -1236,8 +1243,17 @@ namespace ForGloryOnline::Extensions
 	void SetModRulesetSuspendedForOnlineRoom(bool suspended) noexcept
 	{
 		auto& st = State();
-		if (st.armed.load(std::memory_order_acquire))
-			st.modRuleset.set_suspended_for_online_room(suspended);
+		if (!st.armed.load(std::memory_order_acquire))
+			return;
+		const bool prev = st.modRuleset.is_suspended_for_online_room();
+		st.modRuleset.set_suspended_for_online_room(suspended);
+		if (prev != suspended)
+		{
+			cemuLog_log(LogType::Force,
+				"[ForGlory:Ext] ModRulesetPlugin {} ({})",
+				suspended ? "suspended" : "resumed",
+				st.modRuleset.format_log_summary());
+		}
 	}
 
 	void OnSaveDataRead(uint64_t filePos, const uint8_t* data, size_t len)

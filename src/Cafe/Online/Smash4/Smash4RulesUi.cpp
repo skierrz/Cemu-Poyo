@@ -227,6 +227,8 @@ namespace Smash4Online::Detail
 		wr.scoreDisplay = cfg.scoreDisplay;
 		wr.damageGauge = cfg.damageGauge;
 		wr.stockControl = cfg.stockControl;
+		wr.handicap = cfg.handicap;
+		wr.handicapMaxPercent = cfg.handicapMaxPercent;
 		// Update stage list and format BEFORE rules/bestOf so the first S4RR broadcast and any
 		// concurrent RoomSnapshot poll already see the authoritative stageChoice and stage pool.
 		if (pushStages)
@@ -470,10 +472,12 @@ namespace Smash4Online::Detail
 				g_roomRules = cfg;
 				g_cssMsbtRefreshPending = true;
 			}
-			// Reset repurposed rows so Customs/Handicap/StageChoice never leak into matches!
+			// Reset repurposed rows so Customs/StageChoice never leak into matches,
+			// while preserving the active room's legal Handicap/Input-Buffer mode!
+			const uint8_t activeHcMode = GetActiveOnlineHandicapPolicy().handicapMode;
 			for (const uint32_t off : { kAppRuleLiveOff, kAppRuleBackupOff })
 			{
-				WriteU8(kVaAppState + off + 0x03u, 0u);
+				WriteU8(kVaAppState + off + 0x03u, activeHcMode);
 				WriteU8(kVaAppState + off + 0x05u, 0u);
 				WriteU8(kVaAppState + off + 0x06u, 0u);
 			}
@@ -481,9 +485,10 @@ namespace Smash4Online::Detail
 		}
 		else
 		{
+			const uint8_t activeHcMode = GetActiveOnlineHandicapPolicy().handicapMode;
 			for (const uint32_t off : { kAppRuleLiveOff, kAppRuleBackupOff })
 			{
-				WriteU8(kVaAppState + off + 0x03u, 0u);
+				WriteU8(kVaAppState + off + 0x03u, activeHcMode);
 				WriteU8(kVaAppState + off + 0x05u, 0u);
 				WriteU8(kVaAppState + off + 0x06u, 0u);
 			}

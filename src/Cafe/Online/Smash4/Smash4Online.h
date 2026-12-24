@@ -1082,11 +1082,12 @@ namespace Smash4Online
 		const uint8_t proZL = kc[0x23u];
 		const uint8_t proZR = kc[0x24u];
 		// Left trigger (ZL) pairs with right trigger (ZR -> GC R); prefer explicitly customized ZL
-		// over L when both are edited so Pro/ProGCC trigger bindings stay primary, while preserving
-		// L-only custom bindings when ZL remains at default.
+		// over L when both are edited so Pro/ProGCC trigger bindings stay primary, preserve
+		// L-only custom bindings when ZL remains at default, and fall back to proZL (default Grab)
+		// when neither is customized so ZL matches offline Pro/GamePad behavior.
 		kc[0x00u] = (proZL != kDefaultSmash4KeyConfigProSlice[2])
 			? proZL
-			: ((proL != kDefaultSmash4KeyConfigProSlice[0]) ? proL : proL);
+			: ((proL != kDefaultSmash4KeyConfigProSlice[0]) ? proL : proZL);
 		kc[0x01u] = proZR;
 		kc[0x02u] = proR;
 		kc[0x03u] = kc[0x25u]; // D-Up

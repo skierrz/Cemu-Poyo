@@ -591,7 +591,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	std::string ActiveModRulesetKeyLocked();
 	void RefreshRoomRulesetCatalogLocked();
 	bool ApplyRoomRulesetCodeLocked(const std::string& code);
-	bool ApplyRulesetJsonLocked(const std::string& jsonText);
+	bool ApplyRulesetJsonLocked(const std::string& jsonText, const std::string& fallbackCode = {});
 	void BroadcastRoomRulesS4rrLocked();
 
 	void WriteGameStatusLocked(bool force);

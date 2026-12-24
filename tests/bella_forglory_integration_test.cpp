@@ -10602,6 +10602,274 @@ namespace
 
 		std::printf("  [PASS] Suite 46: Bottom-Right Cemu OSD Stacking, BrawlOnline Peer-Wait OSD, Post-Match Telemetry & Chat Feedback\n");
 	}
+
+	// Suite 47: Rebecca's 4xM ruleset bugs (#83 offline reset + #95 public room Launcher custom
+	//           ruleset without embedded code/id + rulesets.json path materialization) &
+	//           ProGCC 3.2 online trigger KeyConfig projection parity.
+	void TestV038RebeccaRulesetAndProGccTriggerParity()
+	{
+		namespace fs = std::filesystem;
+
+		// 47a. Exact Launcher `rulesetForServer()` public-room `join-room.json` (NO embedded code/id)
+		//      + metadata-only `rulesets.json` path materialization (Turbo 80% custom ruleset).
+		{
+			const fs::path tmpDir = fs::temp_directory_path() / "4glory_suite47_rebecca_ruleset";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir / "rulesets" / "4xm", ec);
+			{
+				std::ofstream uf(tmpDir / "user.json", std::ios::binary);
+				uf << R"({"uid":"22222222-3333-4444-5555-666666666666","playKey":"pk_suite47_test","connectCode":"DDD#24","displayName":"BZCharon"})";
+			}
+			{
+				std::ofstream idx(tmpDir / "rulesets.json", std::ios::binary | std::ios::trunc);
+				idx << R"({
+					"version": 1,
+					"activeModKey": "4xm",
+					"activeByMod": {
+						"4xm": {
+							"id": "local-5fed5f8c-e16",
+							"code": null,
+							"name": "Practice Buffer",
+							"modKey": "4xm",
+							"source": "local",
+							"path": "rulesets/4xm/local-5fed5f8c-e16.json"
+						}
+					},
+					"entriesByMod": {
+						"4xm": [
+							{
+								"id": "local-5fed5f8c-e16",
+								"code": null,
+								"name": "Practice Buffer",
+								"modKey": "4xm",
+								"source": "local",
+								"path": "rulesets/4xm/local-5fed5f8c-e16.json"
+							},
+							{
+								"id": "local-turbo-4xm",
+								"code": null,
+								"name": "Turbo Custom",
+								"modKey": "4xm",
+								"source": "local",
+								"path": "rulesets/4xm/local-turbo-4xm.json"
+							}
+						]
+					}
+				})";
+			}
+			{
+				std::ofstream f(tmpDir / "rulesets" / "4xm" / "local-5fed5f8c-e16.json", std::ios::binary | std::ios::trunc);
+				f << R"({
+					"format": 1,
+					"name": "Practice Buffer",
+					"version": 0,
+					"by": "",
+					"game": "4xm",
+					"bestOf": 5,
+					"stageChoice": "strike",
+					"strikes": [1, 2, 1],
+					"bans": 2,
+					"dsr": false,
+					"stages": {
+						"starters": [1, 19, 22, 30, 29],
+						"counterpicks": [3, 41, 10, 21, 54],
+						"omegaStages": [3, 41, 10]
+					},
+					"rules": {
+						"style": "time",
+						"stocks": 5,
+						"timeMinutes": 10,
+						"damageRatio": 1.2,
+						"teamAttack": false,
+						"pause": true,
+						"customFighters": false,
+						"handicap": true,
+						"handicapMaxPercent": 30,
+						"itemFrequency": 2,
+						"hazards": true
+					}
+				})";
+			}
+			{
+				std::ofstream f(tmpDir / "rulesets" / "4xm" / "local-turbo-4xm.json", std::ios::binary | std::ios::trunc);
+				f << R"({
+					"format": 1,
+					"name": "Turbo Custom",
+					"version": 0,
+					"by": "",
+					"game": "4xm",
+					"bestOf": 3,
+					"stageChoice": "loser-picks",
+					"strikes": [1, 2, 1],
+					"bans": 1,
+					"dsr": true,
+					"stages": {
+						"starters": [1, 19, 22, 30, 29],
+						"counterpicks": [21]
+					},
+					"rules": {
+						"style": "stock",
+						"stocks": 3,
+						"timeMinutes": 7,
+						"damageRatio": 1.5,
+						"teamAttack": true,
+						"pause": true,
+						"customFighters": false,
+						"handicap": true,
+						"handicapMaxPercent": 80,
+						"itemFrequency": 1,
+						"hazards": false
+					}
+				})";
+			}
+
+			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43113, "https://4glory.gg");
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(
+				smash4_online::plugins::mod_ruleset_v304::kCanonical4xm182Manifests[0]);
+			ForGloryOnline::CoreBackend::SetCurrentSceneName("MenuButtonSequenceScene");
+
+			// 1. Public room create_room with exact Launcher rulesetData (NO embedded code/id).
+			{
+				std::ofstream j(tmpDir / "join-room.json", std::ios::binary | std::ios::trunc);
+				j << R"({
+					"id": "rebecca-pub-1",
+					"kind": "create",
+					"code": "8WQV7C",
+					"public": true,
+					"maxPlayers": 2,
+					"teams": false,
+					"ruleset": "local-5fed5f8c-e16",
+					"rulesetPath": "rulesets/4xm/local-5fed5f8c-e16.json",
+					"rulesetData": {
+						"format": 1,
+						"name": "Practice Buffer",
+						"version": 0,
+						"by": "",
+						"game": "4xm",
+						"bestOf": 5,
+						"stageChoice": "strike",
+						"strikes": [1, 2, 1],
+						"bans": 2,
+						"dsr": false,
+						"stages": {
+							"starters": [1, 19, 22, 30, 29],
+							"counterpicks": [3, 41, 10, 21, 54],
+							"omegaStages": [3, 41, 10]
+						},
+						"rules": {
+							"style": "time",
+							"stocks": 5,
+							"timeMinutes": 10,
+							"damageRatio": 1.2,
+							"teamAttack": false,
+							"pause": true,
+							"customFighters": false,
+							"handicap": true,
+							"handicapMaxPercent": 30,
+							"itemFrequency": 2,
+							"hazards": true
+						}
+					}
+				})";
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(160));
+			ForGloryOnline::CoreBackend::GameAliveBeat();
+			{
+				const auto rs = ForGloryOnline::CoreBackend::GetRoomSnapshot();
+				BFG_CHECK(rs.inRoom && rs.isPublic && rs.visibility == BrawlOnlineCore::RoomVisibility::Public);
+				BFG_CHECK(rs.ruleset.code == "LOCAL-5FED5F8C-E16");
+				BFG_CHECK(rs.ruleset.name == "Practice Buffer");
+				BFG_CHECK(rs.ruleset.bestOf == 5u);
+				BFG_CHECK(rs.ruleset.bans == 2u && !rs.ruleset.dsr);
+				BFG_CHECK(rs.rules.style == 0u); // Time
+				BFG_CHECK(rs.rules.stocks == 5u && rs.rules.timeMinutes == 10u);
+				BFG_CHECK(rs.rules.damageRatio == 12u);
+				BFG_CHECK(!rs.rules.teamAttack && rs.rules.pauseNormal);
+				BFG_CHECK(rs.rules.itemFrequency == 2u && rs.rules.hazards);
+				BFG_CHECK(rs.rules.handicap && rs.rules.handicapMaxPercent == 30u);
+			}
+
+			// 2. Selecting another local ruleset by code/id from metadata-only rulesets.json MUST
+			//    materialize the actual JSON file at `path` (NOT a default-filled stub)!
+			BFG_CHECK(ForGloryOnline::CoreBackend::RoomSetRuleset("LOCAL-TURBO-4XM"));
+			{
+				const auto rs2 = ForGloryOnline::CoreBackend::GetRoomSnapshot();
+				BFG_CHECK(rs2.ruleset.code == "LOCAL-TURBO-4XM");
+				BFG_CHECK(rs2.ruleset.name == "Turbo Custom");
+				BFG_CHECK(rs2.rules.style == 1u && rs2.rules.stocks == 3u && rs2.rules.timeMinutes == 7u);
+				BFG_CHECK(rs2.rules.damageRatio == 15u && rs2.rules.itemFrequency == 1u && rs2.rules.pauseNormal);
+				BFG_CHECK(rs2.rules.handicap && rs2.rules.handicapMaxPercent == 80u);
+			}
+
+			ForGloryOnline::CoreBackend::Shutdown();
+			fs::remove_all(tmpDir, ec);
+		}
+
+		// 47b. ModRulesetPlugin offline 4xM preservation across repeated 0x02FFC038 calls + summary log.
+		{
+			MiniSaveRulesHost host;
+			smash4_online::plugins::ModRulesetPlugin modRuleset(host);
+			BFG_CHECK(modRuleset.resolve_from_host_context());
+			const std::string logLine = modRuleset.format_log_summary();
+			BFG_CHECK(logLine.find("source=builtin:4xm-1.8.2") != std::string::npos);
+			BFG_CHECK(logLine.find("mod=4xm") != std::string::npos);
+			BFG_CHECK(logLine.find("stocks=4") != std::string::npos);
+
+			smash4_online::GuestCallContext ctx{};
+			BFG_CHECK(modRuleset.on_load_rules_and_switches_from_save(ctx) == smash4_online::HookAction::kReturn);
+			BFG_CHECK(modRuleset.apply_count() == 1u);
+
+			// User enables 4xM Input Buffer (Handicap ON) offline; subsequent 0x02FFC038 call MUST preserve it!
+			host.mem().write_u8(smash4_online::guest_layout::kAddrAppState +
+			                    smash4_online::guest_layout::kAppRuleLiveOff +
+			                    smash4_online::guest_layout::kRuleDataHandicapOff,
+			                    smash4_online::guest_layout::kHandicapModeOn);
+			BFG_CHECK(modRuleset.on_load_rules_and_switches_from_save(ctx) == smash4_online::HookAction::kReturn);
+			BFG_CHECK(modRuleset.apply_count() == 1u);
+			BFG_CHECK(host.mem().read_u8(smash4_online::guest_layout::kAddrAppState +
+			                             smash4_online::guest_layout::kAppRuleLiveOff +
+			                             smash4_online::guest_layout::kRuleDataHandicapOff) ==
+			          smash4_online::guest_layout::kHandicapModeOn);
+		}
+
+		// 47c. ProGCC 3.2 / ProController online KeyConfig projection:
+		//      Default ZL (Grab 0x04) must NOT silently become proL (Shield 0x03) when ZL & L are default!
+		{
+			using namespace Smash4Online;
+			auto makeDefaultKc = []() {
+				std::array<uint8_t, 60> kc{};
+				std::copy(kDefaultSmash4KeyConfigGcSlice.begin(), kDefaultSmash4KeyConfigGcSlice.end(), kc.begin());
+				std::copy(kDefaultSmash4KeyConfigProSlice.begin(), kDefaultSmash4KeyConfigProSlice.end(), kc.begin() + 0x21u);
+				kc[0x3Bu] = 0xF0u;
+				return kc;
+			};
+
+			// Case 1: ProGCC 3.2 user customizes ZR=Shield (0x03), R=Grab (0x04), keeps ZL=Grab (default 0x04) & L=Shield (default 0x03).
+			auto kc1 = makeDefaultKc();
+			kc1[0x22u] = 0x04u; // R = Grab
+			kc1[0x24u] = 0x03u; // ZR = Shield
+			BFG_CHECK(ProjectActiveControllerKeyConfigToGc(kc1, LocalPadSource::Vpad));
+			BFG_CHECK(kc1[0x00u] == 0x04u); // GC L <- proZL (Grab 0x04, NOT proL Shield 0x03!)
+			BFG_CHECK(kc1[0x01u] == 0x03u); // GC R <- proZR (Shield 0x03)
+			BFG_CHECK(kc1[0x02u] == 0x04u); // GC Z <- proR (Grab 0x04)
+
+			// Case 2: User customizes L=Jump (0x02) while leaving ZL at default (0x04) -> preserves L-only custom binding.
+			auto kc2 = makeDefaultKc();
+			kc2[0x21u] = 0x02u; // L = Jump
+			BFG_CHECK(ProjectActiveControllerKeyConfigToGc(kc2, LocalPadSource::Vpad));
+			BFG_CHECK(kc2[0x00u] == 0x02u);
+
+			// Case 3: User customizes BOTH L=Jump (0x02) and ZL=Shield (0x03) -> ZL wins as primary trigger.
+			auto kc3 = makeDefaultKc();
+			kc3[0x21u] = 0x02u; // L = Jump
+			kc3[0x23u] = 0x03u; // ZL = Shield
+			BFG_CHECK(ProjectActiveControllerKeyConfigToGc(kc3, LocalPadSource::Vpad));
+			BFG_CHECK(kc3[0x00u] == 0x03u);
+		}
+
+		std::printf("  [PASS] Suite 47: Rebecca 4xM Offline/Public-Room Ruleset & ProGCC 3.2 Trigger KeyConfig Parity\n");
+	}
 } // namespace
 
 int main()
@@ -10743,10 +11011,13 @@ int main()
 		std::printf("[45/46] TestV037MatchEndAuthenticGameTimeDetachAndCompetitiveTimeout...\n");
 		std::fflush(stdout);
 		TestV037MatchEndAuthenticGameTimeDetachAndCompetitiveTimeout();
-		std::printf("[46/46] TestV038BottomRightOsdPeerWaitAndPostMatchTelemetry...\n");
+		std::printf("[46/47] TestV038BottomRightOsdPeerWaitAndPostMatchTelemetry...\n");
 		std::fflush(stdout);
 		TestV038BottomRightOsdPeerWaitAndPostMatchTelemetry();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 46 SUITES PASSED\n");
+		std::printf("[47/47] TestV038RebeccaRulesetAndProGccTriggerParity...\n");
+		std::fflush(stdout);
+		TestV038RebeccaRulesetAndProGccTriggerParity();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 47 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)
