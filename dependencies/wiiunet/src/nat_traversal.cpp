@@ -520,13 +520,25 @@ uint32_t detect_local_ipv4_toward(uint32_t dst_ipv4_be) {
     return local_ip;
 }
 
+bool parse_igd_description_xml_internal(std::string_view xml,
+                                        std::string_view base_url,
+                                        IgdServiceInfo& out,
+                                        bool allow_loopback_test);
+
 bool upnp_discover_igd_internal(IgdServiceInfo& out_service,
                                 std::string& out_lan_ip,
                                 uint32_t timeout_ms,
-                                const std::atomic<bool>* abort_flag) {
+                                const std::atomic<bool>* abort_flag,
+                                bool allow_loopback_test = false,
+                                uint32_t ssdp_dst_ipv4_be = 0u,
+                                uint16_t ssdp_dst_port = 1900u) {
     out_service = IgdServiceInfo{};
     out_lan_ip.clear();
-    if (nat_traversal_env_disabled() || aborted(abort_flag)) return false;
+    if (!allow_loopback_test && nat_traversal_env_disabled()) return false;
+    if (aborted(abort_flag)) return false;
+    if (allow_loopback_test && (!is_loopback_ipv4_addr(ssdp_dst_ipv4_be) || ssdp_dst_port == 0u)) {
+        return false;
+    }
     ensure_wsa();
 
     UdpSock s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -538,7 +550,7 @@ bool upnp_discover_igd_internal(IgdServiceInfo& out_service,
     sockaddr_in local{};
     local.sin_family = AF_INET;
     local.sin_port = 0;
-    local.sin_addr.s_addr = htonl(INADDR_ANY);
+    local.sin_addr.s_addr = allow_loopback_test ? htonl(INADDR_LOOPBACK) : htonl(INADDR_ANY);
     if (bind(s, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) != 0) {
         close_sock(s);
         return false;
@@ -546,15 +558,15 @@ bool upnp_discover_igd_internal(IgdServiceInfo& out_service,
 
     sockaddr_in mcast{};
     mcast.sin_family = AF_INET;
-    mcast.sin_port = htons(1900u);
-    inet_pton(AF_INET, "239.255.255.250", &mcast.sin_addr);
+    if (allow_loopback_test) {
+        mcast.sin_port = htons(ssdp_dst_port);
+        mcast.sin_addr.s_addr = ssdp_dst_ipv4_be;
+    } else {
+        mcast.sin_port = htons(1900u);
+        inet_pton(AF_INET, "239.255.255.250", &mcast.sin_addr);
+    }
 
-    static constexpr std::array<const char*, 3> kTargets = {
-        "urn:schemas-upnp-org:device:InternetGatewayDevice:1",
-        "urn:schemas-upnp-org:device:InternetGatewayDevice:2",
-        "urn:schemas-upnp-org:service:WANIPConnection:1",
-    };
-    for (const char* st : kTargets) {
+    for (const char* st : kUpnpSsdpSearchTargets) {
         if (aborted(abort_flag)) {
             close_sock(s);
             return false;
@@ -565,9 +577,11 @@ bool upnp_discover_igd_internal(IgdServiceInfo& out_service,
     }
 
     uint32_t default_gw_be = 0u;
-    (void)detect_default_gateway_ipv4(default_gw_be);
-    if (!is_allowed_igd_ipv4_addr(default_gw_be)) {
-        default_gw_be = 0u;
+    if (!allow_loopback_test) {
+        (void)detect_default_gateway_ipv4(default_gw_be);
+        if (!is_allowed_igd_ipv4_addr(default_gw_be)) {
+            default_gw_be = 0u;
+        }
     }
 
     const uint64_t deadline_us = steady_now_us() + uint64_t(std::clamp<uint32_t>(timeout_ms, 100u, 3000u)) * 1000ull;
@@ -588,15 +602,19 @@ bool upnp_discover_igd_internal(IgdServiceInfo& out_service,
 
         // Pin SSDP responder to RFC1918 LAN and the detected default gateway subnet.
         const uint32_t sender_ip_be = from.sin_addr.s_addr;
-        if (!is_allowed_igd_ipv4_addr(sender_ip_be)) continue;
-        if (default_gw_be != 0u) {
-            if (sender_ip_be != default_gw_be && !same_ipv4_slash24(sender_ip_be, default_gw_be)) {
-                continue;
-            }
+        if (allow_loopback_test) {
+            if (sender_ip_be != ssdp_dst_ipv4_be || !is_loopback_ipv4_addr(sender_ip_be)) continue;
         } else {
-            const uint32_t local_toward_be = detect_local_ipv4_toward(sender_ip_be);
-            if (local_toward_be == 0u || !same_ipv4_slash24(sender_ip_be, local_toward_be)) {
-                continue;
+            if (!is_allowed_igd_ipv4_addr(sender_ip_be)) continue;
+            if (default_gw_be != 0u) {
+                if (sender_ip_be != default_gw_be && !same_ipv4_slash24(sender_ip_be, default_gw_be)) {
+                    continue;
+                }
+            } else {
+                const uint32_t local_toward_be = detect_local_ipv4_toward(sender_ip_be);
+                if (local_toward_be == 0u || !same_ipv4_slash24(sender_ip_be, local_toward_be)) {
+                    continue;
+                }
             }
         }
 
@@ -623,19 +641,22 @@ bool upnp_discover_igd_internal(IgdServiceInfo& out_service,
 
         std::string xml_http;
         std::string lan_ip;
-        if (!http_exchange_local(loc, get_req, xml_http, &lan_ip, 500u, abort_flag, sender_ip_be, false)) continue;
+        if (!http_exchange_local(loc, get_req, xml_http, &lan_ip, 500u, abort_flag, sender_ip_be, allow_loopback_test)) {
+            continue;
+        }
         if (!is_http_200_response(xml_http)) continue;
         const size_t body_sep = xml_http.find("\r\n\r\n");
         const std::string_view xml_body =
             (body_sep != std::string::npos) ? std::string_view(xml_http).substr(body_sep + 4u)
                                             : std::string_view(xml_http);
         IgdServiceInfo svc{};
-        if (parse_igd_description_xml(xml_body, resp.location, svc)) {
+        if (parse_igd_description_xml_internal(xml_body, resp.location, svc, allow_loopback_test)) {
             ParsedHttpUrl ctrl{};
             uint32_t ctrl_ip_be = 0u;
             if (!parse_http_url(svc.control_url, ctrl) || ctrl.is_ipv6 ||
                 !parse_ipv4_literal_be(ctrl.host, ctrl_ip_be) ||
-                ctrl_ip_be != sender_ip_be || !is_allowed_igd_ipv4_addr(ctrl_ip_be)) {
+                ctrl_ip_be != sender_ip_be ||
+                !(allow_loopback_test ? is_loopback_ipv4_addr(ctrl_ip_be) : is_allowed_igd_ipv4_addr(ctrl_ip_be))) {
                 continue;
             }
             out_service = std::move(svc);
@@ -984,15 +1005,24 @@ bool parse_ssdp_response(std::string_view raw, SsdpResponse& out) {
     return !out.location.empty() && parse_http_url(out.location, parsed);
 }
 
-bool parse_igd_description_xml(std::string_view xml, std::string_view base_url, IgdServiceInfo& out) {
+namespace {
+bool parse_igd_description_xml_internal(std::string_view xml,
+                                        std::string_view base_url,
+                                        IgdServiceInfo& out,
+                                        bool allow_loopback_test) {
     out = IgdServiceInfo{};
     if (xml.empty() || xml.size() > 131072u) return false;
 
     ParsedHttpUrl base_parsed{};
     uint32_t base_ip_be = 0u;
     if (!parse_http_url(base_url, base_parsed) || base_parsed.is_ipv6 ||
-        !parse_ipv4_literal_be(base_parsed.host, base_ip_be) ||
-        !is_allowed_igd_ipv4_addr(base_ip_be)) {
+        !parse_ipv4_literal_be(base_parsed.host, base_ip_be)) {
+        return false;
+    }
+    const bool base_ip_ok = allow_loopback_test
+                                ? (is_allowed_igd_ipv4_addr(base_ip_be) || is_loopback_ipv4_addr(base_ip_be))
+                                : is_allowed_igd_ipv4_addr(base_ip_be);
+    if (!base_ip_ok) {
         return false;
     }
 
@@ -1045,7 +1075,10 @@ bool parse_igd_description_xml(std::string_view xml, std::string_view base_url, 
                 uint32_t ctrl_ip_be = 0u;
                 if (!abs_ctrl.empty() && parse_http_url(abs_ctrl, parsed) && !parsed.is_ipv6 &&
                     parse_ipv4_literal_be(parsed.host, ctrl_ip_be) &&
-                    ctrl_ip_be == base_ip_be && is_allowed_igd_ipv4_addr(ctrl_ip_be) &&
+                    ctrl_ip_be == base_ip_be &&
+                    (allow_loopback_test
+                         ? (is_allowed_igd_ipv4_addr(ctrl_ip_be) || is_loopback_ipv4_addr(ctrl_ip_be))
+                         : is_allowed_igd_ipv4_addr(ctrl_ip_be)) &&
                     rank < best_rank) {
                     best_rank = rank;
                     best_type = stype;
@@ -1060,6 +1093,11 @@ bool parse_igd_description_xml(std::string_view xml, std::string_view base_url, 
     out.service_type = std::move(best_type);
     out.control_url = std::move(best_ctrl);
     return true;
+}
+} // namespace
+
+bool parse_igd_description_xml(std::string_view xml, std::string_view base_url, IgdServiceInfo& out) {
+    return parse_igd_description_xml_internal(xml, base_url, out, /*allow_loopback_test=*/false);
 }
 
 namespace {
@@ -1163,6 +1201,17 @@ bool parse_soap_response(std::string_view http_raw, SoapResponse& out) {
 
 bool upnp_discover_igd(IgdServiceInfo& out_service, std::string& out_lan_ip, uint32_t timeout_ms) {
     return upnp_discover_igd_internal(out_service, out_lan_ip, timeout_ms, nullptr);
+}
+
+bool upnp_discover_igd_for_test(uint32_t ssdp_dst_ipv4_be,
+                                uint16_t ssdp_dst_port,
+                                IgdServiceInfo& out_service,
+                                std::string& out_lan_ip,
+                                uint32_t timeout_ms,
+                                const std::atomic<bool>* abort_flag) {
+    const uint32_t eff_timeout = (timeout_ms == 0u) ? kDefaultUpnpSsdpDiscoveryTimeoutMs : timeout_ms;
+    return upnp_discover_igd_internal(out_service, out_lan_ip, eff_timeout, abort_flag,
+                                      /*allow_loopback_test=*/true, ssdp_dst_ipv4_be, ssdp_dst_port);
 }
 
 bool upnp_add_udp_mapping(const IgdServiceInfo& svc,
@@ -1706,7 +1755,8 @@ void NatPortMapper::start_boot_discovery_async() {
         bool igd_ok = false;
         bool router_has_no_ipv4 = false;
         std::thread upnp_probe([&] {
-            igd_ok = upnp_discover_igd_internal(igd, lan_ip, 750u, &impl_->boot_stop_requested);
+            igd_ok = upnp_discover_igd_internal(igd, lan_ip, kDefaultUpnpSsdpDiscoveryTimeoutMs,
+                                                &impl_->boot_stop_requested);
             if (igd_ok && !impl_->boot_stop_requested.load(std::memory_order_acquire)) {
                 std::string ext_ip;
                 bool empty_or_zero = false;
@@ -1859,7 +1909,8 @@ void NatPortMapper::map_udp_port_async(uint16_t internal_port,
             if (sc.started && !sc.done && !sync_abort()) {
                 // If process-wide boot discovery is actively finishing, wait briefly (abort-aware)
                 // so we reuse its SSDP/gateway result instead of issuing duplicate SSDP broadcasts.
-                const uint64_t wait_deadline = steady_now_us() + 750'000ull;
+                const uint64_t wait_deadline =
+                    steady_now_us() + uint64_t(kDefaultUpnpSsdpDiscoveryTimeoutMs) * 1000ull;
                 while (!sc.done && !sync_abort() && steady_now_us() < wait_deadline) {
                     sc.cv.wait_for(slock, std::chrono::milliseconds(15));
                 }
@@ -1893,7 +1944,11 @@ void NatPortMapper::map_udp_port_async(uint16_t internal_port,
             IgdServiceInfo igd = cached_igd;
             std::string lan_ip = cached_lan_ip;
             if (!have_cached_igd) {
-                if (!upnp_discover_igd_internal(igd, lan_ip, 750u, &impl_->race_abort) || sync_abort()) return;
+                if (!upnp_discover_igd_internal(igd, lan_ip, kDefaultUpnpSsdpDiscoveryTimeoutMs,
+                                                &impl_->race_abort) ||
+                    sync_abort()) {
+                    return;
+                }
             }
             upnp_igd_found.store(true, std::memory_order_release);
             if (have_cached_igd && cached_no_ipv4) {
@@ -2106,16 +2161,30 @@ void NatPortMapper::map_udp_port_with_overrides_async(uint16_t internal_port,
 
         std::thread upnp_branch([&] {
             if (!overrides.enable_upnp || sync_abort()) return;
-            if (!overrides.upnp_service.control_url.empty() && !overrides.upnp_service.service_type.empty()) {
+            IgdServiceInfo igd = overrides.upnp_service;
+            std::string lan_ip = overrides.upnp_lan_ip;
+            if (overrides.upnp_ssdp_port != 0u) {
+                const uint32_t ssdp_ip =
+                    (overrides.upnp_ssdp_ipv4_be != 0u) ? overrides.upnp_ssdp_ipv4_be : htonl(INADDR_LOOPBACK);
+                if (!upnp_discover_igd_internal(igd, lan_ip, kDefaultUpnpSsdpDiscoveryTimeoutMs, &impl_->race_abort,
+                                                /*allow_loopback_test=*/true, ssdp_ip, overrides.upnp_ssdp_port) ||
+                    sync_abort()) {
+                    return;
+                }
+                if (lan_ip.empty() && !overrides.upnp_lan_ip.empty()) {
+                    lan_ip = overrides.upnp_lan_ip;
+                }
+            }
+            if (!igd.control_url.empty() && !igd.service_type.empty()) {
                 upnp_igd_found.store(true, std::memory_order_release);
             }
-            if (!upnp_add_udp_mapping_internal(overrides.upnp_service, overrides.upnp_lan_ip, internal_port, lease_s,
+            if (!upnp_add_udp_mapping_internal(igd, lan_ip, internal_port, lease_s,
                                                "Sm4shNet UDP", op_ms, &impl_->race_abort,
                                                /*allow_loopback_test=*/true)) {
                 if (!sync_abort()) {
                     std::string ext_ip;
                     bool empty_or_zero = false;
-                    if (!upnp_get_external_ip_internal(overrides.upnp_service, ext_ip,
+                    if (!upnp_get_external_ip_internal(igd, ext_ip,
                                                        std::min<uint32_t>(op_ms, 350u), &impl_->race_abort,
                                                        /*allow_loopback_test=*/true, &empty_or_zero) &&
                         empty_or_zero) {
@@ -2133,7 +2202,7 @@ void NatPortMapper::map_udp_port_with_overrides_async(uint16_t internal_port,
             std::string ext_ip;
             bool empty_or_zero = false;
             if (!sync_abort()) {
-                if (upnp_get_external_ip_internal(overrides.upnp_service, ext_ip, op_ms, &impl_->race_abort,
+                if (upnp_get_external_ip_internal(igd, ext_ip, op_ms, &impl_->race_abort,
                                                   /*allow_loopback_test=*/true, &empty_or_zero)) {
                     st.external_ip = ext_ip;
                     in_addr a{};
@@ -2145,12 +2214,12 @@ void NatPortMapper::map_udp_port_with_overrides_async(uint16_t internal_port,
                     upnp_router_has_no_ipv4.store(true, std::memory_order_release);
                 }
             }
-            const ClaimOutcome outcome = try_claim_winner(st, overrides.upnp_service, 0u, 0u, kNatPmpPort);
+            const ClaimOutcome outcome = try_claim_winner(st, igd, 0u, 0u, kNatPmpPort);
             if (outcome == ClaimOutcome::kLostDifferentMapping) {
-                upnp_delete_udp_mapping_internal(overrides.upnp_service, effective_ext_port(st), 150u,
+                upnp_delete_udp_mapping_internal(igd, effective_ext_port(st), 150u,
                                                  &impl_->stop_requested, /*allow_loopback_test=*/true);
             } else if (outcome == ClaimOutcome::kStopped) {
-                upnp_delete_udp_mapping_internal(overrides.upnp_service, effective_ext_port(st), 25u, nullptr,
+                upnp_delete_udp_mapping_internal(igd, effective_ext_port(st), 25u, nullptr,
                                                  /*allow_loopback_test=*/true);
             }
         });
