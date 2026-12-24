@@ -84,7 +84,10 @@ namespace ForGloryOnline::OnlineChatUi
 		float safeY = 0.0f;
 		float safeW = 1280.0f;
 		float safeH = 720.0f;
-		// Optional vertical clearance reserved above top-left Chat (T) (e.g. minimal in-match Ping HUD).
+		// Optional right edge (px) of a top-left telemetry box (e.g. Ping pill) so collapsed
+		// "> Chat (T)" sits cleanly beside it on ONE compact top-left line (exact BrawlOnline layout).
+		float topLeftBoxRightPx = 0.0f;
+		// Optional vertical clearance reserved above expanded Chat (T) so expanded chat never covers Ping.
 		float topOffsetPx = 0.0f;
 		float scale = 1.0f;
 		ImFont* fallbackFont = nullptr;
@@ -114,17 +117,16 @@ namespace ForGloryOnline::OnlineChatUi
 	// Explicitly expand or collapse the chat window (e.g. harness). Thread-safe.
 	void SetForceOpen(bool open) noexcept;
 
-	// Crisp BrawlOnline-parity chat & top-left Ping font pixel height calculator (given gameplay safe
-	// height, OS DPI scale, and player text-size percentage 70..200).
-	// Produces 14px at 720p, ~16.8px at 1080p, ~19.1px at 1440p, capped at 22px at 4K (100% DPI)
-	// so CafeDefaultFont stays crisp and legible without ever becoming oversized or tiny.
+	// Crisp BrawlOnline-parity chat & top-left Ping font pixel height calculator (exact BrawlOnline
+	// OnlineChatUI.cpp formula: clamp(13 * (logicalH / 720)^0.30, 12, 18) * dpi * pct / 100).
+	// Produces 13.0px at 720p, ~14.7px at 1080p, ~16.0px at 1440p, capped at 18.0px at 4K (100% DPI).
 	inline float ComputeChatFontPx(float safeH, float dpiScale, int textSizePercent = 100) noexcept
 	{
-		constexpr float kFontBasePx = 14.0f;
+		constexpr float kFontBasePx = 13.0f;
 		constexpr float kFontBaseHeight = 720.0f;
-		constexpr float kFontGrowth = 0.45f;
-		constexpr float kMinFontPx = 13.5f;
-		constexpr float kMaxFontPx = 22.0f;
+		constexpr float kFontGrowth = 0.30f;
+		constexpr float kMinFontPx = 12.0f;
+		constexpr float kMaxFontPx = 18.0f;
 		const float dpi = (std::isfinite(dpiScale) && dpiScale > 0.0f) ? std::clamp(dpiScale, 0.5f, 4.0f) : 1.0f;
 		const float h = (std::isfinite(safeH) && safeH > 1.0f) ? std::clamp(safeH, 1.0f, 16384.0f) : kFontBaseHeight;
 		const float logicalH = std::max(h / dpi, 1.0f);
@@ -135,8 +137,8 @@ namespace ForGloryOnline::OnlineChatUi
 		return basePx * static_cast<float>(pct) / 100.0f;
 	}
 
-	// Minimal top-left in-match Ping pill height & vertical clearance below it so Chat (T)
-	// stacks cleanly underneath Ping on the left edge with zero overlap.
+	// Minimal top-left in-match Ping pill height (matches collapsed "> Chat (T)" frame height so both
+	// sit flush on one compact top-left row) & vertical clearance below it for expanded Chat (T).
 	inline float ComputeTopLeftPingPillHeight(float safeH, float dpiScale) noexcept
 	{
 		const float sc = (std::isfinite(dpiScale) && dpiScale > 0.0f) ? std::clamp(dpiScale, 0.75f, 3.0f) : 1.0f;
@@ -150,6 +152,10 @@ namespace ForGloryOnline::OnlineChatUi
 		const float sc = (std::isfinite(dpiScale) && dpiScale > 0.0f) ? std::clamp(dpiScale, 0.75f, 3.0f) : 1.0f;
 		return std::floor(ComputeTopLeftPingPillHeight(safeH, sc) + 8.0f * sc + 0.5f);
 	}
+
+	// True when local in-game chat is disabled via FORGLORY_DISABLE_CHAT=1 / DisableChat config.
+	bool IsDisabled() noexcept;
+	void SetDisabledForTest(bool disabled) noexcept;
 
 	// Render interactive Chat (T) window and Quick-Chat compass for this ImGui frame.
 	void Display(const FrameInput& frame);

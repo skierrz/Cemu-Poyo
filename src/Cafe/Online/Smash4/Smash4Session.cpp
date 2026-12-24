@@ -275,6 +275,9 @@ namespace Smash4Online::Detail
 			g_onlineDir = onlineDir;
 		}
 		ForGloryOnline::OnlineChatUi::Configure(onlineDir);
+#if defined(ENABLE_4GLORY_PLUGIN)
+		ForGloryOnline::CoreBackend::SetLocalChatDisabled(ForGloryOnline::OnlineChatUi::IsDisabled());
+#endif
 		BrawlOnlineCore::Init(onlineDir, mmHost, mmPort, accountsUrl, std::move(cb));
 		const auto acc = BrawlOnlineCore::GetAccountInfo();
 		EnsurePersistedPickLoaded(acc.uid);
@@ -368,6 +371,8 @@ namespace Smash4Online::Detail
 	bool HasActiveChatFast() noexcept
 	{
 		if (!g_enabled.load(std::memory_order_relaxed))
+			return false;
+		if (ForGloryOnline::OnlineChatUi::IsDisabled())
 			return false;
 		const State st = g_state.load(std::memory_order_acquire);
 		std::lock_guard lk(g_mtx);

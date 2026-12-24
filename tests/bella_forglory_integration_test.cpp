@@ -8464,19 +8464,19 @@ namespace
 			BFG_CHECK(ForGloryOnline::ResolveShowAdvancedNetStats(true, nullptr));
 			BFG_CHECK(!ForGloryOnline::ResolveShowAdvancedNetStats(true, "0"));
 
-			// BrawlOnline OnlineChatUI crisp readable font scale: 14.0px at 720p, ~16.8px at 1080p, 22px cap at 4K.
+			// Exact BrawlOnline OnlineChatUI font scale: 13.0px at 720p, ~14.7px at 1080p, ~16.0px at 1440p, 18.0px cap at 4K.
 			const float px720 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(720.0f, 1.0f, 100);
 			const float px1080 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(1080.0f, 1.0f, 100);
 			const float px1440 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(1440.0f, 1.0f, 100);
 			const float px4k = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(2160.0f, 1.0f, 100);
-			BFG_CHECK(std::fabs(px720 - 14.0f) < 0.05f);
-			BFG_CHECK(px1080 > 16.4f && px1080 < 17.2f);
-			BFG_CHECK(px1440 > 18.6f && px1440 < 19.6f);
-			BFG_CHECK(std::fabs(px4k - 22.0f) < 0.05f);
+			BFG_CHECK(std::fabs(px720 - 13.0f) < 0.05f);
+			BFG_CHECK(px1080 > 14.4f && px1080 < 15.0f);
+			BFG_CHECK(px1440 > 15.7f && px1440 < 16.3f);
+			BFG_CHECK(std::fabs(px4k - 18.0f) < 0.05f);
 			// Hostile float safety.
 			const float pxHostile = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(
 				std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN(), 100);
-			BFG_CHECK(std::isfinite(pxHostile) && pxHostile >= 13.5f && pxHostile <= 22.0f);
+			BFG_CHECK(std::isfinite(pxHostile) && pxHostile >= 12.0f && pxHostile <= 18.0f);
 		}
 
 		// 5) Jitter-Aware Auto Input Delay (report-63 ora 42-47ms + 18.5ms jitter -> 2f; tired 15ms + 8.2ms -> 1f)
@@ -10098,7 +10098,38 @@ namespace
 			fs::remove_all(tmpDir, ec);
 		}
 
-		std::printf("  [PASS] Suite 46: Bottom-Right Cemu OSD Stacking, BrawlOnline Peer-Wait OSD & Post-Match Telemetry\n");
+		// ---- 7. Disable-Chat peer feedback ("<OpponentName> has chat disabled" grey system line) ----
+		{
+			ForGloryOnline::CoreBackend::SetLocalChatDisabled(true);
+			BFG_CHECK(ForGloryOnline::CoreBackend::IsLocalChatDisabled());
+			ForGloryOnline::CoreBackend::SetLocalChatDisabled(false);
+			BFG_CHECK(!ForGloryOnline::CoreBackend::IsLocalChatDisabled());
+
+			BFG_CHECK(ForGloryOnline::CoreBackend::FormatPeerChatDisabledNotice("Player Two", false) ==
+			          "Player Two has chat disabled");
+			BFG_CHECK(ForGloryOnline::CoreBackend::FormatPeerChatDisabledNotice("Player Two", true) ==
+			          "Opponent has chat disabled");
+			BFG_CHECK(ForGloryOnline::CoreBackend::FormatPeerChatDisabledNotice(" \x07 ", false) ==
+			          "Opponent has chat disabled");
+
+			ForGloryOnline::CoreBackend::ChatLeaveMatchGroup();
+			ForGloryOnline::CoreBackend::OnPeerChatDisabledSignal(1, "Player Two", true);
+			BFG_CHECK(ForGloryOnline::CoreBackend::IsPeerChatDisabled(1));
+			BFG_CHECK(ForGloryOnline::CoreBackend::ChatSend("good games!"));
+			bool changed = false;
+			const auto view = ForGloryOnline::CoreBackend::ChatGetView(0u, changed);
+			BFG_CHECK(changed && view.recentLines.size() >= 2u);
+			const auto& ownLine = view.recentLines[view.recentLines.size() - 2u];
+			const auto& sysLine = view.recentLines[view.recentLines.size() - 1u];
+			BFG_CHECK(ownLine.kind == 1u && ownLine.text == "good games!");
+			BFG_CHECK(sysLine.kind == 2u && sysLine.text == "Player Two has chat disabled");
+
+			// Leaving match group clears peer chatDisabled state so next opponent starts fresh.
+			ForGloryOnline::CoreBackend::ChatLeaveMatchGroup();
+			BFG_CHECK(!ForGloryOnline::CoreBackend::IsPeerChatDisabled(1));
+		}
+
+		std::printf("  [PASS] Suite 46: Bottom-Right Cemu OSD Stacking, BrawlOnline Peer-Wait OSD, Post-Match Telemetry & Chat Feedback\n");
 	}
 } // namespace
 

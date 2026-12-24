@@ -813,7 +813,8 @@ namespace
 
 	// ---- 2. Social / Chat Overlay ----
 	// Full 1:1 BrawlOnline interactive Chat (T) ImGui window + QuickChat 4-way D-pad compass.
-	void RenderInteractiveChat(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4, float dpiScale)
+	void RenderInteractiveChat(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4,
+	                           float dpiScale, float topLeftPingRightPx)
 	{
 		if (s4.codePrompt != Smash4Online::CodePromptKind::None)
 		{
@@ -952,9 +953,10 @@ namespace
 		s_fi.safeY = v.gy;
 		s_fi.safeW = v.gw;
 		s_fi.safeH = v.gh;
-		// Reserve clean top-left vertical slot ABOVE Chat (T) when in-match minimal Ping HUD is visible
-		// so Ping sits at top-left and Chat (T) stacks directly underneath it with zero overlap.
-		const bool showInMatchPing = (s4.state == Smash4Online::State::InMatchRollback && s4.inMatchNet);
+		// BrawlOnline compact single-line top-left layout: collapsed "> Chat (T)" sits cleanly to the
+		// right of the top-left Ping pill on the same row; expanded Chat opens below Ping so Ping stays visible.
+		const bool showInMatchPing = (topLeftPingRightPx > 0.0f);
+		s_fi.topLeftBoxRightPx = showInMatchPing ? topLeftPingRightPx : 0.0f;
 		s_fi.topOffsetPx = showInMatchPing
 			? ForGloryOnline::OnlineChatUi::ComputeTopLeftChatOffsetBelowPing(v.gh, dpiScale)
 			: 0.0f;
@@ -1018,12 +1020,12 @@ namespace
 	}
 
 	// BrawlOnline-parity TOP-LEFT minimal Ping HUD (default: green/yellow/red dot + "XX ms" only,
-	// left-aligned strictly ABOVE Chat (T) with ZERO rollback depth clutter!).
-	// Advanced stats (RB Xf, jitter, delay, route) render ONLY when opt-in FORGLORY_ADVANCED_NET_STATS=1.
-	void RenderInMatchNetPill(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4, float dpiScale)
+	// flush on the same compact top-left line to the left of collapsed "> Chat (T)").
+	// Returns the rendered right edge (px) when visible so collapsed Chat (T) docks cleanly beside it.
+	float RenderInMatchNetPill(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4, float dpiScale)
 	{
 		if (s4.state != Smash4Online::State::InMatchRollback || !s4.inMatchNet)
-			return;
+			return 0.0f;
 
 		const auto& pal = Pal();
 		const std::string pingText = Smash4Online::FormatInMatchPingText(s4.opponentPingMs);
@@ -1097,6 +1099,7 @@ namespace
 			AddShadowText(v.dl, v.tiny, advSz, ImVec2(tx, y0 + (pillH - advSz) * 0.5f),
 				pal.textSecondary, advTail.c_str());
 		}
+		return x0 + pillW;
 	}
 
 	// Native-styled frameless "(Z) Hold to Disconnect" prompt placed directly above the bottom-right
@@ -1775,21 +1778,27 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 
 	const float dpiScale = std::clamp(fontSize / 15.0f, 0.5f, 4.0f);
 
-	// Render Chat (T) first so GetLastRenderedRect() provides exact top-left clearance for Ping HUD.
-	RenderInteractiveChat(v, s4, dpiScale);
+	ImGui::PushFont(v.med);
+
+	// 1. Render top-left minimal Ping telemetry first so collapsed "> Chat (T)" docks beside it on
+	//    one compact top-left line (exact BrawlOnline taskbar-chip layout).
+	const float topLeftPingRightPx = RenderInMatchNetPill(v, s4, dpiScale);
+
+	ImGui::PopFont();
+
+	RenderInteractiveChat(v, s4, dpiScale, topLeftPingRightPx);
 
 	ImGui::PushFont(v.med);
 
-	// 1. Mod-agnostic CSS header fallback (no-op on Vanilla), transient room feedback & paired Hold-Z chrome
+	// 2. Mod-agnostic CSS header fallback (no-op on Vanilla), transient room feedback & paired Hold-Z chrome
 	RenderModSafeZoneHeader(v, s4);
 	RenderRoomRulesToast(v, s4);
 	RenderRoomKickBar(v, s4);
 	RenderPairedHoldZPrompt(v, s4);
 	RenderCssHoldZDisconnectHint(v, s4);
 
-	// 2. Top-left minimal Ping telemetry, BrawlOnline-style in-match HUD player names & bottom-right peer wait OSD
+	// 3. Practice queue pill, BrawlOnline-style in-match HUD player names & bottom-right peer wait OSD
 	RenderPracticeQueuePill(v, s4);
-	RenderInMatchNetPill(v, s4, dpiScale);
 	RenderMatchHudPlayerNames(v, s4);
 	RenderStageSelectCursors(v, s4);
 	RenderNetworkNotices(v, s4);
