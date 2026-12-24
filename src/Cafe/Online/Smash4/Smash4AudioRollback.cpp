@@ -497,6 +497,7 @@ namespace Smash4AudioRollback
 		}
 		g_hasRingStatsAtMatchBegin = false;
 		g_ringStatsAtMatchBegin = AudioLatencyRing::Stats{};
+		Smash4Online::Detail::EmitVulkanShaderMatchSummaryOnce();
 	}
 
 	void OnBeforeRestore(int32_t targetFrame) noexcept

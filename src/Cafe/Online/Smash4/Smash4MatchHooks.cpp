@@ -1,5 +1,6 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 #include "Cafe/Online/Smash4/Smash4AudioRollback.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanShaderObs.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Online/Smash4/Smash4Theme.h"
 #include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h"
@@ -13,6 +14,7 @@ namespace Smash4Online::Detail
 	namespace
 	{
 		std::atomic<uint8_t> g_rememberedLocalPortColor{ 0xFFu };
+		std::atomic<bool> g_vulkanShaderMatchObsArmed{ false };
 
 		bool SyncLivePracticeKeyConfigAndTag(std::array<uint8_t, 60>& kcOut, bool& hasKcOut, std::string& tagOut) noexcept
 		{
@@ -23,6 +25,23 @@ namespace Smash4Online::Detail
 			return true;
 		}
 	} // namespace
+
+	void EmitVulkanShaderMatchSummaryOnce() noexcept
+	{
+		if (!g_vulkanShaderMatchObsArmed.exchange(false, std::memory_order_acq_rel))
+			return;
+		const VulkanShaderObsStats vkObs = VulkanRenderer_SnapshotAndResetMatchStats();
+		cemuLog_log(LogType::Force,
+			"[VulkanShader] Match summary: runtimeShaders={} pipelinesHit={} pipelinesMiss={} pipelinesAsync={} asyncDrawSkips={} syncStalls={} syncTotalUs={} maxCompileUs={}",
+			vkObs.runtimeShadersCompiled,
+			vkObs.pipelinesCacheHit,
+			vkObs.pipelinesCacheMiss,
+			vkObs.pipelinesAsyncCompiled,
+			vkObs.asyncDrawSkips,
+			vkObs.syncCompileStalls,
+			vkObs.syncCompileTotalUs,
+			vkObs.maxCompileUs);
+	}
 
 	void SetRememberedLocalPortColor(uint8_t col) noexcept
 	{
@@ -719,6 +738,8 @@ namespace Smash4Online::Detail
 		}
 		if (g_state.load(std::memory_order_relaxed) == State::LaunchingMatch)
 		{
+			VulkanRenderer_ResetMatchStats();
+			g_vulkanShaderMatchObsArmed.store(true, std::memory_order_release);
 			bool deferToUnpaused = false;
 			bool pauseAllowed = false;
 			bool startNetNow = false;
@@ -941,6 +962,7 @@ namespace Smash4Online::Detail
 			cemuLog_log(LogType::Force, "[Smash4Online] Native LRAS exit: MeleeScene::onExitResult");
 		if (g_state.load(std::memory_order_relaxed) == State::InMatchRollback)
 		{
+			EmitVulkanShaderMatchSummaryOnce();
 			std::lock_guard lk(g_mtx);
 			if (g_abortingToCss.load(std::memory_order_relaxed))
 			{
@@ -968,6 +990,7 @@ namespace Smash4Online::Detail
 			cemuLog_log(LogType::Force, "[Smash4Online] Native LRAS exit: MeleeLocalSequenceScene::State5_ReturnToCSS");
 		if (g_state.load(std::memory_order_relaxed) == State::InMatchRollback)
 		{
+			EmitVulkanShaderMatchSummaryOnce();
 			std::lock_guard lk(g_mtx);
 			if (g_abortingToCss.load(std::memory_order_relaxed))
 			{

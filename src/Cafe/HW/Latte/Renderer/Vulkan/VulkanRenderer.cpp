@@ -908,6 +908,22 @@ VulkanRenderer::~VulkanRenderer()
 	m_pipeline_cache_semaphore.notify();
 	m_pipeline_cache_save_thread.join();
 
+	const VulkanShaderObsStats sessionObs = VulkanRenderer_GetSessionStats();
+	cemuLog_log(LogType::Force,
+		"[VulkanShader] Session summary: runtimeShaders={} pipelinesHit={} pipelinesMiss={} pipelinesAsync={} asyncDrawSkips={} syncStalls={} syncTotalUs={} maxCompileUs={} cacheSaves={} cacheBytes={} cacheSaveMs={} cacheSaveFail={}",
+		sessionObs.runtimeShadersCompiled,
+		sessionObs.pipelinesCacheHit,
+		sessionObs.pipelinesCacheMiss,
+		sessionObs.pipelinesAsyncCompiled,
+		sessionObs.asyncDrawSkips,
+		sessionObs.syncCompileStalls,
+		sessionObs.syncCompileTotalUs,
+		sessionObs.maxCompileUs,
+		sessionObs.pipelineCacheSaves,
+		sessionObs.pipelineCacheLastBytes,
+		sessionObs.pipelineCacheLastSaveMs,
+		sessionObs.pipelineCacheSaveFailures);
+
 	vkDestroyPipelineCache(m_logicalDevice, m_pipeline_cache, nullptr);
 
 	if(!m_backbufferBlitDescriptorSetCache.empty())
@@ -3367,6 +3383,7 @@ void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 		}
 		else if (res == VK_SUCCESS && size > 0 && size != cache_size)
 		{
+			const auto saveStart = std::chrono::steady_clock::now();
 			std::vector<uint8_t> cacheData(size);
 			res = vkGetPipelineCacheData(m_logicalDevice, m_pipeline_cache, &size, cacheData.data());
 			m_pipeline_cache_semaphore.reset();
@@ -3399,11 +3416,22 @@ void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 					}
 					if (!renEc)
 					{
+						const uint64_t elapsedMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+							std::chrono::steady_clock::now() - saveStart).count());
 						cache_size = size;
-						cemuLog_logDebug(LogType::Force, "pipeline cache saved");
+						VulkanShaderObs::RecordPipelineCacheSave(size, elapsedMs);
+						if (shuttingDown || m_destructionRequested.load(std::memory_order_acquire))
+						{
+							cemuLog_log(LogType::Force, "[VulkanShader] Pipeline cache flushed on shutdown: bytes={} elapsedMs={}", size, elapsedMs);
+						}
+						else
+						{
+							cemuLog_logDebug(LogType::Force, "pipeline cache saved");
+						}
 					}
 					else
 					{
+						VulkanShaderObs::RecordPipelineCacheSaveFailure();
 						std::error_code rmEc;
 						fs::remove(tmpFilename, rmEc);
 						cemuLog_log(LogType::Force, "can't replace pipeline cache on disk: {}", renEc.message());
@@ -3411,6 +3439,7 @@ void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 				}
 				else
 				{
+					VulkanShaderObs::RecordPipelineCacheSaveFailure();
 					std::error_code rmEc;
 					fs::remove(tmpFilename, rmEc);
 					cemuLog_log(LogType::Force, "can't write pipeline cache to disk");
@@ -3418,6 +3447,7 @@ void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 			}
 			else if (res != VK_SUCCESS)
 			{
+				VulkanShaderObs::RecordPipelineCacheSaveFailure();
 				cemuLog_log(LogType::Force, "can't retrieve pipeline cache data: 0x{:x}", res);
 			}
 		}
@@ -5477,6 +5507,8 @@ void VKRObjectPipeline::SetPipeline(VkPipeline newPipeline)
 	else if(m_pipeline != VK_NULL_HANDLE && newPipeline == VK_NULL_HANDLE)
 		performanceMonitor.vk.numGraphicPipelines.decrement();
 	m_pipeline = newPipeline;
+	if (newPipeline != VK_NULL_HANDLE)
+		m_asyncCompilePending.store(false, std::memory_order_relaxed);
 }
 
 VKRObjectPipeline::~VKRObjectPipeline()
