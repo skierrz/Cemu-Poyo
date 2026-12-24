@@ -761,9 +761,15 @@ namespace Smash4Online
 
 	bool ShouldForceSyncPipelineCompile() noexcept
 	{
-		// Keep upstream Cemu-Poyo async Vulkan pipeline compilation enabled everywhere
-		// so cold shader caches never block the Latte thread at 0 FPS or cause 30s handshake timeouts.
+		// Keep upstream Cemu-Poyo async Vulkan pipeline compilation enabled across CSS and
+		// gameplay; only compile tiny <=1024x1024 offscreen color RTTs synchronously during
+		// the bounded 2.5s Mii face/HUD bust bake window (FFLInitCharModel{CPU,GPU}Step and
+		// MiiHudBust 0x029C7188) so one-shot Mii portraits and faces never drop draws.
+#if defined(ENABLE_4GLORY_PLUGIN)
+		return ForGloryOnline::Extensions::IsMiiOffscreenBakeWindowActive();
+#else
 		return false;
+#endif
 	}
 
 	const std::vector<StageCatalogEntry>& GetStageCatalog()

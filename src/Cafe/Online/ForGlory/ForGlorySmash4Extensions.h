@@ -312,6 +312,19 @@ namespace ForGloryOnline::Extensions
 	bool ShouldForceDefaultMiiAppearance() noexcept;
 	bool IsMiiMovesetNamesEnabled() noexcept;
 
+	// Bounded one-shot Mii offscreen GPU bake window (2.5s after FFLInitCharModelCPUStep /
+	// FFLInitCharModelGPUStep / MiiHudBust 0x029C7188) so Vulkan compiles tiny <=1024x1024
+	// color RTT pipelines synchronously without ever stalling CSS or main-viewport gameplay.
+	inline constexpr uint64_t kMiiOffscreenBakeWindowMs = 2500u;
+
+	inline constexpr bool IsMiiOffscreenBakeWindowActiveAt(uint64_t nowMs, uint64_t untilMs) noexcept
+	{
+		return untilMs != 0u && nowMs <= untilMs;
+	}
+
+	void NotifyMiiOffscreenBakeActivity() noexcept;
+	bool IsMiiOffscreenBakeWindowActive() noexcept;
+
 	// Pure testable resolver: extracts and sanitizes (64/64 default size + ALL-CAPS name scrub)
 	// a custom Mii Fighter from SaveData using live CSS slot with remembered-slot fallback
 	// (e.g. after PracticeScene or BaseSnapshot restore wipes CSS RAM), falling back cleanly to

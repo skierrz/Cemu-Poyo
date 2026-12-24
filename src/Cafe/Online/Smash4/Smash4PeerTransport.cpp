@@ -262,6 +262,18 @@ namespace Smash4Online::Detail
 	std::vector<std::pair<int, Online::UdpEndpoint>> g_s4cpRemotes;
 	std::chrono::steady_clock::time_point g_s4cpNextSend{};
 	ForGloryOnline::Hygiene::MutualAckTeardownState g_s4cpTeardown{};
+	uint64_t g_s4cpPeerMiiWaitStartMs = 0u;
+	struct S4cpLoggedLocalLock
+	{
+		bool logged = false;
+		uint8_t slot = 0xFFu;
+		uint8_t fighterId = 0xFFu;
+		uint8_t costumeId = 0u;
+		bool hasMii = false;
+		uint8_t hasKeyConfig = 0u;
+		std::string nametag;
+	};
+	S4cpLoggedLocalLock g_s4cpLoggedLocalLock{};
 
 	uint64_t SteadyNowMs() noexcept
 	{
@@ -305,6 +317,11 @@ namespace Smash4Online::Detail
 #endif
 			g_s4cpRemotes.clear();
 			g_s4cpTeardown.Reset(0u, 0u);
+			g_s4cpPeerMiiWaitStartMs = 0u;
+		}
+		{
+			std::lock_guard lk(g_mtx);
+			g_s4cpLoggedLocalLock = {};
 		}
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (relayToClose)
@@ -794,11 +811,15 @@ namespace Smash4Online::Detail
 		pkt.version = 1;
 		bool hasMiiPkt = false;
 		PreMatchMiiPacket miiPkt{};
+		bool logLocalLock = false;
+		std::string logOutTag;
 		{
 			std::lock_guard lk(g_mtx);
 			const bool isRematch = (g_pairedRematchState == PairedRematchState::ActiveOnCss);
 			if (!g_charPickActive && !isRematch)
 				return;
+			if (!g_charPickMyLocked)
+				g_s4cpLoggedLocalLock = {};
 			const int mySlot = std::clamp(g_charPickHandover.localSlot, 0, 7);
 			pkt.slot = static_cast<uint8_t>(mySlot);
 			const auto& ps = g_activeSetup.players[mySlot];
@@ -881,6 +902,35 @@ namespace Smash4Online::Detail
 			ForGloryOnline::Hygiene::PackS4cpNameTagAndKeyConfig(
 				ps.hasKeyConfig, ps.keyConfig, outTag,
 				pkt.hasKeyConfig, pkt.keyConfig, pkt.nametag);
+			if (g_charPickMyLocked)
+			{
+				const bool same = g_s4cpLoggedLocalLock.logged &&
+				                  g_s4cpLoggedLocalLock.slot == pkt.slot &&
+				                  g_s4cpLoggedLocalLock.fighterId == pkt.fighterId &&
+				                  g_s4cpLoggedLocalLock.costumeId == pkt.costumeId &&
+				                  g_s4cpLoggedLocalLock.hasMii == hasMiiPkt &&
+				                  g_s4cpLoggedLocalLock.hasKeyConfig == pkt.hasKeyConfig &&
+				                  g_s4cpLoggedLocalLock.nametag == outTag;
+				if (!same)
+				{
+					g_s4cpLoggedLocalLock.logged = true;
+					g_s4cpLoggedLocalLock.slot = pkt.slot;
+					g_s4cpLoggedLocalLock.fighterId = pkt.fighterId;
+					g_s4cpLoggedLocalLock.costumeId = pkt.costumeId;
+					g_s4cpLoggedLocalLock.hasMii = hasMiiPkt;
+					g_s4cpLoggedLocalLock.hasKeyConfig = pkt.hasKeyConfig;
+					g_s4cpLoggedLocalLock.nametag = outTag;
+					logLocalLock = true;
+					logOutTag = outTag;
+				}
+			}
+		}
+		if (logLocalLock)
+		{
+			cemuLog_log(LogType::Force,
+				"[Smash4S4CP] Local slot={} LOCKED fighter={} costume={} mii={} kc={} tag='{}'",
+				pkt.slot, pkt.fighterId, pkt.costumeId, hasMiiPkt ? 1 : 0,
+				pkt.hasKeyConfig, logOutTag);
 		}
 		std::lock_guard slk(g_s4cpMtx);
 		if (!g_s4cpSock.IsOpen() || g_s4cpRemotes.empty())
@@ -1487,6 +1537,18 @@ namespace Smash4Online::Detail
 								if (smash4_online::decode_custom_mii_sync_wire(
 								        mrx.s4m2, sizeof(mrx.s4m2), rec, g_activeSetup.allowCustomMiiSize))
 								{
+									std::array<uint8_t, 4> rxSpecials{};
+									for (size_t i = 0u; i < 4u; ++i)
+										rxSpecials[i] = (mrx.specials[i] <= 2u) ? mrx.specials[i] : 0u;
+									const bool miiChanged = !g_charPickPeerMii.hasMii ||
+									                        g_charPickPeerMii.miiClass != rec.mii_class ||
+									                        g_charPickPeerMii.miiVoice != rec.voice ||
+									                        g_charPickPeerMii.miiHatId != rec.hat_id ||
+									                        g_charPickPeerMii.miiOutfitId != rec.outfit_id ||
+									                        g_charPickPeerMii.miiFavColor != rec.fav_color ||
+									                        g_charPickPeerMii.miiCustomSize != rec.has_custom_size() ||
+									                        g_charPickPeerMii.miiStoreData != rec.ffl_store_data ||
+									                        g_charPickPeerMii.customSpecials != rxSpecials;
 									g_charPickPeerMii.hasMii = true;
 									g_charPickPeerMii.miiClass = rec.mii_class;
 									g_charPickPeerMii.miiVoice = rec.voice;
@@ -1495,8 +1557,13 @@ namespace Smash4Online::Detail
 									g_charPickPeerMii.miiFavColor = rec.fav_color;
 									g_charPickPeerMii.miiCustomSize = rec.has_custom_size();
 									g_charPickPeerMii.miiStoreData = rec.ffl_store_data;
-									for (size_t i = 0u; i < 4u; ++i)
-										g_charPickPeerMii.customSpecials[i] = (mrx.specials[i] <= 2u) ? mrx.specials[i] : 0u;
+									g_charPickPeerMii.customSpecials = rxSpecials;
+									if (miiChanged)
+									{
+										cemuLog_log(LogType::Force,
+											"[Smash4S4MP] Received peer Mii (S4CP) slot={} class={} hat={} outfit={} fav={} size={}x{}",
+											mrx.slot, rec.mii_class, rec.hat_id, rec.outfit_id, rec.fav_color, rec.height(), rec.weight());
+									}
 								}
 							}
 						}
@@ -1551,6 +1618,12 @@ namespace Smash4Online::Detail
 							g_charPickPeerHasKeyConfig = peerHasKc;
 							g_charPickPeerKeyConfig = peerKc;
 							g_charPickPeerNametag = peerCustomTag;
+							if (!IsMiiUiFighter(rx.fighterId) ||
+							    (g_charPickPeerMii.hasMii &&
+							     g_charPickPeerMii.miiClass != static_cast<uint8_t>(rx.fighterId - 1u)))
+							{
+								ClearPlayerMiiState(g_charPickPeerMii);
+							}
 							if (g_charPickPeerName.empty() && !peerCustomTag.empty())
 								g_charPickPeerName = peerCustomTag;
 							peerChanged = true;
@@ -1569,8 +1642,12 @@ namespace Smash4Online::Detail
 							g_charPickPeerLocked = false;
 							g_charPickPeerFighter = rx.fighterId;
 							g_charPickPeerCostume = rx.costumeId;
+							ClearPlayerMiiState(g_charPickPeerMii);
 							if (wasLocked)
+							{
 								g_s4cpTeardown.armed = false;
+								g_s4cpPeerMiiWaitStartMs = 0u;
+							}
 							peerChanged = true;
 						}
 					}
@@ -1711,7 +1788,37 @@ namespace Smash4Online::Detail
 		if (bothLockedNow)
 		{
 			// S4SK-style mutual-ACK bounded-linger drain so a dropped final lock packet never strands peer.
+			// Also wait up to 450ms (matching S4MS) if the locked peer picked a Mii Fighter (1..3)
+			// whose companion S4MP packet has not yet arrived.
 			const uint64_t nowMs = SteadyNowMs();
+			bool waitForPeerMii = false;
+			{
+				bool peerLockedSnap = false;
+				uint8_t peerFidSnap = 0xFFu;
+				bool peerHasMiiSnap = false;
+				uint8_t peerMiiClsSnap = 0u;
+				{
+					std::lock_guard lk(g_mtx);
+					peerLockedSnap = g_charPickPeerLocked;
+					peerFidSnap = g_charPickPeerFighter;
+					peerHasMiiSnap = g_charPickPeerMii.hasMii;
+					peerMiiClsSnap = g_charPickPeerMii.miiClass;
+				}
+				std::lock_guard slk(g_s4cpMtx);
+				if (peerLockedSnap && IsMiiUiFighter(peerFidSnap) &&
+				    !(peerHasMiiSnap && peerMiiClsSnap == static_cast<uint8_t>(peerFidSnap - 1u)))
+				{
+					if (g_s4cpPeerMiiWaitStartMs == 0u)
+						g_s4cpPeerMiiWaitStartMs = nowMs;
+					const uint64_t elapsed = (nowMs >= g_s4cpPeerMiiWaitStartMs) ? (nowMs - g_s4cpPeerMiiWaitStartMs) : 0u;
+					waitForPeerMii = ShouldWaitForS4cpPeerMii(
+						peerLockedSnap, peerFidSnap, peerHasMiiSnap, peerMiiClsSnap, elapsed);
+				}
+				else
+				{
+					g_s4cpPeerMiiWaitStartMs = 0u;
+				}
+			}
 			bool shouldResend = false;
 			bool drainComplete = false;
 			bool ackedByPeer = false;
@@ -1720,7 +1827,7 @@ namespace Smash4Online::Detail
 				if (!g_s4cpTeardown.armed)
 					g_s4cpTeardown.Arm(nowMs);
 				shouldResend = g_s4cpTeardown.ShouldSend(nowMs);
-				drainComplete = g_s4cpTeardown.ShouldComplete(nowMs);
+				drainComplete = !waitForPeerMii && g_s4cpTeardown.ShouldComplete(nowMs);
 				ackedByPeer = g_s4cpTeardown.AllPeersAckedUs();
 			}
 			if (shouldResend)

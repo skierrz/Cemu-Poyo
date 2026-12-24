@@ -600,6 +600,25 @@ namespace Smash4Online
 	bool IsActiveMatchPauseEnabled() noexcept;
 	bool IsOnlineSessionActive() noexcept;
 	bool ShouldForceSyncPipelineCompile() noexcept;
+
+	// Pure S4CP peer Mii sync hold predicate: when a locked peer picked a Mii Fighter (1..3)
+	// in S4CP (stay-paired rematch or Ranked char-pick), wait up to graceMs (450ms, matching S4MS)
+	// for the companion S4MP packet with matching mii_class before advancing to match launch.
+	inline constexpr uint64_t kS4cpPeerMiiGraceMs = 450u;
+	inline constexpr bool ShouldWaitForS4cpPeerMii(bool peerLocked,
+	                                               uint8_t peerFighterId,
+	                                               bool peerHasMii,
+	                                               uint8_t peerMiiClass,
+	                                               uint64_t waitElapsedMs,
+	                                               uint64_t graceMs = kS4cpPeerMiiGraceMs) noexcept
+	{
+		if (!peerLocked || peerFighterId < 1u || peerFighterId > 3u)
+			return false;
+		const uint8_t expectedClass = static_cast<uint8_t>(peerFighterId - 1u);
+		if (peerHasMii && peerMiiClass == expectedClass)
+			return false;
+		return waitElapsedMs < graceMs;
+	}
 	State GetState();
 	MatchLifecyclePhase GetMatchLifecyclePhase() noexcept;
 	const char* StateToString(State s);

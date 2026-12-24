@@ -35,6 +35,7 @@ namespace fs = std::filesystem;
 #include "smash4_online/host.h"
 #include "smash4_online/matchmaking_client.h"
 #include "smash4_online/mii_sync.h"
+#include "smash4_online/mii_trophy_ffl.h"
 #include "smash4_online/nametag_filter.h"
 #include "smash4_online/plugins/mod_ruleset_plugin.h"
 #include "smash4_online/replay_format.h"
@@ -9649,6 +9650,68 @@ namespace
 
 		std::printf("  [PASS] Suite 42: #80 Custom Mii Size Mod-Ruleset Policy, S4RM Flags & S4M2 Parity\n");
 	}
+
+	void TestV037MiiHudBakeWindowAndS4cpMiiSyncParity()
+	{
+		// 43a. Mii offscreen GPU bake window (bounded 2.5s window triggered by FFLInitCharModel{CPU,GPU}Step
+		//      or MiiHudBust 0x029C7188 for BOTH native nn_ffl and MiiTrophyFFL).
+		{
+			using ForGloryOnline::Extensions::IsMiiOffscreenBakeWindowActiveAt;
+			using ForGloryOnline::Extensions::kMiiOffscreenBakeWindowMs;
+			BFG_CHECK(kMiiOffscreenBakeWindowMs == 2500u);
+			BFG_CHECK(!IsMiiOffscreenBakeWindowActiveAt(1000u, 0u));
+			BFG_CHECK(IsMiiOffscreenBakeWindowActiveAt(1000u, 3500u));
+			BFG_CHECK(IsMiiOffscreenBakeWindowActiveAt(3500u, 3500u));
+			BFG_CHECK(!IsMiiOffscreenBakeWindowActiveAt(3501u, 3500u));
+		}
+
+		// 43b. Vulkan offscreen Mii RTT extent filter: includes FFL Mask/Faceline (128..1024) & MiiHudBust,
+		//      strictly excludes TV (1280x720 / 1920x1080), DRC (854x480), Splatoon (1600x1600), and shadow maps.
+		{
+			using smash4_online::mii_trophy::is_mii_offscreen_bake_target;
+			using smash4_online::mii_trophy::kSigMiiHudBust;
+			using smash4_online::mii_trophy::kVaMiiHudBust;
+			BFG_CHECK(kVaMiiHudBust == 0x029C7188u);
+			BFG_CHECK(kSigMiiHudBust[0] == 0x9421FEF0u && kSigMiiHudBust[2] == 0x7C0802A6u);
+			BFG_CHECK(is_mii_offscreen_bake_target(128u, 128u, 1u));
+			BFG_CHECK(is_mii_offscreen_bake_target(256u, 256u, 1u));
+			BFG_CHECK(is_mii_offscreen_bake_target(512u, 512u, 1u));
+			BFG_CHECK(is_mii_offscreen_bake_target(1024u, 1024u, 1u));
+			BFG_CHECK(!is_mii_offscreen_bake_target(1280u, 720u, 1u));
+			BFG_CHECK(!is_mii_offscreen_bake_target(1920u, 1080u, 1u));
+			BFG_CHECK(!is_mii_offscreen_bake_target(854u, 480u, 1u));
+			BFG_CHECK(!is_mii_offscreen_bake_target(1600u, 1600u, 1u));
+			BFG_CHECK(!is_mii_offscreen_bake_target(512u, 512u, 0u));
+		}
+
+		// 43c. S4CP peer Mii (S4MP) sync grace hold on stay-paired rematches & Ranked char-pick:
+		//      non-Mii never waits; Mii waits until matching class S4MP arrives or 450ms grace expires.
+		{
+			using Smash4Online::kS4cpPeerMiiGraceMs;
+			using Smash4Online::ShouldWaitForS4cpPeerMii;
+			BFG_CHECK(kS4cpPeerMiiGraceMs == 450u);
+			// Unlocked or non-Mii fighter never waits.
+			BFG_CHECK(!ShouldWaitForS4cpPeerMii(false, 1u, false, 0u, 0u));
+			BFG_CHECK(!ShouldWaitForS4cpPeerMii(true, 19u, false, 0u, 0u));
+			BFG_CHECK(!ShouldWaitForS4cpPeerMii(true, 0xFFu, false, 0u, 0u));
+			// Locked Mii Brawler (1 -> class 0), Swordfighter (2 -> class 1), Gunner (3 -> class 2):
+			for (uint8_t fid = 1u; fid <= 3u; ++fid)
+			{
+				const uint8_t cls = static_cast<uint8_t>(fid - 1u);
+				const uint8_t wrongCls = static_cast<uint8_t>((cls + 1u) % 3u);
+				// Missing S4MP -> waits inside [0, 450ms), stops at 450ms.
+				BFG_CHECK(ShouldWaitForS4cpPeerMii(true, fid, false, 0u, 0u));
+				BFG_CHECK(ShouldWaitForS4cpPeerMii(true, fid, false, 0u, 449u));
+				BFG_CHECK(!ShouldWaitForS4cpPeerMii(true, fid, false, 0u, 450u));
+				// Stale/mismatched Mii class from prior pick -> still waits!
+				BFG_CHECK(ShouldWaitForS4cpPeerMii(true, fid, true, wrongCls, 100u));
+				// Matching S4MP arrived -> releases immediately!
+				BFG_CHECK(!ShouldWaitForS4cpPeerMii(true, fid, true, cls, 0u));
+			}
+		}
+
+		std::printf("  [PASS] Suite 43: #93 Mii Offscreen Bake Window, RTT Filter & S4CP Peer Mii Sync Parity\n");
+	}
 } // namespace
 
 int main()
@@ -9778,10 +9841,13 @@ int main()
 		std::printf("[41/42] TestV037CssReenterMode35GenerationGuard...\n");
 		std::fflush(stdout);
 		TestV037CssReenterMode35GenerationGuard();
-		std::printf("[42/42] TestV037CustomMiiSizeModRulesetAndSetupKeyParity...\n");
+		std::printf("[42/43] TestV037CustomMiiSizeModRulesetAndSetupKeyParity...\n");
 		std::fflush(stdout);
 		TestV037CustomMiiSizeModRulesetAndSetupKeyParity();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 42 SUITES PASSED\n");
+		std::printf("[43/43] TestV037MiiHudBakeWindowAndS4cpMiiSyncParity...\n");
+		std::fflush(stdout);
+		TestV037MiiHudBakeWindowAndS4cpMiiSyncParity();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 43 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)
