@@ -1663,6 +1663,371 @@ void TestSmash4RollbackFreeAudio1600Rollbacks()
 		static_cast<double>(hostRing.GetStats().peakBufferedFrames) * 1000.0 / static_cast<double>(kRate));
 }
 
+void TestNuscPlayRegisterAbiAndScratchWriteback()
+{
+	using namespace Smash4AudioRollback;
+	constexpr size_t kGuestSpan = 0x10600000u;
+	uint8_t* guestRam = static_cast<uint8_t*>(std::calloc(1, kGuestSpan));
+	CHECK(guestRam != nullptr);
+	if (!guestRam)
+		return;
+	auto memValid = [](uint32_t addr, uint32_t size, void*) noexcept -> bool {
+		return static_cast<uint64_t>(addr) + static_cast<uint64_t>(size) <= kGuestSpan;
+	};
+
+	constexpr uint32_t kSessionGen = 0x23u;
+	constexpr uint32_t kHeapBase = 0x10580000u;
+	constexpr uint32_t kHeapSize = 0x00040000u;
+	constexpr uint32_t kMainThreadVa = 0x10100000u;
+	constexpr uint32_t kBankObj = 0x10581000u;
+	constexpr uint32_t kSfxObj1 = 0x10582000u;
+	constexpr uint32_t kSfxObj2 = 0x10582080u;
+	constexpr uint32_t kBankHandleVa = 0x10200000u;
+	constexpr uint32_t kParamsHandleVa = 0x10200020u;
+	constexpr uint32_t kCallerOutHandleVa = 0x10200040u;
+	constexpr uint32_t kPlayScratchVa = 0x105F0000u;
+
+	guestRam[V304::kNusInitializedVa] = 1u;
+	WriteBe32(guestRam, V304::kNusSessionGenVa, kSessionGen);
+	WriteBe32(guestRam, V304::kNusHeapBaseVa, kHeapBase);
+	WriteBe32(guestRam, V304::kNusHeapSizeVa, kHeapSize);
+	PrepareTempSoundHandle(guestRam, kBankHandleVa, kBankObj, kSessionGen);
+	WriteBe32(guestRam, kSfxObj1 + V304::kNusObjRefCountOff, 2u);
+	WriteBe32(guestRam, kSfxObj2 + V304::kNusObjRefCountOff, 2u);
+
+	// 1. Verify USA v304 nusc::Bank::Play (0x03672300) register layout:
+	//    r3 = bank_handle, r4 = sound_id, r5 = out_handle (0 => write playScratchVa to r5, NOT r3!)
+	uint32_t playGpr[8]{};
+	playGpr[3] = kBankHandleVa;
+	playGpr[4] = 0x00001234u;
+	playGpr[5] = 0u;
+	playGpr[6] = 0xDEADBEEFu;
+	const PlayCallArgs playArgs = DecodePlayCallArgs(playGpr, /*isPlayEx=*/false);
+	CHECK(playArgs.bankHandle == kBankHandleVa);
+	CHECK(playArgs.soundId == 0x00001234u);
+	CHECK(playArgs.paramsHandle == 0u);
+	CHECK(playArgs.outHandle == 0u);
+	CHECK(playArgs.outHandleGprIndex == 5u);
+
+	PrepareTempSoundHandle(guestRam, kPlayScratchVa, 0u, 0u);
+	CHECK(ReadBe32(guestRam, kPlayScratchVa + 0u) == 0u);
+	CHECK(ReadBe32(guestRam, kPlayScratchVa + 4u) == 0u);
+	CHECK(ReadBe32(guestRam, kPlayScratchVa + 8u) == V304::kNusHandleMagic);
+	CHECK(ReadBe32(guestRam, kPlayScratchVa + 12u) == 0u);
+	playGpr[playArgs.outHandleGprIndex] = kPlayScratchVa;
+	CHECK(playGpr[3] == kBankHandleVa); // bank_handle MUST stay intact in r3!
+	CHECK(playGpr[5] == kPlayScratchVa);
+
+	// 2. Verify USA v304 nusc::Bank::PlayEx (0x036723E8) register layout:
+	//    r3 = bank_handle, r4 = sound_id, r5 = params_handle, r6 = out_handle (0 => write playScratchVa to r6!)
+	uint32_t playExGpr[8]{};
+	playExGpr[3] = kBankHandleVa;
+	playExGpr[4] = 0x00005678u;
+	playExGpr[5] = kParamsHandleVa;
+	playExGpr[6] = 0u;
+	const PlayCallArgs playExArgs = DecodePlayCallArgs(playExGpr, /*isPlayEx=*/true);
+	CHECK(playExArgs.bankHandle == kBankHandleVa);
+	CHECK(playExArgs.soundId == 0x00005678u);
+	CHECK(playExArgs.paramsHandle == kParamsHandleVa);
+	CHECK(playExArgs.outHandle == 0u);
+	CHECK(playExArgs.outHandleGprIndex == 6u);
+	playExGpr[playExArgs.outHandleGprIndex] = kPlayScratchVa;
+	CHECK(playExGpr[3] == kBankHandleVa);
+	CHECK(playExGpr[5] == kParamsHandleVa);
+	CHECK(playExGpr[6] == kPlayScratchVa);
+
+	// 3. Drive Core through decoded Play (outHandle=0 via scratch) + PlayEx (caller outHandle) + resim reattach
+	Core core;
+	core.SetHooksVerified(true);
+	CHECK(core.BeginMatch(guestRam, memValid, nullptr, true, false, true, 0u));
+	core.BeginFrame(0, false);
+
+	const PlayDecision dPlay = core.OnPlayBegin(
+		guestRam, memValid, nullptr,
+		playArgs.bankHandle, playArgs.soundId, false, playArgs.paramsHandle, kMainThreadVa, false);
+	CHECK(!dPlay.skipTracking && dPlay.bankValid && dPlay.bankObj == kBankObj && !dPlay.matchedExisting);
+	PrepareTempSoundHandle(guestRam, kPlayScratchVa, kSfxObj1, kSessionGen);
+	core.OnPlayAfterOrig(guestRam, memValid, nullptr, 0u, dPlay, playArgs.soundId, kPlayScratchVa);
+
+	// PlayEx with null params MUST early-skip tracking (matches 0x0367241C null-params early return)
+	uint32_t nullParamsGpr[8]{};
+	nullParamsGpr[3] = kBankHandleVa;
+	nullParamsGpr[4] = 0x00009999u;
+	nullParamsGpr[5] = 0u;
+	nullParamsGpr[6] = kCallerOutHandleVa;
+	const PlayCallArgs nullParamsArgs = DecodePlayCallArgs(nullParamsGpr, true);
+	const PlayDecision dNullParams = core.OnPlayBegin(
+		guestRam, memValid, nullptr,
+		nullParamsArgs.bankHandle, nullParamsArgs.soundId, true, nullParamsArgs.paramsHandle, kMainThreadVa, false);
+	CHECK(dNullParams.skipTracking);
+
+	// PlayEx with valid params and caller outHandle
+	uint32_t playExBoundGpr[8]{};
+	playExBoundGpr[3] = kBankHandleVa;
+	playExBoundGpr[4] = 0x00005678u;
+	playExBoundGpr[5] = kParamsHandleVa;
+	playExBoundGpr[6] = kCallerOutHandleVa;
+	const PlayCallArgs playExBoundArgs = DecodePlayCallArgs(playExBoundGpr, true);
+	const PlayDecision dPlayEx = core.OnPlayBegin(
+		guestRam, memValid, nullptr,
+		playExBoundArgs.bankHandle, playExBoundArgs.soundId, true, playExBoundArgs.paramsHandle, kMainThreadVa, false);
+	CHECK(!dPlayEx.skipTracking && dPlayEx.bankValid && dPlayEx.bankObj == kBankObj && !dPlayEx.matchedExisting);
+	PrepareTempSoundHandle(guestRam, kCallerOutHandleVa, kSfxObj2, kSessionGen);
+	core.OnPlayAfterOrig(guestRam, memValid, nullptr, 0u, dPlayEx, playExBoundArgs.soundId, kCallerOutHandleVa);
+	core.EndFrame(guestRam, memValid, nullptr, 0, false);
+
+	// Roll back to frame 0 and resim: both Play and PlayEx MUST re-attach without duplicate play!
+	core.BeforeRestore(guestRam, memValid, nullptr, 0);
+	core.BeginFrame(0, true);
+	const PlayDecision dPlayResim = core.OnPlayBegin(
+		guestRam, memValid, nullptr,
+		playArgs.bankHandle, playArgs.soundId, false, playArgs.paramsHandle, kMainThreadVa, false);
+	CHECK(!dPlayResim.skipTracking && dPlayResim.matchedExisting && dPlayResim.matchedObj == kSfxObj1);
+	const PlayDecision dPlayExResim = core.OnPlayBegin(
+		guestRam, memValid, nullptr,
+		playExBoundArgs.bankHandle, playExBoundArgs.soundId, true, playExBoundArgs.paramsHandle, kMainThreadVa, false);
+	CHECK(!dPlayExResim.skipTracking && dPlayExResim.matchedExisting && dPlayExResim.matchedObj == kSfxObj2);
+	core.EndFrame(guestRam, memValid, nullptr, 0, true);
+	core.ConfirmFrame(guestRam, memValid, nullptr, 0);
+	core.EndMatch(guestRam, memValid, nullptr);
+
+	const Stats st = core.GetStats();
+	CHECK(st.playsRecorded == 2u);
+	CHECK(st.reattachedSfx == 2u);
+	CHECK(st.pinsActive == 0u);
+	CHECK(st.pinsAcquired == st.pinsReleased);
+	CHECK(ReadBe32(guestRam, kSfxObj1 + V304::kNusObjRefCountOff) == 2u);
+	CHECK(ReadBe32(guestRam, kSfxObj2 + V304::kNusObjRefCountOff) == 2u);
+	std::free(guestRam);
+	REACHED("nusc_play_register_abi_and_scratch");
+	std::printf("  [PASS] nusc::Bank::Play/PlayEx USA v304 register ABI & playScratchVa writeback (plays=%llu reattach=%llu pins=%llu/%llu/0)\n",
+		static_cast<unsigned long long>(st.playsRecorded),
+		static_cast<unsigned long long>(st.reattachedSfx),
+		static_cast<unsigned long long>(st.pinsAcquired),
+		static_cast<unsigned long long>(st.pinsReleased));
+}
+
+void TestBgmSpeculativeStopDeferralAndClassification()
+{
+	using namespace Smash4AudioRollback;
+	constexpr size_t kGuestSpan = 0x10600000u;
+	uint8_t* guestRam = static_cast<uint8_t*>(std::calloc(1, kGuestSpan));
+	CHECK(guestRam != nullptr);
+	if (!guestRam)
+		return;
+	auto memValid = [](uint32_t addr, uint32_t size, void*) noexcept -> bool {
+		return static_cast<uint64_t>(addr) + static_cast<uint64_t>(size) <= kGuestSpan;
+	};
+
+	constexpr uint32_t kSessionGen = 0x37u;
+	constexpr uint32_t kHeapBase = 0x10580000u;
+	constexpr uint32_t kHeapSize = 0x00040000u;
+	constexpr uint32_t kMainThreadVa = 0x10100000u;
+	constexpr uint32_t kBgmMgrVa = 0x10210000u;
+	constexpr uint32_t kBgmBankObj = 0x10581000u;
+	constexpr uint32_t kPreMatchBgmVoiceObj = 0x10582000u;
+	constexpr uint32_t kSecondaryBgmVoiceObj = 0x10582080u;
+	constexpr uint32_t kAsyncBgmVoiceObj = 0x10582100u;
+	constexpr uint32_t kSfxBankObj = 0x10581200u;
+	constexpr uint32_t kSfxVoiceObj = 0x10582200u;
+	constexpr uint32_t kBgmBankImplVa = 0x10200000u;
+	constexpr uint32_t kBgmBankHandleVa = kBgmBankImplVa + V304::kAppNusBankImplHandleOff;
+	constexpr uint32_t kSfxBankHandleVa = 0x10200100u;
+	constexpr uint32_t kPreMatchBgmHandleVa = 0x10200200u;
+	constexpr uint32_t kSecondaryBgmHandleVa = 0x10200220u;
+	constexpr uint32_t kAsyncBgmHandleVa = 0x10200240u;
+	constexpr uint32_t kSfxHandleVa = 0x10200260u;
+
+	guestRam[V304::kNusInitializedVa] = 1u;
+	WriteBe32(guestRam, V304::kNusSessionGenVa, kSessionGen);
+	WriteBe32(guestRam, V304::kNusHeapBaseVa, kHeapBase);
+	WriteBe32(guestRam, V304::kNusHeapSizeVa, kHeapSize);
+
+	// Populate synthetic app::Bgm (slot 0 holds loaded BGM bank; +0x1370 holds live pre-match BGM SoundHandle)
+	guestRam[kBgmBankImplVa + V304::kAppNusBankImplLoadedFlagOff] = 1u;
+	PrepareTempSoundHandle(guestRam, kBgmBankHandleVa, kBgmBankObj, kSessionGen);
+	PrepareTempSoundHandle(guestRam, kSfxBankHandleVa, kSfxBankObj, kSessionGen);
+	WriteBe32(guestRam, kBgmMgrVa + V304::kAppBgmBankArrayOff + 4u, kBgmBankImplVa);
+	WriteBe32(guestRam, kBgmMgrVa + V304::kAppBgmBankArrayOff + 8u, 0u); // loaded slot id != -1
+	for (uint32_t i = 1u; i < V304::kAppBgmBankSlotCount; ++i)
+		WriteBe32(guestRam, kBgmMgrVa + V304::kAppBgmBankArrayOff + i * V304::kAppBgmBankSlotStride + 8u, 0xFFFFFFFFu);
+
+	PrepareTempSoundHandle(guestRam, kBgmMgrVa + V304::kAppBgmCurrentHandleOff, kPreMatchBgmVoiceObj, kSessionGen);
+	PrepareTempSoundHandle(guestRam, kPreMatchBgmHandleVa, kPreMatchBgmVoiceObj, kSessionGen);
+	PrepareTempSoundHandle(guestRam, kSecondaryBgmHandleVa, kSecondaryBgmVoiceObj, kSessionGen);
+	PrepareTempSoundHandle(guestRam, kAsyncBgmHandleVa, kAsyncBgmVoiceObj, kSessionGen);
+	PrepareTempSoundHandle(guestRam, kSfxHandleVa, kSfxVoiceObj, kSessionGen);
+
+	WriteBe32(guestRam, kPreMatchBgmVoiceObj + V304::kNusObjRefCountOff, 2u);
+	WriteBe32(guestRam, kSecondaryBgmVoiceObj + V304::kNusObjRefCountOff, 2u);
+	WriteBe32(guestRam, kAsyncBgmVoiceObj + V304::kNusObjRefCountOff, 2u);
+	WriteBe32(guestRam, kSfxVoiceObj + V304::kNusObjRefCountOff, 2u);
+
+	// 1. Pre-match BGM starts BEFORE BeginMatch (during stage loading while Core is inactive!)
+	Core core;
+	core.SetHooksVerified(true);
+	CHECK(!core.IsActiveFast());
+	core.ObserveBgmManager(guestRam, memValid, nullptr, kBgmMgrVa);
+	core.ObservePreMatchBgmPlay(guestRam, memValid, nullptr, kBgmBankHandleVa, kPreMatchBgmHandleVa);
+
+	// Arm match - pre-match BGM bank & voice MUST survive BeginMatch!
+	CHECK(core.BeginMatch(guestRam, memValid, nullptr, true, false, true, 0u));
+
+	// 2. Speculative frame 10: mispredicted last-stock KO calls Stop(fade=500) + KeyOff(fade=250) on pre-match BGM!
+	//    Regular SFX Stop on same speculative frame still runs immediately.
+	core.BeginFrame(10, false);
+	CHECK(core.EvaluateStopOrKeyOff(guestRam, memValid, nullptr, kPreMatchBgmHandleVa, 500u, false, false, kMainThreadVa) ==
+	      StopAction::DeferUntilConfirm);
+	CHECK(core.EvaluateStopOrKeyOff(guestRam, memValid, nullptr, kPreMatchBgmHandleVa, 250u, true, false, kMainThreadVa) ==
+	      StopAction::DeferUntilConfirm);
+	// Duplicate Stop on same unconfirmed BGM must stay deferred without acquiring a second pin
+	CHECK(core.EvaluateStopOrKeyOff(guestRam, memValid, nullptr, kPreMatchBgmHandleVa, 500u, false, false, kMainThreadVa) ==
+	      StopAction::DeferUntilConfirm);
+	// Non-BGM SFX Stop still executes immediately
+	CHECK(core.EvaluateStopOrKeyOff(guestRam, memValid, nullptr, kSfxHandleVa, 0u, false, false, kMainThreadVa) ==
+	      StopAction::AllowImmediate);
+	CHECK(core.PendingStopCount() == 0u); // Nothing dispatched to guest yet!
+	core.EndFrame(guestRam, memValid, nullptr, 10, false);
+
+	// Rollback to frame 8 (fighter survived!): deferred BGM Stop/KeyOff MUST cancel and release pins!
+	core.BeforeRestore(guestRam, memValid, nullptr, 8);
+	CHECK(core.PendingStopCount() == 0u);
+	CHECK(ReadBe32(guestRam, kPreMatchBgmVoiceObj + V304::kNusObjRefCountOff) == 2u);
+	// Confirm up to frame 12: nothing should fire because the speculative stops were cancelled!
+	core.ConfirmFrame(guestRam, memValid, nullptr, 12);
+	CHECK(core.PendingStopCount() == 0u);
+	REACHED("bgm_speculative_stop_cancelled_on_rollback");
+
+	// 3. Secondary-entry mid-match BGM (isBgmContext=false, on known BGM bank) MUST be classified as BGM
+	//    and NEVER stopped by EndFrame if rolled back & unmatched on resim!
+	core.BeginFrame(20, false);
+	const PlayDecision dSecBgm = core.OnPlayBegin(
+		guestRam, memValid, nullptr, kBgmBankHandleVa, 0x9002u, false, 0u, kMainThreadVa, /*isBgmContext=*/false);
+	CHECK(!dSecBgm.skipTracking && dSecBgm.bankValid && dSecBgm.isBgm);
+	core.OnPlayAfterOrig(guestRam, memValid, nullptr, 0u, dSecBgm, 0x9002u, kSecondaryBgmHandleVa);
+	core.EndFrame(guestRam, memValid, nullptr, 20, false);
+
+	core.BeforeRestore(guestRam, memValid, nullptr, 20);
+	core.BeginFrame(20, true);
+	// Resim does NOT re-call Play on frame 20 -> EndFrame MUST preserve secondary BGM (0 stops)!
+	core.EndFrame(guestRam, memValid, nullptr, 20, true);
+	CHECK(core.PendingStopCount() == 0u);
+	REACHED("bgm_secondary_entry_protected");
+
+	// 4. Async/excluded-thread BGM play (e.g. NusDevice thread) on a BGM bank:
+	//    skipTracking=true (never in m_history) + observeExcludedBgm=true -> Stop on it is still deferred!
+	core.BeginFrame(25, false);
+	const PlayDecision dAsyncBgm = core.OnPlayBegin(
+		guestRam, memValid, nullptr, kBgmBankHandleVa, 0x9003u, false, 0u, V304::kNusDeviceThreadVa, false);
+	CHECK(dAsyncBgm.skipTracking && dAsyncBgm.observeExcludedBgm && dAsyncBgm.isBgm);
+	core.ObserveBgmSoundHandle(guestRam, memValid, nullptr, kAsyncBgmHandleVa);
+	CHECK(core.EvaluateStopOrKeyOff(guestRam, memValid, nullptr, kAsyncBgmHandleVa, 120u, true, false, kMainThreadVa) ==
+	      StopAction::DeferUntilConfirm);
+	core.EndFrame(guestRam, memValid, nullptr, 25, false);
+	core.BeforeRestore(guestRam, memValid, nullptr, 24);
+	CHECK(core.PendingStopCount() == 0u);
+	REACHED("bgm_async_thread_protected");
+
+	// 5. Speculative BGM bank unload MUST be deferred & cancelled on rollback without stopping BGM!
+	core.BeginFrame(30, false);
+	std::vector<uint32_t> unloadStops;
+	uint32_t unloadGen = 0u;
+	bool deferUnload = false;
+	core.OnBankUnloadBegin(guestRam, memValid, nullptr, kBgmBankImplVa, unloadStops, unloadGen, &deferUnload, false);
+	CHECK(deferUnload);
+	CHECK(unloadStops.empty());
+	core.EndFrame(guestRam, memValid, nullptr, 30, false);
+	core.BeforeRestore(guestRam, memValid, nullptr, 28);
+	// Bank must STILL be recognized as BGM after rolled-back unload!
+	core.BeginFrame(31, false);
+	const PlayDecision dAfterCancel = core.OnPlayBegin(
+		guestRam, memValid, nullptr, kBgmBankHandleVa, 0x9004u, false, 0u, kMainThreadVa, false);
+	CHECK(dAfterCancel.isBgm);
+	core.EndFrame(guestRam, memValid, nullptr, 31, false);
+	REACHED("bgm_speculative_bank_unload_deferred");
+
+	// 6. Legitimate CONFIRMED end-of-match BGM Stop(fade=350) + BGM Bank Unload MUST execute once confirmed!
+	core.BeginFrame(40, false);
+	CHECK(core.EvaluateStopOrKeyOff(guestRam, memValid, nullptr, kPreMatchBgmHandleVa, 350u, false, false, kMainThreadVa) ==
+	      StopAction::DeferUntilConfirm);
+	deferUnload = false;
+	core.OnBankUnloadBegin(guestRam, memValid, nullptr, kBgmBankImplVa, unloadStops, unloadGen, &deferUnload, false);
+	CHECK(deferUnload);
+	core.EndFrame(guestRam, memValid, nullptr, 40, false);
+
+	core.ConfirmFrame(guestRam, memValid, nullptr, 40);
+	std::vector<PendingStopCmd> cmds;
+	uint32_t sgen = 0u;
+	CHECK(core.TakePendingStopCmds(cmds, sgen));
+	CHECK(sgen == kSessionGen);
+	CHECK(cmds.size() == 1u);
+	CHECK(cmds[0].objPtr == kPreMatchBgmVoiceObj && cmds[0].fadeMs == 350u &&
+	      !cmds[0].isKeyOff && !cmds[0].isBankHandle && cmds[0].isDeferredBgm);
+	core.ReleaseStoppedCmdPins(guestRam, memValid, nullptr, cmds);
+
+	std::vector<uint32_t> pendingUnloads;
+	CHECK(core.TakePendingBankUnloads(pendingUnloads));
+	CHECK(pendingUnloads.size() == 1u && pendingUnloads[0] == kBgmBankImplVa);
+	REACHED("bgm_confirmed_stop_and_unload_executed");
+
+	core.EndMatch(guestRam, memValid, nullptr);
+	const Stats st = core.GetStats();
+	CHECK(st.bgmStopsDeferred == 4u); // frame 10 Stop+KeyOff, frame 25 async KeyOff, frame 40 Stop
+	CHECK(st.bgmStopsCancelledOnRollback == 3u);
+	CHECK(st.bgmStopsExecuted == 1u);
+	CHECK(st.bgmBankUnloadsDeferred == 2u);
+	CHECK(st.bgmBankUnloadsCancelledOnRollback == 1u);
+	CHECK(st.bgmBankUnloadsExecuted == 1u);
+	CHECK(st.bgmPreserved >= 1u);
+	CHECK(st.stoppedSfx == 0u);
+	CHECK(st.pinsActive == 0u);
+	CHECK(st.pinsAcquired == st.pinsReleased);
+	CHECK(ReadBe32(guestRam, kPreMatchBgmVoiceObj + V304::kNusObjRefCountOff) == 2u);
+	CHECK(ReadBe32(guestRam, kSecondaryBgmVoiceObj + V304::kNusObjRefCountOff) == 2u);
+	CHECK(ReadBe32(guestRam, kAsyncBgmVoiceObj + V304::kNusObjRefCountOff) == 2u);
+
+	// 7. Verify AudioLatencyRing::ComputeStatsDelta (normal match delta + mid-match device reset fallback)
+	{
+		AudioLatencyRing::Stats s0{};
+		s0.underrunEvents = 3;
+		s0.hardTrims = 5;
+		s0.softTrims = 2;
+		s0.reprimeEvents = 1;
+		s0.transitionFades = 4;
+		s0.rollbackNotes = 10;
+
+		AudioLatencyRing::Stats s1{};
+		s1.underrunEvents = 4;
+		s1.hardTrims = 8;
+		s1.softTrims = 2;
+		s1.reprimeEvents = 3;
+		s1.transitionFades = 6;
+		s1.rollbackNotes = 25;
+
+		const AudioLatencyRing::Stats d = AudioLatencyRing::ComputeStatsDelta(s1, s0);
+		CHECK(d.underrunEvents == 1u && d.hardTrims == 3u && d.softTrims == 0u &&
+		      d.reprimeEvents == 2u && d.transitionFades == 2u && d.rollbackNotes == 15u);
+
+		// Device recreated mid-match (end < start): falls back safely to end counter without underflow
+		AudioLatencyRing::Stats resetEnd{};
+		resetEnd.underrunEvents = 1;
+		resetEnd.hardTrims = 2;
+		const AudioLatencyRing::Stats dReset = AudioLatencyRing::ComputeStatsDelta(resetEnd, s0);
+		CHECK(dReset.underrunEvents == 1u && dReset.hardTrims == 2u);
+		REACHED("audio_ring_stats_delta");
+	}
+
+	std::free(guestRam);
+	std::printf("  [PASS] BGM protection & deferral: bgmDefer=%llu bgmCancel=%llu bgmExec=%llu bgmBankDefer=%llu bgmKept=%llu pins=%llu/%llu/0\n",
+		static_cast<unsigned long long>(st.bgmStopsDeferred),
+		static_cast<unsigned long long>(st.bgmStopsCancelledOnRollback),
+		static_cast<unsigned long long>(st.bgmStopsExecuted),
+		static_cast<unsigned long long>(st.bgmBankUnloadsDeferred),
+		static_cast<unsigned long long>(st.bgmPreserved),
+		static_cast<unsigned long long>(st.pinsAcquired),
+		static_cast<unsigned long long>(st.pinsReleased));
+}
+
 } // namespace
 
 int main()
@@ -1679,6 +2044,8 @@ int main()
 	TestNotifyDiscontinuityAndRollbackBursts();
 	TestMenuTransitionStallAndReprimeSmoothness();
 	TestSmash4RollbackFreeAudio1600Rollbacks();
+	TestNuscPlayRegisterAbiAndScratchWriteback();
+	TestBgmSpeculativeStopDeferralAndClassification();
 
 	// Verify all required deep-path REACHED() counters fired
 	const char* requiredTags[] = {
@@ -1708,6 +2075,13 @@ int main()
 		"cow_4k_page_carving",
 		"audio_rb_fail_closed",
 		"smash4_1600_rollbacks_audio_rb",
+		"nusc_play_register_abi_and_scratch",
+		"bgm_speculative_stop_cancelled_on_rollback",
+		"bgm_secondary_entry_protected",
+		"bgm_async_thread_protected",
+		"bgm_speculative_bank_unload_deferred",
+		"bgm_confirmed_stop_and_unload_executed",
+		"audio_ring_stats_delta",
 	};
 	for (const char* tag : requiredTags)
 	{

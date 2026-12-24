@@ -48,6 +48,7 @@ public:
 	void NotifyDiscontinuity(uint32 rollbackFrames = 0u) override;
 	void NotifyRollbackBurst(uint32 rollbackFrames) override;
 	void NotifyTransitionFade() override;
+	bool GetRingStats(AudioLatencyRing::Stats& outStats) const override;
 
 	static bool InitializeStatic();
 	static void Destroy();
