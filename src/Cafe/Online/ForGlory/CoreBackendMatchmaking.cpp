@@ -952,11 +952,27 @@ namespace ForGloryOnline::CoreBackend
 			if (!nat.IsInitialized())
 				return;
 			nat.EnsureProbe6Active();
+			const bool probe6AlreadyOpen = (nat.Probe6BoundPort() != 0u);
+			const uint64_t startUs = wiiunet::udp::steady_now_us();
 			const uint16_t port = (g_sharedMmGameplayPort != 0u) ? g_sharedMmGameplayPort : g_mmSock.LocalPort();
 			if (port != 0u && nat.IsNatTraversalActive())
 				(void)nat.MapUdpPort(port, g_mmSock.PeerIpv4Be(), headstartMs);
+			(void)nat.Poll();
 			if (headstartMs > 0u && !nat.Probe6WasSkipped() && !nat.LocalIpv6().valid)
-				(void)nat.WaitProbe6Reply(std::min<uint32_t>(headstartMs, 150u));
+			{
+				const uint32_t probe6CapMs = std::min<uint32_t>(headstartMs, NatTraversal::kPreMmProbe6WaitCapMs);
+				uint32_t waitMs = probe6CapMs;
+				if (probe6AlreadyOpen)
+				{
+					const uint64_t nowUs = wiiunet::udp::steady_now_us();
+					const uint32_t elapsedMs = (nowUs > startUs)
+						? static_cast<uint32_t>((nowUs - startUs) / 1000ull)
+						: 0u;
+					waitMs = (elapsedMs < probe6CapMs) ? (probe6CapMs - elapsedMs) : 0u;
+				}
+				if (waitMs > 0u)
+					(void)nat.WaitProbe6Reply(waitMs);
+			}
 			(void)nat.Poll();
 		}
 
@@ -2278,7 +2294,7 @@ namespace ForGloryOnline::CoreBackend
 		if (Detail::g_mmClient.state() != smash4_online::MatchmakingState::kIdle)
 			Detail::g_mmClient.reset();
 		(void)Detail::g_mmSock.EnsureOpen();
-		Detail::PrepareNatAndIpv6ForMmLocked(250u);
+		Detail::PrepareNatAndIpv6ForMmLocked(NatTraversal::kPreMmNatHeadstartMs);
 		Detail::ConfigureMmClientLocked();
 
 		std::string err;
@@ -2471,7 +2487,7 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_hasStoredAssignment = false;
 		Detail::g_hasStoredHandoverPlan = false;
 		(void)Detail::g_mmSock.EnsureOpen();
-		Detail::PrepareNatAndIpv6ForMmLocked(250u);
+		Detail::PrepareNatAndIpv6ForMmLocked(NatTraversal::kPreMmNatHeadstartMs);
 		Detail::ConfigureMmClientLocked();
 		const std::string preferred = smash4_online::generate_room_code(Detail::MonotonicNowMs() ^ Detail::g_clientId);
 		const uint8_t initialMaxPlayers = teams ? 4u : 2u;
@@ -2525,7 +2541,7 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_hasStoredAssignment = false;
 		Detail::g_hasStoredHandoverPlan = false;
 		(void)Detail::g_mmSock.EnsureOpen();
-		Detail::PrepareNatAndIpv6ForMmLocked(250u);
+		Detail::PrepareNatAndIpv6ForMmLocked(NatTraversal::kPreMmNatHeadstartMs);
 		Detail::ConfigureMmClientLocked();
 		std::string err;
 		if (!Detail::g_mmClient.join_room(norm, &err))

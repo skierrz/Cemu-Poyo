@@ -519,6 +519,36 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		set_property(TARGET CemuNatTraversalWiringTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuNatTraversalWiring COMMAND CemuNatTraversalWiringTest)
+
+	add_executable(CemuNatPunchSimTest
+		tests/nat_punch_sim_test.cpp
+		src/Cafe/Online/BrawlOnlineCoreAdapter.cpp
+		src/Cafe/Online/ForGlory/CoreBackendMmSocket.cpp
+		src/Cafe/Online/ForGlory/CoreBackendNatTraversal.cpp
+		src/Cafe/Online/ForGlory/CoreBackendTransport.cpp
+		src/Cafe/Online/ForGlory/CoreBackendMatchmaking.cpp
+		src/Cafe/Online/ForGlory/CoreBackendIpc.cpp
+		src/Cafe/Online/ForGlory/CoreBackendFeatures.cpp
+		src/Cafe/Online/ForGlory/ForGloryChatText.cpp
+		src/Cafe/Online/ForGlory/WiiuNetAdapter.cpp
+	)
+	target_compile_definitions(CemuNatPunchSimTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
+	target_include_directories(CemuNatPunchSimTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuNatPunchSimTest PRIVATE
+		smash4_online::all
+		wiiunet::rollback_core
+		wiiunet::transport
+		wiiunet::smash4_compat
+		brawlonline::picojson
+		ws2_32
+		winhttp
+	)
+	if(MSVC)
+		set_property(TARGET CemuNatPunchSimTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuNatPunchSim COMMAND CemuNatPunchSimTest)
 endif()
 
 if(CEMU_BUILD_TESTS)
