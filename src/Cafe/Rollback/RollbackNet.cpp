@@ -2537,6 +2537,8 @@ namespace Rollback
 		}
 		if (pingCount > 0)
 			m.avgPingMs = static_cast<int>(pingSum / pingCount + 0.5);
+		else if (m.connected && m.simFrame > 0u)
+			m.avgPingMs = 0;
 		return m;
 	}
 

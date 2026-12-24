@@ -1154,7 +1154,23 @@ namespace ForGloryOnline::CoreBackend
 			m.remoteName = m_remoteName;
 			m.remoteCode = m_remoteCode;
 			const float rtt = PeerRttMsLocked();
-			m.avgPingMs = (rtt > 0.0f && std::isfinite(rtt)) ? static_cast<int>(std::lround(rtt)) : -1;
+			const auto sess = m_adapter.SessionStats();
+			bool hasRemoteTraffic = (st.packetsReceived > 0u || st.framesSimulated > 0u);
+			if (!hasRemoteTraffic)
+			{
+				for (int s = 0; s < m_cfg.numPlayers && s < wiiunet::kMaxPlayers; ++s)
+				{
+					if (s == m_cfg.localSlot)
+						continue;
+					const auto& ps = sess.peers[static_cast<size_t>(s)];
+					if (ps.connected && (ps.packets_rx > 0u || ps.last_confirmed_frame >= 0))
+					{
+						hasRemoteTraffic = true;
+						break;
+					}
+				}
+			}
+			m.avgPingMs = ResolveLiveDisplayPingMs(rtt, m.connected, hasRemoteTraffic);
 			const float jit = SampleLivePeerJitterMsLocked();
 			m.jitterMs = (jit > 0.0f && std::isfinite(jit)) ? jit : m_lastMeasuredPeerJitterMs;
 			const int peerSlot = PickPrimaryRemoteSlot(m_cfg);

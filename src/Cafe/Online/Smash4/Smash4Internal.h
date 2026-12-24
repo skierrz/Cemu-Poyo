@@ -74,6 +74,7 @@ namespace Smash4Online::Detail
 	inline uint32_t VaCssRuleBoolScratch() noexcept { return ResolveScratchVa(kOffCssRuleBoolScratch); }
 	inline uint32_t VaNusPlayTempHandleScratch() noexcept { return ResolveScratchVa(kOffNusPlayTempHandleScratch); }
 	inline uint32_t VaNusStopTempHandleScratch() noexcept { return ResolveScratchVa(kOffNusStopTempHandleScratch); }
+	inline uint32_t VaCoinPosScratch() noexcept { return ResolveScratchVa(kOffCoinPosScratch); }
 	inline uint32_t VaPopupParamScratch() noexcept { return ResolveScratchVa(kOffPopupParamScratch); }
 
 	inline bool IsForGloryMode() noexcept
@@ -155,6 +156,13 @@ namespace Smash4Online::Detail
 		float v = 0.0f;
 		std::memcpy(&v, &bits, sizeof(v));
 		return v;
+	}
+
+	inline void WriteBEFloat(uint32_t addr, float v) noexcept
+	{
+		uint32_t bits = 0u;
+		std::memcpy(&bits, &v, sizeof(bits));
+		WriteBE32(addr, bits);
 	}
 
 	// ---- Internal shared structs ----
@@ -391,6 +399,7 @@ namespace Smash4Online::Detail
 	extern int g_selectedRulesetIdx;
 	extern int g_lastRoomLocalSlot;
 	extern uint32_t g_roomSlotTransitionFrame;
+	extern bool g_cssCoinEntrySnapPending;
 	extern bool g_panelP1McForced;
 	extern std::string g_onlineDir;
 	extern std::string g_loadedPickUid;
@@ -421,6 +430,7 @@ namespace Smash4Online::Detail
 	extern bool g_hasCommitSlotEntry;
 	extern bool g_hasCursorMgrActivate;
 	extern bool g_hasCursorMgrDeactivate;
+	extern bool g_hasCssCoinSetPos;
 	extern bool g_hasPadMgrGetPad;
 	extern bool g_hasCssBtn03ClickRules;
 	extern bool g_hasLumenMcCopyHandle;
@@ -874,6 +884,7 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookCursorMgrActivateCursor(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCssOnClickFighter(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCssUnselectFighter(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
+	PoyoBridge::GuestHookAction HookCssCoinMoveToward(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCssNormalSetupLayout(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCssBtn02Click(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCssBtn08Click(PoyoBridge::GuestHookContext&, void*) noexcept;

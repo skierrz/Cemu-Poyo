@@ -7520,7 +7520,8 @@ namespace
 			Smash4Online::FormatAnyonePicksHeaderSlots(false, true, false, true, hdrTitle, hdrTimer);
 			BFG_CHECK(hdrTitle == "Pick a Stage" && hdrTimer.empty() && hdrTitle.size() <= 14u);
 			Smash4Online::FormatAnyonePicksHeaderSlots(true, true, false, false, hdrTitle, hdrTimer);
-			BFG_CHECK(hdrTitle == "2v2 Pick Stage" && hdrTimer == "2v2" && hdrTitle.size() <= 16u && hdrTimer.size() <= 3u);
+			BFG_CHECK(hdrTitle == "Pick a Stage" && hdrTimer == "2v2" && hdrTitle.size() <= 16u && hdrTimer.size() <= 3u);
+			BFG_CHECK(hdrTitle.find("2v2") == std::string::npos); // Never duplicate "2v2" alongside right badge!
 			Smash4Online::FormatAnyonePicksHeaderSlots(true, true, false, true, hdrTitle, hdrTimer);
 			BFG_CHECK(hdrTitle == "2v2 Stage" && hdrTimer.empty() && hdrTitle.size() <= 14u);
 			Smash4Online::FormatAnyonePicksHeaderSlots(false, true, true, false, hdrTitle, hdrTimer);
@@ -8462,19 +8463,19 @@ namespace
 			BFG_CHECK(ForGloryOnline::ResolveShowAdvancedNetStats(true, nullptr));
 			BFG_CHECK(!ForGloryOnline::ResolveShowAdvancedNetStats(true, "0"));
 
-			// BrawlOnline OnlineChatUI font scale: 13px at 720p, ~14.68px at 1080p (NOT oversized 26px!).
+			// BrawlOnline OnlineChatUI crisp readable font scale: 14.0px at 720p, ~16.8px at 1080p, 22px cap at 4K.
 			const float px720 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(720.0f, 1.0f, 100);
 			const float px1080 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(1080.0f, 1.0f, 100);
 			const float px1440 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(1440.0f, 1.0f, 100);
 			const float px4k = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(2160.0f, 1.0f, 100);
-			BFG_CHECK(std::fabs(px720 - 13.0f) < 0.05f);
-			BFG_CHECK(px1080 > 14.3f && px1080 < 15.1f);
-			BFG_CHECK(px1440 > 15.5f && px1440 < 16.5f);
-			BFG_CHECK(std::fabs(px4k - 18.0f) < 0.05f);
+			BFG_CHECK(std::fabs(px720 - 14.0f) < 0.05f);
+			BFG_CHECK(px1080 > 16.4f && px1080 < 17.2f);
+			BFG_CHECK(px1440 > 18.6f && px1440 < 19.6f);
+			BFG_CHECK(std::fabs(px4k - 22.0f) < 0.05f);
 			// Hostile float safety.
 			const float pxHostile = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(
 				std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN(), 100);
-			BFG_CHECK(std::isfinite(pxHostile) && pxHostile >= 12.0f && pxHostile <= 18.0f);
+			BFG_CHECK(std::isfinite(pxHostile) && pxHostile >= 13.5f && pxHostile <= 22.0f);
 		}
 
 		// 5) Jitter-Aware Auto Input Delay (report-63 ora 42-47ms + 18.5ms jitter -> 2f; tired 15ms + 8.2ms -> 1f)
@@ -8911,6 +8912,95 @@ namespace
 
 		std::printf("  [PASS] Suite 37: Room Default LoserPicks SSS, Random Variety & Curated 4xM Queue Gate\n");
 	}
+
+	void TestV037VisualBlockersRankedSssPingAndInstantCssCoin()
+	{
+		// 38a. BLOCKER 1: Ranked SSS (rankedMode=true) MUST NEVER be hijacked by Room stageChoice=0 (LoserPicks)
+		//      or stageChoice=4 (AnyonePicks) even when inRoom=true!
+		{
+			using Branch = Smash4Online::StageSelectBranch;
+			BFG_CHECK(Smash4Online::ResolveStageSelectBranch(true, false, true, 0u, false) == Branch::RankedStrike);
+			BFG_CHECK(Smash4Online::ResolveStageSelectBranch(true, false, true, 4u, false) == Branch::RankedStrike);
+			BFG_CHECK(Smash4Online::ResolveStageSelectBranch(true, true, true, 0u, true) == Branch::RankedStrike);
+			BFG_CHECK(Smash4Online::ResolveStageSelectBranch(true, false, false, 0u, false) == Branch::RankedStrike);
+			// Non-ranked modes still route cleanly to Direct / Room branches:
+			BFG_CHECK(Smash4Online::ResolveStageSelectBranch(false, true, false, 0u, false) == Branch::DirectAnyonePicks);
+			BFG_CHECK(Smash4Online::ResolveStageSelectBranch(false, false, true, 0u, false) == Branch::RoomLoserPicksAll);
+			BFG_CHECK(Smash4Online::ResolveStageSelectBranch(false, false, true, 4u, false) == Branch::RoomAnyonePicks);
+			BFG_CHECK(Smash4Online::ResolveStageSelectBranch(false, false, true, 2u, true) == Branch::RoomCustomStarters);
+
+			// Ranked 1-2-1 strike session: strike #1 MUST NOT decide the stage (must stay on SSS!).
+			ForGloryOnline::CoreBackend::SetActive(true);
+			const std::vector<uint16_t> starters = { 1u, 2u, 20u, 29u, 30u };
+			const std::vector<uint16_t> cps = { 1u, 2u, 20u, 29u, 30u, 39u, 48u };
+			ForGloryOnline::CoreBackend::StageSetupBegin(0, starters, cps);
+			const auto beforeAct = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(beforeAct.active && !beforeAct.anyonePicks && !beforeAct.freePickAllStages);
+			BFG_CHECK(Smash4Online::ShouldMountRankedSssForStageSelect(false, beforeAct.anyonePicks, beforeAct.freePickAllStages));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(1u));
+			const auto afterAct = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(afterAct.active && afterAct.decidedStage == 0xFFFFu);
+			BFG_CHECK(afterAct.struck.size() == 1u && afterAct.struck[0] == 1u);
+			ForGloryOnline::CoreBackend::StageSetupEnd();
+			ForGloryOnline::CoreBackend::SetActive(false);
+		}
+
+		// 38b. BLOCKER 3: Live numeric in-match RTT (incl. localhost/loopback) + colored dot thresholds.
+		{
+			BFG_CHECK(ForGloryOnline::CoreBackend::ResolveLiveDisplayPingMs(0.0f, false, false) == -1);
+			BFG_CHECK(ForGloryOnline::CoreBackend::ResolveLiveDisplayPingMs(0.0f, true, false) == -1);
+			BFG_CHECK(ForGloryOnline::CoreBackend::ResolveLiveDisplayPingMs(0.0f, true, true) == 0);
+			BFG_CHECK(ForGloryOnline::CoreBackend::ResolveLiveDisplayPingMs(0.25f, true, true) == 1);
+			BFG_CHECK(ForGloryOnline::CoreBackend::ResolveLiveDisplayPingMs(12.4f, true, true) == 12);
+			BFG_CHECK(ForGloryOnline::CoreBackend::ResolveLiveDisplayPingMs(64.6f, true, true) == 65);
+			BFG_CHECK(ForGloryOnline::CoreBackend::ResolveLiveDisplayPingMs(
+				std::numeric_limits<float>::quiet_NaN(), false, false) == -1);
+			BFG_CHECK(ForGloryOnline::CoreBackend::ResolveLiveDisplayPingMs(
+				std::numeric_limits<float>::infinity(), true, true) == 0);
+
+			using Dot = Smash4Online::PingDotColor;
+			BFG_CHECK(Smash4Online::ResolveInMatchPingDotColor(-1) == Dot::Unknown);
+			BFG_CHECK(Smash4Online::ResolveInMatchPingDotColor(0) == Dot::Green);
+			BFG_CHECK(Smash4Online::ResolveInMatchPingDotColor(12) == Dot::Green);
+			BFG_CHECK(Smash4Online::ResolveInMatchPingDotColor(59) == Dot::Green);
+			BFG_CHECK(Smash4Online::ResolveInMatchPingDotColor(60) == Dot::Yellow);
+			BFG_CHECK(Smash4Online::ResolveInMatchPingDotColor(109) == Dot::Yellow);
+			BFG_CHECK(Smash4Online::ResolveInMatchPingDotColor(110) == Dot::Red);
+			BFG_CHECK(Smash4Online::ResolveInMatchPingDotColor(250) == Dot::Red);
+		}
+
+		// 38c. P0 #1594: Instant CSS token-to-hand snap predicate (pure state-machine, zero magic frame windows).
+		{
+			// Coin spawned at (0,0) while hand sits on retail bottom-left card (-420, -260) -> MUST snap immediately!
+			BFG_CHECK(Smash4Online::ShouldSnapHeldCoinToHandOnCssEntry(
+				true, true, false, true, 0.0f, 0.0f, -420.0f, -260.0f));
+			// Even after entrySnapPending cleared, coin spawned at origin (0,0) -> snap immediately!
+			BFG_CHECK(Smash4Online::ShouldSnapHeldCoinToHandOnCssEntry(
+				true, false, true, true, 0.0f, 0.0f, -420.0f, -260.0f));
+			// Uninitialized cursor->0x41 (activateCursor bug) -> snap immediately!
+			BFG_CHECK(Smash4Online::ShouldSnapHeldCoinToHandOnCssEntry(
+				true, false, false, false, 120.0f, 80.0f, -140.0f, -260.0f));
+			// Pending CSS entry / Room slot transition -> snap immediately!
+			BFG_CHECK(Smash4Online::ShouldSnapHeldCoinToHandOnCssEntry(
+				true, true, true, true, 100.0f, 80.0f, -140.0f, -260.0f));
+			// Coin already inside hand -> no-op.
+			BFG_CHECK(!Smash4Online::ShouldSnapHeldCoinToHandOnCssEntry(
+				true, true, true, false, -420.0f, -260.0f, -420.0f, -260.0f));
+			// Uninitialized (0,0) target hand -> never snap!
+			BFG_CHECK(!Smash4Online::ShouldSnapHeldCoinToHandOnCssEntry(
+				true, true, false, true, 50.0f, 50.0f, 0.0f, 0.0f));
+			// Settled post-entry B-recall off a fighter portrait (not at origin, entry snap done, cursor init set) -> preserve retail feel.
+			BFG_CHECK(!Smash4Online::ShouldSnapHeldCoinToHandOnCssEntry(
+				true, false, true, true, 240.0f, 180.0f, -420.0f, -260.0f));
+			// Hostile float safety (NaN / Inf) & offline CSS guard.
+			BFG_CHECK(!Smash4Online::ShouldSnapHeldCoinToHandOnCssEntry(
+				true, true, false, true, std::numeric_limits<float>::quiet_NaN(), 0.0f, -420.0f, -260.0f));
+			BFG_CHECK(!Smash4Online::ShouldSnapHeldCoinToHandOnCssEntry(
+				false, true, false, true, 0.0f, 0.0f, -420.0f, -260.0f));
+		}
+
+		std::printf("  [PASS] Suite 38: Ranked SSS Branch Guard, Live RTT+Dot, No-Dup 2v2 Header & Instant CSS Coin Snap\n");
+	}
 } // namespace
 
 int main()
@@ -9025,10 +9115,13 @@ int main()
 		std::printf("[36/37] TestV037RankedSssCrashPracticeCancelShoulderAndRulesInvariants...\n");
 		std::fflush(stdout);
 		TestV037RankedSssCrashPracticeCancelShoulderAndRulesInvariants();
-		std::printf("[37/37] TestV037RoomDefaultSssRandomVarietyAndCurated4xmQueueGate...\n");
+		std::printf("[37/38] TestV037RoomDefaultSssRandomVarietyAndCurated4xmQueueGate...\n");
 		std::fflush(stdout);
 		TestV037RoomDefaultSssRandomVarietyAndCurated4xmQueueGate();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 37 SUITES PASSED\n");
+		std::printf("[38/38] TestV037VisualBlockersRankedSssPingAndInstantCssCoin...\n");
+		std::fflush(stdout);
+		TestV037VisualBlockersRankedSssPingAndInstantCssCoin();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 38 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

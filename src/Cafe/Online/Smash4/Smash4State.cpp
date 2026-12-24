@@ -260,6 +260,7 @@ namespace Smash4Online::Detail
 	int g_selectedRulesetIdx = 0;
 	int g_lastRoomLocalSlot = -1;
 	uint32_t g_roomSlotTransitionFrame = 0;
+	bool g_cssCoinEntrySnapPending = true;
 	bool g_panelP1McForced = false;
 	// Persistence state (flushed off-hook on OnFrameBoundary / Shutdown)
 	std::string g_onlineDir;
@@ -296,6 +297,7 @@ namespace Smash4Online::Detail
 	bool g_hasCommitSlotEntry = false;
 	bool g_hasCursorMgrActivate = false;
 	bool g_hasCursorMgrDeactivate = false;
+	bool g_hasCssCoinSetPos = false;
 	bool g_hasPadMgrGetPad = false;
 	bool g_hasCssBtn03ClickRules = false;
 	bool g_hasLumenMcCopyHandle = false;

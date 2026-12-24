@@ -718,10 +718,10 @@ void TestNotifyDiscontinuityAndRollbackBursts()
 		CHECK(out[0] == 16000);
 		CHECK(out[479 * 2] == 16000);
 
-		CHECK(ring.PushBlock(negBlk.data(), kDelayBlocks));
 		std::vector<int16_t> drain96(96 * kChannels, 0);
 		CHECK(ring.Pull(drain96.data(), 96, kDelayBlocks) == 96);
 		ring.NotifyDiscontinuity();
+		CHECK(ring.PushBlock(negBlk.data(), kDelayBlocks));
 
 		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
 		const int32_t firstStep = std::abs(static_cast<int32_t>(out[0]) - 16000);
@@ -733,6 +733,49 @@ void TestNotifyDiscontinuityAndRollbackBursts()
 		CHECK(out[287 * 2] == -16000);
 		CHECK(out[320 * 2] == -16000);
 		REACHED("notify_discontinuity_crossfade");
+	}
+
+	// 1b. PR #19 exact seam offset: NotifyDiscontinuity() while pre-rollback audio is buffered
+	//     MUST NOT crossfade inside the pre-rollback frames and MUST crossfade right across the
+	//     exact mid-Pull() seam boundary!
+	{
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		std::vector<int16_t> posBlk(kBlockFrames * kChannels, 12000);
+		std::vector<int16_t> negBlk(kBlockFrames * kChannels, -12000);
+		std::vector<int16_t> out(480 * kChannels, 0);
+
+		CHECK(ring.PushBlock(posBlk.data(), kDelayBlocks));
+		CHECK(ring.PushBlock(posBlk.data(), kDelayBlocks));
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+		CHECK(out[479 * 2] == 12000);
+		// Remaining pre-rollback audio in ring: 576*2 - 480 = 672 frames.
+		// Pull 372 more so exactly 300 pre-rollback frames remain before the seam!
+		std::vector<int16_t> out372(372 * kChannels, 0);
+		CHECK(ring.Pull(out372.data(), 372, kDelayBlocks) == 372);
+		CHECK(ring.BufferedFrames() == 300u);
+
+		// Mark discontinuity right at the seam (300 pre-rollback frames still buffered ahead),
+		// then push opposite-polarity post-rollback audio.
+		ring.NotifyDiscontinuity(4u);
+		CHECK(ring.PushBlock(negBlk.data(), kDelayBlocks));
+
+		// Single 480-frame Pull spans 300 pre-rollback frames + 180 post-rollback frames!
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+		// Zero false crossfade inside the 300 pre-rollback frames:
+		for (size_t f = 0; f < 300; ++f)
+			CHECK(out[f * 2] == 12000);
+		// Smooth Hann crossfade begins at frame 300 with zero pop across the seam:
+		const int32_t seamStep = std::abs(static_cast<int32_t>(out[300 * 2]) - 12000);
+		CHECK(seamStep <= 200);
+		int32_t maxPostDiff = seamStep;
+		for (size_t f = 301; f < 480; ++f)
+			maxPostDiff = std::max(maxPostDiff, std::abs(static_cast<int32_t>(out[f * 2]) - static_cast<int32_t>(out[(f - 1) * 2])));
+		CHECK(maxPostDiff <= 200);
+		// And the next pull finishes the 6 ms (288-frame) Hann crossfade down to -12000:
+		std::vector<int16_t> out2(480 * kChannels, 0);
+		CHECK(ring.Pull(out2.data(), 480, kDelayBlocks) == 480);
+		CHECK(out2[200 * 2] == -12000);
+		REACHED("notify_discontinuity_mid_pull_seam");
 	}
 
 	// 2. NotifyDiscontinuity() under active +0.4% skew: zero Catmull-Rom overshoot, smooth 6 ms Hann ramp
@@ -756,9 +799,9 @@ void TestNotifyDiscontinuityAndRollbackBursts()
 			int16_t tmp[2];
 			ring.Pull(tmp, 1, kDelayBlocks);
 		}
-		CHECK(ring.PushBlock(negBlk.data(), kDelayBlocks));
-		CHECK(ring.PushBlock(negBlk.data(), kDelayBlocks));
 		ring.NotifyDiscontinuity(6u);
+		CHECK(ring.PushBlock(negBlk.data(), kDelayBlocks));
+		CHECK(ring.PushBlock(negBlk.data(), kDelayBlocks));
 		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
 		const int32_t firstStep = std::abs(static_cast<int32_t>(out[0]) - 16000);
 		CHECK(firstStep <= 200);
@@ -1655,6 +1698,7 @@ int main()
 		"rollback_audio_trap_reproduced",
 		"rollback_audio_monotonic",
 		"notify_discontinuity_crossfade",
+		"notify_discontinuity_mid_pull_seam",
 		"discontinuity_under_active_skew",
 		"rollback_cushion_decay",
 		"rollback_burst_1000f_property",

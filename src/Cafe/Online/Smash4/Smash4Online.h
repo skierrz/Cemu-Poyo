@@ -1649,6 +1649,101 @@ namespace Smash4Online
 		return !directAnyonePicks && !anyonePicks && !freePickAllStages;
 	}
 
+	// Authoritative Stage Select setup branch selector:
+	// Ranked (rankedMode == true) ALWAYS enters Ranked 1-2-1 stage striking and mounts
+	// RankedSssPlugin, even if g_inRoomSessionMode was previously true with default
+	// stageChoice == 0 (LoserPicks) or stageChoice == 4 (AnyonePicks).
+	enum class StageSelectBranch : uint8_t
+	{
+		RankedStrike = 0,
+		DirectAnyonePicks,
+		RoomAnyonePicks,
+		RoomLoserPicksAll,
+		RoomCustomStarters,
+	};
+
+	inline constexpr StageSelectBranch ResolveStageSelectBranch(
+		bool rankedMode,
+		bool directAnyonePicks,
+		bool inRoom,
+		uint8_t roomStageChoice,
+		bool hasRoomStarters) noexcept
+	{
+		if (rankedMode)
+			return StageSelectBranch::RankedStrike;
+		if (directAnyonePicks && !inRoom)
+			return StageSelectBranch::DirectAnyonePicks;
+		if (inRoom)
+		{
+			if (roomStageChoice == 4u)
+				return StageSelectBranch::RoomAnyonePicks;
+			if (roomStageChoice == 0u)
+				return StageSelectBranch::RoomLoserPicksAll;
+			if (hasRoomStarters)
+				return StageSelectBranch::RoomCustomStarters;
+		}
+		return StageSelectBranch::RankedStrike;
+	}
+
+	// BrawlOnline-parity in-match Ping status dot color thresholds:
+	//   < 0 ms       -> Unknown (unconnected / awaiting first sample)
+	//   0..59 ms     -> Green
+	//   60..109 ms   -> Yellow
+	//   >= 110 ms    -> Red
+	enum class PingDotColor : uint8_t
+	{
+		Unknown = 0,
+		Green,
+		Yellow,
+		Red,
+	};
+
+	inline constexpr PingDotColor ResolveInMatchPingDotColor(int pingMs) noexcept
+	{
+		if (pingMs < 0)
+			return PingDotColor::Unknown;
+		if (pingMs < 60)
+			return PingDotColor::Green;
+		if (pingMs < 110)
+			return PingDotColor::Yellow;
+		return PingDotColor::Red;
+	}
+
+	// Instant CSS token-to-hand snap predicate:
+	// On Online CSS entry (initial 60f window, Room localSlot transition window, or whenever a
+	// newly spawned coin sits at (0,0) far from the active hand), snap the coin directly into the
+	// Structural CSS entry coin-to-hand snap predicate (zero magic frame-window heuristics):
+	// snaps whenever CursorManager::activateCursor left cursor->0x41 uninitialized, whenever
+	// CursorManager::coinSync spawned the coin at (0, 0), or on the first held-coin arrival
+	// for the current CSS visit / Room slot assignment (entrySnapPending). Once settled inside
+	// the hand, later B-recalls off a fighter portrait keep the retail pull animation.
+	inline bool ShouldSnapHeldCoinToHandOnCssEntry(
+		bool onOnlineCss,
+		bool entrySnapPending,
+		bool cursorCoinInitFlag,
+		bool coinMoving,
+		float coinX,
+		float coinY,
+		float targetX,
+		float targetY) noexcept
+	{
+		if (!onOnlineCss)
+			return false;
+		if (!std::isfinite(coinX) || !std::isfinite(coinY) ||
+		    !std::isfinite(targetX) || !std::isfinite(targetY))
+			return false;
+		// Never snap toward an uninitialized (0, 0) hand before Cursor::init places the hand.
+		if (std::fabs(targetX) < 0.5f && std::fabs(targetY) < 0.5f)
+			return false;
+		const float dx = targetX - coinX;
+		const float dy = targetY - coinY;
+		if ((dx * dx + dy * dy) <= 1.0f)
+			return false;
+		const bool coinAtOrigin = (std::fabs(coinX) < 1.0f && std::fabs(coinY) < 1.0f);
+		return coinAtOrigin || !cursorCoinInitFlag ||
+			(entrySnapPending && (coinMoving || (dx * dx + dy * dy) > 16.0f));
+	}
+
 	inline void FormatAnyonePicksHeaderSlots(
 		bool isDoubles, bool freePickAllStages, bool isDecided, bool is4xmCompact,
 		std::string& outTitle, std::string& outTimer)
@@ -1668,11 +1763,10 @@ namespace Smash4Online
 		}
 
 		// Vanilla title_group/mode fits <= 16 chars cleanly with zero horizontal squishing;
-		// title_group/rule (MmelRule_36) is a ~35px badge beside the silhouette icon built for <= 4 chars ("1v1"/"2v2").
+		// title_group/rule (MmelRule_36) is a ~35px badge beside the silhouette icon showing "1v1"/"2v2".
+		// Keep outTitle free of a redundant "2v2" prefix so "2v2" appears once cleanly on the right!
 		if (isDecided)
 			outTitle = "Stage Selected!";
-		else if (isDoubles)
-			outTitle = "2v2 Pick Stage";
 		else
 			outTitle = freePickAllStages ? "Pick a Stage" : "Anyone Picks";
 

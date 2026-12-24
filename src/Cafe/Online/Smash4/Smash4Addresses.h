@@ -193,6 +193,8 @@ namespace Smash4Online::Addresses
 		{ 0x0289EF8Cu, { 0x9421FFE0u, 0xBF61000Cu, 0x7C0802A6u, 0x7C9E2378u }, "CursorManager::tryJoinPad", false },
 		{ 0x0289EC94u, { 0x9421FD50u, 0xBEC10288u, 0x7C0802A6u, 0x7C9E2378u }, "CursorManager::activateCursor", false },
 		{ 0x0289F178u, { 0x9421FD58u, 0xBF010288u, 0x7C0802A6u, 0x7C7B1B78u }, "CursorManager::deactivateCursor", false },
+		{ 0x028A2CD0u, { 0x81840000u, 0x80040004u, 0x91830010u, 0x90030014u }, "CssCoin::setPos", false },
+		{ 0x028A33A8u, { 0xD0230034u, 0x39800001u, 0x99830024u, 0x81650004u }, "CssCoin::moveToward", false },
 		{ 0x03372158u, { 0x89830000u, 0x2C0C0000u, 0x41820020u, 0x2804001Au }, "PadManager::getPad", false },
 	};
 
@@ -247,6 +249,7 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kOffCssRuleBoolScratch = 0x102B8u;   // 4-byte bool scratch for CssHeaderButton::setEnabled
 	constexpr uint32_t kOffNusPlayTempHandleScratch = 0x102C0u; // 16-byte temp NUSound2 handle for fire-and-forget Play
 	constexpr uint32_t kOffNusStopTempHandleScratch = 0x102D0u; // 16-byte temp NUSound2 handle for mispredicted Stop
+	constexpr uint32_t kOffCoinPosScratch = 0x102E0u;        // 8-byte {float x, float y} for CssCoin::setPos
 	constexpr uint32_t kOffPopupParamScratch = 0x12000u;    // 0xAC4-byte PopupParam
 	constexpr uint32_t kScratchArenaTotalBytes = 0x14000u;  // 80 KiB total arena (16 KiB multiple for CoW page isolation)
 
@@ -279,6 +282,7 @@ namespace Smash4Online::Addresses
 		constexpr uint32_t VaCssRuleBoolScratch() const noexcept { return Resolve(kOffCssRuleBoolScratch); }
 		constexpr uint32_t VaNusPlayTempHandleScratch() const noexcept { return Resolve(kOffNusPlayTempHandleScratch); }
 		constexpr uint32_t VaNusStopTempHandleScratch() const noexcept { return Resolve(kOffNusStopTempHandleScratch); }
+		constexpr uint32_t VaCoinPosScratch() const noexcept { return Resolve(kOffCoinPosScratch); }
 		constexpr uint32_t VaPopupParamScratch() const noexcept { return Resolve(kOffPopupParamScratch); }
 		constexpr bool OverlapsRange(uint32_t rangeStart, uint32_t rangeSize) const noexcept
 		{
@@ -308,6 +312,8 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaCursorMgrTryJoinPad = 0x0289EF8Cu;
 	constexpr uint32_t kVaCursorMgrActivateCursor = 0x0289EC94u;
 	constexpr uint32_t kVaCursorMgrDeactivateCursor = 0x0289F178u;
+	constexpr uint32_t kVaCssCoinSetPos = 0x028A2CD0u;
+	constexpr uint32_t kVaCssCoinMoveToward = 0x028A33A8u;
 	constexpr uint32_t kVaUiManagerGlobalPtr = 0x102F7348u;
 	constexpr uint32_t kVaPadManagerGlobalPtr = 0x102F734Cu;
 	constexpr uint32_t kVaPadManagerGetPad = 0x03372158u;

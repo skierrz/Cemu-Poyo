@@ -1022,9 +1022,29 @@ namespace
 
 		const auto& pal = Pal();
 		const std::string pingText = (s4.opponentPingMs >= 0) ? (std::to_string(s4.opponentPingMs) + " ms") : "-- ms";
-		const ImU32 pingCol = (s4.opponentPingMs < 0) ? pal.textSecondary
-			: (s4.opponentPingMs < 50 ? pal.accentUnranked
-			: (s4.opponentPingMs < 100 ? pal.accentGold : IM_COL32(255, 118, 118, 255)));
+		const auto dotKind = Smash4Online::ResolveInMatchPingDotColor(s4.opponentPingMs);
+		ImU32 dotCol = pal.textSecondary;
+		ImU32 textCol = pal.textSecondary;
+		switch (dotKind)
+		{
+		case Smash4Online::PingDotColor::Green:
+			dotCol = IM_COL32(72, 232, 132, 255);
+			textCol = IM_COL32(236, 248, 240, 255);
+			break;
+		case Smash4Online::PingDotColor::Yellow:
+			dotCol = IM_COL32(250, 210, 68, 255);
+			textCol = IM_COL32(255, 246, 214, 255);
+			break;
+		case Smash4Online::PingDotColor::Red:
+			dotCol = IM_COL32(255, 92, 92, 255);
+			textCol = IM_COL32(255, 210, 210, 255);
+			break;
+		case Smash4Online::PingDotColor::Unknown:
+		default:
+			dotCol = IM_COL32(168, 174, 188, 255);
+			textCol = pal.textSecondary;
+			break;
+		}
 
 		std::string advTail;
 		if (s4.showAdvancedNetStats)
@@ -1039,15 +1059,15 @@ namespace
 
 		const float sc = std::clamp(dpiScale, 0.75f, 3.0f);
 		const float sz = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(v.gh, sc, 100);
-		const float dotRad = std::max(3.0f, std::round(sz * 0.23f));
-		const float dotArea = dotRad * 2.0f + 6.0f * sc;
+		const float dotRad = std::max(4.0f, std::round(sz * 0.27f));
+		const float dotArea = dotRad * 2.0f + 7.0f * sc;
 		const float wPing = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, pingText.c_str()).x;
 		const float wAdv = advTail.empty() ? 0.0f : v.tiny->CalcTextSizeA(sz * 0.92f, FLT_MAX, 0.0f, advTail.c_str()).x;
 		const float padX = std::round(8.0f * sc);
 		const float pillW = dotArea + wPing + wAdv + padX * 2.0f;
 		const float pillH = ForGloryOnline::OnlineChatUi::ComputeTopLeftPingPillHeight(v.gh, sc);
 
-		// Anchor strictly at TOP-LEFT, directly ABOVE Chat (T) on the left edge (Chat (T) reserves
+		// Anchor strictly at TOP-LEFT, directly ABOVE collapsed Chat (T) on the left edge (Chat (T) reserves
 		// ComputeTopLeftChatOffsetBelowPing(v.gh, sc) vertical clearance below this strip).
 		const float padEdge = std::round(8.0f * sc);
 		const float x0 = std::round(v.gx + padEdge);
@@ -1055,14 +1075,16 @@ namespace
 
 		// Whisper-quiet BrawlOnline dark translucent strip (matching Chat (T) title bar alpha, zero accent bars).
 		const float rad = std::round(4.0f * sc);
-		v.dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + pillW, y0 + pillH), IM_COL32(18, 20, 26, 176), rad);
-		v.dl->AddRect(ImVec2(x0, y0), ImVec2(x0 + pillW, y0 + pillH), IM_COL32(255, 255, 255, 26), rad, 0, 1.0f);
+		v.dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + pillW, y0 + pillH), IM_COL32(18, 20, 26, 204), rad);
+		v.dl->AddRect(ImVec2(x0, y0), ImVec2(x0 + pillW, y0 + pillH), IM_COL32(255, 255, 255, 34), rad, 0, 1.0f);
 
 		float tx = x0 + padX;
 		const float ty = y0 + (pillH - sz) * 0.5f;
-		v.dl->AddCircleFilled(ImVec2(tx + dotRad, y0 + pillH * 0.5f), dotRad, pingCol);
+		const ImVec2 dotCenter(tx + dotRad, y0 + pillH * 0.5f);
+		v.dl->AddCircleFilled(dotCenter, dotRad + 1.0f, IM_COL32(8, 10, 14, 210), 16);
+		v.dl->AddCircleFilled(dotCenter, dotRad, dotCol, 16);
 		tx += dotArea;
-		AddShadowText(v.dl, v.small, sz, ImVec2(tx, ty), pingCol, pingText.c_str());
+		AddShadowText(v.dl, v.small, sz, ImVec2(tx, ty), textCol, pingText.c_str());
 		if (!advTail.empty())
 		{
 			tx += wPing;

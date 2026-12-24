@@ -114,17 +114,17 @@ namespace ForGloryOnline::OnlineChatUi
 	// Explicitly expand or collapse the chat window (e.g. harness). Thread-safe.
 	void SetForceOpen(bool open) noexcept;
 
-	// Pure BrawlOnline-parity chat font pixel height calculator (given gameplay safe height,
-	// OS DPI scale, and player text-size percentage 70..200).
-	// Matches BrawlOnline OnlineChatUI.cpp (13px base at 720p, 12..18px logical scaled by OS DPI
-	// scale only - never multiplied by viewport height / 720!).
+	// Crisp BrawlOnline-parity chat & top-left Ping font pixel height calculator (given gameplay safe
+	// height, OS DPI scale, and player text-size percentage 70..200).
+	// Produces 14px at 720p, ~16.8px at 1080p, ~19.1px at 1440p, capped at 22px at 4K (100% DPI)
+	// so CafeDefaultFont stays crisp and legible without ever becoming oversized or tiny.
 	inline float ComputeChatFontPx(float safeH, float dpiScale, int textSizePercent = 100) noexcept
 	{
-		constexpr float kFontBasePx = 13.0f;
+		constexpr float kFontBasePx = 14.0f;
 		constexpr float kFontBaseHeight = 720.0f;
-		constexpr float kFontGrowth = 0.30f;
-		constexpr float kMinFontPx = 12.0f;
-		constexpr float kMaxFontPx = 18.0f;
+		constexpr float kFontGrowth = 0.45f;
+		constexpr float kMinFontPx = 13.5f;
+		constexpr float kMaxFontPx = 22.0f;
 		const float dpi = (std::isfinite(dpiScale) && dpiScale > 0.0f) ? dpiScale : 1.0f;
 		const float h = (std::isfinite(safeH) && safeH > 1.0f) ? safeH : kFontBaseHeight;
 		const float logicalH = std::max(h / dpi, 1.0f);

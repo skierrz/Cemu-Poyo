@@ -153,19 +153,42 @@ namespace
 		h.StepFrame();
 		h.StepFrame();
 
+		// BrawlOnline parity: Chat (T) MUST start collapsed as a compact 1-line bar on CSS,
+		// SSS, and in-match gameplay (never covering portraits or playfield by default).
 		ImGuiWindow* win = h.ChatWindow();
 		CHAT_CHECK(win != nullptr);
+		CHAT_CHECK(win->Collapsed);
+		CHAT_CHECK(!ForGloryOnline::OnlineChatUi::ShowsLines());
+		CHAT_CHECK(!ForGloryOnline::OnlineChatUi::IsTyping());
+		CHAT_CHECK(!h.keyboardBlocked);
+
+		// 1. Click expand triangle on collapsed pill.
+		const ImVec2 expandBtn = h.CollapseButtonCenter(win);
+		h.ClickAt(expandBtn);
+		CHAT_CHECK(win->WantCollapseToggle);
+
+		// Next frame must expand and STAY expanded (no double-toggle back to collapsed!).
+		h.StepFrame();
 		CHAT_CHECK(!win->Collapsed);
 		CHAT_CHECK(ForGloryOnline::OnlineChatUi::ShowsLines());
 		CHAT_CHECK(!ForGloryOnline::OnlineChatUi::IsTyping());
 		CHAT_CHECK(!h.keyboardBlocked);
 
-		// 1. Click collapse triangle while open.
+		for (int i = 0; i < 4; ++i)
+		{
+			h.StepFrame();
+			CHAT_CHECK(!win->Collapsed);
+			CHAT_CHECK(ForGloryOnline::OnlineChatUi::ShowsLines());
+		}
+
+		// 2. Click collapse triangle while open (advance past double-click window first).
+		for (int i = 0; i < 30; ++i)
+			h.StepFrame();
 		const ImVec2 collapseBtn = h.CollapseButtonCenter(win);
 		h.ClickAt(collapseBtn);
 		CHAT_CHECK(win->WantCollapseToggle);
 
-		// Next frame must collapse and STAY collapsed (no double-toggle back to open!).
+		// Next frame must collapse and STAY collapsed.
 		h.StepFrame();
 		CHAT_CHECK(win->Collapsed);
 		CHAT_CHECK(!ForGloryOnline::OnlineChatUi::ShowsLines());
@@ -177,25 +200,6 @@ namespace
 			h.StepFrame();
 			CHAT_CHECK(win->Collapsed);
 			CHAT_CHECK(!ForGloryOnline::OnlineChatUi::ShowsLines());
-		}
-
-		// 2. Click expand triangle on collapsed pill (advance past double-click window first).
-		for (int i = 0; i < 30; ++i)
-			h.StepFrame();
-		const ImVec2 expandBtn = h.CollapseButtonCenter(win);
-		h.ClickAt(expandBtn);
-		CHAT_CHECK(win->WantCollapseToggle);
-
-		// Next frame must expand and STAY expanded.
-		h.StepFrame();
-		CHAT_CHECK(!win->Collapsed);
-		CHAT_CHECK(ForGloryOnline::OnlineChatUi::ShowsLines());
-
-		for (int i = 0; i < 4; ++i)
-		{
-			h.StepFrame();
-			CHAT_CHECK(!win->Collapsed);
-			CHAT_CHECK(ForGloryOnline::OnlineChatUi::ShowsLines());
 		}
 
 		std::printf("[PASS] TestCollapseAndExpandByTriangleClick\n");
@@ -267,6 +271,8 @@ namespace
 	{
 		Harness h;
 		h.StepFrame();
+		ForGloryOnline::OnlineChatUi::SetForceOpen(true);
+		h.StepFrame();
 		h.StepFrame();
 
 		ImGuiWindow* win = h.ChatWindow();
@@ -331,6 +337,8 @@ namespace
 	{
 		Harness h;
 		h.StepFrame();
+		ForGloryOnline::OnlineChatUi::SetForceOpen(true);
+		h.StepFrame();
 		h.StepFrame();
 
 		ImGuiWindow* win = h.ChatWindow();
@@ -375,42 +383,35 @@ namespace
 
 	void TestBrawlOnlineFontScaleAndRenderedRect()
 	{
-		// Exact BrawlOnline scale: 13px at 720p, ~14.68px at 1080p (never oversized 26px!),
-		// ~16.0px at 1440p, capped at 18px at 4K (100% OS DPI).
+		// Crisp BrawlOnline scale: 14px at 720p, ~16.8px at 1080p, ~19.1px at 1440p,
+		// capped at 22px at 4K (100% OS DPI) so text is crisp and readable at 1080p.
 		const float px720 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(720.0f, 1.0f, 100);
 		const float px1080 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(1080.0f, 1.0f, 100);
 		const float px1440 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(1440.0f, 1.0f, 100);
 		const float px4k = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(2160.0f, 1.0f, 100);
-		CHAT_CHECK(std::fabs(px720 - 13.0f) < 0.05f);
-		CHAT_CHECK(px1080 > 14.3f && px1080 < 15.1f);
-		CHAT_CHECK(px1440 > 15.5f && px1440 < 16.5f);
-		CHAT_CHECK(std::fabs(px4k - 18.0f) < 0.05f);
+		CHAT_CHECK(std::fabs(px720 - 14.0f) < 0.05f);
+		CHAT_CHECK(px1080 > 16.4f && px1080 < 17.3f);
+		CHAT_CHECK(px1440 > 18.6f && px1440 < 19.6f);
+		CHAT_CHECK(std::fabs(px4k - 22.0f) < 0.05f);
 
 		// Hostile float safety (NaN / Inf / negative / zero).
 		const float pxNan = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(
 			std::numeric_limits<float>::quiet_NaN(), -1.0f, 100);
-		CHAT_CHECK(std::isfinite(pxNan) && pxNan >= 12.0f && pxNan <= 18.0f);
+		CHAT_CHECK(std::isfinite(pxNan) && pxNan >= 13.5f && pxNan <= 22.0f);
 
-		// GetLastRenderedRect reports top-left expanded & collapsed bounds cleanly for top-left Ping clearance.
+		// Default state across CSS, SSS, and in-match is COLLAPSED compact 1-line bar.
 		Harness h;
 		h.StepFrame();
 		h.StepFrame();
 		bool vis = false, collapsed = false;
 		float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
 		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
-		CHAT_CHECK(vis && !collapsed);
-		CHAT_CHECK(x0 >= 0.0f && x1 > x0 + 100.0f && y0 >= 0.0f && y1 > y0 + 50.0f);
-		CHAT_CHECK(x1 < 1920.0f * 0.45f); // Default width stays compact top-left, never half the screen.
-
-		ForGloryOnline::OnlineChatUi::SetForceOpen(false);
-		h.StepFrame();
-		h.StepFrame();
-		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
 		CHAT_CHECK(vis && collapsed);
-		CHAT_CHECK(x1 > x0 && y1 > y0 && (y1 - y0) < 60.0f);
+		CHAT_CHECK(x1 > x0 && y1 > y0 && (y1 - y0) < 48.0f);
 
-		// Top-left vertical stack: when topOffsetPx reserves space for the in-match minimal Ping HUD
-		// ABOVE Chat (T), both collapsed and expanded Chat (T) sit cleanly below Ping on the left edge.
+		// In-match default also starts collapsed directly below top-left Ping with zero overlap.
+		h.frame.onCss = false;
+		h.frame.inMatch = true;
 		const float pingH = ForGloryOnline::OnlineChatUi::ComputeTopLeftPingPillHeight(1080.0f, 1.0f);
 		const float chatOffset = ForGloryOnline::OnlineChatUi::ComputeTopLeftChatOffsetBelowPing(1080.0f, 1.0f);
 		CHAT_CHECK(pingH >= 20.0f && pingH < 40.0f);
@@ -429,7 +430,8 @@ namespace
 		h.StepFrame();
 		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
 		CHAT_CHECK(vis && !collapsed);
-		CHAT_CHECK(y0 >= chatOffset - 0.5f);   // Expanded Chat also clears Ping above
+		CHAT_CHECK(x0 >= 0.0f && x1 > x0 + 100.0f && y0 >= chatOffset - 0.5f && y1 > y0 + 50.0f);
+		CHAT_CHECK(x1 < 1920.0f * 0.45f); // Default width stays compact top-left, never half the screen.
 
 		std::printf("[PASS] TestBrawlOnlineFontScaleAndRenderedRect\n");
 	}

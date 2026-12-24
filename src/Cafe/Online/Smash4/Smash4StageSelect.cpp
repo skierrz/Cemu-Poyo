@@ -1232,9 +1232,10 @@ namespace Smash4Online
 			ForGloryOnline::Extensions::SetRankedSssStageDecidedCallback(&OnRankedSssStageDecided);
 			ForGloryOnline::Extensions::SetRankedSssLocalActionCallback(&OnRankedSssLocalAction);
 
+			const bool effectiveInRoom = inRoom && !setup.rankedMode;
 			const auto acc = BrawlOnlineCore::GetAccountInfo();
 			const auto rk = BrawlOnlineCore::GetRankedRankInfo();
-			const auto rm = (inRoom && BrawlOnlineCore::IsAvailable())
+			const auto rm = (effectiveInRoom && BrawlOnlineCore::IsAvailable())
 				? BrawlOnlineCore::GetRoomSnapshot()
 				: BrawlOnlineCore::RoomSnapshot{};
 
@@ -1245,7 +1246,7 @@ namespace Smash4Online
 				winsCopy[0] = static_cast<uint8_t>(std::min<uint32_t>(g_setWins[0], 7u));
 				winsCopy[1] = static_cast<uint8_t>(std::min<uint32_t>(g_setWins[1], 7u));
 			}
-			if (inRoom && rm.set.active)
+			if (effectiveInRoom && rm.set.active)
 			{
 				winsCopy[0] = rm.set.score[0];
 				winsCopy[1] = rm.set.score[1];
@@ -1331,7 +1332,7 @@ namespace Smash4Online
 				return card;
 			};
 
-			const auto rulesetCfg = BuildModAgnosticSssRulesetConfig(setup, inRoom, rr, ss, starters, counterpicks);
+			const auto rulesetCfg = BuildModAgnosticSssRulesetConfig(setup, effectiveInRoom, rr, ss, starters, counterpicks);
 			uint64_t seed = (setup.matchSeed != 0ull) ? setup.matchSeed : 0x534D345355533330ULL;
 			// Align RankedSssPlugin's deterministic first-striker coin flip with BrawlOnlineCore's
 			// authoritative Game 1 actorSlot so S4SS strikes and Hero-Preview turns never desync.
@@ -1369,7 +1370,8 @@ namespace Smash4Online
 						teamsPlan,
 						cards,
 						&rulesetCfg,
-						rulesetCfg.allow_omega_fd_alias);
+						rulesetCfg.allow_omega_fd_alias,
+						setup.rankedMode);
 				}
 				else
 				{
@@ -1444,20 +1446,21 @@ namespace Smash4Online
 				? ("direct:" + g_activeConnectCode)
 				: ("match:" + g_activeMatchId);
 		}
-		const bool effectiveDirectAnyone = directAnyonePicks && !inRoom;
-		const bool roomAnyonePicks = inRoom && (rr.stageChoice == 4u);
-		const bool roomLoserPicksAll = inRoom && (rr.stageChoice == 0u);
+		const bool effectiveInRoom = inRoom && !setup.rankedMode;
+		const StageSelectBranch sssBranch = ResolveStageSelectBranch(
+			setup.rankedMode, directAnyonePicks, inRoom, rr.stageChoice, !rr.starters.empty());
+		const bool effectiveDirectAnyone = (sssBranch == StageSelectBranch::DirectAnyonePicks);
 		const bool isDoublesMatch = setup.teamBattle;
 		if (beginSetup)
 		{
-			if (effectiveDirectAnyone)
+			if (sssBranch == StageSelectBranch::DirectAnyonePicks)
 			{
 				BrawlOnlineCore::StageSetupBeginCustom(
 					localPort, 0u,
 					starters, counterpicks,
 					{}, 0u, false, true, true, true, isDoublesMatch);
 			}
-			else if (roomAnyonePicks)
+			else if (sssBranch == StageSelectBranch::RoomAnyonePicks)
 			{
 				const auto& effStarters = !rr.starters.empty() ? rr.starters : starters;
 				const auto& effCps = !rr.counterpicks.empty() ? rr.counterpicks : counterpicks;
@@ -1466,7 +1469,7 @@ namespace Smash4Online
 					effStarters, effCps,
 					{}, 0u, false, true, true, true, isDoublesMatch);
 			}
-			else if (roomLoserPicksAll)
+			else if (sssBranch == StageSelectBranch::RoomLoserPicksAll)
 			{
 				// Default Room stageChoice=0 (LoserPicks): enter Regular SSS with all stages + Omega unlocked.
 				// Free Play (bestOf <= 1) lets anyone pick on Game 1; sets (Bo3/Bo5/Bo7) let Host pick Game 1
@@ -1479,7 +1482,7 @@ namespace Smash4Online
 					effStarters, effCps,
 					{}, 0u, rr.dsr, game1Anyone, true, true, isDoublesMatch);
 			}
-			else if (inRoom && !rr.starters.empty())
+			else if (sssBranch == StageSelectBranch::RoomCustomStarters)
 			{
 				const bool isStrikeMode = (rr.stageChoice == 2u);
 				if (isStrikeMode)
@@ -1492,7 +1495,17 @@ namespace Smash4Online
 			}
 			else
 			{
-				BrawlOnlineCore::StageSetupBegin(localPort, starters, counterpicks);
+				if (isDoublesMatch)
+				{
+					const bool is4xm = Is4xmSssCompactHeader();
+					BrawlOnlineCore::StageSetupBeginCustom(
+						localPort, 3u, starters, counterpicks,
+						{ 1u, 2u, 1u }, is4xm ? 3u : 2u, true, false, is4xm, false, true);
+				}
+				else
+				{
+					BrawlOnlineCore::StageSetupBegin(localPort, starters, counterpicks);
+				}
 			}
 		}
 		if (setup.rankedMode)
@@ -1510,7 +1523,7 @@ namespace Smash4Online
 		}
 		else
 		{
-			MountRankedSssPluginForStrike(setup, localPort, inRoom, rr, ss, starters, counterpicks, beginSetup);
+			MountRankedSssPluginForStrike(setup, localPort, effectiveInRoom, rr, ss, starters, counterpicks, beginSetup);
 		}
 		const bool rankedPluginOwnsHeader = IsForGloryMode() && ForGloryOnline::Extensions::IsRankedSssActive();
 #else
@@ -1680,13 +1693,18 @@ namespace Smash4Online
 		if (ok && g_inOnlineStageStrike.load(std::memory_order_acquire))
 		{
 #if defined(ENABLE_4GLORY_PLUGIN)
-			if (IsForGloryMode() &&
-			    ForGloryOnline::Extensions::IsRankedSssActive() &&
-			    !ForGloryOnline::Extensions::IsRankedSss2v2TeamsActive() &&
-			    before.actorSlot < 2)
+			if (IsForGloryMode() && ForGloryOnline::Extensions::IsRankedSssActive())
 			{
-				(void)ForGloryOnline::Extensions::ApplyRemoteRankedSss1v1Action(
-					static_cast<uint8_t>(before.actorSlot), stageId, false);
+				if (ForGloryOnline::Extensions::IsRankedSss2v2TeamsActive())
+				{
+					const bool isPickStep = (before.type == BrawlOnlineCore::StageStepType::Pick);
+					(void)ForGloryOnline::Extensions::SubmitLocalRankedSss2v2Action(stageId, isPickStep, false);
+				}
+				else if (before.actorSlot < 2)
+				{
+					(void)ForGloryOnline::Extensions::ApplyRemoteRankedSss1v1Action(
+						static_cast<uint8_t>(before.actorSlot), stageId, false);
+				}
 			}
 #endif
 			SendS4ssPacket();

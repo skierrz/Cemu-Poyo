@@ -45,7 +45,7 @@ namespace
 	constexpr float kFadedAlpha = 0.35f;
 	constexpr uint64_t kFadeAfterMs = 8000;
 	constexpr uint64_t kNoticeMs = 3000;
-	constexpr int kGeometryVersion = 2;
+	constexpr int kGeometryVersion = 3;
 	constexpr int kGeometryUnit = 10000;
 	constexpr int kRefocusFrames = 4;
 	constexpr const char* kWindowId = "###OnlineChat";
@@ -61,13 +61,8 @@ namespace
 	constexpr ImU32 kSpoilerColor = IM_COL32(58, 60, 68, 255);
 	constexpr ImU32 kSpoilerHoverColor = IM_COL32(78, 80, 90, 255);
 
-	// Match BrawlOnline OnlineChatUI.cpp exact font scale (13px base at 720p, 12..18px logical
-	// scaled by OS DPI scale only - never multiplied by viewport height / 720!).
-	constexpr float kFontBasePx = 13.0f;
-	constexpr float kFontBaseHeight = 720.0f;
-	constexpr float kFontGrowth = 0.30f;
-	constexpr float kMinFontPx = 12.0f;
-	constexpr float kMaxFontPx = 18.0f;
+	// Match ComputeChatFontPx() crisp BrawlOnline proportions (14px at 720p, ~16.8px at 1080p,
+	// capped at 22px at 4K, scaled cleanly by OS DPI).
 	constexpr std::array<int, 9> kTextSizeSteps = { 70, 80, 90, 100, 110, 125, 150, 175, 200 };
 
 #ifdef __APPLE__
@@ -433,7 +428,7 @@ namespace
 		Geometry g{};
 		g.pos = { f.safeX + 12.0f * f.scale, f.safeY + 12.0f * f.scale + topClr };
 		g.size = { std::min(22.0f * fontPx, f.safeW * 0.32f), std::min(12.0f * fontPx, f.safeH * 0.35f) };
-		g.collapsed = false;
+		g.collapsed = true;
 		return ClampGeometry(g, f, fontPx);
 	}
 

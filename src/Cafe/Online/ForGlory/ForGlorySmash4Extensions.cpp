@@ -1373,7 +1373,8 @@ namespace ForGloryOnline::Extensions
 	                          const Teams2v2StageStrikePlan& plan,
 	                          const std::array<smash4_online::stage_strike::RankedSssPlayerCardInput, 4>& players,
 	                          const smash4_online::stage_strike::RankedStageRulesetConfig* customCfg,
-	                          bool allowOmegaFdAlias)
+	                          bool allowOmegaFdAlias,
+	                          bool isRankedSet)
 	{
 		auto& st = State();
 		if (!st.armed.load(std::memory_order_acquire) || !plan.valid || localSlot >= 4u)
@@ -1394,10 +1395,10 @@ namespace ForGloryOnline::Extensions
 		st.sssReportedStageLocked = false;
 
 		auto pol = st.rankedSss.policy();
-		pol.allow_omega_fd_alias = allowOmegaFdAlias;
+		pol.allow_omega_fd_alias = (!isRankedSet) && allowOmegaFdAlias;
 		st.rankedSss.set_policy(pol);
 		st.rankedSss.set_online_engaged(true);
-		st.rankedSss.set_ranked_set(false);
+		st.rankedSss.set_ranked_set(isRankedSet);
 		auto buildTeamCard = [&](uint8_t side) {
 			smash4_online::stage_strike::RankedSssTeamCardInput tc{};
 			tc.is_2v2 = true;

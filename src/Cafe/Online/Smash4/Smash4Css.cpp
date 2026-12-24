@@ -1044,6 +1044,142 @@ namespace Smash4Online::Detail
 		ctx.gpr[6] = savedR6;
 	}
 
+	static void SnapLocalHeldCoinToHandIfNeeded(
+		PoyoBridge::GuestHookContext& ctx,
+		int slotIdx) noexcept
+	{
+		if (slotIdx < 0 || slotIdx >= 4 || !g_hasCssCoinSetPos)
+			return;
+		const uint32_t cur = ReadCursorPtrForSlot(slotIdx);
+		if (cur < 0x10000000u || !memory_isAddressRangeAccessible(cur, 0x44u))
+			return;
+		if (ReadBE32(cur + 0x04u) == 0u)
+			return;
+		// Keep cursor->0x41 armed once active (matching CursorManager::Init at 0x0289EBE8) so
+		// CursorManager::coinSync (0x028A00A0) never resets a newly attached coin back to (0, 0).
+		const bool cursorCoinInitFlag = (ReadU8(cur + 0x41u) != 0u);
+		if (!cursorCoinInitFlag)
+			WriteU8(cur + 0x41u, 1u);
+
+		const uint32_t stateObj = ReadBE32(cur + 0x1Cu);
+		const uint32_t coin = ReadBE32(cur + 0x20u);
+		if (stateObj < 0x10000000u || coin < 0x10000000u ||
+		    !memory_isAddressRangeAccessible(stateObj + 0x78u, 8u) ||
+		    !memory_isAddressRangeAccessible(coin, 0x38u))
+			return;
+
+		const float handX = ReadBEFloat(stateObj + 0x78u);
+		const float handY = ReadBEFloat(stateObj + 0x7Cu);
+		const float coinX = ReadBEFloat(coin + 0x10u);
+		const float coinY = ReadBEFloat(coin + 0x14u);
+		const bool coinMoving = (ReadU8(coin + 0x24u) != 0u);
+		float offX = 0.0f;
+		float offY = 0.0f;
+		if (coinMoving && ReadBE32(coin + 0x28u) == stateObj)
+		{
+			offX = ReadBEFloat(coin + 0x2Cu);
+			offY = ReadBEFloat(coin + 0x30u);
+		}
+		const float targetX = handX + offX;
+		const float targetY = handY + offY;
+		bool entrySnapPending = false;
+		{
+			std::lock_guard lk(g_mtx);
+			entrySnapPending = g_cssCoinEntrySnapPending;
+		}
+		const bool targetValid = std::isfinite(targetX) && std::isfinite(targetY) &&
+			(std::fabs(targetX) >= 0.5f || std::fabs(targetY) >= 0.5f);
+		if (!ShouldSnapHeldCoinToHandOnCssEntry(
+			true, entrySnapPending, cursorCoinInitFlag, coinMoving, coinX, coinY, targetX, targetY))
+		{
+			// Once the hand has a real position and the coin is already sitting inside it,
+			// mark initial entry snap complete so later B-recalls preserve retail pull feel.
+			if (entrySnapPending && targetValid &&
+			    std::isfinite(coinX) && std::isfinite(coinY))
+			{
+				const float dx = targetX - coinX;
+				const float dy = targetY - coinY;
+				if ((dx * dx + dy * dy) <= 1.0f)
+				{
+					std::lock_guard lk(g_mtx);
+					g_cssCoinEntrySnapPending = false;
+				}
+			}
+			return;
+		}
+
+		const uint32_t posVa = VaCoinPosScratch();
+		if (posVa == 0u || !memory_isAddressRangeAccessible(posVa, 8u))
+			return;
+		WriteU8(coin + 0x24u, 0u);
+		WriteBEFloat(posVa + 0u, targetX);
+		WriteBEFloat(posVa + 4u, targetY);
+		const uint32_t sr3 = ctx.gpr[3];
+		const uint32_t sr4 = ctx.gpr[4];
+		PoyoBridge::CallGuest(ctx, kVaCssCoinSetPos, coin, posVa);
+		ctx.gpr[3] = sr3;
+		ctx.gpr[4] = sr4;
+		{
+			std::lock_guard lk(g_mtx);
+			g_cssCoinEntrySnapPending = false;
+		}
+	}
+
+	PoyoBridge::GuestHookAction HookCssCoinMoveToward(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+	{
+		// CssCoin::moveToward(r3=coin, r4=stateObj, r5=offsetVec2Ptr, f1=speed) at 0x028A33A8.
+		// On Online CSS entry (or whenever a newly spawned coin sits at (0,0)), snap the coin
+		// straight into the hand instead of slowly gliding it across the screen.
+		if (!g_hasCssCoinSetPos)
+			return PoyoBridge::GuestHookAction::RunOriginal;
+		bool onOnlineCss = false;
+		bool entrySnapPending = false;
+		{
+			std::lock_guard lk(g_mtx);
+			onOnlineCss = g_onlineCssSession && g_onCssLive;
+			entrySnapPending = g_cssCoinEntrySnapPending;
+		}
+		if (!onOnlineCss)
+			return PoyoBridge::GuestHookAction::RunOriginal;
+
+		const uint32_t coin = ctx.gpr[3];
+		const uint32_t stateObj = ctx.gpr[4];
+		const uint32_t offPtr = ctx.gpr[5];
+		if (coin < 0x10000000u || stateObj < 0x10000000u || offPtr < 0x10000000u ||
+		    !memory_isAddressRangeAccessible(coin, 0x38u) ||
+		    !memory_isAddressRangeAccessible(stateObj + 0x78u, 8u) ||
+		    !memory_isAddressRangeAccessible(offPtr, 8u))
+			return PoyoBridge::GuestHookAction::RunOriginal;
+
+		const float handX = ReadBEFloat(stateObj + 0x78u);
+		const float handY = ReadBEFloat(stateObj + 0x7Cu);
+		const float offX = ReadBEFloat(offPtr + 0u);
+		const float offY = ReadBEFloat(offPtr + 4u);
+		const float coinX = ReadBEFloat(coin + 0x10u);
+		const float coinY = ReadBEFloat(coin + 0x14u);
+		const float targetX = handX + offX;
+		const float targetY = handY + offY;
+		if (!ShouldSnapHeldCoinToHandOnCssEntry(
+			true, entrySnapPending, true, true, coinX, coinY, targetX, targetY))
+			return PoyoBridge::GuestHookAction::RunOriginal;
+
+		const uint32_t posVa = VaCoinPosScratch();
+		if (posVa == 0u || !memory_isAddressRangeAccessible(posVa, 8u))
+			return PoyoBridge::GuestHookAction::RunOriginal;
+
+		WriteU8(coin + 0x24u, 0u);
+		WriteBEFloat(posVa + 0u, targetX);
+		WriteBEFloat(posVa + 4u, targetY);
+		const uint32_t sr3 = ctx.gpr[3];
+		const uint32_t sr4 = ctx.gpr[4];
+		const uint32_t sr5 = ctx.gpr[5];
+		PoyoBridge::CallGuest(ctx, kVaCssCoinSetPos, coin, posVa);
+		ctx.gpr[3] = sr3;
+		ctx.gpr[4] = sr4;
+		ctx.gpr[5] = sr5;
+		return PoyoBridge::GuestHookAction::Return;
+	}
+
 	PoyoBridge::GuestHookAction HookCursorIdxToSlot(PoyoBridge::GuestHookContext&, void*) noexcept
 	{
 		return PoyoBridge::GuestHookAction::RunOriginal;
@@ -2427,6 +2563,7 @@ namespace Smash4Online::Detail
 				g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 				g_lastRoomLocalSlot = -1;
 				g_roomSlotTransitionFrame = 0;
+				g_cssCoinEntrySnapPending = true;
 				g_panelP1McForced = false;
 				g_lastCommittedPanel.fill({});
 			}
@@ -2541,6 +2678,7 @@ namespace Smash4Online::Detail
 						oldLocalSlot = g_lastRoomLocalSlot;
 						g_lastRoomLocalSlot = rmSlotProbe.localSlot;
 						g_roomSlotTransitionFrame = cssF;
+						g_cssCoinEntrySnapPending = true;
 						g_restoredPickThisVisit = false;
 						g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 						g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
@@ -2906,6 +3044,10 @@ namespace Smash4Online::Detail
 		// Retail Smash 4 natural CSS flow: NEVER auto-prefill or auto-select a remembered character
 		// on Online CSS (1v1 Unranked, Ranked, Direct, or Rooms). Coin starts in hand (coinHeld=1)
 		// so B/picking work cleanly on every visit with zero ghost-restored fighter or stuck input.
+		if (localSlotIdx >= 0 && !localSittingOut && coinHeld)
+		{
+			SnapLocalHeldCoinToHandIfNeeded(ctx, localSlotIdx);
+		}
 		const bool coinPlaced = (localSlotIdx >= 0 && !localSittingOut && kind0 == 2u && liveFid != 0xFFu && !coinHeld);
 
 		const bool wantBanner = ShouldShowOnlineCssReadyBanner(

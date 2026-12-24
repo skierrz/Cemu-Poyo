@@ -1541,6 +1541,10 @@ namespace Smash4Online
 		}
 		if (PoyoBridge::VerifyGuestSig4(kVaCursorMgrDeactivateCursor, { 0x9421FD58u, 0xBF010288u, 0x7C0802A6u, 0x7C7B1B78u }))
 			g_hasCursorMgrDeactivate = true;
+		if (PoyoBridge::VerifyGuestSig4(kVaCssCoinSetPos, { 0x81840000u, 0x80040004u, 0x91830010u, 0x90030014u }))
+			g_hasCssCoinSetPos = true;
+		if (PoyoBridge::VerifyGuestSig4(kVaCssCoinMoveToward, { 0xD0230034u, 0x39800001u, 0x99830024u, 0x81650004u }))
+			PoyoBridge::RegisterGuestHook(kVaCssCoinMoveToward, &HookCssCoinMoveToward, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(kVaPadManagerGetPad, { 0x89830000u, 0x2C0C0000u, 0x41820020u, 0x2804001Au }))
 			g_hasPadMgrGetPad = true;
 		if (PoyoBridge::VerifyGuestSig4(0x0204CC08u, { 0x9421FF50u, 0x7C0802A6u, 0xBF410098u, 0x7C9E2378u }))

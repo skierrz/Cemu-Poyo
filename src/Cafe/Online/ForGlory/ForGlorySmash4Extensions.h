@@ -242,7 +242,8 @@ namespace ForGloryOnline::Extensions
 	                          const Teams2v2StageStrikePlan& plan,
 	                          const std::array<smash4_online::stage_strike::RankedSssPlayerCardInput, 4>& players,
 	                          const smash4_online::stage_strike::RankedStageRulesetConfig* customCfg = nullptr,
-	                          bool allowOmegaFdAlias = false);
+	                          bool allowOmegaFdAlias = false,
+	                          bool isRankedSet = false);
 	bool UpdateRankedSss2v2Cards(const Teams2v2StageStrikePlan& plan,
 	                             const std::array<smash4_online::stage_strike::RankedSssPlayerCardInput, 4>& players);
 	bool AdvanceRankedSssNextGame(uint8_t prevWinnerSide, uint16_t prevStageId, uint8_t prevStageForm);

@@ -209,6 +209,20 @@ namespace ForGloryOnline::CoreBackend
 	bool ReplayLoadForPlayback(const std::string& path, BrawlOnlineCore::LoadedReplay& out, std::string& errOut);
 	void ReplayGetStats(bool& recording, std::string& lastPath, uint32_t& framesRecorded, uint32_t& spectateChunks);
 
+	// Resolve live numeric in-match ping (ms) for HUD display:
+	// - Any finite measured RTT > 0 ms rounds to >= 1 ms (so sub-ms loopback renders "1 ms", never "-- ms").
+	// - Once connected with confirmed remote peer traffic (even on zero-tick loopback where RTT == 0.0f),
+	//   returns 0 ms instead of staying stuck on -1 ("-- ms").
+	// - Returns -1 only while unconnected or before any peer traffic has arrived.
+	inline int ResolveLiveDisplayPingMs(float measuredRttMs, bool connected, bool hasRemoteTraffic) noexcept
+	{
+		if (std::isfinite(measuredRttMs) && measuredRttMs > 0.0f)
+			return std::max(1, static_cast<int>(std::lround(measuredRttMs)));
+		if (connected && hasRemoteTraffic)
+			return 0;
+		return -1;
+	}
+
 	// Resolves Wave 1/2 queue gate policy for cemu-poyo: curated listed mods
 	// (4xM 1.8.2 + 4xM 1.8.2 Trigger Fix af58749f...) are enabled for both Ranked and
 	// Unranked public queues unless explicitly disabled via FORGLORY_RANKED_ENABLED=0
