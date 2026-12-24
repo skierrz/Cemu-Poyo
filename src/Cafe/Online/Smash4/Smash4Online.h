@@ -2613,6 +2613,61 @@ namespace Smash4Online
 		return tapped;
 	}
 
+	// Auto-dismisses WithFriendsMenu whenever the game has left MenuButtonSequenceScene /
+	// MenuViewWifiScene (vtbl=0x1010F20C, viewId=2) or entered an active online session state,
+	// preventing the With Friends modal from ever staying drawn over other menus or gameplay.
+	inline constexpr bool ShouldAutoDismissWithFriendsModal(
+		CodePromptKind prompt,
+		std::string_view curScene,
+		uint32_t activeMenuViewVtbl,
+		int32_t activeMenuViewId,
+		State curState) noexcept
+	{
+		if (prompt != CodePromptKind::WithFriendsMenu)
+			return false;
+		if (curState != State::LocalCssIdle)
+			return true;
+		if (!curScene.empty() && curScene != "MenuButtonSequenceScene")
+			return true;
+		if (activeMenuViewVtbl != 0u && activeMenuViewVtbl != 0x1010F20Cu)
+			return true;
+		if (activeMenuViewId >= 0 && activeMenuViewId != 2)
+			return true;
+		return false;
+	}
+
+	// Allows active secondary KPAD/VPAD channels (e.g. XInput configured on Controller 2+)
+	// to cancel PracticeScene waiting room search and navigate/dismiss online modals instead
+	// of being silenced and softlocking the player.
+	inline constexpr bool ShouldRouteSecondaryPadChannelToOnlineFilter(
+		int channel,
+		bool inPracticeQueue,
+		CodePromptKind prompt) noexcept
+	{
+		if (channel == 0)
+			return true;
+		return inPracticeQueue || prompt != CodePromptKind::None;
+	}
+
+	inline bool HasUserIdentityChanged(
+		std::string_view prevUid,
+		std::string_view prevPlayKey,
+		std::string_view prevConnectCode,
+		std::string_view prevDisplayName,
+		std::string_view prevTag,
+		std::string_view curUid,
+		std::string_view curPlayKey,
+		std::string_view curConnectCode,
+		std::string_view curDisplayName,
+		std::string_view curTag) noexcept
+	{
+		return prevUid != curUid ||
+		       prevPlayKey != curPlayKey ||
+		       prevConnectCode != curConnectCode ||
+		       prevDisplayName != curDisplayName ||
+		       prevTag != curTag;
+	}
+
 	// Muted dark transition curtain opacity during launcher join-room.json CSS boot.
 	// Holds opaque (1.0) while booting through rapid menu scenes until CSS settles,
 	// then fades smoothly to 0.0 over kFadeMs, with a hard kMaxHoldMs fail-open timeout.

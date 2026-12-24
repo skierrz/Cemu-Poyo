@@ -847,7 +847,16 @@ WXLRESULT MainWindow::MSWWindowProc(WXUINT nMsg, WXWPARAM wParam, WXLPARAM lPara
 	{
 		if (wParam == DBT_DEVNODES_CHANGED)
 		{
-			InputManager::instance().on_device_changed();
+			// Coalesce and defer device-change reconnection off MSWWindowProc so USB detach
+			// storms (e.g. GameCube adapter disconnect / driver switch while Input Settings is
+			// open) never block WM_DEVICECHANGE or re-enter InputManager::m_mutex on the GUI thread.
+			if (!m_deviceChangePending.exchange(true, std::memory_order_acq_rel))
+			{
+				CallAfter([this]() {
+					m_deviceChangePending.store(false, std::memory_order_release);
+					InputManager::instance().on_device_changed();
+				});
+			}
 		}
 	}
 

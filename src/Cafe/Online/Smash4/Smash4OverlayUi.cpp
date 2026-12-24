@@ -341,8 +341,26 @@ namespace
 		const float modalH = hdrH + rowsH + footerTopGap + footerH;
 
 		float cx0 = 0.0f, cy0 = 0.0f, innerW = 0.0f;
+		const float cardX0 = std::round(v.px(0.50f) - modalW * 0.5f);
+		const float cardY0 = std::round(v.py(0.50f) - modalH * 0.5f);
+		const float cardX1 = cardX0 + modalW;
+		const float cardY1 = cardY0 + modalH;
 		RenderModalCardShell(v, v.px(0.50f), v.py(0.50f), modalW, modalH,
 			title, subtitle, 0u, 0u, cx0, cy0, innerW);
+
+		// Global Escape or click outside the modal card cleanly dismisses With Friends.
+		bool dismissModal = ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+		if (!dismissModal && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+		{
+			const ImVec2 mp = ImGui::GetMousePos();
+			if (mp.x < cardX0 || mp.x > cardX1 || mp.y < cardY0 || mp.y > cardY1)
+				dismissModal = true;
+		}
+		if (dismissModal)
+		{
+			Smash4Online::CancelCodePrompt();
+			return;
+		}
 
 		int hovered = -1;
 		ImGui::SetNextWindowPos(ImVec2(cx0, cy0), ImGuiCond_Always);
@@ -363,8 +381,6 @@ namespace
 					hovered = i;
 				ImGui::PopID();
 			}
-			if (ImGui::IsKeyPressed(ImGuiKey_Escape))
-				Smash4Online::CancelCodePrompt();
 		}
 		ImGui::End();
 		ImGui::PopStyleVar();

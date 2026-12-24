@@ -260,7 +260,7 @@ namespace Smash4Online
 			g_resetInputEdgesMask.store(0x07u, std::memory_order_release);
 			if (kind == CodePromptKind::WithFriendsMenu)
 			{
-				g_withFriendsCursor = std::clamp(g_withFriendsCursor, 0, 3);
+				g_withFriendsCursor = std::clamp(g_withFriendsCursor, 0, 2);
 			}
 			else if (kind == CodePromptKind::DirectConnectCode || kind == CodePromptKind::JoinRoomCode || kind == CodePromptKind::RulesetCode)
 			{
@@ -1892,6 +1892,11 @@ namespace Smash4Online
 		if (channel != 0)
 		{
 			const MenuFilterSnapshot snap = SnapshotMenuFilterState(curState);
+			const bool inPractice = g_inPracticeQueue.load(std::memory_order_acquire);
+			if (ShouldRouteSecondaryPadChannelToOnlineFilter(channel, inPractice, snap.prompt))
+			{
+				return FilterCanonicalMenuInput(LocalPadSource::Vpad, -1, hold, trig, release, lx, ly, rx, ry, &snap);
+			}
 			const bool block = snap.onlineCssSession || snap.prompt != CodePromptKind::None;
 			if (block || curState == State::StageStriking || curState == State::LaunchingMatch ||
 			    g_inOnlineStageStrike.load(std::memory_order_acquire))
@@ -1927,6 +1932,21 @@ namespace Smash4Online
 		if (channel != 0)
 		{
 			const MenuFilterSnapshot snap = SnapshotMenuFilterState(curState);
+			const bool inPractice = g_inPracticeQueue.load(std::memory_order_acquire);
+			if (ShouldRouteSecondaryPadChannelToOnlineFilter(channel, inPractice, snap.prompt))
+			{
+				uint32_t ch = ProButtonsToCanonical(hold);
+				uint32_t ct = ProButtonsToCanonical(trig);
+				uint32_t cr = ProButtonsToCanonical(release);
+				if (FilterCanonicalMenuInput(LocalPadSource::Kpad, -1, ch, ct, cr, lx, ly, rx, ry, &snap))
+				{
+					hold = CanonicalToProButtons(ch);
+					trig = CanonicalToProButtons(ct);
+					release = CanonicalToProButtons(cr);
+					return true;
+				}
+				return false;
+			}
 			const bool block = snap.onlineCssSession || snap.prompt != CodePromptKind::None;
 			if (block || curState == State::StageStriking || curState == State::LaunchingMatch ||
 			    g_inOnlineStageStrike.load(std::memory_order_acquire))

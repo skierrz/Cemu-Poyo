@@ -978,6 +978,9 @@ namespace ForGloryOnline::CoreBackend
 			const std::string prevHost = g_mmHost;
 			const uint16_t prevPort = g_mmPort;
 			const std::string prevUid = g_userIdentity.uid_str;
+			const std::string prevPlayKey = g_userIdentity.play_key;
+			const std::string prevConnectCode = g_userIdentity.connect_code;
+			const std::string prevDisplayName = g_userIdentity.display_name;
 			const std::string prevTag = g_userIdentity.effective_player_tag();
 
 			smash4_online::UserIdentity parsed{};
@@ -1031,7 +1034,11 @@ namespace ForGloryOnline::CoreBackend
 			{
 				const bool endpointChanged = (g_mmHost != prevHost || g_mmPort != prevPort);
 				const bool identityChanged =
-					(g_userIdentity.uid_str != prevUid || g_userIdentity.effective_player_tag() != prevTag);
+					(g_userIdentity.uid_str != prevUid ||
+					 g_userIdentity.play_key != prevPlayKey ||
+					 g_userIdentity.connect_code != prevConnectCode ||
+					 g_userIdentity.display_name != prevDisplayName ||
+					 g_userIdentity.effective_player_tag() != prevTag);
 				if (endpointChanged)
 				{
 					if (g_mmHost == "127.0.0.1" || g_mmHost == "::1" || g_mmHost == "localhost")
@@ -1039,10 +1046,16 @@ namespace ForGloryOnline::CoreBackend
 					(void)g_mmSock.ConfigureEndpoint(g_mmHost, g_mmPort);
 					NatTraversal::GlobalNatTraversal().UpdateEndpoint(g_mmHost, g_mmPort, g_relayOnly);
 				}
-				if (identityChanged)
+				const bool safeToReconfigureMm =
+					(g_mmClient.state() == smash4_online::MatchmakingState::kIdle &&
+					 !g_netHost.is_transport_connected() &&
+					 !g_netHost.has_active_handover());
+				if (identityChanged && safeToReconfigureMm)
 					g_clientId = GenerateClientId(g_userIdentity.uid_str, g_userIdentity.effective_player_tag());
-				if (endpointChanged || identityChanged)
+				if (endpointChanged || (identityChanged && safeToReconfigureMm))
 					ConfigureMmClientLocked();
+				if (identityChanged)
+					WriteGameStatusLocked(true);
 			}
 		}
 
@@ -3221,6 +3234,7 @@ namespace ForGloryOnline::CoreBackend
 		std::lock_guard lk(Detail::g_mtx);
 		if (Detail::g_initialized)
 		{
+			Detail::ParseUserJsonFileLocked(false);
 			Detail::PollJoinRoomIpcLocked(false);
 			Detail::FlushAndPumpMmLocked();
 			Detail::WriteGameStatusLocked(false);

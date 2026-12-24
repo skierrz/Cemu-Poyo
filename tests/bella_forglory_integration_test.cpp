@@ -10870,6 +10870,47 @@ namespace
 
 		std::printf("  [PASS] Suite 47: Rebecca 4xM Offline/Public-Room Ruleset & ProGCC 3.2 Trigger KeyConfig Parity\n");
 	}
+
+	void TestV038WithFriendsGuardSecondaryPadRoutingAndLiveUserJsonSync()
+	{
+		// 1. #81: WithFriendsMenu stays open ONLY on MenuButtonSequenceScene + MenuViewWifiScene
+		//    (vtbl=0x1010F20C, viewId=2) while LocalCssIdle; auto-dismisses on any other view/scene/state.
+		BFG_CHECK(!Smash4Online::ShouldAutoDismissWithFriendsModal(
+			Smash4Online::CodePromptKind::WithFriendsMenu, "MenuButtonSequenceScene", 0x1010F20Cu, 2, Smash4Online::State::LocalCssIdle));
+		BFG_CHECK(!Smash4Online::ShouldAutoDismissWithFriendsModal(
+			Smash4Online::CodePromptKind::None, "MeleeScene", 0x1010E208u, 0, Smash4Online::State::InMatchRollback));
+		BFG_CHECK(Smash4Online::ShouldAutoDismissWithFriendsModal(
+			Smash4Online::CodePromptKind::WithFriendsMenu, "MenuButtonSequenceScene", 0x1010E208u, 0, Smash4Online::State::LocalCssIdle));
+		BFG_CHECK(Smash4Online::ShouldAutoDismissWithFriendsModal(
+			Smash4Online::CodePromptKind::WithFriendsMenu, "MenuButtonSequenceScene", 0x1010F20Cu, 1, Smash4Online::State::LocalCssIdle));
+		BFG_CHECK(Smash4Online::ShouldAutoDismissWithFriendsModal(
+			Smash4Online::CodePromptKind::WithFriendsMenu, "CharacterSelectNormalScene", 0x1010F20Cu, 2, Smash4Online::State::LocalCssIdle));
+		BFG_CHECK(Smash4Online::ShouldAutoDismissWithFriendsModal(
+			Smash4Online::CodePromptKind::WithFriendsMenu, "MeleeScene", 0u, -1, Smash4Online::State::InMatchRollback));
+
+		// 2. #75 & #81: secondary KPAD/VPAD channels (Controller 2+) route into online filter
+		//    during PracticeScene waiting room or open modals so XInput/Pro users cannot be softlocked.
+		BFG_CHECK(Smash4Online::ShouldRouteSecondaryPadChannelToOnlineFilter(0, false, Smash4Online::CodePromptKind::None));
+		BFG_CHECK(!Smash4Online::ShouldRouteSecondaryPadChannelToOnlineFilter(1, false, Smash4Online::CodePromptKind::None));
+		BFG_CHECK(Smash4Online::ShouldRouteSecondaryPadChannelToOnlineFilter(1, true, Smash4Online::CodePromptKind::None));
+		BFG_CHECK(Smash4Online::ShouldRouteSecondaryPadChannelToOnlineFilter(2, false, Smash4Online::CodePromptKind::WithFriendsMenu));
+
+		// 3. #60 & #76: HasUserIdentityChanged detects playKey rotation, connectCode assignment, and displayName rename.
+		BFG_CHECK(!Smash4Online::HasUserIdentityChanged(
+			"u1", "pk1", "ARC#318", "ArcSSB", "ArcSSB",
+			"u1", "pk1", "ARC#318", "ArcSSB", "ArcSSB"));
+		BFG_CHECK(Smash4Online::HasUserIdentityChanged(
+			"u1", "pk1", "ARC#318", "ArcSSB", "ArcSSB",
+			"u1", "pk2", "ARC#318", "ArcSSB", "ArcSSB"));
+		BFG_CHECK(Smash4Online::HasUserIdentityChanged(
+			"u1", "pk1", "ARC#318", "ArcSSB", "ArcSSB",
+			"u1", "pk1", "ARC#318", "angelic.", "angelic."));
+		BFG_CHECK(Smash4Online::HasUserIdentityChanged(
+			"u1", "pk1", "", "ArcSSB", "ArcSSB",
+			"u1", "pk1", "ARC#318", "ArcSSB", "ArcSSB"));
+
+		std::printf("  [PASS] Suite 48: #81 WithFriends Guard, #75 Secondary Pad Routing, #60/#76 Identity Sync\n");
+	}
 } // namespace
 
 int main()
@@ -11014,10 +11055,13 @@ int main()
 		std::printf("[46/47] TestV038BottomRightOsdPeerWaitAndPostMatchTelemetry...\n");
 		std::fflush(stdout);
 		TestV038BottomRightOsdPeerWaitAndPostMatchTelemetry();
-		std::printf("[47/47] TestV038RebeccaRulesetAndProGccTriggerParity...\n");
+		std::printf("[47/48] TestV038RebeccaRulesetAndProGccTriggerParity...\n");
 		std::fflush(stdout);
 		TestV038RebeccaRulesetAndProGccTriggerParity();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 47 SUITES PASSED\n");
+		std::printf("[48/48] TestV038WithFriendsGuardSecondaryPadRoutingAndLiveUserJsonSync...\n");
+		std::fflush(stdout);
+		TestV038WithFriendsGuardSecondaryPadRoutingAndLiveUserJsonSync();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 48 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

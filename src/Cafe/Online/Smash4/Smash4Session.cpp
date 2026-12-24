@@ -888,6 +888,17 @@ namespace Smash4Online
 			out.localFighterId = g_localLiveFighterId;
 			out.localCostumeId = g_localLiveCostumeId;
 			out.targetCode = code;
+			if (ShouldAutoDismissWithFriendsModal(
+			        g_codePrompt,
+			        GetCurrentSceneName(),
+			        g_activeMenuViewVtbl.load(std::memory_order_acquire),
+			        g_activeMenuViewId.load(std::memory_order_acquire),
+			        out.state))
+			{
+				g_codePrompt = CodePromptKind::None;
+				g_codePromptError.clear();
+				BumpFilterSnapEpoch();
+			}
 			out.codePrompt = g_codePrompt;
 			out.codePromptError = g_codePromptError;
 			out.roomLocalReady = g_roomLocalReady;

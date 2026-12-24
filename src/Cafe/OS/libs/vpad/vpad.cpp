@@ -506,6 +506,15 @@ namespace vpad
 					status->leftStick.y = ly;
 					status->rightStick.x = rx;
 					status->rightStick.y = ry;
+					if (h == 0u && t == 0u && r == 0u)
+					{
+						status->tpData.touch = 0;
+						status->tpData.validity = VPAD_TP_VALIDITY_INVALID_XY;
+						status->tpProcessed1.touch = 0;
+						status->tpProcessed1.validity = VPAD_TP_VALIDITY_INVALID_XY;
+						status->tpProcessed2.touch = 0;
+						status->tpProcessed2.validity = VPAD_TP_VALIDITY_INVALID_XY;
+					}
 				}
 			}
 			if (error)

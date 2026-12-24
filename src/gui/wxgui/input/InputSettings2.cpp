@@ -497,7 +497,10 @@ void InputSettings2::on_controller_changed()
 			{
 				if (const auto controller = data->ref())
 				{
-					if (controller->connect())
+					// InputManager::on_device_changed() already attempted reconnect before emitting
+					// Events::ControllerChanged; query connection status directly so USB detach bursts
+					// never stall the GUI thread with duplicate blocking connect() calls.
+					if (controller->is_connected())
 						page_data.m_controller_connected->SetBitmap(m_connected);
 					else
 						page_data.m_controller_connected->SetBitmap(m_disconnected);

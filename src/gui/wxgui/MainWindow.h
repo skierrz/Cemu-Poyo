@@ -80,6 +80,7 @@ public:
 
 #if BOOST_OS_WINDOWS
 	WXLRESULT MSWWindowProc(WXUINT nMsg, WXWPARAM wParam, WXLPARAM lParam) override;
+	std::atomic<bool> m_deviceChangePending{false};
 #endif
 	void OpenSettings();
 
