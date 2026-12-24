@@ -32,28 +32,17 @@ namespace ForGloryOnline::CoreBackend
 			                          wiiunet::RelayRouteKind route,
 			                          float fallbackRttMs) noexcept
 			{
-				if (adapter.RelayActive())
-				{
-					if (route == wiiunet::RelayRouteKind::kDirectP2P ||
-					    route == wiiunet::RelayRouteKind::kDirectIPv6)
-					{
-						const uint16_t d = adapter.PeerDirectRttMs(peerSlot);
-						if (d != 0xFFFFu)
-							return static_cast<int32_t>(d);
-					}
-					else if (route == wiiunet::RelayRouteKind::kRegionalRelay)
-					{
-						const uint16_t r = adapter.PeerRelayedRttMs(peerSlot);
-						if (r != 0xFFFFu)
-							return static_cast<int32_t>(r);
-						const uint16_t leg = adapter.ActiveRelayRttMs();
-						if (leg != 0xFFFFu)
-							return static_cast<int32_t>(leg);
-					}
-				}
-				if (fallbackRttMs > 0.0f && std::isfinite(fallbackRttMs))
-					return static_cast<int32_t>(std::lround(fallbackRttMs));
-				return -1;
+				const uint16_t directRtt = adapter.RelayActive() ? adapter.PeerDirectRttMs(peerSlot) : 0xFFFFu;
+				const uint16_t relayedRtt = adapter.RelayActive() ? adapter.PeerRelayedRttMs(peerSlot) : 0xFFFFu;
+				return NatTraversal::ResolveRouteRttMs(route, directRtt, relayedRtt, fallbackRttMs);
+			}
+
+			int32_t ResolveRouteRelayLegMs(const Rollback::WiiuNetAdapter& adapter,
+			                               wiiunet::RelayRouteKind route) noexcept
+			{
+				if (!adapter.RelayActive())
+					return -1;
+				return NatTraversal::ResolveRouteRelayLegMs(route, adapter.ActiveRelayRttMs());
 			}
 
 			void MaybeEmitRouteDiagnostic(const Rollback::WiiuNetAdapter& adapter,
@@ -72,6 +61,7 @@ namespace ForGloryOnline::CoreBackend
 				const wiiunet::NatMappingStatus relayNat =
 					relayActive ? adapter.RelayNatMappingStatus() : wiiunet::NatMappingStatus{};
 				const int32_t rttMs = ResolveRouteRttMs(adapter, peerSlot, route, liveRttMs);
+				const int32_t relayLegRttMs = ResolveRouteRelayLegMs(adapter, route);
 				bool peerHasIpv6 = false;
 				bool peerHasIpv4Cand = false;
 				for (const auto& t : cfg.relayPeerTargets)
@@ -90,7 +80,8 @@ namespace ForGloryOnline::CoreBackend
 					cfg.carrierChangedPortDslite,
 					switched,
 					peerHasIpv6,
-					peerHasIpv4Cand);
+					peerHasIpv4Cand,
+					relayLegRttMs);
 				EmitLog(NatTraversal::FormatRouteDiagnosticLog(snap));
 			}
 
@@ -525,8 +516,10 @@ namespace ForGloryOnline::CoreBackend
 			}
 			// Measure real 2-leg peer RTT AND jitter right after handshake (BEFORE Frame 0 starts!)
 			// so Auto Input Delay locks to the true P95 effective RTT (rtt + 2 * jitter).
+			const uint16_t relayLegRttMs = m_adapter.RelayActive() ? m_adapter.ActiveRelayRttMs() : 0xFFFFu;
+			const uint32_t preMatchRttWaitMs = NatTraversal::ComputePreMatchRttWaitMs(relayLegRttMs);
 			float preMatchJitter = 0.0f;
-			const float preMatchRtt = m_adapter.MeasurePreMatchRttAndJitterMs(280u, preMatchJitter);
+			const float preMatchRtt = m_adapter.MeasurePreMatchRttAndJitterMs(preMatchRttWaitMs, preMatchJitter);
 			int appliedDelay = cfgCopy.localDelay;
 			float appliedRtt = 0.0f;
 			float appliedJitter = 0.0f;
