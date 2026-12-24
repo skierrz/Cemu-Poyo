@@ -10866,6 +10866,29 @@ namespace
 			kc3[0x23u] = 0x03u; // ZL = Shield
 			BFG_CHECK(ProjectActiveControllerKeyConfigToGc(kc3, LocalPadSource::Vpad));
 			BFG_CHECK(kc3[0x00u] == 0x03u);
+
+			// Case 4: HOJA / ProGCC 3.2 Mechanical Trigger invariant (analog == 0, digital click == 1):
+			// apply_local_gc_trigger_fix must NEVER suppress digital L/R clicks when analog travel is 0,
+			// and when enabled must promote tl/tr to kTriggerMax so retail PadGc::update registers L/R.
+			{
+				wiiunet::smash4::Smash4Pad mech{};
+				mech.buttons = wiiunet::smash4::kBtnL | wiiunet::smash4::kBtnR;
+				mech.tl = 0u;
+				mech.tr = 0u;
+				wiiunet::smash4::apply_local_gc_trigger_fix(mech, true);
+				BFG_CHECK((mech.buttons & wiiunet::smash4::kBtnL) != 0u);
+				BFG_CHECK((mech.buttons & wiiunet::smash4::kBtnR) != 0u);
+				BFG_CHECK(mech.tl == static_cast<uint8_t>(wiiunet::smash4::kTriggerMax));
+				BFG_CHECK(mech.tr == static_cast<uint8_t>(wiiunet::smash4::kTriggerMax));
+
+				wiiunet::smash4::Smash4Pad mechOff{};
+				mechOff.buttons = wiiunet::smash4::kBtnL;
+				mechOff.tl = 0u;
+				mechOff.tr = 0u;
+				wiiunet::smash4::apply_local_gc_trigger_fix(mechOff, false);
+				BFG_CHECK((mechOff.buttons & wiiunet::smash4::kBtnL) != 0u);
+				BFG_CHECK(mechOff.tl == 0u);
+			}
 		}
 
 		std::printf("  [PASS] Suite 47: Rebecca 4xM Offline/Public-Room Ruleset & ProGCC 3.2 Trigger KeyConfig Parity\n");

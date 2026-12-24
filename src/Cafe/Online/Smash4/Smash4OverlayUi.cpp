@@ -1320,11 +1320,6 @@ namespace
 
 		AddTranslucentCard(v.dl, ImVec2(bx0, by0), ImVec2(bx0 + bw, by0 + bh), rad, v.sc,
 			pal.cardFill, FadeColor(accent, 0.65f), std::max(1.0f, v.sc));
-		const float accentH = std::max(2.0f, std::round(2.5f * v.sc));
-		v.dl->AddRectFilled(
-			ImVec2(bx0 + rad, by0 + 1.0f),
-			ImVec2(bx0 + bw - rad, by0 + 1.0f + accentH),
-			FadeColor(accent, 0.90f), accentH * 0.5f);
 
 		const char* bTitle = isDesync ? "DESYNC DETECTED" : "OPPONENT DISCONNECTED";
 		const float btSz = v.bigSz * 0.92f;

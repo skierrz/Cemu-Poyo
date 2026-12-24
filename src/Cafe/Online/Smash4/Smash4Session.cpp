@@ -890,7 +890,7 @@ namespace Smash4Online
 			out.targetCode = code;
 			if (ShouldAutoDismissWithFriendsModal(
 			        g_codePrompt,
-			        GetCurrentSceneName(),
+			        g_currentScene,
 			        g_activeMenuViewVtbl.load(std::memory_order_acquire),
 			        g_activeMenuViewId.load(std::memory_order_acquire),
 			        out.state))
