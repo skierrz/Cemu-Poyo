@@ -917,7 +917,6 @@ namespace Smash4Online
 			out.roomRules = g_roomRules;
 			out.roomRulesTab = g_roomRulesTab;
 			out.roomStageSwitchCursor = g_roomStageSwitchCursor;
-			out.roomGcTriggerFix = IsRoomGcTriggerFixEnabled();
 			if (!g_roomRulesToast.empty() && now < g_roomRulesToastUntil)
 				out.roomRulesToast = g_roomRulesToast;
 			out.availableRulesets = g_availableRulesets;
@@ -1072,6 +1071,7 @@ namespace Smash4Online
 			if (!g_onlineCssTransientError.empty() && now < g_onlineCssErrorUntil)
 				transientErr = g_onlineCssTransientError;
 		}
+		out.roomGcTriggerFix = IsRoomGcTriggerFixEnabled();
 		if (out.inMatchNet)
 		{
 			if (!netHud.remoteName.empty())
@@ -2000,6 +2000,7 @@ namespace Smash4Online
 
 	bool RoomSetVisibility(BrawlOnlineCore::RoomVisibility vis)
 	{
+		bool mockHandled = false;
 		{
 			std::lock_guard lk(g_mtx);
 			g_roomOptHasVis = true;
@@ -2012,9 +2013,13 @@ namespace Smash4Online
 				g_mockRoomSnapshot.inviteOnly = (vis == BrawlOnlineCore::RoomVisibility::Invite);
 				++g_cssMockVersion;
 				g_cssMsbtRefreshPending = true;
-				UpdateOnlineCssMsbtOverrides();
-				return true;
+				mockHandled = true;
 			}
+		}
+		if (mockHandled)
+		{
+			UpdateOnlineCssMsbtOverrides();
+			return true;
 		}
 		const bool ok = BrawlOnlineCore::IsAvailable() && g_coreInited ? BrawlOnlineCore::RoomSetVisibility(vis) : false;
 		UpdateOnlineCssMsbtOverrides();
@@ -2039,6 +2044,7 @@ namespace Smash4Online
 
 	bool RoomSetTeamsMode(BrawlOnlineCore::RoomTeamsMode mode)
 	{
+		bool mockHandled = false;
 		{
 			std::lock_guard lk(g_mtx);
 			g_roomOptHasTeams = true;
@@ -2049,9 +2055,13 @@ namespace Smash4Online
 				g_mockRoomSnapshot.teams = (mode != BrawlOnlineCore::RoomTeamsMode::Ffa);
 				++g_cssMockVersion;
 				g_cssMsbtRefreshPending = true;
-				UpdateOnlineCssMsbtOverrides();
-				return true;
+				mockHandled = true;
 			}
+		}
+		if (mockHandled)
+		{
+			UpdateOnlineCssMsbtOverrides();
+			return true;
 		}
 		const bool ok = BrawlOnlineCore::IsAvailable() && g_coreInited ? BrawlOnlineCore::RoomSetTeamsMode(mode) : false;
 		UpdateOnlineCssMsbtOverrides();
