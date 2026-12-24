@@ -579,6 +579,23 @@ if(CEMU_BUILD_TESTS)
 		set_property(TARGET CemuAudioLatencyTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuAudioLatency COMMAND CemuAudioLatencyTest)
+
+	if(ENABLE_VULKAN)
+		add_executable(CemuVulkanGplTest
+			tests/vulkan_gpl_test.cpp
+			src/Cafe/HW/Latte/Renderer/Vulkan/VulkanGplCache.cpp
+		)
+		target_include_directories(CemuVulkanGplTest PRIVATE
+			${CMAKE_CURRENT_SOURCE_DIR}/src
+			${CMAKE_CURRENT_SOURCE_DIR}/dependencies/Vulkan-Headers/include
+		)
+		if(MSVC)
+			set_property(TARGET CemuVulkanGplTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+		elseif(UNIX AND NOT APPLE)
+			target_link_libraries(CemuVulkanGplTest PRIVATE ${CMAKE_DL_LIBS})
+		endif()
+		add_test(NAME CemuVulkanGpl COMMAND CemuVulkanGplTest)
+	endif()
 endif()
 
 add_subdirectory(src)

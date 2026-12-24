@@ -13,7 +13,7 @@
 #include "Cafe/HW/Latte/Common/RegisterSerializer.h"
 #include "HW/Latte/Renderer/RendererCore.h"
 
-RendererShaderVk* rectsEmulationGS_generate(LatteDecompilerShader* vertexShader, const LatteContextRegister& latteRegister)
+RendererShaderVk* rectsEmulationGS_generate(LatteDecompilerShader* vertexShader, const LatteContextRegister& latteRegister, uint64_t* outHashLo = nullptr, uint64_t* outHashHi = nullptr)
 {
 	std::string gsSrc;
 
@@ -107,6 +107,9 @@ RendererShaderVk* rectsEmulationGS_generate(LatteDecompilerShader* vertexShader,
 	gsSrc.append("}\r\n");
 
 	gsSrc.append("}\r\n");
+
+	if (outHashLo && outHashHi)
+		ComputeRectEmulationGsHash128(gsSrc.data(), gsSrc.size(), *outHashLo, *outHashHi);
 
 	auto vkShader = new RendererShaderVk(RendererShader::ShaderType::kGeometry, 0, 0, false, false, gsSrc);
 	vkShader->PreponeCompilation(true);
@@ -241,7 +244,7 @@ bool PipelineCompiler::ConsumesBlendConstants(VkBlendFactor blendFactor)
 	return false;
 }
 
-void PipelineCompiler::CreateDescriptorSetLayout(VulkanRenderer* vkRenderer, LatteDecompilerShader* shader, VkDescriptorSetLayout& layout, PipelineInfo* vkrPipelineInfo)
+void PipelineCompiler::CreateDescriptorSetLayout(VulkanRenderer* vkRenderer, LatteDecompilerShader* shader, VkDescriptorSetLayout& layout, PipelineInfo* vkrPipelineInfo, GplDescriptorSetLayoutKey* outGplLayoutKey)
 {
 	// create vertex shader descriptor set
 	std::vector<VkDescriptorSetLayoutBinding> descriptorSetLayoutBindings;
@@ -327,6 +330,21 @@ void PipelineCompiler::CreateDescriptorSetLayout(VulkanRenderer* vkRenderer, Lat
 		vkrPipelineInfo->dynamicOffsetInfo.hasUniformVar[stageIndex] = true;
 	if (shader->resourceMapping.hasUniformBuffers())
 		vkrPipelineInfo->dynamicOffsetInfo.hasUniformBuffers[stageIndex] = true;
+
+	if (outGplLayoutKey)
+	{
+		outGplLayoutKey->bindings.clear();
+		outGplLayoutKey->bindings.reserve(descriptorSetLayoutBindings.size());
+		for (const auto& entry : descriptorSetLayoutBindings)
+		{
+			outGplLayoutKey->bindings.push_back({
+				entry.binding,
+				entry.descriptorType,
+				entry.descriptorCount,
+				entry.stageFlags
+			});
+		}
+	}
 
 	VkDescriptorSetLayoutCreateInfo layoutInfo = {};
 	layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
@@ -700,7 +718,7 @@ void PipelineCompiler::InitDescriptorSetLayouts(VulkanRenderer* vkRenderer, Pipe
 	if (vertexShader)
 	{
 		cemu_assert_debug(descriptorSetLayoutCount == 0);
-		CreateDescriptorSetLayout(vkRenderer, vertexShader, descriptorSetLayout[descriptorSetLayoutCount], vkrPipelineInfo);
+		CreateDescriptorSetLayout(vkRenderer, vertexShader, descriptorSetLayout[descriptorSetLayoutCount], vkrPipelineInfo, &m_gplVertexLayout);
 		vkObjPipeline->m_vertexDSL = descriptorSetLayout[descriptorSetLayoutCount];
 		descriptorSetLayoutCount++;
 	}
@@ -708,7 +726,7 @@ void PipelineCompiler::InitDescriptorSetLayouts(VulkanRenderer* vkRenderer, Pipe
 	if (pixelShader)
 	{
 		cemu_assert_debug(descriptorSetLayoutCount == 1);
-		CreateDescriptorSetLayout(vkRenderer, pixelShader, descriptorSetLayout[descriptorSetLayoutCount], vkrPipelineInfo);
+		CreateDescriptorSetLayout(vkRenderer, pixelShader, descriptorSetLayout[descriptorSetLayoutCount], vkrPipelineInfo, &m_gplPixelLayout);
 		vkObjPipeline->m_pixelDSL = descriptorSetLayout[descriptorSetLayoutCount];
 		descriptorSetLayoutCount++;
 	}
@@ -727,7 +745,8 @@ void PipelineCompiler::InitDescriptorSetLayouts(VulkanRenderer* vkRenderer, Pipe
 	if (geometryShader)
 	{
 		cemu_assert_debug(descriptorSetLayoutCount == 2);
-		CreateDescriptorSetLayout(vkRenderer, geometryShader, descriptorSetLayout[descriptorSetLayoutCount], vkrPipelineInfo);
+		CreateDescriptorSetLayout(vkRenderer, geometryShader, descriptorSetLayout[descriptorSetLayoutCount], vkrPipelineInfo, &m_gplGeometryLayout);
+		m_gplHasGeometryLayout = true;
 		vkObjPipeline->m_geometryDSL = descriptorSetLayout[descriptorSetLayoutCount];
 		descriptorSetLayoutCount++;
 	}
@@ -869,7 +888,7 @@ bool PipelineCompiler::InitFromCurrentGPUState(PipelineInfo* pipelineInfo, const
 	if (isPrimitiveRect && vkRenderer->m_featureControl.geometryShader && !vkRenderer->m_featureControl.deviceExtensions.nv_fill_rectangle)
 	{
 		cemu_assert(m_vkGeometryShader == nullptr); // todo - handle cases where the game already provides a GS
-		m_rectEmulationGS = rectsEmulationGS_generate(pipelineInfo->vertexShader, latteRegister);
+		m_rectEmulationGS = rectsEmulationGS_generate(pipelineInfo->vertexShader, latteRegister, &m_rectEmulationGsHashLo, &m_rectEmulationGsHashHi);
 		pipelineInfo->rectEmulationGS = m_rectEmulationGS;
 	}
 
@@ -885,10 +904,23 @@ bool PipelineCompiler::InitFromCurrentGPUState(PipelineInfo* pipelineInfo, const
 	InitBlendState(latteRegister, pipelineInfo, usesBlendConstants, renderPassObj);
 	InitDescriptorSetLayouts(vkRenderer, pipelineInfo, pipelineInfo->vertexShader, pipelineInfo->pixelShader, pipelineInfo->geometryShader);
 
+	// GPL applies to standard VS+PS pipelines with rasterization enabled; depth-only and transform-feedback-only pipelines use monolithic path.
+	m_gplEligible = vkRenderer->UseGraphicsPipelineLibrary() &&
+	                vkRenderer->GetGplCache() != nullptr &&
+	                m_vkVertexShader != nullptr &&
+	                m_vkPixelShader != nullptr &&
+	                pipelineInfo->vertexShader != nullptr &&
+	                pipelineInfo->pixelShader != nullptr &&
+	                rasterizer.rasterizerDiscardEnable == VK_FALSE &&
+	                m_renderPassObj != nullptr &&
+	                m_renderPassObj->m_renderPass != VK_NULL_HANDLE;
+
 	// ##########################################################################################################################################
 
 	VkPipelineLayoutCreateInfo pipelineLayoutInfo{};
 	pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	if (m_gplEligible)
+		pipelineLayoutInfo.flags = VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT;
 	pipelineLayoutInfo.setLayoutCount = descriptorSetLayoutCount;
 	pipelineLayoutInfo.pSetLayouts = descriptorSetLayout;
 	pipelineLayoutInfo.pPushConstantRanges = nullptr;
@@ -909,6 +941,121 @@ bool PipelineCompiler::InitFromCurrentGPUState(PipelineInfo* pipelineInfo, const
 
 	InitDynamicState(pipelineInfo, usesBlendConstants, usesDepthBias);
 
+	if (m_gplEligible)
+	{
+		GplRenderPassCompatKey rpKey{};
+		for (size_t i = 0; i < rpKey.colorFormats.size(); ++i)
+			rpKey.colorFormats[i] = m_renderPassObj->GetColorFormat(i);
+		rpKey.depthFormat = m_renderPassObj->GetDepthFormat();
+		rpKey.colorAttachmentCount = static_cast<uint32_t>(std::max<sint32>(0, m_renderPassObj->m_colorAttachmentCount));
+		rpKey.useAttachmentFeedbackLoop = vkRenderer->UseAttachmentFeedbackLoop();
+
+		m_gplRequest = GplCompileRequest{};
+		m_gplRequest.finalPipelineLayout = m_pipelineLayout;
+		m_gplRequest.finalRenderPass = m_renderPassObj->m_renderPass;
+
+		m_gplRequest.vertexInputKey.bindings.reserve(vertexInputBindingDescription.size());
+		for (const auto& b : vertexInputBindingDescription)
+			m_gplRequest.vertexInputKey.bindings.push_back({ b.binding, b.stride, b.inputRate });
+		m_gplRequest.vertexInputKey.attributes.reserve(vertexInputAttributeDescription.size());
+		for (const auto& a : vertexInputAttributeDescription)
+			m_gplRequest.vertexInputKey.attributes.push_back({ a.location, a.binding, a.format, a.offset });
+		m_gplRequest.vertexInputKey.divisors.reserve(m_vertexInputBindingDivisors.size());
+		for (const auto& d : m_vertexInputBindingDivisors)
+			m_gplRequest.vertexInputKey.divisors.push_back({ d.binding, d.divisor });
+		m_gplRequest.vertexInputKey.topology = inputAssembly.topology;
+		m_gplRequest.vertexInputKey.primitiveRestartEnable = inputAssembly.primitiveRestartEnable;
+
+		m_gplRequest.preRastKey.vsBaseHash = pipelineInfo->vertexShader->baseHash;
+		m_gplRequest.preRastKey.vsAuxHash = pipelineInfo->vertexShader->auxHash;
+		if (m_vkGeometryShader && pipelineInfo->geometryShader)
+		{
+			m_gplRequest.preRastKey.hasGeometryShader = true;
+			m_gplRequest.preRastKey.isRectEmulationGs = false;
+			m_gplRequest.preRastKey.gsBaseHash = pipelineInfo->geometryShader->baseHash;
+			m_gplRequest.preRastKey.gsAuxHash = pipelineInfo->geometryShader->auxHash;
+		}
+		else if (m_rectEmulationGS)
+		{
+			m_gplRequest.preRastKey.hasGeometryShader = true;
+			m_gplRequest.preRastKey.isRectEmulationGs = true;
+			m_gplRequest.preRastKey.gsBaseHash = m_rectEmulationGsHashLo;
+			m_gplRequest.preRastKey.gsAuxHash = m_rectEmulationGsHashHi;
+		}
+		m_gplRequest.preRastKey.vsLayout = m_gplVertexLayout;
+		m_gplRequest.preRastKey.hasGsLayout = m_gplHasGeometryLayout;
+		if (m_gplHasGeometryLayout)
+			m_gplRequest.preRastKey.gsLayout = m_gplGeometryLayout;
+		m_gplRequest.preRastKey.depthClampEnable = rasterizer.depthClampEnable;
+		m_gplRequest.preRastKey.polygonMode = rasterizer.polygonMode;
+		m_gplRequest.preRastKey.cullMode = rasterizer.cullMode;
+		m_gplRequest.preRastKey.frontFace = rasterizer.frontFace;
+		m_gplRequest.preRastKey.depthBiasEnable = rasterizer.depthBiasEnable;
+		m_gplRequest.preRastKey.lineWidthBits = std::bit_cast<uint32_t>(rasterizer.lineWidth);
+		m_gplRequest.preRastKey.hasDepthClipExt = vkRenderer->m_featureControl.deviceExtensions.depth_clip_enable;
+		m_gplRequest.preRastKey.depthClipEnable = rasterizerExt.depthClipEnable;
+		m_gplRequest.preRastKey.useAttachmentFeedbackLoop = vkRenderer->UseAttachmentFeedbackLoop();
+		m_gplRequest.preRastKey.robustBufferAccess = m_requestRobustBufferAccess;
+		m_gplRequest.preRastKey.renderPassKey = rpKey;
+
+		m_gplRequest.fragShaderKey.psBaseHash = pipelineInfo->pixelShader->baseHash;
+		m_gplRequest.fragShaderKey.psAuxHash = pipelineInfo->pixelShader->auxHash;
+		m_gplRequest.fragShaderKey.psLayout = m_gplPixelLayout;
+		m_gplRequest.fragShaderKey.depthTestEnable = depthStencilState.depthTestEnable;
+		m_gplRequest.fragShaderKey.depthWriteEnable = depthStencilState.depthWriteEnable;
+		m_gplRequest.fragShaderKey.depthCompareOp = depthStencilState.depthCompareOp;
+		m_gplRequest.fragShaderKey.depthBoundsTestEnable = depthStencilState.depthBoundsTestEnable;
+		m_gplRequest.fragShaderKey.stencilTestEnable = depthStencilState.stencilTestEnable;
+		m_gplRequest.fragShaderKey.front = {
+			depthStencilState.front.failOp,
+			depthStencilState.front.passOp,
+			depthStencilState.front.depthFailOp,
+			depthStencilState.front.compareOp,
+			depthStencilState.front.compareMask,
+			depthStencilState.front.writeMask,
+			depthStencilState.front.reference
+		};
+		m_gplRequest.fragShaderKey.back = {
+			depthStencilState.back.failOp,
+			depthStencilState.back.passOp,
+			depthStencilState.back.depthFailOp,
+			depthStencilState.back.compareOp,
+			depthStencilState.back.compareMask,
+			depthStencilState.back.writeMask,
+			depthStencilState.back.reference
+		};
+		m_gplRequest.fragShaderKey.rasterizationSamples = multisampling.rasterizationSamples;
+		m_gplRequest.fragShaderKey.sampleShadingEnable = multisampling.sampleShadingEnable;
+		m_gplRequest.fragShaderKey.useAttachmentFeedbackLoop = vkRenderer->UseAttachmentFeedbackLoop();
+		m_gplRequest.fragShaderKey.robustBufferAccess = m_requestRobustBufferAccess;
+		m_gplRequest.fragShaderKey.renderPassKey = rpKey;
+		CanonicalizeFragmentShaderKey(m_gplRequest.fragShaderKey);
+
+		m_gplRequest.fragOutputKey.logicOpEnable = colorBlending.logicOpEnable;
+		m_gplRequest.fragOutputKey.logicOp = colorBlending.logicOp;
+		m_gplRequest.fragOutputKey.attachmentCount = colorBlending.attachmentCount;
+		for (size_t i = 0; i < colorBlendAttachments.size(); ++i)
+		{
+			const auto& a = colorBlendAttachments[i];
+			m_gplRequest.fragOutputKey.attachments[i] = {
+				a.blendEnable,
+				a.srcColorBlendFactor,
+				a.dstColorBlendFactor,
+				a.colorBlendOp,
+				a.srcAlphaBlendFactor,
+				a.dstAlphaBlendFactor,
+				a.alphaBlendOp,
+				a.colorWriteMask
+			};
+		}
+		m_gplRequest.fragOutputKey.rasterizationSamples = multisampling.rasterizationSamples;
+		m_gplRequest.fragOutputKey.sampleShadingEnable = multisampling.sampleShadingEnable;
+		m_gplRequest.fragOutputKey.usesBlendConstants = usesBlendConstants;
+		m_gplRequest.fragOutputKey.useAttachmentFeedbackLoop = vkRenderer->UseAttachmentFeedbackLoop();
+		m_gplRequest.fragOutputKey.renderPassKey = rpKey;
+		CanonicalizeFragmentOutputKey(m_gplRequest.fragOutputKey);
+	}
+
 	// ##########################################################################################################################################
 
 	pipelineInfo->m_vkrObjPipeline->m_pipelineLayout = m_pipelineLayout;
@@ -922,8 +1069,9 @@ bool PipelineCompiler::InitFromCurrentGPUState(PipelineInfo* pipelineInfo, const
 bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool showInOverlay)
 {
 	VulkanRenderer* vkRenderer = VulkanRenderer::GetInstance();
+	const bool useGpl = m_gplEligible && vkRenderer->UseGraphicsPipelineLibrary() && vkRenderer->GetGplCache() != nullptr;
 
-	if (!vkRenderer->m_featureControl.deviceExtensions.pipeline_creation_cache_control)
+	if (!vkRenderer->m_featureControl.deviceExtensions.pipeline_creation_cache_control && !useGpl)
 		forceCompile = true; // if VK_EXT_pipeline_creation_cache_control is not supported we always force synchronous compilation
 
 	if (!forceCompile)
@@ -952,6 +1100,70 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 		if (!InitShaderStages(vkRenderer, m_vkVertexShader, m_vkPixelShader, m_vkGeometryShader))
 			return true; // invalid shaders, cannot compile
 	}
+
+	if (useGpl)
+	{
+		VkShaderModule gsModule = VK_NULL_HANDLE;
+		if (m_vkGeometryShader)
+			gsModule = m_vkGeometryShader->GetShaderModule();
+		else if (m_rectEmulationGS)
+			gsModule = m_rectEmulationGS->GetShaderModule();
+
+		if (!m_gplRequest.preRastKey.hasGeometryShader || gsModule != VK_NULL_HANDLE)
+		{
+			GplCompileRequest gplReq = m_gplRequest;
+			gplReq.vertexShaderModule = m_vkVertexShader->GetShaderModule();
+			gplReq.geometryShaderModule = gsModule;
+			gplReq.pixelShaderModule = m_vkPixelShader->GetShaderModule();
+			gplReq.preRastKey.vsModuleId = reinterpret_cast<uint64_t>(gplReq.vertexShaderModule);
+			gplReq.preRastKey.gsModuleId = gplReq.preRastKey.isRectEmulationGs ? 0ull : reinterpret_cast<uint64_t>(gsModule);
+			gplReq.fragShaderKey.psModuleId = reinterpret_cast<uint64_t>(gplReq.pixelShaderModule);
+			gplReq.allowShaderLibraryCompile = forceCompile;
+			gplReq.usePipelineCacheControl = vkRenderer->m_featureControl.deviceExtensions.pipeline_creation_cache_control;
+			gplReq.usePipelineRobustnessExt = vkRenderer->m_featureControl.deviceExtensions.pipeline_robustness;
+
+			const bool measureGpl = (forceCompile && showInOverlay);
+			const auto gplStart = measureGpl ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+			const GplLinkResult gplRes = vkRenderer->GetGplCache()->CompileAndLink(gplReq);
+
+			if (gplRes.status == GplLinkStatus::CompileRequired)
+				return false;
+
+			if (gplRes.status == GplLinkStatus::LinkedFast || gplRes.status == GplLinkStatus::LinkedAfterCompile)
+			{
+				m_vkrObjPipeline->SetPipeline(gplRes.pipeline);
+				vkRenderer->m_pipeline_cache_semaphore.notify();
+
+				if (showInOverlay)
+				{
+					VulkanShaderObs::RecordPipelineGplFastLinked();
+					if (gplRes.status == GplLinkStatus::LinkedAfterCompile)
+					{
+						const auto elapsed = measureGpl ? (std::chrono::steady_clock::now() - gplStart) : std::chrono::steady_clock::duration::zero();
+						const uint64_t elapsedNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+						const uint64_t elapsedUs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count());
+						if (isRenderThread)
+							g_compiling_pipelines_syncTimeSum += elapsedNs;
+						else
+							g_compiling_pipelines_async++;
+						g_compiling_pipelines++;
+						VulkanShaderObs::RecordPipelineCacheMiss(isRenderThread, elapsedUs);
+					}
+				}
+				return true;
+			}
+
+			// Unexpected GPL error -> log once and fall back seamlessly to monolithic pipeline creation.
+			static std::atomic<bool> s_loggedGplFallback{ false };
+			if (!s_loggedGplFallback.exchange(true, std::memory_order_relaxed))
+			{
+				cemuLog_log(LogType::Force, "Vulkan: GPL fast-link fell back to monolithic pipeline creation (VkResult={})", (sint32)gplRes.lastVkResult);
+			}
+		}
+	}
+
+	if (!vkRenderer->m_featureControl.deviceExtensions.pipeline_creation_cache_control)
+		forceCompile = true;
 
 	VkGraphicsPipelineCreateInfo pipelineInfo{};
 	pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;

@@ -139,6 +139,8 @@ namespace WindowSystem
 	struct WindowHandleInfo;
 };
 
+class VulkanGplCache;
+
 class VulkanRenderer : public Renderer
 {
 	friend class LatteQueryObjectVk;
@@ -498,6 +500,10 @@ private:
 			bool vertex_attribute_divisor = false; // VK_KHR_vertex_attribute_divisor (with supportsNonZeroFirstInstance, vertexAttributeInstanceRateDivisor and maxVertexAttribDivisor >= 0xFFFF)
 			bool attachment_feedback_loop_layout = false; // VK_EXT_attachment_feedback_loop_layout
 			bool attachment_feedback_loop_dynamic_state = false; // VK_EXT_attachment_feedback_loop_dynamic_state (this is forced to false if VK_EXT_attachment_feedback_loop_layout is not supported)
+			bool pipeline_library = false; // VK_KHR_pipeline_library
+			bool graphics_pipeline_library = false; // VK_EXT_graphics_pipeline_library (gated on fastLinking + independentInterpolation)
+			bool graphics_pipeline_library_fast_linking = false;
+			bool graphics_pipeline_library_independent_interpolation = false;
 		}deviceExtensions;
 
 		struct
@@ -522,6 +528,7 @@ private:
 		bool usingDebugMarkerTool{ false }; // validation layer or other tool capable of handling debug markers is used
 		bool usingTracingTool{ false }; // frame debugger or other API replaying tool is used
 		bool disableMultithreadedCompilation{ false }; // for old nvidia drivers
+		bool gplDisabledByEnv{ false }; // CEMU_DISABLE_VK_GPL=1
 
 	}m_featureControl{};
 	static bool CheckDeviceExtensionSupport(const VkPhysicalDevice device, FeatureControl& info);
@@ -636,6 +643,7 @@ private:
 	std::shared_mutex m_pipeline_cache_save_mutex;
 	std::thread m_pipeline_cache_save_thread;
 	VkPipelineCache m_pipeline_cache{ nullptr };
+	std::unique_ptr<VulkanGplCache> m_gplCache;
 	std::unordered_map<uint64, VkPipeline> m_backbufferBlitPipelineCache;
 	std::unordered_map<uint64, VkDescriptorSet> m_backbufferBlitDescriptorSetCache;
 	VkPipelineLayout m_pipelineLayout{nullptr};
@@ -991,6 +999,8 @@ public:
 	bool IsDebugMarkersEnabled() const { return m_featureControl.usingDebugMarkerTool; }
 	bool IsTracingToolEnabled() const { return m_featureControl.usingTracingTool; }
 	bool UseAttachmentFeedbackLoop() const { return m_featureControl.deviceExtensions.attachment_feedback_loop_dynamic_state; }
+	bool UseGraphicsPipelineLibrary() const { return m_featureControl.deviceExtensions.graphics_pipeline_library; }
+	VulkanGplCache* GetGplCache() const { return m_gplCache.get(); }
 
 private:
 
