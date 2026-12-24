@@ -1,0 +1,4 @@
+HTTP/1.1 200 OK
+LOCATION: http://192.168.1.1:1900/rootDesc.xml
+ST: urn:schemas-upnp-org:service:WANIPConnection:1
+

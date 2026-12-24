@@ -1,0 +1,1 @@
+{"format": 1, "code": "SM4SH1", "name": "Vanilla 2-Stock", "game": "smash4", "rules": {"style": 1, "stocks": 2, "timeMinutes": 6, "damageRatio": 10}, "stages": {"starters": [1, 2, 30, 29, 20], "counterpicks": [48, 39], "bestOf": 3, "bans": 2, "dsr": true}}
