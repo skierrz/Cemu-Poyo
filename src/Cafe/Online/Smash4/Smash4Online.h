@@ -926,10 +926,12 @@ namespace Smash4Online
 		float holdZDisconnectProgress = 0.0f;
 		uint32_t pairedGamesPlayed = 0u;
 
-		// Minimal in-match HUD telemetry gate (default OFF -> top-left Ping only) + async pre-match wait notice
+		// Minimal in-match HUD telemetry gate (default OFF -> top-left Ping only) + async pre-match & stall wait OSD
 		bool showAdvancedNetStats = false;
 		float liveJitterMs = 0.0f;
 		std::string liveNetRoute;
+		uint64_t liveSimFrame = 0u;
+		uint64_t liveStallMs = 0u;
 		bool preMatchWaitingPeer = false;
 		uint32_t preMatchWaitSeconds = 0u;
 		bool hasRankedRatingChange = false;
@@ -1925,6 +1927,199 @@ namespace Smash4Online
 		if (pingMs == 0)
 			return "<1 ms";
 		return std::to_string(pingMs) + " ms";
+	}
+
+	// Cemu ScreenPosition enum values mirrored for pure layout testing:
+	// 0=Disabled, 1=TopLeft, 2=TopCenter, 3=TopRight, 4=BottomLeft, 5=BottomCenter, 6=BottomRight.
+	inline constexpr int ResolveEffectiveCemuNotificationPosition(int configuredPos, bool onlinePluginActive) noexcept
+	{
+		if (onlinePluginActive && configuredPos == 1)
+			return 6;
+		return configuredPos;
+	}
+
+	enum class PeerWaitKind : uint8_t
+	{
+		None = 0,
+		Connecting = 1,       // Pre-match async peer handshake / connect
+		FrameZeroBarrier = 2, // In-match Frame-0 barrier waiting for peer first frame
+		MidMatchStall = 3,    // In-match peer stall above flicker threshold
+	};
+
+	inline constexpr uint64_t kFrameZeroBarrierWaitThresholdMs = 250u;
+	inline constexpr uint64_t kMidMatchPeerStallThresholdMs = 450u;
+
+	inline constexpr PeerWaitKind ResolvePeerWaitState(
+		bool preMatchWaitingPeer,
+		uint32_t preMatchWaitSeconds,
+		bool inMatchRollbackActive,
+		bool inMatchNet,
+		bool peerDisconnected,
+		bool desyncDetectedInGame,
+		uint64_t liveSimFrame,
+		uint64_t liveStallMs,
+		uint32_t& outWaitSeconds) noexcept
+	{
+		outWaitSeconds = 0u;
+		if (preMatchWaitingPeer)
+		{
+			outWaitSeconds = preMatchWaitSeconds;
+			return PeerWaitKind::Connecting;
+		}
+		if (!inMatchRollbackActive || !inMatchNet || peerDisconnected || desyncDetectedInGame)
+			return PeerWaitKind::None;
+		if (liveSimFrame == 0u && liveStallMs >= kFrameZeroBarrierWaitThresholdMs)
+		{
+			outWaitSeconds = static_cast<uint32_t>(liveStallMs / 1000u);
+			return PeerWaitKind::FrameZeroBarrier;
+		}
+		if (liveSimFrame > 0u && liveStallMs >= kMidMatchPeerStallThresholdMs)
+		{
+			outWaitSeconds = static_cast<uint32_t>(liveStallMs / 1000u);
+			return PeerWaitKind::MidMatchStall;
+		}
+		return PeerWaitKind::None;
+	}
+
+	inline std::string FormatPeerWaitOsdText(
+		PeerWaitKind kind,
+		std::string_view peerName,
+		bool rankedBlindActive,
+		int pingMs,
+		uint32_t waitSeconds)
+	{
+		if (kind == PeerWaitKind::None)
+			return {};
+
+		std::string cleanName;
+		if (!rankedBlindActive)
+		{
+			cleanName.reserve(std::min<size_t>(peerName.size(), 32u));
+			for (char ch : peerName)
+			{
+				const unsigned char u = static_cast<unsigned char>(ch);
+				if (u < 0x20u || u == 0x7Fu)
+					continue;
+				cleanName.push_back(ch);
+				if (cleanName.size() >= 32u)
+					break;
+			}
+			while (!cleanName.empty() && cleanName.front() == ' ')
+				cleanName.erase(cleanName.begin());
+			while (!cleanName.empty() && cleanName.back() == ' ')
+				cleanName.pop_back();
+		}
+		if (cleanName.empty())
+			cleanName = "opponent";
+
+		const char* prefix = (kind == PeerWaitKind::Connecting) ? "Connecting to " : "Waiting for ";
+		if (pingMs >= 0)
+			return std::string(prefix) + cleanName + " (" + std::to_string(pingMs) + " ms)";
+		if (waitSeconds > 0u)
+			return std::string(prefix) + cleanName + "... (" + std::to_string(waitSeconds) + "s)";
+		return std::string(prefix) + cleanName + "...";
+	}
+
+	struct BottomRightOsdLayout
+	{
+		float waitAnchorX = 0.0f;      // Right edge (px) of frameless peer-wait text
+		float waitAnchorY = 0.0f;      // Bottom edge (px) of frameless peer-wait text
+		float cemuNotifAnchorX = 0.0f; // Right edge (px) for Cemu bottom-right notifications (pivot x=1)
+		float cemuNotifAnchorY = 0.0f; // Bottom edge (px) for Cemu bottom-right notifications (pivot y=1)
+		float reservedHeightPx = 0.0f; // Vertical clearance subtracted from Cemu bottom-right anchor
+	};
+
+	inline BottomRightOsdLayout ComputeBottomRightOsdLayout(
+		float winW,
+		float winH,
+		float dpiScale,
+		float waitTextHeightPx,
+		bool waitOsdActive) noexcept
+	{
+		BottomRightOsdLayout out{};
+		const float safeWinW = (std::isfinite(winW) && winW > 0.0f) ? winW : 1280.0f;
+		const float safeWinH = (std::isfinite(winH) && winH > 0.0f) ? winH : 720.0f;
+		const float sc = std::clamp(std::isfinite(dpiScale) ? dpiScale : 1.0f, 0.5f, 4.0f);
+
+		float gw = safeWinW;
+		float gh = safeWinW * (9.0f / 16.0f);
+		if (gh > safeWinH)
+		{
+			gh = safeWinH;
+			gw = safeWinH * (16.0f / 9.0f);
+		}
+		const float gx = (safeWinW - gw) * 0.5f;
+		const float gy = (safeWinH - gh) * 0.5f;
+
+		const float marginX = std::max(14.0f, std::round(18.0f * sc));
+		const float marginY = std::max(14.0f, std::round(16.0f * sc));
+		out.waitAnchorX = std::round(gx + gw - marginX);
+		out.waitAnchorY = std::round(gy + gh - marginY);
+
+		const float cleanH = (std::isfinite(waitTextHeightPx) && waitTextHeightPx > 0.0f) ? waitTextHeightPx : 0.0f;
+		if (waitOsdActive && cleanH > 0.0f)
+		{
+			const float stackGap = std::max(6.0f, std::round(8.0f * sc));
+			const float letterboxBottom = std::max(0.0f, safeWinH - (gy + gh));
+			out.reservedHeightPx = std::round(letterboxBottom + cleanH + stackGap);
+		}
+		out.cemuNotifAnchorX = std::round(safeWinW - marginX);
+		out.cemuNotifAnchorY = std::round(std::max(marginY, safeWinH - marginY - out.reservedHeightPx));
+		return out;
+	}
+
+	inline constexpr const char* ResolveMatchTelemetryMode(
+		bool rankedMode,
+		bool inRoomMode,
+		bool inTwosPartyMode,
+		BrawlOnlineCore::SearchMode searchMode,
+		bool teamBattle,
+		int activePlayers) noexcept
+	{
+		if (rankedMode || searchMode == BrawlOnlineCore::SearchMode::Ranked)
+			return "ranked";
+		if (inRoomMode)
+			return "with_friends";
+		if (inTwosPartyMode || searchMode == BrawlOnlineCore::SearchMode::Twos ||
+		    searchMode == BrawlOnlineCore::SearchMode::Teams)
+			return "for_glory_team";
+		if (searchMode == BrawlOnlineCore::SearchMode::Direct)
+			return "direct";
+		if (teamBattle)
+			return "for_glory_team";
+		if (activePlayers > 2)
+			return "for_glory_smash";
+		return "for_glory_1v1";
+	}
+
+	inline constexpr const char* ResolveMatchTelemetryEndReason(
+		bool desyncDetected,
+		bool peerDisconnected,
+		bool localLrasAbort,
+		bool matchEndedNormally,
+		bool preMatchTimedOut) noexcept
+	{
+		if (preMatchTimedOut)
+			return "timeout";
+		if (desyncDetected)
+			return "desync";
+		if (peerDisconnected && !matchEndedNormally)
+			return "disconnect";
+		if (localLrasAbort && !matchEndedNormally)
+			return "lras";
+		if (matchEndedNormally)
+			return "complete";
+		return "unknown";
+	}
+
+	inline constexpr uint64_t ComputeAvgRollbackDepthX100(
+		uint64_t rollbacksTriggered,
+		uint64_t rollbackFramesTotal) noexcept
+	{
+		if (rollbacksTriggered == 0u)
+			return 0u;
+		const uint64_t scaled = (rollbackFramesTotal * 100u + (rollbacksTriggered / 2u)) / rollbacksTriggered;
+		return (scaled > 6000u) ? 6000u : scaled;
 	}
 
 	// Instant CSS token-to-hand snap predicate:

@@ -303,6 +303,60 @@ namespace ForGloryOnline::CoreBackend
 	bool ReplayLoadForPlayback(const std::string& path, BrawlOnlineCore::LoadedReplay& out, std::string& errOut);
 	void ReplayGetStats(bool& recording, std::string& lastPath, uint32_t& framesRecorded, uint32_t& spectateChunks);
 
+	// ---- Zero-in-match-cost 1-shot post-match telemetry (POST /v1/matches/telemetry) ----
+	inline constexpr const char* kDefaultClientVersion = "0.3.9-cemu-poyo";
+	inline constexpr size_t kMatchTelemetryMaxJsonBytes = 8192u;
+
+	struct MatchTelemetryPayload
+	{
+		std::string matchId;
+		std::string mode;
+		std::string modHash;
+		std::string region;
+		std::string clientVersion;
+
+		std::string route;
+		bool switchedToDirect = false;
+		int32_t rttMs = 0;
+		std::optional<int32_t> relayLegMs;
+		int32_t jitterMs = 0;
+		int32_t delayFrames = 0;
+
+		uint64_t framesPlayed = 0u;
+		uint64_t rollbacks = 0u;
+		uint64_t avgDepthX100 = 0u;
+		uint64_t maxDepth = 0u;
+		uint64_t stalls = 0u;
+		std::string endReason;
+
+		std::optional<uint64_t> audioPlays;
+		std::optional<uint64_t> audioBgmDefers;
+		std::optional<uint64_t> audioRingUnderruns;
+		std::optional<uint64_t> audioLeakedPins;
+
+		std::optional<uint64_t> shaderRuntimeCompiled;
+		std::optional<uint64_t> shaderSyncStalls;
+		std::optional<uint64_t> shaderAsyncSkips;
+		std::optional<uint64_t> shaderMaxCompileUs;
+	};
+
+	std::string GetConfiguredRegion();
+	std::string FormatMatchTelemetryModHash(const std::array<uint8_t, 32>& sha256);
+	std::string SanitizeMatchTelemetryRegion(std::string_view raw);
+	std::string NormalizeMatchTelemetryMode(std::string_view raw);
+	std::string NormalizeMatchTelemetryRoute(std::string_view raw);
+	std::string NormalizeMatchTelemetryEndReason(std::string_view raw);
+	std::string ResolveMatchTelemetryClientVersion(const char* envOverride = nullptr);
+	std::string BuildMatchTelemetryMatchId(std::string_view baseMatchId, uint32_t gameNumber, uint64_t matchSeed);
+	std::string BuildMatchTelemetryJson(const MatchTelemetryPayload& payload);
+
+	using MatchTelemetryTestSinkFn = std::function<void(
+		const std::string& url,
+		const std::string& bodyJson,
+		const std::vector<std::pair<std::string, std::string>>& headers)>;
+	void SetMatchTelemetrySinkForTest(MatchTelemetryTestSinkFn sink);
+	bool SubmitMatchTelemetryAsync(const MatchTelemetryPayload& payload);
+
 	// Resolve live numeric in-match ping (ms) for HUD display:
 	// - Any finite measured RTT > 0 ms rounds to >= 1 ms (so sub-ms loopback renders "1 ms", never "-- ms").
 	// - Once connected with confirmed remote peer traffic (even on zero-tick loopback where RTT == 0.0f),

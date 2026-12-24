@@ -1,5 +1,6 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 #include "Cafe/Online/Smash4/Smash4AudioRollback.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanShaderObs.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Online/Smash4/Smash4Theme.h"
 #include "Cafe/Online/ForGlory/ForGloryOnlineChatUi.h"
@@ -15,6 +16,7 @@ namespace Smash4Online::Detail
 	namespace
 	{
 		ForGloryOnline::Hygiene::DriveKeepAwake g_driveKeepAwake;
+		std::atomic<bool> g_matchTelemetryPending{ false };
 
 		std::filesystem::path ResolveForegroundGameKeepAwakePath() noexcept
 		{
@@ -52,6 +54,107 @@ namespace Smash4Online::Detail
 			g_driveKeepAwake.Stop();
 		}
 	} // namespace
+
+	void EmitPostMatchTelemetryOnce(bool preMatchTimedOut) noexcept
+	{
+		if (!g_matchTelemetryPending.exchange(false, std::memory_order_acq_rel))
+			return;
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (!IsForGloryMode())
+			return;
+
+		const auto netHud = Rollback::GetNetHudMetrics();
+		EmitVulkanShaderMatchSummaryOnce();
+
+		VulkanShaderObsStats vkObs{};
+		const bool hasVkObs = VulkanRenderer_GetLastMatchStats(vkObs);
+		Smash4AudioRollback::AudioMatchTelemetry audioTel{};
+		const bool hasAudioTel = Smash4AudioRollback::GetLastMatchTelemetry(audioTel);
+
+		std::string baseMatchId;
+		uint32_t gameNum = 1u;
+		uint64_t matchSeed = 0u;
+		bool rankedMode = false;
+		bool inRoom = false;
+		bool inTwos = false;
+		BrawlOnlineCore::SearchMode searchMode = BrawlOnlineCore::SearchMode::Unranked;
+		bool teamBattle = false;
+		int activePlayers = 2;
+		bool desyncDetected = false;
+		bool peerDisconnected = false;
+		bool localLrasAbort = false;
+		bool matchEndedNormally = false;
+		{
+			std::lock_guard lk(g_mtx);
+			baseMatchId = g_activeHandover.matchId;
+			gameNum = std::max<uint32_t>(1u, g_activeGameNumber);
+			matchSeed = g_activeSetup.matchSeed;
+			rankedMode = g_activeSetup.rankedMode;
+			inRoom = g_inRoomSessionMode;
+			inTwos = g_inTwosPartyMode;
+			searchMode = g_hasActiveHandover ? g_activeHandover.mode : g_activeSearchMode;
+			teamBattle = g_activeSetup.teamBattle;
+			int cnt = 0;
+			for (const auto& ps : g_activeSetup.players)
+			{
+				if (ps.active)
+					++cnt;
+			}
+			activePlayers = std::max(2, cnt);
+			desyncDetected = g_desyncDetectedInGame || (netHud.desyncs > 0u);
+			peerDisconnected = g_peerDisconnectedLatched || netHud.peerDisconnected;
+			localLrasAbort = g_abortingToCss.load(std::memory_order_acquire) ||
+			                 g_pendingLrasAbort.load(std::memory_order_acquire);
+			matchEndedNormally = g_matchEndedSeen ||
+			                     IsCurrentGameResultDecided(g_activeGameNumber, g_recordedResultForGame);
+		}
+
+		ForGloryOnline::CoreBackend::MatchTelemetryPayload p{};
+		p.matchId = ForGloryOnline::CoreBackend::BuildMatchTelemetryMatchId(baseMatchId, gameNum, matchSeed);
+		p.mode = ResolveMatchTelemetryMode(rankedMode, inRoom, inTwos, searchMode, teamBattle, activePlayers);
+		p.modHash = ForGloryOnline::CoreBackend::FormatMatchTelemetryModHash(
+			ForGloryOnline::CoreBackend::GetActiveManifestSha256());
+		p.region = ForGloryOnline::CoreBackend::GetConfiguredRegion();
+		p.clientVersion = ForGloryOnline::CoreBackend::ResolveMatchTelemetryClientVersion();
+
+		p.route = ForGloryOnline::CoreBackend::NormalizeMatchTelemetryRoute(netHud.route);
+		p.switchedToDirect = netHud.switchedToDirect;
+		p.rttMs = std::max(0, netHud.avgPingMs);
+		if (netHud.relayLegMs >= 0)
+			p.relayLegMs = netHud.relayLegMs;
+		p.jitterMs = (std::isfinite(netHud.jitterMs) && netHud.jitterMs > 0.0f)
+			? static_cast<int32_t>(std::lround(netHud.jitterMs))
+			: 0;
+		p.delayFrames = std::max(0, netHud.inputDelay);
+
+		p.framesPlayed = (netHud.framesPlayed > 0u) ? netHud.framesPlayed : netHud.simFrame;
+		p.rollbacks = netHud.rollbacksTriggered;
+		p.avgDepthX100 = ComputeAvgRollbackDepthX100(netHud.rollbacksTriggered, netHud.rollbackFramesTotal);
+		p.maxDepth = netHud.maxRollbackDepth;
+		p.stalls = netHud.stallWaits;
+		p.endReason = ResolveMatchTelemetryEndReason(
+			desyncDetected, peerDisconnected, localLrasAbort, matchEndedNormally, preMatchTimedOut);
+
+		if (hasAudioTel)
+		{
+			p.audioPlays = audioTel.plays;
+			p.audioBgmDefers = audioTel.bgmDefers;
+			p.audioRingUnderruns = audioTel.ringUnderruns;
+			p.audioLeakedPins = audioTel.leakedPins;
+		}
+		if (hasVkObs)
+		{
+			p.shaderRuntimeCompiled = vkObs.runtimeShadersCompiled;
+			p.shaderSyncStalls = vkObs.syncCompileStalls;
+			p.shaderAsyncSkips = vkObs.asyncDrawSkips;
+			p.shaderMaxCompileUs = vkObs.maxCompileUs;
+		}
+
+		(void)ForGloryOnline::CoreBackend::SubmitMatchTelemetryAsync(p);
+#else
+		(void)preMatchTimedOut;
+#endif
+	}
 
 #if defined(ENABLE_4GLORY_PLUGIN)
 	static bool ReadGuestMemForCrossplayDigest(uint32_t va, size_t len, uint8_t* dst) noexcept
@@ -977,6 +1080,44 @@ namespace Smash4Online
 		}
 		out.preMatchWaitingPeer = g_preMatchWaitingPeer.load(std::memory_order_acquire);
 		out.preMatchWaitSeconds = static_cast<uint32_t>(g_preMatchWaitElapsedMs.load(std::memory_order_acquire) / 1000ull);
+		out.liveSimFrame = netHud.simFrame;
+		out.liveStallMs = netHud.stallMs;
+		if (out.preMatchWaitingPeer)
+		{
+			if (out.opponentPingMs < 0 && netHud.avgPingMs >= 0)
+				out.opponentPingMs = netHud.avgPingMs;
+			if (out.opponentName.empty())
+			{
+				if (!netHud.remoteName.empty())
+				{
+					out.opponentName = netHud.remoteName;
+				}
+				else
+				{
+					std::lock_guard lk(g_mtx);
+					if (!g_rankedOpponentName.empty())
+						out.opponentName = g_rankedOpponentName;
+					else if (!g_pairedOpponentName.empty())
+						out.opponentName = g_pairedOpponentName;
+					else if (!g_directOpponentName.empty())
+						out.opponentName = g_directOpponentName;
+					else if (g_hasActiveHandover)
+					{
+						int remoteCount = 0;
+						std::string firstRemote;
+						for (const auto& p : g_activeHandover.players)
+						{
+							if (p.isLocal)
+								continue;
+							++remoteCount;
+							if (firstRemote.empty() && !p.displayName.empty())
+								firstRemote = p.displayName;
+						}
+						out.opponentName = (remoteCount > 1) ? "players" : firstRemote;
+					}
+				}
+			}
+		}
 
 		if (out.codePrompt == CodePromptKind::WithFriendsMenu)
 		{
@@ -4253,6 +4394,7 @@ namespace Smash4Online
 #if defined(ENABLE_4GLORY_PLUGIN)
 			if (isSaltyRunbackLaunch && IsForGloryMode() && nextSetup.startNetSession)
 			{
+				EmitPostMatchTelemetryOnce(/*preMatchTimedOut=*/false);
 				(void)ForGloryOnline::CoreBackend::ResetWiiuNetForNextMatch(
 					nextGameNum, nextSetup.matchSeed, true);
 			}
@@ -4374,10 +4516,20 @@ namespace Smash4Online
 					g_preMatchWaitElapsedMs.store(0u, std::memory_order_release);
 				}
 				if (st == Rollback::PreMatchConnectState::Failed)
+				{
 					preMatchReady = false;
+					if (!g_abortingToCss.load(std::memory_order_acquire) &&
+					    !g_pendingLrasAbort.load(std::memory_order_acquire))
+					{
+						g_matchTelemetryPending.store(true, std::memory_order_release);
+						EmitPostMatchTelemetryOnce(/*preMatchTimedOut=*/true);
+					}
+				}
 			}
 			if (preMatchReady && Rollback::EngageGameplayMatchRollback(coreIndex, startNet))
 			{
+				if (startNet)
+					g_matchTelemetryPending.store(true, std::memory_order_release);
 				TransitionPhase(MatchLifecyclePhase::InMatchActive);
 				if (g_selfTest.enabled)
 				{

@@ -47,7 +47,8 @@ namespace ForGloryOnline::CoreBackend
 
 			void MaybeEmitRouteDiagnostic(const Rollback::WiiuNetAdapter& adapter,
 			                              const Rollback::WiiuNetConfig& cfg,
-			                              float liveRttMs)
+			                              float liveRttMs,
+			                              std::atomic<bool>* everSwitchedOut = nullptr)
 			{
 				if (!adapter.IsConnected())
 					return;
@@ -56,6 +57,8 @@ namespace ForGloryOnline::CoreBackend
 				bool switched = false;
 				if (!g_routeLogTracker.ShouldLogTransition(route, switched))
 					return;
+				if (switched && everSwitchedOut)
+					everSwitchedOut->store(true, std::memory_order_release);
 
 				const bool relayActive = adapter.RelayActive();
 				const wiiunet::NatMappingStatus relayNat =
@@ -223,6 +226,7 @@ namespace ForGloryOnline::CoreBackend
 			m_gcSlotMask = gcSlotMask;
 			m_remoteName.clear();
 			m_remoteCode.clear();
+			m_everSwitchedToDirect.store(false, std::memory_order_release);
 			g_routeLogTracker.Reset();
 
 			for (const auto& peer : plan.peers)
@@ -489,6 +493,7 @@ namespace ForGloryOnline::CoreBackend
 								.carrierChangedPortDslite;
 					}
 				}
+				m_everSwitchedToDirect.store(false, std::memory_order_release);
 				g_routeLogTracker.Reset();
 				m_connectAttemptStartMs = MonotonicNowMs();
 				m_directConnectSucceededMask = 0u;
@@ -601,7 +606,7 @@ namespace ForGloryOnline::CoreBackend
 			}
 			m_savedFrame0 = false;
 			ResetChecksumRing();
-			MaybeEmitRouteDiagnostic(m_adapter, cfgCopy, PeerRttMs());
+			MaybeEmitRouteDiagnostic(m_adapter, cfgCopy, PeerRttMs(), &m_everSwitchedToDirect);
 			return true;
 		}
 
@@ -761,6 +766,7 @@ namespace ForGloryOnline::CoreBackend
 		{
 			m_savedFrame0 = false;
 			m_summaryLoggedForMatch.store(false, std::memory_order_release);
+			m_everSwitchedToDirect.store(false, std::memory_order_release);
 			ResetChecksumRing();
 			{
 				std::lock_guard lk(m_mtx);
@@ -1003,7 +1009,7 @@ namespace ForGloryOnline::CoreBackend
 				}
 			}
 			if (needRouteLog)
-				MaybeEmitRouteDiagnostic(m_adapter, cfgCopy, logRtt);
+				MaybeEmitRouteDiagnostic(m_adapter, cfgCopy, logRtt, &m_everSwitchedToDirect);
 		}
 
 		bool WiiuNetCoreTransport::StepSession(
@@ -1047,7 +1053,7 @@ namespace ForGloryOnline::CoreBackend
 						cfgCopy = m_cfg;
 						logRtt = m_lastMeasuredPeerRttMs;
 					}
-					MaybeEmitRouteDiagnostic(m_adapter, cfgCopy, logRtt);
+					MaybeEmitRouteDiagnostic(m_adapter, cfgCopy, logRtt, &m_everSwitchedToDirect);
 				}
 			}
 			if (!m_scratchOps.empty())
@@ -1158,22 +1164,31 @@ namespace ForGloryOnline::CoreBackend
 			const float jit = SampleLivePeerJitterMsLocked();
 			m.jitterMs = (jit > 0.0f && std::isfinite(jit)) ? jit : m_lastMeasuredPeerJitterMs;
 			const int peerSlot = PickPrimaryRemoteSlot(m_cfg);
+			const auto liveRouteKind = m_adapter.RelayActive()
+				? m_adapter.PeerRoute(peerSlot)
+				: wiiunet::RelayRouteKind::kUnconnected;
 			if (m_adapter.RelayActive())
 			{
-				switch (m_adapter.PeerRoute(peerSlot))
+				switch (liveRouteKind)
 				{
 				case wiiunet::RelayRouteKind::kDirectP2P:     m.route = "direct-v4"; break;
 				case wiiunet::RelayRouteKind::kDirectIPv6:    m.route = "direct-v6"; break;
 				case wiiunet::RelayRouteKind::kRegionalRelay: m.route = "relay"; break;
 				default:                                      m.route = m_lastLiveRouteForSummary; break;
 				}
+				m.relayLegMs = ResolveRouteRelayLegMs(m_adapter, liveRouteKind);
 			}
 			else
 			{
 				m.route = m_lastLiveRouteForSummary.empty() ? "direct-udp" : m_lastLiveRouteForSummary;
+				m.relayLegMs = -1;
 			}
+			m.switchedToDirect = m_everSwitchedToDirect.load(std::memory_order_acquire);
+			m.framesPlayed = st.framesSimulated;
 			m.maxRollbackDepth = st.maxRollbackDepth;
 			m.rollbacksTriggered = st.rollbacksTriggered;
+			m.rollbackFramesTotal = st.rollbackFramesTotal;
+			m.stallWaits = st.stallWaits;
 			m.inputDelay = m_cfg.localDelay;
 			m.desyncs = st.desyncsDetected;
 			m.simFrame = static_cast<uint64_t>(std::max<int32_t>(0, m_adapter.CurrentFrame()));
