@@ -61,11 +61,13 @@ namespace
 	constexpr ImU32 kSpoilerColor = IM_COL32(58, 60, 68, 255);
 	constexpr ImU32 kSpoilerHoverColor = IM_COL32(78, 80, 90, 255);
 
-	constexpr float kFontBasePx = 17.5f;
+	// Match BrawlOnline OnlineChatUI.cpp exact font scale (13px base at 720p, 12..18px logical
+	// scaled by OS DPI scale only - never multiplied by viewport height / 720!).
+	constexpr float kFontBasePx = 13.0f;
 	constexpr float kFontBaseHeight = 720.0f;
-	constexpr float kFontGrowth = 0.25f;
-	constexpr float kMinFontPx = 15.0f;
-	constexpr float kMaxFontPx = 26.0f;
+	constexpr float kFontGrowth = 0.30f;
+	constexpr float kMinFontPx = 12.0f;
+	constexpr float kMaxFontPx = 18.0f;
 	constexpr std::array<int, 9> kTextSizeSteps = { 70, 80, 90, 100, 110, 125, 150, 175, 200 };
 
 #ifdef __APPLE__
@@ -262,6 +264,17 @@ namespace
 	std::atomic<bool> g_linesShown{ false };
 	std::atomic<bool> g_shown{ false };
 
+	struct LastRectState
+	{
+		bool visible = false;
+		bool collapsed = false;
+		float x0 = 0.0f;
+		float y0 = 0.0f;
+		float x1 = 0.0f;
+		float y1 = 0.0f;
+	};
+	LastRectState g_lastRect{};
+
 	struct Geometry
 	{
 		ImVec2 pos{};
@@ -358,10 +371,7 @@ namespace
 
 	float FontPx(float safeH, float scale) noexcept
 	{
-		const float dpi = scale > 0.0f ? scale : 1.0f;
-		const float logicalH = std::max(safeH / dpi, 1.0f);
-		return dpi * std::clamp(kFontBasePx * std::pow(logicalH / kFontBaseHeight, kFontGrowth),
-			kMinFontPx, kMaxFontPx);
+		return ComputeChatFontPx(safeH, scale, 100);
 	}
 
 	std::optional<Geometry> LoadGeometry(ImVec2 display)
@@ -418,7 +428,7 @@ namespace
 	{
 		Geometry g{};
 		g.pos = { f.safeX + 12.0f * f.scale, f.safeY + 12.0f * f.scale };
-		g.size = { std::min(25.0f * fontPx, f.safeW * 0.38f), std::min(13.0f * fontPx, f.safeH * 0.38f) };
+		g.size = { std::min(22.0f * fontPx, f.safeW * 0.32f), std::min(12.0f * fontPx, f.safeH * 0.35f) };
 		g.collapsed = false;
 		return ClampGeometry(g, f, fontPx);
 	}
@@ -1598,6 +1608,18 @@ void Reset() noexcept
 	g_typing.store(false, std::memory_order_release);
 	g_linesShown.store(false, std::memory_order_release);
 	g_shown.store(false, std::memory_order_release);
+	g_lastRect = {};
+}
+
+void GetLastRenderedRect(bool& outVisible, bool& outCollapsed,
+                         float& outX0, float& outY0, float& outX1, float& outY1) noexcept
+{
+	outVisible = g_lastRect.visible;
+	outCollapsed = g_lastRect.collapsed;
+	outX0 = g_lastRect.x0;
+	outY0 = g_lastRect.y0;
+	outX1 = g_lastRect.x1;
+	outY1 = g_lastRect.y1;
 }
 
 void Display(const FrameInput& f)
@@ -1613,7 +1635,7 @@ void Display(const FrameInput& f)
 	}
 
 	const uint64_t now = NowSteadyMs();
-	const float fontPx = FontPx(std::max(1.0f, f.safeH), f.scale) * static_cast<float>(TextSizePercent()) / 100.0f;
+	const float fontPx = ComputeChatFontPx(std::max(1.0f, f.safeH), f.scale, TextSizePercent());
 
 	// Quick-Chat compass draws even when chat text window is collapsed or inactive on CSS.
 	if (f.quickChat.open)
@@ -1626,6 +1648,7 @@ void Display(const FrameInput& f)
 	{
 		g_linesShown.store(false, std::memory_order_release);
 		g_shown.store(false, std::memory_order_release);
+		g_lastRect = {};
 		g_activate.store(false, std::memory_order_release);
 		StopTyping(f);
 		if (s.peek)
@@ -1970,11 +1993,19 @@ void Display(const FrameInput& f)
 	}
 
 	Geometry nowGeom = s.applied;
+	const ImVec2 winPosNow = ImGui::GetWindowPos();
+	const ImVec2 winSizeNow = ImGui::GetWindowSize();
 	if (!nowCollapsed)
 	{
-		nowGeom.pos = ImGui::GetWindowPos();
-		nowGeom.size = ImGui::GetWindowSize();
+		nowGeom.pos = winPosNow;
+		nowGeom.size = winSizeNow;
 	}
+	g_lastRect.visible = true;
+	g_lastRect.collapsed = nowCollapsed;
+	g_lastRect.x0 = winPosNow.x;
+	g_lastRect.y0 = winPosNow.y;
+	g_lastRect.x1 = winPosNow.x + winSizeNow.x;
+	g_lastRect.y1 = winPosNow.y + (nowCollapsed ? ImGui::GetFrameHeight() : winSizeNow.y);
 	if (!s.autoCollapsed && !s.peek && nowCollapsed != s.applied.collapsed)
 	{
 		s.applied.collapsed = nowCollapsed;

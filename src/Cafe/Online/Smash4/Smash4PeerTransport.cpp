@@ -787,18 +787,38 @@ namespace Smash4Online::Detail
 		pkt.version = 1;
 		{
 			std::lock_guard lk(g_mtx);
-			if (!g_charPickActive)
+			const bool isRematch = (g_pairedRematchState == PairedRematchState::ActiveOnCss);
+			if (!g_charPickActive && !isRematch)
 				return;
 			const int mySlot = std::clamp(g_charPickHandover.localSlot, 0, 7);
 			pkt.slot = static_cast<uint8_t>(mySlot);
 			const auto& ps = g_activeSetup.players[mySlot];
-			pkt.fighterId = g_charPickMyLocked ? ps.fighterId : g_rememberedFighterId;
-			pkt.costumeId = g_charPickMyLocked ? ps.costumeId : g_rememberedCostumeId;
+			if (isRematch)
+			{
+				if (g_charPickMyLocked)
+				{
+					pkt.fighterId = ps.fighterId;
+					pkt.costumeId = ps.costumeId;
+				}
+				else
+				{
+					pkt.fighterId = g_localCoinPlaced ? g_localLiveFighterId : 0xFFu;
+					pkt.costumeId = g_localCoinPlaced ? g_localLiveCostumeId : 0u;
+				}
+			}
+			else
+			{
+				pkt.fighterId = g_charPickMyLocked ? ps.fighterId : (g_localCoinPlaced ? g_localLiveFighterId : 0xFFu);
+				pkt.costumeId = g_charPickMyLocked ? ps.costumeId : (g_localCoinPlaced ? g_localLiveCostumeId : 0u);
+			}
 			pkt.hasKeyConfig = ps.hasKeyConfig ? 1u : 0u;
 			const bool localIsGc = ResolveLocalIsGcForNetplay(
 				IsForGloryMode(),
 				static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire)));
-			pkt.reserved[1] = static_cast<uint8_t>((g_charPickMyLocked ? 1u : 0u) | 2u);
+			pkt.reserved[1] = static_cast<uint8_t>(
+				(g_charPickMyLocked ? 1u : 0u) |
+				2u |
+				(isRematch ? ForGloryOnline::Hygiene::kS4cpFlagRematchSession : 0u));
 			const int localCssSlot = (g_inRoomSessionMode && mySlot >= 0 && mySlot < 8) ? mySlot : 0;
 			const uint8_t localPortCol = g_charPickMyLocked
 				? ps.portColor
@@ -825,6 +845,192 @@ namespace Smash4Online::Detail
 		for (const auto& [rslot, ua] : g_s4cpRemotes)
 			g_s4cpSock.SendTo(&pkt, sizeof(pkt), ua);
 		g_s4cpNextSend = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+	}
+
+	void DisconnectPairedRematch(bool sendPacket, const std::string& notice) noexcept
+	{
+		if (sendPacket)
+		{
+			PreMatchPacket disc{};
+			std::memcpy(disc.magic, "S4MS", 4);
+			disc.version = 1;
+			{
+				std::lock_guard lk(g_mtx);
+				disc.slot = static_cast<uint8_t>(std::clamp(g_charPickHandover.localSlot, 0, 7));
+			}
+			disc.fighterId = 0xFFu;
+			disc.reserved[1] = static_cast<uint8_t>(
+				2u | ForGloryOnline::Hygiene::kS4cpFlagRematchSession | ForGloryOnline::Hygiene::kS4cpFlagPeerDisconnect);
+			std::lock_guard slk(g_s4cpMtx);
+			if (g_s4cpSock.IsOpen() && !g_s4cpRemotes.empty())
+			{
+				for (int k = 0; k < 3; ++k)
+				{
+					for (const auto& [rslot, ua] : g_s4cpRemotes)
+						g_s4cpSock.SendTo(&disc, sizeof(disc), ua);
+				}
+			}
+		}
+		if (sendPacket)
+			SendS4ssPeerLeaveBurst();
+		CloseS4ssSocket();
+		CloseS4cpSocket();
+		g_cssDisconnectHoldFrames.store(0, std::memory_order_release);
+		for (auto& s : g_srcInput)
+			s.holdZ.Reset(/*keepWaitRelease=*/sendPacket);
+		{
+			std::lock_guard lk(g_mtx);
+			g_pairedRematchState = PairedRematchState::Idle;
+			g_pairedRematchCount = 0u;
+			g_pairedLastStageId = 0xFFu;
+			g_pairedOpponentName.clear();
+			g_pairedCssPeerActive = false;
+			g_pairedCssOpponentName.clear();
+			g_pairedCssLocalReady = false;
+			g_pairedCssRemoteReady = false;
+			g_holdZTracker.Reset();
+			g_directPeerConnected = false;
+			g_directOpponentName.clear();
+			g_activeConnectCode.clear();
+			g_directRandomStagePoolKey.clear();
+			g_sssAnyonePicksCoord.Clear();
+			g_sssPageSyncCrdt.Clear();
+			g_charPickActive = false;
+			g_charPickMyLocked = false;
+			g_charPickPeerLocked = false;
+			g_charPickPeerFighter = 0xFFu;
+			g_charPickPeerCostume = 0u;
+			g_charPickPeerPortColor = 0xFFu;
+			g_charPickPeerHasKeyConfig = false;
+			g_charPickPeerKeyConfig.fill(0);
+			g_charPickPeerNametag.clear();
+			g_charPickPeerName.clear();
+			g_onlineCssLock = false;
+			g_hasActiveHandover = false;
+			g_activeHandover = {};
+			g_cssLast1v1HideP2 = -1;
+			g_lastCommittedPanel[1] = {};
+			g_cssMsbtRefreshPending = true;
+			if (!notice.empty())
+				SetTransientCssErrorLocked(notice, 4);
+		}
+		if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+		{
+			BrawlOnlineCore::StageSetupEnd();
+			BrawlOnlineCore::NotifyMatchSessionEnded();
+		}
+		if (GetMatchLifecyclePhase() == MatchLifecyclePhase::CharPick ||
+		    GetMatchLifecyclePhase() == MatchLifecyclePhase::CssInteractive)
+		{
+			TransitionPhase(MatchLifecyclePhase::CssInteractive);
+		}
+		BumpFilterSnapEpoch();
+		UpdateOnlineCssMsbtOverrides();
+		cemuLog_log(LogType::Force, "[Smash4Rematch] Disconnected paired opponent (sendPacket={}, notice='{}')",
+			sendPacket ? 1 : 0, notice);
+	}
+
+	void StartPairedRematchCss(const BrawlOnlineCore::MatchHandover& ho, const MatchSetup& prevSetup) noexcept
+	{
+		CloseS4cpSocket();
+		Online::PeerUdpSocket sock;
+#if defined(ENABLE_4GLORY_PLUGIN)
+		std::unique_ptr<wiiunet::RelayClient> s4cpRelay;
+#endif
+		std::vector<std::pair<int, Online::UdpEndpoint>> remotes;
+		if (sock.OpenDualStack(ho.localPort) || (ho.localPort != 0 && sock.OpenDualStack(0u)))
+		{
+#if defined(ENABLE_4GLORY_PLUGIN)
+			TryOpenPreMatchRelayBridge(ho, sock.BoundPort(), sock.IsV6(), s4cpRelay, remotes);
+#endif
+			if (remotes.empty())
+			{
+				for (const auto& p : ho.players)
+				{
+					if (p.isLocal || p.isBot)
+						continue;
+					std::vector<Online::UdpEndpoint> eps;
+					AppendPlayerEndpoints(p, sock.IsV6(), eps);
+					for (auto& ep : eps)
+						remotes.emplace_back(p.slot, ep);
+				}
+			}
+			if (remotes.empty())
+			{
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (s4cpRelay)
+					s4cpRelay->close();
+				s4cpRelay.reset();
+#endif
+				sock.Close();
+			}
+		}
+		if (!sock.IsOpen() || remotes.empty())
+		{
+			DisconnectPairedRematch(false, "Opponent connection closed");
+			return;
+		}
+		std::string peerName = "Opponent";
+		for (const auto& p : ho.players)
+		{
+			if (!p.isLocal && !p.displayName.empty())
+			{
+				peerName = p.displayName;
+				break;
+			}
+		}
+		uint8_t expectedPeerMask = 0u;
+		for (const auto& [rslot, ua] : remotes)
+		{
+			if (rslot >= 0 && rslot < 8 && rslot != ho.localSlot)
+				expectedPeerMask |= static_cast<uint8_t>(1u << rslot);
+		}
+		{
+			std::lock_guard slk(g_s4cpMtx);
+			g_s4cpSock = std::move(sock);
+#if defined(ENABLE_4GLORY_PLUGIN)
+			g_s4cpRelay = std::move(s4cpRelay);
+#endif
+			g_s4cpRemotes = std::move(remotes);
+			g_s4cpNextSend = std::chrono::steady_clock::now();
+			g_s4cpTeardown.Reset(static_cast<uint8_t>(std::clamp(ho.localSlot, 0, 7)), expectedPeerMask);
+		}
+		{
+			std::lock_guard lk(g_mtx);
+			g_activeSetup = prevSetup;
+			g_pairedRematchState = PairedRematchState::ActiveOnCss;
+			g_pairedOpponentName = peerName;
+			g_pairedLastPeerRxAt = std::chrono::steady_clock::now();
+			g_holdZTracker.Reset();
+			if (ho.mode == BrawlOnlineCore::SearchMode::Direct)
+			{
+				g_directPeerConnected = true;
+				g_directOpponentName = peerName;
+			}
+			g_charPickActive = true;
+			g_charPickMyLocked = false;
+			g_charPickPeerLocked = false;
+			g_charPickWinnerSlot = -1;
+			g_charPickPeerFighter = 0xFFu;
+			g_charPickPeerCostume = 0u;
+			g_charPickPeerPortColor = 0xFFu;
+			g_charPickPeerHasKeyConfig = false;
+			g_charPickPeerKeyConfig.fill(0);
+			g_charPickPeerNametag.clear();
+			g_charPickPeerName = peerName;
+			g_charPickHandover = ho;
+			g_charPickSkipStageStrike = true;
+			g_onlineCssLock = false;
+			g_onlineCssTransientError.clear();
+			g_cssLast1v1HideP2 = -1;
+			g_lastCommittedPanel[1] = {};
+			g_cssMsbtRefreshPending = true;
+		}
+		TransitionPhase(MatchLifecyclePhase::CssInteractive);
+		SendS4cpPacket();
+		UpdateOnlineCssMsbtOverrides();
+		cemuLog_log(LogType::Force, "[Smash4Rematch] Stayed connected to '{}' on CSS (mode={}, localSlot={}, gamesPlayed={}) - pick character & press START or Hold Z to disconnect",
+			peerName, static_cast<int>(ho.mode), ho.localSlot, g_pairedRematchCount + 1u);
 	}
 
 	void StartRankedCharPick(const BrawlOnlineCore::MatchHandover& ho, const MatchSetup& setup,
@@ -1169,12 +1375,18 @@ namespace Smash4Online::Detail
 	void PumpS4cpSocket() noexcept
 	{
 		bool active = false;
+		bool isRematch = false;
 		bool shouldSend = false;
 		std::chrono::steady_clock::time_point deadline{};
+		std::chrono::steady_clock::time_point lastPeerRx{};
+		std::string peerNameCopy;
 		{
 			std::lock_guard lk(g_mtx);
-			active = g_charPickActive;
+			isRematch = (g_pairedRematchState == PairedRematchState::ActiveOnCss);
+			active = g_charPickActive || isRematch;
 			deadline = g_charPickDeadline;
+			lastPeerRx = g_pairedLastPeerRxAt;
+			peerNameCopy = !g_pairedOpponentName.empty() ? g_pairedOpponentName : g_charPickPeerName;
 		}
 		if (!active)
 			return;
@@ -1189,6 +1401,7 @@ namespace Smash4Online::Detail
 			SendS4cpPacket();
 
 		bool peerChanged = false;
+		bool peerDisconnectedRematch = false;
 		{
 			std::lock_guard slk(g_s4cpMtx);
 			if (g_s4cpSock.IsOpen())
@@ -1204,6 +1417,13 @@ namespace Smash4Online::Detail
 					std::lock_guard lk(g_mtx);
 					if (rx.slot == static_cast<uint8_t>(g_charPickHandover.localSlot))
 						continue;
+					if (g_pairedRematchState == PairedRematchState::ActiveOnCss)
+						g_pairedLastPeerRxAt = now;
+					if ((rx.reserved[1] & ForGloryOnline::Hygiene::kS4cpFlagPeerDisconnect) != 0u)
+					{
+						peerDisconnectedRematch = true;
+						break;
+					}
 					const bool locked = (rx.reserved[1] & 1u) != 0u;
 					if (locked)
 					{
@@ -1245,8 +1465,35 @@ namespace Smash4Online::Detail
 								peerHasKc ? 1 : 0, peerCustomTag);
 						}
 					}
+					else if (g_pairedRematchState == PairedRematchState::ActiveOnCss)
+					{
+						// Live CSS fighter/costume preview & unlock sync in paired Unranked/Direct rematch!
+						const bool wasLocked = g_charPickPeerLocked;
+						if (wasLocked || g_charPickPeerFighter != rx.fighterId || g_charPickPeerCostume != rx.costumeId)
+						{
+							g_charPickPeerLocked = false;
+							g_charPickPeerFighter = rx.fighterId;
+							g_charPickPeerCostume = rx.costumeId;
+							if (wasLocked)
+								g_s4cpTeardown.armed = false;
+							peerChanged = true;
+						}
+					}
 				}
 			}
+		}
+		if (peerDisconnectedRematch)
+		{
+			const std::string opp = peerNameCopy.empty() ? "Opponent" : peerNameCopy;
+			DisconnectPairedRematch(false, opp + " disconnected");
+			return;
+		}
+		if (isRematch && lastPeerRx.time_since_epoch().count() > 0 &&
+		    (now - lastPeerRx) >= std::chrono::seconds(15))
+		{
+			const std::string opp = peerNameCopy.empty() ? "Opponent" : peerNameCopy;
+			DisconnectPairedRematch(false, opp + " timed out");
+			return;
 		}
 		if (peerChanged)
 		{
@@ -1257,6 +1504,7 @@ namespace Smash4Online::Detail
 		bool autoLock = false;
 		bool needAutoLockSnap = false;
 		int autoLockCssSlot = 0;
+		if (!isRematch)
 		{
 			std::lock_guard lk(g_mtx);
 			if (!g_charPickMyLocked && now >= deadline)
@@ -1283,22 +1531,24 @@ namespace Smash4Online::Detail
 		{
 			std::lock_guard lk(g_mtx);
 			wasRankedCharPick = (g_charPickHandover.mode == BrawlOnlineCore::SearchMode::Ranked);
-			if (!g_charPickMyLocked && now >= deadline)
+			if (!isRematch && !g_charPickMyLocked && now >= deadline)
 			{
 				const int mySlot = std::clamp(g_charPickHandover.localSlot, 0, 7);
 				const int localCssSlot = (g_inRoomSessionMode && mySlot >= 0 && mySlot < 8) ? mySlot : 0;
 				const uint8_t snappedPortCol = SnapshotLiveLocalPortColor(localCssSlot, g_onCssLive);
 				g_charPickMyLocked = true;
 				g_onlineCssLock = true;
-				g_activeSetup.players[mySlot].fighterId = (g_rememberedFighterId != 0xFFu) ? g_rememberedFighterId : 4u;
-				g_activeSetup.players[mySlot].costumeId = g_rememberedCostumeId;
+				g_activeSetup.players[mySlot].fighterId = (g_localCoinPlaced && g_localLiveFighterId != 0xFFu)
+					? g_localLiveFighterId
+					: ((g_rememberedFighterId != 0xFFu) ? g_rememberedFighterId : 4u);
+				g_activeSetup.players[mySlot].costumeId = g_localCoinPlaced ? g_localLiveCostumeId : g_rememberedCostumeId;
 				g_activeSetup.players[mySlot].portColor = snappedPortCol;
 				g_activeSetup.players[mySlot].hasKeyConfig = autoHasKc;
 				g_activeSetup.players[mySlot].keyConfig = autoHasKc ? autoKc : std::array<uint8_t, 60>{};
 				g_activeSetup.players[mySlot].nametag = autoTag;
 				autoLock = true;
 			}
-			if (g_charPickMyLocked && !g_charPickPeerLocked && now >= peerDeadline)
+			if (!isRematch && g_charPickMyLocked && !g_charPickPeerLocked && now >= peerDeadline)
 			{
 				peerTimedOut = true;
 				g_charPickActive = false;
@@ -1352,6 +1602,11 @@ namespace Smash4Online::Detail
 			if (!drainComplete)
 				return;
 
+			// Send final locked confirmation bursts while g_charPickMyLocked is still true
+			// (never after clearing it, or paired rematch peers would see an unlock packet!).
+			for (int k = 0; k < 3; ++k)
+				SendS4cpPacket();
+
 			BrawlOnlineCore::MatchHandover ho{};
 			MatchSetup setup{};
 			bool skipStrike = false;
@@ -1379,10 +1634,30 @@ namespace Smash4Online::Detail
 						break;
 					}
 				}
-				ResolveRandomFighters(g_activeSetup, ho.matchId);
+				if (isRematch)
+				{
+					++g_pairedRematchCount;
+					uint8_t nextStage = 1u;
+					uint64_t nextSeed = 0u;
+					const uint64_t baseSeed = Fnv1a64(ho.matchId);
+					ComputeRematchStageAndSeed(baseSeed, g_pairedRematchCount, ho.stages,
+					                           g_pairedLastStageId, nextStage, nextSeed);
+					g_activeSetup.stageId = nextStage;
+					g_activeSetup.stageForm = 0u;
+					g_activeSetup.matchSeed = nextSeed;
+					g_pairedLastStageId = nextStage;
+				}
+				ResolveRandomFighters(g_activeSetup, isRematch
+					? (ho.matchId + "#r" + std::to_string(g_pairedRematchCount))
+					: ho.matchId);
 				ResolveColorClashes(g_activeSetup, g_activeSetup.teamBattle);
+				uint8_t rematchGcMask = g_gcSlotMask.load(std::memory_order_acquire);
+				CanonicalizeHumanPadSlotsForMatch(g_activeSetup, IsForGloryMode(), rematchGcMask);
+				g_gcSlotMask.store(rematchGcMask, std::memory_order_release);
 				setup = g_activeSetup;
 				skipStrike = g_charPickSkipStageStrike;
+				g_pairedRematchState = PairedRematchState::Idle;
+				g_holdZTracker.Reset();
 				g_charPickActive = false;
 				g_charPickMyLocked = false;
 				g_charPickPeerLocked = false;
@@ -1391,8 +1666,6 @@ namespace Smash4Online::Detail
 				g_charPickPeerNametag.clear();
 				g_onlineCssLock = false;
 			}
-			for (int k = 0; k < 3; ++k)
-				SendS4cpPacket();
 			CloseS4cpSocket();
 			cemuLog_log(LogType::Force, "[Smash4S4CP] Both players locked (acked={}) - advancing to Stage Select (skipStrike={})",
 				ackedByPeer ? 1 : 0, skipStrike ? 1 : 0);

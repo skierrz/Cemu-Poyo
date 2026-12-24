@@ -201,12 +201,15 @@ namespace ForGloryOnline
 
 	// Pure, unit-testable local input delay selector (0..6f).
 	// - Fixed mode: clamped fixedFrames (0..6).
-	// - Auto mode: BrawlOnline/Slippi-grade ping curves when peer rttMs > 0;
+	// - Auto mode: BrawlOnline/Slippi-grade ping + jitter P95 curves when peer rttMs > 0
+	//   (effectiveRttMs = rttMs + 2.0 * jitterMs so jittery 42-47ms + 18.5ms links pick 2f
+	//   while clean low-jitter 15ms links stay at 1f);
 	//   falls back cleanly to clamped mmDefaultDelay when RTT is unknown (<= 0 or non-finite).
 	inline int ComputeEffectiveLocalDelay(DelayMode mode,
 	                                      AutoDelayProfile profile,
 	                                      int fixedFrames,
 	                                      float rttMs,
+	                                      float jitterMs,
 	                                      int mmDefaultDelay) noexcept
 	{
 		if (mode == DelayMode::Fixed)
@@ -215,26 +218,57 @@ namespace ForGloryOnline
 		if (!(rttMs > 0.0f) || !std::isfinite(rttMs))
 			return std::clamp<int>(mmDefaultDelay, kMinInputDelayFrames, kMaxInputDelayFrames);
 
+		const float safeJitter = (std::isfinite(jitterMs) && jitterMs > 0.0f)
+			? std::clamp(jitterMs, 0.0f, 150.0f)
+			: 0.0f;
+		const float effRttMs = rttMs + 2.0f * safeJitter;
+
 		switch (profile)
 		{
 		case AutoDelayProfile::Aggressive:
-			if (rttMs <= 65.0f)  return 1;
-			if (rttMs <= 115.0f) return 2;
-			if (rttMs <= 160.0f) return 3;
+			if (effRttMs <= 65.0f)  return 1;
+			if (effRttMs <= 115.0f) return 2;
+			if (effRttMs <= 160.0f) return 3;
 			return 4;
 		case AutoDelayProfile::Smooth:
-			if (rttMs <= 35.0f)  return 1;
-			if (rttMs <= 75.0f)  return 2;
-			if (rttMs <= 115.0f) return 3;
-			if (rttMs <= 155.0f) return 4;
+			if (effRttMs <= 35.0f)  return 1;
+			if (effRttMs <= 75.0f)  return 2;
+			if (effRttMs <= 115.0f) return 3;
+			if (effRttMs <= 155.0f) return 4;
 			return 5;
 		case AutoDelayProfile::Normal:
 		default:
-			if (rttMs <= 50.0f)  return 1;
-			if (rttMs <= 100.0f) return 2;
-			if (rttMs <= 140.0f) return 3;
+			if (effRttMs <= 50.0f)  return 1;
+			if (effRttMs <= 100.0f) return 2;
+			if (effRttMs <= 140.0f) return 3;
 			return 4;
 		}
+	}
+
+	inline int ComputeEffectiveLocalDelay(DelayMode mode,
+	                                      AutoDelayProfile profile,
+	                                      int fixedFrames,
+	                                      float rttMs,
+	                                      int mmDefaultDelay) noexcept
+	{
+		return ComputeEffectiveLocalDelay(mode, profile, fixedFrames, rttMs, 0.0f, mmDefaultDelay);
+	}
+
+	// Opt-in advanced in-match network telemetry gate (RB depth, jitter, route, delay).
+	// Default OFF so Track 1 players only see a clean top-left ping readout like Brawl Online.
+	inline bool ResolveShowAdvancedNetStats(bool configSetting, const char* envValue) noexcept
+	{
+		if (envValue && envValue[0] != '\0')
+		{
+			std::string_view sv(envValue);
+			while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+			while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
+			if (sv == "1" || sv == "true" || sv == "TRUE" || sv == "True" || sv == "yes" || sv == "on")
+				return true;
+			if (sv == "0" || sv == "false" || sv == "FALSE" || sv == "False" || sv == "no" || sv == "off")
+				return false;
+		}
+		return configSetting;
 	}
 
 	// ---- Strict join-room.json / Legacy room-request.json Classifier ----

@@ -106,3 +106,21 @@ namespace Smash4Online
 	inline std::string FitHeaderModeLabel(std::string_view label, float) noexcept { return std::string(label); }
 } // namespace Smash4Online
 #endif
+
+namespace Smash4Online
+{
+	// Online CSS NEVER auto-prefills or auto-selects a remembered character on entry or post-match return.
+	// Retail Smash 4's natural flow keeps the coin in hand (coinHeld=1, fighterId=0xFF) so B/picking
+	// always work cleanly with zero ghost-restored fighter or stuck input.
+	inline constexpr bool kAutoRestoreRememberedCssPick = false;
+
+	inline constexpr bool ShouldAutoRestoreRememberedCssPick() noexcept
+	{
+		return kAutoRestoreRememberedCssPick;
+	}
+
+	inline constexpr uint8_t ComputePostMatchCssSlotFighter(uint8_t /*rememberedFid*/) noexcept
+	{
+		return 0xFFu;
+	}
+} // namespace Smash4Online

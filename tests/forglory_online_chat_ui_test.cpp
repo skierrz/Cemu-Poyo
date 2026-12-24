@@ -24,9 +24,11 @@
 #include <imgui_internal.h>
 
 #include <cfloat>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -370,6 +372,45 @@ namespace
 
 		std::printf("[PASS] TestEscapeDuringRefocusWindow\n");
 	}
+
+	void TestBrawlOnlineFontScaleAndRenderedRect()
+	{
+		// Exact BrawlOnline scale: 13px at 720p, ~14.68px at 1080p (never oversized 26px!),
+		// ~16.0px at 1440p, capped at 18px at 4K (100% OS DPI).
+		const float px720 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(720.0f, 1.0f, 100);
+		const float px1080 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(1080.0f, 1.0f, 100);
+		const float px1440 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(1440.0f, 1.0f, 100);
+		const float px4k = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(2160.0f, 1.0f, 100);
+		CHAT_CHECK(std::fabs(px720 - 13.0f) < 0.05f);
+		CHAT_CHECK(px1080 > 14.3f && px1080 < 15.1f);
+		CHAT_CHECK(px1440 > 15.5f && px1440 < 16.5f);
+		CHAT_CHECK(std::fabs(px4k - 18.0f) < 0.05f);
+
+		// Hostile float safety (NaN / Inf / negative / zero).
+		const float pxNan = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(
+			std::numeric_limits<float>::quiet_NaN(), -1.0f, 100);
+		CHAT_CHECK(std::isfinite(pxNan) && pxNan >= 12.0f && pxNan <= 18.0f);
+
+		// GetLastRenderedRect reports top-left expanded & collapsed bounds cleanly for top-left Ping clearance.
+		Harness h;
+		h.StepFrame();
+		h.StepFrame();
+		bool vis = false, collapsed = false;
+		float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
+		CHAT_CHECK(vis && !collapsed);
+		CHAT_CHECK(x0 >= 0.0f && x1 > x0 + 100.0f && y0 >= 0.0f && y1 > y0 + 50.0f);
+		CHAT_CHECK(x1 < 1920.0f * 0.45f); // Default width stays compact top-left, never half the screen.
+
+		ForGloryOnline::OnlineChatUi::SetForceOpen(false);
+		h.StepFrame();
+		h.StepFrame();
+		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
+		CHAT_CHECK(vis && collapsed);
+		CHAT_CHECK(x1 > x0 && y1 > y0 && (y1 - y0) < 60.0f);
+
+		std::printf("[PASS] TestBrawlOnlineFontScaleAndRenderedRect\n");
+	}
 } // namespace
 
 int main()
@@ -381,6 +422,7 @@ int main()
 	TestEnterEmptyAndSendFlow();
 	TestSimultaneousToggleAndProgrammaticOverride();
 	TestEscapeDuringRefocusWindow();
-	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (7/7)\n");
+	TestBrawlOnlineFontScaleAndRenderedRect();
+	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (8/8)\n");
 	return 0;
 }

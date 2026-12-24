@@ -684,6 +684,23 @@ namespace Smash4Online
 			std::lock_guard lk(g_mtx);
 			// Stay on Online CSS with local coin/fighter and MRU recent codes preserved,
 			// but unlock fighter selection and clear paired / Direct-latched peer state.
+			g_pairedRematchState = PairedRematchState::Idle;
+			g_pairedRematchCount = 0u;
+			g_pairedLastStageId = 0xFFu;
+			g_pairedOpponentName.clear();
+			g_holdZTracker.Reset();
+			g_charPickActive = false;
+			g_charPickMyLocked = false;
+			g_charPickPeerLocked = false;
+			g_charPickPeerFighter = 0xFFu;
+			g_charPickPeerCostume = 0u;
+			g_charPickPeerPortColor = 0xFFu;
+			g_charPickPeerHasKeyConfig = false;
+			g_charPickPeerKeyConfig.fill(0);
+			g_charPickPeerNametag.clear();
+			g_charPickPeerName.clear();
+			g_cssLast1v1HideP2 = -1;
+			g_lastCommittedPanel[1] = {};
 			g_pairedCssPeerActive = false;
 			g_pairedCssOpponentName.clear();
 			g_pairedCssLocalReady = false;
@@ -869,12 +886,20 @@ namespace Smash4Online
 			out.disconnectCountdownFrames = matchDecided ? 0 : g_disconnectCountdownFrames;
 			out.inTwosPartyMode = g_inTwosPartyMode;
 			out.directPeerConnected = g_directPeerConnected;
-			out.pairedCssPeerActive = g_pairedCssPeerActive;
-			const bool pairedNow = g_pairedCssPeerActive || g_directPeerConnected;
+			const bool pairedActive = (g_pairedRematchState == PairedRematchState::ActiveOnCss);
+			out.pairedRematchActive = pairedActive;
+			out.pairedLocalReady = pairedActive && g_charPickMyLocked;
+			out.pairedPeerReady = pairedActive && g_charPickPeerLocked;
+			out.pairedPeerFighterId = pairedActive ? g_charPickPeerFighter : 0xFFu;
+			out.pairedPeerCostumeId = pairedActive ? g_charPickPeerCostume : 0u;
+			out.holdZDisconnectProgress = pairedActive ? g_holdZTracker.Progress() : 0.0f;
+			out.pairedGamesPlayed = g_pairedRematchCount;
+			out.pairedCssPeerActive = pairedActive || g_pairedCssPeerActive;
+			const bool pairedNow = pairedActive || g_pairedCssPeerActive || g_directPeerConnected;
 			const bool directCodeLatched = !g_activeConnectCode.empty();
 			const bool searchingUnpaired = (out.state == State::Searching) && !pairedNow;
 			const bool qcOpenNow = g_quickChatOpen.load(std::memory_order_acquire);
-			out.cssDisconnectPillActive = CanHoldZDisconnectOnCss(
+			out.cssDisconnectPillActive = !pairedActive && CanHoldZDisconnectOnCss(
 				out.onOnlineCss, out.inRoomMode, sm, g_codePrompt, qcOpenNow,
 				pairedNow, directCodeLatched, searchingUnpaired);
 			out.cssDisconnectHoldProgress = out.cssDisconnectPillActive
@@ -883,7 +908,9 @@ namespace Smash4Online
 					static_cast<float>(kCssDisconnectHoldFrames),
 					0.0f, 1.0f)
 				: 0.0f;
-			if (out.onOnlineCss && out.opponentName.empty())
+			if (pairedActive && !g_pairedOpponentName.empty())
+				out.opponentName = g_pairedOpponentName;
+			else if (out.onOnlineCss && out.opponentName.empty())
 			{
 				if (!g_pairedCssOpponentName.empty())
 					out.opponentName = g_pairedCssOpponentName;
@@ -926,9 +953,24 @@ namespace Smash4Online
 			if (!netHud.remoteCode.empty())
 				out.opponentCode = netHud.remoteCode;
 			out.opponentPingMs = netHud.avgPingMs;
+			out.liveJitterMs = netHud.jitterMs;
+			out.liveNetRoute = netHud.route;
 			out.rollbackDepth = static_cast<int>(netHud.maxRollbackDepth);
 			out.inputDelay = netHud.inputDelay;
 		}
+		{
+			static const bool kShowAdvNetStats = []() {
+#if defined(ENABLE_4GLORY_PLUGIN)
+				const char* envVal = std::getenv("FORGLORY_ADVANCED_NET_STATS");
+				return ForGloryOnline::ResolveShowAdvancedNetStats(false, envVal);
+#else
+				return false;
+#endif
+			}();
+			out.showAdvancedNetStats = kShowAdvNetStats;
+		}
+		out.preMatchWaitingPeer = g_preMatchWaitingPeer.load(std::memory_order_acquire);
+		out.preMatchWaitSeconds = static_cast<uint32_t>(g_preMatchWaitElapsedMs.load(std::memory_order_acquire) / 1000ull);
 
 		if (out.codePrompt == CodePromptKind::WithFriendsMenu)
 		{
@@ -2641,10 +2683,18 @@ namespace Smash4Online
 			}
 		}
 
-		// Pump active S4PG high-ping popup and S4CP Ranked character-first pick sockets.
+		// Pump active S4PG high-ping popup and S4CP Ranked / Paired Rematch sockets.
 		PumpS4pgSocket();
-		if (curState == State::RankedCharPick)
-			PumpS4cpSocket();
+		{
+			bool pumpS4cp = (curState == State::RankedCharPick);
+			if (!pumpS4cp)
+			{
+				std::lock_guard lk(g_mtx);
+				pumpS4cp = (g_pairedRematchState == PairedRematchState::ActiveOnCss) || g_charPickActive;
+			}
+			if (pumpS4cp)
+				PumpS4cpSocket();
+		}
 
 		// Flush throttled persisted CSS pick and reload if user logged in after initial boot.
 		FlushPendingSavedPick();
@@ -2674,6 +2724,67 @@ namespace Smash4Online
 			                   (curState == State::LocalCssIdle || curState == State::Searching || curState == State::RankedCharPick) &&
 			                   (curScene == "CharacterSelectNormalScene" || onCssLiveFlag);
 			const auto room = BrawlOnlineCore::GetRoomSnapshot();
+			// Guard against ghost 4-panel Room CSS when SM4M rejects Create/Join (e.g. status=auth_required):
+			// never leave the player editing a non-existent room; surface a clear error and exit Room mode.
+			{
+				bool ghostRoomRejected = false;
+				std::string rejectMsg;
+				if (!g_mockRoomActive && room.error && !room.inRoom && !room.joining)
+				{
+					std::lock_guard lk(g_mtx);
+					if (g_inRoomSessionMode)
+					{
+						ghostRoomRejected = true;
+						g_inRoomSessionMode = false;
+						g_roomLocalReady = false;
+						g_onlineCssLock = false;
+						g_roomBarFocused = false;
+						const bool isAuthErr =
+							room.statusText.find("auth") != std::string::npos ||
+							room.statusText.find("Auth") != std::string::npos ||
+							room.statusText.find("sign in") != std::string::npos ||
+							room.statusText.find("Sign in") != std::string::npos;
+						rejectMsg = isAuthErr
+							? "Sign in via the 4Glory launcher to play online."
+							: (room.statusText.empty() ? "Could not join room." : room.statusText);
+						SetTransientCssErrorLocked(rejectMsg, 6);
+						BumpFilterSnapEpoch();
+					}
+				}
+				if (ghostRoomRejected)
+				{
+					cemuLog_log(LogType::Force, "[Smash4OnlineUI] Room rejected by server ('{}') - aborting ghost Room CSS cleanly", rejectMsg);
+					QueueNativePopup(0u, rejectMsg, 0u, NativePopupPurpose::OnlineMenuNotice);
+					if (onCss)
+						g_pendingReplaceSceneNameVa.store(0x100CCAE0u, std::memory_order_release); // MenuButtonSequenceScene
+				}
+			}
+			// Guard against SM4M QueueAck(status=auth_required) or search error on 1v1 queue:
+			if (curState == State::Searching)
+			{
+				const auto sst = BrawlOnlineCore::GetSearchStatus();
+				if (!sst.errorMessage.empty() && sst.state == BrawlOnlineCore::SearchState::ErrorEncountered)
+				{
+					const bool isAuthErr =
+						sst.errorMessage.find("auth") != std::string::npos ||
+						sst.errorMessage.find("Auth") != std::string::npos ||
+						sst.errorMessage.find("sign in") != std::string::npos ||
+						sst.errorMessage.find("Sign in") != std::string::npos;
+					const std::string msg = isAuthErr
+						? "Sign in via the 4Glory launcher to play online."
+						: sst.errorMessage;
+					if (inPractice)
+						exitPracticeToCss(coreIndex);
+					CancelMatchmaking();
+					{
+						std::lock_guard lk(g_mtx);
+						SetTransientCssErrorLocked(msg, 6);
+					}
+					UpdateOnlineCssMsbtOverrides();
+					if (isAuthErr)
+						QueueNativePopup(0u, msg, 0u, NativePopupPurpose::OnlineMenuNotice);
+				}
+			}
 			SyncGuestRulesFromRoomSnapshot(room, true);
 			if (room.inRoom && !g_mockRoomActive && onCss)
 				RefreshAvailableRulesets();
@@ -2704,17 +2815,24 @@ namespace Smash4Online
 			    !g_pendingMenuViewExit.load(std::memory_order_acquire))
 			{
 				g_wasOnCss = false;
-				bool hadPairedPeerOnExit = false;
 				{
-					std::lock_guard lk(g_mtx);
-					hadPairedPeerOnExit = g_pairedCssPeerActive;
-				}
-				if (hadPairedPeerOnExit)
-				{
-					// Send 3x kDisconnect burst when exiting paired CSS via Hold B so the remote peer drops immediately.
-					Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
-					if (BrawlOnlineCore::IsAvailable() && g_coreInited)
-						BrawlOnlineCore::NotifyMatchSessionEnded();
+					bool wasPaired = false;
+					bool hadLegacyPaired = false;
+					{
+						std::lock_guard lk(g_mtx);
+						wasPaired = (g_pairedRematchState == PairedRematchState::ActiveOnCss);
+						hadLegacyPaired = g_pairedCssPeerActive;
+					}
+					if (wasPaired)
+					{
+						DisconnectPairedRematch(true, "");
+					}
+					else if (hadLegacyPaired)
+					{
+						Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
+						if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+							BrawlOnlineCore::NotifyMatchSessionEnded();
+					}
 				}
 				ClearOnlineCssMsbtOverrides();
 				RestoreOfflineRulesIfSaved();
@@ -3151,10 +3269,8 @@ namespace Smash4Online
 					}
 					uint8_t coinFid = 0xFF, coinCid = 0;
 					const bool hasCoin = ReadLocalCssPick(coinFid, coinCid);
-					uint8_t reportFid = 0xFFu;
-					uint8_t reportCid = 0u;
-					ResolveRoomMemberBroadcastFighter(
-						coinPlacedSnap && hasCoin, coinFid, coinCid, localReadySnap, remFidSnap, remCidSnap, reportFid, reportCid);
+					const uint8_t reportFid = (coinPlacedSnap && hasCoin) ? coinFid : 0xFFu;
+					const uint8_t reportCid = (coinPlacedSnap && hasCoin) ? coinCid : 0u;
 					const uint32_t lockSig =
 						(localReadySnap ? 0x80000000u : 0u) ^
 						((room.gameNumber & 0xFFu) << 20) ^
@@ -3239,6 +3355,19 @@ namespace Smash4Online
 					g_activeHandover = ho;
 					g_hasActiveHandover = true;
 					g_pendingBo3NextGame = false;
+					g_pairedRematchState = PairedRematchState::Idle;
+					g_pairedRematchCount = 0u;
+					g_pairedLastStageId = 0xFFu;
+					g_holdZTracker.Reset();
+					g_pairedOpponentName.clear();
+					for (const auto& p : ho.players)
+					{
+						if (!p.isLocal && !p.displayName.empty())
+						{
+							g_pairedOpponentName = p.displayName;
+							break;
+						}
+					}
 					g_pendingClearHandoverOnReturn = false;
 					g_pendingReenterStageSelectAfterCss = false;
 					g_peerDisconnectedLatched = false;
@@ -3369,9 +3498,10 @@ namespace Smash4Online
 			}
 		}
 
-		// 1c. Bo3 Game 2/3 counterpick: once CSS settles after returning from Game 1/2, re-enter native StageSelectScene!
+		// 1c. Bo3 Game 2/3 counterpick OR Unranked/Direct 1v1 stay-paired rematch on CSS settle!
 		{
 			bool doReenterStrike = false;
+			bool doEnterPairedRematch = false;
 			BrawlOnlineCore::MatchHandover ho{};
 			MatchSetup setup{};
 			{
@@ -3387,8 +3517,21 @@ namespace Smash4Online
 					g_pendingNetHandover = ho;
 					doReenterStrike = true;
 				}
+				else if (g_pairedRematchState == PairedRematchState::PendingCssEntry && g_hasActiveHandover &&
+				         curState == State::LocalCssIdle && g_onCssLive &&
+				         g_cssUpdateFrame >= 10u && g_cssSceneThis >= 0x10000000u)
+				{
+					g_pairedRematchState = PairedRematchState::Idle;
+					ho = g_activeHandover;
+					setup = g_activeSetup;
+					doEnterPairedRematch = true;
+				}
 			}
-			if (doReenterStrike)
+			if (doEnterPairedRematch)
+			{
+				StartPairedRematchCss(ho, setup);
+			}
+			else if (doReenterStrike)
 			{
 				const auto ss = (BrawlOnlineCore::IsAvailable() && g_coreInited)
 					? BrawlOnlineCore::StageSetupCurrent()
@@ -3433,60 +3576,31 @@ namespace Smash4Online
 			}
 		}
 
-		// 1c-bis. Phase (f): Detach network rollback cleanly once the match ends and Results screen is shown (or auto-skipped).
+		// 1c-bis. Phase (f): Detach network rollback cleanly once "GAME!" finishes and Results screen is shown (or auto-skipped).
 		MatchLifecyclePhase curPhase = GetMatchLifecyclePhase();
 		if ((curPhase == MatchLifecyclePhase::InMatchActive || curPhase == MatchLifecyclePhase::MatchEndedPendingExit) &&
 		    !g_abortingToCss.load(std::memory_order_acquire) &&
 		    g_pendingResultsNetDetach.exchange(false, std::memory_order_acq_rel))
 		{
 			bool bo3Next = false;
-			bool preservePairedCss = false;
+			bool stayPaired = false;
 			{
 				std::lock_guard lk(g_mtx);
 				RecordMatchResultFromGuestLocked();
 				bo3Next = g_pendingBo3NextGame;
+				stayPaired = !bo3Next && (g_pairedRematchState == PairedRematchState::StayAfterGameEnd);
 				g_pendingBo3NextGame = false;
 				g_pendingClearHandoverOnReturn = false;
 				g_roomLocalReady = false;
-				const bool canPairCss = !bo3Next &&
-					!g_inRoomSessionMode &&
-					!g_activeSetup.rankedMode &&
-					g_activeSetup.startNetSession &&
-					!g_peerDisconnectedLatched &&
-					!g_desyncDetectedInGame &&
-					(g_activeSearchMode == BrawlOnlineCore::SearchMode::Unranked ||
-					 g_activeSearchMode == BrawlOnlineCore::SearchMode::Direct);
 				if (bo3Next)
 				{
 					g_pendingReenterStageSelectAfterCss = true;
+					g_pairedRematchState = PairedRematchState::Idle;
 				}
-				else if (canPairCss)
+				else if (stayPaired)
 				{
-					preservePairedCss = true;
-					g_pairedCssPeerActive = true;
-					g_pairedCssLocalReady = false;
-					g_pairedCssRemoteReady = false;
-					g_onlineCssLock = false;
-					if (g_pairedCssOpponentName.empty())
-					{
-						if (!g_directOpponentName.empty())
-							g_pairedCssOpponentName = g_directOpponentName;
-						else
-						{
-							for (const auto& p : g_activeHandover.players)
-							{
-								if (!p.isLocal && !p.displayName.empty())
-								{
-									g_pairedCssOpponentName = p.displayName;
-									break;
-								}
-							}
-						}
-					}
-					g_hasActiveHandover = false;
-					g_activeHandover = {};
+					g_pairedRematchState = PairedRematchState::PendingCssEntry;
 					g_pendingReenterStageSelectAfterCss = false;
-					g_cssMsbtRefreshPending = true;
 				}
 				else
 				{
@@ -3497,10 +3611,13 @@ namespace Smash4Online
 					g_hasActiveHandover = false;
 					g_activeHandover = {};
 					g_pendingReenterStageSelectAfterCss = false;
+					g_pairedRematchState = PairedRematchState::Idle;
 				}
 			}
-			if (!bo3Next)
+			if (!bo3Next && !stayPaired)
 				CloseS4cpSocket();
+			// Disengage gameplay rollback BEFORE NotifyMatchSessionEnded() so LogSummary() reads
+			// the live route and non-zero peer RTT before the transport adapter shuts down!
 			if (BrawlOnlineCore::IsAvailable() && g_coreInited)
 			{
 				Rollback::FlushReplayRecording();
@@ -3510,24 +3627,25 @@ namespace Smash4Online
 				endObj["lastFrame"] = picojson::value(static_cast<double>(lastF));
 				BrawlOnlineCore::ReplayEndGame(picojson::value(endObj).serialize(), lastF);
 				BrawlOnlineCore::SpectateEndGame();
-				if (!bo3Next)
-				{
-					BrawlOnlineCore::StageSetupEnd();
-					if (!preservePairedCss)
-						BrawlOnlineCore::NotifyMatchSessionEnded();
-#if defined(ENABLE_4GLORY_PLUGIN)
-					if (IsForGloryMode())
-						ForGloryOnline::Extensions::ClearRankedSssSet();
-#endif
-				}
 			}
-			Rollback::DisengageGameplayMatchRollback(preservePairedCss);
+			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
 			StopMatchDriveKeepAwake();
-			TransitionPhase(MatchLifecyclePhase::ReturningToCss,
-			                bo3Next ? ExitDisposition::ReturnToCssBo3Next : ExitDisposition::ReturnToCssClear);
+			if (BrawlOnlineCore::IsAvailable() && g_coreInited && !bo3Next && !stayPaired)
+			{
+				BrawlOnlineCore::StageSetupEnd();
+				BrawlOnlineCore::NotifyMatchSessionEnded();
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (IsForGloryMode())
+					ForGloryOnline::Extensions::ClearRankedSssSet();
+#endif
+			}
+			const ExitDisposition detDisp = bo3Next
+				? ExitDisposition::ReturnToCssBo3Next
+				: (stayPaired ? ExitDisposition::ReturnToCssStayPaired : ExitDisposition::ReturnToCssClear);
+			TransitionPhase(MatchLifecyclePhase::ReturningToCss, detDisp);
 			BumpFilterSnapEpoch();
-			cemuLog_log(LogType::Force, "[Smash4Online] Results screen active - detached network rollback cleanly (bo3Next={}, preservePairedCss={})",
-				bo3Next ? 1 : 0, preservePairedCss ? 1 : 0);
+			cemuLog_log(LogType::Force, "[Smash4Online] Results screen active - detached network rollback cleanly (bo3Next={}, stayPaired={})",
+				bo3Next ? 1 : 0, stayPaired ? 1 : 0);
 			curState = State::ReturningToCss;
 			curPhase = MatchLifecyclePhase::ReturningToCss;
 		}
@@ -3937,7 +4055,59 @@ namespace Smash4Online
 		}
 		if (doEngage)
 		{
-			if (Rollback::EngageGameplayMatchRollback(coreIndex, startNet))
+			// Non-blocking async pre-match handshake drain:
+			// HookOnSimStart already launched StartPreMatchAsync(30000) during the 2-3s BattleScene
+			// load. If the peer is still compiling shaders or connecting, wait in responsive 16ms
+			// slices with live "Waiting for opponent... (Ns)" HUD state + instant LRAS/close abort
+			// instead of blocking synchronously for 30,000ms inside EngageGameplayMatchRollback().
+			bool preMatchReady = true;
+			if (startNet && !Rollback::IsNetConnected())
+			{
+				uint64_t waitMs = 0u;
+				auto st = Rollback::PollPreMatchAsync(&waitMs);
+				if (st == Rollback::PreMatchConnectState::Idle)
+				{
+					if (Rollback::StartPreMatchAsync(30000))
+						st = Rollback::PollPreMatchAsync(&waitMs);
+				}
+				if (st == Rollback::PreMatchConnectState::Connecting)
+				{
+					g_preMatchWaitingPeer.store(true, std::memory_order_release);
+					int abortHoldTicks = 0;
+					while (st == Rollback::PreMatchConnectState::Connecting)
+					{
+						g_preMatchWaitElapsedMs.store(waitMs, std::memory_order_release);
+						if (g_abortingToCss.load(std::memory_order_acquire) || g_pendingLrasAbort.load(std::memory_order_acquire))
+						{
+							Rollback::CancelPreMatchAsync();
+							st = Rollback::PreMatchConnectState::Failed;
+							break;
+						}
+						const uint32_t held = g_lastPrimaryHoldCanonical.load(std::memory_order_relaxed);
+						constexpr uint32_t kCanonicalLras = 0x0010u | 0x0020u | 0x8000u | 0x0008u; // L+R+A+START
+						if ((held & kCanonicalLras) == kCanonicalLras)
+						{
+							if (++abortHoldTicks >= 15)
+							{
+								Rollback::CancelPreMatchAsync();
+								st = Rollback::PreMatchConnectState::Failed;
+								break;
+							}
+						}
+						else
+						{
+							abortHoldTicks = 0;
+						}
+						std::this_thread::sleep_for(std::chrono::milliseconds(16));
+						st = Rollback::PollPreMatchAsync(&waitMs);
+					}
+					g_preMatchWaitingPeer.store(false, std::memory_order_release);
+					g_preMatchWaitElapsedMs.store(0u, std::memory_order_release);
+				}
+				if (st == Rollback::PreMatchConnectState::Failed)
+					preMatchReady = false;
+			}
+			if (preMatchReady && Rollback::EngageGameplayMatchRollback(coreIndex, startNet))
 			{
 				TransitionPhase(MatchLifecyclePhase::InMatchActive);
 				if (g_selfTest.enabled)
@@ -4044,6 +4214,7 @@ namespace Smash4Online
 		// 5. Process clean Return-to-CSS disengage!
 		bool doReturn = false;
 		bool bo3NextGame = false;
+		bool stayPairedNext = false;
 		bool clearHandover = false;
 		{
 			std::lock_guard lk(g_mtx);
@@ -4051,27 +4222,23 @@ namespace Smash4Online
 			{
 				g_pendingReturnToCss = false;
 				doReturn = true;
-				bo3NextGame = g_pendingBo3NextGame && (!g_abortingToCss.load(std::memory_order_relaxed) || g_desyncDetectedInGame);
-				clearHandover = !bo3NextGame;
+				const bool abortingNow = g_abortingToCss.load(std::memory_order_relaxed);
+				bo3NextGame = g_pendingBo3NextGame && (!abortingNow || g_desyncDetectedInGame);
+				stayPairedNext = !bo3NextGame &&
+					(g_pairedRematchState == PairedRematchState::StayAfterGameEnd ||
+					 (abortingNow && ShouldStayPairedAfterMatch(
+						g_activeSetup.rankedMode, g_inRoomSessionMode,
+						g_activeHandover.mode, g_hasActiveHandover,
+						g_peerDisconnectedLatched, g_desyncDetectedInGame)));
+				clearHandover = !bo3NextGame && !stayPairedNext;
 				g_pendingBo3NextGame = false;
+				g_pairedRematchState = PairedRematchState::Idle;
 				g_pendingClearHandoverOnReturn = false;
 			}
 		}
 		if (doReturn)
 		{
-			bool preservePairedCss = false;
-			{
-				std::lock_guard lk(g_mtx);
-				preservePairedCss = !bo3NextGame &&
-					!g_abortingToCss.load(std::memory_order_relaxed) &&
-					!g_peerDisconnectedLatched &&
-					!g_desyncDetectedInGame &&
-					!g_inRoomSessionMode &&
-					!g_activeSetup.rankedMode &&
-					g_activeSetup.startNetSession &&
-					(g_activeSearchMode == BrawlOnlineCore::SearchMode::Unranked ||
-					 g_activeSearchMode == BrawlOnlineCore::SearchMode::Direct);
-			}
+			const auto netMetricsRet = Rollback::GetNetHudMetrics();
 			if (BrawlOnlineCore::IsAvailable() && g_coreInited)
 			{
 				Rollback::FlushReplayRecording();
@@ -4081,10 +4248,11 @@ namespace Smash4Online
 				endObj["lastFrame"] = picojson::value(static_cast<double>(lastF));
 				BrawlOnlineCore::ReplayEndGame(picojson::value(endObj).serialize(), lastF);
 				BrawlOnlineCore::SpectateEndGame();
-				if (!bo3NextGame && !preservePairedCss)
-					BrawlOnlineCore::NotifyMatchSessionEnded();
 			}
-			const auto netMetricsRet = Rollback::GetNetHudMetrics();
+			// Always disengage rollback BEFORE NotifyMatchSessionEnded() so LogSummary() captures
+			// live RTT & route cleanly before transport shutdown.
+			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
+			StopMatchDriveKeepAwake();
 			{
 				std::lock_guard lk(g_mtx);
 				g_roomLocalReady = false;
@@ -4093,44 +4261,19 @@ namespace Smash4Online
 				{
 					const std::string oppName = !g_directOpponentName.empty() ? g_directOpponentName
 						: (!g_rankedOpponentName.empty() ? g_rankedOpponentName
-						: (!netMetricsRet.remoteName.empty() ? netMetricsRet.remoteName : "Opponent"));
+						: (!g_pairedOpponentName.empty() ? g_pairedOpponentName
+						: (!netMetricsRet.remoteName.empty() ? netMetricsRet.remoteName : "Opponent")));
 					SetTransientCssErrorLocked(oppName + " quit", 5);
 				}
 				if (bo3NextGame)
 				{
 					g_pendingReenterStageSelectAfterCss = true;
+					g_pairedRematchState = PairedRematchState::Idle;
 				}
-				else if (preservePairedCss)
+				else if (stayPairedNext)
 				{
-					g_pairedCssPeerActive = true;
-					g_pairedCssLocalReady = false;
-					g_pairedCssRemoteReady = false;
-					g_onlineCssLock = false;
-					if (g_pairedCssOpponentName.empty())
-					{
-						if (!g_directOpponentName.empty())
-							g_pairedCssOpponentName = g_directOpponentName;
-						else if (!netMetricsRet.remoteName.empty())
-							g_pairedCssOpponentName = netMetricsRet.remoteName;
-						else
-						{
-							for (const auto& p : g_activeHandover.players)
-							{
-								if (!p.isLocal && !p.displayName.empty())
-								{
-									g_pairedCssOpponentName = p.displayName;
-									break;
-								}
-							}
-						}
-					}
-					if (clearHandover)
-					{
-						g_hasActiveHandover = false;
-						g_activeHandover = {};
-						g_pendingReenterStageSelectAfterCss = false;
-					}
-					g_cssMsbtRefreshPending = true;
+					g_pairedRematchState = PairedRematchState::PendingCssEntry;
+					g_pendingReenterStageSelectAfterCss = false;
 				}
 				else if (clearHandover)
 				{
@@ -4141,6 +4284,9 @@ namespace Smash4Online
 					g_hasActiveHandover = false;
 					g_activeHandover = {};
 					g_pendingReenterStageSelectAfterCss = false;
+					g_pairedRematchState = PairedRematchState::Idle;
+					g_pairedOpponentName.clear();
+					g_holdZTracker.Reset();
 					g_charPickActive = false;
 					g_charPickMyLocked = false;
 					g_charPickPeerLocked = false;
@@ -4150,21 +4296,24 @@ namespace Smash4Online
 					g_charPickPeerName.clear();
 				}
 			}
-			if (!bo3NextGame && clearHandover)
+			if (!bo3NextGame && !stayPairedNext && clearHandover)
 				CloseS4cpSocket();
-			if (!bo3NextGame && clearHandover && BrawlOnlineCore::IsAvailable() && g_coreInited)
+			if (!bo3NextGame && !stayPairedNext && clearHandover && BrawlOnlineCore::IsAvailable() && g_coreInited)
+			{
 				BrawlOnlineCore::StageSetupEnd();
+				BrawlOnlineCore::NotifyMatchSessionEnded();
+			}
 #if defined(ENABLE_4GLORY_PLUGIN)
-			if (!bo3NextGame && clearHandover && IsForGloryMode())
+			if (!bo3NextGame && !stayPairedNext && clearHandover && IsForGloryMode())
 				ForGloryOnline::Extensions::ClearRankedSssSet();
 #endif
-			Rollback::DisengageGameplayMatchRollback(preservePairedCss);
-			StopMatchDriveKeepAwake();
-			TransitionPhase(MatchLifecyclePhase::ReturningToCss,
-			                bo3NextGame ? ExitDisposition::ReturnToCssBo3Next : ExitDisposition::ReturnToCssClear);
+			const ExitDisposition retDisp = bo3NextGame
+				? ExitDisposition::ReturnToCssBo3Next
+				: (stayPairedNext ? ExitDisposition::ReturnToCssStayPaired : ExitDisposition::ReturnToCssClear);
+			TransitionPhase(MatchLifecyclePhase::ReturningToCss, retDisp);
 			BumpFilterSnapEpoch();
-			cemuLog_log(LogType::Force, "[Smash4Online] Gameplay Rollback DISENGAGED - returning to CSS (bo3Next={}, clearHo={}, preservePairedCss={})",
-				bo3NextGame ? 1 : 0, clearHandover ? 1 : 0, preservePairedCss ? 1 : 0);
+			cemuLog_log(LogType::Force, "[Smash4Online] Gameplay Rollback DISENGAGED - returning to CSS (bo3Next={}, stayPaired={}, clearHo={})",
+				bo3NextGame ? 1 : 0, stayPairedNext ? 1 : 0, clearHandover ? 1 : 0);
 		}
 	}
 

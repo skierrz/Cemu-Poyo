@@ -614,6 +614,8 @@ namespace ForGloryOnline::Hygiene
 
 	inline constexpr uint8_t kS4msFlagHasPortColor = 0x80u;
 	inline constexpr uint8_t kS4cpFlagPeerLockAck = 0x04u;
+	inline constexpr uint8_t kS4cpFlagPeerDisconnect = 0x08u;
+	inline constexpr uint8_t kS4cpFlagRematchSession = 0x10u;
 	inline constexpr uint8_t kS4cpFlagHasPortColor = 0x80u;
 	inline constexpr uint8_t kS4msPortColorUnset = 0xFFu;
 	inline constexpr uint8_t kS4msMaxPortColor = 64u;

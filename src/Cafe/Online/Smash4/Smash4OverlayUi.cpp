@@ -808,7 +808,7 @@ namespace
 
 	// ---- 2. Social / Chat Overlay ----
 	// Full 1:1 BrawlOnline interactive Chat (T) ImGui window + QuickChat 4-way D-pad compass.
-	void RenderInteractiveChat(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	void RenderInteractiveChat(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4, float dpiScale)
 	{
 		if (s4.codePrompt != Smash4Online::CodePromptKind::None)
 		{
@@ -947,7 +947,9 @@ namespace
 		s_fi.safeY = v.gy;
 		s_fi.safeW = v.gw;
 		s_fi.safeH = v.gh;
-		s_fi.scale = v.sc;
+		// Pass true OS DPI scale (fontSize / 15.0f), NOT viewport height / 720, so Chat (T)
+		// matches BrawlOnline's crisp 12-18px font proportions across 720p/1080p/1440p/4K!
+		s_fi.scale = dpiScale;
 		s_fi.fallbackFont = v.small;
 
 		ForGloryOnline::OnlineChatUi::Display(s_fi);
@@ -1004,58 +1006,147 @@ namespace
 		v.dl->AddText(v.tiny, sz, ImVec2(std::round(tx), std::round(ty)), pal.textSecondary, " to cancel");
 	}
 
-	void RenderInMatchNetPill(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	// BrawlOnline-parity TOP-LEFT minimal Ping HUD (default: green/yellow/red dot + "XX ms" only,
+	// sitting cleanly alongside Chat (T) with ZERO rollback depth clutter!).
+	// Advanced stats (RB Xf, jitter, delay, route) render ONLY when opt-in FORGLORY_ADVANCED_NET_STATS=1.
+	void RenderInMatchNetPill(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4, float dpiScale)
 	{
 		if (s4.state != Smash4Online::State::InMatchRollback || !s4.inMatchNet)
 			return;
 
 		const auto& pal = Pal();
-		const std::string oppName = !s4.opponentName.empty() ? s4.opponentName : "Opponent";
 		const std::string pingText = (s4.opponentPingMs >= 0) ? (std::to_string(s4.opponentPingMs) + " ms") : "-- ms";
 		const ImU32 pingCol = (s4.opponentPingMs < 0) ? pal.textSecondary
-			: (s4.opponentPingMs < 45 ? pal.accentUnranked
-			: (s4.opponentPingMs < 90 ? pal.accentGold : IM_COL32(255, 118, 118, 255)));
-		const uint32_t gameNum = std::max<uint32_t>(1u, s4.setGameNumber);
-		const std::string rbText = "RB " + std::to_string(s4.rollbackDepth) + "f";
-		const std::string setText = "G" + std::to_string(gameNum) + " (" +
-			std::to_string(s4.setWinsP1) + "-" + std::to_string(s4.setWinsP2) + ")";
-		const std::string sep = "  |  ";
+			: (s4.opponentPingMs < 50 ? pal.accentUnranked
+			: (s4.opponentPingMs < 100 ? pal.accentGold : IM_COL32(255, 118, 118, 255)));
 
-		const float sz = v.smallSz * 0.88f;
-		const float wOpp = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, oppName.c_str()).x;
-		const float wSep = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, sep.c_str()).x;
-		const float dotArea = 12.0f * v.sc;
+		std::string advTail;
+		if (s4.showAdvancedNetStats)
+		{
+			char advBuf[128]{};
+			const int jitRounded = static_cast<int>(std::lround(std::max(0.0f, s4.liveJitterMs)));
+			const char* rt = s4.liveNetRoute.empty() ? "udp" : s4.liveNetRoute.c_str();
+			std::snprintf(advBuf, sizeof(advBuf), "  |  RB %df  |  Jit %dms  |  Dly %df  |  %s",
+				s4.rollbackDepth, jitRounded, s4.inputDelay, rt);
+			advTail = advBuf;
+		}
+
+		const float sc = std::clamp(dpiScale, 0.75f, 3.0f);
+		const float sz = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(v.gh, sc, 100);
+		const float dotRad = std::max(3.0f, std::round(sz * 0.23f));
+		const float dotArea = dotRad * 2.0f + 6.0f * sc;
 		const float wPing = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, pingText.c_str()).x;
-		const float wRb = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, rbText.c_str()).x;
-		const float wSet = v.big->CalcTextSizeA(sz, FLT_MAX, 0.0f, setText.c_str()).x;
-		const float padX = 12.0f * v.sc;
-		const float pillW = wOpp + wSep + dotArea + wPing + wSep + wRb + wSep + wSet + padX * 2.0f;
-		const float pillH = sz + 11.0f * v.sc;
-		const float x1 = std::round(v.px(0.980f));
-		const float x0 = x1 - pillW;
-		const float y0 = std::round(v.py(0.114f)); // Clean +16px clearance below Smash 4's top-right match timer glow
-		const float rad = pillH * 0.5f;
+		const float wAdv = advTail.empty() ? 0.0f : v.tiny->CalcTextSizeA(sz * 0.92f, FLT_MAX, 0.0f, advTail.c_str()).x;
+		const float padX = std::round(8.0f * sc);
+		const float padY = std::round(4.0f * sc);
+		const float pillW = dotArea + wPing + wAdv + padX * 2.0f;
+		const float pillH = sz + padY * 2.0f;
 
-		AddTranslucentCard(v.dl, ImVec2(x0, y0), ImVec2(x1, y0 + pillH), rad, v.sc,
-			pal.cardFillSoft, FadeColor(pal.cardBorder, 0.55f), 1.0f, 0.65f);
+		// Sit cleanly beside Chat (T) in the TOP-LEFT corner (never overlapping Chat (T) or top-right timer).
+		bool chatVis = false;
+		bool chatCollapsed = false;
+		float cx0 = 0.0f, cy0 = 0.0f, cx1 = 0.0f, cy1 = 0.0f;
+		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(chatVis, chatCollapsed, cx0, cy0, cx1, cy1);
+		const float padEdge = std::round(8.0f * sc);
+		float x0 = std::round(v.gx + padEdge);
+		float y0 = std::round(v.gy + padEdge);
+		if (chatVis && cx0 < (v.gx + v.gw * 0.5f) && cy0 < (v.gy + v.gh * 0.25f))
+		{
+			const float besideX = std::round(cx1 + 8.0f * sc);
+			if (besideX + pillW <= v.gx + v.gw * 0.72f)
+			{
+				x0 = besideX;
+				y0 = std::round(cy0);
+			}
+			else
+			{
+				x0 = std::round(cx0);
+				y0 = std::round(cy1 + 6.0f * sc);
+			}
+		}
+
+		// Whisper-quiet BrawlOnline dark translucent strip (matching Chat (T) title bar alpha, zero accent bars).
+		const float rad = std::round(4.0f * sc);
+		v.dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + pillW, y0 + pillH), IM_COL32(18, 20, 26, 176), rad);
+		v.dl->AddRect(ImVec2(x0, y0), ImVec2(x0 + pillW, y0 + pillH), IM_COL32(255, 255, 255, 26), rad, 0, 1.0f);
 
 		float tx = x0 + padX;
 		const float ty = y0 + (pillH - sz) * 0.5f;
-		AddShadowText(v.dl, v.small, sz, ImVec2(tx, ty), pal.textPrimary, oppName.c_str());
-		tx += wOpp;
-		v.dl->AddText(v.small, sz, ImVec2(std::round(tx), std::round(ty)), pal.textMuted, sep.c_str());
-		tx += wSep;
-		v.dl->AddCircleFilled(ImVec2(tx + 3.5f * v.sc, y0 + pillH * 0.5f), 3.4f * v.sc, pingCol);
+		v.dl->AddCircleFilled(ImVec2(tx + dotRad, y0 + pillH * 0.5f), dotRad, pingCol);
 		tx += dotArea;
 		AddShadowText(v.dl, v.small, sz, ImVec2(tx, ty), pingCol, pingText.c_str());
-		tx += wPing;
-		v.dl->AddText(v.small, sz, ImVec2(std::round(tx), std::round(ty)), pal.textMuted, sep.c_str());
-		tx += wSep;
-		AddShadowText(v.dl, v.small, sz, ImVec2(tx, ty), pal.textSecondary, rbText.c_str());
-		tx += wRb;
-		v.dl->AddText(v.small, sz, ImVec2(std::round(tx), std::round(ty)), pal.textMuted, sep.c_str());
-		tx += wSep;
-		AddShadowText(v.dl, v.big, sz, ImVec2(tx, ty), pal.accentGold, setText.c_str());
+		if (!advTail.empty())
+		{
+			tx += wPing;
+			const float advSz = sz * 0.92f;
+			AddShadowText(v.dl, v.tiny, advSz, ImVec2(tx, y0 + (pillH - advSz) * 0.5f),
+				pal.textSecondary, advTail.c_str());
+		}
+	}
+
+	// Native-styled frameless "(Z) Hold to Disconnect" prompt placed directly above the bottom-right
+	// native P2 chara_base opponent card when paired in Unranked / Direct 1v1 rematch (zero dark pill
+	// box, zero colored accent bar - uses Smash4Theme Gothic/Folk font + subtle Hold progress underline).
+	void RenderPairedHoldZPrompt(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	{
+		if (!s4.onOnlineCss || s4.inRoomMode || !s4.pairedRematchActive ||
+		    s4.codePrompt != Smash4Online::CodePromptKind::None)
+		{
+			return;
+		}
+
+		const auto& pal = Pal();
+		const float prog = std::clamp(s4.holdZDisconnectProgress, 0.0f, 1.0f);
+		const bool holding = prog > 0.01f;
+		const float sz = v.smallSz * 0.90f;
+		const float bSz = sz * 0.94f;
+		const float badgeH = std::ceil(bSz * 1.32f);
+		const char* btnLabel = Smash4Online::CssHoldZButtonLabel(s4.localPadIsGc);
+		const char* textLabel = holding ? "Disconnecting..." : "Hold to Disconnect";
+		const float wBtn = CalcButtonBadgeWidth(v.tiny, v.icons, bSz, btnLabel);
+		const float wTxt = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, textLabel).x;
+		const float gap = 7.0f * v.sc;
+		const float totalW = wBtn + gap + wTxt;
+
+		// Centered cleanly above Smash 4's native right-hand P2 chara_base card (type_3 2-panel CSS).
+		const float cx = std::round(v.px(0.735f));
+		const float x0 = std::round(cx - totalW * 0.5f);
+		const float y0 = std::round(v.py(0.612f));
+		const ImU32 btnBg = holding ? pal.accentRed : IM_COL32(72, 64, 152, 240); // Classic GameCube Z indigo, crimson while holding
+		const ImU32 txtCol = holding ? pal.accentCoral : pal.textPrimary;
+
+		DrawButtonBadge(v.dl, v.tiny, v.icons, bSz, ImVec2(x0, y0), btnLabel, btnBg, pal.textPrimary);
+		const float ty = y0 + (badgeH - sz) * 0.5f;
+		AddShadowText(v.dl, v.small, sz, ImVec2(x0 + wBtn + gap, ty), txtCol, textLabel, nullptr, 235);
+
+		if (holding)
+		{
+			const float barY0 = std::round(y0 + badgeH + 4.0f * v.sc);
+			const float barH = std::max(3.0f, std::round(3.5f * v.sc));
+			const float rad = barH * 0.5f;
+			v.dl->AddRectFilled(ImVec2(x0, barY0), ImVec2(x0 + totalW, barY0 + barH), IM_COL32(12, 14, 18, 190), rad);
+			v.dl->AddRectFilled(ImVec2(x0, barY0), ImVec2(x0 + totalW * prog, barY0 + barH), pal.accentRed, rad);
+		}
+	}
+
+	// Non-blocking pre-match peer wait notice in bottom-right corner (BrawlOnline MatchStartWait placement
+	// so it never overlaps top-left Chat (T) while waiting on peer shader compile / handshake).
+	void RenderPreMatchWaitNotice(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	{
+		if (!s4.preMatchWaitingPeer)
+			return;
+
+		const auto& pal = Pal();
+		char msg[96]{};
+		if (s4.preMatchWaitSeconds > 0u)
+			std::snprintf(msg, sizeof(msg), "Waiting for opponent... (%us)", s4.preMatchWaitSeconds);
+		else
+			std::snprintf(msg, sizeof(msg), "Waiting for opponent...");
+		const float sz = v.smallSz * 0.94f;
+		const ImVec2 tsz = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, msg);
+		const float x = std::round(v.px(0.975f) - tsz.x);
+		const float y = std::round(v.py(0.945f) - tsz.y);
+		AddShadowText(v.dl, v.small, sz, ImVec2(x, y), pal.accentGold, msg, nullptr, 235);
 	}
 
 	// BrawlOnline-exact enlarged centered Display-Name-Only HUD directly beneath each fighter's
@@ -1406,7 +1497,7 @@ namespace
 
 	void RenderCssHoldZDisconnectHint(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
 	{
-		if (!s4.onOnlineCss || !s4.cssDisconnectPillActive || s4.inRoomMode ||
+		if (!s4.onOnlineCss || !s4.cssDisconnectPillActive || s4.pairedRematchActive || s4.inRoomMode ||
 		    s4.codePrompt != Smash4Online::CodePromptKind::None || s4.quickChatOpen)
 		{
 			return;
@@ -1640,21 +1731,28 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 	if (!v.big)   v.big   = baseFont;
 	if (!v.title) v.title = v.big;
 
+	const float dpiScale = std::clamp(fontSize / 15.0f, 0.5f, 4.0f);
+
+	// Render Chat (T) first so GetLastRenderedRect() provides exact top-left clearance for Ping HUD.
+	RenderInteractiveChat(v, s4, dpiScale);
+
 	ImGui::PushFont(v.med);
 
-	// 1. Mod-agnostic CSS header fallback (no-op on Vanilla) & transient room feedback
+	// 1. Mod-agnostic CSS header fallback (no-op on Vanilla), transient room feedback & paired Hold-Z chrome
 	RenderModSafeZoneHeader(v, s4);
 	RenderRoomRulesToast(v, s4);
 	RenderRoomKickBar(v, s4);
+	RenderPairedHoldZPrompt(v, s4);
 	RenderCssHoldZDisconnectHint(v, s4);
 
-	// 2. Network / ping telemetry & BrawlOnline-style in-match HUD player names
+	// 2. Top-left minimal Ping telemetry, BrawlOnline-style in-match HUD player names & pre-match wait
 	RenderPracticeQueuePill(v, s4);
-	RenderInMatchNetPill(v, s4);
+	RenderInMatchNetPill(v, s4, dpiScale);
 	RenderMatchHudPlayerNames(v, s4);
 	RenderStageSelectCursors(v, s4);
 	RenderNetworkNotices(v, s4);
 	RenderPauseQuitHint(v, s4);
+	RenderPreMatchWaitNotice(v, s4);
 
 	// 3. Room selection, code entry & minimal Ranked high-ping fallback
 	switch (s4.codePrompt)
@@ -1676,10 +1774,7 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 
 	ImGui::PopFont();
 
-	// 4. Full 1:1 BrawlOnline interactive Chat (T) window + QuickChat 4-way D-pad compass
-	RenderInteractiveChat(v, s4);
-
-	// 5. Muted dark transition curtain during launcher join-room.json CSS boot (above menus until CSS settles)
+	// 4. Muted dark transition curtain during launcher join-room.json CSS boot (above menus until CSS settles)
 	RenderBootJoinCurtain(v, s4);
 }
 

@@ -1420,6 +1420,11 @@ namespace Smash4Online::Detail
 
 		g_recordedResultForGame = gameNum;
 		g_lastMatchResult = mr;
+		g_matchResultWallMs = static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count());
+		g_resultUpdateTicks = 0u;
+		g_gameEndSlowMoCompleted = false;
 		// Clear any race-latched disconnect / LRAS timers the instant a non-Sudden-Death result latches.
 		g_peerDisconnectedLatched = false;
 		g_disconnectCountdownFrames = 0;
@@ -1430,6 +1435,7 @@ namespace Smash4Online::Detail
 			g_setWins[mr.winnerSlot]++;
 
 		g_pendingBo3NextGame = false;
+		g_pairedRematchState = PairedRematchState::Idle;
 		g_pendingClearHandoverOnReturn = true;
 
 		if (g_activeSetup.rankedMode && validWinner && BrawlOnlineCore::IsAvailable() && g_coreInited)
@@ -1493,19 +1499,28 @@ namespace Smash4Online::Detail
 #endif
 			}
 		}
+		else if (ShouldStayPairedAfterMatch(g_activeSetup.rankedMode, g_inRoomSessionMode,
+		                                    g_activeHandover.mode, g_hasActiveHandover,
+		                                    g_peerDisconnectedLatched, g_desyncDetectedInGame))
+		{
+			g_pairedRematchState = PairedRematchState::StayAfterGameEnd;
+			g_pendingClearHandoverOnReturn = false;
+			g_pairedLastStageId = g_activeSetup.stageId;
+		}
 
 		// Atomically enter MatchEndedPendingExit with explicit ExitDisposition so post-game
 		// disconnect banners, LRAS aborts, and stale handovers are permanently suppressed for this game.
+		const bool stayPaired = (g_pairedRematchState == PairedRematchState::StayAfterGameEnd);
 		const ExitDisposition exitDisp =
-			ComputeExitDisposition(g_pendingBo3NextGame, g_activeSetup.saltyRunback, false);
+			ComputeExitDisposition(g_pendingBo3NextGame, g_activeSetup.saltyRunback, false, stayPaired);
 		if (GetMatchLifecyclePhase() == MatchLifecyclePhase::InMatchActive)
 			TransitionPhaseLocked(MatchLifecyclePhase::MatchEndedPendingExit, exitDisp);
 
 		cemuLog_log(LogType::Force,
-			"[Smash4Online] MatchResult game={} winnerSlot={} teams={} numWinners={} setWins=[{},{}] ranked={} bo3Next={} stage={}",
+			"[Smash4Online] MatchResult game={} winnerSlot={} teams={} numWinners={} setWins=[{},{}] ranked={} bo3Next={} stayPaired={} stage={}",
 			gameNum, mr.winnerSlot, mr.isTeamBattle ? 1 : 0, mr.numWinners,
 			g_setWins[0], g_setWins[1], g_activeSetup.rankedMode ? 1 : 0,
-			g_pendingBo3NextGame ? 1 : 0, g_activeSetup.stageId);
+			g_pendingBo3NextGame ? 1 : 0, stayPaired ? 1 : 0, g_activeSetup.stageId);
 	}
 
 	void ApplyMeleeAbortFlags(uint32_t meleePausePtr) noexcept

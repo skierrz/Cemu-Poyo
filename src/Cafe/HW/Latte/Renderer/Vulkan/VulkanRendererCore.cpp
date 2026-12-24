@@ -12,7 +12,6 @@
 #include "Cafe/HW/Latte/Core/LatteIndices.h"
 #include "Cafe/HW/Latte/Core/LatteSoftware.h"
 #include "Cafe/HW/MMU/MMU.h"
-#include "Cafe/Online/OnlinePlugin.h"
 #include "imgui/imgui_impl_vulkan.h"
 #include "Cafe/GameProfile/GameProfile.h"
 #include "util/helpers/helpers.h"
@@ -219,27 +218,14 @@ bool VulkanRenderer::IsAsyncPipelineAllowed(uint32 numIndices)
 		return false; // Splatoon ink mechanics use 1600x1600 R8 and R8G8 framebuffers, this resolution is rare enough that we can just blacklist it globally
 
 	if (currentFBO->hasDepthBuffer())
-	{
-		// During CSS tile baking and pre-GO match intro (Smash 4 MiiHudBust 0x029C7188),
-		// one-shot offscreen 3D portrait / tile captures become permanently blank if async
-		// shader compilation skips their draws on a cold Vulkan pipeline cache.
-		// ShouldForceSyncPipelineCompile() is only true on CSS and pre-GO (liveMatchFrame < 15),
-		// keeping active gameplay 100% async with zero frame-time regression.
-		if (OnlinePlugin::ShouldForceSyncPipelineCompile())
-			return false;
 		return true; // aggressive filter but seems to work well so far
-	}
 
 	// small index count (3,4,5,6) is often associated with full-viewport quads (which are considered essential due to often being used to generate persistent textures)
 	if (numIndices <= 6)
 	{
+
 		return false;
 	}
-
-	// During CSS portrait/tile atlas baking, compile multi-quad color-only passes synchronously
-	// so cold caches never leave permanently blank or corrupted tiles; keep gameplay 100% async.
-	if (OnlinePlugin::ShouldForceSyncPipelineCompile())
-		return false;
 
 	return true;
 }

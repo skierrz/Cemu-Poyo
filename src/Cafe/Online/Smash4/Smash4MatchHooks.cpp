@@ -665,9 +665,11 @@ namespace Smash4Online::Detail
 		{
 			bool deferToUnpaused = false;
 			bool pauseAllowed = false;
+			bool startNetNow = false;
 			{
 				std::lock_guard lk(g_mtx);
-				deferToUnpaused = g_activeSetup.startNetSession ||
+				startNetNow = g_activeSetup.startNetSession;
+				deferToUnpaused = startNetNow ||
 					Rollback::IsReplayPlaybackActive() ||
 					Rollback::IsTestWaitingStart();
 				pauseAllowed = g_activeSetup.pauseEnabled;
@@ -677,6 +679,10 @@ namespace Smash4Online::Detail
 			}
 			g_activeMatchPauseEnabled.store(pauseAllowed, std::memory_order_release);
 			Smash4Online::ReseedMatchPrngNow();
+			// Start WiiuNet UDP hole-punch + SM4R relay + handshake + pre-match RTT/jitter probes
+			// asynchronously right when BattleScene begins loading so stage load overlaps connect!
+			if (startNetNow && !Rollback::IsNetConnected())
+				(void)Rollback::StartPreMatchAsync(30000);
 			if (!deferToUnpaused)
 			{
 				cemuLog_log(LogType::Force, "[Smash4Online] BattleScene::OnSimStart (0x02FF69A8) reached at bootFrame={} - arming Frame-0 Local Gameplay Rollback",
@@ -727,27 +733,51 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::Return;
 	}
 
-	PoyoBridge::GuestHookAction HookUpdateResult(PoyoBridge::GuestHookContext&, void*) noexcept
+	PoyoBridge::GuestHookAction HookUpdateResult(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		const MatchLifecyclePhase phase = GetMatchLifecyclePhase();
 		if (phase == MatchLifecyclePhase::InMatchActive ||
 		    phase == MatchLifecyclePhase::MatchEndedPendingExit ||
 		    phase == MatchLifecyclePhase::ReturningToCss)
 		{
+			const bool aborting = g_abortingToCss.load(std::memory_order_relaxed);
+			const uint32_t meleeScenePtr = ctx.gpr[3];
+			const bool wipeStillPending =
+				(meleeScenePtr >= 0x10000000u && memory_isAddressRangeAccessible(meleeScenePtr + 0x3ECu, 1u))
+					? (ReadU8(meleeScenePtr + 0x3ECu) != 0u)
+					: false;
+			const uint64_t nowMs = static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::milliseconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count());
 			bool autoSkip = false;
 			bool startNet = false;
 			bool saltyRunback = false;
+			bool gameEndDone = false;
 			{
 				std::lock_guard lk(g_mtx);
 				autoSkip = g_activeSetup.autoSkipResults;
 				startNet = g_activeSetup.startNetSession;
 				saltyRunback = g_activeSetup.saltyRunback;
+				if (!aborting)
+				{
+					if (g_matchResultWallMs == 0u)
+						g_matchResultWallMs = nowMs;
+					if (g_resultUpdateTicks < kMaxGameEndWaitTicks)
+						++g_resultUpdateTicks;
+				}
+				const uint64_t elapsedMs = (nowMs >= g_matchResultWallMs && g_matchResultWallMs != 0u)
+					? (nowMs - g_matchResultWallMs)
+					: 0u;
+				gameEndDone = ShouldCompleteAutoSkipResults(aborting, elapsedMs, g_resultUpdateTicks, wipeStillPending);
+				g_gameEndSlowMoCompleted = gameEndDone;
 			}
-			// Detach network rollback BEFORE the autoSkip early-return so both auto-skip and
-			// manual Results paths cleanly disconnect before peers finish onExitResult (~310-400ms tail),
-			// eliminating false Doubles / 1v1 post-game "Opponent disconnected" banners.
-			if ((phase == MatchLifecyclePhase::InMatchActive || phase == MatchLifecyclePhase::MatchEndedPendingExit) &&
-			    startNet && !saltyRunback && !g_abortingToCss.load(std::memory_order_relaxed))
+			// Detach network rollback BEFORE the autoSkip early-return ONLY once the full retail
+			// "GAME!" / "TIME!" slow-mo and announcer finish (~2.4s / 135-180 frames), so both
+			// auto-skip and manual Results paths preserve "GAME!" cleanly while eliminating false
+			// post-game disconnect banners.
+			if (gameEndDone &&
+			    (phase == MatchLifecyclePhase::InMatchActive || phase == MatchLifecyclePhase::MatchEndedPendingExit) &&
+			    startNet && !saltyRunback && !aborting)
 			{
 				g_pendingResultsNetDetach.store(true, std::memory_order_release);
 			}
@@ -764,10 +794,22 @@ namespace Smash4Online::Detail
 		    phase == MatchLifecyclePhase::MatchEndedPendingExit ||
 		    phase == MatchLifecyclePhase::ReturningToCss)
 		{
-			std::lock_guard lk(g_mtx);
-			if (g_activeSetup.autoSkipResults || g_abortingToCss.load(std::memory_order_relaxed))
+			const bool aborting = g_abortingToCss.load(std::memory_order_relaxed);
+			bool autoSkip = false;
+			bool gameEndDone = false;
+			{
+				std::lock_guard lk(g_mtx);
+				autoSkip = g_activeSetup.autoSkipResults;
+				gameEndDone = g_gameEndSlowMoCompleted;
+			}
+			if (aborting)
 			{
 				ctx.gpr[3] = 1u;
+				return PoyoBridge::GuestHookAction::Return;
+			}
+			if (autoSkip)
+			{
+				ctx.gpr[3] = gameEndDone ? 1u : 0u;
 				return PoyoBridge::GuestHookAction::Return;
 			}
 		}
@@ -972,13 +1014,11 @@ namespace Smash4Online::Detail
 			const uint32_t sb0 = kVaCssSelectionBlock + static_cast<uint32_t>(retSlot) * kCssSlotStride;
 			const bool retSlotIsHuman = (ReadU8(sb0 + 0x18u + 0x06u) == 2u);
 			WriteCssPadSlotsToGuest(retSlot, retSlotIsHuman);
-			if (retSlotIsHuman)
-			{
-				WriteU8(sb0 + 0x18u + 0x02u, g_rememberedFighterId);
-				WriteU8(sb0 + 0x18u + 0x04u, g_rememberedCostumeId);
-				WriteU8(sb0 + 0x18u + 0x07u, g_rememberedFighterId);
-				WriteU8(sb0 + 0x18u + 0x08u, g_rememberedCostumeId);
-			}
+			const uint8_t resetFid = ComputePostMatchCssSlotFighter(g_rememberedFighterId);
+			WriteU8(sb0 + 0x18u + 0x02u, resetFid);
+			WriteU8(sb0 + 0x18u + 0x04u, 0u);
+			WriteU8(sb0 + 0x18u + 0x07u, resetFid);
+			WriteU8(sb0 + 0x18u + 0x08u, 0u);
 			g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 			g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 			(void)RestoreRememberedNameTagToCssSlot(retSlot);

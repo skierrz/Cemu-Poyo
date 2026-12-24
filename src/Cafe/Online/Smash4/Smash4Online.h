@@ -119,6 +119,7 @@ namespace Smash4Online
 		ReturnToCssClear,
 		ReturnToCssBo3Next,
 		SaltyRunback,
+		ReturnToCssStayPaired,
 	};
 
 	inline State MatchLifecyclePhaseToState(MatchLifecyclePhase phase) noexcept
@@ -228,15 +229,135 @@ namespace Smash4Online
 
 	inline ExitDisposition ComputeExitDisposition(bool bo3NextGame,
 	                                              bool saltyRunback,
-	                                              bool abortingToCss) noexcept
+	                                              bool abortingToCss,
+	                                              bool stayPairedRematch = false) noexcept
 	{
 		if (abortingToCss)
-			return bo3NextGame ? ExitDisposition::ReturnToCssBo3Next : ExitDisposition::ReturnToCssClear;
+		{
+			if (bo3NextGame)
+				return ExitDisposition::ReturnToCssBo3Next;
+			return stayPairedRematch ? ExitDisposition::ReturnToCssStayPaired : ExitDisposition::ReturnToCssClear;
+		}
 		if (bo3NextGame)
 			return ExitDisposition::ReturnToCssBo3Next;
 		if (saltyRunback)
 			return ExitDisposition::SaltyRunback;
+		if (stayPairedRematch)
+			return ExitDisposition::ReturnToCssStayPaired;
 		return ExitDisposition::ReturnToCssClear;
+	}
+
+	// Full retail "GAME!" / "TIME!" slow-mo + announcer completion gate before Results auto-skip.
+	// Retail MeleeScene::onEnterResult sets +0xA6=1 (keep battle scene drawing) and +0x3EC=1
+	// (waiting for xscene_result wipe) as soon as ~404ms after MatchResult::FinalizeWinner.
+	// Skipping Results immediately chops off "GAME!" and the announcer; wait until the full
+	// slow-mo & announcer window finishes (~135-150 frames / >= 2400 ms) unless aborting via LRAS/DC.
+	inline constexpr uint32_t kMinGameEndSlowMoMs = 2400u;
+	inline constexpr uint32_t kMinGameEndWaitTicks = 135u;
+	inline constexpr uint32_t kMaxGameEndWaitTicks = 180u;
+
+	inline bool ShouldCompleteAutoSkipResults(bool abortingToCss,
+	                                          uint64_t elapsedSinceMatchResultMs,
+	                                          uint32_t resultUpdateTicks,
+	                                          bool resultWipeStillPending) noexcept
+	{
+		if (abortingToCss)
+			return true;
+		if (resultUpdateTicks >= kMaxGameEndWaitTicks)
+			return true;
+		if (elapsedSinceMatchResultMs < kMinGameEndSlowMoMs && resultUpdateTicks < kMinGameEndWaitTicks)
+			return false;
+		if (resultWipeStillPending && elapsedSinceMatchResultMs < kMinGameEndSlowMoMs)
+			return false;
+		return true;
+	}
+
+	// Slippi / Brawl Online style persistent opponent pairing after Unranked & Direct 1v1 matches.
+	// Players remain connected on CSS between games until either player Holds Z (48f) to disconnect
+	// or Holds B to leave CSS (or peer drops).
+	inline constexpr int kHoldZDisconnectFrames = 48;
+
+	inline bool ShouldStayPairedAfterMatch(bool rankedMode,
+	                                       bool inRoomMode,
+	                                       BrawlOnlineCore::SearchMode mode,
+	                                       bool hasActiveHandover,
+	                                       bool peerDisconnected,
+	                                       bool desyncAborted) noexcept
+	{
+		if (rankedMode || inRoomMode || !hasActiveHandover || peerDisconnected || desyncAborted)
+			return false;
+		return mode == BrawlOnlineCore::SearchMode::Unranked ||
+		       mode == BrawlOnlineCore::SearchMode::Direct;
+	}
+
+	struct HoldZDisconnectTracker
+	{
+		int holdFrames = 0;
+
+		void Reset() noexcept { holdFrames = 0; }
+
+		bool Tick(bool zHeld, bool pairedActive) noexcept
+		{
+			if (!pairedActive || !zHeld)
+			{
+				holdFrames = 0;
+				return false;
+			}
+			if (++holdFrames >= kHoldZDisconnectFrames)
+			{
+				holdFrames = 0;
+				return true;
+			}
+			return false;
+		}
+
+		float Progress() const noexcept
+		{
+			if (holdFrames <= 0)
+				return 0.0f;
+			const float p = static_cast<float>(holdFrames) / static_cast<float>(kHoldZDisconnectFrames);
+			return (p > 1.0f) ? 1.0f : p;
+		}
+	};
+
+	inline void ComputeRematchStageAndSeed(uint64_t baseSeed,
+	                                       uint32_t rematchIndex,
+	                                       const std::vector<uint16_t>& stages,
+	                                       uint8_t prevStageId,
+	                                       uint8_t& outStageId,
+	                                       uint64_t& outSeed) noexcept
+	{
+		uint64_t s = baseSeed ^ (static_cast<uint64_t>(rematchIndex) * 0x9E3779B97F4A7C15ULL);
+		s ^= (s >> 30);
+		s *= 0xBF58476D1CE4E5B9ULL;
+		s ^= (s >> 27);
+		s *= 0x94D049BB133111EBULL;
+		s ^= (s >> 31);
+		outSeed = (s != 0u) ? s : 0x534D345355533330ULL;
+
+		static constexpr uint8_t kDefaultStages[5] = { 1u, 2u, 20u, 29u, 30u };
+		std::vector<uint8_t> pool;
+		if (!stages.empty())
+		{
+			pool.reserve(stages.size());
+			for (uint16_t st : stages)
+			{
+				if (st > 0u && st <= 255u)
+					pool.push_back(static_cast<uint8_t>(st));
+			}
+		}
+		if (pool.empty())
+			pool.assign(std::begin(kDefaultStages), std::end(kDefaultStages));
+
+		std::vector<uint8_t> nonRepeat;
+		nonRepeat.reserve(pool.size());
+		for (uint8_t st : pool)
+		{
+			if (st != prevStageId)
+				nonRepeat.push_back(st);
+		}
+		const auto& pickFrom = nonRepeat.empty() ? pool : nonRepeat;
+		outStageId = pickFrom[static_cast<size_t>(outSeed % pickFrom.size())];
 	}
 
 	inline constexpr uint64_t kAbortReturnFallbackDeadlineFrames = 180u;
@@ -335,7 +456,8 @@ namespace Smash4Online
 		void ExecuteReturnToCss(bool inRoomMode) noexcept
 		{
 			const bool bo3Next = (disposition == ExitDisposition::ReturnToCssBo3Next);
-			const bool clearHandover = !bo3Next;
+			const bool stayPaired = (disposition == ExitDisposition::ReturnToCssStayPaired);
+			const bool clearHandover = !bo3Next && !stayPaired;
 			if (peerDisconnectedLatched && !inRoomMode &&
 			    !IsCurrentGameResultDecided(activeGameNumber, recordedResultForGame))
 			{
@@ -626,6 +748,22 @@ namespace Smash4Online
 		int pauseQuitHintFrames = 0;
 		bool localPadIsGc = false;
 		float rankedRatingChange = 0.0f;
+
+		// Unranked / Direct 1v1 stay-paired rematch state & Hold-Z disconnect chrome
+		bool pairedRematchActive = false;
+		bool pairedLocalReady = false;
+		bool pairedPeerReady = false;
+		uint8_t pairedPeerFighterId = 0xFFu;
+		uint8_t pairedPeerCostumeId = 0u;
+		float holdZDisconnectProgress = 0.0f;
+		uint32_t pairedGamesPlayed = 0u;
+
+		// Minimal in-match HUD telemetry gate (default OFF -> top-left Ping only) + async pre-match wait notice
+		bool showAdvancedNetStats = false;
+		float liveJitterMs = 0.0f;
+		std::string liveNetRoute;
+		bool preMatchWaitingPeer = false;
+		uint32_t preMatchWaitSeconds = 0u;
 		bool hasRankedRatingChange = false;
 		std::array<std::string, 4> sssPlayerNames{};
 		std::array<std::string, 4> sssFighterNames{};

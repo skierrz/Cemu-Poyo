@@ -89,6 +89,9 @@ namespace Smash4Online::Detail
 			g_recordedResultForGame = 0u;
 			g_finalizeWinnerSeen = false;
 			g_matchEndedSeen = false;
+			g_matchResultWallMs = 0u;
+			g_resultUpdateTicks = 0u;
+			g_gameEndSlowMoCompleted = false;
 			g_peerDisconnectedLatched = false;
 			g_disconnectCountdownFrames = 0;
 			g_lrasHoldFrames = 0;
@@ -528,6 +531,17 @@ namespace Smash4Online::Detail
 	bool g_injectedSkipStageStrike = false;
 	BrawlOnlineCore::MatchHandover g_injectedTestHandover{};
 	bool g_pendingBo3NextGame = false;
+	PairedRematchState g_pairedRematchState = PairedRematchState::Idle;
+	uint32_t g_pairedRematchCount = 0u;
+	uint8_t g_pairedLastStageId = 0xFFu;
+	std::string g_pairedOpponentName;
+	std::chrono::steady_clock::time_point g_pairedLastPeerRxAt{};
+	HoldZDisconnectTracker g_holdZTracker{};
+	uint64_t g_matchResultWallMs = 0u;
+	uint32_t g_resultUpdateTicks = 0u;
+	bool g_gameEndSlowMoCompleted = false;
+	std::atomic<bool> g_preMatchWaitingPeer{ false };
+	std::atomic<uint64_t> g_preMatchWaitElapsedMs{ 0u };
 	bool g_pendingClearHandoverOnReturn = false;
 	bool g_pendingReenterStageSelectAfterCss = false;
 	std::atomic<bool> g_pendingLrasAbort{ false };
@@ -700,22 +714,16 @@ namespace Smash4Online
 		if (Rollback::IsNetConnected())
 			return true;
 		std::lock_guard lk(g_mtx);
-		return g_pingCheckActive || g_charPickActive || g_inRoomSessionMode || g_directPeerConnected;
+		return g_pingCheckActive || g_charPickActive ||
+		       (g_pairedRematchState == PairedRematchState::ActiveOnCss) ||
+		       g_inRoomSessionMode || g_directPeerConnected;
 	}
 
 	bool ShouldForceSyncPipelineCompile() noexcept
 	{
-		const State st = g_state.load(std::memory_order_acquire);
-		if (st == State::Disabled)
-			return false;
-		if (g_inPracticeQueue.load(std::memory_order_acquire))
-			return false;
-		// Keep sync compilation armed through MeleeScene's pre-GO intro (liveMatchFrame < 15)
-		// so one-shot Battle HUD portrait bakes (including MiiHudBust 0x029C7188) never drop draws
-		// on a cold Vulkan pipeline cache, while keeping active gameplay 100% async.
-		if (g_inMeleeScene.load(std::memory_order_acquire) || st == State::InMatchRollback)
-			return g_liveMatchFrameCached.load(std::memory_order_acquire) < 15u;
-		return true;
+		// Keep upstream Cemu-Poyo async Vulkan pipeline compilation enabled everywhere
+		// so cold shader caches never block the Latte thread at 0 FPS or cause 30s handshake timeouts.
+		return false;
 	}
 
 	const std::vector<StageCatalogEntry>& GetStageCatalog()

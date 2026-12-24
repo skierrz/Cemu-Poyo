@@ -18,12 +18,14 @@ namespace fs = std::filesystem;
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteSmash4TangentFallback.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/PresentHold.h"
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
+#include "Cafe/Online/ForGlory/ForGloryOnlineChatUi.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #define FORGLORY_WAVE03_WITH_CORE_BACKEND 1
 #include "Cafe/Online/ForGlory/ForGloryWave03Tests.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/Online/Smash4/Smash4Addresses.h"
+#include "Cafe/Online/Smash4/Smash4CssChromePlan.h"
 #include "Cafe/Online/Smash4/Smash4Online.h"
 #include "Cafe/Online/Smash4/Smash4Persistence.h"
 #include "Cafe/Rollback/Rollback.h"
@@ -8341,115 +8343,385 @@ namespace
 			BFG_CHECK(hold.sample_count() == 0u);
 		}
 	}
+
+	// =========================================================================
+	// Suite 35: Live playtest UX, Game-End slow-mo, Stay-Paired 1v1 Rematch,
+	//           Minimal Top-Left Ping + BrawlOnline Chat scale, Jitter-Aware Auto
+	//           Input Delay, Async Pre-Match Connect, and Summary Telemetry.
+	// =========================================================================
+	void TestV037UxGameEndRematchDelayAndChatInvariants()
+	{
+		// 1) KILL CSS Auto-Prefill / Auto-Select Remembered Character:
+		//    Online CSS must never pre-select a remembered fighter on entry or post-match return.
+		{
+			BFG_CHECK(!Smash4Online::kAutoRestoreRememberedCssPick);
+			BFG_CHECK(!Smash4Online::ShouldAutoRestoreRememberedCssPick());
+			BFG_CHECK(Smash4Online::ComputePostMatchCssSlotFighter(0u) == 0xFFu);
+			BFG_CHECK(Smash4Online::ComputePostMatchCssSlotFighter(26u) == 0xFFu);
+			BFG_CHECK(Smash4Online::ComputePostMatchCssSlotFighter(57u) == 0xFFu);
+		}
+
+		// 2) Restore FULL "GAME!" / "TIME!" slow-mo + announcer BEFORE skipping Results screen:
+		//    report-63 detached at 404ms (~24f), chopping off "GAME!" mid-announcer.
+		{
+			using namespace Smash4Online;
+			// At 404ms (24 ticks) and 1069ms (64 ticks), auto-skip MUST wait while MeleeScene draws "GAME!".
+			BFG_CHECK(!ShouldCompleteAutoSkipResults(/*abortingToCss=*/false, 404u, 24u, /*wipePending=*/true));
+			BFG_CHECK(!ShouldCompleteAutoSkipResults(/*abortingToCss=*/false, 404u, 1u, /*wipePending=*/false));
+			BFG_CHECK(!ShouldCompleteAutoSkipResults(/*abortingToCss=*/false, 1069u, 64u, /*wipePending=*/true));
+			BFG_CHECK(!ShouldCompleteAutoSkipResults(/*abortingToCss=*/false, 2200u, 130u, /*wipePending=*/true));
+			// Once >= 2400ms (or wipe finishes after >= 135 ticks, or safety ceiling 180 ticks), complete cleanly.
+			BFG_CHECK(ShouldCompleteAutoSkipResults(/*abortingToCss=*/false, kMinGameEndSlowMoMs, 144u, /*wipePending=*/true));
+			BFG_CHECK(ShouldCompleteAutoSkipResults(/*abortingToCss=*/false, 2000u, kMinGameEndWaitTicks, /*wipePending=*/false));
+			BFG_CHECK(ShouldCompleteAutoSkipResults(/*abortingToCss=*/false, 0u, kMaxGameEndWaitTicks, /*wipePending=*/true));
+			// Explicit LRAS/DC abort skips immediately without extra delay.
+			BFG_CHECK(ShouldCompleteAutoSkipResults(/*abortingToCss=*/true, 0u, 0u, /*wipePending=*/true));
+		}
+
+		// 3) Stay Connected to Opponent After Unranked & Direct 1v1 Matches + 48f Hold-Z Disconnect:
+		{
+			using namespace Smash4Online;
+			// Unranked & Direct stay paired after normal game end; Ranked, Rooms, peer DC, or desync do not.
+			BFG_CHECK(ShouldStayPairedAfterMatch(false, false, BrawlOnlineCore::SearchMode::Unranked, true, false, false));
+			BFG_CHECK(ShouldStayPairedAfterMatch(false, false, BrawlOnlineCore::SearchMode::Direct, true, false, false));
+			BFG_CHECK(!ShouldStayPairedAfterMatch(true, false, BrawlOnlineCore::SearchMode::Ranked, true, false, false));
+			BFG_CHECK(!ShouldStayPairedAfterMatch(false, true, BrawlOnlineCore::SearchMode::Unranked, true, false, false));
+			BFG_CHECK(!ShouldStayPairedAfterMatch(false, false, BrawlOnlineCore::SearchMode::Unranked, false, false, false));
+			BFG_CHECK(!ShouldStayPairedAfterMatch(false, false, BrawlOnlineCore::SearchMode::Unranked, true, true, false));
+			BFG_CHECK(!ShouldStayPairedAfterMatch(false, false, BrawlOnlineCore::SearchMode::Unranked, true, false, true));
+			BFG_CHECK(!ShouldStayPairedAfterMatch(false, false, BrawlOnlineCore::SearchMode::Twos, true, false, false));
+
+			// ComputeExitDisposition + MatchLifecycleModel preserve handover on ReturnToCssStayPaired.
+			BFG_CHECK(ComputeExitDisposition(false, false, false, true) == ExitDisposition::ReturnToCssStayPaired);
+			BFG_CHECK(ComputeExitDisposition(true, false, false, true) == ExitDisposition::ReturnToCssBo3Next);
+			BFG_CHECK(ComputeExitDisposition(false, false, false, false) == ExitDisposition::ReturnToCssClear);
+
+			MatchLifecycleModel model{};
+			model.hasActiveHandover = true;
+			model.inMeleeScene = true;
+			model.Transition(MatchLifecyclePhase::InMatchActive);
+			model.Transition(MatchLifecyclePhase::MatchEndedPendingExit, ExitDisposition::ReturnToCssStayPaired);
+			model.ExecuteReturnToCss(/*inRoomMode=*/false);
+			BFG_CHECK(model.phase == MatchLifecyclePhase::ReturningToCss);
+			BFG_CHECK(model.hasActiveHandover);
+			BFG_CHECK(!model.quitBannerShown);
+			BFG_CHECK(!model.abortingToCss);
+
+			// Hold-Z disconnect requires exact 48 continuous frames; releasing at 47 resets cleanly.
+			HoldZDisconnectTracker hz{};
+			BFG_CHECK(hz.Progress() == 0.0f);
+			for (int f = 0; f < kHoldZDisconnectFrames - 1; ++f)
+				BFG_CHECK(!hz.Tick(true, true));
+			BFG_CHECK(hz.Progress() > 0.95f && hz.Progress() < 1.0f);
+			BFG_CHECK(!hz.Tick(false, true)); // release at 47 -> reset!
+			BFG_CHECK(hz.Progress() == 0.0f);
+			for (int f = 0; f < kHoldZDisconnectFrames - 1; ++f)
+				BFG_CHECK(!hz.Tick(true, true));
+			BFG_CHECK(hz.Tick(true, true)); // 48th frame fires disconnect!
+			BFG_CHECK(hz.Progress() == 0.0f);
+			// Holding Z when not paired never triggers.
+			for (int f = 0; f < kHoldZDisconnectFrames + 5; ++f)
+				BFG_CHECK(!hz.Tick(true, false));
+
+			// Deterministic rematch stage & seed across peers, never repeating previous stage when pool > 1.
+			const std::vector<uint16_t> legal = { 1u, 2u, 20u, 29u, 30u };
+			uint8_t stA = 0u, stB = 0u;
+			uint64_t seedA = 0u, seedB = 0u;
+			ComputeRematchStageAndSeed(0x123456789ABCDEF0ULL, 1u, legal, 29u, stA, seedA);
+			ComputeRematchStageAndSeed(0x123456789ABCDEF0ULL, 1u, legal, 29u, stB, seedB);
+			BFG_CHECK(stA == stB && seedA == seedB && seedA != 0u);
+			BFG_CHECK(stA != 29u);
+			uint8_t st2 = 0u;
+			uint64_t seed2 = 0u;
+			ComputeRematchStageAndSeed(0x123456789ABCDEF0ULL, 2u, legal, stA, st2, seed2);
+			BFG_CHECK(st2 != stA && seed2 != seedA);
+
+			// S4CP wire flags for paired rematch & peer disconnect stay distinct from existing bits (0..2, 6, 7).
+			BFG_CHECK(ForGloryOnline::Hygiene::kS4cpFlagPeerDisconnect == 0x08u);
+			BFG_CHECK(ForGloryOnline::Hygiene::kS4cpFlagRematchSession == 0x10u);
+		}
+
+		// 4) Minimal Top-Left Ping Default (Advanced RB Stats OFF by Default) + BrawlOnline Chat Font Scale:
+		{
+			BFG_CHECK(!ForGloryOnline::ResolveShowAdvancedNetStats(false, nullptr));
+			BFG_CHECK(!ForGloryOnline::ResolveShowAdvancedNetStats(false, ""));
+			BFG_CHECK(!ForGloryOnline::ResolveShowAdvancedNetStats(false, "0"));
+			BFG_CHECK(!ForGloryOnline::ResolveShowAdvancedNetStats(false, "false"));
+			BFG_CHECK(!ForGloryOnline::ResolveShowAdvancedNetStats(false, "off"));
+			BFG_CHECK(ForGloryOnline::ResolveShowAdvancedNetStats(false, "1"));
+			BFG_CHECK(ForGloryOnline::ResolveShowAdvancedNetStats(false, "true"));
+			BFG_CHECK(ForGloryOnline::ResolveShowAdvancedNetStats(true, nullptr));
+			BFG_CHECK(!ForGloryOnline::ResolveShowAdvancedNetStats(true, "0"));
+
+			// BrawlOnline OnlineChatUI font scale: 13px at 720p, ~14.68px at 1080p (NOT oversized 26px!).
+			const float px720 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(720.0f, 1.0f, 100);
+			const float px1080 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(1080.0f, 1.0f, 100);
+			const float px1440 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(1440.0f, 1.0f, 100);
+			const float px4k = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(2160.0f, 1.0f, 100);
+			BFG_CHECK(std::fabs(px720 - 13.0f) < 0.05f);
+			BFG_CHECK(px1080 > 14.3f && px1080 < 15.1f);
+			BFG_CHECK(px1440 > 15.5f && px1440 < 16.5f);
+			BFG_CHECK(std::fabs(px4k - 18.0f) < 0.05f);
+			// Hostile float safety.
+			const float pxHostile = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(
+				std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN(), 100);
+			BFG_CHECK(std::isfinite(pxHostile) && pxHostile >= 12.0f && pxHostile <= 18.0f);
+		}
+
+		// 5) Jitter-Aware Auto Input Delay (report-63 ora 42-47ms + 18.5ms jitter -> 2f; tired 15ms + 8.2ms -> 1f)
+		//    + Hostile Float Safety + Async Pre-Match Connect + Stall Counting & Single-Emit Summary!
+		{
+			using ForGloryOnline::ComputeEffectiveLocalDelay;
+			using ForGloryOnline::DelayMode;
+			using ForGloryOnline::AutoDelayProfile;
+
+			// report-63 ora: 42ms + 18.5ms jitter (eff=79ms) and 47ms + 18.5ms jitter (eff=84ms) MUST pick 2f!
+			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 42.0f, 18.5f, 1) == 2);
+			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 47.0f, 18.5f, 1) == 2);
+			// report-63 tired: 15ms + 8.2ms jitter (eff=31.4ms) and clean LAN 15ms + 1ms jitter MUST stay 1f!
+			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 15.0f, 8.2f, 1) == 1);
+			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 15.0f, 1.0f, 1) == 1);
+			// Clean 42ms + 0ms jitter stays 1f (only elevated jitter pushes it to 2f).
+			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 42.0f, 0.0f, 1) == 1);
+			// Hostile floats (NaN / Inf / negative jitter) must never corrupt delay or crash!
+			const float qnan = std::numeric_limits<float>::quiet_NaN();
+			const float inf = std::numeric_limits<float>::infinity();
+			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 42.0f, qnan, 1) == 1);
+			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 42.0f, inf, 1) == 1);
+			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 42.0f, -50.0f, 1) == 1);
+			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, qnan, 18.5f, 2) == 2);
+
+			// Live loopback WiiuNetCoreTransport async pre-match connect + single-emit LogSummary + Shutdown reset!
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(
+				smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+
+			// Reserve two ephemeral loopback ports cleanly.
+			auto pickEphemeralPort = []() -> uint16_t {
+				wiiunet::udp::UdpSock s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+				BFG_CHECK(s != wiiunet::udp::kBadSock);
+				sockaddr_in sa{};
+				sa.sin_family = AF_INET;
+				sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+				BFG_CHECK(::bind(s, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) == 0);
+				wiiunet::udp::SockLen len = sizeof(sa);
+				BFG_CHECK(::getsockname(s, reinterpret_cast<sockaddr*>(&sa), &len) == 0);
+				const uint16_t p = ntohs(sa.sin_port);
+				wiiunet::udp::close_sock(s);
+				return p;
+			};
+			const uint16_t p0 = pickEphemeralPort();
+			const uint16_t p1 = pickEphemeralPort();
+
+			// Configure local transport via CoreBackend handover and connect asynchronously against peer adapter!
+			BrawlOnlineCore::MatchHandover ho0{};
+			ho0.matchId = "903701";
+			ho0.mode = BrawlOnlineCore::SearchMode::Unranked;
+			ho0.localSlot = 0;
+			ho0.localPort = p0;
+			{
+				BrawlOnlineCore::MatchedPlayer mp0{};
+				mp0.slot = 0;
+				mp0.isLocal = true;
+				mp0.displayName = "LocalP1";
+				mp0.connectCode = "LOC#1";
+				BrawlOnlineCore::MatchedPlayer mp1{};
+				mp1.slot = 1;
+				mp1.isLocal = false;
+				mp1.displayName = "PeerP2";
+				mp1.connectCode = "PER#2";
+				mp1.endpointIp = "127.0.0.1";
+				mp1.endpointPort = p1;
+				ho0.players = { std::move(mp0), std::move(mp1) };
+			}
+			std::string cfgErr;
+			BFG_CHECK(ForGloryOnline::CoreBackend::ConfigureWiiuNetHandover(ho0, /*gcSlotMask=*/0x03u, &cfgErr));
+
+			Rollback::ITransportAdapter* tr = ForGloryOnline::CoreBackend::GetTransportAdapter();
+			BFG_CHECK(tr != nullptr);
+			BFG_CHECK(tr->StartPreMatchAsync(5000u));
+
+			// Start peer WiiuNetAdapter on p1 after a short delay so async connect genuinely runs in background!
+			Rollback::WiiuNetAdapter peer1;
+			Rollback::WiiuNetConfig c1{};
+			c1.mode = Rollback::WiiuNetWireMode::Smash4CrossplayHpad;
+			c1.sessionId = 903701u;
+			c1.numPlayers = 2;
+			c1.localSlot = 1;
+			c1.localDelay = 1;
+			c1.maxRollback = 8;
+			c1.gcMode = true;
+			c1.bindHost = "127.0.0.1";
+			c1.listenPort = p1;
+			c1.peers = { { 0, "127.0.0.1", p0 } };
+			c1.contentManifestHash = smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256;
+			std::string e1;
+			std::atomic<bool> peerOk{ false };
+			std::thread peerThread([&]() {
+				std::this_thread::sleep_for(std::chrono::milliseconds(40));
+				peerOk.store(peer1.Start(c1, e1), std::memory_order_release);
+			});
+
+			bool asyncDone = false;
+			uint64_t elapsedMs = 0u;
+			for (int i = 0; i < 300; ++i)
+			{
+				const auto st = tr->PollPreMatchAsync(&elapsedMs);
+				if (st == Rollback::PreMatchConnectState::Succeeded)
+				{
+					asyncDone = true;
+					break;
+				}
+				BFG_CHECK(st != Rollback::PreMatchConnectState::Failed);
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			}
+			peerThread.join();
+			BFG_CHECK(peerOk.load(std::memory_order_acquire));
+			BFG_CHECK(asyncDone);
+			BFG_CHECK(tr->StartSession(0u, 0u, 5000u));
+
+			// Verify pre-match jitter measurement + BuildNetHudMetrics route/jitter population.
+			float preJitter = -1.0f;
+			const float preRtt = peer1.MeasurePreMatchRttAndJitterMs(80u, preJitter);
+			BFG_CHECK(std::isfinite(preRtt) && preRtt >= 0.0f);
+			BFG_CHECK(std::isfinite(preJitter) && preJitter >= 0.0f);
+
+			// Step a few frames together, then verify AdapterStats tracks simulated frames and resets on Shutdown.
+			Rollback::PadInput pad{};
+			std::vector<Rollback::WiiuNetAdvanceOp> ops1;
+			for (int f = 0; f < 4; ++f)
+			{
+				tr->PollNetwork();
+				const uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
+				BFG_CHECK(peer1.StepSession(pad, nowUs, nullptr, ops1, true));
+			}
+			BFG_CHECK(peer1.AdapterStats().framesSimulated >= 4u);
+
+			// Single-emit LogSummary & Shutdown frame counter reset:
+			// Shutdown() MUST reset framesSimulated and stallWaits to 0 so stale PracticeScene exits never re-log.
+			tr->LogSummary();
+			tr->LogSummary(); // second call must be a clean no-op (single-emit guard)
+			peer1.Shutdown();
+			BFG_CHECK(peer1.AdapterStats().framesSimulated == 0u);
+			BFG_CHECK(peer1.AdapterStats().stallWaits == 0u);
+
+			tr->CancelPreMatchAsync();
+			ForGloryOnline::CoreBackend::DisconnectWiiuNetHandover();
+			ForGloryOnline::CoreBackend::SetActive(false);
+		}
+	}
 } // namespace
 
 int main()
 {
 	try
 	{
-		std::printf("[1/28] TestDynamicScratchArenaNo4xmOverlap...\n");
+		std::printf("[1/30] TestDynamicScratchArenaNo4xmOverlap...\n");
 		std::fflush(stdout);
 		TestDynamicScratchArenaNo4xmOverlap();
-		std::printf("[2/28] TestOnlineMenuChromeAndRankedDenialPolicy...\n");
+		std::printf("[2/30] TestOnlineMenuChromeAndRankedDenialPolicy...\n");
 		std::fflush(stdout);
 		TestOnlineMenuChromeAndRankedDenialPolicy();
-		std::printf("[3/28] TestForGloryCoreBackendContract...\n");
+		std::printf("[3/30] TestForGloryCoreBackendContract...\n");
 		std::fflush(stdout);
 		TestForGloryCoreBackendContract();
-		std::printf("[4/28] TestModRulesetAndSaveUnlockDiskWriteSanitizer...\n");
+		std::printf("[4/30] TestModRulesetAndSaveUnlockDiskWriteSanitizer...\n");
 		std::fflush(stdout);
 		TestModRulesetAndSaveUnlockDiskWriteSanitizer();
-		std::printf("[5/28] TestHardeningP0P1Invariants...\n");
+		std::printf("[5/30] TestHardeningP0P1Invariants...\n");
 		std::fflush(stdout);
 		TestHardeningP0P1Invariants();
-		std::printf("[6/28] TestStubbedRoomTransportAnd2v2Doubles...\n");
+		std::printf("[6/30] TestStubbedRoomTransportAnd2v2Doubles...\n");
 		std::fflush(stdout);
 		TestStubbedRoomTransportAnd2v2Doubles();
-		std::printf("[7/28] TestHostRoomSlotSyncAnd4xmRuleset...\n");
+		std::printf("[7/30] TestHostRoomSlotSyncAnd4xmRuleset...\n");
 		std::fflush(stdout);
 		TestHostRoomSlotSyncAnd4xmRuleset();
-		std::printf("[8/28] TestMiiReplayS4mtAndHandshakeBlob...\n");
+		std::printf("[8/30] TestMiiReplayS4mtAndHandshakeBlob...\n");
 		std::fflush(stdout);
 		TestMiiReplayS4mtAndHandshakeBlob();
-		std::printf("[9/28] TestRoomStageChoiceModes...\n");
+		std::printf("[9/30] TestRoomStageChoiceModes...\n");
 		std::fflush(stdout);
 		TestRoomStageChoiceModes();
-		std::printf("[10/28] TestCrossplayDigestV2PrngAndConfirmedChecksumFlush...\n");
+		std::printf("[10/30] TestCrossplayDigestV2PrngAndConfirmedChecksumFlush...\n");
 		std::fflush(stdout);
 		TestCrossplayDigestV2PrngAndConfirmedChecksumFlush();
-		std::printf("[11/28] TestSixAndEightPlayerTeamSetupAndHandover...\n");
+		std::printf("[11/30] TestSixAndEightPlayerTeamSetupAndHandover...\n");
 		std::fflush(stdout);
 		TestSixAndEightPlayerTeamSetupAndHandover();
-		std::printf("[12/28] TestFlow3StageTimerDirect2v2TwosAndRankedHttp...\n");
+		std::printf("[12/30] TestFlow3StageTimerDirect2v2TwosAndRankedHttp...\n");
 		std::fflush(stdout);
 		TestFlow3StageTimerDirect2v2TwosAndRankedHttp();
-		std::printf("[13/28] TestDiscordRichPresenceStatusParity...\n");
+		std::printf("[13/30] TestDiscordRichPresenceStatusParity...\n");
 		std::fflush(stdout);
 		TestDiscordRichPresenceStatusParity();
-		std::printf("[14/28] TestGcSlotMaskVpadUnpackAndDisconnectWatchdog...\n");
+		std::printf("[14/30] TestGcSlotMaskVpadUnpackAndDisconnectWatchdog...\n");
 		std::fflush(stdout);
 		TestGcSlotMaskVpadUnpackAndDisconnectWatchdog();
-		std::printf("[15/28] TestReplaySeedParityCapsAndPortMapping...\n");
+		std::printf("[15/30] TestReplaySeedParityCapsAndPortMapping...\n");
 		std::fflush(stdout);
 		TestReplaySeedParityCapsAndPortMapping();
-		std::printf("[16/28] TestWave03RankedPeerDisconnectAndNametagFilter...\n");
+		std::printf("[16/30] TestWave03RankedPeerDisconnectAndNametagFilter...\n");
 		std::fflush(stdout);
 		TestWave03RankedPeerDisconnectAndNametagFilter();
-		std::printf("[17/28] TestWave03HudChatModAgnosticAndSuddenDeathInvariants...\n");
+		std::printf("[17/30] TestWave03HudChatModAgnosticAndSuddenDeathInvariants...\n");
 		std::fflush(stdout);
 		TestWave03HudChatModAgnosticAndSuddenDeathInvariants();
-		std::printf("[18/28] TestHpadParityRectangleHostileFloatAnd4xmRankedBans...\n");
+		std::printf("[18/30] TestHpadParityRectangleHostileFloatAnd4xmRankedBans...\n");
 		std::fflush(stdout);
 		TestHpadParityRectangleHostileFloatAnd4xmRankedBans();
-		std::printf("[19/28] TestWave03OfflineInputDelayAnd2v2TeamsStageBanning...\n");
+		std::printf("[19/30] TestWave03OfflineInputDelayAnd2v2TeamsStageBanning...\n");
 		std::fflush(stdout);
 		ForGloryWave03Tests::RunCoreBackendOfflineDelayAnd2v2StageTests();
-		std::printf("[20/28] TestForGloryCanonicalHpadCrossplayPadSlots...\n");
+		std::printf("[20/30] TestForGloryCanonicalHpadCrossplayPadSlots...\n");
 		std::fflush(stdout);
 		TestForGloryCanonicalHpadCrossplayPadSlots();
-		std::printf("[21/28] TestPerfResetStageRollDirectInviteAndPacingInvariants...\n");
+		std::printf("[21/30] TestPerfResetStageRollDirectInviteAndPacingInvariants...\n");
 		std::fflush(stdout);
 		TestPerfResetStageRollDirectInviteAndPacingInvariants();
-		std::printf("[22/28] TestLauncherQueueIdleCssHandoffAndS4msDisplayName...\n");
+		std::printf("[22/30] TestLauncherQueueIdleCssHandoffAndS4msDisplayName...\n");
 		std::fflush(stdout);
 		TestLauncherQueueIdleCssHandoffAndS4msDisplayName();
-		std::printf("[23/31] TestPlaytest21To24Frame0RoomPortAndSoloCssInvariants...\n");
+		std::printf("[23/35] TestPlaytest21To24Frame0RoomPortAndSoloCssInvariants...\n");
 		std::fflush(stdout);
 		TestPlaytest21To24Frame0RoomPortAndSoloCssInvariants();
-		std::printf("[24/32] TestV034HotfixInvariants...\n");
+		std::printf("[24/35] TestV034HotfixInvariants...\n");
 		std::fflush(stdout);
 		TestV034HotfixInvariants();
-		std::printf("[25/32] TestBrawlOnlineGemsTeardownPortColorSpectateAndHygiene...\n");
+		std::printf("[25/35] TestBrawlOnlineGemsTeardownPortColorSpectateAndHygiene...\n");
 		std::fflush(stdout);
 		TestBrawlOnlineGemsTeardownPortColorSpectateAndHygiene();
-		std::printf("[26/32] TestV034PortColorsRoomRosterAndColdBootPadSeeding...\n");
+		std::printf("[26/35] TestV034PortColorsRoomRosterAndColdBootPadSeeding...\n");
 		std::fflush(stdout);
 		TestV034PortColorsRoomRosterAndColdBootPadSeeding();
-		std::printf("[27/32] TestV0341GpuStreamOutDrainNametagKeyConfigAndFighterNames...\n");
+		std::printf("[27/35] TestV0341GpuStreamOutDrainNametagKeyConfigAndFighterNames...\n");
 		std::fflush(stdout);
 		TestV0341GpuStreamOutDrainNametagKeyConfigAndFighterNames();
-		std::printf("[28/32] TestV0341Rooms3pAndCursorFixes...\n");
+		std::printf("[28/35] TestV0341Rooms3pAndCursorFixes...\n");
 		std::fflush(stdout);
 		TestV0341Rooms3pAndCursorFixes();
-		std::printf("[29/32] TestV035RoomGuestCursorPortraitAndFlagsFixes...\n");
+		std::printf("[29/35] TestV035RoomGuestCursorPortraitAndFlagsFixes...\n");
 		std::fflush(stdout);
 		TestV035RoomGuestCursorPortraitAndFlagsFixes();
-		std::printf("[30/32] TestV035SystemLevelClockLifecycleNetcodeAndFuzzGuards...\n");
+		std::printf("[30/35] TestV035SystemLevelClockLifecycleNetcodeAndFuzzGuards...\n");
 		std::fflush(stdout);
 		TestV035SystemLevelClockLifecycleNetcodeAndFuzzGuards();
-		std::printf("[31/34] TestV035Hotfix58OneVOneCssTokenAndYGuard...\n");
+		std::printf("[31/35] TestV035Hotfix58OneVOneCssTokenAndYGuard...\n");
 		std::fflush(stdout);
 		TestV035Hotfix58OneVOneCssTokenAndYGuard();
-		std::printf("[32/34] TestDirectAnyonePicksStageSelectCursorsAndProtocol...\n");
+		std::printf("[32/35] TestDirectAnyonePicksStageSelectCursorsAndProtocol...\n");
 		std::fflush(stdout);
 		TestDirectAnyonePicksStageSelectCursorsAndProtocol();
-		std::printf("[33/34] TestSlippiHoldZCssDisconnectAndSssPageSyncCrdt...\n");
+		std::printf("[33/35] TestSlippiHoldZCssDisconnectAndSssPageSyncCrdt...\n");
 		std::fflush(stdout);
 		TestSlippiHoldZCssDisconnectAndSssPageSyncCrdt();
-		std::printf("[34/34] TestV036SssChromeHandicapCurtainAndPresentHold...\n");
+		std::printf("[34/35] TestV036SssChromeHandicapCurtainAndPresentHold...\n");
 		std::fflush(stdout);
 		TestV036SssChromeHandicapCurtainAndPresentHold();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 34 SUITES PASSED\n");
+		std::printf("[35/35] TestV037UxGameEndRematchDelayAndChatInvariants...\n");
+		std::fflush(stdout);
+		TestV037UxGameEndRematchDelayAndChatInvariants();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 35 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

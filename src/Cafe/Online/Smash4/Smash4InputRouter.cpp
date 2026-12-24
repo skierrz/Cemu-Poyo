@@ -476,6 +476,20 @@ namespace Smash4Online
 		}
 		else if (optionIndex == 1)
 		{
+			// Fail closed before jumping to 4-Panel Room CSS if unauthenticated (report-60):
+			// never open an editable ghost Room CSS when SM4M will reject with status=auth_required.
+			if (IsForGloryMode() && BrawlOnlineCore::IsAvailable() && g_coreInited &&
+			    !BrawlOnlineCore::GetAccountInfo().loggedIn)
+			{
+				const std::string authMsg = "Sign in via the 4Glory launcher to play online.";
+				{
+					std::lock_guard lk(g_mtx);
+					g_codePromptError = authMsg;
+				}
+				QueueNativePopup(0u, authMsg, 0u, NativePopupPurpose::OnlineMenuNotice);
+				cemuLog_log(LogType::Force, "[Smash4OnlineUI] With Friends -> Create Room blocked (not signed in)");
+				return;
+			}
 			// Create Room -> open 4-Panel Room CSS immediately & post ROOM_CREATE (public, slots 1-2 open, 3-4 closed)
 			g_btn08Widget.store(0u, std::memory_order_release);
 			{
@@ -602,6 +616,14 @@ namespace Smash4Online
 		}
 		else if (kind == CodePromptKind::JoinRoomCode)
 		{
+			if (IsForGloryMode() && BrawlOnlineCore::IsAvailable() && g_coreInited &&
+			    !BrawlOnlineCore::GetAccountInfo().loggedIn)
+			{
+				std::lock_guard lk(g_mtx);
+				g_codePromptError = "Sign in via the 4Glory launcher to play online.";
+				cemuLog_log(LogType::Force, "[Smash4OnlineUI] Join Room '{}' blocked (not signed in)", code);
+				return;
+			}
 			std::string err;
 			if (!BrawlOnlineCore::RoomJoin(code, &err))
 			{
@@ -1474,12 +1496,18 @@ namespace Smash4Online
 			// ---- PRIORITY 4: Locked / Searching State on Online CSS ----
 			if (onCss && locked)
 			{
+				bool pairedRematchLocked = false;
+				std::string pairedOppLocked;
+				{
+					std::lock_guard lk(g_mtx);
+					pairedRematchLocked = !inRoom && (g_pairedRematchState == PairedRematchState::ActiveOnCss);
+					pairedOppLocked = g_pairedOpponentName;
+				}
 				if (newFrame)
 				{
 					const int prevHoldZFrames = st.holdZ.holdFrames;
 					const bool prevHoldZWaitRelease = st.holdZ.waitRelease;
-					const bool holdZFired = tickHoldZDisconnect();
-					if (holdZFired)
+					if (!pairedRematchLocked && tickHoldZDisconnect())
 					{
 						st.bHoldFramesWhileLocked = 0;
 						zeroAll();
@@ -1487,7 +1515,59 @@ namespace Smash4Online
 					}
 					if (inRoom)
 						tickDirectKick();
-					if (inRoom && (edgePress & kBtnMinus))
+					if (pairedRematchLocked)
+					{
+						st.holdZ.Reset(false);
+						bool doDisc = false;
+						{
+							std::lock_guard lk(g_mtx);
+							doDisc = g_holdZTracker.Tick((hold & kBtnZR) != 0u, g_pairedRematchState == PairedRematchState::ActiveOnCss);
+						}
+						if (doDisc)
+						{
+							const std::string opp = pairedOppLocked.empty() ? "opponent" : pairedOppLocked;
+							DisconnectPairedRematch(true, "Disconnected from " + opp);
+							g_pendingCssSfx.store(2u, std::memory_order_release);
+						}
+						else if (edgeRelease & kBtnZR)
+						{
+							// Short Z tap while locked un-readies without disconnecting.
+							{
+								std::lock_guard lk(g_mtx);
+								g_charPickMyLocked = false;
+								g_onlineCssLock = false;
+								g_cssMsbtRefreshPending = true;
+							}
+							SendS4cpPacket();
+							UpdateOnlineCssMsbtOverrides();
+							g_pendingCssSfx.store(2u, std::memory_order_release);
+						}
+						else if (hold & kBtnB)
+						{
+							++st.bHoldFramesWhileLocked;
+						}
+						else if (edgeRelease & kBtnB)
+						{
+							if (st.bHoldFramesWhileLocked < 38)
+							{
+								{
+									std::lock_guard lk(g_mtx);
+									g_charPickMyLocked = false;
+									g_onlineCssLock = false;
+									g_cssMsbtRefreshPending = true;
+								}
+								SendS4cpPacket();
+								UpdateOnlineCssMsbtOverrides();
+								g_pendingCssSfx.store(2u, std::memory_order_release);
+							}
+							st.bHoldFramesWhileLocked = 0;
+						}
+						else
+						{
+							st.bHoldFramesWhileLocked = 0;
+						}
+					}
+					else if (inRoom && (edgePress & kBtnMinus))
 					{
 						SetRoomBarFocus(true, 0);
 					}
@@ -1705,16 +1785,49 @@ namespace Smash4Online
 				}
 				else
 				{
-					if (holdZEligible && ((hold | trig | release) & kBtnZR))
+					bool pairedNow = false;
+					std::string pairedOpp;
+					{
+						std::lock_guard lk(g_mtx);
+						pairedNow = (g_pairedRematchState == PairedRematchState::ActiveOnCss);
+						pairedOpp = g_pairedOpponentName;
+					}
+					if ((pairedNow || holdZEligible) && ((hold | trig | release) & kBtnZR))
 						consumedHoldZ = true;
 					if (newFrame)
 					{
-						if (tickHoldZDisconnect())
+						if (pairedNow)
 						{
-							hold &= ~kBtnZR;
-							trig &= ~kBtnZR;
-							release &= ~kBtnZR;
-							return true;
+							st.holdZ.Reset(false);
+							bool doHoldZDisc = false;
+							{
+								std::lock_guard lk(g_mtx);
+								doHoldZDisc = g_holdZTracker.Tick((hold & kBtnZR) != 0u, g_pairedRematchState == PairedRematchState::ActiveOnCss);
+							}
+							if (doHoldZDisc)
+							{
+								const std::string opp = pairedOpp.empty() ? "opponent" : pairedOpp;
+								DisconnectPairedRematch(true, "Disconnected from " + opp);
+								g_pendingCssSfx.store(2u, std::memory_order_release);
+								hold &= ~kBtnZR;
+								trig &= ~kBtnZR;
+								release &= ~kBtnZR;
+								return true;
+							}
+						}
+						else
+						{
+							{
+								std::lock_guard lk(g_mtx);
+								g_holdZTracker.Reset();
+							}
+							if (tickHoldZDisconnect())
+							{
+								hold &= ~kBtnZR;
+								trig &= ~kBtnZR;
+								release &= ~kBtnZR;
+								return true;
+							}
 						}
 						if (st.practiceBlockCssStart)
 						{

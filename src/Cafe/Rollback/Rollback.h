@@ -140,6 +140,18 @@ namespace Rollback
 	// All four lifecycle calls execute on g_idleLoopFiber[0] inside HandleBoundary().
 	class ITransportAdapter;
 	void SetTransportAdapter(ITransportAdapter* adapter) noexcept;
+	enum class PreMatchConnectState : uint8_t
+	{
+		Idle = 0,
+		Connecting = 1,
+		Succeeded = 2,
+		Failed = 3,
+	};
+
+	bool StartPreMatchAsync(uint64_t timeoutMs = 30000);
+	PreMatchConnectState PollPreMatchAsync(uint64_t* elapsedMsOut = nullptr);
+	void CancelPreMatchAsync();
+
 	bool CaptureBaseSnapshot(int32_t coreIndex);
 	bool HasBaseSnapshot();
 	bool RestoreBaseSnapshot(int32_t& coreIndex);
@@ -155,6 +167,8 @@ namespace Rollback
 		std::string remoteName;
 		std::string remoteCode;
 		int avgPingMs = -1;
+		float jitterMs = 0.0f;
+		std::string route;
 		uint64_t maxRollbackDepth = 0;
 		uint64_t rollbacksTriggered = 0;
 		int inputDelay = 0;

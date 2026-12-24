@@ -1715,8 +1715,24 @@ namespace Rollback
 		return true;
 	}
 
+	bool StartPreMatchAsync(uint64_t timeoutMs)
+	{
+		return g_net.StartPreMatchAsync(timeoutMs);
+	}
+
+	PreMatchConnectState PollPreMatchAsync(uint64_t* elapsedMsOut)
+	{
+		return g_net.PollPreMatchAsync(elapsedMsOut);
+	}
+
+	void CancelPreMatchAsync()
+	{
+		g_net.CancelPreMatchAsync();
+	}
+
 	void DisengageGameplayMatchRollback(bool preserveTransport)
 	{
+		g_net.CancelPreMatchAsync();
 		NotifyHostAudioTransitionFade();
 		OnlinePlugin::OnRollbackMatchEnd();
 		if (g_net.IsConnected() || g_net.Stats().framesSimulated > 0)

@@ -619,6 +619,25 @@ namespace Smash4Online::Detail
 	extern bool g_injectedSkipStageStrike;
 	extern BrawlOnlineCore::MatchHandover g_injectedTestHandover;
 	extern bool g_pendingBo3NextGame;
+	enum class PairedRematchState : uint8_t
+	{
+		Idle = 0,
+		StayAfterGameEnd = 1,
+		PendingCssEntry = 2,
+		ActiveOnCss = 3,
+	};
+
+	extern PairedRematchState g_pairedRematchState;
+	extern uint32_t g_pairedRematchCount;
+	extern uint8_t g_pairedLastStageId;
+	extern std::string g_pairedOpponentName;
+	extern std::chrono::steady_clock::time_point g_pairedLastPeerRxAt;
+	extern HoldZDisconnectTracker g_holdZTracker;
+	extern uint64_t g_matchResultWallMs;
+	extern uint32_t g_resultUpdateTicks;
+	extern bool g_gameEndSlowMoCompleted;
+	extern std::atomic<bool> g_preMatchWaitingPeer;
+	extern std::atomic<uint64_t> g_preMatchWaitElapsedMs;
 	extern bool g_pendingClearHandoverOnReturn;
 	extern bool g_pendingReenterStageSelectAfterCss;
 	extern std::atomic<bool> g_pendingLrasAbort;
@@ -753,6 +772,8 @@ namespace Smash4Online::Detail
 	void SendS4cpPacket() noexcept;
 	void StartRankedCharPick(const BrawlOnlineCore::MatchHandover& ho, const MatchSetup& setup,
 	                         int winnerSlot, bool skipStageStrike) noexcept;
+	void StartPairedRematchCss(const BrawlOnlineCore::MatchHandover& ho, const MatchSetup& prevSetup) noexcept;
+	void DisconnectPairedRematch(bool sendPacket, const std::string& notice) noexcept;
 	void StartAfterPreMatch(const BrawlOnlineCore::MatchHandover& ho, const MatchSetup& setup,
 	                        bool enableCharPick, bool skipStageStrike) noexcept;
 	void PumpS4pgSocket() noexcept;

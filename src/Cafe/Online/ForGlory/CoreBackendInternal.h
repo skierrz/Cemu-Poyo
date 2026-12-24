@@ -245,6 +245,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 	class WiiuNetCoreTransport final : public Rollback::ITransportAdapter
 	{
 	public:
+		WiiuNetCoreTransport() = default;
+		~WiiuNetCoreTransport() override;
 		void ConfigureDelayPolicy(const DelayPolicyConfig& pol) noexcept;
 		DelayPolicyConfig ActiveDelayPolicy() const noexcept;
 
@@ -288,6 +290,9 @@ namespace ForGloryOnline::CoreBackend::Detail
 		int32_t ConfirmedFrame() const override;
 		uint64_t SessionRtc() const override;
 		bool StartSession(uint64_t localRamHash, uint64_t localThrHash, uint64_t timeoutMs) override;
+		bool StartPreMatchAsync(uint64_t timeoutMs) override;
+		Rollback::PreMatchConnectState PollPreMatchAsync(uint64_t* elapsedMsOut = nullptr) const override;
+		void CancelPreMatchAsync() noexcept override;
 		void StopSession(bool preserveTransport) override;
 		void PollNetwork() override;
 		bool StepSession(
@@ -318,9 +323,13 @@ namespace ForGloryOnline::CoreBackend::Detail
 		float PeerRttMsLocked() const noexcept;
 		float PeerRttMs() const noexcept;
 		float SampleLivePeerRttMsLocked() const noexcept;
+		float SampleLivePeerJitterMsLocked() const noexcept;
 		float LookupCachedPeerRttLocked() const noexcept;
+		float LookupCachedPeerJitterLocked() const noexcept;
 		void CachePeerRttLocked(float rttMs) noexcept;
-		void ApplyAutoDelayIfReadyLocked(float rttMs) noexcept;
+		void CachePeerJitterLocked(float jitterMs) noexcept;
+		void ApplyAutoDelayIfReadyLocked(float rttMs, float jitterMs = 0.0f) noexcept;
+		void JoinAsyncConnectThread() noexcept;
 		void ResetChecksumRing() noexcept;
 		void InvalidateChecksumsFrom(int32_t fromFrame) noexcept;
 		void FlushConfirmedChecksums(int32_t maxSafeFrame, uint64_t nowUs) noexcept;
@@ -337,7 +346,16 @@ namespace ForGloryOnline::CoreBackend::Detail
 		DelayPolicyConfig m_delayPolicy{};
 		int m_lastMmDefaultDelay = 1;
 		float m_lastMeasuredPeerRttMs = 0.0f;
+		float m_lastMeasuredPeerJitterMs = 0.0f;
+		float m_lastLiveRttForSummaryMs = 0.0f;
+		std::string m_lastLiveRouteForSummary;
+		mutable std::atomic<bool> m_summaryLoggedForMatch{ false };
 		std::unordered_map<std::string, float> m_peerRttCacheByKey;
+		std::unordered_map<std::string, float> m_peerJitterCacheByKey;
+		mutable std::mutex m_asyncMtx;
+		std::thread m_asyncConnectThread;
+		std::atomic<Rollback::PreMatchConnectState> m_asyncConnectState{ Rollback::PreMatchConnectState::Idle };
+		std::atomic<uint64_t> m_asyncConnectStartMs{ 0ull };
 		bool m_autoDelayAppliedForMatch = false;
 		bool m_userDelayOverridden = false;
 		int m_userOverrideDelayFrames = 2;

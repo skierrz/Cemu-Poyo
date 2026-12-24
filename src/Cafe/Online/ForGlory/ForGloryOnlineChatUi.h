@@ -15,7 +15,9 @@
 //   - Blocks game keyboard input while typing (via typing callback / WindowSystem::chat_typing)
 //   - Exact BrawlOnline Quick-Chat 4-way D-pad compass overlay
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -110,6 +112,27 @@ namespace ForGloryOnline::OnlineChatUi
 	// Explicitly expand or collapse the chat window (e.g. harness). Thread-safe.
 	void SetForceOpen(bool open) noexcept;
 
+	// Pure BrawlOnline-parity chat font pixel height calculator (given gameplay safe height,
+	// OS DPI scale, and player text-size percentage 70..200).
+	// Matches BrawlOnline OnlineChatUI.cpp (13px base at 720p, 12..18px logical scaled by OS DPI
+	// scale only - never multiplied by viewport height / 720!).
+	inline float ComputeChatFontPx(float safeH, float dpiScale, int textSizePercent = 100) noexcept
+	{
+		constexpr float kFontBasePx = 13.0f;
+		constexpr float kFontBaseHeight = 720.0f;
+		constexpr float kFontGrowth = 0.30f;
+		constexpr float kMinFontPx = 12.0f;
+		constexpr float kMaxFontPx = 18.0f;
+		const float dpi = (std::isfinite(dpiScale) && dpiScale > 0.0f) ? dpiScale : 1.0f;
+		const float h = (std::isfinite(safeH) && safeH > 1.0f) ? safeH : kFontBaseHeight;
+		const float logicalH = std::max(h / dpi, 1.0f);
+		const float basePx = dpi * std::clamp(
+			kFontBasePx * std::pow(logicalH / kFontBaseHeight, kFontGrowth),
+			kMinFontPx, kMaxFontPx);
+		const int pct = std::clamp(textSizePercent, 70, 200);
+		return basePx * static_cast<float>(pct) / 100.0f;
+	}
+
 	// Render interactive Chat (T) window and Quick-Chat compass for this ImGui frame.
 	void Display(const FrameInput& frame);
 
@@ -118,6 +141,11 @@ namespace ForGloryOnline::OnlineChatUi
 
 	// True when the chat window is currently drawn open (not collapsed).
 	bool ShowsLines() noexcept;
+
+	// Last rendered bounding box of the Chat (T) window/pill in ImGui screen pixels so the
+	// top-left Ping indicator can sit cleanly alongside Chat (T) without overlap.
+	void GetLastRenderedRect(bool& outVisible, bool& outCollapsed,
+	                         float& outX0, float& outY0, float& outX1, float& outY1) noexcept;
 
 	// True when chat has been rendered active on the last frame (or explicitly activated).
 	bool IsShown() noexcept;

@@ -291,8 +291,15 @@ namespace Rollback
 		// RelayClient direct/relayed e2e RTT; never 1-leg relay RTT and never 0ms).
 		float SampleVerifiedPeerRttMs() const noexcept;
 
+		// Samples worst peer RTT jitter in ms from active RollbackSession telemetry.
+		float SampleVerifiedPeerJitterMs() const noexcept;
+
 		// Actively pumps kPing/kPong up to maxWaitMs right after handshake so Auto Input Delay
-		// resolves real peer RTT before Frame 0 (returns immediately once verified RTT is known).
+		// resolves real peer RTT AND jitter before Frame 0.
+		float MeasurePreMatchRttAndJitterMs(uint32_t maxWaitMs, float& outJitterMs) noexcept;
+
+		// Actively pumps kPing/kPong up to maxWaitMs right after handshake so Auto Input Delay
+		// resolves real peer RTT before Frame 0.
 		float MeasurePreMatchRttMs(uint32_t maxWaitMs = 250u) noexcept;
 
 		// Sends an authenticated kGameSetupAction packet (LRAS 0x13, Salty Runback 0x14, MatchResult 0x15, S4RR/S4RQ).

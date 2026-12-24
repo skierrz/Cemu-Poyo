@@ -849,6 +849,8 @@ namespace Rollback
 		{
 			m_relay.close();
 		}
+		m_framesSimulated = 0u;
+		m_stallWaits = 0u;
 	}
 
 	void WiiuNetAdapter::FlushOutbox(uint64_t nowUs) noexcept
@@ -1151,8 +1153,8 @@ namespace Rollback
 			{
 				stallingRecorded = true;
 				m_stallStartUs.store(stallStartUs, std::memory_order_release);
+				m_stallWaits++;
 			}
-			m_stallWaits++;
 			if (m_cfg.disconnectTimeoutUs > 0u && curUs > stallStartUs && (curUs - stallStartUs) >= m_cfg.disconnectTimeoutUs)
 			{
 				m_stallStartUs.store(0u, std::memory_order_release);
@@ -1348,30 +1350,84 @@ namespace Rollback
 		return 0.0f;
 	}
 
-	float WiiuNetAdapter::MeasurePreMatchRttMs(uint32_t maxWaitMs) noexcept
+	float WiiuNetAdapter::SampleVerifiedPeerJitterMs() const noexcept
 	{
+		if (!m_connected.load(std::memory_order_acquire))
+			return 0.0f;
+		const auto st = m_session.stats();
+		float worstJitter = 0.0f;
+		for (int i = 0; i < m_cfg.numPlayers && i < wiiunet::kMaxPlayers; ++i)
+		{
+			if (i == m_cfg.localSlot)
+				continue;
+			const float j = st.peers[static_cast<size_t>(i)].jitter_ms;
+			if (j > worstJitter && std::isfinite(j))
+				worstJitter = j;
+		}
+		return worstJitter;
+	}
+
+	float WiiuNetAdapter::MeasurePreMatchRttAndJitterMs(uint32_t maxWaitMs, float& outJitterMs) noexcept
+	{
+		outJitterMs = 0.0f;
 		if (!m_connected.load(std::memory_order_acquire) || m_stopRequested.load(std::memory_order_acquire))
 			return 0.0f;
 
-		const float existing = SampleVerifiedPeerRttMs();
-		if (existing > 0.0f)
-			return existing;
-
 		const uint64_t startUs = NowUs();
-		const uint64_t deadlineUs = startUs + static_cast<uint64_t>(std::min<uint32_t>(maxWaitMs, 1000u)) * 1000ull;
+		const uint32_t clampedWaitMs = std::min<uint32_t>(maxWaitMs, 1000u);
+		const uint64_t deadlineUs = startUs + static_cast<uint64_t>(clampedWaitMs) * 1000ull;
+
+		float samples[6]{};
+		int sampleCount = 0;
+		float lastRtt = 0.0f;
+		uint64_t lastSampleUs = 0u;
 		while (!m_stopRequested.load(std::memory_order_acquire) &&
 		       !m_disconnected.load(std::memory_order_acquire))
 		{
 			const uint64_t nowUs = NowUs();
 			PollNetwork(nowUs);
 			const float sampled = SampleVerifiedPeerRttMs();
-			if (sampled > 0.0f)
-				return sampled;
+			if (sampled > 0.0f && std::isfinite(sampled))
+			{
+				const bool distinct = (sampleCount == 0) ||
+					(std::fabs(sampled - lastRtt) > 0.05f) ||
+					(nowUs >= lastSampleUs + 65'000ull);
+				if (distinct && sampleCount < 6)
+				{
+					samples[sampleCount++] = sampled;
+					lastRtt = sampled;
+					lastSampleUs = nowUs;
+				}
+				const float sessJit = SampleVerifiedPeerJitterMs();
+				if (sampleCount >= 3 || (sampleCount >= 2 && sessJit > 0.0f))
+					break;
+			}
 			if (nowUs >= deadlineUs)
 				break;
 			std::this_thread::sleep_for(std::chrono::milliseconds(2));
 		}
-		return SampleVerifiedPeerRttMs();
+
+		float jitterEst = SampleVerifiedPeerJitterMs();
+		if (sampleCount >= 2)
+		{
+			float diffSum = 0.0f;
+			for (int i = 1; i < sampleCount; ++i)
+				diffSum += std::fabs(samples[i] - samples[i - 1]);
+			const float avgDiff = diffSum / static_cast<float>(sampleCount - 1);
+			if (std::isfinite(avgDiff) && avgDiff > jitterEst)
+				jitterEst = avgDiff;
+		}
+		outJitterMs = (std::isfinite(jitterEst) && jitterEst > 0.0f) ? jitterEst : 0.0f;
+		const float finalRtt = SampleVerifiedPeerRttMs();
+		if (finalRtt > 0.0f && std::isfinite(finalRtt))
+			return finalRtt;
+		return (sampleCount > 0) ? samples[sampleCount - 1] : 0.0f;
+	}
+
+	float WiiuNetAdapter::MeasurePreMatchRttMs(uint32_t maxWaitMs) noexcept
+	{
+		float ignoredJitter = 0.0f;
+		return MeasurePreMatchRttAndJitterMs(maxWaitMs, ignoredJitter);
 	}
 
 	bool WiiuNetAdapter::SendGameSetupAction(uint8_t actionKind,
