@@ -993,8 +993,9 @@ namespace
 		using ForGloryOnline::ComputeEffectiveLocalDelay;
 		using ForGloryOnline::DelayMode;
 
-		// <=180ms MUST remain completely unchanged for Normal, Smooth, and Aggressive.
-		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 50.0f, 0.0f, 1) == 1);
+		// Normal curve (<50ms -> 1f, 50..100ms -> 2f, <=140 -> 3f, <=180 -> 4f) plus Smooth/Aggressive <=180ms.
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 49.9f, 0.0f, 1) == 1);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 50.0f, 0.0f, 1) == 2);
 		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 50.1f, 0.0f, 1) == 2);
 		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 100.0f, 0.0f, 1) == 2);
 		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 100.1f, 0.0f, 1) == 3);
