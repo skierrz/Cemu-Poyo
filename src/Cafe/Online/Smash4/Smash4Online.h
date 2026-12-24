@@ -9,6 +9,7 @@
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
 #include "Cafe/Online/Smash4/Smash4CssChromePlan.h"
 #include "input/api/GameCube/GCPadStatus.h"
+#include "smash4_online/match_end_rules.h"
 
 #include <algorithm>
 #include <array>
@@ -80,6 +81,8 @@ namespace Smash4Online
 		bool startNetSession = false;
 		bool allowCustomMiiSize = false;
 		bool customSpecialsEnabled = false;
+		smash4_online::match_end::CompetitiveTiePolicy competitiveTiePolicy =
+			smash4_online::match_end::CompetitiveTiePolicy::kRecordExactTie;
 		uint64_t matchSeed = 0x534D345355533330ULL;
 		std::array<PlayerSetup, 8> players{};
 	};
@@ -323,11 +326,18 @@ namespace Smash4Online
 		return ExitDisposition::ReturnToCssClear;
 	}
 
-	// Full retail "GAME!" / "TIME!" slow-mo + announcer completion gate before Results auto-skip.
-	// Retail MeleeScene::onEnterResult sets +0xA6=1 (keep battle scene drawing) and +0x3EC=1
-	// (waiting for xscene_result wipe) as soon as ~404ms after MatchResult::FinalizeWinner.
-	// Skipping Results immediately chops off "GAME!" and the announcer; wait until the full
-	// slow-mo & announcer window finishes (~135-150 frames / >= 2400 ms) unless aborting via LRAS/DC.
+	// Shared SSOT deterministic match-end gate & competitive Smash 4 timeout rules
+	// (lives in libs/smash4_online/include/smash4_online/match_end_rules.h).
+	using MatchEndResultGateState = smash4_online::match_end::MatchEndResultGateState;
+	using UpdateResultAction = smash4_online::match_end::UpdateResultAction;
+	using IsResultFinishedAction = smash4_online::match_end::IsResultFinishedAction;
+	using CompetitiveTiePolicy = smash4_online::match_end::CompetitiveTiePolicy;
+	using TimeoutTieOutcome = smash4_online::match_end::TimeoutTieOutcome;
+	using CompetitiveTimeoutInput = smash4_online::match_end::CompetitiveTimeoutInput;
+	using CompetitiveTimeoutResolution = smash4_online::match_end::CompetitiveTimeoutResolution;
+
+	// Legacy helper retained for backward-compatible unit tests; live MeleeScene::updateResult
+	// and isResultFinished are governed by MatchEndResultGateState (zero wall-clock gating).
 	inline constexpr uint32_t kMinGameEndSlowMoMs = 2400u;
 	inline constexpr uint32_t kMinGameEndWaitTicks = 135u;
 	inline constexpr uint32_t kMaxGameEndWaitTicks = 180u;
@@ -593,6 +603,11 @@ namespace Smash4Online
 
 	// Called at every frame swap boundary on g_idleLoopFiber[0] (off all guest fiber stacks).
 	void OnFrameBoundary(int32_t& coreIndex);
+
+	// Rollback confirmation / rewind hooks (forwarded from Smash4Plugin) driving speculative-safe
+	// MatchResult latching and pre-xscene_result symmetric rollback detach.
+	void OnRollbackConfirmedFrame(int32_t confirmedFrame) noexcept;
+	void OnRollbackBeforeRestore(int32_t targetSimFrame) noexcept;
 
 	// Eligibility & current state diagnostics.
 	bool IsGameplayRollbackEnabled();

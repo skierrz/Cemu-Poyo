@@ -3778,8 +3778,16 @@ namespace Smash4Online
 			}
 		}
 
-		// 1c-bis. Phase (f): Detach network rollback cleanly once "GAME!" finishes and Results screen is shown (or auto-skipped).
+		// 1c-bis. Phase (f): Detach network rollback symmetrically BEFORE retail MeleeScene::updateResult
+		// loads xscene_result.xtal (eliminating post-MatchResult desyncs while preserving authentic
+		// local "GAME!" / "TIME!" banner, announcer, and KO slowdown).
 		MatchLifecyclePhase curPhase = GetMatchLifecyclePhase();
+		if (curPhase == MatchLifecyclePhase::InMatchActive)
+		{
+			std::lock_guard lk(g_mtx);
+			CommitConfirmedMatchResultIfReadyLocked(/*forceOnExit=*/false);
+		}
+		curPhase = GetMatchLifecyclePhase();
 		if ((curPhase == MatchLifecyclePhase::InMatchActive || curPhase == MatchLifecyclePhase::MatchEndedPendingExit) &&
 		    !g_abortingToCss.load(std::memory_order_acquire) &&
 		    g_pendingResultsNetDetach.exchange(false, std::memory_order_acq_rel))
@@ -3788,7 +3796,7 @@ namespace Smash4Online
 			bool stayPaired = false;
 			{
 				std::lock_guard lk(g_mtx);
-				RecordMatchResultFromGuestLocked();
+				CommitConfirmedMatchResultIfReadyLocked(/*forceOnExit=*/true);
 				bo3Next = g_pendingBo3NextGame;
 				stayPaired = !bo3Next && (g_pairedRematchState == PairedRematchState::StayAfterGameEnd);
 				g_pendingBo3NextGame = false;
@@ -4216,6 +4224,7 @@ namespace Smash4Online
 					g_pendingOnSimStartEngage = false;
 					g_unpausedTickCount = 0;
 					g_pendingReturnToCss = false;
+					ResetMatchEndGateLocked();
 				}
 				g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 				g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);

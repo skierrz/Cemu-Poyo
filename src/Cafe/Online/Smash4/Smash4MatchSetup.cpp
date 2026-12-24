@@ -1423,35 +1423,54 @@ namespace Smash4Online::Detail
 		if (!memory_isAddressRangeAccessible(kVaMatchResult, 0x28u))
 			return;
 
-		// Guard against premature result latching on TIME! ties entering Sudden Death:
-		// retail MeleeRule::SuddenDeathCheck (0x02FD59FC) writes MatchResult+0x127D4 = 7 on tie
-		// (normal/SD finish writes 8 at 0x02FD5D44 before MatchResult::FinalizeWinner 0x02FD5158).
+		const uint8_t ruleMode = ReadU8(kVaMatchResult + smash4_online::match_end::kMatchResultRuleModeOff);
 		const uint8_t endReason = memory_isAddressRangeAccessible(kVaMatchResult + 0x127D4u, 1u)
 			? ReadU8(kVaMatchResult + 0x127D4u)
 			: 0u;
-		if (endReason == 7u)
-		{
-			cemuLog_log(LogType::Force,
-				"[Smash4Online] MatchResult game={} deferring latch (Sudden Death tie endReason=7)", gameNum);
-			return;
-		}
 
 		MatchResultSummary mr{};
 		mr.valid = true;
 		mr.gameNumber = gameNum;
 		mr.isTeamBattle = (ReadU8(kVaMatchResult + 0x02u) != 0u);
 		mr.numWinners = ReadU8(kVaMatchResult + 0x12u);
+		const uint8_t numWinningTeams = ReadU8(kVaMatchResult + 0x13u);
 		mr.winnerSlot = ReadU8(kVaMatchResult + 0x22u);
 		mr.winnerTeam = ReadU8(kVaMatchResult + 0x23u);
 		mr.displayWinnerSlot = ReadU8(kVaMatchResult + 0x24u);
 		mr.lastPlaceSlot = ReadU8(kVaMatchResult + 0x25u);
 
-		if (mr.numWinners != 1u && !mr.isTeamBattle && g_inMeleeScene.load(std::memory_order_acquire))
+		const bool isCompetitiveExactTie = smash4_online::match_end::should_suppress_sudden_death(
+			/*is_online_match=*/true,
+			ruleMode == smash4_online::match_end::kRuleModeStock,
+			endReason == smash4_online::match_end::kEndReasonNoContest,
+			mr.isTeamBattle,
+			mr.numWinners,
+			numWinningTeams,
+			g_activeSetup.competitiveTiePolicy);
+
+		// Guard against premature result latching on non-competitive Sudden Death ties
+		// (when Sudden Death will actually run). Under competitive no-300%-SD policy,
+		// exact ties latch cleanly as isExactTie without entering 300% Sudden Death.
+		if (!isCompetitiveExactTie && endReason == 7u)
+		{
+			cemuLog_log(LogType::Force,
+				"[Smash4Online] MatchResult game={} deferring latch (Sudden Death tie endReason=7)", gameNum);
+			return;
+		}
+		if (!isCompetitiveExactTie && mr.numWinners != 1u && !mr.isTeamBattle && g_inMeleeScene.load(std::memory_order_acquire))
 		{
 			cemuLog_log(LogType::Force,
 				"[Smash4Online] MatchResult game={} deferring latch (non-unique numWinners={} while MeleeScene active)",
 				gameNum, mr.numWinners);
 			return;
+		}
+
+		if (isCompetitiveExactTie)
+		{
+			mr.isExactTie = true;
+			mr.winnerSlot = 0xFFu;
+			mr.winnerTeam = 0xFFu;
+			mr.displayWinnerSlot = 0xFFu;
 		}
 
 		for (uint32_t s = 0; s < 8u; ++s)
@@ -1476,12 +1495,12 @@ namespace Smash4Online::Detail
 				std::chrono::steady_clock::now().time_since_epoch()).count());
 		g_resultUpdateTicks = 0u;
 		g_gameEndSlowMoCompleted = false;
-		// Clear any race-latched disconnect / LRAS timers the instant a non-Sudden-Death result latches.
+		// Clear any race-latched disconnect / LRAS timers the instant a result latches.
 		g_peerDisconnectedLatched = false;
 		g_disconnectCountdownFrames = 0;
 		g_lrasHoldFrames = 0;
 
-		const bool validWinner = (mr.winnerSlot < 8u);
+		const bool validWinner = (!mr.isExactTie && mr.winnerSlot < 8u);
 		if (validWinner)
 			g_setWins[mr.winnerSlot]++;
 
@@ -1489,7 +1508,15 @@ namespace Smash4Online::Detail
 		g_pairedRematchState = PairedRematchState::Idle;
 		g_pendingClearHandoverOnReturn = true;
 
-		if (g_activeSetup.rankedMode && validWinner && BrawlOnlineCore::IsAvailable() && g_coreInited)
+		if (mr.isExactTie && g_activeSetup.rankedMode && BrawlOnlineCore::IsAvailable() && g_coreInited)
+		{
+			// Competitive exact tie in Ranked: do not award a set point or Elo change;
+			// replay the current game cleanly without entering Wii U's 300% Sudden Death.
+			BrawlOnlineCore::StageSetupOnGameNotCounted();
+			g_pendingBo3NextGame = true;
+			g_pendingClearHandoverOnReturn = false;
+		}
+		else if (g_activeSetup.rankedMode && validWinner && BrawlOnlineCore::IsAvailable() && g_coreInited)
 		{
 			BrawlOnlineCore::ReportedGameResult rep{};
 			rep.end = 0u;
@@ -1568,8 +1595,8 @@ namespace Smash4Online::Detail
 			TransitionPhaseLocked(MatchLifecyclePhase::MatchEndedPendingExit, exitDisp);
 
 		cemuLog_log(LogType::Force,
-			"[Smash4Online] MatchResult game={} winnerSlot={} teams={} numWinners={} setWins=[{},{}] ranked={} bo3Next={} stayPaired={} stage={}",
-			gameNum, mr.winnerSlot, mr.isTeamBattle ? 1 : 0, mr.numWinners,
+			"[Smash4Online] MatchResult game={} winnerSlot={} exactTie={} teams={} numWinners={} setWins=[{},{}] ranked={} bo3Next={} stayPaired={} stage={}",
+			gameNum, mr.winnerSlot, mr.isExactTie ? 1 : 0, mr.isTeamBattle ? 1 : 0, mr.numWinners,
 			g_setWins[0], g_setWins[1], g_activeSetup.rankedMode ? 1 : 0,
 			g_pendingBo3NextGame ? 1 : 0, stayPaired ? 1 : 0, g_activeSetup.stageId);
 	}

@@ -928,6 +928,7 @@ namespace Smash4Online
 			void OnBeforeRollbackRestore(int32_t targetFrame) override
 			{
 				Smash4AudioRollback::OnBeforeRestore(targetFrame);
+				Smash4Online::OnRollbackBeforeRestore(targetFrame);
 			}
 
 			void OnRollbackFrameBegin(int32_t frame, bool isResim) override
@@ -943,6 +944,7 @@ namespace Smash4Online
 			void OnRollbackConfirmedFrame(int32_t confirmedFrame) override
 			{
 				Smash4AudioRollback::OnConfirmedFrame(confirmedFrame);
+				Smash4Online::OnRollbackConfirmedFrame(confirmedFrame);
 			}
 
 			void CollectRollbackExcludedAudioRam(std::vector<std::pair<uint32_t, uint32_t>>& pageExcludedOut,

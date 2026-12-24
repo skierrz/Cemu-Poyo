@@ -9944,6 +9944,350 @@ namespace
 
 		std::printf("  [PASS] Suite 44: #87/#88 SaveData BaseSnapshot Preservation & #86 Room Menu Guards\n");
 	}
+
+	// Suite 45: Authentic Local "GAME!"/"TIME!" Match End, Zero Post-MatchResult Desync Detach,
+	//           and Competitive Smash 4 Timeout Rules (Ranked & Unranked, 1v1 & 2v2 Teams).
+	void TestV037MatchEndAuthenticGameTimeDetachAndCompetitiveTimeout()
+	{
+		using namespace smash4_online::match_end;
+
+		// 45a. Verify USA v304 hook table carries verified sig4 entries for onEnterResult,
+		//      NeedsSuddenDeath, and ComputeRankings.
+		bool foundOnEnterResult = false;
+		bool foundNeedsSuddenDeath = false;
+		bool foundComputeRankings = false;
+		for (const auto& h : Smash4Online::Addresses::kV304Hooks)
+		{
+			if (h.va == kVaMeleeSceneOnEnterResult)
+			{
+				BFG_CHECK(h.sig4 == kSigMeleeSceneOnEnterResult);
+				foundOnEnterResult = true;
+			}
+			else if (h.va == kVaMeleeRuleNeedsSuddenDeath)
+			{
+				BFG_CHECK(h.sig4 == kSigMeleeRuleNeedsSuddenDeath);
+				foundNeedsSuddenDeath = true;
+			}
+			else if (h.va == kVaMeleeRuleComputeRankings)
+			{
+				BFG_CHECK(h.sig4 == kSigMeleeRuleComputeRankings);
+				foundComputeRankings = true;
+			}
+		}
+		BFG_CHECK(foundOnEnterResult);
+		BFG_CHECK(foundNeedsSuddenDeath);
+		BFG_CHECK(foundComputeRankings);
+
+		// 45b. Speculative rollback protection, symmetric pre-xscene_result detach barrier
+		//      (eliminating post-MatchResult Vanilla desyncs when Peer A has autoSkip=true
+		//      and Peer B has autoSkip=false), and authentic post-detach "GAME!" / "TIME!"
+		//      completion driven by retail xscene_result.is_wipe_started() (+0x3EC/+0x3DC).
+		{
+			Smash4Online::MatchEndResultGateState peerA{};
+			Smash4Online::MatchEndResultGateState peerB{};
+
+			// Speculative FinalizeWinner on frame 1000 (confirmed 997) MUST NOT commit;
+			// rollback rewind to frame 998 cancels the unconfirmed candidate!
+			peerA.on_finalize_winner(1000, /*is_resimulating=*/false);
+			BFG_CHECK(!peerA.should_commit_match_result(997, false, true));
+			peerA.on_sim_frame_observed(998);
+			BFG_CHECK(!peerA.match_end_candidate_seen);
+
+			// Resimulation MUST NOT latch candidate or advance post-detach ticks.
+			peerA.on_finalize_winner(1005, /*is_resimulating=*/true);
+			BFG_CHECK(!peerA.match_end_candidate_seen);
+			peerA.on_finalize_winner(1005, /*is_resimulating=*/false);
+			BFG_CHECK(!peerA.should_commit_match_result(1004, false, true));
+			BFG_CHECK(peerA.should_commit_match_result(1005, false, true));
+			peerA.mark_match_result_committed();
+			BFG_CHECK(!peerA.should_commit_match_result(1010, false, true)); // idempotent
+
+			// Pre-detach barrier: Peer A (autoSkip=true) and Peer B (autoSkip=false) MUST
+			// hold updateResult & isResultFinished identically for frames 0..7 after onEnterResult!
+			peerA.on_enter_result(1030, false);
+			peerB.on_enter_result(1030, false);
+			for (int32_t d = 0; d < kResultDetachPeerAckBufferFrames; ++d)
+			{
+				const int32_t f = 1030 + d;
+				BFG_CHECK(peerA.on_update_result(true, false, true, false, false, f, f, true, true, false, false) ==
+				          Smash4Online::UpdateResultAction::kHoldForRollbackDetach);
+				BFG_CHECK(peerB.on_update_result(true, false, true, false, false, f, f, false, true, false, false) ==
+				          Smash4Online::UpdateResultAction::kHoldForRollbackDetach);
+				BFG_CHECK(peerA.on_is_result_finished(true, true, false, false, true, true, false, false) ==
+				          Smash4Online::IsResultFinishedAction::kReturnFalse);
+				BFG_CHECK(peerB.on_is_result_finished(true, true, false, false, false, true, false, false) ==
+				          Smash4Online::IsResultFinishedAction::kReturnFalse);
+			}
+			// At confirmed == anchor + 8: BOTH trigger detach and hold THAT frame so xscene_result
+			// NEVER loads until Rollback::IsActive() becomes false on the next frame!
+			BFG_CHECK(peerA.on_update_result(true, false, true, false, false, 1040, 1030 + kResultDetachPeerAckBufferFrames,
+			                                 true, true, false, false) ==
+			          Smash4Online::UpdateResultAction::kTriggerDetachAndHold);
+			BFG_CHECK(peerB.on_update_result(true, false, true, false, false, 1040, 1030 + kResultDetachPeerAckBufferFrames,
+			                                 false, true, false, false) ==
+			          Smash4Online::UpdateResultAction::kTriggerDetachAndHold);
+
+			// Post-detach: BOTH peers run retail MeleeScene::updateResult (0x02FBC9F8) so
+			// xscene_result.xtal invokes PlayEndBannerAndAnnouncer (0x02FD29C0) -> full
+			// authentic local "GAME!" / "TIME!" text, announcer narration, and slowdown!
+			for (uint32_t tick = 1u; tick <= 145u; ++tick)
+			{
+				const bool loaded = (tick >= 2u);
+				BFG_CHECK(peerA.on_update_result(false, false, true, false, false, 1040, 1040,
+				                                 true, true, false, loaded) ==
+				          Smash4Online::UpdateResultAction::kRunRetailResult);
+				BFG_CHECK(peerB.on_update_result(false, false, true, false, false, 1040, 1040,
+				                                 false, true, false, loaded) ==
+				          Smash4Online::UpdateResultAction::kRunRetailResult);
+				BFG_CHECK(peerA.on_is_result_finished(false, true, false, false, true, true, false, loaded) ==
+				          Smash4Online::IsResultFinishedAction::kReturnFalse);
+				BFG_CHECK(peerB.on_is_result_finished(false, true, false, false, false, true, false, loaded) ==
+				          Smash4Online::IsResultFinishedAction::kRunOriginal);
+			}
+			// Exact frame xscene_result.is_wipe_started() clears +0x3EC=0 and sets +0x3DC=1:
+			// autoSkip exits cleanly; non-autoSkip stays on native Results screen!
+			BFG_CHECK(peerA.on_is_result_finished(false, true, false, false, true, false, true, true) ==
+			          Smash4Online::IsResultFinishedAction::kReturnTrue);
+			BFG_CHECK(peerB.on_is_result_finished(false, true, false, false, false, false, true, true) ==
+			          Smash4Online::IsResultFinishedAction::kRunOriginal);
+
+			// Anti-softlock ceiling (300 ticks) & abort/salty-runback immediate exit.
+			Smash4Online::MatchEndResultGateState softlock{};
+			for (uint32_t t = 0u; t < kMaxPostDetachAutoSkipTicks; ++t)
+				(void)softlock.on_update_result(false, false, true, false, false, 100, 100, true, true, false, true);
+			BFG_CHECK(softlock.on_is_result_finished(false, true, false, false, true, true, false, true) ==
+			          Smash4Online::IsResultFinishedAction::kReturnTrue);
+
+			Smash4Online::MatchEndResultGateState abortGate{};
+			BFG_CHECK(abortGate.on_update_result(true, false, true, true, false, 500, 495, true, true, false, false) ==
+			          Smash4Online::UpdateResultAction::kSkipImmediate);
+			BFG_CHECK(abortGate.on_is_result_finished(true, true, true, false, true, true, false, false) ==
+			          Smash4Online::IsResultFinishedAction::kReturnTrue);
+		}
+
+		// 45c. Guest-RAM Competitive Smash 4 Timeout Roundtrip (all 3 branches + 2v2 Teams + hostile floats):
+		constexpr uint32_t kMockMrBase = 0x10475A18u;
+		constexpr uint32_t kMockFmPtrVa = 0x102F7024u;
+		constexpr uint32_t kMockFmBase = 0x102FA000u;
+		constexpr uint32_t kMockEntryBase = 0x102FB000u;
+		constexpr uint32_t kMockEntryStride = 0x1000u;
+		struct MockGuestRam
+		{
+			std::vector<uint8_t> mrBuf = std::vector<uint8_t>(0x12800u, 0u);
+			std::vector<uint8_t> fmBuf = std::vector<uint8_t>(0x100u, 0u);
+			std::array<std::vector<uint8_t>, 8> entryBufs{};
+			uint32_t fmPtrBe = kMockFmBase;
+
+			MockGuestRam()
+			{
+				for (auto& e : entryBufs)
+					e.assign(0x1000u, 0u);
+				for (uint8_t s = 0u; s < 8u; ++s)
+					writeBe32Raw(fmBuf.data() + kFighterManagerEntriesOff + s * 4u, kMockEntryBase + s * kMockEntryStride);
+			}
+
+			static void writeBe16Raw(uint8_t* p, uint16_t v) noexcept
+			{
+				p[0] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+				p[1] = static_cast<uint8_t>(v & 0xFFu);
+			}
+			static void writeBe32Raw(uint8_t* p, uint32_t v) noexcept
+			{
+				p[0] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+				p[1] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+				p[2] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+				p[3] = static_cast<uint8_t>(v & 0xFFu);
+			}
+			static void writeBeF32Raw(uint8_t* p, float f) noexcept
+			{
+				uint32_t bits = 0u;
+				std::memcpy(&bits, &f, sizeof(bits));
+				writeBe32Raw(p, bits);
+			}
+
+			bool is_accessible(uint32_t va, size_t size) const noexcept
+			{
+				if (va == kMockFmPtrVa && size == 4u) return true;
+				if (va >= kMockMrBase && va + size <= kMockMrBase + mrBuf.size()) return true;
+				if (va >= kMockFmBase && va + size <= kMockFmBase + fmBuf.size()) return true;
+				for (uint8_t s = 0u; s < 8u; ++s)
+				{
+					const uint32_t eb = kMockEntryBase + s * kMockEntryStride;
+					if (va >= eb && va + size <= eb + entryBufs[s].size()) return true;
+				}
+				return false;
+			}
+			const uint8_t* ptr(uint32_t va) const noexcept
+			{
+				if (va >= kMockMrBase && va < kMockMrBase + mrBuf.size()) return mrBuf.data() + (va - kMockMrBase);
+				if (va >= kMockFmBase && va < kMockFmBase + fmBuf.size()) return fmBuf.data() + (va - kMockFmBase);
+				for (uint8_t s = 0u; s < 8u; ++s)
+				{
+					const uint32_t eb = kMockEntryBase + s * kMockEntryStride;
+					if (va >= eb && va < eb + entryBufs[s].size()) return entryBufs[s].data() + (va - eb);
+				}
+				return nullptr;
+			}
+			uint8_t read_u8(uint32_t va) const noexcept
+			{
+				const uint8_t* p = ptr(va);
+				return p ? *p : 0u;
+			}
+			uint16_t read_be16(uint32_t va) const noexcept
+			{
+				const uint8_t* p = ptr(va);
+				return p ? static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8u) | p[1]) : 0u;
+			}
+			uint32_t read_be32(uint32_t va) const noexcept
+			{
+				if (va == kMockFmPtrVa) return fmPtrBe;
+				const uint8_t* p = ptr(va);
+				if (!p) return 0u;
+				return (static_cast<uint32_t>(p[0]) << 24u) | (static_cast<uint32_t>(p[1]) << 16u) |
+				       (static_cast<uint32_t>(p[2]) << 8u) | p[3];
+			}
+			void write_u8(uint32_t va, uint8_t v) noexcept
+			{
+				if (va >= kMockMrBase && va < kMockMrBase + mrBuf.size())
+					mrBuf[va - kMockMrBase] = v;
+			}
+
+			void seedPlayer(uint8_t s, uint8_t kind, uint8_t team, uint16_t stocks, uint8_t rank,
+			                uint32_t elimFrame, float dmg, bool useAlt = false)
+			{
+				const uint32_t off = kMatchResultPlayersOff + static_cast<uint32_t>(s) * kMatchResultPlayerStride;
+				mrBuf[off + kMatchResultPlayerKindOff] = kind;
+				mrBuf[off + kMatchResultPlayerTeamIdOff] = team;
+				writeBe16Raw(mrBuf.data() + off + kMatchResultPlayerStocksBe16Off, stocks);
+				mrBuf[off + kMatchResultPlayerPrimaryRankOff] = rank;
+				mrBuf[off + kMatchResultPlayerDisplayRankOff] = rank;
+				writeBe32Raw(mrBuf.data() + off + kMatchResultPlayerElimFrameOff, elimFrame);
+				entryBufs[s][kFighterEntryUseAltDamageFlagOff] = useAlt ? 1u : 0u;
+				writeBeF32Raw(entryBufs[s].data() + (useAlt ? kFighterEntryAltDamageOff : kFighterEntryDamageOff), dmg);
+			}
+		};
+
+		// Branch 1: Stocks unequal (2 stocks @ 150% vs 1 stock @ 0%) -> higher stocks wins untouched.
+		{
+			MockGuestRam ram;
+			ram.mrBuf[kMatchResultRuleModeOff] = kRuleModeStock;
+			ram.mrBuf[kMatchResultIsTeamOff] = 0u;
+			ram.mrBuf[kMatchResultNumWinnersOff] = 1u;
+			ram.mrBuf[kMatchResultEndReasonOff] = kEndReasonTimeUp;
+			for (uint8_t s = 0u; s < 8u; ++s)
+				ram.seedPlayer(s, (s < 2u) ? 0u : kPlayerKindInactive, 0u, (s == 0u) ? 2u : ((s == 1u) ? 1u : 0u),
+				               (s == 0u) ? 0u : ((s == 1u) ? 1u : 7u), 0u, (s == 0u) ? 150.0f : 0.0f);
+			CompetitiveTimeoutInput in{};
+			BFG_CHECK(read_competitive_timeout_input_from_guest(ram, true, CompetitiveTiePolicy::kRecordExactTie, in));
+			const auto res = resolve_competitive_timeout(in);
+			BFG_CHECK(res.outcome == TimeoutTieOutcome::kSingleWinnerAlreadyDecided);
+			BFG_CHECK(!res.should_mutate_match_result);
+			BFG_CHECK(res.winner_slot == 0u);
+		}
+
+		// Branch 2: Stocks tied (1 vs 1), lower displayed integer % wins (P0=78.4% vs P1=33.9% alt-flag) -> P1 wins!
+		{
+			MockGuestRam ram;
+			ram.mrBuf[kMatchResultRuleModeOff] = kRuleModeStock;
+			ram.mrBuf[kMatchResultIsTeamOff] = 0u;
+			ram.mrBuf[kMatchResultNumWinnersOff] = 2u;
+			ram.mrBuf[kMatchResultEndReasonOff] = kEndReasonTimeUp;
+			for (uint8_t s = 0u; s < 8u; ++s)
+				ram.seedPlayer(s, (s < 2u) ? 0u : kPlayerKindInactive, 0u, (s < 2u) ? 1u : 0u,
+				               (s < 2u) ? 0u : 7u, 0u, (s == 0u) ? 78.4f : ((s == 1u) ? 33.9f : 0.0f), (s == 1u));
+			CompetitiveTimeoutInput in{};
+			BFG_CHECK(read_competitive_timeout_input_from_guest(ram, true, CompetitiveTiePolicy::kRecordExactTie, in));
+			const auto res = resolve_competitive_timeout(in);
+			BFG_CHECK(res.outcome == TimeoutTieOutcome::kResolvedByLowerDamagePct);
+			BFG_CHECK(res.should_mutate_match_result);
+			BFG_CHECK(res.winner_slot == 1u);
+			apply_competitive_timeout_resolution_to_guest(ram, in, res);
+			BFG_CHECK(ram.mrBuf[kMatchResultNumWinnersOff] == 1u);
+			BFG_CHECK(ram.mrBuf[kMatchResultWinnerSlotsOff] == 1u);
+			BFG_CHECK(ram.mrBuf[kMatchResultPlayersOff + kMatchResultPlayerPrimaryRankOff] == 1u);
+			BFG_CHECK(ram.mrBuf[kMatchResultPlayersOff + kMatchResultPlayerStride + kMatchResultPlayerPrimaryRankOff] == 0u);
+			BFG_CHECK(!should_suppress_sudden_death(true, true, false, false, ram.mrBuf[kMatchResultNumWinnersOff], 0u));
+		}
+
+		// Branch 3a: Exact tie (1 stock @ 41.2% vs 1 stock @ 41.9% -> both 41% HUD) -> suppress 300% SD!
+		{
+			MockGuestRam ram;
+			ram.mrBuf[kMatchResultRuleModeOff] = kRuleModeStock;
+			ram.mrBuf[kMatchResultIsTeamOff] = 0u;
+			ram.mrBuf[kMatchResultNumWinnersOff] = 2u;
+			ram.mrBuf[kMatchResultEndReasonOff] = kEndReasonTimeUp;
+			for (uint8_t s = 0u; s < 8u; ++s)
+				ram.seedPlayer(s, (s < 2u) ? 0u : kPlayerKindInactive, 0u, (s < 2u) ? 1u : 0u,
+				               (s < 2u) ? 0u : 7u, 0u, (s == 0u) ? 41.2f : 41.9f);
+			CompetitiveTimeoutInput in{};
+			BFG_CHECK(read_competitive_timeout_input_from_guest(ram, true, CompetitiveTiePolicy::kRecordExactTie, in));
+			const auto res = resolve_competitive_timeout(in);
+			BFG_CHECK(res.outcome == TimeoutTieOutcome::kExactTie);
+			BFG_CHECK(res.is_exact_tie);
+			BFG_CHECK(res.should_suppress_sudden_death);
+			BFG_CHECK(!res.should_mutate_match_result);
+			BFG_CHECK(should_suppress_sudden_death(true, true, false, false, 2u, 0u, CompetitiveTiePolicy::kRecordExactTie));
+			BFG_CHECK(!should_suppress_sudden_death(true, true, false, false, 2u, 0u, CompetitiveTiePolicy::kCustomSuddenDeathExtension));
+		}
+
+		// Branch 3b: Simultaneous last-stock KO (elimFrame != 0 -> 0 stocks) -> exact tie (ignores dead %)
+		{
+			MockGuestRam ram;
+			ram.mrBuf[kMatchResultRuleModeOff] = kRuleModeStock;
+			ram.mrBuf[kMatchResultIsTeamOff] = 0u;
+			ram.mrBuf[kMatchResultNumWinnersOff] = 2u;
+			ram.mrBuf[kMatchResultEndReasonOff] = kEndReasonGame;
+			for (uint8_t s = 0u; s < 8u; ++s)
+				ram.seedPlayer(s, (s < 2u) ? 0u : kPlayerKindInactive, 0u, 1u,
+				               (s < 2u) ? 0u : 7u, /*elimFrame=*/5400u, (s == 0u) ? 5.0f : 199.0f);
+			CompetitiveTimeoutInput in{};
+			BFG_CHECK(read_competitive_timeout_input_from_guest(ram, true, CompetitiveTiePolicy::kRecordExactTie, in));
+			const auto res = resolve_competitive_timeout(in);
+			BFG_CHECK(res.outcome == TimeoutTieOutcome::kExactTie);
+			BFG_CHECK(res.should_suppress_sudden_death);
+		}
+
+		// 2v2 Teams guest-memory roundtrip: tied team stocks, lower living team % sum wins!
+		{
+			MockGuestRam ram;
+			ram.mrBuf[kMatchResultRuleModeOff] = kRuleModeStock;
+			ram.mrBuf[kMatchResultIsTeamOff] = 1u;
+			ram.mrBuf[kMatchResultNumWinningTeamsOff] = 2u;
+			ram.mrBuf[kMatchResultEndReasonOff] = kEndReasonTimeUp;
+			for (uint8_t t = 0u; t < 4u; ++t)
+			{
+				const uint32_t toff = kMatchResultTeamsOff + static_cast<uint32_t>(t) * kMatchResultTeamStride;
+				ram.mrBuf[toff + kMatchResultTeamActiveOff] = (t < 2u) ? 1u : 0u;
+				ram.mrBuf[toff + kMatchResultTeamPrimaryRankOff] = (t < 2u) ? 0u : 3u;
+				ram.mrBuf[toff + kMatchResultTeamDisplayRankOff] = (t < 2u) ? 0u : 3u;
+			}
+			for (uint8_t s = 0u; s < 8u; ++s)
+				ram.seedPlayer(s, kPlayerKindInactive, 0u, 0u, 7u, 0u, 0.0f);
+			ram.seedPlayer(0u, 0u, 0u, 1u, 0u, 0u, 80.0f);
+			ram.seedPlayer(1u, 0u, 0u, 0u, 0u, 4000u, 999.0f); // dead teammate excluded
+			ram.seedPlayer(2u, 0u, 1u, 1u, 0u, 0u, 55.0f);
+			ram.seedPlayer(3u, 0u, 1u, 0u, 0u, 3500u, 0.0f);
+			CompetitiveTimeoutInput in{};
+			BFG_CHECK(read_competitive_timeout_input_from_guest(ram, true, CompetitiveTiePolicy::kRecordExactTie, in));
+			const auto res = resolve_competitive_timeout(in);
+			BFG_CHECK(res.outcome == TimeoutTieOutcome::kResolvedByLowerDamagePct);
+			BFG_CHECK(res.winner_team == 1u);
+			apply_competitive_timeout_resolution_to_guest(ram, in, res);
+			BFG_CHECK(ram.mrBuf[kMatchResultNumWinningTeamsOff] == 1u);
+			BFG_CHECK(ram.mrBuf[kMatchResultWinnerTeamsOff] == 1u);
+			BFG_CHECK(ram.mrBuf[kMatchResultTeamsOff + kMatchResultTeamPrimaryRankOff] == 1u);
+			BFG_CHECK(ram.mrBuf[kMatchResultTeamsOff + kMatchResultTeamStride + kMatchResultTeamPrimaryRankOff] == 0u);
+		}
+
+		// Hostile floats (NaN/Inf/-Inf/neg/huge) never UB or distort tiebreaks.
+		BFG_CHECK(sanitize_displayed_damage_pct(std::numeric_limits<float>::quiet_NaN()) == 0u);
+		BFG_CHECK(sanitize_displayed_damage_pct(std::numeric_limits<float>::infinity()) == 0u);
+		BFG_CHECK(sanitize_displayed_damage_pct(-std::numeric_limits<float>::infinity()) == 0u);
+		BFG_CHECK(sanitize_displayed_damage_pct(-99.0f) == 0u);
+		BFG_CHECK(sanitize_displayed_damage_pct(1e38f) == 999u);
+
+		std::printf("  [PASS] Suite 45: Authentic \"GAME!\"/\"TIME!\" Match End, Zero Post-MatchResult Desync Detach & Competitive Timeout Rules\n");
+	}
 } // namespace
 
 int main()
@@ -10079,10 +10423,13 @@ int main()
 		std::printf("[43/44] TestV037MiiHudBakeWindowAndS4cpMiiSyncParity...\n");
 		std::fflush(stdout);
 		TestV037MiiHudBakeWindowAndS4cpMiiSyncParity();
-		std::printf("[44/44] TestV037SaveDataBaseRestorePreservationAndRoomMenuGuards...\n");
+		std::printf("[44/45] TestV037SaveDataBaseRestorePreservationAndRoomMenuGuards...\n");
 		std::fflush(stdout);
 		TestV037SaveDataBaseRestorePreservationAndRoomMenuGuards();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 44 SUITES PASSED\n");
+		std::printf("[45/45] TestV037MatchEndAuthenticGameTimeDetachAndCompetitiveTimeout...\n");
+		std::fflush(stdout);
+		TestV037MatchEndAuthenticGameTimeDetachAndCompetitiveTimeout();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 45 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)
