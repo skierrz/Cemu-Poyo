@@ -2452,6 +2452,60 @@ namespace Smash4Online
 				return val;
 			return true;
 		}
+
+		// Preserves Smash 4's live in-RAM SaveData (system_data.bin + adjacent account_data.bin +
+		// GuestMiiManager SaveData Mii slots) across Rollback::RestoreBaseSnapshot() so any
+		// nametag/control profile, custom Mii, option, or My Music edit created after BaseSnapshot
+		// capture is never rewound in RAM or deleted on disk auto-save.
+		bool RestoreBaseSnapshotPreservingSaveData(int32_t& coreIndex)
+		{
+			auto readGuestBe32 = [](uint32_t va, uint32_t& out) noexcept -> bool {
+				if (va < 0x10000000u || !memory_isAddressRangeAccessible(va, 4u))
+					return false;
+				out = ReadBE32(va);
+				return true;
+			};
+			auto readGuestBytes = [](uint32_t va, uint8_t* dst, size_t len) noexcept -> bool {
+				if (!dst || len == 0u || va < 0x10000000u ||
+				    !memory_isAddressRangeAccessible(va, static_cast<uint32_t>(len)))
+					return false;
+				std::memcpy(dst, memory_getPointerFromVirtualOffset(va), len);
+				return true;
+			};
+			auto writeGuestBytes = [](uint32_t va, const uint8_t* src, size_t len) noexcept -> bool {
+				if (!src || len == 0u || va < 0x10000000u ||
+				    !memory_isAddressRangeAccessible(va, static_cast<uint32_t>(len)))
+					return false;
+				uint8_t* dst = memory_getPointerFromVirtualOffset(va);
+				Rollback::EnsureWritable(dst, len);
+				std::memcpy(dst, src, len);
+				return true;
+			};
+
+			ForGloryOnline::Hygiene::LiveSaveDataPreservationSnapshot saveSnap{};
+			const bool capturedSave = ForGloryOnline::Hygiene::CaptureLiveSaveDataBeforeBaseRestore(
+				saveSnap, readGuestBe32, readGuestBytes);
+
+			if (!Rollback::RestoreBaseSnapshot(coreIndex))
+				return false;
+
+			if (capturedSave)
+			{
+				const auto res = ForGloryOnline::Hygiene::RestoreLiveSaveDataAfterBaseRestore(
+					saveSnap, readGuestBe32, readGuestBytes, writeGuestBytes);
+				if (res.systemDataChanged || res.restoredAccountData || res.restoredGuestMiiSlots)
+				{
+					cemuLog_log(LogType::Force,
+						"[Smash4Online] Preserved live SaveData across BaseSnapshot restore (sys={} profiles={} miis={} acc={} gmSlots={})",
+						res.restoredSystemData ? 1 : 0,
+						res.profilesChanged ? 1 : 0,
+						res.miiTableChanged ? 1 : 0,
+						res.restoredAccountData ? 1 : 0,
+						res.restoredGuestMiiSlots ? 1 : 0);
+				}
+			}
+			return true;
+		}
 	} // namespace Detail
 
 	void SetAutoSkipResults(bool enabled)
@@ -2537,7 +2591,7 @@ namespace Smash4Online
 			g_practiceFighterActivated.store(false, std::memory_order_release);
 			g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 			g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
-			if (!Rollback::RestoreBaseSnapshot(ci))
+			if (!RestoreBaseSnapshotPreservingSaveData(ci))
 			{
 				g_inPracticeQueue.store(false, std::memory_order_release);
 				return false;
@@ -3071,9 +3125,15 @@ namespace Smash4Online
 				(room.launcherJoinSeq != g_lastLauncherJoinSeq) ||
 				(room.launcherCreateSeq != g_lastLauncherCreateSeq) ||
 				(room.launcherDirectSeq != g_lastLauncherDirectSeq);
-			if (IsForGloryMode() && pendingLauncherBootIpc && !onCss &&
-			    !g_bootJoinCurtainActive.load(std::memory_order_acquire) &&
-			    !g_inMeleeScene.load(std::memory_order_acquire))
+			if (ShouldArmPendingLauncherBootCurtain(
+			        IsForGloryMode(),
+			        pendingLauncherBootIpc,
+			        onCss,
+			        g_inMeleeScene.load(std::memory_order_acquire),
+			        fgReadyForLauncherTransition,
+			        g_bootToOnlinePending.load(std::memory_order_acquire),
+			        curScene) &&
+			    !g_bootJoinCurtainActive.load(std::memory_order_acquire))
 			{
 				const char* lbl = "Entering Online CSS...";
 				if (room.launcherJoinSeq != g_lastLauncherJoinSeq)
@@ -3110,6 +3170,9 @@ namespace Smash4Online
 					const bool isJoinReq = (room.launcherJoinSeq != g_lastLauncherJoinSeq);
 					g_lastLauncherJoinSeq = room.launcherJoinSeq;
 					g_lastLauncherCreateSeq = room.launcherCreateSeq;
+					cemuLog_log(LogType::Force,
+						"[Smash4OnlineUI] Launcher {} handoff (code='{}') -> arming Online Room CSS (curScene='{}')",
+						isJoinReq ? "join_room" : "create_room", room.code, curScene);
 					ArmBootJoinCurtain(isJoinReq ? "Joining Room..." : "Creating Room...");
 					g_btn08Widget.store(0u, std::memory_order_release);
 					{
@@ -4126,7 +4189,7 @@ namespace Smash4Online
 					nextGameNum, nextSetup.matchSeed, true);
 			}
 #endif
-			if (Rollback::RestoreBaseSnapshot(coreIndex))
+			if (RestoreBaseSnapshotPreservingSaveData(coreIndex))
 			{
 				{
 					std::lock_guard lk(g_mtx);

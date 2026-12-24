@@ -76,7 +76,8 @@ namespace Smash4Online::Detail
 			        Rollback::GetBootSwapCount(),
 			        hasPendingReplace,
 			        g_pendingMenuSeqToCss.load(std::memory_order_acquire),
-			        g_pendingMenuViewExit.load(std::memory_order_acquire)))
+			        g_pendingMenuViewExit.load(std::memory_order_acquire),
+			        g_inMeleeScene.load(std::memory_order_acquire)))
 			{
 				g_currentScene = "MenuButtonSequenceScene";
 			}

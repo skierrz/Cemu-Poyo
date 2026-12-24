@@ -2309,9 +2309,11 @@ namespace Smash4Online
 		uint64_t bootFrameNow,
 		bool hasPendingReplace,
 		bool pendingMenuSeqToCss,
-		bool pendingMenuViewExit) noexcept
+		bool pendingMenuViewExit,
+		bool inMeleeScene = false) noexcept
 	{
-		if (!wasOnCss)
+		(void)wasOnCss;
+		if (inMeleeScene)
 			return false;
 		if (IsOnlineCssEntryTransitionGuarded(
 		        lc, bootFrameNow, hasPendingReplace, pendingMenuSeqToCss, pendingMenuViewExit))
@@ -2323,6 +2325,29 @@ namespace Smash4Online
 		if (hasCssBaseFinalizeHook && onCssLive)
 			return false;
 		return true;
+	}
+
+	// Only arm the dark transition curtain for a pending launcher IPC when the transition
+	// can actually dispatch now (fgReadyForLauncherTransition) or during cold boot, so a
+	// launcher room/queue request arriving on an unready sub-scene never blacks out the screen.
+	inline bool ShouldArmPendingLauncherBootCurtain(
+		bool isForGloryMode,
+		bool pendingLauncherIpc,
+		bool onCss,
+		bool inMeleeScene,
+		bool fgReadyForLauncherTransition,
+		bool bootToOnlinePending,
+		std::string_view curScene) noexcept
+	{
+		if (!isForGloryMode || !pendingLauncherIpc || onCss || inMeleeScene)
+			return false;
+		if (fgReadyForLauncherTransition)
+			return true;
+		if (bootToOnlinePending || curScene.empty())
+			return true;
+		return curScene.rfind("Boot", 0u) == 0u ||
+		       curScene == "MenuSequenceScene" ||
+		       curScene == "MeleeLocalSequenceScene";
 	}
 
 	inline constexpr bool ShouldRunOnlineCssExitOnMenuReturn(

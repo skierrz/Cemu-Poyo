@@ -9712,6 +9712,238 @@ namespace
 
 		std::printf("  [PASS] Suite 43: #93 Mii Offscreen Bake Window, RTT Filter & S4CP Peer Mii Sync Parity\n");
 	}
+
+	// Suite 44: #87/#88/#85 Live SaveData preservation across BaseSnapshot restore
+	//           + #86 Main-Menu stale scene recovery & non-stalling launcher curtain guards.
+	void TestV037SaveDataBaseRestorePreservationAndRoomMenuGuards()
+	{
+		using namespace ForGloryOnline::Hygiene;
+		using namespace Smash4Online;
+
+		// 44a. Synthetic Wii U guest memory backing SaveManager + system_data.bin + account_data.bin
+		//      + GuestMiiManager SaveData slots (slots 9..107), reproducing exact #87/#88 timeline:
+		//      BaseSnapshot captured BEFORE user created "angelic." profile in Controls,
+		//      then RestoreBaseSnapshot runs before Game 1.
+		constexpr uint32_t kSaveMgrVa = 0x12000000u;
+		constexpr uint32_t kSysBufVa = 0x30000000u;
+		constexpr uint32_t kMiiMgrVa = 0x12000100u;
+		constexpr uint32_t kMiiInnerVa = 0x12000200u;
+		constexpr uint32_t kMiiBufVa = 0x31000000u;
+		constexpr uint32_t kMiiMaxSlots = 108u; // 9 built-in + 99 SaveData slots
+		constexpr uint32_t kNameTagEntryStride = 0x4100u;
+		constexpr uint32_t kNameTagKeyConfigOff = 0x40B8u;
+
+		auto writeBe32 = [](std::vector<uint8_t>& buf, size_t off, uint32_t v) {
+			buf[off + 0u] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+			buf[off + 1u] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+			buf[off + 2u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+			buf[off + 3u] = static_cast<uint8_t>(v & 0xFFu);
+		};
+		auto writeUtf16BeTag = [](std::vector<uint8_t>& sys, uint8_t slotIdx, std::string_view ascii) {
+			const size_t base = static_cast<size_t>(kSaveProfilesOff) + static_cast<size_t>(slotIdx) * kNameTagEntryStride;
+			std::memset(sys.data() + base, 0, 22u);
+			for (size_t i = 0u; i < ascii.size() && i < 10u; ++i)
+			{
+				sys[base + i * 2u] = 0u;
+				sys[base + i * 2u + 1u] = static_cast<uint8_t>(ascii[i]);
+			}
+		};
+		auto decodeAsciiTag = [](const std::vector<uint8_t>& sys, uint8_t slotIdx) -> std::string {
+			const size_t base = static_cast<size_t>(kSaveProfilesOff) + static_cast<size_t>(slotIdx) * kNameTagEntryStride;
+			std::string out;
+			for (size_t i = 0u; i < 10u; ++i)
+			{
+				const uint16_t ch = static_cast<uint16_t>((uint16_t{sys[base + i * 2u]} << 8u) | sys[base + i * 2u + 1u]);
+				if (ch == 0u)
+					break;
+				out.push_back(static_cast<char>(ch & 0x7Fu));
+			}
+			return out;
+		};
+
+		// Build contiguous live SaveData block (system_data.bin + 8B pad + account_data.bin).
+		const size_t saveBlockBytes = static_cast<size_t>(kSaveAccountDataOff) + static_cast<size_t>(kSaveAccountDataSize);
+		std::vector<uint8_t> baseSaveBlock(saveBlockBytes, 0u);
+		writeBe32(baseSaveBlock, 0x00u, kSaveSystemDataSize);
+		writeBe32(baseSaveBlock, 0x04u, kSaveFormatVersion);
+		writeBe32(baseSaveBlock, kSaveAccountDataOff + 0x00u, kSaveAccountDataSize);
+		writeBe32(baseSaveBlock, kSaveAccountDataOff + 0x04u, kSaveFormatVersion);
+		// Pre-existing profile at slot 1 ("OLD") at BaseSnapshot time; slot 0 is empty.
+		writeUtf16BeTag(baseSaveBlock, 1u, "OLD");
+
+		std::vector<uint8_t> baseMiiBuf(static_cast<size_t>(kMiiMaxSlots) * kGuestMiiFflSize, 0u);
+
+		// Live guest memory starts as BaseSnapshot, then user creates "angelic." + custom KeyConfig,
+		// edits My Music, edits audio volume, updates account_data.bin, and creates a custom Mii Fighter.
+		std::vector<uint8_t> liveSaveBlock = baseSaveBlock;
+		std::vector<uint8_t> liveMiiBuf = baseMiiBuf;
+
+		writeUtf16BeTag(liveSaveBlock, 0u, "angelic.");
+		std::array<uint8_t, 60> angelicKc{};
+		for (size_t i = 0u; i < angelicKc.size(); ++i)
+			angelicKc[i] = static_cast<uint8_t>(0x30u + i);
+		std::memcpy(liveSaveBlock.data() + kSaveProfilesOff + kNameTagKeyConfigOff, angelicKc.data(), 60u);
+		liveSaveBlock[0x001068u] = 0x5Au;                     // user options / volume
+		liveSaveBlock[0x281070u] = 0x64u;                     // My Music slider
+		liveSaveBlock[kSaveMiiTableOff + 0xB0u] = 0x01u;      // custom Mii slot 0 occupied
+		liveSaveBlock[kSaveAccountDataOff + 0x20u] = 0x90u;   // account_data flag
+		liveMiiBuf[kGuestMiiSaveSlotBase * kGuestMiiFflSize + 5u] = 0xA5u;
+
+		uint32_t curSaveMgrPtr = kSaveMgrVa;
+		uint32_t curSysBufPtr = kSysBufVa;
+		uint32_t curMiiMgrPtr = kMiiMgrVa;
+		uint32_t curMiiInnerPtr = kMiiInnerVa;
+		uint32_t curMiiBufPtr = kMiiBufVa;
+		uint32_t curMiiMaxSlots = kMiiMaxSlots;
+		size_t writeCount = 0u;
+
+		auto readBe32 = [&](uint32_t va, uint32_t& out) noexcept -> bool {
+			if (va == kSaveDataManagerPtrVa) { out = curSaveMgrPtr; return true; }
+			if (va == kSaveMgrVa) { out = curSysBufPtr; return true; }
+			if (va == kGuestMiiManagerPtrVa) { out = curMiiMgrPtr; return true; }
+			if (va == kMiiMgrVa) { out = curMiiInnerPtr; return true; }
+			if (va == kMiiInnerVa + 0x10u) { out = curMiiBufPtr; return true; }
+			if (va == kMiiInnerVa + 0x74u) { out = curMiiMaxSlots; return true; }
+			return false;
+		};
+		auto readBytes = [&](uint32_t va, uint8_t* dst, size_t len) noexcept -> bool {
+			if (va >= kSysBufVa && va + len <= kSysBufVa + liveSaveBlock.size())
+			{
+				std::memcpy(dst, liveSaveBlock.data() + (va - kSysBufVa), len);
+				return true;
+			}
+			if (va >= kMiiBufVa && va + len <= kMiiBufVa + liveMiiBuf.size())
+			{
+				std::memcpy(dst, liveMiiBuf.data() + (va - kMiiBufVa), len);
+				return true;
+			}
+			return false;
+		};
+		auto writeBytes = [&](uint32_t va, const uint8_t* src, size_t len) noexcept -> bool {
+			++writeCount;
+			if (va >= kSysBufVa && va + len <= kSysBufVa + liveSaveBlock.size())
+			{
+				std::memcpy(liveSaveBlock.data() + (va - kSysBufVa), src, len);
+				return true;
+			}
+			if (va >= kMiiBufVa && va + len <= kMiiBufVa + liveMiiBuf.size())
+			{
+				std::memcpy(liveMiiBuf.data() + (va - kMiiBufVa), src, len);
+				return true;
+			}
+			return false;
+		};
+
+		// Capture live SaveData BEFORE BaseSnapshot restore.
+		LiveSaveDataPreservationSnapshot snap{};
+		BFG_CHECK(CaptureLiveSaveDataBeforeBaseRestore(snap, readBe32, readBytes));
+		BFG_CHECK(snap.IsValid());
+		BFG_CHECK(snap.hasAccountData);
+		BFG_CHECK(snap.guestMiiSlotCount == kGuestMiiSaveSlotMaxCount);
+
+		// Simulate Rollback::RestoreBaseSnapshot overwriting guest RAM with stale snapshot!
+		liveSaveBlock = baseSaveBlock;
+		liveMiiBuf = baseMiiBuf;
+		// Verify stale BaseSnapshot indeed wiped "angelic." from guest RAM before preservation runs:
+		BFG_CHECK(decodeAsciiTag(liveSaveBlock, 0u).empty());
+
+		// Restore preserved live SaveData right after BaseSnapshot restore:
+		const auto res = RestoreLiveSaveDataAfterBaseRestore(snap, readBe32, readBytes, writeBytes);
+		BFG_CHECK(res.systemDataChanged);
+		BFG_CHECK(res.profilesChanged);
+		BFG_CHECK(res.miiTableChanged);
+		BFG_CHECK(res.restoredSystemData);
+		BFG_CHECK(res.restoredAccountData);
+		BFG_CHECK(res.restoredGuestMiiSlots);
+		BFG_CHECK(decodeAsciiTag(liveSaveBlock, 0u) == "angelic.");
+		BFG_CHECK(std::memcmp(liveSaveBlock.data() + kSaveProfilesOff + kNameTagKeyConfigOff, angelicKc.data(), 60u) == 0);
+		BFG_CHECK(liveSaveBlock[0x001068u] == 0x5Au);
+		BFG_CHECK(liveSaveBlock[0x281070u] == 0x64u);
+		BFG_CHECK(liveSaveBlock[kSaveMiiTableOff + 0xB0u] == 0x01u);
+		BFG_CHECK(liveSaveBlock[kSaveAccountDataOff + 0x20u] == 0x90u);
+		BFG_CHECK(liveMiiBuf[kGuestMiiSaveSlotBase * kGuestMiiFflSize + 5u] == 0xA5u);
+
+		// Verify post-G1 stay-paired PushCSS SyncCssNameTagFrame finds "angelic." + 60B KeyConfig intact!
+		RememberedNameTagState rem{};
+		rem.idx = 0u;
+		rem.hasKeyConfig = true;
+		rem.keyConfig = angelicKc;
+		rem.nameTag = "angelic.";
+		rem.restoredThisCssVisit = false;
+		uint8_t postGameSlotTagIdx = kNoNameTagIdx;
+		auto lookupPreserved = [&](uint8_t prefIdx, const std::string& expName,
+		                           uint8_t& outIdx, std::array<uint8_t, 60>& outKc, std::string& outTag) noexcept -> bool {
+			if (prefIdx >= kNoNameTagIdx)
+				return false;
+			const std::string t = decodeAsciiTag(liveSaveBlock, prefIdx);
+			if (t.empty() || (!expName.empty() && t != expName))
+				return false;
+			outIdx = prefIdx;
+			std::memcpy(outKc.data(),
+			            liveSaveBlock.data() + kSaveProfilesOff + static_cast<size_t>(prefIdx) * kNameTagEntryStride + kNameTagKeyConfigOff,
+			            60u);
+			outTag = t;
+			return true;
+		};
+		BFG_CHECK(SyncCssNameTagFrame(postGameSlotTagIdx, 2u, rem, false, lookupPreserved));
+		BFG_CHECK(postGameSlotTagIdx == 0u);
+		BFG_CHECK(rem.hasKeyConfig);
+		BFG_CHECK(rem.nameTag == "angelic.");
+		BFG_CHECK(rem.keyConfig == angelicKc);
+
+		// 44b. Unchanged BaseSnapshot restore performs ZERO guest RAM writes (no-op fast path).
+		writeCount = 0u;
+		const auto noopRes = RestoreLiveSaveDataAfterBaseRestore(snap, readBe32, readBytes, writeBytes);
+		BFG_CHECK(!noopRes.systemDataChanged);
+		BFG_CHECK(!noopRes.profilesChanged);
+		BFG_CHECK(!noopRes.restoredSystemData);
+		BFG_CHECK(writeCount == 0u);
+
+		// 44c. Fail-closed guards: mismatched post sysBufVa or corrupt header writes ZERO bytes.
+		curSysBufPtr = kSysBufVa + 0x1000u;
+		const auto mismatchRes = RestoreLiveSaveDataAfterBaseRestore(snap, readBe32, readBytes, writeBytes);
+		BFG_CHECK(!mismatchRes.restoredSystemData);
+		BFG_CHECK(writeCount == 0u);
+		curSysBufPtr = kSysBufVa;
+
+		writeBe32(liveSaveBlock, 0x04u, 0xDEADBEEFu); // corrupt format version
+		LiveSaveDataPreservationSnapshot badSnap{};
+		BFG_CHECK(!CaptureLiveSaveDataBeforeBaseRestore(badSnap, readBe32, readBytes));
+		const auto badPostRes = RestoreLiveSaveDataAfterBaseRestore(snap, readBe32, readBytes, writeBytes);
+		BFG_CHECK(!badPostRes.restoredSystemData);
+		BFG_CHECK(writeCount == 0u);
+
+		// 44d. #86 Main-Menu stale scene recovery after popScene when wasOnCss == false:
+		//      Once Go Back (Hold) finishes CSS exit (wasOnCss -> false), returning from any
+		//      sub-scene to MenuButtonSequenceScene via popScene MUST recover g_currentScene so
+		//      launcher create_room/join_room immediately transitions instead of stalling!
+		OnlineCssEntryLifecycle lc{};
+		lc.ArmEntry(100u);
+		lc.OnMenuSeqExecuteTransitionMode35(110u);
+		lc.OnCssUpdateLive(25u);
+		lc.OnCssExitCommitted();
+		lc.OnCssFinalize();
+		lc.OnMenuExitCompleted();
+		// wasOnCss == false, idle on MenuButtonSequenceScene -> MUST recover scene name!
+		BFG_CHECK(ShouldMenuBtnSeqMarkMenuScene(false, false, true, lc, 300u, false, false, false, false));
+		// Still blocked while inMeleeScene, onCssLive, or guarded mode=35 transition!
+		BFG_CHECK(!ShouldMenuBtnSeqMarkMenuScene(false, false, true, lc, 300u, false, false, false, true));
+		BFG_CHECK(!ShouldMenuBtnSeqMarkMenuScene(false, true, true, lc, 300u, false, false, false, false));
+		BFG_CHECK(!ShouldMenuBtnSeqMarkMenuScene(false, false, true, lc, 300u, true, false, false, false));
+
+		// 44e. #86 Launcher boot/transition curtain MUST NOT black out an unready sub-scene!
+		BFG_CHECK(!ShouldArmPendingLauncherBootCurtain(true, true, false, false, false, false, "TitleSequenceScene"));
+		BFG_CHECK(!ShouldArmPendingLauncherBootCurtain(true, true, false, false, false, false, "KeyConfigScene"));
+		BFG_CHECK(!ShouldArmPendingLauncherBootCurtain(true, true, true, false, true, false, "CharacterSelectNormalScene"));
+		BFG_CHECK(!ShouldArmPendingLauncherBootCurtain(true, true, false, true, true, false, "MeleeScene"));
+		BFG_CHECK(ShouldArmPendingLauncherBootCurtain(true, true, false, false, true, false, "MenuButtonSequenceScene"));
+		BFG_CHECK(ShouldArmPendingLauncherBootCurtain(true, true, false, false, false, true, "TitleSequenceScene"));
+		BFG_CHECK(ShouldArmPendingLauncherBootCurtain(true, true, false, false, false, false, ""));
+		BFG_CHECK(ShouldArmPendingLauncherBootCurtain(true, true, false, false, false, false, "BootSequenceScene"));
+		BFG_CHECK(ShouldArmPendingLauncherBootCurtain(true, true, false, false, false, false, "MenuSequenceScene"));
+
+		std::printf("  [PASS] Suite 44: #87/#88 SaveData BaseSnapshot Preservation & #86 Room Menu Guards\n");
+	}
 } // namespace
 
 int main()
@@ -9844,10 +10076,13 @@ int main()
 		std::printf("[42/43] TestV037CustomMiiSizeModRulesetAndSetupKeyParity...\n");
 		std::fflush(stdout);
 		TestV037CustomMiiSizeModRulesetAndSetupKeyParity();
-		std::printf("[43/43] TestV037MiiHudBakeWindowAndS4cpMiiSyncParity...\n");
+		std::printf("[43/44] TestV037MiiHudBakeWindowAndS4cpMiiSyncParity...\n");
 		std::fflush(stdout);
 		TestV037MiiHudBakeWindowAndS4cpMiiSyncParity();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 43 SUITES PASSED\n");
+		std::printf("[44/44] TestV037SaveDataBaseRestorePreservationAndRoomMenuGuards...\n");
+		std::fflush(stdout);
+		TestV037SaveDataBaseRestorePreservationAndRoomMenuGuards();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 44 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)
