@@ -331,6 +331,8 @@ namespace Smash4Online::Detail
 				uint32_t seqThis = 0;
 				uint8_t fid = 0xFFu;
 				uint8_t cid = 0u;
+				uint32_t remMiiSlot = kMiiSlotInvalid;
+				bool allowCustomMiiSize = false;
 				std::string tag;
 				bool hasKc = false;
 				std::array<uint8_t, 60> kc{};
@@ -339,6 +341,8 @@ namespace Smash4Online::Detail
 					seqThis = g_seqSceneThis;
 					fid = g_rememberedFighterId;
 					cid = g_rememberedCostumeId;
+					remMiiSlot = g_rememberedMiiSlot;
+					allowCustomMiiSize = g_activeSetup.allowCustomMiiSize;
 				}
 				SyncLivePracticeKeyConfigAndTag(kc, hasKc, tag);
 				SeedInitialLocalPadSourceIfUnchosen();
@@ -388,6 +392,8 @@ namespace Smash4Online::Detail
 					ps.players[0].nametag = tag;
 					ps.players[0].hasKeyConfig = hasKc;
 					ps.players[0].keyConfig = kc;
+					ps.allowCustomMiiSize = allowCustomMiiSize;
+					PopulateLocalPlayerMiiForSlot(0u, ps.allowCustomMiiSize, remMiiSlot, ps.players[0]);
 
 					{
 						std::lock_guard lk(g_mtx);

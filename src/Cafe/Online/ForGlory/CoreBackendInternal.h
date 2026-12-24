@@ -487,6 +487,14 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern bool g_directTeams;
 	extern uint8_t g_directTeamId;
 	extern std::string g_lastSearchError;
+	extern SearchAckWatchdog g_searchAckWatchdog;
+	extern uint64_t g_searchAckRebindMsOverride;
+	extern uint64_t g_searchAckAbortMsOverride;
+	extern uint32_t g_searchAckRebindCount;
+	extern bool g_searchAckTimedOut;
+	extern smash4_online::MatchQueueMode g_activeSearchQueueMode;
+	extern uint8_t g_activeSearchMaxPlayers;
+	extern bool g_activeSearchIsDirectRoomJoin;
 	extern bool g_directAutoCreatePending;
 	extern std::string g_activeDirectCode;
 	extern bool g_handoverConsumed;

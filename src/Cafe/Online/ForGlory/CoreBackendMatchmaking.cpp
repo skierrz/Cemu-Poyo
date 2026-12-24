@@ -51,6 +51,14 @@ namespace ForGloryOnline::CoreBackend
 		bool g_directTeams = false;
 		uint8_t g_directTeamId = 0xFFu;
 		std::string g_lastSearchError;
+		SearchAckWatchdog g_searchAckWatchdog{};
+		uint64_t g_searchAckRebindMsOverride = 0u;
+		uint64_t g_searchAckAbortMsOverride = 0u;
+		uint32_t g_searchAckRebindCount = 0u;
+		bool g_searchAckTimedOut = false;
+		smash4_online::MatchQueueMode g_activeSearchQueueMode = smash4_online::MatchQueueMode::kForGlory1v1;
+		uint8_t g_activeSearchMaxPlayers = 2u;
+		bool g_activeSearchIsDirectRoomJoin = false;
 		bool g_directAutoCreatePending = false;
 		std::string g_activeDirectCode;
 		bool g_handoverConsumed = false;
@@ -1358,11 +1366,13 @@ namespace ForGloryOnline::CoreBackend
 				{
 					if (decoded.type == smash4_online::MmMsgType::kQueueAck)
 					{
+						g_searchAckWatchdog.OnAckReceived();
 						EmitLog("SM4M QueueAck(status=" + std::string(smash4_online::matchmaking_error_name(decoded.status)) +
 							", ticket=" + std::to_string(decoded.queue_ticket) + ")");
 					}
 					else if (decoded.type == smash4_online::MmMsgType::kRoomReply)
 					{
+						g_searchAckWatchdog.OnAckReceived();
 						if (decoded.status == smash4_online::MatchmakingError::kOk &&
 						    decoded.current_players > 0u &&
 						    g_hasRoomRosterSnapshot &&
@@ -1377,16 +1387,82 @@ namespace ForGloryOnline::CoreBackend
 					}
 					else if (decoded.type == smash4_online::MmMsgType::kMatchFound)
 					{
+						g_searchAckWatchdog.OnAckReceived();
 						EmitLog("SM4M MatchFound(matchId=" + std::to_string(decoded.match.match_id) +
 							", slot=" + std::to_string(decoded.match.local_slot) +
 							"/" + std::to_string(decoded.match.num_players) + ")");
 					}
 					else if (decoded.type == smash4_online::MmMsgType::kError)
 					{
+						g_searchAckWatchdog.OnAckReceived();
 						g_lastSearchError = g_mmClient.last_error_notice();
 						EmitLog("SM4M Error: " + g_lastSearchError);
 					}
 				}
+			}
+
+			// 1b. Search ack-watchdog: retransmit unacked QueueJoin every 1s while queue_ticket == 0,
+			//     rebind a fresh ephemeral UDP socket on the 3rd retry (~3s), and cleanly abort at 10s.
+			const SearchAckAction ackAction = g_searchAckWatchdog.Tick(MonotonicNowMs());
+			if (ackAction == SearchAckAction::Resend || ackAction == SearchAckAction::RebindAndResend)
+			{
+				const bool doRebind = (ackAction == SearchAckAction::RebindAndResend);
+				if (doRebind)
+				{
+					g_mmSock.Close();
+					(void)g_mmSock.EnsureOpen();
+					++g_searchAckRebindCount;
+				}
+				g_mmClient.reset();
+				ConfigureMmClientLocked();
+				std::string reErr;
+				bool reOk = false;
+				if (g_searchMode == BrawlOnlineCore::SearchMode::Direct && !g_activeDirectCode.empty())
+				{
+					if (g_activeSearchIsDirectRoomJoin)
+					{
+						g_directAutoCreatePending = true;
+						reOk = g_mmClient.join_room(g_activeDirectCode, &reErr);
+					}
+					else
+					{
+						const bool isDirect2v2 = g_directTeams || (g_directMaxPlayers >= 4u);
+						smash4_online::MatchmakingClientConfig dcfg = g_mmClient.config();
+						dcfg.region = g_activeDirectCode;
+						if (!g_userIdentity.connect_code.empty())
+							dcfg.player_tag = g_userIdentity.connect_code;
+						dcfg.teams_enabled = isDirect2v2;
+						dcfg.preferred_team_id = isDirect2v2 ? g_directTeamId : smash4_online::kMatchNoTeam;
+						g_mmClient.configure(dcfg);
+						reOk = g_mmClient.join_queue(smash4_online::MatchQueueMode::kDirect, g_activeSearchMaxPlayers, &reErr);
+					}
+				}
+				else
+				{
+					const bool isTeamQueue =
+						(g_activeSearchQueueMode == smash4_online::MatchQueueMode::kForGloryTeam ||
+						 g_activeSearchQueueMode == smash4_online::MatchQueueMode::kForFunTeam);
+					smash4_online::MatchmakingClientConfig qcfg = g_mmClient.config();
+					qcfg.teams_enabled = isTeamQueue;
+					qcfg.preferred_team_id = smash4_online::kMatchNoTeam;
+					g_mmClient.configure(qcfg);
+					reOk = g_mmClient.join_queue(g_activeSearchQueueMode, g_activeSearchMaxPlayers, &reErr);
+				}
+				EmitLog("SM4M QueueJoin unacked retry #" + std::to_string(g_searchAckWatchdog.retryCount) +
+					(doRebind ? (" -> rebound fresh UDP socket (port=" + std::to_string(g_mmSock.LocalPort()) + ") & resent") : " -> resent") +
+					" (ok=" + std::string(reOk ? "1" : "0") + ")");
+			}
+			else if (ackAction == SearchAckAction::AbortTimeout)
+			{
+				g_mmClient.reset();
+				g_directAutoCreatePending = false;
+				g_activeDirectCode.clear();
+				g_ipcAutoStartRoomHost = false;
+				g_roomMatchStartRequested = false;
+				g_searchAckTimedOut = true;
+				g_lastSearchError = "Could not reach matchmaking server - try again";
+				EmitLog("SM4M QueueJoin timed out after " + std::to_string(g_searchAckWatchdog.abortAfterMs) +
+					"ms (0 QueueAck) -> aborting search cleanly");
 			}
 
 			// 2. Tick MatchmakingClient heartbeats
@@ -1925,6 +2001,9 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_lastSearchError.clear();
 		Detail::g_directAutoCreatePending = false;
 		Detail::g_activeDirectCode.clear();
+		Detail::g_searchAckWatchdog.Reset();
+		Detail::g_searchAckTimedOut = false;
+		Detail::g_searchAckRebindCount = 0u;
 		Detail::g_directMaxPlayers = 2u;
 		Detail::g_directTeams = false;
 		Detail::g_directTeamId = 0xFFu;
@@ -2092,6 +2171,9 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_lastReportedSetGame = 0u;
 		Detail::g_directAutoCreatePending = false;
 		Detail::g_activeDirectCode.clear();
+		Detail::g_searchAckWatchdog.Reset();
+		Detail::g_searchAckTimedOut = false;
+		Detail::g_searchAckRebindCount = 0u;
 		Detail::g_directMaxPlayers = 2u;
 		Detail::g_directTeams = false;
 		Detail::g_directTeamId = 0xFFu;
@@ -2116,6 +2198,25 @@ namespace ForGloryOnline::CoreBackend
 		info.displayName = Detail::g_userIdentity.display_name;
 		info.connectCode = Detail::g_userIdentity.connect_code;
 		return info;
+	}
+
+	void SetSearchAckWatchdogTimeoutsForTest(uint64_t resendIntervalMs, uint64_t abortAfterMs) noexcept
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_searchAckRebindMsOverride = resendIntervalMs;
+		Detail::g_searchAckAbortMsOverride = abortAfterMs;
+	}
+
+	uint32_t GetSearchAckRebindCountForTest() noexcept
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		return Detail::g_searchAckRebindCount;
+	}
+
+	uint32_t GetSearchAckRetryCountForTest() noexcept
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		return Detail::g_searchAckWatchdog.retryCount;
 	}
 
 	void SetDirectSearchOptions(uint8_t maxPlayers, bool teams, uint8_t teamId)
@@ -2147,6 +2248,12 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_searchMode = mode;
 		Detail::g_searchConnectCode = smash4_online::persistence::normalize_connect_code(connectCode);
 		Detail::g_lastSearchError.clear();
+		Detail::g_searchAckWatchdog.Reset();
+		Detail::g_searchAckTimedOut = false;
+		Detail::g_searchAckRebindCount = 0u;
+		Detail::g_activeSearchQueueMode = qmode;
+		Detail::g_activeSearchMaxPlayers = maxPlayers;
+		Detail::g_activeSearchIsDirectRoomJoin = false;
 		Detail::g_directAutoCreatePending = false;
 		Detail::g_activeDirectCode.clear();
 		Detail::g_ipcAutoStartRoomHost = false;
@@ -2187,6 +2294,9 @@ namespace ForGloryOnline::CoreBackend
 				Detail::g_activeDirectCode = Detail::g_searchConnectCode;
 				ok = Detail::g_mmClient.join_room(Detail::g_searchConnectCode, &err);
 			}
+			Detail::g_activeSearchIsDirectRoomJoin = Detail::g_directAutoCreatePending;
+			Detail::g_activeSearchQueueMode = smash4_online::MatchQueueMode::kDirect;
+			Detail::g_activeSearchMaxPlayers = (Detail::g_directTeams || Detail::g_directMaxPlayers >= 4u) ? 4u : 2u;
 		}
 		else
 		{
@@ -2204,9 +2314,17 @@ namespace ForGloryOnline::CoreBackend
 		{
 			Detail::g_directAutoCreatePending = false;
 			Detail::g_activeDirectCode.clear();
+			Detail::g_searchAckWatchdog.Reset();
 			Detail::g_lastSearchError = err.empty() ? Detail::g_mmClient.last_error_notice() : err;
 			return false;
 		}
+		const uint64_t resendMs = (Detail::g_searchAckRebindMsOverride > 0u)
+			? Detail::g_searchAckRebindMsOverride
+			: SearchAckWatchdog::kDefaultResendIntervalMs;
+		const uint64_t abortMs = (Detail::g_searchAckAbortMsOverride > 0u)
+			? Detail::g_searchAckAbortMsOverride
+			: SearchAckWatchdog::kDefaultAbortAfterMs;
+		Detail::g_searchAckWatchdog.Start(Detail::MonotonicNowMs(), resendMs, abortMs);
 		Detail::FlushAndPumpMmLocked();
 		Detail::WriteGameStatusLocked(true);
 		return true;
@@ -2217,6 +2335,8 @@ namespace ForGloryOnline::CoreBackend
 		std::lock_guard lk(Detail::g_mtx);
 		if (!Detail::g_initialized)
 			return;
+		Detail::g_searchAckWatchdog.Reset();
+		Detail::g_searchAckTimedOut = false;
 		if (Detail::g_mmClient.state() == smash4_online::MatchmakingState::kInRoom)
 			(void)Detail::g_mmClient.leave_room();
 		else
@@ -2250,6 +2370,14 @@ namespace ForGloryOnline::CoreBackend
 			? Detail::g_sharedMmGameplayPort
 			: Detail::g_portRes.Port();
 		out.ticketCount = static_cast<int>(Detail::g_mmClient.queue_ticket());
+		if (Detail::g_searchAckTimedOut)
+		{
+			out.state = BrawlOnlineCore::SearchState::ErrorEncountered;
+			out.errorMessage = Detail::g_lastSearchError.empty()
+				? std::string("Could not reach matchmaking server - try again")
+				: Detail::g_lastSearchError;
+			return out;
+		}
 		switch (Detail::g_mmClient.state())
 		{
 		case smash4_online::MatchmakingState::kIdle:
@@ -2292,6 +2420,8 @@ namespace ForGloryOnline::CoreBackend
 		// the exact NAT-mapped local UDP port observed by mm.4glory.gg (critical for Cone NAT
 		// and Game-2 rematches) and Windows Winsock never steals inbound peer datagrams.
 		Detail::g_mmSock.Close();
+		Detail::g_searchAckWatchdog.Reset();
+		Detail::g_searchAckTimedOut = false;
 		(void)Detail::g_portRes.ReleaseForBind();
 		Detail::g_handoverConsumed = true;
 		return true;

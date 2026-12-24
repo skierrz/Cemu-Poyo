@@ -480,6 +480,7 @@ namespace Smash4Online::Detail
 	bool g_charPickPeerHasKeyConfig = false;
 	std::array<uint8_t, 60> g_charPickPeerKeyConfig{};
 	std::string g_charPickPeerNametag;
+	PlayerSetup g_charPickPeerMii{};
 	std::atomic<bool> g_restoredPortColorThisCssVisit{ false };
 	std::string g_charPickPeerName;
 	std::chrono::steady_clock::time_point g_charPickDeadline{};

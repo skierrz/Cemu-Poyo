@@ -218,6 +218,82 @@ namespace Smash4Online
 		       !IsCurrentGameResultDecided(activeGameNumber, recordedResultForGame);
 	}
 
+	// Analog trigger threshold (43/255) matching Smash 4 retail, host gc_trigger_fix,
+	// 4xM 1.8.2 Sm4shGccTriggers_v304, and 4xM dev native trigger fix so trigger-plugged
+	// GCCs, PhobGCC analog triggers, and light-press triggers all register LRAS identically.
+	inline constexpr uint8_t kGcLrasTriggerThreshold = 43u;
+
+	inline constexpr bool IsGcLrasHeld(uint16_t buttons, uint8_t triggerL, uint8_t triggerR) noexcept
+	{
+		const bool hasA = (buttons & GameCube::BTN_A) != 0u;
+		const bool hasStart = (buttons & GameCube::BTN_START) != 0u;
+		const bool hasL = ((buttons & GameCube::BTN_L) != 0u) || (triggerL >= kGcLrasTriggerThreshold);
+		const bool hasR = ((buttons & GameCube::BTN_R) != 0u) || (triggerR >= kGcLrasTriggerThreshold);
+		return hasA && hasStart && hasL && hasR;
+	}
+
+	// Canonical / VPAD LRAS check: accepts both L+R+A+PLUS and ZL+ZR+A+PLUS (and mixed L/ZL + R/ZR)
+	// across Pro Controller, ProGCC, and Wii U GamePad.
+	inline constexpr bool IsVpadLrasHeld(uint32_t buttons) noexcept
+	{
+		constexpr uint32_t kVpadA = 0x8000u;
+		constexpr uint32_t kVpadZL = 0x0080u;
+		constexpr uint32_t kVpadZR = 0x0040u;
+		constexpr uint32_t kVpadL = 0x0020u;
+		constexpr uint32_t kVpadR = 0x0010u;
+		constexpr uint32_t kVpadPlus = 0x0008u;
+		const bool hasA = (buttons & kVpadA) != 0u;
+		const bool hasPlus = (buttons & kVpadPlus) != 0u;
+		const bool hasL = (buttons & (kVpadL | kVpadZL)) != 0u;
+		const bool hasR = (buttons & (kVpadR | kVpadZR)) != 0u;
+		return hasA && hasPlus && hasL && hasR;
+	}
+
+	inline constexpr uint32_t kMiiSlotInvalid = 0xFFFFFFFFu;
+	inline constexpr uint32_t kMaxValidMiiSlots = 99u;
+
+	inline constexpr bool IsMiiUiFighter(uint8_t fighterId) noexcept
+	{
+		return fighterId >= 1u && fighterId <= 3u;
+	}
+
+	inline constexpr uint32_t ResolveEffectiveLocalMiiSlot(uint32_t liveCssMiiSlot,
+	                                                       uint32_t rememberedMiiSlot) noexcept
+	{
+		if (liveCssMiiSlot < kMaxValidMiiSlots)
+			return liveCssMiiSlot;
+		if (rememberedMiiSlot < kMaxValidMiiSlots)
+			return rememberedMiiSlot;
+		return kMiiSlotInvalid;
+	}
+
+	inline void ClearPlayerMiiState(PlayerSetup& p) noexcept
+	{
+		p.hasMii = false;
+		p.miiClass = 0u;
+		p.miiVoice = 0u;
+		p.miiHatId = 0u;
+		p.miiOutfitId = 0u;
+		p.miiFavColor = 0u;
+		p.miiCustomSize = false;
+		p.miiStoreData.fill(0u);
+		p.customSpecials = { 0u, 0u, 0u, 0u };
+	}
+
+	// Unconditional START/B cancel predicate while State::Searching (works even with 0 QueueAcks).
+	inline constexpr bool CanCancelSearchingByButton(MatchLifecyclePhase phase,
+	                                                 bool inRoom,
+	                                                 bool pairedRematchLocked,
+	                                                 bool startEdgePress,
+	                                                 bool bShortRelease,
+	                                                 bool hasQueueAck) noexcept
+	{
+		(void)hasQueueAck;
+		if (inRoom || pairedRematchLocked || phase != MatchLifecyclePhase::Searching)
+			return false;
+		return startEdgePress || bShortRelease;
+	}
+
 	inline bool ShouldSuppressDisconnectUi(MatchLifecyclePhase phase,
 	                                       uint32_t activeGameNumber,
 	                                       uint32_t recordedResultForGame) noexcept

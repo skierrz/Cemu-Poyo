@@ -587,6 +587,7 @@ namespace Smash4Online::Detail
 	extern bool g_charPickPeerHasKeyConfig;
 	extern std::array<uint8_t, 60> g_charPickPeerKeyConfig;
 	extern std::string g_charPickPeerNametag;
+	extern PlayerSetup g_charPickPeerMii;
 	extern std::atomic<bool> g_restoredPortColorThisCssVisit;
 	extern std::string g_charPickPeerName;
 	extern std::chrono::steady_clock::time_point g_charPickDeadline;
@@ -770,6 +771,8 @@ namespace Smash4Online::Detail
 	bool CanPollLiveCssNameTagLocked(bool includeTestOverride = true) noexcept;
 	void SnapshotLocalKeyConfigAndNameTagForMatch(int localCssSlot, bool projectForNetplay,
 	                                              bool& hasKcOut, std::array<uint8_t, 60>& kcOut, std::string& tagOut) noexcept;
+	void PopulateLocalPlayerMiiForSlot(uint32_t cssSlot, bool allowCustomSize, uint32_t rememberedMiiSlot,
+	                                   PlayerSetup& dst) noexcept;
 	uint32_t SnapshotGameplayState(std::string& descOut);
 	MatchSetup BuildSetupFromHandover(const BrawlOnlineCore::MatchHandover& ho);
 	void RecordMatchResultFromGuestLocked() noexcept;

@@ -311,11 +311,65 @@ namespace ForGloryOnline::Extensions
 	bool ShouldForceDefaultMiiAppearance() noexcept;
 	bool IsMiiMovesetNamesEnabled() noexcept;
 
+	// Pure testable resolver: extracts and sanitizes (64/64 default size + ALL-CAPS name scrub)
+	// a custom Mii Fighter from SaveData using live CSS slot with remembered-slot fallback
+	// (e.g. after PracticeScene or BaseSnapshot restore wipes CSS RAM), falling back cleanly to
+	// build_default_custom_mii_sync_record() when defaultMiisOnly is true or extraction fails.
+	inline bool ResolveLocalMiiRecordFromSystemData(const uint8_t* sysBuf,
+	                                                size_t sysLen,
+	                                                uint8_t fighterId,
+	                                                uint32_t liveCssMiiSlot,
+	                                                uint32_t rememberedMiiSlot,
+	                                                const std::array<uint8_t, 4>& cssSpecials,
+	                                                bool allowCustomSize,
+	                                                bool defaultMiisOnly,
+	                                                smash4_online::CustomMiiSyncRecord& outRecord,
+	                                                std::array<uint8_t, 4>& outSpecials) noexcept
+	{
+		outRecord = smash4_online::CustomMiiSyncRecord{};
+		outSpecials = { 0u, 0u, 0u, 0u };
+		if (fighterId < 1u || fighterId > 3u)
+			return false;
+		const uint8_t expectedClass = static_cast<uint8_t>(fighterId - 1u);
+		if (defaultMiisOnly)
+			return smash4_online::build_default_custom_mii_sync_record(expectedClass, outRecord);
+
+		for (size_t i = 0u; i < 4u; ++i)
+			outSpecials[i] = (cssSpecials[i] <= smash4_online::kMaxMiiSpecialIdx) ? cssSpecials[i] : 0u;
+
+		const uint32_t effectiveSlot = (liveCssMiiSlot < smash4_online::kMiiFighterSlotCount)
+			? liveCssMiiSlot
+			: ((rememberedMiiSlot < smash4_online::kMiiFighterSlotCount) ? rememberedMiiSlot : 0xFFFFFFFFu);
+
+		if (effectiveSlot < smash4_online::kMiiFighterSlotCount && sysBuf != nullptr && sysLen > 0u)
+		{
+			std::array<uint8_t, 4> entrySpecials{ 0u, 0u, 0u, 0u };
+			smash4_online::CustomMiiSyncRecord rec{};
+			if (smash4_online::extract_mii_from_system_data_slot(
+			        sysBuf, sysLen, effectiveSlot, rec, entrySpecials) &&
+			    rec.mii_class == expectedClass &&
+			    smash4_online::scrub_custom_mii_sync_record_name(rec) &&
+			    smash4_online::sanitize_custom_mii_sync_record(rec, allowCustomSize))
+			{
+				outRecord = rec;
+				const bool cssHasNonZero =
+					(outSpecials[0] | outSpecials[1] | outSpecials[2] | outSpecials[3]) != 0u;
+				if (!cssHasNonZero)
+					outSpecials = entrySpecials;
+				return true;
+			}
+		}
+
+		// Fall back cleanly to the canonical promotional 1/1/1/1 Guest Mii for this class.
+		return smash4_online::build_default_custom_mii_sync_record(expectedClass, outRecord);
+	}
+
 	bool ReadLocalCssMii(uint32_t cssSlot,
 	                     uint8_t fighterId,
 	                     bool allowCustomSize,
 	                     smash4_online::CustomMiiSyncRecord& outRecord,
-	                     std::array<uint8_t, 4>& outSpecials) noexcept;
+	                     std::array<uint8_t, 4>& outSpecials,
+	                     uint32_t fallbackMiiSlot = 0xFFFFFFFFu) noexcept;
 
 	bool InjectGuestMiiManagerSlots(const std::array<bool, 8>& active,
 	                                const std::array<uint8_t, 8>& fighterIds,

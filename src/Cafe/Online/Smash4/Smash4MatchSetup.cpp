@@ -1298,6 +1298,11 @@ namespace Smash4Online::Detail
 		uint8_t liveCssFid = 0xFFu;
 		uint8_t liveCssCid = 0u;
 		const bool hasLiveCssPick = ReadLocalCssPick(liveCssFid, liveCssCid);
+		uint32_t rememberedMiiSlotSnap = kMiiSlotInvalid;
+		{
+			std::lock_guard lk(g_mtx);
+			rememberedMiiSlotSnap = g_rememberedMiiSlot;
+		}
 		uint8_t humanMask = 0u;
 		for (const auto& p : ho.players)
 		{
@@ -1328,22 +1333,13 @@ namespace Smash4Online::Detail
 			}
 			dst.fighterId = p.isLocal ? (hasLiveCssPick ? liveCssFid : g_rememberedFighterId) : kDefaultRosterFighterIds[p.slot % 4];
 			dst.costumeId = p.isLocal ? (hasLiveCssPick ? liveCssCid : g_rememberedCostumeId) : 0u;
-#if defined(ENABLE_4GLORY_PLUGIN)
-			if (p.isLocal && IsMiiUiFighterId(dst.fighterId))
+			if (p.isLocal)
 			{
 				const uint32_t cssSlot = (inRoom && rm.localSlot >= 0 && rm.localSlot < 4)
 					? static_cast<uint32_t>(rm.localSlot)
 					: 0u;
-				smash4_online::CustomMiiSyncRecord localMii{};
-				std::array<uint8_t, 4> localSpecials{ 0u, 0u, 0u, 0u };
-				if (ForGloryOnline::Extensions::ReadLocalCssMii(
-				        cssSlot, dst.fighterId, s.allowCustomMiiSize, localMii, localSpecials))
-				{
-					ApplyMiiRecordToPlayerSetup(localMii, dst);
-					dst.customSpecials = localSpecials;
-				}
+				PopulateLocalPlayerMiiForSlot(cssSlot, s.allowCustomMiiSize, rememberedMiiSlotSnap, dst);
 			}
-#endif
 			if (p.isLocal && hasLiveKc)
 			{
 				dst.hasKeyConfig = true;
@@ -1374,6 +1370,44 @@ namespace Smash4Online::Detail
 		}
 		g_activeHumanSlotMask.store(humanMask, std::memory_order_release);
 		return s;
+	}
+
+	void PopulateLocalPlayerMiiForSlot(uint32_t cssSlot,
+	                                   bool allowCustomSize,
+	                                   uint32_t rememberedMiiSlot,
+	                                   PlayerSetup& dst) noexcept
+	{
+		if (!IsMiiUiFighterId(dst.fighterId))
+		{
+			ClearPlayerMiiState(dst);
+			return;
+		}
+#if defined(ENABLE_4GLORY_PLUGIN)
+		smash4_online::CustomMiiSyncRecord localMii{};
+		std::array<uint8_t, 4> localSpecials{ 0u, 0u, 0u, 0u };
+		bool ok = ForGloryOnline::Extensions::ReadLocalCssMii(
+			cssSlot, dst.fighterId, allowCustomSize, localMii, localSpecials, rememberedMiiSlot);
+		if (!ok)
+		{
+			const uint8_t cls = static_cast<uint8_t>(dst.fighterId - 1u);
+			ok = smash4_online::build_default_custom_mii_sync_record(cls, localMii);
+			localSpecials = { 0u, 0u, 0u, 0u };
+		}
+		if (ok)
+		{
+			ApplyMiiRecordToPlayerSetup(localMii, dst);
+			dst.customSpecials = localSpecials;
+		}
+		else
+		{
+			ClearPlayerMiiState(dst);
+		}
+#else
+		(void)cssSlot;
+		(void)allowCustomSize;
+		(void)rememberedMiiSlot;
+		ClearPlayerMiiState(dst);
+#endif
 	}
 
 

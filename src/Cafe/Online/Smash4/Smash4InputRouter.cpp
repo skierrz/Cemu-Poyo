@@ -810,6 +810,16 @@ namespace Smash4Online
 			return v;
 		}
 
+		uint32_t GcPadToCanonicalInMatch(const GameCube::PadStatus& pad) noexcept
+		{
+			uint32_t v = GcButtonsToCanonical(pad.buttons);
+			if (pad.triggerL >= kGcLrasTriggerThreshold)
+				v |= kMenuBtnL;
+			if (pad.triggerR >= kGcLrasTriggerThreshold)
+				v |= kMenuBtnR;
+			return v;
+		}
+
 		uint16_t CanonicalToGcButtons(uint32_t v) noexcept
 		{
 			uint16_t b = 0u;
@@ -1488,7 +1498,8 @@ namespace Smash4Online
 				std::string pairedOppLocked;
 				{
 					std::lock_guard lk(g_mtx);
-					pairedRematchLocked = !inRoom && (g_pairedRematchState == PairedRematchState::ActiveOnCss);
+					pairedRematchLocked = !inRoom && curState != State::Searching &&
+					                      (g_pairedRematchState == PairedRematchState::ActiveOnCss);
 					pairedOppLocked = g_pairedOpponentName;
 				}
 				if (newFrame)
@@ -1955,13 +1966,23 @@ namespace Smash4Online
 			{
 				if (!ports[p].IsConnected())
 					continue;
-				if (ports[p].buttons != 0u || std::abs(static_cast<int>(ports[p].stickX) - 128) >= 35 ||
-				    std::abs(static_cast<int>(ports[p].stickY) - 128) >= 35)
+				const bool activeInMatchGc =
+					ports[p].buttons != 0u ||
+					ports[p].triggerL >= kGcLrasTriggerThreshold ||
+					ports[p].triggerR >= kGcLrasTriggerThreshold ||
+					std::abs(static_cast<int>(ports[p].stickX) - 128) >= 35 ||
+					std::abs(static_cast<int>(ports[p].stickY) - 128) >= 35;
+				if (activeInMatchGc)
 				{
 					g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::GameCube), std::memory_order_release);
 					g_activeLocalGcPort.store(static_cast<uint32_t>(p), std::memory_order_release);
 					g_localSourceExplicitlyChosen.store(true, std::memory_order_release);
-					g_lastPrimaryHoldCanonical.store(GcButtonsToCanonical(ports[p].buttons), std::memory_order_relaxed);
+					g_lastPrimaryHoldCanonical.store(GcPadToCanonicalInMatch(ports[p]), std::memory_order_relaxed);
+				}
+				else if (static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire)) == LocalPadSource::GameCube &&
+				         static_cast<uint32_t>(p) == g_activeLocalGcPort.load(std::memory_order_acquire))
+				{
+					g_lastPrimaryHoldCanonical.store(0u, std::memory_order_relaxed);
 				}
 				if (curState == State::LaunchingMatch)
 				{

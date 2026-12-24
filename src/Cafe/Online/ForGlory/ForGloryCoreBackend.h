@@ -94,6 +94,100 @@ namespace ForGloryOnline::CoreBackend
 
 	BrawlOnlineCore::AccountInfo GetAccountInfo();
 
+	enum class SearchAckAction : uint8_t
+	{
+		None = 0,
+		Resend = 1,
+		RebindAndResend = 2,
+		AbortTimeout = 3,
+	};
+
+	// Deterministic ack-watchdog FSM for SM4M QueueJoin / Direct search:
+	// - Retransmits unacked QueueJoin every resendIntervalMs (default 1000 ms) while queue_ticket == 0.
+	// - On the 3rd unacked retry (default 3000 ms), closes & rebinds a fresh ephemeral UDP socket and resends.
+	// - If still 0 QueueAck after abortAfterMs (default 10000 ms), aborts cleanly so CSS unlocks with a clear toast.
+	struct SearchAckWatchdog
+	{
+		static constexpr uint64_t kDefaultResendIntervalMs = 1000u;
+		static constexpr uint32_t kDefaultRebindOnRetry = 3u;
+		static constexpr uint64_t kDefaultAbortAfterMs = 10000u;
+
+		bool active = false;
+		bool ackReceived = false;
+		bool rebindAttempted = false;
+		bool timedOut = false;
+		uint32_t retryCount = 0u;
+		uint64_t startedAtMs = 0u;
+		uint64_t lastSendAtMs = 0u;
+		uint64_t resendIntervalMs = kDefaultResendIntervalMs;
+		uint32_t rebindOnRetry = kDefaultRebindOnRetry;
+		uint64_t abortAfterMs = kDefaultAbortAfterMs;
+
+		void Start(uint64_t nowMs,
+		           uint64_t resendMs = kDefaultResendIntervalMs,
+		           uint64_t abortMs = kDefaultAbortAfterMs,
+		           uint32_t rebindRetry = kDefaultRebindOnRetry) noexcept
+		{
+			active = true;
+			ackReceived = false;
+			rebindAttempted = false;
+			timedOut = false;
+			retryCount = 0u;
+			startedAtMs = nowMs;
+			lastSendAtMs = nowMs;
+			resendIntervalMs = (resendMs > 0u) ? resendMs : kDefaultResendIntervalMs;
+			rebindOnRetry = (rebindRetry > 0u) ? rebindRetry : kDefaultRebindOnRetry;
+			const uint64_t effAbort = (abortMs > 0u) ? abortMs : kDefaultAbortAfterMs;
+			abortAfterMs = (effAbort > resendIntervalMs) ? effAbort : (resendIntervalMs * 4u);
+		}
+
+		void OnAckReceived() noexcept
+		{
+			ackReceived = true;
+		}
+
+		void Reset() noexcept
+		{
+			active = false;
+			ackReceived = false;
+			rebindAttempted = false;
+			timedOut = false;
+			retryCount = 0u;
+			startedAtMs = 0u;
+			lastSendAtMs = 0u;
+		}
+
+		SearchAckAction Tick(uint64_t nowMs) noexcept
+		{
+			if (!active || ackReceived || timedOut)
+				return SearchAckAction::None;
+			const uint64_t elapsed = (nowMs >= startedAtMs) ? (nowMs - startedAtMs) : 0u;
+			if (elapsed >= abortAfterMs)
+			{
+				timedOut = true;
+				active = false;
+				return SearchAckAction::AbortTimeout;
+			}
+			const uint64_t sinceLast = (nowMs >= lastSendAtMs) ? (nowMs - lastSendAtMs) : 0u;
+			if (sinceLast >= resendIntervalMs)
+			{
+				lastSendAtMs = nowMs;
+				++retryCount;
+				if (!rebindAttempted && retryCount >= rebindOnRetry)
+				{
+					rebindAttempted = true;
+					return SearchAckAction::RebindAndResend;
+				}
+				return SearchAckAction::Resend;
+			}
+			return SearchAckAction::None;
+		}
+	};
+
+	void SetSearchAckWatchdogTimeoutsForTest(uint64_t resendIntervalMs, uint64_t abortAfterMs) noexcept;
+	uint32_t GetSearchAckRebindCountForTest() noexcept;
+	uint32_t GetSearchAckRetryCountForTest() noexcept;
+
 	void SetDirectSearchOptions(uint8_t maxPlayers, bool teams, uint8_t teamId = 0xFFu);
 	bool StartSearch(BrawlOnlineCore::SearchMode mode, const std::string& connectCode = {});
 	void CancelSearch();

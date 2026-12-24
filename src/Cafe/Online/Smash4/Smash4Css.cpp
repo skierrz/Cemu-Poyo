@@ -2326,16 +2326,45 @@ namespace Smash4Online::Detail
 #if defined(ENABLE_4GLORY_PLUGIN)
 			lockedTag = smash4_online::filter_synced_custom_nametag(lockedTag);
 #endif
+			const uint8_t lockedFid = (liveFid != 0xFFu) ? liveFid : 4u;
+			const uint32_t liveMiiSlotNow = (IsMiiUiFighter(lockedFid) && memory_isAddressRangeAccessible(sb + 0x18u + 0x40u, 4u))
+				? ReadBE32(sb + 0x18u + 0x40u)
+				: kMiiSlotInvalid;
+			bool allowCustomSizeNow = false;
+			uint32_t remMiiSlotNow = kMiiSlotInvalid;
+			{
+				std::lock_guard lk(g_mtx);
+				allowCustomSizeNow = g_activeSetup.allowCustomMiiSize;
+				if (liveMiiSlotNow < kMaxValidMiiSlots)
+					g_rememberedMiiSlot = liveMiiSlotNow;
+				else if (!IsMiiUiFighter(lockedFid))
+					g_rememberedMiiSlot = kMiiSlotInvalid;
+				remMiiSlotNow = g_rememberedMiiSlot;
+			}
+			PlayerSetup lockedMiiScratch{};
+			lockedMiiScratch.fighterId = lockedFid;
+			PopulateLocalPlayerMiiForSlot(static_cast<uint32_t>(std::max(localSlot, 0)),
+			                              allowCustomSizeNow, remMiiSlotNow, lockedMiiScratch);
 			{
 				std::lock_guard lk(g_mtx);
 				g_charPickMyLocked = true;
 				g_onlineCssLock = true;
-				g_activeSetup.players[cpMySlot].fighterId = (liveFid != 0xFFu) ? liveFid : 4u;
-				g_activeSetup.players[cpMySlot].costumeId = liveCid;
-				g_activeSetup.players[cpMySlot].portColor = lockedPortCol;
-				g_activeSetup.players[cpMySlot].hasKeyConfig = lockedHasKc;
-				g_activeSetup.players[cpMySlot].keyConfig = lockedHasKc ? lockedKc : std::array<uint8_t, 60>{};
-				g_activeSetup.players[cpMySlot].nametag = lockedTag;
+				auto& dst = g_activeSetup.players[cpMySlot];
+				dst.fighterId = lockedFid;
+				dst.costumeId = liveCid;
+				dst.portColor = lockedPortCol;
+				dst.hasKeyConfig = lockedHasKc;
+				dst.keyConfig = lockedHasKc ? lockedKc : std::array<uint8_t, 60>{};
+				dst.nametag = lockedTag;
+				dst.hasMii = lockedMiiScratch.hasMii;
+				dst.miiClass = lockedMiiScratch.miiClass;
+				dst.miiVoice = lockedMiiScratch.miiVoice;
+				dst.miiHatId = lockedMiiScratch.miiHatId;
+				dst.miiOutfitId = lockedMiiScratch.miiOutfitId;
+				dst.miiFavColor = lockedMiiScratch.miiFavColor;
+				dst.miiCustomSize = lockedMiiScratch.miiCustomSize;
+				dst.miiStoreData = lockedMiiScratch.miiStoreData;
+				dst.customSpecials = lockedMiiScratch.customSpecials;
 				g_cssMsbtRefreshPending = true;
 			}
 			SendS4cpPacket();

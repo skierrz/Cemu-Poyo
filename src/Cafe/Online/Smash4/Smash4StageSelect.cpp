@@ -1625,6 +1625,7 @@ namespace Smash4Online
 			MatchSetup s{};
 			uint8_t fid = g_rememberedFighterId;
 			uint8_t cid = g_rememberedCostumeId;
+			uint32_t remMiiSlot = g_rememberedMiiSlot;
 			(void)ReadLocalCssPick(fid, cid);
 			s.stageId = 1;
 			s.stageForm = 0;
@@ -1644,6 +1645,7 @@ namespace Smash4Online
 			s.players[0].teamId = 0u;
 			s.players[0].nametag = !liveTag.empty() ? liveTag : "P1";
 			if (hasKc) { s.players[0].hasKeyConfig = true; s.players[0].keyConfig = liveKc; }
+			PopulateLocalPlayerMiiForSlot(0u, s.allowCustomMiiSize, remMiiSlot, s.players[0]);
 			s.players[1].active = true;
 			s.players[1].isCpu = true;
 			s.players[1].cpuLevel = 3;

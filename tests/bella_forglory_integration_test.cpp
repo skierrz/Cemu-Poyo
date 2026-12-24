@@ -9001,6 +9001,320 @@ namespace
 
 		std::printf("  [PASS] Suite 38: Ranked SSS Branch Guard, Live RTT+Dot, No-Dup 2v2 Header & Instant CSS Coin Snap\n");
 	}
+
+	// Suite 39: Analog+Digital Trigger LRAS (GCC/Phob/TriggerPlug/4xM + VPAD/Pro),
+	// Custom Mii Slot Propagation (g_rememberedMiiSlot + 64/64 + ALL-CAPS scrub + DEFAULT_MIIS_ONLY),
+	// and SearchAckWatchdog SM4M QueueJoin Retransmit / Socket Rebind / Timeout Unlock (#73/#74).
+	void TestV037LrasTriggersCustomMiiSlotAndSearchAckWatchdog()
+	{
+		// 39a. Analog + Digital Trigger LRAS (GC + VPAD/Pro).
+		{
+			using namespace GameCube;
+			const uint16_t aStart = static_cast<uint16_t>(BTN_A | BTN_START);
+			// Digital click L+R+A+START with zero analog triggers -> TRUE.
+			BFG_CHECK(Smash4Online::IsGcLrasHeld(static_cast<uint16_t>(aStart | BTN_L | BTN_R), 0u, 0u));
+			// Analog-only light-press / trigger-plugged GCC / PhobGCC / Sm4shGccTriggers_v304 / 4xM dev (43/43) -> TRUE.
+			BFG_CHECK(Smash4Online::IsGcLrasHeld(aStart, 43u, 43u));
+			BFG_CHECK(Smash4Online::IsGcLrasHeld(aStart, 200u, 200u));
+			// Mixed digital + analog -> TRUE.
+			BFG_CHECK(Smash4Online::IsGcLrasHeld(static_cast<uint16_t>(aStart | BTN_L), 0u, 43u));
+			BFG_CHECK(Smash4Online::IsGcLrasHeld(static_cast<uint16_t>(aStart | BTN_R), 43u, 0u));
+			// Below threshold (42) rejected!
+			BFG_CHECK(!Smash4Online::IsGcLrasHeld(aStart, 42u, 43u));
+			BFG_CHECK(!Smash4Online::IsGcLrasHeld(aStart, 43u, 42u));
+			BFG_CHECK(!Smash4Online::IsGcLrasHeld(aStart, 42u, 42u));
+			BFG_CHECK(!Smash4Online::IsGcLrasHeld(static_cast<uint16_t>(aStart | BTN_L), 0u, 42u));
+			// Missing A or START rejected even with full triggers.
+			BFG_CHECK(!Smash4Online::IsGcLrasHeld(BTN_A, 255u, 255u));
+			BFG_CHECK(!Smash4Online::IsGcLrasHeld(BTN_START, 255u, 255u));
+			BFG_CHECK(!Smash4Online::IsGcLrasHeld(static_cast<uint16_t>(BTN_L | BTN_R), 255u, 255u));
+
+			// VPAD / Pro Controller / GamePad: both L+R+A+PLUS and ZL+ZR+A+PLUS (and mixed).
+			constexpr uint32_t kA = 0x8000u;
+			constexpr uint32_t kZL = 0x0080u;
+			constexpr uint32_t kZR = 0x0040u;
+			constexpr uint32_t kL = 0x0020u;
+			constexpr uint32_t kR = 0x0010u;
+			constexpr uint32_t kPlus = 0x0008u;
+			BFG_CHECK(Smash4Online::IsVpadLrasHeld(kA | kPlus | kL | kR));
+			BFG_CHECK(Smash4Online::IsVpadLrasHeld(kA | kPlus | kZL | kZR));
+			BFG_CHECK(Smash4Online::IsVpadLrasHeld(kA | kPlus | kL | kZR));
+			BFG_CHECK(Smash4Online::IsVpadLrasHeld(kA | kPlus | kZL | kR));
+			BFG_CHECK(!Smash4Online::IsVpadLrasHeld(kA | kPlus | kL));
+			BFG_CHECK(!Smash4Online::IsVpadLrasHeld(kA | kPlus | kR));
+			BFG_CHECK(!Smash4Online::IsVpadLrasHeld(kA | kPlus | kZL));
+			BFG_CHECK(!Smash4Online::IsVpadLrasHeld(kA | kPlus | kZR));
+			BFG_CHECK(!Smash4Online::IsVpadLrasHeld(kA | kL | kR | kZL | kZR));
+			BFG_CHECK(!Smash4Online::IsVpadLrasHeld(kPlus | kL | kR | kZL | kZR));
+		}
+
+		// 39b. Custom Mii slot resolution, g_rememberedMiiSlot fallback, 64/64 + ALL-CAPS scrub, DEFAULT_MIIS_ONLY=1, S4M2 round-trip.
+		{
+			BFG_CHECK(Smash4Online::ResolveEffectiveLocalMiiSlot(3u, 7u) == 3u);
+			BFG_CHECK(Smash4Online::ResolveEffectiveLocalMiiSlot(Smash4Online::kMiiSlotInvalid, 7u) == 7u);
+			BFG_CHECK(Smash4Online::ResolveEffectiveLocalMiiSlot(99u, 7u) == 7u);
+			BFG_CHECK(Smash4Online::ResolveEffectiveLocalMiiSlot(Smash4Online::kMiiSlotInvalid, Smash4Online::kMiiSlotInvalid) == Smash4Online::kMiiSlotInvalid);
+			BFG_CHECK(Smash4Online::ResolveEffectiveLocalMiiSlot(100u, 99u) == Smash4Online::kMiiSlotInvalid);
+
+			// Build a synthetic SaveData buffer with a valid custom Mii Swordfighter in slot 7.
+			std::vector<uint8_t> sysData(smash4_online::plugins::save_layout::kSystemDataSize, 0u);
+			smash4_online::CustomMiiSyncRecord seedRec{};
+			BFG_CHECK(smash4_online::build_default_custom_mii_sync_record(smash4_online::kMiiClassSwordfighter, seedRec));
+			// Customize height/weight (110/20), fav_color (5), and non-scrubbed nickname "CustomMii" + valid FFL CRC16.
+			BFG_CHECK(smash4_online::apply_mii_size_to_store_data(
+				seedRec.ffl_store_data.data(), seedRec.ffl_store_data.size(), 110u, 20u));
+			uint16_t info18 = static_cast<uint16_t>(seedRec.ffl_store_data[0x18u]) |
+			                  (static_cast<uint16_t>(seedRec.ffl_store_data[0x19u]) << 8u);
+			info18 = static_cast<uint16_t>((info18 & ~(0x0Fu << 10u)) | (5u << 10u));
+			seedRec.ffl_store_data[0x18u] = static_cast<uint8_t>(info18 & 0xFFu);
+			seedRec.ffl_store_data[0x19u] = static_cast<uint8_t>((info18 >> 8u) & 0xFFu);
+			const char* rawName = "CustomMii";
+			for (size_t i = 0u; i < 10u; ++i)
+			{
+				const uint16_t ch = (i < 9u) ? static_cast<uint16_t>(rawName[i]) : 0u;
+				seedRec.ffl_store_data[0x1Au + i * 2u + 0u] = static_cast<uint8_t>(ch & 0xFFu);
+				seedRec.ffl_store_data[0x1Au + i * 2u + 1u] = static_cast<uint8_t>((ch >> 8u) & 0xFFu);
+			}
+			smash4_online::stamp_ffl_store_data_crc16(seedRec.ffl_store_data.data(), seedRec.ffl_store_data.size());
+
+			const size_t slotOff = static_cast<size_t>(smash4_online::kMiiFightersTableOff) +
+			                       7u * static_cast<size_t>(smash4_online::kMiiFighterEntryStride);
+			uint8_t* entry = sysData.data() + slotOff;
+			std::memcpy(entry, seedRec.ffl_store_data.data(), smash4_online::kFflStoreDataSize);
+			entry[0x082u] = 0u; entry[0x083u] = smash4_online::kMiiClassSwordfighter; // mii_class BE16
+			entry[0x084u] = 0u; entry[0x085u] = 17u; // hat_id BE16
+			entry[0x086u] = 0u; entry[0x087u] = 42u; // outfit_id BE16
+			entry[0x092u] = 0u; entry[0x093u] = 1u;  // special 0
+			entry[0x094u] = 0u; entry[0x095u] = 2u;  // special 1
+			entry[0x096u] = 0u; entry[0x097u] = 0u;  // special 2
+			entry[0x098u] = 0u; entry[0x099u] = 1u;  // special 3
+			entry[0x0B0u] = 0x01u;                   // active flag
+			entry[0x0D0u] = 3u;                      // voice
+
+			// Live CSS RAM wiped to 0xFFFFFFFFu (e.g. after PracticeScene/BaseSnapshot restore) -> MUST recover from rememberedMiiSlot=7!
+			smash4_online::CustomMiiSyncRecord outRec{};
+			std::array<uint8_t, 4> outSpec{};
+			BFG_CHECK(ForGloryOnline::Extensions::ResolveLocalMiiRecordFromSystemData(
+				sysData.data(), sysData.size(), /*fighterId=*/2u,
+				Smash4Online::kMiiSlotInvalid, /*rememberedMiiSlot=*/7u,
+				{ 0u, 0u, 0u, 0u }, /*allowCustomSize=*/false, /*defaultMiisOnly=*/false,
+				outRec, outSpec));
+			BFG_CHECK(outRec.mii_class == smash4_online::kMiiClassSwordfighter);
+			BFG_CHECK(outRec.hat_id == 17u);
+			BFG_CHECK(outRec.outfit_id == 42u);
+			BFG_CHECK(outRec.fav_color == 5u);
+			BFG_CHECK(outRec.voice == 3u);
+			BFG_CHECK(outRec.height() == 64u && outRec.weight() == 64u);
+			BFG_CHECK(!outRec.has_custom_size());
+			BFG_CHECK((outSpec == std::array<uint8_t, 4>{ 1u, 2u, 0u, 1u }));
+			// Verify S4M2 wire round-trip preserves exact custom Mii & scrubbed 64/64 state.
+			std::vector<uint8_t> s4m2Wire;
+			BFG_CHECK(smash4_online::encode_custom_mii_sync_wire(outRec, s4m2Wire, false));
+			smash4_online::CustomMiiSyncRecord decRec{};
+			BFG_CHECK(smash4_online::decode_custom_mii_sync_wire(s4m2Wire.data(), s4m2Wire.size(), decRec, false));
+			BFG_CHECK(decRec.hat_id == 17u && decRec.outfit_id == 42u && decRec.fav_color == 5u);
+			BFG_CHECK(decRec.height() == 64u && decRec.weight() == 64u);
+
+			// allowCustomSize=true preserves 110/20.
+			smash4_online::CustomMiiSyncRecord customSzRec{};
+			std::array<uint8_t, 4> customSzSpec{};
+			BFG_CHECK(ForGloryOnline::Extensions::ResolveLocalMiiRecordFromSystemData(
+				sysData.data(), sysData.size(), 2u,
+				Smash4Online::kMiiSlotInvalid, 7u, { 0u, 0u, 0u, 0u },
+				/*allowCustomSize=*/true, /*defaultMiisOnly=*/false,
+				customSzRec, customSzSpec));
+			BFG_CHECK(customSzRec.height() == 110u && customSzRec.weight() == 20u);
+			BFG_CHECK(customSzRec.has_custom_size());
+
+			// DEFAULT_MIIS_ONLY=1 falls back gracefully to default 1/1/1/1 Guest Mii.
+			smash4_online::CustomMiiSyncRecord defOnlyRec{};
+			std::array<uint8_t, 4> defOnlySpec{};
+			BFG_CHECK(ForGloryOnline::Extensions::ResolveLocalMiiRecordFromSystemData(
+				sysData.data(), sysData.size(), 2u,
+				7u, 7u, { 1u, 2u, 0u, 1u },
+				/*allowCustomSize=*/false, /*defaultMiisOnly=*/true,
+				defOnlyRec, defOnlySpec));
+			BFG_CHECK(defOnlyRec.hat_id == 0u && defOnlyRec.outfit_id == 0u);
+			BFG_CHECK((defOnlySpec == std::array<uint8_t, 4>{ 0u, 0u, 0u, 0u }));
+
+			// Class mismatch (Brawler fid=1 vs Swordfighter slot 7) or missing SaveData falls back gracefully.
+			smash4_online::CustomMiiSyncRecord mismatchRec{};
+			std::array<uint8_t, 4> mismatchSpec{};
+			BFG_CHECK(ForGloryOnline::Extensions::ResolveLocalMiiRecordFromSystemData(
+				sysData.data(), sysData.size(), /*fighterId=*/1u,
+				7u, 7u, { 0u, 0u, 0u, 0u }, false, false, mismatchRec, mismatchSpec));
+			BFG_CHECK(mismatchRec.mii_class == smash4_online::kMiiClassBrawler);
+			BFG_CHECK(mismatchRec.hat_id == 0u && mismatchRec.outfit_id == 0u);
+
+			// ClearPlayerMiiState resets stale Mii fields cleanly when switching from Mii -> non-Mii.
+			Smash4Online::PlayerSetup ps{};
+			ps.hasMii = true;
+			ps.miiHatId = 17u;
+			ps.miiOutfitId = 42u;
+			ps.customSpecials = { 1u, 2u, 0u, 1u };
+			Smash4Online::ClearPlayerMiiState(ps);
+			BFG_CHECK(!ps.hasMii && ps.miiHatId == 0u && ps.miiOutfitId == 0u);
+			BFG_CHECK((ps.customSpecials == std::array<uint8_t, 4>{ 0u, 0u, 0u, 0u }));
+		}
+
+		// 39c. SearchAckWatchdog FSM + live loopback dropped-packet recovery & blackhole timeout unlock (#73/#74).
+		{
+			using Action = ForGloryOnline::CoreBackend::SearchAckAction;
+			ForGloryOnline::CoreBackend::SearchAckWatchdog wd{};
+			wd.Start(1000u, 1000u, 10000u, 3u);
+			BFG_CHECK(wd.Tick(999u) == Action::None);  // Monotonic clock skew safety
+			BFG_CHECK(wd.Tick(1999u) == Action::None);
+			BFG_CHECK(wd.Tick(2000u) == Action::Resend);          // Retry #1 (1s)
+			BFG_CHECK(wd.Tick(3000u) == Action::Resend);          // Retry #2 (2s)
+			BFG_CHECK(wd.Tick(4000u) == Action::RebindAndResend); // Retry #3 (3s -> fresh UDP socket!)
+			BFG_CHECK(wd.rebindAttempted);
+			BFG_CHECK(wd.Tick(5000u) == Action::Resend);          // Retry #4 (4s on fresh socket)
+			BFG_CHECK(wd.Tick(11000u) == Action::AbortTimeout);   // 10s elapsed -> clean abort
+			BFG_CHECK(wd.timedOut && !wd.active);
+			BFG_CHECK(wd.Tick(15000u) == Action::None);           // Idempotent after timeout
+
+			// Ack arrival before abort suppresses all further retries/timeouts.
+			wd.Start(1000u, 1000u, 10000u, 3u);
+			BFG_CHECK(wd.Tick(2000u) == Action::Resend);
+			wd.OnAckReceived();
+			BFG_CHECK(wd.Tick(4000u) == Action::None);
+			BFG_CHECK(wd.Tick(20000u) == Action::None);
+
+			// Unconditional START/B cancel in State::Searching even when hasQueueAck == false!
+			BFG_CHECK(Smash4Online::CanCancelSearchingByButton(
+				Smash4Online::MatchLifecyclePhase::Searching, false, false, true, false, false));
+			BFG_CHECK(Smash4Online::CanCancelSearchingByButton(
+				Smash4Online::MatchLifecyclePhase::Searching, false, false, false, true, false));
+			BFG_CHECK(!Smash4Online::CanCancelSearchingByButton(
+				Smash4Online::MatchLifecyclePhase::CssInteractive, false, false, true, true, false));
+
+			// Live loopback UDP test 1: drop first QueueJoin packet, ack the retransmitted QueueJoin!
+			wiiunet::udp::ensure_wsa();
+			wiiunet::udp::UdpSock mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			BFG_CHECK(mockMm != wiiunet::udp::kBadSock);
+			wiiunet::udp::set_nonblocking(mockMm);
+			sockaddr_in bindA{};
+			bindA.sin_family = AF_INET;
+			bindA.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			bindA.sin_port = 0;
+			BFG_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&bindA), sizeof(bindA)) == 0);
+			sockaddr_in boundA{};
+			wiiunet::udp::SockLen boundLen = static_cast<wiiunet::udp::SockLen>(sizeof(boundA));
+			BFG_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&boundA), &boundLen) == 0);
+			const uint16_t mockPort = ntohs(boundA.sin_port);
+
+			namespace fs = std::filesystem;
+			const fs::path tmpDir = fs::temp_directory_path() / "cemu_bfg_suite39_ack_watchdog";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+			{
+				std::ofstream uf(tmpDir / "user.json", std::ios::binary | std::ios::trunc);
+				uf << R"({"uid":"11111111-2222-3333-4444-555555555555","connectCode":"TEST#039","displayName":"Tester39","authToken":"tok39","hmacSecret":"0123456789abcdef0123456789abcdef"})";
+			}
+
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::SetSearchAckWatchdogTimeoutsForTest(40u, 320u);
+			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", mockPort, "https://4glory.gg", {});
+			BFG_CHECK(ForGloryOnline::CoreBackend::StartSearch(BrawlOnlineCore::SearchMode::Direct, "PEER#123"));
+
+			int queueJoinsSeen = 0;
+			bool ackedOnRetry = false;
+			for (int iter = 0; iter < 40 && !ackedOnRetry; ++iter)
+			{
+				std::array<uint8_t, 2048> rx{};
+				sockaddr_in from{};
+				wiiunet::udp::SockLen fromLen = static_cast<wiiunet::udp::SockLen>(sizeof(from));
+				while (true)
+				{
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(rx.data()), static_cast<int>(rx.size()), 0,
+					                         reinterpret_cast<sockaddr*>(&from), &fromLen);
+					if (n <= 0)
+						break;
+					smash4_online::MmPacket pkt{};
+					if (smash4_online::decode_mm_packet(rx.data(), static_cast<size_t>(n), pkt) &&
+					    pkt.type == smash4_online::MmMsgType::kQueueJoin)
+					{
+						++queueJoinsSeen;
+						if (queueJoinsSeen >= 2)
+						{
+							smash4_online::MmPacket ack{};
+							ack.type = smash4_online::MmMsgType::kQueueAck;
+							ack.status = smash4_online::MatchmakingError::kOk;
+							ack.queued_players = 1u;
+							ack.queue_ticket = 777u;
+							std::vector<uint8_t> wire;
+							if (smash4_online::encode_mm_packet(ack, wire))
+							{
+								(void)::sendto(mockMm, reinterpret_cast<const char*>(wire.data()),
+								               static_cast<int>(wire.size()), 0,
+								               reinterpret_cast<const sockaddr*>(&from), fromLen);
+							}
+						}
+					}
+				}
+				ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+				const auto st = ForGloryOnline::CoreBackend::GetSearchStatus();
+				if (st.state == BrawlOnlineCore::SearchState::Matchmaking && st.ticketCount == 777)
+				{
+					ackedOnRetry = true;
+					break;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			}
+			BFG_CHECK(queueJoinsSeen >= 2);
+			BFG_CHECK(ackedOnRetry);
+			BFG_CHECK(ForGloryOnline::CoreBackend::GetSearchAckRetryCountForTest() >= 1u);
+			ForGloryOnline::CoreBackend::CancelSearch();
+
+			// Live loopback UDP test 2: blackhole server drops ALL QueueJoins -> rebind fires + clean timeout ErrorEncountered!
+			BFG_CHECK(ForGloryOnline::CoreBackend::StartSearch(BrawlOnlineCore::SearchMode::Direct, "DEAD#999"));
+			std::vector<uint16_t> seenSrcPorts;
+			bool timedOutCleanly = false;
+			for (int iter = 0; iter < 50; ++iter)
+			{
+				std::array<uint8_t, 2048> rx{};
+				sockaddr_in from{};
+				wiiunet::udp::SockLen fromLen = static_cast<wiiunet::udp::SockLen>(sizeof(from));
+				while (true)
+				{
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(rx.data()), static_cast<int>(rx.size()), 0,
+					                         reinterpret_cast<sockaddr*>(&from), &fromLen);
+					if (n <= 0)
+						break;
+					smash4_online::MmPacket pkt{};
+					if (smash4_online::decode_mm_packet(rx.data(), static_cast<size_t>(n), pkt) &&
+					    pkt.type == smash4_online::MmMsgType::kQueueJoin)
+					{
+						const uint16_t sp = ntohs(from.sin_port);
+						if (std::find(seenSrcPorts.begin(), seenSrcPorts.end(), sp) == seenSrcPorts.end())
+							seenSrcPorts.push_back(sp);
+					}
+				}
+				ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+				const auto st = ForGloryOnline::CoreBackend::GetSearchStatus();
+				if (st.state == BrawlOnlineCore::SearchState::ErrorEncountered)
+				{
+					BFG_CHECK(st.errorMessage.find("matchmaking server") != std::string::npos);
+					timedOutCleanly = true;
+					break;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			}
+			BFG_CHECK(timedOutCleanly);
+			BFG_CHECK(ForGloryOnline::CoreBackend::GetSearchAckRebindCountForTest() >= 1u);
+			BFG_CHECK(seenSrcPorts.size() >= 2u); // Proves fresh ephemeral UDP socket was actually bound!
+			ForGloryOnline::CoreBackend::CancelSearch();
+			BFG_CHECK(ForGloryOnline::CoreBackend::GetSearchStatus().state == BrawlOnlineCore::SearchState::Idle);
+			ForGloryOnline::CoreBackend::SetSearchAckWatchdogTimeoutsForTest(0u, 0u);
+			ForGloryOnline::CoreBackend::Shutdown();
+			ForGloryOnline::CoreBackend::SetActive(false);
+			wiiunet::udp::close_sock(mockMm);
+			fs::remove_all(tmpDir, ec);
+		}
+
+		std::printf("  [PASS] Suite 39: Analog+Digital Trigger LRAS, Custom Mii Slot & SearchAckWatchdog (#73/#74)\n");
+	}
 } // namespace
 
 int main()
@@ -9118,10 +9432,13 @@ int main()
 		std::printf("[37/38] TestV037RoomDefaultSssRandomVarietyAndCurated4xmQueueGate...\n");
 		std::fflush(stdout);
 		TestV037RoomDefaultSssRandomVarietyAndCurated4xmQueueGate();
-		std::printf("[38/38] TestV037VisualBlockersRankedSssPingAndInstantCssCoin...\n");
+		std::printf("[38/39] TestV037VisualBlockersRankedSssPingAndInstantCssCoin...\n");
 		std::fflush(stdout);
 		TestV037VisualBlockersRankedSssPingAndInstantCssCoin();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 38 SUITES PASSED\n");
+		std::printf("[39/39] TestV037LrasTriggersCustomMiiSlotAndSearchAckWatchdog...\n");
+		std::fflush(stdout);
+		TestV037LrasTriggersCustomMiiSlotAndSearchAckWatchdog();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 39 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

@@ -533,6 +533,7 @@ namespace Smash4Online
 		{
 			std::lock_guard lk(g_mtx);
 			prevOnlineCssSession = g_onlineCssSession;
+			g_pairedRematchState = PairedRematchState::Idle;
 			g_activeSearchMode = mode;
 			g_activeConnectCode = connectCode;
 			g_searchStartedAt = std::chrono::steady_clock::now();
@@ -3398,6 +3399,7 @@ namespace Smash4Online
 					g_charPickPeerHasKeyConfig = false;
 					g_charPickPeerKeyConfig.fill(0);
 					g_charPickPeerNametag.clear();
+					ClearPlayerMiiState(g_charPickPeerMii);
 					g_charPickPeerName.clear();
 				}
 				if (ho.mode == BrawlOnlineCore::SearchMode::Ranked && BrawlOnlineCore::IsAvailable() && g_coreInited)
@@ -3693,7 +3695,6 @@ namespace Smash4Online
 				if (startNet)
 				{
 					const uint8_t gcMaskNow = g_gcSlotMask.load(std::memory_order_acquire);
-					constexpr uint16_t kGcLrasMask = GameCube::BTN_L | GameCube::BTN_R | GameCube::BTN_A | GameCube::BTN_START;
 					for (int s = 0; s < 8; ++s)
 					{
 						if (!activeHuman[s])
@@ -3701,7 +3702,8 @@ namespace Smash4Online
 						if ((gcMaskNow & (1u << s)) != 0u)
 						{
 							GameCube::PadStatus gc{};
-							if (Rollback::TryGetRollbackGCInput(s, gc) && (gc.buttons & kGcLrasMask) == kGcLrasMask)
+							if (Rollback::TryGetRollbackGCInput(s, gc) &&
+							    IsGcLrasHeld(gc.buttons, gc.triggerL, gc.triggerR))
 							{
 								lrasHeldNow = true;
 								break;
@@ -3710,7 +3712,7 @@ namespace Smash4Online
 						else
 						{
 							Rollback::PadInput p{};
-							if (Rollback::TryGetRollbackInput(s, p) && (p.buttons & kBtnLrasMask) == kBtnLrasMask)
+							if (Rollback::TryGetRollbackInput(s, p) && IsVpadLrasHeld(p.buttons))
 							{
 								lrasHeldNow = true;
 								break;
@@ -3720,8 +3722,8 @@ namespace Smash4Online
 				}
 				else
 				{
-					lrasHeldNow = (g_lastPrimaryHoldCanonical.load(std::memory_order_relaxed) & kBtnLrasMask) == kBtnLrasMask ||
-					              (g_lastInMatchVpadHold.load(std::memory_order_relaxed) & kBtnLrasMask) == kBtnLrasMask;
+					lrasHeldNow = IsVpadLrasHeld(g_lastPrimaryHoldCanonical.load(std::memory_order_relaxed)) ||
+					              IsVpadLrasHeld(g_lastInMatchVpadHold.load(std::memory_order_relaxed));
 				}
 				std::lock_guard lk(g_mtx);
 				if (startNet && !g_activeSetup.pauseEnabled && !lrasHeldNow)
@@ -4098,8 +4100,7 @@ namespace Smash4Online
 							break;
 						}
 						const uint32_t held = g_lastPrimaryHoldCanonical.load(std::memory_order_relaxed);
-						constexpr uint32_t kCanonicalLras = 0x0010u | 0x0020u | 0x8000u | 0x0008u; // L+R+A+START
-						if ((held & kCanonicalLras) == kCanonicalLras)
+						if (IsVpadLrasHeld(held))
 						{
 							if (++abortHoldTicks >= 15)
 							{
@@ -4307,6 +4308,7 @@ namespace Smash4Online
 					g_charPickPeerHasKeyConfig = false;
 					g_charPickPeerKeyConfig.fill(0);
 					g_charPickPeerNametag.clear();
+					ClearPlayerMiiState(g_charPickPeerMii);
 					g_charPickPeerName.clear();
 				}
 			}

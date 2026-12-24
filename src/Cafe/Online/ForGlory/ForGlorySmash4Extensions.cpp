@@ -2427,36 +2427,40 @@ namespace ForGloryOnline::Extensions
 	                     uint8_t fighterId,
 	                     bool allowCustomSize,
 	                     smash4_online::CustomMiiSyncRecord& outRecord,
-	                     std::array<uint8_t, 4>& outSpecials) noexcept
+	                     std::array<uint8_t, 4>& outSpecials,
+	                     uint32_t fallbackMiiSlot) noexcept
 	{
 		outRecord = smash4_online::CustomMiiSyncRecord{};
 		outSpecials = { 0u, 0u, 0u, 0u };
 		if (fighterId < 1u || fighterId > 3u || cssSlot >= 8u)
 			return false;
-		const uint8_t expectedClass = static_cast<uint8_t>(fighterId - 1u);
+
+		const bool defaultMiisOnly =
+			IsEnvFlagTruthy(LookupEnv4Glory("DEFAULT_MIIS_ONLY")) &&
+			!IsEnvFlagTruthy(LookupEnv4Glory("TEST_ALLOW_CUSTOM_COSTUME_WITHOUT_FFLRES"));
 
 		const uint32_t selBase = smash4_online::guest_layout::kAddrLocalCssBlock +
 		                         cssSlot * static_cast<uint32_t>(smash4_online::guest_layout::kLocalCssSlotStride) +
 		                         static_cast<uint32_t>(smash4_online::guest_layout::kLocalCssFighterSelOff);
-		uint32_t miiSlot = 0xFFFFFFFFu;
+		std::array<uint8_t, 4> cssSpecials{ 0u, 0u, 0u, 0u };
+		uint32_t liveMiiSlot = 0xFFFFFFFFu;
 		if (memory_isAddressRangeAccessible(selBase + smash4_online::kCssSelCustomSpecialsOff, 4u))
 		{
 			const uint8_t* sp = reinterpret_cast<const uint8_t*>(
 				memory_getPointerFromVirtualOffset(selBase + smash4_online::kCssSelCustomSpecialsOff));
 			for (size_t i = 0u; i < 4u; ++i)
-				outSpecials[i] = (sp[i] <= smash4_online::kMaxMiiSpecialIdx) ? sp[i] : 0u;
+				cssSpecials[i] = (sp[i] <= smash4_online::kMaxMiiSpecialIdx) ? sp[i] : 0u;
 		}
 		if (memory_isAddressRangeAccessible(selBase + smash4_online::kCssSelMiiSlotOff, 4u))
 		{
 			const uint8_t* p = reinterpret_cast<const uint8_t*>(
 				memory_getPointerFromVirtualOffset(selBase + smash4_online::kCssSelMiiSlotOff));
-			miiSlot = (static_cast<uint32_t>(p[0]) << 24u) |
-			          (static_cast<uint32_t>(p[1]) << 16u) |
-			          (static_cast<uint32_t>(p[2]) << 8u) |
-			          static_cast<uint32_t>(p[3]);
+			liveMiiSlot = (static_cast<uint32_t>(p[0]) << 24u) |
+			              (static_cast<uint32_t>(p[1]) << 16u) |
+			              (static_cast<uint32_t>(p[2]) << 8u) |
+			              static_cast<uint32_t>(p[3]);
 		}
 
-		// Try extracting from live SaveData Mii table if a valid slot is selected.
 		auto readBe32 = [](uint32_t va, uint32_t& v) noexcept -> bool {
 			if (!memory_isAddressRangeAccessible(va, 4u))
 				return false;
@@ -2465,34 +2469,21 @@ namespace ForGloryOnline::Extensions
 			    (static_cast<uint32_t>(p[2]) << 8u) | static_cast<uint32_t>(p[3]);
 			return true;
 		};
+		const uint8_t* sysBuf = nullptr;
+		size_t sysLen = 0u;
 		uint32_t saveMgr = 0u;
 		uint32_t sysVa = 0u;
-		if (miiSlot < smash4_online::kMiiFighterSlotCount &&
-		    readBe32(smash4_online::plugins::save_layout::kSaveManagerPtrVa, saveMgr) &&
+		if (readBe32(smash4_online::plugins::save_layout::kSaveManagerPtrVa, saveMgr) &&
 		    saveMgr >= 0x10000000u && readBe32(saveMgr, sysVa) && sysVa >= 0x10000000u &&
 		    memory_isAddressRangeAccessible(sysVa, smash4_online::plugins::save_layout::kSystemDataSize))
 		{
-			const uint8_t* sysBuf = reinterpret_cast<const uint8_t*>(memory_getPointerFromVirtualOffset(sysVa));
-			std::array<uint8_t, 4> entrySpecials{ 0u, 0u, 0u, 0u };
-			smash4_online::CustomMiiSyncRecord rec{};
-			if (smash4_online::extract_mii_from_system_data_slot(
-			        sysBuf, smash4_online::plugins::save_layout::kSystemDataSize,
-			        miiSlot, rec, entrySpecials) &&
-			    rec.mii_class == expectedClass &&
-			    smash4_online::scrub_custom_mii_sync_record_name(rec) &&
-			    smash4_online::sanitize_custom_mii_sync_record(rec, allowCustomSize))
-			{
-				outRecord = rec;
-				const bool cssHasNonZero =
-					(outSpecials[0] | outSpecials[1] | outSpecials[2] | outSpecials[3]) != 0u;
-				if (!cssHasNonZero)
-					outSpecials = entrySpecials;
-				return true;
-			}
+			sysBuf = reinterpret_cast<const uint8_t*>(memory_getPointerFromVirtualOffset(sysVa));
+			sysLen = smash4_online::plugins::save_layout::kSystemDataSize;
 		}
 
-		// Fall back cleanly to the canonical promotional 1/1/1/1 Guest Mii for this class.
-		return smash4_online::build_default_custom_mii_sync_record(expectedClass, outRecord);
+		return ResolveLocalMiiRecordFromSystemData(
+			sysBuf, sysLen, fighterId, liveMiiSlot, fallbackMiiSlot,
+			cssSpecials, allowCustomSize, defaultMiisOnly, outRecord, outSpecials);
 	}
 
 	bool InjectGuestMiiManagerSlots(const std::array<bool, 8>& active,
