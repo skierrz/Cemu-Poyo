@@ -900,7 +900,16 @@ template <typename Context, typename Iter> inline bool _parse(Context &ctx, inpu
       }
 #endif
       f = strtod(num_str.c_str(), &endp);
-      if (endp == num_str.c_str() + num_str.size()) {
+      if (endp == num_str.c_str() + num_str.size() &&
+          !(
+#ifdef _MSC_VER
+              !_finite(f)
+#elif __cplusplus >= 201103L || !(defined(isnan) && defined(isinf))
+              std::isnan(f) || std::isinf(f)
+#else
+              isnan(f) || isinf(f)
+#endif
+          )) {
         ctx.set_number(f);
         return true;
       }

@@ -1,0 +1,1 @@
+{"format": 1, "name": "4xM Rules", "game": "4xm", "rules": {"stocks": 4, "timeMinutes": 8, "handicap": true, "handicapMaxPercent": 50}, "stages": {"starters": [1, 19, 22, 30, 29], "counterpicks": [3, 41, 10, 21, 54], "omegaStages": [3, 41, 10]}}

@@ -125,8 +125,8 @@ namespace ForGloryOnline::OnlineChatUi
 		constexpr float kFontGrowth = 0.45f;
 		constexpr float kMinFontPx = 13.5f;
 		constexpr float kMaxFontPx = 22.0f;
-		const float dpi = (std::isfinite(dpiScale) && dpiScale > 0.0f) ? dpiScale : 1.0f;
-		const float h = (std::isfinite(safeH) && safeH > 1.0f) ? safeH : kFontBaseHeight;
+		const float dpi = (std::isfinite(dpiScale) && dpiScale > 0.0f) ? std::clamp(dpiScale, 0.5f, 4.0f) : 1.0f;
+		const float h = (std::isfinite(safeH) && safeH > 1.0f) ? std::clamp(safeH, 1.0f, 16384.0f) : kFontBaseHeight;
 		const float logicalH = std::max(h / dpi, 1.0f);
 		const float basePx = dpi * std::clamp(
 			kFontBasePx * std::pow(logicalH / kFontBaseHeight, kFontGrowth),

@@ -252,17 +252,17 @@ namespace ForGloryOnline::ChatText
 			{
 				combiningRun = 0;
 			}
+			const size_t bytes = Utf8Length(cp);
+			const size_t neededCp = pendingSpace ? 2u : 1u;
+			const size_t neededBytes = pendingSpace ? (bytes + 1u) : bytes;
+			if (codePoints + neededCp > kMaxMessageCodePoints || out.size() + neededBytes > kMaxMessageBytes)
+				break;
 			if (pendingSpace)
 			{
-				if (codePoints + 1 > kMaxMessageCodePoints || out.size() + 1 > kMaxMessageBytes)
-					break;
 				out.push_back(' ');
 				++codePoints;
 				pendingSpace = false;
 			}
-			const size_t bytes = Utf8Length(cp);
-			if (codePoints + 1 > kMaxMessageCodePoints || out.size() + bytes > kMaxMessageBytes)
-				break;
 			AppendUtf8(&out, cp);
 			++codePoints;
 			hadNonSpace = true;
