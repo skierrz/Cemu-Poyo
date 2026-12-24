@@ -484,6 +484,7 @@ namespace Smash4Online::Detail
 	int g_roomKickHoldFrames = 0;
 	int g_roomKickHoldSlot = -1;
 	RoomRulesConfig g_roomRules{};
+	std::optional<bool> g_roomGcTriggerFixToggle{};
 	int g_withFriendsCursor = 0;
 	int g_roomRulesCursor = 0;
 	int g_pingPopupCursor = 1;

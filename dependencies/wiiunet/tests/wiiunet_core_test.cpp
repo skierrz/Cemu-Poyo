@@ -2667,6 +2667,111 @@ void test_jp_pppoe_ssdp_punch_window_and_stride_isolation() {
     std::printf("[PASS] test_jp_pppoe_ssdp_punch_window_and_stride_isolation\n");
 }
 
+// ---------------------------------------------------------------------------
+// Test 17: Exhaustive Bone-Stock Vanilla OEM GCC Equivalence, Springless
+//          Digital-Click Pass-Through & Room Trigger-Fix Policy Matrix
+// ---------------------------------------------------------------------------
+void test_vanilla_digital_click_passthrough_bone_stock_equivalence() {
+    // 1. Exhaustive spring-intact OEM GCC domain: raw triggerL in [0..255] x triggerR in [0..255]
+    //    (65,536 combinations), with digital click (kBtnL/kBtnR) asserted whenever clamped >= kTriggerLine,
+    //    AND also without digital click across all 256x256 analog travel values.
+    //    Assert 100% BIT-FOR-BIT IDENTICAL Smash4Pad + 8-byte S4NT wire bytes vs bone-stock Vanilla!
+    uint64_t checked_oem_states = 0u;
+    for (int raw_l = 0; raw_l <= 255; ++raw_l) {
+        const uint8_t tl = retail_clamp_trigger(static_cast<uint8_t>(raw_l));
+        for (int raw_r = 0; raw_r <= 255; ++raw_r) {
+            const uint8_t tr = retail_clamp_trigger(static_cast<uint8_t>(raw_r));
+            // Spring-intact OEM GCC: digital click ONLY engages when analog >= kTriggerLine (48).
+            const int max_l_click = (tl >= kTriggerLine) ? 1 : 0;
+            const int max_r_click = (tr >= kTriggerLine) ? 1 : 0;
+            for (int cl = 0; cl <= max_l_click; ++cl) {
+                for (int cr = 0; cr <= max_r_click; ++cr) {
+                    const uint16_t btns = static_cast<uint16_t>(
+                        kBtnA | (cl ? kBtnL : 0u) | (cr ? kBtnR : 0u));
+                    const Smash4Pad stock = map_raw_gc_to_smash4_pad(
+                        btns, 160u, 110u, 140u, 120u,
+                        static_cast<uint8_t>(raw_l), static_cast<uint8_t>(raw_r),
+                        RectangleProfile::Off);
+                    Smash4Pad with_pass = stock;
+                    apply_local_gc_digital_click_passthrough(with_pass, true);
+                    CHECK(with_pass == stock);
+
+                    uint8_t wire_stock[kSmash4InputSize]{};
+                    uint8_t wire_pass[kSmash4InputSize]{};
+                    pack_smash4_pad(stock, wire_stock);
+                    pack_smash4_pad(with_pass, wire_pass);
+                    CHECK(std::memcmp(wire_stock, wire_pass, kSmash4InputSize) == 0);
+                    ++checked_oem_states;
+                }
+            }
+        }
+    }
+    CHECK(checked_oem_states > 65536u);
+
+    // 2. Springless GCC / tall trigger plugs / mechanical ProGCC 3.2:
+    //    digital click with analog < kTriggerLine (tl in [0..47], raw [0..77]) promotes tl/tr to kTriggerMax (150)
+    //    WITHOUT ever setting kBtnL/kBtnR on analog-only light presses!
+    for (int raw_l = 0; raw_l <= 77; ++raw_l) {
+        const uint8_t clamped_l = retail_clamp_trigger(static_cast<uint8_t>(raw_l));
+        CHECK(clamped_l < kTriggerLine);
+        Smash4Pad springless{};
+        springless.buttons = kBtnL;
+        springless.tl = clamped_l;
+        springless.tr = 12u;
+        apply_local_gc_digital_click_passthrough(springless, true);
+        CHECK(springless.tl == static_cast<uint8_t>(kTriggerMax));
+        CHECK(springless.tr == 12u);
+        CHECK(springless.buttons == kBtnL);
+
+        // Disabled (guest mod auto-yield): 100% untouched!
+        Smash4Pad yielded{};
+        yielded.buttons = kBtnL | kBtnR;
+        yielded.tl = clamped_l;
+        yielded.tr = clamped_l;
+        apply_local_gc_digital_click_passthrough(yielded, false);
+        CHECK(yielded.tl == clamped_l);
+        CHECK(yielded.tr == clamped_l);
+    }
+    for (int raw_r = 0; raw_r <= 77; ++raw_r) {
+        const uint8_t clamped_r = retail_clamp_trigger(static_cast<uint8_t>(raw_r));
+        Smash4Pad springless{};
+        springless.buttons = kBtnR;
+        springless.tl = 0u;
+        springless.tr = clamped_r;
+        apply_local_gc_digital_click_passthrough(springless, true);
+        CHECK(springless.tr == static_cast<uint8_t>(kTriggerMax));
+        CHECK(springless.tl == 0u);
+        CHECK(springless.buttons == kBtnR);
+    }
+
+    // Analog light-press WITHOUT digital click must NEVER synthesize kBtnL/kBtnR or alter tl/tr.
+    for (uint8_t ana = 0u; ana <= kTriggerMax; ++ana) {
+        Smash4Pad light{};
+        light.buttons = 0u;
+        light.tl = ana;
+        light.tr = ana;
+        apply_local_gc_digital_click_passthrough(light, true);
+        CHECK(light.buttons == 0u);
+        CHECK(light.tl == ana);
+        CHECK(light.tr == ana);
+    }
+
+    // 3. Room Trigger-Fix policy matrix:
+    //    - Vanilla outside Rooms (Ranked/Unranked): strictly OFF even if toggles are true.
+    CHECK(!resolve_room_gc_trigger_fix_enabled(/*inRoom=*/false, /*vanilla=*/true, true, true, false));
+    //    - Vanilla inside Room: default OFF, toggleable ON, yields OFF if guest mod patched triggers.
+    CHECK(!resolve_room_gc_trigger_fix_enabled(/*inRoom=*/true, /*vanilla=*/true, false, false, false));
+    CHECK(resolve_room_gc_trigger_fix_enabled(/*inRoom=*/true, /*vanilla=*/true, true, false, false));
+    CHECK(!resolve_room_gc_trigger_fix_enabled(/*inRoom=*/true, /*vanilla=*/true, true, true, true));
+    //    - Mod inside Room: honors toggle ON/OFF, yields OFF if guest mod patched triggers.
+    CHECK(resolve_room_gc_trigger_fix_enabled(/*inRoom=*/true, /*vanilla=*/false, true, true, false));
+    CHECK(!resolve_room_gc_trigger_fix_enabled(/*inRoom=*/true, /*vanilla=*/false, false, true, false));
+    CHECK(!resolve_room_gc_trigger_fix_enabled(/*inRoom=*/true, /*vanilla=*/false, true, true, true));
+
+    std::printf("[PASS] test_vanilla_digital_click_passthrough_bone_stock_equivalence (%llu OEM states bit-exact)\n",
+                static_cast<unsigned long long>(checked_oem_states));
+}
+
 } // namespace
 
 int main() {
@@ -2686,9 +2791,10 @@ int main() {
     test_handshake_late_peer_cached_ack_no_deadlock();
     test_sa_110ms_direct_preference_monotonic_punch_rtt_and_delay_update();
     test_jp_pppoe_ssdp_punch_window_and_stride_isolation();
+    test_vanilla_digital_click_passthrough_bone_stock_equivalence();
 
     if (g_failures == 0) {
-        std::printf("[PASS] wiiunet_core_test: all 16 suites passed (0 allocs on hot path, 25k torture, NAT+LoopWatch+RectangleProfile+LateAck+SA110ms+JpPppoeStride)\n");
+        std::printf("[PASS] wiiunet_core_test: all 17 suites passed (0 allocs on hot path, 25k torture, NAT+LoopWatch+RectangleProfile+LateAck+SA110ms+JpPppoeStride+VanillaDigitalClick)\n");
         return 0;
     }
     std::fprintf(stderr, "[FAIL] wiiunet_core_test: %d failure(s)\n", g_failures);

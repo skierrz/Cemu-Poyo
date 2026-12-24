@@ -186,11 +186,57 @@ namespace ForGloryOnline::Extensions
 		return smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256;
 	}
 
+	// Verified USA v304 cross_f.rpx trigger hook sites scanned for mod auto-yield
+	// (verified directly from Update v304 cross_f.rpx; covers 4xM dev patch_4XM.asm,
+	// Project 4 patch_p4.asm, and Sm4shGccTriggers_v304 / poc-4xm-triggers).
+	struct VanillaTriggerHookSite
+	{
+		uint32_t va = 0u;
+		uint32_t vanillaWord = 0u;
+	};
+	inline constexpr std::array<VanillaTriggerHookSite, 11> kVanillaTriggerHookSites = {{
+		{ 0x03458640u, 0x7C0802A6u }, // Project 4 PadGc::update entry (mflr r0)
+		{ 0x03458680u, 0x2C030000u }, // 4xM dev _hpaClickHook
+		{ 0x03458C34u, 0x915F0000u }, // Sm4shGccTriggers_v304 PadGc::update store #1 (stw r10, 0(r31))
+		{ 0x03458C8Cu, 0x915F0000u }, // Sm4shGccTriggers_v304 PadGc::update store #2 (stw r10, 0(r31))
+		{ 0x03458CE0u, 0x915F0000u }, // Sm4shGccTriggers_v304 PadGc::update store #3 (stw r10, 0(r31))
+		{ 0x030B8F08u, 0x9421FFB8u }, // 4xM dev _hpaPadHook / Project 4 sub_030B8F08 entry
+		{ 0x030B8F60u, 0x8183007Cu }, // Sm4shGccTriggers_v304 sub_030B8F08 mapper check (lwz r12, 124(r3))
+		{ 0x030B76E8u, 0x9421FFD0u }, // Project 4 sub_030B76E8 entry (stwu r1, -0x30(r1))
+		{ 0x030B7724u, 0x811A0000u }, // Sm4shGccTriggers_v304 sub_030B76E8 gc map enter (lwz r8, 0(r26))
+		{ 0x030B7A5Cu, 0xBB210014u }, // Sm4shGccTriggers_v304 sub_030B76E8 gc map exit (lmw r25, 20(r1))
+		{ 0x02E71774u, 0x9421FF90u }, // 4xM dev _hpaCmdHook / Project 4 update_command
+	}};
+
+	template<typename ReadWordFn>
+	inline bool DetectGuestTriggerPatchWithReader(ReadWordFn&& tryReadU32,
+	                                              uint32_t& outVa,
+	                                              uint32_t& outLiveWord,
+	                                              uint32_t& outVanillaWord) noexcept
+	{
+		for (const auto& site : kVanillaTriggerHookSites)
+		{
+			uint32_t liveWord = 0u;
+			if (tryReadU32(site.va, liveWord) && liveWord != site.vanillaWord)
+			{
+				outVa = site.va;
+				outLiveWord = liveWord;
+				outVanillaWord = site.vanillaWord;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	const std::array<VanillaTriggerHookSite, 11>& GetVanillaTriggerHookSites() noexcept;
+
 	// Current resolved policies.
 	smash4_online::Wave1QueueGatePolicy GetWave1QueueGatePolicy() noexcept;
 	smash4_online::GcTriggerFixPolicy GetGcTriggerFixPolicy() noexcept;
-	// Re-scans USA v304 guest trigger hook sites after graphic packs apply (e.g. Sm4shGccTriggers_v304)
-	// and auto-yields host trigger-click synthesis if a guest .asm mod owns trigger separation.
+	bool GetDefaultRoomGcTriggerFixEnabled() noexcept;
+	void SyncEffectiveGcTriggerFixPolicy(bool inRoom, std::optional<bool> roomUserToggle = std::nullopt) noexcept;
+	// Re-scans USA v304 guest trigger hook sites after graphic packs apply (e.g. Sm4shGccTriggers_v304,
+	// Project 4, 4xM dev) and auto-yields BOTH full gcTriggerFix and digital-click pass-through.
 	void RefreshGcTriggerFixAutoYield() noexcept;
 	bool IsModRulesetOverlayActive() noexcept;
 	void GetDefaultOnlineRules(uint8_t& outStocks, uint8_t& outTimeMinutes,
@@ -255,8 +301,11 @@ namespace ForGloryOnline::Extensions
 	bool IsRankedSss2v2TeamsActive() noexcept;
 	Teams2v2StageStrikePlan GetActiveTeams2v2Plan() noexcept;
 	bool CanLocalSlotActOnRankedSss() noexcept;
+	int GetRankedSssLocalSlot() noexcept;
+	int GetRankedSssActiveTurnSlot() noexcept;
 	std::string FormatRankedSss2v2StatusLine() noexcept;
 	bool SubmitLocalRankedSss2v2Action(uint16_t stageId, bool isPick, bool isOmega = false);
+	bool ApplyRemoteRankedSss2v2Action(uint8_t actorSlot, uint16_t stageId, bool isOmega = false);
 	bool ApplyRemoteRankedSss2v2Sync(const Teams2v2StageSyncPacket& pkt);
 	size_t PumpTeams2v2StageSync();
 	void ClearRankedSssSet() noexcept;

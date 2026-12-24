@@ -1229,7 +1229,10 @@ namespace Smash4Online::Detail
 		g_sssLifecycle.store(SssSceneLifecycle::Inactive, std::memory_order_release);
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
+		{
 			ForGloryOnline::Extensions::RefreshGcTriggerFixAutoYield();
+			Smash4Online::SyncRoomGcTriggerFixPolicy();
+		}
 #endif
 		bool isOnlineCss = false;
 		{

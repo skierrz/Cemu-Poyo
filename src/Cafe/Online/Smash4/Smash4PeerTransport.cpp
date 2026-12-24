@@ -748,12 +748,18 @@ namespace Smash4Online::Detail
 						g_activeSetup.stageForm = (rx.isOmega != 0u) ? 1u : 0u;
 					}
 #if defined(ENABLE_4GLORY_PLUGIN)
-					if (IsForGloryMode() &&
-					    ForGloryOnline::Extensions::IsRankedSssActive() &&
-					    !ForGloryOnline::Extensions::IsRankedSss2v2TeamsActive())
+					if (IsForGloryMode() && ForGloryOnline::Extensions::IsRankedSssActive())
 					{
-						(void)ForGloryOnline::Extensions::ApplyRemoteRankedSss1v1Action(
-							rx.actionActors[i], rx.actionStages[i], rx.isOmega != 0u);
+						if (ForGloryOnline::Extensions::IsRankedSss2v2TeamsActive())
+						{
+							(void)ForGloryOnline::Extensions::ApplyRemoteRankedSss2v2Action(
+								rx.actionActors[i], rx.actionStages[i], rx.isOmega != 0u);
+						}
+						else
+						{
+							(void)ForGloryOnline::Extensions::ApplyRemoteRankedSss1v1Action(
+								rx.actionActors[i], rx.actionStages[i], rx.isOmega != 0u);
+						}
 					}
 #endif
 					cemuLog_log(LogType::Force, "[Smash4S4SS] Applied remote action idx={} actor=P{} stage={}",

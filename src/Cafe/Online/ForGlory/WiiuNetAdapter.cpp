@@ -174,6 +174,7 @@ namespace Rollback
 
 		std::atomic<bool> g_localGcTriggerFixEffective{ false };
 		std::atomic<uint8_t> g_localGcTriggerFixThreshold{ wiiunet::smash4::kTriggerLine };
+		std::atomic<bool> g_guestTriggerPatchDetected{ false };
 		std::atomic<uint8_t> g_localRectangleProfile{ 0xFFu }; // 0xFF = lazy-init from FORGLORY_RECTANGLE_MODE
 		std::atomic<uint8_t> g_localRectanglePplusTauntShield{ 0xFFu }; // 0xFF = lazy-init from FORGLORY_RECTANGLE_PPLUS_TAUNT_SHIELD
 	}
@@ -186,12 +187,30 @@ namespace Rollback
 
 	bool IsLocalGcTriggerFixEffective() noexcept
 	{
-		return g_localGcTriggerFixEffective.load(std::memory_order_acquire);
+		return g_localGcTriggerFixEffective.load(std::memory_order_acquire) &&
+		       !g_guestTriggerPatchDetected.load(std::memory_order_acquire);
 	}
 
 	uint8_t GetLocalGcTriggerFixThreshold() noexcept
 	{
 		return g_localGcTriggerFixThreshold.load(std::memory_order_acquire);
+	}
+
+	void SetGuestTriggerPatchDetected(bool detected) noexcept
+	{
+		g_guestTriggerPatchDetected.store(detected, std::memory_order_release);
+		if (detected)
+			g_localGcTriggerFixEffective.store(false, std::memory_order_release);
+	}
+
+	bool IsGuestTriggerPatchDetected() noexcept
+	{
+		return g_guestTriggerPatchDetected.load(std::memory_order_acquire);
+	}
+
+	bool IsLocalGcDigitalClickPassthroughEffective() noexcept
+	{
+		return !g_guestTriggerPatchDetected.load(std::memory_order_acquire);
 	}
 
 	void SetLocalRectangleProfile(wiiunet::smash4::RectangleProfile profile) noexcept
@@ -275,12 +294,22 @@ namespace Rollback
 					in.rawGC.triggerL, in.rawGC.triggerR,
 					effectiveProfile,
 					effectiveTauntShield);
-				// Pre-wire desync-immune per-player GC Trigger Fix (hard-locked OFF on Vanilla;
-				// applied strictly to local outgoing input BEFORE wire packing; idempotent).
-				wiiunet::smash4::apply_local_gc_trigger_fix(
-					pad,
-					IsLocalGcTriggerFixEffective(),
-					GetLocalGcTriggerFixThreshold());
+				// Pre-wire desync-immune per-player trigger handling (strictly on local outgoing input
+				// BEFORE wire packing; auto-yields whenever a guest mod patches cross_f.rpx triggers):
+				//   - Full gcTriggerFix when enabled (4xM / Room toggle ON).
+				//   - Otherwise digital-click-only pass-through (zero OEM impact, promotes springless
+				//     GCC / tall-plug / ProGCC 3.2 digital click when tl/tr < kTriggerLine).
+				if (IsLocalGcTriggerFixEffective())
+				{
+					wiiunet::smash4::apply_local_gc_trigger_fix(
+						pad,
+						true,
+						GetLocalGcTriggerFixThreshold());
+				}
+				else if (IsLocalGcDigitalClickPassthroughEffective())
+				{
+					wiiunet::smash4::apply_local_gc_digital_click_passthrough(pad, true);
+				}
 			}
 			else
 			{
@@ -299,10 +328,17 @@ namespace Rollback
 				                                              0, wiiunet::smash4::kTriggerMax));
 				pad.tr = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lrint(SanitizeFiniteFloat(in.triggerR, 0.0f, 1.0f) * wiiunet::smash4::kTriggerMax)),
 				                                              0, wiiunet::smash4::kTriggerMax));
-				wiiunet::smash4::apply_local_gc_trigger_fix(
-					pad,
-					IsLocalGcTriggerFixEffective(),
-					GetLocalGcTriggerFixThreshold());
+				if (IsLocalGcTriggerFixEffective())
+				{
+					wiiunet::smash4::apply_local_gc_trigger_fix(
+						pad,
+						true,
+						GetLocalGcTriggerFixThreshold());
+				}
+				else if (IsLocalGcDigitalClickPassthroughEffective())
+				{
+					wiiunet::smash4::apply_local_gc_digital_click_passthrough(pad, true);
+				}
 			}
 			return wiiunet::smash4::pack_smash4_blob(pad, wiiunet::kInputFlagConnected);
 		}

@@ -917,6 +917,7 @@ namespace Smash4Online
 			out.roomRules = g_roomRules;
 			out.roomRulesTab = g_roomRulesTab;
 			out.roomStageSwitchCursor = g_roomStageSwitchCursor;
+			out.roomGcTriggerFix = IsRoomGcTriggerFixEnabled();
 			if (!g_roomRulesToast.empty() && now < g_roomRulesToastUntil)
 				out.roomRulesToast = g_roomRulesToast;
 			out.availableRulesets = g_availableRulesets;
@@ -1349,6 +1350,16 @@ namespace Smash4Online
 				{
 					out.sssCursors.rankedModal = true;
 					out.sssCursors.isLocalTurn = ForGloryOnline::Extensions::CanLocalSlotActOnRankedSss();
+					out.sssCursors.activeTurnSlot = ForGloryOnline::Extensions::GetRankedSssActiveTurnSlot();
+				}
+				else if (!ss.anyonePicks && ss.active && ss.actorSlot >= 0 && ss.actorSlot < 4)
+				{
+					out.sssCursors.activeTurnSlot = ss.actorSlot;
+				}
+#else
+				if (!ss.anyonePicks && ss.active && ss.actorSlot >= 0 && ss.actorSlot < 4)
+				{
+					out.sssCursors.activeTurnSlot = ss.actorSlot;
 				}
 #endif
 				float lnx = -1.0f;
@@ -1370,6 +1381,14 @@ namespace Smash4Online
 					mySlot = g_activeHandover.localSlot;
 				else if (g_sssAnyonePicksCoord.active)
 					mySlot = static_cast<int>(g_sssAnyonePicksCoord.localSlot);
+#if defined(ENABLE_4GLORY_PLUGIN)
+				else if (IsForGloryMode() && ForGloryOnline::Extensions::IsRankedSssActive())
+				{
+					const int rSlot = ForGloryOnline::Extensions::GetRankedSssLocalSlot();
+					if (rSlot >= 0 && rSlot < 4)
+						mySlot = rSlot;
+				}
+#endif
 				out.sssCursors.localSlot = std::clamp(mySlot, 0, 3);
 				bool isDoublesSss = g_activeSetup.teamBattle;
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -1818,6 +1837,7 @@ namespace Smash4Online
 			g_activeSearchMode = BrawlOnlineCore::SearchMode::Teams;
 			g_roomLocalReady = false;
 			g_inRoomSessionMode = true;
+			g_roomGcTriggerFixToggle.reset();
 			g_onlineCssSession = true;
 			g_rulesSigInitialized = false;
 			g_lastSyncedRulesSig.clear();
@@ -1835,6 +1855,7 @@ namespace Smash4Online
 				g_cssReadyBannerShown = false;
 			}
 		}
+		SyncRoomGcTriggerFixPolicy();
 		if (wasOn1v1Css)
 			ArmPendingOnlineCssReplace(kVaMeleeLocalSeqSceneName);
 		return BrawlOnlineCore::RoomCreate(isPublic, teams);
@@ -1856,6 +1877,7 @@ namespace Smash4Online
 			g_activeSearchMode = BrawlOnlineCore::SearchMode::Teams;
 			g_roomLocalReady = false;
 			g_inRoomSessionMode = true;
+			g_roomGcTriggerFixToggle.reset();
 			g_onlineCssSession = true;
 			g_rulesSigInitialized = false;
 			g_lastSyncedRulesSig.clear();
@@ -1873,6 +1895,7 @@ namespace Smash4Online
 				g_cssReadyBannerShown = false;
 			}
 		}
+		SyncRoomGcTriggerFixPolicy();
 		if (wasOn1v1Css)
 			ArmPendingOnlineCssReplace(kVaMeleeLocalSeqSceneName);
 		return true;
@@ -1886,6 +1909,7 @@ namespace Smash4Online
 			g_onlineCssLock = false;
 			g_roomBarFocused = false;
 			g_inRoomSessionMode = false;
+			g_roomGcTriggerFixToggle.reset();
 			g_inNativeRuleFlow.store(false, std::memory_order_release);
 			g_pendingOpenNativeRules.store(false, std::memory_order_release);
 		g_pendingResultsNetDetach.store(false, std::memory_order_release);
@@ -1897,6 +1921,7 @@ namespace Smash4Online
 			g_directKickHoldSlot = -1;
 			g_directKickHoldFrames = 0;
 		}
+		SyncRoomGcTriggerFixPolicy();
 		g_chatHasLinesOrActive.store(false, std::memory_order_release);
 		g_chatCacheDirty.store(true, std::memory_order_release);
 		ForGloryOnline::OnlineChatUi::SetForceOpen(false);

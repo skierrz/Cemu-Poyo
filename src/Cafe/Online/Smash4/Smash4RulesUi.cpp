@@ -1,4 +1,8 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
+#include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
+#endif
 
 namespace Smash4Online::Detail
 {
@@ -779,6 +783,54 @@ namespace Smash4Online
 		PushRoomRulesToWire(fixed, true, true);
 	}
 
+	void SyncRoomGcTriggerFixPolicy() noexcept
+	{
+		bool inRoom = false;
+		std::optional<bool> roomToggle;
+		{
+			std::lock_guard lk(g_mtx);
+			inRoom = g_inRoomSessionMode;
+			roomToggle = g_roomGcTriggerFixToggle;
+		}
+#if defined(ENABLE_4GLORY_PLUGIN)
+		ForGloryOnline::Extensions::SyncEffectiveGcTriggerFixPolicy(inRoom, roomToggle);
+#else
+		(void)inRoom;
+		(void)roomToggle;
+#endif
+	}
+
+	void SetRoomGcTriggerFix(bool enabled)
+	{
+		{
+			std::lock_guard lk(g_mtx);
+			g_roomGcTriggerFixToggle = enabled;
+		}
+		SyncRoomGcTriggerFixPolicy();
+	}
+
+	bool IsRoomGcTriggerFixEnabled() noexcept
+	{
+		bool inRoom = false;
+		std::optional<bool> roomToggle;
+		{
+			std::lock_guard lk(g_mtx);
+			inRoom = g_inRoomSessionMode;
+			roomToggle = g_roomGcTriggerFixToggle;
+		}
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (Rollback::IsGuestTriggerPatchDetected())
+			return false;
+		if (!inRoom)
+			return Rollback::IsLocalGcTriggerFixEffective();
+		if (roomToggle.has_value())
+			return *roomToggle;
+		return ForGloryOnline::Extensions::GetDefaultRoomGcTriggerFixEnabled();
+#else
+		return inRoom && roomToggle.value_or(false);
+#endif
+	}
+
 	void CycleRoomRuleRow(int row, int delta)
 	{
 		int tab = 0;
@@ -788,10 +840,17 @@ namespace Smash4Online
 			tab = g_roomRulesTab;
 			cfg = g_roomRules;
 		}
-		if (tab == 5) // LOCAL tab: Input Delay 0..9f (always editable by both host & guest!)
+		if (tab == 5) // LOCAL tab: Input Delay 0..9f + Room GC Trigger Fix (always editable by host & guest!)
 		{
 			if (row == 0)
+			{
 				Rollback::SetUserInputDelay(std::clamp(Rollback::GetEffectiveInputDelay() + delta, 0, 9));
+			}
+			else if (row == 1)
+			{
+				SetRoomGcTriggerFix(!IsRoomGcTriggerFixEnabled());
+				g_pendingCssSfx.store(1u, std::memory_order_release);
+			}
 			return;
 		}
 		const auto rm = GetEffectiveRoomSnapshot();

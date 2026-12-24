@@ -565,6 +565,7 @@ namespace Smash4Online::Detail
 	extern int g_roomKickHoldFrames;
 	extern int g_roomKickHoldSlot;
 	extern RoomRulesConfig g_roomRules;
+	extern std::optional<bool> g_roomGcTriggerFixToggle;
 	extern int g_withFriendsCursor;
 	extern int g_roomRulesCursor;
 	extern int g_pingPopupCursor;

@@ -141,10 +141,17 @@ namespace Rollback
 	// FORGLORY_LOOPBACK_BIND is enabled or every configured relay/peer endpoint is loopback.
 	std::string ResolveEffectiveBindHost(const WiiuNetConfig& cfg);
 
-	// Local pre-wire GC Trigger Fix policy (hard-locked OFF on Vanilla; updated by ForGlorySmash4Extensions).
+	// Local pre-wire GC Trigger Fix policy (hard-locked OFF on Vanilla outside Rooms; updated by ForGlorySmash4Extensions).
 	void SetLocalGcTriggerFixPolicy(bool effectiveEnabled, uint8_t threshold) noexcept;
 	bool IsLocalGcTriggerFixEffective() noexcept;
 	uint8_t GetLocalGcTriggerFixThreshold() noexcept;
+
+	// Guest cross_f.rpx trigger-patch detection (auto-yields BOTH full gcTriggerFix AND
+	// digital-click-only pass-through whenever Project 4 / 4xM dev / Sm4shGccTriggers_v304
+	// patches retail PadGc/BattleMapper trigger hooks).
+	void SetGuestTriggerPatchDetected(bool detected) noexcept;
+	bool IsGuestTriggerPatchDetected() noexcept;
+	bool IsLocalGcDigitalClickPassthroughEffective() noexcept;
 
 	// Hostile-float-safe pacing adjustment helper (shared with RollbackNet::PaceAndSampleSubframe).
 	inline int64_t ComputeRollbackPacingAdjustmentNs(float rawAhead) noexcept

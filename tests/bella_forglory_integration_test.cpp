@@ -38,7 +38,9 @@ namespace fs = std::filesystem;
 #include "smash4_online/mii_sync.h"
 #include "smash4_online/mii_trophy_ffl.h"
 #include "smash4_online/nametag_filter.h"
+#include "smash4_online/overlay_canvas.h"
 #include "smash4_online/plugins/mod_ruleset_plugin.h"
+#include "smash4_online/plugins/ranked_sss_plugin.h"
 #include "smash4_online/replay_format.h"
 #include "smash4_online/save_unlock_plugin.h"
 #include "smash4_online/wave1_policy.h"
@@ -11237,6 +11239,350 @@ namespace
 
 		std::printf("  [PASS] Suite 49: 4P 2v2 Host-vs-Guest Symmetry & Post-Mii-Desync Stuck Search Recovery\n");
 	}
+
+	// Suite 50: Springless GCC Digital-Click Pass-Through Bone-Stock Vanilla Equivalence,
+	// Project 4 / 4xM Dev Auto-Yield (All 11 Verified VAs), Room Trigger-Fix Toggle,
+	// 2v2 Stacked Vertical SSS Player Cards (16:9 + 4:3), and 2v2 Stage-Strike / 2P+ Cursor Audit
+	void TestV038VanillaDigitalClickAutoYieldAnd2v2StackedSssCards()
+	{
+		using namespace wiiunet::smash4;
+		using namespace smash4_online::stage_strike;
+
+		// 1. Exhaustive Bone-Stock Vanilla OEM GCC Equivalence through PackPadInputToWiiuNetBlob:
+		//    Every spring-intact OEM GCC state (raw triggerL 0..255 x triggerR 0..255, digital click
+		//    asserted only when clamped analog >= kTriggerLine=48) MUST produce 100% BIT-FOR-BIT
+		//    IDENTICAL 8-byte S4NT wire blobs whether digital-click pass-through is ON or OFF
+		//    (0 bits changed, 0 desyncs even across heterogeneous peers!).
+		Rollback::SetLocalRectangleProfile(RectangleProfile::Off);
+		Rollback::SetLocalGcTriggerFixPolicy(false, kTriggerLine);
+		uint64_t oemChecked = 0u;
+		for (int rawL = 0; rawL <= 255; ++rawL)
+		{
+			const uint8_t tl = retail_clamp_trigger(static_cast<uint8_t>(rawL));
+			const int maxClickL = (tl >= kTriggerLine) ? 1 : 0;
+			for (int rawR = 0; rawR <= 255; ++rawR)
+			{
+				const uint8_t tr = retail_clamp_trigger(static_cast<uint8_t>(rawR));
+				const int maxClickR = (tr >= kTriggerLine) ? 1 : 0;
+				for (int cl = 0; cl <= maxClickL; ++cl)
+				{
+					for (int cr = 0; cr <= maxClickR; ++cr)
+					{
+						Rollback::PadInput in{};
+						in.hasRawGC = true;
+						in.rawGC = GameCube::PadStatus::Neutral();
+						in.rawGC.buttons = static_cast<uint16_t>(
+							kBtnB | (cl ? kBtnL : 0u) | (cr ? kBtnR : 0u));
+						in.rawGC.stickX = 152u;
+						in.rawGC.stickY = 104u;
+						in.rawGC.cStickX = 128u;
+						in.rawGC.cStickY = 128u;
+						in.rawGC.triggerL = static_cast<uint8_t>(rawL);
+						in.rawGC.triggerR = static_cast<uint8_t>(rawR);
+
+						Rollback::SetGuestTriggerPatchDetected(false); // Digital-click pass-through ON
+						const wiiunet::InputBlob blobPass = Rollback::PackPadInputToWiiuNetBlob(
+							in, Rollback::WiiuNetWireMode::Smash4CrossplayHpad, true);
+
+						Rollback::SetGuestTriggerPatchDetected(true); // Bone-stock (pass-through OFF)
+						const wiiunet::InputBlob blobStock = Rollback::PackPadInputToWiiuNetBlob(
+							in, Rollback::WiiuNetWireMode::Smash4CrossplayHpad, true);
+
+						BFG_CHECK(blobPass.flags == blobStock.flags);
+						BFG_CHECK(std::memcmp(blobPass.data.data(), blobStock.data.data(), kSmash4InputSize) == 0);
+						++oemChecked;
+					}
+				}
+			}
+		}
+		BFG_CHECK(oemChecked > 65536u);
+
+		// 2. Springless GCC / tall trigger plug / mechanical ProGCC 3.2:
+		//    Digital L/R click with raw analog [0..77] (clamped tl/tr in [0..47]) promotes tl/tr -> 150
+		//    in Vanilla while NEVER changing analog light-press (buttons == 0), and yields 100% when
+		//    a guest mod trigger patch is detected!
+		for (int raw = 0; raw <= 77; ++raw)
+		{
+			Rollback::PadInput springless{};
+			springless.hasRawGC = true;
+			springless.rawGC = GameCube::PadStatus::Neutral();
+			springless.rawGC.buttons = kBtnL;
+			springless.rawGC.stickX = 128u;
+			springless.rawGC.stickY = 128u;
+			springless.rawGC.cStickX = 128u;
+			springless.rawGC.cStickY = 128u;
+			springless.rawGC.triggerL = static_cast<uint8_t>(raw);
+			springless.rawGC.triggerR = 0u;
+
+			Rollback::SetGuestTriggerPatchDetected(false);
+			const auto blobOn = Rollback::PackPadInputToWiiuNetBlob(
+				springless, Rollback::WiiuNetWireMode::Smash4CrossplayHpad, true);
+			const Smash4Pad decOn = unpack_smash4_blob(blobOn);
+			BFG_CHECK(decOn.buttons == kBtnL);
+			BFG_CHECK(decOn.tl == static_cast<uint8_t>(kTriggerMax));
+			BFG_CHECK(decOn.tr == 0u);
+
+			// Auto-yield when guest mod patches triggers -> raw tl passes through untouched!
+			Rollback::SetGuestTriggerPatchDetected(true);
+			const auto blobYield = Rollback::PackPadInputToWiiuNetBlob(
+				springless, Rollback::WiiuNetWireMode::Smash4CrossplayHpad, true);
+			const Smash4Pad decYield = unpack_smash4_blob(blobYield);
+			BFG_CHECK(decYield.buttons == kBtnL);
+			BFG_CHECK(decYield.tl == retail_clamp_trigger(static_cast<uint8_t>(raw)));
+		}
+		Rollback::SetGuestTriggerPatchDetected(false);
+
+		// 3. Project 4 & 4xM Dev cross_f.rpx Auto-Yield across ALL 11 verified USA v304 hook VAs:
+		//    Verify exact instruction words and that patching ANY ONE site triggers auto-yield.
+		const auto& sites = ForGloryOnline::Extensions::kVanillaTriggerHookSites;
+		BFG_CHECK(sites.size() == 11u);
+		auto expectSite = [&](uint32_t va, uint32_t expectedWord) {
+			bool found = false;
+			for (const auto& s : sites)
+			{
+				if (s.va == va)
+				{
+					BFG_CHECK(s.vanillaWord == expectedWord);
+					found = true;
+					break;
+				}
+			}
+			BFG_CHECK(found);
+		};
+		expectSite(0x03458640u, 0x7C0802A6u); // Project 4 PadGc::update entry
+		expectSite(0x03458680u, 0x2C030000u); // 4xM dev _hpaClickHook
+		expectSite(0x03458C34u, 0x915F0000u); // Sm4shGccTriggers_v304 store #1
+		expectSite(0x03458C8Cu, 0x915F0000u); // Sm4shGccTriggers_v304 store #2
+		expectSite(0x03458CE0u, 0x915F0000u); // Sm4shGccTriggers_v304 store #3
+		expectSite(0x030B8F08u, 0x9421FFB8u); // 4xM dev / Project 4 mapper update
+		expectSite(0x030B8F60u, 0x8183007Cu); // Sm4shGccTriggers_v304 mapper check
+		expectSite(0x030B76E8u, 0x9421FFD0u); // Project 4 sub_030B76E8 entry
+		expectSite(0x030B7724u, 0x811A0000u); // Sm4shGccTriggers_v304 gc map enter
+		expectSite(0x030B7A5Cu, 0xBB210014u); // Sm4shGccTriggers_v304 gc map exit
+		expectSite(0x02E71774u, 0x9421FF90u); // 4xM dev / Project 4 update_command
+
+		// Clean vanilla memory -> no patch detected; single patched word at each of the 11 VAs -> detected!
+		{
+			uint32_t outVa = 0u, outLive = 0u, outVan = 0u;
+			const bool cleanDetected = ForGloryOnline::Extensions::DetectGuestTriggerPatchWithReader(
+				[&](uint32_t va, uint32_t& outW) noexcept -> bool {
+					for (const auto& s : sites)
+						if (s.va == va) { outW = s.vanillaWord; return true; }
+					return false;
+				},
+				outVa, outLive, outVan);
+			BFG_CHECK(!cleanDetected);
+
+			for (const auto& target : sites)
+			{
+				outVa = 0u; outLive = 0u; outVan = 0u;
+				const bool patched = ForGloryOnline::Extensions::DetectGuestTriggerPatchWithReader(
+					[&](uint32_t va, uint32_t& outW) noexcept -> bool {
+						for (const auto& s : sites)
+						{
+							if (s.va == va)
+							{
+								outW = (va == target.va) ? 0x48000001u : s.vanillaWord; // simulated `bl` hook
+								return true;
+							}
+						}
+						return false;
+					},
+					outVa, outLive, outVan);
+				BFG_CHECK(patched);
+				BFG_CHECK(outVa == target.va);
+				BFG_CHECK(outLive == 0x48000001u);
+				BFG_CHECK(outVan == target.vanillaWord);
+			}
+		}
+
+		// 4. Room Trigger-Fix Toggle policy verification (Vanilla Room default OFF / toggleable ON,
+		//    4xM Room default ON / toggleable OFF, Vanilla Ranked/Unranked strictly OFF,
+		//    unlisted mod default OFF per G7.4, guest trigger patch always yields OFF):
+		{
+			const auto& van = smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256;
+			const auto& fxm = smash4_online::kCanonicalListedModManifests[0];
+			std::array<uint8_t, 32> unlisted{};
+			unlisted[0] = 0x5Au;
+
+			BFG_CHECK(!smash4_online::resolve_room_gc_trigger_fix_policy(van, false, true, false).effective_enabled);
+			BFG_CHECK(!smash4_online::resolve_room_gc_trigger_fix_policy(van, true, std::nullopt, false).effective_enabled);
+			BFG_CHECK(smash4_online::resolve_room_gc_trigger_fix_policy(van, true, true, false).effective_enabled);
+			BFG_CHECK(!smash4_online::resolve_room_gc_trigger_fix_policy(van, true, true, true).effective_enabled);
+
+			BFG_CHECK(smash4_online::resolve_room_gc_trigger_fix_policy(fxm, true, std::nullopt, false).effective_enabled);
+			BFG_CHECK(!smash4_online::resolve_room_gc_trigger_fix_policy(fxm, true, false, false).effective_enabled);
+			BFG_CHECK(!smash4_online::resolve_room_gc_trigger_fix_policy(fxm, true, true, true).effective_enabled);
+
+			BFG_CHECK(!smash4_online::resolve_room_gc_trigger_fix_policy(unlisted, true, std::nullopt, false).effective_enabled);
+			BFG_CHECK(smash4_online::resolve_room_gc_trigger_fix_policy(unlisted, true, true, false).effective_enabled);
+		}
+
+		// 5. 2v2 Stacked Vertical Player Cards geometry (16:9 + 4:3) + unflipped portraits:
+		{
+			struct Vp { float w; float h; };
+			const Vp viewports[] = {
+				{ 1920.0f, 1080.0f },
+				{ 1280.0f, 720.0f },
+				{ 1440.0f, 1080.0f },
+				{ 1024.0f, 768.0f },
+			};
+			const auto ruleset = RankedStageRulesetConfig::default_smash4_competitive();
+			RankedStageStrikeState strike;
+			BFG_CHECK(strike.begin_team_set(ruleset, 0xCAFEBABEULL, 0u, 0u, 0u, 2u, 1000u, false));
+			const auto snap = strike.snapshot(1000u);
+
+			auto overlaps = [](const RankedSssRect& a, const RankedSssRect& b) noexcept -> bool {
+				return (a.x < b.x + b.w) && (a.x + a.w > b.x) &&
+				       (a.y < b.y + b.h) && (a.y + a.h > b.y);
+			};
+
+			for (const auto& vp : viewports)
+			{
+				const float u = vp.h / 1080.0f;
+				const auto cards = compute_ranked_sss_card_layout(0.0f, 0.0f, vp.w, vp.h);
+				const auto grid = compute_brawlonline_sss_layout(snap, vp.w, vp.h);
+
+				// Vertical stacking: P1 cleanly above P2 (left), P3 cleanly above P4 (right)
+				BFG_CHECK(cards.left_2v2_top.card.y + cards.left_2v2_top.card.h + 10.0f * u <= cards.left_2v2_bottom.card.y);
+				BFG_CHECK(cards.right_2v2_top.card.y + cards.right_2v2_top.card.h + 10.0f * u <= cards.right_2v2_bottom.card.y);
+
+				const RankedSssRect heroRect{ vp.w * 0.333f, 160.0f * u, vp.w * 0.334f, 474.0f * u };
+				const RankedSssRect bottomHint{ 34.0f * u, 1020.0f * u, 420.0f * u, 42.0f * u };
+				const RankedSssCardGeometry all4[4] = {
+					cards.left_2v2_top, cards.left_2v2_bottom,
+					cards.right_2v2_top, cards.right_2v2_bottom
+				};
+				for (const auto& c : all4)
+				{
+					BFG_CHECK(c.card.x >= 0.0f && c.card.x + c.card.w <= vp.w);
+					BFG_CHECK(c.card.y >= 220.0f * u && c.card.y + c.card.h <= 1006.0f * u);
+					BFG_CHECK(!overlaps(c.card, heroRect));
+					BFG_CHECK(!overlaps(c.card, bottomHint));
+					BFG_CHECK(!overlaps(c.card, cards.center_grid_safe_zone));
+					for (const auto& t : grid.tiles)
+					{
+						const RankedSssRect tr{ t.center_x - t.tile_w * 0.5f, t.center_y - t.tile_h * 0.5f, t.tile_w, t.tile_h };
+						BFG_CHECK(!overlaps(c.card, tr));
+					}
+				}
+			}
+
+			// Verify unflipped portraits on all 4 stacked cards (P1, P2, P3, P4)
+			std::vector<uint8_t> asym(8u * 8u * 4u, 0u);
+			for (uint32_t y = 0u; y < 8u; ++y)
+			{
+				for (uint32_t x = 0u; x < 8u; ++x)
+				{
+					const size_t off = (y * 8u + x) * 4u;
+					asym[off + 0u] = (x < 4u) ? 240u : 15u;
+					asym[off + 1u] = 20u;
+					asym[off + 2u] = (x < 4u) ? 15u : 240u;
+					asym[off + 3u] = 255u;
+				}
+			}
+			const smash4_online::overlay::RgbaSpriteView spr{ asym.data(), 8u, 8u };
+			const auto layout1080 = compute_ranked_sss_card_layout(0.0f, 0.0f, 1920.0f, 1080.0f);
+			smash4_online::overlay::OverlayCanvas canvas(1920, 1080);
+			canvas.clear(0u);
+			for (int side = 0; side < 2; ++side)
+			{
+				RankedSssTeamCardDisplay td{};
+				td.is_2v2 = true;
+				td.team_side = static_cast<uint8_t>(side);
+				td.member_count = 2u;
+				td.is_active_turn = (side == 0);
+				td.members[0].port_index = static_cast<uint8_t>(side * 2);
+				td.members[0].shown_name = side == 0 ? "RedOne" : "BlueOne";
+				td.members[0].fighter_label = side == 0 ? "Mario" : "Cloud";
+				td.members[0].is_active_turn = (side == 0);
+				td.members[1].port_index = static_cast<uint8_t>(side * 2 + 1);
+				td.members[1].shown_name = side == 0 ? "RedTwo" : "BlueTwo";
+				td.members[1].fighter_label = side == 0 ? "Fox" : "Sheik";
+				td.members[1].is_active_turn = (side == 0);
+				const auto& tg = (side == 0) ? layout1080.left_2v2_top : layout1080.right_2v2_top;
+				const auto& bg = (side == 0) ? layout1080.left_2v2_bottom : layout1080.right_2v2_bottom;
+				smash4_online::overlay::draw_ranked_sss_team_stacked_cards(
+					canvas, 0.0f, 0.0f, tg, bg, td, spr, spr, side == 1, 1.0f, nullptr, nullptr);
+				for (const auto& cg : { tg, bg })
+				{
+					const int lx = static_cast<int>(std::floor(cg.card.x + cg.card.w * 0.25f));
+					const int rx = static_cast<int>(std::floor(cg.card.x + cg.card.w * 0.75f));
+					const int py = static_cast<int>(std::floor(cg.card.y + cg.card.h * 0.35f));
+					const uint32_t pl = canvas.get_pixel(lx, py);
+					const uint32_t pr = canvas.get_pixel(rx, py);
+					BFG_CHECK((pl & 0xFFu) > ((pl >> 16u) & 0xFFu));
+					BFG_CHECK(((pr >> 16u) & 0xFFu) > (pr & 0xFFu));
+				}
+			}
+		}
+
+		// 6. 2v2 Stage-Striking captain enforcement, Team Blue slot-2 coin-flip alignment, & 2P+ Cursor Audit:
+		{
+			std::array<ForGloryOnline::Teams2v2SeatInput, 4> seats{};
+			seats[0] = { true, 0u };
+			seats[1] = { true, 0u };
+			seats[2] = { true, 1u };
+			seats[3] = { true, 1u };
+			const auto plan = ForGloryOnline::ResolveTeams2v2StageStrikePlan(seats);
+			BFG_CHECK(plan.valid);
+			BFG_CHECK(plan.captainSlot[0] == 0u);
+			BFG_CHECK(plan.captainSlot[1] == 2u);
+			// Team Blue captain is slot 2 (P3) -> SideOfSlot(2) == 1 (never broken by actorSlot < 2!)
+			BFG_CHECK(plan.SideOfSlot(2) == 1);
+			BFG_CHECK(plan.CanSlotActForSide(0, 0u));
+			BFG_CHECK(!plan.CanSlotActForSide(1, 0u)); // P2 non-captain cannot act
+			BFG_CHECK(plan.CanSlotActForSide(2, 1u));  // P3 Team Blue captain acts for Side 1
+			BFG_CHECK(!plan.CanSlotActForSide(3, 1u)); // P4 non-captain cannot act
+
+			// Align seed to Team Blue first striker (actorSlot = 2 -> desiredFirstSide = 1)
+			uint64_t seed = 0x534D345355533330ULL;
+			while (deterministic_first_striker_side(seed) != static_cast<uint8_t>(plan.SideOfSlot(2)))
+				++seed;
+			RankedStageStrikeState teamBlueFirst;
+			BFG_CHECK(teamBlueFirst.begin_team_set(
+				RankedStageRulesetConfig::default_smash4_competitive(),
+				seed, /*local_slot=*/2u, /*local_side=*/1u,
+				plan.captainSlot[0], plan.captainSlot[1], 1000u, false));
+			const auto s0 = teamBlueFirst.snapshot(1000u);
+			BFG_CHECK(s0.active_turn_side == 1u);
+			BFG_CHECK(s0.is_local_turn);
+			// Non-captain P4 (slot 3) rejected with kNotTeamCaptain
+			BFG_CHECK(teamBlueFirst.submit_strike_for_slot(3u, 1u, 1u, 1100u) == StrikeRejectReason::kNotTeamCaptain);
+			// Captain P3 (slot 2) strikes Battlefield (1) -> turn advances to Side 0 (P1)
+			BFG_CHECK(teamBlueFirst.submit_strike_for_slot(2u, 1u, 1u, 1100u) == StrikeRejectReason::kOk);
+			BFG_CHECK(teamBlueFirst.snapshot(1100u).active_turn_side == 0u);
+			// Captain P1 (slot 0) strikes 2 stages (2, 20) -> turn returns to Side 1 (P3)
+			BFG_CHECK(teamBlueFirst.submit_strike_for_slot(0u, 0u, 2u, 1200u) == StrikeRejectReason::kOk);
+			BFG_CHECK(teamBlueFirst.submit_strike_for_slot(0u, 0u, 20u, 1300u) == StrikeRejectReason::kOk);
+			BFG_CHECK(teamBlueFirst.snapshot(1300u).active_turn_side == 1u);
+			// Captain P3 (slot 2) strikes 29 -> 30 (Smashville) auto-locks!
+			BFG_CHECK(teamBlueFirst.submit_strike_for_slot(2u, 1u, 29u, 1400u) == StrikeRejectReason::kOk);
+			const auto sDone = teamBlueFirst.snapshot(1400u);
+			BFG_CHECK(sDone.stage_locked && sDone.decided_stage_id == 30u);
+
+			// 2P/3P/4P SSS cursor color & cross-page hide/recovery verification
+			BFG_CHECK(Smash4Online::ResolveSssCursorColorIndex(0, true, 0u) == 0); // P1 Team Red
+			BFG_CHECK(Smash4Online::ResolveSssCursorColorIndex(1, true, 0u) == 0); // P2 Team Red
+			BFG_CHECK(Smash4Online::ResolveSssCursorColorIndex(2, true, 1u) == 1); // P3 Team Blue
+			BFG_CHECK(Smash4Online::ResolveSssCursorColorIndex(3, true, 1u) == 1); // P4 Team Blue
+			BFG_CHECK(Smash4Online::ResolveSssCursorColorIndex(2, false, 0u) == 2); // 3P/4P FFA P3 = Yellow
+			BFG_CHECK(Smash4Online::ResolveSssCursorColorIndex(3, false, 0u) == 3); // 4P FFA P4 = Green
+
+			Smash4Online::SssRemoteCursorDisplayState rc{};
+			BFG_CHECK(Smash4Online::StepRemoteSssCursor(rc, true, 0.50f, 0.72f, 0u, 0u, 1000u, 1016u));
+			BFG_CHECK(rc.visible && std::fabs(rc.curX - 0.50f) < 1e-4f);
+			// Different page hides cleanly
+			BFG_CHECK(!Smash4Online::StepRemoteSssCursor(rc, true, 0.50f, 0.72f, 1u, 0u, 1016u, 1032u));
+			BFG_CHECK(!rc.visible);
+			// Returning to same page recovers cleanly
+			BFG_CHECK(Smash4Online::StepRemoteSssCursor(rc, true, 0.62f, 0.78f, 0u, 0u, 1032u, 1048u));
+			BFG_CHECK(rc.visible && std::fabs(rc.curX - 0.62f) < 1e-4f);
+		}
+
+		std::printf("  [PASS] Suite 50: Vanilla Digital-Click Bone-Stock Equivalence (%llu OEM states), 11-VA Mod Auto-Yield, Room Toggle, 2v2 Stacked SSS Cards & Cursor Audit\n",
+			static_cast<unsigned long long>(oemChecked));
+	}
 } // namespace
 
 int main()
@@ -11387,10 +11733,13 @@ int main()
 		std::printf("[48/49] TestV038WithFriendsGuardSecondaryPadRoutingAndLiveUserJsonSync...\n");
 		std::fflush(stdout);
 		TestV038WithFriendsGuardSecondaryPadRoutingAndLiveUserJsonSync();
-		std::printf("[49/49] TestV038Doubles2v2SymmetryAndPostDesyncSearchRecovery...\n");
+		std::printf("[49/50] TestV038Doubles2v2SymmetryAndPostDesyncSearchRecovery...\n");
 		std::fflush(stdout);
 		TestV038Doubles2v2SymmetryAndPostDesyncSearchRecovery();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 49 SUITES PASSED\n");
+		std::printf("[50/50] TestV038VanillaDigitalClickAutoYieldAnd2v2StackedSssCards...\n");
+		std::fflush(stdout);
+		TestV038VanillaDigitalClickAutoYieldAnd2v2StackedSssCards();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 50 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

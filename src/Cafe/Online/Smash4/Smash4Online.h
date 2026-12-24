@@ -816,6 +816,7 @@ namespace Smash4Online
 		int roomRulesCursor = 0;     // row cursor inside active tab
 		int roomRulesTab = 0;        // 0=RULES, 1=MORE RULES, 2=MATCH SETUP, 3=STAGE SWITCH, 4=ITEMS, 5=LOCAL
 		int roomStageSwitchCursor = 0;
+		bool roomGcTriggerFix = false; // Local Room GC Trigger Fix toggle (Vanilla default OFF, 4xM default ON)
 		std::string roomRulesToast;
 		std::vector<BrawlOnlineCore::RoomRulesetEntry> availableRulesets;
 		int selectedRulesetIdx = 0;
@@ -924,6 +925,7 @@ namespace Smash4Online
 			bool teamBattle = false;
 			bool rankedModal = false;
 			bool isLocalTurn = true;
+			int activeTurnSlot = -1; // 0..3 when a specific slot/captain holds the turn, -1 when anyone-picks/none
 			std::array<uint8_t, 4> slotTeamIds{ 0u, 1u, 2u, 3u };
 			uint64_t nowMs = 0u;
 			struct RemoteCursor
@@ -1203,6 +1205,9 @@ namespace Smash4Online
 	void SetRoomRules(const RoomRulesConfig& rules);
 	void SetRoomRulesTab(int tab);
 	void CycleRoomRuleRow(int row, int delta);
+	void SetRoomGcTriggerFix(bool enabled);
+	bool IsRoomGcTriggerFixEnabled() noexcept;
+	void SyncRoomGcTriggerFixPolicy() noexcept;
 	void RespondRankedPingCheck(bool accept);
 	void SetPingCheckThresholdMs(uint32_t ms);
 	void TriggerTestDesync(bool enabled);

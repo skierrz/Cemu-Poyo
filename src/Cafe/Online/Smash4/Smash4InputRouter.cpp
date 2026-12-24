@@ -1240,7 +1240,7 @@ namespace Smash4Online
 								case 1: maxRows = 5; break;                     // MORE RULES
 								case 2: maxRows = 6; break;                     // MATCH SETUP
 								case 4: maxRows = 2; break;                     // ITEMS
-								case 5: maxRows = 1; break;                     // LOCAL
+								case 5: maxRows = 2; break;                     // LOCAL (Input Delay + GC Trigger Fix)
 								default: maxRows = 1; break;
 								}
 								int cur = 0;
