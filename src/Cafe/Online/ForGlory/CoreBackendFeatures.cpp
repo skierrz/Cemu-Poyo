@@ -61,13 +61,17 @@ namespace ForGloryOnline::CoreBackend
 				std::string bodyJson;
 				std::vector<std::pair<std::string, std::string>> headers;
 				std::function<void(smash4_online::HttpPostResponse)> cb;
+				uint32_t timeoutMs = 5000u;
 			};
 
 			std::mutex g_httpMtx;
 			std::condition_variable g_httpCv;
 			std::deque<PendingHttpJob> g_httpQueue;
 			bool g_httpStop = false;
+			std::atomic<bool> g_httpStoppingFast{ false };
 			std::thread g_httpWorker;
+			std::mutex g_telemetryTestSinkMtx;
+			MatchTelemetryTestSinkFn g_telemetryTestSink;
 
 			std::string UrlEncodeQuery(std::string_view raw)
 			{
@@ -163,7 +167,9 @@ namespace ForGloryOnline::CoreBackend
 					resp.error = "WinHttpOpenRequest failed";
 					return resp;
 				}
-				(void)::WinHttpSetTimeouts(hReq, 3000, 3000, 5000, 5000);
+				const DWORD reqTimeoutMs = static_cast<DWORD>(std::clamp<uint32_t>(job.timeoutMs, 500u, 15000u));
+				const DWORD connTimeoutMs = std::min<DWORD>(reqTimeoutMs, 3000u);
+				(void)::WinHttpSetTimeouts(hReq, connTimeoutMs, connTimeoutMs, reqTimeoutMs, reqTimeoutMs);
 				for (const auto& [k, v] : job.headers)
 				{
 					const std::wstring line = utf8ToWide(k + ": " + v + "\r\n");
@@ -382,7 +388,8 @@ namespace ForGloryOnline::CoreBackend
 		                             std::string url,
 		                             std::string bodyJson,
 		                             std::vector<std::pair<std::string, std::string>> headers,
-		                             std::function<void(smash4_online::HttpPostResponse)> cb)
+		                             std::function<void(smash4_online::HttpPostResponse)> cb,
+		                             uint32_t timeoutMs)
 		{
 			std::lock_guard lk(g_httpMtx);
 			if (g_httpStop)
@@ -390,11 +397,12 @@ namespace ForGloryOnline::CoreBackend
 				if (g_httpWorker.joinable())
 					return;
 				g_httpStop = false;
+				g_httpStoppingFast.store(false, std::memory_order_release);
 			}
 			if (g_httpQueue.size() >= 32u)
 				g_httpQueue.pop_front();
 			g_httpQueue.push_back(PendingHttpJob{
-				std::move(method), std::move(url), std::move(bodyJson), std::move(headers), std::move(cb)
+				std::move(method), std::move(url), std::move(bodyJson), std::move(headers), std::move(cb), timeoutMs
 			});
 			if (!g_httpWorker.joinable())
 				g_httpWorker = std::thread(&HttpWorkerLoop);
@@ -404,6 +412,7 @@ namespace ForGloryOnline::CoreBackend
 		void StopHttpWorker() noexcept
 		{
 			std::thread toJoin;
+			g_httpStoppingFast.store(true, std::memory_order_release);
 			{
 				std::lock_guard lk(g_httpMtx);
 				g_httpStop = true;
@@ -416,6 +425,7 @@ namespace ForGloryOnline::CoreBackend
 				toJoin.join();
 			std::lock_guard lk(g_httpMtx);
 			g_httpStop = false;
+			g_httpStoppingFast.store(false, std::memory_order_release);
 		}
 
 		smash4_online::ReplayRecorder g_replayRecorder;
@@ -2217,5 +2227,289 @@ namespace ForGloryOnline::CoreBackend
 			? Detail::g_spectateUploader.stats().chunks_emitted
 			: static_cast<uint64_t>(Detail::g_spectateLastChunksEmitted);
 		spectateChunks = static_cast<uint32_t>(std::min<uint64_t>(liveChunks, UINT32_MAX));
+	}
+
+	std::string GetConfiguredRegion()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		return SanitizeMatchTelemetryRegion(Detail::g_region);
+	}
+
+	std::string FormatMatchTelemetryModHash(const std::array<uint8_t, 32>& sha256)
+	{
+		if (!smash4_online::is_non_zero_manifest(sha256) ||
+		    smash4_online::is_canonical_vanilla_manifest(sha256))
+		{
+			return "vanilla";
+		}
+		for (const auto& listed : smash4_online::kCanonicalListedModManifests)
+		{
+			if (sha256 == listed)
+				return "4xm";
+		}
+		return Detail::BytesToHexLower(sha256.data(), sha256.size());
+	}
+
+	std::string SanitizeMatchTelemetryRegion(std::string_view raw)
+	{
+		std::string out;
+		out.reserve(std::min<size_t>(raw.size(), 32u));
+		for (char ch : raw)
+		{
+			const unsigned char u = static_cast<unsigned char>(ch);
+			const char lower = (u >= 'A' && u <= 'Z') ? static_cast<char>(u - 'A' + 'a') : ch;
+			const bool ok = (lower >= 'a' && lower <= 'z') || (lower >= '0' && lower <= '9') ||
+				lower == '-' || lower == '_';
+			if (!ok)
+				continue;
+			out.push_back(lower);
+			if (out.size() >= 32u)
+				break;
+		}
+		return out;
+	}
+
+	std::string NormalizeMatchTelemetryMode(std::string_view raw)
+	{
+		const std::string lower = Detail::ToLowerAscii(Detail::TrimAscii(raw));
+		if (lower == "for_glory_1v1" || lower == "unranked") return "for_glory_1v1";
+		if (lower == "for_glory_smash") return "for_glory_smash";
+		if (lower == "for_glory_team" || lower == "twos") return "for_glory_team";
+		if (lower == "for_fun_smash") return "for_fun_smash";
+		if (lower == "for_fun_team") return "for_fun_team";
+		if (lower == "with_friends" || lower == "rooms") return "with_friends";
+		if (lower == "ranked" || lower == "ranked_1v1") return "ranked";
+		if (lower == "direct") return "direct";
+		return "for_glory_1v1";
+	}
+
+	std::string NormalizeMatchTelemetryRoute(std::string_view raw)
+	{
+		const std::string lower = Detail::ToLowerAscii(Detail::TrimAscii(raw));
+		if (lower == "direct-v4" || lower == "direct-udp") return "direct-v4";
+		if (lower == "direct-v6") return "direct-v6";
+		if (lower == "relay") return "relay";
+		return "unknown";
+	}
+
+	std::string NormalizeMatchTelemetryEndReason(std::string_view raw)
+	{
+		const std::string lower = Detail::ToLowerAscii(Detail::TrimAscii(raw));
+		if (lower == "complete") return "complete";
+		if (lower == "lras") return "lras";
+		if (lower == "desync") return "desync";
+		if (lower == "disconnect") return "disconnect";
+		if (lower == "timeout") return "timeout";
+		return "unknown";
+	}
+
+	std::string ResolveMatchTelemetryClientVersion(const char* envOverride)
+	{
+		const char* raw = (envOverride && envOverride[0]) ? envOverride : Detail::LookupEnv4Glory("CLIENT_VERSION");
+		std::string src = (raw && raw[0]) ? Detail::TrimAscii(raw) : std::string(kDefaultClientVersion);
+		std::string out;
+		out.reserve(std::min<size_t>(src.size(), 64u));
+		for (char ch : src)
+		{
+			const unsigned char u = static_cast<unsigned char>(ch);
+			if (u >= 0x20u && u <= 0x7Eu)
+			{
+				out.push_back(ch);
+				if (out.size() >= 64u)
+					break;
+			}
+		}
+		return out.empty() ? std::string(kDefaultClientVersion) : out;
+	}
+
+	std::string BuildMatchTelemetryMatchId(std::string_view baseMatchId, uint32_t gameNumber, uint64_t matchSeed)
+	{
+		auto isSafeId = [](char c) noexcept {
+			const unsigned char u = static_cast<unsigned char>(c);
+			return (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') || (u >= '0' && u <= '9') ||
+				c == '-' || c == '_' || c == '.' || c == ':';
+		};
+		std::string clean;
+		clean.reserve(std::min<size_t>(baseMatchId.size(), 112u));
+		for (char c : baseMatchId)
+		{
+			if (isSafeId(c))
+			{
+				clean.push_back(c);
+				if (clean.size() >= 112u)
+					break;
+			}
+		}
+		const uint32_t gn = std::max<uint32_t>(1u, gameNumber);
+		if (clean.empty())
+		{
+			char seedBuf[48]{};
+			std::snprintf(seedBuf, sizeof(seedBuf), "direct-%016llx",
+				static_cast<unsigned long long>(matchSeed));
+			clean = seedBuf;
+		}
+		return clean + ":g" + std::to_string(gn);
+	}
+
+	std::string BuildMatchTelemetryJson(const MatchTelemetryPayload& payload)
+	{
+		auto sanitizeId = [](std::string_view raw, size_t maxLen) {
+			std::string out;
+			out.reserve(std::min<size_t>(raw.size(), maxLen));
+			for (char c : raw)
+			{
+				const unsigned char u = static_cast<unsigned char>(c);
+				const bool ok = (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') || (u >= '0' && u <= '9') ||
+					c == '-' || c == '_' || c == '.' || c == ':';
+				if (!ok)
+					continue;
+				out.push_back(c);
+				if (out.size() >= maxLen)
+					break;
+			}
+			return out;
+		};
+		auto sanitizePrintable = [](std::string_view raw, size_t maxLen) {
+			std::string out;
+			out.reserve(std::min<size_t>(raw.size(), maxLen));
+			for (char c : raw)
+			{
+				const unsigned char u = static_cast<unsigned char>(c);
+				if (u < 0x20u || u > 0x7Eu)
+					continue;
+				out.push_back(c);
+				if (out.size() >= maxLen)
+					break;
+			}
+			return out;
+		};
+
+		const std::string matchId = sanitizeId(payload.matchId, 128u);
+		if (matchId.empty())
+			return {};
+
+		const std::string mode = NormalizeMatchTelemetryMode(payload.mode);
+		const std::string modHash = sanitizeId(payload.modHash, 64u);
+		const std::string region = SanitizeMatchTelemetryRegion(payload.region);
+		const std::string clientVersion = payload.clientVersion.empty()
+			? ResolveMatchTelemetryClientVersion()
+			: sanitizePrintable(payload.clientVersion, 64u);
+		const std::string route = NormalizeMatchTelemetryRoute(payload.route);
+		const std::string endReason = NormalizeMatchTelemetryEndReason(payload.endReason);
+
+		const int64_t rttMs = std::clamp<int64_t>(payload.rttMs, 0, 60000);
+		const int64_t jitterMs = std::clamp<int64_t>(payload.jitterMs, 0, 60000);
+		const int64_t delayFrames = std::clamp<int64_t>(payload.delayFrames, 0, 30);
+		const int64_t framesPlayed = static_cast<int64_t>(std::min<uint64_t>(payload.framesPlayed, 10000000u));
+		const int64_t rollbacks = static_cast<int64_t>(std::min<uint64_t>(payload.rollbacks, 10000000u));
+		const int64_t avgDepthX100 = static_cast<int64_t>(std::min<uint64_t>(payload.avgDepthX100, 6000u));
+		const int64_t maxDepth = static_cast<int64_t>(std::min<uint64_t>(payload.maxDepth, 60u));
+		const int64_t stalls = static_cast<int64_t>(std::min<uint64_t>(payload.stalls, 1000000u));
+
+		picojson::object o;
+		o["matchId"] = picojson::value(matchId);
+		o["mode"] = picojson::value(mode);
+		o["modHash"] = picojson::value(modHash);
+		o["region"] = picojson::value(region);
+		o["clientVersion"] = picojson::value(clientVersion);
+
+		o["route"] = picojson::value(route);
+		o["switchedToDirect"] = picojson::value(payload.switchedToDirect);
+		o["rttMs"] = picojson::value(static_cast<double>(rttMs));
+		if (payload.relayLegMs.has_value())
+			o["relayLegMs"] = picojson::value(static_cast<double>(std::clamp<int32_t>(*payload.relayLegMs, 0, 60000)));
+		else
+			o["relayLegMs"] = picojson::value();
+		o["jitterMs"] = picojson::value(static_cast<double>(jitterMs));
+		o["delayFrames"] = picojson::value(static_cast<double>(delayFrames));
+
+		o["framesPlayed"] = picojson::value(static_cast<double>(framesPlayed));
+		o["rollbacks"] = picojson::value(static_cast<double>(rollbacks));
+		o["avgDepthX100"] = picojson::value(static_cast<double>(avgDepthX100));
+		o["maxDepth"] = picojson::value(static_cast<double>(maxDepth));
+		o["stalls"] = picojson::value(static_cast<double>(stalls));
+		o["endReason"] = picojson::value(endReason);
+
+		auto putOptCounter = [&](const char* key, const std::optional<uint64_t>& val, uint64_t maxVal) {
+			if (val.has_value())
+				o[key] = picojson::value(static_cast<double>(std::min<uint64_t>(*val, maxVal)));
+			else
+				o[key] = picojson::value();
+		};
+		putOptCounter("audioPlays", payload.audioPlays, 1000000000u);
+		putOptCounter("audioBgmDefers", payload.audioBgmDefers, 1000000000u);
+		putOptCounter("audioRingUnderruns", payload.audioRingUnderruns, 1000000000u);
+		putOptCounter("audioLeakedPins", payload.audioLeakedPins, 1000000000u);
+		putOptCounter("shaderRuntimeCompiled", payload.shaderRuntimeCompiled, 1000000000u);
+		putOptCounter("shaderSyncStalls", payload.shaderSyncStalls, 1000000000u);
+		putOptCounter("shaderAsyncSkips", payload.shaderAsyncSkips, 1000000000u);
+		putOptCounter("shaderMaxCompileUs", payload.shaderMaxCompileUs, 60000000u);
+
+		const std::string json = picojson::value(o).serialize();
+		if (json.size() > kMatchTelemetryMaxJsonBytes)
+			return {};
+		return json;
+	}
+
+	void SetMatchTelemetrySinkForTest(MatchTelemetryTestSinkFn sink)
+	{
+		std::lock_guard lk(Detail::g_telemetryTestSinkMtx);
+		Detail::g_telemetryTestSink = std::move(sink);
+	}
+
+	bool SubmitMatchTelemetryAsync(const MatchTelemetryPayload& payload)
+	{
+		if (Detail::g_httpStoppingFast.load(std::memory_order_acquire))
+			return false;
+
+		const std::string bodyJson = BuildMatchTelemetryJson(payload);
+		if (bodyJson.empty())
+			return false;
+
+		std::string url;
+		std::vector<std::pair<std::string, std::string>> headers;
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			if (!Detail::g_initialized ||
+			    Detail::g_userIdentity.uid_str.empty() ||
+			    Detail::g_userIdentity.play_key.empty())
+			{
+				return false;
+			}
+			const std::string baseUrl = Detail::ResolveRankedApiBaseUrlLocked();
+			if (baseUrl.empty())
+				return false;
+			url = baseUrl + "/v1/matches/telemetry";
+			headers = Detail::BuildRankedHeadersLocked(/*isPost=*/true);
+		}
+
+		MatchTelemetryTestSinkFn testSink;
+		{
+			std::lock_guard lk(Detail::g_telemetryTestSinkMtx);
+			testSink = Detail::g_telemetryTestSink;
+		}
+		if (testSink)
+		{
+			testSink(url, bodyJson, headers);
+			return true;
+		}
+
+		// One-shot fire-and-forget post on background worker thread with short timeout (2000 ms).
+		// Drops cleanly on offline/shutdown without ever blocking gameplay, CSS, or Cemu exit.
+		Detail::EnqueueHttpRequestAsync(
+			"POST",
+			std::move(url),
+			bodyJson,
+			std::move(headers),
+			[](smash4_online::HttpPostResponse resp) {
+				if (!resp.transport_ok || resp.http_status < 200 || resp.http_status >= 300)
+				{
+					Detail::EmitLog("[ForGlory:Telemetry] POST /v1/matches/telemetry dropped (status=" +
+						std::to_string(resp.http_status) +
+						(resp.error.empty() ? std::string{} : (" err=" + resp.error)) + ")");
+				}
+			},
+			/*timeoutMs=*/2000u);
+		return true;
 	}
 } // namespace ForGloryOnline::CoreBackend

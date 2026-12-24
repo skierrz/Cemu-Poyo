@@ -25,6 +25,8 @@ namespace Smash4AudioRollback
 		bool g_hooksRegistered = false;
 		AudioLatencyRing::Stats g_ringStatsAtMatchBegin{};
 		bool g_hasRingStatsAtMatchBegin = false;
+		std::mutex g_lastTelemetryMtx;
+		AudioMatchTelemetry g_lastMatchTelemetry{};
 
 		bool SnapshotTvRingStats(AudioLatencyRing::Stats& outStats) noexcept
 		{
@@ -428,6 +430,10 @@ namespace Smash4AudioRollback
 		g_bankUnloadDepth.Clear();
 		g_hasRingStatsAtMatchBegin = false;
 		g_ringStatsAtMatchBegin = AudioLatencyRing::Stats{};
+		{
+			std::lock_guard lk(g_lastTelemetryMtx);
+			g_lastMatchTelemetry = AudioMatchTelemetry{};
+		}
 		g_core.Reset();
 	}
 
@@ -443,6 +449,10 @@ namespace Smash4AudioRollback
 		g_bankUnloadDepth.Clear();
 		g_ringStatsAtMatchBegin = AudioLatencyRing::Stats{};
 		g_hasRingStatsAtMatchBegin = SnapshotTvRingStats(g_ringStatsAtMatchBegin);
+		{
+			std::lock_guard lk(g_lastTelemetryMtx);
+			g_lastMatchTelemetry = AudioMatchTelemetry{};
+		}
 		const bool envEnabled = IsRollbackFreeAudioEnvEnabled();
 		const bool armed = g_core.BeginMatch(
 			memory_base, &MemValidCb, nullptr,
@@ -484,6 +494,14 @@ namespace Smash4AudioRollback
 					: ringEnd;
 			}
 			const Stats st = g_core.GetStats();
+			{
+				std::lock_guard lk(g_lastTelemetryMtx);
+				g_lastMatchTelemetry.valid = true;
+				g_lastMatchTelemetry.plays = st.playsRecorded;
+				g_lastMatchTelemetry.bgmDefers = st.bgmStopsDeferred;
+				g_lastMatchTelemetry.ringUnderruns = ringDelta.underrunEvents;
+				g_lastMatchTelemetry.leakedPins = st.pinsActive;
+			}
 			cemuLog_log(LogType::Force,
 				"[Smash4AudioRb] Match summary: plays={} reattach={} newResim={} stopped={} bgmKept={} supStops={} bind={} rel={} refRb={} bankFlush={} pins={}/{}/{} bgmDefer={} bgmCancel={} bgmExec={} bgmBankDefer={} ringUnderrun={} ringOverflow={} ringSoftTrim={} ringReprime={} ringFade={} ringRb={}",
 				st.playsRecorded, st.reattachedSfx, st.newResimSfx, st.stoppedSfx,
@@ -498,6 +516,15 @@ namespace Smash4AudioRollback
 		g_hasRingStatsAtMatchBegin = false;
 		g_ringStatsAtMatchBegin = AudioLatencyRing::Stats{};
 		Smash4Online::Detail::EmitVulkanShaderMatchSummaryOnce();
+	}
+
+	bool GetLastMatchTelemetry(AudioMatchTelemetry& out) noexcept
+	{
+		std::lock_guard lk(g_lastTelemetryMtx);
+		if (!g_lastMatchTelemetry.valid)
+			return false;
+		out = g_lastMatchTelemetry;
+		return true;
 	}
 
 	void OnBeforeRestore(int32_t targetFrame) noexcept

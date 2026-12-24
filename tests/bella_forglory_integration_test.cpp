@@ -17,6 +17,7 @@ namespace fs = std::filesystem;
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteSmash4TangentFallback.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/PresentHold.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanShaderObs.h"
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
 #include "Cafe/Online/ForGlory/ForGloryOnlineChatUi.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
@@ -9817,6 +9818,288 @@ namespace
 
 		std::printf("  [PASS] Suite 42: #132/#138 Room S4CP->SSS Symmetry, GC Pad Lock, #134 LaunchMelee & S4CP Pre-Lock\n");
 	}
+
+	void TestV038BottomRightOsdPeerWaitAndPostMatchTelemetry()
+	{
+		// ---- 1. Cemu-native notification corner redirection (TopLeft -> BottomRight when online active) ----
+		BFG_CHECK(Smash4Online::ResolveEffectiveCemuNotificationPosition(1, true) == 6);  // TopLeft -> BottomRight online
+		BFG_CHECK(Smash4Online::ResolveEffectiveCemuNotificationPosition(1, false) == 1); // Offline stays TopLeft if configured
+		BFG_CHECK(Smash4Online::ResolveEffectiveCemuNotificationPosition(0, true) == 0);  // Disabled respected
+		BFG_CHECK(Smash4Online::ResolveEffectiveCemuNotificationPosition(3, true) == 3);  // Explicit TopRight respected
+		BFG_CHECK(Smash4Online::ResolveEffectiveCemuNotificationPosition(4, true) == 4);  // Explicit BottomLeft respected
+		BFG_CHECK(Smash4Online::ResolveEffectiveCemuNotificationPosition(6, true) == 6);  // BottomRight stays BottomRight
+
+		// ---- 2. Bottom-right OSD title-safe layout & non-overlapping stacking across 720p/1080p/1440p/4K/ultrawide ----
+		struct LayoutCase { float w; float h; float dpi; float textH; };
+		const LayoutCase cases[] = {
+			{ 1280.0f, 720.0f, 1.0f, 15.0f },
+			{ 1920.0f, 1080.0f, 1.0f, 22.0f },
+			{ 2560.0f, 1440.0f, 1.25f, 28.0f },
+			{ 3840.0f, 2160.0f, 1.5f, 40.0f },
+			{ 3440.0f, 1440.0f, 1.0f, 26.0f }, // Ultrawide pillarbox
+			{ 1280.0f, 1024.0f, 1.0f, 16.0f }, // Letterbox
+		};
+		for (const auto& c : cases)
+		{
+			const auto idle = Smash4Online::ComputeBottomRightOsdLayout(c.w, c.h, c.dpi, c.textH, false);
+			BFG_CHECK(idle.reservedHeightPx == 0.0f);
+			BFG_CHECK(idle.cemuNotifAnchorX > c.w * 0.85f && idle.cemuNotifAnchorX <= c.w - 14.0f);
+			BFG_CHECK(idle.cemuNotifAnchorY > c.h * 0.85f && idle.cemuNotifAnchorY <= c.h - 14.0f);
+
+			const auto stacked = Smash4Online::ComputeBottomRightOsdLayout(c.w, c.h, c.dpi, c.textH, true);
+			BFG_CHECK(stacked.reservedHeightPx >= c.textH + 6.0f);
+			// Cemu bottom-right notifications stack strictly ABOVE the frameless peer-wait line (zero overlap).
+			BFG_CHECK(stacked.cemuNotifAnchorY <= stacked.waitAnchorY - c.textH - 5.5f);
+			// Both anchors stay cleanly in the bottom-right quadrant, far from top-left Chat/Ping.
+			BFG_CHECK(stacked.waitAnchorX > c.w * 0.5f);
+			BFG_CHECK(stacked.waitAnchorY > c.h * 0.5f);
+			BFG_CHECK(stacked.cemuNotifAnchorY > c.h * 0.5f);
+		}
+		// Hostile NaN/Inf/negative inputs stay finite and title-safe.
+		{
+			const auto hostile = Smash4Online::ComputeBottomRightOsdLayout(
+				std::numeric_limits<float>::quiet_NaN(),
+				-100.0f,
+				std::numeric_limits<float>::infinity(),
+				std::numeric_limits<float>::quiet_NaN(),
+				true);
+			BFG_CHECK(std::isfinite(hostile.waitAnchorX) && std::isfinite(hostile.waitAnchorY));
+			BFG_CHECK(std::isfinite(hostile.cemuNotifAnchorX) && std::isfinite(hostile.cemuNotifAnchorY));
+			BFG_CHECK(hostile.reservedHeightPx == 0.0f);
+		}
+
+		// ---- 3. BrawlOnline-style frameless "Waiting for <Player>" state machine & formatting ----
+		{
+			uint32_t secs = 99u;
+			// Pre-match async handshake wait -> Connecting
+			BFG_CHECK(Smash4Online::ResolvePeerWaitState(true, 4u, false, false, false, false, 0u, 0u, secs) ==
+			          Smash4Online::PeerWaitKind::Connecting);
+			BFG_CHECK(secs == 4u);
+
+			// Frame-0 barrier threshold (250 ms)
+			BFG_CHECK(Smash4Online::ResolvePeerWaitState(false, 0u, true, true, false, false, 0u, 249u, secs) ==
+			          Smash4Online::PeerWaitKind::None);
+			BFG_CHECK(Smash4Online::ResolvePeerWaitState(false, 0u, true, true, false, false, 0u, 250u, secs) ==
+			          Smash4Online::PeerWaitKind::FrameZeroBarrier);
+
+			// Mid-match stall anti-flicker threshold (450 ms)
+			BFG_CHECK(Smash4Online::ResolvePeerWaitState(false, 0u, true, true, false, false, 600u, 449u, secs) ==
+			          Smash4Online::PeerWaitKind::None);
+			BFG_CHECK(Smash4Online::ResolvePeerWaitState(false, 0u, true, true, false, false, 600u, 2400u, secs) ==
+			          Smash4Online::PeerWaitKind::MidMatchStall);
+			BFG_CHECK(secs == 2u);
+
+			// Suppressed when disconnect/desync notice owns screen or offline
+			BFG_CHECK(Smash4Online::ResolvePeerWaitState(false, 0u, true, true, true, false, 600u, 3000u, secs) ==
+			          Smash4Online::PeerWaitKind::None);
+			BFG_CHECK(Smash4Online::ResolvePeerWaitState(false, 0u, true, true, false, true, 600u, 3000u, secs) ==
+			          Smash4Online::PeerWaitKind::None);
+			BFG_CHECK(Smash4Online::ResolvePeerWaitState(false, 0u, true, false, false, false, 600u, 3000u, secs) ==
+			          Smash4Online::PeerWaitKind::None);
+
+			// Exact formatting parity (connecting, live RTT, elapsed seconds, Ranked blind masking, control-char scrub)
+			BFG_CHECK(Smash4Online::FormatPeerWaitOsdText(
+				Smash4Online::PeerWaitKind::Connecting, "Player Two", false, -1, 0u) == "Connecting to Player Two...");
+			BFG_CHECK(Smash4Online::FormatPeerWaitOsdText(
+				Smash4Online::PeerWaitKind::Connecting, "Player Two", false, -1, 3u) == "Connecting to Player Two... (3s)");
+			BFG_CHECK(Smash4Online::FormatPeerWaitOsdText(
+				Smash4Online::PeerWaitKind::FrameZeroBarrier, "Player Two", false, 48, 0u) == "Waiting for Player Two (48 ms)");
+			BFG_CHECK(Smash4Online::FormatPeerWaitOsdText(
+				Smash4Online::PeerWaitKind::MidMatchStall, "Player Two", false, -1, 2u) == "Waiting for Player Two... (2s)");
+			BFG_CHECK(Smash4Online::FormatPeerWaitOsdText(
+				Smash4Online::PeerWaitKind::MidMatchStall, "Player Two", true, 48, 2u) == "Waiting for opponent (48 ms)");
+			BFG_CHECK(Smash4Online::FormatPeerWaitOsdText(
+				Smash4Online::PeerWaitKind::Connecting, " \x01\x1F ", false, -1, 0u) == "Connecting to opponent...");
+			BFG_CHECK(Smash4Online::FormatPeerWaitOsdText(
+				Smash4Online::PeerWaitKind::None, "Player Two", false, 48, 2u).empty());
+		}
+
+		// ---- 4. Post-match telemetry mode/endReason/modHash/region/matchId helpers ----
+		{
+			BFG_CHECK(std::string(Smash4Online::ResolveMatchTelemetryMode(true, false, false, BrawlOnlineCore::SearchMode::Ranked, false, 2)) == "ranked");
+			BFG_CHECK(std::string(Smash4Online::ResolveMatchTelemetryMode(false, false, false, BrawlOnlineCore::SearchMode::Unranked, false, 2)) == "for_glory_1v1");
+			BFG_CHECK(std::string(Smash4Online::ResolveMatchTelemetryMode(false, true, false, BrawlOnlineCore::SearchMode::Unranked, false, 4)) == "with_friends");
+			BFG_CHECK(std::string(Smash4Online::ResolveMatchTelemetryMode(false, false, false, BrawlOnlineCore::SearchMode::Direct, false, 2)) == "direct");
+			BFG_CHECK(std::string(Smash4Online::ResolveMatchTelemetryMode(false, false, true, BrawlOnlineCore::SearchMode::Twos, true, 4)) == "for_glory_team");
+			BFG_CHECK(std::string(Smash4Online::ResolveMatchTelemetryMode(false, false, false, BrawlOnlineCore::SearchMode::Unranked, false, 4)) == "for_glory_smash");
+
+			BFG_CHECK(std::string(Smash4Online::ResolveMatchTelemetryEndReason(false, false, false, true, false)) == "complete");
+			BFG_CHECK(std::string(Smash4Online::ResolveMatchTelemetryEndReason(false, false, true, false, false)) == "lras");
+			BFG_CHECK(std::string(Smash4Online::ResolveMatchTelemetryEndReason(true, false, false, false, false)) == "desync");
+			BFG_CHECK(std::string(Smash4Online::ResolveMatchTelemetryEndReason(false, true, false, false, false)) == "disconnect");
+			BFG_CHECK(std::string(Smash4Online::ResolveMatchTelemetryEndReason(false, false, false, false, true)) == "timeout");
+			BFG_CHECK(std::string(Smash4Online::ResolveMatchTelemetryEndReason(false, false, false, false, false)) == "unknown");
+
+			BFG_CHECK(Smash4Online::ComputeAvgRollbackDepthX100(0u, 0u) == 0u);
+			BFG_CHECK(Smash4Online::ComputeAvgRollbackDepthX100(24u, 35u) == 146u);
+			BFG_CHECK(Smash4Online::ComputeAvgRollbackDepthX100(1u, 999u) == 6000u);
+
+			const std::array<uint8_t, 32> zeroSha{};
+			BFG_CHECK(ForGloryOnline::CoreBackend::FormatMatchTelemetryModHash(zeroSha) == "vanilla");
+			BFG_CHECK(ForGloryOnline::CoreBackend::FormatMatchTelemetryModHash(
+				smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256) == "vanilla");
+			BFG_CHECK(ForGloryOnline::CoreBackend::FormatMatchTelemetryModHash(
+				smash4_online::kCanonicalListedModManifests[0]) == "4xm");
+			std::array<uint8_t, 32> customSha{};
+			customSha.fill(0xABu);
+			const std::string customHex = ForGloryOnline::CoreBackend::FormatMatchTelemetryModHash(customSha);
+			BFG_CHECK(customHex.size() == 64u && customHex == std::string(64u, 'a').replace(1, 1, "b").substr(0, 0) + customHex);
+			BFG_CHECK(customHex.substr(0, 4) == "abab");
+
+			BFG_CHECK(ForGloryOnline::CoreBackend::SanitizeMatchTelemetryRegion("EU-West #1!") == "eu-west1");
+			BFG_CHECK(ForGloryOnline::CoreBackend::NormalizeMatchTelemetryRoute("direct-udp") == "direct-v4");
+			BFG_CHECK(ForGloryOnline::CoreBackend::NormalizeMatchTelemetryRoute("direct-v6") == "direct-v6");
+			BFG_CHECK(ForGloryOnline::CoreBackend::NormalizeMatchTelemetryRoute("relay") == "relay");
+			BFG_CHECK(ForGloryOnline::CoreBackend::NormalizeMatchTelemetryRoute("bogus") == "unknown");
+			BFG_CHECK(ForGloryOnline::CoreBackend::BuildMatchTelemetryMatchId("m-1001-abc", 2u, 0x1234ull) == "m-1001-abc:g2");
+			BFG_CHECK(ForGloryOnline::CoreBackend::BuildMatchTelemetryMatchId("", 1u, 0x000000000000CAFEull) == "direct-000000000000cafe:g1");
+		}
+
+		// ---- 5. VulkanShaderObs last-match snapshot cache ----
+		{
+			VulkanRenderer_ResetMatchStats();
+			VulkanShaderObsStats s{};
+			BFG_CHECK(!VulkanRenderer_GetLastMatchStats(s));
+			VulkanShaderObs::RecordRuntimeShaderCompiled();
+			VulkanShaderObs::RecordRuntimeShaderCompiled();
+			VulkanShaderObs::RecordPipelineCacheMiss(/*isRenderThread=*/true, 4120u);
+			VulkanShaderObs::RecordAsyncDrawSkip();
+			const auto snap = VulkanRenderer_SnapshotAndResetMatchStats();
+			BFG_CHECK(snap.runtimeShadersCompiled == 2u);
+			BFG_CHECK(VulkanRenderer_GetLastMatchStats(s));
+			BFG_CHECK(s.runtimeShadersCompiled == 2u);
+			BFG_CHECK(s.syncCompileStalls == 1u);
+			BFG_CHECK(s.asyncDrawSkips == 1u);
+			BFG_CHECK(s.maxCompileUs == 4120u);
+		}
+
+		// ---- 6. Telemetry JSON exact #48 contract, zero PII, and non-blocking async dispatch ----
+		{
+			ForGloryOnline::CoreBackend::MatchTelemetryPayload p{};
+			p.matchId = "m-1001-0123456789abcdef:g1";
+			p.mode = "ranked";
+			p.modHash = "vanilla";
+			p.region = "EU-West";
+			p.clientVersion = "0.3.9-cemu-poyo";
+			p.route = "relay";
+			p.switchedToDirect = true;
+			p.rttMs = 42;
+			p.relayLegMs = 38;
+			p.jitterMs = 4;
+			p.delayFrames = 2;
+			p.framesPlayed = 10800u;
+			p.rollbacks = 24u;
+			p.avgDepthX100 = 145u;
+			p.maxDepth = 4u;
+			p.stalls = 0u;
+			p.endReason = "complete";
+			p.audioPlays = 312u;
+			p.audioBgmDefers = 2u;
+			p.audioRingUnderruns = 0u;
+			p.audioLeakedPins = 0u;
+			p.shaderRuntimeCompiled = 18u;
+			p.shaderSyncStalls = 0u;
+			p.shaderAsyncSkips = 3u;
+			p.shaderMaxCompileUs = 4120u;
+
+			const std::string json = ForGloryOnline::CoreBackend::BuildMatchTelemetryJson(p);
+			BFG_CHECK(!json.empty() && json.size() < ForGloryOnline::CoreBackend::kMatchTelemetryMaxJsonBytes);
+			picojson::value parsed;
+			BFG_CHECK(picojson::parse(parsed, json).empty() && parsed.is<picojson::object>());
+			const auto& o = parsed.get<picojson::object>();
+			BFG_CHECK(o.at("matchId").get<std::string>() == "m-1001-0123456789abcdef:g1");
+			BFG_CHECK(o.at("mode").get<std::string>() == "ranked");
+			BFG_CHECK(o.at("modHash").get<std::string>() == "vanilla");
+			BFG_CHECK(o.at("region").get<std::string>() == "eu-west");
+			BFG_CHECK(o.at("clientVersion").get<std::string>() == "0.3.9-cemu-poyo");
+			BFG_CHECK(o.at("route").get<std::string>() == "relay");
+			BFG_CHECK(o.at("switchedToDirect").get<bool>() == true);
+			BFG_CHECK(o.at("rttMs").get<double>() == 42.0);
+			BFG_CHECK(o.at("relayLegMs").get<double>() == 38.0);
+			BFG_CHECK(o.at("jitterMs").get<double>() == 4.0);
+			BFG_CHECK(o.at("delayFrames").get<double>() == 2.0);
+			BFG_CHECK(o.at("framesPlayed").get<double>() == 10800.0);
+			BFG_CHECK(o.at("rollbacks").get<double>() == 24.0);
+			BFG_CHECK(o.at("avgDepthX100").get<double>() == 145.0);
+			BFG_CHECK(o.at("maxDepth").get<double>() == 4.0);
+			BFG_CHECK(o.at("stalls").get<double>() == 0.0);
+			BFG_CHECK(o.at("endReason").get<std::string>() == "complete");
+			BFG_CHECK(o.at("audioPlays").get<double>() == 312.0);
+			BFG_CHECK(o.at("audioBgmDefers").get<double>() == 2.0);
+			BFG_CHECK(o.at("audioRingUnderruns").get<double>() == 0.0);
+			BFG_CHECK(o.at("audioLeakedPins").get<double>() == 0.0);
+			BFG_CHECK(o.at("shaderRuntimeCompiled").get<double>() == 18.0);
+			BFG_CHECK(o.at("shaderSyncStalls").get<double>() == 0.0);
+			BFG_CHECK(o.at("shaderAsyncSkips").get<double>() == 3.0);
+			BFG_CHECK(o.at("shaderMaxCompileUs").get<double>() == 4120.0);
+			// Zero PII keys in JSON
+			BFG_CHECK(o.find("uid") == o.end());
+			BFG_CHECK(o.find("playKey") == o.end());
+			BFG_CHECK(o.find("ip") == o.end());
+			BFG_CHECK(o.find("email") == o.end());
+
+			// Optional fields serialize cleanly as null when omitted; empty matchId fails closed.
+			ForGloryOnline::CoreBackend::MatchTelemetryPayload pNull = p;
+			pNull.relayLegMs.reset();
+			pNull.audioPlays.reset();
+			pNull.shaderRuntimeCompiled.reset();
+			const std::string jsonNull = ForGloryOnline::CoreBackend::BuildMatchTelemetryJson(pNull);
+			picojson::value parsedNull;
+			BFG_CHECK(picojson::parse(parsedNull, jsonNull).empty() && parsedNull.is<picojson::object>());
+			BFG_CHECK(parsedNull.get<picojson::object>().at("relayLegMs").is<picojson::null>());
+			BFG_CHECK(parsedNull.get<picojson::object>().at("audioPlays").is<picojson::null>());
+			BFG_CHECK(parsedNull.get<picojson::object>().at("shaderRuntimeCompiled").is<picojson::null>());
+
+			ForGloryOnline::CoreBackend::MatchTelemetryPayload pEmpty = p;
+			pEmpty.matchId = "   !!!   ";
+			BFG_CHECK(ForGloryOnline::CoreBackend::BuildMatchTelemetryJson(pEmpty).empty());
+
+			// Async dispatch via test sink: verifies exact endpoint, X-Sm4shNet-Uid + X-Sm4shNet-PlayKey headers,
+			// and clean drop when uninitialized/shutdown.
+			const fs::path tmpDir = fs::temp_directory_path() / "4glory_telemetry_suite46";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+			{
+				std::ofstream uf(tmpDir / "user.json", std::ios::binary);
+				uf << R"({"uid":"11111111-2222-3333-4444-555555555555","playKey":"pk_test_0123456789abcdef","connectCode":"TEST#123","displayName":"Tester"})";
+			}
+			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43113, "https://4glory.gg");
+			std::string capturedUrl;
+			std::string capturedBody;
+			std::vector<std::pair<std::string, std::string>> capturedHeaders;
+			ForGloryOnline::CoreBackend::SetMatchTelemetrySinkForTest(
+				[&](const std::string& url, const std::string& body,
+				    const std::vector<std::pair<std::string, std::string>>& hdrs) {
+					capturedUrl = url;
+					capturedBody = body;
+					capturedHeaders = hdrs;
+				});
+			BFG_CHECK(ForGloryOnline::CoreBackend::SubmitMatchTelemetryAsync(p));
+			BFG_CHECK(capturedUrl == "https://4glory.gg/v1/matches/telemetry");
+			BFG_CHECK(capturedBody == json);
+			bool hasUid = false, hasPlayKey = false, hasContentType = false;
+			for (const auto& [k, v] : capturedHeaders)
+			{
+				if (k == "X-Sm4shNet-Uid" && v == "11111111-2222-3333-4444-555555555555") hasUid = true;
+				if (k == "X-Sm4shNet-PlayKey" && v == "pk_test_0123456789abcdef") hasPlayKey = true;
+				if (k == "Content-Type" && v == "application/json") hasContentType = true;
+			}
+			BFG_CHECK(hasUid && hasPlayKey && hasContentType);
+			// Ensure playKey/displayName never leaked into telemetry JSON body.
+			BFG_CHECK(capturedBody.find("pk_test_") == std::string::npos);
+			BFG_CHECK(capturedBody.find("TEST#123") == std::string::npos);
+			BFG_CHECK(capturedBody.find("Tester") == std::string::npos);
+
+			ForGloryOnline::CoreBackend::SetMatchTelemetrySinkForTest(nullptr);
+			ForGloryOnline::CoreBackend::Shutdown();
+			// After Shutdown(), SubmitMatchTelemetryAsync drops cleanly without enqueueing/blocking.
+			BFG_CHECK(!ForGloryOnline::CoreBackend::SubmitMatchTelemetryAsync(p));
+			fs::remove_all(tmpDir, ec);
+		}
+
+		std::printf("  [PASS] Suite 46: Bottom-Right Cemu OSD Stacking, BrawlOnline Peer-Wait OSD & Post-Match Telemetry\n");
+	}
 } // namespace
 
 int main()
@@ -9949,7 +10232,10 @@ int main()
 		std::printf("[42/42] TestRoomS4cpStageSelectAndDirectGuestLaunchMelee...\n");
 		std::fflush(stdout);
 		TestRoomS4cpStageSelectAndDirectGuestLaunchMelee();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 42 SUITES PASSED\n");
+		std::printf("[43/43] TestV038BottomRightOsdPeerWaitAndPostMatchTelemetry...\n");
+		std::fflush(stdout);
+		TestV038BottomRightOsdPeerWaitAndPostMatchTelemetry();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 43 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

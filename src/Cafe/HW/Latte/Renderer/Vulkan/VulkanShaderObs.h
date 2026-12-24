@@ -48,6 +48,8 @@ namespace VulkanShaderObs
 
 	inline AtomicCounters g_matchCounters{};
 	inline AtomicCounters g_sessionCounters{};
+	inline AtomicCounters g_lastMatchSnapshot{};
+	inline std::atomic<bool> g_hasLastMatchSnapshot{ false };
 
 	inline void AtomicMaxRelaxed(std::atomic<uint64_t>& target, uint64_t value) noexcept
 	{
@@ -123,12 +125,46 @@ inline VulkanShaderObsStats VulkanRenderer_SnapshotAndResetMatchStats() noexcept
 	s.pipelineCacheLastBytes = VulkanShaderObs::g_sessionCounters.pipelineCacheLastBytes.load(std::memory_order_relaxed);
 	s.pipelineCacheLastSaveMs = VulkanShaderObs::g_sessionCounters.pipelineCacheLastSaveMs.load(std::memory_order_relaxed);
 	s.pipelineCacheSaveFailures = VulkanShaderObs::g_sessionCounters.pipelineCacheSaveFailures.load(std::memory_order_relaxed);
+
+	VulkanShaderObs::g_lastMatchSnapshot.runtimeShadersCompiled.store(s.runtimeShadersCompiled, std::memory_order_relaxed);
+	VulkanShaderObs::g_lastMatchSnapshot.pipelinesCacheHit.store(s.pipelinesCacheHit, std::memory_order_relaxed);
+	VulkanShaderObs::g_lastMatchSnapshot.pipelinesCacheMiss.store(s.pipelinesCacheMiss, std::memory_order_relaxed);
+	VulkanShaderObs::g_lastMatchSnapshot.pipelinesAsyncCompiled.store(s.pipelinesAsyncCompiled, std::memory_order_relaxed);
+	VulkanShaderObs::g_lastMatchSnapshot.asyncDrawSkips.store(s.asyncDrawSkips, std::memory_order_relaxed);
+	VulkanShaderObs::g_lastMatchSnapshot.syncCompileStalls.store(s.syncCompileStalls, std::memory_order_relaxed);
+	VulkanShaderObs::g_lastMatchSnapshot.syncCompileTotalUs.store(s.syncCompileTotalUs, std::memory_order_relaxed);
+	VulkanShaderObs::g_lastMatchSnapshot.maxCompileUs.store(s.maxCompileUs, std::memory_order_relaxed);
+	VulkanShaderObs::g_hasLastMatchSnapshot.store(true, std::memory_order_release);
 	return s;
 }
 
 inline void VulkanRenderer_ResetMatchStats() noexcept
 {
-	(void)VulkanRenderer_SnapshotAndResetMatchStats();
+	VulkanShaderObs::g_hasLastMatchSnapshot.store(false, std::memory_order_release);
+	VulkanShaderObs::g_matchCounters.runtimeShadersCompiled.store(0, std::memory_order_relaxed);
+	VulkanShaderObs::g_matchCounters.pipelinesCacheHit.store(0, std::memory_order_relaxed);
+	VulkanShaderObs::g_matchCounters.pipelinesCacheMiss.store(0, std::memory_order_relaxed);
+	VulkanShaderObs::g_matchCounters.pipelinesAsyncCompiled.store(0, std::memory_order_relaxed);
+	VulkanShaderObs::g_matchCounters.asyncDrawSkips.store(0, std::memory_order_relaxed);
+	VulkanShaderObs::g_matchCounters.syncCompileStalls.store(0, std::memory_order_relaxed);
+	VulkanShaderObs::g_matchCounters.syncCompileTotalUs.store(0, std::memory_order_relaxed);
+	VulkanShaderObs::g_matchCounters.maxCompileUs.store(0, std::memory_order_relaxed);
+}
+
+inline bool VulkanRenderer_GetLastMatchStats(VulkanShaderObsStats& out) noexcept
+{
+	if (!VulkanShaderObs::g_hasLastMatchSnapshot.load(std::memory_order_acquire))
+		return false;
+	out = VulkanShaderObsStats{};
+	out.runtimeShadersCompiled = VulkanShaderObs::g_lastMatchSnapshot.runtimeShadersCompiled.load(std::memory_order_relaxed);
+	out.pipelinesCacheHit = VulkanShaderObs::g_lastMatchSnapshot.pipelinesCacheHit.load(std::memory_order_relaxed);
+	out.pipelinesCacheMiss = VulkanShaderObs::g_lastMatchSnapshot.pipelinesCacheMiss.load(std::memory_order_relaxed);
+	out.pipelinesAsyncCompiled = VulkanShaderObs::g_lastMatchSnapshot.pipelinesAsyncCompiled.load(std::memory_order_relaxed);
+	out.asyncDrawSkips = VulkanShaderObs::g_lastMatchSnapshot.asyncDrawSkips.load(std::memory_order_relaxed);
+	out.syncCompileStalls = VulkanShaderObs::g_lastMatchSnapshot.syncCompileStalls.load(std::memory_order_relaxed);
+	out.syncCompileTotalUs = VulkanShaderObs::g_lastMatchSnapshot.syncCompileTotalUs.load(std::memory_order_relaxed);
+	out.maxCompileUs = VulkanShaderObs::g_lastMatchSnapshot.maxCompileUs.load(std::memory_order_relaxed);
+	return true;
 }
 
 inline VulkanShaderObsStats VulkanRenderer_GetSessionStats() noexcept

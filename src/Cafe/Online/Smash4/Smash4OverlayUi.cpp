@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
@@ -37,6 +38,10 @@ namespace
 
 	// Active Smash 4 palette (extracted from mounted game files when available, with Smash 4 sampled defaults)
 	const Smash4Theme::Palette& Pal() noexcept { return Smash4Theme::GetPalette(); }
+
+	// Updated once per frame in Render() so LatteOverlay stacks bottom-right Cemu notifications
+	// cleanly above any active BrawlOnline-style bottom-right peer-wait OSD with zero overlap.
+	std::atomic<float> g_lastBottomRightReservedHeightPx{ 0.0f };
 
 	bool IsConsonantCodeCharAllowed(char c) noexcept
 	{
@@ -1139,24 +1144,51 @@ namespace
 		}
 	}
 
-	// Non-blocking pre-match peer wait notice in bottom-right corner (BrawlOnline MatchStartWait placement
-	// so it never overlaps top-left Chat (T) while waiting on peer shader compile / handshake).
-	void RenderPreMatchWaitNotice(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	// Restrained BrawlOnline-style frameless bottom-right peer-wait OSD (text-only with subtle dark
+	// shadow/outline - zero heavy rounded dark pill boxes or colored accent bars). Fires during
+	// pre-match peer connect, Frame-0 barrier wait, and mid-match peer stalls, reporting its exact
+	// vertical band so Cemu-native bottom-right shader/system notifications stack cleanly above it.
+	float RenderPeerWaitOsd(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4, float dpiScale)
 	{
-		if (!s4.preMatchWaitingPeer)
-			return;
+		uint32_t waitSecs = 0u;
+		const Smash4Online::PeerWaitKind kind = Smash4Online::ResolvePeerWaitState(
+			s4.preMatchWaitingPeer,
+			s4.preMatchWaitSeconds,
+			s4.state == Smash4Online::State::InMatchRollback,
+			s4.inMatchNet,
+			s4.peerDisconnected,
+			s4.desyncDetectedInGame,
+			s4.liveSimFrame,
+			s4.liveStallMs,
+			waitSecs);
+		if (kind == Smash4Online::PeerWaitKind::None)
+			return 0.0f;
 
-		const auto& pal = Pal();
-		char msg[96]{};
-		if (s4.preMatchWaitSeconds > 0u)
-			std::snprintf(msg, sizeof(msg), "Waiting for opponent... (%us)", s4.preMatchWaitSeconds);
-		else
-			std::snprintf(msg, sizeof(msg), "Waiting for opponent...");
-		const float sz = v.smallSz * 0.94f;
-		const ImVec2 tsz = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, msg);
-		const float x = std::round(v.px(0.975f) - tsz.x);
-		const float y = std::round(v.py(0.945f) - tsz.y);
-		AddShadowText(v.dl, v.small, sz, ImVec2(x, y), pal.accentGold, msg, nullptr, 235);
+		const std::string msg = Smash4Online::FormatPeerWaitOsdText(
+			kind, s4.opponentName, s4.rankedBlindActive, s4.opponentPingMs, waitSecs);
+		if (msg.empty())
+			return 0.0f;
+
+		const float sz = std::clamp(v.smallSz * 0.94f, 12.0f, 38.0f);
+		const ImVec2 tsz = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, msg.c_str());
+		const auto layout = Smash4Online::ComputeBottomRightOsdLayout(
+			v.winW, v.winH, dpiScale, tsz.y, /*waitOsdActive=*/true);
+
+		const float x = std::round(layout.waitAnchorX - tsz.x);
+		const float y = std::round(layout.waitAnchorY - tsz.y);
+		// Warm BrawlOnline OSD gold/yellow with crisp 4-way dark outline for bright stage legibility
+		// (strictly frameless text-only: zero dark card, zero pill box, zero accent bar).
+		const ImU32 textCol = IM_COL32(255, 224, 96, 255);
+		const ImU32 outlineCol = IM_COL32(6, 8, 12, 235);
+		const float off = std::max(1.0f, std::round(sz * 0.075f));
+		v.dl->AddText(v.small, sz, ImVec2(x - off, y), outlineCol, msg.c_str());
+		v.dl->AddText(v.small, sz, ImVec2(x + off, y), outlineCol, msg.c_str());
+		v.dl->AddText(v.small, sz, ImVec2(x, y - off), outlineCol, msg.c_str());
+		v.dl->AddText(v.small, sz, ImVec2(x, y + off), outlineCol, msg.c_str());
+		v.dl->AddText(v.small, sz, ImVec2(x + off, y + off), IM_COL32(0, 0, 0, 210), msg.c_str());
+		v.dl->AddText(v.small, sz, ImVec2(x, y), textCol, msg.c_str());
+
+		return layout.reservedHeightPx;
 	}
 
 	// BrawlOnline-exact enlarged centered Display-Name-Only HUD directly beneath each fighter's
@@ -1755,14 +1787,15 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 	RenderPairedHoldZPrompt(v, s4);
 	RenderCssHoldZDisconnectHint(v, s4);
 
-	// 2. Top-left minimal Ping telemetry, BrawlOnline-style in-match HUD player names & pre-match wait
+	// 2. Top-left minimal Ping telemetry, BrawlOnline-style in-match HUD player names & bottom-right peer wait OSD
 	RenderPracticeQueuePill(v, s4);
 	RenderInMatchNetPill(v, s4, dpiScale);
 	RenderMatchHudPlayerNames(v, s4);
 	RenderStageSelectCursors(v, s4);
 	RenderNetworkNotices(v, s4);
 	RenderPauseQuitHint(v, s4);
-	RenderPreMatchWaitNotice(v, s4);
+	const float reservedBrPx = RenderPeerWaitOsd(v, s4, dpiScale);
+	g_lastBottomRightReservedHeightPx.store(reservedBrPx, std::memory_order_release);
 
 	// 3. Room selection, code entry & minimal Ranked high-ping fallback
 	switch (s4.codePrompt)
@@ -1786,6 +1819,11 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 
 	// 4. Muted dark transition curtain during launcher join-room.json CSS boot (above menus until CSS settles)
 	RenderBootJoinCurtain(v, s4);
+}
+
+float GetBottomRightReservedHeightPx() noexcept
+{
+	return g_lastBottomRightReservedHeightPx.load(std::memory_order_acquire);
 }
 
 } // namespace Smash4OverlayUi

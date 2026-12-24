@@ -31,6 +31,17 @@ namespace Smash4AudioRollback
 	// Drain mispredicted SFX stop queue on a live guest fiber (called at top of HookMainLoopSeam).
 	void DrainPendingStops(PoyoBridge::GuestHookContext& ctx) noexcept;
 
+	// Match-end rollback-free audio counters captured once inside OnMatchEnd().
+	struct AudioMatchTelemetry
+	{
+		bool valid = false;
+		uint64_t plays = 0u;
+		uint64_t bgmDefers = 0u;
+		uint64_t ringUnderruns = 0u;
+		uint64_t leakedPins = 0u;
+	};
+	bool GetLastMatchTelemetry(AudioMatchTelemetry& out) noexcept;
+
 	// Collect excluded audio RAM spans and guest OSThread_t VAs for Rollback.cpp CoW exclusion.
 	void CollectExcludedRam(std::vector<std::pair<uint32_t, uint32_t>>& pageExcludedOut,
 	                        std::vector<std::pair<uint32_t, uint32_t>>& subPagePreservedOut);
