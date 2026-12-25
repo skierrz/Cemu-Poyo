@@ -50,7 +50,7 @@ namespace ForGloryOnline::CoreBackend
 			                              float liveRttMs,
 			                              std::atomic<bool>* everSwitchedOut = nullptr)
 			{
-				if (!adapter.IsConnected())
+				if (!adapter.IsHandshakeComplete())
 					return;
 				const int peerSlot = PickPrimaryRemoteSlot(cfg);
 				const wiiunet::RelayRouteKind route = adapter.PeerRoute(peerSlot);
@@ -131,6 +131,9 @@ namespace ForGloryOnline::CoreBackend
 			if (m_asyncConnectState.load(std::memory_order_acquire) == Rollback::PreMatchConnectState::Connecting)
 				return true;
 			JoinAsyncConnectThread();
+			// Arm a fresh connect attempt generation synchronously BEFORE spawning
+			// m_asyncConnectThread so an immediate CancelPreMatchAsync() is preserved.
+			(void)m_adapter.BeginConnectAttempt();
 			m_asyncConnectStartMs.store(MonotonicNowMs(), std::memory_order_release);
 			m_asyncConnectState.store(Rollback::PreMatchConnectState::Connecting, std::memory_order_release);
 			std::lock_guard alk(m_asyncMtx);
@@ -461,6 +464,11 @@ namespace ForGloryOnline::CoreBackend
 		{
 			if (m_adapter.IsConnected())
 				return true;
+			const bool fromAsync =
+				(m_asyncConnectState.load(std::memory_order_acquire) == Rollback::PreMatchConnectState::Connecting);
+			const uint64_t attemptGen = fromAsync ? m_adapter.ActiveAttemptGen() : m_adapter.BeginConnectAttempt();
+			if (m_adapter.IsAttemptCanceled(attemptGen))
+				return false;
 			Rollback::WiiuNetConfig cfgCopy{};
 			{
 				std::lock_guard lk(m_mtx);
@@ -507,7 +515,10 @@ namespace ForGloryOnline::CoreBackend
 					std::to_string(cfgCopy.peerFirstWaitMs) + "ms so peer initiates first");
 			}
 			std::string err;
-			if (!m_adapter.Start(cfgCopy, err))
+			// Do NOT publish session readiness until pre-match RTT/jitter probing, auto-delay
+			// selection, and initial setup signals complete so emulation/overlay threads never
+			// race m_asyncConnectThread on mutex-less m_session / m_transport.
+			if (!m_adapter.Start(cfgCopy, err, /*publishReady=*/false, attemptGen))
 			{
 				{
 					std::lock_guard lk(m_mtx);
@@ -522,6 +533,12 @@ namespace ForGloryOnline::CoreBackend
 			const uint32_t preMatchRttWaitMs = NatTraversal::ComputePreMatchRttWaitMs(relayLegRttMs);
 			float preMatchJitter = 0.0f;
 			const float preMatchRtt = m_adapter.MeasurePreMatchRttAndJitterMs(preMatchRttWaitMs, preMatchJitter);
+			if (m_adapter.IsAttemptCanceled(attemptGen))
+			{
+				m_adapter.Shutdown(/*sendDisconnectBurst=*/false);
+				EmitLog("WiiuNet pre-match connect canceled during RTT probe");
+				return false;
+			}
 			int appliedDelay = cfgCopy.localDelay;
 			float appliedRtt = 0.0f;
 			float appliedJitter = 0.0f;
@@ -614,6 +631,12 @@ namespace ForGloryOnline::CoreBackend
 					kSetupActionChatDisabled, 0xFFu, std::span<const uint8_t>(flag, 1u),
 					0u, Rollback::WiiuNetAdapter::NowUs());
 			}
+			if (m_adapter.IsAttemptCanceled(attemptGen))
+			{
+				m_adapter.Shutdown(/*sendDisconnectBurst=*/false);
+				return false;
+			}
+			m_adapter.PublishSessionReady();
 			return true;
 		}
 
@@ -812,12 +835,14 @@ namespace ForGloryOnline::CoreBackend
 				actionKind, targetSlot, payload, matchIndex, Rollback::WiiuNetAdapter::NowUs());
 		}
 
-		size_t WiiuNetCoreTransport::DrainSetupActions(std::vector<smash4_online::ReceivedSetupAction>& out)
+		size_t WiiuNetCoreTransport::DrainSetupActionsRaw(
+			std::vector<smash4_online::ReceivedSetupAction>& out,
+			std::vector<PeerChatDisabledSignal>& chatSignalsOut)
 		{
 			if (!m_adapter.IsConnected())
 				return 0u;
 			std::vector<Rollback::ReceivedSetupAction> raw;
-			const size_t n = m_adapter.DrainReceivedSetupActions(raw);
+			(void)m_adapter.DrainReceivedSetupActions(raw);
 			std::string remoteNameFallback;
 			{
 				std::lock_guard lk(m_mtx);
@@ -829,8 +854,11 @@ namespace ForGloryOnline::CoreBackend
 			{
 				if (a.actionKind == kSetupActionChatDisabled)
 				{
-					const bool peerDisabled = (a.payloadLen > 0u && a.payload[0] != 0u);
-					OnPeerChatDisabledSignal(static_cast<int>(a.fromSlot), remoteNameFallback, peerDisabled);
+					PeerChatDisabledSignal sig{};
+					sig.slot = static_cast<int>(a.fromSlot);
+					sig.peerName = remoteNameFallback;
+					sig.disabled = (a.payloadLen > 0u && a.payload[0] != 0u);
+					chatSignalsOut.push_back(std::move(sig));
 					continue;
 				}
 				smash4_online::ReceivedSetupAction dst{};
@@ -842,6 +870,25 @@ namespace ForGloryOnline::CoreBackend
 				out.push_back(std::move(dst));
 				++forwarded;
 			}
+			return forwarded;
+		}
+
+		size_t WiiuNetCoreTransport::DrainSetupActions(std::vector<smash4_online::ReceivedSetupAction>& out)
+		{
+			std::vector<PeerChatDisabledSignal> chatSignals;
+			const size_t forwarded = DrainSetupActionsRaw(out, chatSignals);
+			for (const auto& sig : chatSignals)
+				OnPeerChatDisabledSignal(sig.slot, sig.peerName, sig.disabled);
+			return forwarded;
+		}
+
+		size_t WiiuNetCoreTransport::DrainSetupActionsLocked(std::vector<smash4_online::ReceivedSetupAction>& out)
+		{
+			// Precondition: caller already holds Detail::g_mtx.
+			std::vector<PeerChatDisabledSignal> chatSignals;
+			const size_t forwarded = DrainSetupActionsRaw(out, chatSignals);
+			for (const auto& sig : chatSignals)
+				Detail::OnPeerChatDisabledSignalLocked(sig.slot, sig.peerName, sig.disabled);
 			return forwarded;
 		}
 
@@ -877,8 +924,14 @@ namespace ForGloryOnline::CoreBackend
 			(void)m_adapter.UpdateLocalDelayBeforeStart(clamped);
 		}
 
-		int32_t WiiuNetCoreTransport::CurrentFrame() const { return m_adapter.CurrentFrame(); }
-		int32_t WiiuNetCoreTransport::ConfirmedFrame() const { return m_adapter.ConfirmedFrame(); }
+		int32_t WiiuNetCoreTransport::CurrentFrame() const
+		{
+			return m_adapter.IsSessionReady() ? m_adapter.CurrentFrame() : 0;
+		}
+		int32_t WiiuNetCoreTransport::ConfirmedFrame() const
+		{
+			return m_adapter.IsSessionReady() ? m_adapter.ConfirmedFrame() : -1;
+		}
 		uint64_t WiiuNetCoreTransport::SessionRtc() const { return 1767225600ULL; }
 
 		bool WiiuNetCoreTransport::StartSession(uint64_t /*localRamHash*/, uint64_t /*localThrHash*/, uint64_t timeoutMs)
@@ -955,7 +1008,11 @@ namespace ForGloryOnline::CoreBackend
 		{
 			if (!m_adapter.IsConnected())
 				return;
-			m_adapter.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+			const uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
+			m_adapter.PollNetwork(nowUs);
+			std::string stallLog;
+			if (m_adapter.ConsumeLoopWatchStallLog(nowUs, stallLog))
+				EmitLog(stallLog);
 			MaybeLogDesync();
 			bool needRouteLog = false;
 			Rollback::WiiuNetConfig cfgCopy{};
@@ -1153,6 +1210,26 @@ namespace ForGloryOnline::CoreBackend
 
 		Rollback::NetHudMetrics WiiuNetCoreTransport::BuildNetHudMetrics() const
 		{
+			if (!m_adapter.IsSessionReady())
+			{
+				std::lock_guard lk(m_mtx);
+				Rollback::NetHudMetrics m{};
+				m.connected = false;
+				m.peerDisconnected = m_adapter.IsDisconnected();
+				m.localSlot = m_cfg.localSlot;
+				m.remoteName = m_remoteName;
+				m.remoteCode = m_remoteCode;
+				m.inputDelay = m_cfg.localDelay;
+				m.route = m_lastLiveRouteForSummary;
+				m.relayLegMs = -1;
+				return m;
+			}
+			{
+				std::string stallLog;
+				auto* mutableAdapter = const_cast<Rollback::WiiuNetAdapter*>(&m_adapter);
+				if (mutableAdapter->ConsumeLoopWatchStallLog(Rollback::WiiuNetAdapter::NowUs(), stallLog))
+					EmitLog(stallLog);
+			}
 			MaybeLogDesync();
 			std::lock_guard lk(m_mtx);
 			Rollback::NetHudMetrics m{};
@@ -1218,6 +1295,8 @@ namespace ForGloryOnline::CoreBackend
 
 		Rollback::NetStats WiiuNetCoreTransport::Stats() const
 		{
+			if (!m_adapter.IsSessionReady())
+				return Rollback::NetStats{};
 			const auto st = m_adapter.AdapterStats();
 			Rollback::NetStats ns{};
 			ns.framesSimulated = st.framesSimulated;
@@ -1235,6 +1314,8 @@ namespace ForGloryOnline::CoreBackend
 
 		void WiiuNetCoreTransport::LogSummary() const
 		{
+			if (!m_adapter.IsSessionReady())
+				return;
 			std::lock_guard lk(m_mtx);
 			const auto st = m_adapter.AdapterStats();
 			if (st.framesSimulated == 0u)
@@ -1319,7 +1400,7 @@ namespace ForGloryOnline::CoreBackend
 		float WiiuNetCoreTransport::PeerRttMsLocked() const noexcept
 		{
 			const float live = SampleLivePeerRttMsLocked();
-			return (live > 0.0f) ? live : (m_adapter.IsConnected() ? m_lastMeasuredPeerRttMs : 0.0f);
+			return (live > 0.0f) ? live : (m_adapter.IsHandshakeComplete() ? m_lastMeasuredPeerRttMs : 0.0f);
 		}
 
 		float WiiuNetCoreTransport::PeerRttMs() const noexcept

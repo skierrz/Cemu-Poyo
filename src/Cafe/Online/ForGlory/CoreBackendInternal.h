@@ -272,6 +272,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 		bool ResetForNextMatch(uint32_t nextMatchIndex, uint64_t nextMatchSeed, bool isSaltyRunback);
 		bool SendSetupAction(uint8_t actionKind, uint8_t targetSlot, std::span<const uint8_t> payload, uint32_t matchIndex);
 		size_t DrainSetupActions(std::vector<smash4_online::ReceivedSetupAction>& out);
+		// Precondition: caller already holds Detail::g_mtx (never re-acquires Detail::g_mtx).
+		size_t DrainSetupActionsLocked(std::vector<smash4_online::ReceivedSetupAction>& out);
 		uint16_t BoundPort() const noexcept;
 
 		// Rollback::ITransportAdapter
@@ -336,6 +338,15 @@ namespace ForGloryOnline::CoreBackend::Detail
 		void FlushConfirmedChecksums(int32_t maxSafeFrame, uint64_t nowUs) noexcept;
 		void MaybeLogDesync() const noexcept;
 		void RecordDirectConnectOutcomesLocked(bool allowFailureOnElapsed) noexcept;
+
+		struct PeerChatDisabledSignal
+		{
+			int slot = -1;
+			std::string peerName;
+			bool disabled = false;
+		};
+		size_t DrainSetupActionsRaw(std::vector<smash4_online::ReceivedSetupAction>& out,
+		                            std::vector<PeerChatDisabledSignal>& chatSignalsOut);
 
 		mutable std::mutex m_mtx;
 		std::atomic<bool> m_configured{ false };
@@ -607,6 +618,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 	BrawlOnlineCore::StageSetupView BuildStageViewLocked();
 	void StageSetupOnGameResultLocked(uint8_t winnerPort, uint16_t stageId);
 	void SpectatePumpOnceLocked(uint64_t nowUs);
+	// Precondition: caller holds Detail::g_mtx.
+	void OnPeerChatDisabledSignalLocked(int slot, const std::string& peerName, bool disabled);
 	void ResetFeatureStateLocked();
 	void EnqueueHttpRequestAsync(std::string method,
 	                             std::string url,

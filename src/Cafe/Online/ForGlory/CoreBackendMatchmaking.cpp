@@ -1743,7 +1743,7 @@ namespace ForGloryOnline::CoreBackend
 				if (!isDirectRoom && !isRoomHost && !g_stage.active && g_transport.IsConnected())
 				{
 					std::vector<smash4_online::ReceivedSetupAction> rxActions;
-					if (g_transport.DrainSetupActions(rxActions) > 0u)
+					if (g_transport.DrainSetupActionsLocked(rxActions) > 0u)
 					{
 						for (const auto& act : rxActions)
 						{

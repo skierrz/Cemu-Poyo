@@ -495,6 +495,12 @@ HandshakeResult RollbackTransport::perform_handshake(uint32_t session_id, int lo
 
 HandshakeResult RollbackTransport::perform_handshake(const HandshakeConfig& cfg) {
     HandshakeResult res{};
+    if (cfg.stop_requested && cfg.stop_requested->load(std::memory_order_acquire)) {
+        res.ok = false;
+        res.canceled = true;
+        res.error = "rollback handshake canceled";
+        return res;
+    }
     if (!is_open()) {
         res.error = "UDP transport is not open";
         return res;
@@ -636,6 +642,12 @@ HandshakeResult RollbackTransport::perform_handshake(const HandshakeConfig& cfg)
 
     std::array<uint64_t, kMaxPlayers> last_hs_ack_tx_us{};
     for (;;) {
+        if (cfg.stop_requested && cfg.stop_requested->load(std::memory_order_acquire)) {
+            res.ok = false;
+            res.canceled = true;
+            res.error = "rollback handshake canceled";
+            return res;
+        }
         const uint64_t now_us = steady_now_us();
 
         if (last_tx_us == 0 || (now_us - last_tx_us) >= 25'000ull) {
@@ -662,6 +674,12 @@ HandshakeResult RollbackTransport::perform_handshake(const HandshakeConfig& cfg)
         size_t drained = 0u;
         while (drained < kMaxDrainPacketsPerTick && recv_packet_into(rx_buf, sizeof(rx_buf), rx_len, &from_slot)) {
             ++drained;
+            if (cfg.stop_requested && cfg.stop_requested->load(std::memory_order_acquire)) {
+                res.ok = false;
+                res.canceled = true;
+                res.error = "rollback handshake canceled";
+                return res;
+            }
             if (steady_now_us() >= deadline_us) break;
             WirePacket pkt{};
             if (!decode_wire_packet(std::span<const uint8_t>(rx_buf, rx_len), pkt)) continue;

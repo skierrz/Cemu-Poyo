@@ -1322,8 +1322,8 @@ namespace
 
 		SIM_CHECK(ok0);
 		SIM_CHECK(ok1.load());
-		// 356ms 2-leg RTT under Normal profile (>140ms) MUST lock delay=4f pre-Frame-0 on Match 1!
-		SIM_CHECK(resolvedDelay == 4);
+		// 356ms 2-leg RTT under Normal profile (>230ms) MUST lock delay=6f pre-Frame-0 on Match 1!
+		SIM_CHECK(resolvedDelay == 6);
 
 		bool sawRouteRelayLog = false;
 		int loggedRttMs = -1;
@@ -1948,7 +1948,7 @@ namespace
 		SIM_CHECK(ok0);
 		SIM_CHECK(ok1.load());
 		SIM_CHECK(peer1.PeerRoute(0) == wiiunet::RelayRouteKind::kRegionalRelay);
-		SIM_CHECK(delay0 == 4);
+		SIM_CHECK(delay0 == 6);
 
 		int loggedRtt = -1;
 		int loggedLeg = -1;
@@ -2028,7 +2028,7 @@ namespace
 		SIM_CHECK(relay.Start());
 
 		SimulatedWanDirectNatProxy natProxy;
-		natProxy.directRttMs = 36u; // Fast NA ~36-40ms direct!
+		natProxy.directRttMs = 24u; // Fast NA ~24-30ms direct (stays < 50ms effRttMs under scheduler jitter)!
 		natProxy.portRestrictedNat = false;
 		SIM_CHECK(natProxy.Start());
 

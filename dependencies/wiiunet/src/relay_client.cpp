@@ -64,11 +64,24 @@ constexpr short kPollReadEvent = POLLRDNORM;
 inline int poll_wait_readable(PollFd* fds, size_t nfds, int timeout_ms) {
     return WSAPoll(fds, static_cast<ULONG>(nfds), timeout_ms);
 }
+#else
+using PollFd = pollfd;
+constexpr short kPollReadEvent = POLLIN;
+inline int poll_wait_readable(PollFd* fds, size_t nfds, int timeout_ms) {
+    return ::poll(fds, static_cast<nfds_t>(nfds), timeout_ms);
+}
+#endif
 
-// Lightweight dynamic Windows QoS (qWave Voice DSCP + MediaStreamingMode).
+// Lightweight dynamic cross-OS QoS (Windows qWave Voice DSCP + MediaStreamingMode,
+// plus cross-OS IP_TOS / IPV6_TCLASS unmark on Win/Linux/macOS).
 // Never links qwave.lib, strictly disabled on loopback, and auto-downgrades to
-// BestEffort if no inbound packet arrives within 3s (guards broken ISP DSCP EF).
+// BestEffort on BOTH 3s initial silence AND >=500ms mid-match wait (BrawlOnline #770).
 struct MatchQoS {
+    udp::QosSilenceUnmarkTracker tracker{};
+    UdpSock marked_sock = kBadSock;
+    UdpSock marked_sock6 = kBadSock;
+
+#ifdef _WIN32
     struct QosVersion {
         USHORT major;
         USHORT minor;
@@ -81,7 +94,6 @@ struct MatchQoS {
 
     static constexpr UINT32 kQosTrafficTypeVoice = 3u;
     static constexpr DWORD kQosNonAdaptiveFlow = 0x00000002u;
-    static constexpr uint64_t kUnmarkAfterUs = 3'000'000ull;
 
     HMODULE qwave_mod = nullptr;
     QosCloseHandleFn fn_close = nullptr;
@@ -89,84 +101,106 @@ struct MatchQoS {
     SetMediaStreamingFn fn_media_mode = nullptr;
 
     HANDLE qos_handle = nullptr;
-    SOCKET marked_sock = INVALID_SOCKET;
     ULONG flow_id = 0;
     bool flow_active = false;
     bool media_mode_enabled = false;
-    bool seen_inbound_rx = false;
-    uint64_t marked_us = 0;
+#endif
 
-    void enable_for_wan(SOCKET sock, const sockaddr* dest_hint, uint64_t now_us) {
+    void enable_for_wan(UdpSock sock4, UdpSock sock6, const sockaddr* dest_hint, uint64_t now_us) {
         cleanup();
-        if (sock == INVALID_SOCKET) return;
+        if (sock4 == kBadSock && sock6 == kBadSock) return;
+        marked_sock = sock4;
+        marked_sock6 = sock6;
+        tracker.arm(now_us);
 
-        if (HMODULE ws2 = GetModuleHandleA("ws2_32.dll")) {
-            fn_media_mode = reinterpret_cast<SetMediaStreamingFn>(
-                reinterpret_cast<void*>(GetProcAddress(ws2, "SetSocketMediaStreamingMode")));
-            if (fn_media_mode && fn_media_mode(TRUE) == S_OK) {
-                media_mode_enabled = true;
+#ifdef _WIN32
+        if (sock4 != INVALID_SOCKET) {
+            if (HMODULE ws2 = GetModuleHandleA("ws2_32.dll")) {
+                fn_media_mode = reinterpret_cast<SetMediaStreamingFn>(
+                    reinterpret_cast<void*>(GetProcAddress(ws2, "SetSocketMediaStreamingMode")));
+                if (fn_media_mode && fn_media_mode(TRUE) == S_OK) {
+                    media_mode_enabled = true;
+                }
             }
-        }
 
-        if (!dest_hint) return;
+            if (dest_hint) {
 #ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
 #define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
 #endif
-        qwave_mod = LoadLibraryExA("qwave.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!qwave_mod) return;
-        auto fn_create = reinterpret_cast<QosCreateHandleFn>(
-            reinterpret_cast<void*>(GetProcAddress(qwave_mod, "QOSCreateHandle")));
-        fn_close = reinterpret_cast<QosCloseHandleFn>(
-            reinterpret_cast<void*>(GetProcAddress(qwave_mod, "QOSCloseHandle")));
-        auto fn_add = reinterpret_cast<QosAddSocketToFlowFn>(
-            reinterpret_cast<void*>(GetProcAddress(qwave_mod, "QOSAddSocketToFlow")));
-        fn_remove = reinterpret_cast<QosRemoveSocketFromFlowFn>(
-            reinterpret_cast<void*>(GetProcAddress(qwave_mod, "QOSRemoveSocketFromFlow")));
-        if (!fn_create || !fn_close || !fn_add || !fn_remove) {
-            FreeLibrary(qwave_mod);
-            qwave_mod = nullptr;
-            fn_close = nullptr;
-            fn_remove = nullptr;
-            return;
+                qwave_mod = LoadLibraryExA("qwave.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+                if (qwave_mod) {
+                    auto fn_create = reinterpret_cast<QosCreateHandleFn>(
+                        reinterpret_cast<void*>(GetProcAddress(qwave_mod, "QOSCreateHandle")));
+                    fn_close = reinterpret_cast<QosCloseHandleFn>(
+                        reinterpret_cast<void*>(GetProcAddress(qwave_mod, "QOSCloseHandle")));
+                    auto fn_add = reinterpret_cast<QosAddSocketToFlowFn>(
+                        reinterpret_cast<void*>(GetProcAddress(qwave_mod, "QOSAddSocketToFlow")));
+                    fn_remove = reinterpret_cast<QosRemoveSocketFromFlowFn>(
+                        reinterpret_cast<void*>(GetProcAddress(qwave_mod, "QOSRemoveSocketFromFlow")));
+                    if (!fn_create || !fn_close || !fn_add || !fn_remove) {
+                        FreeLibrary(qwave_mod);
+                        qwave_mod = nullptr;
+                        fn_close = nullptr;
+                        fn_remove = nullptr;
+                    } else {
+                        const QosVersion ver{1u, 0u};
+                        if (!fn_create(&ver, &qos_handle) || !qos_handle) {
+                            qos_handle = nullptr;
+                            FreeLibrary(qwave_mod);
+                            qwave_mod = nullptr;
+                        } else {
+                            ULONG fid = 0;
+                            if (fn_add(qos_handle, sock4, const_cast<PSOCKADDR>(dest_hint),
+                                       kQosTrafficTypeVoice, kQosNonAdaptiveFlow, &fid)) {
+                                flow_id = fid;
+                                flow_active = true;
+                            }
+                        }
+                    }
+                }
+            }
         }
-        const QosVersion ver{1u, 0u};
-        if (!fn_create(&ver, &qos_handle) || !qos_handle) {
-            qos_handle = nullptr;
-            FreeLibrary(qwave_mod);
-            qwave_mod = nullptr;
-            return;
-        }
-        ULONG fid = 0;
-        if (fn_add(qos_handle, sock, const_cast<PSOCKADDR>(dest_hint),
-                   kQosTrafficTypeVoice, kQosNonAdaptiveFlow, &fid)) {
-            marked_sock = sock;
-            flow_id = fid;
-            flow_active = true;
-            seen_inbound_rx = false;
-            marked_us = now_us;
-        }
+#else
+        (void)dest_hint;
+#endif
     }
 
-    void note_rx() { seen_inbound_rx = true; }
+    bool needs_tx_timestamp() const noexcept { return tracker.needs_tx_timestamp(); }
+    void note_tx(uint64_t now_us) noexcept { tracker.note_tx(now_us); }
+    void note_rx(uint64_t now_us) noexcept { tracker.note_rx(now_us); }
 
-    void check_unmark(uint64_t now_us) {
-        if (!flow_active || seen_inbound_rx) return;
-        if (now_us >= marked_us && (now_us - marked_us) >= kUnmarkAfterUs) {
+    bool check_unmark(uint64_t now_us) {
+        const auto trig = tracker.evaluate(now_us);
+        if (trig != udp::QosSilenceUnmarkTracker::Trigger::kNone) {
             downgrade_flow();
+            return true;
         }
+        return false;
     }
 
     void downgrade_flow() {
+#ifdef _WIN32
         if (flow_active && qos_handle && fn_remove && marked_sock != INVALID_SOCKET) {
             fn_remove(qos_handle, marked_sock, flow_id, 0);
         }
         flow_active = false;
         flow_id = 0;
-        marked_sock = INVALID_SOCKET;
+#endif
+        if (marked_sock != kBadSock) {
+            (void)udp::clear_dscp_qos(marked_sock, false);
+        }
+        if (marked_sock6 != kBadSock) {
+            (void)udp::clear_dscp_qos(marked_sock6, true);
+        }
+        tracker.active = false;
     }
 
     void cleanup() {
         downgrade_flow();
+        marked_sock = kBadSock;
+        marked_sock6 = kBadSock;
+        tracker.reset();
+#ifdef _WIN32
         if (qos_handle && fn_close) {
             fn_close(qos_handle);
         }
@@ -182,26 +216,11 @@ struct MatchQoS {
         }
         media_mode_enabled = false;
         fn_media_mode = nullptr;
-        seen_inbound_rx = false;
-        marked_us = 0;
+#endif
     }
 
     ~MatchQoS() { cleanup(); }
 };
-#else
-using PollFd = pollfd;
-constexpr short kPollReadEvent = POLLIN;
-inline int poll_wait_readable(PollFd* fds, size_t nfds, int timeout_ms) {
-    return ::poll(fds, static_cast<nfds_t>(nfds), timeout_ms);
-}
-
-struct MatchQoS {
-    void enable_for_wan(UdpSock, const sockaddr*, uint64_t) {}
-    void note_rx() {}
-    void check_unmark(uint64_t) {}
-    void cleanup() {}
-};
-#endif
 
 struct RelayPacketView {
     RelayMsgType type = RelayMsgType::kProbePing;
@@ -1504,12 +1523,18 @@ struct RelayClient::Impl {
         if (v4_tx_hook) {
             v4_tx_hook(dst.sin_addr.s_addr, ntohs(dst.sin_port), data, len);
         }
+        if (qos.needs_tx_timestamp()) {
+            qos.note_tx(steady_now_us());
+        }
         sendto(ext_sock, reinterpret_cast<const char*>(data), static_cast<int>(len), kSendNoSigPipeFlags,
                reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
     }
 
     void send_ext6_raw(const sockaddr_in6& dst, const uint8_t* data, size_t len) {
         if (ext_sock6 == kBadSock || !data || len == 0u) return;
+        if (qos.needs_tx_timestamp()) {
+            qos.note_tx(steady_now_us());
+        }
         sendto(ext_sock6, reinterpret_cast<const char*>(data), static_cast<int>(len), kSendNoSigPipeFlags,
                reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
     }
@@ -2228,7 +2253,7 @@ struct RelayClient::Impl {
                                             std::array<uint8_t, kRelayMaxDatagramBytes>& tx_wire,
                                             size_t& tx_len) {
         if (!data || len == 0u) return;
-        qos.note_rx();
+        qos.note_rx(now_us);
 
         // Ignore 1-byte router-opener / low-port pinhole packets without counting as invalid spam.
         if (len == 1u && data[0] == 0u) return;
@@ -3011,6 +3036,7 @@ struct RelayClient::Impl {
                     break;
                 }
                 if (n == 0) continue;
+                qos.note_rx(now_us);
                 if (n == 1 && buf[0] == 0u) continue;
 
                 RelayPacketView pkt{};
@@ -3501,22 +3527,27 @@ bool RelayClient::open(const RelayConfig& cfg, std::string& err) {
         impl_->bridge_batch.reserve(32u);
     }
 
-    // Best-effort Windows qWave Voice DSCP + MediaStreamingMode for WAN sockets only.
-    if (cfg.enable_qos && !all_loopback && impl_->ext_sock != kBadSock) {
+    // Best-effort cross-OS QoS (Windows qWave Voice DSCP + MediaStreamingMode,
+    // plus Win/Linux/macOS IP_TOS / IPV6_TCLASS auto-unmark guard) for WAN sockets only.
+    const UdpSock wan_v4_sock = (!all_loopback && impl_->ext_sock != kBadSock) ? impl_->ext_sock : kBadSock;
+    const UdpSock wan_v6_sock = (!all_ipv6_loopback && impl_->ext_sock6 != kBadSock) ? impl_->ext_sock6 : kBadSock;
+    if (cfg.enable_qos && (wan_v4_sock != kBadSock || wan_v6_sock != kBadSock)) {
         const sockaddr* dest_hint = nullptr;
-        if (!impl_->relays.empty() && !is_loopback_ipv4_be(impl_->relays[0].addr.sin_addr.s_addr)) {
-            dest_hint = reinterpret_cast<const sockaddr*>(&impl_->relays[0].addr);
-        } else {
-            for (int s = 0; s < cfg.num_players; ++s) {
-                if (s == cfg.local_slot) continue;
-                const auto& pb = impl_->peers[static_cast<size_t>(s)];
-                if (pb.has_ext_candidate && !is_loopback_ipv4_be(pb.ext_candidate.sin_addr.s_addr)) {
-                    dest_hint = reinterpret_cast<const sockaddr*>(&pb.ext_candidate);
-                    break;
+        if (wan_v4_sock != kBadSock) {
+            if (!impl_->relays.empty() && !is_loopback_ipv4_be(impl_->relays[0].addr.sin_addr.s_addr)) {
+                dest_hint = reinterpret_cast<const sockaddr*>(&impl_->relays[0].addr);
+            } else {
+                for (int s = 0; s < cfg.num_players; ++s) {
+                    if (s == cfg.local_slot) continue;
+                    const auto& pb = impl_->peers[static_cast<size_t>(s)];
+                    if (pb.has_ext_candidate && !is_loopback_ipv4_be(pb.ext_candidate.sin_addr.s_addr)) {
+                        dest_hint = reinterpret_cast<const sockaddr*>(&pb.ext_candidate);
+                        break;
+                    }
                 }
             }
         }
-        impl_->qos.enable_for_wan(impl_->ext_sock, dest_hint, impl_->open_us);
+        impl_->qos.enable_for_wan(wan_v4_sock, wan_v6_sock, dest_hint, impl_->open_us);
     }
 
     impl_->opened = true;

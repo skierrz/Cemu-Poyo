@@ -3,11 +3,15 @@
 #include "wiiunet/wire_io.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
 
 #if defined(_WIN32)
 #include <process.h>
@@ -723,6 +727,213 @@ namespace ForGloryOnline::CoreBackend
 			return true;
 		}
 
+		// ---- Non-blocking async DNS cache + exponential backoff (1s -> 2s -> 5s -> 15s) ----
+		// Guarantees MmUdpSocket::EnsureOpen() NEVER blocks on ::getaddrinfo() while callers
+		// hold CoreBackend::Detail::g_mtx (prevents 2-5s emulation/overlay freezes on Wi-Fi drop).
+		namespace
+		{
+			uint64_t ComputeMmDnsBackoffMs(uint32_t consecutiveFailures) noexcept
+			{
+				static constexpr uint64_t kBackoffMs[4] = { 1000ull, 2000ull, 5000ull, 15000ull };
+				if (consecutiveFailures == 0u)
+					return 0ull;
+				const size_t idx = std::min<size_t>(static_cast<size_t>(consecutiveFailures - 1u), 3u);
+				return kBackoffMs[idx];
+			}
+
+			struct MmAsyncDnsEntry
+			{
+				bool inFlight = false;
+				bool hasResolved = false;
+				int family = AF_INET;
+				sockaddr_storage addr{};
+				wiiunet::udp::SockLen addrLen = 0;
+				uint64_t cacheExpiresMs = 0ull;
+				uint32_t consecutiveFailures = 0u;
+				uint64_t nextRetryMs = 0ull;
+			};
+
+			struct MmAsyncDnsState
+			{
+				static constexpr uint64_t kPositiveTtlMs = 60'000ull;
+				static constexpr uint32_t kMaxInFlightWorkers = 4u;
+				static constexpr size_t kMaxCachedHosts = 64u;
+
+				std::mutex mtx;
+				std::unordered_map<std::string, MmAsyncDnsEntry> entries;
+				std::atomic<uint32_t> activeWorkers{ 0u };
+
+				bool TryAcquireWorkerSlot() noexcept
+				{
+					uint32_t cur = activeWorkers.load(std::memory_order_relaxed);
+					while (cur < kMaxInFlightWorkers)
+					{
+						if (activeWorkers.compare_exchange_weak(
+							cur, cur + 1u, std::memory_order_acq_rel, std::memory_order_relaxed))
+							return true;
+					}
+					return false;
+				}
+
+				void ReleaseWorkerSlot() noexcept
+				{
+					uint32_t cur = activeWorkers.load(std::memory_order_relaxed);
+					while (cur > 0u)
+					{
+						if (activeWorkers.compare_exchange_weak(
+							cur, cur - 1u, std::memory_order_acq_rel, std::memory_order_relaxed))
+							return;
+					}
+				}
+			};
+
+			MmAsyncDnsState& GlobalMmAsyncDns()
+			{
+				// Intentionally immortal so detached DNS workers completing near process exit
+				// never touch a destroyed state object.
+				static auto* const s = new MmAsyncDnsState();
+				return *s;
+			}
+
+			bool TryResolveHostAsyncNonBlocking(const std::string& host,
+			                                    uint16_t port,
+			                                    sockaddr_storage& outAddr,
+			                                    wiiunet::udp::SockLen& outAddrLen,
+			                                    int& outFamily) noexcept
+			{
+				if (host.empty() || host.size() > 255u || wiiunet::udp::host_has_unsafe_chars(host))
+					return false;
+
+				const std::string key = ToLowerAscii(host);
+				const uint64_t nowMs = MonotonicNowMs();
+				MmAsyncDnsState& dns = GlobalMmAsyncDns();
+
+				bool shouldSpawn = false;
+				{
+					std::lock_guard lk(dns.mtx);
+					auto it = dns.entries.find(key);
+					if (it != dns.entries.end())
+					{
+						const MmAsyncDnsEntry& e = it->second;
+						if (e.hasResolved && nowMs < e.cacheExpiresMs && e.addrLen > 0)
+						{
+							outAddr = e.addr;
+							outAddrLen = e.addrLen;
+							outFamily = e.family;
+							if (outFamily == AF_INET)
+								reinterpret_cast<sockaddr_in*>(&outAddr)->sin_port = htons(port);
+							else if (outFamily == AF_INET6)
+								reinterpret_cast<sockaddr_in6*>(&outAddr)->sin6_port = htons(port);
+							return true;
+						}
+						if (e.inFlight || nowMs < e.nextRetryMs)
+							return false;
+					}
+					else if (dns.entries.size() >= MmAsyncDnsState::kMaxCachedHosts)
+					{
+						for (auto ev = dns.entries.begin(); ev != dns.entries.end(); ++ev)
+						{
+							if (!ev->second.inFlight)
+							{
+								dns.entries.erase(ev);
+								break;
+							}
+						}
+					}
+
+					if (!dns.TryAcquireWorkerSlot())
+						return false;
+					dns.entries[key].inFlight = true;
+					shouldSpawn = true;
+				}
+
+				if (shouldSpawn)
+				{
+					try
+					{
+						std::thread([hostCopy = host, keyCopy = key]() {
+							struct SlotRelease
+							{
+								~SlotRelease() noexcept { GlobalMmAsyncDns().ReleaseWorkerSlot(); }
+							} releaseGuard;
+
+							wiiunet::udp::ensure_wsa();
+							addrinfo hints{};
+							hints.ai_family = AF_UNSPEC;
+							hints.ai_socktype = SOCK_DGRAM;
+							hints.ai_protocol = IPPROTO_UDP;
+							addrinfo* res = nullptr;
+							bool ok = false;
+							sockaddr_storage resolved{};
+							wiiunet::udp::SockLen resolvedLen = 0;
+							int resolvedFamily = AF_INET;
+							if (::getaddrinfo(hostCopy.c_str(), nullptr, &hints, &res) == 0 && res)
+							{
+								addrinfo* chosen = nullptr;
+								for (addrinfo* p = res; p; p = p->ai_next)
+								{
+									if (p->ai_family == AF_INET)
+									{
+										chosen = p;
+										break;
+									}
+								}
+								if (!chosen)
+									chosen = res;
+								if (chosen->ai_addr && chosen->ai_addrlen <= sizeof(resolved))
+								{
+									std::memcpy(&resolved, chosen->ai_addr, chosen->ai_addrlen);
+									resolvedLen = static_cast<wiiunet::udp::SockLen>(chosen->ai_addrlen);
+									resolvedFamily = chosen->ai_family;
+									if (resolvedFamily == AF_INET)
+										reinterpret_cast<sockaddr_in*>(&resolved)->sin_port = 0;
+									else if (resolvedFamily == AF_INET6)
+										reinterpret_cast<sockaddr_in6*>(&resolved)->sin6_port = 0;
+									ok = true;
+								}
+								::freeaddrinfo(res);
+							}
+
+							const uint64_t doneMs = MonotonicNowMs();
+							MmAsyncDnsState& state = GlobalMmAsyncDns();
+							std::lock_guard lk(state.mtx);
+							MmAsyncDnsEntry& entry = state.entries[keyCopy];
+							entry.inFlight = false;
+							if (ok)
+							{
+								entry.hasResolved = true;
+								entry.addr = resolved;
+								entry.addrLen = resolvedLen;
+								entry.family = resolvedFamily;
+								entry.cacheExpiresMs = doneMs + MmAsyncDnsState::kPositiveTtlMs;
+								entry.consecutiveFailures = 0u;
+								entry.nextRetryMs = 0ull;
+							}
+							else
+							{
+								entry.hasResolved = false;
+								++entry.consecutiveFailures;
+								entry.nextRetryMs = doneMs + ComputeMmDnsBackoffMs(entry.consecutiveFailures);
+							}
+						}).detach();
+					}
+					catch (...)
+					{
+						dns.ReleaseWorkerSlot();
+						std::lock_guard lk(dns.mtx);
+						auto it = dns.entries.find(key);
+						if (it != dns.entries.end())
+						{
+							it->second.inFlight = false;
+							++it->second.consecutiveFailures;
+							it->second.nextRetryMs = MonotonicNowMs() + ComputeMmDnsBackoffMs(it->second.consecutiveFailures);
+						}
+					}
+				}
+				return false;
+			}
+		} // namespace
+
 		// ---- MmUdpSocket ----
 		MmUdpSocket::~MmUdpSocket()
 		{
@@ -763,7 +974,15 @@ namespace ForGloryOnline::CoreBackend
 			sockaddr_in sin4{};
 			sin4.sin_family = AF_INET;
 			sin4.sin_port = htons(m_port);
-			if (::inet_pton(AF_INET, unbracketed.c_str(), &sin4.sin_addr) == 1)
+			if (wiiunet::udp::is_localhost_name(unbracketed))
+			{
+				sin4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+				std::memcpy(&m_peerAddr, &sin4, sizeof(sin4));
+				m_peerAddrLen = static_cast<wiiunet::udp::SockLen>(sizeof(sin4));
+				m_family = AF_INET;
+				m_peerResolved = true;
+			}
+			else if (::inet_pton(AF_INET, unbracketed.c_str(), &sin4.sin_addr) == 1)
 			{
 				std::memcpy(&m_peerAddr, &sin4, sizeof(sin4));
 				m_peerAddrLen = static_cast<wiiunet::udp::SockLen>(sizeof(sin4));
@@ -784,35 +1003,10 @@ namespace ForGloryOnline::CoreBackend
 				}
 				else
 				{
-					addrinfo hints{};
-					hints.ai_family = AF_UNSPEC;
-					hints.ai_socktype = SOCK_DGRAM;
-					hints.ai_protocol = IPPROTO_UDP;
-					char portBuf[16]{};
-					std::snprintf(portBuf, sizeof(portBuf), "%u", static_cast<unsigned>(m_port));
-					addrinfo* res = nullptr;
-					if (::getaddrinfo(unbracketed.c_str(), portBuf, &hints, &res) == 0 && res)
-					{
-						addrinfo* chosen = nullptr;
-						for (addrinfo* p = res; p; p = p->ai_next)
-						{
-							if (p->ai_family == AF_INET)
-							{
-								chosen = p;
-								break;
-							}
-						}
-						if (!chosen)
-							chosen = res;
-						if (chosen->ai_addrlen <= sizeof(m_peerAddr))
-						{
-							std::memcpy(&m_peerAddr, chosen->ai_addr, chosen->ai_addrlen);
-							m_peerAddrLen = static_cast<wiiunet::udp::SockLen>(chosen->ai_addrlen);
-							m_family = chosen->ai_family;
-							m_peerResolved = true;
-						}
-						::freeaddrinfo(res);
-					}
+					// Never run blocking ::getaddrinfo() while callers hold CoreBackend::Detail::g_mtx.
+					// Kick off an off-lock async lookup with 1s->2s->5s->15s exponential backoff on failure.
+					m_peerResolved = TryResolveHostAsyncNonBlocking(
+						unbracketed, m_port, m_peerAddr, m_peerAddrLen, m_family);
 				}
 			}
 

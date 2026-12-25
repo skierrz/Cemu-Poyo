@@ -128,15 +128,29 @@ namespace BrawlOnlineCore
 			u32 GetTicksPerSecond() const override { return 62'156'250u; }
 			u32 GetTicksPerField() const override { return 1'036'974u; }
 			u64 GetFakeTimeBase() const override { return 0; }
-			bool IsRollbackResimulating() const override { return false; }
-			void SetRollbackResimulating(bool) override {}
+			bool IsRollbackResimulating() const override
+			{
+				return m_rollbackResimulating.load(std::memory_order_acquire);
+			}
+			void SetRollbackResimulating(bool resim) override
+			{
+				m_rollbackResimulating.store(resim, std::memory_order_release);
+			}
 			void SetRollbackLoadWait(bool) override {}
 			void SetRollbackAudioWaits(bool) override {}
 			void AddRollbackAudioPause(s64) override {}
 			void SetRollbackSpeedAdjustment(double) override {}
 			void AdvanceThrottle(DT) override {}
 			void SetPresentPacing(bool) override {}
-			void SetPacedSleepLead(PacedSleepLead) override {}
+			void SetPacedSleepLead(PacedSleepLead lead) override
+			{
+				m_pacedSleepLead.store(lead, std::memory_order_release);
+			}
+			DT CurrentPacedSleepLead() const
+			{
+				const PacedSleepLead fn = m_pacedSleepLead.load(std::memory_order_acquire);
+				return fn ? fn() : DT::zero();
+			}
 			void ResetThrottleToNow() override {}
 			void BeginRollbackBurst() override {}
 			DT TakeMaxBehindSchedule() override { return DT::zero(); }
@@ -154,6 +168,10 @@ namespace BrawlOnlineCore
 			void SetMailboxRegion(u32, u32) override {}
 			std::vector<std::pair<std::string, double>> SnapshotStats() const override { return {}; }
 			std::vector<std::pair<u32, u64>> PartialGranuleSkips() const override { return {}; }
+
+		private:
+			std::atomic<bool> m_rollbackResimulating{ false };
+			std::atomic<PacedSleepLead> m_pacedSleepLead{ nullptr };
 		};
 
 		CemuHost g_host;

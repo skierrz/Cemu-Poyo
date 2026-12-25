@@ -8,7 +8,10 @@
 #include "Cafe/Rollback/Rollback.h"
 #include <chrono>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace coreinit
@@ -229,6 +232,23 @@ namespace coreinit
 	static std::atomic_bool s_ipcShutdown{false};
 	static IPCQuiesceCoordinator s_ipcQuiesce;
 
+	// Host-side per-request proxy passed to IOSU so IOSU writes response results
+	// into host memory and returns the unique proxy pointer back to coreinit.
+	// Enables exact monotonic (epoch, reqId) matching across out-of-order replies
+	// and prevents stale or mid-snapshot IOSU replies from touching guest RAM
+	// with zero modifications inside src/Cafe/IOSU/.
+	struct TrackedIPCCommand
+	{
+		IPCCommandBody hostBody{};
+		IPCCommandBody* guestBody = nullptr;
+		uint32 coreIndex = 0;
+		size_t slotIndex = IPC_NUM_RESOURCE_BUFFERS;
+		IPCRequestToken token{};
+	};
+
+	static std::mutex s_ipcTrackedMtx;
+	static std::unordered_map<const IPCCommandBody*, std::unique_ptr<TrackedIPCCommand>> s_trackedCommands;
+
 	static bool IPCCommandToSlotIndex(IPCDriver& ipcDriver, const IPCCommandBody* command, size_t& outSlotIndex)
 	{
 		const IPCResourceBuffer* base = ipcDriver.resourceBuffers.GetPtr();
@@ -253,14 +273,28 @@ namespace coreinit
 			std::lock_guard lock(s_ipcKernelLock);
 			++s_pendingOpenClose;
 		}
+		IPCCommandBody* submitBody = command;
 		if (coreIndex < Espresso::CORE_COUNT)
 		{
 			IPCDriver& ipcDriver = IPCDriver_GetByCore(coreIndex);
 			size_t slotIndex = 0;
 			if (IPCCommandToSlotIndex(ipcDriver, command, slotIndex))
-				s_ipcQuiesce.OnSubmit(coreIndex, slotIndex, isLongLivedListener);
+			{
+				const IPCRequestToken tok = s_ipcQuiesce.OnSubmit(coreIndex, slotIndex, isLongLivedListener);
+				auto tracked = std::make_unique<TrackedIPCCommand>();
+				tracked->hostBody = *command;
+				tracked->guestBody = command;
+				tracked->coreIndex = coreIndex;
+				tracked->slotIndex = slotIndex;
+				tracked->token = tok;
+				submitBody = &tracked->hostBody;
+				{
+					std::lock_guard lock(s_ipcTrackedMtx);
+					s_trackedCommands.emplace(submitBody, std::move(tracked));
+				}
+			}
 		}
-		iosu::kernel::IPCSubmitFromCOS(coreIndex, command);
+		iosu::kernel::IPCSubmitFromCOS(coreIndex, submitBody);
 	}
 
 	void _IPCDriver_SubmitCmdAllQueued(IPCDriver& ipcDriver)
@@ -298,7 +332,7 @@ namespace coreinit
 			{
 				std::lock_guard lock(s_ipcKernelLock);
 				const IOSDevHandle dh = res->resourcePtr->commandBody.devHandle.value();
-				if (auto it = s_handlePaths.find(dh); it != s_handlePaths.end() && it->second == "/dev/fpd")
+				if (auto it = s_handlePaths.find(dh); it != s_handlePaths.end() && IsLongLivedListenerDevicePath(it->second))
 					isLongLivedListener = true;
 			}
 			IPCSubmitFromKernel(ipcDriver.coreIndex, &res->resourcePtr->commandBody, isLongLivedListener);
@@ -319,7 +353,7 @@ namespace coreinit
 			std::lock_guard lock(s_ipcKernelLock);
 			const IOSDevHandle dh = requestDescriptor->resourcePtr->commandBody.devHandle.value();
 			isFsa = s_fsaHandles.count(dh) != 0;
-			if (auto it = s_handlePaths.find(dh); it != s_handlePaths.end() && it->second == "/dev/fpd")
+			if (auto it = s_handlePaths.find(dh); it != s_handlePaths.end() && IsLongLivedListenerDevicePath(it->second))
 				isLongLivedListener = true;
 		}
 		ipcDriver.fifoBuffersInFlight.Push(requestDescriptor);
@@ -411,6 +445,19 @@ namespace coreinit
 	void IPCDriver_NotifyResponses(uint32 ppcCoreIndex, IPCCommandBody** responseArray, uint32 numResponses)
 	{
 		cemu_assert(numResponses < 11);
+		std::unique_ptr<TrackedIPCCommand> ownedTracked[11];
+		{
+			std::lock_guard lock(s_ipcTrackedMtx);
+			for (uint32 i = 0; i < numResponses; i++)
+			{
+				auto it = s_trackedCommands.find(responseArray[i]);
+				if (it != s_trackedCommands.end())
+				{
+					ownedTracked[i] = std::move(it->second);
+					s_trackedCommands.erase(it);
+				}
+			}
+		}
 		{
 			std::lock_guard lock(s_ipcKernelLock);
 			for (uint32 i = 0; i < numResponses; i++)
@@ -435,19 +482,34 @@ namespace coreinit
 
 		IPCDriver& ipcDriver = IPCDriver_GetByCore(ppcCoreIndex);
 		size_t slotIndices[11]{};
+		IPCRequestToken tokens[11]{};
+		bool allHaveTokens = (numResponses > 0);
 		for (uint32 i = 0; i < numResponses; i++)
 		{
-			size_t slotIdx = IPC_NUM_RESOURCE_BUFFERS;
-			IPCCommandToSlotIndex(ipcDriver, responseArray[i], slotIdx);
-			slotIndices[i] = slotIdx;
+			if (ownedTracked[i])
+			{
+				slotIndices[i] = ownedTracked[i]->slotIndex;
+				tokens[i] = ownedTracked[i]->token;
+			}
+			else
+			{
+				allHaveTokens = false;
+				size_t slotIdx = IPC_NUM_RESOURCE_BUFFERS;
+				IPCCommandToSlotIndex(ipcDriver, responseArray[i], slotIdx);
+				slotIndices[i] = slotIdx;
+			}
 		}
 
 		uint32 liveIndices[11]{};
 		uint32 numLive = 0;
 		uint32 droppedStale = 0;
-		// Filter stale pre-restore replies and wait for any active RAM snapshot capture barrier.
+		// Filter stale pre-restore replies using exact monotonic (epoch, reqId) tokens
+		// and wait for any active RAM snapshot capture barrier before touching guest RAM.
 		// Reply delivery acquires the scheduler lock, so s_ipcKernelLock and s_ipcQuiesce are not held across it.
-		s_ipcQuiesce.PrepareReplyDelivery(ppcCoreIndex, slotIndices, numResponses, liveIndices, numLive, droppedStale);
+		if (allHaveTokens)
+			s_ipcQuiesce.PrepareReplyDeliveryWithTokens(ppcCoreIndex, slotIndices, tokens, numResponses, liveIndices, numLive, droppedStale);
+		else
+			s_ipcQuiesce.PrepareReplyDelivery(ppcCoreIndex, slotIndices, numResponses, liveIndices, numLive, droppedStale);
 		if (droppedStale > 0)
 		{
 			cemuLog_log(LogType::Force, "[IPC] Dropped {} stale IOSU response(s) on core {} (epoch={})",
@@ -458,7 +520,18 @@ namespace coreinit
 
 		ipcDriver.kernelSharedArea.numAvailableResponses = numLive;
 		for (uint32 i = 0; i < numLive; i++)
-			ipcDriver.kernelSharedArea.responseArray[i] = responseArray[liveIndices[i]];
+		{
+			const uint32 srcIdx = liveIndices[i];
+			if (ownedTracked[srcIdx] && ownedTracked[srcIdx]->guestBody)
+			{
+				ownedTracked[srcIdx]->guestBody->result = ownedTracked[srcIdx]->hostBody.result;
+				ipcDriver.kernelSharedArea.responseArray[i] = ownedTracked[srcIdx]->guestBody;
+			}
+			else
+			{
+				ipcDriver.kernelSharedArea.responseArray[i] = responseArray[srcIdx];
+			}
+		}
 		IPCDriver_KernelCallback(ipcDriver);
 
 		s_ipcQuiesce.FinishReplyDelivery();
@@ -712,6 +785,10 @@ namespace coreinit
 			s_fsaHandles.clear();
 			s_handlePaths.clear();
 			s_ipcShutdown.store(false);
+		}
+		{
+			std::lock_guard lock(s_ipcTrackedMtx);
+			s_trackedCommands.clear();
 		}
 		s_ipcQuiesce.Reset();
 		for (uint32 i = 0; i < Espresso::CORE_COUNT; i++)

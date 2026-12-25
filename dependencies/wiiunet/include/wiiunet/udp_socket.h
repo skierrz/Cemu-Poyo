@@ -138,23 +138,26 @@ inline bool is_connreset_err() {
 #endif
 
 // Best-effort DSCP QoS marking (EF=46 -> TOS 0xB8, fallback CS4=32 -> TOS 0x80).
+// Passing dscp=0 clears DSCP back to BestEffort (TOS=0) with no CS4 fallback.
 // Fails silently when OS policy restricts IP_TOS / IPV6_TCLASS.
 inline bool set_dscp_qos(UdpSock s, bool ipv6 = false, uint8_t dscp = 46u) {
     if (s == kBadSock) return false;
     const int tos_primary = static_cast<int>((dscp & 0x3Fu) << 2);
     const int tos_fallback = static_cast<int>(32u << 2); // CS4
+    const bool allow_fallback = (dscp != 0u && tos_primary != tos_fallback);
     if (!ipv6) {
 #ifdef IP_TOS
         if (setsockopt(s, IPPROTO_IP, IP_TOS, reinterpret_cast<const char*>(&tos_primary), sizeof(tos_primary)) == 0) {
             return true;
         }
-        if (tos_primary != tos_fallback &&
+        if (allow_fallback &&
             setsockopt(s, IPPROTO_IP, IP_TOS, reinterpret_cast<const char*>(&tos_fallback), sizeof(tos_fallback)) == 0) {
             return true;
         }
 #else
         (void)tos_primary;
         (void)tos_fallback;
+        (void)allow_fallback;
 #endif
         return false;
     }
@@ -162,16 +165,101 @@ inline bool set_dscp_qos(UdpSock s, bool ipv6 = false, uint8_t dscp = 46u) {
     if (setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS, reinterpret_cast<const char*>(&tos_primary), sizeof(tos_primary)) == 0) {
         return true;
     }
-    if (tos_primary != tos_fallback &&
+    if (allow_fallback &&
         setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS, reinterpret_cast<const char*>(&tos_fallback), sizeof(tos_fallback)) == 0) {
         return true;
     }
 #else
     (void)tos_primary;
     (void)tos_fallback;
+    (void)allow_fallback;
 #endif
     return false;
 }
+
+// Cross-OS DSCP unmark helper: resets IP_TOS (IPv4) or IPV6_TCLASS (IPv6) back to
+// BestEffort (0) on Windows, Linux, and macOS when a broken ISP/router blackholes
+// DSCP-marked UDP traffic either at match start or mid-match.
+inline bool clear_dscp_qos(UdpSock s, bool ipv6 = false) {
+    return set_dscp_qos(s, ipv6, 0u);
+}
+
+// Cross-OS QoS auto-unmark state machine (BrawlOnline #770 parity):
+// - Unmarks DSCP if zero inbound WAN packets arrive within 3.0 s after mark.
+// - Also unmarks DSCP mid-match if outbound WAN traffic waits >= 500 ms without
+//   any inbound packet (guards ISP/Wi-Fi AP mid-match DSCP EF blackholing).
+struct QosSilenceUnmarkTracker {
+    static constexpr uint64_t kInitialSilenceUnmarkUs = 3'000'000ull;
+    static constexpr uint64_t kMidMatchSilenceUnmarkUs = 500'000ull;
+
+    enum class Trigger : uint8_t {
+        kNone = 0,
+        kInitialSilence = 1,
+        kMidMatchSilence = 2,
+    };
+
+    bool active = false;
+    bool seen_inbound_rx = false;
+    uint64_t marked_us = 0u;
+    uint64_t last_rx_us = 0u;
+    uint64_t wait_since_us = 0u;
+    Trigger last_trigger = Trigger::kNone;
+
+    void arm(uint64_t now_us) noexcept {
+        active = true;
+        seen_inbound_rx = false;
+        marked_us = now_us;
+        last_rx_us = 0u;
+        wait_since_us = 0u;
+        last_trigger = Trigger::kNone;
+    }
+
+    void reset() noexcept {
+        active = false;
+        seen_inbound_rx = false;
+        marked_us = 0u;
+        last_rx_us = 0u;
+        wait_since_us = 0u;
+        last_trigger = Trigger::kNone;
+    }
+
+    bool needs_tx_timestamp() const noexcept {
+        return active && seen_inbound_rx && wait_since_us == 0u;
+    }
+
+    void note_tx(uint64_t now_us) noexcept {
+        if (needs_tx_timestamp()) {
+            wait_since_us = now_us;
+        }
+    }
+
+    void note_rx(uint64_t now_us) noexcept {
+        seen_inbound_rx = true;
+        last_rx_us = now_us;
+        wait_since_us = 0u;
+    }
+
+    Trigger evaluate(uint64_t now_us) noexcept {
+        if (!active) return Trigger::kNone;
+        if (!seen_inbound_rx) {
+            if (now_us >= marked_us && (now_us - marked_us) >= kInitialSilenceUnmarkUs) {
+                active = false;
+                wait_since_us = 0u;
+                last_trigger = Trigger::kInitialSilence;
+                return Trigger::kInitialSilence;
+            }
+            return Trigger::kNone;
+        }
+        if (wait_since_us != 0u && now_us >= wait_since_us &&
+            (now_us - wait_since_us) >= kMidMatchSilenceUnmarkUs) {
+            active = false;
+            wait_since_us = 0u;
+            last_trigger = Trigger::kMidMatchSilence;
+            return Trigger::kMidMatchSilence;
+        }
+        return Trigger::kNone;
+    }
+};
 
 // Applies real-time netplay socket tuning: disables Windows SIO_UDP_CONNRESET and
 // POSIX SIGPIPE, sizes SO_RCVBUF/SO_SNDBUF up to `buf_bytes` (default 1 MiB with

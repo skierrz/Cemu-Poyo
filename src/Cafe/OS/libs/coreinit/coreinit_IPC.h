@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <string_view>
+#include <vector>
 
 #ifndef COREINIT_IPC_QUIESCE_ONLY
 #include "Cafe/IOSU/iosu_ipc_common.h"
@@ -16,6 +18,42 @@ namespace coreinit
 {
 	static constexpr size_t IPC_QUIESCE_CORE_COUNT = 3;
 	static constexpr size_t IPC_QUIESCE_NUM_SLOTS = 0x30;
+
+	// Monotonic per-request identity assigned at IOSU submission time so out-of-order
+	// replies reusing a guest IPC slot after a timed-out snapshot restore are matched
+	// by exact (epoch, reqId) instead of fragile FIFO assumptions.
+	struct IPCRequestToken
+	{
+		uint64_t epoch = 0;
+		uint64_t reqId = 0;
+
+		bool IsValid() const noexcept { return epoch != 0 && reqId != 0; }
+	};
+
+	// Returns true for IOSU device paths whose async requests act as long-lived event
+	// listeners (not short-lived I/O requests that should stall snapshot quiescing).
+	inline bool IsLongLivedListenerDevicePath(std::string_view devicePath) noexcept
+	{
+		static constexpr std::array<std::string_view, 5> kListenerPrefixes = {
+			"/dev/fpd",
+			"/dev/uhs",
+			"/dev/ccr_cdc",
+			"/dev/nim",
+			"/dev/socket",
+		};
+		for (const std::string_view prefix : kListenerPrefixes)
+		{
+			if (devicePath == prefix)
+				return true;
+			if (devicePath.size() > prefix.size() &&
+			    devicePath.substr(0, prefix.size()) == prefix &&
+			    devicePath[prefix.size()] == '/')
+			{
+				return true;
+			}
+		}
+		return false;
+	}
 
 	struct IPCQuiesceResult
 	{
@@ -40,7 +78,7 @@ namespace coreinit
 
 	// Host-side tracker for in-flight IOSU IPC requests across guest RAM snapshot
 	// capture and restore boundaries. Lives strictly in host memory so BaseSnapshot
-	// / CoW restores never rewind its epoch or in-flight counters.
+	// / CoW restores never rewind its epoch, reqId, or in-flight counters.
 	class IPCQuiesceCoordinator
 	{
 	public:
@@ -53,6 +91,7 @@ namespace coreinit
 					slot = SlotState{};
 			}
 			m_snapshotEpoch = 1;
+			m_nextReqId = 1;
 			m_inFlightQuiesceable = 0;
 			m_inFlightListeners = 0;
 			m_activeReplyDeliveries = 0;
@@ -80,29 +119,128 @@ namespace coreinit
 			});
 		}
 
-		void OnSubmit(uint32_t coreIndex, size_t slotIndex, bool isLongLivedListener)
+		IPCRequestToken OnSubmit(uint32_t coreIndex, size_t slotIndex, bool isLongLivedListener)
 		{
 			if (coreIndex >= IPC_QUIESCE_CORE_COUNT || slotIndex >= IPC_QUIESCE_NUM_SLOTS)
-				return;
+				return IPCRequestToken{};
 			std::lock_guard lock(m_mtx);
 			SlotState& slot = m_slots[coreIndex][slotIndex];
-			if (slot.hasCurrentEpochReq)
-			{
-				// Defensive accounting if a slot is re-submitted without a prior reply.
-				if (slot.currentReqIsListener)
-					++slot.staleListenerCount;
-				else
-					++slot.staleNonListenerCount;
-			}
-			slot.hasCurrentEpochReq = true;
-			slot.currentReqIsListener = isLongLivedListener;
+			const IPCRequestToken tok{ m_snapshotEpoch, m_nextReqId++ };
+			slot.inFlight.push_back(InFlightRequest{ tok.epoch, tok.reqId, isLongLivedListener });
+			slot.activeEpoch = tok.epoch;
+			slot.activeReqId = tok.reqId;
+			slot.activeIsListener = isLongLivedListener;
 			if (isLongLivedListener)
 				++m_inFlightListeners;
 			else
 				++m_inFlightQuiesceable;
+			return tok;
 		}
 
-		// Filters incoming IOSU responses for ppcCoreIndex against the active snapshot epoch.
+		// Filters incoming IOSU responses using exact per-request monotonic (epoch, reqId) tokens.
+		// Out-of-order fast replies in the current epoch are delivered live even while older
+		// timed-out requests from prior epochs remain in flight on the same slot.
+		void PrepareReplyDeliveryWithTokens(uint32_t coreIndex,
+		                                    const size_t* slotIndices,
+		                                    const IPCRequestToken* tokens,
+		                                    uint32_t numResponses,
+		                                    uint32_t* outLiveResponseIndices,
+		                                    uint32_t& outNumLive,
+		                                    uint32_t& outDroppedStale)
+		{
+			outNumLive = 0;
+			outDroppedStale = 0;
+			if (numResponses == 0 || !slotIndices || !tokens || !outLiveResponseIndices)
+				return;
+
+			std::unique_lock lock(m_mtx);
+			if (m_shutdown)
+				return;
+
+			if (coreIndex >= IPC_QUIESCE_CORE_COUNT)
+			{
+				m_droppedStaleResponses += numResponses;
+				outDroppedStale = numResponses;
+				return;
+			}
+
+			while (m_ramSnapshotBarrierDepth > 0 && !m_shutdown)
+			{
+				if (!HasAnyLiveTokenResponseLocked(coreIndex, slotIndices, tokens, numResponses))
+					break;
+				m_cv.wait(lock);
+			}
+
+			if (m_shutdown)
+				return;
+
+			for (uint32_t i = 0; i < numResponses; ++i)
+			{
+				const size_t slotIdx = slotIndices[i];
+				const IPCRequestToken tok = tokens[i];
+				if (slotIdx >= IPC_QUIESCE_NUM_SLOTS || !tok.IsValid())
+				{
+					++m_droppedStaleResponses;
+					++outDroppedStale;
+					continue;
+				}
+				SlotState& slot = m_slots[coreIndex][slotIdx];
+				auto it = slot.inFlight.end();
+				for (auto cur = slot.inFlight.begin(); cur != slot.inFlight.end(); ++cur)
+				{
+					if (cur->epoch == tok.epoch && cur->reqId == tok.reqId)
+					{
+						it = cur;
+						break;
+					}
+				}
+				if (it == slot.inFlight.end())
+				{
+					++m_droppedStaleResponses;
+					++outDroppedStale;
+					continue;
+				}
+				const bool wasListener = it->isListener;
+				slot.inFlight.erase(it);
+				if (wasListener)
+				{
+					if (m_inFlightListeners > 0)
+						--m_inFlightListeners;
+				}
+				else
+				{
+					if (m_inFlightQuiesceable > 0)
+						--m_inFlightQuiesceable;
+				}
+
+				const bool isLive = (tok.epoch == m_snapshotEpoch &&
+				                     slot.activeEpoch == tok.epoch &&
+				                     slot.activeReqId == tok.reqId);
+				if (isLive)
+				{
+					slot.activeEpoch = 0;
+					slot.activeReqId = 0;
+					slot.activeIsListener = false;
+					outLiveResponseIndices[outNumLive++] = i;
+				}
+				else
+				{
+					++m_droppedStaleResponses;
+					++outDroppedStale;
+				}
+			}
+
+			if (outNumLive > 0)
+			{
+				++m_activeReplyDeliveries;
+			}
+			else if (m_inFlightQuiesceable == 0 && m_activeReplyDeliveries == 0)
+			{
+				m_cv.notify_all();
+			}
+		}
+
+		// Backward-compatible slot-only filter for callers without per-request tokens.
 		// Stale responses from prior epochs are dropped immediately without blocking on a RAM
 		// snapshot barrier or mutating guest RAM. Live responses wait for any active RAM
 		// snapshot capture barrier to complete, then increment m_activeReplyDeliveries until
@@ -150,20 +288,28 @@ namespace coreinit
 					continue;
 				}
 				SlotState& slot = m_slots[coreIndex][slotIdx];
-				if (slot.staleNonListenerCount > 0)
+				const auto staleNonListenerIt = FindOldestStaleLocked(slot, /*isListener=*/false);
+				const auto staleListenerIt = FindOldestStaleLocked(slot, /*isListener=*/true);
+				const bool hasActive = (slot.activeEpoch == m_snapshotEpoch && slot.activeReqId != 0);
+				if (staleNonListenerIt != slot.inFlight.end())
 				{
-					// Non-listener IOSU queues (FSA/MCP) process in FIFO order, so an older
-					// timed-out request from a prior epoch completes before any newer request
-					// that reused the slot.
-					--slot.staleNonListenerCount;
+					slot.inFlight.erase(staleNonListenerIt);
 					if (m_inFlightQuiesceable > 0)
 						--m_inFlightQuiesceable;
 					++m_droppedStaleResponses;
 					++outDroppedStale;
 				}
-				else if (slot.hasCurrentEpochReq && !(slot.currentReqIsListener && slot.staleListenerCount > 0))
+				else if (hasActive && !(slot.activeIsListener && staleListenerIt != slot.inFlight.end()))
 				{
-					if (slot.currentReqIsListener)
+					for (auto cur = slot.inFlight.begin(); cur != slot.inFlight.end(); ++cur)
+					{
+						if (cur->epoch == slot.activeEpoch && cur->reqId == slot.activeReqId)
+						{
+							slot.inFlight.erase(cur);
+							break;
+						}
+					}
+					if (slot.activeIsListener)
 					{
 						if (m_inFlightListeners > 0)
 							--m_inFlightListeners;
@@ -173,13 +319,14 @@ namespace coreinit
 						if (m_inFlightQuiesceable > 0)
 							--m_inFlightQuiesceable;
 					}
-					slot.hasCurrentEpochReq = false;
-					slot.currentReqIsListener = false;
+					slot.activeEpoch = 0;
+					slot.activeReqId = 0;
+					slot.activeIsListener = false;
 					outLiveResponseIndices[outNumLive++] = i;
 				}
-				else if (slot.staleListenerCount > 0)
+				else if (staleListenerIt != slot.inFlight.end())
 				{
-					--slot.staleListenerCount;
+					slot.inFlight.erase(staleListenerIt);
 					if (m_inFlightListeners > 0)
 						--m_inFlightListeners;
 					++m_droppedStaleResponses;
@@ -246,22 +393,13 @@ namespace coreinit
 			if (advanceEpoch)
 			{
 				++m_snapshotEpoch;
-				if (m_inFlightQuiesceable > 0 || m_inFlightListeners > 0)
+				for (auto& coreSlots : m_slots)
 				{
-					for (auto& coreSlots : m_slots)
+					for (auto& slot : coreSlots)
 					{
-						for (auto& slot : coreSlots)
-						{
-							if (slot.hasCurrentEpochReq)
-							{
-								if (slot.currentReqIsListener)
-									++slot.staleListenerCount;
-								else
-									++slot.staleNonListenerCount;
-								slot.hasCurrentEpochReq = false;
-								slot.currentReqIsListener = false;
-							}
-						}
+						slot.activeEpoch = 0;
+						slot.activeReqId = 0;
+						slot.activeIsListener = false;
 					}
 				}
 				m_cv.notify_all();
@@ -326,13 +464,70 @@ namespace coreinit
 		}
 
 	private:
+		struct InFlightRequest
+		{
+			uint64_t epoch = 0;
+			uint64_t reqId = 0;
+			bool isListener = false;
+		};
+
 		struct SlotState
 		{
-			bool hasCurrentEpochReq = false;
-			bool currentReqIsListener = false;
-			uint32_t staleNonListenerCount = 0;
-			uint32_t staleListenerCount = 0;
+			uint64_t activeEpoch = 0;
+			uint64_t activeReqId = 0;
+			bool activeIsListener = false;
+			std::vector<InFlightRequest> inFlight;
 		};
+
+		bool IsEntryStaleLocked(const SlotState& slot, const InFlightRequest& req) const noexcept
+		{
+			return req.epoch != m_snapshotEpoch ||
+			       slot.activeEpoch != req.epoch ||
+			       slot.activeReqId != req.reqId;
+		}
+
+		std::vector<InFlightRequest>::iterator FindOldestStaleLocked(SlotState& slot, bool isListener) noexcept
+		{
+			for (auto it = slot.inFlight.begin(); it != slot.inFlight.end(); ++it)
+			{
+				if (it->isListener == isListener && IsEntryStaleLocked(slot, *it))
+					return it;
+			}
+			return slot.inFlight.end();
+		}
+
+		uint32_t CountStaleLocked(const SlotState& slot, bool isListener) const noexcept
+		{
+			uint32_t count = 0;
+			for (const auto& req : slot.inFlight)
+			{
+				if (req.isListener == isListener && IsEntryStaleLocked(slot, req))
+					++count;
+			}
+			return count;
+		}
+
+		bool HasAnyLiveTokenResponseLocked(uint32_t coreIndex,
+		                                   const size_t* slotIndices,
+		                                   const IPCRequestToken* tokens,
+		                                   uint32_t numResponses) const noexcept
+		{
+			for (uint32_t i = 0; i < numResponses; ++i)
+			{
+				const size_t slotIdx = slotIndices[i];
+				const IPCRequestToken tok = tokens[i];
+				if (slotIdx >= IPC_QUIESCE_NUM_SLOTS || !tok.IsValid())
+					continue;
+				const SlotState& slot = m_slots[coreIndex][slotIdx];
+				if (tok.epoch == m_snapshotEpoch &&
+				    slot.activeEpoch == tok.epoch &&
+				    slot.activeReqId == tok.reqId)
+				{
+					return true;
+				}
+			}
+			return false;
+		}
 
 		bool HasAnyLiveResponseLocked(uint32_t coreIndex, const size_t* slotIndices, uint32_t numResponses) const noexcept
 		{
@@ -342,9 +537,12 @@ namespace coreinit
 				if (slotIdx >= IPC_QUIESCE_NUM_SLOTS)
 					return false;
 				const SlotState& slot = m_slots[coreIndex][slotIdx];
-				if (slot.staleNonListenerCount > 0)
+				const uint32_t staleNonListeners = CountStaleLocked(slot, false);
+				if (staleNonListeners > 0)
 					return false;
-				return slot.hasCurrentEpochReq && !(slot.currentReqIsListener && slot.staleListenerCount > 0);
+				const bool hasActive = (slot.activeEpoch == m_snapshotEpoch && slot.activeReqId != 0);
+				const uint32_t staleListeners = CountStaleLocked(slot, true);
+				return hasActive && !(slot.activeIsListener && staleListeners > 0);
 			}
 
 			for (uint32_t i = 0; i < numResponses; ++i)
@@ -353,7 +551,7 @@ namespace coreinit
 				if (slotIdx >= IPC_QUIESCE_NUM_SLOTS)
 					continue;
 				const SlotState& slot = m_slots[coreIndex][slotIdx];
-				if (!slot.hasCurrentEpochReq)
+				if (slot.activeEpoch != m_snapshotEpoch || slot.activeReqId == 0)
 					continue;
 				uint32_t priorSameSlot = 0;
 				for (uint32_t j = 0; j < i; ++j)
@@ -361,14 +559,16 @@ namespace coreinit
 					if (slotIndices[j] == slotIdx)
 						++priorSameSlot;
 				}
-				if (slot.currentReqIsListener)
+				const uint32_t staleNonListeners = CountStaleLocked(slot, false);
+				const uint32_t staleListeners = CountStaleLocked(slot, true);
+				if (slot.activeIsListener)
 				{
-					if (priorSameSlot >= slot.staleNonListenerCount + slot.staleListenerCount)
+					if (priorSameSlot >= staleNonListeners + staleListeners)
 						return true;
 				}
 				else
 				{
-					if (priorSameSlot >= slot.staleNonListenerCount)
+					if (priorSameSlot >= staleNonListeners)
 						return true;
 				}
 			}
@@ -379,6 +579,7 @@ namespace coreinit
 		std::condition_variable m_cv;
 		std::array<std::array<SlotState, IPC_QUIESCE_NUM_SLOTS>, IPC_QUIESCE_CORE_COUNT> m_slots{};
 		uint64_t m_snapshotEpoch = 1;
+		uint64_t m_nextReqId = 1;
 		uint32_t m_inFlightQuiesceable = 0;
 		uint32_t m_inFlightListeners = 0;
 		uint32_t m_activeReplyDeliveries = 0;

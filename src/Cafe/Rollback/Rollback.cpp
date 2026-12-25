@@ -801,6 +801,9 @@ namespace Rollback
 			CowSnapshotProfile cowProf{};
 			double hleMs = 0.0;
 
+			// Hold host IOSU reply delivery off guest RAM while capturing live CoW/HLE snapshots.
+			coreinit::IPC_ScopedRamSnapshotBarrier ipcRamBarrier(std::chrono::milliseconds(50));
+
 			if (captureMemoryDelta)
 			{
 				const bool isResim = g_resimulating.load(std::memory_order_relaxed);
@@ -2163,7 +2166,15 @@ namespace Rollback
 					g_hasActiveNetOp = true;
 					g_simFrame = static_cast<uint64_t>(g_activeNetOp.frame);
 					g_simFrameAtomic.store(g_simFrame, std::memory_order_release);
-					g_resimulating.store(g_netOps.size() > 1, std::memory_order_relaxed);
+					const bool isResim = g_activeNetOp.rollingBack || (g_netOps.size() > 1);
+					uint32_t resimOps = 0u;
+					for (size_t i = 0; i < g_netOps.size(); ++i)
+					{
+						if (g_netOps[i].rollingBack || (i + 1 < g_netOps.size()))
+							++resimOps;
+					}
+					g_activeNetRollbackDepth = isResim ? resimOps : 0u;
+					g_resimulating.store(isResim, std::memory_order_relaxed);
 				}
 				return;
 			}
@@ -2302,7 +2313,7 @@ namespace Rollback
 
 		if (g_net.IsConnected())
 		{
-			auto saveFrameSlot = [&](int32_t frame, uint32_t* checksumOut) {
+			auto saveFrameSlotImpl = [&](int32_t frame, uint32_t* checksumOut, int32_t explicitReplayFrame) {
 				const uint64_t fKey = static_cast<uint64_t>(static_cast<int64_t>(frame));
 				g_simFrame = fKey;
 				if (g_history.empty() || g_history.back().simFrame != fKey)
@@ -2316,13 +2327,20 @@ namespace Rollback
 				const uint64_t rh = gameplayRollback ? 0ULL : g_cow.GetRamXorHash();
 				if (!gameplayRollback)
 					g_lastMatchRamHashAtomic.store(rh, std::memory_order_release);
-				const bool recordReplayFrame = (frame >= 0 && gameplayRollback &&
-				                                g_hasActiveNetOp && g_activeNetOp.frame == frame);
+				// WiiuNet sets saveFrame = op.frame + 1 (post-frame snapshot slot for executed op.frame),
+				// whereas legacy GekkoNet uses saveFrame == op.frame. Use the explicit executed op frame
+				// so live .sm4rep replay recording and spectate streaming work across both engines.
+				const int32_t replayFrame = (explicitReplayFrame >= 0)
+					? explicitReplayFrame
+					: ((g_hasActiveNetOp && !g_activeNetOp.saveAfter && g_activeNetOp.frame == frame && frame >= 0)
+						? g_activeNetOp.frame
+						: -1);
+				const bool recordReplayFrame = (gameplayRollback && g_hasActiveNetOp && replayFrame >= 0);
 				uint32_t computedChk = 0;
 				if (checksumOut || recordReplayFrame)
 				{
 					if (gameplayRollback)
-						computedChk = OnlinePlugin::ComputeGameplayChecksum(frame);
+						computedChk = OnlinePlugin::ComputeGameplayChecksum(recordReplayFrame ? replayFrame : frame);
 					else if (checksumOut)
 					{
 						const uint64_t th = coreinit::Rollback_HashThreads();
@@ -2334,7 +2352,7 @@ namespace Rollback
 				}
 				if (recordReplayFrame)
 				{
-					const uint64_t uFrame = static_cast<uint64_t>(frame);
+					const uint64_t uFrame = static_cast<uint64_t>(replayFrame);
 					auto& e = g_replayRing[uFrame % g_replayRing.size()];
 					e.valid = true;
 					e.frame = static_cast<uint32_t>(uFrame);
@@ -2363,6 +2381,9 @@ namespace Rollback
 					}
 				}
 			};
+			auto saveFrameSlot = [&](int32_t frame, uint32_t* checksumOut) {
+				saveFrameSlotImpl(frame, checksumOut, -1);
+			};
 
 			// Finish the just-executed frame before advancing cursor or stepping GekkoNet.
 			if (g_hasActiveNetOp)
@@ -2371,10 +2392,10 @@ namespace Rollback
 			// Complete any SaveEvent deferred until after the just-finished AdvanceEvent.
 			if (g_hasActiveNetOp && g_activeNetOp.saveAfter)
 			{
-				saveFrameSlot(g_activeNetOp.saveFrame, g_activeNetOp.checksumOut);
+				saveFrameSlotImpl(g_activeNetOp.saveFrame, g_activeNetOp.checksumOut, g_activeNetOp.frame);
 			}
 
-			// Continue executing remaining ops in the current GekkoNet rollback burst, if any.
+			// Continue executing remaining ops in the current GekkoNet/WiiuNet rollback burst, if any.
 			if (g_netOpCursor + 1 < g_netOps.size())
 			{
 				const bool wasResim = g_resimulating.load(std::memory_order_relaxed);
@@ -2382,7 +2403,9 @@ namespace Rollback
 				g_activeNetOp = g_netOps[g_netOpCursor];
 				g_simFrame = static_cast<uint64_t>(g_activeNetOp.frame);
 				g_simFrameAtomic.store(g_simFrame, std::memory_order_release);
-				const bool stillResim = (g_netOpCursor + 1 < g_netOps.size());
+				// Respect g_activeNetOp.rollingBack so stalled or pre-paid resim-only bursts
+				// never flip g_resimulating=false on the final resimulated frame.
+				const bool stillResim = g_activeNetOp.rollingBack || (g_netOpCursor + 1 < g_netOps.size());
 				g_resimulating.store(stillResim, std::memory_order_relaxed);
 				if (wasResim && !stillResim)
 				{
@@ -2420,14 +2443,20 @@ namespace Rollback
 				}
 			}
 
-			// Pace to 60 Hz using BrawlOnline's gekko_frames_ahead() AND sample subframe input suggestions at ~1000 Hz!
-			// During the wait between (completedFrames - 1) and completedFrames, the continuous timeline is
-			// t = (completedFrames - 1) + phase, which predicts the button state arriving at completedFrames.
+			// Pace to 59.94 Hz using EMA drift pacing AND sample subframe input suggestions at ~1000 Hz.
+			// When a stalled resim-only burst just completed while already stalled on a missing remote
+			// packet, skip pacing sleep and go straight back to StepSession so we do not add a
+			// spurious 16.68 ms sleep on top of an active network stall.
 			const uint64_t nextLocalIdx = completedFrames;
 			const uint64_t curLocalIdx = (completedFrames > 0) ? (completedFrames - 1) : 0;
-			g_net.PaceAndSampleSubframe(nextLocalIdx, [&](double phase) {
-				return SampleLocalNetInput(curLocalIdx, phase);
-			});
+			const bool endedOnStalledResimOnly =
+				g_hasActiveNetOp && g_activeNetOp.rollingBack && (g_net.GetLiveStallMs() > 0u);
+			if (!endedOnStalledResimOnly)
+			{
+				g_net.PaceAndSampleSubframe(nextLocalIdx, [&](double phase) {
+					return SampleLocalNetInput(curLocalIdx, phase);
+				});
+			}
 
 			bool didLoad = false;
 			auto onLoad = [&](int32_t frame) -> bool {
@@ -2438,20 +2467,36 @@ namespace Rollback
 			const PadInput localIn = SampleLocalNetInput(nextLocalIdx, 0.0);
 			if (g_net.StepSession(localIn, saveFrameSlot, onLoad, g_netOps))
 			{
+				const bool wasResim = g_resimulating.load(std::memory_order_relaxed);
 				g_netOpCursor = 0;
 				g_activeNetOp = g_netOps[0];
 				g_hasActiveNetOp = true;
 				g_simFrame = static_cast<uint64_t>(g_activeNetOp.frame);
 				g_simFrameAtomic.store(g_simFrame, std::memory_order_release);
-				const bool isResim = (g_netOps.size() > 1);
-				g_activeNetRollbackDepth = isResim ? static_cast<uint32_t>(g_netOps.size() - 1u) : 0u;
-				g_resimulating.store(isResim, std::memory_order_relaxed);
-				if (didLoad && !isResim)
+				const bool isResim = g_activeNetOp.rollingBack || (g_netOps.size() > 1);
+				uint32_t resimOpsInBatch = 0u;
+				for (size_t i = 0; i < g_netOps.size(); ++i)
 				{
+					if (g_netOps[i].rollingBack || (i + 1 < g_netOps.size()))
+						++resimOpsInBatch;
+				}
+				if (isResim)
+				{
+					g_activeNetRollbackDepth = wasResim
+						? (g_activeNetRollbackDepth + resimOpsInBatch)
+						: resimOpsInBatch;
+				}
+				g_resimulating.store(isResim, std::memory_order_relaxed);
+				if ((wasResim || didLoad) && !isResim)
+				{
+					if (wasResim)
+						nsyshid::GameCubeAdapterDevice::SyncHostRumbleFromState();
+					const uint32_t depth = (g_activeNetRollbackDepth > 0u) ? g_activeNetRollbackDepth : 1u;
+					g_activeNetRollbackDepth = 0u;
 					if (OnlinePlugin::IsRollbackFreeAudioActive())
-						NotifyHostAudioRollbackBurst(1u);
+						NotifyHostAudioRollbackBurst(depth);
 					else
-						NotifyHostAudioDiscontinuity(1u);
+						NotifyHostAudioDiscontinuity(depth);
 				}
 				OnlinePlugin::OnRollbackFrameBegin(g_activeNetOp.frame, isResim);
 			}

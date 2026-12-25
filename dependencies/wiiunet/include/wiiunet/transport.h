@@ -10,6 +10,7 @@
 #include "wiiunet/rollback_core.h"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -82,6 +83,7 @@ struct HandshakeConfig {
     uint8_t local_render_skip_mode = 0;
     uint8_t local_checksum_mode = kChecksumModeFullRam;
     AppBlob local_app_blob{};
+    const std::atomic<bool>* stop_requested = nullptr;
 };
 
 struct HandshakeResult {
@@ -89,6 +91,7 @@ struct HandshakeResult {
     bool manifest_mismatch = false;
     bool config_mismatch = false;
     bool timed_out = false;
+    bool canceled = false;
     int mismatch_slot = -1;
     uint8_t negotiated_caps = 0u;
     std::array<uint8_t, kMaxPlayers> peer_caps{};

@@ -448,7 +448,189 @@ namespace ForGloryOnline::CoreBackend
 		uint32_t g_spectateLastChunksEmitted = 0u;
 		SpectateChunkSinkFn g_spectateChunkSink;
 		std::atomic<uint32_t> g_spectatePendingHttpJobs{ 0u };
-		constexpr uint32_t kMaxPendingSpectateHttpJobs = 16u;
+		// Strictly 1 WinHTTP spectate chunk in flight at a time (BrawlOnline players-first cap).
+		constexpr uint32_t kMaxPendingSpectateHttpJobs = 1u;
+
+		// BrawlOnline-style LEDBAT base-delay / futile-after / quiet-troubles guard
+		// wrapping HTTP ingest dispatch so spectate uploads never starve live gameplay UDP.
+		struct SpectateHttpLedbatGuard
+		{
+			static constexpr uint64_t kBucketUs = 60'000'000ull; // 1-minute min-RTT buckets
+			static constexpr size_t kNumBuckets = 10u;
+			static constexpr float kTargetQueuingDelayMs = smash4_online::kSpectateLedbatTargetDelayMs; // 25 ms
+			static constexpr uint64_t kFutileAfterUs = static_cast<uint64_t>(smash4_online::kSpectateFutilePauseMs) * 1000ull; // 4 s
+			static constexpr uint64_t kQuietCleanResumeUs = static_cast<uint64_t>(smash4_online::kSpectateCleanResumeMs) * 1000ull; // 5 s
+			static constexpr uint64_t kLedbatResumeUs = static_cast<uint64_t>(smash4_online::kSpectateLedbatResumeMs) * 1000ull; // 2 s
+			static constexpr uint32_t kMaxRealPauses = smash4_online::kSpectateMaxRealPauses; // 3 strikes
+
+			struct Bucket
+			{
+				uint64_t id = 0ull;
+				float minRttMs = 0.0f;
+				bool valid = false;
+			};
+
+			std::mutex mtx;
+			std::array<Bucket, kNumBuckets> buckets{};
+			float lastIngestRttMs = 0.0f;
+			float lastPeerRttMs = 0.0f;
+			uint32_t lastRollbackDepth = 0u;
+			bool paused = false;
+			bool pausedForGameplay = false;
+			bool handedOff = false;
+			uint32_t realPauses = 0u;
+			uint32_t excusedPauses = 0u;
+			uint64_t pausedSinceUs = 0ull;
+			uint64_t cleanSinceUs = 0ull;
+			uint32_t httpErrorStreak = 0u;
+			uint64_t backoffUntilUs = 0ull;
+
+			void Reset() noexcept
+			{
+				std::lock_guard lk(mtx);
+				buckets = {};
+				lastIngestRttMs = 0.0f;
+				lastPeerRttMs = 0.0f;
+				lastRollbackDepth = 0u;
+				paused = false;
+				pausedForGameplay = false;
+				handedOff = false;
+				realPauses = 0u;
+				excusedPauses = 0u;
+				pausedSinceUs = 0ull;
+				cleanSinceUs = 0ull;
+				httpErrorStreak = 0u;
+				backoffUntilUs = 0ull;
+			}
+
+			float BaseDelayMsLocked(uint64_t nowUs) const noexcept
+			{
+				const uint64_t curBid = nowUs / kBucketUs;
+				float best = 0.0f;
+				for (const auto& b : buckets)
+				{
+					if (!b.valid || curBid < b.id || (curBid - b.id) >= kNumBuckets)
+						continue;
+					if (best == 0.0f || b.minRttMs < best)
+						best = b.minRttMs;
+				}
+				return best;
+			}
+
+			void ObserveGameplayLocked(bool gameplayTroubled, bool ledbatHigh, uint64_t nowUs) noexcept
+			{
+				if (handedOff)
+					return;
+				const bool troubled = gameplayTroubled || ledbatHigh;
+				if (!paused)
+				{
+					if (troubled)
+					{
+						paused = true;
+						pausedForGameplay = gameplayTroubled;
+						pausedSinceUs = nowUs;
+						cleanSinceUs = 0ull;
+					}
+					return;
+				}
+
+				if (troubled)
+				{
+					cleanSinceUs = 0ull;
+					// Futile-after guard: if gameplay trouble persists for >= 4s while upload is paused,
+					// spectate upload was not the cause -> excuse pause and resume.
+					if (pausedForGameplay && nowUs >= pausedSinceUs && (nowUs - pausedSinceUs) >= kFutileAfterUs)
+					{
+						paused = false;
+						pausedForGameplay = false;
+						++excusedPauses;
+					}
+					return;
+				}
+
+				// Quiet-troubles clean resume window: require 5s clean gameplay (2s for LEDBAT-only).
+				if (cleanSinceUs == 0ull)
+					cleanSinceUs = nowUs;
+				const uint64_t needUs = pausedForGameplay ? kQuietCleanResumeUs : kLedbatResumeUs;
+				if (nowUs >= cleanSinceUs && (nowUs - cleanSinceUs) >= needUs)
+				{
+					if (pausedForGameplay)
+					{
+						++realPauses;
+						if (realPauses >= kMaxRealPauses)
+							handedOff = true;
+					}
+					paused = false;
+					pausedForGameplay = false;
+					cleanSinceUs = 0ull;
+				}
+			}
+
+			void RecordHttpOutcome(bool ok, float rttMs, uint64_t nowUs, smash4_online::SpectateLinkTelemetry& outTel) noexcept
+			{
+				std::lock_guard lk(mtx);
+				bool ledbatHigh = false;
+				if (ok && std::isfinite(rttMs) && rttMs > 0.0f)
+				{
+					httpErrorStreak = 0u;
+					backoffUntilUs = 0ull;
+					lastIngestRttMs = rttMs;
+					const uint64_t bid = nowUs / kBucketUs;
+					auto& b = buckets[static_cast<size_t>(bid % kNumBuckets)];
+					if (!b.valid || b.id != bid || rttMs < b.minRttMs)
+					{
+						b.id = bid;
+						b.minRttMs = rttMs;
+						b.valid = true;
+					}
+					const float baseMs = BaseDelayMsLocked(nowUs);
+					const float qDelayMs = (baseMs > 0.0f && rttMs > baseMs) ? (rttMs - baseMs) : 0.0f;
+					ledbatHigh = (qDelayMs > kTargetQueuingDelayMs);
+				}
+				else if (!ok)
+				{
+					++httpErrorStreak;
+					const uint64_t shift = std::min<uint64_t>(httpErrorStreak - 1u, 3u);
+					backoffUntilUs = nowUs + (1'000'000ull << shift); // 1s -> 2s -> 4s -> 8s
+					ledbatHigh = true;
+				}
+				ObserveGameplayLocked(/*gameplayTroubled=*/false, ledbatHigh, nowUs);
+				outTel.ingest_rtt_ms = lastIngestRttMs;
+				outTel.peer_rtt_ms = lastPeerRttMs;
+				outTel.recent_rollback_depth = lastRollbackDepth;
+			}
+
+			void ObserveTransportMetrics(float peerRttMs, uint32_t maxRollbackDepth, uint64_t stallMs, uint64_t nowUs,
+			                             smash4_online::SpectateLinkTelemetry& outTel) noexcept
+			{
+				std::lock_guard lk(mtx);
+				if (std::isfinite(peerRttMs) && peerRttMs > 0.0f)
+					lastPeerRttMs = peerRttMs;
+				const uint32_t rbDelta = (maxRollbackDepth > lastRollbackDepth) ? (maxRollbackDepth - lastRollbackDepth) : 0u;
+				lastRollbackDepth = maxRollbackDepth;
+				const bool gameplayTroubled = (stallMs >= 100u) || (rbDelta >= 2u);
+				const float baseMs = BaseDelayMsLocked(nowUs);
+				const float qDelayMs = (baseMs > 0.0f && lastIngestRttMs > baseMs) ? (lastIngestRttMs - baseMs) : 0.0f;
+				const bool ledbatHigh = (qDelayMs > kTargetQueuingDelayMs);
+				ObserveGameplayLocked(gameplayTroubled, ledbatHigh, nowUs);
+				outTel.ingest_rtt_ms = lastIngestRttMs;
+				outTel.peer_rtt_ms = lastPeerRttMs;
+				outTel.recent_rollback_depth = maxRollbackDepth;
+				outTel.own_late_pct = (stallMs >= 100u) ? 10.0f : 0.0f;
+			}
+
+			bool CanDispatch(uint64_t nowUs) noexcept
+			{
+				std::lock_guard lk(mtx);
+				if (handedOff || paused)
+					return false;
+				if (backoffUntilUs != 0ull && nowUs < backoffUntilUs)
+					return false;
+				return true;
+			}
+		};
+
+		SpectateHttpLedbatGuard g_spectateLedbatGuard;
 
 		uint64_t MonotonicNowUs() noexcept
 		{
@@ -488,6 +670,7 @@ namespace ForGloryOnline::CoreBackend
 				g_spectateLastChunksEmitted =
 					static_cast<uint32_t>(std::min<uint64_t>(g_spectateUploader.stats().chunks_emitted, UINT32_MAX));
 			}
+			g_spectateLedbatGuard.Reset();
 			g_spectateStreamId = matchId.empty() ? std::string("smash4") : matchId;
 			g_spectateGameNum = std::max<uint32_t>(1u, game);
 			g_spectateNumPlayers = setupOpt
@@ -554,6 +737,11 @@ namespace ForGloryOnline::CoreBackend
 			ucfg.enable_xor_rle = true;
 			ucfg.max_queue_bytes = smash4_online::kSpectateMaxQueueBytes;
 			ucfg.max_unacked_bytes = smash4_online::kSpectateMaxUnackedBytes;
+			ucfg.ledbat_target_delay_ms = smash4_online::kSpectateLedbatTargetDelayMs;
+			ucfg.futile_pause_ms = smash4_online::kSpectateFutilePauseMs;
+			ucfg.clean_resume_ms = smash4_online::kSpectateCleanResumeMs;
+			ucfg.ledbat_resume_ms = smash4_online::kSpectateLedbatResumeMs;
+			ucfg.max_real_pauses = smash4_online::kSpectateMaxRealPauses;
 
 			const std::string baseUrl = g_accountsUrl;
 			const std::string streamId = g_spectateStreamId;
@@ -576,12 +764,15 @@ namespace ForGloryOnline::CoreBackend
 				}
 				if (baseUrl.empty() || playKey.empty())
 					return false;
-				const uint32_t inFlight = g_spectatePendingHttpJobs.load(std::memory_order_acquire);
-				if (inFlight >= kMaxPendingSpectateHttpJobs)
-					return false;
-				g_spectatePendingHttpJobs.fetch_add(1u, std::memory_order_acq_rel);
-				const size_t byteLen = chunkBytes.size();
 				const uint64_t sentUs = MonotonicNowUs();
+				if (!g_spectateLedbatGuard.CanDispatch(sentUs))
+					return false;
+				// Atomic CAS enforces strictly <= 1 inflight WinHTTP spectate upload.
+				uint32_t expected = 0u;
+				if (!g_spectatePendingHttpJobs.compare_exchange_strong(
+					expected, kMaxPendingSpectateHttpJobs, std::memory_order_acq_rel, std::memory_order_acquire))
+					return false;
+				const size_t byteLen = chunkBytes.size();
 				std::string url = baseUrl + "/v1/live/" + UrlEncodeQuery(streamId) + "/chunk";
 				std::string rawBody(reinterpret_cast<const char*>(chunkBytes.data()), chunkBytes.size());
 				std::vector<std::pair<std::string, std::string>> headers = {
@@ -593,16 +784,14 @@ namespace ForGloryOnline::CoreBackend
 					[byteLen, sentUs](smash4_online::HttpPostResponse resp) {
 						g_spectatePendingHttpJobs.fetch_sub(1u, std::memory_order_acq_rel);
 						g_spectateUploader.ack_bytes(byteLen);
-						if (resp.transport_ok && resp.http_status >= 200 && resp.http_status < 300)
-						{
-							const uint64_t nowUs = MonotonicNowUs();
-							const float rttMs = (nowUs > sentUs)
-								? static_cast<float>(nowUs - sentUs) / 1000.0f
-								: 1.0f;
-							smash4_online::SpectateLinkTelemetry tel{};
-							tel.ingest_rtt_ms = rttMs;
-							g_spectateUploader.update_telemetry(tel);
-						}
+						const uint64_t nowUs = MonotonicNowUs();
+						const bool ok = (resp.transport_ok && resp.http_status >= 200 && resp.http_status < 300);
+						const float rttMs = (nowUs > sentUs)
+							? static_cast<float>(nowUs - sentUs) / 1000.0f
+							: 1.0f;
+						smash4_online::SpectateLinkTelemetry tel{};
+						g_spectateLedbatGuard.RecordHttpOutcome(ok, rttMs, nowUs, tel);
+						g_spectateUploader.update_telemetry(tel);
 					});
 				return true;
 			};
@@ -616,6 +805,18 @@ namespace ForGloryOnline::CoreBackend
 			if (!g_spectateUploader.active())
 				return;
 			const uint64_t effNowUs = (nowUs != 0ull) ? nowUs : MonotonicNowUs();
+			if (g_transport.IsConnected())
+			{
+				const auto hud = g_transport.BuildNetHudMetrics();
+				smash4_online::SpectateLinkTelemetry tel{};
+				g_spectateLedbatGuard.ObserveTransportMetrics(
+					hud.avgPingMs,
+					static_cast<uint32_t>(std::min<uint64_t>(hud.maxRollbackDepth, UINT32_MAX)),
+					hud.stallMs,
+					effNowUs,
+					tel);
+				g_spectateUploader.update_telemetry(tel);
+			}
 			g_spectateUploader.pump_once(effNowUs);
 			g_spectateLastChunksEmitted =
 				static_cast<uint32_t>(std::min<uint64_t>(g_spectateUploader.stats().chunks_emitted, UINT32_MAX));
@@ -1409,16 +1610,26 @@ namespace ForGloryOnline::CoreBackend
 		return Detail::g_localChatDisabled.load(std::memory_order_acquire);
 	}
 
+	namespace Detail
+	{
+		void OnPeerChatDisabledSignalLocked(int slot, const std::string& peerName, bool disabled)
+		{
+			if (slot < 0 || slot >= 4)
+				return;
+			g_peerChatDisabledSlot[static_cast<size_t>(slot)] = disabled;
+			if (disabled)
+				g_peerChatDisabledName[static_cast<size_t>(slot)] = peerName;
+			else
+				g_peerChatDisabledName[static_cast<size_t>(slot)].clear();
+		}
+	} // namespace Detail
+
 	void OnPeerChatDisabledSignal(int slot, const std::string& peerName, bool disabled)
 	{
 		if (slot < 0 || slot >= 4)
 			return;
 		std::lock_guard lk(Detail::g_mtx);
-		Detail::g_peerChatDisabledSlot[static_cast<size_t>(slot)] = disabled;
-		if (disabled)
-			Detail::g_peerChatDisabledName[static_cast<size_t>(slot)] = peerName;
-		else
-			Detail::g_peerChatDisabledName[static_cast<size_t>(slot)].clear();
+		Detail::OnPeerChatDisabledSignalLocked(slot, peerName, disabled);
 	}
 
 	void ResetPeerChatDisabledState() noexcept

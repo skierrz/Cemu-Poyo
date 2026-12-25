@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <thread>
@@ -469,11 +470,55 @@ namespace Rollback
 		return "0.0.0.0";
 	}
 
-	bool WiiuNetAdapter::OpenSocket(const WiiuNetConfig& cfg, std::string& outErr)
+	uint64_t WiiuNetAdapter::BeginConnectAttempt() noexcept
 	{
-		Shutdown();
-		m_cfg = cfg;
+		const uint64_t gen = m_attemptGen.fetch_add(1u, std::memory_order_acq_rel) + 1u;
 		m_stopRequested.store(false, std::memory_order_release);
+		return gen;
+	}
+
+	bool WiiuNetAdapter::IsAttemptCanceled(uint64_t attemptGen) const noexcept
+	{
+		if (m_stopRequested.load(std::memory_order_acquire))
+			return true;
+		if (attemptGen != 0u && m_canceledGen.load(std::memory_order_acquire) >= attemptGen)
+			return true;
+		return false;
+	}
+
+	void WiiuNetAdapter::RequestStop() noexcept
+	{
+		const uint64_t activeGen = m_attemptGen.load(std::memory_order_acquire);
+		uint64_t prev = m_canceledGen.load(std::memory_order_acquire);
+		while (prev < activeGen &&
+		       !m_canceledGen.compare_exchange_weak(prev, activeGen, std::memory_order_acq_rel, std::memory_order_acquire))
+		{
+		}
+		m_stopRequested.store(true, std::memory_order_release);
+	}
+
+	void WiiuNetAdapter::PublishSessionReady() noexcept
+	{
+		if (m_connected.load(std::memory_order_acquire) &&
+		    !m_stopRequested.load(std::memory_order_acquire))
+		{
+			m_sessionReady.store(true, std::memory_order_release);
+		}
+	}
+
+	bool WiiuNetAdapter::OpenSocket(const WiiuNetConfig& cfg, std::string& outErr, uint64_t attemptGen)
+	{
+		if (attemptGen != 0u && IsAttemptCanceled(attemptGen))
+		{
+			m_stopRequested.store(true, std::memory_order_release);
+			outErr = "connection canceled";
+			m_lastError = outErr;
+			return false;
+		}
+		CloseSocketsForReopen(/*sendDisconnectBurst=*/false);
+		m_cfg = cfg;
+		if (attemptGen == 0u)
+			m_stopRequested.store(false, std::memory_order_release);
 		m_disconnected.store(false, std::memory_order_release);
 		m_lastError.clear();
 		m_effectiveBindHost = ResolveEffectiveBindHost(m_cfg);
@@ -604,8 +649,10 @@ namespace Rollback
 					return false;
 				}
 			}
+			m_relay.attach_loop_watch(&m_loopWatch);
 			if (!m_relay.start(outErr))
 			{
+				m_relay.attach_loop_watch(nullptr);
 				m_relay.close();
 				m_lastError = outErr;
 				return false;
@@ -615,17 +662,32 @@ namespace Rollback
 			const auto bridgePeers = m_relay.bridge_endpoints();
 			if (!m_transport.open("127.0.0.1", 0u, bridgePeers, m_cfg.impairment, outErr))
 			{
+				m_relay.attach_loop_watch(nullptr);
 				m_relay.close();
 				m_relayActive.store(false, std::memory_order_release);
 				m_lastError = outErr;
 				return false;
 			}
 			m_relay.set_local_transport_port(m_transport.bound_port());
+			if (attemptGen != 0u && IsAttemptCanceled(attemptGen))
+			{
+				CloseSocketsForReopen(/*sendDisconnectBurst=*/false);
+				outErr = "connection canceled";
+				m_lastError = outErr;
+				return false;
+			}
 			return true;
 		}
 
 		if (!m_transport.open(m_effectiveBindHost, m_cfg.listenPort, m_cfg.peers, m_cfg.impairment, outErr))
 		{
+			m_lastError = outErr;
+			return false;
+		}
+		if (attemptGen != 0u && IsAttemptCanceled(attemptGen))
+		{
+			CloseSocketsForReopen(/*sendDisconnectBurst=*/false);
+			outErr = "connection canceled";
 			m_lastError = outErr;
 			return false;
 		}
@@ -654,8 +716,15 @@ namespace Rollback
 		return true;
 	}
 
-	bool WiiuNetAdapter::CompleteHandshake(std::string& outErr)
+	bool WiiuNetAdapter::CompleteHandshake(std::string& outErr, bool publishReady)
 	{
+		if (m_stopRequested.load(std::memory_order_acquire))
+		{
+			outErr = "rollback handshake canceled";
+			m_lastError = outErr;
+			return false;
+		}
+
 		wiiunet::HandshakeConfig hcfg{};
 		hcfg.session_id = m_cfg.sessionId;
 		hcfg.local_slot = m_cfg.localSlot;
@@ -677,11 +746,18 @@ namespace Rollback
 			? wiiunet::kChecksumModeCrossplayV2
 			: wiiunet::kChecksumModeFullRam;
 		hcfg.local_app_blob = m_cfg.localAppBlob;
+		hcfg.stop_requested = &m_stopRequested;
 
 		m_handshake = m_transport.perform_handshake(hcfg);
 		if (!m_handshake.ok)
 		{
 			outErr = m_handshake.error.empty() ? "libwiiunet handshake failed" : m_handshake.error;
+			m_lastError = outErr;
+			return false;
+		}
+		if (m_stopRequested.load(std::memory_order_acquire))
+		{
+			outErr = "rollback handshake canceled";
 			m_lastError = outErr;
 			return false;
 		}
@@ -722,19 +798,36 @@ namespace Rollback
 		m_stallStartUs.store(0u, std::memory_order_release);
 		m_stallWaits = 0u;
 		m_suggestionsSent = 0u;
-		m_nextFrameWallUs = NowUs();
+		m_deferredRxHead = 0u;
+		m_deferredRxCount = 0u;
+		m_holdRxActive = false;
+		m_prepaidRollbackPending = false;
+		m_prepaidResimActive = false;
+		m_pendingLiveDueUs = 0u;
+		m_prepaidResimStartUs = 0u;
+		m_prepaidResimFrames = 0u;
+		m_emaResimUs = 1500.0;
+		const uint64_t nowUs = NowUs();
+		m_nextFrameWallUs = nowUs;
+		m_loopWatch.arm(nowUs);
+		m_loopWatch.set_phase("handshake_done");
+		m_lastLoggedStallReports.store(m_loopWatch.stall_report_count(), std::memory_order_release);
 		m_connected.store(true, std::memory_order_release);
 		m_disconnected.store(false, std::memory_order_release);
+		if (publishReady)
+			m_sessionReady.store(true, std::memory_order_release);
+		else
+			m_sessionReady.store(false, std::memory_order_release);
 		return true;
 	}
 
-	bool WiiuNetAdapter::Start(const WiiuNetConfig& cfg, std::string& outErr)
+	bool WiiuNetAdapter::Start(const WiiuNetConfig& cfg, std::string& outErr, bool publishReady, uint64_t attemptGen)
 	{
-		if (!OpenSocket(cfg, outErr))
+		if (!OpenSocket(cfg, outErr, attemptGen))
 			return false;
-		if (!CompleteHandshake(outErr))
+		if (!CompleteHandshake(outErr, publishReady))
 		{
-			Shutdown();
+			CloseSocketsForReopen(/*sendDisconnectBurst=*/false);
 			return false;
 		}
 		return true;
@@ -839,23 +932,126 @@ namespace Rollback
 		return sentTotal;
 	}
 
-	void WiiuNetAdapter::Shutdown(bool sendDisconnectBurst)
+	void WiiuNetAdapter::CloseSocketsForReopen(bool sendDisconnectBurst) noexcept
 	{
 		ClearCachedBarrierAck();
+		m_loopWatch.disarm();
 		m_stallStartUs.store(0u, std::memory_order_release);
-		m_stopRequested.store(true, std::memory_order_release);
+		m_sessionReady.store(false, std::memory_order_release);
 		if (m_connected.exchange(false, std::memory_order_acq_rel) && m_transport.is_open() && sendDisconnectBurst)
 		{
 			// Send a 3-datagram kDisconnect burst so single-packet UDP loss never triggers a 7s stall.
 			(void)SendDisconnectBurst(kDisconnectBurstCount);
 		}
 		m_transport.close();
+		m_relay.attach_loop_watch(nullptr);
 		if (m_relayActive.exchange(false, std::memory_order_acq_rel))
 		{
 			m_relay.close();
 		}
+		m_deferredRxHead = 0u;
+		m_deferredRxCount = 0u;
+		m_holdRxActive = false;
+		m_prepaidRollbackPending = false;
+		m_prepaidResimActive = false;
+		m_pendingLiveDueUs = 0u;
+		m_prepaidResimStartUs = 0u;
+		m_prepaidResimFrames = 0u;
 		m_framesSimulated = 0u;
 		m_stallWaits = 0u;
+	}
+
+	void WiiuNetAdapter::Shutdown(bool sendDisconnectBurst)
+	{
+		m_stopRequested.store(true, std::memory_order_release);
+		CloseSocketsForReopen(sendDisconnectBurst);
+	}
+
+	size_t WiiuNetAdapter::DrainDeferredRx() noexcept
+	{
+		size_t drained = 0u;
+		while (m_deferredRxCount > 0u)
+		{
+			const auto& entry = m_deferredRx[m_deferredRxHead];
+			m_session.on_packet_received(
+				std::span<const uint8_t>(entry.data.data(), entry.len),
+				entry.arrivalUs,
+				entry.fromSlot);
+			m_deferredRxHead = (m_deferredRxHead + 1u) % kMaxDeferredRxPackets;
+			--m_deferredRxCount;
+			++drained;
+		}
+		return drained;
+	}
+
+	void WiiuNetAdapter::EnqueueDeferredRx(uint64_t arrivalUs, int fromSlot, const uint8_t* data, size_t len) noexcept
+	{
+		if (!data || len == 0u || len > wiiunet::kMaxDatagramBytes)
+			return;
+		if (m_deferredRxCount >= kMaxDeferredRxPackets)
+		{
+			// Bounded ring: flush the oldest deferred packet rather than dropping or allocating.
+			const auto& oldest = m_deferredRx[m_deferredRxHead];
+			m_session.on_packet_received(
+				std::span<const uint8_t>(oldest.data.data(), oldest.len),
+				oldest.arrivalUs,
+				oldest.fromSlot);
+			m_deferredRxHead = (m_deferredRxHead + 1u) % kMaxDeferredRxPackets;
+			--m_deferredRxCount;
+		}
+		const size_t tail = (m_deferredRxHead + m_deferredRxCount) % kMaxDeferredRxPackets;
+		auto& slot = m_deferredRx[tail];
+		slot.arrivalUs = arrivalUs;
+		slot.fromSlot = fromSlot;
+		slot.len = len;
+		std::memcpy(slot.data.data(), data, len);
+		++m_deferredRxCount;
+	}
+
+	bool WiiuNetAdapter::PollLoopWatchdog(uint64_t nowUs, wiiunet::LoopStallReport* outReport) noexcept
+	{
+		std::lock_guard lk(m_loopWatchPollMtx);
+		return m_loopWatch.poll_watchdog(nowUs, outReport);
+	}
+
+	bool WiiuNetAdapter::ConsumeLoopWatchStallLog(uint64_t nowUs, std::string& outLine) noexcept
+	{
+		outLine.clear();
+		if (!m_loopWatch.is_armed())
+			return false;
+		if (!m_relayActive.load(std::memory_order_acquire))
+		{
+			wiiunet::LoopStallReport rep{};
+			if (PollLoopWatchdog(nowUs, &rep))
+			{
+				m_lastLoggedStallReports.store(m_loopWatch.stall_report_count(), std::memory_order_release);
+				char line[256]{};
+				const size_t n = wiiunet::LoopWatch::format_report(rep, line, sizeof(line));
+				if (n > 0u)
+				{
+					outLine.assign(line, n);
+					return true;
+				}
+			}
+			return false;
+		}
+		// When RelayClient is active, RelayClient's background thread owns poll_watchdog().
+		// Mirror newly emitted reports into host logs via lock-free atomic counters.
+		const uint64_t count = m_loopWatch.stall_report_count();
+		uint64_t prev = m_lastLoggedStallReports.load(std::memory_order_acquire);
+		if (count <= prev)
+			return false;
+		if (!m_lastLoggedStallReports.compare_exchange_strong(prev, count, std::memory_order_acq_rel))
+			return false;
+		char line[256]{};
+		std::snprintf(line, sizeof(line),
+			"[LoopWatch] stall_report=%llu cause=%s frame=%d stallMs=%llu",
+			static_cast<unsigned long long>(count),
+			wiiunet::stall_cause_name(m_loopWatch.last_cause()),
+			m_session.current_frame(),
+			static_cast<unsigned long long>(CurrentStallMs()));
+		outLine = line;
+		return true;
 	}
 
 	void WiiuNetAdapter::FlushOutbox(uint64_t nowUs) noexcept
@@ -878,16 +1074,20 @@ namespace Rollback
 			m_disconnected.store(true, std::memory_order_release);
 	}
 
-	size_t WiiuNetAdapter::PollNetwork(uint64_t nowUs) noexcept
+	size_t WiiuNetAdapter::PollNetwork(uint64_t nowUs, bool holdRx) noexcept
 	{
 		if (!m_transport.is_open())
 			return 0u;
+
+		if (!holdRx && m_deferredRxCount > 0u)
+			(void)DrainDeferredRx();
 
 		struct RecvCtx
 		{
 			WiiuNetAdapter* self;
 			uint64_t nowUs;
-		} rctx{this, nowUs};
+			bool holdRx;
+		} rctx{this, nowUs, holdRx};
 
 		const size_t rxCount = m_transport.drain_recv_cb(&rctx, [](void* raw, const uint8_t* data, size_t len, int fromSlot) {
 			auto* c = static_cast<RecvCtx*>(raw);
@@ -961,8 +1161,16 @@ namespace Rollback
 					return;
 				}
 			}
+			if (c->holdRx && PacketDeferrableUnderHoldRx(data, len))
+			{
+				self->EnqueueDeferredRx(c->nowUs, fromSlot, data, len);
+				return;
+			}
 			self->m_session.on_packet_received(std::span<const uint8_t>(data, len), c->nowUs, fromSlot);
 		});
+
+		if (rxCount > 0u)
+			m_loopWatch.record_net_rx(nowUs);
 
 		m_session.tick_network(nowUs);
 		FlushOutbox(nowUs);
@@ -1007,42 +1215,108 @@ namespace Rollback
 
 	void WiiuNetAdapter::PaceAndSampleSubframe(int32_t nextInputFrame, const std::function<PadInput(double phase)>& sampleLocal)
 	{
-		const uint64_t baseUs = static_cast<uint64_t>(m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16667u);
-		const bool isDisconnected = m_disconnected.load(std::memory_order_acquire);
-		const int hardStallFrames = isDisconnected ? 0 : m_session.recommended_hard_sync_stall_frames();
-		const bool discreteCatchup = !isDisconnected && (hardStallFrames <= 0) && m_session.consume_discrete_catchup_frame();
-		const uint64_t periodUs = isDisconnected
-			? baseUs
-			: ComputePacedFramePeriodUs(
-				baseUs,
-				m_session.following_peer(),
-				m_session.recommended_speed_scale(),
-				m_session.recommended_pace_delta_us(),
-				hardStallFrames,
-				discreteCatchup);
+		wiiunet::mark_game_thread();
+		m_loopWatch.set_phase("pace_wait");
 
-		if (discreteCatchup || periodUs == 0ull)
+		const uint64_t baseUs = static_cast<uint64_t>(m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16683u);
+		const bool isDisconnected = m_disconnected.load(std::memory_order_acquire);
+
+		// Defense-in-depth: never add a pacing sleep while already stalled on a missing remote packet.
+		if (!isDisconnected && m_stallStartUs.load(std::memory_order_acquire) != 0u)
 		{
-			const uint64_t now = NowUs();
-			if (!m_disconnected.load(std::memory_order_acquire))
-				PollNetwork(now);
-			m_nextFrameWallUs = now;
-			Rollback::SetCurrentFrameDueNs(static_cast<int64_t>(m_nextFrameWallUs) * 1000LL);
+			m_holdRxActive = false;
+			PollNetwork(NowUs(), /*holdRx=*/false);
 			return;
 		}
 
-		const uint64_t frameStartUs = m_nextFrameWallUs;
-		m_nextFrameWallUs += periodUs;
-		const uint64_t now0 = NowUs();
-		if (now0 > m_nextFrameWallUs + baseUs)
-			m_nextFrameWallUs = now0;
+		uint64_t frameStartUs = m_nextFrameWallUs;
+		uint64_t periodUs = baseUs;
+		bool allowPrepaidRollback = false;
+
+		if (m_prepaidResimActive)
+		{
+			// Pre-paid PacedSleepLead rollback resims finished inside the sleep slack;
+			// wait only the bounded tail (<= 17 ms) until m_pendingLiveDueUs before
+			// fresh input sampling on the live frame.
+			const uint64_t nowUs = NowUs();
+			if (m_prepaidResimStartUs != 0u && nowUs > m_prepaidResimStartUs && m_prepaidResimFrames > 0u)
+			{
+				const double perFrameUs = static_cast<double>(nowUs - m_prepaidResimStartUs) /
+				                          static_cast<double>(m_prepaidResimFrames);
+				if (std::isfinite(perFrameUs) && perFrameUs > 0.0)
+				{
+					m_emaResimUs = std::clamp(m_emaResimUs * 0.8 + perFrameUs * 0.2, 200.0, 8000.0);
+					const double burstMs = static_cast<double>(nowUs - m_prepaidResimStartUs) / 1000.0;
+					if (std::isfinite(burstMs) && burstMs > 0.0)
+						m_emaBurstMs = std::clamp(m_emaBurstMs * 0.85 + burstMs * 0.15, 2.0, 12.0);
+				}
+			}
+			m_prepaidResimActive = false;
+			m_prepaidResimStartUs = 0u;
+			m_prepaidResimFrames = 0u;
+			m_nextFrameWallUs = ClampDeferredLiveDueUs(nowUs, m_pendingLiveDueUs);
+			m_pendingLiveDueUs = 0u;
+			frameStartUs = (m_nextFrameWallUs > baseUs) ? (m_nextFrameWallUs - baseUs) : nowUs;
+			periodUs = baseUs;
+			m_holdRxActive = false;
+		}
+		else
+		{
+			// Drain any tail-deferred RX packets immediately at the start of the sleep slack
+			// so PacedSleepLead can pre-pay their rollback before the next frame deadline.
+			m_holdRxActive = false;
+			if (!isDisconnected)
+				PollNetwork(NowUs(), /*holdRx=*/false);
+
+			const int hardStallFrames = isDisconnected ? 0 : m_session.recommended_hard_sync_stall_frames();
+			const bool discreteCatchup = !isDisconnected && (hardStallFrames <= 0) && m_session.consume_discrete_catchup_frame();
+			periodUs = isDisconnected
+				? baseUs
+				: ComputePacedFramePeriodUs(
+					baseUs,
+					m_session.following_peer(),
+					m_session.recommended_speed_scale(),
+					m_session.recommended_pace_delta_us(),
+					hardStallFrames,
+					discreteCatchup);
+
+			if (discreteCatchup || periodUs == 0ull)
+			{
+				const uint64_t now = NowUs();
+				if (!m_disconnected.load(std::memory_order_acquire))
+					PollNetwork(now, /*holdRx=*/false);
+				m_nextFrameWallUs = now;
+				Rollback::SetCurrentFrameDueNs(static_cast<int64_t>(m_nextFrameWallUs) * 1000LL);
+				return;
+			}
+
+			frameStartUs = m_nextFrameWallUs;
+			m_nextFrameWallUs += periodUs;
+			const uint64_t now0 = NowUs();
+			if (now0 > m_nextFrameWallUs + baseUs)
+				m_nextFrameWallUs = now0;
+			allowPrepaidRollback = !isDisconnected && (m_session.current_frame() > 0);
+		}
 
 		while (!m_stopRequested.load(std::memory_order_acquire))
 		{
 			const uint64_t now = NowUs();
+			const uint64_t remUs = (m_nextFrameWallUs > now) ? (m_nextFrameWallUs - now) : 0ull;
 			if (!m_disconnected.load(std::memory_order_acquire))
 			{
-				PollNetwork(now);
+				LateRxDeferralInput hri{};
+				hri.remNs = static_cast<int64_t>(remUs) * 1000LL;
+				hri.emaBurstMs = m_emaBurstMs;
+				hri.overrideDeferMs = m_deferLateRxMsOverride;
+				hri.currentFrame = m_session.current_frame();
+				hri.confirmedFrame = m_session.confirmed_frame();
+				hri.maxRollback = std::clamp(m_cfg.maxRollback, 1, wiiunet::kMaxRollbackFrames);
+				hri.pendingRollbackFrames = m_session.pending_rollback_frames();
+				hri.soakMode = false;
+				hri.anyPeerDisconnected = m_session.any_peer_disconnected();
+				m_holdRxActive = UpdateHoldRxLatch(m_holdRxActive, hri);
+
+				PollNetwork(now, m_holdRxActive);
 				if (m_cfg.enableEarlyInputs && sampleLocal && periodUs > 0u)
 				{
 					const double phase = std::clamp(
@@ -1051,12 +1325,39 @@ namespace Rollback
 					if (phase >= 0.05)
 						MaybeSendEarlyInput(nextInputFrame, sampleLocal(phase), now);
 				}
+
+				// PacedSleepLead: wake early by `pendingRb * emaResimUs + 1 ms` before hold_rx
+				// engages so StepSession() pre-pays snapshot restore + resims via FlushPendingRollback()
+				// inside the frame sleep slack instead of spiking the live frame deadline.
+				if (allowPrepaidRollback && !m_holdRxActive && remUs > 1200ull)
+				{
+					const int32_t pendingRb = m_session.pending_rollback_frames();
+					if (pendingRb > 0)
+					{
+						const uint64_t leadUs = ComputePacedSleepLeadUs(pendingRb, m_emaResimUs);
+						if (remUs <= leadUs)
+						{
+							m_prepaidRollbackPending = true;
+							m_pendingLiveDueUs = m_nextFrameWallUs;
+							break;
+						}
+					}
+				}
 			}
-			if (now >= m_nextFrameWallUs)
+			if (remUs == 0ull)
 				break;
-			const uint64_t remUs = m_nextFrameWallUs - now;
-			std::this_thread::sleep_for(std::chrono::microseconds(std::min<uint64_t>(remUs, 1000ull)));
+			if (remUs > 2500ull && !m_disconnected.load(std::memory_order_acquire))
+			{
+				const int pollMs = static_cast<int>(std::clamp<uint64_t>((remUs - 1500ull) / 1000ull, 1ull, 2ull));
+				(void)m_transport.wait_readable(pollMs);
+			}
+			else
+			{
+				std::this_thread::sleep_for(std::chrono::microseconds(std::min<uint64_t>(remUs, 500ull)));
+			}
 		}
+		if (m_deferredRxCount == 0u)
+			m_holdRxActive = false;
 		Rollback::SetCurrentFrameDueNs(static_cast<int64_t>(m_nextFrameWallUs) * 1000LL);
 	}
 
@@ -1066,11 +1367,28 @@ namespace Rollback
 	                                 std::vector<WiiuNetAdvanceOp>& outOps,
 	                                 bool blockingWait)
 	{
+		wiiunet::mark_game_thread();
 		outOps.clear();
 		if (!m_connected.load(std::memory_order_acquire) ||
 		    m_stopRequested.load(std::memory_order_acquire) ||
 		    m_disconnected.load(std::memory_order_acquire))
 			return false;
+
+		// PacedSleepLead pre-pay path: execute pending rollback resims BEFORE sampling/submitting
+		// this live frame's input, then PaceAndSampleSubframe finishes waiting the remaining slack.
+		if (m_prepaidRollbackPending)
+		{
+			m_prepaidRollbackPending = false;
+			const uint64_t rbStartUs = blockingWait ? NowUs() : nowUs;
+			if (FlushPendingRollback(rbStartUs, onLoad, outOps))
+			{
+				m_prepaidResimActive = true;
+				m_prepaidResimStartUs = rbStartUs;
+				m_prepaidResimFrames = static_cast<uint32_t>(outOps.size());
+				return true;
+			}
+			m_pendingLiveDueUs = 0u;
+		}
 
 		const wiiunet::InputBlob localBlob = PackPadInputToWiiuNetBlob(localInput, m_cfg.mode, m_cfg.gcMode);
 		m_session.submit_local_input(localBlob, nowUs);
@@ -1079,11 +1397,12 @@ namespace Rollback
 		FlushOutbox(nowUs);
 
 		// Frame-0 Ready Barrier (matching 4glory-jit live_rollback.cpp:2690-2766):
-		// wait until all remote peers confirm frame 0 before starting the 60 Hz pacing clock
+		// wait until all remote peers confirm frame 0 before starting the 59.94 Hz pacing clock
 		// so asymmetric g_cow.Init / save0 load latency never triggers a Frame 0..8 rollback storm.
 		if (m_frame0BarrierPending && m_framesSimulated == 0u && blockingWait)
 		{
 			m_frame0BarrierPending = false;
+			m_loopWatch.set_phase("frame0_barrier");
 			const uint64_t barrierStartUs = NowUs();
 			m_stallStartUs.store(barrierStartUs, std::memory_order_release);
 			const uint64_t barrierTimeoutUs = (m_cfg.disconnectTimeoutUs > 0u)
@@ -1099,7 +1418,7 @@ namespace Rollback
 					barrierTimedOut = true;
 					break;
 				}
-				PollNetwork(curUs);
+				PollNetwork(curUs, /*holdRx=*/false);
 				if (m_session.all_remote_peers_confirmed_frame(0) || m_session.any_peer_disconnected())
 					break;
 				m_transport.wait_readable(1);
@@ -1114,15 +1433,26 @@ namespace Rollback
 			m_nextFrameWallUs = NowUs();
 		}
 
+		m_loopWatch.set_phase("step_wait");
 		const uint64_t existingStallStart = m_stallStartUs.load(std::memory_order_acquire);
 		const uint64_t stallStartUs = (existingStallStart != 0u) ? existingStallStart : nowUs;
 		bool stallingRecorded = (existingStallStart != 0u);
 		wiiunet::StepPlan plan{};
+		uint64_t lastCurUs = nowUs;
 		while (!m_stopRequested.load(std::memory_order_acquire))
 		{
 			const uint64_t curUs = blockingWait ? NowUs() : nowUs;
-			PollNetwork(curUs);
+			lastCurUs = curUs;
+			PollNetwork(curUs, /*holdRx=*/m_holdRxActive);
 			plan = m_session.plan_step(curUs, /*allow_advance=*/true);
+			// Stall failsafe: if hold_rx deferred any packet and we are stalling or disconnected,
+			// release hold_rx immediately, drain deferred packets, and re-plan without sleeping.
+			if (m_holdRxActive && (plan.step_count == 0 || plan.stalled || m_session.any_peer_disconnected()))
+			{
+				m_holdRxActive = false;
+				PollNetwork(curUs, /*holdRx=*/false);
+				plan = m_session.plan_step(curUs, /*allow_advance=*/true);
+			}
 			FlushOutbox(curUs);
 
 			// Never drop a rollback plan while stalled: RollbackSession::plan_step already consumed
@@ -1209,6 +1539,11 @@ namespace Rollback
 
 		if (plan.advance_new_frame)
 			m_framesSimulated++;
+		m_loopWatch.beat(
+			lastCurUs,
+			static_cast<uint32_t>(std::max<int32_t>(0, m_session.current_frame())),
+			static_cast<uint32_t>(std::max<int32_t>(0, plan.resim_count)),
+			plan.need_rollback ? "rollback" : "live");
 		return !outOps.empty();
 	}
 
@@ -1216,10 +1551,12 @@ namespace Rollback
 	                                          const std::function<bool(int32_t frame)>& onLoad,
 	                                          std::vector<WiiuNetAdvanceOp>& outOps)
 	{
+		wiiunet::mark_game_thread();
 		outOps.clear();
 		if (!m_connected.load(std::memory_order_acquire))
 			return false;
-		PollNetwork(nowUs);
+		m_holdRxActive = false;
+		PollNetwork(nowUs, /*holdRx=*/false);
 		const wiiunet::StepPlan plan = m_session.plan_step(nowUs, /*allow_advance=*/false);
 		FlushOutbox(nowUs);
 		if (!plan.need_rollback || plan.step_count <= 0)
@@ -1246,6 +1583,14 @@ namespace Rollback
 				                            op.gcInputs[static_cast<size_t>(s)]);
 			}
 			outOps.push_back(op);
+		}
+		if (!outOps.empty())
+		{
+			m_loopWatch.beat(
+				nowUs,
+				static_cast<uint32_t>(std::max<int32_t>(0, m_session.current_frame())),
+				static_cast<uint32_t>(outOps.size()),
+				"prepaid_rollback");
 		}
 		return !outOps.empty();
 	}
@@ -1290,10 +1635,23 @@ namespace Rollback
 		m_suggestionsSent = 0u;
 		m_rxSetupActions.clear();
 		ClearCachedBarrierAck();
-		m_nextFrameWallUs = NowUs();
+		m_deferredRxHead = 0u;
+		m_deferredRxCount = 0u;
+		m_holdRxActive = false;
+		m_prepaidRollbackPending = false;
+		m_prepaidResimActive = false;
+		m_pendingLiveDueUs = 0u;
+		m_prepaidResimStartUs = 0u;
+		m_prepaidResimFrames = 0u;
+		const uint64_t nowUs = NowUs();
+		m_nextFrameWallUs = nowUs;
+		m_loopWatch.arm(nowUs);
+		m_loopWatch.set_phase("next_match");
+		m_lastLoggedStallReports.store(m_loopWatch.stall_report_count(), std::memory_order_release);
 		m_stopRequested.store(false, std::memory_order_release);
 		m_disconnected.store(false, std::memory_order_release);
 		m_connected.store(true, std::memory_order_release);
+		m_sessionReady.store(true, std::memory_order_release);
 		return true;
 	}
 
@@ -1576,10 +1934,22 @@ namespace Rollback
 
 	void WiiuNetAdapter::PreparePreservedTransportForFrame0() noexcept
 	{
-		m_nextFrameWallUs = NowUs();
+		const uint64_t nowUs = NowUs();
+		m_nextFrameWallUs = nowUs;
 		m_frame0BarrierPending = true;
+		m_deferredRxHead = 0u;
+		m_deferredRxCount = 0u;
+		m_holdRxActive = false;
+		m_prepaidRollbackPending = false;
+		m_prepaidResimActive = false;
+		m_pendingLiveDueUs = 0u;
+		m_loopWatch.arm(nowUs);
+		m_loopWatch.set_phase("frame0_prepare");
+		m_lastLoggedStallReports.store(m_loopWatch.stall_report_count(), std::memory_order_release);
 		m_disconnected.store(false, std::memory_order_release);
 		m_stopRequested.store(false, std::memory_order_release);
+		if (m_connected.load(std::memory_order_acquire))
+			m_sessionReady.store(true, std::memory_order_release);
 	}
 
 	size_t WiiuNetAdapter::DrainReceivedSetupActions(std::vector<ReceivedSetupAction>& out)
