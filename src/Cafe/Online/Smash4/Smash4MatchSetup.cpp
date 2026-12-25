@@ -1320,6 +1320,7 @@ namespace Smash4Online::Detail
 		s.saltyRunback = false;
 		s.rankedMode = (!inRoom && ho.mode == BrawlOnlineCore::SearchMode::Ranked);
 		s.startNetSession = true;
+		s.allowCustomMiiSize = GetActiveOnlineCustomMiiSize();
 
 		const bool localIsGc = ResolveLocalIsGcForNetplay(
 			IsForGloryMode(),
@@ -1452,16 +1453,12 @@ namespace Smash4Online::Detail
 
 		// Guard against premature result latching on TIME! ties entering Sudden Death:
 		// retail MeleeRule::SuddenDeathCheck (0x02FD59FC) writes MatchResult+0x127D4 = 7 on tie
-		// (normal/SD finish writes 8 at 0x02FD5D44 before MatchResult::FinalizeWinner 0x02FD5158).
+		// (normal/SD finish writes 8 at 0x02FD5D44 before MatchResult::FinalizeWinner 0x02FD5158;
+		// LRAS / No Contest writes 9). Once MeleeScene::onEnterResult has already entered Results
+		// or endReason == 9 (No Contest), never defer latch on numWinners != 1 (#128).
 		const uint8_t endReason = memory_isAddressRangeAccessible(kVaMatchResult + 0x127D4u, 1u)
 			? ReadU8(kVaMatchResult + 0x127D4u)
 			: 0u;
-		if (endReason == 7u)
-		{
-			cemuLog_log(LogType::Force,
-				"[Smash4Online] MatchResult game={} deferring latch (Sudden Death tie endReason=7)", gameNum);
-			return;
-		}
 
 		MatchResultSummary mr{};
 		mr.valid = true;
@@ -1473,11 +1470,16 @@ namespace Smash4Online::Detail
 		mr.displayWinnerSlot = ReadU8(kVaMatchResult + 0x24u);
 		mr.lastPlaceSlot = ReadU8(kVaMatchResult + 0x25u);
 
-		if (mr.numWinners != 1u && !mr.isTeamBattle && g_inMeleeScene.load(std::memory_order_acquire))
+		const bool resultEntered = IsMatchEndResultEnteredLocked();
+		NotifyMatchEndResultOutcomeLocked(endReason, mr.numWinners, mr.isTeamBattle);
+		if (ShouldDeferMatchResultLatch(
+		        endReason, mr.numWinners, mr.isTeamBattle,
+		        g_inMeleeScene.load(std::memory_order_acquire), resultEntered))
 		{
 			cemuLog_log(LogType::Force,
-				"[Smash4Online] MatchResult game={} deferring latch (non-unique numWinners={} while MeleeScene active)",
-				gameNum, mr.numWinners);
+				"[Smash4Online] MatchResult game={} deferring latch (endReason={} numWinners={} teams={} resultEntered={})",
+				gameNum, static_cast<unsigned>(endReason), static_cast<unsigned>(mr.numWinners),
+				mr.isTeamBattle ? 1 : 0, resultEntered ? 1 : 0);
 			return;
 		}
 
@@ -1508,7 +1510,8 @@ namespace Smash4Online::Detail
 		g_disconnectCountdownFrames = 0;
 		g_lrasHoldFrames = 0;
 
-		const bool validWinner = (mr.winnerSlot < 8u);
+		const bool validWinner = ShouldTreatMatchWinnerValid(
+			endReason, mr.numWinners, mr.isTeamBattle, mr.winnerSlot);
 		if (validWinner)
 			g_setWins[mr.winnerSlot]++;
 

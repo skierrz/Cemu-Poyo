@@ -577,6 +577,21 @@ namespace ForGloryOnline::Extensions
 			std::vector<uint8_t> m_hdb;
 		};
 
+		// Verified USA v304 one-shot Battle % HUD 3D Mii bust capture entry point (called from 0x029C76CC).
+		inline constexpr uint32_t kVaMiiHudBust = 0x029C7188u;
+		inline constexpr std::array<uint32_t, 4> kSigMiiHudBust = {
+			0x9421FEF0u, 0xBF2100C4u, 0x7C0802A6u, 0xDBE10100u
+		};
+
+		// Observe-only hook (always kRunOriginal) for one-shot Mii offscreen GPU bakes
+		// (MiiHudBust 0x029C7188, and FFLInitCharModel{CPU,GPU}Step when MiiTrophyFFL is not armed)
+		// so Vulkan compiles <=1024x1024 Mii color RTT pipelines synchronously without dropping draws.
+		smash4_online::HookAction HookObserveMiiBakeActivity(smash4_online::GuestCallContext&, void*) noexcept
+		{
+			NotifyMiiOffscreenBakeActivity();
+			return smash4_online::HookAction::kRunOriginal;
+		}
+
 		// Clean-room fallback for FFLGetAdditionalInfo (USA v304 0x0377DC00) when native FFLManager
 		// (*(be32*)0x1044D348) is NULL (no Nintendo FFLRes*.dat in mlc01) and dataSource == 4 (BUFFER).
 		// Delegates untouched to native nn_ffl whenever FFLManager != 0.
@@ -630,6 +645,7 @@ namespace ForGloryOnline::Extensions
 			std::atomic<bool> armed{ false };
 			std::atomic<bool> pendingGpuRelease{ false };
 			std::atomic<bool> hasNativeFflRes{ false };
+			std::atomic<uint64_t> miiOffscreenBakeUntilMs{ 0u };
 			std::atomic<bool> guestTriggerPatchDetected{ false };
 			std::atomic<bool> roomSuspendedModRuleset{ false };
 			std::atomic<uint32_t> pendingSaveRestoreCount{ 0u };
@@ -1063,13 +1079,44 @@ namespace ForGloryOnline::Extensions
 
 		// Install game-native Smash 4 Trophy Mii FFL fallback (11 sig4-verified hooks strictly gated
 		// on *(be32*)0x1044D348 == 0; yields untouched to native nn_ffl whenever NAND FFLRes*.dat exists).
+		// Always arm the lock-free Mii offscreen bake window observer for BOTH native nn_ffl and fallback.
 		{
+			st.miiOffscreenBakeUntilMs.store(0u, std::memory_order_release);
 			std::string trophyErr;
 			const bool trophyOk = st.miiTrophyFallback.install_hooks(&trophyErr);
 			cemuLog_log(LogType::Force,
 				"[ForGlory:Ext] MiiTrophyFFL fallback: armed={} detail={}",
 				trophyOk ? 1 : 0,
 				trophyOk ? "ready (3 official Trophy heads from /vol/content)" : trophyErr);
+			if (st.host.verify_sig4(kVaMiiHudBust, kSigMiiHudBust))
+			{
+				(void)st.host.register_hook(
+					kVaMiiHudBust,
+					&HookObserveMiiBakeActivity,
+					nullptr,
+					smash4_online::kHookFlagLeaf);
+			}
+			if (!trophyOk)
+			{
+				if (st.host.verify_sig4(smash4_online::mii_trophy::kVaFflInitCharModelCpuStep,
+				                        smash4_online::mii_trophy::kSigFflInitCharModelCpuStep))
+				{
+					(void)st.host.register_hook(
+						smash4_online::mii_trophy::kVaFflInitCharModelCpuStep,
+						&HookObserveMiiBakeActivity,
+						nullptr,
+						smash4_online::kHookFlagLeaf);
+				}
+				if (st.host.verify_sig4(smash4_online::mii_trophy::kVaFflInitCharModelGpuStep,
+				                        smash4_online::mii_trophy::kSigFflInitCharModelGpuStep))
+				{
+					(void)st.host.register_hook(
+						smash4_online::mii_trophy::kVaFflInitCharModelGpuStep,
+						&HookObserveMiiBakeActivity,
+						nullptr,
+						smash4_online::kHookFlagLeaf);
+				}
+			}
 		}
 
 		// Resolve local/offline input delay policy (0..6f, default 0f when disabled, Match Online Delay parity).
@@ -1153,6 +1200,7 @@ namespace ForGloryOnline::Extensions
 		// defer GPU texture release to ReleaseOverlayGpuResources() on the render thread.
 		st.host.OverlayHost().RequestDeferredReleaseAll();
 		st.pendingGpuRelease.store(true, std::memory_order_release);
+		st.miiOffscreenBakeUntilMs.store(0u, std::memory_order_release);
 		st.miiTrophyFallback.shutdown();
 		st.modRuleset.uninstall_hooks();
 		st.host.UnregisterAllHooks();
@@ -2537,6 +2585,42 @@ namespace ForGloryOnline::Extensions
 		return IsEnvFlagTruthy(LookupEnv4Glory("MII_MOVESET_NAMES"));
 	}
 
+	bool GetDefaultOnlineCustomMiiSize() noexcept
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return false;
+		const auto cfg = st.modRuleset.config();
+		if (!st.modRuleset.is_overlay_active() && cfg.mod_key == "vanilla")
+			return false;
+		// Keep Vanilla and arbitrary unlisted custom mods strictly neutral (false);
+		// enable custom Mii height/weight by default only on the 4xM mod ruleset.
+		return cfg.mod_key == "4xm";
+	}
+
+	void NotifyMiiOffscreenBakeActivity() noexcept
+	{
+		const uint64_t nowMs = static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count());
+		State().miiOffscreenBakeUntilMs.store(
+			nowMs + kMiiOffscreenBakeWindowMs, std::memory_order_release);
+	}
+
+	bool IsMiiOffscreenBakeWindowActive() noexcept
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return false;
+		const uint64_t untilMs = st.miiOffscreenBakeUntilMs.load(std::memory_order_acquire);
+		if (untilMs == 0u)
+			return false;
+		const uint64_t nowMs = static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count());
+		return IsMiiOffscreenBakeWindowActiveAt(nowMs, untilMs);
+	}
+
 	bool ReadLocalCssMii(uint32_t cssSlot,
 	                     uint8_t fighterId,
 	                     bool allowCustomSize,
@@ -2660,6 +2744,7 @@ namespace ForGloryOnline::Extensions
 			return false;
 
 		uint8_t* slotsBuf = reinterpret_cast<uint8_t*>(memory_getPointerFromVirtualOffset(bufVa));
+		bool anyMiiInjected = false;
 		for (uint8_t slot = 0u; slot < 8u; ++slot)
 		{
 			if (!active[slot] || fighterIds[slot] < 1u || fighterIds[slot] > 3u)
@@ -2667,6 +2752,7 @@ namespace ForGloryOnline::Extensions
 			const uint32_t idx = static_cast<uint32_t>(slot) + 1u;
 			if (idx >= maxSlots)
 				continue;
+			anyMiiInjected = true;
 			smash4_online::CustomMiiSyncRecord resolved{};
 			const uint8_t cls = static_cast<uint8_t>(fighterIds[slot] - 1u);
 			if (hasMii[slot])
@@ -2685,6 +2771,8 @@ namespace ForGloryOnline::Extensions
 			Rollback::EnsureWritable(dst, kSlotBytes);
 			std::memcpy(dst, resolved.ffl_store_data.data(), kSlotBytes);
 		}
+		if (anyMiiInjected)
+			NotifyMiiOffscreenBakeActivity();
 
 		// Non-destructively ensure slots 9..11 (SaveData Mii trio indices) are populated if zero.
 		for (uint8_t cls = 0u; cls < 3u; ++cls)

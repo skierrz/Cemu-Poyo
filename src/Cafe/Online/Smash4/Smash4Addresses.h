@@ -36,6 +36,7 @@ namespace Smash4Online::Addresses
 		{ 0x021773A8u, { 0x7C0802A6u, 0x9421FFE8u, 0xBFC10010u, 0x7C7F1B78u }, "MeleeLocalSequenceScene::State5_ReturnToCSS", true },
 		{ 0x02177468u, { 0x9421FF50u, 0xBF410098u, 0x7C0802A6u, 0x900100B4u }, "MeleeLocalSequenceScene::EnterState", true },
 		{ 0x02FF69A8u, { 0x7C0802A6u, 0x9421FFF0u, 0x93C10008u, 0x7C7E1B78u }, "BattleScene::OnSimStart", true },
+		{ 0x02FBC450u, { 0x9421FFB0u, 0xBEA10024u, 0x7C0802A6u, 0x90010054u }, "MeleeScene::onEnterResult", false },
 		{ 0x02FBC9F8u, { 0x9421FF38u, 0xBF0100A8u, 0x7C0802A6u, 0x900100CCu }, "MeleeScene::updateResult", true },
 		{ 0x02FBD100u, { 0x7C0802A6u, 0x9421FFE0u, 0x93E1001Cu, 0x7C7F1B78u }, "MeleeScene::isResultFinished", true },
 		{ 0x02FBD1E0u, { 0x7C0802A6u, 0x9421FFD8u, 0x93C10020u, 0x93810018u }, "MeleeScene::onExitResult", true },

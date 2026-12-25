@@ -262,6 +262,11 @@ namespace Smash4Online::Detail
 	std::vector<std::pair<int, Online::UdpEndpoint>> g_s4cpRemotes;
 	std::chrono::steady_clock::time_point g_s4cpNextSend{};
 	ForGloryOnline::Hygiene::MutualAckTeardownState g_s4cpTeardown{};
+	struct S4cpPeerMiiSyncState
+	{
+		uint64_t waitStartMs = 0u;
+	};
+	S4cpPeerMiiSyncState g_s4cpPeerMiiSync{};
 
 	uint64_t SteadyNowMs() noexcept
 	{
@@ -305,6 +310,7 @@ namespace Smash4Online::Detail
 #endif
 			g_s4cpRemotes.clear();
 			g_s4cpTeardown.Reset(0u, 0u);
+			g_s4cpPeerMiiSync.waitStartMs = 0u;
 		}
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (relayToClose)
@@ -1766,8 +1772,42 @@ namespace Smash4Online::Detail
 		}
 		if (bothLockedNow)
 		{
-			// S4SK-style mutual-ACK bounded-linger drain so a dropped final lock packet never strands peer.
+			// When peer locked a Mii Fighter (1..3), wait up to kS4cpPeerMiiGraceMs (450ms)
+			// for the companion S4MP packet with matching mii_class before advancing to launch.
 			const uint64_t nowMs = SteadyNowMs();
+			{
+				uint8_t peerFid = 0xFFu;
+				bool peerHasMii = false;
+				uint8_t peerMiiClass = 0u;
+				{
+					std::lock_guard lk(g_mtx);
+					peerFid = g_charPickPeerFighter;
+					peerHasMii = g_charPickPeerMii.hasMii;
+					peerMiiClass = g_charPickPeerMii.miiClass;
+				}
+				bool waitPeerMii = false;
+				{
+					std::lock_guard slk(g_s4cpMtx);
+					if (peerFid >= 1u && peerFid <= 3u &&
+					    !(peerHasMii && peerMiiClass == static_cast<uint8_t>(peerFid - 1u)))
+					{
+						if (g_s4cpPeerMiiSync.waitStartMs == 0u)
+							g_s4cpPeerMiiSync.waitStartMs = nowMs;
+						const uint64_t waitedMs = (nowMs >= g_s4cpPeerMiiSync.waitStartMs)
+							? (nowMs - g_s4cpPeerMiiSync.waitStartMs)
+							: 0u;
+						waitPeerMii = ShouldWaitForS4cpPeerMii(
+							true, peerFid, peerHasMii, peerMiiClass, waitedMs);
+					}
+					else
+					{
+						g_s4cpPeerMiiSync.waitStartMs = 0u;
+					}
+				}
+				if (waitPeerMii)
+					return;
+			}
+			// S4SK-style mutual-ACK bounded-linger drain so a dropped final lock packet never strands peer.
 			bool shouldResend = false;
 			bool drainComplete = false;
 			bool ackedByPeer = false;
@@ -2103,6 +2143,7 @@ namespace Smash4Online::Detail
 			if (rrCopy.damageGauge) rflags |= 0x08u;
 			if (rrCopy.dsr) rflags |= 0x10u;
 			if (rrCopy.alternateStages) rflags |= 0x20u;
+			rflags |= PackS4rmCustomMiiSizeFlags(rrCopy.hasCustomMiiSizeOverride, rrCopy.customMiiSize);
 			pkt.flags = rflags;
 			pkt.stageChoice = rrCopy.stageChoice;
 			pkt.bestOf = rrCopy.bestOf;
@@ -2410,6 +2451,7 @@ namespace Smash4Online::Detail
 						g_roomRules.damageGauge = (rrx.flags & 0x08u) != 0u;
 						g_roomRules.dsr = (rrx.flags & 0x10u) != 0u;
 						g_roomRules.alternateStages = (rrx.flags & 0x20u) != 0u;
+						UnpackS4rmCustomMiiSizeFlags(rrx.flags, g_roomRules.hasCustomMiiSizeOverride, g_roomRules.customMiiSize);
 						g_roomRules.stageChoice = std::min<uint8_t>(rrx.stageChoice, 4u);
 						g_roomRules.bestOf = NormalizeRoomBestOf(rrx.bestOf);
 						g_roomRules.bans = std::min<uint8_t>(rrx.bans, 5u);
@@ -2450,6 +2492,7 @@ namespace Smash4Online::Detail
 					setup.timeMinutes = std::min<uint8_t>(rrx.timeMinutes, 99u);
 					setup.teamAttack = (rrx.flags & 0x01u) != 0u;
 					setup.pauseEnabled = (rrx.flags & 0x02u) != 0u;
+					setup.allowCustomMiiSize = GetActiveOnlineCustomMiiSize();
 					setup.saltyRunback = false;
 					if (rrx.starterCount > 0u)
 					{

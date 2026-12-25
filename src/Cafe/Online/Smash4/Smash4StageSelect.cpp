@@ -1671,6 +1671,7 @@ namespace Smash4Online
 			s.rankedMode = rankedMode;
 			s.teamBattle = teamBattle;
 			s.startNetSession = false;
+			s.allowCustomMiiSize = GetActiveOnlineCustomMiiSize();
 			s.players[0].active = true;
 			s.players[0].isCpu = false;
 			s.players[0].fighterId = (fid != 0xFFu) ? fid : 4u;

@@ -976,11 +976,17 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookLaunchMelee(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookOnSimStart(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookSetSlotKeyConfig(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
+	PoyoBridge::GuestHookAction HookOnEnterResult(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookUpdateResult(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookIsResultFinished(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCheckMatchEnd(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookFinalizeWinner(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookOnMatchEnd(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
+	void ResetMatchEndGateLocked() noexcept;
+	bool IsMatchEndResultEnteredLocked() noexcept;
+	void NotifyMatchEndResultOutcomeLocked(uint8_t endReason, uint8_t numWinners, bool isTeamBattle) noexcept;
+	void CommitConfirmedMatchResultIfReadyLocked(bool forceOnExit = false) noexcept;
+	bool GetActiveOnlineCustomMiiSize() noexcept;
 	PoyoBridge::GuestHookAction HookCheckLras(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookGetQuitState(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookOnExitResult(PoyoBridge::GuestHookContext&, void*) noexcept;

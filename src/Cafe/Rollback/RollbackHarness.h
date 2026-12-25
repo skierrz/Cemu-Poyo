@@ -194,7 +194,10 @@ namespace RollbackHarness
 	{
 		padOut = {};
 		const auto sanitize = [](float v, float lo, float hi) noexcept -> float {
-			return std::isfinite(v) ? std::clamp(v, lo, hi) : 0.0f;
+			if (!std::isfinite(v))
+				return 0.0f;
+			const float c = std::clamp(v, lo, hi);
+			return (c == 0.0f) ? 0.0f : c;
 		};
 		const float sx = sanitize(spec.stickX, -1.0f, 1.0f);
 		const float sy = sanitize(spec.stickY, -1.0f, 1.0f);

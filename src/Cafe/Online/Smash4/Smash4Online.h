@@ -394,11 +394,293 @@ namespace Smash4Online
 		return ExitDisposition::ReturnToCssClear;
 	}
 
-	// Full retail "GAME!" / "TIME!" slow-mo + announcer completion gate before Results auto-skip.
-	// Retail MeleeScene::onEnterResult sets +0xA6=1 (keep battle scene drawing) and +0x3EC=1
-	// (waiting for xscene_result wipe) as soon as ~404ms after MatchResult::FinalizeWinner.
-	// Skipping Results immediately chops off "GAME!" and the announcer; wait until the full
-	// slow-mo & announcer window finishes (~135-150 frames / >= 2400 ms) unless aborting via LRAS/DC.
+	// Deterministic Match-End & Pre-xscene_result Rollback Detach Gate (#128 / O3).
+	// Eliminates both pre-detach rollback-window stalls (peer quit freezing sim_frame
+	// below anchor + 30) and post-detach Results deadlocks (P1 quit-out, No Contest
+	// endReason == 9, or non-team numWinners != 1 while autoSkipResults == false).
+	inline constexpr uint32_t kMeleeSceneResultScriptPtrOff = 0x3C8u;
+	inline constexpr uint32_t kMeleeSceneResultWipeStartedOff = 0x3DCu;
+	inline constexpr uint32_t kMeleeSceneResultWipePendingOff = 0x3ECu;
+
+	inline constexpr uint8_t kEndReasonTimeUp = 1u;
+	inline constexpr uint8_t kEndReasonGame = 2u;
+	inline constexpr uint8_t kEndReasonSuddenDeathEvent = 7u;
+	inline constexpr uint8_t kEndReasonNormalOrSdFinal = 8u;
+	inline constexpr uint8_t kEndReasonNoContest = 9u;
+
+	// INVARIANT-TIMING(result-detach): 8 confirmed frames ensure redundant gameplay inputs
+	// flush through MeleeScene::onEnterResult before symmetric rollback detach; 30-frame/tick
+	// ceiling guarantees bounded exit even if a disconnected peer freezes sim_frame at rollback_window.
+	inline constexpr int32_t kResultDetachPeerAckBufferFrames = 8;
+	inline constexpr int32_t kMaxResultDetachWaitFrames = 30;
+	inline constexpr uint32_t kMinPostDetachResultTicks = 10u;
+	inline constexpr uint32_t kMaxPostDetachAutoSkipTicks = 300u;
+
+	inline constexpr bool ShouldDeferMatchResultLatch(uint8_t endReason,
+	                                                  uint8_t numWinners,
+	                                                  bool isTeamBattle,
+	                                                  bool inMeleeScene,
+	                                                  bool resultEntered,
+	                                                  bool isExactTie = false) noexcept
+	{
+		if (resultEntered || isExactTie || endReason == kEndReasonNoContest)
+			return false;
+		if (endReason == kEndReasonSuddenDeathEvent)
+			return true;
+		if (numWinners != 1u && !isTeamBattle && inMeleeScene)
+			return true;
+		return false;
+	}
+
+	inline constexpr bool ShouldTreatMatchWinnerValid(uint8_t endReason,
+	                                                  uint8_t numWinners,
+	                                                  bool isTeamBattle,
+	                                                  uint8_t winnerSlot,
+	                                                  bool isExactTie = false) noexcept
+	{
+		if (isExactTie || endReason == kEndReasonNoContest || winnerSlot >= 8u)
+			return false;
+		return isTeamBattle ? (numWinners >= 1u) : (numWinners == 1u);
+	}
+
+	enum class UpdateResultAction : uint8_t
+	{
+		kHoldForRollbackDetach = 0, // Return early symmetrically (do NOT load xscene_result yet)
+		kTriggerDetachAndHold = 1,  // Arm pendingResultsNetDetach and return early THIS frame
+		kRunRetailResult = 2,       // Rollback detached: run retail 0x02FBC9F8 ("GAME!"/"TIME!" + slowdown)
+		kSkipImmediate = 3,         // Aborting to CSS or Salty Runback: skip immediately
+	};
+
+	enum class IsResultFinishedAction : uint8_t
+	{
+		kReturnFalse = 0, // Hold result scene open (pre-detach barrier or "GAME!"/"TIME!" playing)
+		kReturnTrue = 1,  // Finish result scene now (abort, salty runback, or autoSkip/peer-quit after banner)
+		kRunOriginal = 2, // Let retail isResultFinished run (autoSkipResults == false, normal connected finish)
+	};
+
+	struct MatchEndResultGateState
+	{
+		bool match_end_candidate_seen = false;
+		int32_t match_end_candidate_sim_frame = -1;
+		bool match_result_committed = false;
+		bool result_entered = false;
+		int32_t result_entered_sim_frame = -1;
+		bool detach_requested = false;
+		uint32_t pre_detach_wait_ticks = 0u;
+		uint32_t post_detach_update_ticks = 0u;
+		bool auto_skip_finished = false;
+		bool has_result_outcome = false;
+		uint8_t end_reason = 0u;
+		uint8_t num_winners = 0u;
+		bool is_team_battle = false;
+		bool peer_disconnected_during_result = false;
+
+		constexpr void reset() noexcept
+		{
+			match_end_candidate_seen = false;
+			match_end_candidate_sim_frame = -1;
+			match_result_committed = false;
+			result_entered = false;
+			result_entered_sim_frame = -1;
+			detach_requested = false;
+			pre_detach_wait_ticks = 0u;
+			post_detach_update_ticks = 0u;
+			auto_skip_finished = false;
+			has_result_outcome = false;
+			end_reason = 0u;
+			num_winners = 0u;
+			is_team_battle = false;
+			peer_disconnected_during_result = false;
+		}
+
+		// Cancel unconfirmed speculative match-end / result-entry state if rollback rewound earlier.
+		constexpr void on_sim_frame_observed(int32_t current_sim_frame) noexcept
+		{
+			if (match_end_candidate_seen && !match_result_committed &&
+			    current_sim_frame >= 0 && current_sim_frame < match_end_candidate_sim_frame)
+			{
+				match_end_candidate_seen = false;
+				match_end_candidate_sim_frame = -1;
+			}
+			if (result_entered && !detach_requested &&
+			    current_sim_frame >= 0 && current_sim_frame < result_entered_sim_frame)
+			{
+				result_entered = false;
+				result_entered_sim_frame = -1;
+				pre_detach_wait_ticks = 0u;
+			}
+		}
+
+		constexpr void on_finalize_winner(int32_t current_sim_frame, bool is_resimulating) noexcept
+		{
+			if (match_result_committed)
+				return;
+			if (!is_resimulating)
+			{
+				match_end_candidate_seen = true;
+				match_end_candidate_sim_frame = current_sim_frame;
+			}
+		}
+
+		constexpr void on_enter_result(int32_t current_sim_frame, bool is_resimulating) noexcept
+		{
+			if (!is_resimulating && !result_entered)
+			{
+				result_entered = true;
+				result_entered_sim_frame = current_sim_frame;
+			}
+		}
+
+		constexpr void on_result_outcome_observed(uint8_t observed_end_reason,
+		                                          uint8_t observed_num_winners,
+		                                          bool observed_is_team_battle) noexcept
+		{
+			has_result_outcome = true;
+			end_reason = observed_end_reason;
+			num_winners = observed_num_winners;
+			is_team_battle = observed_is_team_battle;
+		}
+
+		constexpr bool should_commit_match_result(int32_t confirmed_sim_frame,
+		                                          bool is_resimulating,
+		                                          bool rollback_active,
+		                                          bool force_on_exit = false,
+		                                          bool peer_disconnected = false) const noexcept
+		{
+			if (match_result_committed)
+				return false;
+			if (is_resimulating)
+				return false;
+			if (force_on_exit)
+				return true;
+			if (!match_end_candidate_seen && !result_entered)
+				return false;
+			if (!rollback_active || peer_disconnected || peer_disconnected_during_result)
+				return true;
+			if (match_end_candidate_seen && match_end_candidate_sim_frame >= 0)
+				return confirmed_sim_frame >= match_end_candidate_sim_frame;
+			if (result_entered && result_entered_sim_frame >= 0)
+				return confirmed_sim_frame >= result_entered_sim_frame;
+			return false;
+		}
+
+		constexpr void mark_match_result_committed() noexcept
+		{
+			match_result_committed = true;
+		}
+
+		static constexpr bool is_auto_skip_ready(uint32_t post_detach_ticks,
+		                                         bool wipe_still_pending,
+		                                         bool wipe_started_flag,
+		                                         bool script_loaded) noexcept
+		{
+			if (post_detach_ticks >= kMaxPostDetachAutoSkipTicks)
+				return true;
+			if (post_detach_ticks < kMinPostDetachResultTicks)
+				return false;
+			if (wipe_started_flag)
+				return true;
+			if (script_loaded && !wipe_still_pending)
+				return true;
+			return false;
+		}
+
+		constexpr bool should_force_finish_after_banner(bool auto_skip_results,
+		                                                bool peer_disconnected) const noexcept
+		{
+			if (auto_skip_results || peer_disconnected || peer_disconnected_during_result)
+				return true;
+			if (end_reason == kEndReasonNoContest)
+				return true;
+			if (has_result_outcome && !is_team_battle && num_winners != 1u)
+				return true;
+			return false;
+		}
+
+		constexpr UpdateResultAction on_update_result(bool rollback_active,
+		                                              bool is_resimulating,
+		                                              bool start_net_session,
+		                                              bool aborting_to_css,
+		                                              bool salty_runback,
+		                                              int32_t current_sim_frame,
+		                                              int32_t confirmed_sim_frame,
+		                                              bool auto_skip_results,
+		                                              bool wipe_still_pending,
+		                                              bool wipe_started_flag,
+		                                              bool script_loaded,
+		                                              bool peer_disconnected = false) noexcept
+		{
+			if (peer_disconnected)
+				peer_disconnected_during_result = true;
+
+			if (aborting_to_css || salty_runback)
+			{
+				auto_skip_finished = true;
+				return UpdateResultAction::kSkipImmediate;
+			}
+
+			if (rollback_active && start_net_session)
+			{
+				if (!is_resimulating && !result_entered)
+				{
+					result_entered = true;
+					result_entered_sim_frame = current_sim_frame;
+				}
+				if (detach_requested)
+					return UpdateResultAction::kTriggerDetachAndHold;
+				if (!is_resimulating && pre_detach_wait_ticks < static_cast<uint32_t>(kMaxResultDetachWaitFrames))
+					++pre_detach_wait_ticks;
+				const int32_t anchor = result_entered ? result_entered_sim_frame : current_sim_frame;
+				const bool peer_acked = (confirmed_sim_frame >= anchor + kResultDetachPeerAckBufferFrames);
+				const bool sim_ceiling_hit = (current_sim_frame >= anchor + kMaxResultDetachWaitFrames);
+				const bool tick_ceiling_hit = (pre_detach_wait_ticks >= static_cast<uint32_t>(kMaxResultDetachWaitFrames));
+				const bool peer_gone_or_no_contest =
+					peer_disconnected_during_result || (end_reason == kEndReasonNoContest);
+				if (!is_resimulating && (peer_acked || sim_ceiling_hit || tick_ceiling_hit || peer_gone_or_no_contest))
+				{
+					detach_requested = true;
+					return UpdateResultAction::kTriggerDetachAndHold;
+				}
+				return UpdateResultAction::kHoldForRollbackDetach;
+			}
+
+			if (!is_resimulating && post_detach_update_ticks < kMaxPostDetachAutoSkipTicks)
+				++post_detach_update_ticks;
+			if (should_force_finish_after_banner(auto_skip_results, peer_disconnected) &&
+			    is_auto_skip_ready(post_detach_update_ticks, wipe_still_pending, wipe_started_flag, script_loaded))
+			{
+				auto_skip_finished = true;
+			}
+			return UpdateResultAction::kRunRetailResult;
+		}
+
+		constexpr IsResultFinishedAction on_is_result_finished(bool rollback_active,
+		                                                       bool start_net_session,
+		                                                       bool aborting_to_css,
+		                                                       bool salty_runback,
+		                                                       bool auto_skip_results,
+		                                                       bool wipe_still_pending,
+		                                                       bool wipe_started_flag,
+		                                                       bool script_loaded,
+		                                                       bool peer_disconnected = false) const noexcept
+		{
+			if (aborting_to_css || salty_runback)
+				return IsResultFinishedAction::kReturnTrue;
+			if (rollback_active && start_net_session)
+				return IsResultFinishedAction::kReturnFalse;
+			if (!should_force_finish_after_banner(auto_skip_results, peer_disconnected))
+				return IsResultFinishedAction::kRunOriginal;
+			if (auto_skip_finished ||
+			    is_auto_skip_ready(post_detach_update_ticks, wipe_still_pending, wipe_started_flag, script_loaded))
+			{
+				return IsResultFinishedAction::kReturnTrue;
+			}
+			return IsResultFinishedAction::kReturnFalse;
+		}
+	};
+
+	// Legacy helper retained for backward-compatible unit tests; live MeleeScene::updateResult
+	// and isResultFinished are governed by MatchEndResultGateState (zero wall-clock gating).
 	inline constexpr uint32_t kMinGameEndSlowMoMs = 2400u;
 	inline constexpr uint32_t kMinGameEndWaitTicks = 135u;
 	inline constexpr uint32_t kMaxGameEndWaitTicks = 180u;
@@ -665,12 +947,36 @@ namespace Smash4Online
 	// Called at every frame swap boundary on g_idleLoopFiber[0] (off all guest fiber stacks).
 	void OnFrameBoundary(int32_t& coreIndex);
 
+	// Rollback confirmation / rewind hooks (forwarded from Smash4Plugin) driving speculative-safe
+	// MatchResult latching and pre-xscene_result symmetric rollback detach.
+	void OnRollbackConfirmedFrame(int32_t confirmedFrame) noexcept;
+	void OnRollbackBeforeRestore(int32_t targetSimFrame) noexcept;
+
 	// Eligibility & current state diagnostics.
 	bool IsGameplayRollbackEnabled();
 	bool IsGameplayRollbackEligible();
 	bool IsActiveMatchPauseEnabled() noexcept;
 	bool IsOnlineSessionActive() noexcept;
 	bool ShouldForceSyncPipelineCompile() noexcept;
+
+	// Pure S4CP peer Mii sync hold predicate: when a locked peer picked a Mii Fighter (1..3)
+	// in S4CP (stay-paired rematch or Ranked char-pick), wait up to graceMs (450ms, matching S4MS)
+	// for the companion S4MP packet with matching mii_class before advancing to match launch.
+	inline constexpr uint64_t kS4cpPeerMiiGraceMs = 450u;
+	inline constexpr bool ShouldWaitForS4cpPeerMii(bool peerLocked,
+	                                               uint8_t peerFighterId,
+	                                               bool peerHasMii,
+	                                               uint8_t peerMiiClass,
+	                                               uint64_t waitElapsedMs,
+	                                               uint64_t graceMs = kS4cpPeerMiiGraceMs) noexcept
+	{
+		if (!peerLocked || peerFighterId < 1u || peerFighterId > 3u)
+			return false;
+		const uint8_t expectedClass = static_cast<uint8_t>(peerFighterId - 1u);
+		if (peerHasMii && peerMiiClass == expectedClass)
+			return false;
+		return waitElapsedMs < graceMs;
+	}
 	State GetState();
 	MatchLifecyclePhase GetMatchLifecyclePhase() noexcept;
 	const char* StateToString(State s);
@@ -745,6 +1051,8 @@ namespace Smash4Online
 		bool stockControl = false;
 		bool handicap = false;
 		uint16_t handicapMaxPercent = 0u;
+		bool customMiiSize = false;
+		bool hasCustomMiiSizeOverride = false;
 		uint8_t bestOf = 1;        // 1=FreePlay, 3=Bo3, 5=Bo5, 7=Bo7
 		uint8_t stageChoice = 0;   // 0=LoserPicks, 1=LoserPicksList, 2=StageStrike, 3=RandomLegal, 4=AnyonePicks
 		uint8_t bans = 1;          // 0..3
@@ -2385,6 +2693,46 @@ namespace Smash4Online
 		}
 		outStocks = 2u;
 		outTimeMinutes = 6u;
+	}
+
+	// Authoritative online Mii size policy:
+	// - In a Room with an explicit room ruleset override (e.g. customMiiSize set in custom ruleset / S4RM):
+	//   honor the room override.
+	// - Otherwise use the active mod ruleset default (true on 4xM; false on Vanilla and unlisted custom mods).
+	inline constexpr bool ResolveOnlineCustomMiiSize(
+		bool modDefaultCustomMiiSize,
+		bool inRoom,
+		bool hasRoomCustomMiiSizeOverride,
+		bool roomCustomMiiSize) noexcept
+	{
+		if (inRoom && hasRoomCustomMiiSizeOverride)
+			return roomCustomMiiSize;
+		return modDefaultCustomMiiSize;
+	}
+
+	// PreMatchRoomRulesPacket (S4RM) wire flag bits for explicit room custom Mii size override.
+	inline constexpr uint8_t kS4rmFlagHasCustomMiiSizeOverride = 0x40u;
+	inline constexpr uint8_t kS4rmFlagCustomMiiSize = 0x80u;
+
+	inline constexpr uint8_t PackS4rmCustomMiiSizeFlags(
+		bool hasOverride,
+		bool customMiiSize) noexcept
+	{
+		uint8_t bits = 0u;
+		if (hasOverride)
+			bits |= kS4rmFlagHasCustomMiiSizeOverride;
+		if (hasOverride && customMiiSize)
+			bits |= kS4rmFlagCustomMiiSize;
+		return bits;
+	}
+
+	inline constexpr void UnpackS4rmCustomMiiSizeFlags(
+		uint8_t flags,
+		bool& outHasOverride,
+		bool& outCustomMiiSize) noexcept
+	{
+		outHasOverride = (flags & kS4rmFlagHasCustomMiiSizeOverride) != 0u;
+		outCustomMiiSize = outHasOverride && ((flags & kS4rmFlagCustomMiiSize) != 0u);
 	}
 
 	// 4xM match-wide Input Buffer warning: handicap 10%/20%/30% (idx 1..3) sets match-wide

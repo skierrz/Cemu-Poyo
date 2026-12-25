@@ -4139,7 +4139,7 @@ namespace Smash4Online
 			bool stayPaired = false;
 			{
 				std::lock_guard lk(g_mtx);
-				RecordMatchResultFromGuestLocked();
+				CommitConfirmedMatchResultIfReadyLocked(/*forceOnExit=*/true);
 				bo3Next = g_pendingBo3NextGame;
 				stayPaired = !bo3Next && (g_pairedRematchState == PairedRematchState::StayAfterGameEnd);
 				g_pendingBo3NextGame = false;
@@ -4966,6 +4966,7 @@ namespace Smash4Online
 			g_pairedCssLocalReady = false;
 			g_pairedCssRemoteReady = false;
 			g_sssPageSyncCrdt.Clear();
+			ResetMatchEndGateLocked();
 		}
 		g_cssDisconnectHoldFrames.store(0, std::memory_order_release);
 		g_quickChatOpen.store(false, std::memory_order_release);

@@ -240,6 +240,25 @@ namespace Smash4Online::Detail
 		}
 		return ResolveEffectiveHandicapPolicy(searchMode, /*inRoom=*/false, modAllows, kMaxQueueHandicapPct);
 	}
+
+	bool GetActiveOnlineCustomMiiSize() noexcept
+	{
+		bool inRoom = false;
+		bool hasRoomOverride = false;
+		bool roomCustomMiiSize = false;
+		{
+			std::lock_guard lk(g_mtx);
+			inRoom = g_inRoomSessionMode;
+			hasRoomOverride = g_roomRules.hasCustomMiiSizeOverride;
+			roomCustomMiiSize = g_roomRules.customMiiSize;
+		}
+		bool modDefault = false;
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+			modDefault = ForGloryOnline::Extensions::GetDefaultOnlineCustomMiiSize();
+#endif
+		return ResolveOnlineCustomMiiSize(modDefault, inRoom, hasRoomOverride, roomCustomMiiSize);
+	}
 	std::atomic<int32_t> g_activeMenuViewId{ -1 };
 	std::atomic<uint32_t> g_activeMenuViewVtbl{ 0u };
 	std::atomic<uint32_t> g_wifiHiddenBtnMask{ 0u };
@@ -799,8 +818,14 @@ namespace Smash4Online
 
 	bool ShouldForceSyncPipelineCompile() noexcept
 	{
-		// Keep upstream Cemu-Poyo async Vulkan pipeline compilation enabled everywhere
-		// so cold shader caches never block the Latte thread at 0 FPS or cause 30s handshake timeouts.
+		// Keep upstream Cemu-Poyo async Vulkan pipeline compilation enabled everywhere for TV/DRC
+		// and main gameplay, while synchronously compiling tiny one-shot offscreen Mii face/HUD
+		// color RTTs (<=1024x1024) during the bounded 2.5s Mii bake window so cold caches never
+		// drop the sole Mii bust/face drawcall.
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+			return ForGloryOnline::Extensions::IsMiiOffscreenBakeWindowActive();
+#endif
 		return false;
 	}
 
