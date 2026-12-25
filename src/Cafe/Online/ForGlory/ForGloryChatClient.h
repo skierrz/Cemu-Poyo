@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+
+// BrawlOnline-parity invisible E2EE chat engine and WinHTTP NDJSON transport client.
+//
+// Wire contract:
+//   - Stream:  POST {base}/v1/chat/stream  (JSON `hello` with Ed25519 `chatKey`, response NDJSON)
+//   - Send:    POST {base}/v1/chat/send    (header `X-Chat-Conn-Token`, JSON `chat-*` commands)
+//   - Crypto:  Monocypher 4 (Ed25519 identity & message/kx signatures, X25519 group keys,
+//              BLAKE2b-256 pair keys, XChaCha20-Poly1305 pairwise AEAD boxes)
+//   - Storage: <onlineDir>/chat-identity.key (64 hex seed, exclusive create, shared with launcher)
+//              <onlineDir>/chat-hidden.json  ({"hidden":[...]}, atomic write, shared with launcher)
+//
+// All public methods are thread-safe. Crypto and HTTP run off the CPU/GPU thread.
+
+#include "Cafe/Online/BrawlOnlineCoreAdapter.h"
+#include "Cafe/Online/ForGlory/ForGloryChatCrypto.h"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace ForGloryOnline
+{
+	class ChatClient
+	{
+	public:
+		enum class SendResult : uint8_t
+		{
+			Sent = 0,
+			Empty,
+			NoGroup,
+			NoReaders,
+			TooFast,
+		};
+
+		struct Counters
+		{
+			uint64_t received = 0;
+			uint64_t accepted = 0;
+			uint64_t sent = 0;
+			uint64_t groups = 0;
+			uint64_t reports = 0;
+			uint64_t dropJson = 0;
+			uint64_t dropMember = 0;
+			uint64_t dropBox = 0;
+			uint64_t dropPlaintext = 0;
+			uint64_t dropReplay = 0;
+			uint64_t dropSignature = 0;
+			uint64_t dropText = 0;
+			uint64_t dropRate = 0;
+			uint64_t badKeys = 0;
+			uint64_t badGroups = 0;
+		};
+
+		ChatClient() = default;
+		~ChatClient();
+
+		ChatClient(const ChatClient&) = delete;
+		ChatClient& operator=(const ChatClient&) = delete;
+
+		// Configure local identity, storage directory, and HTTPS/loopback chat API base URL.
+		// Starts background NDJSON stream + outbox sender when startTransport is true and credentials are valid.
+		void Configure(const std::filesystem::path& onlineDir,
+		               std::string uid,
+		               std::string playKey,
+		               std::string baseUrl,
+		               std::string appVersion = "0.3.11",
+		               bool startTransport = true);
+
+		// Stop background transport threads cleanly and wipe sensitive in-memory group keys.
+		void Shutdown();
+
+		// Persistent Ed25519 install identity public key (64 lowercase hex digits).
+		// Creates <onlineDir>/chat-identity.key exclusively if missing. Empty on I/O failure.
+		std::string IdentityPublicKeyHex();
+
+		// Builds the JSON `hello` payload sent to POST /v1/chat/stream.
+		std::string BuildHelloJson();
+
+		// Process one server JSON line (chat-hello-ok, chat-group, chat-msg, chat-reported, chat-error, ping).
+		// Returns true if the packet was recognized as a chat protocol message.
+		bool OnServerMessage(const std::string& packet);
+
+		// Drain outbound JSON commands (chat-key, chat-send, chat-leave, chat-rejoin, chat-report).
+		std::vector<std::string> TakeOutbox();
+
+		// Notify that the stream disconnected; retains group history and queues chat-rejoin on reconnect.
+		void OnConnectionLost();
+
+		// True when currently inside an active server chat-group (room or match).
+		bool HasActiveGroup() const;
+
+		// Send a message to the current E2EE chat group.
+		SendResult Send(const std::string& text);
+
+		// Append a local grey system notice (never sent over the wire).
+		void AddNotice(std::string_view text);
+
+		// Leave the active match chat group (sends `chat-leave`). Ignored for room groups.
+		void LeaveMatchGroup();
+
+		// Ignore list backed by <onlineDir>/chat-hidden.json (shared atomically with launcher).
+		void SetHidden(const std::string& uid, bool hidden);
+		bool IsHidden(const std::string& uid);
+		void CheckIgnoreFile();
+
+		// Emit an Ed25519-verifiable `chat-report` for recent messages received from `uid`.
+		bool Report(const std::string& uid, const std::string& reason = {});
+
+		// Snapshot for ForGloryOnlineChatUi; sets changedOut=false when serial matches knownSerial.
+		BrawlOnlineCore::ChatViewSnapshot GetView(uint64_t knownSerial, bool& changedOut);
+
+		// Diagnostic counters (unit tests & telemetry).
+		Counters GetCounters() const;
+		std::string GetConnTokenForTest() const;
+
+		// Deterministic test reset (stops transport, wipes state, sets onlineDir & uid without starting threads).
+		void ResetForTesting(const std::filesystem::path& onlineDir, const std::string& localUid);
+
+	private:
+		using Clock = std::chrono::steady_clock;
+
+		enum class GroupKind : uint8_t
+		{
+			None = 0,
+			Room,
+			Match,
+		};
+
+		struct MemberState
+		{
+			std::string uid;
+			std::string name;
+			std::string code;
+			ChatCrypto::Key32 idKey{};
+			std::optional<ChatCrypto::Key32> kx;
+			std::optional<ChatCrypto::Key32> pair;
+			uint64_t lastSeq = 0;
+			std::vector<std::pair<ChatCrypto::Key32, uint64_t>> pastKeys;
+			double tokens = 8.0;
+			Clock::time_point refilled{};
+		};
+
+		struct StoredLine
+		{
+			BrawlOnlineCore::ChatMessageView view{};
+			uint64_t seq = 0;
+			ChatCrypto::Sig64 sig{};
+			std::string raw;
+		};
+
+		struct FileStamp
+		{
+			bool exists = false;
+			std::filesystem::file_time_type mtime{};
+			uintmax_t size = 0;
+			bool operator==(const FileStamp&) const = default;
+		};
+
+		void StartTransportLocked();
+		void StopTransport();
+		void StreamThreadMain();
+		void OutboxThreadMain();
+		bool PostChatCommandSync(const std::string& baseUrl, const std::string& connToken, const std::string& bodyJson);
+
+		void LoadIdentityLocked();
+		void RefreshHiddenLocked(bool always);
+		void LoadHiddenLocked();
+		void SaveHiddenLocked();
+		void WipeKeysLocked();
+		void LeaveLocked();
+		void AwaitRejoinLocked();
+		void AddLineLocked(StoredLine line);
+		void AddSystemLineLocked(std::string text);
+		void QueueOutboxLocked(const std::string& json);
+		void QueueKeyLocked(Clock::time_point now);
+		void QueueRejoinLocked(Clock::time_point now);
+		void ProcessPendingLocked();
+		MemberState* FindMemberLocked(std::string_view uid);
+		const MemberState* FindMemberLocked(std::string_view uid) const;
+		int ColorOfLocked(std::string_view uid) const;
+		bool AnyReaderLocked() const;
+		std::string CodeLocked() const;
+		std::string TitleLocked() const;
+		std::string NameOfLocked(std::string_view uid) const;
+
+		mutable std::mutex m_mtx;
+		std::filesystem::path m_onlineDir;
+		std::string m_localUid;
+		std::string m_playKey;
+		std::string m_baseUrl;
+		std::string m_appVersion = "0.3.11";
+		std::string m_connToken;
+		bool m_streamReady = false;
+
+		std::unique_ptr<ChatCrypto::Identity> m_identity;
+		std::string m_identityHex;
+
+		GroupKind m_kind = GroupKind::None;
+		std::string m_group;
+		std::string m_you;
+		std::vector<MemberState> m_members;
+		std::optional<ChatCrypto::GroupKey> m_key;
+		std::optional<Clock::time_point> m_keySentAt;
+		uint64_t m_seq = 0;
+
+		std::deque<std::string> m_pending;
+		std::deque<std::string> m_outbox;
+		std::deque<Clock::time_point> m_sentTimes;
+
+		std::deque<StoredLine> m_lines;
+		uint64_t m_nextLineId = 1;
+		uint64_t m_serial = 1;
+		uint64_t m_lastMessageMs = 0;
+
+		bool m_rejoinDue = false;
+		std::optional<Clock::time_point> m_rejoinSentAt;
+
+		bool m_hiddenLoaded = false;
+		std::set<std::string> m_hidden;
+		FileStamp m_hiddenStamp{};
+		Clock::time_point m_hiddenChecked{};
+
+		Counters m_counters{};
+
+		// Transport worker state
+		std::atomic<bool> m_stopRequested{ false };
+		std::condition_variable m_outboxCv;
+		std::condition_variable m_streamCv;
+		std::thread m_streamThread;
+		std::thread m_outboxThread;
+		std::mutex m_handleMtx;
+		void* m_activeSession = nullptr;
+		void* m_activeConnect = nullptr;
+		void* m_activeRequest = nullptr;
+	};
+
+	ChatClient& GlobalChatClient();
+} // namespace ForGloryOnline

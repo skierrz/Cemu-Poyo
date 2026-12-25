@@ -454,6 +454,8 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		src/Cafe/Online/ForGlory/CoreBackendMatchmaking.cpp
 		src/Cafe/Online/ForGlory/CoreBackendIpc.cpp
 		src/Cafe/Online/ForGlory/CoreBackendFeatures.cpp
+		src/Cafe/Online/ForGlory/ForGloryChatCrypto.cpp
+		src/Cafe/Online/ForGlory/ForGloryChatClient.cpp
 		src/Cafe/Online/ForGlory/ForGloryChatText.cpp
 		src/Cafe/Online/ForGlory/WiiuNetAdapter.cpp
 	)
@@ -467,6 +469,7 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		wiiunet::transport
 		wiiunet::smash4_compat
 		brawlonline::picojson
+		brawlonline::monocypher
 	)
 	if(MSVC)
 		set_property(TARGET CemuTestCoreBackendObj PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -487,8 +490,10 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		wiiunet::transport
 		wiiunet::smash4_compat
 		brawlonline::picojson
+		brawlonline::monocypher
 		ws2_32
 		winhttp
+		bcrypt
 	)
 	if(MSVC)
 		set_property(TARGET CemuBellaForGloryIntegrationTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -533,6 +538,29 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 	endif()
 	add_test(NAME CemuForGloryChatUi COMMAND CemuForGloryChatUiTest)
 
+	add_executable(CemuForGloryChatCryptoTest
+		tests/forglory_chat_crypto_test.cpp
+		src/Cafe/Online/ForGlory/ForGloryChatCrypto.cpp
+		src/Cafe/Online/ForGlory/ForGloryChatClient.cpp
+		src/Cafe/Online/ForGlory/ForGloryChatText.cpp
+	)
+	target_compile_definitions(CemuForGloryChatCryptoTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
+	target_include_directories(CemuForGloryChatCryptoTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuForGloryChatCryptoTest PRIVATE
+		smash4_online::all
+		brawlonline::picojson
+		brawlonline::monocypher
+		ws2_32
+		winhttp
+		bcrypt
+	)
+	if(MSVC)
+		set_property(TARGET CemuForGloryChatCryptoTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuForGloryChatCrypto COMMAND CemuForGloryChatCryptoTest)
+
 	add_executable(CemuNatTraversalWiringTest
 		tests/nat_traversal_wiring_test.cpp
 		$<TARGET_OBJECTS:CemuTestCoreBackendObj>
@@ -547,8 +575,10 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		wiiunet::transport
 		wiiunet::smash4_compat
 		brawlonline::picojson
+		brawlonline::monocypher
 		ws2_32
 		winhttp
+		bcrypt
 	)
 	if(MSVC)
 		set_property(TARGET CemuNatTraversalWiringTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -569,8 +599,10 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		wiiunet::transport
 		wiiunet::smash4_compat
 		brawlonline::picojson
+		brawlonline::monocypher
 		ws2_32
 		winhttp
+		bcrypt
 	)
 	if(MSVC)
 		set_property(TARGET CemuNatPunchSimTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -591,8 +623,10 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		wiiunet::transport
 		wiiunet::smash4_compat
 		brawlonline::picojson
+		brawlonline::monocypher
 		ws2_32
 		winhttp
+		bcrypt
 	)
 	if(MSVC)
 		set_property(TARGET CemuRollbackSev0RegressionTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

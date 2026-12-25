@@ -1,0 +1,1626 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include "Cafe/Online/ForGlory/ForGloryChatClient.h"
+#include "Cafe/Online/ForGlory/ForGloryChatText.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
+
+#include <smash4_online/host.h>
+
+#include <picojson.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <winhttp.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace ForGloryOnline
+{
+namespace
+{
+	namespace CC = ChatCrypto;
+
+	constexpr size_t kMaxPacketBytes = 8u * 1024u;
+	constexpr size_t kMaxGroupIdBytes = 96u;
+	constexpr size_t kMaxNameCodePoints = 32u;
+	constexpr size_t kMaxNameBytes = 64u;
+	constexpr size_t kMaxCodeBytes = 32u;
+	constexpr size_t kMaxErrorBytes = 200u;
+	constexpr size_t kMaxReasonBytes = 200u;
+	constexpr size_t kMaxHiddenFileBytes = 64u * 1024u;
+	constexpr size_t kMaxLines = 100u;
+	constexpr size_t kMaxMembers = 4u;
+	constexpr size_t kMaxHidden = 500u;
+	constexpr size_t kMaxReportedMessages = 20u;
+	constexpr size_t kMaxPending = 8u;
+	constexpr size_t kMaxOutbox = 32u;
+	constexpr size_t kMaxPastKeys = 8u;
+	constexpr size_t kMaxReportMessagesBytes = kMaxPacketBytes - 1024u;
+	constexpr size_t kSendBurst = 5u;
+	constexpr auto kSendBurstWindow = std::chrono::seconds(5);
+	constexpr size_t kSendPerMinute = 30u;
+	constexpr auto kKeyResendInterval = std::chrono::seconds(3);
+	constexpr auto kRejoinTimeout = std::chrono::seconds(100);
+	constexpr auto kIgnorePollInterval = std::chrono::seconds(1);
+	constexpr double kReceiveBurst = 8.0;
+	constexpr double kReceivePerSecond = 1.5;
+
+	uint64_t NowMonotonicMs() noexcept
+	{
+		return static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count());
+	}
+
+	bool IsValidUuid(std::string_view v) noexcept
+	{
+		if (v.size() != 36u)
+			return false;
+		for (size_t i = 0; i < v.size(); ++i)
+		{
+			const char c = v[i];
+			if (i == 8u || i == 13u || i == 18u || i == 23u)
+			{
+				if (c != '-')
+					return false;
+			}
+			else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	bool IsValidGroupId(std::string_view v) noexcept
+	{
+		if (v.empty() || v.size() > kMaxGroupIdBytes)
+			return false;
+		return std::all_of(v.begin(), v.end(), [](char c) {
+			return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			       c == '.' || c == '_' || c == ':' || c == '+' || c == '-';
+		});
+	}
+
+	const picojson::value* GetField(const picojson::object& o, const char* key)
+	{
+		const auto it = o.find(key);
+		return (it == o.end()) ? nullptr : &it->second;
+	}
+
+	std::optional<std::string> GetStr(const picojson::object& o, const char* key, size_t maxBytes)
+	{
+		const picojson::value* v = GetField(o, key);
+		if (!v || !v->is<std::string>())
+			return std::nullopt;
+		const std::string& s = v->get<std::string>();
+		if (s.size() > maxBytes)
+			return std::nullopt;
+		return s;
+	}
+
+	std::optional<std::string> CleanBounded(std::string_view text, size_t maxCodePoints, size_t maxBytes)
+	{
+		auto cleaned = ChatText::Clean(text);
+		if (!cleaned)
+			return std::nullopt;
+		std::string_view truncated = ChatText::Truncate(*cleaned, maxCodePoints, maxBytes);
+		while (!truncated.empty() && truncated.back() == ' ')
+			truncated.remove_suffix(1u);
+		if (truncated.empty())
+			return std::nullopt;
+		return std::string(truncated);
+	}
+
+	std::string CleanOr(std::string_view text, size_t maxCodePoints, const char* fallback)
+	{
+		return CleanBounded(text, maxCodePoints, CC::kMaxTextBytes).value_or(std::string(fallback));
+	}
+
+	bool ReadSmallFile(const std::filesystem::path& path, size_t maxBytes, std::string& out)
+	{
+		std::error_code ec;
+		if (!std::filesystem::exists(path, ec) || ec)
+			return false;
+		const uintmax_t sz = std::filesystem::file_size(path, ec);
+		if (ec || sz > maxBytes)
+			return false;
+		std::ifstream f(path, std::ios::binary);
+		if (!f)
+			return false;
+		std::ostringstream ss;
+		ss << f.rdbuf();
+		out = ss.str();
+		return out.size() <= maxBytes;
+	}
+
+	bool WriteFileAtomically(const std::filesystem::path& path, std::string_view contents)
+	{
+		std::error_code ec;
+		if (path.has_parent_path())
+			std::filesystem::create_directories(path.parent_path(), ec);
+		std::filesystem::path tmp = path;
+		tmp += ".cemu.tmp";
+		{
+			std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+			if (!f)
+				return false;
+			f.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+			f.flush();
+			if (!f)
+				return false;
+		}
+#ifdef _WIN32
+		const std::wstring wTmp = tmp.wstring();
+		const std::wstring wDst = path.wstring();
+		for (int attempt = 0; attempt < 8; ++attempt)
+		{
+			if (::MoveFileExW(wTmp.c_str(), wDst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0)
+				return true;
+			std::this_thread::yield();
+		}
+		std::filesystem::remove(tmp, ec);
+		return false;
+#else
+		chmod(tmp.c_str(), 0600);
+		std::filesystem::rename(tmp, path, ec);
+		if (!ec)
+			return true;
+		std::filesystem::remove(tmp, ec);
+		return false;
+#endif
+	}
+
+	enum class ExclusiveCreateResult : uint8_t
+	{
+		Created,
+		AlreadyExists,
+		Failed,
+	};
+
+	ExclusiveCreateResult CreateFileExclusively(const std::filesystem::path& path, std::string_view contents)
+	{
+		std::error_code ec;
+		if (path.has_parent_path())
+			std::filesystem::create_directories(path.parent_path(), ec);
+		std::filesystem::path tmp = path;
+		tmp += ".cemu.tmp";
+		{
+			std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+			if (!f)
+				return ExclusiveCreateResult::Failed;
+			f.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+			f.flush();
+			if (!f)
+				return ExclusiveCreateResult::Failed;
+		}
+#ifdef _WIN32
+		const std::wstring wTmp = tmp.wstring();
+		const std::wstring wDst = path.wstring();
+		// MoveFileExW without MOVEFILE_REPLACE_EXISTING never clobbers a file created concurrently by the launcher.
+		if (::MoveFileExW(wTmp.c_str(), wDst.c_str(), MOVEFILE_WRITE_THROUGH) != 0)
+			return ExclusiveCreateResult::Created;
+		const DWORD err = ::GetLastError();
+		std::filesystem::remove(tmp, ec);
+		return (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS)
+			? ExclusiveCreateResult::AlreadyExists
+			: ExclusiveCreateResult::Failed;
+#else
+		chmod(tmp.c_str(), 0600);
+		const int rc = ::link(tmp.c_str(), path.c_str());
+		const int err = (rc == 0) ? 0 : errno;
+		::unlink(tmp.c_str());
+		if (rc == 0)
+			return ExclusiveCreateResult::Created;
+		if (err == EEXIST)
+			return ExclusiveCreateResult::AlreadyExists;
+		const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+		if (fd < 0)
+			return (errno == EEXIST) ? ExclusiveCreateResult::AlreadyExists : ExclusiveCreateResult::Failed;
+		const ssize_t wrote = ::write(fd, contents.data(), contents.size());
+		::close(fd);
+		return (wrote == static_cast<ssize_t>(contents.size()))
+			? ExclusiveCreateResult::Created
+			: ExclusiveCreateResult::Failed;
+#endif
+	}
+
+	std::optional<CC::Key32> ReadIdentityFile(const std::filesystem::path& path)
+	{
+		std::string text;
+		std::optional<CC::Key32> seed;
+		if (ReadSmallFile(path, 256u, text))
+		{
+			while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == ' '))
+				text.pop_back();
+			seed = CC::FromHexFixed<32>(text);
+		}
+		CC::Wipe(text.data(), text.size());
+		return seed;
+	}
+
+#ifdef _WIN32
+	std::wstring Utf8ToWide(std::string_view s)
+	{
+		if (s.empty())
+			return {};
+		const int n = ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+		if (n <= 0)
+			return {};
+		std::wstring w(static_cast<size_t>(n), L'\0');
+		::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+		return w;
+	}
+
+	struct CrackedHttpUrl
+	{
+		std::wstring host;
+		std::wstring target;
+		INTERNET_PORT port = 443;
+		bool isHttps = true;
+	};
+
+	std::optional<CrackedHttpUrl> CrackAllowedUrl(const std::string& url)
+	{
+		if (!smash4_online::is_allowed_https_endpoint(url))
+			return std::nullopt;
+		const std::wstring wUrl = Utf8ToWide(url);
+		URL_COMPONENTSW uc{};
+		uc.dwStructSize = sizeof(uc);
+		wchar_t hostBuf[256]{};
+		wchar_t pathBuf[2048]{};
+		wchar_t extraBuf[1024]{};
+		uc.lpszHostName = hostBuf;
+		uc.dwHostNameLength = static_cast<DWORD>(std::size(hostBuf));
+		uc.lpszUrlPath = pathBuf;
+		uc.dwUrlPathLength = static_cast<DWORD>(std::size(pathBuf));
+		uc.lpszExtraInfo = extraBuf;
+		uc.dwExtraInfoLength = static_cast<DWORD>(std::size(extraBuf));
+		if (!::WinHttpCrackUrl(wUrl.c_str(), static_cast<DWORD>(wUrl.size()), 0, &uc) ||
+		    (uc.nScheme != INTERNET_SCHEME_HTTP && uc.nScheme != INTERNET_SCHEME_HTTPS))
+		{
+			return std::nullopt;
+		}
+		CrackedHttpUrl out{};
+		out.host.assign(uc.lpszHostName, uc.dwHostNameLength);
+		out.target.assign(uc.lpszUrlPath, uc.dwUrlPathLength);
+		if (out.target.empty())
+			out.target = L"/";
+		if (uc.dwExtraInfoLength > 0u)
+			out.target.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
+		out.port = uc.nPort;
+		out.isHttps = (uc.nScheme == INTERNET_SCHEME_HTTPS);
+		return out;
+	}
+#endif
+
+	struct ParsedMember
+	{
+		std::string uid;
+		std::string name;
+		std::string code;
+		CC::Key32 idKey{};
+		std::optional<CC::Key32> kx;
+		std::optional<CC::Sig64> kxSig;
+	};
+
+	std::optional<std::vector<ParsedMember>> ParseMembersArray(const picojson::value* v)
+	{
+		if (!v || !v->is<picojson::array>())
+			return std::nullopt;
+		const auto& arr = v->get<picojson::array>();
+		if (arr.empty() || arr.size() > kMaxMembers)
+			return std::nullopt;
+		std::vector<ParsedMember> out;
+		out.reserve(arr.size());
+		for (const picojson::value& mv : arr)
+		{
+			if (!mv.is<picojson::object>())
+				return std::nullopt;
+			const auto& mo = mv.get<picojson::object>();
+			const auto uid = GetStr(mo, "uid", 36u);
+			const auto name = GetStr(mo, "displayName", kMaxNameBytes);
+			const auto code = GetStr(mo, "connectCode", kMaxCodeBytes);
+			const auto idKeyHex = GetStr(mo, "idKey", 64u);
+			if (!uid || !IsValidUuid(*uid) || !name || !code || !idKeyHex)
+				return std::nullopt;
+			const bool duplicate = std::any_of(out.begin(), out.end(),
+				[&](const ParsedMember& existing) { return existing.uid == *uid; });
+			if (duplicate)
+				return std::nullopt;
+			const auto idKey = CC::FromHexFixed<32>(*idKeyHex);
+			if (!idKey)
+				return std::nullopt;
+
+			ParsedMember m{};
+			m.uid = *uid;
+			m.name = CleanOr(*name, kMaxNameCodePoints, "?");
+			m.code = CleanOr(*code, kMaxNameCodePoints, "");
+			m.idKey = *idKey;
+
+			const picojson::value* kxVal = GetField(mo, "kx");
+			const picojson::value* kxSigVal = GetField(mo, "kxSig");
+			if (kxVal && kxVal->is<std::string>() && kxSigVal && kxSigVal->is<std::string>())
+			{
+				m.kx = CC::FromHexFixed<32>(kxVal->get<std::string>());
+				m.kxSig = CC::FromHexFixed<64>(kxSigVal->get<std::string>());
+				if (!m.kx || !m.kxSig)
+					return std::nullopt;
+			}
+			out.push_back(std::move(m));
+		}
+		return out;
+	}
+} // namespace
+
+ChatClient::~ChatClient()
+{
+	Shutdown();
+}
+
+void ChatClient::Configure(const std::filesystem::path& onlineDir,
+                           std::string uid,
+                           std::string playKey,
+                           std::string baseUrl,
+                           std::string appVersion,
+                           bool startTransport)
+{
+	StopTransport();
+	std::lock_guard lk(m_mtx);
+	while (!baseUrl.empty() && baseUrl.back() == '/')
+		baseUrl.pop_back();
+	const bool dirChanged = (m_onlineDir != onlineDir);
+	m_onlineDir = onlineDir;
+	m_localUid = std::move(uid);
+	m_playKey = std::move(playKey);
+	m_baseUrl = std::move(baseUrl);
+	m_appVersion = appVersion.empty() ? std::string("0.3.11") : std::move(appVersion);
+	m_connToken.clear();
+	m_streamReady = false;
+	if (dirChanged)
+	{
+		m_identity.reset();
+		m_identityHex.clear();
+		m_hiddenLoaded = false;
+		m_hidden.clear();
+		m_hiddenStamp = {};
+	}
+	LoadIdentityLocked();
+	LoadHiddenLocked();
+	if (startTransport && IsValidUuid(m_localUid) && !m_playKey.empty() &&
+	    !m_baseUrl.empty() && !m_identityHex.empty())
+	{
+		StartTransportLocked();
+	}
+}
+
+void ChatClient::Shutdown()
+{
+	StopTransport();
+	std::lock_guard lk(m_mtx);
+	WipeKeysLocked();
+	m_kind = GroupKind::None;
+	m_group.clear();
+	m_you.clear();
+	m_members.clear();
+	m_seq = 0;
+	m_keySentAt.reset();
+	m_pending.clear();
+	m_outbox.clear();
+	m_lines.clear();
+	m_connToken.clear();
+	m_streamReady = false;
+	m_rejoinDue = false;
+	m_rejoinSentAt.reset();
+	m_identity.reset();
+	m_identityHex.clear();
+	++m_serial;
+}
+
+void ChatClient::ResetForTesting(const std::filesystem::path& onlineDir, const std::string& localUid)
+{
+	StopTransport();
+	std::lock_guard lk(m_mtx);
+	WipeKeysLocked();
+	m_onlineDir = onlineDir;
+	m_localUid = localUid;
+	m_playKey.clear();
+	m_baseUrl.clear();
+	m_connToken.clear();
+	m_streamReady = false;
+	m_identity.reset();
+	m_identityHex.clear();
+	m_kind = GroupKind::None;
+	m_group.clear();
+	m_you.clear();
+	m_members.clear();
+	m_seq = 0;
+	m_keySentAt.reset();
+	m_pending.clear();
+	m_outbox.clear();
+	m_sentTimes.clear();
+	m_lines.clear();
+	m_nextLineId = 1;
+	m_serial = 1;
+	m_lastMessageMs = 0;
+	m_rejoinDue = false;
+	m_rejoinSentAt.reset();
+	m_hiddenLoaded = false;
+	m_hidden.clear();
+	m_hiddenStamp = {};
+	m_counters = {};
+}
+
+std::string ChatClient::IdentityPublicKeyHex()
+{
+	std::lock_guard lk(m_mtx);
+	LoadIdentityLocked();
+	return m_identityHex;
+}
+
+std::string ChatClient::BuildHelloJson()
+{
+	std::lock_guard lk(m_mtx);
+	LoadIdentityLocked();
+	picojson::object user;
+	user["uid"] = picojson::value(m_localUid);
+	user["playKey"] = picojson::value(m_playKey);
+	picojson::object o;
+	o["type"] = picojson::value("hello");
+	o["user"] = picojson::value(user);
+	o["appVersion"] = picojson::value(m_appVersion);
+	o["platform"] = picojson::value("win");
+	if (!m_identityHex.empty())
+		o["chatKey"] = picojson::value(m_identityHex);
+	return picojson::value(o).serialize();
+}
+
+void ChatClient::LoadIdentityLocked()
+{
+	if (m_identity || m_onlineDir.empty())
+		return;
+	const std::filesystem::path path = m_onlineDir / "chat-identity.key";
+	std::optional<CC::Key32> seed;
+	std::error_code ec;
+	for (int attempt = 0; attempt < 2 && !seed; ++attempt)
+	{
+		if (std::filesystem::exists(path, ec) && !ec)
+		{
+			seed = ReadIdentityFile(path);
+			if (seed)
+				break;
+			std::filesystem::path badPath = path;
+			badPath += ".bad";
+			std::filesystem::rename(path, badPath, ec);
+		}
+		CC::Key32 fresh = CC::RandomKey32();
+		std::string hex = CC::ToHex(fresh) + "\n";
+		const auto created = CreateFileExclusively(path, hex);
+		CC::Wipe(hex.data(), hex.size());
+		if (created == ExclusiveCreateResult::Created)
+			seed = fresh;
+		CC::Wipe(fresh.data(), fresh.size());
+		if (created == ExclusiveCreateResult::Failed)
+			break;
+	}
+	if (!seed)
+		return;
+	m_identity = std::make_unique<CC::Identity>(*seed);
+	CC::Wipe(seed->data(), seed->size());
+	m_identityHex = CC::ToHex(m_identity->PublicKey());
+}
+
+void ChatClient::RefreshHiddenLocked(bool always)
+{
+	if (m_onlineDir.empty())
+		return;
+	const std::filesystem::path path = m_onlineDir / "chat-hidden.json";
+	FileStamp stamp{};
+	std::error_code ec;
+	if (std::filesystem::exists(path, ec) && !ec)
+	{
+		const auto mtime = std::filesystem::last_write_time(path, ec);
+		if (!ec)
+		{
+			const auto sz = std::filesystem::file_size(path, ec);
+			if (!ec)
+			{
+				stamp.exists = true;
+				stamp.mtime = mtime;
+				stamp.size = sz;
+			}
+		}
+	}
+	if (m_hiddenLoaded && !always && stamp == m_hiddenStamp)
+		return;
+	m_hiddenLoaded = true;
+	std::set<std::string> parsed;
+	if (stamp.exists)
+	{
+		std::string text;
+		if (!ReadSmallFile(path, kMaxHiddenFileBytes, text) || !Hygiene::ValidateJsonNestingDepth(text))
+			return;
+		picojson::value root;
+		if (!picojson::parse(root, text).empty() || !root.is<picojson::object>())
+			return;
+		const picojson::value* list = GetField(root.get<picojson::object>(), "hidden");
+		if (!list || !list->is<picojson::array>())
+			return;
+		for (const picojson::value& v : list->get<picojson::array>())
+		{
+			if (parsed.size() >= kMaxHidden)
+				break;
+			if (v.is<std::string>() && IsValidUuid(v.get<std::string>()))
+				parsed.insert(v.get<std::string>());
+		}
+	}
+	m_hiddenStamp = stamp;
+	if (parsed != m_hidden)
+	{
+		m_hidden = std::move(parsed);
+		++m_serial;
+	}
+}
+
+void ChatClient::LoadHiddenLocked()
+{
+	if (!m_hiddenLoaded)
+		RefreshHiddenLocked(false);
+}
+
+void ChatClient::SaveHiddenLocked()
+{
+	if (m_onlineDir.empty())
+		return;
+	picojson::array arr;
+	for (const std::string& uid : m_hidden)
+		arr.emplace_back(uid);
+	picojson::object o;
+	o["hidden"] = picojson::value(arr);
+	const std::filesystem::path path = m_onlineDir / "chat-hidden.json";
+	(void)WriteFileAtomically(path, picojson::value(o).serialize(true));
+	std::error_code ec;
+	m_hiddenStamp = {};
+	if (std::filesystem::exists(path, ec) && !ec)
+	{
+		const auto mt = std::filesystem::last_write_time(path, ec);
+		if (!ec)
+		{
+			const auto sz = std::filesystem::file_size(path, ec);
+			if (!ec)
+			{
+				m_hiddenStamp.exists = true;
+				m_hiddenStamp.mtime = mt;
+				m_hiddenStamp.size = sz;
+			}
+		}
+	}
+}
+
+void ChatClient::WipeKeysLocked()
+{
+	if (m_key)
+		CC::Wipe(m_key->secret.data(), m_key->secret.size());
+	m_key.reset();
+	for (MemberState& m : m_members)
+	{
+		if (m.pair)
+			CC::Wipe(m.pair->data(), m.pair->size());
+		m.pair.reset();
+	}
+}
+
+void ChatClient::LeaveLocked()
+{
+	if (m_kind == GroupKind::None)
+		return;
+	WipeKeysLocked();
+	m_kind = GroupKind::None;
+	m_group.clear();
+	m_you.clear();
+	m_members.clear();
+	m_seq = 0;
+	m_keySentAt.reset();
+	m_pending.clear();
+	m_lines.clear();
+	m_rejoinDue = false;
+	m_rejoinSentAt.reset();
+	++m_serial;
+}
+
+void ChatClient::AwaitRejoinLocked()
+{
+	if (!m_rejoinDue && !m_rejoinSentAt)
+		AddSystemLineLocked("Lost the connection to the server. Reconnecting...");
+	m_rejoinDue = true;
+	m_rejoinSentAt.reset();
+	m_keySentAt.reset();
+	for (MemberState& m : m_members)
+	{
+		if (m.kx)
+		{
+			m.pastKeys.erase(
+				std::remove_if(m.pastKeys.begin(), m.pastKeys.end(),
+					[&](const auto& e) { return e.first == *m.kx; }),
+				m.pastKeys.end());
+			m.pastKeys.emplace_back(*m.kx, m.lastSeq);
+			if (m.pastKeys.size() > kMaxPastKeys)
+				m.pastKeys.erase(m.pastKeys.begin());
+		}
+		m.kx.reset();
+		if (m.pair)
+			CC::Wipe(m.pair->data(), m.pair->size());
+		m.pair.reset();
+		m.lastSeq = 0;
+	}
+	++m_serial;
+}
+
+void ChatClient::AddLineLocked(StoredLine line)
+{
+	line.view.id = m_nextLineId++;
+	if (line.view.kind != 2u)
+		m_lastMessageMs = NowMonotonicMs();
+	m_lines.push_back(std::move(line));
+	while (m_lines.size() > kMaxLines)
+		m_lines.pop_front();
+	++m_serial;
+}
+
+void ChatClient::AddSystemLineLocked(std::string text)
+{
+	StoredLine l{};
+	l.view.kind = 2u;
+	l.view.text = std::move(text);
+	AddLineLocked(std::move(l));
+}
+
+void ChatClient::QueueOutboxLocked(const std::string& json)
+{
+	if (m_outbox.size() >= kMaxOutbox)
+		return;
+	m_outbox.push_back(json);
+	m_outboxCv.notify_one();
+}
+
+void ChatClient::QueueKeyLocked(Clock::time_point now)
+{
+	if (!m_key || !m_identity)
+		return;
+	if (m_keySentAt && (now - *m_keySentAt) < kKeyResendInterval)
+		return;
+	const CC::Sig64 sig = m_identity->Sign(CC::KxSigMessage(m_group, m_key->publicKey));
+	picojson::object o;
+	o["type"] = picojson::value("chat-key");
+	o["group"] = picojson::value(m_group);
+	o["kx"] = picojson::value(CC::ToHex(m_key->publicKey));
+	o["sig"] = picojson::value(CC::ToHex(sig));
+	QueueOutboxLocked(picojson::value(o).serialize());
+	m_keySentAt = now;
+}
+
+void ChatClient::QueueRejoinLocked(Clock::time_point now)
+{
+	picojson::array uids;
+	for (const MemberState& m : m_members)
+		uids.emplace_back(m.uid);
+	picojson::object o;
+	o["type"] = picojson::value("chat-rejoin");
+	o["group"] = picojson::value(m_group);
+	o["members"] = picojson::value(uids);
+	QueueOutboxLocked(picojson::value(o).serialize());
+	m_rejoinDue = false;
+	m_rejoinSentAt = now;
+}
+
+ChatClient::MemberState* ChatClient::FindMemberLocked(std::string_view uid)
+{
+	for (auto& m : m_members)
+	{
+		if (m.uid == uid)
+			return &m;
+	}
+	return nullptr;
+}
+
+const ChatClient::MemberState* ChatClient::FindMemberLocked(std::string_view uid) const
+{
+	for (const auto& m : m_members)
+	{
+		if (m.uid == uid)
+			return &m;
+	}
+	return nullptr;
+}
+
+int ChatClient::ColorOfLocked(std::string_view uid) const
+{
+	for (size_t i = 0; i < m_members.size(); ++i)
+	{
+		if (m_members[i].uid == uid)
+			return static_cast<int>(i % kMaxMembers);
+	}
+	return 0;
+}
+
+bool ChatClient::AnyReaderLocked() const
+{
+	return std::any_of(m_members.begin(), m_members.end(),
+		[](const MemberState& m) { return m.pair.has_value(); });
+}
+
+std::string ChatClient::CodeLocked() const
+{
+	if (m_kind == GroupKind::Room)
+	{
+		const std::string_view g = m_group;
+		const size_t a = g.find('-');
+		const size_t b = (a == std::string_view::npos) ? a : g.find('-', a + 1u);
+		return (b == std::string_view::npos) ? std::string{} : std::string(g.substr(a + 1u, b - a - 1u));
+	}
+	for (const MemberState& m : m_members)
+	{
+		if (m.uid != m_you)
+			return m.code;
+	}
+	return {};
+}
+
+std::string ChatClient::TitleLocked() const
+{
+	if (m_kind == GroupKind::Room)
+	{
+		const std::string code = CodeLocked();
+		return code.empty() ? std::string("Room") : ("Room " + code);
+	}
+	for (const MemberState& m : m_members)
+	{
+		if (m.uid != m_you)
+			return m.code.empty() ? m.name : (m.name + " (" + m.code + ")");
+	}
+	return "Chat";
+}
+
+std::string ChatClient::NameOfLocked(std::string_view uid) const
+{
+	const MemberState* m = FindMemberLocked(uid);
+	return m ? m->name : std::string("that player");
+}
+
+void ChatClient::ProcessPendingLocked()
+{
+	while (!m_pending.empty())
+	{
+		std::string text = std::move(m_pending.front());
+		m_pending.pop_front();
+		if (m_kind == GroupKind::None || !m_identity)
+			break;
+		const uint64_t seq = ++m_seq;
+		const CC::Sig64 sig = m_identity->Sign(CC::MessageSigMessage(m_group, m_you, seq, text));
+		const std::vector<uint8_t> plain = CC::EncodePlaintext(seq, sig, text);
+		picojson::object boxes;
+		for (const MemberState& m : m_members)
+		{
+			if (m.uid == m_you || !m.pair)
+				continue;
+			const std::vector<uint8_t> box = CC::Seal(
+				*m.pair, CC::RandomNonce(), CC::AssociatedData(m_group, m_you, m.uid), plain);
+			boxes[m.uid] = picojson::value(CC::ToHex(box));
+		}
+		if (boxes.empty())
+		{
+			AddSystemLineLocked("Nobody can read chat yet.");
+			continue;
+		}
+		picojson::object o;
+		o["type"] = picojson::value("chat-send");
+		o["group"] = picojson::value(m_group);
+		o["boxes"] = picojson::value(boxes);
+		QueueOutboxLocked(picojson::value(o).serialize());
+		++m_counters.sent;
+	}
+}
+
+bool ChatClient::OnServerMessage(const std::string& packet)
+{
+	if (packet.empty() || packet.size() > kMaxPacketBytes)
+		return false;
+	if (!Hygiene::ValidateJsonNestingDepth(packet))
+		return false;
+	picojson::value root;
+	if (!picojson::parse(root, packet).empty() || !root.is<picojson::object>())
+		return false;
+	const auto& o = root.get<picojson::object>();
+	const auto type = GetStr(o, "type", 32u);
+	if (!type)
+		return false;
+	if (*type == "ping")
+		return true;
+	if (!type->starts_with("chat-"))
+		return false;
+
+	const auto now = Clock::now();
+	std::lock_guard lk(m_mtx);
+	++m_counters.received;
+
+	if (*type == "chat-hello-ok")
+	{
+		const auto token = GetStr(o, "connToken", 128u);
+		if (!token || token->empty())
+		{
+			++m_counters.dropJson;
+			return true;
+		}
+		m_connToken = *token;
+		m_streamReady = true;
+		if (m_kind == GroupKind::Match && m_rejoinDue)
+			QueueRejoinLocked(now);
+		else if (m_kind != GroupKind::None && m_key)
+			QueueKeyLocked(now);
+		m_outboxCv.notify_one();
+		return true;
+	}
+
+	if (*type == "chat-group")
+	{
+		const picojson::value* g = GetField(o, "group");
+		if (!g || g->is<picojson::null>())
+		{
+			LeaveLocked();
+			return true;
+		}
+		const auto group = GetStr(o, "group", kMaxGroupIdBytes);
+		const auto kindName = GetStr(o, "kind", 8u);
+		const auto you = GetStr(o, "you", 36u);
+		const auto parsed = ParseMembersArray(GetField(o, "members"));
+		const GroupKind kind = (kindName == "room") ? GroupKind::Room
+			: ((kindName == "match") ? GroupKind::Match : GroupKind::None);
+		if (!group || !IsValidGroupId(*group) || kind == GroupKind::None || !you || *you != m_localUid || !parsed)
+		{
+			++m_counters.badGroups;
+			return true;
+		}
+		const size_t myCount = static_cast<size_t>(std::count_if(parsed->begin(), parsed->end(),
+			[&](const ParsedMember& pm) { return pm.uid == m_localUid; }));
+		if (myCount != 1u)
+		{
+			++m_counters.badGroups;
+			return true;
+		}
+		LoadIdentityLocked();
+		if (!m_identity)
+			return true;
+
+		const bool fresh = (m_kind == GroupKind::None || *group != m_group);
+		if (!fresh && (m_rejoinSentAt || m_rejoinDue))
+		{
+			m_rejoinDue = false;
+			m_rejoinSentAt.reset();
+			AddSystemLineLocked("Reconnected.");
+		}
+		if (fresh)
+		{
+			RefreshHiddenLocked(false);
+			LeaveLocked();
+			m_kind = kind;
+			m_group = *group;
+			m_you = m_localUid;
+			m_key = CC::NewGroupKey();
+			++m_counters.groups;
+		}
+
+		std::vector<MemberState> next;
+		next.reserve(parsed->size());
+		for (const ParsedMember& p : *parsed)
+		{
+			MemberState m{};
+			if (const MemberState* old = FindMemberLocked(p.uid))
+				m = *old;
+			const bool isMe = (p.uid == m_localUid);
+			if (!isMe && m.uid.empty())
+			{
+				m.refilled = now;
+				m.tokens = kReceiveBurst;
+				if (!fresh)
+					AddSystemLineLocked(p.name + " joined");
+			}
+			m.uid = p.uid;
+			m.name = p.name;
+			m.code = p.code;
+			if (m.idKey != p.idKey)
+			{
+				m.kx.reset();
+				if (m.pair)
+					CC::Wipe(m.pair->data(), m.pair->size());
+				m.pair.reset();
+				m.lastSeq = 0;
+				m.pastKeys.clear();
+				m.idKey = p.idKey;
+			}
+
+			std::optional<CC::Key32> verifiedKx;
+			if (p.kx && p.kxSig && CC::Verify(p.idKey, *p.kxSig, CC::KxSigMessage(m_group, *p.kx)))
+				verifiedKx = p.kx;
+			else if (p.kx)
+				++m_counters.badKeys;
+
+			if (verifiedKx != m.kx)
+			{
+				if (m.kx)
+				{
+					m.pastKeys.erase(
+						std::remove_if(m.pastKeys.begin(), m.pastKeys.end(),
+							[&](const auto& e) { return e.first == *m.kx; }),
+						m.pastKeys.end());
+					m.pastKeys.emplace_back(*m.kx, m.lastSeq);
+					if (m.pastKeys.size() > kMaxPastKeys)
+						m.pastKeys.erase(m.pastKeys.begin());
+				}
+				m.kx = verifiedKx;
+				if (m.pair)
+					CC::Wipe(m.pair->data(), m.pair->size());
+				m.pair.reset();
+				m.lastSeq = 0;
+				if (verifiedKx)
+				{
+					for (const auto& [oldK, oldSeq] : m.pastKeys)
+					{
+						if (oldK == *verifiedKx)
+						{
+							m.lastSeq = oldSeq;
+							break;
+						}
+					}
+					if (!isMe)
+					{
+						m.pair = CC::PairKey(*m_key, *verifiedKx, m_group);
+						if (!m.pair)
+							++m_counters.badKeys;
+					}
+				}
+			}
+			next.push_back(std::move(m));
+		}
+
+		if (!fresh)
+		{
+			for (const MemberState& old : m_members)
+			{
+				const bool stillPresent = std::any_of(next.begin(), next.end(),
+					[&](const MemberState& nm) { return nm.uid == old.uid; });
+				if (old.uid != m_localUid && !stillPresent)
+					AddSystemLineLocked(old.name + " left");
+			}
+		}
+		for (MemberState& old : m_members)
+		{
+			const bool stillPresent = std::any_of(next.begin(), next.end(),
+				[&](const MemberState& nm) { return nm.uid == old.uid; });
+			if (old.pair && !stillPresent)
+				CC::Wipe(old.pair->data(), old.pair->size());
+		}
+		m_members = std::move(next);
+
+		const MemberState* me = FindMemberLocked(m_localUid);
+		if (me && (!me->kx || *me->kx != m_key->publicKey))
+			QueueKeyLocked(now);
+		ProcessPendingLocked();
+		++m_serial;
+		return true;
+	}
+
+	if (*type == "chat-msg")
+	{
+		const auto group = GetStr(o, "group", kMaxGroupIdBytes);
+		const auto from = GetStr(o, "from", 36u);
+		const auto boxHex = GetStr(o, "box", 2u * CC::kMaxBoxBytes);
+		if (!group || !from || !boxHex)
+		{
+			++m_counters.dropJson;
+			return true;
+		}
+		MemberState* m = (m_kind == GroupKind::None || *group != m_group) ? nullptr : FindMemberLocked(*from);
+		if (!m || m->uid == m_you || !m->pair)
+		{
+			++m_counters.dropMember;
+			return true;
+		}
+		const auto box = CC::FromHex(*boxHex, CC::kMaxBoxBytes);
+		if (!box)
+		{
+			++m_counters.dropBox;
+			return true;
+		}
+		const auto plain = CC::Open(*m->pair, CC::AssociatedData(m_group, m->uid, m_you), *box);
+		if (!plain)
+		{
+			++m_counters.dropBox;
+			return true;
+		}
+		const auto decoded = CC::DecodePlaintext(*plain);
+		if (!decoded)
+		{
+			++m_counters.dropPlaintext;
+			return true;
+		}
+		if (decoded->seq <= m->lastSeq)
+		{
+			++m_counters.dropReplay;
+			return true;
+		}
+		if (!CC::Verify(m->idKey, decoded->signature,
+		                CC::MessageSigMessage(m_group, m->uid, decoded->seq, decoded->text)))
+		{
+			++m_counters.dropSignature;
+			return true;
+		}
+		m->lastSeq = decoded->seq;
+
+		const double elapsed = std::chrono::duration<double>(now - m->refilled).count();
+		m->tokens = std::min<double>(kReceiveBurst, m->tokens + std::max(0.0, elapsed) * kReceivePerSecond);
+		m->refilled = now;
+		if (m->tokens < 1.0)
+		{
+			++m_counters.dropRate;
+			return true;
+		}
+		m->tokens -= 1.0;
+
+		auto cleaned = CleanBounded(decoded->text, ChatText::kMaxMessageCodePoints, CC::kMaxTextBytes);
+		if (!cleaned)
+		{
+			++m_counters.dropText;
+			return true;
+		}
+		++m_counters.accepted;
+		StoredLine l{};
+		l.view.kind = 0u;
+		l.view.uid = m->uid;
+		l.view.sender = m->name;
+		l.view.text = std::move(*cleaned);
+		l.view.color = ColorOfLocked(m->uid);
+		l.seq = decoded->seq;
+		l.sig = decoded->signature;
+		l.raw = decoded->text;
+		AddLineLocked(std::move(l));
+		return true;
+	}
+
+	if (*type == "chat-error")
+	{
+		const auto err = GetStr(o, "error", kMaxErrorBytes);
+		const auto op = GetStr(o, "op", 32u);
+		if (op && *op == "chat-rejoin")
+		{
+			if (m_rejoinSentAt)
+				LeaveLocked();
+		}
+		else if (m_kind != GroupKind::None && err)
+		{
+			AddSystemLineLocked(CleanOr(*err, ChatText::kMaxMessageCodePoints, "Chat error."));
+		}
+		return true;
+	}
+
+	if (*type == "chat-reported")
+	{
+		const auto from = GetStr(o, "from", 36u);
+		if (m_kind != GroupKind::None && from && IsValidUuid(*from))
+			AddSystemLineLocked("Reported " + NameOfLocked(*from) + ".");
+		return true;
+	}
+
+	++m_counters.dropJson;
+	return true;
+}
+
+std::vector<std::string> ChatClient::TakeOutbox()
+{
+	std::lock_guard lk(m_mtx);
+	const auto now = Clock::now();
+	if ((now - m_hiddenChecked) >= kIgnorePollInterval)
+	{
+		m_hiddenChecked = now;
+		RefreshHiddenLocked(false);
+	}
+	if (m_kind == GroupKind::Match && m_rejoinDue && m_streamReady)
+	{
+		QueueRejoinLocked(now);
+	}
+	else if (m_rejoinDue && m_streamReady)
+	{
+		m_rejoinDue = false;
+		m_rejoinSentAt = now;
+	}
+	else if (m_rejoinSentAt && (now - *m_rejoinSentAt) > kRejoinTimeout)
+	{
+		LeaveLocked();
+	}
+	ProcessPendingLocked();
+	std::vector<std::string> out(
+		std::make_move_iterator(m_outbox.begin()),
+		std::make_move_iterator(m_outbox.end()));
+	m_outbox.clear();
+	return out;
+}
+
+void ChatClient::OnConnectionLost()
+{
+	std::lock_guard lk(m_mtx);
+	m_streamReady = false;
+	m_connToken.clear();
+	m_outbox.clear();
+	if (m_kind != GroupKind::None)
+		AwaitRejoinLocked();
+}
+
+bool ChatClient::HasActiveGroup() const
+{
+	std::lock_guard lk(m_mtx);
+	return m_kind != GroupKind::None;
+}
+
+ChatClient::SendResult ChatClient::Send(const std::string& text)
+{
+	auto cleaned = CleanBounded(text, ChatText::kMaxMessageCodePoints, CC::kMaxTextBytes);
+	if (!cleaned)
+		return SendResult::Empty;
+	const auto now = Clock::now();
+	std::lock_guard lk(m_mtx);
+	if (m_kind == GroupKind::None || !m_identity)
+		return SendResult::NoGroup;
+	if (!AnyReaderLocked())
+		return SendResult::NoReaders;
+	while (!m_sentTimes.empty() && (now - m_sentTimes.front()) > std::chrono::minutes(1))
+		m_sentTimes.pop_front();
+	const size_t recent = static_cast<size_t>(std::count_if(m_sentTimes.begin(), m_sentTimes.end(),
+		[&](Clock::time_point t) { return (now - t) < kSendBurstWindow; }));
+	if (recent >= kSendBurst || m_sentTimes.size() >= kSendPerMinute || m_pending.size() >= kMaxPending)
+		return SendResult::TooFast;
+
+	m_sentTimes.push_back(now);
+	m_pending.push_back(*cleaned);
+
+	StoredLine l{};
+	l.view.kind = 1u;
+	l.view.uid = m_you;
+	const MemberState* me = FindMemberLocked(m_you);
+	l.view.sender = me ? me->name : std::string("You");
+	l.view.text = std::move(*cleaned);
+	l.view.color = ColorOfLocked(m_you);
+	AddLineLocked(std::move(l));
+	ProcessPendingLocked();
+	return SendResult::Sent;
+}
+
+void ChatClient::AddNotice(std::string_view text)
+{
+	auto cleaned = ChatText::Clean(text);
+	if (!cleaned)
+		return;
+	std::lock_guard lk(m_mtx);
+	AddSystemLineLocked(std::move(*cleaned));
+}
+
+void ChatClient::LeaveMatchGroup()
+{
+	std::lock_guard lk(m_mtx);
+	if (m_kind != GroupKind::Match)
+		return;
+	picojson::object o;
+	o["type"] = picojson::value("chat-leave");
+	o["group"] = picojson::value(m_group);
+	QueueOutboxLocked(picojson::value(o).serialize());
+	LeaveLocked();
+}
+
+void ChatClient::SetHidden(const std::string& uid, bool hidden)
+{
+	if (!IsValidUuid(uid))
+		return;
+	std::lock_guard lk(m_mtx);
+	RefreshHiddenLocked(true);
+	if (hidden == m_hidden.contains(uid))
+		return;
+	if (hidden)
+	{
+		if (m_hidden.size() >= kMaxHidden)
+			m_hidden.erase(m_hidden.begin());
+		m_hidden.insert(uid);
+	}
+	else
+	{
+		m_hidden.erase(uid);
+	}
+	SaveHiddenLocked();
+	++m_serial;
+}
+
+bool ChatClient::IsHidden(const std::string& uid)
+{
+	std::lock_guard lk(m_mtx);
+	LoadHiddenLocked();
+	return m_hidden.contains(uid);
+}
+
+void ChatClient::CheckIgnoreFile()
+{
+	std::lock_guard lk(m_mtx);
+	RefreshHiddenLocked(false);
+}
+
+bool ChatClient::Report(const std::string& uid, const std::string& reason)
+{
+	std::lock_guard lk(m_mtx);
+	if (m_kind == GroupKind::None || uid == m_you || !FindMemberLocked(uid))
+		return false;
+
+	picojson::array messages;
+	size_t bytes = 0;
+	for (auto it = m_lines.rbegin(); it != m_lines.rend() && messages.size() < kMaxReportedMessages; ++it)
+	{
+		if (it->view.kind != 0u || it->view.uid != uid)
+			continue;
+		picojson::object m;
+		m["seq"] = picojson::value(static_cast<double>(it->seq));
+		m["text"] = picojson::value(it->raw);
+		m["sig"] = picojson::value(CC::ToHex(it->sig));
+		const size_t entrySize = picojson::value(m).serialize().size() + 1u;
+		if (bytes + entrySize > kMaxReportMessagesBytes)
+			break;
+		bytes += entrySize;
+		messages.emplace_back(std::move(m));
+	}
+	if (messages.empty())
+	{
+		AddSystemLineLocked(NameOfLocked(uid) + " has sent nothing to report.");
+		return false;
+	}
+	std::reverse(messages.begin(), messages.end());
+
+	picojson::object o;
+	o["type"] = picojson::value("chat-report");
+	o["group"] = picojson::value(m_group);
+	o["from"] = picojson::value(uid);
+	const std::string cleanReason = CleanBounded(reason, kMaxReasonBytes, kMaxReasonBytes).value_or(std::string{});
+	o["reason"] = picojson::value(cleanReason);
+	o["messages"] = picojson::value(messages);
+	QueueOutboxLocked(picojson::value(o).serialize());
+	++m_counters.reports;
+	return true;
+}
+
+BrawlOnlineCore::ChatViewSnapshot ChatClient::GetView(uint64_t knownSerial, bool& changedOut)
+{
+	std::lock_guard lk(m_mtx);
+	LoadHiddenLocked();
+	changedOut = (m_serial != knownSerial);
+	BrawlOnlineCore::ChatViewSnapshot snap{};
+	snap.active = (m_kind != GroupKind::None);
+	snap.isRoom = (m_kind == GroupKind::Room);
+	snap.serial = m_serial;
+	snap.groupNumber = (m_kind == GroupKind::None) ? 0u : m_counters.groups;
+	snap.lastMessageMs = m_lastMessageMs;
+	snap.code = CodeLocked();
+	snap.title = TitleLocked();
+	snap.members.reserve(m_members.size());
+	for (size_t i = 0; i < m_members.size(); ++i)
+	{
+		const MemberState& m = m_members[i];
+		BrawlOnlineCore::ChatMemberView cm{};
+		cm.uid = m.uid;
+		cm.name = m.name;
+		cm.code = m.code;
+		cm.isMe = (m.uid == m_you);
+		cm.hasKey = m.kx.has_value();
+		cm.hidden = m_hidden.contains(m.uid);
+		cm.color = static_cast<int>(i % kMaxMembers);
+		snap.members.push_back(std::move(cm));
+	}
+	snap.recentLines.reserve(m_lines.size());
+	for (const StoredLine& l : m_lines)
+		snap.recentLines.push_back(l.view);
+	return snap;
+}
+
+ChatClient::Counters ChatClient::GetCounters() const
+{
+	std::lock_guard lk(m_mtx);
+	return m_counters;
+}
+
+std::string ChatClient::GetConnTokenForTest() const
+{
+	std::lock_guard lk(m_mtx);
+	return m_connToken;
+}
+
+void ChatClient::StartTransportLocked()
+{
+	m_stopRequested.store(false, std::memory_order_release);
+	m_streamThread = std::thread([this]() { StreamThreadMain(); });
+	m_outboxThread = std::thread([this]() { OutboxThreadMain(); });
+}
+
+void ChatClient::StopTransport()
+{
+	m_stopRequested.store(true, std::memory_order_release);
+	m_outboxCv.notify_all();
+	m_streamCv.notify_all();
+#ifdef _WIN32
+	{
+		std::lock_guard hlk(m_handleMtx);
+		if (m_activeRequest)
+		{
+			::WinHttpCloseHandle(static_cast<HINTERNET>(m_activeRequest));
+			m_activeRequest = nullptr;
+		}
+		if (m_activeConnect)
+		{
+			::WinHttpCloseHandle(static_cast<HINTERNET>(m_activeConnect));
+			m_activeConnect = nullptr;
+		}
+		if (m_activeSession)
+		{
+			::WinHttpCloseHandle(static_cast<HINTERNET>(m_activeSession));
+			m_activeSession = nullptr;
+		}
+	}
+#endif
+	if (m_streamThread.joinable())
+		m_streamThread.join();
+	if (m_outboxThread.joinable())
+		m_outboxThread.join();
+}
+
+bool ChatClient::PostChatCommandSync(const std::string& baseUrl, const std::string& connToken, const std::string& bodyJson)
+{
+#ifdef _WIN32
+	if (baseUrl.empty() || connToken.empty() || bodyJson.empty() || bodyJson.size() > kMaxPacketBytes)
+		return false;
+	const auto parsed = CrackAllowedUrl(baseUrl + "/v1/chat/send");
+	if (!parsed)
+		return false;
+
+	HINTERNET hSession = ::WinHttpOpen(L"4Glory/0.3.11", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+		WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+	if (!hSession)
+		return false;
+	HINTERNET hConnect = ::WinHttpConnect(hSession, parsed->host.c_str(), parsed->port, 0);
+	if (!hConnect)
+	{
+		::WinHttpCloseHandle(hSession);
+		return false;
+	}
+	const DWORD reqFlags = parsed->isHttps ? WINHTTP_FLAG_SECURE : 0u;
+	HINTERNET hReq = ::WinHttpOpenRequest(hConnect, L"POST", parsed->target.c_str(),
+		nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, reqFlags);
+	if (!hReq)
+	{
+		::WinHttpCloseHandle(hConnect);
+		::WinHttpCloseHandle(hSession);
+		return false;
+	}
+	(void)::WinHttpSetTimeouts(hReq, 3000, 3000, 5000, 5000);
+	const std::wstring hdrs = Utf8ToWide(
+		"Content-Type: application/json\r\n"
+		"Accept: application/json\r\n"
+		"X-Chat-Conn-Token: " + connToken + "\r\n");
+	(void)::WinHttpAddRequestHeaders(hReq, hdrs.c_str(), static_cast<DWORD>(hdrs.size()),
+		WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+
+	bool ok = false;
+	if (::WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+		const_cast<char*>(bodyJson.data()), static_cast<DWORD>(bodyJson.size()),
+		static_cast<DWORD>(bodyJson.size()), 0) &&
+		::WinHttpReceiveResponse(hReq, nullptr))
+	{
+		DWORD statusCode = 0;
+		DWORD sz = sizeof(statusCode);
+		if (::WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+			WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &sz, WINHTTP_NO_HEADER_INDEX))
+		{
+			ok = (statusCode >= 200 && statusCode < 300);
+		}
+	}
+	::WinHttpCloseHandle(hReq);
+	::WinHttpCloseHandle(hConnect);
+	::WinHttpCloseHandle(hSession);
+	return ok;
+#else
+	(void)baseUrl;
+	(void)connToken;
+	(void)bodyJson;
+	return false;
+#endif
+}
+
+void ChatClient::OutboxThreadMain()
+{
+	while (!m_stopRequested.load(std::memory_order_acquire))
+	{
+		std::vector<std::string> batch;
+		std::string baseUrl;
+		std::string token;
+		{
+			std::unique_lock lk(m_mtx);
+			m_outboxCv.wait_for(lk, std::chrono::milliseconds(250), [&]() {
+				return m_stopRequested.load(std::memory_order_acquire) ||
+				       (m_streamReady && !m_connToken.empty() && (!m_outbox.empty() || !m_pending.empty() || m_rejoinDue));
+			});
+			if (m_stopRequested.load(std::memory_order_acquire))
+				break;
+			baseUrl = m_baseUrl;
+			token = m_connToken;
+			if (!m_streamReady || token.empty())
+				continue;
+		}
+
+		batch = TakeOutbox();
+		for (const std::string& msg : batch)
+		{
+			if (m_stopRequested.load(std::memory_order_acquire))
+				break;
+			if (!PostChatCommandSync(baseUrl, token, msg))
+				break;
+		}
+	}
+}
+
+void ChatClient::StreamThreadMain()
+{
+#ifdef _WIN32
+	int backoffMs = 1000;
+	while (!m_stopRequested.load(std::memory_order_acquire))
+	{
+		std::string baseUrl;
+		std::string helloJson;
+		{
+			std::lock_guard lk(m_mtx);
+			baseUrl = m_baseUrl;
+		}
+		helloJson = BuildHelloJson();
+		const auto parsed = CrackAllowedUrl(baseUrl + "/v1/chat/stream");
+		if (!parsed || helloJson.empty() || helloJson.size() > kMaxPacketBytes)
+			break;
+
+		HINTERNET hSession = ::WinHttpOpen(L"4Glory/0.3.11", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+			WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+		HINTERNET hConnect = hSession ? ::WinHttpConnect(hSession, parsed->host.c_str(), parsed->port, 0) : nullptr;
+		const DWORD reqFlags = parsed->isHttps ? WINHTTP_FLAG_SECURE : 0u;
+		HINTERNET hReq = hConnect
+			? ::WinHttpOpenRequest(hConnect, L"POST", parsed->target.c_str(),
+				nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, reqFlags)
+			: nullptr;
+		{
+			std::lock_guard hlk(m_handleMtx);
+			if (m_stopRequested.load(std::memory_order_acquire))
+			{
+				if (hReq) ::WinHttpCloseHandle(hReq);
+				if (hConnect) ::WinHttpCloseHandle(hConnect);
+				if (hSession) ::WinHttpCloseHandle(hSession);
+				break;
+			}
+			m_activeSession = hSession;
+			m_activeConnect = hConnect;
+			m_activeRequest = hReq;
+		}
+
+		bool connectedOk = false;
+		bool authDenied = false;
+		if (hReq)
+		{
+			// 3s connect, 30s receive timeout (> 15s server ping keepalive) so dead links recover cleanly.
+			(void)::WinHttpSetTimeouts(hReq, 3000, 3000, 5000, 30000);
+			const std::wstring hdrs = L"Content-Type: application/json\r\nAccept: application/x-ndjson\r\n";
+			(void)::WinHttpAddRequestHeaders(hReq, hdrs.c_str(), static_cast<DWORD>(hdrs.size()),
+				WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+
+			if (::WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+				const_cast<char*>(helloJson.data()), static_cast<DWORD>(helloJson.size()),
+				static_cast<DWORD>(helloJson.size()), 0) &&
+				::WinHttpReceiveResponse(hReq, nullptr))
+			{
+				DWORD statusCode = 0;
+				DWORD sz = sizeof(statusCode);
+				if (::WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+					WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &sz, WINHTTP_NO_HEADER_INDEX))
+				{
+					if (statusCode == 401u || statusCode == 403u)
+					{
+						authDenied = true;
+					}
+					else if (statusCode == 200u)
+					{
+						connectedOk = true;
+						backoffMs = 1000;
+						std::string lineBuf;
+						lineBuf.reserve(1024u);
+						bool lineOversized = false;
+						char chunk[2048]{};
+						while (!m_stopRequested.load(std::memory_order_acquire))
+						{
+							DWORD got = 0;
+							if (!::WinHttpReadData(hReq, chunk, sizeof(chunk), &got) || got == 0u)
+								break;
+							for (DWORD i = 0; i < got; ++i)
+							{
+								const char c = chunk[i];
+								if (c == '\n')
+								{
+									if (!lineOversized)
+									{
+										if (!lineBuf.empty() && lineBuf.back() == '\r')
+											lineBuf.pop_back();
+										if (!lineBuf.empty())
+											(void)OnServerMessage(lineBuf);
+									}
+									lineBuf.clear();
+									lineOversized = false;
+								}
+								else if (!lineOversized)
+								{
+									if (lineBuf.size() < kMaxPacketBytes)
+										lineBuf.push_back(c);
+									else
+										lineOversized = true;
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+
+		{
+			std::lock_guard hlk(m_handleMtx);
+			if (m_activeRequest)
+			{
+				::WinHttpCloseHandle(static_cast<HINTERNET>(m_activeRequest));
+				m_activeRequest = nullptr;
+			}
+			if (m_activeConnect)
+			{
+				::WinHttpCloseHandle(static_cast<HINTERNET>(m_activeConnect));
+				m_activeConnect = nullptr;
+			}
+			if (m_activeSession)
+			{
+				::WinHttpCloseHandle(static_cast<HINTERNET>(m_activeSession));
+				m_activeSession = nullptr;
+			}
+		}
+
+		if (m_stopRequested.load(std::memory_order_acquire) || authDenied)
+			break;
+		if (connectedOk)
+			OnConnectionLost();
+
+		std::unique_lock slk(m_mtx);
+		m_streamCv.wait_for(slk, std::chrono::milliseconds(backoffMs), [&]() {
+			return m_stopRequested.load(std::memory_order_acquire);
+		});
+		backoffMs = std::min(backoffMs * 2, 15000);
+	}
+#endif
+}
+
+ChatClient& GlobalChatClient()
+{
+	static ChatClient instance;
+	return instance;
+}
+} // namespace ForGloryOnline

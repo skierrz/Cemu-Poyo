@@ -718,6 +718,10 @@ add_library(CemuBrawlOnlineCore STATIC
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CoreBackendMatchmaking.cpp>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CoreBackendIpc.cpp>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CoreBackendFeatures.cpp>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryChatCrypto.h>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryChatCrypto.cpp>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryChatClient.h>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryChatClient.cpp>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/WiiuNetAdapter.h>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/WiiuNetAdapter.cpp>
 )
@@ -734,9 +738,10 @@ if(ENABLE_4GLORY_PLUGIN)
     wiiunet::transport
     wiiunet::smash4_compat
     brawlonline::picojson
+    brawlonline::monocypher
   )
   if(WIN32)
-    target_link_libraries(CemuBrawlOnlineCore PRIVATE ws2_32 winhttp)
+    target_link_libraries(CemuBrawlOnlineCore PRIVATE ws2_32 winhttp bcrypt)
   endif()
 endif()
 

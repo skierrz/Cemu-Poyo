@@ -1203,6 +1203,7 @@ namespace Smash4Online
 		CssChromePlan cssChromePlan{};
 		std::string cssHeaderLine1;
 		std::string cssHeaderLine2;
+		std::string cssDirectStatusPill;
 		bool cssHeaderCanCycleVis = false;
 
 		// Wave 2: Ranked ping check, char-first pick, 2v2 party, Stage Select cards/DSR/hovers, desync & pause hint
@@ -1692,6 +1693,9 @@ namespace Smash4Online
 	void TriggerTestDesync(bool enabled);
 	bool SendChatText(const std::string& text);
 	bool InjectPeerChatMessage(const std::string& sender, const std::string& code, const std::string& text, int color);
+	bool ReportChatUser(const std::string& uid, const std::string& reason = {});
+	void SetChatUserHidden(const std::string& uid, bool hidden);
+	bool IsChatUserHidden(const std::string& uid);
 	void SetChatForceOpen(bool open);
 	void OnConfirmedReplayFrame(uint32_t frame, uint8_t activeSlotMask, uint8_t gcSlotMask,
 	                            const Rollback::PadInput inputs[4], const GameCube::PadStatus gcInputs[4],
@@ -3336,6 +3340,47 @@ namespace Smash4Online
 		return localPadIsGc ? "Hold Z: Disconnect" : "Hold ZR: Disconnect";
 	}
 
+	inline constexpr const char* CssTapZColorHintText(bool localPadIsGc) noexcept
+	{
+		return localPadIsGc ? "Tap Z: Color" : "Tap ZR: Color";
+	}
+
+	inline constexpr const char* CssDirectZCombinedHintText(bool localPadIsGc) noexcept
+	{
+		return localPadIsGc
+			? "Tap Z: Color  |  Hold Z: Disconnect"
+			: "Tap ZR: Color  |  Hold ZR: Disconnect";
+	}
+
+	// Explicit Direct CSS top-right header line 2 ("vs <peer>") under "Code: <self>" so the
+	// opponent code is immediately distinct from the local connect code.
+	inline std::string FormatDirectCssHeaderLine2(bool directConnected,
+	                                              std::string_view directOpponent,
+	                                              std::string_view directCode)
+	{
+		const std::string_view target = directConnected
+			? (!directOpponent.empty() ? directOpponent : directCode)
+			: directCode;
+		if (target.empty())
+			return "Direct Ready";
+		return "vs " + std::string(target);
+	}
+
+	// High-contrast Direct CSS empty-panel status pill ("DIRECT: <CODE> - START" or "PLAYING: <OPP> - START").
+	inline std::string FormatDirectCssStatusPill(bool directConnected,
+	                                             std::string_view directOpponent,
+	                                             std::string_view directCode)
+	{
+		if (directConnected)
+		{
+			const std::string_view opp = !directOpponent.empty() ? directOpponent : directCode;
+			return opp.empty() ? std::string{} : ("PLAYING: " + std::string(opp) + " - START");
+		}
+		if (!directCode.empty())
+			return "DIRECT: " + std::string(directCode) + " - START";
+		return {};
+	}
+
 	struct CssHoldZTracker
 	{
 		int holdFrames = 0;
@@ -3393,6 +3438,21 @@ namespace Smash4Online
 	// (so 4xM PortColors Z/ZR color-port cycling works on unlocked Direct CSS), while
 	// holds >= 12 frames remain suppressed and holds >= 48 frames fire Hold-Z disconnect.
 	inline constexpr int kCssShortZTapMaxFrames = 12;
+
+	// Maps raw Hold-Z progress (0..1 over 0..kCssDisconnectHoldFrames) onto Mockup 03's
+	// Option A hold-bar fill (0.0 during the short-tap window < kCssShortZTapMaxFrames,
+	// then smoothly 0.0..1.0 across kCssShortZTapMaxFrames..kCssDisconnectHoldFrames).
+	inline constexpr float ComputeCssHoldZBarFill(float rawProgress) noexcept
+	{
+		if (!(rawProgress > 0.0f))
+			return 0.0f;
+		constexpr float kThreshold =
+			static_cast<float>(kCssShortZTapMaxFrames) / static_cast<float>(kCssDisconnectHoldFrames);
+		if (rawProgress < kThreshold)
+			return 0.0f;
+		const float frac = (rawProgress - kThreshold) / (1.0f - kThreshold);
+		return std::clamp(frac, 0.0f, 1.0f);
+	}
 
 	struct CssUnlockedZFilterState
 	{

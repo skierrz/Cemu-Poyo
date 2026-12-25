@@ -1431,6 +1431,13 @@ namespace Smash4Online
 			out.cssHeaderLine1 = g_cssHeaderLine1;
 			out.cssHeaderLine2 = g_cssHeaderLine2;
 			out.cssHeaderCanCycleVis = out.inRoomMode && (!out.roomSnapshot.inRoom || out.roomSnapshot.isHost);
+			if (out.onOnlineCss && !out.inRoomMode && sm == BrawlOnlineCore::SearchMode::Direct &&
+			    !out.pairedRematchActive && !out.charPickActive && !g_onlineCssLock &&
+			    out.codePrompt == CodePromptKind::None)
+			{
+				out.cssDirectStatusPill = FormatDirectCssStatusPill(
+					g_directPeerConnected, g_directOpponentName, g_activeConnectCode);
+			}
 
 			// Milestone 3: QuickChat wheel state & recent chat feed
 			std::string sentQc;
@@ -1503,6 +1510,7 @@ namespace Smash4Online
 				{
 					out.recentChatLines = std::move(cv.recentLines);
 					out.chatSerial = cv.serial;
+					out.chatGroupNumber = cv.groupNumber;
 					out.chatLastMessageMs = cv.lastMessageMs;
 					out.chatIsRoom = cv.isRoom || out.inRoomMode;
 					out.chatIsSpectate = !out.spectateLine.empty();
@@ -1789,6 +1797,33 @@ namespace Smash4Online
 		g_chatCacheDirty.store(true, std::memory_order_release);
 		g_chatHasLinesOrActive.store(true, std::memory_order_release);
 		return true;
+	}
+
+	bool ReportChatUser(const std::string& uid, const std::string& reason)
+	{
+		if (uid.empty() || !BrawlOnlineCore::IsAvailable())
+			return false;
+		EnsureBrawlOnlineCoreInit();
+		const bool ok = BrawlOnlineCore::ChatReport(uid, reason);
+		g_chatCacheDirty.store(true, std::memory_order_release);
+		return ok;
+	}
+
+	void SetChatUserHidden(const std::string& uid, bool hidden)
+	{
+		if (uid.empty() || !BrawlOnlineCore::IsAvailable())
+			return;
+		EnsureBrawlOnlineCoreInit();
+		BrawlOnlineCore::ChatSetHidden(uid, hidden);
+		g_chatCacheDirty.store(true, std::memory_order_release);
+	}
+
+	bool IsChatUserHidden(const std::string& uid)
+	{
+		if (uid.empty() || !BrawlOnlineCore::IsAvailable())
+			return false;
+		EnsureBrawlOnlineCoreInit();
+		return BrawlOnlineCore::ChatIsHidden(uid);
 	}
 
 	void SetChatForceOpen(bool open)

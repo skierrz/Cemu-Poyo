@@ -1,0 +1,420 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Compiled C++ verification suite for 4Glory invisible E2EE Chat (Monocypher 4),
+// ChatClient protocol state machine, and Direct CSS / Mockup 03 HUD helpers.
+
+#include "Cafe/Online/ForGlory/ForGloryChatClient.h"
+#include "Cafe/Online/ForGlory/ForGloryChatCrypto.h"
+#include "Cafe/Online/Smash4/Smash4Online.h"
+
+#include <picojson.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace
+{
+	namespace CC = ForGloryOnline::ChatCrypto;
+
+#define CRYPTO_CHECK(cond)                                                                         \
+	do                                                                                             \
+	{                                                                                              \
+		if (!(cond))                                                                               \
+		{                                                                                          \
+			std::fprintf(stderr, "CRYPTO_CHECK FAILED at %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+			std::exit(1);                                                                          \
+		}                                                                                          \
+	} while (0)
+
+	template <size_t N>
+	std::array<uint8_t, N> SeqBytes(uint8_t start)
+	{
+		std::array<uint8_t, N> out{};
+		for (size_t i = 0; i < N; ++i)
+			out[i] = static_cast<uint8_t>(start + i);
+		return out;
+	}
+
+	// 1. Exact byte-for-byte known-answer test vector matching server/crates/common/src/chat.rs
+	//    and app/src/social/crypto.ts with sm4shnet-chat-{kx,key,msg,box}-v1 domain separation.
+	void TestRustKnownAnswerVector()
+	{
+		const CC::Key32 senderSeed = SeqBytes<32>(0x00);
+		const CC::Key32 recipSeed = SeqBytes<32>(0x20);
+		const CC::Key32 senderKxSec = SeqBytes<32>(0x40);
+		const CC::Key32 recipKxSec = SeqBytes<32>(0x60);
+		const CC::Nonce24 nonce = SeqBytes<24>(0x80);
+
+		const std::string group = "room-KFQB-12";
+		const std::string from = "11111111-1111-4111-8111-111111111111";
+		const std::string to = "22222222-2222-4222-8222-222222222222";
+		constexpr uint64_t seq = 1u;
+		const auto textBytes = CC::FromHex("68656c6c6f20efbd97efbd8fefbd92efbd8cefbd8420e381ade38193", 64u);
+		CRYPTO_CHECK(textBytes.has_value() && textBytes->size() == 28u);
+		const std::string text(reinterpret_cast<const char*>(textBytes->data()), textBytes->size());
+
+		const CC::Identity senderId(senderSeed);
+		const CC::Identity recipId(recipSeed);
+		const CC::GroupKey senderKx = CC::GroupKeyFromSecret(senderKxSec);
+		const CC::GroupKey recipKx = CC::GroupKeyFromSecret(recipKxSec);
+
+		CRYPTO_CHECK(CC::ToHex(senderId.PublicKey()) ==
+			"03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8");
+		CRYPTO_CHECK(CC::ToHex(recipId.PublicKey()) ==
+			"29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7");
+		CRYPTO_CHECK(CC::ToHex(senderKx.publicKey) ==
+			"79a631eede1bf9c98f12032cdeadd0e7a079398fc786b88cc846ec89af85a51a");
+		CRYPTO_CHECK(CC::ToHex(recipKx.publicKey) ==
+			"675dd574ed7789310b3d2e7681f3790b466c773b1521fecf36577958371ea52f");
+
+		const auto kxMsg = CC::KxSigMessage(group, senderKx.publicKey);
+		const CC::Sig64 kxSig = senderId.Sign(kxMsg);
+		CRYPTO_CHECK(CC::ToHex(kxSig) ==
+			"3dce4040e4f194518ff9af78290bd8057675c9b8a95606dcf693677f1364488fda472d7e27b1309194edc2779a2d94e877be1c94a337f47251ab2b235217810a");
+		CRYPTO_CHECK(CC::Verify(senderId.PublicKey(), kxSig, kxMsg));
+
+		const auto pairSender = CC::PairKey(senderKx, recipKx.publicKey, group);
+		const auto pairRecip = CC::PairKey(recipKx, senderKx.publicKey, group);
+		CRYPTO_CHECK(pairSender.has_value() && pairRecip.has_value());
+		CRYPTO_CHECK(*pairSender == *pairRecip);
+		CRYPTO_CHECK(CC::ToHex(*pairSender) ==
+			"4d491492e65a5f7536c3646310a26d1d661ff871a8eaa07dfafda80741c13a25");
+
+		const auto msgSigInput = CC::MessageSigMessage(group, from, seq, text);
+		const CC::Sig64 msgSig = senderId.Sign(msgSigInput);
+		CRYPTO_CHECK(CC::ToHex(msgSig) ==
+			"be9b00dae1db1472b1a86c1d9e16680c6cc65ef379b9099c56c25aa72b42b5abc2c839a321c4ae7f17805a6d5627d2ad1f2bb9b3f17ca624433dacf965072209");
+		CRYPTO_CHECK(CC::Verify(senderId.PublicKey(), msgSig, msgSigInput));
+
+		const auto plaintext = CC::EncodePlaintext(seq, msgSig, text);
+		CRYPTO_CHECK(CC::ToHex(plaintext) ==
+			"010100000000000000be9b00dae1db1472b1a86c1d9e16680c6cc65ef379b9099c56c25aa72b42b5abc2c839a321c4ae7f17805a6d5627d2ad1f2bb9b3f17ca624433dacf96507220968656c6c6f20efbd97efbd8fefbd92efbd8cefbd8420e381ade38193");
+
+		const auto aad = CC::AssociatedData(group, from, to);
+		CRYPTO_CHECK(CC::ToHex(aad) ==
+			"736d3473686e65742d636861742d626f782d763100726f6f6d2d4b4651422d31320031313131313131312d313131312d343131312d383131312d3131313131313131313131310032323232323232322d323232322d343232322d383232322d323232323232323232323232");
+
+		const auto box = CC::Seal(*pairSender, nonce, aad, plaintext);
+		CRYPTO_CHECK(CC::ToHex(box) ==
+			"808182838485868788898a8b8c8d8e8f9091929394959697093c843dc5bf13bb610f7fd6d2a12c67e2e340e3efea40e8b1019db27b54cbe0bb04fa555450a91af89b6d54cbe364259dd843c83ad8189947cd098216851db208c613a1e02712593ffc26bd8c3ca9c1a930960b003201cf0ae44730d6c8bc0fae9e01ac6d436dd7a4e49fda324da561fb62a7e720");
+
+		const auto opened = CC::Open(*pairRecip, aad, box);
+		CRYPTO_CHECK(opened.has_value() && *opened == plaintext);
+		const auto decoded = CC::DecodePlaintext(*opened);
+		CRYPTO_CHECK(decoded.has_value());
+		CRYPTO_CHECK(decoded->seq == seq);
+		CRYPTO_CHECK(decoded->signature == msgSig);
+		CRYPTO_CHECK(decoded->text == text);
+
+		std::printf("[PASS] TestRustKnownAnswerVector\n");
+	}
+
+	// 2. Tamper rejection, weak-key rejection, and bounds checking.
+	void TestTamperAndWeakKeyRejection()
+	{
+		const CC::Identity senderId(CC::RandomKey32());
+		const CC::GroupKey a = CC::NewGroupKey();
+		const CC::GroupKey b = CC::NewGroupKey();
+		const std::string group = "mode.direct-test-1";
+		const std::string from = "11111111-1111-4111-8111-111111111111";
+		const std::string to = "22222222-2222-4222-8222-222222222222";
+
+		// Low-order all-zero X25519 peer public key must be rejected.
+		const CC::Key32 zeroKey{};
+		CRYPTO_CHECK(!CC::PairKey(a, zeroKey, group).has_value());
+
+		const auto keyA = CC::PairKey(a, b.publicKey, group);
+		const auto keyB = CC::PairKey(b, a.publicKey, group);
+		CRYPTO_CHECK(keyA.has_value() && keyB.has_value() && *keyA == *keyB);
+
+		const auto sig = senderId.Sign(CC::MessageSigMessage(group, from, 7u, "good games"));
+		const auto pt = CC::EncodePlaintext(7u, sig, "good games");
+		const auto aad = CC::AssociatedData(group, from, to);
+		const auto box = CC::Seal(*keyA, CC::RandomNonce(), aad, pt);
+		CRYPTO_CHECK(CC::Open(*keyB, aad, box).has_value());
+
+		// Flip 1 bit in nonce, MAC, and ciphertext: all must fail authentication.
+		for (size_t idx : { size_t(0), size_t(24), size_t(40), box.size() - 1u })
+		{
+			auto tampered = box;
+			tampered[idx] ^= 0x01u;
+			CRYPTO_CHECK(!CC::Open(*keyB, aad, tampered).has_value());
+		}
+
+		// Wrong AAD (wrong group / sender / recipient) must fail authentication.
+		CRYPTO_CHECK(!CC::Open(*keyB, CC::AssociatedData("room-OTHER-1", from, to), box).has_value());
+		CRYPTO_CHECK(!CC::Open(*keyB, CC::AssociatedData(group, to, from), box).has_value());
+
+		// Wrong plaintext version / empty text / oversized text must fail DecodePlaintext.
+		auto badVer = pt;
+		badVer[0] = 2u;
+		CRYPTO_CHECK(!CC::DecodePlaintext(badVer).has_value());
+		CRYPTO_CHECK(!CC::DecodePlaintext(CC::EncodePlaintext(1u, sig, "")).has_value());
+		CRYPTO_CHECK(!CC::DecodePlaintext(CC::EncodePlaintext(1u, sig, std::string(CC::kMaxTextBytes + 1u, 'a'))).has_value());
+
+		// Tampered Ed25519 signature must fail verification.
+		auto badSig = sig;
+		badSig[0] ^= 0x80u;
+		CRYPTO_CHECK(!CC::Verify(senderId.PublicKey(), badSig, CC::MessageSigMessage(group, from, 7u, "good games")));
+		CRYPTO_CHECK(!CC::Verify(senderId.PublicKey(), sig, CC::MessageSigMessage(group, from, 8u, "good games")));
+		CRYPTO_CHECK(!CC::Verify(senderId.PublicKey(), sig, CC::MessageSigMessage(group, from, 7u, "bad games")));
+
+		std::printf("[PASS] TestTamperAndWeakKeyRejection\n");
+	}
+
+	// 3. Full two-peer invisible E2EE ChatClient workflow:
+	//    chat-identity.key persistence, hello chatKey, chat-group + signed chat-key fanout,
+	//    XChaCha20-Poly1305 pairwise send/recv, replay drop, Ed25519 chat-report verification,
+	//    chat-hidden.json atomic persistence, and reconnect chat-rejoin.
+	void TestTwoPeerChatClientProtocolAndReport()
+	{
+		const auto rootTmp = std::filesystem::temp_directory_path() / "forglory_chat_crypto_test";
+		const auto dirA = rootTmp / "alice";
+		const auto dirB = rootTmp / "bob";
+		std::error_code ec;
+		std::filesystem::remove_all(rootTmp, ec);
+		std::filesystem::create_directories(dirA, ec);
+		std::filesystem::create_directories(dirB, ec);
+
+		const std::string uidA = "11111111-1111-4111-8111-111111111111";
+		const std::string uidB = "22222222-2222-4222-8222-222222222222";
+		const std::string group = "room-GLRY-42";
+
+		ForGloryOnline::ChatClient alice;
+		ForGloryOnline::ChatClient bob;
+		alice.ResetForTesting(dirA, uidA);
+		bob.ResetForTesting(dirB, uidB);
+
+		const std::string keyA1 = alice.IdentityPublicKeyHex();
+		const std::string keyB1 = bob.IdentityPublicKeyHex();
+		CRYPTO_CHECK(keyA1.size() == 64u && keyB1.size() == 64u && keyA1 != keyB1);
+		CRYPTO_CHECK(std::filesystem::exists(dirA / "chat-identity.key"));
+
+		// Persistent identity key must reload identically across client restarts.
+		{
+			ForGloryOnline::ChatClient aliceReloaded;
+			aliceReloaded.ResetForTesting(dirA, uidA);
+			CRYPTO_CHECK(aliceReloaded.IdentityPublicKeyHex() == keyA1);
+		}
+
+		// Hello JSON includes chatKey + user.uid + user.playKey.
+		alice.Configure(dirA, uidA, "pk_alice_test", "https://4glory.gg", "0.3.11", /*startTransport=*/false);
+		bob.Configure(dirB, uidB, "pk_bob_test", "https://4glory.gg", "0.3.11", /*startTransport=*/false);
+		const std::string helloA = alice.BuildHelloJson();
+		picojson::value hv;
+		CRYPTO_CHECK(picojson::parse(hv, helloA).empty() && hv.is<picojson::object>());
+		const auto& ho = hv.get<picojson::object>();
+		CRYPTO_CHECK(ho.at("type").get<std::string>() == "hello");
+		CRYPTO_CHECK(ho.at("chatKey").get<std::string>() == keyA1);
+
+		// Stream hello ack stores connToken.
+		CRYPTO_CHECK(alice.OnServerMessage(
+			R"({"type":"chat-hello-ok","connId":1,"connToken":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","uid":"11111111-1111-4111-8111-111111111111","chatEnabled":true})"));
+		CRYPTO_CHECK(alice.GetConnTokenForTest().size() == 64u);
+		CRYPTO_CHECK(bob.OnServerMessage(
+			R"({"type":"chat-hello-ok","connId":2,"connToken":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","uid":"22222222-2222-4222-8222-222222222222","chatEnabled":true})"));
+
+		auto makeGroupJson = [&](const std::string& you,
+		                         const std::string& kxA, const std::string& sigA,
+		                         const std::string& kxB, const std::string& sigB) {
+			picojson::object mA, mB;
+			mA["uid"] = picojson::value(uidA);
+			mA["displayName"] = picojson::value("Alice");
+			mA["connectCode"] = picojson::value("ALIC#1");
+			mA["idKey"] = picojson::value(keyA1);
+			mA["kx"] = kxA.empty() ? picojson::value() : picojson::value(kxA);
+			mA["kxSig"] = sigA.empty() ? picojson::value() : picojson::value(sigA);
+
+			mB["uid"] = picojson::value(uidB);
+			mB["displayName"] = picojson::value("Bob");
+			mB["connectCode"] = picojson::value("BOB#2");
+			mB["idKey"] = picojson::value(keyB1);
+			mB["kx"] = kxB.empty() ? picojson::value() : picojson::value(kxB);
+			mB["kxSig"] = sigB.empty() ? picojson::value() : picojson::value(sigB);
+
+			picojson::array members{ picojson::value(mA), picojson::value(mB) };
+			picojson::object g;
+			g["type"] = picojson::value("chat-group");
+			g["group"] = picojson::value(group);
+			g["kind"] = picojson::value("room");
+			g["you"] = picojson::value(you);
+			g["members"] = picojson::value(members);
+			return picojson::value(g).serialize();
+		};
+
+		// Step 1: Server sends initial chat-group with null kx; both clients publish signed chat-key.
+		CRYPTO_CHECK(alice.OnServerMessage(makeGroupJson(uidA, "", "", "", "")));
+		CRYPTO_CHECK(bob.OnServerMessage(makeGroupJson(uidB, "", "", "", "")));
+		const auto outA1 = alice.TakeOutbox();
+		const auto outB1 = bob.TakeOutbox();
+		CRYPTO_CHECK(outA1.size() == 1u && outB1.size() == 1u);
+
+		picojson::value kvA, kvB;
+		CRYPTO_CHECK(picojson::parse(kvA, outA1[0]).empty() && picojson::parse(kvB, outB1[0]).empty());
+		const std::string kxA = kvA.get<picojson::object>().at("kx").get<std::string>();
+		const std::string sigA = kvA.get<picojson::object>().at("sig").get<std::string>();
+		const std::string kxB = kvB.get<picojson::object>().at("kx").get<std::string>();
+		const std::string sigB = kvB.get<picojson::object>().at("sig").get<std::string>();
+		CRYPTO_CHECK(kxA.size() == 64u && sigA.size() == 128u && kxB.size() == 64u && sigB.size() == 128u);
+
+		// Step 2: Server fans out both signed group keys.
+		CRYPTO_CHECK(alice.OnServerMessage(makeGroupJson(uidA, kxA, sigA, kxB, sigB)));
+		CRYPTO_CHECK(bob.OnServerMessage(makeGroupJson(uidB, kxA, sigA, kxB, sigB)));
+		CRYPTO_CHECK(alice.TakeOutbox().empty());
+		CRYPTO_CHECK(bob.TakeOutbox().empty());
+
+		// Step 3: Alice sends an encrypted message -> server relays Bob's box -> Bob decrypts & verifies.
+		CRYPTO_CHECK(alice.Send("ggs well played!") == ForGloryOnline::ChatClient::SendResult::Sent);
+		const auto sendBatch = alice.TakeOutbox();
+		CRYPTO_CHECK(sendBatch.size() == 1u);
+		picojson::value sv;
+		CRYPTO_CHECK(picojson::parse(sv, sendBatch[0]).empty());
+		const auto& so = sv.get<picojson::object>();
+		CRYPTO_CHECK(so.at("type").get<std::string>() == "chat-send");
+		const std::string boxForBob = so.at("boxes").get<picojson::object>().at(uidB).get<std::string>();
+		CRYPTO_CHECK(boxForBob.size() >= 2u * CC::kMinBoxBytes && boxForBob.size() <= 2u * CC::kMaxBoxBytes);
+
+		picojson::object relay;
+		relay["type"] = picojson::value("chat-msg");
+		relay["group"] = picojson::value(group);
+		relay["from"] = picojson::value(uidA);
+		relay["box"] = picojson::value(boxForBob);
+		const std::string relayJson = picojson::value(relay).serialize();
+
+		CRYPTO_CHECK(bob.OnServerMessage(relayJson));
+		bool changed = false;
+		const auto bobView = bob.GetView(0u, changed);
+		CRYPTO_CHECK(changed && bobView.active && bobView.isRoom && bobView.code == "GLRY");
+		CRYPTO_CHECK(bobView.recentLines.size() == 1u);
+		CRYPTO_CHECK(bobView.recentLines[0].uid == uidA);
+		CRYPTO_CHECK(bobView.recentLines[0].sender == "Alice");
+		CRYPTO_CHECK(bobView.recentLines[0].text == "ggs well played!");
+
+		// Replay of identical seq must be dropped.
+		CRYPTO_CHECK(bob.OnServerMessage(relayJson));
+		CRYPTO_CHECK(bob.GetCounters().dropReplay == 1u);
+		CRYPTO_CHECK(bob.GetView(0u, changed).recentLines.size() == 1u);
+
+		// Step 4: Bob right-clicks Report on Alice -> produces verifiable Ed25519 chat-report!
+		CRYPTO_CHECK(bob.Report(uidA, "test report"));
+		const auto reportBatch = bob.TakeOutbox();
+		CRYPTO_CHECK(reportBatch.size() == 1u);
+		picojson::value rv;
+		CRYPTO_CHECK(picojson::parse(rv, reportBatch[0]).empty());
+		const auto& ro = rv.get<picojson::object>();
+		CRYPTO_CHECK(ro.at("type").get<std::string>() == "chat-report");
+		CRYPTO_CHECK(ro.at("group").get<std::string>() == group);
+		CRYPTO_CHECK(ro.at("from").get<std::string>() == uidA);
+		const auto& rMsgs = ro.at("messages").get<picojson::array>();
+		CRYPTO_CHECK(rMsgs.size() == 1u);
+		const auto& rm0 = rMsgs[0].get<picojson::object>();
+		const uint64_t rSeq = static_cast<uint64_t>(rm0.at("seq").get<double>());
+		const std::string rText = rm0.at("text").get<std::string>();
+		const auto rSig = CC::FromHexFixed<64>(rm0.at("sig").get<std::string>());
+		const auto idKeyA = CC::FromHexFixed<32>(keyA1);
+		CRYPTO_CHECK(rSeq == 1u && rText == "ggs well played!" && rSig.has_value() && idKeyA.has_value());
+		CRYPTO_CHECK(CC::Verify(*idKeyA, *rSig, CC::MessageSigMessage(group, uidA, rSeq, rText)));
+
+		// Step 5: Ignore list atomic persistence in chat-hidden.json.
+		CRYPTO_CHECK(!bob.IsHidden(uidA));
+		bob.SetHidden(uidA, true);
+		CRYPTO_CHECK(bob.IsHidden(uidA));
+		CRYPTO_CHECK(std::filesystem::exists(dirB / "chat-hidden.json"));
+		{
+			ForGloryOnline::ChatClient bobReloaded;
+			bobReloaded.ResetForTesting(dirB, uidB);
+			CRYPTO_CHECK(bobReloaded.IsHidden(uidA));
+		}
+		bob.SetHidden(uidA, false);
+		CRYPTO_CHECK(!bob.IsHidden(uidA));
+
+		// Step 6: Match group reconnect -> chat-rejoin emitted automatically on hello-ok.
+		picojson::object mg;
+		mg["type"] = picojson::value("chat-group");
+		mg["group"] = picojson::value("mode.direct-2026-12-25-abc");
+		mg["kind"] = picojson::value("match");
+		mg["you"] = picojson::value(uidA);
+		picojson::object mmA, mmB;
+		mmA["uid"] = picojson::value(uidA);
+		mmA["displayName"] = picojson::value("Alice");
+		mmA["connectCode"] = picojson::value("ALIC#1");
+		mmA["idKey"] = picojson::value(keyA1);
+		mmB["uid"] = picojson::value(uidB);
+		mmB["displayName"] = picojson::value("Bob");
+		mmB["connectCode"] = picojson::value("BOB#2");
+		mmB["idKey"] = picojson::value(keyB1);
+		mg["members"] = picojson::value(picojson::array{ picojson::value(mmA), picojson::value(mmB) });
+		CRYPTO_CHECK(alice.OnServerMessage(picojson::value(mg).serialize()));
+		(void)alice.TakeOutbox();
+		alice.OnConnectionLost();
+		CRYPTO_CHECK(alice.OnServerMessage(
+			R"({"type":"chat-hello-ok","connId":3,"connToken":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","uid":"11111111-1111-4111-8111-111111111111","chatEnabled":true})"));
+		const auto rejoinBatch = alice.TakeOutbox();
+		CRYPTO_CHECK(rejoinBatch.size() == 1u);
+		picojson::value rjv;
+		CRYPTO_CHECK(picojson::parse(rjv, rejoinBatch[0]).empty());
+		CRYPTO_CHECK(rjv.get<picojson::object>().at("type").get<std::string>() == "chat-rejoin");
+		CRYPTO_CHECK(rjv.get<picojson::object>().at("group").get<std::string>() == "mode.direct-2026-12-25-abc");
+
+		alice.Shutdown();
+		bob.Shutdown();
+		std::filesystem::remove_all(rootTmp, ec);
+		std::printf("[PASS] TestTwoPeerChatClientProtocolAndReport\n");
+	}
+
+	// 4. Direct CSS chrome & Mockup 03 Z cue helpers (including hostile float safety).
+	void TestDirectCssChromeAndMockup03Helpers()
+	{
+		// Explicit "vs <PEER_CODE>" under "Code: <SELF_CODE>" on Direct CSS.
+		CRYPTO_CHECK(Smash4Online::FormatDirectCssHeaderLine2(false, "", "LOC#2") == "vs LOC#2");
+		CRYPTO_CHECK(Smash4Online::FormatDirectCssHeaderLine2(true, "Rival", "RIVL#9") == "vs Rival");
+		CRYPTO_CHECK(Smash4Online::FormatDirectCssHeaderLine2(true, "", "RIVL#9") == "vs RIVL#9");
+		CRYPTO_CHECK(Smash4Online::FormatDirectCssHeaderLine2(false, "", "") == "Direct Ready");
+
+		// High-contrast Direct status pill strings.
+		CRYPTO_CHECK(Smash4Online::FormatDirectCssStatusPill(false, "", "LOC#2") == "DIRECT: LOC#2 - START");
+		CRYPTO_CHECK(Smash4Online::FormatDirectCssStatusPill(true, "Rival", "RIVL#9") == "PLAYING: Rival - START");
+		CRYPTO_CHECK(Smash4Online::FormatDirectCssStatusPill(false, "", "").empty());
+
+		// Lean Tap Z: Color / Hold Z: Disconnect cues (zero stray space before colon; GC vs Pro/GamePad).
+		CRYPTO_CHECK(std::strcmp(Smash4Online::CssTapZColorHintText(true), "Tap Z: Color") == 0);
+		CRYPTO_CHECK(std::strcmp(Smash4Online::CssTapZColorHintText(false), "Tap ZR: Color") == 0);
+		CRYPTO_CHECK(std::strcmp(Smash4Online::CssHoldZHintText(true), "Hold Z: Disconnect") == 0);
+		CRYPTO_CHECK(std::strcmp(Smash4Online::CssHoldZHintText(false), "Hold ZR: Disconnect") == 0);
+		CRYPTO_CHECK(std::strcmp(Smash4Online::CssDirectZCombinedHintText(true),
+			"Tap Z: Color  |  Hold Z: Disconnect") == 0);
+		CRYPTO_CHECK(std::strcmp(Smash4Online::CssDirectZCombinedHintText(false),
+			"Tap ZR: Color  |  Hold ZR: Disconnect") == 0);
+
+		// Mockup 03 hold-bar fill: suppressed during short-tap (< 12/48), smoothly 0..1 across 12..48, hostile-float safe.
+		CRYPTO_CHECK(Smash4Online::ComputeCssHoldZBarFill(0.0f) == 0.0f);
+		CRYPTO_CHECK(Smash4Online::ComputeCssHoldZBarFill(11.0f / 48.0f) == 0.0f);
+		CRYPTO_CHECK(Smash4Online::ComputeCssHoldZBarFill(12.0f / 48.0f) == 0.0f);
+		const float midFill = Smash4Online::ComputeCssHoldZBarFill(30.0f / 48.0f);
+		CRYPTO_CHECK(std::fabs(midFill - 0.5f) < 0.001f);
+		CRYPTO_CHECK(Smash4Online::ComputeCssHoldZBarFill(1.0f) == 1.0f);
+		CRYPTO_CHECK(Smash4Online::ComputeCssHoldZBarFill(std::numeric_limits<float>::quiet_NaN()) == 0.0f);
+		CRYPTO_CHECK(Smash4Online::ComputeCssHoldZBarFill(-std::numeric_limits<float>::infinity()) == 0.0f);
+		CRYPTO_CHECK(Smash4Online::ComputeCssHoldZBarFill(std::numeric_limits<float>::infinity()) == 1.0f);
+
+		std::printf("[PASS] TestDirectCssChromeAndMockup03Helpers\n");
+	}
+} // namespace
+
+int main()
+{
+	TestRustKnownAnswerVector();
+	TestTamperAndWeakKeyRejection();
+	TestTwoPeerChatClientProtocolAndReport();
+	TestDirectCssChromeAndMockup03Helpers();
+	std::printf("ALL ForGloryChatCrypto TESTS PASSED (4/4)\n");
+	return 0;
+}

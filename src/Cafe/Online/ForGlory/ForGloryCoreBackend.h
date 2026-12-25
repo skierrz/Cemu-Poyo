@@ -271,6 +271,10 @@ namespace ForGloryOnline::CoreBackend
 	BrawlOnlineCore::ChatViewSnapshot ChatGetView(uint64_t knownSerial, bool& changedOut);
 	void ChatAddNotice(const std::string& text);
 	void ChatLeaveMatchGroup();
+	bool ChatReport(const std::string& uid, const std::string& reason = {});
+	void ChatSetHidden(const std::string& uid, bool hidden);
+	bool ChatIsHidden(const std::string& uid);
+	std::string ChatIdentityPublicKeyHex();
 
 	// Disable-chat peer signaling & grey system-message feedback ("<OpponentName> has chat disabled").
 	inline constexpr uint8_t kSetupActionChatDisabled = 0x52u;

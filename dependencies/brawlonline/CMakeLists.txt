@@ -51,6 +51,22 @@ add_library(brawlonline_picojson STATIC
 target_include_directories(brawlonline_picojson PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/picojson)
 add_library(brawlonline::picojson ALIAS brawlonline_picojson)
 
+# Monocypher 4.0.2 (https://monocypher.org): Ed25519, X25519, BLAKE2b, XChaCha20-Poly1305 for E2EE chat.
+add_library(brawlonline_monocypher STATIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/monocypher/monocypher.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/monocypher/monocypher.h
+  ${CMAKE_CURRENT_SOURCE_DIR}/monocypher/monocypher-ed25519.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/monocypher/monocypher-ed25519.h
+)
+target_include_directories(brawlonline_monocypher PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/monocypher)
+if(MSVC)
+  target_compile_options(brawlonline_monocypher PRIVATE /W0)
+  set_property(TARGET brawlonline_monocypher PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+else()
+  target_compile_options(brawlonline_monocypher PRIVATE -w)
+endif()
+add_library(brawlonline::monocypher ALIAS brawlonline_monocypher)
+
 # Optional/vendored brawl_online_core_standalone (shares mm/ticket/Ranked/Rooms/GameSetup stack).
 set(CEMU_BRAWL_ONLINE_ROOT "" CACHE PATH "Path to brawlonline.net checkout or vendored core_vendor")
 set(_bo_root "")

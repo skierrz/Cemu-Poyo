@@ -1,4 +1,5 @@
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+#include "Cafe/Online/ForGlory/ForGloryChatClient.h"
 #include "smash4_online/mii_sync.h"
 #include "smash4_online/spectate_stream.h"
 
@@ -1603,6 +1604,8 @@ namespace ForGloryOnline::CoreBackend
 	void SetLocalChatDisabled(bool disabled) noexcept
 	{
 		Detail::g_localChatDisabled.store(disabled, std::memory_order_release);
+		if (disabled)
+			ForGloryOnline::GlobalChatClient().Shutdown();
 	}
 
 	bool IsLocalChatDisabled() noexcept
@@ -1674,9 +1677,44 @@ namespace ForGloryOnline::CoreBackend
 
 	bool ChatSend(const std::string& text)
 	{
-		std::lock_guard lk(Detail::g_mtx);
 		if (text.empty())
 			return false;
+
+		auto& chat = ForGloryOnline::GlobalChatClient();
+		if (chat.HasActiveGroup())
+		{
+			const auto res = chat.Send(text);
+			if (res == ForGloryOnline::ChatClient::SendResult::Sent)
+			{
+				// Append grey "<Opponent> has chat disabled" notice if any connected peer signaled chat disabled.
+				std::vector<std::string> notices;
+				{
+					std::lock_guard lk(Detail::g_mtx);
+					for (size_t i = 0; i < Detail::g_peerChatDisabledSlot.size(); ++i)
+					{
+						if (!Detail::g_peerChatDisabledSlot[i])
+							continue;
+						std::string oppName = Detail::g_peerChatDisabledName[i];
+						if (oppName.empty() && Detail::g_room.inRoom && i < Detail::g_room.slots.size() &&
+						    Detail::g_room.slots[i].occupied)
+						{
+							oppName = Detail::g_room.slots[i].name;
+						}
+						notices.push_back(FormatPeerChatDisabledNotice(oppName, /*rankedBlindActive=*/false));
+					}
+				}
+				for (const auto& n : notices)
+					chat.AddNotice(n);
+				return true;
+			}
+			if (res == ForGloryOnline::ChatClient::SendResult::NoReaders)
+				chat.AddNotice("Nobody can read chat yet.");
+			else if (res == ForGloryOnline::ChatClient::SendResult::TooFast)
+				chat.AddNotice("You're sending messages too fast.");
+			return false;
+		}
+
+		std::lock_guard lk(Detail::g_mtx);
 		BrawlOnlineCore::ChatMessageView m{};
 		m.id = Detail::g_nextChatMsgId++;
 		m.kind = 1u;
@@ -1734,6 +1772,10 @@ namespace ForGloryOnline::CoreBackend
 
 	BrawlOnlineCore::ChatViewSnapshot ChatGetView(uint64_t knownSerial, bool& changedOut)
 	{
+		auto& chat = ForGloryOnline::GlobalChatClient();
+		if (chat.HasActiveGroup())
+			return chat.GetView(knownSerial, changedOut);
+
 		std::lock_guard lk(Detail::g_mtx);
 		changedOut = (Detail::g_chatSerial != knownSerial);
 		BrawlOnlineCore::ChatViewSnapshot snap{};
@@ -1780,9 +1822,15 @@ namespace ForGloryOnline::CoreBackend
 
 	void ChatAddNotice(const std::string& text)
 	{
-		std::lock_guard lk(Detail::g_mtx);
 		if (text.empty())
 			return;
+		auto& chat = ForGloryOnline::GlobalChatClient();
+		if (chat.HasActiveGroup())
+		{
+			chat.AddNotice(text);
+			return;
+		}
+		std::lock_guard lk(Detail::g_mtx);
 		BrawlOnlineCore::ChatMessageView m{};
 		m.id = Detail::g_nextChatMsgId++;
 		m.kind = 2u;
@@ -1796,12 +1844,33 @@ namespace ForGloryOnline::CoreBackend
 
 	void ChatLeaveMatchGroup()
 	{
+		ForGloryOnline::GlobalChatClient().LeaveMatchGroup();
 		std::lock_guard lk(Detail::g_mtx);
 		Detail::g_peerChatDisabledSlot.fill(false);
 		Detail::g_peerChatDisabledName.fill({});
 		Detail::g_chatLines.clear();
 		Detail::g_chatLastMessageMs = 0u;
 		++Detail::g_chatSerial;
+	}
+
+	bool ChatReport(const std::string& uid, const std::string& reason)
+	{
+		return ForGloryOnline::GlobalChatClient().Report(uid, reason);
+	}
+
+	void ChatSetHidden(const std::string& uid, bool hidden)
+	{
+		ForGloryOnline::GlobalChatClient().SetHidden(uid, hidden);
+	}
+
+	bool ChatIsHidden(const std::string& uid)
+	{
+		return ForGloryOnline::GlobalChatClient().IsHidden(uid);
+	}
+
+	std::string ChatIdentityPublicKeyHex()
+	{
+		return ForGloryOnline::GlobalChatClient().IdentityPublicKeyHex();
 	}
 
 	void QuickChatSetOnCss(bool onCss)

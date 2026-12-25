@@ -1,5 +1,6 @@
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
 #include "Cafe/Online/ForGlory/CoreBackendNatTraversal.h"
+#include "Cafe/Online/ForGlory/ForGloryChatClient.h"
 #include "smash4_online/plugins/mod_ruleset_plugin.h"
 
 #include <picojson.h>
@@ -2013,7 +2014,7 @@ namespace ForGloryOnline::CoreBackend
 			std::lock_guard cbLk(Detail::g_cbMtx);
 			Detail::g_callbacks = std::move(callbacks);
 		}
-		std::lock_guard lk(Detail::g_mtx);
+		std::unique_lock lk(Detail::g_mtx);
 		Detail::g_onlineDir = onlineDir.empty() ? std::filesystem::path{} : std::filesystem::path(onlineDir);
 		Detail::g_mmHost = Detail::kDefaultMmHost;
 		Detail::g_mmPort = Detail::kDefaultMmPort;
@@ -2164,10 +2165,41 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_initialized = true;
 		Detail::TickPresenceHeartbeatLocked(true);
 		Detail::WriteGameStatusLocked(true);
+
+		// Configure invisible E2EE chat client (loads/creates chat-identity.key + chat-hidden.json,
+		// opens persistent WinHTTP NDJSON stream to {base}/v1/chat/stream when online credentials exist).
+		std::string chatBaseUrl;
+		bool explicitChatApi = false;
+		if (const char* chatEnv = Detail::LookupEnv4Glory("CHAT_API"); chatEnv && chatEnv[0])
+		{
+			chatBaseUrl = Detail::TrimAscii(chatEnv);
+			explicitChatApi = true;
+		}
+		else
+		{
+			chatBaseUrl = Detail::TrimAscii(Detail::g_accountsUrl);
+		}
+		const bool mmIsLoopback =
+			(Detail::g_mmHost == "127.0.0.1" || Detail::g_mmHost == "::1" || Detail::g_mmHost == "localhost");
+		const bool chatUrlIsLoopback =
+			(chatBaseUrl.rfind("http://127.0.0.1", 0) == 0 ||
+			 chatBaseUrl.rfind("http://localhost", 0) == 0 ||
+			 chatBaseUrl.rfind("http://[::1]", 0) == 0);
+		const bool chatDisabledEnv = Detail::ParseEnvBool4Glory("DISABLE_CHAT", false);
+		const bool chatStreamDisabledEnv = Detail::ParseEnvBool4Glory("CHAT_STREAM_DISABLE", false);
+		const bool startChatTransport = !chatDisabledEnv && !chatStreamDisabledEnv && !IsLocalChatDisabled() &&
+			(explicitChatApi || !mmIsLoopback || chatUrlIsLoopback);
+		const std::filesystem::path chatOnlineDir = Detail::g_onlineDir;
+		const std::string chatUid = Detail::g_userIdentity.uid_str;
+		const std::string chatPlayKey = Detail::g_userIdentity.play_key;
+		lk.unlock();
+		ForGloryOnline::GlobalChatClient().Configure(
+			chatOnlineDir, chatUid, chatPlayKey, chatBaseUrl, "0.3.11", startChatTransport);
 	}
 
 	void Shutdown()
 	{
+		ForGloryOnline::GlobalChatClient().Shutdown();
 		Detail::StopHttpWorker();
 		std::lock_guard lk(Detail::g_mtx);
 		if (Detail::g_initialized)

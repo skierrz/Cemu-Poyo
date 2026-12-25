@@ -1931,6 +1931,40 @@ namespace BrawlOnlineCore
 #endif
 	}
 
+	bool ChatReport(const std::string& uid, const std::string& reason)
+	{
+		FORGLORY_DELEGATE_RET(ChatReport, uid, reason);
+#ifdef CEMU_HAS_BRAWL_ONLINE_CORE
+		return Online::Chat::Report(uid, reason);
+#else
+		(void)uid;
+		(void)reason;
+		return false;
+#endif
+	}
+
+	void ChatSetHidden(const std::string& uid, bool hidden)
+	{
+		FORGLORY_DELEGATE_VOID(ChatSetHidden, uid, hidden);
+#ifdef CEMU_HAS_BRAWL_ONLINE_CORE
+		Online::Chat::SetHidden(uid, hidden);
+#else
+		(void)uid;
+		(void)hidden;
+#endif
+	}
+
+	bool ChatIsHidden(const std::string& uid)
+	{
+		FORGLORY_DELEGATE_RET(ChatIsHidden, uid);
+#ifdef CEMU_HAS_BRAWL_ONLINE_CORE
+		return Online::Chat::IsHidden(uid);
+#else
+		(void)uid;
+		return false;
+#endif
+	}
+
 	// ---- Milestone 3: QuickChat (Online::QuickChat) ----
 	void QuickChatSetOnCss(bool onCss)
 	{

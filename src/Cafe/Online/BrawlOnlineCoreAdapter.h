@@ -438,6 +438,7 @@ namespace BrawlOnlineCore
 	{
 		bool active = false;
 		bool isRoom = false;
+		uint64_t groupNumber = 0;
 		uint64_t serial = 0;
 		uint64_t lastMessageMs = 0;
 		std::string code;
@@ -451,6 +452,9 @@ namespace BrawlOnlineCore
 	ChatViewSnapshot ChatGetView(uint64_t knownSerial, bool& changedOut);
 	void ChatAddNotice(const std::string& text);
 	void ChatLeaveMatchGroup();
+	bool ChatReport(const std::string& uid, const std::string& reason = {});
+	void ChatSetHidden(const std::string& uid, bool hidden);
+	bool ChatIsHidden(const std::string& uid);
 
 	// ---- Milestone 3: QuickChat (Online::QuickChat) ----
 	struct QuickChatView

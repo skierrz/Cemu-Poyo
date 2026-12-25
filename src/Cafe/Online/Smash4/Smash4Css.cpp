@@ -777,15 +777,16 @@ namespace Smash4Online::Detail
 			}
 			else if (sm == BrawlOnlineCore::SearchMode::Direct)
 			{
-				bannerTxt = directConn ? ("PLAYING: " + directOpp + " - START")
-					: (!directCode.empty() ? ("DIRECT: " + directCode + " - START") : "PRESS START FOR CODE");
-				btn08Line2 = directConn ? directOpp
-					: (!directCode.empty() ? directCode : "Direct Ready");
+				const std::string directPill = FormatDirectCssStatusPill(directConn, directOpp, directCode);
+				// Blank the pale native MmelChara_57 text when Smash4OverlayUi draws the crisp
+				// high-contrast charcoal scrim pill for "DIRECT: <CODE> - START" over bright CSS skies.
+				bannerTxt = !directPill.empty() ? std::string{} : std::string("PRESS START FOR CODE");
+				btn08Line2 = FormatDirectCssHeaderLine2(directConn, directOpp, directCode);
 			}
 			else if (sm == BrawlOnlineCore::SearchMode::Unranked && pairedActive && !pairedOpp.empty())
 			{
 				bannerTxt = "PLAYING: " + pairedOpp + " - START";
-				btn08Line2 = pairedOpp;
+				btn08Line2 = "vs " + pairedOpp;
 			}
 			else
 			{

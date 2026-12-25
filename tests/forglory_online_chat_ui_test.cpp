@@ -32,10 +32,11 @@
 #include <string>
 #include <vector>
 
-// Stub for ForGloryOnlineChatUi.cpp's font cache lookup (falls back to default atlas font).
+// Stub for ForGloryOnlineChatUi.cpp's font cache lookup (configurable per test).
+static ImFont* g_stubPrecachedFont = nullptr;
 ImFont* ImGui_GetFont(float)
 {
-	return nullptr;
+	return g_stubPrecachedFont;
 }
 
 namespace
@@ -411,34 +412,102 @@ namespace
 		CHAT_CHECK(y0 >= 4.0f && y0 <= 7.0f);  // Clean 4-6px CSS top bezel margin
 		CHAT_CHECK(x1 > x0 && y1 > y0 && (y1 - y0) < 40.0f);
 
-		// In-match single-line BrawlOnline taskbar-chip layout: collapsed "> Chat (T)" sits cleanly
-		// to the RIGHT of the top-left Ping pill on the EXACT same top row!
+		// Locked 2026-12-23 top-left vertical stack: minimal Ping sits at top-left, and collapsed
+		// "> Chat (T)" sits cleanly BELOW Ping left-aligned (zero overlap!).
 		h.frame.onCss = false;
 		h.frame.inMatch = true;
 		const float pingH = ForGloryOnline::OnlineChatUi::ComputeTopLeftPingPillHeight(1080.0f, 1.0f);
 		const float chatOffset = ForGloryOnline::OnlineChatUi::ComputeTopLeftChatOffsetBelowPing(1080.0f, 1.0f);
 		CHAT_CHECK(pingH >= 18.0f && pingH < 36.0f);
 		CHAT_CHECK(chatOffset >= pingH + 7.0f);
-		const float pingRightX = 96.0f;
-		h.frame.topLeftBoxRightPx = pingRightX;
+		const float pingY0 = 8.0f;
+		const float pingY1 = pingY0 + pingH;
+		h.frame.topLeftBoxRightPx = 0.0f;
 		h.frame.topOffsetPx = chatOffset;
 		h.StepFrame();
 		h.StepFrame();
 		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
 		CHAT_CHECK(vis && collapsed);
-		CHAT_CHECK(x0 >= pingRightX + 7.0f && x0 <= pingRightX + 10.0f); // Directly beside Ping pill
-		CHAT_CHECK(y0 >= 7.0f && y0 <= 10.0f);                           // Same compact top-left row as Ping!
+		CHAT_CHECK(x0 >= 7.0f && x0 <= 9.0f);         // Left-aligned with top-left Ping box!
+		CHAT_CHECK(y0 >= pingY1 + 7.0f);              // Cleanly stacked BELOW Ping (zero overlap!)
+		CHAT_CHECK((y1 - y0) >= pingH - 2.0f && (y1 - y0) <= pingH + 3.0f); // Crisp matching height!
 
-		// Expanded Chat opens below the top-left Ping pill so Ping stays unobstructed.
+		// Expanded Chat also opens cleanly below the top-left Ping box so Ping stays unobstructed.
 		ForGloryOnline::OnlineChatUi::SetForceOpen(true);
 		h.StepFrame();
 		h.StepFrame();
 		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
 		CHAT_CHECK(vis && !collapsed);
-		CHAT_CHECK(x0 >= 0.0f && x1 > x0 + 100.0f && y0 >= chatOffset - 0.5f && y1 > y0 + 50.0f);
+		CHAT_CHECK(x0 >= 7.0f && x1 > x0 + 100.0f && y0 >= pingY1 + 7.0f && y1 > y0 + 50.0f);
 		CHAT_CHECK(x1 < 1920.0f * 0.45f);
 
 		std::printf("[PASS] TestBrawlOnlineFontScaleAndRenderedRect\n");
+	}
+
+	// Regression for Flow 27 R2 microscopic "> Chat (T)" bug:
+	// Frame 1 falls back to a large 28px Smash4Theme font before ImGui_GetFont(15) finishes precaching;
+	// Frame 2+ switches to the 15px precached font. Collapsed title-bar font size MUST match target
+	// ComputeChatFontPx() on BOTH Frame 1 and Frame 2+ at both 720p and 1080p (never stuck at 0.55x!).
+	void TestCollapsedTitleBarFontScalingAcrossFontSwap()
+	{
+		for (const auto& [resW, resH] : std::array<std::pair<float, float>, 2>{ { { 1280.0f, 720.0f }, { 1920.0f, 1080.0f } } })
+		{
+			Harness h;
+			ImGuiIO& io = ImGui::GetIO();
+			io.DisplaySize = ImVec2(resW, resH);
+			h.frame.safeW = resW;
+			h.frame.safeH = resH;
+			h.frame.scale = 1.0f;
+			h.frame.onCss = false;
+			h.frame.inMatch = true;
+			h.frame.topLeftBoxRightPx = 0.0f;
+			h.frame.topOffsetPx = ForGloryOnline::OnlineChatUi::ComputeTopLeftChatOffsetBelowPing(resH, 1.0f);
+
+			const float expectedPx = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(resH, 1.0f, 100);
+			ImFontConfig cfg28{};
+			cfg28.SizePixels = 28.0f;
+			ImFont* font28 = io.Fonts->AddFontDefault(&cfg28);
+			ImFontConfig cfgExact{};
+			cfgExact.SizePixels = std::round(expectedPx);
+			ImFont* fontExact = io.Fonts->AddFontDefault(&cfgExact);
+			unsigned char* pixels = nullptr;
+			int aw = 0, ah = 0;
+			io.Fonts->Build();
+			io.Fonts->GetTexDataAsRGBA32(&pixels, &aw, &ah);
+
+			// Frame 1: ImGui_GetFont returns nullptr -> falls back to 28px font.
+			g_stubPrecachedFont = nullptr;
+			h.frame.fallbackFont = font28;
+			h.StepFrame();
+			ImGuiWindow* win = h.ChatWindow();
+			CHAT_CHECK(win != nullptr && win->Collapsed);
+			CHAT_CHECK(std::fabs(win->FontWindowScale - 1.0f) < 0.001f);
+			CHAT_CHECK(std::fabs(font28->Scale - 1.0f) < 0.001f); // Scale cleanly restored after Display()!
+			bool vis = false, collapsed = false;
+			float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
+			CHAT_CHECK(vis && collapsed);
+			const float expectedH = expectedPx + 8.0f;
+			CHAT_CHECK(std::fabs((y1 - y0) - expectedH) < 2.0f);
+			CHAT_CHECK((x1 - x0) >= 65.0f);
+
+			// Frame 2+: ImGui_GetFont returns the exact precached font -> MUST NOT stay stuck at 0.55x!
+			g_stubPrecachedFont = fontExact;
+			h.StepFrame();
+			h.StepFrame();
+			CHAT_CHECK(win->Collapsed);
+			CHAT_CHECK(std::fabs(win->FontWindowScale - 1.0f) < 0.001f);
+			CHAT_CHECK(std::fabs(fontExact->Scale - 1.0f) < 0.001f);
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
+			CHAT_CHECK(vis && collapsed);
+			CHAT_CHECK(std::fabs((y1 - y0) - expectedH) < 2.0f);
+			CHAT_CHECK((x1 - x0) >= 65.0f);
+			const float pingY1 = 8.0f + ForGloryOnline::OnlineChatUi::ComputeTopLeftPingPillHeight(resH, 1.0f);
+			CHAT_CHECK(y0 >= pingY1 + 7.0f);
+
+			g_stubPrecachedFont = nullptr;
+		}
+		std::printf("[PASS] TestCollapsedTitleBarFontScalingAcrossFontSwap\n");
 	}
 
 	void TestPerSessionCollapsePersistenceUnreadBadgeAndDisableChat()
@@ -529,7 +598,8 @@ int main()
 	TestSimultaneousToggleAndProgrammaticOverride();
 	TestEscapeDuringRefocusWindow();
 	TestBrawlOnlineFontScaleAndRenderedRect();
+	TestCollapsedTitleBarFontScalingAcrossFontSwap();
 	TestPerSessionCollapsePersistenceUnreadBadgeAndDisableChat();
-	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (9/9)\n");
+	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (10/10)\n");
 	return 0;
 }

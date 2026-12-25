@@ -407,8 +407,9 @@ namespace
 	Geometry ClampGeometry(Geometry g, const FrameInput& f, float fontPx) noexcept
 	{
 		const float topClr = f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx);
-		const float minY = f.safeY + topClr;
-		const float availH = std::max(1.0f, f.safeH - topClr);
+		const float topPad = (topClr > 0.0f) ? std::round(8.0f * f.scale) : 0.0f;
+		const float minY = f.safeY + topPad + topClr;
+		const float availH = std::max(1.0f, f.safeH - (topPad + topClr));
 		const float minW = std::min(10.0f * fontPx, std::max(1.0f, f.safeW));
 		const float minH = std::min(6.0f * fontPx, availH);
 		const float maxW = std::max(minW, f.safeW);
@@ -425,8 +426,9 @@ namespace
 	Geometry DefaultGeometry(const FrameInput& f, float fontPx) noexcept
 	{
 		const float topClr = f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx);
+		const float pad = std::round(8.0f * f.scale);
 		Geometry g{};
-		g.pos = { f.safeX + 12.0f * f.scale, f.safeY + 12.0f * f.scale + topClr };
+		g.pos = { f.safeX + pad, f.safeY + pad + topClr };
 		g.size = { std::min(22.0f * fontPx, f.safeW * 0.32f), std::min(12.0f * fontPx, f.safeH * 0.35f) };
 		g.collapsed = true;
 		return ClampGeometry(g, f, fontPx);
@@ -1122,33 +1124,6 @@ namespace
 		ImGui::EndPopup();
 	}
 
-	void LockIcon(float scale)
-	{
-		const float h = ImGui::GetTextLineHeight();
-		const float w = 0.75f * h;
-		const ImVec2 item = ImGui::GetCursorScreenPos();
-		ImGui::InvisibleButton("##lock", ImVec2(w, h));
-		if (ImGui::IsItemHovered())
-		{
-			ImGui::BeginTooltip();
-			ImGui::TextUnformatted("Chat is E2E encrypted.");
-			ImGui::EndTooltip();
-		}
-		const ImVec2 p{ item.x, item.y + ImGui::GetStyle().FramePadding.y };
-		const ImU32 col = ImGui::GetColorU32(kSystemColor);
-		ImDrawList* draw = ImGui::GetWindowDrawList();
-		const float bodyTop = p.y + 0.45f * h;
-		const float cx = p.x + 0.5f * w;
-		const float r = 0.3f * w;
-		const float thick = std::max(1.5f * scale, 0.1f * h);
-		draw->PathLineTo({ cx - r, bodyTop });
-		draw->PathArcTo({ cx, p.y + 0.3f * h }, r, 3.14159265f, 2.0f * 3.14159265f);
-		draw->PathLineTo({ cx + r, bodyTop });
-		draw->PathStroke(col, ImDrawFlags_None, thick);
-		draw->AddRectFilled({ p.x, bodyTop }, { p.x + w, p.y + h }, col, 0.12f * h);
-		draw->AddCircleFilled({ cx, bodyTop + 0.27f * h }, 0.09f * h, ImGui::GetColorU32(ImGuiCol_MenuBarBg));
-	}
-
 	void DrawDPadGlyph(ImDrawList* draw, ImVec2 p, float h, ImU32 col, ImU32 hole)
 	{
 		const float arm = std::round(h / 3.0f);
@@ -1193,10 +1168,10 @@ namespace
 			ImGui::PushID(m.uid.c_str());
 			const bool hidden = IsUidHidden(f, m.uid);
 			NameButton(m.name, ColorOf(m.color), m.uid, !m.uid.empty(), ImGui::GetStyle().FramePadding.y);
-			if (hidden || !m.hasKey)
+			if (hidden)
 			{
 				ImGui::PushStyleColor(ImGuiCol_Text, kSystemColor);
-				ImGui::TextUnformatted(hidden ? "(ignored)" : "(connecting)");
+				ImGui::TextUnformatted("(ignored)");
 				ImGui::PopStyleColor();
 			}
 			ImGui::PopID();
@@ -1209,7 +1184,6 @@ namespace
 		}
 
 		const float gap = 6.0f * f.scale;
-		const float lockW = 0.75f * ImGui::GetTextLineHeight();
 		const float codeW = f.code.empty()
 			? 0.0f
 			: ImGui::CalcTextSize(f.code.data(), f.code.data() + f.code.size()).x;
@@ -1217,23 +1191,20 @@ namespace
 		const float right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
 		const float minStart = ImGui::GetCursorPosX() + 8.0f * f.scale;
 		bool showCode = !f.code.empty();
-		bool showLock = !f.isSpectate;
 		auto calcStart = [&] {
-			const float afterQuick = (showCode ? (codeW + gap) : 0.0f) + (showLock ? lockW : 0.0f);
+			const float afterQuick = showCode ? codeW : 0.0f;
 			const float quickW = quick ? (DPadWidth() + (afterQuick > 0.0f ? 2.0f * gap : 0.0f)) : 0.0f;
 			return right - quickW - afterQuick;
 		};
 		if (calcStart() <= minStart)
 			showCode = false;
-		if (quick && calcStart() <= minStart)
-			showLock = false;
 		if (calcStart() <= minStart)
 			return;
 		ImGui::SetCursorPosX(calcStart());
 		if (quick)
 		{
 			QuickChatIcon();
-			if (showCode || showLock)
+			if (showCode)
 				ImGui::SameLine(0.0f, 2.0f * gap);
 		}
 		if (showCode)
@@ -1241,11 +1212,7 @@ namespace
 			ImGui::PushStyleColor(ImGuiCol_Text, kSystemColor);
 			ImGui::TextUnformatted(f.code.data(), f.code.data() + f.code.size());
 			ImGui::PopStyleColor();
-			if (showLock)
-				ImGui::SameLine(0.0f, gap);
 		}
-		if (showLock)
-			LockIcon(f.scale);
 	}
 
 	void DrawMemberMenu(const FrameInput& f)
@@ -1729,12 +1696,34 @@ void Display(const FrameInput& f)
 	s.onStageSelect = f.onStageSelect;
 
 	// Pick crisp ImGui font sized to fontPx (precaches native TTF font at exact pixel height).
+	// Scale chatFont->Scale BEFORE PushFont() and Begin() so the collapsed title bar ("> Chat (T)"),
+	// CalcTextSize(), and open window content all use exact target fontPx from Frame 1 onward,
+	// without ever leaving a stale per-window FontWindowScale behind when fonts swap!
 	ImFont* chatFont = ImGui_GetFont(std::round(fontPx));
 	if (!chatFont)
 		chatFont = f.fallbackFont ? f.fallbackFont : ImGui::GetFont();
+	const float baseFontSize = (chatFont && chatFont->FontSize > 0.0f) ? chatFont->FontSize : 13.0f;
+	const float savedFontScale = chatFont ? chatFont->Scale : 1.0f;
+	const float desiredFontScale = (std::abs(baseFontSize - fontPx) <= 0.6f)
+		? 1.0f
+		: std::clamp(fontPx / baseFontSize, 0.40f, 3.0f);
+	struct ScopedFontScaleRestore
+	{
+		ImFont* font = nullptr;
+		float saved = 1.0f;
+		~ScopedFontScaleRestore()
+		{
+			if (font)
+				font->Scale = saved;
+		}
+	};
+	ScopedFontScaleRestore fontScaleRestore{ chatFont, savedFontScale };
+	if (chatFont)
+		chatFont->Scale = savedFontScale * desiredFontScale;
 	ImGui::PushFont(chatFont);
-	const float prevFontScale = ImGui::GetCurrentWindowRead() ? 1.0f : 1.0f;
-	(void)prevFontScale;
+	const float effFontPx = (chatFont && chatFont->FontSize > 0.0f)
+		? std::max(1.0f, ImGui::GetIO().FontGlobalScale * chatFont->FontSize * chatFont->Scale)
+		: fontPx;
 
 	const ImGuiIO& io = ImGui::GetIO();
 	ImGuiWindow* const existingWin = ImGui::FindWindowByName(kWindowId);
@@ -1805,38 +1794,44 @@ void Display(const FrameInput& f)
 	const int unread = collapsed ? UnreadCount(f) : 0;
 	const bool quickFolded = collapsed && f.onCss && !f.isSpectate;
 	const std::string title = MakeTitle(unread);
+	if (existingWin != nullptr)
+		existingWin->FontWindowScale = 1.0f;
 	ImGui::SetNextWindowCollapsed(collapsed, ImGuiCond_Always);
 	if (collapsed)
 	{
 		const ImGuiStyle& style = ImGui::GetStyle();
-		const float pad = 8.0f * f.scale;
+		const float pad = std::round(8.0f * f.scale);
 		const float framePadX = std::round(6.0f * f.scale);
 		const float framePadY = std::round(4.0f * f.scale);
-		const float rawW = 3.0f * framePadX + ImGui::GetFontSize() + style.ItemInnerSpacing.x +
-		                   ImGui::CalcTextSize(title.c_str()).x + 4.0f * f.scale +
+		const float titleTextW = chatFont
+			? chatFont->CalcTextSizeA(effFontPx, FLT_MAX, 0.0f, title.c_str()).x
+			: ImGui::CalcTextSize(title.c_str()).x;
+		const float rawW = 3.0f * framePadX + effFontPx + style.ItemInnerSpacing.x +
+		                   titleTextW + 4.0f * f.scale +
 		                   (quickFolded ? (DPadWidth() + 2.0f * style.ItemInnerSpacing.x) : 0.0f);
 		const float maxPillW = std::max(40.0f, f.safeW - 2.0f * pad);
 		const float w = std::min(std::ceil(rawW), maxPillW);
 		const bool tuckCssTopLeft = f.onCss && !f.onStageSelect && !f.inMatch &&
 		                            f.topLeftBoxRightPx <= 0.0f && f.topOffsetPx <= 0.0f;
-		const float cssPadX = tuckCssTopLeft ? (6.0f * f.scale) : pad;
-		const float cssPadY = tuckCssTopLeft ? (5.0f * f.scale) : pad;
+		const float cssPadX = tuckCssTopLeft ? std::round(6.0f * f.scale) : pad;
+		const float cssPadY = tuckCssTopLeft ? std::round(5.0f * f.scale) : pad;
 		const bool sitBesidePing = (!f.onStageSelect && f.topLeftBoxRightPx > 0.0f);
 		const float pillX = f.onStageSelect
-			? (f.safeX + f.safeW - pad - w)
-			: (sitBesidePing ? std::round(f.topLeftBoxRightPx + pad) : (f.safeX + cssPadX));
+			? std::round(f.safeX + f.safeW - pad - w)
+			: (sitBesidePing ? std::round(f.topLeftBoxRightPx + pad) : std::round(f.safeX + cssPadX));
 		const float pillY = sitBesidePing
 			? std::round(f.safeY + pad)
-			: (f.safeY + cssPadY + (f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx)));
+			: std::round(f.safeY + cssPadY + (f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx)));
 		const float fitW = sitBesidePing
 			? std::min(w, std::max(40.0f, (f.safeX + f.safeW - pad) - pillX))
 			: w;
 		ImGui::SetNextWindowPos(ImVec2(pillX, pillY), ImGuiCond_Always);
-		ImGui::SetNextWindowSize(ImVec2(fitW, ImGui::GetFontSize() + 2.0f * framePadY), ImGuiCond_Always);
+		ImGui::SetNextWindowSize(ImVec2(fitW, effFontPx + 2.0f * framePadY), ImGuiCond_Always);
 	}
 	else
 	{
-		const float minY = f.safeY + (f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx));
+		const float topPad = (!f.onStageSelect && f.topOffsetPx > 0.0f) ? std::round(8.0f * f.scale) : 0.0f;
+		const float minY = f.safeY + topPad + (f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx));
 		const bool needsTopOffsetClamp = (!f.onStageSelect && f.topOffsetPx > 0.0f &&
 			((existingWin && existingWin->Pos.y < minY - 0.5f) || s.applied.pos.y < minY - 0.5f));
 		if (place || s.drawnCollapsed || needsTopOffsetClamp)
@@ -1860,19 +1855,19 @@ void Display(const FrameInput& f)
 
 	// Crisp BrawlOnline dark charcoal ImGui styling scoped strictly to the Chat window.
 	ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.067f, 0.071f, 0.090f, 1.0f));
-	ImGui::PushStyleColor(ImGuiCol_TitleBg, ImVec4(0.086f, 0.094f, 0.122f, 0.94f));
-	ImGui::PushStyleColor(ImGuiCol_TitleBgActive, ImVec4(0.114f, 0.125f, 0.165f, 0.96f));
-	ImGui::PushStyleColor(ImGuiCol_TitleBgCollapsed, ImVec4(0.075f, 0.082f, 0.110f, 0.95f));
+	ImGui::PushStyleColor(ImGuiCol_TitleBg, ImVec4(0.082f, 0.090f, 0.118f, 0.94f));
+	ImGui::PushStyleColor(ImGuiCol_TitleBgActive, ImVec4(0.106f, 0.118f, 0.157f, 0.96f));
+	ImGui::PushStyleColor(ImGuiCol_TitleBgCollapsed, ImVec4(0.071f, 0.078f, 0.102f, 0.92f));
 	ImGui::PushStyleColor(ImGuiCol_MenuBarBg, ImVec4(0.102f, 0.110f, 0.141f, 0.95f));
 	ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.125f, 0.133f, 0.165f, 0.92f));
 	ImGui::PushStyleColor(ImGuiCol_Border, collapsed
-		? ImVec4(1.0f, 1.0f, 1.0f, 0.34f)
+		? ImVec4(1.0f, 1.0f, 1.0f, 0.28f)
 		: ImVec4(1.0f, 1.0f, 1.0f, 0.14f));
 	ImGui::PushStyleColor(ImGuiCol_Text, collapsed
 		? ImVec4(0.96f, 0.97f, 1.0f, 1.0f)
 		: ImVec4(0.92f, 0.93f, 0.96f, 1.0f));
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, std::round(6.0f * f.scale));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, std::round((collapsed ? 4.0f : 6.0f) * f.scale));
 	ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, std::round(4.0f * f.scale));
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(std::round(8.0f * f.scale), std::round(6.0f * f.scale)));
 	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(std::round(6.0f * f.scale), std::round(4.0f * f.scale)));
@@ -1885,8 +1880,7 @@ void Display(const FrameInput& f)
 
 	bool typing = false;
 	const bool open = ImGui::Begin(fmt::format("{}{}", title, kWindowId).c_str(), nullptr, flags);
-	if (chatFont && chatFont->FontSize > 0.0f && std::abs(chatFont->FontSize - fontPx) > 1.5f)
-		ImGui::SetWindowFontScale(std::clamp(fontPx / chatFont->FontSize, 0.55f, 2.0f));
+	ImGui::SetWindowFontScale(1.0f);
 
 	const bool nowCollapsed = ImGui::IsWindowCollapsed();
 	if (nowCollapsed && quickFolded)
@@ -2090,6 +2084,11 @@ void Display(const FrameInput& f)
 	if (faded)
 		ImGui::PopStyleVar();
 	ImGui::PopFont();
+	if (fontScaleRestore.font)
+	{
+		fontScaleRestore.font->Scale = fontScaleRestore.saved;
+		fontScaleRestore.font = nullptr;
+	}
 
 	if (!typing)
 		s.refocusFrames = 0;

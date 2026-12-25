@@ -844,6 +844,15 @@ namespace
 		if (!s_callbacksInit)
 		{
 			s_fi.sendFn = [](const std::string& text) { return Smash4Online::SendChatText(text); };
+			s_fi.setHiddenFn = [](const std::string& uid, bool hidden) {
+				Smash4Online::SetChatUserHidden(uid, hidden);
+			};
+			s_fi.isHiddenFn = [](const std::string& uid) {
+				return Smash4Online::IsChatUserHidden(uid);
+			};
+			s_fi.reportFn = [](const std::string& uid) {
+				return Smash4Online::ReportChatUser(uid);
+			};
 			s_fi.blockKeyboardFn = [](bool typing) {
 				WindowSystem::GetWindowInfo().chat_typing.store(typing, std::memory_order_release);
 			};
@@ -953,10 +962,10 @@ namespace
 		s_fi.safeY = v.gy;
 		s_fi.safeW = v.gw;
 		s_fi.safeH = v.gh;
-		// BrawlOnline compact single-line top-left layout: collapsed "> Chat (T)" sits cleanly to the
-		// right of the top-left Ping pill on the same row; expanded Chat opens below Ping so Ping stays visible.
+		// Locked top-left vertical stack: minimal Ping ("o XX ms") sits at top-left, and Chat (T)
+		// (both collapsed and expanded) sits cleanly underneath it left-aligned with zero overlap.
 		const bool showInMatchPing = (topLeftPingRightPx > 0.0f);
-		s_fi.topLeftBoxRightPx = showInMatchPing ? topLeftPingRightPx : 0.0f;
+		s_fi.topLeftBoxRightPx = 0.0f;
 		s_fi.topOffsetPx = showInMatchPing
 			? ForGloryOnline::OnlineChatUi::ComputeTopLeftChatOffsetBelowPing(v.gh, dpiScale)
 			: 0.0f;
@@ -1102,9 +1111,9 @@ namespace
 		return x0 + pillW;
 	}
 
-	// Native-styled frameless "(Z) Hold to Disconnect" prompt placed directly above the bottom-right
-	// native P2 chara_base opponent card when paired in Unranked / Direct 1v1 rematch (zero dark pill
-	// box, zero colored accent bar - uses Smash4Theme Gothic/Folk font + subtle Hold progress underline).
+	// Native-styled frameless "Tap Z: Color | Hold Z: Disconnect" prompt placed directly above the
+	// bottom-right native P2 chara_base opponent card when paired in Unranked / Direct 1v1 rematch
+	// (zero colored accent bar; reveals smooth crimson hold progress bar once held past short-tap).
 	void RenderPairedHoldZPrompt(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
 	{
 		if (!s4.onOnlineCss || s4.inRoomMode || !s4.pairedRematchActive ||
@@ -1114,36 +1123,59 @@ namespace
 		}
 
 		const auto& pal = Pal();
-		const float prog = std::clamp(s4.holdZDisconnectProgress, 0.0f, 1.0f);
-		const bool holding = prog > 0.01f;
-		const float sz = v.smallSz * 0.90f;
-		const float bSz = sz * 0.94f;
-		const float badgeH = std::ceil(bSz * 1.32f);
-		const char* btnLabel = Smash4Online::CssHoldZButtonLabel(s4.localPadIsGc);
-		const char* textLabel = holding ? "Disconnecting..." : "Hold to Disconnect";
-		const float wBtn = CalcButtonBadgeWidth(v.tiny, v.icons, bSz, btnLabel);
-		const float wTxt = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, textLabel).x;
-		const float gap = 7.0f * v.sc;
-		const float totalW = wBtn + gap + wTxt;
+		const float rawProg = std::clamp(s4.holdZDisconnectProgress, 0.0f, 1.0f);
+		const float holdBarFill = Smash4Online::ComputeCssHoldZBarFill(rawProg);
+		const bool showingHoldBar = (holdBarFill > 0.005f);
+		const float sz = std::clamp(v.smallSz * 0.88f, 11.5f, 36.0f);
+
+		const char* tapLabel = Smash4Online::CssTapZColorHintText(s4.localPadIsGc);
+		const char* holdLabel = showingHoldBar
+			? (s4.localPadIsGc ? "Hold Z: Disconnecting..." : "Hold ZR: Disconnecting...")
+			: Smash4Online::CssHoldZHintText(s4.localPadIsGc);
+		const char* sepLabel = "  |  ";
+
+		const float wTap = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, tapLabel).x;
+		const float wSep = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, sepLabel).x;
+		const float wHold = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, holdLabel).x;
+		const float padX = std::round(11.0f * v.sc);
+		const float padY = std::round(5.0f * v.sc);
+		const float barW = std::round(wTap + wSep + wHold + padX * 2.0f);
+		const float barH = std::round(sz + padY * 2.0f + (showingHoldBar ? 4.0f * v.sc : 0.0f));
 
 		// Centered cleanly above Smash 4's native right-hand P2 chara_base card (type_3 2-panel CSS).
 		const float cx = std::round(v.px(0.735f));
-		const float x0 = std::round(cx - totalW * 0.5f);
-		const float y0 = std::round(v.py(0.612f));
-		const ImU32 btnBg = holding ? pal.accentRed : IM_COL32(72, 64, 152, 240); // Classic GameCube Z indigo, crimson while holding
-		const ImU32 txtCol = holding ? pal.accentCoral : pal.textPrimary;
+		const float x0 = std::round(std::clamp(cx - barW * 0.5f, v.gx + 12.0f * v.sc, v.gx + v.gw - barW - 12.0f * v.sc));
+		const float y0 = std::round(v.py(0.610f));
+		const float x1 = x0 + barW;
+		const float y1 = y0 + barH;
+		const float rad = std::round(4.0f * v.sc);
 
-		DrawButtonBadge(v.dl, v.tiny, v.icons, bSz, ImVec2(x0, y0), btnLabel, btnBg, pal.textPrimary);
-		const float ty = y0 + (badgeH - sz) * 0.5f;
-		AddShadowText(v.dl, v.small, sz, ImVec2(x0 + wBtn + gap, ty), txtCol, textLabel, nullptr, 235);
+		v.dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), IM_COL32(14, 17, 24, 214), rad);
+		const ImU32 borderCol = showingHoldBar
+			? FadeColor(pal.accentRed, 0.90f)
+			: IM_COL32(255, 255, 255, 44);
+		v.dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), borderCol, rad, 0, showingHoldBar ? 1.5f : 1.0f);
 
-		if (holding)
+		float tx = x0 + padX;
+		const float ty = std::round(y0 + padY);
+		AddShadowText(v.dl, v.small, sz, ImVec2(tx, ty), pal.textSecondary, tapLabel, nullptr, 220);
+		tx += wTap;
+		v.dl->AddText(v.small, sz, ImVec2(std::round(tx), ty), pal.textMuted, sepLabel);
+		tx += wSep;
+		const ImU32 holdCol = showingHoldBar ? pal.accentCoral : pal.textPrimary;
+		AddShadowText(v.dl, v.small, sz, ImVec2(tx, ty), holdCol, holdLabel, nullptr, 235);
+
+		if (showingHoldBar)
 		{
-			const float barY0 = std::round(y0 + badgeH + 4.0f * v.sc);
-			const float barH = std::max(3.0f, std::round(3.5f * v.sc));
-			const float rad = barH * 0.5f;
-			v.dl->AddRectFilled(ImVec2(x0, barY0), ImVec2(x0 + totalW, barY0 + barH), IM_COL32(12, 14, 18, 190), rad);
-			v.dl->AddRectFilled(ImVec2(x0, barY0), ImVec2(x0 + totalW * prog, barY0 + barH), pal.accentRed, rad);
+			const float fillH = std::max(3.0f, std::round(3.5f * v.sc));
+			const float fillX0 = x0 + 2.0f;
+			const float fillMaxW = std::max(1.0f, barW - 4.0f);
+			const float fillW = std::max(4.0f, fillMaxW * holdBarFill);
+			const float fillY0 = y1 - fillH - 2.0f;
+			v.dl->AddRectFilled(ImVec2(fillX0, fillY0), ImVec2(fillX0 + fillMaxW, y1 - 2.0f),
+				IM_COL32(10, 12, 16, 190), fillH * 0.5f);
+			v.dl->AddRectFilled(ImVec2(fillX0, fillY0), ImVec2(fillX0 + fillW, y1 - 2.0f),
+				pal.accentRed, fillH * 0.5f);
 		}
 	}
 
@@ -1540,6 +1572,38 @@ namespace
 		v.dl->AddRect(ImVec2(kx0, ky0), ImVec2(kx1, ky1), FadeColor(pal.cardBorder, 0.60f), rad, 0, 1.0f);
 	}
 
+	// High-contrast Direct CSS empty-panel scrim pill ("DIRECT: <CODE> - START" / "PLAYING: <OPP> - START")
+	// positioned cleanly in the P2 panel beneath the GamePad icon so it reads effortlessly over bright CSS skies.
+	void RenderDirectCssStatusPill(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	{
+		if (!s4.onOnlineCss || s4.inRoomMode || s4.pairedRematchActive || s4.cssDirectStatusPill.empty() ||
+		    s4.codePrompt != Smash4Online::CodePromptKind::None)
+		{
+			return;
+		}
+
+		const float txtSz = std::clamp(v.smallSz * 0.88f, 12.0f, 34.0f);
+		const ImVec2 tsz = v.small->CalcTextSizeA(txtSz, FLT_MAX, 0.0f, s4.cssDirectStatusPill.c_str());
+		const float padX = std::round(13.0f * v.sc);
+		const float padY = std::round(6.0f * v.sc);
+		const float pillW = std::round(tsz.x + padX * 2.0f);
+		const float pillH = std::round(tsz.y + padY * 2.0f);
+		const float cx = std::round(v.px(0.848f));
+		const float cy = std::round(v.py(0.730f));
+		const float x0 = std::round(std::clamp(cx - pillW * 0.5f, v.px(0.56f), v.px(0.985f) - pillW));
+		const float y0 = std::round(cy - pillH * 0.5f);
+		const float rad = std::round(4.0f * v.sc);
+
+		// Restrained BrawlOnline dark charcoal scrim with subtle drop shadow & crisp hairline border (zero accent bars).
+		v.dl->AddRectFilled(ImVec2(x0 + 1.0f, y0 + 2.0f * v.sc), ImVec2(x0 + pillW + 1.0f, y0 + pillH + 2.0f * v.sc),
+			IM_COL32(0, 0, 0, 110), rad);
+		v.dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + pillW, y0 + pillH), IM_COL32(14, 17, 24, 228), rad);
+		v.dl->AddRect(ImVec2(x0, y0), ImVec2(x0 + pillW, y0 + pillH), IM_COL32(255, 255, 255, 68), rad, 0, 1.2f);
+		AddShadowText(v.dl, v.small, txtSz,
+			ImVec2(x0 + padX, y0 + (pillH - tsz.y) * 0.5f),
+			IM_COL32(248, 250, 255, 255), s4.cssDirectStatusPill.c_str(), nullptr, 230);
+	}
+
 	void RenderCssHoldZDisconnectHint(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
 	{
 		if (!s4.onOnlineCss || !s4.cssDisconnectPillActive || s4.pairedRematchActive || s4.inRoomMode ||
@@ -1549,58 +1613,65 @@ namespace
 		}
 
 		const auto& pal = Pal();
-		const float prog = std::clamp(s4.cssDisconnectHoldProgress, 0.0f, 1.0f);
-		const bool holding = (prog > 0.005f);
-		const char* btnLbl = Smash4Online::CssHoldZButtonLabel(s4.localPadIsGc);
+		const float rawProg = std::clamp(s4.cssDisconnectHoldProgress, 0.0f, 1.0f);
+		const float holdBarFill = Smash4Online::ComputeCssHoldZBarFill(rawProg);
+		const bool showingHoldBar = (holdBarFill > 0.005f);
+
+		// Lean BrawlOnline-restrained cue: "Tap Z: Color  |  Hold Z: Disconnect" (or ZR on Pro/GamePad),
+		// rendered with zero stray space before the colon and live Mockup 03 hold-progress bar when holding Z/ZR.
+		const char* tapLabel = Smash4Online::CssTapZColorHintText(s4.localPadIsGc);
+		const char* holdLabel = showingHoldBar
+			? (s4.localPadIsGc ? "Hold Z: Disconnecting..." : "Hold ZR: Disconnecting...")
+			: Smash4Online::CssHoldZHintText(s4.localPadIsGc);
+		const char* sepLabel = "  |  ";
 
 		const float txtSz = std::clamp(v.smallSz * 0.86f, 11.5f, 36.0f);
-		const float badgeSz = txtSz * 0.90f;
-		const float badgeH = std::ceil(badgeSz * 1.30f);
-		const float wLead = v.small->CalcTextSizeA(txtSz, FLT_MAX, 0.0f, "Hold ").x;
-		const float wBtn = CalcButtonBadgeWidth(v.tiny, v.icons, badgeSz, btnLbl);
-		const float wTail = v.small->CalcTextSizeA(txtSz, FLT_MAX, 0.0f, ": Disconnect").x;
+		const float wTap = v.small->CalcTextSizeA(txtSz, FLT_MAX, 0.0f, tapLabel).x;
+		const float wSep = v.small->CalcTextSizeA(txtSz, FLT_MAX, 0.0f, sepLabel).x;
+		const float wHold = v.small->CalcTextSizeA(txtSz, FLT_MAX, 0.0f, holdLabel).x;
 		const float padX = std::round(12.0f * v.sc);
-		const float gapAfterBtn = std::round(2.0f * v.sc);
-		const float barW = std::round(wLead + wBtn + gapAfterBtn + wTail + padX * 2.0f);
-		const float barH = std::round(badgeH + 10.0f * v.sc);
+		const float padY = std::round(5.0f * v.sc);
+		const float barW = std::round(wTap + wSep + wHold + padX * 2.0f);
+		const float barH = std::round(txtSz + padY * 2.0f + (showingHoldBar ? 4.0f * v.sc : 0.0f));
 		const float x0 = std::round(v.px(0.50f) - barW * 0.5f);
 		const float y0 = std::round(v.py(0.946f) - barH * 0.5f);
 		const float x1 = x0 + barW;
 		const float y1 = y0 + barH;
-		const float bevel = std::round(3.0f * v.sc);
+		const float bevel = std::round(4.0f * v.sc);
 
-		// Clean Nintendo-native Smash 4 CSS bottom hint bar (subtle charcoal strip, hairline bevel,
-		// zero cyan stripes, zero bulky rounded card).
-		v.dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), FadeColor(pal.cardFillSoft, 0.88f), bevel);
-		const ImU32 borderCol = holding
-			? FadeColor(pal.accentAmber, 0.92f)
-			: FadeColor(pal.cardBorder, 0.65f);
-		v.dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), borderCol, bevel, 0, holding ? 1.5f : 1.0f);
+		v.dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), IM_COL32(14, 17, 24, 224), bevel);
+		const ImU32 borderCol = showingHoldBar
+			? FadeColor(pal.accentRed, 0.92f)
+			: IM_COL32(255, 255, 255, 56);
+		v.dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), borderCol, bevel, 0, showingHoldBar ? 1.5f : 1.0f);
 
-		if (holding)
+		if (showingHoldBar)
 		{
-			const float fillH = std::max(2.5f, std::round(3.0f * v.sc));
-			const float fillX0 = x0 + 1.0f;
-			const float fillMaxW = std::max(1.0f, barW - 2.0f);
-			const float fillW = std::max(3.0f, fillMaxW * prog);
+			const float fillH = std::max(3.0f, std::round(3.5f * v.sc));
+			const float fillX0 = x0 + 2.0f;
+			const float fillMaxW = std::max(1.0f, barW - 4.0f);
+			const float fillW = std::max(4.0f, fillMaxW * holdBarFill);
+			const float fillY0 = y1 - fillH - 2.0f;
 			v.dl->AddRectFilled(
-				ImVec2(fillX0, y1 - fillH - 1.0f),
-				ImVec2(fillX0 + fillW, y1 - 1.0f),
-				FadeColor(pal.accentAmber, 0.95f),
-				1.0f);
+				ImVec2(fillX0, fillY0),
+				ImVec2(fillX0 + fillMaxW, y1 - 2.0f),
+				IM_COL32(10, 12, 16, 190),
+				fillH * 0.5f);
+			v.dl->AddRectFilled(
+				ImVec2(fillX0, fillY0),
+				ImVec2(fillX0 + fillW, y1 - 2.0f),
+				pal.accentRed,
+				fillH * 0.5f);
 		}
 
 		float cx = x0 + padX;
-		const float ty = std::round(y0 + (barH - txtSz) * 0.5f - (holding ? 1.0f * v.sc : 0.0f));
-		const float by = std::round(y0 + (barH - badgeH) * 0.5f - (holding ? 1.0f * v.sc : 0.0f));
-		const ImU32 leadCol = holding ? pal.accentAmber : pal.textPrimary;
-		const ImU32 badgeBg = holding ? pal.accentAmber : pal.cardRowSel;
-		const ImU32 badgeTxt = holding ? IM_COL32(18, 18, 22, 255) : pal.textPrimary;
-
-		AddShadowText(v.dl, v.small, txtSz, ImVec2(cx, ty), leadCol, "Hold ");
-		cx += wLead;
-		cx += DrawButtonBadge(v.dl, v.tiny, v.icons, badgeSz, ImVec2(cx, by), btnLbl, badgeBg, badgeTxt) + gapAfterBtn;
-		AddShadowText(v.dl, v.small, txtSz, ImVec2(cx, ty), pal.textSecondary, ": Disconnect");
+		const float ty = std::round(y0 + padY - (showingHoldBar ? 0.5f * v.sc : 0.0f));
+		AddShadowText(v.dl, v.small, txtSz, ImVec2(cx, ty), pal.textSecondary, tapLabel, nullptr, 220);
+		cx += wTap;
+		v.dl->AddText(v.small, txtSz, ImVec2(std::round(cx), ty), pal.textMuted, sepLabel);
+		cx += wSep;
+		const ImU32 holdCol = showingHoldBar ? pal.accentCoral : pal.textPrimary;
+		AddShadowText(v.dl, v.small, txtSz, ImVec2(cx, ty), holdCol, holdLabel, nullptr, 230);
 	}
 
 	void RenderBootJoinCurtain(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
@@ -1790,8 +1861,9 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 
 	ImGui::PushFont(v.med);
 
-	// 2. Mod-agnostic CSS header fallback (no-op on Vanilla), transient room feedback & paired Hold-Z chrome
+	// 2. Mod-agnostic CSS header fallback (no-op on Vanilla), Direct scrim pill, room feedback & Hold-Z chrome
 	RenderModSafeZoneHeader(v, s4);
+	RenderDirectCssStatusPill(v, s4);
 	RenderRoomRulesToast(v, s4);
 	RenderRoomKickBar(v, s4);
 	RenderPairedHoldZPrompt(v, s4);
