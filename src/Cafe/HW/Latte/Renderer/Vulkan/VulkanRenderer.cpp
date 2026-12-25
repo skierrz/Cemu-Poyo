@@ -3312,6 +3312,8 @@ void VulkanRenderer::WaitCommandBufferFinished(uint64 commandBufferId)
 		WaitForNextFinishedCommandBuffer();
 }
 
+static constexpr size_t kMaxVkPipelineCacheBytes = 1024ull * 1024ull * 1024ull;
+
 void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 {
 	SetThreadName("vkDriverPlCache");
@@ -3465,6 +3467,8 @@ void VulkanRenderer::CreatePipelineCache()
 					file.seekg(0, std::ifstream::beg);
 					cacheData.resize(fileSize);
 					file.read(reinterpret_cast<char*>(cacheData.data()), static_cast<std::streamsize>(cacheData.size()));
+					if (!file.good() || file.gcount() != static_cast<std::streamsize>(fileSize))
+						cacheData.clear();
 				}
 				file.close();
 			}
