@@ -804,4 +804,25 @@ if(CEMU_BUILD_TESTS)
 		set_property(TARGET CemuRollbackGraveyardPruneTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuRollbackGraveyardPrune COMMAND CemuRollbackGraveyardPruneTest)
+
+	if(ENABLE_4GLORY_PLUGIN)
+		add_executable(CemuSmash4SessionFuzzTest
+			${CMAKE_SOURCE_DIR}/tests/smash4_session_fuzz_test.cpp
+		)
+		target_compile_definitions(CemuSmash4SessionFuzzTest PRIVATE
+			ENABLE_4GLORY_PLUGIN=1
+			_CRT_SECURE_NO_WARNINGS
+		)
+		target_include_directories(CemuSmash4SessionFuzzTest PRIVATE
+			${CMAKE_SOURCE_DIR}/src
+		)
+		target_link_libraries(CemuSmash4SessionFuzzTest PRIVATE
+			smash4_online::core
+			wiiunet::smash4_compat
+		)
+		if(MSVC)
+			set_property(TARGET CemuSmash4SessionFuzzTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+		endif()
+		add_test(NAME CemuSmash4SessionFuzz COMMAND CemuSmash4SessionFuzzTest)
+	endif()
 endif()

@@ -10291,6 +10291,144 @@ namespace
 
 		std::printf("  [PASS] Suite 44: Bottom-Right Cemu OSD Stacking, BrawlOnline Peer-Wait OSD, Post-Match Telemetry & Chat Feedback\n");
 	}
+
+	// Suite 45: O2/O3 regressions (#128 MatchEndResultGateState, 2d0e0fe Mii RTT/S4CP,
+	// fb7f893 custom Mii size S4RM policy, and 4P RoomSetSlot contraction/expansion persistence)
+	void TestRoom2To4pCapacityAndOverflowRegressions()
+	{
+		// 1. Live loopback 4P room slot contraction (4 -> 3 -> 2) and re-expansion (2 -> 3 -> 4)
+		// without losing host slot openness across GameAliveBeat() polls.
+		wiiunet::udp::ensure_wsa();
+		wiiunet::udp::UdpSock mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+		BFG_CHECK(mockMm != wiiunet::udp::kBadSock);
+		wiiunet::udp::set_nonblocking(mockMm);
+		sockaddr_in bindAddr{};
+		bindAddr.sin_family = AF_INET;
+		bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		bindAddr.sin_port = 0;
+		BFG_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0);
+		sockaddr_in bound{};
+		wiiunet::udp::SockLen boundLen = sizeof(bound);
+		BFG_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&bound), &boundLen) == 0);
+		const uint16_t mmPort = ntohs(bound.sin_port);
+
+		const fs::path tmpDir = fs::temp_directory_path() / "forglory_suite45_o2o3_regressions";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+		{
+			std::ofstream uf(tmpDir / "user.json", std::ios::binary | std::ios::trunc);
+			uf << R"({"uid":"11111111-2222-4333-8444-969696969696","playKey":"v1.test-play-key-suite45-o2o3","connectCode":"ROOM#96","displayName":"RoomHost"})";
+		}
+
+		ForGloryOnline::CoreBackend::SetActive(true);
+		BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", mmPort, "http://127.0.0.1:1");
+		BFG_CHECK(BrawlOnlineCore::RoomCreate(/*isPublic=*/false, /*teams=*/true));
+
+		sockaddr_in clientAddr{};
+		wiiunet::udp::SockLen clientLen = sizeof(clientAddr);
+		std::string createdCode;
+		uint8_t wireMaxPlayers = 0u;
+		{
+			std::array<uint8_t, 2048> buf{};
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+			while (std::chrono::steady_clock::now() < deadline)
+			{
+				clientLen = sizeof(clientAddr);
+				const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0,
+				                         reinterpret_cast<sockaddr*>(&clientAddr), &clientLen);
+				smash4_online::MmPacket pkt{};
+				if (n > 0 && smash4_online::decode_mm_packet(buf.data(), static_cast<size_t>(n), pkt) &&
+				    pkt.type == smash4_online::MmMsgType::kRoomCreate)
+				{
+					createdCode = pkt.room_code;
+					wireMaxPlayers = pkt.max_players;
+					break;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+		}
+		BFG_CHECK(!createdCode.empty() && wireMaxPlayers == 4u);
+
+		{
+			smash4_online::MmPacket rep{};
+			rep.type = smash4_online::MmMsgType::kRoomReply;
+			rep.status = smash4_online::MatchmakingError::kOk;
+			rep.local_slot = 0u;
+			rep.current_players = 1u;
+			rep.max_players = 4u;
+			rep.room_code = createdCode;
+			std::vector<uint8_t> wire;
+			BFG_CHECK(smash4_online::encode_mm_packet(rep, wire));
+			BFG_CHECK(::sendto(mockMm, reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()), 0,
+			                   reinterpret_cast<const sockaddr*>(&clientAddr), clientLen) == static_cast<int>(wire.size()));
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(15));
+		BrawlOnlineCore::GameAliveBeat();
+
+		BFG_CHECK(BrawlOnlineCore::RoomSetSlot(3, false));
+		BrawlOnlineCore::GameAliveBeat();
+		BFG_CHECK(BrawlOnlineCore::GetRoomSnapshot().maxPlayers == 3u);
+
+		BFG_CHECK(BrawlOnlineCore::RoomSetSlot(2, false));
+		BrawlOnlineCore::GameAliveBeat();
+		BFG_CHECK(BrawlOnlineCore::GetRoomSnapshot().maxPlayers == 2u);
+
+		BFG_CHECK(BrawlOnlineCore::RoomSetSlot(2, true));
+		BFG_CHECK(BrawlOnlineCore::RoomSetSlot(3, true));
+		BrawlOnlineCore::GameAliveBeat();
+		BFG_CHECK(BrawlOnlineCore::GetRoomSnapshot().maxPlayers == 4u);
+
+		BFG_CHECK(BrawlOnlineCore::RoomLeave());
+		BrawlOnlineCore::Shutdown();
+		wiiunet::udp::close_sock(mockMm);
+		fs::remove_all(tmpDir, ec);
+
+		// 2. #128 MatchEndResultGateState: P1 quit-out with stalled sim_frame + numWinners=2 non-team
+		// must detach and finish Results cleanly even when autoSkipResults == false.
+		{
+			Smash4Online::MatchEndResultGateState gate{};
+			gate.on_enter_result(400, false);
+			gate.on_result_outcome_observed(Smash4Online::kEndReasonNormalOrSdFinal, 2u, false);
+			bool detached = false;
+			for (int i = 0; i < Smash4Online::kMaxResultDetachWaitFrames + 2; ++i)
+			{
+				if (gate.on_update_result(true, false, true, false, false, 407, 400, false, true, false, false, false) ==
+				    Smash4Online::UpdateResultAction::kTriggerDetachAndHold)
+				{
+					detached = true;
+					break;
+				}
+			}
+			BFG_CHECK(detached);
+			bool exited = false;
+			for (uint32_t t = 0u; t < Smash4Online::kMaxPostDetachAutoSkipTicks + 2u; ++t)
+			{
+				(void)gate.on_update_result(false, false, true, false, false, 407, 400, false, true, false, false, false);
+				if (gate.on_is_result_finished(false, true, false, false, false, true, false, false, false) ==
+				    Smash4Online::IsResultFinishedAction::kReturnTrue)
+				{
+					exited = true;
+					break;
+				}
+			}
+			BFG_CHECK(exited);
+		}
+
+		// 3. 2d0e0fe + fb7f893: Mii offscreen RTT bake window + S4CP grace + S4RM custom Mii size flags.
+		BFG_CHECK(ForGloryOnline::Extensions::IsMiiOffscreenBakeTarget(512u, 512u, 1u));
+		BFG_CHECK(!ForGloryOnline::Extensions::IsMiiOffscreenBakeTarget(1280u, 720u, 1u));
+		BFG_CHECK(!ForGloryOnline::Extensions::IsMiiOffscreenBakeTarget(854u, 480u, 1u));
+		BFG_CHECK(Smash4Online::ShouldWaitForS4cpPeerMii(true, 2u, false, 0u, 100u));
+		BFG_CHECK(!Smash4Online::ShouldWaitForS4cpPeerMii(true, 2u, true, 1u, 100u));
+		bool hasOv = false;
+		bool custSize = false;
+		const uint8_t packed = Smash4Online::PackS4rmCustomMiiSizeFlags(true, true);
+		Smash4Online::UnpackS4rmCustomMiiSizeFlags(packed, hasOv, custSize);
+		BFG_CHECK(hasOv && custSize);
+
+		std::printf("  [PASS] Suite 45: O2/O3 Regressions (#128 ResultGate, 2d0e0fe Mii RTT/S4CP, fb7f893 S4RM, 4P RoomSetSlot)\n");
+	}
 } // namespace
 
 int main()
@@ -10426,10 +10564,13 @@ int main()
 		std::printf("[43/44] TestRoomPauseSsotAndPreCssRulePush...\n");
 		std::fflush(stdout);
 		TestRoomPauseSsotAndPreCssRulePush();
-		std::printf("[44/44] TestV038BottomRightOsdPeerWaitAndPostMatchTelemetry...\n");
+		std::printf("[44/45] TestV038BottomRightOsdPeerWaitAndPostMatchTelemetry...\n");
 		std::fflush(stdout);
 		TestV038BottomRightOsdPeerWaitAndPostMatchTelemetry();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 44 SUITES PASSED\n");
+		std::printf("[45/45] TestRoom2To4pCapacityAndOverflowRegressions...\n");
+		std::fflush(stdout);
+		TestRoom2To4pCapacityAndOverflowRegressions();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 45 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)
