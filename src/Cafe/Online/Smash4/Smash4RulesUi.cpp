@@ -1,4 +1,5 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 
 namespace Smash4Online::Detail
 {
@@ -238,6 +239,8 @@ namespace Smash4Online::Detail
 		wr.scoreDisplay = cfg.scoreDisplay;
 		wr.damageGauge = cfg.damageGauge;
 		wr.stockControl = cfg.stockControl;
+		wr.handicap = cfg.handicap;
+		wr.handicapMaxPercent = cfg.handicapMaxPercent;
 		// Update stage list and format BEFORE rules/bestOf so the first S4RR broadcast and any
 		// concurrent RoomSnapshot poll already see the authoritative stageChoice and stage pool.
 		if (pushStages)
@@ -325,7 +328,9 @@ namespace Smash4Online::Detail
 
 	void WriteRoomRulesToAppState(const RoomRulesConfig& cfg) noexcept
 	{
-		const uint8_t boRow = (cfg.bestOf >= 5u) ? 2u : ((cfg.bestOf == 3u) ? 1u : 0u);
+		// +0x03 is kRuleDataHandicapOff (0=Off, 1=Auto, 2=On/Custom = 4xM Input Buffer row).
+		// Never overwrite +0x03 with Best-Of!
+		const uint8_t handicapRow = (cfg.handicap || cfg.handicapMaxPercent > 0u) ? 2u : 0u;
 		const uint8_t scRow = RoomStageChoiceToNative(cfg.stageChoice);
 		const uint8_t dsrRow = cfg.dsr ? 1u : 0u;
 		for (const uint32_t off : { kAppRuleLiveOff, kAppRuleBackupOff })
@@ -334,10 +339,10 @@ namespace Smash4Online::Detail
 			WriteU8(r + 0x00u, static_cast<uint8_t>(cfg.style % 3u));
 			WriteU8(r + 0x01u, cfg.timeMinutes);
 			WriteU8(r + 0x02u, cfg.stocks);
-			WriteU8(r + 0x03u, boRow); // repurposed CustomFighters row: 0=FreePlay, 1=Bo3, 2=Bo5
+			WriteU8(r + 0x03u, handicapRow);
 			WriteU8(r + 0x04u, cfg.damageRatio);
 			WriteU8(r + 0x05u, scRow); // Stage Choice: 0=LoserPicks, 1=Random, 2=StageStrike, 3=AnyonePicks
-			WriteU8(r + 0x06u, dsrRow); // repurposed Handicap row: 0=Off, 1=DSR
+			WriteU8(r + 0x06u, dsrRow); // repurposed CustomFighters row: 0=Off, 1=DSR
 			WriteU8(r + 0x0Au, cfg.timeMinutes);
 			WriteU8(r + 0x0Bu, cfg.teamAttack ? 1u : 0u);
 			WriteU8(r + 0x0Cu, cfg.pauseNormal ? 1u : 0u);
@@ -467,6 +472,7 @@ namespace Smash4Online::Detail
 		if (!rm.inRoom || rm.isHost)
 		{
 			RoomRulesConfig cfg{};
+			uint8_t keepHandicapRow = 0u;
 			{
 				std::lock_guard lk(g_mtx);
 				cfg = g_roomRules;
@@ -476,8 +482,11 @@ namespace Smash4Online::Detail
 					cfg.style = static_cast<uint8_t>(ReadU8(r + 0x00u) % 3u);
 					cfg.timeMinutes = std::min<uint8_t>(ReadU8(r + 0x01u), 99u);
 					cfg.stocks = std::clamp<uint8_t>(ReadU8(r + 0x02u), 1u, 99u);
-					const uint8_t boRow = ReadU8(r + 0x03u);
-					cfg.bestOf = (boRow >= 2u) ? 5u : ((boRow == 1u) ? 3u : 1u);
+					// Preserve +0x03 as Handicap / 4xM Input Buffer row (never overwrite Best-Of!).
+					const uint8_t hcRow = ReadU8(r + 0x03u);
+					ForGloryOnline::Hygiene::ResolveHandicapFromNativeRuleRow(
+						hcRow, cfg.handicapMaxPercent, kMaxRoomCustomHandicapPct,
+						cfg.handicap, cfg.handicapMaxPercent, keepHandicapRow);
 					cfg.damageRatio = std::clamp<uint8_t>(ReadU8(r + 0x04u), 5u, 20u);
 					cfg.stageChoice = NativeStageChoiceToRoom(ReadU8(r + 0x05u));
 					cfg.dsr = (ReadU8(r + 0x06u) != 0u);
@@ -490,10 +499,10 @@ namespace Smash4Online::Detail
 				g_roomRules = cfg;
 				g_cssMsbtRefreshPending = true;
 			}
-			// Reset repurposed rows so Customs/Handicap/StageChoice never leak into matches!
+			// Keep +0x03 (Handicap / 4xM Input Buffer) intact; clear only repurposed StageChoice/DSR rows.
 			for (const uint32_t off : { kAppRuleLiveOff, kAppRuleBackupOff })
 			{
-				WriteU8(kVaAppState + off + 0x03u, 0u);
+				WriteU8(kVaAppState + off + 0x03u, keepHandicapRow);
 				WriteU8(kVaAppState + off + 0x05u, 0u);
 				WriteU8(kVaAppState + off + 0x06u, 0u);
 			}
@@ -501,19 +510,24 @@ namespace Smash4Online::Detail
 		}
 		else
 		{
+			uint8_t keepHandicapRow = 0u;
+			{
+				std::lock_guard lk(g_mtx);
+				keepHandicapRow = (g_roomRules.handicap || g_roomRules.handicapMaxPercent > 0u) ? 2u : 0u;
+				g_cssMsbtRefreshPending = true;
+			}
 			for (const uint32_t off : { kAppRuleLiveOff, kAppRuleBackupOff })
 			{
-				WriteU8(kVaAppState + off + 0x03u, 0u);
+				WriteU8(kVaAppState + off + 0x03u, keepHandicapRow);
 				WriteU8(kVaAppState + off + 0x05u, 0u);
 				WriteU8(kVaAppState + off + 0x06u, 0u);
 			}
-			std::lock_guard lk(g_mtx);
-			g_cssMsbtRefreshPending = true;
 		}
 		if (!stayingInRuleSubmenu)
 		{
 			g_inNativeRuleFlow.store(false, std::memory_order_release);
 			ClearNativeRuleMsbtOverrides();
+			ApplyOnlineCssRulesAndAutoJoin(false);
 			UpdateOnlineCssMsbtOverrides();
 		}
 		cemuLog_log(LogType::Force, "[Smash4OnlineUI] RuleViewRuleScene::exit_scene synced room rules (isHost={}, exitMode={})",

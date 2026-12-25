@@ -9,13 +9,16 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -24,6 +27,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -1130,5 +1134,778 @@ namespace ForGloryOnline::Hygiene
 			return false;
 		out = static_cast<int>(raw);
 		return true;
+	}
+
+	// =========================================================================
+	// 6. Live SaveData Preservation Across BaseSnapshot Restore
+	// =========================================================================
+	// BaseSnapshot is captured once on first Online CSS entry and restores full
+	// MEM2 on every match launch and Waiting Room exit. Without preserving
+	// Smash 4's live SaveData buffer (system_data.bin + adjacent account_data.bin
+	// + GuestMiiManager SaveData slots), any nametag/control profile, custom Mii,
+	// option, or My Music edit made after BaseSnapshot capture is silently
+	// rewound in guest RAM and permanently deleted on the next auto-save flush.
+	//
+	// Verified USA v304 cross_f.rpx landmarks (0x030CA15C..0x030CA58C):
+	//   *(0x102F70C4) -> SaveManager -> +0x00 sys_buf (0x284030B system_data.bin)
+	//   sys_buf + 0x027388..0x20EB88 = 120 x 0x4100 NameTag/KeyConfig profiles (*(0x1048EC94))
+	//   sys_buf + 0x26FC20..0x27FCE8 = 99 x 0x298 Custom Mii Fighters
+	//   sys_buf + 0x284038..0x28CA00 = 0x89C8B account_data.bin
+	//   *(0x102F7350) -> GuestMiiManager -> inner -> +0x10 buf (slots 9..107, 96B each)
+
+	inline constexpr uint32_t kSaveDataManagerPtrVa = 0x102F70C4u;
+	inline constexpr uint32_t kGuestMiiManagerPtrVa = 0x102F7350u;
+	inline constexpr uint32_t kSaveSystemDataSize = 0x00284030u;
+	inline constexpr uint32_t kSaveAccountDataOff = 0x00284038u;
+	inline constexpr uint32_t kSaveAccountDataSize = 0x000089C8u;
+	inline constexpr uint32_t kSaveFormatVersion = 0x00010015u;
+	inline constexpr uint32_t kSaveProfilesOff = 0x00027388u;
+	inline constexpr uint32_t kSaveProfilesSize = 0x001E7800u;
+	inline constexpr uint32_t kSaveMiiTableOff = 0x0026FC20u;
+	inline constexpr uint32_t kSaveMiiTableSize = 99u * 0x298u;
+	inline constexpr uint32_t kGuestMiiSaveSlotBase = 9u;
+	inline constexpr uint32_t kGuestMiiSaveSlotMaxCount = 99u;
+	inline constexpr uint32_t kGuestMiiFflSize = 96u;
+	inline constexpr uint32_t kGuestMiiMaxSupportedSlots = 256u;
+
+	inline uint32_t ReadBe32Bytes(const uint8_t* p) noexcept
+	{
+		return (static_cast<uint32_t>(p[0]) << 24u) |
+		       (static_cast<uint32_t>(p[1]) << 16u) |
+		       (static_cast<uint32_t>(p[2]) << 8u) |
+		       static_cast<uint32_t>(p[3]);
+	}
+
+	inline bool HasValidSaveDataHeader(const uint8_t* buf, size_t len, uint32_t expectedSize) noexcept
+	{
+		if (!buf || len < 8u)
+			return false;
+		return ReadBe32Bytes(buf) == expectedSize &&
+		       ReadBe32Bytes(buf + 4u) == kSaveFormatVersion;
+	}
+
+	struct LiveSaveDataPreservationSnapshot
+	{
+		uint32_t sysBufVa = 0u;
+		std::vector<uint8_t> systemData;
+		bool hasAccountData = false;
+		std::vector<uint8_t> accountData;
+		uint32_t guestMiiBufVa = 0u;
+		uint32_t guestMiiSlotCount = 0u;
+		std::vector<uint8_t> guestMiiSlots;
+
+		bool IsValid() const noexcept
+		{
+			return sysBufVa >= 0x10000000u && systemData.size() == kSaveSystemDataSize;
+		}
+	};
+
+	struct LiveSaveDataRestoreResult
+	{
+		bool restoredSystemData = false;
+		bool restoredAccountData = false;
+		bool restoredGuestMiiSlots = false;
+		bool systemDataChanged = false;
+		bool profilesChanged = false;
+		bool miiTableChanged = false;
+	};
+
+	template <typename ReadBe32Fn, typename ReadBytesFn>
+	inline bool CaptureLiveSaveDataBeforeBaseRestore(LiveSaveDataPreservationSnapshot& snapOut,
+	                                                 ReadBe32Fn&& readBe32,
+	                                                 ReadBytesFn&& readBytes) noexcept
+	{
+		snapOut = LiveSaveDataPreservationSnapshot{};
+		uint32_t saveMgr = 0u;
+		uint32_t sysBufVa = 0u;
+		if (!readBe32(kSaveDataManagerPtrVa, saveMgr) || saveMgr < 0x10000000u)
+			return false;
+		if (!readBe32(saveMgr, sysBufVa) || sysBufVa < 0x10000000u)
+			return false;
+
+		uint8_t hdr[8]{};
+		if (!readBytes(sysBufVa, hdr, sizeof(hdr)) ||
+		    !HasValidSaveDataHeader(hdr, sizeof(hdr), kSaveSystemDataSize))
+			return false;
+
+		std::vector<uint8_t> sysCopy(kSaveSystemDataSize);
+		if (!readBytes(sysBufVa, sysCopy.data(), sysCopy.size()))
+			return false;
+
+		snapOut.sysBufVa = sysBufVa;
+		snapOut.systemData = std::move(sysCopy);
+
+		const uint32_t accVa = sysBufVa + kSaveAccountDataOff;
+		uint8_t accHdr[8]{};
+		if (readBytes(accVa, accHdr, sizeof(accHdr)) &&
+		    HasValidSaveDataHeader(accHdr, sizeof(accHdr), kSaveAccountDataSize))
+		{
+			std::vector<uint8_t> accCopy(kSaveAccountDataSize);
+			if (readBytes(accVa, accCopy.data(), accCopy.size()))
+			{
+				snapOut.hasAccountData = true;
+				snapOut.accountData = std::move(accCopy);
+			}
+		}
+
+		uint32_t miiMgr = 0u;
+		uint32_t inner = 0u;
+		uint32_t maxSlots = 0u;
+		uint32_t bufVa = 0u;
+		if (readBe32(kGuestMiiManagerPtrVa, miiMgr) && miiMgr >= 0x10000000u &&
+		    readBe32(miiMgr, inner) && inner >= 0x10000000u &&
+		    readBe32(inner + 0x74u, maxSlots) &&
+		    readBe32(inner + 0x10u, bufVa) &&
+		    maxSlots >= 12u && maxSlots <= kGuestMiiMaxSupportedSlots &&
+		    bufVa >= 0x10000000u)
+		{
+			const uint32_t slotCount = std::min<uint32_t>(
+				kGuestMiiSaveSlotMaxCount, maxSlots - kGuestMiiSaveSlotBase);
+			const uint32_t slotsVa = bufVa + kGuestMiiSaveSlotBase * kGuestMiiFflSize;
+			const size_t totalBytes = static_cast<size_t>(slotCount) * kGuestMiiFflSize;
+			std::vector<uint8_t> miiSlots(totalBytes);
+			if (totalBytes > 0u && readBytes(slotsVa, miiSlots.data(), miiSlots.size()))
+			{
+				snapOut.guestMiiBufVa = bufVa;
+				snapOut.guestMiiSlotCount = slotCount;
+				snapOut.guestMiiSlots = std::move(miiSlots);
+			}
+		}
+
+		return true;
+	}
+
+	template <typename ReadBe32Fn, typename ReadBytesFn, typename WriteBytesFn>
+	inline LiveSaveDataRestoreResult RestoreLiveSaveDataAfterBaseRestore(
+		const LiveSaveDataPreservationSnapshot& snap,
+		ReadBe32Fn&& readBe32,
+		ReadBytesFn&& readBytes,
+		WriteBytesFn&& writeBytes) noexcept
+	{
+		LiveSaveDataRestoreResult res{};
+		if (!snap.IsValid())
+			return res;
+
+		uint32_t postMgr = 0u;
+		uint32_t postSysBufVa = 0u;
+		if (!readBe32(kSaveDataManagerPtrVa, postMgr) || postMgr < 0x10000000u)
+			return res;
+		if (!readBe32(postMgr, postSysBufVa) || postSysBufVa != snap.sysBufVa)
+			return res;
+
+		std::vector<uint8_t> postSys(kSaveSystemDataSize);
+		if (!readBytes(postSysBufVa, postSys.data(), postSys.size()) ||
+		    !HasValidSaveDataHeader(postSys.data(), postSys.size(), kSaveSystemDataSize))
+			return res;
+
+		res.profilesChanged = (std::memcmp(
+			postSys.data() + kSaveProfilesOff,
+			snap.systemData.data() + kSaveProfilesOff,
+			kSaveProfilesSize) != 0);
+		res.miiTableChanged = (std::memcmp(
+			postSys.data() + kSaveMiiTableOff,
+			snap.systemData.data() + kSaveMiiTableOff,
+			kSaveMiiTableSize) != 0);
+		res.systemDataChanged = res.profilesChanged || res.miiTableChanged ||
+		                        (std::memcmp(postSys.data(), snap.systemData.data(), kSaveSystemDataSize) != 0);
+
+		if (res.systemDataChanged)
+		{
+			res.restoredSystemData = writeBytes(
+				postSysBufVa, snap.systemData.data(), snap.systemData.size());
+		}
+
+		if (snap.hasAccountData && snap.accountData.size() == kSaveAccountDataSize)
+		{
+			const uint32_t accVa = postSysBufVa + kSaveAccountDataOff;
+			std::vector<uint8_t> postAcc(kSaveAccountDataSize);
+			if (readBytes(accVa, postAcc.data(), postAcc.size()) &&
+			    HasValidSaveDataHeader(postAcc.data(), postAcc.size(), kSaveAccountDataSize) &&
+			    std::memcmp(postAcc.data(), snap.accountData.data(), kSaveAccountDataSize) != 0)
+			{
+				res.restoredAccountData = writeBytes(
+					accVa, snap.accountData.data(), snap.accountData.size());
+			}
+		}
+
+		if (snap.guestMiiBufVa >= 0x10000000u && snap.guestMiiSlotCount > 0u &&
+		    snap.guestMiiSlots.size() == static_cast<size_t>(snap.guestMiiSlotCount) * kGuestMiiFflSize)
+		{
+			uint32_t postMiiMgr = 0u;
+			uint32_t postInner = 0u;
+			uint32_t postMaxSlots = 0u;
+			uint32_t postBufVa = 0u;
+			if (readBe32(kGuestMiiManagerPtrVa, postMiiMgr) && postMiiMgr >= 0x10000000u &&
+			    readBe32(postMiiMgr, postInner) && postInner >= 0x10000000u &&
+			    readBe32(postInner + 0x74u, postMaxSlots) &&
+			    readBe32(postInner + 0x10u, postBufVa) &&
+			    postBufVa == snap.guestMiiBufVa &&
+			    postMaxSlots >= kGuestMiiSaveSlotBase + snap.guestMiiSlotCount)
+			{
+				const uint32_t slotsVa = postBufVa + kGuestMiiSaveSlotBase * kGuestMiiFflSize;
+				std::vector<uint8_t> postSlots(snap.guestMiiSlots.size());
+				if (readBytes(slotsVa, postSlots.data(), postSlots.size()) &&
+				    std::memcmp(postSlots.data(), snap.guestMiiSlots.data(), postSlots.size()) != 0)
+				{
+					res.restoredGuestMiiSlots = writeBytes(
+						slotsVa, snap.guestMiiSlots.data(), snap.guestMiiSlots.size());
+				}
+			}
+		}
+
+		return res;
+	}
+
+	// =========================================================================
+	// 7. Single Authoritative OnlineSessionBoundary & Zero-Bleed Scene Policy
+	// =========================================================================
+	inline bool IsOfflineBoundaryScene(std::string_view sceneName, bool inOnlineRoom = false) noexcept
+	{
+		if (sceneName == "MenuSequenceScene" ||
+		    sceneName == "CharacterSelectMeleeScene" ||
+		    sceneName == "CharacterSelectTrainingScene" ||
+		    sceneName == "CharacterSelect8PlayerScene" ||
+		    sceneName == "CharacterSelectSpecialScene" ||
+		    sceneName == "TitleSequenceScene" ||
+		    sceneName == "TitleViewTitleScene" ||
+		    sceneName == "ModeMenuScene")
+		{
+			return true;
+		}
+		if (!inOnlineRoom &&
+		    (sceneName == "RuleSequenceScene" ||
+		     sceneName == "RuleViewRuleScene" ||
+		     sceneName == "RuleViewStageSwitchScene" ||
+		     sceneName == "RuleViewItemSwitchScene"))
+		{
+			return true;
+		}
+		return false;
+	}
+
+	inline bool IsOnlineOnlyScene(std::string_view sceneName) noexcept
+	{
+		return sceneName == "OnlineSequenceScene" ||
+		       sceneName == "OnlineMeleeSequenceScene" ||
+		       sceneName == "WifiViewTopScene" ||
+		       sceneName == "MenuViewWifiScene" ||
+		       sceneName == "MenuViewWifiOtherScene" ||
+		       sceneName == "WifiViewFriendListScene" ||
+		       sceneName == "MeleeViewAnyoneMatchingScene";
+	}
+
+	inline bool ShouldApplyMsbtOverrideInContext(bool onlineMode,
+	                                             bool nativePopupOpen,
+	                                             bool onlineMenuViewActive,
+	                                             bool onlineStageStrikeActive,
+	                                             std::string_view label) noexcept
+	{
+		if (label == "MmenPopup_button_1" || label == "MmenPopup_button_2")
+			return onlineMode && nativePopupOpen;
+		return onlineMode || nativePopupOpen || onlineMenuViewActive || onlineStageStrikeActive;
+	}
+
+	class OnlineSessionBoundary
+	{
+	public:
+		using ModeChangeCallback = void (*)(bool active) noexcept;
+
+		bool IsOnlineMode() const noexcept
+		{
+			return m_onlineMode.load(std::memory_order_acquire);
+		}
+
+		void SetOnlineMode(bool active) noexcept
+		{
+			const bool prev = m_onlineMode.exchange(active, std::memory_order_acq_rel);
+			if (prev != active)
+			{
+				m_onlineModeEpoch.fetch_add(1u, std::memory_order_acq_rel);
+				const ModeChangeCallback cb = m_modeChangeCb.load(std::memory_order_acquire);
+				if (cb)
+					cb(active);
+			}
+		}
+
+		uint64_t GetOnlineModeEpoch() const noexcept
+		{
+			return m_onlineModeEpoch.load(std::memory_order_acquire);
+		}
+
+		void SetModeChangeCallback(ModeChangeCallback cb) noexcept
+		{
+			m_modeChangeCb.store(cb, std::memory_order_release);
+		}
+
+		// Returns true when `sceneName` is an offline boundary scene that cleared/kept online mode OFF.
+		bool OnSceneEntered(std::string_view sceneName,
+		                    bool inOnlineRoom,
+		                    bool onlineCssSession,
+		                    bool onlineMenuViewActive,
+		                    bool bootToOnlinePending = false,
+		                    bool menuSeqToCssPending = false) noexcept
+		{
+			if (sceneName.empty())
+				return false;
+			if (IsOnlineOnlyScene(sceneName))
+			{
+				SetOnlineMode(true);
+				return false;
+			}
+			if (sceneName == "MenuSequenceScene")
+			{
+				if (!bootToOnlinePending && !menuSeqToCssPending && !onlineCssSession)
+				{
+					SetOnlineMode(false);
+					return true;
+				}
+				return false;
+			}
+			if (IsOfflineBoundaryScene(sceneName, inOnlineRoom))
+			{
+				SetOnlineMode(false);
+				return true;
+			}
+			if (sceneName == "MenuButtonSequenceScene" &&
+			    !onlineCssSession && !onlineMenuViewActive &&
+			    !bootToOnlinePending && !menuSeqToCssPending)
+			{
+				SetOnlineMode(false);
+				return true;
+			}
+			if (sceneName == "MeleeLocalSequenceScene" && !onlineCssSession && !menuSeqToCssPending)
+			{
+				SetOnlineMode(false);
+				return true;
+			}
+			return false;
+		}
+
+		void SetBootSdSuppressActive(bool active) noexcept
+		{
+			m_bootSdSuppress.store(active, std::memory_order_release);
+		}
+
+		bool ShouldSuppressEmptySdDuringBoot() const noexcept
+		{
+			return m_bootSdSuppress.load(std::memory_order_acquire);
+		}
+
+		uint64_t GetSnapshotRestoreEpoch() const noexcept
+		{
+			return m_snapshotRestoreEpoch.load(std::memory_order_acquire);
+		}
+
+		uint64_t BumpSnapshotRestoreEpoch() noexcept
+		{
+			return m_snapshotRestoreEpoch.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+		}
+
+		void Reset() noexcept
+		{
+			SetOnlineMode(false);
+			m_bootSdSuppress.store(false, std::memory_order_release);
+			BumpSnapshotRestoreEpoch();
+		}
+
+	private:
+		std::atomic<bool> m_onlineMode{ false };
+		std::atomic<uint64_t> m_onlineModeEpoch{ 0u };
+		std::atomic<bool> m_bootSdSuppress{ false };
+		std::atomic<uint64_t> m_snapshotRestoreEpoch{ 0u };
+		std::atomic<ModeChangeCallback> m_modeChangeCb{ nullptr };
+	};
+
+	inline OnlineSessionBoundary& GlobalOnlineSessionBoundary() noexcept
+	{
+		static OnlineSessionBoundary s_boundary;
+		return s_boundary;
+	}
+
+	// =========================================================================
+	// 8. Offline Random Stage Switch Snapshot (0xF4..0x114) & U1 +0x4BC Parity
+	// =========================================================================
+	inline constexpr uint32_t kAppStageSwitchRangeOff = 0xF4u;
+	inline constexpr uint32_t kAppStageSwitchRangeSize = 0x21u; // 0xF4..0x114 inclusive (maskA 16B + maskB 16B + customStages 1B)
+	inline constexpr uint32_t kCssColorPortPadSlotsOff = 0x4BCu; // 0x1048BDCC + 0x4BC = 0x1048C288 (4xM [PortColors_US_v288] table)
+
+	struct SavedOfflineStageSwitchState
+	{
+		bool saved = false;
+		std::array<uint8_t, kAppStageSwitchRangeSize> bytes{};
+	};
+
+	template <typename WriteU8Fn>
+	inline void WriteAllCssPadSlotTables(uint32_t appStateVa,
+	                                     uint32_t cssSelectionBlockVa,
+	                                     uint32_t cssPadSlotsOff,
+	                                     const std::array<uint8_t, 8>& padSlots,
+	                                     WriteU8Fn&& writeU8) noexcept
+	{
+		for (uint32_t s = 0u; s < 8u; ++s)
+		{
+			writeU8(appStateVa + 0xB58u + s * 12u, padSlots[s]);
+			writeU8(cssSelectionBlockVa + cssPadSlotsOff + s, padSlots[s]);
+			writeU8(cssSelectionBlockVa + kCssColorPortPadSlotsOff + s, padSlots[s]);
+		}
+	}
+
+	// =========================================================================
+	// 9. 4xM Coexistence Kit (0x03269AD0, 14-VA Trigger Yield,
+	//    Mii PracticeScene Slot, Room Rules +0x03 Handicap, FORGLORY_REPLAY_DIR)
+	// =========================================================================
+	inline constexpr bool IsPowerPcBranchTrampolineWord(uint32_t word) noexcept
+	{
+		// PowerPC opcode 18 (b / ba / bl / bla): top 6 bits == 0x48000000
+		return (word & 0xFC000000u) == 0x48000000u;
+	}
+
+	inline constexpr std::array<uint32_t, 4> kLumenMcSetLabelVanillaPrologue = {
+		0x7C0802A6u,
+		0x9421FFE8u,
+		0x93810008u,
+		0x7C9C2378u,
+	};
+
+	inline constexpr bool IsValidLumenMcSetLabelEntry(const std::array<uint32_t, 4>& words) noexcept
+	{
+		const bool tailMatches =
+			words[1] == kLumenMcSetLabelVanillaPrologue[1] &&
+			words[2] == kLumenMcSetLabelVanillaPrologue[2] &&
+			words[3] == kLumenMcSetLabelVanillaPrologue[3];
+		if (!tailMatches)
+			return false;
+		return words[0] == kLumenMcSetLabelVanillaPrologue[0] || IsPowerPcBranchTrampolineWord(words[0]);
+	}
+
+	// Verified USA v304 cross_f.rpx trigger hook sites scanned for mod auto-yield
+	// (4f88268 11-VA set: 4xM dev, Project 4, Sm4shGccTriggers_v304 PLUS 3 UCF_US_v288 exits).
+	struct VanillaTriggerHookSite
+	{
+		uint32_t va = 0u;
+		uint32_t vanillaWord = 0u;
+	};
+
+	inline constexpr std::array<VanillaTriggerHookSite, 14> kVanillaTriggerHookSites = {{
+		{ 0x03458640u, 0x7C0802A6u }, // Project 4 PadGc::update entry (mflr r0)
+		{ 0x03458680u, 0x2C030000u }, // 4xM dev _hpaClickHook
+		{ 0x03458C30u, 0x7FE3FB78u }, // UCF_US_v288 PadGc::update exit #1 (mr r3, r31)
+		{ 0x03458C34u, 0x915F0000u }, // Sm4shGccTriggers_v304 PadGc::update store #1 (stw r10, 0(r31))
+		{ 0x03458C7Cu, 0x7FE3FB78u }, // UCF_US_v288 PadGc::update exit #2 (mr r3, r31)
+		{ 0x03458C8Cu, 0x915F0000u }, // Sm4shGccTriggers_v304 PadGc::update store #2 (stw r10, 0(r31))
+		{ 0x03458CDCu, 0x7FE3FB78u }, // UCF_US_v288 PadGc::update exit #3 (mr r3, r31)
+		{ 0x03458CE0u, 0x915F0000u }, // Sm4shGccTriggers_v304 PadGc::update store #3 (stw r10, 0(r31))
+		{ 0x030B8F08u, 0x9421FFB8u }, // 4xM dev _hpaPadHook / Project 4 sub_030B8F08 entry
+		{ 0x030B8F60u, 0x8183007Cu }, // Sm4shGccTriggers_v304 / UCF_US_v288 sub_030B8F08 mapper check
+		{ 0x030B76E8u, 0x9421FFD0u }, // Project 4 sub_030B76E8 entry (stwu r1, -0x30(r1))
+		{ 0x030B7724u, 0x811A0000u }, // Sm4shGccTriggers_v304 sub_030B76E8 gc map enter (lwz r8, 0(r26))
+		{ 0x030B7A5Cu, 0xBB210014u }, // Sm4shGccTriggers_v304 sub_030B76E8 gc map exit (lmw r25, 20(r1))
+		{ 0x02E71774u, 0x9421FF90u }, // 4xM dev _hpaCmdHook / Project 4 update_command
+	}};
+
+	template <typename ReadWordFn>
+	inline bool DetectGuestTriggerPatchWithReader(ReadWordFn&& tryReadU32,
+	                                              uint32_t& outVa,
+	                                              uint32_t& outLiveWord,
+	                                              uint32_t& outVanillaWord) noexcept
+	{
+		for (const auto& site : kVanillaTriggerHookSites)
+		{
+			uint32_t liveWord = 0u;
+			if (tryReadU32(site.va, liveWord) && liveWord != site.vanillaWord)
+			{
+				outVa = site.va;
+				outLiveWord = liveWord;
+				outVanillaWord = site.vanillaWord;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	inline constexpr uint32_t kMaxValidMiiSaveSlots = 99u;
+	inline constexpr uint32_t kInvalidMiiSaveSlot = 0xFFFFFFFFu;
+
+	inline constexpr uint32_t ResolveValidCssMiiSaveSlot(uint8_t fighterId,
+	                                                     uint32_t liveCssMiiSlot,
+	                                                     uint32_t rememberedMiiSlot) noexcept
+	{
+		if (fighterId < 1u || fighterId > 3u)
+			return kInvalidMiiSaveSlot;
+		if (liveCssMiiSlot < kMaxValidMiiSaveSlots)
+			return liveCssMiiSlot;
+		if (rememberedMiiSlot < kMaxValidMiiSaveSlots)
+			return rememberedMiiSlot;
+		// Default seeded SaveData Mii slot for class: 0=Brawler, 1=Swordfighter, 2=Gunner.
+		return static_cast<uint32_t>(fighterId - 1u);
+	}
+
+	inline void ResolveHandicapFromNativeRuleRow(uint8_t rawHandicapByte,
+	                                             uint16_t prevMaxPct,
+	                                             uint16_t fallbackRoomMaxPct,
+	                                             bool& outHandicap,
+	                                             uint16_t& outMaxPct,
+	                                             uint8_t& outRuleByte) noexcept
+	{
+		if (rawHandicapByte != 0u)
+		{
+			outHandicap = true;
+			const uint16_t cap = (prevMaxPct > 0u)
+				? prevMaxPct
+				: ((fallbackRoomMaxPct > 0u) ? fallbackRoomMaxPct : 80u);
+			outMaxPct = std::min<uint16_t>(cap, 80u);
+			outRuleByte = 2u;
+		}
+		else
+		{
+			outHandicap = false;
+			outMaxPct = 0u;
+			outRuleByte = 0u;
+		}
+	}
+
+	inline std::filesystem::path ResolveReplayDirectory(const std::filesystem::path& onlineDir,
+	                                                    const std::filesystem::path& explicitReplayDir,
+	                                                    const char* envReplayDir)
+	{
+		if (!explicitReplayDir.empty())
+			return explicitReplayDir;
+		if (envReplayDir && envReplayDir[0] != '\0')
+		{
+			std::string_view sv(envReplayDir);
+			while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front())))
+				sv.remove_prefix(1u);
+			while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back())))
+				sv.remove_suffix(1u);
+			if (sv.size() >= 2u && ((sv.front() == '"' && sv.back() == '"') || (sv.front() == '\'' && sv.back() == '\'')))
+			{
+				sv.remove_prefix(1u);
+				sv.remove_suffix(1u);
+			}
+			if (!sv.empty())
+				return std::filesystem::path(sv);
+		}
+		if (!onlineDir.empty())
+			return onlineDir / "replays";
+		return {};
+	}
+
+	// =========================================================================
+	// 10. Structured Machine-Readable online-events.jsonl Stream
+	// =========================================================================
+	inline std::string JsonEscapeString(std::string_view s)
+	{
+		std::string out;
+		out.reserve(s.size() + 2u);
+		out.push_back('"');
+		for (unsigned char c : s)
+		{
+			switch (c)
+			{
+			case '"': out += "\\\""; break;
+			case '\\': out += "\\\\"; break;
+			case '\b': out += "\\b"; break;
+			case '\f': out += "\\f"; break;
+			case '\n': out += "\\n"; break;
+			case '\r': out += "\\r"; break;
+			case '\t': out += "\\t"; break;
+			default:
+				if (c < 0x20u)
+				{
+					char buf[8]{};
+					std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+					out += buf;
+				}
+				else
+				{
+					out.push_back(static_cast<char>(c));
+				}
+				break;
+			}
+		}
+		out.push_back('"');
+		return out;
+	}
+
+	class OnlineEventLogger
+	{
+	public:
+		static bool IsExplicitDisableValue(std::string_view v) noexcept
+		{
+			while (!v.empty() && std::isspace(static_cast<unsigned char>(v.front())))
+				v.remove_prefix(1u);
+			while (!v.empty() && std::isspace(static_cast<unsigned char>(v.back())))
+				v.remove_suffix(1u);
+			if (v.empty())
+				return false;
+			if (v == "0")
+				return true;
+			std::string lower;
+			lower.reserve(v.size());
+			for (char c : v)
+				lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+			return lower == "false" || lower == "off" || lower == "no";
+		}
+
+		static bool IsEnableTokenOnly(std::string_view v) noexcept
+		{
+			while (!v.empty() && std::isspace(static_cast<unsigned char>(v.front())))
+				v.remove_prefix(1u);
+			while (!v.empty() && std::isspace(static_cast<unsigned char>(v.back())))
+				v.remove_suffix(1u);
+			if (v == "1")
+				return true;
+			std::string lower;
+			lower.reserve(v.size());
+			for (char c : v)
+				lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+			return lower == "true" || lower == "on" || lower == "yes";
+		}
+
+		static std::string FormatEventLine(uint64_t seq,
+		                                   uint64_t tsMs,
+		                                   uint64_t bootFrame,
+		                                   std::string_view eventName,
+		                                   std::string_view scene,
+		                                   bool onlineMode,
+		                                   std::string_view state,
+		                                   std::string_view fieldsJson)
+		{
+			std::string line;
+			line.reserve(160u + eventName.size() + scene.size() + state.size() + fieldsJson.size());
+			line += "{\"seq\":";
+			line += std::to_string(seq);
+			line += ",\"ts_ms\":";
+			line += std::to_string(tsMs);
+			line += ",\"boot_frame\":";
+			line += std::to_string(bootFrame);
+			line += ",\"event\":";
+			line += JsonEscapeString(eventName);
+			line += ",\"scene\":";
+			line += JsonEscapeString(scene);
+			line += ",\"online_mode\":";
+			line += (onlineMode ? "true" : "false");
+			line += ",\"state\":";
+			line += JsonEscapeString(state);
+			line += ",\"fields\":";
+			line += (!fieldsJson.empty() && fieldsJson.front() == '{' && fieldsJson.back() == '}')
+				? fieldsJson
+				: std::string_view("{}");
+			line += "}\n";
+			return line;
+		}
+
+		void Configure(const std::filesystem::path& onlineDir,
+		               bool harnessPortSet,
+		               const char* envEventsJsonl)
+		{
+			std::lock_guard lk(m_mtx);
+			m_stream.close();
+			m_outputPath.clear();
+			m_enabled.store(false, std::memory_order_release);
+
+			std::string_view envSv = envEventsJsonl ? std::string_view(envEventsJsonl) : std::string_view{};
+			while (!envSv.empty() && std::isspace(static_cast<unsigned char>(envSv.front())))
+				envSv.remove_prefix(1u);
+			while (!envSv.empty() && std::isspace(static_cast<unsigned char>(envSv.back())))
+				envSv.remove_suffix(1u);
+
+			if (!envSv.empty() && IsExplicitDisableValue(envSv))
+				return;
+
+			std::filesystem::path targetPath;
+			if (!envSv.empty())
+			{
+				if (IsEnableTokenOnly(envSv))
+				{
+					if (!onlineDir.empty())
+						targetPath = onlineDir / "online-events.jsonl";
+				}
+				else
+				{
+					targetPath = std::filesystem::path(envSv);
+				}
+			}
+			else if (harnessPortSet && !onlineDir.empty())
+			{
+				targetPath = onlineDir / "online-events.jsonl";
+			}
+
+			if (targetPath.empty())
+				return;
+
+			std::error_code ec;
+			if (targetPath.has_parent_path())
+				std::filesystem::create_directories(targetPath.parent_path(), ec);
+			m_stream.open(targetPath, std::ios::out | std::ios::app | std::ios::binary);
+			if (!m_stream.is_open())
+				return;
+			m_outputPath = std::move(targetPath);
+			m_enabled.store(true, std::memory_order_release);
+		}
+
+		void Shutdown()
+		{
+			m_enabled.store(false, std::memory_order_release);
+			std::lock_guard lk(m_mtx);
+			if (m_stream.is_open())
+			{
+				m_stream.flush();
+				m_stream.close();
+			}
+			m_outputPath.clear();
+		}
+
+		bool IsEnabled() const noexcept
+		{
+			return m_enabled.load(std::memory_order_acquire);
+		}
+
+		std::filesystem::path OutputPath() const
+		{
+			std::lock_guard lk(m_mtx);
+			return m_outputPath;
+		}
+
+		void Emit(std::string_view eventName,
+		          uint64_t bootFrame,
+		          std::string_view scene,
+		          bool onlineMode,
+		          std::string_view state,
+		          std::string_view fieldsJson = "{}") noexcept
+		{
+			if (!m_enabled.load(std::memory_order_acquire) || eventName.empty())
+				return;
+			try
+			{
+				const uint64_t seq = m_seq.fetch_add(1u, std::memory_order_relaxed) + 1u;
+				const uint64_t tsMs = static_cast<uint64_t>(
+					std::chrono::duration_cast<std::chrono::milliseconds>(
+						std::chrono::system_clock::now().time_since_epoch()).count());
+				const std::string line = FormatEventLine(
+					seq, tsMs, bootFrame, eventName, scene, onlineMode, state, fieldsJson);
+				std::lock_guard lk(m_mtx);
+				if (!m_stream.is_open())
+					return;
+				m_stream.write(line.data(), static_cast<std::streamsize>(line.size()));
+				m_stream.flush();
+			}
+			catch (...)
+			{
+			}
+		}
+
+	private:
+		std::atomic<bool> m_enabled{ false };
+		std::atomic<uint64_t> m_seq{ 0u };
+		mutable std::mutex m_mtx;
+		std::filesystem::path m_outputPath;
+		std::ofstream m_stream;
+	};
+
+	inline OnlineEventLogger& GlobalOnlineEventLogger() noexcept
+	{
+		static OnlineEventLogger s_logger;
+		return s_logger;
 	}
 } // namespace ForGloryOnline::Hygiene

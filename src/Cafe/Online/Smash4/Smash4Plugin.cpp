@@ -1,5 +1,6 @@
 #include "Cafe/Online/OnlinePlugin.h"
 #include "Cafe/Online/ForGlory/ForGloryOnlineChatUi.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Online/Smash4/Smash4AudioRollback.h"
 #include "Cafe/Online/Smash4/Smash4Online.h"
 #include "Cafe/Online/Smash4/Smash4OverlayUi.h"
@@ -902,7 +903,8 @@ namespace Smash4Online
 			bool ShouldSuppressEmptySdDuringBoot() const override
 			{
 #if defined(ENABLE_4GLORY_PLUGIN)
-				return LaunchSettings::IsForGloryEnabled();
+				return LaunchSettings::IsForGloryEnabled() &&
+				       ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().ShouldSuppressEmptySdDuringBoot();
 #else
 				return false;
 #endif

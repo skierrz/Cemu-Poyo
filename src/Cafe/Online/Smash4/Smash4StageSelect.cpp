@@ -1,4 +1,5 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #include "smash4_online/plugins/mod_ruleset_plugin.h"
@@ -445,6 +446,20 @@ namespace Smash4Online::Detail
 		cemuLog_log(LogType::Force, "[Smash4Online] Stage Strike COMPLETE -> decidedStage={} [{}] form={} (hasNetHandover={}) - launching match!",
 			decidedStage, Smash4StageShortName(static_cast<uint8_t>(decidedStage)),
 			static_cast<unsigned>(setup.stageForm), hasHo ? 1 : 0);
+		{
+			const std::string fields =
+				std::string("{\"stage\":") + std::to_string(static_cast<unsigned>(decidedStage)) +
+				",\"stage_name\":" + ForGloryOnline::Hygiene::JsonEscapeString(Smash4StageShortName(static_cast<uint8_t>(decidedStage))) +
+				",\"form\":" + std::to_string(static_cast<unsigned>(setup.stageForm)) +
+				",\"has_handover\":" + (hasHo ? "true" : "false") + "}";
+			ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(
+				"sss_confirm",
+				Rollback::GetBootSwapCount(),
+				GetCurrentSceneName(),
+				ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode(),
+				StateToString(g_state.load(std::memory_order_acquire)),
+				fields);
+		}
 
 		if (hasHo)
 		{
@@ -1603,10 +1618,26 @@ namespace Smash4Online
 		g_inOnlineStageStrike.store(true, std::memory_order_release);
 		g_sssLocksDirty.store(true, std::memory_order_release);
 		TransitionPhase(MatchLifecyclePhase::StageStriking);
+		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(true);
 		g_pendingEnterStageSelect.store(true, std::memory_order_release);
 		cemuLog_log(LogType::Force, "[Smash4Online] EnterStageSelectForStrike (localPort={}, starters={}, counterpicks={}, directAnyone={}, freePickAll={}, remoteMask=0x{:x}) -> armed State::StageStriking",
 			localPort, starters.size(), counterpicks.size(), effectiveDirectAnyone ? 1 : 0,
 			ss.freePickAllStages ? 1 : 0, static_cast<unsigned>(remoteSlotMask));
+		{
+			const std::string fields =
+				std::string("{\"local_port\":") + std::to_string(localPort) +
+				",\"starters\":" + std::to_string(starters.size()) +
+				",\"counterpicks\":" + std::to_string(counterpicks.size()) +
+				",\"direct_anyone\":" + (effectiveDirectAnyone ? "true" : "false") +
+				",\"free_pick_all\":" + (ss.freePickAllStages ? "true" : "false") + "}";
+			ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(
+				"sss_enter",
+				Rollback::GetBootSwapCount(),
+				GetCurrentSceneName(),
+				true,
+				StateToString(g_state.load(std::memory_order_acquire)),
+				fields);
+		}
 	}
 
 	void StageSetupBegin(int localPort, const std::vector<uint16_t>& starters,

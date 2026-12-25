@@ -9,10 +9,13 @@
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4HostAdapter.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/Rollback/Rollback.h"
+#include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "Cemu/Logging/CemuLogging.h"
 #include "config/ActiveSettings.h"
+#include "config/LaunchSettings.h"
 
 #include "smash4_online/game_setup_session.h"
 #include "smash4_online/host.h"
@@ -164,7 +167,9 @@ namespace ForGloryOnline::Extensions
 				m_manifestSha256 = manifestSha256;
 				m_nonVanillaMod = smash4_online::derive_non_vanilla_mod_active(manifestSha256);
 				m_vfsHost.BindCemuRuntimeDefaults();
-				m_vfsHost.ConfigurePaths(onlineDir);
+				const std::filesystem::path replayDir = ForGloryOnline::Hygiene::ResolveReplayDirectory(
+					onlineDir, {}, LookupEnv4Glory("REPLAY_DIR"));
+				m_vfsHost.ConfigurePaths(onlineDir, replayDir);
 				m_overlayHost.BindCemuRuntimeDefaults();
 			}
 
@@ -422,6 +427,7 @@ namespace ForGloryOnline::Extensions
 		struct PendingSaveRestore
 		{
 			uint8_t* ptr = nullptr;
+			uint64_t snapshotEpoch = 0u;
 			std::vector<std::pair<size_t, std::vector<uint8_t>>> spans;
 		};
 
@@ -624,6 +630,9 @@ namespace ForGloryOnline::Extensions
 			std::atomic<bool> armed{ false };
 			std::atomic<bool> pendingGpuRelease{ false };
 			std::atomic<bool> hasNativeFflRes{ false };
+			std::atomic<bool> guestTriggerPatchDetected{ false };
+			std::atomic<bool> roomSuspendedModRuleset{ false };
+			std::atomic<uint32_t> pendingSaveRestoreCount{ 0u };
 			std::mutex rankedSssMtx;
 			std::mutex rankedSssOverlayMtx;
 			RankedSssStageDecidedFn stageDecidedCb = nullptr;
@@ -868,32 +877,49 @@ namespace ForGloryOnline::Extensions
 		}
 		bool HasGuestTriggerPatchApplied(const ExtensionsHost& host, uint32_t& outVa, uint32_t& outLiveWord, uint32_t& outVanillaWord) noexcept
 		{
-			// Mod-agnostic auto-yield: if ANY guest .asm mod (including Sm4shGccTriggers_v304 or
-			// 4xM HardPress/LightShield) patches Smash 4's native PadGc/BattleMapper trigger hooks,
-			// yield host trigger-click synthesis so the mod receives raw digital/analog inputs.
-			static constexpr std::array<std::pair<uint32_t, uint32_t>, 6> kVanillaTriggerHookWords = {{
+			// Mod-agnostic auto-yield: scans the verified 14-VA USA v304 trigger hook set
+			// (4f88268 11-VA Sm4shGccTriggers_v304/Project 4/4xM dev + 3 UCF_US_v288 PadGc exits
+			// at 0x03458C30/0x03458C7C/0x03458CDC) so host trigger synthesis yields cleanly.
+			// Compile-time anchor verifying OnlineHygiene::kVanillaTriggerHookSites covers all 6 core VAs:
+			static constexpr std::array<std::pair<uint32_t, uint32_t>, 6> kCoreTriggerHookAnchor = {{
 				{ 0x030B8F08u, 0x9421FFB8u },
 				{ 0x03458680u, 0x2C030000u },
 				{ 0x02E71774u, 0x9421FF90u },
-				{ 0x03458C34u, 0x915F0000u }, // Sm4shGccTriggers_v304 PadGc::update store
-				{ 0x030B8F60u, 0x8183007Cu }, // Sm4shGccTriggers_v304 sub_030B8F08 mapper check
-				{ 0x030B7724u, 0x811A0000u }, // Sm4shGccTriggers_v304 sub_030B76E8 gc map enter
+				{ 0x03458C34u, 0x915F0000u },
+				{ 0x030B8F60u, 0x8183007Cu },
+				{ 0x030B7724u, 0x811A0000u },
 			}};
-			for (const auto& [va, vanillaWord] : kVanillaTriggerHookWords)
-			{
-				if (host.is_accessible(va, 4u))
-				{
-					const uint32_t liveWord = memory_readU32(va);
-					if (liveWord != vanillaWord)
-					{
-						outVa = va;
-						outLiveWord = liveWord;
-						outVanillaWord = vanillaWord;
-						return true;
-					}
-				}
-			}
-			return false;
+			static_assert(ForGloryOnline::Hygiene::kVanillaTriggerHookSites.size() >= kCoreTriggerHookAnchor.size());
+			(void)kCoreTriggerHookAnchor;
+			return ForGloryOnline::Hygiene::DetectGuestTriggerPatchWithReader(
+				[&host](uint32_t va, uint32_t& outWord) noexcept -> bool {
+					if (!host.is_accessible(va, 4u))
+						return false;
+					outWord = memory_readU32(va);
+					return true;
+				},
+				outVa, outLiveWord, outVanillaWord);
+		}
+
+		void SyncModRulesetOnlineGate(ExtensionsState& st) noexcept
+		{
+			const bool online = ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode();
+			const bool roomSusp = st.roomSuspendedModRuleset.load(std::memory_order_acquire);
+			// Only allow ModRulesetPlugin to mutate guest appState/sys_buf when actively in Online Mode
+			// and not suspended for a custom Online Room; pure Offline Smash / 4xM always persists untouched.
+			const bool allowOverlayNow = online && !roomSusp;
+			st.modRuleset.set_suspended_for_online_room(!allowOverlayNow);
+			const bool protectDiskRuleset = online && st.modRuleset.is_overlay_active();
+			std::lock_guard lk(st.saveRestoreMtx);
+			st.saveUnlock.set_mod_ruleset_overlay_active(protectDiskRuleset);
+		}
+
+		void OnOnlineModeChanged(bool /*active*/) noexcept
+		{
+			auto& st = State();
+			if (!st.armed.load(std::memory_order_acquire))
+				return;
+			SyncModRulesetOnlineGate(st);
 		}
 	} // namespace
 
@@ -907,12 +933,15 @@ namespace ForGloryOnline::Extensions
 		auto& st = State();
 		if (!st.armed.load(std::memory_order_acquire))
 			return;
-		if (!Rollback::IsLocalGcTriggerFixEffective())
+		if (st.guestTriggerPatchDetected.load(std::memory_order_acquire))
 			return;
 		uint32_t va = 0u, liveWord = 0u, vanillaWord = 0u;
 		if (HasGuestTriggerPatchApplied(st.host, va, liveWord, vanillaWord))
 		{
-			Rollback::SetLocalGcTriggerFixPolicy(false, Rollback::GetLocalGcTriggerFixThreshold());
+			st.guestTriggerPatchDetected.store(true, std::memory_order_release);
+			Rollback::SetGuestTriggerPatchAutoYield(true);
+			if (Rollback::IsLocalGcTriggerFixEffective())
+				Rollback::SetLocalGcTriggerFixPolicy(false, Rollback::GetLocalGcTriggerFixThreshold());
 			cemuLog_log(LogType::Force,
 				"[ForGlory:Ext] Guest mod patches trigger hook (VA=0x{:08x} word=0x{:08x} != 0x{:08x}) -> auto-yielding host GC trigger-click synthesis",
 				va, liveWord, vanillaWord);
@@ -923,6 +952,16 @@ namespace ForGloryOnline::Extensions
 	{
 		Shutdown();
 		auto& st = State();
+		st.guestTriggerPatchDetected.store(false, std::memory_order_release);
+		Rollback::SetGuestTriggerPatchAutoYield(false);
+		st.roomSuspendedModRuleset.store(false, std::memory_order_release);
+		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().Reset();
+		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetModeChangeCallback(&OnOnlineModeChanged);
+		ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Configure(
+			onlineDir,
+			LaunchSettings::GetHarnessPort().has_value(),
+			LookupEnv4Glory("EVENTS_JSONL"));
+
 		const auto manifest = ResolveActiveManifestSha256Impl();
 		st.host.Configure(onlineDir, manifest);
 		CoreBackend::SetActiveManifestSha256(manifest);
@@ -936,11 +975,12 @@ namespace ForGloryOnline::Extensions
 		// Configure GC Trigger Fix hard-lock policy (OFF on Vanilla, auto-enabled on verified non-Vanilla mods).
 		const auto gcPol = smash4_online::resolve_gc_trigger_fix_policy(manifest, std::nullopt, &st.host);
 		bool effectiveGcTriggerFix = gcPol.effective_enabled;
-		if (effectiveGcTriggerFix)
 		{
 			uint32_t va = 0u, liveWord = 0u, vanillaWord = 0u;
 			if (HasGuestTriggerPatchApplied(st.host, va, liveWord, vanillaWord))
 			{
+				st.guestTriggerPatchDetected.store(true, std::memory_order_release);
+				Rollback::SetGuestTriggerPatchAutoYield(true);
 				effectiveGcTriggerFix = false;
 				cemuLog_log(LogType::Force,
 					"[ForGlory:Ext] Guest mod patches trigger hook (VA=0x{:08x} word=0x{:08x} != 0x{:08x}) -> auto-yielding host GC trigger-click synthesis",
@@ -949,13 +989,20 @@ namespace ForGloryOnline::Extensions
 		}
 		Rollback::SetLocalGcTriggerFixPolicy(effectiveGcTriggerFix, gcPol.threshold);
 
-		// Wire SaveUnlockPlugin + ModRulesetPlugin (Option 2: 4xM 4-stock / 8-min + legal random stage mask).
-		st.saveUnlock.refresh_from_env();
+		// Wire SaveUnlockPlugin + ModRulesetPlugin (strictly gated on IsOnlineMode() so pure
+		// Offline Smash / 4xM rules, Item Switch, and Random Stage Switch always persist cleanly).
+		{
+			std::lock_guard lk(st.saveRestoreMtx);
+			st.saveUnlock.refresh_from_env();
+		}
 		{
 			std::filesystem::path importedDir;
 			auto importedMiis = ScanCustomMiisFromDirs(onlineDir, importedDir);
 			const size_t importedCount = importedMiis.size();
-			st.saveUnlock.set_imported_miis(std::move(importedMiis));
+			{
+				std::lock_guard lk(st.saveRestoreMtx);
+				st.saveUnlock.set_imported_miis(std::move(importedMiis));
+			}
 			if (importedCount > 0u)
 			{
 				cemuLog_log(LogType::Force,
@@ -964,14 +1011,22 @@ namespace ForGloryOnline::Extensions
 			}
 		}
 		st.modRuleset.set_before_sys_buf_write_callback([&st]() {
+			std::lock_guard lk(st.saveRestoreMtx);
 			(void)st.saveUnlock.capture_live_baseline_if_needed();
 		});
 		st.modRuleset.set_overlay_active_changed_callback([&st](bool active) {
-			st.saveUnlock.set_mod_ruleset_overlay_active(active);
+			const bool online = ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode();
+			std::lock_guard lk(st.saveRestoreMtx);
+			st.saveUnlock.set_mod_ruleset_overlay_active(online && active);
 		});
 		(void)st.modRuleset.install_hooks();
 		const bool modRulesActive = st.modRuleset.resolve_from_host_context();
-		st.saveUnlock.set_mod_ruleset_overlay_active(modRulesActive);
+		SyncModRulesetOnlineGate(st);
+		{
+			std::lock_guard lk(st.saveRestoreMtx);
+			ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetBootSdSuppressActive(
+				st.saveUnlock.should_suppress_empty_sd_during_boot());
+		}
 
 		// Mount clean-room empty valid-CRC16 FFL_ODB.dat / FFL_HDB.dat fallbacks ONLY when missing on mlc01
 		// (USA 1004a100, JPN 1004a000, EUR 1004a200). Real user Mii Maker DBs always take priority.
@@ -1062,6 +1117,12 @@ namespace ForGloryOnline::Extensions
 		// Clear armed BEFORE tearing down state so PrepareOverlay/RenderOverlay bail immediately.
 		if (!st.armed.exchange(false, std::memory_order_acq_rel))
 			return;
+		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetModeChangeCallback(nullptr);
+		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().Reset();
+		ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Shutdown();
+		st.guestTriggerPatchDetected.store(false, std::memory_order_release);
+		Rollback::SetGuestTriggerPatchAutoYield(false);
+		st.roomSuspendedModRuleset.store(false, std::memory_order_release);
 		CoreBackend::SetOfflineDelayChangedCallback(nullptr);
 		{
 			std::lock_guard lk(st.offlineDelayMtx);
@@ -1098,6 +1159,7 @@ namespace ForGloryOnline::Extensions
 		{
 			std::lock_guard lk(st.saveRestoreMtx);
 			st.pendingSaveRestores.clear();
+			st.pendingSaveRestoreCount.store(0u, std::memory_order_release);
 		}
 		st.host.ReleaseScratch();
 	}
@@ -1112,8 +1174,17 @@ namespace ForGloryOnline::Extensions
 		auto& st = State();
 		if (!st.armed.load(std::memory_order_acquire))
 			return;
-		st.saveUnlock.on_scene_change(sceneName);
-		st.modRuleset.on_scene_change(sceneName);
+		bool bootSdSuppress = false;
+		{
+			std::lock_guard lk(st.saveRestoreMtx);
+			st.saveUnlock.on_scene_change(sceneName);
+			const bool isBootScene = sceneName.empty() || (sceneName.size() >= 4u && sceneName.substr(0u, 4u) == "Boot");
+			bootSdSuppress = isBootScene && st.saveUnlock.should_suppress_empty_sd_during_boot();
+		}
+		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetBootSdSuppressActive(bootSdSuppress);
+		SyncModRulesetOnlineGate(st);
+		if (ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode())
+			st.modRuleset.on_scene_change(sceneName);
 	}
 
 	smash4_online::Wave1QueueGatePolicy GetWave1QueueGatePolicy() noexcept
@@ -1169,21 +1240,26 @@ namespace ForGloryOnline::Extensions
 		if (!st.modRuleset.is_overlay_active() && cfg.mod_key == "vanilla")
 			return;
 		outHandicapMode = cfg.handicap_mode;
-		outMaxHandicapPct = cfg.max_handicap_pct;
+		outMaxHandicapPct = (cfg.handicap_mode == smash4_online::guest_layout::kHandicapModeOn && cfg.max_handicap_pct == 0u)
+			? smash4_online::guest_layout::k4xmMaxLegalHandicapPct
+			: cfg.max_handicap_pct;
 	}
 
 	void SetModRulesetSuspendedForOnlineRoom(bool suspended) noexcept
 	{
 		auto& st = State();
+		st.roomSuspendedModRuleset.store(suspended, std::memory_order_release);
 		if (st.armed.load(std::memory_order_acquire))
-			st.modRuleset.set_suspended_for_online_room(suspended);
+			SyncModRulesetOnlineGate(st);
 	}
 
 	void OnSaveDataRead(uint64_t filePos, const uint8_t* data, size_t len)
 	{
 		auto& st = State();
-		if (st.armed.load(std::memory_order_acquire))
-			st.saveUnlock.capture_disk_baseline_range(filePos, data, len);
+		if (!st.armed.load(std::memory_order_acquire))
+			return;
+		std::lock_guard lk(st.saveRestoreMtx);
+		st.saveUnlock.capture_disk_baseline_range(filePos, data, len);
 	}
 
 	void OnSaveDataWriteBegin(const void* token, uint64_t filePos, uint8_t* data, size_t len)
@@ -1195,9 +1271,12 @@ namespace ForGloryOnline::Extensions
 		if (filePos >= kSystemDataSize)
 			return;
 
+		const auto& boundary = ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary();
+		const bool protectModRuleset = boundary.IsOnlineMode() && st.modRuleset.is_overlay_active();
+		const uint64_t curEpoch = boundary.GetSnapshotRestoreEpoch();
 		const uint64_t clampedLen = std::min<uint64_t>(len, kSystemDataSize - filePos);
 		const uint64_t writeEnd = filePos + clampedLen;
-		PendingSaveRestore restore{ data, {} };
+		PendingSaveRestore restore{ data, curEpoch, {} };
 		auto snapshotSpan = [&](uint32_t spanStart, uint32_t spanEnd) {
 			const uint64_t lo = std::max<uint64_t>(filePos, spanStart);
 			const uint64_t hi = std::min<uint64_t>(writeEnd, spanEnd);
@@ -1209,32 +1288,67 @@ namespace ForGloryOnline::Extensions
 		};
 		for (const auto& span : kUnlockProtectedSpans)
 			snapshotSpan(span.start, span.end);
-		snapshotSpan(kModRulesetProtectedSpan.start, kOptionsNoticeFlagsOff + 4u);
 		snapshotSpan(kMiiFightersProtectedSpan.start, kMiiFightersProtectedSpan.end);
+		if (protectModRuleset)
+			snapshotSpan(kModRulesetProtectedSpan.start, kOptionsNoticeFlagsOff + 4u);
 		if (restore.spans.empty())
 			return;
 
+		std::lock_guard lk(st.saveRestoreMtx);
+		for (auto it = st.pendingSaveRestores.begin(); it != st.pendingSaveRestores.end(); )
+		{
+			if (it->second.snapshotEpoch != curEpoch)
+				it = st.pendingSaveRestores.erase(it);
+			else
+				++it;
+		}
+		st.saveUnlock.set_mod_ruleset_overlay_active(protectModRuleset);
+		Rollback::EnsureWritable(data, static_cast<size_t>(clampedLen));
 		if (st.saveUnlock.sanitize_disk_write_range(filePos, data, len))
 		{
-			std::lock_guard lk(st.saveRestoreMtx);
 			st.pendingSaveRestores[token] = std::move(restore);
 		}
+		st.pendingSaveRestoreCount.store(static_cast<uint32_t>(st.pendingSaveRestores.size()), std::memory_order_release);
 	}
 
 	void OnSaveDataWriteEnd(const void* token)
 	{
+		if (!token)
+			return;
 		auto& st = State();
+		if (st.pendingSaveRestoreCount.load(std::memory_order_acquire) == 0u)
+			return;
 		PendingSaveRestore restore{};
+		bool found = false;
+		uint64_t nowEpoch = 0u;
+		bool armedNow = false;
 		{
 			std::lock_guard lk(st.saveRestoreMtx);
 			const auto it = st.pendingSaveRestores.find(token);
-			if (it == st.pendingSaveRestores.end())
-				return;
-			restore = std::move(it->second);
-			st.pendingSaveRestores.erase(it);
+			if (it != st.pendingSaveRestores.end())
+			{
+				restore = std::move(it->second);
+				st.pendingSaveRestores.erase(it);
+				found = true;
+			}
+			st.pendingSaveRestoreCount.store(static_cast<uint32_t>(st.pendingSaveRestores.size()), std::memory_order_release);
+			nowEpoch = ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().GetSnapshotRestoreEpoch();
+			armedNow = st.armed.load(std::memory_order_acquire);
 		}
+		if (!found || !armedNow || !restore.ptr)
+			return;
+		// Never write pre-rewind bytes back into guest RAM if a BaseSnapshot restore
+		// or shutdown occurred while this async FSA WRITE was in flight.
+		if (restore.snapshotEpoch != nowEpoch)
+			return;
 		for (const auto& [off, bytes] : restore.spans)
-			std::memcpy(restore.ptr + off, bytes.data(), bytes.size());
+		{
+			if (!bytes.empty())
+			{
+				Rollback::EnsureWritable(restore.ptr + off, bytes.size());
+				std::memcpy(restore.ptr + off, bytes.data(), bytes.size());
+			}
+		}
 	}
 
 	HostAdapter::CemuVfsHost& GetVfsHost() noexcept

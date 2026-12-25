@@ -197,6 +197,14 @@ namespace Smash4Online::Detail
 			else
 				onlineDir = ActiveSettings::GetUserDataPath(fgMode ? "4glory" : "brawlonline").string();
 		}
+		if (!ForGloryOnline::Hygiene::GlobalOnlineEventLogger().IsEnabled())
+		{
+			const char* envEvents = std::getenv("FORGLORY_EVENTS_JSONL");
+			if (!envEvents || !envEvents[0])
+				envEvents = std::getenv("SM4SHNET_EVENTS_JSONL");
+			ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Configure(
+				onlineDir, LaunchSettings::GetHarnessPort().has_value(), envEvents);
+		}
 
 		// Endpoint precedence (highest -> lowest):
 		//   1. Explicit CLI flags (--mm-host / --mm-port)
@@ -682,6 +690,7 @@ namespace Smash4Online
 			SetTransientCssErrorLocked("Could not start matchmaking (sign in via launcher)");
 			return false;
 		}
+		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(true);
 		TransitionPhase(MatchLifecyclePhase::Searching);
 		if (canPracticeQueue)
 			g_pendingEnterPractice.store(true, std::memory_order_release);
@@ -1799,6 +1808,7 @@ namespace Smash4Online
 		if (!g_eligible.load(std::memory_order_acquire) || !BrawlOnlineCore::IsAvailable())
 			return false;
 		EnsureBrawlOnlineCoreInit();
+		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(true);
 		bool wasOn1v1Css = false;
 		{
 			std::lock_guard lk(g_mtx);
@@ -1837,6 +1847,7 @@ namespace Smash4Online
 		std::string err;
 		if (!BrawlOnlineCore::RoomJoin(roomCode, &err))
 			return false;
+		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(true);
 		bool wasOn1v1Css = false;
 		{
 			std::lock_guard lk(g_mtx);
@@ -2438,6 +2449,7 @@ namespace Smash4Online
 			out["disabled_btn_blocks"] = picojson::value(static_cast<double>(g_disabledBtnBlockHits));
 			out["css_offline_btn_suppressed"] = picojson::value(static_cast<double>(g_cssOfflineBtnSuppressedHits));
 			out["css_offline_exit_blocked"] = picojson::value(static_cast<double>(g_cssOfflineExitBlockedHits));
+			out["online_mode"] = picojson::value(ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode());
 			out["online_css_session"] = picojson::value(g_onlineCssSession);
 			out["on_css_live"] = picojson::value(g_onCssLive);
 			out["css_locked"] = picojson::value(g_onlineCssLock);
@@ -2488,6 +2500,8 @@ namespace Smash4Online
 			rrObj["item_frequency"] = picojson::value(static_cast<double>(g_roomRules.itemFrequency));
 			rrObj["hazards"] = picojson::value(g_roomRules.hazards);
 			rrObj["stock_control"] = picojson::value(g_roomRules.stockControl);
+			rrObj["handicap"] = picojson::value(g_roomRules.handicap);
+			rrObj["handicap_max_percent"] = picojson::value(static_cast<double>(g_roomRules.handicapMaxPercent));
 			rrObj["best_of"] = picojson::value(static_cast<double>(g_roomRules.bestOf));
 			rrObj["stage_choice"] = picojson::value(static_cast<double>(g_roomRules.stageChoice));
 			rrObj["bans"] = picojson::value(static_cast<double>(g_roomRules.bans));
@@ -2611,6 +2625,63 @@ namespace Smash4Online
 				return val;
 			return true;
 		}
+
+		// Preserves Smash 4's live in-RAM SaveData (system_data.bin + adjacent account_data.bin +
+		// GuestMiiManager SaveData Mii slots) across Rollback::RestoreBaseSnapshot() so any
+		// nametag/control profile, custom Mii, option, or My Music edit created after BaseSnapshot
+		// capture is never rewound in RAM or deleted on disk auto-save. Also bumps the snapshot
+		// rewind epoch so any in-flight async FSA save-write completion cannot corrupt rewound RAM.
+		bool RestoreBaseSnapshotPreservingSaveData(int32_t& coreIndex)
+		{
+			auto readGuestBe32 = [](uint32_t va, uint32_t& out) noexcept -> bool {
+				if (va < 0x10000000u || !memory_isAddressRangeAccessible(va, 4u))
+					return false;
+				out = ReadBE32(va);
+				return true;
+			};
+			auto readGuestBytes = [](uint32_t va, uint8_t* dst, size_t len) noexcept -> bool {
+				if (!dst || len == 0u || va < 0x10000000u ||
+				    !memory_isAddressRangeAccessible(va, static_cast<uint32_t>(len)))
+					return false;
+				std::memcpy(dst, memory_getPointerFromVirtualOffset(va), len);
+				return true;
+			};
+			auto writeGuestBytes = [](uint32_t va, const uint8_t* src, size_t len) noexcept -> bool {
+				if (!src || len == 0u || va < 0x10000000u ||
+				    !memory_isAddressRangeAccessible(va, static_cast<uint32_t>(len)))
+					return false;
+				uint8_t* dst = memory_getPointerFromVirtualOffset(va);
+				Rollback::EnsureWritable(dst, len);
+				std::memcpy(dst, src, len);
+				return true;
+			};
+
+			ForGloryOnline::Hygiene::LiveSaveDataPreservationSnapshot saveSnap{};
+			const bool capturedSave = ForGloryOnline::Hygiene::CaptureLiveSaveDataBeforeBaseRestore(
+				saveSnap, readGuestBe32, readGuestBytes);
+
+			ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().BumpSnapshotRestoreEpoch();
+			if (!Rollback::RestoreBaseSnapshot(coreIndex))
+				return false;
+			ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().BumpSnapshotRestoreEpoch();
+
+			if (capturedSave)
+			{
+				const auto res = ForGloryOnline::Hygiene::RestoreLiveSaveDataAfterBaseRestore(
+					saveSnap, readGuestBe32, readGuestBytes, writeGuestBytes);
+				if (res.systemDataChanged || res.restoredAccountData || res.restoredGuestMiiSlots)
+				{
+					cemuLog_log(LogType::Force,
+						"[Smash4Online] Preserved live SaveData across BaseSnapshot restore (sys={} profiles={} miis={} acc={} gmSlots={})",
+						res.restoredSystemData ? 1 : 0,
+						res.profilesChanged ? 1 : 0,
+						res.miiTableChanged ? 1 : 0,
+						res.restoredAccountData ? 1 : 0,
+						res.restoredGuestMiiSlots ? 1 : 0);
+				}
+			}
+			return true;
+		}
 	} // namespace Detail
 
 	void SetAutoSkipResults(bool enabled)
@@ -2714,6 +2785,17 @@ namespace Smash4Online
 					cemuLog_log(LogType::Force, "[Smash4Online] BaseSnapshot captured at bootFrame={} (scene={}, state={}, seq=0x{:08x}, mgr=0x{:08x}, css=0x{:08x}, portraitState={}) - ready",
 						bootFrame, GetCurrentSceneName(), StateToString(g_state.load(std::memory_order_acquire)),
 						g_baseSnapshotSeqSceneThis, g_baseSnapshotSceneMgrThis, g_baseSnapshotCssSceneThis, portraitTopState);
+					{
+						const std::string fields =
+							std::string("{\"portrait_state\":") + std::to_string(portraitTopState) + "}";
+						ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(
+							"base_snapshot_capture",
+							bootFrame,
+							GetCurrentSceneName(),
+							ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode(),
+							StateToString(g_state.load(std::memory_order_acquire)),
+							fields);
+					}
 				}
 			}
 			else if (bootFrame == quiesceIn.cssEnteredBootFrame + 90u)
@@ -2791,7 +2873,7 @@ namespace Smash4Online
 			g_practiceFighterActivated.store(false, std::memory_order_release);
 			g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 			g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
-			if (!Rollback::RestoreBaseSnapshot(ci))
+			if (!RestoreBaseSnapshotPreservingSaveData(ci))
 			{
 				g_inPracticeQueue.store(false, std::memory_order_release);
 				return false;
@@ -3127,9 +3209,33 @@ namespace Smash4Online
 					lcSnap.armedEntryGen, lcSnap.liveCssGen, lcSnap.finalizedCssGen,
 					lcSnap.menuSeqTransitionInFlight ? 1 : 0, onCssLiveFlag ? 1 : 0);
 			}
+			// Keep authoritative IsOnlineMode() in sync with MenuButtonSequenceScene views
+			// (MenuViewWifiScene / MenuViewWifiOtherScene / With Friends modal = online;
+			// backing out to offline Main Menu / Smash submenu = offline).
+			if (curScene == "MenuButtonSequenceScene" && !shouldRunCssExit)
+			{
+				const int32_t mViewId = g_activeMenuViewId.load(std::memory_order_acquire);
+				const uint32_t mViewVtbl = g_activeMenuViewVtbl.load(std::memory_order_acquire);
+				const bool onWifiMenu = (mViewId == 2) || (mViewVtbl == 0x1010F20Cu) || (mViewVtbl == 0x1010F05Cu);
+				bool hasModalOrOnline = false;
+				{
+					std::lock_guard lk(g_mtx);
+					hasModalOrOnline = g_onlineCssSession || g_inRoomSessionMode || (g_codePrompt != CodePromptKind::None);
+				}
+				const bool wantOnlineMenu = onWifiMenu || hasModalOrOnline ||
+				                            hasPendingReplace || pendingMenuSeqToCss || pendingMenuViewExit;
+				ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(wantOnlineMenu);
+			}
 			// Leaving Online CSS back to menus automatically cancels search, unlocks CSS, and leaves active room.
 			if (shouldRunCssExit)
 			{
+				ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(
+					"quit_reason",
+					bootFrameNow,
+					curScene,
+					ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode(),
+					StateToString(curState),
+					"{\"reason\":\"menu_return\"}");
 				{
 					bool wasPaired = false;
 					bool hadLegacyPaired = false;
@@ -3239,8 +3345,16 @@ namespace Smash4Online
 				if (IsForGloryMode())
 					ForGloryOnline::Extensions::SetModRulesetSuspendedForOnlineRoom(false);
 #endif
+				if (!reenterAfterInPlaceHandoff)
+				{
+					const int32_t mViewId = g_activeMenuViewId.load(std::memory_order_acquire);
+					const uint32_t mViewVtbl = g_activeMenuViewVtbl.load(std::memory_order_acquire);
+					const bool stillOnWifiMenu = (mViewId == 2) || (mViewVtbl == 0x1010F20Cu) || (mViewVtbl == 0x1010F05Cu);
+					ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(stillOnWifiMenu);
+				}
 				if (reenterAfterInPlaceHandoff)
 				{
+					ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(true);
 					EnsureBrawlOnlineCoreInit();
 					if (reenterMode == BrawlOnlineCore::SearchMode::Direct)
 						BrawlOnlineCore::SetDirectSearchOptions(reenterMaxP, reenterTeams, reenterTeamId);
@@ -3372,6 +3486,7 @@ namespace Smash4Online
 					g_lastLauncherJoinSeq = room.launcherJoinSeq;
 					g_lastLauncherCreateSeq = room.launcherCreateSeq;
 					ArmBootJoinCurtain(isJoinReq ? "Joining Room..." : "Creating Room...");
+					ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(true);
 					g_btn08Widget.store(0u, std::memory_order_release);
 					{
 						std::lock_guard lk(g_mtx);
@@ -3441,6 +3556,7 @@ namespace Smash4Online
 						if (curState == State::Searching)
 							CancelMatchmaking();
 						EnsureBrawlOnlineCoreInit();
+						ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(true);
 						if (lmode == BrawlOnlineCore::SearchMode::Direct)
 						{
 							BrawlOnlineCore::SetDirectSearchOptions(
@@ -3541,6 +3657,7 @@ namespace Smash4Online
 					}
 					else if (StartMatchmaking(lmode, lcode))
 					{
+						ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(true);
 						{
 							std::lock_guard lk(g_mtx);
 							g_onlineCssSession = true;
@@ -3949,6 +4066,26 @@ namespace Smash4Online
 			}
 			else if (doReenterStrike)
 			{
+				// Re-snapshot live local Nametag/KeyConfig across Bo3 Game 2/3 & StageSetup
+				// so any control/tag edit created or updated after Game 1 carries cleanly forward.
+				if (ho.localSlot >= 0 && ho.localSlot < 8)
+				{
+					bool freshHasKc = false;
+					std::array<uint8_t, 60> freshKc{};
+					std::string freshTag;
+					SnapshotLocalKeyConfigAndNameTagForMatch(
+						ho.localSlot, /*projectForNetplay=*/true, freshHasKc, freshKc, freshTag);
+					std::lock_guard lk(g_mtx);
+					auto& lp = g_activeSetup.players[ho.localSlot];
+					if (freshHasKc)
+					{
+						lp.hasKeyConfig = true;
+						lp.keyConfig = freshKc;
+					}
+					if (!freshTag.empty())
+						lp.nametag = freshTag;
+					setup = g_activeSetup;
+				}
 				const auto ss = (BrawlOnlineCore::IsAvailable() && g_coreInited)
 					? BrawlOnlineCore::StageSetupCurrent()
 					: BrawlOnlineCore::StageSetupView{};
@@ -4062,6 +4199,18 @@ namespace Smash4Online
 			BumpFilterSnapEpoch();
 			cemuLog_log(LogType::Force, "[Smash4Online] Results screen active - detached network rollback cleanly (bo3Next={}, stayPaired={})",
 				bo3Next ? 1 : 0, stayPaired ? 1 : 0);
+			{
+				const std::string fields =
+					std::string("{\"bo3_next\":") + (bo3Next ? "true" : "false") +
+					",\"stay_paired\":" + (stayPaired ? "true" : "false") + "}";
+				ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(
+					"results_detach",
+					bootFrame,
+					GetCurrentSceneName(),
+					ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode(),
+					StateToString(State::ReturningToCss),
+					fields);
+			}
 			curState = State::ReturningToCss;
 			curPhase = MatchLifecyclePhase::ReturningToCss;
 		}
@@ -4222,6 +4371,19 @@ namespace Smash4Online
 			{
 				cemuLog_log(LogType::Force, "[Smash4Online] Clean match abort triggered ({}) - setting MeleePause abort flags & returning to CSS",
 					abortReason ? abortReason : "abort");
+				{
+					const char* reasonTag = isDesyncAbort ? "desync" : (isPeerDiscAbort ? "peer_disconnect" : (isLocalLrasAbort ? "lras" : "abort"));
+					const std::string fields =
+						std::string("{\"reason\":") + ForGloryOnline::Hygiene::JsonEscapeString(reasonTag) +
+						",\"detail\":" + ForGloryOnline::Hygiene::JsonEscapeString(abortReason ? abortReason : "abort") + "}";
+					ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(
+						"quit_reason",
+						bootFrame,
+						GetCurrentSceneName(),
+						ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode(),
+						StateToString(curState),
+						fields);
+				}
 				g_abortingToCss.store(true, std::memory_order_release);
 				g_loggedUnpausedAbort.store(false, std::memory_order_release);
 				g_loggedLrasFadeAbort.store(false, std::memory_order_release);
@@ -4404,7 +4566,7 @@ namespace Smash4Online
 					nextGameNum, nextSetup.matchSeed, true);
 			}
 #endif
-			if (Rollback::RestoreBaseSnapshot(coreIndex))
+			if (RestoreBaseSnapshotPreservingSaveData(coreIndex))
 			{
 				{
 					std::lock_guard lk(g_mtx);
@@ -4851,6 +5013,8 @@ namespace Smash4Online
 		g_activeLocalGcPort.store(0u, std::memory_order_release);
 		g_enabled.store(false, std::memory_order_release);
 		g_eligible.store(false, std::memory_order_release);
+		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().Reset();
+		ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Shutdown();
 		TransitionPhase(MatchLifecyclePhase::Disabled, ExitDisposition::None);
 	}
 

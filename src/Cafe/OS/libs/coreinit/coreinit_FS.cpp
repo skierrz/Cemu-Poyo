@@ -659,9 +659,11 @@ namespace coreinit
 		}
 		case FSA_CMD_OPERATION_TYPE::WRITE:
 		{
+			// Always notify write completion even if CLOSEFILE raced ahead and dropped
+			// s_trackedSaveHandleCount to 0, preventing pendingSaveRestores leaks.
+			OnlinePlugin::OnSaveDataWriteEnd(fsCmdBlockBody);
 			if (s_trackedSaveHandleCount.load(std::memory_order_relaxed) != 0u)
 			{
-				OnlinePlugin::OnSaveDataWriteEnd(fsCmdBlockBody);
 				if (const sint32 n = static_cast<sint32>(result); n > 0)
 				{
 					const auto& req = fsCmdBlockBody->fsaShimBuffer.request.cmdWriteFile;

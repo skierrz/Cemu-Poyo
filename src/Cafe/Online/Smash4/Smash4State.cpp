@@ -1,4 +1,5 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #endif
@@ -107,6 +108,20 @@ namespace Smash4Online::Detail
 		{
 			g_exitDisposition = ExitDisposition::None;
 		}
+		if (next == MatchLifecyclePhase::Searching ||
+		    next == MatchLifecyclePhase::CharPick ||
+		    next == MatchLifecyclePhase::StageStriking ||
+		    next == MatchLifecyclePhase::LaunchingMatch ||
+		    next == MatchLifecyclePhase::InMatchActive ||
+		    next == MatchLifecyclePhase::MatchEndedPendingExit ||
+		    next == MatchLifecyclePhase::ReturningToCss)
+		{
+			ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(true);
+		}
+		else if (next == MatchLifecyclePhase::Disabled)
+		{
+			ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(false);
+		}
 	}
 
 	void TransitionPhase(MatchLifecyclePhase next, ExitDisposition disp) noexcept
@@ -198,21 +213,32 @@ namespace Smash4Online::Detail
 		if (IsForGloryMode())
 			ForGloryOnline::Extensions::GetDefaultOnlineHandicapPolicy(modMode, modMaxPct);
 #endif
-		const bool modAllows = (modMode == 2u && modMaxPct > 0u);
+		const bool modAllows = (modMode == 2u);
 		if (inRoom)
 		{
 			if (roomHandicap)
 			{
-				const uint16_t req = (roomMaxPct > 0u) ? roomMaxPct : (modAllows ? modMaxPct : kMaxDirectHandicapPct);
+				const uint16_t req = (roomMaxPct > 0u)
+					? roomMaxPct
+					: ((modAllows && modMaxPct > 0u) ? modMaxPct : kMaxRoomCustomHandicapPct);
 				return ResolveEffectiveHandicapPolicy(searchMode, /*inRoom=*/true, /*modOrRulesetEnabled=*/true, req);
 			}
 			if (!hasRulesetCode && modAllows)
 			{
-				return ResolveEffectiveHandicapPolicy(searchMode, /*inRoom=*/true, /*modOrRulesetEnabled=*/true, modMaxPct);
+				const uint16_t req = (modMaxPct > 0u) ? modMaxPct : kMaxDirectHandicapPct;
+				return ResolveEffectiveHandicapPolicy(searchMode, /*inRoom=*/true, /*modOrRulesetEnabled=*/true, req);
 			}
 			return { 0u, 0u };
 		}
-		return ResolveEffectiveHandicapPolicy(searchMode, /*inRoom=*/false, modAllows, modMaxPct);
+		// Strictly separate Direct handicap cap (30%) from Ranked/Unranked/Twos Queue cap (0%).
+		if (searchMode == BrawlOnlineCore::SearchMode::Direct)
+		{
+			if (!modAllows)
+				return { 0u, 0u };
+			const uint16_t req = (modMaxPct > 0u) ? modMaxPct : kMaxDirectHandicapPct;
+			return ResolveEffectiveHandicapPolicy(searchMode, /*inRoom=*/false, /*modOrRulesetEnabled=*/true, req);
+		}
+		return ResolveEffectiveHandicapPolicy(searchMode, /*inRoom=*/false, modAllows, kMaxQueueHandicapPct);
 	}
 	std::atomic<int32_t> g_activeMenuViewId{ -1 };
 	std::atomic<uint32_t> g_activeMenuViewVtbl{ 0u };
@@ -395,14 +421,35 @@ namespace Smash4Online::Detail
 
 	void ArmPendingOnlineCssReplace(uint32_t sceneNameVa) noexcept
 	{
+		std::string prevScene;
+		BrawlOnlineCore::SearchMode modeSnap = BrawlOnlineCore::SearchMode::Unranked;
+		bool inRoomSnap = false;
 		if (sceneNameVa == kVaMeleeLocalSeqSceneName)
 		{
+			ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(true);
 			std::lock_guard lk(g_mtx);
+			prevScene = g_currentScene;
+			modeSnap = g_activeSearchMode;
+			inRoomSnap = g_inRoomSessionMode;
 			g_cssEntryLifecycle.ArmEntry(Rollback::GetBootSwapCount());
 			g_wasOnCss = false;
 			g_cssExitingToMenu = false;
 		}
 		g_pendingReplaceSceneNameVa.store(sceneNameVa, std::memory_order_release);
+		if (sceneNameVa == kVaMeleeLocalSeqSceneName && prevScene == "MenuButtonSequenceScene")
+		{
+			const std::string fields =
+				std::string("{\"action\":\"enter_online_css\",\"mode\":") +
+				std::to_string(static_cast<int>(modeSnap)) +
+				",\"in_room\":" + (inRoomSnap ? "true" : "false") + "}";
+			ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(
+				"menu_click",
+				Rollback::GetBootSwapCount(),
+				prevScene,
+				true,
+				StateToString(g_state.load(std::memory_order_acquire)),
+				fields);
+		}
 	}
 	bool g_cssAutoJoinedThisEntry = false;
 	bool g_onlineCssLock = false;
@@ -716,6 +763,16 @@ namespace Smash4Online::Detail
 namespace Smash4Online
 {
 	using namespace Detail;
+
+	bool IsOnlineMode() noexcept
+	{
+		return ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode();
+	}
+
+	void SetOnlineMode(bool active) noexcept
+	{
+		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(active);
+	}
 
 	bool IsActiveMatchPauseEnabled() noexcept
 	{

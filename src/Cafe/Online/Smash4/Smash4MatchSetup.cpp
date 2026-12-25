@@ -492,9 +492,11 @@ namespace Smash4Online::Detail
 		WriteBE32(kVaGlobalModeId, globalMode);
 		WriteCssRuleBlock(true, setup.teamBattle, setup.stockCount, setup.timeMinutes, setup.teamAttack,
 			pauseEnabled, style, damageRatio, scoreDisplay, damageGauge, handicapMode);
+		uint32_t rememberedMiiSlot = ForGloryOnline::Hygiene::kInvalidMiiSaveSlot;
 		{
 			std::lock_guard lk(g_mtx);
 			g_activeSetup.pauseEnabled = pauseEnabled;
+			rememberedMiiSlot = g_rememberedMiiSlot;
 		}
 		g_activeMatchPauseEnabled.store(pauseEnabled, std::memory_order_release);
 
@@ -569,6 +571,12 @@ namespace Smash4Online::Detail
 				miiFids[slot] = p.fighterId;
 				if (isMii)
 				{
+					uint32_t liveMiiSlot = ForGloryOnline::Hygiene::kInvalidMiiSaveSlot;
+					if (memory_isAddressRangeAccessible(sb + 0x18u + smash4_online::kCssSelMiiSlotOff, 4u))
+						liveMiiSlot = ReadBE32(sb + 0x18u + smash4_online::kCssSelMiiSlotOff);
+					const uint32_t validMiiSlot = ForGloryOnline::Hygiene::ResolveValidCssMiiSaveSlot(
+						p.fighterId, liveMiiSlot,
+						(slot == 0u) ? rememberedMiiSlot : ForGloryOnline::Hygiene::kInvalidMiiSaveSlot);
 					smash4_online::CustomMiiSyncRecord resolved{};
 					if (ResolveLocalRenderMiiForSlot(slot, p, setup.allowCustomMiiSize, resolved))
 					{
@@ -577,7 +585,9 @@ namespace Smash4Online::Detail
 						// BuildMatchFromCSS 0x03013238 reads sel_base + 0x1E via lbz (single u8)!
 						WriteU8(sb + 0x18u + smash4_online::kCssSelMiiFavColorOff, resolved.fav_color);
 						WriteU8(sb + 0x18u + smash4_online::kCssSelMiiFavColorOff + 1u, 0u);
-						WriteBE32(sb + 0x18u + smash4_online::kCssSelMiiSlotOff, 0xFFFFFFFFu);
+						// Preserve/inject a valid SaveData Mii slot (<99) BEFORE BuildMatchFromCSS /
+						// kVaStageSetPractice so PracticeScene mounts the Mii body/motionpack cleanly.
+						WriteBE32(sb + 0x18u + smash4_online::kCssSelMiiSlotOff, validMiiSlot);
 						miiHas[slot] = true;
 						miiRecs[slot] = resolved;
 					}
@@ -587,7 +597,7 @@ namespace Smash4Online::Detail
 						WriteBE16(sb + 0x18u + smash4_online::kCssSelMiiHatIdOff, 0u);
 						WriteU8(sb + 0x18u + smash4_online::kCssSelMiiFavColorOff, 0u);
 						WriteU8(sb + 0x18u + smash4_online::kCssSelMiiFavColorOff + 1u, 0u);
-						WriteBE32(sb + 0x18u + smash4_online::kCssSelMiiSlotOff, 0xFFFFFFFFu);
+						WriteBE32(sb + 0x18u + smash4_online::kCssSelMiiSlotOff, validMiiSlot);
 					}
 				}
 				else
@@ -1589,6 +1599,25 @@ namespace Smash4Online::Detail
 			gameNum, mr.winnerSlot, mr.isTeamBattle ? 1 : 0, mr.numWinners,
 			g_setWins[0], g_setWins[1], g_activeSetup.rankedMode ? 1 : 0,
 			g_pendingBo3NextGame ? 1 : 0, stayPaired ? 1 : 0, g_activeSetup.stageId);
+		{
+			const std::string fields =
+				std::string("{\"game\":") + std::to_string(gameNum) +
+				",\"winner_slot\":" + std::to_string(static_cast<unsigned>(mr.winnerSlot)) +
+				",\"teams\":" + (mr.isTeamBattle ? "true" : "false") +
+				",\"num_winners\":" + std::to_string(static_cast<unsigned>(mr.numWinners)) +
+				",\"set_wins\":[" + std::to_string(g_setWins[0]) + "," + std::to_string(g_setWins[1]) + "]" +
+				",\"ranked\":" + (g_activeSetup.rankedMode ? "true" : "false") +
+				",\"bo3_next\":" + (g_pendingBo3NextGame ? "true" : "false") +
+				",\"stay_paired\":" + (stayPaired ? "true" : "false") +
+				",\"stage\":" + std::to_string(static_cast<unsigned>(g_activeSetup.stageId)) + "}";
+			ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(
+				"match_result",
+				Rollback::GetBootSwapCount(),
+				g_currentScene,
+				ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode(),
+				StateToString(g_state.load(std::memory_order_acquire)),
+				fields);
+		}
 	}
 
 	void ApplyMeleeAbortFlags(uint32_t meleePausePtr) noexcept

@@ -931,6 +931,19 @@ namespace Smash4Online::Detail
 
 	void DisconnectPairedRematch(bool sendPacket, const std::string& notice) noexcept
 	{
+		{
+			const std::string fields =
+				std::string("{\"reason\":\"paired_disconnect\",\"local_initiated\":") +
+				(sendPacket ? "true" : "false") +
+				",\"notice\":" + ForGloryOnline::Hygiene::JsonEscapeString(notice) + "}";
+			ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(
+				"quit_reason",
+				Rollback::GetBootSwapCount(),
+				GetCurrentSceneName(),
+				ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode(),
+				StateToString(g_state.load(std::memory_order_acquire)),
+				fields);
+		}
 		if (sendPacket)
 		{
 			PreMatchPacket disc{};
@@ -1587,6 +1600,20 @@ namespace Smash4Online::Detail
 								rx.slot, rx.fighterId, rx.costumeId,
 								(g_charPickPeerPortColor != 0xFFu) ? static_cast<int>(g_charPickPeerPortColor) : -1,
 								peerHasKc ? 1 : 0, peerCustomTag);
+							{
+								const std::string fields =
+									std::string("{\"phase\":\"peer_locked\",\"slot\":") + std::to_string(static_cast<unsigned>(rx.slot)) +
+									",\"fighter\":" + std::to_string(static_cast<unsigned>(rx.fighterId)) +
+									",\"costume\":" + std::to_string(static_cast<unsigned>(rx.costumeId)) +
+									",\"has_kc\":" + (peerHasKc ? "true" : "false") + "}";
+								ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(
+									"s4cp_sync",
+									Rollback::GetBootSwapCount(),
+									g_currentScene,
+									ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode(),
+									StateToString(g_state.load(std::memory_order_acquire)),
+									fields);
+							}
 						}
 					}
 					else if (g_pairedRematchState == PairedRematchState::ActiveOnCss)
@@ -1881,6 +1908,19 @@ namespace Smash4Online::Detail
 #endif
 			cemuLog_log(LogType::Force, "[Smash4S4CP] Both players locked (acked={}) - advancing to Stage Select (skipStrike={})",
 				ackedByPeer ? 1 : 0, skipStrike ? 1 : 0);
+			{
+				const std::string fields =
+					std::string("{\"phase\":\"both_locked\",\"acked\":") + (ackedByPeer ? "true" : "false") +
+					",\"skip_strike\":" + (skipStrike ? "true" : "false") +
+					",\"local_slot\":" + std::to_string(ho.localSlot) + "}";
+				ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(
+					"s4cp_sync",
+					Rollback::GetBootSwapCount(),
+					GetCurrentSceneName(),
+					ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode(),
+					StateToString(g_state.load(std::memory_order_acquire)),
+					fields);
+			}
 			if (!skipStrike && g_seqSceneThis >= 0x10000000u && g_hasBuildMatchFromCss && g_hasStateStackReplaceTop)
 			{
 				{
@@ -2532,6 +2572,27 @@ namespace Smash4Online::Detail
 						sock.SendTo(&localSk, sizeof(localSk), ra);
 				cemuLog_log(LogType::Force, "[Smash4S4SK] Setup key matched: 0x{:016x} (acked={})",
 					static_cast<unsigned long long>(localKey), allAckedUs ? 1 : 0);
+				{
+					const EffectiveHandicapPolicy hcPol = GetActiveOnlineHandicapPolicy();
+					char hexKey[32]{};
+					std::snprintf(hexKey, sizeof(hexKey), "0x%016llx", static_cast<unsigned long long>(localKey));
+					const std::string fields =
+						std::string("{\"matched\":true,\"s4sk\":") + ForGloryOnline::Hygiene::JsonEscapeString(hexKey) +
+						",\"acked\":" + (allAckedUs ? "true" : "false") +
+						",\"mode\":" + std::to_string(static_cast<int>(ho.mode)) +
+						",\"stocks\":" + std::to_string(static_cast<unsigned>(setup.stockCount)) +
+						",\"time_minutes\":" + std::to_string(static_cast<unsigned>(setup.timeMinutes)) +
+						",\"handicap_mode\":" + std::to_string(static_cast<unsigned>(hcPol.handicapMode)) +
+						",\"handicap_max_pct\":" + std::to_string(static_cast<unsigned>(hcPol.maxHandicapPct)) +
+						",\"local_slot\":" + std::to_string(ho.localSlot) + "}";
+					ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(
+						"s4sk_match",
+						Rollback::GetBootSwapCount(),
+						GetCurrentSceneName(),
+						ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode(),
+						StateToString(g_state.load(std::memory_order_acquire)),
+						fields);
+				}
 				break;
 			}
 
@@ -2547,6 +2608,23 @@ namespace Smash4Online::Detail
 					{
 						cemuLog_log(LogType::Force, "[Smash4S4SK] SETUP KEY MISMATCH! local=0x{:016x} peer[slot={}]=0x{:016x}",
 							static_cast<unsigned long long>(localKey), rxSk.slot, static_cast<unsigned long long>(rxSk.setupKey));
+						{
+							char hexLocal[32]{};
+							char hexPeer[32]{};
+							std::snprintf(hexLocal, sizeof(hexLocal), "0x%016llx", static_cast<unsigned long long>(localKey));
+							std::snprintf(hexPeer, sizeof(hexPeer), "0x%016llx", static_cast<unsigned long long>(rxSk.setupKey));
+							const std::string fields =
+								std::string("{\"matched\":false,\"s4sk\":") + ForGloryOnline::Hygiene::JsonEscapeString(hexLocal) +
+								",\"peer_s4sk\":" + ForGloryOnline::Hygiene::JsonEscapeString(hexPeer) +
+								",\"peer_slot\":" + std::to_string(static_cast<unsigned>(rxSk.slot)) + "}";
+							ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(
+								"s4sk_match",
+								Rollback::GetBootSwapCount(),
+								GetCurrentSceneName(),
+								ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode(),
+								StateToString(g_state.load(std::memory_order_acquire)),
+								fields);
+						}
 						mismatch = true;
 						break;
 					}

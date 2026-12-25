@@ -248,6 +248,11 @@ namespace Smash4Online::Detail
 		g_recentCodeIdx = 0;
 	}
 
+	namespace
+	{
+		ForGloryOnline::Hygiene::SavedOfflineStageSwitchState g_savedOfflineStageSwitch{};
+	} // namespace
+
 	// Write locked BrawlOnline competitive rules into appState (0x10488240).
 	// Note: Do NOT overwrite slot 0 in 0x1048BDCC directly before Smash 4 binds VPAD 0 -
 	// P1 joins cleanly via Smash 4's native controller join so it gets a real red P1 panel & hand cursor!
@@ -263,6 +268,19 @@ namespace Smash4Online::Detail
 		std::memcpy(g_savedOfflineRules.live.data(), memory_getPointerFromVirtualOffset(kVaAppState + kAppRuleLiveOff), 0x18u);
 		std::memcpy(g_savedOfflineRules.backup.data(), memory_getPointerFromVirtualOffset(kVaAppState + kAppRuleBackupOff), 0x18u);
 		std::memcpy(g_savedOfflineRules.items.data(), memory_getPointerFromVirtualOffset(kVaAppState + 0xE4u), 0x10u);
+		if (memory_isAddressRangeAccessible(
+		        kVaAppState + ForGloryOnline::Hygiene::kAppStageSwitchRangeOff,
+		        ForGloryOnline::Hygiene::kAppStageSwitchRangeSize))
+		{
+			std::memcpy(g_savedOfflineStageSwitch.bytes.data(),
+			            memory_getPointerFromVirtualOffset(kVaAppState + ForGloryOnline::Hygiene::kAppStageSwitchRangeOff),
+			            ForGloryOnline::Hygiene::kAppStageSwitchRangeSize);
+			g_savedOfflineStageSwitch.saved = true;
+		}
+		else
+		{
+			g_savedOfflineStageSwitch.saved = false;
+		}
 		g_savedOfflineRules.globalMode = ReadBE32(kVaGlobalModeId);
 		g_savedOfflineRules.saved = true;
 	}
@@ -273,14 +291,38 @@ namespace Smash4Online::Detail
 		if (!g_savedOfflineRules.saved)
 			return;
 		if (memory_isAddressRangeAccessible(kVaAppState + kAppRuleLiveOff, 0x18u))
-			std::memcpy(memory_getPointerFromVirtualOffset(kVaAppState + kAppRuleLiveOff), g_savedOfflineRules.live.data(), 0x18u);
+		{
+			uint8_t* dst = memory_getPointerFromVirtualOffset(kVaAppState + kAppRuleLiveOff);
+			Rollback::EnsureWritable(dst, 0x18u);
+			std::memcpy(dst, g_savedOfflineRules.live.data(), 0x18u);
+		}
 		if (memory_isAddressRangeAccessible(kVaAppState + kAppRuleBackupOff, 0x18u))
-			std::memcpy(memory_getPointerFromVirtualOffset(kVaAppState + kAppRuleBackupOff), g_savedOfflineRules.backup.data(), 0x18u);
+		{
+			uint8_t* dst = memory_getPointerFromVirtualOffset(kVaAppState + kAppRuleBackupOff);
+			Rollback::EnsureWritable(dst, 0x18u);
+			std::memcpy(dst, g_savedOfflineRules.backup.data(), 0x18u);
+		}
 		if (memory_isAddressRangeAccessible(kVaAppState + 0xE4u, 0x10u))
-			std::memcpy(memory_getPointerFromVirtualOffset(kVaAppState + 0xE4u), g_savedOfflineRules.items.data(), 0x10u);
+		{
+			uint8_t* dst = memory_getPointerFromVirtualOffset(kVaAppState + 0xE4u);
+			Rollback::EnsureWritable(dst, 0x10u);
+			std::memcpy(dst, g_savedOfflineRules.items.data(), 0x10u);
+		}
+		if (g_savedOfflineStageSwitch.saved &&
+		    memory_isAddressRangeAccessible(
+		        kVaAppState + ForGloryOnline::Hygiene::kAppStageSwitchRangeOff,
+		        ForGloryOnline::Hygiene::kAppStageSwitchRangeSize))
+		{
+			uint8_t* dst = memory_getPointerFromVirtualOffset(
+				kVaAppState + ForGloryOnline::Hygiene::kAppStageSwitchRangeOff);
+			Rollback::EnsureWritable(dst, ForGloryOnline::Hygiene::kAppStageSwitchRangeSize);
+			std::memcpy(dst, g_savedOfflineStageSwitch.bytes.data(),
+			            ForGloryOnline::Hygiene::kAppStageSwitchRangeSize);
+		}
+		g_savedOfflineStageSwitch.saved = false;
 		WriteBE32(kVaGlobalModeId, g_savedOfflineRules.globalMode);
 		g_savedOfflineRules.saved = false;
-		cemuLog_log(LogType::Force, "[Smash4OnlineUI] Restored saved offline rules on Online CSS exit");
+		cemuLog_log(LogType::Force, "[Smash4OnlineUI] Restored saved offline rules & stage switch on Online CSS exit");
 	}
 
 	static RoomRulesConfig Effective1v1Rules() noexcept
@@ -797,6 +839,8 @@ namespace Smash4Online::Detail
 
 	void ClearOnlineCssMsbtOverrides()
 	{
+		ClearMsbtOverride("MmenPopup_button_1");
+		ClearMsbtOverride("MmenPopup_button_2");
 		ClearMsbtOverride("MmelChara_9");
 		ClearMsbtOverride("MmelChara_10");
 		ClearMsbtOverride("MmelRule_3");
@@ -839,15 +883,12 @@ namespace Smash4Online::Detail
 		auto padSlots = BuildOnlineCssEntryPadSlots(localSlot, slotAlreadyHuman, activeSrc, activeGcPort);
 		if (slotAlreadyHuman && localSlot >= 0 && localSlot < 8 && overridePadSlot >= 0 && overridePadSlot < 26)
 			padSlots[static_cast<size_t>(localSlot)] = static_cast<uint8_t>(overridePadSlot);
-		for (uint32_t s = 0u; s < 8u; ++s)
-		{
-			const uint32_t padEntry = kVaAppState + 0xB58u + s * 12u;
-			if (memory_isAddressRangeAccessible(padEntry, 1u))
-				WriteU8(padEntry + 0x00u, padSlots[s]);
-			const uint32_t gsPadSlot = kVaCssSelectionBlock + kCssPadSlotsOff + s;
-			if (memory_isAddressRangeAccessible(gsPadSlot, 1u))
-				WriteU8(gsPadSlot, padSlots[s]);
-		}
+		ForGloryOnline::Hygiene::WriteAllCssPadSlotTables(
+			kVaAppState, kVaCssSelectionBlock, kCssPadSlotsOff, padSlots,
+			[](uint32_t va, uint8_t val) noexcept {
+				if (memory_isAddressRangeAccessible(va, 1u))
+					WriteU8(va, val);
+			});
 	}
 
 	void WriteCssPadSlotsToGuest(int localSlot, bool slotAlreadyHuman) noexcept
@@ -2407,10 +2448,36 @@ namespace Smash4Online::Detail
 			SendS4cpPacket();
 			UpdateOnlineCssMsbtOverrides();
 			g_pendingCssSfx.store(1u, std::memory_order_release);
+			{
+				const std::string fields =
+					std::string("{\"context\":\"char_pick\",\"slot\":") + std::to_string(cpMySlot) +
+					",\"fighter\":" + std::to_string(static_cast<unsigned>(lockedFid)) +
+					",\"costume\":" + std::to_string(static_cast<unsigned>(liveCid)) + "}";
+				ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(
+					"css_lock",
+					Rollback::GetBootSwapCount(),
+					GetCurrentSceneName(),
+					ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode(),
+					StateToString(g_state.load(std::memory_order_acquire)),
+					fields);
+			}
 			return;
 		}
 		if (inTwos)
 		{
+			{
+				const std::string fields =
+					std::string("{\"context\":\"twos\",\"slot\":") + std::to_string(localSlot) +
+					",\"fighter\":" + std::to_string(static_cast<unsigned>(liveFid)) +
+					",\"costume\":" + std::to_string(static_cast<unsigned>(liveCid)) + "}";
+				ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(
+					"css_lock",
+					Rollback::GetBootSwapCount(),
+					GetCurrentSceneName(),
+					ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode(),
+					StateToString(g_state.load(std::memory_order_acquire)),
+					fields);
+			}
 			StartMatchmaking(BrawlOnlineCore::SearchMode::Twos, {});
 			return;
 		}
@@ -2449,6 +2516,20 @@ namespace Smash4Online::Detail
 				}
 				RoomSetReady(true);
 				g_pendingCssSfx.store(1u, std::memory_order_release);
+				{
+					const std::string fields =
+						std::string("{\"context\":\"room\",\"slot\":") + std::to_string(localSlot) +
+						",\"is_host\":" + (rm.isHost ? "true" : "false") +
+						",\"fighter\":" + std::to_string(static_cast<unsigned>(liveFid)) +
+						",\"costume\":" + std::to_string(static_cast<unsigned>(liveCid)) + "}";
+					ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(
+						"css_lock",
+						Rollback::GetBootSwapCount(),
+						GetCurrentSceneName(),
+						ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode(),
+						StateToString(g_state.load(std::memory_order_acquire)),
+						fields);
+				}
 			}
 		}
 		else if (mode == BrawlOnlineCore::SearchMode::Direct)
@@ -2460,6 +2541,19 @@ namespace Smash4Online::Detail
 			}
 			if (!activeDirectCode.empty())
 			{
+				{
+					const std::string fields =
+						std::string("{\"context\":\"direct\",\"slot\":") + std::to_string(localSlot) +
+						",\"fighter\":" + std::to_string(static_cast<unsigned>(liveFid)) +
+						",\"costume\":" + std::to_string(static_cast<unsigned>(liveCid)) + "}";
+					ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(
+						"css_lock",
+						Rollback::GetBootSwapCount(),
+						GetCurrentSceneName(),
+						ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode(),
+						StateToString(g_state.load(std::memory_order_acquire)),
+						fields);
+				}
 				StartMatchmaking(BrawlOnlineCore::SearchMode::Direct, activeDirectCode);
 			}
 			else
@@ -2473,6 +2567,20 @@ namespace Smash4Online::Detail
 		}
 		else
 		{
+			{
+				const std::string fields =
+					std::string("{\"context\":\"queue\",\"mode\":") + std::to_string(static_cast<int>(mode)) +
+					",\"slot\":" + std::to_string(localSlot) +
+					",\"fighter\":" + std::to_string(static_cast<unsigned>(liveFid)) +
+					",\"costume\":" + std::to_string(static_cast<unsigned>(liveCid)) + "}";
+				ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(
+					"css_lock",
+					Rollback::GetBootSwapCount(),
+					GetCurrentSceneName(),
+					ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode(),
+					StateToString(g_state.load(std::memory_order_acquire)),
+					fields);
+			}
 			StartMatchmaking(mode, {});
 		}
 	}

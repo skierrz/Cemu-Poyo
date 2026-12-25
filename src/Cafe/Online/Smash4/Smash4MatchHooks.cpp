@@ -165,6 +165,52 @@ namespace Smash4Online::Detail
 		{
 			UpdateSceneNameFromGuestArg(ctx.gpr[4] + 8u);
 			const std::string targetScene = GetCurrentSceneName();
+			bool inRoomNow = false;
+			bool onlineCssNow = false;
+			{
+				std::lock_guard lk(g_mtx);
+				inRoomNow = g_inRoomSessionMode && g_onlineCssSession;
+				onlineCssNow = g_onlineCssSession;
+			}
+			const int32_t curViewId = g_activeMenuViewId.load(std::memory_order_acquire);
+			const uint32_t curViewVtbl = g_activeMenuViewVtbl.load(std::memory_order_acquire);
+			const bool onlineMenuViewNow = (curViewId == 2) || (curViewVtbl == 0x1010F20Cu) || (curViewVtbl == 0x1010F05Cu);
+			const bool bootToOnlineNow = g_bootToOnlinePending.load(std::memory_order_acquire) ||
+			                             g_bootToOnlineWantWifiView.load(std::memory_order_acquire);
+			const bool menuSeqToCssNow = g_pendingMenuSeqToCss.load(std::memory_order_acquire) ||
+			                             g_pendingMenuViewExit.load(std::memory_order_acquire);
+			const bool enteredOfflineScene =
+				ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().OnSceneEntered(
+					targetScene, inRoomNow, onlineCssNow, onlineMenuViewNow,
+					bootToOnlineNow, menuSeqToCssNow);
+			if (enteredOfflineScene)
+			{
+				bool hadSavedOfflineRules = false;
+				{
+					std::lock_guard lk(g_mtx);
+					if (targetScene != "MenuButtonSequenceScene" && targetScene != "MeleeLocalSequenceScene")
+					{
+						g_onlineCssSession = false;
+						g_onCssLive = false;
+					}
+					hadSavedOfflineRules = g_savedOfflineRules.saved;
+				}
+				if (hadSavedOfflineRules)
+				{
+					ClearOnlineCssMsbtOverrides();
+					RestoreOfflineRulesIfSaved();
+				}
+				const std::string fields =
+					std::string("{\"in_room\":") + (inRoomNow ? "true" : "false") +
+					",\"restored_rules\":" + (hadSavedOfflineRules ? "true" : "false") + "}";
+				ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(
+					"offline_scene_enter",
+					Rollback::GetBootSwapCount(),
+					targetScene,
+					false,
+					StateToString(g_state.load(std::memory_order_acquire)),
+					fields);
+			}
 #if defined(ENABLE_4GLORY_PLUGIN)
 			if (IsForGloryMode())
 			{
@@ -184,9 +230,11 @@ namespace Smash4Online::Detail
 				ctx.gpr[4] = origR4;
 				UpdateSceneNameFromGuestArg(origR4 + 8u);
 				g_bootToOnlineWantWifiView.store(true, std::memory_order_release);
+				ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(true);
 			}
 			else if (targetScene == "MeleeViewAnyoneMatchingScene" && g_hasSceneReqSetName)
 			{
+				ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(true);
 				BrawlOnlineCore::SearchMode mode = BrawlOnlineCore::SearchMode::Unranked;
 				std::string code;
 				bool openPrompt = false;
@@ -624,11 +672,25 @@ namespace Smash4Online::Detail
 				    sceneReqVa != 0u && memory_isAddressRangeAccessible(sceneReqVa, 72))
 				{
 					MatchSetup ps{};
+					uint32_t remMiiSlot = ForGloryOnline::Hygiene::kInvalidMiiSaveSlot;
 					{
 						std::lock_guard lk(g_mtx);
 						ps = g_activeSetup;
+						remMiiSlot = g_rememberedMiiSlot;
 					}
+					constexpr uint32_t kCssSelMiiSlotOffset = 0x40u;
+					uint32_t preLiveMiiSlot = ForGloryOnline::Hygiene::kInvalidMiiSaveSlot;
+					if (memory_isAddressRangeAccessible(kVaCssSelectionBlock + 0x18u + kCssSelMiiSlotOffset, 4u))
+						preLiveMiiSlot = ReadBE32(kVaCssSelectionBlock + 0x18u + kCssSelMiiSlotOffset);
 					InjectPreBuildMatchSetup(ps);
+					if (ps.players[0].active && ps.players[0].fighterId >= 1u && ps.players[0].fighterId <= 3u)
+					{
+						// Preserve/inject valid kCssSelMiiSlotOff BEFORE kVaStageSetPractice(1u) so
+						// BuildMatchFromCSS mounts the Mii body/motionpack before PracticeScene spawns.
+						const uint32_t validSlot = ForGloryOnline::Hygiene::ResolveValidCssMiiSaveSlot(
+							ps.players[0].fighterId, preLiveMiiSlot, remMiiSlot);
+						WriteBE32(kVaCssSelectionBlock + 0x18u + kCssSelMiiSlotOffset, validSlot);
+					}
 					WriteBE32(kVaGlobalModeId, 0x37u);
 					// Invoke PracticeScene's own match/stage setup helpers (from 0x02177290 & 0x02fdcb54).
 					// kVaStageSetPractice (0x03014D3C) rebuilds MatchPlayerSetup[0..7] via BuildMatchFromCSS (0x03012D34),
@@ -1069,6 +1131,7 @@ namespace Smash4Online::Detail
 			ForGloryOnline::Extensions::RefreshGcTriggerFixAutoYield();
 #endif
 		bool isOnlineCss = false;
+		bool armedBaseCapture = false;
 		{
 			std::lock_guard lk(g_mtx);
 			g_cssSceneThis = 0u;
@@ -1107,14 +1170,40 @@ namespace Smash4Online::Detail
 				g_panelP1McForced = false;
 				g_lastCommittedPanel.fill({});
 			}
-			if (!g_seenCssEnterState)
+			if (isOnlineCss && !g_seenCssEnterState)
 			{
 				g_seenCssEnterState = true;
 				g_cssEnteredBootFrame = Rollback::GetBootSwapCount();
 				g_pendingBaseCapture = true;
+				armedBaseCapture = true;
 				cemuLog_log(LogType::Force, "[Smash4Online] MeleeLocalSequenceScene::PushCSS (0x02176FAC) at bootFrame={} (this=0x{:08x}) - arming BaseSnapshot capture",
 					g_cssEnteredBootFrame, g_seqSceneThis);
 			}
+		}
+		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(isOnlineCss);
+		if (!isOnlineCss)
+		{
+			ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(
+				"offline_scene_enter",
+				Rollback::GetBootSwapCount(),
+				"CharacterSelectNormalScene",
+				false,
+				StateToString(g_state.load(std::memory_order_acquire)),
+				"{\"context\":\"offline_css\"}");
+		}
+		else
+		{
+			const bool returningNow = (GetMatchLifecyclePhase() == MatchLifecyclePhase::ReturningToCss);
+			const std::string fields =
+				std::string("{\"returning\":") + (returningNow ? "true" : "false") +
+				",\"arming_base_capture\":" + (armedBaseCapture ? "true" : "false") + "}";
+			ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(
+				"push_css",
+				Rollback::GetBootSwapCount(),
+				"CharacterSelectNormalScene",
+				true,
+				StateToString(g_state.load(std::memory_order_acquire)),
+				fields);
 		}
 		if (isOnlineCss)
 			ApplyOnlineCssRulesAndAutoJoin(true);
@@ -1744,8 +1833,25 @@ namespace Smash4Online
 			g_hasUiSfxRelease = true;
 		if (PoyoBridge::VerifyGuestSig4(kVaLumenMcGetChild, { 0x7C0802A6u, 0x9421FFE8u, 0x93E10014u, 0x7C9F2378u }))
 			g_hasLumenMcGetChild = true;
-		if (PoyoBridge::VerifyGuestSig4(kVaLumenMcSetLabel, { 0x7C0802A6u, 0x9421FFE8u, 0x93810008u, 0x7C9C2378u }))
-			g_hasLumenMcSetLabel = true;
+		if (memory_isAddressRangeAccessible(kVaLumenMcSetLabel, 16u))
+		{
+			const std::array<uint32_t, 4> words = {
+				ReadBE32(kVaLumenMcSetLabel + 0u),
+				ReadBE32(kVaLumenMcSetLabel + 4u),
+				ReadBE32(kVaLumenMcSetLabel + 8u),
+				ReadBE32(kVaLumenMcSetLabel + 12u),
+			};
+			if (ForGloryOnline::Hygiene::IsValidLumenMcSetLabelEntry(words))
+			{
+				g_hasLumenMcSetLabel = true;
+				if (words[0] != ForGloryOnline::Hygiene::kLumenMcSetLabelVanillaPrologue[0])
+				{
+					cemuLog_log(LogType::Force,
+						"[Smash4Online] kVaLumenMcSetLabel (0x{:08x}) has valid PPC branch trampoline (0x{:08x}) - keeping native SSS/Lumen animations enabled",
+						kVaLumenMcSetLabel, words[0]);
+				}
+			}
+		}
 		if (PoyoBridge::VerifyGuestSig4(kVaLumenMcGotoAndStop, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x90010014u }))
 			g_hasLumenMcGotoAndStop = true;
 		if (PoyoBridge::VerifyGuestSig4(kVaLumenMcReleaseHandle, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x93C10008u }))

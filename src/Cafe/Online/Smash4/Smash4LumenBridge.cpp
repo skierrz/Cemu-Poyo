@@ -1,5 +1,6 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 #include "Cafe/Online/Smash4/Smash4Theme.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #endif
@@ -111,8 +112,25 @@ namespace Smash4Online::Detail
 
 	void QueueNativePopup(uint32_t kind, const std::string& bodyUtf8, uint32_t focusBtn, NativePopupPurpose purpose)
 	{
-		std::lock_guard lk(g_mtx);
-		g_pendingNativePopup = { true, kind, focusBtn, bodyUtf8, purpose };
+		std::string sceneSnap;
+		{
+			std::lock_guard lk(g_mtx);
+			g_pendingNativePopup = { true, kind, focusBtn, bodyUtf8, purpose };
+			sceneSnap = g_currentScene;
+		}
+		if (purpose == NativePopupPurpose::OnlineMenuNotice)
+		{
+			const std::string fields =
+				std::string("{\"action\":\"blocked_popup\",\"notice\":") +
+				ForGloryOnline::Hygiene::JsonEscapeString(bodyUtf8) + "}";
+			ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(
+				"menu_click",
+				Rollback::GetBootSwapCount(),
+				sceneSnap,
+				ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode(),
+				StateToString(g_state.load(std::memory_order_acquire)),
+				fields);
+		}
 	}
 
 	void DrainAndPollNativePopup(PoyoBridge::GuestHookContext& ctx) noexcept
@@ -146,6 +164,13 @@ namespace Smash4Online::Detail
 					ClearMsbtOverride("MmenPopup_button_1");
 					ClearMsbtOverride("MmenPopup_button_2");
 				}
+				else
+				{
+					// Always clear popup button label overrides on popup close so offline Yes/No
+					// popups can never inherit stale "Play"/"Cancel" strings.
+					ClearMsbtOverride("MmenPopup_button_1");
+					ClearMsbtOverride("MmenPopup_button_2");
+				}
 			}
 		}
 
@@ -173,10 +198,10 @@ namespace Smash4Online::Detail
 					if (purpose == NativePopupPurpose::OnlineMenuNotice)
 						g_onlineMenuBlockedNotice = false;
 				}
+				ClearMsbtOverride("MmenPopup_button_1");
+				ClearMsbtOverride("MmenPopup_button_2");
 				if (purpose == NativePopupPurpose::RankedPingCheck)
 				{
-					ClearMsbtOverride("MmenPopup_button_1");
-					ClearMsbtOverride("MmenPopup_button_2");
 					if (res == 0u)
 						RespondRankedPingCheck(true);
 					else if (res == 1u || res == 3u)
@@ -468,10 +493,36 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookMsbtGetTextByLabel(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
+		const bool onlineMode = ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode();
+		const bool popupOpen = g_nativePopupOpen.load(std::memory_order_acquire);
+		const int32_t viewId = g_activeMenuViewId.load(std::memory_order_acquire);
+		const uint32_t viewVtbl = g_activeMenuViewVtbl.load(std::memory_order_acquire);
+		const bool onlineMenuView = (viewId == 2) || (viewVtbl == 0x1010F20Cu) || (viewVtbl == 0x1010F05Cu);
+		const bool onlineSss = g_inOnlineStageStrike.load(std::memory_order_acquire);
 #if defined(ENABLE_4GLORY_PLUGIN)
-		if (IsForGloryMode() && ForGloryOnline::Extensions::TryHandleRankedSssMsbt(ctx))
+		if (IsForGloryMode() && (onlineMode || onlineSss) &&
+		    ForGloryOnline::Extensions::TryHandleRankedSssMsbt(ctx))
 			return PoyoBridge::GuestHookAction::Return;
 #endif
+		if (!onlineMode && !popupOpen && !onlineMenuView && !onlineSss)
+			return PoyoBridge::GuestHookAction::RunOriginal;
+		char labelBuf[96]{};
+		size_t labelLen = 0u;
+		if (ctx.gpr[4] >= 0x01000000u && memory_isAddressRangeAccessible(ctx.gpr[4], 1u))
+		{
+			for (; labelLen + 1u < sizeof(labelBuf); ++labelLen)
+			{
+				if (!memory_isAddressRangeAccessible(ctx.gpr[4] + static_cast<uint32_t>(labelLen), 1u))
+					break;
+				const char c = static_cast<char>(ReadU8(ctx.gpr[4] + static_cast<uint32_t>(labelLen)));
+				if (c == '\0')
+					break;
+				labelBuf[labelLen] = c;
+			}
+		}
+		if (!ForGloryOnline::Hygiene::ShouldApplyMsbtOverrideInContext(
+		        onlineMode, popupOpen, onlineMenuView, onlineSss, std::string_view(labelBuf, labelLen)))
+			return PoyoBridge::GuestHookAction::RunOriginal;
 		const uint32_t overrideVa = LookupMsbtOverrideGuestVa(ctx.gpr[4]);
 		if (overrideVa != 0)
 		{

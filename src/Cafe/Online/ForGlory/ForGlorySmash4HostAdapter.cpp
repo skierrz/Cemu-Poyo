@@ -1,4 +1,5 @@
 #include "Cafe/Online/ForGlory/ForGlorySmash4HostAdapter.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 
 #if !defined(FORGLORY_HOST_ADAPTER_STANDALONE)
 #include "Cafe/Filesystem/fsc.h"
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace ForGloryOnline::HostAdapter
@@ -303,12 +305,11 @@ namespace ForGloryOnline::HostAdapter
 	{
 		std::lock_guard lk(m_pathMtx);
 		m_onlineDir = std::move(onlineDir);
-		if (!replayDir.empty())
-			m_replayDir = std::move(replayDir);
-		else if (!m_onlineDir.empty())
-			m_replayDir = m_onlineDir / "replays";
-		else
-			m_replayDir.clear();
+		const char* envReplayDir = std::getenv("FORGLORY_REPLAY_DIR");
+		if (!envReplayDir || !envReplayDir[0])
+			envReplayDir = std::getenv("SM4SHNET_REPLAY_DIR");
+		m_replayDir = ForGloryOnline::Hygiene::ResolveReplayDirectory(
+			m_onlineDir, replayDir, envReplayDir);
 
 		if (!fontAssetsDir.empty())
 		{
