@@ -2019,6 +2019,8 @@ namespace Smash4Online
 		bool bootToOnline = true;
 		if (const char* bto = std::getenv("CEMU_SMASH4_BOOT_TO_ONLINE"); bto && bto[0] == '0' && bto[1] == '\0')
 			bootToOnline = false;
+		if (const char* fbto = std::getenv("FORGLORY_BOOT_TO_ONLINE"); fbto && fbto[0] == '0' && fbto[1] == '\0')
+			bootToOnline = false;
 		g_bootToOnlinePending.store(bootToOnline, std::memory_order_release);
 		g_bootToOnlineWantWifiView.store(false, std::memory_order_release);
 		g_activeMenuViewId.store(-1, std::memory_order_release);
