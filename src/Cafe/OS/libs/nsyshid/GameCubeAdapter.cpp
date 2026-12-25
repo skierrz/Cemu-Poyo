@@ -11,8 +11,10 @@
 #include "config/CemuConfig.h"
 #include "input/InputManager.h"
 #include "input/api/GameCube/GameCubeControllerProvider.h"
+#include "input/emulated/ClassicController.h"
 #include "input/emulated/ProController.h"
 #include "input/emulated/VPADController.h"
+#include "input/emulated/WiimoteController.h"
 
 #include <algorithm>
 #include <chrono>
@@ -193,53 +195,45 @@ namespace nsyshid
 			return table;
 		}
 
-		// Map a Cemu EmulatedController (VPAD or ProController) into a native 8-bit GameCube::PadStatus.
-		bool SampleFromMappedController(uint32 port, GameCube::PadStatus& outPad)
+		void MapNormalizedStickToGcBytes(float vx, float vy, int effMax, int maxRadius, int deadzone,
+		                                 uint8_t& outX, uint8_t& outY) noexcept
 		{
-			auto ctrl = InputManager::instance().get_controller(port);
-			if (!ctrl)
-				return false;
-
-			auto mapNormalizedStick = [](float vx, float vy, int effMax, int maxRadius, int deadzone,
-			                             uint8_t& outX, uint8_t& outY) noexcept {
 #if defined(ENABLE_4GLORY_PLUGIN)
-				wiiunet::smash4::map_normalized_stick_to_gc_bytes(vx, vy, effMax, maxRadius, deadzone, outX, outY);
+			wiiunet::smash4::map_normalized_stick_to_gc_bytes(vx, vy, effMax, maxRadius, deadzone, outX, outY);
 #else
-				const float fx = std::isfinite(vx) ? std::clamp(vx, -1.0f, 1.0f) : 0.0f;
-				const float fy = std::isfinite(vy) ? std::clamp(vy, -1.0f, 1.0f) : 0.0f;
-				int ix = static_cast<int>(std::lround(fx * static_cast<float>(effMax)));
-				int iy = static_cast<int>(std::lround(fy * static_cast<float>(effMax)));
-				if (std::fabs(fx) >= 0.995f && iy == 0)
-					ix = (fx > 0.0f) ? maxRadius : -maxRadius;
-				else if (std::fabs(fy) >= 0.995f && ix == 0)
-					iy = (fy > 0.0f) ? maxRadius : -maxRadius;
-				int8_t sx = static_cast<int8_t>(std::clamp(ix, -maxRadius, maxRadius));
-				int8_t sy = static_cast<int8_t>(std::clamp(iy, -maxRadius, maxRadius));
-				const int r2 = static_cast<int>(sx) * static_cast<int>(sx) + static_cast<int>(sy) * static_cast<int>(sy);
-				if (maxRadius * maxRadius < r2)
+			const float fx = std::isfinite(vx) ? std::clamp(vx, -1.0f, 1.0f) : 0.0f;
+			const float fy = std::isfinite(vy) ? std::clamp(vy, -1.0f, 1.0f) : 0.0f;
+			int ix = static_cast<int>(std::lround(fx * static_cast<float>(effMax)));
+			int iy = static_cast<int>(std::lround(fy * static_cast<float>(effMax)));
+			if (std::fabs(fx) >= 0.995f && iy == 0)
+				ix = (fx > 0.0f) ? maxRadius : -maxRadius;
+			else if (std::fabs(fy) >= 0.995f && ix == 0)
+				iy = (fy > 0.0f) ? maxRadius : -maxRadius;
+			int8_t sx = static_cast<int8_t>(std::clamp(ix, -maxRadius, maxRadius));
+			int8_t sy = static_cast<int8_t>(std::clamp(iy, -maxRadius, maxRadius));
+			const int r2 = static_cast<int>(sx) * static_cast<int>(sx) + static_cast<int>(sy) * static_cast<int>(sy);
+			if (maxRadius * maxRadius < r2)
+			{
+				const int len = static_cast<int>(std::sqrt(static_cast<float>(r2)));
+				if (len > 0)
 				{
-					const int len = static_cast<int>(std::sqrt(static_cast<float>(r2)));
-					if (len > 0)
-					{
-						sx = static_cast<int8_t>(std::clamp((static_cast<int>(sx) * maxRadius) / len, -maxRadius, maxRadius));
-						sy = static_cast<int8_t>(std::clamp((static_cast<int>(sy) * maxRadius) / len, -maxRadius, maxRadius));
-					}
+					sx = static_cast<int8_t>(std::clamp((static_cast<int>(sx) * maxRadius) / len, -maxRadius, maxRadius));
+					sy = static_cast<int8_t>(std::clamp((static_cast<int>(sy) * maxRadius) / len, -maxRadius, maxRadius));
 				}
-				auto unclampAxis = [deadzone](int8_t v) noexcept -> uint8_t {
-					if (v == 0) return 128u;
-					const int raw = (v > 0) ? (128 + static_cast<int>(v) + deadzone) : (128 + static_cast<int>(v) - deadzone);
-					return static_cast<uint8_t>(std::clamp(raw, 0, 255));
-				};
-				outX = unclampAxis(sx);
-				outY = unclampAxis(sy);
+			}
+			auto unclampAxis = [deadzone](int8_t v) noexcept -> uint8_t {
+				if (v == 0) return 128u;
+				const int raw = (v > 0) ? (128 + static_cast<int>(v) + deadzone) : (128 + static_cast<int>(v) - deadzone);
+				return static_cast<uint8_t>(std::clamp(raw, 0, 255));
+			};
+			outX = unclampAxis(sx);
+			outY = unclampAxis(sy);
 #endif
-			};
-			auto toTrigByte = [](float v, bool digital) -> uint8_t {
-				if (digital)
-					return 220;
-				const float clamped = std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 0.0f;
-				return static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(clamped * 220.0f)), 0, 255));
-			};
+		}
+
+		void FinalizeMappedGcPad(GameCube::PadStatus& pad, uint16_t btns,
+		                         float lx, float ly, float rx, float ry) noexcept
+		{
 #if defined(ENABLE_4GLORY_PLUGIN)
 			constexpr int kEffStickMax = wiiunet::smash4::kSmash4EffectiveStickMax;
 			constexpr int kMaxStickRad = wiiunet::smash4::kStickMax;
@@ -255,8 +249,145 @@ namespace nsyshid
 			constexpr int kMaxSubRad = 44;
 			constexpr int kSubDz = 15;
 #endif
+			pad = GameCube::PadStatus::Neutral();
+			pad.buttons = btns;
+			MapNormalizedStickToGcBytes(lx, ly, kEffStickMax, kMaxStickRad, kStickDz, pad.stickX, pad.stickY);
+			MapNormalizedStickToGcBytes(rx, ry, kEffSubMax, kMaxSubRad, kSubDz, pad.cStickX, pad.cStickY);
+			// Wii U GamePad (VPAD), ProController, Classic, and Wiimote have digital-only triggers
+			// offline; gate mapped GC trigger bytes strictly on digital activation so partial
+			// analog pulls on XInput/ProGCC triggers never fire ghost shields online.
+			const bool lDown = (btns & GameCube::BTN_L) != 0u;
+			const bool rDown = (btns & GameCube::BTN_R) != 0u;
+			pad.triggerL = Rollback::ToDigitalMappedTriggerByte(lDown);
+			pad.triggerR = Rollback::ToDigitalMappedTriggerByte(rDown);
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (Rollback::IsLocalGcTriggerFixEffective())
+			{
+				wiiunet::smash4::Smash4Pad s4 = wiiunet::smash4::map_raw_gc_to_smash4_pad(
+					pad.buttons, pad.stickX, pad.stickY, pad.cStickX, pad.cStickY,
+					pad.triggerL, pad.triggerR, wiiunet::smash4::RectangleProfile::Off);
+				wiiunet::smash4::apply_local_gc_trigger_fix(s4, true, Rollback::GetLocalGcTriggerFixThreshold());
+				pad.buttons = s4.buttons;
+				pad.triggerL = wiiunet::smash4::unclamp_retail_trigger(s4.tl);
+				pad.triggerR = wiiunet::smash4::unclamp_retail_trigger(s4.tr);
+			}
+			pad.preProcessed = true;
+#endif
+		}
 
-			GameCube::PadStatus pad = GameCube::PadStatus::Neutral();
+		// Projects a canonical VPAD-bitmask virtual mapped pad (mapped_vpad / mapped_pro /
+		// mapped_classic / mapped_wiimote / mapped_nunchuk / mapped_keyboard) through the
+		// exact same shoulder-routing & digital-trigger pipeline as SampleFromMappedController.
+		void ProjectVirtualMappedPadToGc(RollbackHarness::VirtualDeviceKind kind,
+		                                 const Rollback::PadInput& in,
+		                                 GameCube::PadStatus& outPad) noexcept
+		{
+			const uint32_t v = in.buttons;
+			if (kind == RollbackHarness::VirtualDeviceKind::MappedWiimote)
+			{
+				// Sideways Wiimote: canonical D-pad/stick -> main stick, A/B/L/ZR -> GC A/B/L/Z
+				float sx = in.lx;
+				float sy = in.ly;
+				if (sx == 0.0f && sy == 0.0f)
+				{
+					if (v & 0x0800u) sx -= 1.0f;
+					if (v & 0x0400u) sx += 1.0f;
+					if (v & 0x0200u) sy += 1.0f;
+					if (v & 0x0100u) sy -= 1.0f;
+				}
+				uint16_t btns = 0u;
+				if (v & 0x8000u) btns |= GameCube::BTN_A;
+				if (v & 0x4000u) btns |= GameCube::BTN_B;
+				if (v & 0x0020u) btns |= GameCube::BTN_L;
+				if (v & (0x0010u | 0x0040u)) btns |= GameCube::BTN_Z;
+				if (v & 0x0008u) btns |= GameCube::BTN_START;
+				if (v & 0x0004u) btns |= GameCube::BTN_UP;
+				FinalizeMappedGcPad(outPad, btns, sx, sy, 0.0f, 0.0f);
+				return;
+			}
+			if (kind == RollbackHarness::VirtualDeviceKind::MappedNunchuk)
+			{
+				uint16_t btns = 0u;
+				const bool aDown = (v & 0x8000u) != 0u;
+				const bool zDown = (v & 0x0020u) != 0u;
+				if (aDown && zDown)
+					btns |= GameCube::BTN_Z;
+				else
+				{
+					if (aDown) btns |= GameCube::BTN_A;
+					if (zDown) btns |= GameCube::BTN_L;
+				}
+				if (v & 0x4000u) btns |= GameCube::BTN_B;
+				if (v & 0x2000u) btns |= GameCube::BTN_X;
+				if (v & 0x1000u) btns |= GameCube::BTN_Y;
+				if (v & (0x0010u | 0x0040u | 0x0080u)) btns |= GameCube::BTN_Z;
+				if (v & 0x0008u) btns |= GameCube::BTN_START;
+				if (v & 0x0800u) btns |= GameCube::BTN_LEFT;
+				if (v & 0x0400u) btns |= GameCube::BTN_RIGHT;
+				if (v & 0x0100u) btns |= GameCube::BTN_DOWN;
+				if (v & 0x0200u) btns |= GameCube::BTN_UP;
+				FinalizeMappedGcPad(outPad, btns, in.lx, in.ly, 0.0f, 0.0f);
+				return;
+			}
+
+			uint16_t btns = 0u;
+			if (v & 0x8000u) btns |= GameCube::BTN_A;
+			if (v & 0x4000u) btns |= GameCube::BTN_B;
+			if (v & 0x2000u) btns |= GameCube::BTN_X;
+			if (v & 0x1000u) btns |= GameCube::BTN_Y;
+			if (v & 0x0800u) btns |= GameCube::BTN_LEFT;
+			if (v & 0x0400u) btns |= GameCube::BTN_RIGHT;
+			if (v & 0x0100u) btns |= GameCube::BTN_DOWN;
+			if (v & 0x0200u) btns |= GameCube::BTN_UP;
+			if (v & 0x0008u) btns |= GameCube::BTN_START;
+			const auto routing = Rollback::GetActiveMappedShoulderRouting();
+			btns |= Rollback::ApplyMappedShouldersToGcButtons(
+				(v & 0x0020u) != 0u,
+				(v & 0x0010u) != 0u,
+				(v & 0x0080u) != 0u,
+				(v & 0x0040u) != 0u,
+				(v & 0x0004u) != 0u,
+				routing);
+			FinalizeMappedGcPad(outPad, btns, in.lx, in.ly, in.rx, in.ry);
+		}
+
+		// Map a Cemu EmulatedController (VPAD, Pro, Classic, or Wiimote/Nunchuk) into a native
+		// 8-bit GameCube::PadStatus. Resolves across InputManager slots 0..7 for online/local host
+		// so controllers configured in controller1.xml..controller7.xml work seamlessly online.
+		bool SampleFromMappedController(uint32 port, GameCube::PadStatus& outPad)
+		{
+			auto& im = InputManager::instance();
+			const bool preferGlobal = (port == 0u) ||
+			                          Rollback::IsNetConnected() ||
+			                          OnlinePlugin::IsGameplayRollbackEnabled();
+			std::array<bool, 8> slotPresent{};
+			std::array<bool, 8> slotHasDevice{};
+			std::array<uint8_t, 8> slotKind{};
+			std::array<EmulatedControllerPtr, 8> ctrls{};
+			for (size_t i = 0u; i < 8u; ++i)
+			{
+				ctrls[i] = im.get_controller(i);
+				if (!ctrls[i])
+					continue;
+				slotPresent[i] = true;
+				slotHasDevice[i] = !ctrls[i]->get_controllers().empty();
+				switch (ctrls[i]->type())
+				{
+				case EmulatedController::Type::VPAD:    slotKind[i] = Rollback::kMappedCtrlKindVpad; break;
+				case EmulatedController::Type::Pro:     slotKind[i] = Rollback::kMappedCtrlKindPro; break;
+				case EmulatedController::Type::Classic: slotKind[i] = Rollback::kMappedCtrlKindClassic; break;
+				case EmulatedController::Type::Wiimote: slotKind[i] = Rollback::kMappedCtrlKindWiimote; break;
+				default:                                slotKind[i] = Rollback::kMappedCtrlKindNone; break;
+				}
+			}
+			const int resolvedIdx = Rollback::ResolveMappedHostControllerSlot(
+				slotPresent, slotHasDevice, slotKind, port, preferGlobal,
+				static_cast<uint8_t>(OnlinePlugin::GetActiveLocalPadSource()));
+			if (resolvedIdx < 0 || resolvedIdx >= 8 || !ctrls[static_cast<size_t>(resolvedIdx)])
+				return false;
+			auto ctrl = ctrls[static_cast<size_t>(resolvedIdx)];
+
+			const auto routing = Rollback::GetActiveMappedShoulderRouting();
 			uint16_t btns = 0;
 
 			if (ctrl->type() == EmulatedController::Type::VPAD)
@@ -271,34 +402,17 @@ namespace nsyshid
 				if (vpad->is_mapping_down(VPADController::kButtonId_Down)) btns |= GameCube::BTN_DOWN;
 				if (vpad->is_mapping_down(VPADController::kButtonId_Up)) btns |= GameCube::BTN_UP;
 				if (vpad->is_mapping_down(VPADController::kButtonId_Plus)) btns |= GameCube::BTN_START;
-				if (vpad->is_mapping_down(VPADController::kButtonId_R) || vpad->is_mapping_down(VPADController::kButtonId_Minus)) btns |= GameCube::BTN_Z;
-				const bool lDown = vpad->is_mapping_down(VPADController::kButtonId_ZL) || vpad->is_mapping_down(VPADController::kButtonId_L);
-				const bool rDown = vpad->is_mapping_down(VPADController::kButtonId_ZR);
-				if (lDown) btns |= GameCube::BTN_L;
-				if (rDown) btns |= GameCube::BTN_R;
+				btns |= Rollback::ApplyMappedShouldersToGcButtons(
+					vpad->is_mapping_down(VPADController::kButtonId_L),
+					vpad->is_mapping_down(VPADController::kButtonId_R),
+					vpad->is_mapping_down(VPADController::kButtonId_ZL),
+					vpad->is_mapping_down(VPADController::kButtonId_ZR),
+					vpad->is_mapping_down(VPADController::kButtonId_Minus),
+					routing);
 
 				const glm::vec2 stick = vpad->get_axis();
 				const glm::vec2 cstick = vpad->get_rotation();
-				const glm::vec2 trig = vpad->get_trigger();
-				pad.buttons = btns;
-				mapNormalizedStick(stick.x, stick.y, kEffStickMax, kMaxStickRad, kStickDz, pad.stickX, pad.stickY);
-				mapNormalizedStick(cstick.x, cstick.y, kEffSubMax, kMaxSubRad, kSubDz, pad.cStickX, pad.cStickY);
-				pad.triggerL = toTrigByte(trig.x, lDown);
-				pad.triggerR = toTrigByte(trig.y, rDown);
-#if defined(ENABLE_4GLORY_PLUGIN)
-				if (Rollback::IsLocalGcTriggerFixEffective())
-				{
-					wiiunet::smash4::Smash4Pad s4 = wiiunet::smash4::map_raw_gc_to_smash4_pad(
-						pad.buttons, pad.stickX, pad.stickY, pad.cStickX, pad.cStickY,
-						pad.triggerL, pad.triggerR, wiiunet::smash4::RectangleProfile::Off);
-					wiiunet::smash4::apply_local_gc_trigger_fix(s4, true, Rollback::GetLocalGcTriggerFixThreshold());
-					pad.buttons = s4.buttons;
-					pad.triggerL = wiiunet::smash4::unclamp_retail_trigger(s4.tl);
-					pad.triggerR = wiiunet::smash4::unclamp_retail_trigger(s4.tr);
-				}
-				pad.preProcessed = true;
-#endif
-				outPad = pad;
+				FinalizeMappedGcPad(outPad, btns, stick.x, stick.y, cstick.x, cstick.y);
 				return true;
 			}
 			if (ctrl->type() == EmulatedController::Type::Pro)
@@ -313,34 +427,88 @@ namespace nsyshid
 				if (pro->is_mapping_down(ProController::kButtonId_Down)) btns |= GameCube::BTN_DOWN;
 				if (pro->is_mapping_down(ProController::kButtonId_Up)) btns |= GameCube::BTN_UP;
 				if (pro->is_mapping_down(ProController::kButtonId_Plus)) btns |= GameCube::BTN_START;
-				if (pro->is_mapping_down(ProController::kButtonId_R) || pro->is_mapping_down(ProController::kButtonId_Minus)) btns |= GameCube::BTN_Z;
-				const bool lDown = pro->is_mapping_down(ProController::kButtonId_ZL) || pro->is_mapping_down(ProController::kButtonId_L);
-				const bool rDown = pro->is_mapping_down(ProController::kButtonId_ZR);
-				if (lDown) btns |= GameCube::BTN_L;
-				if (rDown) btns |= GameCube::BTN_R;
+				btns |= Rollback::ApplyMappedShouldersToGcButtons(
+					pro->is_mapping_down(ProController::kButtonId_L),
+					pro->is_mapping_down(ProController::kButtonId_R),
+					pro->is_mapping_down(ProController::kButtonId_ZL),
+					pro->is_mapping_down(ProController::kButtonId_ZR),
+					pro->is_mapping_down(ProController::kButtonId_Minus),
+					routing);
 
 				const glm::vec2 stick = pro->get_axis();
 				const glm::vec2 cstick = pro->get_rotation();
-				const glm::vec2 trig = pro->get_trigger();
-				pad.buttons = btns;
-				mapNormalizedStick(stick.x, stick.y, kEffStickMax, kMaxStickRad, kStickDz, pad.stickX, pad.stickY);
-				mapNormalizedStick(cstick.x, cstick.y, kEffSubMax, kMaxSubRad, kSubDz, pad.cStickX, pad.cStickY);
-				pad.triggerL = toTrigByte(trig.x, lDown);
-				pad.triggerR = toTrigByte(trig.y, rDown);
-#if defined(ENABLE_4GLORY_PLUGIN)
-				if (Rollback::IsLocalGcTriggerFixEffective())
+				FinalizeMappedGcPad(outPad, btns, stick.x, stick.y, cstick.x, cstick.y);
+				return true;
+			}
+			if (ctrl->type() == EmulatedController::Type::Classic)
+			{
+				auto* cl = static_cast<ClassicController*>(ctrl.get());
+				if (cl->is_mapping_down(ClassicController::kButtonId_A)) btns |= GameCube::BTN_A;
+				if (cl->is_mapping_down(ClassicController::kButtonId_B)) btns |= GameCube::BTN_B;
+				if (cl->is_mapping_down(ClassicController::kButtonId_X)) btns |= GameCube::BTN_X;
+				if (cl->is_mapping_down(ClassicController::kButtonId_Y)) btns |= GameCube::BTN_Y;
+				if (cl->is_mapping_down(ClassicController::kButtonId_Left)) btns |= GameCube::BTN_LEFT;
+				if (cl->is_mapping_down(ClassicController::kButtonId_Right)) btns |= GameCube::BTN_RIGHT;
+				if (cl->is_mapping_down(ClassicController::kButtonId_Down)) btns |= GameCube::BTN_DOWN;
+				if (cl->is_mapping_down(ClassicController::kButtonId_Up)) btns |= GameCube::BTN_UP;
+				if (cl->is_mapping_down(ClassicController::kButtonId_Plus)) btns |= GameCube::BTN_START;
+				btns |= Rollback::ApplyMappedShouldersToGcButtons(
+					cl->is_mapping_down(ClassicController::kButtonId_L),
+					cl->is_mapping_down(ClassicController::kButtonId_R),
+					cl->is_mapping_down(ClassicController::kButtonId_ZL),
+					cl->is_mapping_down(ClassicController::kButtonId_ZR),
+					cl->is_mapping_down(ClassicController::kButtonId_Minus),
+					routing);
+
+				const glm::vec2 stick = cl->get_axis();
+				const glm::vec2 cstick = cl->get_rotation();
+				FinalizeMappedGcPad(outPad, btns, stick.x, stick.y, cstick.x, cstick.y);
+				return true;
+			}
+			if (ctrl->type() == EmulatedController::Type::Wiimote)
+			{
+				auto* wii = static_cast<WiimoteController*>(ctrl.get());
+				const WPADDeviceType dev = wii->get_device_type();
+				const bool isFreestyle = (dev == kWAPDevFreestyle || dev == kWAPDevMPLSFreeStyle);
+				if (isFreestyle)
 				{
-					wiiunet::smash4::Smash4Pad s4 = wiiunet::smash4::map_raw_gc_to_smash4_pad(
-						pad.buttons, pad.stickX, pad.stickY, pad.cStickX, pad.cStickY,
-						pad.triggerL, pad.triggerR, wiiunet::smash4::RectangleProfile::Off);
-					wiiunet::smash4::apply_local_gc_trigger_fix(s4, true, Rollback::GetLocalGcTriggerFixThreshold());
-					pad.buttons = s4.buttons;
-					pad.triggerL = wiiunet::smash4::unclamp_retail_trigger(s4.tl);
-					pad.triggerR = wiiunet::smash4::unclamp_retail_trigger(s4.tr);
+					const bool aDown = wii->is_mapping_down(WiimoteController::kButtonId_A);
+					const bool zDown = wii->is_mapping_down(WiimoteController::kButtonId_Nunchuck_Z);
+					if (aDown && zDown)
+						btns |= GameCube::BTN_Z; // Shield + Attack chord -> Grab
+					else
+					{
+						if (aDown) btns |= GameCube::BTN_A;
+						if (zDown) btns |= GameCube::BTN_L;
+					}
+					if (wii->is_mapping_down(WiimoteController::kButtonId_B)) btns |= GameCube::BTN_B;
+					if (wii->is_mapping_down(WiimoteController::kButtonId_Nunchuck_C)) btns |= GameCube::BTN_X;
+					if (wii->is_mapping_down(WiimoteController::kButtonId_1)) btns |= GameCube::BTN_Z;
+					if (wii->is_mapping_down(WiimoteController::kButtonId_2)) btns |= GameCube::BTN_Y;
+					if (wii->is_mapping_down(WiimoteController::kButtonId_Plus)) btns |= GameCube::BTN_START;
+					if (wii->is_mapping_down(WiimoteController::kButtonId_Up)) btns |= GameCube::BTN_UP;
+					if (wii->is_mapping_down(WiimoteController::kButtonId_Down)) btns |= GameCube::BTN_DOWN;
+					if (wii->is_mapping_down(WiimoteController::kButtonId_Left)) btns |= GameCube::BTN_LEFT;
+					if (wii->is_mapping_down(WiimoteController::kButtonId_Right)) btns |= GameCube::BTN_RIGHT;
+					const glm::vec2 stick = wii->get_axis();
+					FinalizeMappedGcPad(outPad, btns, stick.x, stick.y, 0.0f, 0.0f);
+					return true;
 				}
-				pad.preProcessed = true;
-#endif
-				outPad = pad;
+				// Sideways Wii Remote (90-degree CCW D-pad orientation):
+				//   Physical Up -> Left, Down -> Right, Left -> Down, Right -> Up
+				const bool dLeft = wii->is_mapping_down(WiimoteController::kButtonId_Up);
+				const bool dRight = wii->is_mapping_down(WiimoteController::kButtonId_Down);
+				const bool dDown = wii->is_mapping_down(WiimoteController::kButtonId_Left);
+				const bool dUp = wii->is_mapping_down(WiimoteController::kButtonId_Right);
+				const float sx = (dLeft && !dRight) ? -1.0f : ((dRight && !dLeft) ? 1.0f : 0.0f);
+				const float sy = (dUp && !dDown) ? 1.0f : ((dDown && !dUp) ? -1.0f : 0.0f);
+				if (wii->is_mapping_down(WiimoteController::kButtonId_2)) btns |= GameCube::BTN_A;
+				if (wii->is_mapping_down(WiimoteController::kButtonId_1)) btns |= GameCube::BTN_B;
+				if (wii->is_mapping_down(WiimoteController::kButtonId_B)) btns |= GameCube::BTN_L;
+				if (wii->is_mapping_down(WiimoteController::kButtonId_A)) btns |= GameCube::BTN_Z;
+				if (wii->is_mapping_down(WiimoteController::kButtonId_Plus)) btns |= GameCube::BTN_START;
+				if (wii->is_mapping_down(WiimoteController::kButtonId_Minus)) btns |= GameCube::BTN_UP;
+				FinalizeMappedGcPad(outPad, btns, sx, sy, 0.0f, 0.0f);
 				return true;
 			}
 			return false;
@@ -365,6 +533,11 @@ namespace nsyshid
 		// even when CEMU_GC_ADAPTER=0 / SM4SHNET_GC_USB=0 isolates physical host USB!
 		if (OnlinePlugin::IsGameplayRollbackEnabled() || Rollback::IsNetEnabled())
 			return true;
+		if (RollbackHarness::IsVirtualControllerActive() &&
+		    RollbackHarness::GetVirtualControllerHub().HasVirtualGcDevice())
+		{
+			return true;
+		}
 		if (const char* e = std::getenv("CEMU_GC_ADAPTER"); e && e[0] == '0')
 			return false;
 		if (GetConfig().emulated_usb_devices.emulate_gamecube_adapter)
@@ -451,16 +624,35 @@ namespace nsyshid
 		const auto profile = Rollback::GetLocalRectangleProfile();
 		const bool trigFix = Rollback::IsLocalGcTriggerFixEffective();
 		const uint8_t trigThresh = Rollback::GetLocalGcTriggerFixThreshold();
+		const bool digitalClickPassthrough = Rollback::IsLocalGcDigitalClickPassthroughAllowed();
 		if (profile == wiiunet::smash4::RectangleProfile::Off)
 		{
 			// Real GCC: recenter relative to connect-time sanitized origin.
 			RecenterRawPad(raw, orig);
 			if (!trigFix)
 			{
+				// Vanilla / trigger-fix-OFF path: apply digital-click-only pass-through when NOT
+				// auto-yielded by a guest mod trigger patch. Only mutates raw.triggerL/R if digital
+				// click is pressed while clamped analog < kTriggerLine (48) -> 100% untouched bytes
+				// on every spring-intact OEM GCC input.
+				if (digitalClickPassthrough)
+				{
+					const uint8_t origTl = wiiunet::smash4::retail_clamp_trigger(raw.triggerL);
+					const uint8_t origTr = wiiunet::smash4::retail_clamp_trigger(raw.triggerR);
+					wiiunet::smash4::Smash4Pad s4{};
+					s4.buttons = static_cast<uint16_t>(raw.buttons & 0x0FFFu);
+					s4.tl = origTl;
+					s4.tr = origTr;
+					wiiunet::smash4::apply_local_gc_digital_click_passthrough(s4, true);
+					if (s4.tl != origTl)
+						raw.triggerL = wiiunet::smash4::unclamp_retail_trigger(s4.tl);
+					if (s4.tr != origTr)
+						raw.triggerR = wiiunet::smash4::unclamp_retail_trigger(s4.tr);
+				}
 				raw.preProcessed = true;
-				return; // 100% untouched retail GCC bytes on Vanilla / non-4Glory.
+				return;
 			}
-			// Non-Vanilla with GC Trigger Fix enabled: apply pre-wire trigger fix cleanly
+			// Non-Vanilla or Room-toggled GC Trigger Fix enabled: apply pre-wire trigger fix cleanly
 			// in offline/CSS AND online paths without perturbing GCC sticks.
 			wiiunet::smash4::Smash4Pad s4 = wiiunet::smash4::map_raw_gc_to_smash4_pad(
 				raw.buttons, raw.stickX, raw.stickY, raw.cStickX, raw.cStickY,
@@ -481,7 +673,10 @@ namespace nsyshid
 		wiiunet::smash4::Smash4Pad s4 = wiiunet::smash4::map_raw_gc_to_smash4_pad(
 			raw.buttons, raw.stickX, raw.stickY, raw.cStickX, raw.cStickY,
 			raw.triggerL, raw.triggerR, profile, remapPplusTaunts);
-		wiiunet::smash4::apply_local_gc_trigger_fix(s4, trigFix, trigThresh);
+		if (trigFix)
+			wiiunet::smash4::apply_local_gc_trigger_fix(s4, true, trigThresh);
+		else if (digitalClickPassthrough)
+			wiiunet::smash4::apply_local_gc_digital_click_passthrough(s4, true);
 		raw.buttons = s4.buttons;
 		raw.stickX = wiiunet::smash4::unclamp_retail_stick_axis(s4.sx, wiiunet::smash4::kStickDeadzone);
 		raw.stickY = wiiunet::smash4::unclamp_retail_stick_axis(s4.sy, wiiunet::smash4::kStickDeadzone);
@@ -568,8 +763,11 @@ namespace nsyshid
 			return false;
 		if (Rollback::IsNetConnected() || RollbackHarness::IsRunning())
 		{
+			auto& vhub = RollbackHarness::GetVirtualControllerHub();
 			for (uint32 p = 0; p < GameCube::kNumPorts; ++p)
 			{
+				if (vhub.HasRawWup028Slot(static_cast<int>(p)))
+					continue;
 				GameCube::PadStatus rbPad{};
 				if (Rollback::TryGetRollbackGCInput(static_cast<int32_t>(p), rbPad))
 					return false;
@@ -582,7 +780,10 @@ namespace nsyshid
 	                                               const GameCube::PadStatus& status,
 	                                               GameCube::Clock::time_point timestamp)
 	{
-		if (IsPhysicalGcUsbDisabledByEnv())
+		const bool virtualRawPort = (adapter_index == 0u && port < GameCube::kNumPorts) &&
+		                            RollbackHarness::IsVirtualControllerActive() &&
+		                            RollbackHarness::GetVirtualControllerHub().HasRawWup028Slot(static_cast<int>(port));
+		if (IsPhysicalGcUsbDisabledByEnv() && !virtualRawPort)
 			return;
 		const NetReportHook netHook = g_netReportHook.load(std::memory_order_acquire);
 		const bool pushRing = (adapter_index == 0u && port < GameCube::kNumPorts && IsLiveSubframeRingAllowed());
@@ -598,13 +799,20 @@ namespace nsyshid
 				return;
 
 			GameCube::PadStatus orig = GameCube::PadStatus::Neutral();
-#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
-			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+			if (virtualRawPort)
 			{
-				auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
-				orig = prov->origin(0, port).value_or(GameCube::PadStatus::Neutral());
+				(void)RollbackHarness::GetVirtualControllerHub().TryGetRawWup028Origin(static_cast<int>(port), orig);
 			}
+			else
+			{
+#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
+				if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+				{
+					auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
+					orig = prov->origin(0, port).value_or(GameCube::PadStatus::Neutral());
+				}
 #endif
+			}
 			NormalizeLocalPhysicalPad(processed, orig);
 			if (pushRing)
 				PushSubframeSample(port, processed);
@@ -617,6 +825,55 @@ namespace nsyshid
 	{
 		if (port >= GameCube::kNumPorts)
 			return false;
+
+		// Zero-bleed VirtualControllerHub fast-path (strictly inert unless armed via --harness-port).
+		if (RollbackHarness::IsVirtualControllerActive()) [[unlikely]]
+		{
+			RollbackHarness::VirtualDeviceKind vkind = RollbackHarness::VirtualDeviceKind::None;
+			bool vconn = false;
+			Rollback::PadInput vpad{};
+			GameCube::PadStatus vgc{};
+			GameCube::PadStatus vorig = GameCube::PadStatus::Neutral();
+			if (RollbackHarness::GetVirtualControllerHub().TrySampleVirtualGcPort(
+			        static_cast<int32_t>(port),
+			        Rollback::GetBootSwapCount(),
+			        Rollback::GetSimFrame(),
+			        Rollback::IsSessionRunning(),
+			        vkind, vconn, vpad, vgc, vorig))
+			{
+				if (!vconn)
+					return false;
+				if (vgc.bootZeroInvalid)
+				{
+					outPad = GameCube::PadStatus{};
+					outPad.bootZeroInvalid = true;
+					return true;
+				}
+				if (vkind == RollbackHarness::VirtualDeviceKind::Wup028Raw)
+				{
+					NormalizeLocalPhysicalPad(vgc, vorig);
+					outPad = vgc;
+					return true;
+				}
+				if (RollbackHarness::IsVirtualMappedDeviceKind(vkind))
+				{
+					ProjectVirtualMappedPadToGc(vkind, vpad, outPad);
+					return true;
+				}
+				outPad = vgc;
+				return true;
+			}
+		}
+
+		// When an online/gameplay-rollback player is actively using VPAD or KPAD (Pro/Classic/
+		// Wiimote/Keyboard), sample their mapped controller BEFORE checking physical WUP-028 so an
+		// idle GameCube controller plugged into port 0 can never hijack them online.
+		const bool preferMappedFirst = Rollback::ShouldPreferMappedOverPhysicalGc(
+			allowMappedFallback,
+			Rollback::IsNetConnected() || OnlinePlugin::IsGameplayRollbackEligible(),
+			static_cast<uint8_t>(OnlinePlugin::GetActiveLocalPadSource()));
+		if (preferMappedFirst && SampleFromMappedController(port, outPad))
+			return true;
 
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
 		if (!IsPhysicalGcUsbDisabledByEnv())
@@ -649,7 +906,7 @@ namespace nsyshid
 			}
 		}
 #endif
-		if (allowMappedFallback)
+		if (allowMappedFallback && !preferMappedFirst)
 			return SampleFromMappedController(port, outPad);
 		return false;
 	}
@@ -704,9 +961,18 @@ namespace nsyshid
 		outPorts.fill(GameCube::PadStatus{});
 
 		// 1. Deterministic rollback session inputs take top priority for ports 0..3 when active.
+		//    Skip rollback override for raw WUP-028 virtual slots outside active netplay/lockstep
+		//    so wup028_raw exercises NormalizeLocalPhysicalPad / bootZeroInvalid / subframe rings.
 		bool anyRollbackGC = false;
+		const bool vctrlArmed = RollbackHarness::IsVirtualControllerActive();
+		const bool inLockstep = Rollback::IsNetConnected() || Rollback::IsSessionRunning();
 		for (uint32 p = 0; p < GameCube::kNumPorts; ++p)
 		{
+			if (!inLockstep && vctrlArmed &&
+			    RollbackHarness::GetVirtualControllerHub().HasRawWup028Slot(static_cast<int>(p)))
+			{
+				continue;
+			}
 			GameCube::PadStatus rbPad{};
 			if (Rollback::TryGetRollbackGCInput(static_cast<int32_t>(p), rbPad))
 			{

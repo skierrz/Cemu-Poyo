@@ -1,6 +1,9 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 #include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
+#include "Cafe/OS/libs/padscore/padscore.h"
+#include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "input/InputManager.h"
+#include "input/emulated/WPADController.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #endif
@@ -12,6 +15,9 @@ namespace Smash4Online::Detail
 		// Monotonic epoch bumped on local modal/session transitions in this TU so per-frame
 		// MenuFilterSnapshot caching invalidates immediately without taking g_mtx per sub-frame sample.
 		std::atomic<uint32_t> g_filterSnapEpoch{ 0u };
+		// Per-source unlocked-CSS short-Z tap vs Hold-Z filter state (Vpad=0, Kpad=1, GameCube=2).
+		std::array<CssUnlockedZFilterState, 3> g_unlockedZState{};
+		std::array<CssHoldZTracker, 3> g_pairedUnlockedHoldZ{};
 
 		struct MenuFilterSnapshot
 		{
@@ -260,7 +266,7 @@ namespace Smash4Online
 			g_resetInputEdgesMask.store(0x07u, std::memory_order_release);
 			if (kind == CodePromptKind::WithFriendsMenu)
 			{
-				g_withFriendsCursor = std::clamp(g_withFriendsCursor, 0, 3);
+				g_withFriendsCursor = std::clamp(g_withFriendsCursor, 0, 2);
 			}
 			else if (kind == CodePromptKind::DirectConnectCode || kind == CodePromptKind::JoinRoomCode || kind == CodePromptKind::RulesetCode)
 			{
@@ -792,6 +798,83 @@ namespace Smash4Online
 			return p;
 		}
 
+		bool IsWiimoteCoreOrFreestyleDevType(uint8_t devType) noexcept
+		{
+			return devType == kWAPDevCore || devType == kWAPDevMPLS ||
+			       devType == kWAPDevFreestyle || devType == kWAPDevMPLSFreeStyle;
+		}
+
+		uint32_t WiimoteButtonsToCanonical(uint32_t w, uint8_t devType) noexcept
+		{
+			const bool isFreestyle = (devType == kWAPDevFreestyle || devType == kWAPDevMPLSFreeStyle);
+			uint32_t v = 0u;
+			if (isFreestyle)
+			{
+				if (w & kWPADButton_A)     v |= kMenuBtnA;
+				if (w & kWPADButton_B)     v |= kMenuBtnB;
+				if (w & kWPADButton_C)     v |= kMenuBtnX;
+				if (w & kWPADButton_2)     v |= kMenuBtnY;
+				if (w & kWPADButton_Z)     v |= kMenuBtnL;
+				if (w & kWPADButton_1)     v |= kMenuBtnZR;
+				if (w & kWPADButton_Plus)  v |= kMenuBtnPlus;
+				if (w & kWPADButton_Minus) v |= kMenuBtnMinus;
+				if (w & kWPADButton_Up)    v |= kMenuBtnUp;
+				if (w & kWPADButton_Down)  v |= kMenuBtnDown;
+				if (w & kWPADButton_Left)  v |= kMenuBtnLeft;
+				if (w & kWPADButton_Right) v |= kMenuBtnRight;
+			}
+			else
+			{
+				// Sideways Wiimote: 2=Confirm/A, 1=Back/B, B=L, A=ZR, D-pad rotated 90 deg CCW
+				if (w & kWPADButton_2)     v |= kMenuBtnA;
+				if (w & kWPADButton_1)     v |= kMenuBtnB;
+				if (w & kWPADButton_B)     v |= kMenuBtnL;
+				if (w & kWPADButton_A)     v |= kMenuBtnZR;
+				if (w & kWPADButton_Plus)  v |= kMenuBtnPlus;
+				if (w & kWPADButton_Minus) v |= kMenuBtnMinus;
+				if (w & kWPADButton_Right) v |= kMenuBtnUp;
+				if (w & kWPADButton_Left)  v |= kMenuBtnDown;
+				if (w & kWPADButton_Up)    v |= kMenuBtnLeft;
+				if (w & kWPADButton_Down)  v |= kMenuBtnRight;
+			}
+			return v;
+		}
+
+		uint32_t CanonicalToWiimoteButtons(uint32_t v, uint8_t devType) noexcept
+		{
+			const bool isFreestyle = (devType == kWAPDevFreestyle || devType == kWAPDevMPLSFreeStyle);
+			uint32_t w = 0u;
+			if (isFreestyle)
+			{
+				if (v & kMenuBtnA)     w |= kWPADButton_A;
+				if (v & kMenuBtnB)     w |= kWPADButton_B;
+				if (v & kMenuBtnX)     w |= kWPADButton_C;
+				if (v & kMenuBtnY)     w |= kWPADButton_2;
+				if (v & kMenuBtnL)     w |= kWPADButton_Z;
+				if (v & kMenuBtnZR)    w |= kWPADButton_1;
+				if (v & kMenuBtnPlus)  w |= kWPADButton_Plus;
+				if (v & kMenuBtnMinus) w |= kWPADButton_Minus;
+				if (v & kMenuBtnUp)    w |= kWPADButton_Up;
+				if (v & kMenuBtnDown)  w |= kWPADButton_Down;
+				if (v & kMenuBtnLeft)  w |= kWPADButton_Left;
+				if (v & kMenuBtnRight) w |= kWPADButton_Right;
+			}
+			else
+			{
+				if (v & kMenuBtnA)     w |= kWPADButton_2;
+				if (v & kMenuBtnB)     w |= kWPADButton_1;
+				if (v & kMenuBtnL)     w |= kWPADButton_B;
+				if (v & kMenuBtnZR)    w |= kWPADButton_A;
+				if (v & kMenuBtnPlus)  w |= kWPADButton_Plus;
+				if (v & kMenuBtnMinus) w |= kWPADButton_Minus;
+				if (v & kMenuBtnUp)    w |= kWPADButton_Right;
+				if (v & kMenuBtnDown)  w |= kWPADButton_Left;
+				if (v & kMenuBtnLeft)  w |= kWPADButton_Up;
+				if (v & kMenuBtnRight) w |= kWPADButton_Down;
+			}
+			return w;
+		}
+
 		uint32_t GcButtonsToCanonical(uint16_t b) noexcept
 		{
 			uint32_t v = 0u;
@@ -877,6 +960,8 @@ namespace Smash4Online
 			        g_inMeleeScene.load(std::memory_order_acquire),
 			        g_inPracticeQueue.load(std::memory_order_acquire)))
 			{
+				if (curPhase == MatchLifecyclePhase::ReturningToCss)
+					Rollback::ResetActiveMappedShoulderRouting();
 				// Hard-guard ReturningToCss, MatchEndedPendingExit, and MeleeScene: NEVER route CSS/menu
 				// inputs (such as START/LRAS held at match end) into TriggerOnlineCssStart / StartMatchmaking!
 				return false;
@@ -1702,6 +1787,9 @@ namespace Smash4Online
 				bool consumedHoldZ = false;
 				if (inRoom)
 				{
+					const uint32_t zSrcIdx = std::min<uint32_t>(static_cast<uint32_t>(src), 2u);
+					g_unlockedZState[zSrcIdx].Reset();
+					g_pairedUnlockedHoldZ[zSrcIdx].Reset(false);
 					if (newFrame)
 						(void)tickHoldZDisconnect();
 					const auto activeTeams = (rm.inRoom && !hasOptTeams) ? rm.teamsMode : (hasOptTeams ? optTeams : rm.teamsMode);
@@ -1800,43 +1888,81 @@ namespace Smash4Online
 						pairedNow = (g_pairedRematchState == PairedRematchState::ActiveOnCss);
 						pairedOpp = g_pairedOpponentName;
 					}
-					if ((pairedNow || holdZEligible) && ((hold | trig | release) & kBtnZR))
+					const uint32_t zSrcIdx = std::min<uint32_t>(static_cast<uint32_t>(src), 2u);
+					const bool rawZHeld = (hold & kBtnZR) != 0u;
+					const bool rawOtherHeld = (hold & ~kBtnZR) != 0u;
+					const bool rawZRelEdge = ((edgeRelease | release) & kBtnZR) != 0u;
+					CssUnlockedZStepResult zRes{};
+					if (pairedNow)
+					{
+						st.holdZ.Reset(false);
+						zRes = StepUnlockedCssHoldZ(
+							g_pairedUnlockedHoldZ[zSrcIdx], g_unlockedZState[zSrcIdx],
+							true, newFrame, rawZHeld, rawOtherHeld, rawZRelEdge);
+						if (newFrame)
+						{
+							std::lock_guard lk(g_mtx);
+							g_holdZTracker.holdFrames = g_pairedUnlockedHoldZ[zSrcIdx].holdFrames;
+						}
+						if (zRes.fireDisconnect)
+						{
+							const std::string opp = pairedOpp.empty() ? "opponent" : pairedOpp;
+							DisconnectPairedRematch(true, "Disconnected from " + opp);
+							g_pendingCssSfx.store(2u, std::memory_order_release);
+							hold &= ~kBtnZR;
+							trig &= ~kBtnZR;
+							release &= ~kBtnZR;
+							return true;
+						}
+					}
+					else
+					{
+						g_pairedUnlockedHoldZ[zSrcIdx].Reset(false);
+						if (newFrame)
+						{
+							std::lock_guard lk(g_mtx);
+							g_holdZTracker.Reset();
+						}
+						zRes = StepUnlockedCssHoldZ(
+							st.holdZ, g_unlockedZState[zSrcIdx],
+							holdZEligible, newFrame, rawZHeld, rawOtherHeld, rawZRelEdge);
+						if (newFrame)
+						{
+							int maxFrames = 0;
+							for (const auto& s : g_srcInput)
+								maxFrames = std::max(maxFrames, s.holdZ.holdFrames);
+							g_cssDisconnectHoldFrames.store(maxFrames, std::memory_order_release);
+						}
+						if (zRes.fireDisconnect)
+						{
+							DisconnectPairedPeerStayOnCss(/*remoteInitiated=*/false);
+							hold &= ~kBtnZR;
+							trig &= ~kBtnZR;
+							release &= ~kBtnZR;
+							return true;
+						}
+					}
+					if (zRes.stripZr)
+					{
 						consumedHoldZ = true;
+					}
+					else if (zRes.injectPressZr)
+					{
+						hold |= kBtnZR;
+						if (zRes.injectTrigZr)
+							trig |= kBtnZR;
+						release &= ~kBtnZR;
+						consumedQuickChat = true; // mark modified so synthetic short-Z tap writes back
+					}
+					else if (zRes.injectReleaseZr)
+					{
+						hold &= ~kBtnZR;
+						trig &= ~kBtnZR;
+						release |= kBtnZR;
+						consumedQuickChat = true;
+					}
 					if (newFrame)
 					{
-						if (pairedNow)
-						{
-							st.holdZ.Reset(false);
-							bool doHoldZDisc = false;
-							{
-								std::lock_guard lk(g_mtx);
-								doHoldZDisc = g_holdZTracker.Tick((hold & kBtnZR) != 0u, g_pairedRematchState == PairedRematchState::ActiveOnCss);
-							}
-							if (doHoldZDisc)
-							{
-								const std::string opp = pairedOpp.empty() ? "opponent" : pairedOpp;
-								DisconnectPairedRematch(true, "Disconnected from " + opp);
-								g_pendingCssSfx.store(2u, std::memory_order_release);
-								hold &= ~kBtnZR;
-								trig &= ~kBtnZR;
-								release &= ~kBtnZR;
-								return true;
-							}
-						}
-						else
-						{
-							{
-								std::lock_guard lk(g_mtx);
-								g_holdZTracker.Reset();
-							}
-							if (tickHoldZDisconnect())
-							{
-								hold &= ~kBtnZR;
-								trig &= ~kBtnZR;
-								release &= ~kBtnZR;
-								return true;
-							}
-						}
 						if (st.practiceBlockCssStart)
 						{
 							if ((hold & kBtnPlus) == 0u)
@@ -1892,6 +2018,11 @@ namespace Smash4Online
 		if (channel != 0)
 		{
 			const MenuFilterSnapshot snap = SnapshotMenuFilterState(curState);
+			const bool inPractice = g_inPracticeQueue.load(std::memory_order_acquire);
+			if (ShouldRouteSecondaryPadChannelToOnlineFilter(channel, inPractice, snap.prompt))
+			{
+				return FilterCanonicalMenuInput(LocalPadSource::Vpad, -1, hold, trig, release, lx, ly, rx, ry, &snap);
+			}
 			const bool block = snap.onlineCssSession || snap.prompt != CodePromptKind::None;
 			if (block || curState == State::StageStriking || curState == State::LaunchingMatch ||
 			    g_inOnlineStageStrike.load(std::memory_order_acquire))
@@ -1924,9 +2055,31 @@ namespace Smash4Online
 		if (!g_enabled.load(std::memory_order_relaxed))
 			return false;
 		const State curState = g_state.load(std::memory_order_acquire);
+		const bool isWiimote = IsWiimoteCoreOrFreestyleDevType(devType);
+		auto toCanonical = [&](uint32_t b) noexcept -> uint32_t {
+			return isWiimote ? WiimoteButtonsToCanonical(b, devType) : ProButtonsToCanonical(b);
+		};
+		auto fromCanonical = [&](uint32_t v) noexcept -> uint32_t {
+			return isWiimote ? CanonicalToWiimoteButtons(v, devType) : CanonicalToProButtons(v);
+		};
 		if (channel != 0)
 		{
 			const MenuFilterSnapshot snap = SnapshotMenuFilterState(curState);
+			const bool inPractice = g_inPracticeQueue.load(std::memory_order_acquire);
+			if (ShouldRouteSecondaryPadChannelToOnlineFilter(channel, inPractice, snap.prompt))
+			{
+				uint32_t ch = toCanonical(hold);
+				uint32_t ct = toCanonical(trig);
+				uint32_t cr = toCanonical(release);
+				if (FilterCanonicalMenuInput(LocalPadSource::Kpad, -1, ch, ct, cr, lx, ly, rx, ry, &snap))
+				{
+					hold = fromCanonical(ch);
+					trig = fromCanonical(ct);
+					release = fromCanonical(cr);
+					return true;
+				}
+				return false;
+			}
 			const bool block = snap.onlineCssSession || snap.prompt != CodePromptKind::None;
 			if (block || curState == State::StageStriking || curState == State::LaunchingMatch ||
 			    g_inOnlineStageStrike.load(std::memory_order_acquire))
@@ -1941,16 +2094,15 @@ namespace Smash4Online
 #endif
 			return false;
 		}
-		(void)devType;
-		uint32_t ch = ProButtonsToCanonical(hold);
-		uint32_t ct = ProButtonsToCanonical(trig);
-		uint32_t cr = ProButtonsToCanonical(release);
+		uint32_t ch = toCanonical(hold);
+		uint32_t ct = toCanonical(trig);
+		uint32_t cr = toCanonical(release);
 		bool modified = FilterCanonicalMenuInput(LocalPadSource::Kpad, -1, ch, ct, cr, lx, ly, rx, ry);
 		if (modified)
 		{
-			hold = CanonicalToProButtons(ch);
-			trig = CanonicalToProButtons(ct);
-			release = CanonicalToProButtons(cr);
+			hold = fromCanonical(ch);
+			trig = fromCanonical(ct);
+			release = fromCanonical(cr);
 		}
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (curState != State::LaunchingMatch && IsForGloryMode() && ForGloryOnline::Extensions::GetEffectiveOfflineInputDelayFrames() > 0)

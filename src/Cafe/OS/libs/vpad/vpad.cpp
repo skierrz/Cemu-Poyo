@@ -10,6 +10,8 @@
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
 #include "Cafe/Rollback/Rollback.h"
+#include "Cafe/Rollback/RollbackHarness.h"
+#include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "Cafe/Online/OnlinePlugin.h"
 #include <cstdio>
 #include <cstdlib>
@@ -405,6 +407,76 @@ namespace vpad
 			return 1;
 		}
 
+		// Zero-bleed VirtualControllerHub VPAD path (channels 0..1, strictly inert unless armed).
+		if (!Rollback::IsNetConnected() && !Rollback::IsSessionRunning() &&
+		    RollbackHarness::IsVirtualControllerActive() &&
+		    channel >= 0 && channel < VPAD_MAX_CONTROLLERS) [[unlikely]]
+		{
+			Rollback::PadInput vpadIn{};
+			bool vpadConn = false;
+			if (RollbackHarness::GetVirtualControllerHub().TrySampleVirtualVpad(
+			        channel, Rollback::GetBootSwapCount(), Rollback::GetSimFrame(), false, vpadIn, vpadConn))
+			{
+				if (!vpadConn)
+				{
+					if (error)
+						*error = VPAD_READ_ERR_NO_CONTROLLER;
+					if (length > 0)
+						status->vpadErr = -1;
+					return 0;
+				}
+				uint32_t hold = vpadIn.buttons;
+				if (vpadIn.lx <= -0.5f) hold |= 0x40000000u;
+				else if (vpadIn.lx >= 0.5f) hold |= 0x20000000u;
+				if (vpadIn.ly <= -0.5f) hold |= 0x08000000u;
+				else if (vpadIn.ly >= 0.5f) hold |= 0x10000000u;
+				const uint32_t prev = s_rollbackPrevHold[channel];
+				s_rollbackPrevHold[channel] = hold;
+				uint32_t trig = hold & ~prev;
+				uint32_t release = ~hold & prev;
+				float lx = vpadIn.lx;
+				float ly = vpadIn.ly;
+				float rx = vpadIn.rx;
+				float ry = vpadIn.ry;
+				OnlinePlugin::FilterVpadInput(channel, hold, trig, release, lx, ly, rx, ry);
+				status->hold = hold;
+				status->trig = trig;
+				status->release = release;
+				status->leftStick.x = lx;
+				status->leftStick.y = ly;
+				status->rightStick.x = rx;
+				status->rightStick.y = ry;
+				if (error)
+					*error = VPAD_READ_ERR_NONE;
+				return 1;
+			}
+		}
+
+		// Non-GC / mixed-controller pre-Frame-0 leak guard: while networked rollback is connected
+		// and gameplay-eligible (or running) before Frame 0 input arrives for a non-GC VPAD slot,
+		// return connected-neutral instead of polling live host hardware.
+		if (channel >= 0 && channel < VPAD_MAX_CONTROLLERS &&
+		    Rollback::ShouldNeutralizeLiveVpadInRollback(
+		        Rollback::IsSessionRunning(),
+		        Rollback::IsNetConnected(),
+		        OnlinePlugin::IsGameplayRollbackEligible(),
+		        Rollback::IsSlotGC(channel),
+		        /*hasRollbackInput=*/false))
+		{
+			if (channel != 0 && !InputManager::instance().get_vpad_controller(channel))
+			{
+				if (error)
+					*error = VPAD_READ_ERR_NO_CONTROLLER;
+				if (length > 0)
+					status->vpadErr = -1;
+				return 0;
+			}
+			s_rollbackPrevHold[channel] = 0u;
+			if (error)
+				*error = VPAD_READ_ERR_NONE;
+			return 1;
+		}
+
 		if (ApplyScriptedVpad(channel, status))
 		{
 			uint32_t h = status->hold;
@@ -506,6 +578,15 @@ namespace vpad
 					status->leftStick.y = ly;
 					status->rightStick.x = rx;
 					status->rightStick.y = ry;
+					if (h == 0u && t == 0u && r == 0u)
+					{
+						status->tpData.touch = 0;
+						status->tpData.validity = VPAD_TP_VALIDITY_INVALID_XY;
+						status->tpProcessed1.touch = 0;
+						status->tpProcessed1.validity = VPAD_TP_VALIDITY_INVALID_XY;
+						status->tpProcessed2.touch = 0;
+						status->tpProcessed2.validity = VPAD_TP_VALIDITY_INVALID_XY;
+					}
 				}
 			}
 			if (error)

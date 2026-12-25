@@ -3,6 +3,7 @@
 #include "Cafe/OS/libs/padscore/padscore.h"
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/Rollback/Rollback.h"
+#include "Cafe/Rollback/RollbackHarness.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "Cafe/Online/OnlinePlugin.h"
 #include <cstdio>
@@ -105,6 +106,23 @@ void padscoreExport_WPADGetBatteryLevel(PPCInterpreter_t* hCPU)
 
 static bool g_virtualConnectReported[InputManager::kMaxWPADControllers] = {};
 static bool g_virtualExtReported[InputManager::kMaxWPADControllers] = {};
+static uint32_t g_vctrlKpadConnectSeq[InputManager::kMaxWPADControllers] = {};
+static bool g_vctrlKpadWasConnected[InputManager::kMaxWPADControllers] = {};
+
+static WPADDataFormat GetDataFormatForWpadDevType(uint8_t devType) noexcept
+{
+	switch (devType)
+	{
+	case kWAPDevURCC:           return kDataFormat_URCC;
+	case kWAPDevClassic:
+	case kWAPDevMPLSClassic:    return kDataFormat_CLASSIC;
+	case kWAPDevFreestyle:
+	case kWAPDevMPLSFreeStyle:  return kDataFormat_FREESTYLE_ACC_DPD;
+	case kWAPDevCore:
+	case kWAPDevMPLS:
+	default:                    return kDataFormat_CORE_ACC_DPD;
+	}
+}
 
 static bool IsVirtualRollbackProChannel(uint32 channel, int& outRollbackSlot)
 {
@@ -153,6 +171,21 @@ void padscoreExport_WPADProbe(PPCInterpreter_t* hCPU)
 		return;
 	}
 
+	if (RollbackHarness::IsVirtualControllerActive() && channel < InputManager::kMaxWPADControllers) [[unlikely]]
+	{
+		uint8_t vDevType = kWAPDevURCC;
+		bool vConn = false;
+		uint32_t vSeq = 0u;
+		if (RollbackHarness::GetVirtualControllerHub().TryGetVirtualKpadInfo(
+		        static_cast<int32_t>(channel), vDevType, vConn, vSeq))
+		{
+			if (type)
+				*type = vConn ? static_cast<uint32>(vDevType) : 253u;
+			osLib_returnFromFunction(hCPU, vConn ? WPAD_ERR_NONE : WPAD_ERR_NO_CONTROLLER);
+			return;
+		}
+	}
+
 	if(const auto controller = InputManager::instance().get_wpad_controller(channel))
 	{
 		if(type)
@@ -194,7 +227,21 @@ void padscoreExport_WPADGetInfoAsync(PPCInterpreter_t* hCPU)
 	if (channel < InputManager::kMaxWPADControllers)
 	{
 		int rbSlot = -1;
-		if (IsVirtualRollbackProChannel(channel, rbSlot) || InputManager::instance().get_wpad_controller(channel))
+		bool vctrlConnected = false;
+		if (RollbackHarness::IsVirtualControllerActive()) [[unlikely]]
+		{
+			uint8_t vDevType = kWAPDevURCC;
+			uint32_t vSeq = 0u;
+			if (RollbackHarness::GetVirtualControllerHub().TryGetVirtualKpadInfo(
+			        static_cast<int32_t>(channel), vDevType, vctrlConnected, vSeq) && !vctrlConnected)
+			{
+				if (callbackFunc != MPTR_NULL)
+					coreinitAsyncCallback_add(callbackFunc, 2, channel, (uint32)KPAD_ERROR::NO_CONTROLLER);
+				osLib_returnFromFunction(hCPU, WPAD_ERR_NO_CONTROLLER);
+				return;
+			}
+		}
+		if (IsVirtualRollbackProChannel(channel, rbSlot) || vctrlConnected || InputManager::instance().get_wpad_controller(channel))
 		{
 			wpadInfo->dpd = FALSE;
 			wpadInfo->speaker = FALSE;
@@ -268,6 +315,17 @@ void padscoreExport_WPADGetDataFormat(PPCInterpreter_t* hCPU)
 		int rbSlot = -1;
 		if (IsVirtualRollbackProChannel(channel, rbSlot))
 			dataFormat = kDataFormat_URCC;
+		else if (RollbackHarness::IsVirtualControllerActive())
+		{
+			uint8_t vDevType = kWAPDevURCC;
+			bool vConn = false;
+			uint32_t vSeq = 0u;
+			if (RollbackHarness::GetVirtualControllerHub().TryGetVirtualKpadInfo(
+			        static_cast<int32_t>(channel), vDevType, vConn, vSeq) && vConn)
+				dataFormat = GetDataFormatForWpadDevType(vDevType);
+			else if (const auto controller = InputManager::instance().get_wpad_controller(channel))
+				dataFormat = controller->get_data_format();
+		}
 		else if (const auto controller = InputManager::instance().get_wpad_controller(channel))
 			dataFormat = controller->get_data_format();
 	}
@@ -288,7 +346,19 @@ void padscoreExport_WPADGetInfo(PPCInterpreter_t* hCPU)
 	if (channel < InputManager::kMaxWPADControllers)
 	{
 		int rbSlot = -1;
-		if (IsVirtualRollbackProChannel(channel, rbSlot) || InputManager::instance().get_wpad_controller(channel))
+		bool vctrlConnected = false;
+		if (RollbackHarness::IsVirtualControllerActive()) [[unlikely]]
+		{
+			uint8_t vDevType = kWAPDevURCC;
+			uint32_t vSeq = 0u;
+			if (RollbackHarness::GetVirtualControllerHub().TryGetVirtualKpadInfo(
+			        static_cast<int32_t>(channel), vDevType, vctrlConnected, vSeq) && !vctrlConnected)
+			{
+				osLib_returnFromFunction(hCPU, WPAD_ERR_NO_CONTROLLER);
+				return;
+			}
+		}
+		if (IsVirtualRollbackProChannel(channel, rbSlot) || vctrlConnected || InputManager::instance().get_wpad_controller(channel))
 		{
 			wpadInfo->dpd = FALSE;
 			wpadInfo->speaker = FALSE;
@@ -539,6 +609,111 @@ static uint32 ConvertVpadButtonsToPro(uint32 v)
 	return p;
 }
 
+static uint32 ConvertVpadButtonsToWiimote(uint32 v, uint8_t devType) noexcept
+{
+	const bool isFreestyle = (devType == kWAPDevFreestyle || devType == kWAPDevMPLSFreeStyle);
+	uint32 w = 0u;
+	if (isFreestyle)
+	{
+		if (v & 0x8000u) w |= kWPADButton_A;
+		if (v & 0x4000u) w |= kWPADButton_B;
+		if (v & 0x2000u) w |= kWPADButton_C;
+		if (v & 0x1000u) w |= kWPADButton_2;
+		if (v & 0x0020u) w |= kWPADButton_Z;
+		if (v & (0x0010u | 0x0040u)) w |= kWPADButton_1;
+		if (v & 0x0008u) w |= kWPADButton_Plus;
+		if (v & 0x0004u) w |= kWPADButton_Minus;
+		if (v & 0x0200u) w |= kWPADButton_Up;
+		if (v & 0x0100u) w |= kWPADButton_Down;
+		if (v & 0x0800u) w |= kWPADButton_Left;
+		if (v & 0x0400u) w |= kWPADButton_Right;
+	}
+	else
+	{
+		// Sideways Wii Remote (90-degree CCW D-pad orientation)
+		if (v & 0x8000u) w |= kWPADButton_2;
+		if (v & 0x4000u) w |= kWPADButton_1;
+		if (v & 0x0020u) w |= kWPADButton_B;
+		if (v & (0x0010u | 0x0040u)) w |= kWPADButton_A;
+		if (v & 0x0008u) w |= kWPADButton_Plus;
+		if (v & 0x0004u) w |= kWPADButton_Minus;
+		if (v & 0x0200u) w |= kWPADButton_Right;
+		if (v & 0x0100u) w |= kWPADButton_Left;
+		if (v & 0x0800u) w |= kWPADButton_Up;
+		if (v & 0x0400u) w |= kWPADButton_Down;
+	}
+	return w;
+}
+
+static void FillKpadStatusFromVirtualPad(uint32 channel, uint8_t devType,
+                                         const Rollback::PadInput& pad,
+                                         bool applyOnlineFilter,
+                                         KPADStatus_t* samplingBufs) noexcept
+{
+	memset(samplingBufs, 0x00, sizeof(KPADStatus_t));
+	samplingBufs->wpadErr = WPAD_ERR_NONE;
+	samplingBufs->data_format = static_cast<uint8>(GetDataFormatForWpadDevType(devType));
+	samplingBufs->devType = devType;
+
+	const bool isClassic = (devType == kWAPDevClassic || devType == kWAPDevMPLSClassic);
+	const bool isUrcc = (devType == kWAPDevURCC);
+	const bool isFreestyle = (devType == kWAPDevFreestyle || devType == kWAPDevMPLSFreeStyle);
+
+	uint32 hold = (isUrcc || isClassic)
+		? ConvertVpadButtonsToPro(pad.buttons)
+		: ConvertVpadButtonsToWiimote(pad.buttons, devType);
+	if (OnlinePlugin::ShouldStripOnlineStartButton())
+	{
+		hold &= (isUrcc || isClassic) ? ~static_cast<uint32>(kProButton_Plus) : ~static_cast<uint32>(kWPADButton_Plus);
+	}
+	const uint32 prev = g_rollbackKpadPrevHold[channel];
+	g_rollbackKpadPrevHold[channel] = hold;
+	uint32_t trig = hold & ~prev;
+	uint32_t release = ~hold & prev;
+	float lx = pad.lx;
+	float ly = pad.ly;
+	float rx = pad.rx;
+	float ry = pad.ry;
+	if (applyOnlineFilter)
+		OnlinePlugin::FilterKpadInput(static_cast<int>(channel), devType, hold, trig, release, lx, ly, rx, ry);
+
+	if (isUrcc)
+	{
+		samplingBufs->ex_status.uc.hold = hold;
+		samplingBufs->ex_status.uc.trig = trig;
+		samplingBufs->ex_status.uc.release = release;
+		samplingBufs->ex_status.uc.lstick.x = lx;
+		samplingBufs->ex_status.uc.lstick.y = ly;
+		samplingBufs->ex_status.uc.rstick.x = rx;
+		samplingBufs->ex_status.uc.rstick.y = ry;
+		samplingBufs->ex_status.uc.charge = FALSE;
+		samplingBufs->ex_status.uc.cable = TRUE;
+	}
+	else if (isClassic)
+	{
+		samplingBufs->ex_status.cl.hold = hold;
+		samplingBufs->ex_status.cl.trig = trig;
+		samplingBufs->ex_status.cl.release = release;
+		samplingBufs->ex_status.cl.lstick.x = lx;
+		samplingBufs->ex_status.cl.lstick.y = ly;
+		samplingBufs->ex_status.cl.rstick.x = rx;
+		samplingBufs->ex_status.cl.rstick.y = ry;
+		samplingBufs->ex_status.cl.ltrigger = (hold & kCLButton_L) ? 1.0f : pad.triggerL;
+		samplingBufs->ex_status.cl.rtrigger = (hold & kCLButton_R) ? 1.0f : pad.triggerR;
+	}
+	else
+	{
+		samplingBufs->hold = hold;
+		samplingBufs->trig = trig;
+		samplingBufs->release = release;
+		if (isFreestyle)
+		{
+			samplingBufs->ex_status.fs.stick.x = lx;
+			samplingBufs->ex_status.fs.stick.y = ly;
+		}
+	}
+}
+
 static bool ApplyScriptedKpad(Rollback::PadInput& out)
 {
 	struct Entry { uint64_t sf, ef; uint32_t btns; float lx, ly; };
@@ -624,6 +799,43 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 		return 0;
 	}
 
+	// Zero-bleed VirtualControllerHub explicit KPAD path (supports URCC / Classic / Core / Freestyle
+	// across KPAD channels 0..6 when not in active rollback lockstep).
+	if (!Rollback::IsNetConnected() && !Rollback::IsSessionRunning() &&
+	    RollbackHarness::IsVirtualControllerActive()) [[unlikely]]
+	{
+		uint8_t vDevType = kWAPDevURCC;
+		Rollback::PadInput vPad{};
+		bool vConn = false;
+		if (RollbackHarness::GetVirtualControllerHub().TrySampleVirtualKpad(
+		        static_cast<int32_t>(channel),
+		        Rollback::GetBootSwapCount(),
+		        Rollback::GetSimFrame(),
+		        false,
+		        vDevType, vPad, vConn))
+		{
+			if (!vConn)
+			{
+				if (errResult)
+					*errResult = KPAD_ERROR::NO_CONTROLLER;
+				return 0;
+			}
+			uint64 currentTime = coreinit::OSGetTime();
+			uint64 timeDif = currentTime - g_kpadLastRead[channel];
+			if (length == 0 || timeDif < coreinit::EspressoTime::ConvertNsToTimerTicks(1000000))
+			{
+				if (errResult)
+					*errResult = KPAD_ERROR::NO_SAMPLE_DATA;
+				return 0;
+			}
+			g_kpadLastRead[channel] = currentTime;
+			FillKpadStatusFromVirtualPad(channel, vDevType, vPad, /*applyOnlineFilter=*/true, samplingBufs);
+			if (errResult)
+				*errResult = KPAD_ERROR::NONE;
+			return 1;
+		}
+	}
+
 	Rollback::PadInput rbPad{};
 	int rbSlot = -1;
 	const bool isVirtual = IsVirtualRollbackProChannel(channel, rbSlot);
@@ -631,7 +843,7 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 	                        Rollback::TryGetRollbackInput(static_cast<int32_t>(channel) + 1, rbPad);
 	if (hasRbInput || isVirtual)
 	{
-		if (!hasRbInput)
+		if (!hasRbInput && !Rollback::IsNetConnected())
 			ApplyScriptedKpad(rbPad);
 		uint64 currentTime = coreinit::OSGetTime();
 		uint64 timeDif = currentTime - g_kpadLastRead[channel];
@@ -643,33 +855,10 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 		}
 		g_kpadLastRead[channel] = currentTime;
 
-		memset(samplingBufs, 0x00, sizeof(KPADStatus_t));
-		samplingBufs->wpadErr = WPAD_ERR_NONE;
-		samplingBufs->data_format = kDataFormat_URCC;
-		samplingBufs->devType = kWAPDevURCC;
-		// Do NOT OR 0x10000..0x80000 stick-emulation bits here: 0x10000/0x20000 collide with kProButton_StickR/StickL!
-		uint32 hold = ConvertVpadButtonsToPro(rbPad.buttons);
-		if (OnlinePlugin::ShouldStripOnlineStartButton())
-			hold &= ~0x0400u; // Pro Controller PLUS
-		const uint32 prev = g_rollbackKpadPrevHold[channel];
-		g_rollbackKpadPrevHold[channel] = hold;
-		uint32_t trig = hold & ~prev;
-		uint32_t release = ~hold & prev;
-		float lx = rbPad.lx;
-		float ly = rbPad.ly;
-		float rx = rbPad.rx;
-		float ry = rbPad.ry;
-		if (!Rollback::IsNetConnected() && !Rollback::IsSessionRunning())
-			OnlinePlugin::FilterKpadInput(channel, kWAPDevURCC, hold, trig, release, lx, ly, rx, ry);
-		samplingBufs->ex_status.uc.hold = hold;
-		samplingBufs->ex_status.uc.trig = trig;
-		samplingBufs->ex_status.uc.release = release;
-		samplingBufs->ex_status.uc.lstick.x = lx;
-		samplingBufs->ex_status.uc.lstick.y = ly;
-		samplingBufs->ex_status.uc.rstick.x = rx;
-		samplingBufs->ex_status.uc.rstick.y = ry;
-		samplingBufs->ex_status.uc.charge = FALSE;
-		samplingBufs->ex_status.uc.cable = TRUE;
+		FillKpadStatusFromVirtualPad(
+			channel, kWAPDevURCC, rbPad,
+			/*applyOnlineFilter=*/(!Rollback::IsNetConnected() && !Rollback::IsSessionRunning()),
+			samplingBufs);
 		if (errResult)
 			*errResult = KPAD_ERROR::NONE;
 		return 1;
@@ -697,6 +886,41 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 		return 0;
 	}
 
+	// Non-GC / mixed-controller pre-Frame-0 leak guard: keep the KPAD channel connected
+	// (matching controller format/devType) but deliver strictly neutral input without reading
+	// live host hardware until rollback Frame 0 arrives.
+	if (Rollback::ShouldNeutralizeLiveKpadPreFrameZero(
+	        Rollback::IsSessionRunning(),
+	        Rollback::IsNetConnected(),
+	        OnlinePlugin::IsGameplayRollbackEligible(),
+	        Rollback::IsGCMode(),
+	        isVirtual,
+	        hasRbInput))
+	{
+		uint64 currentTime = coreinit::OSGetTime();
+		uint64 timeDif = currentTime - g_kpadLastRead[channel];
+		if (length == 0 || timeDif < coreinit::EspressoTime::ConvertNsToTimerTicks(1000000))
+		{
+			if (errResult)
+				*errResult = KPAD_ERROR::NO_SAMPLE_DATA;
+			return 0;
+		}
+		g_kpadLastRead[channel] = currentTime;
+		memset(samplingBufs, 0x00, sizeof(KPADStatus_t));
+		samplingBufs->wpadErr = WPAD_ERR_NONE;
+		samplingBufs->data_format = controller->get_data_format();
+		samplingBufs->devType = controller->get_device_type();
+		if (samplingBufs->devType == kWAPDevURCC)
+		{
+			samplingBufs->ex_status.uc.charge = FALSE;
+			samplingBufs->ex_status.uc.cable = TRUE;
+		}
+		g_rollbackKpadPrevHold[channel] = 0u;
+		if (errResult)
+			*errResult = KPAD_ERROR::NONE;
+		return 1;
+	}
+
 	// On console new input samples are only received every few ms and calling KPADRead(Ex) clears the internal queue regardless of length value
 	// thus calling KPADRead(Ex) again too soon on the same channel will result in no data being returned
 	// Games that depend on this: Affordable Space Adventures
@@ -719,7 +943,7 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 		const auto btn_repeat = padscore::g_padscore.controller_data[channel].btn_repeat;
 		controller->KPADRead(*samplingBufs, btn_repeat);
 	}
-	if (samplingBufs->devType == kWAPDevClassic)
+	if (samplingBufs->devType == kWAPDevClassic || samplingBufs->devType == kWAPDevMPLSClassic)
 	{
 		uint32 h = samplingBufs->ex_status.cl.hold;
 		uint32 t = samplingBufs->ex_status.cl.trig;
@@ -753,6 +977,35 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 			samplingBufs->ex_status.uc.lstick.y = ly;
 			samplingBufs->ex_status.uc.rstick.x = rx;
 			samplingBufs->ex_status.uc.rstick.y = ry;
+		}
+	}
+	else if (samplingBufs->devType == kWAPDevFreestyle || samplingBufs->devType == kWAPDevMPLSFreeStyle)
+	{
+		uint32 h = samplingBufs->hold;
+		uint32 t = samplingBufs->trig;
+		uint32 r = samplingBufs->release;
+		float lx = samplingBufs->ex_status.fs.stick.x, ly = samplingBufs->ex_status.fs.stick.y;
+		float rx = 0.0f, ry = 0.0f;
+		if (OnlinePlugin::FilterKpadInput(static_cast<int>(channel), samplingBufs->devType, h, t, r, lx, ly, rx, ry))
+		{
+			samplingBufs->hold = h;
+			samplingBufs->trig = t;
+			samplingBufs->release = r;
+			samplingBufs->ex_status.fs.stick.x = lx;
+			samplingBufs->ex_status.fs.stick.y = ly;
+		}
+	}
+	else if (samplingBufs->devType == kWAPDevCore || samplingBufs->devType == kWAPDevMPLS)
+	{
+		uint32 h = samplingBufs->hold;
+		uint32 t = samplingBufs->trig;
+		uint32 r = samplingBufs->release;
+		float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f;
+		if (OnlinePlugin::FilterKpadInput(static_cast<int>(channel), samplingBufs->devType, h, t, r, lx, ly, rx, ry))
+		{
+			samplingBufs->hold = h;
+			samplingBufs->trig = t;
+			samplingBufs->release = r;
 		}
 	}
 
@@ -986,12 +1239,28 @@ namespace padscore
 				}
 
 				int rbSlot = -1;
+				uint8_t vDevType = kWAPDevURCC;
+				bool vConn = false;
+				uint32_t vSeq = 0u;
+				const bool hasVctrlKpad = RollbackHarness::IsVirtualControllerActive() &&
+				                          RollbackHarness::GetVirtualControllerHub().TryGetVirtualKpadInfo(i, vDevType, vConn, vSeq);
 				if (IsVirtualRollbackProChannel(i, rbSlot))
 				{
 					if (!g_virtualConnectReported[i])
 					{
 						g_virtualConnectReported[i] = true;
 						PPCCoreCallback(g_padscore.controller_data[i].connectCallback, i, WPAD_ERR_NONE);
+					}
+				}
+				else if (hasVctrlKpad)
+				{
+					if (g_vctrlKpadConnectSeq[i] != vSeq || g_vctrlKpadWasConnected[i] != vConn)
+					{
+						g_vctrlKpadConnectSeq[i] = vSeq;
+						g_vctrlKpadWasConnected[i] = vConn;
+						PPCCoreCallback(g_padscore.controller_data[i].connectCallback, i, vConn ? WPAD_ERR_NONE : WPAD_ERR_NO_CONTROLLER);
+						if (vConn && g_padscore.controller_data[i].extension_callback)
+							PPCCoreCallback(g_padscore.controller_data[i].extension_callback, i, vDevType);
 					}
 				}
 				else if (const auto controller = instance.get_wpad_controller(i))

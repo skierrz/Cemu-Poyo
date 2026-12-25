@@ -8,6 +8,7 @@
 
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
 #include "Cafe/Online/Smash4/Smash4CssChromePlan.h"
+#include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "input/api/GameCube/GCPadStatus.h"
 
 #include <algorithm>
@@ -1093,44 +1094,126 @@ namespace Smash4Online
 	}
 
 	// Canonical retail Smash 4 USA v304 (0x1014F2C0) default 60-byte KeyConfig slices:
-	//   GC   [0x00..0x0B]: L, R, Z, DUp, DSide, DDown, A, B, CStick, Y, X, TapJump (ABSmash = kc[0x3B] bit 6)
-	//   Pro  [0x21..0x2D]: L, R, ZL, ZR, DUp, DSide, DDown, A, B, RStick, X, Y, TapJump (ABSmash = kc[0x3B] bit 4)
-	// Verified directly against PadGc::update (0x03458730..0x034587E8), BattleMapper::GC (0x030B76E8),
-	// VPAD decode (0x03370AA0..0x03370B8C), and BattleMapper::VPAD/Pro (0x030B7330).
+	//   GC      [0x00..0x0B]: L, R, Z, DUp, DSide, DDown, A, B, CStick, Y, X, TapJump (ABSmash = kc[0x3B] bit 6)
+	//   Pro     [0x21..0x2D]: L, R, ZL, ZR, DUp, DSide, DDown, A, B, RStick, X, Y, TapJump (ABSmash = kc[0x3B] bit 4)
+	//   Classic [0x2E..0x3A]: ZL, L, R, ZR, DUp, DSide, DDown, A, B, RStick, X, Y, TapJump
+	// Verified directly against USA v304 cross_f.rpx 0x1014F2C0, PadGc::update (0x03458730),
+	// BattleMapper::GC (0x030B76E8), VPAD decode (0x03370AA0), and BattleMapper::VPAD/Pro (0x030B7330).
 	inline constexpr std::array<uint8_t, 12> kDefaultSmash4KeyConfigGcSlice = {
 		0x03u, 0x03u, 0x04u, 0x0Au, 0x0Bu, 0x0Cu, 0x00u, 0x01u, 0x05u, 0x02u, 0x02u, 0x01u
 	};
 	inline constexpr std::array<uint8_t, 13> kDefaultSmash4KeyConfigProSlice = {
 		0x03u, 0x03u, 0x04u, 0x04u, 0x0Au, 0x0Bu, 0x0Cu, 0x00u, 0x01u, 0x05u, 0x02u, 0x02u, 0x01u
 	};
+	inline constexpr std::array<uint8_t, 13> kDefaultSmash4KeyConfigClassicSlice = {
+		0x04u, 0x03u, 0x03u, 0x04u, 0x0Au, 0x0Bu, 0x0Cu, 0x00u, 0x01u, 0x05u, 0x02u, 0x02u, 0x01u
+	};
 
-	// Deterministic projection of a VPAD/KPAD (GamePad / Pro / Xbox / PS / Keyboard) host's
-	// Pro/GamePad KeyConfig slice (kc[0x21..0x2D] + kc[0x3B] bit 4) into the GC HPAD slice
-	// (kc[0x00..0x0B] + kc[0x3B] bit 6) before S4MS/S4CP/S4SK when 4Glory canonicalizes all
-	// human slots to HPAD (padSlot = 9 + slot). Matches GameCubeAdapter::SampleFromMappedController:
-	//   L / ZL -> GC L (kc[0x00])  (prefers customized L, else customized ZL, else L)
-	//   ZR     -> GC R (kc[0x01])
-	//   R      -> GC Z (kc[0x02])
-	//   DUp/DSide/DDown -> kc[0x03..0x05]
-	//   A -> kc[0x06], B -> kc[0x07], RStick -> kc[0x08]
-	//   Y (kc[0x2C]) -> GC Y (kc[0x09]), X (kc[0x2B]) -> GC X (kc[0x0A])
-	//   TapJump (kc[0x2D]) -> kc[0x0B], ABSmash (kc[0x3B] bit 4 -> bit 6)
+	inline constexpr void ProjectFourShouldersToGcSlice(
+		uint8_t srcL, uint8_t srcR, uint8_t srcZL, uint8_t srcZR,
+		uint8_t defL, uint8_t defR, uint8_t defZL, uint8_t defZR,
+		uint8_t& outGcL, uint8_t& outGcR, uint8_t& outGcZ) noexcept
+	{
+		const bool zlEdited = (srcZL != defZL);
+		const bool zrEdited = (srcZR != defZR);
+		// Retail Smash 4 Pro/GamePad defaults: L=Shield(03), R=Shield(03), ZL=Grab(04), ZR=Grab(04).
+		// When unedited or only L/R edited, preserve retail parity (L->GC L, R->GC R, ZL/ZR->GC Z).
+		// When ZL/ZR are explicitly customized (e.g. triggers-as-shield ProGCC), honor trigger priority
+		// while preserving distinct L/R bindings into the remaining GC shoulder slot.
+		outGcL = zlEdited ? srcZL : srcL;
+		if (zrEdited)
+		{
+			outGcR = srcZR;
+			outGcZ = srcR;
+		}
+		else
+		{
+			outGcR = srcR;
+			outGcZ = srcZR;
+		}
+		// Duplicate-slot backfill: whenever all 4 source shoulders span <= 3 distinct actions,
+		// guarantee every distinct action is represented in {outGcL, outGcR, outGcZ} so
+		// ComputeMappedShoulderRouting routes every shoulder losslessly (including L=Jump + ZL=Grab).
+		const std::array<uint8_t, 4> want = { srcL, srcR, srcZL, srcZR };
+		for (uint8_t act : want)
+		{
+			if (act == outGcL || act == outGcR || act == outGcZ)
+				continue;
+			if (outGcZ == outGcR || outGcZ == outGcL)
+				outGcZ = act;
+			else if (outGcR == outGcL)
+				outGcR = act;
+		}
+		(void)defL;
+		(void)defR;
+	}
+
+	inline Rollback::MappedShoulderRouting ComputeMappedShoulderRouting(
+		const std::array<uint8_t, 60>& projectedKc,
+		bool useClassicSlice = false) noexcept
+	{
+		const uint8_t gcL = projectedKc[0x00u];
+		const uint8_t gcR = projectedKc[0x01u];
+		const uint8_t gcZ = projectedKc[0x02u];
+		const uint8_t srcL  = useClassicSlice ? projectedKc[0x2Fu] : projectedKc[0x21u];
+		const uint8_t srcR  = useClassicSlice ? projectedKc[0x30u] : projectedKc[0x22u];
+		const uint8_t srcZL = useClassicSlice ? projectedKc[0x2Eu] : projectedKc[0x23u];
+		const uint8_t srcZR = useClassicSlice ? projectedKc[0x31u] : projectedKc[0x24u];
+
+		auto actionForBit = [&](uint16_t gcBit) noexcept -> uint8_t {
+			if (gcBit == GameCube::BTN_L) return gcL;
+			if (gcBit == GameCube::BTN_R) return gcR;
+			return gcZ;
+		};
+		auto pickSlot = [&](uint8_t wantAct, uint16_t pref, uint16_t alt1, uint16_t alt2) noexcept -> uint16_t {
+			if (actionForBit(pref) == wantAct) return pref;
+			if (actionForBit(alt1) == wantAct) return alt1;
+			if (actionForBit(alt2) == wantAct) return alt2;
+			return pref;
+		};
+
+		Rollback::MappedShoulderRouting r{};
+		r.gcBitForL  = pickSlot(srcL,  GameCube::BTN_L, GameCube::BTN_R, GameCube::BTN_Z);
+		r.gcBitForR  = pickSlot(srcR,  GameCube::BTN_R, GameCube::BTN_L, GameCube::BTN_Z);
+		r.gcBitForZL = pickSlot(srcZL, GameCube::BTN_Z, GameCube::BTN_L, GameCube::BTN_R);
+		r.gcBitForZR = pickSlot(srcZR, GameCube::BTN_Z, GameCube::BTN_R, GameCube::BTN_L);
+		return r;
+	}
+
+	inline bool IsProKeyConfigSliceEdited(const std::array<uint8_t, 60>& kc) noexcept
+	{
+		if ((kc[0x3Bu] & 0x10u) == 0u)
+			return true;
+		for (size_t i = 0u; i < kDefaultSmash4KeyConfigProSlice.size(); ++i)
+		{
+			if (kc[0x21u + i] != kDefaultSmash4KeyConfigProSlice[i])
+				return true;
+		}
+		return false;
+	}
+
+	inline bool IsClassicKeyConfigSliceEdited(const std::array<uint8_t, 60>& kc) noexcept
+	{
+		for (size_t i = 0u; i < kDefaultSmash4KeyConfigClassicSlice.size(); ++i)
+		{
+			if (kc[0x2Eu + i] != kDefaultSmash4KeyConfigClassicSlice[i])
+				return true;
+		}
+		return false;
+	}
+
+	// Deterministic projection of a VPAD/KPAD (GamePad / Pro / Classic / Xbox / PS / Keyboard)
+	// KeyConfig slice into the GC HPAD slice (kc[0x00..0x0B] + kc[0x3B] bit 6) before S4MS/S4CP/S4SK
+	// when 4Glory canonicalizes all human slots to HPAD (padSlot = 9 + slot).
 	// Leaves kc[0x00..0x0B] untouched when src == GameCube, or when the player left the
-	// Pro/GamePad tab at factory defaults and explicitly customized the GameCube tab instead.
+	// Pro/GamePad/Classic tabs at factory defaults and explicitly customized the GameCube tab.
 	inline bool ProjectActiveControllerKeyConfigToGc(std::array<uint8_t, 60>& kc, LocalPadSource src) noexcept
 	{
 		if (src == LocalPadSource::GameCube)
 			return false;
 
-		bool proEdited = ((kc[0x3Bu] & 0x10u) == 0u);
-		for (size_t i = 0u; i < kDefaultSmash4KeyConfigProSlice.size(); ++i)
-		{
-			if (kc[0x21u + i] != kDefaultSmash4KeyConfigProSlice[i])
-			{
-				proEdited = true;
-				break;
-			}
-		}
+		const bool proEdited = IsProKeyConfigSliceEdited(kc);
+		const bool classicEdited = (src == LocalPadSource::Kpad) && IsClassicKeyConfigSliceEdited(kc);
 		bool gcEdited = ((kc[0x3Bu] & 0x40u) == 0u);
 		for (size_t i = 0u; i < kDefaultSmash4KeyConfigGcSlice.size(); ++i)
 		{
@@ -1140,21 +1223,38 @@ namespace Smash4Online
 				break;
 			}
 		}
-		if (!proEdited && gcEdited)
+		if (!proEdited && !classicEdited && gcEdited)
 			return false;
 
-		const uint8_t proL = kc[0x21u];
-		const uint8_t proR = kc[0x22u];
-		const uint8_t proZL = kc[0x23u];
-		const uint8_t proZR = kc[0x24u];
-		// Left trigger (ZL) pairs with right trigger (ZR -> GC R); prefer explicitly customized ZL
-		// over L when both are edited so Pro/ProGCC trigger bindings stay primary, while preserving
-		// L-only custom bindings when ZL remains at default.
-		kc[0x00u] = (proZL != kDefaultSmash4KeyConfigProSlice[2])
-			? proZL
-			: ((proL != kDefaultSmash4KeyConfigProSlice[0]) ? proL : proL);
-		kc[0x01u] = proZR;
-		kc[0x02u] = proR;
+		const bool useClassic = (!proEdited && classicEdited);
+		if (useClassic)
+		{
+			ProjectFourShouldersToGcSlice(
+				kc[0x2Fu], kc[0x30u], kc[0x2Eu], kc[0x31u],
+				kDefaultSmash4KeyConfigClassicSlice[1], kDefaultSmash4KeyConfigClassicSlice[2],
+				kDefaultSmash4KeyConfigClassicSlice[0], kDefaultSmash4KeyConfigClassicSlice[3],
+				kc[0x00u], kc[0x01u], kc[0x02u]);
+			kc[0x03u] = kc[0x32u]; // D-Up
+			kc[0x04u] = kc[0x33u]; // D-Side
+			kc[0x05u] = kc[0x34u]; // D-Down
+			kc[0x06u] = kc[0x35u]; // A
+			kc[0x07u] = kc[0x36u]; // B
+			kc[0x08u] = kc[0x37u]; // R-Stick -> C-Stick
+			kc[0x09u] = kc[0x39u]; // Y -> GC Y
+			kc[0x0Au] = kc[0x38u]; // X -> GC X
+			kc[0x0Bu] = kc[0x3Au]; // Tap Jump
+			if ((kc[0x3Bu] & 0x20u) != 0u)
+				kc[0x3Bu] |= 0x40u;
+			else
+				kc[0x3Bu] &= static_cast<uint8_t>(~0x40u);
+			return true;
+		}
+
+		ProjectFourShouldersToGcSlice(
+			kc[0x21u], kc[0x22u], kc[0x23u], kc[0x24u],
+			kDefaultSmash4KeyConfigProSlice[0], kDefaultSmash4KeyConfigProSlice[1],
+			kDefaultSmash4KeyConfigProSlice[2], kDefaultSmash4KeyConfigProSlice[3],
+			kc[0x00u], kc[0x01u], kc[0x02u]);
 		kc[0x03u] = kc[0x25u]; // D-Up
 		kc[0x04u] = kc[0x26u]; // D-Side
 		kc[0x05u] = kc[0x27u]; // D-Down
@@ -1176,8 +1276,19 @@ namespace Smash4Online
 	                                            LocalPadSource activeSrc) noexcept
 	{
 		if (!isForGloryMode)
+		{
+			Rollback::ResetActiveMappedShoulderRouting();
 			return false;
-		return ProjectActiveControllerKeyConfigToGc(kcInOut, activeSrc);
+		}
+		const bool useClassic = (activeSrc == LocalPadSource::Kpad) &&
+		                        !IsProKeyConfigSliceEdited(kcInOut) &&
+		                        IsClassicKeyConfigSliceEdited(kcInOut);
+		const bool projected = ProjectActiveControllerKeyConfigToGc(kcInOut, activeSrc);
+		if (projected)
+			Rollback::SetActiveMappedShoulderRouting(ComputeMappedShoulderRouting(kcInOut, useClassic));
+		else
+			Rollback::ResetActiveMappedShoulderRouting();
+		return projected;
 	}
 
 	// Verified USA v304 ui_character_db char_id (0..58, 200=Random) display names,
@@ -2712,6 +2823,19 @@ namespace Smash4Online
 		return tapped;
 	}
 
+	// Allows active secondary KPAD/VPAD channels (e.g. XInput configured on Controller 2+)
+	// to cancel PracticeScene waiting room search and navigate/dismiss online modals instead
+	// of being silenced and softlocking the player.
+	inline constexpr bool ShouldRouteSecondaryPadChannelToOnlineFilter(
+		int channel,
+		bool inPracticeQueue,
+		CodePromptKind prompt) noexcept
+	{
+		if (channel == 0)
+			return true;
+		return inPracticeQueue || prompt != CodePromptKind::None;
+	}
+
 	// Muted dark transition curtain opacity during launcher join-room.json CSS boot.
 	// Holds opaque (1.0) while booting through rapid menu scenes until CSS settles,
 	// then fades smoothly to 0.0 over kFadeMs, with a hard kMaxHoldMs fail-open timeout.
@@ -2915,6 +3039,114 @@ namespace Smash4Online
 			return false;
 		}
 	};
+
+	// Short Z/ZR tap pass-through threshold on unlocked Direct / paired Unranked CSS.
+	// Taps released in < 12 frames pass a clean synthetic Z/ZR tap through to the guest
+	// (so 4xM PortColors Z/ZR color-port cycling works on unlocked Direct CSS), while
+	// holds >= 12 frames remain suppressed and holds >= 48 frames fire Hold-Z disconnect.
+	inline constexpr int kCssShortZTapMaxFrames = 12;
+
+	struct CssUnlockedZFilterState
+	{
+		int shortTapPulseFrames = 0;
+		bool releasePulsePending = false;
+		bool pulseEdgeEmitted = false;
+
+		void Reset() noexcept
+		{
+			shortTapPulseFrames = 0;
+			releasePulsePending = false;
+			pulseEdgeEmitted = false;
+		}
+	};
+
+	struct CssUnlockedZStepResult
+	{
+		bool stripZr = false;
+		bool injectPressZr = false;
+		bool injectTrigZr = false;
+		bool injectReleaseZr = false;
+		bool fireDisconnect = false;
+	};
+
+	inline CssUnlockedZStepResult StepUnlockedCssHoldZ(
+		CssHoldZTracker& holdZ,
+		CssUnlockedZFilterState& zState,
+		bool zEligible,
+		bool newFrame,
+		bool zHeld,
+		bool otherButtonsHeld,
+		bool zReleasedEdge) noexcept
+	{
+		CssUnlockedZStepResult res{};
+		if (!zEligible)
+		{
+			holdZ.Reset(false);
+			zState.Reset();
+			return res;
+		}
+
+		// Deliver any in-flight short-tap pulse cleanly before processing new holds.
+		if (zState.shortTapPulseFrames > 0)
+		{
+			if (newFrame)
+			{
+				--zState.shortTapPulseFrames;
+				if (zState.shortTapPulseFrames == 0)
+				{
+					zState.releasePulsePending = true;
+					zState.pulseEdgeEmitted = false;
+					res.injectReleaseZr = true;
+					return res;
+				}
+			}
+			res.injectPressZr = true;
+			if (!zState.pulseEdgeEmitted)
+			{
+				zState.pulseEdgeEmitted = true;
+				res.injectTrigZr = true;
+			}
+			return res;
+		}
+		if (zState.releasePulsePending)
+		{
+			if (!newFrame)
+			{
+				res.injectReleaseZr = true;
+				return res;
+			}
+			zState.releasePulsePending = false;
+		}
+
+		if (newFrame)
+		{
+			const int prevFrames = holdZ.holdFrames;
+			const bool prevWaitRelease = holdZ.waitRelease;
+			const bool fired = holdZ.Step(true, zHeld, otherButtonsHeld);
+			if (fired)
+			{
+				zState.Reset();
+				res.stripZr = true;
+				res.fireDisconnect = true;
+				return res;
+			}
+			if (!zHeld && !otherButtonsHeld && !prevWaitRelease &&
+			    (zReleasedEdge || prevFrames > 0) &&
+			    prevFrames > 0 && prevFrames < kCssShortZTapMaxFrames)
+			{
+				zState.shortTapPulseFrames = 2;
+				zState.releasePulsePending = false;
+				zState.pulseEdgeEmitted = true;
+				res.injectPressZr = true;
+				res.injectTrigZr = true;
+				return res;
+			}
+		}
+
+		if (zHeld || zReleasedEdge)
+			res.stripZr = true;
+		return res;
+	}
 
 	// ---- Brawl Online CRDT Unified SSS Page Sync ("One page for everyone" in Anyone-Picks) ----
 	// Join-semilattice ordered by (turns [modular uint8_t], -ownerSlot): higher turns wins;

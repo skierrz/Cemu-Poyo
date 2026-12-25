@@ -1,0 +1,764 @@
+#include "Cafe/Online/Smash4/Smash4Online.h"
+#include "Cafe/Rollback/RollbackHarness.h"
+#include "Cafe/Rollback/RollbackInputPolicy.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "wiiunet/smash4/hpad_policy.h"
+#endif
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace
+{
+	int g_failures = 0;
+	std::unordered_set<std::string> g_reached;
+
+	void Check(bool cond, const char* expr, int line)
+	{
+		if (!cond)
+		{
+			std::fprintf(stderr, "[FAIL] line %d: %s\n", line, expr);
+			++g_failures;
+		}
+	}
+
+	void Reached(const char* tag)
+	{
+		g_reached.emplace(tag);
+	}
+
+#define VC_CHECK(expr) Check((expr), #expr, __LINE__)
+
+	std::array<uint8_t, 60> MakeDefaultRetailKeyConfig() noexcept
+	{
+		std::array<uint8_t, 60> kc{};
+		std::copy(Smash4Online::kDefaultSmash4KeyConfigGcSlice.begin(),
+		          Smash4Online::kDefaultSmash4KeyConfigGcSlice.end(),
+		          kc.begin());
+		std::copy(Smash4Online::kDefaultSmash4KeyConfigProSlice.begin(),
+		          Smash4Online::kDefaultSmash4KeyConfigProSlice.end(),
+		          kc.begin() + 0x21u);
+		std::copy(Smash4Online::kDefaultSmash4KeyConfigClassicSlice.begin(),
+		          Smash4Online::kDefaultSmash4KeyConfigClassicSlice.end(),
+		          kc.begin() + 0x2Eu);
+		kc[0x3Bu] = 0xF0u; // AB-Smash ON for all controller tabs
+		return kc;
+	}
+
+	// Simulates guest BattleMapper::GC action lookup for a single GC shoulder button bit.
+	uint8_t SimulateGuestGcShoulderAction(const std::array<uint8_t, 60>& kc, uint16_t gcBtns) noexcept
+	{
+		if (gcBtns & GameCube::BTN_L) return kc[0x00u];
+		if (gcBtns & GameCube::BTN_R) return kc[0x01u];
+		if (gcBtns & GameCube::BTN_Z) return kc[0x02u];
+		return 0xFFu;
+	}
+
+	// -------------------------------------------------------------------------
+	// Suite 1: Zero-Bleed 8-Port / 9-Controller VirtualControllerHub
+	// -------------------------------------------------------------------------
+	void TestVirtualControllerHubZeroBleedAnd8Ports()
+	{
+		using namespace RollbackHarness;
+		VirtualControllerHub hub;
+
+		// Strictly inert on boot (zero offline/production bleed).
+		VC_CHECK(!hub.IsActive());
+		VC_CHECK(!hub.HasVirtualGcDevice());
+		Rollback::PadInput dummyPad{};
+		GameCube::PadStatus dummyGc{};
+		VC_CHECK(!hub.TryGetInjectedPad(0, 0, 0, false, dummyPad));
+		VC_CHECK(!hub.TryGetInjectedGCPad(0, 0, 0, false, dummyGc));
+
+		// "gc" vs "gc_mode" resolver parity.
+		VC_CHECK(ResolveGcModeFlag(true, std::nullopt, VirtualDeviceKind::None, false));
+		VC_CHECK(ResolveGcModeFlag(std::nullopt, true, VirtualDeviceKind::None, false));
+		VC_CHECK(ResolveGcModeFlag(false, true, VirtualDeviceKind::None, false));
+		VC_CHECK(!ResolveGcModeFlag(false, std::nullopt, VirtualDeviceKind::None, true));
+		VC_CHECK(!ResolveGcModeFlag(std::nullopt, false, VirtualDeviceKind::None, true));
+		VC_CHECK(ResolveGcModeFlag(std::nullopt, std::nullopt, VirtualDeviceKind::Wup028Raw, false));
+		VC_CHECK(ResolveGcModeFlag(std::nullopt, std::nullopt, VirtualDeviceKind::HpadDirect, false));
+		VC_CHECK(!ResolveGcModeFlag(std::nullopt, std::nullopt, VirtualDeviceKind::KpadDirect, true));
+		Reached("vctrl:gc_mode_alias");
+
+		// All 10 device_kind string round-trips.
+		const std::array<std::pair<const char*, VirtualDeviceKind>, 10> kKinds = {{
+			{ "wup028_raw",      VirtualDeviceKind::Wup028Raw },
+			{ "mapped_vpad",     VirtualDeviceKind::MappedVpad },
+			{ "mapped_pro",      VirtualDeviceKind::MappedPro },
+			{ "mapped_classic",  VirtualDeviceKind::MappedClassic },
+			{ "mapped_wiimote",  VirtualDeviceKind::MappedWiimote },
+			{ "mapped_nunchuk",  VirtualDeviceKind::MappedNunchuk },
+			{ "mapped_keyboard", VirtualDeviceKind::MappedKeyboard },
+			{ "vpad_direct",     VirtualDeviceKind::VpadDirect },
+			{ "kpad_direct",     VirtualDeviceKind::KpadDirect },
+			{ "hpad_direct",     VirtualDeviceKind::HpadDirect },
+		}};
+		for (const auto& [name, kind] : kKinds)
+		{
+			VC_CHECK(ParseVirtualDeviceKind(name) == kind);
+			VC_CHECK(std::string_view(VirtualDeviceKindName(kind)) == name);
+		}
+		VC_CHECK(ParseWpadDevTypeName("urcc") == kVctrlWpadUrcc);
+		VC_CHECK(ParseWpadDevTypeName("classic") == kVctrlWpadClassic);
+		VC_CHECK(ParseWpadDevTypeName("core") == kVctrlWpadCore);
+		VC_CHECK(ParseWpadDevTypeName("freestyle") == kVctrlWpadFreestyle);
+		Reached("vctrl:all_10_device_kinds");
+
+		// 8-port HPAD Adapter 0 (ports 0..3) + Adapter 1 (ports 4..7) independence.
+		for (int p = 0; p < kMaxVirtualPorts; ++p)
+		{
+			VirtualPadSpec spec{};
+			spec.gcMode = true;
+			spec.buttons = static_cast<uint32_t>(1u << p);
+			spec.hasRawSx = true;
+			spec.rawSx = static_cast<uint8_t>(100 + p * 10);
+			hub.SetPad(p, spec, VirtualDeviceKind::HpadDirect);
+		}
+		VC_CHECK(hub.IsActive());
+		VC_CHECK(hub.HasVirtualGcDevice());
+		for (int p = 0; p < kMaxVirtualPorts; ++p)
+		{
+			GameCube::PadStatus out{};
+			VC_CHECK(hub.TryGetInjectedGCPad(p, 10, 10, false, out));
+			VC_CHECK(out.IsConnected());
+			VC_CHECK(out.buttons == static_cast<uint16_t>(1u << p));
+			VC_CHECK(out.stickX == static_cast<uint8_t>(100 + p * 10));
+			// HpadDirect must NOT bleed into VPAD/KPAD TryGetInjectedPad!
+			Rollback::PadInput vpadLeak{};
+			VC_CHECK(!hub.TryGetInjectedPad(p, 10, 10, false, vpadLeak));
+		}
+		Reached("vctrl:8port_hpad_adapter0_and_1");
+
+		// Explicit raw_tl=0 with BTN_L=1 (springless GC) MUST NOT force triggerL=220!
+		{
+			VirtualPadSpec springless{};
+			springless.gcMode = true;
+			springless.buttons = GameCube::BTN_L | GameCube::BTN_R;
+			springless.hasRawTl = true;
+			springless.rawTl = 0u;
+			springless.hasRawTr = true;
+			springless.rawTr = 12u;
+			springless.hasRawSx = true;
+			springless.rawSx = 189u; // B0XX ModX coordinate
+			springless.hasRawSy = true;
+			springless.rawSy = 156u;
+			Rollback::PadInput pad{};
+			GameCube::PadStatus gc{};
+			BuildPadFromSpec(springless, pad, gc);
+			VC_CHECK((gc.buttons & GameCube::BTN_L) != 0u);
+			VC_CHECK((gc.buttons & GameCube::BTN_R) != 0u);
+			VC_CHECK(gc.triggerL == 0u);
+			VC_CHECK(gc.triggerR == 12u);
+			VC_CHECK(gc.stickX == 189u);
+			VC_CHECK(gc.stickY == 156u);
+			Reached("vctrl:raw_springless_tl0");
+		}
+
+		// Legacy behavior preserved when raw_tl is NOT explicitly supplied.
+		{
+			VirtualPadSpec legacy{};
+			legacy.gcMode = true;
+			legacy.buttons = GameCube::BTN_L;
+			Rollback::PadInput pad{};
+			GameCube::PadStatus gc{};
+			BuildPadFromSpec(legacy, pad, gc);
+			VC_CHECK(gc.triggerL == 220u);
+		}
+
+		// Hostile floats (NaN / +Inf / -Inf / huge) must sanitize cleanly without UB.
+		{
+			const float hostileVals[] = {
+				std::numeric_limits<float>::quiet_NaN(),
+				std::numeric_limits<float>::infinity(),
+				-std::numeric_limits<float>::infinity(),
+				1e30f,
+				-1e30f,
+			};
+			for (float hv : hostileVals)
+			{
+				VirtualPadSpec sp{};
+				sp.gcMode = true;
+				sp.stickX = hv;
+				sp.stickY = hv;
+				sp.cStickX = hv;
+				sp.cStickY = hv;
+				sp.triggerL = hv;
+				sp.triggerR = hv;
+				Rollback::PadInput pad{};
+				GameCube::PadStatus gc{};
+				BuildPadFromSpec(sp, pad, gc);
+				VC_CHECK(std::isfinite(pad.lx) && pad.lx >= -1.0f && pad.lx <= 1.0f);
+				VC_CHECK(std::isfinite(pad.ly) && pad.ly >= -1.0f && pad.ly <= 1.0f);
+				VC_CHECK(std::isfinite(pad.triggerL) && pad.triggerL >= 0.0f && pad.triggerL <= 1.0f);
+				VC_CHECK(gc.IsConnected());
+			}
+			Reached("vctrl:hostile_float_sanitized");
+		}
+
+		// PHOB bootZeroInvalid (-6) countdown + wup028_raw origin + mid-match hotplug.
+		hub.Reset();
+		VC_CHECK(!hub.IsActive());
+		{
+			GameCube::PadStatus origin = GameCube::PadStatus::Neutral();
+			origin.stickX = 132u;
+			origin.stickY = 124u;
+			hub.ConfigureSlot(0, VirtualDeviceKind::Wup028Raw, true, kVctrlWpadUrcc, /*bootZeroFrames=*/2u, &origin);
+			VC_CHECK(hub.IsActive());
+			VC_CHECK(hub.HasRawWup028Slot(0));
+			// Wup028Raw ports 0..3 must defer to TrySampleVirtualGcPort (not bypass via TryGetInjectedGCPad).
+			GameCube::PadStatus bypassed{};
+			VC_CHECK(!hub.TryGetInjectedGCPad(0, 0, 0, false, bypassed));
+
+			VirtualDeviceKind kind = VirtualDeviceKind::None;
+			bool conn = false;
+			Rollback::PadInput pOut{};
+			GameCube::PadStatus gcOut{};
+			GameCube::PadStatus origOut{};
+			// First 2 samples emit bootZeroInvalid (-6).
+			VC_CHECK(hub.TrySampleVirtualGcPort(0, 1, 0, false, kind, conn, pOut, gcOut, origOut));
+			VC_CHECK(kind == VirtualDeviceKind::Wup028Raw && conn && gcOut.bootZeroInvalid);
+			VC_CHECK(origOut.stickX == 132u && origOut.stickY == 124u);
+			VC_CHECK(hub.TrySampleVirtualGcPort(0, 2, 0, false, kind, conn, pOut, gcOut, origOut));
+			VC_CHECK(gcOut.bootZeroInvalid);
+			// 3rd sample transitions cleanly to live connected pad.
+			VirtualPadSpec liveRaw{};
+			liveRaw.gcMode = true;
+			liveRaw.buttons = GameCube::BTN_L;
+			liveRaw.hasRawTl = true;
+			liveRaw.rawTl = 0u;
+			hub.SetPad(0, liveRaw, VirtualDeviceKind::Wup028Raw);
+			VC_CHECK(hub.TrySampleVirtualGcPort(0, 3, 0, false, kind, conn, pOut, gcOut, origOut));
+			VC_CHECK(conn && !gcOut.bootZeroInvalid && (gcOut.buttons & GameCube::BTN_L) != 0u && gcOut.triggerL == 0u);
+
+			// Hotplug disconnect then reconnect.
+			hub.SetHotplug(0, false);
+			VC_CHECK(hub.TrySampleVirtualGcPort(0, 4, 0, false, kind, conn, pOut, gcOut, origOut));
+			VC_CHECK(!conn);
+			hub.SetHotplug(0, true, 0u);
+			VC_CHECK(hub.TrySampleVirtualGcPort(0, 5, 0, false, kind, conn, pOut, gcOut, origOut));
+			VC_CHECK(conn && gcOut.IsConnected());
+			Reached("vctrl:wup028_phob_hotplug");
+		}
+
+		// KPAD 0..6 across ALL WPAD devTypes (URCC, Classic, Core, Freestyle) + VPAD 0..1.
+		hub.Reset();
+		{
+			const std::array<uint8_t, 4> kDevTypes = {
+				kVctrlWpadUrcc, kVctrlWpadClassic, kVctrlWpadCore, kVctrlWpadFreestyle
+			};
+			for (int ch = 0; ch < kMaxVirtualKpadChannels; ++ch)
+			{
+				const uint8_t dt = kDevTypes[static_cast<size_t>(ch) % kDevTypes.size()];
+				hub.ConfigureSlot(ch, VirtualDeviceKind::KpadDirect, true, dt, 0u, nullptr, static_cast<int8_t>(ch));
+				VirtualPadSpec sp{};
+				sp.buttons = 0x8000u; // A
+				sp.stickX = 0.5f;
+				hub.SetPad(ch, sp, VirtualDeviceKind::KpadDirect, dt);
+			}
+			for (int ch = 0; ch < kMaxVirtualKpadChannels; ++ch)
+			{
+				uint8_t dt = 0u;
+				Rollback::PadInput pOut{};
+				bool conn = false;
+				uint32_t seq = 0u;
+				VC_CHECK(hub.TryGetVirtualKpadInfo(ch, dt, conn, seq));
+				VC_CHECK(conn && dt == kDevTypes[static_cast<size_t>(ch) % kDevTypes.size()]);
+				VC_CHECK(hub.TrySampleVirtualKpad(ch, 10, 0, false, dt, pOut, conn));
+				VC_CHECK(conn && pOut.buttons == 0x8000u && std::fabs(pOut.lx - 0.5f) < 1e-4f);
+				// KpadDirect must NOT bleed into VPADRead via TryGetInjectedPad!
+				Rollback::PadInput leak{};
+				VC_CHECK(!hub.TryGetInjectedPad(ch, 10, 0, false, leak));
+			}
+			// Hotplug unplug on KPAD 3 increments connectSeq and flips connected=false.
+			uint8_t dtBefore = 0u, dtAfter = 0u;
+			bool cBefore = false, cAfter = true;
+			uint32_t seqBefore = 0u, seqAfter = 0u;
+			VC_CHECK(hub.TryGetVirtualKpadInfo(3, dtBefore, cBefore, seqBefore));
+			hub.SetHotplug(3, false);
+			VC_CHECK(hub.TryGetVirtualKpadInfo(3, dtAfter, cAfter, seqAfter));
+			VC_CHECK(!cAfter && seqAfter > seqBefore);
+
+			// VPAD 0..1 virtual sampling + hotplug disconnect.
+			hub.Reset();
+			hub.ConfigureSlot(0, VirtualDeviceKind::VpadDirect, true, kVctrlWpadUrcc, 0u, nullptr, -1, 0);
+			hub.ConfigureSlot(1, VirtualDeviceKind::VpadDirect, false, kVctrlWpadUrcc, 0u, nullptr, -1, 1);
+			Rollback::PadInput vp0{}, vp1{};
+			bool vc0 = false, vc1 = true;
+			VC_CHECK(hub.TrySampleVirtualVpad(0, 1, 0, false, vp0, vc0) && vc0);
+			VC_CHECK(hub.TrySampleVirtualVpad(1, 1, 0, false, vp1, vc1) && !vc1);
+			VC_CHECK(!hub.TryGetInjectedPad(1, 1, 0, false, vp1)); // disconnected VPAD defers to NO_CONTROLLER
+			Reached("vctrl:kpad_0_6_all_devtypes_and_vpad_0_1");
+		}
+
+		// Reset returns hub to strictly inert zero-bleed state.
+		hub.Reset();
+		VC_CHECK(!hub.IsActive());
+		std::printf("[OK] TestVirtualControllerHubZeroBleedAnd8Ports\n");
+	}
+
+	// -------------------------------------------------------------------------
+	// Suite 2: Bug #140 - Controller1..7 Resolution & Idle WUP-028 Anti-Hijack
+	// -------------------------------------------------------------------------
+	void TestBug140ControllerSlotResolutionAndAntiHijack()
+	{
+		using namespace Rollback;
+
+		// Case A: controller0.xml is empty, Pro/XInput controller lives in controller1.xml!
+		{
+			std::array<bool, 8> present{ false, true, false, false, false, false, false, false };
+			std::array<bool, 8> hasDev{ false, true, false, false, false, false, false, false };
+			std::array<uint8_t, 8> kind{ kMappedCtrlKindNone, kMappedCtrlKindPro, 0, 0, 0, 0, 0, 0 };
+			VC_CHECK(ResolveMappedHostControllerSlot(present, hasDev, kind, 0, true, kLocalPadSourceKpad) == 1);
+			VC_CHECK(ResolveMappedHostControllerSlot(present, hasDev, kind, 0, true, kLocalPadSourceVpad) == 1);
+			VC_CHECK(ResolveMappedHostControllerSlot(present, hasDev, kind, 0, true, kLocalPadSourceGameCube) == 1);
+			// Offline non-global lookup on port 0 still respects port 0 strictly.
+			VC_CHECK(ResolveMappedHostControllerSlot(present, hasDev, kind, 0, false, kLocalPadSourceVpad) == -1);
+			VC_CHECK(ResolveMappedHostControllerSlot(present, hasDev, kind, 1, false, kLocalPadSourceKpad) == 1);
+			Reached("bug140:controller1_empty_slot0");
+		}
+
+		// Case B: controller0.xml has an unmapped placeholder VPAD (hasDevice=false),
+		// while user's real XInput Pro controller is in controller1.xml (hasDevice=true)!
+		{
+			std::array<bool, 8> present{ true, true, false, false, false, false, false, false };
+			std::array<bool, 8> hasDev{ false, true, false, false, false, false, false, false };
+			std::array<uint8_t, 8> kind{ kMappedCtrlKindVpad, kMappedCtrlKindPro, 0, 0, 0, 0, 0, 0 };
+			VC_CHECK(ResolveMappedHostControllerSlot(present, hasDev, kind, 0, true, kLocalPadSourceVpad) == 1);
+			VC_CHECK(ResolveMappedHostControllerSlot(present, hasDev, kind, 0, true, kLocalPadSourceKpad) == 1);
+			Reached("bug140:unmapped_slot0_picks_bound_slot1");
+		}
+
+		// Case C: Both VPAD0 (slot 0) and Pro/Classic/Wiimote (slots 1..3) have bound devices ->
+		// activeLocalPadSource picks the right controller!
+		{
+			std::array<bool, 8> present{ true, true, true, true, false, false, false, false };
+			std::array<bool, 8> hasDev{ true, true, true, true, false, false, false, false };
+			std::array<uint8_t, 8> kind{ kMappedCtrlKindVpad, kMappedCtrlKindPro, kMappedCtrlKindClassic, kMappedCtrlKindWiimote, 0, 0, 0, 0 };
+			VC_CHECK(ResolveMappedHostControllerSlot(present, hasDev, kind, 0, true, kLocalPadSourceVpad) == 0);
+			VC_CHECK(ResolveMappedHostControllerSlot(present, hasDev, kind, 0, true, kLocalPadSourceKpad) == 1);
+		}
+
+		// Case D: Classic in slot 2 or Wiimote/Nunchuk in slot 5 (only configured controller).
+		{
+			std::array<bool, 8> present{ false, false, true, false, false, false, false, false };
+			std::array<bool, 8> hasDev{ false, false, true, false, false, false, false, false };
+			std::array<uint8_t, 8> kind{ 0, 0, kMappedCtrlKindClassic, 0, 0, 0, 0, 0 };
+			VC_CHECK(ResolveMappedHostControllerSlot(present, hasDev, kind, 0, true, kLocalPadSourceKpad) == 2);
+
+			present = { false, false, false, false, false, true, false, false };
+			hasDev  = { false, false, false, false, false, true, false, false };
+			kind    = { 0, 0, 0, 0, 0, kMappedCtrlKindWiimote, 0, 0 };
+			VC_CHECK(ResolveMappedHostControllerSlot(present, hasDev, kind, 0, true, kLocalPadSourceKpad) == 5);
+			Reached("bug140:classic_and_wiimote_slots");
+		}
+
+		// Anti-hijack: idle physical WUP-028 port 0 MUST NOT hijack active VPAD or KPAD players online!
+		VC_CHECK(ShouldPreferMappedOverPhysicalGc(true, true, kLocalPadSourceVpad));
+		VC_CHECK(ShouldPreferMappedOverPhysicalGc(true, true, kLocalPadSourceKpad));
+		VC_CHECK(!ShouldPreferMappedOverPhysicalGc(true, true, kLocalPadSourceGameCube));
+		VC_CHECK(!ShouldPreferMappedOverPhysicalGc(false, true, kLocalPadSourceKpad));
+		VC_CHECK(!ShouldPreferMappedOverPhysicalGc(true, false, kLocalPadSourceKpad));
+		Reached("bug140:idle_wup028_anti_hijack");
+
+		std::printf("[OK] TestBug140ControllerSlotResolutionAndAntiHijack\n");
+	}
+
+	// -------------------------------------------------------------------------
+	// Suite 3: Bug #141 & #142 - Retail R/ZR Parity, Lossless 4->3 Shoulders,
+	//          Digital-Only Triggers, Classic Slice, & Switch Pro A/B Mapping
+	// -------------------------------------------------------------------------
+	void TestBug141And142ShouldersTriggersAndSwitchPro()
+	{
+		using namespace Smash4Online;
+		using namespace Rollback;
+
+		// 1. Untagged / default MappedShoulderRouting matches retail Smash 4 Pro/GamePad:
+		//    L = Shield (GC L), R = Shield (GC R), ZL = Grab (GC Z), ZR = Grab (GC Z)!
+		{
+			ResetActiveMappedShoulderRouting();
+			const auto defRoute = GetActiveMappedShoulderRouting();
+			const auto defKc = MakeDefaultRetailKeyConfig();
+			VC_CHECK(defRoute.gcBitForL == GameCube::BTN_L);
+			VC_CHECK(defRoute.gcBitForR == GameCube::BTN_R);
+			VC_CHECK(defRoute.gcBitForZL == GameCube::BTN_Z);
+			VC_CHECK(defRoute.gcBitForZR == GameCube::BTN_Z);
+			VC_CHECK(SimulateGuestGcShoulderAction(defKc, ApplyMappedShouldersToGcButtons(true, false, false, false, false, defRoute)) == 0x03u); // L -> Shield
+			VC_CHECK(SimulateGuestGcShoulderAction(defKc, ApplyMappedShouldersToGcButtons(false, true, false, false, false, defRoute)) == 0x03u); // R -> Shield
+			VC_CHECK(SimulateGuestGcShoulderAction(defKc, ApplyMappedShouldersToGcButtons(false, false, true, false, false, defRoute)) == 0x04u); // ZL -> Grab
+			VC_CHECK(SimulateGuestGcShoulderAction(defKc, ApplyMappedShouldersToGcButtons(false, false, false, true, false, defRoute)) == 0x04u); // ZR -> Grab
+			Reached("bug141:untagged_retail_r_zr_parity");
+		}
+
+		// 2. Digital-only mapped trigger gating (re-landed aee612a): partial analog pull
+		//    without digital press yields 0 (zero ghost shields); digital press yields 220.
+		VC_CHECK(ToDigitalMappedTriggerByte(false) == 0u);
+		VC_CHECK(ToDigitalMappedTriggerByte(true) == 220u);
+		Reached("bug141:digital_only_mapped_triggers");
+
+		// 3. Bug #142 exact repro: Pro/GamePad tag with L=Jump (0x02), R=Shield (0x03),
+		//    ZL=Grab (0x04 default), ZR=Grab (0x04 default).
+		//    Offline == Online for ALL 4 shoulders! (Previously ZL collided with L and jumped!)
+		{
+			auto kc = MakeDefaultRetailKeyConfig();
+			kc[0x21u] = 0x02u; // L = Jump
+			kc[0x22u] = 0x03u; // R = Shield (default)
+			kc[0x23u] = 0x04u; // ZL = Grab (default)
+			kc[0x24u] = 0x04u; // ZR = Grab (default)
+			VC_CHECK(ResolveLocalKeyConfigForNetplay(kc, /*isForGloryMode=*/true, LocalPadSource::Kpad));
+			const auto route = GetActiveMappedShoulderRouting();
+			VC_CHECK(SimulateGuestGcShoulderAction(kc, ApplyMappedShouldersToGcButtons(true, false, false, false, false, route)) == 0x02u); // L -> Jump!
+			VC_CHECK(SimulateGuestGcShoulderAction(kc, ApplyMappedShouldersToGcButtons(false, true, false, false, false, route)) == 0x03u); // R -> Shield!
+			VC_CHECK(SimulateGuestGcShoulderAction(kc, ApplyMappedShouldersToGcButtons(false, false, true, false, false, route)) == 0x04u); // ZL -> Grab!
+			VC_CHECK(SimulateGuestGcShoulderAction(kc, ApplyMappedShouldersToGcButtons(false, false, false, true, false, route)) == 0x04u); // ZR -> Grab!
+			// Idempotent projection
+			const auto once = kc;
+			VC_CHECK(ProjectActiveControllerKeyConfigToGc(kc, LocalPadSource::Kpad));
+			VC_CHECK(kc == once);
+			Reached("bug142:l_jump_zl_grab_exact_parity");
+		}
+
+		// 4. Exhaustive 4->3 shoulder equivalence oracle across ALL <=3-distinct-action
+		//    configurations from {Attack=0, Special=1, Jump=2, Shield=3, Grab=4}:
+		//    EVERY single shoulder button executes its EXACT offline action online!
+		{
+			const std::array<uint8_t, 5> actions = { 0x00u, 0x01u, 0x02u, 0x03u, 0x04u };
+			int verifiedConfigs = 0;
+			for (uint8_t aL : actions)
+			for (uint8_t aR : actions)
+			for (uint8_t aZL : actions)
+			for (uint8_t aZR : actions)
+			{
+				std::unordered_set<uint8_t> uniq = { aL, aR, aZL, aZR };
+				if (uniq.size() > 3u)
+					continue;
+				auto kc = MakeDefaultRetailKeyConfig();
+				kc[0x21u] = aL;
+				kc[0x22u] = aR;
+				kc[0x23u] = aZL;
+				kc[0x24u] = aZR;
+				VC_CHECK(ResolveLocalKeyConfigForNetplay(kc, true, LocalPadSource::Vpad));
+				const auto route = GetActiveMappedShoulderRouting();
+				VC_CHECK(SimulateGuestGcShoulderAction(kc, ApplyMappedShouldersToGcButtons(true, false, false, false, false, route)) == aL);
+				VC_CHECK(SimulateGuestGcShoulderAction(kc, ApplyMappedShouldersToGcButtons(false, true, false, false, false, route)) == aR);
+				VC_CHECK(SimulateGuestGcShoulderAction(kc, ApplyMappedShouldersToGcButtons(false, false, true, false, false, route)) == aZL);
+				VC_CHECK(SimulateGuestGcShoulderAction(kc, ApplyMappedShouldersToGcButtons(false, false, false, true, false, route)) == aZR);
+				++verifiedConfigs;
+			}
+			VC_CHECK(verifiedConfigs == 505); // 5^4 - (5*4*3*2) = 625 - 120 = 505 configs!
+			Reached("bug142:exhaustive_505_shoulder_configs");
+		}
+
+		// 5. Classic Controller [0x2E..0x3A] custom KeyConfig projection (ZL=0x2E, L=0x2F, R=0x30, ZR=0x31).
+		{
+			auto kc = MakeDefaultRetailKeyConfig();
+			kc[0x2Fu] = 0x02u; // Classic L = Jump
+			kc[0x2Eu] = 0x04u; // Classic ZL = Grab
+			kc[0x30u] = 0x03u; // Classic R = Shield
+			kc[0x31u] = 0x04u; // Classic ZR = Grab
+			kc[0x37u] = 0x06u; // Classic R-Stick = Tilt
+			kc[0x3Au] = 0x00u; // Classic TapJump = OFF
+			VC_CHECK(ResolveLocalKeyConfigForNetplay(kc, true, LocalPadSource::Kpad));
+			const auto route = GetActiveMappedShoulderRouting();
+			VC_CHECK(kc[0x08u] == 0x06u); // C-Stick = Tilt
+			VC_CHECK(kc[0x0Bu] == 0x00u); // TapJump = OFF
+			VC_CHECK(SimulateGuestGcShoulderAction(kc, ApplyMappedShouldersToGcButtons(true, false, false, false, false, route)) == 0x02u);
+			VC_CHECK(SimulateGuestGcShoulderAction(kc, ApplyMappedShouldersToGcButtons(false, false, true, false, false, route)) == 0x04u);
+			Reached("bug140_142:classic_keyconfig_projection");
+		}
+
+		// 6. Verify Switch Pro Nintendo A/B mapping branch exists in BOTH ProController.cpp
+		//    and ClassicController.cpp (plus break; guarding SDLController -> XInput fallthrough).
+		{
+			const std::filesystem::path thisFile(__FILE__);
+			std::filesystem::path repoRoot = thisFile.parent_path().parent_path();
+			const std::array<std::filesystem::path, 3> candidates = {
+				repoRoot,
+				std::filesystem::current_path(),
+				std::filesystem::current_path().parent_path(),
+			};
+			for (const auto& cand : candidates)
+			{
+				if (std::filesystem::exists(cand / "src/input/emulated/ProController.cpp"))
+				{
+					repoRoot = cand;
+					break;
+				}
+			}
+			auto readFileText = [](const std::filesystem::path& p) -> std::string {
+				std::ifstream ifs(p, std::ios::binary);
+				if (!ifs) return {};
+				std::ostringstream ss;
+				ss << ifs.rdbuf();
+				return ss.str();
+			};
+			for (const char* rel : { "src/input/emulated/ProController.cpp", "src/input/emulated/ClassicController.cpp" })
+			{
+				const std::string src = readFileText(repoRoot / rel);
+				VC_CHECK(!src.empty());
+				const size_t pos = src.find("SDLController::kSwitchProController");
+				VC_CHECK(pos != std::string::npos);
+				if (pos != std::string::npos)
+				{
+					const std::string branch = src.substr(pos, 500u);
+					VC_CHECK(branch.find("{kButtonId_A, kButton0}") != std::string::npos);
+					VC_CHECK(branch.find("{kButtonId_B, kButton1}") != std::string::npos);
+					VC_CHECK(branch.find("{kButtonId_X, kButton2}") != std::string::npos);
+					VC_CHECK(branch.find("{kButtonId_Y, kButton3}") != std::string::npos);
+				}
+				const size_t xinputPos = src.find("case InputAPI::XInput:");
+				VC_CHECK(xinputPos != std::string::npos && xinputPos > 80u);
+				if (xinputPos != std::string::npos && xinputPos > 80u)
+				{
+					const std::string beforeXinput = src.substr(xinputPos - 80u, 80u);
+					VC_CHECK(beforeXinput.find("break;") != std::string::npos);
+				}
+			}
+			Reached("bug141:switch_pro_ab_pro_and_classic");
+		}
+
+		ResetActiveMappedShoulderRouting();
+		std::printf("[OK] TestBug141And142ShouldersTriggersAndSwitchPro\n");
+	}
+
+	// -------------------------------------------------------------------------
+	// Suite 4: Bug #147 - Springless GC Digital-Click Passthrough & Auto-Yield
+	// -------------------------------------------------------------------------
+	void TestBug147SpringlessDigitalClickPassthrough()
+	{
+		using namespace Rollback;
+
+		SetGuestTriggerPatchAutoYield(false);
+		VC_CHECK(IsLocalGcDigitalClickPassthroughAllowed());
+
+		// Springless GCC: digital BTN_L clicked with raw triggerL=0 -> promoted to full retail press (180 -> clamped 150).
+		{
+			GameCube::PadStatus springless = GameCube::PadStatus::Neutral();
+			springless.buttons = GameCube::BTN_L;
+			springless.triggerL = 0u;
+			springless.triggerR = 0u;
+			ApplySpringlessDigitalClickPassthrough(springless, IsLocalGcDigitalClickPassthroughAllowed());
+			VC_CHECK(springless.triggerL == 180u);
+			VC_CHECK(springless.triggerR == 0u);
+#if defined(ENABLE_4GLORY_PLUGIN)
+			VC_CHECK(wiiunet::smash4::retail_clamp_trigger(springless.triggerL) == wiiunet::smash4::kTriggerMax);
+#endif
+			Reached("bug147:springless_promoted");
+		}
+
+		// Spring-intact OEM GCC: partial analog (raw 95 -> clamped 65 >= 48) OR full press (raw 210) is 100% untouched!
+		{
+			GameCube::PadStatus oem = GameCube::PadStatus::Neutral();
+			oem.buttons = GameCube::BTN_L;
+			oem.triggerL = 95u;
+			oem.triggerR = 110u;
+			ApplySpringlessDigitalClickPassthrough(oem, IsLocalGcDigitalClickPassthroughAllowed());
+			VC_CHECK(oem.triggerL == 95u);
+			VC_CHECK(oem.triggerR == 110u);
+			Reached("bug147:oem_untouched");
+		}
+
+		// Guest trigger-patch mod detected -> auto-yield leaves raw triggerL=0 untouched for the mod.
+		{
+			SetGuestTriggerPatchAutoYield(true);
+			VC_CHECK(!IsLocalGcDigitalClickPassthroughAllowed());
+			GameCube::PadStatus modded = GameCube::PadStatus::Neutral();
+			modded.buttons = GameCube::BTN_L;
+			modded.triggerL = 0u;
+			ApplySpringlessDigitalClickPassthrough(modded, IsLocalGcDigitalClickPassthroughAllowed());
+			VC_CHECK(modded.triggerL == 0u);
+			SetGuestTriggerPatchAutoYield(false);
+			Reached("bug147:mod_auto_yield");
+		}
+
+		std::printf("[OK] TestBug147SpringlessDigitalClickPassthrough\n");
+	}
+
+	// -------------------------------------------------------------------------
+	// Suite 5: Non-GC / Mixed Pre-Frame-0 Input Leak Neutralization
+	// -------------------------------------------------------------------------
+	void TestNonGcPreFrameZeroNeutralization()
+	{
+		using namespace Rollback;
+
+		// Non-GC VPAD slot during networked pre-Frame-0 window -> MUST neutralize (no live host leak!).
+		VC_CHECK(ShouldNeutralizeLiveVpadInRollback(false, true, true, false, false));
+		VC_CHECK(ShouldNeutralizeLiveVpadInRollback(true, true, true, false, false));
+		// Once rollback delivers input for the slot -> do NOT neutralize.
+		VC_CHECK(!ShouldNeutralizeLiveVpadInRollback(true, true, true, false, true));
+		// GC slot is handled by VPAD_READ_ERR_NO_CONTROLLER disconnect suppression.
+		VC_CHECK(!ShouldNeutralizeLiveVpadInRollback(false, true, true, true, false));
+		// Offline play (!isNetConnected) -> NEVER neutralize.
+		VC_CHECK(!ShouldNeutralizeLiveVpadInRollback(false, false, true, false, false));
+		VC_CHECK(!ShouldNeutralizeLiveVpadInRollback(true, false, true, false, false));
+		Reached("leak:vpad_non_gc_pre_frame0");
+
+		// Non-GC KPAD slot during networked pre-Frame-0 window -> stays connected (ShouldSuppress==false)
+		// AND neutralizes live host polling (ShouldNeutralize==true)!
+		VC_CHECK(!ShouldSuppressLiveKpadInRollback(false, true, true, false, false, false));
+		VC_CHECK(ShouldNeutralizeLiveKpadPreFrameZero(false, true, true, false, false, false));
+		VC_CHECK(ShouldNeutralizeLiveKpadPreFrameZero(true, true, true, false, false, false));
+		// Once rollback input arrives or offline -> NEVER neutralize.
+		VC_CHECK(!ShouldNeutralizeLiveKpadPreFrameZero(true, true, true, false, false, true));
+		VC_CHECK(!ShouldNeutralizeLiveKpadPreFrameZero(false, false, true, false, false, false));
+		VC_CHECK(!ShouldNeutralizeLiveKpadPreFrameZero(true, false, true, false, false, false));
+		// GC-mode KPAD continues to be suppressed via ShouldSuppressLiveKpadInRollback.
+		VC_CHECK(ShouldSuppressLiveKpadInRollback(false, true, true, true, false, false));
+		VC_CHECK(!ShouldNeutralizeLiveKpadPreFrameZero(false, true, true, true, false, false));
+		Reached("leak:kpad_non_gc_pre_frame0");
+
+		std::printf("[OK] TestNonGcPreFrameZeroNeutralization\n");
+	}
+
+	// -------------------------------------------------------------------------
+	// Suite 6: Bug U2 - Direct 1v1 Short-Z Tap (<12f) vs Hold-Z Disconnect (48f)
+	// -------------------------------------------------------------------------
+	void TestU2DirectCssShortZTapVsHoldZ()
+	{
+		using namespace Smash4Online;
+
+		// 1. Short Z tap (e.g. 1, 5, and 11 frames) on unlocked Direct CSS ->
+		//    NO disconnect, and on release emits a clean 2-frame synthetic Z press + release!
+		for (int tapFrames : { 1, 5, 11 })
+		{
+			CssHoldZTracker holdZ{};
+			CssUnlockedZFilterState zState{};
+			for (int f = 0; f < tapFrames; ++f)
+			{
+				const auto r = StepUnlockedCssHoldZ(holdZ, zState, true, true, true, false, false);
+				VC_CHECK(!r.fireDisconnect);
+				VC_CHECK(r.stripZr);
+				VC_CHECK(!r.injectPressZr);
+			}
+			// Release on next frame -> emits press + trig!
+			const auto rel0 = StepUnlockedCssHoldZ(holdZ, zState, true, true, false, false, true);
+			VC_CHECK(!rel0.fireDisconnect);
+			VC_CHECK(!rel0.stripZr);
+			VC_CHECK(rel0.injectPressZr && rel0.injectTrigZr);
+			// Duplicate poll within same frame keeps hold steady without double-triggering.
+			const auto rel0Sub = StepUnlockedCssHoldZ(holdZ, zState, true, false, false, false, false);
+			VC_CHECK(rel0Sub.injectPressZr && !rel0Sub.injectTrigZr);
+			// Next frame holds 2nd frame of pulse.
+			const auto rel1 = StepUnlockedCssHoldZ(holdZ, zState, true, true, false, false, false);
+			VC_CHECK(rel1.injectPressZr && !rel1.injectTrigZr);
+			// Next frame emits clean release edge.
+			const auto rel2 = StepUnlockedCssHoldZ(holdZ, zState, true, true, false, false, false);
+			VC_CHECK(!rel2.injectPressZr && rel2.injectReleaseZr);
+			// Following frame is back to completely neutral.
+			const auto rel3 = StepUnlockedCssHoldZ(holdZ, zState, true, true, false, false, false);
+			VC_CHECK(!rel3.stripZr && !rel3.injectPressZr && !rel3.injectReleaseZr && !rel3.fireDisconnect);
+		}
+		Reached("u2:short_z_tap_passes_through");
+
+		// 2. Aborted hold (12..47 frames) -> NO disconnect AND NO accidental color tap on release!
+		for (int abortFrames : { 12, 24, 47 })
+		{
+			CssHoldZTracker holdZ{};
+			CssUnlockedZFilterState zState{};
+			for (int f = 0; f < abortFrames; ++f)
+			{
+				const auto r = StepUnlockedCssHoldZ(holdZ, zState, true, true, true, false, false);
+				VC_CHECK(!r.fireDisconnect && r.stripZr);
+			}
+			const auto rel = StepUnlockedCssHoldZ(holdZ, zState, true, true, false, false, true);
+			VC_CHECK(!rel.fireDisconnect);
+			VC_CHECK(!rel.injectPressZr);
+			VC_CHECK(rel.stripZr);
+		}
+		Reached("u2:aborted_hold_swallowed");
+
+		// 3. Full Hold-Z (48 frames) -> fires disconnect on exact 48th frame, no tap on subsequent release!
+		{
+			CssHoldZTracker holdZ{};
+			CssUnlockedZFilterState zState{};
+			for (int f = 1; f < kCssDisconnectHoldFrames; ++f)
+			{
+				const auto r = StepUnlockedCssHoldZ(holdZ, zState, true, true, true, false, false);
+				VC_CHECK(!r.fireDisconnect && r.stripZr);
+			}
+			const auto fire = StepUnlockedCssHoldZ(holdZ, zState, true, true, true, false, false);
+			VC_CHECK(fire.fireDisconnect && fire.stripZr && !fire.injectPressZr);
+			// Releasing after disconnect fired must NOT emit a synthetic short-Z tap.
+			const auto afterRel = StepUnlockedCssHoldZ(holdZ, zState, true, true, false, false, true);
+			VC_CHECK(!afterRel.fireDisconnect && !afterRel.injectPressZr && afterRel.stripZr);
+			Reached("u2:hold_z_disconnect_48f");
+		}
+
+		// 4. Combo cancel (another button held with Z) resets hold counter; ineligible mode never strips Z.
+		{
+			CssHoldZTracker holdZ{};
+			CssUnlockedZFilterState zState{};
+			for (int f = 0; f < 20; ++f)
+				(void)StepUnlockedCssHoldZ(holdZ, zState, true, true, true, false, false);
+			VC_CHECK(holdZ.holdFrames == 20);
+			(void)StepUnlockedCssHoldZ(holdZ, zState, true, true, true, /*otherButtonsHeld=*/true, false);
+			VC_CHECK(holdZ.holdFrames == 0);
+
+			const auto inelig = StepUnlockedCssHoldZ(holdZ, zState, /*zEligible=*/false, true, true, false, false);
+			VC_CHECK(!inelig.stripZr && !inelig.fireDisconnect && !inelig.injectPressZr);
+		}
+
+		std::printf("[OK] TestU2DirectCssShortZTapVsHoldZ\n");
+	}
+} // namespace
+
+int main()
+{
+	TestVirtualControllerHubZeroBleedAnd8Ports();
+	TestBug140ControllerSlotResolutionAndAntiHijack();
+	TestBug141And142ShouldersTriggersAndSwitchPro();
+	TestBug147SpringlessDigitalClickPassthrough();
+	TestNonGcPreFrameZeroNeutralization();
+	TestU2DirectCssShortZTapVsHoldZ();
+
+	const std::array<const char*, 18> kRequiredReach = {
+		"vctrl:gc_mode_alias",
+		"vctrl:all_10_device_kinds",
+		"vctrl:8port_hpad_adapter0_and_1",
+		"vctrl:raw_springless_tl0",
+		"vctrl:hostile_float_sanitized",
+		"vctrl:wup028_phob_hotplug",
+		"vctrl:kpad_0_6_all_devtypes_and_vpad_0_1",
+		"bug140:controller1_empty_slot0",
+		"bug140:unmapped_slot0_picks_bound_slot1",
+		"bug140:classic_and_wiimote_slots",
+		"bug140:idle_wup028_anti_hijack",
+		"bug141:untagged_retail_r_zr_parity",
+		"bug141:digital_only_mapped_triggers",
+		"bug141:switch_pro_ab_pro_and_classic",
+		"bug142:l_jump_zl_grab_exact_parity",
+		"bug142:exhaustive_505_shoulder_configs",
+		"bug147:springless_promoted",
+		"u2:short_z_tap_passes_through",
+	};
+	for (const char* tag : kRequiredReach)
+	{
+		if (g_reached.find(tag) == g_reached.end())
+		{
+			std::fprintf(stderr, "[FAIL] required reachability marker not reached: %s\n", tag);
+			++g_failures;
+		}
+	}
+
+	if (g_failures != 0)
+	{
+		std::fprintf(stderr, "FAILED: %d check(s) failed\n", g_failures);
+		return 1;
+	}
+	std::printf("ALL vctrl_and_controls_regression_test checks PASSED (%zu reachability markers).\n", g_reached.size());
+	return 0;
+}

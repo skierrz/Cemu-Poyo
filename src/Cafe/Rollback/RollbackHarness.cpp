@@ -3,12 +3,15 @@
 #include "Cafe/Rollback/Rollback.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
 #include "Cafe/Online/OnlinePlugin.h"
+#include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
 #include "Cafe/CafeSystem.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Cafe/HW/MMU/MMU.h"
 #include "Cemu/Logging/CemuLogging.h"
 #include "Common/socket.h"
 #include "config/LaunchSettings.h"
+#include "gui/interface/WindowSystem.h"
+#include "input/InputManager.h"
 
 #include <fmt/format.h>
 #include <openssl/sha.h>
@@ -48,34 +51,12 @@ namespace RollbackHarness
 		constexpr int kSendFlags = 0;
 #endif
 
-		struct PadOverride
-		{
-			bool active = false;
-			bool gcMode = false;
-			Rollback::PadInput pad{};
-			GameCube::PadStatus gc = GameCube::PadStatus::Neutral();
-		};
-
-		struct ScriptStep
-		{
-			uint64_t startFrame = 0;
-			uint64_t endFrame = 0;
-			int port = 0;
-			bool gcMode = false;
-			Rollback::PadInput pad{};
-			GameCube::PadStatus gc = GameCube::PadStatus::Neutral();
-		};
-
 		std::atomic<bool> g_running{ false };
 		std::atomic<bool> g_quitAfterReply{ false };
 		intptr_t g_listenSock = -1;
 		std::atomic<intptr_t> g_clientSock{ -1 };
 		std::thread g_serverThread;
 		std::mutex g_lifecycleMtx;
-
-		std::mutex g_padMtx;
-		std::array<PadOverride, 4> g_padOverrides{};
-		std::vector<ScriptStep> g_padScript;
 
 		// ---- Base64 encode/decode (RFC 4648) ----
 		std::string Base64Encode(const uint8_t* data, size_t len)
@@ -257,6 +238,332 @@ namespace RollbackHarness
 			return (v && v->is<bool>()) ? v->get<bool>() : def;
 		}
 
+		// Accept both "gc" and "gc_mode" so Python HarnessClient (which sends "gc_mode")
+		// and legacy callers (which send "gc") both select GC mode cleanly.
+		bool GetGcModeArg(const picojson::object& o, bool def = false)
+		{
+			const auto* vGc = FindArg(o, "gc");
+			const auto* vGcMode = FindArg(o, "gc_mode");
+			std::optional<bool> gcOpt = (vGc && vGc->is<bool>()) ? std::optional<bool>(vGc->get<bool>()) : std::nullopt;
+			std::optional<bool> gcModeOpt = (vGcMode && vGcMode->is<bool>()) ? std::optional<bool>(vGcMode->get<bool>()) : std::nullopt;
+			const std::string kindStr = GetStrArg(o, "device_kind");
+			const VirtualDeviceKind kind = kindStr.empty() ? VirtualDeviceKind::None : ParseVirtualDeviceKind(kindStr);
+			return ResolveGcModeFlag(gcOpt, gcModeOpt, kind, def);
+		}
+
+		uint8_t GetWpadDevTypeArg(const picojson::object& o, uint8_t def = kVctrlWpadUrcc)
+		{
+			const auto* v = FindArg(o, "dev_type");
+			if (!v)
+				return def;
+			if (v->is<double>())
+				return static_cast<uint8_t>(std::clamp(static_cast<int>(v->get<double>()), 0, 255));
+			if (v->is<std::string>())
+				return ParseWpadDevTypeName(v->get<std::string>(), def);
+			return def;
+		}
+
+		VirtualScriptClock GetScriptClockArg(const picojson::object& o, VirtualScriptClock def = VirtualScriptClock::Auto)
+		{
+			const std::string c = GetStrArg(o, "clock");
+			if (c == "sim" || c == "sim_frame") return VirtualScriptClock::SimFrame;
+			if (c == "boot" || c == "boot_frame") return VirtualScriptClock::BootFrame;
+			if (c == "auto") return VirtualScriptClock::Auto;
+			return def;
+		}
+
+		int ResolveWxKeyCodeFromArg(const picojson::object& o)
+		{
+			const auto* kv = FindArg(o, "key");
+			if (!kv)
+				return 0;
+			if (kv->is<double>())
+				return static_cast<int>(kv->get<double>());
+			if (!kv->is<std::string>())
+				return 0;
+			const std::string& s = kv->get<std::string>();
+			if (s.size() == 1u)
+				return static_cast<unsigned char>(s[0]);
+			if (s == "Backspace" || s == "BACKSPACE") return 8;
+			if (s == "Tab" || s == "TAB") return 9;
+			if (s == "Enter" || s == "ENTER" || s == "Return" || s == "RETURN") return 13;
+			if (s == "Escape" || s == "ESCAPE" || s == "Esc" || s == "ESC") return 27;
+			if (s == "Space" || s == "SPACE") return 32;
+			if (s == "Delete" || s == "DELETE") return 127;
+			if (s == "Shift" || s == "SHIFT") return 306;
+			if (s == "Alt" || s == "ALT") return 307;
+			if (s == "Ctrl" || s == "CTRL" || s == "Control") return 308;
+			if (s == "End" || s == "END") return 312;
+			if (s == "Home" || s == "HOME") return 313;
+			if (s == "Left" || s == "LEFT") return 314;
+			if (s == "Up" || s == "UP") return 315;
+			if (s == "Right" || s == "RIGHT") return 316;
+			if (s == "Down" || s == "DOWN") return 317;
+			if (s == "Insert" || s == "INSERT") return 322;
+			if (s == "PageUp" || s == "PAGEUP") return 366;
+			if (s == "PageDown" || s == "PAGEDOWN") return 367;
+			if (s == "KeypadEnter" || s == "NUMPAD_ENTER") return 370;
+			return 0;
+		}
+
+		// Safe read-only guest RAM helpers for vctrl_probe_state (never writes guest memory).
+		bool ProbeReadU8(uint32_t va, uint8_t& out) noexcept
+		{
+			if (!memory_isAddressRangeAccessible(va, 1u))
+				return false;
+			const auto* p = static_cast<const uint8_t*>(memory_getPointerFromVirtualOffsetAllowNull(va));
+			if (!p)
+				return false;
+			out = *p;
+			return true;
+		}
+
+		bool ProbeReadBE16(uint32_t va, uint16_t& out) noexcept
+		{
+			if (!memory_isAddressRangeAccessible(va, 2u))
+				return false;
+			const auto* p = static_cast<const uint8_t*>(memory_getPointerFromVirtualOffsetAllowNull(va));
+			if (!p)
+				return false;
+			out = static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8u) | p[1]);
+			return true;
+		}
+
+		bool ProbeReadBE32(uint32_t va, uint32_t& out) noexcept
+		{
+			if (!memory_isAddressRangeAccessible(va, 4u))
+				return false;
+			const auto* p = static_cast<const uint8_t*>(memory_getPointerFromVirtualOffsetAllowNull(va));
+			if (!p)
+				return false;
+			out = (static_cast<uint32_t>(p[0]) << 24u) |
+			      (static_cast<uint32_t>(p[1]) << 16u) |
+			      (static_cast<uint32_t>(p[2]) << 8u) |
+			      static_cast<uint32_t>(p[3]);
+			return true;
+		}
+
+		float ProbeBitsToFloat(uint32_t bits) noexcept
+		{
+			float f = 0.0f;
+			std::memcpy(&f, &bits, sizeof(f));
+			return std::isfinite(f) ? f : 0.0f;
+		}
+
+		void BuildVctrlProbeState(picojson::object& res)
+		{
+			// Verified USA v304 cross_f.rpx guest RAM addresses (read-only ground truth)
+			constexpr uint32_t kVaAppState = 0x10488240u;
+			constexpr uint32_t kVaCssSelectionBlock = 0x1048BDCCu;
+			constexpr uint32_t kCssSlotStride = 0x80u;
+			constexpr uint32_t kVaMatchPlayerSetupBase = 0x10472888u;
+			constexpr uint32_t kMatchPlayerSetupStride = 0x3A0u;
+			constexpr uint32_t kVaBattleMapperPtr = 0x102F7038u;
+			constexpr uint32_t kVaFighterManagerPtr = 0x102F7024u;
+
+			res["boot_frame"] = picojson::value(static_cast<double>(Rollback::GetBootSwapCount()));
+			res["sim_frame"] = picojson::value(static_cast<double>(Rollback::GetSimFrame()));
+			res["rollback_active"] = picojson::value(Rollback::IsActive());
+			res["net_connected"] = picojson::value(Rollback::IsNetConnected());
+			res["local_player_slot"] = picojson::value(static_cast<double>(Rollback::GetLocalPlayerSlot()));
+			res["active_slot_mask"] = picojson::value(static_cast<double>(Rollback::GetNetActiveSlotMask()));
+			res["gc_slot_mask"] = picojson::value(static_cast<double>(Rollback::GetGCModeSlotMask()));
+			res["vctrl_active"] = picojson::value(IsVirtualControllerActive());
+
+			// 1. appState + 0xB58[0..7] (padSlot, nametagIdx)
+			picojson::array appPads;
+			for (uint32_t s = 0u; s < 8u; ++s)
+			{
+				picojson::object o;
+				o["slot"] = picojson::value(static_cast<double>(s));
+				uint8_t padSlot = 0xFFu, tagIdx = 120u;
+				if (ProbeReadU8(kVaAppState + 0xB58u + s * 12u + 0u, padSlot))
+					o["pad_slot"] = picojson::value(static_cast<double>(static_cast<int8_t>(padSlot)));
+				if (ProbeReadU8(kVaAppState + 0xB58u + s * 12u + 1u, tagIdx))
+					o["nametag_idx"] = picojson::value(static_cast<double>(tagIdx));
+				appPads.push_back(picojson::value(o));
+			}
+			res["app_state_pads"] = picojson::value(appPads);
+
+			// 2. LocalCssBlock + 0x4AC[0..7], +0x4BC[0..7], +0x459, and per-slot fighter/costume/kind
+			picojson::object cssObj;
+			picojson::array css4ac;
+			picojson::array css4bc;
+			picojson::array cssSlots;
+			for (uint32_t s = 0u; s < 8u; ++s)
+			{
+				uint8_t v4ac = 0xFFu, v4bc = 0xFFu;
+				(void)ProbeReadU8(kVaCssSelectionBlock + 0x4ACu + s, v4ac);
+				(void)ProbeReadU8(kVaCssSelectionBlock + 0x4BCu + s, v4bc);
+				css4ac.push_back(picojson::value(static_cast<double>(static_cast<int8_t>(v4ac))));
+				css4bc.push_back(picojson::value(static_cast<double>(static_cast<int8_t>(v4bc))));
+
+				picojson::object cs;
+				cs["slot"] = picojson::value(static_cast<double>(s));
+				uint8_t fid = 0xFFu, cid = 0u, kind = 1u;
+				const uint32_t sb = kVaCssSelectionBlock + s * kCssSlotStride;
+				(void)ProbeReadU8(sb + 0x18u + 0x02u, fid);
+				(void)ProbeReadU8(sb + 0x18u + 0x04u, cid);
+				(void)ProbeReadU8(sb + 0x18u + 0x06u, kind);
+				cs["fighter_id"] = picojson::value(static_cast<double>(fid));
+				cs["costume_id"] = picojson::value(static_cast<double>(cid));
+				cs["player_kind"] = picojson::value(static_cast<double>(kind));
+				cssSlots.push_back(picojson::value(cs));
+			}
+			uint8_t handicap459 = 0u;
+			(void)ProbeReadU8(kVaCssSelectionBlock + 0x459u, handicap459);
+			cssObj["pad_slots_4ac"] = picojson::value(css4ac);
+			cssObj["pcr_pad_slots_4bc"] = picojson::value(css4bc);
+			cssObj["handicap_mode_459"] = picojson::value(static_cast<double>(handicap459));
+			cssObj["slots"] = picojson::value(cssSlots);
+			res["css_block"] = picojson::value(cssObj);
+
+			// 3. MatchPlayerSetup[0..7] (+0x02 kind, +0x05 stock, +0x06 costume, +0x09 padSlot, +0x26 kcIdx, +0xE6/+0xE8 nametag)
+			picojson::array mpArr;
+			for (uint32_t s = 0u; s < 8u; ++s)
+			{
+				const uint32_t mp = kVaMatchPlayerSetupBase + s * kMatchPlayerSetupStride;
+				picojson::object o;
+				o["slot"] = picojson::value(static_cast<double>(s));
+				uint8_t kind = 2u, stock = 0u, cost = 0u, padSlot = 0xFFu, kcIdx = 120u, hasTag = 0u;
+				(void)ProbeReadU8(mp + 0x02u, kind);
+				(void)ProbeReadU8(mp + 0x05u, stock);
+				(void)ProbeReadU8(mp + 0x06u, cost);
+				(void)ProbeReadU8(mp + 0x09u, padSlot);
+				(void)ProbeReadU8(mp + 0x26u, kcIdx);
+				(void)ProbeReadU8(mp + 0xE6u, hasTag);
+				o["kind"] = picojson::value(static_cast<double>(kind));
+				o["stock_count"] = picojson::value(static_cast<double>(stock));
+				o["costume_id"] = picojson::value(static_cast<double>(cost));
+				o["pad_slot"] = picojson::value(static_cast<double>(static_cast<int8_t>(padSlot)));
+				o["keyconfig_idx"] = picojson::value(static_cast<double>(kcIdx));
+				o["has_nametag"] = picojson::value(hasTag != 0u);
+				std::string tagAscii;
+				if (hasTag != 0u)
+				{
+					for (uint32_t i = 0u; i < 10u; ++i)
+					{
+						uint16_t ch = 0u;
+						if (!ProbeReadBE16(mp + 0xE8u + i * 2u, ch) || ch == 0u)
+							break;
+						tagAscii.push_back((ch >= 0x20u && ch < 0x7Fu) ? static_cast<char>(ch) : '?');
+					}
+				}
+				o["nametag"] = picojson::value(tagAscii);
+				mpArr.push_back(picojson::value(o));
+			}
+			res["match_player_setup"] = picojson::value(mpArr);
+
+			// 4. BattleMapper live 60B KeyConfig[0..7], +0x2C8 action9_mask[0..7], +0x2F4 bound_pad_slot[0..7]
+			picojson::object bmObj;
+			uint32_t bmPtr = 0u;
+			(void)ProbeReadBE32(kVaBattleMapperPtr, bmPtr);
+			bmObj["ptr"] = picojson::value(fmt::format("0x{:08x}", bmPtr));
+			picojson::array bmSlots;
+			if (bmPtr >= 0x10000000u && memory_isAddressRangeAccessible(bmPtr, 0x314u))
+			{
+				for (uint32_t s = 0u; s < 8u; ++s)
+				{
+					picojson::object so;
+					so["slot"] = picojson::value(static_cast<double>(s));
+					uint32_t a9 = 0u, boundPad = 0u;
+					(void)ProbeReadBE32(bmPtr + 0x2C8u + s * 4u, a9);
+					(void)ProbeReadBE32(bmPtr + 0x2F4u + s * 4u, boundPad);
+					so["action9_mask"] = picojson::value(fmt::format("0x{:08x}", a9));
+					so["bound_pad_slot"] = picojson::value(static_cast<double>(boundPad));
+					const uint32_t kcVa = bmPtr + s * 60u;
+					const auto* kcPtr = static_cast<const uint8_t*>(memory_getPointerFromVirtualOffsetAllowNull(kcVa));
+					if (kcPtr && memory_isAddressRangeAccessible(kcVa, 60u))
+					{
+						std::string hex;
+						hex.reserve(120);
+						for (size_t i = 0u; i < 60u; ++i)
+							hex += fmt::format("{:02x}", kcPtr[i]);
+						so["keyconfig_hex"] = picojson::value(hex);
+						picojson::array gcArr;
+						for (size_t i = 0u; i < 12u; ++i)
+							gcArr.push_back(picojson::value(static_cast<double>(kcPtr[i])));
+						picojson::array proArr;
+						for (size_t i = 0u; i < 13u; ++i)
+							proArr.push_back(picojson::value(static_cast<double>(kcPtr[0x21u + i])));
+						picojson::array clArr;
+						for (size_t i = 0u; i < 13u; ++i)
+							clArr.push_back(picojson::value(static_cast<double>(kcPtr[0x2Eu + i])));
+						so["gc_slice"] = picojson::value(gcArr);
+						so["pro_slice"] = picojson::value(proArr);
+						so["classic_slice"] = picojson::value(clArr);
+						so["ab_smash_byte"] = picojson::value(static_cast<double>(kcPtr[0x3Bu]));
+					}
+					bmSlots.push_back(picojson::value(so));
+				}
+			}
+			bmObj["slots"] = picojson::value(bmSlots);
+			res["battle_mapper"] = picojson::value(bmObj);
+
+			// 5. FighterManager live fighter ActionState & posture [0..slotCount-1]
+			picojson::object fmObj;
+			uint32_t fmPtr = 0u;
+			(void)ProbeReadBE32(kVaFighterManagerPtr, fmPtr);
+			fmObj["mgr_ptr"] = picojson::value(fmt::format("0x{:08x}", fmPtr));
+			uint32_t slotCount = 0u;
+			picojson::array fighterArr;
+			if (fmPtr >= 0x10000000u && memory_isAddressRangeAccessible(fmPtr, 0x48u))
+			{
+				(void)ProbeReadBE32(fmPtr + 0x18u, slotCount);
+				slotCount = std::min<uint32_t>(slotCount, 8u);
+				for (uint32_t s = 0u; s < slotCount; ++s)
+				{
+					picojson::object fo;
+					fo["slot"] = picojson::value(static_cast<double>(s));
+					uint32_t entry = 0u;
+					(void)ProbeReadBE32(fmPtr + 0x24u + s * 4u, entry);
+					fo["entry_ptr"] = picojson::value(fmt::format("0x{:08x}", entry));
+					if (entry >= 0x10000000u && memory_isAddressRangeAccessible(entry + 0xDC0u, 16u))
+					{
+						uint8_t subIdx = 0u, stateByte = 0u;
+						(void)ProbeReadU8(entry + 0x14E9u, subIdx);
+						if (subIdx >= 4u) subIdx = 0u;
+						(void)ProbeReadU8(entry + 0x14EFu, stateByte);
+						fo["sub_idx"] = picojson::value(static_cast<double>(subIdx));
+						fo["state_byte"] = picojson::value(static_cast<double>(stateByte));
+						uint32_t fighter = 0u;
+						(void)ProbeReadBE32(entry + 0xDC0u + subIdx * 4u, fighter);
+						fo["fighter_ptr"] = picojson::value(fmt::format("0x{:08x}", fighter));
+						if (fighter >= 0x10000000u)
+						{
+							uint32_t bObj = 0u, stMod = 0u, actionState = 0xFFFFFFFFu;
+							if (ProbeReadBE32(fighter + 0x28u, bObj) && bObj >= 0x10000000u &&
+							    ProbeReadBE32(bObj + 0x20u, stMod) && stMod >= 0x10000000u &&
+							    ProbeReadBE32(stMod + 0x48u, actionState))
+							{
+								fo["action_state"] = picojson::value(static_cast<double>(actionState));
+							}
+							uint32_t modAcc = 0u, posture = 0u;
+							if (ProbeReadBE32(fighter + 0x0Cu, modAcc) && modAcc >= 0x10000000u &&
+							    ProbeReadBE32(modAcc + 0x18u, posture) && posture >= 0x10000000u)
+							{
+								uint32_t bx = 0u, by = 0u, bz = 0u, blr = 0u;
+								if (ProbeReadBE32(posture + 0x1Cu, bx) &&
+								    ProbeReadBE32(posture + 0x20u, by) &&
+								    ProbeReadBE32(posture + 0x24u, bz) &&
+								    ProbeReadBE32(posture + 0x60u, blr))
+								{
+									fo["pos_x"] = picojson::value(static_cast<double>(ProbeBitsToFloat(bx)));
+									fo["pos_y"] = picojson::value(static_cast<double>(ProbeBitsToFloat(by)));
+									fo["pos_z"] = picojson::value(static_cast<double>(ProbeBitsToFloat(bz)));
+									fo["lr"] = picojson::value(static_cast<double>(ProbeBitsToFloat(blr)));
+								}
+							}
+						}
+					}
+					fighterArr.push_back(picojson::value(fo));
+				}
+			}
+			fmObj["slot_count"] = picojson::value(static_cast<double>(slotCount));
+			fmObj["slots"] = picojson::value(fighterArr);
+			res["fighters"] = picojson::value(fmObj);
+		}
+
 		uint32_t ParseButtonSpec(const picojson::value* v, bool gcMode)
 		{
 			if (!v)
@@ -322,41 +629,40 @@ namespace RollbackHarness
 			return mask;
 		}
 
+		VirtualPadSpec ParsePadSpecFromObject(const picojson::object& o, bool gcMode)
+		{
+			VirtualPadSpec spec{};
+			spec.gcMode = gcMode;
+			spec.connected = GetBoolArg(o, "connected", true);
+			spec.bootZeroInvalid = GetBoolArg(o, "boot_zero_invalid", false);
+			spec.buttons = ParseButtonSpec(FindArg(o, "buttons"), gcMode);
+			spec.stickX = static_cast<float>(std::clamp(GetNumArg(o, "stick_x", 0.0), -1.0, 1.0));
+			spec.stickY = static_cast<float>(std::clamp(GetNumArg(o, "stick_y", 0.0), -1.0, 1.0));
+			spec.cStickX = static_cast<float>(std::clamp(GetNumArg(o, "c_x", 0.0), -1.0, 1.0));
+			spec.cStickY = static_cast<float>(std::clamp(GetNumArg(o, "c_y", 0.0), -1.0, 1.0));
+			spec.triggerL = static_cast<float>(std::clamp(GetNumArg(o, "l", 0.0), 0.0, 1.0));
+			spec.triggerR = static_cast<float>(std::clamp(GetNumArg(o, "r", 0.0), 0.0, 1.0));
+
+			auto readOptByte = [&](const char* key, bool& hasOut, uint8_t& valOut) {
+				if (const auto* v = FindArg(o, key); v && v->is<double>())
+				{
+					hasOut = true;
+					valOut = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(v->get<double>())), 0, 255));
+				}
+			};
+			readOptByte("raw_sx", spec.hasRawSx, spec.rawSx);
+			readOptByte("raw_sy", spec.hasRawSy, spec.rawSy);
+			readOptByte("raw_cx", spec.hasRawCx, spec.rawCx);
+			readOptByte("raw_cy", spec.hasRawCy, spec.rawCy);
+			readOptByte("raw_tl", spec.hasRawTl, spec.rawTl);
+			readOptByte("raw_tr", spec.hasRawTr, spec.rawTr);
+			return spec;
+		}
+
 		void ParsePadObject(const picojson::object& o, bool gcMode, Rollback::PadInput& padOut, GameCube::PadStatus& gcOut)
 		{
-			padOut = {};
-			gcOut = GameCube::PadStatus::Neutral();
-			const uint32_t btns = ParseButtonSpec(FindArg(o, "buttons"), gcMode);
-			const float sx = static_cast<float>(std::clamp(GetNumArg(o, "stick_x", 0.0), -1.0, 1.0));
-			const float sy = static_cast<float>(std::clamp(GetNumArg(o, "stick_y", 0.0), -1.0, 1.0));
-			const float cx = static_cast<float>(std::clamp(GetNumArg(o, "c_x", 0.0), -1.0, 1.0));
-			const float cy = static_cast<float>(std::clamp(GetNumArg(o, "c_y", 0.0), -1.0, 1.0));
-			const float tl = static_cast<float>(std::clamp(GetNumArg(o, "l", 0.0), 0.0, 1.0));
-			const float tr = static_cast<float>(std::clamp(GetNumArg(o, "r", 0.0), 0.0, 1.0));
-
-			padOut.buttons = btns;
-			padOut.lx = sx;
-			padOut.ly = sy;
-			padOut.rx = cx;
-			padOut.ry = cy;
-			padOut.triggerL = tl;
-			padOut.triggerR = tr;
-
-			auto toGc = [](float v) -> uint8_t {
-				return static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(128.0f + v * 100.0f)), 0, 255));
-			};
-			gcOut.buttons = static_cast<uint16_t>(btns & GameCube::BTN_MASK);
-			gcOut.stickX = toGc(sx);
-			gcOut.stickY = toGc(sy);
-			gcOut.cStickX = toGc(cx);
-			gcOut.cStickY = toGc(cy);
-			gcOut.triggerL = (gcOut.buttons & GameCube::BTN_L) ? 220u : static_cast<uint8_t>(std::lround(tl * 220.0f));
-			gcOut.triggerR = (gcOut.buttons & GameCube::BTN_R) ? 220u : static_cast<uint8_t>(std::lround(tr * 220.0f));
-			if (gcMode)
-			{
-				padOut.hasRawGC = true;
-				padOut.rawGC = gcOut;
-			}
+			const VirtualPadSpec spec = ParsePadSpecFromObject(o, gcMode);
+			BuildPadFromSpec(spec, padOut, gcOut);
 		}
 
 		bool SendAll(SOCKET sock, std::string_view data)
@@ -521,55 +827,197 @@ namespace RollbackHarness
 
 			if (cmd == "pad_set")
 			{
-				const int port = std::clamp(static_cast<int>(GetNumArg(args, "port", 0.0)), 0, 3);
-				const bool gcMode = GetBoolArg(args, "gc", false);
-				PadOverride ov{};
-				ov.active = true;
-				ov.gcMode = gcMode;
-				ParsePadObject(args, gcMode, ov.pad, ov.gc);
-				std::lock_guard lk(g_padMtx);
-				g_padOverrides[port] = ov;
+				const int port = std::clamp(static_cast<int>(GetNumArg(args, "port", 0.0)), 0, kMaxVirtualPorts - 1);
+				const std::string kindStr = GetStrArg(args, "device_kind");
+				const VirtualDeviceKind explicitKind = kindStr.empty() ? VirtualDeviceKind::None : ParseVirtualDeviceKind(kindStr);
+				const bool gcMode = GetGcModeArg(args, IsVirtualGcDeviceKind(explicitKind));
+				const uint8_t explicitDevType = FindArg(args, "dev_type")
+					? GetWpadDevTypeArg(args, kVctrlWpadUrcc)
+					: 0xFFu;
+				const VirtualPadSpec spec = ParsePadSpecFromObject(args, gcMode);
+				auto& vhub = GetVirtualControllerHub();
+				vhub.SetPad(port, spec, explicitKind, explicitDevType);
+				if (vhub.HasRawWup028Slot(port))
+				{
+					Rollback::PadInput tmpPad{};
+					GameCube::PadStatus rawGc{};
+					BuildPadFromSpec(spec, tmpPad, rawGc);
+					nsyshid::GameCubeAdapterDevice::OnHardwareGCReport(
+						static_cast<uint32>(port / 4),
+						static_cast<uint32>(port % 4),
+						rawGc,
+						GameCube::Clock::now());
+				}
 				res["port"] = picojson::value(static_cast<double>(port));
+				res["gc_mode"] = picojson::value(gcMode);
+				res["vctrl_active"] = picojson::value(vhub.IsActive());
 				return true;
 			}
 
-			if (cmd == "pad_clear")
+			if (cmd == "pad_clear" || cmd == "vctrl_clear")
 			{
-				std::lock_guard lk(g_padMtx);
+				auto& vhub = GetVirtualControllerHub();
 				if (FindArg(args, "port"))
 				{
-					const int port = std::clamp(static_cast<int>(GetNumArg(args, "port", 0.0)), 0, 3);
-					g_padOverrides[port] = {};
+					const int port = std::clamp(static_cast<int>(GetNumArg(args, "port", 0.0)), 0, kMaxVirtualPorts - 1);
+					vhub.ClearSlot(port);
 				}
 				else
 				{
-					for (auto& ov : g_padOverrides)
-						ov = {};
-					g_padScript.clear();
+					vhub.Reset();
 				}
 				res["cleared"] = picojson::value(true);
+				res["vctrl_active"] = picojson::value(vhub.IsActive());
 				return true;
 			}
 
-			if (cmd == "pad_script")
+			if (cmd == "vctrl_configure")
 			{
-				const int defaultPort = std::clamp(static_cast<int>(GetNumArg(args, "port", 0.0)), 0, 3);
-				const bool defaultGc = GetBoolArg(args, "gc", false);
+				const int port = std::clamp(static_cast<int>(GetNumArg(args, "port", 0.0)), 0, kMaxVirtualPorts - 1);
+				const std::string kindStr = GetStrArg(args, "device_kind", "hpad_direct");
+				const VirtualDeviceKind kind = ParseVirtualDeviceKind(kindStr);
+				if (kind == VirtualDeviceKind::None)
+				{
+					errOut = fmt::format("unknown device_kind '{}'", kindStr);
+					return false;
+				}
+				const bool connected = GetBoolArg(args, "connected", true);
+				const uint8_t devType = GetWpadDevTypeArg(args, DefaultWpadDevTypeForKind(kind));
+				const uint8_t bootZeroFrames = static_cast<uint8_t>(std::clamp(
+					static_cast<int>(GetNumArg(args, "boot_zero_frames", 0.0)), 0, 255));
+				const int8_t kpadCh = FindArg(args, "kpad_channel")
+					? static_cast<int8_t>(std::clamp(static_cast<int>(GetNumArg(args, "kpad_channel", 0.0)), 0, kMaxVirtualKpadChannels - 1))
+					: -1;
+				const int8_t vpadCh = FindArg(args, "vpad_channel")
+					? static_cast<int8_t>(std::clamp(static_cast<int>(GetNumArg(args, "vpad_channel", 0.0)), 0, kMaxVirtualVpadChannels - 1))
+					: -1;
+				const int8_t ctrlSlot = FindArg(args, "controller_slot")
+					? static_cast<int8_t>(std::clamp(static_cast<int>(GetNumArg(args, "controller_slot", 0.0)), 0, kMaxVirtualPorts - 1))
+					: -1;
+
+				GameCube::PadStatus customOrigin = GameCube::PadStatus::Neutral();
+				bool hasCustomOrigin = false;
+				if (const auto* origVal = FindArg(args, "origin"); origVal && origVal->is<picojson::object>())
+				{
+					const auto& oo = origVal->get<picojson::object>();
+					customOrigin.stickX = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(oo, "sx", 128.0)), 0, 255));
+					customOrigin.stickY = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(oo, "sy", 128.0)), 0, 255));
+					customOrigin.cStickX = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(oo, "cx", 128.0)), 0, 255));
+					customOrigin.cStickY = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(oo, "cy", 128.0)), 0, 255));
+					customOrigin.triggerL = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(oo, "tl", 0.0)), 0, 255));
+					customOrigin.triggerR = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(oo, "tr", 0.0)), 0, 255));
+					hasCustomOrigin = true;
+				}
+
+				auto& vhub = GetVirtualControllerHub();
+				vhub.ConfigureSlot(port, kind, connected, devType, bootZeroFrames,
+				                   hasCustomOrigin ? &customOrigin : nullptr,
+				                   kpadCh, vpadCh, ctrlSlot);
+				if (FindArg(args, "buttons") || FindArg(args, "stick_x") || FindArg(args, "stick_y") ||
+				    FindArg(args, "raw_sx") || FindArg(args, "raw_tl") || FindArg(args, "raw_tr"))
+				{
+					const VirtualPadSpec spec = ParsePadSpecFromObject(args, IsVirtualGcDeviceKind(kind));
+					vhub.SetPad(port, spec, kind, devType);
+					if (kind == VirtualDeviceKind::Wup028Raw)
+					{
+						Rollback::PadInput tmpPad{};
+						GameCube::PadStatus rawGc{};
+						BuildPadFromSpec(spec, tmpPad, rawGc);
+						nsyshid::GameCubeAdapterDevice::OnHardwareGCReport(
+							static_cast<uint32>(port / 4),
+							static_cast<uint32>(port % 4),
+							rawGc,
+							GameCube::Clock::now());
+					}
+				}
+				res["port"] = picojson::value(static_cast<double>(port));
+				res["device_kind"] = picojson::value(VirtualDeviceKindName(kind));
+				res["dev_type"] = picojson::value(static_cast<double>(devType));
+				res["connected"] = picojson::value(connected);
+				res["vctrl_active"] = picojson::value(vhub.IsActive());
+				return true;
+			}
+
+			if (cmd == "vctrl_hotplug")
+			{
+				const int port = std::clamp(static_cast<int>(GetNumArg(args, "port", 0.0)), 0, kMaxVirtualPorts - 1);
+				const bool connected = GetBoolArg(args, "connected", true);
+				const uint8_t bootZeroFrames = static_cast<uint8_t>(std::clamp(
+					static_cast<int>(GetNumArg(args, "boot_zero_frames", 0.0)), 0, 255));
+				const std::string kindStr = GetStrArg(args, "device_kind");
+				const VirtualDeviceKind explicitKind = kindStr.empty() ? VirtualDeviceKind::None : ParseVirtualDeviceKind(kindStr);
+				const uint8_t explicitDevType = FindArg(args, "dev_type")
+					? GetWpadDevTypeArg(args, kVctrlWpadUrcc)
+					: 0xFFu;
+				auto& vhub = GetVirtualControllerHub();
+				vhub.SetHotplug(port, connected, bootZeroFrames, explicitKind, explicitDevType);
+				res["port"] = picojson::value(static_cast<double>(port));
+				res["connected"] = picojson::value(connected);
+				res["boot_zero_frames"] = picojson::value(static_cast<double>(bootZeroFrames));
+				res["vctrl_active"] = picojson::value(vhub.IsActive());
+				return true;
+			}
+
+			if (cmd == "vctrl_status")
+			{
+				auto& vhub = GetVirtualControllerHub();
+				const auto slots = vhub.SnapshotSlots();
+				picojson::array slotArr;
+				for (int i = 0; i < kMaxVirtualPorts; ++i)
+				{
+					const auto& s = slots[static_cast<size_t>(i)];
+					picojson::object so;
+					so["port"] = picojson::value(static_cast<double>(i));
+					so["active"] = picojson::value(s.active);
+					so["connected"] = picojson::value(s.connected);
+					so["gc_mode"] = picojson::value(s.gcMode);
+					so["device_kind"] = picojson::value(VirtualDeviceKindName(s.deviceKind));
+					so["dev_type"] = picojson::value(static_cast<double>(s.wpadDevType));
+					so["boot_zero_frames"] = picojson::value(static_cast<double>(s.bootZeroFramesRemaining));
+					so["connect_seq"] = picojson::value(static_cast<double>(s.connectSeq));
+					slotArr.push_back(picojson::value(so));
+				}
+				res["active"] = picojson::value(vhub.IsActive());
+				res["script_steps"] = picojson::value(static_cast<double>(vhub.GetScriptStepCount()));
+				res["boot_frame"] = picojson::value(static_cast<double>(Rollback::GetBootSwapCount()));
+				res["sim_frame"] = picojson::value(static_cast<double>(Rollback::GetSimFrame()));
+				res["slots"] = picojson::value(slotArr);
+				return true;
+			}
+
+			if (cmd == "pad_script" || cmd == "vctrl_script")
+			{
+				const int defaultPort = std::clamp(static_cast<int>(GetNumArg(args, "port", 0.0)), 0, kMaxVirtualPorts - 1);
+				const std::string defKindStr = GetStrArg(args, "device_kind");
+				const VirtualDeviceKind defaultKind = defKindStr.empty() ? VirtualDeviceKind::None : ParseVirtualDeviceKind(defKindStr);
+				const bool defaultGc = GetGcModeArg(args, IsVirtualGcDeviceKind(defaultKind));
+				const uint8_t defaultDevType = GetWpadDevTypeArg(args, DefaultWpadDevTypeForKind(defaultKind));
+				const VirtualScriptClock defaultClock = GetScriptClockArg(args, VirtualScriptClock::Auto);
 				const auto* stepsVal = FindArg(args, "steps");
 				if (!stepsVal || !stepsVal->is<picojson::array>())
 				{
-					errOut = "pad_script requires 'steps' array";
+					errOut = "script command requires 'steps' array";
 					return false;
 				}
-				std::vector<ScriptStep> parsed;
+				std::vector<VirtualScriptStep> parsed;
 				for (const auto& sv : stepsVal->get<picojson::array>())
 				{
 					if (!sv.is<picojson::object>())
 						continue;
 					const auto& so = sv.get<picojson::object>();
-					ScriptStep st{};
-					st.port = std::clamp(static_cast<int>(GetNumArg(so, "port", static_cast<double>(defaultPort))), 0, 3);
-					st.gcMode = GetBoolArg(so, "gc", defaultGc);
+					VirtualScriptStep st{};
+					st.port = std::clamp(static_cast<int>(GetNumArg(so, "port", static_cast<double>(defaultPort))), 0, kMaxVirtualPorts - 1);
+					const std::string skStr = GetStrArg(so, "device_kind");
+					st.deviceKind = skStr.empty() ? defaultKind : ParseVirtualDeviceKind(skStr);
+					st.gcMode = GetGcModeArg(so, (st.deviceKind != VirtualDeviceKind::None) ? IsVirtualGcDeviceKind(st.deviceKind) : defaultGc);
+					st.wpadDevType = GetWpadDevTypeArg(so, (st.deviceKind != VirtualDeviceKind::None) ? DefaultWpadDevTypeForKind(st.deviceKind) : defaultDevType);
+					st.clock = GetScriptClockArg(so, defaultClock);
+					st.connected = GetBoolArg(so, "connected", true);
+					st.bootZeroInvalid = GetBoolArg(so, "boot_zero_invalid", false);
+					if (FindArg(so, "kpad_channel"))
+						st.kpadChannel = static_cast<int8_t>(std::clamp(static_cast<int>(GetNumArg(so, "kpad_channel", 0.0)), 0, kMaxVirtualKpadChannels - 1));
+					if (FindArg(so, "vpad_channel"))
+						st.vpadChannel = static_cast<int8_t>(std::clamp(static_cast<int>(GetNumArg(so, "vpad_channel", 0.0)), 0, kMaxVirtualVpadChannels - 1));
 					st.startFrame = static_cast<uint64_t>(std::max(0.0, GetNumArg(so, "start", GetNumArg(so, "frame", 0.0))));
 					if (FindArg(so, "end"))
 						st.endFrame = static_cast<uint64_t>(std::max<double>(static_cast<double>(st.startFrame), GetNumArg(so, "end", 0.0)));
@@ -581,30 +1029,107 @@ namespace RollbackHarness
 					ParsePadObject(so, st.gcMode, st.pad, st.gc);
 					parsed.push_back(st);
 				}
-				{
-					std::lock_guard lk(g_padMtx);
-					g_padScript = std::move(parsed);
-				}
-				res["steps"] = picojson::value(static_cast<double>(g_padScript.size()));
+				const size_t stepCount = parsed.size();
+				auto& vhub = GetVirtualControllerHub();
+				vhub.SetScript(std::move(parsed));
+				res["steps"] = picojson::value(static_cast<double>(stepCount));
+				res["vctrl_active"] = picojson::value(vhub.IsActive());
 				return true;
 			}
 
 			if (cmd == "pad_script_status")
 			{
-				std::lock_guard lk(g_padMtx);
-				const uint64_t cur = Rollback::GetBootSwapCount();
-				bool active = false;
-				for (const auto& s : g_padScript)
+				auto& vhub = GetVirtualControllerHub();
+				const uint64_t bootF = Rollback::GetBootSwapCount();
+				const uint64_t simF = Rollback::GetSimFrame();
+				res["active"] = picojson::value(vhub.HasActiveScriptSteps(bootF, simF, Rollback::IsSessionRunning()));
+				res["steps"] = picojson::value(static_cast<double>(vhub.GetScriptStepCount()));
+				res["frame"] = picojson::value(static_cast<double>(bootF));
+				res["sim_frame"] = picojson::value(static_cast<double>(simF));
+				return true;
+			}
+
+			if (cmd == "vinput_key")
+			{
+				auto& win = WindowSystem::GetWindowInfo();
+				const int wxKey = ResolveWxKeyCodeFromArg(args);
+				const bool down = GetBoolArg(args, "down", true);
+				const bool tap = GetBoolArg(args, "tap", false);
+				const bool ctrl = GetBoolArg(args, "ctrl", false);
+				const bool shift = GetBoolArg(args, "shift", false);
+				const bool alt = GetBoolArg(args, "alt", false);
+				const bool updateKeystate = GetBoolArg(args, "update_keystate", true);
+				const std::string text = GetStrArg(args, "text");
+
+				if (wxKey != 0)
 				{
-					if (cur <= s.endFrame)
+					if (tap)
 					{
-						active = true;
-						break;
+						win.push_imgui_key(wxKey, true, ctrl, shift, alt);
+						if (wxKey >= 0x20 && wxKey < 0x7F && text.empty())
+							win.push_imgui_char(static_cast<uint32_t>(wxKey));
+						win.push_imgui_key(wxKey, false, ctrl, shift, alt);
+						if (updateKeystate)
+							win.set_keystate(static_cast<uint32>(wxKey), false);
+					}
+					else
+					{
+						win.push_imgui_key(wxKey, down, ctrl, shift, alt);
+						if (updateKeystate)
+							win.set_keystate(static_cast<uint32>(wxKey), down);
 					}
 				}
-				res["active"] = picojson::value(active);
-				res["steps"] = picojson::value(static_cast<double>(g_padScript.size()));
-				res["frame"] = picojson::value(static_cast<double>(cur));
+				for (unsigned char ch : text)
+				{
+					if (ch >= 0x20u && ch < 0x7Fu)
+						win.push_imgui_char(static_cast<uint32_t>(ch));
+				}
+				res["key"] = picojson::value(static_cast<double>(wxKey));
+				res["text_len"] = picojson::value(static_cast<double>(text.size()));
+				return true;
+			}
+
+			if (cmd == "vinput_mouse")
+			{
+				auto& im = InputManager::instance();
+				const bool padWin = GetBoolArg(args, "pad_window", false);
+				auto& mouse = padWin ? im.m_pad_mouse : im.m_main_mouse;
+				const int x = static_cast<int>(std::lround(GetNumArg(args, "x", 0.0)));
+				const int y = static_cast<int>(std::lround(GetNumArg(args, "y", 0.0)));
+				const std::string button = GetStrArg(args, "button", "none");
+				const bool down = GetBoolArg(args, "down", false);
+				const bool click = GetBoolArg(args, "click", false);
+				{
+					std::unique_lock lk(mouse.m_mutex);
+					mouse.position = { x, y };
+					if (button == "left")
+					{
+						mouse.left_down = down || click;
+						if (click)
+							mouse.left_down_toggle = true;
+					}
+					else if (button == "right")
+					{
+						mouse.right_down = down || click;
+						if (click)
+							mouse.right_down_toggle = true;
+					}
+				}
+				if (FindArg(args, "wheel"))
+				{
+					const float wheel = static_cast<float>(GetNumArg(args, "wheel", 0.0));
+					if (std::isfinite(wheel) && wheel != 0.0f)
+						im.m_mouse_wheel.store(wheel, std::memory_order_release);
+				}
+				res["x"] = picojson::value(static_cast<double>(x));
+				res["y"] = picojson::value(static_cast<double>(y));
+				res["button"] = picojson::value(button);
+				return true;
+			}
+
+			if (cmd == "vctrl_probe_state")
+			{
+				BuildVctrlProbeState(res);
 				return true;
 			}
 
@@ -746,7 +1271,7 @@ namespace RollbackHarness
 				const std::string peerHost = GetStrArg(args, "peer_host", "127.0.0.1");
 				const uint16_t peerPort = static_cast<uint16_t>(GetNumArg(args, "peer_port", 7001.0));
 				const int delay = static_cast<int>(GetNumArg(args, "delay", 2.0));
-				const bool gcMode = GetBoolArg(args, "gc", false);
+				const bool gcMode = GetGcModeArg(args, false);
 				const uint64_t startFrame = static_cast<uint64_t>(std::max(0.0, GetNumArg(args, "start_frame", 0.0)));
 				if (auto err = Rollback::HarnessNetplayHost(port, peerHost, peerPort, delay, gcMode, startFrame))
 				{
@@ -764,7 +1289,7 @@ namespace RollbackHarness
 				const uint16_t peerPort = static_cast<uint16_t>(GetNumArg(args, "peer_port", 7000.0));
 				const int slot = static_cast<int>(GetNumArg(args, "slot", 1.0));
 				const int delay = static_cast<int>(GetNumArg(args, "delay", 2.0));
-				const bool gcMode = GetBoolArg(args, "gc", false);
+				const bool gcMode = GetGcModeArg(args, false);
 				const uint64_t startFrame = static_cast<uint64_t>(std::max(0.0, GetNumArg(args, "start_frame", 0.0)));
 				if (auto err = Rollback::HarnessNetplayJoin(port, host, peerPort, slot, delay, gcMode, startFrame))
 				{
@@ -971,6 +1496,7 @@ namespace RollbackHarness
 	void Shutdown()
 	{
 		std::lock_guard lk(g_lifecycleMtx);
+		GetVirtualControllerHub().Reset();
 		if (!g_running.exchange(false, std::memory_order_acq_rel))
 			return;
 		const intptr_t cs = g_clientSock.load(std::memory_order_acquire);
@@ -1003,44 +1529,22 @@ namespace RollbackHarness
 
 	bool TryGetInjectedPad(int32_t port, uint64_t frameIndex, Rollback::PadInput& out)
 	{
-		if (port < 0 || port >= 4)
+		if (!IsVirtualControllerActive()) [[likely]]
 			return false;
-		std::lock_guard lk(g_padMtx);
-		for (const auto& st : g_padScript)
-		{
-			if (st.port == port && frameIndex >= st.startFrame && frameIndex <= st.endFrame)
-			{
-				out = st.pad;
-				return true;
-			}
-		}
-		if (g_padOverrides[port].active)
-		{
-			out = g_padOverrides[port].pad;
-			return true;
-		}
-		return false;
+		const bool rbRunning = Rollback::IsSessionRunning();
+		const uint64_t bootF = rbRunning ? Rollback::GetBootSwapCount() : frameIndex;
+		const uint64_t simF = rbRunning ? frameIndex : Rollback::GetSimFrame();
+		return GetVirtualControllerHub().TryGetInjectedPad(port, bootF, simF, rbRunning, out);
 	}
 
 	bool TryGetInjectedGCPad(int32_t port, uint64_t frameIndex, GameCube::PadStatus& out)
 	{
-		if (port < 0 || port >= 4)
+		if (!IsVirtualControllerActive()) [[likely]]
 			return false;
-		std::lock_guard lk(g_padMtx);
-		for (const auto& st : g_padScript)
-		{
-			if (st.port == port && st.gcMode && frameIndex >= st.startFrame && frameIndex <= st.endFrame)
-			{
-				out = st.gc;
-				return true;
-			}
-		}
-		if (g_padOverrides[port].active && g_padOverrides[port].gcMode)
-		{
-			out = g_padOverrides[port].gc;
-			return true;
-		}
-		return false;
+		const bool rbRunning = Rollback::IsSessionRunning();
+		const uint64_t bootF = rbRunning ? Rollback::GetBootSwapCount() : frameIndex;
+		const uint64_t simF = rbRunning ? frameIndex : Rollback::GetSimFrame();
+		return GetVirtualControllerHub().TryGetInjectedGCPad(port, bootF, simF, rbRunning, out);
 	}
 
 	void NotifyFramePresented()
