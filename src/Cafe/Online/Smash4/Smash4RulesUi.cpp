@@ -95,14 +95,24 @@ namespace Smash4Online::Detail
 	{
 		bool mockActive = false;
 		bool rulesSigInit = false;
+		bool hasActiveMatch = false;
+		bool charPickActive = false;
 		std::string curRulesetCode;
 		{
 			std::lock_guard lk(g_mtx);
 			mockActive = g_mockRoomActive;
 			rulesSigInit = g_rulesSigInitialized;
+			hasActiveMatch = g_hasActiveHandover;
+			charPickActive = g_charPickActive;
 			curRulesetCode = g_roomRules.rulesetCode;
 		}
 		if (!room.inRoom || mockActive)
+			return;
+		if (!CanSyncGuestRulesFromRoomSnapshot(
+				GetMatchLifecyclePhase(),
+				hasActiveMatch,
+				charPickActive,
+				g_inOnlineStageStrike.load(std::memory_order_acquire)))
 			return;
 		const bool hostInitialOrRulesetSync = room.isHost &&
 			(!rulesSigInit || (!room.ruleset.code.empty() && room.ruleset.code != curRulesetCode));
@@ -135,8 +145,7 @@ namespace Smash4Online::Detail
 			}
 			if (hasAnyRuleset)
 			{
-				const uint8_t bo = room.ruleset.bestOf;
-				g_roomRules.bestOf = (bo == 3 || bo == 5 || bo == 7) ? bo : 1u;
+				g_roomRules.bestOf = NormalizeRoomBestOf(room.ruleset.bestOf);
 				if (!room.ruleset.stageChoice.empty())
 					g_roomRules.stageChoice = StageChoiceFromWire(room.ruleset.stageChoice);
 				g_roomRules.bans = room.ruleset.bans;
@@ -204,15 +213,17 @@ namespace Smash4Online::Detail
 
 	void PushRoomRulesToWire(const RoomRulesConfig& cfg, bool pushStages, bool pushFormat)
 	{
-		bool sendWire = false;
-		{
-			std::lock_guard lk(g_mtx);
-			sendWire = g_inRoomSessionMode && !g_mockRoomActive;
-		}
-		if (!sendWire || !BrawlOnlineCore::IsAvailable() || !g_coreInited)
+		if (!BrawlOnlineCore::IsAvailable() || !g_coreInited)
 			return;
 		const auto rm = BrawlOnlineCore::GetRoomSnapshot();
-		if (rm.inRoom && !rm.isHost)
+		bool inRoomSession = false;
+		bool mockActive = false;
+		{
+			std::lock_guard lk(g_mtx);
+			inRoomSession = g_inRoomSessionMode;
+			mockActive = g_mockRoomActive;
+		}
+		if (!ShouldPushRoomRulesToWire(inRoomSession, rm.inRoom, rm.isHost, mockActive))
 			return;
 		BrawlOnlineCore::RoomRulesSnapshot wr{};
 		wr.valid = true;
@@ -360,8 +371,17 @@ namespace Smash4Online::Detail
 			std::lock_guard lk(g_mtx);
 			cfg = g_roomRules;
 			g_onCssLive = false;
+			g_cssSceneThis = 0u;
 			g_btn08LastRepurposedWidget = 0u;
 			g_btn08LastRepurposedLine2.clear();
+			g_panelNothingCtrWidgets.fill(0u);
+			g_panelNothingCtrCount = 0u;
+			g_panelWinWidgets.fill(0u);
+			g_panelWinCount = 0u;
+			g_panelLastWins.fill(0xFFFFu);
+			g_panelNametagObj.fill(0u);
+			g_panelLumenDoc = 0u;
+			g_panelTexts.fill({});
 		}
 		WriteRoomRulesToAppState(cfg);
 		g_inNativeRuleFlow.store(true, std::memory_order_release);

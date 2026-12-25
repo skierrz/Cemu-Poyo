@@ -492,6 +492,10 @@ namespace Smash4Online::Detail
 		WriteBE32(kVaGlobalModeId, globalMode);
 		WriteCssRuleBlock(true, setup.teamBattle, setup.stockCount, setup.timeMinutes, setup.teamAttack,
 			pauseEnabled, style, damageRatio, scoreDisplay, damageGauge, handicapMode);
+		{
+			std::lock_guard lk(g_mtx);
+			g_activeSetup.pauseEnabled = pauseEnabled;
+		}
 		g_activeMatchPauseEnabled.store(pauseEnabled, std::memory_order_release);
 
 		// 2. CSS selection block (0x1048BDCC): 8 x 0x80 slots + stage vote + selected_stage (+0x470)
@@ -1055,6 +1059,7 @@ namespace Smash4Online::Detail
 	                                  bool& scoreDispOut, bool& damageGaugeOut, bool& pauseNormOut) noexcept
 	{
 		std::lock_guard lk(g_mtx);
+		pauseNormOut = ResolveEffectiveMatchPauseEnabled(g_inRoomSessionMode, g_roomRules.pauseNormal, pauseNormOut);
 		if (!g_inRoomSessionMode)
 			return false;
 		styleOut = g_roomRules.style;
@@ -1062,7 +1067,6 @@ namespace Smash4Online::Detail
 		itemFreqOut = g_roomRules.itemFrequency;
 		scoreDispOut = g_roomRules.scoreDisplay;
 		damageGaugeOut = g_roomRules.damageGauge;
-		pauseNormOut = g_roomRules.pauseNormal;
 		return true;
 	}
 
@@ -1218,10 +1222,18 @@ namespace Smash4Online::Detail
 			rm = GetEffectiveRoomSnapshot();
 			if (rm.rules.valid)
 			{
-				rules.stocks = rm.rules.stocks;
-				rules.timeMinutes = rm.rules.timeMinutes;
-				rules.teamAttack = rm.rules.teamAttack;
-				rules.pauseNormal = rm.rules.pauseNormal;
+				if (ShouldAdoptRoomSnapshotRulesInHandover(inRoom, rm.rules.valid, rm.isHost))
+				{
+					rules.stocks = rm.rules.stocks;
+					rules.timeMinutes = rm.rules.timeMinutes;
+					rules.teamAttack = rm.rules.teamAttack;
+					rules.pauseNormal = rm.rules.pauseNormal;
+					std::lock_guard lk(g_mtx);
+					g_roomRules.stocks = rm.rules.stocks;
+					g_roomRules.timeMinutes = rm.rules.timeMinutes;
+					g_roomRules.teamAttack = rm.rules.teamAttack;
+					g_roomRules.pauseNormal = rm.rules.pauseNormal;
+				}
 			}
 		}
 
@@ -1271,7 +1283,14 @@ namespace Smash4Online::Detail
 		s.teamAttack = inRoom ? rules.teamAttack : (s.teamBattle ? ho.teamAttack : defTeamAtk);
 		if (inRoom)
 		{
-			s.pauseEnabled = rules.pauseNormal;
+			uint8_t styleTmp = 1u;
+			uint8_t dmgTmp = 10u;
+			uint8_t itemTmp = 0u;
+			bool scoreTmp = false;
+			bool gaugeTmp = true;
+			bool pauseTmp = rules.pauseNormal;
+			(void)GetRoomRuleOverridesForMatch(styleTmp, dmgTmp, itemTmp, scoreTmp, gaugeTmp, pauseTmp);
+			s.pauseEnabled = pauseTmp;
 		}
 		else if (ho.mode == BrawlOnlineCore::SearchMode::Direct)
 		{

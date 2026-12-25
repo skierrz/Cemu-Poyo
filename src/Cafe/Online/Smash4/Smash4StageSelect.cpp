@@ -1550,6 +1550,9 @@ namespace Smash4Online
 		for (uint16_t sid : randomPoolStages)
 			poolSig += std::to_string(sid) + ",";
 
+		// Ensure an untouched GameCube controller is resolved before locking StageSelectScene
+		// cursor control (e.g. Room Guest who entered via S4CP auto-lock without prior CSS input).
+		SeedInitialLocalPadSourceIfUnchosen();
 		// Lock StageSelectScene cursor control strictly to the single active local controller.
 		g_sssLockedPadSource.store(g_activeLocalSource.load(std::memory_order_acquire), std::memory_order_release);
 		g_sssLockedGcPort.store(g_activeLocalGcPort.load(std::memory_order_acquire), std::memory_order_release);
@@ -1690,6 +1693,51 @@ namespace Smash4Online
 	{
 		if (!BrawlOnlineCore::IsAvailable())
 			return false;
+		if (g_inOnlineStageStrike.load(std::memory_order_acquire))
+		{
+			bool anyoneActive = false;
+			bool accepted = false;
+			bool hostDecidedNow = false;
+			bool hostReadyNow = false;
+			uint8_t pickedBy = 0u;
+			{
+				std::lock_guard lk(g_mtx);
+				anyoneActive = g_sssAnyonePicksCoord.active;
+				if (anyoneActive)
+				{
+					accepted = g_sssAnyonePicksCoord.SubmitLocalPick(stageId, 0u);
+					if (accepted && g_sssAnyonePicksCoord.isHost && g_sssAnyonePicksCoord.decided)
+					{
+						hostDecidedNow = true;
+						hostReadyNow = g_sssAnyonePicksCoord.readyToFinish;
+						pickedBy = g_sssAnyonePicksCoord.pickedBySlot;
+						g_activeSetup.stageForm = g_sssAnyonePicksCoord.decidedForm;
+					}
+				}
+			}
+			if (anyoneActive)
+			{
+				if (accepted)
+				{
+					if (hostDecidedNow)
+					{
+						(void)BrawlOnlineCore::StageSetupForceDecided(pickedBy, stageId);
+						SendS4ssPacket();
+						SendS4ssPacket();
+						if (hostReadyNow)
+							FinishOnlineStageStrike(stageId, 0);
+					}
+					else
+					{
+						SendS4ssPacket();
+						SendS4ssPacket();
+					}
+				}
+				cemuLog_log(LogType::Force, "[Smash4Online] StageSetupAct(anyonePicks, stageId={} [{}]) -> {}",
+					stageId, Smash4StageShortName(stageId), accepted ? "accepted" : "refused");
+				return accepted;
+			}
+		}
 		const auto before = BrawlOnlineCore::StageSetupCurrent();
 		const bool ok = BrawlOnlineCore::StageSetupAct(stageId);
 		if (ok && g_inOnlineStageStrike.load(std::memory_order_acquire))
