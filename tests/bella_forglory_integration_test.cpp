@@ -22,7 +22,7 @@ namespace fs = std::filesystem;
 #include "Cafe/Online/ForGlory/ForGloryOnlineChatUi.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #define FORGLORY_WAVE03_WITH_CORE_BACKEND 1
-#include "Cafe/Online/ForGlory/ForGloryWave03Tests.h"
+#include "ForGloryWave03Tests.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/Online/Smash4/Smash4Addresses.h"

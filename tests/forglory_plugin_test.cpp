@@ -6,7 +6,7 @@
 
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
 #define FORGLORY_WAVE03_WITH_HOST_ADAPTER 1
-#include "Cafe/Online/ForGlory/ForGloryWave03Tests.h"
+#include "ForGloryWave03Tests.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/Online/OnlinePlugin.h"
 #include "Cafe/Online/Smash4/Smash4CssChromePlan.h"

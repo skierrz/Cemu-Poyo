@@ -339,6 +339,7 @@ if(ENABLE_4GLORY_PLUGIN)
 		set_property(TARGET wiiunet_transport PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 		if(TARGET wiiunet_core_test)
 			set_property(TARGET wiiunet_core_test PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+			set_property(TARGET wiiunet_core_test PROPERTY EXCLUDE_FROM_ALL FALSE)
 		endif()
 	endif()
 
@@ -383,15 +384,25 @@ if(CEMU_BUILD_TESTS AND WIN32)
 	add_test(NAME CemuWindowsGuestMemory COMMAND CemuWindowsGuestMemoryTest)
 
 	if(ENABLE_4GLORY_PLUGIN)
+		add_library(CemuTestImguiObj OBJECT
+			dependencies/imgui/imgui.cpp
+			dependencies/imgui/imgui_draw.cpp
+			dependencies/imgui/imgui_tables.cpp
+			dependencies/imgui/imgui_widgets.cpp
+		)
+		target_include_directories(CemuTestImguiObj PRIVATE
+			${CMAKE_CURRENT_SOURCE_DIR}/dependencies/imgui
+		)
+		if(MSVC)
+			set_property(TARGET CemuTestImguiObj PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+		endif()
+
 		add_executable(CemuForGloryPluginTest
 			tests/forglory_plugin_test.cpp
 			src/Cafe/Online/OnlinePlugin.cpp
 			src/Cafe/Online/ForGlory/ForGlorySmash4HostAdapter.cpp
 			src/Cafe/Online/ForGlory/WiiuNetAdapter.cpp
-			dependencies/imgui/imgui.cpp
-			dependencies/imgui/imgui_draw.cpp
-			dependencies/imgui/imgui_tables.cpp
-			dependencies/imgui/imgui_widgets.cpp
+			$<TARGET_OBJECTS:CemuTestImguiObj>
 		)
 		target_compile_definitions(CemuForGloryPluginTest PRIVATE CEMU_ONLINE_PLUGIN_NO_BUILTINS=1 ENABLE_4GLORY_PLUGIN=1 FORGLORY_HOST_ADAPTER_STANDALONE=1)
 		target_include_directories(CemuForGloryPluginTest PRIVATE
@@ -435,10 +446,8 @@ endif()
 add_subdirectory("dependencies/brawlonline" EXCLUDE_FROM_ALL)
 
 if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
-	add_executable(CemuBellaForGloryIntegrationTest
-		tests/bella_forglory_integration_test.cpp
+	add_library(CemuTestCoreBackendObj OBJECT
 		src/Cafe/Online/BrawlOnlineCoreAdapter.cpp
-		src/Cafe/Online/Smash4/Smash4Persistence.cpp
 		src/Cafe/Online/ForGlory/CoreBackendMmSocket.cpp
 		src/Cafe/Online/ForGlory/CoreBackendNatTraversal.cpp
 		src/Cafe/Online/ForGlory/CoreBackendTransport.cpp
@@ -447,6 +456,26 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		src/Cafe/Online/ForGlory/CoreBackendFeatures.cpp
 		src/Cafe/Online/ForGlory/ForGloryChatText.cpp
 		src/Cafe/Online/ForGlory/WiiuNetAdapter.cpp
+	)
+	target_compile_definitions(CemuTestCoreBackendObj PRIVATE ENABLE_4GLORY_PLUGIN=1)
+	target_include_directories(CemuTestCoreBackendObj PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuTestCoreBackendObj PRIVATE
+		smash4_online::all
+		wiiunet::rollback_core
+		wiiunet::transport
+		wiiunet::smash4_compat
+		brawlonline::picojson
+	)
+	if(MSVC)
+		set_property(TARGET CemuTestCoreBackendObj PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+
+	add_executable(CemuBellaForGloryIntegrationTest
+		tests/bella_forglory_integration_test.cpp
+		src/Cafe/Online/Smash4/Smash4Persistence.cpp
+		$<TARGET_OBJECTS:CemuTestCoreBackendObj>
 	)
 	target_compile_definitions(CemuBellaForGloryIntegrationTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
 	target_include_directories(CemuBellaForGloryIntegrationTest PRIVATE
@@ -489,10 +518,7 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		tests/forglory_online_chat_ui_test.cpp
 		src/Cafe/Online/ForGlory/ForGloryOnlineChatUi.cpp
 		src/Cafe/Online/ForGlory/ForGloryChatText.cpp
-		dependencies/imgui/imgui.cpp
-		dependencies/imgui/imgui_draw.cpp
-		dependencies/imgui/imgui_tables.cpp
-		dependencies/imgui/imgui_widgets.cpp
+		$<TARGET_OBJECTS:CemuTestImguiObj>
 	)
 	target_compile_definitions(CemuForGloryChatUiTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
 	target_include_directories(CemuForGloryChatUiTest PRIVATE
@@ -509,15 +535,7 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 
 	add_executable(CemuNatTraversalWiringTest
 		tests/nat_traversal_wiring_test.cpp
-		src/Cafe/Online/BrawlOnlineCoreAdapter.cpp
-		src/Cafe/Online/ForGlory/CoreBackendMmSocket.cpp
-		src/Cafe/Online/ForGlory/CoreBackendNatTraversal.cpp
-		src/Cafe/Online/ForGlory/CoreBackendTransport.cpp
-		src/Cafe/Online/ForGlory/CoreBackendMatchmaking.cpp
-		src/Cafe/Online/ForGlory/CoreBackendIpc.cpp
-		src/Cafe/Online/ForGlory/CoreBackendFeatures.cpp
-		src/Cafe/Online/ForGlory/ForGloryChatText.cpp
-		src/Cafe/Online/ForGlory/WiiuNetAdapter.cpp
+		$<TARGET_OBJECTS:CemuTestCoreBackendObj>
 	)
 	target_compile_definitions(CemuNatTraversalWiringTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
 	target_include_directories(CemuNatTraversalWiringTest PRIVATE
@@ -539,15 +557,7 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 
 	add_executable(CemuNatPunchSimTest
 		tests/nat_punch_sim_test.cpp
-		src/Cafe/Online/BrawlOnlineCoreAdapter.cpp
-		src/Cafe/Online/ForGlory/CoreBackendMmSocket.cpp
-		src/Cafe/Online/ForGlory/CoreBackendNatTraversal.cpp
-		src/Cafe/Online/ForGlory/CoreBackendTransport.cpp
-		src/Cafe/Online/ForGlory/CoreBackendMatchmaking.cpp
-		src/Cafe/Online/ForGlory/CoreBackendIpc.cpp
-		src/Cafe/Online/ForGlory/CoreBackendFeatures.cpp
-		src/Cafe/Online/ForGlory/ForGloryChatText.cpp
-		src/Cafe/Online/ForGlory/WiiuNetAdapter.cpp
+		$<TARGET_OBJECTS:CemuTestCoreBackendObj>
 	)
 	target_compile_definitions(CemuNatPunchSimTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
 	target_include_directories(CemuNatPunchSimTest PRIVATE
@@ -566,6 +576,59 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		set_property(TARGET CemuNatPunchSimTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuNatPunchSim COMMAND CemuNatPunchSimTest)
+
+	add_executable(CemuRollbackSev0RegressionTest
+		tests/rollback_sev0_regression_test.cpp
+		$<TARGET_OBJECTS:CemuTestCoreBackendObj>
+	)
+	target_compile_definitions(CemuRollbackSev0RegressionTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
+	target_include_directories(CemuRollbackSev0RegressionTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuRollbackSev0RegressionTest PRIVATE
+		smash4_online::all
+		wiiunet::rollback_core
+		wiiunet::transport
+		wiiunet::smash4_compat
+		brawlonline::picojson
+		ws2_32
+		winhttp
+	)
+	if(MSVC)
+		set_property(TARGET CemuRollbackSev0RegressionTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuRollbackSev0Regression COMMAND CemuRollbackSev0RegressionTest)
+
+	add_executable(CemuVctrlAndControlsRegressionTest
+		tests/vctrl_and_controls_regression_test.cpp
+	)
+	target_compile_definitions(CemuVctrlAndControlsRegressionTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
+	target_include_directories(CemuVctrlAndControlsRegressionTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuVctrlAndControlsRegressionTest PRIVATE
+		smash4_online::core
+		wiiunet::smash4_compat
+	)
+	if(MSVC)
+		set_property(TARGET CemuVctrlAndControlsRegressionTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuVctrlAndControlsRegression COMMAND CemuVctrlAndControlsRegressionTest)
+
+	add_executable(CemuZeroBleedAnd4xmRegressionTest
+		tests/zerobleed_and_4xm_regression_test.cpp
+	)
+	target_compile_definitions(CemuZeroBleedAnd4xmRegressionTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
+	target_include_directories(CemuZeroBleedAnd4xmRegressionTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuZeroBleedAnd4xmRegressionTest PRIVATE
+		smash4_online::core
+	)
+	if(MSVC)
+		set_property(TARGET CemuZeroBleedAnd4xmRegressionTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuZeroBleedAnd4xmRegression COMMAND CemuZeroBleedAnd4xmRegressionTest)
 endif()
 
 if(CEMU_BUILD_TESTS)
