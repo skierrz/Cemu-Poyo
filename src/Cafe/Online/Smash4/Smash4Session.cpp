@@ -1761,6 +1761,8 @@ namespace Smash4Online
 		uint8_t stocks = 2u;
 		{
 			std::lock_guard lk(g_mtx);
+			if (g_charPickActive)
+				return;
 			g_roomLocalReady = ready;
 			g_onlineCssLock = ready;
 			coinPlaced = g_localCoinPlaced;
@@ -1818,6 +1820,7 @@ namespace Smash4Online
 
 	bool RoomSetVisibility(BrawlOnlineCore::RoomVisibility vis)
 	{
+		bool mockHandled = false;
 		{
 			std::lock_guard lk(g_mtx);
 			g_roomOptHasVis = true;
@@ -1830,9 +1833,13 @@ namespace Smash4Online
 				g_mockRoomSnapshot.inviteOnly = (vis == BrawlOnlineCore::RoomVisibility::Invite);
 				++g_cssMockVersion;
 				g_cssMsbtRefreshPending = true;
-				UpdateOnlineCssMsbtOverrides();
-				return true;
+				mockHandled = true;
 			}
+		}
+		if (mockHandled)
+		{
+			UpdateOnlineCssMsbtOverrides();
+			return true;
 		}
 		const bool ok = BrawlOnlineCore::IsAvailable() && g_coreInited ? BrawlOnlineCore::RoomSetVisibility(vis) : false;
 		UpdateOnlineCssMsbtOverrides();
@@ -1857,6 +1864,7 @@ namespace Smash4Online
 
 	bool RoomSetTeamsMode(BrawlOnlineCore::RoomTeamsMode mode)
 	{
+		bool mockHandled = false;
 		{
 			std::lock_guard lk(g_mtx);
 			g_roomOptHasTeams = true;
@@ -1867,9 +1875,13 @@ namespace Smash4Online
 				g_mockRoomSnapshot.teams = (mode != BrawlOnlineCore::RoomTeamsMode::Ffa);
 				++g_cssMockVersion;
 				g_cssMsbtRefreshPending = true;
-				UpdateOnlineCssMsbtOverrides();
-				return true;
+				mockHandled = true;
 			}
+		}
+		if (mockHandled)
+		{
+			UpdateOnlineCssMsbtOverrides();
+			return true;
 		}
 		const bool ok = BrawlOnlineCore::IsAvailable() && g_coreInited ? BrawlOnlineCore::RoomSetTeamsMode(mode) : false;
 		UpdateOnlineCssMsbtOverrides();
@@ -2152,6 +2164,7 @@ namespace Smash4Online
 			ssObj["step_type"] = picojson::value(static_cast<double>(static_cast<int>(ss.type)));
 			ssObj["my_turn"] = picojson::value(ss.myTurn);
 			ssObj["is_striking"] = picojson::value(ss.isStriking);
+			ssObj["anyone_picks"] = picojson::value(ss.anyonePicks);
 			ssObj["actor_slot"] = picojson::value(static_cast<double>(ss.actorSlot));
 			ssObj["count"] = picojson::value(static_cast<double>(ss.count));
 			ssObj["seconds"] = picojson::value(static_cast<double>(ss.seconds));
@@ -2467,31 +2480,104 @@ namespace Smash4Online
 
 		const uint64_t bootFrame = Rollback::GetBootSwapCount();
 
-		// 1. Capture BaseSnapshot once after CSS settles (~30 frames after EnterState(1)).
-		bool doCaptureBase = false;
+		// 1. Capture BaseSnapshot once after CSS settles and guest scene/portrait/layout managers are quiesced.
+		bool checkBaseCapture = false;
+		BaseSnapshotCaptureQuiesceInput quiesceIn{};
 		{
 			std::lock_guard lk(g_mtx);
-			if (g_pendingBaseCapture && !Rollback::HasBaseSnapshot() && bootFrame >= g_cssEnteredBootFrame + 30)
+			if (g_pendingBaseCapture && !Rollback::HasBaseSnapshot())
 			{
-				g_pendingBaseCapture = false;
-				doCaptureBase = true;
+				checkBaseCapture = true;
+				quiesceIn.bootFrame = bootFrame;
+				quiesceIn.cssEnteredBootFrame = g_cssEnteredBootFrame;
+				quiesceIn.onCssLive = g_onCssLive;
+				quiesceIn.cssSceneThis = g_cssSceneThis;
+				quiesceIn.cssUpdateFrame = g_cssUpdateFrame;
+				quiesceIn.seqSceneThis = g_seqSceneThis;
+				quiesceIn.sceneMgrThis = g_sceneMgrThis;
 			}
 		}
-		if (doCaptureBase)
+		if (checkBaseCapture && bootFrame >= quiesceIn.cssEnteredBootFrame + kBaseSnapshotMinCssWarmupFrames)
 		{
-			if (Rollback::CaptureBaseSnapshot(coreIndex))
+			if (quiesceIn.seqSceneThis >= 0x10000000u && memory_isAddressRangeAccessible(quiesceIn.seqSceneThis, 4u))
 			{
+				const uint32_t liveSeqMgr = ReadBE32(quiesceIn.seqSceneThis);
+				if (liveSeqMgr >= 0x01000000u)
+					quiesceIn.sceneMgrThis = liveSeqMgr;
+			}
+			if (quiesceIn.sceneMgrThis >= 0x01000000u && memory_isAddressRangeAccessible(quiesceIn.sceneMgrThis, 0x15Cu))
+			{
+				quiesceIn.curScene = ReadBE32(quiesceIn.sceneMgrThis + 0x44u);
+				if (quiesceIn.curScene >= 0x10000000u && memory_isAddressRangeAccessible(quiesceIn.curScene + 0x51u, 1u))
+					quiesceIn.curIsExiting = ReadU8(quiesceIn.curScene + 0x51u);
+				quiesceIn.enterCountdown = ReadBE32(quiesceIn.sceneMgrThis + 0x124u);
+				quiesceIn.exitCountdown = ReadBE32(quiesceIn.sceneMgrThis + 0x128u);
+				quiesceIn.transitionMode = ReadBE32(quiesceIn.sceneMgrThis + 0x12Cu);
+				quiesceIn.replaceRequested = ReadU8(quiesceIn.sceneMgrThis + 0x159u);
+				quiesceIn.popRequested = ReadU8(quiesceIn.sceneMgrThis + 0x15Au);
+				quiesceIn.replaceRootRequested = ReadU8(quiesceIn.sceneMgrThis + 0x15Bu);
+			}
+			uint32_t portraitTopState = 0u;
+			if (memory_isAddressRangeAccessible(0x102F72CCu, 4u))
+			{
+				const uint32_t pmWrap = ReadBE32(0x102F72CCu);
+				if (pmWrap >= 0x01000000u && memory_isAddressRangeAccessible(pmWrap, 4u))
 				{
-					std::lock_guard lk(g_mtx);
-					g_baseSnapshotSeqSceneThis = g_seqSceneThis;
-					g_baseSnapshotSceneMgrThis = g_sceneMgrThis;
-					g_baseSnapshotCssSceneThis = g_cssSceneThis;
-					// Preserve Searching if the user entered CSS from Online -> Ranked/Unranked/Direct!
-					if (GetMatchLifecyclePhase() == MatchLifecyclePhase::Booting)
-						TransitionPhaseLocked(MatchLifecyclePhase::CssInteractive);
+					const uint32_t pmImpl = ReadBE32(pmWrap);
+					if (pmImpl >= 0x01000000u && memory_isAddressRangeAccessible(pmImpl, 0x44u))
+					{
+						const uint32_t depth = ReadBE32(pmImpl + 0x40u);
+						if (depth < 16u)
+						{
+							portraitTopState = ReadBE32(pmImpl + depth * 4u);
+							quiesceIn.portraitMgrIdle = (portraitTopState <= 1u);
+						}
+						else
+						{
+							quiesceIn.portraitMgrIdle = false;
+						}
+					}
 				}
-				cemuLog_log(LogType::Force, "[Smash4Online] BaseSnapshot captured at bootFrame={} (scene={}, state={}, seq=0x{:08x}) - ready",
-					bootFrame, GetCurrentSceneName(), StateToString(g_state.load(std::memory_order_acquire)), g_baseSnapshotSeqSceneThis);
+			}
+			if (memory_isAddressRangeAccessible(0x102F704Cu, 4u))
+			{
+				const uint32_t lm = ReadBE32(0x102F704Cu);
+				if (lm >= 0x01000000u && memory_isAddressRangeAccessible(lm, 0x0Cu))
+				{
+					const uint32_t lmMode = ReadBE32(lm + 0x08u);
+					const uint8_t lmFlag0 = ReadU8(lm + 0x00u);
+					quiesceIn.cssLayoutExitIdle = (lmMode != 1u) || ((lmFlag0 & 1u) != 0u);
+				}
+			}
+			if (IsBaseSnapshotCaptureGuestStateQuiesced(quiesceIn))
+			{
+				if (Rollback::CaptureBaseSnapshot(coreIndex))
+				{
+					{
+						std::lock_guard lk(g_mtx);
+						g_pendingBaseCapture = false;
+						g_baseSnapshotSeqSceneThis = g_seqSceneThis;
+						g_baseSnapshotSceneMgrThis = (quiesceIn.sceneMgrThis >= 0x01000000u)
+							? quiesceIn.sceneMgrThis
+							: g_sceneMgrThis;
+						g_baseSnapshotCssSceneThis = g_cssSceneThis;
+						// Preserve Searching if the user entered CSS from Online -> Ranked/Unranked/Direct!
+						if (GetMatchLifecyclePhase() == MatchLifecyclePhase::Booting)
+							TransitionPhaseLocked(MatchLifecyclePhase::CssInteractive);
+					}
+					cemuLog_log(LogType::Force, "[Smash4Online] BaseSnapshot captured at bootFrame={} (scene={}, state={}, seq=0x{:08x}, mgr=0x{:08x}, css=0x{:08x}, portraitState={}) - ready",
+						bootFrame, GetCurrentSceneName(), StateToString(g_state.load(std::memory_order_acquire)),
+						g_baseSnapshotSeqSceneThis, g_baseSnapshotSceneMgrThis, g_baseSnapshotCssSceneThis, portraitTopState);
+				}
+			}
+			else if (bootFrame == quiesceIn.cssEnteredBootFrame + 90u)
+			{
+				cemuLog_log(LogType::Force, "[Smash4Online] Waiting to capture BaseSnapshot until guest CSS quiesces (onCss={} css=0x{:08x} cur=0x{:08x} exit={} ent={} ext={} mode={} pmIdle={} pmState={} layIdle={})",
+					quiesceIn.onCssLive ? 1 : 0, quiesceIn.cssSceneThis, quiesceIn.curScene,
+					static_cast<unsigned>(quiesceIn.curIsExiting), quiesceIn.enterCountdown,
+					quiesceIn.exitCountdown, quiesceIn.transitionMode,
+					quiesceIn.portraitMgrIdle ? 1 : 0, portraitTopState,
+					quiesceIn.cssLayoutExitIdle ? 1 : 0);
 			}
 		}
 
@@ -2550,7 +2636,7 @@ namespace Smash4Online
 				std::lock_guard lk(g_mtx);
 				if (g_baseSnapshotSeqSceneThis >= 0x10000000u)
 					g_seqSceneThis = g_baseSnapshotSeqSceneThis;
-				if (g_baseSnapshotSceneMgrThis >= 0x10000000u)
+				if (g_baseSnapshotSceneMgrThis >= 0x01000000u)
 					g_sceneMgrThis = g_baseSnapshotSceneMgrThis;
 				g_cssSceneThis = g_baseSnapshotCssSceneThis;
 				fid = (g_rememberedFighterId != 0xFFu && !IsRandomFighterId(g_rememberedFighterId)) ? g_rememberedFighterId : 4u;
@@ -2707,7 +2793,10 @@ namespace Smash4Online
 				pumpS4cp = (g_pairedRematchState == PairedRematchState::ActiveOnCss) || g_charPickActive;
 			}
 			if (pumpS4cp)
+			{
 				PumpS4cpSocket();
+				curState = g_state.load(std::memory_order_acquire);
+			}
 		}
 
 		// Flush throttled persisted CSS pick and reload if user logged in after initial boot.
@@ -3042,7 +3131,11 @@ namespace Smash4Online
 					g_pendingMenuViewExit.load(std::memory_order_acquire));
 			}
 			const bool cssSettled = IsCssSettledForLauncherHandoff(curScene, onCssLiveFlag, cssExitingFlag, liveCssFrames);
-			const bool menuSettled = (g_sceneMgrThis >= 0x01000000u && curScene == "MenuButtonSequenceScene");
+			const bool menuSettled =
+				(g_sceneMgrThis >= 0x01000000u &&
+				 curScene == "MenuButtonSequenceScene" &&
+				 !g_pendingMenuSeqToCss.load(std::memory_order_acquire) &&
+				 !g_pendingMenuViewExit.load(std::memory_order_acquire));
 			const bool fgReadyForLauncherTransition =
 				!cssEntryTransitionGuarded &&
 				(curScene != "MeleeLocalSequenceScene") &&
@@ -3441,7 +3534,7 @@ namespace Smash4Online
 			}
 		}
 
-		// 1b. Poll BrawlOnlineCore (or harness test injection) for a completed matchmaking OR 2-4P room handover!
+		// 1b. Poll BrawlOnlineCore (or harness test injection) for a completed matchmaking OR 2-4P room match.
 		const bool canTakeHandover = (curState == State::Searching || curState == State::LocalCssIdle) && !g_pingCheckActive;
 		if (canTakeHandover && Rollback::HasBaseSnapshot())
 		{
@@ -3451,8 +3544,12 @@ namespace Smash4Online
 			bool skipStageStrike = false;
 			bool enableCharPick = false;
 			bool skipPingCheck = false;
+			bool canStartLiveRoomMatch = true;
 			{
 				std::lock_guard lk(g_mtx);
+				canStartLiveRoomMatch = CanStartRoomMatchOnCss(
+					g_inRoomSessionMode, g_onCssLive, g_cssSceneThis,
+					g_pendingReplaceSceneNameVa.load(std::memory_order_acquire) != 0u);
 				if (g_hasInjectedTestHandover)
 				{
 					ho = std::move(g_injectedTestHandover);
@@ -3467,7 +3564,7 @@ namespace Smash4Online
 					gotHandover = true;
 				}
 			}
-			if (!gotHandover && BrawlOnlineCore::IsAvailable())
+			if (!gotHandover && canStartLiveRoomMatch && BrawlOnlineCore::IsAvailable())
 				gotHandover = BrawlOnlineCore::TakeCompletedMatch(ho);
 
 			if (gotHandover)
@@ -3564,10 +3661,12 @@ namespace Smash4Online
 				const PreMatchOutcome pm = ExchangePreMatchPicks(ho, setup, gcMask, enforceTeamColors,
 					enableCharPick, skipPingCheck, skipStageStrike,
 					localNeedsRoomCharPick, &needRoomCharPick);
+				const bool preLockLocalCharPick = ShouldPreLockRoomCharPick(needRoomCharPick, localNeedsRoomCharPick);
 				if (needRoomCharPick)
 				{
 					enableCharPick = true;
-					cemuLog_log(LogType::Force, "[Smash4Online] Room Guest had no locked pick - routing to S4CP character pick instead of default Mario");
+					cemuLog_log(LogType::Force, "[Smash4Online] Room Guest had no locked pick - routing to S4CP character pick instead of default Mario (preLockLocal={})",
+						preLockLocalCharPick ? 1 : 0);
 				}
 				const bool practiceActiveOrStaged = NeedsPracticeExitToCss(
 					g_inPracticeQueue.load(std::memory_order_acquire),
@@ -3608,7 +3707,7 @@ namespace Smash4Online
 					if (needsCharPick)
 					{
 						exitPracticeToCss(coreIndex);
-						StartAfterPreMatch(ho, setup, enableCharPick, skipStageStrike);
+						StartAfterPreMatch(ho, setup, enableCharPick, skipStageStrike, preLockLocalCharPick);
 					}
 					else if (needsStrike && g_hasBuildMatchFromCss && g_hasStateStackReplaceTop)
 					{
@@ -3621,18 +3720,18 @@ namespace Smash4Online
 						}
 						else
 						{
-							StartAfterPreMatch(ho, setup, enableCharPick, skipStageStrike);
+							StartAfterPreMatch(ho, setup, enableCharPick, skipStageStrike, preLockLocalCharPick);
 						}
 					}
 					else
 					{
 						exitPracticeToCss(coreIndex);
-						StartAfterPreMatch(ho, setup, enableCharPick, skipStageStrike);
+						StartAfterPreMatch(ho, setup, enableCharPick, skipStageStrike, preLockLocalCharPick);
 					}
 				}
 				else
 				{
-					StartAfterPreMatch(ho, setup, enableCharPick, skipStageStrike);
+					StartAfterPreMatch(ho, setup, enableCharPick, skipStageStrike, preLockLocalCharPick);
 				}
 			}
 		}
@@ -4132,7 +4231,7 @@ namespace Smash4Online
 					std::lock_guard lk(g_mtx);
 					if (g_baseSnapshotSeqSceneThis >= 0x10000000u)
 						g_seqSceneThis = g_baseSnapshotSeqSceneThis;
-					if (g_baseSnapshotSceneMgrThis >= 0x10000000u)
+					if (g_baseSnapshotSceneMgrThis >= 0x01000000u)
 						g_sceneMgrThis = g_baseSnapshotSceneMgrThis;
 					g_cssSceneThis = g_baseSnapshotCssSceneThis;
 					g_onCssLive = false;

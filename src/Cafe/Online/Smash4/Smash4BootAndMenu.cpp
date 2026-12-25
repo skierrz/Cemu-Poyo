@@ -85,9 +85,21 @@ namespace Smash4Online::Detail
 		// Transition natively to MenuButtonSequenceScene's own exit state (0x029AD5C0),
 		// which waits for the view exit animation and cleanly runs popScene + header/footer/wallpaper destroy
 		// before handing off to MenuSequenceScene::executeTransition (0x02C881D4 -> mode 35 -> CSS).
-		if (g_pendingReplaceSceneNameVa.load(std::memory_order_acquire) == kVaMeleeLocalSeqSceneName &&
-		    g_hasMenuSeqTransition)
+		// Guard against re-entrantly re-writing 0x029AD5C0 while a menu exit to CSS is already in flight.
+		const bool pendingReplaceIsMeleeLocalSeq =
+			(g_pendingReplaceSceneNameVa.load(std::memory_order_acquire) == kVaMeleeLocalSeqSceneName);
+		if (pendingReplaceIsMeleeLocalSeq && g_hasMenuSeqTransition)
 		{
+			const bool pendingMenuSeqToCss =
+				g_pendingMenuSeqToCss.load(std::memory_order_acquire);
+			const bool pendingMenuViewExit =
+				g_pendingMenuViewExit.load(std::memory_order_acquire);
+			if (!ShouldStartMenuBtnSeqNativeExitToCss(
+			        true, true, pendingMenuSeqToCss, pendingMenuViewExit))
+			{
+				g_pendingReplaceSceneNameVa.store(0u, std::memory_order_release);
+				return PoyoBridge::GuestHookAction::RunOriginal;
+			}
 			const uint32_t menuBtnSeq = ctx.gpr[3];
 			if (menuBtnSeq >= 0x10000000u && memory_isAddressRangeAccessible(menuBtnSeq + 168u, 4))
 			{

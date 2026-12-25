@@ -9544,7 +9544,278 @@ namespace
 		BFG_CHECK(IsOnlineCssEntryTransitionGuarded(lc, 605u + kCssEntryTransitionGuardFrames, false, false, false));
 		BFG_CHECK(!IsOnlineCssEntryTransitionGuarded(lc, 605u + kCssEntryTransitionGuardFrames + 1u, false, false, false));
 
+		// 41d. INV-S2.2: Never re-arm MenuButtonSequenceScene native exit (0x029AD5C0) mid-exit.
+		BFG_CHECK(ShouldStartMenuBtnSeqNativeExitToCss(true, true, false, false));
+		BFG_CHECK(!ShouldStartMenuBtnSeqNativeExitToCss(false, true, false, false));
+		BFG_CHECK(!ShouldStartMenuBtnSeqNativeExitToCss(true, false, false, false));
+		BFG_CHECK(!ShouldStartMenuBtnSeqNativeExitToCss(true, true, true, false));
+		BFG_CHECK(!ShouldStartMenuBtnSeqNativeExitToCss(true, true, false, true));
+		BFG_CHECK(!ShouldStartMenuBtnSeqNativeExitToCss(true, true, true, true));
+		OnlineCssEntryLifecycle idleLc{};
+		BFG_CHECK(IsOnlineCssEntryTransitionGuarded(idleLc, 700u, false, true, false));
+		BFG_CHECK(IsOnlineCssEntryTransitionGuarded(idleLc, 700u, false, false, true));
+		BFG_CHECK(IsOnlineCssEntryTransitionGuarded(idleLc, 700u, true, false, false));
+
 		std::printf("  [PASS] Suite 41: #1651 CSS Re-enter mode=35 Generation Lifecycle Guard\n");
+	}
+
+	// Suite 42: Room Guest unlocked-start -> S4CP -> Stage Select symmetry (#132/#138)
+	// and Direct Guest BaseSnapshot quiescence / LaunchMelee scene transition (#134).
+	void TestRoomS4cpStageSelectAndDirectGuestLaunchMelee()
+	{
+		using namespace Smash4Online;
+
+		// 42a. #138 Room S4RM bestOf preservation across S4CP -> Stage Select.
+		BFG_CHECK(NormalizeRoomBestOf(0u) == 1u);
+		BFG_CHECK(NormalizeRoomBestOf(1u) == 1u);
+		BFG_CHECK(NormalizeRoomBestOf(2u) == 1u);
+		BFG_CHECK(NormalizeRoomBestOf(3u) == 3u);
+		BFG_CHECK(NormalizeRoomBestOf(5u) == 5u);
+		BFG_CHECK(NormalizeRoomBestOf(7u) == 7u);
+		BFG_CHECK(NormalizeRoomBestOf(9u) == 1u);
+
+		// RoomSnapshot rule sync is permitted ONLY while idling on Room CSS with no active match.
+		BFG_CHECK(CanSyncGuestRulesFromRoomSnapshot(MatchLifecyclePhase::Booting, false, false, false));
+		BFG_CHECK(CanSyncGuestRulesFromRoomSnapshot(MatchLifecyclePhase::CssInteractive, false, false, false));
+		BFG_CHECK(!CanSyncGuestRulesFromRoomSnapshot(MatchLifecyclePhase::CssInteractive, true, false, false));
+		BFG_CHECK(!CanSyncGuestRulesFromRoomSnapshot(MatchLifecyclePhase::CharPick, true, true, false));
+		BFG_CHECK(!CanSyncGuestRulesFromRoomSnapshot(MatchLifecyclePhase::CharPick, false, true, false));
+		BFG_CHECK(!CanSyncGuestRulesFromRoomSnapshot(MatchLifecyclePhase::StageStriking, true, false, true));
+		BFG_CHECK(!CanSyncGuestRulesFromRoomSnapshot(MatchLifecyclePhase::StageStriking, false, false, true));
+		BFG_CHECK(!CanSyncGuestRulesFromRoomSnapshot(MatchLifecyclePhase::LaunchingMatch, true, false, false));
+		BFG_CHECK(!CanSyncGuestRulesFromRoomSnapshot(MatchLifecyclePhase::InMatchActive, true, false, false));
+		BFG_CHECK(!CanSyncGuestRulesFromRoomSnapshot(MatchLifecyclePhase::MatchEndedPendingExit, true, false, false));
+		BFG_CHECK(!CanSyncGuestRulesFromRoomSnapshot(MatchLifecyclePhase::ReturningToCss, false, false, false));
+		BFG_CHECK(!CanSyncGuestRulesFromRoomSnapshot(MatchLifecyclePhase::Disabled, false, false, false));
+
+		// End-to-end asymmetric Host-locked / Guest-unlocked Room Bo5 (stageChoice=0, bestOf=5) -> S4CP -> Stage Select:
+		// Host sends S4RM bestOf=5; during 45s S4CP a stale RoomSnapshot with bestOf=0 arrives on Guest.
+		// Guest MUST NOT clobber bestOf back to 1, so BOTH peers enter turn-based Pick (anyonePicks=false)
+		// and Host's Smashville pick (stage=30) resolves cleanly on Guest with zero split-brain hang.
+		{
+			const uint8_t hostBestOf = NormalizeRoomBestOf(5u);
+			uint8_t guestBestOf = NormalizeRoomBestOf(5u); // applied from Host S4RM
+			const uint8_t staleSnapshotBestOf = 0u;
+			if (CanSyncGuestRulesFromRoomSnapshot(MatchLifecyclePhase::CharPick, true, true, false))
+				guestBestOf = NormalizeRoomBestOf(staleSnapshotBestOf);
+			BFG_CHECK(guestBestOf == 5u);
+			BFG_CHECK(hostBestOf == guestBestOf);
+
+			const bool hostGame1Anyone = (hostBestOf <= 1u);
+			const bool guestGame1Anyone = (guestBestOf <= 1u);
+			BFG_CHECK(!hostGame1Anyone && !guestGame1Anyone);
+
+			ForGloryOnline::CoreBackend::SetActive(true);
+			const std::vector<uint16_t> starters = { 1u, 2u, 20u, 29u, 30u };
+			const std::vector<uint16_t> cps = { 39u, 48u };
+
+			// Host (slot 0) enters Bo5 LoserPicks -> picks Smashville (30).
+			ForGloryOnline::CoreBackend::StageSetupBeginCustom(
+				0, hostBestOf, starters, cps, {}, 0u, false, hostGame1Anyone, true, true, false);
+			const auto hostView = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(hostView.active && !hostView.anyonePicks && hostView.freePickAllStages && hostView.myTurn);
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(30u));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupCurrent().decidedStage == 30u);
+			ForGloryOnline::CoreBackend::StageSetupEnd();
+
+			// Guest (slot 1) enters Bo5 LoserPicks -> receives Host's action (slot 0, stage 30) -> launches match!
+			ForGloryOnline::CoreBackend::StageSetupBeginCustom(
+				1, guestBestOf, starters, cps, {}, 0u, false, guestGame1Anyone, true, true, false);
+			const auto guestView = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(guestView.active && !guestView.anyonePicks && guestView.freePickAllStages && !guestView.myTurn);
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(0, 30u));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupCurrent().decidedStage == 30u);
+			ForGloryOnline::CoreBackend::StageSetupEnd();
+
+			// Free Play (bestOf=1, stageChoice=0): BOTH peers enter anyonePicks=true symmetrically.
+			const uint8_t freeBestOf = NormalizeRoomBestOf(0u);
+			BFG_CHECK(freeBestOf == 1u);
+			BFG_CHECK(freeBestOf <= 1u);
+			AnyonePicksCoordinator hostCoord;
+			AnyonePicksCoordinator guestCoord;
+			hostCoord.Reset(0u, 0x02u);
+			guestCoord.Reset(1u, 0x01u);
+			BFG_CHECK(guestCoord.SubmitLocalPick(30u, 0u));
+			std::array<AnyonePicksCoordinator::PickProposal, 4> proposals{};
+			proposals[1] = { true, 30u, 0u };
+			BFG_CHECK(hostCoord.ApplySimultaneousProposals(proposals));
+			BFG_CHECK(hostCoord.decided && hostCoord.decidedStage == 30u && hostCoord.pickedBySlot == 1u);
+			BFG_CHECK(guestCoord.ApplyHostDecision(0u, hostCoord.decidedStage, hostCoord.decidedForm, hostCoord.pickedBySlot));
+			BFG_CHECK(guestCoord.decided && guestCoord.decidedStage == 30u);
+		}
+
+		// Backward-compatible S4SS wire fallback: if a Guest in anyonePicksMode on freePickAllStages
+		// receives a Host turn-based decision (non-anyonePicks, non-decided, actionCount=1), adopt it.
+		{
+			uint8_t outStage = 0xFFu, outForm = 0u, outPickedBy = 0xFFu;
+			BFG_CHECK(TryAdoptHostTurnBasedPickInAnyonePicks(
+				true, true, 0u, 0u, 1u, 30u, 0u, 1u, outStage, outForm, outPickedBy));
+			BFG_CHECK(outStage == 30u && outForm == 1u && outPickedBy == 0u);
+
+			// Reject non-Host, missing action, invalid stage, already-anyonePicks, or non-freePickAllStages.
+			BFG_CHECK(!TryAdoptHostTurnBasedPickInAnyonePicks(
+				true, true, 1u, 0u, 1u, 30u, 1u, 0u, outStage, outForm, outPickedBy));
+			BFG_CHECK(!TryAdoptHostTurnBasedPickInAnyonePicks(
+				true, true, 0u, 0u, 0u, 30u, 0u, 0u, outStage, outForm, outPickedBy));
+			BFG_CHECK(!TryAdoptHostTurnBasedPickInAnyonePicks(
+				true, true, 0u, 0u, 1u, 0xFFu, 0u, 0u, outStage, outForm, outPickedBy));
+			BFG_CHECK(!TryAdoptHostTurnBasedPickInAnyonePicks(
+				true, true, 0u, kS4ssFlagAnyonePicks, 1u, 30u, 0u, 0u, outStage, outForm, outPickedBy));
+			BFG_CHECK(!TryAdoptHostTurnBasedPickInAnyonePicks(
+				true, false, 0u, 0u, 1u, 30u, 0u, 0u, outStage, outForm, outPickedBy));
+			BFG_CHECK(!TryAdoptHostTurnBasedPickInAnyonePicks(
+				false, true, 0u, 0u, 1u, 30u, 0u, 0u, outStage, outForm, outPickedBy));
+		}
+
+		// 42b. #132/#138 Room CSS live gate + Stage Select GameCube pad lock & unchosen hot-plug promotion.
+		{
+			BFG_CHECK(CanStartRoomMatchOnCss(false, false, 0u, true));
+			BFG_CHECK(!CanStartRoomMatchOnCss(true, false, 0u, false));
+			BFG_CHECK(!CanStartRoomMatchOnCss(true, false, 0x11500000u, false));
+			BFG_CHECK(!CanStartRoomMatchOnCss(true, true, 0u, false));
+			BFG_CHECK(!CanStartRoomMatchOnCss(true, true, 0x11500000u, true));
+			BFG_CHECK(CanStartRoomMatchOnCss(true, true, 0x11500000u, false));
+
+			// Untouched Room Guest (S4CP auto-lock) with connected physical GC port 0 (even with VPAD0 configured)
+			// must lock to GameCube port 0 instead of stale VPAD default.
+			const auto autoLockedGc = ResolveStageSelectPadLock(
+				false, LocalPadSource::Vpad, 0u, true, 0u, true, true);
+			BFG_CHECK(autoLockedGc.source == LocalPadSource::GameCube && autoLockedGc.gcPort == 0u);
+
+			const auto autoLockedGcPort2 = ResolveStageSelectPadLock(
+				false, LocalPadSource::Vpad, 0u, true, 2u, true, false);
+			BFG_CHECK(autoLockedGcPort2.source == LocalPadSource::GameCube && autoLockedGcPort2.gcPort == 2u);
+
+			// Explicit human VPAD choice is strictly preserved even if a physical GC adapter is plugged in.
+			const auto explicitVpad = ResolveStageSelectPadLock(
+				true, LocalPadSource::Vpad, 0u, true, 0u, true, false);
+			BFG_CHECK(explicitVpad.source == LocalPadSource::Vpad);
+
+			// Hot-plug / late-wake GC digital button promotes only when source was never explicitly chosen.
+			BFG_CHECK(ShouldPromoteUnchosenGcOnStageSelect(false, LocalPadSource::Vpad, true, GameCube::BTN_A));
+			BFG_CHECK(!ShouldPromoteUnchosenGcOnStageSelect(false, LocalPadSource::Vpad, true, 0u)); // stick drift ignored
+			BFG_CHECK(!ShouldPromoteUnchosenGcOnStageSelect(false, LocalPadSource::Vpad, false, GameCube::BTN_A));
+			BFG_CHECK(!ShouldPromoteUnchosenGcOnStageSelect(true, LocalPadSource::Vpad, true, GameCube::BTN_A));
+			BFG_CHECK(!ShouldPromoteUnchosenGcOnStageSelect(false, LocalPadSource::GameCube, true, GameCube::BTN_A));
+		}
+
+		// 42c. #134 Direct Guest BaseSnapshot quiescence gate & MainLoopSeam LaunchMelee transition selector.
+		{
+			BaseSnapshotCaptureQuiesceInput ok{};
+			ok.bootFrame = 130u;
+			ok.cssEnteredBootFrame = 100u;
+			ok.onCssLive = true;
+			ok.cssSceneThis = 0x11602000u;
+			ok.cssUpdateFrame = 25u;
+			ok.seqSceneThis = 0x115f0cc8u;
+			ok.sceneMgrThis = 0x0e2012b0u; // real USA v304 lower-MEM2 SceneManager address
+			ok.curScene = 0x11602000u;
+			ok.curIsExiting = 0u;
+			ok.enterCountdown = 0u;
+			ok.exitCountdown = 0u;
+			ok.transitionMode = 0u;
+			ok.replaceRequested = 0u;
+			ok.popRequested = 0u;
+			ok.replaceRootRequested = 0u;
+			ok.portraitMgrIdle = true;
+			ok.cssLayoutExitIdle = true;
+			BFG_CHECK(IsBaseSnapshotCaptureGuestStateQuiesced(ok));
+
+			// Reject every non-quiesced state that can wedge CharacterSelectBaseScene::isExitDone on restore.
+			{ auto q = ok; q.bootFrame = 129u; BFG_CHECK(!IsBaseSnapshotCaptureGuestStateQuiesced(q)); }
+			{ auto q = ok; q.onCssLive = false; BFG_CHECK(!IsBaseSnapshotCaptureGuestStateQuiesced(q)); }
+			{ auto q = ok; q.cssSceneThis = 0u; BFG_CHECK(!IsBaseSnapshotCaptureGuestStateQuiesced(q)); }
+			{ auto q = ok; q.cssUpdateFrame = 0u; BFG_CHECK(!IsBaseSnapshotCaptureGuestStateQuiesced(q)); }
+			{ auto q = ok; q.seqSceneThis = 0u; BFG_CHECK(!IsBaseSnapshotCaptureGuestStateQuiesced(q)); }
+			{ auto q = ok; q.sceneMgrThis = 0u; BFG_CHECK(!IsBaseSnapshotCaptureGuestStateQuiesced(q)); }
+			{ auto q = ok; q.curScene = 0x115f0cc8u; BFG_CHECK(!IsBaseSnapshotCaptureGuestStateQuiesced(q)); }
+			{ auto q = ok; q.curIsExiting = 1u; BFG_CHECK(!IsBaseSnapshotCaptureGuestStateQuiesced(q)); }
+			{ auto q = ok; q.enterCountdown = 2u; BFG_CHECK(!IsBaseSnapshotCaptureGuestStateQuiesced(q)); }
+			{ auto q = ok; q.exitCountdown = 1u; BFG_CHECK(!IsBaseSnapshotCaptureGuestStateQuiesced(q)); }
+			{ auto q = ok; q.transitionMode = 3u; BFG_CHECK(!IsBaseSnapshotCaptureGuestStateQuiesced(q)); }
+			{ auto q = ok; q.replaceRequested = 1u; BFG_CHECK(!IsBaseSnapshotCaptureGuestStateQuiesced(q)); }
+			{ auto q = ok; q.popRequested = 1u; BFG_CHECK(!IsBaseSnapshotCaptureGuestStateQuiesced(q)); }
+			{ auto q = ok; q.replaceRootRequested = 1u; BFG_CHECK(!IsBaseSnapshotCaptureGuestStateQuiesced(q)); }
+			{ auto q = ok; q.portraitMgrIdle = false; BFG_CHECK(!IsBaseSnapshotCaptureGuestStateQuiesced(q)); }
+			{ auto q = ok; q.cssLayoutExitIdle = false; BFG_CHECK(!IsBaseSnapshotCaptureGuestStateQuiesced(q)); }
+
+			// LaunchMelee transition action selector:
+			const uint32_t seq = 0x115f0cc8u;
+			const uint32_t mgr = 0x0e2012b0u;
+			const uint32_t css = 0x11602000u;
+			BFG_CHECK(ResolveLaunchMeleeTransitionAction(0u, mgr, css, 0u, true, true) ==
+			          LaunchMeleeTransitionAction::None);
+			BFG_CHECK(ResolveLaunchMeleeTransitionAction(seq, mgr, css, 0u, true, true) ==
+			          LaunchMeleeTransitionAction::PopTopAndRequestState3);
+			// Already on MeleeLocalSequenceScene -> NEVER self-pop!
+			BFG_CHECK(ResolveLaunchMeleeTransitionAction(seq, mgr, seq, 0u, true, true) ==
+			          LaunchMeleeTransitionAction::RequestState3Direct);
+			// Top scene already exiting -> NEVER double-pop!
+			BFG_CHECK(ResolveLaunchMeleeTransitionAction(seq, mgr, css, 1u, true, true) ==
+			          LaunchMeleeTransitionAction::RequestState3Direct);
+			// Missing seqMgr/curScene/hooks -> FallbackLaunchDirect.
+			BFG_CHECK(ResolveLaunchMeleeTransitionAction(seq, 0u, css, 0u, true, true) ==
+			          LaunchMeleeTransitionAction::FallbackLaunchDirect);
+			BFG_CHECK(ResolveLaunchMeleeTransitionAction(seq, mgr, 0u, 0u, true, true) ==
+			          LaunchMeleeTransitionAction::FallbackLaunchDirect);
+			BFG_CHECK(ResolveLaunchMeleeTransitionAction(seq, mgr, css, 0u, false, true) ==
+			          LaunchMeleeTransitionAction::FallbackLaunchDirect);
+			BFG_CHECK(ResolveLaunchMeleeTransitionAction(seq, mgr, css, 0u, true, false) ==
+			          LaunchMeleeTransitionAction::FallbackLaunchDirect);
+		}
+
+		// 42d. Room S4CP pre-lock truth table + immediate mutual-ACK advance when unlocked Guest locks.
+		{
+			// Room Guest unlocked (needRoomCharPick=true):
+			// Host (localNeedsRoomCharPick=false) pre-locks; Guest (localNeedsRoomCharPick=true) stays unlocked.
+			BFG_CHECK(ShouldPreLockRoomCharPick(true, false));
+			BFG_CHECK(!ShouldPreLockRoomCharPick(true, true));
+
+			// Ranked blind/counterpick (needRoomCharPick=false): neither side pre-locks.
+			BFG_CHECK(!ShouldPreLockRoomCharPick(false, false));
+			BFG_CHECK(!ShouldPreLockRoomCharPick(false, true));
+
+			// Room both locked (needRoomCharPick=false): neither side pre-locks (bypasses S4CP).
+			const bool bothLockedNeedCp = ResolveRoomCharPickNegotiation(true, 2u, false, false, true);
+			BFG_CHECK(!bothLockedNeedCp);
+			BFG_CHECK(!ShouldPreLockRoomCharPick(bothLockedNeedCp, false));
+			BFG_CHECK(!ShouldPreLockRoomCharPick(bothLockedNeedCp, true));
+
+			// End-to-end 1v1 Room S4CP pre-lock negotiation + mutual-ACK teardown drain:
+			// Host already picked (localNeeds=false), Guest unlocked (localNeeds=true).
+			const bool hostNeedCp = ResolveRoomCharPickNegotiation(true, 2u, false, true, true);
+			const bool guestNeedCp = ResolveRoomCharPickNegotiation(true, 2u, true, false, true);
+			BFG_CHECK(hostNeedCp && guestNeedCp);
+			BFG_CHECK(ShouldPreLockRoomCharPick(hostNeedCp, false));
+			BFG_CHECK(!ShouldPreLockRoomCharPick(guestNeedCp, true));
+
+			ForGloryOnline::Hygiene::MutualAckTeardownState hostTd{};
+			ForGloryOnline::Hygiene::MutualAckTeardownState guestTd{};
+			hostTd.Reset(0u, 0x02u);
+			guestTd.Reset(1u, 0x01u);
+
+			// Host immediately broadcasts pre-locked S4CP packet; Guest records Host lock & ACK mask.
+			guestTd.OnPeerTerminal(0u, 0u);
+			BFG_CHECK(guestTd.AllPeersReceived());
+			const uint8_t guestAckMask = guestTd.LocalAckMask();
+			BFG_CHECK((guestAckMask & 0x01u) != 0u && (guestAckMask & 0x02u) != 0u);
+
+			// The instant Guest locks in S4CP and sends its lock+ACK packet, Host completes immediately.
+			hostTd.OnPeerTerminal(1u, guestAckMask);
+			hostTd.Arm(1000ull);
+			BFG_CHECK(hostTd.AllPeersReceived());
+			BFG_CHECK(hostTd.AllPeersAckedUs());
+			BFG_CHECK(hostTd.ShouldSend(1000ull));
+			BFG_CHECK(hostTd.ShouldComplete(1000ull));
+
+			// Guest receives Host's final ACK burst and completes immediately as well.
+			guestTd.OnPeerTerminal(0u, hostTd.LocalAckMask());
+			guestTd.Arm(1005ull);
+			BFG_CHECK(guestTd.AllPeersAckedUs());
+			BFG_CHECK(guestTd.ShouldComplete(1005ull));
+		}
+
+		std::printf("  [PASS] Suite 42: #132/#138 Room S4CP->SSS Symmetry, GC Pad Lock, #134 LaunchMelee & S4CP Pre-Lock\n");
 	}
 } // namespace
 
@@ -9672,10 +9943,13 @@ int main()
 		std::printf("[40/41] TestV037L4PracticeCancelHandoffRaceStayPairedPingAndRoster...\n");
 		std::fflush(stdout);
 		TestV037L4PracticeCancelHandoffRaceStayPairedPingAndRoster();
-		std::printf("[41/41] TestV037CssReenterMode35GenerationGuard...\n");
+		std::printf("[41/42] TestV037CssReenterMode35GenerationGuard...\n");
 		std::fflush(stdout);
 		TestV037CssReenterMode35GenerationGuard();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 41 SUITES PASSED\n");
+		std::printf("[42/42] TestRoomS4cpStageSelectAndDirectGuestLaunchMelee...\n");
+		std::fflush(stdout);
+		TestRoomS4cpStageSelectAndDirectGuestLaunchMelee();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 42 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

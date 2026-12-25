@@ -15,6 +15,7 @@
 #include "Cafe/HW/MMU/MMU.h"
 #include "Cafe/IOSU/fsa/iosu_fsa.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
+#include "Cafe/OS/libs/coreinit/coreinit_IPC.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Scheduler.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Time.h"
@@ -922,6 +923,15 @@ namespace Rollback
 			const bool gpuWroteDuringDrain = TCL::Rollback_ConsumeFrameHasGpuGuestWrite();
 			g_prevRenderedHostMarker = 0;
 
+			// Quiesce any in-flight host IOSU async IPC and advance snapshot epoch so late
+			// pre-restore replies cannot write into rewound guest RAM or trip IPCDriver asserts.
+			const auto ipcQuiesce = coreinit::IPC_QuiesceForSnapshot(std::chrono::milliseconds(50), /*advanceEpoch=*/true);
+			if (!ipcQuiesce.quiesced)
+			{
+				cemuLog_log(LogType::Force, "[Rollback] Warning: RestoreToFrame IPC quiesce timed out after {:.2f} ms (inFlight={}, deliveries={}, epoch={})",
+					ipcQuiesce.waitedMs, ipcQuiesce.remainingInFlight, ipcQuiesce.remainingDeliveries, ipcQuiesce.newEpoch);
+			}
+
 			const uint64_t t0 = NowNs();
 			const FrameSnapshot& snap = g_history[targetIdx];
 			CowRestoreProfile cowProf{};
@@ -1513,6 +1523,19 @@ namespace Rollback
 		}
 
 		TCL::Rollback_WaitGpuIdle();
+		// Drain in-flight host IOSU async IPC (e.g. FSAIoThread / SaveStorage / nuscFileAsyncRequest)
+		// BEFORE capturing HLE and BaseSnapshot RAM so no mid-flight descriptor is baked into BaseSnapshot.
+		const auto ipcQuiesce = coreinit::IPC_QuiesceForSnapshot(std::chrono::milliseconds(2000), /*advanceEpoch=*/false);
+		if (!ipcQuiesce.quiesced)
+		{
+			cemuLog_log(LogType::Force, "[RollbackBase] Warning: CaptureBaseSnapshot IPC quiesce timed out after {:.2f} ms (inFlight={}, deliveries={})",
+				ipcQuiesce.waitedMs, ipcQuiesce.remainingInFlight, ipcQuiesce.remainingDeliveries);
+		}
+		else if (ipcQuiesce.waitedMs >= 0.5)
+		{
+			cemuLog_log(LogType::Force, "[RollbackBase] CaptureBaseSnapshot drained in-flight IOSU IPC in {:.2f} ms",
+				ipcQuiesce.waitedMs);
+		}
 		RollbackGameOpt::OnRollbackArmed();
 		if (PoyoBridge::IsEnabled())
 		{
@@ -1529,9 +1552,25 @@ namespace Rollback
 		g_baseHle.decStart = ppcMainThreadDECCycleStart;
 		g_baseHle.decValue = ppcMainThreadDECCycleValue;
 		g_baseHle.cyclesSince2000Timer = ppcCyclesSince2000TimerClock;
-		CaptureHleBlobs(g_baseHle);
 
-		const bool ok = g_baseRam.Capture(memory_base, CollectWritableSpans());
+		bool ok = false;
+		if (ipcQuiesce.quiesced)
+		{
+			// FSAIoThread has zero pending requests, so guarding both HLE and RAM capture
+			// cannot invert lock order with s_fsaRollbackMutex and keeps live listeners
+			// (e.g. /dev/fpd) from mutating IPC descriptors or run queues mid-capture.
+			coreinit::IPC_ScopedRamSnapshotBarrier ipcRamBarrier;
+			CaptureHleBlobs(g_baseHle);
+			ok = g_baseRam.Capture(memory_base, CollectWritableSpans());
+		}
+		else
+		{
+			// On quiesce timeout, capture HLE before arming the RAM barrier so an in-flight
+			// FSAIoThread holding s_fsaRollbackMutex cannot deadlock against Rollback_CaptureState.
+			CaptureHleBlobs(g_baseHle);
+			coreinit::IPC_ScopedRamSnapshotBarrier ipcRamBarrier;
+			ok = g_baseRam.Capture(memory_base, CollectWritableSpans());
+		}
 		if (!wasActive)
 		{
 			PPCTimer_syncFromVirtualCycles(g_virtualCycles.load(std::memory_order_acquire));
@@ -1581,6 +1620,21 @@ namespace Rollback
 		TCL::Rollback_WaitGpuIdle(true);
 		g_prevRenderedHostMarker = 0;
 
+		// Drain in-flight host IOSU async IPC and advance the IPC snapshot epoch BEFORE
+		// rewinding guest RAM so late pre-restore responses cannot race g_baseRam.Restore()
+		// or trip IPCDriver_HandleResponse on descriptors rewound to IsAllocated=0.
+		const auto ipcQuiesce = coreinit::IPC_QuiesceForSnapshot(std::chrono::milliseconds(2000), /*advanceEpoch=*/true);
+		if (!ipcQuiesce.quiesced)
+		{
+			cemuLog_log(LogType::Force, "[RollbackBase] Warning: RestoreBaseSnapshot IPC quiesce timed out after {:.2f} ms (inFlight={}, deliveries={}, epoch={})",
+				ipcQuiesce.waitedMs, ipcQuiesce.remainingInFlight, ipcQuiesce.remainingDeliveries, ipcQuiesce.newEpoch);
+		}
+		else if (ipcQuiesce.waitedMs >= 0.5)
+		{
+			cemuLog_log(LogType::Force, "[RollbackBase] RestoreBaseSnapshot drained in-flight IOSU IPC in {:.2f} ms (epoch={})",
+				ipcQuiesce.waitedMs, ipcQuiesce.newEpoch);
+		}
+
 		size_t restoredPages = 0;
 		size_t zeroedPages = 0;
 		if (!g_baseRam.Restore(memory_base, &restoredPages, &zeroedPages))
@@ -1610,6 +1664,7 @@ namespace Rollback
 	{
 		NotifyHostAudioTransitionFade();
 		TCL::Rollback_WaitGpuIdle();
+		coreinit::IPC_QuiesceForSnapshot(std::chrono::milliseconds(2000), /*advanceEpoch=*/false);
 		RollbackGameOpt::OnRollbackArmed();
 		if (PoyoBridge::IsEnabled())
 		{
@@ -1745,6 +1800,7 @@ namespace Rollback
 			if (auto w = InputManager::instance().get_wpad_controller(i))
 				w->stop_rumble();
 		TCL::Rollback_WaitGpuIdle(true);
+		coreinit::IPC_QuiesceForSnapshot(std::chrono::milliseconds(500), /*advanceEpoch=*/false);
 		g_prevRenderedHostMarker = 0;
 		g_gameplayLocalMatch = false;
 		g_gameplayLocalJustEngaged = false;
@@ -2104,6 +2160,7 @@ namespace Rollback
 					return;
 				// Freeze GPU & precompile, arm 4KiB hot-shadow CoW, and run BrawlOnline/GekkoNet handshake!
 				TCL::Rollback_WaitGpuIdle();
+				coreinit::IPC_QuiesceForSnapshot(std::chrono::milliseconds(2000), /*advanceEpoch=*/false);
 				if (PoyoBridge::IsEnabled())
 					PoyoBridge::WaitForPrecompile();
 				if (g_cow.Init(memory_base, CollectWritableSpans()) == 0)
@@ -2161,6 +2218,7 @@ namespace Rollback
 				g_active.store(true, std::memory_order_seq_cst);
 
 				TCL::Rollback_WaitGpuIdle();
+				coreinit::IPC_QuiesceForSnapshot(std::chrono::milliseconds(2000), /*advanceEpoch=*/false);
 				coreinit::SetSingleThreadSchedulerBypass(!coreinit::__CemuIsMulticoreMode());
 				if (PoyoBridge::IsEnabled())
 					PoyoBridge::WaitForPrecompile();

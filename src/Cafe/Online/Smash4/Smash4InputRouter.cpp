@@ -2044,17 +2044,44 @@ namespace Smash4Online
 			: g_activeLocalGcPort.load(std::memory_order_acquire));
 		if (inStageStrike)
 		{
-			const LocalPadSource lockedSrc = static_cast<LocalPadSource>(g_sssLockedPadSource.load(std::memory_order_acquire));
+			LocalPadSource lockedSrc = static_cast<LocalPadSource>(g_sssLockedPadSource.load(std::memory_order_acquire));
 			if (lockedSrc != LocalPadSource::GameCube)
 			{
-				// Locked to VPAD or KPAD during StageSelectScene: neutralize ALL GC ports so zero
-				// GC stick drift or secondary plugs can fight over the local cursor.
-				for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
+				const bool explicitlyChosen = g_localSourceExplicitlyChosen.load(std::memory_order_acquire);
+				int promotedPort = -1;
+				if (!explicitlyChosen)
 				{
-					if (ports[p].IsConnected())
-						ports[p] = GameCube::PadStatus::Neutral(ports[p].type, ports[p].rumblePower);
+					for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
+					{
+						if (ShouldPromoteUnchosenGcOnStageSelect(
+								explicitlyChosen, lockedSrc, ports[p].IsConnected(), ports[p].buttons))
+						{
+							promotedPort = p;
+							break;
+						}
+					}
 				}
-				return;
+				if (promotedPort >= 0)
+				{
+					g_localSourceExplicitlyChosen.store(true, std::memory_order_release);
+					g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::GameCube), std::memory_order_release);
+					g_activeLocalGcPort.store(static_cast<uint32_t>(promotedPort), std::memory_order_release);
+					g_sssLockedPadSource.store(static_cast<uint8_t>(LocalPadSource::GameCube), std::memory_order_release);
+					g_sssLockedGcPort.store(static_cast<uint32_t>(promotedPort), std::memory_order_release);
+					activePort = promotedPort;
+					lockedSrc = LocalPadSource::GameCube;
+				}
+				else
+				{
+					// Locked to VPAD or KPAD during StageSelectScene: neutralize ALL GC ports so zero
+					// GC stick drift or secondary plugs can fight over the local cursor.
+					for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
+					{
+						if (ports[p].IsConnected())
+							ports[p] = GameCube::PadStatus::Neutral(ports[p].type, ports[p].rumblePower);
+					}
+					return;
+				}
 			}
 			// Locked to GameCube: NEVER switch activePort unless the locked port was physically unplugged.
 			if (activePort < 0 || activePort >= static_cast<int>(GameCube::kNumPorts) || !ports[activePort].IsConnected())

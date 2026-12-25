@@ -265,7 +265,16 @@ namespace Smash4Online::Detail
 			const uint32_t seqMgr = (sceneThis >= 0x10000000u && memory_isAddressRangeAccessible(sceneThis, 4))
 				? ReadBE32(sceneThis)
 				: 0u;
-			const uint32_t readyBannerPtr = (cssThis >= 0x10000000u && memory_isAddressRangeAccessible(cssThis + 468u, 4))
+			const uint32_t curScene = (seqMgr >= 0x01000000u && memory_isAddressRangeAccessible(seqMgr + 0x44u, 4))
+				? ReadBE32(seqMgr + 0x44u)
+				: 0u;
+			const uint8_t curIsExiting = (curScene >= 0x10000000u && memory_isAddressRangeAccessible(curScene + 0x51u, 1))
+				? ReadU8(curScene + 0x51u)
+				: 0u;
+			const bool cssIsLiveTop = (cssThis >= 0x10000000u) &&
+			                          (curScene == 0u || curScene == cssThis) &&
+			                          (curIsExiting == 0u);
+			const uint32_t readyBannerPtr = (cssIsLiveTop && memory_isAddressRangeAccessible(cssThis + 468u, 4))
 				? ReadBE32(cssThis + 468u)
 				: 0u;
 			const bool readyBannerAccessible = (readyBannerPtr >= 0x10000000u && memory_isAddressRangeAccessible(readyBannerPtr, 0x30u));
@@ -504,27 +513,40 @@ namespace Smash4Online::Detail
 			return PoyoBridge::GuestHookAction::RunOriginal;
 
 		const uint32_t seqMgr = memory_isAddressRangeAccessible(sceneThis, 4) ? ReadBE32(sceneThis) : 0u;
+		const bool seqMgrOk = (seqMgr >= 0x01000000u && memory_isAddressRangeAccessible(seqMgr, 0x15Cu));
+		const uint32_t curScene = seqMgrOk ? ReadBE32(seqMgr + 0x44u) : 0u;
+		const uint8_t curIsExiting = (curScene >= 0x10000000u && memory_isAddressRangeAccessible(curScene + 0x51u, 1))
+			? ReadU8(curScene + 0x51u)
+			: 0u;
+		const uint32_t enterCnt = seqMgrOk ? ReadBE32(seqMgr + 0x124u) : 0u;
+		const uint32_t exitCnt = seqMgrOk ? ReadBE32(seqMgr + 0x128u) : 0u;
+		const uint32_t transMode = seqMgrOk ? ReadBE32(seqMgr + 0x12Cu) : 0u;
+		const LaunchMeleeTransitionAction launchAction = ResolveLaunchMeleeTransitionAction(
+			sceneThis, seqMgrOk ? seqMgr : 0u, curScene, curIsExiting, g_hasPopScene, g_hasStateStackReplaceTop);
 		const uint32_t savedR3 = ctx.gpr[3];
 		const uint32_t savedR4 = ctx.gpr[4];
 		InjectPreBuildMatchSetup(setupCopy);
 		PoyoBridge::CallGuest(ctx, kVaBuildMatchFromCss, sceneThis);
-		if (seqMgr >= 0x01000000u && memory_isAddressRangeAccessible(seqMgr, 0x48u) && g_hasPopScene && g_hasStateStackReplaceTop)
+		if (launchAction == LaunchMeleeTransitionAction::PopTopAndRequestState3 ||
+		    launchAction == LaunchMeleeTransitionAction::RequestState3Direct)
 		{
-			// Pop CharacterSelectNormalScene cleanly so it is NOT left as a zombie underneath MeleeScene.
-			// Replace MeleeLocalSequenceScene's state stack top (1=CSS -> 3=LaunchMelee); once CSS finishes
-			// popping, MeleeLocalSequenceScene::EnterState(3) invokes LaunchMelee (0x0217721C), HookLaunchMelee
-			// applies ApplyPostBuildMatchSetup once, and exiting MeleeScene transitions natively via
-			// State 3 -> State 5 (State5_ReturnToCSS) -> State 1 (PushCSS) with a brand-new CSS instance.
-			cemuLog_log(LogType::Force, "[Smash4Online] MainLoopSeam: popping CSS & entering MeleeLocalSequenceScene state 3 (seq=0x{:08x} mgr=0x{:08x})",
-				sceneThis, seqMgr);
+			// Pop CharacterSelectNormalScene cleanly when it is the active non-exiting top scene;
+			// clear any queued states and replace MeleeLocalSequenceScene's state stack top (1=CSS -> 3=LaunchMelee)
+			// so MeleeLocalSequenceScene::EnterState(3) invokes LaunchMelee (0x0217721C) once the pop completes.
+			cemuLog_log(LogType::Force, "[Smash4Online] MainLoopSeam: launching MeleeLocalSequenceScene state 3 (seq=0x{:08x} mgr=0x{:08x} cur=0x{:08x} exit={} ent={} ext={} mode={} action={})",
+				sceneThis, seqMgr, curScene, static_cast<unsigned>(curIsExiting),
+				enterCnt, exitCnt, transMode, static_cast<unsigned>(launchAction));
+			if (g_hasStateQueueClear)
+				PoyoBridge::CallGuest(ctx, kVaStateQueueClear, sceneThis + 0x8Cu);
 			g_awaitingEnterState3.store(true, std::memory_order_release);
-			PoyoBridge::CallGuest(ctx, kVaSceneManagerPopScene, seqMgr);
+			if (launchAction == LaunchMeleeTransitionAction::PopTopAndRequestState3)
+				PoyoBridge::CallGuest(ctx, kVaSceneManagerPopScene, seqMgr);
 			PoyoBridge::CallGuest(ctx, kVaStateMachineRequestState, sceneThis + 0xA0u, 3u);
 		}
-		else
+		else if (launchAction == LaunchMeleeTransitionAction::FallbackLaunchDirect)
 		{
-			cemuLog_log(LogType::Force, "[Smash4Online] MainLoopSeam: fallback launching MeleeScene directly (this=0x{:08x})",
-				sceneThis);
+			cemuLog_log(LogType::Force, "[Smash4Online] MainLoopSeam: fallback launching MeleeScene directly (this=0x{:08x} mgr=0x{:08x} cur=0x{:08x})",
+				sceneThis, seqMgr, curScene);
 			ApplyPostBuildMatchSetup(setupCopy);
 			PoyoBridge::CallGuest(ctx, kVaLaunchMelee, sceneThis);
 		}

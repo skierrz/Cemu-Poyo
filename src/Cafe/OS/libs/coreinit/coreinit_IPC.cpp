@@ -14,6 +14,8 @@
 namespace coreinit
 {
 	static constexpr inline size_t IPC_NUM_RESOURCE_BUFFERS = 0x30;
+	static_assert(IPC_QUIESCE_CORE_COUNT == Espresso::CORE_COUNT);
+	static_assert(IPC_QUIESCE_NUM_SLOTS == IPC_NUM_RESOURCE_BUFFERS);
 	
 	struct IPCResourceBuffer
 	{
@@ -224,15 +226,39 @@ namespace coreinit
 	static std::unordered_set<IOSDevHandle> s_fsaHandles;
 	static std::unordered_map<IOSDevHandle, std::string> s_handlePaths;
 	static uint32 s_pendingOpenClose{0};
-	static uint32 s_activeReplyDeliveries{0}; // replies already being delivered to coreinit
 	static std::atomic_bool s_ipcShutdown{false};
+	static IPCQuiesceCoordinator s_ipcQuiesce;
 
-	static void IPCSubmitFromKernel(uint32 coreIndex, IPCCommandBody* command)
+	static bool IPCCommandToSlotIndex(IPCDriver& ipcDriver, const IPCCommandBody* command, size_t& outSlotIndex)
+	{
+		const IPCResourceBuffer* base = ipcDriver.resourceBuffers.GetPtr();
+		if (!base || !command)
+			return false;
+		const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(base);
+		const uintptr_t cmdAddr = reinterpret_cast<uintptr_t>(command);
+		const uintptr_t endAddr = baseAddr + IPC_NUM_RESOURCE_BUFFERS * sizeof(IPCResourceBuffer);
+		if (cmdAddr < baseAddr || cmdAddr >= endAddr)
+			return false;
+		const uintptr_t offset = cmdAddr - baseAddr;
+		if ((offset % sizeof(IPCResourceBuffer)) != 0)
+			return false;
+		outSlotIndex = static_cast<size_t>(offset / sizeof(IPCResourceBuffer));
+		return true;
+	}
+
+	static void IPCSubmitFromKernel(uint32 coreIndex, IPCCommandBody* command, bool isLongLivedListener = false)
 	{
 		if (command->cmdId == IPCCommandId::IOS_OPEN || command->cmdId == IPCCommandId::IOS_CLOSE)
 		{
 			std::lock_guard lock(s_ipcKernelLock);
 			++s_pendingOpenClose;
+		}
+		if (coreIndex < Espresso::CORE_COUNT)
+		{
+			IPCDriver& ipcDriver = IPCDriver_GetByCore(coreIndex);
+			size_t slotIndex = 0;
+			if (IPCCommandToSlotIndex(ipcDriver, command, slotIndex))
+				s_ipcQuiesce.OnSubmit(coreIndex, slotIndex, isLongLivedListener);
 		}
 		iosu::kernel::IPCSubmitFromCOS(coreIndex, command);
 	}
@@ -267,7 +293,15 @@ namespace coreinit
 				cemu_assert_unimplemented();
 				break;
 			}
-			IPCSubmitFromKernel(ipcDriver.coreIndex, &res->resourcePtr->commandBody);
+			bool isLongLivedListener = false;
+			if (res->asyncResultFunc != nullptr || res->asyncMsgQueue != nullptr)
+			{
+				std::lock_guard lock(s_ipcKernelLock);
+				const IOSDevHandle dh = res->resourcePtr->commandBody.devHandle.value();
+				if (auto it = s_handlePaths.find(dh); it != s_handlePaths.end() && it->second == "/dev/fpd")
+					isLongLivedListener = true;
+			}
+			IPCSubmitFromKernel(ipcDriver.coreIndex, &res->resourcePtr->commandBody, isLongLivedListener);
 		}
 		ipcDriver.state = IPCDriverState::READY;
 	}
@@ -324,10 +358,18 @@ namespace coreinit
 
 	void IPCDriver_HandleResponse(IPCDriver& ipcDriver, IPCCommandBody* res, uint32 ppcCoreIndex)
 	{
-		size_t index = (IPCResourceBuffer*)res - ipcDriver.resourceBuffers.GetPtr();
-		cemu_assert(index < IPC_NUM_RESOURCE_BUFFERS);
+		size_t index = 0;
+		const bool validSlot = IPCCommandToSlotIndex(ipcDriver, res, index);
+		cemu_assert(validSlot && index < IPC_NUM_RESOURCE_BUFFERS);
 		IPCResourceBufferDescriptor* descriptor = ipcDriver.resBufferDescriptor + index;
-		cemu_assert(descriptor->IsAllocated != 0);
+		if (descriptor->IsAllocated == 0)
+		{
+			// Defense-in-depth: never trigger __debugbreak() (0x80000003) if a late reply
+			// arrives for a descriptor whose guest RAM state was rewound by a snapshot restore.
+			cemuLog_log(LogType::Force, "[IPC] Dropping stale response on core {} slot {} (IsAllocated=0, epoch={})",
+				ppcCoreIndex, index, s_ipcQuiesce.GetSnapshotEpoch());
+			return;
+		}
 		if (descriptor->asyncMsgQueue != nullptr)
 		{
 			OSMessage msg;
@@ -369,37 +411,82 @@ namespace coreinit
 	void IPCDriver_NotifyResponses(uint32 ppcCoreIndex, IPCCommandBody** responseArray, uint32 numResponses)
 	{
 		cemu_assert(numResponses < 11);
-		std::unique_lock lock(s_ipcKernelLock);
-		for (uint32 i = 0; i < numResponses; i++)
 		{
-			const auto& response = *responseArray[i];
-			if (response.cmdId == IPCCommandId::IOS_OPEN || response.cmdId == IPCCommandId::IOS_CLOSE)
+			std::lock_guard lock(s_ipcKernelLock);
+			for (uint32 i = 0; i < numResponses; i++)
 			{
-				cemu_assert(s_pendingOpenClose != 0);
-				--s_pendingOpenClose;
-				if (!IOS_ResultIsError((IOS_ERROR)response.result.value()))
+				const auto& response = *responseArray[i];
+				if (response.cmdId == IPCCommandId::IOS_OPEN || response.cmdId == IPCCommandId::IOS_CLOSE)
 				{
-					if (response.cmdId == IPCCommandId::IOS_OPEN)
-						s_openIOSHandles.push_back(response.result);
-					else
-						std::erase(s_openIOSHandles, response.devHandle.value());
+					cemu_assert(s_pendingOpenClose != 0);
+					--s_pendingOpenClose;
+					if (!IOS_ResultIsError((IOS_ERROR)response.result.value()))
+					{
+						if (response.cmdId == IPCCommandId::IOS_OPEN)
+							s_openIOSHandles.push_back(response.result);
+						else
+							std::erase(s_openIOSHandles, response.devHandle.value());
+					}
 				}
 			}
+			if (s_ipcShutdown.load())
+				return;
 		}
-		if (s_ipcShutdown.load())
-			return;
-		++s_activeReplyDeliveries;
-		// reply delivery acquires the scheduler lock, so release the IPC lock first
-		lock.unlock();
 
 		IPCDriver& ipcDriver = IPCDriver_GetByCore(ppcCoreIndex);
-		ipcDriver.kernelSharedArea.numAvailableResponses = numResponses;
+		size_t slotIndices[11]{};
 		for (uint32 i = 0; i < numResponses; i++)
-			ipcDriver.kernelSharedArea.responseArray[i] = responseArray[i];
+		{
+			size_t slotIdx = IPC_NUM_RESOURCE_BUFFERS;
+			IPCCommandToSlotIndex(ipcDriver, responseArray[i], slotIdx);
+			slotIndices[i] = slotIdx;
+		}
+
+		uint32 liveIndices[11]{};
+		uint32 numLive = 0;
+		uint32 droppedStale = 0;
+		// Filter stale pre-restore replies and wait for any active RAM snapshot capture barrier.
+		// Reply delivery acquires the scheduler lock, so s_ipcKernelLock and s_ipcQuiesce are not held across it.
+		s_ipcQuiesce.PrepareReplyDelivery(ppcCoreIndex, slotIndices, numResponses, liveIndices, numLive, droppedStale);
+		if (droppedStale > 0)
+		{
+			cemuLog_log(LogType::Force, "[IPC] Dropped {} stale IOSU response(s) on core {} (epoch={})",
+				droppedStale, ppcCoreIndex, s_ipcQuiesce.GetSnapshotEpoch());
+		}
+		if (numLive == 0)
+			return;
+
+		ipcDriver.kernelSharedArea.numAvailableResponses = numLive;
+		for (uint32 i = 0; i < numLive; i++)
+			ipcDriver.kernelSharedArea.responseArray[i] = responseArray[liveIndices[i]];
 		IPCDriver_KernelCallback(ipcDriver);
 
-		lock.lock();
-		--s_activeReplyDeliveries;
+		s_ipcQuiesce.FinishReplyDelivery();
+	}
+
+	IPCQuiesceResult IPC_QuiesceForSnapshot(std::chrono::milliseconds timeout, bool advanceEpoch)
+	{
+		return s_ipcQuiesce.QuiesceForSnapshot(timeout, advanceEpoch);
+	}
+
+	bool IPC_BeginRamSnapshotBarrier(std::chrono::milliseconds timeout)
+	{
+		return s_ipcQuiesce.BeginRamSnapshotBarrier(timeout);
+	}
+
+	void IPC_EndRamSnapshotBarrier()
+	{
+		s_ipcQuiesce.EndRamSnapshotBarrier();
+	}
+
+	IPCQuiesceStats IPC_GetQuiesceStats()
+	{
+		return s_ipcQuiesce.GetStats();
+	}
+
+	uint64_t IPC_GetSnapshotEpoch()
+	{
+		return s_ipcQuiesce.GetSnapshotEpoch();
 	}
 
 	// closes all IOS handles after PPC execution has stopped
@@ -407,12 +494,17 @@ namespace coreinit
 	void IPCCloseAllHandles()
 	{
 		cemu_assert_debug(!OSIsSchedulerActive());
+		{
+			std::lock_guard lock(s_ipcKernelLock);
+			// stop delivering replies to coreinit, but keep updating the handle list
+			s_ipcShutdown.store(true);
+		}
+		s_ipcQuiesce.SetShutdown(true);
+		// wait for any coreinit reply delivery already in progress
+		s_ipcQuiesce.WaitForActiveDeliveriesToDrain();
 		std::unique_lock lock(s_ipcKernelLock);
-		// stop delivering replies to coreinit, but keep updating the handle list
-		s_ipcShutdown.store(true);
-		// wait for Open/Close replies and any coreinit reply delivery already in progress
-		// other requests may need Close to cancel them
-		while (s_pendingOpenClose != 0 || s_activeReplyDeliveries != 0)
+		// wait for Open/Close replies; other requests may need Close to cancel them
+		while (s_pendingOpenClose != 0)
 		{
 			lock.unlock();
 			std::this_thread::yield();
@@ -534,6 +626,7 @@ namespace coreinit
 		{
 			std::lock_guard lock(s_ipcKernelLock);
 			s_fsaHandles.erase(devHandle);
+			s_handlePaths.erase(devHandle);
 		}
 		return r;
 	}
@@ -614,10 +707,13 @@ namespace coreinit
 	{
 		{
 			std::lock_guard lock(s_ipcKernelLock);
-			cemu_assert(s_pendingOpenClose == 0 && s_activeReplyDeliveries == 0);
+			cemu_assert(s_pendingOpenClose == 0 && s_ipcQuiesce.GetStats().activeReplyDeliveries == 0);
 			s_openIOSHandles.clear();
+			s_fsaHandles.clear();
+			s_handlePaths.clear();
 			s_ipcShutdown.store(false);
 		}
+		s_ipcQuiesce.Reset();
 		for (uint32 i = 0; i < Espresso::CORE_COUNT; i++)
 		{
 			IPCDriver_InitForCore(i);

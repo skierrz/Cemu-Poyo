@@ -799,11 +799,11 @@ namespace Smash4Online::Detail
 	bool PumpS4ssSocket() noexcept;
 	void SendS4cpPacket() noexcept;
 	void StartRankedCharPick(const BrawlOnlineCore::MatchHandover& ho, const MatchSetup& setup,
-	                         int winnerSlot, bool skipStageStrike) noexcept;
+	                         int winnerSlot, bool skipStageStrike, bool preLockLocal = false) noexcept;
 	void StartPairedRematchCss(const BrawlOnlineCore::MatchHandover& ho, const MatchSetup& prevSetup) noexcept;
 	void DisconnectPairedRematch(bool sendPacket, const std::string& notice) noexcept;
 	void StartAfterPreMatch(const BrawlOnlineCore::MatchHandover& ho, const MatchSetup& setup,
-	                        bool enableCharPick, bool skipStageStrike) noexcept;
+	                        bool enableCharPick, bool skipStageStrike, bool preLockLocal = false) noexcept;
 	void PumpS4pgSocket() noexcept;
 	void PumpS4cpSocket() noexcept;
 	PreMatchOutcome ExchangePreMatchPicks(const BrawlOnlineCore::MatchHandover& ho, MatchSetup& setup, uint8_t& gcSlotMaskOut,

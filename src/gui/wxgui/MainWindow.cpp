@@ -440,6 +440,13 @@ wxString MainWindow::GetInitialWindowTitle()
 
 void MainWindow::OnClose(wxCloseEvent& event)
 {
+	if (m_isClosing)
+	{
+		event.Skip();
+		return;
+	}
+	m_isClosing = true;
+
 	Rollback::PrepareShutdownBeforeTitleStop();
 
 	if (m_debugger_window)

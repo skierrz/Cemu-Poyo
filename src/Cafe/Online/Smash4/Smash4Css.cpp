@@ -475,6 +475,10 @@ namespace Smash4Online::Detail
 		BrawlOnlineCore::RoomTeamsMode optTeams = BrawlOnlineCore::RoomTeamsMode::Ffa;
 		bool hasOptVis = false;
 		BrawlOnlineCore::RoomVisibility optVis = BrawlOnlineCore::RoomVisibility::Public;
+		bool roomCpActive = false;
+		bool roomCpMyLock = false;
+		std::string roomCpPeerName;
+		int roomCpSecs = 0;
 		{
 			std::lock_guard lk(g_mtx);
 			if (!g_onlineCssSession)
@@ -488,6 +492,15 @@ namespace Smash4Online::Detail
 			optTeams = g_roomOptTeamsMode;
 			hasOptVis = g_roomOptHasVis;
 			optVis = g_roomOptVisibility;
+			roomCpActive = g_charPickActive;
+			roomCpMyLock = g_charPickMyLocked;
+			roomCpPeerName = g_charPickPeerName;
+			if (roomCpActive)
+			{
+				const auto rem = std::chrono::duration_cast<std::chrono::seconds>(
+					g_charPickDeadline - std::chrono::steady_clock::now()).count();
+				roomCpSecs = static_cast<int>(std::clamp<long long>(rem, 0, 45));
+			}
 			if (!g_onlineCssTransientError.empty() && std::chrono::steady_clock::now() < g_onlineCssErrorUntil)
 				transientErr = g_onlineCssTransientError;
 		}
@@ -528,11 +541,29 @@ namespace Smash4Online::Detail
 				roomRuleTitle = "Joining...";
 
 			publishedHeaderLine1 = roomRuleTitle;
-			publishedHeaderLine2 = visStr;
+			publishedHeaderLine2 = roomCpActive
+				? ("Pick Fighter (" + std::to_string(roomCpSecs) + "s)")
+				: std::string(visStr);
 
-			const std::string subLabel = !transientErr.empty()
-				? transientErr
-				: (roomReady ? "READY - B/Z TO CANCEL" : "PRESS START TO READY");
+			std::string subLabel;
+			if (!transientErr.empty())
+			{
+				subLabel = transientErr;
+			}
+			else if (roomCpActive)
+			{
+				char cbuf[128]{};
+				if (roomCpMyLock)
+					std::snprintf(cbuf, sizeof(cbuf), "LOCKED - Waiting on %s (%ds)",
+						roomCpPeerName.empty() ? "opponent" : roomCpPeerName.c_str(), roomCpSecs);
+				else
+					std::snprintf(cbuf, sizeof(cbuf), "PICK FIGHTER - PRESS START (%ds)", roomCpSecs);
+				subLabel = cbuf;
+			}
+			else
+			{
+				subLabel = roomReady ? "READY - B/Z TO CANCEL" : "PRESS START TO READY";
+			}
 
 			// Verified live CSS Lumen bindings (re-queried every frame at 0x02892064!):
 			// - MmelChara_36 / 38 -> btn_02 (left red pill: FFA/Teams/Rainbow/Random)
@@ -546,8 +577,8 @@ namespace Smash4Online::Detail
 			if (cssChromePlan.useNativeBtn08)
 			{
 				SetMsbtOverride("MmelRule_3", roomRuleTitle);
-				SetMsbtOverride("MmelChara_9", visStr);
-				SetMsbtOverride("MmelChara_10", visStr);
+				SetMsbtOverride("MmelChara_9", publishedHeaderLine2);
+				SetMsbtOverride("MmelChara_10", publishedHeaderLine2);
 			}
 			else
 			{
@@ -2721,7 +2752,8 @@ namespace Smash4Online::Detail
 						g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 						g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 						g_roomLocalReady = false;
-						g_onlineCssLock = false;
+						if (!g_charPickActive)
+							g_onlineCssLock = false;
 						g_panelTexts.fill({});
 						g_cssLastPanelOccMask = 0xFFu;
 						if (oldLocalSlot >= 0 && oldLocalSlot < 4)

@@ -712,6 +712,35 @@ namespace Smash4Online::Detail
 							static_cast<unsigned>(decForm), static_cast<int>(pickedBy) + 1);
 					}
 				}
+				else
+				{
+					uint8_t fbStage = 0xFFu;
+					uint8_t fbForm = 0u;
+					uint8_t fbPickedBy = 0u;
+					if (TryAdoptHostTurnBasedPickInAnyonePicks(
+							anyonePicksMode, cur.freePickAllStages,
+							rx.actorSlot, rx.flags, rx.actionCount,
+							rx.actionStages[0], rx.actionActors[0], rx.isOmega,
+							fbStage, fbForm, fbPickedBy))
+					{
+						bool latched = false;
+						{
+							std::lock_guard lk(g_mtx);
+							latched = g_sssAnyonePicksCoord.ApplyHostDecision(rx.actorSlot, fbStage, fbForm, fbPickedBy);
+							if (latched)
+								g_activeSetup.stageForm = fbForm;
+						}
+						if (latched)
+						{
+							(void)BrawlOnlineCore::StageSetupForceDecided(fbPickedBy, fbStage);
+							guestSendAckBurst = true;
+							anyApplied = true;
+							cemuLog_log(LogType::Force, "[Smash4S4SS] Guest adopted Host turn-based pick stage={} [{}] form={} pickedBy=P{}",
+								static_cast<unsigned>(fbStage), Smash4StageShortName(fbStage),
+								static_cast<unsigned>(fbForm), static_cast<int>(fbPickedBy) + 1);
+						}
+					}
+				}
 				continue;
 			}
 
@@ -1088,7 +1117,7 @@ namespace Smash4Online::Detail
 	}
 
 	void StartRankedCharPick(const BrawlOnlineCore::MatchHandover& ho, const MatchSetup& setup,
-	                         int winnerSlot, bool skipStageStrike) noexcept
+	                         int winnerSlot, bool skipStageStrike, bool preLockLocal) noexcept
 	{
 		CloseS4cpSocket();
 		Online::PeerUdpSocket sock;
@@ -1152,7 +1181,7 @@ namespace Smash4Online::Detail
 			std::lock_guard lk(g_mtx);
 			g_activeSetup = setup;
 			g_charPickActive = true;
-			g_charPickMyLocked = false;
+			g_charPickMyLocked = preLockLocal;
 			g_charPickPeerLocked = false;
 			g_charPickWinnerSlot = winnerSlot;
 			g_charPickPeerFighter = 0xFFu;
@@ -1167,19 +1196,19 @@ namespace Smash4Online::Detail
 			g_charPickDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
 			g_charPickHandover = ho;
 			g_charPickSkipStageStrike = skipStageStrike;
-			g_onlineCssLock = false;
+			g_onlineCssLock = preLockLocal;
 			g_onlineCssTransientError.clear();
 			g_cssMsbtRefreshPending = true;
 		}
 		TransitionPhase(MatchLifecyclePhase::CharPick);
 		SendS4cpPacket();
 		UpdateOnlineCssMsbtOverrides();
-		cemuLog_log(LogType::Force, "[Smash4S4CP] Entered State::RankedCharPick (localSlot={}, localPort={}, winnerSlot={}, peer='{}')",
-			ho.localSlot, ho.localPort, winnerSlot, peerName);
+		cemuLog_log(LogType::Force, "[Smash4S4CP] Entered State::RankedCharPick (localSlot={}, localPort={}, winnerSlot={}, preLock={}, peer='{}')",
+			ho.localSlot, ho.localPort, winnerSlot, preLockLocal ? 1 : 0, peerName);
 	}
 
 	void StartAfterPreMatch(const BrawlOnlineCore::MatchHandover& ho, const MatchSetup& setup,
-	                        bool enableCharPick, bool skipStageStrike) noexcept
+	                        bool enableCharPick, bool skipStageStrike, bool preLockLocal) noexcept
 	{
 		{
 			std::lock_guard lk(g_mtx);
@@ -1223,7 +1252,7 @@ namespace Smash4Online::Detail
 		if ((ho.mode == BrawlOnlineCore::SearchMode::Ranked || inRoomNow) && enableCharPick)
 		{
 			const bool effectiveSkipStrike = skipStageStrike || !useStageStrike;
-			StartRankedCharPick(ho, setup, -1, effectiveSkipStrike);
+			StartRankedCharPick(ho, setup, -1, effectiveSkipStrike, preLockLocal);
 			return;
 		}
 		if (useStageStrike && g_seqSceneThis >= 0x10000000u && g_hasBuildMatchFromCss && g_hasStateStackReplaceTop)
@@ -1736,9 +1765,11 @@ namespace Smash4Online::Detail
 			BrawlOnlineCore::MatchHandover ho{};
 			MatchSetup setup{};
 			bool skipStrike = false;
+			bool inRoomNow = false;
 			{
 				std::lock_guard lk(g_mtx);
 				ho = g_charPickHandover;
+				inRoomNow = g_inRoomSessionMode;
 				const int mySlot = std::clamp(ho.localSlot, 0, 7);
 				const int localCssSlot = (g_inRoomSessionMode && mySlot >= 0 && mySlot < 8) ? mySlot : 0;
 				const uint8_t localPortCol = g_charPickMyLocked
@@ -1859,7 +1890,8 @@ namespace Smash4Online::Detail
 				}
 				const uint32_t matchHash = static_cast<uint32_t>(Fnv1a64(ho.matchId) & 0xFFFFFFFFu);
 				StartS4ssSocket(ho, matchHash);
-				EnterStageSelectForStrike(setup, ho.localSlot, ho.starters, ho.stages, true);
+				const bool directAnyonePicks = IsDirectAnyonePicksMode(ho.mode, inRoomNow);
+				EnterStageSelectForStrike(setup, ho.localSlot, ho.starters, ho.stages, true, directAnyonePicks);
 			}
 			else
 			{
@@ -2339,7 +2371,7 @@ namespace Smash4Online::Detail
 						g_roomRules.dsr = (rrx.flags & 0x10u) != 0u;
 						g_roomRules.alternateStages = (rrx.flags & 0x20u) != 0u;
 						g_roomRules.stageChoice = std::min<uint8_t>(rrx.stageChoice, 4u);
-						g_roomRules.bestOf = rrx.bestOf;
+						g_roomRules.bestOf = NormalizeRoomBestOf(rrx.bestOf);
 						g_roomRules.bans = std::min<uint8_t>(rrx.bans, 5u);
 						const uint8_t sc = std::min<uint8_t>(rrx.starterCount, 16u);
 						if (sc > 0u)
@@ -2352,8 +2384,8 @@ namespace Smash4Online::Detail
 						g_roomRules.strikes.assign(rrx.strikes, rrx.strikes + stc);
 						syncedGuestRules = g_roomRules;
 					}
-					// Mirror authoritative S4RM stageChoice/pool back into local CoreBackend snapshot so
-					// subsequent guest RoomSnapshot polls never overwrite stageChoice back to "loser-picks".
+					// Mirror authoritative S4RM stageChoice/pool/bestOf back into local CoreBackend snapshot so
+					// subsequent guest RoomSnapshot polls never overwrite stageChoice or bestOf back to defaults.
 					if (BrawlOnlineCore::IsAvailable() && g_coreInited)
 					{
 						BrawlOnlineCore::RoomSetStages(syncedGuestRules.starters, syncedGuestRules.counterpicks,
@@ -2361,6 +2393,7 @@ namespace Smash4Online::Detail
 						BrawlOnlineCore::RoomSetFormat(StageChoiceToWire(syncedGuestRules.stageChoice),
 							syncedGuestRules.strikes, syncedGuestRules.bans, syncedGuestRules.dsr,
 							syncedGuestRules.alternateStages);
+						BrawlOnlineCore::RoomSetBestOf(syncedGuestRules.bestOf == 1u ? 0u : syncedGuestRules.bestOf);
 					}
 					const uint16_t hostRoomSeq =
 						static_cast<uint16_t>(rrx.reserved[0]) |

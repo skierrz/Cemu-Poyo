@@ -532,6 +532,17 @@ if(CEMU_BUILD_TESTS)
 		set_property(TARGET CemuAudioLatencyTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuAudioLatency COMMAND CemuAudioLatencyTest)
+
+	add_executable(CemuRollbackIpcQuiesceTest
+		tests/rollback_ipc_quiesce_test.cpp
+	)
+	target_include_directories(CemuRollbackIpcQuiesceTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	if(MSVC)
+		set_property(TARGET CemuRollbackIpcQuiesceTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuRollbackIpcQuiesce COMMAND CemuRollbackIpcQuiesceTest)
 endif()
 
 add_subdirectory(src)

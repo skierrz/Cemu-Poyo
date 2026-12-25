@@ -210,6 +210,37 @@ namespace Smash4Online
 		        phase == MatchLifecyclePhase::Searching);
 	}
 
+	inline constexpr uint8_t NormalizeRoomBestOf(uint8_t bestOf) noexcept
+	{
+		return (bestOf == 3u || bestOf == 5u || bestOf == 7u) ? bestOf : 1u;
+	}
+
+	// Only sync live RoomSnapshot rules while idling on Room CSS with no active match flow.
+	// Once a match begins (S4MS/S4RM -> CharPick -> StageStriking -> LaunchingMatch -> InMatch),
+	// Host S4RM rules are authoritative and stale RoomSnapshot polls must never overwrite them.
+	inline constexpr bool CanSyncGuestRulesFromRoomSnapshot(MatchLifecyclePhase phase,
+	                                                        bool hasActiveMatch,
+	                                                        bool charPickActive,
+	                                                        bool inOnlineStageStrike) noexcept
+	{
+		if (hasActiveMatch || charPickActive || inOnlineStageStrike)
+			return false;
+		return phase == MatchLifecyclePhase::Booting ||
+		       phase == MatchLifecyclePhase::CssInteractive;
+	}
+
+	// In Room mode, wait until native Room CSS is live and no scene replace is in flight before
+	// taking a ready match, so S4MS/S4CP always enters on a valid CharacterSelectNormalScene.
+	inline constexpr bool CanStartRoomMatchOnCss(bool inRoomMode,
+	                                             bool onCssLive,
+	                                             uint32_t cssSceneThis,
+	                                             bool hasPendingSceneReplace) noexcept
+	{
+		if (!inRoomMode)
+			return true;
+		return !hasPendingSceneReplace && onCssLive && cssSceneThis >= 0x10000000u;
+	}
+
 	inline bool CanDetectDisconnectOrLras(MatchLifecyclePhase phase,
 	                                      uint32_t activeGameNumber,
 	                                      uint32_t recordedResultForGame) noexcept
@@ -956,6 +987,38 @@ namespace Smash4Online
 		return { LocalPadSource::Vpad, 0u };
 	}
 
+	// Resolves the local controller locked for StageSelectScene cursor control.
+	// Ensures a connected physical GameCube controller is selected instead of stale VPAD default
+	// when a player reaches Stage Select without prior CSS button input (e.g. S4CP auto-lock).
+	inline constexpr InitialLocalPadSelection ResolveStageSelectPadLock(
+		bool hasExplicitHumanInput,
+		LocalPadSource currentSource,
+		uint32_t currentGcPort,
+		bool hasPhysicalGc,
+		uint32_t firstPhysicalGcPort,
+		bool hasConfiguredVpad0,
+		bool hasConfiguredKpad0) noexcept
+	{
+		return ResolveInitialLocalPadSource(
+			hasExplicitHumanInput, currentSource, currentGcPort,
+			hasPhysicalGc, firstPhysicalGcPort, hasConfiguredVpad0, hasConfiguredKpad0);
+	}
+
+	// On StageSelectScene, if no local input source was explicitly chosen prior to entering SSS
+	// (e.g. cold-boot Room join + S4CP auto-lock), allow a deliberate digital GC button press
+	// (never analog stick drift) to promote the lock to that GameCube port.
+	inline constexpr bool ShouldPromoteUnchosenGcOnStageSelect(
+		bool sourceExplicitlyChosen,
+		LocalPadSource lockedSource,
+		bool portConnected,
+		uint16_t buttons) noexcept
+	{
+		return !sourceExplicitlyChosen &&
+		       lockedSource != LocalPadSource::GameCube &&
+		       portConnected &&
+		       buttons != 0u;
+	}
+
 	inline constexpr bool ShouldInjectCssAutoJoinA(LocalPadSource callSrc,
 	                                               uint32_t callGcPort,
 	                                               LocalPadSource primarySrc,
@@ -1353,6 +1416,15 @@ namespace Smash4Online
 		bool localNeedsPick, bool anyPeerNeedsPick, bool allPeersCapable) noexcept
 	{
 		return inRoom && playerCount == 2u && allPeersCapable && (localNeedsPick || anyPeerNeedsPick);
+	}
+
+	// Room S4CP pre-lock policy: when entering S4CP because the remote peer started without a
+	// locked pick (needRoomCharPick=true), an already-locked local peer (localNeedsRoomCharPick=false)
+	// enters pre-locked so both peers advance to Stage Select as soon as the unlocked peer locks.
+	inline constexpr bool ShouldPreLockRoomCharPick(
+		bool needRoomCharPick, bool localNeedsRoomCharPick) noexcept
+	{
+		return needRoomCharPick && !localNeedsRoomCharPick;
 	}
 
 	// Canonical 4Glory 6-character room code alphabet matching libs/smash4_online/src/matchmaking_client.cpp
@@ -2014,6 +2086,81 @@ namespace Smash4Online
 		return SssTransitionAction::RequestState2Direct;
 	}
 
+	// Guest state-machine quiescence gate for BaseSnapshot capture on CharacterSelectNormalScene.
+	// Capturing BaseSnapshot while SceneManager is mid-transition or PortraitMgr (0x102F72CC) /
+	// CssLayoutExit (0x102F704C) has an in-flight async load causes restored snapshots to hang
+	// inside CharacterSelectBaseScene::isExitDone (0x020510F4) when popping CSS for LaunchMelee.
+	inline constexpr uint64_t kBaseSnapshotMinCssWarmupFrames = 30u;
+
+	struct BaseSnapshotCaptureQuiesceInput
+	{
+		uint64_t bootFrame = 0u;
+		uint64_t cssEnteredBootFrame = 0u;
+		bool onCssLive = false;
+		uint32_t cssSceneThis = 0u;
+		uint32_t cssUpdateFrame = 0u;
+		uint32_t seqSceneThis = 0u;
+		uint32_t sceneMgrThis = 0u;
+		uint32_t curScene = 0u;
+		uint8_t curIsExiting = 0u;
+		uint32_t enterCountdown = 0u;
+		uint32_t exitCountdown = 0u;
+		uint32_t transitionMode = 0u;
+		uint8_t replaceRequested = 0u;
+		uint8_t popRequested = 0u;
+		uint8_t replaceRootRequested = 0u;
+		bool portraitMgrIdle = true;
+		bool cssLayoutExitIdle = true;
+	};
+
+	inline constexpr bool IsBaseSnapshotCaptureGuestStateQuiesced(
+		const BaseSnapshotCaptureQuiesceInput& in) noexcept
+	{
+		if (in.bootFrame < in.cssEnteredBootFrame + kBaseSnapshotMinCssWarmupFrames)
+			return false;
+		if (!in.onCssLive || in.cssSceneThis < 0x10000000u || in.cssUpdateFrame < 1u)
+			return false;
+		if (in.seqSceneThis < 0x10000000u || in.sceneMgrThis < 0x01000000u)
+			return false;
+		if (in.curScene != in.cssSceneThis || in.curIsExiting != 0u)
+			return false;
+		if (in.enterCountdown != 0u || in.exitCountdown != 0u || in.transitionMode != 0u)
+			return false;
+		if (in.replaceRequested != 0u || in.popRequested != 0u || in.replaceRootRequested != 0u)
+			return false;
+		if (!in.portraitMgrIdle || !in.cssLayoutExitIdle)
+			return false;
+		return true;
+	}
+
+	// Formal transition selector for MainLoopSeam launching MeleeScene after BaseSnapshot restore.
+	enum class LaunchMeleeTransitionAction : uint8_t
+	{
+		None = 0,
+		PopTopAndRequestState3, // Non-exiting child scene (CSS/SSS) on top -> PopScene + RequestState(3)
+		RequestState3Direct,    // Top scene is already MeleeLocalSequenceScene or already exiting -> RequestState(3) only
+		FallbackLaunchDirect,   // Missing seqMgr/hooks or null top scene -> ApplyPostBuildMatchSetup + LaunchMelee direct
+	};
+
+	inline constexpr LaunchMeleeTransitionAction ResolveLaunchMeleeTransitionAction(
+		uint32_t seqThis,
+		uint32_t seqMgr,
+		uint32_t curScene,
+		uint8_t curIsExiting,
+		bool hasPopScene,
+		bool hasStateStackReplaceTop) noexcept
+	{
+		if (seqThis < 0x10000000u)
+			return LaunchMeleeTransitionAction::None;
+		if (seqMgr >= 0x01000000u && hasPopScene && hasStateStackReplaceTop && curScene >= 0x10000000u)
+		{
+			if (curScene == seqThis || curIsExiting != 0u)
+				return LaunchMeleeTransitionAction::RequestState3Direct;
+			return LaunchMeleeTransitionAction::PopTopAndRequestState3;
+		}
+		return LaunchMeleeTransitionAction::FallbackLaunchDirect;
+	}
+
 	// PracticeScene waiting-room staging atomicity: once MainLoopSeam has popped CSS to stage
 	// PracticeScene (awaitingPracticeLaunch) OR entered PracticeScene (inPracticeQueue), CSS is
 	// no longer live and BaseSnapshot MUST be restored before entering StageSelect or Match.
@@ -2240,6 +2387,21 @@ namespace Smash4Online
 		return false;
 	}
 
+	// Guards MenuButtonSequenceScene::update (0x029AD320 -> 0x029AD5C0) against
+	// re-entrantly restarting the native menu exit animation once an exit to CSS
+	// is already in flight (g_pendingMenuSeqToCss || g_pendingMenuViewExit).
+	inline constexpr bool ShouldStartMenuBtnSeqNativeExitToCss(
+		bool pendingReplaceIsMeleeLocalSeq,
+		bool hasMenuSeqTransition,
+		bool pendingMenuSeqToCss,
+		bool pendingMenuViewExit) noexcept
+	{
+		return pendingReplaceIsMeleeLocalSeq &&
+		       hasMenuSeqTransition &&
+		       !pendingMenuSeqToCss &&
+		       !pendingMenuViewExit;
+	}
+
 	inline constexpr bool ShouldMenuBtnSeqMarkMenuScene(
 		bool wasOnCss,
 		bool onCssLive,
@@ -2398,6 +2560,36 @@ namespace Smash4Online
 	inline constexpr uint8_t UnpackS4ssPageOwnerSlot(uint8_t pad) noexcept
 	{
 		return static_cast<uint8_t>((pad >> 6u) & 0x03u);
+	}
+
+	// Wire resilience for S4SS: if a Guest in anyonePicksMode on freePickAllStages receives
+	// a Host (slot 0) non-anyonePicks packet carrying a committed turn-based stage pick,
+	// adopt Host's decided stage cleanly instead of dropping the packet and hanging.
+	inline constexpr bool TryAdoptHostTurnBasedPickInAnyonePicks(
+		bool localAnyonePicksMode,
+		bool localFreePickAllStages,
+		uint8_t rxActorSlot,
+		uint8_t rxFlags,
+		uint8_t rxActionCount,
+		uint8_t rxFirstStageId,
+		uint8_t rxFirstActorSlot,
+		uint8_t rxIsOmega,
+		uint8_t& outStageId,
+		uint8_t& outForm,
+		uint8_t& outPickedBy) noexcept
+	{
+		if (!localAnyonePicksMode || !localFreePickAllStages)
+			return false;
+		if (rxActorSlot != 0u)
+			return false;
+		if ((rxFlags & kS4ssFlagAnyonePicks) != 0u || (rxFlags & kS4ssFlagDecided) != 0u)
+			return false;
+		if (rxActionCount < 1u || rxFirstStageId == 0u || rxFirstStageId == 0xFFu)
+			return false;
+		outStageId = rxFirstStageId;
+		outForm = (rxIsOmega != 0u) ? 1u : 0u;
+		outPickedBy = (rxFirstActorSlot < 4u) ? rxFirstActorSlot : 0u;
+		return true;
 	}
 
 	// ---- Slippi Hold-Z on Online CSS (Unranked paired & Direct connected/latched ONLY; blocked in Ranked & Rooms) ----
