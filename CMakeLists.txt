@@ -494,6 +494,7 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		ws2_32
 		winhttp
 		bcrypt
+		advapi32
 	)
 	if(MSVC)
 		set_property(TARGET CemuBellaForGloryIntegrationTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -555,6 +556,7 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		ws2_32
 		winhttp
 		bcrypt
+		advapi32
 	)
 	if(MSVC)
 		set_property(TARGET CemuForGloryChatCryptoTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -579,6 +581,7 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		ws2_32
 		winhttp
 		bcrypt
+		advapi32
 	)
 	if(MSVC)
 		set_property(TARGET CemuNatTraversalWiringTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -603,6 +606,7 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		ws2_32
 		winhttp
 		bcrypt
+		advapi32
 	)
 	if(MSVC)
 		set_property(TARGET CemuNatPunchSimTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -627,6 +631,7 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		ws2_32
 		winhttp
 		bcrypt
+		advapi32
 	)
 	if(MSVC)
 		set_property(TARGET CemuRollbackSev0RegressionTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

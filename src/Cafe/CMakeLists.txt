@@ -741,7 +741,7 @@ if(ENABLE_4GLORY_PLUGIN)
     brawlonline::monocypher
   )
   if(WIN32)
-    target_link_libraries(CemuBrawlOnlineCore PRIVATE ws2_32 winhttp bcrypt)
+    target_link_libraries(CemuBrawlOnlineCore PRIVATE ws2_32 winhttp bcrypt advapi32)
   endif()
 endif()
 

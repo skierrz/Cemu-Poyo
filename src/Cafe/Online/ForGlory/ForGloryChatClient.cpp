@@ -19,6 +19,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <sddl.h>
 #include <winhttp.h>
 #else
 #include <cerrno>
@@ -184,6 +185,24 @@ namespace
 #endif
 	}
 
+	void WipeString(std::string& s) noexcept
+	{
+		if (!s.empty())
+			CC::Wipe(s.data(), s.size());
+		s.clear();
+	}
+
+	struct ScopedStringWiper
+	{
+		std::string& ref;
+		~ScopedStringWiper() { WipeString(ref); }
+	};
+
+	bool IsValidConnToken(std::string_view token) noexcept
+	{
+		return CC::FromHexFixed<32>(token).has_value();
+	}
+
 	enum class ExclusiveCreateResult : uint8_t
 	{
 		Created,
@@ -198,19 +217,59 @@ namespace
 			std::filesystem::create_directories(path.parent_path(), ec);
 		std::filesystem::path tmp = path;
 		tmp += ".cemu.tmp";
-		{
-			std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-			if (!f)
-				return ExclusiveCreateResult::Failed;
-			f.write(contents.data(), static_cast<std::streamsize>(contents.size()));
-			f.flush();
-			if (!f)
-				return ExclusiveCreateResult::Failed;
-		}
 #ifdef _WIN32
+		// Build a protected owner+SYSTEM-only DACL from byte 0 so the Ed25519 private seed is never
+		// world-readable or inherited-Users-readable even on portable or shared folders.
+		HANDLE hToken = nullptr;
+		if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &hToken))
+			return ExclusiveCreateResult::Failed;
+		DWORD needed = 0;
+		::GetTokenInformation(hToken, TokenUser, nullptr, 0, &needed);
+		std::vector<uint8_t> tokenBuf(needed);
+		PSECURITY_DESCRIPTOR sd = nullptr;
+		std::wstring sddl;
+		if (needed > 0u && ::GetTokenInformation(hToken, TokenUser, tokenBuf.data(), needed, &needed))
+		{
+			const auto* tu = reinterpret_cast<const TOKEN_USER*>(tokenBuf.data());
+			LPWSTR sidStr = nullptr;
+			if (::ConvertSidToStringSidW(tu->User.Sid, &sidStr) && sidStr)
+			{
+				sddl = std::wstring(L"D:P(A;;GA;;;") + sidStr + L")(A;;GA;;;SY)";
+				::LocalFree(sidStr);
+			}
+		}
+		::CloseHandle(hToken);
+		if (sddl.empty() || !::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+			sddl.c_str(), SDDL_REVISION_1, &sd, nullptr) || !sd)
+		{
+			return ExclusiveCreateResult::Failed;
+		}
+
+		SECURITY_ATTRIBUTES sa{};
+		sa.nLength = sizeof(sa);
+		sa.lpSecurityDescriptor = sd;
+		sa.bInheritHandle = FALSE;
+
 		const std::wstring wTmp = tmp.wstring();
 		const std::wstring wDst = path.wstring();
-		// MoveFileExW without MOVEFILE_REPLACE_EXISTING never clobbers a file created concurrently by the launcher.
+		HANDLE hFile = ::CreateFileW(
+			wTmp.c_str(), GENERIC_WRITE, 0, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+		::LocalFree(sd);
+		if (hFile == INVALID_HANDLE_VALUE)
+			return ExclusiveCreateResult::Failed;
+
+		DWORD written = 0;
+		const BOOL writeOk = ::WriteFile(
+			hFile, contents.data(), static_cast<DWORD>(contents.size()), &written, nullptr);
+		const BOOL flushOk = writeOk ? ::FlushFileBuffers(hFile) : FALSE;
+		::CloseHandle(hFile);
+		if (!writeOk || !flushOk || written != static_cast<DWORD>(contents.size()))
+		{
+			std::filesystem::remove(tmp, ec);
+			return ExclusiveCreateResult::Failed;
+		}
+		// MoveFileExW without MOVEFILE_REPLACE_EXISTING preserves the protected DACL on NTFS and
+		// never clobbers a key file created concurrently by the launcher.
 		if (::MoveFileExW(wTmp.c_str(), wDst.c_str(), MOVEFILE_WRITE_THROUGH) != 0)
 			return ExclusiveCreateResult::Created;
 		const DWORD err = ::GetLastError();
@@ -219,7 +278,17 @@ namespace
 			? ExclusiveCreateResult::AlreadyExists
 			: ExclusiveCreateResult::Failed;
 #else
-		chmod(tmp.c_str(), 0600);
+		// Create temp file directly with mode 0600 (zero world-readable window), then link exclusively.
+		const int tmpFd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		if (tmpFd < 0)
+			return ExclusiveCreateResult::Failed;
+		const ssize_t tmpWrote = ::write(tmpFd, contents.data(), contents.size());
+		::close(tmpFd);
+		if (tmpWrote != static_cast<ssize_t>(contents.size()))
+		{
+			::unlink(tmp.c_str());
+			return ExclusiveCreateResult::Failed;
+		}
 		const int rc = ::link(tmp.c_str(), path.c_str());
 		const int err = (rc == 0) ? 0 : errno;
 		::unlink(tmp.c_str());
@@ -263,6 +332,32 @@ namespace
 		std::wstring w(static_cast<size_t>(n), L'\0');
 		::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
 		return w;
+	}
+
+	void HardenWinHttpHandles(HINTERNET hSession, HINTERNET hReq, bool isHttps)
+	{
+		if (hSession && isHttps)
+		{
+#ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
+			constexpr DWORD kTls13Flag = 0x00002000u;
+#else
+			constexpr DWORD kTls13Flag = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+#endif
+			DWORD protos = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | kTls13Flag;
+			if (!::WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos, sizeof(protos)))
+			{
+				protos = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+				(void)::WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos, sizeof(protos));
+			}
+		}
+		if (hReq)
+		{
+			// Never follow HTTP 3xx redirects so playKey / X-Chat-Conn-Token cannot leak to third parties.
+			DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+			(void)::WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+			DWORD disableFlags = WINHTTP_DISABLE_REDIRECTS;
+			(void)::WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &disableFlags, sizeof(disableFlags));
+		}
 	}
 
 	struct CrackedHttpUrl
@@ -385,10 +480,11 @@ void ChatClient::Configure(const std::filesystem::path& onlineDir,
 	const bool dirChanged = (m_onlineDir != onlineDir);
 	m_onlineDir = onlineDir;
 	m_localUid = std::move(uid);
+	WipeString(m_playKey);
 	m_playKey = std::move(playKey);
 	m_baseUrl = std::move(baseUrl);
 	m_appVersion = appVersion.empty() ? std::string("0.3.11") : std::move(appVersion);
-	m_connToken.clear();
+	WipeString(m_connToken);
 	m_streamReady = false;
 	if (dirChanged)
 	{
@@ -421,7 +517,8 @@ void ChatClient::Shutdown()
 	m_pending.clear();
 	m_outbox.clear();
 	m_lines.clear();
-	m_connToken.clear();
+	WipeString(m_playKey);
+	WipeString(m_connToken);
 	m_streamReady = false;
 	m_rejoinDue = false;
 	m_rejoinSentAt.reset();
@@ -437,9 +534,9 @@ void ChatClient::ResetForTesting(const std::filesystem::path& onlineDir, const s
 	WipeKeysLocked();
 	m_onlineDir = onlineDir;
 	m_localUid = localUid;
-	m_playKey.clear();
+	WipeString(m_playKey);
 	m_baseUrl.clear();
-	m_connToken.clear();
+	WipeString(m_connToken);
 	m_streamReady = false;
 	m_identity.reset();
 	m_identityHex.clear();
@@ -858,12 +955,13 @@ bool ChatClient::OnServerMessage(const std::string& packet)
 
 	if (*type == "chat-hello-ok")
 	{
-		const auto token = GetStr(o, "connToken", 128u);
-		if (!token || token->empty())
+		const auto token = GetStr(o, "connToken", 64u);
+		if (!token || !IsValidConnToken(*token))
 		{
 			++m_counters.dropJson;
 			return true;
 		}
+		WipeString(m_connToken);
 		m_connToken = *token;
 		m_streamReady = true;
 		if (m_kind == GroupKind::Match && m_rejoinDue)
@@ -1161,7 +1259,7 @@ void ChatClient::OnConnectionLost()
 {
 	std::lock_guard lk(m_mtx);
 	m_streamReady = false;
-	m_connToken.clear();
+	WipeString(m_connToken);
 	m_outbox.clear();
 	if (m_kind != GroupKind::None)
 		AwaitRejoinLocked();
@@ -1295,10 +1393,29 @@ bool ChatClient::Report(const std::string& uid, const std::string& reason)
 	o["type"] = picojson::value("chat-report");
 	o["group"] = picojson::value(m_group);
 	o["from"] = picojson::value(uid);
-	const std::string cleanReason = CleanBounded(reason, kMaxReasonBytes, kMaxReasonBytes).value_or(std::string{});
+	std::string cleanReason = CleanBounded(reason, kMaxReasonBytes, kMaxReasonBytes).value_or(std::string{});
 	o["reason"] = picojson::value(cleanReason);
 	o["messages"] = picojson::value(messages);
-	QueueOutboxLocked(picojson::value(o).serialize());
+
+	// Enforce exact serialized <= 8 KiB wire cap (accounting for JSON escaping in reason & messages):
+	// drop oldest reported messages first so the newest signed messages always fit safely.
+	std::string serialized = picojson::value(o).serialize();
+	while (serialized.size() > kMaxPacketBytes && messages.size() > 1u)
+	{
+		messages.erase(messages.begin());
+		o["messages"] = picojson::value(messages);
+		serialized = picojson::value(o).serialize();
+	}
+	while (serialized.size() > kMaxPacketBytes && !cleanReason.empty())
+	{
+		cleanReason = std::string(ChatText::Truncate(cleanReason, cleanReason.size() / 2u, cleanReason.size() / 2u));
+		o["reason"] = picojson::value(cleanReason);
+		serialized = picojson::value(o).serialize();
+	}
+	if (serialized.size() > kMaxPacketBytes)
+		return false;
+
+	QueueOutboxLocked(serialized);
 	++m_counters.reports;
 	return true;
 }
@@ -1389,7 +1506,7 @@ void ChatClient::StopTransport()
 bool ChatClient::PostChatCommandSync(const std::string& baseUrl, const std::string& connToken, const std::string& bodyJson)
 {
 #ifdef _WIN32
-	if (baseUrl.empty() || connToken.empty() || bodyJson.empty() || bodyJson.size() > kMaxPacketBytes)
+	if (baseUrl.empty() || !IsValidConnToken(connToken) || bodyJson.empty() || bodyJson.size() > kMaxPacketBytes)
 		return false;
 	const auto parsed = CrackAllowedUrl(baseUrl + "/v1/chat/send");
 	if (!parsed)
@@ -1414,13 +1531,17 @@ bool ChatClient::PostChatCommandSync(const std::string& baseUrl, const std::stri
 		::WinHttpCloseHandle(hSession);
 		return false;
 	}
+	HardenWinHttpHandles(hSession, hReq, parsed->isHttps);
 	(void)::WinHttpSetTimeouts(hReq, 3000, 3000, 5000, 5000);
-	const std::wstring hdrs = Utf8ToWide(
+	std::wstring hdrs = Utf8ToWide(
 		"Content-Type: application/json\r\n"
 		"Accept: application/json\r\n"
 		"X-Chat-Conn-Token: " + connToken + "\r\n");
 	(void)::WinHttpAddRequestHeaders(hReq, hdrs.c_str(), static_cast<DWORD>(hdrs.size()),
 		WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+	if (!hdrs.empty())
+		CC::Wipe(hdrs.data(), hdrs.size() * sizeof(wchar_t));
+	hdrs.clear();
 
 	bool ok = false;
 	if (::WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
@@ -1477,6 +1598,7 @@ void ChatClient::OutboxThreadMain()
 			if (!PostChatCommandSync(baseUrl, token, msg))
 				break;
 		}
+		WipeString(token);
 	}
 }
 
@@ -1488,6 +1610,7 @@ void ChatClient::StreamThreadMain()
 	{
 		std::string baseUrl;
 		std::string helloJson;
+		ScopedStringWiper helloWiper{ helloJson };
 		{
 			std::lock_guard lk(m_mtx);
 			baseUrl = m_baseUrl;
@@ -1523,16 +1646,19 @@ void ChatClient::StreamThreadMain()
 		bool authDenied = false;
 		if (hReq)
 		{
+			HardenWinHttpHandles(hSession, hReq, parsed->isHttps);
 			// 3s connect, 30s receive timeout (> 15s server ping keepalive) so dead links recover cleanly.
 			(void)::WinHttpSetTimeouts(hReq, 3000, 3000, 5000, 30000);
 			const std::wstring hdrs = L"Content-Type: application/json\r\nAccept: application/x-ndjson\r\n";
 			(void)::WinHttpAddRequestHeaders(hReq, hdrs.c_str(), static_cast<DWORD>(hdrs.size()),
 				WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
 
-			if (::WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+			const BOOL sent = ::WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
 				const_cast<char*>(helloJson.data()), static_cast<DWORD>(helloJson.size()),
-				static_cast<DWORD>(helloJson.size()), 0) &&
-				::WinHttpReceiveResponse(hReq, nullptr))
+				static_cast<DWORD>(helloJson.size()), 0);
+			// Wipe playKey from stack memory immediately once WinHttpSendRequest finishes.
+			WipeString(helloJson);
+			if (sent && ::WinHttpReceiveResponse(hReq, nullptr))
 			{
 				DWORD statusCode = 0;
 				DWORD sz = sizeof(statusCode);

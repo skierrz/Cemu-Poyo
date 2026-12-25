@@ -20,6 +20,14 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <aclapi.h>
+#endif
+
 namespace
 {
 	namespace CC = ForGloryOnline::ChatCrypto;
@@ -407,6 +415,173 @@ namespace
 
 		std::printf("[PASS] TestDirectCssChromeAndMockup03Helpers\n");
 	}
+
+	// 5. Security hardening regressions:
+	//    - Strict 64-hex connToken rejects CRLF header injection, non-hex, and wrong lengths.
+	//    - chat-report strictly fits <= 8192 serialized bytes even under worst-case JSON-escaped messages & reason.
+	//    - chat-identity.key uses a protected owner-only DACL on Windows and survives exclusive creation checks.
+	void TestSecurityHardeningRegressions()
+	{
+		const auto rootTmp = std::filesystem::temp_directory_path() / "forglory_chat_sec_test";
+		const auto dirA = rootTmp / "alice";
+		const auto dirB = rootTmp / "bob";
+		std::error_code ec;
+		std::filesystem::remove_all(rootTmp, ec);
+		std::filesystem::create_directories(dirA, ec);
+		std::filesystem::create_directories(dirB, ec);
+
+		const std::string uidA = "11111111-1111-4111-8111-111111111111";
+		const std::string uidB = "22222222-2222-4222-8222-222222222222";
+		const std::string group = "room-HARD-99";
+
+		ForGloryOnline::ChatClient alice;
+		ForGloryOnline::ChatClient bob;
+		alice.ResetForTesting(dirA, uidA);
+		bob.ResetForTesting(dirB, uidB);
+
+		const std::string keyA = alice.IdentityPublicKeyHex();
+		const std::string keyB = bob.IdentityPublicKeyHex();
+		CRYPTO_CHECK(keyA.size() == 64u && keyB.size() == 64u);
+
+#ifdef _WIN32
+		// Verify chat-identity.key has SE_DACL_PROTECTED (owner+SYSTEM DACL, no inherited Users ACE).
+		{
+			PSECURITY_DESCRIPTOR sd = nullptr;
+			const std::wstring wKey = (dirA / "chat-identity.key").wstring();
+			const DWORD secRc = ::GetNamedSecurityInfoW(
+				wKey.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+				nullptr, nullptr, nullptr, nullptr, &sd);
+			CRYPTO_CHECK(secRc == ERROR_SUCCESS && sd != nullptr);
+			SECURITY_DESCRIPTOR_CONTROL ctrl = 0;
+			DWORD rev = 0;
+			CRYPTO_CHECK(::GetSecurityDescriptorControl(sd, &ctrl, &rev) != 0);
+			CRYPTO_CHECK((ctrl & SE_DACL_PROTECTED) != 0);
+			::LocalFree(sd);
+		}
+#endif
+
+		// CRLF header injection, short, long, and non-hex connToken must ALL be rejected.
+		const std::vector<std::string> badTokens = {
+			"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nX-Evil: 1",
+			"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nX-Evil: 1",
+			"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",   // 63 chars
+			"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", // 65 chars
+			"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",  // non-hex
+			""
+		};
+		for (const auto& tok : badTokens)
+		{
+			picojson::object h;
+			h["type"] = picojson::value("chat-hello-ok");
+			h["connId"] = picojson::value(1.0);
+			h["connToken"] = picojson::value(tok);
+			h["uid"] = picojson::value(uidA);
+			h["chatEnabled"] = picojson::value(true);
+			CRYPTO_CHECK(alice.OnServerMessage(picojson::value(h).serialize()));
+			CRYPTO_CHECK(alice.GetConnTokenForTest().empty());
+		}
+		CRYPTO_CHECK(alice.GetCounters().dropJson == badTokens.size());
+
+		// Valid 64-hex connToken succeeds and is wiped on Shutdown().
+		CRYPTO_CHECK(alice.OnServerMessage(
+			R"({"type":"chat-hello-ok","connId":2,"connToken":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","uid":"11111111-1111-4111-8111-111111111111","chatEnabled":true})"));
+		CRYPTO_CHECK(alice.GetConnTokenForTest().size() == 64u);
+
+		// Worst-case JSON-escaped chat-report (20 max-length 300-byte messages full of quotes +
+		// 200-char quote-filled reason > 9.5 KiB unclipped) must strictly trim oldest messages
+		// so final serialized JSON is <= 8192 bytes while preserving newest verified messages!
+		const CC::Identity fakeAliceId(CC::RandomKey32());
+		const CC::GroupKey fakeAliceKx = CC::NewGroupKey();
+		const std::string fakeAliceIdHex = CC::ToHex(fakeAliceId.PublicKey());
+		const std::string fakeAliceKxHex = CC::ToHex(fakeAliceKx.publicKey);
+		const std::string fakeAliceKxSigHex = CC::ToHex(
+			fakeAliceId.Sign(CC::KxSigMessage(group, fakeAliceKx.publicKey)));
+
+		auto buildBobGroup = [&](const std::string& kxB, const std::string& sigB) {
+			picojson::object mA, mB;
+			mA["uid"] = picojson::value(uidA);
+			mA["displayName"] = picojson::value("Alice");
+			mA["connectCode"] = picojson::value("ALIC#1");
+			mA["idKey"] = picojson::value(fakeAliceIdHex);
+			mA["kx"] = picojson::value(fakeAliceKxHex);
+			mA["kxSig"] = picojson::value(fakeAliceKxSigHex);
+			mB["uid"] = picojson::value(uidB);
+			mB["displayName"] = picojson::value("Bob");
+			mB["connectCode"] = picojson::value("BOB#2");
+			mB["idKey"] = picojson::value(keyB);
+			mB["kx"] = kxB.empty() ? picojson::value() : picojson::value(kxB);
+			mB["kxSig"] = sigB.empty() ? picojson::value() : picojson::value(sigB);
+			picojson::object g;
+			g["type"] = picojson::value("chat-group");
+			g["group"] = picojson::value(group);
+			g["kind"] = picojson::value("room");
+			g["you"] = picojson::value(uidB);
+			g["members"] = picojson::value(picojson::array{ picojson::value(mA), picojson::value(mB) });
+			return picojson::value(g).serialize();
+		};
+
+		CRYPTO_CHECK(bob.OnServerMessage(buildBobGroup("", "")));
+		const auto kB = bob.TakeOutbox();
+		CRYPTO_CHECK(kB.size() == 1u);
+		picojson::value kvB;
+		CRYPTO_CHECK(picojson::parse(kvB, kB[0]).empty());
+		const std::string kxBHex = kvB.get<picojson::object>().at("kx").get<std::string>();
+		const std::string sigBHex = kvB.get<picojson::object>().at("sig").get<std::string>();
+		CRYPTO_CHECK(bob.OnServerMessage(buildBobGroup(kxBHex, sigBHex)));
+		(void)bob.TakeOutbox();
+
+		const auto kxBBytes = CC::FromHexFixed<32>(kxBHex);
+		CRYPTO_CHECK(kxBBytes.has_value());
+		const auto pairAB = CC::PairKey(fakeAliceKx, *kxBBytes, group);
+		CRYPTO_CHECK(pairAB.has_value());
+
+		// Send 8 max-length 300-byte control+ASCII raw payloads (each '\x01' escapes to "\u0001" = 6x
+		// in JSON, so 8 messages total >15 KiB > 8192B!). Report() MUST drop oldest messages until
+		// final serialized JSON strictly fits <= 8192B while preserving newest verified message (seq=8).
+		const std::string denseQuotes = std::string(CC::kMaxTextBytes - 1u, '\x01') + "a";
+		const auto aadAB = CC::AssociatedData(group, uidA, uidB);
+		for (uint64_t seq = 1u; seq <= 8u; ++seq)
+		{
+			const auto msgSig = fakeAliceId.Sign(CC::MessageSigMessage(group, uidA, seq, denseQuotes));
+			const auto pt = CC::EncodePlaintext(seq, msgSig, denseQuotes);
+			const auto box = CC::Seal(*pairAB, CC::RandomNonce(), aadAB, pt);
+			picojson::object relay;
+			relay["type"] = picojson::value("chat-msg");
+			relay["group"] = picojson::value(group);
+			relay["from"] = picojson::value(uidA);
+			relay["box"] = picojson::value(CC::ToHex(box));
+			CRYPTO_CHECK(bob.OnServerMessage(picojson::value(relay).serialize()));
+		}
+		CRYPTO_CHECK(bob.GetCounters().accepted == 8u);
+
+		// Craft an adversarial 200-char quote-filled reason (expands to 400+ bytes in JSON).
+		const std::string worstReason(200u, '"');
+		CRYPTO_CHECK(bob.Report(uidA, worstReason));
+		const auto repOut = bob.TakeOutbox();
+		CRYPTO_CHECK(repOut.size() == 1u);
+		CRYPTO_CHECK(repOut[0].size() <= 8192u);
+		picojson::value repVal;
+		CRYPTO_CHECK(picojson::parse(repVal, repOut[0]).empty() && repVal.is<picojson::object>());
+		const auto& repArr = repVal.get<picojson::object>().at("messages").get<picojson::array>();
+		CRYPTO_CHECK(!repArr.empty() && repArr.size() < 8u);
+		CRYPTO_CHECK(static_cast<uint64_t>(repArr.back().get<picojson::object>().at("seq").get<double>()) == 8u);
+		for (const auto& entry : repArr)
+		{
+			const auto& mo = entry.get<picojson::object>();
+			const uint64_t rSeq = static_cast<uint64_t>(mo.at("seq").get<double>());
+			const std::string rText = mo.at("text").get<std::string>();
+			const auto rSig = CC::FromHexFixed<64>(mo.at("sig").get<std::string>());
+			CRYPTO_CHECK(rSig.has_value());
+			CRYPTO_CHECK(CC::Verify(fakeAliceId.PublicKey(), *rSig, CC::MessageSigMessage(group, uidA, rSeq, rText)));
+		}
+
+		alice.Shutdown();
+		CRYPTO_CHECK(alice.GetConnTokenForTest().empty());
+		CRYPTO_CHECK(!alice.HasActiveGroup());
+		bob.Shutdown();
+		std::filesystem::remove_all(rootTmp, ec);
+		std::printf("[PASS] TestSecurityHardeningRegressions\n");
+	}
 } // namespace
 
 int main()
@@ -415,6 +590,7 @@ int main()
 	TestTamperAndWeakKeyRejection();
 	TestTwoPeerChatClientProtocolAndReport();
 	TestDirectCssChromeAndMockup03Helpers();
-	std::printf("ALL ForGloryChatCrypto TESTS PASSED (4/4)\n");
+	TestSecurityHardeningRegressions();
+	std::printf("ALL ForGloryChatCrypto TESTS PASSED (5/5)\n");
 	return 0;
 }
