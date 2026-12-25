@@ -748,7 +748,188 @@ namespace
 			Reached("u2:vanilla_short_z_cycles_x_and_4xm_cycles_zr");
 		}
 
+		// 6. Unthrottled VSync=0 menu framerates (60Hz, 120Hz, 144Hz, 180Hz):
+		//    A 100ms short Z/ZR tap (real_input_nav.py hold_sec=0.10) would exceed 12 raw swap
+		//    frames at 140-180 FPS without CssHoldZClock; with CssHoldZClock paced at 60Hz,
+		//    every framerate keeps 100ms under kCssShortZTapMaxFrames (6 ticks < 12), holds the
+		//    injected X (Vanilla) / ZR (4xM) pulse solidly across 2 full 60Hz ticks (~33.3ms,
+		//    spanning ~6 swap frames at 180Hz) + clean release, maps cleanly to VPAD/Pro/GC bits,
+		//    ignores VPAD stick-emulation high bits (0x40000000), swallows 350ms aborted holds,
+		//    and fires Hold-Z disconnect at real ~800ms (never prematurely at 266ms).
+		{
+			// Demonstrate pre-fix failure mode without CssHoldZClock at 180Hz (100ms = 18 swap frames >= 12).
+			{
+				CssHoldZTracker rawHoldZ{};
+				CssUnlockedZFilterState rawZState{};
+				for (int f = 0; f < 18; ++f)
+					(void)StepUnlockedCssHoldZ(rawHoldZ, rawZState, true, true, true, false, false);
+				const auto rawRel = StepUnlockedCssHoldZ(rawHoldZ, rawZState, true, true, false, false, true);
+				VC_CHECK(!rawRel.injectPressZr && rawRel.stripZr && !rawRel.fireDisconnect);
+			}
+
+			for (const int fps : { 60, 120, 144, 180 })
+			{
+				const int64_t dtUs = 1000000 / fps;
+				// 6a) 100ms short ZR tap with VPAD left-stick emulation bit set -> injects kBtnX cleanly!
+				{
+					CssHoldZTracker holdZ{};
+					CssUnlockedZFilterState zState{};
+					CssHoldZClock clock{};
+					int64_t nowUs = 1000000;
+					const int holdSwapFrames = std::max(1, static_cast<int>((100000 + dtUs / 2) / dtUs));
+					for (int f = 0; f < holdSwapFrames; ++f, nowUs += dtUs)
+					{
+						const uint32_t rawHold = kCssShortZCanonicalBtnZr | 0x40000000u; // ZR + VPAD stick-left emu bit
+						const bool rawZ = (rawHold & kCssShortZCanonicalBtnZr) != 0u;
+						const bool rawOther = ((rawHold & kCssHoldZButtonMask) & ~kCssShortZCanonicalBtnZr) != 0u;
+						const bool pulseAct = (zState.shortTapPulseFrames > 0) || zState.releasePulsePending;
+						const bool step = clock.ShouldStep(true, rawZ, rawOther, pulseAct, nowUs);
+						const auto r = StepUnlockedCssHoldZ(holdZ, zState, true, step, rawZ, rawOther, false);
+						VC_CHECK(!r.fireDisconnect && !r.injectPressZr && r.stripZr);
+					}
+					VC_CHECK(holdZ.holdFrames > 0 && holdZ.holdFrames < kCssShortZTapMaxFrames);
+
+					// Release at 100ms -> immediate press+trig pulse held across >= 33ms (~2 60Hz ticks).
+					int pressFrames = 0;
+					int trigFrames = 0;
+					int releaseFrames = 0;
+					int64_t pressStartUs = -1;
+					int64_t pressEndUs = -1;
+					const uint32_t vanillaBtn = ResolveUnlockedCssShortZInjectButton(/*hasPortColorPatch=*/false);
+					for (int f = 0; f < fps / 5; ++f, nowUs += dtUs)
+					{
+						const bool pulseAct = (zState.shortTapPulseFrames > 0) || zState.releasePulsePending;
+						const bool step = clock.ShouldStep(true, false, false, pulseAct, nowUs);
+						const auto r = StepUnlockedCssHoldZ(holdZ, zState, true, step, false, false, f == 0);
+						VC_CHECK(!r.fireDisconnect);
+						if (r.injectPressZr)
+						{
+							if (pressStartUs < 0)
+								pressStartUs = nowUs;
+							pressEndUs = nowUs;
+							++pressFrames;
+							if (r.injectTrigZr)
+								++trigFrames;
+							// Verify exact VPAD (0x2000), Pro (0x0008), and GC (BTN_X = 0x0400) button bits.
+							VC_CHECK(vanillaBtn == 0x2000u);
+							const uint16_t gcBit = (vanillaBtn == 0x2000u) ? GameCube::BTN_X : GameCube::BTN_Z;
+							const uint32_t proBit = (vanillaBtn == 0x2000u) ? 0x0008u : 0x0004u;
+							VC_CHECK(gcBit == GameCube::BTN_X && proBit == 0x0008u);
+						}
+						else if (r.injectReleaseZr)
+						{
+							++releaseFrames;
+						}
+					}
+					VC_CHECK(trigFrames == 1);
+					VC_CHECK(pressFrames >= std::max(2, (fps / 60) * 2));
+					VC_CHECK(pressStartUs >= 0 && (pressEndUs - pressStartUs + dtUs) >= 2 * kCssHoldZTickPeriodUs);
+					VC_CHECK(releaseFrames >= 1);
+				}
+
+				// 6b) 350ms aborted hold at fps -> NO disconnect, NO accidental color tap.
+				{
+					CssHoldZTracker holdZ{};
+					CssUnlockedZFilterState zState{};
+					CssHoldZClock clock{};
+					int64_t nowUs = 2000000;
+					const int abortFrames = static_cast<int>(350000 / dtUs);
+					for (int f = 0; f < abortFrames; ++f, nowUs += dtUs)
+					{
+						const bool step = clock.ShouldStep(true, true, false, false, nowUs);
+						const auto r = StepUnlockedCssHoldZ(holdZ, zState, true, step, true, false, false);
+						VC_CHECK(!r.fireDisconnect && r.stripZr);
+					}
+					const bool stepRel = clock.ShouldStep(true, false, false, false, nowUs);
+					const auto rel = StepUnlockedCssHoldZ(holdZ, zState, true, stepRel, false, false, true);
+					VC_CHECK(!rel.fireDisconnect && !rel.injectPressZr && rel.stripZr);
+				}
+
+				// 6c) Hold-Z disconnect fires around 800ms (~48 60Hz ticks), NEVER prematurely at < 700ms!
+				{
+					CssHoldZTracker holdZ{};
+					CssUnlockedZFilterState zState{};
+					CssHoldZClock clock{};
+					const int64_t startUs = 3000000;
+					int64_t nowUs = startUs;
+					int64_t firedAtUs = -1;
+					for (int f = 0; f < fps * 2; ++f, nowUs += dtUs)
+					{
+						const bool step = clock.ShouldStep(true, true, false, false, nowUs);
+						const auto r = StepUnlockedCssHoldZ(holdZ, zState, true, step, true, false, false);
+						if (r.fireDisconnect)
+						{
+							firedAtUs = nowUs - startUs;
+							break;
+						}
+					}
+					VC_CHECK(firedAtUs >= 700000 && firedAtUs <= 950000);
+				}
+			}
+			Reached("u2:high_fps_60hz_paced_short_z_and_hold_z");
+		}
+
 		std::printf("[OK] TestU2DirectCssShortZTapVsHoldZ\n");
+	}
+
+	// -------------------------------------------------------------------------
+	// Suite 7: Cross-Source CSS START Lock-In Edge Reset & No Dual-Fire Cancel
+	// -------------------------------------------------------------------------
+	void TestCrossSourceCssStartEdgeResetAndNoDualCancel()
+	{
+		using namespace Smash4Online;
+
+		constexpr uint32_t kBtnB = 0x4000u;
+		constexpr uint32_t kBtnZR = 0x0040u;
+		constexpr uint32_t kBtnPlus = 0x0008u;
+
+		// 1. Cross-source START lock-in: when VPAD locks CSS into Searching and sets resetEdgesPending,
+		//    GameCube polling the SAME held START on the same or next frame MUST observe ZERO edgePress
+		//    AND ZERO fake edgeRelease (never fake B or ZR release like prevHold=0xFFFFFFFF caused!).
+		{
+			uint32_t gcPrevHold = 0u;
+			uint32_t gcPrevDir = 0u;
+			int gcDirHold = 0;
+
+			// Frame N: resetEdgesPending=true while START is held -> latches prevHold=kBtnPlus, zero edges.
+			const auto s0 = StepCanonicalSourceInputEdges(kBtnPlus, 0u, true, gcPrevHold, gcPrevDir, gcDirHold);
+			VC_CHECK(s0.consumedReset);
+			VC_CHECK(s0.edgePress == 0u);
+			VC_CHECK(s0.edgeRelease == 0u);
+			VC_CHECK((s0.edgeRelease & (kBtnB | kBtnZR)) == 0u);
+			VC_CHECK(gcPrevHold == kBtnPlus);
+
+			// Frame N+1: START still held -> still zero edges.
+			const auto s1 = StepCanonicalSourceInputEdges(kBtnPlus, 0u, false, gcPrevHold, gcPrevDir, gcDirHold);
+			VC_CHECK(s1.edgePress == 0u && s1.edgeRelease == 0u);
+
+			// Frame N+2: START released -> only kBtnPlus release (no B/ZR release, no press).
+			const auto s2 = StepCanonicalSourceInputEdges(0u, 0u, false, gcPrevHold, gcPrevDir, gcDirHold);
+			VC_CHECK(s2.edgePress == 0u && s2.edgeRelease == kBtnPlus);
+
+			// Frame N+3: fresh intentional START press -> edgePress == kBtnPlus.
+			const auto s3 = StepCanonicalSourceInputEdges(kBtnPlus, 0u, false, gcPrevHold, gcPrevDir, gcDirHold);
+			VC_CHECK(s3.edgePress == kBtnPlus && s3.edgeRelease == 0u);
+			Reached("flow2:edge_reset_no_fake_start_or_b_release");
+		}
+
+		// 2. Searching START cancel debounce blocks 0..199ms duplicate/bounce self-cancel (e.g. 4ms)
+		//    and permits intentional cancel >= 200ms later.
+		VC_CHECK(!CanCancelSearchingOnCssStartPress(0, true));
+		VC_CHECK(!CanCancelSearchingOnCssStartPress(4, true));
+		VC_CHECK(!CanCancelSearchingOnCssStartPress(199, true));
+		VC_CHECK(CanCancelSearchingOnCssStartPress(200, true));
+		VC_CHECK(!CanCancelSearchingOnCssStartPress(500, false));
+		Reached("flow2:search_start_cancel_debounce");
+
+		// 3. Virtual Mapped* devices (MappedVpad / MappedPro / etc.) must NEVER project into HPAD
+		//    GC ports when allowMappedFallback==false (menus/CSS), while projecting cleanly when
+		//    allowMappedFallback==true (in-match rollback capture or explicit map_controllers).
+		VC_CHECK(!Rollback::ShouldAllowVirtualMappedGcProjection(false));
+		VC_CHECK(Rollback::ShouldAllowVirtualMappedGcProjection(true));
+		Reached("flow2:mapped_vpad_no_menu_gc_dual_fire");
+
+		std::printf("[OK] TestCrossSourceCssStartEdgeResetAndNoDualCancel\n");
 	}
 } // namespace
 
@@ -760,8 +941,9 @@ int main()
 	TestBug147SpringlessDigitalClickPassthrough();
 	TestNonGcPreFrameZeroNeutralization();
 	TestU2DirectCssShortZTapVsHoldZ();
+	TestCrossSourceCssStartEdgeResetAndNoDualCancel();
 
-	const std::array<const char*, 19> kRequiredReach = {
+	const std::array<const char*, 23> kRequiredReach = {
 		"vctrl:gc_mode_alias",
 		"vctrl:all_10_device_kinds",
 		"vctrl:8port_hpad_adapter0_and_1",
@@ -781,6 +963,10 @@ int main()
 		"bug147:springless_promoted",
 		"u2:short_z_tap_passes_through",
 		"u2:vanilla_short_z_cycles_x_and_4xm_cycles_zr",
+		"u2:high_fps_60hz_paced_short_z_and_hold_z",
+		"flow2:edge_reset_no_fake_start_or_b_release",
+		"flow2:search_start_cancel_debounce",
+		"flow2:mapped_vpad_no_menu_gc_dual_fire",
 	};
 	for (const char* tag : kRequiredReach)
 	{

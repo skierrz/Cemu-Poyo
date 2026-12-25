@@ -677,6 +677,8 @@ namespace Smash4Online
 		if (deferred)
 		{
 			TransitionPhase(MatchLifecyclePhase::Searching);
+			g_resetInputEdgesMask.store(0x07u, std::memory_order_release);
+			BumpFilterSnapEpoch();
 			UpdateOnlineCssMsbtOverrides();
 			cemuLog_log(LogType::Force, "[Smash4Online] Deferred SM4M queue start (mode={}) until CSS BaseSnapshot is ready",
 				static_cast<int>(mode));
@@ -692,6 +694,8 @@ namespace Smash4Online
 		}
 		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(true);
 		TransitionPhase(MatchLifecyclePhase::Searching);
+		g_resetInputEdgesMask.store(0x07u, std::memory_order_release);
+		BumpFilterSnapEpoch();
 		if (canPracticeQueue)
 			g_pendingEnterPractice.store(true, std::memory_order_release);
 		UpdateOnlineCssMsbtOverrides();

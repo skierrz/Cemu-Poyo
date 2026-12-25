@@ -34,7 +34,17 @@ namespace ForGloryOnline::CoreBackend
 		uint16_t g_maxPingMs = 120u;
 		bool g_relayOnly = false;
 		std::array<uint8_t, 32> g_activeManifestSha256{};
+		bool g_activeManifestExplicitlySet = false;
 		std::string g_currentScene = "Boot";
+
+		bool TryResolveManifestSha256FromEnvCore(std::array<uint8_t, 32>& out) noexcept
+		{
+			if (const char* v = LookupEnv4Glory("MANIFEST_SHA256"); v && v[0] && ParseHexSha256(v, out))
+				return true;
+			if (const char* v = LookupEnv4Glory("MANIFEST"); v && v[0] && ParseHexSha256(v, out))
+				return true;
+			return false;
+		}
 		uint8_t g_roomScreen = 1u; // 1=Menus, 2=OnlineCss, 3=Room, 4=Searching/Busy, 5=Match
 
 		CoreNetHost g_netHost;
@@ -2009,6 +2019,16 @@ namespace ForGloryOnline::CoreBackend
 	{
 		std::lock_guard lk(Detail::g_mtx);
 		Detail::g_activeManifestSha256 = sha256;
+		bool anyNonZero = false;
+		for (uint8_t b : sha256)
+		{
+			if (b != 0u)
+			{
+				anyNonZero = true;
+				break;
+			}
+		}
+		Detail::g_activeManifestExplicitlySet = anyNonZero;
 	}
 
 	std::array<uint8_t, 32> GetActiveManifestSha256() noexcept
@@ -2025,6 +2045,16 @@ namespace ForGloryOnline::CoreBackend
 			Detail::g_callbacks = std::move(callbacks);
 		}
 		std::unique_lock lk(Detail::g_mtx);
+		// Seed active manifest from env before RefreshRoomRulesetCatalogLocked(), presence
+		// heartbeats, or any IPC poll can observe g_activeManifestSha256, while preserving an
+		// explicit SetActiveManifestSha256() call made prior to Init() and keeping standalone
+		// zero-manifest unit-test harnesses compatible when no manifest env var is configured.
+		if (!Detail::g_activeManifestExplicitlySet)
+		{
+			std::array<uint8_t, 32> envManifest{};
+			if (Detail::TryResolveManifestSha256FromEnvCore(envManifest))
+				Detail::g_activeManifestSha256 = envManifest;
+		}
 		Detail::g_onlineDir = onlineDir.empty() ? std::filesystem::path{} : std::filesystem::path(onlineDir);
 		Detail::g_mmHost = Detail::kDefaultMmHost;
 		Detail::g_mmPort = Detail::kDefaultMmPort;

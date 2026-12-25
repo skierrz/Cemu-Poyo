@@ -478,6 +478,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern uint16_t g_maxPingMs;
 	extern bool g_relayOnly;
 	extern std::array<uint8_t, 32> g_activeManifestSha256;
+	extern bool g_activeManifestExplicitlySet;
 	extern std::string g_currentScene;
 	extern uint8_t g_roomScreen;
 

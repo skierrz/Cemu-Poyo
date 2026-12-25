@@ -1115,12 +1115,6 @@ namespace Smash4Online
 			const uint32_t srcIdx = std::min<uint32_t>(static_cast<uint32_t>(src), 2u);
 			auto& st = g_srcInput[srcIdx];
 			const uint8_t bit = static_cast<uint8_t>(1u << srcIdx);
-			if ((g_resetInputEdgesMask.fetch_and(static_cast<uint8_t>(~bit), std::memory_order_acq_rel) & bit) != 0u)
-			{
-				st.prevHold = 0xFFFFFFFFu;
-				st.prevDir = 0xFFFFFFFFu;
-				st.dirHoldFrames = 0;
-			}
 			const uint64_t frameNow = Rollback::GetBootSwapCount();
 			const bool newFrame = (frameNow != st.lastTickFrame);
 
@@ -1136,27 +1130,13 @@ namespace Smash4Online
 			if (newFrame)
 			{
 				st.lastTickFrame = frameNow;
-				edgePress = hold & ~st.prevHold;
-				edgeRelease = ~hold & st.prevHold;
-				st.prevHold = hold;
-
-				if (dirNow == 0u)
-				{
-					st.prevDir = 0u;
-					st.dirHoldFrames = 0;
-				}
-				else if (dirNow != st.prevDir)
-				{
-					dirStep = dirNow;
-					st.prevDir = dirNow;
-					st.dirHoldFrames = 0;
-				}
-				else
-				{
-					++st.dirHoldFrames;
-					if (st.dirHoldFrames >= 18 && ((st.dirHoldFrames - 18) % 5 == 0))
-						dirStep = dirNow;
-				}
+				const bool resetEdgesPending =
+					(g_resetInputEdgesMask.fetch_and(static_cast<uint8_t>(~bit), std::memory_order_acq_rel) & bit) != 0u;
+				const auto edgeStep = StepCanonicalSourceInputEdges(
+					hold, dirNow, resetEdgesPending, st.prevHold, st.prevDir, st.dirHoldFrames);
+				edgePress = edgeStep.edgePress;
+				edgeRelease = edgeStep.edgeRelease;
+				dirStep = edgeStep.dirStep;
 			}
 
 			// ---- PRIORITY 1: Controller-driven BrawlOnline Modals ----
@@ -1560,12 +1540,14 @@ namespace Smash4Online
 			};
 
 			// Slippi Hold-Z on Online CSS (Unranked paired & Direct connected/latched ONLY; strictly blocked in Ranked & Rooms).
+			const int64_t nowUs = std::chrono::duration_cast<std::chrono::microseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count();
 			const bool holdZEligible = CanHoldZDisconnectOnCss(
 				onCss, inRoom, snap.searchMode, prompt, snap.quickChatOpen,
 				snap.pairedPeerConnected, snap.directCodeLatched, snap.isSearchingUnpaired);
 			auto tickHoldZDisconnect = [&]() -> bool {
 				const bool zHeld = (hold & kBtnZR) != 0u;
-				const bool otherHeld = (hold & ~kBtnZR) != 0u;
+				const bool otherHeld = ((hold & kCssHoldZButtonMask) & ~kBtnZR) != 0u;
 				const bool fired = st.holdZ.Step(holdZEligible, zHeld, otherHeld);
 				int maxFrames = 0;
 				for (const auto& s : g_srcInput)
@@ -1584,17 +1566,23 @@ namespace Smash4Online
 			{
 				bool pairedRematchLocked = false;
 				std::string pairedOppLocked;
+				std::chrono::steady_clock::time_point searchStartCopy{};
 				{
 					std::lock_guard lk(g_mtx);
 					pairedRematchLocked = !inRoom && curState != State::Searching &&
 					                      (g_pairedRematchState == PairedRematchState::ActiveOnCss);
 					pairedOppLocked = g_pairedOpponentName;
+					searchStartCopy = g_searchStartedAt;
 				}
 				if (newFrame)
 				{
+					const bool rawZHeldLocked = (hold & kBtnZR) != 0u;
+					const bool rawOtherHeldLocked = ((hold & kCssHoldZButtonMask) & ~kBtnZR) != 0u;
+					const bool holdZStepLocked = st.holdZClock.ShouldStep(
+						true, rawZHeldLocked, rawOtherHeldLocked, false, nowUs);
 					const int prevHoldZFrames = st.holdZ.holdFrames;
 					const bool prevHoldZWaitRelease = st.holdZ.waitRelease;
-					if (!pairedRematchLocked && tickHoldZDisconnect())
+					if (!pairedRematchLocked && holdZStepLocked && tickHoldZDisconnect())
 					{
 						st.bHoldFramesWhileLocked = 0;
 						zeroAll();
@@ -1606,9 +1594,10 @@ namespace Smash4Online
 					{
 						st.holdZ.Reset(false);
 						bool doDisc = false;
+						if (holdZStepLocked)
 						{
 							std::lock_guard lk(g_mtx);
-							doDisc = g_holdZTracker.Tick((hold & kBtnZR) != 0u, g_pairedRematchState == PairedRematchState::ActiveOnCss);
+							doDisc = g_holdZTracker.Tick(rawZHeldLocked, g_pairedRematchState == PairedRematchState::ActiveOnCss);
 						}
 						if (doDisc)
 						{
@@ -1689,7 +1678,13 @@ namespace Smash4Online
 							CancelMatchmaking();
 						}
 					}
-					else if (!inRoom && !pairedRematchLocked && curState == State::Searching && (edgePress & kBtnPlus))
+					else if (!inRoom && !pairedRematchLocked && curState == State::Searching &&
+					         CanCancelSearchingOnCssStartPress(
+					             (searchStartCopy.time_since_epoch().count() > 0)
+					                 ? std::chrono::duration_cast<std::chrono::milliseconds>(
+					                       std::chrono::steady_clock::now() - searchStartCopy).count()
+					                 : kCssSearchingStartCancelDebounceMs,
+					             (edgePress & kBtnPlus) != 0u))
 					{
 						st.practiceBlockCssStart = true;
 						g_pendingCssSfx.store(2u, std::memory_order_release);
@@ -1790,6 +1785,7 @@ namespace Smash4Online
 					const uint32_t zSrcIdx = std::min<uint32_t>(static_cast<uint32_t>(src), 2u);
 					g_unlockedZState[zSrcIdx].Reset();
 					g_pairedUnlockedHoldZ[zSrcIdx].Reset(false);
+					st.holdZClock.Reset();
 					if (newFrame)
 						(void)tickHoldZDisconnect();
 					const auto activeTeams = (rm.inRoom && !hasOptTeams) ? rm.teamsMode : (hasOptTeams ? optTeams : rm.teamsMode);
@@ -1890,16 +1886,22 @@ namespace Smash4Online
 					}
 					const uint32_t zSrcIdx = std::min<uint32_t>(static_cast<uint32_t>(src), 2u);
 					const bool rawZHeld = (hold & kBtnZR) != 0u;
-					const bool rawOtherHeld = (hold & ~kBtnZR) != 0u;
+					const bool rawOtherHeld = ((hold & kCssHoldZButtonMask) & ~kBtnZR) != 0u;
 					const bool rawZRelEdge = ((edgeRelease | release) & kBtnZR) != 0u;
+					const bool zPulseActive =
+						(g_unlockedZState[zSrcIdx].shortTapPulseFrames > 0) ||
+						g_unlockedZState[zSrcIdx].releasePulsePending;
+					const bool holdZStep = (pairedNow || holdZEligible)
+						? st.holdZClock.ShouldStep(newFrame, rawZHeld, rawOtherHeld, zPulseActive, nowUs)
+						: (st.holdZClock.Reset(), newFrame);
 					CssUnlockedZStepResult zRes{};
 					if (pairedNow)
 					{
 						st.holdZ.Reset(false);
 						zRes = StepUnlockedCssHoldZ(
 							g_pairedUnlockedHoldZ[zSrcIdx], g_unlockedZState[zSrcIdx],
-							true, newFrame, rawZHeld, rawOtherHeld, rawZRelEdge);
-						if (newFrame)
+							true, holdZStep, rawZHeld, rawOtherHeld, rawZRelEdge);
+						if (holdZStep)
 						{
 							std::lock_guard lk(g_mtx);
 							g_holdZTracker.holdFrames = g_pairedUnlockedHoldZ[zSrcIdx].holdFrames;
@@ -1918,15 +1920,15 @@ namespace Smash4Online
 					else
 					{
 						g_pairedUnlockedHoldZ[zSrcIdx].Reset(false);
-						if (newFrame)
+						if (holdZStep)
 						{
 							std::lock_guard lk(g_mtx);
 							g_holdZTracker.Reset();
 						}
 						zRes = StepUnlockedCssHoldZ(
 							st.holdZ, g_unlockedZState[zSrcIdx],
-							holdZEligible, newFrame, rawZHeld, rawOtherHeld, rawZRelEdge);
-						if (newFrame)
+							holdZEligible, holdZStep, rawZHeld, rawOtherHeld, rawZRelEdge);
+						if (holdZStep)
 						{
 							int maxFrames = 0;
 							for (const auto& s : g_srcInput)

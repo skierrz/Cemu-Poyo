@@ -2031,7 +2031,11 @@ namespace Smash4Online
 		TransitionPhase(MatchLifecyclePhase::Booting);
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
+		{
 			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(
+				ForGloryOnline::Extensions::ResolveManifestSha256FromEnv());
+		}
 #endif
 		EnsureBrawlOnlineCoreInit();
 #if defined(ENABLE_4GLORY_PLUGIN)

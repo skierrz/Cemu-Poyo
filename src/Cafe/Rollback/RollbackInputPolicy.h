@@ -117,6 +117,16 @@ namespace Rollback
 		       (activeLocalPadSource != kLocalPadSourceGameCube);
 	}
 
+	// Returns true when GameCubeAdapterDevice::SampleLocalHostPad may project a virtual
+	// Mapped* device (MappedVpad / MappedPro / MappedClassic / MappedWiimote / MappedNunchuk /
+	// MappedKeyboard) into an HPAD GameCube port. Restricted strictly to callers with
+	// allowMappedFallback==true (in-match rollback capture or explicit map_controllers mode)
+	// so virtual VPAD/KPAD menu inputs never dual-fire into HPAD alongside VPADRead/KPADRead.
+	inline constexpr bool ShouldAllowVirtualMappedGcProjection(bool allowMappedFallback) noexcept
+	{
+		return allowMappedFallback;
+	}
+
 	// Controller kind tags for ResolveMappedHostControllerSlot (slots 0..7):
 	//   0 = None, 1 = VPAD, 2 = Pro, 3 = Classic, 4 = Wiimote
 	inline constexpr uint8_t kMappedCtrlKindNone = 0u;

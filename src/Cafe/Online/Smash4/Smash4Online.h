@@ -3660,11 +3660,133 @@ namespace Smash4Online
 	inline constexpr int kCssShortZTapMaxFrames = 12;
 	inline constexpr uint32_t kCssShortZCanonicalBtnZr = 0x0040u;
 	inline constexpr uint32_t kCssShortZCanonicalBtnX  = 0x2000u;
+	// Canonical digital button bits live in [0..15]; mask out VPAD stick-emulation high bits
+	// (0x7F800000) so tilting the CSS cursor stick never falsely combo-cancels Z/ZR taps or holds.
+	inline constexpr uint32_t kCssHoldZButtonMask = 0x0000FFFFu;
+	// Nominal 60Hz tick period in microseconds (1,000,000 / 60 = 16,666 us) so Hold-Z / short-Z
+	// timing stays identical (~200ms short-tap cap, ~800ms disconnect, ~33ms synthetic pulse)
+	// even when VSync=0 runs menus unthrottled at 140-180+ FPS.
+	inline constexpr int64_t kCssHoldZTickPeriodUs = 16666;
+	// Minimum elapsed time after locking CSS into Searching before a START/+ rising edge on
+	// locked CSS may cancel search (blocks cross-source duplicate/bounce self-cancels).
+	inline constexpr int64_t kCssSearchingStartCancelDebounceMs = 200;
 
 	inline constexpr uint32_t ResolveUnlockedCssShortZInjectButton(bool hasPortColorPatch) noexcept
 	{
 		return hasPortColorPatch ? kCssShortZCanonicalBtnZr : kCssShortZCanonicalBtnX;
 	}
+
+	inline constexpr bool CanCancelSearchingOnCssStartPress(
+		int64_t elapsedSinceSearchStartMs,
+		bool startEdgePress) noexcept
+	{
+		return startEdgePress && (elapsedSinceSearchStartMs >= kCssSearchingStartCancelDebounceMs);
+	}
+
+	struct CanonicalSourceEdgeStep
+	{
+		uint32_t edgePress = 0u;
+		uint32_t edgeRelease = 0u;
+		uint32_t dirStep = 0u;
+		bool consumedReset = false;
+	};
+
+	// Advances per-source button/direction edge state on a new frame.
+	// When resetEdgesPending is true (e.g. modal opened or CSS locked into Searching),
+	// latches prevHold=hold and prevDir=dirNow with ZERO edgePress/edgeRelease/dirStep
+	// so neither held buttons (cross-source START) nor unheld buttons (fake B/ZR release)
+	// can misfire on the state transition.
+	inline CanonicalSourceEdgeStep StepCanonicalSourceInputEdges(
+		uint32_t hold,
+		uint32_t dirNow,
+		bool resetEdgesPending,
+		uint32_t& prevHold,
+		uint32_t& prevDir,
+		int& dirHoldFrames) noexcept
+	{
+		CanonicalSourceEdgeStep out{};
+		if (resetEdgesPending)
+		{
+			prevHold = hold;
+			prevDir = dirNow;
+			dirHoldFrames = 0;
+			out.consumedReset = true;
+			return out;
+		}
+		out.edgePress = hold & ~prevHold;
+		out.edgeRelease = ~hold & prevHold;
+		prevHold = hold;
+
+		if (dirNow == 0u)
+		{
+			prevDir = 0u;
+			dirHoldFrames = 0;
+		}
+		else if (dirNow != prevDir)
+		{
+			out.dirStep = dirNow;
+			prevDir = dirNow;
+			dirHoldFrames = 0;
+		}
+		else
+		{
+			++dirHoldFrames;
+			if (dirHoldFrames >= 18 && ((dirHoldFrames - 18) % 5 == 0))
+				out.dirStep = dirNow;
+		}
+		return out;
+	}
+
+	struct CssHoldZClock
+	{
+		int64_t lastTickUs = -1;
+		bool prevRawZHeld = false;
+
+		void Reset() noexcept
+		{
+			lastTickUs = -1;
+			prevRawZHeld = false;
+		}
+
+		// Paces Hold-Z / short-Z accumulation and synthetic pulse delivery to at most nominal
+		// 60Hz (16.67ms/tick) with a phase accumulator (zero quantization drift at 120/144/180Hz)
+		// while immediately stepping on Z press/release or combo-cancel when no pulse is in flight.
+		bool ShouldStep(bool newBootFrame, bool rawZHeld, bool rawOtherHeld, bool pulseActive, int64_t nowUs) noexcept
+		{
+			if (!newBootFrame)
+				return false;
+			auto advanceAccum = [&]() noexcept -> bool {
+				if (lastTickUs < 0 || nowUs < lastTickUs)
+				{
+					lastTickUs = nowUs;
+					return true;
+				}
+				if ((nowUs - lastTickUs) >= kCssHoldZTickPeriodUs)
+				{
+					lastTickUs += kCssHoldZTickPeriodUs;
+					if ((nowUs - lastTickUs) >= kCssHoldZTickPeriodUs)
+						lastTickUs = nowUs;
+					return true;
+				}
+				return false;
+			};
+			const bool edgeChanged = (rawZHeld != prevRawZHeld);
+			prevRawZHeld = rawZHeld;
+			if (pulseActive)
+				return advanceAccum();
+			if (edgeChanged || (rawZHeld && rawOtherHeld))
+			{
+				lastTickUs = nowUs;
+				return true;
+			}
+			if (!rawZHeld)
+			{
+				lastTickUs = -1;
+				return true;
+			}
+			return advanceAccum();
+		}
+	};
 
 	// Maps raw Hold-Z progress (0..1 over 0..kCssDisconnectHoldFrames) onto Mockup 03's
 	// Option A hold-bar fill (0.0 during the short-tap window < kCssShortZTapMaxFrames,

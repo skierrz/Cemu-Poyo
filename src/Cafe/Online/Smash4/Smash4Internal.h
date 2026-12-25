@@ -203,6 +203,7 @@ namespace Smash4Online::Detail
 		bool practiceBlockCssStart = false;
 		bool lastFrameConsumedByModal = false;
 		CssHoldZTracker holdZ{};
+		CssHoldZClock holdZClock{};
 	};
 
 	struct PanelLumenBinding

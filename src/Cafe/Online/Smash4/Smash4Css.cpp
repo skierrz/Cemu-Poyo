@@ -2447,6 +2447,8 @@ namespace Smash4Online::Detail
 				g_cssMsbtRefreshPending = true;
 			}
 			SendS4cpPacket();
+			g_resetInputEdgesMask.store(0x07u, std::memory_order_release);
+			BumpFilterSnapEpoch();
 			UpdateOnlineCssMsbtOverrides();
 			g_pendingCssSfx.store(1u, std::memory_order_release);
 			{

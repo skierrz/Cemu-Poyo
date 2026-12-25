@@ -545,6 +545,9 @@ namespace ForGloryOnline::CoreBackend
 				std::array<uint8_t, 32> wanted{};
 				if (!ParseHexSha256(targetManifestHex, wanted) || wanted != g_activeManifestSha256)
 				{
+					const std::string activeHex = BytesToHexLower(g_activeManifestSha256.data(), g_activeManifestSha256.size());
+					EmitLog("[ForGlory:IPC] refused req=" + reqId + " (mod manifest mismatch: want=" +
+						targetManifestHex.substr(0, 12) + " active=" + activeHex.substr(0, 12) + ")");
 					g_lastIpcStatus = "refused";
 					g_lastIpcMsg = "mod manifest mismatch";
 					WriteGameStatusLocked(true);

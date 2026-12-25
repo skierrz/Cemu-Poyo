@@ -857,6 +857,8 @@ namespace nsyshid
 				}
 				if (RollbackHarness::IsVirtualMappedDeviceKind(vkind))
 				{
+					if (!Rollback::ShouldAllowVirtualMappedGcProjection(allowMappedFallback))
+						return false;
 					ProjectVirtualMappedPadToGc(vkind, vpad, outPad);
 					return true;
 				}

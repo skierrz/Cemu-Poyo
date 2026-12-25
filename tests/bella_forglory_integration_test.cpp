@@ -10720,6 +10720,140 @@ namespace
 
 		std::printf("  [PASS] Suite 46: In-match Room Keepalive & 4xM/Vanilla Room S4RM->S4SK Setup Key Parity\n");
 	}
+
+	// =========================================================================
+	// Suite 47: Regression test for flow_5 startup race:
+	//   CoreBackend::Init() must seed g_activeManifestSha256 from FORGLORY_MANIFEST_SHA256
+	//   (or canonical Vanilla default) BEFORE g_initialized=true / any GetRoomSnapshot() ->
+	//   PollJoinRoomIpcLocked() call can consume a pre-launch join-room.json, while still
+	//   preserving an explicit SetActiveManifestSha256() call made before Init() and still
+	//   refusing genuine targetManifestSha256 mismatches.
+	// =========================================================================
+	void TestInitSeedsManifestFromEnvBeforeIpcPoll()
+	{
+		namespace fs = std::filesystem;
+		const fs::path tmpDir = fs::temp_directory_path() / "forglory_suite47_manifest_init_race";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+
+		auto setEnvVar = [](const char* k, const char* v) {
+#if defined(_WIN32)
+			_putenv_s(k, v ? v : "");
+#else
+			if (v && v[0]) setenv(k, v, 1);
+			else unsetenv(k);
+#endif
+		};
+		auto saveEnv = [](const char* k) -> std::string {
+			const char* v = std::getenv(k);
+			return v ? std::string(v) : std::string{};
+		};
+		const std::string savedFgManifestSha = saveEnv("FORGLORY_MANIFEST_SHA256");
+		const std::string savedSmManifestSha = saveEnv("SM4SHNET_MANIFEST_SHA256");
+		const std::string savedFgManifest = saveEnv("FORGLORY_MANIFEST");
+		const std::string savedSmManifest = saveEnv("SM4SHNET_MANIFEST");
+		const std::string savedModKey = saveEnv("FORGLORY_MOD_KEY");
+		auto restoreEnvs = [&]() {
+			setEnvVar("FORGLORY_MANIFEST_SHA256", savedFgManifestSha.c_str());
+			setEnvVar("SM4SHNET_MANIFEST_SHA256", savedSmManifestSha.c_str());
+			setEnvVar("FORGLORY_MANIFEST", savedFgManifest.c_str());
+			setEnvVar("SM4SHNET_MANIFEST", savedSmManifest.c_str());
+			setEnvVar("FORGLORY_MOD_KEY", savedModKey.c_str());
+		};
+
+		try
+		{
+			const auto manifest4xm = smash4_online::plugins::mod_ruleset_v304::kCanonical4xm182Manifests[0];
+			auto toHex = [](const std::array<uint8_t, 32>& d) -> std::string {
+				static constexpr char kHex[] = "0123456789abcdef";
+				std::string out;
+				out.reserve(64u);
+				for (uint8_t b : d)
+				{
+					out.push_back(kHex[(b >> 4) & 0xFu]);
+					out.push_back(kHex[b & 0xFu]);
+				}
+				return out;
+			};
+			const std::string hex4xm = toHex(manifest4xm);
+			const std::string hexVanilla = toHex(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+
+			// Seed user.json + pre-launch 4xM join-room.json before Init() (exact flow_5 startup order).
+			{
+				std::ofstream u(tmpDir / "user.json", std::ios::out | std::ios::binary | std::ios::trunc);
+				u << R"({"uid":"11111111-1111-4111-8111-111111111101","playKey":"test_play_key_suite47_manifest_race","displayName":"SelfP1","connectCode":"LOC#1"})";
+			}
+			{
+				std::ofstream jf(tmpDir / "join-room.json", std::ios::out | std::ios::binary | std::ios::trunc);
+				jf << R"({"id":"f5-4xm-create","kind":"create","code":"4XMTST","isPrivate":true,"maxPlayers":2,"teams":false,"targetManifestSha256":")"
+				   << hex4xm << R"("})";
+			}
+
+			// Clear any previous state to simulate cold process boot (all-zero manifest) and set ONLY
+			// env FORGLORY_MANIFEST_SHA256 (do NOT call SetActiveManifestSha256 with the 4xM digest).
+			ForGloryOnline::CoreBackend::Shutdown();
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256({});
+			ForGloryOnline::CoreBackend::SetActive(true);
+			setEnvVar("FORGLORY_MANIFEST_SHA256", hex4xm.c_str());
+			setEnvVar("SM4SHNET_MANIFEST_SHA256", "");
+			setEnvVar("FORGLORY_MANIFEST", "");
+			setEnvVar("SM4SHNET_MANIFEST", "");
+			setEnvVar("FORGLORY_MOD_KEY", "");
+
+			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43998u, "https://4glory.gg", {});
+
+			// 1) Active manifest must ALREADY match FORGLORY_MANIFEST_SHA256 immediately after Init().
+			BFG_CHECK(ForGloryOnline::CoreBackend::GetActiveManifestSha256() == manifest4xm);
+
+			// 2) Immediate GetRoomSnapshot() (simulating harness smash4_status polling before OnTitleLoaded)
+			//    must accept f5-4xm-create instead of refusing "mod manifest mismatch".
+			(void)ForGloryOnline::CoreBackend::GetRoomSnapshot();
+			ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+			BFG_CHECK(ForGloryOnline::CoreBackend::GetLastIpcStatus() == "accepted");
+
+			// 3) Genuine targetManifestSha256 mismatch MUST still be refused cleanly.
+			{
+				std::ofstream jf(tmpDir / "join-room.json", std::ios::out | std::ios::binary | std::ios::trunc);
+				jf << R"({"id":"f5-4xm-bad","kind":"create","code":"BADMNF","isPrivate":true,"maxPlayers":2,"teams":false,"targetManifestSha256":")"
+				   << hexVanilla << R"("})";
+			}
+			ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+			BFG_CHECK(ForGloryOnline::CoreBackend::GetLastIpcStatus() == "refused");
+
+			// 4) SM4SHNET_MANIFEST alias is also honored by CoreBackend::Init(), and with no env var
+			//    Extensions::ResolveManifestSha256FromEnv() defaults cleanly to canonical Vanilla +DLC.
+			ForGloryOnline::CoreBackend::Shutdown();
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256({});
+			setEnvVar("FORGLORY_MANIFEST_SHA256", "");
+			setEnvVar("SM4SHNET_MANIFEST", hexVanilla.c_str());
+			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43998u, "https://4glory.gg", {});
+			BFG_CHECK(ForGloryOnline::CoreBackend::GetActiveManifestSha256() == smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+			setEnvVar("SM4SHNET_MANIFEST", "");
+			BFG_CHECK(ForGloryOnline::Extensions::ResolveManifestSha256FromEnv() == smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+
+			// 5) Explicit SetActiveManifestSha256() called BEFORE Init() is preserved over env/default.
+			ForGloryOnline::CoreBackend::Shutdown();
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(manifest4xm);
+			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43998u, "https://4glory.gg", {});
+			BFG_CHECK(ForGloryOnline::CoreBackend::GetActiveManifestSha256() == manifest4xm);
+
+			ForGloryOnline::CoreBackend::Shutdown();
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+			ForGloryOnline::CoreBackend::SetActive(false);
+		}
+		catch (...)
+		{
+			ForGloryOnline::CoreBackend::Shutdown();
+			ForGloryOnline::CoreBackend::SetActive(false);
+			restoreEnvs();
+			fs::remove_all(tmpDir, ec);
+			throw;
+		}
+		restoreEnvs();
+		fs::remove_all(tmpDir, ec);
+		std::printf("  [PASS] Suite 47: CoreBackend::Init Seeds Manifest From Env Before IPC Poll\n");
+	}
 } // namespace
 
 int main()
@@ -10861,10 +10995,13 @@ int main()
 		std::printf("[45/46] TestRoom2To4pCapacityAndOverflowRegressions...\n");
 		std::fflush(stdout);
 		TestRoom2To4pCapacityAndOverflowRegressions();
-		std::printf("[46/46] TestInMatchRoomKeepaliveWithoutReopeningMmSocket...\n");
+		std::printf("[46/47] TestInMatchRoomKeepaliveWithoutReopeningMmSocket...\n");
 		std::fflush(stdout);
 		TestInMatchRoomKeepaliveWithoutReopeningMmSocket();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 46 SUITES PASSED\n");
+		std::printf("[47/47] TestInitSeedsManifestFromEnvBeforeIpcPoll...\n");
+		std::fflush(stdout);
+		TestInitSeedsManifestFromEnvBeforeIpcPoll();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 47 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)
