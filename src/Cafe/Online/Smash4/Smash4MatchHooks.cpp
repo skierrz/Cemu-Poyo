@@ -726,6 +726,7 @@ namespace Smash4Online::Detail
 						}
 					}
 					g_practiceFighterActivated.store(false, std::memory_order_release);
+					g_meleeIntroAbortGate.Reset();
 					g_inMeleeScene.store(false, std::memory_order_release);
 					g_inPracticeQueue.store(true, std::memory_order_release);
 					cemuLog_log(LogType::Force, "[Smash4Online] LaunchMelee redirected -> PracticeScene waiting room (fid={}, cid={}, seq=0x{:08x}, mgr=0x{:08x})",
@@ -737,6 +738,7 @@ namespace Smash4Online::Detail
 		}
 		if (g_state.load(std::memory_order_relaxed) == State::LaunchingMatch)
 		{
+			g_meleeIntroAbortGate.Reset();
 			MatchSetup setupCopy;
 			int localMatchSlot = 0;
 			{
@@ -813,6 +815,7 @@ namespace Smash4Online::Detail
 		if (g_state.load(std::memory_order_acquire) != State::InMatchRollback)
 			g_matchCtrlThis.store(0u, std::memory_order_release);
 		g_liveMatchFrameCached.store(0u, std::memory_order_release);
+		g_meleeIntroAbortGate.Reset();
 		if (!g_inPracticeQueue.load(std::memory_order_acquire))
 			g_inMeleeScene.store(true, std::memory_order_release);
 		{
@@ -1154,11 +1157,13 @@ namespace Smash4Online::Detail
 			g_battleCtrlThis.store(meleePause, std::memory_order_release);
 		if (g_pendingMeleeAbortFlags.load(std::memory_order_acquire) && meleePause >= 0x10000000u)
 		{
-			ApplyMeleeAbortFlags(meleePause);
-			bool expected = false;
-			if (g_loggedLrasFadeAbort.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+			if (ApplyMeleeAbortFlags(meleePause))
 			{
-				cemuLog_log(LogType::Force, "[Smash4Online] State_CheckLRAS applied abort flags (+0x18C=0,+0x18A=1,+0x18B=1) on 0x{:08x}", meleePause);
+				bool expected = false;
+				if (g_loggedLrasFadeAbort.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+				{
+					cemuLog_log(LogType::Force, "[Smash4Online] State_CheckLRAS applied abort flags (+0x18C=0,+0x18A=1,+0x18B=1) on 0x{:08x}", meleePause);
+				}
 			}
 		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
@@ -1170,12 +1175,35 @@ namespace Smash4Online::Detail
 		if (meleePause >= 0x10000000u && g_battleCtrlThis.load(std::memory_order_relaxed) == 0u)
 			g_battleCtrlThis.store(meleePause, std::memory_order_release);
 		if (g_pendingMeleeAbortFlags.load(std::memory_order_acquire) && meleePause >= 0x10000000u)
-			ApplyMeleeAbortFlags(meleePause);
+			(void)ApplyMeleeAbortFlags(meleePause);
+		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
+	PoyoBridge::GuestHookAction HookMeleeSceneIntroWait(PoyoBridge::GuestHookContext&, void*) noexcept
+	{
+		g_meleeIntroAbortGate.OnIntroWaitTick();
+		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
+	PoyoBridge::GuestHookAction HookMeleeSceneStateBattle(PoyoBridge::GuestHookContext&, void*) noexcept
+	{
+		uint32_t deferredFrames = 0u;
+		const bool wasIntro = g_meleeIntroAbortGate.OnBattleEntered(deferredFrames);
+		if (wasIntro && g_pendingMeleeAbortFlags.load(std::memory_order_acquire))
+		{
+			cemuLog_log(LogType::Force,
+				"[Smash4Online] MeleeScene::State_Battle entered after {}f intro deferral - applying native LRAS abort",
+				deferredFrames);
+			const uint32_t bc = g_battleCtrlThis.load(std::memory_order_acquire);
+			if (bc >= 0x10000000u)
+				(void)ApplyMeleeAbortFlags(bc);
+		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
 	PoyoBridge::GuestHookAction HookOnExitResult(PoyoBridge::GuestHookContext&, void*) noexcept
 	{
+		g_meleeIntroAbortGate.Reset();
 		g_inMeleeScene.store(false, std::memory_order_release);
 		if (g_abortingToCss.load(std::memory_order_relaxed))
 			cemuLog_log(LogType::Force, "[Smash4Online] Native LRAS exit: MeleeScene::onExitResult");
@@ -1204,6 +1232,7 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookState5ReturnToCss(PoyoBridge::GuestHookContext&, void*) noexcept
 	{
+		g_meleeIntroAbortGate.Reset();
 		g_inMeleeScene.store(false, std::memory_order_release);
 		if (g_abortingToCss.load(std::memory_order_relaxed))
 			cemuLog_log(LogType::Force, "[Smash4Online] Native LRAS exit: MeleeLocalSequenceScene::State5_ReturnToCSS");
@@ -1238,6 +1267,7 @@ namespace Smash4Online::Detail
 		if (g_state.load(std::memory_order_acquire) != State::InMatchRollback)
 			g_matchCtrlThis.store(0u, std::memory_order_release);
 		g_liveMatchFrameCached.store(0u, std::memory_order_release);
+		g_meleeIntroAbortGate.Reset();
 		g_inMeleeScene.store(false, std::memory_order_release);
 		g_activeMatchPauseEnabled.store(false, std::memory_order_release);
 		g_inNativeRuleFlow.store(false, std::memory_order_release);
@@ -1327,8 +1357,10 @@ namespace Smash4Online::Detail
 			ApplyOnlineCssRulesAndAutoJoin(true);
 		if (GetMatchLifecyclePhase() == MatchLifecyclePhase::ReturningToCss)
 		{
-			// Guarantee FadeManager is never left faded out (solid white from 0x02FC6300 LRAS abort) on CSS entry.
+			// Guarantee FadeManager is never left faded out (solid white from 0x02FC6300 LRAS abort) on CSS entry,
+			// and restore MenuCommonMgr full mode if a forced SceneReplace bypassed SystemIngameCallScene::OnExit.
 			ClearStuckFadeOutIfNeeded(ctx);
+			EnsureMenuCommonFullModeIfNeeded(ctx);
 			// Restore remembered local player CSS selection on return to local CSS.
 			int retSlot = 0;
 			bool inRoomNow = false;
@@ -1425,11 +1457,13 @@ namespace Smash4Online::Detail
 			g_battleCtrlThis.store(meleePause, std::memory_order_release);
 			if (g_pendingMeleeAbortFlags.load(std::memory_order_acquire))
 			{
-				ApplyMeleeAbortFlags(meleePause);
-				bool expected = false;
-				if (g_loggedUnpausedAbort.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+				if (ApplyMeleeAbortFlags(meleePause))
 				{
-					cemuLog_log(LogType::Force, "[Smash4Online] MeleePause::State_Unpaused applied abort flags (+0x18C=0,+0x18A=1,+0x18B=1) on 0x{:08x}", meleePause);
+					bool expected = false;
+					if (g_loggedUnpausedAbort.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+					{
+						cemuLog_log(LogType::Force, "[Smash4Online] MeleePause::State_Unpaused applied abort flags (+0x18C=0,+0x18A=1,+0x18B=1) on 0x{:08x}", meleePause);
+					}
 				}
 			}
 		}
@@ -1482,7 +1516,7 @@ namespace Smash4Online::Detail
 				g_battleCtrlThis.store(meleePause, std::memory_order_release);
 			if (g_pendingMeleeAbortFlags.load(std::memory_order_acquire))
 			{
-				ApplyMeleeAbortFlags(meleePause);
+				(void)ApplyMeleeAbortFlags(meleePause);
 				return PoyoBridge::GuestHookAction::RunOriginal;
 			}
 		}
@@ -1645,7 +1679,7 @@ namespace Smash4Online
 		PoyoBridge::RegisterGuestHook(0x02FBD100u, &HookIsResultFinished, nullptr, true);
 		PoyoBridge::RegisterGuestHook(0x02FBD1E0u, &HookOnExitResult, nullptr, true);
 		PoyoBridge::RegisterGuestHook(0x021773A8u, &HookState5ReturnToCss, nullptr, true);
-		PoyoBridge::RegisterGuestHook(0x02176FACu, &HookPushCss, nullptr, true);
+		PoyoBridge::RegisterGuestHook(0x02176FACu, &HookPushCss, nullptr, false);
 		PoyoBridge::RegisterGuestHook(0x02FC5A24u, &HookPauseUpdatePaused, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(0x02677778u, { 0x7C0802A6u, 0x90010004u, 0x9421FFF8u, 0x489A9695u }))
 			PoyoBridge::RegisterGuestHook(0x02677778u, &HookCanTakeSnapshot, nullptr, true);
@@ -1664,6 +1698,14 @@ namespace Smash4Online
 			PoyoBridge::RegisterGuestHook(0x02FC6374u, &HookCheckLras, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(0x02FC577Cu, { 0x8803018Cu, 0x2C000000u, 0x4182000Cu, 0x38600000u }))
 			PoyoBridge::RegisterGuestHook(0x02FC577Cu, &HookGetQuitState, nullptr, true);
+		if (PoyoBridge::VerifyGuestSig4(kVaMeleeSceneIntroWait, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x90010014u }))
+			PoyoBridge::RegisterGuestHook(kVaMeleeSceneIntroWait, &HookMeleeSceneIntroWait, nullptr, true);
+		if (PoyoBridge::VerifyGuestSig4(kVaMeleeSceneStateBattle, { 0x9421F510u, 0xBF010AD0u, 0x7C0802A6u, 0x90010AF4u }))
+			PoyoBridge::RegisterGuestHook(kVaMeleeSceneStateBattle, &HookMeleeSceneStateBattle, nullptr, true);
+		if (PoyoBridge::VerifyGuestSig4(kVaMenuCommonSwitchMode, { 0x9421FFE8u, 0x7C0802A6u, 0xBF810008u, 0x7C7E1B78u }))
+			g_hasMenuCommonSwitchMode = true;
+		if (PoyoBridge::VerifyGuestSig4(kVaMenuCommonLoadSync, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x90010014u }))
+			g_hasMenuCommonLoadSync = true;
 		// Layer C: Runtime MSBT override + Online menu button hooks (verified above)
 		if (PoyoBridge::VerifyGuestSig4(0x0337A100u, { 0x7C0802A6u, 0x9421FFE8u, 0xBF810008u, 0x7C7C1B78u }))
 			PoyoBridge::RegisterGuestHook(0x0337A100u, &HookMsbtGetTextByLabel, nullptr, true);
@@ -1687,7 +1729,7 @@ namespace Smash4Online
 		if (PoyoBridge::VerifyGuestSig4(kVaLumenMcDtor, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x93C10008u }))
 			g_hasLumenMcDtor = true;
 		if (PoyoBridge::VerifyGuestSig4(0x029ACE04u, { 0x9421FFF0u, 0x7C0802A6u, 0xBFC10008u, 0x90010014u }))
-			PoyoBridge::RegisterGuestHook(0x029ACE04u, &HookMenuButtonOpenView, nullptr, true);
+			PoyoBridge::RegisterGuestHook(0x029ACE04u, &HookMenuButtonOpenView, nullptr, false);
 		if (PoyoBridge::VerifyGuestSig4(0x02028920u, { 0x7C0802A6u, 0x9421FF58u, 0x93E100A4u, 0x93A1009Cu }))
 			PoyoBridge::RegisterGuestHook(0x02028920u, &HookBootSeqEnterState, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(0x02C881D4u, { 0x9421FF40u, 0xBF2100A4u, 0x7C0802A6u, 0x7C7F1B78u }))
@@ -1747,7 +1789,7 @@ namespace Smash4Online
 		if (PoyoBridge::VerifyGuestSig4(0x02051650u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }))
 			PoyoBridge::RegisterGuestHook(0x02051650u, &HookCssBlockOfflineExitReturnZero, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(0x020523B8u, { 0x9421F518u, 0x7C0802A6u, 0xBF610AD4u, 0x7C7B1B78u }))
-			PoyoBridge::RegisterGuestHook(0x020523B8u, &HookCssBlockOfflineExitVoid, nullptr, true);
+			PoyoBridge::RegisterGuestHook(0x020523B8u, &HookCssBlockOfflineExitVoid, nullptr, false);
 		if (PoyoBridge::VerifyGuestSig4(kVaCssBaseFinalize, { 0x9421FDB8u, 0xBF610234u, 0x7C0802A6u, 0x9001024Cu }))
 		{
 			g_hasCssBaseFinalize = true;

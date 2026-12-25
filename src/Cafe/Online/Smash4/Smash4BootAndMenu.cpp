@@ -183,6 +183,54 @@ namespace Smash4Online::Detail
 		}
 	}
 
+	void EnsureMenuCommonFullModeIfNeeded(PoyoBridge::GuestHookContext& ctx) noexcept
+	{
+		// USA v304 MenuCommonMgr (*[0x102F900C]): SystemIngameCallScene::OnEnter (0x0224A960)
+		// switches MenuCommonMgr to minimalMode=1 (destroying MenuBackgroundController). If a
+		// forced SceneReplace bypassed SystemIngameCallScene::OnExit (0x0224A9D8), restore full
+		// menu mode synchronously via MenuCommonMgr::SwitchMode(mgr, 0) / LoadSync(mgr, 0) so
+		// MenuButtonSequenceScene (0x0299C0D8) always has a valid MenuBackgroundController.
+		if (!memory_isAddressRangeAccessible(kVaMenuCommonMgrPtr, 4u))
+			return;
+		const uint32_t mgr = ReadBE32(kVaMenuCommonMgrPtr);
+		if (mgr < 0x10000000u || !memory_isAddressRangeAccessible(mgr, 0x10u))
+			return;
+		const uint32_t state = ReadBE32(mgr + 0x00u);
+		const uint8_t minimalMode = ReadU8(mgr + 0x0Du);
+		const MenuCommonRestoreAction action = ResolveMenuCommonRestoreAction(state, minimalMode);
+		if (action == MenuCommonRestoreAction::None)
+			return;
+		uint32_t callVa = 0u;
+		const char* fnName = "";
+		if (action == MenuCommonRestoreAction::SwitchToFullMode && g_hasMenuCommonSwitchMode)
+		{
+			callVa = kVaMenuCommonSwitchMode;
+			fnName = "SwitchMode";
+		}
+		else if (action == MenuCommonRestoreAction::LoadSyncFullMode && g_hasMenuCommonLoadSync)
+		{
+			callVa = kVaMenuCommonLoadSync;
+			fnName = "LoadSync";
+		}
+		if (callVa == 0u)
+			return;
+		const uint32_t sr3 = ctx.gpr[3];
+		const uint32_t sr4 = ctx.gpr[4];
+		const uint32_t sr5 = ctx.gpr[5];
+		const uint32_t sr6 = ctx.gpr[6];
+		PoyoBridge::CallGuest(ctx, callVa, mgr, 0u);
+		ctx.gpr[3] = sr3;
+		ctx.gpr[4] = sr4;
+		ctx.gpr[5] = sr5;
+		ctx.gpr[6] = sr6;
+		const uint32_t newState = ReadBE32(mgr + 0x00u);
+		const uint8_t newMinimal = ReadU8(mgr + 0x0Du);
+		cemuLog_log(LogType::Force,
+			"[Smash4OnlineUI] Restored MenuCommonMgr via {} (mgr=0x{:08x} state {}->{} minimal {}->{})",
+			fnName, mgr, state, newState,
+			static_cast<unsigned>(minimalMode), static_cast<unsigned>(newMinimal));
+	}
+
 	bool TryConsumePendingSceneReplace(PoyoBridge::GuestHookContext& ctx) noexcept
 	{
 		const uint32_t peekVa = g_pendingReplaceSceneNameVa.load(std::memory_order_acquire);
@@ -731,6 +779,7 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookMenuButtonOpenView(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
+		EnsureMenuCommonFullModeIfNeeded(ctx);
 		if (g_bootToOnlineWantWifiView.load(std::memory_order_acquire) && ctx.gpr[4] == 0u)
 		{
 			g_bootToOnlineWantWifiView.store(false, std::memory_order_release);

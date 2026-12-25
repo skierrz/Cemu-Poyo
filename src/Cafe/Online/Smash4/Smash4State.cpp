@@ -376,6 +376,7 @@ namespace Smash4Online::Detail
 
 	std::array<SourceInputState, 3> g_srcInput{}; // 0=VPAD, 1=KPAD, 2=GC
 	std::atomic<uint8_t> g_resetInputEdgesMask{ 0u };
+	ModalInputCrossSourceDeduper g_modalCrossSourceDeduper{};
 
 	// Layer C: Search/mode HUD + Direct/Room code prompt state
 	BrawlOnlineCore::SearchMode g_activeSearchMode = BrawlOnlineCore::SearchMode::Unranked;
@@ -398,6 +399,9 @@ namespace Smash4Online::Detail
 	bool g_hasGetGameState = false;
 	bool g_hasResolveAppState = false;
 	bool g_hasStateLrasDone = false;
+	bool g_hasMenuCommonSwitchMode = false;
+	bool g_hasMenuCommonLoadSync = false;
+	MeleeIntroAbortGate g_meleeIntroAbortGate{};
 	std::atomic<bool> g_pendingMenuSeqToCss{ false };
 	std::atomic<bool> g_pendingMenuViewExit{ false };
 	// Test-only mock room state (zero effect unless smash4_mock_room_state is called)

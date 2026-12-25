@@ -931,6 +931,239 @@ namespace
 
 		std::printf("[OK] TestCrossSourceCssStartEdgeResetAndNoDualCancel\n");
 	}
+
+	// -------------------------------------------------------------------------
+	// Suite 8: Crash #101 (MenuCommonMgr Full-Mode Invariant + Intro Abort Gate)
+	// -------------------------------------------------------------------------
+	void TestCrash101MenuCommonMgrAndIntroAbortGate()
+	{
+		using namespace Smash4Online;
+
+		// 1. Layer 1A: Exhaustive MenuCommonMgr (state, minimalMode) restoration matrix.
+		//    SystemIngameCallScene::OnEnter sets minimalMode=1 (destroying MenuBackgroundController).
+		//    If a forced SceneReplace bypasses SystemIngameCallScene::OnExit, (state=2, minimalMode=1)
+		//    MUST trigger SwitchToFullMode (MenuCommonMgr::SwitchMode(mgr, 0) @ 0x0309BC84);
+		//    unloaded/loading/unloading states MUST trigger LoadSyncFullMode (@ 0x0309BFAC);
+		//    already-full (state=2, minimalMode=0) MUST be a zero-cost no-op.
+		for (uint32_t st = 0u; st <= 4u; ++st)
+		{
+			for (uint8_t minMode = 0u; minMode <= 2u; ++minMode)
+			{
+				const auto act = ResolveMenuCommonRestoreAction(st, minMode);
+				if (st == 2u && minMode == 0u)
+					VC_CHECK(act == MenuCommonRestoreAction::None);
+				else if (st == 2u && minMode != 0u)
+					VC_CHECK(act == MenuCommonRestoreAction::SwitchToFullMode);
+				else
+					VC_CHECK(act == MenuCommonRestoreAction::LoadSyncFullMode);
+			}
+		}
+		Reached("crash101:menu_common_restore_matrix");
+
+		// 2. Layer 1B-1: Preserve BattleFreeze mask (0x10496A48) once inside MeleePause's
+		//    quit pipeline, while still clearing it when aborting from normal paused/unpaused states.
+		VC_CHECK(ShouldClearGlobalPauseMaskOnAbort(0u));
+		VC_CHECK(ShouldClearGlobalPauseMaskOnAbort(0x02FC5D54u)); // State_Unpaused
+		VC_CHECK(ShouldClearGlobalPauseMaskOnAbort(0x02FC5A24u)); // State_Paused
+		VC_CHECK(!ShouldClearGlobalPauseMaskOnAbort(0x02FC6300u)); // State_LrasDone
+		VC_CHECK(!ShouldClearGlobalPauseMaskOnAbort(0x02FC6374u)); // State_CheckLRAS
+		VC_CHECK(!ShouldClearGlobalPauseMaskOnAbort(0x02FC647Cu)); // State_BeginQuit
+		VC_CHECK(!ShouldClearGlobalPauseMaskOnAbort(0x02FC6570u)); // State_QuitEnd
+		VC_CHECK(IsMeleePauseInQuitPipeline(0x02FC6374u));
+		VC_CHECK(!IsMeleePauseInQuitPipeline(0x02FC5D54u));
+		Reached("crash101:pause_mask_preserved_in_quit_pipeline");
+
+		// 3. Layer 1B-2: Countdown LRAS (e.g. Game 2 frame 50 during MeleeScene::State_IntroWait)
+		//    defers MeleePause abort flags until State_Battle enters, while bounding deferral at
+		//    kMaxIntroAbortDeferFrames (270f) so stalled mod intros still exit cleanly.
+		{
+			MeleeIntroAbortGate gate{};
+			VC_CHECK(!gate.IsDeferring());
+			gate.OnIntroWaitTick();
+			VC_CHECK(gate.IsDeferring());
+
+			int firstLogCount = 0;
+			for (uint32_t f = 0u; f < 156u; ++f)
+			{
+				bool firstLog = false;
+				VC_CHECK(gate.StepPendingAbortHostTick(firstLog));
+				if (firstLog)
+					++firstLogCount;
+			}
+			VC_CHECK(firstLogCount == 1);
+			VC_CHECK(gate.IsDeferring());
+
+			uint32_t deferred = 0u;
+			VC_CHECK(gate.OnBattleEntered(deferred));
+			VC_CHECK(deferred == 156u);
+			VC_CHECK(!gate.IsDeferring());
+
+			// Stalled intro cap check: after kMaxIntroAbortDeferFrames ticks, stops deferring.
+			gate.Reset();
+			gate.OnIntroWaitTick();
+			for (uint32_t f = 0u; f < kMaxIntroAbortDeferFrames; ++f)
+			{
+				bool firstLog = false;
+				VC_CHECK(gate.StepPendingAbortHostTick(firstLog));
+			}
+			VC_CHECK(!gate.IsDeferring());
+			bool extraLog = false;
+			VC_CHECK(!gate.StepPendingAbortHostTick(extraLog));
+			Reached("crash101:intro_wait_defers_until_state_battle_with_cap");
+		}
+
+		std::printf("[OK] TestCrash101MenuCommonMgrAndIntroAbortGate\n");
+	}
+
+	// -------------------------------------------------------------------------
+	// Suite 9: Flow 26 High-FPS Modal Stick Auto-Repeat & Cross-Source Dedup
+	// -------------------------------------------------------------------------
+	void TestFlow26ModalHighFpsStickRepeatAndCrossSourceDedup()
+	{
+		using namespace Smash4Online;
+
+		constexpr uint32_t kBtnA = 0x8000u;
+		constexpr uint32_t kBtnDown = 0x0100u;
+
+		// 1. Demonstrate pre-fix failure mode: unpaced frame counter at 180 FPS (140ms = 25 frames)
+		//    emits 3 dirSteps (frames 0, 18, 23) and wraps the 3-item With Friends menu back to 0!
+		{
+			uint32_t prevHold = 0u, prevDir = 0u;
+			int dirHold = 0;
+			int cursor = 0;
+			int steps = 0;
+			for (int f = 0; f < 25; ++f)
+			{
+				const auto s = StepCanonicalSourceInputEdges(0u, kBtnDown, false, prevHold, prevDir, dirHold);
+				if (s.dirStep & kBtnDown)
+				{
+					cursor = (cursor + 1) % 3;
+					++steps;
+				}
+			}
+			VC_CHECK(steps == 3);
+			VC_CHECK(cursor == 0); // Wrapped back to 0 on every single 140ms tilt!
+		}
+
+		// 2. Fixed StepCanonicalSourceInputEdgesTimed: across 60..360 FPS, a 140ms stick tilt
+		//    ALWAYS steps With Friends EXACTLY ONCE (0 -> 1), a second 140ms tilt steps 1 -> 2,
+		//    and a sustained 500ms hold repeats smoothly at nominal 60Hz (~300ms delay, ~83ms rate).
+		const std::array<int, 6> kTestFps = { 60, 120, 144, 180, 240, 360 };
+		for (int fps : kTestFps)
+		{
+			const int64_t dtUs = 1000000 / fps;
+			uint32_t prevHold = 0u, prevDir = 0u;
+			int dirHoldTicks = 0;
+			int64_t dirLastTickUs = -1;
+			int cursor = 0;
+			int64_t nowUs = 1'000'000;
+
+			// Tilt #1: hold DOWN for 140ms -> must step EXACTLY once (0 -> 1).
+			int steps1 = 0;
+			for (int64_t elapsed = 0; elapsed < 140'000; elapsed += dtUs, nowUs += dtUs)
+			{
+				const auto s = StepCanonicalSourceInputEdgesTimed(
+					0u, kBtnDown, false, nowUs, prevHold, prevDir, dirHoldTicks, dirLastTickUs);
+				if (s.dirStep & kBtnDown)
+				{
+					cursor = (cursor + 1) % 3;
+					++steps1;
+				}
+			}
+			VC_CHECK(steps1 == 1);
+			VC_CHECK(cursor == 1);
+
+			// Neutral release for 50ms.
+			for (int64_t elapsed = 0; elapsed < 50'000; elapsed += dtUs, nowUs += dtUs)
+			{
+				const auto s = StepCanonicalSourceInputEdgesTimed(
+					0u, 0u, false, nowUs, prevHold, prevDir, dirHoldTicks, dirLastTickUs);
+				VC_CHECK(s.dirStep == 0u);
+			}
+
+			// Tilt #2: hold DOWN for 140ms -> must step EXACTLY once (1 -> 2).
+			int steps2 = 0;
+			for (int64_t elapsed = 0; elapsed < 140'000; elapsed += dtUs, nowUs += dtUs)
+			{
+				const auto s = StepCanonicalSourceInputEdgesTimed(
+					0u, kBtnDown, false, nowUs, prevHold, prevDir, dirHoldTicks, dirLastTickUs);
+				if (s.dirStep & kBtnDown)
+				{
+					cursor = (cursor + 1) % 3;
+					++steps2;
+				}
+			}
+			VC_CHECK(steps2 == 1);
+			VC_CHECK(cursor == 2);
+
+			// Neutral release then 500ms hold -> initial step + repeats at 18, 23, 28 ticks = 4 steps.
+			(void)StepCanonicalSourceInputEdgesTimed(
+				0u, 0u, false, nowUs, prevHold, prevDir, dirHoldTicks, dirLastTickUs);
+			nowUs += dtUs;
+			int stepsLong = 0;
+			for (int64_t elapsed = 0; elapsed < 500'000; elapsed += dtUs, nowUs += dtUs)
+			{
+				const auto s = StepCanonicalSourceInputEdgesTimed(
+					0u, kBtnDown, false, nowUs, prevHold, prevDir, dirHoldTicks, dirLastTickUs);
+				if (s.dirStep & kBtnDown)
+					++stepsLong;
+			}
+			VC_CHECK(stepsLong >= 3 && stepsLong <= 4);
+		}
+		Reached("flow26:modal_60hz_repeat_single_step_all_fps");
+
+		// 3. Cross-source modal deduper: GameCubeAdapterMapControllers=true dual-firing VPAD (src=0)
+		//    and GC/HPAD (src=2) on the same frame or within <25ms MUST collapse to 1 step / 1 press,
+		//    while same-source intentional taps and distinct buttons pass immediately.
+		{
+			ModalInputCrossSourceDeduper dedup{};
+			int cursor = 0;
+
+			// Same boot frame: VPAD DOWN passes (0 -> 1), mirrored GC DOWN suppressed.
+			uint32_t d0 = kBtnDown, p0 = 0u;
+			dedup.Filter(0u, 100u, 1'000'000, d0, p0);
+			VC_CHECK(d0 == kBtnDown);
+			cursor = (cursor + 1) % 3;
+
+			uint32_t d1 = kBtnDown, p1 = 0u;
+			dedup.Filter(2u, 100u, 1'000'500, d1, p1);
+			VC_CHECK(d1 == 0u);
+			VC_CHECK(cursor == 1);
+
+			// Adjacent swap boundary (+5ms < 25ms): mirrored GC DOWN still suppressed.
+			uint32_t d2 = kBtnDown, p2 = 0u;
+			dedup.Filter(2u, 101u, 1'005'000, d2, p2);
+			VC_CHECK(d2 == 0u);
+
+			// Distinct button (A press) on same frame from GC passes, duplicate VPAD A within 5ms suppressed.
+			uint32_t d3 = 0u, p3 = kBtnA;
+			dedup.Filter(2u, 101u, 1'006'000, d3, p3);
+			VC_CHECK(p3 == kBtnA);
+
+			uint32_t d4 = 0u, p4 = kBtnA;
+			dedup.Filter(0u, 102u, 1'011'000, d4, p4);
+			VC_CHECK(p4 == 0u);
+
+			// Same source (src=0) tapping DOWN quickly is NEVER suppressed.
+			uint32_t d5 = kBtnDown, p5 = 0u;
+			dedup.Filter(0u, 103u, 1'012'000, d5, p5);
+			VC_CHECK(d5 == kBtnDown);
+
+			// After >=25ms on a new frame, cross-source press passes cleanly.
+			uint32_t d6 = kBtnDown, p6 = 0u;
+			dedup.Filter(2u, 110u, 1'050'000, d6, p6);
+			VC_CHECK(d6 == kBtnDown);
+
+			// Reset clears prior state immediately (e.g. opening/closing modal).
+			dedup.Reset();
+			uint32_t d7 = kBtnDown, p7 = 0u;
+			dedup.Filter(0u, 110u, 1'050'100, d7, p7);
+			VC_CHECK(d7 == kBtnDown);
+			Reached("flow26:modal_cross_source_deduper_blocks_gc_vpad_double_step");
+		}
+
+		std::printf("[OK] TestFlow26ModalHighFpsStickRepeatAndCrossSourceDedup\n");
+	}
 } // namespace
 
 int main()
@@ -942,8 +1175,10 @@ int main()
 	TestNonGcPreFrameZeroNeutralization();
 	TestU2DirectCssShortZTapVsHoldZ();
 	TestCrossSourceCssStartEdgeResetAndNoDualCancel();
+	TestCrash101MenuCommonMgrAndIntroAbortGate();
+	TestFlow26ModalHighFpsStickRepeatAndCrossSourceDedup();
 
-	const std::array<const char*, 23> kRequiredReach = {
+	const std::array<const char*, 28> kRequiredReach = {
 		"vctrl:gc_mode_alias",
 		"vctrl:all_10_device_kinds",
 		"vctrl:8port_hpad_adapter0_and_1",
@@ -967,6 +1202,11 @@ int main()
 		"flow2:edge_reset_no_fake_start_or_b_release",
 		"flow2:search_start_cancel_debounce",
 		"flow2:mapped_vpad_no_menu_gc_dual_fire",
+		"crash101:menu_common_restore_matrix",
+		"crash101:pause_mask_preserved_in_quit_pipeline",
+		"crash101:intro_wait_defers_until_state_battle_with_cap",
+		"flow26:modal_60hz_repeat_single_step_all_fps",
+		"flow26:modal_cross_source_deduper_blocks_gc_vpad_double_step",
 	};
 	for (const char* tag : kRequiredReach)
 	{

@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <map>
@@ -819,6 +820,111 @@ namespace Smash4Online
 	{
 		return abortingToCss && (phase == MatchLifecyclePhase::ReturningToCss || inMeleeScene);
 	}
+
+	// USA v304 MenuCommonMgr (*[0x102F900C]) restoration policy:
+	// SystemIngameCallScene::OnEnter (0x0224A960) switches MenuCommonMgr to minimalMode=1
+	// (destroying MenuBackgroundController); SystemIngameCallScene::OnExit (0x0224A9D8)
+	// calls MenuCommonMgr::SwitchMode(mgr, 0) (0x0309BC84) to recreate it before menus.
+	// If a forced SceneReplace bypasses SystemIngameCallScene::OnExit, MenuCommonMgr stays
+	// at (state=2, minimalMode=1), causing MenuButtonSequenceScene (0x0299C0D8) to crash
+	// reading NULL+0x20 when opening menus.
+	enum class MenuCommonRestoreAction : uint8_t
+	{
+		None = 0,
+		SwitchToFullMode = 1, // MenuCommonMgr::SwitchMode(mgr, 0) at 0x0309BC84
+		LoadSyncFullMode = 2, // MenuCommonMgr::LoadSync(mgr, 0) at 0x0309BFAC
+	};
+
+	inline constexpr MenuCommonRestoreAction ResolveMenuCommonRestoreAction(
+		uint32_t state,
+		uint8_t minimalMode) noexcept
+	{
+		if (state == 2u)
+			return (minimalMode != 0u) ? MenuCommonRestoreAction::SwitchToFullMode
+			                           : MenuCommonRestoreAction::None;
+		return MenuCommonRestoreAction::LoadSyncFullMode;
+	}
+
+	// MeleePause (USA v304) quit pipeline state functions:
+	// State_LrasDone (0x02FC6300) -> State_CheckLRAS (0x02FC6374) ->
+	// State_BeginQuit (0x02FC647C) -> State_QuitEnd (0x02FC6570).
+	inline constexpr bool IsMeleePauseInQuitPipeline(uint32_t stateFn) noexcept
+	{
+		return stateFn == 0x02FC6300u || stateFn == 0x02FC6374u ||
+		       stateFn == 0x02FC647Cu || stateFn == 0x02FC6570u;
+	}
+
+	// Clear PauseMgr mask (0x10496A48) ONLY before entering MeleePause's quit pipeline.
+	// Once inside State_CheckLRAS (0x02FC6374), BattleFreeze::Set(1, 2) intentionally
+	// sets bit 2 on 0x10496A48 to freeze battle tasks during teardown.
+	inline constexpr bool ShouldClearGlobalPauseMaskOnAbort(uint32_t curStateFn) noexcept
+	{
+		return !IsMeleePauseInQuitPipeline(curStateFn);
+	}
+
+	// INVARIANT-TIMING(retail MeleeScene State_IntroWait -> State_Battle lasts ~206 frames
+	// from Frame 0 across READY/3-2-1-GO; cap at 270 frames = 4.5s so stalled mod intros still abort).
+	inline constexpr uint32_t kMaxIntroAbortDeferFrames = 270u;
+
+	inline constexpr bool ShouldDeferMeleeAbortDuringIntro(
+		bool inIntroWait,
+		uint32_t introDeferFrames) noexcept
+	{
+		return inIntroWait && introDeferFrames < kMaxIntroAbortDeferFrames;
+	}
+
+	// Unified MeleeScene::State_IntroWait (0x02FB11F4) -> State_Battle (0x02FB1304) abort gate.
+	// State_IntroWait does not poll MeleePause::getQuitCode; freezing BattleFreeze during
+	// State_IntroWait stalls fighter entrance completion and deadlocks native exit.
+	struct MeleeIntroAbortGate
+	{
+		std::atomic<bool> inIntroWait{ false };
+		std::atomic<uint32_t> deferFrames{ 0u };
+		std::atomic<bool> loggedDefer{ false };
+
+		void Reset() noexcept
+		{
+			inIntroWait.store(false, std::memory_order_release);
+			deferFrames.store(0u, std::memory_order_release);
+			loggedDefer.store(false, std::memory_order_release);
+		}
+
+		void OnIntroWaitTick() noexcept
+		{
+			inIntroWait.store(true, std::memory_order_release);
+		}
+
+		bool OnBattleEntered(uint32_t& outDeferredFrames) noexcept
+		{
+			const bool wasIntro = inIntroWait.exchange(false, std::memory_order_acq_rel);
+			outDeferredFrames = deferFrames.exchange(0u, std::memory_order_acq_rel);
+			loggedDefer.store(false, std::memory_order_release);
+			return wasIntro;
+		}
+
+		bool IsDeferring() const noexcept
+		{
+			return ShouldDeferMeleeAbortDuringIntro(
+				inIntroWait.load(std::memory_order_acquire),
+				deferFrames.load(std::memory_order_acquire));
+		}
+
+		bool StepPendingAbortHostTick(bool& outFirstLog) noexcept
+		{
+			outFirstLog = false;
+			if (!inIntroWait.load(std::memory_order_acquire))
+				return false;
+			const uint32_t cur = deferFrames.fetch_add(1u, std::memory_order_acq_rel);
+			if (cur < kMaxIntroAbortDeferFrames)
+			{
+				bool expected = false;
+				if (loggedDefer.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+					outFirstLog = true;
+				return true;
+			}
+			return false;
+		}
+	};
 
 	// Self-contained pure lifecycle state machine for deterministic unit testing and invariant checks.
 	struct MatchLifecycleModel
@@ -3736,6 +3842,153 @@ namespace Smash4Online
 		}
 		return out;
 	}
+
+	// Nominal 60Hz modal directional auto-repeat pacing (300ms initial delay, 83.3ms repeat).
+	// Keeps modal navigation (With Friends, Keypad, Room Rules, Room Bar) identical across
+	// 60/120/144/180/240/360+ FPS menus so a normal 140ms stick tilt always steps exactly once.
+	inline constexpr int64_t kModalDirRepeatTickPeriodUs = 16666;
+	inline constexpr int kModalDirRepeatInitialTicks = 18;
+	inline constexpr int kModalDirRepeatStepTicks = 5;
+
+	inline CanonicalSourceEdgeStep StepCanonicalSourceInputEdgesTimed(
+		uint32_t hold,
+		uint32_t dirNow,
+		bool resetEdgesPending,
+		int64_t nowUs,
+		uint32_t& prevHold,
+		uint32_t& prevDir,
+		int& dirHoldTicks,
+		int64_t& dirLastTickUs) noexcept
+	{
+		CanonicalSourceEdgeStep out{};
+		if (resetEdgesPending)
+		{
+			prevHold = hold;
+			prevDir = dirNow;
+			dirHoldTicks = 0;
+			dirLastTickUs = -1;
+			out.consumedReset = true;
+			return out;
+		}
+		out.edgePress = hold & ~prevHold;
+		out.edgeRelease = ~hold & prevHold;
+		prevHold = hold;
+
+		if (dirNow == 0u)
+		{
+			prevDir = 0u;
+			dirHoldTicks = 0;
+			dirLastTickUs = -1;
+		}
+		else if (dirNow != prevDir)
+		{
+			out.dirStep = dirNow;
+			prevDir = dirNow;
+			dirHoldTicks = 0;
+			dirLastTickUs = nowUs;
+		}
+		else
+		{
+			if (dirLastTickUs < 0 || nowUs < dirLastTickUs)
+			{
+				dirLastTickUs = nowUs;
+				return out;
+			}
+			const int64_t elapsedUs = nowUs - dirLastTickUs;
+			if (elapsedUs >= kModalDirRepeatTickPeriodUs)
+			{
+				const int ticks = static_cast<int>(
+					std::min<int64_t>(elapsedUs / kModalDirRepeatTickPeriodUs, 4));
+				dirLastTickUs += static_cast<int64_t>(ticks) * kModalDirRepeatTickPeriodUs;
+				if ((nowUs - dirLastTickUs) >= kModalDirRepeatTickPeriodUs)
+					dirLastTickUs = nowUs;
+				for (int t = 0; t < ticks; ++t)
+				{
+					++dirHoldTicks;
+					if (dirHoldTicks >= kModalDirRepeatInitialTicks &&
+					    ((dirHoldTicks - kModalDirRepeatInitialTicks) % kModalDirRepeatStepTicks == 0))
+					{
+						out.dirStep = dirNow;
+					}
+				}
+			}
+		}
+		return out;
+	}
+
+	// Suppresses duplicate modal dirStep/edgePress events when Cemu's
+	// GameCubeAdapterMapControllers=true mirrors one physical/virtual controller
+	// onto both VPAD (srcIdx=0) and GameCube/HPAD (srcIdx=2) on the same frame
+	// or across an adjacent swap boundary (< 25ms).
+	inline constexpr int64_t kModalCrossSourceDedupUs = 25000;
+
+	struct ModalInputCrossSourceDeduper
+	{
+		uint32_t lastDirBits = 0u;
+		uint32_t lastDirSrcIdx = UINT32_MAX;
+		uint64_t lastDirBootFrame = UINT64_MAX;
+		int64_t lastDirNowUs = -1;
+
+		uint32_t lastPressBits = 0u;
+		uint32_t lastPressSrcIdx = UINT32_MAX;
+		uint64_t lastPressBootFrame = UINT64_MAX;
+		int64_t lastPressNowUs = -1;
+
+		void Reset() noexcept
+		{
+			lastDirBits = 0u;
+			lastDirSrcIdx = UINT32_MAX;
+			lastDirBootFrame = UINT64_MAX;
+			lastDirNowUs = -1;
+			lastPressBits = 0u;
+			lastPressSrcIdx = UINT32_MAX;
+			lastPressBootFrame = UINT64_MAX;
+			lastPressNowUs = -1;
+		}
+
+		void Filter(uint32_t srcIdx,
+		            uint64_t bootFrame,
+		            int64_t nowUs,
+		            uint32_t& dirStep,
+		            uint32_t& edgePress) noexcept
+		{
+			auto isCrossSourceWindow = [&](uint32_t prevSrc, uint64_t prevFrame, int64_t prevUs) noexcept -> bool {
+				if (prevSrc == UINT32_MAX || prevSrc == srcIdx)
+					return false;
+				if (prevFrame == bootFrame)
+					return true;
+				if (prevUs >= 0 && nowUs >= prevUs && (nowUs - prevUs) < kModalCrossSourceDedupUs)
+					return true;
+				return false;
+			};
+
+			if (dirStep != 0u)
+			{
+				if (isCrossSourceWindow(lastDirSrcIdx, lastDirBootFrame, lastDirNowUs))
+					dirStep &= ~lastDirBits;
+				if (dirStep != 0u)
+				{
+					lastDirBits = dirStep;
+					lastDirSrcIdx = srcIdx;
+					lastDirBootFrame = bootFrame;
+					lastDirNowUs = nowUs;
+				}
+			}
+
+			if (edgePress != 0u)
+			{
+				if (isCrossSourceWindow(lastPressSrcIdx, lastPressBootFrame, lastPressNowUs))
+					edgePress &= ~lastPressBits;
+				if (edgePress != 0u)
+				{
+					lastPressBits = edgePress;
+					lastPressSrcIdx = srcIdx;
+					lastPressBootFrame = bootFrame;
+					lastPressNowUs = nowUs;
+				}
+			}
+		}
+	};
 
 	struct CssHoldZClock
 	{

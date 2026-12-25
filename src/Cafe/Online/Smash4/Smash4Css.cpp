@@ -994,6 +994,40 @@ namespace Smash4Online::Detail
 		return ReadBE32(cur + 0x04u) != 0u;
 	}
 
+	bool TryReadLocalCssCursorPos(float& outX, float& outY) noexcept
+	{
+		bool onCss = false;
+		bool inRoom = false;
+		{
+			std::lock_guard lk(g_mtx);
+			onCss = g_onCssLive;
+			inRoom = g_inRoomSessionMode;
+		}
+		if (!onCss)
+			return false;
+		int slotIdx = 0;
+		if (inRoom)
+		{
+			const auto rm = GetEffectiveRoomSnapshot();
+			slotIdx = ResolveLocalCssCursorIdx(true, rm.localSlot);
+		}
+		const uint32_t cur = ReadCursorPtrForSlot(slotIdx);
+		if (cur < 0x10000000u || !memory_isAddressRangeAccessible(cur, 0x24u))
+			return false;
+		if (ReadBE32(cur + 0x04u) == 0u)
+			return false;
+		const uint32_t stateObj = ReadBE32(cur + 0x1Cu);
+		if (stateObj < 0x10000000u || !memory_isAddressRangeAccessible(stateObj + 0x78u, 8u))
+			return false;
+		const float x = ReadBEFloat(stateObj + 0x78u);
+		const float y = ReadBEFloat(stateObj + 0x7Cu);
+		if (!std::isfinite(x) || !std::isfinite(y))
+			return false;
+		outX = x;
+		outY = y;
+		return true;
+	}
+
 	static uint32_t ReadLocalCursorState(int slotIdx) noexcept
 	{
 		const uint32_t cur = ReadCursorPtrForSlot(slotIdx);
@@ -1918,7 +1952,7 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
-	PoyoBridge::GuestHookAction HookCssBlockOfflineExitVoid(PoyoBridge::GuestHookContext&, void*) noexcept
+	PoyoBridge::GuestHookAction HookCssBlockOfflineExitVoid(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		// 0x020523B8 is the native Go Back (Hold) exit back to MeleeLocalSequenceScene state 5 -> menus!
 		// Never block it unconditionally; cleanly cancel search/ready and let Smash 4 exit back to menus.
@@ -1940,6 +1974,7 @@ namespace Smash4Online::Detail
 		}
 		if (!wasOnline)
 			return PoyoBridge::GuestHookAction::RunOriginal;
+		EnsureMenuCommonFullModeIfNeeded(ctx);
 		cemuLog_log(LogType::Force, "[Smash4OnlineUI] Go Back (Hold) executed (0x020523B8) -> exiting Online CSS cleanly (wasLocked={}, wasInRoom={}, wasPaired={})",
 			wasLocked ? 1 : 0, wasInRoom ? 1 : 0, wasPaired ? 1 : 0);
 		if (wasPaired)

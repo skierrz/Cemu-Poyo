@@ -264,6 +264,7 @@ namespace Smash4Online
 			g_codePromptError.clear();
 			g_filterSnapEpoch.fetch_add(1u, std::memory_order_release);
 			g_resetInputEdgesMask.store(0x07u, std::memory_order_release);
+			g_modalCrossSourceDeduper.Reset();
 			if (kind == CodePromptKind::WithFriendsMenu)
 			{
 				g_withFriendsCursor = std::clamp(g_withFriendsCursor, 0, 2);
@@ -737,6 +738,7 @@ namespace Smash4Online
 		std::lock_guard lk(g_mtx);
 		g_codePrompt = CodePromptKind::None;
 		g_codePromptError.clear();
+		g_modalCrossSourceDeduper.Reset();
 		g_filterSnapEpoch.fetch_add(1u, std::memory_order_release);
 	}
 
@@ -1117,6 +1119,8 @@ namespace Smash4Online
 			const uint8_t bit = static_cast<uint8_t>(1u << srcIdx);
 			const uint64_t frameNow = Rollback::GetBootSwapCount();
 			const bool newFrame = (frameNow != st.lastTickFrame);
+			const int64_t nowUs = std::chrono::duration_cast<std::chrono::microseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count();
 
 			uint32_t dirNow = 0u;
 			if ((hold & kBtnUp) || ly >= 0.55f) dirNow |= kBtnUp;
@@ -1132,8 +1136,9 @@ namespace Smash4Online
 				st.lastTickFrame = frameNow;
 				const bool resetEdgesPending =
 					(g_resetInputEdgesMask.fetch_and(static_cast<uint8_t>(~bit), std::memory_order_acq_rel) & bit) != 0u;
-				const auto edgeStep = StepCanonicalSourceInputEdges(
-					hold, dirNow, resetEdgesPending, st.prevHold, st.prevDir, st.dirHoldFrames);
+				const auto edgeStep = StepCanonicalSourceInputEdgesTimed(
+					hold, dirNow, resetEdgesPending, nowUs,
+					st.prevHold, st.prevDir, st.dirHoldFrames, st.dirLastTickUs);
 				edgePress = edgeStep.edgePress;
 				edgeRelease = edgeStep.edgeRelease;
 				dirStep = edgeStep.dirStep;
@@ -1144,6 +1149,10 @@ namespace Smash4Online
 			{
 				if (newFrame)
 				{
+					{
+						std::lock_guard lk(g_mtx);
+						g_modalCrossSourceDeduper.Filter(srcIdx, frameNow, nowUs, dirStep, edgePress);
+					}
 					if (prompt == CodePromptKind::WithFriendsMenu)
 					{
 						int cur = 0;
@@ -1375,6 +1384,10 @@ namespace Smash4Online
 			{
 				if (newFrame)
 				{
+					{
+						std::lock_guard lk(g_mtx);
+						g_modalCrossSourceDeduper.Filter(srcIdx, frameNow, nowUs, dirStep, edgePress);
+					}
 					int idx = 0;
 					{
 						std::lock_guard lk(g_mtx);
@@ -1540,8 +1553,6 @@ namespace Smash4Online
 			};
 
 			// Slippi Hold-Z on Online CSS (Unranked paired & Direct connected/latched ONLY; strictly blocked in Ranked & Rooms).
-			const int64_t nowUs = std::chrono::duration_cast<std::chrono::microseconds>(
-				std::chrono::steady_clock::now().time_since_epoch()).count();
 			const bool holdZEligible = CanHoldZDisconnectOnCss(
 				onCss, inRoom, snap.searchMode, prompt, snap.quickChatOpen,
 				snap.pairedPeerConnected, snap.directCodeLatched, snap.isSearchingUnpaired);

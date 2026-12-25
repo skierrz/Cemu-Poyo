@@ -1554,29 +1554,38 @@ namespace Smash4Online::Detail
 		}
 	}
 
-	void ApplyMeleeAbortFlags(uint32_t meleePausePtr) noexcept
+	bool ApplyMeleeAbortFlags(uint32_t meleePausePtr) noexcept
 	{
-		// Clear global PauseMgr active-pause mask (USA v304 0x10496A48) so aborting from
-		// Room/Direct Pause never leaves the match stranded in paused state.
-		constexpr uint32_t kVaGlobalPauseMask = 0x10496A48u;
-		if (memory_isAddressRangeAccessible(kVaGlobalPauseMask, 4u))
-			WriteBE32(kVaGlobalPauseMask, 0u);
+		if (g_meleeIntroAbortGate.IsDeferring())
+			return false;
 		if (meleePausePtr < 0x10000000u || !memory_isAddressRangeAccessible(meleePausePtr + 0x189u, 4u))
-			return;
+			return false;
+		uint32_t curStateFn = 0u;
+		if (memory_isAddressRangeAccessible(meleePausePtr + 0x1F8u, 4u))
+			curStateFn = ReadBE32(meleePausePtr + 0x1F8u);
+		// Clear global PauseMgr active-pause mask (USA v304 0x10496A48) ONLY before entering
+		// MeleePause's quit pipeline. Once inside State_CheckLRAS (0x02FC6374), BattleFreeze::Set
+		// intentionally sets bit 2 on 0x10496A48 so battle teardown finishes cleanly.
+		constexpr uint32_t kVaGlobalPauseMask = 0x10496A48u;
+		if (ShouldClearGlobalPauseMaskOnAbort(curStateFn) &&
+		    memory_isAddressRangeAccessible(kVaGlobalPauseMask, 4u))
+		{
+			WriteBE32(kVaGlobalPauseMask, 0u);
+		}
 		WriteU8(meleePausePtr + 0x189u, 1u); // forceQuit -> BeginQuit (0x02FC647C)
 		WriteU8(meleePausePtr + 0x18Au, 1u);
 		WriteU8(meleePausePtr + 0x18Bu, 1u);
 		WriteU8(meleePausePtr + 0x18Cu, 0u); // getQuitCode() == 4 (No Contest)
 		if (g_hasStateLrasDone && memory_isAddressRangeAccessible(meleePausePtr + 0x1F4u, 8))
 		{
-			const uint32_t curStateFn = ReadBE32(meleePausePtr + 0x1F8u);
-			if (curStateFn != 0x02FC6300u && curStateFn != 0x02FC6374u && curStateFn != 0x02FC647Cu && curStateFn != 0x02FC6570u)
+			if (!IsMeleePauseInQuitPipeline(curStateFn))
 			{
 				WriteBE16(meleePausePtr + 0x1F4u, 0u);
 				WriteBE16(meleePausePtr + 0x1F6u, 0xFFFFu);
 				WriteBE32(meleePausePtr + 0x1F8u, 0x02FC6300u);
 			}
 		}
+		return true;
 	}
 
 

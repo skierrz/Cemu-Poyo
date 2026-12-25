@@ -2406,6 +2406,10 @@ namespace Smash4Online
 		const uint32_t liveRemainingFrames = (matchCtrl >= 0x10000000u && memory_isAddressRangeAccessible(matchCtrl + 0x310u, 4))
 			? ReadBE32(matchCtrl + 0x310u)
 			: 0u;
+		const bool localCoinHeld = IsLocalCoinHeldInHand();
+		float localCursorX = 0.0f;
+		float localCursorY = 0.0f;
+		const bool hasLocalCursorPos = TryReadLocalCssCursorPos(localCursorX, localCursorY);
 
 		{
 			std::lock_guard lk(g_mtx);
@@ -2501,6 +2505,12 @@ namespace Smash4Online
 			out["mock_room_active"] = picojson::value(g_mockRoomActive);
 			out["panel_bindings"] = picojson::value(static_cast<double>(g_panelLumenBindings.size()));
 			out["coin_placed"] = picojson::value(g_localCoinPlaced);
+			out["coin_held"] = picojson::value(localCoinHeld);
+			if (hasLocalCursorPos)
+			{
+				out["cursor_x"] = picojson::value(static_cast<double>(localCursorX));
+				out["cursor_y"] = picojson::value(static_cast<double>(localCursorY));
+			}
 			out["local_fighter"] = picojson::value(static_cast<double>(g_localLiveFighterId));
 			out["local_costume"] = picojson::value(static_cast<double>(g_localLiveCostumeId));
 			out["room_bar_focused"] = picojson::value(g_roomBarFocused);
@@ -2891,6 +2901,7 @@ namespace Smash4Online
 			g_pendingExitPracticeToCss.store(false, std::memory_order_release);
 			g_awaitingPracticeLaunch.store(false, std::memory_order_release);
 			g_awaitingEnterState3.store(false, std::memory_order_release);
+			g_meleeIntroAbortGate.Reset();
 			g_inMeleeScene.store(false, std::memory_order_release);
 			g_sssLifecycle.store(SssSceneLifecycle::Inactive, std::memory_order_release);
 			g_practiceFighterActivated.store(false, std::memory_order_release);
@@ -2913,6 +2924,7 @@ namespace Smash4Online
 			g_pendingExitPracticeToCss.store(false, std::memory_order_release);
 			g_awaitingPracticeLaunch.store(false, std::memory_order_release);
 			g_awaitingEnterState3.store(false, std::memory_order_release);
+			g_meleeIntroAbortGate.Reset();
 			g_inMeleeScene.store(false, std::memory_order_release);
 			g_sssLifecycle.store(SssSceneLifecycle::Inactive, std::memory_order_release);
 			g_practiceFighterActivated.store(false, std::memory_order_release);
@@ -4501,10 +4513,28 @@ namespace Smash4Online
 		                                 g_inMeleeScene.load(std::memory_order_acquire),
 		                                 g_abortingToCss.load(std::memory_order_acquire)))
 		{
+			bool deferringIntro = false;
+			if (g_pendingMeleeAbortFlags.load(std::memory_order_acquire))
+			{
+				bool firstLog = false;
+				deferringIntro = g_meleeIntroAbortGate.StepPendingAbortHostTick(firstLog);
+				if (firstLog)
+				{
+					cemuLog_log(LogType::Force,
+						"[Smash4Online] Deferring MeleePause abort flags while MeleeScene::State_IntroWait completes");
+				}
+			}
 			bool forceReplace = false;
 			{
 				std::lock_guard lk(g_mtx);
-				if (g_abortReturnDeadlineFrame > 0 && bootFrame >= g_abortReturnDeadlineFrame)
+				if (deferringIntro && g_abortReturnDeadlineFrame > 0)
+				{
+					// INVARIANT-TIMING(keep full 180f native teardown budget after State_IntroWait exits into State_Battle)
+					const uint64_t extended = bootFrame + kAbortReturnFallbackDeadlineFrames;
+					if (extended > g_abortReturnDeadlineFrame)
+						g_abortReturnDeadlineFrame = extended;
+				}
+				else if (g_abortReturnDeadlineFrame > 0 && bootFrame >= g_abortReturnDeadlineFrame)
 				{
 					g_abortReturnDeadlineFrame = 0;
 					forceReplace = true;
@@ -5017,7 +5047,14 @@ namespace Smash4Online
 		g_quickChatOpen.store(false, std::memory_order_release);
 		g_sssPeerLeftRemote.store(false, std::memory_order_release);
 		for (auto& s : g_srcInput)
+		{
 			s.holdZ.Reset(false);
+			s.dirLastTickUs = -1;
+		}
+		{
+			std::lock_guard lk(g_mtx);
+			g_modalCrossSourceDeduper.Reset();
+		}
 		{
 			std::lock_guard clk(g_chatViewCache.mtx);
 			g_chatViewCache.valid = false;
@@ -5052,6 +5089,7 @@ namespace Smash4Online
 		}
 #endif
 		ReleaseScratchArena();
+		g_meleeIntroAbortGate.Reset();
 		g_inMeleeScene.store(false, std::memory_order_release);
 		g_activeMatchPauseEnabled.store(false, std::memory_order_release);
 		g_localSourceExplicitlyChosen.store(false, std::memory_order_release);

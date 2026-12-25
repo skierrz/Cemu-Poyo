@@ -197,6 +197,7 @@ namespace Smash4Online::Detail
 		uint32_t prevHold = 0u;
 		uint32_t prevDir = 0u;
 		int dirHoldFrames = 0;
+		int64_t dirLastTickUs = -1;
 		int bHoldFramesWhileLocked = 0;
 		int practiceCancelHoldFrames = 0;
 		bool practiceWaitStartRelease = false;
@@ -472,6 +473,7 @@ namespace Smash4Online::Detail
 	extern thread_local bool g_inPanelTextWrite;
 	extern std::array<SourceInputState, 3> g_srcInput;
 	extern std::atomic<uint8_t> g_resetInputEdgesMask;
+	extern ModalInputCrossSourceDeduper g_modalCrossSourceDeduper;
 
 	extern BrawlOnlineCore::SearchMode g_activeSearchMode;
 	extern std::string g_activeConnectCode;
@@ -493,6 +495,9 @@ namespace Smash4Online::Detail
 	extern bool g_hasGetGameState;
 	extern bool g_hasResolveAppState;
 	extern bool g_hasStateLrasDone;
+	extern bool g_hasMenuCommonSwitchMode;
+	extern bool g_hasMenuCommonLoadSync;
+	extern MeleeIntroAbortGate g_meleeIntroAbortGate;
 	extern std::atomic<bool> g_pendingMenuSeqToCss;
 	extern std::atomic<bool> g_pendingMenuViewExit;
 	extern bool g_mockRoomActive;
@@ -782,7 +787,7 @@ namespace Smash4Online::Detail
 	uint32_t SnapshotGameplayState(std::string& descOut);
 	MatchSetup BuildSetupFromHandover(const BrawlOnlineCore::MatchHandover& ho);
 	void RecordMatchResultFromGuestLocked() noexcept;
-	void ApplyMeleeAbortFlags(uint32_t meleePausePtr) noexcept;
+	bool ApplyMeleeAbortFlags(uint32_t meleePausePtr) noexcept;
 
 	// ---- Smash4PeerTransport.cpp ----
 	void CloseS4pgSocket() noexcept;
@@ -850,6 +855,7 @@ namespace Smash4Online::Detail
 	bool ShouldBlockOnlineMenuAction(std::string& bannerOut);
 	void HideDisabledWifiMenuTiles(PoyoBridge::GuestHookContext& ctx, uint32_t viewThis) noexcept;
 	void ClearStuckFadeOutIfNeeded(PoyoBridge::GuestHookContext& ctx) noexcept;
+	void EnsureMenuCommonFullModeIfNeeded(PoyoBridge::GuestHookContext& ctx) noexcept;
 	bool TryConsumePendingSceneReplace(PoyoBridge::GuestHookContext& ctx) noexcept;
 	PoyoBridge::GuestHookAction HookFriendListCtor(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookIsMenuButtonEnabled(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
@@ -881,6 +887,7 @@ namespace Smash4Online::Detail
 	bool IsLocalCoinHeldInHand() noexcept;
 	bool IsLocalCoinHeldInHandForSlot(int slotIdx) noexcept;
 	bool IsLocalCursorActiveForSlot(int slotIdx) noexcept;
+	bool TryReadLocalCssCursorPos(float& outX, float& outY) noexcept;
 	void WriteCssPadSlotsToGuest(int localSlot, bool slotAlreadyHuman = true) noexcept;
 	void ClearCssPadSlotsToGuest() noexcept;
 	void SyncNativeTeamMode(PoyoBridge::GuestHookContext& ctx, bool wantTeamBattle) noexcept;
@@ -990,6 +997,8 @@ namespace Smash4Online::Detail
 	bool GetActiveOnlineCustomMiiSize() noexcept;
 	PoyoBridge::GuestHookAction HookCheckLras(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookGetQuitState(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
+	PoyoBridge::GuestHookAction HookMeleeSceneIntroWait(PoyoBridge::GuestHookContext&, void*) noexcept;
+	PoyoBridge::GuestHookAction HookMeleeSceneStateBattle(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookOnExitResult(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookState5ReturnToCss(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookPushCss(PoyoBridge::GuestHookContext&, void*) noexcept;

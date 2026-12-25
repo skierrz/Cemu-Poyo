@@ -976,6 +976,7 @@ namespace Smash4Online
 			g_roomBarFocusIdx = std::clamp(idx, 0, 7);
 		g_roomKickHoldFrames = 0;
 		g_roomKickHoldSlot = -1;
+		g_modalCrossSourceDeduper.Reset();
 	}
 
 
