@@ -1,5 +1,7 @@
+#include "Cafe/Online/ForGlory/ForGloryOnline.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
+#include "Cafe/Rollback/RollbackInputPolicy.h"
 
 #include <algorithm>
 #include <array>
@@ -8,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -595,6 +598,439 @@ namespace
 		setEnv("SM4SHNET_LOOPBACK_BIND", savedSm4.c_str());
 		std::printf("[OK] TestLoopbackAutoBindAndRelayTargetConfig\n");
 	}
+
+	// Regression #5 (Fix 1A): Pre-Frame-0 HPAD disconnect blackout guard in GameCubeAdapter.
+	// Once CompleteHandshake sets IsNetConnected()=true during LaunchingMatch and before
+	// StepSession() delivers Frame 0 (!anyRollbackGC), active GC slots must report Connected
+	// Neutral() rather than disconnected ports so guest PadManager never unbinds slot 0/1.
+	void TestGameCubeAdapterPreFrameZeroConnectedNeutral()
+	{
+		// 1. Pre-Frame-0 2P GC match: IsNetConnected && IsGameplayRollbackEligible, !IsSessionRunning
+		{
+			std::array<GameCube::PadStatus, GameCube::kNumPorts> ports{};
+			const bool blocked = Rollback::FillPreFrameZeroRollbackGcPorts(
+				/*isSessionRunning=*/false,
+				/*isNetConnected=*/true,
+				/*isGameplayRollbackEligible=*/true,
+				/*netActiveSlotMask=*/0x03u,
+				/*gcModeSlotMask=*/0x03u,
+				ports);
+			HRTT_CHECK(blocked);
+			HRTT_CHECK(ports[0].IsConnected() && ports[0] == GameCube::PadStatus::Neutral());
+			HRTT_CHECK(ports[1].IsConnected() && ports[1] == GameCube::PadStatus::Neutral());
+			HRTT_CHECK(!ports[2].IsConnected());
+			HRTT_CHECK(!ports[3].IsConnected());
+		}
+
+		// 2. Active 4P GC Room rollback before first net op
+		{
+			std::array<GameCube::PadStatus, GameCube::kNumPorts> ports{};
+			const bool blocked = Rollback::FillPreFrameZeroRollbackGcPorts(
+				/*isSessionRunning=*/true,
+				/*isNetConnected=*/true,
+				/*isGameplayRollbackEligible=*/true,
+				/*netActiveSlotMask=*/0x0Fu,
+				/*gcModeSlotMask=*/0x0Fu,
+				ports);
+			HRTT_CHECK(blocked);
+			for (size_t p = 0; p < GameCube::kNumPorts; ++p)
+				HRTT_CHECK(ports[p].IsConnected() && ports[p] == GameCube::PadStatus::Neutral());
+		}
+
+		// 3. Mixed-controller match (P0=VPAD, P1=GC): only slot 1 gets Connected Neutral()
+		{
+			std::array<GameCube::PadStatus, GameCube::kNumPorts> ports{};
+			const bool blocked = Rollback::FillPreFrameZeroRollbackGcPorts(
+				/*isSessionRunning=*/false,
+				/*isNetConnected=*/true,
+				/*isGameplayRollbackEligible=*/true,
+				/*netActiveSlotMask=*/0x03u,
+				/*gcModeSlotMask=*/0x02u,
+				ports);
+			HRTT_CHECK(blocked);
+			HRTT_CHECK(!ports[0].IsConnected());
+			HRTT_CHECK(ports[1].IsConnected() && ports[1] == GameCube::PadStatus::Neutral());
+			HRTT_CHECK(!ports[2].IsConnected());
+			HRTT_CHECK(!ports[3].IsConnected());
+		}
+
+		// 4. KPAD/VPAD-only online match (gcModeSlotMask=0): all GC ports stay disconnected
+		{
+			std::array<GameCube::PadStatus, GameCube::kNumPorts> ports{};
+			const bool blocked = Rollback::FillPreFrameZeroRollbackGcPorts(
+				/*isSessionRunning=*/true,
+				/*isNetConnected=*/true,
+				/*isGameplayRollbackEligible=*/true,
+				/*netActiveSlotMask=*/0x03u,
+				/*gcModeSlotMask=*/0x00u,
+				ports);
+			HRTT_CHECK(blocked);
+			for (size_t p = 0; p < GameCube::kNumPorts; ++p)
+				HRTT_CHECK(!ports[p].IsConnected());
+		}
+
+		// 5. Offline / CSS / Menus (!IsSessionRunning && !IsNetConnected): do NOT short-circuit host USB
+		{
+			std::array<GameCube::PadStatus, GameCube::kNumPorts> ports{};
+			const bool blocked = Rollback::FillPreFrameZeroRollbackGcPorts(
+				/*isSessionRunning=*/false,
+				/*isNetConnected=*/false,
+				/*isGameplayRollbackEligible=*/true,
+				/*netActiveSlotMask=*/0x03u,
+				/*gcModeSlotMask=*/0x03u,
+				ports);
+			HRTT_CHECK(!blocked);
+		}
+
+		// 6. Local offline self-test (IsSessionRunning && !IsNetConnected): short-circuit, ports disconnected
+		{
+			std::array<GameCube::PadStatus, GameCube::kNumPorts> ports{};
+			const bool blocked = Rollback::FillPreFrameZeroRollbackGcPorts(
+				/*isSessionRunning=*/true,
+				/*isNetConnected=*/false,
+				/*isGameplayRollbackEligible=*/true,
+				/*netActiveSlotMask=*/0x03u,
+				/*gcModeSlotMask=*/0x03u,
+				ports);
+			HRTT_CHECK(blocked);
+			for (size_t p = 0; p < GameCube::kNumPorts; ++p)
+				HRTT_CHECK(!ports[p].IsConnected());
+		}
+
+		std::printf("[OK] TestGameCubeAdapterPreFrameZeroConnectedNeutral\n");
+	}
+
+	// Regression #6 (Fix 1B): Live KPAD channels must be suppressed during GC-mode rollback
+	// so Pro/Classic pads never leak into guest PadManager, while offline and KPAD-mode online stay untouched.
+	void TestKpadSuppressionDuringGcRollback()
+	{
+		// Pre-Frame-0 GC-mode online LaunchingMatch -> suppress live host KPAD
+		HRTT_CHECK(Rollback::ShouldSuppressLiveKpadInRollback(
+			/*isSessionRunning=*/false,
+			/*isNetConnected=*/true,
+			/*isGameplayRollbackEligible=*/true,
+			/*isGcMode=*/true,
+			/*isVirtualRollbackPro=*/false,
+			/*hasRollbackInput=*/false));
+
+		// Active GC-mode online InMatchRollback -> suppress live host KPAD
+		HRTT_CHECK(Rollback::ShouldSuppressLiveKpadInRollback(
+			/*isSessionRunning=*/true,
+			/*isNetConnected=*/true,
+			/*isGameplayRollbackEligible=*/true,
+			/*isGcMode=*/true,
+			/*isVirtualRollbackPro=*/false,
+			/*hasRollbackInput=*/false));
+
+		// Offline gameplay / CSS / PracticeScene (!isNetConnected) -> NEVER suppress
+		HRTT_CHECK(!Rollback::ShouldSuppressLiveKpadInRollback(
+			/*isSessionRunning=*/false,
+			/*isNetConnected=*/false,
+			/*isGameplayRollbackEligible=*/true,
+			/*isGcMode=*/true,
+			/*isVirtualRollbackPro=*/false,
+			/*hasRollbackInput=*/false));
+		HRTT_CHECK(!Rollback::ShouldSuppressLiveKpadInRollback(
+			/*isSessionRunning=*/true,
+			/*isNetConnected=*/false,
+			/*isGameplayRollbackEligible=*/true,
+			/*isGcMode=*/true,
+			/*isVirtualRollbackPro=*/false,
+			/*hasRollbackInput=*/false));
+
+		// KPAD-mode online play (!isGcMode) -> NEVER suppress
+		HRTT_CHECK(!Rollback::ShouldSuppressLiveKpadInRollback(
+			/*isSessionRunning=*/true,
+			/*isNetConnected=*/true,
+			/*isGameplayRollbackEligible=*/true,
+			/*isGcMode=*/false,
+			/*isVirtualRollbackPro=*/false,
+			/*hasRollbackInput=*/false));
+
+		// Virtual or active rollback KPAD channel (even in mixed GC/KPAD session) -> NEVER suppress
+		HRTT_CHECK(!Rollback::ShouldSuppressLiveKpadInRollback(
+			/*isSessionRunning=*/true,
+			/*isNetConnected=*/true,
+			/*isGameplayRollbackEligible=*/true,
+			/*isGcMode=*/true,
+			/*isVirtualRollbackPro=*/true,
+			/*hasRollbackInput=*/false));
+		HRTT_CHECK(!Rollback::ShouldSuppressLiveKpadInRollback(
+			/*isSessionRunning=*/true,
+			/*isNetConnected=*/true,
+			/*isGameplayRollbackEligible=*/true,
+			/*isGcMode=*/true,
+			/*isVirtualRollbackPro=*/false,
+			/*hasRollbackInput=*/true));
+
+		std::printf("[OK] TestKpadSuppressionDuringGcRollback\n");
+	}
+
+	// Regression #7 (Fix 2.1): HardTimeSync fires ONLY on frame % 30 == 0 in [1..120],
+	// deduplicates per frame, and flushes AdvantageWindow so stale 1-RTT feedback
+	// cannot trigger back-to-back startup freeze storms.
+	void TestHardTimeSyncIntervalDedupAndAdvantageFlush()
+	{
+		wiiunet::SessionConfig cfg0{};
+		cfg0.session_id = 0x77001122u;
+		cfg0.num_players = 2;
+		cfg0.local_slot = 0;
+		cfg0.local_delay = 2;
+		cfg0.max_rollback = 8;
+		cfg0.input_size = wiiunet::smash4::kSmash4InputSize;
+		cfg0.enable_time_sync = true;
+
+		wiiunet::SessionConfig cfg1 = cfg0;
+		cfg1.local_slot = 1;
+
+		wiiunet::RollbackSession s0(cfg0);
+		wiiunet::RollbackSession s1(cfg1);
+
+		Rollback::PadInput neutralPad{};
+		neutralPad.hasRawGC = true;
+		neutralPad.rawGC = GameCube::PadStatus::Neutral();
+		const wiiunet::InputBlob neutral = Rollback::PackPadInputToWiiuNetBlob(
+			neutralPad, Rollback::WiiuNetWireMode::Smash4CrossplayHpad, /*gcMode=*/true);
+		std::array<wiiunet::FixedDatagram, 64> wire{};
+
+		auto deliver = [&](wiiunet::RollbackSession& src, wiiunet::RollbackSession& dst, uint64_t nowUs) {
+			const size_t n = src.poll_outgoing(wire);
+			for (size_t i = 0; i < n; ++i)
+			{
+				if (wire[i].target_slot == dst.config().local_slot || wire[i].target_slot < 0)
+					(void)dst.on_packet_received(std::span<const uint8_t>(wire[i].bytes.data(), wire[i].len), nowUs);
+			}
+		};
+
+		auto stepOne = [&](wiiunet::RollbackSession& s, uint64_t nowUs) {
+			s.submit_local_input(neutral, nowUs);
+			(void)s.plan_step(nowUs, /*allow_advance=*/true);
+		};
+
+		uint64_t nowUs = 1'000'000ull;
+		// Establish 4-frame lead on s0 over s1 right from startup.
+		for (int i = 0; i < 4; ++i)
+		{
+			nowUs += 16683ull;
+			stepOne(s0, nowUs);
+			deliver(s0, s1, nowUs);
+		}
+
+		int firedNonBoundary = 0;
+		int firedBoundaryCount = 0;
+		bool sawFrame30Fire = false;
+		bool sawFrame30DedupZero = false;
+		bool sawFrame30AdvFlushed = false;
+		bool sawFrame31Zero = false;
+		bool sawFrame60Fire = false;
+		bool sawPost120Zero = false;
+
+		for (int step = 0; step < 150; ++step)
+		{
+			nowUs += 16683ull;
+			stepOne(s1, nowUs);
+			deliver(s1, s0, nowUs);
+			stepOne(s0, nowUs);
+			deliver(s0, s1, nowUs);
+
+			const int32_t f = s0.current_frame();
+			const int stall1 = s0.recommended_hard_sync_stall_frames();
+			if (f > 0 && f <= 120 && (f % 30) != 0)
+			{
+				if (stall1 != 0)
+					++firedNonBoundary;
+				if (f == 31 && stall1 == 0)
+					sawFrame31Zero = true;
+			}
+			else if (f == 30)
+			{
+				if (stall1 >= 1 && stall1 <= 5)
+				{
+					sawFrame30Fire = true;
+					++firedBoundaryCount;
+					// AdvantageWindow must be flushed immediately when HardTimeSync fires!
+					if (s0.frames_ahead() == 0.0f && s0.recommended_pace_delta_us() == 0)
+						sawFrame30AdvFlushed = true;
+					// Per-frame dedup: calling again on the exact same frame must return 0!
+					if (s0.recommended_hard_sync_stall_frames() == 0)
+						sawFrame30DedupZero = true;
+				}
+			}
+			else if (f == 60)
+			{
+				if (stall1 >= 1 && stall1 <= 5)
+				{
+					sawFrame60Fire = true;
+					++firedBoundaryCount;
+					HRTT_CHECK(s0.recommended_hard_sync_stall_frames() == 0);
+					HRTT_CHECK(s0.frames_ahead() == 0.0f);
+				}
+			}
+			else if (f == 150)
+			{
+				if (stall1 == 0)
+					sawPost120Zero = true;
+			}
+		}
+
+		HRTT_CHECK(firedNonBoundary == 0);
+		HRTT_CHECK(sawFrame30Fire);
+		HRTT_CHECK(sawFrame30DedupZero);
+		HRTT_CHECK(sawFrame30AdvFlushed);
+		HRTT_CHECK(sawFrame31Zero);
+		HRTT_CHECK(sawFrame60Fire);
+		HRTT_CHECK(sawPost120Zero);
+		HRTT_CHECK(firedBoundaryCount >= 2 && firedBoundaryCount <= 4);
+
+		// Reset must clear last_hard_sync_frame_ so a rematch can sync again at frame 30.
+		s0.reset(cfg0);
+		s1.reset(cfg1);
+		for (int i = 0; i < 4; ++i)
+		{
+			nowUs += 16683ull;
+			stepOne(s0, nowUs);
+			deliver(s0, s1, nowUs);
+		}
+		bool sawRematchFrame30Fire = false;
+		for (int step = 0; step < 30; ++step)
+		{
+			nowUs += 16683ull;
+			stepOne(s1, nowUs);
+			deliver(s1, s0, nowUs);
+			stepOne(s0, nowUs);
+			deliver(s0, s1, nowUs);
+			if (s0.current_frame() == 30 && s0.recommended_hard_sync_stall_frames() >= 1)
+				sawRematchFrame30Fire = true;
+		}
+		HRTT_CHECK(sawRematchFrame30Fire);
+
+		std::printf("[OK] TestHardTimeSyncIntervalDedupAndAdvantageFlush (nonBoundary=%d, boundaries=%d)\n",
+		            firedNonBoundary, firedBoundaryCount);
+	}
+
+	// Regression #8 (Fix 2.2): Split true stalled frames (stallWaits) vs 1ms poll iterations (stallPolls).
+	void TestStallFramesVsStallPollsSplit()
+	{
+		Rollback::WiiuNetAdapter p0, p1;
+		auto makeCfg = [](int slot) {
+			Rollback::WiiuNetConfig cfg{};
+			cfg.mode = Rollback::WiiuNetWireMode::Smash4CrossplayHpad;
+			cfg.sessionId = 0x36000008u;
+			cfg.localSlot = slot;
+			cfg.numPlayers = 2;
+			cfg.localDelay = 1;
+			cfg.maxRollback = 4;
+			cfg.gcMode = true;
+			cfg.enableEarlyInputs = false;
+			cfg.disconnectTimeoutUs = 5'000'000ull;
+			return cfg;
+		};
+		std::string err0, err1;
+		HRTT_CHECK(p0.OpenSocket(makeCfg(0), err0));
+		HRTT_CHECK(p1.OpenSocket(makeCfg(1), err1));
+		HRTT_CHECK(p0.SetPeer(wiiunet::PeerEndpoint{1, "127.0.0.1", p1.BoundPort()}, err0));
+		HRTT_CHECK(p1.SetPeer(wiiunet::PeerEndpoint{0, "127.0.0.1", p0.BoundPort()}, err1));
+
+		bool ok0 = false, ok1 = false;
+		std::thread t0([&] { ok0 = p0.CompleteHandshake(err0); });
+		std::thread t1([&] { ok1 = p1.CompleteHandshake(err1); });
+		t0.join();
+		t1.join();
+		HRTT_CHECK(ok0 && ok1);
+
+		Rollback::PadInput neutral{};
+		neutral.hasRawGC = true;
+		neutral.rawGC = GameCube::PadStatus::Neutral();
+		std::vector<Rollback::WiiuNetAdvanceOp> ops;
+
+		// Advance both peers through frame 2 so handshake/frame-0 barrier is complete.
+		uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
+		for (int f = 0; f < 3; ++f)
+		{
+			nowUs += 16683ull;
+			HRTT_CHECK(p0.StepSession(neutral, nowUs, nullptr, ops, true));
+			HRTT_CHECK(p1.StepSession(neutral, nowUs, nullptr, ops, true));
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			p0.PollNetwork(nowUs);
+			p1.PollNetwork(nowUs);
+		}
+
+		// Run P0 right up to the rollback wall (non-blocking) while P1 stays paused.
+		while (p0.StepSession(neutral, Rollback::WiiuNetAdapter::NowUs(), nullptr, ops, /*blockingWait=*/false))
+		{
+		}
+
+		// Now issue ONE blocking StepSession on P0 while P1 waits ~25ms before sending its next frame.
+		// P0 will spin multiple 1ms wait_readable(1) polls for this SINGLE stalled frame.
+		std::thread unblocker([&] {
+			std::this_thread::sleep_for(std::chrono::milliseconds(25));
+			std::vector<Rollback::WiiuNetAdvanceOp> p1Ops;
+			for (int k = 0; k < 4; ++k)
+			{
+				(void)p1.StepSession(neutral, Rollback::WiiuNetAdapter::NowUs(), nullptr, p1Ops, /*blockingWait=*/false);
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			}
+		});
+		const bool unblocked = p0.StepSession(neutral, Rollback::WiiuNetAdapter::NowUs(), nullptr, ops, /*blockingWait=*/true);
+		unblocker.join();
+		HRTT_CHECK(unblocked);
+
+		const auto st = p0.AdapterStats();
+		HRTT_CHECK(st.stallWaits == 1u);
+		HRTT_CHECK(st.stallPolls > st.stallWaits);
+		std::printf("[OK] TestStallFramesVsStallPollsSplit (stallWaits=%llu, stallPolls=%llu)\n",
+		            static_cast<unsigned long long>(st.stallWaits),
+		            static_cast<unsigned long long>(st.stallPolls));
+		p0.Shutdown();
+		p1.Shutdown();
+	}
+
+	// Regression #9 (Fix 2.3): AutoDelayProfile high-ping curve keeps <=180ms unchanged
+	// while uncapping >180ms cleanly up to kMaxInputDelayFrames (6f).
+	void TestAutoDelayHighPingCurve()
+	{
+		using ForGloryOnline::AutoDelayProfile;
+		using ForGloryOnline::ComputeEffectiveLocalDelay;
+		using ForGloryOnline::DelayMode;
+
+		// <=180ms MUST remain completely unchanged for Normal, Smooth, and Aggressive.
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 50.0f, 0.0f, 1) == 1);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 50.1f, 0.0f, 1) == 2);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 100.0f, 0.0f, 1) == 2);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 100.1f, 0.0f, 1) == 3);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 140.0f, 0.0f, 1) == 3);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 140.1f, 0.0f, 1) == 4);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 180.0f, 0.0f, 1) == 4);
+
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 35.0f, 0.0f, 1) == 1);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 75.0f, 0.0f, 1) == 2);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 115.0f, 0.0f, 1) == 3);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 155.0f, 0.0f, 1) == 4);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 155.1f, 0.0f, 1) == 5);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 180.0f, 0.0f, 1) == 5);
+
+		// >180ms high-RTT EU<->US links uncap cleanly to 5f / 6f (within kMaxInputDelayFrames=6).
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 180.1f, 0.0f, 1) == 5);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 185.0f, 5.0f, 1) == 5);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 230.0f, 0.0f, 1) == 5);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 230.1f, 0.0f, 1) == 6);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 400.0f, 0.0f, 1) == 6);
+
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 200.0f, 0.0f, 1) == 5);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 200.1f, 0.0f, 1) == 6);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 400.0f, 0.0f, 1) == 6);
+
+		// Hostile floats remain safely clamped.
+		const float qnan = std::numeric_limits<float>::quiet_NaN();
+		const float inf = std::numeric_limits<float>::infinity();
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, qnan, 0.0f, 2) == 2);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, inf, 0.0f, 2) == 2);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, -inf, 0.0f, 2) == 2);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 185.0f, qnan, 1) == 5);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 185.0f, inf, 1) == 5);
+
+		std::printf("[OK] TestAutoDelayHighPingCurve\n");
+	}
 }
 
 int main()
@@ -603,6 +1039,11 @@ int main()
 	TestStepSessionPreservesRollbackWhileStalled();
 	Test2P360msRttActiveCombatSoak();
 	TestLoopbackAutoBindAndRelayTargetConfig();
+	TestGameCubeAdapterPreFrameZeroConnectedNeutral();
+	TestKpadSuppressionDuringGcRollback();
+	TestHardTimeSyncIntervalDedupAndAdvantageFlush();
+	TestStallFramesVsStallPollsSplit();
+	TestAutoDelayHighPingCurve();
 	if (g_failures > 0)
 	{
 		std::fprintf(stderr, "FAILED (%d assertion failures)\n", g_failures);

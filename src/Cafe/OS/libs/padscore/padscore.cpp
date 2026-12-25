@@ -3,6 +3,7 @@
 #include "Cafe/OS/libs/padscore/padscore.h"
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/Rollback/Rollback.h"
+#include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "Cafe/Online/OnlinePlugin.h"
 #include <cstdio>
 #include <cstdlib>
@@ -135,6 +136,20 @@ void padscoreExport_WPADProbe(PPCInterpreter_t* hCPU)
 		if (type)
 			*type = kWAPDevURCC;
 		osLib_returnFromFunction(hCPU, WPAD_ERR_NONE);
+		return;
+	}
+
+	if (Rollback::ShouldSuppressLiveKpadInRollback(
+	        Rollback::IsSessionRunning(),
+	        Rollback::IsNetConnected(),
+	        OnlinePlugin::IsGameplayRollbackEligible(),
+	        Rollback::IsGCMode(),
+	        /*isVirtualRollbackPro=*/false,
+	        /*hasRollbackInput=*/false))
+	{
+		if (type)
+			*type = 253;
+		osLib_returnFromFunction(hCPU, WPAD_ERR_NO_CONTROLLER);
 		return;
 	}
 
@@ -658,6 +673,19 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 		if (errResult)
 			*errResult = KPAD_ERROR::NONE;
 		return 1;
+	}
+
+	if (Rollback::ShouldSuppressLiveKpadInRollback(
+	        Rollback::IsSessionRunning(),
+	        Rollback::IsNetConnected(),
+	        OnlinePlugin::IsGameplayRollbackEligible(),
+	        Rollback::IsGCMode(),
+	        isVirtual,
+	        hasRbInput))
+	{
+		if (errResult)
+			*errResult = KPAD_ERROR::NO_CONTROLLER;
+		return 0;
 	}
 
 	const auto controller = InputManager::instance().get_wpad_controller(channel);

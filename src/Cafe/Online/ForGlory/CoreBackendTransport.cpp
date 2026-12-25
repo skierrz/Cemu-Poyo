@@ -1266,9 +1266,9 @@ namespace ForGloryOnline::CoreBackend
 			const double avgDepth = st.rollbacksTriggered
 				? (static_cast<double>(st.rollbackFramesTotal) / static_cast<double>(st.rollbacksTriggered))
 				: 0.0;
-			char buf[384]{};
+			char buf[512]{};
 			std::snprintf(buf, sizeof(buf),
-				"[RollbackNet] P%d SUMMARY (4Glory/WiiuNet %dP route=%s): frames=%llu confirmed=%d delay=%df (%s) rtt=%.1fms jitter=%.1fms rollbacks=%llu (avgDepth=%.2f maxDepth=%llu) stalls=%llu desyncs=%llu peerFollowFrames=%llu tx=%llu rx=%llu",
+				"[RollbackNet] P%d SUMMARY (4Glory/WiiuNet %dP route=%s): frames=%llu confirmed=%d delay=%df (%s) rtt=%.1fms jitter=%.1fms rollbacks=%llu (avgDepth=%.2f maxDepth=%llu) stalls=%llu desyncs=%llu peerFollowFrames=%llu tx=%llu rx=%llu stallPolls=%llu",
 				m_cfg.localSlot, m_cfg.numPlayers, routeName,
 				static_cast<unsigned long long>(st.framesSimulated),
 				m_adapter.ConfirmedFrame(),
@@ -1283,7 +1283,8 @@ namespace ForGloryOnline::CoreBackend
 				static_cast<unsigned long long>(st.desyncsDetected),
 				static_cast<unsigned long long>(sess.followed_frames),
 				static_cast<unsigned long long>(st.packetsSent),
-				static_cast<unsigned long long>(st.packetsReceived));
+				static_cast<unsigned long long>(st.packetsReceived),
+				static_cast<unsigned long long>(st.stallPolls));
 			EmitLog(buf);
 		}
 

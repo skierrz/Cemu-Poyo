@@ -1066,6 +1066,7 @@ void RollbackSession::reset(const SessionConfig& cfg) noexcept {
     last_frame_step_us_ = 0;
     last_tick_network_us_ = 0;
     last_step_stalled_ = false;
+    last_hard_sync_frame_ = -1;
     last_discrete_catchup_frame_ = -100;
     discrete_catchup_burst_count_ = 0;
     tx_seq_ = 0;
@@ -2990,11 +2991,30 @@ int32_t RollbackSession::recommended_pace_delta_us() const noexcept {
     return 0;
 }
 
-int RollbackSession::recommended_hard_sync_stall_frames() const noexcept {
-    if (!cfg_.enable_time_sync || current_frame_ <= 0 || current_frame_ > 120) return 0;
+int RollbackSession::recommended_hard_sync_stall_frames() noexcept {
+    constexpr int32_t kHardSyncInterval = 30;
+    constexpr int32_t kHardSyncUntilFrame = 120;
+    if (!cfg_.enable_time_sync || current_frame_ <= 0 || current_frame_ > kHardSyncUntilFrame)
+        return 0;
+    if ((current_frame_ % kHardSyncInterval) != 0)
+        return 0;
+    if (current_frame_ <= last_hard_sync_frame_)
+        return 0;
+    last_hard_sync_frame_ = current_frame_;
     const float ahead = frames_ahead();
-    if (ahead <= 1.25f) return 0;
-    return std::clamp(static_cast<int>(std::floor(ahead)), 1, 5);
+    if (ahead <= 1.25f)
+        return 0;
+    const int stall_frames = std::clamp(static_cast<int>(std::floor(ahead)), 1, 5);
+    // Flush stale pre-stall advantage samples so 1-RTT delayed remote_adv feedback
+    // cannot trigger back-to-back startup freeze storms or overshoot drift slowdown.
+    for (int i = 0; i < cfg_.num_players; ++i) {
+        if (i == cfg_.local_slot) continue;
+        PeerState& p = storage_->peers[static_cast<size_t>(i)];
+        if (p.active && !p.disconnected) {
+            p.advantage.reset();
+        }
+    }
+    return stall_frames;
 }
 
 bool RollbackSession::consume_discrete_catchup_frame() noexcept {

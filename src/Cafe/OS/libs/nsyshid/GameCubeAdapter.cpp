@@ -3,6 +3,7 @@
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/Rollback/Rollback.h"
 #include "Cafe/Rollback/RollbackHarness.h"
+#include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "Cafe/Online/OnlinePlugin.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
@@ -739,10 +740,20 @@ namespace nsyshid
 		}
 
 		// 3. During rollback netplay or active simulation lockstep, never sample non-deterministic host USB
-		//    if no script/rollback GC input is active (ports remain neutral/disconnected identically on peers).
+		//    if no script/rollback GC input is active. Keep active rollback GC slots connected and neutral
+		//    across pre-Frame-0 launch (after CompleteHandshake sets IsNetConnected()=true and before
+		//    StepSession() delivers Frame 0) so guest PadManager never sees an HPAD unplug blackout.
 		//    Outside active lockstep (e.g. free-running Online menus/CSS/SSS), allow live GC controllers!
-		if (Rollback::IsSessionRunning() || (Rollback::IsNetConnected() && OnlinePlugin::IsGameplayRollbackEligible()))
+		if (Rollback::FillPreFrameZeroRollbackGcPorts(
+		        Rollback::IsSessionRunning(),
+		        Rollback::IsNetConnected(),
+		        OnlinePlugin::IsGameplayRollbackEligible(),
+		        Rollback::GetNetActiveSlotMask(),
+		        Rollback::GetGCModeSlotMask(),
+		        outPorts))
+		{
 			return;
+		}
 
 		// 4. Live play: prefer physical USB WUP-028 adapter ports; optionally map Cemu controllers on empty ports.
 		const bool mapFallback = GetConfig().emulated_usb_devices.gamecube_adapter_map_controllers;

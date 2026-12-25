@@ -2613,6 +2613,28 @@ namespace Smash4Online
 		if (int pf = g_pauseQuitHintFrames.load(std::memory_order_acquire); pf > 0)
 			g_pauseQuitHintFrames.store(pf - 1, std::memory_order_release);
 
+		auto clearPracticeStateForDirectLaunch = [&]() {
+			g_pendingEnterPractice.store(false, std::memory_order_release);
+			g_pendingExitPracticeToCss.store(false, std::memory_order_release);
+			g_awaitingPracticeLaunch.store(false, std::memory_order_release);
+			g_awaitingEnterState3.store(false, std::memory_order_release);
+			g_inMeleeScene.store(false, std::memory_order_release);
+			g_sssLifecycle.store(SssSceneLifecycle::Inactive, std::memory_order_release);
+			g_practiceFighterActivated.store(false, std::memory_order_release);
+			g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
+			g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
+			g_btn08Widget.store(0u, std::memory_order_release);
+			Rollback::DisengageGameplayMatchRollback();
+			{
+				std::lock_guard lk(g_mtx);
+				g_onlineCssLock = false;
+				g_cssBoundLumenTexts.clear();
+				g_panelLumenBindings.clear();
+				g_lastCommittedPanel.fill({});
+			}
+			g_inPracticeQueue.store(false, std::memory_order_release);
+		};
+
 		auto exitPracticeToCss = [&](int32_t& ci) -> bool {
 			g_pendingEnterPractice.store(false, std::memory_order_release);
 			g_pendingExitPracticeToCss.store(false, std::memory_order_release);
@@ -3725,8 +3747,18 @@ namespace Smash4Online
 					}
 					else
 					{
-						exitPracticeToCss(coreIndex);
+						// Clear PracticeScene waiting-room state without restoring BaseSnapshot here:
+						// StartAfterPreMatch arms g_pendingLaunch and step 3 executes the single
+						// RestoreBaseSnapshot in this same OnFrameBoundary() tick.
+						clearPracticeStateForDirectLaunch();
 						StartAfterPreMatch(ho, setup, enableCharPick, skipStageStrike, preLockLocalCharPick);
+						bool launchQueued = false;
+						{
+							std::lock_guard lk(g_mtx);
+							launchQueued = g_pendingLaunch;
+						}
+						if (!launchQueued)
+							exitPracticeToCss(coreIndex);
 					}
 				}
 				else

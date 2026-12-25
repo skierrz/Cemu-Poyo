@@ -107,6 +107,7 @@ namespace Rollback
 		uint64_t rollbackFramesTotal = 0;
 		uint64_t maxRollbackDepth = 0;
 		uint64_t stallWaits = 0;
+		uint64_t stallPolls = 0;
 		uint64_t packetsSent = 0;
 		uint64_t packetsReceived = 0;
 		uint64_t suggestionsSent = 0;

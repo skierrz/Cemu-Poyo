@@ -549,7 +549,7 @@ public:
 
     float frames_ahead() const noexcept;
     int32_t recommended_pace_delta_us() const noexcept;
-    int recommended_hard_sync_stall_frames() const noexcept;
+    int recommended_hard_sync_stall_frames() noexcept;
     bool consume_discrete_catchup_frame() noexcept;
 
     int32_t pending_rollback_target_frame() const noexcept;
@@ -757,6 +757,7 @@ private:
     uint64_t last_frame_step_us_ = 0;
     uint64_t last_tick_network_us_ = 0;
     bool last_step_stalled_ = false;
+    int32_t last_hard_sync_frame_ = -1;
     int32_t last_discrete_catchup_frame_ = -100;
     int discrete_catchup_burst_count_ = 0;
     uint32_t tx_seq_ = 0;

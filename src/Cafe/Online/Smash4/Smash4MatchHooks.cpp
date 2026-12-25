@@ -813,6 +813,21 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::Return;
 	}
 
+	// Guard PadDeviceMapper::CheckAndRebindSlot (USA v304 0x02A476FC): during active
+	// online LaunchingMatch / InMatchRollback, return an empty PadHandle (r3 = 0) so
+	// retail hot-unplug/rebind scanning can never unbind MatchPlayer+0x09 or hijack
+	// BattleInputManager::slotPadIndex. Offline gameplay, menus, and PracticeScene are untouched.
+	PoyoBridge::GuestHookAction HookPadDeviceMapperCheckAndRebindSlot(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+	{
+		const State st = g_state.load(std::memory_order_acquire);
+		if (st == State::LaunchingMatch || st == State::InMatchRollback)
+		{
+			ctx.gpr[3] = 0u;
+			return PoyoBridge::GuestHookAction::Return;
+		}
+		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
 	PoyoBridge::GuestHookAction HookUpdateResult(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		const MatchLifecyclePhase phase = GetMatchLifecyclePhase();
@@ -1391,6 +1406,8 @@ namespace Smash4Online
 		PoyoBridge::RegisterGuestHook(0x0217721Cu, &HookLaunchMelee, nullptr, false);
 		PoyoBridge::RegisterGuestHook(0x02FF69A8u, &HookOnSimStart, nullptr, true);
 		PoyoBridge::RegisterGuestHook(0x030B6B74u, &HookSetSlotKeyConfig, nullptr, true);
+		if (PoyoBridge::VerifyGuestSig4(0x02A476FCu, { 0x7C0802A6u, 0x9421FFC8u, 0x93E10034u, 0x7C7F1B78u }))
+			PoyoBridge::RegisterGuestHook(0x02A476FCu, &HookPadDeviceMapperCheckAndRebindSlot, nullptr, true);
 		PoyoBridge::RegisterGuestHook(0x02FBC9F8u, &HookUpdateResult, nullptr, true);
 		PoyoBridge::RegisterGuestHook(0x02FBD100u, &HookIsResultFinished, nullptr, true);
 		PoyoBridge::RegisterGuestHook(0x02FBD1E0u, &HookOnExitResult, nullptr, true);

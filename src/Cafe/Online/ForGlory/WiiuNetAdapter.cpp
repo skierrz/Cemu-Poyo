@@ -1689,7 +1689,8 @@ namespace Rollback
 		out.rollbacksTriggered = ss.total_rollbacks;
 		out.rollbackFramesTotal = ss.total_resim_frames;
 		out.maxRollbackDepth = ss.max_rollback_depth;
-		out.stallWaits = m_stallWaits + ss.total_stalls;
+		out.stallWaits = m_stallWaits;
+		out.stallPolls = ss.total_stalls;
 		out.packetsSent = ts.datagrams_tx;
 		out.packetsReceived = ts.datagrams_rx;
 		out.suggestionsSent = m_suggestionsSent;

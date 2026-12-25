@@ -235,13 +235,16 @@ namespace ForGloryOnline
 			if (effRttMs <= 75.0f)  return 2;
 			if (effRttMs <= 115.0f) return 3;
 			if (effRttMs <= 155.0f) return 4;
-			return 5;
+			if (effRttMs <= 200.0f) return 5;
+			return 6;
 		case AutoDelayProfile::Normal:
 		default:
 			if (effRttMs <= 50.0f)  return 1;
 			if (effRttMs <= 100.0f) return 2;
 			if (effRttMs <= 140.0f) return 3;
-			return 4;
+			if (effRttMs <= 180.0f) return 4;
+			if (effRttMs <= 230.0f) return 5;
+			return 6;
 		}
 	}
 

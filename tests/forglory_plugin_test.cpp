@@ -636,7 +636,7 @@ int main()
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 160.0f, 1) == 3);
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 160.1f, 1) == 4);
 
-		// Normal curve: <=50 -> 1f, <=100 -> 2f, <=140 -> 3f, >140 -> 4f.
+		// Normal curve: <=50 -> 1f, <=100 -> 2f, <=140 -> 3f, <=180 -> 4f, <=230 -> 5f, >230 -> 6f.
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 12.0f, 1) == 1);
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 50.0f, 1) == 1);
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 50.1f, 1) == 2);
@@ -644,8 +644,12 @@ int main()
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 100.1f, 1) == 3);
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 140.0f, 1) == 3);
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 140.1f, 1) == 4);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 180.0f, 1) == 4);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 180.1f, 1) == 5);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 230.0f, 1) == 5);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 230.1f, 1) == 6);
 
-		// Smooth curve: <=35 -> 1f, <=75 -> 2f, <=115 -> 3f, <=155 -> 4f, >155 -> 5f.
+		// Smooth curve: <=35 -> 1f, <=75 -> 2f, <=115 -> 3f, <=155 -> 4f, <=200 -> 5f, >200 -> 6f.
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 12.0f, 1) == 1);
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 35.0f, 1) == 1);
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 35.1f, 1) == 2);
@@ -655,6 +659,8 @@ int main()
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 115.1f, 1) == 4);
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 155.0f, 1) == 4);
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 155.1f, 1) == 5);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 200.0f, 1) == 5);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 200.1f, 1) == 6);
 
 		// Env / CLI delay policy resolution precedence.
 		{
