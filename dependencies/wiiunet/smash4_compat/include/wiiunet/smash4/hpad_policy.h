@@ -155,15 +155,50 @@ inline Smash4Pad unpack_smash4_blob(const InputBlob& blob) noexcept {
     return unpack_smash4_pad(blob.data.data());
 }
 
-// Hard-locks GameCube Trigger Fix OFF on Vanilla Smash 4 regardless of UI, CLI, env, or nametag toggle.
+// Hard-locks GameCube Trigger Fix OFF on Vanilla Smash 4 (outside Rooms) regardless of UI, CLI, env, or nametag toggle.
 inline constexpr bool resolve_local_gc_trigger_fix_enabled(bool is_vanilla_manifest,
                                                            bool user_toggle) noexcept {
     return !is_vanilla_manifest && user_toggle;
 }
 
+// Room-aware GameCube Trigger Fix resolver:
+//   - Always yields (false) whenever a guest mod patches cross_f.rpx trigger hooks.
+//   - Inside Rooms: allows toggling full gcTriggerFix on BOTH Vanilla (default OFF) and mods
+//     (canonical 4xM default ON, unlisted mods default OFF).
+//   - Outside Rooms (Vanilla Ranked/Unranked/Direct): strictly OFF on Vanilla (only the
+//     digital-click-only pass-through runs so OEM GCCs stay 100% bit-for-bit stock).
+inline constexpr bool resolve_room_gc_trigger_fix_enabled(bool is_in_room,
+                                                          bool is_vanilla_manifest,
+                                                          bool room_user_toggle,
+                                                          bool global_user_toggle,
+                                                          bool guest_trigger_patch_detected = false) noexcept {
+    if (guest_trigger_patch_detected) return false;
+    if (is_in_room) return room_user_toggle;
+    return resolve_local_gc_trigger_fix_enabled(is_vanilla_manifest, global_user_toggle);
+}
+
+// Digital-click-only pass-through for springless GCCs, tall trigger plugs, and
+// mechanical-trigger controllers (e.g. ProGCC 3.2) on unpatched Vanilla Smash 4.
+// Retail PadGc::update (0x03458640) discards digital kBtnL/kBtnR and only checks
+// analog >= kTriggerLine (48). This helper ONLY promotes tl/tr to kTriggerMax (150)
+// when digital click is pressed while analog < kTriggerLine:
+//   - NEVER alters analog travel (pad.tl >= kTriggerLine) or light-press thresholds.
+//   - 100% bit-for-bit identical no-op on every spring-intact OEM GCC input.
+//   - Auto-yields cleanly whenever a guest mod patches cross_f.rpx trigger hooks.
+inline void apply_local_gc_digital_click_passthrough(Smash4Pad& pad,
+                                                     bool enabled) noexcept {
+    if (!enabled) return;
+    if ((pad.buttons & kBtnL) != 0u && pad.tl < kTriggerLine) {
+        pad.tl = static_cast<uint8_t>(kTriggerMax);
+    }
+    if ((pad.buttons & kBtnR) != 0u && pad.tr < kTriggerLine) {
+        pad.tr = static_cast<uint8_t>(kTriggerMax);
+    }
+}
+
 // 100% desync-immune per-player pre-wire GameCube Trigger Fix.
 // Applied strictly to the local player's sampled input BEFORE S4NT wire serialization
-// (and NEVER on remote slots or Vanilla Smash 4):
+// (and NEVER on remote slots or Vanilla Ranked/Unranked):
 //   - Analog press >= threshold (default 48 = retail Smash 4 shield line) sets standard
 //     digital L/R bit (kBtnL=0x0800 / kBtnR=0x0400).
 //   - Tall trigger plug support: digital click (kBtnL/kBtnR) with analog < threshold
