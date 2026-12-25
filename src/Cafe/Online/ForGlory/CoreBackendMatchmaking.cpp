@@ -1488,12 +1488,22 @@ namespace ForGloryOnline::CoreBackend
 			// 2. Tick MatchmakingClient heartbeats
 			g_mmClient.tick();
 
-			// 3. Flush outbound SM4M datagrams over UDP (opt into 0x26 RoomRoster on RoomCreate/RoomJoin)
+			// 3. Flush outbound SM4M datagrams over UDP (opt into 0x26 RoomRoster on RoomCreate/RoomJoin).
+			// While an active match owns the handed-over UDP port (g_mmSock closed by TakeCompletedMatch),
+			// send room keepalives via ephemeral UDP so g_mmSock stays closed throughout Stage Strike & Gameplay.
 			auto out = g_mmClient.poll_outbound_datagrams();
+			const bool useEphemeralForActiveMatch =
+				ShouldUseEphemeralMmSendForActiveMatch(
+					g_mmSock.IsOpen(),
+					g_handoverConsumed,
+					g_mmClient.state() == smash4_online::MatchmakingState::kMatchFound);
 			for (auto& dgram : out)
 			{
 				(void)StampRoomRosterFlagOnOutboundSm4m(dgram);
-				(void)g_mmSock.SendDatagram(dgram.data(), dgram.size());
+				if (useEphemeralForActiveMatch)
+					(void)g_mmSock.SendFireAndForgetToConfiguredPeer(dgram.data(), dgram.size());
+				else
+					(void)g_mmSock.SendDatagram(dgram.data(), dgram.size());
 			}
 
 			// 3b. Periodic 10s SM4M 0x24 PresenceHeartbeat while authenticated & online
@@ -3005,6 +3015,12 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_room.set.finished = false;
 		Detail::g_room.set.winner = 0xFFu;
 		Detail::g_lastReportedSetGame = 0u;
+	}
+
+	bool IsMmSocketOpenForTest()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		return Detail::g_mmSock.IsOpen();
 	}
 
 	void GameAliveBeat()

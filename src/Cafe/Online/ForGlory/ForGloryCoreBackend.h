@@ -223,6 +223,7 @@ namespace ForGloryOnline::CoreBackend
 	std::vector<BrawlOnlineCore::RoomRulesetEntry> RoomGetRulesetList();
 	void RoomReportSetGame(uint32_t setGame, uint8_t winnerSide, uint16_t stageId);
 	void RoomSetPausedStateForTest(bool active, bool paused, bool canResume, uint8_t bestOf, uint32_t game);
+	bool IsMmSocketOpenForTest();
 	void GameAliveBeat();
 	void NotifyMatchSessionEnded();
 	BrawlOnlineCore::RoomSnapshot GetRoomSnapshot();
@@ -403,6 +404,18 @@ namespace ForGloryOnline::CoreBackend
 		if (hasAuthoritativeRoster && !replyCountMismatch)
 			return false;
 		return lastReqMs == 0u || (nowMs >= lastReqMs && (nowMs - lastReqMs) >= kRoomRosterCatchupIntervalMs);
+	}
+
+	// While an active match owns the NAT-punched local UDP port (TakeCompletedMatch closed
+	// g_mmSock and consumed handover), keep g_mmSock closed and send periodic SM4M room
+	// keepalives via an ephemeral fire-and-forget socket so mm never expires the room mid-match
+	// and gameplay's UDP socket is never disturbed.
+	inline constexpr bool ShouldUseEphemeralMmSendForActiveMatch(
+		bool mmSockOpen,
+		bool handoverConsumed,
+		bool mmStateIsMatchFound) noexcept
+	{
+		return !mmSockOpen && handoverConsumed && mmStateIsMatchFound;
 	}
 
 	// Resolves Wave 1/2 queue gate policy for cemu-poyo: curated listed mods

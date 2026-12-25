@@ -1856,6 +1856,8 @@ namespace Smash4Online
 			g_rulesSigInitialized = false;
 			g_lastSyncedRulesSig.clear();
 			g_roomMatchSeq = 0u;
+			g_roomRules.hasHandicapPolicyOverride = false;
+			g_roomRules.hasCustomMiiSizeOverride = false;
 			if (wasOn1v1Css)
 			{
 				g_onCssLive = false;
@@ -1895,6 +1897,8 @@ namespace Smash4Online
 			g_rulesSigInitialized = false;
 			g_lastSyncedRulesSig.clear();
 			g_roomMatchSeq = 0u;
+			g_roomRules.hasHandicapPolicyOverride = false;
+			g_roomRules.hasCustomMiiSizeOverride = false;
 			if (wasOn1v1Css)
 			{
 				g_onCssLive = false;
@@ -1929,6 +1933,8 @@ namespace Smash4Online
 			g_rulesSigInitialized = false;
 			g_lastSyncedRulesSig.clear();
 			g_roomMatchSeq = 0u;
+			g_roomRules.hasHandicapPolicyOverride = false;
+			g_roomRules.hasCustomMiiSizeOverride = false;
 			g_directKickHoldSlot = -1;
 			g_directKickHoldFrames = 0;
 		}

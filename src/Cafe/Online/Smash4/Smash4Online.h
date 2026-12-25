@@ -1051,6 +1051,7 @@ namespace Smash4Online
 		bool stockControl = false;
 		bool handicap = false;
 		uint16_t handicapMaxPercent = 0u;
+		bool hasHandicapPolicyOverride = false;
 		bool customMiiSize = false;
 		bool hasCustomMiiSizeOverride = false;
 		uint8_t bestOf = 1;        // 1=FreePlay, 3=Bo3, 5=Bo5, 7=Bo7
@@ -2739,6 +2740,224 @@ namespace Smash4Online
 		outCustomMiiSize = outHasOverride && ((flags & kS4rmFlagCustomMiiSize) != 0u);
 	}
 
+	// PreMatchRoomRulesPacket (S4RM) bans byte bit-packing for authoritative Host room handicap policy:
+	//   bits 0..2 (0x07): bans (0..5)
+	//   bit  3    (0x08): hasExplicitHandicapPolicy (0=legacy packet without handicap policy)
+	//   bits 4..7 (0xF0): handicapMaxPct / 10 (0=Off, 1..8=10%..80% snapped to kFourXmHandicapOptions)
+	inline constexpr uint8_t kS4rmBansMask = 0x07u;
+	inline constexpr uint8_t kS4rmBansFlagHasHandicapPolicy = 0x08u;
+	inline constexpr uint8_t kS4rmBansHandicapShift = 4u;
+
+	inline constexpr EffectiveHandicapPolicy ResolveEffectiveRoomHandicapPolicy(
+		bool hasHandicapOverride,
+		bool roomHandicap,
+		uint16_t roomMaxPct,
+		bool hasRulesetCode,
+		bool modAllows,
+		uint16_t modMaxPct) noexcept
+	{
+		if (hasHandicapOverride)
+		{
+			if (!roomHandicap || roomMaxPct == 0u)
+				return { 0u, 0u };
+			return ResolveEffectiveHandicapPolicy(
+				BrawlOnlineCore::SearchMode::Teams, /*inRoom=*/true, /*modOrRulesetEnabled=*/true, roomMaxPct);
+		}
+		if (roomHandicap)
+		{
+			const uint16_t req = (roomMaxPct > 0u)
+				? roomMaxPct
+				: ((modAllows && modMaxPct > 0u) ? modMaxPct : kMaxRoomCustomHandicapPct);
+			return ResolveEffectiveHandicapPolicy(
+				BrawlOnlineCore::SearchMode::Teams, /*inRoom=*/true, /*modOrRulesetEnabled=*/true, req);
+		}
+		if (!hasRulesetCode && modAllows)
+		{
+			const uint16_t req = (modMaxPct > 0u) ? modMaxPct : kMaxDirectHandicapPct;
+			return ResolveEffectiveHandicapPolicy(
+				BrawlOnlineCore::SearchMode::Teams, /*inRoom=*/true, /*modOrRulesetEnabled=*/true, req);
+		}
+		return { 0u, 0u };
+	}
+
+	inline constexpr uint8_t PackS4rmBansAndHandicap(
+		uint8_t bans,
+		bool hasHandicapPolicy,
+		bool handicapEnabled,
+		uint16_t maxHandicapPct) noexcept
+	{
+		const uint8_t clampedBans = (bans > 5u) ? 5u : bans;
+		uint8_t wire = static_cast<uint8_t>(clampedBans & kS4rmBansMask);
+		if (!hasHandicapPolicy)
+			return wire;
+		wire |= kS4rmBansFlagHasHandicapPolicy;
+		const EffectiveHandicapPolicy pol = ResolveEffectiveHandicapPolicy(
+			BrawlOnlineCore::SearchMode::Teams, /*inRoom=*/true, handicapEnabled, maxHandicapPct);
+		const uint8_t pctDiv10 = (pol.handicapMode == 2u && pol.maxHandicapPct > 0u)
+			? static_cast<uint8_t>(std::min<uint16_t>(pol.maxHandicapPct / 10u, 8u))
+			: 0u;
+		wire |= static_cast<uint8_t>((pctDiv10 & 0x0Fu) << kS4rmBansHandicapShift);
+		return wire;
+	}
+
+	inline constexpr void UnpackS4rmBansAndHandicap(
+		uint8_t wireByte,
+		uint8_t& outBans,
+		bool& outHasHandicapPolicy,
+		bool& outHandicapEnabled,
+		uint16_t& outMaxHandicapPct) noexcept
+	{
+		const uint8_t rawBans = static_cast<uint8_t>(wireByte & kS4rmBansMask);
+		outBans = (rawBans > 5u) ? 5u : rawBans;
+		outHasHandicapPolicy = (wireByte & kS4rmBansFlagHasHandicapPolicy) != 0u;
+		if (!outHasHandicapPolicy)
+		{
+			outHandicapEnabled = false;
+			outMaxHandicapPct = 0u;
+			return;
+		}
+		const uint8_t rawDiv10 = static_cast<uint8_t>((wireByte >> kS4rmBansHandicapShift) & 0x0Fu);
+		if (rawDiv10 == 0u)
+		{
+			outHandicapEnabled = false;
+			outMaxHandicapPct = 0u;
+			return;
+		}
+		const uint16_t reqPct = static_cast<uint16_t>(std::min<uint8_t>(rawDiv10, 8u)) * 10u;
+		const EffectiveHandicapPolicy pol = ResolveEffectiveHandicapPolicy(
+			BrawlOnlineCore::SearchMode::Teams, /*inRoom=*/true, /*modOrRulesetEnabled=*/true, reqPct);
+		outHandicapEnabled = (pol.handicapMode == 2u && pol.maxHandicapPct > 0u);
+		outMaxHandicapPct = outHandicapEnabled ? pol.maxHandicapPct : 0u;
+	}
+
+	inline constexpr uint8_t ClampHandicapIdxForPolicy(
+		uint8_t rawIdx,
+		EffectiveHandicapPolicy hcPol) noexcept
+	{
+		if (hcPol.handicapMode != 2u || hcPol.maxHandicapPct == 0u)
+			return 0u;
+		uint8_t maxIdx = 0u;
+		for (size_t i = 0u; i < kFourXmHandicapOptions.size(); ++i)
+		{
+			if (kFourXmHandicapOptions[i] <= hcPol.maxHandicapPct)
+				maxIdx = static_cast<uint8_t>(i);
+			else
+				break;
+		}
+		return (rawIdx > maxIdx) ? maxIdx : rawIdx;
+	}
+
+	inline void ClampMatchSetupHandicapIndices(
+		MatchSetup& setup,
+		EffectiveHandicapPolicy hcPol) noexcept
+	{
+		for (auto& p : setup.players)
+		{
+			if (!p.active)
+				continue;
+			p.handicapIdx = ClampHandicapIdxForPolicy(p.handicapIdx, hcPol);
+		}
+	}
+
+	inline constexpr uint32_t ComputeCrc32Ieee(const uint8_t* data, size_t len) noexcept
+	{
+		uint32_t crc = 0xFFFFFFFFu;
+		for (size_t i = 0u; i < len; ++i)
+		{
+			crc ^= data[i];
+			for (int b = 0; b < 8; ++b)
+				crc = (crc >> 1u) ^ ((crc & 1u) ? 0xEDB88320u : 0u);
+		}
+		return ~crc;
+	}
+
+	// Single-source-of-truth S4SK setup-key hash shared by runtime pre-match sync and compiled tests.
+	inline uint64_t ComputeMatchSetupKeyPure(
+		const MatchSetup& setup,
+		uint8_t gcSlotMask,
+		const std::array<uint8_t, 32>& manifestSha256,
+		uint8_t style,
+		uint8_t damageRatio,
+		uint8_t itemFrequency,
+		bool scoreDisplay,
+		bool damageGauge,
+		bool pauseEnabled,
+		EffectiveHandicapPolicy hcPol) noexcept
+	{
+		uint64_t h = 14695981039346656037ULL;
+		auto mixU8 = [&](uint8_t v) { h ^= v; h *= 1099511628211ULL; };
+		auto mixU32 = [&](uint32_t v) {
+			mixU8(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+			mixU8(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+			mixU8(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+			mixU8(static_cast<uint8_t>(v & 0xFFu));
+		};
+		for (uint8_t b : manifestSha256)
+			mixU8(b);
+
+		const uint8_t handicapMode = hcPol.handicapMode;
+		const uint16_t maxHandicapPct = hcPol.maxHandicapPct;
+		mixU8(style);
+		mixU8(damageRatio);
+		mixU8(itemFrequency);
+		mixU8(scoreDisplay ? 1u : 0u);
+		mixU8(damageGauge ? 1u : 0u);
+		mixU8(setup.customSpecialsEnabled ? 1u : 0u);
+		mixU8(handicapMode);
+		mixU8(static_cast<uint8_t>(maxHandicapPct & 0xFFu));
+		mixU8(static_cast<uint8_t>((maxHandicapPct >> 8u) & 0xFFu));
+
+		mixU8(setup.stageId);
+		mixU8(setup.stageForm);
+		mixU8(static_cast<uint8_t>(setup.substageVariant));
+		mixU8(setup.stockCount);
+		mixU8(setup.timeMinutes);
+		mixU8(setup.teamBattle ? 1u : 0u);
+		mixU8(setup.teamAttack ? 1u : 0u);
+		mixU8(pauseEnabled ? 1u : 0u);
+		mixU8(gcSlotMask);
+		mixU32(static_cast<uint32_t>((setup.matchSeed >> 32u) & 0xFFFFFFFFu));
+		mixU32(static_cast<uint32_t>(setup.matchSeed & 0xFFFFFFFFu));
+		for (size_t s = 0u; s < setup.players.size(); ++s)
+		{
+			const auto& p = setup.players[s];
+			if (!p.active)
+			{
+				mixU8(0u);
+				continue;
+			}
+			mixU8(1u);
+			mixU8(static_cast<uint8_t>(s));
+			mixU8(p.fighterId);
+			mixU8(p.costumeId);
+			mixU8(p.teamId);
+			mixU8((handicapMode == 2u && maxHandicapPct > 0u) ? p.handicapIdx : 0u);
+			mixU8(p.isCpu ? 1u : 0u);
+			mixU8(static_cast<uint8_t>(p.padSlot));
+			mixU8(p.hasKeyConfig ? 1u : 0u);
+			mixU32(p.hasKeyConfig ? ComputeCrc32Ieee(p.keyConfig.data(), p.keyConfig.size()) : 0u);
+			if (p.fighterId >= 1u && p.fighterId <= 3u)
+			{
+				mixU8(p.hasMii ? 1u : 0u);
+				if (p.hasMii)
+				{
+					mixU8(p.miiClass);
+					mixU8(p.miiVoice);
+					mixU8(static_cast<uint8_t>(p.miiHatId >> 8u));
+					mixU8(static_cast<uint8_t>(p.miiHatId & 0xFFu));
+					mixU8(static_cast<uint8_t>(p.miiOutfitId >> 8u));
+					mixU8(static_cast<uint8_t>(p.miiOutfitId & 0xFFu));
+					mixU8(p.miiFavColor);
+					mixU8(p.miiCustomSize ? 1u : 0u);
+					mixU32(ComputeCrc32Ieee(p.miiStoreData.data(), p.miiStoreData.size()));
+				}
+				for (uint8_t sp : p.customSpecials)
+					mixU8(sp <= 2u ? sp : 0u);
+			}
+		}
+		return h;
+	}
+
 	// 4xM match-wide Input Buffer warning: handicap 10%/20%/30% (idx 1..3) sets match-wide
 	// Input Buffer (1f/2f/3f) for all players, whereas Turbo (80%) & Auto L-Cancel are per-player.
 	inline std::string FormatFourXmInputBufferWarning(bool modHandicapActive, uint8_t handicapIdx)
@@ -3434,10 +3653,18 @@ namespace Smash4Online
 	};
 
 	// Short Z/ZR tap pass-through threshold on unlocked Direct / paired Unranked CSS.
-	// Taps released in < 12 frames pass a clean synthetic Z/ZR tap through to the guest
-	// (so 4xM PortColors Z/ZR color-port cycling works on unlocked Direct CSS), while
-	// holds >= 12 frames remain suppressed and holds >= 48 frames fire Hold-Z disconnect.
+	// Taps released in < 12 frames emit a clean synthetic color-cycle tap into the guest
+	// (ZR/Z on 4xM PortColors, or X on Vanilla where retail CssCursor::getCostumeChangeDirection
+	// 0x0289E320 checks 0x2080 = R|X across VPAD/Pro/Classic/GC), while holds >= 12 frames
+	// remain suppressed and holds >= 48 frames fire Hold-Z disconnect.
 	inline constexpr int kCssShortZTapMaxFrames = 12;
+	inline constexpr uint32_t kCssShortZCanonicalBtnZr = 0x0040u;
+	inline constexpr uint32_t kCssShortZCanonicalBtnX  = 0x2000u;
+
+	inline constexpr uint32_t ResolveUnlockedCssShortZInjectButton(bool hasPortColorPatch) noexcept
+	{
+		return hasPortColorPatch ? kCssShortZCanonicalBtnZr : kCssShortZCanonicalBtnX;
+	}
 
 	// Maps raw Hold-Z progress (0..1 over 0..kCssDisconnectHoldFrames) onto Mockup 03's
 	// Option A hold-bar fill (0.0 during the short-tap window < kCssShortZTapMaxFrames,

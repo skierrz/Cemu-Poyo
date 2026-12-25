@@ -10429,6 +10429,297 @@ namespace
 
 		std::printf("  [PASS] Suite 45: O2/O3 Regressions (#128 ResultGate, 2d0e0fe Mii RTT/S4CP, fb7f893 S4RM, 4P RoomSetSlot)\n");
 	}
+
+	// Suite 46: Live in-match Room keepalive after TakeCompletedMatch() closes g_mmSock.
+	// Verifies SM4M kHeartbeat continues during Stage Strike & Gameplay via ephemeral UDP
+	// WITHOUT re-opening g_mmSock or disturbing the handed-over gameplay port.
+	void TestInMatchRoomKeepaliveWithoutReopeningMmSocket()
+	{
+		wiiunet::udp::ensure_wsa();
+		wiiunet::udp::UdpSock mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+		BFG_CHECK(mockMm != wiiunet::udp::kBadSock);
+		wiiunet::udp::set_nonblocking(mockMm);
+		sockaddr_in bindAddr{};
+		bindAddr.sin_family = AF_INET;
+		bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		bindAddr.sin_port = 0;
+		BFG_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0);
+		sockaddr_in bound{};
+		wiiunet::udp::SockLen boundLen = sizeof(bound);
+		BFG_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&bound), &boundLen) == 0);
+		const uint16_t mmPort = ntohs(bound.sin_port);
+
+		const fs::path tmpDir = fs::temp_directory_path() / "forglory_suite46_room_keepalive";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+		{
+			std::ofstream uf(tmpDir / "user.json", std::ios::binary | std::ios::trunc);
+			uf << R"({"uid":"11111111-2222-4333-8444-464646464646","playKey":"v1.test-play-key-suite46-keepalive","connectCode":"KEEP#46","displayName":"KeepHost"})";
+		}
+
+		ForGloryOnline::CoreBackend::SetActive(true);
+		BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", mmPort, "http://127.0.0.1:1");
+		BFG_CHECK(BrawlOnlineCore::RoomCreate(/*isPublic=*/false, /*teams=*/false));
+
+		sockaddr_in clientAddr{};
+		wiiunet::udp::SockLen clientLen = sizeof(clientAddr);
+		std::string createdCode;
+		uint64_t clientId = 0ull;
+		{
+			std::array<uint8_t, 2048> buf{};
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+			while (std::chrono::steady_clock::now() < deadline)
+			{
+				clientLen = sizeof(clientAddr);
+				const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0,
+				                         reinterpret_cast<sockaddr*>(&clientAddr), &clientLen);
+				smash4_online::MmPacket pkt{};
+				if (n > 0 && smash4_online::decode_mm_packet(buf.data(), static_cast<size_t>(n), pkt) &&
+				    pkt.type == smash4_online::MmMsgType::kRoomCreate)
+				{
+					createdCode = pkt.room_code;
+					clientId = pkt.client_id;
+					break;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+		}
+		BFG_CHECK(!createdCode.empty() && clientId != 0ull);
+
+		// Confirm RoomReply (2/2) + MatchFound so client transitions to kMatchFound.
+		{
+			smash4_online::MmPacket rep{};
+			rep.type = smash4_online::MmMsgType::kRoomReply;
+			rep.status = smash4_online::MatchmakingError::kOk;
+			rep.local_slot = 0u;
+			rep.current_players = 2u;
+			rep.max_players = 2u;
+			rep.room_code = createdCode;
+			std::vector<uint8_t> wire;
+			BFG_CHECK(smash4_online::encode_mm_packet(rep, wire));
+			BFG_CHECK(::sendto(mockMm, reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()), 0,
+			                   reinterpret_cast<const sockaddr*>(&clientAddr), clientLen) == static_cast<int>(wire.size()));
+		}
+		{
+			smash4_online::MmPacket mf{};
+			mf.type = smash4_online::MmMsgType::kMatchFound;
+			mf.match.match_id = 460001u;
+			mf.match.queue_mode = smash4_online::MatchQueueMode::kWithFriends;
+			mf.match.num_players = 2u;
+			mf.match.local_slot = 0u;
+			smash4_online::MatchedPeerInfo peer{};
+			peer.slot = 1u;
+			peer.ext_ipv4_be = htonl(INADDR_LOOPBACK);
+			peer.ext_port = 41234u;
+			peer.player_tag = "GUEST#2";
+			mf.match.peers.push_back(peer);
+			std::vector<uint8_t> wire;
+			BFG_CHECK(smash4_online::encode_mm_packet(mf, wire));
+			BFG_CHECK(::sendto(mockMm, reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()), 0,
+			                   reinterpret_cast<const sockaddr*>(&clientAddr), clientLen) == static_cast<int>(wire.size()));
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		BrawlOnlineCore::GameAliveBeat();
+
+		// TakeCompletedMatch() closes g_mmSock so S4MS/S4SS/gameplay can take over the NAT-punched port.
+		BrawlOnlineCore::MatchHandover ho{};
+		BFG_CHECK(BrawlOnlineCore::TakeCompletedMatch(ho));
+		BFG_CHECK(ho.localPort != 0u);
+		BFG_CHECK(!ForGloryOnline::CoreBackend::IsMmSocketOpenForTest());
+
+		// Bind gameplay socket on ho.localPort (proving NAT port handover succeeded).
+		wiiunet::udp::UdpSock gameSock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+		BFG_CHECK(gameSock != wiiunet::udp::kBadSock);
+		sockaddr_in gBind{};
+		gBind.sin_family = AF_INET;
+		gBind.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		gBind.sin_port = htons(ho.localPort);
+		BFG_CHECK(::bind(gameSock, reinterpret_cast<const sockaddr*>(&gBind), sizeof(gBind)) == 0);
+
+		// Drain any pre-handover packets sitting in mockMm.
+		{
+			std::array<uint8_t, 2048> drain{};
+			sockaddr_in from{};
+			wiiunet::udp::SockLen flen = sizeof(from);
+			while (::recvfrom(mockMm, reinterpret_cast<char*>(drain.data()), static_cast<int>(drain.size()), 0,
+			                  reinterpret_cast<sockaddr*>(&from), &flen) > 0)
+			{
+				flen = sizeof(from);
+			}
+		}
+
+		// Pump GameAliveBeat() across Stage Strike & Gameplay past kDefaultHeartbeatIntervalMs (2000ms).
+		bool sawInMatchRoomHeartbeat = false;
+		const auto hbDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2700);
+		while (std::chrono::steady_clock::now() < hbDeadline)
+		{
+			BrawlOnlineCore::GameAliveBeat();
+			std::array<uint8_t, 2048> buf{};
+			sockaddr_in from{};
+			wiiunet::udp::SockLen flen = sizeof(from);
+			const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0,
+			                         reinterpret_cast<sockaddr*>(&from), &flen);
+			smash4_online::MmPacket pkt{};
+			if (n > 0 && smash4_online::decode_mm_packet(buf.data(), static_cast<size_t>(n), pkt) &&
+			    pkt.type == smash4_online::MmMsgType::kHeartbeat &&
+			    pkt.client_id == clientId &&
+			    pkt.room_code == createdCode)
+			{
+				sawInMatchRoomHeartbeat = true;
+				break;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(25));
+		}
+		BFG_CHECK(sawInMatchRoomHeartbeat);
+		// Critical invariant: g_mmSock MUST remain closed while gameplay owns ho.localPort!
+		BFG_CHECK(!ForGloryOnline::CoreBackend::IsMmSocketOpenForTest());
+
+		// Also verify the pure ShouldUseEphemeralMmSendForActiveMatch truth table.
+		BFG_CHECK(ForGloryOnline::CoreBackend::ShouldUseEphemeralMmSendForActiveMatch(false, true, true));
+		BFG_CHECK(!ForGloryOnline::CoreBackend::ShouldUseEphemeralMmSendForActiveMatch(true, true, true));
+		BFG_CHECK(!ForGloryOnline::CoreBackend::ShouldUseEphemeralMmSendForActiveMatch(false, false, true));
+		BFG_CHECK(!ForGloryOnline::CoreBackend::ShouldUseEphemeralMmSendForActiveMatch(false, true, false));
+
+		wiiunet::udp::close_sock(gameSock);
+		BrawlOnlineCore::NotifyMatchSessionEnded();
+		BFG_CHECK(BrawlOnlineCore::RoomLeave());
+		BrawlOnlineCore::Shutdown();
+		wiiunet::udp::close_sock(mockMm);
+		fs::remove_all(tmpDir, ec);
+
+		// Part 2: 4xM & Vanilla Room S4RM Handicap Sync -> S4SK Setup Key Parity regression.
+		{
+			using namespace Smash4Online;
+			std::array<uint8_t, 32> manifest4xm{};
+			manifest4xm[0] = 0x73u;
+			manifest4xm[1] = 0xe4u;
+			manifest4xm[2] = 0xaau;
+			manifest4xm[3] = 0xd4u;
+			std::array<uint8_t, 32> manifestVanilla{};
+
+			auto makeBaseRoomSetup = [](uint8_t stocks, uint8_t mins, uint8_t stageId, uint64_t seed) {
+				MatchSetup s{};
+				s.stageId = stageId;
+				s.stageForm = 0u;
+				s.stockCount = stocks;
+				s.timeMinutes = mins;
+				s.teamBattle = false;
+				s.teamAttack = true;
+				s.pauseEnabled = false;
+				s.matchSeed = seed;
+				s.players[0].active = true;
+				s.players[0].fighterId = 48u;
+				s.players[0].costumeId = 0u;
+				s.players[0].teamId = 0u;
+				s.players[0].padSlot = 9;
+				s.players[1].active = true;
+				s.players[1].fighterId = 42u;
+				s.players[1].costumeId = 1u;
+				s.players[1].teamId = 1u;
+				s.players[1].padSlot = 10;
+				return s;
+			};
+
+			// Case A: 4xM 4XMROOM custom room scenario (Host handicap=true/30%, Guest cold join handicap=false/0%).
+			{
+				const MatchSetup hostSetup = makeBaseRoomSetup(4u, 8u, 19u, 0x1122334455667788ULL);
+				const MatchSetup guestSetup = makeBaseRoomSetup(4u, 8u, 19u, 0x1122334455667788ULL);
+				const EffectiveHandicapPolicy hostHc = ResolveEffectiveRoomHandicapPolicy(
+					/*hasOverride=*/false, /*roomHandicap=*/true, /*roomMaxPct=*/30u,
+					/*hasRulesetCode=*/true, /*modAllows=*/false, /*modMaxPct=*/0u);
+				BFG_CHECK(hostHc.handicapMode == 2u && hostHc.maxHandicapPct == 30u);
+
+				// Before S4RM handicap sync, cold Guest has {0, 0} -> keys MUST diverge (reproducing the pre-fix S4SK mismatch).
+				const EffectiveHandicapPolicy preS4rmGuestHc = ResolveEffectiveRoomHandicapPolicy(
+					/*hasOverride=*/false, /*roomHandicap=*/false, /*roomMaxPct=*/0u,
+					/*hasRulesetCode=*/false, /*modAllows=*/false, /*modMaxPct=*/0u);
+				BFG_CHECK(preS4rmGuestHc.handicapMode == 0u && preS4rmGuestHc.maxHandicapPct == 0u);
+				const uint64_t hostKey = ComputeMatchSetupKeyPure(
+					hostSetup, 0x03u, manifest4xm, 1u, 10u, 0u, false, true, false, hostHc);
+				const uint64_t preS4rmGuestKey = ComputeMatchSetupKeyPure(
+					guestSetup, 0x03u, manifest4xm, 1u, 10u, 0u, false, true, false, preS4rmGuestHc);
+				BFG_CHECK(hostKey != preS4rmGuestKey);
+
+				// After Host packs S4RM bans+handicap and Guest unpacks + applies override, keys MUST match identically.
+				const uint8_t wireBans = PackS4rmBansAndHandicap(
+					/*bans=*/2u, /*hasPolicy=*/true,
+					hostHc.handicapMode == 2u && hostHc.maxHandicapPct > 0u, hostHc.maxHandicapPct);
+				uint8_t rxBans = 0u;
+				bool rxHasHc = false;
+				bool rxHcEnabled = false;
+				uint16_t rxHcMaxPct = 0u;
+				UnpackS4rmBansAndHandicap(wireBans, rxBans, rxHasHc, rxHcEnabled, rxHcMaxPct);
+				BFG_CHECK(rxBans == 2u && rxHasHc && rxHcEnabled && rxHcMaxPct == 30u);
+
+				const EffectiveHandicapPolicy postS4rmGuestHc = ResolveEffectiveRoomHandicapPolicy(
+					/*hasOverride=*/rxHasHc, /*roomHandicap=*/rxHcEnabled, /*roomMaxPct=*/rxHcMaxPct,
+					/*hasRulesetCode=*/false, /*modAllows=*/false, /*modMaxPct=*/0u);
+				BFG_CHECK(postS4rmGuestHc.handicapMode == 2u && postS4rmGuestHc.maxHandicapPct == 30u);
+				const uint64_t postS4rmGuestKey = ComputeMatchSetupKeyPure(
+					guestSetup, 0x03u, manifest4xm, 1u, 10u, 0u, false, true, false, postS4rmGuestHc);
+				BFG_CHECK(hostKey == postS4rmGuestKey);
+			}
+
+			// Case B: Vanilla Room (0% handicap, bans=1), 4xM Turbo Room (80%, bans=3), and Host-disabled (0%)
+			// overriding a mod default (modAllows=true, modMaxPct=30) all produce identical Host/Guest S4SK keys.
+			struct RoomHcScenario
+			{
+				const std::array<uint8_t, 32>* manifest;
+				uint8_t stocks;
+				uint8_t mins;
+				uint8_t bans;
+				bool hostHcOn;
+				uint16_t hostMaxPct;
+				bool guestModAllows;
+				uint16_t guestModMaxPct;
+				uint8_t rawGuestHandicapIdx;
+				uint8_t expectedClampedIdx;
+			};
+			const RoomHcScenario scenarios[] = {
+				{ &manifestVanilla, 2u, 6u, 1u, false,  0u, false,  0u, 0u, 0u },
+				{ &manifest4xm,     4u, 8u, 3u, true,  80u, false,  0u, 7u, 7u },
+				{ &manifest4xm,     4u, 8u, 2u, true,  30u, true,  80u, 7u, 3u },
+				{ &manifest4xm,     4u, 8u, 2u, false,  0u, true,  30u, 3u, 0u },
+			};
+			for (const auto& sc : scenarios)
+			{
+				MatchSetup hostS = makeBaseRoomSetup(sc.stocks, sc.mins, 1u, 0xABCDEF0123456789ULL);
+				MatchSetup guestS = makeBaseRoomSetup(sc.stocks, sc.mins, 1u, 0xABCDEF0123456789ULL);
+				hostS.players[1].handicapIdx = sc.rawGuestHandicapIdx;
+				guestS.players[1].handicapIdx = sc.rawGuestHandicapIdx;
+
+				const EffectiveHandicapPolicy hostPol = ResolveEffectiveRoomHandicapPolicy(
+					false, sc.hostHcOn, sc.hostMaxPct, true, sc.guestModAllows, sc.guestModMaxPct);
+				const uint8_t wire = PackS4rmBansAndHandicap(
+					sc.bans, true, hostPol.handicapMode == 2u && hostPol.maxHandicapPct > 0u, hostPol.maxHandicapPct);
+				uint8_t ub = 0u;
+				bool uHas = false;
+				bool uOn = false;
+				uint16_t uMax = 0u;
+				UnpackS4rmBansAndHandicap(wire, ub, uHas, uOn, uMax);
+				BFG_CHECK(ub == sc.bans && uHas);
+
+				const EffectiveHandicapPolicy guestPol = ResolveEffectiveRoomHandicapPolicy(
+					uHas, uOn, uMax, false, sc.guestModAllows, sc.guestModMaxPct);
+				BFG_CHECK(guestPol.handicapMode == hostPol.handicapMode &&
+				          guestPol.maxHandicapPct == hostPol.maxHandicapPct);
+
+				ClampMatchSetupHandicapIndices(hostS, hostPol);
+				ClampMatchSetupHandicapIndices(guestS, guestPol);
+				BFG_CHECK(hostS.players[1].handicapIdx == sc.expectedClampedIdx);
+				BFG_CHECK(guestS.players[1].handicapIdx == sc.expectedClampedIdx);
+
+				const uint64_t hk = ComputeMatchSetupKeyPure(
+					hostS, 0x03u, *sc.manifest, 1u, 10u, 0u, false, true, false, hostPol);
+				const uint64_t gk = ComputeMatchSetupKeyPure(
+					guestS, 0x03u, *sc.manifest, 1u, 10u, 0u, false, true, false, guestPol);
+				BFG_CHECK(hk == gk);
+			}
+		}
+
+		std::printf("  [PASS] Suite 46: In-match Room Keepalive & 4xM/Vanilla Room S4RM->S4SK Setup Key Parity\n");
+	}
 } // namespace
 
 int main()
@@ -10567,10 +10858,13 @@ int main()
 		std::printf("[44/45] TestV038BottomRightOsdPeerWaitAndPostMatchTelemetry...\n");
 		std::fflush(stdout);
 		TestV038BottomRightOsdPeerWaitAndPostMatchTelemetry();
-		std::printf("[45/45] TestRoom2To4pCapacityAndOverflowRegressions...\n");
+		std::printf("[45/46] TestRoom2To4pCapacityAndOverflowRegressions...\n");
 		std::fflush(stdout);
 		TestRoom2To4pCapacityAndOverflowRegressions();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 45 SUITES PASSED\n");
+		std::printf("[46/46] TestInMatchRoomKeepaliveWithoutReopeningMmSocket...\n");
+		std::fflush(stdout);
+		TestInMatchRoomKeepaliveWithoutReopeningMmSocket();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 46 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

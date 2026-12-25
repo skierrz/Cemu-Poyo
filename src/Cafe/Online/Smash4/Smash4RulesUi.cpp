@@ -141,8 +141,17 @@ namespace Smash4Online::Detail
 				g_roomRules.scoreDisplay = room.rules.scoreDisplay;
 				g_roomRules.damageGauge = room.rules.damageGauge;
 				g_roomRules.stockControl = room.rules.stockControl;
-				g_roomRules.handicap = room.rules.handicap;
-				g_roomRules.handicapMaxPercent = room.rules.handicapMaxPercent;
+				if (room.isHost)
+				{
+					g_roomRules.hasHandicapPolicyOverride = false;
+					g_roomRules.handicap = room.rules.handicap;
+					g_roomRules.handicapMaxPercent = room.rules.handicapMaxPercent;
+				}
+				else if (!g_roomRules.hasHandicapPolicyOverride || room.rules.handicap)
+				{
+					g_roomRules.handicap = room.rules.handicap;
+					g_roomRules.handicapMaxPercent = room.rules.handicapMaxPercent;
+				}
 			}
 			if (hasAnyRuleset)
 			{
@@ -487,6 +496,7 @@ namespace Smash4Online::Detail
 					ForGloryOnline::Hygiene::ResolveHandicapFromNativeRuleRow(
 						hcRow, cfg.handicapMaxPercent, kMaxRoomCustomHandicapPct,
 						cfg.handicap, cfg.handicapMaxPercent, keepHandicapRow);
+					cfg.hasHandicapPolicyOverride = false;
 					cfg.damageRatio = std::clamp<uint8_t>(ReadU8(r + 0x04u), 5u, 20u);
 					cfg.stageChoice = NativeStageChoiceToRoom(ReadU8(r + 0x05u));
 					cfg.dsr = (ReadU8(r + 0x06u) != 0u);

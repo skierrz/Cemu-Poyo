@@ -397,6 +397,19 @@ void fuzz_sm4m_and_s4_parsers(const uint8_t* data, size_t size) {
             const uint8_t dmg = std::clamp<uint8_t>(data[8], 5u, 20u);
             fuzz_check(stocks >= 1u && stocks <= 99u);
             fuzz_check(dmg >= 5u && dmg <= 20u);
+            uint8_t bans = 0u;
+            bool has_hc = false;
+            bool hc_on = false;
+            uint16_t hc_max = 0u;
+            Smash4Online::UnpackS4rmBansAndHandicap(data[14], bans, has_hc, hc_on, hc_max);
+            fuzz_check(bans <= 5u && hc_max <= Smash4Online::kMaxRoomCustomHandicapPct);
+            const uint8_t repacked = Smash4Online::PackS4rmBansAndHandicap(bans, has_hc, hc_on, hc_max);
+            uint8_t bans2 = 0u;
+            bool has_hc2 = false;
+            bool hc_on2 = false;
+            uint16_t hc_max2 = 0u;
+            Smash4Online::UnpackS4rmBansAndHandicap(repacked, bans2, has_hc2, hc_on2, hc_max2);
+            fuzz_check(bans == bans2 && has_hc == has_hc2 && hc_on == hc_on2 && hc_max == hc_max2);
         }
     }
 }

@@ -196,6 +196,7 @@ namespace Smash4Online::Detail
 	{
 		BrawlOnlineCore::SearchMode searchMode = BrawlOnlineCore::SearchMode::Unranked;
 		bool inRoom = false;
+		bool hasHandicapOverride = false;
 		bool roomHandicap = false;
 		uint16_t roomMaxPct = 0u;
 		bool hasRulesetCode = false;
@@ -203,6 +204,7 @@ namespace Smash4Online::Detail
 			std::lock_guard lk(g_mtx);
 			searchMode = g_activeSearchMode;
 			inRoom = g_inRoomSessionMode;
+			hasHandicapOverride = g_roomRules.hasHandicapPolicyOverride;
 			roomHandicap = g_roomRules.handicap;
 			roomMaxPct = g_roomRules.handicapMaxPercent;
 			hasRulesetCode = !g_roomRules.rulesetCode.empty();
@@ -216,19 +218,8 @@ namespace Smash4Online::Detail
 		const bool modAllows = (modMode == 2u);
 		if (inRoom)
 		{
-			if (roomHandicap)
-			{
-				const uint16_t req = (roomMaxPct > 0u)
-					? roomMaxPct
-					: ((modAllows && modMaxPct > 0u) ? modMaxPct : kMaxRoomCustomHandicapPct);
-				return ResolveEffectiveHandicapPolicy(searchMode, /*inRoom=*/true, /*modOrRulesetEnabled=*/true, req);
-			}
-			if (!hasRulesetCode && modAllows)
-			{
-				const uint16_t req = (modMaxPct > 0u) ? modMaxPct : kMaxDirectHandicapPct;
-				return ResolveEffectiveHandicapPolicy(searchMode, /*inRoom=*/true, /*modOrRulesetEnabled=*/true, req);
-			}
-			return { 0u, 0u };
+			return ResolveEffectiveRoomHandicapPolicy(
+				hasHandicapOverride, roomHandicap, roomMaxPct, hasRulesetCode, modAllows, modMaxPct);
 		}
 		// Strictly separate Direct handicap cap (30%) from Ranked/Unranked/Twos Queue cap (0%).
 		if (searchMode == BrawlOnlineCore::SearchMode::Direct)

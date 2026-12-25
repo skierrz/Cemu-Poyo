@@ -150,6 +150,8 @@ namespace
 		Overflow2d0e0feMiiBakeWindowAndTarget,
 		Overflow2d0e0feS4cpMiiAll3Classes,
 		OverflowFb7f893CustomMiiSizeAndS4rmFlags,
+		S4rmHandicapBansRoundTripAll256,
+		DirectShortZVanillaVs4xmButtonTarget,
 
 		Count
 	};
@@ -209,6 +211,8 @@ namespace
 			case ReachId::Overflow2d0e0feMiiBakeWindowAndTarget: return "Overflow2d0e0feMiiBakeWindowAndTarget";
 			case ReachId::Overflow2d0e0feS4cpMiiAll3Classes: return "Overflow2d0e0feS4cpMiiAll3Classes";
 			case ReachId::OverflowFb7f893CustomMiiSizeAndS4rmFlags: return "OverflowFb7f893CustomMiiSizeAndS4rmFlags";
+			case ReachId::S4rmHandicapBansRoundTripAll256: return "S4rmHandicapBansRoundTripAll256";
+			case ReachId::DirectShortZVanillaVs4xmButtonTarget: return "DirectShortZVanillaVs4xmButtonTarget";
 			case ReachId::Count: break;
 		}
 		return "Unknown";
@@ -1500,6 +1504,40 @@ namespace
 				"S4RM custom Mii size flags must round-trip cleanly");
 		}
 		REACHED(OverflowFb7f893CustomMiiSizeAndS4rmFlags);
+
+		// S4RM bans + Room Handicap Policy wire byte: exhaustive 256-value round-trip & invariant check.
+		for (uint32_t raw = 0u; raw < 256u; ++raw)
+		{
+			uint8_t bans = 0u;
+			bool hasHc = false;
+			bool hcOn = false;
+			uint16_t hcMax = 0u;
+			Smash4Online::UnpackS4rmBansAndHandicap(static_cast<uint8_t>(raw), bans, hasHc, hcOn, hcMax);
+			FUZZ_CHECK("S4RM-Handicap", bans <= 5u, "Unpacked S4RM bans must stay <= 5");
+			if (!hasHc)
+				FUZZ_CHECK("S4RM-Handicap", !hcOn && hcMax == 0u, "Legacy S4RM byte must not claim handicap override");
+			if (!hcOn)
+				FUZZ_CHECK("S4RM-Handicap", hcMax == 0u, "Disabled handicap must force maxPct == 0");
+			FUZZ_CHECK("S4RM-Handicap", hcMax <= Smash4Online::kMaxRoomCustomHandicapPct,
+				"Unpacked S4RM handicap maxPct must stay <= 80%");
+			const uint8_t repacked = Smash4Online::PackS4rmBansAndHandicap(bans, hasHc, hcOn, hcMax);
+			uint8_t bans2 = 0u;
+			bool hasHc2 = false;
+			bool hcOn2 = false;
+			uint16_t hcMax2 = 0u;
+			Smash4Online::UnpackS4rmBansAndHandicap(repacked, bans2, hasHc2, hcOn2, hcMax2);
+			FUZZ_CHECK("S4RM-Handicap",
+				bans == bans2 && hasHc == hasHc2 && hcOn == hcOn2 && hcMax == hcMax2,
+				"S4RM bans+handicap wire packing must be idempotent");
+		}
+		REACHED(S4rmHandicapBansRoundTripAll256);
+
+		// U2 Direct CSS short-Z button target: Vanilla -> X (0x2000), 4xM PortColors -> ZR/Z (0x0040).
+		FUZZ_CHECK("Direct-ShortZ",
+			Smash4Online::ResolveUnlockedCssShortZInjectButton(false) == Smash4Online::kCssShortZCanonicalBtnX &&
+			Smash4Online::ResolveUnlockedCssShortZInjectButton(true) == Smash4Online::kCssShortZCanonicalBtnZr,
+			"Direct CSS short-Z button resolution mismatch");
+		REACHED(DirectShortZVanillaVs4xmButtonTarget);
 	}
 } // namespace
 

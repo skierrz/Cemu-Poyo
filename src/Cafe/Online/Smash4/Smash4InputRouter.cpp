@@ -1942,23 +1942,29 @@ namespace Smash4Online
 							return true;
 						}
 					}
+					const uint32_t shortZBtn = ResolveUnlockedCssShortZInjectButton(
+						ResolvePatchPortColorTableVa() != 0u);
 					if (zRes.stripZr)
 					{
 						consumedHoldZ = true;
 					}
 					else if (zRes.injectPressZr)
 					{
-						hold |= kBtnZR;
+						if (shortZBtn != kBtnZR)
+							consumedHoldZ = true;
+						hold |= shortZBtn;
 						if (zRes.injectTrigZr)
-							trig |= kBtnZR;
-						release &= ~kBtnZR;
+							trig |= shortZBtn;
+						release &= ~shortZBtn;
 						consumedQuickChat = true; // mark modified so synthetic short-Z tap writes back
 					}
 					else if (zRes.injectReleaseZr)
 					{
-						hold &= ~kBtnZR;
-						trig &= ~kBtnZR;
-						release |= kBtnZR;
+						if (shortZBtn != kBtnZR)
+							consumedHoldZ = true;
+						hold &= ~shortZBtn;
+						trig &= ~shortZBtn;
+						release |= shortZBtn;
 						consumedQuickChat = true;
 					}
 					if (newFrame)

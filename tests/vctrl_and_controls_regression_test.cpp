@@ -712,6 +712,42 @@ namespace
 			VC_CHECK(!inelig.stripZr && !inelig.fireDisconnect && !inelig.injectPressZr);
 		}
 
+		// 5. Vanilla vs 4xM PortColors short-Z button resolution:
+		//    - Vanilla (no PortColors patch): short Z/ZR tap injects canonical X (0x2000),
+		//      matching retail CssCursor::getCostumeChangeDirection (0x0289E320, mask 0x2080 = R|X)
+		//      across VPAD, Pro/Classic, and GameCube, while stripping raw ZR (0x0040).
+		//    - 4xM (PortColors patch active): short Z/ZR tap injects canonical ZR/Z (0x0040)
+		//      to cycle port color natively without disturbing fighter costume.
+		{
+			VC_CHECK(ResolveUnlockedCssShortZInjectButton(/*hasPortColorPatch=*/false) == kCssShortZCanonicalBtnX);
+			VC_CHECK(ResolveUnlockedCssShortZInjectButton(/*hasPortColorPatch=*/true) == kCssShortZCanonicalBtnZr);
+
+			// Simulate Vanilla Direct CSS short ZR tap (8f hold + release) through the input router logic.
+			CssHoldZTracker holdZ{};
+			CssUnlockedZFilterState zState{};
+			const uint32_t vanillaBtn = ResolveUnlockedCssShortZInjectButton(false);
+			for (int f = 0; f < 8; ++f)
+			{
+				const auto r = StepUnlockedCssHoldZ(holdZ, zState, true, true, true, false, false);
+				VC_CHECK(r.stripZr && !r.injectPressZr && !r.fireDisconnect);
+			}
+			const auto press = StepUnlockedCssHoldZ(holdZ, zState, true, true, false, false, true);
+			VC_CHECK(press.injectPressZr && press.injectTrigZr && !press.fireDisconnect);
+			uint32_t hold = 0u, trig = 0u, release = kCssShortZCanonicalBtnZr;
+			hold |= vanillaBtn;
+			if (press.injectTrigZr)
+				trig |= vanillaBtn;
+			release &= ~vanillaBtn;
+			if (vanillaBtn != kCssShortZCanonicalBtnZr)
+			{
+				hold &= ~kCssShortZCanonicalBtnZr;
+				trig &= ~kCssShortZCanonicalBtnZr;
+				release &= ~kCssShortZCanonicalBtnZr;
+			}
+			VC_CHECK(hold == kCssShortZCanonicalBtnX && trig == kCssShortZCanonicalBtnX && release == 0u);
+			Reached("u2:vanilla_short_z_cycles_x_and_4xm_cycles_zr");
+		}
+
 		std::printf("[OK] TestU2DirectCssShortZTapVsHoldZ\n");
 	}
 } // namespace
@@ -725,7 +761,7 @@ int main()
 	TestNonGcPreFrameZeroNeutralization();
 	TestU2DirectCssShortZTapVsHoldZ();
 
-	const std::array<const char*, 18> kRequiredReach = {
+	const std::array<const char*, 19> kRequiredReach = {
 		"vctrl:gc_mode_alias",
 		"vctrl:all_10_device_kinds",
 		"vctrl:8port_hpad_adapter0_and_1",
@@ -744,6 +780,7 @@ int main()
 		"bug142:exhaustive_505_shoulder_configs",
 		"bug147:springless_promoted",
 		"u2:short_z_tap_passes_through",
+		"u2:vanilla_short_z_cycles_x_and_4xm_cycles_zr",
 	};
 	for (const char* tag : kRequiredReach)
 	{

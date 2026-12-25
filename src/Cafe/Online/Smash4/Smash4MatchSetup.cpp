@@ -330,23 +330,12 @@ namespace Smash4Online::Detail
 
 	uint64_t ComputeMatchSetupKey(const MatchSetup& setup, uint8_t gcSlotMask) noexcept
 	{
-		uint64_t h = 14695981039346656037ULL;
-		auto mixU8 = [&](uint8_t v) { h ^= v; h *= 1099511628211ULL; };
-		auto mixU32 = [&](uint32_t v) {
-			mixU8(static_cast<uint8_t>((v >> 24) & 0xFFu));
-			mixU8(static_cast<uint8_t>((v >> 16) & 0xFFu));
-			mixU8(static_cast<uint8_t>((v >> 8) & 0xFFu));
-			mixU8(static_cast<uint8_t>(v & 0xFFu));
-		};
 		// Mix full 32-byte active mod manifest SHA-256 so mismatched patch_*.asm / content mods never pass S4SK.
 		std::array<uint8_t, 32> manifestSha256{};
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
 			manifestSha256 = ForGloryOnline::CoreBackend::GetActiveManifestSha256();
 #endif
-		for (uint8_t b : manifestSha256)
-			mixU8(b);
-
 		// Mix active ruleset & handicap policy so peers with different rules/handicap never launch into Frame-0 desync.
 		uint8_t style = 1u;
 		uint8_t damageRatio = 10u;
@@ -356,67 +345,9 @@ namespace Smash4Online::Detail
 		bool pauseEnabled = setup.pauseEnabled;
 		(void)GetRoomRuleOverridesForMatch(style, damageRatio, itemFrequency, scoreDisplay, damageGauge, pauseEnabled);
 		const EffectiveHandicapPolicy hcPol = GetActiveOnlineHandicapPolicy();
-		const uint8_t handicapMode = hcPol.handicapMode;
-		const uint16_t maxHandicapPct = hcPol.maxHandicapPct;
-		mixU8(style);
-		mixU8(damageRatio);
-		mixU8(itemFrequency);
-		mixU8(scoreDisplay ? 1u : 0u);
-		mixU8(damageGauge ? 1u : 0u);
-		mixU8(setup.customSpecialsEnabled ? 1u : 0u);
-		mixU8(handicapMode);
-		mixU8(static_cast<uint8_t>(maxHandicapPct & 0xFFu));
-		mixU8(static_cast<uint8_t>((maxHandicapPct >> 8u) & 0xFFu));
-
-		mixU8(setup.stageId);
-		mixU8(setup.stageForm);
-		mixU8(static_cast<uint8_t>(setup.substageVariant));
-		mixU8(setup.stockCount);
-		mixU8(setup.timeMinutes);
-		mixU8(setup.teamBattle ? 1u : 0u);
-		mixU8(setup.teamAttack ? 1u : 0u);
-		mixU8(pauseEnabled ? 1u : 0u);
-		mixU8(gcSlotMask);
-		mixU32(static_cast<uint32_t>((setup.matchSeed >> 32) & 0xFFFFFFFFu));
-		mixU32(static_cast<uint32_t>(setup.matchSeed & 0xFFFFFFFFu));
-		for (size_t s = 0; s < setup.players.size(); ++s)
-		{
-			const auto& p = setup.players[s];
-			if (!p.active)
-			{
-				mixU8(0u);
-				continue;
-			}
-			mixU8(1u);
-			mixU8(static_cast<uint8_t>(s));
-			mixU8(p.fighterId);
-			mixU8(p.costumeId);
-			mixU8(p.teamId);
-			mixU8((handicapMode == 2u && maxHandicapPct > 0u) ? p.handicapIdx : 0u);
-			mixU8(p.isCpu ? 1u : 0u);
-			mixU8(static_cast<uint8_t>(p.padSlot));
-			mixU8(p.hasKeyConfig ? 1u : 0u);
-			mixU32(p.hasKeyConfig ? Crc32Bytes(p.keyConfig.data(), p.keyConfig.size()) : 0u);
-			if (IsMiiUiFighterId(p.fighterId))
-			{
-				mixU8(p.hasMii ? 1u : 0u);
-				if (p.hasMii)
-				{
-					mixU8(p.miiClass);
-					mixU8(p.miiVoice);
-					mixU8(static_cast<uint8_t>(p.miiHatId >> 8));
-					mixU8(static_cast<uint8_t>(p.miiHatId & 0xFFu));
-					mixU8(static_cast<uint8_t>(p.miiOutfitId >> 8));
-					mixU8(static_cast<uint8_t>(p.miiOutfitId & 0xFFu));
-					mixU8(p.miiFavColor);
-					mixU8(p.miiCustomSize ? 1u : 0u);
-					mixU32(Crc32Bytes(p.miiStoreData.data(), p.miiStoreData.size()));
-				}
-				for (uint8_t sp : p.customSpecials)
-					mixU8(sp <= 2u ? sp : 0u);
-			}
-		}
-		return h;
+		return ComputeMatchSetupKeyPure(
+			setup, gcSlotMask, manifestSha256,
+			style, damageRatio, itemFrequency, scoreDisplay, damageGauge, pauseEnabled, hcPol);
 	}
 
 	void WriteCssRuleBlock(bool writeTeamBattle, bool teamBattle, uint8_t stockCount, uint8_t timeMinutes,

@@ -120,7 +120,7 @@ namespace Smash4Online::Detail
 		uint8_t flags;           // bit0=teamAttack, bit1=pauseNormal, bit2=scoreDisplay, bit3=damageGauge, bit4=dsr, bit5=alternateStages
 		uint8_t stageChoice;     // 0=LoserPicks, 1=LoserPicksList, 2=StageStrike, 3=RandomLegal, 4=AnyonePicks
 		uint8_t bestOf;          // 0=FreePlay, 3=Bo3, 5=Bo5, 7=Bo7
-		uint8_t bans;            // 0..5
+		uint8_t bans;            // bits 0..2=bans (0..5), bit 3=hasHandicapPolicy, bits 4..7=handicapMaxPct/10 (0=Off, 1..8=10..80%)
 		uint8_t starterCount;    // 0..16
 		uint8_t cpCount;         // 0..16
 		uint8_t strikeCount;     // 0..8
@@ -2145,9 +2145,14 @@ namespace Smash4Online::Detail
 			if (rrCopy.alternateStages) rflags |= 0x20u;
 			rflags |= PackS4rmCustomMiiSizeFlags(rrCopy.hasCustomMiiSizeOverride, rrCopy.customMiiSize);
 			pkt.flags = rflags;
+			const EffectiveHandicapPolicy hostHc = GetActiveOnlineHandicapPolicy();
 			pkt.stageChoice = rrCopy.stageChoice;
 			pkt.bestOf = rrCopy.bestOf;
-			pkt.bans = rrCopy.bans;
+			pkt.bans = PackS4rmBansAndHandicap(
+				rrCopy.bans,
+				/*hasHandicapPolicy=*/true,
+				hostHc.handicapMode == 2u && hostHc.maxHandicapPct > 0u,
+				hostHc.maxHandicapPct);
 			pkt.starterCount = static_cast<uint8_t>(std::min<size_t>(rrCopy.starters.size(), 16u));
 			for (uint8_t i = 0u; i < pkt.starterCount; ++i)
 				pkt.starters[i] = static_cast<uint8_t>(rrCopy.starters[i] & 0xFFu);
@@ -2454,7 +2459,18 @@ namespace Smash4Online::Detail
 						UnpackS4rmCustomMiiSizeFlags(rrx.flags, g_roomRules.hasCustomMiiSizeOverride, g_roomRules.customMiiSize);
 						g_roomRules.stageChoice = std::min<uint8_t>(rrx.stageChoice, 4u);
 						g_roomRules.bestOf = NormalizeRoomBestOf(rrx.bestOf);
-						g_roomRules.bans = std::min<uint8_t>(rrx.bans, 5u);
+						uint8_t unpackedBans = 0u;
+						bool hasHcPolicy = false;
+						bool hcEnabled = false;
+						uint16_t hcMaxPct = 0u;
+						UnpackS4rmBansAndHandicap(rrx.bans, unpackedBans, hasHcPolicy, hcEnabled, hcMaxPct);
+						g_roomRules.bans = unpackedBans;
+						if (hasHcPolicy)
+						{
+							g_roomRules.hasHandicapPolicyOverride = true;
+							g_roomRules.handicap = hcEnabled;
+							g_roomRules.handicapMaxPercent = hcEnabled ? hcMaxPct : 0u;
+						}
 						const uint8_t sc = std::min<uint8_t>(rrx.starterCount, 16u);
 						if (sc > 0u)
 						{
@@ -2504,8 +2520,10 @@ namespace Smash4Online::Detail
 					{
 						setup.stageId = SelectDeterministicStarterStage(ho.starters, setup.matchSeed);
 					}
-					cemuLog_log(LogType::Force, "[Smash4S4RM] Applied Host room rules (stocks={}, mins={}, pause={}, stageChoice={}, bestOf={}, starters={}, cp={}, seq={})",
+					const EffectiveHandicapPolicy appliedHc = GetActiveOnlineHandicapPolicy();
+					cemuLog_log(LogType::Force, "[Smash4S4RM] Applied Host room rules (stocks={}, mins={}, pause={}, hc={}:{}, stageChoice={}, bestOf={}, starters={}, cp={}, seq={})",
 						setup.stockCount, setup.timeMinutes, setup.pauseEnabled ? 1 : 0,
+						static_cast<unsigned>(appliedHc.handicapMode), static_cast<unsigned>(appliedHc.maxHandicapPct),
 						static_cast<unsigned>(rrx.stageChoice), static_cast<unsigned>(rrx.bestOf),
 						static_cast<unsigned>(rrx.starterCount), static_cast<unsigned>(rrx.cpCount),
 						static_cast<unsigned>(hostRoomSeq));
@@ -2539,6 +2557,7 @@ namespace Smash4Online::Detail
 		ResolveRandomFighters(setup, ho.matchId);
 		CanonicalizeHumanPadSlotsForMatch(setup, IsForGloryMode(), gcSlotMaskOut);
 		ResolveColorClashes(setup, enforceTeamColors);
+		ClampMatchSetupHandicapIndices(setup, GetActiveOnlineHandicapPolicy());
 		g_gcSlotMask.store(gcSlotMaskOut, std::memory_order_release);
 
 		// S4SK 16-byte setup-key pre-Frame-0 confirmation barrier (closes the socket BEFORE GekkoNet binds localPort).
@@ -2649,8 +2668,15 @@ namespace Smash4Online::Detail
 				{
 					if (rxSk.setupKey != localKey)
 					{
-						cemuLog_log(LogType::Force, "[Smash4S4SK] SETUP KEY MISMATCH! local=0x{:016x} peer[slot={}]=0x{:016x}",
-							static_cast<unsigned long long>(localKey), rxSk.slot, static_cast<unsigned long long>(rxSk.setupKey));
+						const EffectiveHandicapPolicy diagHc = GetActiveOnlineHandicapPolicy();
+						cemuLog_log(LogType::Force,
+							"[Smash4S4SK] SETUP KEY MISMATCH! local=0x{:016x} peer[slot={}]=0x{:016x} (stage={}, stocks={}, mins={}, pause={}, hc={}:{}, teams={}, teamAtk={}, gcMask=0x{:x}, seed=0x{:016x})",
+							static_cast<unsigned long long>(localKey), rxSk.slot, static_cast<unsigned long long>(rxSk.setupKey),
+							static_cast<unsigned>(setup.stageId), static_cast<unsigned>(setup.stockCount),
+							static_cast<unsigned>(setup.timeMinutes), setup.pauseEnabled ? 1 : 0,
+							static_cast<unsigned>(diagHc.handicapMode), static_cast<unsigned>(diagHc.maxHandicapPct),
+							setup.teamBattle ? 1 : 0, setup.teamAttack ? 1 : 0,
+							static_cast<unsigned>(gcSlotMaskOut), static_cast<unsigned long long>(setup.matchSeed));
 						{
 							char hexLocal[32]{};
 							char hexPeer[32]{};
