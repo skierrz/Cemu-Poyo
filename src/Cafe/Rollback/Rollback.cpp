@@ -2225,6 +2225,17 @@ namespace Rollback
 					LatteGPUState.sharedArea ? _swapEndianU32(LatteGPUState.sharedArea->flipRequestCountBE) : 0u,
 					LatteGPUState.sharedArea ? _swapEndianU32(LatteGPUState.sharedArea->flipExecuteCountBE) : 0u);
 			}
+			// Between RestoreBaseSnapshot() and EngageGameplayMatchRollback(), g_active is true
+			// (deterministic virtual clock during stage load) while g_sessionRunning is still false.
+			// Because TCLSubmitRetireMarker retires guest GPU timestamps immediately on the CPU
+			// whenever Rollback::IsActive() is true, skipping host GPU sync here lets NU::CommandManager
+			// lap Latte_ThreadEntry during heavy stage loads (e.g. Skyloft) and overwrite live GX2
+			// display lists mid-parse, causing GPU command buffer errors or LatteIndices_decode crashes.
+			if (g_active.load(std::memory_order_relaxed))
+			{
+				TCL::Rollback_WaitGpuIdle(false);
+				g_prevRenderedHostMarker = TCL::Rollback_GetHostSubmittedMarker();
+			}
 			return;
 		}
 
