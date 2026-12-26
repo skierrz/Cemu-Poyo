@@ -401,6 +401,8 @@ namespace
 		CHAT_CHECK(std::isfinite(pxNan) && pxNan >= 12.0f && pxNan <= 18.0f);
 
 		// Default state across CSS, SSS, and in-match is COLLAPSED compact 1-line bar.
+		// On CSS, collapsed "> Chat (T)" anchors at bottom-right with zero overlap against
+		// native top-left "(B) Go Back" [0..0.18*W, 0..0.10*H], top banner, roster grid, or P1 card.
 		Harness h;
 		h.StepFrame();
 		h.StepFrame();
@@ -408,8 +410,8 @@ namespace
 		float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
 		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
 		CHAT_CHECK(vis && collapsed);
-		CHAT_CHECK(x0 >= 5.0f && x0 <= 9.0f);  // Clean CSS left inset without touching Go Back
-		CHAT_CHECK(y0 >= 4.0f && y0 <= 7.0f);  // Clean 4-6px CSS top bezel margin
+		CHAT_CHECK(x0 >= 1920.0f * 0.80f && x1 <= 1920.0f - 6.0f);
+		CHAT_CHECK(y0 >= 1080.0f * 0.955f && y1 <= 1080.0f - 2.0f);
 		CHAT_CHECK(x1 > x0 && y1 > y0 && (y1 - y0) < 40.0f);
 
 		// Locked 2026-12-23 top-left vertical stack: minimal Ping sits at top-left, and collapsed
@@ -586,6 +588,125 @@ namespace
 
 		std::printf("[PASS] TestPerSessionCollapsePersistenceUnreadBadgeAndDisableChat\n");
 	}
+
+	bool RectsOverlap(float ax0, float ay0, float ax1, float ay1,
+	                  float bx0, float by0, float bx1, float by1) noexcept
+	{
+		return ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0;
+	}
+
+	void TestCssAnchorAvoidsGoBackAndMatchesCleanInMatchPill()
+	{
+		struct Case
+		{
+			float w;
+			float h;
+			float scale;
+			bool isRoom;
+		};
+		const std::array<Case, 5> cases = { {
+			{ 1280.0f, 720.0f, 1.0f, true },
+			{ 1280.0f, 720.0f, 1.0f, false },
+			{ 1280.0f, 720.0f, 1.25f, true },
+			{ 1920.0f, 1080.0f, 1.0f, true },
+			{ 1920.0f, 1080.0f, 1.0f, false },
+		} };
+
+		for (const auto& tc : cases)
+		{
+			Harness h;
+			ImGuiIO& io = ImGui::GetIO();
+			io.DisplaySize = ImVec2(tc.w, tc.h);
+			h.frame.safeX = 0.0f;
+			h.frame.safeY = 0.0f;
+			h.frame.safeW = tc.w;
+			h.frame.safeH = tc.h;
+			h.frame.scale = tc.scale;
+			h.frame.onCss = true;
+			h.frame.inMatch = false;
+			h.frame.onStageSelect = false;
+			h.frame.isRoom = tc.isRoom;
+			h.frame.topLeftBoxRightPx = 0.0f;
+			h.frame.topOffsetPx = 0.0f;
+
+			// 1. Collapsed CSS pill must stay inside safe viewport with 0.0 px overlap against:
+			//    - native top-left "(B) Go Back" [0..0.18*W, 0..0.10*H]
+			//    - top mode/stock/room-code banner [0..W, 0..0.114*H]
+			//    - fighter portrait grid (Vanilla & 4xM) [0..W, 0.12*H..0.55*H]
+			//    - P1 card & 4xM Buffer pill [0..0.265*W, 0.55*H..H]
+			//    - Direct/Unranked Tap Z / Hold Z cue [0.38*W..0.62*W, 0.92*H..0.97*H]
+			//    - P1-P4 nameplates [0..W, 0.87*H..0.935*H] and magnifying glass [0..W, 0.933*H..0.9585*H]
+			h.StepFrame();
+			h.StepFrame();
+			bool vis = false, collapsed = false;
+			float cx0 = 0.0f, cy0 = 0.0f, cx1 = 0.0f, cy1 = 0.0f;
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, cx0, cy0, cx1, cy1);
+			CHAT_CHECK(vis && collapsed);
+			CHAT_CHECK(cx0 >= 0.0f && cx1 <= tc.w && cy0 >= 0.0f && cy1 <= tc.h);
+			CHAT_CHECK(!RectsOverlap(cx0, cy0, cx1, cy1, 0.0f, 0.0f, 0.18f * tc.w, 0.10f * tc.h));
+			CHAT_CHECK(!RectsOverlap(cx0, cy0, cx1, cy1, 0.0f, 0.0f, tc.w, 0.114f * tc.h));
+			CHAT_CHECK(!RectsOverlap(cx0, cy0, cx1, cy1, 0.0f, 0.12f * tc.h, tc.w, 0.55f * tc.h));
+			CHAT_CHECK(!RectsOverlap(cx0, cy0, cx1, cy1, 0.0f, 0.55f * tc.h, 0.265f * tc.w, tc.h));
+			CHAT_CHECK(!RectsOverlap(cx0, cy0, cx1, cy1, 0.38f * tc.w, 0.92f * tc.h, 0.62f * tc.w, 0.97f * tc.h));
+			CHAT_CHECK(!RectsOverlap(cx0, cy0, cx1, cy1, 0.0f, 0.87f * tc.h, tc.w, 0.935f * tc.h));
+			CHAT_CHECK(!RectsOverlap(cx0, cy0, cx1, cy1, 0.0f, 0.933f * tc.h, tc.w, 0.9585f * tc.h));
+			const float cssCollapsedW = cx1 - cx0;
+
+			// 2. Expanded CSS default window must also avoid Go Back, top banner, portrait grid, and P1 card.
+			ForGloryOnline::OnlineChatUi::SetForceOpen(true);
+			h.StepFrame();
+			h.StepFrame();
+			float ex0 = 0.0f, ey0 = 0.0f, ex1 = 0.0f, ey1 = 0.0f;
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, ex0, ey0, ex1, ey1);
+			CHAT_CHECK(vis && !collapsed);
+			CHAT_CHECK(ex0 >= 0.0f && ex1 <= tc.w && ey0 >= 0.0f && ey1 <= tc.h);
+			CHAT_CHECK(!RectsOverlap(ex0, ey0, ex1, ey1, 0.0f, 0.0f, 0.18f * tc.w, 0.10f * tc.h));
+			CHAT_CHECK(!RectsOverlap(ex0, ey0, ex1, ey1, 0.0f, 0.0f, tc.w, 0.114f * tc.h));
+			CHAT_CHECK(!RectsOverlap(ex0, ey0, ex1, ey1, 0.0f, 0.12f * tc.h, tc.w, 0.55f * tc.h));
+			CHAT_CHECK(!RectsOverlap(ex0, ey0, ex1, ey1, 0.0f, 0.55f * tc.h, 0.265f * tc.w, tc.h));
+
+			// Re-collapse and transition into an active match.
+			ForGloryOnline::OnlineChatUi::SetForceOpen(false);
+			h.StepFrame();
+			h.StepFrame();
+			// Capture clean CSS collapsed width after unread is cleared for 1:1 width parity check.
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, cx0, cy0, cx1, cy1);
+			CHAT_CHECK(vis && collapsed);
+			const float cleanCssCollapsedW = cx1 - cx0;
+			CHAT_CHECK(cleanCssCollapsedW <= cssCollapsedW + 1.0f);
+
+			// 3. In-Match transition must preserve the exact top-left Ping-above-Chat vertical stack
+			//    and collapsed CSS pill width must match collapsed In-Match pill width (no stray "+" glyph).
+			h.frame.onCss = false;
+			h.frame.inMatch = true;
+			const float pingH = ForGloryOnline::OnlineChatUi::ComputeTopLeftPingPillHeight(tc.h, tc.scale);
+			const float chatOffset = ForGloryOnline::OnlineChatUi::ComputeTopLeftChatOffsetBelowPing(tc.h, tc.scale);
+			const float padEdge = std::round(8.0f * tc.scale);
+			const float pingY1 = padEdge + pingH;
+			h.frame.topLeftBoxRightPx = 0.0f;
+			h.frame.topOffsetPx = chatOffset;
+			h.StepFrame();
+			h.StepFrame();
+
+			float mx0 = 0.0f, my0 = 0.0f, mx1 = 0.0f, my1 = 0.0f;
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, mx0, my0, mx1, my1);
+			CHAT_CHECK(vis && collapsed);
+			CHAT_CHECK(std::fabs(mx0 - padEdge) <= 1.0f);
+			CHAT_CHECK(my0 >= pingY1 + std::round(7.0f * tc.scale));
+			CHAT_CHECK(std::fabs(cleanCssCollapsedW - (mx1 - mx0)) <= 1.0f);
+
+			// Expanded In-Match default window must still open cleanly top-left below Ping.
+			ForGloryOnline::OnlineChatUi::SetForceOpen(true);
+			h.StepFrame();
+			h.StepFrame();
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, mx0, my0, mx1, my1);
+			CHAT_CHECK(vis && !collapsed);
+			CHAT_CHECK(std::fabs(mx0 - padEdge) <= 1.0f);
+			CHAT_CHECK(my0 >= pingY1 + std::round(7.0f * tc.scale));
+			CHAT_CHECK(mx1 < tc.w * 0.45f);
+		}
+		std::printf("[PASS] TestCssAnchorAvoidsGoBackAndMatchesCleanInMatchPill\n");
+	}
 } // namespace
 
 int main()
@@ -600,6 +721,7 @@ int main()
 	TestBrawlOnlineFontScaleAndRenderedRect();
 	TestCollapsedTitleBarFontScalingAcrossFontSwap();
 	TestPerSessionCollapsePersistenceUnreadBadgeAndDisableChat();
-	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (10/10)\n");
+	TestCssAnchorAvoidsGoBackAndMatchesCleanInMatchPill();
+	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (11/11)\n");
 	return 0;
 }

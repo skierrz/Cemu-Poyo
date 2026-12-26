@@ -322,6 +322,8 @@ namespace
 		bool menuWasTyping = false;
 
 		bool placed = false;
+		bool customPos = false;
+		bool lastCssAnchor = false;
 		ImVec2 display{};
 		Geometry applied{};
 		bool interacting = false;
@@ -423,13 +425,30 @@ namespace
 		return g;
 	}
 
+	bool ShouldAnchorCssBottomRight(const FrameInput& f) noexcept
+	{
+		return f.onCss && !f.onStageSelect && !f.inMatch &&
+		       f.topLeftBoxRightPx <= 0.0f && f.topOffsetPx <= 0.0f;
+	}
+
 	Geometry DefaultGeometry(const FrameInput& f, float fontPx) noexcept
 	{
-		const float topClr = f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx);
 		const float pad = std::round(8.0f * f.scale);
 		Geometry g{};
-		g.pos = { f.safeX + pad, f.safeY + pad + topClr };
 		g.size = { std::min(22.0f * fontPx, f.safeW * 0.32f), std::min(12.0f * fontPx, f.safeH * 0.35f) };
+		if (ShouldAnchorCssBottomRight(f))
+		{
+			const float cssBottomPad = std::round(3.0f * f.scale);
+			g.pos = {
+				std::round(f.safeX + f.safeW - pad - g.size.x),
+				std::round(f.safeY + f.safeH - cssBottomPad - g.size.y)
+			};
+		}
+		else
+		{
+			const float topClr = f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx);
+			g.pos = { f.safeX + pad, f.safeY + pad + topClr };
+		}
 		g.collapsed = true;
 		return ClampGeometry(g, f, fontPx);
 	}
@@ -1745,14 +1764,29 @@ void Display(const FrameInput& f)
 		SaveGeometry(s.applied, io.DisplaySize);
 	}
 
+	const bool anchorCssBottomRight = ShouldAnchorCssBottomRight(f);
 	bool place = false;
 	if (!s.placed || io.DisplaySize.x != s.display.x || io.DisplaySize.y != s.display.y)
 	{
 		s.display = io.DisplaySize;
-		s.applied = ClampGeometry(LoadGeometry(io.DisplaySize).value_or(DefaultGeometry(f, fontPx)), f, fontPx);
+		const auto loaded = LoadGeometry(io.DisplaySize);
+		s.customPos = loaded.has_value();
+		s.applied = ClampGeometry(loaded.value_or(DefaultGeometry(f, fontPx)), f, fontPx);
 		collapsed = (s.applied.collapsed || s.autoCollapsed) && !s.peek;
+		s.lastCssAnchor = anchorCssBottomRight;
 		s.placed = true;
 		place = true;
+	}
+	else if (s.lastCssAnchor != anchorCssBottomRight)
+	{
+		s.lastCssAnchor = anchorCssBottomRight;
+		if (!s.customPos)
+		{
+			Geometry def = DefaultGeometry(f, fontPx);
+			def.collapsed = s.applied.collapsed;
+			s.applied = def;
+			place = true;
+		}
 	}
 	if (s.foldBack)
 	{
@@ -1792,7 +1826,6 @@ void Display(const FrameInput& f)
 	}
 
 	const int unread = collapsed ? UnreadCount(f) : 0;
-	const bool quickFolded = collapsed && f.onCss && !f.isSpectate;
 	const std::string title = MakeTitle(unread);
 	if (existingWin != nullptr)
 		existingWin->FontWindowScale = 1.0f;
@@ -1807,26 +1840,25 @@ void Display(const FrameInput& f)
 			? chatFont->CalcTextSizeA(effFontPx, FLT_MAX, 0.0f, title.c_str()).x
 			: ImGui::CalcTextSize(title.c_str()).x;
 		const float rawW = 3.0f * framePadX + effFontPx + style.ItemInnerSpacing.x +
-		                   titleTextW + 4.0f * f.scale +
-		                   (quickFolded ? (DPadWidth() + 2.0f * style.ItemInnerSpacing.x) : 0.0f);
+		                   titleTextW + 4.0f * f.scale;
 		const float maxPillW = std::max(40.0f, f.safeW - 2.0f * pad);
 		const float w = std::min(std::ceil(rawW), maxPillW);
-		const bool tuckCssTopLeft = f.onCss && !f.onStageSelect && !f.inMatch &&
-		                            f.topLeftBoxRightPx <= 0.0f && f.topOffsetPx <= 0.0f;
-		const float cssPadX = tuckCssTopLeft ? std::round(6.0f * f.scale) : pad;
-		const float cssPadY = tuckCssTopLeft ? std::round(5.0f * f.scale) : pad;
-		const bool sitBesidePing = (!f.onStageSelect && f.topLeftBoxRightPx > 0.0f);
-		const float pillX = f.onStageSelect
-			? std::round(f.safeX + f.safeW - pad - w)
-			: (sitBesidePing ? std::round(f.topLeftBoxRightPx + pad) : std::round(f.safeX + cssPadX));
-		const float pillY = sitBesidePing
-			? std::round(f.safeY + pad)
-			: std::round(f.safeY + cssPadY + (f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx)));
+		const float pillH = effFontPx + 2.0f * framePadY;
+		const float cssBottomPad = std::round(3.0f * f.scale);
+		const bool sitBesidePing = (!f.onStageSelect && !anchorCssBottomRight && f.topLeftBoxRightPx > 0.0f);
+		const float pillX = (f.onStageSelect || anchorCssBottomRight)
+			? std::round(std::max(f.safeX, f.safeX + f.safeW - pad - w))
+			: (sitBesidePing ? std::round(f.topLeftBoxRightPx + pad) : std::round(f.safeX + pad));
+		const float pillY = anchorCssBottomRight
+			? std::round(std::max(f.safeY, f.safeY + f.safeH - cssBottomPad - pillH))
+			: (sitBesidePing
+				? std::round(f.safeY + pad)
+				: std::round(f.safeY + pad + (f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx))));
 		const float fitW = sitBesidePing
 			? std::min(w, std::max(40.0f, (f.safeX + f.safeW - pad) - pillX))
 			: w;
 		ImGui::SetNextWindowPos(ImVec2(pillX, pillY), ImGuiCond_Always);
-		ImGui::SetNextWindowSize(ImVec2(fitW, effFontPx + 2.0f * framePadY), ImGuiCond_Always);
+		ImGui::SetNextWindowSize(ImVec2(fitW, pillH), ImGuiCond_Always);
 	}
 	else
 	{
@@ -1883,17 +1915,6 @@ void Display(const FrameInput& f)
 	ImGui::SetWindowFontScale(1.0f);
 
 	const bool nowCollapsed = ImGui::IsWindowCollapsed();
-	if (nowCollapsed && quickFolded)
-	{
-		ImGuiWindow* const w = ImGui::GetCurrentWindow();
-		const ImRect bar = w->TitleBarRect();
-		const float h = 0.8f * ImGui::GetTextLineHeight();
-		const float x = bar.Max.x - ImGui::GetStyle().FramePadding.x - DPadWidth();
-		w->DrawList->PushClipRect(bar.Min, bar.Max);
-		DrawDPadGlyph(w->DrawList, { x, bar.Min.y + (bar.GetHeight() - h) * 0.5f }, h,
-			IM_COL32(228, 232, 242, 255), ImGui::GetColorU32(ImGuiCol_TitleBgCollapsed));
-		w->DrawList->PopClipRect();
-	}
 	if (nowCollapsed != collapsed)
 	{
 		s.peek = false;
@@ -2073,6 +2094,7 @@ void Display(const FrameInput& f)
 		s.interacting = false;
 		if (Differs(nowGeom, s.applied))
 		{
+			s.customPos = true;
 			s.applied = nowGeom;
 			SaveGeometry(nowGeom, io.DisplaySize);
 		}
