@@ -755,15 +755,21 @@ namespace Smash4Online::Detail
 				continue;
 			for (uint8_t i = static_cast<uint8_t>(localActions.size()); i < rx.actionCount; ++i)
 			{
+				const bool actionIsOmega = ResolveRemoteS4ssActionIsOmega(
+					rx.actionStages[i], cur.omegaStages, cur.alternateStages, rx.isOmega != 0u);
 				if (BrawlOnlineCore::StageSetupSyncRemoteAction(rx.actionActors[i], rx.actionStages[i]))
 				{
 					anyApplied = true;
 					const auto afterSync = BrawlOnlineCore::StageSetupCurrent();
-					if (afterSync.active && afterSync.decidedStage != 0xFFFFu &&
-					    (afterSync.freePickAllStages || afterSync.alternateStages))
+					if (afterSync.active && afterSync.decidedStage != 0xFFFFu)
 					{
+						const bool decidedOmega = ResolveRemoteS4ssActionIsOmega(
+							static_cast<uint8_t>(afterSync.decidedStage & 0xFFu),
+							afterSync.omegaStages,
+							afterSync.freePickAllStages || afterSync.alternateStages,
+							rx.isOmega != 0u);
 						std::lock_guard lk(g_mtx);
-						g_activeSetup.stageForm = (rx.isOmega != 0u) ? 1u : 0u;
+						g_activeSetup.stageForm = decidedOmega ? 1u : 0u;
 					}
 #if defined(ENABLE_4GLORY_PLUGIN)
 					if (IsForGloryMode() &&
@@ -771,11 +777,12 @@ namespace Smash4Online::Detail
 					    !ForGloryOnline::Extensions::IsRankedSss2v2TeamsActive())
 					{
 						(void)ForGloryOnline::Extensions::ApplyRemoteRankedSss1v1Action(
-							rx.actionActors[i], rx.actionStages[i], rx.isOmega != 0u);
+							rx.actionActors[i], rx.actionStages[i], actionIsOmega);
 					}
 #endif
-					cemuLog_log(LogType::Force, "[Smash4S4SS] Applied remote action idx={} actor=P{} stage={}",
-						i, static_cast<int>(rx.actionActors[i]) + 1, static_cast<int>(rx.actionStages[i]));
+					cemuLog_log(LogType::Force, "[Smash4S4SS] Applied remote action idx={} actor=P{} stage={} omega={}",
+						i, static_cast<int>(rx.actionActors[i]) + 1, static_cast<int>(rx.actionStages[i]),
+						actionIsOmega ? 1 : 0);
 				}
 				else
 				{

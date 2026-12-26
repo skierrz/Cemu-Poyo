@@ -11236,6 +11236,180 @@ namespace
 
 		std::printf("  [PASS] Suite 49: 4P 2v2 Symmetry, WithFriends Guard, #169 Direct->2v2 CSS & Post-Desync Recovery\n");
 	}
+
+	void TestV0315RoomSlotCapacityWireAndRankedStageBanSync()
+	{
+		// 1. #152/#153/#171: FFA Room created at 2P capacity MUST allow Host to open P3/P4
+		//    immediately without 60Hz PollMmLocked snapping maxPlayers back to 2, AND MUST
+		//    transmit RoomMemberState (0x27) capacity bits 5..6 (0x40=3P, 0x60=4P, 0x20=2P)
+		//    to the SM4M server!
+		{
+			namespace fs = std::filesystem;
+			const fs::path tmpDir = fs::temp_directory_path() / "forglory_suite50_room_cap_test";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+			{
+				std::ofstream uf(tmpDir / "user.json", std::ios::binary | std::ios::trunc);
+				uf << R"({"uid":"50505050-2222-3333-4444-555555555555","connectCode":"CAP#050","displayName":"Host50","authToken":"tok50","hmacSecret":"0123456789abcdef0123456789abcdef"})";
+			}
+
+			wiiunet::udp::ensure_wsa();
+			wiiunet::udp::UdpSock mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			BFG_CHECK(mockMm != wiiunet::udp::kBadSock);
+			wiiunet::udp::set_nonblocking(mockMm);
+			sockaddr_in bindAddr{};
+			bindAddr.sin_family = AF_INET;
+			bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			bindAddr.sin_port = 0;
+			BFG_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0);
+			wiiunet::udp::SockLen bindLen = static_cast<wiiunet::udp::SockLen>(sizeof(bindAddr));
+			BFG_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&bindAddr), &bindLen) == 0);
+			const uint16_t mmPort = ntohs(bindAddr.sin_port);
+
+			ForGloryOnline::CoreBackend::SetActive(true);
+			BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", mmPort, {}, {});
+			// Default FFA Room starts with max_players = 2!
+			BFG_CHECK(BrawlOnlineCore::RoomCreate(/*isPublic=*/false, /*teams=*/false));
+
+			sockaddr_in clientAddr{};
+			wiiunet::udp::SockLen clientLen = sizeof(clientAddr);
+			std::string createdCode;
+			uint8_t wireMaxPlayers = 0u;
+			{
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+				std::array<uint8_t, 512> buf{};
+				while (std::chrono::steady_clock::now() < deadline)
+				{
+					clientLen = sizeof(clientAddr);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0,
+					                         reinterpret_cast<sockaddr*>(&clientAddr), &clientLen);
+					smash4_online::MmPacket pkt{};
+					if (n > 0 && smash4_online::decode_mm_packet(buf.data(), static_cast<size_t>(n), pkt) &&
+					    pkt.type == smash4_online::MmMsgType::kRoomCreate)
+					{
+						createdCode = pkt.room_code;
+						wireMaxPlayers = pkt.max_players;
+						break;
+					}
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+			}
+			BFG_CHECK(!createdCode.empty() && wireMaxPlayers == 2u);
+
+			auto sendRoomReply = [&](uint8_t maxP) {
+				smash4_online::MmPacket rep{};
+				rep.type = smash4_online::MmMsgType::kRoomReply;
+				rep.status = smash4_online::MatchmakingError::kOk;
+				rep.local_slot = 0u;
+				rep.current_players = 1u;
+				rep.max_players = maxP;
+				rep.room_code = createdCode;
+				std::vector<uint8_t> wire;
+				BFG_CHECK(smash4_online::encode_mm_packet(rep, wire));
+				BFG_CHECK(::sendto(mockMm, reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()), 0,
+				                   reinterpret_cast<const sockaddr*>(&clientAddr), clientLen) == static_cast<int>(wire.size()));
+			};
+
+			auto drainLastRoomMemberCap = [&]() -> uint8_t {
+				uint8_t cap = 0u;
+				std::array<uint8_t, 512> buf{};
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+				while (std::chrono::steady_clock::now() < deadline)
+				{
+					sockaddr_in from{};
+					wiiunet::udp::SockLen flen = sizeof(from);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0,
+					                         reinterpret_cast<sockaddr*>(&from), &flen);
+					if (n <= 0)
+					{
+						if (cap != 0u)
+							break;
+						std::this_thread::sleep_for(std::chrono::milliseconds(5));
+						continue;
+					}
+					// RoomMemberState (0x27): 12B header + 8B clientId + 8B roomCode + 1B flags
+					if (n >= 29 && buf[0] == 'S' && buf[1] == 'M' && buf[2] == '4' && buf[3] == 'M' && buf[5] == 0x27u)
+					{
+						const uint8_t flags = buf[28];
+						const uint8_t decoded = smash4_online::decode_room_member_cap_flags(flags);
+						if (decoded != 0u)
+							cap = decoded;
+					}
+				}
+				return cap;
+			};
+
+			sendRoomReply(2u);
+			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			BrawlOnlineCore::GameAliveBeat();
+			BFG_CHECK(BrawlOnlineCore::GetRoomSnapshot().maxPlayers == 2u);
+
+			// Open P3 (slot 2) from 2P room: MUST stay at 3P even before server replies, and transmit cap=3 (0x40)
+			BFG_CHECK(BrawlOnlineCore::RoomSetSlot(2, true));
+			BrawlOnlineCore::GameAliveBeat();
+			{
+				const auto snap = BrawlOnlineCore::GetRoomSnapshot();
+				BFG_CHECK(snap.maxPlayers == 3u);
+				BFG_CHECK(snap.slots.size() >= 4u && snap.slots[2].open && !snap.slots[3].open);
+			}
+			BFG_CHECK(drainLastRoomMemberCap() == 3u);
+
+			// Stale server reply (still 2P) MUST NOT clobber Host's pending 3P toggle!
+			sendRoomReply(2u);
+			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			BrawlOnlineCore::GameAliveBeat();
+			BFG_CHECK(BrawlOnlineCore::GetRoomSnapshot().maxPlayers == 3u);
+
+			// Server confirms 3P
+			sendRoomReply(3u);
+			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			BrawlOnlineCore::GameAliveBeat();
+			BFG_CHECK(BrawlOnlineCore::GetRoomSnapshot().maxPlayers == 3u);
+
+			// Shrink back to 2P, then click P4 (slot 3) directly -> opens contiguous 4P (slots 0..3) and sends cap=4 (0x60)
+			BFG_CHECK(BrawlOnlineCore::RoomSetSlot(2, false));
+			BFG_CHECK(drainLastRoomMemberCap() == 2u);
+			sendRoomReply(2u);
+			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			BrawlOnlineCore::GameAliveBeat();
+			BFG_CHECK(BrawlOnlineCore::GetRoomSnapshot().maxPlayers == 2u);
+
+			BFG_CHECK(BrawlOnlineCore::RoomSetSlot(3, true));
+			BrawlOnlineCore::GameAliveBeat();
+			{
+				const auto snap = BrawlOnlineCore::GetRoomSnapshot();
+				BFG_CHECK(snap.maxPlayers == 4u);
+				BFG_CHECK(snap.slots.size() >= 4u && snap.slots[2].open && snap.slots[3].open);
+			}
+			BFG_CHECK(drainLastRoomMemberCap() == 4u);
+
+			BFG_CHECK(BrawlOnlineCore::RoomLeave());
+			BrawlOnlineCore::Shutdown();
+			ForGloryOnline::CoreBackend::SetActive(false);
+			wiiunet::udp::close_sock(mockMm);
+			fs::remove_all(tmpDir, ec);
+		}
+
+		// 2. #170: Remote S4SS action Omega-form isolation (sender's live hover isOmega MUST NOT
+		//    corrupt past Normal/Omega stage bans or picks in Ranked!).
+		{
+			const std::vector<uint8_t> vanillaOmegas = { 43u, 31u, 49u };
+			// Explicit Omega counterpick -> always Omega even if sender hovered a normal stage later
+			BFG_CHECK(Smash4Online::ResolveRemoteS4ssActionIsOmega(43u, vanillaOmegas, false, false));
+			BFG_CHECK(Smash4Online::ResolveRemoteS4ssActionIsOmega(31u, vanillaOmegas, false, false));
+			BFG_CHECK(Smash4Online::ResolveRemoteS4ssActionIsOmega(49u, vanillaOmegas, false, false));
+			// Normal stage in Ranked (allowDynamicOmegaToggle=false) -> NEVER Omega even if sender hovers Omega
+			BFG_CHECK(!Smash4Online::ResolveRemoteS4ssActionIsOmega(1u, vanillaOmegas, false, true));
+			BFG_CHECK(!Smash4Online::ResolveRemoteS4ssActionIsOmega(2u, vanillaOmegas, false, true));
+			BFG_CHECK(!Smash4Online::ResolveRemoteS4ssActionIsOmega(48u, vanillaOmegas, false, true));
+			// Rooms with dynamic Omega toggle enabled (allowDynamicOmegaToggle=true) honor packetHoverIsOmega
+			BFG_CHECK(Smash4Online::ResolveRemoteS4ssActionIsOmega(1u, vanillaOmegas, true, true));
+			BFG_CHECK(!Smash4Online::ResolveRemoteS4ssActionIsOmega(1u, vanillaOmegas, true, false));
+		}
+
+		std::printf("  [PASS] Suite 50: #152/#153 Room 2P->3P->4P Capacity Wire Sync & #170 Ranked Stage Ban Isolation\n");
+	}
 } // namespace
 
 int main()
@@ -11386,10 +11560,13 @@ int main()
 		std::printf("[48/49] TestV0314MatchEndSymmetricTailAndFastDetachMultiPeer...\n");
 		std::fflush(stdout);
 		TestV0314MatchEndSymmetricTailAndFastDetachMultiPeer();
-		std::printf("[49/49] TestV0315DoublesSymmetryWithFriendsAndDirectTo2v2Recovery...\n");
+		std::printf("[49/50] TestV0315DoublesSymmetryWithFriendsAndDirectTo2v2Recovery...\n");
 		std::fflush(stdout);
 		TestV0315DoublesSymmetryWithFriendsAndDirectTo2v2Recovery();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 49 SUITES PASSED\n");
+		std::printf("[50/50] TestV0315RoomSlotCapacityWireAndRankedStageBanSync...\n");
+		std::fflush(stdout);
+		TestV0315RoomSlotCapacityWireAndRankedStageBanSync();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 50 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

@@ -2429,12 +2429,28 @@ namespace ForGloryOnline::Extensions
 					if (newBanned != 0ull)
 					{
 						isBan = true;
-						findStageFromBitmask(newBanned);
+						if (afterSnap.last_acted_stage_id != smash4_online::stage_strike::kInvalidStageId)
+						{
+							actedStage = afterSnap.last_acted_stage_id;
+							isOmega = afterSnap.last_acted_is_omega;
+						}
+						else
+						{
+							findStageFromBitmask(newBanned);
+						}
 						st.sssReportedBannedMask |= newBanned;
 					}
 					else if (newStruck != 0ull)
 					{
-						findStageFromBitmask(newStruck);
+						if (afterSnap.last_acted_stage_id != smash4_online::stage_strike::kInvalidStageId)
+						{
+							actedStage = afterSnap.last_acted_stage_id;
+							isOmega = afterSnap.last_acted_is_omega;
+						}
+						else
+						{
+							findStageFromBitmask(newStruck);
+						}
 						st.sssReportedStruckMask |= newStruck;
 					}
 					else if (newlyPicked)

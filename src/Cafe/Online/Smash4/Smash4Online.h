@@ -4896,6 +4896,19 @@ namespace Smash4Online
 		return ActiveSearchHealthAction::KeepSearching;
 	}
 
+	// Resolves whether an S4SS stage action targets an Omega stage form without letting
+	// the sender's live cursor hover omega flag corrupt earlier bans/strikes/picks (#170).
+	inline bool ResolveRemoteS4ssActionIsOmega(
+		uint8_t stageId,
+		const std::vector<uint8_t>& explicitOmegaStages,
+		bool allowDynamicOmegaToggle,
+		bool packetHoverIsOmega) noexcept
+	{
+		if (std::find(explicitOmegaStages.begin(), explicitOmegaStages.end(), stageId) != explicitOmegaStages.end())
+			return true;
+		return allowDynamicOmegaToggle && packetHoverIsOmega;
+	}
+
 	// Non-Room online queues (Unranked 1v1, Ranked 1v1, Direct 1v1, Doubles 2v2) all share
 	// the exact same native type_3 2-panel CSS layout (!inRoom && !cssBuiltForRoom) and
 	// live-sync Teams/FFA rules inside HookCssUpdate without rebuilding MeleeLocalSequenceScene.

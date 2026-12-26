@@ -1466,7 +1466,8 @@ namespace Smash4Online
 			setup.rankedMode, directAnyonePicks, inRoom, rr.stageChoice, !rr.starters.empty());
 		const bool effectiveDirectAnyone = (sssBranch == StageSelectBranch::DirectAnyonePicks);
 		const bool isDoublesMatch = setup.teamBattle;
-		if (beginSetup)
+		const bool effectiveBeginSetup = beginSetup || !BrawlOnlineCore::StageSetupIsActive();
+		if (effectiveBeginSetup)
 		{
 			if (sssBranch == StageSelectBranch::DirectAnyonePicks)
 			{
@@ -1538,7 +1539,7 @@ namespace Smash4Online
 		}
 		else
 		{
-			MountRankedSssPluginForStrike(setup, localPort, effectiveInRoom, rr, ss, starters, counterpicks, beginSetup);
+			MountRankedSssPluginForStrike(setup, localPort, effectiveInRoom, rr, ss, starters, counterpicks, effectiveBeginSetup);
 		}
 		const bool rankedPluginOwnsHeader = IsForGloryMode() && ForGloryOnline::Extensions::IsRankedSssActive();
 #else

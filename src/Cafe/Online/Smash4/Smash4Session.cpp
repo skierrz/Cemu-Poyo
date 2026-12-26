@@ -4306,11 +4306,12 @@ namespace Smash4Online
 						inRoomNow = g_inRoomSessionMode;
 					}
 					const bool directAnyone = IsDirectAnyonePicksMode(ho.mode, inRoomNow);
+					const bool needBeginSetup = directAnyone || !BrawlOnlineCore::StageSetupIsActive();
 					const uint32_t matchHash = static_cast<uint32_t>(Fnv1a64(ho.matchId) & 0xFFFFFFFFu);
 					StartS4ssSocket(ho, matchHash);
-					cemuLog_log(LogType::Force, "[Smash4Online] Advancing -> re-entering native StageSelectScene for next game (matchId={}, directAnyone={})",
-						ho.matchId, directAnyone ? 1 : 0);
-					EnterStageSelectForStrike(setup, ho.localSlot, ho.starters, ho.stages, directAnyone, directAnyone);
+					cemuLog_log(LogType::Force, "[Smash4Online] Advancing -> re-entering native StageSelectScene for next game (matchId={}, directAnyone={}, beginSetup={})",
+						ho.matchId, directAnyone ? 1 : 0, needBeginSetup ? 1 : 0);
+					EnterStageSelectForStrike(setup, ho.localSlot, ho.starters, ho.stages, needBeginSetup, directAnyone);
 				}
 			}
 		}

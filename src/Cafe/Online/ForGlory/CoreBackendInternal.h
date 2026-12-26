@@ -108,6 +108,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 	inline constexpr uint8_t kMmMemberStateWantsRoster = 1u << 2u;
 	inline constexpr uint8_t kMmMemberStateRoomPublic = 1u << 3u;
 	inline constexpr uint8_t kMmMemberStateRoomPrivate = 1u << 4u;
+	inline constexpr uint8_t kMmMemberStateRoomCapShift = smash4_online::kMmMemberStateRoomCapShift;
+	inline constexpr uint8_t kMmMemberStateRoomCapMask = smash4_online::kMmMemberStateRoomCapMask;
 	inline constexpr uint8_t kMmMemberStateHasAccount = 1u << 7u;
 
 	struct RoomRosterMemberWire
@@ -532,6 +534,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern std::string g_lastRoomRosterCode;
 	extern bool g_roomReplyCountNewerThanRoster;
 	extern uint64_t g_lastRoomRosterCatchupReqMs;
+	extern uint8_t g_hostDesiredRoomMaxPlayers;
 	extern uint64_t g_lastNotEnoughPlayersLogMs;
 	extern uint64_t g_ipcPollCounter;
 	extern uint64_t g_lastIpcPollMs;
