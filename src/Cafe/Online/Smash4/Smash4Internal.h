@@ -1034,6 +1034,9 @@ namespace Smash4Online::Detail
 	bool ResolveDefaultAutoSkipResults() noexcept;
 	void ClearMatchSessionHandoverStateLocked() noexcept;
 
+	// ---- Smash4Css.cpp ----
+	ResolvedOnlineModeRules ResolveCurrentOnlineModeRules(BrawlOnlineCore::SearchMode mode) noexcept;
+
 	// ---- Smash4PeerTransport.cpp ----
 	std::optional<std::string> ConfigureGameplayNetForActiveEngine(const BrawlOnlineCore::MatchHandover& ho, uint8_t gcMask);
 

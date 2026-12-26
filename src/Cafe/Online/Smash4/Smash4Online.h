@@ -2849,6 +2849,72 @@ namespace Smash4Online
 		outTimeMinutes = 6u;
 	}
 
+	struct ResolvedOnlineModeRules
+	{
+		uint8_t stocks = 2u;
+		uint8_t timeMinutes = 6u;
+		bool teamAttack = true;
+		bool pauseAllowed = false;
+	};
+
+	// Unified SSOT resolver shared by CSS (Effective1v1Rules, ApplyOnlineCssRulesAndAutoJoin)
+	// AND Match Launch (BuildMatchSetup) so CSS rules and launched match rules NEVER diverge:
+	// - Unlisted custom mod overlays (modOverlayActive == true without a dedicated non-vanilla
+	//   official game entry matching activeGameSlug) preserve mod_ruleset.json defaults.
+	// - Official modes (Ranked 1v1, Unranked 1v1, Direct 1v1, Doubles 2v2) use the live backend
+	//   official ruleset (Vanilla Unranked 2s/6m, Vanilla Doubles 3s/8m, 4xM 4s/8m, plus any
+	//   live GM PUT /v1/gm/rulesets/official/{game}/{mode} overrides).
+	// - Non-ForGlory fallback delegates to ResolveDefaultOnlineModeRules.
+	inline ResolvedOnlineModeRules ResolveEffectiveOnlineModeRules(
+		BrawlOnlineCore::SearchMode mode,
+		bool isForGloryMode,
+		bool modOverlayActive,
+		uint8_t modStocks,
+		uint8_t modTimeMinutes,
+		bool modTeamAttack,
+		bool modPauseAllowed,
+		std::string_view activeGameSlug,
+		bool hasOfficialEntry,
+		std::string_view officialGame,
+		uint8_t officialStocks,
+		uint8_t officialTimeMinutes,
+		bool officialTeamAttack,
+		bool officialPauseAllowed) noexcept
+	{
+		ResolvedOnlineModeRules out{};
+		out.teamAttack = modTeamAttack;
+		out.pauseAllowed = modPauseAllowed;
+		const bool isOfficialMode =
+			(mode == BrawlOnlineCore::SearchMode::Ranked ||
+			 mode == BrawlOnlineCore::SearchMode::Unranked ||
+			 mode == BrawlOnlineCore::SearchMode::Direct ||
+			 mode == BrawlOnlineCore::SearchMode::Twos);
+
+		if (isForGloryMode && isOfficialMode && hasOfficialEntry)
+		{
+			const bool isDedicatedNonVanillaOfficialGame =
+				!activeGameSlug.empty() &&
+				activeGameSlug != "smash4" &&
+				activeGameSlug != "vanilla" &&
+				officialGame == activeGameSlug;
+			if (modOverlayActive && !isDedicatedNonVanillaOfficialGame)
+			{
+				out.stocks = (modStocks >= 1u && modStocks <= 99u) ? modStocks : 4u;
+				out.timeMinutes = (modTimeMinutes <= 99u) ? modTimeMinutes : 8u;
+				out.teamAttack = modTeamAttack;
+				out.pauseAllowed = modPauseAllowed;
+				return out;
+			}
+			out.stocks = (officialStocks >= 1u && officialStocks <= 99u) ? officialStocks : 2u;
+			out.timeMinutes = (officialTimeMinutes <= 99u) ? officialTimeMinutes : 6u;
+			out.teamAttack = officialTeamAttack;
+			out.pauseAllowed = officialPauseAllowed;
+			return out;
+		}
+		ResolveDefaultOnlineModeRules(mode, modOverlayActive, modStocks, modTimeMinutes, out.stocks, out.timeMinutes);
+		return out;
+	}
+
 	// Authoritative online Mii size policy:
 	// - In a Room with an explicit room ruleset override (e.g. customMiiSize set in custom ruleset / S4RM):
 	//   honor the room override.
@@ -4894,6 +4960,57 @@ namespace Smash4Online
 		if (coreState == BrawlOnlineCore::SearchState::Idle && elapsedMs >= kUnexpectedIdleSearchGraceMs)
 			return ActiveSearchHealthAction::AbortUnexpectedIdle;
 		return ActiveSearchHealthAction::KeepSearching;
+	}
+
+	// Resolves whether Omega form is allowed for a given stage:
+	// - Free-pick (Direct 1v1) and dynamic alternateStages (Room Y-toggle) allow Omega on any stage.
+	// - Explicit omegaStages (e.g. Vanilla {43,31,49}, 4xM {3,41,10}) are ALWAYS Omega-allowed
+	//   without requiring alternateStages (so Ranked / Doubles never enable Y-toggle on normal stages).
+	inline bool IsStageOmegaAllowed(
+		bool freePickAllStages,
+		bool alternateStages,
+		const std::vector<uint8_t>& explicitOmegaStages,
+		uint8_t stageId) noexcept
+	{
+		if (freePickAllStages || alternateStages)
+			return true;
+		return std::find(explicitOmegaStages.begin(), explicitOmegaStages.end(), stageId) != explicitOmegaStages.end();
+	}
+
+	// Resolves the final launched stageForm (0=Normal, 1=Omega) for a decided stage:
+	// - Non-free-pick explicit Omega counterpicks (in omegaStages) ALWAYS launch in Omega form (1u).
+	// - Stages where Omega is disallowed ALWAYS launch in Normal form (0u).
+	// - Otherwise preserves the chosen stage form (decidedStageForm if >= 0, else currentForm).
+	inline uint8_t ResolveDecidedStageForm(
+		bool freePickAllStages,
+		bool alternateStages,
+		const std::vector<uint8_t>& explicitOmegaStages,
+		uint8_t stageId,
+		uint8_t currentForm,
+		int8_t decidedStageForm = -1) noexcept
+	{
+		const uint8_t form = (decidedStageForm >= 0)
+			? ((decidedStageForm != 0) ? 1u : 0u)
+			: ((currentForm != 0u) ? 1u : 0u);
+		if (!freePickAllStages &&
+		    std::find(explicitOmegaStages.begin(), explicitOmegaStages.end(), stageId) != explicitOmegaStages.end())
+		{
+			return 1u;
+		}
+		if (!IsStageOmegaAllowed(freePickAllStages, alternateStages, explicitOmegaStages, stageId))
+			return 0u;
+		return form;
+	}
+
+	// Resolves stageForm for deterministic/random Unranked stage rolls (including rematches):
+	// explicit Omega-only stages launch as Omega (1u), all other stages launch as Normal (0u).
+	inline uint8_t ResolveRematchStageForm(
+		uint8_t stageId,
+		const std::vector<uint8_t>& explicitOmegaStages) noexcept
+	{
+		return (std::find(explicitOmegaStages.begin(), explicitOmegaStages.end(), stageId) != explicitOmegaStages.end())
+			? 1u
+			: 0u;
 	}
 
 	// Resolves whether an S4SS stage action targets an Omega stage form without letting

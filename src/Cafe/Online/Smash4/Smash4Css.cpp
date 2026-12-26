@@ -326,31 +326,27 @@ namespace Smash4Online::Detail
 		cemuLog_log(LogType::Force, "[Smash4OnlineUI] Restored saved offline rules & stage switch on Online CSS exit");
 	}
 
-	static RoomRulesConfig Effective1v1Rules() noexcept
+	ResolvedOnlineModeRules ResolveCurrentOnlineModeRules(BrawlOnlineCore::SearchMode mode) noexcept
 	{
-		BrawlOnlineCore::SearchMode mode = BrawlOnlineCore::SearchMode::Unranked;
-		{
-			std::lock_guard lk(g_mtx);
-			mode = g_activeSearchMode;
-		}
-		RoomRulesConfig cfg{};
-		cfg.style = 1u; // Stock
-		cfg.stocks = 2u;
-		cfg.timeMinutes = 6u;
-		cfg.damageRatio = 10u;
-		cfg.teamAttack = true;
-		cfg.pauseNormal = false;
-		cfg.scoreDisplay = false;
-		cfg.damageGauge = true;
 		bool modOverlayActive = false;
 		uint8_t modStocks = 2u;
 		uint8_t modMins = 6u;
+		bool modTeamAttack = true;
+		bool modPauseAllowed = false;
+		std::string gameSlug;
+		bool hasOfficial = false;
+		std::string officialGame;
+		uint8_t officialStocks = 2u;
+		uint8_t officialMins = 6u;
+		bool officialTeamAttack = true;
+		bool officialPause = false;
+		const bool fgMode = IsForGloryMode();
 #if defined(ENABLE_4GLORY_PLUGIN)
-		if (IsForGloryMode())
+		if (fgMode)
 		{
 			modOverlayActive = ForGloryOnline::Extensions::IsModRulesetOverlayActive();
 			ForGloryOnline::Extensions::GetDefaultOnlineRules(
-				modStocks, modMins, cfg.teamAttack, cfg.pauseNormal);
+				modStocks, modMins, modTeamAttack, modPauseAllowed);
 			const auto officialMode = (mode == BrawlOnlineCore::SearchMode::Twos)
 				? smash4_online::OfficialPlayMode::kDoubles2v2
 				: (mode == BrawlOnlineCore::SearchMode::Unranked
@@ -358,22 +354,50 @@ namespace Smash4Online::Detail
 					: (mode == BrawlOnlineCore::SearchMode::Direct
 						? smash4_online::OfficialPlayMode::kDirect1v1
 						: smash4_online::OfficialPlayMode::kRanked1v1));
-			const auto official = ForGloryOnline::CoreBackend::GetOfficialModeRuleset(
-				ForGloryOnline::CoreBackend::ResolveActiveOfficialGameSlug(), officialMode);
-			if (mode == BrawlOnlineCore::SearchMode::Ranked ||
-			    mode == BrawlOnlineCore::SearchMode::Unranked ||
-			    mode == BrawlOnlineCore::SearchMode::Direct ||
-			    mode == BrawlOnlineCore::SearchMode::Twos)
-			{
-				const auto& r = official.ruleset;
-				cfg.stocks = (r.stocks >= 1u && r.stocks <= 99u) ? r.stocks : cfg.stocks;
-				cfg.timeMinutes = (r.time_minutes <= 99u) ? r.time_minutes : cfg.timeMinutes;
-				cfg.teamAttack = r.team_attack;
-				return cfg;
-			}
+			gameSlug = ForGloryOnline::CoreBackend::ResolveActiveOfficialGameSlug();
+			const auto official = ForGloryOnline::CoreBackend::GetOfficialModeRuleset(gameSlug, officialMode);
+			hasOfficial = true;
+			officialGame = official.game;
+			officialStocks = official.ruleset.stocks;
+			officialMins = official.ruleset.time_minutes;
+			officialTeamAttack = official.ruleset.team_attack;
+			officialPause = official.ruleset.pause;
 		}
 #endif
-		ResolveDefaultOnlineModeRules(mode, modOverlayActive, modStocks, modMins, cfg.stocks, cfg.timeMinutes);
+		return ResolveEffectiveOnlineModeRules(
+			mode,
+			fgMode,
+			modOverlayActive,
+			modStocks,
+			modMins,
+			modTeamAttack,
+			modPauseAllowed,
+			gameSlug,
+			hasOfficial,
+			officialGame,
+			officialStocks,
+			officialMins,
+			officialTeamAttack,
+			officialPause);
+	}
+
+	static RoomRulesConfig Effective1v1Rules() noexcept
+	{
+		BrawlOnlineCore::SearchMode mode = BrawlOnlineCore::SearchMode::Unranked;
+		{
+			std::lock_guard lk(g_mtx);
+			mode = g_activeSearchMode;
+		}
+		const ResolvedOnlineModeRules resolved = ResolveCurrentOnlineModeRules(mode);
+		RoomRulesConfig cfg{};
+		cfg.style = 1u; // Stock
+		cfg.stocks = resolved.stocks;
+		cfg.timeMinutes = resolved.timeMinutes;
+		cfg.damageRatio = 10u;
+		cfg.teamAttack = resolved.teamAttack;
+		cfg.pauseNormal = resolved.pauseAllowed;
+		cfg.scoreDisplay = false;
+		cfg.damageGauge = true;
 		return cfg;
 	}
 
@@ -395,22 +419,15 @@ namespace Smash4Online::Detail
 			isRoom = g_inRoomSessionMode;
 			searchMode = g_activeSearchMode;
 		}
-		uint8_t defStocks = 2u;
-		uint8_t defMins = 6u;
-		bool defTeamAtk = true;
-		bool defPauseNorm = false;
-		bool modOverlayActive = false;
-		uint8_t modStocks = 2u;
-		uint8_t modMins = 6u;
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
-		{
 			ForGloryOnline::Extensions::SetModRulesetSuspendedForOnlineRoom(isRoom);
-			modOverlayActive = ForGloryOnline::Extensions::IsModRulesetOverlayActive();
-			ForGloryOnline::Extensions::GetDefaultOnlineRules(modStocks, modMins, defTeamAtk, defPauseNorm);
-		}
 #endif
-		ResolveDefaultOnlineModeRules(searchMode, modOverlayActive, modStocks, modMins, defStocks, defMins);
+		const ResolvedOnlineModeRules defRules = ResolveCurrentOnlineModeRules(searchMode);
+		const uint8_t defStocks = defRules.stocks;
+		const uint8_t defMins = defRules.timeMinutes;
+		const bool defTeamAtk = defRules.teamAttack;
+		const bool defPauseNorm = defRules.pauseAllowed;
 		const EffectiveHandicapPolicy hcPol = GetActiveOnlineHandicapPolicy();
 		const uint8_t handicapMode = hcPol.handicapMode;
 		const uint16_t maxHandicapPct = hcPol.maxHandicapPct;

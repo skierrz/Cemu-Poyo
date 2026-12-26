@@ -23,6 +23,8 @@
 
 namespace ForGloryOnline
 {
+	inline constexpr const char* kDefaultClientVersion = "0.3.15-cemu-poyo";
+
 	// ---- Online Match Pause & Camera Policy ----
 	enum class OnlineMatchPauseMode : uint8_t
 	{

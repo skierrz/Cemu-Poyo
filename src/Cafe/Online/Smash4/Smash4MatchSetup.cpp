@@ -1220,21 +1220,11 @@ namespace Smash4Online::Detail
 		bool hasLiveKc = false;
 		SnapshotLocalKeyConfigAndNameTagForMatch(localCssSlot, /*projectForNetplay=*/true, hasLiveKc, liveKc, liveTag);
 
-		uint8_t defStocks = 2u;
-		uint8_t defMins = 6u;
-		bool defTeamAtk = true;
-		bool defPause = false;
-		bool modOverlayActive = false;
-		uint8_t modStocks = 2u;
-		uint8_t modMins = 6u;
-#if defined(ENABLE_4GLORY_PLUGIN)
-		if (IsForGloryMode())
-		{
-			modOverlayActive = ForGloryOnline::Extensions::IsModRulesetOverlayActive();
-			ForGloryOnline::Extensions::GetDefaultOnlineRules(modStocks, modMins, defTeamAtk, defPause);
-		}
-#endif
-		ResolveDefaultOnlineModeRules(ho.mode, modOverlayActive, modStocks, modMins, defStocks, defMins);
+		const ResolvedOnlineModeRules modeRules = ResolveCurrentOnlineModeRules(ho.mode);
+		const uint8_t defStocks = modeRules.stocks;
+		const uint8_t defMins = modeRules.timeMinutes;
+		const bool defTeamAtk = modeRules.teamAttack;
+		const bool defPause = modeRules.pauseAllowed;
 		MatchSetup s{};
 		const uint64_t baseSeed = Fnv1a64(ho.matchId);
 		uint16_t roomMatchSeq = 0u;
@@ -1247,13 +1237,15 @@ namespace Smash4Online::Detail
 		s.matchSeed = (roomMatchSeq != 0u) ? MixMatchSeedWithGameCounter(baseSeed, roomMatchSeq) : baseSeed;
 		const auto& starterPool = (inRoom && !rules.starters.empty()) ? rules.starters : ho.starters;
 		s.stageId = SelectDeterministicStarterStage(starterPool, s.matchSeed);
-		s.stageForm = 0;
+		s.stageForm = (!inRoom && ho.hasOfficialOmegaStages)
+			? ResolveRematchStageForm(s.stageId, ho.omegaStages)
+			: 0u;
 		s.bgmId = 0xFF;
 		s.stockCount = inRoom ? rules.stocks : defStocks;
 		s.timeMinutes = inRoom ? rules.timeMinutes : defMins;
 		const bool isTwosQueue = (!inRoom && ho.mode == BrawlOnlineCore::SearchMode::Twos);
 		s.teamBattle = isTwosQueue || ho.teamBattle || (inRoom && (rm.teamsMode != BrawlOnlineCore::RoomTeamsMode::Ffa));
-		s.teamAttack = inRoom ? rules.teamAttack : (s.teamBattle ? ho.teamAttack : defTeamAtk);
+		s.teamAttack = inRoom ? rules.teamAttack : defTeamAtk;
 		if (inRoom)
 		{
 			uint8_t styleTmp = 1u;

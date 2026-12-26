@@ -677,8 +677,8 @@ namespace Smash4Online::Detail
 					const uint8_t propForm = ((rx.flags & kS4ssFlagPickOmega) != 0u) ? 1u : 0u;
 					const bool stageAllowed = (propStage != 0u && propStage != 0xFFu) &&
 					                          (cur.freePickAllStages || IsStageInList(cur.selectable, propStage));
-					const bool formAllowed = (propForm == 0u) || cur.freePickAllStages ||
-					                         (cur.alternateStages && IsStageInList(cur.omegaStages, propStage));
+					const bool formAllowed = (propForm == 0u) ||
+					                         IsStageOmegaAllowed(cur.freePickAllStages, cur.alternateStages, cur.omegaStages, propStage);
 					if (stageAllowed && formAllowed && !hostBatchProposals[rx.actorSlot].valid)
 					{
 						hostBatchProposals[rx.actorSlot] = { true, propStage, propForm };
@@ -1836,6 +1836,16 @@ namespace Smash4Online::Detail
 			for (int k = 0; k < 3; ++k)
 				SendS4cpPacket();
 
+			std::vector<uint8_t> fallbackOfficialOmegaStages;
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (isRematch && IsForGloryMode())
+			{
+				const auto official = ForGloryOnline::CoreBackend::GetOfficialModeRuleset(
+					ForGloryOnline::CoreBackend::ResolveActiveOfficialGameSlug(),
+					smash4_online::OfficialPlayMode::kUnranked1v1);
+				fallbackOfficialOmegaStages = official.ruleset.omega_stages;
+			}
+#endif
 			BrawlOnlineCore::MatchHandover ho{};
 			MatchSetup setup{};
 			bool skipStrike = false;
@@ -1892,7 +1902,10 @@ namespace Smash4Online::Detail
 					ComputeRematchStageAndSeed(baseSeed, g_pairedRematchCount, ho.stages,
 					                           g_pairedLastStageId, nextStage, nextSeed);
 					g_activeSetup.stageId = nextStage;
-					g_activeSetup.stageForm = 0u;
+					const auto& omegaPool = ho.hasOfficialOmegaStages
+						? ho.omegaStages
+						: fallbackOfficialOmegaStages;
+					g_activeSetup.stageForm = ResolveRematchStageForm(nextStage, omegaPool);
 					g_activeSetup.matchSeed = nextSeed;
 					g_pairedLastStageId = nextStage;
 				}

@@ -319,7 +319,7 @@ namespace ForGloryOnline::CoreBackend
 	void ReplayGetStats(bool& recording, std::string& lastPath, uint32_t& framesRecorded, uint32_t& spectateChunks);
 
 	// ---- Zero-in-match-cost 1-shot post-match telemetry (POST /v1/matches/telemetry) ----
-	inline constexpr const char* kDefaultClientVersion = "0.3.15-cemu-poyo";
+	using ForGloryOnline::kDefaultClientVersion;
 	inline constexpr size_t kMatchTelemetryMaxJsonBytes = 8192u;
 
 	struct MatchTelemetryPayload
@@ -375,6 +375,9 @@ namespace ForGloryOnline::CoreBackend
 		smash4_online::OfficialPlayMode mode);
 	bool ApplyOfficialRulesetsJsonForTest(std::string_view json, std::string_view etag = {});
 	void ResetOfficialRulesetsToDefaultForTest();
+	std::string GetResolvedRankedApiBaseUrlForTest();
+	bool IsOfficialRulesetsFetchInFlightForTest();
+	void SetOfficialRulesetsFetchInFlightForTest(bool inFlight);
 	std::string BuildMatchTelemetryJson(const MatchTelemetryPayload& payload);
 
 	using MatchTelemetryTestSinkFn = std::function<void(

@@ -483,7 +483,7 @@ void ChatClient::Configure(const std::filesystem::path& onlineDir,
 	WipeString(m_playKey);
 	m_playKey = std::move(playKey);
 	m_baseUrl = std::move(baseUrl);
-	m_appVersion = appVersion.empty() ? std::string("0.3.11") : std::move(appVersion);
+	m_appVersion = appVersion.empty() ? std::string(kDefaultClientVersion) : std::move(appVersion);
 	WipeString(m_connToken);
 	m_streamReady = false;
 	if (dirChanged)

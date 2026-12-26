@@ -85,6 +85,8 @@ namespace BrawlOnlineCore
 		std::vector<MatchedPlayer> players;
 		std::vector<uint16_t> starters;
 		std::vector<uint16_t> stages;
+		std::vector<uint8_t> omegaStages;
+		bool hasOfficialOmegaStages = false;
 		std::string region;
 		uint32_t officialRulesetRev = 0u;
 	};
@@ -197,6 +199,7 @@ namespace BrawlOnlineCore
 		bool dsr = false;
 		bool alternateStages = false;
 		std::vector<uint16_t> omegaStages;
+		std::vector<std::vector<uint8_t>> linkedStages;
 	};
 
 	struct RoomRulesetEntry

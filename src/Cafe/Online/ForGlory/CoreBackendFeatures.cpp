@@ -99,9 +99,27 @@ namespace ForGloryOnline::CoreBackend
 
 			bool IsLoopbackHttpUrl(std::string_view raw) noexcept
 			{
-				return raw.rfind("http://127.0.0.1", 0) == 0 ||
-				       raw.rfind("http://localhost", 0) == 0 ||
-				       raw.rfind("http://[::1]", 0) == 0;
+				std::string s = TrimAscii(raw);
+				for (char& c : s)
+					c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+				std::string_view rest = s;
+				if (rest.rfind("http://", 0) == 0)
+					rest.remove_prefix(7u);
+				else if (rest.rfind("https://", 0) == 0)
+					rest.remove_prefix(8u);
+				else
+					return false;
+				auto hasHostBoundary = [](std::string_view sv, std::string_view host) noexcept -> bool {
+					if (sv.size() < host.size() || sv.substr(0, host.size()) != host)
+						return false;
+					if (sv.size() == host.size())
+						return true;
+					const char next = sv[host.size()];
+					return next == ':' || next == '/';
+				};
+				return hasHostBoundary(rest, "127.0.0.1") ||
+				       hasHostBoundary(rest, "localhost") ||
+				       hasHostBoundary(rest, "[::1]");
 			}
 
 			std::string UrlEncodeQuery(std::string_view raw)
@@ -305,48 +323,33 @@ namespace ForGloryOnline::CoreBackend
 			{
 				std::string url;
 				bool explicitEnv = false;
-				if (const char* v = LookupEnv4Glory("RANKED_API_URL"); v && v[0])
-				{
-					url = TrimAscii(v);
-					explicitEnv = true;
-				}
-				else if (const char* v2 = LookupEnv4Glory("ACCOUNTS_URL"); v2 && v2[0])
-				{
-					url = TrimAscii(v2);
-					explicitEnv = true;
-				}
-				else
-				{
-#if defined(_WIN32)
-					char* raw = nullptr;
-					size_t len = 0u;
-					if (_dupenv_s(&raw, &len, "BRAWLONLINE_ACCOUNTS_URL") == 0 && raw)
+				auto takeEnv = [&](const char* val) {
+					if (!url.empty() || !val || !val[0])
+						return;
+					const std::string trimmed = TrimAscii(val);
+					if (!trimmed.empty())
 					{
-						url = TrimAscii(raw);
-						std::free(raw);
-						explicitEnv = !url.empty();
+						url = trimmed;
+						explicitEnv = true;
 					}
-#else
-					if (const char* v3 = std::getenv("BRAWLONLINE_ACCOUNTS_URL"); v3 && v3[0])
-					{
-						url = TrimAscii(v3);
-						explicitEnv = !url.empty();
-					}
-#endif
-				}
+				};
+				takeEnv(LookupEnv4Glory("RANKED_API_URL"));
+				takeEnv(LookupEnvExact("RANKED_API_URL"));
+				takeEnv(LookupEnv4Glory("ACCOUNTS_URL"));
+				takeEnv(LookupEnvExact("ACCOUNTS_URL"));
+				takeEnv(LookupEnvExact("BRAWLONLINE_ACCOUNTS_URL"));
+				takeEnv(LookupEnvExact("CEMU_BRAWL_ONLINE_ACCOUNTS_URL"));
 				if (url.empty() && g_accountsUrlExplicit)
 					url = TrimAscii(g_accountsUrl);
 				if (url.empty())
-				{
-					// Never fall back to production https://4glory.gg when running against a local
-					// loopback MM test sandbox without an explicit accounts URL.
-					if (IsLoopbackHostName(g_mmHost))
-						return {};
 					url = kDefaultAccountsUrl;
-				}
 				while (!url.empty() && url.back() == '/')
 					url.pop_back();
-				(void)explicitEnv;
+				// Never contact a non-loopback production accounts/telemetry server when connected to
+				// a local loopback MM sandbox (127.0.0.1 / localhost / ::1), even if Init() or
+				// online.json supplied default "https://4glory.gg", unless explicitly forced via env.
+				if (IsLoopbackHostName(g_mmHost) && !explicitEnv && !IsLoopbackHttpUrl(url))
+					return {};
 				return url;
 			}
 
@@ -551,7 +554,11 @@ namespace ForGloryOnline::CoreBackend
 				if (const auto* found4xm = g_officialRulesets.find("4xm", mode))
 					return *found4xm;
 			}
-			return smash4_online::default_official_mode_ruleset(slug, mode);
+			// Unknown/unlisted mod slugs fall back to canonical Smash 4 ("smash4") rather than
+			// masquerading as a dedicated official game entry.
+			return smash4_online::default_official_mode_ruleset(
+				(slug == "4xm" || slug == "4xm_182" || slug == "4xm-1.8.2" || slug == "4xm_dev") ? "4xm" : "smash4",
+				mode);
 		}
 
 		void HandleOfficialRulesetsHttpResponse(HttpRespEx respEx)
@@ -919,7 +926,7 @@ namespace ForGloryOnline::CoreBackend
 			ucfg.ledbat_resume_ms = smash4_online::kSpectateLedbatResumeMs;
 			ucfg.max_real_pauses = smash4_online::kSpectateMaxRealPauses;
 
-			const std::string baseUrl = g_accountsUrl;
+			const std::string baseUrl = ResolveRankedApiBaseUrlLocked();
 			const std::string streamId = g_spectateStreamId;
 			const std::string playKey = g_userIdentity.play_key;
 			const SpectateChunkSinkFn sinkCopy = g_spectateChunkSink;
@@ -1066,6 +1073,27 @@ namespace ForGloryOnline::CoreBackend
 			}
 		}
 
+		void ComputeDsrLockedForSideLocked(int side, std::vector<uint8_t>& out)
+		{
+			out.clear();
+			if (!g_stage.dsr || g_stage.dsrMode == smash4_online::stage_strike::StrikeDsrMode::kNone ||
+			    g_stage.game <= 1u || side < 0 || side >= 2)
+			{
+				return;
+			}
+			if (g_stage.dsrMode == smash4_online::stage_strike::StrikeDsrMode::kModified)
+			{
+				const uint8_t lastW = g_stage.lastWonStage[side];
+				if (lastW != 0xFFu)
+					ExpandLinkedStagesLocked(lastW, out);
+			}
+			else
+			{
+				for (uint8_t w : g_stage.wonStages[side])
+					ExpandLinkedStagesLocked(w, out);
+			}
+		}
+
 		BrawlOnlineCore::StageSetupView BuildStageViewLocked()
 		{
 			BrawlOnlineCore::StageSetupView v{};
@@ -1083,24 +1111,8 @@ namespace ForGloryOnline::CoreBackend
 			v.struck = g_stage.struck;
 			v.decidedStage = g_stage.decidedStage;
 			v.page = (g_stage.game == 1u) ? g_stage.starters : g_stage.counterpicks;
-			if (g_stage.dsr && g_stage.dsrMode != smash4_online::stage_strike::StrikeDsrMode::kNone &&
-			    g_stage.game > 1u && g_stage.currentActor >= 0 && g_stage.currentActor < 2)
-			{
-				if (g_stage.stepIdx > 0u || g_stage.bans == 0u)
-				{
-					if (g_stage.dsrMode == smash4_online::stage_strike::StrikeDsrMode::kModified)
-					{
-						const uint8_t lastW = g_stage.lastWonStage[g_stage.currentActor];
-						if (lastW != 0xFFu)
-							ExpandLinkedStagesLocked(lastW, v.dsrLocked);
-					}
-					else
-					{
-						for (uint8_t w : g_stage.wonStages[g_stage.currentActor])
-							ExpandLinkedStagesLocked(w, v.dsrLocked);
-					}
-				}
-			}
+			if (g_stage.stepIdx > 0u || g_stage.bans == 0u)
+				ComputeDsrLockedForSideLocked(g_stage.currentActor, v.dsrLocked);
 			for (uint8_t s : v.page)
 			{
 				const bool isStruck = std::find(v.struck.begin(), v.struck.end(), s) != v.struck.end();
@@ -1220,6 +1232,7 @@ namespace ForGloryOnline::CoreBackend
 			g_rankedEnteredStageSelect = false;
 			g_rankedAbortReported = false;
 			g_rankedRankInfo = {};
+			g_officialRulesetsFetchInFlight = false;
 		}
 	} // namespace Detail
 
@@ -1259,7 +1272,10 @@ namespace ForGloryOnline::CoreBackend
 			? r.strikes
 			: std::vector<uint8_t>{ 1u, 2u, 1u };
 		const bool dsrOn = (r.effective_dsr_mode() != smash4_online::stage_strike::StrikeDsrMode::kNone);
-		const bool altStages = (r.game != "smash4" && !r.omega_stages.empty());
+		// Keep alternateStages strictly for dynamic Y-toggle Omega (Rooms / Direct).
+		// Explicit Omega counterpick stages in omegaStages (e.g. Vanilla {43,31,49}, 4xM {3,41,10})
+		// are allowed directly without enabling dynamic Y-toggle on non-Omega stages.
+		const bool altStages = false;
 		StageSetupBeginCustom(
 			localPort,
 			r.best_of > 0u ? r.best_of : 3u,
@@ -1303,10 +1319,29 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_stage.linkedStages.clear();
 		if (Detail::g_room.inRoom)
 		{
-			for (uint16_t s : Detail::g_room.ruleset.omegaStages)
-				Detail::g_stage.omegaStages.push_back(static_cast<uint8_t>(s & 0xFFu));
-			if (Detail::g_stage.omegaStages.empty())
+			const bool unconfiguredRoomDefaults =
+				Detail::g_room.ruleset.code.empty() &&
+				Detail::g_room.ruleset.starters.empty() &&
+				Detail::g_room.ruleset.counterpicks.empty();
+			if (unconfiguredRoomDefaults)
+			{
 				Detail::g_stage.omegaStages = offRuleset.omega_stages;
+				for (const auto& grp : offRuleset.linked_stages)
+				{
+					if (grp.size() >= 2u)
+						Detail::g_stage.linkedStages.push_back(grp);
+				}
+			}
+			else
+			{
+				for (uint16_t s : Detail::g_room.ruleset.omegaStages)
+					Detail::g_stage.omegaStages.push_back(static_cast<uint8_t>(s & 0xFFu));
+				for (const auto& grp : Detail::g_room.ruleset.linkedStages)
+				{
+					if (grp.size() >= 2u)
+						Detail::g_stage.linkedStages.push_back(grp);
+				}
+			}
 			if (Detail::g_room.teams && Detail::g_room.slots.size() >= 4u)
 			{
 				std::array<Teams2v2SeatInput, 4> seats{};
@@ -1323,11 +1358,11 @@ namespace ForGloryOnline::CoreBackend
 		else
 		{
 			Detail::g_stage.omegaStages = offRuleset.omega_stages;
-		}
-		for (const auto& grp : offRuleset.linked_stages)
-		{
-			if (grp.size() >= 2u)
-				Detail::g_stage.linkedStages.push_back(grp);
+			for (const auto& grp : offRuleset.linked_stages)
+			{
+				if (grp.size() >= 2u)
+					Detail::g_stage.linkedStages.push_back(grp);
+			}
 		}
 		if (!starters.empty())
 		{
@@ -1416,13 +1451,22 @@ namespace ForGloryOnline::CoreBackend
 			{
 				std::vector<uint8_t> expanded;
 				Detail::ExpandLinkedStagesLocked(stageId, expanded);
-				// Anti-deadlock guard: never allow a ban (+ linked peers) that would leave 0
-				// selectable stages for the counterpicker.
+				// Anti-deadlock guard (matching RankedStageStrikeState::submit_ban): account for
+				// loser DSR during the winner's ban step so a ban (+ linked peers) can never leave
+				// 0 DSR-eligible stages for the counterpicker.
+				const int loserSide = (Detail::g_stage.winnerPrev <= 1u)
+					? (1 - static_cast<int>(Detail::g_stage.winnerPrev))
+					: 1;
+				std::vector<uint8_t> loserDsr;
+				Detail::ComputeDsrLockedForSideLocked(loserSide, loserDsr);
 				size_t remainingAfter = 0u;
 				for (uint8_t cand : view.selectable)
 				{
-					if (std::find(expanded.begin(), expanded.end(), cand) == expanded.end())
-						++remainingAfter;
+					if (std::find(expanded.begin(), expanded.end(), cand) != expanded.end())
+						continue;
+					if (std::find(loserDsr.begin(), loserDsr.end(), cand) != loserDsr.end())
+						continue;
+					++remainingAfter;
 				}
 				if (remainingAfter == 0u)
 				{
@@ -1533,6 +1577,25 @@ namespace ForGloryOnline::CoreBackend
 		{
 			std::vector<uint8_t> expanded;
 			Detail::ExpandLinkedStagesLocked(stageId, expanded);
+			const int loserSide = (Detail::g_stage.winnerPrev <= 1u)
+				? (1 - static_cast<int>(Detail::g_stage.winnerPrev))
+				: 1;
+			std::vector<uint8_t> loserDsr;
+			Detail::ComputeDsrLockedForSideLocked(loserSide, loserDsr);
+			size_t remainingAfter = 0u;
+			for (uint8_t cand : view.selectable)
+			{
+				if (std::find(expanded.begin(), expanded.end(), cand) != expanded.end())
+					continue;
+				if (std::find(loserDsr.begin(), loserDsr.end(), cand) != loserDsr.end())
+					continue;
+				++remainingAfter;
+			}
+			if (remainingAfter == 0u)
+			{
+				Detail::g_stage.actions.pop_back();
+				return false;
+			}
 			for (uint8_t sid : expanded)
 			{
 				if (std::find(view.page.begin(), view.page.end(), sid) != view.page.end() &&
@@ -3085,6 +3148,24 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_officialRulesets = smash4_online::default_official_rulesets_bundle();
 		Detail::g_officialRulesetsEtag.clear();
 		Detail::g_officialRulesetsFetchInFlight = false;
+	}
+
+	std::string GetResolvedRankedApiBaseUrlForTest()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		return Detail::ResolveRankedApiBaseUrlLocked();
+	}
+
+	bool IsOfficialRulesetsFetchInFlightForTest()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		return Detail::g_officialRulesetsFetchInFlight;
+	}
+
+	void SetOfficialRulesetsFetchInFlightForTest(bool inFlight)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_officialRulesetsFetchInFlight = inFlight;
 	}
 
 	std::string BuildMatchTelemetryMatchId(std::string_view baseMatchId, uint32_t gameNumber, uint64_t matchSeed)

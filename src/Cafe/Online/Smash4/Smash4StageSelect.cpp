@@ -125,9 +125,7 @@ namespace Smash4Online::Detail
 
 	bool IsOmegaAllowedForStage(const BrawlOnlineCore::StageSetupView& ss, uint8_t stageId) noexcept
 	{
-		if (ss.freePickAllStages)
-			return true;
-		return ss.alternateStages && IsStageInList(ss.omegaStages, stageId);
+		return IsStageOmegaAllowed(ss.freePickAllStages, ss.alternateStages, ss.omegaStages, stageId);
 	}
 
 	std::string FormatSssBarTitle(const BrawlOnlineCore::StageSetupView& ss)
@@ -438,10 +436,13 @@ namespace Smash4Online::Detail
 				g_hasActiveHandover = true;
 			}
 			g_activeSetup.stageId = static_cast<uint8_t>(decidedStage);
-			if (decidedStageForm >= 0)
-				g_activeSetup.stageForm = (decidedStageForm != 0) ? 1u : 0u;
-			if (!IsOmegaAllowedForStage(ssNow, static_cast<uint8_t>(decidedStage & 0xFFu)))
-				g_activeSetup.stageForm = 0u;
+			g_activeSetup.stageForm = ResolveDecidedStageForm(
+				ssNow.freePickAllStages,
+				ssNow.alternateStages,
+				ssNow.omegaStages,
+				static_cast<uint8_t>(decidedStage & 0xFFu),
+				g_activeSetup.stageForm,
+				decidedStageForm);
 			setup = g_activeSetup;
 		}
 		cemuLog_log(LogType::Force, "[Smash4Online] Stage Strike COMPLETE -> decidedStage={} [{}] form={} (hasNetHandover={}) - launching match!",
@@ -759,7 +760,9 @@ namespace Smash4Online::Detail
 			if (chosenStage == 0u || chosenStage == 0xFFu)
 				chosenStage = 1u;
 		}
-		const uint8_t pickedForm = (isNormal == 0u && IsOmegaAllowedForStage(ss, chosenStage)) ? 1u : 0u;
+		const uint8_t pickedForm = ResolveDecidedStageForm(
+			ss.freePickAllStages, ss.alternateStages, ss.omegaStages, chosenStage,
+			(isNormal == 0u) ? 1u : 0u);
 		{
 			std::lock_guard lk(g_mtx);
 			g_activeSetup.stageForm = pickedForm;
@@ -1221,6 +1224,8 @@ namespace Smash4Online
 
 			auto isOmegaEntry = [&](uint16_t sid) -> bool {
 				const uint8_t s8 = static_cast<uint8_t>(sid & 0xFFu);
+				if (inRoom)
+					return std::find(ss.omegaStages.begin(), ss.omegaStages.end(), s8) != ss.omegaStages.end();
 				if (std::find(ss.omegaStages.begin(), ss.omegaStages.end(), s8) != ss.omegaStages.end())
 					return true;
 				return std::find(offRuleset.omega_stages.begin(), offRuleset.omega_stages.end(), s8) !=
@@ -1234,7 +1239,8 @@ namespace Smash4Online
 				? (rr.dsr ? StrikeDsrMode::kModified : StrikeDsrMode::kNone)
 				: offRuleset.effective_dsr_mode();
 			cfg.linked_stages.clear();
-			for (const auto& grp : offRuleset.linked_stages)
+			const auto& linkedSrc = inRoom ? ss.linkedStages : offRuleset.linked_stages;
+			for (const auto& grp : linkedSrc)
 			{
 				if (grp.size() < 2u)
 					continue;
@@ -1597,7 +1603,9 @@ namespace Smash4Online
 						const std::vector<uint8_t> effStrikes = !r.strikes.empty()
 							? r.strikes
 							: std::vector<uint8_t>{ 1u, 2u, 1u };
-						const bool altStages = (r.game != "smash4" && !r.omega_stages.empty());
+						// Keep alternateStages strictly for dynamic Y-toggle Omega (Rooms / Direct).
+						// Explicit Omega counterpicks in omegaStages launch in Omega form directly.
+						const bool altStages = false;
 						BrawlOnlineCore::StageSetupBeginCustom(
 							localPort,
 							r.best_of > 0u ? r.best_of : 3u,
@@ -1880,15 +1888,16 @@ namespace Smash4Online
 #if defined(ENABLE_4GLORY_PLUGIN)
 			if (IsForGloryMode() && ForGloryOnline::Extensions::IsRankedSssActive())
 			{
+				const bool isOmega = IsStageInList(before.omegaStages, stageId);
 				if (ForGloryOnline::Extensions::IsRankedSss2v2TeamsActive())
 				{
 					const bool isPickStep = (before.type == BrawlOnlineCore::StageStepType::Pick);
-					(void)ForGloryOnline::Extensions::SubmitLocalRankedSss2v2Action(stageId, isPickStep, false);
+					(void)ForGloryOnline::Extensions::SubmitLocalRankedSss2v2Action(stageId, isPickStep, isOmega);
 				}
 				else if (before.actorSlot < 2)
 				{
 					(void)ForGloryOnline::Extensions::ApplyRemoteRankedSss1v1Action(
-						static_cast<uint8_t>(before.actorSlot), stageId, false);
+						static_cast<uint8_t>(before.actorSlot), stageId, isOmega);
 				}
 			}
 #endif

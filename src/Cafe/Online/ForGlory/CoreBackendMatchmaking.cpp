@@ -97,6 +97,7 @@ namespace ForGloryOnline::CoreBackend
 		bool g_roomReplyCountNewerThanRoster = false;
 		uint64_t g_lastRoomRosterCatchupReqMs = 0u;
 		uint8_t g_hostDesiredRoomMaxPlayers = 0u;
+		uint8_t g_hostDesiredRoomMaxRetries = 0u;
 		uint64_t g_lastNotEnoughPlayersLogMs = 0u;
 		bool g_lastSentRoomMemberStateValid = false;
 		std::string g_lastSentRoomMemberCode;
@@ -113,6 +114,80 @@ namespace ForGloryOnline::CoreBackend
 			return s;
 		}
 
+		static constexpr uint8_t kHostRoomCapMaxRetries = 3u;
+
+		void SyncHostContiguousOpenSlotsLocked(uint8_t cap) noexcept
+		{
+			for (size_t i = 0u; i < g_room.slots.size(); ++i)
+				g_room.slots[i].open = (i < static_cast<size_t>(cap)) || g_room.slots[i].occupied;
+		}
+
+		void ReconcileHostRoomCapacityLocked(uint8_t authoritativeMaxP,
+		                                     uint8_t authoritativeCurP,
+		                                     bool hasConfirmedMmMax,
+		                                     bool countRetryAttempt,
+		                                     bool& outHostCapPending) noexcept
+		{
+			outHostCapPending = false;
+			if (!g_room.isHost)
+			{
+				g_room.maxPlayers = authoritativeMaxP;
+				return;
+			}
+			if (g_hostDesiredRoomMaxPlayers >= 2u && g_hostDesiredRoomMaxPlayers <= 4u)
+			{
+				const bool serverConfirmed = hasConfirmedMmMax && (authoritativeMaxP == g_hostDesiredRoomMaxPlayers);
+				const bool impossibleDueToMembers = hasConfirmedMmMax && (authoritativeCurP > g_hostDesiredRoomMaxPlayers);
+				const bool invalidTeamsOdd = g_room.teams && ((g_hostDesiredRoomMaxPlayers % 2u) != 0u);
+				if (serverConfirmed || impossibleDueToMembers || invalidTeamsOdd)
+				{
+					g_hostDesiredRoomMaxPlayers = 0u;
+					g_hostDesiredRoomMaxRetries = 0u;
+					g_room.maxPlayers = authoritativeMaxP;
+					SyncHostContiguousOpenSlotsLocked(authoritativeMaxP);
+				}
+				else if (hasConfirmedMmMax && countRetryAttempt)
+				{
+					if (g_hostDesiredRoomMaxRetries >= kHostRoomCapMaxRetries)
+					{
+						g_hostDesiredRoomMaxPlayers = 0u;
+						g_hostDesiredRoomMaxRetries = 0u;
+						g_room.maxPlayers = authoritativeMaxP;
+						SyncHostContiguousOpenSlotsLocked(authoritativeMaxP);
+					}
+					else
+					{
+						++g_hostDesiredRoomMaxRetries;
+						g_room.maxPlayers = g_hostDesiredRoomMaxPlayers;
+						outHostCapPending = true;
+					}
+				}
+				else
+				{
+					g_room.maxPlayers = g_hostDesiredRoomMaxPlayers;
+					outHostCapPending = true;
+				}
+			}
+			if (g_hostDesiredRoomMaxPlayers == 0u)
+			{
+				if (hasConfirmedMmMax)
+				{
+					g_room.maxPlayers = authoritativeMaxP;
+					SyncHostContiguousOpenSlotsLocked(authoritativeMaxP);
+				}
+				else
+				{
+					uint8_t openCnt = 0u;
+					for (const auto& sl : g_room.slots)
+					{
+						if (sl.open)
+							++openCnt;
+					}
+					g_room.maxPlayers = std::clamp<uint8_t>(openCnt, 2u, authoritativeMaxP);
+				}
+			}
+		}
+
 		void ResetRoomRosterStateLocked() noexcept
 		{
 			g_lastRoomRosterSeq = 0u;
@@ -121,6 +196,7 @@ namespace ForGloryOnline::CoreBackend
 			g_roomReplyCountNewerThanRoster = false;
 			g_lastRoomRosterCatchupReqMs = 0u;
 			g_hostDesiredRoomMaxPlayers = 0u;
+			g_hostDesiredRoomMaxRetries = 0u;
 			g_lastNotEnoughPlayersLogMs = 0u;
 			g_lastSentRoomMemberStateValid = false;
 			g_lastSentRoomMemberCode.clear();
@@ -409,34 +485,9 @@ namespace ForGloryOnline::CoreBackend
 					g_room.inviteOnly = false;
 				}
 			}
-			if (g_room.isHost)
-			{
-				if (g_hostDesiredRoomMaxPlayers >= 2u && g_hostDesiredRoomMaxPlayers <= 4u)
-				{
-					if (hasConfirmedMmMax && mmMaxP == g_hostDesiredRoomMaxPlayers)
-					{
-						g_hostDesiredRoomMaxPlayers = 0u;
-					}
-					else
-					{
-						g_room.maxPlayers = g_hostDesiredRoomMaxPlayers;
-					}
-				}
-				if (g_hostDesiredRoomMaxPlayers == 0u)
-				{
-					uint8_t openCnt = 0u;
-					for (const auto& sl : g_room.slots)
-					{
-						if (sl.open)
-							++openCnt;
-					}
-					g_room.maxPlayers = std::clamp<uint8_t>(openCnt, 2u, mmMaxP);
-				}
-			}
-			else
-			{
-				g_room.maxPlayers = mmMaxP;
-			}
+			bool hostCapPendingIgnored = false;
+			ReconcileHostRoomCapacityLocked(
+				mmMaxP, occupiedCount, hasConfirmedMmMax, /*countRetryAttempt=*/false, hostCapPendingIgnored);
 			if (g_room.isHost && !g_ipcAutoStartRoomHost &&
 			    g_lastRoomPlayerCount > 0u && occupiedCount > g_lastRoomPlayerCount)
 			{
@@ -722,10 +773,10 @@ namespace ForGloryOnline::CoreBackend
 
 				const std::vector<uint16_t> defStarters = is4xm
 					? std::vector<uint16_t>{ 1u, 19u, 22u, 30u, 29u }
-					: std::vector<uint16_t>{ 1u, 2u, 20u, 29u, 30u };
+					: std::vector<uint16_t>{ 1u, 2u, 30u, 29u, 20u };
 				const std::vector<uint16_t> defCps = is4xm
 					? std::vector<uint16_t>{ 3u, 41u, 10u, 21u, 54u }
-					: std::vector<uint16_t>{ 39u, 48u };
+					: std::vector<uint16_t>{ 48u, 43u, 31u, 49u };
 
 				bool fSt = false;
 				auto starters = getU16VecFrom(stagesObj, "starters", defStarters, &fSt);
@@ -738,6 +789,40 @@ namespace ForGloryOnline::CoreBackend
 				bool fOm = false;
 				auto omegaStages = getU16VecFrom(stagesObj, "omegaStages", {}, &fOm);
 				if (!fOm) omegaStages = getU16VecFrom(&obj, "omegaStages", {}, &fOm);
+
+				auto getLinkedVecFrom = [](const picojson::object* src, const char* k, bool* found) -> std::vector<std::vector<uint8_t>> {
+					std::vector<std::vector<uint8_t>> out;
+					if (!src) return out;
+					auto it = src->find(k);
+					if (it == src->end() || !it->second.is<picojson::array>())
+						return out;
+					if (found) *found = true;
+					for (const auto& grpVal : it->second.get<picojson::array>())
+					{
+						if (!grpVal.is<picojson::array>())
+							continue;
+						std::vector<uint8_t> grp;
+						for (const auto& elem : grpVal.get<picojson::array>())
+						{
+							if (elem.is<double>())
+							{
+								const double d = elem.get<double>();
+								if (d >= 1.0 && d <= 255.0)
+								{
+									const uint8_t sid = static_cast<uint8_t>(d);
+									if (std::find(grp.begin(), grp.end(), sid) == grp.end())
+										grp.push_back(sid);
+								}
+							}
+						}
+						if (grp.size() >= 2u)
+							out.push_back(std::move(grp));
+					}
+					return out;
+				};
+				bool fLk = false;
+				auto linkedStages = getLinkedVecFrom(stagesObj, "linkedStages", &fLk);
+				if (!fLk) linkedStages = getLinkedVecFrom(&obj, "linkedStages", &fLk);
 
 				bool fStr = false;
 				auto strikes = getU8VecFrom(stagesObj, "strikes", { 1u, 2u, 1u }, &fStr);
@@ -773,6 +858,8 @@ namespace ForGloryOnline::CoreBackend
 				def.modKey = entryModKey;
 				def.omegaStages = std::move(omegaStages);
 				def.ruleset.omegaStages = def.omegaStages;
+				def.linkedStages = std::move(linkedStages);
+				def.ruleset.linkedStages = def.linkedStages;
 				def.handicap = handicap && hcMaxRaw > 0u;
 				def.handicapMaxPercent = def.handicap ? static_cast<uint16_t>(hcMaxRaw) : 0u;
 				def.rules.handicap = def.handicap;
@@ -1150,8 +1237,13 @@ namespace ForGloryOnline::CoreBackend
 		{
 			g_roomRulesetCatalog.clear();
 			const std::string activeModKey = ActiveModRulesetKeyLocked();
-			const std::vector<uint16_t> kStarters{ 1u, 2u, 20u, 29u, 30u };
-			const std::vector<uint16_t> kCounterpicks{ 39u, 48u };
+			const std::vector<uint16_t> kStarters{ 1u, 2u, 30u, 29u, 20u };
+			const std::vector<uint16_t> kCounterpicks{ 48u, 43u, 31u, 49u };
+			const std::vector<uint16_t> kVanillaOmegaStages{ 43u, 31u, 49u };
+			const std::vector<std::vector<uint8_t>> kVanillaLinkedStages{
+				{ 1u, 48u },
+				{ 2u, 43u, 31u, 49u }
+			};
 			const std::vector<uint8_t> kStrikes{ 1u, 2u, 1u };
 			const std::vector<uint16_t> k4xmStarters{ 1u, 19u, 22u, 30u, 29u };
 			const std::vector<uint16_t> k4xmCounterpicks{ 3u, 41u, 10u, 21u, 54u };
@@ -1184,16 +1276,23 @@ namespace ForGloryOnline::CoreBackend
 			}
 			else
 			{
-				g_roomRulesetCatalog.push_back(MakeBuiltinRuleset(
+				auto addVanillaPreset = [&](RoomRulesetDefinition def) {
+					def.omegaStages = kVanillaOmegaStages;
+					def.ruleset.omegaStages = kVanillaOmegaStages;
+					def.linkedStages = kVanillaLinkedStages;
+					def.ruleset.linkedStages = kVanillaLinkedStages;
+					g_roomRulesetCatalog.push_back(std::move(def));
+				};
+				addVanillaPreset(MakeBuiltinRuleset(
 					"4GLORY1V1", "4Glory Singles (Bo3)", "4Glory",
 					3u, 2u, 6u, true, false, "stage-strike", kStarters, kCounterpicks, kStrikes, 1u, true));
-				g_roomRulesetCatalog.push_back(MakeBuiltinRuleset(
+				addVanillaPreset(MakeBuiltinRuleset(
 					"4GLORYBO5", "4Glory Singles (Bo5)", "4Glory",
 					5u, 2u, 6u, true, false, "stage-strike", kStarters, kCounterpicks, kStrikes, 1u, true));
-				g_roomRulesetCatalog.push_back(MakeBuiltinRuleset(
+				addVanillaPreset(MakeBuiltinRuleset(
 					"4GLORYFREE", "4Glory Free Play", "4Glory",
 					0u, 2u, 6u, true, true, "loser-picks", kStarters, kCounterpicks, kStrikes, 0u, false));
-				g_roomRulesetCatalog.push_back(MakeBuiltinRuleset(
+				addVanillaPreset(MakeBuiltinRuleset(
 					"4GLORY2V2", "4Glory Doubles (Bo3)", "4Glory",
 					3u, 3u, 8u, true, false, "stage-strike", kStarters, kCounterpicks, kStrikes, 1u, true));
 			}
@@ -1358,6 +1457,7 @@ namespace ForGloryOnline::CoreBackend
 
 			// 1. Drain inbound UDP SM4M datagrams into MatchmakingClient
 			std::array<uint8_t, 2048> rxBuf{};
+			bool receivedRoomReplyThisPoll = false;
 			for (int i = 0; i < 32; ++i)
 			{
 				size_t len = 0u;
@@ -1447,6 +1547,7 @@ namespace ForGloryOnline::CoreBackend
 					}
 					else if (decoded.type == smash4_online::MmMsgType::kRoomReply)
 					{
+						receivedRoomReplyThisPoll = true;
 						g_searchAckWatchdog.OnAckReceived();
 						if (decoded.status == smash4_online::MatchmakingError::kOk &&
 						    decoded.current_players > 0u &&
@@ -1632,38 +1733,33 @@ namespace ForGloryOnline::CoreBackend
 						}
 						const uint64_t nowMs = MonotonicNowMs();
 						bool hostCapPending = false;
-						if (g_room.isHost)
-						{
-							if (g_hostDesiredRoomMaxPlayers >= 2u && g_hostDesiredRoomMaxPlayers <= 4u)
-							{
-								if (maxP == g_hostDesiredRoomMaxPlayers)
-								{
-									g_hostDesiredRoomMaxPlayers = 0u;
-								}
-								else
-								{
-									g_room.maxPlayers = g_hostDesiredRoomMaxPlayers;
-									hostCapPending = true;
-								}
-							}
-							if (g_hostDesiredRoomMaxPlayers == 0u)
-							{
-								uint8_t openCnt = 0u;
-								for (const auto& sl : g_room.slots)
-									if (sl.open) ++openCnt;
-								g_room.maxPlayers = std::clamp<uint8_t>(openCnt, 2u, maxP);
-							}
-						}
-						else
-						{
-							g_room.maxPlayers = maxP;
-						}
+						ReconcileHostRoomCapacityLocked(
+							maxP, std::max<uint8_t>(curP, occupiedCnt), /*hasConfirmedMmMax=*/true,
+							/*countRetryAttempt=*/receivedRoomReplyThisPoll, hostCapPending);
 						uint8_t effectiveCount = occupiedCnt;
 						const bool replyCountMismatch = (curP != occupiedCnt && g_roomReplyCountNewerThanRoster);
 						if (ShouldRequestRoomRosterCatchup(g_room.inRoom, g_room.localSlot, true, replyCountMismatch || hostCapPending, nowMs, g_lastRoomRosterCatchupReqMs))
 						{
-							g_lastRoomRosterCatchupReqMs = nowMs;
-							SendRoomMemberStateLocked(/*wantsRoster=*/true, /*force=*/true);
+							if (hostCapPending && !receivedRoomReplyThisPoll)
+							{
+								if (g_hostDesiredRoomMaxRetries >= kHostRoomCapMaxRetries)
+								{
+									g_hostDesiredRoomMaxPlayers = 0u;
+									g_hostDesiredRoomMaxRetries = 0u;
+									g_room.maxPlayers = maxP;
+									SyncHostContiguousOpenSlotsLocked(maxP);
+									hostCapPending = false;
+								}
+								else
+								{
+									++g_hostDesiredRoomMaxRetries;
+								}
+							}
+							if (replyCountMismatch || hostCapPending)
+							{
+								g_lastRoomRosterCatchupReqMs = nowMs;
+								SendRoomMemberStateLocked(/*wantsRoster=*/true, /*force=*/true);
+							}
 						}
 						if (replyCountMismatch)
 						{
@@ -1797,43 +1893,34 @@ namespace ForGloryOnline::CoreBackend
 						++g_chatSerial;
 					const uint64_t nowMs = MonotonicNowMs();
 					bool hostCapPending = false;
-					if (isRoomHost)
-					{
-						if (g_hostDesiredRoomMaxPlayers >= 2u && g_hostDesiredRoomMaxPlayers <= 4u)
-						{
-							if (maxP == g_hostDesiredRoomMaxPlayers)
-							{
-								g_hostDesiredRoomMaxPlayers = 0u;
-							}
-							else
-							{
-								g_room.maxPlayers = g_hostDesiredRoomMaxPlayers;
-								hostCapPending = true;
-							}
-						}
-						if (g_hostDesiredRoomMaxPlayers == 0u)
-						{
-							uint8_t openCnt = 0u;
-							for (const auto& sl : g_room.slots)
-								if (sl.open) ++openCnt;
-							g_room.maxPlayers = std::clamp<uint8_t>(openCnt, 2u, maxP);
-						}
-					}
-					else
-					{
-						g_room.maxPlayers = maxP;
-					}
-					g_room.statusText = "Room " + g_room.code + " (" + std::to_string(curP) + "/" + std::to_string(g_room.maxPlayers) + ")";
+					ReconcileHostRoomCapacityLocked(
+						maxP, curP, /*hasConfirmedMmMax=*/true, /*countRetryAttempt=*/receivedRoomReplyThisPoll, hostCapPending);
 					const bool hostSawNewGuest = (isRoomHost && prevCurP > 0u && curP > prevCurP);
 					if (hostSawNewGuest || !g_lastSentRoomMemberStateValid ||
 					    ShouldRequestRoomRosterCatchup(g_room.inRoom, g_room.localSlot, false, hostCapPending, nowMs, g_lastRoomRosterCatchupReqMs))
 					{
+						if (hostCapPending && !receivedRoomReplyThisPoll)
+						{
+							if (g_hostDesiredRoomMaxRetries >= kHostRoomCapMaxRetries)
+							{
+								g_hostDesiredRoomMaxPlayers = 0u;
+								g_hostDesiredRoomMaxRetries = 0u;
+								g_room.maxPlayers = maxP;
+								SyncHostContiguousOpenSlotsLocked(maxP);
+								hostCapPending = false;
+							}
+							else
+							{
+								++g_hostDesiredRoomMaxRetries;
+							}
+						}
 						if (g_room.localSlot >= 0)
 						{
 							g_lastRoomRosterCatchupReqMs = nowMs;
 							SendRoomMemberStateLocked(/*wantsRoster=*/true, /*force=*/true);
 						}
 					}
+					g_room.statusText = "Room " + g_room.code + " (" + std::to_string(curP) + "/" + std::to_string(g_room.maxPlayers) + ")";
 					}
 				}
 
@@ -2029,6 +2116,8 @@ namespace ForGloryOnline::CoreBackend
 				const auto& r = official.ruleset;
 				ho.starters.clear();
 				ho.stages.clear();
+				ho.omegaStages.clear();
+				ho.hasOfficialOmegaStages = true;
 				auto appendUnique = [&](uint16_t sid) {
 					if (std::find(ho.stages.begin(), ho.stages.end(), sid) == ho.stages.end())
 						ho.stages.push_back(sid);
@@ -2041,7 +2130,12 @@ namespace ForGloryOnline::CoreBackend
 				for (uint8_t cp : r.counterpicks)
 					appendUnique(cp);
 				for (uint8_t om : r.omega_stages)
+				{
 					appendUnique(om);
+					ho.omegaStages.push_back(om);
+				}
+				if (!g_room.inRoom)
+					ho.teamAttack = r.team_attack;
 			}
 
 			BrawlOnlineCore::MatchedPlayer selfP{};
@@ -2771,32 +2865,56 @@ namespace ForGloryOnline::CoreBackend
 		if (Detail::g_room.slots.size() < minSlots)
 			Detail::g_room.slots.resize(minSlots);
 		const uint8_t maxAllowed = static_cast<uint8_t>(std::min<size_t>(4u, static_cast<size_t>(wiiunet::kMaxPlayers)));
+		const bool wasOccupied = Detail::g_room.slots[static_cast<size_t>(slot0to3)].occupied;
+		if (!open && slot0to3 != Detail::g_room.localSlot)
+			Detail::g_room.slots[static_cast<size_t>(slot0to3)].occupied = false;
+
+		uint8_t minOccupiedCap = 2u;
+		uint8_t occupiedCnt = 0u;
+		uint8_t curOpenCap = 2u;
+		for (size_t i = 0u; i < Detail::g_room.slots.size(); ++i)
+		{
+			if (Detail::g_room.slots[i].occupied)
+			{
+				++occupiedCnt;
+				if (static_cast<uint8_t>(i + 1u) > minOccupiedCap)
+					minOccupiedCap = static_cast<uint8_t>(i + 1u);
+			}
+			if (Detail::g_room.slots[i].open && static_cast<uint8_t>(i + 1u) > curOpenCap)
+				curOpenCap = static_cast<uint8_t>(i + 1u);
+		}
+		if (occupiedCnt > minOccupiedCap)
+			minOccupiedCap = occupiedCnt;
+		uint8_t minFloor = std::min<uint8_t>(minOccupiedCap, maxAllowed);
+		if (Detail::g_room.teams && (minFloor % 2u) != 0u)
+			minFloor = std::min<uint8_t>(static_cast<uint8_t>(minFloor + 1u), maxAllowed);
+
+		uint8_t desiredCap = curOpenCap;
 		if (open)
 		{
 			// Opening slot K opens contiguous slots [0..K] so SM4M's contiguous max_players (2..4)
 			// matches Room CSS slot visibility cleanly (e.g. clicking P4 from 2P opens 4P directly).
-			for (int i = 0; i <= slot0to3; ++i)
-				Detail::g_room.slots[static_cast<size_t>(i)].open = true;
+			desiredCap = std::max<uint8_t>(curOpenCap, static_cast<uint8_t>(slot0to3 + 1));
+			if (Detail::g_room.teams && (desiredCap % 2u) != 0u)
+				desiredCap = std::min<uint8_t>(static_cast<uint8_t>(desiredCap + 1u), maxAllowed);
 		}
-		else
+		else if (!(wasOccupied && slot0to3 < 2))
 		{
-			Detail::g_room.slots[static_cast<size_t>(slot0to3)].open = false;
-			if (slot0to3 != Detail::g_room.localSlot)
-				Detail::g_room.slots[static_cast<size_t>(slot0to3)].occupied = false;
+			// Closing slot K shrinks contiguously to [0..K-1] without ever increasing capacity or
+			// leaving non-contiguous [T,T,F,T] slots vs mm's contiguous [0..max_players-1] contract.
+			desiredCap = std::min<uint8_t>(curOpenCap, static_cast<uint8_t>(slot0to3));
+			if (Detail::g_room.teams && (desiredCap % 2u) != 0u)
+				desiredCap = (desiredCap > 2u) ? static_cast<uint8_t>(desiredCap - 1u) : 2u;
 		}
-		uint8_t minOccupiedCap = 2u;
-		uint8_t openCnt = 0u;
-		for (size_t i = 0u; i < Detail::g_room.slots.size(); ++i)
-		{
-			if (Detail::g_room.slots[i].occupied && static_cast<uint8_t>(i + 1u) > minOccupiedCap)
-				minOccupiedCap = static_cast<uint8_t>(i + 1u);
-			if (Detail::g_room.slots[i].open)
-				++openCnt;
-		}
-		const uint8_t minFloor = std::min<uint8_t>(minOccupiedCap, maxAllowed);
-		const uint8_t desiredCap = std::clamp<uint8_t>(openCnt, minFloor, maxAllowed);
+		desiredCap = std::clamp<uint8_t>(desiredCap, minFloor, maxAllowed);
+		if (Detail::g_room.teams && (desiredCap % 2u) != 0u)
+			desiredCap = std::min<uint8_t>(static_cast<uint8_t>(desiredCap + 1u), maxAllowed);
+
+		Detail::SyncHostContiguousOpenSlotsLocked(desiredCap);
 		Detail::g_room.maxPlayers = desiredCap;
 		Detail::g_hostDesiredRoomMaxPlayers = desiredCap;
+		Detail::g_hostDesiredRoomMaxRetries = 0u;
+		Detail::g_lastRoomRosterCatchupReqMs = Detail::MonotonicNowMs();
 		Detail::SendRoomMemberStateLocked(/*wantsRoster=*/true, /*force=*/true);
 		if (Detail::g_initialized)
 			Detail::WriteGameStatusLocked(true);
@@ -2812,6 +2930,17 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_room.teams = (mode != BrawlOnlineCore::RoomTeamsMode::Ffa);
 		Detail::g_room.teamColors = (mode == BrawlOnlineCore::RoomTeamsMode::Teams || mode == BrawlOnlineCore::RoomTeamsMode::RandomTeams);
 		Detail::g_room.randomTeams = (mode == BrawlOnlineCore::RoomTeamsMode::RandomTeams || mode == BrawlOnlineCore::RoomTeamsMode::RainbowRandom);
+		if (Detail::g_room.teams && (Detail::g_room.maxPlayers % 2u) != 0u)
+		{
+			const uint8_t maxAllowed = static_cast<uint8_t>(std::min<size_t>(4u, static_cast<size_t>(wiiunet::kMaxPlayers)));
+			const uint8_t evenCap = std::min<uint8_t>(static_cast<uint8_t>(Detail::g_room.maxPlayers + 1u), maxAllowed);
+			Detail::SyncHostContiguousOpenSlotsLocked(evenCap);
+			Detail::g_room.maxPlayers = evenCap;
+			Detail::g_hostDesiredRoomMaxPlayers = evenCap;
+			Detail::g_hostDesiredRoomMaxRetries = 0u;
+			Detail::g_lastRoomRosterCatchupReqMs = Detail::MonotonicNowMs();
+			Detail::SendRoomMemberStateLocked(/*wantsRoster=*/true, /*force=*/true);
+		}
 		Detail::BroadcastRoomRulesS4rrLocked();
 		if (Detail::g_initialized)
 			Detail::WriteGameStatusLocked(true);

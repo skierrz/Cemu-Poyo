@@ -149,6 +149,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	bool DecodeRoomRoster(const uint8_t* data, size_t len, RoomRosterPacket& out) noexcept;
 
 	// ---- Pure helpers (CoreBackendMmSocket.cpp) ----
+	const char* LookupEnvExact(const char* name) noexcept;
 	const char* LookupEnv4Glory(const char* suffix) noexcept;
 	bool ParseEnvBool4Glory(const char* suffix, bool defVal) noexcept;
 	std::string TrimAscii(std::string_view raw);
@@ -427,6 +428,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 		BrawlOnlineCore::RoomRulesetSnapshot ruleset{};
 		std::string modKey; // "", "smash4", "4xm", or custom mod slug
 		std::vector<uint16_t> omegaStages;
+		std::vector<std::vector<uint8_t>> linkedStages;
 		bool handicap = false;
 		uint16_t handicapMaxPercent = 0u;
 	};
@@ -539,6 +541,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern bool g_roomReplyCountNewerThanRoster;
 	extern uint64_t g_lastRoomRosterCatchupReqMs;
 	extern uint8_t g_hostDesiredRoomMaxPlayers;
+	extern uint8_t g_hostDesiredRoomMaxRetries;
 	extern uint64_t g_lastNotEnoughPlayersLogMs;
 	extern uint64_t g_ipcPollCounter;
 	extern uint64_t g_lastIpcPollMs;

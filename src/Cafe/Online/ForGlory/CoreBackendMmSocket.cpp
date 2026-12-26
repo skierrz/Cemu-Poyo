@@ -65,7 +65,7 @@ namespace ForGloryOnline::CoreBackend
 			return false;
 		}
 
-		static const char* LookupEnvExact(const char* name) noexcept
+		const char* LookupEnvExact(const char* name) noexcept
 		{
 			if (!name || !name[0])
 				return nullptr;

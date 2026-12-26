@@ -1353,7 +1353,7 @@ namespace Smash4Online
 						? (ss.isStriking ? "X: Strike Starter" : (ss.type == BrawlOnlineCore::StageStepType::Ban ? "X: Ban Stage" : "A: Pick Stage"))
 						: "Waiting for opponent...";
 					if (out.inRoomMode && ss.myTurn && !ss.isStriking && ss.type == BrawlOnlineCore::StageStepType::Pick &&
-					    ss.alternateStages && !ss.omegaStages.empty())
+					    ss.alternateStages)
 						out.sssLegendText += "  |  Y: Omega";
 				}
 			}

@@ -15,6 +15,7 @@
 
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
 #include "Cafe/Online/ForGlory/ForGloryChatCrypto.h"
+#include "Cafe/Online/ForGlory/ForGloryOnline.h"
 
 #include <atomic>
 #include <chrono>
@@ -77,7 +78,7 @@ namespace ForGloryOnline
 		               std::string uid,
 		               std::string playKey,
 		               std::string baseUrl,
-		               std::string appVersion = "0.3.11",
+		               std::string appVersion = kDefaultClientVersion,
 		               bool startTransport = true);
 
 		// Stop background transport threads cleanly and wipe sensitive in-memory group keys.
