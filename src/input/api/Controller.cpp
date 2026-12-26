@@ -20,7 +20,7 @@ inline void apply_axis_button(ControllerButtonState& buttons, const glm::vec2& a
 		buttons.SetButtonState(flag + 1, true);
 }
 
-const ControllerState& ControllerBase::update_state()
+ControllerState ControllerBase::update_state()
 {
 	ControllerState prev_state{};
 	ControllerState next_state{};
@@ -50,7 +50,7 @@ const ControllerState& ControllerBase::update_state()
 	}
 
 	WindowSystem::CaptureInput(next_state, prev_state);
-	return m_last_state;
+	return next_state;
 }
 
 void ControllerBase::apply_axis_setting(glm::vec2& axis, const glm::vec2& default_value,

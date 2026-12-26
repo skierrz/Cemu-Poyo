@@ -13,6 +13,7 @@
 
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
+#include "smash4_online/ruleset_json.h"
 #include "smash4_online/spectate_stream.h"
 #include "smash4_online/wave1_policy.h"
 
@@ -318,7 +319,7 @@ namespace ForGloryOnline::CoreBackend
 	void ReplayGetStats(bool& recording, std::string& lastPath, uint32_t& framesRecorded, uint32_t& spectateChunks);
 
 	// ---- Zero-in-match-cost 1-shot post-match telemetry (POST /v1/matches/telemetry) ----
-	inline constexpr const char* kDefaultClientVersion = "0.3.9-cemu-poyo";
+	inline constexpr const char* kDefaultClientVersion = "0.3.15-cemu-poyo";
 	inline constexpr size_t kMatchTelemetryMaxJsonBytes = 8192u;
 
 	struct MatchTelemetryPayload
@@ -361,7 +362,19 @@ namespace ForGloryOnline::CoreBackend
 	std::string NormalizeMatchTelemetryRoute(std::string_view raw);
 	std::string NormalizeMatchTelemetryEndReason(std::string_view raw);
 	std::string ResolveMatchTelemetryClientVersion(const char* envOverride = nullptr);
+	std::string BuildHttpUserAgent(const char* envOverride = nullptr);
+	std::wstring BuildHttpUserAgentWide(const char* envOverride = nullptr);
 	std::string BuildMatchTelemetryMatchId(std::string_view baseMatchId, uint32_t gameNumber, uint64_t matchSeed);
+
+	// ---- Backend-driven Official Rulesets (GET /v1/rulesets/official + ETag + rev refresh) ----
+	void RefreshOfficialRulesetsAsync(bool force = false);
+	uint64_t GetOfficialRulesetsRevision();
+	std::string ResolveActiveOfficialGameSlug();
+	smash4_online::OfficialModeRulesetEntry GetOfficialModeRuleset(
+		std::string_view gameSlug,
+		smash4_online::OfficialPlayMode mode);
+	bool ApplyOfficialRulesetsJsonForTest(std::string_view json, std::string_view etag = {});
+	void ResetOfficialRulesetsToDefaultForTest();
 	std::string BuildMatchTelemetryJson(const MatchTelemetryPayload& payload);
 
 	using MatchTelemetryTestSinkFn = std::function<void(

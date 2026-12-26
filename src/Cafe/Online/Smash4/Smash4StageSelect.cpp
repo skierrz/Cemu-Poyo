@@ -1,6 +1,7 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #include "smash4_online/plugins/mod_ruleset_plugin.h"
 #endif
@@ -1177,37 +1178,80 @@ namespace Smash4Online
 			const std::vector<uint16_t>& counterpicksArg)
 		{
 			using namespace smash4_online::stage_strike;
-			const std::vector<uint16_t>& effStarters =
-				!startersArg.empty() ? startersArg : (inRoom ? rr.starters : startersArg);
-			const std::vector<uint16_t>& effCps =
-				!counterpicksArg.empty() ? counterpicksArg : (inRoom ? rr.counterpicks : counterpicksArg);
+			const std::string gameSlug = ForGloryOnline::CoreBackend::ResolveActiveOfficialGameSlug();
+			const auto officialMode = setup.teamBattle
+				? smash4_online::OfficialPlayMode::kDoubles2v2
+				: (setup.rankedMode
+					? smash4_online::OfficialPlayMode::kRanked1v1
+					: smash4_online::OfficialPlayMode::kUnranked1v1);
+			const auto official = ForGloryOnline::CoreBackend::GetOfficialModeRuleset(gameSlug, officialMode);
+			const auto& offRuleset = official.ruleset;
+
+			std::vector<uint16_t> effStarters = startersArg;
+			if (effStarters.empty())
+			{
+				if (inRoom)
+					effStarters = rr.starters;
+				else
+				{
+					effStarters.reserve(offRuleset.starters.size());
+					for (uint8_t s : offRuleset.starters)
+						effStarters.push_back(s);
+				}
+			}
+			std::vector<uint16_t> effCps = counterpicksArg;
+			if (effCps.empty())
+			{
+				if (inRoom)
+					effCps = rr.counterpicks;
+				else
+				{
+					effCps.reserve(offRuleset.counterpicks.size());
+					for (uint8_t c : offRuleset.counterpicks)
+						effCps.push_back(c);
+				}
+			}
 
 			if (effStarters.empty() && effCps.empty())
 			{
-				auto cfg = ForGloryOnline::Extensions::IsModRulesetOverlayActive()
-					? RankedStageRulesetConfig::default_4xm_182_competitive()
-					: RankedStageRulesetConfig::default_smash4_competitive();
+				auto cfg = offRuleset.to_ranked_stage_ruleset_config(inRoom ? 1 : -1);
 				cfg.allow_omega_fd_alias = (!setup.rankedMode) && ss.alternateStages;
 				return cfg;
 			}
 
 			auto isOmegaEntry = [&](uint16_t sid) -> bool {
-				return std::find(ss.omegaStages.begin(), ss.omegaStages.end(),
-				                 static_cast<uint8_t>(sid & 0xFFu)) != ss.omegaStages.end();
+				const uint8_t s8 = static_cast<uint8_t>(sid & 0xFFu);
+				if (std::find(ss.omegaStages.begin(), ss.omegaStages.end(), s8) != ss.omegaStages.end())
+					return true;
+				return std::find(offRuleset.omega_stages.begin(), offRuleset.omega_stages.end(), s8) !=
+				       offRuleset.omega_stages.end();
 			};
 
 			RankedStageRulesetConfig cfg{};
 			cfg.stage_pool_id = inRoom ? 1 : -1;
-			cfg.ban_count = inRoom ? rr.bans : (ForGloryOnline::Extensions::IsModRulesetOverlayActive() ? 3u : 2u);
+			cfg.ban_count = inRoom ? rr.bans : offRuleset.bans;
 			cfg.dsr_mode = inRoom
 				? (rr.dsr ? StrikeDsrMode::kModified : StrikeDsrMode::kNone)
-				: (ForGloryOnline::Extensions::IsModRulesetOverlayActive() ? StrikeDsrMode::kFull : StrikeDsrMode::kModified);
+				: offRuleset.effective_dsr_mode();
+			cfg.linked_stages.clear();
+			for (const auto& grp : offRuleset.linked_stages)
+			{
+				if (grp.size() < 2u)
+					continue;
+				std::vector<uint16_t> g16;
+				g16.reserve(grp.size());
+				for (uint8_t sid : grp)
+					g16.push_back(sid);
+				cfg.linked_stages.push_back(std::move(g16));
+			}
 			// Owner-locked policy: Ranked NEVER allows dynamic Omega toggling; Rooms allow Y-toggle
 			// on Pick ONLY when alternateStages is enabled.
 			cfg.allow_omega_fd_alias = (!setup.rankedMode) && ss.alternateStages;
 			cfg.require_post_pick_char_counterpick = false;
 			if (inRoom && rr.stageChoice == 2u && !rr.strikes.empty())
 				cfg.strike_pattern = rr.strikes;
+			else if (!offRuleset.strikes.empty())
+				cfg.strike_pattern = offRuleset.strikes;
 
 			auto pushStage = [&](uint16_t sid, bool isStarter) {
 				RankedStageEntry e{};
@@ -1228,6 +1272,15 @@ namespace Smash4Online
 					[&](const RankedStageEntry& e) { return e.stage_id == c && e.is_omega == isOmegaEntry(c); });
 				if (!dup)
 					pushStage(c, false);
+			}
+			for (uint8_t om : offRuleset.omega_stages)
+			{
+				if (inRoom)
+					break;
+				const bool dup = std::any_of(cfg.stages.begin(), cfg.stages.end(),
+					[&](const RankedStageEntry& e) { return e.stage_id == om && e.is_omega; });
+				if (!dup)
+					pushStage(om, false);
 			}
 			return cfg;
 		}
@@ -1513,10 +1566,59 @@ namespace Smash4Online
 			{
 				if (isDoublesMatch)
 				{
-					const bool is4xm = Is4xmSssCompactHeader();
-					BrawlOnlineCore::StageSetupBeginCustom(
-						localPort, 3u, starters, counterpicks,
-						{ 1u, 2u, 1u }, is4xm ? 3u : 2u, true, false, is4xm, false, true);
+#if defined(ENABLE_4GLORY_PLUGIN)
+					if (IsForGloryMode())
+					{
+						const auto official = ForGloryOnline::CoreBackend::GetOfficialModeRuleset(
+							ForGloryOnline::CoreBackend::ResolveActiveOfficialGameSlug(),
+							smash4_online::OfficialPlayMode::kDoubles2v2);
+						const auto& r = official.ruleset;
+						std::vector<uint16_t> effS = starters;
+						if (effS.empty())
+						{
+							effS.reserve(r.starters.size());
+							for (uint8_t sid : r.starters)
+								effS.push_back(sid);
+						}
+						std::vector<uint16_t> effCp = counterpicks;
+						if (effCp.empty())
+						{
+							auto pushUnique = [&](uint16_t sid) {
+								if (std::find(effCp.begin(), effCp.end(), sid) == effCp.end())
+									effCp.push_back(sid);
+							};
+							for (uint8_t sid : r.starters)
+								pushUnique(sid);
+							for (uint8_t sid : r.counterpicks)
+								pushUnique(sid);
+							for (uint8_t sid : r.omega_stages)
+								pushUnique(sid);
+						}
+						const std::vector<uint8_t> effStrikes = !r.strikes.empty()
+							? r.strikes
+							: std::vector<uint8_t>{ 1u, 2u, 1u };
+						const bool altStages = (r.game != "smash4" && !r.omega_stages.empty());
+						BrawlOnlineCore::StageSetupBeginCustom(
+							localPort,
+							r.best_of > 0u ? r.best_of : 3u,
+							effS,
+							effCp,
+							effStrikes,
+							r.bans,
+							r.effective_dsr_mode() != smash4_online::stage_strike::StrikeDsrMode::kNone,
+							false,
+							altStages,
+							false,
+							true);
+					}
+					else
+#endif
+					{
+						const bool is4xm = Is4xmSssCompactHeader();
+						BrawlOnlineCore::StageSetupBeginCustom(
+							localPort, 3u, starters, counterpicks,
+							{ 1u, 2u, 1u }, is4xm ? 3u : 1u, true, false, is4xm, false, true);
+					}
 				}
 				else
 				{

@@ -2,6 +2,7 @@
 #include "Cafe/Online/Smash4/Smash4Theme.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #include "smash4_online/nametag_filter.h"
 #endif
@@ -350,6 +351,26 @@ namespace Smash4Online::Detail
 			modOverlayActive = ForGloryOnline::Extensions::IsModRulesetOverlayActive();
 			ForGloryOnline::Extensions::GetDefaultOnlineRules(
 				modStocks, modMins, cfg.teamAttack, cfg.pauseNormal);
+			const auto officialMode = (mode == BrawlOnlineCore::SearchMode::Twos)
+				? smash4_online::OfficialPlayMode::kDoubles2v2
+				: (mode == BrawlOnlineCore::SearchMode::Unranked
+					? smash4_online::OfficialPlayMode::kUnranked1v1
+					: (mode == BrawlOnlineCore::SearchMode::Direct
+						? smash4_online::OfficialPlayMode::kDirect1v1
+						: smash4_online::OfficialPlayMode::kRanked1v1));
+			const auto official = ForGloryOnline::CoreBackend::GetOfficialModeRuleset(
+				ForGloryOnline::CoreBackend::ResolveActiveOfficialGameSlug(), officialMode);
+			if (mode == BrawlOnlineCore::SearchMode::Ranked ||
+			    mode == BrawlOnlineCore::SearchMode::Unranked ||
+			    mode == BrawlOnlineCore::SearchMode::Direct ||
+			    mode == BrawlOnlineCore::SearchMode::Twos)
+			{
+				const auto& r = official.ruleset;
+				cfg.stocks = (r.stocks >= 1u && r.stocks <= 99u) ? r.stocks : cfg.stocks;
+				cfg.timeMinutes = (r.time_minutes <= 99u) ? r.time_minutes : cfg.timeMinutes;
+				cfg.teamAttack = r.team_attack;
+				return cfg;
+			}
 		}
 #endif
 		ResolveDefaultOnlineModeRules(mode, modOverlayActive, modStocks, modMins, cfg.stocks, cfg.timeMinutes);

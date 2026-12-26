@@ -15,11 +15,13 @@ struct ControllerButtonState
 	ControllerButtonState() = default;
 	ControllerButtonState(const ControllerButtonState& other)
 	{
+		std::lock_guard _l(other.m_spinlock);
 		this->m_pressedButtons = other.m_pressedButtons;
 	}
 
 	ControllerButtonState(ControllerButtonState&& other)
 	{
+		std::lock_guard _l(other.m_spinlock);
 		this->m_pressedButtons = std::move(other.m_pressedButtons);
 	}
 

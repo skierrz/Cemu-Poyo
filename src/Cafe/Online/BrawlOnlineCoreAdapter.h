@@ -85,6 +85,8 @@ namespace BrawlOnlineCore
 		std::vector<MatchedPlayer> players;
 		std::vector<uint16_t> starters;
 		std::vector<uint16_t> stages;
+		std::string region;
+		uint32_t officialRulesetRev = 0u;
 	};
 
 	struct SearchStatus
@@ -335,6 +337,8 @@ namespace BrawlOnlineCore
 		bool freePickAllStages = false;
 		bool isDoubles = false;
 		std::vector<uint8_t> omegaStages;
+		std::vector<std::vector<uint8_t>> linkedStages;
+		uint8_t dsrMode = 1u; // 0=None, 1=Modified(mDSR), 2=Full
 		uint16_t decidedStage = 0xFFFF;
 		std::string text;
 		uint32_t game = 0;

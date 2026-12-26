@@ -72,6 +72,7 @@ namespace Smash4Online::Detail
 		const bool hasAudioTel = Smash4AudioRollback::GetLastMatchTelemetry(audioTel);
 
 		std::string baseMatchId;
+		std::string handoverRegion;
 		uint32_t gameNum = 1u;
 		uint64_t matchSeed = 0u;
 		bool rankedMode = false;
@@ -87,6 +88,7 @@ namespace Smash4Online::Detail
 		{
 			std::lock_guard lk(g_mtx);
 			baseMatchId = g_activeHandover.matchId;
+			handoverRegion = g_activeHandover.region;
 			gameNum = std::max<uint32_t>(1u, g_activeGameNumber);
 			matchSeed = g_activeSetup.matchSeed;
 			rankedMode = g_activeSetup.rankedMode;
@@ -114,7 +116,10 @@ namespace Smash4Online::Detail
 		p.mode = ResolveMatchTelemetryMode(rankedMode, inRoom, inTwos, searchMode, teamBattle, activePlayers);
 		p.modHash = ForGloryOnline::CoreBackend::FormatMatchTelemetryModHash(
 			ForGloryOnline::CoreBackend::GetActiveManifestSha256());
-		p.region = ForGloryOnline::CoreBackend::GetConfiguredRegion();
+		const bool hasMatchedRegion = !handoverRegion.empty() && handoverRegion != "auto";
+		p.region = hasMatchedRegion
+			? ForGloryOnline::CoreBackend::SanitizeMatchTelemetryRegion(handoverRegion)
+			: ForGloryOnline::CoreBackend::GetConfiguredRegion();
 		p.clientVersion = ForGloryOnline::CoreBackend::ResolveMatchTelemetryClientVersion();
 
 		p.route = ForGloryOnline::CoreBackend::NormalizeMatchTelemetryRoute(netHud.route);
@@ -3240,7 +3245,7 @@ namespace Smash4Online
 				uint64_t searchElapsedMs = 0ull;
 				{
 					std::lock_guard lk(g_mtx);
-					deferredPendingNow = g_deferredQueue.pending;
+					deferredPendingNow = g_deferredQueue.IsPending();
 					if (g_searchStartedAt.time_since_epoch().count() > 0)
 					{
 						searchElapsedMs = static_cast<uint64_t>(

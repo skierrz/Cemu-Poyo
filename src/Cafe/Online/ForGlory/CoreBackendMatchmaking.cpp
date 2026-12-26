@@ -28,6 +28,7 @@ namespace ForGloryOnline::CoreBackend
 		bool g_mmHostExplicit = false;
 		bool g_mmPortExplicit = false;
 		std::string g_accountsUrl = kDefaultAccountsUrl;
+		bool g_accountsUrlExplicit = false;
 		std::string g_region = kDefaultRegion;
 		std::string g_relayHostOverride;
 		uint16_t g_relayPortOverride = 0u;
@@ -486,7 +487,7 @@ namespace ForGloryOnline::CoreBackend
 				return;
 
 			std::array<uint8_t, kMmPresenceHeartbeatWireBytes> wire{};
-			if (!EncodePresenceHeartbeat(g_clientId, curState, 0u, g_activeManifestSha256,
+			if (!EncodePresenceHeartbeat(g_clientId, curState, smash4_online::kMmPresenceFlagRulesetRev, g_activeManifestSha256,
 			                             g_userIdentity.uuid, g_userIdentity.play_key, wire))
 			{
 				return;
@@ -972,7 +973,10 @@ namespace ForGloryOnline::CoreBackend
 					}
 				}
 				if (const std::string acc = getStr("accountsUrl"); !acc.empty())
+				{
 					g_accountsUrl = acc;
+					g_accountsUrlExplicit = true;
+				}
 				if (const std::string reg = getStr("region"); !reg.empty())
 					g_region = reg;
 			}
@@ -1917,6 +1921,8 @@ namespace ForGloryOnline::CoreBackend
 					g_storedAssignment = g_mmClient.match_assignment();
 					g_hasStoredAssignment = true;
 					g_handoverConsumed = false;
+					if (g_storedAssignment.official_ruleset_rev != 0u)
+						MaybeRefreshOfficialRulesetsForRevLocked(g_storedAssignment.official_ruleset_rev);
 					smash4_online::MatchHandoverBuildOptions opts{};
 					opts.force_relay_only = g_relayOnly;
 					opts.gameplay_only = true;
@@ -1979,6 +1985,8 @@ namespace ForGloryOnline::CoreBackend
 			BrawlOnlineCore::MatchHandover ho{};
 			ho.matchId = !ma.canonical_match_id.empty() ? ma.canonical_match_id : std::to_string(ma.match_id);
 			ho.mode = QueueModeToSearchMode(ma.queue_mode);
+			ho.region = ma.region;
+			ho.officialRulesetRev = ma.official_ruleset_rev;
 			ho.localSlot = static_cast<int>(ma.local_slot);
 			ho.isHost = (ma.local_slot == 0u);
 			ho.localPort = (g_sharedMmGameplayPort != 0u) ? g_sharedMmGameplayPort : g_portRes.Port();
@@ -2009,15 +2017,31 @@ namespace ForGloryOnline::CoreBackend
 					}
 				}
 			}
-			if (ActiveModRulesetKeyLocked() == "4xm")
 			{
-				ho.starters = { 1u, 19u, 22u, 30u, 29u };
-				ho.stages = { 1u, 19u, 22u, 30u, 29u, 3u, 41u, 10u, 21u, 54u };
-			}
-			else
-			{
-				ho.starters = { 1u, 2u, 20u, 29u, 30u };
-				ho.stages = { 1u, 2u, 20u, 29u, 30u, 39u, 48u };
+				const auto officialMode = (ho.teamBattle || ho.mode == BrawlOnlineCore::SearchMode::Twos)
+					? smash4_online::OfficialPlayMode::kDoubles2v2
+					: (ho.mode == BrawlOnlineCore::SearchMode::Unranked
+						? smash4_online::OfficialPlayMode::kUnranked1v1
+						: (ho.mode == BrawlOnlineCore::SearchMode::Direct
+							? smash4_online::OfficialPlayMode::kDirect1v1
+							: smash4_online::OfficialPlayMode::kRanked1v1));
+				const auto official = GetOfficialModeRulesetLocked(ActiveModRulesetKeyLocked(), officialMode);
+				const auto& r = official.ruleset;
+				ho.starters.clear();
+				ho.stages.clear();
+				auto appendUnique = [&](uint16_t sid) {
+					if (std::find(ho.stages.begin(), ho.stages.end(), sid) == ho.stages.end())
+						ho.stages.push_back(sid);
+				};
+				for (uint8_t s : r.starters)
+				{
+					ho.starters.push_back(s);
+					appendUnique(s);
+				}
+				for (uint8_t cp : r.counterpicks)
+					appendUnique(cp);
+				for (uint8_t om : r.omega_stages)
+					appendUnique(om);
 			}
 
 			BrawlOnlineCore::MatchedPlayer selfP{};
@@ -2133,6 +2157,7 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_mmPort = Detail::kDefaultMmPort;
 		Detail::g_mmHostExplicit = false;
 		Detail::g_mmPortExplicit = false;
+		Detail::g_accountsUrlExplicit = !accountsUrl.empty();
 		Detail::g_accountsUrl = accountsUrl.empty() ? std::string(Detail::kDefaultAccountsUrl) : accountsUrl;
 		Detail::g_region = Detail::kDefaultRegion;
 		Detail::g_relayOnly = Detail::ParseEnvBool4Glory("RELAY_ONLY", false);
@@ -2305,9 +2330,11 @@ namespace ForGloryOnline::CoreBackend
 		const std::filesystem::path chatOnlineDir = Detail::g_onlineDir;
 		const std::string chatUid = Detail::g_userIdentity.uid_str;
 		const std::string chatPlayKey = Detail::g_userIdentity.play_key;
+		const std::string clientVer = ResolveMatchTelemetryClientVersion();
 		lk.unlock();
 		ForGloryOnline::GlobalChatClient().Configure(
-			chatOnlineDir, chatUid, chatPlayKey, chatBaseUrl, "0.3.11", startChatTransport);
+			chatOnlineDir, chatUid, chatPlayKey, chatBaseUrl, clientVer, startChatTransport);
+		RefreshOfficialRulesetsAsync(/*force=*/false);
 	}
 
 	void Shutdown()

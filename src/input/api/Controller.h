@@ -102,8 +102,12 @@ public:
 	virtual bool has_low_battery() { return false; }
 
 	const ControllerState& calibrate();
-	const ControllerState& update_state();
-	const ControllerState& get_state() const { return m_last_state; }
+	ControllerState update_state();
+	ControllerState get_state() const
+	{
+		std::scoped_lock state_lock(m_state_mutex);
+		return ControllerState(m_last_state);
+	}
 	const ControllerState& get_default_state();
 	virtual ControllerState raw_state() = 0;
 

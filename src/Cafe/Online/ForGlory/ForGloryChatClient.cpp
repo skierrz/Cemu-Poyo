@@ -1503,6 +1503,37 @@ void ChatClient::StopTransport()
 		m_outboxThread.join();
 }
 
+#ifdef _WIN32
+namespace
+{
+	std::wstring BuildChatHttpUserAgentWide(std::string_view configuredVersion)
+	{
+		std::string raw(configuredVersion);
+		if (raw.empty())
+		{
+			if (const char* envVer = std::getenv("FORGLORY_CLIENT_VERSION"); envVer && envVer[0] != '\0')
+				raw = envVer;
+		}
+		std::wstring ua = L"4Glory/";
+		size_t appended = 0u;
+		for (unsigned char c : raw)
+		{
+			if (appended >= 64u)
+				break;
+			if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			    c == '.' || c == '-' || c == '_' || c == '+')
+			{
+				ua.push_back(static_cast<wchar_t>(c));
+				++appended;
+			}
+		}
+		if (appended == 0u)
+			ua += L"0.3.15-cemu-poyo";
+		return ua;
+	}
+} // namespace
+#endif
+
 bool ChatClient::PostChatCommandSync(const std::string& baseUrl, const std::string& connToken, const std::string& bodyJson)
 {
 #ifdef _WIN32
@@ -1512,7 +1543,13 @@ bool ChatClient::PostChatCommandSync(const std::string& baseUrl, const std::stri
 	if (!parsed)
 		return false;
 
-	HINTERNET hSession = ::WinHttpOpen(L"4Glory/0.3.11", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+	std::string clientVer;
+	{
+		std::lock_guard lk(m_mtx);
+		clientVer = m_appVersion;
+	}
+	const std::wstring ua = BuildChatHttpUserAgentWide(clientVer);
+	HINTERNET hSession = ::WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
 		WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
 	if (!hSession)
 		return false;
@@ -1609,18 +1646,21 @@ void ChatClient::StreamThreadMain()
 	while (!m_stopRequested.load(std::memory_order_acquire))
 	{
 		std::string baseUrl;
+		std::string clientVer;
 		std::string helloJson;
 		ScopedStringWiper helloWiper{ helloJson };
 		{
 			std::lock_guard lk(m_mtx);
 			baseUrl = m_baseUrl;
+			clientVer = m_appVersion;
 		}
 		helloJson = BuildHelloJson();
 		const auto parsed = CrackAllowedUrl(baseUrl + "/v1/chat/stream");
 		if (!parsed || helloJson.empty() || helloJson.size() > kMaxPacketBytes)
 			break;
 
-		HINTERNET hSession = ::WinHttpOpen(L"4Glory/0.3.11", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+		const std::wstring ua = BuildChatHttpUserAgentWide(clientVer);
+		HINTERNET hSession = ::WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
 			WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
 		HINTERNET hConnect = hSession ? ::WinHttpConnect(hSession, parsed->host.c_str(), parsed->port, 0) : nullptr;
 		const DWORD reqFlags = parsed->isHttps ? WINHTTP_FLAG_SECURE : 0u;

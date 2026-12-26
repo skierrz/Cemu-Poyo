@@ -202,7 +202,7 @@ namespace ForGloryOnline
 		std::string m_localUid;
 		std::string m_playKey;
 		std::string m_baseUrl;
-		std::string m_appVersion = "0.3.11";
+		std::string m_appVersion = "0.3.15-cemu-poyo";
 		std::string m_connToken;
 		bool m_streamReady = false;
 

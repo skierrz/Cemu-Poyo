@@ -1596,8 +1596,8 @@ namespace Smash4AudioRollback
 				return false;
 			if (obj == bankObj)
 				return true;
-			if (const auto it = m_objToBank.find(obj); it != m_objToBank.end() && it->second == bankObj)
-				return true;
+			if (const auto it = m_objToBank.find(obj); it != m_objToBank.end())
+				return it->second == bankObj;
 			if (isBgmBank && IsKnownBgmObjLocked(obj))
 				return true;
 			if (base && InHeapLocked(obj, V304::kNusSoundObjBankRefOff + 4u) &&

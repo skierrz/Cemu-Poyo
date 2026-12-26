@@ -319,7 +319,7 @@ std::string WindowSystem::GetKeyCodeName(uint32 button)
 
 bool WindowSystem::InputConfigWindowHasFocus()
 {
-	return g_inputConfigWindowHasFocus;
+	return g_inputConfigWindowHasFocus.load(std::memory_order_acquire);
 }
 
 void WindowSystem::NotifyGameLoaded()

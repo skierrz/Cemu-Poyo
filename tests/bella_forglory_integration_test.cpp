@@ -3632,8 +3632,9 @@ namespace
 			}
 		}
 
-		// 18f. #950: CoreBackendFeatures::StageSetupBegin gives Vanilla 2 bans + alternateStages=false,
-		//      and 4xM Ranked 3 bans + alternateStages=true + omegaStages={3, 41, 10}.
+		// 18f. #950 + 0.3.15 Official Rulesets: CoreBackendFeatures::StageSetupBegin gives Vanilla
+		//      1 ban + linked clauses (BF<->DL64, FD<->{43,31,49}) + mDSR + alternateStages=false,
+		//      and 4xM Ranked 3 bans + Full DSR + alternateStages=true + omegaStages={3, 41, 10}.
 		{
 			const fs::path tmpDir = fs::temp_directory_path() / "forglory_suite18_ranked_stage";
 			std::error_code ec;
@@ -3645,13 +3646,25 @@ namespace
 			ForGloryOnline::CoreBackend::SetActiveManifestSha256(
 				smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
 			_putenv_s("FORGLORY_MOD_KEY", "");
-			BrawlOnlineCore::StageSetupBegin(0, { 1u, 2u, 20u, 29u, 30u }, { 1u, 2u, 20u, 29u, 30u, 39u, 48u });
+			BrawlOnlineCore::StageSetupBegin(0, {}, {});
 			const auto vanView = BrawlOnlineCore::StageSetupCurrent();
 			BFG_CHECK(vanView.active);
 			BFG_CHECK(!vanView.alternateStages);
+			BFG_CHECK(vanView.linkedStages.size() == 2u);
+			BFG_CHECK(vanView.dsrMode == static_cast<uint8_t>(smash4_online::stage_strike::StrikeDsrMode::kModified));
 			BrawlOnlineCore::StageSetupOnGameResult(0u, 1u);
 			const auto vanG2 = BrawlOnlineCore::StageSetupCurrent();
-			BFG_CHECK(vanG2.active && vanG2.type == BrawlOnlineCore::StageStepType::Ban && vanG2.count == 2u);
+			BFG_CHECK(vanG2.active && vanG2.type == BrawlOnlineCore::StageStepType::Ban && vanG2.count == 1u);
+			// Banning FD (2) MUST also lock Omega Wily (43), Omega Palutena (31), and Omega Suzaku (49)!
+			BFG_CHECK(BrawlOnlineCore::StageSetupAct(2u));
+			const auto vanAfterBan = BrawlOnlineCore::StageSetupCurrent();
+			BFG_CHECK(vanAfterBan.type == BrawlOnlineCore::StageStepType::Pick);
+			auto isSel = [&](uint8_t sid) {
+				return std::find(vanAfterBan.selectable.begin(), vanAfterBan.selectable.end(), sid) != vanAfterBan.selectable.end();
+			};
+			BFG_CHECK(!isSel(2u) && !isSel(43u) && !isSel(31u) && !isSel(49u));
+			// Winner (P0) won Game 1 on BF (1) -> Loser (P1) has NOT won on BF, so BF & DL64 remain selectable!
+			BFG_CHECK(isSel(1u) && isSel(48u));
 			BrawlOnlineCore::StageSetupEnd();
 
 			ForGloryOnline::CoreBackend::SetActiveManifestSha256(
@@ -3662,6 +3675,7 @@ namespace
 			BFG_CHECK(fourxmView.alternateStages);
 			BFG_CHECK(fourxmView.omegaStages.size() == 3u);
 			BFG_CHECK(fourxmView.omegaStages[0] == 3u && fourxmView.omegaStages[1] == 41u && fourxmView.omegaStages[2] == 10u);
+			BFG_CHECK(fourxmView.dsrMode == static_cast<uint8_t>(smash4_online::stage_strike::StrikeDsrMode::kFull));
 			BrawlOnlineCore::StageSetupOnGameResult(0u, 1u);
 			const auto fourxmG2 = BrawlOnlineCore::StageSetupCurrent();
 			BFG_CHECK(fourxmG2.active && fourxmG2.type == BrawlOnlineCore::StageStepType::Ban && fourxmG2.count == 3u);
@@ -11410,6 +11424,238 @@ namespace
 
 		std::printf("  [PASS] Suite 50: #152/#153 Room 2P->3P->4P Capacity Wire Sync & #170 Ranked Stage Ban Isolation\n");
 	}
+
+	void TestV0315OfficialRulesetsLinkedMdsrTelemetryUaAndCapBits()
+	{
+		// 1. Dynamic User-Agent & bumped default client version (zero hardcoded 0.2.1 / 0.3.11)
+		{
+			BFG_CHECK(std::string(ForGloryOnline::CoreBackend::kDefaultClientVersion) == "0.3.15-cemu-poyo");
+			BFG_CHECK(ForGloryOnline::CoreBackend::BuildHttpUserAgent("0.3.15-cemu-poyo") == "4Glory/0.3.15-cemu-poyo");
+			BFG_CHECK(ForGloryOnline::CoreBackend::BuildHttpUserAgentWide("0.3.15-cemu-poyo") == L"4Glory/0.3.15-cemu-poyo");
+			BFG_CHECK(ForGloryOnline::CoreBackend::BuildHttpUserAgent("0.3.16-beta.1") == "4Glory/0.3.16-beta.1");
+		}
+
+		// 2. Backend-driven Official Rulesets bundle consumption, linked clauses, and mDSR
+		{
+			ForGloryOnline::CoreBackend::ResetOfficialRulesetsToDefaultForTest();
+			const auto vanSingles = ForGloryOnline::CoreBackend::GetOfficialModeRuleset(
+				"vanilla", smash4_online::OfficialPlayMode::kRanked1v1);
+			const auto vanDoubles = ForGloryOnline::CoreBackend::GetOfficialModeRuleset(
+				"vanilla", smash4_online::OfficialPlayMode::kDoubles2v2);
+			const auto fourxmSingles = ForGloryOnline::CoreBackend::GetOfficialModeRuleset(
+				"4xm", smash4_online::OfficialPlayMode::kRanked1v1);
+			BFG_CHECK(vanSingles.ruleset.stocks == 2u && vanSingles.ruleset.time_minutes == 6u && vanSingles.ruleset.bans == 1u);
+			BFG_CHECK(vanDoubles.ruleset.stocks == 3u && vanDoubles.ruleset.time_minutes == 8u && vanDoubles.ruleset.bans == 1u);
+			BFG_CHECK(vanSingles.ruleset.effective_dsr_mode() == smash4_online::stage_strike::StrikeDsrMode::kModified);
+			BFG_CHECK(vanSingles.ruleset.linked_stages.size() == 2u);
+			BFG_CHECK(fourxmSingles.ruleset.stocks == 4u && fourxmSingles.ruleset.time_minutes == 8u && fourxmSingles.ruleset.bans == 3u);
+			BFG_CHECK(fourxmSingles.ruleset.effective_dsr_mode() == smash4_online::stage_strike::StrikeDsrMode::kFull);
+
+			// Live JSON update from GET /v1/rulesets/official updates revision & mode settings dynamically!
+			const std::string liveJson = R"json({
+				"schemaVersion": 1,
+				"revision": 7,
+				"bundleHash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+				"generatedAt": "2026-12-26T00:00:00Z",
+				"games": {
+					"smash4": {
+						"ranked_1v1": {
+							"game": "smash4",
+							"mode": "ranked_1v1",
+							"queueMode": "ranked",
+							"version": 2,
+							"hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+							"isDefault": false,
+							"game1CharPick": "blind",
+							"ruleset": {
+								"format": 1,
+								"name": "Smash 4 Ranked Live",
+								"game": "smash4",
+								"rules": { "style": "stock", "stocks": 3, "timeMinutes": 7, "damageRatio": 1.0, "teamAttack": true, "pause": false, "customFighters": false, "itemFrequency": 0, "hazards": false },
+								"stages": { "starters": [1, 2, 30, 29, 20], "counterpicks": [48, 43, 31, 49], "omegaStages": [43, 31, 49], "linkedStages": [[1, 48], [2, 43, 31, 49]] },
+								"bestOf": 5,
+								"stageChoice": "strike",
+								"strikes": [1, 2, 1],
+								"bans": 2,
+								"dsr": true,
+								"dsrMode": "mdsr"
+							}
+						},
+						"doubles_2v2": {
+							"game": "smash4",
+							"mode": "doubles_2v2",
+							"queueMode": "for_glory_team",
+							"version": 3,
+							"hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+							"isDefault": false,
+							"game1CharPick": "blind",
+							"ruleset": {
+								"format": 1,
+								"name": "Smash 4 2v2 Live",
+								"game": "smash4",
+								"rules": { "style": "stock", "stocks": 2, "timeMinutes": 6, "damageRatio": 1.0, "teamAttack": true, "pause": false, "customFighters": false, "itemFrequency": 0, "hazards": false },
+								"stages": { "starters": [1, 2, 30, 29, 20], "counterpicks": [48, 43, 31, 49], "omegaStages": [43, 31, 49], "linkedStages": [[1, 48], [2, 43, 31, 49]] },
+								"bestOf": 3,
+								"stageChoice": "strike",
+								"strikes": [1, 2, 1],
+								"bans": 1,
+								"dsr": true,
+								"dsrMode": "mdsr"
+							}
+						}
+					}
+				},
+				"aliases": { "vanilla": "smash4" }
+			})json";
+			BFG_CHECK(!ForGloryOnline::CoreBackend::ApplyOfficialRulesetsJsonForTest("{invalid"));
+			BFG_CHECK(ForGloryOnline::CoreBackend::ApplyOfficialRulesetsJsonForTest(liveJson, "\"rev-7\""));
+			BFG_CHECK(ForGloryOnline::CoreBackend::GetOfficialRulesetsRevision() == 7u);
+			const auto updated = ForGloryOnline::CoreBackend::GetOfficialModeRuleset(
+				"vanilla", smash4_online::OfficialPlayMode::kRanked1v1);
+			BFG_CHECK(updated.ruleset.stocks == 3u && updated.ruleset.time_minutes == 7u &&
+			          updated.ruleset.best_of == 5u && updated.ruleset.bans == 2u);
+			const auto updated2v2 = ForGloryOnline::CoreBackend::GetOfficialModeRuleset(
+				"vanilla", smash4_online::OfficialPlayMode::kDoubles2v2);
+			BFG_CHECK(updated2v2.ruleset.stocks == 2u && updated2v2.ruleset.time_minutes == 6u);
+
+			// Restore default bundle so subsequent tests see canonical defaults
+			ForGloryOnline::CoreBackend::ResetOfficialRulesetsToDefaultForTest();
+		}
+
+		// 3. mDSR linked lock verification: P0 wins Game 1 on BF(1), P1 wins Game 2 on SV(30),
+		//    Game 3 P0 counterpicking -> mDSR locks BOTH BF(1) AND linked DL64(48)!
+		{
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(
+				smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+			BrawlOnlineCore::StageSetupBegin(0, {}, {});
+			BrawlOnlineCore::StageSetupOnGameResult(0u, 1u); // P0 won G1 on BF(1)
+			BrawlOnlineCore::StageSetupOnGameResult(1u, 30u); // P1 won G2 on SV(30) -> P1 bans 1, P0 picks
+			BFG_CHECK(BrawlOnlineCore::StageSetupSyncRemoteAction(1, 29u)); // P1 bans T&C(29)
+			const auto g3Pick = BrawlOnlineCore::StageSetupCurrent();
+			BFG_CHECK(g3Pick.type == BrawlOnlineCore::StageStepType::Pick && g3Pick.actorSlot == 0);
+			auto inVec = [](const std::vector<uint8_t>& v, uint8_t s) {
+				return std::find(v.begin(), v.end(), s) != v.end();
+			};
+			BFG_CHECK(inVec(g3Pick.dsrLocked, 1u) && inVec(g3Pick.dsrLocked, 48u));
+			BFG_CHECK(!inVec(g3Pick.selectable, 1u) && !inVec(g3Pick.selectable, 48u));
+			BFG_CHECK(inVec(g3Pick.selectable, 2u) && inVec(g3Pick.selectable, 43u));
+			BrawlOnlineCore::StageSetupEnd();
+		}
+
+		// 4. Loopback sandbox prod telemetry URL suppression + 0.3.15 SM4M capability bits on wire!
+		{
+			namespace fs = std::filesystem;
+			const fs::path tmpDir = fs::temp_directory_path() / "forglory_suite51_loopback_tel";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+			{
+				std::ofstream uf(tmpDir / "user.json", std::ios::binary | std::ios::trunc);
+				uf << R"({"uid":"51515151-2222-3333-4444-555555555555","playKey":"pk_51_test_0123456789","connectCode":"TEL#051","displayName":"Tel51"})";
+			}
+
+			wiiunet::udp::ensure_wsa();
+			wiiunet::udp::UdpSock mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			BFG_CHECK(mockMm != wiiunet::udp::kBadSock);
+			wiiunet::udp::set_nonblocking(mockMm);
+			sockaddr_in bindAddr{};
+			bindAddr.sin_family = AF_INET;
+			bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			bindAddr.sin_port = 0;
+			BFG_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0);
+			wiiunet::udp::SockLen bindLen = static_cast<wiiunet::udp::SockLen>(sizeof(bindAddr));
+			BFG_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&bindAddr), &bindLen) == 0);
+			const uint16_t mmPort = ntohs(bindAddr.sin_port);
+
+			// Init with loopback MM and empty accountsUrl: MUST suppress fallback to https://4glory.gg!
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", mmPort, "", {});
+			bool sinkHit = false;
+			ForGloryOnline::CoreBackend::SetMatchTelemetrySinkForTest(
+				[&](const std::string&, const std::string&, const std::vector<std::pair<std::string, std::string>>&) {
+					sinkHit = true;
+				});
+			ForGloryOnline::CoreBackend::MatchTelemetryPayload tp{};
+			tp.matchId = "m51";
+			tp.mode = "ranked";
+			tp.route = "direct";
+			tp.endReason = "complete";
+			BFG_CHECK(!ForGloryOnline::CoreBackend::SubmitMatchTelemetryAsync(tp));
+			BFG_CHECK(!sinkHit);
+			ForGloryOnline::CoreBackend::SetMatchTelemetrySinkForTest(nullptr);
+
+			// Verify 0.3.15+ SM4M capability bits on PresenceHeartbeat (0x24 bit 0), QueueJoin (bit 15), RoomCreate (bit 14)
+			BFG_CHECK(ForGloryOnline::CoreBackend::StartSearch(BrawlOnlineCore::SearchMode::Unranked, {}));
+			bool sawPresenceCap = false;
+			bool sawQueueCap = false;
+			{
+				std::array<uint8_t, 512> buf{};
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+				while (std::chrono::steady_clock::now() < deadline && (!sawPresenceCap || !sawQueueCap))
+				{
+					sockaddr_in from{};
+					wiiunet::udp::SockLen flen = sizeof(from);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0,
+					                         reinterpret_cast<sockaddr*>(&from), &flen);
+					if (n <= 0)
+					{
+						std::this_thread::sleep_for(std::chrono::milliseconds(5));
+						continue;
+					}
+					if (n >= 22 && buf[0] == 'S' && buf[1] == 'M' && buf[2] == '4' && buf[3] == 'M' && buf[5] == 0x24u)
+					{
+						if ((buf[21] & smash4_online::kMmPresenceFlagRulesetRev) != 0u)
+							sawPresenceCap = true;
+					}
+					smash4_online::MmPacket pkt{};
+					if (smash4_online::decode_mm_packet(buf.data(), static_cast<size_t>(n), pkt) &&
+					    pkt.type == smash4_online::MmMsgType::kQueueJoin)
+					{
+						if ((pkt.flags & smash4_online::kMmFlagQueueRulesetRev) != 0u)
+							sawQueueCap = true;
+					}
+				}
+			}
+			BFG_CHECK(sawPresenceCap && sawQueueCap);
+			ForGloryOnline::CoreBackend::CancelSearch();
+
+			BFG_CHECK(ForGloryOnline::CoreBackend::RoomCreate(false, false));
+			bool sawRoomCreateCap = false;
+			{
+				std::array<uint8_t, 512> buf{};
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+				while (std::chrono::steady_clock::now() < deadline && !sawRoomCreateCap)
+				{
+					sockaddr_in from{};
+					wiiunet::udp::SockLen flen = sizeof(from);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0,
+					                         reinterpret_cast<sockaddr*>(&from), &flen);
+					if (n <= 0)
+					{
+						std::this_thread::sleep_for(std::chrono::milliseconds(5));
+						continue;
+					}
+					smash4_online::MmPacket pkt{};
+					if (smash4_online::decode_mm_packet(buf.data(), static_cast<size_t>(n), pkt) &&
+					    pkt.type == smash4_online::MmMsgType::kRoomCreate)
+					{
+						if ((pkt.flags & smash4_online::kMmFlagRoomRulesetRev) != 0u)
+							sawRoomCreateCap = true;
+					}
+				}
+			}
+			BFG_CHECK(sawRoomCreateCap);
+
+			ForGloryOnline::CoreBackend::RoomLeave();
+			ForGloryOnline::CoreBackend::Shutdown();
+			ForGloryOnline::CoreBackend::SetActive(false);
+			wiiunet::udp::close_sock(mockMm);
+			fs::remove_all(tmpDir, ec);
+		}
+
+		std::printf("  [PASS] Suite 51: Backend Official Rulesets, Linked Clauses/mDSR, Dynamic UA, Loopback Suppression & 0.3.15 SM4M Cap Bits\n");
+	}
 } // namespace
 
 int main()
@@ -11563,10 +11809,13 @@ int main()
 		std::printf("[49/50] TestV0315DoublesSymmetryWithFriendsAndDirectTo2v2Recovery...\n");
 		std::fflush(stdout);
 		TestV0315DoublesSymmetryWithFriendsAndDirectTo2v2Recovery();
-		std::printf("[50/50] TestV0315RoomSlotCapacityWireAndRankedStageBanSync...\n");
+		std::printf("[50/51] TestV0315RoomSlotCapacityWireAndRankedStageBanSync...\n");
 		std::fflush(stdout);
 		TestV0315RoomSlotCapacityWireAndRankedStageBanSync();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 50 SUITES PASSED\n");
+		std::printf("[51/51] TestV0315OfficialRulesetsLinkedMdsrTelemetryUaAndCapBits...\n");
+		std::fflush(stdout);
+		TestV0315OfficialRulesetsLinkedMdsrTelemetryUaAndCapBits();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 51 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

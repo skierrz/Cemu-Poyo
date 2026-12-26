@@ -440,21 +440,24 @@ namespace ForGloryOnline::CoreBackend::Detail
 		uint8_t bestOf = 3u;
 		uint32_t game = 1u;
 		uint8_t winnerPrev = 0xFFu;
-		uint8_t bans = 2u;
+		uint8_t bans = 1u;
 		bool dsr = true;
+		smash4_online::stage_strike::StrikeDsrMode dsrMode = smash4_online::stage_strike::StrikeDsrMode::kModified;
 		bool anyonePicks = false;
 		bool alternateStages = false;
 		bool freePickAllStages = false;
 		bool isDoubles = false;
-		std::vector<uint8_t> omegaStages;
-		std::vector<uint8_t> starters{ 1u, 2u, 20u, 29u, 30u };
-		std::vector<uint8_t> counterpicks{ 1u, 2u, 20u, 29u, 30u, 39u, 48u };
+		std::vector<uint8_t> omegaStages{ 43u, 31u, 49u };
+		std::vector<std::vector<uint8_t>> linkedStages{ { 1u, 48u }, { 2u, 43u, 31u, 49u } };
+		std::vector<uint8_t> starters{ 1u, 2u, 30u, 29u, 20u };
+		std::vector<uint8_t> counterpicks{ 1u, 2u, 30u, 29u, 20u, 48u, 43u, 31u, 49u };
 		std::vector<uint8_t> strikePattern{ 1u, 2u, 1u };
 		size_t stepIdx = 0u;
 		uint8_t stepRemaining = 0u;
 		int currentActor = 0;
 		std::vector<uint8_t> struck;
 		std::array<std::vector<uint8_t>, 2> wonStages{};
+		std::array<uint8_t, 2> lastWonStage{ 0xFFu, 0xFFu };
 		std::vector<BrawlOnlineCore::StageSetupAction> actions;
 		uint16_t decidedStage = 0xFFFFu;
 		std::chrono::steady_clock::time_point stepStartSteady{};
@@ -476,6 +479,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern bool g_mmHostExplicit;
 	extern bool g_mmPortExplicit;
 	extern std::string g_accountsUrl;
+	extern bool g_accountsUrlExplicit;
 	extern std::string g_region;
 	extern std::string g_relayHostOverride;
 	extern uint16_t g_relayPortOverride;
@@ -627,6 +631,10 @@ namespace ForGloryOnline::CoreBackend::Detail
 	// Precondition: caller holds Detail::g_mtx.
 	void OnPeerChatDisabledSignalLocked(int slot, const std::string& peerName, bool disabled);
 	void ResetFeatureStateLocked();
+	smash4_online::OfficialModeRulesetEntry GetOfficialModeRulesetLocked(
+		std::string_view gameSlug,
+		smash4_online::OfficialPlayMode mode);
+	void MaybeRefreshOfficialRulesetsForRevLocked(uint32_t serverRev);
 	void EnqueueHttpRequestAsync(std::string method,
 	                             std::string url,
 	                             std::string bodyJson,
