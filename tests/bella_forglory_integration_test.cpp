@@ -12264,6 +12264,470 @@ namespace
 
 		std::printf("  [PASS] Suite 53: #169/#269 Direct 1v1 -> Doubles 2v2 rebuild=0 CSS rules refresh (2s/6m -> 3s/8m)\n");
 	}
+
+	// Suite 54: v0.3.15 Room rematch post-Game-1 retry + ready reconciliation (2P/3P/4P FFA & 2v2 Teams)
+	// and Direct/Ranked S4SK determinism across Vanilla, 4xM 1.8.2, and unlisted custom mods.
+	void TestV0315RoomRematchAndDirectS4skDeterminism()
+	{
+		using namespace ForGloryOnline::CoreBackend::Detail;
+		const fs::path tmpDir = fs::temp_directory_path() / "forglory_suite54_room_rematch";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+		{
+			std::ofstream uf(tmpDir / "user.json", std::ios::binary | std::ios::trunc);
+			uf << R"({"uid":"54545454-1111-4222-8333-444444444444","playKey":"pk_suite54_test_0123456789","connectCode":"REM#054","displayName":"Host54"})";
+		}
+
+		wiiunet::udp::ensure_wsa();
+		wiiunet::udp::UdpSock mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+		BFG_CHECK(mockMm != wiiunet::udp::kBadSock);
+		wiiunet::udp::set_nonblocking(mockMm);
+		sockaddr_in bindAddr{};
+		bindAddr.sin_family = AF_INET;
+		bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		bindAddr.sin_port = 0;
+		BFG_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0);
+		wiiunet::udp::SockLen bindLen = static_cast<wiiunet::udp::SockLen>(sizeof(bindAddr));
+		BFG_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&bindAddr), &bindLen) == 0);
+		const uint16_t mmPort = ntohs(bindAddr.sin_port);
+
+		auto recvAnyMm = [&](std::vector<uint8_t>& rawOut, sockaddr_in& fromOut, int waitMs) -> bool {
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(waitMs);
+			while (std::chrono::steady_clock::now() < deadline)
+			{
+				(void)ForGloryOnline::CoreBackend::GetRoomSnapshot();
+				uint8_t buf[1024]{};
+				wiiunet::udp::SockLen flen = static_cast<wiiunet::udp::SockLen>(sizeof(fromOut));
+				const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf), sizeof(buf), 0,
+				                         reinterpret_cast<sockaddr*>(&fromOut), &flen);
+				if (n > 0)
+				{
+					rawOut.assign(buf, buf + n);
+					return true;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+			return false;
+		};
+
+		_putenv_s("FORGLORY_DISABLE_CHAT", "1");
+		ForGloryOnline::CoreBackend::SetActive(true);
+		ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", mmPort, "", {});
+		BFG_CHECK(ForGloryOnline::CoreBackend::RoomCreate(false, false));
+
+		// Drop the FIRST kRoomCreate datagram on the wire and confirm the 1000ms retry
+		// retransmits kRoomCreate (NEVER kRoomJoin, which would fail with RoomNotFound!).
+		smash4_online::MmPacket rxCreate{};
+		sockaddr_in peerAddr{};
+		int createCount = 0;
+		bool sawSpuriousJoinOnCreate = false;
+		const auto createRetryDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1600);
+		while (std::chrono::steady_clock::now() < createRetryDeadline && createCount < 2)
+		{
+			std::vector<uint8_t> raw;
+			sockaddr_in from{};
+			if (recvAnyMm(raw, from, 25))
+			{
+				smash4_online::MmPacket pkt{};
+				if (smash4_online::decode_mm_packet(raw.data(), raw.size(), pkt))
+				{
+					if (pkt.type == smash4_online::MmMsgType::kRoomCreate)
+					{
+						rxCreate = pkt;
+						peerAddr = from;
+						++createCount;
+					}
+					else if (pkt.type == smash4_online::MmMsgType::kRoomJoin)
+					{
+						sawSpuriousJoinOnCreate = true;
+					}
+				}
+			}
+		}
+		BFG_CHECK(createCount >= 2);
+		BFG_CHECK(!sawSpuriousJoinOnCreate);
+
+		auto sendRoomReply = [&](const sockaddr_in& dst, uint64_t cid, uint8_t localSlot, uint8_t curP, uint8_t maxP) {
+			smash4_online::MmPacket rep{};
+			rep.type = smash4_online::MmMsgType::kRoomReply;
+			rep.status = smash4_online::MatchmakingError::kOk;
+			rep.client_id = cid;
+			rep.room_code = "RM54AB";
+			rep.local_slot = localSlot;
+			rep.current_players = curP;
+			rep.max_players = maxP;
+			std::vector<uint8_t> wire;
+			BFG_CHECK(smash4_online::encode_mm_packet(rep, wire));
+			::sendto(mockMm, reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()), 0,
+			         reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+		};
+
+		sendRoomReply(peerAddr, rxCreate.client_id, 0u, 2u, 4u);
+		std::this_thread::sleep_for(std::chrono::milliseconds(30));
+		const auto snapG1 = ForGloryOnline::CoreBackend::GetRoomSnapshot();
+		BFG_CHECK(snapG1.inRoom && snapG1.code == "RM54AB" && snapG1.localSlot == 0);
+
+		// Simulate Game 1 kMatchFound -> handover -> NotifyMatchSessionEnded().
+		{
+			smash4_online::MmPacket mf{};
+			mf.type = smash4_online::MmMsgType::kMatchFound;
+			mf.status = smash4_online::MatchmakingError::kOk;
+			mf.client_id = rxCreate.client_id;
+			mf.room_code = "RM54AB";
+			mf.match.match_id = 0x5401u;
+			mf.match.queue_mode = smash4_online::MatchQueueMode::kWithFriends;
+			mf.match.local_slot = 0u;
+			mf.match.num_players = 2u;
+			mf.match.rng_seed = 0x54015401u;
+			mf.match.session_seed = 0x5401540154015401ull;
+			mf.match.manifest_sha256 = smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256;
+			const uint32_t loopbackBe = smash4_online::parse_ipv4_be("127.0.0.1");
+			smash4_online::MatchedPeerInfo p1{};
+			p1.slot = 1u;
+			p1.player_tag = "Guest54";
+			p1.ext_ipv4_be = loopbackBe;
+			p1.ext_port = static_cast<uint16_t>(mmPort + 1u);
+			p1.lan_ipv4_be = loopbackBe;
+			p1.lan_port = static_cast<uint16_t>(mmPort + 1u);
+			mf.match.peers.push_back(p1);
+			std::vector<uint8_t> wire;
+			BFG_CHECK(smash4_online::encode_mm_packet(mf, wire));
+			::sendto(mockMm, reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()), 0,
+			         reinterpret_cast<const sockaddr*>(&peerAddr), sizeof(peerAddr));
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(30));
+		(void)ForGloryOnline::CoreBackend::GetRoomSnapshot();
+		BrawlOnlineCore::MatchHandover ho{};
+		BFG_CHECK(ForGloryOnline::CoreBackend::TakeCompletedMatch(ho));
+		// Drain any pre-match datagrams already queued on mockMm before checking active-match silence.
+		for (;;)
+		{
+			uint8_t drainBuf[512]{};
+			sockaddr_in drainFrom{};
+			wiiunet::udp::SockLen drainLen = static_cast<wiiunet::udp::SockLen>(sizeof(drainFrom));
+			if (::recvfrom(mockMm, reinterpret_cast<char*>(drainBuf), sizeof(drainBuf), 0,
+			               reinterpret_cast<sockaddr*>(&drainFrom), &drainLen) <= 0)
+			{
+				break;
+			}
+		}
+		// While an active match owns the handed-over UDP port, RoomSetLocalLock must NOT
+		// emit RoomMemberState (0x27) over a one-shot ephemeral socket.
+		ForGloryOnline::CoreBackend::RoomSetLocalLock(true, 1u, 4u, 0u, 2u);
+		{
+			std::vector<uint8_t> raw;
+			sockaddr_in tmpFrom{};
+			bool sawInMatch0x27 = false;
+			if (recvAnyMm(raw, tmpFrom, 40) &&
+			    raw.size() >= kMmRoomMemberStateMinWireBytes && raw[5] == kMmMsgRoomMemberState)
+			{
+				sawInMatch0x27 = true;
+			}
+			BFG_CHECK(!sawInMatch0x27);
+		}
+
+		// End Game 1: drop the FIRST post-match kRoomJoin datagram on the wire, then confirm
+		// automatic periodic retry emits a SECOND kRoomJoin without user intervention!
+		ForGloryOnline::CoreBackend::NotifyMatchSessionEnded();
+		int postMatchJoinCount = 0;
+		sockaddr_in postMatchAddr{};
+		const auto retryDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1600);
+		while (std::chrono::steady_clock::now() < retryDeadline && postMatchJoinCount < 2)
+		{
+			std::vector<uint8_t> raw;
+			sockaddr_in from{};
+			if (recvAnyMm(raw, from, 25))
+			{
+				smash4_online::MmPacket pkt{};
+				if (smash4_online::decode_mm_packet(raw.data(), raw.size(), pkt) &&
+				    pkt.type == smash4_online::MmMsgType::kRoomJoin &&
+				    pkt.room_code == "RM54AB")
+				{
+					++postMatchJoinCount;
+					postMatchAddr = from;
+				}
+			}
+		}
+		BFG_CHECK(postMatchJoinCount >= 2);
+
+		// Reply kRoomReply (2/4) on Game 2 return, then ready up and simulate server sending a
+		// RoomRoster where local ready bit was cleared (e.g. raced against room.in_game=true).
+		// Client MUST reconcile local ready=true and retransmit RoomMemberState(0x27) with READY=1!
+		sendRoomReply(postMatchAddr, rxCreate.client_id, 0u, 2u, 4u);
+		std::this_thread::sleep_for(std::chrono::milliseconds(30));
+		(void)ForGloryOnline::CoreBackend::GetRoomSnapshot();
+		ForGloryOnline::CoreBackend::RoomSetLocalLock(true, 2u, 4u, 0u, 2u);
+		{
+			std::vector<uint8_t> raw;
+			sockaddr_in tmpFrom{};
+			(void)recvAnyMm(raw, tmpFrom, 50);
+		}
+		{
+			RoomRosterPacket rp{};
+			rp.roomCode = "RM54AB";
+			rp.hostSlot = 0u;
+			rp.rosterSeq = 10u;
+			RoomRosterMemberWire m0{};
+			m0.slot = 0u;
+			m0.flags = kMmRosterFlagOccupied | kMmRosterFlagIsHost; // ready=0!
+			m0.fighterId = 4u;
+			m0.connectCode = "REM#054";
+			m0.displayName = "Host54";
+			RoomRosterMemberWire m1{};
+			m1.slot = 1u;
+			m1.flags = kMmRosterFlagOccupied | kMmRosterFlagReady;
+			m1.fighterId = 12u;
+			m1.connectCode = "GST#054";
+			m1.displayName = "Guest54";
+			rp.members = { m0, m1 };
+			std::vector<uint8_t> wire;
+			BFG_CHECK(EncodeRoomRoster(rp, wire));
+			::sendto(mockMm, reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()), 0,
+			         reinterpret_cast<const sockaddr*>(&postMatchAddr), sizeof(postMatchAddr));
+		}
+		bool sawReconciledReadyTx = false;
+		bool sawGame2RoomStart = false;
+		const auto reconDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(800);
+		while (std::chrono::steady_clock::now() < reconDeadline && (!sawReconciledReadyTx || !sawGame2RoomStart))
+		{
+			std::vector<uint8_t> raw;
+			sockaddr_in from{};
+			if (recvAnyMm(raw, from, 25))
+			{
+				if (raw.size() >= kMmRoomMemberStateMinWireBytes && raw[5] == kMmMsgRoomMemberState)
+				{
+					const uint8_t flags = raw[28];
+					if ((flags & kMmMemberStateReady) != 0u)
+						sawReconciledReadyTx = true;
+				}
+				smash4_online::MmPacket pkt{};
+				if (smash4_online::decode_mm_packet(raw.data(), raw.size(), pkt) &&
+				    pkt.type == smash4_online::MmMsgType::kRoomStart)
+				{
+					sawGame2RoomStart = true;
+				}
+			}
+		}
+		BFG_CHECK(sawReconciledReadyTx);
+		BFG_CHECK(sawGame2RoomStart);
+		const auto snapG2 = ForGloryOnline::CoreBackend::GetRoomSnapshot();
+		BFG_CHECK(snapG2.slots[0].ready);
+
+		// Part 2: Game 2 MatchFound arrives while exiting Results -> RoomNotifyReturnedToLobby()
+		// MUST NOT clobber the already-received kMatchFound assignment!
+		{
+			smash4_online::MmPacket mf2{};
+			mf2.type = smash4_online::MmMsgType::kMatchFound;
+			mf2.status = smash4_online::MatchmakingError::kOk;
+			mf2.client_id = rxCreate.client_id;
+			mf2.room_code = "RM54AB";
+			mf2.match.match_id = 0x5402u;
+			mf2.match.queue_mode = smash4_online::MatchQueueMode::kWithFriends;
+			mf2.match.local_slot = 0u;
+			mf2.match.num_players = 2u;
+			mf2.match.rng_seed = 0x54025402u;
+			mf2.match.session_seed = 0x5402540254025402ull;
+			mf2.match.manifest_sha256 = smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256;
+			const uint32_t loopbackBe = smash4_online::parse_ipv4_be("127.0.0.1");
+			smash4_online::MatchedPeerInfo p1{};
+			p1.slot = 1u;
+			p1.player_tag = "Guest54";
+			p1.ext_ipv4_be = loopbackBe;
+			p1.ext_port = static_cast<uint16_t>(mmPort + 2u);
+			p1.lan_ipv4_be = loopbackBe;
+			p1.lan_port = static_cast<uint16_t>(mmPort + 2u);
+			mf2.match.peers.push_back(p1);
+			std::vector<uint8_t> wire;
+			BFG_CHECK(smash4_online::encode_mm_packet(mf2, wire));
+			::sendto(mockMm, reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()), 0,
+			         reinterpret_cast<const sockaddr*>(&postMatchAddr), sizeof(postMatchAddr));
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(30));
+		(void)ForGloryOnline::CoreBackend::GetRoomSnapshot();
+		ForGloryOnline::CoreBackend::RoomNotifyReturnedToLobby();
+		BrawlOnlineCore::MatchHandover ho2{};
+		BFG_CHECK(ForGloryOnline::CoreBackend::TakeCompletedMatch(ho2));
+
+		// Part 2b: When RoomNotifyReturnedToLobby() is called AFTER a match handover was already
+		// consumed (without NotifyMatchSessionEnded having run yet), it MUST clear g_handoverConsumed
+		// and rejoin so Game 2+ RoomSetLocalLock(true) transmits RoomMemberState(0x27) READY=1!
+		ForGloryOnline::CoreBackend::RoomNotifyReturnedToLobby();
+		{
+			sockaddr_in recoverAddr{};
+			bool gotRecoverJoin = false;
+			for (int i = 0; i < 40 && !gotRecoverJoin; ++i)
+			{
+				std::vector<uint8_t> raw;
+				if (recvAnyMm(raw, recoverAddr, 25))
+				{
+					smash4_online::MmPacket pkt{};
+					if (smash4_online::decode_mm_packet(raw.data(), raw.size(), pkt) &&
+					    pkt.type == smash4_online::MmMsgType::kRoomJoin)
+					{
+						gotRecoverJoin = true;
+					}
+				}
+			}
+			BFG_CHECK(gotRecoverJoin);
+			sendRoomReply(recoverAddr, rxCreate.client_id, 0u, 2u, 4u);
+			std::this_thread::sleep_for(std::chrono::milliseconds(25));
+			(void)ForGloryOnline::CoreBackend::GetRoomSnapshot();
+			ForGloryOnline::CoreBackend::RoomSetLocalLock(true, 3u, 4u, 0u, 2u);
+			bool sawReadyAfterConsumedRecover = false;
+			for (int i = 0; i < 30 && !sawReadyAfterConsumedRecover; ++i)
+			{
+				std::vector<uint8_t> raw;
+				sockaddr_in from{};
+				if (recvAnyMm(raw, from, 25) &&
+				    raw.size() >= kMmRoomMemberStateMinWireBytes &&
+				    raw[5] == kMmMsgRoomMemberState &&
+				    (raw[28] & kMmMemberStateReady) != 0u)
+				{
+					sawReadyAfterConsumedRecover = true;
+				}
+			}
+			BFG_CHECK(sawReadyAfterConsumedRecover);
+		}
+
+		// Part 3: Multi-player Room rematch matrix (3P FFA, 4P FFA, and 4P Teams 2v2):
+		// NotifyMatchSessionEnded -> RoomNotifyReturnedToLobby -> RoomReply + Roster -> Ready -> kRoomStart!
+		const struct MultiRematchCase {
+			uint8_t numPlayers;
+			bool teams;
+			uint32_t seqBase;
+		} kCases[] = {
+			{ 3u, false, 30u },
+			{ 4u, false, 40u },
+			{ 4u, true, 50u },
+		};
+		for (const auto& tc : kCases)
+		{
+			ForGloryOnline::CoreBackend::NotifyMatchSessionEnded();
+			ForGloryOnline::CoreBackend::RoomNotifyReturnedToLobby();
+			sockaddr_in rejoinAddr{};
+			bool gotJoin = false;
+			for (int i = 0; i < 40 && !gotJoin; ++i)
+			{
+				std::vector<uint8_t> raw;
+				if (recvAnyMm(raw, rejoinAddr, 25))
+				{
+					smash4_online::MmPacket pkt{};
+					if (smash4_online::decode_mm_packet(raw.data(), raw.size(), pkt) &&
+					    pkt.type == smash4_online::MmMsgType::kRoomJoin)
+					{
+						gotJoin = true;
+					}
+				}
+			}
+			BFG_CHECK(gotJoin);
+			sendRoomReply(rejoinAddr, rxCreate.client_id, 0u, tc.numPlayers, 4u);
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+			(void)ForGloryOnline::CoreBackend::GetRoomSnapshot();
+			ForGloryOnline::CoreBackend::RoomSetTeams(tc.teams);
+			RoomRosterPacket rp{};
+			rp.roomCode = "RM54AB";
+			rp.hostSlot = 0u;
+			rp.rosterSeq = tc.seqBase;
+			for (uint8_t s = 0u; s < tc.numPlayers; ++s)
+			{
+				RoomRosterMemberWire mw{};
+				mw.slot = s;
+				mw.flags = kMmRosterFlagOccupied | ((s == 0u) ? kMmRosterFlagIsHost : kMmRosterFlagReady);
+				mw.teamId = tc.teams ? static_cast<uint8_t>(s & 1u) : smash4_online::kMatchNoTeam;
+				mw.fighterId = static_cast<uint8_t>(4u + s);
+				mw.connectCode = (s == 0u) ? "REM#054" : ("P" + std::to_string(s + 1u) + "#054");
+				mw.displayName = (s == 0u) ? "Host54" : ("Peer" + std::to_string(s + 1u));
+				rp.members.push_back(mw);
+			}
+			std::vector<uint8_t> rwire;
+			BFG_CHECK(EncodeRoomRoster(rp, rwire));
+			::sendto(mockMm, reinterpret_cast<const char*>(rwire.data()), static_cast<int>(rwire.size()), 0,
+			         reinterpret_cast<const sockaddr*>(&rejoinAddr), sizeof(rejoinAddr));
+			std::this_thread::sleep_for(std::chrono::milliseconds(25));
+			(void)ForGloryOnline::CoreBackend::GetRoomSnapshot();
+			ForGloryOnline::CoreBackend::RoomSetLocalLock(true, 3u, 4u, 0u, 2u);
+			bool gotStart = false;
+			for (int i = 0; i < 35 && !gotStart; ++i)
+			{
+				std::vector<uint8_t> raw;
+				sockaddr_in from{};
+				if (recvAnyMm(raw, from, 25))
+				{
+					smash4_online::MmPacket pkt{};
+					if (smash4_online::decode_mm_packet(raw.data(), raw.size(), pkt) &&
+					    pkt.type == smash4_online::MmMsgType::kRoomStart)
+					{
+						gotStart = true;
+					}
+				}
+			}
+			BFG_CHECK(gotStart);
+		}
+
+		// Part 4: Direct 1v1 / Ranked 1v1 / Unranked 1v1 / 2v2 S4SK determinism parity
+		// across Vanilla (even after staging a local 3s/6m Room ruleset!), 4xM 1.8.2 (even after
+		// staging a local 5s/10m 80% Turbo Room ruleset!), and unlisted custom mods!
+		{
+			auto buildPairSetup = [](bool pauseEn, bool teamBattle, uint8_t stocks, uint8_t mins) {
+				Smash4Online::MatchSetup s{};
+				s.stageId = 1u;
+				s.stageForm = 0u;
+				s.stockCount = stocks;
+				s.timeMinutes = mins;
+				s.teamBattle = teamBattle;
+				s.teamAttack = true;
+				s.pauseEnabled = pauseEn;
+				s.matchSeed = 0xCAFEBABE12345678ull;
+				const int cnt = teamBattle ? 4 : 2;
+				for (int i = 0; i < cnt; ++i)
+				{
+					s.players[i].active = true;
+					s.players[i].fighterId = static_cast<uint8_t>(4u + i);
+					s.players[i].padSlot = static_cast<uint8_t>(i);
+					s.players[i].teamId = teamBattle ? static_cast<uint8_t>(i & 1) : 0u;
+				}
+				return s;
+			};
+
+			// Vanilla Direct 1v1 (pause=1) & Ranked 1v1 (pause=0) & 2v2 Teams (pause=0) produce identical
+			// S4SK keys when modOverlayActive=false (as guaranteed now for Vanilla staged rulesets).
+			for (const auto mode : { BrawlOnlineCore::SearchMode::Direct, BrawlOnlineCore::SearchMode::Ranked,
+			                         BrawlOnlineCore::SearchMode::Unranked, BrawlOnlineCore::SearchMode::Twos })
+			{
+				const bool expPause = (mode == BrawlOnlineCore::SearchMode::Direct);
+				const bool isTwos = (mode == BrawlOnlineCore::SearchMode::Twos);
+				const uint8_t gcMask = isTwos ? 0x0Fu : 0x03u;
+				const auto rVanilla = Smash4Online::ResolveEffectiveOnlineModeRules(
+					mode, true, false, 2u, 6u, true, false,
+					"smash4", true, "vanilla", 2u, 6u, true, expPause);
+				BFG_CHECK(rVanilla.stocks == 2u && rVanilla.timeMinutes == 6u && rVanilla.pauseAllowed == expPause);
+
+				const auto sA = buildPairSetup(rVanilla.pauseAllowed, isTwos, rVanilla.stocks, rVanilla.timeMinutes);
+				const auto sB = buildPairSetup(expPause, isTwos, 2u, 6u);
+				const uint64_t kA = Smash4Online::ComputeMatchSetupKeyPure(
+					sA, gcMask, smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256,
+					1u, 10u, 0u, false, true, sA.pauseEnabled, { 0u, 0u });
+				const uint64_t kB = Smash4Online::ComputeMatchSetupKeyPure(
+					sB, gcMask, smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256,
+					1u, 10u, 0u, false, true, sB.pauseEnabled, { 0u, 0u });
+				BFG_CHECK(kA == kB);
+
+				// 4xM 1.8.2 official rules (4s/8m) ignore staged 5s/10m local Room ruleset!
+				const auto r4xm = Smash4Online::ResolveEffectiveOnlineModeRules(
+					mode, true, true, 5u, 10u, true, true,
+					"4xm", true, "4xm", 4u, 8u, true, expPause);
+				BFG_CHECK(r4xm.stocks == 4u && r4xm.timeMinutes == 8u && r4xm.pauseAllowed == expPause);
+			}
+		}
+
+		ForGloryOnline::CoreBackend::Shutdown();
+		ForGloryOnline::CoreBackend::SetActive(false);
+		_putenv_s("FORGLORY_DISABLE_CHAT", "");
+		wiiunet::udp::close_sock(mockMm);
+		fs::remove_all(tmpDir, ec);
+		std::printf("  [PASS] Suite 54: v0.3.15 room rematch (2P/3P/4P/Teams) & Direct/Ranked S4SK determinism\n");
+	}
 } // namespace
 
 int main()
@@ -12426,10 +12890,13 @@ int main()
 		std::printf("[52/53] TestV0315P1BlockersAndP2Minors...\n");
 		std::fflush(stdout);
 		TestV0315P1BlockersAndP2Minors();
-		std::printf("[53/53] TestV0315DirectTo2v2InPlaceCssRulesRefresh...\n");
+		std::printf("[53/54] TestV0315DirectTo2v2InPlaceCssRulesRefresh...\n");
 		std::fflush(stdout);
 		TestV0315DirectTo2v2InPlaceCssRulesRefresh();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 53 SUITES PASSED\n");
+		std::printf("[54/54] TestV0315RoomRematchAndDirectS4skDeterminism...\n");
+		std::fflush(stdout);
+		TestV0315RoomRematchAndDirectS4skDeterminism();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 54 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

@@ -53,11 +53,27 @@ namespace
 	constexpr size_t kSendBurst = 5u;
 	constexpr auto kSendBurstWindow = std::chrono::seconds(5);
 	constexpr size_t kSendPerMinute = 30u;
+	constexpr uint32_t kMaxOutboxHeadRetries = 5u;
 	constexpr auto kKeyResendInterval = std::chrono::seconds(3);
+	constexpr auto kDropLogInterval = std::chrono::seconds(2);
 	constexpr auto kRejoinTimeout = std::chrono::seconds(100);
 	constexpr auto kIgnorePollInterval = std::chrono::seconds(1);
 	constexpr double kReceiveBurst = 8.0;
 	constexpr double kReceivePerSecond = 1.5;
+
+	std::string NormalizeUuidLower(std::string_view raw)
+	{
+		std::string out;
+		out.reserve(raw.size());
+		for (unsigned char c : raw)
+		{
+			if (c >= 'A' && c <= 'Z')
+				out.push_back(static_cast<char>(c - 'A' + 'a'));
+			else
+				out.push_back(static_cast<char>(c));
+		}
+		return out;
+	}
 
 	uint64_t NowMonotonicMs() noexcept
 	{
@@ -466,6 +482,33 @@ ChatClient::~ChatClient()
 	Shutdown();
 }
 
+void ChatClient::SetLogCallback(LogCallback cb)
+{
+	std::lock_guard lk(m_mtx);
+	m_logCb = std::move(cb);
+}
+
+void ChatClient::EmitLog(const std::string& msg) const
+{
+	LogCallback cb;
+	{
+		std::lock_guard lk(m_mtx);
+		cb = m_logCb;
+	}
+	if (cb)
+		cb(msg);
+}
+
+void ChatClient::EmitDropLogLocked(const char* reason, uint64_t count, std::string& pendingLogOut)
+{
+	const auto now = Clock::now();
+	if (m_lastDropLogAt.time_since_epoch().count() != 0 && (now - m_lastDropLogAt) < kDropLogInterval)
+		return;
+	m_lastDropLogAt = now;
+	pendingLogOut = std::string("[ForGlory:Chat] dropped incoming packet (reason=") + reason +
+		", count=" + std::to_string(count) + ")";
+}
+
 void ChatClient::Configure(const std::filesystem::path& onlineDir,
                            std::string uid,
                            std::string playKey,
@@ -474,33 +517,50 @@ void ChatClient::Configure(const std::filesystem::path& onlineDir,
                            bool startTransport)
 {
 	StopTransport();
-	std::lock_guard lk(m_mtx);
-	while (!baseUrl.empty() && baseUrl.back() == '/')
-		baseUrl.pop_back();
-	const bool dirChanged = (m_onlineDir != onlineDir);
-	m_onlineDir = onlineDir;
-	m_localUid = std::move(uid);
-	WipeString(m_playKey);
-	m_playKey = std::move(playKey);
-	m_baseUrl = std::move(baseUrl);
-	m_appVersion = appVersion.empty() ? std::string(kDefaultClientVersion) : std::move(appVersion);
-	WipeString(m_connToken);
-	m_streamReady = false;
-	if (dirChanged)
+	m_stopRequested.store(false, std::memory_order_release);
+	std::string skipLog;
 	{
-		m_identity.reset();
-		m_identityHex.clear();
-		m_hiddenLoaded = false;
-		m_hidden.clear();
-		m_hiddenStamp = {};
+		std::lock_guard lk(m_mtx);
+		while (!baseUrl.empty() && baseUrl.back() == '/')
+			baseUrl.pop_back();
+		const bool dirChanged = (m_onlineDir != onlineDir);
+		m_onlineDir = onlineDir;
+		m_localUid = NormalizeUuidLower(uid);
+		WipeString(m_playKey);
+		m_playKey = std::move(playKey);
+		m_baseUrl = std::move(baseUrl);
+		m_appVersion = appVersion.empty() ? std::string(kDefaultClientVersion) : std::move(appVersion);
+		WipeString(m_connToken);
+		m_streamReady = false;
+		m_outboxHeadFailCount = 0u;
+		if (dirChanged)
+		{
+			m_identity.reset();
+			m_identityHex.clear();
+			m_hiddenLoaded = false;
+			m_hidden.clear();
+			m_hiddenStamp = {};
+		}
+		LoadIdentityLocked();
+		LoadHiddenLocked();
+		const bool uidOk = IsValidUuid(m_localUid);
+		const bool keyOk = !m_playKey.empty();
+		const bool urlOk = !m_baseUrl.empty();
+		const bool idOk = !m_identityHex.empty();
+		if (startTransport && uidOk && keyOk && urlOk && idOk)
+		{
+			StartTransportLocked();
+		}
+		else if (startTransport)
+		{
+			skipLog = std::string("[ForGlory:Chat] transport not started (uidOk=") + (uidOk ? "1" : "0") +
+				", playKeyOk=" + (keyOk ? "1" : "0") +
+				", baseUrlOk=" + (urlOk ? "1" : "0") +
+				", idKeyOk=" + (idOk ? "1" : "0") + ")";
+		}
 	}
-	LoadIdentityLocked();
-	LoadHiddenLocked();
-	if (startTransport && IsValidUuid(m_localUid) && !m_playKey.empty() &&
-	    !m_baseUrl.empty() && !m_identityHex.empty())
-	{
-		StartTransportLocked();
-	}
+	if (!skipLog.empty())
+		EmitLog(skipLog);
 }
 
 void ChatClient::Shutdown()
@@ -516,6 +576,7 @@ void ChatClient::Shutdown()
 	m_keySentAt.reset();
 	m_pending.clear();
 	m_outbox.clear();
+	m_outboxHeadFailCount = 0u;
 	m_lines.clear();
 	WipeString(m_playKey);
 	WipeString(m_connToken);
@@ -530,10 +591,11 @@ void ChatClient::Shutdown()
 void ChatClient::ResetForTesting(const std::filesystem::path& onlineDir, const std::string& localUid)
 {
 	StopTransport();
+	m_stopRequested.store(false, std::memory_order_release);
 	std::lock_guard lk(m_mtx);
 	WipeKeysLocked();
 	m_onlineDir = onlineDir;
-	m_localUid = localUid;
+	m_localUid = NormalizeUuidLower(localUid);
 	WipeString(m_playKey);
 	m_baseUrl.clear();
 	WipeString(m_connToken);
@@ -548,6 +610,7 @@ void ChatClient::ResetForTesting(const std::filesystem::path& onlineDir, const s
 	m_keySentAt.reset();
 	m_pending.clear();
 	m_outbox.clear();
+	m_outboxHeadFailCount = 0u;
 	m_sentTimes.clear();
 	m_lines.clear();
 	m_nextLineId = 1;
@@ -950,6 +1013,9 @@ bool ChatClient::OnServerMessage(const std::string& packet)
 		return false;
 
 	const auto now = Clock::now();
+	std::string dropLog;
+	bool handled = true;
+	{
 	std::lock_guard lk(m_mtx);
 	++m_counters.received;
 
@@ -959,7 +1025,8 @@ bool ChatClient::OnServerMessage(const std::string& packet)
 		if (!token || !IsValidConnToken(*token))
 		{
 			++m_counters.dropJson;
-			return true;
+			EmitDropLogLocked("hello_ok_bad_token", m_counters.dropJson, dropLog);
+			goto done_on_server_msg;
 		}
 		WipeString(m_connToken);
 		m_connToken = *token;
@@ -969,7 +1036,7 @@ bool ChatClient::OnServerMessage(const std::string& packet)
 		else if (m_kind != GroupKind::None && m_key)
 			QueueKeyLocked(now);
 		m_outboxCv.notify_one();
-		return true;
+		goto done_on_server_msg;
 	}
 
 	if (*type == "chat-group")
@@ -978,7 +1045,7 @@ bool ChatClient::OnServerMessage(const std::string& packet)
 		if (!g || g->is<picojson::null>())
 		{
 			LeaveLocked();
-			return true;
+			goto done_on_server_msg;
 		}
 		const auto group = GetStr(o, "group", kMaxGroupIdBytes);
 		const auto kindName = GetStr(o, "kind", 8u);
@@ -986,10 +1053,11 @@ bool ChatClient::OnServerMessage(const std::string& packet)
 		const auto parsed = ParseMembersArray(GetField(o, "members"));
 		const GroupKind kind = (kindName == "room") ? GroupKind::Room
 			: ((kindName == "match") ? GroupKind::Match : GroupKind::None);
-		if (!group || !IsValidGroupId(*group) || kind == GroupKind::None || !you || *you != m_localUid || !parsed)
+		if (!group || !IsValidGroupId(*group) || kind == GroupKind::None || !you || NormalizeUuidLower(*you) != m_localUid || !parsed)
 		{
 			++m_counters.badGroups;
-			return true;
+			EmitDropLogLocked("bad_group", m_counters.badGroups, dropLog);
+			goto done_on_server_msg;
 		}
 		const size_t myCount = static_cast<size_t>(std::count_if(parsed->begin(), parsed->end(),
 			[&](const ParsedMember& pm) { return pm.uid == m_localUid; }));
@@ -1128,42 +1196,48 @@ bool ChatClient::OnServerMessage(const std::string& packet)
 		if (!group || !from || !boxHex)
 		{
 			++m_counters.dropJson;
-			return true;
+			EmitDropLogLocked("msg_bad_json", m_counters.dropJson, dropLog);
+			goto done_on_server_msg;
 		}
 		MemberState* m = (m_kind == GroupKind::None || *group != m_group) ? nullptr : FindMemberLocked(*from);
 		if (!m || m->uid == m_you || !m->pair)
 		{
 			++m_counters.dropMember;
-			return true;
+			EmitDropLogLocked("msg_no_pair_or_member", m_counters.dropMember, dropLog);
+			goto done_on_server_msg;
 		}
 		const auto box = CC::FromHex(*boxHex, CC::kMaxBoxBytes);
 		if (!box)
 		{
 			++m_counters.dropBox;
-			return true;
+			EmitDropLogLocked("msg_bad_box_hex", m_counters.dropBox, dropLog);
+			goto done_on_server_msg;
 		}
 		const auto plain = CC::Open(*m->pair, CC::AssociatedData(m_group, m->uid, m_you), *box);
 		if (!plain)
 		{
 			++m_counters.dropBox;
-			return true;
+			EmitDropLogLocked("msg_aead_open_failed", m_counters.dropBox, dropLog);
+			goto done_on_server_msg;
 		}
 		const auto decoded = CC::DecodePlaintext(*plain);
 		if (!decoded)
 		{
 			++m_counters.dropPlaintext;
-			return true;
+			EmitDropLogLocked("msg_bad_plaintext", m_counters.dropPlaintext, dropLog);
+			goto done_on_server_msg;
 		}
 		if (decoded->seq <= m->lastSeq)
 		{
 			++m_counters.dropReplay;
-			return true;
+			goto done_on_server_msg;
 		}
 		if (!CC::Verify(m->idKey, decoded->signature,
 		                CC::MessageSigMessage(m_group, m->uid, decoded->seq, decoded->text)))
 		{
 			++m_counters.dropSignature;
-			return true;
+			EmitDropLogLocked("msg_bad_signature", m_counters.dropSignature, dropLog);
+			goto done_on_server_msg;
 		}
 		m->lastSeq = decoded->seq;
 
@@ -1173,7 +1247,7 @@ bool ChatClient::OnServerMessage(const std::string& packet)
 		if (m->tokens < 1.0)
 		{
 			++m_counters.dropRate;
-			return true;
+			goto done_on_server_msg;
 		}
 		m->tokens -= 1.0;
 
@@ -1181,7 +1255,7 @@ bool ChatClient::OnServerMessage(const std::string& packet)
 		if (!cleaned)
 		{
 			++m_counters.dropText;
-			return true;
+			goto done_on_server_msg;
 		}
 		++m_counters.accepted;
 		StoredLine l{};
@@ -1194,7 +1268,7 @@ bool ChatClient::OnServerMessage(const std::string& packet)
 		l.sig = decoded->signature;
 		l.raw = decoded->text;
 		AddLineLocked(std::move(l));
-		return true;
+		goto done_on_server_msg;
 	}
 
 	if (*type == "chat-error")
@@ -1210,7 +1284,7 @@ bool ChatClient::OnServerMessage(const std::string& packet)
 		{
 			AddSystemLineLocked(CleanOr(*err, ChatText::kMaxMessageCodePoints, "Chat error."));
 		}
-		return true;
+		goto done_on_server_msg;
 	}
 
 	if (*type == "chat-reported")
@@ -1218,17 +1292,22 @@ bool ChatClient::OnServerMessage(const std::string& packet)
 		const auto from = GetStr(o, "from", 36u);
 		if (m_kind != GroupKind::None && from && IsValidUuid(*from))
 			AddSystemLineLocked("Reported " + NameOfLocked(*from) + ".");
-		return true;
+		goto done_on_server_msg;
 	}
 
 	++m_counters.dropJson;
-	return true;
+	EmitDropLogLocked("unknown_chat_type", m_counters.dropJson, dropLog);
+
+done_on_server_msg:;
+	}
+	if (!dropLog.empty())
+		EmitLog(dropLog);
+	return handled;
 }
 
-std::vector<std::string> ChatClient::TakeOutbox()
+std::vector<std::string> ChatClient::TakeOutboxAt(Clock::time_point now)
 {
 	std::lock_guard lk(m_mtx);
-	const auto now = Clock::now();
 	if ((now - m_hiddenChecked) >= kIgnorePollInterval)
 	{
 		m_hiddenChecked = now;
@@ -1247,6 +1326,14 @@ std::vector<std::string> ChatClient::TakeOutbox()
 	{
 		LeaveLocked();
 	}
+	// Periodically re-publish our X25519 group key while server has not echoed it back
+	// (prevents a single dropped chat-key POST from leaving peers stuck in dropMember forever).
+	if (m_kind != GroupKind::None && m_key && m_streamReady && !m_rejoinDue && !m_rejoinSentAt)
+	{
+		const MemberState* me = FindMemberLocked(m_you);
+		if (!me || !me->kx || *me->kx != m_key->publicKey)
+			QueueKeyLocked(now);
+	}
 	ProcessPendingLocked();
 	std::vector<std::string> out(
 		std::make_move_iterator(m_outbox.begin()),
@@ -1255,12 +1342,79 @@ std::vector<std::string> ChatClient::TakeOutbox()
 	return out;
 }
 
+std::vector<std::string> ChatClient::TakeOutbox()
+{
+	return TakeOutboxAt(Clock::now());
+}
+
+void ChatClient::ExpireKeyResendTimerForTest()
+{
+	std::lock_guard lk(m_mtx);
+	if (m_keySentAt)
+		*m_keySentAt = Clock::now() - kKeyResendInterval - std::chrono::seconds(1);
+}
+
+size_t ChatClient::DispatchOutboxBatch(const std::vector<std::string>& batch,
+                                       const std::function<bool(const std::string&)>& sendFn,
+                                       bool& hadFailureOut)
+{
+	hadFailureOut = false;
+	size_t sentCount = 0u;
+	for (size_t i = 0u; i < batch.size(); ++i)
+	{
+		if (m_stopRequested.load(std::memory_order_acquire))
+			break;
+		if (sendFn(batch[i]))
+		{
+			++sentCount;
+			std::lock_guard lk(m_mtx);
+			m_outboxHeadFailCount = 0u;
+			continue;
+		}
+		hadFailureOut = true;
+		std::string dropMsg;
+		{
+			std::lock_guard lk(m_mtx);
+			// Only requeue while the current stream is still ready (disconnect resets via AwaitRejoinLocked).
+			if (m_streamReady)
+			{
+				++m_outboxHeadFailCount;
+				size_t requeueStart = i;
+				if (m_outboxHeadFailCount >= kMaxOutboxHeadRetries)
+				{
+					m_outboxHeadFailCount = 0u;
+					requeueStart = i + 1u;
+					dropMsg = "[ForGlory:Chat] dropped outbound command after " +
+						std::to_string(kMaxOutboxHeadRetries) + " failed POST retries";
+				}
+				for (size_t j = batch.size(); j > requeueStart; --j)
+				{
+					if (m_outbox.size() < kMaxOutbox)
+						m_outbox.push_front(batch[j - 1u]);
+				}
+			}
+		}
+		if (!dropMsg.empty())
+			EmitLog(dropMsg);
+		break;
+	}
+	return sentCount;
+}
+
+size_t ChatClient::FlushOutboxWithSenderForTest(std::function<bool(const std::string&)> sender)
+{
+	const auto batch = TakeOutbox();
+	bool hadFailure = false;
+	return DispatchOutboxBatch(batch, sender, hadFailure);
+}
+
 void ChatClient::OnConnectionLost()
 {
 	std::lock_guard lk(m_mtx);
 	m_streamReady = false;
 	WipeString(m_connToken);
 	m_outbox.clear();
+	m_outboxHeadFailCount = 0u;
 	if (m_kind != GroupKind::None)
 		AwaitRejoinLocked();
 }
@@ -1581,22 +1735,36 @@ bool ChatClient::PostChatCommandSync(const std::string& baseUrl, const std::stri
 	hdrs.clear();
 
 	bool ok = false;
+	DWORD statusCode = 0;
+	DWORD winErr = 0;
 	if (::WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
 		const_cast<char*>(bodyJson.data()), static_cast<DWORD>(bodyJson.size()),
 		static_cast<DWORD>(bodyJson.size()), 0) &&
 		::WinHttpReceiveResponse(hReq, nullptr))
 	{
-		DWORD statusCode = 0;
 		DWORD sz = sizeof(statusCode);
 		if (::WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
 			WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &sz, WINHTTP_NO_HEADER_INDEX))
 		{
 			ok = (statusCode >= 200 && statusCode < 300);
 		}
+		else
+		{
+			winErr = ::GetLastError();
+		}
+	}
+	else
+	{
+		winErr = ::GetLastError();
 	}
 	::WinHttpCloseHandle(hReq);
 	::WinHttpCloseHandle(hConnect);
 	::WinHttpCloseHandle(hSession);
+	if (!ok)
+	{
+		EmitLog("[ForGlory:Chat] POST /v1/chat/send failed (http=" + std::to_string(statusCode) +
+			", winErr=" + std::to_string(winErr) + ")");
+	}
 	return ok;
 #else
 	(void)baseUrl;
@@ -1628,14 +1796,22 @@ void ChatClient::OutboxThreadMain()
 		}
 
 		batch = TakeOutbox();
-		for (const std::string& msg : batch)
+		bool hadFailure = false;
+		if (!batch.empty())
 		{
-			if (m_stopRequested.load(std::memory_order_acquire))
-				break;
-			if (!PostChatCommandSync(baseUrl, token, msg))
-				break;
+			(void)DispatchOutboxBatch(
+				batch,
+				[&](const std::string& msg) { return PostChatCommandSync(baseUrl, token, msg); },
+				hadFailure);
 		}
 		WipeString(token);
+		if (hadFailure && !m_stopRequested.load(std::memory_order_acquire))
+		{
+			std::unique_lock lk(m_mtx);
+			m_outboxCv.wait_for(lk, std::chrono::milliseconds(500), [&]() {
+				return m_stopRequested.load(std::memory_order_acquire);
+			});
+		}
 	}
 }
 
@@ -1657,7 +1833,11 @@ void ChatClient::StreamThreadMain()
 		helloJson = BuildHelloJson();
 		const auto parsed = CrackAllowedUrl(baseUrl + "/v1/chat/stream");
 		if (!parsed || helloJson.empty() || helloJson.size() > kMaxPacketBytes)
+		{
+			EmitLog(std::string("[ForGlory:Chat] stream aborted before connect (urlOk=") +
+				(parsed ? "1" : "0") + ", helloBytes=" + std::to_string(helloJson.size()) + ")");
 			break;
+		}
 
 		const std::wstring ua = BuildChatHttpUserAgentWide(clientVer);
 		HINTERNET hSession = ::WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
@@ -1684,6 +1864,8 @@ void ChatClient::StreamThreadMain()
 
 		bool connectedOk = false;
 		bool authDenied = false;
+		DWORD streamStatus = 0;
+		DWORD streamErr = 0;
 		if (hReq)
 		{
 			HardenWinHttpHandles(hSession, hReq, parsed->isHttps);
@@ -1705,6 +1887,7 @@ void ChatClient::StreamThreadMain()
 				if (::WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
 					WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &sz, WINHTTP_NO_HEADER_INDEX))
 				{
+					streamStatus = statusCode;
 					if (statusCode == 401u || statusCode == 403u)
 					{
 						authDenied = true;
@@ -1748,7 +1931,19 @@ void ChatClient::StreamThreadMain()
 						}
 					}
 				}
+				else
+				{
+					streamErr = ::GetLastError();
+				}
 			}
+			else
+			{
+				streamErr = ::GetLastError();
+			}
+		}
+		else
+		{
+			streamErr = ::GetLastError();
 		}
 
 		{
@@ -1770,10 +1965,19 @@ void ChatClient::StreamThreadMain()
 			}
 		}
 
+		if (!connectedOk && !m_stopRequested.load(std::memory_order_acquire))
+		{
+			EmitLog("[ForGlory:Chat] stream connect failed (http=" + std::to_string(streamStatus) +
+				", winErr=" + std::to_string(streamErr) +
+				", authDenied=" + (authDenied ? "1" : "0") + ")");
+		}
 		if (m_stopRequested.load(std::memory_order_acquire) || authDenied)
 			break;
 		if (connectedOk)
+		{
+			EmitLog("[ForGlory:Chat] stream disconnected; reconnecting");
 			OnConnectionLost();
+		}
 
 		std::unique_lock slk(m_mtx);
 		m_streamCv.wait_for(slk, std::chrono::milliseconds(backoffMs), [&]() {

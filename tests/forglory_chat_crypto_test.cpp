@@ -582,6 +582,149 @@ namespace
 		std::filesystem::remove_all(rootTmp, ec);
 		std::printf("[PASS] TestSecurityHardeningRegressions\n");
 	}
+
+	void TestV0315ChatDeliveryResilienceAndDiagnostics()
+	{
+		namespace fs = std::filesystem;
+		std::error_code ec;
+		const fs::path rootTmp = fs::temp_directory_path() / "forglory_chat_v0315_resilience_test";
+		fs::remove_all(rootTmp, ec);
+		const fs::path dirA = rootTmp / "alice";
+		fs::create_directories(dirA, ec);
+
+		// 1. Uppercase hex UUID from user.json / launcher MUST normalize to lowercase ASCII so
+		//    BuildHelloJson(), IsValidUuid(), and chat-group `you` matching never silently reject it.
+		const std::string uidUpper = "11111111-1111-4111-8111-1111111111AA";
+		const std::string uidLower = "11111111-1111-4111-8111-1111111111aa";
+		const std::string uidPeer = "22222222-2222-4222-8222-2222222222bb";
+		ForGloryOnline::ChatClient alice;
+		alice.Configure(dirA, uidUpper, "pk_test_play_key_0123456789", "http://127.0.0.1:43180",
+			"0.3.15-cemu-poyo", /*startTransport=*/false);
+		const std::string hello = alice.BuildHelloJson();
+		picojson::value hv;
+		CRYPTO_CHECK(picojson::parse(hv, hello).empty() && hv.is<picojson::object>());
+		const auto& userObj = hv.get<picojson::object>().at("user").get<picojson::object>();
+		CRYPTO_CHECK(userObj.at("uid").get<std::string>() == uidLower);
+
+		const std::string keyA = alice.IdentityPublicKeyHex();
+		CRYPTO_CHECK(keyA.size() == 64u);
+		const CC::Identity peerId(CC::RandomKey32());
+		const std::string keyB = CC::ToHex(peerId.PublicKey());
+
+		picojson::object okPkt;
+		okPkt["type"] = picojson::value("chat-hello-ok");
+		okPkt["connToken"] = picojson::value("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+		CRYPTO_CHECK(alice.OnServerMessage(picojson::value(okPkt).serialize()));
+		CRYPTO_CHECK(alice.GetConnTokenForTest().size() == 64u);
+
+		picojson::object mA, mB;
+		mA["uid"] = picojson::value(uidLower);
+		mA["displayName"] = picojson::value("Alice");
+		mA["connectCode"] = picojson::value("ALI#287");
+		mA["idKey"] = picojson::value(keyA);
+		mA["kx"] = picojson::value();
+		mA["kxSig"] = picojson::value();
+		mB["uid"] = picojson::value(uidPeer);
+		mB["displayName"] = picojson::value("Nep");
+		mB["connectCode"] = picojson::value("NEP#24");
+		mB["idKey"] = picojson::value(keyB);
+		mB["kx"] = picojson::value();
+		mB["kxSig"] = picojson::value();
+		picojson::object grp;
+		grp["type"] = picojson::value("chat-group");
+		grp["group"] = picojson::value("room:9W28J5");
+		grp["kind"] = picojson::value("room");
+		grp["you"] = picojson::value(uidLower);
+		grp["members"] = picojson::value(picojson::array{ picojson::value(mA), picojson::value(mB) });
+		CRYPTO_CHECK(alice.OnServerMessage(picojson::value(grp).serialize()));
+		CRYPTO_CHECK(alice.HasActiveGroup());
+		CRYPTO_CHECK(alice.GetCounters().badGroups == 0u);
+		const auto firstOut = alice.TakeOutbox();
+		CRYPTO_CHECK(firstOut.size() == 1u);
+
+		// 2. Periodic unacked chat-key retry: if the initial chat-key POST dropped, TakeOutbox()
+		//    MUST re-emit chat-key after kKeyResendInterval while server has not echoed our kx,
+		//    and stop re-emitting once server echoes our kx in chat-group.
+		CRYPTO_CHECK(alice.TakeOutbox().empty());
+		alice.ExpireKeyResendTimerForTest();
+		const auto retryKeyOut = alice.TakeOutbox();
+		CRYPTO_CHECK(retryKeyOut.size() == 1u);
+		picojson::value keyVal;
+		CRYPTO_CHECK(picojson::parse(keyVal, retryKeyOut[0]).empty() && keyVal.is<picojson::object>());
+		CRYPTO_CHECK(keyVal.get<picojson::object>().at("type").get<std::string>() == "chat-key");
+		const std::string aliceKxHex = keyVal.get<picojson::object>().at("kx").get<std::string>();
+		const std::string aliceSigHex = keyVal.get<picojson::object>().at("sig").get<std::string>();
+
+		// Echo alice's kx + peer's kx in chat-group so both can exchange messages.
+		const CC::GroupKey peerKx = CC::NewGroupKey();
+		const std::string peerKxHex = CC::ToHex(peerKx.publicKey);
+		const std::string peerKxSigHex = CC::ToHex(peerId.Sign(CC::KxSigMessage("room:9W28J5", peerKx.publicKey)));
+		mA["kx"] = picojson::value(aliceKxHex);
+		mA["kxSig"] = picojson::value(aliceSigHex);
+		mB["kx"] = picojson::value(peerKxHex);
+		mB["kxSig"] = picojson::value(peerKxSigHex);
+		grp["members"] = picojson::value(picojson::array{ picojson::value(mA), picojson::value(mB) });
+		CRYPTO_CHECK(alice.OnServerMessage(picojson::value(grp).serialize()));
+		alice.ExpireKeyResendTimerForTest();
+		CRYPTO_CHECK(alice.TakeOutbox().empty());
+
+		// 3. Transient HTTP POST failure MUST requeue outbound chat-send instead of silently dropping it!
+		std::vector<std::string> diagLogs;
+		alice.SetLogCallback([&](const std::string& line) { diagLogs.push_back(line); });
+		CRYPTO_CHECK(alice.Send("Rematch ready?") == ForGloryOnline::ChatClient::SendResult::Sent);
+		int sendAttempts = 0;
+		std::vector<std::string> delivered;
+		// First flush fails transiently -> 0 sent, message stays in outbox!
+		const size_t sentAttempt1 = alice.FlushOutboxWithSenderForTest([&](const std::string&) {
+			++sendAttempts;
+			return false;
+		});
+		CRYPTO_CHECK(sentAttempt1 == 0u && sendAttempts == 1);
+		// Second flush succeeds -> message delivered intact!
+		const size_t sentAttempt2 = alice.FlushOutboxWithSenderForTest([&](const std::string& body) {
+			++sendAttempts;
+			delivered.push_back(body);
+			return true;
+		});
+		CRYPTO_CHECK(sentAttempt2 == 1u && delivered.size() == 1u);
+		CRYPTO_CHECK(delivered[0].find("\"chat-send\"") != std::string::npos);
+
+		// 4. Persistent failure (5 consecutive POST failures) drops cleanly with diagnostic log (zero plaintext).
+		CRYPTO_CHECK(alice.Send("secret-plaintext-never-logged") == ForGloryOnline::ChatClient::SendResult::Sent);
+		for (int attempt = 0; attempt < 5; ++attempt)
+		{
+			CRYPTO_CHECK(alice.FlushOutboxWithSenderForTest([](const std::string&) { return false; }) == 0u);
+		}
+		CRYPTO_CHECK(alice.TakeOutbox().empty());
+		bool sawDropLog = false;
+		for (const auto& l : diagLogs)
+		{
+			CRYPTO_CHECK(l.find("secret-plaintext-never-logged") == std::string::npos);
+			if (l.find("failed POST retries") != std::string::npos)
+				sawDropLog = true;
+		}
+		CRYPTO_CHECK(sawDropLog);
+
+		// 5. Dropped incoming message (unknown sender / missing pair) logs zero-PII diagnostic reason.
+		picojson::object badMsg;
+		badMsg["type"] = picojson::value("chat-msg");
+		badMsg["group"] = picojson::value("room:9W28J5");
+		badMsg["from"] = picojson::value("33333333-3333-4333-8333-3333333333cc");
+		badMsg["box"] = picojson::value("deadbeef");
+		CRYPTO_CHECK(alice.OnServerMessage(picojson::value(badMsg).serialize()));
+		CRYPTO_CHECK(alice.GetCounters().dropMember == 1u);
+		bool sawDropMemberLog = false;
+		for (const auto& l : diagLogs)
+		{
+			if (l.find("msg_no_pair_or_member") != std::string::npos)
+				sawDropMemberLog = true;
+		}
+		CRYPTO_CHECK(sawDropMemberLog);
+
+		alice.Shutdown();
+		fs::remove_all(rootTmp, ec);
+		std::printf("[PASS] TestV0315ChatDeliveryResilienceAndDiagnostics\n");
+	}
 } // namespace
 
 int main()
@@ -591,6 +734,7 @@ int main()
 	TestTwoPeerChatClientProtocolAndReport();
 	TestDirectCssChromeAndMockup03Helpers();
 	TestSecurityHardeningRegressions();
-	std::printf("ALL ForGloryChatCrypto TESTS PASSED (5/5)\n");
+	TestV0315ChatDeliveryResilienceAndDiagnostics();
+	std::printf("ALL ForGloryChatCrypto TESTS PASSED (6/6)\n");
 	return 0;
 }

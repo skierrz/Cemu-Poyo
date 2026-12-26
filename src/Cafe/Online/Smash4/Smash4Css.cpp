@@ -344,7 +344,7 @@ namespace Smash4Online::Detail
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (fgMode)
 		{
-			modOverlayActive = ForGloryOnline::Extensions::IsModRulesetOverlayActive();
+			modOverlayActive = ForGloryOnline::Extensions::IsModRulesetOverlayActiveForOnlineDefault();
 			ForGloryOnline::Extensions::GetDefaultOnlineRules(
 				modStocks, modMins, modTeamAttack, modPauseAllowed);
 			const auto officialMode = (mode == BrawlOnlineCore::SearchMode::Twos)

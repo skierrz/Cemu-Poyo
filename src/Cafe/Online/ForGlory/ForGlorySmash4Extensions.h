@@ -193,6 +193,10 @@ namespace ForGloryOnline::Extensions
 	// and auto-yields host trigger-click synthesis if a guest .asm mod owns trigger separation.
 	void RefreshGcTriggerFixAutoYield() noexcept;
 	bool IsModRulesetOverlayActive() noexcept;
+	// True only when a non-staged mod-shipped/built-in/explicit ruleset overlay should drive
+	// deterministic non-Room online queues (Ranked/Unranked/Direct/2v2).
+	bool IsModRulesetOverlayActiveForOnlineDefault() noexcept;
+	std::string GetModRulesetResolvedSourceForLog() noexcept;
 	void GetDefaultOnlineRules(uint8_t& outStocks, uint8_t& outTimeMinutes,
 	                           bool& outTeamAttack, bool& outPauseAllowed) noexcept;
 	void GetDefaultOnlineHandicapPolicy(uint8_t& outHandicapMode, uint16_t& outMaxHandicapPct) noexcept;

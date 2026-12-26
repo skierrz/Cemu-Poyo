@@ -530,7 +530,44 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern BrawlOnlineCore::RoomSnapshot g_room;
 	extern std::vector<RoomRulesetDefinition> g_roomRulesetCatalog;
 	extern uint32_t g_lastReportedSetGame;
+	struct RoomLobbySyncState
+	{
+		enum class PendingOp : uint8_t
+		{
+			None = 0,
+			Create = 1,
+			Join = 2,
+		};
+
+		PendingOp pendingOp = PendingOp::None;
+		bool localIntendedReady = false;
+		uint64_t unconfirmedTxMs = 0u;
+		uint64_t readyReconcileTxMs = 0u;
+
+		void Reset() noexcept
+		{
+			pendingOp = PendingOp::None;
+			localIntendedReady = false;
+			unconfirmedTxMs = 0u;
+			readyReconcileTxMs = 0u;
+		}
+
+		void BeginPending(PendingOp op, uint64_t nowMs) noexcept
+		{
+			pendingOp = op;
+			unconfirmedTxMs = nowMs;
+		}
+
+		void OnConfirmed() noexcept
+		{
+			pendingOp = PendingOp::None;
+			unconfirmedTxMs = 0u;
+		}
+	};
+
 	extern bool g_roomMatchStartRequested;
+	extern RoomLobbySyncState g_roomLobbySync;
+	extern bool g_chatConfigDirty;
 	extern uint8_t g_lastRoomPlayerCount;
 	extern bool g_ipcAutoStartRoomHost;
 	extern uint8_t g_ipcExpectedMinPlayers;

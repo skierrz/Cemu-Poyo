@@ -1314,7 +1314,12 @@ namespace Smash4Online::Detail
 		g_sssLifecycle.store(SssSceneLifecycle::Inactive, std::memory_order_release);
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
+		{
 			ForGloryOnline::Extensions::RefreshGcTriggerFixAutoYield();
+			// Guarantee SaveUnlockPlugin retries live save patching on every online & offline CSS entry
+			// (covers brand-new blank saves whose SaveManager init completed after early boot scenes).
+			ForGloryOnline::Extensions::OnSceneChange("CharacterSelectNormalScene");
+		}
 #endif
 		bool isOnlineCss = false;
 		bool armedBaseCapture = false;
@@ -1457,11 +1462,19 @@ namespace Smash4Online::Detail
 				g_deferredQueue.Clear();
 				g_onlineCssLock = false;
 				g_roomLocalReady = false;
+				g_lastReportedRoomReady = false;
+				g_lastReportedRoomCoinPlaced = false;
+				g_lastReportedRoomCoinFid = 0xFFu;
+				g_lastReportedRoomCoinCid = 0u;
 				g_finalizeWinnerSeen = false;
 				g_matchEndedSeen = false;
 				ResetMatchEndGateLocked();
 				TransitionPhaseLocked(MatchLifecyclePhase::CssInteractive, ExitDisposition::None);
 			}
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (IsForGloryMode() && inRoomNow)
+				ForGloryOnline::CoreBackend::RoomNotifyReturnedToLobby();
+#endif
 			cemuLog_log(LogType::Force, "[Smash4Online] Native return complete: PushCSS entered (state -> local_css_idle)");
 			if (isOnlineCss)
 				UpdateOnlineCssMsbtOverrides();

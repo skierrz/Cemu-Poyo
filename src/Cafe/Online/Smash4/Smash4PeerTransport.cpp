@@ -2688,15 +2688,64 @@ namespace Smash4Online::Detail
 				{
 					if (rxSk.setupKey != localKey)
 					{
+						uint8_t diagStyle = 1u;
+						uint8_t diagDmg = 10u;
+						uint8_t diagItems = 0u;
+						bool diagScore = false;
+						bool diagGauge = true;
+						bool diagPause = setup.pauseEnabled;
+						const bool diagInRoom = GetRoomRuleOverridesForMatch(
+							diagStyle, diagDmg, diagItems, diagScore, diagGauge, diagPause);
 						const EffectiveHandicapPolicy diagHc = GetActiveOnlineHandicapPolicy();
+						int diagMode = 0;
+						{
+							std::lock_guard lk(g_mtx);
+							diagMode = static_cast<int>(g_activeSearchMode);
+						}
+						std::string diagManifest8 = "00000000";
+						bool diagModOverlay = false;
+						std::string diagModSrc = "none";
+#if defined(ENABLE_4GLORY_PLUGIN)
+						if (IsForGloryMode())
+						{
+							const auto mf = ForGloryOnline::CoreBackend::GetActiveManifestSha256();
+							char mfBuf[16]{};
+							std::snprintf(mfBuf, sizeof(mfBuf), "%02x%02x%02x%02x", mf[0], mf[1], mf[2], mf[3]);
+							diagManifest8 = mfBuf;
+							diagModOverlay = ForGloryOnline::Extensions::IsModRulesetOverlayActiveForOnlineDefault();
+							diagModSrc = ForGloryOnline::Extensions::GetModRulesetResolvedSourceForLog();
+						}
+#endif
+						std::string diagSlots;
+						for (int si = 0; si < 8; ++si)
+						{
+							const auto& sp = setup.players[si];
+							if (!sp.active)
+								continue;
+							if (!diagSlots.empty())
+								diagSlots.push_back(',');
+							char sb[64]{};
+							std::snprintf(sb, sizeof(sb), "p%d=%u:%u:pad%u:t%u:m%d",
+								si, static_cast<unsigned>(sp.fighterId), static_cast<unsigned>(sp.costumeId),
+								static_cast<unsigned>(sp.padSlot), static_cast<unsigned>(sp.teamId),
+								sp.hasMii ? 1 : 0);
+							diagSlots += sb;
+						}
 						cemuLog_log(LogType::Force,
-							"[Smash4S4SK] SETUP KEY MISMATCH! local=0x{:016x} peer[slot={}]=0x{:016x} (stage={}, stocks={}, mins={}, pause={}, hc={}:{}, teams={}, teamAtk={}, gcMask=0x{:x}, seed=0x{:016x})",
+							"[Smash4S4SK] SETUP KEY MISMATCH! local=0x{:016x} peer[slot={}]=0x{:016x} "
+							"(stage={}:f{}, style={}, stocks={}, mins={}, dmg={}, items={}, score={}, gauge={}, pause={}, "
+							"hc={}:{}, miiSize={}, teams={}, teamAtk={}, gcMask=0x{:x}, seed=0x{:016x}, "
+							"mode={}, inRoom={}, modOverlay={}, modSrc={}, manifest8={}, slots=[{}])",
 							static_cast<unsigned long long>(localKey), rxSk.slot, static_cast<unsigned long long>(rxSk.setupKey),
-							static_cast<unsigned>(setup.stageId), static_cast<unsigned>(setup.stockCount),
-							static_cast<unsigned>(setup.timeMinutes), setup.pauseEnabled ? 1 : 0,
-							static_cast<unsigned>(diagHc.handicapMode), static_cast<unsigned>(diagHc.maxHandicapPct),
+							static_cast<unsigned>(setup.stageId), static_cast<unsigned>(setup.stageForm),
+							static_cast<unsigned>(diagStyle), static_cast<unsigned>(setup.stockCount),
+							static_cast<unsigned>(setup.timeMinutes), static_cast<unsigned>(diagDmg),
+							static_cast<unsigned>(diagItems), diagScore ? 1 : 0, diagGauge ? 1 : 0,
+							diagPause ? 1 : 0, static_cast<unsigned>(diagHc.handicapMode),
+							static_cast<unsigned>(diagHc.maxHandicapPct), setup.allowCustomMiiSize ? 1 : 0,
 							setup.teamBattle ? 1 : 0, setup.teamAttack ? 1 : 0,
-							static_cast<unsigned>(gcSlotMaskOut), static_cast<unsigned long long>(setup.matchSeed));
+							static_cast<unsigned>(gcSlotMaskOut), static_cast<unsigned long long>(setup.matchSeed),
+							diagMode, diagInRoom ? 1 : 0, diagModOverlay ? 1 : 0, diagModSrc, diagManifest8, diagSlots);
 						{
 							char hexLocal[32]{};
 							char hexPeer[32]{};

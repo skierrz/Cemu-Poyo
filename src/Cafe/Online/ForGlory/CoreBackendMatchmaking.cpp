@@ -83,6 +83,8 @@ namespace ForGloryOnline::CoreBackend
 		std::vector<RoomRulesetDefinition> g_roomRulesetCatalog;
 		uint32_t g_lastReportedSetGame = 0u;
 		bool g_roomMatchStartRequested = false;
+		RoomLobbySyncState g_roomLobbySync{};
+		bool g_chatConfigDirty = false;
 		uint8_t g_lastRoomPlayerCount = 0u;
 		uint16_t g_sharedMmGameplayPort = 0u;
 		bool g_ipcAutoStartRoomHost = false;
@@ -198,6 +200,7 @@ namespace ForGloryOnline::CoreBackend
 			g_hostDesiredRoomMaxPlayers = 0u;
 			g_hostDesiredRoomMaxRetries = 0u;
 			g_lastNotEnoughPlayersLogMs = 0u;
+			g_roomLobbySync.Reset();
 			g_lastSentRoomMemberStateValid = false;
 			g_lastSentRoomMemberCode.clear();
 			g_lastSentRoomMemberFlags = 0u;
@@ -212,6 +215,14 @@ namespace ForGloryOnline::CoreBackend
 				return;
 			if (g_searchMode == BrawlOnlineCore::SearchMode::Direct && !g_activeDirectCode.empty())
 				return;
+			// Never send RoomMemberState (0x27) over a one-shot ephemeral socket while an active
+			// match owns the handed-over UDP port (prevents poisoning room member addr/in_lobby).
+			if (g_handoverConsumed ||
+			    g_mmClient.state() == smash4_online::MatchmakingState::kMatchFound ||
+			    !g_mmSock.IsOpen())
+			{
+				return;
+			}
 			if (g_room.localSlot < 0 || g_room.localSlot >= static_cast<int>(g_room.slots.size()))
 				return;
 
@@ -488,10 +499,39 @@ namespace ForGloryOnline::CoreBackend
 			bool hostCapPendingIgnored = false;
 			ReconcileHostRoomCapacityLocked(
 				mmMaxP, occupiedCount, hasConfirmedMmMax, /*countRetryAttempt=*/false, hostCapPendingIgnored);
-			if (g_room.isHost && !g_ipcAutoStartRoomHost &&
-			    g_lastRoomPlayerCount > 0u && occupiedCount > g_lastRoomPlayerCount)
+			const bool hostSawNewGuestJoin =
+				(g_room.isHost && !g_ipcAutoStartRoomHost &&
+				 g_lastRoomPlayerCount > 0u && occupiedCount > g_lastRoomPlayerCount);
+			if (hostSawNewGuestJoin)
 			{
 				g_roomMatchStartRequested = false;
+				g_roomLobbySync.localIntendedReady = false;
+				if (g_room.localSlot >= 0 && g_room.localSlot < static_cast<int>(g_room.slots.size()) &&
+				    g_room.slots[static_cast<size_t>(g_room.localSlot)].ready)
+				{
+					g_room.slots[static_cast<size_t>(g_room.localSlot)].ready = false;
+					SendRoomMemberStateLocked(/*wantsRoster=*/false, /*force=*/true);
+				}
+			}
+			// Reconcile local intended READY against authoritative RoomRoster (fixes post-Game-1
+			// race where Guest/Host readied while room.in_game was clearing or a 0x27 packet dropped).
+			if (!hostSawNewGuestJoin && g_roomLobbySync.localIntendedReady &&
+			    g_room.localSlot >= 0 && g_room.localSlot < static_cast<int>(g_room.slots.size()))
+			{
+				auto& localSl = g_room.slots[static_cast<size_t>(g_room.localSlot)];
+				if (localSl.occupied && !localSl.inGame && !localSl.sittingOut && !localSl.ready)
+				{
+					localSl.ready = true;
+					if (g_room.isHost && occupiedCount >= 2u)
+						g_roomMatchStartRequested = true;
+					const uint64_t nowMs = MonotonicNowMs();
+					if (g_roomLobbySync.readyReconcileTxMs == 0u ||
+					    (nowMs - g_roomLobbySync.readyReconcileTxMs) >= 500u)
+					{
+						g_roomLobbySync.readyReconcileTxMs = nowMs;
+						SendRoomMemberStateLocked(/*wantsRoster=*/true, /*force=*/true);
+					}
+				}
 			}
 			g_lastRoomPlayerCount = occupiedCount;
 			g_room.statusText = "Room " + g_room.code + " (" +
@@ -1016,6 +1056,8 @@ namespace ForGloryOnline::CoreBackend
 			const std::string prevHost = g_mmHost;
 			const uint16_t prevPort = g_mmPort;
 			const std::string prevUid = g_userIdentity.uid_str;
+			const std::string prevPlayKey = g_userIdentity.play_key;
+			const std::string prevAccountsUrl = g_accountsUrl;
 			const std::string prevTag = g_userIdentity.effective_player_tag();
 
 			smash4_online::UserIdentity parsed{};
@@ -1084,7 +1126,69 @@ namespace ForGloryOnline::CoreBackend
 					g_clientId = GenerateClientId(g_userIdentity.uid_str, g_userIdentity.effective_player_tag());
 				if (endpointChanged || identityChanged)
 					ConfigureMmClientLocked();
+				if (g_userIdentity.uid_str != prevUid ||
+				    g_userIdentity.play_key != prevPlayKey ||
+				    g_accountsUrl != prevAccountsUrl)
+				{
+					g_chatConfigDirty = true;
+				}
 			}
+		}
+
+		void ConfigureChatClientSnapshotLocked(
+			std::filesystem::path& outDir,
+			std::string& outUid,
+			std::string& outPlayKey,
+			std::string& outBaseUrl,
+			std::string& outClientVer,
+			bool& outStartTransport)
+		{
+			std::string chatBaseUrl;
+			bool explicitChatApi = false;
+			if (const char* chatEnv = LookupEnv4Glory("CHAT_API"); chatEnv && chatEnv[0])
+			{
+				chatBaseUrl = TrimAscii(chatEnv);
+				explicitChatApi = true;
+			}
+			else
+			{
+				chatBaseUrl = TrimAscii(g_accountsUrl);
+			}
+			const bool mmIsLoopback =
+				(g_mmHost == "127.0.0.1" || g_mmHost == "::1" || g_mmHost == "localhost");
+			const bool chatUrlIsLoopback =
+				(chatBaseUrl.rfind("http://127.0.0.1", 0) == 0 ||
+				 chatBaseUrl.rfind("http://localhost", 0) == 0 ||
+				 chatBaseUrl.rfind("http://[::1]", 0) == 0);
+			const bool chatDisabledEnv = ParseEnvBool4Glory("DISABLE_CHAT", false);
+			const bool chatStreamDisabledEnv = ParseEnvBool4Glory("CHAT_STREAM_DISABLE", false);
+			outStartTransport = !chatDisabledEnv && !chatStreamDisabledEnv && !IsLocalChatDisabled() &&
+				(explicitChatApi || !mmIsLoopback || chatUrlIsLoopback);
+			outDir = g_onlineDir;
+			outUid = g_userIdentity.uid_str;
+			outPlayKey = g_userIdentity.play_key;
+			outBaseUrl = std::move(chatBaseUrl);
+			outClientVer = ResolveMatchTelemetryClientVersion();
+			g_chatConfigDirty = false;
+		}
+
+		void MaybeReconfigureChatClientUnlocked()
+		{
+			std::filesystem::path chatOnlineDir;
+			std::string chatUid;
+			std::string chatPlayKey;
+			std::string chatBaseUrl;
+			std::string clientVer;
+			bool startChatTransport = false;
+			{
+				std::lock_guard lk(g_mtx);
+				if (!g_initialized || !g_chatConfigDirty)
+					return;
+				ConfigureChatClientSnapshotLocked(
+					chatOnlineDir, chatUid, chatPlayKey, chatBaseUrl, clientVer, startChatTransport);
+			}
+			ForGloryOnline::GlobalChatClient().Configure(
+				chatOnlineDir, chatUid, chatPlayKey, chatBaseUrl, clientVer, startChatTransport);
 		}
 
 		void PrepareNatAndIpv6ForMmLocked(uint32_t headstartMs)
@@ -1680,9 +1784,42 @@ namespace ForGloryOnline::CoreBackend
 					// Gate kInRoom slot sync strictly on a confirmed RoomReply (room_current_players() > 0u).
 					// While unconfirmed, preserve joining = !isHost and NEVER overwrite localSlot, isHost, or slots[0].
 					g_room.joining = !g_room.isHost;
+					// Retransmit unconfirmed RoomCreate / RoomJoin every 1000ms so a single dropped
+					// UDP datagram cannot strand a player outside the lobby forever.
+					if (g_room.inRoom && !g_room.code.empty() && g_mmSock.IsOpen())
+					{
+						const uint64_t nowMs = MonotonicNowMs();
+						if (g_roomLobbySync.unconfirmedTxMs == 0u)
+						{
+							g_roomLobbySync.unconfirmedTxMs = nowMs;
+						}
+						else if ((nowMs - g_roomLobbySync.unconfirmedTxMs) >= 1000u)
+						{
+							g_roomLobbySync.unconfirmedTxMs = nowMs;
+							ConfigureMmClientLocked();
+							std::string retryErr;
+							const bool retryOk = (g_roomLobbySync.pendingOp == RoomLobbySyncState::PendingOp::Create)
+								? g_mmClient.create_room(
+									g_room.code,
+									std::clamp<uint8_t>(g_room.maxPlayers, 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers)),
+									!g_room.isPublic,
+									&retryErr)
+								: g_mmClient.join_room(g_room.code, &retryErr);
+							if (retryOk)
+							{
+								auto retryOut = g_mmClient.poll_outbound_datagrams();
+								for (auto& dgram : retryOut)
+								{
+									(void)StampRoomRosterFlagOnOutboundSm4m(dgram);
+									(void)g_mmSock.SendDatagram(dgram.data(), dgram.size());
+								}
+							}
+						}
+					}
 				}
 				else if (!isDirectRoom)
 				{
+					g_roomLobbySync.OnConfirmed();
 					if (!g_mmClient.room_code().empty())
 						g_room.code = g_mmClient.room_code();
 					const bool hasAuthoritativeRoster =
@@ -1794,6 +1931,7 @@ namespace ForGloryOnline::CoreBackend
 						// A new Guest just joined: clear any stale Host-ready start flag so the
 						// room never launches before the Guest has picked a fighter on Room CSS.
 						g_roomMatchStartRequested = false;
+						g_roomLobbySync.localIntendedReady = false;
 						if (!g_room.slots.empty())
 							g_room.slots[0].ready = false;
 					}
@@ -2001,6 +2139,7 @@ namespace ForGloryOnline::CoreBackend
 			else if (mmSt == smash4_online::MatchmakingState::kMatchFound && g_mmClient.has_match_assignment())
 			{
 				g_roomMatchStartRequested = false;
+				g_roomLobbySync.Reset();
 				g_ipcAutoStartRoomHost = false;
 				g_directAutoCreatePending = false;
 				if (!g_hasStoredAssignment || g_storedAssignment.match_id != g_mmClient.match_assignment().match_id)
@@ -2055,6 +2194,7 @@ namespace ForGloryOnline::CoreBackend
 			{
 				g_lastSearchError = g_mmClient.last_error_notice();
 				g_roomMatchStartRequested = false;
+				g_roomLobbySync.Reset();
 				g_ipcAutoStartRoomHost = false;
 				if (g_room.inRoom || g_room.joining)
 				{
@@ -2400,32 +2540,16 @@ namespace ForGloryOnline::CoreBackend
 
 		// Configure invisible E2EE chat client (loads/creates chat-identity.key + chat-hidden.json,
 		// opens persistent WinHTTP NDJSON stream to {base}/v1/chat/stream when online credentials exist).
+		std::filesystem::path chatOnlineDir;
+		std::string chatUid;
+		std::string chatPlayKey;
 		std::string chatBaseUrl;
-		bool explicitChatApi = false;
-		if (const char* chatEnv = Detail::LookupEnv4Glory("CHAT_API"); chatEnv && chatEnv[0])
-		{
-			chatBaseUrl = Detail::TrimAscii(chatEnv);
-			explicitChatApi = true;
-		}
-		else
-		{
-			chatBaseUrl = Detail::TrimAscii(Detail::g_accountsUrl);
-		}
-		const bool mmIsLoopback =
-			(Detail::g_mmHost == "127.0.0.1" || Detail::g_mmHost == "::1" || Detail::g_mmHost == "localhost");
-		const bool chatUrlIsLoopback =
-			(chatBaseUrl.rfind("http://127.0.0.1", 0) == 0 ||
-			 chatBaseUrl.rfind("http://localhost", 0) == 0 ||
-			 chatBaseUrl.rfind("http://[::1]", 0) == 0);
-		const bool chatDisabledEnv = Detail::ParseEnvBool4Glory("DISABLE_CHAT", false);
-		const bool chatStreamDisabledEnv = Detail::ParseEnvBool4Glory("CHAT_STREAM_DISABLE", false);
-		const bool startChatTransport = !chatDisabledEnv && !chatStreamDisabledEnv && !IsLocalChatDisabled() &&
-			(explicitChatApi || !mmIsLoopback || chatUrlIsLoopback);
-		const std::filesystem::path chatOnlineDir = Detail::g_onlineDir;
-		const std::string chatUid = Detail::g_userIdentity.uid_str;
-		const std::string chatPlayKey = Detail::g_userIdentity.play_key;
-		const std::string clientVer = ResolveMatchTelemetryClientVersion();
+		std::string clientVer;
+		bool startChatTransport = false;
+		Detail::ConfigureChatClientSnapshotLocked(
+			chatOnlineDir, chatUid, chatPlayKey, chatBaseUrl, clientVer, startChatTransport);
 		lk.unlock();
+		ForGloryOnline::GlobalChatClient().SetLogCallback(&Detail::EmitLog);
 		ForGloryOnline::GlobalChatClient().Configure(
 			chatOnlineDir, chatUid, chatPlayKey, chatBaseUrl, clientVer, startChatTransport);
 		RefreshOfficialRulesetsAsync(/*force=*/false);
@@ -2773,6 +2897,7 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_room.teamColors = teams;
 		Detail::g_ipcExpectedMinPlayers = teams ? 4u : 2u;
 		Detail::InitRoomSlotsLocked(teams ? 4u : 2u, true, Detail::g_mmClient.room_code().empty() ? preferred : Detail::g_mmClient.room_code());
+		Detail::g_roomLobbySync.BeginPending(Detail::RoomLobbySyncState::PendingOp::Create, Detail::MonotonicNowMs());
 		Detail::FlushAndPumpMmLocked();
 		Detail::WriteGameStatusLocked(true);
 		return true;
@@ -2822,6 +2947,7 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_room.friendsOnly = false;
 		Detail::g_room.inviteOnly = false;
 		Detail::InitRoomSlotsLocked(4u, false, norm);
+		Detail::g_roomLobbySync.BeginPending(Detail::RoomLobbySyncState::PendingOp::Join, Detail::MonotonicNowMs());
 		Detail::FlushAndPumpMmLocked();
 		Detail::WriteGameStatusLocked(true);
 		return true;
@@ -3017,6 +3143,7 @@ namespace ForGloryOnline::CoreBackend
 		sl.ready = ready;
 		sl.fighterId = fighterId;
 		sl.costumeId = costumeId;
+		Detail::g_roomLobbySync.localIntendedReady = ready;
 		Detail::g_room.gameNumber = std::max<uint32_t>(1u, game);
 		uint8_t occupiedCount = 0u;
 		for (const auto& s : Detail::g_room.slots)
@@ -3024,10 +3151,14 @@ namespace ForGloryOnline::CoreBackend
 			if (s.occupied)
 				++occupiedCount;
 		}
-		if (ready && Detail::g_room.isHost && occupiedCount >= 2u)
+		const uint8_t effPlayers = std::max<uint8_t>(occupiedCount, Detail::g_mmClient.room_current_players());
+		if (ready && Detail::g_room.isHost && effPlayers >= 2u)
 			Detail::g_roomMatchStartRequested = true;
 		else if (!ready)
+		{
 			Detail::g_roomMatchStartRequested = false;
+			Detail::g_roomLobbySync.readyReconcileTxMs = 0u;
+		}
 		Detail::SendRoomMemberStateLocked(/*wantsRoster=*/true);
 	}
 
@@ -3305,13 +3436,16 @@ namespace ForGloryOnline::CoreBackend
 
 	void GameAliveBeat()
 	{
-		std::lock_guard lk(Detail::g_mtx);
-		if (!Detail::g_initialized)
-			return;
-		Detail::FlushAndPumpMmLocked();
-		Detail::PollJoinRoomIpcLocked(false);
-		Detail::WriteGameStatusLocked(false);
-		Detail::SpectatePumpOnceLocked(0ull);
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			if (!Detail::g_initialized)
+				return;
+			Detail::FlushAndPumpMmLocked();
+			Detail::PollJoinRoomIpcLocked(false);
+			Detail::WriteGameStatusLocked(false);
+			Detail::SpectatePumpOnceLocked(0ull);
+		}
+		Detail::MaybeReconfigureChatClientUnlocked();
 	}
 
 	void NotifyMatchSessionEnded()
@@ -3394,6 +3528,7 @@ namespace ForGloryOnline::CoreBackend
 				}
 				else
 				{
+					Detail::g_roomLobbySync.BeginPending(Detail::RoomLobbySyncState::PendingOp::Join, Detail::MonotonicNowMs());
 					Detail::FlushAndPumpMmLocked();
 				}
 				Detail::WriteGameStatusLocked(true);
@@ -3416,15 +3551,84 @@ namespace ForGloryOnline::CoreBackend
 		}
 	}
 
-	BrawlOnlineCore::RoomSnapshot GetRoomSnapshot()
+	void RoomNotifyReturnedToLobby()
 	{
 		std::lock_guard lk(Detail::g_mtx);
-		if (Detail::g_initialized)
+		if (!Detail::g_initialized || !Detail::g_room.inRoom || Detail::g_room.code.empty())
+			return;
+		if (Detail::g_searchMode == BrawlOnlineCore::SearchMode::Direct && !Detail::g_activeDirectCode.empty())
+			return;
+		// Critical race guard: if Game 2 MatchFound already arrived while exiting Results,
+		// NEVER reset g_mmClient or drop the stored assignment!
+		if (Detail::g_mmClient.state() == smash4_online::MatchmakingState::kMatchFound &&
+		    Detail::g_hasStoredAssignment && !Detail::g_handoverConsumed)
 		{
-			Detail::PollJoinRoomIpcLocked(false);
-			Detail::FlushAndPumpMmLocked();
-			Detail::WriteGameStatusLocked(false);
+			return;
 		}
-		return Detail::g_room;
+
+		bool localWasInGame = false;
+		Detail::g_roomLobbySync.Reset();
+		Detail::g_roomMatchStartRequested = false;
+		Detail::g_lastSentRoomMemberStateValid = false;
+		if (Detail::g_handoverConsumed)
+		{
+			// The previous match's handover was already consumed and we are now back on Room CSS;
+			// clear stale handover flags so SendRoomMemberStateLocked() can transmit Game 2+ packets.
+			Detail::g_handoverConsumed = false;
+			Detail::g_hasStoredAssignment = false;
+			Detail::g_hasStoredHandoverPlan = false;
+		}
+		if (Detail::g_room.localSlot >= 0 &&
+		    Detail::g_room.localSlot < static_cast<int>(Detail::g_room.slots.size()))
+		{
+			auto& localSl = Detail::g_room.slots[static_cast<size_t>(Detail::g_room.localSlot)];
+			localWasInGame = localSl.inGame;
+			localSl.ready = false;
+			localSl.inGame = false;
+		}
+
+		(void)Detail::g_mmSock.EnsureOpen();
+		const bool confirmedInLobby =
+			(Detail::g_mmClient.state() == smash4_online::MatchmakingState::kInRoom &&
+			 Detail::g_mmClient.room_current_players() > 0u &&
+			 !localWasInGame);
+		if (!confirmedInLobby)
+		{
+			Detail::g_handoverConsumed = false;
+			Detail::g_hasStoredAssignment = false;
+			Detail::g_hasStoredHandoverPlan = false;
+			Detail::ConfigureMmClientLocked();
+			std::string rejoinErr;
+			if (Detail::g_mmClient.join_room(Detail::g_room.code, &rejoinErr))
+			{
+				Detail::g_roomLobbySync.BeginPending(Detail::RoomLobbySyncState::PendingOp::Join, Detail::MonotonicNowMs());
+				Detail::FlushAndPumpMmLocked();
+			}
+			else if (!rejoinErr.empty())
+			{
+				Detail::EmitLog("RoomNotifyReturnedToLobby rejoin failed for " + Detail::g_room.code + ": " + rejoinErr);
+			}
+		}
+		else
+		{
+			Detail::SendRoomMemberStateLocked(/*wantsRoster=*/true, /*force=*/true);
+		}
+	}
+
+	BrawlOnlineCore::RoomSnapshot GetRoomSnapshot()
+	{
+		BrawlOnlineCore::RoomSnapshot snap;
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			if (Detail::g_initialized)
+			{
+				Detail::PollJoinRoomIpcLocked(false);
+				Detail::FlushAndPumpMmLocked();
+				Detail::WriteGameStatusLocked(false);
+			}
+			snap = Detail::g_room;
+		}
+		Detail::MaybeReconfigureChatClientUnlocked();
+		return snap;
 	}
 } // namespace ForGloryOnline::CoreBackend

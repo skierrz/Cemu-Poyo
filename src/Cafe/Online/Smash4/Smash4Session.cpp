@@ -3701,6 +3701,10 @@ namespace Smash4Online
 						// first and presses START to search (zero auto-queue before character selection!).
 						if (room.inRoom || room.joining)
 							RoomLeave();
+#if defined(ENABLE_4GLORY_PLUGIN)
+						if (IsForGloryMode())
+							ForGloryOnline::Extensions::SetModRulesetSuspendedForOnlineRoom(false);
+#endif
 						if (curState == State::Searching)
 							CancelMatchmaking();
 						EnsureBrawlOnlineCoreInit();
@@ -3724,6 +3728,11 @@ namespace Smash4Online
 							ClearMatchSessionHandoverStateLocked();
 							g_onlineCssSession = true;
 							g_roomBarFocused = false;
+							g_roomLocalReady = false;
+							g_lastReportedRoomReady = false;
+							g_lastReportedRoomCoinPlaced = false;
+							g_lastReportedRoomCoinFid = 0xFFu;
+							g_lastReportedRoomCoinCid = 0u;
 							g_inRoomSessionMode = false;
 							g_inTwosPartyMode = false;
 							g_directRandomStagePoolKey.clear();

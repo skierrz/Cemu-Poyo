@@ -227,6 +227,7 @@ namespace ForGloryOnline::CoreBackend
 	bool IsMmSocketOpenForTest();
 	void GameAliveBeat();
 	void NotifyMatchSessionEnded();
+	void RoomNotifyReturnedToLobby();
 	BrawlOnlineCore::RoomSnapshot GetRoomSnapshot();
 
 	void StageSetupBegin(int localPort, const std::vector<uint16_t>& starters = {},

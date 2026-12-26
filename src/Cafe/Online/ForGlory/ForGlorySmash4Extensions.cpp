@@ -917,6 +917,17 @@ namespace ForGloryOnline::Extensions
 				outVa, outLiveWord, outVanillaWord);
 		}
 
+		bool IsVanillaModKey(std::string_view raw) noexcept
+		{
+			if (raw.empty())
+				return true;
+			std::string low;
+			low.reserve(raw.size());
+			for (unsigned char c : raw)
+				low.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c));
+			return low == "vanilla" || low == "smash4" || low == "smash4-wiiu";
+		}
+
 		void SyncModRulesetOnlineGate(ExtensionsState& st) noexcept
 		{
 			const bool online = ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode();
@@ -1223,11 +1234,22 @@ namespace ForGloryOnline::Extensions
 		if (!st.armed.load(std::memory_order_acquire))
 			return;
 		bool bootSdSuppress = false;
+		uint32_t appliedPatchCount = 0u;
 		{
 			std::lock_guard lk(st.saveRestoreMtx);
+			const uint32_t beforePatchCount = st.saveUnlock.live_patch_count();
 			st.saveUnlock.on_scene_change(sceneName);
+			const uint32_t afterPatchCount = st.saveUnlock.live_patch_count();
+			if (afterPatchCount > beforePatchCount)
+				appliedPatchCount = afterPatchCount;
 			const bool isBootScene = sceneName.empty() || (sceneName.size() >= 4u && sceneName.substr(0u, 4u) == "Boot");
 			bootSdSuppress = isBootScene && st.saveUnlock.should_suppress_empty_sd_during_boot();
+		}
+		if (appliedPatchCount > 0u)
+		{
+			cemuLog_log(LogType::Force,
+				"[ForGlory:Ext] SaveUnlockPlugin applied 100% live unlock overlay on scene '{}' (patchCount={})",
+				sceneName, appliedPatchCount);
 		}
 		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetBootSdSuppressActive(bootSdSuppress);
 		SyncModRulesetOnlineGate(st);
@@ -1258,6 +1280,31 @@ namespace ForGloryOnline::Extensions
 		return st.armed.load(std::memory_order_acquire) && st.modRuleset.is_overlay_active();
 	}
 
+	bool IsModRulesetOverlayActiveForOnlineDefault() noexcept
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire) || !st.modRuleset.is_overlay_active())
+			return false;
+		if (st.modRuleset.is_staged_room_ruleset())
+		{
+			const auto onlineDef = st.modRuleset.online_default_config();
+			if (IsVanillaModKey(onlineDef.mod_key))
+				return false;
+		}
+		return true;
+	}
+
+	std::string GetModRulesetResolvedSourceForLog() noexcept
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return "unarmed";
+		std::string src = st.modRuleset.resolved_source();
+		if (src.find('/') != std::string::npos || src.find('\\') != std::string::npos)
+			src = "file:" + std::filesystem::path(src).filename().string();
+		return src;
+	}
+
 	void GetDefaultOnlineRules(uint8_t& outStocks, uint8_t& outTimeMinutes,
 	                           bool& outTeamAttack, bool& outPauseAllowed) noexcept
 	{
@@ -1268,8 +1315,8 @@ namespace ForGloryOnline::Extensions
 		auto& st = State();
 		if (!st.armed.load(std::memory_order_acquire))
 			return;
-		const auto cfg = st.modRuleset.config();
-		if (!st.modRuleset.is_overlay_active() && cfg.mod_key == "vanilla")
+		const auto cfg = st.modRuleset.online_default_config();
+		if (!IsModRulesetOverlayActiveForOnlineDefault() && IsVanillaModKey(cfg.mod_key))
 			return;
 		outStocks = std::clamp<uint8_t>(cfg.stocks, 1u, 99u);
 		outTimeMinutes = std::clamp<uint8_t>(cfg.time_minutes, 0u, 99u);
@@ -1284,8 +1331,8 @@ namespace ForGloryOnline::Extensions
 		auto& st = State();
 		if (!st.armed.load(std::memory_order_acquire))
 			return;
-		const auto cfg = st.modRuleset.config();
-		if (!st.modRuleset.is_overlay_active() && cfg.mod_key == "vanilla")
+		const auto cfg = st.modRuleset.online_default_config();
+		if (!IsModRulesetOverlayActiveForOnlineDefault() && IsVanillaModKey(cfg.mod_key))
 			return;
 		outHandicapMode = cfg.handicap_mode;
 		outMaxHandicapPct = (cfg.handicap_mode == smash4_online::guest_layout::kHandicapModeOn && cfg.max_handicap_pct == 0u)
@@ -2606,8 +2653,8 @@ namespace ForGloryOnline::Extensions
 		auto& st = State();
 		if (!st.armed.load(std::memory_order_acquire))
 			return false;
-		const auto cfg = st.modRuleset.config();
-		if (!st.modRuleset.is_overlay_active() && cfg.mod_key == "vanilla")
+		const auto cfg = st.modRuleset.online_default_config();
+		if (!IsModRulesetOverlayActiveForOnlineDefault() && IsVanillaModKey(cfg.mod_key))
 			return false;
 		// Keep Vanilla and arbitrary unlisted custom mods strictly neutral (false);
 		// enable custom Mii height/weight by default only on the 4xM mod ruleset.

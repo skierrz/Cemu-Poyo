@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -66,11 +67,16 @@ namespace ForGloryOnline
 			uint64_t badGroups = 0;
 		};
 
+		using LogCallback = std::function<void(const std::string&)>;
+
 		ChatClient() = default;
 		~ChatClient();
 
 		ChatClient(const ChatClient&) = delete;
 		ChatClient& operator=(const ChatClient&) = delete;
+
+		// Optional zero-PII diagnostic log callback (invoked outside m_mtx).
+		void SetLogCallback(LogCallback cb);
 
 		// Configure local identity, storage directory, and HTTPS/loopback chat API base URL.
 		// Starts background NDJSON stream + outbox sender when startTransport is true and credentials are valid.
@@ -130,6 +136,9 @@ namespace ForGloryOnline
 
 		// Deterministic test reset (stops transport, wipes state, sets onlineDir & uid without starting threads).
 		void ResetForTesting(const std::filesystem::path& onlineDir, const std::string& localUid);
+		// Deterministic test hooks for transient HTTP failure requeue & unacked chat-key retry.
+		size_t FlushOutboxWithSenderForTest(std::function<bool(const std::string&)> sender);
+		void ExpireKeyResendTimerForTest();
 
 	private:
 		using Clock = std::chrono::steady_clock;
@@ -176,6 +185,12 @@ namespace ForGloryOnline
 		void StreamThreadMain();
 		void OutboxThreadMain();
 		bool PostChatCommandSync(const std::string& baseUrl, const std::string& connToken, const std::string& bodyJson);
+		std::vector<std::string> TakeOutboxAt(Clock::time_point now);
+		size_t DispatchOutboxBatch(const std::vector<std::string>& batch,
+		                           const std::function<bool(const std::string&)>& sendFn,
+		                           bool& hadFailureOut);
+		void EmitLog(const std::string& msg) const;
+		void EmitDropLogLocked(const char* reason, uint64_t count, std::string& pendingLogOut);
 
 		void LoadIdentityLocked();
 		void RefreshHiddenLocked(bool always);
@@ -220,7 +235,10 @@ namespace ForGloryOnline
 
 		std::deque<std::string> m_pending;
 		std::deque<std::string> m_outbox;
+		uint32_t m_outboxHeadFailCount = 0u;
 		std::deque<Clock::time_point> m_sentTimes;
+		LogCallback m_logCb;
+		Clock::time_point m_lastDropLogAt{};
 
 		std::deque<StoredLine> m_lines;
 		uint64_t m_nextLineId = 1;
