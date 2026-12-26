@@ -104,10 +104,11 @@ public:
 	const ControllerState& calibrate();
 	const ControllerState& update_state();
 	const ControllerState& get_state() const { return m_last_state; }
-	const ControllerState& get_default_state() { return is_calibrated() ? m_default_state : calibrate(); }
+	const ControllerState& get_default_state();
 	virtual ControllerState raw_state() = 0;
 
-	bool is_calibrated() const { return m_is_calibrated; }
+	bool is_calibrated() const;
+	bool is_button_down(uint64 button) const;
 
 	float get_axis_value(uint64 button) const;
 	virtual bool has_axis() const { return true; }
@@ -156,9 +157,12 @@ public:
 	bool operator!=(const ControllerBase& c) const { return !(*this == c); }
 
 protected:
+	const ControllerState& calibrate_locked();
+
 	std::string m_uuid;
 	std::string m_display_name;
 
+	mutable std::mutex m_state_mutex;
 	ControllerState m_last_state{};
 
 	bool m_is_calibrated = false;

@@ -282,7 +282,7 @@ bool EmulatedController::is_mapping_down(uint64 mapping) const
 	if (it != m_mappings.cend())
 	{
 		if (const auto controller = it->second.controller.lock())
-			return controller->get_state().buttons.GetButtonState(it->second.button);
+			return controller->is_button_down(it->second.button);
 	}
 	return false;
 }

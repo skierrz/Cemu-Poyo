@@ -22,48 +22,34 @@ inline void apply_axis_button(ControllerButtonState& buttons, const glm::vec2& a
 
 const ControllerState& ControllerBase::update_state()
 {
-	if (!m_is_calibrated)
-		calibrate();
+	ControllerState prev_state{};
+	ControllerState next_state{};
+	{
+		std::scoped_lock state_lock(m_state_mutex);
+		if (!m_is_calibrated)
+			calibrate_locked();
 
-	ControllerState result = raw_state();
+		ControllerState result = raw_state();
 
-	// ignore default buttons
-	result.buttons.UnsetButtons(m_default_state.buttons);
-	// apply deadzone and range and ignore default axis values
-	auto settings = get_settings();
-	apply_axis_setting(result.axis, m_default_state.axis, settings.axis);
-	apply_axis_setting(result.rotation, m_default_state.rotation, settings.rotation);
-	apply_axis_setting(result.trigger, m_default_state.trigger, settings.trigger);
+		// ignore default buttons
+		result.buttons.UnsetButtons(m_default_state.buttons);
+		// apply deadzone and range and ignore default axis values
+		auto settings = get_settings();
+		apply_axis_setting(result.axis, m_default_state.axis, settings.axis);
+		apply_axis_setting(result.rotation, m_default_state.rotation, settings.rotation);
+		apply_axis_setting(result.trigger, m_default_state.trigger, settings.trigger);
 
-	apply_axis_button(result.buttons, result.axis, kAxisXP);
-	apply_axis_button(result.buttons, result.rotation, kRotationXP);
-	apply_axis_button(result.buttons, result.trigger, kTriggerXP);
+		apply_axis_button(result.buttons, result.axis, kAxisXP);
+		apply_axis_button(result.buttons, result.rotation, kRotationXP);
+		apply_axis_button(result.buttons, result.trigger, kTriggerXP);
 
-	/*
-// positive values
-	kAxisXP,
-	kAxisYP,
+		ControllerState next_copy(result);
+		next_state = std::move(next_copy);
+		prev_state = std::move(m_last_state);
+		m_last_state = std::move(result);
+	}
 
-	kRotationXP,
-	kRotationYP,
-
-	kTriggerXP,
-	kTriggerYP,
-
-	// negative values
-	kAxisXN,
-	kAxisYN,
-
-	kRotationXN,
-	kRotationYN,
-
-	kTriggerXN,
-	kTriggerYN,
-	 */
-
-	WindowSystem::CaptureInput(result, m_last_state);
-
-	m_last_state = std::move(result);
+	WindowSystem::CaptureInput(next_state, prev_state);
 	return m_last_state;
 }
 
@@ -120,10 +106,23 @@ bool ControllerBase::operator==(const ControllerBase& c) const
 	return api() == c.api() && uuid() == c.uuid();
 }
 
+bool ControllerBase::is_calibrated() const
+{
+	std::scoped_lock state_lock(m_state_mutex);
+	return m_is_calibrated;
+}
+
+bool ControllerBase::is_button_down(uint64 button) const
+{
+	std::scoped_lock state_lock(m_state_mutex);
+	return m_last_state.buttons.GetButtonState(static_cast<uint32>(button));
+}
+
 float ControllerBase::get_axis_value(uint64 button) const
 {
+	std::scoped_lock state_lock(m_state_mutex);
 	if (button <= kButtonNoneAxisMAX || !has_axis())
-		return m_last_state.buttons.GetButtonState(button) ? 1.0f : 0.0f;
+		return m_last_state.buttons.GetButtonState(static_cast<uint32>(button)) ? 1.0f : 0.0f;
 
 	switch (button)
 	{
@@ -158,11 +157,23 @@ float ControllerBase::get_axis_value(uint64 button) const
 	return 0;
 }
 
-const ControllerState& ControllerBase::calibrate()
+const ControllerState& ControllerBase::calibrate_locked()
 {
 	m_default_state = raw_state();
 	m_is_calibrated = is_connected();
 	return m_default_state;
+}
+
+const ControllerState& ControllerBase::calibrate()
+{
+	std::scoped_lock state_lock(m_state_mutex);
+	return calibrate_locked();
+}
+
+const ControllerState& ControllerBase::get_default_state()
+{
+	std::scoped_lock state_lock(m_state_mutex);
+	return m_is_calibrated ? m_default_state : calibrate_locked();
 }
 
 
