@@ -131,6 +131,31 @@ namespace Smash4AudioRollback
 		inline constexpr uint32_t kNusBankRefBankObjOff = 0x68u;
 		// Caller 0x033ED534 clears bankImpl and frees its buffer immediately at LR 0x033ED558 after Unload returns.
 		inline constexpr uint32_t kAppNusBankUnloadFreeCallerLr = 0x033ED558u;
+		// Verified USA v304 NUSound2 vtables & fields for nusc::BankObj vs destroyed base nusc::NusObj.
+		inline constexpr uint32_t kNusObjVtableOff = 0x2Cu;
+		inline constexpr uint32_t kNusBankObjUnloadedFlagOff = 0x41u;
+		inline constexpr uint32_t kNusBankObjVtableVa = 0x101F9228u;
+		inline constexpr uint32_t kNusObjBaseDtorVtableVa = 0x101F8C18u;
+
+		// Hook re-entrancy gating policy:
+		// - Stop/KeyOff bypasses during both internal calls and live app::NusBankImpl::Unload
+		//   so 0x033EBC4C (nusc::BankHandle::Stop) always executes immediately.
+		// - Handle::Bind and Handle::Release bypass ONLY during internal calls (temp scratch
+		//   handles and confirmed deferred BGM unloads) and MUST stay active during live
+		//   unconfirmed app::NusBankImpl::Unload so 0x033EBCF4 (Handle::Release) pins BankObj
+		//   in m_deltas until ConfirmFrame/EndMatch. Bypassing Handle::Release inside Unload
+		//   drops BankObj+0x18 to 0 before frame confirmation, letting NusDeviceThread run
+		//   ~BankObj()->~NusObj() (vtable 0x101F8C18: +0x24 returns 0, +0x54 is NULL) before
+		//   rollback restores bankImpl->loaded=1 and resimulation jumps to 0x00000000 at 0x036725F4.
+		inline constexpr bool ShouldBypassStopHook(int internalDepth, int bankUnloadDepth) noexcept
+		{
+			return internalDepth > 0 || bankUnloadDepth > 0;
+		}
+
+		inline constexpr bool ShouldBypassHandleHook(int internalDepth, int /*bankUnloadDepth*/) noexcept
+		{
+			return internalDepth > 0;
+		}
 
 		// Static audio-only intervals (0x10491C80 stops strictly before gameplay global 0x10491CF8).
 		inline constexpr std::array<std::pair<uint32_t, uint32_t>, 3> kStaticExcludedSpans = {{
@@ -1413,7 +1438,10 @@ namespace Smash4AudioRollback
 				auto& fmap = dlt->second;
 				for (auto oit = fmap.begin(); oit != fmap.end();)
 				{
-					if (matchesUnloadingBank(oit->first))
+					// Flush only child SoundObjs (oit->first != bankObj) so BankObj+0x38 reaches 0
+					// for Loop 3 (0x033EBCBC) without erasing BankObj's own external-handle refcount
+					// deltas/pins needed to survive rollbacks across unconfirmed Unload calls.
+					if (oit->first != bankObj && matchesUnloadingBank(oit->first))
 					{
 						flushedObjs.push_back(oit->first);
 						ReleasePinRefLocked(base, oit->first, true);

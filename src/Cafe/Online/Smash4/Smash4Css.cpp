@@ -412,11 +412,13 @@ namespace Smash4Online::Detail
 			SaveOfflineRulesIfNeeded();
 		RoomRulesConfig rules{};
 		bool isRoom = false;
+		bool inTwosParty = false;
 		BrawlOnlineCore::SearchMode searchMode = BrawlOnlineCore::SearchMode::Unranked;
 		{
 			std::lock_guard lk(g_mtx);
 			rules = g_roomRules;
 			isRoom = g_inRoomSessionMode;
+			inTwosParty = g_inTwosPartyMode;
 			searchMode = g_activeSearchMode;
 		}
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -466,8 +468,9 @@ namespace Smash4Online::Detail
 			WriteBE32(kVaAppState + 0xECu, 0u);
 			WriteBE32(kVaAppState + 0xF0u, 0u);
 		}
+		const bool isTwosMode = !isRoom && (inTwosParty || searchMode == BrawlOnlineCore::SearchMode::Twos);
 		WriteBE32(kVaGlobalModeId, 0x01u);
-		WriteCssRuleBlock(!isRoom, false, stocks, mins, teamAtk, pauseNorm, style, dmgRatio, scoreDisp, dmgGauge, handicapMode);
+		WriteCssRuleBlock(!isRoom, isTwosMode, stocks, mins, teamAtk, pauseNorm, style, dmgRatio, scoreDisp, dmgGauge, handicapMode);
 		if (handicapMode == 2u && maxHandicapPct > 0u)
 		{
 			// Enforce legal handicap cap (Direct <= 30%, Rooms/Custom 0..80% enabling Turbo).
@@ -1619,12 +1622,24 @@ namespace Smash4Online::Detail
 				WriteU8(kVaCssSelectionBlock + 0u * kCssSlotStride + 0x18u + 0x05u, 0u);
 				WriteU8(kVaCssSelectionBlock + 1u * kCssSlotStride + 0x18u + 0x05u, 1u);
 			}
-			SyncNativeRules(ctx, isTwosSetup, Effective1v1Rules());
+			const RoomRulesConfig setupEffRules = Effective1v1Rules();
+			const uint8_t setupHandicapMode = GetActiveOnlineHandicapPolicy().handicapMode;
+			const uint64_t setupRulesSig = ComputeNonRoomCssRulesSyncSig(
+				isTwosSetup,
+				setupEffRules.style,
+				setupEffRules.stocks,
+				setupEffRules.timeMinutes,
+				setupEffRules.damageRatio,
+				setupEffRules.teamAttack,
+				setupEffRules.pauseNormal,
+				setupHandicapMode);
+			SyncNativeRules(ctx, isTwosSetup, setupEffRules);
 			RefreshBtn02EmblemNative(ctx, cssThis);
 			SyncCssHeaderRuleControls(ctx, cssThis, false, false);
 			{
 				std::lock_guard lk(g_mtx);
 				g_cssLastTeamModeApplied = isTwosSetup ? 1 : 0;
+				g_cssLastRulesSyncSig = setupRulesSig;
 			}
 			if (cssChromePlan.useNativeBtn08 && g_hasLumenMcSetVisible)
 			{
@@ -3954,13 +3969,33 @@ namespace Smash4Online::Detail
 				WriteU8(kVaCssSelectionBlock + 0u * kCssSlotStride + 0x18u + 0x05u, 0u);
 				WriteU8(kVaCssSelectionBlock + 1u * kCssSlotStride + 0x18u + 0x05u, 0u);
 			}
-			if (cssF == 1u || cssF == 20u || (isTwosLive ? 1 : 0) != lastTeamNonRoom)
+			const RoomRulesConfig effRules = Effective1v1Rules();
+			const uint8_t effHandicapMode = GetActiveOnlineHandicapPolicy().handicapMode;
+			const uint64_t curNonRoomRulesSig = ComputeNonRoomCssRulesSyncSig(
+				isTwosLive,
+				effRules.style,
+				effRules.stocks,
+				effRules.timeMinutes,
+				effRules.damageRatio,
+				effRules.teamAttack,
+				effRules.pauseNormal,
+				effHandicapMode);
+			uint64_t lastNonRoomRulesSig = 0u;
 			{
-				SyncNativeRules(ctx, isTwosLive, Effective1v1Rules());
+				std::lock_guard lk(g_mtx);
+				lastNonRoomRulesSig = g_cssLastRulesSyncSig;
+			}
+			const bool nonRoomRulesDirty = g_cssNativeRulesDirty.exchange(false, std::memory_order_acq_rel);
+			if (ShouldRefreshNonRoomCssRules(
+			        cssF, isTwosLive, lastTeamNonRoom, curNonRoomRulesSig, lastNonRoomRulesSig, nonRoomRulesDirty))
+			{
+				ApplyOnlineCssRulesAndAutoJoin(false);
+				SyncNativeRules(ctx, isTwosLive, effRules);
 				RefreshBtn02EmblemNative(ctx, cssThis);
 				SyncCssHeaderRuleControls(ctx, cssThis, false, false);
 				std::lock_guard lk(g_mtx);
 				g_cssLastTeamModeApplied = isTwosLive ? 1 : 0;
+				g_cssLastRulesSyncSig = curNonRoomRulesSig;
 			}
 			if (cssF >= 20u && g_hasLumenMcSetVisible)
 			{

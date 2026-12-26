@@ -260,7 +260,7 @@ namespace Smash4AudioRollback
 			if (!g_core.IsActiveFast() || !memory_base)
 				return PoyoBridge::GuestHookAction::RunOriginal;
 			const uint32_t curThreadVa = CurrentGuestThreadVa();
-			if (g_internalDepth.Depth(curThreadVa) > 0 || g_bankUnloadDepth.Depth(curThreadVa) > 0)
+			if (V304::ShouldBypassStopHook(g_internalDepth.Depth(curThreadVa), g_bankUnloadDepth.Depth(curThreadVa)))
 				return PoyoBridge::GuestHookAction::RunOriginal;
 			const StopAction action = g_core.EvaluateStopOrKeyOff(
 				memory_base, &MemValidCb, nullptr,
@@ -298,7 +298,7 @@ namespace Smash4AudioRollback
 			if (!g_core.IsActiveFast() || !memory_base)
 				return PoyoBridge::GuestHookAction::RunOriginal;
 			const uint32_t curThreadVa = CurrentGuestThreadVa();
-			if (g_internalDepth.Depth(curThreadVa) > 0 || g_bankUnloadDepth.Depth(curThreadVa) > 0)
+			if (V304::ShouldBypassHandleHook(g_internalDepth.Depth(curThreadVa), g_bankUnloadDepth.Depth(curThreadVa)))
 				return PoyoBridge::GuestHookAction::RunOriginal;
 			const uint32_t handle = ctx.gpr[3];
 			const uint32_t obj = ctx.gpr[4];
@@ -316,7 +316,7 @@ namespace Smash4AudioRollback
 			if (!g_core.IsActiveFast() || !memory_base)
 				return PoyoBridge::GuestHookAction::RunOriginal;
 			const uint32_t curThreadVa = CurrentGuestThreadVa();
-			if (g_internalDepth.Depth(curThreadVa) > 0 || g_bankUnloadDepth.Depth(curThreadVa) > 0)
+			if (V304::ShouldBypassHandleHook(g_internalDepth.Depth(curThreadVa), g_bankUnloadDepth.Depth(curThreadVa)))
 				return PoyoBridge::GuestHookAction::RunOriginal;
 			const uint32_t handle = ctx.gpr[3];
 			if (handle == Smash4Online::Detail::VaNusPlayTempHandleScratch() ||

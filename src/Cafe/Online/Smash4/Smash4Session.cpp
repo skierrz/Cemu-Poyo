@@ -3809,6 +3809,11 @@ namespace Smash4Online
 							ArmBootJoinCurtain(lbl);
 							ArmPendingOnlineCssReplace(kVaMeleeLocalSeqSceneName);
 						}
+						else if (ShouldApplyCssRulesImmediatelyOnInPlaceSwitch(needCssRebuild))
+						{
+							ApplyOnlineCssRulesAndAutoJoin(false);
+							g_cssNativeRulesDirty.store(true, std::memory_order_release);
+						}
 						if (lmode == BrawlOnlineCore::SearchMode::Direct)
 						{
 							cemuLog_log(LogType::Force, "[Smash4OnlineUI] Launcher Direct 1v1 invite '{}' -> landing IDLE on Direct CSS (pre-filled; press START to connect, rebuild={})",
@@ -3833,7 +3838,14 @@ namespace Smash4Online
 						}
 						WriteBE32(kVaGlobalModeId, 0x01u);
 						if (!onCss)
+						{
 							ArmPendingOnlineCssReplace(kVaMeleeLocalSeqSceneName);
+						}
+						else
+						{
+							ApplyOnlineCssRulesAndAutoJoin(false);
+							g_cssNativeRulesDirty.store(true, std::memory_order_release);
+						}
 						cemuLog_log(LogType::Force, "[Smash4OnlineUI] Explicit harness autoQueue opt-in (mode={}) -> starting matchmaking",
 							static_cast<int>(lmode));
 					}

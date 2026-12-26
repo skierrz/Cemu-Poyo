@@ -12210,6 +12210,60 @@ namespace
 
 		std::printf("  [PASS] Suite 52: 0.3.15 P1 Blockers & P2 Minors\n");
 	}
+
+	void TestV0315DirectTo2v2InPlaceCssRulesRefresh()
+	{
+		// #169 / #269 P2 Minor #3: Direct 1v1 -> unranked_2v2 launcher mode switch stays in-place
+		// on the 2-panel Online CSS (rebuild=0) and MUST refresh live CSS rules (app_rule_stocks,
+		// app_rule_minutes, teamBattle, native btn_03/btn_06) from Direct 2s/6m to Doubles 3s/8m!
+		ForGloryOnline::CoreBackend::ResetOfficialRulesetsToDefaultForTest();
+
+		const bool needRebuild = Smash4Online::ShouldRebuildCssForLauncherQueueHandoff(
+			/*onCss=*/true, /*inRoomSession=*/false, /*cssBuiltForRoom=*/false);
+		BFG_CHECK(!needRebuild);
+		BFG_CHECK(Smash4Online::ShouldApplyCssRulesImmediatelyOnInPlaceSwitch(needRebuild));
+		BFG_CHECK(!Smash4Online::ShouldApplyCssRulesImmediatelyOnInPlaceSwitch(true));
+
+		auto resolve = [](BrawlOnlineCore::SearchMode mode, smash4_online::OfficialPlayMode om) {
+			const auto off = ForGloryOnline::CoreBackend::GetOfficialModeRuleset("smash4", om);
+			return Smash4Online::ResolveEffectiveOnlineModeRules(
+				mode, /*isForGloryMode=*/true, /*modOverlayActive=*/false,
+				2u, 6u, true, false,
+				"smash4", /*hasOfficialEntry=*/true, off.game,
+				off.ruleset.stocks, off.ruleset.time_minutes,
+				off.ruleset.team_attack, off.ruleset.pause);
+		};
+
+		const auto directRules = resolve(BrawlOnlineCore::SearchMode::Direct, smash4_online::OfficialPlayMode::kDirect1v1);
+		const auto twosRules = resolve(BrawlOnlineCore::SearchMode::Twos, smash4_online::OfficialPlayMode::kDoubles2v2);
+		BFG_CHECK(directRules.stocks == 2u && directRules.timeMinutes == 6u);
+		BFG_CHECK(twosRules.stocks == 3u && twosRules.timeMinutes == 8u && twosRules.teamAttack);
+
+		const uint64_t sigDirect = Smash4Online::ComputeNonRoomCssRulesSyncSig(
+			false, 1u, directRules.stocks, directRules.timeMinutes, 10u, directRules.teamAttack, directRules.pauseAllowed, 0u);
+		const uint64_t sigTwos = Smash4Online::ComputeNonRoomCssRulesSyncSig(
+			true, 1u, twosRules.stocks, twosRules.timeMinutes, 10u, twosRules.teamAttack, twosRules.pauseAllowed, 0u);
+		BFG_CHECK(sigDirect != sigTwos);
+
+		// Frame 120: Direct 1v1 -> Doubles 2v2 in-place switch (rebuild=0) triggers immediate CSS refresh!
+		BFG_CHECK(Smash4Online::ShouldRefreshNonRoomCssRules(120u, true, 0, sigTwos, sigDirect, true));
+		BFG_CHECK(Smash4Online::ShouldRefreshNonRoomCssRules(120u, true, 0, sigTwos, sigDirect, false));
+		// Frame 121: steady-state after sync does NOT re-trigger SyncNativeRules every frame.
+		BFG_CHECK(!Smash4Online::ShouldRefreshNonRoomCssRules(121u, true, 1, sigTwos, sigTwos, false));
+
+		// Same-team-mode rule change (e.g. live GM override on Direct/Unranked 2s/6m -> 3s/7m,
+		// or switching Direct custom mod rules <-> Unranked Vanilla while isTwos remains false):
+		// curRulesSig != lastRulesSig MUST still refresh CSS rules!
+		const uint64_t sigGmOverride = Smash4Online::ComputeNonRoomCssRulesSyncSig(
+			false, 1u, 3u, 7u, 10u, true, false, 0u);
+		BFG_CHECK(sigGmOverride != sigDirect);
+		BFG_CHECK(Smash4Online::ShouldRefreshNonRoomCssRules(240u, false, 0, sigGmOverride, sigDirect, false));
+		BFG_CHECK(!Smash4Online::ShouldRefreshNonRoomCssRules(241u, false, 0, sigGmOverride, sigGmOverride, false));
+		// Frame 0 (pre-setup) never invokes SyncNativeRules prematurely.
+		BFG_CHECK(!Smash4Online::ShouldRefreshNonRoomCssRules(0u, true, -1, sigTwos, 0u, true));
+
+		std::printf("  [PASS] Suite 53: #169/#269 Direct 1v1 -> Doubles 2v2 rebuild=0 CSS rules refresh (2s/6m -> 3s/8m)\n");
+	}
 } // namespace
 
 int main()
@@ -12369,10 +12423,13 @@ int main()
 		std::printf("[51/52] TestV0315OfficialRulesetsLinkedMdsrTelemetryUaAndCapBits...\n");
 		std::fflush(stdout);
 		TestV0315OfficialRulesetsLinkedMdsrTelemetryUaAndCapBits();
-		std::printf("[52/52] TestV0315P1BlockersAndP2Minors...\n");
+		std::printf("[52/53] TestV0315P1BlockersAndP2Minors...\n");
 		std::fflush(stdout);
 		TestV0315P1BlockersAndP2Minors();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 52 SUITES PASSED\n");
+		std::printf("[53/53] TestV0315DirectTo2v2InPlaceCssRulesRefresh...\n");
+		std::fflush(stdout);
+		TestV0315DirectTo2v2InPlaceCssRulesRefresh();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 53 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

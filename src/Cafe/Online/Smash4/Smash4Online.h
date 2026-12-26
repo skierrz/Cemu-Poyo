@@ -5038,6 +5038,49 @@ namespace Smash4Online
 		return !onCss || inRoomSession || cssBuiltForRoom;
 	}
 
+	// When a launcher queue switch stays in-place on the existing 2-panel Online CSS
+	// (needCssRebuild == false, e.g. Direct 1v1 -> Doubles 2v2), guest AppState rules
+	// (app_rule_stocks / app_rule_minutes) and the live CSS rule block MUST refresh
+	// immediately without waiting for a full MeleeLocalSequenceScene rebuild.
+	inline constexpr bool ShouldApplyCssRulesImmediatelyOnInPlaceSwitch(bool needCssRebuild) noexcept
+	{
+		return !needCssRebuild;
+	}
+
+	inline constexpr uint64_t ComputeNonRoomCssRulesSyncSig(
+		bool isTwos,
+		uint8_t style,
+		uint8_t stocks,
+		uint8_t timeMinutes,
+		uint8_t damageRatio,
+		bool teamAttack,
+		bool pauseNormal,
+		uint8_t handicapMode) noexcept
+	{
+		return (static_cast<uint64_t>(isTwos ? 1u : 0u) << 48u) ^
+		       (static_cast<uint64_t>(style) << 40u) ^
+		       (static_cast<uint64_t>(stocks) << 32u) ^
+		       (static_cast<uint64_t>(timeMinutes) << 24u) ^
+		       (static_cast<uint64_t>(damageRatio) << 16u) ^
+		       (static_cast<uint64_t>(teamAttack ? 1u : 0u) << 9u) ^
+		       (static_cast<uint64_t>(pauseNormal ? 1u : 0u) << 8u) ^
+		       static_cast<uint64_t>(handicapMode);
+	}
+
+	inline constexpr bool ShouldRefreshNonRoomCssRules(
+		uint32_t cssFrame,
+		bool isTwos,
+		int lastTeamApplied,
+		uint64_t curRulesSig,
+		uint64_t lastRulesSig,
+		bool rulesDirty) noexcept
+	{
+		if (cssFrame == 0u)
+			return false;
+		return cssFrame == 1u || cssFrame == 20u || rulesDirty ||
+		       (isTwos ? 1 : 0) != lastTeamApplied || curRulesSig != lastRulesSig;
+	}
+
 	// Auto-dismisses WithFriendsMenu whenever the game has left MenuButtonSequenceScene /
 	// MenuViewWifiScene (vtbl=0x1010F20C, viewId=2) or entered an active online session state,
 	// preventing the With Friends modal from ever staying drawn over other menus or gameplay.
