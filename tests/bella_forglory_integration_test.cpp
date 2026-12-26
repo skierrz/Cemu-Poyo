@@ -10854,6 +10854,131 @@ namespace
 		fs::remove_all(tmpDir, ec);
 		std::printf("  [PASS] Suite 47: CoreBackend::Init Seeds Manifest From Env Before IPC Poll\n");
 	}
+
+	// Suite 48: #173 Symmetric Match-End Input Tail Flush + Bounded Post-Match Fast Detach
+	// across live loopback UDP 2P, 3P FFA, and 4P (FFA / 2v2 Teams) WiiuNetAdapter meshes.
+	void TestV0314MatchEndSymmetricTailAndFastDetachMultiPeer()
+	{
+		wiiunet::udp::ensure_wsa();
+		auto allocPort = []() -> uint16_t {
+			wiiunet::udp::UdpSock s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			if (s == wiiunet::udp::kBadSock)
+				return 0u;
+			sockaddr_in addr{};
+			addr.sin_family = AF_INET;
+			addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			addr.sin_port = 0;
+			uint16_t p = 0u;
+			if (::bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0)
+			{
+				wiiunet::udp::SockLen len = sizeof(addr);
+				if (::getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len) == 0)
+					p = ntohs(addr.sin_port);
+			}
+			wiiunet::udp::close_sock(s);
+			return p;
+		};
+
+		// 1. Live 2P, 3P, and 4P meshes: Peer 0 detaches early with FlushMatchEndInputTail(8)
+		//    BEFORE Shutdown(true); verify FlushMatchEndInputTail returns 8 and remaining peers
+		//    advance ConfirmedFrame cleanly with peer 0's tail frames before seeing disconnect!
+		for (int numPlayers : { 2, 3, 4 })
+		{
+			std::vector<uint16_t> ports(static_cast<size_t>(numPlayers), 0u);
+			for (int i = 0; i < numPlayers; ++i)
+			{
+				ports[static_cast<size_t>(i)] = allocPort();
+				BFG_CHECK(ports[static_cast<size_t>(i)] != 0u);
+			}
+			std::vector<std::unique_ptr<Rollback::WiiuNetAdapter>> peers;
+			peers.reserve(static_cast<size_t>(numPlayers));
+			for (int i = 0; i < numPlayers; ++i)
+				peers.push_back(std::make_unique<Rollback::WiiuNetAdapter>());
+			std::vector<std::atomic<bool>> connected(static_cast<size_t>(numPlayers));
+			std::vector<std::string> errs(static_cast<size_t>(numPlayers));
+			std::vector<std::thread> threads;
+			for (int slot = 0; slot < numPlayers; ++slot)
+			{
+				connected[static_cast<size_t>(slot)].store(false, std::memory_order_relaxed);
+				threads.emplace_back([&, slot]() {
+					Rollback::WiiuNetConfig cfg{};
+					cfg.mode = Rollback::WiiuNetWireMode::Smash4CrossplayHpad;
+					cfg.sessionId = 0x17300000u + static_cast<uint32_t>(numPlayers);
+					cfg.localSlot = slot;
+					cfg.numPlayers = numPlayers;
+					cfg.localDelay = 2;
+					cfg.gcMode = true;
+					cfg.listenPort = ports[static_cast<size_t>(slot)];
+					cfg.handshakeTimeoutMs = 4000u;
+					cfg.disconnectTimeoutUs = 4'000'000ull;
+					for (int other = 0; other < numPlayers; ++other)
+					{
+						if (other == slot) continue;
+						wiiunet::PeerEndpoint ep{};
+						ep.slot = other;
+						ep.host = "127.0.0.1";
+						ep.port = ports[static_cast<size_t>(other)];
+						cfg.peers.push_back(std::move(ep));
+					}
+					connected[static_cast<size_t>(slot)].store(
+						peers[static_cast<size_t>(slot)]->Start(cfg, errs[static_cast<size_t>(slot)]),
+						std::memory_order_release);
+				});
+			}
+			for (auto& t : threads) t.join();
+			for (int i = 0; i < numPlayers; ++i)
+			{
+				BFG_CHECK(connected[static_cast<size_t>(i)].load(std::memory_order_acquire));
+				BFG_CHECK(peers[static_cast<size_t>(i)]->IsConnected());
+			}
+
+			// Step 12 frames symmetrically across all peers.
+			Rollback::PadInput pad{};
+			std::vector<Rollback::WiiuNetAdvanceOp> ops;
+			for (int f = 0; f < 12; ++f)
+			{
+				const uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
+				for (int i = 0; i < numPlayers; ++i)
+					BFG_CHECK(peers[static_cast<size_t>(i)]->StepSession(pad, nowUs, nullptr, ops, true));
+			}
+
+			// Peer 0 hits MatchResult -> FlushMatchEndInputTail(8) BEFORE closing socket silently
+			// (sendDisconnectBurst=false simulates dropped kDisconnect UDP packets!).
+			const int32_t beforeConf = peers[1]->ConfirmedFrame();
+			BFG_CHECK(peers[0]->FlushMatchEndInputTail(8u) == 8u);
+			peers[0]->Shutdown(/*sendDisconnectBurst=*/false);
+
+			// Remaining peers have post-match fast-detach cap armed (150ms << 4000ms default).
+			for (int i = 1; i < numPlayers; ++i)
+				peers[static_cast<size_t>(i)]->SetPostMatchStallTimeoutUs(150'000ull);
+
+			// Pump remaining peers briefly: they ingest Peer 0's tail frames, advance confirmed_frame,
+			// and once they outrun Peer 0's tail, StepSession breaks out in <= 600ms (NOT 4000ms!).
+			const auto tStart = std::chrono::steady_clock::now();
+			bool sawFastDetach = false;
+			for (int step = 0; step < 30; ++step)
+			{
+				const uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
+				for (int i = 1; i < numPlayers; ++i)
+					peers[static_cast<size_t>(i)]->PollNetwork(nowUs);
+				if (!peers[1]->StepSession(pad, nowUs, nullptr, ops, true))
+				{
+					sawFastDetach = peers[1]->IsDisconnected();
+					break;
+				}
+				for (int i = 2; i < numPlayers; ++i)
+					(void)peers[static_cast<size_t>(i)]->StepSession(pad, nowUs, nullptr, ops, false);
+			}
+			const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now() - tStart).count();
+			BFG_CHECK(peers[1]->ConfirmedFrame() > beforeConf);
+			BFG_CHECK(sawFastDetach);
+			BFG_CHECK(elapsedMs < 1500);
+			for (int i = 1; i < numPlayers; ++i)
+				peers[static_cast<size_t>(i)]->Shutdown(/*sendDisconnectBurst=*/false);
+		}
+		std::printf("  [PASS] Suite 48: #173 Match-End Symmetric Tail Flush & Fast-Detach Timeout (2P/3P/4P)\n");
+	}
 } // namespace
 
 int main()
@@ -10998,10 +11123,13 @@ int main()
 		std::printf("[46/47] TestInMatchRoomKeepaliveWithoutReopeningMmSocket...\n");
 		std::fflush(stdout);
 		TestInMatchRoomKeepaliveWithoutReopeningMmSocket();
-		std::printf("[47/47] TestInitSeedsManifestFromEnvBeforeIpcPoll...\n");
+		std::printf("[47/48] TestInitSeedsManifestFromEnvBeforeIpcPoll...\n");
 		std::fflush(stdout);
 		TestInitSeedsManifestFromEnvBeforeIpcPoll();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 47 SUITES PASSED\n");
+		std::printf("[48/48] TestV0314MatchEndSymmetricTailAndFastDetachMultiPeer...\n");
+		std::fflush(stdout);
+		TestV0314MatchEndSymmetricTailAndFastDetachMultiPeer();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 48 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

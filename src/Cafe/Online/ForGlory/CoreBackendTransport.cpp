@@ -1392,6 +1392,16 @@ namespace ForGloryOnline::CoreBackend
 			m_adapter.RequestStop();
 		}
 
+		void WiiuNetCoreTransport::SetPostMatchStallTimeoutUs(uint64_t timeoutUs) noexcept
+		{
+			m_adapter.SetPostMatchStallTimeoutUs(timeoutUs);
+		}
+
+		size_t WiiuNetCoreTransport::FlushMatchEndInputTail(uint32_t tailFrames) noexcept
+		{
+			return m_adapter.FlushMatchEndInputTail(tailFrames);
+		}
+
 		void WiiuNetCoreTransport::Shutdown()
 		{
 			DisconnectHandover();

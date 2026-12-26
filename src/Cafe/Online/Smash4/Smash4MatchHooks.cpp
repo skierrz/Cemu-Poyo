@@ -941,6 +941,26 @@ namespace Smash4Online::Detail
 		g_matchEndGateRuntime.gate.on_result_outcome_observed(endReason, numWinners, isTeamBattle);
 	}
 
+	bool EvaluateHostPostMatchDetachLocked(bool rollbackActive,
+	                                       bool startNetSession,
+	                                       bool aborting,
+	                                       bool saltyRunback,
+	                                       bool matchResultLatched,
+	                                       bool peerDisconnected,
+	                                       uint64_t stallMs,
+	                                       uint64_t elapsedSinceMatchResultMs) noexcept
+	{
+		return g_matchEndGateRuntime.gate.should_host_force_detach(
+			rollbackActive,
+			startNetSession,
+			aborting,
+			saltyRunback,
+			matchResultLatched,
+			peerDisconnected,
+			stallMs,
+			elapsedSinceMatchResultMs);
+	}
+
 	void CommitConfirmedMatchResultIfReadyLocked(bool forceOnExit) noexcept
 	{
 		const uint32_t gameNum = (g_activeGameNumber == 0u) ? 1u : g_activeGameNumber;

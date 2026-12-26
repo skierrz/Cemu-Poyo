@@ -337,7 +337,8 @@ namespace Smash4AudioRollback
 			std::vector<uint32_t> toStop;
 			uint32_t sessionGen = 0u;
 			bool deferUnload = false;
-			g_core.OnBankUnloadBegin(memory_base, &MemValidCb, nullptr, ctx.gpr[3], toStop, sessionGen, &deferUnload, false);
+			const bool callerFreesBank = (ctx.lr != nullptr && *ctx.lr == V304::kAppNusBankUnloadFreeCallerLr);
+			g_core.OnBankUnloadBegin(memory_base, &MemValidCb, nullptr, ctx.gpr[3], toStop, sessionGen, &deferUnload, false, callerFreesBank);
 			if (deferUnload)
 				return PoyoBridge::GuestHookAction::Return;
 			if (!toStop.empty())
@@ -503,13 +504,13 @@ namespace Smash4AudioRollback
 				g_lastMatchTelemetry.leakedPins = st.pinsActive;
 			}
 			cemuLog_log(LogType::Force,
-				"[Smash4AudioRb] Match summary: plays={} reattach={} newResim={} stopped={} bgmKept={} supStops={} bind={} rel={} refRb={} bankFlush={} pins={}/{}/{} bgmDefer={} bgmCancel={} bgmExec={} bgmBankDefer={} ringUnderrun={} ringOverflow={} ringSoftTrim={} ringReprime={} ringFade={} ringRb={}",
+				"[Smash4AudioRb] Match summary: plays={} reattach={} newResim={} stopped={} bgmKept={} supStops={} bind={} rel={} refRb={} bankFlush={} pins={}/{}/{} bgmDefer={} bgmCancel={} bgmExec={} bgmBankDefer={} bgmBankExec={} ringUnderrun={} ringOverflow={} ringSoftTrim={} ringReprime={} ringFade={} ringRb={}",
 				st.playsRecorded, st.reattachedSfx, st.newResimSfx, st.stoppedSfx,
 				st.bgmPreserved, st.suppressedStops, st.bindOps, st.releaseOps,
 				st.refcountRollbacks, st.bankUnloadsFlushed,
 				st.pinsAcquired, st.pinsReleased, st.pinsActive,
 				st.bgmStopsDeferred, st.bgmStopsCancelledOnRollback, st.bgmStopsExecuted,
-				st.bgmBankUnloadsDeferred,
+				st.bgmBankUnloadsDeferred, st.bgmBankUnloadsExecuted,
 				ringDelta.underrunEvents, ringDelta.hardTrims, ringDelta.softTrims,
 				ringDelta.reprimeEvents, ringDelta.transitionFades, ringDelta.rollbackNotes);
 		}
@@ -545,6 +546,11 @@ namespace Smash4AudioRollback
 	void OnConfirmedFrame(int32_t confirmedFrame) noexcept
 	{
 		g_core.ConfirmFrame(memory_base, &MemValidCb, nullptr, confirmedFrame);
+	}
+
+	void OnMatchResultConfirmed() noexcept
+	{
+		g_core.OnMatchResultConfirmed();
 	}
 
 	void DrainPendingStops(PoyoBridge::GuestHookContext& ctx) noexcept

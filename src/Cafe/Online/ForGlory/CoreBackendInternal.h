@@ -309,6 +309,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 		Rollback::NetStats Stats() const override;
 		void LogSummary() const override;
 		void RequestStop() noexcept override;
+		void SetPostMatchStallTimeoutUs(uint64_t timeoutUs) noexcept override;
+		size_t FlushMatchEndInputTail(uint32_t tailFrames = 8u) noexcept override;
 		void Shutdown() override;
 
 	private:

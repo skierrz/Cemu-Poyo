@@ -2028,6 +2028,120 @@ void TestBgmSpeculativeStopDeferralAndClassification()
 		static_cast<unsigned long long>(st.pinsReleased));
 }
 
+// #173 regression: app::NusBankImpl::Unload (0x033EBC0C) spins forever in Loop 3 waiting for
+// BankObj+0x38 (child sound obj count) == 0 -> BankObj+0x41 = 1 if Smash4AudioRollback leaves
+// any pin ref (+1 on *(obj+24)) held in m_deltas / m_deferredBgmStops for an unloading bank.
+void TestBankUnloadFlushesPinnedDeltasAndPostMatchImmediate()
+{
+	using namespace Smash4AudioRollback;
+	constexpr uint32_t kRamSize = 0x10600000u;
+	uint8_t* guestRam = static_cast<uint8_t*>(std::calloc(1u, kRamSize));
+	CHECK(guestRam != nullptr);
+	auto memValid = [](uint32_t addr, uint32_t size, void*) noexcept -> bool {
+		return static_cast<uint64_t>(addr) + static_cast<uint64_t>(size) <= kRamSize;
+	};
+
+	constexpr uint32_t kSessionGen = 0x00000055u;
+	constexpr uint32_t kHeapBase = 0x10500000u;
+	constexpr uint32_t kHeapSize = 0x00040000u;
+	constexpr uint32_t kBgmMgrVa = 0x10280000u;
+	constexpr uint32_t kBgmBankImplVa = 0x10282000u;
+	constexpr uint32_t kBgmBankObj = kHeapBase + 0x1000u;
+	constexpr uint32_t kBgmVoiceObj = kHeapBase + 0x2000u;
+	constexpr uint32_t kBgmVoiceHandleVa = 0x10284000u;
+	constexpr uint32_t kSfxBankImplVa = 0x10283000u;
+	constexpr uint32_t kSfxBankObj = kHeapBase + 0x3000u;
+	constexpr uint32_t kSfxBankRefObj = kHeapBase + 0x3400u;
+	constexpr uint32_t kSfxVoiceObj = kHeapBase + 0x4000u;
+	constexpr uint32_t kSfxVoiceHandleVa = 0x10284040u;
+	constexpr uint32_t kMainThreadVa = 0x10290000u;
+
+	guestRam[V304::kNusInitializedVa] = 1u;
+	WriteBe32(guestRam, V304::kNusSessionGenVa, kSessionGen);
+	WriteBe32(guestRam, V304::kNusHeapBaseVa, kHeapBase);
+	WriteBe32(guestRam, V304::kNusHeapSizeVa, kHeapSize);
+
+	// Wire app::Bgm slot 0 -> kBgmBankImplVa -> kBgmBankObj
+	for (uint32_t i = 0u; i < V304::kAppBgmBankSlotCount; ++i)
+		WriteBe32(guestRam, kBgmMgrVa + V304::kAppBgmBankArrayOff + i * V304::kAppBgmBankSlotStride + 8u, 0xFFFFFFFFu);
+	WriteBe32(guestRam, kBgmMgrVa + V304::kAppBgmBankArrayOff + 4u, kBgmBankImplVa);
+	WriteBe32(guestRam, kBgmMgrVa + V304::kAppBgmBankArrayOff + 8u, 0u);
+	WriteBe32(guestRam, kBgmBankImplVa + V304::kAppNusBankImplHandleOff + 0u, kBgmBankObj);
+	WriteBe32(guestRam, kBgmBankImplVa + V304::kAppNusBankImplHandleOff + 4u, kSessionGen);
+	WriteBe32(guestRam, kBgmBankImplVa + V304::kAppNusBankImplHandleOff + 8u, V304::kNusHandleMagic);
+	guestRam[kBgmBankImplVa + V304::kAppNusBankImplLoadedFlagOff] = 1u;
+	WriteBe32(guestRam, kBgmBankObj + V304::kNusObjRefCountOff, 1u);
+
+	// Pre-match BGM voice handle (external refcount = 1 before release)
+	WriteBe32(guestRam, kBgmMgrVa + V304::kAppBgmCurrentHandleOff + 0u, kBgmVoiceObj);
+	WriteBe32(guestRam, kBgmMgrVa + V304::kAppBgmCurrentHandleOff + 4u, kSessionGen);
+	WriteBe32(guestRam, kBgmMgrVa + V304::kAppBgmCurrentHandleOff + 8u, V304::kNusHandleMagic);
+	WriteBe32(guestRam, kBgmVoiceHandleVa + 0u, kBgmVoiceObj);
+	WriteBe32(guestRam, kBgmVoiceHandleVa + 4u, kSessionGen);
+	WriteBe32(guestRam, kBgmVoiceHandleVa + 8u, V304::kNusHandleMagic);
+	WriteBe32(guestRam, kBgmVoiceObj + V304::kNusObjRefCountOff, 1u);
+
+	// Non-BGM bank + voice linked ONLY via USA v304 SoundObj+0x30 -> +0x68 == kSfxBankObj
+	WriteBe32(guestRam, kSfxBankImplVa + V304::kAppNusBankImplHandleOff + 0u, kSfxBankObj);
+	WriteBe32(guestRam, kSfxBankImplVa + V304::kAppNusBankImplHandleOff + 4u, kSessionGen);
+	WriteBe32(guestRam, kSfxBankImplVa + V304::kAppNusBankImplHandleOff + 8u, V304::kNusHandleMagic);
+	guestRam[kSfxBankImplVa + V304::kAppNusBankImplLoadedFlagOff] = 1u;
+	WriteBe32(guestRam, kSfxBankObj + V304::kNusObjRefCountOff, 1u);
+	WriteBe32(guestRam, kSfxVoiceObj + V304::kNusSoundObjBankRefOff, kSfxBankRefObj);
+	WriteBe32(guestRam, kSfxBankRefObj + V304::kNusBankRefBankObjOff, kSfxBankObj);
+	WriteBe32(guestRam, kSfxVoiceObj + V304::kNusObjRefCountOff, 1u);
+	WriteBe32(guestRam, kSfxVoiceHandleVa + 0u, kSfxVoiceObj);
+	WriteBe32(guestRam, kSfxVoiceHandleVa + 4u, kSessionGen);
+	WriteBe32(guestRam, kSfxVoiceHandleVa + 8u, V304::kNusHandleMagic);
+
+	Core core;
+	core.SetHooksVerified(true);
+	core.ObserveBgmManager(guestRam, memValid, nullptr, kBgmMgrVa);
+	CHECK(core.BeginMatch(guestRam, memValid, nullptr, true, false, true, 0u));
+
+	// 1. Mid-match caller 0x033ED534 (callerFreesBankAfterReturn=true) MUST NOT defer BGM unload.
+	core.BeginFrame(10, false);
+	core.OnHandleReleaseBeforeOrig(guestRam, memValid, nullptr, kSfxVoiceHandleVa, kMainThreadVa);
+	// Simulate guest HandleRelease decrementing external refcount 2 -> 1 (our pin holds it at 1!)
+	AtomicAddBe32(guestRam, kSfxVoiceObj + V304::kNusObjRefCountOff, -1);
+	CHECK(ReadBe32(guestRam, kSfxVoiceObj + V304::kNusObjRefCountOff) == 1u);
+	std::vector<uint32_t> toStop;
+	uint32_t sgen = 0u;
+	bool deferUnload = false;
+	core.OnBankUnloadBegin(guestRam, memValid, nullptr, kSfxBankImplVa, toStop, sgen, &deferUnload, false, false);
+	CHECK(!deferUnload);
+	// Critical #173 invariant: our pin on kSfxVoiceObj (from m_deltas[10]) MUST be released BEFORE
+	// 0x033EBC0C executes so refcount drops 1 -> 0 and BankObj+0x38 reaches 0!
+	CHECK(ReadBe32(guestRam, kSfxVoiceObj + V304::kNusObjRefCountOff) == 0u);
+	REACHED("bank_unload_flushes_delta_pins");
+
+	// 2. Post-MatchResult BGM unload with BOTH a pending deferred BGM stop AND a HandleRelease delta pin:
+	//    OnMatchResultConfirmed() prevents speculative deferral AND flushes all pins cleanly to 0!
+	CHECK(core.EvaluateStopOrKeyOff(guestRam, memValid, nullptr, kBgmVoiceHandleVa, 0u, false, false, kMainThreadVa) ==
+	      StopAction::DeferUntilConfirm);
+	core.OnHandleReleaseBeforeOrig(guestRam, memValid, nullptr, kBgmVoiceHandleVa, kMainThreadVa);
+	AtomicAddBe32(guestRam, kBgmVoiceObj + V304::kNusObjRefCountOff, -1);
+	CHECK(ReadBe32(guestRam, kBgmVoiceObj + V304::kNusObjRefCountOff) == 1u);
+
+	core.OnMatchResultConfirmed();
+	deferUnload = true;
+	core.OnBankUnloadBegin(guestRam, memValid, nullptr, kBgmBankImplVa, toStop, sgen, &deferUnload, false, false);
+	CHECK(!deferUnload);
+	CHECK(ReadBe32(guestRam, kBgmVoiceObj + V304::kNusObjRefCountOff) == 0u);
+	core.EndFrame(guestRam, memValid, nullptr, 10, false);
+
+	core.EndMatch(guestRam, memValid, nullptr);
+	const Stats st = core.GetStats();
+	CHECK(st.pinsActive == 0u);
+	CHECK(st.pinsAcquired == st.pinsReleased);
+	REACHED("bank_unload_post_match_immediate_zero_pins");
+
+	std::free(guestRam);
+	std::printf("  [PASS] #173 Bank unload pin-flush & post-match immediate unload: pins=%llu/%llu/0\n",
+		static_cast<unsigned long long>(st.pinsAcquired),
+		static_cast<unsigned long long>(st.pinsReleased));
+}
+
 void TestMatchStartWarmupAndCssLoadTransitionCushion()
 {
 	// 1. Replays EngageGameplayMatchRollback() -> NotifyTransitionFade() -> 270 ms RollbackCow::Init()
@@ -2163,6 +2277,7 @@ int main()
 	TestSmash4RollbackFreeAudio1600Rollbacks();
 	TestNuscPlayRegisterAbiAndScratchWriteback();
 	TestBgmSpeculativeStopDeferralAndClassification();
+	TestBankUnloadFlushesPinnedDeltasAndPostMatchImmediate();
 
 	// Verify all required deep-path REACHED() counters fired
 	const char* requiredTags[] = {
@@ -2200,6 +2315,8 @@ int main()
 		"bgm_async_thread_protected",
 		"bgm_speculative_bank_unload_deferred",
 		"bgm_confirmed_stop_and_unload_executed",
+		"bank_unload_flushes_delta_pins",
+		"bank_unload_post_match_immediate_zero_pins",
 		"audio_ring_stats_delta",
 	};
 	for (const char* tag : requiredTags)

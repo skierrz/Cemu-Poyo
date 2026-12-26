@@ -93,6 +93,8 @@ namespace Rollback
 		virtual NetStats Stats() const = 0;
 		virtual void LogSummary() const {}
 		virtual void RequestStop() noexcept {}
+		virtual void SetPostMatchStallTimeoutUs(uint64_t /*timeoutUs*/) noexcept {}
+		virtual size_t FlushMatchEndInputTail(uint32_t /*tailFrames*/ = 8u) noexcept { return 0u; }
 		virtual void Shutdown() = 0;
 	};
 
@@ -117,6 +119,14 @@ namespace Rollback
 			if (m_transport)
 				m_transport->RequestStop();
 		}
+		void SetPostMatchStallTimeoutMs(uint32_t timeoutMs) noexcept
+		{
+			const uint64_t ns = static_cast<uint64_t>(timeoutMs) * 1'000'000ULL;
+			m_postMatchStallTimeoutNs.store(ns, std::memory_order_release);
+			if (m_transport)
+				m_transport->SetPostMatchStallTimeoutUs(static_cast<uint64_t>(timeoutMs) * 1000ULL);
+		}
+		size_t FlushMatchEndInputTail(uint32_t tailFrames = 8u) noexcept;
 		bool InitFromEnv();
 		bool IsConfigured() const { return m_transport ? m_transport->IsConfigured() : m_configured.load(std::memory_order_acquire); }
 		bool IsConnected() const { return m_transport ? m_transport->IsConnected() : m_connected.load(std::memory_order_acquire); }
@@ -381,6 +391,7 @@ namespace Rollback
 		std::vector<ScriptEntry> m_script;
 
 		NetStats m_stats{};
+		std::atomic<uint64_t> m_postMatchStallTimeoutNs{ 0u };
 		ITransportAdapter* m_transport = nullptr;
 	};
 }

@@ -416,6 +416,10 @@ namespace Smash4Online
 	inline constexpr int32_t kMaxResultDetachWaitFrames = 30;
 	inline constexpr uint32_t kMinPostDetachResultTicks = 10u;
 	inline constexpr uint32_t kMaxPostDetachAutoSkipTicks = 300u;
+	inline constexpr uint64_t kMatchEndHostStallDetachMs = 1000u;
+	inline constexpr uint64_t kMatchEndHostResultEnteredFallbackMs = 1500u;
+	inline constexpr uint64_t kMatchEndHostWallClockFallbackMs = 4000u;
+	inline constexpr uint32_t kMatchEndTailFlushFrames = 8u;
 
 	inline constexpr bool ShouldDeferMatchResultLatch(uint8_t endReason,
 	                                                  uint8_t numWinners,
@@ -475,6 +479,7 @@ namespace Smash4Online
 		uint8_t num_winners = 0u;
 		bool is_team_battle = false;
 		bool peer_disconnected_during_result = false;
+		bool host_detach_triggered = false;
 
 		constexpr void reset() noexcept
 		{
@@ -492,6 +497,7 @@ namespace Smash4Online
 			num_winners = 0u;
 			is_team_battle = false;
 			peer_disconnected_during_result = false;
+			host_detach_triggered = false;
 		}
 
 		// Cancel unconfirmed speculative match-end / result-entry state if rollback rewound earlier.
@@ -589,12 +595,49 @@ namespace Smash4Online
 		constexpr bool should_force_finish_after_banner(bool auto_skip_results,
 		                                                bool peer_disconnected) const noexcept
 		{
-			if (auto_skip_results || peer_disconnected || peer_disconnected_during_result)
+			if (auto_skip_results || peer_disconnected || peer_disconnected_during_result || host_detach_triggered)
 				return true;
 			if (end_reason == kEndReasonNoContest)
 				return true;
 			if (has_result_outcome && !is_team_battle && num_winners != 1u)
 				return true;
+			return false;
+		}
+
+		// Host-side non-stalling match-end detach gate evaluated on OnFrameBoundary().
+		// Guarantees bounded rollback detach after MatchResult latches even if any subset of
+		// 2P/3P/4P peers detached early (or mixed 0.3.10 peer exited / packet loss occurred)
+		// and PPC guest HookUpdateResult() never ticks again.
+		constexpr bool should_host_force_detach(bool rollback_active,
+		                                        bool start_net_session,
+		                                        bool aborting_to_css,
+		                                        bool salty_runback,
+		                                        bool match_result_latched,
+		                                        bool peer_disconnected,
+		                                        uint64_t stall_ms,
+		                                        uint64_t elapsed_since_match_result_ms) noexcept
+		{
+			if (!rollback_active || !start_net_session || aborting_to_css || salty_runback || !match_result_latched)
+				return false;
+			if (detach_requested)
+				return true;
+			if (peer_disconnected || stall_ms >= kMatchEndHostStallDetachMs)
+			{
+				peer_disconnected_during_result = true;
+				detach_requested = true;
+				host_detach_triggered = true;
+				return true;
+			}
+			const bool entered_timeout = result_entered &&
+				(elapsed_since_match_result_ms >= kMatchEndHostResultEnteredFallbackMs);
+			const bool wall_timeout =
+				(elapsed_since_match_result_ms >= kMatchEndHostWallClockFallbackMs);
+			if (entered_timeout || wall_timeout)
+			{
+				detach_requested = true;
+				host_detach_triggered = true;
+				return true;
+			}
 			return false;
 		}
 

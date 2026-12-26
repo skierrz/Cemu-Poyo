@@ -350,6 +350,11 @@ namespace Rollback
 		static constexpr uint32_t kDisconnectBurstCount = 3u;
 
 		void RequestStop() noexcept;
+		void SetPostMatchStallTimeoutUs(uint64_t timeoutUs) noexcept
+		{
+			m_postMatchStallTimeoutUs.store(timeoutUs, std::memory_order_release);
+		}
+		size_t FlushMatchEndInputTail(uint32_t tailFrames = 8u) noexcept;
 		size_t SendDisconnectBurst(uint32_t burstCount = kDisconnectBurstCount) noexcept;
 		void Shutdown(bool sendDisconnectBurst = true);
 
@@ -545,6 +550,7 @@ namespace Rollback
 		uint64_t m_framesSimulated = 0u;
 		bool m_frame0BarrierPending = false;
 		std::atomic<uint64_t> m_stallStartUs{0u};
+		std::atomic<uint64_t> m_postMatchStallTimeoutUs{0u};
 		uint64_t m_stallWaits = 0u;
 		uint64_t m_suggestionsSent = 0u;
 		uint16_t m_earlySeq = 0u;

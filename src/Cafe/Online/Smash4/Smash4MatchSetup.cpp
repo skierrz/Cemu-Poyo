@@ -1,4 +1,5 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#include "Cafe/Online/Smash4/Smash4AudioRollback.h"
 #include "Cafe/Online/Smash4/Smash4Theme.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -1527,6 +1528,8 @@ namespace Smash4Online::Detail
 			ComputeExitDisposition(g_pendingBo3NextGame, g_activeSetup.saltyRunback, false, stayPaired);
 		if (GetMatchLifecyclePhase() == MatchLifecyclePhase::InMatchActive)
 			TransitionPhaseLocked(MatchLifecyclePhase::MatchEndedPendingExit, exitDisp);
+		Rollback::SetPostMatchStallTimeoutMs(static_cast<uint32_t>(kMatchEndHostStallDetachMs));
+		Smash4AudioRollback::OnMatchResultConfirmed();
 
 		cemuLog_log(LogType::Force,
 			"[Smash4Online] MatchResult game={} winnerSlot={} teams={} numWinners={} setWins=[{},{}] ranked={} bo3Next={} stayPaired={} stage={}",

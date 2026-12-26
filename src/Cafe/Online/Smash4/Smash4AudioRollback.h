@@ -27,6 +27,7 @@ namespace Smash4AudioRollback
 	void OnFrameBegin(int32_t frame, bool isResim) noexcept;
 	void OnFrameEnd(int32_t frame, bool isResim) noexcept;
 	void OnConfirmedFrame(int32_t confirmedFrame) noexcept;
+	void OnMatchResultConfirmed() noexcept;
 
 	// Drain mispredicted SFX stop queue on a live guest fiber (called at top of HookMainLoopSeam).
 	void DrainPendingStops(PoyoBridge::GuestHookContext& ctx) noexcept;

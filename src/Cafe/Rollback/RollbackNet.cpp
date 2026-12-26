@@ -2154,6 +2154,23 @@ namespace Rollback
 		return m_gekko ? gekko_confirmed_frame(m_gekko) : -1;
 	}
 
+	size_t RollbackNet::FlushMatchEndInputTail(uint32_t tailFrames) noexcept
+	{
+		if (m_transport)
+			return m_transport->FlushMatchEndInputTail(tailFrames);
+		if (!m_gekko || !m_connected.load(std::memory_order_acquire))
+			return 0u;
+		const uint32_t count = std::min<uint32_t>(tailFrames, 16u);
+		WireInput neutral{};
+		for (uint32_t i = 0; i < count; ++i)
+		{
+			if (m_localHandle >= 0)
+				gekko_add_local_input(m_gekko, m_localHandle, &neutral);
+			gekko_send_local_inputs(m_gekko);
+		}
+		return count;
+	}
+
 	std::string RollbackNet::LastError() const
 	{
 		std::lock_guard lk(m_metaMtx);
@@ -2249,14 +2266,18 @@ namespace Rollback
 				return false;
 			}
 			const uint64_t nowNs = NowNs();
+			const uint64_t postMatchNs = m_postMatchStallTimeoutNs.load(std::memory_order_acquire);
+			const uint64_t effectiveStallTimeoutNs =
+				(postMatchNs > 0ULL && postMatchNs < 5'000'000'000ULL) ? postMatchNs : 5'000'000'000ULL;
 			if (stallEnteredNs == 0)
 			{
 				stallEnteredNs = nowNs;
 				m_stallStartNs.store(nowNs, std::memory_order_release);
 			}
-			else if (nowNs - stallEnteredNs >= 5'000'000'000ULL)
+			else if (nowNs - stallEnteredNs >= effectiveStallTimeoutNs)
 			{
-				cemuLog_log(LogType::Force, "[RollbackNet] P{} peer stall exceeded 5000ms - marking peer disconnected", m_localPlayer);
+				cemuLog_log(LogType::Force, "[RollbackNet] P{} peer stall exceeded {}ms - marking peer disconnected",
+					m_localPlayer, effectiveStallTimeoutNs / 1'000'000ULL);
 				m_peerDisconnected.store(true, std::memory_order_release);
 				m_stallStartNs.store(0, std::memory_order_release);
 				return false;

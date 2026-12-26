@@ -1664,6 +1664,7 @@ namespace Rollback
 		g_resimulating.store(false, std::memory_order_release);
 		g_activeNetRollbackDepth = 0u;
 		g_prevRenderedHostMarker = 0;
+		g_net.SetPostMatchStallTimeoutMs(0u);
 
 		if (startNetSession && g_net.IsConfigured())
 		{
@@ -1751,6 +1752,7 @@ namespace Rollback
 
 	void DisengageGameplayMatchRollback(bool preserveTransport)
 	{
+		g_net.SetPostMatchStallTimeoutMs(0u);
 		g_net.CancelPreMatchAsync();
 		NotifyHostAudioTransitionFade();
 		OnlinePlugin::OnRollbackMatchEnd();
@@ -1860,6 +1862,16 @@ namespace Rollback
 	bool HasPeerDisconnected()
 	{
 		return g_net.HasPeerDisconnected();
+	}
+
+	void SetPostMatchStallTimeoutMs(uint32_t timeoutMs) noexcept
+	{
+		g_net.SetPostMatchStallTimeoutMs(timeoutMs);
+	}
+
+	size_t FlushMatchEndInputTail(uint32_t tailFrames) noexcept
+	{
+		return g_net.FlushMatchEndInputTail(tailFrames);
 	}
 
 	std::optional<std::string> ConfigureGameplayNetHandover(int localSlot, uint16_t localPort,

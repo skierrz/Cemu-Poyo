@@ -520,6 +520,7 @@ namespace Rollback
 		if (attemptGen == 0u)
 			m_stopRequested.store(false, std::memory_order_release);
 		m_disconnected.store(false, std::memory_order_release);
+		m_postMatchStallTimeoutUs.store(0u, std::memory_order_release);
 		m_lastError.clear();
 		m_effectiveBindHost = ResolveEffectiveBindHost(m_cfg);
 
@@ -901,6 +902,25 @@ namespace Rollback
 		return wiiunet::RelayStats{};
 	}
 
+	size_t WiiuNetAdapter::FlushMatchEndInputTail(uint32_t tailFrames) noexcept
+	{
+		if (!m_connected.load(std::memory_order_acquire) || !m_transport.is_open() || tailFrames == 0u)
+			return 0u;
+		const uint32_t count = std::min<uint32_t>(tailFrames, 16u);
+		const uint64_t nowUs = NowUs();
+		size_t flushed = 0u;
+		for (uint32_t i = 0u; i < count; ++i)
+		{
+			m_session.submit_local_input(m_lastSentLocal, nowUs);
+			FlushOutbox(nowUs);
+			++flushed;
+		}
+		// One final redundant outbox flush so all 2P/3P/4P remote peers receive the complete
+		// tail window before our socket sends kDisconnect and closes.
+		FlushOutbox(nowUs);
+		return flushed;
+	}
+
 	size_t WiiuNetAdapter::SendDisconnectBurst(uint32_t burstCount) noexcept
 	{
 		if (!m_transport.is_open() || burstCount == 0u)
@@ -937,6 +957,7 @@ namespace Rollback
 		ClearCachedBarrierAck();
 		m_loopWatch.disarm();
 		m_stallStartUs.store(0u, std::memory_order_release);
+		m_postMatchStallTimeoutUs.store(0u, std::memory_order_release);
 		m_sessionReady.store(false, std::memory_order_release);
 		if (m_connected.exchange(false, std::memory_order_acq_rel) && m_transport.is_open() && sendDisconnectBurst)
 		{
@@ -1490,11 +1511,18 @@ namespace Rollback
 				m_stallStartUs.store(stallStartUs, std::memory_order_release);
 				m_stallWaits++;
 			}
-			if (m_cfg.disconnectTimeoutUs > 0u && curUs > stallStartUs && (curUs - stallStartUs) >= m_cfg.disconnectTimeoutUs)
+			const uint64_t postMatchCapUs = m_postMatchStallTimeoutUs.load(std::memory_order_acquire);
+			const uint64_t effectiveTimeoutUs =
+				(postMatchCapUs > 0u && (m_cfg.disconnectTimeoutUs == 0u || postMatchCapUs < m_cfg.disconnectTimeoutUs))
+					? postMatchCapUs
+					: m_cfg.disconnectTimeoutUs;
+			if (effectiveTimeoutUs > 0u && curUs > stallStartUs && (curUs - stallStartUs) >= effectiveTimeoutUs)
 			{
 				m_stallStartUs.store(0u, std::memory_order_release);
 				m_disconnected.store(true, std::memory_order_release);
-				m_lastError = "rollback stall watchdog timeout";
+				m_lastError = (postMatchCapUs > 0u && effectiveTimeoutUs == postMatchCapUs)
+					? "post-match rollback fast-detach timeout"
+					: "rollback stall watchdog timeout";
 				return false;
 			}
 			m_transport.wait_readable(1);

@@ -120,6 +120,11 @@ namespace Smash4AudioRollback
 		inline constexpr uint32_t kNusFsClientVa = 0x1057BA28u;
 		inline constexpr uint32_t kNusHandleMagic = 0x00876500u;
 		inline constexpr uint32_t kNusObjRefCountOff = 24u;
+		// Verified USA v304 nusc::SoundObj -> bankRef (+0x30) -> bankObj (+0x68) from 0x03682A1C.
+		inline constexpr uint32_t kNusSoundObjBankRefOff = 0x30u;
+		inline constexpr uint32_t kNusBankRefBankObjOff = 0x68u;
+		// Caller 0x033ED534 clears bankImpl and frees its buffer immediately at LR 0x033ED558 after Unload returns.
+		inline constexpr uint32_t kAppNusBankUnloadFreeCallerLr = 0x033ED558u;
 
 		// Static audio-only intervals (0x10491C80 stops strictly before gameplay global 0x10491CF8).
 		inline constexpr std::array<std::pair<uint32_t, uint32_t>, 3> kStaticExcludedSpans = {{
@@ -532,6 +537,7 @@ namespace Smash4AudioRollback
 			ClearTrackingLocked(nullptr, nullptr, nullptr, false);
 			m_active = false;
 			m_inFrame = false;
+			m_matchEndConfirmed = false;
 			m_curFrame = 0;
 			m_lastConfirmedFrame = -1;
 			m_curIsResim = false;
@@ -629,6 +635,13 @@ namespace Smash4AudioRollback
 				    AddrInHeapRange(obj, heapBase, heapEnd))
 				{
 					RecordBgmObjLocked(base, obj, heapBase, heapEnd);
+					if (bankHandleVa != 0u && CheckMem(memValid, user, bankHandleVa, 12u))
+					{
+						const uint32_t bankObj = ReadBe32(base, bankHandleVa + 0u);
+						const uint32_t bgen = ReadBe32(base, bankHandleVa + 4u);
+						if (bgen == sgen && AddrInHeapRange(bankObj, heapBase, heapEnd))
+							m_objToBank[obj] = bankObj;
+					}
 				}
 			}
 		}
@@ -641,6 +654,7 @@ namespace Smash4AudioRollback
 			ClearTrackingLocked(base, memValid, user, m_active && NusGenValidLocked(base, memValid, user));
 			m_active = false;
 			m_inFrame = false;
+			m_matchEndConfirmed = false;
 			m_lastConfirmedFrame = -1;
 			m_pendingStops.clear();
 			m_pendingBankUnloads.clear();
@@ -1097,6 +1111,12 @@ namespace Smash4AudioRollback
 			return d;
 		}
 
+		void OnMatchResultConfirmed() noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			m_matchEndConfirmed = true;
+		}
+
 		void OnPlayAfterOrig(uint8_t* base, MemValidFn memValid, void* user,
 		                     uint32_t rc, const PlayDecision& d, uint32_t soundId,
 		                     uint32_t readHandle) noexcept
@@ -1112,6 +1132,7 @@ namespace Smash4AudioRollback
 			if (hgen == m_sessionGen && InHeapLocked(objPtr))
 			{
 				AcquirePinRefLocked(base, objPtr, true);
+				m_objToBank[objPtr] = d.bankObj;
 				if (d.isBgm)
 				{
 					m_bgmBanks.insert(d.bankObj);
@@ -1226,12 +1247,13 @@ namespace Smash4AudioRollback
 			}
 		}
 
-		void OnBankUnloadBegin(const uint8_t* base, MemValidFn memValid, void* user,
+		void OnBankUnloadBegin(uint8_t* base, MemValidFn memValid, void* user,
 		                       uint32_t bankImpl,
 		                       std::vector<uint32_t>& outToStop,
 		                       uint32_t& outSessionGen,
 		                       bool* outDeferUnload = nullptr,
-		                       bool confirmedDispatch = false) noexcept
+		                       bool confirmedDispatch = false,
+		                       bool callerFreesBankAfterReturn = false) noexcept
 		{
 			outToStop.clear();
 			outSessionGen = 0u;
@@ -1252,9 +1274,11 @@ namespace Smash4AudioRollback
 			outSessionGen = m_sessionGen;
 
 			// Defer speculative BGM bank unloads until frame confirmation so a rollback never
-			// leaves a live BGM bank unloaded in excluded NUSound2 RAM.
+			// leaves a live BGM bank unloaded in excluded NUSound2 RAM. Never defer after
+			// MatchResult is confirmed or when caller 0x033ED534 immediately frees bankImpl.
 			const bool isBgmBank = IsBgmTargetLocked(base, memValid, user, bankObj, true);
-			if (isBgmBank && !confirmedDispatch && m_inFrame && m_curFrame > m_lastConfirmedFrame)
+			if (isBgmBank && !confirmedDispatch && !m_matchEndConfirmed && !callerFreesBankAfterReturn &&
+			    m_inFrame && m_curFrame > m_lastConfirmedFrame)
 			{
 				bool alreadyQueued = false;
 				for (const auto& [fIdx, vec] : m_deferredBgmBankUnloads)
@@ -1282,18 +1306,30 @@ namespace Smash4AudioRollback
 				return;
 			}
 
-			m_bgmBanks.erase(bankObj);
-			m_sessionBgmBanks.erase(bankObj);
+			// Executing app::NusBankImpl::Unload (0x033EBC0C): release EVERY pin held across
+			// m_deferredBgmStops, m_pendingStops, and m_deltas for bankObj and its child sound
+			// objects before 0x033EBC0C runs, so NusDeviceThread sees BankObj+0x38 == 0 and
+			// sets BankObj+0x41 = 1 instead of spinning forever in Loop 3 (#173).
+			std::vector<uint32_t> flushedObjs;
+			auto matchesUnloadingBank = [&](uint32_t obj) noexcept -> bool {
+				return IsObjOwnedByBankLocked(base, memValid, user, obj, bankObj, isBgmBank);
+			};
+
 			for (auto hit = m_history.begin(); hit != m_history.end();)
 			{
 				auto& vec = hit->second;
 				size_t keep = 0u;
 				for (size_t i = 0; i < vec.size(); ++i)
 				{
-					if (vec[i].bankObj == bankObj)
+					if (vec[i].bankObj == bankObj || matchesUnloadingBank(vec[i].objPtr))
+					{
 						outToStop.push_back(vec[i].objPtr);
+						flushedObjs.push_back(vec[i].objPtr);
+					}
 					else
+					{
 						vec[keep++] = vec[i];
+					}
 				}
 				vec.resize(keep);
 				if (vec.empty())
@@ -1301,7 +1337,79 @@ namespace Smash4AudioRollback
 				else
 					++hit;
 			}
-			if (!outToStop.empty())
+
+			for (auto dit = m_deferredBgmStops.begin(); dit != m_deferredBgmStops.end();)
+			{
+				auto& vec = dit->second;
+				size_t keep = 0u;
+				for (size_t i = 0; i < vec.size(); ++i)
+				{
+					if (matchesUnloadingBank(vec[i].objPtr))
+					{
+						flushedObjs.push_back(vec[i].objPtr);
+						ReleasePinRefLocked(base, vec[i].objPtr, true);
+					}
+					else
+					{
+						vec[keep++] = vec[i];
+					}
+				}
+				vec.resize(keep);
+				if (vec.empty())
+					dit = m_deferredBgmStops.erase(dit);
+				else
+					++dit;
+			}
+
+			if (!m_pendingStops.empty())
+			{
+				size_t keep = 0u;
+				for (size_t i = 0; i < m_pendingStops.size(); ++i)
+				{
+					if (matchesUnloadingBank(m_pendingStops[i].objPtr))
+					{
+						flushedObjs.push_back(m_pendingStops[i].objPtr);
+						ReleasePinRefLocked(base, m_pendingStops[i].objPtr, true);
+					}
+					else
+					{
+						m_pendingStops[keep++] = m_pendingStops[i];
+					}
+				}
+				m_pendingStops.resize(keep);
+			}
+
+			for (auto dlt = m_deltas.begin(); dlt != m_deltas.end();)
+			{
+				auto& fmap = dlt->second;
+				for (auto oit = fmap.begin(); oit != fmap.end();)
+				{
+					if (matchesUnloadingBank(oit->first))
+					{
+						flushedObjs.push_back(oit->first);
+						ReleasePinRefLocked(base, oit->first, true);
+						oit = fmap.erase(oit);
+					}
+					else
+					{
+						++oit;
+					}
+				}
+				if (fmap.empty())
+					dlt = m_deltas.erase(dlt);
+				else
+					++dlt;
+			}
+
+			m_bgmBanks.erase(bankObj);
+			m_sessionBgmBanks.erase(bankObj);
+			for (uint32_t obj : flushedObjs)
+			{
+				m_objToBank.erase(obj);
+				m_bgmObjs.erase(obj);
+				m_sessionBgmObjs.erase(obj);
+			}
+			if (!outToStop.empty() || !flushedObjs.empty())
 				++m_stats.bankUnloadsFlushed;
 		}
 
@@ -1450,6 +1558,31 @@ namespace Smash4AudioRollback
 		{
 			return m_bgmObjs.find(obj) != m_bgmObjs.end() ||
 			       m_sessionBgmObjs.find(obj) != m_sessionBgmObjs.end();
+		}
+
+		bool IsObjOwnedByBankLocked(const uint8_t* base, MemValidFn memValid, void* user,
+		                            uint32_t obj, uint32_t bankObj, bool isBgmBank) const noexcept
+		{
+			if (obj == 0u || bankObj == 0u)
+				return false;
+			if (obj == bankObj)
+				return true;
+			if (const auto it = m_objToBank.find(obj); it != m_objToBank.end() && it->second == bankObj)
+				return true;
+			if (isBgmBank && IsKnownBgmObjLocked(obj))
+				return true;
+			if (base && InHeapLocked(obj, V304::kNusSoundObjBankRefOff + 4u) &&
+			    CheckMem(memValid, user, obj + V304::kNusSoundObjBankRefOff, 4u))
+			{
+				const uint32_t bankRef = ReadBe32(base, obj + V304::kNusSoundObjBankRefOff);
+				if (InHeapLocked(bankRef, V304::kNusBankRefBankObjOff + 4u) &&
+				    CheckMem(memValid, user, bankRef + V304::kNusBankRefBankObjOff, 4u) &&
+				    ReadBe32(base, bankRef + V304::kNusBankRefBankObjOff) == bankObj)
+				{
+					return true;
+				}
+			}
+			return false;
 		}
 
 		bool IsBgmTargetLocked(const uint8_t* base, MemValidFn memValid, void* user,
@@ -1612,6 +1745,7 @@ namespace Smash4AudioRollback
 			m_stoppedMask.clear();
 			m_bgmBanks.clear();
 			m_bgmObjs.clear();
+			m_objToBank.clear();
 			m_stats.pinsActive = 0u;
 		}
 
@@ -1621,6 +1755,7 @@ namespace Smash4AudioRollback
 		std::atomic<bool> m_activeAtomic{ false };
 		bool m_hooksVerified = false;
 		bool m_active = false;
+		bool m_matchEndConfirmed = false;
 		uint32_t m_sessionGen = 0u;
 		uint32_t m_sessionGenObserved = 0u;
 		uint32_t m_bgmMgrVa = 0u;
@@ -1648,6 +1783,7 @@ namespace Smash4AudioRollback
 		std::unordered_set<uint32_t> m_bgmObjs;
 		std::unordered_set<uint32_t> m_sessionBgmBanks;
 		std::unordered_set<uint32_t> m_sessionBgmObjs;
+		std::unordered_map<uint32_t, uint32_t> m_objToBank;
 		std::vector<PendingStopCmd> m_pendingStops;
 		std::vector<uint32_t> m_pendingBankUnloads;
 

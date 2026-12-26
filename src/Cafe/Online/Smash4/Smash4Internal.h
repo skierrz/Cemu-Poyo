@@ -994,6 +994,14 @@ namespace Smash4Online::Detail
 	bool IsMatchEndResultEnteredLocked() noexcept;
 	void NotifyMatchEndResultOutcomeLocked(uint8_t endReason, uint8_t numWinners, bool isTeamBattle) noexcept;
 	void CommitConfirmedMatchResultIfReadyLocked(bool forceOnExit = false) noexcept;
+	bool EvaluateHostPostMatchDetachLocked(bool rollbackActive,
+	                                       bool startNetSession,
+	                                       bool aborting,
+	                                       bool saltyRunback,
+	                                       bool matchResultLatched,
+	                                       bool peerDisconnected,
+	                                       uint64_t stallMs,
+	                                       uint64_t elapsedSinceMatchResultMs) noexcept;
 	bool GetActiveOnlineCustomMiiSize() noexcept;
 	PoyoBridge::GuestHookAction HookCheckLras(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookGetQuitState(PoyoBridge::GuestHookContext& ctx, void*) noexcept;

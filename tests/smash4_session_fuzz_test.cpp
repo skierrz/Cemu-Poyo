@@ -135,6 +135,9 @@ namespace
 		ResultGateTeamBattle2WinnersValid,
 		ResultGateLatchDeferredPreResultSd,
 		ResultGateLatchAllowedPostEnterResult,
+		ResultGate173HostDetachOnStalledBoundaryZeroUpdateTicks,
+		ResultGate173MultiPeer3p4pFfaAnd2v2TeamsDetach,
+		ResultGate173PostMatchDisconnectReportsComplete,
 
 		// Domain D: VirtualControllerHub 8-Port & Input Normalization
 		VctrlPort0To7AllSampled,
@@ -200,6 +203,9 @@ namespace
 			case ReachId::ResultGateTeamBattle2WinnersValid: return "ResultGateTeamBattle2WinnersValid";
 			case ReachId::ResultGateLatchDeferredPreResultSd: return "ResultGateLatchDeferredPreResultSd";
 			case ReachId::ResultGateLatchAllowedPostEnterResult: return "ResultGateLatchAllowedPostEnterResult";
+			case ReachId::ResultGate173HostDetachOnStalledBoundaryZeroUpdateTicks: return "ResultGate173HostDetachOnStalledBoundaryZeroUpdateTicks";
+			case ReachId::ResultGate173MultiPeer3p4pFfaAnd2v2TeamsDetach: return "ResultGate173MultiPeer3p4pFfaAnd2v2TeamsDetach";
+			case ReachId::ResultGate173PostMatchDisconnectReportsComplete: return "ResultGate173PostMatchDisconnectReportsComplete";
 			case ReachId::VctrlPort0To7AllSampled: return "VctrlPort0To7AllSampled";
 			case ReachId::VctrlVpadAndKpadAllTypesSampled: return "VctrlVpadAndKpadAllTypesSampled";
 			case ReachId::VctrlBootZeroInvalidHandled: return "VctrlBootZeroInvalidHandled";
@@ -1001,6 +1007,125 @@ namespace
 				finAct == IsResultFinishedAction::kRunOriginal,
 				"Normal connected finish with autoSkip=false must preserve native Results screen");
 			REACHED(ResultGateNormalAutoSkipFalseRunsOriginal);
+		}
+
+		// Regression 5 (#173): Rollback::HandleBoundary() stalls permanently after MatchResult
+		// with ZERO further PPC guest HookUpdateResult() ticks (e.g. opponent exited / mixed 0.3.10
+		// peer / VSync=0 / packet loss). Host-side should_host_force_detach MUST still detach
+		// rollback cleanly within bounded time and Results MUST exit cleanly without hanging!
+		{
+			// 5a. Stall >= kMatchEndHostStallDetachMs with 0 HookUpdateResult calls:
+			MatchEndResultGateState stalledGate{};
+			stalledGate.on_finalize_winner(5000, false);
+			stalledGate.mark_match_result_committed();
+			FUZZ_CHECK("DomainC-173",
+				!stalledGate.should_host_force_detach(true, true, false, false, true, false, 500u, 500u),
+				"Must not force host detach early while peer is healthy and within budget");
+			FUZZ_CHECK("DomainC-173",
+				stalledGate.should_host_force_detach(true, true, false, false, true, false, kMatchEndHostStallDetachMs, 1000u),
+				"Host MUST force detach at stall >= kMatchEndHostStallDetachMs even with 0 HookUpdateResult ticks");
+			// After rollback disengages (rollback_active=false), Results exits cleanly even with autoSkip=false!
+			bool exitedAfterHostDetach = false;
+			for (uint32_t t = 0u; t < kMaxPostDetachAutoSkipTicks + 5u; ++t)
+			{
+				(void)stalledGate.on_update_result(
+					false, false, true, false, false, 5000, 5000, false, (t < 12u), (t >= 12u), true, false);
+				if (stalledGate.on_is_result_finished(
+				        false, true, false, false, false, (t < 12u), (t >= 12u), true, false) ==
+				    IsResultFinishedAction::kReturnTrue)
+				{
+					exitedAfterHostDetach = true;
+					break;
+				}
+			}
+			FUZZ_CHECK("DomainC-173", exitedAfterHostDetach,
+				"Results must finish cleanly after host-side non-stalling detach");
+
+			// 5b. Wall-clock fallback with 0 HookUpdateResult ticks and 0 stall signal:
+			MatchEndResultGateState wallGate{};
+			wallGate.on_finalize_winner(6000, false);
+			wallGate.mark_match_result_committed();
+			FUZZ_CHECK("DomainC-173",
+				!wallGate.should_host_force_detach(true, true, false, false, true, false, 0u, kMatchEndHostWallClockFallbackMs - 1u),
+				"Must not trip wall-clock fallback prematurely");
+			FUZZ_CHECK("DomainC-173",
+				wallGate.should_host_force_detach(true, true, false, false, true, false, 0u, kMatchEndHostWallClockFallbackMs),
+				"Host wall-clock fallback must bound post-MatchResult rollback even with 0 HookUpdateResult ticks");
+			REACHED(ResultGate173HostDetachOnStalledBoundaryZeroUpdateTicks);
+		}
+
+		// Regression 6 (#173): Multi-peer natural stock-0 KO GAME! endings across
+		// 2P Direct/Room, 3P FFA (winnerSlot=2), 4P FFA (winnerSlot=3), and 4P Teams (2v2:
+		// teams=1, numWinners=2) when any subset of peers detaches early or disconnects.
+		{
+			struct MultiPeerCase
+			{
+				const char* label;
+				bool isTeamBattle;
+				uint8_t numWinners;
+				uint8_t winnerSlot;
+				bool autoSkip;
+				bool peerDropped;
+			};
+			const MultiPeerCase cases[] = {
+				{ "2P-Room", false, 1u, 1u, true, true },
+				{ "2P-Direct", false, 1u, 0u, false, true },
+				{ "3P-FFA", false, 1u, 2u, true, true },
+				{ "4P-FFA", false, 1u, 3u, false, true },
+				{ "4P-2v2-Teams-Skip", true, 2u, 2u, true, true },
+				{ "4P-2v2-Teams-NoSkip", true, 2u, 1u, false, true },
+				{ "4P-2v2-Teams-Connected", true, 2u, 0u, true, false },
+			};
+			for (const auto& mc : cases)
+			{
+				FUZZ_CHECK("DomainC-173",
+					!ShouldDeferMatchResultLatch(kEndReasonNormalOrSdFinal, mc.numWinners, mc.isTeamBattle, true, false),
+					mc.label);
+				FUZZ_CHECK("DomainC-173",
+					ShouldTreatMatchWinnerValid(kEndReasonNormalOrSdFinal, mc.numWinners, mc.isTeamBattle, mc.winnerSlot),
+					mc.label);
+				MatchEndResultGateState gate{};
+				gate.on_finalize_winner(2400, false);
+				gate.on_result_outcome_observed(kEndReasonNormalOrSdFinal, mc.numWinners, mc.isTeamBattle);
+				gate.mark_match_result_committed();
+				if (mc.peerDropped)
+				{
+					// Peer disconnected before HookOnEnterResult even ran -> immediate host detach!
+					FUZZ_CHECK("DomainC-173",
+						gate.should_host_force_detach(true, true, false, false, true, true, 0u, 50u),
+						mc.label);
+				}
+				else
+				{
+					gate.on_enter_result(2400, false);
+					FUZZ_CHECK("DomainC-173",
+						gate.on_update_result(true, false, true, false, false, 2408, 2408, mc.autoSkip, true, false, false, false) ==
+						UpdateResultAction::kTriggerDetachAndHold,
+						mc.label);
+				}
+				bool finished = false;
+				for (uint32_t t = 0u; t < kMaxPostDetachAutoSkipTicks + 5u; ++t)
+				{
+					(void)gate.on_update_result(
+						false, false, true, false, false, 2408, 2408, mc.autoSkip, (t < 10u), (t >= 10u), true, false);
+					if (gate.on_is_result_finished(
+					        false, true, false, false, mc.autoSkip, (t < 10u), (t >= 10u), true, false) ==
+					    IsResultFinishedAction::kReturnTrue)
+					{
+						finished = true;
+						break;
+					}
+				}
+				FUZZ_CHECK("DomainC-173", finished, mc.label);
+			}
+			REACHED(ResultGate173MultiPeer3p4pFfaAnd2v2TeamsDetach);
+
+			// Telemetry end_reason MUST remain "complete" when peer disconnects AFTER MatchResult latches.
+			FUZZ_CHECK("DomainC-173",
+				std::string_view(ResolveMatchTelemetryEndReason(false, true, false, true, false)) == "complete" &&
+				std::string_view(ResolveMatchTelemetryEndReason(false, true, false, false, false)) == "disconnect",
+				"Post-MatchResult peer disconnect must classify telemetry end_reason as complete");
+			REACHED(ResultGate173PostMatchDisconnectReportsComplete);
 		}
 	}
 

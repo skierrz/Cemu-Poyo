@@ -183,6 +183,8 @@ namespace Rollback
 	};
 	NetHudMetrics GetNetHudMetrics();
 	bool HasPeerDisconnected();
+	void SetPostMatchStallTimeoutMs(uint32_t timeoutMs) noexcept;
+	size_t FlushMatchEndInputTail(uint32_t tailFrames = 8u) noexcept;
 	struct GameplayNetPeer
 	{
 		int slot = 0;

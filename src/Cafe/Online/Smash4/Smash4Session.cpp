@@ -4187,7 +4187,59 @@ namespace Smash4Online
 		}
 
 		// 1c-bis. Phase (f): Detach network rollback cleanly once "GAME!" finishes and Results screen is shown (or auto-skipped).
+		// Host-side non-stalling fallback: once MatchResult is irreversibly latched, never allow a stalled
+		// Rollback::HandleBoundary() or unilaterally-detached peer (2P/3P/4P/2v2 or mixed 0.3.10) to hang
+		// MeleeScene waiting for PPC guest HookUpdateResult() ticks (#173).
 		MatchLifecyclePhase curPhase = GetMatchLifecyclePhase();
+		if ((curPhase == MatchLifecyclePhase::InMatchActive || curPhase == MatchLifecyclePhase::MatchEndedPendingExit) &&
+		    !g_abortingToCss.load(std::memory_order_acquire) &&
+		    Rollback::IsActive())
+		{
+			const auto netHudPost = Rollback::GetNetHudMetrics();
+			const uint64_t nowMsPost = static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::milliseconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count());
+			bool hostDetachArmed = false;
+			bool hostPeerDisc = false;
+			uint64_t hostStallMs = 0u;
+			uint64_t hostElapsedMs = 0u;
+			{
+				std::lock_guard lk(g_mtx);
+				const bool matchResultLatched =
+					(curPhase == MatchLifecyclePhase::MatchEndedPendingExit) ||
+					IsCurrentGameResultDecided(g_activeGameNumber, g_recordedResultForGame);
+				hostPeerDisc = g_peerDisconnectedLatched || netHudPost.peerDisconnected;
+				hostStallMs = netHudPost.stallMs;
+				hostElapsedMs = (g_matchResultWallMs != 0u && nowMsPost >= g_matchResultWallMs)
+					? (nowMsPost - g_matchResultWallMs)
+					: 0u;
+				if (matchResultLatched &&
+				    EvaluateHostPostMatchDetachLocked(
+				        /*rollbackActive=*/true,
+				        g_activeSetup.startNetSession,
+				        /*aborting=*/false,
+				        g_activeSetup.saltyRunback,
+				        /*matchResultLatched=*/true,
+				        hostPeerDisc,
+				        hostStallMs,
+				        hostElapsedMs))
+				{
+					hostDetachArmed = true;
+				}
+			}
+			if (hostDetachArmed)
+			{
+				if (!g_pendingResultsNetDetach.exchange(true, std::memory_order_acq_rel))
+				{
+					cemuLog_log(LogType::Force,
+						"[Smash4Online] MatchEnd host-side non-stalling detach armed (peerDisc={}, stallMs={}, elapsedMs={})",
+						hostPeerDisc ? 1 : 0,
+						static_cast<unsigned long long>(hostStallMs),
+						static_cast<unsigned long long>(hostElapsedMs));
+				}
+			}
+		}
+
 		if ((curPhase == MatchLifecyclePhase::InMatchActive || curPhase == MatchLifecyclePhase::MatchEndedPendingExit) &&
 		    !g_abortingToCss.load(std::memory_order_acquire) &&
 		    g_pendingResultsNetDetach.exchange(false, std::memory_order_acq_rel))
@@ -4238,6 +4290,10 @@ namespace Smash4Online
 				BrawlOnlineCore::ReplayEndGame(picojson::value(endObj).serialize(), lastF);
 				BrawlOnlineCore::SpectateEndGame();
 			}
+			// Flush a symmetric match-end input tail to all 2P/3P/4P remote peers BEFORE
+			// sending kDisconnect and closing the socket so peers 1-6 frames behind still
+			// confirm anchor + buffer cleanly without stalling (#173).
+			(void)Rollback::FlushMatchEndInputTail(kMatchEndTailFlushFrames);
 			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
 			StopMatchDriveKeepAwake();
 			if (BrawlOnlineCore::IsAvailable() && g_coreInited && !bo3Next && !stayPaired)
@@ -4921,6 +4977,8 @@ namespace Smash4Online
 			}
 			// Always disengage rollback BEFORE NotifyMatchSessionEnded() so LogSummary() captures
 			// live RTT & route cleanly before transport shutdown.
+			if (!g_abortingToCss.load(std::memory_order_relaxed))
+				(void)Rollback::FlushMatchEndInputTail(kMatchEndTailFlushFrames);
 			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
 			StopMatchDriveKeepAwake();
 			{
