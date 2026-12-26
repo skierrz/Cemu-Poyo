@@ -344,6 +344,29 @@ namespace
 		RenderModalCardShell(v, v.px(0.50f), v.py(0.50f), modalW, modalH,
 			title, subtitle, 0u, 0u, cx0, cy0, innerW);
 
+		// Global Escape or click outside the modal card cleanly dismisses With Friends.
+		// Guard against dismissing on the exact first frame the modal opens (e.g. a mouse
+		// click on the top-left With Friends tile outside the centered modal card bounds).
+		static int s_wfLastRenderedFrame = -100;
+		const int curImGuiFrame = ImGui::GetFrameCount();
+		const bool wfJustOpened = (s_wfLastRenderedFrame + 1 < curImGuiFrame);
+		s_wfLastRenderedFrame = curImGuiFrame;
+
+		const float cardX0 = std::round(v.px(0.50f) - modalW * 0.5f);
+		const float cardY0 = std::round(v.py(0.50f) - modalH * 0.5f);
+		const float cardX1 = cardX0 + modalW;
+		const float cardY1 = cardY0 + modalH;
+
+		bool dismissModal = ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+		if (!dismissModal && !wfJustOpened && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+		{
+			const ImVec2 mp = ImGui::GetMousePos();
+			if (mp.x < cardX0 || mp.x > cardX1 || mp.y < cardY0 || mp.y > cardY1)
+				dismissModal = true;
+		}
+		if (dismissModal)
+			Smash4Online::CancelCodePrompt();
+
 		int hovered = -1;
 		ImGui::SetNextWindowPos(ImVec2(cx0, cy0), ImGuiCond_Always);
 		ImGui::SetNextWindowSize(ImVec2(innerW, rowsH + 2.0f), ImGuiCond_Always);
@@ -363,8 +386,6 @@ namespace
 					hovered = i;
 				ImGui::PopID();
 			}
-			if (ImGui::IsKeyPressed(ImGuiKey_Escape))
-				Smash4Online::CancelCodePrompt();
 		}
 		ImGui::End();
 		ImGui::PopStyleVar();
@@ -1336,11 +1357,6 @@ namespace
 
 		AddTranslucentCard(v.dl, ImVec2(bx0, by0), ImVec2(bx0 + bw, by0 + bh), rad, v.sc,
 			pal.cardFill, FadeColor(accent, 0.65f), std::max(1.0f, v.sc));
-		const float accentH = std::max(2.0f, std::round(2.5f * v.sc));
-		v.dl->AddRectFilled(
-			ImVec2(bx0 + rad, by0 + 1.0f),
-			ImVec2(bx0 + bw - rad, by0 + 1.0f + accentH),
-			FadeColor(accent, 0.90f), accentH * 0.5f);
 
 		const char* bTitle = isDesync ? "DESYNC DETECTED" : "OPPONENT DISCONNECTED";
 		const float btSz = v.bigSz * 0.92f;

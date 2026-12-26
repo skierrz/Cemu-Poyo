@@ -4686,6 +4686,254 @@ namespace Smash4Online
 		return res;
 	}
 
+	// ---- Pre-build / Post-build MatchSetup Canonicalization (Host-vs-Guest BaseSnapshot Symmetry) ----
+	inline constexpr bool ShouldSkipCssUpdateDuringLaunch(
+		State curState,
+		bool pendingForceLaunchGuest,
+		bool awaitingEnterState3) noexcept
+	{
+		return !CanRunLiveOnlineCssUpdate(
+			curState,
+			pendingForceLaunchGuest,
+			awaitingEnterState3,
+			/*awaitingPracticeLaunch=*/false,
+			/*inPracticeQueue=*/false,
+			/*inOnlineStageStrike=*/false,
+			/*pendingReplaceScene=*/false);
+	}
+
+	// Canonicalizes all residual bytes inside one 0x80-byte LocalCssBlock player slot
+	// (0x1048BDCC + slot * 0x80) that kVaBuildMatchFromCss (sub_0301491c + sub_03012d34)
+	// copies verbatim from BaseSnapshot (which differs between Host type_1 4-panel Room CSS
+	// with kVaCommitSlotEntry vs Guest type_3 2-panel CSS).
+	inline void CanonicalizePreBuildCssSlotResidualBytes(uint8_t* slotBuf128) noexcept
+	{
+		if (!slotBuf128)
+			return;
+		// +0x00..+0x17: 24-byte slot display/profile name copied into MatchPlayerSetup + 0x10.
+		std::memset(slotBuf128, 0, 0x18u);
+		uint8_t* sel = slotBuf128 + 0x18u;
+		// +0x18+0x0A..+0x0B: unused/alignment bytes inside the 92-byte selection record.
+		sel[0x0Au] = 0u;
+		sel[0x0Bu] = 0u;
+		// +0x18+0x16..+0x18: equipment bonus effect IDs (0xFF = none), +0x19 padding.
+		sel[0x16u] = 0xFFu;
+		sel[0x17u] = 0xFFu;
+		sel[0x18u] = 0xFFu;
+		sel[0x19u] = 0u;
+		// +0x18+0x20..+0x3F: Mii / custom fighter display name & scratch bytes.
+		std::memset(sel + 0x20u, 0, 0x20u);
+		// +0x18+0x44..+0x5B (slot +0x5C..+0x73): UTF-16 nametag checked at 0x03013164.
+		std::memset(sel + 0x44u, 0, 0x18u);
+	}
+
+	// Canonicalizes LocalCssBlock residual regions outside the 8 slots and rule fields:
+	// - +0x400..+0x447: CSS auxiliary table (+0x404 read by sub_0301491c, copied by kVaSetTeamRules).
+	// - +0x45D..+0x45F, +0x464..+0x466, +0x46D..+0x46F: 24-byte rule-block padding bytes.
+	// - +0x490..+0x497: portIndex identity map {0..7} read by sub_02909bb4 -> MatchPlayerSetup +0x03.
+	// - +0x4AC..+0x4B3: GameState + 0x4AC session pad ID table.
+	inline void CanonicalizePreBuildCssRulePaddingAndPadTable(
+		uint8_t* cssBlock,
+		size_t blockSize,
+		const MatchSetup& setup) noexcept
+	{
+		if (!cssBlock || blockSize < 0x4B4u)
+			return;
+		std::memset(cssBlock + 0x400u, 0, 0x48u);
+		cssBlock[0x45Du] = 0u;
+		cssBlock[0x45Eu] = 0u;
+		cssBlock[0x45Fu] = 0u;
+		cssBlock[0x464u] = 0u;
+		cssBlock[0x465u] = 0u;
+		cssBlock[0x466u] = 0u;
+		cssBlock[0x46Du] = 0u;
+		cssBlock[0x46Eu] = 0u;
+		cssBlock[0x46Fu] = 0u;
+		for (uint32_t slot = 0u; slot < 8u; ++slot)
+		{
+			cssBlock[0x490u + slot] = static_cast<uint8_t>(slot);
+			const auto& p = setup.players[slot];
+			if (p.active && p.fighterId != 0xFFu && !p.isCpu && p.padSlot >= 0)
+				cssBlock[0x4ACu + slot] = static_cast<uint8_t>(p.padSlot);
+			else
+				cssBlock[0x4ACu + slot] = 0xFFu;
+		}
+	}
+
+	// Canonicalizes appState rule-slice padding & Special Smash tail bytes (+0x07..+0x08, +0x0E,
+	// +0x11..+0x1A) copied by sub_0301347c and sub_0301491c (into slot +0x8E -> sub_02ffab88/sub_02ffdac8).
+	inline void CanonicalizePreBuildAppStateTailBytes(uint8_t* appRuleBuf, size_t len) noexcept
+	{
+		if (!appRuleBuf)
+			return;
+		if (len > 0x07u) appRuleBuf[0x07u] = 0u;
+		if (len > 0x08u) appRuleBuf[0x08u] = 0u;
+		if (len > 0x0Eu) appRuleBuf[0x0Eu] = 0u;
+		for (size_t i = 0x11u; i < len && i < 0x1Bu; ++i)
+			appRuleBuf[i] = 0u;
+	}
+
+	// Canonicalizes MatchPlayerSetup[slot] (0x10472888 + slot * 0x3A0) port/slot identity,
+	// BE32 teamId (+0x0C..+0x0F, verified in USA v304 sub_03012d34 @ 0x03012ea0), and inactive slots
+	// without touching active slots' stockCount byte (+0x05, verified @ 0x03012e3c).
+	inline void CanonicalizePostBuildMatchPlayerSlotTeamAndInactive(
+		uint8_t* mpSlot,
+		size_t stride,
+		uint8_t slotIndex,
+		bool active,
+		bool isCpu,
+		bool teamBattle,
+		uint8_t teamId) noexcept
+	{
+		if (!mpSlot || stride < 0xE8u)
+			return;
+		mpSlot[0x03u] = slotIndex;
+		mpSlot[0x04u] = slotIndex;
+		mpSlot[0x0Au] = slotIndex;
+		const uint32_t effTeam = (active && teamBattle) ? static_cast<uint32_t>(teamId) : static_cast<uint32_t>(slotIndex);
+		mpSlot[0x0Cu] = static_cast<uint8_t>((effTeam >> 24u) & 0xFFu);
+		mpSlot[0x0Du] = static_cast<uint8_t>((effTeam >> 16u) & 0xFFu);
+		mpSlot[0x0Eu] = static_cast<uint8_t>((effTeam >> 8u) & 0xFFu);
+		mpSlot[0x0Fu] = static_cast<uint8_t>(effTeam & 0xFFu);
+		if (!active)
+		{
+			mpSlot[0x00u] = 0xFFu;
+			mpSlot[0x01u] = 0xFFu;
+			mpSlot[0x02u] = 2u; // Empty/Absent
+			mpSlot[0x05u] = 0u;
+			mpSlot[0x09u] = 0xFFu;
+			mpSlot[0x26u] = 120u; // Default KeyConfig
+			mpSlot[0x32u] = 0u;
+			mpSlot[0x33u] = 0u;
+			mpSlot[0xE6u] = 0u;
+			return;
+		}
+		mpSlot[0x02u] = isCpu ? 1u : 0u;
+	}
+
+	// ---- Post-Desync Session Teardown & Active Search Health Guard ----
+	struct PostDesyncSessionFlags
+	{
+		bool pairedCssPeerActive = false;
+		bool pairedCssLocalReady = false;
+		bool pairedCssRemoteReady = false;
+		bool directPeerConnected = false;
+		std::string directOpponentName;
+		std::string rankedOpponentName;
+		std::string pairedOpponentName;
+		bool hasActiveHandover = false;
+		bool hasPendingNetHandover = false;
+		bool pendingReenterStageSelectAfterCss = false;
+		bool pendingBo3NextGame = false;
+		bool pendingClearHandoverOnReturn = false;
+		bool roomLocalReady = false;
+		bool onlineCssLock = false;
+		bool desyncDetectedInGame = false;
+		int desyncCountdownFrames = 0;
+		uint32_t desyncRecoveryCount = 0u;
+		uint32_t pairedRematchCount = 0u;
+		uint8_t pairedLastStageId = 0xFFu;
+		bool charPickActive = false;
+		bool charPickMyLocked = false;
+		bool charPickPeerLocked = false;
+		bool inOnlineStageStrike = false;
+		bool pendingEnterStageSelect = false;
+		bool sssAnyonePicksActive = false;
+	};
+
+	inline void ResetPostDesyncSessionFlags(PostDesyncSessionFlags& s, bool clearHandover) noexcept
+	{
+		s.roomLocalReady = false;
+		s.desyncDetectedInGame = false;
+		s.desyncCountdownFrames = 0;
+		if (!clearHandover)
+			return;
+		s.pairedCssPeerActive = false;
+		s.pairedCssLocalReady = false;
+		s.pairedCssRemoteReady = false;
+		s.directPeerConnected = false;
+		s.directOpponentName.clear();
+		s.rankedOpponentName.clear();
+		s.pairedOpponentName.clear();
+		s.hasActiveHandover = false;
+		s.hasPendingNetHandover = false;
+		s.pendingReenterStageSelectAfterCss = false;
+		s.pendingBo3NextGame = false;
+		s.pendingClearHandoverOnReturn = false;
+		s.onlineCssLock = false;
+		s.desyncRecoveryCount = 0u;
+		s.pairedRematchCount = 0u;
+		s.pairedLastStageId = 0xFFu;
+		s.charPickActive = false;
+		s.charPickMyLocked = false;
+		s.charPickPeerLocked = false;
+		s.inOnlineStageStrike = false;
+		s.pendingEnterStageSelect = false;
+		s.sssAnyonePicksActive = false;
+	}
+
+	enum class ActiveSearchHealthAction : uint8_t
+	{
+		KeepSearching = 0,
+		AbortError = 1,
+		AbortUnexpectedIdle = 2,
+	};
+
+	inline constexpr uint64_t kUnexpectedIdleSearchGraceMs = 1500ull;
+
+	inline constexpr ActiveSearchHealthAction EvaluateActiveSearchHealth(
+		State curState,
+		bool deferredQueuePending,
+		BrawlOnlineCore::SearchState coreState,
+		uint64_t elapsedMs) noexcept
+	{
+		if (curState != State::Searching || deferredQueuePending)
+			return ActiveSearchHealthAction::KeepSearching;
+		if (coreState == BrawlOnlineCore::SearchState::ErrorEncountered)
+			return ActiveSearchHealthAction::AbortError;
+		if (coreState == BrawlOnlineCore::SearchState::Idle && elapsedMs >= kUnexpectedIdleSearchGraceMs)
+			return ActiveSearchHealthAction::AbortUnexpectedIdle;
+		return ActiveSearchHealthAction::KeepSearching;
+	}
+
+	// Non-Room online queues (Unranked 1v1, Ranked 1v1, Direct 1v1, Doubles 2v2) all share
+	// the exact same native type_3 2-panel CSS layout (!inRoom && !cssBuiltForRoom) and
+	// live-sync Teams/FFA rules inside HookCssUpdate without rebuilding MeleeLocalSequenceScene.
+	// Only rebuild CSS when not yet on CSS or when leaving a 4-panel Room CSS layout (#169).
+	inline constexpr bool ShouldRebuildCssForLauncherQueueHandoff(
+		bool onCss,
+		bool inRoomSession,
+		bool cssBuiltForRoom) noexcept
+	{
+		return !onCss || inRoomSession || cssBuiltForRoom;
+	}
+
+	// Auto-dismisses WithFriendsMenu whenever the game has left MenuButtonSequenceScene /
+	// MenuViewWifiScene (vtbl=0x1010F20C, viewId=2) or entered an active online session state,
+	// preventing the With Friends modal from ever staying drawn over other menus or gameplay.
+	// Note: Before BaseSnapshot is captured (e.g. fresh Boot-to-Online on MenuViewWifiScene),
+	// curState is State::Booting; BOTH State::Booting and State::LocalCssIdle are valid idle
+	// menu states where the With Friends modal MUST stay open.
+	inline constexpr bool ShouldAutoDismissWithFriendsModal(
+		CodePromptKind prompt,
+		std::string_view curScene,
+		uint32_t activeMenuViewVtbl,
+		int32_t activeMenuViewId,
+		State curState) noexcept
+	{
+		if (prompt != CodePromptKind::WithFriendsMenu)
+			return false;
+		if (curState != State::Booting && curState != State::LocalCssIdle)
+			return true;
+		if (!curScene.empty() && curScene != "MenuButtonSequenceScene")
+			return true;
+		if (activeMenuViewVtbl != 0u && activeMenuViewVtbl != 0x1010F20Cu)
+			return true;
+		if (activeMenuViewId >= 0 && activeMenuViewId != 2)
+			return true;
+		return false;
+	}
+
 	// Shutdown / reset state on emulator exit.
 	void PrepareShutdownBeforeTitleStop();
 	void Shutdown();

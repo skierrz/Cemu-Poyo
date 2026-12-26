@@ -3911,6 +3911,11 @@ namespace Smash4Online::Detail
 				WriteU8(kVaCssSelectionBlock + 0u * kCssSlotStride + 0x18u + 0x05u, 0u);
 				WriteU8(kVaCssSelectionBlock + 1u * kCssSlotStride + 0x18u + 0x05u, 1u);
 			}
+			else if (lastTeamNonRoom == 1)
+			{
+				WriteU8(kVaCssSelectionBlock + 0u * kCssSlotStride + 0x18u + 0x05u, 0u);
+				WriteU8(kVaCssSelectionBlock + 1u * kCssSlotStride + 0x18u + 0x05u, 0u);
+			}
 			if (cssF == 1u || cssF == 20u || (isTwosLive ? 1 : 0) != lastTeamNonRoom)
 			{
 				SyncNativeRules(ctx, isTwosLive, Effective1v1Rules());

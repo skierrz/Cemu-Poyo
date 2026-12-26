@@ -10979,6 +10979,263 @@ namespace
 		}
 		std::printf("  [PASS] Suite 48: #173 Match-End Symmetric Tail Flush & Fast-Detach Timeout (2P/3P/4P)\n");
 	}
+
+	void TestV0315DoublesSymmetryWithFriendsAndDirectTo2v2Recovery()
+	{
+		// 1. WithFriendsModal guard: stay open in BOTH State::Booting and State::LocalCssIdle on
+		//    MenuButtonSequenceScene + MenuViewWifiScene (vtbl=0x1010F20C, viewId=2); auto-dismiss elsewhere.
+		BFG_CHECK(!Smash4Online::ShouldAutoDismissWithFriendsModal(
+			Smash4Online::CodePromptKind::WithFriendsMenu, "MenuButtonSequenceScene", 0x1010F20Cu, 2, Smash4Online::State::Booting));
+		BFG_CHECK(!Smash4Online::ShouldAutoDismissWithFriendsModal(
+			Smash4Online::CodePromptKind::WithFriendsMenu, "MenuButtonSequenceScene", 0x1010F20Cu, 2, Smash4Online::State::LocalCssIdle));
+		BFG_CHECK(Smash4Online::ShouldAutoDismissWithFriendsModal(
+			Smash4Online::CodePromptKind::WithFriendsMenu, "MenuButtonSequenceScene", 0x1010F20Cu, 2, Smash4Online::State::Searching));
+		BFG_CHECK(!Smash4Online::ShouldAutoDismissWithFriendsModal(
+			Smash4Online::CodePromptKind::None, "MeleeScene", 0x1010E208u, 0, Smash4Online::State::InMatchRollback));
+		BFG_CHECK(Smash4Online::ShouldAutoDismissWithFriendsModal(
+			Smash4Online::CodePromptKind::WithFriendsMenu, "CharacterSelectNormalScene", 0x1010F20Cu, 2, Smash4Online::State::LocalCssIdle));
+		BFG_CHECK(Smash4Online::ShouldAutoDismissWithFriendsModal(
+			Smash4Online::CodePromptKind::WithFriendsMenu, "MenuButtonSequenceScene", 0x1010F05Cu, 2, Smash4Online::State::LocalCssIdle));
+		BFG_CHECK(Smash4Online::ShouldAutoDismissWithFriendsModal(
+			Smash4Online::CodePromptKind::WithFriendsMenu, "MenuButtonSequenceScene", 0x1010F20Cu, 0, Smash4Online::State::LocalCssIdle));
+
+		// 2. #169 Direct 1v1 -> Doubles (2v2) CSS handoff:
+		//    Non-Room modes (Direct/Unranked/Ranked/Twos) share identical native type_3 2-panel CSS;
+		//    switching between them on live 2-panel CSS MUST NOT force a MeleeLocalSequenceScene rebuild.
+		BFG_CHECK(!Smash4Online::ShouldRebuildCssForLauncherQueueHandoff(true, false, false));
+		BFG_CHECK(Smash4Online::ShouldRebuildCssForLauncherQueueHandoff(false, false, false));
+		BFG_CHECK(Smash4Online::ShouldRebuildCssForLauncherQueueHandoff(true, true, false));
+		BFG_CHECK(Smash4Online::ShouldRebuildCssForLauncherQueueHandoff(true, false, true));
+
+		// 3. 4P 2v2 Doubles Host-vs-Guest BaseSnapshot & Pre/Post-Build RAM Symmetry:
+		Smash4Online::MatchSetup setup{};
+		setup.stageId = 1u;
+		setup.stockCount = 4u;
+		setup.timeMinutes = 8u;
+		setup.teamBattle = true;
+		setup.teamAttack = true;
+		const std::array<uint8_t, 4> teams2v2 = { 0u, 0u, 1u, 1u };
+		for (uint32_t s = 0u; s < 4u; ++s)
+		{
+			setup.players[s].active = true;
+			setup.players[s].isCpu = false;
+			setup.players[s].fighterId = 4u;
+			setup.players[s].costumeId = static_cast<uint8_t>(s);
+			setup.players[s].teamId = teams2v2[s];
+			setup.players[s].padSlot = static_cast<int8_t>(9 + s);
+		}
+
+		std::array<uint8_t, 0x4B4> hostCss{};
+		std::array<uint8_t, 0x4B4> guestCss{};
+		hostCss.fill(0xA5u);
+		guestCss.fill(0x00u);
+		hostCss[0x490u] = 3u;
+		hostCss[0x491u] = 2u;
+		hostCss[0x4ACu + 3u] = 0x77u;
+
+		auto writeCanonicalPreBuild = [&](std::array<uint8_t, 0x4B4>& css) {
+			std::memset(css.data() + 0x448u, 0, 0x10u);
+			std::memset(css.data() + 0x458u, 0, 0x18u);
+			std::memset(css.data() + 0x470u, 0, 0x20u);
+			std::memset(css.data() + 0x498u, 0, 0x14u);
+			for (uint32_t slot = 0u; slot < 8u; ++slot)
+			{
+				uint8_t* sb = css.data() + slot * 0x80u;
+				Smash4Online::CanonicalizePreBuildCssSlotResidualBytes(sb);
+				std::memset(sb + 0x18u, 0, 0x16u);
+				std::memset(sb + 0x18u + 0x1Au, 0, 6u);
+				std::memset(sb + 0x18u + 0x40u, 0xFF, 4u);
+				std::memset(sb + 0x74u, 0, 12u);
+				const auto& p = setup.players[slot];
+				sb[0x18u + 0x05u] = (p.active && setup.teamBattle) ? p.teamId : 0u;
+				sb[0x18u + 0x06u] = p.active ? 2u : 1u;
+				sb[0x18u + 0x07u] = p.active ? p.fighterId : 0xFFu;
+				sb[0x18u + 0x09u] = static_cast<uint8_t>(slot);
+			}
+			Smash4Online::CanonicalizePreBuildCssRulePaddingAndPadTable(css.data(), css.size(), setup);
+		};
+
+		writeCanonicalPreBuild(hostCss);
+		writeCanonicalPreBuild(guestCss);
+		BFG_CHECK(hostCss == guestCss);
+		for (uint32_t slot = 0u; slot < 8u; ++slot)
+		{
+			BFG_CHECK(hostCss[0x490u + slot] == static_cast<uint8_t>(slot));
+			BFG_CHECK(hostCss[0x4ACu + slot] == (slot < 4u ? static_cast<uint8_t>(9u + slot) : 0xFFu));
+			BFG_CHECK(hostCss[slot * 0x80u + 0x18u + 0x16u] == 0xFFu);
+			BFG_CHECK(hostCss[slot * 0x80u + 0x18u + 0x17u] == 0xFFu);
+			BFG_CHECK(hostCss[slot * 0x80u + 0x18u + 0x18u] == 0xFFu);
+			BFG_CHECK(hostCss[slot * 0x80u + 0x18u + 0x19u] == 0x00u);
+		}
+
+		std::array<uint8_t, 0x1B> hostApp{};
+		std::array<uint8_t, 0x1B> guestApp{};
+		hostApp.fill(0x5Au);
+		guestApp.fill(0x00u);
+		for (auto* a : { &hostApp, &guestApp })
+		{
+			(*a)[0x00u] = 1u; (*a)[0x01u] = 8u; (*a)[0x02u] = 4u; (*a)[0x03u] = 2u;
+			(*a)[0x04u] = 10u; (*a)[0x05u] = 0u; (*a)[0x06u] = 0u; (*a)[0x09u] = 0u;
+			(*a)[0x0Au] = 8u; (*a)[0x0Bu] = 1u; (*a)[0x0Cu] = 0u; (*a)[0x0Du] = 0u;
+			(*a)[0x0Fu] = 1u; (*a)[0x10u] = 0xFFu;
+			Smash4Online::CanonicalizePreBuildAppStateTailBytes(a->data(), a->size());
+		}
+		BFG_CHECK(hostApp == guestApp);
+
+		for (uint8_t slot = 0u; slot < 8u; ++slot)
+		{
+			std::array<uint8_t, 0x3A0> mpHost{};
+			std::array<uint8_t, 0x3A0> mpGuest{};
+			mpHost.fill(0xCCu);
+			mpGuest.fill(0xCCu);
+			mpHost[0x05u] = 4u;
+			mpGuest[0x05u] = 4u;
+			mpHost[0x0Fu] = 0xEEu;
+			mpGuest[0x0Fu] = 0x00u;
+			const bool act = (slot < 4u);
+			const uint8_t tid = act ? teams2v2[slot] : 0u;
+			Smash4Online::CanonicalizePostBuildMatchPlayerSlotTeamAndInactive(
+				mpHost.data(), mpHost.size(), slot, act, false, true, tid);
+			Smash4Online::CanonicalizePostBuildMatchPlayerSlotTeamAndInactive(
+				mpGuest.data(), mpGuest.size(), slot, act, false, true, tid);
+			BFG_CHECK(mpHost == mpGuest);
+			BFG_CHECK(mpHost[0x03u] == slot && mpHost[0x04u] == slot && mpHost[0x0Au] == slot);
+			if (act)
+			{
+				BFG_CHECK(mpHost[0x02u] == 0u && mpHost[0x05u] == 4u && mpHost[0x0Fu] == teams2v2[slot]);
+			}
+			else
+			{
+				BFG_CHECK(mpHost[0x00u] == 0xFFu && mpHost[0x01u] == 0xFFu && mpHost[0x02u] == 2u);
+				BFG_CHECK(mpHost[0x05u] == 0u && mpHost[0x09u] == 0xFFu && mpHost[0x0Fu] == slot);
+				BFG_CHECK(mpHost[0x26u] == 120u && mpHost[0x32u] == 0u && mpHost[0x33u] == 0u && mpHost[0xE6u] == 0u);
+			}
+		}
+
+		BFG_CHECK(Smash4Online::ShouldSkipCssUpdateDuringLaunch(Smash4Online::State::LaunchingMatch, false, false));
+		BFG_CHECK(Smash4Online::ShouldSkipCssUpdateDuringLaunch(Smash4Online::State::LocalCssIdle, true, false));
+		BFG_CHECK(Smash4Online::ShouldSkipCssUpdateDuringLaunch(Smash4Online::State::LocalCssIdle, false, true));
+		BFG_CHECK(!Smash4Online::ShouldSkipCssUpdateDuringLaunch(Smash4Online::State::LocalCssIdle, false, false));
+
+		{
+			bool guestTeams = false;
+			uint8_t guestTeamsMode = 0u;
+			bool guestTeamColors = false;
+			BFG_CHECK(ForGloryOnline::Hygiene::SyncGuestRoomTeamsFromRoster(
+				false, true, true, true, guestTeams, guestTeamsMode, guestTeamColors));
+			BFG_CHECK(guestTeams && guestTeamsMode == 1u && guestTeamColors);
+			BFG_CHECK(ForGloryOnline::Hygiene::SyncGuestRoomTeamsFromRoster(
+				false, true, false, false, guestTeams, guestTeamsMode, guestTeamColors));
+			BFG_CHECK(!guestTeams && guestTeamsMode == 0u && !guestTeamColors);
+			bool hostTeams = true;
+			uint8_t hostTeamsMode = 1u;
+			bool hostTeamColors = true;
+			BFG_CHECK(!ForGloryOnline::Hygiene::SyncGuestRoomTeamsFromRoster(
+				true, true, false, false, hostTeams, hostTeamsMode, hostTeamColors));
+			BFG_CHECK(hostTeams && hostTeamsMode == 1u && hostTeamColors);
+		}
+
+		// 4. Post-desync stuck searching recovery
+		{
+			Smash4Online::PostDesyncSessionFlags st{};
+			st.pairedCssPeerActive = true;
+			st.directPeerConnected = true;
+			st.directOpponentName = "Opp49";
+			st.hasActiveHandover = true;
+			st.hasPendingNetHandover = true;
+			st.pendingReenterStageSelectAfterCss = true;
+			st.pendingBo3NextGame = true;
+			st.roomLocalReady = true;
+			st.onlineCssLock = true;
+			st.desyncDetectedInGame = true;
+			st.desyncRecoveryCount = 2u;
+			st.charPickActive = true;
+			st.inOnlineStageStrike = true;
+
+			Smash4Online::PostDesyncSessionFlags bo3Copy = st;
+			Smash4Online::ResetPostDesyncSessionFlags(bo3Copy, false);
+			BFG_CHECK(bo3Copy.hasActiveHandover && bo3Copy.desyncRecoveryCount == 2u && !bo3Copy.desyncDetectedInGame);
+
+			Smash4Online::ResetPostDesyncSessionFlags(st, true);
+			BFG_CHECK(!st.pairedCssPeerActive && !st.directPeerConnected && st.directOpponentName.empty());
+			BFG_CHECK(!st.hasActiveHandover && !st.hasPendingNetHandover && !st.onlineCssLock);
+			BFG_CHECK(st.desyncRecoveryCount == 0u && !st.charPickActive && !st.inOnlineStageStrike);
+		}
+
+		{
+			using A = Smash4Online::ActiveSearchHealthAction;
+			BFG_CHECK(Smash4Online::EvaluateActiveSearchHealth(
+				Smash4Online::State::Searching, false, BrawlOnlineCore::SearchState::ErrorEncountered, 0ull) == A::AbortError);
+			BFG_CHECK(Smash4Online::EvaluateActiveSearchHealth(
+				Smash4Online::State::Searching, false, BrawlOnlineCore::SearchState::Idle, 500ull) == A::KeepSearching);
+			BFG_CHECK(Smash4Online::EvaluateActiveSearchHealth(
+				Smash4Online::State::Searching, false, BrawlOnlineCore::SearchState::Idle, 1500ull) == A::AbortUnexpectedIdle);
+			BFG_CHECK(Smash4Online::EvaluateActiveSearchHealth(
+				Smash4Online::State::Searching, true, BrawlOnlineCore::SearchState::ErrorEncountered, 5000ull) == A::KeepSearching);
+		}
+
+		{
+			namespace fs = std::filesystem;
+			const fs::path tmpDir = fs::temp_directory_path() / "forglory_suite49_post_desync_test";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+			{
+				std::ofstream uf(tmpDir / "user.json", std::ios::binary | std::ios::trunc);
+				uf << R"({"uid":"49494949-2222-3333-4444-555555555555","connectCode":"MII#049","displayName":"Player49","authToken":"tok49","hmacSecret":"0123456789abcdef0123456789abcdef"})";
+			}
+			wiiunet::udp::ensure_wsa();
+			wiiunet::udp::UdpSock blackhole = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			BFG_CHECK(blackhole != wiiunet::udp::kBadSock);
+			wiiunet::udp::set_nonblocking(blackhole);
+			sockaddr_in bhAddr{};
+			bhAddr.sin_family = AF_INET;
+			bhAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			bhAddr.sin_port = 0;
+			BFG_CHECK(::bind(blackhole, reinterpret_cast<const sockaddr*>(&bhAddr), sizeof(bhAddr)) == 0);
+			wiiunet::udp::SockLen bhLen = static_cast<wiiunet::udp::SockLen>(sizeof(bhAddr));
+			BFG_CHECK(::getsockname(blackhole, reinterpret_cast<sockaddr*>(&bhAddr), &bhLen) == 0);
+			const uint16_t bhPort = ntohs(bhAddr.sin_port);
+
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::SetSearchAckWatchdogTimeoutsForTest(25u, 120u);
+			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", bhPort, "https://4glory.gg", {});
+
+			const uint8_t fakeMiiBlob[8] = { 'S', '4', 'M', '2', 1u, 2u, 3u, 4u };
+			ForGloryOnline::CoreBackend::SetLocalHandshakeAppBlob(fakeMiiBlob, sizeof(fakeMiiBlob));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StartSearch(BrawlOnlineCore::SearchMode::Unranked, {}));
+			bool sawTimeout = false;
+			for (int i = 0; i < 30; ++i)
+			{
+				ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+				if (ForGloryOnline::CoreBackend::GetSearchStatus().state == BrawlOnlineCore::SearchState::ErrorEncountered)
+				{
+					sawTimeout = true;
+					break;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			}
+			BFG_CHECK(sawTimeout);
+
+			ForGloryOnline::CoreBackend::NotifyMatchSessionEnded();
+			const auto afterEnd = ForGloryOnline::CoreBackend::GetSearchStatus();
+			BFG_CHECK(afterEnd.state == BrawlOnlineCore::SearchState::Idle);
+			BFG_CHECK(afterEnd.errorMessage.empty());
+
+			ForGloryOnline::CoreBackend::SetSearchAckWatchdogTimeoutsForTest(500u, 5000u);
+			BFG_CHECK(ForGloryOnline::CoreBackend::StartSearch(BrawlOnlineCore::SearchMode::Unranked, {}));
+			BFG_CHECK(ForGloryOnline::CoreBackend::GetSearchStatus().state == BrawlOnlineCore::SearchState::Matchmaking);
+
+			ForGloryOnline::CoreBackend::CancelSearch();
+			ForGloryOnline::CoreBackend::SetSearchAckWatchdogTimeoutsForTest(0u, 0u);
+			ForGloryOnline::CoreBackend::Shutdown();
+			ForGloryOnline::CoreBackend::SetActive(false);
+			wiiunet::udp::close_sock(blackhole);
+			fs::remove_all(tmpDir, ec);
+		}
+
+		std::printf("  [PASS] Suite 49: 4P 2v2 Symmetry, WithFriends Guard, #169 Direct->2v2 CSS & Post-Desync Recovery\n");
+	}
 } // namespace
 
 int main()
@@ -11126,10 +11383,13 @@ int main()
 		std::printf("[47/48] TestInitSeedsManifestFromEnvBeforeIpcPoll...\n");
 		std::fflush(stdout);
 		TestInitSeedsManifestFromEnvBeforeIpcPoll();
-		std::printf("[48/48] TestV0314MatchEndSymmetricTailAndFastDetachMultiPeer...\n");
+		std::printf("[48/49] TestV0314MatchEndSymmetricTailAndFastDetachMultiPeer...\n");
 		std::fflush(stdout);
 		TestV0314MatchEndSymmetricTailAndFastDetachMultiPeer();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 48 SUITES PASSED\n");
+		std::printf("[49/49] TestV0315DoublesSymmetryWithFriendsAndDirectTo2v2Recovery...\n");
+		std::fflush(stdout);
+		TestV0315DoublesSymmetryWithFriendsAndDirectTo2v2Recovery();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 49 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

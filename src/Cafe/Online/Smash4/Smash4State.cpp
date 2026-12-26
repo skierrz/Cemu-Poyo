@@ -135,6 +135,7 @@ namespace Smash4Online::Detail
 	uint32_t g_baseSnapshotSeqSceneThis = 0;
 	uint32_t g_baseSnapshotSceneMgrThis = 0;
 	uint32_t g_baseSnapshotCssSceneThis = 0;
+	bool g_baseSnapshotCssBuiltForRoom = false;
 	uint64_t g_cssEnteredBootFrame = 0;
 	bool g_seenCssEnterState = false;
 	bool g_pendingBaseCapture = false;
