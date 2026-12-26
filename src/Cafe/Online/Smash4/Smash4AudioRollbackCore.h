@@ -54,7 +54,12 @@ namespace Smash4AudioRollback
 		inline constexpr uint32_t kNuscHandleBindVa = 0x03673424u;
 		inline constexpr uint32_t kNuscHandleReleaseVa = 0x036733C0u;
 		inline constexpr uint32_t kAppNusBankUnloadVa = 0x033EBC0Cu;
-		inline constexpr uint32_t kAppBgmPlayVa = 0x0312086Cu;
+		// Verified USA v304 app::BgmStream::Play (0x02A626C8): plays stage/menu BGM streams
+		// via 0x033F0F04/0x033F0C7C and stores the 12-byte nusc::SoundHandle at r3 + 0x08.
+		// NOTE: 0x0312086C is app::SoundSeq::Play (fighter/stage/item SFX banks, NOT BGM!).
+		inline constexpr uint32_t kAppBgmStreamPlayVa = 0x02A626C8u;
+		inline constexpr uint32_t kAppBgmPlayVa = kAppBgmStreamPlayVa;
+		inline constexpr uint32_t kAppBgmStreamHandleOff = 0x08u;
 
 		inline constexpr std::array<uint32_t, 4> kSigNuscPlay = {
 			0x7C0802A6u, 0x9421FFE0u, 0x93C10018u, 0x93E1001Cu
@@ -83,9 +88,10 @@ namespace Smash4AudioRollback
 		inline constexpr std::array<uint32_t, 4> kSigAppNusBankUnload = {
 			0x7C0802A6u, 0x9421FFE8u, 0x93C10010u, 0x7C7E1B78u
 		};
-		inline constexpr std::array<uint32_t, 4> kSigAppBgmPlay = {
-			0x9421FF30u, 0xDBE100C0u, 0xBDE1007Cu, 0x7C791B78u
+		inline constexpr std::array<uint32_t, 4> kSigAppBgmStreamPlay = {
+			0x7C0802A6u, 0x9421FFB8u, 0x93C10040u, 0x7CBE2B78u
 		};
+		inline constexpr std::array<uint32_t, 4> kSigAppBgmPlay = kSigAppBgmStreamPlay;
 
 		inline constexpr size_t kAudioHookCount = 10u;
 		inline constexpr std::array<HookSpec, kAudioHookCount> kAudioHooks = {{
@@ -98,7 +104,7 @@ namespace Smash4AudioRollback
 			{ kNuscHandleBindVa, kSigNuscHandleBind, "nusc::Handle::Bind" },
 			{ kNuscHandleReleaseVa, kSigNuscHandleRelease, "nusc::Handle::Release" },
 			{ kAppNusBankUnloadVa, kSigAppNusBankUnload, "app::NusBankImpl::Unload" },
-			{ kAppBgmPlayVa, kSigAppBgmPlay, "app::Bgm::Play" },
+			{ kAppBgmStreamPlayVa, kSigAppBgmStreamPlay, "app::BgmStream::Play" },
 		}};
 
 		// Verified USA v304 app::Bgm and app::NusBankImpl struct offsets.
@@ -817,8 +823,10 @@ namespace Smash4AudioRollback
 			m_inFrame = true;
 		}
 
-		// Marks end of frame; on resim, moves unmatched non-BGM entries into pending_stops
-		// while keeping their pin_refs held until guest Stop completes.
+		// Marks end of frame; whenever this frame has unmatched speculative entries
+		// (e.g. resimulation or 1-frame rollback where isResim=false), moves unmatched
+		// non-BGM entries into pending_stops while keeping their pin_refs held until
+		// guest Stop completes (#154/#159).
 		void EndFrame(uint8_t* base, MemValidFn memValid, void* user, int32_t frame, bool isResim) noexcept
 		{
 			if (!IsActiveFast())
@@ -827,7 +835,20 @@ namespace Smash4AudioRollback
 			if (!m_active)
 				return;
 			m_inFrame = false;
-			if (!isResim)
+			const auto hit = m_history.find(frame);
+			if (hit == m_history.end())
+				return;
+			auto& vec = hit->second;
+			bool hasUnmatched = false;
+			for (const SoundEntry& e : vec)
+			{
+				if (!e.matched)
+				{
+					hasUnmatched = true;
+					break;
+				}
+			}
+			if (!isResim && !hasUnmatched)
 				return;
 			if (!NusGenValidLocked(base, memValid, user))
 			{
@@ -835,10 +856,6 @@ namespace Smash4AudioRollback
 				return;
 			}
 
-			const auto hit = m_history.find(frame);
-			if (hit == m_history.end())
-				return;
-			auto& vec = hit->second;
 			size_t keep = 0u;
 			for (size_t i = 0; i < vec.size(); ++i)
 			{
@@ -948,7 +965,19 @@ namespace Smash4AudioRollback
 			for (auto it = m_history.begin(); it != m_history.end() && it->first <= confirmedFrame;)
 			{
 				for (const SoundEntry& e : it->second)
-					ReleasePinRefLocked(base, e.objPtr, true);
+				{
+					if (!e.matched && !e.isBgm && !IsKnownBgmObjLocked(e.objPtr) && !IsKnownBgmBankLocked(e.bankObj))
+					{
+						// Transfer pin ref into m_pendingStops so a rolled-back unmatched looping SFX
+						// (e.g. Kirby inhale on a truncated resim burst) is always stopped (#154/#159).
+						m_pendingStops.push_back(PendingStopCmd{ e.objPtr, 0u, false, false, false });
+						++m_stats.stoppedSfx;
+					}
+					else
+					{
+						ReleasePinRefLocked(base, e.objPtr, true);
+					}
+				}
 				it = m_history.erase(it);
 			}
 
@@ -1080,7 +1109,7 @@ namespace Smash4AudioRollback
 				return d;
 			}
 
-			if (d.bankValid && m_curIsResim)
+			if (d.bankValid)
 			{
 				const auto hit = m_history.find(m_curFrame);
 				if (hit != m_history.end())

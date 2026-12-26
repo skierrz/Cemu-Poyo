@@ -2142,6 +2142,141 @@ void TestBankUnloadFlushesPinnedDeltasAndPostMatchImmediate()
 		static_cast<unsigned long long>(st.pinsReleased));
 }
 
+void TestLoopingSfxRollbackStopAndBgmStreamIsolation()
+{
+	using namespace Smash4AudioRollback;
+
+	// #154/#159: Verify hook targets real app::BgmStream::Play (0x02A626C8), NOT app::SoundSeq::Play (0x0312086C).
+	CHECK(V304::kAppBgmStreamPlayVa == 0x02A626C8u);
+	CHECK(V304::kAppBgmStreamPlayVa != 0x0312086Cu);
+	CHECK(V304::kAppBgmStreamHandleOff == 0x08u);
+
+	constexpr uint32_t kMemSize = 0x10600000u;
+	uint8_t* guestRam = static_cast<uint8_t*>(std::calloc(1u, kMemSize));
+	CHECK(guestRam != nullptr);
+	auto memValid = [](uint32_t addr, uint32_t size, void*) noexcept -> bool {
+		return static_cast<uint64_t>(addr) + size <= kMemSize;
+	};
+
+	constexpr uint32_t kSessionGen = 0x5159u;
+	constexpr uint32_t kHeapBase = 0x10100000u;
+	constexpr uint32_t kHeapSize = 0x00100000u;
+	constexpr uint32_t kMainThreadVa = 0x10050000u;
+
+	constexpr uint32_t kKirbyBankObj = kHeapBase + 0x1000u;
+	constexpr uint32_t kInhaleVoice1 = kHeapBase + 0x2000u; // resim=true rollback interruption
+	constexpr uint32_t kInhaleVoice2 = kHeapBase + 0x2100u; // 1-frame rollback (isResim=false) interruption
+	constexpr uint32_t kInhaleVoice3 = kHeapBase + 0x2200u; // truncated resim burst confirmed at ConfirmFrame
+	constexpr uint32_t kBgmStreamVoice = kHeapBase + 0x3000u;
+
+	constexpr uint32_t kKirbyBankHandleVa = 0x10080000u;
+	constexpr uint32_t kInhaleHandle1Va = 0x10080020u;
+	constexpr uint32_t kInhaleHandle2Va = 0x10080040u;
+	constexpr uint32_t kInhaleHandle3Va = 0x10080060u;
+	constexpr uint32_t kBgmStreamObjVa = 0x10080100u;
+	constexpr uint32_t kBgmStreamHandleVa = kBgmStreamObjVa + V304::kAppBgmStreamHandleOff;
+
+	guestRam[V304::kNusInitializedVa] = 1u;
+	WriteBe32(guestRam, V304::kNusSessionGenVa, kSessionGen);
+	WriteBe32(guestRam, V304::kNusHeapBaseVa, kHeapBase);
+	WriteBe32(guestRam, V304::kNusHeapSizeVa, kHeapSize);
+
+	PrepareTempSoundHandle(guestRam, kKirbyBankHandleVa, kKirbyBankObj, kSessionGen);
+	PrepareTempSoundHandle(guestRam, kInhaleHandle1Va, kInhaleVoice1, kSessionGen);
+	PrepareTempSoundHandle(guestRam, kInhaleHandle2Va, kInhaleVoice2, kSessionGen);
+	PrepareTempSoundHandle(guestRam, kInhaleHandle3Va, kInhaleVoice3, kSessionGen);
+	PrepareTempSoundHandle(guestRam, kBgmStreamHandleVa, kBgmStreamVoice, kSessionGen);
+	WriteBe32(guestRam, kInhaleVoice1 + V304::kNusObjRefCountOff, 2u);
+	WriteBe32(guestRam, kInhaleVoice2 + V304::kNusObjRefCountOff, 2u);
+	WriteBe32(guestRam, kInhaleVoice3 + V304::kNusObjRefCountOff, 2u);
+	WriteBe32(guestRam, kBgmStreamVoice + V304::kNusObjRefCountOff, 2u);
+
+	Core core;
+	core.SetHooksVerified(true);
+	// Observe real stage BGM stream handle at bgmStreamVa + 0x08 (zero fighter bank pollution!).
+	core.ObserveBgmSoundHandle(guestRam, memValid, nullptr, kBgmStreamHandleVa);
+	CHECK(core.BeginMatch(guestRam, memValid, nullptr, true, false, true, 0u));
+
+	// Case 1: Kirby starts looping Inhale on speculative frame 100, then opponent hit interrupts it on rollback (isResim=true).
+	core.BeginFrame(100, false);
+	const PlayDecision d1 = core.OnPlayBegin(
+		guestRam, memValid, nullptr, kKirbyBankHandleVa, 0x1234u, false, 0u, kMainThreadVa, false);
+	CHECK(!d1.skipTracking && d1.bankValid && !d1.isBgm); // Fighter SE bank MUST NOT be classified as BGM!
+	core.OnPlayAfterOrig(guestRam, memValid, nullptr, 0u, d1, 0x1234u, kInhaleHandle1Va);
+	// Speculative Stop on non-BGM Kirby Inhale runs immediately (never deferred as BGM!).
+	CHECK(core.EvaluateStopOrKeyOff(guestRam, memValid, nullptr, kInhaleHandle1Va, 0u, false, false, kMainThreadVa) ==
+	      StopAction::AllowImmediate);
+	// Speculative Stop on real BGM stream at bgmStreamVa + 0x08 is still deferred!
+	CHECK(core.EvaluateStopOrKeyOff(guestRam, memValid, nullptr, kBgmStreamHandleVa, 250u, false, false, kMainThreadVa) ==
+	      StopAction::DeferUntilConfirm);
+	core.EndFrame(guestRam, memValid, nullptr, 100, false);
+
+	core.BeforeRestore(guestRam, memValid, nullptr, 99);
+	core.BeginFrame(100, true);
+	// Kirby was hit on frame 99 -> Inhale never re-plays on frame 100 -> EndFrame MUST stop kInhaleVoice1!
+	core.EndFrame(guestRam, memValid, nullptr, 100, true);
+	{
+		std::vector<PendingStopCmd> cmds;
+		uint32_t sgen = 0u;
+		CHECK(core.TakePendingStopCmds(cmds, sgen));
+		CHECK(cmds.size() == 1u && cmds[0].objPtr == kInhaleVoice1);
+		core.ReleaseStoppedCmdPins(guestRam, memValid, nullptr, cmds);
+	}
+	REACHED("kirby_inhale_stopped_on_resim");
+
+	// Case 2: 1-frame rollback where frame 110 re-runs with isResim=false (Kirby hit on frame 110).
+	core.BeginFrame(110, false);
+	const PlayDecision d2 = core.OnPlayBegin(
+		guestRam, memValid, nullptr, kKirbyBankHandleVa, 0x1234u, false, 0u, kMainThreadVa, false);
+	CHECK(!d2.isBgm && d2.bankValid);
+	core.OnPlayAfterOrig(guestRam, memValid, nullptr, 0u, d2, 0x1234u, kInhaleHandle2Va);
+	core.EndFrame(guestRam, memValid, nullptr, 110, false);
+
+	core.BeforeRestore(guestRam, memValid, nullptr, 109);
+	core.BeginFrame(110, false); // isResim == false on 1-frame rollback!
+	core.EndFrame(guestRam, memValid, nullptr, 110, false);
+	{
+		std::vector<PendingStopCmd> cmds;
+		uint32_t sgen = 0u;
+		CHECK(core.TakePendingStopCmds(cmds, sgen));
+		CHECK(cmds.size() == 1u && cmds[0].objPtr == kInhaleVoice2);
+		core.ReleaseStoppedCmdPins(guestRam, memValid, nullptr, cmds);
+	}
+	REACHED("kirby_inhale_stopped_on_non_resim_1f_rollback");
+
+	// Case 3: Truncated resim burst where frame 120 was rolled back and never re-entered before ConfirmFrame(121).
+	core.BeginFrame(120, false);
+	const PlayDecision d3 = core.OnPlayBegin(
+		guestRam, memValid, nullptr, kKirbyBankHandleVa, 0x1234u, false, 0u, kMainThreadVa, false);
+	CHECK(!d3.isBgm && d3.bankValid);
+	core.OnPlayAfterOrig(guestRam, memValid, nullptr, 0u, d3, 0x1234u, kInhaleHandle3Va);
+	core.EndFrame(guestRam, memValid, nullptr, 120, false);
+
+	core.BeforeRestore(guestRam, memValid, nullptr, 119);
+	core.ConfirmFrame(guestRam, memValid, nullptr, 121);
+	{
+		std::vector<PendingStopCmd> cmds;
+		uint32_t sgen = 0u;
+		CHECK(core.TakePendingStopCmds(cmds, sgen));
+		CHECK(cmds.size() == 1u && cmds[0].objPtr == kInhaleVoice3);
+		core.ReleaseStoppedCmdPins(guestRam, memValid, nullptr, cmds);
+	}
+	REACHED("kirby_inhale_stopped_on_confirm_truncated_resim");
+
+	core.EndMatch(guestRam, memValid, nullptr);
+	const Stats st = core.GetStats();
+	CHECK(st.stoppedSfx == 3u);
+	CHECK(st.bgmPreserved == 0u);
+	CHECK(st.pinsActive == 0u);
+	CHECK(st.pinsAcquired == st.pinsReleased);
+	CHECK(ReadBe32(guestRam, kInhaleVoice1 + V304::kNusObjRefCountOff) == 2u);
+	CHECK(ReadBe32(guestRam, kInhaleVoice2 + V304::kNusObjRefCountOff) == 2u);
+	CHECK(ReadBe32(guestRam, kInhaleVoice3 + V304::kNusObjRefCountOff) == 2u);
+
+	std::free(guestRam);
+	std::printf("  [PASS] #154/#159 Looping move SFX rollback stops (resim + 1f non-resim + confirm) & BGM stream isolation\n");
+}
+
 void TestMatchStartWarmupAndCssLoadTransitionCushion()
 {
 	// 1. Replays EngageGameplayMatchRollback() -> NotifyTransitionFade() -> 270 ms RollbackCow::Init()
@@ -2278,6 +2413,7 @@ int main()
 	TestNuscPlayRegisterAbiAndScratchWriteback();
 	TestBgmSpeculativeStopDeferralAndClassification();
 	TestBankUnloadFlushesPinnedDeltasAndPostMatchImmediate();
+	TestLoopingSfxRollbackStopAndBgmStreamIsolation();
 
 	// Verify all required deep-path REACHED() counters fired
 	const char* requiredTags[] = {
@@ -2317,6 +2453,9 @@ int main()
 		"bgm_confirmed_stop_and_unload_executed",
 		"bank_unload_flushes_delta_pins",
 		"bank_unload_post_match_immediate_zero_pins",
+		"kirby_inhale_stopped_on_resim",
+		"kirby_inhale_stopped_on_non_resim_1f_rollback",
+		"kirby_inhale_stopped_on_confirm_truncated_resim",
 		"audio_ring_stats_delta",
 	};
 	for (const char* tag : requiredTags)
