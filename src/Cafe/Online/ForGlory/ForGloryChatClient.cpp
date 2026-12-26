@@ -1869,8 +1869,10 @@ void ChatClient::StreamThreadMain()
 		if (hReq)
 		{
 			HardenWinHttpHandles(hSession, hReq, parsed->isHttps);
-			// 3s connect, 30s receive timeout (> 15s server ping keepalive) so dead links recover cleanly.
-			(void)::WinHttpSetTimeouts(hReq, 3000, 3000, 5000, 30000);
+			// 3s resolve/connect, 5s send, 45s receive timeout (3x mm's 15s ping keepalive)
+			// so transient jitter never churns idle streams while dead links recover cleanly
+			// and StopTransport() wakes blocked reads immediately by closing hReq.
+			(void)::WinHttpSetTimeouts(hReq, 3000, 3000, 5000, 45000);
 			const std::wstring hdrs = L"Content-Type: application/json\r\nAccept: application/x-ndjson\r\n";
 			(void)::WinHttpAddRequestHeaders(hReq, hdrs.c_str(), static_cast<DWORD>(hdrs.size()),
 				WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
@@ -1898,12 +1900,32 @@ void ChatClient::StreamThreadMain()
 						backoffMs = 1000;
 						std::string lineBuf;
 						lineBuf.reserve(1024u);
+						ScopedStringWiper lineWiper{ lineBuf };
 						bool lineOversized = false;
 						char chunk[2048]{};
 						while (!m_stopRequested.load(std::memory_order_acquire))
 						{
-							DWORD got = 0;
-							if (!::WinHttpReadData(hReq, chunk, sizeof(chunk), &got) || got == 0u)
+							// Query available chunked bytes before WinHttpReadData so synchronous
+							// WinHTTP delivers sub-2KiB NDJSON frames immediately without blocking
+							// to fill the 2048-byte buffer.
+							DWORD avail = 0u;
+							if (!::WinHttpQueryDataAvailable(hReq, &avail))
+							{
+								streamErr = ::GetLastError();
+								break;
+							}
+							if (avail == 0u)
+								break;
+							if (m_stopRequested.load(std::memory_order_acquire))
+								break;
+							const DWORD toRead = std::min<DWORD>(avail, static_cast<DWORD>(sizeof(chunk)));
+							DWORD got = 0u;
+							if (!::WinHttpReadData(hReq, chunk, toRead, &got))
+							{
+								streamErr = ::GetLastError();
+								break;
+							}
+							if (got == 0u)
 								break;
 							for (DWORD i = 0; i < got; ++i)
 							{
@@ -1917,7 +1939,7 @@ void ChatClient::StreamThreadMain()
 										if (!lineBuf.empty())
 											(void)OnServerMessage(lineBuf);
 									}
-									lineBuf.clear();
+									WipeString(lineBuf);
 									lineOversized = false;
 								}
 								else if (!lineOversized)
@@ -1929,6 +1951,7 @@ void ChatClient::StreamThreadMain()
 								}
 							}
 						}
+						CC::Wipe(chunk, sizeof(chunk));
 					}
 				}
 				else
@@ -1975,7 +1998,7 @@ void ChatClient::StreamThreadMain()
 			break;
 		if (connectedOk)
 		{
-			EmitLog("[ForGlory:Chat] stream disconnected; reconnecting");
+			EmitLog("[ForGlory:Chat] stream disconnected (winErr=" + std::to_string(streamErr) + "); reconnecting");
 			OnConnectionLost();
 		}
 

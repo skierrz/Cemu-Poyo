@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -17,13 +19,17 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <aclapi.h>
 #endif
@@ -725,6 +731,387 @@ namespace
 		fs::remove_all(rootTmp, ec);
 		std::printf("[PASS] TestV0315ChatDeliveryResilienceAndDiagnostics\n");
 	}
+
+#ifdef _WIN32
+	bool SendAllTcp(SOCKET s, const char* data, size_t len)
+	{
+		size_t sent = 0u;
+		while (sent < len)
+		{
+			const int n = ::send(s, data + sent, static_cast<int>(len - sent), 0);
+			if (n <= 0)
+				return false;
+			sent += static_cast<size_t>(n);
+		}
+		return true;
+	}
+
+	std::string EncodeHttpChunk(std::string_view payload)
+	{
+		char hexLen[32]{};
+		std::snprintf(hexLen, sizeof(hexLen), "%zx\r\n", payload.size());
+		std::string out(hexLen);
+		out.append(payload.data(), payload.size());
+		out.append("\r\n");
+		return out;
+	}
+
+	bool ReadLoopbackHttpRequest(SOCKET s,
+	                             std::string& methodOut,
+	                             std::string& pathOut,
+	                             std::string& headersLowerOut,
+	                             std::string& bodyOut)
+	{
+		const DWORD rcvTimeoutMs = 5000u;
+		::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcvTimeoutMs), sizeof(rcvTimeoutMs));
+		std::string raw;
+		char buf[1024]{};
+		size_t headerEnd = std::string::npos;
+		while (headerEnd == std::string::npos && raw.size() < 65536u)
+		{
+			const int n = ::recv(s, buf, static_cast<int>(sizeof(buf)), 0);
+			if (n <= 0)
+				return false;
+			raw.append(buf, static_cast<size_t>(n));
+			headerEnd = raw.find("\r\n\r\n");
+		}
+		if (headerEnd == std::string::npos)
+			return false;
+
+		const std::string headerBlock = raw.substr(0, headerEnd);
+		const size_t firstLineEnd = headerBlock.find("\r\n");
+		const std::string reqLine = (firstLineEnd == std::string::npos)
+			? headerBlock
+			: headerBlock.substr(0, firstLineEnd);
+		const size_t sp1 = reqLine.find(' ');
+		const size_t sp2 = (sp1 == std::string::npos) ? std::string::npos : reqLine.find(' ', sp1 + 1u);
+		if (sp1 == std::string::npos || sp2 == std::string::npos)
+			return false;
+		methodOut = reqLine.substr(0, sp1);
+		pathOut = reqLine.substr(sp1 + 1u, sp2 - sp1 - 1u);
+
+		headersLowerOut.clear();
+		headersLowerOut.reserve(headerBlock.size());
+		for (unsigned char c : headerBlock)
+			headersLowerOut.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c));
+
+		size_t contentLen = 0u;
+		const std::string clKey = "\r\ncontent-length:";
+		const size_t clPos = headersLowerOut.find(clKey);
+		if (clPos != std::string::npos)
+		{
+			size_t valStart = clPos + clKey.size();
+			while (valStart < headersLowerOut.size() && headersLowerOut[valStart] == ' ')
+				++valStart;
+			const size_t valEnd = headersLowerOut.find("\r\n", valStart);
+			const std::string lenStr = headersLowerOut.substr(valStart, valEnd - valStart);
+			contentLen = static_cast<size_t>(std::strtoull(lenStr.c_str(), nullptr, 10));
+		}
+
+		bodyOut = raw.substr(headerEnd + 4u);
+		while (bodyOut.size() < contentLen && bodyOut.size() < 65536u)
+		{
+			const int n = ::recv(s, buf, static_cast<int>(sizeof(buf)), 0);
+			if (n <= 0)
+				return false;
+			bodyOut.append(buf, static_cast<size_t>(n));
+		}
+		if (bodyOut.size() > contentLen)
+			bodyOut.resize(contentLen);
+		return true;
+	}
+
+	// 7. Real Windows WinHTTP loopback chunked NDJSON streaming regression test:
+	//    - Delivers a single < 120 B chunked NDJSON `chat-hello-ok\n` line in < 2000 ms
+	//      WITHOUT closing the HTTP connection (proves WinHttpQueryDataAvailable fix;
+	//      RED on synchronous WinHttpReadData(2048) without WinHttpQueryDataAvailable).
+	//    - Reassembles a `chat-group` NDJSON line split across chunks mid-UTF-8 sequence
+	//      and dispatches real WinHTTP `POST /v1/chat/send` (`chat-key`) with X-Chat-Conn-Token.
+	//    - Cleanly aborts an idle open stream on Shutdown() in < 2000 ms.
+	void TestWinHttpChunkedStreamLoopback()
+	{
+		namespace fs = std::filesystem;
+		using Clock = std::chrono::steady_clock;
+
+		WSADATA wsa{};
+		CRYPTO_CHECK(::WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+
+		SOCKET listenSock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		CRYPTO_CHECK(listenSock != INVALID_SOCKET);
+
+		sockaddr_in addr{};
+		addr.sin_family = AF_INET;
+		addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+		addr.sin_port = 0;
+		CRYPTO_CHECK(::bind(listenSock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+		CRYPTO_CHECK(::listen(listenSock, 8) == 0);
+
+		int addrLen = sizeof(addr);
+		CRYPTO_CHECK(::getsockname(listenSock, reinterpret_cast<sockaddr*>(&addr), &addrLen) == 0);
+		const uint16_t port = ::ntohs(addr.sin_port);
+		CRYPTO_CHECK(port != 0u);
+
+		std::error_code ec;
+		const fs::path rootTmp = fs::temp_directory_path() / "forglory_chat_winhttp_loopback_test";
+		fs::remove_all(rootTmp, ec);
+		const fs::path dirA = rootTmp / "alice";
+		fs::create_directories(dirA, ec);
+
+		const std::string uidA = "11111111-1111-4111-8111-111111111111";
+		const std::string uidB = "22222222-2222-4222-8222-222222222222";
+		const std::string kExpectedToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+		const std::string kExpectedUtf8Name = "Neko\xE3\x81\xAD\xE3\x81\x93"; // "Neko" + 2 3-byte UTF-8 chars
+
+		ForGloryOnline::ChatClient alice;
+		alice.ResetForTesting(dirA, uidA);
+		const std::string keyA = alice.IdentityPublicKeyHex();
+		CRYPTO_CHECK(keyA.size() == 64u);
+		const CC::Identity peerId(CC::RandomKey32());
+		const std::string keyB = CC::ToHex(peerId.PublicKey());
+
+		// Single small < 120 B NDJSON hello-ok line sent over chunked transfer without closing.
+		const std::string helloOkLine =
+			std::string(R"({"type":"chat-hello-ok","connToken":")") + kExpectedToken + "\"}\n";
+		CRYPTO_CHECK(helloOkLine.size() < 120u);
+
+		// Build a chat-group NDJSON line containing multi-byte UTF-8 that we will split across chunks.
+		picojson::object mA, mB;
+		mA["uid"] = picojson::value(uidA);
+		mA["displayName"] = picojson::value("Alice");
+		mA["connectCode"] = picojson::value("ALIC#1");
+		mA["idKey"] = picojson::value(keyA);
+		mA["kx"] = picojson::value();
+		mA["kxSig"] = picojson::value();
+		mB["uid"] = picojson::value(uidB);
+		mB["displayName"] = picojson::value(kExpectedUtf8Name);
+		mB["connectCode"] = picojson::value("NEKO#2");
+		mB["idKey"] = picojson::value(keyB);
+		mB["kx"] = picojson::value();
+		mB["kxSig"] = picojson::value();
+		picojson::object grp;
+		grp["type"] = picojson::value("chat-group");
+		grp["group"] = picojson::value("room-LOOP-1");
+		grp["kind"] = picojson::value("room");
+		grp["you"] = picojson::value(uidA);
+		grp["members"] = picojson::value(picojson::array{ picojson::value(mA), picojson::value(mB) });
+		const std::string groupLine = picojson::value(grp).serialize() + "\n";
+
+		std::atomic<bool> serverStop{ false };
+		std::atomic<bool> stage2Ready{ false };
+		std::atomic<bool> streamHelloValid{ false };
+		std::atomic<bool> streamStillOpenAtStage2{ false };
+		std::mutex sendMtx;
+		std::vector<std::string> sendBodies;
+		bool sendTokenMatched = false;
+
+		std::thread serverThread([&]() {
+			std::vector<std::thread> workers;
+			while (!serverStop.load(std::memory_order_acquire))
+			{
+				fd_set readSet{};
+				FD_ZERO(&readSet);
+				FD_SET(listenSock, &readSet);
+				timeval tv{};
+				tv.tv_sec = 0;
+				tv.tv_usec = 50000; // 50 ms
+				const int ready = ::select(0, &readSet, nullptr, nullptr, &tv);
+				if (ready <= 0)
+					continue;
+				SOCKET clientSock = ::accept(listenSock, nullptr, nullptr);
+				if (clientSock == INVALID_SOCKET)
+					continue;
+				workers.emplace_back([&, clientSock]() {
+					std::string method, path, headersLower, body;
+					if (!ReadLoopbackHttpRequest(clientSock, method, path, headersLower, body))
+					{
+						::closesocket(clientSock);
+						return;
+					}
+					if (method == "POST" && path == "/v1/chat/stream")
+					{
+						if (body.find("\"type\":\"hello\"") != std::string::npos &&
+						    body.find(keyA) != std::string::npos)
+						{
+							streamHelloValid.store(true, std::memory_order_release);
+						}
+						const std::string respHdr =
+							"HTTP/1.1 200 OK\r\n"
+							"Content-Type: application/x-ndjson\r\n"
+							"Cache-Control: no-store\r\n"
+							"Transfer-Encoding: chunked\r\n"
+							"\r\n";
+						const std::string firstChunk = EncodeHttpChunk(helloOkLine);
+						if (!SendAllTcp(clientSock, respHdr.data(), respHdr.size()) ||
+						    !SendAllTcp(clientSock, firstChunk.data(), firstChunk.size()))
+						{
+							::closesocket(clientSock);
+							return;
+						}
+
+						// Keep the TCP connection open without sending more bytes until main thread
+						// confirms chat-hello-ok arrived (or times out).
+						while (!stage2Ready.load(std::memory_order_acquire) &&
+						       !serverStop.load(std::memory_order_acquire))
+						{
+							std::this_thread::sleep_for(std::chrono::milliseconds(10));
+						}
+
+						if (stage2Ready.load(std::memory_order_acquire) &&
+						    !serverStop.load(std::memory_order_acquire))
+						{
+							// Split groupLine right in the middle of the 3-byte UTF-8 sequence \xE3\x81\xAD.
+							const size_t utf8Pos = groupLine.find("\xE3\x81\xAD");
+							const size_t split1 = (utf8Pos != std::string::npos) ? (utf8Pos + 1u) : (groupLine.size() / 3u);
+							const size_t split2 = std::min(groupLine.size(), split1 + 5u);
+							const std::string c1 = EncodeHttpChunk(std::string_view(groupLine).substr(0u, split1));
+							const std::string c2 = EncodeHttpChunk(std::string_view(groupLine).substr(split1, split2 - split1));
+							const std::string c3 = EncodeHttpChunk(std::string_view(groupLine).substr(split2));
+							const std::string cPing = EncodeHttpChunk("{\"type\":\"ping\"}\n");
+							bool ok = SendAllTcp(clientSock, c1.data(), c1.size());
+							std::this_thread::sleep_for(std::chrono::milliseconds(15));
+							ok = ok && SendAllTcp(clientSock, c2.data(), c2.size());
+							std::this_thread::sleep_for(std::chrono::milliseconds(15));
+							ok = ok && SendAllTcp(clientSock, c3.data(), c3.size());
+							ok = ok && SendAllTcp(clientSock, cPing.data(), cPing.size());
+							if (ok)
+								streamStillOpenAtStage2.store(true, std::memory_order_release);
+						}
+
+						// Hold stream open with no EOF until test Shutdown() finishes.
+						while (!serverStop.load(std::memory_order_acquire))
+							std::this_thread::sleep_for(std::chrono::milliseconds(15));
+						::closesocket(clientSock);
+						return;
+					}
+					if (method == "POST" && path == "/v1/chat/send")
+					{
+						{
+							std::lock_guard lk(sendMtx);
+							if (headersLower.find("x-chat-conn-token: " + kExpectedToken) != std::string::npos)
+								sendTokenMatched = true;
+							sendBodies.push_back(body);
+						}
+						const std::string ok204 =
+							"HTTP/1.1 204 No Content\r\n"
+							"Content-Length: 0\r\n"
+							"Connection: close\r\n"
+							"\r\n";
+						(void)SendAllTcp(clientSock, ok204.data(), ok204.size());
+						::closesocket(clientSock);
+						return;
+					}
+					const std::string notFound =
+						"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+					(void)SendAllTcp(clientSock, notFound.data(), notFound.size());
+					::closesocket(clientSock);
+				});
+			}
+			for (auto& t : workers)
+			{
+				if (t.joinable())
+					t.join();
+			}
+		});
+
+		const std::string baseUrl = "http://127.0.0.1:" + std::to_string(port);
+		alice.Configure(dirA, uidA, "pk_loopback_stream_test", baseUrl, "0.3.15-cemu-poyo", /*startTransport=*/true);
+
+		// Stage 1: Single < 120 B chunked chat-hello-ok\n MUST arrive in < 2000 ms without EOF!
+		const auto stage1Start = Clock::now();
+		bool gotHelloOk = false;
+		while (Clock::now() - stage1Start < std::chrono::milliseconds(2000))
+		{
+			if (alice.GetConnTokenForTest() == kExpectedToken)
+			{
+				gotHelloOk = true;
+				break;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
+		const auto stage1ElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - stage1Start).count();
+
+		if (!gotHelloOk)
+		{
+			std::fprintf(stderr,
+				"WinHTTP loopback RED: <120B chunked chat-hello-ok was NOT delivered within 2000ms "
+				"(elapsed=%lldms, tokenLen=%zu, helloReqValid=%d)\n",
+				static_cast<long long>(stage1ElapsedMs),
+				alice.GetConnTokenForTest().size(),
+				streamHelloValid.load() ? 1 : 0);
+			alice.Shutdown();
+			serverStop.store(true, std::memory_order_release);
+			if (serverThread.joinable())
+				serverThread.join();
+			::closesocket(listenSock);
+			::WSACleanup();
+			fs::remove_all(rootTmp, ec);
+			CRYPTO_CHECK(gotHelloOk);
+		}
+		CRYPTO_CHECK(streamHelloValid.load(std::memory_order_acquire));
+
+		// Stage 2: Send split-chunk UTF-8 chat-group + ping while stream stays open,
+		// and assert member UTF-8 displayName reassembles intact + real WinHTTP POST /v1/chat/send delivers chat-key.
+		stage2Ready.store(true, std::memory_order_release);
+		const auto stage2Start = Clock::now();
+		bool gotGroupAndKeySend = false;
+		while (Clock::now() - stage2Start < std::chrono::milliseconds(2000))
+		{
+			bool hasKeySend = false;
+			{
+				std::lock_guard lk(sendMtx);
+				for (const auto& b : sendBodies)
+				{
+					if (b.find("\"type\":\"chat-key\"") != std::string::npos)
+					{
+						hasKeySend = true;
+						break;
+					}
+				}
+			}
+			if (alice.HasActiveGroup() && hasKeySend)
+			{
+				gotGroupAndKeySend = true;
+				break;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
+		CRYPTO_CHECK(gotGroupAndKeySend);
+		CRYPTO_CHECK(streamStillOpenAtStage2.load(std::memory_order_acquire));
+		{
+			std::lock_guard lk(sendMtx);
+			CRYPTO_CHECK(sendTokenMatched);
+		}
+		bool viewChanged = false;
+		const auto view = alice.GetView(0u, viewChanged);
+		CRYPTO_CHECK(view.active && view.isRoom && view.code == "LOOP");
+		bool foundUtf8Peer = false;
+		for (const auto& m : view.members)
+		{
+			if (m.uid == uidB)
+			{
+				CRYPTO_CHECK(m.name == kExpectedUtf8Name);
+				foundUtf8Peer = true;
+			}
+		}
+		CRYPTO_CHECK(foundUtf8Peer);
+
+		// Stage 3: Shutdown() MUST wake the blocked stream read promptly (< 2000 ms) while socket is still open.
+		const auto shutdownStart = Clock::now();
+		alice.Shutdown();
+		const auto shutdownMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - shutdownStart).count();
+		CRYPTO_CHECK(shutdownMs < 2000);
+
+		serverStop.store(true, std::memory_order_release);
+		if (serverThread.joinable())
+			serverThread.join();
+		::closesocket(listenSock);
+		::WSACleanup();
+		fs::remove_all(rootTmp, ec);
+		std::printf("[PASS] TestWinHttpChunkedStreamLoopback (helloOk=%lldms, shutdown=%lldms)\n",
+			static_cast<long long>(stage1ElapsedMs),
+			static_cast<long long>(shutdownMs));
+	}
+#endif
 } // namespace
 
 int main()
@@ -735,6 +1122,11 @@ int main()
 	TestDirectCssChromeAndMockup03Helpers();
 	TestSecurityHardeningRegressions();
 	TestV0315ChatDeliveryResilienceAndDiagnostics();
+#ifdef _WIN32
+	TestWinHttpChunkedStreamLoopback();
+	std::printf("ALL ForGloryChatCrypto TESTS PASSED (7/7)\n");
+#else
 	std::printf("ALL ForGloryChatCrypto TESTS PASSED (6/6)\n");
+#endif
 	return 0;
 }
