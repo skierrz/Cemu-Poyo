@@ -8074,6 +8074,49 @@ namespace Smash4Online
 		}
 	}
 
+	// #300: Only Game 2+ post-strike character counterpick (skipStageStrike && winnerSlot >= 0)
+	// may pack a decided stage into S4CP; Game 1 blind char pick MUST NEVER leak default stageId=1.
+	inline constexpr bool ShouldPackS4cpDecidedStage(
+		bool isRematch,
+		bool skipStageStrike,
+		int winnerSlot,
+		uint8_t decidedStageId) noexcept
+	{
+		return !isRematch && skipStageStrike && winnerSlot >= 0 &&
+		       decidedStageId != 0u && decidedStageId != 0xFFu;
+	}
+
+	// #300: Waiting peer on Game 2+ turn-based SSS may adopt a decided stage from an incoming S4CP
+	// recovery packet ONLY on game > 1, !myTurn, and for a legal non-struck non-DSR-locked stage.
+	inline bool CanAdoptS4cpDecidedStageOnSss(
+		bool anyonePicksMode,
+		uint32_t gameNum,
+		bool myTurn,
+		bool freePickAllStages,
+		uint8_t stageId,
+		const std::vector<uint8_t>& page,
+		const std::vector<uint8_t>& omegaStages,
+		const std::vector<uint8_t>& struck,
+		const std::vector<uint8_t>& dsrLocked) noexcept
+	{
+		if (anyonePicksMode || gameNum <= 1u || myTurn)
+			return false;
+		if (stageId == 0u || stageId == 0xFFu)
+			return false;
+		if (freePickAllStages)
+			return true;
+		const bool inPool =
+			(std::find(page.begin(), page.end(), stageId) != page.end()) ||
+			(std::find(omegaStages.begin(), omegaStages.end(), stageId) != omegaStages.end());
+		if (!inPool)
+			return false;
+		if (std::find(struck.begin(), struck.end(), stageId) != struck.end())
+			return false;
+		if (std::find(dsrLocked.begin(), dsrLocked.end(), stageId) != dsrLocked.end())
+			return false;
+		return true;
+	}
+
 	// #174: Gate S4MS room-rules completion on S4IM receipt whenever Host enabled items (itemFrequency > 0)
 	// so Guests never silently fall back to all-items-ON and desync on dropped S4IM packets.
 	inline constexpr bool EvaluateS4msItemMaskBarrier(
@@ -8090,6 +8133,44 @@ namespace Smash4Online
 		if (syncedItemFrequency > 0u && !receivedItemMask)
 			return false;
 		return true;
+	}
+
+	struct S4msPreMatchBarrierDecision
+	{
+		bool shouldComplete = false;
+		bool applyItemMaskFallback = false;
+	};
+
+	// Independently tracks Mii companion grace vs S4IM item-mask grace so an expired Mii grace
+	// never short-circuits an active S4IM wait or skips the bounded all-ON fallback (#174).
+	inline constexpr S4msPreMatchBarrierDecision EvaluateS4msPreMatchBarrierDecision(
+		bool isHostSlot0,
+		bool allGotBase,
+		bool allGotMii,
+		bool miiGraceExpired,
+		bool expectRoomRules,
+		bool receivedRoomRules,
+		uint8_t syncedItemFrequency,
+		bool receivedItemMask,
+		bool itemMaskGraceExpired) noexcept
+	{
+		S4msPreMatchBarrierDecision out{};
+		if (!allGotBase)
+			return out;
+		const bool miiSatisfied = allGotMii || miiGraceExpired;
+		const bool needItemMask =
+			!isHostSlot0 && expectRoomRules && receivedRoomRules &&
+			syncedItemFrequency > 0u && !receivedItemMask;
+		const bool itemMaskSatisfied = !needItemMask || itemMaskGraceExpired;
+		const bool roomRulesSatisfied =
+			(isHostSlot0 || !expectRoomRules || receivedRoomRules || miiGraceExpired) &&
+			itemMaskSatisfied;
+		if (miiSatisfied && roomRulesSatisfied)
+		{
+			out.shouldComplete = true;
+			out.applyItemMaskFallback = needItemMask && itemMaskGraceExpired;
+		}
+		return out;
 	}
 
 	using ForGloryOnline::Hygiene::TryParseGameCubeControllerUuid;

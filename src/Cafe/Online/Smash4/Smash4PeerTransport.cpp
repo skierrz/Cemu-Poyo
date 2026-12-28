@@ -685,8 +685,8 @@ namespace Smash4Online::Detail
 			}
 			if (n <= 0)
 				break;
-			// #300: Recovery path when deciding peer already moved into PostStrikeCharPick (S4CP) on
-			// the shared UDP/relay socket while waiting peer missed the final S4SS packet(s).
+			// #300: Recovery path when deciding peer already moved into Game 2+ PostStrikeCharPick
+			// (S4CP) on the shared UDP/relay socket while waiting peer missed the final S4SS packet(s).
 			if (!anyonePicksMode && cur.decidedStage == 0xFFFFu &&
 			    n == static_cast<int>(sizeof(PreMatchPacket)) &&
 			    std::memcmp(rawRx, "S4MS", 4) == 0 && rawRx[4] == 1 && rawRx[5] < 4u &&
@@ -697,12 +697,12 @@ namespace Smash4Online::Detail
 				uint8_t s4cpStage = 0xFFu;
 				uint8_t s4cpForm = 0u;
 				if (ForGloryOnline::Hygiene::UnpackS4cpDecidedStage(
-					    cpRx.stageVote, cpRx.reserved[1], s4cpStage, s4cpForm))
+					    cpRx.stageVote, cpRx.reserved[1], s4cpStage, s4cpForm) &&
+				    CanAdoptS4cpDecidedStageOnSss(
+					    anyonePicksMode, cur.game, cur.myTurn, cur.freePickAllStages,
+					    s4cpStage, cur.page, cur.omegaStages, cur.struck, cur.dsrLocked))
 				{
-					const bool stageLegal = cur.freePickAllStages ||
-					                        IsStageInList(cur.page, s4cpStage) ||
-					                        IsStageInList(cur.omegaStages, s4cpStage);
-					if (stageLegal && BrawlOnlineCore::StageSetupForceDecided(cpRx.slot, s4cpStage))
+					if (BrawlOnlineCore::StageSetupForceDecided(cpRx.slot, s4cpStage))
 					{
 						{
 							std::lock_guard lk(g_mtx);
@@ -1062,6 +1062,8 @@ namespace Smash4Online::Detail
 		PreMatchMiiPacket miiPkt{};
 		const auto rmSnap = GetEffectiveRoomSnapshot();
 		bool isRematchSnap = false;
+		bool skipStrikeSnap = false;
+		int winnerSlotSnap = -1;
 		uint8_t decidedStageSnap = 0xFFu;
 		uint8_t decidedStageFormSnap = 0u;
 		{
@@ -1070,6 +1072,8 @@ namespace Smash4Online::Detail
 			isRematchSnap = isRematch;
 			if (!g_charPickActive && !isRematch)
 				return;
+			skipStrikeSnap = g_charPickSkipStageStrike;
+			winnerSlotSnap = g_charPickWinnerSlot;
 			decidedStageSnap = g_activeSetup.stageId;
 			decidedStageFormSnap = g_activeSetup.stageForm;
 			const int mySlot = std::clamp(g_charPickHandover.localSlot, 0, 7);
@@ -1176,7 +1180,7 @@ namespace Smash4Online::Detail
 			pkt.reserved[1] |= ForGloryOnline::Hygiene::kS4cpFlagPeerLockAck;
 			pkt.stageVote = ackMask;
 		}
-		else if (!isRematchSnap && decidedStageSnap != 0u && decidedStageSnap != 0xFFu)
+		else if (ShouldPackS4cpDecidedStage(isRematchSnap, skipStrikeSnap, winnerSlotSnap, decidedStageSnap))
 		{
 			ForGloryOnline::Hygiene::PackS4cpDecidedStage(
 				decidedStageSnap, decidedStageFormSnap, pkt.stageVote, pkt.reserved[1]);
@@ -3092,22 +3096,18 @@ namespace Smash4Online::Detail
 						allGotMii = false;
 				}
 			}
-			const bool gotRoomRulesOk = EvaluateS4msItemMaskBarrier(
-				localPkt.slot == 0u, expectRoomRules, receivedRoomRules, receivedRoomItemFreq, receivedItemMask);
 			if (allGotBase && !allBasePicksSeen)
 			{
 				allBasePicksSeen = true;
 				miiGraceDeadline = now + std::chrono::milliseconds(450);
 			}
-			const bool waitingOnlyForItemMask =
-				allGotBase && allGotMii && expectRoomRules && receivedRoomRules &&
-				receivedRoomItemFreq > 0u && !receivedItemMask;
-			const bool graceExpired = waitingOnlyForItemMask
-				? (now >= itemMaskGraceDeadline)
-				: (now >= miiGraceDeadline);
-			if (allGotBase && ((allGotMii && gotRoomRulesOk) || graceExpired))
+			const auto barrier = EvaluateS4msPreMatchBarrierDecision(
+				localPkt.slot == 0u, allGotBase, allGotMii, now >= miiGraceDeadline,
+				expectRoomRules, receivedRoomRules, receivedRoomItemFreq,
+				receivedItemMask, now >= itemMaskGraceDeadline);
+			if (barrier.shouldComplete)
 			{
-				if (waitingOnlyForItemMask && !receivedItemMask)
+				if (barrier.applyItemMaskFallback)
 				{
 					std::lock_guard lk(g_mtx);
 					g_roomRules.itemSwitchMask = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };

@@ -1654,19 +1654,25 @@ namespace Rollback
 					{
 						if (wp.setup_action_kind == kSetupActionDesyncAbort)
 						{
-							DesyncAbortNotice notice{};
-							if (DecodeDesyncAbortWire(wp.setup_payload.data(), wp.setup_payload_len, notice))
-								RecordRemoteDesyncAbort(fromSlot, notice.frame);
+							if (ShouldAcceptRemoteDesyncActionForMatch(wp.setup_match_index, self->m_matchIndex))
+							{
+								DesyncAbortNotice notice{};
+								if (DecodeDesyncAbortWire(wp.setup_payload.data(), wp.setup_payload_len, notice))
+									RecordRemoteDesyncAbort(fromSlot, notice.frame);
+							}
 							return;
 						}
 						if (wp.setup_action_kind == kSetupActionDesyncDigestV2)
 						{
-							DesyncDigestV2Summary rem{};
-							if (DecodeDesyncDigestV2Wire(wp.setup_payload.data(), wp.setup_payload_len, rem))
+							if (ShouldAcceptRemoteDesyncActionForMatch(wp.setup_match_index, self->m_matchIndex))
 							{
-								RecordRemoteDesyncDigest(fromSlot, rem);
-								// Backward-compatible mutual desync latch for peers that only send DesyncDigestV2.
-								RecordRemoteDesyncAbort(fromSlot, rem.frame);
+								DesyncDigestV2Summary rem{};
+								if (DecodeDesyncDigestV2Wire(wp.setup_payload.data(), wp.setup_payload_len, rem))
+								{
+									RecordRemoteDesyncDigest(fromSlot, rem);
+									// Backward-compatible mutual desync latch for peers that only send DesyncDigestV2.
+									RecordRemoteDesyncAbort(fromSlot, rem.frame);
+								}
 							}
 							return;
 						}
@@ -2542,7 +2548,7 @@ namespace Rollback
 		wp.sender_slot = static_cast<uint8_t>(m_cfg.localSlot);
 		wp.seq = ++m_setupActionSeq;
 		wp.setup_seq = (setupSeq != 0u) ? setupSeq : wp.seq;
-		wp.setup_match_index = matchIndex;
+		wp.setup_match_index = ResolveDesyncActionOutboundMatchIndex(actionKind, matchIndex, m_matchIndex);
 		wp.setup_action_kind = actionKind;
 		wp.setup_target_slot = targetSlot;
 		wp.setup_payload_len = static_cast<uint16_t>(payload.size());

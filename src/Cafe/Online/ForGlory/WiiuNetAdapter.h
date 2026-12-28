@@ -409,6 +409,23 @@ namespace Rollback
 		return true;
 	}
 
+	inline constexpr bool ShouldAcceptRemoteDesyncActionForMatch(
+		uint32_t pktMatchIndex, uint32_t activeMatchIndex) noexcept
+	{
+		return pktMatchIndex == activeMatchIndex;
+	}
+
+	inline constexpr uint32_t ResolveDesyncActionOutboundMatchIndex(
+		uint8_t actionKind, uint32_t requestedMatchIndex, uint32_t activeMatchIndex) noexcept
+	{
+		if ((actionKind == kSetupActionDesyncAbort || actionKind == kSetupActionDesyncDigestV2) &&
+		    requestedMatchIndex == 0u)
+		{
+			return activeMatchIndex;
+		}
+		return requestedMatchIndex;
+	}
+
 	struct DesyncDigestV2Summary
 	{
 		int32_t frame = -1;

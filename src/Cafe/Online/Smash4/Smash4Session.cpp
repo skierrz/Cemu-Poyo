@@ -5672,8 +5672,10 @@ namespace Smash4Online
 					else if (remoteDesyncAbort && remoteDesyncAbortFrame >= 0)
 						latchedFrame = remoteDesyncAbortFrame;
 #endif
+					// Keep post-KO desync suppression strict even for remoteDesyncAbort so a losing
+					// opponent cannot spoof kSetupActionDesyncAbort after final-stock KO to void a win.
 					const bool suppressPostKoDesync =
-						!testDesync && !remoteDesyncAbort && IsMatchEndPostKoDesyncSuppressedLocked(latchedFrame);
+						!testDesync && IsMatchEndPostKoDesyncSuppressedLocked(latchedFrame);
 					if (desyncNow && !suppressPostKoDesync && !g_desyncDetectedInGame)
 					{
 						g_desyncDetectedInGame = true;

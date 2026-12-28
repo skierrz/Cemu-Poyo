@@ -15019,6 +15019,17 @@ namespace
 			const auto clsLrasOnly = Smash4Online::ResolveAbortClassification(
 				false, false, false, false, true);
 			BFG_CHECK(!clsLrasOnly.isDesyncAbort && !clsLrasOnly.isPeerDiscAbort && clsLrasOnly.isLocalLrasAbort);
+
+			// P0/P1 verifier fix (#303): matchIndex stamping & stale-game rejection across preserved transport!
+			BFG_CHECK(Rollback::ResolveDesyncActionOutboundMatchIndex(
+				Rollback::kSetupActionDesyncAbort, 0u, 2u) == 2u);
+			BFG_CHECK(Rollback::ResolveDesyncActionOutboundMatchIndex(
+				Rollback::kSetupActionDesyncDigestV2, 0u, 2u) == 2u);
+			BFG_CHECK(Rollback::ResolveDesyncActionOutboundMatchIndex(
+				Rollback::kSetupActionDesyncAbort, 3u, 2u) == 3u);
+			BFG_CHECK(Rollback::ShouldAcceptRemoteDesyncActionForMatch(2u, 2u));
+			BFG_CHECK(!Rollback::ShouldAcceptRemoteDesyncActionForMatch(0u, 1u)); // Delayed Game 1 burst on Game 2 rejected!
+			BFG_CHECK(!Rollback::ShouldAcceptRemoteDesyncActionForMatch(1u, 2u));
 		}
 
 		// 2) #300 + #275: Ranked Game 2 linked FD/BF drawer Omega stages accepted by CoreBackendFeatures,
@@ -15106,6 +15117,35 @@ namespace
 			ForGloryOnline::Hygiene::PackS4cpDecidedStage(43u, 1u, sv, r1);
 			BFG_CHECK(sv == 0x03u);
 			BFG_CHECK(!ForGloryOnline::Hygiene::UnpackS4cpDecidedStage(sv, r1, outSt, outFm));
+
+			// P0 verifier fix (#300): Game 1 blind char pick (skipStageStrike=false, winnerSlot=-1)
+			// MUST NEVER pack default stageId=1 into S4CP, and Game 1 SSS / acting peer / struck / DSR
+			// stages MUST NEVER be adopted from S4CP!
+			BFG_CHECK(!Smash4Online::ShouldPackS4cpDecidedStage(
+				/*isRematch=*/false, /*skipStageStrike=*/false, /*winnerSlot=*/-1, /*stageId=*/1u));
+			BFG_CHECK(!Smash4Online::ShouldPackS4cpDecidedStage(
+				/*isRematch=*/true, /*skipStageStrike=*/true, /*winnerSlot=*/0, /*stageId=*/43u));
+			BFG_CHECK(Smash4Online::ShouldPackS4cpDecidedStage(
+				/*isRematch=*/false, /*skipStageStrike=*/true, /*winnerSlot=*/0, /*stageId=*/43u));
+
+			const std::vector<uint8_t> g2Page = { 1u, 2u, 17u, 19u, 34u, 48u, 43u, 31u, 49u };
+			const std::vector<uint8_t> g2Omega = { 43u, 31u, 49u };
+			const std::vector<uint8_t> g2Struck = { 34u };
+			const std::vector<uint8_t> g2Dsr = { 17u };
+			// Game 1 SSS MUST reject S4CP recovery even for Battlefield (1)!
+			BFG_CHECK(!Smash4Online::CanAdoptS4cpDecidedStageOnSss(
+				false, /*game=*/1u, /*myTurn=*/false, false, 1u, g2Page, g2Omega, {}, {}));
+			// Acting peer (myTurn=true) MUST reject S4CP recovery!
+			BFG_CHECK(!Smash4Online::CanAdoptS4cpDecidedStageOnSss(
+				false, /*game=*/2u, /*myTurn=*/true, false, 43u, g2Page, g2Omega, g2Struck, g2Dsr));
+			// Struck stage (34) and DSR-locked stage (17) MUST be rejected!
+			BFG_CHECK(!Smash4Online::CanAdoptS4cpDecidedStageOnSss(
+				false, /*game=*/2u, /*myTurn=*/false, false, 34u, g2Page, g2Omega, g2Struck, g2Dsr));
+			BFG_CHECK(!Smash4Online::CanAdoptS4cpDecidedStageOnSss(
+				false, /*game=*/2u, /*myTurn=*/false, false, 17u, g2Page, g2Omega, g2Struck, g2Dsr));
+			// Valid Game 2 waiting-peer drawer Omega stage (43) MUST be accepted!
+			BFG_CHECK(Smash4Online::CanAdoptS4cpDecidedStageOnSss(
+				false, /*game=*/2u, /*myTurn=*/false, false, 43u, g2Page, g2Omega, g2Struck, g2Dsr));
 		}
 
 		// 3) #307: Smash 4 Teams allows ALL 8 costumes freely (zero Brawl 2-palette clamping);
@@ -15245,6 +15285,23 @@ namespace
 			BFG_CHECK(!Smash4Online::EvaluateS4msItemMaskBarrier(false, true, true, 2u, false));
 			// Once S4IM arrives, Guest passes cleanly.
 			BFG_CHECK(Smash4Online::EvaluateS4msItemMaskBarrier(false, true, true, 2u, true));
+
+			// P2 verifier fix (#174): Expired Mii grace (!allGotMii && miiGraceExpired) MUST NOT
+			// short-circuit an active S4IM wait before itemMaskGraceExpired, and MUST apply the
+			// all-ON fallback once itemMaskGraceExpired fires!
+			const auto waitIm = Smash4Online::EvaluateS4msPreMatchBarrierDecision(
+				/*isHost=*/false, /*allGotBase=*/true, /*allGotMii=*/false, /*miiGraceExpired=*/true,
+				/*expectRoomRules=*/true, /*receivedRoomRules=*/true, /*itemFreq=*/2u,
+				/*receivedItemMask=*/false, /*itemMaskGraceExpired=*/false);
+			BFG_CHECK(!waitIm.shouldComplete && !waitIm.applyItemMaskFallback);
+
+			const auto expireIm = Smash4Online::EvaluateS4msPreMatchBarrierDecision(
+				false, true, false, true, true, true, 2u, false, true);
+			BFG_CHECK(expireIm.shouldComplete && expireIm.applyItemMaskFallback);
+
+			const auto gotIm = Smash4Online::EvaluateS4msPreMatchBarrierDecision(
+				false, true, false, true, true, true, 2u, true, false);
+			BFG_CHECK(gotIm.shouldComplete && !gotIm.applyItemMaskFallback);
 		}
 
 		std::printf("  [PASS] Suite 65: 0.3.22 Bug-Gap Fixes (#303, #300/#275, #307, #308, #278, #174)\n");

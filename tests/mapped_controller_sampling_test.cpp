@@ -1472,6 +1472,29 @@ namespace
 			const float mag = std::sqrt(stMax.axis.x * stMax.axis.x + stMax.axis.y * stMax.axis.y);
 			CHECK(mag <= 1.0001f && mag >= 0.999f);
 		}
+
+		// (d) P2 verifier hardening (#165): hand-edited invalid/extreme deadzone/range XML values
+		//     (>= 1.0, negative, NaN) MUST yield finite (0, 0) with zero NaN/Inf.
+		{
+			const float hostileDeadzones[] = { 1.0f, 1.5f, -0.2f, std::numeric_limits<float>::quiet_NaN() };
+			for (float badDz : hostileDeadzones)
+			{
+				auto dev = makeCtrl(badDz, 1.0f);
+				RawSnapshot raw{};
+				raw.axis = { 0.9f, 0.4f };
+				dev->set_live_state(raw);
+				const auto st = dev->update_state();
+				CHECK(std::isfinite(st.axis.x) && std::isfinite(st.axis.y));
+				CHECK(st.axis.x == 0.0f && st.axis.y == 0.0f);
+			}
+			auto devBadRange = makeCtrl(0.25f, std::numeric_limits<float>::quiet_NaN());
+			RawSnapshot raw{};
+			raw.axis = { 0.9f, 0.4f };
+			devBadRange->set_live_state(raw);
+			const auto stR = devBadRange->update_state();
+			CHECK(std::isfinite(stR.axis.x) && std::isfinite(stR.axis.y));
+			CHECK(stR.axis.x == 0.0f && stR.axis.y == 0.0f);
+		}
 	}
 } // namespace
 

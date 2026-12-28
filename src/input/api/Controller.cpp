@@ -57,7 +57,7 @@ void ControllerBase::apply_axis_setting(glm::vec2& axis, const glm::vec2& defaul
                                         const AxisSetting& setting) const
 {
 	constexpr float kMaxValue = 1.0f + ControllerState::kMinAxisValue;
-	if (setting.deadzone < 1.0f)
+	if (std::isfinite(setting.deadzone) && setting.deadzone >= 0.0f && setting.deadzone < 1.0f)
 	{
 		if (axis.x < default_value.x)
 			axis.x = (axis.x - default_value.x) / (kMaxValue + default_value.x);
@@ -70,7 +70,9 @@ void ControllerBase::apply_axis_setting(glm::vec2& axis, const glm::vec2& defaul
 			axis.y = (axis.y - default_value.y) / (kMaxValue - default_value.y);
 
 		const float len = length(axis);
-		if (len >= setting.deadzone)
+		const float denom = kMaxValue - setting.deadzone;
+		const float safeRange = (std::isfinite(setting.range) && setting.range > 0.0f) ? setting.range : 0.0f;
+		if (len >= setting.deadzone && denom > 0.0f)
 		{
 			// Apply Scaled Radial Dead Zone first, then range scaling, clamped to unit radius.
 			// Scaling before subtracting deadzone caused sign inversion for range < 1.0 near the
@@ -78,7 +80,7 @@ void ControllerBase::apply_axis_setting(glm::vec2& axis, const glm::vec2& defaul
 			if (len > 0.0f)
 			{
 				axis = normalize(axis);
-				float scaledLen = ((len - setting.deadzone) / (kMaxValue - setting.deadzone)) * setting.range;
+				float scaledLen = ((len - setting.deadzone) / denom) * safeRange;
 				scaledLen = std::clamp(scaledLen, 0.0f, 1.0f);
 				axis *= scaledLen;
 			}
