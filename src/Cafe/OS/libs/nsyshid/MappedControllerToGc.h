@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <string_view>
 
 namespace nsyshid
@@ -285,6 +286,145 @@ namespace nsyshid
 			}
 		}
 		return false;
+	}
+
+	// Returns true if ctrl has at least one non-expired button/axis mapping configured.
+	// Skips unmapped placeholder profiles (e.g. controller0.xml with devices attached but
+	// <mappings /> empty) so real mapped controllers in controller1.xml..7.xml are never shadowed.
+	inline bool HasAnyConfiguredMapping(const EmulatedController& ctrl, bool requireConnectedDevice = false)
+	{
+		const size_t maxId = ctrl.get_highest_mapping_id();
+		for (size_t id = 0u; id < maxId; ++id)
+		{
+			if (const auto dev = ctrl.get_mapping_controller(static_cast<uint64>(id)))
+			{
+				if (!requireConnectedDevice || dev->is_connected())
+					return true;
+			}
+		}
+		return false;
+	}
+
+	inline bool HasAnyConnectedDevice(const EmulatedController& ctrl)
+	{
+		for (const auto& dev : ctrl.get_controllers())
+		{
+			if (dev && dev->is_connected())
+				return true;
+		}
+		return false;
+	}
+
+	// Selects the live mapped EmulatedController across slots 0..7, treating any slot with zero
+	// configured button/axis mappings as unconfigured so empty placeholder controller0.xml never
+	// blocks a live mapped controller in controller1.xml..controller7.xml.
+	inline EmulatedControllerPtr SelectMappedHostControllerFromSlots(
+		const std::array<EmulatedControllerPtr, 8>& slots,
+		const EmulatedControllerPtr& activeKpadCtrl,
+		uint32_t requestedPort,
+		bool preferGlobalLocalResolution,
+		uint8_t activeLocalPadSource,
+		const std::array<bool, 8>* connectedOverride = nullptr)
+	{
+		if (preferGlobalLocalResolution && activeLocalPadSource == Rollback::kLocalPadSourceKpad &&
+		    activeKpadCtrl && HasAnyConfiguredMapping(*activeKpadCtrl) &&
+		    HasAnyConnectedDevice(*activeKpadCtrl))
+		{
+			return activeKpadCtrl;
+		}
+
+		std::array<bool, 8> slotPresent{};
+		std::array<bool, 8> slotHasConnected{};
+		std::array<bool, 8> slotHasAnyMapped{};
+		std::array<uint8_t, 8> slotKind{};
+		bool anySlotConnected = false;
+		for (size_t i = 0u; i < 8u; ++i)
+		{
+			const auto& c = slots[i];
+			if (!c)
+				continue;
+			slotPresent[i] = true;
+			const bool hasMap = HasAnyConfiguredMapping(*c);
+			const bool hasDev = hasMap && !c->get_controllers().empty();
+			slotHasAnyMapped[i] = hasDev;
+			const bool isConn = hasDev && (connectedOverride ? (*connectedOverride)[i] : HasAnyConnectedDevice(*c));
+			slotHasConnected[i] = isConn;
+			anySlotConnected |= isConn;
+			switch (c->type())
+			{
+			case EmulatedController::Type::VPAD:    slotKind[i] = Rollback::kMappedCtrlKindVpad; break;
+			case EmulatedController::Type::Pro:     slotKind[i] = Rollback::kMappedCtrlKindPro; break;
+			case EmulatedController::Type::Classic: slotKind[i] = Rollback::kMappedCtrlKindClassic; break;
+			case EmulatedController::Type::Wiimote: slotKind[i] = Rollback::kMappedCtrlKindWiimote; break;
+			default:                                slotKind[i] = Rollback::kMappedCtrlKindNone; break;
+			}
+		}
+
+		const int resolvedIdx = Rollback::ResolveMappedHostControllerSlot(
+			slotPresent, anySlotConnected ? slotHasConnected : slotHasAnyMapped,
+			slotKind, requestedPort, preferGlobalLocalResolution, activeLocalPadSource);
+		if (resolvedIdx < 0 || resolvedIdx >= 8)
+			return nullptr;
+		return slots[static_cast<size_t>(resolvedIdx)];
+	}
+
+	// Applies a motor on/off state to a mapped EmulatedController.
+	// VPADController::update() stops motors whenever m_rumble_queue is empty, so VPAD uses
+	// a properly sized 15-byte (120-bit = 1s at 60 Hz) pattern + start_rumble() on ON and
+	// clear_rumble() + stop_rumble() on OFF; WPAD controllers use start_rumble()/stop_rumble().
+	inline bool ApplyMotorStateToMappedController(EmulatedController& ctrl, bool rumbleOn)
+	{
+		if (ctrl.type() == EmulatedController::Type::VPAD)
+		{
+			auto* vpad = static_cast<VPADController*>(&ctrl);
+			if (rumbleOn)
+			{
+				uint8_t fullPattern[15];
+				std::memset(fullPattern, 0xFF, sizeof(fullPattern));
+				vpad->clear_rumble();
+				vpad->push_rumble(fullPattern, 120);
+				vpad->start_rumble();
+			}
+			else
+			{
+				vpad->clear_rumble();
+				vpad->stop_rumble();
+			}
+			return true;
+		}
+		if (rumbleOn)
+			ctrl.start_rumble();
+		else
+			ctrl.stop_rumble();
+		return true;
+	}
+
+	// Resolves the local player's active mapped EmulatedController across slots 0..7
+	// (skipping empty-mapping placeholders) and applies the requested motor state.
+	inline bool DeliverMappedHostRumbleToSlots(
+		const std::array<EmulatedControllerPtr, 8>& slots,
+		const EmulatedControllerPtr& activeKpadCtrl,
+		uint8_t activeLocalPadSource,
+		bool rumbleOn)
+	{
+		if (!rumbleOn)
+		{
+			bool anyStopped = false;
+			if (activeKpadCtrl)
+				anyStopped |= ApplyMotorStateToMappedController(*activeKpadCtrl, false);
+			for (const auto& c : slots)
+			{
+				if (c)
+					anyStopped |= ApplyMotorStateToMappedController(*c, false);
+			}
+			return anyStopped;
+		}
+
+		const auto target = SelectMappedHostControllerFromSlots(
+			slots, activeKpadCtrl, 0u, /*preferGlobalLocalResolution=*/true, activeLocalPadSource);
+		if (!target || !HasAnyConfiguredMapping(*target))
+			return false;
+		return ApplyMotorStateToMappedController(*target, true);
 	}
 	inline void MapNormalizedStickToGcBytes(float vx, float vy, int effMax, int maxRadius, int deadzone,
 	                                        uint8_t& outX, uint8_t& outY) noexcept

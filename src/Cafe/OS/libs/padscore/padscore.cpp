@@ -5,7 +5,9 @@
 #include "Cafe/Rollback/Rollback.h"
 #include "Cafe/Rollback/RollbackHarness.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
+#include "Cafe/OS/libs/nsyshid/MappedControllerToGc.h"
 #include "Cafe/Online/OnlinePlugin.h"
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +19,11 @@
 #include "Cafe/OS/libs/coreinit/coreinit_SystemInfo.h"
 #include "WindowSystem.h"
 #include "input/InputManager.h"
+
+namespace Rollback
+{
+	uint32_t GetActiveLocalKpadChannel() noexcept;
+}
 
 constinit COSStaticData s_padscoreStaticData;
 
@@ -397,7 +404,7 @@ void padscoreExport_WPADControlMotor(PPCInterpreter_t* hCPU)
 	ppcDefineParamU32(command, 1);
 	cemuLog_log(LogType::InputAPI, "WPADControlMotor({}, {})", channel, command);
 
-	if (Rollback::IsResimulating())
+	if (Rollback::IsResimulating() || OnlinePlugin::IsRumbleDisabled())
 	{
 		osLib_returnFromFunction(hCPU, 0);
 		return;
@@ -407,28 +414,28 @@ void padscoreExport_WPADControlMotor(PPCInterpreter_t* hCPU)
 	{
 		if (Rollback::IsNetConnected())
 		{
-			const int guestSlot = static_cast<int>(channel) + 1;
+			auto& im = InputManager::instance();
+			const auto vpad0 = im.get_vpad_controller(0);
+			const bool hasActiveVpad0 = (vpad0 != nullptr) && nsyshid::HasAnyConfiguredMapping(*vpad0);
+			int virtualRbSlot = -1;
+			const bool isVirtualPro = IsVirtualRollbackProChannel(channel, virtualRbSlot);
+			const int guestSlot = Rollback::ResolveWpadChannelGuestRollbackSlot(
+				channel, hasActiveVpad0, isVirtualPro);
 			if (!Rollback::ShouldDeliverHostRumbleForSlot(guestSlot))
 			{
 				osLib_returnFromFunction(hCPU, 0);
 				return;
 			}
-			// Route local P2..P4 Pro rumble to the user's actual host controller (WPAD 0 or VPAD 0).
-			if (const auto localWpad = InputManager::instance().get_wpad_controller(0))
-			{
-				if (command == kStartRumble) localWpad->start_rumble();
-				else localWpad->stop_rumble();
-			}
-			else if (const auto localVpad = InputManager::instance().get_vpad_controller(0))
-			{
-				if (command == kStartRumble)
-				{
-					uint8_t kFullPattern[1] = { 0xFFu };
-					localVpad->push_rumble(kFullPattern, 10);
-				}
-				else
-					localVpad->clear_rumble();
-			}
+			std::array<EmulatedControllerPtr, 8> slots{};
+			for (size_t i = 0u; i < slots.size(); ++i)
+				slots[i] = im.get_controller(i);
+			EmulatedControllerPtr activeKpad;
+			const uint32_t activeCh = Rollback::GetActiveLocalKpadChannel();
+			if (activeCh < InputManager::kMaxWPADControllers)
+				activeKpad = im.get_wpad_controller(activeCh);
+			const uint8_t activeSrc = static_cast<uint8_t>(OnlinePlugin::GetActiveLocalPadSource());
+			(void)nsyshid::DeliverMappedHostRumbleToSlots(
+				slots, activeKpad, activeSrc, command == kStartRumble);
 		}
 		else if (const auto controller = InputManager::instance().get_wpad_controller(channel))
 		{

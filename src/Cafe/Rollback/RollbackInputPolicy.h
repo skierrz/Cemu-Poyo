@@ -249,9 +249,10 @@ namespace Rollback
 		if (activeLocalPadSource == kLocalPadSourceKpad)
 		{
 			if (const int s = findFirst(true, false, true); s >= 0) return s;
-			if (const int s = findFirst(false, false, true); s >= 0) return s;
+			// Prefer any other live mapped controller (e.g. mapped VPAD) over an unmapped WPAD placeholder.
 			if (isValid(requestedPort) && slotHasDevice[requestedPort]) return static_cast<int>(requestedPort);
 			if (const int s = findFirst(true, true, false); s >= 0) return s;
+			if (const int s = findFirst(false, false, true); s >= 0) return s;
 			if (const int s = findFirst(false, true, false); s >= 0) return s;
 			return -1;
 		}
@@ -278,6 +279,51 @@ namespace Rollback
 		if (isValid(requestedPort))
 			return static_cast<int>(requestedPort);
 		return findFirst(false, true, true);
+	}
+
+	// Host rumble routing decision for HPAD / WUP-028 motor commands (single source of truth
+	// shared by GameCubeAdapter::ForwardPortRumble and SyncHostRumbleFromState).
+	enum class HostRumbleTarget : uint8_t
+	{
+		Suppress = 0,
+		PhysicalWup028 = 1,
+		MappedController = 2,
+	};
+
+	inline HostRumbleTarget EvaluateNetplayHostRumbleTarget(
+		bool isResimulating,
+		bool isRumbleDisabled,
+		bool isNetConnected,
+		int targetGuestSlot,
+		int localPlayerSlot,
+		uint8_t activeLocalPadSource,
+		bool physicalHostAdapterConnected) noexcept
+	{
+		if (isResimulating || isRumbleDisabled)
+			return HostRumbleTarget::Suppress;
+		if (isNetConnected)
+		{
+			if (targetGuestSlot != localPlayerSlot)
+				return HostRumbleTarget::Suppress;
+			if (activeLocalPadSource != kLocalPadSourceGameCube || !physicalHostAdapterConnected)
+				return HostRumbleTarget::MappedController;
+			return HostRumbleTarget::PhysicalWup028;
+		}
+		return physicalHostAdapterConnected ? HostRumbleTarget::PhysicalWup028 : HostRumbleTarget::Suppress;
+	}
+
+	// Resolves the Smash 4 rollback player slot (0..7) corresponding to a guest WPAD/KPAD channel.
+	// When a mapped GamePad (VPAD) occupies slot 0 or the channel is a virtual rollback Pro slot
+	// (P2..P8), WPAD channel N maps to slot N + 1. When no mapped VPAD is present (solo Pro/8BitDo
+	// in P1), WPAD channel N maps directly to slot N so P1 (localSlot == 0) rumble is delivered.
+	inline int ResolveWpadChannelGuestRollbackSlot(
+		uint32_t wpadChannel,
+		bool hasActiveVpad0,
+		bool isVirtualRollbackProChannel) noexcept
+	{
+		if (isVirtualRollbackProChannel || hasActiveVpad0)
+			return static_cast<int>(wpadChannel) + 1;
+		return static_cast<int>(wpadChannel);
 	}
 
 	// Active 4-shoulder (L, R, ZL, ZR) -> 3-shoulder (GC L, GC R, GC Z) runtime routing

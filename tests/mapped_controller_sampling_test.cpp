@@ -102,8 +102,27 @@ namespace
 
 		std::string_view api_name() const override { return "Mock"; }
 		InputAPI::Type api() const override { return m_api; }
-		bool is_connected() override { return true; }
+		bool is_connected() override { return m_connected.load(std::memory_order_acquire); }
 		bool has_axis() const override { return m_analog; }
+		bool has_rumble() override { return true; }
+
+		void set_connected(bool c) noexcept { m_connected.store(c, std::memory_order_release); }
+
+		void start_rumble() override
+		{
+			m_rumble_active.store(true, std::memory_order_release);
+			m_rumble_starts.fetch_add(1u, std::memory_order_acq_rel);
+		}
+
+		void stop_rumble() override
+		{
+			m_rumble_active.store(false, std::memory_order_release);
+			m_rumble_stops.fetch_add(1u, std::memory_order_acq_rel);
+		}
+
+		bool rumble_active() const noexcept { return m_rumble_active.load(std::memory_order_acquire); }
+		uint32_t rumble_start_count() const noexcept { return m_rumble_starts.load(std::memory_order_acquire); }
+		uint32_t rumble_stop_count() const noexcept { return m_rumble_stops.load(std::memory_order_acquire); }
 
 		void set_live_state(RawSnapshot st)
 		{
@@ -139,6 +158,10 @@ namespace
 		mutable std::mutex m_mock_mutex;
 		RawSnapshot m_live{};
 		std::atomic<uint32_t> m_raw_polls{0u};
+		std::atomic<bool> m_connected{true};
+		std::atomic<bool> m_rumble_active{false};
+		std::atomic<uint32_t> m_rumble_starts{0u};
+		std::atomic<uint32_t> m_rumble_stops{0u};
 	};
 
 	// Verify rollback input suppression preconditions match in-match GC crossplay state.
@@ -1074,6 +1097,150 @@ namespace
 			CHECK(static_cast<int>(cx) * cx + static_cast<int>(cy) * cy <= kSubstickMax * kSubstickMax);
 		}
 	}
+	// 15. Wave 2 (#277): Empty-mapping placeholder slot (e.g. controller0.xml with devices attached
+	//     but <mappings /> empty) must never shadow a live mapped controller in controller1.xml.
+	void TestEmptyMappingControllerFallback()
+	{
+		// (a) ResolveMappedHostControllerSlot symmetry across Kpad & Vpad
+		{
+			std::array<bool, 8> present{};
+			std::array<bool, 8> hasMapped{};
+			std::array<uint8_t, 8> kind{};
+			present[0] = true; hasMapped[0] = false; kind[0] = Rollback::kMappedCtrlKindPro;
+			present[1] = true; hasMapped[1] = true;  kind[1] = Rollback::kMappedCtrlKindVpad;
+			CHECK(Rollback::ResolveMappedHostControllerSlot(
+				present, hasMapped, kind, 0u, true, Rollback::kLocalPadSourceKpad) == 1);
+		}
+
+		// (b) Exact #277 setup: controller0.xml = VPAD with 3 connected DirectInput devices & 0 mappings;
+		//     controller1.xml = Pro Controller with connected XInput device & real mappings.
+		{
+			auto dinput0 = std::make_shared<LiveMockController>(InputAPI::DirectInput, "18460079-0", "Mayflash PC 1", true);
+			auto dinput1 = std::make_shared<LiveMockController>(InputAPI::DirectInput, "18460079-1", "Mayflash PC 2", true);
+			auto dinput2 = std::make_shared<LiveMockController>(InputAPI::DirectInput, "18460079-2", "Mayflash PC 3", true);
+			auto vpadEmpty = std::make_shared<VPADController>(0);
+			vpadEmpty->add_controller(dinput0);
+			vpadEmpty->add_controller(dinput1);
+			vpadEmpty->add_controller(dinput2);
+
+			auto xinput1 = std::make_shared<LiveMockController>(InputAPI::XInput, "xinput-1", "XInput Controller 1", true);
+			auto proMapped = std::make_shared<ProController>(1);
+			proMapped->add_controller(xinput1);
+			proMapped->set_mapping(ProController::kButtonId_A, xinput1, kButton0);
+			proMapped->set_mapping(ProController::kButtonId_StickL_Right, xinput1, kAxisXP);
+
+			CHECK(!nsyshid::HasAnyConfiguredMapping(*vpadEmpty));
+			CHECK(nsyshid::HasAnyConfiguredMapping(*proMapped));
+
+			std::array<EmulatedControllerPtr, 8> slots{};
+			slots[0] = vpadEmpty;
+			slots[1] = proMapped;
+
+			// Must fall through empty controller0.xml -> mapped controller1.xml across Vpad, Kpad, AND GameCube!
+			for (uint8_t src : { Rollback::kLocalPadSourceVpad, Rollback::kLocalPadSourceKpad, Rollback::kLocalPadSourceGameCube })
+			{
+				const auto chosen = nsyshid::SelectMappedHostControllerFromSlots(
+					slots, nullptr, 0u, /*preferGlobal=*/true, src);
+				CHECK(chosen == proMapped);
+			}
+
+			// Even if activeKpadCtrl points to an unmapped WPAD placeholder, skip it and pick proMapped!
+			auto emptyPro0 = std::make_shared<ProController>(0);
+			emptyPro0->add_controller(dinput0);
+			CHECK(!nsyshid::HasAnyConfiguredMapping(*emptyPro0));
+			CHECK(nsyshid::SelectMappedHostControllerFromSlots(
+				slots, emptyPro0, 0u, true, Rollback::kLocalPadSourceKpad) == proMapped);
+
+			// Clearing mappings flips HasAnyConfiguredMapping back to false cleanly.
+			proMapped->clear_mappings();
+			CHECK(!nsyshid::HasAnyConfiguredMapping(*proMapped));
+		}
+	}
+
+	// 16. Wave 2 (#270): Online rumble forwarding to mapped controllers (VPAD / Pro / XInput / 8BitDo),
+	//     remote-slot & resimulation suppression, and WPADControlMotor P1/P2 slot resolution.
+	void TestMappedHostRumbleRoutingAndSuppression()
+	{
+		using Rollback::HostRumbleTarget;
+		using Rollback::EvaluateNetplayHostRumbleTarget;
+
+		// (a) Authoritative rumble target routing matrix
+		// Resimulation suppresses ALL rumble (both physical WUP-028 and mapped controllers).
+		CHECK(EvaluateNetplayHostRumbleTarget(true, false, true, 0, 0, Rollback::kLocalPadSourceGameCube, true) == HostRumbleTarget::Suppress);
+		CHECK(EvaluateNetplayHostRumbleTarget(true, false, true, 0, 0, Rollback::kLocalPadSourceKpad, false) == HostRumbleTarget::Suppress);
+		// User rumble disabled suppresses ALL rumble.
+		CHECK(EvaluateNetplayHostRumbleTarget(false, true, true, 0, 0, Rollback::kLocalPadSourceGameCube, true) == HostRumbleTarget::Suppress);
+		CHECK(EvaluateNetplayHostRumbleTarget(false, true, true, 0, 0, Rollback::kLocalPadSourceKpad, false) == HostRumbleTarget::Suppress);
+		// Remote slot suppresses ALL rumble (never buzzes local controller when opponent gets hit).
+		CHECK(EvaluateNetplayHostRumbleTarget(false, false, true, 1, 0, Rollback::kLocalPadSourceKpad, false) == HostRumbleTarget::Suppress);
+		CHECK(EvaluateNetplayHostRumbleTarget(false, false, true, 0, 1, Rollback::kLocalPadSourceVpad, true) == HostRumbleTarget::Suppress);
+		CHECK(EvaluateNetplayHostRumbleTarget(false, false, true, 2, 0, Rollback::kLocalPadSourceGameCube, true) == HostRumbleTarget::Suppress);
+		// Local slot online with Kpad / Vpad routes to MappedController (even if idle WUP-028 is plugged in!).
+		CHECK(EvaluateNetplayHostRumbleTarget(false, false, true, 0, 0, Rollback::kLocalPadSourceKpad, false) == HostRumbleTarget::MappedController);
+		CHECK(EvaluateNetplayHostRumbleTarget(false, false, true, 0, 0, Rollback::kLocalPadSourceKpad, true) == HostRumbleTarget::MappedController);
+		CHECK(EvaluateNetplayHostRumbleTarget(false, false, true, 1, 1, Rollback::kLocalPadSourceVpad, false) == HostRumbleTarget::MappedController);
+		CHECK(EvaluateNetplayHostRumbleTarget(false, false, true, 1, 1, Rollback::kLocalPadSourceVpad, true) == HostRumbleTarget::MappedController);
+		// Local slot online with GameCube routes to PhysicalWup028 when connected, MappedController if absent.
+		CHECK(EvaluateNetplayHostRumbleTarget(false, false, true, 0, 0, Rollback::kLocalPadSourceGameCube, true) == HostRumbleTarget::PhysicalWup028);
+		CHECK(EvaluateNetplayHostRumbleTarget(false, false, true, 0, 0, Rollback::kLocalPadSourceGameCube, false) == HostRumbleTarget::MappedController);
+		// Offline routes to PhysicalWup028 only when connected (never double-buzzes offline VPAD/WPAD).
+		CHECK(EvaluateNetplayHostRumbleTarget(false, false, false, 0, 0, Rollback::kLocalPadSourceGameCube, true) == HostRumbleTarget::PhysicalWup028);
+		CHECK(EvaluateNetplayHostRumbleTarget(false, false, false, 0, 0, Rollback::kLocalPadSourceKpad, false) == HostRumbleTarget::Suppress);
+
+		// (b) WPADControlMotor guest slot resolution (#270 secondary bug in padscore.cpp:410)
+		// Solo Pro/8BitDo user with NO mapped VPAD in slot 0: WPAD channel 0 is P1 (slot 0), NOT P2 (slot 1)!
+		CHECK(Rollback::ResolveWpadChannelGuestRollbackSlot(0u, /*hasActiveVpad0=*/false, /*isVirtualPro=*/false) == 0);
+		CHECK(Rollback::ResolveWpadChannelGuestRollbackSlot(1u, /*hasActiveVpad0=*/false, /*isVirtualPro=*/false) == 1);
+		// When mapped VPAD occupies slot 0 OR virtual rollback Pro channel is active: channel N -> slot N + 1.
+		CHECK(Rollback::ResolveWpadChannelGuestRollbackSlot(0u, /*hasActiveVpad0=*/true, /*isVirtualPro=*/false) == 1);
+		CHECK(Rollback::ResolveWpadChannelGuestRollbackSlot(0u, /*hasActiveVpad0=*/false, /*isVirtualPro=*/true) == 1);
+		CHECK(Rollback::ResolveWpadChannelGuestRollbackSlot(2u, /*hasActiveVpad0=*/true, /*isVirtualPro=*/false) == 3);
+
+		// (c) End-to-end DeliverMappedHostRumbleToSlots -> ProController (skipping empty-mapping VPAD0!)
+		{
+			auto emptyDev = std::make_shared<LiveMockController>(InputAPI::DirectInput, "empty-0", "Empty", true);
+			auto vpadEmpty = std::make_shared<VPADController>(0);
+			vpadEmpty->add_controller(emptyDev); // 0 mappings!
+
+			auto proDev = std::make_shared<LiveMockController>(InputAPI::XInput, "8bitdo-0", "8BitDo Pro", true);
+			auto proCtrl = std::make_shared<ProController>(1);
+			proCtrl->add_controller(proDev);
+			proCtrl->set_mapping(ProController::kButtonId_A, proDev, kButton0);
+
+			std::array<EmulatedControllerPtr, 8> slots{};
+			slots[0] = vpadEmpty;
+			slots[1] = proCtrl;
+
+			CHECK(nsyshid::DeliverMappedHostRumbleToSlots(slots, proCtrl, Rollback::kLocalPadSourceKpad, true));
+			CHECK(proDev->rumble_active() && proDev->rumble_start_count() == 1u);
+			CHECK(!emptyDev->rumble_active() && emptyDev->rumble_start_count() == 0u);
+
+			CHECK(nsyshid::DeliverMappedHostRumbleToSlots(slots, proCtrl, Rollback::kLocalPadSourceKpad, false));
+			CHECK(!proDev->rumble_active() && proDev->rumble_stop_count() == 1u);
+		}
+
+		// (d) End-to-end DeliverMappedHostRumbleToSlots -> VPADController (repeated ON pulses + clean OFF,
+		//     verifying safe 15-byte push_rumble with zero queue overflow or stack overread).
+		{
+			auto vpadDev = std::make_shared<LiveMockController>(InputAPI::SDLController, "ds5-0", "DualSense", true);
+			auto vpadCtrl = std::make_shared<VPADController>(0);
+			vpadCtrl->add_controller(vpadDev);
+			vpadCtrl->set_mapping(VPADController::kButtonId_A, vpadDev, kButton0);
+
+			std::array<EmulatedControllerPtr, 8> slots{};
+			slots[0] = vpadCtrl;
+
+			for (int i = 0; i < 8; ++i)
+			{
+				CHECK(nsyshid::DeliverMappedHostRumbleToSlots(slots, nullptr, Rollback::kLocalPadSourceVpad, true));
+				CHECK(vpadDev->rumble_active());
+			}
+			CHECK(vpadDev->rumble_start_count() == 8u);
+
+			CHECK(nsyshid::DeliverMappedHostRumbleToSlots(slots, nullptr, Rollback::kLocalPadSourceVpad, false));
+			CHECK(!vpadDev->rumble_active() && vpadDev->rumble_stop_count() == 1u);
+		}
+	}
 } // namespace
 
 int main()
@@ -1093,6 +1260,8 @@ int main()
 	TestWup028PhysicalStickRangeCalibration();
 	TestInputManagerGcRangeBridge();
 	TestHostileFloatStickSanitization();
+	TestEmptyMappingControllerFallback();
+	TestMappedHostRumbleRoutingAndSuppression();
 
 	if (g_failures != 0)
 	{
