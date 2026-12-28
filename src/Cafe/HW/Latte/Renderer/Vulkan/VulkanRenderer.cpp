@@ -38,6 +38,7 @@
 
 #include <condition_variable>
 #include <cstdint>
+#include <cmath>
 #include <thread>
 #include <glslang/Public/ShaderLang.h>
 
@@ -4744,7 +4745,11 @@ void VulkanRenderer::texture_clearColorSlice(LatteTexture* hostTexture, sint32 s
 	{
 		cemu_assert_unimplemented();
 	}
-	ClearColorImage(vkTexture, sliceIndex, mipIndex, {r, g, b, a}, vkTexture->GetDefaultLayout());
+	auto sanitizeClearChannel = [](float v) noexcept -> float {
+		return std::isfinite(v) ? v : 0.0f;
+	};
+	const VkClearColorValue clearColor = { { sanitizeClearChannel(r), sanitizeClearChannel(g), sanitizeClearChannel(b), sanitizeClearChannel(a) } };
+	ClearColorImage(vkTexture, sliceIndex, mipIndex, clearColor, vkTexture->GetDefaultLayout());
 }
 
 void VulkanRenderer::texture_clearDepthSlice(LatteTexture* hostTexture, uint32 sliceIndex, sint32 mipIndex, bool clearDepth, bool clearStencil, float depthValue, uint32 stencilValue)
