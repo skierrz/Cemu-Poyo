@@ -86,10 +86,16 @@ bool IsAsyncPipelineAllowed(const MetalAttachmentsInfo& attachmentsInfo, Vector2
 	const bool hasDepthBuffer = attachmentsInfo.depthFormat != Latte::E_GX2SURFFMT::INVALID_FORMAT;
 	const bool zEnable = lcr.DB_DEPTH_CONTROL.get_Z_ENABLE();
 	uint32_t numColorBuffers = 0u;
+	bool hasFloatColorBuffer = false;
 	for (uint32 i = 0; i < LATTE_NUM_COLOR_TARGET; ++i)
 	{
-		if (attachmentsInfo.colorFormats[i] != Latte::E_GX2SURFFMT::INVALID_FORMAT)
+		const auto fmt = attachmentsInfo.colorFormats[i];
+		if (fmt != Latte::E_GX2SURFFMT::INVALID_FORMAT)
+		{
 			++numColorBuffers;
+			if ((static_cast<uint32_t>(fmt) & static_cast<uint32_t>(Latte::E_GX2SURFFMT::FMT_BIT_FLOAT)) != 0u)
+				hasFloatColorBuffer = true;
+		}
 	}
 	const uint32_t fboWidth = extend.x > 0 ? static_cast<uint32_t>(extend.x) : 0u;
 	const uint32_t fboHeight = extend.y > 0 ? static_cast<uint32_t>(extend.y) : 0u;
@@ -105,7 +111,8 @@ bool IsAsyncPipelineAllowed(const MetalAttachmentsInfo& attachmentsInfo, Vector2
 		    hasDepthBuffer,
 		    zEnable,
 		    indexCount,
-		    forceSyncWindow))
+		    forceSyncWindow,
+		    hasFloatColorBuffer))
 		return false;
 
 	if (CafeSystem::GetForegroundTitleCompatibility() == CafeSystem::TitleCompatibility::TekkenTagTournament2)

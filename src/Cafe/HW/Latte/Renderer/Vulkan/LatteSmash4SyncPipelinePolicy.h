@@ -22,7 +22,8 @@ namespace LatteSmash4SyncPipelinePolicy
 		bool hasDepthBuffer,
 		bool zEnable,
 		uint32_t numIndices,
-		bool forceSyncWindow) noexcept
+		bool forceSyncWindow,
+		bool hasFloatColorBuffer = false) noexcept
 	{
 		// GPU StreamOut (transform feedback) must never async-skip: skipping a
 		// streamout drawcall leaves vertex/skinning buffers unpopulated and can
@@ -36,6 +37,15 @@ namespace LatteSmash4SyncPipelinePolicy
 		// 2D persistent quad bake with depth attachment bound but depth test disabled
 		// (matches the Tekken Tag Tournament 2 persistent texture bake heuristic).
 		if (numIndices <= kPersistentQuadMaxIndices && hasDepthBuffer && !zEnable)
+			return true;
+
+		// Smash 4 non-depth floating-point HDR passes (e.g. R11_G11_B10_FLOAT /
+		// R16_G16_B16_A16_FLOAT fullscreen bloom extract, blur pyramid, and HDR
+		// resolve passes at any resolution including 1080p/720p or upscaled packs):
+		// compile synchronously on cold load so first-frame bloom passes cannot
+		// async-skip into whiteout, while keeping depth-attached 3D gameplay async.
+		if (hasFloatColorBuffer && numColorBuffers > 0u &&
+			fboWidth > 0u && fboHeight > 0u && !hasDepthBuffer)
 			return true;
 
 		// Smash 4 one-shot offscreen color RTT bakes (<= 1024x1024, strictly excluding

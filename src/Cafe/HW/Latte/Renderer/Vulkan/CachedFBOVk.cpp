@@ -301,3 +301,18 @@ void CachedFBOVk::PrepareUninitializedAttachments(VulkanRenderer* vkr)
 		}
 	}
 }
+
+bool CachedFBOVk::HasFloatColorAttachment() const
+{
+	for (int i = 0; i < 8; ++i)
+	{
+		const LatteTextureView* view = colorBuffer[i].texture;
+		if (!view || !view->baseTexture)
+			continue;
+		const auto* viewVk = static_cast<const LatteTextureViewVk*>(view);
+		const auto* texVk = static_cast<const LatteTextureVk*>(view->baseTexture);
+		if (LatteTextureVk::IsFloatColorVkFormat(viewVk->GetFormat()) || texVk->IsFloatColorFormat())
+			return true;
+	}
+	return false;
+}

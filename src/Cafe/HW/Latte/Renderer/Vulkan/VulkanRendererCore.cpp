@@ -213,12 +213,13 @@ bool VulkanRenderer::IsAsyncPipelineAllowed(uint32 numIndices)
 	const bool zEnable = LatteGPUState.contextNew.DB_DEPTH_CONTROL.get_Z_ENABLE();
 	const auto fboExtend = currentFBO->GetExtend();
 	const uint32_t numColorBuffers = currentFBO->calculateNumColorBuffers();
+	const bool hasFloatColorBuffer = currentFBO->HasFloatColorAttachment();
 	const bool isSmash4 = LatteSmash4TangentFallback::IsSmash4TitleId(CafeSystem::GetForegroundTitleId());
 	const bool forceSyncWindow = isSmash4 && OnlinePlugin::ShouldForceSyncPipelineCompile();
 
 	// Unconditionally forbid async skip on GPU StreamOut (checked above game-specific guards)
-	// and compile Smash 4 persistent one-shot offscreen color RTT bakes synchronously while
-	// keeping TV (1280x720 / 1920x1080), DRC (854x480), and 3D gameplay passes async.
+	// and compile Smash 4 persistent one-shot offscreen color RTT bakes and non-depth float HDR
+	// passes synchronously while keeping depth-attached 3D gameplay passes async.
 	if (LatteSmash4SyncPipelinePolicy::IsSmash4SyncPipelineRequired(
 		    vgtStrmoutEn,
 		    isSmash4,
@@ -228,7 +229,8 @@ bool VulkanRenderer::IsAsyncPipelineAllowed(uint32 numIndices)
 		    hasDepthBuffer,
 		    zEnable,
 		    numIndices,
-		    forceSyncWindow))
+		    forceSyncWindow,
+		    hasFloatColorBuffer))
 		return false;
 
 	if (CafeSystem::GetForegroundTitleCompatibility() == CafeSystem::TitleCompatibility::TekkenTagTournament2)

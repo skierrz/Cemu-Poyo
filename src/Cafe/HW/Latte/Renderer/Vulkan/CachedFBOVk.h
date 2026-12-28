@@ -78,6 +78,8 @@ public:
 	// ensures no attached slice enters a VK_ATTACHMENT_LOAD_OP_LOAD render pass in VK_IMAGE_LAYOUT_UNDEFINED
 	void PrepareUninitializedAttachments(class VulkanRenderer* vkr);
 
+	[[nodiscard]] bool HasFloatColorAttachment() const;
+
 private:
 
 	void CreateRenderPass();
