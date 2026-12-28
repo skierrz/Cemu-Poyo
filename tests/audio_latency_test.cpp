@@ -3674,6 +3674,203 @@ void TestSlowPeerNoticeBrawlOnlineParity()
 	std::printf("  [PASS] SlowPeerNotice BrawlOnline parity (self, named/blind peer, 3P isolation, hitch reset, 5G jitter immunity, legacy 0.3.19 fallback)\n");
 }
 
+// #290 / #271 regression:
+// 1. Inside app::BgmStream::Play (inBgmStreamPlay=true), Stop(oldObj, 0) MUST execute immediately
+//    (cancelling any prior deferred stop on oldObj) so NUSound2's single BGM stream slot is never
+//    starved when switching to Pinch/Hurry-Up/Sudden Death BGM.
+// 2. Rollback shifting app::BgmStream::Play from frame F -> F+1 MUST match & relocate the live
+//    pinned SoundObj within kBgmStreamRollbackWindowFrames without leaking pins or restarting.
+// 3. Post-match m_postMatchPendingStops MUST never enqueue sticky isPause=true, MUST keep stop
+//    targets pinned until DrainPendingStops finishes (eliminating recycled-address ABA), and MUST
+//    verify bgmStream+0x08 == cmd.objPtr before stopping so CSS/SSS BGM is never silenced.
+void TestBgmSingleSlotSwitchRollbackAndPostMatchAba()
+{
+	using namespace Smash4AudioRollback;
+	constexpr size_t kMemSize = 0x10600000u;
+	uint8_t* ram = static_cast<uint8_t*>(std::calloc(1u, kMemSize));
+	CHECK(ram != nullptr);
+	auto memOk = [](uint32_t addr, uint32_t sz, void*) noexcept -> bool {
+		return static_cast<uint64_t>(addr) + sz <= kMemSize;
+	};
+
+	constexpr uint32_t kSgen = 0x77u;
+	constexpr uint32_t kHeapBase = 0x10100000u;
+	constexpr uint32_t kHeapSize = 0x00100000u;
+	constexpr uint32_t kMainThr = 0x10300000u;
+	constexpr uint32_t kOldBgmObj = kHeapBase + 0x1000u;
+	constexpr uint32_t kNewBgmObj = kHeapBase + 0x1400u;
+	constexpr uint32_t kCssMenuBgmObj = kHeapBase + 0x1800u;
+	constexpr uint32_t kBgmStreamVa = 0x10360000u;
+	constexpr uint32_t kBgmStreamHandleVa = kBgmStreamVa + V304::kAppBgmStreamHandleOff;
+	constexpr uint32_t kTrackStrVa = 0x10370000u;
+
+	ram[V304::kNusInitializedVa] = 1u;
+	WriteBe32(ram, V304::kNusSessionGenVa, kSgen);
+	WriteBe32(ram, V304::kNusHeapBaseVa, kHeapBase);
+	WriteBe32(ram, V304::kNusHeapSizeVa, kHeapSize);
+	std::memcpy(ram + kTrackStrVa, "snd_bgm_X01_Pinch", 18u);
+
+	auto initObj = [&](uint32_t obj, uint32_t refCnt) {
+		WriteBe32(ram, obj + V304::kNusObjRefCountOff, refCnt);
+		WriteBe32(ram, obj + V304::kNusObjVtableOff, V304::kNusBankObjVtableVa);
+	};
+
+	// (1) Single-slot BgmStream::Play immediate stop + (2) F -> F+1 rollback shift
+	{
+		initObj(kOldBgmObj, 2u);
+		initObj(kNewBgmObj, 1u);
+		PrepareTempSoundHandle(ram, kBgmStreamHandleVa, kOldBgmObj, kSgen);
+
+		Core core;
+		core.SetHooksVerified(true);
+		core.ObserveBgmSoundHandle(ram, memOk, nullptr, kBgmStreamHandleVa);
+		CHECK(core.BeginMatch(ram, memOk, nullptr, true, false, true, 0x10301000u));
+
+		// Frame 19: standalone speculative Stop on kOldBgmObj is deferred as usual.
+		core.BeginFrame(19, false);
+		CHECK(core.EvaluateStopOrKeyOff(ram, memOk, nullptr, kBgmStreamHandleVa, 0u, false, false, kMainThr, false) ==
+		      StopAction::DeferUntilConfirm);
+		core.EndFrame(ram, memOk, nullptr, 19, false);
+
+		// Frame 20: app::BgmStream::Play (inBgmStreamPlay=true) calls 0x033EFF70 -> Stop(kOldBgmObj, 0).
+		// MUST return AllowImmediate (never starve single BGM stream slot) AND cancel frame 19's deferred stop!
+		core.BeginFrame(20, false);
+		CHECK(core.EvaluateStopOrKeyOff(ram, memOk, nullptr, kBgmStreamHandleVa, 0u, false, false, kMainThr, true) ==
+		      StopAction::AllowImmediate);
+		CHECK(core.EvaluatePause(ram, memOk, nullptr, kBgmStreamHandleVa, 1u, kMainThr, true) ==
+		      StopAction::AllowImmediate);
+		REACHED("bgm_single_slot_play_immediate_stop");
+
+		// New pinch track starts cleanly in the freed stream slot.
+		ram[kBgmStreamVa + 0x00u] = 0u;
+		WriteBe32(ram, kBgmStreamVa + 0x04u, 0x0000BB66u);
+		PrepareTempSoundHandle(ram, kBgmStreamHandleVa, kNewBgmObj, kSgen);
+		WriteBe32(ram, kBgmStreamVa + 0x20u, 0x3F800000u);
+		AtomicAddBe32(ram, kNewBgmObj + V304::kNusObjRefCountOff, +1);
+		core.OnHandleBindAfterOrig(ram, memOk, nullptr, kBgmStreamHandleVa, kNewBgmObj, 0u, kMainThr);
+		core.OnBgmStreamPlayAfterOrig(ram, memOk, nullptr, kBgmStreamVa, kTrackStrVa, 1u, 1u, kMainThr);
+		core.EndFrame(ram, memOk, nullptr, 20, false);
+
+		// Roll back to frame 20 (guest BgmStream reverts to kOldBgmObj), and on resim the pinch trigger
+		// shifts by +1 frame from F=20 to F+1=21!
+		core.BeforeRestore(ram, memOk, nullptr, 20);
+		PrepareTempSoundHandle(ram, kBgmStreamHandleVa, kOldBgmObj, kSgen);
+		WriteBe32(ram, kBgmStreamVa + 0x04u, 0u);
+		CHECK(ReadBe32(ram, kNewBgmObj + V304::kNusObjRefCountOff) >= 2u);
+
+		// Frame 20 resim: pinch did NOT fire yet on frame 20.
+		core.BeginFrame(20, true);
+		core.EndFrame(ram, memOk, nullptr, 20, true);
+
+		// Frame 21 resim: pinch fires at F+1=21 -> OnBgmStreamPlayBegin MUST match kNewBgmObj from frame 20!
+		core.BeginFrame(21, true);
+		uint32_t matchedObj = 0u;
+		std::array<uint8_t, V304::kAppBgmStreamStructSize> snapBytes{};
+		CHECK(core.OnBgmStreamPlayBegin(
+			ram, memOk, nullptr, kBgmStreamVa, kTrackStrVa, 1u, 1u, kMainThr, matchedObj, snapBytes));
+		CHECK(matchedObj == kNewBgmObj);
+		CHECK(ReadBe32(snapBytes.data(), 0x04u) == 0x0000BB66u);
+		PrepareTempSoundHandle(ram, kBgmStreamHandleVa, matchedObj, kSgen);
+		core.EndFrame(ram, memOk, nullptr, 21, true);
+		REACHED("bgm_stream_play_rollback_f_to_f_plus_1");
+
+		// Confirm frame 20 then frame 21: kNewBgmObj stays alive & properly unpinned with zero leaks!
+		core.ConfirmFrame(ram, memOk, nullptr, 20);
+		CHECK(ReadBe32(ram, kNewBgmObj + V304::kNusObjRefCountOff) >= 2u);
+		core.ConfirmFrame(ram, memOk, nullptr, 21);
+		std::vector<PendingStopCmd> cmds;
+		uint32_t sgenOut = 0u;
+		if (core.TakePendingStopCmds(cmds, sgenOut))
+			core.ReleaseStoppedCmdPins(ram, memOk, nullptr, cmds);
+		core.EndMatch(ram, memOk, nullptr);
+		const Stats st = core.GetStats();
+		CHECK(st.pinsActive == 0u);
+		CHECK(st.pinsAcquired == st.pinsReleased);
+	}
+
+	// (3a) Post-match ABA protection: isPause=true NEVER enters m_postMatchPendingStops;
+	//      stop target stays pinned across EndMatch(); replaced bgmStream+0x08 skips stale stop!
+	{
+		initObj(kOldBgmObj, 2u);
+		initObj(kCssMenuBgmObj, 2u);
+		PrepareTempSoundHandle(ram, kBgmStreamHandleVa, kOldBgmObj, kSgen);
+
+		Core core;
+		core.SetHooksVerified(true);
+		core.ObserveBgmSoundHandle(ram, memOk, nullptr, kBgmStreamHandleVa);
+		CHECK(core.BeginMatch(ram, memOk, nullptr, true, false, true, 0x10301000u));
+
+		core.BeginFrame(50, false);
+		CHECK(core.EvaluatePause(ram, memOk, nullptr, kBgmStreamHandleVa, 1u, kMainThr, false) ==
+		      StopAction::DeferUntilConfirm);
+		CHECK(core.EvaluateStopOrKeyOff(ram, memOk, nullptr, kBgmStreamHandleVa, 0u, false, false, kMainThr, false) ==
+		      StopAction::DeferUntilConfirm);
+		core.EndFrame(ram, memOk, nullptr, 50, false);
+
+		// EndMatch() before frame 50 confirms: kOldBgmObj MUST stay pinned (+1 -> refCount == 3)
+		// so NUSound2 cannot recycle its address before DrainPendingStops runs!
+		core.EndMatch(ram, memOk, nullptr);
+		CHECK(core.HasPostMatchPendingFast());
+		CHECK(ReadBe32(ram, kOldBgmObj + V304::kNusObjRefCountOff) == 3u);
+		REACHED("bgm_post_match_aba_pause_excluded_and_pin_held");
+
+		// Simulate CSS/Results switching bgmStream+0x08 to kCssMenuBgmObj before DrainPendingStops runs:
+		PrepareTempSoundHandle(ram, kBgmStreamHandleVa, kCssMenuBgmObj, kSgen);
+		std::vector<PendingStopCmd> postCmds;
+		uint32_t postGen = 0u;
+		CHECK(!core.TakePostMatchPendingStops(ram, memOk, nullptr, postCmds, postGen));
+		CHECK(postCmds.empty());
+		// Post-match pin was cleanly released back to baseline 2!
+		CHECK(ReadBe32(ram, kOldBgmObj + V304::kNusObjRefCountOff) == 2u);
+		const Stats st = core.GetStats();
+		CHECK(st.pinsActive == 0u);
+		CHECK(st.pinsAcquired == st.pinsReleased);
+		REACHED("bgm_post_match_aba_replaced_stream_skipped");
+	}
+
+	// (3b) #238 preservation: when stage pinch BGM STILL occupies bgmStream+0x08 at drain time,
+	//      ONLY the non-pause Stop executes (isPause=true excluded), and ReleasePostMatchStoppedCmdPins
+	//      returns refCount cleanly to baseline!
+	{
+		initObj(kOldBgmObj, 2u);
+		PrepareTempSoundHandle(ram, kBgmStreamHandleVa, kOldBgmObj, kSgen);
+
+		Core core;
+		core.SetHooksVerified(true);
+		core.ObserveBgmSoundHandle(ram, memOk, nullptr, kBgmStreamHandleVa);
+		CHECK(core.BeginMatch(ram, memOk, nullptr, true, false, true, 0x10301000u));
+
+		core.BeginFrame(60, false);
+		CHECK(core.EvaluatePause(ram, memOk, nullptr, kBgmStreamHandleVa, 1u, kMainThr, false) ==
+		      StopAction::DeferUntilConfirm);
+		CHECK(core.EvaluateStopOrKeyOff(ram, memOk, nullptr, kBgmStreamHandleVa, 250u, false, false, kMainThr, false) ==
+		      StopAction::DeferUntilConfirm);
+		core.EndFrame(ram, memOk, nullptr, 60, false);
+
+		core.EndMatch(ram, memOk, nullptr);
+		CHECK(ReadBe32(ram, kOldBgmObj + V304::kNusObjRefCountOff) == 3u);
+
+		std::vector<PendingStopCmd> postCmds;
+		uint32_t postGen = 0u;
+		CHECK(core.TakePostMatchPendingStops(ram, memOk, nullptr, postCmds, postGen));
+		CHECK(postGen == kSgen);
+		CHECK(postCmds.size() == 1u);
+		if (!postCmds.empty())
+			CHECK(postCmds[0].objPtr == kOldBgmObj && !postCmds[0].isPause && postCmds[0].fadeMs == 250u);
+		// Pin stays held until ReleasePostMatchStoppedCmdPins runs after InvokeGuestStops!
+		CHECK(ReadBe32(ram, kOldBgmObj + V304::kNusObjRefCountOff) == 3u);
+		core.ReleasePostMatchStoppedCmdPins(ram, memOk, nullptr, postCmds);
+		CHECK(ReadBe32(ram, kOldBgmObj + V304::kNusObjRefCountOff) == 2u);
+		const Stats st = core.GetStats();
+		CHECK(st.pinsActive == 0u);
+		CHECK(st.pinsAcquired == st.pinsReleased);
+		REACHED("bgm_post_match_pinch_stream_stopped_and_unpinned");
+	}
+
+	std::free(ram);
+	std::printf("  [PASS] BgmStream single-slot switch, F->F+1 rollback shift, and post-match ABA protection (#290/#271/#238)\n");
+}
+
 } // namespace
 
 int main()
@@ -3700,6 +3897,7 @@ int main()
 	TestBankUnloadRollbackPreservesBankObjVtableAndRefcount();
 	TestSlowPeer495FpsZeroUnderrunAndRecovery();
 	TestSlowPeerNoticeBrawlOnlineParity();
+	TestBgmSingleSlotSwitchRollbackAndPostMatchAba();
 
 	// Verify all required deep-path REACHED() counters fired
 	const char* requiredTags[] = {
@@ -3767,6 +3965,11 @@ int main()
 		"slow_notice_single_hitch_resets_streak",
 		"slow_notice_network_jitter_zero_pc_blame",
 		"slow_notice_legacy_fallback_and_reset",
+		"bgm_single_slot_play_immediate_stop",
+		"bgm_stream_play_rollback_f_to_f_plus_1",
+		"bgm_post_match_aba_pause_excluded_and_pin_held",
+		"bgm_post_match_aba_replaced_stream_skipped",
+		"bgm_post_match_pinch_stream_stopped_and_unpinned",
 	};
 	for (const char* tag : requiredTags)
 	{

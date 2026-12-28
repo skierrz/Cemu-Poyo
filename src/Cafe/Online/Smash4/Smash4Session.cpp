@@ -3987,7 +3987,7 @@ namespace Smash4Online
 							g_rememberedKeyConfig = liveKc;
 							g_rememberedNameTag = liveTag;
 						}
-						else
+						else if (!g_hasCssSetNameTagIdxHook.load(std::memory_order_acquire))
 						{
 							g_rememberedNameTagIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
 							g_hasRememberedKeyConfig = false;
@@ -6097,6 +6097,9 @@ namespace Smash4Online
 					g_unpausedTickCount = 0;
 					g_pendingReturnToCss = false;
 				}
+				g_onSimStartReached.store(false, std::memory_order_release);
+				g_preFrame0StageUpdateTicks.store(0u, std::memory_order_release);
+				g_mainLoopStepClampLogCount.store(0u, std::memory_order_release);
 				{
 					uint8_t launchHumanMask = 0u;
 					for (uint32_t s = 0u; s < 8u; ++s)
@@ -6178,9 +6181,11 @@ namespace Smash4Online
 			bool preMatchReady = true;
 			if (startNet && !Rollback::IsNetConnected())
 			{
+				preMatchReady = false;
 				uint64_t waitMs = 0u;
 				auto st = Rollback::PollPreMatchAsync(&waitMs);
-				if (st == Rollback::PreMatchConnectState::Idle)
+				if (st == Rollback::PreMatchConnectState::Idle &&
+				    !g_abortingToCss.load(std::memory_order_acquire))
 				{
 					if (Rollback::StartPreMatchAsync(30000))
 						st = Rollback::PollPreMatchAsync(&waitMs);
@@ -6206,7 +6211,7 @@ namespace Smash4Online
 						    (allowPreMatchLras && g_pendingLrasAbort.load(std::memory_order_acquire)))
 						{
 							Rollback::CancelPreMatchAsync();
-							st = Rollback::PreMatchConnectState::Failed;
+							st = Rollback::PreMatchConnectState::Canceled;
 							break;
 						}
 						if (allowPreMatchLras)
@@ -6217,7 +6222,7 @@ namespace Smash4Online
 								if (++abortHoldTicks >= 15)
 								{
 									Rollback::CancelPreMatchAsync();
-									st = Rollback::PreMatchConnectState::Failed;
+									st = Rollback::PreMatchConnectState::Canceled;
 									break;
 								}
 							}
@@ -6232,15 +6237,16 @@ namespace Smash4Online
 					g_preMatchWaitingPeer.store(false, std::memory_order_release);
 					g_preMatchWaitElapsedMs.store(0u, std::memory_order_release);
 				}
-				if (st == Rollback::PreMatchConnectState::Failed)
+				// Fail-closed (#278/#280): ONLY PreMatchConnectState::Succeeded (and not aborting)
+				// may proceed to EngageGameplayMatchRollback(). Idle, Canceled, and Failed MUST NOT.
+				preMatchReady = !g_abortingToCss.load(std::memory_order_acquire) &&
+					Rollback::ShouldEngageGameplayAfterPreMatchWait(st, startNet, Rollback::IsNetConnected());
+				if (!preMatchReady && st == Rollback::PreMatchConnectState::Failed &&
+				    !g_abortingToCss.load(std::memory_order_acquire) &&
+				    !g_pendingLrasAbort.load(std::memory_order_acquire))
 				{
-					preMatchReady = false;
-					if (!g_abortingToCss.load(std::memory_order_acquire) &&
-					    !g_pendingLrasAbort.load(std::memory_order_acquire))
-					{
-						g_matchTelemetryPending.store(true, std::memory_order_release);
-						EmitPostMatchTelemetryOnce(/*preMatchTimedOut=*/true);
-					}
+					g_matchTelemetryPending.store(true, std::memory_order_release);
+					EmitPostMatchTelemetryOnce(/*preMatchTimedOut=*/true);
 				}
 			}
 			if (preMatchReady && Rollback::EngageGameplayMatchRollback(coreIndex, startNet))

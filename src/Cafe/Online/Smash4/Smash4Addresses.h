@@ -255,6 +255,13 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaBattleCtrlMatchEndBanner = 0x02FD77ECu;
 	constexpr uint32_t kVaStageManagerOnLoadComplete = 0x03164A38u;
 	constexpr uint32_t kVaStageManagerInitPostLoad = 0x03165510u;
+	constexpr uint32_t kVaStageManagerUpdateMainStage = 0x03164B80u;
+	constexpr uint32_t kVaBattleAppUpdateStageCallerLr = 0x02FF4EE0u;
+	constexpr uint32_t kVaMainLoopUpdateSteps = 0x1042B9A4u;
+	constexpr uint32_t kVaMainLoopFrameAccum = 0x1042B99Cu;
+	constexpr uint32_t kVaCssSetNameTagIdx = 0x028B70A0u;
+	constexpr uint32_t kVaPanelNametagRefreshStart = 0x028B7430u;
+	constexpr uint32_t kVaPanelNametagRefreshEnd = 0x028B7600u;
 	constexpr uint32_t kVaBattleCtrlMatchEndWait = 0x02FD7A34u;
 	constexpr uint32_t kVaDisplaySwapMgrPtr = 0x10423DCCu;
 	constexpr uint32_t kDisplaySwapDisableFlagOff = 0x2048u;
@@ -431,6 +438,7 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaBuildMatchFromCss = 0x02176C04u;
 	constexpr uint32_t kVaLaunchMelee = 0x0217721Cu;
 	constexpr uint32_t kVaAppState = 0x10488240u;
+	constexpr uint32_t kVaAppSecondarySlotTagTable = kVaAppState + 0xDBCu;
 	constexpr uint32_t kVaGlobalModeId = 0x104882A8u; // appState + 0x68; 0x01 = 4P Smash, 0x31 = Special, 0x32 (50) = 8P Smash
 	constexpr uint32_t kSmash4GlobalMode4P = 1u;
 	constexpr uint32_t kSmash4GlobalMode8P = 50u;

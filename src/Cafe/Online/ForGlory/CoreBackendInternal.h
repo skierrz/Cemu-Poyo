@@ -412,6 +412,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 		void RecordPeerMatchQualityLocked(float rttMs, float endJitterMs, float peakJitterMs) noexcept;
 		void ApplyAutoDelayIfReadyLocked(float rttMs, float jitterMs = 0.0f) noexcept;
 		void JoinAsyncConnectThread() noexcept;
+		void StopAsyncConnectForReconfigure() noexcept;
 		void ResetChecksumRing() noexcept;
 		void InvalidateChecksumsFrom(int32_t fromFrame) noexcept;
 		void FlushConfirmedChecksums(int32_t maxSafeFrame, uint64_t nowUs) noexcept;
@@ -754,6 +755,27 @@ namespace ForGloryOnline::CoreBackend::Detail
 	void ParseUserJsonFileLocked(bool force);
 	bool EnqueueRankedWindowCloseLeaveIfActiveLocked();
 
+	// Matches every terminal Ranked match status returned by accounts/common ranked.rs
+	// ("COMPLETE", "TERMINATED", "ABANDONED", "ORPHANED", "ERROR") plus legacy aliases.
+	inline constexpr bool IsTerminalRankedReportStatus(std::string_view status) noexcept
+	{
+		return status == "COMPLETE" ||
+		       status == "TERMINATED" ||
+		       status == "ABANDONED" ||
+		       status == "ORPHANED" ||
+		       status == "ERROR" ||
+		       status == "SETTLED" ||
+		       status == "EXPIRED" ||
+		       status == "DISPUTED";
+	}
+
+	void HandleRankedReportResponse(const std::string& baseUrl,
+	                                const std::string& matchId,
+	                                const std::string& uid,
+	                                const std::string& playKey,
+	                                const std::vector<std::pair<std::string, std::string>>& getHeaders,
+	                                const smash4_online::HttpPostResponse& resp);
+
 	// Resolve game-status.json room.players count cleanly without upward-only max clamping:
 	// - When an authoritative RoomRoster snapshot is active, trust occupiedSlots directly
 	//   (unless a strictly newer RoomReply already reported a lower count before delayed RoomRoster arrives).
@@ -833,6 +855,19 @@ namespace ForGloryOnline::CoreBackend::Detail
 		int localSlot,
 		int numPlayers,
 		wiiunet::RelayPolicy policy) noexcept;
+	// Pre-opened TTL=2 router timestamp freshness window (1.5s): if S4MS/S4CP/S4SS elapsed
+	// longer than 1.5s since MatchFound's opener, clear stale preOpenedRouterUs so WiiuNet
+	// fires a fresh TTL=2 router opener right before the rollback handshake (#278/#280).
+	inline constexpr uint64_t kPreOpenedRouterFreshMaxUs = 1'500'000ull;
+	inline constexpr bool ShouldRefreshPreOpenedRouterUs(uint64_t preOpenedUs, uint64_t nowUs) noexcept
+	{
+		if (preOpenedUs == 0u)
+			return true;
+		if (nowUs < preOpenedUs)
+			return true;
+		return (nowUs - preOpenedUs) >= kPreOpenedRouterFreshMaxUs;
+	}
+
 	void ClosePersistentPreMatchRelay(bool sendDisconnectBurst = false,
 	                                  uint32_t matchId = 0u,
 	                                  int localSlot = 0) noexcept;

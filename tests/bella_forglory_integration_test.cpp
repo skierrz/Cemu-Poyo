@@ -4394,12 +4394,14 @@ namespace
 		BFG_CHECK(!Smash4Online::ShouldReplayStageOnDesync(true, false, true, 0u, true, 0u));  // Free-Play Room w/ StageSetup -> CSS (0.3.18 P0-1)
 		BFG_CHECK(!Smash4Online::ShouldReplayStageOnDesync(true, true, false, 0u, true, 3u));  // Max retries hit -> stop
 
-		// 23e. Room Guest S4CP character-pick negotiation.
+		// 23e. Room Guest S4CP character-pick negotiation (2P-4P supported per #296; 5P+ excluded).
 		BFG_CHECK(Smash4Online::ResolveRoomCharPickNegotiation(true, 2u, true, false, true));
 		BFG_CHECK(Smash4Online::ResolveRoomCharPickNegotiation(true, 2u, false, true, true));
 		BFG_CHECK(!Smash4Online::ResolveRoomCharPickNegotiation(true, 2u, false, false, true));
 		BFG_CHECK(!Smash4Online::ResolveRoomCharPickNegotiation(true, 2u, true, false, false));
-		BFG_CHECK(!Smash4Online::ResolveRoomCharPickNegotiation(true, 4u, true, false, true));
+		BFG_CHECK(Smash4Online::ResolveRoomCharPickNegotiation(true, 3u, false, true, true));
+		BFG_CHECK(Smash4Online::ResolveRoomCharPickNegotiation(true, 4u, true, false, true));
+		BFG_CHECK(!Smash4Online::ResolveRoomCharPickNegotiation(true, 5u, true, false, true));
 		BFG_CHECK(!Smash4Online::ResolveRoomCharPickNegotiation(false, 2u, true, false, true));
 
 		// 23f. Real loopback mock-MM E2E for 4P FFA room safety, shared MM->gameplay port reuse,
@@ -14537,6 +14539,293 @@ namespace
 
 		std::printf("  [PASS] Suite 62: v0.3.21 Match Offline 3f + Env Fix, 60f Rolling RB Window & GC L/R/Z Glyphs\n");
 	}
+
+	// Suite 63: v0.3.22 P0 Fixes:
+	//   - Ranked client terminal statuses ("COMPLETE"/"TERMINATED"/"ORPHANED"/"ERROR"/"ABANDONED"),
+	//     atomic RankedOnPeerGone latch, and CSS-return g_rankedMatchId clear (#269/#279)
+	//   - Animal Crossing Stage 29/30 pre-Frame-0 StageManager::updateMainStage tick gate (#273/#275)
+	//   - Mii Fighter symmetric LocalCssBlock+0x40 slot, S4RM->S4MP custom size decode order,
+	//     MainLoop stepCount==1 pin, and Frame-0 MatchFrameCounter canonicalization (#291/#284/#281/#298)
+	void TestV0322RankedClientAcPrngAndMiiFixes()
+	{
+		namespace Detail = ForGloryOnline::CoreBackend::Detail;
+
+		// 63a. Ranked terminal report statuses (real accounts/common statuses + legacy aliases)
+		for (const char* s : { "COMPLETE", "TERMINATED", "ABANDONED", "ORPHANED", "ERROR", "SETTLED", "EXPIRED", "DISPUTED" })
+			BFG_CHECK(Detail::IsTerminalRankedReportStatus(s));
+		for (const char* s : { "", "PENDING", "ASSIGNED", "IN_PROGRESS", "ACTIVE" })
+			BFG_CHECK(!Detail::IsTerminalRankedReportStatus(s));
+
+		// 63b. HandleRankedReportResponse on real server statuses ("COMPLETE", "TERMINATED", "ORPHANED", "ERROR")
+		//      sets BOTH g_rankedSetOver=true & g_rankedAbortReported=true and suppresses window-close report-leave!
+		{
+			const fs::path tmpDir = fs::temp_directory_path() / "forglory_v0322_ranked_p0_test";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+			{
+				std::ofstream ofs(tmpDir / "user.json");
+				ofs << R"({"uid":"u-v0322-ranked","playKey":"pk-v0322-ranked","connectCode":"RNK#322","displayName":"Ranker"})";
+			}
+			_putenv_s("FORGLORY_DISABLE_CHAT", "1");
+
+			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43122u, "http://127.0.0.1:1");
+			BrawlOnlineCore::MatchHandover rho{};
+			rho.mode = BrawlOnlineCore::SearchMode::Ranked;
+			rho.localSlot = 0;
+
+			for (const char* status : { "COMPLETE", "TERMINATED", "ORPHANED", "ERROR", "ABANDONED" })
+			{
+				rho.matchId = std::string("rm-v0322-status-") + status;
+				ForGloryOnline::CoreBackend::RankedOnSessionStart(rho);
+				smash4_online::HttpPostResponse resp{};
+				resp.transport_ok = true;
+				resp.http_status = 200;
+				resp.body = std::string(R"({"status":")") + status + R"("})";
+				Detail::HandleRankedReportResponse("http://127.0.0.1:1", rho.matchId, "u-v0322-ranked", "pk-v0322-ranked", {}, resp);
+				{
+					std::lock_guard lk(Detail::g_mtx);
+					BFG_CHECK(Detail::g_rankedSetOver);
+					BFG_CHECK(Detail::g_rankedAbortReported);
+					BFG_CHECK(!Detail::EnqueueRankedWindowCloseLeaveIfActiveLocked());
+				}
+			}
+
+			// 63c. RankedOnPeerGone atomically guards & sets BOTH g_rankedSetOver and g_rankedAbortReported,
+			//      suppressing subsequent window-close report-leave even if HTTP never returns terminal status.
+			rho.matchId = "rm-v0322-peergone-001";
+			ForGloryOnline::CoreBackend::RankedOnSessionStart(rho);
+			ForGloryOnline::CoreBackend::RankedOnPeerGone(false);
+			{
+				std::lock_guard lk(Detail::g_mtx);
+				BFG_CHECK(Detail::g_rankedSetOver);
+				BFG_CHECK(Detail::g_rankedAbortReported);
+				BFG_CHECK(!Detail::EnqueueRankedWindowCloseLeaveIfActiveLocked());
+			}
+
+			// 63d. NotifyMatchSessionEnded (terminal return to CSS) clears g_rankedMatchId so closing
+			//      Cemu later on CSS can NEVER fire a stale penalized report-leave!
+			rho.matchId = "rm-v0322-cssreturn-002";
+			ForGloryOnline::CoreBackend::RankedOnSessionStart(rho);
+			ForGloryOnline::CoreBackend::NotifyMatchSessionEnded();
+			{
+				std::lock_guard lk(Detail::g_mtx);
+				BFG_CHECK(Detail::g_rankedMatchId.empty());
+				BFG_CHECK(!Detail::EnqueueRankedWindowCloseLeaveIfActiveLocked());
+			}
+
+			ForGloryOnline::CoreBackend::Shutdown();
+			_putenv_s("FORGLORY_DISABLE_CHAT", "");
+			fs::remove_all(tmpDir, ec);
+		}
+
+		// 63e. Animal Crossing Stage 29/30 pre-Frame-0 StageManager::updateMainStage tick gate:
+		//      locks LaunchingMatch (net/replay) to EXACTLY 12 ticks from BattleApp::update!
+		{
+			uint32_t stageTicks = 0u;
+			for (uint32_t i = 0u; i < Smash4Online::kCanonicalPreFrame0StageUpdateTicks; ++i)
+			{
+				BFG_CHECK(Smash4Online::EvaluatePreFrame0StageTickGate(true, true, true, stageTicks));
+				BFG_CHECK(stageTicks == i + 1u);
+			}
+			// Excess pre-Frame-0 ticks 13..20 MUST be suppressed so AC timers never drift!
+			for (uint32_t i = 0u; i < 8u; ++i)
+			{
+				BFG_CHECK(!Smash4Online::EvaluatePreFrame0StageTickGate(true, true, true, stageTicks));
+				BFG_CHECK(stageTicks == Smash4Online::kCanonicalPreFrame0StageUpdateTicks);
+			}
+			// Outside LaunchingMatch (InMatchRollback) or non-net local warmup: always runs!
+			BFG_CHECK(Smash4Online::EvaluatePreFrame0StageTickGate(false, true, true, stageTicks));
+			BFG_CHECK(Smash4Online::EvaluatePreFrame0StageTickGate(true, false, true, stageTicks));
+			BFG_CHECK(Smash4Online::EvaluatePreFrame0StageTickGate(true, true, false, stageTicks));
+		}
+
+		// 63f. Mii Fighter Desync fixes:
+		//      (1) Symmetric LocalCssBlock[slot]+0x40 before BuildMatchFromCSS in online matches
+		//      (2) S4RM -> S4MP custom Mii size ordering (clamped vs preserved on re-decode)
+		//      (3) MainLoop stepCount==1 pin & MatchFrameCounter canonicalization (17 -> 18+simFrame)
+		{
+			// (1) Symmetric pre-BuildMatchFromCSS Mii SaveData slot across P0 (local) & P1 (remote):
+			for (uint8_t fid : { uint8_t{1u}, uint8_t{2u}, uint8_t{3u} })
+			{
+				const uint32_t p0Net = Smash4Online::ResolvePreBuildCssMiiSaveSlot(
+					fid, /*isNetSession=*/true, /*isLocalSlot=*/true,
+					[]() noexcept { return 14u; }, []() noexcept { return 0xFFFFFFFFu; });
+				const uint32_t p1Net = Smash4Online::ResolvePreBuildCssMiiSaveSlot(
+					fid, /*isNetSession=*/true, /*isLocalSlot=*/false,
+					[]() noexcept { return 14u; }, []() noexcept { return 0xFFFFFFFFu; });
+				BFG_CHECK(p0Net == static_cast<uint32_t>(fid - 1u));
+				BFG_CHECK(p0Net == p1Net);
+
+				// Local offline/Waiting Room still preserves SaveData slot 14 for local player!
+				const uint32_t p0Local = Smash4Online::ResolvePreBuildCssMiiSaveSlot(
+					fid, /*isNetSession=*/false, /*isLocalSlot=*/true,
+					[]() noexcept { return 14u; }, []() noexcept { return 0u; });
+				BFG_CHECK(p0Local == 14u);
+			}
+
+			// (2) S4RM -> S4MP custom Mii size ordering:
+			smash4_online::CustomMiiSyncRecord srcMii{};
+			BFG_CHECK(smash4_online::build_default_custom_mii_sync_record(0u, srcMii));
+			srcMii.flags |= smash4_online::kMiiSyncFlagCustomSize;
+			BFG_CHECK(smash4_online::apply_mii_size_to_store_data(
+				srcMii.ffl_store_data.data(), srcMii.ffl_store_data.size(), 96u, 28u));
+			std::vector<uint8_t> s4m2Wire;
+			BFG_CHECK(smash4_online::encode_custom_mii_sync_wire(srcMii, s4m2Wire, /*allow_custom_size=*/true));
+
+			// Decode before S4RM (default allowCustomMiiSize=false) clamps to 64x64;
+			// re-decode after S4RM enables allowCustomMiiSize=true restores exact 96x28!
+			smash4_online::CustomMiiSyncRecord decBeforeS4rm{};
+			BFG_CHECK(smash4_online::decode_custom_mii_sync_wire(s4m2Wire.data(), s4m2Wire.size(), decBeforeS4rm, false));
+			BFG_CHECK(decBeforeS4rm.height() == 64u && decBeforeS4rm.weight() == 64u);
+
+			smash4_online::CustomMiiSyncRecord decAfterS4rm{};
+			BFG_CHECK(smash4_online::decode_custom_mii_sync_wire(s4m2Wire.data(), s4m2Wire.size(), decAfterS4rm, true));
+			BFG_CHECK(decAfterS4rm.height() == 96u && decAfterS4rm.weight() == 28u);
+
+			// (3) MainLoop stepCount==1 pin & MatchFrameCounter canonicalization:
+			BFG_CHECK(Smash4Online::ShouldPinMainLoopUpdateStepsToOne(Smash4Online::State::InMatchRollback, false, false));
+			BFG_CHECK(Smash4Online::ShouldPinMainLoopUpdateStepsToOne(Smash4Online::State::LaunchingMatch, true, true));
+			BFG_CHECK(!Smash4Online::ShouldPinMainLoopUpdateStepsToOne(Smash4Online::State::LaunchingMatch, false, true));
+			BFG_CHECK(!Smash4Online::ShouldPinMainLoopUpdateStepsToOne(Smash4Online::State::LocalCssIdle, true, true));
+
+			std::array<uint8_t, 40> timerBuf{};
+			Smash4Online::CanonicalizeMatchFrameTimerBuffer(timerBuf.data());
+			const uint32_t mf0 =
+				(static_cast<uint32_t>(timerBuf[0x14u]) << 24u) |
+				(static_cast<uint32_t>(timerBuf[0x15u]) << 16u) |
+				(static_cast<uint32_t>(timerBuf[0x16u]) << 8u) |
+				static_cast<uint32_t>(timerBuf[0x17u]);
+			BFG_CHECK(mf0 == Smash4Online::kCanonicalMatchFrameAtUnpaused12);
+			// After Frame 0..30 execute 1:1 with MainLoop stepCount==1: MatchFrameCounter == 18 + simFrame!
+			BFG_CHECK(mf0 + 1u + 30u == 48u);
+			BFG_CHECK(mf0 + 1u + 90u == 108u);
+			BFG_CHECK(mf0 + 1u + 180u == 198u);
+		}
+
+		std::printf("  [PASS] Suite 63: v0.3.22 Ranked Client Status/Leave, AC Stage PRNG Tick Lock & Mii Desync Fixes\n");
+	}
+
+	void TestV0322Wave2RoomCharPickPreMatchCancelAndStockCache()
+	{
+		// ---- 1. #296: 3P/4P Room S4CP negotiation & multi-peer lock mask ----
+		{
+			// 2P, 3P, and 4P Rooms with all capable peers MUST enter S4CP when any member lacks a pick
+			// (red before fix: playerCount==3 and playerCount==4 returned false and forced Mario!).
+			BFG_CHECK(Smash4Online::ResolveRoomCharPickNegotiation(true, 2u, true, false, true));
+			BFG_CHECK(Smash4Online::ResolveRoomCharPickNegotiation(true, 3u, false, true, true));
+			BFG_CHECK(Smash4Online::ResolveRoomCharPickNegotiation(true, 4u, true, false, true));
+			BFG_CHECK(Smash4Online::ResolveRoomCharPickNegotiation(true, 4u, false, true, true));
+			// 5P+, non-room, nobody needs pick, or legacy peer incapable -> stay false.
+			BFG_CHECK(!Smash4Online::ResolveRoomCharPickNegotiation(true, 5u, true, false, true));
+			BFG_CHECK(!Smash4Online::ResolveRoomCharPickNegotiation(false, 4u, true, false, true));
+			BFG_CHECK(!Smash4Online::ResolveRoomCharPickNegotiation(true, 4u, false, false, true));
+			BFG_CHECK(!Smash4Online::ResolveRoomCharPickNegotiation(true, 4u, true, false, false));
+
+			// 4P Room (local slot 0 -> expected peer mask 0x0E = slots 1,2,3):
+			// MUST NOT consider all peers locked until ALL 3 remote peers lock!
+			constexpr uint8_t kExpected4p = (1u << 1u) | (1u << 2u) | (1u << 3u);
+			BFG_CHECK(!Smash4Online::AreAllExpectedS4cpPeersLocked(kExpected4p, 0u));
+			BFG_CHECK(!Smash4Online::AreAllExpectedS4cpPeersLocked(kExpected4p, static_cast<uint8_t>(1u << 1u)));
+			BFG_CHECK(!Smash4Online::AreAllExpectedS4cpPeersLocked(kExpected4p, static_cast<uint8_t>((1u << 1u) | (1u << 2u))));
+			BFG_CHECK(Smash4Online::AreAllExpectedS4cpPeersLocked(kExpected4p, kExpected4p));
+			BFG_CHECK(!Smash4Online::AreAllExpectedS4cpPeersLocked(0u, 0u));
+		}
+
+		// ---- 2. #278/#280: PreMatchConnectState::Canceled fail-closed gate & stale NAT opener refresh ----
+		{
+			using St = Rollback::PreMatchConnectState;
+			// Fail-closed: ONLY Succeeded may engage gameplay rollback when startNet && !alreadyConnected.
+			// (Red before fix: Idle and Canceled fell through because Smash4Session only checked st == Failed!)
+			BFG_CHECK(!Rollback::ShouldEngageGameplayAfterPreMatchWait(St::Idle, true, false));
+			BFG_CHECK(!Rollback::ShouldEngageGameplayAfterPreMatchWait(St::Connecting, true, false));
+			BFG_CHECK(!Rollback::ShouldEngageGameplayAfterPreMatchWait(St::Failed, true, false));
+			BFG_CHECK(!Rollback::ShouldEngageGameplayAfterPreMatchWait(St::Canceled, true, false));
+			BFG_CHECK(Rollback::ShouldEngageGameplayAfterPreMatchWait(St::Succeeded, true, false));
+			// Local match or already-connected session still allowed.
+			BFG_CHECK(Rollback::ShouldEngageGameplayAfterPreMatchWait(St::Idle, false, false));
+			BFG_CHECK(Rollback::ShouldEngageGameplayAfterPreMatchWait(St::Canceled, false, false));
+			BFG_CHECK(Rollback::ShouldEngageGameplayAfterPreMatchWait(St::Idle, true, true));
+
+			// Real WiiuNetCoreTransport state transitions:
+			// CancelPreMatchAsync() MUST report Canceled (NOT Idle!), and ConfigureFromPlan()
+			// MUST reset back to Idle cleanly for the next match.
+			ForGloryOnline::CoreBackend::Detail::WiiuNetCoreTransport transport;
+			BFG_CHECK(transport.PollPreMatchAsync() == St::Idle);
+			transport.CancelPreMatchAsync();
+			BFG_CHECK(transport.PollPreMatchAsync() == St::Canceled);
+
+			smash4_online::MatchHandoverPlan plan{};
+			plan.match_id = 4201u;
+			plan.local_slot = 0u;
+			plan.num_players = 2u;
+			plan.input_delay = 2u;
+			plan.max_rollback = 8u;
+			smash4_online::HandoverPeerSpec p0{};
+			p0.slot = 0u;
+			p0.is_local = true;
+			p0.display_name = "Host";
+			smash4_online::HandoverPeerSpec p1{};
+			p1.slot = 1u;
+			p1.is_local = false;
+			p1.display_name = "Guest";
+			p1.direct_host = "127.0.0.1";
+			p1.direct_port = 41234u;
+			plan.peers.push_back(p0);
+			plan.peers.push_back(p1);
+			std::string cfgErr;
+			BFG_CHECK(transport.ConfigureFromPlan(plan, 0u, 12345ull, 0x03u, nullptr, &cfgErr));
+			BFG_CHECK(transport.PollPreMatchAsync() == St::Idle);
+
+			// Stale MatchFound TTL=2 router opener (>1.5s after S4MS/S4CP/S4SS) MUST be refreshed.
+			constexpr uint64_t kNowUs = 100'000'000ull;
+			BFG_CHECK(ForGloryOnline::CoreBackend::Detail::ShouldRefreshPreOpenedRouterUs(0u, kNowUs));
+			BFG_CHECK(!ForGloryOnline::CoreBackend::Detail::ShouldRefreshPreOpenedRouterUs(kNowUs - 500'000ull, kNowUs));
+			BFG_CHECK(ForGloryOnline::CoreBackend::Detail::ShouldRefreshPreOpenedRouterUs(
+				kNowUs - ForGloryOnline::CoreBackend::Detail::kPreOpenedRouterFreshMaxUs, kNowUs));
+			BFG_CHECK(ForGloryOnline::CoreBackend::Detail::ShouldRefreshPreOpenedRouterUs(kNowUs - 15'000'000ull, kNowUs));
+		}
+
+		// ---- 3. #277: Empty-mapping VPAD controller0.xml MUST NOT beat mapped KPAD controller1.xml ----
+		{
+			const auto resolved = Smash4Online::ResolveInitialLocalPadSource(
+				/*explicitlyChosen=*/false,
+				Smash4Online::LocalPadSource::Vpad,
+				/*currentGcPort=*/0u,
+				/*hasPhysGc=*/false,
+				/*firstPhysGcPort=*/0u,
+				/*hasConfiguredVpad0=*/false, // controller0.xml has <mappings /> empty!
+				/*hasConfiguredKpad0=*/true); // controller1.xml has mapped Pro Controller!
+			BFG_CHECK(resolved.source == Smash4Online::LocalPadSource::Kpad);
+		}
+
+		// ---- 4. #285: WUP/VFS stock cache directory resolution ----
+		{
+			const auto p1 = ForGloryOnline::Hygiene::ResolveGameAssetsStocksCacheDir(
+				"", "C:/Users/tester/AppData/Roaming/4Glory/online", "");
+			BFG_CHECK(p1.filename() == "stocks");
+			BFG_CHECK(p1.parent_path().filename() == "game-assets-cache");
+			BFG_CHECK(p1.parent_path().parent_path().filename() == "4Glory");
+
+			const auto p2 = ForGloryOnline::Hygiene::ResolveGameAssetsStocksCacheDir(
+				"", "", "C:/Users/tester/AppData/Roaming/4Glory/cemu-user");
+			BFG_CHECK(p2.filename() == "stocks");
+			BFG_CHECK(p2.parent_path().filename() == "game-assets-cache");
+			BFG_CHECK(p2.parent_path().parent_path().filename() == "4Glory");
+
+			// Standalone non-4Glory Cemu user dir MUST NOT write game-assets-cache anywhere.
+			const auto p3 = ForGloryOnline::Hygiene::ResolveGameAssetsStocksCacheDir(
+				"", "", "C:/StandaloneCemu/user");
+			BFG_CHECK(p3.empty());
+
+			const auto p4 = ForGloryOnline::Hygiene::ResolveGameAssetsStocksCacheDir(
+				"C:/Temp/custom-cache/", "C:/Users/tester/4Glory/online", "");
+			BFG_CHECK(p4.filename() == "stocks");
+			BFG_CHECK(p4.parent_path().filename() == "custom-cache");
+		}
+
+		std::printf("  [PASS] Suite 64: v0.3.22 Wave 2 4P Room S4CP, PreMatch Cancel/NAT Refresh, Empty VPAD & Stock Cache\n");
+	}
 } // namespace
 
 int main()
@@ -14726,10 +15015,16 @@ int main()
 		std::printf("[61/62] TestV0320ControllerPortRoutingMixedGcMaskAndKpadFixes...\n");
 		std::fflush(stdout);
 		TestV0320ControllerPortRoutingMixedGcMaskAndKpadFixes();
-		std::printf("[62/62] TestV0321MatchOffline3fRollingRb60fAndGcGlyphs...\n");
+		std::printf("[62/63] TestV0321MatchOffline3fRollingRb60fAndGcGlyphs...\n");
 		std::fflush(stdout);
 		TestV0321MatchOffline3fRollingRb60fAndGcGlyphs();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 62 SUITES PASSED\n");
+		std::printf("[63/64] TestV0322RankedClientAcPrngAndMiiFixes...\n");
+		std::fflush(stdout);
+		TestV0322RankedClientAcPrngAndMiiFixes();
+		std::printf("[64/64] TestV0322Wave2RoomCharPickPreMatchCancelAndStockCache...\n");
+		std::fflush(stdout);
+		TestV0322Wave2RoomCharPickPreMatchCancelAndStockCache();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 64 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

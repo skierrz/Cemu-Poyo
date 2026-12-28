@@ -378,6 +378,13 @@ namespace Smash4Online::Detail
 	std::atomic<uint8_t> g_activeLocalSource{ static_cast<uint8_t>(LocalPadSource::Vpad) };
 	std::atomic<uint32_t> g_activeLocalGcPort{ 0u };
 	std::atomic<bool> g_localSourceExplicitlyChosen{ false };
+	std::atomic<uint8_t> g_connectedPhysicalGcPortMask{ 0u };
+	std::atomic<uint8_t> g_activePhysicalGcInputMask{ 0u };
+	std::atomic<bool> g_onSimStartReached{ false };
+	std::atomic<uint32_t> g_preFrame0StageUpdateTicks{ 0u };
+	std::atomic<bool> g_hasStageUpdateMainHook{ false };
+	std::atomic<uint32_t> g_mainLoopStepClampLogCount{ 0u };
+	std::atomic<bool> g_hasCssSetNameTagIdxHook{ false };
 	std::atomic<uint32_t> g_lastPrimaryHoldCanonical{ 0u };
 	std::atomic<uint32_t> g_pendingCssSfx{ 0u };
 	PracticeCancelSfxCueQueue g_practiceCancelSfx{};
@@ -657,6 +664,9 @@ namespace Smash4Online::Detail
 	bool g_charPickActive = false;
 	bool g_charPickMyLocked = false;
 	bool g_charPickPeerLocked = false;
+	std::array<S4cpPeerSlotPick, 8> g_charPickPeerSlots{};
+	uint8_t g_charPickExpectedPeerMask = 0u;
+	uint8_t g_charPickLockedPeerMask = 0u;
 	int g_charPickWinnerSlot = -1; // -1 = Game 1 blind, >=0 = Game 2+ winner-first
 	uint8_t g_charPickPeerFighter = 0xFF;
 	uint8_t g_charPickPeerCostume = 0;

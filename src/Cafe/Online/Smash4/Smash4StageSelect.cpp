@@ -800,6 +800,10 @@ namespace Smash4Online::Detail
 				TransitionPhase(MatchLifecyclePhase::CssInteractive);
 				return;
 			}
+			// Adopt persistent pre-match relay / start fresh NAT punch immediately when S4SS
+			// completes (0ms unbind gap before BattleScene loads; #278/#280).
+			if (setup.startNetSession && !Rollback::IsNetConnected())
+				(void)Rollback::StartPreMatchAsync(30000);
 		}
 		RequestMatchLaunch(setup);
 	}

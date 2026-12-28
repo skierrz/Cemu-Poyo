@@ -1241,6 +1241,170 @@ namespace
 			CHECK(!vpadDev->rumble_active() && vpadDev->rumble_stop_count() == 1u);
 		}
 	}
+
+	// 17. v0.3.22: Dual-bound <api>GameCube</api> + physical WUP-028 source stability (#292/#293)
+	//     and Game 1 -> Game 2 CSS nametag/KeyConfig persistence (#45 RC 2A/2B/2C).
+	void TestV0322DualBoundGcSourceStabilityAndCssTagPersistence()
+	{
+		using namespace ForGloryOnline::Hygiene;
+
+		// 11a. GameCubeController UUID parsing ("0_0".."1_3" -> global ports 0..7)
+		uint32_t gp = 99u;
+		CHECK(TryParseGameCubeControllerUuid("0_0", gp) && gp == 0u);
+		CHECK(TryParseGameCubeControllerUuid("0_3", gp) && gp == 3u);
+		CHECK(TryParseGameCubeControllerUuid("1_0", gp) && gp == 4u);
+		CHECK(TryParseGameCubeControllerUuid("1_3", gp) && gp == 7u);
+		CHECK(!TryParseGameCubeControllerUuid("2_0", gp));
+		CHECK(!TryParseGameCubeControllerUuid("0_4", gp));
+		CHECK(!TryParseGameCubeControllerUuid("kb0", gp));
+		CHECK(!TryParseGameCubeControllerUuid("", gp));
+
+		// 11b. Dual-bound <api>GameCube</api> on KPAD/VPAD vs physical WUP-028 when
+		//      GameCubeAdapterMapControllers=false (exact #292/#293 tojisparlay setup):
+		//      pure <api>GameCube</api> profile overlapping active WUP-028 port 0 MUST suppress
+		//      duplicate inputs AND source switches across CSS -> SSS -> Launch -> InMatchRollback -> Game 2!
+		{
+			const auto dPure = EvaluateDualBoundGameCubeEmulatedPadPolicy(
+				/*gcAdapterMapControllers=*/false,
+				/*connectedPhysicalGcPortMask=*/0x01u,
+				/*activePhysicalGcInputMask=*/0x01u,
+				/*emulatedPadGcBackedPortMask=*/0x01u,
+				/*emulatedPadHasNonGcController=*/false);
+			CHECK(dPure.suppressInput && dPure.suppressSourceSwitch);
+
+			// Idle physical WUP-028 port 0 still connected: pure duplicate profile stays suppressed!
+			const auto dPureIdle = EvaluateDualBoundGameCubeEmulatedPadPolicy(false, 0x01u, 0x00u, 0x01u, false);
+			CHECK(dPureIdle.suppressInput && dPureIdle.suppressSourceSwitch);
+
+			// Hybrid profile (GameCube 0_0 + Keyboard): blocks source switch while physical GC is active,
+			// but allows Keyboard when physical GC is idle!
+			const auto dHybridActive = EvaluateDualBoundGameCubeEmulatedPadPolicy(false, 0x01u, 0x01u, 0x01u, true);
+			CHECK(!dHybridActive.suppressInput && dHybridActive.suppressSourceSwitch);
+			const auto dHybridIdle = EvaluateDualBoundGameCubeEmulatedPadPolicy(false, 0x01u, 0x00u, 0x01u, true);
+			CHECK(!dHybridIdle.suppressInput && !dHybridIdle.suppressSourceSwitch);
+
+			// When user explicitly enables GameCubeAdapterMapControllers=true: never suppress!
+			const auto dMappedMode = EvaluateDualBoundGameCubeEmulatedPadPolicy(true, 0x01u, 0x01u, 0x01u, false);
+			CHECK(!dMappedMode.suppressInput && !dMappedMode.suppressSourceSwitch);
+
+			// Non-overlapping port (physical port 0, emulated profile bound to port 1): never suppress!
+			const auto dDisjoint = EvaluateDualBoundGameCubeEmulatedPadPolicy(false, 0x01u, 0x01u, 0x02u, false);
+			CHECK(!dDisjoint.suppressInput && !dDisjoint.suppressSourceSwitch);
+		}
+
+		// 11c. RC 2B: WriteUtf16BeNameTagToEntry92 preserves 22B UTF-16BE tag at dst[0x44..0x59]
+		//      and RC 2A: ClearNonLocalCssSlotNameTag22 zeroes non-local slot +0x5C (22B).
+		{
+			std::array<uint8_t, 92> entry92{};
+			entry92.fill(0u);
+			WriteUtf16BeNameTagToEntry92(entry92.data(), "CLARK");
+			CHECK(entry92[0x44u] == 0x00u && entry92[0x45u] == 'C');
+			CHECK(entry92[0x46u] == 0x00u && entry92[0x47u] == 'L');
+			CHECK(entry92[0x48u] == 0x00u && entry92[0x49u] == 'A');
+			CHECK(entry92[0x4Au] == 0x00u && entry92[0x4Bu] == 'R');
+			CHECK(entry92[0x4Cu] == 0x00u && entry92[0x4Du] == 'K');
+			CHECK(entry92[0x4Eu] == 0x00u && entry92[0x4Fu] == 0x00u);
+
+			std::array<uint8_t, 0x80u> cssSlot{};
+			cssSlot.fill(0x5Au);
+			ClearNonLocalCssSlotNameTag22(cssSlot.data());
+			CHECK(cssSlot[0x5Bu] == 0x5Au);
+			for (size_t i = 0x5Cu; i < 0x5Cu + 22u; ++i)
+				CHECK(cssSlot[i] == 0x00u);
+			CHECK(cssSlot[0x5Cu + 22u] == 0x5Au);
+		}
+
+		// 11d. RC 2A: IsExplicitUserCssNameTagCall distinguishes panelNametag_refresh vs user pick!
+		CHECK(!IsExplicitUserCssNameTagCall(0x028B750Cu)); // panelNametag_refresh duplicate-tag wipe
+		CHECK(!IsExplicitUserCssNameTagCall(0x028B759Cu)); // panelNametag_refresh init wipe
+		CHECK(IsExplicitUserCssNameTagCall(0x028B7B2Cu));  // explicit user nametag menu selection
+
+		// 11e. RC 2C: IsCssNameTagTransitionPendingFlags covers postStrikeCharPickActive + popSssToCss,
+		//      Room settle frame at cssF==22 extends to 44 (never 0 settle frames), passive 120 with
+		//      allowPassiveNoNameClear=false re-restores instead of wiping, and lock-in preserves KeyConfig.
+		CHECK(IsCssNameTagTransitionPendingFlags(false, false, false, false, false, false, false, false, false, true, false));
+		CHECK(IsCssNameTagTransitionPendingFlags(false, false, false, false, false, false, false, false, false, false, true));
+		CHECK(!IsCssNameTagTransitionPendingFlags(false, false, false, false, false, false, false, false, false, false, false));
+
+		CHECK(ComputeEffectiveCssNameTagSettleFrame(kCssNameTagSettleFrame, 0u) == kCssNameTagSettleFrame);
+		CHECK(ComputeEffectiveCssNameTagSettleFrame(kCssNameTagSettleFrame, 22u) == 44u);
+
+		{
+			std::array<uint8_t, 60> kc{};
+			kc[0x00u] = 0x02u;
+			auto lookup = [&](uint8_t prefIdx, const std::string& expName,
+			                  uint8_t& outIdx, std::array<uint8_t, 60>& outKc, std::string& outName) noexcept -> bool {
+				if (prefIdx == 4u || expName == "SEB")
+				{
+					outIdx = 4u;
+					outKc = kc;
+					outName = "SEB";
+					return true;
+				}
+				return false;
+			};
+			RememberedNameTagState rem{};
+			rem.idx = 4u;
+			rem.hasKeyConfig = true;
+			rem.keyConfig = kc;
+			rem.nameTag = "SEB";
+			rem.restoredThisCssVisit = false;
+
+			// Room slot transition at cssF == 22 -> effSettle == 44: frame 22 MUST restore WITHOUT flipping settled!
+			const uint32_t roomSettle = ComputeEffectiveCssNameTagSettleFrame(kCssNameTagSettleFrame, 22u);
+			uint8_t liveIdx = kNoNameTagIdx;
+			CHECK(SyncCssNameTagFrame(liveIdx, 22u, rem, false, lookup, roomSettle, /*allowPassiveNoNameClear=*/false));
+			CHECK(liveIdx == 4u);
+			CHECK(!rem.restoredThisCssVisit);
+			CHECK(rem.hasKeyConfig && rem.nameTag == "SEB");
+
+			// Frame 44 settles; then a transient guest 120 on frame 45 with allowPassiveNoNameClear=false
+			// (when HookCssSetNameTagIdx owns explicit user clears) MUST re-restore, NEVER wipe!
+			liveIdx = kNoNameTagIdx;
+			CHECK(SyncCssNameTagFrame(liveIdx, 44u, rem, false, lookup, roomSettle, false));
+			CHECK(rem.restoredThisCssVisit);
+			liveIdx = kNoNameTagIdx;
+			CHECK(SyncCssNameTagFrame(liveIdx, 45u, rem, false, lookup, roomSettle, false));
+			CHECK(liveIdx == 4u && rem.hasKeyConfig && rem.nameTag == "SEB");
+		}
+
+		// Lock-in guard: un-restored CSS transition MUST NOT overwrite Game 1 valid KeyConfig with false.
+		CHECK(ShouldPreserveExistingSlotKeyConfigOnLockIn(false, true, false, false));
+		CHECK(ShouldPreserveExistingSlotKeyConfigOnLockIn(false, true, true, true));
+		CHECK(!ShouldPreserveExistingSlotKeyConfigOnLockIn(false, true, true, false));
+		CHECK(!ShouldPreserveExistingSlotKeyConfigOnLockIn(true, true, false, true));
+
+		// (5) #277: Live EmulatedController empty-mapping VPAD0 vs mapped ProController WPAD0:
+		//     controller0.xml with a connected device but 0 mappings MUST NOT claim hasVpad0=true
+		//     over a mapped controller1.xml ProController.
+		{
+			auto hasAnyMappedControl = [](const EmulatedController* ec) noexcept -> bool {
+				if (!ec || ec->get_controllers().empty())
+					return false;
+				const size_t maxId = ec->get_highest_mapping_id();
+				for (size_t m = 0u; m <= maxId; ++m)
+				{
+					if (ec->get_mapping_controller(static_cast<uint64>(m)) != nullptr)
+						return true;
+				}
+				return false;
+			};
+
+			auto emptyDev = std::make_shared<LiveMockController>(
+				InputAPI::DirectInput, "18460079", "Mayflash PC Mode", false);
+			VPADController emptyVpad(0);
+			emptyVpad.add_controller(emptyDev); // connected device, ZERO mappings!
+
+			auto xinputDev = std::make_shared<LiveMockController>(
+				InputAPI::XInput, "0", "XInput Controller 1", true);
+			ProController mappedPro(1);
+			mappedPro.add_controller(xinputDev);
+			mappedPro.set_mapping(ProController::kButtonId_A, xinputDev, 0);
+
+			CHECK(!hasAnyMappedControl(&emptyVpad));
+			CHECK(hasAnyMappedControl(&mappedPro));
+		}
+	}
 } // namespace
 
 int main()
@@ -1262,6 +1426,7 @@ int main()
 	TestHostileFloatStickSanitization();
 	TestEmptyMappingControllerFallback();
 	TestMappedHostRumbleRoutingAndSuppression();
+	TestV0322DualBoundGcSourceStabilityAndCssTagPersistence();
 
 	if (g_failures != 0)
 	{

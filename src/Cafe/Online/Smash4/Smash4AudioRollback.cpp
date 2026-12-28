@@ -266,7 +266,8 @@ namespace Smash4AudioRollback
 				return PoyoBridge::GuestHookAction::RunOriginal;
 			const StopAction action = g_core.EvaluateStopOrKeyOff(
 				memory_base, &MemValidCb, nullptr,
-				ctx.gpr[3], ctx.gpr[4], isKeyOff, isBankHandle, curThreadVa);
+				ctx.gpr[3], ctx.gpr[4], isKeyOff, isBankHandle, curThreadVa,
+				g_bgmDepth.Depth(curThreadVa) > 0);
 			if (action != StopAction::AllowImmediate)
 			{
 				ctx.gpr[3] = 0u;
@@ -303,7 +304,8 @@ namespace Smash4AudioRollback
 			if (V304::ShouldBypassStopHook(g_internalDepth.Depth(curThreadVa), g_bankUnloadDepth.Depth(curThreadVa)))
 				return PoyoBridge::GuestHookAction::RunOriginal;
 			const StopAction action = g_core.EvaluatePause(
-				memory_base, &MemValidCb, nullptr, ctx.gpr[3], ctx.gpr[4], curThreadVa);
+				memory_base, &MemValidCb, nullptr, ctx.gpr[3], ctx.gpr[4], curThreadVa,
+				g_bgmDepth.Depth(curThreadVa) > 0);
 			if (action != StopAction::AllowImmediate)
 			{
 				ctx.gpr[3] = 0u;
@@ -629,7 +631,10 @@ namespace Smash4AudioRollback
 			std::vector<PendingStopCmd> postCmds;
 			uint32_t postSessionGen = 0u;
 			if (g_core.TakePostMatchPendingStops(memory_base, &MemValidCb, nullptr, postCmds, postSessionGen))
+			{
 				InvokeGuestStops(ctx, postCmds, postSessionGen);
+				g_core.ReleasePostMatchStoppedCmdPins(memory_base, &MemValidCb, nullptr, postCmds);
+			}
 			std::vector<uint32_t> postBanks;
 			if (g_core.TakePostMatchPendingBankUnloads(postBanks))
 				InvokeGuestBankUnloads(ctx, postBanks);

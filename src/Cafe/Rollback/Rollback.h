@@ -147,7 +147,19 @@ namespace Rollback
 		Connecting = 1,
 		Succeeded = 2,
 		Failed = 3,
+		Canceled = 4,
 	};
+
+	// Fail-closed gate for engaging gameplay rollback after the async pre-match wait (#278/#280):
+	// when a net session is required and not yet connected, ONLY PreMatchConnectState::Succeeded
+	// authorizes EngageGameplayMatchRollback() - Idle, Canceled, Connecting, and Failed MUST NOT.
+	inline constexpr bool ShouldEngageGameplayAfterPreMatchWait(
+		PreMatchConnectState st, bool startNet, bool alreadyNetConnected) noexcept
+	{
+		if (!startNet || alreadyNetConnected)
+			return true;
+		return st == PreMatchConnectState::Succeeded;
+	}
 
 	bool StartPreMatchAsync(uint64_t timeoutMs = 30000);
 	PreMatchConnectState PollPreMatchAsync(uint64_t* elapsedMsOut = nullptr);

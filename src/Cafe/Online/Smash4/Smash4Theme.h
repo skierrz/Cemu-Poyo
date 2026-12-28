@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <vector>
 
 namespace Smash4Theme
 {
@@ -75,4 +76,10 @@ namespace Smash4Theme
 	void RegisterAtlasFonts(ImFontAtlas* atlas, void* fallbackTtfData, int fallbackTtfSize);
 	void StampAtlasPixels(ImFontAtlas* atlas, unsigned char* rgbaPixels, int atlasW, int atlasH);
 	void ClearAtlasRefs();
+
+	// Pure, bounded stock icon decoders / PNG encoder shared with background WUP VFS cache extraction (#285).
+	bool DecodeStockNutRgba(const uint8_t* data, size_t size,
+	                        uint32_t& outW, uint32_t& outH, std::vector<uint8_t>& outRgba);
+	bool EncodePngRgba(uint32_t w, uint32_t h, const uint8_t* rgba, size_t rgbaLen,
+	                   std::vector<uint8_t>& outPng);
 } // namespace Smash4Theme

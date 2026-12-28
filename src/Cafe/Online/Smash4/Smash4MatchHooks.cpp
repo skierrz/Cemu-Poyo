@@ -8,6 +8,8 @@
 #endif
 #include "Cafe/Online/Smash4/Smash4Theme.h"
 #include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h"
+#include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
+#include "config/CemuConfig.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
@@ -27,6 +29,69 @@ namespace Smash4Online::Detail
 			// local padSlot (VPAD=0 / KPAD=2 / GC=9+port), so keep raw unprojected SaveData KeyConfig.
 			SnapshotLocalKeyConfigAndNameTagForMatch(0, /*projectForNetplay=*/false, hasKcOut, kcOut, tagOut);
 			return true;
+		}
+
+		void LogPreFrame0PrngDiagnostic(const char* phaseTag) noexcept
+		{
+			uint8_t stageId = 0u;
+			{
+				std::lock_guard lk(g_mtx);
+				stageId = g_activeSetup.stageId;
+			}
+			const uint32_t lang = static_cast<uint32_t>(GetConfig().console_language.GetValue());
+			const int mc = coreinit::__CemuIsMulticoreMode() ? 1 : 0;
+			const uint32_t stageTicks = g_preFrame0StageUpdateTicks.load(std::memory_order_acquire);
+			const uint32_t s0a = memory_isAddressRangeAccessible(kVaMasterPrng + 0x00u, 4u) ? ReadBE32(kVaMasterPrng + 0x00u) : 0u;
+			const uint32_t s0b = memory_isAddressRangeAccessible(kVaMasterPrng + 0x04u, 4u) ? ReadBE32(kVaMasterPrng + 0x04u) : 0u;
+			const uint32_t s2a = memory_isAddressRangeAccessible(kVaMasterPrng + 0x20u, 4u) ? ReadBE32(kVaMasterPrng + 0x20u) : 0u;
+			const uint32_t s2b = memory_isAddressRangeAccessible(kVaMasterPrng + 0x24u, 4u) ? ReadBE32(kVaMasterPrng + 0x24u) : 0u;
+			const uint32_t mf = memory_isAddressRangeAccessible(kVaMatchFrameCounter, 4u) ? ReadBE32(kVaMatchFrameCounter) : 0u;
+			cemuLog_log(LogType::Force,
+				"[Smash4Online:PRNG] {} lang={} mc={} stage={} stageTicks={} s0={:08x}:{:08x} s2={:08x}:{:08x} mf={}",
+				phaseTag, lang, mc, static_cast<unsigned>(stageId), stageTicks, s0a, s0b, s2a, s2b, mf);
+		}
+
+		PoyoBridge::GuestHookAction RunMainLoopSeamOriginalWithStepPin(PoyoBridge::GuestHookContext& ctx) noexcept
+		{
+			const State st = g_state.load(std::memory_order_acquire);
+			const bool onSimStart = g_onSimStartReached.load(std::memory_order_acquire);
+			bool isNetOrReplay = (st == State::InMatchRollback);
+			if (!isNetOrReplay && st == State::LaunchingMatch && onSimStart)
+			{
+				if (Rollback::IsReplayPlaybackActive())
+				{
+					isNetOrReplay = true;
+				}
+				else
+				{
+					std::lock_guard lk(g_mtx);
+					isNetOrReplay = g_activeSetup.startNetSession;
+				}
+			}
+			if (!ShouldPinMainLoopUpdateStepsToOne(st, onSimStart, isNetOrReplay))
+				return PoyoBridge::GuestHookAction::RunOriginal;
+
+			PoyoBridge::CallOriginal(ctx);
+			if (IsGuestWritable(kVaMainLoopUpdateSteps, 4u))
+			{
+				const uint32_t rawSteps = ReadBE32(kVaMainLoopUpdateSteps);
+				if (rawSteps != 1u)
+				{
+					WriteBE32(kVaMainLoopUpdateSteps, 1u);
+					if (IsGuestWritable(kVaMainLoopFrameAccum, 4u))
+						WriteBE32(kVaMainLoopFrameAccum, 0u);
+					const uint32_t logIdx = g_mainLoopStepClampLogCount.fetch_add(1u, std::memory_order_acq_rel);
+					if (logIdx < 8u)
+					{
+						const uint32_t mf = memory_isAddressRangeAccessible(kVaMatchFrameCounter, 4u)
+							? ReadBE32(kVaMatchFrameCounter) : 0u;
+						cemuLog_log(LogType::Force,
+							"[Smash4Online] MainLoopSeam pinned updateSteps {} -> 1 (state={}, simFrame={}, matchFrame={})",
+							rawSteps, static_cast<unsigned>(st), Rollback::GetSimFrame(), mf);
+					}
+				}
+			}
+			return PoyoBridge::GuestHookAction::Return;
 		}
 	} // namespace
 
@@ -362,13 +427,13 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
-	PoyoBridge::GuestHookAction HookMainLoopSeam(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+	void HookMainLoopSeamPre(PoyoBridge::GuestHookContext& ctx) noexcept
 	{
 		DisarmMatchLaunchCurtainIfTimedOut();
 		Smash4AudioRollback::DrainPendingStops(ctx);
 		DrainAndPollNativePopup(ctx);
 		if (TryConsumePendingSceneReplace(ctx))
-			return PoyoBridge::GuestHookAction::RunOriginal;
+			return;
 
 		if (g_postStrikeCharPick.popSssToCss.exchange(false, std::memory_order_acq_rel))
 		{
@@ -379,7 +444,7 @@ namespace Smash4Online::Detail
 			}
 			BeginSssReturnToCssRetry();
 			PopStageSelectSceneToCssGuest(ctx, seqThis);
-			return PoyoBridge::GuestHookAction::RunOriginal;
+			return;
 		}
 
 		if (g_pendingEnterStageSelect.exchange(false, std::memory_order_acq_rel))
@@ -473,7 +538,7 @@ namespace Smash4Online::Detail
 				}
 				ctx.gpr[3] = savedR3;
 				ctx.gpr[4] = savedR4;
-				return PoyoBridge::GuestHookAction::RunOriginal;
+				return;
 			}
 		}
 
@@ -569,7 +634,7 @@ namespace Smash4Online::Detail
 					cemuLog_log(LogType::Force, "[Smash4Online] Popping CSS -> staging PracticeScene waiting room (fid={}, cid={}, padSlot={}, src={}, gcPort={}, seq=0x{:08x}, mgr=0x{:08x})",
 						static_cast<unsigned>(fid), static_cast<unsigned>(cid), static_cast<int>(practicePadSlot),
 						static_cast<unsigned>(activeSrc), activeGcPort, seqThis, seqMgr);
-					return PoyoBridge::GuestHookAction::RunOriginal;
+					return;
 				}
 				cemuLog_log(LogType::Force, "[Smash4Online] Cannot enter PracticeScene (seq=0x{:08x} mgr=0x{:08x} build={} qClr={} qPush={} rep={} push={} setName={}) - staying on CSS",
 					seqThis, seqMgr, g_hasBuildMatchFromCss ? 1 : 0, g_hasStateQueueClear ? 1 : 0,
@@ -637,21 +702,21 @@ namespace Smash4Online::Detail
 		}
 
 		if (!g_pendingForceLaunchGuest.load(std::memory_order_acquire)) [[likely]]
-			return PoyoBridge::GuestHookAction::RunOriginal;
+			return;
 
 		uint32_t sceneThis = 0;
 		MatchSetup setupCopy{};
 		{
 			std::lock_guard lk(g_mtx);
 			if (!g_pendingForceLaunchGuest.exchange(false, std::memory_order_acq_rel))
-				return PoyoBridge::GuestHookAction::RunOriginal;
+				return;
 			g_onCssLive = false;
 			BumpFilterSnapEpoch();
 			sceneThis = g_seqSceneThis;
 			setupCopy = g_activeSetup;
 		}
 		if (sceneThis < 0x10000000u)
-			return PoyoBridge::GuestHookAction::RunOriginal;
+			return;
 
 		const uint32_t seqMgr = memory_isAddressRangeAccessible(sceneThis, 4) ? ReadBE32(sceneThis) : 0u;
 		const bool seqMgrOk = (seqMgr >= 0x01000000u && memory_isAddressRangeAccessible(seqMgr, 0x15Cu));
@@ -705,7 +770,12 @@ namespace Smash4Online::Detail
 		}
 		ctx.gpr[3] = savedR3;
 		ctx.gpr[4] = savedR4;
-		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
+	PoyoBridge::GuestHookAction HookMainLoopSeam(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+	{
+		HookMainLoopSeamPre(ctx);
+		return RunMainLoopSeamOriginalWithStepPin(ctx);
 	}
 
 	PoyoBridge::GuestHookAction HookSeqUpdate(PoyoBridge::GuestHookContext& ctx, void*) noexcept
@@ -981,7 +1051,10 @@ namespace Smash4Online::Detail
 		// Stage::loadComplete (e.g. Village2/XVillage villager spectator selection & initial
 		// animation phases on Town & City and Smashville) so async load timing can never drift PRNG.
 		if (g_state.load(std::memory_order_acquire) == State::LaunchingMatch)
+		{
 			Smash4Online::ReseedMatchPrngNow();
+			LogPreFrame0PrngDiagnostic("StageOnLoadComplete");
+		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
@@ -990,11 +1063,40 @@ namespace Smash4Online::Detail
 		// Deterministic MasterPrng reseed right before StageManager::initPostLoad runs initial
 		// Stage::update(0.0f) before BattleScene::OnSimStart.
 		if (g_state.load(std::memory_order_acquire) == State::LaunchingMatch)
+		{
 			Smash4Online::ReseedMatchPrngNow();
+			LogPreFrame0PrngDiagnostic("StageInitPostLoad");
+		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
-	PoyoBridge::GuestHookAction HookOnSimStart(PoyoBridge::GuestHookContext&, void*) noexcept
+	PoyoBridge::GuestHookAction HookStageManagerUpdateMainStage(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+	{
+		// Lock pre-Frame-0 StageManager::updateMainStage (0x03164B80) tick count during
+		// LaunchingMatch (net/replay) to exactly kCanonicalPreFrame0StageUpdateTicks (12) so
+		// Village2/XVillage timers (Shabon/Balloon/Sub2/Villager) and moving-stage phases
+		// cannot drift across variable load/shader timings (#273/#275).
+		const uint32_t callerLr = ctx.lr ? *ctx.lr : 0u;
+		if (g_state.load(std::memory_order_acquire) == State::LaunchingMatch &&
+		    callerLr == kVaBattleAppUpdateStageCallerLr)
+		{
+			bool isNetOrReplay = Rollback::IsReplayPlaybackActive();
+			if (!isNetOrReplay)
+			{
+				std::lock_guard lk(g_mtx);
+				isNetOrReplay = g_activeSetup.startNetSession;
+			}
+			uint32_t ticks = g_preFrame0StageUpdateTicks.load(std::memory_order_acquire);
+			const bool allow = EvaluatePreFrame0StageTickGate(
+				true, isNetOrReplay, true, ticks, kCanonicalPreFrame0StageUpdateTicks);
+			g_preFrame0StageUpdateTicks.store(ticks, std::memory_order_release);
+			if (!allow)
+				return PoyoBridge::GuestHookAction::Return;
+		}
+		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
+	PoyoBridge::GuestHookAction HookOnSimStart(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		ClearMatchLaunchTransitionCurtain();
 		if (g_state.load(std::memory_order_acquire) != State::InMatchRollback)
@@ -1029,8 +1131,20 @@ namespace Smash4Online::Detail
 				if (!deferToUnpaused)
 					g_pendingOnSimStartEngage = true;
 			}
+			g_preFrame0StageUpdateTicks.store(0u, std::memory_order_release);
+			g_onSimStartReached.store(true, std::memory_order_release);
 			g_activeMatchPauseEnabled.store(pauseAllowed, std::memory_order_release);
+			// Pin *(BattleScene + 0x1E4) to canonical battleInitSeed so 0x02FF6A0C -> 0x02D87E00 ->
+			// MasterPrng::SeedAll(0x105759C0, *(BattleScene + 0x1E4)) never clobbers ReseedMatchPrngNow()
+			// with unseeded/per-machine state (#273/#275, 0322_ac_prng_desync_re.md Bug #1).
+			const uint32_t battleScenePtr = ctx.gpr[3];
+			if (battleScenePtr >= 0x10000000u && IsGuestWritable(battleScenePtr + 0x1E4u, 4u))
+			{
+				const uint64_t seed64 = g_activeMatchSeedAtomic.load(std::memory_order_acquire);
+				WriteBE32(battleScenePtr + 0x1E4u, ComputeCanonicalBattleInitSeed(seed64));
+			}
 			Smash4Online::ReseedMatchPrngNow();
+			LogPreFrame0PrngDiagnostic("OnSimStart");
 			// Start WiiuNet UDP hole-punch + SM4R relay + handshake + pre-match RTT/jitter probes
 			// asynchronously right when BattleScene begins loading so stage load overlaps connect!
 			if (startNetNow && !Rollback::IsNetConnected())
@@ -1919,13 +2033,16 @@ namespace Smash4Online::Detail
 						WriteU8(sbOther + 0x18u + 0x09u, static_cast<uint8_t>(s));
 						ClearNonMiiCssSlotCustomMoveFields(sbOther, oKind, oFid);
 					}
+					WriteLocalCssSlotNameTagUtf16Be(s, {});
+					if (IsGuestWritable(kVaAppSecondarySlotTagTable + static_cast<uint32_t>(s) * 4u, 4u))
+						WriteBE32(kVaAppSecondarySlotTagTable + static_cast<uint32_t>(s) * 4u, ForGloryOnline::Hygiene::kNoNameTagIdx);
 				}
 			}
 			else
 			{
 				// In 1v1 modes (Unranked/Ranked/Direct), always clear non-local slots 1..3 cleanly
-				// including custom-move fields (+0x38/+0x3C/+0x40) so neither stale P2 fighter cards
-				// nor the grey O equip_mc ring can survive Match -> CSS or SSS -> CSS transitions.
+				// including custom-move fields (+0x38/+0x3C/+0x40) and UTF-16BE nametag (+0x5C) so
+				// neither stale P2 fighter cards, equip_mc rings, nor duplicate-tag wipes survive.
 				for (int s = 1; s < 4; ++s)
 				{
 					const uint32_t sbOther = kVaCssSelectionBlock + static_cast<uint32_t>(s) * kCssSlotStride;
@@ -1941,6 +2058,9 @@ namespace Smash4Online::Detail
 						WriteU8(sbOther + 0x18u + 0x09u, static_cast<uint8_t>(s));
 						ClearNonMiiCssSlotCustomMoveFields(sbOther, 1u, 0xFFu);
 					}
+					WriteLocalCssSlotNameTagUtf16Be(s, {});
+					if (IsGuestWritable(kVaAppSecondarySlotTagTable + static_cast<uint32_t>(s) * 4u, 4u))
+						WriteBE32(kVaAppSecondarySlotTagTable + static_cast<uint32_t>(s) * 4u, ForGloryOnline::Hygiene::kNoNameTagIdx);
 				}
 				if (!stayPairedActive)
 					g_forceClear1v1P2Panel.store(true, std::memory_order_release);
@@ -2102,7 +2222,10 @@ namespace Smash4Online::Detail
 				{
 					++g_unpausedTickCount;
 					unpausedTick = g_unpausedTickCount;
-					if (g_unpausedTickCount >= targetTicks)
+					const bool stageTicksReady = testWarmup ||
+						!g_hasStageUpdateMainHook.load(std::memory_order_acquire) ||
+						g_preFrame0StageUpdateTicks.load(std::memory_order_acquire) >= kCanonicalPreFrame0StageUpdateTicks;
+					if (g_unpausedTickCount >= targetTicks && stageTicksReady)
 					{
 						g_pendingOnSimStartEngage = true;
 						shouldArmNet = true;
@@ -2113,9 +2236,89 @@ namespace Smash4Online::Detail
 			{
 				Smash4Online::ReseedMatchPrngNow();
 				Smash4Online::CanonicalizePreFrame0MatchTimers();
+				LogPreFrame0PrngDiagnostic("UnpausedArm");
 				cemuLog_log(LogType::Force, "[Smash4Online] Post-load MeleePause::State_Unpaused tick={} (0x{:08x}) at bootFrame={} loopTopDrained={} - arming Frame-0 Rollback!",
 					unpausedTick, meleePause, Rollback::GetBootSwapCount(), GX2::IsLoopTopDrained() ? 1 : 0);
 			}
+		}
+		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
+	// Hook retail CSS::setNameTagIdx (0x028B70A0) so explicit user "No Name" (0x78) selections
+	// (caller LR 0x028B7B2C) cleanly clear remembered nametag/KeyConfig, while automatic
+	// CSS::panelNametag_refresh init wipes (LR in [0x028B7430, 0x028B7600)) never wipe custom
+	// controls across Game 1 -> Game 2 transitions (#45 RC 2A).
+	PoyoBridge::GuestHookAction HookCssSetNameTagIdx(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+	{
+		if (!g_enabled.load(std::memory_order_relaxed) ||
+		    g_inPracticeQueue.load(std::memory_order_acquire))
+			return PoyoBridge::GuestHookAction::RunOriginal;
+		const uint32_t widgetPtr = ctx.gpr[3];
+		if (widgetPtr < 0x10000000u || !memory_isAddressRangeAccessible(widgetPtr + 0x18u, 1u))
+			return PoyoBridge::GuestHookAction::RunOriginal;
+		const int panelSlot = static_cast<int>(static_cast<int8_t>(ReadU8(widgetPtr + 0x18u)));
+		if (panelSlot < 0 || panelSlot >= 4)
+			return PoyoBridge::GuestHookAction::RunOriginal;
+
+		const State curState = g_state.load(std::memory_order_acquire);
+		if (!IsInteractiveCssNameTagState(curState))
+			return PoyoBridge::GuestHookAction::RunOriginal;
+
+		bool canHandle = false;
+		uint8_t remIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+		{
+			std::lock_guard lk(g_mtx);
+			const int localCssSlot = (g_inRoomSessionMode && g_lastRoomLocalSlot >= 0 && g_lastRoomLocalSlot < 4)
+				? g_lastRoomLocalSlot : 0;
+			canHandle = g_onlineCssSession && g_onCssLive && !g_testKeyConfigOverride && (panelSlot == localCssSlot);
+			remIdx = g_rememberedNameTagIdx;
+		}
+		if (!canHandle)
+			return PoyoBridge::GuestHookAction::RunOriginal;
+
+		const uint8_t reqTagIdx = static_cast<uint8_t>(ctx.gpr[4] & 0xFFu);
+		const uint32_t callerLr = ctx.lr ? *ctx.lr : 0u;
+		if (IsExplicitUserCssNameTagCall(callerLr))
+		{
+			if (reqTagIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx)
+			{
+				std::lock_guard lk(g_mtx);
+				if (g_onlineCssSession && g_onCssLive && !g_testKeyConfigOverride)
+				{
+					g_rememberedNameTagIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+					g_hasRememberedKeyConfig = false;
+					g_rememberedKeyConfig.fill(0);
+					g_rememberedNameTag.clear();
+					g_cssMsbtRefreshPending = true;
+				}
+				g_restoredNameTagThisCssVisit.store(true, std::memory_order_release);
+			}
+			else
+			{
+				uint8_t resolvedIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+				std::array<uint8_t, 60> liveKc{};
+				std::string liveTag;
+				if (LookupSaveDataNameTagEntry(reqTagIdx, std::string{}, resolvedIdx, liveKc, liveTag) &&
+				    resolvedIdx == reqTagIdx)
+				{
+					std::lock_guard lk(g_mtx);
+					if (g_onlineCssSession && g_onCssLive && !g_testKeyConfigOverride)
+					{
+						g_rememberedNameTagIdx = resolvedIdx;
+						g_hasRememberedKeyConfig = true;
+						g_rememberedKeyConfig = liveKc;
+						g_rememberedNameTag = liveTag;
+						g_cssMsbtRefreshPending = true;
+					}
+				}
+			}
+		}
+		else if (reqTagIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx &&
+		         remIdx < ForGloryOnline::Hygiene::kNoNameTagIdx)
+		{
+			// panelNametag_refresh init tried to wipe the local slot back to 0x78 ("No Name"):
+			// preserve remembered nametag index so retail CSS::setNameTagIdx commits our tag cleanly.
+			ctx.gpr[4] = remIdx;
 		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
@@ -2306,6 +2509,16 @@ namespace Smash4Online
 			PoyoBridge::RegisterGuestHook(kVaStageManagerOnLoadComplete, &HookStageManagerOnLoadComplete, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(kVaStageManagerInitPostLoad, { 0x7C0802A6u, 0x9421FFE0u, 0xDBE10010u, 0x13FFFCA0u }))
 			PoyoBridge::RegisterGuestHook(kVaStageManagerInitPostLoad, &HookStageManagerInitPostLoad, nullptr, true);
+		if (PoyoBridge::VerifyGuestSig4(kVaStageManagerUpdateMainStage, { 0x9421FFA8u, 0x93810008u, 0x7C0802A6u, 0xDBA10028u }))
+		{
+			PoyoBridge::RegisterGuestHook(kVaStageManagerUpdateMainStage, &HookStageManagerUpdateMainStage, nullptr, true);
+			g_hasStageUpdateMainHook.store(true, std::memory_order_release);
+		}
+		if (PoyoBridge::VerifyGuestSig4(kVaCssSetNameTagIdx, { 0x7C0802A6u, 0x9421FF78u, 0x93C10080u, 0x93E10084u }))
+		{
+			PoyoBridge::RegisterGuestHook(kVaCssSetNameTagIdx, &HookCssSetNameTagIdx, nullptr, true);
+			g_hasCssSetNameTagIdxHook.store(true, std::memory_order_release);
+		}
 		PoyoBridge::RegisterGuestHook(0x030B6B74u, &HookSetSlotKeyConfig, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(0x02A476FCu, { 0x7C0802A6u, 0x9421FFC8u, 0x93E10034u, 0x7C7F1B78u }))
 			PoyoBridge::RegisterGuestHook(0x02A476FCu, &HookPadDeviceMapperCheckAndRebindSlot, nullptr, true);

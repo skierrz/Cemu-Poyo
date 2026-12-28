@@ -326,15 +326,18 @@ namespace ForGloryOnline::CoreBackend
 			JoinAsyncConnectThread();
 			// Arm a fresh connect attempt generation synchronously BEFORE spawning
 			// m_asyncConnectThread so an immediate CancelPreMatchAsync() is preserved.
-			(void)m_adapter.BeginConnectAttempt();
+			const uint64_t attemptGen = m_adapter.BeginConnectAttempt();
 			m_asyncConnectStartMs.store(MonotonicNowMs(), std::memory_order_release);
 			m_asyncConnectState.store(Rollback::PreMatchConnectState::Connecting, std::memory_order_release);
 			std::lock_guard alk(m_asyncMtx);
-			m_asyncConnectThread = std::thread([this, timeoutMs]() {
+			m_asyncConnectThread = std::thread([this, timeoutMs, attemptGen]() {
 				const bool ok = ConnectPreMatch(timeoutMs);
-				m_asyncConnectState.store(
-					ok ? Rollback::PreMatchConnectState::Succeeded : Rollback::PreMatchConnectState::Failed,
-					std::memory_order_release);
+				const auto finalState = ok
+					? Rollback::PreMatchConnectState::Succeeded
+					: (m_adapter.IsAttemptCanceled(attemptGen)
+						? Rollback::PreMatchConnectState::Canceled
+						: Rollback::PreMatchConnectState::Failed);
+				m_asyncConnectState.store(finalState, std::memory_order_release);
 			});
 			return true;
 		}
@@ -353,6 +356,21 @@ namespace ForGloryOnline::CoreBackend
 			return st;
 		}
 
+		void WiiuNetCoreTransport::StopAsyncConnectForReconfigure() noexcept
+		{
+			if (m_asyncConnectState.load(std::memory_order_acquire) == Rollback::PreMatchConnectState::Connecting)
+			{
+				m_adapter.RequestStop();
+			}
+			JoinAsyncConnectThread();
+			// Preserve g_persistentPreMatchRelay intact across S4MS/S4CP/S4SS -> ConfigureFromHandover
+			// -> StartPreMatchAsync so we NEVER send a spurious kDisconnect burst or unbind ho.localPort
+			// between Stage Select and BattleScene (#278/#280). TakePersistentPreMatchRelay() cleanly
+			// adopts a matching relay or closes any genuinely mismatched relay without a disconnect burst.
+			m_asyncConnectState.store(Rollback::PreMatchConnectState::Idle, std::memory_order_release);
+			m_asyncConnectStartMs.store(0ull, std::memory_order_release);
+		}
+
 		void WiiuNetCoreTransport::CancelPreMatchAsync() noexcept
 		{
 			if (m_asyncConnectState.load(std::memory_order_acquire) == Rollback::PreMatchConnectState::Connecting)
@@ -362,7 +380,9 @@ namespace ForGloryOnline::CoreBackend
 			}
 			JoinAsyncConnectThread();
 			ClosePersistentPreMatchRelay(/*sendDisconnectBurst=*/true);
-			m_asyncConnectState.store(Rollback::PreMatchConnectState::Idle, std::memory_order_release);
+			// Transition explicitly to Canceled (NOT Idle!) so Smash4Session's pre-match wait loop
+			// can never treat a canceled async connect as preMatchReady=true and engage rollback (#280).
+			m_asyncConnectState.store(Rollback::PreMatchConnectState::Canceled, std::memory_order_release);
 			m_asyncConnectStartMs.store(0ull, std::memory_order_release);
 		}
 
@@ -397,7 +417,7 @@ namespace ForGloryOnline::CoreBackend
 		                                             GameplayPortReservation* portRes,
 		                                             std::string* errOut)
 		{
-			CancelPreMatchAsync();
+			StopAsyncConnectForReconfigure();
 			std::lock_guard lk(m_mtx);
 			m_portReservation = portRes;
 			m_cfg = Rollback::WiiuNetConfig{};
@@ -1209,6 +1229,74 @@ namespace ForGloryOnline::CoreBackend
 					cfgCopy.relayOnly, hasAnyDirect, hasRelayEp, cfgCopy.relayExpiryS, WallEpochNowSeconds());
 				cfgCopy.adoptedRelay = TakePersistentPreMatchRelay(
 					expectedMatchId, cfgCopy.localSlot, cfgCopy.numPlayers, expectedPol);
+				if (!cfgCopy.adoptedRelay && !cfgCopy.relayOnly)
+				{
+					// Refresh stale TTL=2 router opener state right before binding gameplay UDP (#278/#280):
+					// after 10-30s of S4MS/S4CP/S4SS, MatchFound's preOpenedRouterUs is stale and short-TTL
+					// NAT pinholes may have expired. Clearing stale preOpenedRouterUs ensures RelayClient
+					// fires fresh TTL=2 openers immediately; for pure direct-only sessions without a relay
+					// endpoint, emit a fresh TTL=2 opener burst on listenPort before m_adapter.Start binds it.
+					const uint64_t nowUs = wiiunet::udp::steady_now_us();
+					if (ShouldRefreshPreOpenedRouterUs(cfgCopy.preOpenedRouterUs, nowUs))
+					{
+						cfgCopy.preOpenedRouterUs = 0u;
+						if (!hasRelayEp && cfgCopy.listenPort != 0u && !NatTraversal::IsNatTraversalEnvDisabled())
+						{
+							wiiunet::udp::ensure_wsa();
+							wiiunet::udp::UdpSock punchSock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+							if (punchSock != wiiunet::udp::kBadSock)
+							{
+								sockaddr_in bindAddr{};
+								bindAddr.sin_family = AF_INET;
+								bindAddr.sin_addr.s_addr = htonl(INADDR_ANY);
+								bindAddr.sin_port = htons(cfgCopy.listenPort);
+								if (::bind(punchSock, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0)
+								{
+									size_t refreshed = 0u;
+									auto tryOpen = [&](const std::string& host, uint16_t port) {
+										if (host.empty() || port == 0u)
+											return;
+										const uint32_t ipBe = ParseIpv4BeString(host);
+										if (ipBe == 0u ||
+										    !wiiunet::is_valid_unicast_ipv4_addr(ipBe) ||
+										    wiiunet::is_loopback_ipv4_addr(ipBe) ||
+										    wiiunet::is_rfc1918_lan_ipv4_addr(ipBe))
+											return;
+										if (cfgCopy.mmObservedIpv4Be != 0u && ipBe == cfgCopy.mmObservedIpv4Be)
+											return;
+										sockaddr_in dst{};
+										dst.sin_family = AF_INET;
+										dst.sin_addr.s_addr = ipBe;
+										dst.sin_port = htons(port);
+										if (wiiunet::udp::send_ttl_router_opener(punchSock, dst, wiiunet::kRouterOpenerTtl))
+											++refreshed;
+									};
+									for (const auto& t : cfgCopy.relayPeerTargets)
+									{
+										if (t.slot != cfgCopy.localSlot)
+											tryOpen(t.external_host, t.external_port);
+									}
+									if (refreshed == 0u)
+									{
+										for (const auto& ep : cfgCopy.peers)
+										{
+											if (ep.slot != cfgCopy.localSlot)
+												tryOpen(ep.host, ep.port);
+										}
+									}
+									if (refreshed > 0u)
+									{
+										cfgCopy.preOpenedRouterUs = wiiunet::udp::steady_now_us();
+										EmitLog("[4GloryNet] Refreshed local router pinhole (TTL=2) on port " +
+											std::to_string(cfgCopy.listenPort) + " toward " +
+											std::to_string(refreshed) + " direct WAN peer(s)");
+									}
+								}
+								wiiunet::udp::close_sock(punchSock);
+							}
+						}
+					}
+				}
 			}
 			if (cfgCopy.peerFirstHoldback && !cfgCopy.relayOnly)
 			{

@@ -4276,6 +4276,10 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_ipcExpectedMinPlayers = 2u;
 		Detail::g_directAutoCreatePending = false;
 		Detail::g_activeDirectCode.clear();
+		// Terminal return to CSS: clear active Ranked matchId so closing Cemu later on CSS
+		// can never fire a stale penalized report-leave for an already-ended set (#269/#279).
+		// Keep g_rankedEndNotice and g_rankedRankInfo intact so CSS still renders the result.
+		Detail::g_rankedMatchId.clear();
 		if (Detail::g_initialized)
 		{
 			// Unmap the finished match's UDP port, reopen SM4M UDP on a fresh ephemeral port

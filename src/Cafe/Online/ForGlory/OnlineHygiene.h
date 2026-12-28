@@ -901,13 +901,216 @@ namespace ForGloryOnline::Hygiene
 	// - On steady-state frames after restore (restoredThisCssVisit == true), explicit user
 	//   selection of "No Name" (idx >= 120) cleanly clears remembered state, and selecting
 	//   any valid nametag (idx < 120) updates remembered idx/keyConfig/nameTag.
+	// Room slot transitions reset g_restoredNameTagThisCssVisit on cssF >= 22; compute
+	// settle frame relative to roomSlotTransitionFrame so Room re-entry gets a full settle
+	// window instead of expiring immediately on the transition frame.
+	inline constexpr uint32_t ComputeEffectiveCssNameTagSettleFrame(
+		uint32_t baseSettleFrame, uint32_t roomSlotTransitionFrame) noexcept
+	{
+		const uint32_t effBase = (baseSettleFrame < 2u) ? 2u : baseSettleFrame;
+		if (roomSlotTransitionFrame == 0u)
+			return effBase;
+		const uint64_t rel = static_cast<uint64_t>(roomSlotTransitionFrame) + static_cast<uint64_t>(effBase);
+		return (rel > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(rel);
+	}
+
+	inline constexpr bool IsCssNameTagTransitionPendingFlags(
+		bool pendingForceLaunch,
+		bool awaitingEnterState3,
+		bool awaitingPracticeLaunch,
+		bool inOnlineStageStrike,
+		bool hasPendingReplaceScene,
+		bool pendingLaunch,
+		bool pendingSaltyRunback,
+		bool pendingReenterSss,
+		bool pairedPendingCssEntry,
+		bool postStrikeCharPickActive,
+		bool postStrikePopSssToCss) noexcept
+	{
+		return pendingForceLaunch ||
+		       awaitingEnterState3 ||
+		       awaitingPracticeLaunch ||
+		       inOnlineStageStrike ||
+		       hasPendingReplaceScene ||
+		       pendingLaunch ||
+		       pendingSaltyRunback ||
+		       pendingReenterSss ||
+		       pairedPendingCssEntry ||
+		       postStrikeCharPickActive ||
+		       postStrikePopSssToCss;
+	}
+
+	// Parses GameCubeController uuid ("<adapter>_<port>", e.g. "0_0".."1_3") into global port 0..7.
+	inline constexpr bool TryParseGameCubeControllerUuid(std::string_view uuid, uint32_t& outGlobalPort) noexcept
+	{
+		outGlobalPort = 0u;
+		if (uuid.size() != 3u || uuid[1] != '_')
+			return false;
+		if (uuid[0] < '0' || uuid[0] > '1' || uuid[2] < '0' || uuid[2] > '3')
+			return false;
+		outGlobalPort = static_cast<uint32_t>(uuid[0] - '0') * 4u + static_cast<uint32_t>(uuid[2] - '0');
+		return true;
+	}
+
+	struct DualBoundGcPadDecision
+	{
+		bool suppressInput = false;
+		bool suppressSourceSwitch = false;
+	};
+
+	// Prevents an emulated KPAD/VPAD profile bound to <api>GameCube</api> on an active physical
+	// WUP-028 port from racing g_activeLocalSource against FilterGCAdapterPorts when
+	// GameCubeAdapterMapControllers=false (fixes #292/#293 random L/R swap & stick-range drop).
+	inline constexpr DualBoundGcPadDecision EvaluateDualBoundGameCubeEmulatedPadPolicy(
+		bool gcAdapterMapControllers,
+		uint8_t connectedPhysicalGcPortMask,
+		uint8_t activePhysicalGcInputMask,
+		uint8_t emulatedPadGcBackedPortMask,
+		bool emulatedPadHasNonGcController) noexcept
+	{
+		DualBoundGcPadDecision out{};
+		if (gcAdapterMapControllers)
+			return out;
+		const uint8_t overlapConnected = static_cast<uint8_t>(emulatedPadGcBackedPortMask & connectedPhysicalGcPortMask);
+		if (overlapConnected == 0u)
+			return out;
+		if (!emulatedPadHasNonGcController)
+		{
+			out.suppressInput = true;
+			out.suppressSourceSwitch = true;
+			return out;
+		}
+		if ((emulatedPadGcBackedPortMask & activePhysicalGcInputMask) != 0u)
+			out.suppressSourceSwitch = true;
+		return out;
+	}
+
+	// Writes up to 10 UTF-8 characters (UTF-16BE + NUL, 22 bytes) into entry92[0x44..0x59],
+	// which retail CSS::commitSlotEntry (0x0290ADA4) copies to LocalCssBlock[slot] + 0x5C.
+	inline void WriteUtf16BeNameTagToEntry92(uint8_t* dst92, std::string_view tagUtf8) noexcept
+	{
+		if (!dst92)
+			return;
+		uint8_t* dst = dst92 + 0x44u;
+		std::memset(dst, 0, 22u);
+		size_t outIdx = 0u;
+		size_t i = 0u;
+		while (i < tagUtf8.size() && outIdx < 10u)
+		{
+			const uint8_t c0 = static_cast<uint8_t>(tagUtf8[i]);
+			uint16_t cp = 0u;
+			if (c0 < 0x80u)
+			{
+				cp = c0;
+				i += 1u;
+			}
+			else if ((c0 & 0xE0u) == 0xC0u && i + 1u < tagUtf8.size())
+			{
+				cp = static_cast<uint16_t>(((c0 & 0x1Fu) << 6u) | (static_cast<uint8_t>(tagUtf8[i + 1u]) & 0x3Fu));
+				i += 2u;
+			}
+			else if ((c0 & 0xF0u) == 0xE0u && i + 2u < tagUtf8.size())
+			{
+				cp = static_cast<uint16_t>(((c0 & 0x0Fu) << 12u) |
+				                           ((static_cast<uint8_t>(tagUtf8[i + 1u]) & 0x3Fu) << 6u) |
+				                           (static_cast<uint8_t>(tagUtf8[i + 2u]) & 0x3Fu));
+				i += 3u;
+			}
+			else
+			{
+				i += 1u;
+				continue;
+			}
+			dst[outIdx * 2u + 0u] = static_cast<uint8_t>((cp >> 8u) & 0xFFu);
+			dst[outIdx * 2u + 1u] = static_cast<uint8_t>(cp & 0xFFu);
+			++outIdx;
+		}
+		dst[outIdx * 2u + 0u] = 0u;
+		dst[outIdx * 2u + 1u] = 0u;
+	}
+
+	// Zeroes the 22-byte UTF-16BE nametag at LocalCssBlock[other] + 0x5C so CSS::panelNametag_refresh
+	// (0x028B7204 isTagUniqueAcrossSlots) never false-trips a duplicate-tag wipe to 120 ("No Name").
+	inline void ClearNonLocalCssSlotNameTag22(uint8_t* slotBase) noexcept
+	{
+		if (!slotBase)
+			return;
+		std::memset(slotBase + 0x5Cu, 0, 22u);
+	}
+
+	// Distinguishes explicit user nametag menu selection (caller LR 0x028B7B2C) from
+	// CSS::panelNametag_refresh init / duplicate-tag wipe (LR inside [0x028B7430, 0x028B7600)).
+	inline constexpr bool IsExplicitUserCssNameTagCall(uint32_t callerLr) noexcept
+	{
+		return !(callerLr >= 0x028B7430u && callerLr < 0x028B7600u);
+	}
+
+	// Prevents an un-restored CSS transition lock-in from overwriting Game 1's valid KeyConfig
+	// on g_activeSetup.players[mySlot] with hasKeyConfig = false.
+	inline constexpr bool ShouldPreserveExistingSlotKeyConfigOnLockIn(
+		bool lockedHasKc,
+		bool existingHasKc,
+		bool restoredThisCssVisit,
+		bool transitionPending) noexcept
+	{
+		return !lockedHasKc && existingHasKc && (!restoredThisCssVisit || transitionPending);
+	}
+
+	// Resolves <userData>/game-assets-cache/stocks for WUP/VFS stock icon caching (#285):
+	//   1. Explicit FORGLORY_GAME_ASSETS_CACHE_DIR -> <dir>/stocks
+	//   2. FORGLORY_ONLINE_DIR (or SM4SHNET_ONLINE_DIR): if leaf == "online", <parent>/game-assets-cache/stocks,
+	//      otherwise <dir>/game-assets-cache/stocks
+	//   3. Cemu userDataPath: if leaf == "cemu-user", <parent>/game-assets-cache/stocks; else empty (standalone Cemu)
+	inline std::filesystem::path ResolveGameAssetsStocksCacheDir(
+		std::string_view explicitCacheDir,
+		std::string_view onlineDir,
+		std::string_view cemuUserDataDir)
+	{
+		auto asciiLowerEq = [](std::string_view a, std::string_view b) noexcept -> bool {
+			if (a.size() != b.size())
+				return false;
+			for (size_t i = 0u; i < a.size(); ++i)
+			{
+				const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] + ('a' - 'A')) : a[i];
+				const char cb = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] + ('a' - 'A')) : b[i];
+				if (ca != cb)
+					return false;
+			}
+			return true;
+		};
+		auto stripTrailingSep = [](std::string_view sv) noexcept -> std::string_view {
+			while (sv.size() > 1u && (sv.back() == '/' || sv.back() == '\\'))
+				sv.remove_suffix(1u);
+			return sv;
+		};
+		if (!explicitCacheDir.empty())
+			return std::filesystem::path(stripTrailingSep(explicitCacheDir)) / "stocks";
+		if (!onlineDir.empty())
+		{
+			const std::filesystem::path p(stripTrailingSep(onlineDir));
+			const std::string leaf = p.filename().string();
+			if (asciiLowerEq(leaf, "online") && p.has_parent_path())
+				return p.parent_path() / "game-assets-cache" / "stocks";
+			return p / "game-assets-cache" / "stocks";
+		}
+		if (!cemuUserDataDir.empty())
+		{
+			const std::filesystem::path p(stripTrailingSep(cemuUserDataDir));
+			const std::string leaf = p.filename().string();
+			if (asciiLowerEq(leaf, "cemu-user") && p.has_parent_path())
+				return p.parent_path() / "game-assets-cache" / "stocks";
+		}
+		return {};
+	}
+
 	template <typename LookupSaveDataFn>
 	inline bool SyncCssNameTagFrame(uint8_t& liveSlotTagIdxInOut,
 	                                uint32_t cssFrame,
 	                                RememberedNameTagState& rem,
 	                                bool testOverride,
 	                                LookupSaveDataFn&& lookupSaveData,
-	                                uint32_t settleFrame = 2u) noexcept
+	                                uint32_t settleFrame = 2u,
+	                                bool allowPassiveNoNameClear = true) noexcept
 	{
 		const uint32_t effSettleFrame = (settleFrame < 2u) ? 2u : settleFrame;
 		if (testOverride)
@@ -985,6 +1188,24 @@ namespace ForGloryOnline::Hygiene
 		// Steady-state live poll after 1-shot visit restore.
 		if (liveSlotTagIdxInOut >= kNoNameTagIdx)
 		{
+			if (!allowPassiveNoNameClear && rem.idx < kNoNameTagIdx)
+			{
+				// Retail CSS::setNameTagIdx (0x028B70A0) hook owns explicit user "No Name" clears.
+				// Re-restore remembered tag if a guest init/panel refresh transiently wrote 120.
+				uint8_t resolvedIdx = kNoNameTagIdx;
+				std::array<uint8_t, 60> kc{};
+				std::string resolvedName;
+				if (lookupSaveData(rem.idx, rem.nameTag, resolvedIdx, kc, resolvedName) && resolvedIdx < kNoNameTagIdx)
+				{
+					liveSlotTagIdxInOut = resolvedIdx;
+					rem.idx = resolvedIdx;
+					rem.hasKeyConfig = true;
+					rem.keyConfig = kc;
+					rem.nameTag = std::move(resolvedName);
+					return true;
+				}
+				return false;
+			}
 			rem.idx = kNoNameTagIdx;
 			rem.hasKeyConfig = false;
 			rem.keyConfig.fill(0);
@@ -1021,7 +1242,8 @@ namespace ForGloryOnline::Hygiene
 	                                                bool& hasKcOut,
 	                                                std::array<uint8_t, 60>& kcOut,
 	                                                std::string& tagOut,
-	                                                ReadLiveFn&& readLive) noexcept
+	                                                ReadLiveFn&& readLive,
+	                                                bool allowPassiveNoNameClear = true) noexcept
 	{
 		if (testOverride)
 		{
@@ -1045,7 +1267,7 @@ namespace ForGloryOnline::Hygiene
 					rem.keyConfig = liveKc;
 					rem.nameTag = std::move(liveTag);
 				}
-				else
+				else if (allowPassiveNoNameClear)
 				{
 					rem.idx = kNoNameTagIdx;
 					rem.hasKeyConfig = false;

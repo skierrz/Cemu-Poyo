@@ -463,12 +463,12 @@ namespace ForGloryOnline::CoreBackend
 					});
 			}
 
-			void HandleRankedReportResponse(const std::string& baseUrl,
-			                                const std::string& matchId,
-			                                const std::string& uid,
-			                                const std::string& playKey,
-			                                const std::vector<std::pair<std::string, std::string>>& getHeaders,
-			                                const smash4_online::HttpPostResponse& resp)
+			void HandleRankedReportResponseImpl(const std::string& baseUrl,
+			                                    const std::string& matchId,
+			                                    const std::string& uid,
+			                                    const std::string& playKey,
+			                                    const std::vector<std::pair<std::string, std::string>>& getHeaders,
+			                                    const smash4_online::HttpPostResponse& resp)
 			{
 				if (!resp.transport_ok || resp.http_status < 200 || resp.http_status >= 300)
 				{
@@ -484,14 +484,14 @@ namespace ForGloryOnline::CoreBackend
 				std::string status;
 				if (auto it = o.find("status"); it != o.end() && it->second.is<std::string>())
 					status = it->second.get<std::string>();
-				const bool ended = (status == "SETTLED" || status == "ABANDONED" ||
-					status == "EXPIRED" || status == "DISPUTED");
+				const bool ended = IsTerminalRankedReportStatus(status);
 				if (ended)
 				{
 					{
 						std::lock_guard lk(g_mtx);
 						g_rankedSetOver = true;
-						if (status == "SETTLED")
+						g_rankedAbortReported = true;
+						if (status == "COMPLETE" || status == "SETTLED")
 							g_rankedEndNotice = "Ranked set complete";
 						else if (status == "ABANDONED")
 							g_rankedEndNotice = "Ranked set ended (opponent left)";
@@ -502,6 +502,16 @@ namespace ForGloryOnline::CoreBackend
 				}
 			}
 		} // namespace
+
+		void HandleRankedReportResponse(const std::string& baseUrl,
+		                                const std::string& matchId,
+		                                const std::string& uid,
+		                                const std::string& playKey,
+		                                const std::vector<std::pair<std::string, std::string>>& getHeaders,
+		                                const smash4_online::HttpPostResponse& resp)
+		{
+			HandleRankedReportResponseImpl(baseUrl, matchId, uid, playKey, getHeaders, resp);
+		}
 
 		void EnqueueHttpRequestAsync(std::string method,
 		                             std::string url,
@@ -2010,7 +2020,7 @@ namespace ForGloryOnline::CoreBackend
 		bool beforeSss = true;
 		std::vector<std::pair<std::string, std::string>> postHeaders;
 		std::vector<std::pair<std::string, std::string>> getHeaders;
-		bool alreadySetOver = false;
+		bool alreadyHandled = false;
 		{
 			std::lock_guard lk(Detail::g_mtx);
 			Detail::ParseUserJsonFileLocked(false);
@@ -2019,13 +2029,18 @@ namespace ForGloryOnline::CoreBackend
 			uid = Detail::g_userIdentity.uid_str;
 			playKey = Detail::g_userIdentity.play_key;
 			beforeSss = !Detail::g_rankedEnteredStageSelect;
-			alreadySetOver = Detail::g_rankedSetOver;
+			alreadyHandled = Detail::g_rankedSetOver || Detail::g_rankedAbortReported;
+			if (!alreadyHandled && !matchId.empty())
+			{
+				Detail::g_rankedSetOver = true;
+				Detail::g_rankedAbortReported = true;
+			}
 			postHeaders = Detail::BuildRankedHeadersLocked(true);
 			getHeaders = Detail::BuildRankedHeadersLocked(false);
 		}
-		if (alreadySetOver)
+		if (alreadyHandled)
 		{
-			Detail::EmitLog("[ForGlory:Ranked] RankedOnPeerGone skipped (set already locally decided, matchId=" + matchId + ")");
+			Detail::EmitLog("[ForGlory:Ranked] RankedOnPeerGone skipped (set already decided/reported, matchId=" + matchId + ")");
 			return;
 		}
 		if (baseUrl.empty() || matchId.empty())
@@ -2074,17 +2089,24 @@ namespace ForGloryOnline::CoreBackend
 		}
 		if (!isPeerDiscAbort && !isLocalLrasAbort)
 			return;
-		{
-			std::lock_guard lk(Detail::g_mtx);
-			if (Detail::g_rankedAbortReported)
-				return;
-			Detail::g_rankedAbortReported = true;
-			Detail::g_rankedEnteredStageSelect = true;
-		}
 		if (isPeerDiscAbort)
 		{
+			{
+				std::lock_guard lk(Detail::g_mtx);
+				if (Detail::g_rankedSetOver || Detail::g_rankedAbortReported)
+					return;
+				Detail::g_rankedEnteredStageSelect = true;
+			}
 			ForGloryOnline::CoreBackend::RankedOnPeerGone(simFrames < 1800u);
 			return;
+		}
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			if (Detail::g_rankedSetOver || Detail::g_rankedAbortReported)
+				return;
+			Detail::g_rankedSetOver = true;
+			Detail::g_rankedAbortReported = true;
+			Detail::g_rankedEnteredStageSelect = true;
 		}
 		BrawlOnlineCore::ReportedGameResult rep{};
 		rep.end = 1u;

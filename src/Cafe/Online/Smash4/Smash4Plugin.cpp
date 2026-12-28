@@ -931,6 +931,11 @@ namespace Smash4Online
 
 			void OnRollbackMatchBegin(bool isGameplayMode, bool isFullRamVerify, uint32_t axIstThreadVa) override
 			{
+				// Re-canonicalize GameFrameTimer (0x10470D14 / 0x10470D20 = 17) right before Frame-0 S0
+				// snapshot capture inside EngageGameplayMatchRollback() so pre-Frame-0 Mii FFL bake /
+				// shader stalls can never skew MatchFrameCounter across peers (#291/#284/#281).
+				if (isGameplayMode && !isFullRamVerify)
+					Smash4Online::CanonicalizePreFrame0MatchTimers();
 				Smash4AudioRollback::OnMatchBegin(isGameplayMode, isFullRamVerify, axIstThreadVa);
 			}
 

@@ -458,6 +458,13 @@ namespace Smash4Online::Detail
 	extern std::atomic<uint8_t> g_activeLocalSource;
 	extern std::atomic<uint32_t> g_activeLocalGcPort;
 	extern std::atomic<bool> g_localSourceExplicitlyChosen;
+	extern std::atomic<uint8_t> g_connectedPhysicalGcPortMask;
+	extern std::atomic<uint8_t> g_activePhysicalGcInputMask;
+	extern std::atomic<bool> g_onSimStartReached;
+	extern std::atomic<uint32_t> g_preFrame0StageUpdateTicks;
+	extern std::atomic<bool> g_hasStageUpdateMainHook;
+	extern std::atomic<uint32_t> g_mainLoopStepClampLogCount;
+	extern std::atomic<bool> g_hasCssSetNameTagIdxHook;
 	extern std::atomic<uint32_t> g_lastPrimaryHoldCanonical;
 	extern std::atomic<uint32_t> g_pendingCssSfx;
 	struct PracticeCancelSfxCueQueue
@@ -691,9 +698,24 @@ namespace Smash4Online::Detail
 	extern bool g_pingCheckEnableCharPick;
 	extern bool g_pingCheckSkipStageStrike;
 
+	struct S4cpPeerSlotPick
+	{
+		bool locked = false;
+		uint8_t fighterId = 0xFFu;
+		uint8_t costumeId = 0u;
+		uint8_t portColor = 0xFFu;
+		bool hasKeyConfig = false;
+		std::array<uint8_t, 60> keyConfig{};
+		std::string nametag;
+		PlayerSetup mii{};
+	};
+
 	extern bool g_charPickActive;
 	extern bool g_charPickMyLocked;
 	extern bool g_charPickPeerLocked;
+	extern std::array<S4cpPeerSlotPick, 8> g_charPickPeerSlots;
+	extern uint8_t g_charPickExpectedPeerMask;
+	extern uint8_t g_charPickLockedPeerMask;
 	extern int g_charPickWinnerSlot;
 	extern uint8_t g_charPickPeerFighter;
 	extern uint8_t g_charPickPeerCostume;

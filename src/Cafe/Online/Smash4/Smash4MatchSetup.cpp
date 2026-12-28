@@ -614,15 +614,22 @@ namespace Smash4Online::Detail
 					if (memory_isAddressRangeAccessible(sb + 0x18u + smash4_online::kCssSelMiiSlotOff, 4u))
 						liveMiiSlot = ReadBE32(sb + 0x18u + smash4_online::kCssSelMiiSlotOff);
 					const bool isLocalSlot = (static_cast<int>(slot) == localMatchSlot);
-					const uint32_t validMiiSlot = isLocalSlot
-						? ForGloryOnline::Hygiene::ResolvePostMatchCssMiiSaveSlot(
-							  p.fighterId, rememberedMiiSlot, liveMiiSlot,
-							  [](uint32_t candSlot, uint8_t expectedClass) noexcept {
-								  return ForGloryOnline::Extensions::IsSystemDataMiiSlotMatchingClass(
-									  candSlot, expectedClass);
-							  })
-						: ForGloryOnline::Hygiene::ResolveValidCssMiiSaveSlot(
-							  p.fighterId, liveMiiSlot, ForGloryOnline::Hygiene::kInvalidMiiSaveSlot);
+					const uint32_t validMiiSlot = ResolvePreBuildCssMiiSaveSlot(
+						p.fighterId,
+						setup.startNetSession,
+						isLocalSlot,
+						[&]() noexcept {
+							return ForGloryOnline::Hygiene::ResolvePostMatchCssMiiSaveSlot(
+								p.fighterId, rememberedMiiSlot, liveMiiSlot,
+								[](uint32_t candSlot, uint8_t expectedClass) noexcept {
+									return ForGloryOnline::Extensions::IsSystemDataMiiSlotMatchingClass(
+										candSlot, expectedClass);
+								});
+						},
+						[&]() noexcept {
+							return ForGloryOnline::Hygiene::ResolveValidCssMiiSaveSlot(
+								p.fighterId, liveMiiSlot, ForGloryOnline::Hygiene::kInvalidMiiSaveSlot);
+						});
 					smash4_online::CustomMiiSyncRecord resolved{};
 					if (ResolveLocalRenderMiiForSlot(slot, p, setup.allowCustomMiiSize, resolved))
 					{
@@ -710,12 +717,7 @@ namespace Smash4Online::Detail
 		const uint64_t seed64 = (setup.matchSeed != 0ull) ? setup.matchSeed : 0x534D345355533330ULL;
 		const uint32_t sHi = static_cast<uint32_t>((seed64 >> 32) & 0xFFFFFFFFu);
 		const uint32_t sLo = static_cast<uint32_t>(seed64 & 0xFFFFFFFFu);
-#if defined(ENABLE_4GLORY_PLUGIN)
-		const uint32_t battleInitSeed = wiiunet::smash4::seed::seed_low32_nonzero(
-			wiiunet::smash4::seed::derive_subseed(seed64, wiiunet::smash4::seed::kDomainGuestMatch));
-#else
-		const uint32_t battleInitSeed = sLo ? sLo : 0x9ABCDEF0u;
-#endif
+		const uint32_t battleInitSeed = ComputeCanonicalBattleInitSeed(seed64);
 		WriteBE32(kVaCssSelectionBlock + 0x48Cu, battleInitSeed);
 		WriteBE32(kVaMasterPrng + 0x00u, sHi ? sHi : 0x12345678u);
 		WriteBE32(kVaMasterPrng + 0x04u, sLo ? sLo : 0x9ABCDEF0u);
@@ -994,6 +996,24 @@ namespace Smash4Online::Detail
 		if (!memory_isAddressRangeAccessible(padEntry, 2u))
 			return false;
 		WriteU8(padEntry + 1u, resolvedIdx);
+		// Restore retail ResetAppB58 (0x02FFB118) slot metadata (+0x02=1 active, +0x08=-1 unset sentinel)
+		// and update Smash 4's secondary per-slot tag table (0x03021370 -> appState + 0xDBC + slot*4).
+		if (IsGuestWritable(padEntry, 12u))
+		{
+			WriteU8(padEntry + 2u, 1u);
+			WriteBE32(padEntry + 8u, 0xFFFFFFFFu);
+		}
+		if (IsGuestWritable(kVaAppSecondarySlotTagTable, 8u * 4u))
+		{
+			for (uint32_t s = 0u; s < 8u; ++s)
+			{
+				const uint32_t entryVa = kVaAppSecondarySlotTagTable + s * 4u;
+				if (s == static_cast<uint32_t>(slotIdx))
+					WriteBE32(entryVa, resolvedIdx);
+				else if (ReadBE32(entryVa) == resolvedIdx)
+					WriteBE32(entryVa, ForGloryOnline::Hygiene::kNoNameTagIdx);
+			}
+		}
 		WriteLocalCssSlotNameTagUtf16Be(slotIdx, liveTag);
 		{
 			std::lock_guard lk(g_mtx);
@@ -1047,15 +1067,18 @@ namespace Smash4Online::Detail
 
 	bool IsCssNameTagTransitionPendingLocked() noexcept
 	{
-		return g_pendingForceLaunchGuest.load(std::memory_order_acquire) ||
-		       g_awaitingEnterState3.load(std::memory_order_acquire) ||
-		       g_awaitingPracticeLaunch.load(std::memory_order_acquire) ||
-		       g_inOnlineStageStrike.load(std::memory_order_acquire) ||
-		       g_pendingReplaceSceneNameVa.load(std::memory_order_acquire) != 0u ||
-		       g_pendingLaunch ||
-		       g_pendingSaltyRunback ||
-		       g_pendingReenterStageSelectAfterCss ||
-		       (g_pairedRematchState == PairedRematchState::PendingCssEntry);
+		return ForGloryOnline::Hygiene::IsCssNameTagTransitionPendingFlags(
+			g_pendingForceLaunchGuest.load(std::memory_order_acquire),
+			g_awaitingEnterState3.load(std::memory_order_acquire),
+			g_awaitingPracticeLaunch.load(std::memory_order_acquire),
+			g_inOnlineStageStrike.load(std::memory_order_acquire),
+			g_pendingReplaceSceneNameVa.load(std::memory_order_acquire) != 0u,
+			g_pendingLaunch,
+			g_pendingSaltyRunback,
+			g_pendingReenterStageSelectAfterCss,
+			(g_pairedRematchState == PairedRematchState::PendingCssEntry),
+			g_postStrikeCharPick.active,
+			g_postStrikeCharPick.popSssToCss.load(std::memory_order_acquire));
 	}
 
 	bool CanPollLiveCssNameTagLocked(bool includeTestOverride) noexcept
@@ -1107,7 +1130,8 @@ namespace Smash4Online::Detail
 			tagOut,
 			[localCssSlot](uint8_t& idxOut, std::array<uint8_t, 60>& liveKcOut, std::string& liveTagOut) noexcept {
 				return ReadLocalCssKeyConfigForSlot(localCssSlot, idxOut, liveKcOut, liveTagOut);
-			});
+			},
+			/*allowPassiveNoNameClear=*/!g_hasCssSetNameTagIdxHook.load(std::memory_order_acquire));
 
 		if (!testOverride &&
 		    ForGloryOnline::Hygiene::CanPollLiveCssNameTag(
@@ -1985,6 +2009,18 @@ namespace Smash4Online
 			for (auto& e : g_gpTraceRing)
 				e.frame = -1;
 		}
+	}
+
+	uint32_t ComputeCanonicalBattleInitSeed(uint64_t matchSeed) noexcept
+	{
+		const uint64_t seed64 = (matchSeed != 0ull) ? matchSeed : 0x534D345355533330ULL;
+#if defined(ENABLE_4GLORY_PLUGIN)
+		return wiiunet::smash4::seed::seed_low32_nonzero(
+			wiiunet::smash4::seed::derive_subseed(seed64, wiiunet::smash4::seed::kDomainGuestMatch));
+#else
+		const uint32_t sLo = static_cast<uint32_t>(seed64 & 0xFFFFFFFFu);
+		return sLo ? sLo : 0x9ABCDEF0u;
+#endif
 	}
 
 	void CanonicalizePreFrame0MatchTimers() noexcept

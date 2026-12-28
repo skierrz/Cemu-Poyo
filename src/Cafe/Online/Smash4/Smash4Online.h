@@ -7,6 +7,7 @@
 // and fail closed to whole-machine rollback if any signature mismatches (4xM / Project 4 safety).
 
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Online/Smash4/Smash4CssChromePlan.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "input/api/GameCube/GCPadStatus.h"
@@ -2644,13 +2645,23 @@ namespace Smash4Online
 		return currentGameNumber + 1u;
 	}
 
-	// 1v1 Room S4MS negotiation: if a Room Guest was launched before picking a fighter and all
-	// peers advertise S4CP capability, route both peers cleanly into character pick instead of Mario.
+	// 2P-4P Room S4MS negotiation (#296): if any Room member was launched before picking a fighter
+	// (e.g. still booting when Host pressed Start Match) and all peers advertise S4CP capability,
+	// route all peers cleanly into character pick instead of forcing Mario and timing out in S4SS.
 	inline constexpr bool ResolveRoomCharPickNegotiation(
 		bool inRoom, size_t playerCount,
 		bool localNeedsPick, bool anyPeerNeedsPick, bool allPeersCapable) noexcept
 	{
-		return inRoom && playerCount == 2u && allPeersCapable && (localNeedsPick || anyPeerNeedsPick);
+		return inRoom && playerCount >= 2u && playerCount <= 4u &&
+		       allPeersCapable && (localNeedsPick || anyPeerNeedsPick);
+	}
+
+	// Multi-peer S4CP lock mask check (#296): all expected remote slots in a 2P/3P/4P Room
+	// must lock their fighter before S4CP advances to Stage Select / match launch.
+	inline constexpr bool AreAllExpectedS4cpPeersLocked(
+		uint8_t expectedPeerMask, uint8_t lockedPeerMask) noexcept
+	{
+		return expectedPeerMask != 0u && ((lockedPeerMask & expectedPeerMask) == expectedPeerMask);
 	}
 
 	// Room S4CP pre-lock policy: when entering S4CP because the remote peer started without a
@@ -7707,6 +7718,70 @@ namespace Smash4Online
 	{
 		return cfg.mode == SelfTestPadMode::GcPort;
 	}
+
+	// ---- 0.3.22 Structural Invariant Helpers ----
+
+	// Canonical pre-Frame-0 StageManager::updateMainStage tick count during LaunchingMatch
+	// (locks Village2/XVillage timers and moving-stage geometry phase across load speeds).
+	inline constexpr uint32_t kCanonicalPreFrame0StageUpdateTicks = 12u;
+
+	uint32_t ComputeCanonicalBattleInitSeed(uint64_t matchSeed) noexcept;
+
+	// Gates StageManager::updateMainStage (0x03164B80) called from BattleApp::update (0x02FF4EDC)
+	// during LaunchingMatch (net/replay): executes exactly targetTicks ticks before Frame-0 engage
+	// and suppresses excess pre-Frame-0 ticks so moving stages and Animal Crossing timers stay in phase.
+	inline constexpr bool EvaluatePreFrame0StageTickGate(
+		bool isLaunchingMatch,
+		bool isNetOrReplay,
+		bool fromBattleAppUpdate,
+		uint32_t& tickCountInOut,
+		uint32_t targetTicks = kCanonicalPreFrame0StageUpdateTicks) noexcept
+	{
+		if (!isLaunchingMatch || !isNetOrReplay || !fromBattleAppUpdate)
+			return true;
+		if (tickCountInOut >= targetTicks)
+			return false;
+		++tickCountInOut;
+		return true;
+	}
+
+	// Pins Smash 4 MainLoop stepCount (*(0x1042B9A4)) to 1 during active gameplay rollback and
+	// post-OnSimStart net/replay launch so Mii offscreen FFL bake / sync Vulkan compile stalls
+	// (>5 VSyncs clamped to 0 at 0x033F38A4) can never advance g_simFrame without Scene::Update.
+	inline constexpr bool ShouldPinMainLoopUpdateStepsToOne(
+		State curState, bool onSimStartReached, bool isNetOrReplay) noexcept
+	{
+		return curState == State::InMatchRollback ||
+		       (curState == State::LaunchingMatch && onSimStartReached && isNetOrReplay);
+	}
+
+	// Symmetric pre-BuildMatchFromCSS LocalCssBlock[slot]+0x40 Mii SaveData slot selector:
+	// - Online netplay matches MUST inject identical canonical class default slot (0/1/2) on ALL
+	//   peers before BuildMatchFromCSS (0x03013228); actual synchronized Mii FFL/outfit/hat/specials
+	//   are injected symmetrically via InjectGuestMiiManagerSlots + ApplyPostBuildMatchSetup.
+	// - Local offline / Waiting Room preserves the user's SaveData Mii slot.
+	template <typename LocalSlotResolverFn, typename RemoteSlotResolverFn>
+	inline uint32_t ResolvePreBuildCssMiiSaveSlot(
+		uint8_t fighterId,
+		bool isNetSession,
+		bool isLocalSlot,
+		LocalSlotResolverFn&& resolveLocalSlot,
+		RemoteSlotResolverFn&& resolveRemoteSlot) noexcept
+	{
+		if (fighterId < 1u || fighterId > 3u)
+			return 0xFFFFFFFFu;
+		if (isNetSession)
+			return static_cast<uint32_t>(fighterId - 1u);
+		return isLocalSlot ? resolveLocalSlot() : resolveRemoteSlot();
+	}
+
+	using ForGloryOnline::Hygiene::TryParseGameCubeControllerUuid;
+	using ForGloryOnline::Hygiene::DualBoundGcPadDecision;
+	using ForGloryOnline::Hygiene::EvaluateDualBoundGameCubeEmulatedPadPolicy;
+	using ForGloryOnline::Hygiene::WriteUtf16BeNameTagToEntry92;
+	using ForGloryOnline::Hygiene::ClearNonLocalCssSlotNameTag22;
+	using ForGloryOnline::Hygiene::IsExplicitUserCssNameTagCall;
+	using ForGloryOnline::Hygiene::ShouldPreserveExistingSlotKeyConfigOnLockIn;
 
 	// Shutdown / reset state on emulator exit.
 	void PrepareShutdownBeforeTitleStop();

@@ -4,7 +4,10 @@
 #include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
 #include "Cafe/OS/libs/padscore/padscore.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
+#include "config/CemuConfig.h"
 #include "input/InputManager.h"
+#include "input/api/Controller.h"
+#include "input/emulated/VPADController.h"
 #include "input/emulated/WPADController.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
@@ -24,6 +27,57 @@ namespace Smash4Online::Detail
 		std::atomic<uint32_t> g_filterSnapEpoch{ 0u };
 		// Per-source unlocked-CSS short-Z tap vs Hold-Z filter state (Vpad=0, Kpad=1, GameCube=2).
 		std::array<CssUnlockedZFilterState, 3> g_unlockedZState{};
+		std::atomic<bool> g_loggedDualBoundGcSuppress{ false };
+
+		uint8_t GetLiveConnectedPhysicalGcPortMask() noexcept
+		{
+			uint8_t mask = g_connectedPhysicalGcPortMask.load(std::memory_order_acquire);
+			if (mask == 0u)
+			{
+				uint32 physPort = 0u;
+				if (nsyshid::GameCubeAdapterDevice::TryDetectFirstConnectedPhysicalPort(physPort) && physPort < 8u)
+					mask = static_cast<uint8_t>(1u << physPort);
+			}
+			return mask;
+		}
+
+		DualBoundGcPadDecision EvaluateEmulatedChannelDualBoundGcPolicy(
+			const EmulatedController* ec, const char* kindTag, int channel) noexcept
+		{
+			if (!ec)
+				return {};
+			uint8_t gcPortMask = 0u;
+			bool hasNonGc = false;
+			for (const auto& ctrl : ec->get_controllers())
+			{
+				if (!ctrl)
+					continue;
+				if (ctrl->api() == InputAPI::GameCube)
+				{
+					uint32_t gport = 0u;
+					if (TryParseGameCubeControllerUuid(ctrl->uuid(), gport) && gport < 8u)
+						gcPortMask |= static_cast<uint8_t>(1u << gport);
+				}
+				else
+				{
+					hasNonGc = true;
+				}
+			}
+			if (gcPortMask == 0u)
+				return {};
+			const bool mapControllers = GetConfig().emulated_usb_devices.gamecube_adapter_map_controllers.GetValue();
+			const uint8_t connPhysMask = GetLiveConnectedPhysicalGcPortMask();
+			const uint8_t activePhysMask = g_activePhysicalGcInputMask.load(std::memory_order_acquire);
+			const DualBoundGcPadDecision d = EvaluateDualBoundGameCubeEmulatedPadPolicy(
+				mapControllers, connPhysMask, activePhysMask, gcPortMask, hasNonGc);
+			if (d.suppressInput && !g_loggedDualBoundGcSuppress.exchange(true, std::memory_order_acq_rel))
+			{
+				cemuLog_log(LogType::Force,
+					"[Smash4Input] Suppressing duplicate <api>GameCube</api> {} ch={} (gcMask=0x{:02x}) while physical WUP-028 (mask=0x{:02x}) is active with GameCubeAdapterMapControllers=false",
+					kindTag, channel, static_cast<unsigned>(gcPortMask), static_cast<unsigned>(connPhysMask));
+			}
+			return d;
+		}
 
 		struct MenuFilterSnapshot
 		{
@@ -79,6 +133,23 @@ namespace Smash4Online::Detail
 			}
 			return snap;
 		}
+		// Treat an EmulatedController with zero mapped buttons/axes (e.g. placeholder controller0.xml
+		// with <mappings /> empty while controller1.xml has a mapped Pro Controller, #277) as unconfigured
+		// so SeedInitialLocalPadSourceIfUnchosen falls through to the mapped KPAD profile.
+		bool HasAnyMappedControl(const EmulatedController* ec) noexcept
+		{
+			if (!ec)
+				return false;
+			if (ec->get_controllers().empty())
+				return false;
+			const size_t maxMappingId = ec->get_highest_mapping_id();
+			for (size_t m = 0u; m <= maxMappingId; ++m)
+			{
+				if (ec->get_mapping_controller(static_cast<uint64>(m)) != nullptr)
+					return true;
+			}
+			return false;
+		}
 	} // namespace
 
 	void SeedInitialLocalPadSourceIfUnchosen() noexcept
@@ -102,8 +173,16 @@ namespace Smash4Online::Detail
 		uint32 physGcPort = 0u;
 		const bool hasPhysGc = nsyshid::GameCubeAdapterDevice::TryDetectFirstConnectedPhysicalPort(physGcPort);
 		const auto& im = InputManager::instance();
-		const bool hasVpad0 = (im.get_vpad_controller(0) != nullptr);
-		const bool hasKpad0 = (im.get_wpad_controller(0) != nullptr);
+		const bool hasVpad0 = HasAnyMappedControl(im.get_vpad_controller(0).get());
+		bool hasKpad0 = false;
+		for (int ch = 0; ch < 4; ++ch)
+		{
+			if (HasAnyMappedControl(im.get_wpad_controller(ch).get()))
+			{
+				hasKpad0 = true;
+				break;
+			}
+		}
 		const auto curSrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
 		const uint32_t curGcPort = g_activeLocalGcPort.load(std::memory_order_acquire);
 		const auto resolved = ResolveInitialLocalPadSource(
@@ -992,7 +1071,8 @@ namespace Smash4Online
 		bool FilterCanonicalMenuInput(LocalPadSource src, int gcPort,
 		                              uint32_t& hold, uint32_t& trig, uint32_t& release,
 		                              float& lx, float& ly, float& rx, float& ry,
-		                              const MenuFilterSnapshot* preSnap = nullptr)
+		                              const MenuFilterSnapshot* preSnap = nullptr,
+		                              bool allowSourceSwitch = true)
 		{
 			if (!g_enabled.load(std::memory_order_relaxed))
 				return false;
@@ -1024,7 +1104,7 @@ namespace Smash4Online
 				return false;
 			}
 			const bool inStageStrike = (curPhase == MatchLifecyclePhase::StageStriking) || g_inOnlineStageStrike.load(std::memory_order_acquire);
-			if (!inStageStrike && HasActiveCanonicalInput(hold, lx, ly, rx, ry))
+			if (allowSourceSwitch && !inStageStrike && HasActiveCanonicalInput(hold, lx, ly, rx, ry))
 			{
 				g_activeLocalSource.store(static_cast<uint8_t>(src), std::memory_order_release);
 				if (src == LocalPadSource::GameCube && gcPort >= 0 && gcPort < 8)
@@ -2309,6 +2389,18 @@ namespace Smash4Online
 			lx = ly = rx = ry = 0.0f;
 			return true;
 		}
+		DualBoundGcPadDecision dualGc{};
+		if (channel >= 0 && channel < static_cast<int>(InputManager::kMaxVPADControllers))
+		{
+			const auto vpadCtrl = InputManager::instance().get_vpad_controller(static_cast<size_t>(channel));
+			dualGc = EvaluateEmulatedChannelDualBoundGcPolicy(vpadCtrl.get(), "VPAD", channel);
+			if (dualGc.suppressInput)
+			{
+				hold = trig = release = 0u;
+				lx = ly = rx = ry = 0.0f;
+				return true;
+			}
+		}
 		const State curState = g_state.load(std::memory_order_acquire);
 		if (channel != 0)
 		{
@@ -2316,7 +2408,7 @@ namespace Smash4Online
 			const bool inPractice = g_inPracticeQueue.load(std::memory_order_acquire);
 			if (ShouldRouteSecondaryPadChannelToOnlineFilter(channel, inPractice, snap.prompt))
 			{
-				return FilterCanonicalMenuInput(LocalPadSource::Vpad, -1, hold, trig, release, lx, ly, rx, ry, &snap);
+				return FilterCanonicalMenuInput(LocalPadSource::Vpad, -1, hold, trig, release, lx, ly, rx, ry, &snap, !dualGc.suppressSourceSwitch);
 			}
 			const bool block = snap.onlineCssSession || snap.prompt != CodePromptKind::None;
 			if (block || curState == State::StageStriking || curState == State::LaunchingMatch ||
@@ -2332,7 +2424,7 @@ namespace Smash4Online
 #endif
 			return false;
 		}
-		const bool menuModified = FilterCanonicalMenuInput(LocalPadSource::Vpad, -1, hold, trig, release, lx, ly, rx, ry);
+		const bool menuModified = FilterCanonicalMenuInput(LocalPadSource::Vpad, -1, hold, trig, release, lx, ly, rx, ry, nullptr, !dualGc.suppressSourceSwitch);
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (curState != State::LaunchingMatch && IsForGloryMode() && ForGloryOnline::Extensions::GetEffectiveOfflineInputDelayFrames() > 0)
 		{
@@ -2355,6 +2447,18 @@ namespace Smash4Online
 			lx = ly = rx = ry = 0.0f;
 			return true;
 		}
+		DualBoundGcPadDecision dualGc{};
+		if (channel >= 0 && channel < static_cast<int>(InputManager::kMaxWPADControllers))
+		{
+			const auto wpadCtrl = InputManager::instance().get_wpad_controller(static_cast<size_t>(channel));
+			dualGc = EvaluateEmulatedChannelDualBoundGcPolicy(wpadCtrl.get(), "KPAD", channel);
+			if (dualGc.suppressInput)
+			{
+				hold = trig = release = 0u;
+				lx = ly = rx = ry = 0.0f;
+				return true;
+			}
+		}
 		const State curState = g_state.load(std::memory_order_acquire);
 		const bool isWiimote = IsWiimoteCoreOrFreestyleDevType(devType);
 		auto toCanonical = [&](uint32_t b) noexcept -> uint32_t {
@@ -2364,6 +2468,8 @@ namespace Smash4Online
 			return isWiimote ? CanonicalToWiimoteButtons(v, devType) : CanonicalToProButtons(v);
 		};
 		auto noteActiveKpadChannelIfMenuActive = [&](uint32_t canonHold) noexcept {
+			if (dualGc.suppressSourceSwitch)
+				return;
 			if (channel < 0 || channel >= static_cast<int>(InputManager::kMaxWPADControllers))
 				return;
 			const MatchLifecyclePhase phaseNow = GetMatchLifecyclePhase();
@@ -2389,7 +2495,7 @@ namespace Smash4Online
 				uint32_t ct = toCanonical(trig);
 				uint32_t cr = toCanonical(release);
 				noteActiveKpadChannelIfMenuActive(ch);
-				if (FilterCanonicalMenuInput(LocalPadSource::Kpad, -1, ch, ct, cr, lx, ly, rx, ry, &snap))
+				if (FilterCanonicalMenuInput(LocalPadSource::Kpad, -1, ch, ct, cr, lx, ly, rx, ry, &snap, !dualGc.suppressSourceSwitch))
 				{
 					hold = fromCanonical(ch);
 					trig = fromCanonical(ct);
@@ -2417,7 +2523,7 @@ namespace Smash4Online
 		uint32_t ct = toCanonical(trig);
 		uint32_t cr = toCanonical(release);
 		noteActiveKpadChannelIfMenuActive(ch);
-		bool modified = FilterCanonicalMenuInput(LocalPadSource::Kpad, -1, ch, ct, cr, lx, ly, rx, ry);
+		bool modified = FilterCanonicalMenuInput(LocalPadSource::Kpad, -1, ch, ct, cr, lx, ly, rx, ry, nullptr, !dualGc.suppressSourceSwitch);
 		if (modified)
 		{
 			hold = fromCanonical(ch);
@@ -2455,6 +2561,30 @@ namespace Smash4Online
 	{
 		if (!g_enabled.load(std::memory_order_relaxed))
 			return;
+		// Track connected & actively-driven physical WUP-028 ports so FilterKpadInput/FilterVpadInput
+		// never let a duplicate <api>GameCube</api> emulated profile race g_activeLocalSource (#292/#293).
+		{
+			uint8_t connMask = 0u;
+			uint8_t actMask = 0u;
+			for (int p = 0; p < static_cast<int>(GameCube::kNumPorts) && p < 8; ++p)
+			{
+				if (!ports[p].IsConnected())
+					continue;
+				connMask |= static_cast<uint8_t>(1u << p);
+				if (ports[p].buttons != 0u ||
+				    std::abs(static_cast<int>(ports[p].stickX) - 128) >= 35 ||
+				    std::abs(static_cast<int>(ports[p].stickY) - 128) >= 35 ||
+				    std::abs(static_cast<int>(ports[p].cStickX) - 128) >= 35 ||
+				    std::abs(static_cast<int>(ports[p].cStickY) - 128) >= 35 ||
+				    ports[p].triggerL >= 48u ||
+				    ports[p].triggerR >= 48u)
+				{
+					actMask |= static_cast<uint8_t>(1u << p);
+				}
+			}
+			g_connectedPhysicalGcPortMask.store(connMask, std::memory_order_release);
+			g_activePhysicalGcInputMask.store(actMask, std::memory_order_release);
+		}
 		const MatchLifecyclePhase curPhase = GetMatchLifecyclePhase();
 		const State curState = MatchLifecyclePhaseToState(curPhase);
 		if (curPhase == MatchLifecyclePhase::ReturningToCss ||

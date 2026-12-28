@@ -2839,15 +2839,17 @@ namespace
 				CHECK(deferUnload, "Final-stock BGM bank unload is deferred while confirmedFrame=96");
 				core.EndFrame(guestRam, memValid, nullptr, 100, false);
 
-				// EndMatch() WITHOUT prior ConfirmFrame(100) must promote BOTH into post-match drain queue!
+				// EndMatch() WITHOUT prior ConfirmFrame(100) must promote BOTH into post-match drain queue,
+				// keeping the promoted stop target pinned until post-match drain completes so NUSound2
+				// cannot free & recycle the heap address for CSS/SSS BGM (#271/#290 ABA protection)!
 				std::vector<uint32_t> unmatchedOut;
 				core.EndMatch(guestRam, memValid, nullptr, &unmatchedOut, nullptr);
-				const Stats st = core.GetStats();
-				CHECK(st.pinsActive == 0u && st.pinsAcquired == st.pinsReleased,
-					"EndMatch releases all active pin refs cleanly (pinsActive == 0)");
-				CHECK(getBe32(kPinchBgmObj + V304::kNusObjRefCountOff) == 1u,
-					"Pinch BGM guest refcount returns to exact baseline 1 (still playing until stopped)");
-				CHECK(st.bgmStopsExecuted == 1u && st.bgmBankUnloadsExecuted == 1u,
+				const Stats stBeforeDrain = core.GetStats();
+				CHECK(stBeforeDrain.pinsActive == 1u,
+					"EndMatch retains 1 post-match pin ref on queued BGM stop target until drained (#271 ABA)");
+				CHECK(getBe32(kPinchBgmObj + V304::kNusObjRefCountOff) == 2u,
+					"Pinch BGM guest refcount remains pinned at 2 until post-match stop executes");
+				CHECK(stBeforeDrain.bgmStopsExecuted == 1u && stBeforeDrain.bgmBankUnloadsExecuted == 1u,
 					"Bug #238: EndMatch promotes unconfirmed deferred BGM stop & bank unload instead of dropping them");
 				CHECK(unmatchedOut.size() == 1u && unmatchedOut[0] == kPinchBgmObj,
 					"Bug #238: EndMatch surfaces promoted deferred BGM stop in outUnmatchedToStop");
@@ -2861,6 +2863,12 @@ namespace
 				CHECK(postGen == kSessionGen && postStops.size() == 1u &&
 				      postStops[0].objPtr == kPinchBgmObj && postStops[0].fadeMs == 250u && postStops[0].isDeferredBgm,
 					"Post-match pinch BGM stop preserves exact objPtr and fadeMs");
+				core.ReleasePostMatchStoppedCmdPins(guestRam, memValid, nullptr, postStops);
+				const Stats st = core.GetStats();
+				CHECK(st.pinsActive == 0u && st.pinsAcquired == st.pinsReleased,
+					"ReleasePostMatchStoppedCmdPins releases all active pin refs cleanly (pinsActive == 0)");
+				CHECK(getBe32(kPinchBgmObj + V304::kNusObjRefCountOff) == 1u,
+					"Pinch BGM guest refcount returns to exact baseline 1 after post-match drain");
 				std::vector<uint32_t> postBanks;
 				CHECK(core.TakePostMatchPendingBankUnloads(postBanks) && postBanks.size() == 1u &&
 				      postBanks[0] == kBgmBankImplVa,
