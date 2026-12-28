@@ -55,6 +55,69 @@ namespace nsyshid
 		bool g_hpadHookInstalled = false;
 		std::atomic<GameCubeAdapterDevice::NetReportHook> g_netReportHook{nullptr};
 
+		// Per-port WUP-028 stick range calibration state (lock-free atomic loads on the
+		// 1000 Hz USB reader thread; bridges explicit non-default <api>GameCube</api>
+		// <axis><range> / <rotation><range> overrides from InputManager at <= 4 Hz).
+		struct PhysicalPortRangeState
+		{
+			std::atomic<bool> explicitOverride{ false };
+			std::atomic<float> explicitMainScale{ kDefaultPhysicalStickRangeScale };
+			std::atomic<float> explicitCStickScale{ kDefaultPhysicalStickRangeScale };
+			std::atomic<float> bridgedMainScale{ kDefaultPhysicalStickRangeScale };
+			std::atomic<float> bridgedCStickScale{ kDefaultPhysicalStickRangeScale };
+			std::atomic<float> lastLoggedMainScale{ kDefaultPhysicalStickRangeScale };
+			std::atomic<float> lastLoggedCStickScale{ kDefaultPhysicalStickRangeScale };
+		};
+		std::array<PhysicalPortRangeState, GameCubeAdapterDevice::kTotalGcPorts> g_portRangeStates{};
+		std::atomic<int64_t> g_lastRangeBridgeRefreshMs{ 0 };
+
+		void LogPortStickRangeScaleIfChanged(uint32 chan, float mainScale, float cStickScale, const char* source)
+		{
+			if (chan >= GameCubeAdapterDevice::kTotalGcPorts)
+				return;
+			auto& st = g_portRangeStates[chan];
+			const float prevMain = st.lastLoggedMainScale.load(std::memory_order_relaxed);
+			const float prevC = st.lastLoggedCStickScale.load(std::memory_order_relaxed);
+			if (std::fabs(mainScale - prevMain) < 0.005f && std::fabs(cStickScale - prevC) < 0.005f)
+				return;
+			st.lastLoggedMainScale.store(mainScale, std::memory_order_relaxed);
+			st.lastLoggedCStickScale.store(cStickScale, std::memory_order_relaxed);
+			const uint32 adapterIndex = chan / static_cast<uint32>(GameCube::kNumPorts);
+			const uint32 subPort = chan % static_cast<uint32>(GameCube::kNumPorts);
+			cemuLog_log(LogType::Force,
+				"[GCAdapter] WUP-028 adapter {} port {} stick range calibration: main={:.3f}x cstick={:.3f}x (source={})",
+				adapterIndex, subPort + 1u, mainScale, cStickScale, source);
+		}
+
+		void GetEffectivePortStickRangeScales(uint32 chan, float& outMainScale, float& outCStickScale) noexcept
+		{
+			outMainScale = kDefaultPhysicalStickRangeScale;
+			outCStickScale = kDefaultPhysicalStickRangeScale;
+			if (chan >= GameCubeAdapterDevice::kTotalGcPorts)
+				return;
+			const auto& st = g_portRangeStates[chan];
+			if (st.explicitOverride.load(std::memory_order_acquire))
+			{
+				outMainScale = st.explicitMainScale.load(std::memory_order_relaxed);
+				outCStickScale = st.explicitCStickScale.load(std::memory_order_relaxed);
+				return;
+			}
+			outMainScale = st.bridgedMainScale.load(std::memory_order_acquire);
+			outCStickScale = st.bridgedCStickScale.load(std::memory_order_acquire);
+		}
+
+		void RefreshInputManagerGcRangeCacheIfDue()
+		{
+			const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count();
+			int64_t prevMs = g_lastRangeBridgeRefreshMs.load(std::memory_order_relaxed);
+			if (prevMs != 0 && (nowMs - prevMs) < 250)
+				return;
+			if (!g_lastRangeBridgeRefreshMs.compare_exchange_strong(prevMs, nowMs, std::memory_order_acq_rel))
+				return;
+			GameCubeAdapterDevice::RefreshPortStickRangeScalesFromInputManager();
+		}
+
 		bool IsPhysicalGcUsbDisabledByEnv() noexcept
 		{
 			if (const char* e = std::getenv("CEMU_GC_ADAPTER"); e && e[0] == '0')
@@ -211,7 +274,8 @@ namespace nsyshid
 #if defined(ENABLE_4GLORY_PLUGIN)
 			FinalizeMappedGcPad(pad, btns, lx, ly, rx, ry,
 			                    Rollback::IsLocalGcTriggerFixEffective(),
-			                    Rollback::GetLocalGcTriggerFixThreshold());
+			                    Rollback::GetLocalGcTriggerFixThreshold(),
+			                    Rollback::GetLocalRectangleProfile());
 #else
 			FinalizeMappedGcPad(pad, btns, lx, ly, rx, ry, false, 0u);
 #endif
@@ -405,6 +469,7 @@ namespace nsyshid
 #if defined(ENABLE_4GLORY_PLUGIN)
 			const bool trigFix = Rollback::IsLocalGcTriggerFixEffective();
 			const uint8_t trigThresh = Rollback::GetLocalGcTriggerFixThreshold();
+			const auto rectProfile = Rollback::GetLocalRectangleProfile();
 #else
 			const bool trigFix = false;
 			const uint8_t trigThresh = 0u;
@@ -417,7 +482,11 @@ namespace nsyshid
 				trigFix,
 				trigThresh,
 				outPad,
-				&rawVpadButtons);
+				&rawVpadButtons
+#if defined(ENABLE_4GLORY_PLUGIN)
+				, rectProfile
+#endif
+				);
 			if (ok)
 				Rollback::SetLastLocalMappedVpadHold(rawVpadButtons);
 			return ok;
@@ -525,18 +594,7 @@ namespace nsyshid
 
 	void GameCubeAdapterDevice::RecenterRawPad(GameCube::PadStatus& raw, const GameCube::PadStatus& orig) noexcept
 	{
-		auto recenterStick = [](uint8_t val, uint8_t org) -> uint8_t {
-			return static_cast<uint8_t>(std::clamp(128 + static_cast<int>(val) - static_cast<int>(org), 0, 255));
-		};
-		auto recenterTrig = [](uint8_t val, uint8_t org) -> uint8_t {
-			return static_cast<uint8_t>(std::clamp(static_cast<int>(val) - static_cast<int>(org), 0, 255));
-		};
-		raw.stickX = recenterStick(raw.stickX, orig.stickX);
-		raw.stickY = recenterStick(raw.stickY, orig.stickY);
-		raw.cStickX = recenterStick(raw.cStickX, orig.cStickX);
-		raw.cStickY = recenterStick(raw.cStickY, orig.cStickY);
-		raw.triggerL = recenterTrig(raw.triggerL, orig.triggerL);
-		raw.triggerR = recenterTrig(raw.triggerR, orig.triggerR);
+		RecenterRawGcPad(raw, orig);
 	}
 
 	bool GameCubeAdapterDevice::TryDetectFirstConnectedPhysicalPort(uint32& outPort)
@@ -582,7 +640,76 @@ namespace nsyshid
 		return port;
 	}
 
-	void GameCubeAdapterDevice::NormalizeLocalPhysicalPad(GameCube::PadStatus& raw, const GameCube::PadStatus& orig) noexcept
+	void GameCubeAdapterDevice::SetPortStickRangeScale(uint32 port, float mainStickScale, float cStickScale)
+	{
+		if (port >= kTotalGcPorts)
+			return;
+		const float safeMain = SanitizePhysicalStickRangeScale(mainStickScale);
+		const float safeC = SanitizePhysicalStickRangeScale(cStickScale);
+		auto& st = g_portRangeStates[port];
+		st.explicitMainScale.store(safeMain, std::memory_order_relaxed);
+		st.explicitCStickScale.store(safeC, std::memory_order_relaxed);
+		st.explicitOverride.store(true, std::memory_order_release);
+		LogPortStickRangeScaleIfChanged(port, safeMain, safeC, "explicit");
+	}
+
+	void GameCubeAdapterDevice::ClearPortStickRangeScale(uint32 port)
+	{
+		if (port >= kTotalGcPorts)
+			return;
+		auto& st = g_portRangeStates[port];
+		st.explicitOverride.store(false, std::memory_order_release);
+		st.explicitMainScale.store(kDefaultPhysicalStickRangeScale, std::memory_order_relaxed);
+		st.explicitCStickScale.store(kDefaultPhysicalStickRangeScale, std::memory_order_relaxed);
+		const float bridgedMain = st.bridgedMainScale.load(std::memory_order_acquire);
+		const float bridgedC = st.bridgedCStickScale.load(std::memory_order_acquire);
+		LogPortStickRangeScaleIfChanged(port, bridgedMain, bridgedC, "InputManager GameCube profile");
+	}
+
+	float GameCubeAdapterDevice::GetPortMainStickRangeScale(uint32 port) noexcept
+	{
+		float mainScale = kDefaultPhysicalStickRangeScale;
+		float cStickScale = kDefaultPhysicalStickRangeScale;
+		GetEffectivePortStickRangeScales(port, mainScale, cStickScale);
+		return mainScale;
+	}
+
+	float GameCubeAdapterDevice::GetPortCStickRangeScale(uint32 port) noexcept
+	{
+		float mainScale = kDefaultPhysicalStickRangeScale;
+		float cStickScale = kDefaultPhysicalStickRangeScale;
+		GetEffectivePortStickRangeScales(port, mainScale, cStickScale);
+		return cStickScale;
+	}
+
+	void GameCubeAdapterDevice::RefreshPortStickRangeScalesFromInputManager()
+	{
+		if (WindowSystem::InputConfigWindowHasFocus())
+			return;
+		auto& im = InputManager::instance();
+		std::array<EmulatedControllerPtr, 8> slots{};
+		for (size_t i = 0u; i < slots.size(); ++i)
+			slots[i] = im.get_controller(i);
+
+		for (uint32 chan = 0u; chan < kTotalGcPorts; ++chan)
+		{
+			const uint32 adapterIndex = chan / static_cast<uint32>(GameCube::kNumPorts);
+			const uint32 subPort = chan % static_cast<uint32>(GameCube::kNumPorts);
+			float mainScale = kDefaultPhysicalStickRangeScale;
+			float cStickScale = kDefaultPhysicalStickRangeScale;
+			(void)ResolveConfiguredGcPortStickRangeScales(slots, adapterIndex, subPort, mainScale, cStickScale);
+			auto& st = g_portRangeStates[chan];
+			st.bridgedMainScale.store(mainScale, std::memory_order_release);
+			st.bridgedCStickScale.store(cStickScale, std::memory_order_release);
+			if (!st.explicitOverride.load(std::memory_order_acquire))
+				LogPortStickRangeScaleIfChanged(chan, mainScale, cStickScale, "InputManager GameCube profile");
+		}
+	}
+
+	void GameCubeAdapterDevice::NormalizeLocalPhysicalPad(GameCube::PadStatus& raw,
+	                                                      const GameCube::PadStatus& orig,
+	                                                      float mainStickRangeScale,
+	                                                      float cStickRangeScale) noexcept
 	{
 		if (!raw.IsConnected())
 			return;
@@ -591,77 +718,28 @@ namespace nsyshid
 		const bool trigFix = Rollback::IsLocalGcTriggerFixEffective();
 		const uint8_t trigThresh = Rollback::GetLocalGcTriggerFixThreshold();
 		const bool digitalClickPassthrough = Rollback::IsLocalGcDigitalClickPassthroughAllowed();
-		if (profile == wiiunet::smash4::RectangleProfile::Off)
-		{
-			// Real GCC: recenter relative to connect-time sanitized origin.
-			RecenterRawPad(raw, orig);
-			if (!trigFix)
-			{
-				// Vanilla / trigger-fix-OFF path: apply digital-click-only pass-through when NOT
-				// auto-yielded by a guest mod trigger patch. Only mutates raw.triggerL/R if digital
-				// click is pressed while clamped analog < kTriggerLine (48) -> 100% untouched bytes
-				// on every spring-intact OEM GCC input.
-				if (digitalClickPassthrough)
-				{
-					const uint8_t origTl = wiiunet::smash4::retail_clamp_trigger(raw.triggerL);
-					const uint8_t origTr = wiiunet::smash4::retail_clamp_trigger(raw.triggerR);
-					wiiunet::smash4::Smash4Pad s4{};
-					s4.buttons = static_cast<uint16_t>(raw.buttons & 0x0FFFu);
-					s4.tl = origTl;
-					s4.tr = origTr;
-					wiiunet::smash4::apply_local_gc_digital_click_passthrough(s4, true);
-					if (s4.tl != origTl)
-						raw.triggerL = wiiunet::smash4::unclamp_retail_trigger(s4.tl);
-					if (s4.tr != origTr)
-						raw.triggerR = wiiunet::smash4::unclamp_retail_trigger(s4.tr);
-				}
-				raw.preProcessed = true;
-				return;
-			}
-			// Non-Vanilla or Room-toggled GC Trigger Fix enabled: apply pre-wire trigger fix cleanly
-			// in offline/CSS AND online paths without perturbing GCC sticks.
-			wiiunet::smash4::Smash4Pad s4 = wiiunet::smash4::map_raw_gc_to_smash4_pad(
-				raw.buttons, raw.stickX, raw.stickY, raw.cStickX, raw.cStickY,
-				raw.triggerL, raw.triggerR, wiiunet::smash4::RectangleProfile::Off);
-			wiiunet::smash4::apply_local_gc_trigger_fix(s4, true, trigThresh);
-			raw.buttons = s4.buttons;
-			raw.triggerL = wiiunet::smash4::unclamp_retail_trigger(s4.tl);
-			raw.triggerR = wiiunet::smash4::unclamp_retail_trigger(s4.tr);
-			raw.preProcessed = true;
-			return;
-		}
-
-		// B0XX / pico-rectangle profile: fixed digital origin (128,128,128,128,0,0) -
-		// never subtract connect-time origin (mode selection holds buttons at plug-in).
 		const bool remapPplusTaunts =
 			(profile == wiiunet::smash4::RectangleProfile::ProjectPlus) &&
 			Rollback::GetLocalRectanglePplusTauntShield();
-		wiiunet::smash4::Smash4Pad s4 = wiiunet::smash4::map_raw_gc_to_smash4_pad(
-			raw.buttons, raw.stickX, raw.stickY, raw.cStickX, raw.cStickY,
-			raw.triggerL, raw.triggerR, profile, remapPplusTaunts);
-		if (trigFix)
-			wiiunet::smash4::apply_local_gc_trigger_fix(s4, true, trigThresh);
-		else if (digitalClickPassthrough)
-			wiiunet::smash4::apply_local_gc_digital_click_passthrough(s4, true);
-		raw.buttons = s4.buttons;
-		raw.stickX = wiiunet::smash4::unclamp_retail_stick_axis(s4.sx, wiiunet::smash4::kStickDeadzone);
-		raw.stickY = wiiunet::smash4::unclamp_retail_stick_axis(s4.sy, wiiunet::smash4::kStickDeadzone);
-		raw.cStickX = wiiunet::smash4::unclamp_retail_stick_axis(s4.cx, wiiunet::smash4::kSubstickDeadzone);
-		raw.cStickY = wiiunet::smash4::unclamp_retail_stick_axis(s4.cy, wiiunet::smash4::kSubstickDeadzone);
-		raw.triggerL = wiiunet::smash4::unclamp_retail_trigger(s4.tl);
-		raw.triggerR = wiiunet::smash4::unclamp_retail_trigger(s4.tr);
-		raw.preProcessed = true;
+		NormalizePhysicalGcPadCore(raw, orig, profile, remapPplusTaunts,
+		                           trigFix, trigThresh, digitalClickPassthrough,
+		                           mainStickRangeScale, cStickRangeScale);
 #else
-		RecenterRawPad(raw, orig);
+		RecenterRawGcPad(raw, orig);
+		ApplyPhysicalStickRangeScaleToAxes(raw.stickX, raw.stickY, 15, 56, mainStickRangeScale);
+		ApplyPhysicalStickRangeScaleToAxes(raw.cStickX, raw.cStickY, 15, 44, cStickRangeScale);
 		raw.preProcessed = true;
 #endif
 	}
 
 	void GameCubeAdapterDevice::InstallHardwareReportHook()
 	{
-		std::scoped_lock lk(g_reportHookMutex);
-		g_hpadHookInstalled = true;
-		SyncProviderReportHookLocked();
+		{
+			std::scoped_lock lk(g_reportHookMutex);
+			g_hpadHookInstalled = true;
+			SyncProviderReportHookLocked();
+		}
+		RefreshPortStickRangeScalesFromInputManager();
 	}
 
 	void GameCubeAdapterDevice::UninstallHardwareReportHook()
@@ -786,7 +864,10 @@ namespace nsyshid
 				}
 #endif
 			}
-			NormalizeLocalPhysicalPad(processed, orig);
+			float mainStickRangeScale = kDefaultPhysicalStickRangeScale;
+			float cStickRangeScale = kDefaultPhysicalStickRangeScale;
+			GetEffectivePortStickRangeScales(chan, mainStickRangeScale, cStickRangeScale);
+			NormalizeLocalPhysicalPad(processed, orig, mainStickRangeScale, cStickRangeScale);
 			if (pushRing)
 				PushSubframeSample(chan, processed);
 		}
@@ -827,7 +908,10 @@ namespace nsyshid
 				{
 					if (chan == 0u)
 						Rollback::SetLastLocalMappedVpadHold(0u);
-					NormalizeLocalPhysicalPad(vgc, vorig);
+					float mainStickRangeScale = kDefaultPhysicalStickRangeScale;
+					float cStickRangeScale = kDefaultPhysicalStickRangeScale;
+					GetEffectivePortStickRangeScales(chan, mainStickRangeScale, cStickRangeScale);
+					NormalizeLocalPhysicalPad(vgc, vorig, mainStickRangeScale, cStickRangeScale);
 					outPad = vgc;
 					return true;
 				}
@@ -896,7 +980,11 @@ namespace nsyshid
 						if (chan == 0u)
 							Rollback::SetLastLocalMappedVpadHold(0u);
 						const GameCube::PadStatus orig = prov->origin(adapterIndex, port).value_or(GameCube::PadStatus::Neutral());
-						NormalizeLocalPhysicalPad(raw, orig);
+						RefreshInputManagerGcRangeCacheIfDue();
+						float mainStickRangeScale = kDefaultPhysicalStickRangeScale;
+						float cStickRangeScale = kDefaultPhysicalStickRangeScale;
+						GetEffectivePortStickRangeScales(chan, mainStickRangeScale, cStickRangeScale);
+						NormalizeLocalPhysicalPad(raw, orig, mainStickRangeScale, cStickRangeScale);
 						outPad = raw;
 						return true;
 					}
@@ -945,6 +1033,7 @@ namespace nsyshid
 		if (!m_isOpened.exchange(true, std::memory_order_acq_rel))
 		{
 			cemuLog_log(LogType::Force, "[GCAdapter] Emulated WUP-028 (057e:0337) opened by guest");
+			RefreshPortStickRangeScalesFromInputManager();
 		}
 		return true;
 	}

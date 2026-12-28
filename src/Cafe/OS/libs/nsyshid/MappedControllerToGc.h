@@ -4,6 +4,7 @@
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #endif
+#include "input/api/Controller.h"
 #include "input/api/GameCube/GCPadStatus.h"
 #include "input/emulated/ClassicController.h"
 #include "input/emulated/EmulatedController.h"
@@ -12,11 +13,279 @@
 #include "input/emulated/WiimoteController.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <string_view>
 
 namespace nsyshid
 {
+	// Retail Smash 4 PadGc divides clamped HPAD main stick by 54.88f (56 * 0.98) and C-stick by
+	// 43.12f (44 * 0.98). Scaling analog mapped sticks (RectangleProfile::Off) by 55 / 43 matches
+	// offline VPAD/KPAD sensitivity (circularly clamped to retail 56 / 44), while reserving
+	// kSmash4EffectiveStickMax (51) / kSmash4EffectiveSubstickMax (41) strictly for digital
+	// rectangle profiles (RectangleProfile != Off) so Mod X / Mod Y never overshoot.
+	inline constexpr int kMappedAnalogStickMax = 55;
+	inline constexpr int kMappedAnalogSubstickMax = 43;
+
+	// Physical WUP-028 per-port stick range calibration bounds and Cemu GameCubeController defaults.
+	inline constexpr float kMinPhysicalStickRangeScale = 0.50f;
+	inline constexpr float kMaxPhysicalStickRangeScale = 2.00f;
+	inline constexpr float kDefaultPhysicalStickRangeScale = 1.00f;
+	inline constexpr float kCemuDefaultGcAxisRange = 1.20f;
+	inline constexpr float kCemuDefaultGcRotationRange = 1.25f;
+
+	inline float SanitizePhysicalStickRangeScale(float scale) noexcept
+	{
+		if (!std::isfinite(scale) || scale <= 0.0f)
+			return kDefaultPhysicalStickRangeScale;
+		return std::clamp(scale, kMinPhysicalStickRangeScale, kMaxPhysicalStickRangeScale);
+	}
+
+	inline float BridgeConfiguredGcRangeToPhysicalScale(float configuredRange, float cemuDefaultRange) noexcept
+	{
+		if (!std::isfinite(configuredRange) || configuredRange <= 0.0f ||
+		    !std::isfinite(cemuDefaultRange) || cemuDefaultRange <= 0.0f)
+		{
+			return kDefaultPhysicalStickRangeScale;
+		}
+		if (std::fabs(configuredRange - cemuDefaultRange) <= 0.005f)
+			return kDefaultPhysicalStickRangeScale;
+		return SanitizePhysicalStickRangeScale(configuredRange / cemuDefaultRange);
+	}
+
+	inline bool MatchesGcAdapterPortUuid(std::string_view uuid, uint32_t adapterIndex, uint32_t port) noexcept
+	{
+		const size_t sep = uuid.find('_');
+		if (sep == std::string_view::npos || sep == 0u || sep + 1u >= uuid.size())
+			return false;
+		auto parseU32 = [](std::string_view s, uint32_t& out) noexcept -> bool {
+			if (s.empty() || s.size() > 6u)
+				return false;
+			uint32_t v = 0u;
+			for (char ch : s)
+			{
+				if (ch < '0' || ch > '9')
+					return false;
+				v = v * 10u + static_cast<uint32_t>(ch - '0');
+			}
+			out = v;
+			return true;
+		};
+		uint32_t a = 0u;
+		uint32_t p = 0u;
+		if (!parseU32(uuid.substr(0u, sep), a) || !parseU32(uuid.substr(sep + 1u), p))
+			return false;
+		return a == adapterIndex && p == port;
+	}
+
+	inline void RecenterRawGcPad(GameCube::PadStatus& raw, const GameCube::PadStatus& orig) noexcept
+	{
+		auto recenterStick = [](uint8_t val, uint8_t org) noexcept -> uint8_t {
+			return static_cast<uint8_t>(std::clamp(128 + static_cast<int>(val) - static_cast<int>(org), 0, 255));
+		};
+		auto recenterTrig = [](uint8_t val, uint8_t org) noexcept -> uint8_t {
+			return static_cast<uint8_t>(std::clamp(static_cast<int>(val) - static_cast<int>(org), 0, 255));
+		};
+		raw.stickX = recenterStick(raw.stickX, orig.stickX);
+		raw.stickY = recenterStick(raw.stickY, orig.stickY);
+		raw.cStickX = recenterStick(raw.cStickX, orig.cStickX);
+		raw.cStickY = recenterStick(raw.cStickY, orig.cStickY);
+		raw.triggerL = recenterTrig(raw.triggerL, orig.triggerL);
+		raw.triggerR = recenterTrig(raw.triggerR, orig.triggerR);
+	}
+
+	// Scales a recentered 8-bit GC stick pair around retail nn_hpad deadzone + circular radius.
+	// Fast-paths at 1.0f for 100% bit-identical OEM/PhobGCC passthrough.
+	// When scale != 1.0f, deadzone gating runs before scaling so worn-stick rest wobble inside
+	// the retail deadzone is never amplified, and output is circularly clamped strictly inside
+	// the retail disk (cx^2 + cy^2 <= maxRadius^2) so nn_hpad::ClampStickCircle round-trips
+	// losslessly with zero int8 overflow.
+	inline void ApplyPhysicalStickRangeScaleToAxes(uint8_t& rawX, uint8_t& rawY,
+	                                               int deadzone, int maxRadius,
+	                                               float scale) noexcept
+	{
+		const float safeScale = SanitizePhysicalStickRangeScale(scale);
+		if (std::fabs(safeScale - kDefaultPhysicalStickRangeScale) < 1e-4f)
+			return;
+
+		auto stripDeadzone = [deadzone](uint8_t raw) noexcept -> int {
+			const int d = std::clamp(static_cast<int>(raw) - 128, -128, 127);
+			if (-deadzone < d && d < deadzone)
+				return 0;
+			return (d > 0) ? (d - deadzone) : (d + deadzone);
+		};
+
+		const int ax = stripDeadzone(rawX);
+		const int ay = stripDeadzone(rawY);
+		if (ax == 0 && ay == 0)
+		{
+			rawX = 128u;
+			rawY = 128u;
+			return;
+		}
+
+		int64_t sx = static_cast<int64_t>(std::llround(static_cast<double>(ax) * static_cast<double>(safeScale)));
+		int64_t sy = static_cast<int64_t>(std::llround(static_cast<double>(ay) * static_cast<double>(safeScale)));
+		const int64_t r2 = sx * sx + sy * sy;
+		const int64_t maxR = static_cast<int64_t>(maxRadius);
+		if (r2 > maxR * maxR)
+		{
+			const int64_t len = static_cast<int64_t>(std::sqrt(static_cast<double>(r2)));
+			if (len > 0)
+			{
+				sx = (sx * maxR) / len;
+				sy = (sy * maxR) / len;
+			}
+		}
+
+		int8_t cx = static_cast<int8_t>(std::clamp<int64_t>(sx, -maxR, maxR));
+		int8_t cy = static_cast<int8_t>(std::clamp<int64_t>(sy, -maxR, maxR));
+		while (static_cast<int>(cx) * static_cast<int>(cx) +
+		       static_cast<int>(cy) * static_cast<int>(cy) > maxRadius * maxRadius)
+		{
+			const int absX = std::abs(static_cast<int>(cx));
+			const int absY = std::abs(static_cast<int>(cy));
+			if (absX > absY)
+				cx = static_cast<int8_t>(cx > 0 ? cx - 1 : cx + 1);
+			else if (absY > absX)
+				cy = static_cast<int8_t>(cy > 0 ? cy - 1 : cy + 1);
+			else
+			{
+				if (cx != 0) cx = static_cast<int8_t>(cx > 0 ? cx - 1 : cx + 1);
+				if (cy != 0) cy = static_cast<int8_t>(cy > 0 ? cy - 1 : cy + 1);
+			}
+		}
+
+		auto unclamp = [deadzone](int8_t v) noexcept -> uint8_t {
+			if (v == 0) return 128u;
+			const int raw = 128 + static_cast<int>(v) + (v > 0 ? deadzone : -deadzone);
+			return static_cast<uint8_t>(std::clamp(raw, 0, 255));
+		};
+		rawX = unclamp(cx);
+		rawY = unclamp(cy);
+	}
+
+#if defined(ENABLE_4GLORY_PLUGIN)
+	inline void NormalizePhysicalGcPadCore(GameCube::PadStatus& raw,
+	                                       const GameCube::PadStatus& orig,
+	                                       wiiunet::smash4::RectangleProfile profile,
+	                                       bool remapPplusTaunts,
+	                                       bool trigFix,
+	                                       uint8_t trigThresh,
+	                                       bool digitalClickPassthrough,
+	                                       float mainStickRangeScale = kDefaultPhysicalStickRangeScale,
+	                                       float cStickRangeScale = kDefaultPhysicalStickRangeScale) noexcept
+	{
+		if (!raw.IsConnected())
+			return;
+		if (profile == wiiunet::smash4::RectangleProfile::Off)
+		{
+			// Real GCC: recenter relative to connect-time sanitized origin, then apply any
+			// explicit per-port stick range calibration (1.0f fast-path is 100% byte-identical).
+			RecenterRawGcPad(raw, orig);
+			ApplyPhysicalStickRangeScaleToAxes(raw.stickX, raw.stickY,
+			                                   wiiunet::smash4::kStickDeadzone,
+			                                   wiiunet::smash4::kStickMax,
+			                                   mainStickRangeScale);
+			ApplyPhysicalStickRangeScaleToAxes(raw.cStickX, raw.cStickY,
+			                                   wiiunet::smash4::kSubstickDeadzone,
+			                                   wiiunet::smash4::kSubstickMax,
+			                                   cStickRangeScale);
+			if (!trigFix)
+			{
+				// Vanilla / trigger-fix-OFF path: apply digital-click-only pass-through when NOT
+				// auto-yielded by a guest mod trigger patch. Only mutates raw.triggerL/R if digital
+				// click is pressed while clamped analog < kTriggerLine (48) -> 100% untouched bytes
+				// on every spring-intact OEM GCC input.
+				if (digitalClickPassthrough)
+				{
+					const uint8_t origTl = wiiunet::smash4::retail_clamp_trigger(raw.triggerL);
+					const uint8_t origTr = wiiunet::smash4::retail_clamp_trigger(raw.triggerR);
+					wiiunet::smash4::Smash4Pad s4{};
+					s4.buttons = static_cast<uint16_t>(raw.buttons & 0x0FFFu);
+					s4.tl = origTl;
+					s4.tr = origTr;
+					wiiunet::smash4::apply_local_gc_digital_click_passthrough(s4, true);
+					if (s4.tl != origTl)
+						raw.triggerL = wiiunet::smash4::unclamp_retail_trigger(s4.tl);
+					if (s4.tr != origTr)
+						raw.triggerR = wiiunet::smash4::unclamp_retail_trigger(s4.tr);
+				}
+				raw.preProcessed = true;
+				return;
+			}
+			// Non-Vanilla or Room-toggled GC Trigger Fix enabled: apply pre-wire trigger fix cleanly
+			// in offline/CSS AND online paths without perturbing GCC sticks.
+			wiiunet::smash4::Smash4Pad s4 = wiiunet::smash4::map_raw_gc_to_smash4_pad(
+				raw.buttons, raw.stickX, raw.stickY, raw.cStickX, raw.cStickY,
+				raw.triggerL, raw.triggerR, wiiunet::smash4::RectangleProfile::Off);
+			wiiunet::smash4::apply_local_gc_trigger_fix(s4, true, trigThresh);
+			raw.buttons = s4.buttons;
+			raw.triggerL = wiiunet::smash4::unclamp_retail_trigger(s4.tl);
+			raw.triggerR = wiiunet::smash4::unclamp_retail_trigger(s4.tr);
+			raw.preProcessed = true;
+			return;
+		}
+
+		// B0XX / pico-rectangle profile: fixed digital origin (128,128,128,128,0,0) -
+		// never subtract connect-time origin or apply analog stick-range scaling.
+		wiiunet::smash4::Smash4Pad s4 = wiiunet::smash4::map_raw_gc_to_smash4_pad(
+			raw.buttons, raw.stickX, raw.stickY, raw.cStickX, raw.cStickY,
+			raw.triggerL, raw.triggerR, profile, remapPplusTaunts);
+		if (trigFix)
+			wiiunet::smash4::apply_local_gc_trigger_fix(s4, true, trigThresh);
+		else if (digitalClickPassthrough)
+			wiiunet::smash4::apply_local_gc_digital_click_passthrough(s4, true);
+		raw.buttons = s4.buttons;
+		raw.stickX = wiiunet::smash4::unclamp_retail_stick_axis(s4.sx, wiiunet::smash4::kStickDeadzone);
+		raw.stickY = wiiunet::smash4::unclamp_retail_stick_axis(s4.sy, wiiunet::smash4::kStickDeadzone);
+		raw.cStickX = wiiunet::smash4::unclamp_retail_stick_axis(s4.cx, wiiunet::smash4::kSubstickDeadzone);
+		raw.cStickY = wiiunet::smash4::unclamp_retail_stick_axis(s4.cy, wiiunet::smash4::kSubstickDeadzone);
+		raw.triggerL = wiiunet::smash4::unclamp_retail_trigger(s4.tl);
+		raw.triggerR = wiiunet::smash4::unclamp_retail_trigger(s4.tr);
+		raw.preProcessed = true;
+	}
+#endif
+
+	// Inspects loaded Cemu EmulatedController slots for an explicit non-default <api>GameCube</api>
+	// <axis><range> or <rotation><range> override matching (adapterIndex, port). Untouched stock
+	// Cemu defaults (1.20f / 1.25f) and non-GameCube APIs are ignored so OEM/PhobGCC stays 1.00f.
+	inline bool ResolveConfiguredGcPortStickRangeScales(const std::array<EmulatedControllerPtr, 8>& slots,
+	                                                    uint32_t adapterIndex,
+	                                                    uint32_t port,
+	                                                    float& outMainScale,
+	                                                    float& outCStickScale) noexcept
+	{
+		outMainScale = kDefaultPhysicalStickRangeScale;
+		outCStickScale = kDefaultPhysicalStickRangeScale;
+		for (const auto& ctrl : slots)
+		{
+			if (!ctrl)
+				continue;
+			for (const auto& dev : ctrl->get_controllers())
+			{
+				if (!dev || dev->api() != InputAPI::GameCube)
+					continue;
+				if (!MatchesGcAdapterPortUuid(dev->uuid(), adapterIndex, port))
+					continue;
+				const auto settings = dev->get_settings();
+				const float mainScale = BridgeConfiguredGcRangeToPhysicalScale(
+					settings.axis.range, kCemuDefaultGcAxisRange);
+				const float cStickScale = BridgeConfiguredGcRangeToPhysicalScale(
+					settings.rotation.range, kCemuDefaultGcRotationRange);
+				if (std::fabs(mainScale - kDefaultPhysicalStickRangeScale) >= 1e-4f ||
+				    std::fabs(cStickScale - kDefaultPhysicalStickRangeScale) >= 1e-4f)
+				{
+					outMainScale = mainScale;
+					outCStickScale = cStickScale;
+					return true;
+				}
+			}
+		}
+		return false;
+	}
 	inline void MapNormalizedStickToGcBytes(float vx, float vy, int effMax, int maxRadius, int deadzone,
 	                                        uint8_t& outX, uint8_t& outY) noexcept
 	{
@@ -55,20 +324,29 @@ namespace nsyshid
 
 	inline void FinalizeMappedGcPad(GameCube::PadStatus& pad, uint16_t btns,
 	                                float lx, float ly, float rx, float ry,
-	                                bool gcTriggerFixEffective, uint8_t gcTriggerFixThreshold) noexcept
+	                                bool gcTriggerFixEffective, uint8_t gcTriggerFixThreshold
+#if defined(ENABLE_4GLORY_PLUGIN)
+	                                , wiiunet::smash4::RectangleProfile rectangleProfile = wiiunet::smash4::RectangleProfile::Off
+#endif
+	                                ) noexcept
 	{
 #if defined(ENABLE_4GLORY_PLUGIN)
-		constexpr int kEffStickMax = wiiunet::smash4::kSmash4EffectiveStickMax;
+		const bool useRectangleEffectiveMax = (rectangleProfile != wiiunet::smash4::RectangleProfile::Off);
+		const int effStickMax = useRectangleEffectiveMax
+			? wiiunet::smash4::kSmash4EffectiveStickMax
+			: kMappedAnalogStickMax;
 		constexpr int kMaxStickRad = wiiunet::smash4::kStickMax;
 		constexpr int kStickDz = wiiunet::smash4::kStickDeadzone;
-		constexpr int kEffSubMax = wiiunet::smash4::kSmash4EffectiveSubstickMax;
+		const int effSubMax = useRectangleEffectiveMax
+			? wiiunet::smash4::kSmash4EffectiveSubstickMax
+			: kMappedAnalogSubstickMax;
 		constexpr int kMaxSubRad = wiiunet::smash4::kSubstickMax;
 		constexpr int kSubDz = wiiunet::smash4::kSubstickDeadzone;
 #else
-		constexpr int kEffStickMax = 51;
+		constexpr int effStickMax = kMappedAnalogStickMax;
 		constexpr int kMaxStickRad = 56;
 		constexpr int kStickDz = 15;
-		constexpr int kEffSubMax = 41;
+		constexpr int effSubMax = kMappedAnalogSubstickMax;
 		constexpr int kMaxSubRad = 44;
 		constexpr int kSubDz = 15;
 		(void)gcTriggerFixEffective;
@@ -76,8 +354,8 @@ namespace nsyshid
 #endif
 		pad = GameCube::PadStatus::Neutral();
 		pad.buttons = btns;
-		MapNormalizedStickToGcBytes(lx, ly, kEffStickMax, kMaxStickRad, kStickDz, pad.stickX, pad.stickY);
-		MapNormalizedStickToGcBytes(rx, ry, kEffSubMax, kMaxSubRad, kSubDz, pad.cStickX, pad.cStickY);
+		MapNormalizedStickToGcBytes(lx, ly, effStickMax, kMaxStickRad, kStickDz, pad.stickX, pad.stickY);
+		MapNormalizedStickToGcBytes(rx, ry, effSubMax, kMaxSubRad, kSubDz, pad.cStickX, pad.cStickY);
 		// Wii U GamePad (VPAD), ProController, Classic, and Wiimote have digital-only triggers
 		// offline; gate mapped GC trigger bytes strictly on digital activation so partial
 		// analog pulls on XInput/ProGCC triggers never fire ghost shields online.
@@ -110,8 +388,22 @@ namespace nsyshid
 	                                           bool gcTriggerFixEffective,
 	                                           uint8_t gcTriggerFixThreshold,
 	                                           GameCube::PadStatus& outPad,
-	                                           uint32_t* outRawVpadButtons = nullptr)
+	                                           uint32_t* outRawVpadButtons = nullptr
+#if defined(ENABLE_4GLORY_PLUGIN)
+	                                           , wiiunet::smash4::RectangleProfile rectangleProfile = wiiunet::smash4::RectangleProfile::Off
+#endif
+	                                           )
 	{
+		auto finalizePad = [&](uint16_t buttons, float lx, float ly, float rx, float ry) noexcept {
+#if defined(ENABLE_4GLORY_PLUGIN)
+			FinalizeMappedGcPad(outPad, buttons, lx, ly, rx, ry,
+			                    gcTriggerFixEffective, gcTriggerFixThreshold, rectangleProfile);
+#else
+			FinalizeMappedGcPad(outPad, buttons, lx, ly, rx, ry,
+			                    gcTriggerFixEffective, gcTriggerFixThreshold);
+#endif
+		};
+
 		// Refresh underlying host controller state (Keyboard/SDL/XInput/DirectInput/DSU/Wiimote)
 		// when Input Settings is not open. During rollback matches guest VPADRead/KPADRead are
 		// suppressed, so this is the sole poll site keeping m_last_state live in-match.
@@ -164,8 +456,7 @@ namespace nsyshid
 
 			const glm::vec2 stick = vpad->get_axis();
 			const glm::vec2 cstick = vpad->get_rotation();
-			FinalizeMappedGcPad(outPad, btns, stick.x, stick.y, cstick.x, cstick.y,
-			                    gcTriggerFixEffective, gcTriggerFixThreshold);
+			finalizePad(btns, stick.x, stick.y, cstick.x, cstick.y);
 			return true;
 		}
 		if (ctrl.type() == EmulatedController::Type::Pro)
@@ -209,8 +500,7 @@ namespace nsyshid
 
 			const glm::vec2 stick = pro->get_axis();
 			const glm::vec2 cstick = pro->get_rotation();
-			FinalizeMappedGcPad(outPad, btns, stick.x, stick.y, cstick.x, cstick.y,
-			                    gcTriggerFixEffective, gcTriggerFixThreshold);
+			finalizePad(btns, stick.x, stick.y, cstick.x, cstick.y);
 			return true;
 		}
 		if (ctrl.type() == EmulatedController::Type::Classic)
@@ -254,8 +544,7 @@ namespace nsyshid
 
 			const glm::vec2 stick = cl->get_axis();
 			const glm::vec2 cstick = cl->get_rotation();
-			FinalizeMappedGcPad(outPad, btns, stick.x, stick.y, cstick.x, cstick.y,
-			                    gcTriggerFixEffective, gcTriggerFixThreshold);
+			finalizePad(btns, stick.x, stick.y, cstick.x, cstick.y);
 			return true;
 		}
 		if (ctrl.type() == EmulatedController::Type::Wiimote)
@@ -284,8 +573,7 @@ namespace nsyshid
 				if (wii->is_mapping_down(WiimoteController::kButtonId_Left)) btns |= GameCube::BTN_LEFT;
 				if (wii->is_mapping_down(WiimoteController::kButtonId_Right)) btns |= GameCube::BTN_RIGHT;
 				const glm::vec2 stick = wii->get_axis();
-				FinalizeMappedGcPad(outPad, btns, stick.x, stick.y, 0.0f, 0.0f,
-				                    gcTriggerFixEffective, gcTriggerFixThreshold);
+				finalizePad(btns, stick.x, stick.y, 0.0f, 0.0f);
 				return true;
 			}
 			// Sideways Wii Remote (90-degree CCW D-pad orientation):
@@ -302,8 +590,7 @@ namespace nsyshid
 			if (wii->is_mapping_down(WiimoteController::kButtonId_A)) btns |= GameCube::BTN_Z;
 			if (wii->is_mapping_down(WiimoteController::kButtonId_Plus)) btns |= GameCube::BTN_START;
 			if (wii->is_mapping_down(WiimoteController::kButtonId_Minus)) btns |= GameCube::BTN_UP;
-			FinalizeMappedGcPad(outPad, btns, sx, sy, 0.0f, 0.0f,
-			                    gcTriggerFixEffective, gcTriggerFixThreshold);
+			finalizePad(btns, sx, sy, 0.0f, 0.0f);
 			return true;
 		}
 		return false;

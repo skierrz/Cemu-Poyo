@@ -69,7 +69,15 @@ namespace nsyshid
 		                               GameCube::Clock::time_point timestamp);
 
 		static void RecenterRawPad(GameCube::PadStatus& raw, const GameCube::PadStatus& orig) noexcept;
-		static void NormalizeLocalPhysicalPad(GameCube::PadStatus& raw, const GameCube::PadStatus& orig) noexcept;
+		static void NormalizeLocalPhysicalPad(GameCube::PadStatus& raw,
+		                                      const GameCube::PadStatus& orig,
+		                                      float mainStickRangeScale = 1.0f,
+		                                      float cStickRangeScale = 1.0f) noexcept;
+		static void SetPortStickRangeScale(uint32 port, float mainStickScale, float cStickScale = 1.0f);
+		static void ClearPortStickRangeScale(uint32 port);
+		static float GetPortMainStickRangeScale(uint32 port) noexcept;
+		static float GetPortCStickRangeScale(uint32 port) noexcept;
+		static void RefreshPortStickRangeScalesFromInputManager();
 		static bool SampleLocalHostPadForAdapter(uint32 adapterIndex, uint32 port, GameCube::PadStatus& outPad, bool allowMappedFallback = true);
 		static bool SampleLocalHostPad(uint32 port, GameCube::PadStatus& outPad, bool allowMappedFallback = true);
 		static bool IsPhysicalAdapterConnected(uint32 adapterIndex);

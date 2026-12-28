@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -642,6 +643,437 @@ namespace
 		CHECK(a0[0].IsConnected() && a0[1].IsConnected() && a0[2].IsConnected() && a0[3].IsConnected());
 		CHECK(a1[0].IsConnected() && a1[1].IsConnected() && !a1[2].IsConnected() && !a1[3].IsConnected());
 	}
+	// 11. RC 1B: Mapped analog stick online parity (vx = 0.78..0.81 must dash in Vanilla >= 42 & 4xM >= 43)
+	//     while RectangleProfile != Off preserves kSmash4EffectiveStickMax = 51 / kSmash4EffectiveSubstickMax = 41.
+	void TestMappedAnalogStickOnlineParity()
+	{
+		using namespace wiiunet::smash4;
+		auto readClampedMain = [](const GameCube::PadStatus& pad, int8_t& sx, int8_t& sy) {
+			retail_clamp_stick_circle(pad.stickX, pad.stickY, kStickDeadzone, kStickMax, sx, sy);
+		};
+		auto readClampedSub = [](const GameCube::PadStatus& pad, int8_t& cx, int8_t& cy) {
+			retail_clamp_stick_circle(pad.cStickX, pad.cStickY, kSubstickDeadzone, kSubstickMax, cx, cy);
+		};
+
+		// Analog sticks (RectangleProfile::Off) at vx = 0.78..0.81 dash offline & in Training Room;
+		// online MUST reach hpad_s8 >= 42 (Vanilla dash >= 0.80) AND >= 43 (4xM dash >= 0.83).
+		for (float vx : { 0.78f, 0.79f, 0.80f, 0.81f })
+		{
+			GameCube::PadStatus pad{};
+			nsyshid::FinalizeMappedGcPad(pad, 0u, vx, 0.0f, 0.0f, 0.0f, false, 0u, RectangleProfile::Off);
+			int8_t sx = 0, sy = 0;
+			readClampedMain(pad, sx, sy);
+			CHECK(sx >= kMainDashSmash);     // >= 42 (Vanilla dash)
+			CHECK(sx >= kMainDashSmash4xM);  // >= 43 (4xM dash)
+			CHECK(sy == 0);
+
+			// Negative direction symmetry
+			GameCube::PadStatus negPad{};
+			nsyshid::FinalizeMappedGcPad(negPad, 0u, -vx, 0.0f, 0.0f, 0.0f, false, 0u, RectangleProfile::Off);
+			int8_t nsx = 0, nsy = 0;
+			readClampedMain(negPad, nsx, nsy);
+			CHECK(nsx == -sx && nsy == 0);
+		}
+
+		// Full pure cardinal still snaps to retail kStickMax (56) for full CSS cursor speed;
+		// full square-gate diagonal (1.0, 1.0) stays circularly clamped within retail radius 56.
+		{
+			GameCube::PadStatus card{}, diag{};
+			nsyshid::FinalizeMappedGcPad(card, 0u, 1.0f, 0.0f, 0.0f, -1.0f, false, 0u, RectangleProfile::Off);
+			int8_t sx = 0, sy = 0, cx = 0, cy = 0;
+			readClampedMain(card, sx, sy);
+			readClampedSub(card, cx, cy);
+			CHECK(sx == kStickMax && sy == 0);
+			CHECK(cx == 0 && cy == -kSubstickMax);
+
+			nsyshid::FinalizeMappedGcPad(diag, 0u, 1.0f, 1.0f, 1.0f, 1.0f, false, 0u, RectangleProfile::Off);
+			readClampedMain(diag, sx, sy);
+			readClampedSub(diag, cx, cy);
+			CHECK(sx == sy && sx > 0);
+			CHECK(static_cast<int>(sx) * sx + static_cast<int>(sy) * sy <= (kStickMax + 1) * (kStickMax + 1));
+			CHECK(cx == cy && cx > 0);
+			CHECK(static_cast<int>(cx) * cx + static_cast<int>(cy) * cy <= (kSubstickMax + 1) * (kSubstickMax + 1));
+		}
+
+		// C-stick parity: rx = 0.48f triggers C-stick offline (trunc(0.48*127)/118 = 0.5085 >= 0.50);
+		// online analog scaling (43) must reach hpad_c_s8 >= kCStickLine (21).
+		{
+			GameCube::PadStatus cpad{};
+			nsyshid::FinalizeMappedGcPad(cpad, 0u, 0.0f, 0.0f, 0.48f, 0.0f, false, 0u, RectangleProfile::Off);
+			int8_t cx = 0, cy = 0;
+			readClampedSub(cpad, cx, cy);
+			CHECK(cx >= kCStickLine && cy == 0);
+		}
+
+		// Digital rectangle profiles MUST preserve kSmash4EffectiveStickMax (51) / kSmash4EffectiveSubstickMax (41)
+		// so Mod X / Mod Y coordinates never overshoot.
+		for (RectangleProfile prof : { RectangleProfile::ProjectPlus, RectangleProfile::Ultimate })
+		{
+			GameCube::PadStatus rpad{};
+			nsyshid::FinalizeMappedGcPad(rpad, 0u, 0.70f, 0.0f, 0.48f, 0.0f, false, 0u, prof);
+			int8_t sx = 0, sy = 0, cx = 0, cy = 0;
+			readClampedMain(rpad, sx, sy);
+			readClampedSub(rpad, cx, cy);
+			CHECK(sx == 36 && sy == 0); // lround(0.70 * 51) == 36
+			CHECK(cx == 20 && cy == 0); // lround(0.48 * 41) == 20
+		}
+
+		// End-to-end ProController live sampling at effective axis.x = 0.80f:
+		// RectangleProfile::Off -> >= 43 (dashes in Vanilla & 4xM); ProjectPlus -> 41 (preserves 51).
+		{
+			auto dev = std::make_shared<LiveMockController>(InputAPI::SDLController, "xbox-analog-0", "Xbox Pad", true);
+			ControllerBase::Settings s = dev->get_settings();
+			s.axis.deadzone = 0.0f;
+			s.axis.range = 1.0f;
+			dev->set_settings(s);
+
+			ProController pro(0);
+			pro.add_controller(dev);
+			pro.set_mapping(ProController::kButtonId_StickL_Left, dev, kAxisXN);
+			pro.set_mapping(ProController::kButtonId_StickL_Right, dev, kAxisXP);
+			pro.set_mapping(ProController::kButtonId_StickL_Up, dev, kAxisYN);
+			pro.set_mapping(ProController::kButtonId_StickL_Down, dev, kAxisYP);
+
+			// Calibrate rest origin at neutral (0, 0) before deflecting the stick.
+			GameCube::PadStatus padNeutral{}, padOff{}, padRect{};
+			CHECK(nsyshid::SampleMappedEmulatedController(
+				pro, false, Rollback::MappedShoulderRouting{}, false, 0u, padNeutral, nullptr, RectangleProfile::Off));
+
+			RawSnapshot live{};
+			live.axis.x = 0.80f;
+			dev->set_live_state(live);
+			CHECK(nsyshid::SampleMappedEmulatedController(
+				pro, false, Rollback::MappedShoulderRouting{}, false, 0u, padOff, nullptr, RectangleProfile::Off));
+			CHECK(nsyshid::SampleMappedEmulatedController(
+				pro, false, Rollback::MappedShoulderRouting{}, false, 0u, padRect, nullptr, RectangleProfile::ProjectPlus));
+			int8_t sxOff = 0, syOff = 0, sxRect = 0, syRect = 0;
+			readClampedMain(padOff, sxOff, syOff);
+			readClampedMain(padRect, sxRect, syRect);
+			CHECK(sxOff >= kMainDashSmash4xM && syOff == 0);
+			CHECK(sxRect == 41 && syRect == 0);
+		}
+	}
+
+	// 12. RC 1A: WUP-028 per-port physical stick range calibration (1.0f byte-exact, 1.30f lifts worn
+	//     delta=54 past hpad_s8 >= 42/43 without deadzone drift or overflow, strict circular disk clamp).
+	void TestWup028PhysicalStickRangeCalibration()
+	{
+		using namespace wiiunet::smash4;
+		auto readClampedMain = [](const GameCube::PadStatus& pad, int8_t& sx, int8_t& sy) {
+			retail_clamp_stick_circle(pad.stickX, pad.stickY, kStickDeadzone, kStickMax, sx, sy);
+		};
+		auto readClampedSub = [](const GameCube::PadStatus& pad, int8_t& cx, int8_t& cy) {
+			retail_clamp_stick_circle(pad.cStickX, pad.cStickY, kSubstickDeadzone, kSubstickMax, cx, cy);
+		};
+
+		// (a) Byte-exact parity at 1.00f across all 256 raw stick values and off-center origins.
+		for (uint8_t orgVal : { uint8_t{122u}, uint8_t{128u}, uint8_t{134u} })
+		{
+			GameCube::PadStatus orig = GameCube::PadStatus::Neutral();
+			orig.stickX = orgVal;
+			orig.stickY = static_cast<uint8_t>(256u - orgVal);
+			orig.cStickX = orgVal;
+			orig.cStickY = 128u;
+			for (int v = 0; v <= 255; ++v)
+			{
+				GameCube::PadStatus baseline = GameCube::PadStatus::Neutral();
+				baseline.stickX = static_cast<uint8_t>(v);
+				baseline.stickY = static_cast<uint8_t>(255 - v);
+				baseline.cStickX = static_cast<uint8_t>(v);
+				baseline.cStickY = static_cast<uint8_t>(v);
+				baseline.triggerL = 20u;
+				baseline.triggerR = 90u;
+				GameCube::PadStatus scaled1 = baseline;
+
+				nsyshid::RecenterRawGcPad(baseline, orig);
+				nsyshid::NormalizePhysicalGcPadCore(
+					scaled1, orig, RectangleProfile::Off, false, false, 0u, false, 1.0f, 1.0f);
+				CHECK(scaled1 == baseline);
+				CHECK(scaled1.preProcessed);
+			}
+		}
+
+		// (b) Worn OEM GCC stick (delta = 54 -> hpad_s8 = 39 < 42 at 1.0f) lifted by 1.30f past >= 42 & >= 43.
+		{
+			GameCube::PadStatus orig = GameCube::PadStatus::Neutral();
+			orig.stickX = 132u; // non-128 natural connect origin
+			GameCube::PadStatus wornAt1 = GameCube::PadStatus::Neutral();
+			wornAt1.stickX = static_cast<uint8_t>(132u + 54u); // delta = +54
+			GameCube::PadStatus wornAt130 = wornAt1;
+			GameCube::PadStatus wornNeg130 = GameCube::PadStatus::Neutral();
+			wornNeg130.stickX = static_cast<uint8_t>(132u - 54u); // delta = -54
+
+			nsyshid::NormalizePhysicalGcPadCore(
+				wornAt1, orig, RectangleProfile::Off, false, false, 0u, false, 1.0f, 1.0f);
+			nsyshid::NormalizePhysicalGcPadCore(
+				wornAt130, orig, RectangleProfile::Off, false, false, 0u, false, 1.30f, 1.0f);
+			nsyshid::NormalizePhysicalGcPadCore(
+				wornNeg130, orig, RectangleProfile::Off, false, false, 0u, false, 1.30f, 1.0f);
+
+			int8_t sx1 = 0, sy1 = 0, sx130 = 0, sy130 = 0, nsx130 = 0, nsy130 = 0;
+			readClampedMain(wornAt1, sx1, sy1);
+			readClampedMain(wornAt130, sx130, sy130);
+			readClampedMain(wornNeg130, nsx130, nsy130);
+			CHECK(sx1 == 39 && sy1 == 0);
+			CHECK(sx130 >= kMainDashSmash && sx130 >= kMainDashSmash4xM && sx130 <= kStickMax && sy130 == 0);
+			CHECK(nsx130 == -sx130 && nsy130 == 0);
+		}
+
+		// (c) Worn C-stick (delta = 34 -> hpad_c_s8 = 19 < 21 at 1.0f) lifted by 1.30f past kCStickLine (21).
+		{
+			const GameCube::PadStatus orig = GameCube::PadStatus::Neutral();
+			GameCube::PadStatus c1 = GameCube::PadStatus::Neutral();
+			c1.cStickX = static_cast<uint8_t>(128u + 34u);
+			GameCube::PadStatus c130 = c1;
+			nsyshid::NormalizePhysicalGcPadCore(c1, orig, RectangleProfile::Off, false, false, 0u, false, 1.0f, 1.0f);
+			nsyshid::NormalizePhysicalGcPadCore(c130, orig, RectangleProfile::Off, false, false, 0u, false, 1.0f, 1.30f);
+			int8_t cx1 = 0, cy1 = 0, cx130 = 0, cy130 = 0;
+			readClampedSub(c1, cx1, cy1);
+			readClampedSub(c130, cx130, cy130);
+			CHECK(cx1 == 19 && cy1 == 0);
+			CHECK(cx130 >= kCStickLine && cx130 <= kSubstickMax && cy130 == 0);
+		}
+
+		// (d) Deadzone invariance: rest wobble inside retail deadzone (|delta| <= 15) stays 0 even at 2.00f.
+		{
+			const GameCube::PadStatus orig = GameCube::PadStatus::Neutral();
+			for (int d = -kStickDeadzone; d <= kStickDeadzone; ++d)
+			{
+				GameCube::PadStatus p = GameCube::PadStatus::Neutral();
+				p.stickX = static_cast<uint8_t>(128 + d);
+				p.stickY = static_cast<uint8_t>(128 - d);
+				nsyshid::NormalizePhysicalGcPadCore(p, orig, RectangleProfile::Off, false, false, 0u, false, 2.00f, 2.00f);
+				int8_t sx = 0, sy = 0;
+				readClampedMain(p, sx, sy);
+				CHECK(sx == 0 && sy == 0);
+			}
+		}
+
+		// (e) Property sweep: strict circular disk membership, exact lossless round-trip, 45-deg & odd symmetry.
+		static constexpr int kDeltas[] = { -128, -100, -80, -54, -30, -15, -14, 0, 14, 15, 30, 54, 80, 100, 127 };
+		static constexpr float kScales[] = { 0.50f, 0.75f, 1.00f, 1.15f, 1.30f, 1.65f, 2.00f };
+		const GameCube::PadStatus orig = GameCube::PadStatus::Neutral();
+		for (float sc : kScales)
+		{
+			for (int dx : kDeltas)
+			{
+				for (int dy : kDeltas)
+				{
+					GameCube::PadStatus p = GameCube::PadStatus::Neutral();
+					p.stickX = static_cast<uint8_t>(std::clamp(128 + dx, 0, 255));
+					p.stickY = static_cast<uint8_t>(std::clamp(128 + dy, 0, 255));
+					p.cStickX = p.stickX;
+					p.cStickY = p.stickY;
+					nsyshid::NormalizePhysicalGcPadCore(p, orig, RectangleProfile::Off, false, false, 0u, false, sc, sc);
+
+					int8_t sx = 0, sy = 0, cx = 0, cy = 0;
+					readClampedMain(p, sx, sy);
+					readClampedSub(p, cx, cy);
+					CHECK(sx >= -kStickMax && sx <= kStickMax && sy >= -kStickMax && sy <= kStickMax);
+					CHECK(cx >= -kSubstickMax && cx <= kSubstickMax && cy >= -kSubstickMax && cy <= kSubstickMax);
+					if (std::fabs(sc - 1.0f) >= 1e-4f)
+					{
+						// Scaled path strictly guarantees retail disk membership (cx^2 + cy^2 <= R^2)
+						// and exact lossless round-trip through nn_hpad::ClampStickCircle.
+						CHECK(static_cast<int>(sx) * sx + static_cast<int>(sy) * sy <= kStickMax * kStickMax);
+						CHECK(static_cast<int>(cx) * cx + static_cast<int>(cy) * cy <= kSubstickMax * kSubstickMax);
+						CHECK(p.stickX == unclamp_retail_stick_axis(sx, kStickDeadzone));
+						CHECK(p.stickY == unclamp_retail_stick_axis(sy, kStickDeadzone));
+						CHECK(p.cStickX == unclamp_retail_stick_axis(cx, kSubstickDeadzone));
+						CHECK(p.cStickY == unclamp_retail_stick_axis(cy, kSubstickDeadzone));
+					}
+					else
+					{
+						// 1.0f passthrough leaves raw bytes untouched; retail integer sqrt truncation
+						// bounds radius to <= R + 1.
+						CHECK(static_cast<int>(sx) * sx + static_cast<int>(sy) * sy <= (kStickMax + 1) * (kStickMax + 1));
+						CHECK(static_cast<int>(cx) * cx + static_cast<int>(cy) * cy <= (kSubstickMax + 1) * (kSubstickMax + 1));
+					}
+
+					if (dx == dy && dx != -128)
+					{
+						CHECK(sx == sy);
+						CHECK(cx == cy);
+					}
+					if (dx != -128 && dy != -128)
+					{
+						GameCube::PadStatus neg = GameCube::PadStatus::Neutral();
+						neg.stickX = static_cast<uint8_t>(std::clamp(128 - dx, 0, 255));
+						neg.stickY = static_cast<uint8_t>(std::clamp(128 - dy, 0, 255));
+						nsyshid::NormalizePhysicalGcPadCore(neg, orig, RectangleProfile::Off, false, false, 0u, false, sc, sc);
+						int8_t nsx = 0, nsy = 0;
+						readClampedMain(neg, nsx, nsy);
+						CHECK(nsx == -sx && nsy == -sy);
+					}
+				}
+			}
+		}
+
+		// (f) RectangleProfile != Off ignores analog range scale (preserves exact B0XX coordinates).
+		{
+			GameCube::PadStatus r1 = GameCube::PadStatus::Neutral();
+			r1.stickX = 198u;
+			r1.stickY = 159u;
+			GameCube::PadStatus r130 = r1;
+			nsyshid::NormalizePhysicalGcPadCore(r1, orig, RectangleProfile::ProjectPlus, false, false, 0u, false, 1.0f, 1.0f);
+			nsyshid::NormalizePhysicalGcPadCore(r130, orig, RectangleProfile::ProjectPlus, false, false, 0u, false, 1.30f, 1.30f);
+			CHECK(r1 == r130);
+		}
+
+		// (g) Disconnected pad is untouched.
+		{
+			GameCube::PadStatus disc{};
+			disc.stickX = 200u;
+			nsyshid::NormalizePhysicalGcPadCore(disc, orig, RectangleProfile::Off, false, false, 0u, false, 1.30f, 1.30f);
+			CHECK(!disc.IsConnected() && disc.stickX == 200u);
+		}
+	}
+
+	// 13. RC 1A: InputManager <api>GameCube</api> <axis><range> bridge to native WUP-028 per-port scale.
+	void TestInputManagerGcRangeBridge()
+	{
+		// UUID parser edge cases
+		CHECK(nsyshid::MatchesGcAdapterPortUuid("0_0", 0u, 0u));
+		CHECK(nsyshid::MatchesGcAdapterPortUuid("1_3", 1u, 3u));
+		CHECK(!nsyshid::MatchesGcAdapterPortUuid("0_1", 0u, 0u));
+		CHECK(!nsyshid::MatchesGcAdapterPortUuid("", 0u, 0u));
+		CHECK(!nsyshid::MatchesGcAdapterPortUuid("0_", 0u, 0u));
+		CHECK(!nsyshid::MatchesGcAdapterPortUuid("_0", 0u, 0u));
+		CHECK(!nsyshid::MatchesGcAdapterPortUuid("0_0_0", 0u, 0u));
+		CHECK(!nsyshid::MatchesGcAdapterPortUuid("0_a", 0u, 0u));
+		CHECK(!nsyshid::MatchesGcAdapterPortUuid("dualsense-0", 0u, 0u));
+
+		// Scalar range bridging math
+		CHECK(std::fabs(nsyshid::BridgeConfiguredGcRangeToPhysicalScale(1.20f, 1.20f) - 1.00f) < 1e-4f);
+		CHECK(std::fabs(nsyshid::BridgeConfiguredGcRangeToPhysicalScale(1.25f, 1.25f) - 1.00f) < 1e-4f);
+		CHECK(std::fabs(nsyshid::BridgeConfiguredGcRangeToPhysicalScale(1.56f, 1.20f) - 1.30f) < 1e-4f);
+		CHECK(std::fabs(nsyshid::BridgeConfiguredGcRangeToPhysicalScale(1.35f, 1.20f) - 1.125f) < 1e-4f);
+		CHECK(std::fabs(nsyshid::BridgeConfiguredGcRangeToPhysicalScale(3.00f, 1.20f) - 2.00f) < 1e-4f);
+		CHECK(std::fabs(nsyshid::BridgeConfiguredGcRangeToPhysicalScale(0.30f, 1.20f) - 0.50f) < 1e-4f);
+
+		// End-to-end EmulatedController slot resolution
+		std::array<EmulatedControllerPtr, 8> slots{};
+		auto vpad0 = std::make_shared<VPADController>(0);
+		auto pro1 = std::make_shared<ProController>(1);
+		slots[0] = vpad0;
+		slots[1] = pro1;
+
+		// Stock untouched GameCube defaults (1.20 / 1.25) + non-GC controller with 1.80 -> must yield 1.00f!
+		auto gcDefault = std::make_shared<LiveMockController>(InputAPI::GameCube, "0_0", "Controller 1", true);
+		ControllerBase::Settings sDef{};
+		sDef.axis.range = 1.20f;
+		sDef.rotation.range = 1.25f;
+		gcDefault->set_settings(sDef);
+
+		auto sdlHigh = std::make_shared<LiveMockController>(InputAPI::SDLController, "0_0", "SDL Pad", true);
+		ControllerBase::Settings sSdl{};
+		sSdl.axis.range = 1.80f;
+		sSdl.rotation.range = 1.80f;
+		sdlHigh->set_settings(sSdl);
+
+		vpad0->add_controller(gcDefault);
+		vpad0->add_controller(sdlHigh);
+
+		float mainScale = 0.0f, cScale = 0.0f;
+		CHECK(!nsyshid::ResolveConfiguredGcPortStickRangeScales(slots, 0u, 0u, mainScale, cScale));
+		CHECK(std::fabs(mainScale - 1.00f) < 1e-4f && std::fabs(cScale - 1.00f) < 1e-4f);
+
+		// Explicit worn-stick override in slot 1 for 0_0 (1.56 / 1.50) must override slot 0's stock default
+		// and must NOT leak into port 0_1 or adapter 1 port 0!
+		auto gcWorn = std::make_shared<LiveMockController>(InputAPI::GameCube, "0_0", "Controller 1", true);
+		ControllerBase::Settings sWorn{};
+		sWorn.axis.range = 1.56f;      // 1.56 / 1.20 = 1.30x
+		sWorn.rotation.range = 1.50f;  // 1.50 / 1.25 = 1.20x
+		gcWorn->set_settings(sWorn);
+		pro1->add_controller(gcWorn);
+
+		CHECK(nsyshid::ResolveConfiguredGcPortStickRangeScales(slots, 0u, 0u, mainScale, cScale));
+		CHECK(std::fabs(mainScale - 1.30f) < 1e-4f && std::fabs(cScale - 1.20f) < 1e-4f);
+		CHECK(!nsyshid::ResolveConfiguredGcPortStickRangeScales(slots, 0u, 1u, mainScale, cScale));
+		CHECK(std::fabs(mainScale - 1.00f) < 1e-4f && std::fabs(cScale - 1.00f) < 1e-4f);
+		CHECK(!nsyshid::ResolveConfiguredGcPortStickRangeScales(slots, 1u, 0u, mainScale, cScale));
+		CHECK(std::fabs(mainScale - 1.00f) < 1e-4f && std::fabs(cScale - 1.00f) < 1e-4f);
+
+		// Bridged 1.35f (135% slider -> 1.125x) lifts worn delta=54 past hpad_s8 >= 42 (Vanilla) & >= 43 (4xM)!
+		{
+			sWorn.axis.range = 1.35f;
+			sWorn.rotation.range = 1.25f;
+			gcWorn->set_settings(sWorn);
+			CHECK(nsyshid::ResolveConfiguredGcPortStickRangeScales(slots, 0u, 0u, mainScale, cScale));
+			GameCube::PadStatus p = GameCube::PadStatus::Neutral();
+			p.stickX = static_cast<uint8_t>(128u + 54u);
+			nsyshid::NormalizePhysicalGcPadCore(
+				p, GameCube::PadStatus::Neutral(), wiiunet::smash4::RectangleProfile::Off,
+				false, false, 0u, false, mainScale, cScale);
+			int8_t sx = 0, sy = 0;
+			wiiunet::smash4::retail_clamp_stick_circle(
+				p.stickX, p.stickY, wiiunet::smash4::kStickDeadzone, wiiunet::smash4::kStickMax, sx, sy);
+			CHECK(sx >= wiiunet::smash4::kMainDashSmash4xM && sy == 0);
+		}
+	}
+
+	// 14. Hostile float / NaN / Inf / subnormal sanitization across mapped & WUP-028 stick paths.
+	void TestHostileFloatStickSanitization()
+	{
+		using namespace wiiunet::smash4;
+		const float kHostile[] = {
+			std::numeric_limits<float>::quiet_NaN(),
+			-std::numeric_limits<float>::quiet_NaN(),
+			std::numeric_limits<float>::infinity(),
+			-std::numeric_limits<float>::infinity(),
+			std::numeric_limits<float>::max(),
+			-std::numeric_limits<float>::max(),
+			1e30f,
+			-1e30f,
+			std::numeric_limits<float>::denorm_min(),
+			-std::numeric_limits<float>::denorm_min(),
+			0.0f,
+			-0.0f,
+			-5.0f,
+		};
+
+		for (float hv : kHostile)
+		{
+			// SanitizePhysicalStickRangeScale & BridgeConfiguredGcRangeToPhysicalScale
+			const float sc = nsyshid::SanitizePhysicalStickRangeScale(hv);
+			CHECK(std::isfinite(sc) && sc >= nsyshid::kMinPhysicalStickRangeScale && sc <= nsyshid::kMaxPhysicalStickRangeScale);
+			if (!std::isfinite(hv) || hv <= 0.0f)
+				CHECK(sc == nsyshid::kDefaultPhysicalStickRangeScale);
+
+			const float br = nsyshid::BridgeConfiguredGcRangeToPhysicalScale(hv, nsyshid::kCemuDefaultGcAxisRange);
+			CHECK(std::isfinite(br) && br >= nsyshid::kMinPhysicalStickRangeScale && br <= nsyshid::kMaxPhysicalStickRangeScale);
+			const float brBadDef = nsyshid::BridgeConfiguredGcRangeToPhysicalScale(1.50f, hv);
+			CHECK(std::isfinite(brBadDef) && brBadDef >= nsyshid::kMinPhysicalStickRangeScale && brBadDef <= nsyshid::kMaxPhysicalStickRangeScale);
+
+			// FinalizeMappedGcPad with hostile floats across both Off and ProjectPlus profiles
+			for (RectangleProfile prof : { RectangleProfile::Off, RectangleProfile::ProjectPlus })
+			{
+				GameCube::PadStatus pad{};
+				nsyshid::FinalizeMappedGcPad(pad, 0u, hv, -hv, hv, hv, false, 0u, prof);
+				int8_t sx = 0, sy = 0, cx = 0, cy = 0;
+				retail_clamp_stick_circle(pad.stickX, pad.stickY, kStickDeadzone, kStickMax, sx, sy);
+				retail_clamp_stick_circle(pad.cStickX, pad.cStickY, kSubstickDeadzone, kSubstickMax, cx, cy);
+				CHECK(sx >= -kStickMax && sx <= kStickMax && sy >= -kStickMax && sy <= kStickMax);
+				CHECK(cx >= -kSubstickMax && cx <= kSubstickMax && cy >= -kSubstickMax && cy <= kSubstickMax);
+				if (!std::isfinite(hv))
+					CHECK(pad.stickX == 128u && pad.stickY == 128u && pad.cStickX == 128u && pad.cStickY == 128u);
+			}
+
+			// NormalizePhysicalGcPadCore with hostile scales
+			GameCube::PadStatus p = GameCube::PadStatus::Neutral();
+			p.stickX = 255u;
+			p.stickY = 0u;
+			p.cStickX = 255u;
+			p.cStickY = 0u;
+			nsyshid::NormalizePhysicalGcPadCore(
+				p, GameCube::PadStatus::Neutral(), RectangleProfile::Off, false, false, 0u, false, hv, hv);
+			int8_t sx = 0, sy = 0, cx = 0, cy = 0;
+			retail_clamp_stick_circle(p.stickX, p.stickY, kStickDeadzone, kStickMax, sx, sy);
+			retail_clamp_stick_circle(p.cStickX, p.cStickY, kSubstickDeadzone, kSubstickMax, cx, cy);
+			CHECK(static_cast<int>(sx) * sx + static_cast<int>(sy) * sy <= kStickMax * kStickMax);
+			CHECK(static_cast<int>(cx) * cx + static_cast<int>(cy) * cy <= kSubstickMax * kSubstickMax);
+		}
+	}
 } // namespace
 
 int main()
@@ -657,6 +1089,10 @@ int main()
 	TestCssNameTagSettleWindowPreservesControls();
 	TestCustomMiiRematchEntry92Restoration();
 	TestOfflineAndOnlineEightPortAdapter2Policy();
+	TestMappedAnalogStickOnlineParity();
+	TestWup028PhysicalStickRangeCalibration();
+	TestInputManagerGcRangeBridge();
+	TestHostileFloatStickSanitization();
 
 	if (g_failures != 0)
 	{
