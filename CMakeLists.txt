@@ -344,8 +344,10 @@ if(ENABLE_4GLORY_PLUGIN)
 		set_property(TARGET wiiunet_transport PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 		if(TARGET wiiunet_core_test)
 			set_property(TARGET wiiunet_core_test PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-			set_property(TARGET wiiunet_core_test PROPERTY EXCLUDE_FROM_ALL FALSE)
 		endif()
+	endif()
+	if(TARGET wiiunet_core_test)
+		set_property(TARGET wiiunet_core_test PROPERTY EXCLUDE_FROM_ALL FALSE)
 	endif()
 
 	get_filename_component(_forglory_s4_dir "${FORGLORY_SMASH4_ONLINE_DIR}" REALPATH)
@@ -387,7 +389,9 @@ if(CEMU_BUILD_TESTS AND WIN32)
 	add_executable(CemuWindowsGuestMemoryTest tests/WindowsGuestMemoryTest.cpp)
 	target_link_libraries(CemuWindowsGuestMemoryTest PRIVATE poyo_mem)
 	add_test(NAME CemuWindowsGuestMemory COMMAND CemuWindowsGuestMemoryTest)
+endif()
 
+if(CEMU_BUILD_TESTS)
 	if(ENABLE_4GLORY_PLUGIN)
 		add_library(CemuTestImguiObj OBJECT
 			dependencies/imgui/imgui.cpp
@@ -419,8 +423,10 @@ if(CEMU_BUILD_TESTS AND WIN32)
 			wiiunet::rollback_core
 			wiiunet::transport
 			wiiunet::smash4_compat
-			ws2_32
 		)
+		if(WIN32)
+			target_link_libraries(CemuForGloryPluginTest PRIVATE ws2_32)
+		endif()
 		if(MSVC)
 			set_property(TARGET CemuForGloryPluginTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 		endif()
@@ -450,7 +456,7 @@ if(MSVC)
 endif()
 add_subdirectory("dependencies/brawlonline" EXCLUDE_FROM_ALL)
 
-if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
+if(CEMU_BUILD_TESTS AND ENABLE_4GLORY_PLUGIN)
 	add_library(CemuTestCoreBackendObj OBJECT
 		src/Cafe/Online/BrawlOnlineCoreAdapter.cpp
 		src/Cafe/Online/ForGlory/CoreBackendMmSocket.cpp
@@ -476,6 +482,10 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		brawlonline::picojson
 		brawlonline::monocypher
 	)
+	if(NOT WIN32)
+		target_sources(CemuTestCoreBackendObj PRIVATE src/Cafe/Online/ForGlory/CurlHttp.cpp)
+		target_link_libraries(CemuTestCoreBackendObj PRIVATE CURL::libcurl)
+	endif()
 	if(MSVC)
 		set_property(TARGET CemuTestCoreBackendObj PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
@@ -496,11 +506,12 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		wiiunet::smash4_compat
 		brawlonline::picojson
 		brawlonline::monocypher
-		ws2_32
-		winhttp
-		bcrypt
-		advapi32
 	)
+	if(WIN32)
+		target_link_libraries(CemuBellaForGloryIntegrationTest PRIVATE ws2_32 winhttp bcrypt advapi32)
+	else()
+		target_link_libraries(CemuBellaForGloryIntegrationTest PRIVATE CURL::libcurl)
+	endif()
 	if(MSVC)
 		set_property(TARGET CemuBellaForGloryIntegrationTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
@@ -518,8 +529,10 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		wiiunet::rollback_core
 		wiiunet::transport
 		wiiunet::smash4_compat
-		ws2_32
 	)
+	if(WIN32)
+		target_link_libraries(CemuRollbackHighRttRegressionTest PRIVATE ws2_32)
+	endif()
 	if(MSVC)
 		set_property(TARGET CemuRollbackHighRttRegressionTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
@@ -544,30 +557,6 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 	endif()
 	add_test(NAME CemuForGloryChatUi COMMAND CemuForGloryChatUiTest)
 
-	add_executable(CemuForGloryChatCryptoTest
-		tests/forglory_chat_crypto_test.cpp
-		src/Cafe/Online/ForGlory/ForGloryChatCrypto.cpp
-		src/Cafe/Online/ForGlory/ForGloryChatClient.cpp
-		src/Cafe/Online/ForGlory/ForGloryChatText.cpp
-	)
-	target_compile_definitions(CemuForGloryChatCryptoTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
-	target_include_directories(CemuForGloryChatCryptoTest PRIVATE
-		${CMAKE_CURRENT_SOURCE_DIR}/src
-	)
-	target_link_libraries(CemuForGloryChatCryptoTest PRIVATE
-		smash4_online::all
-		brawlonline::picojson
-		brawlonline::monocypher
-		ws2_32
-		winhttp
-		bcrypt
-		advapi32
-	)
-	if(MSVC)
-		set_property(TARGET CemuForGloryChatCryptoTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-	endif()
-	add_test(NAME CemuForGloryChatCrypto COMMAND CemuForGloryChatCryptoTest)
-
 	add_executable(CemuNatTraversalWiringTest
 		tests/nat_traversal_wiring_test.cpp
 		$<TARGET_OBJECTS:CemuTestCoreBackendObj>
@@ -583,11 +572,12 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		wiiunet::smash4_compat
 		brawlonline::picojson
 		brawlonline::monocypher
-		ws2_32
-		winhttp
-		bcrypt
-		advapi32
 	)
+	if(WIN32)
+		target_link_libraries(CemuNatTraversalWiringTest PRIVATE ws2_32 winhttp bcrypt advapi32)
+	else()
+		target_link_libraries(CemuNatTraversalWiringTest PRIVATE CURL::libcurl)
+	endif()
 	if(MSVC)
 		set_property(TARGET CemuNatTraversalWiringTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
@@ -608,11 +598,12 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		wiiunet::smash4_compat
 		brawlonline::picojson
 		brawlonline::monocypher
-		ws2_32
-		winhttp
-		bcrypt
-		advapi32
 	)
+	if(WIN32)
+		target_link_libraries(CemuNatPunchSimTest PRIVATE ws2_32 winhttp bcrypt advapi32)
+	else()
+		target_link_libraries(CemuNatPunchSimTest PRIVATE CURL::libcurl)
+	endif()
 	if(MSVC)
 		set_property(TARGET CemuNatPunchSimTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
@@ -633,11 +624,12 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		wiiunet::smash4_compat
 		brawlonline::picojson
 		brawlonline::monocypher
-		ws2_32
-		winhttp
-		bcrypt
-		advapi32
 	)
+	if(WIN32)
+		target_link_libraries(CemuRollbackSev0RegressionTest PRIVATE ws2_32 winhttp bcrypt advapi32)
+	else()
+		target_link_libraries(CemuRollbackSev0RegressionTest PRIVATE CURL::libcurl)
+	endif()
 	if(MSVC)
 		set_property(TARGET CemuRollbackSev0RegressionTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
@@ -673,6 +665,60 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		set_property(TARGET CemuZeroBleedAnd4xmRegressionTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuZeroBleedAnd4xmRegression COMMAND CemuZeroBleedAnd4xmRegressionTest)
+endif()
+
+if(CEMU_BUILD_TESTS AND ENABLE_4GLORY_PLUGIN)
+	add_executable(CemuForGloryChatCryptoTest
+		tests/forglory_chat_crypto_test.cpp
+		src/Cafe/Online/ForGlory/ForGloryChatCrypto.cpp
+		src/Cafe/Online/ForGlory/ForGloryChatClient.cpp
+		src/Cafe/Online/ForGlory/ForGloryChatText.cpp
+	)
+	target_compile_definitions(CemuForGloryChatCryptoTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
+	target_include_directories(CemuForGloryChatCryptoTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuForGloryChatCryptoTest PRIVATE
+		smash4_online::all
+		brawlonline::picojson
+		brawlonline::monocypher
+	)
+	if(WIN32)
+		target_link_libraries(CemuForGloryChatCryptoTest PRIVATE ws2_32 winhttp bcrypt advapi32)
+	else()
+		target_sources(CemuForGloryChatCryptoTest PRIVATE src/Cafe/Online/ForGlory/CurlHttp.cpp)
+		target_link_libraries(CemuForGloryChatCryptoTest PRIVATE CURL::libcurl)
+	endif()
+	if(MSVC)
+		set_property(TARGET CemuForGloryChatCryptoTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuForGloryChatCrypto COMMAND CemuForGloryChatCryptoTest)
+
+	if(NOT WIN32)
+		add_executable(CemuForGloryCurlHttpTest
+			tests/forglory_curl_http_test.cpp
+			src/Cafe/Online/ForGlory/CurlHttp.cpp
+			src/Cafe/Online/ForGlory/ForGloryChatCrypto.cpp
+			src/Cafe/Online/ForGlory/ForGloryChatClient.cpp
+			src/Cafe/Online/ForGlory/ForGloryChatText.cpp
+		)
+		target_compile_definitions(CemuForGloryCurlHttpTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
+		target_include_directories(CemuForGloryCurlHttpTest PRIVATE
+			${CMAKE_CURRENT_SOURCE_DIR}/src
+		)
+		target_link_libraries(CemuForGloryCurlHttpTest PRIVATE
+			smash4_online::all
+			brawlonline::picojson
+			brawlonline::monocypher
+			CURL::libcurl
+		)
+		if(NOT APPLE)
+			# Lets the test look at the header text just before curl frees it.
+			target_link_options(CemuForGloryCurlHttpTest PRIVATE "LINKER:--wrap=curl_slist_free_all")
+			target_compile_definitions(CemuForGloryCurlHttpTest PRIVATE FORGLORY_TEST_WRAP_SLIST_FREE=1)
+		endif()
+		add_test(NAME CemuForGloryCurlHttp COMMAND CemuForGloryCurlHttpTest)
+	endif()
 endif()
 
 if(CEMU_BUILD_TESTS)

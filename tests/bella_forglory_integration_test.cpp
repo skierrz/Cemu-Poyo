@@ -24,6 +24,7 @@ namespace fs = std::filesystem;
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #define FORGLORY_WAVE03_WITH_CORE_BACKEND 1
 #include "ForGloryWave03Tests.h"
+#include "TestEnv.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/Online/Smash4/Smash4Addresses.h"
@@ -84,6 +85,30 @@ namespace fs = std::filesystem;
 
 namespace
 {
+	std::tm UtcTime(std::time_t t)
+	{
+		std::tm out{};
+#if defined(_WIN32)
+		gmtime_s(&out, &t);
+#else
+		gmtime_r(&t, &out);
+#endif
+		return out;
+	}
+
+	void SetRecvTimeoutMs(wiiunet::udp::UdpSock sock, int ms)
+	{
+		// Winsock takes the timeout as milliseconds in a DWORD, everyone else as a timeval.
+#if defined(_WIN32)
+		const DWORD timeout = static_cast<DWORD>(ms);
+#else
+		timeval timeout{};
+		timeout.tv_sec = ms / 1000;
+		timeout.tv_usec = (ms % 1000) * 1000;
+#endif
+		::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+	}
+
 	// 1. Dynamic Smash4 code-cave scratch allocation (4xM safety)
 	void TestDynamicScratchArenaNo4xmOverlap()
 	{
@@ -260,17 +285,9 @@ namespace
 		BFG_CHECK(BrawlOnlineCore::StartSearch(BrawlOnlineCore::SearchMode::Ranked));
 		BrawlOnlineCore::CancelSearch();
 		{
-#if defined(_WIN32)
-			_putenv_s("FORGLORY_RANKED_ENABLED", "0");
-#else
-			setenv("FORGLORY_RANKED_ENABLED", "0", 1);
-#endif
+			TestEnv::Set("FORGLORY_RANKED_ENABLED", "0");
 			BFG_CHECK(!BrawlOnlineCore::StartSearch(BrawlOnlineCore::SearchMode::Ranked));
-#if defined(_WIN32)
-			_putenv_s("FORGLORY_RANKED_ENABLED", "");
-#else
-			unsetenv("FORGLORY_RANKED_ENABLED");
-#endif
+			TestEnv::Set("FORGLORY_RANKED_ENABLED", "");
 		}
 		BFG_CHECK(BrawlOnlineCore::StartSearch(BrawlOnlineCore::SearchMode::Unranked));
 		const auto stSearch = BrawlOnlineCore::GetSearchStatus();
@@ -348,12 +365,7 @@ namespace
 		{
 			const auto nowSec = std::chrono::time_point_cast<std::chrono::seconds>(std::chrono::system_clock::now());
 			const std::time_t freshT = std::chrono::system_clock::to_time_t(nowSec - std::chrono::seconds(119));
-			std::tm utcTm{};
-#if defined(_WIN32)
-			gmtime_s(&utcTm, &freshT);
-#else
-			gmtime_r(&freshT, &utcTm);
-#endif
+			const std::tm utcTm = UtcTime(freshT);
 			char isoBuf[64]{};
 			std::snprintf(isoBuf, sizeof(isoBuf), "%04d-%02d-%02dT%02d:%02d:%02d.5Z",
 				utcTm.tm_year + 1900, utcTm.tm_mon + 1, utcTm.tm_mday,
@@ -383,21 +395,13 @@ namespace
 
 		// Launcher IPC: refused queue (when FORGLORY_RANKED_ENABLED=0) writes both result="refused" and status="refused"
 		{
-#if defined(_WIN32)
-			_putenv_s("FORGLORY_RANKED_ENABLED", "0");
-#else
-			setenv("FORGLORY_RANKED_ENABLED", "0", 1);
-#endif
+			TestEnv::Set("FORGLORY_RANKED_ENABLED", "0");
 			{
 				std::ofstream jf(tmpDir / "join-room.json", std::ios::out | std::ios::binary | std::ios::trunc);
 				jf << R"({"id":"ipc-ranked-denied","kind":"queue","queue":"ranked"})";
 			}
 			ForGloryOnline::CoreBackend::PollLauncherIpcNow();
-#if defined(_WIN32)
-			_putenv_s("FORGLORY_RANKED_ENABLED", "");
-#else
-			unsetenv("FORGLORY_RANKED_ENABLED");
-#endif
+			TestEnv::Set("FORGLORY_RANKED_ENABLED", "");
 			BFG_CHECK(ForGloryOnline::CoreBackend::GetLastIpcStatus() == "refused");
 			std::ifstream sf(tmpDir / "game-status.json", std::ios::in | std::ios::binary);
 			std::ostringstream ss;
@@ -800,16 +804,12 @@ namespace
 		// 5a. FORGLORY_MANIFEST alias resolution
 		{
 			constexpr const char* k4xmHex = "526448c7f17791f5e816faa07f33053fc191a097cdf1f5613f357defc8f67540";
-#if defined(_WIN32)
-			_putenv_s("FORGLORY_MANIFEST_SHA256", "");
-			_putenv_s("SM4SHNET_MANIFEST_SHA256", "");
-			_putenv_s("FORGLORY_MANIFEST", k4xmHex);
-#endif
+			TestEnv::Set("FORGLORY_MANIFEST_SHA256", "");
+			TestEnv::Set("SM4SHNET_MANIFEST_SHA256", "");
+			TestEnv::Set("FORGLORY_MANIFEST", k4xmHex);
 			const auto resolved = ForGloryOnline::Extensions::ResolveManifestSha256FromEnv();
 			BFG_CHECK(resolved == smash4_online::plugins::mod_ruleset_v304::kCanonical4xm182Manifests[0]);
-#if defined(_WIN32)
-			_putenv_s("FORGLORY_MANIFEST", "");
-#endif
+			TestEnv::Set("FORGLORY_MANIFEST", "");
 			const auto vanilla = ForGloryOnline::Extensions::ResolveManifestSha256FromEnv();
 			BFG_CHECK(vanilla == smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
 		}
@@ -965,7 +965,8 @@ namespace
 			BrawlOnlineCore::Shutdown();
 
 			// Now init with defaults (no explicit override) so user.json mmServer takes effect + hot-reloads!
-			BrawlOnlineCore::Init(tmpDir.string(), "mm.4glory.gg", 43113u, "https://4glory.gg", {});
+			// Accounts URL on loopback: with this MM host the engine really fetches rulesets, status and relays from it.
+			BrawlOnlineCore::Init(tmpDir.string(), "mm.4glory.gg", 43113u, "http://127.0.0.1:1", {});
 			ForGloryOnline::CoreBackend::GetActiveMmEndpoint(epHost, epPort);
 			BFG_CHECK(epHost == "example.invalid" && epPort == 55555u);
 
@@ -2378,8 +2379,8 @@ namespace
 		};
 
 		// Open loopback mock TCP HTTP server for Ranked endpoints (/v1/ranked/report-game, /result, /report-leave).
-		SOCKET httpListen = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-		BFG_CHECK(httpListen != INVALID_SOCKET);
+		wiiunet::udp::UdpSock httpListen = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		BFG_CHECK(httpListen != wiiunet::udp::kBadSock);
 		sockaddr_in httpBind{};
 		httpBind.sin_family = AF_INET;
 		httpBind.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -2387,7 +2388,7 @@ namespace
 		BFG_CHECK(::bind(httpListen, reinterpret_cast<const sockaddr*>(&httpBind), sizeof(httpBind)) == 0);
 		BFG_CHECK(::listen(httpListen, 8) == 0);
 		sockaddr_in httpBound{};
-		int httpLen = sizeof(httpBound);
+		wiiunet::udp::SockLen httpLen = sizeof(httpBound);
 		BFG_CHECK(::getsockname(httpListen, reinterpret_cast<sockaddr*>(&httpBound), &httpLen) == 0);
 		const uint16_t httpPort = ntohs(httpBound.sin_port);
 		BFG_CHECK(httpPort != 0u);
@@ -2411,14 +2412,13 @@ namespace
 				timeval tv{};
 				tv.tv_sec = 0;
 				tv.tv_usec = 50000;
-				const int ready = ::select(0, &rfds, nullptr, nullptr, &tv);
+				const int ready = ::select(static_cast<int>(httpListen) + 1, &rfds, nullptr, nullptr, &tv);
 				if (ready <= 0)
 					continue;
-				SOCKET cli = ::accept(httpListen, nullptr, nullptr);
-				if (cli == INVALID_SOCKET)
+				wiiunet::udp::UdpSock cli = ::accept(httpListen, nullptr, nullptr);
+				if (cli == wiiunet::udp::kBadSock)
 					continue;
-				DWORD rto = 2000;
-				::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
+				SetRecvTimeoutMs(cli, 2000);
 				std::string req;
 				char buf[4096];
 				size_t headerEnd = std::string::npos;
@@ -2476,8 +2476,8 @@ namespace
 					"Content-Type: application/json\r\n"
 					"Connection: close\r\n"
 					"Content-Length: " + std::to_string(respBody.size()) + "\r\n\r\n" + respBody;
-				(void)::send(cli, httpResp.data(), static_cast<int>(httpResp.size()), 0);
-				::closesocket(cli);
+				(void)::send(cli, httpResp.data(), static_cast<int>(httpResp.size()), wiiunet::udp::kSendNoSigPipeFlags);
+				wiiunet::udp::close_sock(cli);
 			}
 		});
 
@@ -2641,7 +2641,7 @@ namespace
 		BrawlOnlineCore::Shutdown();
 		httpStop.store(true, std::memory_order_release);
 		httpThread.join();
-		::closesocket(httpListen);
+		wiiunet::udp::close_sock(httpListen);
 		wiiunet::udp::close_sock(mockMm);
 		ForGloryOnline::CoreBackend::SetActive(false);
 		fs::remove_all(tmpDir, ec);
@@ -3149,8 +3149,8 @@ namespace
 		}
 
 		// Loopback mock Ranked HTTP server for /v1/ranked/report-leave.
-		SOCKET httpListen = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-		BFG_CHECK(httpListen != INVALID_SOCKET);
+		wiiunet::udp::UdpSock httpListen = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		BFG_CHECK(httpListen != wiiunet::udp::kBadSock);
 		sockaddr_in httpBind{};
 		httpBind.sin_family = AF_INET;
 		httpBind.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -3158,7 +3158,7 @@ namespace
 		BFG_CHECK(::bind(httpListen, reinterpret_cast<const sockaddr*>(&httpBind), sizeof(httpBind)) == 0);
 		BFG_CHECK(::listen(httpListen, 8) == 0);
 		sockaddr_in httpBound{};
-		int httpLen = sizeof(httpBound);
+		wiiunet::udp::SockLen httpLen = sizeof(httpBound);
 		BFG_CHECK(::getsockname(httpListen, reinterpret_cast<sockaddr*>(&httpBound), &httpLen) == 0);
 		const uint16_t httpPort = ntohs(httpBound.sin_port);
 		BFG_CHECK(httpPort != 0u);
@@ -3179,13 +3179,12 @@ namespace
 				FD_ZERO(&rfds);
 				FD_SET(httpListen, &rfds);
 				timeval tv{ 0, 50000 };
-				if (::select(0, &rfds, nullptr, nullptr, &tv) <= 0)
+				if (::select(static_cast<int>(httpListen) + 1, &rfds, nullptr, nullptr, &tv) <= 0)
 					continue;
-				SOCKET cli = ::accept(httpListen, nullptr, nullptr);
-				if (cli == INVALID_SOCKET)
+				wiiunet::udp::UdpSock cli = ::accept(httpListen, nullptr, nullptr);
+				if (cli == wiiunet::udp::kBadSock)
 					continue;
-				DWORD rto = 2000;
-				::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
+				SetRecvTimeoutMs(cli, 2000);
 				std::string raw;
 				char buf[4096];
 				size_t headerEnd = std::string::npos;
@@ -3235,13 +3234,13 @@ namespace
 				const std::string resp =
 					"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
 					std::to_string(body.size()) + "\r\n\r\n" + body;
-				(void)::send(cli, resp.data(), static_cast<int>(resp.size()), 0);
-				::closesocket(cli);
+				(void)::send(cli, resp.data(), static_cast<int>(resp.size()), wiiunet::udp::kSendNoSigPipeFlags);
+				wiiunet::udp::close_sock(cli);
 			}
 		});
 
 		const std::string rankedUrl = "http://127.0.0.1:" + std::to_string(httpPort);
-		_putenv_s("FORGLORY_RANKED_API_URL", rankedUrl.c_str());
+		TestEnv::Set("FORGLORY_RANKED_API_URL", rankedUrl.c_str());
 		ForGloryOnline::CoreBackend::SetActive(true);
 		ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
 		BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", 0u, rankedUrl);
@@ -3348,10 +3347,10 @@ namespace
 		BFG_CHECK(smash4_online::resolve_mii_hud_display_name(0u, sp1111, true) == "BRAWL1111");
 
 		BrawlOnlineCore::Shutdown();
-		_putenv_s("FORGLORY_RANKED_API_URL", "");
+		TestEnv::Set("FORGLORY_RANKED_API_URL", "");
 		stopHttp.store(true, std::memory_order_release);
 		httpThread.join();
-		::closesocket(httpListen);
+		wiiunet::udp::close_sock(httpListen);
 		ForGloryOnline::CoreBackend::SetActive(false);
 		fs::remove_all(tmpDir, ec);
 	}
@@ -3428,7 +3427,7 @@ namespace
 			std::array<uint8_t, 32> non4xmManifest{};
 			non4xmManifest.fill(0xDDu);
 			ForGloryOnline::CoreBackend::SetActiveManifestSha256(non4xmManifest);
-			_putenv_s("FORGLORY_MOD_KEY", "hdr-test");
+			TestEnv::Set("FORGLORY_MOD_KEY", "hdr-test");
 			BFG_CHECK(BrawlOnlineCore::RoomCreate(false, false));
 			const auto non4xmRoom = BrawlOnlineCore::GetRoomSnapshot();
 			BFG_CHECK(non4xmRoom.inRoom);
@@ -3439,7 +3438,7 @@ namespace
 			// Official 4xM 1.8.2 digest activates 4xM 4-stock / 8-minute ruleset even with empty FORGLORY_MOD_KEY.
 			ForGloryOnline::CoreBackend::SetActiveManifestSha256(
 				smash4_online::kCanonicalListedModManifests[0]);
-			_putenv_s("FORGLORY_MOD_KEY", "");
+			TestEnv::Set("FORGLORY_MOD_KEY", "");
 			BFG_CHECK(BrawlOnlineCore::RoomCreate(false, false));
 			const auto official4xmRoom = BrawlOnlineCore::GetRoomSnapshot();
 			BFG_CHECK(official4xmRoom.inRoom);
@@ -3452,7 +3451,7 @@ namespace
 			local4xmDevManifest.fill(0x4Bu);
 			BFG_CHECK(!smash4_online::is_canonical_listed_mod_manifest(local4xmDevManifest));
 			ForGloryOnline::CoreBackend::SetActiveManifestSha256(local4xmDevManifest);
-			_putenv_s("FORGLORY_MOD_KEY", "4xm-beta");
+			TestEnv::Set("FORGLORY_MOD_KEY", "4xm-beta");
 			BFG_CHECK(BrawlOnlineCore::RoomCreate(false, false));
 			const auto beta4xmRoom = BrawlOnlineCore::GetRoomSnapshot();
 			BFG_CHECK(beta4xmRoom.inRoom);
@@ -3462,7 +3461,7 @@ namespace
 
 			ForGloryOnline::CoreBackend::SetActiveManifestSha256(
 				smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
-			_putenv_s("FORGLORY_MOD_KEY", "");
+			TestEnv::Set("FORGLORY_MOD_KEY", "");
 			BrawlOnlineCore::Shutdown();
 			ForGloryOnline::CoreBackend::SetActive(false);
 			fs::remove_all(tmpDir, ec);
@@ -3653,7 +3652,7 @@ namespace
 
 			ForGloryOnline::CoreBackend::SetActiveManifestSha256(
 				smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
-			_putenv_s("FORGLORY_MOD_KEY", "");
+			TestEnv::Set("FORGLORY_MOD_KEY", "");
 			BrawlOnlineCore::StageSetupBegin(0, {}, {});
 			const auto vanView = BrawlOnlineCore::StageSetupCurrent();
 			BFG_CHECK(vanView.active);
@@ -3697,8 +3696,7 @@ namespace
 			{
 				const auto nowTp = std::chrono::system_clock::now() - std::chrono::seconds(5);
 				const std::time_t tt = std::chrono::system_clock::to_time_t(nowTp);
-				std::tm utcTm{};
-				gmtime_s(&utcTm, &tt);
+				const std::tm utcTm = UtcTime(tt);
 				char isoBuf[64]{};
 				std::snprintf(isoBuf, sizeof(isoBuf), "%04d-%02d-%02dT%02d:%02d:%02d.5Z",
 					utcTm.tm_year + 1900, utcTm.tm_mon + 1, utcTm.tm_mday,
@@ -3717,8 +3715,7 @@ namespace
 				// Also verify a 125s-old ".5Z" timestamp is rejected as "expired".
 				const auto oldTp = std::chrono::system_clock::now() - std::chrono::seconds(125);
 				const std::time_t oldTt = std::chrono::system_clock::to_time_t(oldTp);
-				std::tm oldTm{};
-				gmtime_s(&oldTm, &oldTt);
+				const std::tm oldTm = UtcTime(oldTt);
 				char oldIso[64]{};
 				std::snprintf(oldIso, sizeof(oldIso), "%04d-%02d-%02dT%02d:%02d:%02d.5Z",
 					oldTm.tm_year + 1900, oldTm.tm_mon + 1, oldTm.tm_mday,
@@ -3734,7 +3731,7 @@ namespace
 
 			ForGloryOnline::CoreBackend::SetActiveManifestSha256(
 				smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
-			_putenv_s("FORGLORY_MOD_KEY", "");
+			TestEnv::Set("FORGLORY_MOD_KEY", "");
 			BrawlOnlineCore::Shutdown();
 			ForGloryOnline::CoreBackend::SetActive(false);
 			fs::remove_all(tmpDir, ec);
@@ -4203,26 +4200,10 @@ namespace
 			const uint16_t mmPort = ntohs(bound.sin_port);
 			BFG_CHECK(mmPort != 0u);
 
-			auto getEnvCopy = [](const char* key) -> std::string {
-#if defined(_WIN32)
-				char* buf = nullptr;
-				size_t len = 0u;
-				std::string res;
-				if (_dupenv_s(&buf, &len, key) == 0 && buf)
-				{
-					res = buf;
-					std::free(buf);
-				}
-				return res;
-#else
-				const char* v = std::getenv(key);
-				return v ? std::string(v) : std::string{};
-#endif
-			};
-			const std::string savedRanked = getEnvCopy("FORGLORY_RANKED_ENABLED");
-			const std::string savedAutoQueue = getEnvCopy("SM4SHNET_AUTO_QUEUE");
-			_putenv_s("FORGLORY_RANKED_ENABLED", "1");
-			_putenv_s("SM4SHNET_AUTO_QUEUE", "");
+			const std::string savedRanked = TestEnv::Get("FORGLORY_RANKED_ENABLED");
+			const std::string savedAutoQueue = TestEnv::Get("SM4SHNET_AUTO_QUEUE");
+			TestEnv::Set("FORGLORY_RANKED_ENABLED", "1");
+			TestEnv::Set("SM4SHNET_AUTO_QUEUE", "");
 
 			ForGloryOnline::CoreBackend::SetActive(true);
 			ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
@@ -4295,8 +4276,8 @@ namespace
 			wiiunet::udp::close_sock(mockMm);
 			ForGloryOnline::CoreBackend::Shutdown();
 			ForGloryOnline::CoreBackend::SetActive(false);
-			_putenv_s("FORGLORY_RANKED_ENABLED", savedRanked.c_str());
-			_putenv_s("SM4SHNET_AUTO_QUEUE", savedAutoQueue.c_str());
+			TestEnv::Set("FORGLORY_RANKED_ENABLED", savedRanked.c_str());
+			TestEnv::Set("SM4SHNET_AUTO_QUEUE", savedAutoQueue.c_str());
 			fs::remove_all(tmpDir, ec);
 		}
 
@@ -10866,18 +10847,8 @@ namespace
 		fs::remove_all(tmpDir, ec);
 		fs::create_directories(tmpDir, ec);
 
-		auto setEnvVar = [](const char* k, const char* v) {
-#if defined(_WIN32)
-			_putenv_s(k, v ? v : "");
-#else
-			if (v && v[0]) setenv(k, v, 1);
-			else unsetenv(k);
-#endif
-		};
-		auto saveEnv = [](const char* k) -> std::string {
-			const char* v = std::getenv(k);
-			return v ? std::string(v) : std::string{};
-		};
+		const auto setEnvVar = TestEnv::Set;
+		const auto saveEnv = TestEnv::Get;
 		const std::string savedFgManifestSha = saveEnv("FORGLORY_MANIFEST_SHA256");
 		const std::string savedSmManifestSha = saveEnv("SM4SHNET_MANIFEST_SHA256");
 		const std::string savedFgManifest = saveEnv("FORGLORY_MANIFEST");
@@ -11782,7 +11753,7 @@ namespace
 			ForGloryOnline::CoreBackend::ResetOfficialRulesetsToDefaultForTest();
 			ForGloryOnline::CoreBackend::SetActiveManifestSha256(
 				smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
-			_putenv_s("FORGLORY_MOD_KEY", "");
+			TestEnv::Set("FORGLORY_MOD_KEY", "");
 			BrawlOnlineCore::StageSetupBegin(0, {}, {});
 			const auto vanSs = BrawlOnlineCore::StageSetupCurrent();
 			BFG_CHECK(vanSs.active && !vanSs.alternateStages && !vanSs.freePickAllStages);
@@ -11975,14 +11946,14 @@ namespace
 				std::ofstream uf(tmpDir / "user.json", std::ios::binary | std::ios::trunc);
 				uf << R"({"uid":"52525252-2222-3333-4444-555555555555","playKey":"pk_52_test_0123456789","connectCode":"TEL#052","displayName":"Tel52"})";
 			}
-			_putenv_s("FORGLORY_ACCOUNTS_URL", "");
-			_putenv_s("SM4SHNET_ACCOUNTS_URL", "");
-			_putenv_s("FORGLORY_RANKED_API_URL", "");
-			_putenv_s("SM4SHNET_RANKED_API_URL", "");
-			_putenv_s("RANKED_API_URL", "");
-			_putenv_s("ACCOUNTS_URL", "");
-			_putenv_s("BRAWLONLINE_ACCOUNTS_URL", "");
-			_putenv_s("CEMU_BRAWL_ONLINE_ACCOUNTS_URL", "");
+			TestEnv::Set("FORGLORY_ACCOUNTS_URL", "");
+			TestEnv::Set("SM4SHNET_ACCOUNTS_URL", "");
+			TestEnv::Set("FORGLORY_RANKED_API_URL", "");
+			TestEnv::Set("SM4SHNET_RANKED_API_URL", "");
+			TestEnv::Set("RANKED_API_URL", "");
+			TestEnv::Set("ACCOUNTS_URL", "");
+			TestEnv::Set("BRAWLONLINE_ACCOUNTS_URL", "");
+			TestEnv::Set("CEMU_BRAWL_ONLINE_ACCOUNTS_URL", "");
 
 			ForGloryOnline::CoreBackend::SetActive(true);
 			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43998, "https://4glory.gg", {});
@@ -12023,18 +11994,18 @@ namespace
 			ForGloryOnline::CoreBackend::Shutdown();
 
 			// Explicit env override MUST still be honored on loopback MM!
-			_putenv_s("FORGLORY_DISABLE_CHAT", "1");
-			_putenv_s("FORGLORY_ACCOUNTS_URL", "https://accounts.example.invalid");
+			TestEnv::Set("FORGLORY_DISABLE_CHAT", "1");
+			TestEnv::Set("FORGLORY_ACCOUNTS_URL", "https://accounts.example.invalid");
 			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43998, "https://4glory.gg", {});
 			BFG_CHECK(ForGloryOnline::CoreBackend::GetResolvedRankedApiBaseUrlForTest() == "https://accounts.example.invalid");
 			ForGloryOnline::CoreBackend::Shutdown();
-			_putenv_s("FORGLORY_ACCOUNTS_URL", "");
+			TestEnv::Set("FORGLORY_ACCOUNTS_URL", "");
 
 			// Non-loopback MM MUST still resolve non-loopback accountsUrl!
 			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "mm.example.invalid", 43113, "https://accounts.example.invalid", {});
 			BFG_CHECK(ForGloryOnline::CoreBackend::GetResolvedRankedApiBaseUrlForTest() == "https://accounts.example.invalid");
 			ForGloryOnline::CoreBackend::Shutdown();
-			_putenv_s("FORGLORY_DISABLE_CHAT", "");
+			TestEnv::Set("FORGLORY_DISABLE_CHAT", "");
 			ForGloryOnline::CoreBackend::SetActive(false);
 			fs::remove_all(tmpDir, ec);
 		}
@@ -12414,7 +12385,7 @@ namespace
 			return false;
 		};
 
-		_putenv_s("FORGLORY_DISABLE_CHAT", "1");
+		TestEnv::Set("FORGLORY_DISABLE_CHAT", "1");
 		ForGloryOnline::CoreBackend::SetActive(true);
 		ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", mmPort, "", {});
 		BFG_CHECK(ForGloryOnline::CoreBackend::RoomCreate(false, false));
@@ -12826,7 +12797,7 @@ namespace
 
 		ForGloryOnline::CoreBackend::Shutdown();
 		ForGloryOnline::CoreBackend::SetActive(false);
-		_putenv_s("FORGLORY_DISABLE_CHAT", "");
+		TestEnv::Set("FORGLORY_DISABLE_CHAT", "");
 		wiiunet::udp::close_sock(mockMm);
 		fs::remove_all(tmpDir, ec);
 		std::printf("  [PASS] Suite 54: v0.3.15 room rematch (2P/3P/4P/Teams) & Direct/Ranked S4SK determinism\n");
@@ -13300,8 +13271,8 @@ namespace
 			// End-to-end loopback HTTP test proving CoreBackend::Shutdown() enqueues & flushes
 			// POST /v1/ranked/report-leave (kind="left", cause="window_close") for an unfinished Ranked set,
 			// and skips it cleanly once g_rankedSetOver == true or already reported!
-			SOCKET httpListen = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-			BFG_CHECK(httpListen != INVALID_SOCKET);
+			wiiunet::udp::UdpSock httpListen = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+			BFG_CHECK(httpListen != wiiunet::udp::kBadSock);
 			sockaddr_in httpBind{};
 			httpBind.sin_family = AF_INET;
 			httpBind.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -13309,7 +13280,7 @@ namespace
 			BFG_CHECK(::bind(httpListen, reinterpret_cast<const sockaddr*>(&httpBind), sizeof(httpBind)) == 0);
 			BFG_CHECK(::listen(httpListen, 8) == 0);
 			sockaddr_in httpBound{};
-			int httpLen = sizeof(httpBound);
+			wiiunet::udp::SockLen httpLen = sizeof(httpBound);
 			BFG_CHECK(::getsockname(httpListen, reinterpret_cast<sockaddr*>(&httpBound), &httpLen) == 0);
 			const uint16_t httpPort = ntohs(httpBound.sin_port);
 			BFG_CHECK(httpPort != 0u);
@@ -13324,13 +13295,12 @@ namespace
 					FD_ZERO(&rfds);
 					FD_SET(httpListen, &rfds);
 					timeval tv{ 0, 40000 };
-					if (::select(0, &rfds, nullptr, nullptr, &tv) <= 0)
+					if (::select(static_cast<int>(httpListen) + 1, &rfds, nullptr, nullptr, &tv) <= 0)
 						continue;
-					SOCKET cli = ::accept(httpListen, nullptr, nullptr);
-					if (cli == INVALID_SOCKET)
+					wiiunet::udp::UdpSock cli = ::accept(httpListen, nullptr, nullptr);
+					if (cli == wiiunet::udp::kBadSock)
 						continue;
-					DWORD rto = 1500;
-					::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
+					SetRecvTimeoutMs(cli, 1500);
 					std::string req;
 					char buf[2048];
 					size_t hdrEnd = std::string::npos;
@@ -13368,8 +13338,8 @@ namespace
 						}
 					}
 					const char* resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 21\r\nConnection: close\r\n\r\n{\"status\":\"ABANDONED\"}";
-					(void)::send(cli, resp, static_cast<int>(std::strlen(resp)), 0);
-					::closesocket(cli);
+					(void)::send(cli, resp, static_cast<int>(std::strlen(resp)), wiiunet::udp::kSendNoSigPipeFlags);
+					wiiunet::udp::close_sock(cli);
 				}
 			});
 
@@ -13381,7 +13351,7 @@ namespace
 				std::ofstream ofs(tmpDir / "user.json");
 				ofs << R"({"uid":"u-close-test","playKey":"pk-close-test","connectCode":"CLOS#123","displayName":"Closer"})";
 			}
-			_putenv_s("FORGLORY_DISABLE_CHAT", "1");
+			TestEnv::Set("FORGLORY_DISABLE_CHAT", "1");
 			const std::string apiUrl = "http://127.0.0.1:" + std::to_string(httpPort);
 
 			// Case A: Unfinished Ranked set (after stage select) -> Shutdown() MUST flush POST /v1/ranked/report-leave!
@@ -13431,8 +13401,8 @@ namespace
 
 			stopSrv.store(true, std::memory_order_release);
 			srvThread.join();
-			::closesocket(httpListen);
-			_putenv_s("FORGLORY_DISABLE_CHAT", "");
+			wiiunet::udp::close_sock(httpListen);
+			TestEnv::Set("FORGLORY_DISABLE_CHAT", "");
 			fs::remove_all(tmpDir, ec);
 		}
 

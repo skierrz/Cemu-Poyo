@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -22,6 +23,8 @@
 #include <sddl.h>
 #include <winhttp.h>
 #else
+#include "Cafe/Online/ForGlory/CurlHttp.h"
+
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -417,6 +420,80 @@ namespace
 		return out;
 	}
 #endif
+
+	std::string BuildChatHttpUserAgent(std::string_view configuredVersion)
+	{
+		std::string raw(configuredVersion);
+		if (raw.empty())
+		{
+			if (const char* envVer = std::getenv("FORGLORY_CLIENT_VERSION"); envVer && envVer[0] != '\0')
+				raw = envVer;
+			else if (const char* launcherVer = std::getenv("FORGLORY_LAUNCHER_VERSION"); launcherVer && launcherVer[0] != '\0')
+			{
+				raw = launcherVer;
+				if (raw.find('-') == std::string::npos)
+					raw += "-cemu-poyo";
+			}
+		}
+		std::string ua = "4Glory/";
+		size_t appended = 0u;
+		for (unsigned char c : raw)
+		{
+			if (appended >= 64u)
+				break;
+			if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			    c == '.' || c == '-' || c == '_' || c == '+')
+			{
+				ua.push_back(static_cast<char>(c));
+				++appended;
+			}
+		}
+		if (appended == 0u)
+			ua += "0.3.17-cemu-poyo";
+		return ua;
+	}
+
+	// Splits stream bytes into NDJSON lines, however they are cut into chunks. A line over
+	// kMaxPacketBytes is dropped whole. Lines can hold the connection token, so they are wiped.
+	class NdjsonLineSplitter
+	{
+	public:
+		NdjsonLineSplitter() { m_line.reserve(1024u); }
+		~NdjsonLineSplitter() { WipeString(m_line); }
+		NdjsonLineSplitter(const NdjsonLineSplitter&) = delete;
+		NdjsonLineSplitter& operator=(const NdjsonLineSplitter&) = delete;
+
+		template<typename OnLine>
+		void Feed(std::string_view chunk, OnLine&& onLine)
+		{
+			for (const char c : chunk)
+			{
+				if (c == '\n')
+				{
+					if (!m_oversized)
+					{
+						if (!m_line.empty() && m_line.back() == '\r')
+							m_line.pop_back();
+						if (!m_line.empty())
+							onLine(m_line);
+					}
+					WipeString(m_line);
+					m_oversized = false;
+				}
+				else if (!m_oversized)
+				{
+					if (m_line.size() < kMaxPacketBytes)
+						m_line.push_back(c);
+					else
+						m_oversized = true;
+				}
+			}
+		}
+
+	private:
+		std::string m_line;
+		bool m_oversized = false;
+	};
 
 	struct ParsedMember
 	{
@@ -1650,49 +1727,25 @@ void ChatClient::StopTransport()
 			m_activeSession = nullptr;
 		}
 	}
+#else
+	{
+		std::lock_guard hlk(m_handleMtx);
+		if (m_activeTransfer)
+			m_activeTransfer->Cancel();
+	}
+	// m_stopRequested is set without m_mtx, so a thread between its check and its wait misses the
+	// notify above. Once m_mtx has been held here, that thread is waiting and gets this one.
+	{
+		std::lock_guard lk(m_mtx);
+	}
+	m_outboxCv.notify_all();
+	m_streamCv.notify_all();
 #endif
 	if (m_streamThread.joinable())
 		m_streamThread.join();
 	if (m_outboxThread.joinable())
 		m_outboxThread.join();
 }
-
-#ifdef _WIN32
-namespace
-{
-	std::wstring BuildChatHttpUserAgentWide(std::string_view configuredVersion)
-	{
-		std::string raw(configuredVersion);
-		if (raw.empty())
-		{
-			if (const char* envVer = std::getenv("FORGLORY_CLIENT_VERSION"); envVer && envVer[0] != '\0')
-				raw = envVer;
-			else if (const char* launcherVer = std::getenv("FORGLORY_LAUNCHER_VERSION"); launcherVer && launcherVer[0] != '\0')
-			{
-				raw = launcherVer;
-				if (raw.find('-') == std::string::npos)
-					raw += "-cemu-poyo";
-			}
-		}
-		std::wstring ua = L"4Glory/";
-		size_t appended = 0u;
-		for (unsigned char c : raw)
-		{
-			if (appended >= 64u)
-				break;
-			if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-			    c == '.' || c == '-' || c == '_' || c == '+')
-			{
-				ua.push_back(static_cast<wchar_t>(c));
-				++appended;
-			}
-		}
-		if (appended == 0u)
-			ua += L"0.3.17-cemu-poyo";
-		return ua;
-	}
-} // namespace
-#endif
 
 bool ChatClient::PostChatCommandSync(const std::string& baseUrl, const std::string& connToken, const std::string& bodyJson)
 {
@@ -1708,7 +1761,7 @@ bool ChatClient::PostChatCommandSync(const std::string& baseUrl, const std::stri
 		std::lock_guard lk(m_mtx);
 		clientVer = m_appVersion;
 	}
-	const std::wstring ua = BuildChatHttpUserAgentWide(clientVer);
+	const std::wstring ua = Utf8ToWide(BuildChatHttpUserAgent(clientVer));
 	HINTERNET hSession = ::WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
 		WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
 	if (!hSession)
@@ -1773,10 +1826,40 @@ bool ChatClient::PostChatCommandSync(const std::string& baseUrl, const std::stri
 	}
 	return ok;
 #else
-	(void)baseUrl;
-	(void)connToken;
-	(void)bodyJson;
-	return false;
+	if (baseUrl.empty() || !IsValidConnToken(connToken) || bodyJson.empty() || bodyJson.size() > kMaxPacketBytes)
+		return false;
+	CurlHttp::Request req{};
+	req.url = baseUrl + "/v1/chat/send";
+	if (!smash4_online::is_allowed_https_endpoint(req.url))
+		return false;
+	{
+		std::lock_guard lk(m_mtx);
+		req.userAgent = m_appVersion;
+	}
+	req.userAgent = BuildChatHttpUserAgent(req.userAgent);
+	CurlHttp::HeaderList headers{
+		{ "Content-Type", "application/json" },
+		{ "Accept", "application/json" },
+		{ "X-Chat-Conn-Token", {} },
+	};
+	headers.back().second = connToken;
+	ScopedStringWiper tokenWiper{ headers.back().second };
+	req.headers = &headers;
+	req.body = bodyJson;
+	req.connectTimeoutMs = 3000u;
+	req.totalTimeoutMs = 5000u;
+	// The status is the whole answer; do not wait for a body.
+	req.onResponse = [](int) { return false; };
+
+	CurlHttp::Transfer transfer;
+	const CurlHttp::Response resp = transfer.Perform(req);
+	const bool ok = (resp.status >= 200 && resp.status < 300);
+	if (!ok)
+	{
+		EmitLog("[ForGlory:Chat] POST /v1/chat/send failed (http=" + std::to_string(resp.status) +
+			", curlErr=" + (resp.error.empty() ? std::string("0") : resp.error) + ")");
+	}
+	return ok;
 #endif
 }
 
@@ -1823,7 +1906,6 @@ void ChatClient::OutboxThreadMain()
 
 void ChatClient::StreamThreadMain()
 {
-#ifdef _WIN32
 	int backoffMs = 1000;
 	while (!m_stopRequested.load(std::memory_order_acquire))
 	{
@@ -1837,15 +1919,26 @@ void ChatClient::StreamThreadMain()
 			clientVer = m_appVersion;
 		}
 		helloJson = BuildHelloJson();
-		const auto parsed = CrackAllowedUrl(baseUrl + "/v1/chat/stream");
-		if (!parsed || helloJson.empty() || helloJson.size() > kMaxPacketBytes)
+		const std::string streamUrl = baseUrl + "/v1/chat/stream";
+#ifdef _WIN32
+		const auto parsed = CrackAllowedUrl(streamUrl);
+		const bool urlOk = parsed.has_value();
+#else
+		const bool urlOk = smash4_online::is_allowed_https_endpoint(streamUrl);
+#endif
+		if (!urlOk || helloJson.empty() || helloJson.size() > kMaxPacketBytes)
 		{
 			EmitLog(std::string("[ForGlory:Chat] stream aborted before connect (urlOk=") +
-				(parsed ? "1" : "0") + ", helloBytes=" + std::to_string(helloJson.size()) + ")");
+				(urlOk ? "1" : "0") + ", helloBytes=" + std::to_string(helloJson.size()) + ")");
 			break;
 		}
 
-		const std::wstring ua = BuildChatHttpUserAgentWide(clientVer);
+		bool connectedOk = false;
+		bool authDenied = false;
+		int streamStatus = 0;
+		std::string streamErrText;
+#ifdef _WIN32
+		const std::wstring ua = Utf8ToWide(BuildChatHttpUserAgent(clientVer));
 		HINTERNET hSession = ::WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
 			WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
 		HINTERNET hConnect = hSession ? ::WinHttpConnect(hSession, parsed->host.c_str(), parsed->port, 0) : nullptr;
@@ -1868,9 +1961,6 @@ void ChatClient::StreamThreadMain()
 			m_activeRequest = hReq;
 		}
 
-		bool connectedOk = false;
-		bool authDenied = false;
-		DWORD streamStatus = 0;
 		DWORD streamErr = 0;
 		if (hReq)
 		{
@@ -1895,7 +1985,7 @@ void ChatClient::StreamThreadMain()
 				if (::WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
 					WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &sz, WINHTTP_NO_HEADER_INDEX))
 				{
-					streamStatus = statusCode;
+					streamStatus = static_cast<int>(statusCode);
 					if (statusCode == 401u || statusCode == 403u)
 					{
 						authDenied = true;
@@ -1904,10 +1994,7 @@ void ChatClient::StreamThreadMain()
 					{
 						connectedOk = true;
 						backoffMs = 1000;
-						std::string lineBuf;
-						lineBuf.reserve(1024u);
-						ScopedStringWiper lineWiper{ lineBuf };
-						bool lineOversized = false;
+						NdjsonLineSplitter splitter;
 						char chunk[2048]{};
 						while (!m_stopRequested.load(std::memory_order_acquire))
 						{
@@ -1933,29 +2020,8 @@ void ChatClient::StreamThreadMain()
 							}
 							if (got == 0u)
 								break;
-							for (DWORD i = 0; i < got; ++i)
-							{
-								const char c = chunk[i];
-								if (c == '\n')
-								{
-									if (!lineOversized)
-									{
-										if (!lineBuf.empty() && lineBuf.back() == '\r')
-											lineBuf.pop_back();
-										if (!lineBuf.empty())
-											(void)OnServerMessage(lineBuf);
-									}
-									WipeString(lineBuf);
-									lineOversized = false;
-								}
-								else if (!lineOversized)
-								{
-									if (lineBuf.size() < kMaxPacketBytes)
-										lineBuf.push_back(c);
-									else
-										lineOversized = true;
-								}
-							}
+							splitter.Feed(std::string_view(chunk, got),
+								[&](const std::string& line) { (void)OnServerMessage(line); });
 						}
 						CC::Wipe(chunk, sizeof(chunk));
 					}
@@ -1993,18 +2059,61 @@ void ChatClient::StreamThreadMain()
 				m_activeSession = nullptr;
 			}
 		}
+		streamErrText = "winErr=" + std::to_string(streamErr);
+#else
+		CurlHttp::Request req{};
+		req.url = streamUrl;
+		req.userAgent = BuildChatHttpUserAgent(clientVer);
+		const CurlHttp::HeaderList headers{
+			{ "Content-Type", "application/json" },
+			{ "Accept", "application/x-ndjson" },
+		};
+		req.headers = &headers;
+		req.body = helloJson;
+		// No total limit. 45s without a byte (3x mm's 15s ping keepalive) means the link is dead.
+		req.connectTimeoutMs = 3000u;
+		req.idleTimeoutMs = 45000u;
+		// Wipe playKey from memory as soon as the request is out.
+		req.onBodySent = [&]() { WipeString(helloJson); };
+		req.onResponse = [&](int status) {
+			connectedOk = (status == 200);
+			authDenied = (status == 401 || status == 403);
+			if (connectedOk)
+				backoffMs = 1000;
+			return connectedOk;
+		};
+		NdjsonLineSplitter splitter;
+		req.onBody = [&](std::string_view chunk) {
+			splitter.Feed(chunk, [&](const std::string& line) { (void)OnServerMessage(line); });
+		};
+
+		CurlHttp::Transfer transfer;
+		{
+			std::lock_guard hlk(m_handleMtx);
+			if (m_stopRequested.load(std::memory_order_acquire))
+				break;
+			m_activeTransfer = &transfer;
+		}
+		const CurlHttp::Response resp = transfer.Perform(req);
+		{
+			std::lock_guard hlk(m_handleMtx);
+			m_activeTransfer = nullptr;
+		}
+		streamStatus = resp.status;
+		streamErrText = "curlErr=" + (resp.error.empty() ? std::string("0") : resp.error);
+#endif
 
 		if (!connectedOk && !m_stopRequested.load(std::memory_order_acquire))
 		{
 			EmitLog("[ForGlory:Chat] stream connect failed (http=" + std::to_string(streamStatus) +
-				", winErr=" + std::to_string(streamErr) +
+				", " + streamErrText +
 				", authDenied=" + (authDenied ? "1" : "0") + ")");
 		}
 		if (m_stopRequested.load(std::memory_order_acquire) || authDenied)
 			break;
 		if (connectedOk)
 		{
-			EmitLog("[ForGlory:Chat] stream disconnected (winErr=" + std::to_string(streamErr) + "); reconnecting");
+			EmitLog("[ForGlory:Chat] stream disconnected (" + streamErrText + "); reconnecting");
 			OnConnectionLost();
 		}
 
@@ -2014,7 +2123,6 @@ void ChatClient::StreamThreadMain()
 		});
 		backoffMs = std::min(backoffMs * 2, 15000);
 	}
-#endif
 }
 
 ChatClient& GlobalChatClient()

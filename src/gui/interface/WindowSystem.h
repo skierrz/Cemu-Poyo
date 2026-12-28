@@ -164,6 +164,15 @@ namespace WindowSystem
 	bool IsKeyDown(PlatformKeyCodes key);
 	std::string GetKeyCodeName(uint32 key);
 
+#if !defined(_WIN32)
+	// Clipboard for threads other than the main thread, which is the only one that may use wxWidgets' clipboard.
+	// Neither call waits for the main thread. The text returned is a copy that the main thread takes when it sees a
+	// paste shortcut or a right click in chat, before it passes that input on to ImGui.
+	// Windows does not have these: chat uses the Win32 clipboard there, from any thread.
+	std::string GetClipboardText();
+	void SetClipboardText(std::string_view text);
+#endif
+
 	bool InputConfigWindowHasFocus();
 
 	void NotifyGameLoaded();

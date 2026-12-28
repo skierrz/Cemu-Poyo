@@ -1,3 +1,4 @@
+#include "TestEnv.h"
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
@@ -482,27 +483,8 @@ namespace
 	// Regression #4: Loopback auto-bind & dual-stack/LAN RelayPeerTarget config in WiiuNetAdapter.
 	void TestLoopbackAutoBindAndRelayTargetConfig()
 	{
-		auto setEnv = [](const char* k, const char* v) {
-#if defined(_WIN32)
-			_putenv_s(k, v ? v : "");
-#else
-			if (v && v[0]) setenv(k, v, 1);
-			else unsetenv(k);
-#endif
-		};
-		auto getEnv = [](const char* k) -> std::string {
-#if defined(_WIN32)
-			char* raw = nullptr;
-			size_t len = 0u;
-			if (_dupenv_s(&raw, &len, k) != 0 || !raw) return {};
-			std::string out(raw);
-			std::free(raw);
-			return out;
-#else
-			const char* raw = std::getenv(k);
-			return raw ? std::string(raw) : std::string();
-#endif
-		};
+		const auto setEnv = TestEnv::Set;
+		const auto getEnv = TestEnv::Get;
 		const std::string savedFg = getEnv("FORGLORY_LOOPBACK_BIND");
 		const std::string savedFour = getEnv("FOURGLORY_LOOPBACK_BIND");
 		const std::string savedSm4 = getEnv("SM4SHNET_LOOPBACK_BIND");

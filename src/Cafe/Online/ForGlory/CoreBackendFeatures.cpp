@@ -30,6 +30,8 @@
 #endif
 #include <windows.h>
 #include <winhttp.h>
+#else
+#include "Cafe/Online/ForGlory/CurlHttp.h"
 #endif
 
 namespace ForGloryOnline::CoreBackend
@@ -195,6 +197,12 @@ namespace ForGloryOnline::CoreBackend
 			{
 				HttpRespEx out{};
 				auto& resp = out.base;
+				if (!smash4_online::is_allowed_https_endpoint(job.url))
+				{
+					EmitLog("[ForGlory:Ranked] HTTP blocked (non-https non-loopback url): " + job.url);
+					resp.error = "disallowed non-https ranked url";
+					return out;
+				}
 #if defined(_WIN32)
 				auto utf8ToWide = [](const std::string& s) -> std::wstring {
 					if (s.empty())
@@ -217,12 +225,6 @@ namespace ForGloryOnline::CoreBackend
 					return s;
 				};
 
-				if (!smash4_online::is_allowed_https_endpoint(job.url))
-				{
-					EmitLog("[ForGlory:Ranked] HTTP blocked (non-https non-loopback url): " + job.url);
-					resp.error = "disallowed non-https ranked url";
-					return out;
-				}
 				const std::wstring wUrl = utf8ToWide(job.url);
 				URL_COMPONENTSW uc{};
 				uc.dwStructSize = sizeof(uc);
@@ -338,8 +340,34 @@ namespace ForGloryOnline::CoreBackend
 				::WinHttpCloseHandle(hConnect);
 				::WinHttpCloseHandle(hSession);
 #else
-				(void)job;
-				resp.error = "http worker unsupported on this platform";
+				CurlHttp::Request req{};
+				req.method = job.method.empty() ? std::string("POST") : job.method;
+				req.url = job.url;
+				req.body = job.bodyJson;
+				req.headers = &job.headers;
+				req.userAgent = BuildHttpUserAgent();
+				req.totalTimeoutMs = std::clamp<uint32_t>(job.timeoutMs, 500u, 15000u);
+				req.connectTimeoutMs = std::min<uint32_t>(req.totalTimeoutMs, 3000u);
+				req.maxBodyBytes = 262144u;
+				// StopHttpWorker() drops queued GETs but lets short POSTs (match-end telemetry,
+				// report-leave) finish with the flag set, so only a GET in flight is aborted by it.
+				if (req.method == "GET")
+					req.shouldAbort = [] { return g_httpStoppingFast.load(std::memory_order_acquire); };
+
+				CurlHttp::Transfer transfer;
+				CurlHttp::Response got = transfer.Perform(req);
+				if (!got.error.empty() && !got.cancelled)
+				{
+					// Not the URL: ranked result URLs carry the play key.
+					EmitLog("[ForGlory:Ranked] HTTP " + req.method + " failed (http=" +
+						std::to_string(got.status) + ", curlErr=" + got.error + ")");
+				}
+				resp.transport_ok = (got.status != 0);
+				resp.http_status = got.status;
+				resp.body = std::move(got.body);
+				out.etag = std::move(got.etag);
+				if (!resp.transport_ok)
+					resp.error = std::move(got.error);
 #endif
 				return out;
 			}
