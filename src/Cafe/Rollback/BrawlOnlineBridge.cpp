@@ -765,6 +765,8 @@ namespace BrawlOnline
 					lastFilePoll = now;
 					PollLauncherFiles();
 				}
+				if (!g_running.load(std::memory_order_acquire))
+					break;
 
 				bool wantOnline = false;
 				UserInfo userCopy;
@@ -816,7 +818,7 @@ namespace BrawlOnline
 				if (host)
 				{
 					ENetEvent ev{};
-					while (enet_host_service(host, &ev, 10) > 0)
+					while (g_running.load(std::memory_order_acquire) && enet_host_service(host, &ev, 10) > 0)
 					{
 						if (ev.type == ENET_EVENT_TYPE_CONNECT)
 						{

@@ -1,4 +1,5 @@
 #include "Cafe/Rollback/RollbackHarness.h"
+#include "Cafe/Rollback/RollbackHarnessServer.h"
 #include "Cafe/Rollback/BrawlOnlineBridge.h"
 #include "Cafe/Rollback/Rollback.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
@@ -45,18 +46,40 @@ namespace RollbackHarness
 	namespace
 	{
 		constexpr uint64_t kMaxMemTransfer = 16ULL * 1024 * 1024;
-#if defined(MSG_NOSIGNAL)
-		constexpr int kSendFlags = MSG_NOSIGNAL;
-#else
-		constexpr int kSendFlags = 0;
-#endif
 
-		std::atomic<bool> g_running{ false };
+		struct ShotSync
+		{
+			std::mutex mtx;
+			std::condition_variable cv;
+			bool done = false;
+			bool aborted = false;
+			bool ok = false;
+			int width = 0;
+			int height = 0;
+		};
+
+		TcpLineServer g_server;
 		std::atomic<bool> g_quitAfterReply{ false };
-		intptr_t g_listenSock = -1;
-		std::atomic<intptr_t> g_clientSock{ -1 };
-		std::thread g_serverThread;
-		std::mutex g_lifecycleMtx;
+		std::mutex g_activeShotMtx;
+		std::weak_ptr<ShotSync> g_activeShot;
+
+		void CancelActiveScreenshotWait() noexcept
+		{
+			std::shared_ptr<ShotSync> active;
+			{
+				std::lock_guard lk(g_activeShotMtx);
+				active = g_activeShot.lock();
+				g_activeShot.reset();
+			}
+			if (active)
+			{
+				{
+					std::lock_guard slk(active->mtx);
+					active->aborted = true;
+				}
+				active->cv.notify_all();
+			}
+		}
 
 		// ---- Base64 encode/decode (RFC 4648) ----
 		std::string Base64Encode(const uint8_t* data, size_t len)
@@ -665,18 +688,6 @@ namespace RollbackHarness
 			BuildPadFromSpec(spec, padOut, gcOut);
 		}
 
-		bool SendAll(SOCKET sock, std::string_view data)
-		{
-			while (!data.empty())
-			{
-				const int sent = static_cast<int>(::send(sock, data.data(), static_cast<int>(data.size()), kSendFlags));
-				if (sent <= 0)
-					return false;
-				data.remove_prefix(static_cast<size_t>(sent));
-			}
-			return true;
-		}
-
 		bool DispatchCommand(const std::string& cmd, const picojson::object& args, picojson::object& res, std::string& errOut)
 		{
 			if (cmd == "ping")
@@ -1196,16 +1207,11 @@ namespace RollbackHarness
 				}
 				const bool includeOverlay = GetBoolArg(args, "include_overlay", false);
 				const uint64_t timeoutMs = static_cast<uint64_t>(std::max(1000.0, GetNumArg(args, "timeout_ms", 10000.0)));
-				struct ShotSync
-				{
-					std::mutex mtx;
-					std::condition_variable cv;
-					bool done = false;
-					bool ok = false;
-					int width = 0;
-					int height = 0;
-				};
 				auto sync = std::make_shared<ShotSync>();
+				{
+					std::lock_guard slk(g_activeShotMtx);
+					g_activeShot = sync;
+				}
 				g_renderer->RequestScreenshot([path, sync](const std::vector<uint8>& rgb, int w, int h, bool mainWindow) -> std::optional<std::string> {
 					if (!mainWindow)
 						return std::nullopt;
@@ -1221,9 +1227,17 @@ namespace RollbackHarness
 					return std::nullopt;
 				}, includeOverlay);
 				std::unique_lock lk(sync->mtx);
-				if (!sync->cv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] { return sync->done; }))
+				const bool finished = sync->cv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] {
+					return sync->done || sync->aborted || !g_server.IsRunning();
+				});
 				{
-					errOut = "screenshot timed out waiting for rendered frame";
+					std::lock_guard slk(g_activeShotMtx);
+					if (g_activeShot.lock() == sync)
+						g_activeShot.reset();
+				}
+				if (!finished || sync->aborted || !sync->done)
+				{
+					errOut = sync->aborted ? "screenshot aborted by shutdown" : "screenshot timed out waiting for rendered frame";
 					return false;
 				}
 				if (!sync->ok)
@@ -1355,176 +1369,84 @@ namespace RollbackHarness
 			return false;
 		}
 
-		void HandleClient(SOCKET client)
+		TcpLineServer::LineDisposition HandleJsonLine(const std::string& line, std::string& outLine)
 		{
-			g_clientSock.store(static_cast<intptr_t>(client), std::memory_order_release);
-			int one = 1;
-			::setsockopt(client, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
-			std::string buffer;
-			char tmp[4096];
-
-			while (g_running.load(std::memory_order_acquire))
+			picojson::value reqVal;
+			picojson::object reply;
+			const std::string parseErr = picojson::parse(reqVal, line);
+			if (!parseErr.empty() || !reqVal.is<picojson::object>())
 			{
-				const int n = static_cast<int>(::recv(client, tmp, sizeof(tmp), 0));
-				if (n <= 0)
-					break;
-				buffer.append(tmp, static_cast<size_t>(n));
-				size_t nl = 0;
-				while ((nl = buffer.find('\n')) != std::string::npos)
+				reply["id"] = picojson::value();
+				reply["ok"] = picojson::value(false);
+				reply["error"] = picojson::value("invalid JSON request: " + parseErr);
+			}
+			else
+			{
+				const auto& req = reqVal.get<picojson::object>();
+				auto idIt = req.find("id");
+				reply["id"] = (idIt != req.end()) ? idIt->second : picojson::value();
+				const std::string cmd = GetStrArg(req, "cmd");
+				picojson::object args;
+				if (auto ait = req.find("args"); ait != req.end() && ait->second.is<picojson::object>())
+					args = ait->second.get<picojson::object>();
+
+				picojson::object result;
+				std::string err;
+				if (DispatchCommand(cmd, args, result, err))
 				{
-					std::string line = buffer.substr(0, nl);
-					buffer.erase(0, nl + 1);
-					if (!line.empty() && line.back() == '\r')
-						line.pop_back();
-					if (line.empty())
-						continue;
-
-					picojson::value reqVal;
-					picojson::object reply;
-					const std::string parseErr = picojson::parse(reqVal, line);
-					if (!parseErr.empty() || !reqVal.is<picojson::object>())
-					{
-						reply["id"] = picojson::value();
-						reply["ok"] = picojson::value(false);
-						reply["error"] = picojson::value("invalid JSON request: " + parseErr);
-					}
-					else
-					{
-						const auto& req = reqVal.get<picojson::object>();
-						auto idIt = req.find("id");
-						reply["id"] = (idIt != req.end()) ? idIt->second : picojson::value();
-						const std::string cmd = GetStrArg(req, "cmd");
-						picojson::object args;
-						if (auto ait = req.find("args"); ait != req.end() && ait->second.is<picojson::object>())
-							args = ait->second.get<picojson::object>();
-
-						picojson::object result;
-						std::string err;
-						if (DispatchCommand(cmd, args, result, err))
-						{
-							reply["ok"] = picojson::value(true);
-							reply["result"] = picojson::value(result);
-						}
-						else
-						{
-							reply["ok"] = picojson::value(false);
-							reply["error"] = picojson::value(err);
-						}
-					}
-
-					std::string outLine = picojson::value(reply).serialize();
-					outLine.push_back('\n');
-					if (!SendAll(client, outLine))
-						break;
-
-					if (g_quitAfterReply.load(std::memory_order_acquire))
-					{
-						::closesocket(client);
-						Rollback::ShutdownAll();
-						std::_Exit(0);
-					}
+					reply["ok"] = picojson::value(true);
+					reply["result"] = picojson::value(result);
+				}
+				else
+				{
+					reply["ok"] = picojson::value(false);
+					reply["error"] = picojson::value(err);
 				}
 			}
-			g_clientSock.store(-1, std::memory_order_release);
-			::closesocket(client);
-		}
 
-		void ServerThreadMain(uint16_t port)
-		{
-#if defined(_WIN32)
-			WSADATA wsa{};
-			::WSAStartup(MAKEWORD(2, 2), &wsa);
-#endif
-			SOCKET ls = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-			if (ls == INVALID_SOCKET)
-			{
-				cemuLog_log(LogType::Force, "[RollbackHarness] socket() failed");
-				return;
-			}
-			int reuse = 1;
-			::setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-			sockaddr_in addr{};
-			addr.sin_family = AF_INET;
-			addr.sin_port = htons(port);
-			::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-			if (::bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR ||
-			    ::listen(ls, 4) == SOCKET_ERROR)
-			{
-				cemuLog_log(LogType::Force, "[RollbackHarness] bind/listen failed on 127.0.0.1:{}", port);
-				::closesocket(ls);
-				return;
-			}
-			g_listenSock = static_cast<intptr_t>(ls);
-			cemuLog_log(LogType::Force, "[RollbackHarness] Listening on 127.0.0.1:{} (BrawlOnline v1 JSON protocol)", port);
-
-			while (g_running.load(std::memory_order_acquire))
-			{
-				fd_set rfds;
-				FD_ZERO(&rfds);
-				FD_SET(ls, &rfds);
-				timeval tv{};
-				tv.tv_sec = 0;
-				tv.tv_usec = 200'000;
-				const int ready = ::select(static_cast<int>(ls) + 1, &rfds, nullptr, nullptr, &tv);
-				if (ready <= 0)
-					continue;
-				sockaddr_in caddr{};
-				socklen_t clen = sizeof(caddr);
-				SOCKET client = ::accept(ls, reinterpret_cast<sockaddr*>(&caddr), &clen);
-				if (client == INVALID_SOCKET)
-					continue;
-				HandleClient(client);
-			}
-
-			::closesocket(ls);
-			g_listenSock = -1;
+			outLine = picojson::value(reply).serialize();
+			outLine.push_back('\n');
+			if (g_quitAfterReply.load(std::memory_order_acquire))
+				return TcpLineServer::LineDisposition::QuitAfterReply;
+			return TcpLineServer::LineDisposition::Continue;
 		}
 	}
 
 	void Start()
 	{
-		std::lock_guard lk(g_lifecycleMtx);
-		if (g_running.load(std::memory_order_acquire))
+		if (g_server.IsRunning())
 			return;
 		const auto port = LaunchSettings::GetHarnessPort();
 		if (!port.has_value() || *port == 0)
 			return;
-		g_running.store(true, std::memory_order_release);
-		g_serverThread = std::thread(ServerThreadMain, *port);
+		g_quitAfterReply.store(false, std::memory_order_release);
+		(void)g_server.Start(
+			*port,
+			&HandleJsonLine,
+			[]() {
+				Rollback::CancelBoundaryWaits();
+				CancelActiveScreenshotWait();
+			},
+			[]() {
+				Rollback::ShutdownAll();
+				std::_Exit(0);
+			},
+			[](const std::string& msg) {
+				cemuLog_log(LogType::Force, "{}", msg);
+			});
 	}
 
 	void Shutdown()
 	{
-		std::lock_guard lk(g_lifecycleMtx);
 		GetVirtualControllerHub().Reset();
-		if (!g_running.exchange(false, std::memory_order_acq_rel))
-			return;
-		const intptr_t cs = g_clientSock.load(std::memory_order_acquire);
-		if (cs != -1)
-		{
-#if defined(_WIN32)
-			::shutdown(static_cast<SOCKET>(cs), SD_BOTH);
-#else
-			::shutdown(static_cast<SOCKET>(cs), SHUT_RDWR);
-#endif
-		}
-		if (g_listenSock != -1)
-		{
-			::closesocket(static_cast<SOCKET>(g_listenSock));
-			g_listenSock = -1;
-		}
-		if (g_serverThread.joinable())
-		{
-			if (g_serverThread.get_id() == std::this_thread::get_id())
-				g_serverThread.detach();
-			else
-				g_serverThread.join();
-		}
+		Rollback::CancelBoundaryWaits();
+		CancelActiveScreenshotWait();
+		g_server.Shutdown();
 	}
 
 	bool IsRunning()
 	{
-		return g_running.load(std::memory_order_acquire);
+		return g_server.IsRunning();
 	}
 
 	bool TryGetInjectedPad(int32_t port, uint64_t frameIndex, Rollback::PadInput& out)

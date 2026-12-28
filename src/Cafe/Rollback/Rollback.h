@@ -98,6 +98,8 @@ namespace Rollback
 	void SetHarnessPaused(bool paused);
 	bool IsHarnessPaused();
 	void RequestHarnessFrameAdvance(uint64_t frames);
+	// Wake any threads blocked in WaitForBootFrame() or harness pause waits on shutdown.
+	void CancelBoundaryWaits() noexcept;
 
 	// Harness runtime netplay & timing diagnostics
 	std::optional<std::string> HarnessNetplayHost(uint16_t localPort, const std::string& peerHost, uint16_t peerPort,
@@ -109,7 +111,14 @@ namespace Rollback
 	void FillHarnessNetplayStatus(picojson::object& out);
 	void FillHarnessRollbackTimings(picojson::object& out);
 	bool IsTestWaitingStart();
+	// Fast non-blocking stop + UDP kDisconnect burst safe to call from the Win32 GUI thread
+	// while CafeSystem guest threads and Latte/Vulkan are still running.
+	void RequestNetStop() noexcept;
 	void PrepareShutdownBeforeTitleStop();
+	// Lifecycle hooks called by CafeSystem when launching/stopping a title (strictly AFTER
+	// OSSchedulerEnd() + Latte_Stop() and BEFORE DestroyMemorySpace()).
+	void OnTitleStarted() noexcept;
+	void OnTitleStopped() noexcept;
 	void ShutdownAll();
 	void NotifyHostAudioTransitionFade();
 

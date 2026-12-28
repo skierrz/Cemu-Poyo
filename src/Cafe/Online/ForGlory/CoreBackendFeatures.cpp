@@ -111,6 +111,13 @@ namespace ForGloryOnline::CoreBackend
 			bool g_httpStop = false;
 			std::atomic<bool> g_httpStoppingFast{ false };
 			std::thread g_httpWorker;
+#if defined(_WIN32)
+			std::mutex g_httpHandleMtx;
+			HINTERNET g_activeHttpSession = nullptr;
+			HINTERNET g_activeHttpConnect = nullptr;
+			HINTERNET g_activeHttpRequest = nullptr;
+			bool g_activeHttpAllowCancelOnStop = true;
+#endif
 			std::mutex g_telemetryTestSinkMtx;
 			MatchTelemetryTestSinkFn g_telemetryTestSink;
 
@@ -274,14 +281,33 @@ namespace ForGloryOnline::CoreBackend
 					resp.error = "WinHttpOpenRequest failed";
 					return out;
 				}
+				const bool isFlushPost = (job.method == "POST" && job.timeoutMs <= 2500u);
 				const DWORD reqTimeoutMs = static_cast<DWORD>(std::clamp<uint32_t>(job.timeoutMs, 500u, 15000u));
-				const DWORD connTimeoutMs = std::min<DWORD>(reqTimeoutMs, 3000u);
+				const DWORD connTimeoutMs = std::min<DWORD>(
+					reqTimeoutMs,
+					g_httpStoppingFast.load(std::memory_order_acquire) ? 800u : 3000u);
 				(void)::WinHttpSetTimeouts(hReq, connTimeoutMs, connTimeoutMs, reqTimeoutMs, reqTimeoutMs);
 				for (const auto& [k, v] : job.headers)
 				{
 					const std::wstring line = utf8ToWide(k + ": " + v + "\r\n");
 					(void)::WinHttpAddRequestHeaders(hReq, line.c_str(), static_cast<DWORD>(line.size()),
 						WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+				}
+
+				{
+					std::lock_guard hlk(g_httpHandleMtx);
+					if (g_httpStoppingFast.load(std::memory_order_acquire) && !isFlushPost)
+					{
+						::WinHttpCloseHandle(hReq);
+						::WinHttpCloseHandle(hConnect);
+						::WinHttpCloseHandle(hSession);
+						resp.error = "http worker stopping";
+						return out;
+					}
+					g_activeHttpSession = hSession;
+					g_activeHttpConnect = hConnect;
+					g_activeHttpRequest = hReq;
+					g_activeHttpAllowCancelOnStop = !isFlushPost;
 				}
 
 				const DWORD bodyLen = static_cast<DWORD>(job.bodyJson.size());
@@ -316,6 +342,8 @@ namespace ForGloryOnline::CoreBackend
 					constexpr size_t kMaxRespBytes = 262144u;
 					for (;;)
 					{
+						if (g_httpStoppingFast.load(std::memory_order_acquire) && !isFlushPost)
+							break;
 						DWORD avail = 0u;
 						if (!::WinHttpQueryDataAvailable(hReq, &avail) || avail == 0u)
 							break;
@@ -334,9 +362,25 @@ namespace ForGloryOnline::CoreBackend
 						resp.body.resize(prev + got);
 					}
 				}
-				::WinHttpCloseHandle(hReq);
-				::WinHttpCloseHandle(hConnect);
-				::WinHttpCloseHandle(hSession);
+				{
+					std::lock_guard hlk(g_httpHandleMtx);
+					if (g_activeHttpRequest)
+					{
+						::WinHttpCloseHandle(g_activeHttpRequest);
+						g_activeHttpRequest = nullptr;
+					}
+					if (g_activeHttpConnect)
+					{
+						::WinHttpCloseHandle(g_activeHttpConnect);
+						g_activeHttpConnect = nullptr;
+					}
+					if (g_activeHttpSession)
+					{
+						::WinHttpCloseHandle(g_activeHttpSession);
+						g_activeHttpSession = nullptr;
+					}
+					g_activeHttpAllowCancelOnStop = true;
+				}
 #else
 				(void)job;
 				resp.error = "http worker unsupported on this platform";
@@ -587,6 +631,31 @@ namespace ForGloryOnline::CoreBackend
 				if (g_httpWorker.joinable())
 					toJoin = std::move(g_httpWorker);
 			}
+#if defined(_WIN32)
+			// Abort any in-flight cancelable background HTTP job (e.g. a 15s ruleset/relay GET)
+			// immediately so shutdown never stalls waiting on a hung TCP read.
+			{
+				std::lock_guard hlk(g_httpHandleMtx);
+				if (g_activeHttpAllowCancelOnStop)
+				{
+					if (g_activeHttpRequest)
+					{
+						::WinHttpCloseHandle(g_activeHttpRequest);
+						g_activeHttpRequest = nullptr;
+					}
+					if (g_activeHttpConnect)
+					{
+						::WinHttpCloseHandle(g_activeHttpConnect);
+						g_activeHttpConnect = nullptr;
+					}
+					if (g_activeHttpSession)
+					{
+						::WinHttpCloseHandle(g_activeHttpSession);
+						g_activeHttpSession = nullptr;
+					}
+				}
+			}
+#endif
 			if (toJoin.joinable())
 				toJoin.join();
 			std::lock_guard lk(g_httpMtx);

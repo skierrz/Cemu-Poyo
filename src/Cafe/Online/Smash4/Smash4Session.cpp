@@ -6505,7 +6505,8 @@ namespace Smash4Online
 		SendShutdownDisconnectBurst();
 		StopMatchDriveKeepAwake();
 		FlushPendingSavedPick();
-		RestoreOfflineRulesIfSaved();
+		if (!Rollback::IsActive())
+			RestoreOfflineRulesIfSaved();
 		{
 			std::lock_guard lk(g_mtx);
 			g_pendingLaunch = false;

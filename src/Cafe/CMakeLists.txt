@@ -126,6 +126,7 @@ add_library(CemuCafe
   Rollback/RollbackGameOpt.h
   Rollback/RollbackHarness.cpp
   Rollback/RollbackHarness.h
+  Rollback/RollbackHarnessServer.h
   Rollback/RollbackNet.cpp
   Rollback/RollbackNet.h
   Online/OnlinePlugin.cpp

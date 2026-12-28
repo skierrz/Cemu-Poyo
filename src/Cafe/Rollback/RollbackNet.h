@@ -93,6 +93,7 @@ namespace Rollback
 		virtual NetStats Stats() const = 0;
 		virtual void LogSummary() const {}
 		virtual void RequestStop() noexcept {}
+		virtual size_t SendDisconnectBurstOnly(uint32_t /*burstCount*/ = 3u) noexcept { return 0u; }
 		virtual void SetPostMatchStallTimeoutUs(uint64_t /*timeoutUs*/) noexcept {}
 		virtual size_t FlushMatchEndInputTail(uint32_t /*tailFrames*/ = 8u) noexcept { return 0u; }
 		virtual void Shutdown() = 0;
@@ -116,8 +117,15 @@ namespace Rollback
 		}
 		void RequestStop() noexcept
 		{
+			m_stopRequested.store(true, std::memory_order_release);
 			if (m_transport)
 				m_transport->RequestStop();
+		}
+		size_t SendDisconnectBurstOnly(uint32_t burstCount = 3u) noexcept
+		{
+			if (m_transport)
+				return m_transport->SendDisconnectBurstOnly(burstCount);
+			return 0u;
 		}
 		void SetPostMatchStallTimeoutMs(uint32_t timeoutMs) noexcept
 		{

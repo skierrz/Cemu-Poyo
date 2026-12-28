@@ -2264,6 +2264,17 @@ namespace ForGloryOnline::CoreBackend
 			m_adapter.RequestStop();
 		}
 
+		size_t WiiuNetCoreTransport::SendDisconnectBurstOnly(uint32_t burstCount) noexcept
+		{
+			// Only send directly over the live gameplay socket once handshake/setup completed
+			// (avoiding concurrent mutation while m_asyncConnectThread is still in OpenSocket()).
+			if (m_asyncConnectState.load(std::memory_order_acquire) == Rollback::PreMatchConnectState::Connecting)
+				return 0u;
+			if (!m_adapter.IsConnected())
+				return 0u;
+			return m_adapter.SendDisconnectBurst(burstCount);
+		}
+
 		void WiiuNetCoreTransport::SetPostMatchStallTimeoutUs(uint64_t timeoutUs) noexcept
 		{
 			m_adapter.SetPostMatchStallTimeoutUs(timeoutUs);

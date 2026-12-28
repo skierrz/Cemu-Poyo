@@ -265,6 +265,9 @@ namespace ForGloryOnline
 		void* m_activeSession = nullptr;
 		void* m_activeConnect = nullptr;
 		void* m_activeRequest = nullptr;
+		void* m_outboxActiveSession = nullptr;
+		void* m_outboxActiveConnect = nullptr;
+		void* m_outboxActiveRequest = nullptr;
 	};
 
 	ChatClient& GlobalChatClient();

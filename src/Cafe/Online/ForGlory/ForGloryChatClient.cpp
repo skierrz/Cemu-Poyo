@@ -1649,6 +1649,21 @@ void ChatClient::StopTransport()
 			::WinHttpCloseHandle(static_cast<HINTERNET>(m_activeSession));
 			m_activeSession = nullptr;
 		}
+		if (m_outboxActiveRequest)
+		{
+			::WinHttpCloseHandle(static_cast<HINTERNET>(m_outboxActiveRequest));
+			m_outboxActiveRequest = nullptr;
+		}
+		if (m_outboxActiveConnect)
+		{
+			::WinHttpCloseHandle(static_cast<HINTERNET>(m_outboxActiveConnect));
+			m_outboxActiveConnect = nullptr;
+		}
+		if (m_outboxActiveSession)
+		{
+			::WinHttpCloseHandle(static_cast<HINTERNET>(m_outboxActiveSession));
+			m_outboxActiveSession = nullptr;
+		}
 	}
 #endif
 	if (m_streamThread.joinable())
@@ -1697,6 +1712,8 @@ namespace
 bool ChatClient::PostChatCommandSync(const std::string& baseUrl, const std::string& connToken, const std::string& bodyJson)
 {
 #ifdef _WIN32
+	if (m_stopRequested.load(std::memory_order_acquire))
+		return false;
 	if (baseUrl.empty() || !IsValidConnToken(connToken) || bodyJson.empty() || bodyJson.size() > kMaxPacketBytes)
 		return false;
 	const auto parsed = CrackAllowedUrl(baseUrl + "/v1/chat/send");
@@ -1727,6 +1744,19 @@ bool ChatClient::PostChatCommandSync(const std::string& baseUrl, const std::stri
 		::WinHttpCloseHandle(hConnect);
 		::WinHttpCloseHandle(hSession);
 		return false;
+	}
+	{
+		std::lock_guard hlk(m_handleMtx);
+		if (m_stopRequested.load(std::memory_order_acquire))
+		{
+			::WinHttpCloseHandle(hReq);
+			::WinHttpCloseHandle(hConnect);
+			::WinHttpCloseHandle(hSession);
+			return false;
+		}
+		m_outboxActiveSession = hSession;
+		m_outboxActiveConnect = hConnect;
+		m_outboxActiveRequest = hReq;
 	}
 	HardenWinHttpHandles(hSession, hReq, parsed->isHttps);
 	(void)::WinHttpSetTimeouts(hReq, 3000, 3000, 5000, 5000);
@@ -1763,10 +1793,25 @@ bool ChatClient::PostChatCommandSync(const std::string& baseUrl, const std::stri
 	{
 		winErr = ::GetLastError();
 	}
-	::WinHttpCloseHandle(hReq);
-	::WinHttpCloseHandle(hConnect);
-	::WinHttpCloseHandle(hSession);
-	if (!ok)
+	{
+		std::lock_guard hlk(m_handleMtx);
+		if (m_outboxActiveRequest)
+		{
+			::WinHttpCloseHandle(static_cast<HINTERNET>(m_outboxActiveRequest));
+			m_outboxActiveRequest = nullptr;
+		}
+		if (m_outboxActiveConnect)
+		{
+			::WinHttpCloseHandle(static_cast<HINTERNET>(m_outboxActiveConnect));
+			m_outboxActiveConnect = nullptr;
+		}
+		if (m_outboxActiveSession)
+		{
+			::WinHttpCloseHandle(static_cast<HINTERNET>(m_outboxActiveSession));
+			m_outboxActiveSession = nullptr;
+		}
+	}
+	if (!ok && !m_stopRequested.load(std::memory_order_acquire))
 	{
 		EmitLog("[ForGlory:Chat] POST /v1/chat/send failed (http=" + std::to_string(statusCode) +
 			", winErr=" + std::to_string(winErr) + ")");

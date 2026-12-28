@@ -394,6 +394,7 @@ namespace Rollback
 		std::mutex g_boundaryCvMtx;
 		std::condition_variable g_boundaryCv;
 		bool g_harnessPaused = false;
+		bool g_boundaryShuttingDown = false;
 		uint64_t g_harnessStepFrames = 0;
 		uint64_t g_prevRenderedHostMarker = 0;
 
@@ -1552,9 +1553,11 @@ namespace Rollback
 	bool WaitForBootFrame(uint64_t targetFrame, uint64_t timeoutMs)
 	{
 		std::unique_lock lk(g_boundaryCvMtx);
-		return g_boundaryCv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] {
-			return g_bootSwapCountAtomic.load(std::memory_order_acquire) >= targetFrame;
+		const bool reached = g_boundaryCv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] {
+			return g_boundaryShuttingDown ||
+			       g_bootSwapCountAtomic.load(std::memory_order_acquire) >= targetFrame;
 		});
+		return reached && !g_boundaryShuttingDown;
 	}
 
 	void SetHarnessPaused(bool paused)
@@ -1576,6 +1579,15 @@ namespace Rollback
 	{
 		std::lock_guard lk(g_boundaryCvMtx);
 		g_harnessStepFrames += frames;
+		g_boundaryCv.notify_all();
+	}
+
+	void CancelBoundaryWaits() noexcept
+	{
+		std::lock_guard lk(g_boundaryCvMtx);
+		g_boundaryShuttingDown = true;
+		g_harnessPaused = false;
+		g_harnessStepFrames = 0;
 		g_boundaryCv.notify_all();
 	}
 
@@ -1663,15 +1675,68 @@ namespace Rollback
 		return g_test.phase == TestPhase::WaitingStart;
 	}
 
+	void RequestNetStop() noexcept
+	{
+		(void)g_net.SendDisconnectBurstOnly();
+		g_net.RequestStop();
+	}
+
 	void PrepareShutdownBeforeTitleStop()
 	{
+		CancelBoundaryWaits();
+		// Signal fast UDP kDisconnect burst + stop flag FIRST so OSSched[core=0] exits any
+		// net stall immediately, WITHOUT calling DisengageGameplayMatchRollback() /
+		// TCL::Rollback_WaitGpuIdle() / g_cow.Shutdown() while guest threads and GPU are live.
+		RequestNetStop();
 		OnlinePlugin::PrepareShutdownBeforeTitleStop();
-		g_net.RequestStop();
+	}
+
+	void OnTitleStarted() noexcept
+	{
+		std::lock_guard lk(g_boundaryCvMtx);
+		g_boundaryShuttingDown = false;
+	}
+
+	void OnTitleStopped() noexcept
+	{
+		// Safe teardown strictly AFTER OSSchedulerEnd() and Latte_Stop() (never calls
+		// TCL::Rollback_WaitGpuIdle() on a live or already-stopped GPU), and BEFORE
+		// DestroyMemorySpace() unmaps guest RAM so CowTracker::Shutdown() restores page
+		// protections and removes its VEH handler cleanly.
+		CancelBoundaryWaits();
+		g_net.SetPostMatchStallTimeoutMs(0u);
+		g_net.CancelPreMatchAsync();
+		if (g_audioClockPacer.IsInitialized())
+			g_audioClockPacer.Disarm();
+		SyncHostAudioSlowPaceRate(1.0);
+		nsyshid::GameCubeAdapterDevice::StopAllHostRumble();
+		g_prevRenderedHostMarker = 0;
+		g_gameplayLocalMatch = false;
+		g_gameplayLocalJustEngaged = false;
+		g_sessionRunning.store(false, std::memory_order_release);
+		SetPreFrameZeroRollbackIsolationActive(false);
+		g_resimulating.store(false, std::memory_order_release);
+		g_lastMatchRamHashAtomic.store(0, std::memory_order_release);
+		g_hasActiveNetOp = false;
+		g_activeNetRollbackDepth = 0u;
+		g_netOps.clear();
+		g_netOpCursor = 0;
+		ClearHistory();
+		if (g_cow.IsArmed())
+			g_cow.Shutdown();
+		if (g_active.load(std::memory_order_acquire))
+		{
+			PPCTimer_syncFromVirtualCycles(g_virtualCycles.load(std::memory_order_acquire));
+			g_active.store(false, std::memory_order_seq_cst);
+		}
+		coreinit::SetSingleThreadSchedulerBypass(false);
 	}
 
 	void ShutdownAll()
 	{
+		CancelBoundaryWaits();
 		OnlinePlugin::Shutdown();
+		OnTitleStopped();
 		g_baseRam.Clear();
 		g_net.Shutdown();
 		RollbackHarness::Shutdown();
@@ -2356,10 +2421,12 @@ namespace Rollback
 		// Honor harness pause / frame_advance cleanly at frame boundary
 		{
 			std::unique_lock lk(g_boundaryCvMtx);
-			if (g_harnessPaused)
+			if (g_harnessPaused && !g_boundaryShuttingDown)
 			{
-				g_boundaryCv.wait(lk, [&] { return !g_harnessPaused || g_harnessStepFrames > 0; });
-				if (g_harnessPaused && g_harnessStepFrames > 0)
+				g_boundaryCv.wait(lk, [&] {
+					return g_boundaryShuttingDown || !g_harnessPaused || g_harnessStepFrames > 0;
+				});
+				if (!g_boundaryShuttingDown && g_harnessPaused && g_harnessStepFrames > 0)
 					g_harnessStepFrames--;
 			}
 		}

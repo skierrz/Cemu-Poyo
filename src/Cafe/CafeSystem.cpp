@@ -1002,6 +1002,7 @@ namespace CafeSystem
 	void LaunchForegroundTitle()
 	{
 		PPCTimer_waitForInit();
+		Rollback::OnTitleStarted();
 		// start system
 		sSystemRunning = true;
 		WindowSystem::NotifyGameLoaded();
@@ -1157,6 +1158,7 @@ namespace CafeSystem
 			return;
 		coreinit::OSSchedulerEnd();
 		Latte_Stop();
+		Rollback::OnTitleStopped();
 		coreinit::IPCCloseAllHandles();
 		// reset Cafe OS userspace modules
 		snd_core::reset();

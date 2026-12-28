@@ -1244,14 +1244,19 @@ namespace Smash4Online::Detail
 		// 2. Send 3x spaced S4SS peer-leave + S4DC burst if Stage Select socket is open.
 		SendS4ssPeerLeaveBurst();
 
-		// 3. Send kDisconnect burst over active gameplay transport & persistent pre-match relay.
-		if (Rollback::IsActive())
-			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
+		// 3. Send fast UDP kDisconnect burst over active gameplay transport & persistent pre-match relay.
+		// NEVER call Rollback::DisengageGameplayMatchRollback() (TCL::Rollback_WaitGpuIdle /
+		// g_cow.Shutdown) or close live gameplay sockets while CafeSystem guest threads and
+		// Latte/Vulkan are still running: doing so from the Win32 GUI thread races
+		// OSSched[core=0] GX2 command submission and triggers VK_ERROR_DEVICE_LOST.
+		// CafeSystem::Shutdown() joins OSSchedulerEnd() + Latte_Stop() first, then
+		// Rollback::OnTitleStopped() and Rollback::ShutdownAll() perform CoW/net teardown cleanly.
+		Rollback::RequestNetStop();
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
 		{
 			ForGloryOnline::CoreBackend::Detail::ClosePersistentPreMatchRelay(/*sendDisconnectBurst=*/true);
-			if (hasActiveOnline)
+			if (hasActiveOnline && !Rollback::IsActive())
 				ForGloryOnline::CoreBackend::DisconnectWiiuNetHandover();
 		}
 #endif
@@ -1265,7 +1270,8 @@ namespace Smash4Online::Detail
 			if (hasActiveOnline || g_inOnlineStageStrike.load(std::memory_order_acquire))
 			{
 				BrawlOnlineCore::StageSetupEnd();
-				BrawlOnlineCore::NotifyMatchSessionEnded();
+				if (!Rollback::IsActive())
+					BrawlOnlineCore::NotifyMatchSessionEnded();
 			}
 		}
 
