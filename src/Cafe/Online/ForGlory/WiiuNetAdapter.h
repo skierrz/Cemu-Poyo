@@ -346,8 +346,68 @@ namespace Rollback
 	// (bit0=rng, bit1=glob, bits 2..9 = f0..f7)
 	// -------------------------------------------------------------------------
 	inline constexpr uint8_t kSetupActionDesyncDigestV2 = 0x54u;
+	inline constexpr uint8_t kSetupActionDesyncAbort = 0x55u;
 	inline constexpr size_t kDesyncDigestV2WireBytes = 22u;
 	inline constexpr size_t kDesyncDigestV3WireBytes = 175u;
+	inline constexpr size_t kDesyncAbortWireBytes = 12u;
+
+	struct DesyncAbortNotice
+	{
+		int32_t frame = -1;
+		int32_t peerSlot = -1; // Authenticated sender slot (0..7) on receive
+		uint32_t recoveryCount = 0u;
+		uint8_t flags = 0u;
+		bool valid = false;
+	};
+
+	inline bool EncodeDesyncAbortWire(int32_t frame,
+	                                  uint32_t recoveryCount,
+	                                  uint8_t flags,
+	                                  std::array<uint8_t, kDesyncAbortWireBytes>& out) noexcept
+	{
+		if (frame < 0)
+			return false;
+		out[0] = 'D';
+		out[1] = 'A';
+		out[2] = 1u;
+		out[3] = flags;
+		const uint32_t f = static_cast<uint32_t>(frame);
+		out[4] = static_cast<uint8_t>((f >> 24u) & 0xFFu);
+		out[5] = static_cast<uint8_t>((f >> 16u) & 0xFFu);
+		out[6] = static_cast<uint8_t>((f >> 8u) & 0xFFu);
+		out[7] = static_cast<uint8_t>(f & 0xFFu);
+		out[8] = static_cast<uint8_t>((recoveryCount >> 24u) & 0xFFu);
+		out[9] = static_cast<uint8_t>((recoveryCount >> 16u) & 0xFFu);
+		out[10] = static_cast<uint8_t>((recoveryCount >> 8u) & 0xFFu);
+		out[11] = static_cast<uint8_t>(recoveryCount & 0xFFu);
+		return true;
+	}
+
+	inline bool DecodeDesyncAbortWire(const uint8_t* data, size_t len, DesyncAbortNotice& out) noexcept
+	{
+		out = DesyncAbortNotice{};
+		if (data == nullptr || len < kDesyncAbortWireBytes ||
+		    data[0] != 'D' || data[1] != 'A' || data[2] != 1u)
+		{
+			return false;
+		}
+		const uint32_t f =
+			(static_cast<uint32_t>(data[4]) << 24u) |
+			(static_cast<uint32_t>(data[5]) << 16u) |
+			(static_cast<uint32_t>(data[6]) << 8u) |
+			static_cast<uint32_t>(data[7]);
+		if (f > 10000000u)
+			return false;
+		out.flags = data[3];
+		out.frame = static_cast<int32_t>(f);
+		out.recoveryCount =
+			(static_cast<uint32_t>(data[8]) << 24u) |
+			(static_cast<uint32_t>(data[9]) << 16u) |
+			(static_cast<uint32_t>(data[10]) << 8u) |
+			static_cast<uint32_t>(data[11]);
+		out.valid = true;
+		return true;
+	}
 
 	struct DesyncDigestV2Summary
 	{
@@ -556,6 +616,8 @@ namespace Rollback
 	void ResetLastWiiuNetDesyncDiagnostics() noexcept;
 	bool GetLastWiiuNetDesyncFrame(int32_t& frameOut) noexcept;
 	bool GetLastWiiuNetDesyncPeerSlot(int32_t& peerSlotOut) noexcept;
+	bool GetLastWiiuNetRemoteDesyncAbort(int32_t& frameOut, int32_t& peerSlotOut) noexcept;
+	void RecordWiiuNetRemoteDesyncAbortForTest(int32_t fromSlot, int32_t frame) noexcept;
 	bool GetLastWiiuNetRemoteDesyncDigest(DesyncDigestV2Summary& out) noexcept;
 	bool GetLastWiiuNetRemoteDesyncDigestForPeer(int32_t peerSlot, DesyncDigestV2Summary& out) noexcept;
 

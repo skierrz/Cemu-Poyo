@@ -2100,8 +2100,7 @@ namespace Smash4Online::Detail
 					? ClampHandicapIdxForPolicy(remRoomHcIdx, hcPol)
 					: 0u;
 				WriteU8(sb0 + 0x18u + 0x00u, restoredHcIdx);
-				const uint16_t hcDmg = (restoredHcIdx < kFourXmHandicapOptions.size())
-					? kFourXmHandicapOptions[restoredHcIdx] : 0u;
+				const uint16_t hcDmg = RetailHandicapDamageForIdx(restoredHcIdx);
 				if (IsGuestWritable(kVaCssSelectionBlock + 0x448u + static_cast<uint32_t>(retSlot) * 2u, 2u))
 					WriteBE16(kVaCssSelectionBlock + 0x448u + static_cast<uint32_t>(retSlot) * 2u, hcDmg);
 				if (IsGuestWritable(kVaCssGlobalHandicapIdx, 4u))

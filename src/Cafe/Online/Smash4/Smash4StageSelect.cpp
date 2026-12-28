@@ -161,6 +161,7 @@ namespace Smash4Online::Detail
 			std::lock_guard lk(g_mtx);
 			seqThis = g_seqSceneThis;
 			g_sssAnyonePicksCoord.Clear();
+			g_sssTurnDecidedAck.Reset();
 			g_sssPageSyncCrdt.Clear();
 		}
 		if (BrawlOnlineCore::IsAvailable() && g_coreInited)
@@ -206,6 +207,7 @@ namespace Smash4Online::Detail
 			wasRanked = g_activeSetup.rankedMode;
 			wasInRoom = g_inRoomSessionMode;
 			g_sssAnyonePicksCoord.Clear();
+			g_sssTurnDecidedAck.Reset();
 			g_sssPageSyncCrdt.Clear();
 			g_hasPendingNetHandover = false;
 			g_pendingNetHandover = {};
@@ -656,6 +658,116 @@ namespace Smash4Online::Detail
 		ctx.gpr[5] = savedR5;
 	}
 
+	static uint8_t ComputeTurnBasedSssRemotePeerMaskLocked(int localSlot) noexcept
+	{
+		uint8_t mask = 0u;
+		const auto& hoRef = g_hasPendingNetHandover ? g_pendingNetHandover : g_activeHandover;
+		if (g_hasPendingNetHandover || g_hasActiveHandover)
+		{
+			for (const auto& p : hoRef.players)
+			{
+				if (!p.isLocal && !p.isBot && p.slot >= 0 && p.slot < 4)
+					mask |= static_cast<uint8_t>(1u << p.slot);
+			}
+		}
+		else
+		{
+			for (int s = 0; s < 4; ++s)
+			{
+				if (s != localSlot && g_activeSetup.players[s].active && !g_activeSetup.players[s].isCpu)
+					mask |= static_cast<uint8_t>(1u << s);
+			}
+		}
+		if (localSlot >= 0 && localSlot < 4)
+			mask &= static_cast<uint8_t>(~(1u << localSlot));
+		return mask;
+	}
+
+	// #300/#275: Arm non-blocking bounded decided-stage ACK wait (50ms spaced S4SS retransmits up to
+	// 600ms until peer returns kS4ssFlagDecidedAck) when local peer made the deciding stage pick.
+	// Returns true when safe to finish immediately (no remote peers or remote peer decided).
+	static bool ArmTurnBasedDecidedAckOrFinishImmediately(uint16_t stageId, int8_t stageForm, bool localDecided) noexcept
+	{
+		if (!localDecided)
+			return true;
+		const uint64_t nowMs = static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count());
+		bool shouldSendInitial = false;
+		bool canFinishNow = false;
+		{
+			std::lock_guard lk(g_mtx);
+			const auto& hoRef = g_hasPendingNetHandover ? g_pendingNetHandover : g_activeHandover;
+			const int localSlot = std::clamp(hoRef.localSlot, 0, 3);
+			const uint8_t peerMask = ComputeTurnBasedSssRemotePeerMaskLocked(localSlot);
+			if (peerMask == 0u)
+			{
+				g_sssTurnDecidedAck.Reset();
+				canFinishNow = true;
+			}
+			else
+			{
+				const uint8_t effForm = (stageForm >= 0) ? ((stageForm != 0) ? 1u : 0u) : g_activeSetup.stageForm;
+				if (!g_sssTurnDecidedAck.active || g_sssTurnDecidedAck.decidedStage != stageId)
+				{
+					g_sssTurnDecidedAck.Arm(static_cast<uint8_t>(localSlot), peerMask, stageId, effForm, nowMs, true);
+					(void)g_sssTurnDecidedAck.ShouldSendNow(nowMs);
+					shouldSendInitial = true;
+				}
+			}
+		}
+		if (shouldSendInitial)
+			SendS4ssPacket();
+		return canFinishNow;
+	}
+
+	static bool TickTurnBasedDecidedAckAndFinish(uint16_t& outStage, int8_t& outForm) noexcept
+	{
+		const uint64_t nowMs = static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count());
+		bool isActive = false;
+		bool shouldSend = false;
+		bool shouldFinish = false;
+		uint16_t stageId = 0xFFFFu;
+		uint8_t stageForm = 0u;
+		bool allAcked = false;
+		uint64_t elapsedMs = 0ull;
+		{
+			std::lock_guard lk(g_mtx);
+			if (!g_sssTurnDecidedAck.active)
+				return false;
+			isActive = true;
+			shouldFinish = g_sssTurnDecidedAck.ShouldFinishNow(nowMs);
+			if (shouldFinish)
+			{
+				stageId = g_sssTurnDecidedAck.decidedStage;
+				stageForm = g_sssTurnDecidedAck.decidedForm;
+				allAcked = g_sssTurnDecidedAck.AllPeersAcked();
+				elapsedMs = (nowMs >= g_sssTurnDecidedAck.startMs) ? (nowMs - g_sssTurnDecidedAck.startMs) : 0ull;
+				g_sssTurnDecidedAck.Reset();
+			}
+			else
+			{
+				shouldSend = g_sssTurnDecidedAck.ShouldSendNow(nowMs);
+			}
+		}
+		if (shouldSend)
+			SendS4ssPacket();
+		if (shouldFinish && stageId != 0xFFFFu)
+		{
+			cemuLog_log(LogType::Force,
+				"[Smash4S4SS] Turn-based decided-stage ACK wait finished (stage={}, form={}, acked={}, waitMs={})",
+				static_cast<unsigned>(stageId), static_cast<unsigned>(stageForm),
+				allAcked ? 1 : 0, static_cast<unsigned long long>(elapsedMs));
+			outStage = stageId;
+			outForm = static_cast<int8_t>(stageForm);
+			return true;
+		}
+		(void)isActive;
+		return false;
+	}
+
 	void FinishOnlineStageStrike(uint16_t decidedStage, int8_t decidedStageForm)
 	{
 		if (!g_inOnlineStageStrike.exchange(false, std::memory_order_acq_rel))
@@ -669,9 +781,8 @@ namespace Smash4Online::Detail
 			ForGloryOnline::Extensions::ConfigureTwoPageFreePickSss(false, {});
 		}
 #endif
-		// Courtesy burst before closing UDP socket so the peer never misses the final deciding packet!
-		for (int k = 0; k < 3; ++k)
-			SendS4ssPacket();
+		// Courtesy packet before closing UDP socket (after bounded ACK wait / spaced retransmits).
+		SendS4ssPacket();
 		g_pendingEnterStageSelect.store(false, std::memory_order_release);
 		g_sssLocksDirty.store(false, std::memory_order_release);
 		g_sssAnyonePicksActive.store(false, std::memory_order_release);
@@ -703,6 +814,7 @@ namespace Smash4Online::Detail
 		{
 			std::lock_guard lk(g_mtx);
 			g_sssAnyonePicksCoord.Clear();
+			g_sssTurnDecidedAck.Reset();
 			g_sssPageSyncCrdt.Clear();
 			inRoomNow = g_inRoomSessionMode;
 			prevWinnerSlot = g_bo3LastWinnerSlot;
@@ -1318,7 +1430,21 @@ namespace Smash4Online::Detail
 					return PoyoBridge::GuestHookAction::Return;
 				}
 				const auto ssNow = BrawlOnlineCore::StageSetupCurrent();
-				if (ssNow.active && ssNow.decidedStage != 0xFFFF)
+				uint16_t ackReadyStage = 0xFFFFu;
+				int8_t ackReadyForm = -1;
+				if (TickTurnBasedDecidedAckAndFinish(ackReadyStage, ackReadyForm))
+				{
+					FinishOnlineStageStrike(ackReadyStage, ackReadyForm);
+					return g_postStrikeCharPick.popSssToCss.load(std::memory_order_acquire)
+						? PoyoBridge::GuestHookAction::Return
+						: PoyoBridge::GuestHookAction::RunOriginal;
+				}
+				bool awaitingTurnAck = false;
+				{
+					std::lock_guard lk(g_mtx);
+					awaitingTurnAck = g_sssTurnDecidedAck.active;
+				}
+				if (!awaitingTurnAck && ssNow.active && ssNow.decidedStage != 0xFFFF)
 				{
 					FinishOnlineStageStrike(ssNow.decidedStage);
 					return g_postStrikeCharPick.popSssToCss.load(std::memory_order_acquire)
@@ -1329,7 +1455,7 @@ namespace Smash4Online::Detail
 				// on RankedSssPlugin's authoritative waiting_peer_timed_out() plus bounded 5s
 				// wall-clock grace (never CoreBackend's separate timer or FPS-dependent frame count).
 				const bool rankedWaitingPeerExpired =
-					ssNow.active && !ssNow.anyonePicks &&
+					!awaitingTurnAck && ssNow.active && !ssNow.anyonePicks &&
 					ForGloryOnline::Extensions::IsRankedSssWaitingPeerTimedOut();
 				if (s_sssPeerTimeout.TickAndShouldAbort(rankedWaitingPeerExpired))
 				{
@@ -1441,7 +1567,19 @@ namespace Smash4Online::Detail
 
 		uint16_t readyStage = 0xFFFFu;
 		int8_t readyForm = -1;
-		if (ShouldFinishOnlineStageStrikeNow(readyStage, readyForm))
+		if (TickTurnBasedDecidedAckAndFinish(readyStage, readyForm))
+		{
+			FinishOnlineStageStrike(readyStage, readyForm);
+			return g_postStrikeCharPick.popSssToCss.load(std::memory_order_acquire)
+				? PoyoBridge::GuestHookAction::Return
+				: PoyoBridge::GuestHookAction::RunOriginal;
+		}
+		bool awaitingTurnAckRegular = false;
+		{
+			std::lock_guard lk(g_mtx);
+			awaitingTurnAckRegular = g_sssTurnDecidedAck.active;
+		}
+		if (!awaitingTurnAckRegular && ShouldFinishOnlineStageStrikeNow(readyStage, readyForm))
 		{
 			FinishOnlineStageStrike(readyStage, readyForm);
 			return g_postStrikeCharPick.popSssToCss.load(std::memory_order_acquire)
@@ -1450,7 +1588,7 @@ namespace Smash4Online::Detail
 		}
 
 		// Enforce turn timeout on Ranked / turn-based strikes only (never in Direct / Anyone-Picks!).
-		if (!ss.anyonePicks && ss.myTurn && ss.seconds == 0 && !ss.selectable.empty())
+		if (!awaitingTurnAckRegular && !ss.anyonePicks && ss.myTurn && ss.seconds == 0 && !ss.selectable.empty())
 		{
 			s_sssPeerTimeout.Reset();
 			const uint8_t autoStage = ss.selectable[0];
@@ -1463,14 +1601,17 @@ namespace Smash4Online::Detail
 				ss = BrawlOnlineCore::StageSetupCurrent();
 				if (ss.decidedStage != 0xFFFF)
 				{
-					FinishOnlineStageStrike(ss.decidedStage);
-					return g_postStrikeCharPick.popSssToCss.load(std::memory_order_acquire)
-						? PoyoBridge::GuestHookAction::Return
-						: PoyoBridge::GuestHookAction::RunOriginal;
+					if (ArmTurnBasedDecidedAckOrFinishImmediately(ss.decidedStage, -1, /*localDecided=*/true))
+					{
+						FinishOnlineStageStrike(ss.decidedStage);
+						return g_postStrikeCharPick.popSssToCss.load(std::memory_order_acquire)
+							? PoyoBridge::GuestHookAction::Return
+							: PoyoBridge::GuestHookAction::RunOriginal;
+					}
 				}
 			}
 		}
-		else if (!ss.anyonePicks && !ss.myTurn && ss.seconds == 0)
+		else if (!awaitingTurnAckRegular && !ss.anyonePicks && !ss.myTurn && ss.seconds == 0)
 		{
 			if (s_sssPeerTimeout.TickAndShouldAbort(true))
 			{
@@ -1519,23 +1660,55 @@ namespace Smash4Online
 #if defined(ENABLE_4GLORY_PLUGIN)
 	namespace
 	{
-		void OnRankedSssLocalAction(uint8_t /*actorSlot*/, uint16_t stageId, bool isOmega)
+		void OnRankedSssLocalAction(uint8_t actorSlot, uint16_t stageId, bool isOmega)
 		{
-			g_s4ssLocalHoverStage.store(static_cast<uint8_t>(stageId & 0xFFu), std::memory_order_relaxed);
+			const uint8_t s8 = static_cast<uint8_t>(stageId & 0xFFu);
+			g_s4ssLocalHoverStage.store(s8, std::memory_order_relaxed);
 			g_s4ssLocalIsOmega.store(isOmega ? 1u : 0u, std::memory_order_relaxed);
 			if (BrawlOnlineCore::IsAvailable())
-				(void)BrawlOnlineCore::StageSetupAct(static_cast<uint8_t>(stageId & 0xFFu));
+			{
+				const bool acted = BrawlOnlineCore::StageSetupAct(s8);
+				if (!acted)
+				{
+					const auto ssDbg = BrawlOnlineCore::StageSetupCurrent();
+					cemuLog_log(LogType::Force,
+						"[Smash4S4SS] StageSetupAct REJECTED local Ranked SSS action (actor=P{}, stage={}, omega={}, game={}, myTurn={}, selectableCount={}, decided={})",
+						static_cast<int>(actorSlot) + 1, static_cast<unsigned>(s8), isOmega ? 1 : 0,
+						static_cast<unsigned>(ssDbg.game), ssDbg.myTurn ? 1 : 0,
+						ssDbg.selectable.size(), static_cast<unsigned>(ssDbg.decidedStage));
+				}
+			}
 			SendS4ssPacket();
 		}
 
 		void OnRankedSssStageDecided(uint16_t stageId, uint8_t stageForm)
 		{
 			const int8_t effForm = (stageForm == smash4_online::stage_strike::kStageFormOmega) ? 1 : 0;
+			int localSlotSnap = 0;
 			{
 				std::lock_guard lk(g_mtx);
 				g_activeSetup.stageForm = static_cast<uint8_t>(effForm);
+				const auto& hoRef = g_hasPendingNetHandover ? g_pendingNetHandover : g_activeHandover;
+				localSlotSnap = std::clamp(hoRef.localSlot, 0, 3);
 			}
-			FinishOnlineStageStrike(stageId, effForm);
+			bool localDecided = false;
+			if (BrawlOnlineCore::IsAvailable())
+			{
+				const auto ssBefore = BrawlOnlineCore::StageSetupCurrent();
+				const auto actions = BrawlOnlineCore::StageSetupGetActions();
+				if (ssBefore.active && ssBefore.decidedStage != stageId && stageId != 0u && stageId != 0xFFFFu)
+				{
+					(void)BrawlOnlineCore::StageSetupForceDecided(
+						static_cast<uint8_t>(localSlotSnap), static_cast<uint8_t>(stageId & 0xFFu));
+					localDecided = true;
+				}
+				else if (!actions.empty())
+				{
+					localDecided = (actions.back().actorSlot == static_cast<uint8_t>(localSlotSnap));
+				}
+			}
+			if (ArmTurnBasedDecidedAckOrFinishImmediately(stageId, effForm, localDecided))
+				FinishOnlineStageStrike(stageId, effForm);
 		}
 
 		smash4_online::stage_strike::RankedStageRulesetConfig BuildModAgnosticSssRulesetConfig(
@@ -1856,6 +2029,7 @@ namespace Smash4Online
 		std::string randomPoolSessionKey;
 		{
 			std::lock_guard lk(g_mtx);
+			g_sssTurnDecidedAck.Reset();
 			inRoom = g_inRoomSessionMode;
 			rr = g_roomRules;
 			const auto& hoRef = g_hasPendingNetHandover ? g_pendingNetHandover : g_activeHandover;

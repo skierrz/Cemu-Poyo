@@ -475,11 +475,15 @@ namespace Smash4Online::Detail
 		}
 
 		AnyonePicksCoordinator coordCopy{};
+		TurnBasedSssDecidedAckState turnAckCopy{};
 		SssPageSyncCrdt pageSyncCopy{};
+		uint8_t activeStageFormCopy = 0u;
 		{
 			std::lock_guard lk(g_mtx);
 			coordCopy = g_sssAnyonePicksCoord;
+			turnAckCopy = g_sssTurnDecidedAck;
 			pageSyncCopy = g_sssPageSyncCrdt;
+			activeStageFormCopy = g_activeSetup.stageForm;
 			for (int s = 0; s < 4; ++s)
 			{
 				pkt.fighterIds[s] = g_activeSetup.players[s].active ? g_activeSetup.players[s].fighterId : 0xFFu;
@@ -558,6 +562,18 @@ namespace Smash4Online::Detail
 				pkt.actionActors[i] = actions[i].actorSlot;
 				pkt.actionStages[i] = actions[i].stageId;
 			}
+			const uint16_t effectiveDecided = (turnAckCopy.active && turnAckCopy.decidedStage != 0xFFFFu)
+				? turnAckCopy.decidedStage
+				: ss.decidedStage;
+			if (effectiveDecided != 0xFFFFu)
+			{
+				pkt.flags |= kS4ssFlagDecided;
+				const uint8_t decForm = turnAckCopy.active ? turnAckCopy.decidedForm : activeStageFormCopy;
+				if (decForm != 0u)
+					pkt.flags |= kS4ssFlagPickOmega;
+				if (!turnAckCopy.active || !turnAckCopy.localDecided)
+					pkt.flags |= kS4ssFlagDecidedAck;
+			}
 		}
 		pkt.pad = PackS4ssCursorPad(wirePage, pickedByForPad, wirePage <= 2u, pageOwnerForPad);
 
@@ -565,6 +581,28 @@ namespace Smash4Online::Detail
 		if (!g_s4ssSock.IsOpen() || g_s4ssRemotes.empty())
 			return;
 		pkt.actorSlot = static_cast<uint8_t>(g_s4ssLocalSlot);
+		if (!ss.anyonePicks && !coordCopy.active && (pkt.flags & kS4ssFlagDecided) != 0u)
+		{
+			const uint16_t effectiveDecided = (turnAckCopy.active && turnAckCopy.decidedStage != 0xFFFFu)
+				? turnAckCopy.decidedStage
+				: ss.decidedStage;
+			const uint8_t decStage8 = static_cast<uint8_t>(effectiveDecided & 0xFFu);
+			const uint8_t decActor = turnAckCopy.active
+				? turnAckCopy.actorSlot
+				: static_cast<uint8_t>(std::clamp(g_s4ssLocalSlot, 0, 3));
+			if (pkt.actionCount == 0u)
+			{
+				pkt.actionCount = 1u;
+				pkt.actionStages[0] = decStage8;
+				pkt.actionActors[0] = decActor;
+			}
+			else if (pkt.actionStages[pkt.actionCount - 1u] != decStage8 && pkt.actionCount < 16u)
+			{
+				pkt.actionStages[pkt.actionCount] = decStage8;
+				pkt.actionActors[pkt.actionCount] = decActor;
+				++pkt.actionCount;
+			}
+		}
 		pkt.matchIdHash = g_s4ssMatchHash;
 		g_s4ssSock.Broadcast(&pkt, sizeof(pkt), g_s4ssRemotes);
 		g_s4ssNextSend = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
@@ -633,10 +671,11 @@ namespace Smash4Online::Detail
 		std::array<AnyonePicksCoordinator::PickProposal, 4> hostBatchProposals{};
 		bool anyHostProposalInBatch = false;
 		bool guestSendAckBurst = false;
+		bool turnSendAckBurst = false;
 
 		for (int iter = 0; iter < 16; ++iter)
 		{
-			uint8_t rawRx[sizeof(StageStrikePacket)]{};
+			uint8_t rawRx[sizeof(PreMatchPacket)]{};
 			int n = -1;
 			int localSlotSnap = 0;
 			{
@@ -646,6 +685,39 @@ namespace Smash4Online::Detail
 			}
 			if (n <= 0)
 				break;
+			// #300: Recovery path when deciding peer already moved into PostStrikeCharPick (S4CP) on
+			// the shared UDP/relay socket while waiting peer missed the final S4SS packet(s).
+			if (!anyonePicksMode && cur.decidedStage == 0xFFFFu &&
+			    n == static_cast<int>(sizeof(PreMatchPacket)) &&
+			    std::memcmp(rawRx, "S4MS", 4) == 0 && rawRx[4] == 1 && rawRx[5] < 4u &&
+			    static_cast<int>(rawRx[5]) != localSlotSnap)
+			{
+				PreMatchPacket cpRx{};
+				std::memcpy(&cpRx, rawRx, sizeof(cpRx));
+				uint8_t s4cpStage = 0xFFu;
+				uint8_t s4cpForm = 0u;
+				if (ForGloryOnline::Hygiene::UnpackS4cpDecidedStage(
+					    cpRx.stageVote, cpRx.reserved[1], s4cpStage, s4cpForm))
+				{
+					const bool stageLegal = cur.freePickAllStages ||
+					                        IsStageInList(cur.page, s4cpStage) ||
+					                        IsStageInList(cur.omegaStages, s4cpStage);
+					if (stageLegal && BrawlOnlineCore::StageSetupForceDecided(cpRx.slot, s4cpStage))
+					{
+						{
+							std::lock_guard lk(g_mtx);
+							g_activeSetup.stageForm = s4cpForm;
+						}
+						anyApplied = true;
+						turnSendAckBurst = true;
+						cemuLog_log(LogType::Force,
+							"[Smash4S4SS] Recovered decided stage={} [{}] form={} from peer P{} S4CP packet",
+							static_cast<unsigned>(s4cpStage), Smash4StageShortName(s4cpStage),
+							static_cast<unsigned>(s4cpForm), static_cast<int>(cpRx.slot) + 1);
+					}
+				}
+				continue;
+			}
 			if (n == static_cast<int>(sizeof(PairedCssDisconnectPacket)) &&
 			    std::memcmp(rawRx, "S4DC", 4) == 0)
 			{
@@ -827,43 +899,94 @@ namespace Smash4Online::Detail
 				continue;
 			}
 
-			const auto localActions = BrawlOnlineCore::StageSetupGetActions();
-			if (rx.actionCount <= localActions.size())
-				continue;
-			for (uint8_t i = static_cast<uint8_t>(localActions.size()); i < rx.actionCount; ++i)
+			if ((rx.flags & kS4ssFlagDecidedAck) != 0u && rx.actorSlot < 4u &&
+			    static_cast<int>(rx.actorSlot) != localSlotSnap)
 			{
-				const bool actionIsOmega = ResolveRemoteS4ssActionIsOmega(
-					rx.actionStages[i], cur.omegaStages, cur.alternateStages, rx.isOmega != 0u);
-				if (BrawlOnlineCore::StageSetupSyncRemoteAction(rx.actionActors[i], rx.actionStages[i]))
+				std::lock_guard lk(g_mtx);
+				if (g_sssTurnDecidedAck.OnPeerAck(rx.actorSlot))
 				{
-					anyApplied = true;
-					const auto afterSync = BrawlOnlineCore::StageSetupCurrent();
-					if (afterSync.active && afterSync.decidedStage != 0xFFFFu)
-					{
-						const bool decidedOmega = ResolveRemoteS4ssActionIsOmega(
-							static_cast<uint8_t>(afterSync.decidedStage & 0xFFu),
-							afterSync.omegaStages,
-							afterSync.freePickAllStages || afterSync.alternateStages,
-							rx.isOmega != 0u);
-						std::lock_guard lk(g_mtx);
-						g_activeSetup.stageForm = decidedOmega ? 1u : 0u;
-					}
-#if defined(ENABLE_4GLORY_PLUGIN)
-					if (IsForGloryMode() &&
-					    ForGloryOnline::Extensions::IsRankedSssActive() &&
-					    !ForGloryOnline::Extensions::IsRankedSss2v2TeamsActive())
-					{
-						(void)ForGloryOnline::Extensions::ApplyRemoteRankedSss1v1Action(
-							rx.actionActors[i], rx.actionStages[i], actionIsOmega);
-					}
-#endif
-					cemuLog_log(LogType::Force, "[Smash4S4SS] Applied remote action idx={} actor=P{} stage={} omega={}",
-						i, static_cast<int>(rx.actionActors[i]) + 1, static_cast<int>(rx.actionStages[i]),
-						actionIsOmega ? 1 : 0);
+					cemuLog_log(LogType::Force,
+						"[Smash4S4SS] Turn-based decided-stage ACK received from P{} (ackedMask=0x{:x}/0x{:x})",
+						static_cast<int>(rx.actorSlot) + 1,
+						static_cast<unsigned>(g_sssTurnDecidedAck.ackedPeerMask),
+						static_cast<unsigned>(g_sssTurnDecidedAck.expectedPeerMask));
 				}
-				else
+			}
+
+			const auto localActions = BrawlOnlineCore::StageSetupGetActions();
+			const bool hadDecidedBefore = (cur.decidedStage != 0xFFFFu);
+			if (rx.actionCount > localActions.size())
+			{
+				for (uint8_t i = static_cast<uint8_t>(localActions.size()); i < rx.actionCount; ++i)
 				{
-					break;
+					const bool actionIsOmega = ResolveRemoteS4ssActionIsOmega(
+						rx.actionStages[i], cur.omegaStages, cur.alternateStages, rx.isOmega != 0u);
+					if (BrawlOnlineCore::StageSetupSyncRemoteAction(rx.actionActors[i], rx.actionStages[i]))
+					{
+						anyApplied = true;
+						const auto afterSync = BrawlOnlineCore::StageSetupCurrent();
+						if (afterSync.active && afterSync.decidedStage != 0xFFFFu)
+						{
+							const bool decidedOmega = ((rx.flags & kS4ssFlagDecided) != 0u)
+								? ((rx.flags & kS4ssFlagPickOmega) != 0u)
+								: ResolveRemoteS4ssActionIsOmega(
+									static_cast<uint8_t>(afterSync.decidedStage & 0xFFu),
+									afterSync.omegaStages,
+									afterSync.freePickAllStages || afterSync.alternateStages,
+									rx.isOmega != 0u);
+							{
+								std::lock_guard lk(g_mtx);
+								g_activeSetup.stageForm = decidedOmega ? 1u : 0u;
+							}
+							if (!hadDecidedBefore)
+								turnSendAckBurst = true;
+						}
+#if defined(ENABLE_4GLORY_PLUGIN)
+						if (IsForGloryMode() &&
+						    ForGloryOnline::Extensions::IsRankedSssActive() &&
+						    !ForGloryOnline::Extensions::IsRankedSss2v2TeamsActive())
+						{
+							(void)ForGloryOnline::Extensions::ApplyRemoteRankedSss1v1Action(
+								rx.actionActors[i], rx.actionStages[i], actionIsOmega);
+						}
+#endif
+						cemuLog_log(LogType::Force, "[Smash4S4SS] Applied remote action idx={} actor=P{} stage={} omega={}",
+							i, static_cast<int>(rx.actionActors[i]) + 1, static_cast<int>(rx.actionStages[i]),
+							actionIsOmega ? 1 : 0);
+					}
+					else
+					{
+						break;
+					}
+				}
+			}
+
+			// #300: Fallback adoption if peer broadcast kS4ssFlagDecided with concrete decided stage
+			// (e.g. drawer Omega pick or reordered strike history) and incremental replay did not latch it.
+			const auto afterAllActions = BrawlOnlineCore::StageSetupCurrent();
+			if (afterAllActions.active && afterAllActions.decidedStage == 0xFFFFu &&
+			    (rx.flags & kS4ssFlagDecided) != 0u && rx.actionCount >= 1u &&
+			    rx.actorSlot < 4u && static_cast<int>(rx.actorSlot) != localSlotSnap)
+			{
+				const uint8_t decStage = rx.actionStages[rx.actionCount - 1u];
+				const uint8_t decActor = rx.actionActors[rx.actionCount - 1u];
+				const uint8_t decForm = ((rx.flags & kS4ssFlagPickOmega) != 0u) ? 1u : 0u;
+				const bool stageLegal = (decStage != 0u && decStage != 0xFFu) &&
+				                        (afterAllActions.freePickAllStages ||
+				                         IsStageInList(afterAllActions.page, decStage) ||
+				                         IsStageInList(afterAllActions.omegaStages, decStage));
+				if (stageLegal && BrawlOnlineCore::StageSetupForceDecided(decActor, decStage))
+				{
+					{
+						std::lock_guard lk(g_mtx);
+						g_activeSetup.stageForm = decForm;
+					}
+					anyApplied = true;
+					turnSendAckBurst = true;
+					cemuLog_log(LogType::Force,
+						"[Smash4S4SS] Adopted peer kS4ssFlagDecided stage={} [{}] form={} actor=P{}",
+						static_cast<unsigned>(decStage), Smash4StageShortName(decStage),
+						static_cast<unsigned>(decForm), static_cast<int>(decActor) + 1);
 				}
 			}
 		}
@@ -896,7 +1019,7 @@ namespace Smash4Online::Detail
 					static_cast<unsigned>(decForm), static_cast<int>(pickedBy) + 1);
 			}
 		}
-		if (guestSendAckBurst)
+		if (guestSendAckBurst || turnSendAckBurst)
 		{
 			for (int k = 0; k < 3; ++k)
 				SendS4ssPacket();
@@ -937,11 +1060,18 @@ namespace Smash4Online::Detail
 		pkt.version = 1;
 		bool hasMiiPkt = false;
 		PreMatchMiiPacket miiPkt{};
+		const auto rmSnap = GetEffectiveRoomSnapshot();
+		bool isRematchSnap = false;
+		uint8_t decidedStageSnap = 0xFFu;
+		uint8_t decidedStageFormSnap = 0u;
 		{
 			std::lock_guard lk(g_mtx);
 			const bool isRematch = (g_pairedRematchState == PairedRematchState::ActiveOnCss);
+			isRematchSnap = isRematch;
 			if (!g_charPickActive && !isRematch)
 				return;
+			decidedStageSnap = g_activeSetup.stageId;
+			decidedStageFormSnap = g_activeSetup.stageForm;
 			const int mySlot = std::clamp(g_charPickHandover.localSlot, 0, 7);
 			pkt.slot = static_cast<uint8_t>(mySlot);
 			const auto& ps = g_activeSetup.players[mySlot];
@@ -983,7 +1113,7 @@ namespace Smash4Online::Detail
 				(g_charPickMyLocked ? 1u : 0u) |
 				2u |
 				(isRematch ? ForGloryOnline::Hygiene::kS4cpFlagRematchSession : 0u));
-			const int localCssSlot = (g_inRoomSessionMode && mySlot >= 0 && mySlot < 8) ? mySlot : 0;
+			const int localCssSlot = ResolveLocalRoomCssSlot(g_inRoomSessionMode, rmSnap, mySlot);
 			const uint8_t localPortCol = g_charPickMyLocked
 				? ps.portColor
 				: SnapshotLiveLocalPortColor(localCssSlot, g_onCssLive);
@@ -1045,6 +1175,11 @@ namespace Smash4Online::Detail
 		{
 			pkt.reserved[1] |= ForGloryOnline::Hygiene::kS4cpFlagPeerLockAck;
 			pkt.stageVote = ackMask;
+		}
+		else if (!isRematchSnap && decidedStageSnap != 0u && decidedStageSnap != 0xFFu)
+		{
+			ForGloryOnline::Hygiene::PackS4cpDecidedStage(
+				decidedStageSnap, decidedStageFormSnap, pkt.stageVote, pkt.reserved[1]);
 		}
 		for (const auto& [rslot, ua] : g_s4cpRemotes)
 		{
@@ -1136,6 +1271,7 @@ namespace Smash4Online::Detail
 			g_activeConnectCode.clear();
 			g_directRandomStagePoolKey.clear();
 			g_sssAnyonePicksCoord.Clear();
+			g_sssTurnDecidedAck.Reset();
 			g_sssPageSyncCrdt.Clear();
 			g_charPickActive = false;
 			g_charPickMyLocked = false;
@@ -2112,6 +2248,7 @@ namespace Smash4Online::Detail
 		bool autoLock = false;
 		bool needAutoLockSnap = false;
 		int autoLockCssSlot = 0;
+		const auto rmSnapS4cp = GetEffectiveRoomSnapshot();
 		const int64_t elapsedPastDeadlineSec =
 			std::chrono::duration_cast<std::chrono::seconds>(now - deadline).count();
 		if (!isRematch)
@@ -2123,7 +2260,7 @@ namespace Smash4Online::Detail
 				g_charPickMyLocked, g_charPickPeerLocked, elapsedPastDeadlineSec);
 			if (td.shouldAutoLockLocal)
 			{
-				autoLockCssSlot = (g_inRoomSessionMode && mySlot >= 0 && mySlot < 8) ? mySlot : 0;
+				autoLockCssSlot = ResolveLocalRoomCssSlot(g_inRoomSessionMode, rmSnapS4cp, mySlot);
 				needAutoLockSnap = true;
 			}
 		}
@@ -2170,7 +2307,7 @@ namespace Smash4Online::Detail
 				(!isRematch && g_charPickMyLocked && !g_charPickPeerLocked && now >= peerDeadline);
 			if (td.shouldAutoLockLocal)
 			{
-				const int localCssSlot = (g_inRoomSessionMode && mySlot >= 0 && mySlot < 8) ? mySlot : 0;
+				const int localCssSlot = ResolveLocalRoomCssSlot(g_inRoomSessionMode, rmSnapS4cp, mySlot);
 				const uint8_t snappedPortCol = SnapshotLiveLocalPortColor(localCssSlot, g_onCssLive);
 				g_charPickMyLocked = true;
 				g_onlineCssLock = true;
@@ -2362,7 +2499,7 @@ namespace Smash4Online::Detail
 				ho = g_charPickHandover;
 				inRoomNow = g_inRoomSessionMode;
 				const int mySlot = std::clamp(ho.localSlot, 0, 7);
-				const int localCssSlot = (g_inRoomSessionMode && mySlot >= 0 && mySlot < 8) ? mySlot : 0;
+				const int localCssSlot = ResolveLocalRoomCssSlot(g_inRoomSessionMode, rmSnapS4cp, mySlot);
 				const uint8_t localPortCol = g_charPickMyLocked
 					? g_activeSetup.players[mySlot].portColor
 					: SnapshotLiveLocalPortColor(localCssSlot, g_onCssLive);
@@ -2633,7 +2770,8 @@ namespace Smash4Online::Detail
 			onCssLive = g_onCssLive;
 			inRoomMode = g_inRoomSessionMode;
 		}
-		const int localCssSlot = (inRoomMode && ho.localSlot >= 0 && ho.localSlot < 8) ? ho.localSlot : 0;
+		const auto rmSnapS4ms = inRoomMode ? GetEffectiveRoomSnapshot() : BrawlOnlineCore::RoomSnapshot{};
+		const int localCssSlot = ResolveLocalRoomCssSlot(inRoomMode, rmSnapS4ms, ho.localSlot);
 		const uint8_t localPortCol = SnapshotLiveLocalPortColor(localCssSlot, onCssLive);
 		setup.players[localPkt.slot].portColor = localPortCol;
 		ForGloryOnline::Hygiene::PackS4msPortColor(
@@ -2645,15 +2783,12 @@ namespace Smash4Online::Detail
 			const uint16_t maxHandicapPct = hcPol.maxHandicapPct;
 			if (handicapMode == 2u && maxHandicapPct > 0u)
 			{
-				const uint32_t localCssSlot = (g_inRoomSessionMode && ho.localSlot >= 0 && ho.localSlot < 8)
-					? static_cast<uint32_t>(ho.localSlot)
-					: 0u;
-				const uint8_t rawIdx = ReadU8(kVaCssSelectionBlock + localCssSlot * kCssSlotStride + 0x18u + 0x00u);
+				const uint32_t hcCssSlot = static_cast<uint32_t>(std::clamp(localCssSlot, 0, 7));
+				const uint8_t rawIdx = ReadU8(kVaCssSelectionBlock + hcCssSlot * kCssSlotStride + 0x18u + 0x00u);
 #if defined(ENABLE_4GLORY_PLUGIN)
 				localHandicapIdx = smash4_online::guest_layout::clamp_handicap_idx(rawIdx, maxHandicapPct);
 #else
-				const uint8_t maxIdx = static_cast<uint8_t>(std::min<uint16_t>(maxHandicapPct / 10u, 8u));
-				localHandicapIdx = (rawIdx > maxIdx) ? maxIdx : rawIdx;
+				localHandicapIdx = ClampRetailHandicapIdx(rawIdx, maxHandicapPct);
 #endif
 			}
 			setup.players[localPkt.slot].handicapIdx = localHandicapIdx;
@@ -2903,6 +3038,8 @@ namespace Smash4Online::Detail
 		bool expectRoomRules = false;
 		bool receivedRoomRules = (localPkt.slot == 0u);
 		bool receivedItemMask = (localPkt.slot == 0u);
+		uint8_t receivedRoomItemFreq = 0u;
+		auto itemMaskGraceDeadline = std::chrono::steady_clock::time_point::max();
 		received[localPkt.slot] = true;
 		receivedMii[localPkt.slot] = true;
 		peerNeedRoomCharPick[localPkt.slot] = localNeedsRoomCharPick;
@@ -2955,14 +3092,29 @@ namespace Smash4Online::Detail
 						allGotMii = false;
 				}
 			}
-			const bool gotRoomRulesOk = (!expectRoomRules || receivedRoomRules);
+			const bool gotRoomRulesOk = EvaluateS4msItemMaskBarrier(
+				localPkt.slot == 0u, expectRoomRules, receivedRoomRules, receivedRoomItemFreq, receivedItemMask);
 			if (allGotBase && !allBasePicksSeen)
 			{
 				allBasePicksSeen = true;
 				miiGraceDeadline = now + std::chrono::milliseconds(450);
 			}
-			if (allGotBase && ((allGotMii && gotRoomRulesOk) || now >= miiGraceDeadline))
+			const bool waitingOnlyForItemMask =
+				allGotBase && allGotMii && expectRoomRules && receivedRoomRules &&
+				receivedRoomItemFreq > 0u && !receivedItemMask;
+			const bool graceExpired = waitingOnlyForItemMask
+				? (now >= itemMaskGraceDeadline)
+				: (now >= miiGraceDeadline);
+			if (allGotBase && ((allGotMii && gotRoomRulesOk) || graceExpired))
 			{
+				if (waitingOnlyForItemMask && !receivedItemMask)
+				{
+					std::lock_guard lk(g_mtx);
+					g_roomRules.itemSwitchMask = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+					cemuLog_log(LogType::Force,
+						"[Smash4S4IM] Timed out waiting for Host S4IM after 1000ms (itemFreq={}) - falling back to all-items-ON",
+						static_cast<unsigned>(receivedRoomItemFreq));
+				}
 				allPicksComplete = true;
 				refreshLocalRoomRulesPkt();
 				// Send 3 final courtesy packets so the peer never times out waiting on ours.
@@ -2974,6 +3126,8 @@ namespace Smash4Online::Detail
 							sock.SendTo(&localMiiPkt, sizeof(localMiiPkt), ra);
 						if (hasLocalRoomRulesPkt)
 							sock.SendTo(&localRoomRulesPkt, sizeof(localRoomRulesPkt), ra);
+						if (hasLocalItemMaskPkt)
+							sock.SendTo(&localItemMaskPkt, sizeof(localItemMaskPkt), ra);
 					}
 				cemuLog_log(LogType::Force, "[Smash4S4MS] Pick exchange COMPLETE (P1 f={}/c={} t={}, P2 f={}/c={} t={}, P3 f={}/c={} t={}, P4 f={}/c={} t={}, teams={}, gcMask=0x{:x})",
 					setup.players[0].fighterId, setup.players[0].costumeId, setup.players[0].teamId,
@@ -3073,11 +3227,17 @@ namespace Smash4Online::Detail
 						g_roomRules.damageRatio = std::clamp<uint8_t>(rrx.damageRatio, 5u, 20u);
 						g_roomRules.style = std::min<uint8_t>(rrx.style, 2u);
 						g_roomRules.itemFrequency = std::min<uint8_t>(rrx.itemFrequency, 4u);
-						if (!receivedItemMask)
+						receivedRoomItemFreq = g_roomRules.itemFrequency;
+						if (g_roomRules.itemFrequency == 0u)
 						{
-							g_roomRules.itemSwitchMask = (g_roomRules.itemFrequency > 0u)
-								? std::array<uint32_t, 3>{ 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu }
-								: std::array<uint32_t, 3>{ 0u, 0u, 0u };
+							g_roomRules.itemSwitchMask = { 0u, 0u, 0u };
+						}
+						else if (!receivedItemMask &&
+						         itemMaskGraceDeadline == std::chrono::steady_clock::time_point::max())
+						{
+							// #174: Wait up to 1000ms for Host's S4IM 96-bit item switch mask before
+							// falling back so dropped S4IM datagrams recover cleanly over 50ms retransmits.
+							itemMaskGraceDeadline = now + std::chrono::milliseconds(1000);
 						}
 						g_roomRules.teamAttack = (rrx.flags & 0x01u) != 0u;
 						g_roomRules.pauseNormal = (rrx.flags & 0x02u) != 0u;

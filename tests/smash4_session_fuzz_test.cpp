@@ -723,11 +723,11 @@ namespace
 						REACHED(HandicapRoomCapped80);
 				}
 
-				const uint8_t hIdx = static_cast<uint8_t>(rng.Range(10u));
+				const uint8_t hIdx = static_cast<uint8_t>(rng.Range(16u));
 				const std::string warn = FormatFourXmInputBufferWarning(modEnabled, hIdx);
-				if (modEnabled && hIdx >= 1u && hIdx <= 3u)
+				if (modEnabled && IsFourXmMatchWideBufferHandicapIdx(hIdx))
 				{
-					FUZZ_CHECK("DomainB-Handicap", !warn.empty(), "10/20/30% 4xM buffer must emit warning");
+					FUZZ_CHECK("DomainB-Handicap", !warn.empty(), "Match-wide 3f-buffer 4xM handicap must emit warning");
 					REACHED(HandicapBufferWarningFormatted);
 				}
 				else

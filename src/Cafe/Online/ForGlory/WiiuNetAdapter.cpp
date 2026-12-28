@@ -20,6 +20,9 @@ namespace Rollback
 			int32_t desyncFrame = -1;
 			int32_t desyncPeerSlot = -1;
 			bool hasDesyncFrame = false;
+			bool hasRemoteDesyncAbort = false;
+			int32_t remoteDesyncAbortFrame = -1;
+			int32_t remoteDesyncAbortPeerSlot = -1;
 			std::array<DesyncDigestV2Summary, wiiunet::kMaxPlayers> remoteDigestsBySlot{};
 			std::array<bool, wiiunet::kMaxPlayers> hasRemoteDigestBySlot{};
 			int32_t lastRemoteDigestSlot = -1;
@@ -48,6 +51,20 @@ namespace Rollback
 			else if (st.desyncPeerSlot < 0 && peerSlot >= 0 && peerSlot < wiiunet::kMaxPlayers)
 			{
 				st.desyncPeerSlot = peerSlot;
+			}
+		}
+
+		void RecordRemoteDesyncAbort(int32_t fromSlot, int32_t frame) noexcept
+		{
+			if (fromSlot < 0 || fromSlot >= wiiunet::kMaxPlayers || frame < 0)
+				return;
+			auto& st = DesyncDiagStore();
+			std::lock_guard lk(st.mtx);
+			if (!st.hasRemoteDesyncAbort)
+			{
+				st.hasRemoteDesyncAbort = true;
+				st.remoteDesyncAbortFrame = frame;
+				st.remoteDesyncAbortPeerSlot = fromSlot;
 			}
 		}
 
@@ -211,9 +228,28 @@ namespace Rollback
 		st.desyncFrame = -1;
 		st.desyncPeerSlot = -1;
 		st.hasDesyncFrame = false;
+		st.hasRemoteDesyncAbort = false;
+		st.remoteDesyncAbortFrame = -1;
+		st.remoteDesyncAbortPeerSlot = -1;
 		st.remoteDigestsBySlot.fill(DesyncDigestV2Summary{});
 		st.hasRemoteDigestBySlot.fill(false);
 		st.lastRemoteDigestSlot = -1;
+	}
+
+	bool GetLastWiiuNetRemoteDesyncAbort(int32_t& frameOut, int32_t& peerSlotOut) noexcept
+	{
+		auto& st = DesyncDiagStore();
+		std::lock_guard lk(st.mtx);
+		if (!st.hasRemoteDesyncAbort || st.remoteDesyncAbortFrame < 0)
+			return false;
+		frameOut = st.remoteDesyncAbortFrame;
+		peerSlotOut = st.remoteDesyncAbortPeerSlot;
+		return true;
+	}
+
+	void RecordWiiuNetRemoteDesyncAbortForTest(int32_t fromSlot, int32_t frame) noexcept
+	{
+		RecordRemoteDesyncAbort(fromSlot, frame);
 	}
 
 	bool GetLastWiiuNetDesyncFrame(int32_t& frameOut) noexcept
@@ -1616,11 +1652,22 @@ namespace Rollback
 					                     wp.sender_slot == static_cast<uint8_t>(fromSlot));
 					if (sessionOk && slotOk)
 					{
+						if (wp.setup_action_kind == kSetupActionDesyncAbort)
+						{
+							DesyncAbortNotice notice{};
+							if (DecodeDesyncAbortWire(wp.setup_payload.data(), wp.setup_payload_len, notice))
+								RecordRemoteDesyncAbort(fromSlot, notice.frame);
+							return;
+						}
 						if (wp.setup_action_kind == kSetupActionDesyncDigestV2)
 						{
 							DesyncDigestV2Summary rem{};
 							if (DecodeDesyncDigestV2Wire(wp.setup_payload.data(), wp.setup_payload_len, rem))
+							{
 								RecordRemoteDesyncDigest(fromSlot, rem);
+								// Backward-compatible mutual desync latch for peers that only send DesyncDigestV2.
+								RecordRemoteDesyncAbort(fromSlot, rem.frame);
+							}
 							return;
 						}
 						if (wp.setup_action_kind == kSetupActionFrame0Ready)

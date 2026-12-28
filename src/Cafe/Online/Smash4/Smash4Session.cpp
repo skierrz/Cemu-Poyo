@@ -5649,10 +5649,19 @@ namespace Smash4Online
 				}
 #endif
 				const bool testDesync = g_testDesyncTrigger.exchange(false, std::memory_order_acq_rel);
-				const bool desyncNow = (netHud.desyncs > 0) || testDesync;
+				int32_t remoteDesyncAbortFrame = -1;
+				int32_t remoteDesyncAbortSlot = -1;
+				bool remoteDesyncAbort = false;
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (IsForGloryMode())
+					remoteDesyncAbort = Rollback::GetLastWiiuNetRemoteDesyncAbort(remoteDesyncAbortFrame, remoteDesyncAbortSlot);
+#endif
+				const bool desyncNow = (netHud.desyncs > 0) || testDesync || remoteDesyncAbort;
 				bool desyncLatchedNow = false;
 				bool sendDesyncDigestNow = false;
+				bool sendDesyncAbortNoticeNow = false;
 				int32_t desyncDigestTargetFrame = -1;
+				uint32_t desyncRecoveryCountSnap = 0u;
 				{
 					std::lock_guard lk(g_mtx);
 					int32_t latchedFrame = static_cast<int32_t>(std::min<uint64_t>(Rollback::GetSimFrame(), 10000000u));
@@ -5660,9 +5669,11 @@ namespace Smash4Online
 					int32_t wiiuFrame = -1;
 					if (IsForGloryMode() && Rollback::GetLastWiiuNetDesyncFrame(wiiuFrame) && wiiuFrame >= 0)
 						latchedFrame = wiiuFrame;
+					else if (remoteDesyncAbort && remoteDesyncAbortFrame >= 0)
+						latchedFrame = remoteDesyncAbortFrame;
 #endif
 					const bool suppressPostKoDesync =
-						!testDesync && IsMatchEndPostKoDesyncSuppressedLocked(latchedFrame);
+						!testDesync && !remoteDesyncAbort && IsMatchEndPostKoDesyncSuppressedLocked(latchedFrame);
 					if (desyncNow && !suppressPostKoDesync && !g_desyncDetectedInGame)
 					{
 						g_desyncDetectedInGame = true;
@@ -5673,9 +5684,13 @@ namespace Smash4Online
 						g_desyncTrack.desyncFrame = static_cast<uint32_t>(std::max<int32_t>(0, latchedFrame));
 						g_desyncTrack.diagSent = true;
 						sendDesyncDigestNow = true;
+						sendDesyncAbortNoticeNow = true;
 						desyncDigestTargetFrame = latchedFrame;
-						cemuLog_log(LogType::Force, "[Smash4Online] In-game desync detected (frame={}, netDesyncs={}, test={}, recoveryCount={}) - displaying banner for 90 live frames",
-							latchedFrame, static_cast<unsigned long long>(netHud.desyncs), testDesync ? 1 : 0, g_desyncRecoveryCount);
+						desyncRecoveryCountSnap = g_desyncRecoveryCount;
+						cemuLog_log(LogType::Force, "[Smash4Online] In-game desync detected (frame={}, netDesyncs={}, remoteAbort={}, remoteSlot={}, test={}, recoveryCount={}) - displaying banner for 90 live frames",
+							latchedFrame, static_cast<unsigned long long>(netHud.desyncs),
+							remoteDesyncAbort ? 1 : 0, remoteDesyncAbortSlot,
+							testDesync ? 1 : 0, g_desyncRecoveryCount);
 					}
 					if (g_desyncDetectedInGame && !isResimNow)
 					{
@@ -5686,6 +5701,14 @@ namespace Smash4Online
 							g_desyncTrack.diagRetrySent = true;
 							sendDesyncDigestNow = true;
 							desyncDigestTargetFrame = static_cast<int32_t>(g_desyncTrack.desyncFrame);
+						}
+						if (ShouldBroadcastDesyncAbortAtCountdown(desyncLatchedNow, g_desyncCountdownFrames))
+						{
+							sendDesyncAbortNoticeNow = true;
+							desyncDigestTargetFrame = g_desyncTrack.hasDesyncFrame
+								? static_cast<int32_t>(g_desyncTrack.desyncFrame)
+								: latchedFrame;
+							desyncRecoveryCountSnap = g_desyncRecoveryCount;
 						}
 						if (StepAbortBannerCountdown(g_desyncCountdownFrames, /*isResimulating=*/false))
 						{
@@ -5698,6 +5721,24 @@ namespace Smash4Online
 #if defined(ENABLE_4GLORY_PLUGIN)
 				if (IsForGloryMode() && g_desyncDetectedInGame)
 				{
+					// #303: Broadcast explicit kSetupActionDesyncAbort notice on latch + spaced intervals
+					// during countdown (independent of local digest availability) so Peer B latches mutual
+					// g_desyncDetectedInGame BEFORE disconnect and reports kind="desync" instead of opponent_left.
+					if (sendDesyncAbortNoticeNow && desyncDigestTargetFrame >= 0)
+					{
+						std::array<uint8_t, Rollback::kDesyncAbortWireBytes> abortWire{};
+						if (Rollback::EncodeDesyncAbortWire(
+							    desyncDigestTargetFrame, desyncRecoveryCountSnap,
+							    remoteDesyncAbort ? 1u : 0u, abortWire))
+						{
+							const int burstCount = desyncLatchedNow ? 2 : 1;
+							for (int b = 0; b < burstCount; ++b)
+							{
+								(void)ForGloryOnline::CoreBackend::SendSetupAction(
+									Rollback::kSetupActionDesyncAbort, 0xFFu, abortWire.data(), abortWire.size(), 0u);
+							}
+						}
+					}
 					if (sendDesyncDigestNow && desyncDigestTargetFrame >= 0)
 					{
 						Rollback::DesyncDigestV2Summary localDig{};
@@ -5813,20 +5854,24 @@ namespace Smash4Online
 #else
 				(void)desyncLatchedNow;
 				(void)sendDesyncDigestNow;
+				(void)sendDesyncAbortNoticeNow;
 				(void)desyncDigestTargetFrame;
+				(void)desyncRecoveryCountSnap;
+				(void)remoteDesyncAbortFrame;
+				(void)remoteDesyncAbortSlot;
 #endif
 				if (!fireAbort)
 				{
 					const bool disc = netHud.peerDisconnected || (netHud.stallMs > 5000);
 					std::lock_guard lk(g_mtx);
-					if (disc && !g_peerDisconnectedLatched)
+					if (!g_desyncDetectedInGame && disc && !g_peerDisconnectedLatched)
 					{
 						g_peerDisconnectedLatched = true;
 						g_disconnectCountdownFrames = 90;
 						cemuLog_log(LogType::Force, "[Smash4Online] Opponent disconnected (peerDisc={}, stallMs={}) - displaying banner for 90 live frames",
 							netHud.peerDisconnected ? 1 : 0, netHud.stallMs);
 					}
-					if (g_peerDisconnectedLatched && !isResimNow)
+					if (!g_desyncDetectedInGame && g_peerDisconnectedLatched && !isResimNow)
 					{
 						if (StepAbortBannerCountdown(g_disconnectCountdownFrames, /*isResimulating=*/false))
 						{
@@ -5840,6 +5885,41 @@ namespace Smash4Online
 
 			if (fireAbort)
 			{
+				// #303: Normalize abort classification before logging/disconnect so latched mutual
+				// desync ALWAYS wins over peer disconnect, and send a final desync-abort burst
+				// BEFORE tearing down the live transport.
+				int32_t finalDesyncFrame = -1;
+				uint32_t finalDesyncRec = 0u;
+				{
+					std::lock_guard lk(g_mtx);
+					const auto cls = ResolveAbortClassification(
+						isDesyncAbort, g_desyncDetectedInGame,
+						isPeerDiscAbort, g_peerDisconnectedLatched, isLocalLrasAbort);
+					isDesyncAbort = cls.isDesyncAbort;
+					isPeerDiscAbort = cls.isPeerDiscAbort;
+					isLocalLrasAbort = cls.isLocalLrasAbort;
+					if (isDesyncAbort)
+					{
+						finalDesyncFrame = g_desyncTrack.hasDesyncFrame
+							? static_cast<int32_t>(g_desyncTrack.desyncFrame)
+							: static_cast<int32_t>(std::min<uint64_t>(Rollback::GetSimFrame(), 10000000u));
+						finalDesyncRec = g_desyncRecoveryCount;
+					}
+				}
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (IsForGloryMode() && isDesyncAbort && finalDesyncFrame >= 0)
+				{
+					std::array<uint8_t, Rollback::kDesyncAbortWireBytes> abortWire{};
+					if (Rollback::EncodeDesyncAbortWire(finalDesyncFrame, finalDesyncRec, 2u, abortWire))
+					{
+						for (int b = 0; b < 2; ++b)
+						{
+							(void)ForGloryOnline::CoreBackend::SendSetupAction(
+								Rollback::kSetupActionDesyncAbort, 0xFFu, abortWire.data(), abortWire.size(), 0u);
+						}
+					}
+				}
+#endif
 				cemuLog_log(LogType::Force, "[Smash4Online] Clean match abort triggered ({}) - setting MeleePause abort flags & returning to CSS",
 					abortReason ? abortReason : "abort");
 				{
@@ -5873,11 +5953,12 @@ namespace Smash4Online
 				const uint64_t simFrameNow = Rollback::GetSimFrame();
 				{
 					std::lock_guard lk(g_mtx);
-					if (!isDesyncAbort && g_peerDisconnectedLatched)
-					{
-						isPeerDiscAbort = true;
-						isLocalLrasAbort = false;
-					}
+					const auto cls = ResolveAbortClassification(
+						isDesyncAbort, g_desyncDetectedInGame,
+						isPeerDiscAbort, g_peerDisconnectedLatched, isLocalLrasAbort);
+					isDesyncAbort = cls.isDesyncAbort;
+					isPeerDiscAbort = cls.isPeerDiscAbort;
+					isLocalLrasAbort = cls.isLocalLrasAbort;
 					g_activeSetup.saltyRunback = false;
 					g_pendingSaltyRunback = false;
 					curStageId = g_activeSetup.stageId;

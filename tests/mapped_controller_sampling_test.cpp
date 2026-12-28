@@ -1405,6 +1405,74 @@ namespace
 			CHECK(hasAnyMappedControl(&mappedPro));
 		}
 	}
+	// 18. Bug #165: SDLController / ControllerBase::apply_axis_setting scaled radial deadzone + range order.
+	void TestSdlControllerDeadzoneAndRangeOrder()
+	{
+		auto makeCtrl = [](float deadzone, float range) {
+			auto dev = std::make_shared<LiveMockController>(InputAPI::SDLController, "0_dualsense", "DualSense Edge", true);
+			dev->calibrate();
+			ControllerBase::AxisSetting ax{};
+			ax.deadzone = deadzone;
+			ax.range = range;
+			dev->set_axis_settings(ax);
+			return dev;
+		};
+
+		// (a) range == 1.0f, deadzone == 0.38f: exact scaled radial deadzone parity.
+		{
+			auto dev = makeCtrl(0.38f, 1.0f);
+			RawSnapshot raw{};
+			raw.axis = { 0.37f, 0.0f };
+			dev->set_live_state(raw);
+			auto st = dev->update_state();
+			CHECK(st.axis.x == 0.0f && st.axis.y == 0.0f);
+
+			raw.axis = { 0.69f, 0.0f };
+			dev->set_live_state(raw);
+			st = dev->update_state();
+			CHECK(std::fabs(st.axis.x - 0.5f) < 0.01f);
+
+			raw.axis = { 1.0f, 0.0f };
+			dev->set_live_state(raw);
+			st = dev->update_state();
+			CHECK(std::fabs(st.axis.x - 1.0f) < 0.01f);
+		}
+
+		// (b) range < 1.0f (0.80f), deadzone == 0.38f at len == 0.40f:
+		//     Previously multiplied range BEFORE subtracting deadzone (0.40*0.80 - 0.38 = -0.06),
+		//     inverting the stick direction backwards! Must remain strictly positive along +X.
+		{
+			auto dev = makeCtrl(0.38f, 0.80f);
+			RawSnapshot raw{};
+			raw.axis = { 0.40f, 0.0f };
+			dev->set_live_state(raw);
+			const auto st = dev->update_state();
+			CHECK(st.axis.x > 0.0f && st.axis.x < 0.05f);
+
+			// Opposite direction (-X) must remain strictly negative (never flipped positive).
+			raw.axis = { -0.40f, 0.0f };
+			dev->set_live_state(raw);
+			const auto stNeg = dev->update_state();
+			CHECK(stNeg.axis.x < 0.0f && stNeg.axis.x > -0.05f);
+		}
+
+		// (c) range > 1.0f (1.25f), deadzone == 0.38f just outside deadzone (0.385f):
+		//     Previously jumped discontinuously to ~0.163; must start smoothly near 0 and clamp <= 1.0.
+		{
+			auto dev = makeCtrl(0.38f, 1.25f);
+			RawSnapshot raw{};
+			raw.axis = { 0.385f, 0.0f };
+			dev->set_live_state(raw);
+			const auto stEdge = dev->update_state();
+			CHECK(stEdge.axis.x > 0.0f && stEdge.axis.x < 0.02f);
+
+			raw.axis = { 0.95f, 0.95f };
+			dev->set_live_state(raw);
+			const auto stMax = dev->update_state();
+			const float mag = std::sqrt(stMax.axis.x * stMax.axis.x + stMax.axis.y * stMax.axis.y);
+			CHECK(mag <= 1.0001f && mag >= 0.999f);
+		}
+	}
 } // namespace
 
 int main()
@@ -1427,6 +1495,7 @@ int main()
 	TestEmptyMappingControllerFallback();
 	TestMappedHostRumbleRoutingAndSuppression();
 	TestV0322DualBoundGcSourceStabilityAndCssTagPersistence();
+	TestSdlControllerDeadzoneAndRangeOrder();
 
 	if (g_failures != 0)
 	{

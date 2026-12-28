@@ -277,62 +277,22 @@ namespace Smash4Online::Detail
 		}
 	}
 
-	// Map Smash 4 teamId (0=Red, 1=Blue, 2=Green) to a deterministic costume shade for plain Team Colors mode.
-	// (Rainbow teams / FFA allow any costume index freely.)
-	uint8_t PickTeamColorCostume(uint8_t teamId, uint8_t baseCostume, uint8_t maxCostumes) noexcept
+	// Retail Smash 4 Wii U Teams allows ALL 8 costumes freely (team identity uses colored HUD/outlines,
+	// not Brawl/Melee 2-palette clamping, #307). Preserve the player's chosen costume index directly.
+	uint8_t PickTeamColorCostume(uint8_t /*teamId*/, uint8_t baseCostume, uint8_t maxCostumes) noexcept
 	{
-		// Conservative Smash 4 default palette stride offsets (slot 0=Red/Default, 1=Blue, 2=Green when available).
-		// Idempotent so already-valid team shades (e.g. Blue 1 and 4) never oscillate every frame.
-		const uint8_t teamBase = (teamId == 0u) ? 0u : ((teamId == 1u) ? 1u : 2u);
-		if (maxCostumes >= 8u)
-		{
-			const uint8_t alt0 = static_cast<uint8_t>(teamBase % maxCostumes);
-			const uint8_t alt1 = static_cast<uint8_t>((teamBase + 3u) % maxCostumes);
-			if (baseCostume == alt0 || baseCostume == alt1)
-				return baseCostume;
-			const uint8_t shade = (baseCostume & 1u); // preserve subtle shade alternation for teammates
-			return shade ? alt1 : alt0;
-		}
-		return static_cast<uint8_t>(teamBase % maxCostumes);
+		if (maxCostumes == 0u)
+			return baseCostume;
+		return static_cast<uint8_t>(baseCostume % maxCostumes);
 	}
 
-	// Resolve identical (fighterId, costumeId) collisions deterministically; team-aware in plain Team Colors mode.
-	// Preserves valid mod-expanded costume IDs (0..254) without modulo-wrapping against stock 8-skin limits.
-	void ResolveColorClashes(MatchSetup& setup, bool enforceTeamColors) noexcept
+	// Resolve identical (fighterId, costumeId) mirror collisions deterministically via (cid + 1) % maxCostumes
+	// in both FFA and Teams (#307). Preserves all 8 stock costumes and mod-expanded costume IDs (0..254).
+	void ResolveColorClashes(MatchSetup& setup, bool /*enforceTeamColors*/) noexcept
 	{
-		for (size_t i = 0; i < setup.players.size(); ++i)
-		{
-			auto& p = setup.players[i];
-			if (!p.active || p.fighterId == 0xFF)
-				continue;
-			const uint8_t dbCostumes = ResolveFighterCostumeCount(p.fighterId);
-			if (p.costumeId >= 0xFFu)
-				p.costumeId = 0u;
-			const uint8_t maxCostumes = std::max<uint8_t>(
-				dbCostumes, static_cast<uint8_t>(std::min<uint32_t>(254u, static_cast<uint32_t>(p.costumeId) + 1u)));
-			if (enforceTeamColors && setup.teamBattle)
-				p.costumeId = PickTeamColorCostume(p.teamId, p.costumeId, maxCostumes);
-
-			for (uint8_t tries = 0; tries < maxCostumes; ++tries)
-			{
-				bool clash = false;
-				for (size_t j = 0; j < i; ++j)
-				{
-					const auto& o = setup.players[j];
-					if (o.active && o.fighterId == p.fighterId && o.costumeId == p.costumeId)
-					{
-						clash = true;
-						break;
-					}
-				}
-				if (!clash)
-					break;
-				if (enforceTeamColors && setup.teamBattle && maxCostumes >= 8u)
-					p.costumeId = static_cast<uint8_t>((p.costumeId + 3u) % maxCostumes);
-				else
-					p.costumeId = static_cast<uint8_t>((p.costumeId + 1u) % maxCostumes);
-			}
-		}
+		ResolveMatchSetupColorClashes(setup, [](uint8_t fid) noexcept {
+			return ResolveFighterCostumeCount(fid);
+		});
 	}
 
 	uint64_t ComputeMatchSetupKey(const MatchSetup& setup, uint8_t gcSlotMask) noexcept
@@ -578,8 +538,8 @@ namespace Smash4Online::Detail
 					slotHandicapIdx = smash4_online::guest_layout::clamp_handicap_idx(rawIdx, maxHandicapPct);
 					slotHandicapDmg = smash4_online::guest_layout::handicap_damage_for_idx(slotHandicapIdx);
 #else
-					slotHandicapIdx = (rawIdx > 3u) ? 3u : rawIdx;
-					slotHandicapDmg = static_cast<uint16_t>(slotHandicapIdx * 10u);
+					slotHandicapIdx = ClampRetailHandicapIdx(rawIdx, maxHandicapPct);
+					slotHandicapDmg = RetailHandicapDamageForIdx(slotHandicapIdx);
 #endif
 				}
 				WriteU8(sb + 0x18u + 0x00u, slotHandicapIdx);
@@ -1467,6 +1427,10 @@ namespace Smash4Online::Detail
 		{
 			if (p.slot < 0 || p.slot >= 8)
 				continue;
+			// #278: Map compacted match slot back to authoritative Room / CSS slot when a
+			// lower-indexed room member is sitting out (e.g. P1+P3 match when P2 sits out).
+			const int roomSlot = (inRoom && rm.inRoom) ? ResolveMatchPlayerRoomSlot(rm, p) : -1;
+			const bool hasValidRoomSlot = (roomSlot >= 0 && roomSlot < static_cast<int>(rm.slots.size()));
 			auto& dst = s.players[p.slot];
 			dst.active = true;
 			dst.isCpu = p.isBot;
@@ -1481,14 +1445,14 @@ namespace Smash4Online::Detail
 				}
 				else if (p.team < 4u)
 					dst.teamId = p.team;
-				else if (inRoom && p.slot < static_cast<int>(rm.slots.size()))
-					dst.teamId = rm.slots[p.slot].team;
+				else if (inRoom && hasValidRoomSlot)
+					dst.teamId = rm.slots[static_cast<size_t>(roomSlot)].team;
 				else
 					dst.teamId = static_cast<uint8_t>(p.slot & 1);
 			}
-			else if (inRoom && p.slot < static_cast<int>(rm.slots.size()))
+			else if (inRoom && hasValidRoomSlot)
 			{
-				dst.teamId = rm.slots[p.slot].team;
+				dst.teamId = rm.slots[static_cast<size_t>(roomSlot)].team;
 			}
 			if (p.isLocal)
 			{
@@ -1500,9 +1464,9 @@ namespace Smash4Online::Detail
 				bool hasRoomPick = false;
 				uint8_t roomFid = 0xFFu;
 				uint8_t roomCid = 0u;
-				if (inRoom && rm.inRoom && p.slot < static_cast<int>(rm.slots.size()))
+				if (inRoom && rm.inRoom && hasValidRoomSlot)
 				{
-					const auto& rsl = rm.slots[p.slot];
+					const auto& rsl = rm.slots[static_cast<size_t>(roomSlot)];
 					if (rsl.occupied && !rsl.sittingOut && !rsl.watching && rsl.fighterId != 0xFFu)
 					{
 						hasRoomPick = true;
@@ -1514,7 +1478,7 @@ namespace Smash4Online::Detail
 				uint8_t liveRemFid = 0xFFu;
 				uint8_t liveRemCid = 0u;
 				const int cssSlotForRemote = inRoom
-					? p.slot
+					? (hasValidRoomSlot ? roomSlot : p.slot)
 					: ((stayPairedSnap && ho.players.size() == 2u) ? 1 : -1);
 				if (cssSlotForRemote >= 0 && cssSlotForRemote < 8)
 				{

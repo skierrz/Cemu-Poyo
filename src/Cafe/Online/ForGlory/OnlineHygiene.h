@@ -620,9 +620,56 @@ namespace ForGloryOnline::Hygiene
 	inline constexpr uint8_t kS4cpFlagPeerLockAck = 0x04u;
 	inline constexpr uint8_t kS4cpFlagPeerDisconnect = 0x08u;
 	inline constexpr uint8_t kS4cpFlagRematchSession = 0x10u;
+	inline constexpr uint8_t kS4cpFlagHasDecidedStage = 0x20u;
+	inline constexpr uint8_t kS4cpFlagDecidedStageOmega = 0x40u;
 	inline constexpr uint8_t kS4cpFlagHasPortColor = 0x80u;
 	inline constexpr uint8_t kS4msPortColorUnset = 0xFFu;
 	inline constexpr uint8_t kS4msMaxPortColor = 64u;
+
+	// Carries the decided stage + Omega form in S4CP while PeerLockAck is not yet active
+	// (receivedPeerMask == 0u), so a peer stranded on StageSelectScene after a dropped S4SS burst
+	// recovers immediately from the first incoming S4CP packet on the shared UDP/relay socket (#300).
+	inline constexpr void PackS4cpDecidedStage(uint8_t decidedStageId,
+	                                           uint8_t decidedStageForm,
+	                                           uint8_t& stageVoteOut,
+	                                           uint8_t& reserved1InOut) noexcept
+	{
+		if (decidedStageId != 0u && decidedStageId != 0xFFu &&
+		    (reserved1InOut & kS4cpFlagPeerLockAck) == 0u)
+		{
+			stageVoteOut = decidedStageId;
+			reserved1InOut |= kS4cpFlagHasDecidedStage;
+			if (decidedStageForm != 0u)
+				reserved1InOut |= kS4cpFlagDecidedStageOmega;
+			else
+				reserved1InOut &= static_cast<uint8_t>(~kS4cpFlagDecidedStageOmega);
+		}
+		else
+		{
+			reserved1InOut &= static_cast<uint8_t>(~(kS4cpFlagHasDecidedStage | kS4cpFlagDecidedStageOmega));
+		}
+	}
+
+	inline constexpr bool UnpackS4cpDecidedStage(uint8_t stageVote,
+	                                             uint8_t reserved1,
+	                                             uint8_t& stageIdOut,
+	                                             uint8_t& stageFormOut) noexcept
+	{
+		stageIdOut = 0xFFu;
+		stageFormOut = 0u;
+		if ((reserved1 & 0x02u) == 0u ||
+		    (reserved1 & kS4cpFlagPeerDisconnect) != 0u ||
+		    (reserved1 & kS4cpFlagPeerLockAck) != 0u ||
+		    (reserved1 & kS4cpFlagHasDecidedStage) == 0u)
+		{
+			return false;
+		}
+		if (stageVote == 0u || stageVote == 0xFFu)
+			return false;
+		stageIdOut = stageVote;
+		stageFormOut = ((reserved1 & kS4cpFlagDecidedStageOmega) != 0u) ? 1u : 0u;
+		return true;
+	}
 
 	inline constexpr uint8_t SanitizePortColor(uint8_t rawCol, uint8_t maxCol = kS4msMaxPortColor) noexcept
 	{

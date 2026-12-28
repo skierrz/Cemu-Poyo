@@ -821,6 +821,7 @@ namespace Smash4Online::Detail
 	bool g_sssStartNeedRelease = true;
 	bool g_sssPrevPlusHeld = false;
 	AnyonePicksCoordinator g_sssAnyonePicksCoord{};
+	TurnBasedSssDecidedAckState g_sssTurnDecidedAck{};
 	SeededRandomStagePool g_directRandomStagePool{};
 	std::string g_directRandomStagePoolKey{};
 	uint32_t g_s4ssFrameTick = 0;

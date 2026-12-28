@@ -8866,11 +8866,19 @@ namespace
 
 			BFG_CHECK(Smash4Online::FormatFourXmInputBufferWarning(false, 1u).empty());
 			BFG_CHECK(Smash4Online::FormatFourXmInputBufferWarning(true, 0u).empty());
-			BFG_CHECK(!Smash4Online::FormatFourXmInputBufferWarning(true, 1u).empty());
-			BFG_CHECK(!Smash4Online::FormatFourXmInputBufferWarning(true, 2u).empty());
-			BFG_CHECK(!Smash4Online::FormatFourXmInputBufferWarning(true, 3u).empty());
+			BFG_CHECK(Smash4Online::FormatFourXmInputBufferWarning(true, 1u).find("10%") != std::string::npos);
+			BFG_CHECK(Smash4Online::FormatFourXmInputBufferWarning(true, 2u).empty()); // 20% = 0f buffer + auto L-cancel (per-player)
+			BFG_CHECK(Smash4Online::FormatFourXmInputBufferWarning(true, 3u).find("30%") != std::string::npos);
 			BFG_CHECK(Smash4Online::FormatFourXmInputBufferWarning(true, 4u).empty());
-			BFG_CHECK(Smash4Online::FormatFourXmInputBufferWarning(true, 7u).empty()); // 80% Turbo is per-player
+			BFG_CHECK(Smash4Online::FormatFourXmInputBufferWarning(true, 5u).find("50%") != std::string::npos);
+			BFG_CHECK(Smash4Online::FormatFourXmInputBufferWarning(true, 6u).empty());
+			BFG_CHECK(Smash4Online::FormatFourXmInputBufferWarning(true, 7u).find("80%") != std::string::npos);
+			BFG_CHECK(Smash4Online::FormatFourXmInputBufferWarning(true, 8u).empty());
+			BFG_CHECK(Smash4Online::FormatFourXmInputBufferWarning(true, 9u).find("125%") != std::string::npos);
+			BFG_CHECK(Smash4Online::FormatFourXmInputBufferWarning(true, 10u).empty());
+			BFG_CHECK(Smash4Online::FormatFourXmInputBufferWarning(true, 11u).find("200%") != std::string::npos);
+			BFG_CHECK(Smash4Online::FormatFourXmInputBufferWarning(true, 12u).find("300%") != std::string::npos);
+			BFG_CHECK(Smash4Online::FormatFourXmInputBufferWarning(true, 13u).empty());
 		}
 
 		std::printf("  [PASS] Suite 36: Ranked SSS Crash, Practice Cancel, Shoulder Parity, Ranked MatchId & Rules Invariants\n");
@@ -14953,6 +14961,294 @@ namespace
 
 		std::printf("  [PASS] Suite 64: v0.3.22 Wave 2 4P Room S4CP, PreMatch Cancel/NAT Refresh, Empty VPAD & Stock Cache\n");
 	}
+	// 65. 0.3.22 Bug-Gap Fixes: #303 mutual desync abort, #300/#275 Game 2 Ranked SSS Omega drawer +
+	//     decided-ACK + S4CP stage carry, #307 Teams all-8 costumes, #308 4xM 3f-buffer warning +
+	//     retail 0..12 handicap parity, #278 3P/4P room sit-out slot compaction, #174 S4IM barrier.
+	void TestV0322BugGapFixes()
+	{
+		// 1) #303: Mutual desync-abort wire codec, remote latch store, spaced countdown broadcasts,
+		//    and abort classification (latched desync always beats peer disconnect).
+		{
+			std::array<uint8_t, Rollback::kDesyncAbortWireBytes> wire{};
+			BFG_CHECK(!Rollback::EncodeDesyncAbortWire(-1, 1u, 0u, wire));
+			BFG_CHECK(Rollback::EncodeDesyncAbortWire(4321, 2u, 1u, wire));
+			Rollback::DesyncAbortNotice dec{};
+			BFG_CHECK(Rollback::DecodeDesyncAbortWire(wire.data(), wire.size(), dec));
+			BFG_CHECK(dec.valid && dec.frame == 4321 && dec.recoveryCount == 2u && dec.flags == 1u);
+
+			// Corrupt magic/version/length rejected cleanly.
+			BFG_CHECK(!Rollback::DecodeDesyncAbortWire(wire.data(), wire.size() - 1u, dec));
+			wire[0] = 'X';
+			BFG_CHECK(!Rollback::DecodeDesyncAbortWire(wire.data(), wire.size(), dec));
+
+			Rollback::ResetLastWiiuNetDesyncDiagnostics();
+			int32_t outFrame = -1;
+			int32_t outSlot = -1;
+			BFG_CHECK(!Rollback::GetLastWiiuNetRemoteDesyncAbort(outFrame, outSlot));
+			Rollback::RecordWiiuNetRemoteDesyncAbortForTest(1, 555);
+			BFG_CHECK(Rollback::GetLastWiiuNetRemoteDesyncAbort(outFrame, outSlot));
+			BFG_CHECK(outFrame == 555 && outSlot == 1);
+			// First remote desync abort latches immutably until match reset.
+			Rollback::RecordWiiuNetRemoteDesyncAbortForTest(0, 999);
+			BFG_CHECK(Rollback::GetLastWiiuNetRemoteDesyncAbort(outFrame, outSlot));
+			BFG_CHECK(outFrame == 555 && outSlot == 1);
+			Rollback::ResetLastWiiuNetDesyncDiagnostics();
+			BFG_CHECK(!Rollback::GetLastWiiuNetRemoteDesyncAbort(outFrame, outSlot));
+
+			// Spaced countdown broadcasts fire on latch and at 75/60/45/30/15 remaining frames.
+			BFG_CHECK(Smash4Online::ShouldBroadcastDesyncAbortAtCountdown(true, 90));
+			BFG_CHECK(Smash4Online::ShouldBroadcastDesyncAbortAtCountdown(false, 75));
+			BFG_CHECK(Smash4Online::ShouldBroadcastDesyncAbortAtCountdown(false, 60));
+			BFG_CHECK(Smash4Online::ShouldBroadcastDesyncAbortAtCountdown(false, 45));
+			BFG_CHECK(Smash4Online::ShouldBroadcastDesyncAbortAtCountdown(false, 30));
+			BFG_CHECK(Smash4Online::ShouldBroadcastDesyncAbortAtCountdown(false, 15));
+			BFG_CHECK(!Smash4Online::ShouldBroadcastDesyncAbortAtCountdown(false, 89));
+			BFG_CHECK(!Smash4Online::ShouldBroadcastDesyncAbortAtCountdown(false, 50));
+
+			// Abort classification: latched mutual desync MUST beat peer disconnect!
+			const auto clsDesyncBeatsDisc = Smash4Online::ResolveAbortClassification(
+				/*isDesyncAbort=*/false, /*desyncDetectedInGame=*/true,
+				/*isPeerDiscAbort=*/true, /*peerDisconnectedLatched=*/true,
+				/*isLocalLrasAbort=*/false);
+			BFG_CHECK(clsDesyncBeatsDisc.isDesyncAbort && !clsDesyncBeatsDisc.isPeerDiscAbort && !clsDesyncBeatsDisc.isLocalLrasAbort);
+
+			const auto clsDiscOnly = Smash4Online::ResolveAbortClassification(
+				false, false, false, true, false);
+			BFG_CHECK(!clsDiscOnly.isDesyncAbort && clsDiscOnly.isPeerDiscAbort && !clsDiscOnly.isLocalLrasAbort);
+
+			const auto clsLrasOnly = Smash4Online::ResolveAbortClassification(
+				false, false, false, false, true);
+			BFG_CHECK(!clsLrasOnly.isDesyncAbort && !clsLrasOnly.isPeerDiscAbort && clsLrasOnly.isLocalLrasAbort);
+		}
+
+		// 2) #300 + #275: Ranked Game 2 linked FD/BF drawer Omega stages accepted by CoreBackendFeatures,
+		//    TurnBasedSssDecidedAckState bounded ACK wait, and S4CP decided-stage recovery packing.
+		{
+			ForGloryOnline::CoreBackend::ResetOfficialRulesetsToDefaultForTest();
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+
+			// Pass sparse counterpicks ({48} only, omitting starters & FD Omega drawer stages 43/31/49).
+			// StageSetupBegin MUST merge starters + counterpicks + official omega_stages so Game 2 accepts all!
+			const std::vector<uint16_t> vanillaStarters = { 1u, 2u, 17u, 19u, 34u };
+			const std::vector<uint16_t> sparseCps = { 48u };
+			for (uint8_t targetDrawerStage : { uint8_t(43u), uint8_t(31u), uint8_t(49u), uint8_t(48u), uint8_t(1u), uint8_t(2u) })
+			{
+				ForGloryOnline::CoreBackend::StageSetupBegin(1, vanillaStarters, sparseCps);
+				// Game 1: P0 wins on Smashville (17) -> Game 2: P0 bans 1 (say Lylat 34), P1 picks drawer stage.
+				ForGloryOnline::CoreBackend::StageSetupOnGameResult(0u, 17u);
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(0, 34u));
+				const auto vPick = ForGloryOnline::CoreBackend::StageSetupCurrent();
+				BFG_CHECK(vPick.active && vPick.game == 2u && vPick.myTurn);
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(targetDrawerStage));
+				const auto vAfter = ForGloryOnline::CoreBackend::StageSetupCurrent();
+				BFG_CHECK(vAfter.decidedStage == targetDrawerStage);
+				ForGloryOnline::CoreBackend::StageSetupEnd();
+			}
+
+			// Verify 4xM official ruleset Game 2 Omega drawer stages (3, 41, 10) are also accepted!
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(
+				smash4_online::plugins::mod_ruleset_v304::kCanonical4xm182Manifests[0]);
+			for (uint8_t fourXmOmega : { uint8_t(3u), uint8_t(41u), uint8_t(10u) })
+			{
+				ForGloryOnline::CoreBackend::StageSetupBegin(1, { 1u, 2u, 17u, 19u, 20u }, { 29u });
+				ForGloryOnline::CoreBackend::StageSetupOnGameResult(0u, 17u);
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(0, 1u));
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(0, 20u));
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(0, 29u));
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(fourXmOmega));
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupCurrent().decidedStage == fourXmOmega);
+				ForGloryOnline::CoreBackend::StageSetupEnd();
+			}
+			ForGloryOnline::CoreBackend::SetActive(false);
+
+			// TurnBasedSssDecidedAckState: 1v1 immediate ACK completion + 600ms timeout cap + 2v2 all-peer gate.
+			Smash4Online::TurnBasedSssDecidedAckState ack{};
+			ack.Arm(/*localSlot=*/1u, /*peerMask=*/0x01u, /*stageId=*/43u, /*stageForm=*/1u, /*nowMs=*/1000ull);
+			BFG_CHECK(ack.active && !ack.ShouldFinishNow(1000ull));
+			BFG_CHECK(ack.ShouldSendNow(1000ull));
+			BFG_CHECK(!ack.ShouldSendNow(1025ull));
+			BFG_CHECK(ack.ShouldSendNow(1050ull));
+			BFG_CHECK(!ack.ShouldFinishNow(1599ull));
+			BFG_CHECK(ack.OnPeerAck(0u));
+			BFG_CHECK(ack.AllPeersAcked() && ack.ShouldFinishNow(1060ull));
+
+			// Bounded 600ms fallback when peer ACK is lost.
+			ack.Arm(1u, 0x01u, 31u, 1u, 2000ull);
+			BFG_CHECK(!ack.ShouldFinishNow(2599ull));
+			BFG_CHECK(ack.ShouldFinishNow(2600ull));
+
+			// 4P 2v2: must wait until ALL 3 remote peers ACK (or 600ms cap).
+			ack.Arm(0u, 0x0Eu, 49u, 1u, 3000ull);
+			BFG_CHECK(ack.OnPeerAck(1u) && !ack.AllPeersAcked());
+			BFG_CHECK(ack.OnPeerAck(2u) && !ack.AllPeersAcked());
+			BFG_CHECK(ack.OnPeerAck(3u) && ack.AllPeersAcked());
+
+			// S4CP decided-stage wire packing/unpacking & mutual exclusion with PeerLockAck/Disconnect.
+			uint8_t sv = 0u;
+			uint8_t r1 = 2u; // isCharPickSync
+			ForGloryOnline::Hygiene::PackS4cpDecidedStage(43u, 1u, sv, r1);
+			uint8_t outSt = 0xFFu;
+			uint8_t outFm = 0u;
+			BFG_CHECK(ForGloryOnline::Hygiene::UnpackS4cpDecidedStage(sv, r1, outSt, outFm));
+			BFG_CHECK(outSt == 43u && outFm == 1u);
+
+			// Normal (non-Omega) stage round-trip.
+			sv = 0u;
+			r1 = 2u;
+			ForGloryOnline::Hygiene::PackS4cpDecidedStage(48u, 0u, sv, r1);
+			BFG_CHECK(ForGloryOnline::Hygiene::UnpackS4cpDecidedStage(sv, r1, outSt, outFm));
+			BFG_CHECK(outSt == 48u && outFm == 0u);
+
+			// When PeerLockAck is set, stageVote carries ackMask -> PackS4cpDecidedStage must NOT clobber it!
+			sv = 0x03u;
+			r1 = static_cast<uint8_t>(2u | ForGloryOnline::Hygiene::kS4cpFlagPeerLockAck);
+			ForGloryOnline::Hygiene::PackS4cpDecidedStage(43u, 1u, sv, r1);
+			BFG_CHECK(sv == 0x03u);
+			BFG_CHECK(!ForGloryOnline::Hygiene::UnpackS4cpDecidedStage(sv, r1, outSt, outFm));
+		}
+
+		// 3) #307: Smash 4 Teams allows ALL 8 costumes freely (zero Brawl 2-palette clamping);
+		//    exact (fighterId, costumeId) mirrors step (cid + 1) % maxCostumes cleanly.
+		{
+			for (uint8_t cid = 0u; cid < 8u; ++cid)
+			{
+				Smash4Online::MatchSetup s{};
+				s.teamBattle = true;
+				s.players[0].active = true;
+				s.players[0].fighterId = 4u; // Mario
+				s.players[0].costumeId = cid;
+				s.players[0].teamId = 0u;    // Red team
+				s.players[1].active = true;
+				s.players[1].fighterId = 17u; // Fox
+				s.players[1].costumeId = static_cast<uint8_t>((cid + 5u) % 8u);
+				s.players[1].teamId = 1u;    // Blue team
+				Smash4Online::ResolveMatchSetupColorClashes(s, [](uint8_t) noexcept -> uint8_t { return 8u; });
+				BFG_CHECK(s.players[0].costumeId == cid);
+				BFG_CHECK(s.players[1].costumeId == static_cast<uint8_t>((cid + 5u) % 8u));
+			}
+
+			// Exact same-fighter mirror on Teams (e.g. 4x Mario all picking costume 7) steps 7 -> 0 -> 1 -> 2.
+			Smash4Online::MatchSetup mirror{};
+			mirror.teamBattle = true;
+			for (int i = 0; i < 4; ++i)
+			{
+				mirror.players[i].active = true;
+				mirror.players[i].fighterId = 4u;
+				mirror.players[i].costumeId = 7u;
+				mirror.players[i].teamId = static_cast<uint8_t>(i & 1);
+			}
+			Smash4Online::ResolveMatchSetupColorClashes(mirror, [](uint8_t) noexcept -> uint8_t { return 8u; });
+			BFG_CHECK(mirror.players[0].costumeId == 7u);
+			BFG_CHECK(mirror.players[1].costumeId == 0u);
+			BFG_CHECK(mirror.players[2].costumeId == 1u);
+			BFG_CHECK(mirror.players[3].costumeId == 2u);
+		}
+
+		// 4) #308: Retail 0x100B0258 handicap index table (0..12 -> 0..300%) and 4xM 3f-buffer warning.
+		{
+			BFG_CHECK(Smash4Online::RetailHandicapDamageForIdx(0u) == 0u);
+			BFG_CHECK(Smash4Online::RetailHandicapDamageForIdx(7u) == 80u);
+			BFG_CHECK(Smash4Online::RetailHandicapDamageForIdx(9u) == 125u);
+			BFG_CHECK(Smash4Online::RetailHandicapDamageForIdx(11u) == 200u);
+			BFG_CHECK(Smash4Online::RetailHandicapDamageForIdx(12u) == 300u);
+			BFG_CHECK(Smash4Online::RetailHandicapDamageForIdx(13u) == 0u);
+
+			BFG_CHECK(Smash4Online::ClampRetailHandicapIdx(12u, 300u) == 12u);
+			BFG_CHECK(Smash4Online::ClampRetailHandicapIdx(30u, 300u) == 12u);
+			BFG_CHECK(Smash4Online::ClampRetailHandicapIdx(9u, 300u) == 9u);  // 125%
+			BFG_CHECK(Smash4Online::ClampRetailHandicapIdx(8u, 80u) == 7u);   // 100% clamps to 80% (idx 7)
+			BFG_CHECK(Smash4Online::ClampRetailHandicapIdx(7u, 80u) == 7u);   // 80% allowed under 80%
+
+			for (uint8_t idx = 0u; idx <= 15u; ++idx)
+			{
+				const bool expectWarn = (idx == 1u || idx == 3u || idx == 5u || idx == 7u ||
+				                         idx == 9u || idx == 11u || idx == 12u);
+				const std::string w = Smash4Online::FormatFourXmInputBufferWarning(true, idx);
+				BFG_CHECK(w.empty() == !expectWarn);
+				if (expectWarn)
+				{
+					const std::string pctStr = std::to_string(Smash4Online::RetailHandicapDamageForIdx(idx)) + "%";
+					BFG_CHECK(w.find(pctStr) != std::string::npos);
+				}
+			}
+		}
+
+		// 5) #278: 3P/4P Room slot compaction when lower-indexed player sits out (P1+P3 while P2 sits out).
+		{
+			BrawlOnlineCore::RoomSnapshot rm{};
+			rm.inRoom = true;
+			rm.localSlot = 2; // Local player is P3 (room slot 2)
+			rm.slots.resize(4);
+			rm.slots[0].occupied = true;
+			rm.slots[0].code = "AAA#111";
+			rm.slots[0].name = "Alpha";
+			rm.slots[0].team = 0u;
+			rm.slots[0].fighterId = 4u;
+
+			rm.slots[1].occupied = true;
+			rm.slots[1].sittingOut = true; // P2 sitting out!
+			rm.slots[1].code = "BBB#222";
+			rm.slots[1].name = "Bravo";
+			rm.slots[1].team = 1u;
+			rm.slots[1].fighterId = 17u;
+
+			rm.slots[2].occupied = true;
+			rm.slots[2].code = "CCC#333";
+			rm.slots[2].name = "Charlie";
+			rm.slots[2].team = 2u;
+			rm.slots[2].fighterId = 25u;
+
+			// Server compacted match slots to [0=Alpha, 1=Charlie]:
+			BrawlOnlineCore::MatchedPlayer p0{};
+			p0.slot = 0;
+			p0.isLocal = false;
+			p0.connectCode = "AAA#111";
+			p0.displayName = "Alpha";
+
+			BrawlOnlineCore::MatchedPlayer p1Local{};
+			p1Local.slot = 1; // Compacted match slot 1, NOT room slot 1 (Bravo sitting out)!
+			p1Local.isLocal = true;
+			p1Local.connectCode = "CCC#333";
+			p1Local.displayName = "Charlie";
+
+			BFG_CHECK(Smash4Online::ResolveMatchPlayerRoomSlot(rm, p0) == 0);
+			BFG_CHECK(Smash4Online::ResolveMatchPlayerRoomSlot(rm, p1Local) == 2);
+			BFG_CHECK(Smash4Online::ResolveLocalRoomCssSlot(true, rm, p1Local.slot) == 2);
+			BFG_CHECK(Smash4Online::ResolveLocalRoomCssSlot(false, rm, p1Local.slot) == 0);
+
+			// From Alpha's perspective (localSlot = 0), remote Charlie (compacted p.slot = 1) MUST map to roomSlot 2!
+			rm.localSlot = 0;
+			p0.isLocal = true;
+			p1Local.isLocal = false;
+			BFG_CHECK(Smash4Online::ResolveMatchPlayerRoomSlot(rm, p0) == 0);
+			BFG_CHECK(Smash4Online::ResolveMatchPlayerRoomSlot(rm, p1Local) == 2);
+
+			// Ordinal active-slot fallback when connectCode & displayName are both empty:
+			BrawlOnlineCore::MatchedPlayer pAnon{};
+			pAnon.slot = 1;
+			pAnon.isLocal = false;
+			BFG_CHECK(Smash4Online::ResolveMatchPlayerRoomSlot(rm, pAnon) == 2);
+		}
+
+		// 6) #174: S4MS item-switch mask readiness barrier when itemFrequency > 0.
+		{
+			// Host (slot 0) never blocks on remote S4IM.
+			BFG_CHECK(Smash4Online::EvaluateS4msItemMaskBarrier(true, true, false, 3u, false));
+			// Non-room / no room rules expected never blocks.
+			BFG_CHECK(Smash4Online::EvaluateS4msItemMaskBarrier(false, false, false, 3u, false));
+			// Guest waiting for S4RM still blocks.
+			BFG_CHECK(!Smash4Online::EvaluateS4msItemMaskBarrier(false, true, false, 0u, false));
+			// Guest received S4RM with items OFF (0) passes without S4IM.
+			BFG_CHECK(Smash4Online::EvaluateS4msItemMaskBarrier(false, true, true, 0u, false));
+			// Guest received S4RM with items ON (1..4) MUST wait for S4IM!
+			BFG_CHECK(!Smash4Online::EvaluateS4msItemMaskBarrier(false, true, true, 2u, false));
+			// Once S4IM arrives, Guest passes cleanly.
+			BFG_CHECK(Smash4Online::EvaluateS4msItemMaskBarrier(false, true, true, 2u, true));
+		}
+
+		std::printf("  [PASS] Suite 65: 0.3.22 Bug-Gap Fixes (#303, #300/#275, #307, #308, #278, #174)\n");
+	}
 } // namespace
 
 int main()
@@ -15148,10 +15444,13 @@ int main()
 		std::printf("[63/64] TestV0322RankedClientAcPrngAndMiiFixes...\n");
 		std::fflush(stdout);
 		TestV0322RankedClientAcPrngAndMiiFixes();
-		std::printf("[64/64] TestV0322Wave2RoomCharPickPreMatchCancelAndStockCache...\n");
+		std::printf("[64/65] TestV0322Wave2RoomCharPickPreMatchCancelAndStockCache...\n");
 		std::fflush(stdout);
 		TestV0322Wave2RoomCharPickPreMatchCancelAndStockCache();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 64 SUITES PASSED\n");
+		std::printf("[65/65] TestV0322BugGapFixes...\n");
+		std::fflush(stdout);
+		TestV0322BugGapFixes();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 65 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

@@ -511,9 +511,8 @@ namespace Smash4Online::Detail
 				const uint8_t clampedIdx = smash4_online::guest_layout::clamp_handicap_idx(curIdx, maxHandicapPct);
 				const uint16_t clampedDmg = smash4_online::guest_layout::handicap_damage_for_idx(clampedIdx);
 #else
-				const uint8_t maxIdx = static_cast<uint8_t>(std::min<uint16_t>(maxHandicapPct / 10u, 8u));
-				const uint8_t clampedIdx = (curIdx > maxIdx) ? maxIdx : curIdx;
-				const uint16_t clampedDmg = static_cast<uint16_t>(clampedIdx * 10u);
+				const uint8_t clampedIdx = ClampRetailHandicapIdx(curIdx, maxHandicapPct);
+				const uint16_t clampedDmg = RetailHandicapDamageForIdx(clampedIdx);
 #endif
 				WriteU8(sb + 0x18u + 0x00u, clampedIdx);
 				WriteBE16(kVaCssSelectionBlock + 0x448u + slot * 2u, clampedDmg);
@@ -2777,12 +2776,8 @@ namespace Smash4Online::Detail
 				}
 				const auto activeTeams = (rm.inRoom && !hasOptTeams) ? rm.teamsMode : (hasOptTeams ? optTeams : rm.teamsMode);
 				const bool wantTeams = (activeTeams != BrawlOnlineCore::RoomTeamsMode::Ffa);
-				const bool enforceTeamColors = (activeTeams == BrawlOnlineCore::RoomTeamsMode::Teams ||
-				                                activeTeams == BrawlOnlineCore::RoomTeamsMode::RandomTeams);
 				if (wantTeams && localSlot < static_cast<int>(rm.slots.size()))
 					team = rm.slots[localSlot].team;
-				if (enforceTeamColors)
-					liveCid = PickTeamColorCostume(team, liveCid, ResolveFighterCostumeCount(liveFid));
 			}
 			WriteU8(sb + 0x18u + 0x02u, liveFid);
 			WriteU8(sb + 0x18u + 0x04u, liveCid);
@@ -3429,12 +3424,8 @@ namespace Smash4Online::Detail
 					const auto activeTeamsTop = (rmSlotProbe.inRoom && !hasOptTeamsTop) ? rmSlotProbe.teamsMode
 						: (hasOptTeamsTop ? optTeamsTop : rmSlotProbe.teamsMode);
 					const bool wantTeamsTop = (activeTeamsTop != BrawlOnlineCore::RoomTeamsMode::Ffa);
-					const bool enforceTeamsTop = (activeTeamsTop == BrawlOnlineCore::RoomTeamsMode::Teams ||
-					                              activeTeamsTop == BrawlOnlineCore::RoomTeamsMode::RandomTeams);
 					const uint8_t initTeam = (wantTeamsTop && newSlot < static_cast<int>(rmSlotProbe.slots.size()))
 						? rmSlotProbe.slots[newSlot].team : 0u;
-					if (enforceTeamsTop && initFid != 0xFFu)
-						initCid = PickTeamColorCostume(initTeam, initCid, ResolveFighterCostumeCount(initFid));
 
 					cemuLog_log(LogType::Force, "[Smash4OnlineUI] Room localSlot transitioned {} -> {}",
 						oldLocalSlot, newSlot);
@@ -3522,8 +3513,6 @@ namespace Smash4Online::Detail
 									sl0.fighterId, sl0.costumeId, rmSlotProbe.set.game, rmSlotProbe.roomStatus,
 									s0Kind, s0Fid, s0Cid);
 								s0Team = wantTeamsTop ? sl0.team : 0u;
-								if (enforceTeamsTop && s0Kind == 2u && s0Fid != 0xFFu)
-									s0Cid = PickTeamColorCostume(s0Team, s0Cid, ResolveFighterCostumeCount(s0Fid));
 							}
 							PrepareSlotEntry92(dst, 0, false, s0Kind, s0Fid, s0Cid, s0Team);
 							PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, 0u, slotEntryVa);
@@ -3938,8 +3927,7 @@ namespace Smash4Online::Detail
 			if (sb0 != 0u && localSlotIdx >= 0 && localSlotIdx < 8 && hcStep.writeToGuestSlot)
 			{
 				WriteU8(sb0 + 0x18u + 0x00u, hcStep.effectiveIdx);
-				const uint16_t hcDmg = (hcStep.effectiveIdx < kFourXmHandicapOptions.size())
-					? kFourXmHandicapOptions[hcStep.effectiveIdx] : 0u;
+				const uint16_t hcDmg = RetailHandicapDamageForIdx(hcStep.effectiveIdx);
 				if (IsGuestWritable(kVaCssSelectionBlock + 0x448u + static_cast<uint32_t>(localSlotIdx) * 2u, 2u))
 					WriteBE16(kVaCssSelectionBlock + 0x448u + static_cast<uint32_t>(localSlotIdx) * 2u, hcDmg);
 			}
@@ -4041,8 +4029,6 @@ namespace Smash4Online::Detail
 
 			const auto activeTeams = (room.inRoom && !hasOptTeams) ? room.teamsMode : (hasOptTeams ? optTeams : room.teamsMode);
 			const bool wantTeams = (activeTeams != BrawlOnlineCore::RoomTeamsMode::Ffa);
-			const bool enforceTeamColors = (activeTeams == BrawlOnlineCore::RoomTeamsMode::Teams ||
-			                                activeTeams == BrawlOnlineCore::RoomTeamsMode::RandomTeams);
 			const int localRoomSlot = ResolveLocalCssCursorIdx(true, room.localSlot);
 
 			// Commit panel state natively via CSS::commitSlotEntry (0x0290ADA4) ONLY when changed!
@@ -4050,8 +4036,6 @@ namespace Smash4Online::Detail
 			auto commitRoomPanel = [&](int slotIdx, uint8_t kind, uint8_t fid, uint8_t cid, uint8_t team) {
 				if (slotIdx < 0 || slotIdx >= 4)
 					return;
-				if (enforceTeamColors && kind == 2u && fid != 0xFFu)
-					cid = PickTeamColorCostume(team, cid, ResolveFighterCostumeCount(fid));
 				{
 					std::lock_guard lk(g_mtx);
 					g_panelPortraits[slotIdx] = (kind == 2u) ? fid : 0xFFu;
@@ -4118,19 +4102,6 @@ namespace Smash4Online::Detail
 						else if (coinPlaced && sb0 != 0u)
 						{
 							WriteU8(sb0 + 0x18u + 0x05u, t);
-							if (enforceTeamColors && liveFid != 0xFFu)
-							{
-								const uint8_t teamCid = PickTeamColorCostume(t, liveCid, ResolveFighterCostumeCount(liveFid));
-								if (teamCid != liveCid)
-								{
-									liveCid = teamCid;
-									WriteU8(sb0 + 0x18u + 0x04u, teamCid);
-									WriteU8(sb0 + 0x18u + 0x08u, teamCid);
-									commitRoomPanel(slotIdx, 2u, liveFid, teamCid, t);
-									std::lock_guard lk(g_mtx);
-									g_localLiveCostumeId = teamCid;
-								}
-							}
 							std::lock_guard lk(g_mtx);
 							g_panelPortraits[slotIdx] = liveFid;
 						}

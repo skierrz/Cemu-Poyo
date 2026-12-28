@@ -3644,8 +3644,34 @@ namespace Smash4Online
 		uint16_t maxHandicapPct = 0u; // Discrete 0..300 in 10% steps
 	};
 
-	// Full retail Smash 4 Wii U 10%-step Handicap table (index 0..30 -> 0%..300%, matching
-	// PlayerSetup::handicapIdx and 4xM Direct 1v1 / Private Lobby 0..300% support, #260).
+	// Verified USA v304 cross_f.rpx 0x100B0258 (0x028E2170: cmplwi r11, 0xD) retail handicap table:
+	// CSS slot byte sb+0x18+0x00 stores index 0..12 mapping to these exact starting damage values.
+	inline constexpr std::array<uint16_t, 13> kRetailHandicapDamageTable = {
+		0u, 10u, 20u, 30u, 40u, 50u, 60u, 80u, 100u, 125u, 150u, 200u, 300u
+	};
+	inline constexpr uint8_t kMaxRetailHandicapIdx = 12u;
+
+	inline constexpr uint16_t RetailHandicapDamageForIdx(uint8_t idx) noexcept
+	{
+		return (idx < kRetailHandicapDamageTable.size()) ? kRetailHandicapDamageTable[idx] : 0u;
+	}
+
+	inline constexpr uint8_t ClampRetailHandicapIdx(uint8_t rawIdx, uint16_t maxHandicapPct) noexcept
+	{
+		if (maxHandicapPct == 0u)
+			return 0u;
+		uint8_t maxIdx = 0u;
+		for (size_t i = 0u; i < kRetailHandicapDamageTable.size(); ++i)
+		{
+			if (kRetailHandicapDamageTable[i] <= maxHandicapPct)
+				maxIdx = static_cast<uint8_t>(i);
+			else
+				break;
+		}
+		return (rawIdx > maxIdx) ? maxIdx : rawIdx;
+	}
+
+	// Policy cap percentage steps (0..300% in 10% increments) used for ruleset cap snapping & S4RM wire.
 	inline constexpr std::array<uint16_t, 31> kFourXmHandicapOptions = {
 		  0u,  10u,  20u,  30u,  40u,  50u,  60u,  70u,  80u,  90u,
 		100u, 110u, 120u, 130u, 140u, 150u, 160u, 170u, 180u, 190u,
@@ -3929,15 +3955,7 @@ namespace Smash4Online
 	{
 		if (hcPol.handicapMode != 2u || hcPol.maxHandicapPct == 0u)
 			return 0u;
-		uint8_t maxIdx = 0u;
-		for (size_t i = 0u; i < kFourXmHandicapOptions.size(); ++i)
-		{
-			if (kFourXmHandicapOptions[i] <= hcPol.maxHandicapPct)
-				maxIdx = static_cast<uint8_t>(i);
-			else
-				break;
-		}
-		return (rawIdx > maxIdx) ? maxIdx : rawIdx;
+		return ClampRetailHandicapIdx(rawIdx, hcPol.maxHandicapPct);
 	}
 
 	inline void ClampMatchSetupHandicapIndices(
@@ -4058,13 +4076,34 @@ namespace Smash4Online
 		return h;
 	}
 
-	// 4xM match-wide Input Buffer warning: handicap 10%/20%/30% (idx 1..3) sets match-wide
-	// Input Buffer (1f/2f/3f) for all players, whereas Turbo (80%) & Auto L-Cancel are per-player.
+	// 4xM match-wide 3-frame Input Buffer handicap table (verified against retail 0x100B0258,
+	// 4xM 1.8.2 readme, and 4xM dev 12/27/2026):
+	//   Match-wide 3f buffer: 10% (idx 1), 30% (idx 3), 50% (idx 5), 80% (idx 7),
+	//                         125% (idx 9), 200% (idx 11), 300% (idx 12).
+	//   Per-player 0f buffer: 0% (0), 20% (2, auto L-cancel), 40% (4, Turbo),
+	//                         60% (6, auto L-cancel + Turbo), 100% (8), 150% (10).
+	inline constexpr bool IsFourXmMatchWideBufferHandicapIdx(uint8_t handicapIdx) noexcept
+	{
+		switch (handicapIdx)
+		{
+		case 1u:  // 10%
+		case 3u:  // 30%
+		case 5u:  // 50%
+		case 7u:  // 80%
+		case 9u:  // 125%
+		case 11u: // 200%
+		case 12u: // 300%
+			return true;
+		default:
+			return false;
+		}
+	}
+
 	inline std::string FormatFourXmInputBufferWarning(bool modHandicapActive, uint8_t handicapIdx)
 	{
-		if (!modHandicapActive || handicapIdx < 1u || handicapIdx > 3u)
+		if (!modHandicapActive || !IsFourXmMatchWideBufferHandicapIdx(handicapIdx))
 			return {};
-		const unsigned pct = static_cast<unsigned>(handicapIdx) * 10u;
+		const unsigned pct = static_cast<unsigned>(RetailHandicapDamageForIdx(handicapIdx));
 		return "Input Buffer " + std::to_string(pct) + "% is match-wide (affects all players)";
 	}
 
@@ -7790,6 +7829,267 @@ namespace Smash4Online
 		if (isNetSession)
 			return static_cast<uint32_t>(fighterId - 1u);
 		return isLocalSlot ? resolveLocalSlot() : resolveRemoteSlot();
+	}
+
+	// Non-blocking bounded decided-stage ACK coordinator for turn-based Ranked / Room SSS (#300/#275).
+	// Replaces the instant <0.1ms un-ACKed 3-packet burst + immediate CloseS4ssSocket() with spaced
+	// 50ms S4SS retransmits until all peers return kS4ssFlagDecidedAck or maxWaitMs (600ms) elapses.
+	struct TurnBasedSssDecidedAckState
+	{
+		static constexpr uint64_t kDefaultMaxWaitMs = 600ull;
+		static constexpr uint64_t kDefaultResendIntervalMs = 50ull;
+
+		bool active = false;
+		bool localDecided = false;
+		uint16_t decidedStage = 0xFFFFu;
+		uint8_t decidedForm = 0u;
+		uint8_t actorSlot = 0u;
+		uint8_t expectedPeerMask = 0u;
+		uint8_t ackedPeerMask = 0u;
+		uint64_t startMs = 0ull;
+		uint64_t nextSendMs = 0ull;
+		uint64_t maxWaitMs = kDefaultMaxWaitMs;
+		uint64_t resendIntervalMs = kDefaultResendIntervalMs;
+
+		void Reset() noexcept
+		{
+			*this = TurnBasedSssDecidedAckState{};
+		}
+
+		void Arm(uint8_t localSlot,
+		         uint8_t peerMask,
+		         uint16_t stageId,
+		         uint8_t stageForm,
+		         uint64_t nowMs,
+		         bool decidedLocally = true,
+		         uint64_t waitMs = kDefaultMaxWaitMs,
+		         uint64_t resendMs = kDefaultResendIntervalMs) noexcept
+		{
+			active = true;
+			localDecided = decidedLocally;
+			decidedStage = stageId;
+			decidedForm = (stageForm != 0u) ? 1u : 0u;
+			actorSlot = localSlot;
+			expectedPeerMask = static_cast<uint8_t>(peerMask & ~(1u << std::min<uint8_t>(localSlot, 7u)));
+			ackedPeerMask = 0u;
+			startMs = nowMs;
+			nextSendMs = nowMs;
+			maxWaitMs = (waitMs > 0ull) ? waitMs : kDefaultMaxWaitMs;
+			resendIntervalMs = (resendMs > 0ull) ? resendMs : kDefaultResendIntervalMs;
+		}
+
+		bool OnPeerAck(uint8_t peerSlot) noexcept
+		{
+			if (!active || peerSlot >= 8u)
+				return false;
+			const uint8_t bit = static_cast<uint8_t>(1u << peerSlot);
+			if ((expectedPeerMask & bit) == 0u || (ackedPeerMask & bit) != 0u)
+				return false;
+			ackedPeerMask |= bit;
+			return true;
+		}
+
+		bool AllPeersAcked() const noexcept
+		{
+			return (expectedPeerMask == 0u) || ((ackedPeerMask & expectedPeerMask) == expectedPeerMask);
+		}
+
+		bool ShouldSendNow(uint64_t nowMs) noexcept
+		{
+			if (!active)
+				return false;
+			if (nowMs >= nextSendMs)
+			{
+				nextSendMs = nowMs + resendIntervalMs;
+				return true;
+			}
+			return false;
+		}
+
+		bool ShouldFinishNow(uint64_t nowMs) const noexcept
+		{
+			if (!active)
+				return false;
+			if (AllPeersAcked())
+				return true;
+			return (nowMs >= startMs) && ((nowMs - startMs) >= maxWaitMs);
+		}
+	};
+
+	// #303: Mutual in-game desync propagation & abort classification helpers.
+	inline constexpr int kDesyncAbortBroadcastStride = 15;
+
+	inline constexpr bool ShouldBroadcastDesyncAbortAtCountdown(bool latchedNow, int remainingTicks) noexcept
+	{
+		if (latchedNow)
+			return true;
+		return remainingTicks > 0 && (remainingTicks % kDesyncAbortBroadcastStride) == 0;
+	}
+
+	struct AbortClassificationResult
+	{
+		bool isDesyncAbort = false;
+		bool isPeerDiscAbort = false;
+		bool isLocalLrasAbort = false;
+	};
+
+	// Once in-game desync is latched (locally or via remote kSetupActionDesyncAbort),
+	// mutual desync ALWAYS takes priority over peer disconnect so Peer B posts kind="desync"
+	// instead of opponent_left when Peer A disconnects first (#303).
+	inline constexpr AbortClassificationResult ResolveAbortClassification(
+		bool isDesyncAbort,
+		bool desyncDetectedInGame,
+		bool isPeerDiscAbort,
+		bool peerDisconnectedLatched,
+		bool isLocalLrasAbort) noexcept
+	{
+		AbortClassificationResult out{};
+		if (isDesyncAbort || desyncDetectedInGame)
+		{
+			out.isDesyncAbort = true;
+			return out;
+		}
+		if (isPeerDiscAbort || peerDisconnectedLatched)
+		{
+			out.isPeerDiscAbort = true;
+			return out;
+		}
+		out.isLocalLrasAbort = isLocalLrasAbort;
+		return out;
+	}
+
+	// #278: Map a compacted match handover player (ho.players[i]) back to its authoritative Room / CSS
+	// slot (0..3) when a lower-indexed room member is sitting out or watching (e.g. P1+P3 while P2 sits out).
+	inline int ResolveMatchPlayerRoomSlot(
+		const BrawlOnlineCore::RoomSnapshot& rm,
+		const BrawlOnlineCore::MatchedPlayer& hoPlayer) noexcept
+	{
+		const int nSlots = static_cast<int>(rm.slots.size());
+		if (nSlots <= 0)
+			return (hoPlayer.slot >= 0 && hoPlayer.slot < 8) ? hoPlayer.slot : -1;
+
+		if (hoPlayer.isLocal && rm.localSlot >= 0 && rm.localSlot < nSlots)
+			return rm.localSlot;
+
+		if (!hoPlayer.connectCode.empty())
+		{
+			int fallbackOcc = -1;
+			for (int s = 0; s < nSlots; ++s)
+			{
+				const auto& rsl = rm.slots[static_cast<size_t>(s)];
+				if (!rsl.occupied || rsl.code != hoPlayer.connectCode)
+					continue;
+				if (!rsl.sittingOut && !rsl.watching)
+					return s;
+				if (fallbackOcc < 0)
+					fallbackOcc = s;
+			}
+			if (fallbackOcc >= 0)
+				return fallbackOcc;
+		}
+
+		if (!hoPlayer.displayName.empty())
+		{
+			int fallbackOcc = -1;
+			for (int s = 0; s < nSlots; ++s)
+			{
+				const auto& rsl = rm.slots[static_cast<size_t>(s)];
+				if (!rsl.occupied || rsl.name != hoPlayer.displayName)
+					continue;
+				if (!rsl.sittingOut && !rsl.watching)
+					return s;
+				if (fallbackOcc < 0)
+					fallbackOcc = s;
+			}
+			if (fallbackOcc >= 0)
+				return fallbackOcc;
+		}
+
+		// Fallback: compact match slot index -> N-th occupied playing (non-sitting-out, non-watching) room slot.
+		if (hoPlayer.slot >= 0)
+		{
+			int activeOrdinal = 0;
+			for (int s = 0; s < nSlots; ++s)
+			{
+				const auto& rsl = rm.slots[static_cast<size_t>(s)];
+				if (rsl.occupied && !rsl.sittingOut && !rsl.watching)
+				{
+					if (activeOrdinal == hoPlayer.slot)
+						return s;
+					++activeOrdinal;
+				}
+			}
+		}
+
+		return (hoPlayer.slot >= 0 && hoPlayer.slot < nSlots) ? hoPlayer.slot : -1;
+	}
+
+	inline int ResolveLocalRoomCssSlot(
+		bool inRoom,
+		const BrawlOnlineCore::RoomSnapshot& rm,
+		int fallbackMatchSlot) noexcept
+	{
+		if (!inRoom)
+			return 0;
+		if (rm.inRoom && rm.localSlot >= 0 && rm.localSlot < 8)
+			return rm.localSlot;
+		if (fallbackMatchSlot >= 0 && fallbackMatchSlot < 8)
+			return fallbackMatchSlot;
+		return 0;
+	}
+
+	// #307: Pure SSOT Smash 4 Wii U color-clash resolution shared by runtime Smash4MatchSetup.cpp
+	// and compiled tests. Retail Smash 4 Teams allows ALL 8 costumes freely (team identity uses
+	// colored outlines/HUD, not Brawl/Melee 2-palette locking); resolve ONLY exact (fighterId,
+	// costumeId) mirror collisions by stepping (cid + 1) % maxCostumes.
+	template <typename CostumeCountFn>
+	inline void ResolveMatchSetupColorClashes(MatchSetup& setup, CostumeCountFn&& resolveCostumeCount) noexcept
+	{
+		for (size_t i = 0; i < setup.players.size(); ++i)
+		{
+			auto& p = setup.players[i];
+			if (!p.active || p.fighterId == 0xFFu)
+				continue;
+			const uint8_t dbCostumes = resolveCostumeCount(p.fighterId);
+			if (p.costumeId >= 0xFFu)
+				p.costumeId = 0u;
+			const uint8_t maxCostumes = std::max<uint8_t>(
+				dbCostumes, static_cast<uint8_t>(std::min<uint32_t>(254u, static_cast<uint32_t>(p.costumeId) + 1u)));
+			for (uint8_t tries = 0u; tries < maxCostumes; ++tries)
+			{
+				bool clash = false;
+				for (size_t j = 0; j < i; ++j)
+				{
+					const auto& o = setup.players[j];
+					if (o.active && o.fighterId == p.fighterId && o.costumeId == p.costumeId)
+					{
+						clash = true;
+						break;
+					}
+				}
+				if (!clash)
+					break;
+				p.costumeId = static_cast<uint8_t>((p.costumeId + 1u) % maxCostumes);
+			}
+		}
+	}
+
+	// #174: Gate S4MS room-rules completion on S4IM receipt whenever Host enabled items (itemFrequency > 0)
+	// so Guests never silently fall back to all-items-ON and desync on dropped S4IM packets.
+	inline constexpr bool EvaluateS4msItemMaskBarrier(
+		bool isHostSlot0,
+		bool expectRoomRules,
+		bool receivedRoomRules,
+		uint8_t syncedItemFrequency,
+		bool receivedItemMask) noexcept
+	{
+		if (isHostSlot0 || !expectRoomRules)
+			return true;
+		if (!receivedRoomRules)
+			return false;
+		if (syncedItemFrequency > 0u && !receivedItemMask)
+			return false;
+		return true;
 	}
 
 	using ForGloryOnline::Hygiene::TryParseGameCubeControllerUuid;

@@ -2736,10 +2736,11 @@ namespace
 				CHECK(qp.handicapMode == 0u && qp.maxHandicapPct == 0u,
 					"Ranked/Unranked/Twos queues still hard-enforce 0% handicap");
 			}
-			CHECK(ClampHandicapIdxForPolicy(30u, r300) == 30u, "Index 30 (300%) passes clamp under 300% policy");
-			CHECK(ClampHandicapIdxForPolicy(35u, r300) == 30u, "Index >30 clamps cleanly to 30");
-			CHECK(ClampHandicapIdxForPolicy(7u, { 2u, 80u }) == 7u && ClampHandicapIdxForPolicy(8u, { 2u, 80u }) == 8u,
-				"Index 7 (70%) and 8 (80%) clamp accurately under 80% policy");
+			CHECK(ClampHandicapIdxForPolicy(12u, r300) == 12u, "Retail index 12 (300%) passes clamp under 300% policy");
+			CHECK(ClampHandicapIdxForPolicy(30u, r300) == 12u, "Out-of-range index >12 clamps cleanly to retail max 12 (300%)");
+			CHECK(ClampHandicapIdxForPolicy(9u, r300) == 9u, "Retail index 9 (125%) passes clamp under 300% policy");
+			CHECK(ClampHandicapIdxForPolicy(7u, { 2u, 80u }) == 7u && ClampHandicapIdxForPolicy(8u, { 2u, 80u }) == 7u,
+				"Retail index 7 (80%) passes and index 8 (100%) clamps to 7 (80%) under 80% policy");
 
 			const uint16_t wirePcts[] = { 0u, 10u, 20u, 30u, 40u, 50u, 60u, 70u, 80u, 100u, 120u, 150u, 180u, 200u, 250u, 300u };
 			for (uint16_t pct : wirePcts)

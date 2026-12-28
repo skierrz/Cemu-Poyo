@@ -871,6 +871,7 @@ namespace Smash4Online::Detail
 	extern bool g_sssStartNeedRelease;
 	extern bool g_sssPrevPlusHeld;
 	extern AnyonePicksCoordinator g_sssAnyonePicksCoord;
+	extern TurnBasedSssDecidedAckState g_sssTurnDecidedAck;
 	extern SeededRandomStagePool g_directRandomStagePool;
 	extern std::string g_directRandomStagePoolKey;
 	extern uint32_t g_s4ssFrameTick;

@@ -2113,7 +2113,6 @@ namespace Smash4Online
 					}
 				}
 
-				bool consumedXY = false;
 				bool consumedHoldZ = false;
 				if (inRoom)
 				{
@@ -2123,11 +2122,9 @@ namespace Smash4Online
 					st.holdZClock.Reset();
 					if (newFrame)
 						(void)tickHoldZDisconnect();
-					const auto activeTeams = (rm.inRoom && !hasOptTeams) ? rm.teamsMode : (hasOptTeams ? optTeams : rm.teamsMode);
-					const bool enforceTeamColors = (activeTeams == BrawlOnlineCore::RoomTeamsMode::Teams ||
-					                                activeTeams == BrawlOnlineCore::RoomTeamsMode::RandomTeams);
-					if (enforceTeamColors && ((hold | trig | release) & (kBtnX | kBtnY)))
-						consumedXY = true;
+					// Smash 4 Wii U Teams allows all 8 costumes freely (#307): never hijack X/Y in Teams rooms.
+					(void)hasOptTeams;
+					(void)optTeams;
 
 					if (newFrame)
 					{
@@ -2176,45 +2173,6 @@ namespace Smash4Online
 									? 2u : 3u;
 								RoomSetTeamColor(static_cast<uint8_t>((rm.slots[rm.localSlot].team + 1u) % teamMod));
 								g_pendingCssSfx.store(1u, std::memory_order_release);
-							}
-						}
-						if (enforceTeamColors && localSlot >= 0 && (edgePress & (kBtnX | kBtnY)))
-						{
-							const uint32_t sb = kVaCssSelectionBlock + static_cast<uint32_t>(localSlot) * kCssSlotStride;
-							const uint8_t fid = ReadU8(sb + 0x18u + 0x02u);
-							if (fid != 0xFFu)
-							{
-								const uint8_t maxC = ResolveFighterCostumeCount(fid);
-								const uint8_t curCid = ReadU8(sb + 0x18u + 0x04u);
-								const uint8_t team = (localSlot < static_cast<int>(rm.slots.size())) ? rm.slots[localSlot].team : 0u;
-								std::vector<uint8_t> shades;
-								for (uint8_t c = 0; c < maxC; ++c)
-								{
-									const uint8_t sc = PickTeamColorCostume(team, c, maxC);
-									if (std::find(shades.begin(), shades.end(), sc) == shades.end())
-										shades.push_back(sc);
-								}
-								if (!shades.empty())
-								{
-									const int delta = (edgePress & kBtnX) ? 1 : -1;
-									int curIdx = 0;
-									for (int i = 0; i < static_cast<int>(shades.size()); ++i)
-										if (shades[i] == curCid) { curIdx = i; break; }
-									const uint8_t nextCid = shades[(curIdx + delta + static_cast<int>(shades.size())) % static_cast<int>(shades.size())];
-									WriteU8(sb + 0x18u + 0x04u, nextCid);
-									WriteU8(sb + 0x18u + 0x08u, nextCid);
-									{
-										std::lock_guard lk(g_mtx);
-										g_localLiveCostumeId = nextCid;
-										g_rememberedCostumeId = nextCid;
-										g_pendingLocalCommit = true;
-										g_pendingLocalCommitSlot = localSlot;
-										g_pendingLocalCommitFid = fid;
-										g_pendingLocalCommitCid = nextCid;
-										g_pendingLocalCommitTeam = team;
-									}
-									g_pendingCssSfx.store(1u, std::memory_order_release);
-								}
 							}
 						}
 						if (edgePress & kBtnPlus)
@@ -2354,13 +2312,6 @@ namespace Smash4Online
 					hold &= ~kBtnZR;
 					trig &= ~kBtnZR;
 					release &= ~kBtnZR;
-					modified = true;
-				}
-				if (consumedXY)
-				{
-					hold &= ~(kBtnX | kBtnY);
-					trig &= ~(kBtnX | kBtnY);
-					release &= ~(kBtnX | kBtnY);
 					modified = true;
 				}
 				if ((hold | trig | release) & kBtnPlus)

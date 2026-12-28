@@ -1362,6 +1362,14 @@ namespace ForGloryOnline::CoreBackend
 			v.struck = g_stage.struck;
 			v.decidedStage = g_stage.decidedStage;
 			v.page = (g_stage.game == 1u) ? g_stage.starters : g_stage.counterpicks;
+			if (g_stage.game > 1u && !g_stage.freePickAllStages)
+			{
+				for (uint8_t om : g_stage.omegaStages)
+				{
+					if (std::find(v.page.begin(), v.page.end(), om) == v.page.end())
+						v.page.push_back(om);
+				}
+			}
 			if (g_stage.stepIdx > 0u || g_stage.bans == 0u)
 				ComputeDsrLockedForSideLocked(g_stage.currentActor, v.dsrLocked);
 			for (uint8_t s : v.page)
@@ -1512,20 +1520,25 @@ namespace ForGloryOnline::CoreBackend
 			for (uint8_t s : r.starters)
 				effStarters.push_back(s);
 		}
-		std::vector<uint16_t> effCounterpicks = counterpicks;
-		if (effCounterpicks.empty())
+		std::vector<uint16_t> effCounterpicks;
+		auto pushUniqueCp = [&](uint16_t sid) {
+			if (std::find(effCounterpicks.begin(), effCounterpicks.end(), sid) == effCounterpicks.end())
+				effCounterpicks.push_back(sid);
+		};
+		for (uint16_t s : effStarters)
+			pushUniqueCp(s);
+		if (!counterpicks.empty())
 		{
-			auto pushUnique = [&](uint16_t sid) {
-				if (std::find(effCounterpicks.begin(), effCounterpicks.end(), sid) == effCounterpicks.end())
-					effCounterpicks.push_back(sid);
-			};
-			for (uint8_t s : r.starters)
-				pushUnique(s);
-			for (uint8_t cp : r.counterpicks)
-				pushUnique(cp);
-			for (uint8_t om : r.omega_stages)
-				pushUnique(om);
+			for (uint16_t cp : counterpicks)
+				pushUniqueCp(cp);
 		}
+		else
+		{
+			for (uint8_t cp : r.counterpicks)
+				pushUniqueCp(cp);
+		}
+		for (uint8_t om : r.omega_stages)
+			pushUniqueCp(om);
 		const std::vector<uint8_t> strikes = !r.strikes.empty()
 			? r.strikes
 			: std::vector<uint8_t>{ 1u, 2u, 1u };
@@ -1632,7 +1645,25 @@ namespace ForGloryOnline::CoreBackend
 		{
 			Detail::g_stage.counterpicks.clear();
 			for (uint16_t s : counterpicks)
-				Detail::g_stage.counterpicks.push_back(static_cast<uint8_t>(s & 0xFFu));
+			{
+				const uint8_t s8 = static_cast<uint8_t>(s & 0xFFu);
+				if (std::find(Detail::g_stage.counterpicks.begin(), Detail::g_stage.counterpicks.end(), s8) ==
+				    Detail::g_stage.counterpicks.end())
+				{
+					Detail::g_stage.counterpicks.push_back(s8);
+				}
+			}
+		}
+		if (!freePickAllStages)
+		{
+			for (uint8_t om : Detail::g_stage.omegaStages)
+			{
+				if (std::find(Detail::g_stage.counterpicks.begin(), Detail::g_stage.counterpicks.end(), om) ==
+				    Detail::g_stage.counterpicks.end())
+				{
+					Detail::g_stage.counterpicks.push_back(om);
+				}
+			}
 		}
 		if (anyonePicks)
 			Detail::g_stage.strikePattern.clear();

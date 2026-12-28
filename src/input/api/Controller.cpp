@@ -69,29 +69,27 @@ void ControllerBase::apply_axis_setting(glm::vec2& axis, const glm::vec2& defaul
 		else
 			axis.y = (axis.y - default_value.y) / (kMaxValue - default_value.y);
 
-		auto len = length(axis);
+		const float len = length(axis);
 		if (len >= setting.deadzone)
 		{
-			axis *= setting.range;
-			len = length(axis);
-
-			// Scaled Radial Dead Zone: stickInput = stickInput.normalized * ((stickInput.magnitude - deadzone) / (1 - deadzone));
-			if (len > 0)
+			// Apply Scaled Radial Dead Zone first, then range scaling, clamped to unit radius.
+			// Scaling before subtracting deadzone caused sign inversion for range < 1.0 near the
+			// deadzone edge and a discontinuous jump at the deadzone edge for range > 1.0 (#165).
+			if (len > 0.0f)
 			{
 				axis = normalize(axis);
-				axis *= ((len - setting.deadzone) / (kMaxValue - setting.deadzone));
-
-				if (length(axis) > 1.0f)
-					axis = normalize(axis);
+				float scaledLen = ((len - setting.deadzone) / (kMaxValue - setting.deadzone)) * setting.range;
+				scaledLen = std::clamp(scaledLen, 0.0f, 1.0f);
+				axis *= scaledLen;
 			}
 
 			if (axis.x != 0 || axis.y != 0)
 			{
 				if (std::abs(axis.x) < ControllerState::kMinAxisValue)
-					axis.x = ControllerState::kMinAxisValue;
+					axis.x = (axis.x < 0.0f) ? -ControllerState::kMinAxisValue : ControllerState::kMinAxisValue;
 
 				if (std::abs(axis.y) < ControllerState::kMinAxisValue)
-					axis.y = ControllerState::kMinAxisValue;
+					axis.y = (axis.y < 0.0f) ? -ControllerState::kMinAxisValue : ControllerState::kMinAxisValue;
 			}
 
 			return;
