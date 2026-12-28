@@ -2739,38 +2739,43 @@ namespace ForGloryOnline::CoreBackend
 						g_storedAssignment, opts, g_storedHandoverPlan, nullptr);
 
 					// Hydrate room identity and slot occupancy on ALL peers (both FFA and Teams)
-					// directly from SM4M MatchFound so Guests transitioning straight from joining
-					// into kMatchFound before RoomReply/RoomRoster never stay stuck at localSlot=-1.
+					// directly from SM4M MatchFound ONLY when localSlot has not yet been populated
+					// by RoomReply/RoomRoster (g_room.localSlot < 0). Already-hydrated rooms
+					// (e.g. 3P/4P rooms with sitting-out players whose match assignment slots are
+					// compacted) MUST preserve their authoritative room slots and host flag (#278/#296).
 					if (g_room.inRoom || g_room.joining)
 					{
 						g_room.inRoom = true;
 						g_room.joining = false;
 						g_room.error = false;
-						const uint8_t clampedPlayers = std::clamp<uint8_t>(
-							g_storedAssignment.num_players, 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
-						if (g_room.maxPlayers < clampedPlayers)
-							g_room.maxPlayers = clampedPlayers;
-						const size_t minSlots = std::max<size_t>(4u, static_cast<size_t>(clampedPlayers));
-						if (g_room.slots.size() < minSlots)
-							g_room.slots.resize(minSlots);
-						if (g_storedAssignment.local_slot < g_room.slots.size())
+						if (g_room.localSlot < 0)
 						{
-							g_room.localSlot = static_cast<int>(g_storedAssignment.local_slot);
-							g_room.hostSlot = 0;
-							g_room.isHost = (g_room.localSlot == g_room.hostSlot);
-							auto& ls = g_room.slots[g_storedAssignment.local_slot];
-							ls.open = true;
-							ls.occupied = true;
-							ls.host = (g_storedAssignment.local_slot == 0u);
-						}
-						for (const auto& peer : g_storedAssignment.peers)
-						{
-							if (peer.slot < g_room.slots.size())
+							const uint8_t clampedPlayers = std::clamp<uint8_t>(
+								g_storedAssignment.num_players, 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
+							if (g_room.maxPlayers < clampedPlayers)
+								g_room.maxPlayers = clampedPlayers;
+							const size_t minSlots = std::max<size_t>(4u, static_cast<size_t>(clampedPlayers));
+							if (g_room.slots.size() < minSlots)
+								g_room.slots.resize(minSlots);
+							if (g_storedAssignment.local_slot < g_room.slots.size())
 							{
-								auto& ps = g_room.slots[peer.slot];
-								ps.open = true;
-								ps.occupied = true;
-								ps.host = (peer.slot == 0u);
+								g_room.localSlot = static_cast<int>(g_storedAssignment.local_slot);
+								g_room.hostSlot = 0;
+								g_room.isHost = (g_room.localSlot == g_room.hostSlot);
+								auto& ls = g_room.slots[g_storedAssignment.local_slot];
+								ls.open = true;
+								ls.occupied = true;
+								ls.host = (g_storedAssignment.local_slot == 0u);
+							}
+							for (const auto& peer : g_storedAssignment.peers)
+							{
+								if (peer.slot < g_room.slots.size())
+								{
+									auto& ps = g_room.slots[peer.slot];
+									ps.open = true;
+									ps.occupied = true;
+									ps.host = (peer.slot == 0u);
+								}
 							}
 						}
 					}

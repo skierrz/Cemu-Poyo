@@ -15587,6 +15587,84 @@ namespace
 			runGuestMatchFoundHydration("req-296-guest-teams", "T2V2", true, 2u);
 			runGuestMatchFoundHydration("req-296-guest-ffa", "F4P4", false, 3u);
 
+			// (iii) Already-hydrated 3P room with sitting-out player (#278 regression guard):
+			//       RoomReply already populated real room localSlot (>= 0), and kMatchFound
+			//       arrives with compacted match assignment slots -> MUST NOT overwrite
+			//       authoritative g_room.localSlot, isHost, or hostSlot!
+			auto runHydratedSitOutPreservation = [&](const char* reqId, const char* code,
+			                                         uint8_t realRoomSlot, uint8_t compactedMatchSlot,
+			                                         uint32_t matchId) {
+				{
+					std::ofstream jr(tmpDir / "join-room.json", std::ios::out | std::ios::binary | std::ios::trunc);
+					jr << R"({"kind":"join","code":")" << code << R"(","maxPlayers":4,"teams":false,"id":")" << reqId << R"("})";
+				}
+				ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+				smash4_online::MmPacket rxJoin{};
+				sockaddr_in guestAddr{};
+				BFG_CHECK(recvMockPkt(rxJoin, guestAddr, 50));
+				BFG_CHECK(rxJoin.type == smash4_online::MmMsgType::kRoomJoin);
+
+				// Hydrate authoritative room slot via RoomReply before kMatchFound.
+				smash4_online::MmPacket rr{};
+				rr.type = smash4_online::MmMsgType::kRoomReply;
+				rr.status = smash4_online::MatchmakingError::kOk;
+				rr.client_id = rxJoin.client_id;
+				rr.room_code = code;
+				rr.local_slot = realRoomSlot;
+				rr.current_players = 3u;
+				rr.max_players = 4u;
+				sendMockPkt(rr, guestAddr);
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+				BrawlOnlineCore::GameAliveBeat();
+
+				const auto preSnap = BrawlOnlineCore::GetRoomSnapshot();
+				BFG_CHECK(preSnap.inRoom && !preSnap.joining);
+				BFG_CHECK(preSnap.localSlot == static_cast<int>(realRoomSlot));
+				BFG_CHECK(!preSnap.isHost && preSnap.hostSlot == 0);
+
+				// kMatchFound arrives with compacted 2-player match slots (0, 1).
+				smash4_online::MmPacket mf{};
+				mf.type = smash4_online::MmMsgType::kMatchFound;
+				mf.status = smash4_online::MatchmakingError::kOk;
+				mf.client_id = rxJoin.client_id;
+				mf.room_code = code;
+				mf.match.match_id = matchId;
+				mf.match.rng_seed = 0x778899AAu;
+				mf.match.session_seed = 0x2780000000000000ull + matchId;
+				mf.match.local_slot = compactedMatchSlot;
+				mf.match.num_players = 2u;
+				mf.match.teams_enabled = false;
+				mf.match.manifest_sha256 = smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256;
+				const uint32_t loopbackBe = smash4_online::parse_ipv4_be("127.0.0.1");
+				smash4_online::MatchedPeerInfo peer{};
+				peer.slot = static_cast<uint8_t>(compactedMatchSlot == 0u ? 1u : 0u);
+				peer.ext_ipv4_be = loopbackBe;
+				peer.ext_port = 46300u;
+				peer.lan_ipv4_be = loopbackBe;
+				peer.lan_port = 46300u;
+				peer.player_tag = "Opponent";
+				mf.match.peers.push_back(peer);
+				sendMockPkt(mf, guestAddr);
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+				BrawlOnlineCore::GameAliveBeat();
+
+				const auto postSnap = BrawlOnlineCore::GetRoomSnapshot();
+				BFG_CHECK(postSnap.inRoom && !postSnap.joining && !postSnap.error);
+				BFG_CHECK(postSnap.localSlot == static_cast<int>(realRoomSlot));
+				BFG_CHECK(!postSnap.isHost);
+				BFG_CHECK(postSnap.hostSlot == 0);
+				BFG_CHECK(postSnap.slots.size() >= 4u);
+				BFG_CHECK(postSnap.slots[0].host);
+				BFG_CHECK(!postSnap.slots[realRoomSlot].host);
+				BrawlOnlineCore::MatchHandover ho{};
+				BFG_CHECK(BrawlOnlineCore::TakeCompletedMatch(ho));
+				BFG_CHECK(ho.localSlot == static_cast<int>(compactedMatchSlot));
+			};
+			// P2 sitting out -> P3 (roomSlot=2) gets compacted match slot 1: must preserve roomSlot=2, isHost=false!
+			runHydratedSitOutPreservation("req-278-sitout-p3", "ST3P", 2u, 1u, 0x27800001u);
+			// Host P1 sitting out -> P2 (roomSlot=1) gets compacted match slot 0: must preserve roomSlot=1, isHost=false!
+			runHydratedSitOutPreservation("req-278-sitout-p2", "ST4P", 1u, 0u, 0x27800002u);
+
 			BrawlOnlineCore::Shutdown();
 			wiiunet::udp::close_sock(mockMm);
 			std::error_code rmEc;
