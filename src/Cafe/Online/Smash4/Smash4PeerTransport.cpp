@@ -1244,23 +1244,27 @@ namespace Smash4Online::Detail
 		// 2. Send 3x spaced S4SS peer-leave + S4DC burst if Stage Select socket is open.
 		SendS4ssPeerLeaveBurst();
 
-		// 3. Send fast UDP kDisconnect burst over active gameplay transport & persistent pre-match relay.
+		// 3. Signal strictly atomic stop on active gameplay rollback transport & close pre-match relay.
 		// NEVER call Rollback::DisengageGameplayMatchRollback() (TCL::Rollback_WaitGpuIdle /
-		// g_cow.Shutdown) or close live gameplay sockets while CafeSystem guest threads and
-		// Latte/Vulkan are still running: doing so from the Win32 GUI thread races
-		// OSSched[core=0] GX2 command submission and triggers VK_ERROR_DEVICE_LOST.
+		// g_cow.Shutdown), SendDisconnectBurst() on a live WiiuNetAdapter, or
+		// DisconnectWiiuNetHandover() while CafeSystem guest threads and Latte/Vulkan are
+		// still running: doing so from the Win32 GUI thread races OSSched[core=0] GX2 command
+		// submission (VK_ERROR_DEVICE_LOST) and unsynchronized m_transport/m_cfg fields.
 		// CafeSystem::Shutdown() joins OSSchedulerEnd() + Latte_Stop() first, then
-		// Rollback::OnTitleStopped() and Rollback::ShutdownAll() perform CoW/net teardown cleanly.
+		// Rollback::OnTitleStopped() sends the gameplay kDisconnect burst + disarms CoW and
+		// Smash4Online::Shutdown() / Rollback::ShutdownAll() tear down sockets cleanly.
 		Rollback::RequestNetStop();
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
 		{
 			ForGloryOnline::CoreBackend::Detail::ClosePersistentPreMatchRelay(/*sendDisconnectBurst=*/true);
-			if (hasActiveOnline && !Rollback::IsActive())
-				ForGloryOnline::CoreBackend::DisconnectWiiuNetHandover();
 		}
 #endif
 		// 4. Notify mm / CoreBackend cleanly before sockets and backend threads shut down.
+		// NEVER call NotifyMatchSessionEnded() here: it clears Detail::g_rankedMatchId (which
+		// would suppress CoreBackend::Shutdown()'s G8.22 unfinished-Ranked window_close
+		// report-leave POST during Stage Striking / Ranked CharPick / inter-game WM_CLOSE)
+		// and reopens a fresh g_sm4mUdp socket right before CoreBackend::Shutdown() tears down.
 		if (BrawlOnlineCore::IsAvailable() && g_coreInited)
 		{
 			if (wasPingCheckActive)
@@ -1270,8 +1274,6 @@ namespace Smash4Online::Detail
 			if (hasActiveOnline || g_inOnlineStageStrike.load(std::memory_order_acquire))
 			{
 				BrawlOnlineCore::StageSetupEnd();
-				if (!Rollback::IsActive())
-					BrawlOnlineCore::NotifyMatchSessionEnded();
 			}
 		}
 

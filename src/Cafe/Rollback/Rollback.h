@@ -111,12 +111,13 @@ namespace Rollback
 	void FillHarnessNetplayStatus(picojson::object& out);
 	void FillHarnessRollbackTimings(picojson::object& out);
 	bool IsTestWaitingStart();
-	// Fast non-blocking stop + UDP kDisconnect burst safe to call from the Win32 GUI thread
-	// while CafeSystem guest threads and Latte/Vulkan are still running.
+	// Strictly atomic stop signal safe to call from the Win32 GUI thread while CafeSystem
+	// guest threads and Latte/Vulkan are still running (zero non-atomic transport access).
 	void RequestNetStop() noexcept;
 	void PrepareShutdownBeforeTitleStop();
 	// Lifecycle hooks called by CafeSystem when launching/stopping a title (strictly AFTER
-	// OSSchedulerEnd() + Latte_Stop() and BEFORE DestroyMemorySpace()).
+	// OSSchedulerEnd() + Latte_Stop() and BEFORE DestroyMemorySpace()). OnTitleStopped()
+	// sends the gameplay kDisconnect burst and disarms CoW with zero live guest threads.
 	void OnTitleStarted() noexcept;
 	void OnTitleStopped() noexcept;
 	void ShutdownAll();

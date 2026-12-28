@@ -1677,16 +1677,17 @@ namespace Rollback
 
 	void RequestNetStop() noexcept
 	{
-		(void)g_net.SendDisconnectBurstOnly();
+		// Strictly atomic stop signal only: never read/write non-atomic m_transport / m_cfg
+		// fields from the GUI thread while OSSched[core=0] is still running.
 		g_net.RequestStop();
 	}
 
 	void PrepareShutdownBeforeTitleStop()
 	{
 		CancelBoundaryWaits();
-		// Signal fast UDP kDisconnect burst + stop flag FIRST so OSSched[core=0] exits any
-		// net stall immediately, WITHOUT calling DisengageGameplayMatchRollback() /
-		// TCL::Rollback_WaitGpuIdle() / g_cow.Shutdown() while guest threads and GPU are live.
+		// Signal strictly atomic stop flag FIRST so OSSched[core=0] exits any net stall
+		// immediately, WITHOUT calling SendDisconnectBurstOnly(), DisengageGameplayMatchRollback(),
+		// TCL::Rollback_WaitGpuIdle(), or g_cow.Shutdown() while guest threads and GPU are live.
 		RequestNetStop();
 		OnlinePlugin::PrepareShutdownBeforeTitleStop();
 	}
@@ -1699,11 +1700,12 @@ namespace Rollback
 
 	void OnTitleStopped() noexcept
 	{
-		// Safe teardown strictly AFTER OSSchedulerEnd() and Latte_Stop() (never calls
-		// TCL::Rollback_WaitGpuIdle() on a live or already-stopped GPU), and BEFORE
-		// DestroyMemorySpace() unmaps guest RAM so CowTracker::Shutdown() restores page
-		// protections and removes its VEH handler cleanly.
+		// Safe teardown strictly AFTER OSSchedulerEnd() and Latte_Stop() (zero live guest
+		// threads, never calls TCL::Rollback_WaitGpuIdle() on a live or stopped GPU), and
+		// BEFORE DestroyMemorySpace() unmaps guest RAM so CowTracker::Shutdown() restores
+		// page protections and removes its VEH handler cleanly.
 		CancelBoundaryWaits();
+		(void)g_net.SendDisconnectBurstOnly();
 		g_net.SetPostMatchStallTimeoutMs(0u);
 		g_net.CancelPreMatchAsync();
 		if (g_audioClockPacer.IsInitialized())

@@ -287,12 +287,9 @@ namespace
 		WMC_CHECK(gameThreadEntered.load(std::memory_order_acquire));
 
 		// Win32 GUI thread WM_CLOSE -> PrepareShutdownBeforeTitleStop():
-		// send fast kDisconnect burst + RequestStop() WITHOUT closing sockets or calling Shutdown().
+		// signal STRICTLY ATOMIC RequestStop() while gameThread is live (zero non-atomic
+		// m_transport / m_cfg reads or socket close from GUI thread).
 		const auto tClose = std::chrono::steady_clock::now();
-		const size_t sent = peerA.SendDisconnectBurst(3u);
-		WMC_CHECK(sent >= 3u);
-		if (sent >= 3u)
-			REACHED("p0_send_disconnect_burst_only");
 		peerA.RequestStop();
 
 		// Simulated OSSchedulerEnd() join must complete quickly with zero crash/race.
@@ -302,6 +299,14 @@ namespace
 		WMC_CHECK(joinMs < 500);
 		if (joinMs < 500)
 			REACHED("p0_game_thread_exited_cleanly");
+
+		// Strictly AFTER gameThread joined (simulating Rollback::OnTitleStopped() after
+		// OSSchedulerEnd() + Latte_Stop()), send the kDisconnect burst cleanly with zero
+		// concurrent guest-thread access to m_transport / m_cfg.
+		const size_t sent = peerA.SendDisconnectBurst(3u);
+		WMC_CHECK(sent >= 3u);
+		if (sent >= 3u)
+			REACHED("p0_send_disconnect_burst_after_stop");
 
 		// Peer B must observe kDisconnect promptly (not wait for 4s timeout!).
 		bool peerBSawDisconnect = false;
@@ -320,7 +325,7 @@ namespace
 		if (peerBSawDisconnect)
 			REACHED("p0_peer_received_kdisconnect");
 
-		// Strictly AFTER gameThread joined, perform socket teardown cleanly.
+		// Perform final socket teardown cleanly.
 		const auto tShut = std::chrono::steady_clock::now();
 		peerA.Shutdown(/*sendDisconnectBurst=*/false);
 		peerB.Shutdown(/*sendDisconnectBurst=*/false);
@@ -328,11 +333,17 @@ namespace
 		REACHED("p0_post_join_transport_shutdown");
 	}
 
-	// Test 2: P0 static structural invariants ensuring SendShutdownDisconnectBurst() and
-	// PrepareShutdownBeforeTitleStop() never call DisengageGameplayMatchRollback /
-	// Rollback_WaitGpuIdle / g_cow.Shutdown while guest threads + GPU are still running,
-	// and CafeSystem::ShutdownTitle() disarms Rollback::OnTitleStopped() after Latte_Stop()
-	// and before DestroyMemorySpace().
+	// Test 2: P0 + P1-A + P1-B static structural invariants ensuring:
+	// - SendShutdownDisconnectBurst() never calls DisengageGameplayMatchRollback,
+	//   Rollback_WaitGpuIdle, g_cow.Shutdown, DisconnectWiiuNetHandover, or
+	//   NotifyMatchSessionEnded (which would clear g_rankedMatchId and drop G8.22
+	//   window-close report-leave on pre-match / Stage Striking / inter-game WM_CLOSE).
+	// - RequestNetStop() and PrepareShutdownBeforeTitleStop() stay strictly atomic
+	//   (never calling SendDisconnectBurstOnly while OSSched[core=0] is live).
+	// - CafeSystem::ShutdownTitle() calls Rollback::OnTitleStopped() strictly after
+	//   OSSchedulerEnd() + Latte_Stop() and before DestroyMemorySpace(), and
+	//   OnTitleStopped() sends SendDisconnectBurstOnly() before CancelPreMatchAsync()
+	//   and g_cow.Shutdown() with zero Rollback_WaitGpuIdle calls.
 	void TestP0StructuralShutdownOrderingInvariants()
 	{
 #if defined(CEMU_REPO_ROOT_DIR)
@@ -344,21 +355,34 @@ namespace
 		WMC_CHECK(burstBody.find("DisengageGameplayMatchRollback") == std::string::npos);
 		WMC_CHECK(burstBody.find("Rollback_WaitGpuIdle") == std::string::npos);
 		WMC_CHECK(burstBody.find("g_cow.Shutdown") == std::string::npos);
+		WMC_CHECK(burstBody.find("DisconnectWiiuNetHandover") == std::string::npos);
+		WMC_CHECK(burstBody.find("NotifyMatchSessionEnded") == std::string::npos);
 		WMC_CHECK(burstBody.find("Rollback::RequestNetStop()") != std::string::npos);
-		WMC_CHECK(burstBody.find("!Rollback::IsActive()") != std::string::npos);
 
 		const std::string rollbackCode = StripComments(ReadWholeFile(root / "src/Cafe/Rollback/Rollback.cpp"));
+		const std::string reqNetStopBody = SliceFunctionBody(rollbackCode, "void RequestNetStop()");
+		WMC_CHECK(!reqNetStopBody.empty());
+		WMC_CHECK(reqNetStopBody.find("g_net.RequestStop()") != std::string::npos);
+		WMC_CHECK(reqNetStopBody.find("SendDisconnectBurstOnly") == std::string::npos);
+
 		const std::string prepBody = SliceFunctionBody(rollbackCode, "void PrepareShutdownBeforeTitleStop()");
 		WMC_CHECK(!prepBody.empty());
 		WMC_CHECK(prepBody.find("CancelBoundaryWaits()") != std::string::npos);
 		WMC_CHECK(prepBody.find("RequestNetStop()") != std::string::npos);
+		WMC_CHECK(prepBody.find("SendDisconnectBurstOnly") == std::string::npos);
 		WMC_CHECK(prepBody.find("DisengageGameplayMatchRollback") == std::string::npos);
 		WMC_CHECK(prepBody.find("Rollback_WaitGpuIdle") == std::string::npos);
 		WMC_CHECK(prepBody.find("g_cow.Shutdown") == std::string::npos);
 
 		const std::string stoppedBody = SliceFunctionBody(rollbackCode, "void OnTitleStopped()");
 		WMC_CHECK(!stoppedBody.empty());
-		WMC_CHECK(stoppedBody.find("g_cow.Shutdown()") != std::string::npos);
+		const size_t posBurst = stoppedBody.find("g_net.SendDisconnectBurstOnly()");
+		const size_t posCancelAsync = stoppedBody.find("g_net.CancelPreMatchAsync()");
+		const size_t posCowShut = stoppedBody.find("g_cow.Shutdown()");
+		WMC_CHECK(posBurst != std::string::npos);
+		WMC_CHECK(posCancelAsync != std::string::npos);
+		WMC_CHECK(posCowShut != std::string::npos);
+		WMC_CHECK(posBurst < posCancelAsync && posCancelAsync < posCowShut);
 		WMC_CHECK(stoppedBody.find("PPCTimer_syncFromVirtualCycles") != std::string::npos);
 		WMC_CHECK(stoppedBody.find("Rollback_WaitGpuIdle") == std::string::npos);
 
@@ -671,6 +695,137 @@ namespace
 		std::filesystem::remove_all(tmpDir, ec);
 #endif
 	}
+
+	// Test 7: P1-A (G8.22) WM_CLOSE during Ranked Stage Striking / pre-match CharPick
+	// (!Rollback::IsActive()) MUST preserve Detail::g_rankedMatchId through
+	// StageSetupEnd() so CoreBackend::Shutdown() -> EnqueueRankedWindowCloseLeaveIfActiveLocked()
+	// flushes POST /v1/ranked/report-leave with cause="window_close".
+	void TestP1ARankedPreMatchWindowClosePreservesReportLeave()
+	{
+#if defined(_WIN32)
+		const std::filesystem::path tmpDir =
+			std::filesystem::temp_directory_path() / "cemu_wmclose_ranked_leave_test";
+		std::error_code ec;
+		std::filesystem::remove_all(tmpDir, ec);
+		std::filesystem::create_directories(tmpDir, ec);
+
+		// Write minimal user.json so CoreBackend has uid/playKey for report-leave.
+		{
+			std::ofstream ofs(tmpDir / "user.json", std::ios::binary);
+			ofs << "{\"uid\":\"11111111-2222-3333-4444-555555555555\","
+			       "\"playKey\":\"0123456789abcdef0123456789abcdef\","
+			       "\"displayName\":\"Tester\",\"connectCode\":\"TEST#1234\"}";
+		}
+
+		uint16_t httpPort = 0u;
+		SOCKET ls = BindLoopbackListener(httpPort);
+		WMC_CHECK(ls != INVALID_SOCKET && httpPort != 0u);
+		if (ls == INVALID_SOCKET)
+		{
+			std::filesystem::remove_all(tmpDir, ec);
+			return;
+		}
+
+		std::atomic<bool> stopSrv{ false };
+		std::mutex capMtx;
+		std::string capturedReportLeaveReq;
+
+		std::thread httpSrv([&] {
+			while (!stopSrv.load(std::memory_order_acquire))
+			{
+				fd_set rfds;
+				FD_ZERO(&rfds);
+				FD_SET(ls, &rfds);
+				timeval tv{ 0, 25'000 };
+				if (::select(static_cast<int>(ls) + 1, &rfds, nullptr, nullptr, &tv) <= 0)
+					continue;
+				SOCKET c = ::accept(ls, nullptr, nullptr);
+				if (c == INVALID_SOCKET)
+					continue;
+				const DWORD rcvMs = 200u;
+				::setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcvMs), sizeof(rcvMs));
+				std::string req;
+				char buf[2048]{};
+				for (int i = 0; i < 8; ++i)
+				{
+					const int n = ::recv(c, buf, sizeof(buf), 0);
+					if (n <= 0)
+						break;
+					req.append(buf, static_cast<size_t>(n));
+					if (req.find("\r\n\r\n") != std::string::npos)
+					{
+						// Check if full Content-Length body has arrived.
+						const size_t hdrEnd = req.find("\r\n\r\n");
+						const size_t clPos = req.find("Content-Length:");
+						if (clPos == std::string::npos || clPos > hdrEnd)
+							break;
+						const size_t wantLen = static_cast<size_t>(std::strtoull(req.c_str() + clPos + 15, nullptr, 10));
+						if (req.size() >= hdrEnd + 4u + wantLen)
+							break;
+					}
+				}
+				if (req.find("/v1/ranked/report-leave") != std::string::npos)
+				{
+					std::lock_guard lk(capMtx);
+					capturedReportLeaveReq = req;
+				}
+				const std::string body = "{\"ok\":true,\"status\":\"ABANDONED\"}";
+				const std::string resp =
+					"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+					std::to_string(body.size()) + "\r\n\r\n" + body;
+				(void)::send(c, resp.data(), static_cast<int>(resp.size()), 0);
+				::closesocket(c);
+			}
+			::closesocket(ls);
+		});
+
+		_putenv_s("FORGLORY_DISABLE_CHAT", "1");
+		const std::string baseUrl = "http://127.0.0.1:" + std::to_string(httpPort);
+		ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43122u, baseUrl);
+
+		BrawlOnlineCore::MatchHandover ho{};
+		ho.matchId = "wmclose-ranked-sss-001";
+		ho.mode = BrawlOnlineCore::SearchMode::Ranked;
+		ho.localSlot = 0;
+		ForGloryOnline::CoreBackend::RankedOnSessionStart(ho);
+		ForGloryOnline::CoreBackend::RankedOnStageSelect();
+
+		// Simulate pre-match / Stage Striking WM_CLOSE: SendShutdownDisconnectBurst()
+		// runs StageSetupEnd() (and MUST NOT call NotifyMatchSessionEnded()), preserving
+		// g_rankedMatchId so CoreBackend::Shutdown() sends POST /v1/ranked/report-leave.
+		ForGloryOnline::CoreBackend::StageSetupEnd();
+		{
+			std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
+			WMC_CHECK(ForGloryOnline::CoreBackend::Detail::g_rankedMatchId == "wmclose-ranked-sss-001");
+			WMC_CHECK(!ForGloryOnline::CoreBackend::Detail::g_rankedAbortReported);
+		}
+
+		const auto tShut = std::chrono::steady_clock::now();
+		ForGloryOnline::CoreBackend::Shutdown();
+		const int64_t shutMs = ElapsedMs(tShut);
+		WMC_CHECK(shutMs < 1000);
+
+		stopSrv.store(true, std::memory_order_release);
+		httpSrv.join();
+		_putenv_s("FORGLORY_DISABLE_CHAT", "");
+		std::filesystem::remove_all(tmpDir, ec);
+
+		std::string reqCopy;
+		{
+			std::lock_guard lk(capMtx);
+			reqCopy = capturedReportLeaveReq;
+		}
+		WMC_CHECK(reqCopy.find("POST /v1/ranked/report-leave") != std::string::npos);
+		WMC_CHECK(reqCopy.find("\"matchId\":\"wmclose-ranked-sss-001\"") != std::string::npos);
+		WMC_CHECK(reqCopy.find("\"cause\":\"window_close\"") != std::string::npos);
+		WMC_CHECK(reqCopy.find("\"beforeStageSelect\":false") != std::string::npos);
+		if (reqCopy.find("\"matchId\":\"wmclose-ranked-sss-001\"") != std::string::npos &&
+		    reqCopy.find("\"cause\":\"window_close\"") != std::string::npos)
+		{
+			REACHED("p1a_ranked_window_close_report_leave_sent");
+		}
+#endif
+	}
 } // namespace
 
 int main()
@@ -686,9 +841,10 @@ int main()
 	TestP1HarnessShutdownCancelsBlockingRpc();
 	TestP1StopHttpWorkerAbortsStalledBackgroundGet();
 	TestP1ChatClientShutdownAbortsStalledOutboxPost();
+	TestP1ARankedPreMatchWindowClosePreservesReportLeave();
 
 	// Verify deep reachability counters so no branch silently skipped.
-	WMC_CHECK(ReachedCount("p0_send_disconnect_burst_only") >= 1u);
+	WMC_CHECK(ReachedCount("p0_send_disconnect_burst_after_stop") >= 1u);
 	WMC_CHECK(ReachedCount("p0_game_thread_exited_cleanly") >= 1u);
 	WMC_CHECK(ReachedCount("p0_peer_received_kdisconnect") >= 1u);
 	WMC_CHECK(ReachedCount("p0_post_join_transport_shutdown") >= 1u);
@@ -700,6 +856,7 @@ int main()
 	WMC_CHECK(ReachedCount("p1_harness_blocking_rpc_canceled") >= 1u);
 	WMC_CHECK(ReachedCount("p1_http_worker_stalled_get_aborted_fast") >= 1u);
 	WMC_CHECK(ReachedCount("p1_chat_client_stalled_outbox_and_stream_shutdown_fast") >= 1u);
+	WMC_CHECK(ReachedCount("p1a_ranked_window_close_report_leave_sent") >= 1u);
 #endif
 
 #if defined(_WIN32)

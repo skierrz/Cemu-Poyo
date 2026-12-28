@@ -17,7 +17,7 @@
 #include <cerrno>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -240,6 +240,24 @@ namespace RollbackHarness
 			return true;
 		}
 
+		static int WaitReadableMs(SocketHandle sock, int timeoutMs) noexcept
+		{
+#if defined(_WIN32)
+			fd_set rfds;
+			FD_ZERO(&rfds);
+			FD_SET(sock, &rfds);
+			timeval tv{};
+			tv.tv_sec = timeoutMs / 1000;
+			tv.tv_usec = (timeoutMs % 1000) * 1000;
+			return ::select(static_cast<int>(sock) + 1, &rfds, nullptr, nullptr, &tv);
+#else
+			pollfd pfd{};
+			pfd.fd = sock;
+			pfd.events = POLLIN;
+			return ::poll(&pfd, 1, timeoutMs);
+#endif
+		}
+
 		void HandleClient(SocketHandle client)
 		{
 			if (!m_running.load(std::memory_order_acquire))
@@ -255,13 +273,7 @@ namespace RollbackHarness
 
 			while (m_running.load(std::memory_order_acquire))
 			{
-				fd_set rfds;
-				FD_ZERO(&rfds);
-				FD_SET(client, &rfds);
-				timeval tv{};
-				tv.tv_sec = 0;
-				tv.tv_usec = 50'000;
-				const int ready = ::select(static_cast<int>(client) + 1, &rfds, nullptr, nullptr, &tv);
+				const int ready = WaitReadableMs(client, 50);
 				if (ready == 0)
 					continue;
 				if (ready < 0)
@@ -344,13 +356,7 @@ namespace RollbackHarness
 
 			while (m_running.load(std::memory_order_acquire))
 			{
-				fd_set rfds;
-				FD_ZERO(&rfds);
-				FD_SET(ls, &rfds);
-				timeval tv{};
-				tv.tv_sec = 0;
-				tv.tv_usec = 50'000;
-				const int ready = ::select(static_cast<int>(ls) + 1, &rfds, nullptr, nullptr, &tv);
+				const int ready = WaitReadableMs(ls, 50);
 				if (ready <= 0)
 					continue;
 				if (!m_running.load(std::memory_order_acquire))
