@@ -135,7 +135,7 @@ namespace Online
 				::setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only));
 				sockaddr_in6 bindAddr6{};
 				bindAddr6.sin6_family = AF_INET6;
-				bindAddr6.sin6_addr = in6addr_any;
+				bindAddr6.sin6_addr = bindLoopback ? in6addr_loopback : in6addr_any;
 				bindAddr6.sin6_port = htons(localPort);
 				if (::bind(sock, reinterpret_cast<const sockaddr*>(&bindAddr6), sizeof(bindAddr6)) == 0)
 				{

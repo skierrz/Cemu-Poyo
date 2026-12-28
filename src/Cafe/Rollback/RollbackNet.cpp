@@ -685,7 +685,7 @@ namespace Rollback
 				::setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only));
 				sockaddr_in6 localAddr6{};
 				localAddr6.sin6_family = AF_INET6;
-				localAddr6.sin6_addr = in6addr_any;
+				localAddr6.sin6_addr = bindLoopback ? in6addr_loopback : in6addr_any;
 				localAddr6.sin6_port = htons(static_cast<uint16_t>(m_localPort));
 				if (::bind(s, reinterpret_cast<sockaddr*>(&localAddr6), sizeof(localAddr6)) == 0)
 				{

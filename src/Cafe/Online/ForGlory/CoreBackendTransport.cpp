@@ -1246,9 +1246,10 @@ namespace ForGloryOnline::CoreBackend
 							wiiunet::udp::UdpSock punchSock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 							if (punchSock != wiiunet::udp::kBadSock)
 							{
+								const bool useLoopbackBind = ParseEnvBool4Glory("LOOPBACK_BIND", false);
 								sockaddr_in bindAddr{};
 								bindAddr.sin_family = AF_INET;
-								bindAddr.sin_addr.s_addr = htonl(INADDR_ANY);
+								bindAddr.sin_addr.s_addr = htonl(useLoopbackBind ? INADDR_LOOPBACK : INADDR_ANY);
 								bindAddr.sin_port = htons(cfgCopy.listenPort);
 								if (::bind(punchSock, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0)
 								{

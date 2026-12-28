@@ -425,6 +425,7 @@ if(CEMU_BUILD_TESTS AND WIN32)
 			set_property(TARGET CemuForGloryPluginTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 		endif()
 		add_test(NAME CemuForGloryPlugin COMMAND CemuForGloryPluginTest)
+		set_tests_properties(CemuForGloryPlugin PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
 	endif()
 endif()
 
@@ -505,6 +506,7 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		set_property(TARGET CemuBellaForGloryIntegrationTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuBellaForGloryIntegration COMMAND CemuBellaForGloryIntegrationTest)
+	set_tests_properties(CemuBellaForGloryIntegration PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
 
 	add_executable(CemuRollbackHighRttRegressionTest
 		tests/rollback_high_rtt_regression_test.cpp
@@ -524,6 +526,7 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		set_property(TARGET CemuRollbackHighRttRegressionTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuRollbackHighRttRegression COMMAND CemuRollbackHighRttRegressionTest)
+	set_tests_properties(CemuRollbackHighRttRegression PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
 
 	add_executable(CemuForGloryChatUiTest
 		tests/forglory_online_chat_ui_test.cpp
@@ -567,6 +570,7 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		set_property(TARGET CemuForGloryChatCryptoTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuForGloryChatCrypto COMMAND CemuForGloryChatCryptoTest)
+	set_tests_properties(CemuForGloryChatCrypto PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
 
 	add_executable(CemuNatTraversalWiringTest
 		tests/nat_traversal_wiring_test.cpp
@@ -592,6 +596,7 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		set_property(TARGET CemuNatTraversalWiringTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuNatTraversalWiring COMMAND CemuNatTraversalWiringTest)
+	set_tests_properties(CemuNatTraversalWiring PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
 
 	add_executable(CemuNatPunchSimTest
 		tests/nat_punch_sim_test.cpp
@@ -617,6 +622,7 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		set_property(TARGET CemuNatPunchSimTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuNatPunchSim COMMAND CemuNatPunchSimTest)
+	set_tests_properties(CemuNatPunchSim PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
 
 	add_executable(CemuRollbackSev0RegressionTest
 		tests/rollback_sev0_regression_test.cpp
@@ -642,6 +648,7 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		set_property(TARGET CemuRollbackSev0RegressionTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuRollbackSev0Regression COMMAND CemuRollbackSev0RegressionTest)
+	set_tests_properties(CemuRollbackSev0Regression PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
 
 	add_executable(CemuWmCloseShutdownRegressionTest
 		tests/wmclose_shutdown_regression_test.cpp
@@ -670,6 +677,7 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		set_property(TARGET CemuWmCloseShutdownRegressionTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuWmCloseShutdownRegression COMMAND CemuWmCloseShutdownRegressionTest)
+	set_tests_properties(CemuWmCloseShutdownRegression PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
 
 	add_executable(CemuVctrlAndControlsRegressionTest
 		tests/vctrl_and_controls_regression_test.cpp
