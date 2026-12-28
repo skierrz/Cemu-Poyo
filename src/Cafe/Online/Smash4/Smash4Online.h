@@ -2664,6 +2664,23 @@ namespace Smash4Online
 		return expectedPeerMask != 0u && ((lockedPeerMask & expectedPeerMask) == expectedPeerMask);
 	}
 
+	// Selects the authoritative peer Mii source for a remote slot in S4CP (#296):
+	// In 3P/4P Rooms (playerCount > 2), NEVER fall back to legacy 2P singleton legacy2pMii
+	// when slotMii is absent - otherwise Slot 2 would inherit Slot 1's Mii FFL/outfit/specials
+	// and exit Mii grace wait before Slot 2's own S4MP packet arrives.
+	inline const PlayerSetup* ResolveS4cpPeerMiiSource(
+		size_t playerCount,
+		bool useSlot,
+		const PlayerSetup& slotMii,
+		const PlayerSetup& legacy2pMii) noexcept
+	{
+		if (useSlot && slotMii.hasMii)
+			return &slotMii;
+		if (playerCount <= 2u && legacy2pMii.hasMii)
+			return &legacy2pMii;
+		return nullptr;
+	}
+
 	// Room S4CP pre-lock policy: when entering S4CP because the remote peer started without a
 	// locked pick (needRoomCharPick=true), an already-locked local peer (localNeedsRoomCharPick=false)
 	// enters pre-locked so both peers advance to Stage Select as soon as the unlocked peer locks.

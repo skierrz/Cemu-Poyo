@@ -1937,7 +1937,7 @@ namespace Smash4Online::Detail
 											dstMii.customSpecials[i] = (mrx.specials[i] <= 2u) ? mrx.specials[i] : 0u;
 									};
 									populateMii(g_charPickPeerSlots[mrx.slot].mii);
-									if (g_charPickHandover.players.size() <= 2u || !g_charPickPeerMii.hasMii)
+									if (g_charPickHandover.players.size() <= 2u)
 										populateMii(g_charPickPeerMii);
 								}
 							}
@@ -2276,16 +2276,18 @@ namespace Smash4Online::Detail
 						if (p.isLocal || p.isBot || p.slot < 0 || p.slot >= 8)
 							continue;
 						const auto& ps = g_charPickPeerSlots[p.slot];
-						const uint8_t fid = (ps.fighterId != 0xFFu)
+						const bool useSlot = (ps.fighterId != 0xFFu);
+						const uint8_t fid = useSlot
 							? ps.fighterId
 							: ((g_charPickHandover.players.size() <= 2u) ? g_charPickPeerFighter : 0xFFu);
-						const PlayerSetup& miiSrc = ps.mii.hasMii ? ps.mii : g_charPickPeerMii;
+						const PlayerSetup* miiSrc = ResolveS4cpPeerMiiSource(
+							g_charPickHandover.players.size(), useSlot, ps.mii, g_charPickPeerMii);
 						if (fid >= 1u && fid <= 3u &&
-						    !(miiSrc.hasMii && miiSrc.miiClass == static_cast<uint8_t>(fid - 1u)))
+						    !(miiSrc && miiSrc->hasMii && miiSrc->miiClass == static_cast<uint8_t>(fid - 1u)))
 						{
 							missingMiiFid = fid;
-							missingHasMii = miiSrc.hasMii;
-							missingMiiClass = miiSrc.miiClass;
+							missingHasMii = (miiSrc != nullptr && miiSrc->hasMii);
+							missingMiiClass = (miiSrc != nullptr) ? miiSrc->miiClass : 0u;
 							break;
 						}
 					}
@@ -2375,19 +2377,20 @@ namespace Smash4Online::Detail
 						? (useSlot ? pSlot.keyConfig : g_charPickPeerKeyConfig)
 						: std::array<uint8_t, 60>{};
 					pdst.nametag = useSlot ? pSlot.nametag : g_charPickPeerNametag;
-					const PlayerSetup& miiSrc = (useSlot && pSlot.mii.hasMii) ? pSlot.mii : g_charPickPeerMii;
-					if (IsMiiUiFighter(pdst.fighterId) && miiSrc.hasMii &&
-					    miiSrc.miiClass == static_cast<uint8_t>(pdst.fighterId - 1u))
+					const PlayerSetup* miiSrc = ResolveS4cpPeerMiiSource(
+						ho.players.size(), useSlot, pSlot.mii, g_charPickPeerMii);
+					if (IsMiiUiFighter(pdst.fighterId) && miiSrc && miiSrc->hasMii &&
+					    miiSrc->miiClass == static_cast<uint8_t>(pdst.fighterId - 1u))
 					{
 						pdst.hasMii = true;
-						pdst.miiClass = miiSrc.miiClass;
-						pdst.miiVoice = miiSrc.miiVoice;
-						pdst.miiHatId = miiSrc.miiHatId;
-						pdst.miiOutfitId = miiSrc.miiOutfitId;
-						pdst.miiFavColor = miiSrc.miiFavColor;
-						pdst.miiCustomSize = miiSrc.miiCustomSize;
-						pdst.miiStoreData = miiSrc.miiStoreData;
-						pdst.customSpecials = miiSrc.customSpecials;
+						pdst.miiClass = miiSrc->miiClass;
+						pdst.miiVoice = miiSrc->miiVoice;
+						pdst.miiHatId = miiSrc->miiHatId;
+						pdst.miiOutfitId = miiSrc->miiOutfitId;
+						pdst.miiFavColor = miiSrc->miiFavColor;
+						pdst.miiCustomSize = miiSrc->miiCustomSize;
+						pdst.miiStoreData = miiSrc->miiStoreData;
+						pdst.customSpecials = miiSrc->customSpecials;
 					}
 					else
 					{

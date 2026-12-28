@@ -30,6 +30,7 @@ namespace fs = std::filesystem;
 #include "Cafe/Online/Smash4/Smash4CssChromePlan.h"
 #include "Cafe/Online/Smash4/Smash4Online.h"
 #include "Cafe/Online/Smash4/Smash4Persistence.h"
+#include "Cafe/Online/Smash4/Smash4StockNutDecoder.h"
 #include "Cafe/Rollback/Rollback.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
 #include "Cafe/Rollback/RollbackNet.h"
@@ -14730,6 +14731,31 @@ namespace
 			BFG_CHECK(!Smash4Online::AreAllExpectedS4cpPeersLocked(kExpected4p, static_cast<uint8_t>((1u << 1u) | (1u << 2u))));
 			BFG_CHECK(Smash4Online::AreAllExpectedS4cpPeersLocked(kExpected4p, kExpected4p));
 			BFG_CHECK(!Smash4Online::AreAllExpectedS4cpPeersLocked(0u, 0u));
+
+			// 4P Mii Fighter cross-slot isolation (#296 P1-A):
+			// Slot 1 has received Mii Brawler S4MP (also mirrored into legacy 2P scalar),
+			// while Slot 2 locked Mii Brawler but has NOT received its own S4MP yet:
+			// Slot 2 MUST NOT inherit Slot 1's Mii and MUST stay in Mii grace wait!
+			Smash4Online::PlayerSetup slot1Mii{};
+			slot1Mii.hasMii = true;
+			slot1Mii.miiClass = 0u;
+			slot1Mii.miiHatId = 7u;
+			Smash4Online::PlayerSetup slot2EmptyMii{};
+			const Smash4Online::PlayerSetup* s1Src = Smash4Online::ResolveS4cpPeerMiiSource(
+				/*playerCount=*/4u, /*useSlot=*/true, slot1Mii, slot1Mii);
+			const Smash4Online::PlayerSetup* s2Src = Smash4Online::ResolveS4cpPeerMiiSource(
+				/*playerCount=*/4u, /*useSlot=*/true, slot2EmptyMii, slot1Mii);
+			BFG_CHECK(s1Src == &slot1Mii);
+			BFG_CHECK(s2Src == nullptr); // MUST NOT fall back to slot1Mii in 4P!
+			BFG_CHECK(Smash4Online::ShouldWaitForS4cpPeerMii(
+				/*peerLocked=*/true, /*peerFighterId=*/1u,
+				/*peerHasMii=*/(s2Src != nullptr && s2Src->hasMii),
+				/*peerMiiClass=*/(s2Src != nullptr ? s2Src->miiClass : 0u),
+				/*waitedMs=*/100u));
+			// In 2P mode, legacy 2P fallback remains intact when per-slot Mii is absent.
+			const Smash4Online::PlayerSetup* legacy2pSrc = Smash4Online::ResolveS4cpPeerMiiSource(
+				/*playerCount=*/2u, /*useSlot=*/false, slot2EmptyMii, slot1Mii);
+			BFG_CHECK(legacy2pSrc == &slot1Mii);
 		}
 
 		// ---- 2. #278/#280: PreMatchConnectState::Canceled fail-closed gate & stale NAT opener refresh ----
@@ -14822,6 +14848,107 @@ namespace
 				"C:/Temp/custom-cache/", "C:/Users/tester/4Glory/online", "");
 			BFG_CHECK(p4.filename() == "stocks");
 			BFG_CHECK(p4.parent_path().filename() == "custom-cache");
+
+			// (4b) #285 P1-B: Malformed NTWU GX2 TM4 with huge pitch (uint32 wraparound attempt)
+			//      MUST return false cleanly with zero heap OOB read!
+			{
+				auto putBe16 = [](std::vector<uint8_t>& b, size_t off, uint16_t v) {
+					b[off + 0u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+					b[off + 1u] = static_cast<uint8_t>(v & 0xFFu);
+				};
+				auto putBe32 = [](std::vector<uint8_t>& b, size_t off, uint32_t v) {
+					b[off + 0u] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+					b[off + 1u] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+					b[off + 2u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+					b[off + 3u] = static_cast<uint8_t>(v & 0xFFu);
+				};
+				// Build 64x64 BC3 NTWU (tileMode=4) with hostile pitch=0x10000000u (would wrap uint32 addr+bsize!)
+				std::vector<uint8_t> badNtwu(0x100u + 4096u, 0u);
+				std::memcpy(badNtwu.data(), "NTWU", 4);
+				putBe16(badNtwu, 6u, 1u);
+				putBe32(badNtwu, 0x18u, 4096u); // dataSize
+				putBe16(badNtwu, 0x22u, 2u);    // BC3
+				putBe16(badNtwu, 0x24u, 64u);
+				putBe16(badNtwu, 0x26u, 64u);
+				putBe32(badNtwu, 0x30u, 0xF0u); // dataOff = 0x100
+				putBe32(badNtwu, 0x38u, 0x60u); // gx2Off = 0x70
+				const size_t gx2 = 0x70u;
+				putBe32(badNtwu, gx2 + 0x04u, 64u);
+				putBe32(badNtwu, gx2 + 0x08u, 64u);
+				putBe32(badNtwu, gx2 + 0x14u, 0x33u); // BC3
+				putBe32(badNtwu, gx2 + 0x20u, 4096u); // imgSize
+				putBe32(badNtwu, gx2 + 0x30u, 4u);    // tileMode=4
+				putBe32(badNtwu, gx2 + 0x34u, 0u);
+				putBe32(badNtwu, gx2 + 0x3Cu, 0x10000000u); // hostile pitch > 4096
+				uint32_t dw = 0u, dh = 0u;
+				std::vector<uint8_t> drgba;
+				BFG_CHECK(!Smash4Theme::StockCodec::DecodeStockNutRgba(
+					badNtwu.data(), badNtwu.size(), dw, dh, drgba));
+
+				// Valid linear RGBA8 4x4 NTWU decodes exact pixels and encodes a valid PNG.
+				std::vector<uint8_t> goodNtwu(0x100u + 64u, 0u);
+				std::memcpy(goodNtwu.data(), "NTWU", 4);
+				putBe16(goodNtwu, 6u, 1u);
+				putBe32(goodNtwu, 0x18u, 64u);
+				putBe16(goodNtwu, 0x22u, 14u);
+				putBe16(goodNtwu, 0x24u, 4u);
+				putBe16(goodNtwu, 0x26u, 4u);
+				putBe32(goodNtwu, 0x30u, 0xF0u);
+				putBe32(goodNtwu, 0x38u, 0x60u);
+				putBe32(goodNtwu, gx2 + 0x04u, 4u);
+				putBe32(goodNtwu, gx2 + 0x08u, 4u);
+				putBe32(goodNtwu, gx2 + 0x14u, 0x1Au); // RGBA8
+				putBe32(goodNtwu, gx2 + 0x20u, 64u);
+				putBe32(goodNtwu, gx2 + 0x30u, 0u); // linear
+				putBe32(goodNtwu, gx2 + 0x3Cu, 4u);
+				goodNtwu[0x100u + 0u] = 0xDEu;
+				goodNtwu[0x100u + 1u] = 0xADu;
+				goodNtwu[0x100u + 2u] = 0xBEu;
+				goodNtwu[0x100u + 3u] = 0xEFu;
+				BFG_CHECK(Smash4Theme::StockCodec::DecodeStockNutRgba(
+					goodNtwu.data(), goodNtwu.size(), dw, dh, drgba));
+				BFG_CHECK(dw == 4u && dh == 4u && drgba.size() == 64u);
+				BFG_CHECK(drgba[0] == 0xDEu && drgba[1] == 0xADu && drgba[2] == 0xBEu && drgba[3] == 0xEFu);
+				std::vector<uint8_t> pngOut;
+				BFG_CHECK(Smash4Theme::StockCodec::EncodePngRgba(dw, dh, drgba.data(), drgba.size(), pngOut));
+				BFG_CHECK(pngOut.size() >= 32u && pngOut[0] == 137u && pngOut[1] == 'P' && pngOut[2] == 'N' && pngOut[3] == 'G');
+			}
+
+			// (4c) #285 P1-C: >4 MiB zlib decompression bomb MUST be rejected inside InflateZlibBounded
+			//      and DecodeStockNutRgba with zero unbounded allocation / crash!
+			{
+				const std::vector<uint8_t> bombPlain(5u * 1024u * 1024u, 0x00u); // 5 MiB zeros (> 4 MiB cap)
+				uLongf zLen = compressBound(static_cast<uLong>(bombPlain.size()));
+				std::vector<uint8_t> bombZlib(static_cast<size_t>(zLen));
+				BFG_CHECK(compress2(bombZlib.data(), &zLen, bombPlain.data(),
+				                    static_cast<uLong>(bombPlain.size()), 9) == Z_OK);
+				bombZlib.resize(static_cast<size_t>(zLen));
+				BFG_CHECK(bombZlib.size() < 32768u); // tiny compressed bomb
+
+				std::vector<uint8_t> inflated;
+				BFG_CHECK(!Smash4Theme::StockCodec::InflateZlibBounded(
+					bombZlib.data(), bombZlib.size(), 0u,
+					Smash4Theme::StockCodec::kMaxStockNutBytes, inflated));
+				BFG_CHECK(inflated.empty());
+
+				uint32_t dw = 0u, dh = 0u;
+				std::vector<uint8_t> drgba;
+				BFG_CHECK(!Smash4Theme::StockCodec::DecodeStockNutRgba(
+					bombZlib.data(), bombZlib.size(), dw, dh, drgba));
+
+				// Exact-cap stream (== 4096B with cap=4096B) MUST succeed, while 4097B MUST fail!
+				const std::vector<uint8_t> exactPlain(4096u, 0x5Au);
+				uLongf exLen = compressBound(static_cast<uLong>(exactPlain.size()));
+				std::vector<uint8_t> exactZlib(static_cast<size_t>(exLen));
+				BFG_CHECK(compress2(exactZlib.data(), &exLen, exactPlain.data(),
+				                    static_cast<uLong>(exactPlain.size()), 6) == Z_OK);
+				exactZlib.resize(static_cast<size_t>(exLen));
+				BFG_CHECK(Smash4Theme::StockCodec::InflateZlibBounded(
+					exactZlib.data(), exactZlib.size(), 0u, 4096u, inflated));
+				BFG_CHECK(inflated.size() == 4096u && inflated[0] == 0x5Au && inflated[4095] == 0x5Au);
+				BFG_CHECK(!Smash4Theme::StockCodec::InflateZlibBounded(
+					exactZlib.data(), exactZlib.size(), 0u, 4095u, inflated));
+			}
 		}
 
 		std::printf("  [PASS] Suite 64: v0.3.22 Wave 2 4P Room S4CP, PreMatch Cancel/NAT Refresh, Empty VPAD & Stock Cache\n");
