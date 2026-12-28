@@ -2550,6 +2550,65 @@ namespace Smash4Online
 		writeBe32(timerBase40Bytes + 0x20u, kCanonicalMatchFrameAtUnpaused12);
 	}
 
+	// Pure helper canonicalizing Smash 4's MainLoop timing struct [0x1042B99C..0x1042B9CB]
+	// (48 bytes) before Frame-0 S0 capture so asymmetric pre-match VSync accumulation (e.g.
+	// Mii FFL bake / PreMatchConnect wait) can never trigger a 2nd Scene::Update tick.
+	// Preserves 60Hz config fields (0x1042B994/98/B0) and catchupEnabled (0x1042B9C9).
+	inline void CanonicalizeMainLoopTimingBuffer(uint8_t* timingBase48Bytes) noexcept
+	{
+		if (!timingBase48Bytes)
+			return;
+		auto writeBe32 = [](uint8_t* dst, uint32_t v) noexcept {
+			dst[0] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+			dst[1] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+			dst[2] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+			dst[3] = static_cast<uint8_t>(v & 0xFFu);
+		};
+		writeBe32(timingBase48Bytes + 0x00u, 0u); // 0x1042B99C frameAccum
+		writeBe32(timingBase48Bytes + 0x04u, 0u); // 0x1042B9A0 catchupCount
+		writeBe32(timingBase48Bytes + 0x08u, 1u); // 0x1042B9A4 updateSteps
+		writeBe32(timingBase48Bytes + 0x0Cu, 0u); // 0x1042B9A8 catchupSteps
+		writeBe32(timingBase48Bytes + 0x10u, 1u); // 0x1042B9AC lastTotalSteps
+		writeBe32(timingBase48Bytes + 0x28u, 0u); // 0x1042B9C4 vsyncCount
+		timingBase48Bytes[0x2Eu] = 0u;            // 0x1042B9CA didCatchup
+	}
+
+	// Unconditionally pins post-MainLoopSeam timing fields in [0x1042B99C..0x1042B9CB]
+	// (frameAccum=0, updateSteps=1, catchupSteps=0, vsyncCount=0, didCatchup=0) and
+	// reports whether rawSteps != 1 or rawVsync != 0 had to be drained.
+	inline bool PinMainLoopSeamTimingBuffer(
+		uint8_t* timingBase48Bytes,
+		uint32_t* outRawSteps = nullptr,
+		uint32_t* outRawVsync = nullptr) noexcept
+	{
+		if (!timingBase48Bytes)
+			return false;
+		auto readBe32 = [](const uint8_t* src) noexcept -> uint32_t {
+			return (static_cast<uint32_t>(src[0]) << 24u) |
+			       (static_cast<uint32_t>(src[1]) << 16u) |
+			       (static_cast<uint32_t>(src[2]) << 8u) |
+			       static_cast<uint32_t>(src[3]);
+		};
+		auto writeBe32 = [](uint8_t* dst, uint32_t v) noexcept {
+			dst[0] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+			dst[1] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+			dst[2] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+			dst[3] = static_cast<uint8_t>(v & 0xFFu);
+		};
+		const uint32_t rawSteps = readBe32(timingBase48Bytes + 0x08u);
+		const uint32_t rawVsync = readBe32(timingBase48Bytes + 0x28u);
+		if (outRawSteps)
+			*outRawSteps = rawSteps;
+		if (outRawVsync)
+			*outRawVsync = rawVsync;
+		writeBe32(timingBase48Bytes + 0x00u, 0u); // 0x1042B99C frameAccum
+		writeBe32(timingBase48Bytes + 0x08u, 1u); // 0x1042B9A4 updateSteps
+		writeBe32(timingBase48Bytes + 0x0Cu, 0u); // 0x1042B9A8 catchupSteps
+		writeBe32(timingBase48Bytes + 0x28u, 0u); // 0x1042B9C4 vsyncCount
+		timingBase48Bytes[0x2Eu] = 0u;            // 0x1042B9CA didCatchup
+		return rawSteps != 1u || rawVsync != 0u;
+	}
+
 	// Chat (T) is active ONLY in multi-peer contexts (Rooms, active match/stage-strike handover,
 	// or live online matches), never solo on Unranked/Ranked/2v2 CSS.
 	inline constexpr bool ResolveOnlineChatActive(
@@ -2817,6 +2876,19 @@ namespace Smash4Online
 		if (!inRoom)
 			return 0;
 		return (roomLocalSlot >= 0 && roomLocalSlot < 4) ? roomLocalSlot : -1;
+	}
+
+	// Resolve effective local room slot when RankedCharPick / Room S4CP is active and
+	// the RoomSnapshot has not yet hydrated localSlot (e.g. Guest jumping straight from
+	// joining -> kMatchFound before RoomReply arrives).
+	inline constexpr int ResolveEffectiveRoomLocalSlot(
+		bool inRoom, int roomLocalSlot, bool charPickActive, int charPickLocalSlot) noexcept
+	{
+		if (inRoom && roomLocalSlot >= 0 && roomLocalSlot < 8)
+			return roomLocalSlot;
+		if (charPickActive && charPickLocalSlot >= 0 && charPickLocalSlot < 8)
+			return charPickLocalSlot;
+		return roomLocalSlot;
 	}
 
 	// Resolve entry92[3] (holderSlot) for PrepareSlotEntry92 / CSS::commitSlotEntry:
@@ -7809,6 +7881,15 @@ namespace Smash4Online
 	{
 		return curState == State::InMatchRollback ||
 		       (curState == State::LaunchingMatch && onSimStartReached && isNetOrReplay);
+	}
+
+	// Hard-suppresses Smash 4's mid-frame catch-up Scene::Update predicate (0x033F3AA8)
+	// whenever MainLoop step pinning is active so leftover g_vsyncCount >= 1 can never
+	// execute a second Scene::Update inside a single GX2SwapScanBuffers rollback frame.
+	inline constexpr bool ShouldSuppressMidFrameCatchupUpdate(
+		State curState, bool onSimStartReached, bool isNetOrReplay) noexcept
+	{
+		return ShouldPinMainLoopUpdateStepsToOne(curState, onSimStartReached, isNetOrReplay);
 	}
 
 	// Symmetric pre-BuildMatchFromCSS LocalCssBlock[slot]+0x40 Mii SaveData slot selector:

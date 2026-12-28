@@ -51,9 +51,11 @@ namespace Smash4Online::Detail
 				phaseTag, lang, mc, static_cast<unsigned>(stageId), stageTicks, s0a, s0b, s2a, s2b, mf);
 		}
 
-		PoyoBridge::GuestHookAction RunMainLoopSeamOriginalWithStepPin(PoyoBridge::GuestHookContext& ctx) noexcept
+		bool ShouldPinMainLoopTimingNow(State* outState = nullptr) noexcept
 		{
 			const State st = g_state.load(std::memory_order_acquire);
+			if (outState)
+				*outState = st;
 			const bool onSimStart = g_onSimStartReached.load(std::memory_order_acquire);
 			bool isNetOrReplay = (st == State::InMatchRollback);
 			if (!isNetOrReplay && st == State::LaunchingMatch && onSimStart)
@@ -68,26 +70,40 @@ namespace Smash4Online::Detail
 					isNetOrReplay = g_activeSetup.startNetSession;
 				}
 			}
-			if (!ShouldPinMainLoopUpdateStepsToOne(st, onSimStart, isNetOrReplay))
+			return ShouldPinMainLoopUpdateStepsToOne(st, onSimStart, isNetOrReplay);
+		}
+
+		PoyoBridge::GuestHookAction HookShouldRunMidFrameCatchupUpdate(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+		{
+			if (!ShouldPinMainLoopTimingNow())
+				return PoyoBridge::GuestHookAction::RunOriginal;
+			ctx.gpr[3] = 0u;
+			return PoyoBridge::GuestHookAction::Return;
+		}
+
+		PoyoBridge::GuestHookAction RunMainLoopSeamOriginalWithStepPin(PoyoBridge::GuestHookContext& ctx) noexcept
+		{
+			State st = State::Disabled;
+			if (!ShouldPinMainLoopTimingNow(&st))
 				return PoyoBridge::GuestHookAction::RunOriginal;
 
 			PoyoBridge::CallOriginal(ctx);
-			if (IsGuestWritable(kVaMainLoopUpdateSteps, 4u))
+			if (IsGuestWritable(kVaMainLoopTimingBase, kMainLoopTimingSpan))
 			{
-				const uint32_t rawSteps = ReadBE32(kVaMainLoopUpdateSteps);
-				if (rawSteps != 1u)
+				uint8_t* dst = memory_getPointerFromVirtualOffset(kVaMainLoopTimingBase);
+				Rollback::EnsureWritable(dst, kMainLoopTimingSpan);
+				uint32_t rawSteps = 1u;
+				uint32_t rawVsync = 0u;
+				if (PinMainLoopSeamTimingBuffer(dst, &rawSteps, &rawVsync))
 				{
-					WriteBE32(kVaMainLoopUpdateSteps, 1u);
-					if (IsGuestWritable(kVaMainLoopFrameAccum, 4u))
-						WriteBE32(kVaMainLoopFrameAccum, 0u);
 					const uint32_t logIdx = g_mainLoopStepClampLogCount.fetch_add(1u, std::memory_order_acq_rel);
 					if (logIdx < 8u)
 					{
 						const uint32_t mf = memory_isAddressRangeAccessible(kVaMatchFrameCounter, 4u)
 							? ReadBE32(kVaMatchFrameCounter) : 0u;
 						cemuLog_log(LogType::Force,
-							"[Smash4Online] MainLoopSeam pinned updateSteps {} -> 1 (state={}, simFrame={}, matchFrame={})",
-							rawSteps, static_cast<unsigned>(st), Rollback::GetSimFrame(), mf);
+							"[Smash4Online] MainLoopSeam pinned timing (rawSteps={} -> 1, rawVsync={} -> 0, state={}, simFrame={}, matchFrame={})",
+							rawSteps, rawVsync, static_cast<unsigned>(st), Rollback::GetSimFrame(), mf);
 					}
 				}
 			}
@@ -2496,8 +2512,9 @@ namespace Smash4Online
 		g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::Vpad), std::memory_order_release);
 		g_activeLocalGcPort.store(0u, std::memory_order_release);
 
-		// Install hooks (MainLoopSeam and SceneChange use leaf=false because they invoke guest helpers).
+		// Install hooks (MainLoopSeam, ShouldRunMidFrameCatchupUpdate, and SceneChange use leaf=false).
 		PoyoBridge::RegisterGuestHook(0x033F3868u, &HookMainLoopSeam, nullptr, false);
+		PoyoBridge::RegisterGuestHook(0x033F3AA8u, &HookShouldRunMidFrameCatchupUpdate, nullptr, false);
 		PoyoBridge::RegisterGuestHook(0x033B9F18u, &HookSceneChange, nullptr, false);
 		PoyoBridge::RegisterGuestHook(0x033BA034u, &HookSceneChange, nullptr, true);
 		PoyoBridge::RegisterGuestHook(0x02177468u, &HookEnterState, nullptr, true);

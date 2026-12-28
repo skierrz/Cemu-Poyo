@@ -1033,7 +1033,7 @@ namespace Rollback
 		m_loopWatch.arm(nowUs);
 		m_loopWatch.set_phase("handshake_done");
 		g_activeSlowPaceRate.store(1.0, std::memory_order_release);
-		m_lastLoggedStallReports.store(m_loopWatch.stall_report_count(), std::memory_order_release);
+		ResetLoopWatchLatch(nowUs, m_loopWatch.stall_report_count());
 		m_connected.store(true, std::memory_order_release);
 		m_disconnected.store(false, std::memory_order_release);
 		if (publishReady)
@@ -1237,6 +1237,7 @@ namespace Rollback
 		ClearCachedBarrierAck();
 		m_loopWatch.disarm();
 		m_stallStartUs.store(0u, std::memory_order_release);
+		ResetLoopWatchLatch(0u, m_loopWatch.stall_report_count());
 		m_postMatchStallTimeoutUs.store(0u, std::memory_order_release);
 		m_sessionReady.store(false, std::memory_order_release);
 		if (m_connected.exchange(false, std::memory_order_acq_rel) && m_transport.is_open() && sendDisconnectBurst)
@@ -1327,10 +1328,88 @@ namespace Rollback
 		++m_deferredRxCount;
 	}
 
+	uint64_t WiiuNetAdapter::CurrentStallMsAt(uint64_t nowUs) const noexcept
+	{
+		const uint64_t startUs = m_stallStartUs.load(std::memory_order_acquire);
+		if (startUs == 0u || nowUs <= startUs)
+			return 0u;
+		return (nowUs - startUs) / 1000ull;
+	}
+
+	void WiiuNetAdapter::ResetLoopWatchLatch(uint64_t nowUs, uint64_t baselineCount) noexcept
+	{
+		m_lastLoopWatchBeatUs.store(nowUs, std::memory_order_release);
+		m_lastCompletedStallMs.store(0u, std::memory_order_release);
+		m_lastLoggedStallReports.store(baselineCount, std::memory_order_release);
+		std::lock_guard lk(m_loopWatchPollMtx);
+		m_loopWatchLatch.Reset(baselineCount);
+	}
+
+	void WiiuNetAdapter::LatchLoopWatchStallState(uint64_t nowUs) noexcept
+	{
+		if (!m_loopWatch.is_armed())
+			return;
+		const wiiunet::StallCause liveCause = m_loopWatch.last_cause();
+		if (liveCause == wiiunet::StallCause::kNone)
+			return;
+		const uint64_t count = m_loopWatch.stall_report_count();
+		uint64_t durMs = CurrentStallMsAt(nowUs);
+		if (durMs == 0u)
+		{
+			const uint64_t lastBeatUs = m_lastLoopWatchBeatUs.load(std::memory_order_acquire);
+			if (lastBeatUs != 0u && nowUs > lastBeatUs)
+				durMs = (nowUs - lastBeatUs) / 1000ull;
+		}
+		if (durMs == 0u)
+			durMs = m_lastCompletedStallMs.load(std::memory_order_acquire);
+		std::lock_guard lk(m_loopWatchPollMtx);
+		m_loopWatchLatch.ObserveLive(count, liveCause, durMs, m_session.current_frame());
+	}
+
+	void WiiuNetAdapter::ClearStallStart(uint64_t nowUs) noexcept
+	{
+		const uint64_t startUs = m_stallStartUs.load(std::memory_order_acquire);
+		if (startUs == 0u)
+			return;
+		const uint64_t durMs = (nowUs > startUs) ? ((nowUs - startUs) / 1000ull) : 0u;
+		if (durMs > 0u)
+			m_lastCompletedStallMs.store(durMs, std::memory_order_release);
+		LatchLoopWatchStallState(nowUs);
+		m_stallStartUs.store(0u, std::memory_order_release);
+	}
+
+	void WiiuNetAdapter::RecordLoopWatchBeat(uint64_t nowUs,
+	                                         uint32_t frame,
+	                                         uint32_t resimCount,
+	                                         const char* phaseLiteral) noexcept
+	{
+		const uint64_t prevBeatUs = m_lastLoopWatchBeatUs.load(std::memory_order_acquire);
+		if (prevBeatUs != 0u && nowUs > prevBeatUs && (nowUs - prevBeatUs) >= 500'000ull)
+		{
+			const uint64_t beatGapMs = (nowUs - prevBeatUs) / 1000ull;
+			if (beatGapMs > m_lastCompletedStallMs.load(std::memory_order_acquire))
+				m_lastCompletedStallMs.store(beatGapMs, std::memory_order_release);
+		}
+		// Latch any active non-recovery LoopWatch report BEFORE beat() allows RelayClient's
+		// background poll_watchdog() to detect recovery and clear last_cause_ back to kNone.
+		LatchLoopWatchStallState(nowUs);
+		m_lastLoopWatchBeatUs.store(nowUs, std::memory_order_release);
+		m_loopWatch.beat(nowUs, frame, resimCount, phaseLiteral);
+	}
+
 	bool WiiuNetAdapter::PollLoopWatchdog(uint64_t nowUs, wiiunet::LoopStallReport* outReport) noexcept
 	{
 		std::lock_guard lk(m_loopWatchPollMtx);
-		return m_loopWatch.poll_watchdog(nowUs, outReport);
+		wiiunet::LoopStallReport localRep{};
+		const bool fired = m_loopWatch.poll_watchdog(nowUs, &localRep);
+		if (fired)
+		{
+			if (!localRep.recovered)
+				m_loopWatchLatch.ObserveReport(m_loopWatch.stall_report_count(), localRep);
+			if (outReport != nullptr)
+				*outReport = localRep;
+		}
+		return fired;
 	}
 
 	bool WiiuNetAdapter::ConsumeLoopWatchStallLog(uint64_t nowUs, std::string& outLine) noexcept
@@ -1343,7 +1422,12 @@ namespace Rollback
 			wiiunet::LoopStallReport rep{};
 			if (PollLoopWatchdog(nowUs, &rep))
 			{
-				m_lastLoggedStallReports.store(m_loopWatch.stall_report_count(), std::memory_order_release);
+				const uint64_t count = m_loopWatch.stall_report_count();
+				m_lastLoggedStallReports.store(count, std::memory_order_release);
+				{
+					std::lock_guard lk(m_loopWatchPollMtx);
+					m_loopWatchLatch.MarkLogged(count);
+				}
 				char line[256]{};
 				const size_t n = wiiunet::LoopWatch::format_report(rep, line, sizeof(line));
 				if (n > 0u)
@@ -1355,22 +1439,28 @@ namespace Rollback
 			return false;
 		}
 		// When RelayClient is active, RelayClient's background thread owns poll_watchdog().
-		// Mirror newly emitted reports into host logs via lock-free atomic counters.
+		// Use the latched non-recovery stall cause and duration so a recovery before
+		// ConsumeLoopWatchStallLog() never prints misleading cause=none stallMs=0 (#297).
 		const uint64_t count = m_loopWatch.stall_report_count();
-		uint64_t prev = m_lastLoggedStallReports.load(std::memory_order_acquire);
-		if (count <= prev)
-			return false;
-		if (!m_lastLoggedStallReports.compare_exchange_strong(prev, count, std::memory_order_acq_rel))
-			return false;
-		char line[256]{};
-		std::snprintf(line, sizeof(line),
-			"[LoopWatch] stall_report=%llu cause=%s frame=%d stallMs=%llu",
-			static_cast<unsigned long long>(count),
-			wiiunet::stall_cause_name(m_loopWatch.last_cause()),
-			m_session.current_frame(),
-			static_cast<unsigned long long>(CurrentStallMs()));
-		outLine = line;
-		return true;
+		const wiiunet::StallCause liveCause = m_loopWatch.last_cause();
+		uint64_t liveDurMs = CurrentStallMsAt(nowUs);
+		if (liveDurMs == 0u && liveCause != wiiunet::StallCause::kNone)
+		{
+			const uint64_t lastBeatUs = m_lastLoopWatchBeatUs.load(std::memory_order_acquire);
+			if (lastBeatUs != 0u && nowUs > lastBeatUs)
+				liveDurMs = (nowUs - lastBeatUs) / 1000ull;
+		}
+		const uint64_t fallbackMs = m_lastCompletedStallMs.load(std::memory_order_acquire);
+		const int32_t liveFrame = m_session.current_frame();
+		bool emitted = false;
+		{
+			std::lock_guard lk(m_loopWatchPollMtx);
+			emitted = m_loopWatchLatch.ConsumeRelayStallLog(
+				count, liveCause, liveDurMs, liveFrame, fallbackMs, outLine);
+		}
+		if (emitted)
+			m_lastLoggedStallReports.store(count, std::memory_order_release);
+		return emitted;
 	}
 
 	void WiiuNetAdapter::SendFrame0ReadySignal(uint64_t nowUs) noexcept
@@ -1713,6 +1803,11 @@ namespace Rollback
 
 		if (rxCount > 0u)
 			m_loopWatch.record_net_rx(nowUs);
+		if (m_relayActive.load(std::memory_order_acquire) && m_loopWatch.is_armed() &&
+		    m_loopWatch.last_cause() != wiiunet::StallCause::kNone)
+		{
+			LatchLoopWatchStallState(nowUs);
+		}
 
 		m_session.tick_network(nowUs);
 		FlushOutbox(nowUs);
@@ -2033,7 +2128,7 @@ namespace Rollback
 				}
 				if (curUs >= lastWatchBeatUs + 50'000ull)
 				{
-					m_loopWatch.beat(curUs, 0u, 0u, "frame0_barrier");
+					RecordLoopWatchBeat(curUs, 0u, 0u, "frame0_barrier");
 					lastWatchBeatUs = curUs;
 				}
 				PollNetwork(curUs, /*holdRx=*/false);
@@ -2042,7 +2137,7 @@ namespace Rollback
 				m_transport.wait_readable(1);
 			}
 			m_inFrame0Barrier = false;
-			m_stallStartUs.store(0u, std::memory_order_release);
+			ClearStallStart(NowUs());
 			if (m_session.any_peer_disconnected() || barrierTimedOut)
 			{
 				m_disconnected.store(true, std::memory_order_release);
@@ -2057,7 +2152,7 @@ namespace Rollback
 			m_frame0BarrierDoneUs = doneUs;
 			m_frame0BarrierCompleted = true;
 			m_lastFrame0BarrierWaitUs = (doneUs >= barrierStartUs) ? (doneUs - barrierStartUs) : 0u;
-			m_loopWatch.beat(doneUs, 0u, 0u, "frame0_ready");
+			RecordLoopWatchBeat(doneUs, 0u, 0u, "frame0_ready");
 		}
 
 		m_loopWatch.set_phase("step_wait");
@@ -2091,7 +2186,7 @@ namespace Rollback
 				if (!plan.stalled)
 				{
 					if (stallingRecorded)
-						m_stallStartUs.store(0u, std::memory_order_release);
+						ClearStallStart(curUs);
 				}
 				else if (!stallingRecorded)
 				{
@@ -2103,7 +2198,7 @@ namespace Rollback
 
 			if (m_session.any_peer_disconnected())
 			{
-				m_stallStartUs.store(0u, std::memory_order_release);
+				ClearStallStart(curUs);
 				m_disconnected.store(true, std::memory_order_release);
 				m_lastError = "remote peer disconnected";
 				return false;
@@ -2131,7 +2226,7 @@ namespace Rollback
 					: m_cfg.disconnectTimeoutUs;
 			if (effectiveTimeoutUs > 0u && curUs > stallStartUs && (curUs - stallStartUs) >= effectiveTimeoutUs)
 			{
-				m_stallStartUs.store(0u, std::memory_order_release);
+				ClearStallStart(curUs);
 				m_disconnected.store(true, std::memory_order_release);
 				m_lastError = (postMatchCapUs > 0u && effectiveTimeoutUs == postMatchCapUs)
 					? "post-match rollback fast-detach timeout"
@@ -2142,7 +2237,7 @@ namespace Rollback
 		}
 		if (stallingRecorded && !plan.stalled)
 		{
-			m_stallStartUs.store(0u, std::memory_order_release);
+			ClearStallStart(lastCurUs);
 			// Reset pacing baseline after a network stall so the remote wait never counts as own_late.
 			m_nextFrameWallUs = lastCurUs;
 			m_prevFrameHadSchedule = false;
@@ -2188,7 +2283,7 @@ namespace Rollback
 
 		if (plan.advance_new_frame)
 			m_framesSimulated++;
-		m_loopWatch.beat(
+		RecordLoopWatchBeat(
 			lastCurUs,
 			static_cast<uint32_t>(std::max<int32_t>(0, m_session.current_frame())),
 			static_cast<uint32_t>(std::max<int32_t>(0, plan.resim_count)),
@@ -2236,7 +2331,7 @@ namespace Rollback
 		if (!outOps.empty())
 		{
 			m_prevFrameRolledBack = true;
-			m_loopWatch.beat(
+			RecordLoopWatchBeat(
 				nowUs,
 				static_cast<uint32_t>(std::max<int32_t>(0, m_session.current_frame())),
 				static_cast<uint32_t>(outOps.size()),
@@ -2314,7 +2409,7 @@ namespace Rollback
 		m_loopWatch.arm(nowUs);
 		m_loopWatch.set_phase("next_match");
 		g_activeSlowPaceRate.store(1.0, std::memory_order_release);
-		m_lastLoggedStallReports.store(m_loopWatch.stall_report_count(), std::memory_order_release);
+		ResetLoopWatchLatch(nowUs, m_loopWatch.stall_report_count());
 		m_stopRequested.store(false, std::memory_order_release);
 		m_disconnected.store(false, std::memory_order_release);
 		m_connected.store(true, std::memory_order_release);
@@ -2692,7 +2787,7 @@ namespace Rollback
 		m_pendingLiveDueUs = 0u;
 		m_loopWatch.arm(nowUs);
 		m_loopWatch.set_phase("frame0_prepare");
-		m_lastLoggedStallReports.store(m_loopWatch.stall_report_count(), std::memory_order_release);
+		ResetLoopWatchLatch(nowUs, m_loopWatch.stall_report_count());
 		m_disconnected.store(false, std::memory_order_release);
 		m_stopRequested.store(false, std::memory_order_release);
 		if (m_connected.load(std::memory_order_acquire))
@@ -2790,11 +2885,7 @@ namespace Rollback
 
 	uint64_t WiiuNetAdapter::CurrentStallMs() const noexcept
 	{
-		const uint64_t startUs = m_stallStartUs.load(std::memory_order_acquire);
-		if (startUs == 0u)
-			return 0u;
-		const uint64_t nowUs = NowUs();
-		return (nowUs > startUs) ? ((nowUs - startUs) / 1000ull) : 0u;
+		return CurrentStallMsAt(NowUs());
 	}
 
 	WiiuNetAdapterStats WiiuNetAdapter::AdapterStats() const noexcept

@@ -26,6 +26,7 @@ namespace Smash4Online::Addresses
 
 	constexpr HookSpec kV304Hooks[] = {
 		{ 0x033F3868u, { 0x7C0802A6u, 0x9421FFE8u, 0x93E10014u, 0x9001001Cu }, "App::MainLoopSeam", true },
+		{ 0x033F3AA8u, { 0x7C0802A6u, 0x90010004u, 0x9421FFF8u, 0x3D601043u }, "App::ShouldRunMidFrameCatchupUpdate", true },
 		{ 0x033B9F18u, { 0x7C0802A6u, 0x9421FFE8u, 0x93C10010u, 0x93A1000Cu }, "SceneManager::replaceScene", true },
 		{ 0x033BA034u, { 0x7C0802A6u, 0x9421FFE8u, 0x93C10010u, 0x93A1000Cu }, "SceneManager::pushScene", true },
 		{ 0x033FD92Cu, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }, "SceneRequest::setName", false },
@@ -257,8 +258,16 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaStageManagerInitPostLoad = 0x03165510u;
 	constexpr uint32_t kVaStageManagerUpdateMainStage = 0x03164B80u;
 	constexpr uint32_t kVaBattleAppUpdateStageCallerLr = 0x02FF4EE0u;
-	constexpr uint32_t kVaMainLoopUpdateSteps = 0x1042B9A4u;
+	constexpr uint32_t kVaMainLoopTimingBase = 0x1042B99Cu;
+	constexpr uint32_t kMainLoopTimingSpan = 0x30u; // 0x1042B99C..0x1042B9CB
 	constexpr uint32_t kVaMainLoopFrameAccum = 0x1042B99Cu;
+	constexpr uint32_t kVaMainLoopCatchupCount = 0x1042B9A0u;
+	constexpr uint32_t kVaMainLoopUpdateSteps = 0x1042B9A4u;
+	constexpr uint32_t kVaMainLoopCatchupSteps = 0x1042B9A8u;
+	constexpr uint32_t kVaMainLoopLastTotalSteps = 0x1042B9ACu;
+	constexpr uint32_t kVaMainLoopVsyncCount = 0x1042B9C4u;
+	constexpr uint32_t kVaMainLoopCatchupEnabled = 0x1042B9C9u;
+	constexpr uint32_t kVaMainLoopDidCatchup = 0x1042B9CAu;
 	constexpr uint32_t kVaCssSetNameTagIdx = 0x028B70A0u;
 	constexpr uint32_t kVaPanelNametagRefreshStart = 0x028B7430u;
 	constexpr uint32_t kVaPanelNametagRefreshEnd = 0x028B7600u;

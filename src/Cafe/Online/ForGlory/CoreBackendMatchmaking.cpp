@@ -2738,6 +2738,43 @@ namespace ForGloryOnline::CoreBackend
 					g_hasStoredHandoverPlan = smash4_online::build_match_handover_plan(
 						g_storedAssignment, opts, g_storedHandoverPlan, nullptr);
 
+					// Hydrate room identity and slot occupancy on ALL peers (both FFA and Teams)
+					// directly from SM4M MatchFound so Guests transitioning straight from joining
+					// into kMatchFound before RoomReply/RoomRoster never stay stuck at localSlot=-1.
+					if (g_room.inRoom || g_room.joining)
+					{
+						g_room.inRoom = true;
+						g_room.joining = false;
+						g_room.error = false;
+						const uint8_t clampedPlayers = std::clamp<uint8_t>(
+							g_storedAssignment.num_players, 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
+						if (g_room.maxPlayers < clampedPlayers)
+							g_room.maxPlayers = clampedPlayers;
+						const size_t minSlots = std::max<size_t>(4u, static_cast<size_t>(clampedPlayers));
+						if (g_room.slots.size() < minSlots)
+							g_room.slots.resize(minSlots);
+						if (g_storedAssignment.local_slot < g_room.slots.size())
+						{
+							g_room.localSlot = static_cast<int>(g_storedAssignment.local_slot);
+							g_room.hostSlot = 0;
+							g_room.isHost = (g_room.localSlot == g_room.hostSlot);
+							auto& ls = g_room.slots[g_storedAssignment.local_slot];
+							ls.open = true;
+							ls.occupied = true;
+							ls.host = (g_storedAssignment.local_slot == 0u);
+						}
+						for (const auto& peer : g_storedAssignment.peers)
+						{
+							if (peer.slot < g_room.slots.size())
+							{
+								auto& ps = g_room.slots[peer.slot];
+								ps.open = true;
+								ps.occupied = true;
+								ps.host = (peer.slot == 0u);
+							}
+						}
+					}
+
 					// Synchronize team battle & per-slot team assignments on ALL peers (host + guests)
 					// directly from SM4M MatchFound so S4SK setup keys match identically across all 2..8 clients.
 					if (g_storedAssignment.teams_enabled)

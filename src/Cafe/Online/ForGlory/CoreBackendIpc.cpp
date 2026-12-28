@@ -735,11 +735,11 @@ namespace ForGloryOnline::CoreBackend
 						if (!rsCode.empty())
 							appliedRuleset = ApplyRoomRulesetCodeLocked(rsCode);
 					}
-					// Keep interactive FFA Rooms (including 4-slot FFA) on Room CSS until the Host
-					// explicitly starts once players are ready, so Guests can pick a fighter instead
-					// of being launched as default Mario 1s after joining. Preserve auto-start only
-					// when explicitly requested via autoStart=true or for 4P+/6P/8P Team rooms.
-					const bool autoStartRoom = getBool("autoStart", false) || (teamsRequested && maxPlayers >= 4u);
+					// Keep interactive Rooms (both FFA and Teams, including 4P+/6P/8P) on Room CSS
+					// until the Host explicitly starts once players are ready, so Guests can set
+					// team colors and pick fighters instead of launching immediately as default
+					// Mario. Auto-start only when explicitly requested via autoStart=true.
+					const bool autoStartRoom = getBool("autoStart", false);
 					g_ipcAutoStartRoomHost = autoStartRoom;
 					g_ipcExpectedMinPlayers = minPlayers;
 					g_roomMatchStartRequested = autoStartRoom;

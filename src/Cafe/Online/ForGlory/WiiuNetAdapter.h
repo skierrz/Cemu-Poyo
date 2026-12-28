@@ -26,6 +26,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -36,6 +37,107 @@
 
 namespace Rollback
 {
+	// Latches the last non-recovery LoopWatch stall report (cause + durationMs + frame)
+	// before RelayClient's background watchdog clears LoopWatch::last_cause_ back to kNone
+	// on recovery or StepSession clears m_stallStartUs back to 0 (#297).
+	struct LoopWatchStallLatch
+	{
+		uint64_t latchedReportCount = 0u;
+		uint64_t lastLoggedReportCount = 0u;
+		wiiunet::StallCause latchedCause = wiiunet::StallCause::kNone;
+		uint64_t latchedDurationMs = 0u;
+		int32_t latchedFrame = 0;
+
+		void Reset(uint64_t baselineReportCount = 0u) noexcept
+		{
+			latchedReportCount = baselineReportCount;
+			lastLoggedReportCount = baselineReportCount;
+			latchedCause = wiiunet::StallCause::kNone;
+			latchedDurationMs = 0u;
+			latchedFrame = 0;
+		}
+
+		void ObserveLive(uint64_t reportCount,
+		                 wiiunet::StallCause liveCause,
+		                 uint64_t liveDurationMs,
+		                 int32_t liveFrame) noexcept
+		{
+			if (liveCause == wiiunet::StallCause::kNone)
+				return;
+			if (reportCount > latchedReportCount)
+			{
+				latchedReportCount = reportCount;
+				latchedCause = liveCause;
+				latchedDurationMs = liveDurationMs;
+				latchedFrame = liveFrame;
+			}
+			else if (reportCount == latchedReportCount)
+			{
+				latchedCause = liveCause;
+				if (liveDurationMs > latchedDurationMs)
+					latchedDurationMs = liveDurationMs;
+				if (latchedFrame == 0 && liveFrame != 0)
+					latchedFrame = liveFrame;
+			}
+		}
+
+		void ObserveReport(uint64_t reportCount, const wiiunet::LoopStallReport& rep) noexcept
+		{
+			if (rep.recovered || rep.cause == wiiunet::StallCause::kNone)
+				return;
+			latchedReportCount = reportCount;
+			latchedCause = rep.cause;
+			latchedDurationMs = rep.stall_duration_us / 1000ull;
+			latchedFrame = static_cast<int32_t>(rep.frame);
+		}
+
+		void MarkLogged(uint64_t reportCount) noexcept
+		{
+			if (reportCount > lastLoggedReportCount)
+				lastLoggedReportCount = reportCount;
+		}
+
+		bool ConsumeRelayStallLog(uint64_t reportCount,
+		                          wiiunet::StallCause liveCause,
+		                          uint64_t liveDurationMs,
+		                          int32_t liveFrame,
+		                          uint64_t fallbackDurationMs,
+		                          std::string& outLine) noexcept
+		{
+			outLine.clear();
+			ObserveLive(reportCount, liveCause, liveDurationMs, liveFrame);
+			if (reportCount <= lastLoggedReportCount)
+				return false;
+			lastLoggedReportCount = reportCount;
+
+			const bool hasMatchedLatch =
+				(latchedReportCount == reportCount && latchedCause != wiiunet::StallCause::kNone);
+			const wiiunet::StallCause effectiveCause =
+				(liveCause != wiiunet::StallCause::kNone)
+					? liveCause
+					: (hasMatchedLatch ? latchedCause : wiiunet::StallCause::kNone);
+			uint64_t effectiveStallMs = (liveDurationMs > 0u) ? liveDurationMs : 0u;
+			if (effectiveStallMs == 0u && hasMatchedLatch && latchedDurationMs > 0u)
+				effectiveStallMs = latchedDurationMs;
+			if (effectiveStallMs == 0u)
+				effectiveStallMs = fallbackDurationMs;
+			const int32_t effectiveFrame =
+				(liveCause == wiiunet::StallCause::kNone && hasMatchedLatch)
+					? latchedFrame
+					: liveFrame;
+
+			char line[256]{};
+			std::snprintf(line, sizeof(line),
+				"[LoopWatch] stall_report=%llu cause=%s frame=%d stallMs=%llu",
+				static_cast<unsigned long long>(reportCount),
+				wiiunet::stall_cause_name(effectiveCause),
+				effectiveFrame,
+				static_cast<unsigned long long>(effectiveStallMs));
+			outLine = line;
+			return true;
+		}
+	};
+
 	enum class WiiuNetWireMode : uint8_t
 	{
 		WholeCatalogueVpad = 0, // 14-byte GenericVpadWireInput (15B wire stride)
@@ -949,6 +1051,7 @@ namespace Rollback
 		wiiunet::LoopWatch& LoopWatch() noexcept { return m_loopWatch; }
 		bool PollLoopWatchdog(uint64_t nowUs, wiiunet::LoopStallReport* outReport = nullptr) noexcept;
 		bool ConsumeLoopWatchStallLog(uint64_t nowUs, std::string& outLine) noexcept;
+		void LatchLoopWatchStallState(uint64_t nowUs) noexcept;
 
 		// Inspection & test hooks for hold_rx / PacedSleepLead / Frame-0 barrier / ping-spike hygiene.
 		size_t DeferredRxCount() const noexcept { return m_deferredRxCount; }
@@ -1077,6 +1180,10 @@ namespace Rollback
 		bool ShouldDropInboundPingPong(const wiiunet::WirePacket& wp, uint64_t nowUs, bool postLocalStallDrain) const noexcept;
 		void DeliverFilteredInboundDatagram(const uint8_t* data, size_t len, uint64_t nowUs, int fromSlot, bool postLocalStallDrain) noexcept;
 		void UpdateDisconnectedFlag() noexcept;
+		uint64_t CurrentStallMsAt(uint64_t nowUs) const noexcept;
+		void ResetLoopWatchLatch(uint64_t nowUs, uint64_t baselineCount) noexcept;
+		void ClearStallStart(uint64_t nowUs) noexcept;
+		void RecordLoopWatchBeat(uint64_t nowUs, uint32_t frame, uint32_t resimCount, const char* phaseLiteral) noexcept;
 		uint8_t InputSizeBytes() const noexcept;
 		const wiiunet::InputClassifierVTable* ActiveClassifier() const noexcept;
 
@@ -1102,7 +1209,10 @@ namespace Rollback
 
 		wiiunet::LoopWatch m_loopWatch{};
 		mutable std::mutex m_loopWatchPollMtx;
+		LoopWatchStallLatch m_loopWatchLatch{};
 		std::atomic<uint64_t> m_lastLoggedStallReports{0u};
+		std::atomic<uint64_t> m_lastLoopWatchBeatUs{0u};
+		std::atomic<uint64_t> m_lastCompletedStallMs{0u};
 
 		std::array<DeferredRxEntry, kMaxDeferredRxPackets> m_deferredRx{};
 		size_t m_deferredRxHead = 0u;

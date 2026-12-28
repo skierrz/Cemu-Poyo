@@ -2005,6 +2005,15 @@ namespace Smash4Online
 			WriteBE32(0x10470D14u, kCanonicalMatchFrameAtUnpaused12);
 			WriteBE32(0x10470D20u, kCanonicalMatchFrameAtUnpaused12);
 		}
+		// Canonicalize Smash 4's MainLoop timing counters (0x1042B99C..0x1042B9CA) before
+		// Frame-0 S0 capture so asymmetric pre-match VSync accumulation (e.g. Mii FFL bake
+		// or PreMatchConnect wait) cannot leak g_vsyncCount >= 1 into Frame 0..30.
+		if (IsGuestWritable(kVaMainLoopTimingBase, kMainLoopTimingSpan))
+		{
+			uint8_t* timingDst = memory_getPointerFromVirtualOffset(kVaMainLoopTimingBase);
+			Rollback::EnsureWritable(timingDst, kMainLoopTimingSpan);
+			CanonicalizeMainLoopTimingBuffer(timingDst);
+		}
 	}
 
 	uint32_t ComputeGameplayChecksum(int32_t simFrame)

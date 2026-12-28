@@ -606,13 +606,25 @@ namespace Smash4Online::Detail
 
 	BrawlOnlineCore::RoomSnapshot GetEffectiveRoomSnapshot()
 	{
+		bool charPickActive = false;
+		int charPickLocalSlot = -1;
 		{
 			std::lock_guard lk(g_mtx);
 			if (g_mockRoomActive)
 				return g_mockRoomSnapshot;
+			charPickActive = g_charPickActive;
+			charPickLocalSlot = g_charPickHandover.localSlot;
 		}
 		if (BrawlOnlineCore::IsAvailable() && g_coreInited)
-			return BrawlOnlineCore::GetRoomSnapshot();
+		{
+			auto snap = BrawlOnlineCore::GetRoomSnapshot();
+			if (snap.inRoom && snap.localSlot < 0)
+			{
+				snap.localSlot = ResolveEffectiveRoomLocalSlot(
+					snap.inRoom, snap.localSlot, charPickActive, charPickLocalSlot);
+			}
+			return snap;
+		}
 		return {};
 	}
 

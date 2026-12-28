@@ -756,6 +756,70 @@ namespace
 		a1.Shutdown();
 		SEV0_CHECK(!a0.LoopWatch().is_armed());
 		std::printf("[OK] TestLoopWatchWiringAndStallClassification (%s)\n", stallLine.c_str());
+
+		// #297 regression: LoopWatchStallLatch preserves non-recovery cause + durationMs
+		// across the RelayClient recovery race so ConsumeLoopWatchStallLog never emits
+		// misleading cause=none stallMs=0 on a real stall_report.
+		{
+			Rollback::LoopWatchStallLatch latch{};
+			latch.Reset(0u);
+
+			// Stall #1 fires at frame 1465 with network_stall for 1250ms, then recovers
+			// (RelayClient clears last_cause_=kNone and StepSession clears stallMs=0)
+			// BEFORE ConsumeLoopWatchStallLog runs.
+			latch.ObserveLive(1u, wiiunet::StallCause::kNetworkStall, 1250u, 1465);
+			std::string relayLine;
+			SEV0_CHECK(latch.ConsumeRelayStallLog(
+				1u, wiiunet::StallCause::kNone, 0u, 1466, 0u, relayLine));
+			SEV0_CHECK(relayLine.find("stall_report=1") != std::string::npos);
+			SEV0_CHECK(relayLine.find("cause=network_stall") != std::string::npos);
+			SEV0_CHECK(relayLine.find("frame=1465") != std::string::npos);
+			SEV0_CHECK(relayLine.find("stallMs=1250") != std::string::npos);
+			SEV0_CHECK(relayLine.find("cause=none") == std::string::npos);
+			SEV0_CHECK(relayLine.find("stallMs=0") == std::string::npos);
+
+			// Re-consuming unchanged report count must return false (zero duplicate logs).
+			SEV0_CHECK(!latch.ConsumeRelayStallLog(
+				1u, wiiunet::StallCause::kNone, 0u, 1467, 0u, relayLine));
+
+			// Stall #2 via non-recovery LoopStallReport followed by recovery report:
+			// recovery must NEVER clobber the latched cause or durationMs.
+			wiiunet::LoopStallReport stallRep{};
+			stallRep.recovered = false;
+			stallRep.cause = wiiunet::StallCause::kGameThreadSpin;
+			stallRep.stall_duration_us = 1'850'000ull;
+			stallRep.frame = 1900u;
+			latch.ObserveReport(2u, stallRep);
+
+			wiiunet::LoopStallReport recRep{};
+			recRep.recovered = true;
+			recRep.cause = wiiunet::StallCause::kNone;
+			recRep.stall_duration_us = 1'900'000ull;
+			recRep.frame = 1901u;
+			latch.ObserveReport(2u, recRep);
+
+			SEV0_CHECK(latch.ConsumeRelayStallLog(
+				2u, wiiunet::StallCause::kNone, 0u, 1902, 0u, relayLine));
+			SEV0_CHECK(relayLine.find("stall_report=2") != std::string::npos);
+			SEV0_CHECK(relayLine.find("cause=game_thread_spin") != std::string::npos);
+			SEV0_CHECK(relayLine.find("frame=1900") != std::string::npos);
+			SEV0_CHECK(relayLine.find("stallMs=1850") != std::string::npos);
+
+			// Stall #3 consumed live while still stalling uses live cause + live duration.
+			SEV0_CHECK(latch.ConsumeRelayStallLog(
+				3u, wiiunet::StallCause::kWaitOrLockStall, 1050u, 2050, 0u, relayLine));
+			SEV0_CHECK(relayLine.find("stall_report=3") != std::string::npos);
+			SEV0_CHECK(relayLine.find("cause=wait_or_lock_stall") != std::string::npos);
+			SEV0_CHECK(relayLine.find("stallMs=1050") != std::string::npos);
+
+			// Reset clears latched state cleanly across match boundaries.
+			latch.Reset(3u);
+			SEV0_CHECK(latch.latchedCause == wiiunet::StallCause::kNone);
+			SEV0_CHECK(latch.latchedDurationMs == 0u);
+			SEV0_CHECK(!latch.ConsumeRelayStallLog(
+				3u, wiiunet::StallCause::kNone, 0u, 0, 0u, relayLine));
+			REACHED("v0322_loop_watch_stall_latch_verified");
+		}
 	}
 
 	// =========================================================================
@@ -2171,6 +2235,7 @@ int main()
 		"live_flush_pending_rollback_verified",
 		"loop_watch_causes_verified",
 		"loop_watch_stall_logged",
+		"v0322_loop_watch_stall_latch_verified",
 		"qos_initial_3s_unmark",
 		"qos_midmatch_500ms_unmark",
 		"dscp_clear_socket_verified",

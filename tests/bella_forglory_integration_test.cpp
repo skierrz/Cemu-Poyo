@@ -1256,10 +1256,10 @@ namespace
 			ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
 			BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", mmPort, "https://4glory.gg", {});
 
-			// Launcher IPC triggers a 4-player 2v2 Doubles Direct Room.
+			// Launcher IPC triggers a 4-player 2v2 Doubles Room with explicit autoStart=true.
 			{
 				std::ofstream jr(tmpDir / "join-room.json", std::ios::out | std::ios::binary | std::ios::trunc);
-				jr << R"({"kind":"create","code":"DBL4","maxPlayers":4,"teams":true,"teamAttack":true,"private":true,"id":"req-2v2-vanilla"})";
+				jr << R"({"kind":"create","code":"DBL4","maxPlayers":4,"teams":true,"teamAttack":true,"private":true,"autoStart":true,"id":"req-2v2-vanilla"})";
 			}
 			std::this_thread::sleep_for(std::chrono::milliseconds(170));
 			BrawlOnlineCore::GameAliveBeat();
@@ -2222,8 +2222,8 @@ namespace
 			BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", mmPort, "https://4glory.gg", {});
 			{
 				std::ofstream jf(tmpDir / "join-room.json", std::ios::out | std::ios::binary | std::ios::trunc);
-				// Intentionally omit minPlayers (exact Flow 17 launcher payload): host MUST wait for playerCount (6 / 8).
-				jf << R"({"id":"req-flow17-)" << playerCount << R"(p","kind":"create","code":"KFRM","teams":true,"maxPlayers":)"
+				// Explicitly request autoStart=true while omitting minPlayers: host MUST wait for playerCount (6 / 8).
+				jf << R"({"id":"req-flow17-)" << playerCount << R"(p","kind":"create","code":"KFRM","teams":true,"autoStart":true,"maxPlayers":)"
 				   << playerCount << R"(})";
 			}
 			ForGloryOnline::CoreBackend::PollLauncherIpcNow();
@@ -15306,6 +15306,307 @@ namespace
 
 		std::printf("  [PASS] Suite 65: 0.3.22 Bug-Gap Fixes (#303, #300/#275, #307, #308, #278, #174)\n");
 	}
+
+	void TestV0322MiiCatchupPin4pRoomAndLoopWatchLatch()
+	{
+		// ---- 1. #298: 0x033F3AA8 sig4 + catch-up suppression + g_vsyncCount pin + Frame-0 canonicalization ----
+		{
+			bool foundCatchupHook = false;
+			for (const auto& spec : Smash4Online::Addresses::kV304Hooks)
+			{
+				if (spec.va == 0x033F3AA8u)
+				{
+					foundCatchupHook = true;
+					BFG_CHECK(spec.required);
+					BFG_CHECK(spec.sig4[0] == 0x7C0802A6u);
+					BFG_CHECK(spec.sig4[1] == 0x90010004u);
+					BFG_CHECK(spec.sig4[2] == 0x9421FFF8u);
+					BFG_CHECK(spec.sig4[3] == 0x3D601043u);
+					break;
+				}
+			}
+			BFG_CHECK(foundCatchupHook);
+			BFG_CHECK(Smash4Online::Addresses::kVaMainLoopTimingBase == 0x1042B99Cu);
+			BFG_CHECK(Smash4Online::Addresses::kMainLoopTimingSpan == 0x30u);
+			BFG_CHECK(Smash4Online::Addresses::kVaMainLoopCatchupCount == 0x1042B9A0u);
+			BFG_CHECK(Smash4Online::Addresses::kVaMainLoopCatchupSteps == 0x1042B9A8u);
+			BFG_CHECK(Smash4Online::Addresses::kVaMainLoopLastTotalSteps == 0x1042B9ACu);
+			BFG_CHECK(Smash4Online::Addresses::kVaMainLoopVsyncCount == 0x1042B9C4u);
+			BFG_CHECK(Smash4Online::Addresses::kVaMainLoopCatchupEnabled == 0x1042B9C9u);
+			BFG_CHECK(Smash4Online::Addresses::kVaMainLoopDidCatchup == 0x1042B9CAu);
+
+			BFG_CHECK(Smash4Online::ShouldSuppressMidFrameCatchupUpdate(Smash4Online::State::InMatchRollback, false, false));
+			BFG_CHECK(Smash4Online::ShouldSuppressMidFrameCatchupUpdate(Smash4Online::State::LaunchingMatch, true, true));
+			BFG_CHECK(!Smash4Online::ShouldSuppressMidFrameCatchupUpdate(Smash4Online::State::LaunchingMatch, false, true));
+			BFG_CHECK(!Smash4Online::ShouldSuppressMidFrameCatchupUpdate(Smash4Online::State::LaunchingMatch, true, false));
+			BFG_CHECK(!Smash4Online::ShouldSuppressMidFrameCatchupUpdate(Smash4Online::State::LocalCssIdle, true, true));
+
+			auto putBe32 = [](std::array<uint8_t, 48>& b, size_t off, uint32_t v) {
+				b[off + 0u] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+				b[off + 1u] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+				b[off + 2u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+				b[off + 3u] = static_cast<uint8_t>(v & 0xFFu);
+			};
+			auto getBe32 = [](const std::array<uint8_t, 48>& b, size_t off) -> uint32_t {
+				return (static_cast<uint32_t>(b[off + 0u]) << 24u) |
+				       (static_cast<uint32_t>(b[off + 1u]) << 16u) |
+				       (static_cast<uint32_t>(b[off + 2u]) << 8u) |
+				       static_cast<uint32_t>(b[off + 3u]);
+			};
+
+			// Case 1a: Exact #298 Mii Frame-30 scenario - updateSteps is ALREADY 1, yet leftover
+			// g_vsyncCount == 3 (0x1042B9C4) remained after 0x033F3868. PinMainLoopSeamTimingBuffer
+			// MUST still drain vsyncCount/frameAccum/catchupSteps/didCatchup and return true,
+			// while keeping 0x1042B9B0 (60Hz config) and 0x1042B9C9 (catchupEnabled) intact.
+			std::array<uint8_t, 48> timing{};
+			putBe32(timing, 0x00u, 45u); // 0x1042B99C frameAccum
+			putBe32(timing, 0x08u, 1u);  // 0x1042B9A4 updateSteps == 1 (previously bypassed clamp!)
+			putBe32(timing, 0x0Cu, 1u);  // 0x1042B9A8 catchupSteps
+			putBe32(timing, 0x14u, 1u);  // 0x1042B9B0 60Hz config (must remain intact)
+			putBe32(timing, 0x28u, 3u);  // 0x1042B9C4 vsyncCount
+			timing[0x2Du] = 1u;          // 0x1042B9C9 catchupEnabled (must remain intact)
+			timing[0x2Eu] = 1u;          // 0x1042B9CA didCatchup
+
+			uint32_t rawSteps = 0u, rawVsync = 0u;
+			BFG_CHECK(Smash4Online::PinMainLoopSeamTimingBuffer(timing.data(), &rawSteps, &rawVsync));
+			BFG_CHECK(rawSteps == 1u && rawVsync == 3u);
+			BFG_CHECK(getBe32(timing, 0x00u) == 0u);
+			BFG_CHECK(getBe32(timing, 0x08u) == 1u);
+			BFG_CHECK(getBe32(timing, 0x0Cu) == 0u);
+			BFG_CHECK(getBe32(timing, 0x14u) == 1u);
+			BFG_CHECK(getBe32(timing, 0x28u) == 0u);
+			BFG_CHECK(timing[0x2Du] == 1u);
+			BFG_CHECK(timing[0x2Eu] == 0u);
+
+			// Clean frame (updateSteps==1, vsyncCount==0) returns false (no noisy clamp log).
+			BFG_CHECK(!Smash4Online::PinMainLoopSeamTimingBuffer(timing.data(), &rawSteps, &rawVsync));
+			BFG_CHECK(rawSteps == 1u && rawVsync == 0u);
+
+			// Fast rollback resim frame (updateSteps==0, vsyncCount==0) returns true and pins to 1.
+			putBe32(timing, 0x08u, 0u);
+			BFG_CHECK(Smash4Online::PinMainLoopSeamTimingBuffer(timing.data(), &rawSteps, &rawVsync));
+			BFG_CHECK(rawSteps == 0u && rawVsync == 0u && getBe32(timing, 0x08u) == 1u);
+
+			// Case 1b: CanonicalizeMainLoopTimingBuffer resets dirty pre-Frame-0 counters
+			// (frameAccum/catchupCount/catchupSteps/vsyncCount/didCatchup -> 0,
+			// updateSteps/lastTotalSteps -> 1) while preserving 0x1042B9B0 & 0x1042B9C9.
+			putBe32(timing, 0x00u, 120u);
+			putBe32(timing, 0x04u, 4u);
+			putBe32(timing, 0x08u, 2u);
+			putBe32(timing, 0x0Cu, 1u);
+			putBe32(timing, 0x10u, 3u);
+			putBe32(timing, 0x14u, 1u);
+			putBe32(timing, 0x28u, 5u);
+			timing[0x2Du] = 1u;
+			timing[0x2Eu] = 1u;
+			Smash4Online::CanonicalizeMainLoopTimingBuffer(timing.data());
+			BFG_CHECK(getBe32(timing, 0x00u) == 0u);
+			BFG_CHECK(getBe32(timing, 0x04u) == 0u);
+			BFG_CHECK(getBe32(timing, 0x08u) == 1u);
+			BFG_CHECK(getBe32(timing, 0x0Cu) == 0u);
+			BFG_CHECK(getBe32(timing, 0x10u) == 1u);
+			BFG_CHECK(getBe32(timing, 0x14u) == 1u);
+			BFG_CHECK(getBe32(timing, 0x28u) == 0u);
+			BFG_CHECK(timing[0x2Du] == 1u);
+			BFG_CHECK(timing[0x2Eu] == 0u);
+		}
+
+		// ---- 2. #296: ResolveEffectiveRoomLocalSlot fallback & 4P Room autoStart/kMatchFound hydration ----
+		{
+			// 2a. ResolveEffectiveRoomLocalSlot pure helper:
+			BFG_CHECK(Smash4Online::ResolveEffectiveRoomLocalSlot(true, 2, false, -1) == 2);
+			BFG_CHECK(Smash4Online::ResolveEffectiveRoomLocalSlot(true, 0, true, 3) == 0);
+			BFG_CHECK(Smash4Online::ResolveEffectiveRoomLocalSlot(true, -1, true, 2) == 2);
+			BFG_CHECK(Smash4Online::ResolveEffectiveRoomLocalSlot(true, -1, false, 2) == -1);
+			BFG_CHECK(Smash4Online::ResolveEffectiveRoomLocalSlot(true, -1, true, -1) == -1);
+			BFG_CHECK(Smash4Online::ResolveEffectiveRoomLocalSlot(true, -1, true, 8) == -1);
+			BFG_CHECK(Smash4Online::ResolveEffectiveRoomLocalSlot(false, -1, true, 1) == 1);
+
+			// 2b. Live mock MM UDP roundtrip:
+			//     (i)  4P Teams room WITHOUT autoStart=true MUST stay on Room CSS at 4/4 players
+			//          and NOT auto-send kRoomStart until Host explicitly starts.
+			//     (ii) Guest jumping straight from joining (localSlot==-1) -> kMatchFound
+			//          (skipping RoomReply/RoomRoster) MUST hydrate localSlot, inRoom, joining,
+			//          isHost, hostSlot, and open/occupied slots for BOTH 4P Teams and 4P FFA!
+			const fs::path tmpDir = fs::temp_directory_path() / "forglory_v0322_room_296";
+			std::error_code tmpEc;
+			fs::remove_all(tmpDir, tmpEc);
+			fs::create_directories(tmpDir, tmpEc);
+			wiiunet::udp::UdpSock mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			BFG_CHECK(mockMm != wiiunet::udp::kBadSock);
+			(void)wiiunet::udp::set_nonblocking(mockMm);
+			sockaddr_in mmAddr{};
+			mmAddr.sin_family = AF_INET;
+			mmAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			mmAddr.sin_port = 0;
+			BFG_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&mmAddr), sizeof(mmAddr)) == 0);
+			wiiunet::udp::SockLen mmLen = sizeof(mmAddr);
+			BFG_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&mmAddr), &mmLen) == 0);
+			const uint16_t mmPort = ntohs(mmAddr.sin_port);
+
+			auto recvMockPkt = [&](smash4_online::MmPacket& outPkt, sockaddr_in& outFrom, int maxIters) -> bool {
+				std::array<uint8_t, 2048> buf{};
+				for (int i = 0; i < maxIters; ++i)
+				{
+					wiiunet::udp::SockLen fl = sizeof(outFrom);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()),
+						static_cast<int>(buf.size()), 0, reinterpret_cast<sockaddr*>(&outFrom), &fl);
+					if (n > 0 && smash4_online::decode_mm_packet(buf.data(), static_cast<size_t>(n), outPkt))
+						return true;
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+				return false;
+			};
+			auto sendMockPkt = [&](const smash4_online::MmPacket& pkt, const sockaddr_in& dst) {
+				std::vector<uint8_t> raw;
+				BFG_CHECK(smash4_online::encode_mm_packet(pkt, raw));
+				const int sent = ::sendto(mockMm, reinterpret_cast<const char*>(raw.data()),
+					static_cast<int>(raw.size()), 0, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+				BFG_CHECK(sent == static_cast<int>(raw.size()));
+			};
+
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+			BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", mmPort, "https://4glory.gg", {});
+
+			// (i) Host creates 4P Teams room WITHOUT autoStart=true:
+			{
+				std::ofstream jr(tmpDir / "join-room.json", std::ios::out | std::ios::binary | std::ios::trunc);
+				jr << R"({"kind":"create","code":"T2V2","maxPlayers":4,"teams":true,"teamAttack":true,"private":true,"id":"req-296-no-autostart"})";
+			}
+			ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+			smash4_online::MmPacket rxCreate{};
+			sockaddr_in cliAddr{};
+			BFG_CHECK(recvMockPkt(rxCreate, cliAddr, 50));
+			BFG_CHECK(rxCreate.type == smash4_online::MmMsgType::kRoomCreate);
+
+			smash4_online::MmPacket ok4{};
+			ok4.type = smash4_online::MmMsgType::kRoomReply;
+			ok4.status = smash4_online::MatchmakingError::kOk;
+			ok4.client_id = rxCreate.client_id;
+			ok4.room_code = "T2V2";
+			ok4.local_slot = 0u;
+			ok4.current_players = 4u;
+			ok4.max_players = 4u;
+			sendMockPkt(ok4, cliAddr);
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			BrawlOnlineCore::GameAliveBeat();
+
+			// MUST NOT auto-send kRoomStart at 4/4 without autoStart=true!
+			smash4_online::MmPacket unexpectedStart{};
+			BFG_CHECK(!recvMockPkt(unexpectedStart, cliAddr, 12));
+
+			// Explicit Host START from Room CSS (RoomSetLocalLock ready=true) DOES send kRoomStart with kRoomRulesetTeams:
+			BrawlOnlineCore::RoomSetLocalLock(/*ready=*/true, 1u, 4u, 0u, 2u);
+			BrawlOnlineCore::GameAliveBeat();
+			smash4_online::MmPacket rxExplicitStart{};
+			bool sawExplicitStart = false;
+			for (int k = 0; k < 8; ++k)
+			{
+				if (!recvMockPkt(rxExplicitStart, cliAddr, 20))
+					break;
+				if (rxExplicitStart.type == smash4_online::MmMsgType::kRoomStart)
+				{
+					sawExplicitStart = true;
+					break;
+				}
+			}
+			BFG_CHECK(sawExplicitStart);
+			BFG_CHECK((rxExplicitStart.ruleset_flags & smash4_online::kRoomRulesetTeams) != 0u);
+
+			// (ii) Guest joins 4P Teams room and jumps straight to kMatchFound (no RoomReply):
+			auto runGuestMatchFoundHydration = [&](const char* reqId, const char* code, bool teamsMode, uint8_t localSlot) {
+				{
+					std::ofstream jr(tmpDir / "join-room.json", std::ios::out | std::ios::binary | std::ios::trunc);
+					jr << R"({"kind":"join","code":")" << code << R"(","maxPlayers":4,"teams":)"
+					   << (teamsMode ? "true" : "false") << R"(,"id":")" << reqId << R"("})";
+				}
+				ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+
+				const auto preSnap = BrawlOnlineCore::GetRoomSnapshot();
+				BFG_CHECK(preSnap.inRoom && preSnap.joining && preSnap.localSlot == -1 && !preSnap.isHost);
+
+				smash4_online::MmPacket rxJoin{};
+				sockaddr_in guestAddr{};
+				BFG_CHECK(recvMockPkt(rxJoin, guestAddr, 50));
+				BFG_CHECK(rxJoin.type == smash4_online::MmMsgType::kRoomJoin);
+
+				smash4_online::MmPacket mf{};
+				mf.type = smash4_online::MmMsgType::kMatchFound;
+				mf.status = smash4_online::MatchmakingError::kOk;
+				mf.client_id = rxJoin.client_id;
+				mf.room_code = code;
+				mf.match.match_id = teamsMode ? 0x29600001u : 0x29600002u;
+				mf.match.rng_seed = 0x55667788u;
+				mf.match.session_seed = teamsMode ? 0x2960000100000001ull : 0x2960000200000002ull;
+				mf.match.local_slot = localSlot;
+				mf.match.num_players = 4u;
+				mf.match.teams_enabled = teamsMode;
+				mf.match.local_team_id = static_cast<uint8_t>(localSlot & 1u);
+				mf.match.manifest_sha256 = smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256;
+				const uint32_t loopbackBe = smash4_online::parse_ipv4_be("127.0.0.1");
+				for (uint8_t s = 0u; s < 4u; ++s)
+				{
+					if (s == localSlot)
+						continue;
+					smash4_online::MatchedPeerInfo p{};
+					p.slot = s;
+					p.team_id = static_cast<uint8_t>(s & 1u);
+					p.ext_ipv4_be = loopbackBe;
+					p.ext_port = static_cast<uint16_t>(46200u + s);
+					p.lan_ipv4_be = loopbackBe;
+					p.lan_port = static_cast<uint16_t>(46200u + s);
+					p.player_tag = "Peer" + std::to_string(s + 1u);
+					mf.match.peers.push_back(p);
+				}
+				sendMockPkt(mf, guestAddr);
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+				BrawlOnlineCore::GameAliveBeat();
+
+				const auto postSnap = BrawlOnlineCore::GetRoomSnapshot();
+				BFG_CHECK(postSnap.inRoom);
+				BFG_CHECK(!postSnap.joining);
+				BFG_CHECK(!postSnap.error);
+				BFG_CHECK(postSnap.localSlot == static_cast<int>(localSlot));
+				BFG_CHECK(postSnap.hostSlot == 0);
+				BFG_CHECK(!postSnap.isHost);
+				BFG_CHECK(postSnap.slots.size() >= 4u);
+				for (size_t s = 0u; s < 4u; ++s)
+				{
+					BFG_CHECK(postSnap.slots[s].open);
+					BFG_CHECK(postSnap.slots[s].occupied);
+					BFG_CHECK(postSnap.slots[s].host == (s == 0u));
+					if (teamsMode)
+						BFG_CHECK(postSnap.slots[s].team == static_cast<uint8_t>(s & 1u));
+				}
+				BrawlOnlineCore::MatchHandover ho{};
+				BFG_CHECK(BrawlOnlineCore::TakeCompletedMatch(ho));
+				BFG_CHECK(ho.localSlot == static_cast<int>(localSlot));
+			};
+
+			runGuestMatchFoundHydration("req-296-guest-teams", "T2V2", true, 2u);
+			runGuestMatchFoundHydration("req-296-guest-ffa", "F4P4", false, 3u);
+
+			BrawlOnlineCore::Shutdown();
+			wiiunet::udp::close_sock(mockMm);
+			std::error_code rmEc;
+			fs::remove_all(tmpDir, rmEc);
+		}
+
+		// ---- 3. #297: LoopWatchStallLatch sanity check across recovery race ----
+		{
+			Rollback::LoopWatchStallLatch latch{};
+			latch.Reset(0u);
+			latch.ObserveLive(1u, wiiunet::StallCause::kNetworkStall, 1340u, 721);
+			std::string line;
+			BFG_CHECK(latch.ConsumeRelayStallLog(1u, wiiunet::StallCause::kNone, 0u, 722, 0u, line));
+			BFG_CHECK(line.find("cause=network_stall") != std::string::npos);
+			BFG_CHECK(line.find("stallMs=1340") != std::string::npos);
+			BFG_CHECK(line.find("cause=none") == std::string::npos);
+		}
+
+		std::printf("  [PASS] Suite 66: v0.3.22 #298 Mii Catch-Up Pin, #296 4P Room Hydration & #297 LoopWatch Latch\n");
+	}
 } // namespace
 
 int main()
@@ -15504,10 +15805,13 @@ int main()
 		std::printf("[64/65] TestV0322Wave2RoomCharPickPreMatchCancelAndStockCache...\n");
 		std::fflush(stdout);
 		TestV0322Wave2RoomCharPickPreMatchCancelAndStockCache();
-		std::printf("[65/65] TestV0322BugGapFixes...\n");
+		std::printf("[65/66] TestV0322BugGapFixes...\n");
 		std::fflush(stdout);
 		TestV0322BugGapFixes();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 65 SUITES PASSED\n");
+		std::printf("[66/66] TestV0322MiiCatchupPin4pRoomAndLoopWatchLatch...\n");
+		std::fflush(stdout);
+		TestV0322MiiCatchupPin4pRoomAndLoopWatchLatch();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 66 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)
