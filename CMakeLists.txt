@@ -727,6 +727,20 @@ if(CEMU_BUILD_TESTS)
 	add_test(NAME CemuRollbackIpcQuiesce COMMAND CemuRollbackIpcQuiesceTest)
 endif()
 
+if(CEMU_BUILD_TESTS AND ENABLE_VULKAN)
+	add_executable(CemuVulkanFormatFeaturesTest
+		tests/vulkan_format_features_test.cpp
+	)
+	target_include_directories(CemuVulkanFormatFeaturesTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+		${CMAKE_CURRENT_SOURCE_DIR}/dependencies/Vulkan-Headers/include
+	)
+	if(MSVC)
+		set_property(TARGET CemuVulkanFormatFeaturesTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuVulkanFormatFeatures COMMAND CemuVulkanFormatFeaturesTest)
+endif()
+
 add_subdirectory(src)
 
 if(CEMU_BUILD_TESTS AND ENABLE_4GLORY_PLUGIN)
