@@ -1309,12 +1309,41 @@ int main()
 		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 1025u, 1024u, false, false, 24u,   true));
 		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 1024u, 1025u, false, false, 24u,   true));
 
+		// 12e-float. Smash 4 non-depth floating-point HDR passes (fullscreen 1080p/720p,
+		// upscaled 1440p/4K, DRC, or scaled bloom pyramid levels) MUST compile synchronously
+		// on cold load, while depth-attached 3D gameplay on float HDR RTs MUST stay async.
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true, 1u, 1920u, 1080u, false, false, 24u,   false, true));
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true, 1u, 1920u, 1080u, false, true,  120u,  false, true));
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true, 1u, 1280u, 720u,  false, false, 24u,   false, true));
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true, 1u, 2560u, 1440u, false, false, 24u,   false, true));
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true, 2u, 3840u, 2160u, false, false, 64u,   false, true));
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true, 1u, 854u,  480u,  false, false, 24u,   false, true));
+		// Same fullscreen non-depth passes on LDR (hasFloatColorBuffer == false) stay async.
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 1920u, 1080u, false, false, 24u,  true,  false));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 2560u, 1440u, false, false, 24u,  true,  false));
+		// Depth-attached 3D gameplay on float HDR RTs MUST stay async (even with forceSyncWindow).
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 1920u, 1080u, true,  true,  6u,   true,  true));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 1920u, 1080u, true,  true,  3000u,true,  true));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 1280u, 720u,  true,  true,  3000u,true,  true));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 2560u, 1440u, true,  true,  3000u,true,  true));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 3840u, 2160u, true,  true,  3000u,true,  true));
+		// Depth-attached !Z_ENABLE with >6 indices on fullscreen float HDR stays async.
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 1920u, 1080u, true,  false, 24u,  true,  true));
+		// Non-Smash-4 or degenerate 0-extent / 0-color-buffer float passes stay async.
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, false, 1u, 1920u, 1080u, false, false, 24u, true,  true));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true,  0u, 1920u, 1080u, false, false, 24u, true,  true));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true,  1u, 0u,    1080u, false, false, 24u, true,  true));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true,  1u, 1920u, 0u,    false, false, 24u, true,  true));
+
 		// 12f. Exhaustive property check across representative matrix:
 		//   - StreamOut != 0 ALWAYS forces sync.
-		//   - Any 3D gameplay main viewport pass (TV 1920x1080, TV 1280x720, DRC 854x480 with Z_ENABLE==true
-		//     and StreamOut==0) NEVER forces sync regardless of numIndices or forceSyncWindow.
+		//   - Any 3D gameplay main viewport pass (TV 1080p/720p/1440p/4K, DRC 854x480 with Z_ENABLE==true
+		//     and StreamOut==0) NEVER forces sync regardless of numIndices, forceSyncWindow, or float CB.
+		//   - Any Smash 4 non-depth float HDR pass with >=1 color buffer ALWAYS forces sync.
 		struct ViewportCase { uint32_t w; uint32_t h; bool isMainViewport; };
 		constexpr ViewportCase kViewports[] = {
+			{ 3840u, 2160u, true  },
+			{ 2560u, 1440u, true  },
 			{ 1920u, 1080u, true  },
 			{ 1280u, 720u,  true  },
 			{ 854u,  480u,  true  },
@@ -1339,14 +1368,19 @@ int main()
 								{
 									for (bool forceWin : { false, true })
 									{
-										const bool sync = IsSmash4SyncPipelineRequired(
-											strm, isS4, numCb, vp.w, vp.h, hasDepth, zEn, idx, forceWin);
-										if (strm != 0u)
-											FG_CHECK(sync);
-										if (strm == 0u && !isS4)
-											FG_CHECK(!sync);
-										if (strm == 0u && vp.isMainViewport && hasDepth && zEn)
-											FG_CHECK(!sync);
+										for (bool hasFloatCb : { false, true })
+										{
+											const bool sync = IsSmash4SyncPipelineRequired(
+												strm, isS4, numCb, vp.w, vp.h, hasDepth, zEn, idx, forceWin, hasFloatCb);
+											if (strm != 0u)
+												FG_CHECK(sync);
+											if (strm == 0u && !isS4)
+												FG_CHECK(!sync);
+											if (strm == 0u && vp.isMainViewport && hasDepth && zEn)
+												FG_CHECK(!sync);
+											if (strm == 0u && isS4 && hasFloatCb && numCb > 0u && !hasDepth)
+												FG_CHECK(sync);
+										}
 									}
 								}
 							}
