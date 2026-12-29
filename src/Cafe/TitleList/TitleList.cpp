@@ -3,6 +3,7 @@
 
 #include "util/helpers/helpers.h"
 
+#include <condition_variable>
 #include <zarchive/zarchivereader.h>
 
 bool sTLInitialized{ false };
@@ -23,8 +24,38 @@ std::vector<fs::path> sTLScanPaths;
 // worker
 std::thread sTLRefreshWorker;
 bool sTLRefreshWorkerActive{false};
-std::atomic_uint32_t sTLRefreshRequests{};
+uint32_t sTLRefreshRequests{0};
 std::atomic_bool sTLIsScanMandatory{ false };
+std::condition_variable sTLScanFinishedCV;
+
+static void _StartRefreshWorkerLocked(std::unique_lock<std::mutex>& lock, bool (*workerFn)())
+{
+	sTLRefreshRequests++;
+	if (sTLRefreshWorkerActive)
+		return;
+	std::thread prevWorker;
+	if (sTLRefreshWorker.joinable())
+		prevWorker = std::move(sTLRefreshWorker);
+	sTLRefreshWorkerActive = true;
+	if (prevWorker.joinable())
+	{
+		lock.unlock();
+		prevWorker.join();
+		lock.lock();
+	}
+	try
+	{
+		sTLRefreshWorker = std::thread(workerFn);
+	}
+	catch (...)
+	{
+		sTLRefreshWorkerActive = false;
+		sTLRefreshRequests = 0;
+		sTLIsScanMandatory.store(false, std::memory_order_release);
+		sTLScanFinishedCV.notify_all();
+		throw;
+	}
+}
 
 // callback list
 struct TitleListCallbackEntry 
@@ -46,9 +77,42 @@ void CafeTitleList::Initialize(const fs::path cacheXmlFile)
 	LoadCacheFile();
 }
 
+void CafeTitleList::Shutdown()
+{
+	std::thread workerToJoin;
+	{
+		std::unique_lock _lock(sTLMutex);
+		sTLRefreshRequests = 0;
+		if (sTLRefreshWorker.joinable())
+			workerToJoin = std::move(sTLRefreshWorker);
+	}
+	if (workerToJoin.joinable())
+		workerToJoin.join();
+
+	std::vector<TitleInfo*> titlesToDelete;
+	{
+		std::unique_lock _lock(sTLMutex);
+		titlesToDelete.swap(sTLList);
+		sTLListPending.clear();
+		sTLMap.clear();
+		sTLScanPaths.clear();
+		sTLMLCPath.clear();
+		sTLCallbackList.clear();
+		sTLCacheFilePath.clear();
+		sTLRefreshWorkerActive = false;
+		sTLRefreshRequests = 0;
+		sTLCacheDirty = false;
+		sTLInitialized = false;
+		sTLIsScanMandatory.store(false, std::memory_order_release);
+		sTLScanFinishedCV.notify_all();
+	}
+	for (TitleInfo* ti : titlesToDelete)
+		delete ti;
+}
+
 void CafeTitleList::LoadCacheFile()
 {
-	sTLIsScanMandatory = true;
+	sTLIsScanMandatory.store(true, std::memory_order_release);
 	cemu_assert_debug(sTLInitialized);
 	cemu_assert_debug(sTLList.empty());
 	auto xmlData = FileStream::LoadIntoMemory(sTLCacheFilePath);
@@ -95,7 +159,8 @@ void CafeTitleList::LoadCacheFile()
 		}
 		AddTitle(ti);
 	}
-	sTLIsScanMandatory = false;
+	sTLIsScanMandatory.store(false, std::memory_order_release);
+	sTLScanFinishedCV.notify_all();
 }
 
 void CafeTitleList::StoreCacheFile()
@@ -171,15 +236,8 @@ void CafeTitleList::Refresh()
 {
 	std::unique_lock _lock(sTLMutex);
 	cemu_assert_debug(sTLInitialized);
-	sTLRefreshRequests++;
-	if (!sTLRefreshWorkerActive)
-	{
-		if (sTLRefreshWorker.joinable())
-			sTLRefreshWorker.join();
-		sTLRefreshWorkerActive = true;
-		sTLRefreshWorker = std::thread(RefreshWorkerThread);
-	}
-	sTLIsScanMandatory = false;
+	_StartRefreshWorkerLocked(_lock, &CafeTitleList::RefreshWorkerThread);
+	// Keep sTLIsScanMandatory true until RefreshWorkerThread publishes the scan results.
 }
 
 bool CafeTitleList::IsScanning()
@@ -190,10 +248,23 @@ bool CafeTitleList::IsScanning()
 
 void CafeTitleList::WaitForMandatoryScan()
 {
-	if (!sTLIsScanMandatory)
+	// Wait-free fast path for warm boots where title_list_cache.xml loaded cleanly.
+	if (!sTLIsScanMandatory.load(std::memory_order_acquire))
 		return;
-	while (IsScanning())
-		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	std::unique_lock _lock(sTLMutex);
+	if (!sTLIsScanMandatory.load(std::memory_order_acquire))
+		return;
+	if (!sTLInitialized)
+	{
+		sTLIsScanMandatory.store(false, std::memory_order_release);
+		sTLScanFinishedCV.notify_all();
+		return;
+	}
+	if (!sTLRefreshWorkerActive)
+		_StartRefreshWorkerLocked(_lock, &CafeTitleList::RefreshWorkerThread);
+	sTLScanFinishedCV.wait(_lock, [] {
+		return !sTLIsScanMandatory.load(std::memory_order_acquire);
+	});
 }
 
 void _RemoveTitleFromMultimap(TitleInfo* titleInfo)
@@ -259,20 +330,45 @@ void CafeTitleList::AddTitleFromPath(fs::path path)
 bool CafeTitleList::RefreshWorkerThread()
 {
 	SetThreadName("TitleListWorker");
-	while (sTLRefreshRequests.load())
+	struct MandatoryScanGuard
 	{
-		sTLRefreshRequests.store(0);
-		try
+		bool finalized{ false };
+		~MandatoryScanGuard() noexcept
 		{
+			if (finalized)
+				return;
+			std::unique_lock _lock(sTLMutex);
+			sTLRefreshWorkerActive = false;
+			sTLIsScanMandatory.store(false, std::memory_order_release);
+			sTLScanFinishedCV.notify_all();
+		}
+	} workerGuard;
+
+	while (true)
+	{
+		fs::path mlcPath;
+		std::vector<fs::path> gamePaths;
+		{
+			std::unique_lock _lock(sTLMutex);
+			if (sTLRefreshRequests == 0)
+			{
+				sTLRefreshWorkerActive = false;
+				sTLIsScanMandatory.store(false, std::memory_order_release);
+				sTLScanFinishedCV.notify_all();
+				workerGuard.finalized = true;
+				break;
+			}
+			sTLRefreshRequests = 0;
 			// create copies of all the paths
-			sTLMutex.lock();
-			fs::path mlcPath = sTLMLCPath;
-			std::vector<fs::path> gamePaths = sTLScanPaths;
+			mlcPath = sTLMLCPath;
+			gamePaths = sTLScanPaths;
 			// remember the current list of known titles
 			// during the scanning process we will erase matches from the pending list
 			// at the end of scanning, we can then use this list to identify and remove any titles that are no longer discoverable
 			sTLListPending = sTLList;
-			sTLMutex.unlock();
+		}
+		try
+		{
 			// scan game paths
 			for (auto& it : gamePaths)
 				ScanGamePath(it);
@@ -330,26 +426,53 @@ bool CafeTitleList::RefreshWorkerThread()
 			std::unique_lock _lock(sTLMutex);
 			sTLListPending.clear();
 		}
-	}
-	bool shouldStoreCache = false;
-	{
-		std::unique_lock _lock(sTLMutex);
-		sTLRefreshWorkerActive = false;
-		// send notification that scanning finished
-		CafeTitleListCallbackEvent evt;
-		evt.eventType = CafeTitleListCallbackEvent::TYPE::SCAN_FINISHED;
-		evt.titleInfo = nullptr;
-		auto callbacksSnapshot = sTLCallbackList;
-		for (auto& it : callbacksSnapshot)
-			it.cb(&evt, it.ctx);
-		if (sTLCacheDirty)
+
+		bool shouldStoreCache = false;
 		{
-			shouldStoreCache = true;
-			sTLCacheDirty = false;
+			std::unique_lock _lock(sTLMutex);
+			if (sTLRefreshRequests > 0)
+				continue;
+			// All requested scans have published their titles into sTLList/sTLMap.
+			// Clear the mandatory scan flag and wake waiters before cache file I/O.
+			if (sTLIsScanMandatory.load(std::memory_order_relaxed))
+			{
+				sTLIsScanMandatory.store(false, std::memory_order_release);
+				sTLScanFinishedCV.notify_all();
+			}
+			if (sTLCacheDirty)
+			{
+				shouldStoreCache = true;
+				sTLCacheDirty = false;
+			}
+		}
+		if (shouldStoreCache)
+			StoreCacheFile();
+
+		// Re-check for refresh requests that arrived while StoreCacheFile() ran before marking inactive.
+		{
+			std::unique_lock _lock(sTLMutex);
+			if (sTLRefreshRequests > 0)
+				continue;
+			sTLRefreshWorkerActive = false;
+			sTLIsScanMandatory.store(false, std::memory_order_release);
+			sTLScanFinishedCV.notify_all();
+			workerGuard.finalized = true;
+			// send notification that scanning finished
+			CafeTitleListCallbackEvent evt;
+			evt.eventType = CafeTitleListCallbackEvent::TYPE::SCAN_FINISHED;
+			evt.titleInfo = nullptr;
+			auto callbacksSnapshot = sTLCallbackList;
+			try
+			{
+				for (auto& it : callbacksSnapshot)
+					it.cb(&evt, it.ctx);
+			}
+			catch (...)
+			{
+			}
+			break;
 		}
 	}
-	if (shouldStoreCache)
-		StoreCacheFile();
 	return true;
 }
 

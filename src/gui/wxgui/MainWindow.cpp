@@ -343,6 +343,7 @@ MainWindow::MainWindow()
 	}
 	else if (load_title_id)
 	{
+		CafeTitleList::WaitForMandatoryScan();
 		TitleInfo info;
 		TitleId baseId;
 		if (CafeTitleList::FindBaseTitleId(load_title_id.value(), baseId) && CafeTitleList::GetFirstByTitleId(baseId, info))
@@ -524,6 +525,10 @@ bool MainWindow::FileLoad(const fs::path launchPath, wxLaunchGameEvent::INITIATE
 	TitleInfo launchTitle{ launchPath };
 	if (launchTitle.IsValid())
 	{
+		// Wait for any cold-cache title scan before inserting a temporary launch entry so
+		// the initial scan's pending-title sweep cannot prune launchPath and so Update/DLC
+		// titles are already populated before mounting.
+		CafeTitleList::WaitForMandatoryScan();
 		// the title might not be in the TitleList, so we add it as a temporary entry
 		CafeTitleList::AddTitleFromPath(launchPath);
 		// title is valid, launch from TitleId

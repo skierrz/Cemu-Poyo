@@ -827,4 +827,22 @@ if(CEMU_BUILD_TESTS AND ENABLE_4GLORY_PLUGIN)
 		pugixml::pugixml
 	)
 	add_test(NAME CemuMappedControllerSampling COMMAND CemuMappedControllerSamplingTest)
+
+	add_executable(CemuTitleListMandatoryScanTest
+		tests/titlelist_mandatory_scan_test.cpp
+		src/Cafe/TitleList/TitleList.cpp
+	)
+	if(MSVC)
+		set_property(TARGET CemuTitleListMandatoryScanTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	target_precompile_headers(CemuTitleListMandatoryScanTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/Common/precompiled.h")
+	target_include_directories(CemuTitleListMandatoryScanTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuTitleListMandatoryScanTest PRIVATE
+		CemuCommon
+		pugixml::pugixml
+		ZArchive::zarchive
+	)
+	add_test(NAME CemuTitleListMandatoryScan COMMAND CemuTitleListMandatoryScanTest)
 endif()
