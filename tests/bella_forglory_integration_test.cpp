@@ -18359,7 +18359,9 @@ namespace
 		VulkanRenderer_ResetMatchStats();
 
 		std::printf("  [PASS] Suite 77: Speculative-KO Rollback Rewind Telemetry Non-Corruption\n");
-	// 76. Phase A1: Host Sit-Out, RoomMemberStateExt (WATCHING/ForceSitOut/Kick/8P cap),
+	}
+
+	// 78. Phase A1: Host Sit-Out, RoomMemberStateExt (WATCHING/ForceSitOut/Kick/8P cap),
 	//     RoomWatch -> CSS latch cleanup, 8P RoomSetSlot/Teams, and BrawlOnline Room CSS status lines.
 	void TestV0328PhaseA1HostSitOut8pCapacityAndRoomWatchLatches()
 	{
