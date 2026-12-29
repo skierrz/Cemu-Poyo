@@ -20,9 +20,9 @@
 #if !defined(CEMU_SPECTATE_HEADLESS_TEST)
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#include "Cafe/Rollback/Rollback.h"
 #include "Cemu/Logging/CemuLogging.h"
 #include "audio/IAudioAPI.h"
-#include "config/ActiveSettings.h"
 #include "config/LaunchSettings.h"
 #include <shared_mutex>
 #endif
@@ -296,6 +296,9 @@ namespace Smash4Spectate
 			std::array<uint32_t, 8> activeVpadTrig{};
 			std::array<uint32_t, 8> activeVpadRelease{};
 			uint32_t catchupFrameCounter = 0u;
+			bool wasBuffering = false;
+			bool wasFastForward = false;
+			PacingStateForTest lastPacing{};
 
 			// Overlay & Chat IPC state.
 			OverlaySnapshot overlay{};
@@ -401,7 +404,11 @@ namespace Smash4Spectate
 			g_sp.overlay.liveLagSeconds = dec.live_lag_seconds;
 			g_sp.overlay.catchingUp = dec.fast_forward_catchup || g_sp.forceCatchUp;
 			g_sp.overlay.muteAudio = ((dec.mute_audio && !drainingCutFile) || g_sp.forceCatchUp);
-			g_sp.overlay.presentStride = std::max<uint32_t>(1u, dec.present_stride);
+			g_sp.overlay.presentStride = std::max<uint32_t>(
+				1u,
+				dec.fast_forward_catchup
+					? dec.present_stride
+					: (g_sp.forceCatchUp ? smash4_online::kSpectateCatchupPresentStride : 1u));
 			g_sp.overlay.closeOnEnd = g_sp.comm.closeOnEnd;
 			g_sp.overlay.banner = g_sp.comm.banner;
 			g_sp.overlay.errorMessage = st.error_message;
@@ -529,6 +536,9 @@ namespace Smash4Spectate
 			g_sp.activeGcMask = 0u;
 			g_sp.activeGcPads.fill(GameCube::PadStatus::Neutral());
 			g_sp.catchupFrameCounter = 0u;
+			g_sp.wasBuffering = false;
+			g_sp.wasFastForward = false;
+			g_sp.lastPacing = {};
 
 			auto jcfg = smash4_online::SpectateJitterConfig::from_target_buffer(
 				smash4_online::kSpectateDefaultLiveBufferFrames);
@@ -723,6 +733,7 @@ namespace Smash4Spectate
 		                             smash4_online::SpectateLiveEdgeDecision& outDec)
 		{
 			outDec = g_sp.client.evaluate_live_edge();
+			bool didBufferWait = false;
 			if (allowBufferWait)
 			{
 				// Hold cleanly on initial buffer or underrun without advancing guest simulation frames
@@ -742,6 +753,7 @@ namespace Smash4Spectate
 					const bool hasNext = (g_sp.activeQueueIndex + 1u) < g_sp.comm.queue.size();
 					if (curCutNow || (g_sp.comm.streamOver && !hasNext))
 						break;
+					didBufferWait = true;
 					g_hostAudioMute.SetMuted(true);
 					g_skipPresentCatchupAtomic.store(false, std::memory_order_release);
 					UpdateOverlaySnapshotLocked(outDec);
@@ -775,34 +787,56 @@ namespace Smash4Spectate
 				}
 			}
 
-			if (g_sp.forceCatchUp && outDec.buffered_ahead_frames <= smash4_online::kSpectateDefaultLiveBufferFrames)
-				g_sp.forceCatchUp = false;
+			const bool curCutNow = (g_sp.activeQueueIndex < g_sp.comm.queue.size()) &&
+			                       g_sp.comm.queue[g_sp.activeQueueIndex].cut;
+			const bool drainingCutFile = curCutNow && outDec.hold_playback && outDec.buffered_ahead_frames > 0u;
+			const bool isBufferingNow = outDec.hold_playback && !drainingCutFile;
 
-			const bool fastForward = outDec.fast_forward_catchup || g_sp.forceCatchUp;
+			if (g_sp.forceCatchUp &&
+			    (isBufferingNow || outDec.buffered_ahead_frames <= smash4_online::kSpectateDefaultLiveBufferFrames))
+			{
+				g_sp.forceCatchUp = false;
+			}
+
+			const bool fastForward = !isBufferingNow && (outDec.fast_forward_catchup || g_sp.forceCatchUp);
+			bool skipPresentNow = false;
 			if (fastForward)
 			{
 				g_hostAudioMute.SetMuted(true);
-#if !defined(CEMU_SPECTATE_HEADLESS_TEST)
-				if (ActiveSettings::GetTimerShiftFactor() != 0)
-					ActiveSettings::SetTimerShiftFactor(0);
-#endif
 				++g_sp.catchupFrameCounter;
-				const uint32_t stride = std::max<uint32_t>(1u, outDec.present_stride);
-				g_skipPresentCatchupAtomic.store((g_sp.catchupFrameCounter % stride) != 0u, std::memory_order_release);
+				const uint32_t stride = std::max<uint32_t>(
+					1u,
+					outDec.fast_forward_catchup
+						? outDec.present_stride
+						: smash4_online::kSpectateCatchupPresentStride);
+				skipPresentNow = (g_sp.catchupFrameCounter % stride) != 0u;
+				g_skipPresentCatchupAtomic.store(skipPresentNow, std::memory_order_release);
 			}
 			else
 			{
-				g_hostAudioMute.SetMuted(false);
-#if !defined(CEMU_SPECTATE_HEADLESS_TEST)
-				if (ActiveSettings::GetTimerShiftFactor() != 3)
-					ActiveSettings::SetTimerShiftFactor(3);
-#endif
+				const bool muteForBuffering = isBufferingNow &&
+					(outDec.phase == smash4_online::SpectatePlaybackPhase::kBufferingInitial ||
+					 outDec.phase == smash4_online::SpectatePlaybackPhase::kUnderrunBuffering);
+				g_hostAudioMute.SetMuted(muteForBuffering);
 				g_sp.catchupFrameCounter = 0u;
+				skipPresentNow = false;
 				g_skipPresentCatchupAtomic.store(false, std::memory_order_release);
 			}
 
-			const bool curCutNow = (g_sp.activeQueueIndex < g_sp.comm.queue.size()) &&
-			                       g_sp.comm.queue[g_sp.activeQueueIndex].cut;
+			const bool resetPacer = didBufferWait ||
+			                        (g_sp.wasBuffering && !isBufferingNow) ||
+			                        (g_sp.wasFastForward != fastForward);
+			g_sp.wasBuffering = isBufferingNow;
+			g_sp.wasFastForward = fastForward;
+			g_sp.lastPacing.targetSpeed = outDec.target_speed;
+			g_sp.lastPacing.fastForward = fastForward;
+			g_sp.lastPacing.skipPresent = skipPresentNow;
+			g_sp.lastPacing.resetPacer = resetPacer;
+			++g_sp.lastPacing.updateCount;
+#if !defined(CEMU_SPECTATE_HEADLESS_TEST)
+			Rollback::SetSpectatePlaybackPacing(outDec.target_speed, fastForward, skipPresentNow, resetPacer);
+#endif
+
 			smash4_online::ReplayCursorStep step{};
 			if (!inOutNeedDisengage)
 			{
@@ -810,8 +844,7 @@ namespace Smash4Spectate
 				{
 					ApplyDecodedReplayStepLocked(step);
 				}
-				else if (curCutNow && outDec.hold_playback && outDec.buffered_ahead_frames > 0u &&
-				         g_sp.client.cursor().next_frame(step))
+				else if (drainingCutFile && g_sp.client.cursor().next_frame(step))
 				{
 					// File is permanently cut (no further chunks or S4SE will arrive) with fewer
 					// buffered frames than the live-edge target: drain remaining frames cleanly.
@@ -1484,10 +1517,6 @@ namespace Smash4Spectate
 			g_sp.exitRequested = true;
 			g_hostAudioMute.SetMuted(false);
 		}
-#if !defined(CEMU_SPECTATE_HEADLESS_TEST)
-		if (ActiveSettings::GetTimerShiftFactor() != 3)
-			ActiveSettings::SetTimerShiftFactor(3);
-#endif
 		g_sp.bufferWaitCv.notify_all();
 	}
 
@@ -1506,6 +1535,9 @@ namespace Smash4Spectate
 			g_sp.baseSnapshotReady = false;
 			g_sp.hasActiveStep = false;
 			g_sp.activeFrameIndex = -1;
+			g_sp.wasBuffering = false;
+			g_sp.wasFastForward = false;
+			g_sp.lastPacing = {};
 			g_sp.client.reset();
 			g_sp.overlay = {};
 			g_sp.chat = {};
@@ -1517,10 +1549,6 @@ namespace Smash4Spectate
 		}
 #if !defined(CEMU_SPECTATE_HEADLESS_TEST)
 		Rollback::SetSpectatePlayback(false, 0u, 0u, {});
-#endif
-#if !defined(CEMU_SPECTATE_HEADLESS_TEST)
-		if (ActiveSettings::GetTimerShiftFactor() != 3)
-			ActiveSettings::SetTimerShiftFactor(3);
 #endif
 		g_sp.bufferWaitCv.notify_all();
 	}
@@ -1595,8 +1623,6 @@ namespace Smash4Spectate
 				g_hostAudioMute.SetMuted(false);
 				Rollback::SetSpectatePlayback(false, 0u, 0u, {});
 				Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
-				if (ActiveSettings::GetTimerShiftFactor() != 3)
-					ActiveSettings::SetTimerShiftFactor(3);
 			}
 			if (needCloseApp)
 			{
@@ -1751,8 +1777,6 @@ namespace Smash4Spectate
 			g_hostAudioMute.SetMuted(false);
 			Rollback::SetSpectatePlayback(false, 0u, 0u, {});
 			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
-			if (ActiveSettings::GetTimerShiftFactor() != 3)
-				ActiveSettings::SetTimerShiftFactor(3);
 		}
 		if (needLaunch)
 		{
@@ -1994,11 +2018,17 @@ namespace Smash4Spectate
 		WriteStatusJsonLocked(true);
 	}
 
+	PacingStateForTest GetLastPacingStateForTest() noexcept
+	{
+		std::lock_guard lk(g_sp.mtx);
+		return g_sp.lastPacing;
+	}
+
 	bool PollOnceForTest(bool launchReady, bool inMatch, bool* outRequestedLaunch, Smash4Online::MatchSetup* outSetup)
 	{
 		if (outRequestedLaunch)
 			*outRequestedLaunch = false;
-		std::lock_guard lk(g_sp.mtx);
+		std::unique_lock lk(g_sp.mtx);
 		if (!g_sp.enabled)
 			return false;
 		g_sp.baseSnapshotReady = launchReady;
@@ -2033,22 +2063,15 @@ namespace Smash4Spectate
 			}
 		}
 
-		auto dec = g_sp.client.evaluate_live_edge();
+		smash4_online::SpectateLiveEdgeDecision dec{};
 		if (inMatch && g_sp.matchLaunchedForCurrentFile)
 		{
 			g_sp.matchSimStarted = true;
-			const bool curCutNow = (g_sp.activeQueueIndex < g_sp.comm.queue.size()) &&
-			                       g_sp.comm.queue[g_sp.activeQueueIndex].cut;
-			smash4_online::ReplayCursorStep step{};
-			if (!dec.hold_playback && g_sp.client.step_playback_frame(step))
-			{
-				ApplyDecodedReplayStepLocked(step);
-			}
-			else if (curCutNow && dec.hold_playback && dec.buffered_ahead_frames > 0u &&
-			         g_sp.client.cursor().next_frame(step))
-			{
-				ApplyDecodedReplayStepLocked(step);
-			}
+			StepPlaybackFrameLocked(lk, /*allowBufferWait=*/false, dummyD, dec);
+		}
+		else
+		{
+			dec = g_sp.client.evaluate_live_edge();
 		}
 		UpdateOverlaySnapshotLocked(dec);
 		WriteStatusJsonLocked(true);
