@@ -236,11 +236,13 @@ namespace Rollback
 		float triggerR = 0.0f;
 		bool hasRawGC = false;
 		GameCube::PadStatus rawGC{};
+		uint32_t rawMappedVpadButtons = 0u;
 	};
 	bool TryGetRollbackInput(int32_t channel, PadInput& out);
 	bool TryGetRollbackGCInput(int32_t port, GameCube::PadStatus& out);
 	// Queries the 1000 Hz online mapped-controller sampler's MappedHistory<512> at scheduled `due`.
-	bool TryGetMappedHostGcPadAt(GameCube::Clock::time_point due, GameCube::PadStatus& outPad) noexcept;
+	bool TryGetMappedHostGcPadAt(GameCube::Clock::time_point due, GameCube::PadStatus& outPad,
+	                             uint32_t* rawMappedVpadOut = nullptr) noexcept;
 
 	inline constexpr size_t kMaxReplaySlots = 8u;
 

@@ -17522,6 +17522,151 @@ namespace
 
 		std::printf("  [PASS] Suite 75: 0.3.27 Bug #343 Boot-to-Online Pad Seeding & Post-RestoreBaseSnapshot Cursor Reconcile\n");
 	}
+
+	void TestV0328LrasDelayAlignTelemetryAndP2Polish()
+	{
+		namespace fs = std::filesystem;
+		const fs::path tmpDir = fs::temp_directory_path() / "forglory_v0328_lras_p2_test";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+
+		// Part B.3 (RED-before-fix): .sm4rep binary round-trip MUST preserve per-slot handicapIdx
+		// and derive handicap_pct via retail handicap_damage_for_idx (idx=7 -> 80% Turbo, idx=11 -> 200%, idx=12 -> 300%),
+		// NOT linear idx * 10u!
+		{
+			BrawlOnlineCore::Shutdown();
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::SetReplayDirOverride((tmpDir / "replays").string());
+			ForGloryOnline::CoreBackend::SetReplayRecordingEnabledOverride(true);
+			BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", 43997, {}, {});
+
+			// Case 1: 4xM Direct/Room Turbo + custom handicap (slot 0: idx=7 -> 80%, slot 1: idx=11 -> 200%, slot 2: idx=0 -> 0%).
+			// Omitting top-level handicapPct verifies ReplayBeginGame derives 200% via handicap_damage_for_idx(11), not 110%.
+			BrawlOnlineCore::ReplaySessionMeta hcMeta{};
+			hcMeta.matchId = "forxm-handicap-perslot-replay-test";
+			hcMeta.gameNumber = 1u;
+			hcMeta.listed = false;
+			hcMeta.infoJson =
+				"{\"mode\":\"direct\",\"inRoom\":false,\"ranked\":false,\"localSlot\":0,\"localDelay\":2}";
+			hcMeta.setupJson =
+				"{\"stageId\":30,\"stageForm\":0,\"style\":1,\"damageRatio\":10,\"itemFrequency\":0,"
+				"\"scoreDisplay\":false,\"damageGauge\":true,\"stockCount\":4,\"timeMinutes\":8,"
+				"\"teamBattle\":false,\"teamAttack\":true,\"allowCustomMiiSize\":false,"
+				"\"customSpecialsEnabled\":false,\"gcSlotMask\":7,\"matchSeed\":\"987654321012345\","
+				"\"players\":["
+				"{\"slot\":0,\"active\":true,\"isCpu\":false,\"fighterId\":4,\"costumeId\":0,\"teamId\":0,\"handicapIdx\":7,\"nametag\":\"TURBO\"},"
+				"{\"slot\":1,\"active\":true,\"isCpu\":false,\"fighterId\":21,\"costumeId\":1,\"teamId\":0,\"handicapIdx\":11,\"nametag\":\"HC200\"},"
+				"{\"slot\":2,\"active\":true,\"isCpu\":false,\"fighterId\":2,\"costumeId\":0,\"teamId\":0,\"handicapIdx\":0,\"nametag\":\"NORM\"}"
+				"]}";
+			BFG_CHECK(ForGloryOnline::CoreBackend::ReplayBeginGame(hcMeta));
+			for (uint32_t f = 0u; f < 4u; ++f)
+			{
+				BrawlOnlineCore::ReplayFrameRecord fr{};
+				fr.frame = f;
+				fr.portsMask = 0x07u;
+				fr.checksum = 0x55000000u + f;
+				for (int s = 0; s < 3; ++s)
+				{
+					fr.padSlots[s][0] = static_cast<uint8_t>('S');
+					fr.padSlots[s][1] = 1u;
+					fr.padSlots[s][4] = 128u;
+					fr.padSlots[s][5] = 128u;
+				}
+				ForGloryOnline::CoreBackend::ReplayRecordFrame(fr);
+			}
+			ForGloryOnline::CoreBackend::ReplayEndGame("{\"aborted\":false,\"lastFrame\":4,\"winnerSlot\":0,\"endMethod\":1}", 4u);
+			bool rRec = false;
+			std::string rPath;
+			uint32_t rFrames = 0u, rSpec = 0u;
+			ForGloryOnline::CoreBackend::ReplayGetStats(rRec, rPath, rFrames, rSpec);
+			BFG_CHECK(!rRec && rFrames == 4u && !rPath.empty());
+
+			smash4_online::ParsedSm4Rep rParsed{};
+			std::string rErr;
+			BFG_CHECK(ForGloryOnline::CoreBackend::ReplayLoadParsed(rPath, rParsed, rErr));
+			BFG_CHECK(rParsed.meta.handicap_pct == 200u);
+			BFG_CHECK(rParsed.meta.players.size() == 3u);
+
+			BrawlOnlineCore::LoadedReplay rLoaded{};
+			BFG_CHECK(ForGloryOnline::CoreBackend::ReplayLoadForPlayback(rPath, rLoaded, rErr));
+			picojson::value rsv;
+			BFG_CHECK(picojson::parse(rsv, rLoaded.setupJson).empty() && rsv.is<picojson::object>());
+			const auto& ro = rsv.get<picojson::object>();
+			BFG_CHECK(static_cast<int>(ro.at("handicapPct").get<double>()) == 200);
+			const auto& parr = ro.at("players").get<picojson::array>();
+			int gotIdx[3] = { -1, -1, -1 };
+			for (const auto& pv : parr)
+			{
+				const auto& po = pv.get<picojson::object>();
+				const int sl = static_cast<int>(po.at("slot").get<double>());
+				if (sl >= 0 && sl < 3)
+				{
+					auto hit = po.find("handicapIdx");
+					BFG_CHECK(hit != po.end() && hit->second.is<double>());
+					gotIdx[sl] = static_cast<int>(hit->second.get<double>());
+				}
+			}
+			BFG_CHECK(gotIdx[0] == 7 && gotIdx[1] == 11 && gotIdx[2] == 0);
+			BFG_CHECK(smash4_online::guest_layout::handicap_damage_for_idx(static_cast<uint8_t>(gotIdx[0])) == 80u);
+			BFG_CHECK(smash4_online::guest_layout::handicap_damage_for_idx(static_cast<uint8_t>(gotIdx[1])) == 200u);
+			BFG_CHECK(smash4_online::guest_layout::handicap_damage_for_idx(static_cast<uint8_t>(gotIdx[2])) == 0u);
+			// Verify ReplayPlayerMeta::player_flags preserved both Local bit and unpacked handicapIdx on binary wire.
+			BFG_CHECK((rParsed.meta.players[0].player_flags & smash4_online::kReplayPlayerFlagLocal) != 0u);
+			BFG_CHECK(Smash4Online::UnpackReplayPlayerHandicapIdx(rParsed.meta.players[0].player_flags) == 7u);
+			BFG_CHECK(Smash4Online::UnpackReplayPlayerHandicapIdx(rParsed.meta.players[1].player_flags) == 11u);
+			BFG_CHECK(Smash4Online::UnpackReplayPlayerHandicapIdx(rParsed.meta.players[2].player_flags) == 0u);
+
+			// Case 2: 4xM Turbo-only (slot 0: idx=7 -> 80% Turbo, slot 1: idx=12 -> 300%) round-trips cleanly.
+			BrawlOnlineCore::ReplaySessionMeta turboMeta{};
+			turboMeta.matchId = "forxm-turbo-300-replay-test";
+			turboMeta.gameNumber = 2u;
+			turboMeta.listed = false;
+			turboMeta.infoJson = "{\"mode\":\"room\",\"inRoom\":true,\"ranked\":false,\"localSlot\":1,\"localDelay\":1}";
+			turboMeta.setupJson =
+				"{\"stageId\":1,\"stageForm\":0,\"style\":1,\"damageRatio\":10,\"itemFrequency\":0,"
+				"\"scoreDisplay\":false,\"damageGauge\":true,\"stockCount\":4,\"timeMinutes\":8,"
+				"\"teamBattle\":false,\"teamAttack\":true,\"allowCustomMiiSize\":false,"
+				"\"customSpecialsEnabled\":false,\"gcSlotMask\":3,\"matchSeed\":\"1122334455667788\","
+				"\"players\":["
+				"{\"slot\":0,\"active\":true,\"isCpu\":false,\"fighterId\":4,\"costumeId\":0,\"teamId\":0,\"handicapIdx\":7,\"nametag\":\"P1\"},"
+				"{\"slot\":1,\"active\":true,\"isCpu\":false,\"fighterId\":21,\"costumeId\":0,\"teamId\":0,\"handicapIdx\":12,\"nametag\":\"P2\"}"
+				"]}";
+			BFG_CHECK(ForGloryOnline::CoreBackend::ReplayBeginGame(turboMeta));
+			for (uint32_t f = 0u; f < 3u; ++f)
+			{
+				BrawlOnlineCore::ReplayFrameRecord fr{};
+				fr.frame = f;
+				fr.portsMask = 0x03u;
+				fr.checksum = 0x66000000u + f;
+				for (int s = 0; s < 2; ++s)
+				{
+					fr.padSlots[s][0] = static_cast<uint8_t>('S');
+					fr.padSlots[s][1] = 1u;
+					fr.padSlots[s][4] = 128u;
+					fr.padSlots[s][5] = 128u;
+				}
+				ForGloryOnline::CoreBackend::ReplayRecordFrame(fr);
+			}
+			ForGloryOnline::CoreBackend::ReplayEndGame("{\"aborted\":false,\"lastFrame\":3,\"winnerSlot\":1,\"endMethod\":1}", 3u);
+			std::string tPath;
+			uint32_t tFrames = 0u, tSpec = 0u;
+			ForGloryOnline::CoreBackend::ReplayGetStats(rRec, tPath, tFrames, tSpec);
+			BFG_CHECK(!rRec && tFrames == 3u && !tPath.empty());
+			smash4_online::ParsedSm4Rep tParsed{};
+			BFG_CHECK(ForGloryOnline::CoreBackend::ReplayLoadParsed(tPath, tParsed, rErr));
+			BFG_CHECK(tParsed.meta.handicap_pct == 300u);
+			BFG_CHECK(Smash4Online::UnpackReplayPlayerHandicapIdx(tParsed.meta.players[0].player_flags) == 7u);
+			BFG_CHECK(Smash4Online::UnpackReplayPlayerHandicapIdx(tParsed.meta.players[1].player_flags) == 12u);
+
+			ForGloryOnline::CoreBackend::SetReplayDirOverride({});
+			ForGloryOnline::CoreBackend::SetReplayRecordingEnabledOverride(std::nullopt);
+			BrawlOnlineCore::Shutdown();
+		}
+
+		fs::remove_all(tmpDir, ec);
+		std::printf("  [PASS] Suite 76: 0.3.28 LRAS Delay-Align, Telemetry & 0.3.27 P2 Polish\n");
+	}
 } // namespace
 
 int main()
@@ -17750,10 +17895,13 @@ int main()
 		std::printf("[74/75] TestV0327CrossFeatureCompositionSuite...\n");
 		std::fflush(stdout);
 		TestV0327CrossFeatureCompositionSuite();
-		std::printf("[75/75] TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile...\n");
+		std::printf("[75/76] TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile...\n");
 		std::fflush(stdout);
 		TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 75 SUITES PASSED\n");
+		std::printf("[76/76] TestV0328LrasDelayAlignTelemetryAndP2Polish...\n");
+		std::fflush(stdout);
+		TestV0328LrasDelayAlignTelemetryAndP2Polish();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 76 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

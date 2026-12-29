@@ -2283,7 +2283,15 @@ namespace Rollback
 			return false;
 
 		WireInput localWire = PackInput(localInput);
+		const int32_t prevLocalFrame = gekko_local_input_frame(m_gekko, m_localHandle);
 		gekko_add_local_input(m_gekko, m_localHandle, &localWire);
+		const int32_t addedLocalFrame = gekko_local_input_frame(m_gekko, m_localHandle);
+		if (addedLocalFrame >= 0 && addedLocalFrame > prevLocalFrame)
+		{
+			RecordDelayedLocalMappedVpadHold(
+				static_cast<uint64_t>(addedLocalFrame),
+				localInput.rawMappedVpadButtons);
+		}
 		gekko_send_local_inputs(m_gekko);
 		{
 			std::lock_guard _lk(m_ioMtx);

@@ -294,7 +294,7 @@ namespace Smash4Online
 					p.fighterId = static_cast<uint8_t>(safeInt(pnum("fighterId", 255.0), 0, 255, 255));
 					p.costumeId = static_cast<uint8_t>(safeInt(pnum("costumeId", 0.0), 0, 255, 0));
 					p.teamId = static_cast<uint8_t>(safeInt(pnum("teamId", 0.0), 0, 3, 0));
-					p.handicapIdx = static_cast<uint8_t>(safeInt(pnum("handicapIdx", 0.0), 0, 30, 0));
+					p.handicapIdx = static_cast<uint8_t>(safeInt(pnum("handicapIdx", 0.0), 0, static_cast<int>(kMaxRetailHandicapIdx), 0));
 					p.cpuLevel = static_cast<uint8_t>(safeInt(pnum("cpuLevel", 0.0), 0, 9, 0));
 					p.padSlot = static_cast<int8_t>(safeInt(pnum("padSlot", -1.0), -1, 16, -1));
 					if (auto pit = po.find("nametag"); pit != po.end() && pit->second.is<std::string>())
@@ -427,7 +427,16 @@ namespace Smash4Online
 			for (int i = 0; i < 8; ++i)
 			{
 				if (s.players[i].active && s.players[i].handicapIdx > 0u)
-					maxHandicapPct = std::max<uint16_t>(maxHandicapPct, static_cast<uint16_t>(s.players[i].handicapIdx * 10u));
+				{
+#if defined(ENABLE_4GLORY_PLUGIN)
+					const uint8_t clampedIdx = std::min<uint8_t>(s.players[i].handicapIdx, smash4_online::guest_layout::kMaxHandicapIdx);
+					const uint16_t slotPct = smash4_online::guest_layout::handicap_damage_for_idx(clampedIdx);
+#else
+					const uint8_t clampedIdx = std::min<uint8_t>(s.players[i].handicapIdx, kMaxRetailHandicapIdx);
+					const uint16_t slotPct = RetailHandicapDamageForIdx(clampedIdx);
+#endif
+					maxHandicapPct = std::max<uint16_t>(maxHandicapPct, slotPct);
+				}
 			}
 			o["handicapPct"] = picojson::value(static_cast<double>(maxHandicapPct));
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -548,7 +557,16 @@ namespace Smash4Online
 		for (int s = 0; s < 8; ++s)
 		{
 			if (curSetup.players[s].active && curSetup.players[s].handicapIdx > 0u)
-				handicapPct = std::max<uint16_t>(handicapPct, static_cast<uint16_t>(curSetup.players[s].handicapIdx * 10u));
+			{
+#if defined(ENABLE_4GLORY_PLUGIN)
+				const uint8_t clampedIdx = std::min<uint8_t>(curSetup.players[s].handicapIdx, smash4_online::guest_layout::kMaxHandicapIdx);
+				const uint16_t slotPct = smash4_online::guest_layout::handicap_damage_for_idx(clampedIdx);
+#else
+				const uint8_t clampedIdx = std::min<uint8_t>(curSetup.players[s].handicapIdx, kMaxRetailHandicapIdx);
+				const uint16_t slotPct = RetailHandicapDamageForIdx(clampedIdx);
+#endif
+				handicapPct = std::max<uint16_t>(handicapPct, slotPct);
+			}
 		}
 		if (g_inRoomSessionMode && g_roomRules.handicap && g_roomRules.handicapMaxPercent > handicapPct)
 			handicapPct = std::min<uint16_t>(g_roomRules.handicapMaxPercent, 300u);
@@ -828,6 +846,7 @@ namespace Smash4Online
 					? parsed.meta.match_seed
 					: (parsed.meta.has_match_setup ? parsed.meta.match_setup.match_seed : 0x534D345355533330ULL);
 
+				const bool headerHadHandicapPct = (replayRules.handicapPct > 0u);
 				const bool allowModKc = smash4_online::is_non_zero_manifest(parsed.meta.manifest_sha256) &&
 					!smash4_online::is_canonical_vanilla_manifest(parsed.meta.manifest_sha256);
 
@@ -888,6 +907,15 @@ namespace Smash4Online
 						if (matchedRpm->team_id != smash4_online::kReplayNoTeam)
 							p.teamId = matchedRpm->team_id;
 						p.isCpu = ((matchedRpm->player_flags & smash4_online::kReplayPlayerFlagCpu) != 0u);
+						const uint8_t unpackedHcIdx = UnpackReplayPlayerHandicapIdx(matchedRpm->player_flags);
+						if (unpackedHcIdx > 0u)
+						{
+							const uint16_t slotDmg = smash4_online::guest_layout::handicap_damage_for_idx(unpackedHcIdx);
+							if (!headerHadHandicapPct && slotDmg > replayRules.handicapPct)
+								replayRules.handicapPct = slotDmg;
+							p.handicapIdx = smash4_online::guest_layout::clamp_handicap_idx(
+								unpackedHcIdx, replayRules.handicapPct);
+						}
 						p.displayName = smash4_online::sanitize_replay_display_text(matchedRpm->display_name, 32u);
 						p.connectCode = smash4_online::sanitize_replay_display_text(matchedRpm->connect_code, 16u);
 						if (p.nametag.empty() && !p.displayName.empty())
@@ -1022,6 +1050,15 @@ namespace Smash4Online
 				static_cast<unsigned>(replayRules.itemFrequency), static_cast<unsigned>(replayRules.handicapPct),
 				setup.stageId, setup.matchSeed,
 				portsMask, gcMask, startFrame, endFrame, exitOnEnd ? 1 : 0);
+			if (!RequestMatchLaunch(setup))
+			{
+				Rollback::SetReplayPlayback(false, 0u, 0u, {}, {});
+				ResetActiveReplaySimVersion();
+				g_gcSlotMask.store(0u, std::memory_order_release);
+				if (errOut.empty())
+					errOut = "Failed to queue replay match launch";
+				return false;
+			}
 			if (isCliReplay)
 			{
 				WritePlaybackStatusJsonAtomic(
@@ -1030,7 +1067,7 @@ namespace Smash4Online
 				s_cliReplay.lastStatusState = startFrame > 0 ? "seeking" : "loading";
 				s_cliReplay.lastStatusWriteMs = SteadyNowMs();
 			}
-			return RequestMatchLaunch(setup);
+			return true;
 		}
 	} // namespace
 

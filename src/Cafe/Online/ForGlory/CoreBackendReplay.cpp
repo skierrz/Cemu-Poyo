@@ -1,6 +1,7 @@
 #include "Cafe/Online/ForGlory/CoreBackendReplay.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
+#include "smash4_online/guest_layout.h"
 #include "smash4_online/mii_sync.h"
 #include "smash4_online/plugins/mod_ruleset_plugin.h"
 
@@ -614,6 +615,7 @@ namespace ForGloryOnline::CoreBackend
 				rm.match_seed = ms.match_seed;
 
 				uint8_t activeMask = 0u;
+				uint16_t maxSlotHandicapPct = 0u;
 				if (auto it = o.find("players"); it != o.end() && it->second.is<picojson::array>())
 				{
 					for (const auto& pv : it->second.get<picojson::array>())
@@ -679,6 +681,19 @@ namespace ForGloryOnline::CoreBackend
 							rpm.player_flags |= smash4_online::kReplayPlayerFlagCpu;
 						if (static_cast<uint8_t>(slot) == rm.local_slot)
 							rpm.player_flags |= smash4_online::kReplayPlayerFlagLocal;
+						const uint8_t slotHandicapIdx = static_cast<uint8_t>(Detail::SafeJsonInt(
+							pnum("handicapIdx", 0.0),
+							0,
+							static_cast<int>(smash4_online::guest_layout::kMaxHandicapIdx),
+							0));
+						if (slotHandicapIdx > 0u)
+						{
+							rpm.player_flags = static_cast<uint8_t>(
+								(rpm.player_flags & 0x0Fu) | ((slotHandicapIdx & 0x0Fu) << 4u));
+							maxSlotHandicapPct = std::max<uint16_t>(
+								maxSlotHandicapPct,
+								smash4_online::guest_layout::handicap_damage_for_idx(slotHandicapIdx));
+						}
 						const std::string dispName = pstr("displayName");
 						rpm.display_name = !dispName.empty() ? dispName : nametag;
 						rpm.connect_code = pstr("connectCode");
@@ -734,6 +749,8 @@ namespace ForGloryOnline::CoreBackend
 						}
 					}
 				}
+				if (rm.handicap_pct == 0u && maxSlotHandicapPct > 0u)
+					rm.handicap_pct = maxSlotHandicapPct;
 				if (ms.players.size() >= 2u)
 				{
 					std::sort(ms.players.begin(), ms.players.end(), [](const auto& a, const auto& b) {
@@ -1064,6 +1081,7 @@ namespace ForGloryOnline::CoreBackend
 				uint16_t fighterId = active ? 4u : 0xFFu;
 				uint8_t costumeId = 0u;
 				uint8_t teamId = 0u;
+				uint8_t handicapIdx = 0u;
 				bool isCpu = false;
 				std::string nametag;
 				std::string displayName;
@@ -1109,6 +1127,10 @@ namespace ForGloryOnline::CoreBackend
 					if (rpm.team_id != smash4_online::kReplayNoTeam)
 						teamId = rpm.team_id;
 					isCpu = ((rpm.player_flags & smash4_online::kReplayPlayerFlagCpu) != 0u);
+					const uint8_t rawHcIdx = static_cast<uint8_t>((rpm.player_flags >> 4u) & 0x0Fu);
+					handicapIdx = (rawHcIdx <= smash4_online::guest_layout::kMaxHandicapIdx)
+						? rawHcIdx
+						: smash4_online::guest_layout::kMaxHandicapIdx;
 					displayName = rpm.display_name;
 					connectCode = rpm.connect_code;
 					if (nametag.empty())
@@ -1123,6 +1145,7 @@ namespace ForGloryOnline::CoreBackend
 				po["fighterId"] = picojson::value(static_cast<double>(fighterId));
 				po["costumeId"] = picojson::value(static_cast<double>(costumeId));
 				po["teamId"] = picojson::value(static_cast<double>(teamId));
+				po["handicapIdx"] = picojson::value(static_cast<double>(handicapIdx));
 				po["cpuLevel"] = picojson::value(0.0);
 				po["padSlot"] = picojson::value(active ? static_cast<double>(isGcSlot ? (9 + s) : s) : -1.0);
 				po["nametag"] = picojson::value(nametag);

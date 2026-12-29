@@ -3213,10 +3213,10 @@ namespace Smash4Online::Detail
 				/*hasHandicapPolicy=*/true,
 				hostHc.handicapMode == 2u && hostHc.maxHandicapPct > 0u,
 				hostHc.maxHandicapPct);
-			pkt.starterCount = static_cast<uint8_t>(std::min<size_t>(rrCopy.starters.size(), 16u));
+			pkt.starterCount = static_cast<uint8_t>(std::min<size_t>(rrCopy.starters.size(), kS4rmMaxStages));
 			for (uint8_t i = 0u; i < pkt.starterCount; ++i)
 				pkt.starters[i] = static_cast<uint8_t>(rrCopy.starters[i] & 0xFFu);
-			pkt.cpCount = static_cast<uint8_t>(std::min<size_t>(rrCopy.counterpicks.size(), 16u));
+			pkt.cpCount = static_cast<uint8_t>(std::min<size_t>(rrCopy.counterpicks.size(), kS4rmMaxStages));
 			for (uint8_t i = 0u; i < pkt.cpCount; ++i)
 				pkt.counterpicks[i] = static_cast<uint8_t>(rrCopy.counterpicks[i] & 0xFFu);
 			pkt.strikeCount = static_cast<uint8_t>(std::min<size_t>(rrCopy.strikes.size(), 8u));
@@ -3713,12 +3713,12 @@ namespace Smash4Online::Detail
 							g_roomRules.handicap = hcEnabled;
 							g_roomRules.handicapMaxPercent = hcEnabled ? hcMaxPct : 0u;
 						}
-						const uint8_t sc = std::min<uint8_t>(rrx.starterCount, 16u);
+						const uint8_t sc = std::min<uint8_t>(rrx.starterCount, static_cast<uint8_t>(kS4rmMaxStages));
 						if (sc > 0u)
 						{
 							g_roomRules.starters.assign(rrx.starters, rrx.starters + sc);
 						}
-						const uint8_t cc = std::min<uint8_t>(rrx.cpCount, 16u);
+						const uint8_t cc = std::min<uint8_t>(rrx.cpCount, static_cast<uint8_t>(kS4rmMaxStages));
 						g_roomRules.counterpicks.assign(rrx.counterpicks, rrx.counterpicks + cc);
 						const uint8_t stc = std::min<uint8_t>(rrx.strikeCount, 8u);
 						g_roomRules.strikes.assign(rrx.strikes, rrx.strikes + stc);
@@ -3800,11 +3800,11 @@ namespace Smash4Online::Detail
 						rebuildLocalMiiPkt();
 						nextSend = std::chrono::steady_clock::now();
 					}
-					const uint8_t sc = std::min<uint8_t>(rrx.starterCount, 16u);
-					const uint8_t cc = std::min<uint8_t>(rrx.cpCount, 16u);
+					const uint8_t sc = std::min<uint8_t>(rrx.starterCount, static_cast<uint8_t>(kS4rmMaxStages));
+					const uint8_t cc = std::min<uint8_t>(rrx.cpCount, static_cast<uint8_t>(kS4rmMaxStages));
 					std::vector<uint16_t> roomStarters(rrx.starters, rrx.starters + sc);
 					std::vector<uint16_t> roomCps(rrx.counterpicks, rrx.counterpicks + cc);
-					std::vector<uint16_t> roomPool = BuildStageRandomPoolUnion(roomStarters, roomCps);
+					std::vector<uint16_t> roomPool = BuildS4rmCappedRoomStagePool(roomStarters, roomCps);
 					if (roomPool.empty())
 						roomPool = !ho.stages.empty() ? ho.stages : ho.starters;
 					if (!roomPool.empty() && (sc > 0u || cc > 0u || hostRoomSeq != 0u))

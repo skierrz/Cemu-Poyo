@@ -78,8 +78,12 @@ namespace nsyshid
 		static float GetPortMainStickRangeScale(uint32 port) noexcept;
 		static float GetPortCStickRangeScale(uint32 port) noexcept;
 		static void RefreshPortStickRangeScalesFromInputManager();
-		static bool SampleLocalHostPadForAdapter(uint32 adapterIndex, uint32 port, GameCube::PadStatus& outPad, bool allowMappedFallback = true);
-		static bool SampleLocalHostPad(uint32 port, GameCube::PadStatus& outPad, bool allowMappedFallback = true);
+		static bool SampleLocalHostPadForAdapter(uint32 adapterIndex, uint32 port, GameCube::PadStatus& outPad,
+		                                         bool allowMappedFallback = true,
+		                                         uint32_t* rawMappedVpadOut = nullptr);
+		static bool SampleLocalHostPad(uint32 port, GameCube::PadStatus& outPad,
+		                               bool allowMappedFallback = true,
+		                               uint32_t* rawMappedVpadOut = nullptr);
 		// Scheduled due-time host pad sampling (W1.3 + W1.4): when running late by (1 ms, 100 ms],
 		// queries GameCubeControllerProvider::input_at(due) (physical WUP-028) or MappedHistory<512>
 		// (mapped controllers), enforcing BrawlOnline PadMonotonic so data_at never regresses.
@@ -87,13 +91,16 @@ namespace nsyshid
 		                                           uint32 port,
 		                                           GameCube::Clock::time_point due,
 		                                           GameCube::PadStatus& outPad,
-		                                           bool allowMappedFallback = true);
+		                                           bool allowMappedFallback = true,
+		                                           uint32_t* rawMappedVpadOut = nullptr);
 		static bool SampleLocalHostPadAt(uint32 port,
 		                                 GameCube::Clock::time_point due,
 		                                 GameCube::PadStatus& outPad,
-		                                 bool allowMappedFallback = true);
+		                                 bool allowMappedFallback = true,
+		                                 uint32_t* rawMappedVpadOut = nullptr);
 		static void ResetPadMonotonicHistory() noexcept;
-		static bool SampleMappedHostPadForOnline(uint32 port, GameCube::PadStatus& outPad);
+		static bool SampleMappedHostPadForOnline(uint32 port, GameCube::PadStatus& outPad,
+		                                         uint32_t* rawMappedVpadOut = nullptr);
 		static bool IsPhysicalAdapterConnected(uint32 adapterIndex);
 		static bool TryDetectFirstConnectedPhysicalPort(uint32& outPort);
 		static uint32 DetectFirstConnectedPhysicalPort();

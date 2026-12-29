@@ -1044,6 +1044,218 @@ namespace
 
 		std::printf("[OK] TestAutoDelayHighPingCurve\n");
 	}
+
+	// Regression #10 (#669): WiiuNetAdapter::StepSession records local mapped VPAD hold at the
+	// exact rollback targetSimFrame = current_frame + local_delay matching remote GC wire delivery
+	// across delay = 0, 1, 3, 8 (zero 1..D frame early LRAS divergence).
+	void TestDelayedLocalMappedLrasAlignmentAcrossDelays()
+	{
+		constexpr uint32_t kVpadLras = 0x8000u | 0x0008u | 0x0020u | 0x0010u; // A | START | L | R
+		constexpr uint16_t kGcLras =
+			GameCube::BTN_A | GameCube::BTN_START | GameCube::BTN_L | GameCube::BTN_R;
+
+		for (int delay : { 0, 1, 3, 8 })
+		{
+			Rollback::ResetDelayedLocalMappedVpadHold();
+			Rollback::WiiuNetAdapter p0, p1;
+			auto makeCfg = [delay](int slot) {
+				Rollback::WiiuNetConfig cfg{};
+				cfg.mode = Rollback::WiiuNetWireMode::Smash4CrossplayHpad;
+				cfg.sessionId = 0x36000100u + static_cast<uint32_t>(delay);
+				cfg.localSlot = slot;
+				cfg.numPlayers = 2;
+				cfg.localDelay = delay;
+				cfg.maxRollback = 8;
+				cfg.gcMode = true;
+				cfg.enableEarlyInputs = false;
+				cfg.disconnectTimeoutUs = 5'000'000ull;
+				return cfg;
+			};
+			std::string err0, err1;
+			HRTT_CHECK(p0.OpenSocket(makeCfg(0), err0));
+			HRTT_CHECK(p1.OpenSocket(makeCfg(1), err1));
+			HRTT_CHECK(p0.SetPeer(wiiunet::PeerEndpoint{1, "127.0.0.1", p1.BoundPort()}, err0));
+			HRTT_CHECK(p1.SetPeer(wiiunet::PeerEndpoint{0, "127.0.0.1", p0.BoundPort()}, err1));
+
+			bool ok0 = false, ok1 = false;
+			std::thread t0([&] { ok0 = p0.CompleteHandshake(err0); });
+			std::thread t1([&] { ok1 = p1.CompleteHandshake(err1); });
+			t0.join();
+			t1.join();
+			HRTT_CHECK(ok0 && ok1);
+
+			constexpr int kStartSample = 10;
+			const int expectedFirstLrasFrame = kStartSample + delay;
+			int firstRingLrasFrame = -1;
+			int firstP0WireLrasFrame = -1;
+			int firstP1WireLrasFrame = -1;
+			std::unordered_map<int, uint32_t> recordedP0Ring;
+
+			Rollback::PadInput neutral{};
+			neutral.hasRawGC = true;
+			neutral.rawGC = GameCube::PadStatus::Neutral();
+
+			for (int f = 0; f <= expectedFirstLrasFrame + 16; ++f)
+			{
+				Rollback::PadInput in0 = neutral;
+				if (f >= kStartSample)
+				{
+					in0.rawGC.buttons = kGcLras;
+					in0.rawMappedVpadButtons = kVpadLras;
+				}
+				std::vector<Rollback::WiiuNetAdvanceOp> ops0, ops1;
+				const uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
+				// Step p0 (local mapped controller) and verify the exact delayed ring slot written.
+				HRTT_CHECK(p0.StepSession(in0, nowUs, nullptr, ops0, /*blockingWait=*/false));
+				const uint64_t targetFrame = static_cast<uint64_t>(f + delay);
+				const uint32_t ringAtTarget = Rollback::GetDelayedLocalMappedVpadHold(targetFrame);
+				recordedP0Ring[static_cast<int>(targetFrame)] = ringAtTarget;
+				HRTT_CHECK(ringAtTarget == in0.rawMappedVpadButtons);
+				if (firstRingLrasFrame < 0 && ringAtTarget == kVpadLras)
+					firstRingLrasFrame = static_cast<int>(targetFrame);
+
+				for (const auto& op : ops0)
+				{
+					const uint32_t delayedAtOp = recordedP0Ring.count(op.frame) ? recordedP0Ring[op.frame] : 0u;
+					const bool wireHasLras = (op.gcInputs[0].buttons & kGcLras) == kGcLras;
+					const bool ringHasLras = (delayedAtOp == kVpadLras);
+					HRTT_CHECK(wireHasLras == ringHasLras);
+					if (firstP0WireLrasFrame < 0 && wireHasLras)
+						firstP0WireLrasFrame = op.frame;
+				}
+
+				HRTT_CHECK(p1.StepSession(neutral, nowUs, nullptr, ops1, /*blockingWait=*/false));
+				for (const auto& op : ops1)
+				{
+					if (firstP1WireLrasFrame < 0 && (op.gcInputs[0].buttons & kGcLras) == kGcLras)
+						firstP1WireLrasFrame = op.frame;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+
+			HRTT_CHECK(firstRingLrasFrame == expectedFirstLrasFrame);
+			HRTT_CHECK(firstP0WireLrasFrame == expectedFirstLrasFrame);
+			HRTT_CHECK(firstP1WireLrasFrame == expectedFirstLrasFrame);
+			p0.Shutdown();
+			p1.Shutdown();
+		}
+
+		// P1-A regression: stalled retry / stalled resim-only duplicate StepSession at the same
+		// current_frame_ MUST NOT overwrite the already-accepted DelayedLocalMappedVpadRing entry
+		// (matching submit_local_input's target_frame > last_local_submitted_frame_ rule).
+		for (bool firstAcceptedHasLras : { false, true })
+		{
+			constexpr int kStallDelay = 1;
+			constexpr int kStallMaxRollback = 4;
+			Rollback::ResetDelayedLocalMappedVpadHold();
+			Rollback::WiiuNetAdapter p0, p1;
+			auto makeCfg = [&](int slot) {
+				Rollback::WiiuNetConfig cfg{};
+				cfg.mode = Rollback::WiiuNetWireMode::Smash4CrossplayHpad;
+				cfg.sessionId = firstAcceptedHasLras ? 0x36000202u : 0x36000201u;
+				cfg.localSlot = slot;
+				cfg.numPlayers = 2;
+				cfg.localDelay = kStallDelay;
+				cfg.maxRollback = kStallMaxRollback;
+				cfg.gcMode = true;
+				cfg.enableEarlyInputs = false;
+				cfg.disconnectTimeoutUs = 5'000'000ull;
+				return cfg;
+			};
+			std::string err0, err1;
+			HRTT_CHECK(p0.OpenSocket(makeCfg(0), err0));
+			HRTT_CHECK(p1.OpenSocket(makeCfg(1), err1));
+			HRTT_CHECK(p0.SetPeer(wiiunet::PeerEndpoint{1, "127.0.0.1", p1.BoundPort()}, err0));
+			HRTT_CHECK(p1.SetPeer(wiiunet::PeerEndpoint{0, "127.0.0.1", p0.BoundPort()}, err1));
+
+			bool ok0 = false, ok1 = false;
+			std::thread t0([&] { ok0 = p0.CompleteHandshake(err0); });
+			std::thread t1([&] { ok1 = p1.CompleteHandshake(err1); });
+			t0.join();
+			t1.join();
+			HRTT_CHECK(ok0 && ok1);
+
+			Rollback::PadInput neutral{};
+			neutral.hasRawGC = true;
+			neutral.rawGC = GameCube::PadStatus::Neutral();
+
+			Rollback::PadInput lras = neutral;
+			lras.rawGC.buttons = kGcLras;
+			lras.rawMappedVpadButtons = kVpadLras;
+
+			std::vector<Rollback::WiiuNetAdvanceOp> ops0, ops1;
+			uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
+			for (int f = 0; f < 3; ++f)
+			{
+				nowUs += 16683ull;
+				HRTT_CHECK(p0.StepSession(neutral, nowUs, nullptr, ops0, /*blockingWait=*/true));
+				HRTT_CHECK(p1.StepSession(neutral, nowUs, nullptr, ops1, /*blockingWait=*/true));
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				p0.PollNetwork(nowUs);
+				p1.PollNetwork(nowUs);
+			}
+
+			// Freeze p1 and run p0 up to the rollback wall using firstInput so the stalled frame
+			// accepts firstInput into both RollbackSession and DelayedLocalMappedVpadRing.
+			const Rollback::PadInput& firstInput = firstAcceptedHasLras ? lras : neutral;
+			const Rollback::PadInput& duplicateInput = firstAcceptedHasLras ? neutral : lras;
+			const uint32_t expectedRing = firstInput.rawMappedVpadButtons;
+
+			bool hitStall = false;
+			for (int guard = 0; guard < kStallMaxRollback + 8; ++guard)
+			{
+				nowUs += 16683ull;
+				if (!p0.StepSession(firstInput, nowUs, nullptr, ops0, /*blockingWait=*/false))
+				{
+					hitStall = true;
+					break;
+				}
+			}
+			HRTT_CHECK(hitStall);
+			const int32_t stalledFrame = p0.CurrentFrame();
+			const uint64_t stalledTargetFrame = static_cast<uint64_t>(stalledFrame + kStallDelay);
+			HRTT_CHECK(Rollback::GetDelayedLocalMappedVpadHold(stalledTargetFrame) == expectedRing);
+
+			// Duplicate StepSession at the exact same stalledFrame with opposite LRAS state
+			// MUST NOT overwrite DelayedLocalMappedVpadRing[stalledTargetFrame].
+			nowUs += 16683ull;
+			const bool retryAdvanced = p0.StepSession(duplicateInput, nowUs, nullptr, ops0, /*blockingWait=*/false);
+			HRTT_CHECK(!retryAdvanced);
+			HRTT_CHECK(p0.CurrentFrame() == stalledFrame);
+			HRTT_CHECK(Rollback::GetDelayedLocalMappedVpadHold(stalledTargetFrame) == expectedRing);
+
+			// Unblock p1 and verify the wire/local GC input actually executed at stalledTargetFrame
+			// matches DelayedLocalMappedVpadRing[stalledTargetFrame].
+			bool verifiedExecutedFrame = false;
+			for (int iter = 0; iter < 40 && !verifiedExecutedFrame; ++iter)
+			{
+				nowUs += 16683ull;
+				(void)p1.StepSession(neutral, nowUs, nullptr, ops1, /*blockingWait=*/false);
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				p0.PollNetwork(nowUs);
+				if (p0.StepSession(neutral, nowUs, nullptr, ops0, /*blockingWait=*/false))
+				{
+					for (const auto& op : ops0)
+					{
+						if (static_cast<uint64_t>(op.frame) == stalledTargetFrame)
+						{
+							const bool wireHasLras = (op.gcInputs[0].buttons & kGcLras) == kGcLras;
+							const bool ringHasLras = (Rollback::GetDelayedLocalMappedVpadHold(stalledTargetFrame) == kVpadLras);
+							HRTT_CHECK(wireHasLras == firstAcceptedHasLras);
+							HRTT_CHECK(ringHasLras == wireHasLras);
+							verifiedExecutedFrame = true;
+						}
+					}
+				}
+			}
+			HRTT_CHECK(verifiedExecutedFrame);
+			p0.Shutdown();
+			p1.Shutdown();
+		}
+
+		Rollback::ResetDelayedLocalMappedVpadHold();
+		std::printf("[OK] TestDelayedLocalMappedLrasAlignmentAcrossDelays (delays 0, 1, 3, 8 + stalled duplicate guard)\n");
+	}
 }
 
 int main()
@@ -1057,6 +1269,7 @@ int main()
 	TestHardTimeSyncIntervalDedupAndAdvantageFlush();
 	TestStallFramesVsStallPollsSplit();
 	TestAutoDelayHighPingCurve();
+	TestDelayedLocalMappedLrasAlignmentAcrossDelays();
 	if (g_failures > 0)
 	{
 		std::fprintf(stderr, "FAILED (%d assertion failures)\n", g_failures);

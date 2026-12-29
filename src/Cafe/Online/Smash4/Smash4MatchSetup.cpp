@@ -1438,7 +1438,7 @@ namespace Smash4Online::Detail
 		s.matchSeed = (roomMatchSeq != 0u) ? MixMatchSeedWithGameCounter(baseSeed, roomMatchSeq) : baseSeed;
 		if (inRoom)
 		{
-			std::vector<uint16_t> roomPool = BuildStageRandomPoolUnion(rules.starters, rules.counterpicks);
+			std::vector<uint16_t> roomPool = BuildS4rmCappedRoomStagePool(rules.starters, rules.counterpicks);
 			if (roomPool.empty())
 				roomPool = !ho.stages.empty() ? ho.stages : ho.starters;
 			const auto& roomLinked = ResolveRoomEffectiveLinkedStages(

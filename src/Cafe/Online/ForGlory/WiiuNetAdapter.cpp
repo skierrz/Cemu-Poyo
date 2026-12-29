@@ -2305,7 +2305,8 @@ namespace Rollback
 			m_frame0LiveInputSubmitted = true;
 			const int32_t localTargetFrame =
 				ComputeEarlyInputTargetFrame(m_session.current_frame(), m_session.config().local_delay);
-			if (localTargetFrame > m_lastConfirmedDamperFrame)
+			const bool isNewTargetFrame = (localTargetFrame > m_lastConfirmedDamperFrame);
+			if (isNewTargetFrame)
 			{
 				if (m_cfg.enableEarlyInputs)
 				{
@@ -2325,6 +2326,12 @@ namespace Rollback
 				m_lastEarlyTargetFrame = -1;
 			}
 			m_session.submit_local_input(localBlob, nowUs);
+			if (isNewTargetFrame && localTargetFrame >= 0)
+			{
+				Rollback::RecordDelayedLocalMappedVpadHold(
+					static_cast<uint64_t>(localTargetFrame),
+					localInput.rawMappedVpadButtons);
+			}
 			m_lastLiveSubmitUs = nowUs;
 			FlushOutboxLocked(nowUs);
 			if (isFirstLiveSubmit)

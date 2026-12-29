@@ -394,8 +394,9 @@ namespace Smash4Online
 	// (Pro / GamePad / XInput / DualSense / Classic / Keyboard) riding 4Glory HPAD crossplay.
 	// Because mapped controllers project 4 shoulders (L, R, ZL, ZR) onto 3 GC shoulders (L, R, Z)
 	// where default ZL/ZR map to GC_Z (and custom binds can remap L/R to Jump/Grab), checking the
-	// raw pre-projection local VPAD hold bitmask guarantees ZL+ZR+A+START, L+R+A+START, and mixed
-	// shoulder chords always trigger LRAS cleanly on the local slot without affecting remote peers.
+	// delay_frames-aligned local VPAD hold bitmask guarantees ZL+ZR+A+START, L+R+A+START, and mixed
+	// shoulder chords trigger LRAS cleanly on the exact same simFrame as remote peers' GC wire
+	// input (zero 1..D frame early RAM mutation while rollback is active).
 	inline constexpr bool IsSlotLrasHeld(bool slotUsesGcTransport,
 	                                     bool isLocalSlot,
 	                                     bool localPadIsPhysicalGc,
@@ -403,13 +404,13 @@ namespace Smash4Online
 	                                     uint8_t gcTriggerL,
 	                                     uint8_t gcTriggerR,
 	                                     uint32_t rollbackVpadButtons,
-	                                     uint32_t rawLocalMappedVpadButtons) noexcept
+	                                     uint32_t delayedLocalMappedVpadButtons) noexcept
 	{
 		if (slotUsesGcTransport)
 		{
 			if (IsGcLrasHeld(gcButtons, gcTriggerL, gcTriggerR))
 				return true;
-			if (isLocalSlot && !localPadIsPhysicalGc && IsVpadLrasHeld(rawLocalMappedVpadButtons))
+			if (isLocalSlot && !localPadIsPhysicalGc && IsVpadLrasHeld(delayedLocalMappedVpadButtons))
 				return true;
 			return false;
 		}
@@ -576,6 +577,30 @@ namespace Smash4Online
 		return matchResultCommitted &&
 		       matchEndCandidateSimFrame >= 0 &&
 		       desyncFrame > matchEndCandidateSimFrame;
+	}
+
+	// Suppress strictly post-LRAS desync classification (desyncFrame >= lrasAbortSimFrame)
+	// after local LRAS already mutated guest MeleePause RAM via ApplyMeleeAbortFlags,
+	// while strictly preserving genuine pre-LRAS desync detection (desyncFrame < lrasAbortSimFrame).
+	inline constexpr bool ShouldSuppressPostLrasDesync(bool localLrasAbort,
+	                                                   int32_t lrasAbortSimFrame,
+	                                                   int32_t desyncFrame) noexcept
+	{
+		return localLrasAbort &&
+		       lrasAbortSimFrame >= 0 &&
+		       desyncFrame >= lrasAbortSimFrame;
+	}
+
+	// Returns true when the recorded result for the active game is retail Pause -> End Battle
+	// / No Contest (MatchResult+0x127D4 == kEndReasonNoContest == 9).
+	inline constexpr bool IsNoContestMatchResult(bool resultValid,
+	                                             uint32_t activeGameNumber,
+	                                             uint32_t resultGameNumber,
+	                                             uint8_t endReason) noexcept
+	{
+		return resultValid &&
+		       endReason == kEndReasonNoContest &&
+		       (activeGameNumber == 0u || resultGameNumber == activeGameNumber);
 	}
 
 	// Clear leaked disable_display_buffer_swap ([0x10423DCC]+0x2048, retail 0x03301314) on onExitResult
@@ -4352,12 +4377,15 @@ namespace Smash4Online
 		bool peerDisconnected,
 		bool localLrasAbort,
 		bool matchEndedNormally,
-		bool preMatchTimedOut) noexcept
+		bool preMatchTimedOut,
+		bool endedNoContest = false) noexcept
 	{
 		if (preMatchTimedOut)
 			return "timeout";
 		if (desyncDetected)
 			return "desync";
+		if (endedNoContest)
+			return "lras";
 		if (peerDisconnected && !matchEndedNormally)
 			return "disconnect";
 		if (localLrasAbort && !matchEndedNormally)
@@ -4477,6 +4505,24 @@ namespace Smash4Online
 	inline constexpr uint16_t RetailHandicapDamageForIdx(uint8_t idx) noexcept
 	{
 		return (idx < kRetailHandicapDamageTable.size()) ? kRetailHandicapDamageTable[idx] : 0u;
+	}
+
+	// Backward- and forward-compatible .sm4rep ReplayPlayerMeta::player_flags upper nibble (bits 4..7)
+	// packing for per-slot retail handicapIdx (0..12). Lower bits (bit 0 = local, bit 1 = CPU) remain untouched.
+	inline constexpr uint8_t kReplayPlayerFlagHandicapShift = 4u;
+	inline constexpr uint8_t kReplayPlayerFlagHandicapMask = 0xF0u;
+
+	inline constexpr uint8_t PackReplayPlayerHandicapFlags(uint8_t baseFlags, uint8_t rawHandicapIdx) noexcept
+	{
+		const uint8_t clamped = (rawHandicapIdx > kMaxRetailHandicapIdx) ? kMaxRetailHandicapIdx : rawHandicapIdx;
+		return static_cast<uint8_t>((baseFlags & ~kReplayPlayerFlagHandicapMask) |
+		                            ((clamped & 0x0Fu) << kReplayPlayerFlagHandicapShift));
+	}
+
+	inline constexpr uint8_t UnpackReplayPlayerHandicapIdx(uint8_t playerFlags) noexcept
+	{
+		const uint8_t idx = static_cast<uint8_t>((playerFlags >> kReplayPlayerFlagHandicapShift) & 0x0Fu);
+		return (idx > kMaxRetailHandicapIdx) ? kMaxRetailHandicapIdx : idx;
 	}
 
 	inline constexpr uint8_t ClampRetailHandicapIdx(uint8_t rawIdx, uint16_t maxHandicapPct) noexcept
@@ -7750,6 +7796,9 @@ namespace Smash4Online
 		}
 	};
 
+	// S4RM base wire packet carries at most 16 starters and 16 counterpicks per list.
+	inline constexpr size_t kS4rmMaxStages = 16u;
+
 	// Build deduplicated union (starters U counterpicks) for Random stage selection.
 	inline std::vector<uint16_t> BuildStageRandomPoolUnion(
 		const std::vector<uint16_t>& starters,
@@ -7769,6 +7818,20 @@ namespace Smash4Online
 		appendUnique(starters);
 		appendUnique(counterpicks);
 		return out;
+	}
+
+	// Builds the deduplicated room random stage pool capped to the exact S4RM wire limit
+	// (kS4rmMaxStages = 16 per list) so Host and Guest always build identical stage bags even
+	// when a custom room ruleset lists >16 starters or >16 counterpicks.
+	inline std::vector<uint16_t> BuildS4rmCappedRoomStagePool(
+		const std::vector<uint16_t>& starters,
+		const std::vector<uint16_t>& counterpicks)
+	{
+		const size_t sc = std::min<size_t>(starters.size(), kS4rmMaxStages);
+		const size_t cc = std::min<size_t>(counterpicks.size(), kS4rmMaxStages);
+		std::vector<uint16_t> cappedStarters(starters.begin(), starters.begin() + static_cast<std::ptrdiff_t>(sc));
+		std::vector<uint16_t> cappedCps(counterpicks.begin(), counterpicks.begin() + static_cast<std::ptrdiff_t>(cc));
+		return BuildStageRandomPoolUnion(cappedStarters, cappedCps);
 	}
 
 	inline constexpr uint32_t kSssInteractiveReadyFrames = 25u;
@@ -8407,6 +8470,36 @@ namespace Smash4Online
 		       isCliReplay || isReplayPlaybackActive ||
 		       isSpectateEnabled || isSpectatePlaybackActive ||
 		       onlineCssSession || inRoomSessionMode || hasActiveHandover;
+	}
+
+	// Scopes linked-stage families for offline Random Stage Switch (0x030197FC):
+	// When Normal mode (Mask A, Omega off) is active, strips Omega-only variant stage IDs
+	// (e.g. Vanilla 43/31/49 Wily/Palutena/Suzaku) from linked groups and drops any group
+	// with fewer than 2 remaining stages so Normal Wily/Palutena/Suzaku are never conflated
+	// with Normal Final Destination while Normal Battlefield/Dream Land 64 stay linked.
+	// When Omega mode (Mask B, isNormal == false) is active, preserves full linked groups.
+	inline std::vector<std::vector<uint8_t>> ScopeOfflineRandomLinkedStages(
+		bool isNormal,
+		const std::vector<std::vector<uint8_t>>& linkedStages,
+		const std::vector<uint8_t>& explicitOmegaStages)
+	{
+		if (!isNormal || explicitOmegaStages.empty())
+			return linkedStages;
+		std::vector<std::vector<uint8_t>> scoped;
+		scoped.reserve(linkedStages.size());
+		for (const auto& grp : linkedStages)
+		{
+			std::vector<uint8_t> kept;
+			kept.reserve(grp.size());
+			for (uint8_t sid : grp)
+			{
+				if (std::find(explicitOmegaStages.begin(), explicitOmegaStages.end(), sid) == explicitOmegaStages.end())
+					kept.push_back(sid);
+			}
+			if (kept.size() >= 2u)
+				scoped.push_back(std::move(kept));
+		}
+		return scoped;
 	}
 
 	// Resolves stageForm for Anyone-Picks / Random tile picks:
@@ -9194,6 +9287,14 @@ namespace Smash4Online
 		if (isReplayPlayback)
 			return replayFormatVersion == 0u || replayFormatVersion >= kMinReplayFormatVersionForV0322PreFrame0Pins;
 		return isOnlineOrSpectate;
+	}
+
+	// Clears active replay sim/format version & rule overrides inside OnRollbackMatchEnd()
+	// once replay playback is actually disarmed (e.g. DisengageGameplayMatchRollback), while
+	// preserving newly armed replay metadata across pre-launch RestoreBaseSnapshot().
+	inline constexpr bool ShouldResetReplayMetadataOnRollbackMatchEnd(bool replayPlaybackStillArmed) noexcept
+	{
+		return !replayPlaybackStillArmed;
 	}
 
 	// Recorded room-level rules & handicap policy restored during deterministic replay playback.

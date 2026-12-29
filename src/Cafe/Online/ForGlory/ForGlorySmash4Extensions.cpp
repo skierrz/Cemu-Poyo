@@ -1499,6 +1499,21 @@ namespace ForGloryOnline::Extensions
 		return st.modRuleset.config().ranked_linked_stages;
 	}
 
+	std::vector<uint8_t> GetActiveModRulesetOmegaStages() noexcept
+	{
+		auto& st = State();
+		const auto cfg = st.armed.load(std::memory_order_acquire)
+			? st.modRuleset.config()
+			: smash4_online::plugins::ModRulesetConfig::vanilla_smash4();
+		std::vector<uint8_t> out = cfg.ranked_omega_counterpicks;
+		for (uint8_t sid : cfg.omega_random_stage_ids)
+		{
+			if (std::find(out.begin(), out.end(), sid) == out.end())
+				out.push_back(sid);
+		}
+		return out;
+	}
+
 	void SetModRulesetSuspendedForOnlineRoom(bool suspended) noexcept
 	{
 		auto& st = State();

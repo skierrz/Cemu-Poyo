@@ -204,6 +204,7 @@ namespace ForGloryOnline::Extensions
 	void GetDefaultOnlineHandicapPolicy(uint8_t& outHandicapMode, uint16_t& outMaxHandicapPct) noexcept;
 	void GetDefaultOnlineRoomHandicapPolicy(uint8_t& outHandicapMode, uint16_t& outMaxHandicapPct) noexcept;
 	std::vector<std::vector<uint8_t>> GetActiveModRulesetLinkedStages() noexcept;
+	std::vector<uint8_t> GetActiveModRulesetOmegaStages() noexcept;
 	void SetModRulesetSuspendedForOnlineRoom(bool suspended) noexcept;
 	std::array<uint8_t, 32> ResolveActiveManifestSha256() noexcept;
 

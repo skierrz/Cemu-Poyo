@@ -2468,6 +2468,7 @@ namespace Smash4Online::Detail
 				std::lock_guard lk(g_mtx);
 				g_lrasHoldFrames = 0;
 				g_lrasLastSimFrame = UINT64_MAX;
+				g_lrasAbortSimFrame = -1;
 				g_peerDisconnectedLatched = false;
 				g_disconnectCountdownFrames = 0;
 				g_abortReturnDeadlineFrame = 0;

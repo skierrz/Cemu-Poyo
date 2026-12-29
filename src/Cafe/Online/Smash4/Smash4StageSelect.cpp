@@ -1491,18 +1491,23 @@ namespace Smash4Online::Detail
 		if (candidates.empty())
 			return PoyoBridge::GuestHookAction::RunOriginal;
 
-		std::vector<std::vector<uint8_t>> linkedStages;
+		std::vector<std::vector<uint8_t>> rawLinkedStages;
+		std::vector<uint8_t> omegaStages;
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
 		{
-			linkedStages = ForGloryOnline::Extensions::GetActiveModRulesetLinkedStages();
+			rawLinkedStages = ForGloryOnline::Extensions::GetActiveModRulesetLinkedStages();
+			omegaStages = ForGloryOnline::Extensions::GetActiveModRulesetOmegaStages();
 		}
 		else
 #endif
 		if (!Is4xmSssCompactHeader())
 		{
-			linkedStages = { { 1u, 48u }, { 2u, 43u, 31u, 49u } };
+			rawLinkedStages = { { 1u, 48u }, { 2u, 43u, 31u, 49u } };
+			omegaStages = { 43u, 31u, 49u };
 		}
+		const std::vector<std::vector<uint8_t>> linkedStages =
+			ScopeOfflineRandomLinkedStages(isNormal, rawLinkedStages, omegaStages);
 
 		uint64_t freshSeed = static_cast<uint64_t>(SteadyNowMs()) ^ (isNormal ? 0x4E4F524D414C01ULL : 0x4F4D4547410002ULL);
 		if (memory_isAddressRangeAccessible(0x105759D0u, 16u))
@@ -2568,7 +2573,7 @@ namespace Smash4Online
 		const auto ss = BrawlOnlineCore::StageSetupCurrent();
 		const bool isAnyonePicks = effectiveDirectAnyone || ss.anyonePicks;
 		std::vector<uint16_t> randomPoolStages = inRoom
-			? BuildStageRandomPoolUnion(rr.starters, rr.counterpicks)
+			? BuildS4rmCappedRoomStagePool(rr.starters, rr.counterpicks)
 			: BuildStageRandomPoolUnion(starters, counterpicks);
 		if (randomPoolStages.empty() && inRoom)
 			randomPoolStages = BuildStageRandomPoolUnion(starters, counterpicks);

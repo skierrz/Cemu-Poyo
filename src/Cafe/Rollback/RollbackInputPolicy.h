@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 
 namespace Rollback
 {
@@ -545,6 +546,93 @@ namespace Rollback
 	inline void SetLastLocalMappedVpadHold(uint32_t vpadButtons) noexcept
 	{
 		LastLocalMappedVpadHoldStorage().store(vpadButtons, std::memory_order_release);
+	}
+
+	// Delay-aligned local mapped-controller VPAD history ring for netplay in-match LRAS.
+	// Stores the raw pre-projection VPAD button hold sampled for each submitted local input
+	// keyed by its exact rollback targetSimFrame = sampleFrame + delayFrames (matching the
+	// exact delay of TryGetRollbackGCInput seen by remote peers). Frames [0 .. delayFrames - 1]
+	// naturally resolve to 0u (neutral pre-delay frames) so local mapped LRAS never fires
+	// 1..D frames early or mutates guest MeleePause RAM ahead of remote peers.
+	class DelayedLocalMappedVpadRing
+	{
+	public:
+		static constexpr size_t kCapacity = 64u;
+		static constexpr int32_t kMaxDelayFrames = 9;
+		static constexpr uint64_t kEmptyFrame = UINT64_MAX;
+
+		struct Entry
+		{
+			uint64_t simFrame = kEmptyFrame;
+			uint32_t rawVpadButtons = 0u;
+		};
+
+		void Reset() noexcept
+		{
+			for (auto& e : m_entries)
+			{
+				e.simFrame = kEmptyFrame;
+				e.rawVpadButtons = 0u;
+			}
+		}
+
+		void RecordTargetFrame(uint64_t targetSimFrame, uint32_t rawVpadButtons) noexcept
+		{
+			auto& slot = m_entries[static_cast<size_t>(targetSimFrame & (kCapacity - 1u))];
+			slot.simFrame = targetSimFrame;
+			slot.rawVpadButtons = rawVpadButtons;
+		}
+
+		void RecordSample(uint64_t sampleFrame, int32_t delayFrames, uint32_t rawVpadButtons) noexcept
+		{
+			const int32_t clampedDelay = std::clamp<int32_t>(delayFrames, 0, kMaxDelayFrames);
+			const uint64_t targetSimFrame = sampleFrame + static_cast<uint64_t>(clampedDelay);
+			RecordTargetFrame(targetSimFrame, rawVpadButtons);
+		}
+
+		uint32_t LookupForSimFrame(uint64_t simFrame) const noexcept
+		{
+			const auto& slot = m_entries[static_cast<size_t>(simFrame & (kCapacity - 1u))];
+			if (slot.simFrame == simFrame)
+				return slot.rawVpadButtons;
+			return 0u;
+		}
+
+	private:
+		std::array<Entry, kCapacity> m_entries{};
+	};
+
+	struct DelayedLocalMappedVpadRingStorage
+	{
+		std::mutex mtx;
+		DelayedLocalMappedVpadRing ring{};
+	};
+
+	inline DelayedLocalMappedVpadRingStorage& GlobalDelayedLocalMappedVpadRing() noexcept
+	{
+		static DelayedLocalMappedVpadRingStorage s_storage{};
+		return s_storage;
+	}
+
+	inline void ResetDelayedLocalMappedVpadHold() noexcept
+	{
+		auto& st = GlobalDelayedLocalMappedVpadRing();
+		std::lock_guard lk(st.mtx);
+		st.ring.Reset();
+	}
+
+	inline void RecordDelayedLocalMappedVpadHold(uint64_t targetSimFrame, uint32_t rawVpadButtons) noexcept
+	{
+		auto& st = GlobalDelayedLocalMappedVpadRing();
+		std::lock_guard lk(st.mtx);
+		st.ring.RecordTargetFrame(targetSimFrame, rawVpadButtons);
+	}
+
+	inline uint32_t GetDelayedLocalMappedVpadHold(uint64_t simFrame) noexcept
+	{
+		auto& st = GlobalDelayedLocalMappedVpadRing();
+		std::lock_guard lk(st.mtx);
+		return st.ring.LookupForSimFrame(simFrame);
 	}
 
 	inline constexpr uint16_t ApplyMappedShouldersToGcButtons(
