@@ -47,4 +47,5 @@ namespace Smash4AudioRollback
 	void CollectExcludedRam(std::vector<std::pair<uint32_t, uint32_t>>& pageExcludedOut,
 	                        std::vector<std::pair<uint32_t, uint32_t>>& subPagePreservedOut);
 	void CollectExcludedThreads(std::vector<uint32_t>& threadGuestVasOut);
+	bool IsExcludedAudioIpcRequest(uint32_t curThreadVa, uint32_t userParamVa) noexcept;
 } // namespace Smash4AudioRollback

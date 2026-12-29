@@ -10,6 +10,7 @@
 #include <vector>
 
 #ifndef COREINIT_IPC_QUIESCE_ONLY
+#include <span>
 #include "Cafe/IOSU/iosu_ipc_common.h"
 #include "Cafe/IOSU/iosu_types_common.h"
 #endif
@@ -60,6 +61,7 @@ namespace coreinit
 		bool quiesced = true;
 		uint64_t newEpoch = 1;
 		uint32_t remainingInFlight = 0;
+		uint32_t remainingExcludedAudio = 0;
 		uint32_t remainingDeliveries = 0;
 		double waitedMs = 0.0;
 	};
@@ -68,9 +70,11 @@ namespace coreinit
 	{
 		uint64_t snapshotEpoch = 1;
 		uint32_t inFlightQuiesceable = 0;
+		uint32_t inFlightExcludedAudio = 0;
 		uint32_t inFlightListeners = 0;
 		uint32_t activeReplyDeliveries = 0;
 		uint64_t droppedStaleResponses = 0;
+		uint64_t preservedAudioResponses = 0;
 		uint64_t quiesceCalls = 0;
 		uint64_t quiesceWaits = 0;
 		uint64_t quiesceTimeouts = 0;
@@ -93,11 +97,13 @@ namespace coreinit
 			m_snapshotEpoch = 1;
 			m_nextReqId = 1;
 			m_inFlightQuiesceable = 0;
+			m_inFlightExcludedAudio = 0;
 			m_inFlightListeners = 0;
 			m_activeReplyDeliveries = 0;
 			m_ramSnapshotBarrierDepth = 0;
 			m_shutdown = false;
 			m_droppedStaleResponses = 0;
+			m_preservedAudioResponses = 0;
 			m_quiesceCalls = 0;
 			m_quiesceWaits = 0;
 			m_quiesceTimeouts = 0;
@@ -119,19 +125,22 @@ namespace coreinit
 			});
 		}
 
-		IPCRequestToken OnSubmit(uint32_t coreIndex, size_t slotIndex, bool isLongLivedListener)
+		IPCRequestToken OnSubmit(uint32_t coreIndex, size_t slotIndex, bool isLongLivedListener, bool isExcludedAudio = false)
 		{
 			if (coreIndex >= IPC_QUIESCE_CORE_COUNT || slotIndex >= IPC_QUIESCE_NUM_SLOTS)
 				return IPCRequestToken{};
+			const bool excludedAudio = !isLongLivedListener && isExcludedAudio;
 			std::lock_guard lock(m_mtx);
 			SlotState& slot = m_slots[coreIndex][slotIndex];
 			const IPCRequestToken tok{ m_snapshotEpoch, m_nextReqId++ };
-			slot.inFlight.push_back(InFlightRequest{ tok.epoch, tok.reqId, isLongLivedListener });
+			slot.inFlight.push_back(InFlightRequest{ tok.epoch, tok.reqId, isLongLivedListener, excludedAudio, false });
 			slot.activeEpoch = tok.epoch;
 			slot.activeReqId = tok.reqId;
 			slot.activeIsListener = isLongLivedListener;
 			if (isLongLivedListener)
 				++m_inFlightListeners;
+			else if (excludedAudio)
+				++m_inFlightExcludedAudio;
 			else
 				++m_inFlightQuiesceable;
 			return tok;
@@ -140,13 +149,17 @@ namespace coreinit
 		// Filters incoming IOSU responses using exact per-request monotonic (epoch, reqId) tokens.
 		// Out-of-order fast replies in the current epoch are delivered live even while older
 		// timed-out requests from prior epochs remain in flight on the same slot.
+		// Excluded audio FS requests (BnfaThread / kNusFsClientVa) that crossed a mid-match
+		// restore epoch advance remain live and are flagged in outSurvivedRestore (if non-null)
+		// so the caller can deliver them without mutating rewound guest IPC descriptors.
 		void PrepareReplyDeliveryWithTokens(uint32_t coreIndex,
 		                                    const size_t* slotIndices,
 		                                    const IPCRequestToken* tokens,
 		                                    uint32_t numResponses,
 		                                    uint32_t* outLiveResponseIndices,
 		                                    uint32_t& outNumLive,
-		                                    uint32_t& outDroppedStale)
+		                                    uint32_t& outDroppedStale,
+		                                    bool* outSurvivedRestore = nullptr)
 		{
 			outNumLive = 0;
 			outDroppedStale = 0;
@@ -201,11 +214,18 @@ namespace coreinit
 					continue;
 				}
 				const bool wasListener = it->isListener;
+				const bool wasExcludedAudio = it->isExcludedAudio;
+				const bool survivedEpoch = wasExcludedAudio && it->survivedEpochAdvance;
 				slot.inFlight.erase(it);
 				if (wasListener)
 				{
 					if (m_inFlightListeners > 0)
 						--m_inFlightListeners;
+				}
+				else if (wasExcludedAudio)
+				{
+					if (m_inFlightExcludedAudio > 0)
+						--m_inFlightExcludedAudio;
 				}
 				else
 				{
@@ -213,14 +233,25 @@ namespace coreinit
 						--m_inFlightQuiesceable;
 				}
 
-				const bool isLive = (tok.epoch == m_snapshotEpoch &&
-				                     slot.activeEpoch == tok.epoch &&
-				                     slot.activeReqId == tok.reqId);
-				if (isLive)
+				const bool isSameEpochLive = (tok.epoch == m_snapshotEpoch &&
+				                              slot.activeEpoch == tok.epoch &&
+				                              slot.activeReqId == tok.reqId);
+				if (isSameEpochLive)
 				{
 					slot.activeEpoch = 0;
 					slot.activeReqId = 0;
 					slot.activeIsListener = false;
+					if (outSurvivedRestore)
+						outSurvivedRestore[outNumLive] = false;
+					outLiveResponseIndices[outNumLive++] = i;
+				}
+				else if (survivedEpoch)
+				{
+					// Do not touch slot.activeEpoch/activeReqId: a newer post-restore request
+					// in m_snapshotEpoch may already own this guest slot.
+					++m_preservedAudioResponses;
+					if (outSurvivedRestore)
+						outSurvivedRestore[outNumLive] = true;
 					outLiveResponseIndices[outNumLive++] = i;
 				}
 				else
@@ -234,7 +265,11 @@ namespace coreinit
 			{
 				++m_activeReplyDeliveries;
 			}
-			else if (m_inFlightQuiesceable == 0 && m_activeReplyDeliveries == 0)
+			else if (m_inFlightQuiesceable == 0 && m_inFlightExcludedAudio == 0 && m_activeReplyDeliveries == 0)
+			{
+				m_cv.notify_all();
+			}
+			else if (m_inFlightExcludedAudio == 0 || m_inFlightQuiesceable == 0)
 			{
 				m_cv.notify_all();
 			}
@@ -293,18 +328,28 @@ namespace coreinit
 				const bool hasActive = (slot.activeEpoch == m_snapshotEpoch && slot.activeReqId != 0);
 				if (staleNonListenerIt != slot.inFlight.end())
 				{
+					const bool wasExcludedAudio = staleNonListenerIt->isExcludedAudio;
 					slot.inFlight.erase(staleNonListenerIt);
-					if (m_inFlightQuiesceable > 0)
+					if (wasExcludedAudio)
+					{
+						if (m_inFlightExcludedAudio > 0)
+							--m_inFlightExcludedAudio;
+					}
+					else if (m_inFlightQuiesceable > 0)
+					{
 						--m_inFlightQuiesceable;
+					}
 					++m_droppedStaleResponses;
 					++outDroppedStale;
 				}
 				else if (hasActive && !(slot.activeIsListener && staleListenerIt != slot.inFlight.end()))
 				{
+					bool wasExcludedAudio = false;
 					for (auto cur = slot.inFlight.begin(); cur != slot.inFlight.end(); ++cur)
 					{
 						if (cur->epoch == slot.activeEpoch && cur->reqId == slot.activeReqId)
 						{
+							wasExcludedAudio = cur->isExcludedAudio;
 							slot.inFlight.erase(cur);
 							break;
 						}
@@ -313,6 +358,11 @@ namespace coreinit
 					{
 						if (m_inFlightListeners > 0)
 							--m_inFlightListeners;
+					}
+					else if (wasExcludedAudio)
+					{
+						if (m_inFlightExcludedAudio > 0)
+							--m_inFlightExcludedAudio;
 					}
 					else
 					{
@@ -344,7 +394,7 @@ namespace coreinit
 			{
 				++m_activeReplyDeliveries;
 			}
-			else if (m_inFlightQuiesceable == 0 && m_activeReplyDeliveries == 0)
+			else if (m_inFlightQuiesceable == 0 && m_inFlightExcludedAudio == 0 && m_activeReplyDeliveries == 0)
 			{
 				m_cv.notify_all();
 			}
@@ -361,15 +411,22 @@ namespace coreinit
 
 		// Drains in-flight short-lived IOSU requests (e.g. /dev/fsa, /dev/mcp) and any
 		// active reply deliveries up to timeout. When advanceEpoch is true (before a RAM
-		// restore), increments m_snapshotEpoch and demotes any remaining in-flight entries
-		// (long-lived listeners or timed-out requests) so late replies are dropped cleanly.
-		IPCQuiesceResult QuiesceForSnapshot(std::chrono::milliseconds timeout, bool advanceEpoch)
+		// restore), increments m_snapshotEpoch and demotes remaining non-audio in-flight entries
+		// so late replies cannot corrupt rewound tracked guest RAM.
+		// When preserveExcludedAudio is true (mid-match rollback with rollback-free audio active),
+		// excluded audio FS reads (BnfaThread / kNusFsClientVa) get an extended drain window
+		// (audioFsTimeout) and are exempt from epoch demotion so >50ms disk/OneDrive stalls
+		// never drop BGM stream replies and permanently hang BnfaThread.
+		IPCQuiesceResult QuiesceForSnapshot(std::chrono::milliseconds timeout,
+		                                    bool advanceEpoch,
+		                                    bool preserveExcludedAudio = false,
+		                                    std::chrono::milliseconds audioFsTimeout = std::chrono::milliseconds(500))
 		{
 			std::unique_lock lock(m_mtx);
 			++m_quiesceCalls;
 
 			IPCQuiesceResult res{};
-			const bool needWait = (m_inFlightQuiesceable > 0 || m_activeReplyDeliveries > 0) && !m_shutdown;
+			const bool needWait = (m_inFlightQuiesceable > 0 || m_inFlightExcludedAudio > 0 || m_activeReplyDeliveries > 0) && !m_shutdown;
 			if (needWait)
 			{
 				const auto t0 = std::chrono::steady_clock::now();
@@ -378,15 +435,23 @@ namespace coreinit
 				{
 					const auto deadline = t0 + timeout;
 					m_cv.wait_until(lock, deadline, [this]() {
-						return m_shutdown || (m_inFlightQuiesceable == 0 && m_activeReplyDeliveries == 0);
+						return m_shutdown || (m_inFlightQuiesceable == 0 && m_inFlightExcludedAudio == 0 && m_activeReplyDeliveries == 0);
+					});
+				}
+				if (preserveExcludedAudio && m_inFlightExcludedAudio > 0 && !m_shutdown && audioFsTimeout > timeout)
+				{
+					const auto audioDeadline = t0 + audioFsTimeout;
+					m_cv.wait_until(lock, audioDeadline, [this]() {
+						return m_shutdown || (m_inFlightExcludedAudio == 0 && m_activeReplyDeliveries == 0);
 					});
 				}
 				res.waitedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 			}
 
-			res.remainingInFlight = m_inFlightQuiesceable;
+			res.remainingInFlight = m_inFlightQuiesceable + m_inFlightExcludedAudio;
+			res.remainingExcludedAudio = m_inFlightExcludedAudio;
 			res.remainingDeliveries = m_activeReplyDeliveries;
-			res.quiesced = (m_inFlightQuiesceable == 0 && m_activeReplyDeliveries == 0);
+			res.quiesced = (res.remainingInFlight == 0 && m_activeReplyDeliveries == 0);
 			if (!res.quiesced && !m_shutdown)
 				++m_quiesceTimeouts;
 
@@ -400,18 +465,25 @@ namespace coreinit
 						slot.activeEpoch = 0;
 						slot.activeReqId = 0;
 						slot.activeIsListener = false;
+						for (auto& req : slot.inFlight)
+						{
+							if (req.isExcludedAudio)
+								req.survivedEpochAdvance = preserveExcludedAudio;
+						}
 					}
 				}
 				m_cv.notify_all();
 				// Drain any already-started reply delivery touching guest RAM now that
-				// all pre-restore requests are demoted to stale and cannot start new deliveries.
+				// pre-restore tracked requests are demoted to stale.
 				if (m_activeReplyDeliveries > 0 && !m_shutdown)
 				{
 					m_cv.wait(lock, [this]() {
 						return m_shutdown || m_activeReplyDeliveries == 0;
 					});
+					res.remainingInFlight = m_inFlightQuiesceable + m_inFlightExcludedAudio;
+					res.remainingExcludedAudio = m_inFlightExcludedAudio;
 					res.remainingDeliveries = m_activeReplyDeliveries;
-					res.quiesced = (m_inFlightQuiesceable == 0 && m_activeReplyDeliveries == 0);
+					res.quiesced = (res.remainingInFlight == 0 && m_activeReplyDeliveries == 0);
 				}
 			}
 
@@ -454,9 +526,11 @@ namespace coreinit
 			IPCQuiesceStats stats{};
 			stats.snapshotEpoch = m_snapshotEpoch;
 			stats.inFlightQuiesceable = m_inFlightQuiesceable;
+			stats.inFlightExcludedAudio = m_inFlightExcludedAudio;
 			stats.inFlightListeners = m_inFlightListeners;
 			stats.activeReplyDeliveries = m_activeReplyDeliveries;
 			stats.droppedStaleResponses = m_droppedStaleResponses;
+			stats.preservedAudioResponses = m_preservedAudioResponses;
 			stats.quiesceCalls = m_quiesceCalls;
 			stats.quiesceWaits = m_quiesceWaits;
 			stats.quiesceTimeouts = m_quiesceTimeouts;
@@ -469,6 +543,8 @@ namespace coreinit
 			uint64_t epoch = 0;
 			uint64_t reqId = 0;
 			bool isListener = false;
+			bool isExcludedAudio = false;
+			bool survivedEpochAdvance = false;
 		};
 
 		struct SlotState
@@ -524,6 +600,14 @@ namespace coreinit
 				    slot.activeReqId == tok.reqId)
 				{
 					return true;
+				}
+				for (const auto& cur : slot.inFlight)
+				{
+					if (cur.epoch == tok.epoch && cur.reqId == tok.reqId &&
+					    cur.isExcludedAudio && cur.survivedEpochAdvance)
+					{
+						return true;
+					}
 				}
 			}
 			return false;
@@ -581,26 +665,43 @@ namespace coreinit
 		uint64_t m_snapshotEpoch = 1;
 		uint64_t m_nextReqId = 1;
 		uint32_t m_inFlightQuiesceable = 0;
+		uint32_t m_inFlightExcludedAudio = 0;
 		uint32_t m_inFlightListeners = 0;
 		uint32_t m_activeReplyDeliveries = 0;
 		uint32_t m_ramSnapshotBarrierDepth = 0;
 		bool m_shutdown = false;
 		uint64_t m_droppedStaleResponses = 0;
+		uint64_t m_preservedAudioResponses = 0;
 		uint64_t m_quiesceCalls = 0;
 		uint64_t m_quiesceWaits = 0;
 		uint64_t m_quiesceTimeouts = 0;
 	};
 
 #ifndef COREINIT_IPC_QUIESCE_ONLY
+	struct SavedExcludedAudioIpcCallback
+	{
+		uint32_t coreIndex = 0;
+		uint32_t message = 0;
+		uint32_t data0 = 0;
+		uint32_t data1 = 0;
+		uint32_t data2 = 0;
+	};
+
 	void IPCDriver_NotifyResponses(uint32 ppcCoreIndex, IPCCommandBody** responseArray, uint32 numResponses);
 	void IPCCloseAllHandles();
 
 	// Quiesce in-flight host IOSU IPC before BaseSnapshot / CoW capture or restore.
-	IPCQuiesceResult IPC_QuiesceForSnapshot(std::chrono::milliseconds timeout = std::chrono::milliseconds(2000), bool advanceEpoch = false);
+	IPCQuiesceResult IPC_QuiesceForSnapshot(std::chrono::milliseconds timeout = std::chrono::milliseconds(2000),
+	                                        bool advanceEpoch = false,
+	                                        bool preserveExcludedAudio = false,
+	                                        std::chrono::milliseconds audioFsTimeout = std::chrono::milliseconds(500));
 	bool IPC_BeginRamSnapshotBarrier(std::chrono::milliseconds timeout = std::chrono::milliseconds(2000));
 	void IPC_EndRamSnapshotBarrier();
 	IPCQuiesceStats IPC_GetQuiesceStats();
 	uint64_t IPC_GetSnapshotEpoch();
+	void IPC_CollectPendingExcludedAudioCallbacks(std::span<const std::pair<uint32_t, uint32_t>> excludedRam,
+	                                              std::vector<SavedExcludedAudioIpcCallback>& out);
+	void IPC_RestoreMissingExcludedAudioCallbacks(const std::vector<SavedExcludedAudioIpcCallback>& saved);
 
 	class IPC_ScopedRamSnapshotBarrier
 	{

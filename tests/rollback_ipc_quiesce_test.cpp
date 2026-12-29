@@ -685,6 +685,148 @@ namespace
 		IPC_CHECK(stats.droppedStaleResponses == 0u);
 		std::printf("[OK] TestShutdownWakeupAndReset\n");
 	}
+
+	// =========================================================================
+	// Test 7: Excluded audio FS IPC reads (BnfaThread / kNusFsClientVa) survive
+	// mid-match rollback QuiesceForSnapshot(50ms, advanceEpoch=true, preserveExcludedAudio=true)
+	// via both extended drain wait AND epoch-advance survival + RAM barrier + slot reuse.
+	// Full BaseSnapshot restore (preserveExcludedAudio=false) still demotes everything cleanly.
+	// =========================================================================
+	void TestExcludedAudioFsSurvivesMidMatchRollback()
+	{
+		// Subtest A: 80ms OneDrive/Defender BGM read completes cleanly inside audioFsTimeout (300ms)
+		// BEFORE epoch advance instead of getting dropped at 50ms!
+		{
+			coreinit::IPCQuiesceCoordinator coord;
+			const auto audioTok = coord.OnSubmit(/*core=*/2u, /*slot=*/11u, /*isLongLivedListener=*/false, /*isExcludedAudio=*/true);
+			std::atomic<bool> delivered{false};
+			std::thread fsaWorker([&]() {
+				std::this_thread::sleep_for(std::chrono::milliseconds(80));
+				const size_t slots[1] = {11u};
+				const coreinit::IPCRequestToken toks[1] = {audioTok};
+				uint32_t liveIdx[1]{};
+				bool survived[1]{};
+				uint32_t numLive = 0u, dropped = 0u;
+				coord.PrepareReplyDeliveryWithTokens(2u, slots, toks, 1u, liveIdx, numLive, dropped, survived);
+				IPC_CHECK(numLive == 1u && dropped == 0u && !survived[0]);
+				coord.FinishReplyDelivery();
+				delivered.store(true, std::memory_order_release);
+			});
+
+			const auto q = coord.QuiesceForSnapshot(
+				std::chrono::milliseconds(50), /*advanceEpoch=*/true,
+				/*preserveExcludedAudio=*/true, std::chrono::milliseconds(300));
+			fsaWorker.join();
+			IPC_CHECK(q.quiesced);
+			IPC_CHECK(q.remainingExcludedAudio == 0u);
+			IPC_CHECK(delivered.load(std::memory_order_acquire));
+			IPC_CHECK(coord.GetStats().droppedStaleResponses == 0u);
+			REACHED("audio_fs_extended_drain_before_restore");
+		}
+
+		// Subtest B: Extreme >audioFsTimeout stall crosses epoch advance + RAM restore barrier +
+		// post-restore slot reuse -> BOTH new epoch-2 request AND surviving epoch-1 audio FS reply
+		// deliver cleanly (barrier blocks surviving audio reply while g_cow.Restore() runs!).
+		{
+			coreinit::IPCQuiesceCoordinator coord;
+			const auto audioTok = coord.OnSubmit(2u, 12u, false, /*isExcludedAudio=*/true);
+			const auto staleNormalTok = coord.OnSubmit(1u, 12u, false, /*isExcludedAudio=*/false);
+
+			const auto q = coord.QuiesceForSnapshot(
+				std::chrono::milliseconds(5), /*advanceEpoch=*/true,
+				/*preserveExcludedAudio=*/true, std::chrono::milliseconds(10));
+			IPC_CHECK(!q.quiesced);
+			IPC_CHECK(q.newEpoch == 2u);
+			IPC_CHECK(q.remainingExcludedAudio == 1u);
+
+			// Hold RAM restore barrier (simulating g_cow.Restore() rewinding guest RAM).
+			IPC_CHECK(coord.BeginRamSnapshotBarrier(std::chrono::milliseconds(200)));
+			std::atomic<bool> audioReplyEntered{false};
+			std::atomic<bool> audioReplyDelivered{false};
+			std::atomic<bool> restoreActive{true};
+			std::atomic<bool> barrierHeldAudio{true};
+
+			std::thread fsaWorker([&]() {
+				audioReplyEntered.store(true, std::memory_order_release);
+				const size_t slots[1] = {12u};
+				const coreinit::IPCRequestToken toks[1] = {audioTok};
+				uint32_t liveIdx[1]{};
+				bool survived[1]{};
+				uint32_t numLive = 0u, dropped = 0u;
+				coord.PrepareReplyDeliveryWithTokens(2u, slots, toks, 1u, liveIdx, numLive, dropped, survived);
+				if (restoreActive.load(std::memory_order_acquire))
+					barrierHeldAudio.store(false, std::memory_order_release);
+				IPC_CHECK(numLive == 1u && liveIdx[0] == 0u && dropped == 0u && survived[0]);
+				coord.FinishReplyDelivery();
+				audioReplyDelivered.store(true, std::memory_order_release);
+			});
+
+			while (!audioReplyEntered.load(std::memory_order_acquire))
+				std::this_thread::yield();
+			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			IPC_CHECK(!audioReplyDelivered.load(std::memory_order_acquire));
+
+			// Meanwhile, a new post-restore epoch-2 request reuses Core 2 Slot 12!
+			const auto postRestoreTok = coord.OnSubmit(2u, 12u, false, /*isExcludedAudio=*/false);
+			IPC_CHECK(postRestoreTok.epoch == 2u);
+
+			restoreActive.store(false, std::memory_order_release);
+			coord.EndRamSnapshotBarrier();
+			fsaWorker.join();
+
+			IPC_CHECK(barrierHeldAudio.load(std::memory_order_acquire));
+			IPC_CHECK(audioReplyDelivered.load(std::memory_order_acquire));
+
+			// Post-restore epoch-2 request on the SAME slot MUST still deliver live (untouched by survivor)!
+			{
+				const size_t slots[1] = {12u};
+				const coreinit::IPCRequestToken toks[1] = {postRestoreTok};
+				uint32_t liveIdx[1]{};
+				bool survived[1]{};
+				uint32_t numLive = 0u, dropped = 0u;
+				coord.PrepareReplyDeliveryWithTokens(2u, slots, toks, 1u, liveIdx, numLive, dropped, survived);
+				IPC_CHECK(numLive == 1u && dropped == 0u && !survived[0]);
+				coord.FinishReplyDelivery();
+			}
+			// Timed-out non-audio request from epoch 1 MUST still be dropped as stale!
+			{
+				const size_t slots[1] = {12u};
+				const coreinit::IPCRequestToken toks[1] = {staleNormalTok};
+				uint32_t liveIdx[1]{};
+				bool survived[1]{};
+				uint32_t numLive = 0u, dropped = 0u;
+				coord.PrepareReplyDeliveryWithTokens(1u, slots, toks, 1u, liveIdx, numLive, dropped, survived);
+				IPC_CHECK(numLive == 0u && dropped == 1u);
+			}
+			const auto st = coord.GetStats();
+			IPC_CHECK(st.inFlightExcludedAudio == 0u && st.inFlightQuiesceable == 0u);
+			IPC_CHECK(st.preservedAudioResponses == 1u && st.droppedStaleResponses == 1u);
+			REACHED("audio_fs_survived_epoch_barrier_and_slot_reuse");
+		}
+
+		// Subtest C: Full RestoreBaseSnapshot (preserveExcludedAudio=false) revokes survivor status
+		// and drops pre-reset audio requests cleanly so nothing leaks into a new match.
+		{
+			coreinit::IPCQuiesceCoordinator coord;
+			const auto audioTok = coord.OnSubmit(2u, 13u, false, /*isExcludedAudio=*/true);
+			// First a mid-match restore marks it survived...
+			(void)coord.QuiesceForSnapshot(std::chrono::milliseconds(1), true, true, std::chrono::milliseconds(2));
+			// ...then a full BaseSnapshot restore (preserveExcludedAudio=false) revokes survival!
+			const auto qBase = coord.QuiesceForSnapshot(std::chrono::milliseconds(1), true, false);
+			IPC_CHECK(qBase.newEpoch == 3u);
+			const size_t slots[1] = {13u};
+			const coreinit::IPCRequestToken toks[1] = {audioTok};
+			uint32_t liveIdx[1]{};
+			bool survived[1]{};
+			uint32_t numLive = 0u, dropped = 0u;
+			coord.PrepareReplyDeliveryWithTokens(2u, slots, toks, 1u, liveIdx, numLive, dropped, survived);
+			IPC_CHECK(numLive == 0u && dropped == 1u);
+			IPC_CHECK(coord.GetStats().inFlightExcludedAudio == 0u);
+			REACHED("audio_fs_revoked_on_base_snapshot_restore");
+		}
+
+		std::printf("[OK] TestExcludedAudioFsSurvivesMidMatchRollback\n");
+	}
 }
 
 int main()
@@ -695,6 +837,7 @@ int main()
 	TestStaleFpdListenerDoesNotStarveLiveFsaOnSameSlot();
 	TestConcurrencyTorture();
 	TestShutdownWakeupAndReset();
+	TestExcludedAudioFsSurvivesMidMatchRollback();
 
 	const char* requiredTags[] = {
 		"legacy_assert_tripped",
@@ -707,6 +850,9 @@ int main()
 		"fpd_stale_plus_live_fsa_same_slot",
 		"torture_completed",
 		"shutdown_wakeup",
+		"audio_fs_extended_drain_before_restore",
+		"audio_fs_survived_epoch_barrier_and_slot_reuse",
+		"audio_fs_revoked_on_base_snapshot_restore",
 	};
 	for (const char* tag : requiredTags)
 	{

@@ -4,6 +4,8 @@
 
 #include "audio/AudioLatencyRing.h"
 #include "audio/RollbackAudioClockPacer.h"
+#define COREINIT_IPC_QUIESCE_ONLY 1
+#include "Cafe/OS/libs/coreinit/coreinit_IPC.h"
 #include "Cafe/Online/ForGlory/SlowPeerNotice.h"
 #include "Cafe/Online/Smash4/Smash4AudioRollbackCore.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
@@ -3971,6 +3973,377 @@ void TestTinySingleBlockUnderrunNoReprimeBlackout()
 	std::printf("  [PASS] Tiny single-block underrun non-reprime & sustained starvation recovery\n");
 }
 
+void TestMidMatchBgmPauseCancelAndSpeculativePlayRollback()
+{
+	using namespace Smash4AudioRollback;
+	constexpr size_t kMemSize = 0x10600000u;
+	uint8_t* ram = static_cast<uint8_t*>(std::calloc(1u, kMemSize));
+	CHECK(ram != nullptr);
+	auto memOk = [](uint32_t addr, uint32_t sz, void*) noexcept -> bool {
+		return static_cast<uint64_t>(addr) + sz <= kMemSize;
+	};
+
+	constexpr uint32_t kSgen = 0x88u;
+	constexpr uint32_t kHeapBase = 0x10100000u;
+	constexpr uint32_t kHeapSize = 0x00100000u;
+	constexpr uint32_t kMainThr = 0x10300000u;
+	constexpr uint32_t kOldBgmObj = kHeapBase + 0x1000u;
+	constexpr uint32_t kNewBgmObj = kHeapBase + 0x1400u;
+	constexpr uint32_t kSfxObj = kHeapBase + 0x1800u;
+	constexpr uint32_t kSfxBankObj = kHeapBase + 0x1C00u;
+	constexpr uint32_t kSfxBankHandle = 0x10358000u;
+	constexpr uint32_t kSfxHandle = 0x10358020u;
+	constexpr uint32_t kBgmStreamVa = 0x10360000u;
+	constexpr uint32_t kBgmStreamHandleVa = kBgmStreamVa + V304::kAppBgmStreamHandleOff;
+	constexpr uint32_t kTrackStrVa = 0x10370000u;
+
+	ram[V304::kNusInitializedVa] = 1u;
+	WriteBe32(ram, V304::kNusSessionGenVa, kSgen);
+	WriteBe32(ram, V304::kNusHeapBaseVa, kHeapBase);
+	WriteBe32(ram, V304::kNusHeapSizeVa, kHeapSize);
+	std::memcpy(ram + kTrackStrVa, "snd_bgm_X02_HurryUp", 20u);
+
+	auto initObj = [&](uint32_t obj, uint32_t refCnt) {
+		WriteBe32(ram, obj + V304::kNusObjRefCountOff, refCnt);
+		WriteBe32(ram, obj + V304::kNusObjVtableOff, V304::kNusBankObjVtableVa);
+	};
+
+	// (1) Bug #1: Pause(1) -> ConfirmFrame (promotes into m_pendingStops) -> Pause(0) -> DrainPendingStops.
+	//     The stale promoted Pause(1) MUST be scrubbed from m_pendingStops, BGM stays unpaused,
+	//     unrelated SFX pending stops stay intact, and leaked_pins == 0!
+	{
+		initObj(kOldBgmObj, 2u);
+		initObj(kSfxObj, 1u);
+		initObj(kSfxBankObj, 1u);
+		PrepareTempSoundHandle(ram, kBgmStreamHandleVa, kOldBgmObj, kSgen);
+		PrepareTempSoundHandle(ram, kSfxBankHandle, kSfxBankObj, kSgen);
+
+		Core core;
+		core.SetHooksVerified(true);
+		core.ObserveBgmSoundHandle(ram, memOk, nullptr, kBgmStreamHandleVa);
+		CHECK(core.BeginMatch(ram, memOk, nullptr, true, false, true, 0x10301000u));
+
+		// Also queue an unrelated unmatched SFX stop in m_pendingStops to verify scrubbing Pause(1)
+		// never drops SFX stops.
+		core.BeginFrame(29, false);
+		const PlayDecision sfxDec = core.OnPlayBegin(ram, memOk, nullptr, kSfxBankHandle, 0x55u, false, 0u, kMainThr, false);
+		CHECK(!sfxDec.skipTracking && !sfxDec.isBgm);
+		PrepareTempSoundHandle(ram, kSfxHandle, kSfxObj, kSgen);
+		core.OnPlayAfterOrig(ram, memOk, nullptr, 0u, sfxDec, 0x55u, kSfxHandle);
+		core.EndFrame(ram, memOk, nullptr, 29, false);
+		core.BeforeRestore(ram, memOk, nullptr, 29);
+		core.BeginFrame(29, true);
+		core.EndFrame(ram, memOk, nullptr, 29, true); // moves unmatched kSfxObj into m_pendingStops
+
+		// Frame 30: speculative Pause(1) on BGM handle.
+		core.BeginFrame(30, false);
+		CHECK(core.EvaluatePause(ram, memOk, nullptr, kBgmStreamHandleVa, 1u, kMainThr, false) ==
+		      StopAction::DeferUntilConfirm);
+		core.EndFrame(ram, memOk, nullptr, 30, false);
+
+		// ConfirmFrame(30) promotes Pause(1) from m_deferredBgmStops into m_pendingStops
+		// BEFORE DrainPendingStops executes on the guest!
+		core.ConfirmFrame(ram, memOk, nullptr, 30);
+
+		// Frame 31: Guest calls Pause(0) (unpause) before DrainPendingStops runs.
+		core.BeginFrame(31, false);
+		CHECK(core.EvaluatePause(ram, memOk, nullptr, kBgmStreamHandleVa, 0u, kMainThr, false) ==
+		      StopAction::AllowImmediate);
+		core.EndFrame(ram, memOk, nullptr, 31, false);
+
+		// DrainPendingStops runs: MUST NOT fire the stale Pause(1) on kOldBgmObj, while keeping kSfxObj!
+		std::vector<PendingStopCmd> cmds;
+		uint32_t sgenOut = 0u;
+		CHECK(core.TakePendingStopCmds(cmds, sgenOut));
+		bool sawStalePause = false;
+		bool sawSfxStop = false;
+		for (const auto& c : cmds)
+		{
+			if (c.objPtr == kOldBgmObj && c.isPause)
+				sawStalePause = true;
+			if (c.objPtr == kSfxObj && !c.isPause)
+				sawSfxStop = true;
+		}
+		CHECK(!sawStalePause);
+		CHECK(sawSfxStop);
+		core.ReleaseStoppedCmdPins(ram, memOk, nullptr, cmds);
+		CHECK(ReadBe32(ram, kOldBgmObj + V304::kNusObjRefCountOff) == 2u);
+
+		// Re-pausing later on frame 32 MUST still work (m_stoppedMask pause bit was cleared cleanly).
+		core.BeginFrame(32, false);
+		CHECK(core.EvaluatePause(ram, memOk, nullptr, kBgmStreamHandleVa, 1u, kMainThr, false) ==
+		      StopAction::DeferUntilConfirm);
+		core.EndFrame(ram, memOk, nullptr, 32, false);
+		core.ConfirmFrame(ram, memOk, nullptr, 32);
+		cmds.clear();
+		CHECK(core.TakePendingStopCmds(cmds, sgenOut));
+		CHECK(cmds.size() == 1u && cmds[0].objPtr == kOldBgmObj && cmds[0].isPause);
+		core.ReleaseStoppedCmdPins(ram, memOk, nullptr, cmds);
+
+		core.EndMatch(ram, memOk, nullptr);
+		const Stats st = core.GetStats();
+		CHECK(st.pinsActive == 0u);
+		CHECK(st.pinsAcquired == st.pinsReleased);
+		REACHED("bgm_promoted_pause_cancelled_on_unpause");
+	}
+
+	// (2) Bug #2a: Speculative app::BgmStream::Play(newObj) supersedes oldObj on frame 40 via
+	//     immediate Stop(oldObj, 0) -> rollback to frame 38 cancels the trigger -> ConfirmFrame(40)
+	//     MUST keep newObj pinned/alive (no double-kill silence!), stop newObj cleanly at match end,
+	//     and end with leaked_pins == 0!
+	{
+		initObj(kOldBgmObj, 2u); // 1 internal + 1 guest handle
+		initObj(kNewBgmObj, 1u); // 1 internal
+		PrepareTempSoundHandle(ram, kBgmStreamHandleVa, kOldBgmObj, kSgen);
+
+		Core core;
+		core.SetHooksVerified(true);
+		core.ObserveBgmSoundHandle(ram, memOk, nullptr, kBgmStreamHandleVa);
+		CHECK(core.BeginMatch(ram, memOk, nullptr, true, false, true, 0x10301000u));
+
+		// Frame 40 (speculative): BgmStream::Play immediately stops kOldBgmObj and starts kNewBgmObj.
+		core.BeginFrame(40, false);
+		CHECK(core.EvaluateStopOrKeyOff(ram, memOk, nullptr, kBgmStreamHandleVa, 0u, false, false, kMainThr, true) ==
+		      StopAction::AllowImmediate);
+		// kOldBgmObj is now stopped in excluded NUS RAM (internal ref dropped 1 -> 0; only guest handle remains).
+		AtomicAddBe32(ram, kOldBgmObj + V304::kNusObjRefCountOff, -1);
+		// Handle::Release(kOldBgmObj) + Handle::Bind(kNewBgmObj) inside operator=.
+		core.OnHandleReleaseBeforeOrig(ram, memOk, nullptr, kBgmStreamHandleVa, kMainThr);
+		AtomicAddBe32(ram, kOldBgmObj + V304::kNusObjRefCountOff, -1);
+		PrepareTempSoundHandle(ram, kBgmStreamHandleVa, kNewBgmObj, kSgen);
+		WriteBe32(ram, kBgmStreamVa + 0x04u, 0x0000CC77u);
+		AtomicAddBe32(ram, kNewBgmObj + V304::kNusObjRefCountOff, +1);
+		core.OnHandleBindAfterOrig(ram, memOk, nullptr, kBgmStreamHandleVa, kNewBgmObj, 0u, kMainThr);
+		core.OnBgmStreamPlayAfterOrig(ram, memOk, nullptr, kBgmStreamVa, kTrackStrVa, 1u, 1u, kMainThr);
+		core.EndFrame(ram, memOk, nullptr, 40, false);
+
+		// Roll back to frame 38: guest RAM rewinds kBgmStreamHandleVa back to ALREADY-STOPPED kOldBgmObj.
+		core.BeforeRestore(ram, memOk, nullptr, 38);
+		PrepareTempSoundHandle(ram, kBgmStreamHandleVa, kOldBgmObj, kSgen);
+		WriteBe32(ram, kBgmStreamVa + 0x04u, 0u);
+
+		// Resimulate frames 38, 39, 40 WITHOUT re-triggering BgmStream::Play (trigger cancelled!).
+		for (int32_t f = 38; f <= 40; ++f)
+		{
+			core.BeginFrame(f, f < 40);
+			core.EndFrame(ram, memOk, nullptr, f, f < 40);
+		}
+
+		// ConfirmFrame(40): MUST NOT drop kNewBgmObj's pin to 0 (no double-kill silence!).
+		core.ConfirmFrame(ram, memOk, nullptr, 40);
+		CHECK(ReadBe32(ram, kNewBgmObj + V304::kNusObjRefCountOff) >= 2u);
+		CHECK(core.GetStats().pinsActive >= 1u);
+
+		// Match End ("GAME!") on frame 45: guest stops kBgmStreamHandleVa (pointing to dead kOldBgmObj),
+		// and EndMatch promotes a post-match stop for rescued kNewBgmObj so Results/CSS stays clean!
+		core.BeginFrame(45, false);
+		CHECK(core.EvaluateStopOrKeyOff(ram, memOk, nullptr, kBgmStreamHandleVa, 0u, false, false, kMainThr, false) ==
+		      StopAction::DeferUntilConfirm);
+		core.EndFrame(ram, memOk, nullptr, 45, false);
+
+		core.EndMatch(ram, memOk, nullptr);
+		CHECK(core.HasPostMatchPendingFast());
+		std::vector<PendingStopCmd> postCmds;
+		uint32_t postGen = 0u;
+		CHECK(core.TakePostMatchPendingStops(ram, memOk, nullptr, postCmds, postGen));
+		bool sawRescuedNewStop = false;
+		for (const auto& c : postCmds)
+		{
+			if (c.objPtr == kNewBgmObj && !c.isPause)
+				sawRescuedNewStop = true;
+		}
+		CHECK(sawRescuedNewStop);
+		core.ReleasePostMatchStoppedCmdPins(ram, memOk, nullptr, postCmds);
+		CHECK(ReadBe32(ram, kNewBgmObj + V304::kNusObjRefCountOff) == 1u);
+		const Stats st = core.GetStats();
+		CHECK(st.pinsActive == 0u);
+		CHECK(st.pinsAcquired == st.pinsReleased);
+		REACHED("bgm_speculative_play_rollback_no_double_kill");
+	}
+
+	// (3) Bug #2a follow-up: rescued stream replaced by a DIFFERENT track via PrepareBgmStreamPlayReplace
+	//     (frees NUSound2 single stream slot cleanly with zero pin leaks) AND re-attached when same track
+	//     triggers after ConfirmFrame!
+	{
+		constexpr uint32_t kTrack3Obj = kHeapBase + 0x1600u;
+		constexpr uint32_t kTrack3StrVa = 0x10370100u;
+		std::memcpy(ram + kTrack3StrVa, "snd_bgm_X03_SuddenDeath", 24u);
+
+		// Subcase 3a: different track replaces rescued stream
+		initObj(kOldBgmObj, 2u);
+		initObj(kNewBgmObj, 1u);
+		initObj(kTrack3Obj, 1u);
+		PrepareTempSoundHandle(ram, kBgmStreamHandleVa, kOldBgmObj, kSgen);
+
+		Core core;
+		core.SetHooksVerified(true);
+		core.ObserveBgmSoundHandle(ram, memOk, nullptr, kBgmStreamHandleVa);
+		CHECK(core.BeginMatch(ram, memOk, nullptr, true, false, true, 0x10301000u));
+
+		core.BeginFrame(50, false);
+		CHECK(core.EvaluateStopOrKeyOff(ram, memOk, nullptr, kBgmStreamHandleVa, 0u, false, false, kMainThr, true) ==
+		      StopAction::AllowImmediate);
+		PrepareTempSoundHandle(ram, kBgmStreamHandleVa, kNewBgmObj, kSgen);
+		AtomicAddBe32(ram, kNewBgmObj + V304::kNusObjRefCountOff, +1);
+		core.OnHandleBindAfterOrig(ram, memOk, nullptr, kBgmStreamHandleVa, kNewBgmObj, 0u, kMainThr);
+		core.OnBgmStreamPlayAfterOrig(ram, memOk, nullptr, kBgmStreamVa, kTrackStrVa, 1u, 1u, kMainThr, kOldBgmObj);
+		core.EndFrame(ram, memOk, nullptr, 50, false);
+
+		// Roll back & confirm frame 50 without re-triggering -> kNewBgmObj is rescued.
+		core.BeforeRestore(ram, memOk, nullptr, 48);
+		PrepareTempSoundHandle(ram, kBgmStreamHandleVa, kOldBgmObj, kSgen);
+		core.ConfirmFrame(ram, memOk, nullptr, 50);
+		CHECK(ReadBe32(ram, kNewBgmObj + V304::kNusObjRefCountOff) == 2u);
+
+		// Later on frame 55, Sudden Death starts a DIFFERENT track (kTrack3Obj):
+		// OnBgmStreamPlayBegin returns false, PrepareBgmStreamPlayReplace returns kNewBgmObj to stop first!
+		core.BeginFrame(55, false);
+		uint32_t matchedObj = 0u;
+		std::array<uint8_t, V304::kAppBgmStreamStructSize> snapBytes{};
+		CHECK(!core.OnBgmStreamPlayBegin(ram, memOk, nullptr, kBgmStreamVa, kTrack3StrVa, 1u, 1u, kMainThr, matchedObj, snapBytes));
+		std::vector<uint32_t> orphanStops;
+		uint32_t orphanGen = 0u;
+		core.PrepareBgmStreamPlayReplace(ram, memOk, nullptr, kBgmStreamVa, kMainThr, orphanStops, orphanGen);
+		CHECK(orphanGen == kSgen);
+		CHECK(orphanStops.size() == 1u && orphanStops[0] == kNewBgmObj);
+		core.ReleaseStoppedPins(ram, memOk, nullptr, orphanStops);
+		CHECK(ReadBe32(ram, kNewBgmObj + V304::kNusObjRefCountOff) == 1u);
+
+		// Track 3 starts cleanly and confirms.
+		PrepareTempSoundHandle(ram, kBgmStreamHandleVa, kTrack3Obj, kSgen);
+		AtomicAddBe32(ram, kTrack3Obj + V304::kNusObjRefCountOff, +1);
+		core.OnHandleBindAfterOrig(ram, memOk, nullptr, kBgmStreamHandleVa, kTrack3Obj, 0u, kMainThr);
+		core.OnBgmStreamPlayAfterOrig(ram, memOk, nullptr, kBgmStreamVa, kTrack3StrVa, 1u, 1u, kMainThr, kOldBgmObj);
+		core.EndFrame(ram, memOk, nullptr, 55, false);
+		core.ConfirmFrame(ram, memOk, nullptr, 55);
+		core.EndMatch(ram, memOk, nullptr);
+		CHECK(core.GetStats().pinsActive == 0u);
+		CHECK(core.GetStats().pinsAcquired == core.GetStats().pinsReleased);
+
+		// Subcase 3b: same track triggers AFTER ConfirmFrame(50) -> re-attaches rescued kNewBgmObj cleanly!
+		initObj(kOldBgmObj, 2u);
+		initObj(kNewBgmObj, 1u);
+		PrepareTempSoundHandle(ram, kBgmStreamHandleVa, kOldBgmObj, kSgen);
+		core.ObserveBgmSoundHandle(ram, memOk, nullptr, kBgmStreamHandleVa);
+		CHECK(core.BeginMatch(ram, memOk, nullptr, true, false, true, 0x10301000u));
+		core.BeginFrame(60, false);
+		CHECK(core.EvaluateStopOrKeyOff(ram, memOk, nullptr, kBgmStreamHandleVa, 0u, false, false, kMainThr, true) ==
+		      StopAction::AllowImmediate);
+		PrepareTempSoundHandle(ram, kBgmStreamHandleVa, kNewBgmObj, kSgen);
+		WriteBe32(ram, kBgmStreamVa + 0x04u, 0x0000DD88u);
+		AtomicAddBe32(ram, kNewBgmObj + V304::kNusObjRefCountOff, +1);
+		core.OnHandleBindAfterOrig(ram, memOk, nullptr, kBgmStreamHandleVa, kNewBgmObj, 0u, kMainThr);
+		core.OnBgmStreamPlayAfterOrig(ram, memOk, nullptr, kBgmStreamVa, kTrackStrVa, 1u, 1u, kMainThr, kOldBgmObj);
+		core.EndFrame(ram, memOk, nullptr, 60, false);
+		core.BeforeRestore(ram, memOk, nullptr, 59);
+		PrepareTempSoundHandle(ram, kBgmStreamHandleVa, kOldBgmObj, kSgen);
+		core.ConfirmFrame(ram, memOk, nullptr, 60);
+
+		core.BeginFrame(62, false);
+		CHECK(core.OnBgmStreamPlayBegin(ram, memOk, nullptr, kBgmStreamVa, kTrackStrVa, 1u, 1u, kMainThr, matchedObj, snapBytes));
+		CHECK(matchedObj == kNewBgmObj);
+		CHECK(ReadBe32(snapBytes.data(), 0x04u) == 0x0000DD88u);
+		core.EndFrame(ram, memOk, nullptr, 62, false);
+		core.ConfirmFrame(ram, memOk, nullptr, 62);
+		core.EndMatch(ram, memOk, nullptr);
+		CHECK(core.GetStats().pinsActive == 0u);
+		CHECK(core.GetStats().pinsAcquired == core.GetStats().pinsReleased);
+		REACHED("bgm_rescued_stream_replace_and_reattach");
+	}
+
+	// (4) Bug #2b: USA v304 app::BgmPlayer singleton discovery (0x102F7050 -> holder -> bgmPlayer + 0x10 -> +0x08)
+	//     classifies pre-existing and dynamically swapped BGM handles without HookBgmStreamPlay, AND
+	//     Core::IsExcludedAudioIpcRequest classifies BnfaThread + kNusFsClientVa / FSCmdBlock accurately.
+	{
+		constexpr uint32_t kHolderVa = 0x10380000u;
+		constexpr uint32_t kBgmPlayerVa = 0x10381000u;
+		constexpr uint32_t kPlayerStreamVa = kBgmPlayerVa + V304::kAppBgmPlayerStreamOff;
+		constexpr uint32_t kPlayerHandleVa = kPlayerStreamVa + V304::kAppBgmStreamHandleOff;
+		constexpr uint32_t kSingletonObj1 = kHeapBase + 0x2200u;
+		constexpr uint32_t kSingletonObj2 = kHeapBase + 0x2400u;
+		constexpr uint32_t kBnfaObjVa = 0x10390000u;
+		constexpr uint32_t kBnfaThrVa = kBnfaObjVa + V304::kNusBnfaThreadOff;
+
+		initObj(kSingletonObj1, 2u);
+		initObj(kSingletonObj2, 2u);
+		WriteBe32(ram, V304::kNusBnfaPtrVa, kBnfaObjVa);
+		WriteBe32(ram, V304::kAppBgmPlayerHolderPtrVa, kHolderVa);
+		WriteBe32(ram, kHolderVa, kBgmPlayerVa);
+		PrepareTempSoundHandle(ram, kPlayerHandleVa, kSingletonObj1, kSgen);
+
+		Core core;
+		core.SetHooksVerified(true);
+		// Note: NEVER called ObserveBgmSoundHandle or HookBgmStreamPlay!
+		CHECK(core.BeginMatch(ram, memOk, nullptr, true, false, true, 0x10301000u));
+
+		// Pre-existing BGM voice discovered at BeginMatch() via 0x102F7050 singleton walk.
+		core.BeginFrame(5, false);
+		CHECK(core.EvaluateStopOrKeyOff(ram, memOk, nullptr, kPlayerHandleVa, 0u, false, false, kMainThr, false) ==
+		      StopAction::DeferUntilConfirm);
+		// Dynamically swapped BGM voice discovered inside IsBgmTargetLocked().
+		PrepareTempSoundHandle(ram, kPlayerHandleVa, kSingletonObj2, kSgen);
+		CHECK(core.EvaluatePause(ram, memOk, nullptr, kPlayerHandleVa, 1u, kMainThr, false) ==
+		      StopAction::DeferUntilConfirm);
+		core.EndFrame(ram, memOk, nullptr, 5, false);
+
+		// Excluded audio IPC classification: BnfaThread, kNusFsClientVa, and static FSCmdBlock (0x1057D128).
+		CHECK(core.IsExcludedAudioIpcRequest(kBnfaThrVa, 0u));
+		CHECK(core.IsExcludedAudioIpcRequest(kMainThr, V304::kNusFsClientVa));
+		CHECK(core.IsExcludedAudioIpcRequest(kMainThr, 0x1057D128u));
+		CHECK(core.IsExcludedAudioIpcRequest(kMainThr, kHeapBase + 0x100u));
+		CHECK(!core.IsExcludedAudioIpcRequest(kMainThr, 0x10360000u));
+
+		core.BeforeRestore(ram, memOk, nullptr, 5);
+		core.EndMatch(ram, memOk, nullptr);
+		CHECK(core.GetStats().pinsActive == 0u);
+		CHECK(core.GetStats().pinsAcquired == core.GetStats().pinsReleased);
+		REACHED("bgm_singleton_discovery_and_audio_ipc_classify");
+	}
+
+	// (5) Bug #3: Excluded audio FS IPC request (BnfaThread / kNusFsClientVa) survives mid-match
+	//     IPC_QuiesceForSnapshot(50ms, advanceEpoch=true, preserveExcludedAudio=true) without stalling BnfaThread!
+	{
+		coreinit::IPCQuiesceCoordinator coord;
+		const auto audioTok = coord.OnSubmit(/*core=*/2u, /*slot=*/9u, /*isLongLivedListener=*/false, /*isExcludedAudio=*/true);
+		const auto normalTok = coord.OnSubmit(/*core=*/1u, /*slot=*/4u, /*isLongLivedListener=*/false, /*isExcludedAudio=*/false);
+		// Short timeout (5ms / audioFsTimeout 10ms) forces epoch advance while both are still in flight.
+		const auto q = coord.QuiesceForSnapshot(
+			std::chrono::milliseconds(5), /*advanceEpoch=*/true,
+			/*preserveExcludedAudio=*/true, std::chrono::milliseconds(10));
+		CHECK(q.newEpoch == 2u);
+		CHECK(q.remainingExcludedAudio == 1u);
+
+		// Late non-audio reply from epoch 1 MUST be dropped as stale.
+		{
+			const size_t slots[1] = { 4u };
+			const coreinit::IPCRequestToken toks[1] = { normalTok };
+			uint32_t liveIdx[1]{};
+			bool survived[1]{};
+			uint32_t numLive = 0u, dropped = 0u;
+			coord.PrepareReplyDeliveryWithTokens(1u, slots, toks, 1u, liveIdx, numLive, dropped, survived);
+			CHECK(numLive == 0u && dropped == 1u);
+		}
+		// Late excluded audio FS reply from epoch 1 MUST survive epoch advance (zero BnfaThread stall!).
+		{
+			const size_t slots[1] = { 9u };
+			const coreinit::IPCRequestToken toks[1] = { audioTok };
+			uint32_t liveIdx[1]{};
+			bool survived[1]{};
+			uint32_t numLive = 0u, dropped = 0u;
+			coord.PrepareReplyDeliveryWithTokens(2u, slots, toks, 1u, liveIdx, numLive, dropped, survived);
+			CHECK(numLive == 1u && liveIdx[0] == 0u && dropped == 0u && survived[0]);
+			coord.FinishReplyDelivery();
+		}
+		const auto st = coord.GetStats();
+		CHECK(st.inFlightExcludedAudio == 0u && st.inFlightQuiesceable == 0u);
+		CHECK(st.preservedAudioResponses == 1u && st.droppedStaleResponses == 1u);
+		REACHED("bgm_excluded_audio_fs_ipc_survives_rollback");
+	}
+
+	std::free(ram);
+	std::printf("  [PASS] Mid-match BGM promoted-pause cancel, BgmStream rollback rescue, singleton discovery, and audio FS IPC preservation\n");
+}
+
 } // namespace
 
 int main()
@@ -3999,6 +4372,7 @@ int main()
 	TestSlowPeerNoticeBrawlOnlineParity();
 	TestBgmSingleSlotSwitchRollbackAndPostMatchAba();
 	TestTinySingleBlockUnderrunNoReprimeBlackout();
+	TestMidMatchBgmPauseCancelAndSpeculativePlayRollback();
 
 	// Verify all required deep-path REACHED() counters fired
 	const char* requiredTags[] = {
@@ -4073,6 +4447,11 @@ int main()
 		"bgm_post_match_pinch_stream_stopped_and_unpinned",
 		"tiny_single_block_underrun_no_reprime_blackout",
 		"rollback_starvation_no_auto_slow_pitch_drop",
+		"bgm_promoted_pause_cancelled_on_unpause",
+		"bgm_speculative_play_rollback_no_double_kill",
+		"bgm_rescued_stream_replace_and_reattach",
+		"bgm_singleton_discovery_and_audio_ipc_classify",
+		"bgm_excluded_audio_fs_ipc_survives_rollback",
 	};
 	for (const char* tag : requiredTags)
 	{

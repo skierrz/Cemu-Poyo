@@ -997,6 +997,11 @@ namespace Smash4Online
 				Smash4AudioRollback::CollectExcludedThreads(threadGuestVasOut);
 			}
 
+			bool IsExcludedAudioIpcRequest(uint32_t curThreadVa, uint32_t userParamVa) const override
+			{
+				return Smash4AudioRollback::IsExcludedAudioIpcRequest(curThreadVa, userParamVa);
+			}
+
 			OnlinePlugin::HarnessResult HandleHarnessCommand(
 				const std::string& cmd, const picojson::object& args,
 				picojson::object& res, std::string& errOut) override

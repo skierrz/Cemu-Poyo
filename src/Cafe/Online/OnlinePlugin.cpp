@@ -424,6 +424,12 @@ namespace OnlinePlugin
 			p->CollectRollbackExcludedAudioThreads(threadGuestVasOut);
 	}
 
+	bool IsExcludedAudioIpcRequest(uint32_t curThreadVa, uint32_t userParamVa)
+	{
+		auto* p = g_active.load(std::memory_order_acquire);
+		return p ? p->IsExcludedAudioIpcRequest(curThreadVa, userParamVa) : false;
+	}
+
 	HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,
 	                                   picojson::object& res, std::string& errOut)
 	{

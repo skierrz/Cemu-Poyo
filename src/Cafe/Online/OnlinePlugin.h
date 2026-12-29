@@ -155,6 +155,7 @@ namespace OnlinePlugin
 		virtual void CollectRollbackExcludedAudioRam(std::vector<std::pair<uint32_t, uint32_t>>& /*pageExcludedOut*/,
 		                                             std::vector<std::pair<uint32_t, uint32_t>>& /*subPagePreservedOut*/) const {}
 		virtual void CollectRollbackExcludedAudioThreads(std::vector<uint32_t>& /*threadGuestVasOut*/) const {}
+		virtual bool IsExcludedAudioIpcRequest(uint32_t /*curThreadVa*/, uint32_t /*userParamVa*/) const { return false; }
 
 		// Harness IPC dispatch
 		virtual HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,
@@ -244,6 +245,7 @@ namespace OnlinePlugin
 	void CollectRollbackExcludedAudioRam(std::vector<std::pair<uint32_t, uint32_t>>& pageExcludedOut,
 	                                     std::vector<std::pair<uint32_t, uint32_t>>& subPagePreservedOut);
 	void CollectRollbackExcludedAudioThreads(std::vector<uint32_t>& threadGuestVasOut);
+	bool IsExcludedAudioIpcRequest(uint32_t curThreadVa, uint32_t userParamVa);
 
 	HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,
 	                                   picojson::object& res, std::string& errOut);
