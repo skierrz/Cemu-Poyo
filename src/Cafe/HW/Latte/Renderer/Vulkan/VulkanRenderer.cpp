@@ -2476,7 +2476,7 @@ void VulkanRenderer::DecoupledPresentThreadFunc()
 				newerQueued = (st.latestSlot != -1) || st.stopRequested;
 			}
 			const size_t qDepth = (skippedDelta > 1u || newerQueued) ? 2u : 1u;
-			if (!presentHold.consume_backlog_pause(qDepth))
+			if (!presentHold.consume_backlog_pause(qDepth) && presentHold.is_warmed_up())
 			{
 				smoothedHoldNs = cafe::host::PresentHold::slew_smoothed_hold_ns(
 					smoothedHoldNs,
@@ -2484,11 +2484,11 @@ void VulkanRenderer::DecoupledPresentThreadFunc()
 					cafe::host::PresentHold::kMaxAdaptiveDeadlineNs,
 					!holdPrimed);
 				holdPrimed = true;
-				const int64_t desiredSleepNs = (srcFrameDueNs + smoothedHoldNs) - nowNs;
-				const int64_t sleepNs = cafe::host::PresentHold::clamp_hold_to_slack_ns(
-					desiredSleepNs,
-					phPol.cap_ns,
-					presentHold.available_cpu_slack_ns(elapsedNs));
+				const int64_t sleepNs = presentHold.compute_present_hold_sleep_ns(
+					srcFrameDueNs,
+					nowNs,
+					smoothedHoldNs,
+					phPol.cap_ns);
 				if (sleepNs > 0)
 				{
 					const int64_t wakeNs = nowNs + sleepNs;

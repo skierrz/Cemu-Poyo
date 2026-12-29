@@ -889,4 +889,30 @@ if(CEMU_BUILD_TESTS AND ENABLE_4GLORY_PLUGIN)
 		ZArchive::zarchive
 	)
 	add_test(NAME CemuTitleListMandatoryScan COMMAND CemuTitleListMandatoryScanTest)
+
+	add_executable(CemuInputPacingUxTest
+		tests/input_pacing_ux_test.cpp
+		$<TARGET_OBJECTS:CemuTestCoreBackendObj>
+	)
+	target_compile_definitions(CemuInputPacingUxTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
+	target_include_directories(CemuInputPacingUxTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuInputPacingUxTest PRIVATE
+		smash4_online::all
+		wiiunet::rollback_core
+		wiiunet::transport
+		wiiunet::smash4_compat
+		brawlonline::picojson
+		brawlonline::monocypher
+		ws2_32
+		winhttp
+		bcrypt
+		advapi32
+	)
+	if(MSVC)
+		set_property(TARGET CemuInputPacingUxTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuInputPacingUx COMMAND CemuInputPacingUxTest)
+	set_tests_properties(CemuInputPacingUx PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
 endif()

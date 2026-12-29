@@ -1,8 +1,10 @@
 #include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
+#include "Cafe/OS/libs/nsyshid/GcNeutralRecalibrator.h"
 #include "Cafe/OS/libs/nsyshid/MappedControllerToGc.h"
 #include "WindowSystem.h"
 
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
+#include "Cafe/HW/Latte/Core/LatteOverlay.h"
 #include "Cafe/Rollback/Rollback.h"
 #include "Cafe/Rollback/RollbackHarness.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
@@ -60,6 +62,47 @@ namespace nsyshid
 		// Never serialized in rollback savestates; reset on every session start/stop.
 		std::mutex g_padMonotonicMutex;
 		Rollback::PadMonotonicTracker<GameCube::PadStatus, GameCubeAdapterDevice::kTotalGcPorts> g_padMonotonicTracker{};
+
+		// Host-only G2.1-safe per-port X+Y+Start (3.0s) neutral recalibrator.
+		// Applied strictly pre-wire before NormalizeLocalPhysicalPad -> zero desync risk.
+		std::mutex g_recalibratorMutex;
+		GcNeutralRecalibrator<GameCubeAdapterDevice::kTotalGcPorts> g_neutralRecalibrator{};
+
+		int64_t SteadyNowNs() noexcept
+		{
+			return std::chrono::duration_cast<std::chrono::nanoseconds>(
+				GameCube::Clock::now().time_since_epoch()).count();
+		}
+
+		GameCube::PadStatus ObserveAndResolvePhysicalOrigin(uint32 chan,
+		                                                    const GameCube::PadStatus& raw,
+		                                                    const GameCube::PadStatus& providerOrigin,
+		                                                    int64_t nowNs)
+		{
+			GameCube::PadStatus effectiveOrigin = providerOrigin;
+			bool recalibrated = false;
+			{
+				std::scoped_lock lk(g_recalibratorMutex);
+				g_neutralRecalibrator.ObserveAndResolveOrigin(
+					chan, raw, providerOrigin, nowNs, effectiveOrigin, recalibrated);
+			}
+			if (recalibrated)
+			{
+				cemuLog_log(LogType::Force,
+					"[GCAdapter] Port {} neutral recalibrated via X+Y+Start (stick=({},{}) cstick=({},{}) trig=({},{}))",
+					chan + 1u,
+					static_cast<unsigned>(effectiveOrigin.stickX),
+					static_cast<unsigned>(effectiveOrigin.stickY),
+					static_cast<unsigned>(effectiveOrigin.cStickX),
+					static_cast<unsigned>(effectiveOrigin.cStickY),
+					static_cast<unsigned>(effectiveOrigin.triggerL),
+					static_cast<unsigned>(effectiveOrigin.triggerR));
+				LatteOverlay_pushNotification(
+					"GameCube Port " + std::to_string(chan + 1u) + " neutral recalibrated",
+					2500);
+			}
+			return effectiveOrigin;
+		}
 
 		// Host-shadow motor command state per GC port (0..7), updated by both nn_hpad::HPADControlMotor
 		// (ForwardPortRumble) and nsyshid 0x11 packets (ApplyRumbleCommand) so post-resimulation
@@ -624,6 +667,41 @@ namespace nsyshid
 		RecenterRawGcPad(raw, orig);
 	}
 
+	GameCubeAdapterDevice::PhysicalAdapterPollStats GameCubeAdapterDevice::GetPhysicalAdapterPollStats(uint32 adapterIndex)
+	{
+		PhysicalAdapterPollStats stats{};
+		if (adapterIndex >= kMaxSupportedAdapters)
+			return stats;
+#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
+		if (!IsPhysicalGcUsbDisabledByEnv())
+		{
+			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+			{
+				auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
+				if (prov->is_connected(adapterIndex))
+				{
+					stats.connected = true;
+					stats.pollRateHz = prov->get_poll_rate(adapterIndex);
+					stats.reducedRate = prov->is_reading_at_reduced_rate(adapterIndex);
+				}
+			}
+		}
+#endif
+		return stats;
+	}
+
+	void GameCubeAdapterDevice::ResetNeutralRecalibration(uint32 port) noexcept
+	{
+		std::scoped_lock lk(g_recalibratorMutex);
+		g_neutralRecalibrator.ClearPort(port);
+	}
+
+	void GameCubeAdapterDevice::ResetAllNeutralRecalibrations() noexcept
+	{
+		std::scoped_lock lk(g_recalibratorMutex);
+		g_neutralRecalibrator.ResetAll();
+	}
+
 	bool GameCubeAdapterDevice::TryDetectFirstConnectedPhysicalPort(uint32& outPort)
 	{
 		outPort = 0u;
@@ -891,10 +969,15 @@ namespace nsyshid
 				}
 #endif
 			}
+			const int64_t tsNs = (timestamp.time_since_epoch().count() > 0)
+				? std::chrono::duration_cast<std::chrono::nanoseconds>(timestamp.time_since_epoch()).count()
+				: SteadyNowNs();
+			const GameCube::PadStatus effectiveOrig =
+				ObserveAndResolvePhysicalOrigin(chan, status, orig, tsNs);
 			float mainStickRangeScale = kDefaultPhysicalStickRangeScale;
 			float cStickRangeScale = kDefaultPhysicalStickRangeScale;
 			GetEffectivePortStickRangeScales(chan, mainStickRangeScale, cStickRangeScale);
-			NormalizeLocalPhysicalPad(processed, orig, mainStickRangeScale, cStickRangeScale);
+			NormalizeLocalPhysicalPad(processed, effectiveOrig, mainStickRangeScale, cStickRangeScale);
 			if (pushRing)
 				PushSubframeSample(chan, processed);
 		}
@@ -1055,15 +1138,21 @@ namespace nsyshid
 							if (chan == 0u)
 								Rollback::SetLastLocalMappedVpadHold(0u);
 							const GameCube::PadStatus orig = prov->origin(adapterIndex, port).value_or(GameCube::PadStatus::Neutral());
+							const int64_t sampleNs = (dataAt.time_since_epoch().count() > 0)
+								? std::chrono::duration_cast<std::chrono::nanoseconds>(dataAt.time_since_epoch()).count()
+								: SteadyNowNs();
+							const GameCube::PadStatus effectiveOrig =
+								ObserveAndResolvePhysicalOrigin(chan, raw, orig, sampleNs);
 							RefreshInputManagerGcRangeCacheIfDue();
 							float mainStickRangeScale = kDefaultPhysicalStickRangeScale;
 							float cStickRangeScale = kDefaultPhysicalStickRangeScale;
 							GetEffectivePortStickRangeScales(chan, mainStickRangeScale, cStickRangeScale);
-							GameCubeAdapterDevice::NormalizeLocalPhysicalPad(raw, orig, mainStickRangeScale, cStickRangeScale);
+							GameCubeAdapterDevice::NormalizeLocalPhysicalPad(raw, effectiveOrig, mainStickRangeScale, cStickRangeScale);
 							applyMonotonicIfScheduled(raw, dataAt);
 							outPad = raw;
 							return true;
 						}
+						GameCubeAdapterDevice::ResetNeutralRecalibration(chan);
 						// PhobGCC / rectangle all-zero boot-frame rejection: do not fall back to a
 						// mapped controller while physical port is booting; propagate bootZeroInvalid
 						// so nn_hpad HPADRead reports retail error = -6.

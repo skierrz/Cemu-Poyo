@@ -734,6 +734,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern bool g_serverStatusFetchInFlight;
 	extern ServerStatusPollClock g_serverStatusPollClock;
 	extern std::function<void()> g_cleanCloseCallback;
+	extern std::function<GcAdapterPollStatsSnapshot()> g_gcAdapterPollStatsProvider;
 	extern OfflineDelayPolicyConfig g_offlineDelayPolicy;
 	extern std::optional<int> g_lastOnlineDelayFrames;
 	extern OfflineDelayChangedFn g_offlineDelayChangedCb;

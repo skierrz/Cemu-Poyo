@@ -997,8 +997,10 @@ namespace Rollback
 
 			m_lastSentLocal = wiiunet::InputBlob{};
 			m_lastEarlyPayload = wiiunet::InputBlob{};
-			m_earlyThrottle.configure(InputSizeBytes(), ActiveClassifier());
-			m_earlyThrottle.reset_frame(-1, m_lastSentLocal.data.data());
+			const EarlySuggestRuleMode earlyRuleMode = m_cfg.earlyRuleMode.value_or(
+				ResolveLiveEarlySuggestRuleMode(m_cfg.mode == WiiuNetWireMode::Smash4CrossplayHpad));
+			m_earlyFilter.Configure(InputSizeBytes(), ActiveClassifier(), earlyRuleMode);
+			m_earlyFilter.ResetFrame(-1, m_lastSentLocal.data.data());
 			m_earlyDamper.configure(InputSizeBytes(), ActiveClassifier());
 			m_earlyDamper.reset();
 			m_earlySeq = 0u;
@@ -1899,17 +1901,17 @@ namespace Rollback
 			m_earlyDamper.note_suppressed();
 			return false;
 		}
-		if (m_earlyThrottle.target_frame() > targetFrame)
+		if (m_earlyFilter.TargetFrame() > targetFrame)
 			return false;
-		if (targetFrame != m_earlyThrottle.target_frame())
-			m_earlyThrottle.reset_frame(targetFrame, m_lastSentLocal.data.data());
+		if (targetFrame != m_earlyFilter.TargetFrame())
+			m_earlyFilter.ResetFrame(targetFrame, m_lastSentLocal.data.data());
 
 		const uint8_t inSize = InputSizeBytes();
 		bool isFollowUp = false;
-		if (!m_earlyThrottle.should_send(static_cast<int64_t>(nowUs) * 1000ll,
-		                                 cur.data.data(),
-		                                 wiiunet::EarlyRules::kAllEdges,
-		                                 isFollowUp))
+		if (!m_earlyFilter.ShouldSend(static_cast<int64_t>(nowUs) * 1000ll,
+		                              cur.data.data(),
+		                              wiiunet::EarlyRules::kAllEdges,
+		                              isFollowUp))
 		{
 			return false;
 		}
@@ -2720,8 +2722,10 @@ namespace Rollback
 
 			m_lastSentLocal = wiiunet::InputBlob{};
 			m_lastEarlyPayload = wiiunet::InputBlob{};
-			m_earlyThrottle.configure(InputSizeBytes(), ActiveClassifier());
-			m_earlyThrottle.reset_frame(-1, m_lastSentLocal.data.data());
+			const EarlySuggestRuleMode earlyRuleMode = m_cfg.earlyRuleMode.value_or(
+				ResolveLiveEarlySuggestRuleMode(m_cfg.mode == WiiuNetWireMode::Smash4CrossplayHpad));
+			m_earlyFilter.Configure(InputSizeBytes(), ActiveClassifier(), earlyRuleMode);
+			m_earlyFilter.ResetFrame(-1, m_lastSentLocal.data.data());
 			m_earlyDamper.configure(InputSizeBytes(), ActiveClassifier());
 			m_earlyDamper.reset();
 			m_earlySeq = 0u;

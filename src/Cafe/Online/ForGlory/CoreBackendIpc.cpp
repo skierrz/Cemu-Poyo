@@ -282,6 +282,24 @@ namespace ForGloryOnline::CoreBackend
 				if (!g_requestUpdateVersion.empty())
 					root["updateRequestedVersion"] = picojson::value(g_requestUpdateVersion);
 			}
+			if (g_gcAdapterPollStatsProvider)
+			{
+				const auto gcStats = g_gcAdapterPollStatsProvider();
+				if (gcStats.available)
+				{
+					picojson::object gcObj;
+					gcObj["connected"] = picojson::value(gcStats.connected);
+					const int quantizedHz = gcStats.connected
+						? QuantizePollRateHzForStatus(gcStats.pollRateHz)
+						: 0;
+					gcObj["pollRateHz"] = quantizedHz > 0
+						? picojson::value(static_cast<double>(quantizedHz))
+						: picojson::value();
+					if (gcStats.connected && gcStats.reducedRate)
+						gcObj["reducedRate"] = picojson::value(true);
+					root["gcAdapter"] = picojson::value(gcObj);
+				}
+			}
 
 			const std::string payloadNoTs = picojson::value(root).serialize();
 			if (!force && payloadNoTs == g_lastStatusPayloadNoTs && (now - g_lastStatusWriteMs) < 2000u)

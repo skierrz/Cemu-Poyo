@@ -17,7 +17,9 @@
 #include "smash4_online/spectate_stream.h"
 #include "smash4_online/wave1_policy.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -557,8 +559,35 @@ namespace ForGloryOnline::CoreBackend
 	// Launcher-mode only: latches requestUpdate + updateRequestedVersion in game-status.json
 	// (preserved across Shutdown()) and triggers clean Cemu close via registered callback.
 	// Standalone mode returns false and never writes requestUpdate or closes Cemu.
+	struct GcAdapterPollStatsSnapshot
+	{
+		bool available = false;
+		bool connected = false;
+		double pollRateHz = 0.0;
+		bool reducedRate = false;
+	};
+
+	// Quantizes raw measured WUP-028 USB interrupt poll rate (Hz) for game-status.json so
+	// minor OS timer jitter (e.g. 997..1003 Hz or 124..126 Hz) stays stable without hiding
+	// real non-standard polling rates.
+	inline int QuantizePollRateHzForStatus(double rawHz) noexcept
+	{
+		if (!std::isfinite(rawHz) || rawHz <= 0.0)
+			return 0;
+		constexpr int kStandardRates[] = { 125, 250, 500, 1000 };
+		for (int stdHz : kStandardRates)
+		{
+			const double tol = static_cast<double>(stdHz) * 0.04; // +/- 4% snap window
+			if (std::fabs(rawHz - static_cast<double>(stdHz)) <= tol)
+				return stdHz;
+		}
+		const long long rounded = std::llround(rawHz);
+		return static_cast<int>(std::clamp<long long>(rounded, 1LL, 10000LL));
+	}
+
 	bool TriggerUpdateAndRequestClose(std::string_view requiredVersion);
 	void RegisterCleanCloseCallback(std::function<void()> cb);
+	void RegisterGcAdapterPollStatsProvider(std::function<GcAdapterPollStatsSnapshot()> cb);
 
 	// Headless test helpers for /v1/status + mm ProtocolError update/maintenance coverage.
 	bool ApplyServerStatusJsonForTest(std::string_view json);

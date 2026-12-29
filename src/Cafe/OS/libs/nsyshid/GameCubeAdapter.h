@@ -94,7 +94,17 @@ namespace nsyshid
 		                                 bool allowMappedFallback = true);
 		static void ResetPadMonotonicHistory() noexcept;
 		static bool SampleMappedHostPadForOnline(uint32 port, GameCube::PadStatus& outPad);
+		struct PhysicalAdapterPollStats
+		{
+			bool connected = false;
+			double pollRateHz = 0.0;
+			bool reducedRate = false;
+		};
+
 		static bool IsPhysicalAdapterConnected(uint32 adapterIndex);
+		static PhysicalAdapterPollStats GetPhysicalAdapterPollStats(uint32 adapterIndex = 0u);
+		static void ResetNeutralRecalibration(uint32 port) noexcept;
+		static void ResetAllNeutralRecalibrations() noexcept;
 		static bool TryDetectFirstConnectedPhysicalPort(uint32& outPort);
 		static uint32 DetectFirstConnectedPhysicalPort();
 
