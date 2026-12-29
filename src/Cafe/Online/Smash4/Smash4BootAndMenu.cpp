@@ -517,20 +517,10 @@ namespace Smash4Online::Detail
 			g_sceneReplaceFadeState.restoreMenuBgmOnCssPush.store(true, std::memory_order_release);
 
 		// Clear live CSS widget handles before scene teardown so no hook touches dangling Lumen pointers.
-		g_btn08Widget.store(0u, std::memory_order_release);
 		{
 			std::lock_guard lk(g_mtx);
 			g_cssSceneThis = 0u;
-			g_btn08LastRepurposedWidget = 0u;
-			g_btn08LastRepurposedLine2.clear();
-			g_panelNothingCtrWidgets.fill(0u);
-			g_panelNothingCtrCount = 0u;
-			g_panelWinWidgets.fill(0u);
-			g_panelWinCount = 0u;
-			g_panelLastWins.fill(0xFFFFu);
-			g_panelNametagObj.fill(0u);
-			g_panelLumenDoc = 0u;
-			g_panelTexts.fill({});
+			ClearCssLumenWidgetCachesAndPickerLocked();
 			g_cssLastPanelOccMask = 0xFFu;
 			g_cssLastPanelClosedMask = 0xFFu;
 			g_cssLastPanelHidePromptMask = 0xFFu;

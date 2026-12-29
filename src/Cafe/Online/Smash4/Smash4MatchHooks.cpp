@@ -2165,7 +2165,6 @@ namespace Smash4Online::Detail
 		g_activeMatchPauseEnabled.store(false, std::memory_order_release);
 		g_inNativeRuleFlow.store(false, std::memory_order_release);
 		ClearNativeRuleMsbtOverrides();
-		g_btn08Widget.store(0u, std::memory_order_release);
 		g_sssLifecycle.store(SssSceneLifecycle::Inactive, std::memory_order_release);
 		g_sssUpdateFrames.store(0u, std::memory_order_release);
 		ResetSssAbortReturnTracker();
@@ -2183,23 +2182,14 @@ namespace Smash4Online::Detail
 		{
 			std::lock_guard lk(g_mtx);
 			g_cssSceneThis = 0u;
-			g_panelLumenDoc = 0u;
-			g_cssBoundLumenTexts.clear();
-			g_panelLumenBindings.clear();
+			ClearCssLumenWidgetCachesAndPickerLocked();
 			if (!g_inOnlineStageStrike.load(std::memory_order_acquire))
 			{
 				g_sssSceneThis = 0u;
 				g_sssIconGridPtr = 0u;
 			}
-			g_btn08LastRepurposedWidget = 0u;
-			g_btn08LastRepurposedLine2.clear();
 			g_desyncDetectedInGame = false;
 			g_desyncCountdownFrames = 0;
-			g_panelNothingCtrWidgets.fill(0u);
-			g_panelNothingCtrCount = 0u;
-			g_panelWinWidgets.fill(0u);
-			g_panelWinCount = 0u;
-			g_panelLastWins.fill(0xFFFFu);
 			if (IsCliReplayModeEnabled() || Smash4Spectate::IsEnabled())
 				g_onlineCssSession = true;
 			isOnlineCss = g_onlineCssSession;
@@ -2507,12 +2497,13 @@ namespace Smash4Online::Detail
 				g_cssUpdateFrame = 0u;
 				g_cssExitingToMenu = true;
 				g_cssEntryLifecycle.OnCssFinalize();
-				g_panelLumenDoc = 0u;
-				g_cssBoundLumenTexts.clear();
-				g_panelLumenBindings.clear();
+				ClearCssLumenWidgetCachesAndPickerLocked();
+			}
+			else
+			{
+				CloseCssMiiSpecialsPickerIfOpenLocked();
 			}
 		}
-		CloseCssMiiSpecialsPickerIfOpen();
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 

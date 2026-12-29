@@ -1319,9 +1319,11 @@ namespace Smash4Online::Detail
 	// ---- Smash4Css.cpp ----
 	ResolvedOnlineModeRules ResolveCurrentOnlineModeRules(BrawlOnlineCore::SearchMode mode) noexcept;
 	void WriteCssMiiSpecialsToGuestSlot(uint32_t cssSlotIdx, const std::array<uint8_t, 4>& specials) noexcept;
+	bool IsCssMiiSpecialsPickerOpenLocked() noexcept;
 	bool IsCssMiiSpecialsPickerOpen() noexcept;
 	void CloseCssMiiSpecialsPickerIfOpenLocked() noexcept;
 	void CloseCssMiiSpecialsPickerIfOpen() noexcept;
+	void ClearCssLumenWidgetCachesAndPickerLocked() noexcept;
 	bool IsLocalCssCursorOverMiiSpecialsBadge(
 		int localSlot,
 		bool inRoomMode,

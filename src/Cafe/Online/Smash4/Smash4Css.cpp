@@ -386,6 +386,15 @@ namespace Smash4Online::Detail
 #endif
 	} // namespace
 
+	bool IsCssMiiSpecialsPickerOpenLocked() noexcept
+	{
+#if defined(ENABLE_4GLORY_PLUGIN)
+		return g_cssMiiSpecialsPicker.open;
+#else
+		return false;
+#endif
+	}
+
 	bool IsCssMiiSpecialsPickerOpen() noexcept
 	{
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -412,6 +421,45 @@ namespace Smash4Online::Detail
 			return;
 		std::lock_guard lk(g_mtx);
 		CloseCssMiiSpecialsPickerIfOpenLocked();
+#endif
+	}
+
+	void ClearCssLumenWidgetCachesAndPickerLocked() noexcept
+	{
+#if defined(ENABLE_4GLORY_PLUGIN)
+		(void)ResetCssLumenWidgetCachesAndPickerState(
+			g_btn08Widget,
+			g_btn08LastRepurposedWidget,
+			g_btn08LastRepurposedEpoch,
+			g_btn08LastRepurposedLine2,
+			g_panelNothingCtrWidgets,
+			g_panelNothingCtrCount,
+			g_panelWinWidgets,
+			g_panelWinCount,
+			g_panelLastWins,
+			g_panelNametagObj,
+			g_panelLumenDoc,
+			g_panelTexts,
+			g_cssBoundLumenTexts,
+			g_panelLumenBindings,
+			g_cssMiiSpecialsPicker,
+			g_pendingCssMiiSpecialsEvents);
+		g_cssMiiSpecialsPickerOrQueueActive.store(false, std::memory_order_release);
+#else
+		g_btn08Widget.store(0u, std::memory_order_release);
+		g_btn08LastRepurposedWidget = 0u;
+		g_btn08LastRepurposedEpoch = 0u;
+		g_btn08LastRepurposedLine2.clear();
+		g_panelNothingCtrWidgets.fill(0u);
+		g_panelNothingCtrCount = 0u;
+		g_panelWinWidgets.fill(0u);
+		g_panelWinCount = 0u;
+		g_panelLastWins.fill(0xFFFFu);
+		g_panelNametagObj.fill(0u);
+		g_panelLumenDoc = 0u;
+		g_panelTexts.fill({});
+		g_cssBoundLumenTexts.clear();
+		g_panelLumenBindings.clear();
 #endif
 	}
 
@@ -2858,24 +2906,12 @@ namespace Smash4Online::Detail
 
 		g_inNativeRuleFlow.store(false, std::memory_order_release);
 		ClearNativeRuleMsbtOverrides();
-		g_btn08Widget.store(0u, std::memory_order_release);
 		{
 			std::lock_guard lk(g_mtx);
 			g_cssSceneThis = cssThis;
 			g_cssExitingToMenu = false;
-			g_panelLumenDoc = 0u;
-			g_cssBoundLumenTexts.clear();
-			g_panelLumenBindings.clear();
 			g_cssBuiltForRoom = inRoom;
-			g_btn08LastRepurposedWidget = 0u;
-			g_btn08LastRepurposedLine2.clear();
-			g_panelNothingCtrWidgets.fill(0u);
-			g_panelNothingCtrCount = 0u;
-			g_panelWinWidgets.fill(0u);
-			g_panelWinCount = 0u;
-			g_panelLastWins.fill(0xFFFFu);
-			g_panelNametagObj.fill(0u);
-			g_panelTexts.fill({});
+			ClearCssLumenWidgetCachesAndPickerLocked();
 			g_cssLastPanelOccMask = 0xFFu;
 			g_cssLastPanelHidePromptMask = 0xFFu;
 			g_cssLastPanelWinVisMask = 0xFFu;
@@ -4252,16 +4288,18 @@ namespace Smash4Online::Detail
 		// trigger BrawlOnline matchmaking / Room Ready instead of launching offline Stage Select!
 		bool isOnline = false;
 		bool mayLock = true;
+		bool miiPickerOpen = false;
 		const bool pendingSssAtom = g_pendingEnterStageSelect.load(std::memory_order_acquire);
 		{
 			std::lock_guard lk(g_mtx);
 			isOnline = g_onlineCssSession;
 			mayLock = ComputeCurrentOnlineCssMayLockLocked(
 				pendingSssAtom || g_pendingReenterStageSelectAfterCss || g_pendingBo3NextGame);
+			miiPickerOpen = IsCssMiiSpecialsPickerOpenLocked();
 		}
 		if (!isOnline)
 			return PoyoBridge::GuestHookAction::RunOriginal;
-		if (!mayLock)
+		if (!mayLock || miiPickerOpen)
 			return PoyoBridge::GuestHookAction::Return;
 		TriggerOnlineCssStart();
 		return PoyoBridge::GuestHookAction::Return;
@@ -4270,8 +4308,8 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookCssIsReadyToFight(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		// CSS::isReadyToFight() at 0x0290CD88 (queried every frame by readyObj::updateDisplay at 0x028AED58).
-		// In Online CSS, return 1 ONLY when the local player has placed their coin AND mayLock is true
-		// (BrawlOnline online_menu.cpp:1189, 5283 parity: never slam READY TO FIGHT! when !myTurn).
+		// In Online CSS, return 1 ONLY when the local player has placed their coin, mayLock is true,
+		// and the modal Mii Specials picker is closed (never cover P1 card top while editing specials).
 		bool isOnline = false;
 		bool inRoom = false;
 		bool coinPlaced = false;
@@ -4279,6 +4317,7 @@ namespace Smash4Online::Detail
 		bool roomReady = false;
 		bool passThroughSss = false;
 		bool mayLock = true;
+		bool miiPickerOpen = false;
 		const bool pendingSssAtom = g_pendingEnterStageSelect.load(std::memory_order_acquire);
 		{
 			std::lock_guard lk(g_mtx);
@@ -4289,6 +4328,7 @@ namespace Smash4Online::Detail
 			roomReady = g_roomLocalReady;
 			passThroughSss = pendingSssAtom || g_pendingReenterStageSelectAfterCss || g_pendingBo3NextGame;
 			mayLock = ComputeCurrentOnlineCssMayLockLocked(passThroughSss);
+			miiPickerOpen = IsCssMiiSpecialsPickerOpenLocked();
 		}
 		if (!isOnline)
 			return PoyoBridge::GuestHookAction::RunOriginal;
@@ -4302,7 +4342,7 @@ namespace Smash4Online::Detail
 			                   (rm.slots[roomSlot].sittingOut || rm.slots[roomSlot].watching));
 		}
 		const bool wantBanner = ShouldShowOnlineCssReadyBanner(
-			inRoom, roomSlot, localSittingOut, coinPlaced, cssLock || passThroughSss, roomReady, mayLock);
+			inRoom, roomSlot, localSittingOut, coinPlaced, cssLock || passThroughSss, roomReady, mayLock, miiPickerOpen);
 		{
 			std::lock_guard lk(g_mtx);
 			g_cssReadyBannerShown = wantBanner;
@@ -4314,7 +4354,7 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookCssSetReadyBanner(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		// CharacterSelectBaseScene::setReadyBanner(r3=cssThis, r4=visible) at 0x02049BC0.
-		// In Online CSS, show Smash 4's native flaming banner strictly when coinPlaced && mayLock.
+		// In Online CSS, show Smash 4's native flaming banner strictly when coinPlaced && mayLock && !miiPickerOpen.
 		bool isOnline = false;
 		bool inRoom = false;
 		bool coinPlaced = false;
@@ -4322,6 +4362,7 @@ namespace Smash4Online::Detail
 		bool roomReady = false;
 		bool passThroughSss = false;
 		bool mayLock = true;
+		bool miiPickerOpen = false;
 		const bool pendingSssAtom = g_pendingEnterStageSelect.load(std::memory_order_acquire);
 		{
 			std::lock_guard lk(g_mtx);
@@ -4332,6 +4373,7 @@ namespace Smash4Online::Detail
 			roomReady = g_roomLocalReady;
 			passThroughSss = pendingSssAtom || g_pendingReenterStageSelectAfterCss || g_pendingBo3NextGame;
 			mayLock = ComputeCurrentOnlineCssMayLockLocked(passThroughSss);
+			miiPickerOpen = IsCssMiiSpecialsPickerOpenLocked();
 		}
 		if (isOnline)
 		{
@@ -4345,7 +4387,7 @@ namespace Smash4Online::Detail
 				                   (rm.slots[roomSlot].sittingOut || rm.slots[roomSlot].watching));
 			}
 			const bool wantBanner = ShouldShowOnlineCssReadyBanner(
-				inRoom, roomSlot, localSittingOut, coinPlaced, cssLock || passThroughSss, roomReady, mayLock);
+				inRoom, roomSlot, localSittingOut, coinPlaced, cssLock || passThroughSss, roomReady, mayLock, miiPickerOpen);
 			ctx.gpr[4] = wantBanner ? 1u : 0u;
 			std::lock_guard lk(g_mtx);
 			g_cssReadyBannerShown = wantBanner;
@@ -5154,8 +5196,6 @@ namespace Smash4Online::Detail
 			roomLocalReadyNow = g_roomLocalReady;
 			mayLockNow = ComputeCurrentOnlineCssMayLockLocked(passThroughSssNow);
 		}
-		const bool wantBanner = ShouldShowOnlineCssReadyBanner(
-			inRoom, localSlotIdx, localSittingOut, coinPlaced, lockedNow || passThroughSssNow, roomLocalReadyNow, mayLockNow);
 		bool needBannerSync = false;
 		std::vector<BoundLumenText> textsToFlush;
 		bool restoreCustomMiiInGuestNow = false;
@@ -5196,11 +5236,6 @@ namespace Smash4Online::Detail
 				g_rememberedFighterId = liveFid;
 				g_rememberedCostumeId = liveCid;
 				g_rememberedMiiSlot = resolvedRemMiiSlot;
-			}
-			if (ShouldSyncCssReadyBannerNow(wantBanner, g_cssReadyBannerShown, cssF))
-			{
-				g_cssReadyBannerShown = wantBanner;
-				needBannerSync = true;
 			}
 			if (g_cssLumenTextDirty && !g_cssBoundLumenTexts.empty())
 			{
@@ -5244,6 +5279,20 @@ namespace Smash4Online::Detail
 		if (markCustomMiiRestoredAfterSettle)
 			g_cssVisitMiiRestore.MarkRestored();
 #endif
+		// Evaluate READY TO FIGHT! banner AFTER draining Mii Specials picker events so both
+		// controller AND mouse open/close hide/restore the banner on the exact same frame.
+		{
+			std::lock_guard lk(g_mtx);
+			const bool miiPickerOpenNow = IsCssMiiSpecialsPickerOpenLocked();
+			const bool wantBanner = ShouldShowOnlineCssReadyBanner(
+				inRoom, localSlotIdx, localSittingOut, coinPlaced, lockedNow || passThroughSssNow,
+				roomLocalReadyNow, mayLockNow, miiPickerOpenNow);
+			if (ShouldSyncCssReadyBannerNow(wantBanner, g_cssReadyBannerShown, cssF))
+			{
+				g_cssReadyBannerShown = wantBanner;
+				needBannerSync = true;
+			}
+		}
 
 		// Keep decided slots synced when coin is placed
 		if (coinPlaced && sb0 != 0u)

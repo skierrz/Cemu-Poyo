@@ -17419,6 +17419,118 @@ namespace
 			BFG_CHECK(!latch);
 		}
 
+		// 11. Modal Mii Specials picker suppresses native "READY TO FIGHT!" banner while open
+		//     and restores it immediately on the exact frame the picker closes (both 1v1 and Room CSS).
+		{
+			// 1v1 Unranked/Ranked/Direct CSS:
+			BFG_CHECK(ShouldShowOnlineCssReadyBanner(false, 0, false, true, false, false, true, false));
+			BFG_CHECK(!ShouldShowOnlineCssReadyBanner(false, 0, false, true, false, false, true, true));
+			// 2P/4P Room CSS:
+			BFG_CHECK(ShouldShowOnlineCssReadyBanner(true, 0, false, true, false, false, true, false));
+			BFG_CHECK(!ShouldShowOnlineCssReadyBanner(true, 0, false, true, false, false, true, true));
+			BFG_CHECK(ShouldShowOnlineCssReadyBanner(true, 1, false, true, false, false, true, false));
+			BFG_CHECK(!ShouldShowOnlineCssReadyBanner(true, 1, false, true, false, false, true, true));
+
+			// Frame-accurate banner sync across open -> close transitions on settled CSS (cssFrame >= 20):
+			bool bannerShown = true;
+			const bool wantWhileOpen = ShouldShowOnlineCssReadyBanner(false, 0, false, true, false, false, true, true);
+			BFG_CHECK(!wantWhileOpen);
+			BFG_CHECK(ShouldSyncCssReadyBannerNow(wantWhileOpen, bannerShown, 60u));
+			bannerShown = wantWhileOpen;
+			BFG_CHECK(!bannerShown);
+			// Re-check on next frame while still open: no redundant sync.
+			BFG_CHECK(!ShouldSyncCssReadyBannerNow(wantWhileOpen, bannerShown, 61u));
+			// Close picker on frame 62 -> banner immediately syncs back ON that exact frame!
+			const bool wantAfterClose = ShouldShowOnlineCssReadyBanner(false, 0, false, true, false, false, true, false);
+			BFG_CHECK(wantAfterClose);
+			BFG_CHECK(ShouldSyncCssReadyBannerNow(wantAfterClose, bannerShown, 62u));
+			bannerShown = wantAfterClose;
+			BFG_CHECK(bannerShown);
+		}
+
+		// 12. Unified ClearCssLumenWidgetCachesAndPickerLocked() core helper resets ALL cached guest
+		//     CSS Lumen widget pointers AND closes open picker + queued mouse events across BaseSnapshot,
+		//     PrepareAndEnterNativeRules, MenuCharaSelect::finalize, and Shutdown exits.
+		{
+			struct DummyBoundText { uint32_t doc = 0u; };
+			struct DummyPanelBinding { uint32_t doc = 0u; };
+
+			auto verifyUnifiedReset = [](const char* /*exitLabel*/) {
+				std::atomic<uint32_t> btn08Widget{ 0x10101010u };
+				uint32_t btn08LastWidget = 0x10101010u;
+				uint32_t btn08LastEpoch = 7u;
+				std::string btn08LastLine2 = "Rooms";
+				std::array<uint32_t, 4> nothingWidgets{ 0x10200001u, 0x10200002u, 0x10200003u, 0x10200004u };
+				uint32_t nothingCount = 4u;
+				std::array<uint32_t, 4> winWidgets{ 0x10300001u, 0x10300002u, 0u, 0u };
+				uint32_t winCount = 2u;
+				std::array<uint16_t, 4> lastWins{ 3u, 1u, 0u, 0u };
+				std::array<uint32_t, 4> nametagObj{ 0x10400001u, 0x10400002u, 0u, 0u };
+				uint32_t panelLumenDoc = 0x10500000u;
+				std::array<std::string, 4> panelTexts{ "Alex", "Opponent", "", "" };
+				std::vector<DummyBoundText> boundTexts{ { 0x10600001u } };
+				std::vector<DummyPanelBinding> panelBindings{ { 0x10700001u }, { 0x10700002u } };
+				CssMiiSpecialsPickerState pk{};
+				(void)pk.StepController(true, true, kCssMiiPickerBtnA, 0u, 0u);
+				pk.handHoveredBadge = true;
+				std::vector<CssMiiSpecialsUiEventKind> pendingMouseEvents{
+					CssMiiSpecialsUiEventKind::ToggleOpen,
+					CssMiiSpecialsUiEventKind::CycleRow
+				};
+
+				BFG_CHECK(pk.open);
+				const bool hadPickerState = ResetCssLumenWidgetCachesAndPickerState(
+					btn08Widget,
+					btn08LastWidget,
+					btn08LastEpoch,
+					btn08LastLine2,
+					nothingWidgets,
+					nothingCount,
+					winWidgets,
+					winCount,
+					lastWins,
+					nametagObj,
+					panelLumenDoc,
+					panelTexts,
+					boundTexts,
+					panelBindings,
+					pk,
+					pendingMouseEvents);
+				BFG_CHECK(hadPickerState);
+				BFG_CHECK(btn08Widget.load(std::memory_order_acquire) == 0u);
+				BFG_CHECK(btn08LastWidget == 0u);
+				BFG_CHECK(btn08LastEpoch == 0u);
+				BFG_CHECK(btn08LastLine2.empty());
+				for (size_t i = 0u; i < 4u; ++i)
+				{
+					BFG_CHECK(nothingWidgets[i] == 0u);
+					BFG_CHECK(winWidgets[i] == 0u);
+					BFG_CHECK(lastWins[i] == 0xFFFFu);
+					BFG_CHECK(nametagObj[i] == 0u);
+					BFG_CHECK(panelTexts[i].empty());
+				}
+				BFG_CHECK(nothingCount == 0u);
+				BFG_CHECK(winCount == 0u);
+				BFG_CHECK(panelLumenDoc == 0u);
+				BFG_CHECK(boundTexts.empty());
+				BFG_CHECK(panelBindings.empty());
+				BFG_CHECK(!pk.open);
+				BFG_CHECK(!pk.handHoveredBadge);
+				BFG_CHECK(pendingMouseEvents.empty());
+
+				// Calling again when clean is idempotent and returns false.
+				BFG_CHECK(!ResetCssLumenWidgetCachesAndPickerState(
+					btn08Widget, btn08LastWidget, btn08LastEpoch, btn08LastLine2,
+					nothingWidgets, nothingCount, winWidgets, winCount, lastWins,
+					nametagObj, panelLumenDoc, panelTexts, boundTexts, panelBindings,
+					pk, pendingMouseEvents));
+			};
+			verifyUnifiedReset("MenuCharaSelect::finalize");
+			verifyUnifiedReset("PrepareAndEnterNativeRules");
+			verifyUnifiedReset("RestoreBaseSnapshot");
+			verifyUnifiedReset("Shutdown");
+		}
+
 		std::printf("  [PASS] Suite 76: 0.3.28 Native Smash 4 CSS Mii Specials Card-Bound Picker, 36 Moves & Hit-Test\n");
 	}
 

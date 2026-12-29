@@ -2654,7 +2654,8 @@ namespace Smash4Online
 
 	// Atomically enforces fail-closed picker shutdown AND drains any pending mouse UI events
 	// queued by the render thread so stale ToggleOpen/CycleRow events can never survive across
-	// HookOnSimStart, HookCssFinalize, Stage Striking, Practice Queue, or native popups.
+	// HookOnSimStart, HookCssFinalize, Rules entry, BaseSnapshot restore, Stage Striking,
+	// Practice Queue, Shutdown, or native popups.
 	template <typename PendingQueueT>
 	inline bool CloseCssMiiSpecialsPickerAndClearQueue(
 		CssMiiSpecialsPickerState& picker,
@@ -2664,6 +2665,45 @@ namespace Smash4Online
 		(void)picker.EnforceEditable(false);
 		pendingEvents.clear();
 		return hadState;
+	}
+
+	// Single source of truth for resetting all cached guest CSS Lumen widget pointers and
+	// closing the modal Mii Specials picker + pending mouse queue across CSS finalize,
+	// PrepareAndEnterNativeRules, RestoreBaseSnapshot, scene replace, and Shutdown.
+	template <typename BoundTextVecT, typename BindingVecT, typename PendingQueueT>
+	inline bool ResetCssLumenWidgetCachesAndPickerState(
+		std::atomic<uint32_t>& btn08Widget,
+		uint32_t& btn08LastRepurposedWidget,
+		uint32_t& btn08LastRepurposedEpoch,
+		std::string& btn08LastRepurposedLine2,
+		std::array<uint32_t, 4>& panelNothingCtrWidgets,
+		uint32_t& panelNothingCtrCount,
+		std::array<uint32_t, 4>& panelWinWidgets,
+		uint32_t& panelWinCount,
+		std::array<uint16_t, 4>& panelLastWins,
+		std::array<uint32_t, 4>& panelNametagObj,
+		uint32_t& panelLumenDoc,
+		std::array<std::string, 4>& panelTexts,
+		BoundTextVecT& cssBoundLumenTexts,
+		BindingVecT& panelLumenBindings,
+		CssMiiSpecialsPickerState& picker,
+		PendingQueueT& pendingEvents) noexcept
+	{
+		btn08Widget.store(0u, std::memory_order_release);
+		btn08LastRepurposedWidget = 0u;
+		btn08LastRepurposedEpoch = 0u;
+		btn08LastRepurposedLine2.clear();
+		panelNothingCtrWidgets.fill(0u);
+		panelNothingCtrCount = 0u;
+		panelWinWidgets.fill(0u);
+		panelWinCount = 0u;
+		panelLastWins.fill(0xFFFFu);
+		panelNametagObj.fill(0u);
+		panelLumenDoc = 0u;
+		panelTexts.fill({});
+		cssBoundLumenTexts.clear();
+		panelLumenBindings.clear();
+		return CloseCssMiiSpecialsPickerAndClearQueue(picker, pendingEvents);
 	}
 
 	// Controller input hooks called from VPADRead, _KPADRead, and GameCubeAdapter::SampleEffectivePorts
@@ -4381,8 +4421,9 @@ namespace Smash4Online
 	}
 
 	// Gate native READY TO FIGHT! banner so Guests awaiting RoomReply or sitting out never
-	// see a false banner, and active players see it only when their own slot's coin is placed
-	// AND it is actually their turn to lock in (mayLock == true).
+	// see a false banner, and active players see it only when their own slot's coin is placed,
+	// it is actually their turn to lock in (mayLock == true), and the modal Mii Specials picker
+	// is not open over the P1 card.
 	inline constexpr bool ShouldShowOnlineCssReadyBanner(
 		bool inRoom,
 		int roomLocalSlot,
@@ -4390,9 +4431,10 @@ namespace Smash4Online
 		bool coinPlaced,
 		bool onlineLocked,
 		bool roomLocalReady,
-		bool mayLock = true) noexcept
+		bool mayLock = true,
+		bool miiSpecialsPickerOpen = false) noexcept
 	{
-		if (!coinPlaced || onlineLocked || roomLocalReady || !mayLock)
+		if (!coinPlaced || onlineLocked || roomLocalReady || !mayLock || miiSpecialsPickerOpen)
 			return false;
 		if (inRoom && (roomLocalSlot < 0 || roomLocalSlot >= 4 || localSittingOut))
 			return false;
