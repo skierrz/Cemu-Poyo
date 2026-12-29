@@ -263,7 +263,7 @@ int wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int
 	if (parse_rc.has_value())
 		return *parse_rc;
 	if (LaunchSettings::ConvertWuaEnabled())
-		return WuaCliConverter::RunFromLaunchSettings();
+		WuaCliConverter::ExitHeadlessProcess(WuaCliConverter::RunFromLaunchSettings());
 	// BrawlOnline::Start() is invoked in CemuApp::OnInit() AFTER DeterminePaths() so
 	// WorkerThreadMain/PollUserJson never races ActiveSettings::s_user_data_path setup.
 	RollbackHarness::Start();
@@ -287,7 +287,7 @@ int main(int argc, char* argv[])
 	if (parse_rc.has_value())
 		return *parse_rc;
 	if (LaunchSettings::ConvertWuaEnabled())
-		return WuaCliConverter::RunFromLaunchSettings();
+		WuaCliConverter::ExitHeadlessProcess(WuaCliConverter::RunFromLaunchSettings());
 	RollbackHarness::Start();
 	WindowSystem::Create();
 	Rollback::ShutdownAll();
@@ -314,7 +314,7 @@ int main(int argc, char *argv[])
   if (parse_rc.has_value())
 		return *parse_rc;
 	if (LaunchSettings::ConvertWuaEnabled())
-		return WuaCliConverter::RunFromLaunchSettings();
+		WuaCliConverter::ExitHeadlessProcess(WuaCliConverter::RunFromLaunchSettings());
 	RollbackHarness::Start();
 	WindowSystem::Create();
 	Rollback::ShutdownAll();

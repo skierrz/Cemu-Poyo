@@ -21,4 +21,8 @@ namespace WuaCliConverter
 	// Entry point invoked from main()/wWinMain() when --convert-wua is passed.
 	// Emits `WUA_PROGRESS <0..100> <bytesWritten>` lines to stdout and returns 0 on success, 1 on failure.
 	int RunFromLaunchSettings();
+
+	// Flushes CLI stdout/stderr and terminates the headless converter process immediately
+	// without running CRT atexit / global static destructors (matching CemuApp::OnExit()).
+	[[noreturn]] void ExitHeadlessProcess(int exitCode);
 } // namespace WuaCliConverter
