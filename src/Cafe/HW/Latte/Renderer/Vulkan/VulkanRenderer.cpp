@@ -958,17 +958,7 @@ VulkanRenderer::~VulkanRenderer()
 
 	vkDestroyPipelineCache(m_logicalDevice, m_pipeline_cache, nullptr);
 
-	if(!m_backbufferBlitDescriptorSetCache.empty())
-	{
-		std::vector<VkDescriptorSet> freeVector;
-		freeVector.reserve(m_backbufferBlitDescriptorSetCache.size());
-		std::transform(m_backbufferBlitDescriptorSetCache.begin(), m_backbufferBlitDescriptorSetCache.end(), std::back_inserter(freeVector), [](auto& i) {
-		  return i.second;
-		});
-		vkFreeDescriptorSets(m_logicalDevice, m_descriptorPool, freeVector.size(), freeVector.data());
-	}
-
-	vkDestroyDescriptorPool(m_logicalDevice, m_descriptorPool, nullptr);
+	ClearBackbufferBlitDescriptorCache();
 
 	for(auto& i : m_backbufferBlitPipelineCache)
 	{
@@ -1038,6 +1028,12 @@ VulkanRenderer::~VulkanRenderer()
 
 	while(!m_destructionQueue.empty())
 		ProcessDestructionQueue();
+
+	if (m_descriptorPool != VK_NULL_HANDLE)
+	{
+		vkDestroyDescriptorPool(m_logicalDevice, m_descriptorPool, nullptr);
+		m_descriptorPool = VK_NULL_HANDLE;
+	}
 
 	// destroy memory manager
 	memoryManager.reset();
@@ -4561,7 +4557,9 @@ void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutpu
 	scissor.extent = targetExtent;
 	vkCmdSetScissor(m_state.currentCommandBuffer, 0, 1, &scissor);
 
-	auto descriptSet = backbufferBlit_createDescriptorSet(m_swapchainDescriptorSetLayout, texViewVk, useLinearTexFilter);
+	auto* vkObjDescriptorSet = backbufferBlit_createDescriptorSet(m_swapchainDescriptorSetLayout, texViewVk, useLinearTexFilter);
+	vkObjDescriptorSet->flagForCurrentCommandBuffer();
+	texViewVk->GetBaseImage()->GetImageObj()->flagForCurrentCommandBuffer();
 
 	vkCmdBeginRenderPass(m_state.currentCommandBuffer, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
 
@@ -4582,7 +4580,7 @@ void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutpu
 
 	auto outputUniformOffset = uniformData_uploadUniformDataBufferGetOffset({(uint8*)&outputUniforms, sizeof(decltype(outputUniforms))});
 
-	vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 0, 1, &descriptSet,
+	vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 0, 1, &vkObjDescriptorSet->descriptorSet,
 		1, &outputUniformOffset);
 
 	vkCmdDraw(m_state.currentCommandBuffer, 6, 1, 0, 0);
@@ -4619,17 +4617,14 @@ void VulkanRenderer::CreateDescriptorPool()
 		UnrecoverableError("Failed to create descriptor pool!");
 }
 
-VkDescriptorSet VulkanRenderer::backbufferBlit_createDescriptorSet(VkDescriptorSetLayout descriptor_set_layout, LatteTextureViewVk* texViewVk, bool useLinearTexFilter)
+VKRObjectDescriptorSet* VulkanRenderer::backbufferBlit_createDescriptorSet(VkDescriptorSetLayout descriptor_set_layout, LatteTextureViewVk* texViewVk, bool useLinearTexFilter)
 {
 	auto* view = texViewVk->GetSamplerView(LatteTextureViewVk::LATTE_RGBA_SWIZZLE);
 	VkSampler sampler = texViewVk->GetDefaultTextureSampler(useLinearTexFilter);
-	uint64 hash = 0;
-	hash += (uint64)view;
-	hash += (uint64)sampler;
+	const auto key = VKRBackbufferBlit::MakeDescriptorKey(view, view->GetUniqueId(), sampler, descriptor_set_layout);
 
-	const auto it = m_backbufferBlitDescriptorSetCache.find(hash);
-	if (it != m_backbufferBlitDescriptorSetCache.cend())
-		return it->second;
+	if (auto* cached = m_backbufferBlitDescriptorSetCache.Find(key))
+		return cached;
 
 	VkDescriptorSetAllocateInfo allocInfo = {};
 	allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -4637,10 +4632,13 @@ VkDescriptorSet VulkanRenderer::backbufferBlit_createDescriptorSet(VkDescriptorS
 	allocInfo.descriptorSetCount = 1;
 	allocInfo.pSetLayouts = &descriptor_set_layout;
 
-	VkDescriptorSet result;
+	VkDescriptorSet result = VK_NULL_HANDLE;
 	if (vkAllocateDescriptorSets(m_logicalDevice, &allocInfo, &result) != VK_SUCCESS)
 		UnrecoverableError("Failed to allocate descriptor sets for backbuffer blit");
-	performanceMonitor.vk.numDescriptorSets.increment();
+
+	auto* vkObjDS = new VKRObjectDescriptorSet();
+	vkObjDS->descriptorSet = result;
+	vkObjDS->addRef(view);
 
 	VkDescriptorImageInfo imageInfo = {};
 	imageInfo.imageLayout = static_cast<LatteTextureVk*>(texViewVk->baseTexture)->GetDefaultLayout();
@@ -4671,12 +4669,53 @@ VkDescriptorSet VulkanRenderer::backbufferBlit_createDescriptorSet(VkDescriptorS
 	uniformBufferInfo.range = sizeof(RendererOutputShader::OutputUniformVariables);
 	uniformBufferWrite.pBufferInfo = &uniformBufferInfo;
 
-
 	vkUpdateDescriptorSets(m_logicalDevice, std::size(descriptorWrites), descriptorWrites, 0, nullptr);
 	performanceMonitor.vk.numDescriptorSamplerTextures.increment();
+	performanceMonitor.vk.numDescriptorDynUniformBuffers.increment();
 
-	m_backbufferBlitDescriptorSetCache[hash] = result;
-	return result;
+	const bool inserted = m_backbufferBlitDescriptorSetCache.Insert(key, texViewVk->GetUniqueId(), vkObjDS);
+	cemu_assert_debug(inserted);
+	return vkObjDS;
+}
+
+void VulkanRenderer::releaseBackbufferBlitDescriptorSet(VKRObjectDescriptorSet* vkObjDS)
+{
+	if (!vkObjDS)
+		return;
+	performanceMonitor.vk.numDescriptorSamplerTextures.decrement();
+	performanceMonitor.vk.numDescriptorDynUniformBuffers.decrement();
+	ReleaseDestructibleObject(vkObjDS);
+}
+
+void VulkanRenderer::ClearBackbufferBlitDescriptorCache()
+{
+	m_backbufferBlitDescriptorSetCache.Clear(
+		[this](VKRObjectDescriptorSet* vkObjDS)
+		{
+			releaseBackbufferBlitDescriptorSet(vkObjDS);
+		});
+}
+
+void VulkanRenderer::InvalidateTextureDescriptorCaches()
+{
+	ClearBackbufferBlitDescriptorCache();
+	for (auto& bound : m_state.boundTexture)
+		bound = nullptr;
+	m_state.activeVertexDS = nullptr;
+	m_state.activePixelDS = nullptr;
+	m_state.activeGeometryDS = nullptr;
+	m_state.descriptorSetsChanged = true;
+	ProcessDestructionQueue();
+}
+
+void VulkanRenderer::notifyDescriptorSetInfoDeleted(const VkDescriptorSetInfo* dsInfo)
+{
+	if (m_state.activeVertexDS == dsInfo)
+		m_state.activeVertexDS = nullptr;
+	if (m_state.activePixelDS == dsInfo)
+		m_state.activePixelDS = nullptr;
+	if (m_state.activeGeometryDS == dsInfo)
+		m_state.activeGeometryDS = nullptr;
 }
 
 void VulkanRenderer::renderTarget_setViewport(float x, float y, float width, float height, float nearZ, float farZ, bool halfZ)
@@ -4788,6 +4827,7 @@ VkDescriptorSetInfo::~VkDescriptorSetInfo()
 	performanceMonitor.vk.numDescriptorStorageBuffers.decrement(statsNumStorageBuffers);
 
 	auto renderer = VulkanRenderer::GetInstance();
+	renderer->notifyDescriptorSetInfoDeleted(this);
 	renderer->ReleaseDestructibleObject(m_vkObjDescriptorSet);
 	m_vkObjDescriptorSet = nullptr;
 }
@@ -4980,11 +5020,19 @@ void VulkanRenderer::texture_setLatteTexture(LatteTextureView* textureView, uint
 
 void VulkanRenderer::texture_notifyDelete(LatteTextureViewVk* textureView)
 {
+	if (!textureView)
+		return;
 	for (auto& bound : m_state.boundTexture)
 	{
 		if (bound == textureView)
 			bound = nullptr;
 	}
+	m_backbufferBlitDescriptorSetCache.EvictByOwner(
+		textureView->GetUniqueId(),
+		[this](VKRObjectDescriptorSet* vkObjDS)
+		{
+			releaseBackbufferBlitDescriptorSet(vkObjDS);
+		});
 }
 
 void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, sint32 effectiveSrcX, sint32 effectiveSrcY, sint32 srcSlice, LatteTexture* dst, sint32 dstMip, sint32 effectiveDstX, sint32 effectiveDstY, sint32 dstSlice, sint32 effectiveCopyWidth, sint32 effectiveCopyHeight, sint32 srcDepth)
@@ -5097,12 +5145,11 @@ LatteTextureReadbackInfo* VulkanRenderer::texture_createReadback(LatteTextureVie
 	return result;
 }
 
-uint32 s_vkCurrentUniqueId = 0;
+std::atomic<uint64> s_vkCurrentUniqueId{ 0 };
 
 uint64 VulkanRenderer::GenUniqueId()
 {
-	s_vkCurrentUniqueId++;
-	return s_vkCurrentUniqueId;
+	return s_vkCurrentUniqueId.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
 void VulkanRenderer::streamout_setupXfbBuffer(uint32 bufferIndex, sint32 ringBufferOffset, uint32 rangeAddr, uint32 rangeSize)
@@ -5364,6 +5411,8 @@ VKRObjectTexture::~VKRObjectTexture()
 
 VKRObjectTextureView::VKRObjectTextureView(VKRObjectTexture* tex, VkImageView view)
 {
+	if (auto* vkr = VulkanRenderer::GetInstance())
+		m_uniqueId = vkr->GenUniqueId();
 	m_textureImageView = view;
 	this->addRef(tex);
 	performanceMonitor.vk.numImageViews.increment();
@@ -5715,6 +5764,7 @@ VKRObjectDescriptorSet::VKRObjectDescriptorSet()
 VKRObjectDescriptorSet::~VKRObjectDescriptorSet()
 {
 	auto vkr = VulkanRenderer::GetInstance();
-	vkFreeDescriptorSets(vkr->GetLogicalDevice(), vkr->GetDescriptorPool(), 1, &descriptorSet);
+	if (descriptorSet != VK_NULL_HANDLE && vkr->GetDescriptorPool() != VK_NULL_HANDLE)
+		vkFreeDescriptorSets(vkr->GetLogicalDevice(), vkr->GetDescriptorPool(), 1, &descriptorSet);
 	performanceMonitor.vk.numDescriptorSets.decrement();
 }

@@ -131,8 +131,13 @@ public:
 	VKRObjectTextureView(VKRObjectTexture* tex, VkImageView view);
 	~VKRObjectTextureView() override;
 
+	uint64 GetUniqueId() const noexcept { return m_uniqueId; }
+
 	VkImageView m_textureImageView{ VK_NULL_HANDLE };
 	VkSampler m_textureDefaultSampler[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE }; // relict from LatteTextureViewVk, get rid of it eventually
+
+private:
+	uint64 m_uniqueId{ 0 };
 };
 
 

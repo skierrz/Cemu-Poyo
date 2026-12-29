@@ -1,0 +1,448 @@
+// Unit tests for Vulkan backbuffer blit descriptor set cache lifetime, eviction,
+// and pointer/sampler ABA immunity.
+// Verifies that:
+// 1. Deleting a texture view evicts its cached backbuffer blit descriptor set(s)
+//    and returns them cleanly to the descriptor pool (with deferred GPU fence safety).
+// 2. A new texture view allocated at the exact same pointer address with a reused
+//    VkSampler handle (pointer/sampler ABA) NEVER aliases an evicted or stale entry.
+// 3. Distinct (view, sampler) pairs with equal raw pointer sums never collide.
+// 4. 500+ repeated match allocate -> blit-cache -> invalidate cycles stay strictly
+//    bounded with zero map leaks and zero descriptor pool exhaustion.
+
+#include "Cafe/HW/Latte/Renderer/Vulkan/VKRBackbufferBlitDescriptorCache.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <vector>
+
+namespace
+{
+	int g_failures = 0;
+
+	void Check(bool cond, const char* expr, int line)
+	{
+		if (!cond)
+		{
+			std::fprintf(stderr, "[FAIL] vkr_backbuffer_blit_descriptor_cache_test.cpp:%d: %s\n", line, expr);
+			++g_failures;
+		}
+	}
+
+#define VKBB_CHECK(expr) Check((expr), #expr, __LINE__)
+
+	struct FakeTextureViewObj
+	{
+		uint64_t uniqueId{ 0 };
+		int refCount{ 0 };
+	};
+
+	struct FakeDescriptorSetObj
+	{
+		uint64_t id{ 0 };
+		uint64_t lastCmdBufferId{ 0 };
+		FakeTextureViewObj* referencedView{ nullptr };
+		bool freed{ false };
+	};
+
+	struct FakeDescriptorPool
+	{
+		size_t maxSets{ 16 };
+		size_t liveSets{ 0 };
+		size_t totalAllocated{ 0 };
+		size_t totalFreed{ 0 };
+		size_t peakLiveSets{ 0 };
+		uint64_t nextId{ 1 };
+		std::vector<std::unique_ptr<FakeDescriptorSetObj>> storage;
+
+		FakeDescriptorSetObj* Allocate(FakeTextureViewObj* view, uint64_t cmdBufferId)
+		{
+			if (liveSets >= maxSets)
+				return nullptr;
+			auto obj = std::make_unique<FakeDescriptorSetObj>();
+			obj->id = nextId++;
+			obj->lastCmdBufferId = cmdBufferId;
+			obj->referencedView = view;
+			if (view)
+				++view->refCount;
+			FakeDescriptorSetObj* ptr = obj.get();
+			storage.push_back(std::move(obj));
+			++liveSets;
+			++totalAllocated;
+			if (liveSets > peakLiveSets)
+				peakLiveSets = liveSets;
+			return ptr;
+		}
+
+		void Destroy(FakeDescriptorSetObj* obj)
+		{
+			if (!obj || obj->freed)
+				return;
+			obj->freed = true;
+			if (obj->referencedView)
+				--obj->referencedView->refCount;
+			--liveSets;
+			++totalFreed;
+		}
+	};
+
+	struct FakeDestructionQueue
+	{
+		uint64_t finishedCmdBufferCount{ 0 };
+		FakeDescriptorPool* pool{ nullptr };
+		std::vector<FakeDescriptorSetObj*> pending;
+
+		bool HasFinished(uint64_t cmdBufferId) const noexcept
+		{
+			return finishedCmdBufferCount > cmdBufferId;
+		}
+
+		void Release(FakeDescriptorSetObj* obj)
+		{
+			if (!obj)
+				return;
+			if (HasFinished(obj->lastCmdBufferId))
+				pool->Destroy(obj);
+			else
+				pending.push_back(obj);
+		}
+
+		void Process()
+		{
+			for (auto it = pending.begin(); it != pending.end();)
+			{
+				if (HasFinished((*it)->lastCmdBufferId))
+				{
+					pool->Destroy(*it);
+					it = pending.erase(it);
+				}
+				else
+				{
+					++it;
+				}
+			}
+		}
+	};
+
+	void TestDeleteEvictsAndPointerAbaNeverCollides()
+	{
+		VKRBackbufferBlit::DescriptorCache<FakeDescriptorSetObj*> cache;
+		FakeDescriptorPool pool;
+		FakeDestructionQueue dq;
+		dq.pool = &pool;
+		dq.finishedCmdBufferCount = 10; // GPU already idle past cmdBuffer 1
+
+		const uintptr_t recycledViewAddress = 0x000001A2B3C40000ull;
+		const uint64_t reusedSamplerHandle = 0x00000000CAFE0001ull;
+		const uint64_t layoutHandle = 0x00000000BEEF0001ull;
+
+		FakeTextureViewObj viewA{ 101, 0 };
+		const auto keyA = VKRBackbufferBlit::MakeDescriptorKey(
+			reinterpret_cast<void*>(recycledViewAddress), viewA.uniqueId, reusedSamplerHandle, layoutHandle);
+
+		VKBB_CHECK(cache.Find(keyA) == nullptr);
+		FakeDescriptorSetObj* dsA = pool.Allocate(&viewA, 1);
+		VKBB_CHECK(dsA != nullptr);
+		VKBB_CHECK(cache.Insert(keyA, 1001, dsA));
+		VKBB_CHECK(cache.Find(keyA) == dsA);
+		VKBB_CHECK(cache.Size() == 1);
+		VKBB_CHECK(cache.OwnerCount() == 1);
+		VKBB_CHECK(pool.liveSets == 1);
+
+		// Delete LatteTextureViewVk owner 1001 -> must evict & free dsA
+		const size_t evicted = cache.EvictByOwner(1001, [&](FakeDescriptorSetObj* ds) { dq.Release(ds); });
+		VKBB_CHECK(evicted == 1);
+		VKBB_CHECK(cache.Size() == 0);
+		VKBB_CHECK(cache.OwnerCount() == 0);
+		VKBB_CHECK(dsA->freed);
+		VKBB_CHECK(pool.liveSets == 0);
+		VKBB_CHECK(viewA.refCount == 0);
+
+		// Allocate new viewB at the EXACT SAME pointer address with the EXACT SAME VkSampler handle (pointer ABA)
+		FakeTextureViewObj viewB{ 102, 0 };
+		const auto keyB = VKRBackbufferBlit::MakeDescriptorKey(
+			reinterpret_cast<void*>(recycledViewAddress), viewB.uniqueId, reusedSamplerHandle, layoutHandle);
+
+		VKBB_CHECK(cache.Find(keyB) == nullptr);
+		FakeDescriptorSetObj* dsB = pool.Allocate(&viewB, 2);
+		VKBB_CHECK(dsB != nullptr);
+		VKBB_CHECK(dsB != dsA);
+		VKBB_CHECK(cache.Insert(keyB, 1002, dsB));
+		VKBB_CHECK(cache.Find(keyB) == dsB);
+		VKBB_CHECK(!dsB->freed);
+		VKBB_CHECK(cache.Size() == 1);
+
+		cache.Clear([&](FakeDescriptorSetObj* ds) { dq.Release(ds); });
+		VKBB_CHECK(cache.Empty());
+		VKBB_CHECK(pool.liveSets == 0);
+	}
+
+	void TestMonotonicUniqueIdPreventsAbaEvenWithoutEviction()
+	{
+		VKRBackbufferBlit::DescriptorCache<FakeDescriptorSetObj*> cache;
+		FakeDescriptorPool pool;
+
+		const uintptr_t recycledViewAddress = 0x0000020000001000ull;
+		const uint64_t reusedSamplerHandle = 0x00000000CAFE0002ull;
+		const uint64_t layoutHandle = 0x00000000BEEF0001ull;
+
+		FakeTextureViewObj viewOld{ 500, 0 };
+		FakeTextureViewObj viewNew{ 501, 0 };
+		const auto keyOld = VKRBackbufferBlit::MakeDescriptorKey(
+			reinterpret_cast<void*>(recycledViewAddress), viewOld.uniqueId, reusedSamplerHandle, layoutHandle);
+		const auto keyNew = VKRBackbufferBlit::MakeDescriptorKey(
+			reinterpret_cast<void*>(recycledViewAddress), viewNew.uniqueId, reusedSamplerHandle, layoutHandle);
+
+		FakeDescriptorSetObj* dsOld = pool.Allocate(&viewOld, 1);
+		VKBB_CHECK(cache.Insert(keyOld, 2001, dsOld));
+		// Even before evicting keyOld, keyNew at the exact same address + sampler MUST miss.
+		VKBB_CHECK(cache.Find(keyNew) == nullptr);
+
+		cache.Clear([&](FakeDescriptorSetObj* ds) { pool.Destroy(ds); });
+		VKBB_CHECK(pool.liveSets == 0);
+	}
+
+	void TestEqualPointerSumsDoNotCollide()
+	{
+		VKRBackbufferBlit::DescriptorCache<FakeDescriptorSetObj*> cache;
+		FakeDescriptorPool pool;
+		const uint64_t layoutHandle = 0x00000000BEEF0001ull;
+
+		// (0x1000 + 0x2000) == (0x1500 + 0x1B00) == 0x3000
+		FakeTextureViewObj view1{ 701, 0 };
+		FakeTextureViewObj view2{ 702, 0 };
+		const auto key1 = VKRBackbufferBlit::MakeDescriptorKey(
+			reinterpret_cast<void*>(uintptr_t{ 0x1000 }), view1.uniqueId, uint64_t{ 0x2000 }, layoutHandle);
+		const auto key2 = VKRBackbufferBlit::MakeDescriptorKey(
+			reinterpret_cast<void*>(uintptr_t{ 0x1500 }), view2.uniqueId, uint64_t{ 0x1B00 }, layoutHandle);
+
+		FakeDescriptorSetObj* ds1 = pool.Allocate(&view1, 1);
+		FakeDescriptorSetObj* ds2 = pool.Allocate(&view2, 1);
+		VKBB_CHECK(cache.Insert(key1, 3001, ds1));
+		VKBB_CHECK(cache.Find(key2) == nullptr);
+		VKBB_CHECK(cache.Insert(key2, 3002, ds2));
+		VKBB_CHECK(cache.Find(key1) == ds1);
+		VKBB_CHECK(cache.Find(key2) == ds2);
+		VKBB_CHECK(cache.Size() == 2);
+
+		cache.Clear([&](FakeDescriptorSetObj* ds) { pool.Destroy(ds); });
+		VKBB_CHECK(pool.liveSets == 0);
+	}
+
+	void TestMultiSamplerOwnerEvictionAndInFlightDeferral()
+	{
+		VKRBackbufferBlit::DescriptorCache<FakeDescriptorSetObj*> cache;
+		FakeDescriptorPool pool;
+		FakeDestructionQueue dq;
+		dq.pool = &pool;
+		dq.finishedCmdBufferCount = 7; // cmdBuffer 7 is still in flight on GPU!
+
+		const uint64_t layoutHandle = 0x00000000BEEF0001ull;
+		FakeTextureViewObj view{ 801, 0 };
+		const auto keyNearest = VKRBackbufferBlit::MakeDescriptorKey(&view, view.uniqueId, uint64_t{ 0xAAA0 }, layoutHandle);
+		const auto keyLinear = VKRBackbufferBlit::MakeDescriptorKey(&view, view.uniqueId, uint64_t{ 0xAAA1 }, layoutHandle);
+
+		FakeDescriptorSetObj* dsNearest = pool.Allocate(&view, 7);
+		FakeDescriptorSetObj* dsLinear = pool.Allocate(&view, 7);
+		VKBB_CHECK(cache.Insert(keyNearest, 4001, dsNearest));
+		VKBB_CHECK(cache.Insert(keyLinear, 4001, dsLinear));
+		VKBB_CHECK(cache.Size() == 2);
+		VKBB_CHECK(cache.OwnerCount() == 1);
+		VKBB_CHECK(view.refCount == 2);
+
+		// Evict while cmdBuffer 7 is still in flight:
+		// cache must drop entries immediately, while GPU resources remain alive until fence signals.
+		const size_t evicted = cache.EvictByOwner(4001, [&](FakeDescriptorSetObj* ds) { dq.Release(ds); });
+		VKBB_CHECK(evicted == 2);
+		VKBB_CHECK(cache.Empty());
+		VKBB_CHECK(cache.OwnerCount() == 0);
+		VKBB_CHECK(cache.Find(keyNearest) == nullptr);
+		VKBB_CHECK(cache.Find(keyLinear) == nullptr);
+		VKBB_CHECK(!dsNearest->freed && !dsLinear->freed);
+		VKBB_CHECK(view.refCount == 2);
+		VKBB_CHECK(dq.pending.size() == 2);
+
+		// GPU finishes cmdBuffer 7 -> ProcessDestructionQueue frees both descriptor sets and drops view refs to 0.
+		dq.finishedCmdBufferCount = 8;
+		dq.Process();
+		VKBB_CHECK(dsNearest->freed && dsLinear->freed);
+		VKBB_CHECK(view.refCount == 0);
+		VKBB_CHECK(pool.liveSets == 0);
+		VKBB_CHECK(dq.pending.empty());
+	}
+
+	void Test500MatchesBoundedPoolAndZeroMapLeak()
+	{
+		VKRBackbufferBlit::DescriptorCache<FakeDescriptorSetObj*> cache;
+		FakeDescriptorPool pool;
+		pool.maxSets = 16; // Deliberately tiny pool: 500 matches * 4 sets = 2000 allocations would exhaust immediately on any leak.
+		FakeDestructionQueue dq;
+		dq.pool = &pool;
+
+		const uint64_t layoutHandle = 0x00000000BEEF0001ull;
+		const uintptr_t recycledSlots[2] = { 0x0000030000010000ull, 0x0000030000010080ull };
+		const uint64_t reusedSamplers[2] = { 0x000000005A000001ull, 0x000000005A000002ull };
+
+		uint64_t nextUniqueId = 1;
+		uint64_t cmdBufferId = 1;
+
+		for (int match = 0; match < 500; ++match)
+		{
+			FakeTextureViewObj tvView{ nextUniqueId++, 0 };
+			FakeTextureViewObj drcView{ nextUniqueId++, 0 };
+			const uint64_t tvOwnerId = nextUniqueId++;
+			const uint64_t drcOwnerId = nextUniqueId++;
+
+			// Simulate TV + DRC scanbuffers blitted with both nearest and linear filters across multiple frames
+			for (int frame = 0; frame < 3; ++frame)
+			{
+				for (int target = 0; target < 2; ++target)
+				{
+					FakeTextureViewObj& viewObj = (target == 0) ? tvView : drcView;
+					const uint64_t ownerId = (target == 0) ? tvOwnerId : drcOwnerId;
+					for (int filter = 0; filter < 2; ++filter)
+					{
+						const auto key = VKRBackbufferBlit::MakeDescriptorKey(
+							reinterpret_cast<void*>(recycledSlots[target]),
+							viewObj.uniqueId,
+							reusedSamplers[filter],
+							layoutHandle);
+						FakeDescriptorSetObj* ds = cache.Find(key);
+						if (!ds)
+						{
+							ds = pool.Allocate(&viewObj, cmdBufferId);
+							VKBB_CHECK(ds != nullptr);
+							if (!ds)
+								return;
+							VKBB_CHECK(cache.Insert(key, ownerId, ds));
+						}
+						else
+						{
+							VKBB_CHECK(!ds->freed);
+							VKBB_CHECK(ds->referencedView == &viewObj);
+							ds->lastCmdBufferId = cmdBufferId;
+						}
+					}
+				}
+				++cmdBufferId;
+			}
+
+			VKBB_CHECK(cache.Size() == 4);
+			VKBB_CHECK(cache.OwnerCount() == 2);
+			VKBB_CHECK(pool.liveSets == 4);
+
+			// Simulate RestoreBaseSnapshot -> ASYNC_CMD_INVALIDATE_GPU_CACHES:
+			// 1. Flush(true) completes all GPU work
+			dq.finishedCmdBufferCount = cmdBufferId + 1;
+			// 2. LatteTC_UnloadAllTextures() deletes views (alternate between per-view eviction and full clear)
+			if ((match & 1) == 0)
+			{
+				cache.EvictByOwner(tvOwnerId, [&](FakeDescriptorSetObj* ds) { dq.Release(ds); });
+				cache.EvictByOwner(drcOwnerId, [&](FakeDescriptorSetObj* ds) { dq.Release(ds); });
+			}
+			// 3. InvalidateTextureDescriptorCaches() clears any remaining entries + drains destruction queue
+			cache.Clear([&](FakeDescriptorSetObj* ds) { dq.Release(ds); });
+			dq.Process();
+
+			VKBB_CHECK(cache.Empty());
+			VKBB_CHECK(cache.OwnerCount() == 0);
+			VKBB_CHECK(pool.liveSets == 0);
+			VKBB_CHECK(tvView.refCount == 0);
+			VKBB_CHECK(drcView.refCount == 0);
+		}
+
+		VKBB_CHECK(pool.totalAllocated == 500u * 4u);
+		VKBB_CHECK(pool.totalFreed == 500u * 4u);
+		VKBB_CHECK(pool.peakLiveSets == 4u);
+		VKBB_CHECK(pool.liveSets == 0u);
+	}
+
+	void Test500MatchesUniqueAddressesNeverExhaustPool()
+	{
+		VKRBackbufferBlit::DescriptorCache<FakeDescriptorSetObj*> cache;
+		FakeDescriptorPool pool;
+		pool.maxSets = 8; // Without eviction, 500 unique addresses * 2 sets = 1000 would fail at match 4.
+		FakeDestructionQueue dq;
+		dq.pool = &pool;
+
+		const uint64_t layoutHandle = 0x00000000BEEF0001ull;
+		uint64_t nextUniqueId = 1;
+		uint64_t cmdBufferId = 1;
+
+		for (int match = 0; match < 500; ++match)
+		{
+			FakeTextureViewObj view{ nextUniqueId++, 0 };
+			const uint64_t ownerId = nextUniqueId++;
+			const uintptr_t uniqueAddr = 0x0000040000000000ull + static_cast<uintptr_t>(match) * 0x100u;
+
+			for (int filter = 0; filter < 2; ++filter)
+			{
+				const auto key = VKRBackbufferBlit::MakeDescriptorKey(
+					reinterpret_cast<void*>(uniqueAddr),
+					view.uniqueId,
+					uint64_t{ 0x5B000000ull } + static_cast<uint64_t>(filter),
+					layoutHandle);
+				FakeDescriptorSetObj* ds = pool.Allocate(&view, cmdBufferId);
+				VKBB_CHECK(ds != nullptr);
+				if (!ds)
+					return;
+				VKBB_CHECK(cache.Insert(key, ownerId, ds));
+				// Duplicate insert of the same key must be rejected cleanly without overwriting.
+				VKBB_CHECK(!cache.Insert(key, ownerId, ds));
+			}
+
+			dq.finishedCmdBufferCount = ++cmdBufferId;
+			const size_t evicted = cache.EvictByOwner(ownerId, [&](FakeDescriptorSetObj* ds) { dq.Release(ds); });
+			VKBB_CHECK(evicted == 2);
+			VKBB_CHECK(cache.Empty());
+			VKBB_CHECK(pool.liveSets == 0);
+		}
+
+		VKBB_CHECK(pool.totalAllocated == 1000u);
+		VKBB_CHECK(pool.totalFreed == 1000u);
+		VKBB_CHECK(pool.peakLiveSets == 2u);
+	}
+
+	void TestEvictByViewUniqueIdCleansOwnerIndex()
+	{
+		VKRBackbufferBlit::DescriptorCache<FakeDescriptorSetObj*> cache;
+		FakeDescriptorPool pool;
+		const uint64_t layoutHandle = 0x00000000BEEF0001ull;
+
+		FakeTextureViewObj view{ 901, 0 };
+		const auto key0 = VKRBackbufferBlit::MakeDescriptorKey(&view, view.uniqueId, uint64_t{ 1 }, layoutHandle);
+		const auto key1 = VKRBackbufferBlit::MakeDescriptorKey(&view, view.uniqueId, uint64_t{ 2 }, layoutHandle);
+
+		FakeDescriptorSetObj* ds0 = pool.Allocate(&view, 1);
+		FakeDescriptorSetObj* ds1 = pool.Allocate(&view, 1);
+		VKBB_CHECK(cache.Insert(key0, 9001, ds0));
+		VKBB_CHECK(cache.Insert(key1, 9001, ds1));
+		VKBB_CHECK(cache.Size() == 2);
+		VKBB_CHECK(cache.OwnerCount() == 1);
+
+		const size_t evicted = cache.EvictByViewUniqueId(901, [&](FakeDescriptorSetObj* ds) { pool.Destroy(ds); });
+		VKBB_CHECK(evicted == 2);
+		VKBB_CHECK(cache.Empty());
+		VKBB_CHECK(cache.OwnerCount() == 0);
+		VKBB_CHECK(pool.liveSets == 0);
+	}
+} // namespace
+
+int main()
+{
+	TestDeleteEvictsAndPointerAbaNeverCollides();
+	TestMonotonicUniqueIdPreventsAbaEvenWithoutEviction();
+	TestEqualPointerSumsDoNotCollide();
+	TestMultiSamplerOwnerEvictionAndInFlightDeferral();
+	Test500MatchesBoundedPoolAndZeroMapLeak();
+	Test500MatchesUniqueAddressesNeverExhaustPool();
+	TestEvictByViewUniqueIdCleansOwnerIndex();
+
+	if (g_failures != 0)
+	{
+		std::fprintf(stderr, "CemuVkrBackbufferBlitDescriptorCacheTest FAILED (%d failure(s))\n", g_failures);
+		return 1;
+	}
+	std::printf("CemuVkrBackbufferBlitDescriptorCacheTest PASSED\n");
+	return 0;
+}
