@@ -61,20 +61,20 @@ void ControllerBase::apply_axis_setting(glm::vec2& axis, const glm::vec2& defaul
 	    std::isfinite(default_value.x) && std::isfinite(default_value.y) &&
 	    std::isfinite(setting.deadzone) && setting.deadzone >= 0.0f && setting.deadzone < 1.0f)
 	{
-		if (axis.x < default_value.x)
-			axis.x = (axis.x - default_value.x) / (kMaxValue + default_value.x);
-		else
-			axis.x = (axis.x - default_value.x) / (kMaxValue - default_value.x);
-
-		if (axis.y < default_value.y)
-			axis.y = (axis.y - default_value.y) / (kMaxValue + default_value.y);
-		else
-			axis.y = (axis.y - default_value.y) / (kMaxValue - default_value.y);
+		auto normalizeAxis1D = [](float v, float def) -> float {
+			const float scaleDenom = (v < def) ? (kMaxValue + def) : (kMaxValue - def);
+			if (!std::isfinite(scaleDenom) || scaleDenom <= 0.0f)
+				return 0.0f;
+			const float norm = (v - def) / scaleDenom;
+			return std::isfinite(norm) ? norm : 0.0f;
+		};
+		axis.x = normalizeAxis1D(axis.x, default_value.x);
+		axis.y = normalizeAxis1D(axis.y, default_value.y);
 
 		const float len = length(axis);
 		const float denom = kMaxValue - setting.deadzone;
 		const float safeRange = (std::isfinite(setting.range) && setting.range > 0.0f) ? setting.range : 0.0f;
-		if (len >= setting.deadzone && denom > 0.0f)
+		if (std::isfinite(len) && len >= setting.deadzone && denom > 0.0f)
 		{
 			// Apply Scaled Radial Dead Zone first, then range scaling, clamped to unit radius.
 			// Scaling before subtracting deadzone caused sign inversion for range < 1.0 near the
@@ -121,11 +121,12 @@ void ControllerBase::apply_trigger_setting(glm::vec2& trigger, const glm::vec2& 
 	auto apply1D = [&](float v, float def) -> float {
 		if (!std::isfinite(v) || !std::isfinite(def) || denom <= 0.0f)
 			return 0.0f;
-		const float norm = (v < def)
-			? (v - def) / (kMaxValue + def)
-			: (v - def) / (kMaxValue - def);
+		const float scaleDenom = (v < def) ? (kMaxValue + def) : (kMaxValue - def);
+		if (!std::isfinite(scaleDenom) || scaleDenom <= 0.0f)
+			return 0.0f;
+		const float norm = (v - def) / scaleDenom;
 		const float absNorm = std::abs(norm);
-		if (absNorm < setting.deadzone)
+		if (!std::isfinite(absNorm) || absNorm < setting.deadzone)
 			return 0.0f;
 		float scaled = ((absNorm - setting.deadzone) / denom) * safeRange;
 		scaled = std::clamp(scaled, 0.0f, 1.0f);

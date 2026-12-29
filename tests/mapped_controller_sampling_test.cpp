@@ -1767,6 +1767,26 @@ namespace
 			dev->set_live_state(raw);
 			st = dev->update_state();
 			CHECK(st.trigger.x == 0.0f && st.trigger.y == 0.0f);
+
+			// Hostile default_value == +/-kMaxValue (0/0 NaN denominator edge case in apply_trigger_setting & apply_axis_setting).
+			constexpr float kMaxValue = 1.0f + ControllerState::kMinAxisValue;
+			auto hostileDev = std::make_shared<LiveMockController>(InputAPI::SDLController, "0_hostile", "Hostile", true);
+			RawSnapshot hostileDefault{};
+			hostileDefault.axis = { kMaxValue, -kMaxValue };
+			hostileDefault.trigger = { kMaxValue, -kMaxValue };
+			hostileDev->set_live_state(hostileDefault);
+			hostileDev->calibrate();
+			ControllerBase::Settings hs{};
+			hs.axis.deadzone = 0.05f;
+			hs.axis.range = 1.0f;
+			hs.trigger.deadzone = 0.05f;
+			hs.trigger.range = 1.0f;
+			hostileDev->set_settings(hs);
+			auto hst = hostileDev->update_state();
+			CHECK(std::isfinite(hst.trigger.x) && hst.trigger.x == 0.0f);
+			CHECK(std::isfinite(hst.trigger.y) && hst.trigger.y == 0.0f);
+			CHECK(std::isfinite(hst.axis.x) && hst.axis.x == 0.0f);
+			CHECK(std::isfinite(hst.axis.y) && hst.axis.y == 0.0f);
 		}
 
 		// ProController digital/Box diagonal normalization parity with VPADController & MappedControllerToGc:
