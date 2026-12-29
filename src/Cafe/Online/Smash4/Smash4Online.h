@@ -4435,7 +4435,7 @@ namespace Smash4Online
 			mixU8(static_cast<uint8_t>(s));
 			mixU8(p.fighterId);
 			mixU8(p.costumeId);
-			mixU8(p.teamId);
+			mixU8(setup.teamBattle ? p.teamId : 0u);
 			mixU8((handicapMode == 2u && maxHandicapPct > 0u) ? p.handicapIdx : 0u);
 			mixU8(p.isCpu ? 1u : 0u);
 			mixU8(static_cast<uint8_t>(p.padSlot));
@@ -8681,8 +8681,13 @@ namespace Smash4Online
 		bool applyItemMaskFallback = false;
 	};
 
-	// Independently tracks Mii companion grace vs S4IM item-mask grace so an expired Mii grace
-	// never short-circuits an active S4IM wait or skips the bounded all-ON fallback (#174).
+	// Independently tracks Mii companion grace vs S4RM room-rules receipt vs S4IM item-mask grace:
+	// - When Host advertised S4RM (expectRoomRules), Guest MUST NEVER bypass receivedRoomRules on
+	//   450ms miiGraceExpired and compute S4SK against stale default/previous-match rules (#309).
+	// - When a peer explicitly advertised S4MP (advertisedMiiMissing), do NOT prematurely drop their
+	//   Mii on 450ms miiGraceExpired (which forces hasMii=0 vs 1 S4SK mismatch); keep 450ms grace
+	//   strictly for legacy Mii peers that did not advertise S4MP.
+	// - An expired Mii grace never short-circuits an active S4IM wait or skips the all-ON fallback (#174).
 	inline constexpr S4msPreMatchBarrierDecision EvaluateS4msPreMatchBarrierDecision(
 		bool isHostSlot0,
 		bool allGotBase,
@@ -8692,18 +8697,19 @@ namespace Smash4Online
 		bool receivedRoomRules,
 		uint8_t syncedItemFrequency,
 		bool receivedItemMask,
-		bool itemMaskGraceExpired) noexcept
+		bool itemMaskGraceExpired,
+		bool advertisedMiiMissing = false) noexcept
 	{
 		S4msPreMatchBarrierDecision out{};
 		if (!allGotBase)
 			return out;
-		const bool miiSatisfied = allGotMii || miiGraceExpired;
+		const bool miiSatisfied = allGotMii || (!advertisedMiiMissing && miiGraceExpired);
 		const bool needItemMask =
 			!isHostSlot0 && expectRoomRules && receivedRoomRules &&
 			syncedItemFrequency > 0u && !receivedItemMask;
 		const bool itemMaskSatisfied = !needItemMask || itemMaskGraceExpired;
 		const bool roomRulesSatisfied =
-			(isHostSlot0 || !expectRoomRules || receivedRoomRules || miiGraceExpired) &&
+			(isHostSlot0 || !expectRoomRules || receivedRoomRules) &&
 			itemMaskSatisfied;
 		if (miiSatisfied && roomRulesSatisfied)
 		{

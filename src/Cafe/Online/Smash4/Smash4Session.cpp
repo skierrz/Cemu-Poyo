@@ -6695,6 +6695,7 @@ namespace Smash4Online
 		CloseS4ssSocket();
 		CloseS4pgSocket();
 		CloseS4cpSocket();
+		ClearCachedConfirmedS4skEcho();
 		RestoreOfflineRulesIfSaved();
 		g_inOnlineStageStrike.store(false, std::memory_order_release);
 		g_pendingEnterStageSelect.store(false, std::memory_order_release);

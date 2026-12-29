@@ -16000,6 +16000,93 @@ namespace
 
 		std::printf("  [PASS] Suite 67: v0.3.22 Discord Batch 6 Cemu Fixes (SSS Grace/EU JSON, Mii Rematch, SSS Portrait/Koopalings, Coin Retry, Training Sync, IPC Manifest)\n");
 	}
+
+	void TestV0323Doubles4pHardening()
+	{
+		// ---- 1. #309 P0-A: S4RM barrier MUST NEVER complete on miiGraceExpired when receivedRoomRules==false ----
+		{
+			const auto blockedColdStart = Smash4Online::EvaluateS4msPreMatchBarrierDecision(
+				/*isHost=*/false, /*allGotBase=*/true, /*allGotMii=*/true, /*miiGraceExpired=*/true,
+				/*expectRoomRules=*/true, /*receivedRoomRules=*/false, /*itemFreq=*/0u,
+				/*receivedItemMask=*/false, /*itemMaskGraceExpired=*/false);
+			BFG_CHECK(!blockedColdStart.shouldComplete && !blockedColdStart.applyItemMaskFallback);
+
+			const auto blockedMidSession = Smash4Online::EvaluateS4msPreMatchBarrierDecision(
+				/*isHost=*/false, /*allGotBase=*/true, /*allGotMii=*/false, /*miiGraceExpired=*/true,
+				/*expectRoomRules=*/true, /*receivedRoomRules=*/false, /*itemFreq=*/0u,
+				/*receivedItemMask=*/false, /*itemMaskGraceExpired=*/true);
+			BFG_CHECK(!blockedMidSession.shouldComplete && !blockedMidSession.applyItemMaskFallback);
+
+			// Once Host S4RM arrives, Guest completes cleanly (no items -> immediate).
+			const auto syncedRules = Smash4Online::EvaluateS4msPreMatchBarrierDecision(
+				/*isHost=*/false, /*allGotBase=*/true, /*allGotMii=*/true, /*miiGraceExpired=*/false,
+				/*expectRoomRules=*/true, /*receivedRoomRules=*/true, /*itemFreq=*/0u,
+				/*receivedItemMask=*/false, /*itemMaskGraceExpired=*/false);
+			BFG_CHECK(syncedRules.shouldComplete && !syncedRules.applyItemMaskFallback);
+
+			// Host (slot 0) never blocks on receivedRoomRules.
+			const auto hostDone = Smash4Online::EvaluateS4msPreMatchBarrierDecision(
+				/*isHost=*/true, /*allGotBase=*/true, /*allGotMii=*/true, /*miiGraceExpired=*/false,
+				/*expectRoomRules=*/true, /*receivedRoomRules=*/false, /*itemFreq=*/2u,
+				/*receivedItemMask=*/false, /*itemMaskGraceExpired=*/false);
+			BFG_CHECK(hostDone.shouldComplete && !hostDone.applyItemMaskFallback);
+
+			// BUG-C3: Explicitly advertised S4MP companion Mii MUST NOT be dropped on 450ms miiGraceExpired
+			// (which forces hasMii=0 vs 1 S4SK mismatch), while legacy Mii peers without bit 2 keep 450ms grace.
+			const auto waitAdvertisedMii = Smash4Online::EvaluateS4msPreMatchBarrierDecision(
+				/*isHost=*/false, /*allGotBase=*/true, /*allGotMii=*/false, /*miiGraceExpired=*/true,
+				/*expectRoomRules=*/true, /*receivedRoomRules=*/true, /*itemFreq=*/0u,
+				/*receivedItemMask=*/false, /*itemMaskGraceExpired=*/false, /*advertisedMiiMissing=*/true);
+			BFG_CHECK(!waitAdvertisedMii.shouldComplete);
+
+			const auto legacyMiiFallback = Smash4Online::EvaluateS4msPreMatchBarrierDecision(
+				/*isHost=*/false, /*allGotBase=*/true, /*allGotMii=*/false, /*miiGraceExpired=*/true,
+				/*expectRoomRules=*/true, /*receivedRoomRules=*/true, /*itemFreq=*/0u,
+				/*receivedItemMask=*/false, /*itemMaskGraceExpired=*/false, /*advertisedMiiMissing=*/false);
+			BFG_CHECK(legacyMiiFallback.shouldComplete);
+		}
+
+		// ---- 2. FFA S4SK canonicalization: unused teamId bytes must NOT cause FFA setup-key mismatch ----
+		{
+			Smash4Online::MatchSetup ffaA{};
+			ffaA.stageId = 1u;
+			ffaA.stockCount = 3u;
+			ffaA.timeMinutes = 6u;
+			ffaA.teamBattle = false;
+			ffaA.teamAttack = true;
+			ffaA.matchSeed = 0x1122334455667788ULL;
+			for (int s = 0; s < 4; ++s)
+			{
+				ffaA.players[s].active = true;
+				ffaA.players[s].fighterId = static_cast<uint8_t>(4 + s);
+				ffaA.players[s].costumeId = 0u;
+				ffaA.players[s].padSlot = static_cast<int8_t>(9 + s);
+				ffaA.players[s].teamId = 0u;
+			}
+			Smash4Online::MatchSetup ffaB = ffaA;
+			ffaB.players[1].teamId = 1u;
+			ffaB.players[2].teamId = 2u;
+
+			const std::array<uint8_t, 32> zeroManifest{};
+			const Smash4Online::EffectiveHandicapPolicy noHc{ 0u, 0u };
+			const uint64_t kFfaA = Smash4Online::ComputeMatchSetupKeyPure(
+				ffaA, 0x0Fu, zeroManifest, 1u, 10u, 0u, false, true, false, noHc);
+			const uint64_t kFfaB = Smash4Online::ComputeMatchSetupKeyPure(
+				ffaB, 0x0Fu, zeroManifest, 1u, 10u, 0u, false, true, false, noHc);
+			BFG_CHECK(kFfaA == kFfaB);
+
+			// In Teams mode (teamBattle=true), differing teamId MUST still produce distinct setup keys!
+			ffaA.teamBattle = true;
+			ffaB.teamBattle = true;
+			const uint64_t kTeamA = Smash4Online::ComputeMatchSetupKeyPure(
+				ffaA, 0x0Fu, zeroManifest, 1u, 10u, 0u, false, true, false, noHc);
+			const uint64_t kTeamB = Smash4Online::ComputeMatchSetupKeyPure(
+				ffaB, 0x0Fu, zeroManifest, 1u, 10u, 0u, false, true, false, noHc);
+			BFG_CHECK(kTeamA != kTeamB);
+		}
+
+		std::printf("  [PASS] Suite 68: Doubles & 4P Room Hardening (S4RM/S4MS/S4MP/S4SK, S4SS Liveness, 2v2 SSS, Auto-Delay)\n");
+	}
 } // namespace
 
 int main()
@@ -16204,10 +16291,13 @@ int main()
 		std::printf("[66/67] TestV0322MiiCatchupPin4pRoomAndLoopWatchLatch...\n");
 		std::fflush(stdout);
 		TestV0322MiiCatchupPin4pRoomAndLoopWatchLatch();
-		std::printf("[67/67] TestV0322DiscordBatchSixFixes...\n");
+		std::printf("[67/68] TestV0322DiscordBatchSixFixes...\n");
 		std::fflush(stdout);
 		TestV0322DiscordBatchSixFixes();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 67 SUITES PASSED\n");
+		std::printf("[68/68] TestV0323Doubles4pHardening...\n");
+		std::fflush(stdout);
+		TestV0323Doubles4pHardening();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 68 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

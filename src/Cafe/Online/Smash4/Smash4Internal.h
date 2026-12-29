@@ -941,6 +941,7 @@ namespace Smash4Online::Detail
 	// ---- Smash4PeerTransport.cpp ----
 	void CloseS4pgSocket() noexcept;
 	void CloseS4cpSocket() noexcept;
+	void ClearCachedConfirmedS4skEcho() noexcept;
 	void SendS4pgAnswer(uint8_t answer, uint32_t rttMs) noexcept;
 	void SetRememberedLocalPortColor(uint8_t col) noexcept;
 	uint8_t GetRememberedLocalPortColor() noexcept;

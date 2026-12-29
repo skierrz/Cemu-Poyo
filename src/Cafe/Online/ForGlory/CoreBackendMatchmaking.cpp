@@ -2964,14 +2964,25 @@ namespace ForGloryOnline::CoreBackend
 					selfP.lanPort = selfLanPort;
 				}
 			}
+			auto resolveFallbackRoomTeam = [&](const std::string& tagOrCode, uint8_t matchSlot) -> uint8_t {
+				if (g_room.inRoom && !tagOrCode.empty())
+				{
+					for (const auto& rsl : g_room.slots)
+					{
+						if (rsl.occupied && (rsl.code == tagOrCode || rsl.name == tagOrCode))
+							return static_cast<uint8_t>(std::min<uint8_t>(rsl.team, 3u));
+					}
+				}
+				if (matchSlot < g_room.slots.size())
+					return static_cast<uint8_t>(std::min<uint8_t>(g_room.slots[matchSlot].team, 3u));
+				return static_cast<uint8_t>(matchSlot & 1u);
+			};
 			if (ho.teamBattle)
 			{
 				if (ma.local_team_id < 4u)
 					selfP.team = ma.local_team_id;
-				else if (ma.local_slot < g_room.slots.size())
-					selfP.team = static_cast<uint8_t>(std::min<uint8_t>(g_room.slots[ma.local_slot].team, 3u));
 				else
-					selfP.team = static_cast<uint8_t>(ma.local_slot & 1u);
+					selfP.team = resolveFallbackRoomTeam(selfP.connectCode, ma.local_slot);
 			}
 			ho.players.push_back(std::move(selfP));
 
@@ -2988,10 +2999,8 @@ namespace ForGloryOnline::CoreBackend
 				{
 					if (peer.team_id < 4u)
 						mp.team = peer.team_id;
-					else if (peer.slot < g_room.slots.size())
-						mp.team = static_cast<uint8_t>(std::min<uint8_t>(g_room.slots[peer.slot].team, 3u));
 					else
-						mp.team = static_cast<uint8_t>(peer.slot & 1u);
+						mp.team = resolveFallbackRoomTeam(mp.connectCode, peer.slot);
 				}
 				if (!ho.relayOnly && peer.ext_ipv4_be != 0u && peer.ext_port != 0u)
 				{

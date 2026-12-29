@@ -1450,9 +1450,11 @@ namespace Smash4Online::Detail
 				else
 					dst.teamId = static_cast<uint8_t>(p.slot & 1);
 			}
-			else if (inRoom && hasValidRoomSlot)
+			else
 			{
-				dst.teamId = rm.slots[static_cast<size_t>(roomSlot)].team;
+				// Canonicalize unused teamId to 0 in FFA matches so stale room team bytes
+				// never diverge across peers or leak into S4SK / MatchPlayerSetup.
+				dst.teamId = 0u;
 			}
 			if (p.isLocal)
 			{

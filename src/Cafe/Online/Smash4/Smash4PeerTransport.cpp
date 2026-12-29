@@ -150,6 +150,16 @@ namespace Smash4Online::Detail
 	};
 	static_assert(sizeof(PreMatchRoomRulesPacket) == 64);
 
+	struct alignas(8) SetupKeyPacket
+	{
+		char magic[4];    // "S4SK"
+		uint8_t version;  // 1
+		uint8_t slot;     // 0..7
+		uint8_t reserved[2];
+		uint64_t setupKey;
+	};
+	static_assert(sizeof(SetupKeyPacket) == 16);
+
 	struct alignas(4) PingProbePacket
 	{
 		char magic[4];          // "S4PG"
@@ -289,6 +299,77 @@ namespace Smash4Online::Detail
 		uint64_t waitStartMs = 0u;
 	};
 	S4cpPeerHandicapSyncState g_s4cpPeerHandicapSync{};
+
+	struct CachedConfirmedS4skEcho
+	{
+		bool valid = false;
+		uint32_t matchIdHash = 0u;
+		SetupKeyPacket skPkt{};
+		bool hasBase = false;
+		PreMatchPacket basePkt{};
+		bool hasMii = false;
+		PreMatchMiiPacket miiPkt{};
+		bool hasRoomRules = false;
+		PreMatchRoomRulesPacket roomRulesPkt{};
+		bool hasItemMask = false;
+		PreMatchItemMaskPacket itemMaskPkt{};
+	};
+	std::mutex g_s4skEchoMtx;
+	CachedConfirmedS4skEcho g_cachedConfirmedS4skEcho{};
+
+	void ClearCachedConfirmedS4skEcho() noexcept
+	{
+		std::lock_guard lk(g_s4skEchoMtx);
+		g_cachedConfirmedS4skEcho = {};
+	}
+
+	bool TryEchoCachedPreMatchPacket(Online::PeerUdpSocket& sock,
+	                                 const uint8_t* rawRx,
+	                                 int rxLen,
+	                                 const Online::UdpEndpoint& from,
+	                                 uint32_t expectedMatchHash) noexcept
+	{
+		if (!rawRx || rxLen <= 0 || expectedMatchHash == 0u)
+			return false;
+		const bool isS4sk = (rxLen == static_cast<int>(sizeof(SetupKeyPacket)) &&
+		                     std::memcmp(rawRx, "S4SK", 4) == 0 && rawRx[4] == 1u && rawRx[5] < 8u);
+		const bool isBaseS4ms = (rxLen == static_cast<int>(sizeof(PreMatchPacket)) &&
+		                         std::memcmp(rawRx, "S4MS", 4) == 0 && rawRx[4] == 1u &&
+		                         rawRx[5] < 8u && (rawRx[11] & 2u) == 0u);
+		if (!isS4sk && !isBaseS4ms)
+			return false;
+
+		CachedConfirmedS4skEcho snap{};
+		{
+			std::lock_guard lk(g_s4skEchoMtx);
+			if (!g_cachedConfirmedS4skEcho.valid ||
+			    g_cachedConfirmedS4skEcho.matchIdHash != expectedMatchHash)
+			{
+				return isS4sk;
+			}
+			snap = g_cachedConfirmedS4skEcho;
+		}
+		if (isS4sk)
+		{
+			SetupKeyPacket rxSk{};
+			std::memcpy(&rxSk, rawRx, sizeof(rxSk));
+			if (rxSk.slot != snap.skPkt.slot && rxSk.setupKey == snap.skPkt.setupKey)
+				sock.SendTo(&snap.skPkt, sizeof(snap.skPkt), from);
+			return true;
+		}
+		if (snap.hasBase && rawRx[5] != snap.basePkt.slot)
+		{
+			sock.SendTo(&snap.basePkt, sizeof(snap.basePkt), from);
+			if (snap.hasMii)
+				sock.SendTo(&snap.miiPkt, sizeof(snap.miiPkt), from);
+			if (snap.hasRoomRules)
+				sock.SendTo(&snap.roomRulesPkt, sizeof(snap.roomRulesPkt), from);
+			if (snap.hasItemMask)
+				sock.SendTo(&snap.itemMaskPkt, sizeof(snap.itemMaskPkt), from);
+			sock.SendTo(&snap.skPkt, sizeof(snap.skPkt), from);
+		}
+		return true;
+	}
 
 	uint64_t SteadyNowMs() noexcept
 	{
@@ -682,12 +763,15 @@ namespace Smash4Online::Detail
 		for (int iter = 0; iter < 16; ++iter)
 		{
 			uint8_t rawRx[sizeof(PreMatchPacket)]{};
+			Online::UdpEndpoint fromEp{};
 			int n = -1;
 			int localSlotSnap = 0;
 			{
 				std::lock_guard lk(g_s4ssMtx);
-				n = g_s4ssSock.RecvFrom(rawRx, sizeof(rawRx));
+				n = g_s4ssSock.RecvFrom(rawRx, sizeof(rawRx), &fromEp);
 				localSlotSnap = g_s4ssLocalSlot;
+				if (n > 0 && TryEchoCachedPreMatchPacket(g_s4ssSock, rawRx, n, fromEp, g_s4ssMatchHash))
+					continue;
 			}
 			if (n <= 0)
 				break;
@@ -2077,12 +2161,15 @@ namespace Smash4Online::Detail
 			std::lock_guard slk(g_s4cpMtx);
 			if (g_s4cpSock.IsOpen())
 			{
-				for (int iter = 0; iter < 16; ++iter)
+				for (int iter = 0; iter < 32; ++iter)
 				{
 					uint8_t rxRaw[160]{};
-					const int n = g_s4cpSock.RecvFrom(rxRaw, sizeof(rxRaw));
+					Online::UdpEndpoint fromEp{};
+					const int n = g_s4cpSock.RecvFrom(rxRaw, sizeof(rxRaw), &fromEp);
 					if (n <= 0)
 						break;
+					if (TryEchoCachedPreMatchPacket(g_s4cpSock, rxRaw, n, fromEp, g_s4cpMatchHash))
+						continue;
 					if (n == static_cast<int>(sizeof(PairedCssDisconnectPacket)) &&
 					    std::memcmp(rxRaw, "S4DC", 4) == 0)
 					{
@@ -3185,8 +3272,11 @@ namespace Smash4Online::Detail
 #endif
 		const uint16_t boundPort = sock.BoundPort();
 
+		ClearCachedConfirmedS4skEcho();
+		const uint32_t preMatchIdHash = static_cast<uint32_t>(Fnv1a64(ho.matchId) & 0xFFFFFFFFu);
 		std::array<bool, 8> received{};
 		std::array<bool, 8> expectMii{};
+		std::array<bool, 8> expectMiiAdvertised{};
 		std::array<bool, 8> receivedMii{};
 		std::array<PreMatchMiiPacket, 8> rawMiiPkts{};
 		std::array<bool, 8> hasRawMiiPkt{};
@@ -3224,7 +3314,7 @@ namespace Smash4Online::Detail
 		};
 		std::array<bool, 8> peerNeedRoomCharPick{};
 		std::array<bool, 8> peerRoomCharPickCapable{};
-		bool expectRoomRules = false;
+		bool expectRoomRules = (inRoomMode && localPkt.slot != 0u);
 		bool receivedRoomRules = (localPkt.slot == 0u);
 		bool receivedItemMask = (localPkt.slot == 0u);
 		uint8_t receivedRoomItemFreq = 0u;
@@ -3267,6 +3357,7 @@ namespace Smash4Online::Detail
 
 			bool allGotBase = true;
 			bool allGotMii = true;
+			bool advertisedMiiMissing = false;
 			for (const auto& [rslot, ra] : remotes)
 			{
 				if (rslot >= 0 && rslot < 8)
@@ -3278,7 +3369,11 @@ namespace Smash4Online::Detail
 						break;
 					}
 					if (expectMii[rslot] && !receivedMii[rslot])
+					{
 						allGotMii = false;
+						if (expectMiiAdvertised[rslot])
+							advertisedMiiMissing = true;
+					}
 				}
 			}
 			if (allGotBase && !allBasePicksSeen)
@@ -3289,7 +3384,7 @@ namespace Smash4Online::Detail
 			const auto barrier = EvaluateS4msPreMatchBarrierDecision(
 				localPkt.slot == 0u, allGotBase, allGotMii, now >= miiGraceDeadline,
 				expectRoomRules, receivedRoomRules, receivedRoomItemFreq,
-				receivedItemMask, now >= itemMaskGraceDeadline);
+				receivedItemMask, now >= itemMaskGraceDeadline, advertisedMiiMissing);
 			if (barrier.shouldComplete)
 			{
 				if (barrier.applyItemMaskFallback)
@@ -3324,7 +3419,8 @@ namespace Smash4Online::Detail
 			}
 
 			uint8_t rxRaw[256]{};
-			const int n = sock.RecvFrom(rxRaw, sizeof(rxRaw));
+			Online::UdpEndpoint fromEp{};
+			const int n = sock.RecvFrom(rxRaw, sizeof(rxRaw), &fromEp);
 			if (n == static_cast<int>(sizeof(PreMatchPacket)) &&
 			    std::memcmp(rxRaw, "S4MS", 4) == 0 && rxRaw[4] == 1 && rxRaw[5] < 8 && (rxRaw[11] & 2u) == 0u)
 			{
@@ -3343,8 +3439,15 @@ namespace Smash4Online::Detail
 						gcSlotMaskOut |= static_cast<uint8_t>(1u << rx.slot);
 					dst.handicapIdx = PreMatchPacket::UnpackHandicapIdx(rx.reserved[0]);
 					dst.portColor = ForGloryOnline::Hygiene::UnpackS4msPortColor(rx.stageVote, rx.reserved[1]);
-					if ((rx.reserved[1] & 0x04u) != 0u || (dst.fighterId >= 1u && dst.fighterId <= 3u))
+					if ((rx.reserved[1] & 0x04u) != 0u)
+					{
 						expectMii[rx.slot] = true;
+						expectMiiAdvertised[rx.slot] = true;
+					}
+					else if (dst.fighterId >= 1u && dst.fighterId <= 3u)
+					{
+						expectMii[rx.slot] = true;
+					}
 					if (rx.slot == 0u && localPkt.slot != 0u && (rx.reserved[1] & 0x08u) != 0u)
 						expectRoomRules = true;
 					peerNeedRoomCharPick[rx.slot] = (rx.reserved[1] & 0x20u) != 0u;
@@ -3420,9 +3523,9 @@ namespace Smash4Online::Detail
 						else if (!receivedItemMask &&
 						         itemMaskGraceDeadline == std::chrono::steady_clock::time_point::max())
 						{
-							// #174: Wait up to 1000ms for Host's S4IM 96-bit item switch mask before
+							// #174: Wait up to 2500ms for Host's S4IM 96-bit item switch mask before
 							// falling back so dropped S4IM datagrams recover cleanly over 50ms retransmits.
-							itemMaskGraceDeadline = now + std::chrono::milliseconds(1000);
+							itemMaskGraceDeadline = now + std::chrono::milliseconds(2500);
 						}
 						g_roomRules.teamAttack = (rrx.flags & 0x01u) != 0u;
 						g_roomRules.pauseNormal = (rrx.flags & 0x02u) != 0u;
@@ -3577,6 +3680,19 @@ namespace Smash4Online::Detail
 						mask[0], mask[1], mask[2]);
 				}
 			}
+			else if (n == static_cast<int>(sizeof(SetupKeyPacket)) &&
+			         std::memcmp(rxRaw, "S4SK", 4) == 0 && rxRaw[4] == 1u && rxRaw[5] < 8u)
+			{
+				// Peer already advanced to S4SK while we still await S4RM/S4IM/S4MP/S4MS:
+				// immediately pull by sending our S4MS back so peer echoes S4MS+S4MP+S4RM+S4IM!
+				sock.SendTo(&localPkt, sizeof(localPkt), fromEp);
+				if (hasLocalMiiPkt)
+					sock.SendTo(&localMiiPkt, sizeof(localMiiPkt), fromEp);
+				if (hasLocalRoomRulesPkt)
+					sock.SendTo(&localRoomRulesPkt, sizeof(localRoomRulesPkt), fromEp);
+				if (hasLocalItemMaskPkt)
+					sock.SendTo(&localItemMaskPkt, sizeof(localItemMaskPkt), fromEp);
+			}
 			else
 			{
 				sock.WaitReadable(20);
@@ -3617,16 +3733,6 @@ namespace Smash4Online::Detail
 		g_gcSlotMask.store(gcSlotMaskOut, std::memory_order_release);
 
 		// S4SK 16-byte setup-key pre-Frame-0 confirmation barrier (closes the socket BEFORE GekkoNet binds localPort).
-		struct alignas(8) SetupKeyPacket
-		{
-			char magic[4];    // "S4SK"
-			uint8_t version;  // 1
-			uint8_t slot;     // 0..7
-			uint8_t reserved[2];
-			uint64_t setupKey;
-		};
-		static_assert(sizeof(SetupKeyPacket) == 16);
-
 		const uint64_t localKey = ComputeMatchSetupKey(setup, gcSlotMaskOut);
 		SetupKeyPacket localSk{};
 		std::memcpy(localSk.magic, "S4SK", 4);
@@ -3643,8 +3749,9 @@ namespace Smash4Online::Detail
 		bool allSkComplete = false;
 		bool allSkSeen = false;
 		auto skAckDrainDeadline = std::chrono::steady_clock::time_point::max();
+		bool skKeyMismatch = false;
 		bool mismatch = !allPicksComplete;
-		const int skTimeoutMs = (ho.players.size() > 4u) ? 6000 : 3500;
+		const int skTimeoutMs = (ho.players.size() >= 3u) ? 6000 : 3500;
 		const auto skDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(skTimeoutMs);
 		auto nextSkSend = std::chrono::steady_clock::now();
 
@@ -3655,7 +3762,22 @@ namespace Smash4Online::Detail
 			if (now >= nextSkSend)
 			{
 				for (const auto& [rslot, ra] : remotes)
+				{
 					sock.SendTo(&localSk, sizeof(localSk), ra);
+					// While a remote peer has not yet reached S4SK (!skGot[rslot]), also keep
+					// pushing S4MS + S4MP + Host S4RM/S4IM so any dropped rules/Mii packet
+					// recovers in 1 RTT without waiting for a pull (#309).
+					if (rslot >= 0 && rslot < 8 && !skGot[rslot])
+					{
+						sock.SendTo(&localPkt, sizeof(localPkt), ra);
+						if (hasLocalMiiPkt)
+							sock.SendTo(&localMiiPkt, sizeof(localMiiPkt), ra);
+						if (hasLocalRoomRulesPkt)
+							sock.SendTo(&localRoomRulesPkt, sizeof(localRoomRulesPkt), ra);
+						if (hasLocalItemMaskPkt)
+							sock.SendTo(&localItemMaskPkt, sizeof(localItemMaskPkt), ra);
+					}
+				}
 				nextSkSend = now + std::chrono::milliseconds(50);
 			}
 
@@ -3678,7 +3800,7 @@ namespace Smash4Online::Detail
 			if (allSk && !allSkSeen)
 			{
 				allSkSeen = true;
-				skAckDrainDeadline = now + std::chrono::milliseconds(200);
+				skAckDrainDeadline = now + std::chrono::milliseconds(600);
 				for (const auto& [rslot, ra] : remotes)
 					sock.SendTo(&localSk, sizeof(localSk), ra);
 			}
@@ -3688,6 +3810,24 @@ namespace Smash4Online::Detail
 				for (int k = 0; k < 3; ++k)
 					for (const auto& [rslot, ra] : remotes)
 						sock.SendTo(&localSk, sizeof(localSk), ra);
+				{
+					std::lock_guard echoLk(g_s4skEchoMtx);
+					g_cachedConfirmedS4skEcho = {};
+					g_cachedConfirmedS4skEcho.valid = true;
+					g_cachedConfirmedS4skEcho.matchIdHash = preMatchIdHash;
+					g_cachedConfirmedS4skEcho.skPkt = localSk;
+					g_cachedConfirmedS4skEcho.hasBase = true;
+					g_cachedConfirmedS4skEcho.basePkt = localPkt;
+					g_cachedConfirmedS4skEcho.hasMii = hasLocalMiiPkt;
+					if (hasLocalMiiPkt)
+						g_cachedConfirmedS4skEcho.miiPkt = localMiiPkt;
+					g_cachedConfirmedS4skEcho.hasRoomRules = hasLocalRoomRulesPkt;
+					if (hasLocalRoomRulesPkt)
+						g_cachedConfirmedS4skEcho.roomRulesPkt = localRoomRulesPkt;
+					g_cachedConfirmedS4skEcho.hasItemMask = hasLocalItemMaskPkt;
+					if (hasLocalItemMaskPkt)
+						g_cachedConfirmedS4skEcho.itemMaskPkt = localItemMaskPkt;
+				}
 				cemuLog_log(LogType::Force, "[Smash4S4SK] Setup key matched: 0x{:016x} (acked={})",
 					static_cast<unsigned long long>(localKey), allAckedUs ? 1 : 0);
 				{
@@ -3799,6 +3939,7 @@ namespace Smash4Online::Detail
 								StateToString(g_state.load(std::memory_order_acquire)),
 								fields);
 						}
+						skKeyMismatch = true;
 						mismatch = true;
 						break;
 					}
@@ -3810,12 +3951,17 @@ namespace Smash4Online::Detail
 			}
 			else if (n == static_cast<int>(sizeof(PreMatchPacket)) && std::memcmp(rxBuf, "S4MS", 4) == 0 && (rxBuf[11] & 2u) == 0u)
 			{
-				// Peer is still awaiting our S4MS pick packet (e.g. packet loss or late relay ACK): echo immediately!
+				// Peer is still awaiting our S4MS/S4MP/S4RM/S4IM pre-match packets (e.g. dropped Host S4RM
+				// or late relay ACK): echo ALL authoritative pre-match packets immediately (#309)!
 				for (const auto& [rslot, ra] : remotes)
 				{
 					sock.SendTo(&localPkt, sizeof(localPkt), ra);
 					if (hasLocalMiiPkt)
 						sock.SendTo(&localMiiPkt, sizeof(localMiiPkt), ra);
+					if (hasLocalRoomRulesPkt)
+						sock.SendTo(&localRoomRulesPkt, sizeof(localRoomRulesPkt), ra);
+					if (hasLocalItemMaskPkt)
+						sock.SendTo(&localItemMaskPkt, sizeof(localItemMaskPkt), ra);
 				}
 			}
 			else
@@ -3826,8 +3972,11 @@ namespace Smash4Online::Detail
 
 		if (!remotes.empty() && (!allPicksComplete || !allSkComplete || mismatch))
 		{
-			cemuLog_log(LogType::Force, "[Smash4S4MS] Pre-match sync FAILED (allPicks={}, allSk={}, mismatch={}) - aborting match launch",
-				allPicksComplete ? 1 : 0, allSkComplete ? 1 : 0, mismatch ? 1 : 0);
+			ClearCachedConfirmedS4skEcho();
+			cemuLog_log(LogType::Force,
+				"[Smash4S4MS] Pre-match sync FAILED (allPicks={}, allSk={}, skMismatch={}, expectRm={}, gotRm={}) - aborting match launch",
+				allPicksComplete ? 1 : 0, allSkComplete ? 1 : 0, skKeyMismatch ? 1 : 0,
+				expectRoomRules ? 1 : 0, receivedRoomRules ? 1 : 0);
 			mismatch = true;
 		}
 
