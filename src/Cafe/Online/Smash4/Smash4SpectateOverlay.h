@@ -41,7 +41,11 @@ namespace Smash4SpectateOverlay
 
 	// Pure layout & copy helpers exposed for headless unit tests.
 	PillTextPlan BuildPillTextPlan(const Smash4Spectate::OverlaySnapshot& snap);
+	std::string BuildEndCountdownText(const Smash4Spectate::OverlaySnapshot& snap);
+	std::string BuildBusyWaitExplainerText(const Smash4Spectate::OverlaySnapshot& snap);
+	std::string BuildCatchupText(const Smash4Spectate::OverlaySnapshot& snap);
 	PillBounds ComputeTopRightPillBounds(const SafeRect& safe, float contentWidth, float pillHeight) noexcept;
+	PillBounds ComputeBottomCenterPillBounds(const SafeRect& safe, float contentWidth, float pillHeight) noexcept;
 
 	// Renders the live spectate peripheral pill for the current ImGui frame (no-op when inactive).
 	void RenderSpectateOverlay(const SafeRect& safe);

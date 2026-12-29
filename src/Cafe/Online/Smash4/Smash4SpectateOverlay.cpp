@@ -59,6 +59,41 @@ namespace Smash4SpectateOverlay
 		return plan;
 	}
 
+	std::string BuildEndCountdownText(const Smash4Spectate::OverlaySnapshot& snap)
+	{
+		if (!snap.endCountdownActive)
+			return {};
+		const uint32_t sec = std::clamp<uint32_t>(snap.endCountdownSecondsLeft, 1u, 5u);
+		char buf[96]{};
+		if (snap.endCountdownAutoPlay)
+			std::snprintf(buf, sizeof(buf), "Next game in %u s", sec);
+		else
+			std::snprintf(buf, sizeof(buf), "Closing in %u s - press any key to stay", sec);
+		return std::string(buf);
+	}
+
+	std::string BuildBusyWaitExplainerText(const Smash4Spectate::OverlaySnapshot& snap)
+	{
+		if (!snap.showBusyConnectionExplainer)
+			return {};
+		return "Waiting for data... The stream pauses while the players' connection is busy.";
+	}
+
+	std::string BuildCatchupText(const Smash4Spectate::OverlaySnapshot& snap)
+	{
+		if (!snap.catchingUp)
+			return {};
+		if (snap.catchupSlow)
+			return "Catching up slowly";
+		const uint32_t pct = std::min<uint32_t>(snap.catchupPercent, 99u);
+		char buf[96]{};
+		if (snap.catchupEtaSeconds > 0u)
+			std::snprintf(buf, sizeof(buf), "Catching up to live (%u%%) - about %u s", pct, snap.catchupEtaSeconds);
+		else
+			std::snprintf(buf, sizeof(buf), "Catching up to live (%u%%)", pct);
+		return std::string(buf);
+	}
+
 	PillBounds ComputeTopRightPillBounds(const SafeRect& safe, float contentWidth, float pillHeight) noexcept
 	{
 		const float sc = (std::isfinite(safe.scale) && safe.scale > 0.0f) ? std::clamp(safe.scale, 0.55f, 3.0f) : 1.0f;
@@ -73,6 +108,22 @@ namespace Smash4SpectateOverlay
 		b.x0 = std::round(b.x1 - w);
 		b.y0 = std::round(safe.y + topOffset);
 		b.y1 = std::round(b.y0 + h);
+		return b;
+	}
+
+	PillBounds ComputeBottomCenterPillBounds(const SafeRect& safe, float contentWidth, float pillHeight) noexcept
+	{
+		const float sc = (std::isfinite(safe.scale) && safe.scale > 0.0f) ? std::clamp(safe.scale, 0.55f, 3.0f) : 1.0f;
+		const float marginX = std::round(16.0f * sc);
+		const float bottomOffset = std::round(96.0f * sc);
+		const float maxW = std::max(120.0f, safe.w - 2.0f * marginX);
+		const float w = std::min(std::ceil(std::max(60.0f, contentWidth)), maxW);
+		const float h = std::ceil(std::max(24.0f, pillHeight));
+		PillBounds b{};
+		b.x0 = std::round(safe.x + (safe.w - w) * 0.5f);
+		b.x1 = std::round(b.x0 + w);
+		b.y1 = std::round(safe.y + safe.h - bottomOffset);
+		b.y0 = std::round(b.y1 - h);
 		return b;
 	}
 
@@ -218,6 +269,85 @@ namespace Smash4SpectateOverlay
 				Smash4Spectate::RequestExitSpectate();
 		}
 		ImGui::End();
+
+		// Secondary centered monochrome floating pill (5s cancellable end countdown, 15s busy explainer,
+		// or catch-up %/ETA with click-canvas-to-watch-here). Zero colored accent bars.
+		const std::string countdownText = BuildEndCountdownText(snap);
+		const std::string busyText = countdownText.empty() ? BuildBusyWaitExplainerText(snap) : std::string{};
+		const std::string catchupText = (countdownText.empty() && busyText.empty()) ? BuildCatchupText(snap) : std::string{};
+
+		if (!countdownText.empty())
+		{
+			// Any keyboard key press (outside text inputs) cancels the 5-second end countdown.
+			if (!ImGui::GetIO().WantTextInput)
+			{
+				for (int k = ImGuiKey_Tab; k <= ImGuiKey_KeypadEqual; ++k)
+				{
+					if (ImGui::IsKeyPressed(static_cast<ImGuiKey>(k), false))
+					{
+						Smash4Spectate::CancelEndCountdown();
+						break;
+					}
+				}
+			}
+			const char* cancelX = "X";
+			const float xBtnW = std::ceil(ImGui::CalcTextSize(cancelX).x) + 2.0f * exitBtnPadX;
+			const float msgW = std::ceil(ImGui::CalcTextSize(countdownText.c_str()).x);
+			const float centerW = 2.0f * padX + msgW + gap + xBtnW;
+			const PillBounds cb = ComputeBottomCenterPillBounds(safe, centerW, pillH);
+			ImGui::SetNextWindowPos(ImVec2(cb.x0, cb.y0), ImGuiCond_Always);
+			ImGui::SetNextWindowSize(ImVec2(cb.x1 - cb.x0, cb.y1 - cb.y0), ImGuiCond_Always);
+			if (ImGui::Begin("##4GlorySpectateEndCountdownPill", nullptr, kFlags))
+			{
+				const float frameH = ImGui::GetFrameHeight();
+				ImGui::AlignTextToFramePadding();
+				ImGui::TextUnformatted(countdownText.c_str());
+				ImGui::SameLine(0.0f, gap);
+				if (ImGui::Button(cancelX, ImVec2(xBtnW, frameH)))
+					Smash4Spectate::CancelEndCountdown();
+			}
+			ImGui::End();
+		}
+		else if (!busyText.empty())
+		{
+			const float msgW = std::ceil(ImGui::CalcTextSize(busyText.c_str()).x);
+			const float centerW = 2.0f * padX + msgW;
+			const PillBounds cb = ComputeBottomCenterPillBounds(safe, centerW, pillH);
+			ImGui::SetNextWindowPos(ImVec2(cb.x0, cb.y0), ImGuiCond_Always);
+			ImGui::SetNextWindowSize(ImVec2(cb.x1 - cb.x0, cb.y1 - cb.y0), ImGuiCond_Always);
+			if (ImGui::Begin("##4GlorySpectateBusyExplainerPill", nullptr, kFlags))
+			{
+				ImGui::AlignTextToFramePadding();
+				ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(218.0f / 255.0f, 222.0f / 255.0f, 232.0f / 255.0f, 1.0f));
+				ImGui::TextUnformatted(busyText.c_str());
+				ImGui::PopStyleColor();
+			}
+			ImGui::End();
+		}
+		else if (!catchupText.empty())
+		{
+			const char* clickHint = "Click to watch here";
+			const float msgW = std::ceil(ImGui::CalcTextSize(catchupText.c_str()).x);
+			const float hintW = std::ceil(ImGui::CalcTextSize(clickHint).x);
+			const float centerW = 2.0f * padX + msgW + gap + hintW;
+			const PillBounds cb = ComputeBottomCenterPillBounds(safe, centerW, pillH);
+			ImGui::SetNextWindowPos(ImVec2(cb.x0, cb.y0), ImGuiCond_Always);
+			ImGui::SetNextWindowSize(ImVec2(cb.x1 - cb.x0, cb.y1 - cb.y0), ImGuiCond_Always);
+			if (ImGui::Begin("##4GlorySpectateCatchupPill", nullptr, kFlags))
+			{
+				ImGui::AlignTextToFramePadding();
+				ImGui::TextUnformatted(catchupText.c_str());
+				ImGui::SameLine(0.0f, gap);
+				ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(180.0f / 255.0f, 188.0f / 255.0f, 204.0f / 255.0f, 1.0f));
+				ImGui::TextUnformatted(clickHint);
+				ImGui::PopStyleColor();
+			}
+			ImGui::End();
+
+			// Clicking anywhere on the game canvas (outside overlay/chat windows) drops catch-up to 1x right here.
+			if (!ImGui::GetIO().WantCaptureMouse && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+				Smash4Spectate::CancelCatchUpAndWatchHere();
+		}
 
 		ImGui::PopStyleVar(8);
 		ImGui::PopStyleColor(6);

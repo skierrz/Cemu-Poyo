@@ -1346,8 +1346,22 @@ namespace
 				if (picojson::parse(sv, stTxt).empty() && sv.is<picojson::object>())
 					CHECK(sv.get<picojson::object>().at("state").get<std::string>() != "close");
 			}
+			Smash4Spectate::SetTestClockMsForTest(10000u);
 			for (int i = 0; i < 220; ++i)
 				CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/true));
+			{
+				// Holds final frame during 5-second end countdown before emitting "close".
+				const auto ovEnd = Smash4Spectate::GetOverlaySnapshot();
+				CHECK(ovEnd.phase == Smash4Spectate::UiPillPhase::kEnded);
+				CHECK(ovEnd.endCountdownActive);
+				const std::string stTxt = ReadAllText(statusPath);
+				picojson::value sv;
+				CHECK(picojson::parse(sv, stTxt).empty() && sv.is<picojson::object>());
+				if (sv.is<picojson::object>())
+					CHECK(sv.get<picojson::object>().at("state").get<std::string>() == "ended");
+			}
+			Smash4Spectate::SetTestClockMsForTest(15000u);
+			CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/true));
 			{
 				const std::string stTxt = ReadAllText(statusPath);
 				picojson::value sv;
@@ -1356,6 +1370,7 @@ namespace
 					CHECK(sv.get<picojson::object>().at("state").get<std::string>() == "close");
 				CHECK(Smash4Spectate::GetOverlaySnapshot().phase == Smash4Spectate::UiPillPhase::kEnded);
 			}
+			Smash4Spectate::SetTestClockMsForTest(std::nullopt);
 			Smash4Spectate::Shutdown();
 		}
 
@@ -1386,14 +1401,19 @@ namespace
 			CHECK(launched);
 			Smash4Spectate::OnMatchSimStarted();
 			CHECK(Smash4Spectate::GetActiveStepFrameIndex() == 0);
+			Smash4Spectate::SetTestClockMsForTest(20000u);
 			for (int i = 0; i < 65; ++i)
 				CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/true));
 			CHECK(Smash4Spectate::GetActiveStepFrameIndex() == 59);
+			CHECK(Smash4Spectate::GetOverlaySnapshot().endCountdownActive);
+			Smash4Spectate::SetTestClockMsForTest(25000u);
+			CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/true));
 			const std::string stTxt = ReadAllText(statusPath);
 			picojson::value sv;
 			CHECK(picojson::parse(sv, stTxt).empty() && sv.is<picojson::object>());
 			if (sv.is<picojson::object>())
 				CHECK(sv.get<picojson::object>().at("state").get<std::string>() == "close");
+			Smash4Spectate::SetTestClockMsForTest(std::nullopt);
 			Smash4Spectate::Shutdown();
 		}
 
@@ -2196,6 +2216,11 @@ namespace
 			}
 
 			// BaseSnapshot is now ready and missing_1.sm4live was tailed (!is_header_armed, ahead==0):
+			// Enters 5s end countdown ("ended") and emits "close" cleanly once 5s elapses!
+			Smash4Spectate::SetTestClockMsForTest(30000u);
+			CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/false));
+			CHECK(Smash4Spectate::GetOverlaySnapshot().endCountdownActive);
+			Smash4Spectate::SetTestClockMsForTest(35000u);
 			CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/false));
 			{
 				picojson::value sv;
@@ -2204,6 +2229,7 @@ namespace
 					CHECK(sv.get<picojson::object>().at("state").get<std::string>() == "close");
 				CHECK(Smash4Spectate::GetOverlaySnapshot().phase == Smash4Spectate::UiPillPhase::kEnded);
 			}
+			Smash4Spectate::SetTestClockMsForTest(std::nullopt);
 			Smash4Spectate::Shutdown();
 		}
 
@@ -2288,17 +2314,22 @@ namespace
 					CHECK(sv.get<picojson::object>().at("state").get<std::string>() == "playing");
 			}
 
-			// Drain remaining frames -> ends cleanly with "close" and kEnded!
+			// Drain remaining frames -> holds final frame for 5s countdown, then emits "close" and kEnded!
+			Smash4Spectate::SetTestClockMsForTest(40000u);
 			for (int i = 0; i < 25; ++i)
 				CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/true));
 			CHECK(Smash4Spectate::GetActiveStepFrameIndex() == 29);
 			CHECK(Smash4Spectate::GetOverlaySnapshot().phase == Smash4Spectate::UiPillPhase::kEnded);
+			CHECK(Smash4Spectate::GetOverlaySnapshot().endCountdownActive);
+			Smash4Spectate::SetTestClockMsForTest(45000u);
+			CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/true));
 			{
 				picojson::value sv;
 				CHECK(picojson::parse(sv, ReadAllText(statusPath)).empty() && sv.is<picojson::object>());
 				if (sv.is<picojson::object>())
 					CHECK(sv.get<picojson::object>().at("state").get<std::string>() == "close");
 			}
+			Smash4Spectate::SetTestClockMsForTest(std::nullopt);
 			Smash4Spectate::Shutdown();
 		}
 
@@ -3167,6 +3198,224 @@ namespace
 		fs::remove_all(tmpDir, ec);
 #endif
 	}
+
+	void TestEndCountdownBusyExplainerAndCatchupUx()
+	{
+		std::cout << "[Test] 0.3.28 Spectate UX: 5s cancellable end countdown, 15s busy-connection explainer, catch-up %/ETA/slow/click-to-watch\n";
+
+		// 1. Pure 5-second cancellable end countdown state machine + overlay copy.
+		{
+			Smash4Spectate::EndCountdownState cd{};
+			CHECK(!Smash4Spectate::AdvanceEndCountdown(cd, /*eligible=*/true, /*autoPlay=*/false, 1000u));
+			CHECK(cd.active);
+			CHECK(cd.secondsLeft == 5u);
+
+			Smash4Spectate::OverlaySnapshot snap{};
+			snap.endCountdownActive = cd.active;
+			snap.endCountdownAutoPlay = cd.autoPlay;
+			snap.endCountdownSecondsLeft = cd.secondsLeft;
+			CHECK(Smash4SpectateOverlay::BuildEndCountdownText(snap) == "Closing in 5 s - press any key to stay");
+
+			CHECK(!Smash4Spectate::AdvanceEndCountdown(cd, /*eligible=*/true, /*autoPlay=*/false, 3100u));
+			CHECK(cd.active);
+			CHECK(cd.secondsLeft == 3u);
+			snap.endCountdownSecondsLeft = cd.secondsLeft;
+			CHECK(Smash4SpectateOverlay::BuildEndCountdownText(snap) == "Closing in 3 s - press any key to stay");
+
+			CHECK(Smash4Spectate::AdvanceEndCountdown(cd, /*eligible=*/true, /*autoPlay=*/false, 6000u));
+			CHECK(!cd.active);
+			CHECK(cd.expired);
+
+			// Auto-play variant + cancellation keeps ended frame held indefinitely.
+			Smash4Spectate::EndCountdownState ap{};
+			CHECK(!Smash4Spectate::AdvanceEndCountdown(ap, /*eligible=*/true, /*autoPlay=*/true, 2000u));
+			snap.endCountdownActive = ap.active;
+			snap.endCountdownAutoPlay = ap.autoPlay;
+			snap.endCountdownSecondsLeft = ap.secondsLeft;
+			CHECK(Smash4SpectateOverlay::BuildEndCountdownText(snap) == "Next game in 5 s");
+
+			Smash4Spectate::CancelEndCountdownState(ap);
+			CHECK(!ap.active);
+			CHECK(ap.cancelled);
+			CHECK(!Smash4Spectate::AdvanceEndCountdown(ap, /*eligible=*/true, /*autoPlay=*/true, 99999u));
+			CHECK(!ap.expired);
+
+			// ComputeSpectateStatusState respects holdEndedFrame.
+			Smash4Spectate::SpectateStatusInputs stIn{};
+			stIn.matchLaunchedForCurrentFile = true;
+			stIn.clientPhase = smash4_online::SpectatePlaybackPhase::kGameEnded;
+			stIn.streamOver = true;
+			stIn.closeOnEnd = true;
+			stIn.holdEndedFrame = true;
+			CHECK(std::string(Smash4Spectate::ComputeSpectateStatusState(stIn)) == "ended");
+			stIn.holdEndedFrame = false;
+			CHECK(std::string(Smash4Spectate::ComputeSpectateStatusState(stIn)) == "close");
+		}
+
+		// 2. Pure 15-second busy-connection explainer state machine + overlay copy.
+		{
+			Smash4Spectate::WaitingExplainerState we{};
+			Smash4Spectate::UpdateWaitingExplainer(we, /*isWaitingForData=*/true, 1000u);
+			CHECK(we.waiting);
+			CHECK(!we.showBusyExplainer);
+			Smash4Spectate::UpdateWaitingExplainer(we, /*isWaitingForData=*/true, 15999u);
+			CHECK(!we.showBusyExplainer);
+			Smash4Spectate::UpdateWaitingExplainer(we, /*isWaitingForData=*/true, 16000u);
+			CHECK(we.showBusyExplainer);
+			CHECK(we.waitingSeconds == 15u);
+
+			Smash4Spectate::OverlaySnapshot snap{};
+			snap.showBusyConnectionExplainer = true;
+			CHECK(Smash4SpectateOverlay::BuildBusyWaitExplainerText(snap) ==
+			      "Waiting for data... The stream pauses while the players' connection is busy.");
+
+			// Resuming playback clears the explainer immediately.
+			Smash4Spectate::UpdateWaitingExplainer(we, /*isWaitingForData=*/false, 17000u);
+			CHECK(!we.waiting);
+			CHECK(!we.showBusyExplainer);
+		}
+
+		// 3. Pure catch-up % + ETA + <1.5x slow warning + overlay copy.
+		{
+			Smash4Spectate::CatchupProgressState cp{};
+			// Start at frame 0 with live edge at 1380 (target buffer 180 -> 1200 frames to catch up).
+			Smash4Spectate::UpdateCatchupProgress(cp, true, 0u, 1380u, 180u, false, 1000u);
+			CHECK(cp.active);
+			CHECK(cp.percent == 0u);
+			CHECK(!cp.slow);
+
+			// Advance 180 frames in 1000 ms -> 3.0x speed (net 2.0x live gain) -> ETA > 0, not slow.
+			Smash4Spectate::UpdateCatchupProgress(cp, true, 180u, 1440u, 180u, false, 2000u);
+			CHECK(cp.percent > 0u && cp.percent < 99u);
+			CHECK(!cp.slow);
+			CHECK(cp.etaSeconds > 0u);
+
+			Smash4Spectate::OverlaySnapshot snap{};
+			snap.catchingUp = true;
+			snap.catchupPercent = 42u;
+			snap.catchupEtaSeconds = 12u;
+			snap.catchupSlow = false;
+			CHECK(Smash4SpectateOverlay::BuildCatchupText(snap) == "Catching up to live (42%) - about 12 s");
+
+			// Slow PC: 72 frames in 1000 ms = 1.2x (< 1.5x threshold) -> slow warning!
+			Smash4Spectate::CatchupProgressState slowCp{};
+			Smash4Spectate::UpdateCatchupProgress(slowCp, true, 0u, 1380u, 180u, false, 1000u);
+			Smash4Spectate::UpdateCatchupProgress(slowCp, true, 72u, 1440u, 180u, false, 2000u);
+			CHECK(slowCp.slow);
+			snap.catchupSlow = true;
+			CHECK(Smash4SpectateOverlay::BuildCatchupText(snap) == "Catching up slowly");
+		}
+
+		// 4. End-to-end Smash4Spectate integration: cancel countdown, 15s busy explainer, click-to-watch-here.
+		{
+			const fs::path tmpDir = fs::temp_directory_path() / "cemu_spectate_0328_ux_test";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+
+			const fs::path commPath = tmpDir / "ux_comm.json";
+			const fs::path statusPath = tmpDir / "ux_comm.json.status.json";
+			const fs::path g1Path = tmpDir / "ux_game1.sm4live";
+
+			// Empty file initially (live stream waiting for data).
+			{
+				picojson::object root;
+				root["mode"] = picojson::value("mirror");
+				root["commandId"] = picojson::value("cmd-ux-1");
+				root["streamOver"] = picojson::value(false);
+				root["closeOnEnd"] = picojson::value(true);
+				picojson::array q;
+				picojson::object q0;
+				q0["path"] = picojson::value(g1Path.string());
+				q0["cut"] = picojson::value(false);
+				q.emplace_back(std::move(q0));
+				root["queue"] = picojson::value(std::move(q));
+				WriteAllText(commPath, picojson::value(root).serialize());
+			}
+
+			Smash4Spectate::SetTestClockMsForTest(100000u);
+			Smash4Spectate::InitWithCommPathForTest(commPath);
+			CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/false));
+			CHECK(!Smash4Spectate::GetOverlaySnapshot().showBusyConnectionExplainer);
+
+			// 14s waiting -> still silent; 15s waiting -> busy-connection explainer appears!
+			Smash4Spectate::SetTestClockMsForTest(114000u);
+			CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/false));
+			CHECK(!Smash4Spectate::GetOverlaySnapshot().showBusyConnectionExplainer);
+
+			Smash4Spectate::SetTestClockMsForTest(115000u);
+			CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/false));
+			CHECK(Smash4Spectate::GetOverlaySnapshot().showBusyConnectionExplainer);
+
+			// Now stream delivers 600 frames (>6s ahead -> triggers catch-up).
+			WriteAllBytes(g1Path, BuildSm4LiveBytes(4196250900u, 1u, 600u, /*includeEnd=*/false, 0xABCDEF0123456789ULL));
+			Smash4Spectate::SetTestClockMsForTest(116000u);
+			bool launched = false;
+			CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/false, &launched));
+			CHECK(launched);
+			Smash4Spectate::OnMatchSimStarted();
+			CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/true));
+			{
+				const auto ov = Smash4Spectate::GetOverlaySnapshot();
+				CHECK(!ov.showBusyConnectionExplainer);
+				CHECK(ov.catchingUp);
+			}
+
+			// Clicking canvas drops to 1x right here (`CancelCatchUpAndWatchHere`).
+			Smash4Spectate::CancelCatchUpAndWatchHere();
+			CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/true));
+			{
+				const auto ov = Smash4Spectate::GetOverlaySnapshot();
+				CHECK(!ov.catchingUp);
+				CHECK(ov.userDroppedCatchUp);
+				CHECK(ov.presentStride == 1u);
+				CHECK(!ov.muteAudio);
+				const auto pill = Smash4SpectateOverlay::BuildPillTextPlan(ov);
+				CHECK(pill.clickableGoLive);
+			}
+
+			// Clicking GO LIVE re-enables catch-up!
+			Smash4Spectate::RequestCatchUpToLive();
+			CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/true));
+			CHECK(Smash4Spectate::GetOverlaySnapshot().catchingUp);
+
+			// End stream + mark cut=true and finish frames -> 5s countdown starts, then CancelEndCountdown holds "ended"!
+			{
+				picojson::object root;
+				root["mode"] = picojson::value("mirror");
+				root["commandId"] = picojson::value("cmd-ux-1");
+				root["streamOver"] = picojson::value(true);
+				root["closeOnEnd"] = picojson::value(true);
+				picojson::array q;
+				picojson::object q0;
+				q0["path"] = picojson::value(g1Path.string());
+				q0["cut"] = picojson::value(true);
+				q.emplace_back(std::move(q0));
+				root["queue"] = picojson::value(std::move(q));
+				WriteAllText(commPath, picojson::value(root).serialize());
+			}
+			Smash4Spectate::SetTestClockMsForTest(120000u);
+			for (int i = 0; i < 610; ++i)
+				CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/true));
+			CHECK(Smash4Spectate::GetOverlaySnapshot().endCountdownActive);
+
+			// Cancel countdown (simulating keypress or clicking X) -> stays "ended" even 10s later!
+			Smash4Spectate::CancelEndCountdown();
+			CHECK(!Smash4Spectate::GetOverlaySnapshot().endCountdownActive);
+			Smash4Spectate::SetTestClockMsForTest(130000u);
+			CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/true));
+			{
+				picojson::value sv;
+				CHECK(picojson::parse(sv, ReadAllText(statusPath)).empty() && sv.is<picojson::object>());
+				if (sv.is<picojson::object>())
+					CHECK(sv.get<picojson::object>().at("state").get<std::string>() == "ended");
+			}
+
+			Smash4Spectate::SetTestClockMsForTest(std::nullopt);
+			Smash4Spectate::Shutdown();
+			fs::remove_all(tmpDir, ec);
+		}
+	}
 } // namespace
 
 int main()
@@ -3185,6 +3434,7 @@ int main()
 	TestP1EmptyCutPostBaseSnapshotAndP2ShortCutPill();
 	TestP1PostSetCloseAndSwitchPreserveQueuedStop();
 	TestP1SameStreamGame2OfferFifoBehindGame1Drain();
+	TestEndCountdownBusyExplainerAndCatchupUx();
 
 #if defined(_WIN32)
 	::WSACleanup();
