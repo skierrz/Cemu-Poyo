@@ -3,6 +3,7 @@
 #include "Cafe/Online/Smash4/Smash4Online.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
+#include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
 #endif
 #include "Cafe/Rollback/Rollback.h"
 
@@ -316,6 +317,15 @@ MainWindow::MainWindow()
 	CafeSystem::SetImplementation(this);
 #if defined(ENABLE_4GLORY_PLUGIN)
 	ForGloryOnline::CoreBackend::RegisterCleanCloseCallback([]() { MainWindow::RequestAppClose(); });
+	ForGloryOnline::CoreBackend::RegisterGcAdapterPollStatsProvider([]() {
+		ForGloryOnline::CoreBackend::GcAdapterPollStatsSnapshot snap{};
+		snap.available = true;
+		const auto stats = nsyshid::GameCubeAdapterDevice::GetPhysicalAdapterPollStats(0u);
+		snap.connected = stats.connected;
+		snap.pollRateHz = stats.pollRateHz;
+		snap.reducedRate = stats.reducedRate;
+		return snap;
+	});
 #endif
 
 	RecreateMenu();
@@ -399,6 +409,7 @@ MainWindow::~MainWindow()
 {
 #if defined(ENABLE_4GLORY_PLUGIN)
 	ForGloryOnline::CoreBackend::RegisterCleanCloseCallback(nullptr);
+	ForGloryOnline::CoreBackend::RegisterGcAdapterPollStatsProvider(nullptr);
 #endif
 	if (m_padView)
 	{

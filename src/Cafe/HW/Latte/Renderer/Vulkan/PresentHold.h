@@ -30,12 +30,14 @@ struct PresentHoldPolicy {
 class PresentHold {
 public:
     static constexpr size_t kWindowSize = 120;
-    static constexpr int64_t kStallRejectNs = 16683333LL;       // 16.683 ms (1001/60000 s)
-    static constexpr int64_t kMaxHoldNs = 8000000LL;            // 8.0 ms max added hold cap
+    static constexpr size_t kMinSamples = 20;                   // BrawlOnline HOLD_MIN_SAMPLES (no warmup over-hold)
+    static constexpr int64_t kStallRejectNs = 16683333LL;       // 16.683 ms (1001/60000 s = 1 NTSC field)
+    static constexpr int64_t kMaxRecordedArrivalNs = 250000000LL; // 250 ms upper sanity bound for stall ring entries
+    static constexpr int64_t kMaxHoldNs = 8000000LL;            // 8.0 ms hard added hold cap (BrawlOnline HOLD_MAX_MS)
     static constexpr int64_t kBalancedHoldNs = 4000000LL;       // 4.0 ms balanced preset
     static constexpr int64_t kOnlineMaxHoldNs = kMaxHoldNs;
     static constexpr int64_t kOfflineVrrMaxHoldNs = 2500000LL;  // 2.5 ms offline VRR cap
-    static constexpr int64_t kSlackReserveNs = 1000000LL;       // 1.0 ms safety reserve before frame budget
+    static constexpr int64_t kSlackReserveNs = 1000000LL;       // 1.0 ms safety reserve before 60 Hz vblank budget
     static constexpr int64_t kMaxAdaptiveDeadlineNs = kStallRejectNs - kSlackReserveNs; // 15.683 ms
     static constexpr uint32_t kMinBacklogPauseFrames = 30u;     // anti-thrash pause after backlogged present
     static constexpr uint32_t kMaxBacklogPauseFrames = 120u;
@@ -139,16 +141,21 @@ public:
     void reset() noexcept {
         count_ = 0;
         cursor_ = 0;
+        kept_count_ = 0;
         target_hold_ns_ = 0;
         adaptive_deadline_offset_ns_ = 0;
         median_render_ns_ = 0;
+        p95_render_ns_ = 0;
         backlog_pause_remaining_ = 0u;
         backlog_pause_window_ = kMinBacklogPauseFrames;
         clean_frames_after_pause_ = 0u;
     }
 
+    // Records a paced frame's arrival after its scheduled due time into the 120-frame rolling ring.
+    // Stall frames (>= median + 16.683 ms) are filtered out in recompute_target() (BrawlOnline #314)
+    // so a transient hitch never pins the adaptive hold to 8 ms.
     bool record_render_duration(int64_t duration_ns, bool is_hidden_resim = false) noexcept {
-        if (is_hidden_resim || duration_ns < 0 || duration_ns > kStallRejectNs) return false;
+        if (is_hidden_resim || duration_ns < 0 || duration_ns > kMaxRecordedArrivalNs) return false;
         window_[cursor_ % kWindowSize] = duration_ns;
         ++cursor_;
         if (count_ < kWindowSize) ++count_;
@@ -159,7 +166,10 @@ public:
     int64_t target_hold_ns() const noexcept { return online_ ? target_hold_ns_ : 0; }
     int64_t adaptive_deadline_offset_ns() const noexcept { return online_ ? adaptive_deadline_offset_ns_ : 0; }
     int64_t median_render_ns() const noexcept { return median_render_ns_; }
+    int64_t p95_render_ns() const noexcept { return p95_render_ns_; }
     size_t sample_count() const noexcept { return count_; }
+    size_t kept_sample_count() const noexcept { return kept_count_; }
+    bool is_warmed_up() const noexcept { return kept_count_ >= kMinSamples; }
 
     int64_t hold_deadline(int64_t frame_start_ns) const noexcept {
         if (!online_) return frame_start_ns;
@@ -178,7 +188,24 @@ public:
     static int64_t clamp_hold_to_slack_ns(int64_t desired_sleep_ns, int64_t max_hold_ns,
                                           int64_t cpu_slack_ns) noexcept {
         if (desired_sleep_ns <= 0 || max_hold_ns <= 0 || cpu_slack_ns <= 0) return 0;
-        return std::min({desired_sleep_ns, max_hold_ns, cpu_slack_ns});
+        const int64_t hard_cap = std::min<int64_t>(max_hold_ns, kMaxHoldNs);
+        return std::min({desired_sleep_ns, hard_cap, cpu_slack_ns});
+    }
+
+    // BrawlOnline PresentStats::PresentHoldUntil equivalent:
+    // Computes the safe additional sleep duration (in ns) for a frame arriving at `now_ns`
+    // after `frame_due_ns`, clamped strictly to <= min(cap_ns, 8 ms) AND available budget slack
+    // so low-spec GPUs (e.g. Intel Iris) automatically back off to 0 ms and never miss 60 Hz vblank.
+    int64_t compute_present_hold_sleep_ns(int64_t frame_due_ns,
+                                          int64_t now_ns,
+                                          int64_t smoothed_deadline_offset_ns,
+                                          int64_t cap_ns,
+                                          int64_t frame_budget_ns = kStallRejectNs) const noexcept {
+        if (!online_ || cap_ns <= 0 || !is_warmed_up() || frame_due_ns <= 0) return 0;
+        const int64_t elapsed_ns = now_ns - frame_due_ns;
+        const int64_t desired_sleep_ns = (frame_due_ns + smoothed_deadline_offset_ns) - now_ns;
+        const int64_t slack_ns = available_cpu_slack_ns(elapsed_ns, frame_budget_ns);
+        return clamp_hold_to_slack_ns(desired_sleep_ns, cap_ns, slack_ns);
     }
 
     static bool should_skip_backlogged(size_t queue_depth) noexcept { return queue_depth > 1; }
@@ -209,27 +236,49 @@ public:
 private:
     void recompute_target() noexcept {
         if (count_ == 0) {
+            kept_count_ = 0;
             target_hold_ns_ = 0;
             adaptive_deadline_offset_ns_ = 0;
             median_render_ns_ = 0;
+            p95_render_ns_ = 0;
             return;
         }
         std::array<int64_t, kWindowSize> sorted{};
         std::copy_n(window_.data(), count_, sorted.data());
         std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(count_));
         median_render_ns_ = sorted[count_ / 2u];
+
+        // BrawlOnline #314 stall exclusion: discard arrivals >= median + 1 field (16.683 ms)
+        // before computing the 95th percentile so transient hitches never pin holds to 8 ms.
+        const int64_t stall_line_ns = median_render_ns_ + kStallRejectNs;
+        std::array<int64_t, kWindowSize> kept{};
+        size_t m = 0;
+        for (size_t i = 0; i < count_; ++i) {
+            if (window_[i] < stall_line_ns) {
+                kept[m++] = window_[i];
+            }
+        }
+        kept_count_ = m;
+        if (m < kMinSamples) {
+            p95_render_ns_ = 0;
+            target_hold_ns_ = 0;
+            adaptive_deadline_offset_ns_ = 0;
+            return;
+        }
+        std::sort(kept.begin(), kept.begin() + static_cast<std::ptrdiff_t>(m));
+        const size_t p95_idx = static_cast<size_t>(0.95 * static_cast<double>(m - 1u));
+        p95_render_ns_ = kept[std::min(p95_idx, m - 1u)];
+
         if (!online_ || max_hold_ns_ <= 0) {
             target_hold_ns_ = 0;
             adaptive_deadline_offset_ns_ = 0;
             return;
         }
-        const size_t rank = (count_ * 99 + 99) / 100;
-        const size_t p99_idx = rank > 0 ? std::min(count_ - 1, rank - 1) : 0;
-        const int64_t raw_p99 = sorted[p99_idx];
-        target_hold_ns_ = std::clamp<int64_t>(raw_p99, 0, max_hold_ns_);
+        const int64_t eff_cap_ns = std::min<int64_t>(max_hold_ns_, kMaxHoldNs);
+        target_hold_ns_ = std::clamp<int64_t>(p95_render_ns_, 0, eff_cap_ns);
         const int64_t max_from_median =
-            std::min<int64_t>(kMaxAdaptiveDeadlineNs, median_render_ns_ + max_hold_ns_);
-        adaptive_deadline_offset_ns_ = std::clamp<int64_t>(raw_p99, 0, max_from_median);
+            std::min<int64_t>(kMaxAdaptiveDeadlineNs, median_render_ns_ + eff_cap_ns);
+        adaptive_deadline_offset_ns_ = std::clamp<int64_t>(p95_render_ns_, 0, max_from_median);
     }
 
     bool online_ = false;
@@ -237,9 +286,11 @@ private:
     std::array<int64_t, kWindowSize> window_{};
     size_t count_ = 0;
     size_t cursor_ = 0;
+    size_t kept_count_ = 0;
     int64_t target_hold_ns_ = 0;
     int64_t adaptive_deadline_offset_ns_ = 0;
     int64_t median_render_ns_ = 0;
+    int64_t p95_render_ns_ = 0;
     uint32_t backlog_pause_remaining_ = 0u;
     uint32_t backlog_pause_window_ = kMinBacklogPauseFrames;
     uint32_t clean_frames_after_pause_ = 0u;

@@ -1,0 +1,631 @@
+#include "Cafe/HW/Latte/Renderer/Vulkan/PresentHold.h"
+#include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+#include "Cafe/Online/ForGlory/EarlySuggestRules.h"
+#include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
+#include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
+#include "Cafe/OS/libs/nsyshid/GcNeutralRecalibrator.h"
+#include "wiiunet/smash4/hpad_policy.h"
+
+#include <picojson.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <string>
+#include <thread>
+
+namespace
+{
+	int g_failures = 0;
+
+	void Check(bool cond, const char* expr, int line)
+	{
+		if (!cond)
+		{
+			std::fprintf(stderr, "[FAIL] line %d: %s\n", line, expr);
+			++g_failures;
+		}
+	}
+
+#define UX_CHECK(expr) Check((expr), #expr, __LINE__)
+
+	void RecenterLikeGameCubeAdapter(GameCube::PadStatus& raw, const GameCube::PadStatus& orig) noexcept
+	{
+		auto recenterStick = [](uint8_t val, uint8_t org) noexcept -> uint8_t {
+			return static_cast<uint8_t>(std::clamp(128 + static_cast<int>(val) - static_cast<int>(org), 0, 255));
+		};
+		auto recenterTrig = [](uint8_t val, uint8_t org) noexcept -> uint8_t {
+			return static_cast<uint8_t>(std::clamp(static_cast<int>(val) - static_cast<int>(org), 0, 255));
+		};
+		raw.stickX = recenterStick(raw.stickX, orig.stickX);
+		raw.stickY = recenterStick(raw.stickY, orig.stickY);
+		raw.cStickX = recenterStick(raw.cStickX, orig.cStickX);
+		raw.cStickY = recenterStick(raw.cStickY, orig.cStickY);
+		raw.triggerL = recenterTrig(raw.triggerL, orig.triggerL);
+		raw.triggerR = recenterTrig(raw.triggerR, orig.triggerR);
+	}
+
+	// =========================================================================
+	// 1. G2.1-safe X+Y+Start (3.0s) Neutral Recalibration
+	// =========================================================================
+	void TestGcNeutralRecalibration()
+	{
+		// Exact bitmask parity between raw WUP-028 GameCube::ButtonBits and Smash 4 HPAD bits.
+		UX_CHECK(nsyshid::kGcRecalibrateComboMask == 0x010Cu);
+		UX_CHECK(nsyshid::kGcRecalibrateComboMask ==
+		         static_cast<uint16_t>(wiiunet::smash4::kBtnX | wiiunet::smash4::kBtnY | wiiunet::smash4::kBtnStart));
+
+		nsyshid::GcNeutralRecalibrator<8> recal;
+
+		// Poisoned connect-time origin (e.g. stick bumped during connect) vs true resting hardware pad.
+		GameCube::PadStatus provOrig = GameCube::PadStatus::Neutral();
+		provOrig.stickX = 144u;
+		provOrig.stickY = 114u;
+		provOrig.cStickX = 120u;
+		provOrig.cStickY = 136u;
+		provOrig.triggerL = 4u;
+		provOrig.triggerR = 2u;
+
+		GameCube::PadStatus restingRaw = GameCube::PadStatus::Neutral();
+		restingRaw.stickX = 132u;
+		restingRaw.stickY = 124u;
+		restingRaw.cStickX = 126u;
+		restingRaw.cStickY = 130u;
+		restingRaw.triggerL = 18u;
+		restingRaw.triggerR = 22u;
+
+		// Before recalibration, poisoned origin shifts resting stick off center.
+		{
+			GameCube::PadStatus effOrig{};
+			bool trig = false;
+			recal.ObserveAndResolveOrigin(0u, restingRaw, provOrig, 1'000'000'000LL, effOrig, trig);
+			UX_CHECK(!trig);
+			UX_CHECK(!recal.HasCalibratedOrigin(0u));
+			GameCube::PadStatus recentered = restingRaw;
+			RecenterLikeGameCubeAdapter(recentered, effOrig);
+			UX_CHECK(recentered.stickX == 116u && recentered.stickY == 138u);
+		}
+
+		// False-trigger rejection: partial combos (X+Y, X+Start, Y+Start, A+B+Start) NEVER trigger.
+		const uint16_t badCombos[] = {
+			static_cast<uint16_t>(GameCube::BTN_X | GameCube::BTN_Y),
+			static_cast<uint16_t>(GameCube::BTN_X | GameCube::BTN_START),
+			static_cast<uint16_t>(GameCube::BTN_Y | GameCube::BTN_START),
+			static_cast<uint16_t>(GameCube::BTN_A | GameCube::BTN_B | GameCube::BTN_START),
+		};
+		int64_t t = 2'000'000'000LL;
+		for (uint16_t mask : badCombos)
+		{
+			GameCube::PadStatus p = restingRaw;
+			p.buttons = mask;
+			for (int f = 0; f < 220; ++f)
+			{
+				t += 16'666'667LL;
+				GameCube::PadStatus effOrig{};
+				bool trig = false;
+				recal.ObserveAndResolveOrigin(0u, p, provOrig, t, effOrig, trig);
+				UX_CHECK(!trig);
+			}
+		}
+		UX_CHECK(!recal.HasCalibratedOrigin(0u));
+
+		// False-trigger rejection: hold for 2.99s (< 3.0s) then release X -> must NOT trigger.
+		{
+			GameCube::PadStatus combo = restingRaw;
+			combo.buttons = nsyshid::kGcRecalibrateComboMask;
+			const int64_t startT = t + 1'000'000LL;
+			for (int ms = 0; ms <= 2990; ms += 10)
+			{
+				GameCube::PadStatus effOrig{};
+				bool trig = false;
+				recal.ObserveAndResolveOrigin(0u, combo, provOrig, startT + static_cast<int64_t>(ms) * 1'000'000LL, effOrig, trig);
+				UX_CHECK(!trig);
+			}
+			// Release X at 2.995s -> resets hold timer.
+			GameCube::PadStatus partial = restingRaw;
+			partial.buttons = static_cast<uint16_t>(GameCube::BTN_Y | GameCube::BTN_START);
+			GameCube::PadStatus effOrig{};
+			bool trig = false;
+			recal.ObserveAndResolveOrigin(0u, partial, provOrig, startT + 2'995'000'000LL, effOrig, trig);
+			UX_CHECK(!trig);
+			// Re-hold for 2.0s -> still must NOT trigger!
+			for (int ms = 0; ms <= 2000; ms += 10)
+			{
+				recal.ObserveAndResolveOrigin(0u, combo, provOrig, startT + 3'000'000'000LL + static_cast<int64_t>(ms) * 1'000'000LL, effOrig, trig);
+				UX_CHECK(!trig);
+			}
+			UX_CHECK(!recal.HasCalibratedOrigin(0u));
+			t = startT + 5'100'000'000LL;
+			// Release before next test
+			recal.ObserveAndResolveOrigin(0u, restingRaw, provOrig, t, effOrig, trig);
+		}
+
+		// Positive drift correction: continuous 3.0s hold at 1000 Hz (1 ms steps) triggers ONCE at 3.000s.
+		{
+			GameCube::PadStatus combo = restingRaw;
+			combo.buttons = nsyshid::kGcRecalibrateComboMask;
+			const int64_t startT = t + 20'000'000LL;
+			int triggerCount = 0;
+			int triggerMs = -1;
+			for (int ms = 0; ms <= 4000; ++ms)
+			{
+				GameCube::PadStatus effOrig{};
+				bool trig = false;
+				recal.ObserveAndResolveOrigin(0u, combo, provOrig, startT + static_cast<int64_t>(ms) * 1'000'000LL, effOrig, trig);
+				if (trig)
+				{
+					++triggerCount;
+					triggerMs = ms;
+				}
+			}
+			UX_CHECK(triggerCount == 1);
+			UX_CHECK(triggerMs == 3000);
+			UX_CHECK(recal.HasCalibratedOrigin(0u));
+
+			// Now resting hardware pad recenters to EXACT neutral (128,128,128,128,0,0)!
+			GameCube::PadStatus effOrig{};
+			bool trig = false;
+			recal.ObserveAndResolveOrigin(0u, restingRaw, provOrig, startT + 4'010'000'000LL, effOrig, trig);
+			UX_CHECK(!trig);
+			GameCube::PadStatus recentered = restingRaw;
+			RecenterLikeGameCubeAdapter(recentered, effOrig);
+			UX_CHECK(recentered.stickX == 128u);
+			UX_CHECK(recentered.stickY == 128u);
+			UX_CHECK(recentered.cStickX == 128u);
+			UX_CHECK(recentered.cStickY == 128u);
+			UX_CHECK(recentered.triggerL == 0u);
+			UX_CHECK(recentered.triggerR == 0u);
+			t = startT + 4'020'000'000LL;
+		}
+
+		// Port isolation: ports 1..7 remain completely unaffected by Port 0 recalibration.
+		for (size_t p = 1u; p < 8u; ++p)
+		{
+			UX_CHECK(!recal.HasCalibratedOrigin(p));
+			GameCube::PadStatus effOrig{};
+			bool trig = false;
+			recal.ObserveAndResolveOrigin(p, restingRaw, provOrig, t, effOrig, trig);
+			UX_CHECK(!trig);
+			UX_CHECK(nsyshid::OriginsMatch(effOrig, provOrig));
+		}
+
+		// 60 Hz & 125 Hz cadence parity on Port 2 (independent port).
+		{
+			GameCube::PadStatus p2Raw = GameCube::PadStatus::Neutral();
+			p2Raw.stickX = 122u;
+			p2Raw.stickY = 135u;
+			p2Raw.buttons = nsyshid::kGcRecalibrateComboMask;
+			int triggers = 0;
+			int64_t p2t = t;
+			// 125 Hz = 8 ms step -> 375 steps = 3.000s
+			for (int step = 0; step <= 400; ++step)
+			{
+				GameCube::PadStatus effOrig{};
+				bool trig = false;
+				recal.ObserveAndResolveOrigin(2u, p2Raw, provOrig, p2t + static_cast<int64_t>(step) * 8'000'000LL, effOrig, trig);
+				if (trig)
+					++triggers;
+			}
+			UX_CHECK(triggers == 1);
+			UX_CHECK(recal.HasCalibratedOrigin(2u));
+			UX_CHECK(recal.GetCalibratedOrigin(2u).stickX == 122u);
+			UX_CHECK(recal.GetCalibratedOrigin(2u).stickY == 135u);
+		}
+
+		// Upstream PR #41 additive-safe auto-yield: if providerOrigin changes, override clears cleanly.
+		{
+			GameCube::PadStatus upstreamNewOrig = restingRaw;
+			upstreamNewOrig.buttons = 0u;
+			GameCube::PadStatus effOrig{};
+			bool trig = false;
+			recal.ObserveAndResolveOrigin(0u, restingRaw, upstreamNewOrig, t + 5'000'000'000LL, effOrig, trig);
+			UX_CHECK(!trig);
+			UX_CHECK(!recal.HasCalibratedOrigin(0u));
+			UX_CHECK(nsyshid::OriginsMatch(effOrig, upstreamNewOrig));
+		}
+
+		// Disconnect clears recalibrated origin on Port 2.
+		{
+			GameCube::PadStatus disconnected{};
+			disconnected.type = GameCube::ControllerType::None;
+			GameCube::PadStatus effOrig{};
+			bool trig = false;
+			recal.ObserveAndResolveOrigin(2u, disconnected, provOrig, t + 6'000'000'000LL, effOrig, trig);
+			UX_CHECK(!trig);
+			UX_CHECK(!recal.HasCalibratedOrigin(2u));
+		}
+
+		std::printf("[OK] TestGcNeutralRecalibration\n");
+	}
+
+	// =========================================================================
+	// 2. Live WUP-028 Poll-Rate Quantizer & game-status.json IPC Bridge
+	// =========================================================================
+	void TestPollRateQuantizerAndGameStatusBridge()
+	{
+		using ForGloryOnline::CoreBackend::QuantizePollRateHzForStatus;
+
+		UX_CHECK(QuantizePollRateHzForStatus(0.0) == 0);
+		UX_CHECK(QuantizePollRateHzForStatus(-12.5) == 0);
+		UX_CHECK(QuantizePollRateHzForStatus(std::numeric_limits<double>::quiet_NaN()) == 0);
+		UX_CHECK(QuantizePollRateHzForStatus(std::numeric_limits<double>::infinity()) == 0);
+		// Standard USB bInterval rates snap cleanly across minor OS jitter.
+		UX_CHECK(QuantizePollRateHzForStatus(124.7) == 125);
+		UX_CHECK(QuantizePollRateHzForStatus(125.4) == 125);
+		UX_CHECK(QuantizePollRateHzForStatus(248.2) == 250);
+		UX_CHECK(QuantizePollRateHzForStatus(497.5) == 500);
+		UX_CHECK(QuantizePollRateHzForStatus(997.4) == 1000);
+		UX_CHECK(QuantizePollRateHzForStatus(1002.8) == 1000);
+		// Non-standard rates round honestly without snapping.
+		UX_CHECK(QuantizePollRateHzForStatus(333.4) == 333);
+		UX_CHECK(QuantizePollRateHzForStatus(60.2) == 60);
+
+		// End-to-end game-status.json emission test using an isolated temp Online dir.
+		const std::filesystem::path tmpDir =
+			std::filesystem::temp_directory_path() / "cemu_input_pacing_ux_status_test";
+		std::error_code ec;
+		std::filesystem::remove_all(tmpDir, ec);
+		std::filesystem::create_directories(tmpDir, ec);
+
+		auto readStatusJson = [&]() -> picojson::object {
+			std::ifstream in(tmpDir / "game-status.json", std::ios::in | std::ios::binary);
+			UX_CHECK(in.is_open());
+			std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+			picojson::value v;
+			const std::string err = picojson::parse(v, content);
+			UX_CHECK(err.empty());
+			UX_CHECK(v.is<picojson::object>());
+			return v.get<picojson::object>();
+		};
+
+		{
+			std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
+			ForGloryOnline::CoreBackend::Detail::g_onlineDir = tmpDir;
+		}
+
+		// Case A: Connected 1000 Hz overclocked adapter.
+		ForGloryOnline::CoreBackend::RegisterGcAdapterPollStatsProvider([]() {
+			ForGloryOnline::CoreBackend::GcAdapterPollStatsSnapshot s{};
+			s.available = true;
+			s.connected = true;
+			s.pollRateHz = 998.6;
+			return s;
+		});
+		{
+			std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
+			ForGloryOnline::CoreBackend::Detail::WriteGameStatusLocked(true);
+		}
+		{
+			const auto root = readStatusJson();
+			auto it = root.find("gcAdapter");
+			UX_CHECK(it != root.end() && it->second.is<picojson::object>());
+			const auto& gc = it->second.get<picojson::object>();
+			UX_CHECK(gc.at("connected").get<bool>() == true);
+			UX_CHECK(gc.at("pollRateHz").get<double>() == 1000.0);
+		}
+
+		// Case B: Disconnected adapter reports connected=false and pollRateHz=null.
+		ForGloryOnline::CoreBackend::RegisterGcAdapterPollStatsProvider([]() {
+			ForGloryOnline::CoreBackend::GcAdapterPollStatsSnapshot s{};
+			s.available = true;
+			s.connected = false;
+			s.pollRateHz = 0.0;
+			return s;
+		});
+		{
+			std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
+			ForGloryOnline::CoreBackend::Detail::WriteGameStatusLocked(true);
+		}
+		{
+			const auto root = readStatusJson();
+			auto it = root.find("gcAdapter");
+			UX_CHECK(it != root.end() && it->second.is<picojson::object>());
+			const auto& gc = it->second.get<picojson::object>();
+			UX_CHECK(gc.at("connected").get<bool>() == false);
+			UX_CHECK(gc.at("pollRateHz").is<picojson::null>());
+		}
+
+		// Case C: Cleared provider omits gcAdapter cleanly.
+		ForGloryOnline::CoreBackend::RegisterGcAdapterPollStatsProvider(nullptr);
+		{
+			std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
+			ForGloryOnline::CoreBackend::Detail::WriteGameStatusLocked(true);
+		}
+		{
+			const auto root = readStatusJson();
+			UX_CHECK(root.find("gcAdapter") == root.end());
+		}
+
+		{
+			std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
+			ForGloryOnline::CoreBackend::Detail::g_onlineDir.clear();
+		}
+		std::filesystem::remove_all(tmpDir, ec);
+
+		std::printf("[OK] TestPollRateQuantizerAndGameStatusBridge\n");
+	}
+
+	// =========================================================================
+	// 3. BrawlOnline Rules::Cross Parity (EarlySuggestFilter + WiiuNetAdapter)
+	// =========================================================================
+	void TestBrawlOnlineRulesCrossParity()
+	{
+		using namespace Rollback;
+		using namespace wiiunet::smash4;
+
+		// Default resolution: Smash 4 HPAD -> Cross (BrawlOnline PR #70), generic VPAD -> Follow (PR #67).
+		UX_CHECK(ResolveEarlySuggestRuleMode(true, nullptr) == EarlySuggestRuleMode::Cross);
+		UX_CHECK(ResolveEarlySuggestRuleMode(false, nullptr) == EarlySuggestRuleMode::Follow);
+		UX_CHECK(ResolveEarlySuggestRuleMode(true, "follow") == EarlySuggestRuleMode::Follow);
+		UX_CHECK(ResolveEarlySuggestRuleMode(false, "cross") == EarlySuggestRuleMode::Cross);
+		UX_CHECK(ResolveEarlySuggestRuleMode(true, "ALL") == EarlySuggestRuleMode::All);
+		UX_CHECK(ResolveEarlySuggestRuleMode(true, "invalid") == EarlySuggestRuleMode::Cross);
+
+		const auto vtObj = smash4_hpad_classifier();
+		const auto* vt = &vtObj;
+		auto packPad = [](uint16_t buttons, int8_t sx, int8_t sy = 0, uint8_t tl = 0) {
+			Smash4Pad p{};
+			p.buttons = buttons;
+			p.sx = sx;
+			p.sy = sy;
+			p.tl = tl;
+			std::array<uint8_t, kSmash4InputSize> buf{};
+			pack_smash4_pad(p, buf.data());
+			return buf;
+		};
+
+		const auto baseNeutral = packPad(0u, 0);
+		const auto crossWalk = packPad(0u, 15);    // crosses kMainWalkTilt=11 & kMainTiltMid=13
+		const auto jitterSameZone = packPad(0u, 22); // still in (13..42), NO action line crossed!
+		const auto jitterSameZone2 = packPad(0u, 30); // still in (13..42), NO action line crossed!
+		const auto crossDash = packPad(0u, 45);    // crosses kMainDashSmash=42 & 4xM=43!
+		const auto pressA = packPad(kBtnA, 45);    // button edge!
+
+		// Rules::Cross: sends ONLY genuine action crossings, suppresses non-crossing follow-ups even after 10 ms.
+		{
+			EarlySuggestFilter f;
+			f.Configure(kSmash4InputSize, vt, EarlySuggestRuleMode::Cross);
+			f.ResetFrame(10, baseNeutral.data());
+			bool isFollowUp = false;
+
+			// Non-crossing tiny stick drift inside deadzone -> held back.
+			const auto deadzoneDrift = packPad(0u, 5);
+			UX_CHECK(!f.ShouldSend(1'000'000LL, deadzoneDrift.data(), wiiunet::EarlyRules::kAllEdges, isFollowUp));
+			// Crossing walk/tilt line -> sent!
+			UX_CHECK(f.ShouldSend(2'000'000LL, crossWalk.data(), wiiunet::EarlyRules::kAllEdges, isFollowUp));
+			UX_CHECK(!isFollowUp);
+			// Later non-crossing analog updates even 5 ms & 10 ms later -> held back under Rules::Cross!
+			UX_CHECK(!f.ShouldSend(7'000'000LL, jitterSameZone.data(), wiiunet::EarlyRules::kAllEdges, isFollowUp));
+			UX_CHECK(!f.ShouldSend(12'000'000LL, jitterSameZone2.data(), wiiunet::EarlyRules::kAllEdges, isFollowUp));
+			// Crossing dash line -> sent!
+			UX_CHECK(f.ShouldSend(13'000'000LL, crossDash.data(), wiiunet::EarlyRules::kAllEdges, isFollowUp));
+			UX_CHECK(isFollowUp);
+			// Button press -> sent!
+			UX_CHECK(f.ShouldSend(13'500'000LL, pressA.data(), wiiunet::EarlyRules::kAllEdges, isFollowUp));
+			UX_CHECK(f.CrossingsSent() == 3u);
+			UX_CHECK(f.FollowUpsSent() == 0u);
+			UX_CHECK(f.HeldBack() == 3u);
+		}
+
+		// Rules::Follow: sends crossing immediately + throttled non-crossing follow-up after >= 2 ms.
+		{
+			EarlySuggestFilter f;
+			f.Configure(kSmash4InputSize, vt, EarlySuggestRuleMode::Follow);
+			f.ResetFrame(10, baseNeutral.data());
+			bool isFollowUp = false;
+
+			UX_CHECK(f.ShouldSend(2'000'000LL, crossWalk.data(), wiiunet::EarlyRules::kAllEdges, isFollowUp));
+			// 1 ms later -> throttled (< 2 ms).
+			UX_CHECK(!f.ShouldSend(3'000'000LL, jitterSameZone.data(), wiiunet::EarlyRules::kAllEdges, isFollowUp));
+			// 2.5 ms later -> allowed as follow-up!
+			UX_CHECK(f.ShouldSend(4'500'000LL, jitterSameZone2.data(), wiiunet::EarlyRules::kAllEdges, isFollowUp));
+			UX_CHECK(isFollowUp);
+			UX_CHECK(f.FollowUpsSent() == 1u);
+		}
+
+		// Rules::All: caps pure-analog updates at 3 per frame, while buttons always pass.
+		{
+			EarlySuggestFilter f;
+			f.Configure(kSmash4InputSize, vt, EarlySuggestRuleMode::All);
+			f.ResetFrame(10, baseNeutral.data());
+			bool isFollowUp = false;
+
+			UX_CHECK(f.ShouldSend(1'000'000LL, packPad(0u, 1).data(), wiiunet::EarlyRules::kAllEdges, isFollowUp));
+			UX_CHECK(f.ShouldSend(2'000'000LL, packPad(0u, 2).data(), wiiunet::EarlyRules::kAllEdges, isFollowUp));
+			UX_CHECK(f.ShouldSend(3'000'000LL, packPad(0u, 3).data(), wiiunet::EarlyRules::kAllEdges, isFollowUp));
+			// 4th analog-only update on same frame -> held back!
+			UX_CHECK(!f.ShouldSend(4'000'000LL, packPad(0u, 4).data(), wiiunet::EarlyRules::kAllEdges, isFollowUp));
+			// Button edge still allowed!
+			UX_CHECK(f.ShouldSend(5'000'000LL, packPad(kBtnA, 4).data(), wiiunet::EarlyRules::kAllEdges, isFollowUp));
+		}
+
+		// Live WiiuNetAdapter defaults to Rules::Cross for Smash4CrossplayHpad.
+		{
+			WiiuNetAdapter p0;
+			WiiuNetAdapter p1;
+			std::array<uint8_t, 32> manifest{};
+			manifest.fill(0x33u);
+
+			WiiuNetConfig cfg{};
+			cfg.mode = WiiuNetWireMode::Smash4CrossplayHpad;
+			cfg.sessionId = 0x55AA0001u;
+			cfg.localSlot = 0;
+			cfg.numPlayers = 2;
+			cfg.localDelay = 1;
+			cfg.maxRollback = 8;
+			cfg.gcMode = true;
+			cfg.contentManifestHash = manifest;
+			cfg.bindHost = "127.0.0.1";
+			cfg.handshakeTimeoutMs = 3000u;
+
+			WiiuNetConfig cfg1 = cfg;
+			cfg1.localSlot = 1;
+			std::string err0, err1;
+			UX_CHECK(p0.OpenSocket(cfg, err0) && p1.OpenSocket(cfg1, err1));
+			UX_CHECK(p0.SetPeer({ 1, "127.0.0.1", p1.BoundPort() }, err0));
+			UX_CHECK(p1.SetPeer({ 0, "127.0.0.1", p0.BoundPort() }, err1));
+			bool ok0 = false, ok1 = false;
+			std::thread t0([&] { ok0 = p0.CompleteHandshake(err0, true); });
+			std::thread t1([&] { ok1 = p1.CompleteHandshake(err1, true); });
+			t0.join();
+			t1.join();
+			UX_CHECK(ok0 && ok1);
+			UX_CHECK(p0.ActiveEarlyRuleMode() == EarlySuggestRuleMode::Cross);
+			UX_CHECK(p1.ActiveEarlyRuleMode() == EarlySuggestRuleMode::Cross);
+			p0.Shutdown();
+			p1.Shutdown();
+		}
+
+		std::printf("[OK] TestBrawlOnlineRulesCrossParity\n");
+	}
+
+	// =========================================================================
+	// 4. Adaptive PresentHoldUntil <= 8 ms (BrawlOnline Parity + Low-Spec Backoff)
+	// =========================================================================
+	void TestAdaptivePresentHoldPacingAndBackoff()
+	{
+		using PH = cafe::host::PresentHold;
+
+		// (a) Zero-overhead when disabled (default OFF, menu, FIFO, nullPresent, env=0).
+		{
+			const auto pDef = PH::resolve_cemu_opt_in_policy(true, false, false, 0, nullptr);
+			const auto pMenu = PH::resolve_cemu_opt_in_policy(false, false, false, 8, "8");
+			const auto pFifo = PH::resolve_cemu_opt_in_policy(true, false, true, 8, "8");
+			const auto pNull = PH::resolve_cemu_opt_in_policy(true, true, false, 8, "8");
+			const auto pOff = PH::resolve_cemu_opt_in_policy(true, false, false, 8, "off");
+			UX_CHECK(!pDef.enabled && pDef.cap_ns == 0);
+			UX_CHECK(!pMenu.enabled && pMenu.cap_ns == 0);
+			UX_CHECK(!pFifo.enabled && pFifo.cap_ns == 0);
+			UX_CHECK(!pNull.enabled && pNull.cap_ns == 0);
+			UX_CHECK(!pOff.enabled && pOff.cap_ns == 0);
+		}
+
+		// (b) Warmup gate: under 20 samples, hold stays strictly 0 ms (BrawlOnline HOLD_MIN_SAMPLES).
+		{
+			PH hold;
+			hold.set_online(true);
+			hold.set_max_hold_ns(PH::kMaxHoldNs);
+			for (size_t i = 0; i < PH::kMinSamples - 1u; ++i)
+			{
+				UX_CHECK(hold.record_render_duration(5'000'000LL, false));
+				UX_CHECK(!hold.is_warmed_up());
+				UX_CHECK(hold.target_hold_ns() == 0);
+				UX_CHECK(hold.compute_present_hold_sleep_ns(100'000'000LL, 102'000'000LL, 5'000'000LL, PH::kMaxHoldNs) == 0);
+			}
+			UX_CHECK(hold.record_render_duration(5'000'000LL, false));
+			UX_CHECK(hold.is_warmed_up());
+			UX_CHECK(hold.p95_render_ns() == 5'000'000LL);
+			UX_CHECK(hold.target_hold_ns() == 5'000'000LL);
+		}
+
+		// (c) BrawlOnline #314 stall exclusion + p95 percentile:
+		// 100 fast 3 ms frames + 6 rollback frames at 7 ms + 10 hitch stalls at 35 ms (>= median + 16.683 ms).
+		// Stalls must be excluded; p95 of the 106 kept frames catches the 7 ms rollback arrival,
+		// and if stalls were the ONLY outliers (100x 3 ms + 10x 35 ms), p95 stays at 3 ms!
+		{
+			PH hold;
+			hold.set_online(true);
+			hold.set_max_hold_ns(PH::kMaxHoldNs);
+			for (int i = 0; i < 100; ++i)
+				UX_CHECK(hold.record_render_duration(3'000'000LL, false));
+			for (int i = 0; i < 10; ++i)
+				UX_CHECK(hold.record_render_duration(35'000'000LL, false));
+			UX_CHECK(hold.kept_sample_count() == 100u);
+			UX_CHECK(hold.median_render_ns() == 3'000'000LL);
+			UX_CHECK(hold.p95_render_ns() == 3'000'000LL);
+			UX_CHECK(hold.target_hold_ns() == 3'000'000LL);
+
+			// Now mix in 8 genuine 7 ms rollback frames (within 1 field of median -> kept!).
+			PH holdRb;
+			holdRb.set_online(true);
+			holdRb.set_max_hold_ns(PH::kMaxHoldNs);
+			for (int i = 0; i < 92; ++i)
+				holdRb.record_render_duration(3'000'000LL, false);
+			for (int i = 0; i < 8; ++i)
+				holdRb.record_render_duration(7'000'000LL, false);
+			for (int i = 0; i < 5; ++i)
+				holdRb.record_render_duration(40'000'000LL, false);
+			UX_CHECK(holdRb.kept_sample_count() == 100u);
+			UX_CHECK(holdRb.p95_render_ns() == 7'000'000LL);
+			// A normal 3 ms frame holds by 4 ms to line up smoothly with 7 ms rollback frames.
+			const int64_t sleep = holdRb.compute_present_hold_sleep_ns(
+				1'000'000'000LL, 1'003'000'000LL, holdRb.adaptive_deadline_offset_ns(), PH::kMaxHoldNs);
+			UX_CHECK(sleep == 4'000'000LL);
+		}
+
+		// (d) Hard <= 8 ms clamp invariant across hostile caps and large targets.
+		{
+			PH hold;
+			hold.set_online(true);
+			hold.set_max_hold_ns(50'000'000LL); // hostile > 8 ms cap -> clamped to 8 ms
+			UX_CHECK(hold.max_hold_ns() == PH::kMaxHoldNs);
+			for (int i = 0; i < 40; ++i)
+				hold.record_render_duration(14'000'000LL, false);
+			UX_CHECK(hold.target_hold_ns() <= PH::kMaxHoldNs);
+			UX_CHECK(PH::clamp_hold_to_slack_ns(15'000'000LL, 25'000'000LL, 15'000'000LL) == PH::kMaxHoldNs);
+			const auto envClamp = PH::resolve_cemu_opt_in_policy(true, false, false, 99, "25");
+			UX_CHECK(envClamp.enabled && envClamp.cap_ns == PH::kMaxHoldNs);
+		}
+
+		// (e) Low-spec GPU / slow-sim backoff (Intel Iris profile: 12..16.5 ms frames):
+		// NEVER holds past kMaxAdaptiveDeadlineNs (15.683 ms), leaving >= 1.0 ms before 60 Hz vblank!
+		{
+			PH iris;
+			iris.set_online(true);
+			iris.set_max_hold_ns(PH::kMaxHoldNs);
+			for (int i = 0; i < 80; ++i)
+				iris.record_render_duration(13'000'000LL, false);
+			for (int i = 0; i < 20; ++i)
+				iris.record_render_duration(15'500'000LL, false);
+
+			const int64_t dueNs = 5'000'000'000LL;
+			for (int64_t elapsedMs : { 10LL, 12LL, 13LL, 14LL, 15LL, 16LL, 17LL })
+			{
+				const int64_t elapsedNs = elapsedMs * 1'000'000LL;
+				const int64_t sleepNs = iris.compute_present_hold_sleep_ns(
+					dueNs, dueNs + elapsedNs, iris.adaptive_deadline_offset_ns(), PH::kMaxHoldNs);
+				UX_CHECK(sleepNs >= 0);
+				UX_CHECK(sleepNs <= PH::kMaxHoldNs);
+				if (elapsedNs <= PH::kMaxAdaptiveDeadlineNs)
+				{
+					UX_CHECK(elapsedNs + sleepNs <= PH::kMaxAdaptiveDeadlineNs);
+				}
+				else
+				{
+					UX_CHECK(sleepNs == 0);
+				}
+			}
+
+			// Severely overloaded GPU (median 17 ms > 16.683 ms budget) -> strictly 0 ms hold on EVERY frame!
+			PH behind;
+			behind.set_online(true);
+			behind.set_max_hold_ns(PH::kMaxHoldNs);
+			for (int i = 0; i < 40; ++i)
+				behind.record_render_duration(17'000'000LL, false);
+			UX_CHECK(behind.available_cpu_slack_ns(4'000'000LL) == 0);
+			UX_CHECK(behind.compute_present_hold_sleep_ns(dueNs, dueNs + 4'000'000LL, behind.adaptive_deadline_offset_ns(), PH::kMaxHoldNs) == 0);
+		}
+
+		std::printf("[OK] TestAdaptivePresentHoldPacingAndBackoff\n");
+	}
+} // namespace
+
+int main()
+{
+	TestGcNeutralRecalibration();
+	TestPollRateQuantizerAndGameStatusBridge();
+	TestBrawlOnlineRulesCrossParity();
+	TestAdaptivePresentHoldPacingAndBackoff();
+	if (g_failures > 0)
+	{
+		std::fprintf(stderr, "CemuInputPacingUxTest FAILED with %d failure(s)\n", g_failures);
+		return 1;
+	}
+	std::printf("ALL CemuInputPacingUxTest checks PASSED.\n");
+	return 0;
+}

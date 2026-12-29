@@ -141,6 +141,7 @@ namespace ForGloryOnline::CoreBackend
 		bool g_serverStatusFetchInFlight = false;
 		ServerStatusPollClock g_serverStatusPollClock{};
 		std::function<void()> g_cleanCloseCallback;
+		std::function<GcAdapterPollStatsSnapshot()> g_gcAdapterPollStatsProvider;
 
 		namespace
 		{
@@ -2729,6 +2730,12 @@ namespace ForGloryOnline::CoreBackend
 	{
 		std::lock_guard lk(Detail::g_mtx);
 		Detail::g_cleanCloseCallback = std::move(cb);
+	}
+
+	void RegisterGcAdapterPollStatsProvider(std::function<GcAdapterPollStatsSnapshot()> cb)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_gcAdapterPollStatsProvider = std::move(cb);
 	}
 
 	bool ApplyServerStatusJsonForTest(std::string_view json)

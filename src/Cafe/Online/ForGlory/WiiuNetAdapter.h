@@ -13,6 +13,7 @@
 //      Wire-identical to sm4shnet-jit (9B S4NT stride, InputSuggest v2, CrossplayDigestV2,
 //      canonical session_seed, 32B content_manifest_hash, opaque peer_app_blobs).
 
+#include "Cafe/Online/ForGlory/EarlySuggestRules.h"
 #include "Cafe/Online/ForGlory/HighResPacingTimer.h"
 #include "Cafe/Rollback/Rollback.h"
 #include "wiiunet/early_input_core.h"
@@ -154,6 +155,7 @@ namespace Rollback
 		int localDelay = 1;
 		int maxRollback = 8;
 		bool enableEarlyInputs = true;
+		std::optional<EarlySuggestRuleMode> earlyRuleMode;
 		bool enableCompression = true;
 		bool enableBundling = true;
 		bool enableEarlyPiggyback = true;
@@ -1392,6 +1394,7 @@ namespace Rollback
 		uint64_t Frame0BarrierWaitUs() const noexcept { return m_lastFrame0BarrierWaitUs; }
 		uint64_t StalePingPongDroppedCount() const noexcept { return m_stalePingPongDropped; }
 		uint64_t PreFrame0InputSuppressedCount() const noexcept { return m_preFrame0InputSuppressed; }
+		EarlySuggestRuleMode ActiveEarlyRuleMode() const noexcept { return m_earlyFilter.Mode(); }
 		const wiiunet::GenericEarlySendDamper& EarlySendDamper() const noexcept { return m_earlyDamper; }
 		int32_t LastEarlyTargetFrame() const noexcept { return m_lastEarlyTargetFrame; }
 
@@ -1552,7 +1555,7 @@ namespace Rollback
 		std::atomic<bool> m_relayActive{false};
 		bool m_qosDowngradedForStall = false;
 		wiiunet::HandshakeResult m_handshake{};
-		wiiunet::GenericFollowUpThrottle m_earlyThrottle{};
+		EarlySuggestFilter m_earlyFilter{};
 		wiiunet::GenericEarlySendDamper m_earlyDamper{};
 
 		std::atomic<bool> m_connected{false};
