@@ -1,10 +1,59 @@
 #include "input/emulated/EmulatedController.h"
 
+#include <atomic>
 #include "input/api/Controller.h"
 
 #if HAS_WIIMOTE
 #include "input/api/Wiimote/NativeWiimoteController.h"
 #endif
+
+namespace
+{
+	std::atomic<uint8_t> g_suppressedGcPortMask{ 0u };
+
+	bool IsSuppressedGameCubeDevice(const ControllerBase& controller) noexcept
+	{
+		if (controller.api() != InputAPI::GameCube)
+			return false;
+		const uint8_t mask = g_suppressedGcPortMask.load(std::memory_order_acquire);
+		if (mask == 0u)
+			return false;
+		const std::string& uuid = controller.uuid();
+		if (uuid.size() != 3u || uuid[1] != '_' ||
+		    uuid[0] < '0' || uuid[0] > '1' ||
+		    uuid[2] < '0' || uuid[2] > '3')
+		{
+			return false;
+		}
+		const uint32_t gport = static_cast<uint32_t>(uuid[0] - '0') * 4u + static_cast<uint32_t>(uuid[2] - '0');
+		return (mask & static_cast<uint8_t>(1u << gport)) != 0u;
+	}
+}
+
+void EmulatedController::SetSuppressedGameCubePortMask(uint8_t mask) noexcept
+{
+	g_suppressedGcPortMask.store(mask, std::memory_order_release);
+}
+
+uint8_t EmulatedController::GetSuppressedGameCubePortMask() noexcept
+{
+	return g_suppressedGcPortMask.load(std::memory_order_acquire);
+}
+
+bool EmulatedController::has_mapped_non_gc_controller() const
+{
+	std::shared_lock lock(m_mutex);
+	for (const auto& [mappingId, entry] : m_mappings)
+	{
+		(void)mappingId;
+		if (const auto controller = entry.controller.lock())
+		{
+			if (controller->api() != InputAPI::GameCube)
+				return true;
+		}
+	}
+	return false;
+}
 
 std::string_view EmulatedController::type_to_string(Type type)
 {
@@ -70,6 +119,8 @@ void EmulatedController::controllers_update_states()
 	std::shared_lock lock(m_mutex);
 	for (const auto& controller : m_controllers)
 	{
+		if (IsSuppressedGameCubeDevice(*controller))
+			continue;
 		controller->update_state();
 	}
 }
@@ -80,6 +131,8 @@ void EmulatedController::start_rumble()
 	std::shared_lock lock(m_mutex);
 	for (const auto& controller : m_controllers)
 	{
+		if (IsSuppressedGameCubeDevice(*controller))
+			continue;
 		controller->start_rumble();
 	}
 }
@@ -94,6 +147,8 @@ void EmulatedController::stop_rumble()
 	std::shared_lock lock(m_mutex);
 	for (const auto& controller : m_controllers)
 	{
+		if (IsSuppressedGameCubeDevice(*controller))
+			continue;
 		controller->stop_rumble();
 	}
 }
@@ -269,6 +324,8 @@ float EmulatedController::get_axis_value(uint64 mapping) const
 	if (it != m_mappings.cend())
 	{
 		if (const auto controller = it->second.controller.lock()) {
+			if (IsSuppressedGameCubeDevice(*controller))
+				return 0.0f;
 			return controller->get_axis_value(it->second.button);
 		}
 	}
@@ -283,7 +340,11 @@ bool EmulatedController::is_mapping_down(uint64 mapping) const
 	if (it != m_mappings.cend())
 	{
 		if (const auto controller = it->second.controller.lock())
+		{
+			if (IsSuppressedGameCubeDevice(*controller))
+				return false;
 			return controller->is_button_down(it->second.button);
+		}
 	}
 	return false;
 }

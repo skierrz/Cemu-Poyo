@@ -137,7 +137,11 @@ public:
 
 	struct AxisSetting
 	{
+#if defined(ENABLE_4GLORY_PLUGIN)
+		AxisSetting(float deadzone = 0.05f) : deadzone(deadzone) {}
+#else
 		AxisSetting(float deadzone = 0.25f) : deadzone(deadzone) {}
+#endif
 		float deadzone;
 		float range = 1.0f;
 	};
@@ -156,6 +160,7 @@ public:
 	void set_use_motion(bool state);
 
 	void apply_axis_setting(glm::vec2& axis, const glm::vec2& default_value, const AxisSetting& setting) const;
+	void apply_trigger_setting(glm::vec2& trigger, const glm::vec2& default_value, const AxisSetting& setting) const;
 
 	bool operator==(const ControllerBase& c) const;
 	bool operator!=(const ControllerBase& c) const { return !(*this == c); }

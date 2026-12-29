@@ -1003,11 +1003,12 @@ namespace ForGloryOnline::Hygiene
 	{
 		bool suppressInput = false;
 		bool suppressSourceSwitch = false;
+		bool suppressGcDeviceReads = false;
 	};
 
 	// Prevents an emulated KPAD/VPAD profile bound to <api>GameCube</api> on an active physical
-	// WUP-028 port from racing g_activeLocalSource against FilterGCAdapterPorts when
-	// GameCubeAdapterMapControllers=false (fixes #292/#293 random L/R swap & stick-range drop).
+	// WUP-028 port from double-firing into VPAD/KPAD + HPAD or racing g_activeLocalSource when
+	// GameCubeAdapterMapControllers=false (fixes #292/#293 and hybrid-slot dual-fire bypass).
 	inline constexpr DualBoundGcPadDecision EvaluateDualBoundGameCubeEmulatedPadPolicy(
 		bool gcAdapterMapControllers,
 		uint8_t connectedPhysicalGcPortMask,
@@ -1021,6 +1022,9 @@ namespace ForGloryOnline::Hygiene
 		const uint8_t overlapConnected = static_cast<uint8_t>(emulatedPadGcBackedPortMask & connectedPhysicalGcPortMask);
 		if (overlapConnected == 0u)
 			return out;
+		// Always suppress individual <api>GameCube</api> device reads at the controller/mapping
+		// layer for overlapping WUP-028 ports, even in hybrid slots sharing a non-GC controller.
+		out.suppressGcDeviceReads = true;
 		if (!emulatedPadHasNonGcController)
 		{
 			out.suppressInput = true;
@@ -1028,7 +1032,10 @@ namespace ForGloryOnline::Hygiene
 			return out;
 		}
 		if ((emulatedPadGcBackedPortMask & activePhysicalGcInputMask) != 0u)
+		{
+			out.suppressInput = true;
 			out.suppressSourceSwitch = true;
+		}
 		return out;
 	}
 

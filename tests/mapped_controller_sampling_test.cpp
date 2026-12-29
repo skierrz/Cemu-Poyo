@@ -989,60 +989,57 @@ namespace
 		CHECK(std::fabs(nsyshid::BridgeConfiguredGcRangeToPhysicalScale(3.00f, 1.20f) - 2.00f) < 1e-4f);
 		CHECK(std::fabs(nsyshid::BridgeConfiguredGcRangeToPhysicalScale(0.30f, 1.20f) - 0.50f) < 1e-4f);
 
-		// End-to-end EmulatedController slot resolution
+		// End-to-end EmulatedController slot resolution MUST NEVER silently bridge Cemu
+		// controller*.xml <api>GameCube</api> <range> into physical WUP-028 sticks!
+		// Previously <range>1.0</range> silently shrank WUP-028 by 1.0/1.20 = 0.833x (-16.7%),
+		// and <range>1.56</range> overshot OEM/PhobGCC calibration. Native WUP-028 must stay 1.000x.
 		std::array<EmulatedControllerPtr, 8> slots{};
 		auto vpad0 = std::make_shared<VPADController>(0);
 		auto pro1 = std::make_shared<ProController>(1);
 		slots[0] = vpad0;
 		slots[1] = pro1;
 
-		// Stock untouched GameCube defaults (1.20 / 1.25) + non-GC controller with 1.80 -> must yield 1.00f!
-		auto gcDefault = std::make_shared<LiveMockController>(InputAPI::GameCube, "0_0", "Controller 1", true);
-		ControllerBase::Settings sDef{};
-		sDef.axis.range = 1.20f;
-		sDef.rotation.range = 1.25f;
-		gcDefault->set_settings(sDef);
+		auto gcShrink = std::make_shared<LiveMockController>(InputAPI::GameCube, "0_0", "Controller 1", true);
+		ControllerBase::Settings sShrink{};
+		sShrink.axis.range = 1.00f;
+		sShrink.rotation.range = 1.00f;
+		gcShrink->set_settings(sShrink);
+		vpad0->add_controller(gcShrink);
 
-		auto sdlHigh = std::make_shared<LiveMockController>(InputAPI::SDLController, "0_0", "SDL Pad", true);
-		ControllerBase::Settings sSdl{};
-		sSdl.axis.range = 1.80f;
-		sSdl.rotation.range = 1.80f;
-		sdlHigh->set_settings(sSdl);
-
-		vpad0->add_controller(gcDefault);
-		vpad0->add_controller(sdlHigh);
+		auto gcOvershoot = std::make_shared<LiveMockController>(InputAPI::GameCube, "0_0", "Controller 1", true);
+		ControllerBase::Settings sOvershoot{};
+		sOvershoot.axis.range = 1.56f;
+		sOvershoot.rotation.range = 1.50f;
+		gcOvershoot->set_settings(sOvershoot);
+		pro1->add_controller(gcOvershoot);
 
 		float mainScale = 0.0f, cScale = 0.0f;
 		CHECK(!nsyshid::ResolveConfiguredGcPortStickRangeScales(slots, 0u, 0u, mainScale, cScale));
 		CHECK(std::fabs(mainScale - 1.00f) < 1e-4f && std::fabs(cScale - 1.00f) < 1e-4f);
-
-		// Explicit worn-stick override in slot 1 for 0_0 (1.56 / 1.50) must override slot 0's stock default
-		// and must NOT leak into port 0_1 or adapter 1 port 0!
-		auto gcWorn = std::make_shared<LiveMockController>(InputAPI::GameCube, "0_0", "Controller 1", true);
-		ControllerBase::Settings sWorn{};
-		sWorn.axis.range = 1.56f;      // 1.56 / 1.20 = 1.30x
-		sWorn.rotation.range = 1.50f;  // 1.50 / 1.25 = 1.20x
-		gcWorn->set_settings(sWorn);
-		pro1->add_controller(gcWorn);
-
-		CHECK(nsyshid::ResolveConfiguredGcPortStickRangeScales(slots, 0u, 0u, mainScale, cScale));
-		CHECK(std::fabs(mainScale - 1.30f) < 1e-4f && std::fabs(cScale - 1.20f) < 1e-4f);
 		CHECK(!nsyshid::ResolveConfiguredGcPortStickRangeScales(slots, 0u, 1u, mainScale, cScale));
 		CHECK(std::fabs(mainScale - 1.00f) < 1e-4f && std::fabs(cScale - 1.00f) < 1e-4f);
 		CHECK(!nsyshid::ResolveConfiguredGcPortStickRangeScales(slots, 1u, 0u, mainScale, cScale));
 		CHECK(std::fabs(mainScale - 1.00f) < 1e-4f && std::fabs(cScale - 1.00f) < 1e-4f);
 
-		// Bridged 1.35f (135% slider -> 1.125x) lifts worn delta=54 past hpad_s8 >= 42 (Vanilla) & >= 43 (4xM)!
+		// Native WUP-028 passthrough at resolved 1.000x stays bit-exact (zero silent shrinkage).
 		{
-			sWorn.axis.range = 1.35f;
-			sWorn.rotation.range = 1.25f;
-			gcWorn->set_settings(sWorn);
-			CHECK(nsyshid::ResolveConfiguredGcPortStickRangeScales(slots, 0u, 0u, mainScale, cScale));
+			GameCube::PadStatus p = GameCube::PadStatus::Neutral();
+			p.stickX = static_cast<uint8_t>(128u + 72u);
+			p.stickY = static_cast<uint8_t>(128u - 55u);
+			nsyshid::NormalizePhysicalGcPadCore(
+				p, GameCube::PadStatus::Neutral(), wiiunet::smash4::RectangleProfile::Off,
+				false, false, 0u, false, mainScale, cScale);
+			CHECK(p.stickX == static_cast<uint8_t>(128u + 72u));
+			CHECK(p.stickY == static_cast<uint8_t>(128u - 55u));
+		}
+
+		// Explicit 4Glory-owned calibration via ApplyPhysicalStickRangeScaleToAxes still works cleanly!
+		{
 			GameCube::PadStatus p = GameCube::PadStatus::Neutral();
 			p.stickX = static_cast<uint8_t>(128u + 54u);
 			nsyshid::NormalizePhysicalGcPadCore(
 				p, GameCube::PadStatus::Neutral(), wiiunet::smash4::RectangleProfile::Off,
-				false, false, 0u, false, mainScale, cScale);
+				false, false, 0u, false, 1.125f, 1.00f);
 			int8_t sx = 0, sy = 0;
 			wiiunet::smash4::retail_clamp_stick_circle(
 				p.stickX, p.stickY, wiiunet::smash4::kStickDeadzone, wiiunet::smash4::kStickMax, sx, sy);
@@ -1305,26 +1302,76 @@ namespace
 				/*activePhysicalGcInputMask=*/0x01u,
 				/*emulatedPadGcBackedPortMask=*/0x01u,
 				/*emulatedPadHasNonGcController=*/false);
-			CHECK(dPure.suppressInput && dPure.suppressSourceSwitch);
+			CHECK(dPure.suppressInput && dPure.suppressSourceSwitch && dPure.suppressGcDeviceReads);
 
 			// Idle physical WUP-028 port 0 still connected: pure duplicate profile stays suppressed!
 			const auto dPureIdle = EvaluateDualBoundGameCubeEmulatedPadPolicy(false, 0x01u, 0x00u, 0x01u, false);
-			CHECK(dPureIdle.suppressInput && dPureIdle.suppressSourceSwitch);
+			CHECK(dPureIdle.suppressInput && dPureIdle.suppressSourceSwitch && dPureIdle.suppressGcDeviceReads);
 
-			// Hybrid profile (GameCube 0_0 + Keyboard): blocks source switch while physical GC is active,
-			// but allows Keyboard when physical GC is idle!
+			// Hybrid profile (GameCube 0_0 + XInput/Keyboard): ALWAYS suppresses <api>GameCube</api>
+			// device reads on overlapping WUP-028 port, suppresses input & source switch when physical
+			// WUP-028 is active (closing hybrid dual-fire bypass!), and keeps sibling non-GC pad working
+			// when physical GC is idle!
 			const auto dHybridActive = EvaluateDualBoundGameCubeEmulatedPadPolicy(false, 0x01u, 0x01u, 0x01u, true);
-			CHECK(!dHybridActive.suppressInput && dHybridActive.suppressSourceSwitch);
+			CHECK(dHybridActive.suppressInput && dHybridActive.suppressSourceSwitch && dHybridActive.suppressGcDeviceReads);
 			const auto dHybridIdle = EvaluateDualBoundGameCubeEmulatedPadPolicy(false, 0x01u, 0x00u, 0x01u, true);
-			CHECK(!dHybridIdle.suppressInput && !dHybridIdle.suppressSourceSwitch);
+			CHECK(!dHybridIdle.suppressInput && !dHybridIdle.suppressSourceSwitch && dHybridIdle.suppressGcDeviceReads);
 
 			// When user explicitly enables GameCubeAdapterMapControllers=true: never suppress!
 			const auto dMappedMode = EvaluateDualBoundGameCubeEmulatedPadPolicy(true, 0x01u, 0x01u, 0x01u, false);
-			CHECK(!dMappedMode.suppressInput && !dMappedMode.suppressSourceSwitch);
+			CHECK(!dMappedMode.suppressInput && !dMappedMode.suppressSourceSwitch && !dMappedMode.suppressGcDeviceReads);
 
 			// Non-overlapping port (physical port 0, emulated profile bound to port 1): never suppress!
 			const auto dDisjoint = EvaluateDualBoundGameCubeEmulatedPadPolicy(false, 0x01u, 0x01u, 0x02u, false);
-			CHECK(!dDisjoint.suppressInput && !dDisjoint.suppressSourceSwitch);
+			CHECK(!dDisjoint.suppressInput && !dDisjoint.suppressSourceSwitch && !dDisjoint.suppressGcDeviceReads);
+
+			// Live EmulatedController hybrid slot check: suppressed <api>GameCube</api> device reads
+			// return false / 0.0f while sibling XInput mappings in the same slot keep firing cleanly!
+			{
+				auto gcDev = std::make_shared<LiveMockController>(InputAPI::GameCube, "0_0", "Controller 1", true);
+				auto xDev = std::make_shared<LiveMockController>(InputAPI::XInput, "0", "XInput 1", true);
+				auto ghostKb = std::make_shared<LiveMockController>(InputAPI::Keyboard, "keyboard", "Keyboard", true);
+				gcDev->calibrate();
+				xDev->calibrate();
+				ghostKb->calibrate();
+				RawSnapshot rawGc{};
+				rawGc.pressedButtons = { kButton0 };
+				rawGc.axis = { 0.90f, 0.0f };
+				gcDev->set_live_state(rawGc);
+				gcDev->update_state();
+
+				RawSnapshot rawX{};
+				rawX.pressedButtons = { kButton1 };
+				rawX.axis = { 0.0f, 0.85f };
+				xDev->set_live_state(rawX);
+				xDev->update_state();
+
+				ProController hybrid(0);
+				hybrid.add_controller(gcDev);
+				hybrid.add_controller(ghostKb);
+				hybrid.set_mapping(ProController::kButtonId_A, gcDev, kButton0);
+				hybrid.set_mapping(ProController::kButtonId_StickL_Right, gcDev, kAxisXP);
+				// Ghost maps=0 keyboard must NOT make has_mapped_non_gc_controller() true!
+				CHECK(!hybrid.has_mapped_non_gc_controller());
+
+				hybrid.add_controller(xDev);
+				hybrid.set_mapping(ProController::kButtonId_B, xDev, kButton1);
+				hybrid.set_mapping(ProController::kButtonId_StickL_Up, xDev, kAxisYP);
+				CHECK(hybrid.has_mapped_non_gc_controller());
+
+				EmulatedController::SetSuppressedGameCubePortMask(0x01u);
+				CHECK(!hybrid.is_mapping_down(ProController::kButtonId_A));
+				CHECK(hybrid.is_mapping_down(ProController::kButtonId_B));
+				const glm::vec2 axSup = hybrid.get_axis();
+				CHECK(std::fabs(axSup.x) < 1e-4f);
+				CHECK(axSup.y > 0.70f);
+
+				// Clearing suppression restores GC reads when GameCubeAdapterMapControllers=true.
+				EmulatedController::SetSuppressedGameCubePortMask(0x00u);
+				CHECK(hybrid.is_mapping_down(ProController::kButtonId_A));
+				const glm::vec2 axUnsup = hybrid.get_axis();
+				CHECK(axUnsup.x > 0.70f);
+			}
 		}
 
 		// 11c. RC 2B: WriteUtf16BeNameTagToEntry92 preserves 22B UTF-16BE tag at dst[0x44..0x59]
@@ -1668,6 +1715,128 @@ namespace
 			Rollback::SetPreFrameZeroRollbackIsolationActive(false);
 		}
 	}
+
+	// 21. 1D per-axis trigger deadzone (fixes 2D radial crosstalk where ZR=1.0 bypassed ZL deadzone)
+	//     and Smash 4 default deadzone (0.05f) under ENABLE_4GLORY_PLUGIN.
+	void TestIndependent1DTriggerDeadzoneAndProDiagonalParity()
+	{
+		// Default AxisSetting deadzone under 4Glory plugin must be 0.05f (not 0.25f double-deadzone).
+		{
+			ControllerBase::AxisSetting defAxis{};
+			CHECK(std::fabs(defAxis.deadzone - 0.05f) < 1e-5f);
+			CHECK(std::fabs(defAxis.range - 1.0f) < 1e-5f);
+		}
+
+		// 1D trigger deadzone: holding ZR=1.0f MUST NOT defeat ZL's deadzone!
+		{
+			auto dev = std::make_shared<LiveMockController>(InputAPI::SDLController, "0_pro", "Switch Pro", true);
+			dev->calibrate();
+			ControllerBase::AxisSetting trig{};
+			trig.deadzone = 0.25f;
+			trig.range = 1.0f;
+			dev->set_trigger_settings(trig);
+
+			// ZR=1.0f, ZL=0.11f (< 0.25f deadzone): ZL MUST stay 0.0f and kTriggerXP MUST stay unset!
+			RawSnapshot raw{};
+			raw.trigger = { 0.11f, 1.0f };
+			dev->set_live_state(raw);
+			auto st = dev->update_state();
+			CHECK(st.trigger.x == 0.0f);
+			CHECK(std::fabs(st.trigger.y - 1.0f) < 0.01f);
+			CHECK(!st.buttons.GetButtonState(kTriggerXP));
+			CHECK(st.buttons.GetButtonState(kTriggerYP));
+
+			// Symmetry: ZL=1.0f, ZR=0.20f (< 0.25f deadzone): ZR MUST stay 0.0f!
+			raw.trigger = { 1.0f, 0.20f };
+			dev->set_live_state(raw);
+			st = dev->update_state();
+			CHECK(std::fabs(st.trigger.x - 1.0f) < 0.01f);
+			CHECK(st.trigger.y == 0.0f);
+			CHECK(st.buttons.GetButtonState(kTriggerXP));
+			CHECK(!st.buttons.GetButtonState(kTriggerYP));
+
+			// Both pulled past deadzone scale independently without shrinking each other via 2D normalization!
+			raw.trigger = { 0.625f, 1.0f };
+			dev->set_live_state(raw);
+			st = dev->update_state();
+			CHECK(std::fabs(st.trigger.x - 0.50f) < 0.02f);
+			CHECK(std::fabs(st.trigger.y - 1.00f) < 0.01f);
+
+			// Hostile trigger inputs (NaN / Inf / deadzone >= 1.0) must never emit NaN or non-zero.
+			raw.trigger = { std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity() };
+			dev->set_live_state(raw);
+			st = dev->update_state();
+			CHECK(st.trigger.x == 0.0f && st.trigger.y == 0.0f);
+
+			// Hostile default_value == +/-kMaxValue (0/0 NaN denominator edge case in apply_trigger_setting & apply_axis_setting).
+			constexpr float kMaxValue = 1.0f + ControllerState::kMinAxisValue;
+			auto hostileDev = std::make_shared<LiveMockController>(InputAPI::SDLController, "0_hostile", "Hostile", true);
+			RawSnapshot hostileDefault{};
+			hostileDefault.axis = { kMaxValue, -kMaxValue };
+			hostileDefault.trigger = { kMaxValue, -kMaxValue };
+			hostileDev->set_live_state(hostileDefault);
+			hostileDev->calibrate();
+			ControllerBase::Settings hs{};
+			hs.axis.deadzone = 0.05f;
+			hs.axis.range = 1.0f;
+			hs.trigger.deadzone = 0.05f;
+			hs.trigger.range = 1.0f;
+			hostileDev->set_settings(hs);
+			auto hst = hostileDev->update_state();
+			CHECK(std::isfinite(hst.trigger.x) && hst.trigger.x == 0.0f);
+			CHECK(std::isfinite(hst.trigger.y) && hst.trigger.y == 0.0f);
+			CHECK(std::isfinite(hst.axis.x) && hst.axis.x == 0.0f);
+			CHECK(std::isfinite(hst.axis.y) && hst.axis.y == 0.0f);
+		}
+
+		// ProController digital/Box diagonal normalization parity with VPADController & MappedControllerToGc:
+		// digital diagonal (right=1.0, up=1.0) clamps to unit circle (~0.7071, ~0.7071), while interior
+		// analog vectors (length <= 1.0) stay untouched!
+		{
+			auto kbDev = std::make_shared<LiveMockController>(InputAPI::Keyboard, "kb", "Keyboard", true);
+			kbDev->calibrate();
+			RawSnapshot rawDiag{};
+			rawDiag.pressedButtons = { kButton0, kButton1, kButton2, kButton3 };
+			kbDev->set_live_state(rawDiag);
+			kbDev->update_state();
+
+			ProController pro(0);
+			pro.add_controller(kbDev);
+			pro.set_mapping(ProController::kButtonId_StickL_Right, kbDev, kButton0);
+			pro.set_mapping(ProController::kButtonId_StickL_Up, kbDev, kButton1);
+			pro.set_mapping(ProController::kButtonId_StickR_Right, kbDev, kButton2);
+			pro.set_mapping(ProController::kButtonId_StickR_Down, kbDev, kButton3);
+
+			const glm::vec2 ax = pro.get_axis();
+			const float axLen = glm::length(ax);
+			CHECK(std::fabs(axLen - 1.0f) < 1e-4f);
+			CHECK(std::fabs(ax.x - 0.70710678f) < 1e-3f && std::fabs(ax.y - 0.70710678f) < 1e-3f);
+
+			const glm::vec2 rot = pro.get_rotation();
+			const float rotLen = glm::length(rot);
+			CHECK(std::fabs(rotLen - 1.0f) < 1e-4f);
+			CHECK(std::fabs(rot.x - 0.70710678f) < 1e-3f && std::fabs(rot.y + 0.70710678f) < 1e-3f);
+
+			// Analog stick inside unit disk passes through untouched (no unintended distortion).
+			auto analogDev = std::make_shared<LiveMockController>(InputAPI::SDLController, "0_a", "Analog", true);
+			analogDev->calibrate();
+			ControllerBase::Settings sZero{};
+			sZero.axis.deadzone = 0.0f;
+			sZero.axis.range = 1.0f;
+			analogDev->set_settings(sZero);
+			RawSnapshot rawAnalog{};
+			rawAnalog.axis = { 0.50f, 0.40f };
+			analogDev->set_live_state(rawAnalog);
+			analogDev->update_state();
+
+			ProController proAnalog(1);
+			proAnalog.add_controller(analogDev);
+			proAnalog.set_mapping(ProController::kButtonId_StickL_Right, analogDev, kAxisXP);
+			proAnalog.set_mapping(ProController::kButtonId_StickL_Up, analogDev, kAxisYP);
+			const glm::vec2 axIn = proAnalog.get_axis();
+			CHECK(std::fabs(axIn.x - 0.50f) < 0.01f && std::fabs(axIn.y - 0.40f) < 0.01f);
+		}
+	}
 } // namespace
 
 int main()
@@ -1693,6 +1862,7 @@ int main()
 	TestSdlControllerDeadzoneAndRangeOrder();
 	TestVpadTouchSuppressedWhenImguiCapturesMouse316();
 	TestReplayAndSpectateRollbackIsolationAndMasks341_342();
+	TestIndependent1DTriggerDeadzoneAndProDiagonalParity();
 
 	if (g_failures != 0)
 	{

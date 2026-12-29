@@ -731,25 +731,14 @@ namespace nsyshid
 
 	void GameCubeAdapterDevice::RefreshPortStickRangeScalesFromInputManager()
 	{
-		if (WindowSystem::InputConfigWindowHasFocus())
-			return;
-		auto& im = InputManager::instance();
-		std::array<EmulatedControllerPtr, 8> slots{};
-		for (size_t i = 0u; i < slots.size(); ++i)
-			slots[i] = im.get_controller(i);
-
+		// Keep native WUP-028 passthrough bit-exact at 1.000x (never silently scale native GCC
+		// sticks from Cemu controller*.xml <api>GameCube</api> <range> fields). Explicit
+		// SetPortStickRangeScale() overrides remain supported when explicitly requested.
 		for (uint32 chan = 0u; chan < kTotalGcPorts; ++chan)
 		{
-			const uint32 adapterIndex = chan / static_cast<uint32>(GameCube::kNumPorts);
-			const uint32 subPort = chan % static_cast<uint32>(GameCube::kNumPorts);
-			float mainScale = kDefaultPhysicalStickRangeScale;
-			float cStickScale = kDefaultPhysicalStickRangeScale;
-			(void)ResolveConfiguredGcPortStickRangeScales(slots, adapterIndex, subPort, mainScale, cStickScale);
 			auto& st = g_portRangeStates[chan];
-			st.bridgedMainScale.store(mainScale, std::memory_order_release);
-			st.bridgedCStickScale.store(cStickScale, std::memory_order_release);
-			if (!st.explicitOverride.load(std::memory_order_acquire))
-				LogPortStickRangeScaleIfChanged(chan, mainScale, cStickScale, "InputManager GameCube profile");
+			st.bridgedMainScale.store(kDefaultPhysicalStickRangeScale, std::memory_order_release);
+			st.bridgedCStickScale.store(kDefaultPhysicalStickRangeScale, std::memory_order_release);
 		}
 	}
 

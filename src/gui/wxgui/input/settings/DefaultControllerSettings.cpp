@@ -246,7 +246,7 @@ void DefaultControllerSettings::on_timer(wxTimerEvent& event)
 	auto state = m_controller->raw_state();
 	m_controller->apply_axis_setting(state.axis, default_state.axis, m_settings.axis);
 	m_controller->apply_axis_setting(state.rotation, default_state.rotation, m_settings.rotation);
-	m_controller->apply_axis_setting(state.trigger, default_state.trigger, m_settings.trigger);
+	m_controller->apply_trigger_setting(state.trigger, default_state.trigger, m_settings.trigger);
 
 	if (m_controller->api() == InputAPI::SDLController)
 	{

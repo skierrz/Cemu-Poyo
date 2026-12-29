@@ -3,6 +3,7 @@
 #include "SwapchainInfoVk.h"
 
 #include "config/CemuConfig.h"
+#include "config/LaunchSettings.h"
 #include "WindowSystem.h"
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/HW/Latte/Core/LatteTiming.h"
@@ -340,10 +341,12 @@ VkPresentModeKHR SwapchainInfoVk::ChoosePresentMode(const std::vector<VkPresentM
 		return VK_PRESENT_MODE_FIFO_KHR;
 	}
 	const auto vsyncState = (VSync)GetConfig().vsync.GetValue();
+	const bool isForGlory = LaunchSettings::IsForGloryEnabled();
 	if (rollback)
 	{
-		// Live rollback prefers tear-free MAILBOX -> IMMEDIATE -> FIFO, never stalling with m_maxQueued=1
-		if (vsyncState == VSync::FIFO || vsyncState == VSync::SYNC_AND_LIMIT)
+		// Live rollback prefers tear-free MAILBOX -> IMMEDIATE -> FIFO, never stalling with m_maxQueued=1.
+		// Never honor SYNC_AND_LIMIT under rollback or 4Glory so LatteTiming_EnableHostDrivenVSync cannot latch.
+		if (vsyncState == VSync::FIFO)
 			return VK_PRESENT_MODE_FIFO_KHR;
 		if (std::find(modes.cbegin(), modes.cend(), VK_PRESENT_MODE_MAILBOX_KHR) != modes.cend())
 			return VK_PRESENT_MODE_MAILBOX_KHR;
@@ -358,7 +361,7 @@ VkPresentModeKHR SwapchainInfoVk::ChoosePresentMode(const std::vector<VkPresentM
 
 		cemuLog_log(LogType::Force, "Vulkan: Can't find mailbox present mode");
 	}
-	else if (vsyncState == VSync::Immediate)
+	else if (vsyncState == VSync::Immediate || (isForGlory && vsyncState == VSync::SYNC_AND_LIMIT))
 	{
 		if (std::find(modes.cbegin(), modes.cend(), VK_PRESENT_MODE_IMMEDIATE_KHR) != modes.cend())
 			return VK_PRESENT_MODE_IMMEDIATE_KHR;
