@@ -5780,6 +5780,11 @@ namespace
 				BFG_CHECK(BrawlOnlineCore::RoomSetSitOut(0, true));
 				BFG_CHECK(drainMemberState(msFlags, msFid, msCid, msTeam));
 				BFG_CHECK((msFlags & kMmMemberStateSittingOut) != 0u);
+				BFG_CHECK((msFlags & kMmMemberStateReady) == 0u);
+
+				BFG_CHECK(BrawlOnlineCore::RoomSetSitOut(0, false));
+				BFG_CHECK(drainMemberState(msFlags, msFid, msCid, msTeam));
+				BFG_CHECK((msFlags & kMmMemberStateSittingOut) == 0u);
 
 				BrawlOnlineCore::RoomSetLocalLock(/*ready=*/true, /*game=*/1u, /*fighterId=*/18u, /*costumeId=*/3u);
 				BFG_CHECK(drainMemberState(msFlags, msFid, msCid, msTeam));
@@ -17522,6 +17527,269 @@ namespace
 
 		std::printf("  [PASS] Suite 75: 0.3.27 Bug #343 Boot-to-Online Pad Seeding & Post-RestoreBaseSnapshot Cursor Reconcile\n");
 	}
+
+	// 76. Phase A1: Host Sit-Out, RoomMemberStateExt (WATCHING/ForceSitOut/Kick/8P cap),
+	//     RoomWatch -> CSS latch cleanup, 8P RoomSetSlot/Teams, and BrawlOnline Room CSS status lines.
+	void TestV0328PhaseA1HostSitOut8pCapacityAndRoomWatchLatches()
+	{
+		namespace fs = std::filesystem;
+		using namespace ForGloryOnline::CoreBackend::Detail;
+		wiiunet::udp::ensure_wsa();
+
+		// 1. Wire round-trip for RoomMemberState (0x27) + 4B RoomMemberStateExt (guest + auth).
+		{
+			smash4_online::RoomMemberStateExt ext{};
+			ext.watching = true;
+			ext.action = smash4_online::RoomMemberAction::kForceSitOutOn;
+			ext.target_slot = 6u;
+			ext.max_players = 8u;
+
+			std::array<uint8_t, smash4_online::kAccountUidBytes> emptyUid{};
+			std::vector<uint8_t> wireGuest;
+			BFG_CHECK(EncodeRoomMemberState(1234ull, "PHSA23",
+			                                kMmMemberStateWantsRoster | kMmMemberStateRoomPrivate,
+			                                14u, 2u, smash4_online::kMatchNoTeam,
+			                                false, emptyUid, "", wireGuest, &ext));
+			BFG_CHECK(wireGuest.size() == 36u);
+			RoomMemberStatePacket dec{};
+			BFG_CHECK(DecodeRoomMemberState(wireGuest.data(), wireGuest.size(), dec));
+			BFG_CHECK(dec.clientId == 1234ull && dec.roomCode == "PHSA23");
+			BFG_CHECK(dec.hasExt && dec.ext.watching);
+			BFG_CHECK(dec.ext.action == smash4_online::RoomMemberAction::kForceSitOutOn);
+			BFG_CHECK(dec.ext.target_slot == 6u && dec.ext.max_players == 8u);
+
+			// Extensible >8P capacity (16 / 255) round-trips without wire break.
+			smash4_online::RoomMemberStateExt ext255{};
+			ext255.watching = false;
+			ext255.action = smash4_online::RoomMemberAction::kKick;
+			ext255.target_slot = 11u;
+			ext255.max_players = 255u;
+			std::array<uint8_t, smash4_online::kAccountUidBytes> uid{};
+			uid.fill(0x33u);
+			std::vector<uint8_t> wireAuth;
+			BFG_CHECK(EncodeRoomMemberState(5678ull, "PHSA23",
+			                                kMmMemberStateWantsRoster,
+			                                0xFFu, 0u, 0u,
+			                                true, uid, "v1.test-key-0123456789", wireAuth, &ext255));
+			BFG_CHECK(wireAuth.size() == 96u);
+			RoomMemberStatePacket decAuth{};
+			BFG_CHECK(DecodeRoomMemberState(wireAuth.data(), wireAuth.size(), decAuth));
+			BFG_CHECK(decAuth.hasExt && !decAuth.ext.watching);
+			BFG_CHECK(decAuth.ext.action == smash4_online::RoomMemberAction::kKick);
+			BFG_CHECK(decAuth.ext.target_slot == 11u && decAuth.ext.max_players == 255u);
+		}
+
+		// 2. Live CoreBackend mock-MM checks:
+		//    - RoomSetSitOut(0, true) clears local ready & emits sittingOut without ready
+		//    - Host RoomSetSitOut(1, true/false) sends ForceSitOutOn/Off wire packet (not local-only!)
+		//    - Host RoomKick(2) sends Kick wire packet; RoomKick(0) self-kick refused
+		//    - RoomSetWatching(true/false) clears ready on both enter & exit (zero stale ready latch!)
+		//    - RoomRoster bit 7 (kMmRosterFlagWatching) populates slot.watching and clears local ready
+		//    - RoomSetSlot / RoomSetTeamsMode lift cleanly to 8P (kMaxPlayers) without 4P clamp!
+		{
+			const fs::path tmpDir = fs::temp_directory_path() / "cemu_bella_forglory_phase_a1_test";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+			{
+				std::ofstream u(tmpDir / "user.json", std::ios::out | std::ios::binary | std::ios::trunc);
+				u << R"({"uid":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","displayName":"MilkHost","connectCode":"MLK#1"})";
+			}
+
+			wiiunet::udp::UdpSock mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			BFG_CHECK(mockMm != wiiunet::udp::kBadSock);
+			wiiunet::udp::set_nonblocking(mockMm);
+			sockaddr_in bindAddr{};
+			bindAddr.sin_family = AF_INET;
+			bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			bindAddr.sin_port = 0;
+			BFG_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0);
+			sockaddr_in bound{};
+			wiiunet::udp::SockLen blen = sizeof(bound);
+			BFG_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&bound), &blen) == 0);
+			const uint16_t mmPort = ntohs(bound.sin_port);
+
+			auto drainLastMemberState = [&](RoomMemberStatePacket& outPkt) -> bool {
+				bool got = false;
+				std::array<uint8_t, 2048> buf{};
+				for (int tries = 0; tries < 30; ++tries)
+				{
+					sockaddr_in from{};
+					wiiunet::udp::SockLen flen = sizeof(from);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()),
+						static_cast<int>(buf.size()), 0, reinterpret_cast<sockaddr*>(&from), &flen);
+					if (n > 0)
+					{
+						RoomMemberStatePacket tmp{};
+						if (DecodeRoomMemberState(buf.data(), static_cast<size_t>(n), tmp))
+						{
+							outPkt = std::move(tmp);
+							got = true;
+						}
+						continue;
+					}
+					if (got)
+						break;
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+				return got;
+			};
+
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+			BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", mmPort, "https://4glory.gg", {});
+			BFG_CHECK(BrawlOnlineCore::RoomCreate(false, false));
+
+			// Receive RoomCreate and answer with RoomReply (slot 0, 4/8) + RoomRoster with 3 members.
+			sockaddr_in clientAddr{};
+			smash4_online::MmPacket rxCreate{};
+			{
+				std::array<uint8_t, 2048> buf{};
+				bool gotCreate = false;
+				for (int tries = 0; tries < 60 && !gotCreate; ++tries)
+				{
+					wiiunet::udp::SockLen flen = sizeof(clientAddr);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()),
+						static_cast<int>(buf.size()), 0, reinterpret_cast<sockaddr*>(&clientAddr), &flen);
+					if (n > 0 && smash4_online::decode_mm_packet(buf.data(), static_cast<size_t>(n), rxCreate) &&
+					    rxCreate.type == smash4_online::MmMsgType::kRoomCreate)
+					{
+						gotCreate = true;
+					}
+					else
+					{
+						std::this_thread::sleep_for(std::chrono::milliseconds(5));
+					}
+				}
+				BFG_CHECK(gotCreate);
+			}
+			{
+				smash4_online::MmPacket rep{};
+				rep.type = smash4_online::MmMsgType::kRoomReply;
+				rep.status = smash4_online::MatchmakingError::kOk;
+				rep.client_id = rxCreate.client_id;
+				rep.room_code = rxCreate.room_code;
+				rep.local_slot = 0u;
+				rep.current_players = 3u;
+				rep.max_players = 4u;
+				std::vector<uint8_t> w;
+				BFG_CHECK(smash4_online::encode_mm_packet(rep, w));
+				::sendto(mockMm, reinterpret_cast<const char*>(w.data()), static_cast<int>(w.size()), 0,
+				         reinterpret_cast<const sockaddr*>(&clientAddr), sizeof(clientAddr));
+				std::this_thread::sleep_for(std::chrono::milliseconds(15));
+				BrawlOnlineCore::GameAliveBeat();
+			}
+			{
+				RoomRosterPacket rp{};
+				rp.roomCode = rxCreate.room_code;
+				rp.hostSlot = 0u;
+				rp.rosterSeq = 1u;
+				rp.members.push_back({ 0u, static_cast<uint8_t>(kMmRosterFlagOccupied | kMmRosterFlagIsHost), 0xFFu, 4u, 0u, "MLK#1", "MilkHost" });
+				rp.members.push_back({ 1u, static_cast<uint8_t>(kMmRosterFlagOccupied | kMmRosterFlagReady), 0xFFu, 5u, 0u, "G1#1", "Guest1" });
+				rp.members.push_back({ 2u, static_cast<uint8_t>(kMmRosterFlagOccupied | kMmRosterFlagWatching), 0xFFu, 6u, 0u, "G2#2", "Watcher2" });
+				std::vector<uint8_t> rw;
+				BFG_CHECK(EncodeRoomRoster(rp, rw));
+				::sendto(mockMm, reinterpret_cast<const char*>(rw.data()), static_cast<int>(rw.size()), 0,
+				         reinterpret_cast<const sockaddr*>(&clientAddr), sizeof(clientAddr));
+				std::this_thread::sleep_for(std::chrono::milliseconds(15));
+				BrawlOnlineCore::GameAliveBeat();
+			}
+			{
+				const auto s = BrawlOnlineCore::GetRoomSnapshot();
+				BFG_CHECK(s.inRoom && s.isHost && s.slots.size() >= 4u);
+				BFG_CHECK(s.slots[2].occupied && s.slots[2].watching && !s.slots[2].ready);
+			}
+
+			// Ready up then sit out -> ready MUST clear immediately on wire & snapshot!
+			BrawlOnlineCore::RoomSetLocalLock(true, 1u, 4u, 0u);
+			RoomMemberStatePacket rxMs{};
+			BFG_CHECK(drainLastMemberState(rxMs));
+			BFG_CHECK((rxMs.flags & kMmMemberStateReady) != 0u);
+
+			BFG_CHECK(BrawlOnlineCore::RoomSetSitOut(0, true));
+			BFG_CHECK(drainLastMemberState(rxMs));
+			BFG_CHECK((rxMs.flags & kMmMemberStateSittingOut) != 0u);
+			BFG_CHECK((rxMs.flags & kMmMemberStateReady) == 0u);
+			BFG_CHECK(!BrawlOnlineCore::GetRoomSnapshot().slots[0].ready);
+
+			// Host force-sit-out guest slot 1 -> emits ForceSitOutOn / ForceSitOutOff over wire!
+			BFG_CHECK(BrawlOnlineCore::RoomSetSitOut(1, true));
+			BFG_CHECK(drainLastMemberState(rxMs));
+			BFG_CHECK(rxMs.hasExt && rxMs.ext.action == smash4_online::RoomMemberAction::kForceSitOutOn && rxMs.ext.target_slot == 1u);
+
+			BFG_CHECK(BrawlOnlineCore::RoomSetSitOut(1, false));
+			BFG_CHECK(drainLastMemberState(rxMs));
+			BFG_CHECK(rxMs.hasExt && rxMs.ext.action == smash4_online::RoomMemberAction::kForceSitOutOff && rxMs.ext.target_slot == 1u);
+
+			// Host kick guest slot 2 -> emits Kick over wire; self-kick slot 0 refused!
+			BFG_CHECK(!BrawlOnlineCore::RoomKick(0));
+			BFG_CHECK(BrawlOnlineCore::RoomKick(2));
+			BFG_CHECK(drainLastMemberState(rxMs));
+			BFG_CHECK(rxMs.hasExt && rxMs.ext.action == smash4_online::RoomMemberAction::kKick && rxMs.ext.target_slot == 2u);
+
+			// Un-sit-out, enter watching=true, then exit watching=false -> ready MUST stay false!
+			BFG_CHECK(BrawlOnlineCore::RoomSetSitOut(0, false));
+			(void)drainLastMemberState(rxMs);
+			BrawlOnlineCore::RoomSetLocalLock(true, 1u, 4u, 0u);
+			(void)drainLastMemberState(rxMs);
+			BFG_CHECK(BrawlOnlineCore::RoomSetWatching(true));
+			BFG_CHECK(drainLastMemberState(rxMs));
+			BFG_CHECK(rxMs.hasExt && rxMs.ext.watching && (rxMs.flags & kMmMemberStateReady) == 0u);
+			BFG_CHECK(BrawlOnlineCore::GetRoomSnapshot().slots[0].watching && !BrawlOnlineCore::GetRoomSnapshot().slots[0].ready);
+
+			BFG_CHECK(BrawlOnlineCore::RoomSetWatching(false));
+			BFG_CHECK(drainLastMemberState(rxMs));
+			BFG_CHECK((!rxMs.hasExt || !rxMs.ext.watching) && (rxMs.flags & kMmMemberStateReady) == 0u);
+			BFG_CHECK(!BrawlOnlineCore::GetRoomSnapshot().slots[0].watching && !BrawlOnlineCore::GetRoomSnapshot().slots[0].ready);
+
+			// Lift room capacity to 8P via RoomSetSlot(7, true) & verify Teams preserves 8P (zero 4P clamp!).
+			BFG_CHECK(BrawlOnlineCore::RoomSetSlot(7, true));
+			BFG_CHECK(drainLastMemberState(rxMs));
+			BFG_CHECK(rxMs.hasExt && rxMs.ext.max_players == 8u);
+			BFG_CHECK(BrawlOnlineCore::RoomSetTeams(true));
+			BFG_CHECK(drainLastMemberState(rxMs));
+			BFG_CHECK(rxMs.hasExt && rxMs.ext.max_players == 8u);
+
+			BrawlOnlineCore::Shutdown();
+			ForGloryOnline::CoreBackend::SetActive(false);
+			wiiunet::udp::close_sock(mockMm);
+			fs::remove_all(tmpDir, ec);
+		}
+
+		// 3. BrawlOnline-clear Room CSS status line helper checks.
+		{
+			BrawlOnlineCore::RoomSnapshot s{};
+			s.inRoom = true;
+			s.localSlot = 0;
+			s.slots.resize(4);
+			s.slots[0].occupied = true; s.slots[0].name = "Milk"; s.slots[0].sittingOut = true;
+			s.slots[1].occupied = true; s.slots[1].name = "Guest1"; s.slots[1].ready = true;
+			BFG_CHECK(Smash4Online::BuildRoomCssStatusLine(s, false, false) == "Sitting out - Press START to play");
+
+			s.slots[0].sittingOut = false;
+			s.slots[1].sittingOut = true;
+			BFG_CHECK(Smash4Online::BuildRoomCssStatusLine(s, false, true) == "Need 2 players");
+
+			s.slots[1].sittingOut = false;
+			s.slots[1].ready = false;
+			s.teams = true;
+			s.slots[0].team = 0u;
+			s.slots[1].team = 0u;
+			BFG_CHECK(Smash4Online::BuildRoomCssStatusLine(s, false, true) == "Need 2 teams");
+
+			s.slots[1].team = 1u;
+			BFG_CHECK(Smash4Online::BuildRoomCssStatusLine(s, false, false) == "Select your character");
+			BFG_CHECK(Smash4Online::BuildRoomCssStatusLine(s, false, true) == "Press START to ready");
+
+			s.slots[0].ready = true;
+			BFG_CHECK(Smash4Online::BuildRoomCssStatusLine(s, true, true) == "Waiting on: Guest1");
+
+			s.slots[1].ready = true;
+			BFG_CHECK(Smash4Online::BuildRoomCssStatusLine(s, true, true) == "Starting match...");
+		}
+
+		std::printf("  [PASS] Suite 76: Phase A1 Host Sit-Out, 8P Capacity, Host Controls, RoomWatch Latches & Status Line\n");
+	}
 } // namespace
 
 int main()
@@ -17750,10 +18018,13 @@ int main()
 		std::printf("[74/75] TestV0327CrossFeatureCompositionSuite...\n");
 		std::fflush(stdout);
 		TestV0327CrossFeatureCompositionSuite();
-		std::printf("[75/75] TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile...\n");
+		std::printf("[75/76] TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile...\n");
 		std::fflush(stdout);
 		TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 75 SUITES PASSED\n");
+		std::printf("[76/76] TestV0328PhaseA1HostSitOut8pCapacityAndRoomWatchLatches...\n");
+		std::fflush(stdout);
+		TestV0328PhaseA1HostSitOut8pCapacityAndRoomWatchLatches();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 76 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

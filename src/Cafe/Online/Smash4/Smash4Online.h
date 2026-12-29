@@ -3115,7 +3115,67 @@ namespace Smash4Online
 	bool RoomSetVisibility(BrawlOnlineCore::RoomVisibility vis);
 	bool RoomSetTeamsMode(BrawlOnlineCore::RoomTeamsMode mode);
 	bool RoomSetTeamColor(uint8_t team0to2);
-	bool RoomSetSitOut(int slot0to3, bool sitOut);
+	bool RoomSetSitOut(int slot0to7, bool sitOut);
+	bool RoomSetWatching(bool watching);
+	bool RoomKick(int slot0to7);
+
+	// Pure BrawlOnline-clear Room CSS status line builder (unit-tested in CTest).
+	inline std::string BuildRoomCssStatusLine(
+		const BrawlOnlineCore::RoomSnapshot& rm,
+		bool localReady,
+		bool localCoinPlaced)
+	{
+		if (!rm.inRoom)
+			return rm.statusText.empty() ? "Connecting to room..." : rm.statusText;
+		if (rm.localSlot >= 0 && rm.localSlot < static_cast<int>(rm.slots.size()))
+		{
+			const auto& localSl = rm.slots[static_cast<size_t>(rm.localSlot)];
+			if (localSl.watching)
+				return "Watching match - Press B to return";
+			if (localSl.sittingOut)
+				return "Sitting out - Press START to play";
+		}
+		int activePlaying = 0;
+		bool hasTeam0 = false;
+		bool hasTeam1 = false;
+		bool hasTeam2 = false;
+		for (const auto& sl : rm.slots)
+		{
+			if (!sl.occupied || sl.sittingOut || sl.watching)
+				continue;
+			++activePlaying;
+			if (sl.team == 0u) hasTeam0 = true;
+			else if (sl.team == 1u) hasTeam1 = true;
+			else hasTeam2 = true;
+		}
+		if (activePlaying < 2)
+			return "Need 2 players";
+		if (rm.teams)
+		{
+			const int distinctTeams = (hasTeam0 ? 1 : 0) + (hasTeam1 ? 1 : 0) + (hasTeam2 ? 1 : 0);
+			if (distinctTeams < 2)
+				return "Need 2 teams";
+		}
+		if (!localReady)
+			return localCoinPlaced ? "Press START to ready" : "Select your character";
+		std::string waitingNames;
+		int waitingCount = 0;
+		for (int i = 0; i < static_cast<int>(rm.slots.size()); ++i)
+		{
+			const auto& sl = rm.slots[static_cast<size_t>(i)];
+			if (!sl.occupied || sl.sittingOut || sl.watching || i == rm.localSlot)
+				continue;
+			if (sl.ready && !sl.inGame)
+				continue;
+			if (waitingCount > 0)
+				waitingNames += ", ";
+			waitingNames += !sl.name.empty() ? sl.name : ("Player " + std::to_string(i + 1));
+			++waitingCount;
+		}
+		if (waitingCount > 0)
+			return "Waiting on: " + waitingNames;
+		return "Starting match...";
+	}
 	void EnterStageSelectForStrike(const MatchSetup& setup, int localPort,
 	                               const std::vector<uint16_t>& starters = {},
 	                               const std::vector<uint16_t>& counterpicks = {},

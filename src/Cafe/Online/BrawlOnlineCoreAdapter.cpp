@@ -840,11 +840,11 @@ namespace BrawlOnlineCore
 #endif
 	}
 
-	bool RoomSetSitOut(int slot0to3, bool sitOut)
+	bool RoomSetSitOut(int slot0to7, bool sitOut)
 	{
-		FORGLORY_DELEGATE_RET(RoomSetSitOut, slot0to3, sitOut);
+		FORGLORY_DELEGATE_RET(RoomSetSitOut, slot0to7, sitOut);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
-		if (slot0to3 < 0 || slot0to3 >= 4)
+		if (slot0to7 < 0 || slot0to7 >= 4)
 			return false;
 		{
 			std::lock_guard lk(g_mtx);
@@ -853,14 +853,27 @@ namespace BrawlOnlineCore
 		}
 		Online::Rooms::Request req{};
 		req.op = Online::Rooms::Op::SitOut;
-		req.slot = slot0to3 + 1; // 1-based on wire
+		req.slot = slot0to7 + 1; // 1-based on wire
 		req.flag = sitOut;
 		Online::Rooms::Submit(req);
 		return true;
 #else
-		(void)slot0to3; (void)sitOut;
+		(void)slot0to7; (void)sitOut;
 		return false;
 #endif
+	}
+
+	bool RoomSetWatching(bool watching)
+	{
+		FORGLORY_DELEGATE_RET(RoomSetWatching, watching);
+		(void)watching;
+		return false;
+	}
+
+	bool RoomKick(int slot0to7)
+	{
+		FORGLORY_DELEGATE_RET(RoomKick, slot0to7);
+		return RoomSetSlot(slot0to7, false);
 	}
 
 	void RoomSetLocalLock(bool ready, uint32_t game, uint8_t fighterId, uint8_t costumeId, uint8_t stocks)

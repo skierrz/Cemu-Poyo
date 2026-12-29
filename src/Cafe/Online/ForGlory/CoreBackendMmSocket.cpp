@@ -528,7 +528,8 @@ namespace ForGloryOnline::CoreBackend
 		                           bool hasAccount,
 		                           const std::array<uint8_t, smash4_online::kAccountUidBytes>& uid,
 		                           std::string_view playKey,
-		                           std::vector<uint8_t>& out) noexcept
+		                           std::vector<uint8_t>& out,
+		                           const smash4_online::RoomMemberStateExt* ext) noexcept
 		{
 			out.clear();
 			if (clientId == 0ull || roomCode.empty() || roomCode.size() > smash4_online::kMmRoomCodeMax ||
@@ -541,8 +542,15 @@ namespace ForGloryOnline::CoreBackend
 			{
 				return false;
 			}
-			const size_t bodyLen = kMmRoomMemberStateFixedBodyBytes +
+			uint8_t extBytes[smash4_online::kMmRoomMemberStateExtBytes]{};
+			const bool hasExt = (ext != nullptr);
+			if (hasExt && !smash4_online::encode_room_member_state_ext(*ext, extBytes))
+			{
+				return false;
+			}
+			const size_t baseBodyLen = kMmRoomMemberStateFixedBodyBytes +
 				(hasAccount ? (smash4_online::kAccountUidBytes + smash4_online::kPlayKeyWireMax) : 0u);
+			const size_t bodyLen = baseBodyLen + (hasExt ? smash4_online::kMmRoomMemberStateExtBytes : 0u);
 			const size_t totalLen = smash4_online::kMmHeaderBytes + bodyLen;
 			out.assign(totalLen, 0u);
 
@@ -552,7 +560,7 @@ namespace ForGloryOnline::CoreBackend
 			out[5] = kMmMsgRoomMemberState;
 			wiiunet::wire::write_u16_le(out.data() + 6u, static_cast<uint16_t>(bodyLen));
 
-			// 20B fixed body + optional 60B AccountAuth trailer
+			// 20B fixed body + optional 60B AccountAuth trailer + optional 4B RoomMemberStateExt trailer
 			uint8_t* body = out.data() + smash4_online::kMmHeaderBytes;
 			wiiunet::wire::write_u64_le(body + 0u, clientId);
 			std::memcpy(body + 8u, roomCode.data(), roomCode.size());
@@ -568,10 +576,77 @@ namespace ForGloryOnline::CoreBackend
 				std::memcpy(body + 20u, uid.data(), smash4_online::kAccountUidBytes);
 				std::memcpy(body + 20u + smash4_online::kAccountUidBytes, playKey.data(), playKey.size());
 			}
+			if (hasExt)
+			{
+				std::memcpy(body + baseBodyLen, extBytes, smash4_online::kMmRoomMemberStateExtBytes);
+			}
 
 			const uint32_t c0 = wiiunet::crc32(out.data(), 8u, 0u);
 			const uint32_t crc = wiiunet::crc32(body, bodyLen, c0);
 			wiiunet::wire::write_u32_le(out.data() + 8u, crc);
+			return true;
+		}
+
+		bool DecodeRoomMemberState(const uint8_t* data, size_t len, RoomMemberStatePacket& out) noexcept
+		{
+			out = {};
+			if (!data || len < kMmRoomMemberStateMinWireBytes || len > smash4_online::kMmMaxDatagramBytes)
+				return false;
+			if (wiiunet::wire::rd_u32_le(data + 0u) != smash4_online::kMmMagic ||
+			    data[4] != smash4_online::kMmVersion ||
+			    data[5] != kMmMsgRoomMemberState)
+			{
+				return false;
+			}
+			const uint16_t bodyLen = wiiunet::wire::rd_u16_le(data + 6u);
+			if (smash4_online::kMmHeaderBytes + static_cast<size_t>(bodyLen) != len)
+				return false;
+			const uint8_t* body = data + smash4_online::kMmHeaderBytes;
+			const uint32_t wireCrc = wiiunet::wire::rd_u32_le(data + 8u);
+			const uint32_t calcCrc = wiiunet::crc32(body, bodyLen, wiiunet::crc32(data, 8u, 0u));
+			if (wireCrc != calcCrc)
+				return false;
+
+			const uint64_t clientId = wiiunet::wire::rd_u64_le(body + 0u);
+			std::string code;
+			if (!ReadFixedWireString(body + 8u, smash4_online::kMmRoomCodeMax, code) || code.empty())
+				return false;
+			const uint8_t flags = body[16];
+			const bool hasAccount = (flags & kMmMemberStateHasAccount) != 0u;
+			const size_t baseLen = kMmRoomMemberStateFixedBodyBytes +
+				(hasAccount ? (smash4_online::kAccountUidBytes + smash4_online::kPlayKeyWireMax) : 0u);
+			if (bodyLen != baseLen && bodyLen != baseLen + smash4_online::kMmRoomMemberStateExtBytes)
+				return false;
+
+			out.clientId = clientId;
+			out.roomCode = std::move(code);
+			out.flags = flags;
+			out.fighterId = body[17];
+			out.costumeId = body[18];
+			out.teamId = body[19];
+			out.hasAccount = hasAccount;
+			if (hasAccount)
+			{
+				std::memcpy(out.uid.data(), body + 20u, smash4_online::kAccountUidBytes);
+				if (!ReadFixedWireString(body + 20u + smash4_online::kAccountUidBytes,
+				                         smash4_online::kPlayKeyWireMax,
+				                         out.playKey) ||
+				    out.playKey.empty())
+				{
+					out = {};
+					return false;
+				}
+			}
+			if (bodyLen == baseLen + smash4_online::kMmRoomMemberStateExtBytes)
+			{
+				if (!smash4_online::decode_room_member_state_ext(
+						body + baseLen, smash4_online::kMmRoomMemberStateExtBytes, out.ext))
+				{
+					out = {};
+					return false;
+				}
+				out.hasExt = true;
+			}
 			return true;
 		}
 

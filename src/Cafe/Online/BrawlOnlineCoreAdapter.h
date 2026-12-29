@@ -288,8 +288,12 @@ namespace BrawlOnlineCore
 	bool RoomSetPublic(bool isPublic);
 	// Player: set own team color (0=Red, 1=Blue, 2=Green).
 	bool RoomSetTeamColor(uint8_t team0to2);
-	// Toggle SIT OUT / PLAY (player self, or host for any slot 0..3).
-	bool RoomSetSitOut(int slot0to3, bool sitOut);
+	// Toggle SIT OUT / PLAY (player self, or host for any slot 0..7).
+	bool RoomSetSitOut(int slot0to7, bool sitOut);
+	// Local player: set RoomWatch in-room spectating flag (clears ready/startRequested).
+	bool RoomSetWatching(bool watching);
+	// Host: kick an occupied non-host slot (0..7).
+	bool RoomKick(int slot0to7);
 	void RoomSetLocalLock(bool ready, uint32_t game, uint8_t fighterId, uint8_t costumeId, uint8_t stocks = 2);
 	void RoomSetScreen(uint8_t screen);
 	void RoomSetScene(const std::string& scene);
