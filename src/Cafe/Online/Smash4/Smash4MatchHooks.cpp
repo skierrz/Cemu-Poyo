@@ -306,6 +306,11 @@ namespace Smash4Online::Detail
 #if defined(ENABLE_4GLORY_PLUGIN)
 			if (IsForGloryMode())
 			{
+				if (!ForGloryOnline::IsOfflineMatchGameplayScene(targetScene) &&
+				    g_state.load(std::memory_order_acquire) != State::InMatchRollback)
+				{
+					g_inMeleeScene.store(false, std::memory_order_release);
+				}
 				ForGloryOnline::CoreBackend::SetCurrentSceneName(targetScene);
 				ForGloryOnline::Extensions::OnSceneChange(targetScene);
 			}
@@ -1124,11 +1129,29 @@ namespace Smash4Online::Detail
 		g_meleeIntroAbortGate.Reset();
 		if (!g_inPracticeQueue.load(std::memory_order_acquire))
 			g_inMeleeScene.store(true, std::memory_order_release);
+		bool onlineCssNowForDelay = false;
+		bool inRoomNowForDelay = false;
 		{
 			std::lock_guard lk(g_mtx);
 			g_onCssLive = false;
+			onlineCssNowForDelay = g_onlineCssSession;
+			inRoomNowForDelay = g_inRoomSessionMode;
 			BumpFilterSnapEpoch();
 		}
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+		{
+			const State stNow = g_state.load(std::memory_order_acquire);
+			const bool offlineMatchNow =
+				!g_inPracticeQueue.load(std::memory_order_acquire) &&
+				!onlineCssNowForDelay &&
+				!inRoomNowForDelay &&
+				(stNow == State::LocalCssIdle || stNow == State::Booting) &&
+				!Rollback::IsSessionRunning() &&
+				!Rollback::IsReplayPlaybackActive();
+			ForGloryOnline::Extensions::SetOfflineDelayMatchActive(offlineMatchNow);
+		}
+#endif
 		if (g_state.load(std::memory_order_relaxed) == State::LaunchingMatch)
 		{
 			VulkanRenderer_ResetMatchStats();
@@ -1759,6 +1782,10 @@ namespace Smash4Online::Detail
 	{
 		g_meleeIntroAbortGate.Reset();
 		g_inMeleeScene.store(false, std::memory_order_release);
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+			ForGloryOnline::Extensions::SetOfflineDelayMatchActive(false);
+#endif
 		// Universal Bug #5 safety guard: clear leaked disable_display_buffer_swap ([0x10423DCC]+0x2048,
 		// retail 0x03301314) if xscene_result exited before end_disable_display_buffer_swap(), so video
 		// buffer swaps can never remain frozen through MeleeScene teardown into CSS.
@@ -1806,6 +1833,10 @@ namespace Smash4Online::Detail
 	{
 		g_meleeIntroAbortGate.Reset();
 		g_inMeleeScene.store(false, std::memory_order_release);
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+			ForGloryOnline::Extensions::SetOfflineDelayMatchActive(false);
+#endif
 		if (g_abortingToCss.load(std::memory_order_relaxed))
 			cemuLog_log(LogType::Force, "[Smash4Online] Native LRAS exit: MeleeLocalSequenceScene::State5_ReturnToCSS");
 		if (g_state.load(std::memory_order_relaxed) == State::InMatchRollback)
@@ -1843,6 +1874,10 @@ namespace Smash4Online::Detail
 		g_liveMatchFrameCached.store(0u, std::memory_order_release);
 		g_meleeIntroAbortGate.Reset();
 		g_inMeleeScene.store(false, std::memory_order_release);
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+			ForGloryOnline::Extensions::SetOfflineDelayMatchActive(false);
+#endif
 		g_activeMatchPauseEnabled.store(false, std::memory_order_release);
 		g_inNativeRuleFlow.store(false, std::memory_order_release);
 		ClearNativeRuleMsbtOverrides();

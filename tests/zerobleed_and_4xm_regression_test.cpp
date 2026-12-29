@@ -2116,11 +2116,11 @@ namespace
 				"Counterpick - ???? picked Random (45s)", "G2 Loser counterpick Random (200u) + blind strip");
 
 			const float cssChatOff1080 = ComputeCssChatTopOffsetPx(1080.0f, /*compact4xmCss=*/false);
-			CHECK(cssChatOff1080 >= 320.0f && cssChatOff1080 <= 340.0f,
-				"Collapsed > Chat (T) on 1080p Vanilla CSS sits cleanly in open sky left of Row 3 (clear of Back/Mario/Link)");
+			CHECK(cssChatOff1080 >= 105.0f && cssChatOff1080 <= 120.0f,
+				"Collapsed > Chat (T) on 1080p Vanilla CSS sits cleanly below top-left Back icon (never ~31% height)");
 			const float cssChatOff720 = ComputeCssChatTopOffsetPx(720.0f, /*compact4xmCss=*/false);
-			CHECK(cssChatOff720 >= 216.0f && cssChatOff720 <= 228.0f,
-				"Collapsed > Chat (T) on 720p Vanilla CSS sits cleanly in open sky left of Row 3");
+			CHECK(cssChatOff720 >= 70.0f && cssChatOff720 <= 82.0f,
+				"Collapsed > Chat (T) on 720p Vanilla CSS sits cleanly below top-left Back icon");
 			const float cssChatOff4xm1080 = ComputeCssChatTopOffsetPx(1080.0f, /*compact4xmCss=*/true);
 			CHECK(cssChatOff4xm1080 >= 90.0f && cssChatOff4xm1080 <= 106.0f,
 				"Collapsed > Chat (T) on 1080p 4xM CSS clears back arrow and stays strictly above Row 1");

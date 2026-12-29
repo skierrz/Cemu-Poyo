@@ -59,6 +59,7 @@ namespace ForGloryOnline::CoreBackend
 			                        g_stage.active ||
 			                        (g_roomScreen == 2u) ||
 			                        (g_roomScreen == 3u);
+			st.inOfflineMatch = IsOfflineMatchGameplayScene(g_currentScene) && !st.IsOnlineSuppressed();
 			return st;
 		}
 
@@ -227,7 +228,9 @@ namespace ForGloryOnline::CoreBackend
 			}
 			root["pid"] = picojson::value(static_cast<double>(pid));
 			{
-				const int curOnlineDelay = g_transport.InputDelay();
+				const bool onlineMatchActive = g_transport.IsConnected();
+				const auto reportedOnlineDelay = ResolveReportedOnlineInputDelayForStatus(
+					onlineMatchActive, g_transport.InputDelay());
 				const auto onlinePol = g_transport.ActiveDelayPolicy();
 				const int configuredOffline = g_offlineDelayPolicy.enabled
 					? (g_offlineDelayPolicy.matchOnlineDelay
@@ -237,7 +240,9 @@ namespace ForGloryOnline::CoreBackend
 				const int effectiveOfflineNow = ComputeEffectiveOfflineDelayFrames(
 					g_offlineDelayPolicy, onlinePol, g_lastOnlineDelayFrames, CurrentOfflineDelayRuntimeLocked());
 				picojson::object delayObj;
-				delayObj["current"] = picojson::value(static_cast<double>(curOnlineDelay));
+				delayObj["current"] = reportedOnlineDelay.has_value()
+					? picojson::value(static_cast<double>(*reportedOnlineDelay))
+					: picojson::value(); // JSON null outside active online matches (BrawlOnline Rooms.cpp:1200)
 				delayObj["offline"] = picojson::value(static_cast<double>(configuredOffline));
 				delayObj["offlineNow"] = picojson::value(static_cast<double>(effectiveOfflineNow));
 				delayObj["matchOnline"] = picojson::value(g_offlineDelayPolicy.matchOnlineDelay);

@@ -1443,6 +1443,218 @@ namespace
 			std::printf("[PASS] TestJapaneseCjkFontFallbackMergeAndAtlasBounds (no OS JP font on host)\n");
 		}
 	}
+
+	void TestGame1ToCssRematchNoDropAndCustomDragPreservation()
+	{
+		const std::filesystem::path dir =
+			std::filesystem::temp_directory_path() / "forglory_chat_ui_g1_css_rematch_test";
+		std::error_code ec;
+		std::filesystem::remove_all(dir, ec);
+		std::filesystem::create_directories(dir, ec);
+
+		constexpr float kSafeH = 1080.0f;
+		constexpr float kScale = 1.0f;
+		const float kPad = std::round(8.0f * kScale);
+		const float kVanillaCssOffset = std::round(kSafeH * 0.105f); // 113px (clears B Go Back; never ~31% / 329px!)
+		const float k4xmCssOffset = std::round(kSafeH * 0.090f);     // 97px
+		const float kMatchPingOffset =
+			ForGloryOnline::OnlineChatUi::ComputeTopLeftChatOffsetBelowPing(kSafeH, kScale);
+		const float kPingBottomY = kPad + ForGloryOnline::OnlineChatUi::ComputeTopLeftPingPillHeight(kSafeH, kScale);
+
+		// 1. Default auto-anchored chat across Pre-Game-1 CSS -> SSS -> Game 1 (below Ping) -> Rematch CSS:
+		//    Must stay cleanly in top-left (~11.2% Vanilla / ~9.7% 4xM), NEVER drop to ~31% height,
+		//    and clicking/collapsing across transitions must NEVER falsely latch customPos=1!
+		{
+			Harness h;
+			ForGloryOnline::OnlineChatUi::Reset();
+			ForGloryOnline::OnlineChatUi::Configure(dir);
+			h.frame.onCss = true;
+			h.frame.inMatch = false;
+			h.frame.onStageSelect = false;
+			h.frame.topOffsetPx = kVanillaCssOffset;
+			h.StepFrame();
+			h.StepFrame();
+
+			bool vis = false, coll = false;
+			float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+			CHAT_CHECK(vis && coll);
+			CHAT_CHECK(std::fabs(y0 - (kPad + kVanillaCssOffset)) <= 1.0f);
+			CHAT_CHECK(y0 < kSafeH * 0.15f); // Strictly top-left, never ~31%!
+
+			// Expand on pre-Game-1 CSS -> opens cleanly below Back icon, well above P1 card & Rows 3-5.
+			ImGuiWindow* win = h.ChatWindow();
+			CHAT_CHECK(win != nullptr);
+			h.ClickAt(h.CollapseButtonCenter(win));
+			h.StepFrame();
+			h.StepFrame();
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+			CHAT_CHECK(vis && !coll);
+			const float preG1OpenY = y0;
+			CHAT_CHECK(std::fabs(preG1OpenY - (kPad + kVanillaCssOffset)) <= 1.0f);
+			CHAT_CHECK(y1 < kSafeH * 0.45f); // Never touches READY TO FIGHT! or P1 card!
+
+			// Enter Stage Select -> auto-collapses top-right.
+			h.frame.onCss = false;
+			h.frame.onStageSelect = true;
+			h.frame.topOffsetPx = 0.0f;
+			h.StepFrame();
+			h.StepFrame();
+			CHAT_CHECK(win->Collapsed);
+
+			// Enter Game 1 In-Match -> expands cleanly directly below top-left Ping HUD (zero overlap!).
+			h.frame.onStageSelect = false;
+			h.frame.inMatch = true;
+			h.frame.topOffsetPx = kMatchPingOffset;
+			h.StepFrame();
+			h.StepFrame();
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+			CHAT_CHECK(vis && !coll);
+			CHAT_CHECK(y0 >= kPingBottomY + 7.0f);
+			CHAT_CHECK(std::fabs(y0 - (kPad + kMatchPingOffset)) <= 1.0f);
+
+			// Click inside open chat during Game 1 -> must NOT falsely latch customPos!
+			h.ClickAt(ImVec2((x0 + x1) * 0.5f, (y0 + y1) * 0.5f));
+			h.StepFrame();
+
+			// Return from Game 1 -> Rematch CSS: MUST match pre-Game-1 top-left anchor identically!
+			h.frame.inMatch = false;
+			h.frame.onCss = true;
+			h.frame.topOffsetPx = kVanillaCssOffset;
+			h.StepFrame();
+			h.StepFrame();
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+			CHAT_CHECK(vis && !coll);
+			CHAT_CHECK(std::fabs(y0 - preG1OpenY) <= 1.0f);
+			CHAT_CHECK(y0 < kSafeH * 0.15f);
+
+			// Verify 4xM compact CSS offset tracks identically cleanly without latching customPos.
+			h.frame.topOffsetPx = k4xmCssOffset;
+			h.StepFrame();
+			h.StepFrame();
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+			CHAT_CHECK(vis && !coll);
+			CHAT_CHECK(std::fabs(y0 - (kPad + k4xmCssOffset)) <= 1.0f);
+		}
+
+		// 2. Explicit user drag to TOP-LEFT (y = 12px on CSS):
+		//    - Stays at y = 12px on CSS (NOT pushed down by CSS topOffsetPx!).
+		//    - Temporarily shifts below top-left Ping HUD during Game 1 (never covers Ping!).
+		//    - Cleanly RESTORES back to y = 12px upon returning from Game 1 -> CSS (no permanent drop!).
+		{
+			std::filesystem::remove_all(dir, ec);
+			std::filesystem::create_directories(dir, ec);
+			Harness h;
+			ForGloryOnline::OnlineChatUi::Reset();
+			ForGloryOnline::OnlineChatUi::Configure(dir);
+			h.frame.onCss = true;
+			h.frame.inMatch = false;
+			h.frame.topOffsetPx = kVanillaCssOffset;
+			h.StepFrame();
+			h.StepFrame();
+
+			ImGuiWindow* win = h.ChatWindow();
+			CHAT_CHECK(win != nullptr);
+			h.ClickAt(h.CollapseButtonCenter(win));
+			h.StepFrame();
+			h.StepFrame();
+			CHAT_CHECK(!win->Collapsed);
+
+			// Explicitly drag upward near top-left (y ~ 14px).
+			const ImRect bar = win->TitleBarRect();
+			const ImVec2 dragStart(bar.Min.x + 80.0f, (bar.Min.y + bar.Max.y) * 0.5f);
+			const ImVec2 dragEnd(dragStart.x + 40.0f, dragStart.y - 108.0f);
+			h.StepFrame(dragStart, false);
+			h.StepFrame(dragStart, true);
+			h.StepFrame(dragEnd, true);
+			h.StepFrame(dragEnd, false);
+			h.StepFrame();
+
+			bool vis = false, coll = false;
+			float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+			CHAT_CHECK(vis && !coll);
+			const float customX = x0;
+			const float customY = y0;
+			CHAT_CHECK(customY <= 24.0f); // User dragged above CSS offset -> respected on CSS!
+
+			// Enter Game 1 In-Match -> temporarily clears top-left Ping HUD!
+			h.frame.onCss = false;
+			h.frame.inMatch = true;
+			h.frame.topOffsetPx = kMatchPingOffset;
+			h.StepFrame();
+			h.StepFrame();
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+			CHAT_CHECK(vis && !coll);
+			CHAT_CHECK(y0 >= kPingBottomY + 7.0f);
+
+			// Click inside chat while temporarily Ping-clamped -> MUST NOT overwrite saved customY!
+			h.ClickAt(ImVec2((x0 + x1) * 0.5f, (y0 + y1) * 0.5f));
+			h.StepFrame();
+
+			// Return to CSS -> MUST restore exact user-dragged customY (zero downward creep)!
+			h.frame.inMatch = false;
+			h.frame.onCss = true;
+			h.frame.topOffsetPx = kVanillaCssOffset;
+			h.StepFrame();
+			h.StepFrame();
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+			CHAT_CHECK(vis && !coll);
+			CHAT_CHECK(std::fabs(x0 - customX) <= 1.5f);
+			CHAT_CHECK(std::fabs(y0 - customY) <= 1.5f);
+		}
+
+		// 3. Explicit user drag to TOP-RIGHT (x > 1100, y ~ 16px):
+		//    Must stay at top-right y ~ 16px during BOTH CSS AND In-Match (never shifted down by left Ping!).
+		{
+			std::filesystem::remove_all(dir, ec);
+			std::filesystem::create_directories(dir, ec);
+			Harness h;
+			ForGloryOnline::OnlineChatUi::Reset();
+			ForGloryOnline::OnlineChatUi::Configure(dir);
+			h.frame.onCss = true;
+			h.frame.inMatch = false;
+			h.frame.topOffsetPx = kVanillaCssOffset;
+			h.StepFrame();
+			h.StepFrame();
+
+			ImGuiWindow* win = h.ChatWindow();
+			CHAT_CHECK(win != nullptr);
+			h.ClickAt(h.CollapseButtonCenter(win));
+			h.StepFrame();
+			h.StepFrame();
+
+			const ImRect bar = win->TitleBarRect();
+			const ImVec2 dragStart(bar.Min.x + 80.0f, (bar.Min.y + bar.Max.y) * 0.5f);
+			const ImVec2 dragEnd(dragStart.x + 1250.0f, dragStart.y - 105.0f);
+			h.StepFrame(dragStart, false);
+			h.StepFrame(dragStart, true);
+			h.StepFrame(dragEnd, true);
+			h.StepFrame(dragEnd, false);
+			h.StepFrame();
+
+			bool vis = false, coll = false;
+			float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+			CHAT_CHECK(vis && !coll);
+			CHAT_CHECK(x0 > 1100.0f && y0 <= 24.0f);
+			const float trX = x0;
+			const float trY = y0;
+
+			h.frame.onCss = false;
+			h.frame.inMatch = true;
+			h.frame.topOffsetPx = kMatchPingOffset;
+			h.StepFrame();
+			h.StepFrame();
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+			CHAT_CHECK(vis && !coll);
+			CHAT_CHECK(std::fabs(x0 - trX) <= 1.5f);
+			CHAT_CHECK(std::fabs(y0 - trY) <= 1.5f);
+		}
+
+		std::filesystem::remove_all(dir, ec);
+		std::printf("[PASS] TestGame1ToCssRematchNoDropAndCustomDragPreservation\n");
+	}
 } // namespace
 
 int main()
@@ -1463,6 +1675,7 @@ int main()
 	TestClipboardSanitizerMatrixAndEnsureClipboard();
 	TestInMatchIdleEmptyFadeAndSubHeaderDedup();
 	TestJapaneseCjkFontFallbackMergeAndAtlasBounds();
-	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (16/16)\n");
+	TestGame1ToCssRematchNoDropAndCustomDragPreservation();
+	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (17/17)\n");
 	return 0;
 }

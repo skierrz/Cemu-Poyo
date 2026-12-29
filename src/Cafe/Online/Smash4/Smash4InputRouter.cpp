@@ -2883,5 +2883,67 @@ namespace Smash4Online
 		}
 	}
 
+	bool ApplyOfflineGcSubframePacket(uint32_t port, GameCube::PadStatus* samples,
+	                                  size_t& inOutCount, size_t capacity)
+	{
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (!g_enabled.load(std::memory_order_relaxed) || !IsForGloryMode())
+			return false;
+		if (!samples || inOutCount == 0u || capacity == 0u || port >= 4u)
+			return false;
+		if (ForGloryOnline::Extensions::GetEffectiveOfflineInputDelayFrames() <= 0)
+			return false;
+
+		const size_t n = std::min<size_t>({ inOutCount, capacity, ForGloryOnline::OfflineGcFramePacket::kMaxSamples });
+		const GameCube::PadStatus templatePad = samples[n - 1u];
+
+		ForGloryOnline::OfflineGcFramePacket pkt{};
+		pkt.connected = templatePad.IsConnected();
+		if (pkt.connected)
+		{
+			pkt.count = static_cast<uint8_t>(n);
+			for (size_t i = 0u; i < n; ++i)
+			{
+				auto& dst = pkt.samples[i];
+				dst.connected = samples[i].IsConnected();
+				dst.buttons = samples[i].buttons;
+				dst.stickX = samples[i].stickX;
+				dst.stickY = samples[i].stickY;
+				dst.cStickX = samples[i].cStickX;
+				dst.cStickY = samples[i].cStickY;
+				dst.triggerL = samples[i].triggerL;
+				dst.triggerR = samples[i].triggerR;
+			}
+		}
+
+		if (!ForGloryOnline::Extensions::ApplyOfflineGcSubframePacketDelay(static_cast<int>(port), pkt))
+			return false;
+
+		const size_t outN = std::min<size_t>({ static_cast<size_t>(pkt.count), capacity, ForGloryOnline::OfflineGcFramePacket::kMaxSamples });
+		if (outN == 0u)
+			return false;
+		for (size_t i = 0u; i < outN; ++i)
+		{
+			GameCube::PadStatus outPad = templatePad;
+			outPad.buttons = pkt.samples[i].buttons;
+			outPad.stickX = pkt.samples[i].stickX;
+			outPad.stickY = pkt.samples[i].stickY;
+			outPad.cStickX = pkt.samples[i].cStickX;
+			outPad.cStickY = pkt.samples[i].cStickY;
+			outPad.triggerL = pkt.samples[i].triggerL;
+			outPad.triggerR = pkt.samples[i].triggerR;
+			samples[i] = outPad;
+		}
+		inOutCount = outN;
+		return true;
+#else
+		(void)port;
+		(void)samples;
+		(void)inOutCount;
+		(void)capacity;
+		return false;
+#endif
+	}
+
 
 } // namespace Smash4Online

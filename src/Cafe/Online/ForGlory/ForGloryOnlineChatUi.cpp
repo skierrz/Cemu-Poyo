@@ -325,6 +325,7 @@ namespace
 		float lastSafeH = 0.0f;
 		float lastTopClr = 0.0f;
 		float lastScale = 1.0f;
+		bool lastInMatch = false;
 		Geometry applied{};
 		// User's persisted/explicit collapse preference (updated only by user toggles or loaded config,
 		// Persistent user collapse preference (true = starts minimized on fresh profiles; once
@@ -410,6 +411,36 @@ namespace
 		const float maxY = std::max(minY, f.safeY + f.safeH - g.size.y);
 		g.pos.x = std::clamp(g.pos.x, f.safeX, maxX);
 		g.pos.y = std::clamp(g.pos.y, minY, maxY);
+		return g;
+	}
+
+	// Clamp window geometry respecting explicit user drags (customPos):
+	// - Auto-anchored (!customPos): always clears topOffsetPx (CSS Back icon / in-match Ping HUD).
+	// - User-dragged (customPos): stays at the user's explicit position inside the safe rect,
+	//   temporarily shifting below topOffsetPx ONLY during an active match when the window
+	//   horizontally overlaps the top-left Ping HUD strip.
+	Geometry ClampGeometryForState(Geometry g, bool customPos, const FrameInput& f, float fontPx) noexcept
+	{
+		if (!customPos)
+			return ClampGeometry(g, f, fontPx);
+
+		g = ClampToSafeRect(g, f, fontPx);
+		const float topClr = f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx);
+		if (f.inMatch && topClr > 0.0f)
+		{
+			const float pingProtectRightX = (f.topLeftBoxRightPx > 0.0f)
+				? (f.topLeftBoxRightPx + std::round(8.0f * f.scale))
+				: (f.safeX + std::max(f.safeW * 0.25f, 240.0f * f.scale));
+			if (g.pos.x < pingProtectRightX)
+			{
+				const float minY = f.safeY + std::round(8.0f * f.scale) + topClr;
+				if (g.pos.y < minY)
+				{
+					const float maxY = std::max(minY, f.safeY + f.safeH - g.size.y);
+					g.pos.y = std::clamp(minY, minY, maxY);
+				}
+			}
+		}
 		return g;
 	}
 
@@ -1803,6 +1834,7 @@ void Display(const FrameInput& f)
 			s.hasForceOverride = false;
 			s.restoreCollapsedOnActive = true;
 		}
+		s.interacting = false;
 		StopTyping(f);
 		return;
 	}
@@ -1829,6 +1861,7 @@ void Display(const FrameInput& f)
 			s.hasForceOverride = false;
 			s.restoreCollapsedOnActive = true;
 		}
+		s.interacting = false;
 		StopTyping(f);
 		if (s.peek)
 		{
@@ -1945,6 +1978,11 @@ void Display(const FrameInput& f)
 	}
 
 	const float topClrNow = f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx);
+	const bool layoutMetricsChanged =
+		std::abs(f.safeX - s.lastSafeX) > 0.5f || std::abs(f.safeY - s.lastSafeY) > 0.5f ||
+		std::abs(f.safeW - s.lastSafeW) > 0.5f || std::abs(f.safeH - s.lastSafeH) > 0.5f ||
+		std::abs(topClrNow - s.lastTopClr) > 0.5f || std::abs(f.scale - s.lastScale) > 0.01f;
+	const bool inMatchChanged = (f.inMatch != s.lastInMatch);
 	bool place = false;
 	if (!s.placed || io.DisplaySize.x != s.display.x || io.DisplaySize.y != s.display.y)
 	{
@@ -1975,14 +2013,17 @@ void Display(const FrameInput& f)
 		s.placed = true;
 		place = true;
 	}
-	else if (!s.customPos &&
-	         (std::abs(f.safeX - s.lastSafeX) > 0.5f || std::abs(f.safeY - s.lastSafeY) > 0.5f ||
-	          std::abs(f.safeW - s.lastSafeW) > 0.5f || std::abs(f.safeH - s.lastSafeH) > 0.5f ||
-	          std::abs(topClrNow - s.lastTopClr) > 0.5f || std::abs(f.scale - s.lastScale) > 0.01f))
+	else if (!s.customPos && layoutMetricsChanged)
 	{
 		Geometry def = DefaultGeometry(f, fontPx);
 		def.collapsed = s.applied.collapsed;
 		s.applied = def;
+		place = true;
+	}
+	else if (s.customPos && !s.interacting && (layoutMetricsChanged || inMatchChanged))
+	{
+		// Re-apply clamped user-dragged geometry across Match <-> CSS / viewport transitions so
+		// exiting a match cleanly restores the user's real saved pos after temporary Ping clamping.
 		place = true;
 	}
 	s.lastSafeX = f.safeX;
@@ -1991,6 +2032,7 @@ void Display(const FrameInput& f)
 	s.lastSafeH = f.safeH;
 	s.lastTopClr = topClrNow;
 	s.lastScale = f.scale;
+	s.lastInMatch = f.inMatch;
 
 	if (s.restoreCollapsedOnActive)
 	{
@@ -2047,6 +2089,7 @@ void Display(const FrameInput& f)
 	const float pillFramePadY = std::round(4.0f * f.scale);
 
 	ImGui::SetNextWindowCollapsed(collapsed, ImGuiCond_Always);
+	bool programmaticPlace = false;
 	if (collapsed)
 	{
 		const ImGuiStyle& style = ImGui::GetStyle();
@@ -2071,18 +2114,19 @@ void Display(const FrameInput& f)
 			: w;
 		ImGui::SetNextWindowPos(ImVec2(pillX, pillY), ImGuiCond_Always);
 		ImGui::SetNextWindowSize(ImVec2(fitW, pillH), ImGuiCond_Always);
+		programmaticPlace = true;
 	}
 	else
 	{
-		const float topPad = (topClrNow > 0.0f) ? std::round(8.0f * f.scale) : 0.0f;
-		const float minY = f.safeY + topPad + topClrNow;
-		const bool needsTopOffsetClamp = (topClrNow > 0.0f &&
-			((existingWin && existingWin->Pos.y < minY - 0.5f) || s.applied.pos.y < minY - 0.5f));
-		if (place || s.drawnCollapsed || needsTopOffsetClamp)
+		const Geometry clamped = ClampGeometryForState(s.applied, s.customPos, f, fontPx);
+		const bool needsStateClamp = (!s.interacting && existingWin != nullptr &&
+			(existingWin->Pos.y < clamped.pos.y - 0.5f &&
+			 ((!s.customPos && topClrNow > 0.0f) || (s.customPos && f.inMatch && topClrNow > 0.0f))));
+		if (place || s.drawnCollapsed || needsStateClamp)
 		{
-			const Geometry clamped = ClampGeometry(s.applied, f, fontPx);
 			ImGui::SetNextWindowPos(clamped.pos, ImGuiCond_Always);
 			ImGui::SetNextWindowSize(clamped.size, ImGuiCond_Always);
+			programmaticPlace = true;
 		}
 		ImGui::SetNextWindowSizeConstraints(
 			ImVec2(10.0f * fontPx, 6.0f * fontPx),
@@ -2307,19 +2351,31 @@ void Display(const FrameInput& f)
 	s.hovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows |
 		ImGuiHoveredFlags_AllowWhenBlockedByActiveItem |
 		ImGuiHoveredFlags_AllowWhenBlockedByPopup);
-	if (ImGui::IsMouseDown(ImGuiMouseButton_Left) && (s.hovered || s.interacting))
+	if (nowCollapsed || userToggled || programmaticPlace)
+	{
+		// Programmatic repositioning, collapse toggles, or collapsed-pill clicks must never
+		// falsely latch an explicit custom drag position across scene transitions.
+		s.interacting = false;
+	}
+	else if (ImGui::IsMouseDown(ImGuiMouseButton_Left) && (s.hovered || s.interacting))
 	{
 		s.interacting = true;
 	}
 	else if (s.interacting)
 	{
 		s.interacting = false;
-		const Geometry displayedRef = ClampGeometry(s.applied, f, fontPx);
-		if (!nowCollapsed && Differs(nowGeom, displayedRef))
+		const Geometry displayedRef = ClampGeometryForState(s.applied, s.customPos, f, fontPx);
+		const bool movedPos = std::abs(nowGeom.pos.x - displayedRef.pos.x) > 1.0f ||
+		                      std::abs(nowGeom.pos.y - displayedRef.pos.y) > 1.0f;
+		const bool resized = std::abs(nowGeom.size.x - displayedRef.size.x) > 1.0f ||
+		                     std::abs(nowGeom.size.y - displayedRef.size.y) > 1.0f;
+		if (movedPos || resized)
 		{
 			s.customPos = true;
-			s.applied.pos = nowGeom.pos;
-			s.applied.size = nowGeom.size;
+			if (movedPos)
+				s.applied.pos = nowGeom.pos;
+			if (resized)
+				s.applied.size = nowGeom.size;
 			Geometry toSave = s.applied;
 			toSave.collapsed = s.hasForceOverride ? s.userCollapsed : s.applied.collapsed;
 			SaveGeometry(toSave, true, io.DisplaySize);

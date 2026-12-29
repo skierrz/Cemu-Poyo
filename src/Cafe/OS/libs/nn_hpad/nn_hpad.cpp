@@ -385,13 +385,25 @@ namespace nn::hpad
 		// OR-accumulate trigger/release edges so sub-frame taps/releases are never dropped,
 		// and write newest-first into buffers[0..min(n,count)-1].
 		std::array<GameCube::PadStatus, nsyshid::GameCubeAdapterDevice::kSubframeRingCapacity> ringSamples{};
-		const size_t n = nsyshid::GameCubeAdapterDevice::DrainSubframeRing(
+		size_t n = nsyshid::GameCubeAdapterDevice::DrainSubframeRing(
 			chan, ringSamples.data(), ringSamples.size());
 		if (n > 0u)
 		{
+			// Offline match guest-frame-stepped GC input delay (1000 Hz burst-preserving):
+			// Runs ONCE per HPADRead on the intact oldest->newest burst (idempotent within the
+			// same guestFrame), replacing ringSamples[0..n-1] with the delayed frame's sub-frame
+			// samples so 1000 Hz accumTrig/accumRel edges survive with zero wall-clock drift.
+			bool offlineDelayed = false;
+			if (ggggChan == 0u && OnlinePlugin::GetActive() != nullptr)
+			{
+				offlineDelayed = OnlinePlugin::ApplyOfflineGcSubframePacket(
+					port, ringSamples.data(), n, ringSamples.size());
+			}
 			// Hoist online plugin check and connected-port mask ONCE outside the up-to-16-sample loop.
 			// Adapter 1 (ports 4..7) passes straight through in offline local 5-8P Smash.
-			const bool filterActive = (ggggChan == 0u) &&
+			// When offlineDelayed is true we are in an active offline match and already delayed the
+			// burst cleanly, so never re-enter FilterGCAdapterPorts inside the sub-frame loop.
+			const bool filterActive = !offlineDelayed && (ggggChan == 0u) &&
 			                          (OnlinePlugin::GetActive() != nullptr && OnlinePlugin::IsOverlayActive(false));
 			std::array<GameCube::PadStatus, GameCube::kNumPorts> baseConn{};
 			if (filterActive)

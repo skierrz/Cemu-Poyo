@@ -14472,11 +14472,11 @@ namespace
 		using namespace ForGloryOnline;
 		using namespace ForGloryOnline::Extensions;
 
-		// 62a. Match Offline env-override bug (#265): OFFLINE_INPUT_DELAY="0" + MATCH_OFFLINE_DELAY="1"
-		//      MUST preserve matchOnlineDelay=true and resolve to 3f default in Auto mode!
+		// 62a. Match Offline env-override + Auto profile usual fallback (Report #314 Phase 1+2):
+		//      OFFLINE_INPUT_DELAY="0" + MATCH_OFFLINE_DELAY="1" preserves matchOnlineDelay=true
+		//      and resolves to ProfileUsualDelayFrames (1f Normal/Aggressive, 2f Smooth; NEVER 3f!),
+		//      strictly gated to active offline matches (inOfflineMatch=true, 0f in Menus/CSS).
 		{
-			BFG_CHECK(kDefaultMatchOfflineDelayFrames == 3);
-
 			const auto pBugFix = ResolveOfflineDelayPolicyFixed("0", "1");
 			BFG_CHECK(pBugFix.enabled);
 			BFG_CHECK(pBugFix.matchOnlineDelay);
@@ -14493,13 +14493,23 @@ namespace
 			const auto pZeroZero = ResolveOfflineDelayPolicyFixed("0", "0");
 			BFG_CHECK(!pZeroZero.enabled && !pZeroZero.matchOnlineDelay);
 
-			// Effective delay in Auto mode with no prior online match -> 3f default!
+			// Effective delay in Menus/CSS (inOfflineMatch=false) MUST be 0f!
 			DelayPolicyConfig autoPol{};
 			autoPol.mode = DelayMode::Auto;
 			autoPol.profile = AutoDelayProfile::Normal;
+			OfflineDelayRuntimeState menuOnlyRt{};
+			BFG_CHECK(ComputeEffectiveOfflineDelayFrames3f(pBugFix, autoPol, std::nullopt, menuOnlyRt) == 0);
+
+			// Active offline match (Training / Local Smash): Auto Normal -> 1f, Aggressive -> 1f, Smooth -> 2f (NEVER 3f!).
 			OfflineDelayRuntimeState offlineRt{};
-			BFG_CHECK(ComputeEffectiveOfflineDelayFrames3f(pBugFix, autoPol, std::nullopt, offlineRt) == 3);
-			// Once an online match reports 2f, Match Offline tracks 2f.
+			offlineRt.inOfflineMatch = true;
+			BFG_CHECK(ComputeEffectiveOfflineDelayFrames3f(pBugFix, autoPol, std::nullopt, offlineRt) == 1);
+			DelayPolicyConfig aggPol{ DelayMode::Auto, AutoDelayProfile::Aggressive, 2 };
+			DelayPolicyConfig smoothPol{ DelayMode::Auto, AutoDelayProfile::Smooth, 2 };
+			BFG_CHECK(ComputeEffectiveOfflineDelayFrames3f(pBugFix, aggPol, std::nullopt, offlineRt) == 1);
+			BFG_CHECK(ComputeEffectiveOfflineDelayFrames3f(pBugFix, smoothPol, std::nullopt, offlineRt) == 2);
+			// Once an online match reports 1f or 2f, Match Offline tracks it accurately.
+			BFG_CHECK(ComputeEffectiveOfflineDelayFrames3f(pBugFix, autoPol, 1, offlineRt) == 1);
 			BFG_CHECK(ComputeEffectiveOfflineDelayFrames3f(pBugFix, autoPol, 2, offlineRt) == 2);
 			// Fixed online policy (4f) -> tracks 4f.
 			DelayPolicyConfig fixedPol{};
@@ -14507,12 +14517,18 @@ namespace
 			fixedPol.fixedFrames = 4;
 			BFG_CHECK(ComputeEffectiveOfflineDelayFrames3f(pBugFix, fixedPol, std::nullopt, offlineRt) == 4);
 			// Online rollback / menu / replay strictly suppress offline delay to 0f.
-			OfflineDelayRuntimeState onlineRt{};
+			OfflineDelayRuntimeState onlineRt = offlineRt;
 			onlineRt.rollbackActive = true;
 			BFG_CHECK(ComputeEffectiveOfflineDelayFrames3f(pBugFix, autoPol, std::nullopt, onlineRt) == 0);
-			OfflineDelayRuntimeState menuRt{};
+			OfflineDelayRuntimeState menuRt = offlineRt;
 			menuRt.inOnlineMenuOrRoom = true;
 			BFG_CHECK(ComputeEffectiveOfflineDelayFrames3f(pBugFix, autoPol, std::nullopt, menuRt) == 0);
+
+			// Live session delay helper (B2): prefers live netHud.inputDelay=1 over stale settings.xml=2!
+			BFG_CHECK(Smash4Online::ResolveLiveOnlineSessionInputDelay(true, true, 1, true, 1, 2) == 1);
+			BFG_CHECK(Smash4Online::ResolveLiveOnlineSessionInputDelay(true, true, 0, false, -1, 2) == 0);
+			BFG_CHECK(Smash4Online::ResolveLiveOnlineSessionInputDelay(true, false, 0, true, 1, 2) == 1);
+			BFG_CHECK(Smash4Online::ResolveLiveOnlineSessionInputDelay(false, false, 0, false, -1, 2) == 2);
 		}
 
 		// 62b. Zero-allocation 60-frame RollingRollbackWindow60f: spike, 60f decay, burst, rewind.

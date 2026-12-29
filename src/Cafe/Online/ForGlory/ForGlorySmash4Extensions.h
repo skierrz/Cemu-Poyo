@@ -383,9 +383,7 @@ namespace ForGloryOnline::Extensions
 	int GetRecentRollbackDepth60f() noexcept;
 	void ResetRecentRollbackDepth60f() noexcept;
 
-	// ---- Local / Offline Input Delay ("Match Offline" 3f default + env-override fix) ----
-	inline constexpr int kDefaultMatchOfflineDelayFrames = 3;
-
+	// ---- Local / Offline Input Delay (Auto profile usual fallback + guest-frame-stepped ring) ----
 	inline OfflineDelayPolicyConfig ResolveOfflineDelayPolicyFixed(
 		std::string_view offlineDelayEnv,
 		std::string_view matchOnlineEnv,
@@ -436,12 +434,7 @@ namespace ForGloryOnline::Extensions
 		const DelayPolicyConfig& onlinePolicy,
 		std::optional<int> lastOnlineDelayFrames = std::nullopt) noexcept
 	{
-		if (onlinePolicy.mode == DelayMode::Fixed)
-			return std::clamp<int>(onlinePolicy.fixedFrames, kMinInputDelayFrames, kMaxInputDelayFrames);
-		if (lastOnlineDelayFrames.has_value())
-			return std::clamp<int>(*lastOnlineDelayFrames, kMinInputDelayFrames, kMaxInputDelayFrames);
-		// Empirically matched to Wii U offline console latency vs Cemu-Poyo.
-		return kDefaultMatchOfflineDelayFrames;
+		return ComputeMatchedOnlineDelayFrames(onlinePolicy, lastOnlineDelayFrames);
 	}
 
 	inline int ComputeEffectiveOfflineDelayFrames3f(
@@ -450,11 +443,8 @@ namespace ForGloryOnline::Extensions
 		std::optional<int> lastOnlineDelayFrames,
 		const OfflineDelayRuntimeState& runtime) noexcept
 	{
-		if (!offlinePolicy.enabled || runtime.rollbackActive || runtime.replayPlayback || runtime.inOnlineMenuOrRoom)
-			return 0;
-		if (offlinePolicy.matchOnlineDelay)
-			return ComputeMatchedOnlineDelayFrames3f(onlinePolicy, lastOnlineDelayFrames);
-		return std::clamp<int>(offlinePolicy.explicitFrames, kMinInputDelayFrames, kMaxInputDelayFrames);
+		return ComputeEffectiveOfflineDelayFrames(
+			offlinePolicy, onlinePolicy, lastOnlineDelayFrames, runtime);
 	}
 
 	void SetOfflineInputDelayPolicy(const OfflineDelayPolicyConfig& policy) noexcept;
@@ -462,10 +452,14 @@ namespace ForGloryOnline::Extensions
 	void SetOfflineInputDelayFrames(int frames) noexcept;
 	void NotifyLastOnlineInputDelay(int frames) noexcept;
 	void SetOfflineDelayOnlineSuppressed(bool suppressed) noexcept;
+	void SetOfflineDelayMatchActive(bool inOfflineMatch) noexcept;
+	void SetOfflineDelayGuestFrame(uint64_t guestFrame) noexcept;
+	uint64_t GetOfflineDelayGuestFrame() noexcept;
 	int GetEffectiveOfflineInputDelayFrames() noexcept;
 	void ResetOfflineInputDelayBuffers() noexcept;
 
-	// Zero-overhead fast-path offline input delay filters (returns false immediately when effective delay == 0).
+	// Zero-overhead fast-path guest-frame-stepped offline input delay filters
+	// (returns false immediately when effective delay == 0 or outside active offline matches).
 	bool ApplyOfflineVpadDelay(int channel,
 	                           uint32_t& hold,
 	                           uint32_t& trig,
@@ -474,7 +468,7 @@ namespace ForGloryOnline::Extensions
 	                           float& ly,
 	                           float& rx,
 	                           float& ry,
-	                           uint64_t nowUs = 0u) noexcept;
+	                           std::optional<uint64_t> guestFrameOverride = std::nullopt) noexcept;
 	bool ApplyOfflineKpadDelay(int channel,
 	                           uint32_t& hold,
 	                           uint32_t& trig,
@@ -483,14 +477,17 @@ namespace ForGloryOnline::Extensions
 	                           float& ly,
 	                           float& rx,
 	                           float& ry,
-	                           uint64_t nowUs = 0u) noexcept;
+	                           std::optional<uint64_t> guestFrameOverride = std::nullopt) noexcept;
 	void ApplyOfflineGcPortsDelay(std::array<wiiunet::smash4::Smash4Pad, 4>& ports,
-	                              uint64_t nowUs = 0u) noexcept;
+	                              std::optional<uint64_t> guestFrameOverride = std::nullopt) noexcept;
 	void ApplyOfflineGcPadSamplesDelay(std::array<OfflineGcPadSample, 4>& ports,
-	                                   uint64_t nowUs = 0u) noexcept;
+	                                   std::optional<uint64_t> guestFrameOverride = std::nullopt) noexcept;
 	bool ApplyOfflineGcPortSampleDelay(int port,
 	                                   OfflineGcPadSample& sample,
-	                                   uint64_t nowUs = 0u) noexcept;
+	                                   std::optional<uint64_t> guestFrameOverride = std::nullopt) noexcept;
+	bool ApplyOfflineGcSubframePacketDelay(int port,
+	                                       OfflineGcFramePacket& packet,
+	                                       std::optional<uint64_t> guestFrameOverride = std::nullopt) noexcept;
 
 	// Delegates shared StageSelectScene VAs (0x02244A44, 0x02244CE0, 0x02245840, 0x02245B18, 0x02246218)
 	// and MSBT labels to RankedSssPlugin when Ranked SSS is active.

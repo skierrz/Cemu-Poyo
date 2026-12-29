@@ -85,6 +85,12 @@ namespace OnlinePlugin
 		                             uint32_t& hold, uint32_t& trig, uint32_t& release,
 		                             float& lx, float& ly, float& rx, float& ry) = 0;
 		virtual void FilterGCAdapterPorts(std::array<GameCube::PadStatus, GameCube::kNumPorts>& ports) = 0;
+		// Offline match guest-frame-stepped GC sub-frame burst delay (1000 Hz 16-sample ring).
+		// Returns true ONLY when active offline match delay replaced samples[0..inOutCount-1].
+		virtual bool ApplyOfflineGcSubframePacket(uint32_t /*port*/,
+		                                          GameCube::PadStatus* /*samples*/,
+		                                          size_t& /*inOutCount*/,
+		                                          size_t /*capacity*/) { return false; }
 		// True while online menus (CSS, Stage Strike, modals, Practice waiting room) must
 		// suppress physical GameCube Adapter #2 (ports 4..7) outside active 5-8P rollback.
 		virtual bool ShouldBlockSecondaryGcAdapter() const { return false; }
@@ -175,6 +181,8 @@ namespace OnlinePlugin
 	                     uint32_t& hold, uint32_t& trig, uint32_t& release,
 	                     float& lx, float& ly, float& rx, float& ry);
 	void FilterGCAdapterPorts(std::array<GameCube::PadStatus, GameCube::kNumPorts>& ports);
+	bool ApplyOfflineGcSubframePacket(uint32_t port, GameCube::PadStatus* samples,
+	                                  size_t& inOutCount, size_t capacity);
 	bool ShouldBlockSecondaryGcAdapter();
 
 	bool IsOverlayActive(bool padView);

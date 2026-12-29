@@ -97,18 +97,22 @@ namespace ForGloryWave03Tests
 			W03_CHECK(mZeroAndMatch.enabled && mZeroAndMatch.matchOnlineDelay);
 
 			OfflineDelayRuntimeState offlineRt{};
+			offlineRt.inOfflineMatch = true;
 			for (int f = 0; f <= 6; ++f)
 			{
 				DelayPolicyConfig fixedPol{ DelayMode::Fixed, AutoDelayProfile::Normal, f };
 				W03_CHECK(ComputeEffectiveOfflineDelayFrames(m1, fixedPol, 5, offlineRt) == f);
 			}
-			// Auto mode without prior online match: calibrated Wii U console parity default (3f).
+			// Auto mode without prior online match: ProfileUsualDelayFrames (1f Aggressive/Normal, 2f Smooth; NEVER 3f!).
+			W03_CHECK(ProfileUsualDelayFrames(AutoDelayProfile::Normal) == 1);
+			W03_CHECK(ProfileUsualDelayFrames(AutoDelayProfile::Aggressive) == 1);
+			W03_CHECK(ProfileUsualDelayFrames(AutoDelayProfile::Smooth) == 2);
 			W03_CHECK(ComputeEffectiveOfflineDelayFrames(
-				m1, DelayPolicyConfig{ DelayMode::Auto, AutoDelayProfile::Normal, 2 }, std::nullopt, offlineRt) == 3);
+				m1, DelayPolicyConfig{ DelayMode::Auto, AutoDelayProfile::Normal, 2 }, std::nullopt, offlineRt) == 1);
 			W03_CHECK(ComputeEffectiveOfflineDelayFrames(
-				m1, DelayPolicyConfig{ DelayMode::Auto, AutoDelayProfile::Aggressive, 2 }, std::nullopt, offlineRt) == 3);
+				m1, DelayPolicyConfig{ DelayMode::Auto, AutoDelayProfile::Aggressive, 2 }, std::nullopt, offlineRt) == 1);
 			W03_CHECK(ComputeEffectiveOfflineDelayFrames(
-				m1, DelayPolicyConfig{ DelayMode::Auto, AutoDelayProfile::Smooth, 2 }, std::nullopt, offlineRt) == 3);
+				m1, DelayPolicyConfig{ DelayMode::Auto, AutoDelayProfile::Smooth, 2 }, std::nullopt, offlineRt) == 2);
 			// Auto mode with last online match delay -> matches last online delay (clamped 0..6).
 			W03_CHECK(ComputeEffectiveOfflineDelayFrames(
 				m1, DelayPolicyConfig{ DelayMode::Auto, AutoDelayProfile::Normal, 2 }, 4, offlineRt) == 4);
@@ -116,31 +120,48 @@ namespace ForGloryWave03Tests
 				m1, DelayPolicyConfig{ DelayMode::Auto, AutoDelayProfile::Normal, 2 }, 9, offlineRt) == 6);
 		}
 
-		// 1d. Online suppression: drops strictly to 0f under ANY online/rollback/replay state.
+		// 1d. Online & Menu/CSS suppression: drops strictly to 0f outside active offline matches
+		//     (Menus/CSS/Title where inOfflineMatch == false) OR under ANY online/rollback/replay state.
 		{
 			const auto cfg = ResolveOfflineDelayPolicy("4", "");
 			DelayPolicyConfig onPol{ DelayMode::Fixed, AutoDelayProfile::Normal, 4 };
-			W03_CHECK(ComputeEffectiveOfflineDelayFrames(cfg, onPol, std::nullopt, OfflineDelayRuntimeState{}) == 4);
+			W03_CHECK(ComputeEffectiveOfflineDelayFrames(cfg, onPol, std::nullopt, OfflineDelayRuntimeState{}) == 0);
+			W03_CHECK(IsOfflineMatchGameplayScene("MeleeScene"));
+			W03_CHECK(IsOfflineMatchGameplayScene("TrainingScene"));
+			W03_CHECK(IsOfflineMatchGameplayScene("MeleeTrainingScene"));
+			W03_CHECK(!IsOfflineMatchGameplayScene("CharacterSelectNormalScene"));
+			W03_CHECK(!IsOfflineMatchGameplayScene("MenuSequenceScene"));
+			W03_CHECK(!IsOfflineMatchGameplayScene("StageSelectScene"));
+			W03_CHECK(!IsOfflineMatchGameplayScene("Boot"));
+
+			OfflineDelayRuntimeState matchRt{};
+			matchRt.inOfflineMatch = true;
+			W03_CHECK(ComputeEffectiveOfflineDelayFrames(cfg, onPol, std::nullopt, matchRt) == 4);
 			{
-				OfflineDelayRuntimeState rt{}; rt.rollbackActive = true;
+				OfflineDelayRuntimeState rt = matchRt; rt.rollbackActive = true;
 				W03_CHECK(ComputeEffectiveOfflineDelayFrames(cfg, onPol, std::nullopt, rt) == 0);
 			}
 			{
-				OfflineDelayRuntimeState rt{}; rt.inOnlineSession = true;
+				OfflineDelayRuntimeState rt = matchRt; rt.inOnlineSession = true;
 				W03_CHECK(ComputeEffectiveOfflineDelayFrames(cfg, onPol, std::nullopt, rt) == 0);
 			}
 			{
-				OfflineDelayRuntimeState rt{}; rt.searching = true;
+				OfflineDelayRuntimeState rt = matchRt; rt.searching = true;
 				W03_CHECK(ComputeEffectiveOfflineDelayFrames(cfg, onPol, std::nullopt, rt) == 0);
 			}
 			{
-				OfflineDelayRuntimeState rt{}; rt.inOnlineMenuOrRoom = true;
+				OfflineDelayRuntimeState rt = matchRt; rt.inOnlineMenuOrRoom = true;
 				W03_CHECK(ComputeEffectiveOfflineDelayFrames(cfg, onPol, std::nullopt, rt) == 0);
 			}
 			{
-				OfflineDelayRuntimeState rt{}; rt.replayPlayback = true;
+				OfflineDelayRuntimeState rt = matchRt; rt.replayPlayback = true;
 				W03_CHECK(ComputeEffectiveOfflineDelayFrames(cfg, onPol, std::nullopt, rt) == 0);
 			}
+			// Reported online inputDelay.current for game-status.json: null offline, clamped int online.
+			W03_CHECK(!ResolveReportedOnlineInputDelayForStatus(false, 1).has_value());
+			W03_CHECK(!ResolveReportedOnlineInputDelayForStatus(false, 2).has_value());
+			W03_CHECK(ResolveReportedOnlineInputDelayForStatus(true, 1) == std::optional<int>(1));
+			W03_CHECK(ResolveReportedOnlineInputDelayForStatus(true, 9) == std::optional<int>(6));
 		}
 
 		// 1e. OfflineInputDelayRing: exact 0f fast-path and exact 1..6f frame determinism.
@@ -201,48 +222,76 @@ namespace ForGloryWave03Tests
 			W03_CHECK(ring.Count() == 1u);
 		}
 
-		// 1g. OfflineInputDelayControllerBank:
+		// 1g. Guest-frame-stepped OfflineInputDelayControllerBank:
 		//   - delay == 0 fast path returns false and leaves inputs untouched.
-		//   - delay == 2 delays VPAD hold/stick by 2 frames AND produces coherent trig/release edges.
+		//   - delay == 2 delays VPAD/KPAD hold/stick by 2 guest frames AND produces coherent edges.
+		//   - Same-frame idempotency across 6 repeated VPAD/KPAD polls (zero double-push/double-edge).
 		//   - GC port disconnect clears ring immediately (no stale ghost input on reconnect).
 		{
 			OfflineInputDelayControllerBank bank;
 			uint32_t h = 0x8000u, t = 0x8000u, rel = 0u;
 			float lx = 0.5f, ly = -0.25f, rx = 0.0f, ry = 0.0f;
-			W03_CHECK(!bank.ApplyVpad(0, 0u, 100000ull, h, t, rel, lx, ly, rx, ry));
+			W03_CHECK(!bank.ApplyVpadAtFrame(0, 0u, 0ull, h, t, rel, lx, ly, rx, ry));
 			W03_CHECK(h == 0x8000u && t == 0x8000u && rel == 0u && lx == 0.5f && ly == -0.25f);
 
-			constexpr uint64_t kPeriod = OfflineInputDelayControllerBank::kDefaultFramePeriodUs;
-			// Press A on frame 2, release on frame 3, verify delayed output on frames 4 and 5.
+			// Press A on guestFrame 2, release on guestFrame 3, polling 6x per frame (like vpad.cpp).
 			const uint32_t seqHold[7] = { 0u, 0u, 0x8000u, 0u, 0u, 0u, 0u };
 			uint32_t outHold[7]{};
 			uint32_t outTrig[7]{};
 			uint32_t outRel[7]{};
-			for (int f = 0; f < 7; ++f)
+			for (uint64_t f = 0; f < 7u; ++f)
 			{
-				uint32_t fh = seqHold[f], ft = 0u, fr = 0u;
-				float flx = static_cast<float>(f) * 0.1f, fly = 0.0f, frx = 0.0f, fry = 0.0f;
-				W03_CHECK(bank.ApplyVpad(0, 2u, 1000000ull + static_cast<uint64_t>(f) * kPeriod,
-				                         fh, ft, fr, flx, fly, frx, fry));
-				outHold[f] = fh;
-				outTrig[f] = ft;
-				outRel[f] = fr;
+				for (int rep = 0; rep < 6; ++rep)
+				{
+					uint32_t fh = seqHold[f], ft = 0u, fr = 0u;
+					float flx = static_cast<float>(f) * 0.1f, fly = 0.0f, frx = 0.0f, fry = 0.0f;
+					W03_CHECK(bank.ApplyVpadAtFrame(0, 2u, f, fh, ft, fr, flx, fly, frx, fry));
+					if (rep == 0)
+					{
+						outHold[f] = fh;
+						outTrig[f] = ft;
+						outRel[f] = fr;
+					}
+					else
+					{
+						// Repeat reads in the same guestFrame stay idempotent with zero duplicate edges.
+						W03_CHECK(fh == outHold[f]);
+						W03_CHECK(ft == 0u && fr == 0u);
+					}
+				}
 			}
 			W03_CHECK(outHold[2] == 0u && outTrig[2] == 0u);
 			W03_CHECK(outHold[3] == 0u && outTrig[3] == 0u);
 			W03_CHECK(outHold[4] == 0x8000u && outTrig[4] == 0x8000u && outRel[4] == 0u);
 			W03_CHECK(outHold[5] == 0u && outTrig[5] == 0u && outRel[5] == 0x8000u);
 
+			// KPAD same-frame idempotency + exact 2f delay.
+			for (uint64_t f = 0; f < 7u; ++f)
+			{
+				for (int rep = 0; rep < 4; ++rep)
+				{
+					uint32_t kh = seqHold[f], kt = 0u, kr = 0u;
+					float klx = 0.0f, kly = 0.0f, krx = 0.0f, kry = 0.0f;
+					W03_CHECK(bank.ApplyKpadAtFrame(1, 2u, f, kh, kt, kr, klx, kly, krx, kry));
+					if (f == 4u && rep == 0)
+						W03_CHECK(kh == 0x8000u && kt == 0x8000u && kr == 0u);
+					else if (f == 4u && rep > 0)
+						W03_CHECK(kh == 0x8000u && kt == 0u && kr == 0u);
+					else if (f == 5u && rep == 0)
+						W03_CHECK(kh == 0u && kt == 0u && kr == 0x8000u);
+				}
+			}
+
 			// GC port disconnect flush test.
 			OfflineGcPadSample gp{};
 			gp.connected = true;
 			gp.buttons = 0x0100u;
-			W03_CHECK(bank.ApplyGcPort(0, 2u, 1000000ull, gp));
+			W03_CHECK(bank.ApplyGcPortAtFrame(0, 2u, 10ull, gp));
 			gp.connected = false;
-			W03_CHECK(!bank.ApplyGcPort(0, 2u, 1000000ull + kPeriod, gp));
+			W03_CHECK(!bank.ApplyGcPortAtFrame(0, 2u, 11ull, gp));
 			gp.connected = true;
 			gp.buttons = 0x0200u;
-			W03_CHECK(bank.ApplyGcPort(0, 2u, 1000000ull + 2ull * kPeriod, gp));
+			W03_CHECK(bank.ApplyGcPortAtFrame(0, 2u, 12ull, gp));
 			W03_CHECK(gp.buttons == 0x0200u); // Flushed cleanly, NOT stale 0x0100!
 		}
 
@@ -251,19 +300,123 @@ namespace ForGloryWave03Tests
 			OfflineInputDelayControllerBank bank;
 			OfflineGcPadSample p0a{}; p0a.connected = true; p0a.buttons = 0x0001u;
 			OfflineGcPadSample p1a{}; p1a.connected = true; p1a.buttons = 0x0004u;
-			W03_CHECK(bank.ApplyGcPort(0, 2u, 100000ull, p0a));
-			W03_CHECK(bank.ApplyGcPort(1, 2u, 100000ull, p1a));
+			W03_CHECK(bank.ApplyGcPortAtFrame(0, 2u, 100ull, p0a));
+			W03_CHECK(bank.ApplyGcPortAtFrame(1, 2u, 100ull, p1a));
 			OfflineGcPadSample p0b{}; p0b.connected = true; p0b.buttons = 0x0002u;
-			W03_CHECK(bank.ApplyGcPort(0, 2u, 116667ull, p0b));
+			W03_CHECK(bank.ApplyGcPortAtFrame(0, 2u, 101ull, p0b));
 			OfflineGcPadSample p1b{}; p1b.connected = true; p1b.buttons = 0x0008u;
-			W03_CHECK(bank.ApplyGcPort(1, 2u, 116667ull, p1b));
+			W03_CHECK(bank.ApplyGcPortAtFrame(1, 2u, 101ull, p1b));
 			// Advancing port 0 without touching port 1 must preserve port 1's 2f delayed sample (0x0004).
 			OfflineGcPadSample p0c{}; p0c.connected = true; p0c.buttons = 0x0010u;
-			W03_CHECK(bank.ApplyGcPort(0, 2u, 133334ull, p0c));
+			W03_CHECK(bank.ApplyGcPortAtFrame(0, 2u, 102ull, p0c));
 			W03_CHECK(p0c.buttons == 0x0001u);
 			OfflineGcPadSample p1c{}; p1c.connected = true; p1c.buttons = 0x0020u;
-			W03_CHECK(bank.ApplyGcPort(1, 2u, 133334ull, p1c));
+			W03_CHECK(bank.ApplyGcPortAtFrame(1, 2u, 102ull, p1c));
 			W03_CHECK(p1c.buttons == 0x0004u);
+		}
+
+		// 1g-ter. 1000 Hz 16-sample GC sub-frame burst preservation + 125 Hz TickFunction coexistence
+		//         + duplicate HPADRead idempotency + 2000-frame 59.94 Hz zero-drift proof!
+		{
+			OfflineInputDelayControllerBank bank;
+			constexpr uint32_t kDelay = 2u;
+
+			auto makeNeutralBurst = [](uint8_t n, uint8_t stickX = 128u) {
+				OfflineGcFramePacket pkt{};
+				pkt.connected = true;
+				pkt.count = n;
+				for (uint8_t i = 0u; i < n; ++i)
+				{
+					pkt.samples[i].connected = true;
+					pkt.samples[i].buttons = 0u;
+					pkt.samples[i].stickX = stickX;
+				}
+				return pkt;
+			};
+
+			// Frame 0..1: neutral 16-sample bursts
+			for (uint64_t f = 0u; f < 2u; ++f)
+			{
+				OfflineGcFramePacket pkt = makeNeutralBurst(16u, static_cast<uint8_t>(128u + f));
+				W03_CHECK(bank.ApplyGcSubframePacketAtFrame(0, kDelay, f, pkt));
+				W03_CHECK(pkt.connected && pkt.count >= 1u);
+			}
+
+			// Frame 2: simulate 125 Hz TickFunction single-sample poll BEFORE HPADRead drains the
+			// 16-sample 1000 Hz burst containing a 1-ms A-button tap (pressed on samples 3..4, released at 5..15)!
+			{
+				OfflineGcPadSample tickPoll{};
+				tickPoll.connected = true;
+				tickPoll.buttons = 0u;
+				tickPoll.stickX = 128u;
+				W03_CHECK(bank.ApplyGcPortAtFrame(0, kDelay, 2ull, tickPoll));
+
+				OfflineGcFramePacket burst = makeNeutralBurst(16u, 160u);
+				burst.samples[3].buttons = 0x0100u; // A pressed at +3ms
+				burst.samples[4].buttons = 0x0100u; // A held at +4ms
+				burst.samples[5].buttons = 0u;      // A released at +5ms
+				burst.samples[15].stickX = 210u;    // Final sub-frame stick pos
+				W03_CHECK(bank.ApplyGcSubframePacketAtFrame(0, kDelay, 2ull, burst));
+			}
+
+			// Frame 3: neutral burst
+			{
+				OfflineGcFramePacket pkt = makeNeutralBurst(16u, 128u);
+				W03_CHECK(bank.ApplyGcSubframePacketAtFrame(0, kDelay, 3ull, pkt));
+				W03_CHECK(pkt.samples[0].buttons == 0u);
+			}
+
+			// Frame 4 (2 + kDelay): MUST deliver the ENTIRE intact 16-sample burst from Frame 2!
+			{
+				OfflineGcFramePacket live = makeNeutralBurst(16u, 128u);
+				W03_CHECK(bank.ApplyGcSubframePacketAtFrame(0, kDelay, 4ull, live));
+				W03_CHECK(live.connected && live.count == 16u);
+				uint16_t prevBtn = 0u;
+				uint16_t accumTrig = 0u;
+				uint16_t accumRel = 0u;
+				for (uint8_t i = 0u; i < live.count; ++i)
+				{
+					const uint16_t b = live.samples[i].buttons;
+					accumTrig |= static_cast<uint16_t>(b & ~prevBtn);
+					accumRel |= static_cast<uint16_t>(prevBtn & ~b);
+					prevBtn = b;
+				}
+				W03_CHECK((accumTrig & 0x0100u) != 0u);
+				W03_CHECK((accumRel & 0x0100u) != 0u);
+				W03_CHECK(live.samples[15].stickX == 210u);
+
+				// A 2nd HPADRead on the SAME guestFrame 4 MUST be idempotent and emit steady tail
+				// (count=1, buttons=0, stickX=210) so the 1-ms tap NEVER double-fires!
+				OfflineGcFramePacket dup = makeNeutralBurst(4u, 128u);
+				W03_CHECK(bank.ApplyGcSubframePacketAtFrame(0, kDelay, 4ull, dup));
+				W03_CHECK(dup.connected && dup.count == 1u);
+				W03_CHECK(dup.samples[0].buttons == 0u && dup.samples[0].stickX == 210u);
+			}
+
+			// 59.94 Hz zero-drift proof across 2,000 consecutive guest frames (~33.37s, well past the
+			// old ~17s 60.00 Hz vs 59.94 Hz wall-clock beat): every single frame delivers exact (f - D)!
+			bank.ResetAll();
+			for (uint64_t f = 0u; f < 2000u; ++f)
+			{
+				OfflineGcFramePacket pkt = makeNeutralBurst(8u, static_cast<uint8_t>(f & 0xFFu));
+				pkt.samples[0].buttons = static_cast<uint16_t>((f + 1u) & 0xFFFFu);
+				pkt.samples[7].buttons = static_cast<uint16_t>((f + 1u) & 0xFFFFu);
+				W03_CHECK(bank.ApplyGcSubframePacketAtFrame(0, kDelay, f, pkt));
+				if (f == kDelay)
+				{
+					// Frame 0's burst was already delivered on warmup frame 0; frame kDelay holds
+					// steady tail (count=1) so frame 0's sub-frame tap edges never double-fire.
+					W03_CHECK(pkt.count == 1u);
+					W03_CHECK(pkt.samples[0].buttons == 1u);
+				}
+				else if (f > kDelay)
+				{
+					const uint16_t expected = static_cast<uint16_t>((f - kDelay + 1u) & 0xFFFFu);
+					W03_CHECK(pkt.count == 8u);
+					W03_CHECK(pkt.samples[0].buttons == expected);
+					W03_CHECK(pkt.samples[7].buttons == expected);
+				}
+			}
 		}
 
 		// 1h. InputDelay IPC payload parser (online + offlineDelay alone + matchOfflineDelay + rejects bad ranges).
@@ -899,8 +1052,11 @@ namespace ForGloryWave03Tests
 		CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43113u, "http://127.0.0.1:18080");
 
 		// 1. OfflineInputDelay IPC: input-delay.json with offlineDelay alone updates offline
-		//    delay cleanly WITHOUT altering online delay policy, and game-status.json records it.
+		//    delay cleanly WITHOUT altering online delay policy, gated strictly to active offline
+		//    matches (MeleeScene/TrainingScene -> non-zero; Boot/CSS -> 0f), and game-status.json
+		//    emits inputDelay.current = null outside an active online rollback match.
 		{
+			CoreBackend::SetCurrentSceneName("CharacterSelectNormalScene");
 			CoreBackend::ConfigureDelayPolicy(DelayPolicyConfig{ DelayMode::Fixed, AutoDelayProfile::Normal, 2 });
 			CoreBackend::SetOfflineInputDelayFrames(0);
 			W03_CHECK(CoreBackend::GetEffectiveOfflineDelayFrames() == 0);
@@ -914,6 +1070,13 @@ namespace ForGloryWave03Tests
 			W03_CHECK(CoreBackend::GetDelayPolicy().fixedFrames == 2);
 			W03_CHECK(CoreBackend::GetOfflineDelayPolicy().enabled);
 			W03_CHECK(CoreBackend::GetOfflineDelayPolicy().explicitFrames == 4);
+			// Strictly 0f on CSS/Menus even when configured to 4f!
+			W03_CHECK(CoreBackend::GetEffectiveOfflineDelayFrames() == 0);
+
+			// Entering active offline match (MeleeScene / TrainingScene) engages configured 4f!
+			CoreBackend::SetCurrentSceneName("MeleeScene");
+			W03_CHECK(CoreBackend::GetEffectiveOfflineDelayFrames() == 4);
+			CoreBackend::SetCurrentSceneName("TrainingScene");
 			W03_CHECK(CoreBackend::GetEffectiveOfflineDelayFrames() == 4);
 
 			// Match Online Delay IPC update: matches Fixed 2f online delay.
@@ -925,28 +1088,47 @@ namespace ForGloryWave03Tests
 			W03_CHECK(CoreBackend::GetOfflineDelayPolicy().matchOnlineDelay);
 			W03_CHECK(CoreBackend::GetEffectiveOfflineDelayFrames() == 2);
 
-			// Switch online delay to Auto Normal -> defaults to 3f console parity, then matches last online delay = 4f!
+			// Switch online delay to Auto Normal -> defaults to 1f (ProfileUsualDelayFrames, NEVER 3f!),
+			// Auto Smooth -> 2f, then matches last online delay = 4f / 1f once reported!
 			CoreBackend::ConfigureDelayPolicy(DelayPolicyConfig{ DelayMode::Auto, AutoDelayProfile::Normal, 2 });
-			W03_CHECK(CoreBackend::GetEffectiveOfflineDelayFrames() == 3);
+			W03_CHECK(CoreBackend::GetEffectiveOfflineDelayFrames() == 1);
+			CoreBackend::ConfigureDelayPolicy(DelayPolicyConfig{ DelayMode::Auto, AutoDelayProfile::Smooth, 2 });
+			W03_CHECK(CoreBackend::GetEffectiveOfflineDelayFrames() == 2);
+			CoreBackend::ConfigureDelayPolicy(DelayPolicyConfig{ DelayMode::Auto, AutoDelayProfile::Normal, 2 });
 			CoreBackend::NotifyLastOnlineInputDelay(4);
 			W03_CHECK(CoreBackend::GetEffectiveOfflineDelayFrames() == 4);
-			CoreBackend::NotifyLastOnlineInputDelay(3);
-			W03_CHECK(CoreBackend::GetEffectiveOfflineDelayFrames() == 3);
+			CoreBackend::NotifyLastOnlineInputDelay(1);
+			W03_CHECK(CoreBackend::GetEffectiveOfflineDelayFrames() == 1);
 
 			// Entering online room screen suppresses effective offline delay to 0f immediately.
 			CoreBackend::RoomSetScreen(3u);
 			W03_CHECK(CoreBackend::GetEffectiveOfflineDelayFrames() == 0);
 			CoreBackend::RoomSetScreen(1u);
-			W03_CHECK(CoreBackend::GetEffectiveOfflineDelayFrames() == 3);
+			W03_CHECK(CoreBackend::GetEffectiveOfflineDelayFrames() == 1);
 
-			// Verify game-status.json exports offline / offlineNow / matchOnline / request.
+			// Verify game-status.json exports current:null offline + offline:1 + offlineNow:1 + matchOnline + request.
 			CoreBackend::WriteGameStatusNow();
-			std::ifstream in(tmpDir / "game-status.json", std::ios::binary);
-			std::string statusJson((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-			W03_CHECK(statusJson.find("\"offline\":3") != std::string::npos);
-			W03_CHECK(statusJson.find("\"offlineNow\":3") != std::string::npos);
-			W03_CHECK(statusJson.find("\"matchOnline\":true") != std::string::npos);
-			W03_CHECK(statusJson.find("\"request\":\"req-off-2\"") != std::string::npos);
+			{
+				std::ifstream in(tmpDir / "game-status.json", std::ios::binary);
+				std::string statusJson((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+				W03_CHECK(statusJson.find("\"current\":null") != std::string::npos);
+				W03_CHECK(statusJson.find("\"offline\":1") != std::string::npos);
+				W03_CHECK(statusJson.find("\"offlineNow\":1") != std::string::npos);
+				W03_CHECK(statusJson.find("\"matchOnline\":true") != std::string::npos);
+				W03_CHECK(statusJson.find("\"request\":\"req-off-2\"") != std::string::npos);
+			}
+
+			// Leaving TrainingScene -> CharacterSelectNormalScene drops offlineNow to 0 while keeping current:null!
+			CoreBackend::SetCurrentSceneName("CharacterSelectNormalScene");
+			W03_CHECK(CoreBackend::GetEffectiveOfflineDelayFrames() == 0);
+			CoreBackend::WriteGameStatusNow();
+			{
+				std::ifstream in(tmpDir / "game-status.json", std::ios::binary);
+				std::string statusJson((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+				W03_CHECK(statusJson.find("\"current\":null") != std::string::npos);
+				W03_CHECK(statusJson.find("\"offline\":1") != std::string::npos);
+				W03_CHECK(statusJson.find("\"offlineNow\":0") != std::string::npos);
+			}
 		}
 
 		// 2. 2v2 Teams Room stage banning across non-default team slots ({0,1} Red vs {2,3} Blue):

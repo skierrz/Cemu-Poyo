@@ -401,7 +401,13 @@ namespace ForGloryOnline::Extensions
 			uint64_t boot_swap_count() const noexcept override { return Rollback::GetBootSwapCount(); }
 			float peer_rtt_ms() const noexcept override { return 0.0f; }
 			uint32_t recent_rollback_depth() const noexcept override { return 0u; }
-			int effective_input_delay() const noexcept override { return Rollback::GetEffectiveInputDelay(); }
+			int effective_input_delay() const noexcept override
+			{
+				const auto netHud = Rollback::GetNetHudMetrics();
+				if (netHud.connected && netHud.inputDelay >= 0)
+					return netHud.inputDelay;
+				return Rollback::GetEffectiveInputDelay();
+			}
 			void set_user_input_delay(int d) noexcept override { Rollback::SetUserInputDelay(d); }
 			bool get_confirmed_buttons(int32_t, std::array<uint16_t, 8>&) const noexcept override { return false; }
 			void record_confirmed_digest(int32_t, uint64_t, const wiiunet::smash4::CrossplayDigestV2&) noexcept override {}
@@ -664,9 +670,11 @@ namespace ForGloryOnline::Extensions
 			uint16_t teams2v2LastRxSeq = 0u;
 			std::array<smash4_online::stage_strike::RankedSssPlayerCardInput, 4> teams2v2Players{};
 
-			// Offline Input Delay state ("Match Online Delay", 0..6f, 0f fast-path default).
+			// Offline Input Delay state ("Match Online Delay", 0..6f, guest-frame-stepped, match-gated).
 			std::atomic<int> effectiveOfflineDelayFrames{ 0 };
 			std::atomic<bool> offlineDelayOnlineSuppressed{ false };
+			std::atomic<bool> offlineDelayMatchActive{ false };
+			std::atomic<uint64_t> offlineDelayGuestFrame{ 0u };
 			std::mutex offlineDelayMtx;
 			OfflineDelayPolicyConfig offlineDelayPolicy{};
 			DelayPolicyConfig cachedOnlineDelayPolicy{};
@@ -698,20 +706,14 @@ namespace ForGloryOnline::Extensions
 			return s_state;
 		}
 
-		uint64_t SteadyNowUs() noexcept
-		{
-			return static_cast<uint64_t>(
-				std::chrono::duration_cast<std::chrono::microseconds>(
-					std::chrono::steady_clock::now().time_since_epoch()).count());
-		}
-
 		void RecomputeEffectiveOfflineDelayLocked(ExtensionsState& st) noexcept
 		{
 			OfflineDelayRuntimeState rt{};
 			rt.rollbackActive = Rollback::IsSessionRunning();
 			rt.replayPlayback = Rollback::IsReplayPlaybackActive();
 			rt.inOnlineMenuOrRoom = st.offlineDelayOnlineSuppressed.load(std::memory_order_acquire);
-			const int frames = ComputeEffectiveOfflineDelayFrames3f(
+			rt.inOfflineMatch = st.offlineDelayMatchActive.load(std::memory_order_acquire);
+			const int frames = ComputeEffectiveOfflineDelayFrames(
 				st.offlineDelayPolicy, st.cachedOnlineDelayPolicy, st.cachedLastOnlineDelay, rt);
 			const int prev = st.effectiveOfflineDelayFrames.exchange(frames, std::memory_order_release);
 			if (frames == 0 && prev != 0)
@@ -1150,7 +1152,7 @@ namespace ForGloryOnline::Extensions
 			}
 		}
 
-		// Resolve local/offline input delay policy (0..6f, Match Offline 3f default + env-override fix).
+		// Resolve local/offline input delay policy (0..6f, Auto profile usual fallback, match-gated).
 		{
 			const char* offEnv = LookupEnv4Glory("OFFLINE_INPUT_DELAY");
 			const char* matchEnv = LookupEnv4Glory("MATCH_OFFLINE_DELAY");
@@ -1165,6 +1167,8 @@ namespace ForGloryOnline::Extensions
 				st.offlineDelayPolicy = offPol;
 				st.cachedOnlineDelayPolicy = onPol;
 				st.cachedLastOnlineDelay.reset();
+				st.offlineDelayMatchActive.store(false, std::memory_order_release);
+				st.offlineDelayGuestFrame.store(0u, std::memory_order_release);
 				st.offlineDelayBank.ResetAll();
 				RecomputeEffectiveOfflineDelayLocked(st);
 			}
@@ -1206,6 +1210,8 @@ namespace ForGloryOnline::Extensions
 			std::lock_guard lk(st.offlineDelayMtx);
 			st.effectiveOfflineDelayFrames.store(0, std::memory_order_release);
 			st.offlineDelayOnlineSuppressed.store(false, std::memory_order_release);
+			st.offlineDelayMatchActive.store(false, std::memory_order_release);
+			st.offlineDelayGuestFrame.store(0u, std::memory_order_release);
 			st.offlineDelayBank.ResetAll();
 		}
 		for (const auto& vfsDb : st.mountedFflDbPaths)
@@ -1277,6 +1283,8 @@ namespace ForGloryOnline::Extensions
 		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetBootSdSuppressActive(bootSdSuppress);
 		SyncModRulesetOnlineGate(st);
 		st.modRuleset.on_scene_change(sceneName);
+		if (!IsOfflineMatchGameplayScene(sceneName))
+			SetOfflineDelayMatchActive(false);
 	}
 
 	smash4_online::Wave1QueueGatePolicy GetWave1QueueGatePolicy() noexcept
@@ -2242,13 +2250,35 @@ namespace ForGloryOnline::Extensions
 		}
 	}
 
+	void SetOfflineDelayMatchActive(bool inOfflineMatch) noexcept
+	{
+		auto& st = State();
+		const bool prev = st.offlineDelayMatchActive.exchange(inOfflineMatch, std::memory_order_acq_rel);
+		if (prev != inOfflineMatch)
+		{
+			std::lock_guard lk(st.offlineDelayMtx);
+			RecomputeEffectiveOfflineDelayLocked(st);
+		}
+	}
+
+	void SetOfflineDelayGuestFrame(uint64_t guestFrame) noexcept
+	{
+		State().offlineDelayGuestFrame.store(guestFrame, std::memory_order_release);
+	}
+
+	uint64_t GetOfflineDelayGuestFrame() noexcept
+	{
+		return State().offlineDelayGuestFrame.load(std::memory_order_acquire);
+	}
+
 	int GetEffectiveOfflineInputDelayFrames() noexcept
 	{
 		auto& st = State();
 		const int cached = st.effectiveOfflineDelayFrames.load(std::memory_order_relaxed);
 		if (cached <= 0)
 			return 0;
-		if (Rollback::IsSessionRunning() || Rollback::IsReplayPlaybackActive() ||
+		if (!st.offlineDelayMatchActive.load(std::memory_order_acquire) ||
+		    Rollback::IsSessionRunning() || Rollback::IsReplayPlaybackActive() ||
 		    st.offlineDelayOnlineSuppressed.load(std::memory_order_acquire))
 			return 0;
 		return cached;
@@ -2269,16 +2299,18 @@ namespace ForGloryOnline::Extensions
 	                           float& ly,
 	                           float& rx,
 	                           float& ry,
-	                           uint64_t nowUs) noexcept
+	                           std::optional<uint64_t> guestFrameOverride) noexcept
 	{
 		const int delayFrames = GetEffectiveOfflineInputDelayFrames();
 		if (delayFrames <= 0)
 			return false;
 		auto& st = State();
-		const uint64_t ts = (nowUs != 0u) ? nowUs : SteadyNowUs();
+		const uint64_t gf = guestFrameOverride.has_value()
+			? *guestFrameOverride
+			: st.offlineDelayGuestFrame.load(std::memory_order_acquire);
 		std::lock_guard lk(st.offlineDelayMtx);
-		return st.offlineDelayBank.ApplyVpad(
-			channel, static_cast<uint32_t>(delayFrames), ts, hold, trig, release, lx, ly, rx, ry);
+		return st.offlineDelayBank.ApplyVpadAtFrame(
+			channel, static_cast<uint32_t>(delayFrames), gf, hold, trig, release, lx, ly, rx, ry);
 	}
 
 	bool ApplyOfflineKpadDelay(int channel,
@@ -2289,26 +2321,30 @@ namespace ForGloryOnline::Extensions
 	                           float& ly,
 	                           float& rx,
 	                           float& ry,
-	                           uint64_t nowUs) noexcept
+	                           std::optional<uint64_t> guestFrameOverride) noexcept
 	{
 		const int delayFrames = GetEffectiveOfflineInputDelayFrames();
 		if (delayFrames <= 0)
 			return false;
 		auto& st = State();
-		const uint64_t ts = (nowUs != 0u) ? nowUs : SteadyNowUs();
+		const uint64_t gf = guestFrameOverride.has_value()
+			? *guestFrameOverride
+			: st.offlineDelayGuestFrame.load(std::memory_order_acquire);
 		std::lock_guard lk(st.offlineDelayMtx);
-		return st.offlineDelayBank.ApplyKpad(
-			channel, static_cast<uint32_t>(delayFrames), ts, hold, trig, release, lx, ly, rx, ry);
+		return st.offlineDelayBank.ApplyKpadAtFrame(
+			channel, static_cast<uint32_t>(delayFrames), gf, hold, trig, release, lx, ly, rx, ry);
 	}
 
 	void ApplyOfflineGcPortsDelay(std::array<wiiunet::smash4::Smash4Pad, 4>& ports,
-	                              uint64_t nowUs) noexcept
+	                              std::optional<uint64_t> guestFrameOverride) noexcept
 	{
 		const int delayFrames = GetEffectiveOfflineInputDelayFrames();
 		if (delayFrames <= 0)
 			return;
 		auto& st = State();
-		const uint64_t ts = (nowUs != 0u) ? nowUs : SteadyNowUs();
+		const uint64_t gf = guestFrameOverride.has_value()
+			? *guestFrameOverride
+			: st.offlineDelayGuestFrame.load(std::memory_order_acquire);
 		std::lock_guard lk(st.offlineDelayMtx);
 		for (int p = 0; p < 4; ++p)
 		{
@@ -2321,7 +2357,7 @@ namespace ForGloryOnline::Extensions
 			s.cStickY = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(ports[p].cy) + 128, 0, 255));
 			s.triggerL = ports[p].tl;
 			s.triggerR = ports[p].tr;
-			if (st.offlineDelayBank.ApplyGcPort(p, static_cast<uint32_t>(delayFrames), ts, s))
+			if (st.offlineDelayBank.ApplyGcPortAtFrame(p, static_cast<uint32_t>(delayFrames), gf, s))
 			{
 				ports[p].buttons = s.buttons;
 				ports[p].sx = static_cast<int8_t>(std::clamp<int>(static_cast<int>(s.stickX) - 128, -128, 127));
@@ -2335,29 +2371,48 @@ namespace ForGloryOnline::Extensions
 	}
 
 	void ApplyOfflineGcPadSamplesDelay(std::array<OfflineGcPadSample, 4>& ports,
-	                                   uint64_t nowUs) noexcept
+	                                   std::optional<uint64_t> guestFrameOverride) noexcept
 	{
 		const int delayFrames = GetEffectiveOfflineInputDelayFrames();
 		if (delayFrames <= 0)
 			return;
 		auto& st = State();
-		const uint64_t ts = (nowUs != 0u) ? nowUs : SteadyNowUs();
+		const uint64_t gf = guestFrameOverride.has_value()
+			? *guestFrameOverride
+			: st.offlineDelayGuestFrame.load(std::memory_order_acquire);
 		std::lock_guard lk(st.offlineDelayMtx);
 		for (int p = 0; p < 4; ++p)
-			(void)st.offlineDelayBank.ApplyGcPort(p, static_cast<uint32_t>(delayFrames), ts, ports[p]);
+			(void)st.offlineDelayBank.ApplyGcPortAtFrame(p, static_cast<uint32_t>(delayFrames), gf, ports[p]);
 	}
 
 	bool ApplyOfflineGcPortSampleDelay(int port,
 	                                   OfflineGcPadSample& sample,
-	                                   uint64_t nowUs) noexcept
+	                                   std::optional<uint64_t> guestFrameOverride) noexcept
 	{
 		const int delayFrames = GetEffectiveOfflineInputDelayFrames();
 		if (delayFrames <= 0 || port < 0 || port >= 4)
 			return false;
 		auto& st = State();
-		const uint64_t ts = (nowUs != 0u) ? nowUs : SteadyNowUs();
+		const uint64_t gf = guestFrameOverride.has_value()
+			? *guestFrameOverride
+			: st.offlineDelayGuestFrame.load(std::memory_order_acquire);
 		std::lock_guard lk(st.offlineDelayMtx);
-		return st.offlineDelayBank.ApplyGcPort(port, static_cast<uint32_t>(delayFrames), ts, sample);
+		return st.offlineDelayBank.ApplyGcPortAtFrame(port, static_cast<uint32_t>(delayFrames), gf, sample);
+	}
+
+	bool ApplyOfflineGcSubframePacketDelay(int port,
+	                                       OfflineGcFramePacket& packet,
+	                                       std::optional<uint64_t> guestFrameOverride) noexcept
+	{
+		const int delayFrames = GetEffectiveOfflineInputDelayFrames();
+		if (delayFrames <= 0 || port < 0 || port >= 4)
+			return false;
+		auto& st = State();
+		const uint64_t gf = guestFrameOverride.has_value()
+			? *guestFrameOverride
+			: st.offlineDelayGuestFrame.load(std::memory_order_acquire);
+		std::lock_guard lk(st.offlineDelayMtx);
+		return st.offlineDelayBank.ApplyGcSubframePacketAtFrame(port, static_cast<uint32_t>(delayFrames), gf, packet);
 	}
 
 	bool TryHandleRankedSssHook(uint32_t va, PoyoBridge::GuestHookContext& ctx,

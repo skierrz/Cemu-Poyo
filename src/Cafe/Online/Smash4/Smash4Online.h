@@ -2525,7 +2525,26 @@ namespace Smash4Online
 	                     uint32_t& hold, uint32_t& trig, uint32_t& release,
 	                     float& lx, float& ly, float& rx, float& ry);
 	void FilterGCAdapterPorts(std::array<GameCube::PadStatus, GameCube::kNumPorts>& ports);
+	bool ApplyOfflineGcSubframePacket(uint32_t port, GameCube::PadStatus* samples,
+	                                  size_t& inOutCount, size_t capacity);
 	bool ShouldBlockSecondaryGcAdapter();
+
+	// Resolves the real live online session input delay (0..6f) when in an active online
+	// rollback match instead of reading settings.xml's stale hardcoded default (2f) in Auto mode.
+	inline int ResolveLiveOnlineSessionInputDelay(
+		bool inMatchRollback,
+		bool netHudConnected,
+		int netHudInputDelay,
+		bool hasTransportDelay,
+		int transportInputDelay,
+		int fallbackEffectiveDelay) noexcept
+	{
+		if (inMatchRollback && netHudConnected && netHudInputDelay >= 0)
+			return std::clamp<int>(netHudInputDelay, 0, 9);
+		if (hasTransportDelay && transportInputDelay >= 0)
+			return std::clamp<int>(transportInputDelay, 0, 9);
+		return std::clamp<int>(fallbackEffectiveDelay, 0, 9);
+	}
 
 	void OpenCodePrompt(CodePromptKind kind);
 	void ChooseWithFriendsOption(int optionIndex); // 0=Direct 1v1, 1=Create Room, 2=Join Room
@@ -5763,16 +5782,16 @@ namespace Smash4Online
 		return "Counterpick - " + opp + " picked " + std::string(fighterLbl) + suffix;
 	}
 
-	// Clearance below the native CSS top-left circular "B Go Back (Hold)" corner icon and
-	// roster rows so collapsed "> Chat (T)" (and expanded chat) sits cleanly in open space:
-	// - Vanilla Smash 4 CSS: open dark sky left of Row 3 (~30.5% safeH, clear of Back button,
-	//   Row 1 Mario, Row 2 Link, Row 3 Duck Hunt, READY TO FIGHT! banner, and bottom cards).
+	// Clearance below the native CSS top-left circular "B Go Back (Hold)" corner icon so
+	// collapsed "> Chat (T)" (and expanded chat) sits cleanly in the upper-left corner with
+	// zero icon overlap and never drops down to ~31% height over CSS rows 3-5 or the P1 card:
+	// - Vanilla Smash 4 CSS: ~10.5% safeH (just below "(Hold)" at ~10%, clear of P1 card & banner).
 	// - 4xM compact CSS: centered in the dark band strictly under the back arrow and above Row 1 (~9.0% safeH).
 	inline float ComputeCssChatTopOffsetPx(float safeH, bool compact4xmCss = false) noexcept
 	{
 		if (!std::isfinite(safeH) || safeH <= 0.0f)
 			return 0.0f;
-		return std::round(safeH * (compact4xmCss ? 0.090f : 0.305f));
+		return std::round(safeH * (compact4xmCss ? 0.090f : 0.105f));
 	}
 
 	// Gate Stage Select cursor reticles cleanly:

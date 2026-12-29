@@ -1606,7 +1606,27 @@ namespace Smash4Online
 				out.roomRulesToast = g_roomRulesToast;
 			out.availableRulesets = g_availableRulesets;
 			out.selectedRulesetIdx = g_selectedRulesetIdx;
-			out.localInputDelay = Rollback::GetEffectiveInputDelay();
+			{
+				bool hasTransportDelay = false;
+				int transportDelay = -1;
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (IsForGloryMode() && ForGloryOnline::CoreBackend::IsActive())
+				{
+					if (auto* tr = ForGloryOnline::CoreBackend::GetTransportAdapter(); tr && tr->IsConnected())
+					{
+						hasTransportDelay = true;
+						transportDelay = tr->InputDelay();
+					}
+				}
+#endif
+				out.localInputDelay = ResolveLiveOnlineSessionInputDelay(
+					out.state == State::InMatchRollback,
+					netHud.connected,
+					netHud.inputDelay,
+					hasTransportDelay,
+					transportDelay,
+					Rollback::GetEffectiveInputDelay());
+			}
 			out.withFriendsCursor = g_withFriendsCursor;
 			out.roomRulesCursor = g_roomRulesCursor;
 			out.pingPopupCursor = g_pingPopupCursor;
@@ -3248,7 +3268,28 @@ namespace Smash4Online
 			out["sim_frame"] = picojson::value(static_cast<double>(netHud.simFrame > 0 ? netHud.simFrame : Rollback::GetSimFrame()));
 			out["live_match_frame"] = picojson::value(static_cast<double>(liveMatchFrame));
 			out["live_remaining_frames"] = picojson::value(static_cast<double>(liveRemainingFrames));
-			out["input_delay"] = picojson::value(static_cast<double>(Rollback::GetEffectiveInputDelay()));
+			{
+				bool hasTransportDelay = false;
+				int transportDelay = -1;
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (IsForGloryMode() && ForGloryOnline::CoreBackend::IsActive())
+				{
+					if (auto* tr = ForGloryOnline::CoreBackend::GetTransportAdapter(); tr && tr->IsConnected())
+					{
+						hasTransportDelay = true;
+						transportDelay = tr->InputDelay();
+					}
+				}
+#endif
+				const int reportedDelay = ResolveLiveOnlineSessionInputDelay(
+					GetState() == State::InMatchRollback,
+					netHud.connected,
+					netHud.inputDelay,
+					hasTransportDelay,
+					transportDelay,
+					Rollback::GetEffectiveInputDelay());
+				out["input_delay"] = picojson::value(static_cast<double>(reportedDelay));
+			}
 			out["gc_slot_mask"] = picojson::value(static_cast<double>(g_gcSlotMask.load(std::memory_order_acquire)));
 			out["has_key_config"] = picojson::value(g_hasRememberedKeyConfig);
 			out["key_config_crc32"] = picojson::value(static_cast<double>(g_hasRememberedKeyConfig ? Crc32Bytes(g_rememberedKeyConfig.data(), g_rememberedKeyConfig.size()) : 0u));
@@ -3921,12 +3962,16 @@ namespace Smash4Online
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
 		{
+			ForGloryOnline::Extensions::SetOfflineDelayGuestFrame(bootFrame);
+
 			bool onlineSessFlag = false;
 			bool inRoomFlag = false;
+			std::string curSceneName;
 			{
 				std::lock_guard lk(g_mtx);
 				onlineSessFlag = g_onlineCssSession;
 				inRoomFlag = g_inRoomSessionMode;
+				curSceneName = g_currentScene;
 			}
 			const bool suppressOfflineDelay =
 				(curState != State::LocalCssIdle && curState != State::Booting) ||
@@ -3938,15 +3983,45 @@ namespace Smash4Online
 				Rollback::IsReplayPlaybackActive();
 			ForGloryOnline::Extensions::SetOfflineDelayOnlineSuppressed(suppressOfflineDelay);
 
+			const bool inActiveOfflineMatch =
+				!suppressOfflineDelay &&
+				(g_inMeleeScene.load(std::memory_order_acquire) ||
+				 ForGloryOnline::IsOfflineMatchGameplayScene(curSceneName));
+			ForGloryOnline::Extensions::SetOfflineDelayMatchActive(inActiveOfflineMatch);
+
 			static int s_lastNotifiedOnlineDelay = -1;
 			if (curState == State::InMatchRollback && Rollback::IsSessionRunning())
 			{
-				const int effDelay = Rollback::GetEffectiveInputDelay();
-				if (effDelay != s_lastNotifiedOnlineDelay)
+				const auto netHud = Rollback::GetNetHudMetrics();
+				bool hasTransportDelay = false;
+				int transportDelay = -1;
+				if (ForGloryOnline::CoreBackend::IsActive())
 				{
-					s_lastNotifiedOnlineDelay = effDelay;
-					ForGloryOnline::Extensions::NotifyLastOnlineInputDelay(effDelay);
+					if (auto* tr = ForGloryOnline::CoreBackend::GetTransportAdapter(); tr && tr->IsConnected())
+					{
+						hasTransportDelay = true;
+						transportDelay = tr->InputDelay();
+					}
 				}
+				if (netHud.connected || hasTransportDelay)
+				{
+					const int liveDelay = ResolveLiveOnlineSessionInputDelay(
+						true,
+						netHud.connected,
+						netHud.inputDelay,
+						hasTransportDelay,
+						transportDelay,
+						Rollback::GetEffectiveInputDelay());
+					if (liveDelay != s_lastNotifiedOnlineDelay)
+					{
+						s_lastNotifiedOnlineDelay = liveDelay;
+						ForGloryOnline::Extensions::NotifyLastOnlineInputDelay(liveDelay);
+					}
+				}
+			}
+			else
+			{
+				s_lastNotifiedOnlineDelay = -1;
 			}
 		}
 #endif

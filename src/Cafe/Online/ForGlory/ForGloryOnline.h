@@ -1132,13 +1132,55 @@ namespace ForGloryOnline
 		bool searching = false;
 		bool inOnlineMenuOrRoom = false;
 		bool replayPlayback = false;
+		// True ONLY during an active offline match (MeleeScene / TrainingScene / inMelee != 0).
+		// Menus and CSS keep inOfflineMatch == false so offline delay never adds menu latency.
+		bool inOfflineMatch = false;
 
 		constexpr bool IsOnlineSuppressed() const noexcept
 		{
 			return rollbackActive || inOnlineSession || searching ||
 			       inOnlineMenuOrRoom || replayPlayback;
 		}
+
+		constexpr bool AllowsOfflineDelay() const noexcept
+		{
+			return inOfflineMatch && !IsOnlineSuppressed();
+		}
 	};
+
+	// Returns true ONLY for active offline gameplay match scenes where Smash4LoopTop is active
+	// (Local Smash MeleeScene / Offline TrainingScene), never Menus, Title, or CSS.
+	inline constexpr bool IsOfflineMatchGameplayScene(std::string_view sceneName) noexcept
+	{
+		return sceneName == "MeleeScene" ||
+		       sceneName == "TrainingScene" ||
+		       sceneName == "MeleeTrainingScene";
+	}
+
+	// Usual online delay for each Auto profile when no prior online match has been recorded
+	// (exact BrawlOnline input_delay.ts profileUsualFrames parity: 1f Aggressive/Normal, 2f Smooth).
+	inline constexpr int ProfileUsualDelayFrames(AutoDelayProfile profile) noexcept
+	{
+		switch (profile)
+		{
+		case AutoDelayProfile::Smooth:     return 2;
+		case AutoDelayProfile::Aggressive: return 1;
+		case AutoDelayProfile::Normal:
+		default:                           return 1;
+		}
+	}
+
+	// BrawlOnline Rooms.cpp:1200 game-status.json inputDelay.current contract:
+	// returns std::nullopt (emitted as JSON null) whenever NO online rollback match is active,
+	// and clamped integer 0..6 ONLY during an active online rollback match.
+	inline std::optional<int> ResolveReportedOnlineInputDelayForStatus(
+		bool onlineRollbackMatchActive,
+		int transportInputDelay) noexcept
+	{
+		if (!onlineRollbackMatchActive)
+			return std::nullopt;
+		return std::clamp<int>(transportInputDelay, kMinInputDelayFrames, kMaxInputDelayFrames);
+	}
 
 	namespace detail
 	{
@@ -1230,7 +1272,7 @@ namespace ForGloryOnline
 
 	// Returns the online delay (0..6f) that offline practice matches when Match Online Delay is active:
 	//   - Fixed mode: exact clamped online fixedFrames (0..6).
-	//   - Auto mode: lastOnlineDelayFrames if known, else calibrated Wii U console parity default (3f).
+	//   - Auto mode: lastOnlineDelayFrames if known, else ProfileUsualDelayFrames (1f Aggressive/Normal, 2f Smooth).
 	inline int ComputeMatchedOnlineDelayFrames(const DelayPolicyConfig& onlinePolicy,
 	                                           std::optional<int> lastOnlineDelayFrames = std::nullopt) noexcept
 	{
@@ -1240,17 +1282,18 @@ namespace ForGloryOnline
 		if (lastOnlineDelayFrames.has_value())
 			return std::clamp<int>(*lastOnlineDelayFrames, kMinInputDelayFrames, kMaxInputDelayFrames);
 
-		return 3;
+		return ProfileUsualDelayFrames(onlinePolicy.profile);
 	}
 
 	// Computes live offline input delay frames (0..6).
-	// Strictly returns 0 whenever disabled OR whenever any online / rollback / replay state is active.
+	// Strictly returns 0 whenever disabled, outside an active offline match (Menus/CSS),
+	// OR whenever any online / rollback / replay state is active.
 	inline int ComputeEffectiveOfflineDelayFrames(const OfflineDelayPolicyConfig& offlinePolicy,
 	                                              const DelayPolicyConfig& onlinePolicy,
 	                                              std::optional<int> lastOnlineDelayFrames,
 	                                              const OfflineDelayRuntimeState& runtime) noexcept
 	{
-		if (!offlinePolicy.enabled || runtime.IsOnlineSuppressed())
+		if (!offlinePolicy.enabled || !runtime.AllowsOfflineDelay())
 			return 0;
 
 		if (offlinePolicy.matchOnlineDelay)
@@ -1471,16 +1514,168 @@ namespace ForGloryOnline
 		uint8_t triggerR = 0u;
 	};
 
-	// Zero-heap-allocation controller bank for offline input delay across VPAD (2), KPAD (4), and GC (4).
-	// Preserves exact zero-overhead bypass when delayFrames == 0 and guarantees coherent VPAD/KPAD
-	// edge-triggered (trig/release) masks when delayFrames > 0.
+	// Compact per-guest-frame GC sub-frame burst packet (oldest -> newest, up to 16 USB samples).
+	// Preserves 1000 Hz 1-ms tap/release edges (accumTrig/accumRel) across guest-frame delay.
+	struct OfflineGcFramePacket
+	{
+		static constexpr size_t kMaxSamples = 16u;
+		bool connected = false;
+		uint8_t count = 0u; // 1..kMaxSamples when connected
+		std::array<OfflineGcPadSample, kMaxSamples> samples{};
+
+		static OfflineGcFramePacket FromSingle(const OfflineGcPadSample& s) noexcept
+		{
+			OfflineGcFramePacket pkt{};
+			pkt.connected = s.connected;
+			if (s.connected)
+			{
+				pkt.count = 1u;
+				pkt.samples[0] = s;
+			}
+			return pkt;
+		}
+
+		OfflineGcPadSample FinalSample() const noexcept
+		{
+			if (!connected || count == 0u)
+				return OfflineGcPadSample{};
+			const size_t idx = std::min<size_t>(static_cast<size_t>(count), kMaxSamples) - 1u;
+			return samples[idx];
+		}
+
+		OfflineGcFramePacket SteadyTailPacket() const noexcept
+		{
+			if (!connected || count == 0u)
+				return OfflineGcFramePacket{};
+			return FromSingle(FinalSample());
+		}
+	};
+
+	// Deterministic, zero-allocation guest-frame-stepped offline input delay ring (16 slots).
+	// - Keyed strictly by monotonic guestFrame (incremented once per guest frame at 59.94/60 Hz).
+	// - Zero wall-clock dependence (0.00 ms drift at 59.94 Hz, immune to shader-compile hitches).
+	// - Idempotent across multiple polls within the same guestFrame (no double-push, no double-edge).
+	// - Resets cleanly on frame rewind or stale gap (> kMaxFrameGap frames).
+	template <typename T, size_t Slots = 16u>
+	class OfflineGuestFrameDelayRing
+	{
+	public:
+		static_assert((Slots & (Slots - 1u)) == 0u && Slots >= 16u,
+			"OfflineGuestFrameDelayRing Slots must be power-of-2 >= 16");
+		static constexpr uint64_t kMaxFrameGap = 30ull;
+
+		struct TakeResult
+		{
+			T sample{};
+			uint64_t emitFrame = 0u;
+			bool advanced = true;
+		};
+
+		void Clear() noexcept
+		{
+			m_hasFrame = false;
+			m_hasEmitted = false;
+			m_firstFrame = 0u;
+			m_lastPushedFrame = 0u;
+			m_lastEmittedFrame = 0u;
+			m_lastEmitted = T{};
+		}
+
+		bool HasState() const noexcept { return m_hasFrame; }
+		uint64_t LastPushedFrame() const noexcept { return m_lastPushedFrame; }
+
+		// Pushes liveSample at guestFrame (idempotently when guestFrame == m_lastPushedFrame;
+		// optionally upgrading the stored slot in-place when upgradeSameFrameSlot is true, e.g.
+		// when HPADRead's 16-sample 1000 Hz burst replaces a provisional 125 Hz TickFunction poll)
+		// and returns the delayed sample from (guestFrame - delayFrames).
+		template <typename GapHoldFn>
+		TakeResult TakeAtGuestFrame(uint64_t guestFrame,
+		                            uint32_t delayFrames,
+		                            const T& liveSample,
+		                            GapHoldFn&& makeGapHold,
+		                            bool upgradeSameFrameSlot = false) noexcept
+		{
+			if (delayFrames == 0u)
+			{
+				if (m_hasFrame)
+					Clear();
+				return TakeResult{ liveSample, guestFrame, true };
+			}
+
+			const uint32_t d = std::min<uint32_t>(delayFrames, static_cast<uint32_t>(kMaxInputDelayFrames));
+
+			if (m_hasFrame &&
+			    (guestFrame < m_lastPushedFrame || (guestFrame - m_lastPushedFrame) > kMaxFrameGap))
+			{
+				Clear();
+			}
+
+			if (m_hasFrame && guestFrame == m_lastPushedFrame)
+			{
+				if (upgradeSameFrameSlot)
+				{
+					m_ring[guestFrame & (Slots - 1u)] = liveSample;
+					if (m_lastEmittedFrame == guestFrame)
+						m_lastEmitted = liveSample;
+				}
+				return TakeResult{ m_lastEmitted, m_lastEmittedFrame, false };
+			}
+
+			if (!m_hasFrame)
+			{
+				m_hasFrame = true;
+				m_firstFrame = guestFrame;
+				m_ring[guestFrame & (Slots - 1u)] = liveSample;
+			}
+			else
+			{
+				if (guestFrame > m_lastPushedFrame + 1ull)
+				{
+					const T gapVal = makeGapHold(m_ring[m_lastPushedFrame & (Slots - 1u)]);
+					for (uint64_t f = m_lastPushedFrame + 1ull; f < guestFrame; ++f)
+						m_ring[f & (Slots - 1u)] = gapVal;
+				}
+				m_ring[guestFrame & (Slots - 1u)] = liveSample;
+			}
+			m_lastPushedFrame = guestFrame;
+
+			uint64_t emitFrame = ((guestFrame - m_firstFrame) >= static_cast<uint64_t>(d))
+				? (guestFrame - static_cast<uint64_t>(d))
+				: m_firstFrame;
+			if (m_hasEmitted && emitFrame < m_lastEmittedFrame)
+				emitFrame = m_lastEmittedFrame;
+
+			const bool advanced = (!m_hasEmitted || emitFrame != m_lastEmittedFrame);
+			m_hasEmitted = true;
+			m_lastEmittedFrame = emitFrame;
+			m_lastEmitted = m_ring[emitFrame & (Slots - 1u)];
+			return TakeResult{ m_lastEmitted, emitFrame, advanced };
+		}
+
+		// Returns the delayed sample currently pinned for guestFrame (used when a provisional poll
+		// preceded the first HPADRead burst on this guestFrame and HPADRead now needs the full burst).
+		const T& CurrentEmitted() const noexcept { return m_lastEmitted; }
+		uint64_t CurrentEmittedFrame() const noexcept { return m_lastEmittedFrame; }
+
+	private:
+		std::array<T, Slots> m_ring{};
+		bool m_hasFrame = false;
+		bool m_hasEmitted = false;
+		uint64_t m_firstFrame = 0u;
+		uint64_t m_lastPushedFrame = 0u;
+		uint64_t m_lastEmittedFrame = 0u;
+		T m_lastEmitted{};
+	};
+
+	// Zero-heap-allocation guest-frame-stepped controller bank for offline input delay across
+	// VPAD (2), KPAD (4), and GC (4).
+	// - Preserves exact zero-overhead bypass when delayFrames == 0.
+	// - Strictly guest-frame-stepped (zero SteadyNowUs / 16667 us wall-clock beat at 59.94 Hz).
+	// - Idempotent across repeated VPAD/KPAD/HPAD polls within the same guestFrame.
+	// - Preserves complete 1000 Hz 16-sample GC bursts (accumTrig/accumRel edges intact).
 	class OfflineInputDelayControllerBank
 	{
 	public:
-		// 60 Hz video field period in microseconds (16,667 us) and 500 ms stale reset threshold.
-		static constexpr uint64_t kDefaultFramePeriodUs = 16667ull;
-		static constexpr uint64_t kDefaultStaleGapUs = 500000ull;
-
 		void ResetAll() noexcept
 		{
 			for (auto& ch : m_vpad)
@@ -1488,75 +1683,85 @@ namespace ForGloryOnline
 			for (auto& ch : m_kpad)
 				ch.Reset();
 			for (auto& p : m_gc)
-				p.Clear();
+				p.Reset();
 		}
 
-		bool ApplyVpad(int channel,
-		               uint32_t delayFrames,
-		               uint64_t nowUs,
-		               uint32_t& hold,
-		               uint32_t& trig,
-		               uint32_t& release,
-		               float& lx,
-		               float& ly,
-		               float& rx,
-		               float& ry,
-		               uint64_t framePeriodUs = kDefaultFramePeriodUs) noexcept
+		bool ApplyVpadAtFrame(int channel,
+		                      uint32_t delayFrames,
+		                      uint64_t guestFrame,
+		                      uint32_t& hold,
+		                      uint32_t& trig,
+		                      uint32_t& release,
+		                      float& lx,
+		                      float& ly,
+		                      float& rx,
+		                      float& ry) noexcept
 		{
 			if (delayFrames == 0u || channel < 0 || channel >= static_cast<int>(m_vpad.size()))
 			{
-				if (channel >= 0 && channel < static_cast<int>(m_vpad.size()) && m_vpad[channel].ring.Count() != 0u)
+				if (channel >= 0 && channel < static_cast<int>(m_vpad.size()) && m_vpad[channel].ring.HasState())
 					m_vpad[channel].Reset();
 				return false;
 			}
-			return m_vpad[channel].Apply(delayFrames, nowUs, framePeriodUs, hold, trig, release, lx, ly, rx, ry);
+			return m_vpad[channel].Apply(delayFrames, guestFrame, hold, trig, release, lx, ly, rx, ry);
 		}
 
-		bool ApplyKpad(int channel,
-		               uint32_t delayFrames,
-		               uint64_t nowUs,
-		               uint32_t& hold,
-		               uint32_t& trig,
-		               uint32_t& release,
-		               float& lx,
-		               float& ly,
-		               float& rx,
-		               float& ry,
-		               uint64_t framePeriodUs = kDefaultFramePeriodUs) noexcept
+		bool ApplyKpadAtFrame(int channel,
+		                      uint32_t delayFrames,
+		                      uint64_t guestFrame,
+		                      uint32_t& hold,
+		                      uint32_t& trig,
+		                      uint32_t& release,
+		                      float& lx,
+		                      float& ly,
+		                      float& rx,
+		                      float& ry) noexcept
 		{
 			if (delayFrames == 0u || channel < 0 || channel >= static_cast<int>(m_kpad.size()))
 			{
-				if (channel >= 0 && channel < static_cast<int>(m_kpad.size()) && m_kpad[channel].ring.Count() != 0u)
+				if (channel >= 0 && channel < static_cast<int>(m_kpad.size()) && m_kpad[channel].ring.HasState())
 					m_kpad[channel].Reset();
 				return false;
 			}
-			return m_kpad[channel].Apply(delayFrames, nowUs, framePeriodUs, hold, trig, release, lx, ly, rx, ry);
+			return m_kpad[channel].Apply(delayFrames, guestFrame, hold, trig, release, lx, ly, rx, ry);
 		}
 
-		bool ApplyGcPort(int port,
-		                 uint32_t delayFrames,
-		                 uint64_t nowUs,
-		                 OfflineGcPadSample& pad,
-		                 uint64_t framePeriodUs = kDefaultFramePeriodUs) noexcept
+		bool ApplyGcPortAtFrame(int port,
+		                        uint32_t delayFrames,
+		                        uint64_t guestFrame,
+		                        OfflineGcPadSample& pad) noexcept
 		{
 			if (port < 0 || port >= static_cast<int>(m_gc.size()))
 				return false;
 			if (delayFrames == 0u || !pad.connected)
 			{
-				if (m_gc[port].Count() != 0u)
-					m_gc[port].Clear();
+				if (m_gc[port].ring.HasState())
+					m_gc[port].Reset();
 				return false;
 			}
-			const auto res = m_gc[port].TakeAtTick(nowUs, delayFrames, framePeriodUs, kDefaultStaleGapUs, pad);
-			pad = res.sample;
-			pad.connected = true;
-			return true;
+			return m_gc[port].ApplySingleSample(delayFrames, guestFrame, pad);
+		}
+
+		bool ApplyGcSubframePacketAtFrame(int port,
+		                                  uint32_t delayFrames,
+		                                  uint64_t guestFrame,
+		                                  OfflineGcFramePacket& packet) noexcept
+		{
+			if (port < 0 || port >= static_cast<int>(m_gc.size()))
+				return false;
+			if (delayFrames == 0u || !packet.connected || packet.count == 0u)
+			{
+				if (m_gc[port].ring.HasState())
+					m_gc[port].Reset();
+				return false;
+			}
+			return m_gc[port].ApplySubframeBurst(delayFrames, guestFrame, packet);
 		}
 
 	private:
 		struct ChannelDelayState
 		{
-			OfflineInputDelayRing<OfflineDigitalAnalogSample, 512u> ring{};
+			OfflineGuestFrameDelayRing<OfflineDigitalAnalogSample, 16u> ring{};
 			uint32_t prevEmittedHold = 0u;
 			bool hasPrevEmitted = false;
 
@@ -1568,8 +1773,7 @@ namespace ForGloryOnline
 			}
 
 			bool Apply(uint32_t delayFrames,
-			           uint64_t nowUs,
-			           uint64_t framePeriodUs,
+			           uint64_t guestFrame,
 			           uint32_t& hold,
 			           uint32_t& trig,
 			           uint32_t& release,
@@ -1579,7 +1783,10 @@ namespace ForGloryOnline
 			           float& ry) noexcept
 			{
 				const OfflineDigitalAnalogSample live{ hold, lx, ly, rx, ry };
-				const auto res = ring.TakeAtTick(nowUs, delayFrames, framePeriodUs, kDefaultStaleGapUs, live);
+				const auto res = ring.TakeAtGuestFrame(
+					guestFrame, delayFrames, live,
+					[](const OfflineDigitalAnalogSample& prev) noexcept { return prev; },
+					/*upgradeSameFrameSlot=*/false);
 				hold = res.sample.hold;
 				lx = res.sample.lx;
 				ly = res.sample.ly;
@@ -1602,9 +1809,104 @@ namespace ForGloryOnline
 			}
 		};
 
+		struct GcPortDelayState
+		{
+			OfflineGuestFrameDelayRing<OfflineGcFramePacket, 16u> ring{};
+			bool hasBurstSlot = false;
+			uint64_t lastBurstPushedFrame = 0u;
+			bool hasDeliveredBurst = false;
+			uint64_t lastDeliveredBurstFrame = 0u;
+			uint64_t lastDeliveredEmitFrame = 0u;
+
+			void Reset() noexcept
+			{
+				ring.Clear();
+				hasBurstSlot = false;
+				lastBurstPushedFrame = 0u;
+				hasDeliveredBurst = false;
+				lastDeliveredBurstFrame = 0u;
+				lastDeliveredEmitFrame = 0u;
+			}
+
+			static OfflineGcFramePacket GapHold(const OfflineGcFramePacket& prev) noexcept
+			{
+				return prev.SteadyTailPacket();
+			}
+
+			bool ApplySingleSample(uint32_t delayFrames,
+			                       uint64_t guestFrame,
+			                       OfflineGcPadSample& pad) noexcept
+			{
+				const bool hadState = ring.HasState();
+				const uint64_t prevPushed = ring.LastPushedFrame();
+				if (hadState &&
+				    (guestFrame < prevPushed || (guestFrame - prevPushed) > OfflineGuestFrameDelayRing<OfflineGcFramePacket, 16u>::kMaxFrameGap))
+				{
+					Reset();
+				}
+				const OfflineGcFramePacket live = OfflineGcFramePacket::FromSingle(pad);
+				const auto res = ring.TakeAtGuestFrame(
+					guestFrame, delayFrames, live, &GapHold, /*upgradeSameFrameSlot=*/false);
+				pad = res.sample.FinalSample();
+				pad.connected = true;
+				return true;
+			}
+
+			bool ApplySubframeBurst(uint32_t delayFrames,
+			                        uint64_t guestFrame,
+			                        OfflineGcFramePacket& packet) noexcept
+			{
+				const bool hadState = ring.HasState();
+				const uint64_t prevPushed = ring.LastPushedFrame();
+				if (hadState &&
+				    (guestFrame < prevPushed || (guestFrame - prevPushed) > OfflineGuestFrameDelayRing<OfflineGcFramePacket, 16u>::kMaxFrameGap))
+				{
+					Reset();
+				}
+				// If a 125 Hz TickFunction single-sample poll provisionally populated guestFrame before
+				// HPADRead drained the real 1000 Hz burst, upgrade guestFrame's slot in-place so all
+				// sub-frame samples survive while preserving exact 1-step-per-frame progression!
+				const bool canUpgradeProvisional =
+					ring.HasState() &&
+					ring.LastPushedFrame() == guestFrame &&
+					(!hasBurstSlot || lastBurstPushedFrame != guestFrame);
+				const auto res = ring.TakeAtGuestFrame(
+					guestFrame, delayFrames, packet, &GapHold, canUpgradeProvisional);
+				if (!hasBurstSlot || lastBurstPushedFrame != guestFrame)
+				{
+					hasBurstSlot = true;
+					lastBurstPushedFrame = guestFrame;
+				}
+
+				const bool alreadyDeliveredThisGuestFrame =
+					hasDeliveredBurst && lastDeliveredBurstFrame == guestFrame;
+				const bool alreadyDeliveredThisEmitFrame =
+					hasDeliveredBurst && lastDeliveredEmitFrame == res.emitFrame;
+
+				if (!alreadyDeliveredThisGuestFrame && !alreadyDeliveredThisEmitFrame)
+				{
+					packet = res.sample;
+					packet.connected = true;
+					hasDeliveredBurst = true;
+					lastDeliveredBurstFrame = guestFrame;
+					lastDeliveredEmitFrame = res.emitFrame;
+				}
+				else
+				{
+					// Same-frame duplicate HPADRead or warmup repeat: emit steady final sample (count=1)
+					// so 1-ms sub-frame tap edges from emitFrame never double-trigger!
+					packet = res.sample.SteadyTailPacket();
+					packet.connected = true;
+					hasDeliveredBurst = true;
+					lastDeliveredBurstFrame = guestFrame;
+				}
+				return true;
+			}
+		};
+
 		std::array<ChannelDelayState, 2> m_vpad{};
 		std::array<ChannelDelayState, 4> m_kpad{};
-		std::array<OfflineInputDelayRing<OfflineGcPadSample, 512u>, 4> m_gc{};
+		std::array<GcPortDelayState, 4> m_gc{};
 	};
 
 	// ---- BrawlOnline-Aligned 2v2 Teams Room Stage Banning Plumbing ----

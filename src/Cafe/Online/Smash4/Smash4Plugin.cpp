@@ -748,6 +748,11 @@ namespace Smash4Online
 			{
 				Smash4Online::FilterGCAdapterPorts(ports);
 			}
+			bool ApplyOfflineGcSubframePacket(uint32_t port, GameCube::PadStatus* samples,
+			                                  size_t& inOutCount, size_t capacity) override
+			{
+				return Smash4Online::ApplyOfflineGcSubframePacket(port, samples, inOutCount, capacity);
+			}
 			bool ShouldBlockSecondaryGcAdapter() const override
 			{
 				return Smash4Online::ShouldBlockSecondaryGcAdapter();

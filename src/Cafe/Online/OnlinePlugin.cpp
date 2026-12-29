@@ -213,6 +213,13 @@ namespace OnlinePlugin
 			p->FilterGCAdapterPorts(ports);
 	}
 
+	bool ApplyOfflineGcSubframePacket(uint32_t port, GameCube::PadStatus* samples,
+	                                  size_t& inOutCount, size_t capacity)
+	{
+		auto* p = g_active.load(std::memory_order_acquire);
+		return p ? p->ApplyOfflineGcSubframePacket(port, samples, inOutCount, capacity) : false;
+	}
+
 	bool ShouldBlockSecondaryGcAdapter()
 	{
 		auto* p = g_active.load(std::memory_order_acquire);
