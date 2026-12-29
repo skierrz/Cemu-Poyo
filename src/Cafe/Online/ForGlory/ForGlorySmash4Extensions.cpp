@@ -2317,7 +2317,8 @@ namespace ForGloryOnline::Extensions
 		const bool isPick = (snap.phase == smash4_online::stage_strike::StageStrikePhase::kGame2PlusLoserPick);
 		const uint8_t rem = isBan ? snap.bans_remaining : snap.strikes_remaining_this_turn;
 		return st.teams2v2Plan.FormatStatusPrompt(
-			static_cast<int>(st.teams2v2LocalSlot), snap.active_turn_side, isBan, isPick, rem);
+			static_cast<int>(st.teams2v2LocalSlot), snap.active_turn_side, isBan, isPick, rem,
+			snap.is_final_game1_choice);
 	}
 
 	bool SubmitLocalRankedSss2v2Action(uint16_t stageId, bool isPick, bool isOmega)
@@ -2356,14 +2357,20 @@ namespace ForGloryOnline::Extensions
 
 		st.rankedSss.notify_state_changed();
 		const auto after = st.rankedSss.current_snapshot();
+		const bool wireIsPick = (snap.phase == smash4_online::stage_strike::StageStrikePhase::kGame2PlusLoserPick);
+		const bool pickedFinalGame1 =
+			(!wireIsPick && isPick && snap.is_final_game1_choice &&
+			 after.last_acted_stage_id != smash4_online::stage_strike::kInvalidStageId);
+		const uint16_t wireStageId = pickedFinalGame1 ? after.last_acted_stage_id : stageId;
+		const bool wireIsOmega = pickedFinalGame1 ? after.last_acted_is_omega : isOmega;
 		(void)BroadcastTeams2v2SyncLocked(
 			st,
 			st.teams2v2LocalSlot,
 			snap.active_turn_side,
-			stageId,
+			wireStageId,
 			isBan,
-			isPick || snap.phase == smash4_online::stage_strike::StageStrikePhase::kGame2PlusLoserPick,
-			isOmega,
+			wireIsPick,
+			wireIsOmega,
 			after.stage_locked,
 			snap.game_number,
 			static_cast<uint8_t>(snap.phase));
