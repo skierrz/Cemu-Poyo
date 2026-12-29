@@ -385,23 +385,20 @@ void fuzz_sm4m_and_s4_parsers(const uint8_t* data, size_t size) {
         fuzz_check(picked_by < 4u);
         fuzz_check(Smash4Online::UnpackS4ssPageOwnerSlot(data[2]) < 4u);
     }
-    if (size == 64u && std::memcmp(data, "S4RM", 4u) == 0 && data[4] == 1u) {
-        const uint32_t rx_crc =
-            (static_cast<uint32_t>(data[60]) << 24u) |
-            (static_cast<uint32_t>(data[61]) << 16u) |
-            (static_cast<uint32_t>(data[62]) << 8u) |
-            static_cast<uint32_t>(data[63]);
-        const uint32_t calc_crc = wiiunet::wire_crc32(data, 60u);
-        if (rx_crc == calc_crc) {
-            const uint8_t stocks = std::clamp<uint8_t>(data[6], 1u, 99u);
-            const uint8_t dmg = std::clamp<uint8_t>(data[8], 5u, 20u);
+    if (size >= 64u && size <= smash4_online::kS4rmMaxWireBytes &&
+        std::memcmp(data, "S4RM", 4u) == 0 && data[4] == 1u) {
+        std::array<uint8_t, smash4_online::kS4rmBaseWireBytes> dec_base{};
+        smash4_online::S4rmStageExtras dec_extras{};
+        if (smash4_online::decode_s4rm_wire_with_extras(data, size, dec_base, dec_extras)) {
+            const uint8_t stocks = std::clamp<uint8_t>(dec_base[6], 1u, 99u);
+            const uint8_t dmg = std::clamp<uint8_t>(dec_base[8], 5u, 20u);
             fuzz_check(stocks >= 1u && stocks <= 99u);
             fuzz_check(dmg >= 5u && dmg <= 20u);
             uint8_t bans = 0u;
             bool has_hc = false;
             bool hc_on = false;
             uint16_t hc_max = 0u;
-            Smash4Online::UnpackS4rmBansAndHandicap(data[14], bans, has_hc, hc_on, hc_max);
+            Smash4Online::UnpackS4rmBansAndHandicap(dec_base[14], bans, has_hc, hc_on, hc_max);
             fuzz_check(bans <= 5u && hc_max <= Smash4Online::kMaxRoomCustomHandicapPct);
             const uint8_t repacked = Smash4Online::PackS4rmBansAndHandicap(bans, has_hc, hc_on, hc_max);
             uint8_t bans2 = 0u;
@@ -410,6 +407,10 @@ void fuzz_sm4m_and_s4_parsers(const uint8_t* data, size_t size) {
             uint16_t hc_max2 = 0u;
             Smash4Online::UnpackS4rmBansAndHandicap(repacked, bans2, has_hc2, hc_on2, hc_max2);
             fuzz_check(bans == bans2 && has_hc == has_hc2 && hc_on == hc_on2 && hc_max == hc_max2);
+
+            std::vector<uint8_t> reenc;
+            fuzz_check(smash4_online::encode_s4rm_wire_with_extras(dec_base.data(), dec_extras, reenc));
+            fuzz_check(reenc.size() == size && std::memcmp(reenc.data(), data, size) == 0);
         }
     }
 }

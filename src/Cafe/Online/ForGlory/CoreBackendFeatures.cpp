@@ -1197,6 +1197,7 @@ namespace ForGloryOnline::CoreBackend
 		if (Detail::g_room.inRoom)
 		{
 			const bool unconfiguredRoomDefaults =
+				!Detail::g_room.ruleset.hasExplicitStageExtras &&
 				Detail::g_room.ruleset.code.empty() &&
 				Detail::g_room.ruleset.starters.empty() &&
 				Detail::g_room.ruleset.counterpicks.empty();

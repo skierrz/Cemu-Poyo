@@ -93,6 +93,14 @@ namespace Smash4Online::Detail
 		for (uint16_t id : room.ruleset.counterpicks) s += std::to_string(id) + ",";
 		s += "|";
 		for (uint8_t k : room.ruleset.strikes) s += std::to_string(k) + ",";
+		s += "|";
+		for (uint16_t id : room.ruleset.omegaStages) s += std::to_string(id) + ",";
+		s += "|";
+		for (const auto& grp : room.ruleset.linkedStages)
+		{
+			for (uint8_t id : grp) s += std::to_string(id) + ",";
+			s += ";";
+		}
 		return s;
 	}
 
@@ -114,6 +122,7 @@ namespace Smash4Online::Detail
 		bool hasActiveMatch = false;
 		bool charPickActive = false;
 		std::string curRulesetCode;
+		bool curHasExplicitStageExtras = false;
 		{
 			std::lock_guard lk(g_mtx);
 			mockActive = g_mockRoomActive;
@@ -121,6 +130,7 @@ namespace Smash4Online::Detail
 			hasActiveMatch = g_hasActiveHandover;
 			charPickActive = g_charPickActive;
 			curRulesetCode = g_roomRules.rulesetCode;
+			curHasExplicitStageExtras = g_roomRules.hasExplicitStageExtras;
 		}
 		if (!room.inRoom || mockActive)
 			return;
@@ -130,12 +140,19 @@ namespace Smash4Online::Detail
 				charPickActive,
 				g_inOnlineStageStrike.load(std::memory_order_acquire)))
 			return;
+		const bool roomHasStageExtras =
+			room.ruleset.hasExplicitStageExtras ||
+			!room.ruleset.omegaStages.empty() ||
+			!room.ruleset.linkedStages.empty();
 		const bool hostInitialOrRulesetSync = room.isHost &&
-			(!rulesSigInit || (!room.ruleset.code.empty() && room.ruleset.code != curRulesetCode));
+			(!rulesSigInit ||
+			 (!room.ruleset.code.empty() && room.ruleset.code != curRulesetCode) ||
+			 (!curHasExplicitStageExtras && roomHasStageExtras));
 		if (room.isHost && !hostInitialOrRulesetSync)
 			return;
 		const bool hasAnyRuleset = !room.ruleset.code.empty() || !room.ruleset.starters.empty() ||
-		                           room.ruleset.bestOf > 0 || !room.ruleset.stageChoice.empty();
+		                           room.ruleset.bestOf > 0 || !room.ruleset.stageChoice.empty() ||
+		                           roomHasStageExtras;
 		if (!room.rules.valid && !hasAnyRuleset)
 			return;
 		const std::string sig = ComputeRoomRulesSignature(room);
@@ -184,6 +201,12 @@ namespace Smash4Online::Detail
 					g_roomRules.starters = room.ruleset.starters;
 				if (!room.ruleset.counterpicks.empty() || !room.ruleset.starters.empty())
 					g_roomRules.counterpicks = room.ruleset.counterpicks;
+				if (roomHasStageExtras)
+				{
+					g_roomRules.omegaStages = room.ruleset.omegaStages;
+					g_roomRules.linkedStages = room.ruleset.linkedStages;
+					g_roomRules.hasExplicitStageExtras = true;
+				}
 				if (!room.ruleset.code.empty())
 					g_roomRules.rulesetCode = room.ruleset.code;
 				if (!room.ruleset.name.empty())
@@ -276,6 +299,8 @@ namespace Smash4Online::Detail
 		if (pushStages)
 		{
 			BrawlOnlineCore::RoomSetStages(cfg.starters, cfg.counterpicks, StageChoiceToWire(cfg.stageChoice));
+			if (cfg.hasExplicitStageExtras || !cfg.omegaStages.empty() || !cfg.linkedStages.empty())
+				BrawlOnlineCore::RoomSetStageExtras(cfg.omegaStages, cfg.linkedStages, true);
 		}
 		if (pushFormat)
 		{

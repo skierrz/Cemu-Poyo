@@ -1334,6 +1334,7 @@ namespace ForGloryOnline::CoreBackend
 				def.ruleset.omegaStages = def.omegaStages;
 				def.linkedStages = std::move(linkedStages);
 				def.ruleset.linkedStages = def.linkedStages;
+				def.ruleset.hasExplicitStageExtras = true;
 				const bool hasExplicitHc = fHc || fHcMax;
 				def.handicap = handicap;
 				def.handicapMaxPercent = def.handicap ? static_cast<uint16_t>(hcMaxRaw) : 0u;
@@ -1837,6 +1838,7 @@ namespace ForGloryOnline::CoreBackend
 				r1.modKey = "4xm";
 				r1.omegaStages = { 3u, 41u, 10u };
 				r1.ruleset.omegaStages = r1.omegaStages;
+				r1.ruleset.hasExplicitStageExtras = true;
 				r1.handicap = false;
 				r1.handicapMaxPercent = 0u;
 				r1.hasExplicitHandicap = false;
@@ -1851,6 +1853,7 @@ namespace ForGloryOnline::CoreBackend
 				r2.modKey = "4xm";
 				r2.omegaStages = { 3u, 41u, 10u };
 				r2.ruleset.omegaStages = r2.omegaStages;
+				r2.ruleset.hasExplicitStageExtras = true;
 				r2.handicap = false;
 				r2.handicapMaxPercent = 0u;
 				r2.hasExplicitHandicap = false;
@@ -1866,6 +1869,7 @@ namespace ForGloryOnline::CoreBackend
 					def.ruleset.omegaStages = kVanillaOmegaStages;
 					def.linkedStages = kVanillaLinkedStages;
 					def.ruleset.linkedStages = kVanillaLinkedStages;
+					def.ruleset.hasExplicitStageExtras = true;
 					g_roomRulesetCatalog.push_back(std::move(def));
 				};
 				addVanillaPreset(MakeBuiltinRuleset(
@@ -2639,7 +2643,7 @@ namespace ForGloryOnline::CoreBackend
 					}
 				}
 
-				// Drain inbound S4RR (kRoomRulesetSync) from Host onto Guest clients so Team Battle & rule edits sync live.
+				// Drain inbound S4RR / S4RX (kRoomRulesetSync) from Host onto Guest clients so Team Battle & rule edits sync live.
 				if (!isDirectRoom && !isRoomHost && !g_stage.active && g_transport.IsConnected())
 				{
 					std::vector<smash4_online::ReceivedSetupAction> rxActions;
@@ -2650,8 +2654,19 @@ namespace ForGloryOnline::CoreBackend
 							if (act.action_kind != static_cast<uint8_t>(smash4_online::GameSetupActionKind::kRoomRulesetSync))
 								continue;
 							smash4_online::CustomRoomRuleset s4rr{};
-							if (!smash4_online::decode_custom_room_ruleset(act.payload.data(), act.payload.size(), s4rr))
+							smash4_online::RoomRulesConfig s4rxCfg{};
+							bool decodedS4rx = false;
+							if (act.payload.size() > smash4_online::kCustomRoomRulesetWireBytes &&
+							    std::memcmp(act.payload.data(), "S4RX", 4u) == 0 &&
+							    smash4_online::decode_extended_room_rules_wire(act.payload.data(), act.payload.size(), s4rxCfg))
+							{
+								decodedS4rx = true;
+								s4rr = smash4_online::room_rules_to_s4rr(s4rxCfg, s4rxCfg.teams_enabled ? 4u : 2u);
+							}
+							else if (!smash4_online::decode_custom_room_ruleset(act.payload.data(), act.payload.size(), s4rr))
+							{
 								continue;
+							}
 							g_room.teams = s4rr.teams_enabled;
 							g_room.teamsMode = s4rr.teams_enabled
 								? BrawlOnlineCore::RoomTeamsMode::Teams
@@ -2675,6 +2690,24 @@ namespace ForGloryOnline::CoreBackend
 								? s4rr.best_of
 								: 0u;
 							g_room.ruleset.alternateStages = (s4rr.extra_ruleset_bits & smash4_online::kRuleAlternateStages) != 0u;
+							if (decodedS4rx)
+							{
+								g_room.rules.style = s4rxCfg.style;
+								g_room.rules.scoreDisplay = s4rxCfg.score_display;
+								g_room.rules.damageGauge = s4rxCfg.damage_gauge;
+								g_room.ruleset.bans = s4rxCfg.bans;
+								g_room.ruleset.dsr = s4rxCfg.dsr;
+								if (!s4rxCfg.starters.empty())
+									g_room.ruleset.starters = s4rxCfg.starters;
+								g_room.ruleset.counterpicks = s4rxCfg.counterpicks;
+								g_room.ruleset.strikes = s4rxCfg.strikes;
+								if (s4rxCfg.has_explicit_stage_extras)
+								{
+									g_room.ruleset.omegaStages.assign(s4rxCfg.omega_stages.begin(), s4rxCfg.omega_stages.end());
+									g_room.ruleset.linkedStages = s4rxCfg.linked_stages;
+									g_room.ruleset.hasExplicitStageExtras = true;
+								}
+							}
 						}
 					}
 				}
@@ -2882,7 +2915,7 @@ namespace ForGloryOnline::CoreBackend
 					(!g_room.ruleset.starters.empty() || !g_room.ruleset.counterpicks.empty());
 				if (useCustomRoomStagelist)
 				{
-					ho.hasOfficialOmegaStages = !g_room.ruleset.omegaStages.empty();
+					ho.hasOfficialOmegaStages = g_room.ruleset.hasExplicitStageExtras || !g_room.ruleset.omegaStages.empty();
 					for (uint16_t s : g_room.ruleset.starters)
 					{
 						ho.starters.push_back(s);
@@ -4062,6 +4095,17 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_room.ruleset.counterpicks = counterpicks;
 		if (!stageChoice.empty())
 			Detail::g_room.ruleset.stageChoice = stageChoice;
+		return true;
+	}
+
+	bool RoomSetStageExtras(const std::vector<uint16_t>& omegaStages,
+	                        const std::vector<std::vector<uint8_t>>& linkedStages,
+	                        bool hasExplicitStageExtras)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_room.ruleset.omegaStages = omegaStages;
+		Detail::g_room.ruleset.linkedStages = linkedStages;
+		Detail::g_room.ruleset.hasExplicitStageExtras = hasExplicitStageExtras;
 		return true;
 	}
 

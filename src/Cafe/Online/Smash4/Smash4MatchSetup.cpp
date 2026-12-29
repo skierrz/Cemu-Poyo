@@ -1340,6 +1340,22 @@ namespace Smash4Online::Detail
 					g_roomRules.pauseNormal = rm.rules.pauseNormal;
 				}
 			}
+			const bool rmHasExtras = rm.ruleset.hasExplicitStageExtras ||
+			                         !rm.ruleset.omegaStages.empty() ||
+			                         !rm.ruleset.linkedStages.empty();
+			if (rm.isHost && !rules.hasExplicitStageExtras && rmHasExtras)
+			{
+				rules.omegaStages = rm.ruleset.omegaStages;
+				rules.linkedStages = rm.ruleset.linkedStages;
+				rules.hasExplicitStageExtras = true;
+				std::lock_guard lk(g_mtx);
+				if (!g_roomRules.hasExplicitStageExtras)
+				{
+					g_roomRules.omegaStages = rm.ruleset.omegaStages;
+					g_roomRules.linkedStages = rm.ruleset.linkedStages;
+					g_roomRules.hasExplicitStageExtras = true;
+				}
+			}
 		}
 
 		// Snapshot local NameTag & KeyConfig cleanly: only polls live guest CSS RAM when
@@ -1369,9 +1385,13 @@ namespace Smash4Online::Detail
 		s.matchSeed = (roomMatchSeq != 0u) ? MixMatchSeedWithGameCounter(baseSeed, roomMatchSeq) : baseSeed;
 		const auto& starterPool = (inRoom && !rules.starters.empty()) ? rules.starters : ho.starters;
 		s.stageId = SelectDeterministicStarterStage(starterPool, s.matchSeed);
-		s.stageForm = (!inRoom && ho.hasOfficialOmegaStages)
-			? ResolveRematchStageForm(s.stageId, ho.omegaStages)
-			: 0u;
+		s.stageForm = ResolveInitialMatchStageForm(
+			inRoom,
+			s.stageId,
+			rules.hasExplicitStageExtras,
+			rules.omegaStages,
+			ho.hasOfficialOmegaStages,
+			ho.omegaStages);
 		s.bgmId = 0xFF;
 		s.stockCount = inRoom ? rules.stocks : defStocks;
 		s.timeMinutes = inRoom ? rules.timeMinutes : defMins;

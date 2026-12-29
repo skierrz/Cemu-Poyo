@@ -163,6 +163,7 @@ namespace
 		Overflow2d0e0feS4cpMiiAll3Classes,
 		OverflowFb7f893CustomMiiSizeAndS4rmFlags,
 		S4rmHandicapBansRoundTripAll256,
+		S4rmStageExtrasRoundTripAndHostileReject,
 		DirectShortZVanillaVs4xmButtonTarget,
 		Bo3Game2StackAllocatedSeqMgrPopToCss,
 		Bo3Game2SceneStackNeverPopsMeleeLocalSeq,
@@ -246,6 +247,7 @@ namespace
 			case ReachId::Overflow2d0e0feS4cpMiiAll3Classes: return "Overflow2d0e0feS4cpMiiAll3Classes";
 			case ReachId::OverflowFb7f893CustomMiiSizeAndS4rmFlags: return "OverflowFb7f893CustomMiiSizeAndS4rmFlags";
 			case ReachId::S4rmHandicapBansRoundTripAll256: return "S4rmHandicapBansRoundTripAll256";
+			case ReachId::S4rmStageExtrasRoundTripAndHostileReject: return "S4rmStageExtrasRoundTripAndHostileReject";
 			case ReachId::DirectShortZVanillaVs4xmButtonTarget: return "DirectShortZVanillaVs4xmButtonTarget";
 			case ReachId::Bo3Game2StackAllocatedSeqMgrPopToCss: return "Bo3Game2StackAllocatedSeqMgrPopToCss";
 			case ReachId::Bo3Game2SceneStackNeverPopsMeleeLocalSeq: return "Bo3Game2SceneStackNeverPopsMeleeLocalSeq";
@@ -1866,6 +1868,18 @@ namespace
 				"S4RM bans+handicap wire packing must be idempotent");
 		}
 		REACHED(S4rmHandicapBansRoundTripAll256);
+
+		// S4RM trailing "S4RE" stage-extras (omegaStages + linkedStages) round-trip + initial stageForm symmetry.
+		{
+			FUZZ_CHECK("S4RM-StageExtras",
+				Smash4Online::ResolveInitialMatchStageForm(true, 30u, true, { 30u }, false, {}) == 1u &&
+				Smash4Online::ResolveInitialMatchStageForm(true, 1u, true, { 30u }, false, {}) == 0u &&
+				Smash4Online::ResolveInitialMatchStageForm(true, 30u, true, {}, true, { 30u }) == 0u &&
+				Smash4Online::ResolveInitialMatchStageForm(true, 30u, false, {}, true, { 30u }) == 0u &&
+				Smash4Online::ResolveInitialMatchStageForm(false, 43u, false, {}, true, { 43u, 31u, 49u }) == 1u,
+				"ResolveInitialMatchStageForm room/legacy/official truth table failed");
+			REACHED(S4rmStageExtrasRoundTripAndHostileReject);
+		}
 
 		// U2 Direct CSS short-Z button target: Vanilla / 4xM 1.8.2 -> 0u (no costume/port-color swap),
 		// 4xM Dev PortColors patch -> ZR/Z (0x0040).

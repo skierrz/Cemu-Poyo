@@ -787,11 +787,20 @@ namespace Smash4Online::Detail
 				std::chrono::steady_clock::now().time_since_epoch()).count());
 		bool shouldSendInitial = false;
 		bool canFinishNow = false;
+		const auto ssCur = BrawlOnlineCore::StageSetupCurrent();
 		{
 			std::lock_guard lk(g_mtx);
 			const auto& hoRef = g_hasPendingNetHandover ? g_pendingNetHandover : g_activeHandover;
 			const int localSlot = std::clamp(hoRef.localSlot, 0, 3);
 			const uint8_t peerMask = localDecided ? ComputeTurnBasedSssRemotePeerMaskLocked(localSlot) : 0u;
+			const uint8_t effForm = ResolveDecidedStageForm(
+				ssCur.freePickAllStages,
+				ssCur.alternateStages,
+				ssCur.omegaStages,
+				static_cast<uint8_t>(stageId & 0xFFu),
+				g_activeSetup.stageForm,
+				stageForm);
+			g_activeSetup.stageForm = effForm;
 			if (peerMask == 0u && minDisplayBeatMs == 0ull)
 			{
 				g_sssTurnDecidedAck.Reset();
@@ -799,7 +808,6 @@ namespace Smash4Online::Detail
 			}
 			else
 			{
-				const uint8_t effForm = (stageForm >= 0) ? ((stageForm != 0) ? 1u : 0u) : g_activeSetup.stageForm;
 				const uint64_t maxWaitMs = localDecided
 					? TurnBasedSssDecidedAckState::kDefaultMaxWaitMs
 					: std::max<uint64_t>(minDisplayBeatMs, 550ull);
@@ -2276,6 +2284,8 @@ namespace Smash4Online
 		const bool effectiveBeginSetup = beginSetup || !BrawlOnlineCore::StageSetupIsActive();
 		if (effectiveBeginSetup)
 		{
+			if (inRoom && (rr.hasExplicitStageExtras || !rr.omegaStages.empty() || !rr.linkedStages.empty()))
+				BrawlOnlineCore::RoomSetStageExtras(rr.omegaStages, rr.linkedStages, true);
 			if (sssBranch == StageSelectBranch::DirectAnyonePicks)
 			{
 				BrawlOnlineCore::StageSetupBeginCustom(

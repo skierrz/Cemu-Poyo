@@ -16875,6 +16875,197 @@ namespace
 
 		std::printf("  [PASS] Suite 71: 0.3.26 Live CSS Mii Specials State Machine, Trap 1+2 Fixes, S4SK & Pill Bounds\n");
 	}
+
+	void TestV0327S4rmOmegaAndLinkedStageSync()
+	{
+		namespace fs = std::filesystem;
+		using namespace Smash4Online;
+
+		auto makeS4rmBase = [](const std::vector<uint8_t>& starters,
+		                       const std::vector<uint8_t>& cps,
+		                       uint8_t stageChoice,
+		                       uint8_t bestOf) {
+			std::array<uint8_t, smash4_online::kS4rmBaseWireBytes> base{};
+			std::memcpy(base.data(), "S4RM", 4u);
+			base[4] = 1u;
+			base[5] = 0u;
+			base[6] = 2u;  // stocks
+			base[7] = 6u;  // timeMinutes
+			base[8] = 10u; // damageRatio
+			base[9] = 1u;  // style=Stock
+			base[10] = 0u; // itemFreq=Off
+			base[11] = 0x11u; // teamAttack + dsr
+			base[12] = stageChoice;
+			base[13] = bestOf;
+			base[14] = PackS4rmBansAndHandicap(1u, true, false, 0u);
+			base[15] = static_cast<uint8_t>(std::min<size_t>(starters.size(), 16u));
+			base[16] = static_cast<uint8_t>(std::min<size_t>(cps.size(), 16u));
+			base[17] = 2u;
+			for (uint8_t i = 0u; i < base[15]; ++i) base[20u + i] = starters[i];
+			for (uint8_t i = 0u; i < base[16]; ++i) base[36u + i] = cps[i];
+			base[52] = 1u;
+			base[53] = 1u;
+			const uint32_t crc = wiiunet::wire_crc32(base.data(), 60u);
+			base[60] = static_cast<uint8_t>((crc >> 24u) & 0xFFu);
+			base[61] = static_cast<uint8_t>((crc >> 16u) & 0xFFu);
+			base[62] = static_cast<uint8_t>((crc >> 8u) & 0xFFu);
+			base[63] = static_cast<uint8_t>(crc & 0xFFu);
+			return base;
+		};
+
+		// 1. Host loads custom room ruleset (omegaStages=[30], linkedStages=[[1,30]]) via join-room.json,
+		//    encodes S4RM + S4RE trailer, and Guest decodes + mirrors into CoreBackend + StageSetup!
+		{
+			const fs::path tmpHost = fs::temp_directory_path() / "forglory_suite72_s4rm_host";
+			const fs::path tmpGuest = fs::temp_directory_path() / "forglory_suite72_s4rm_guest";
+			std::error_code ec;
+			fs::remove_all(tmpHost, ec);
+			fs::remove_all(tmpGuest, ec);
+			fs::create_directories(tmpHost, ec);
+			fs::create_directories(tmpGuest, ec);
+			{
+				std::ofstream rf(tmpHost / "rulesets.json", std::ios::binary | std::ios::trunc);
+				rf << R"({"code":"OMEG30","name":"Custom Omega 30","bestOf":3,"stageChoice":"stage-strike","rules":{"stocks":2,"timeMinutes":6},"stages":{"starters":[1,2,30],"counterpicks":[20,29,30],"omegaStages":[30],"linkedStages":[[1,30]],"strikes":[1,1],"bans":1,"dsr":true}})";
+			}
+
+			// Host CoreBackend parses custom ruleset and exposes omegaStages=[30], linkedStages=[[1,30]].
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+			BrawlOnlineCore::Init(tmpHost.string(), "127.0.0.1", 43991, {}, {});
+			BFG_CHECK(BrawlOnlineCore::RoomCreate(false, false));
+			BFG_CHECK(BrawlOnlineCore::RoomSetRuleset("OMEG30"));
+			const auto hostSnap = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(hostSnap.ruleset.hasExplicitStageExtras);
+			BFG_CHECK((hostSnap.ruleset.omegaStages == std::vector<uint16_t>{ 30u }));
+			BFG_CHECK((hostSnap.ruleset.linkedStages == std::vector<std::vector<uint8_t>>{ { 1u, 30u } }));
+
+			// Host encodes S4RM + S4RE trailer from authoritative room snapshot.
+			const auto base = makeS4rmBase({ 1u, 2u, 30u }, { 20u, 29u, 30u }, 2u, 3u);
+			smash4_online::S4rmStageExtras hostExtras{};
+			hostExtras.has_explicit_omega_stages = true;
+			hostExtras.has_explicit_linked_stages = true;
+			for (uint16_t om : hostSnap.ruleset.omegaStages)
+				hostExtras.omega_stages.push_back(static_cast<uint8_t>(om & 0xFFu));
+			hostExtras.linked_stages = hostSnap.ruleset.linkedStages;
+			std::vector<uint8_t> s4rmWire;
+			BFG_CHECK(smash4_online::encode_s4rm_wire_with_extras(base.data(), hostExtras, s4rmWire));
+			BFG_CHECK(s4rmWire.size() > smash4_online::kS4rmBaseWireBytes);
+			BrawlOnlineCore::Shutdown();
+
+			// Cold Guest has ZERO local custom ruleset JSON (defaults to Vanilla {43,31,49} / [[1,48],[2,43,31,49]]).
+			BrawlOnlineCore::Init(tmpGuest.string(), "127.0.0.1", 43992, {}, {});
+			BFG_CHECK(BrawlOnlineCore::RoomCreate(false, false));
+			BFG_CHECK(BrawlOnlineCore::RoomSetRuleset("4GLORY1V1")); // seed stale Vanilla defaults on Guest
+
+			// Guest decodes S4RM + S4RE and mirrors into CoreBackend via RoomSetStages + RoomSetStageExtras.
+			std::array<uint8_t, smash4_online::kS4rmBaseWireBytes> decBase{};
+			smash4_online::S4rmStageExtras decExtras{};
+			BFG_CHECK(smash4_online::decode_s4rm_wire_with_extras(s4rmWire.data(), s4rmWire.size(), decBase, decExtras));
+			BFG_CHECK(decExtras.has_explicit_omega_stages && decExtras.has_explicit_linked_stages);
+			BFG_CHECK((decExtras.omega_stages == std::vector<uint8_t>{ 30u }));
+			BFG_CHECK((decExtras.linked_stages == std::vector<std::vector<uint8_t>>{ { 1u, 30u } }));
+
+			std::vector<uint16_t> guestOmega16(decExtras.omega_stages.begin(), decExtras.omega_stages.end());
+			BFG_CHECK(BrawlOnlineCore::RoomSetStages({ 1u, 2u, 30u }, { 20u, 29u, 30u }, "strike"));
+			BFG_CHECK(BrawlOnlineCore::RoomSetStageExtras(guestOmega16, decExtras.linked_stages, true));
+			BrawlOnlineCore::StageSetupBeginCustom(1, 3u, { 1u, 2u, 30u }, { 1u, 2u, 20u, 29u, 30u }, { 1u, 1u }, 1u, true, false, false);
+
+			const auto guestSs = BrawlOnlineCore::StageSetupCurrent();
+			BFG_CHECK((guestSs.omegaStages == std::vector<uint8_t>{ 30u }));
+			BFG_CHECK((guestSs.linkedStages == std::vector<std::vector<uint8_t>>{ { 1u, 30u } }));
+
+			// Stage 30 MUST resolve to Omega (form=1) on Guest across auto-decide, random, rematch, and remote S4SS!
+			BFG_CHECK(ResolveDecidedStageForm(guestSs.freePickAllStages, guestSs.alternateStages, guestSs.omegaStages, 30u, 0u, -1) == 1u);
+			BFG_CHECK(ResolveAnyonePicksStageForm(true, guestSs.freePickAllStages, guestSs.alternateStages, guestSs.omegaStages, 30u, 0u) == 1u);
+			BFG_CHECK(ResolveRematchStageForm(30u, guestSs.omegaStages) == 1u);
+			BFG_CHECK(ResolveRemoteS4ssActionIsOmega(30u, guestSs.omegaStages, guestSs.alternateStages, false));
+			BFG_CHECK(ResolveDecidedStageForm(guestSs.freePickAllStages, guestSs.alternateStages, guestSs.omegaStages, 1u, 0u, -1) == 0u);
+			BFG_CHECK(ResolveDecidedStageForm(guestSs.freePickAllStages, guestSs.alternateStages, guestSs.omegaStages, 43u, 0u, -1) == 0u);
+
+			// Game 2 linked ban check on Guest: Host (P0) wins G1 on stage 2 -> G2 P0 bans stage 1 -> BOTH {1, 30} banned!
+			BrawlOnlineCore::StageSetupOnGameResult(0u, 2u);
+			BFG_CHECK(BrawlOnlineCore::StageSetupSyncRemoteAction(0, 1u));
+			const auto afterBan = BrawlOnlineCore::StageSetupCurrent();
+			BFG_CHECK(std::find(afterBan.struck.begin(), afterBan.struck.end(), 1u) != afterBan.struck.end());
+			BFG_CHECK(std::find(afterBan.struck.begin(), afterBan.struck.end(), 30u) != afterBan.struck.end());
+			BFG_CHECK(std::find(afterBan.selectable.begin(), afterBan.selectable.end(), 30u) == afterBan.selectable.end());
+			BrawlOnlineCore::StageSetupEnd();
+
+			// 2. Host switches to explicit EMPTY omegaStages=[] and linkedStages=[] -> clears Guest's stale [30] / [[1,30]]!
+			smash4_online::S4rmStageExtras emptyExtras{};
+			emptyExtras.has_explicit_omega_stages = true;
+			emptyExtras.has_explicit_linked_stages = true;
+			std::vector<uint8_t> emptyWire;
+			BFG_CHECK(smash4_online::encode_s4rm_wire_with_extras(base.data(), emptyExtras, emptyWire));
+			smash4_online::S4rmStageExtras decEmpty{};
+			BFG_CHECK(smash4_online::decode_s4rm_wire_with_extras(emptyWire.data(), emptyWire.size(), decBase, decEmpty));
+			BFG_CHECK(decEmpty.has_explicit_omega_stages && decEmpty.has_explicit_linked_stages);
+			BFG_CHECK(decEmpty.omega_stages.empty() && decEmpty.linked_stages.empty());
+			BFG_CHECK(BrawlOnlineCore::RoomSetStageExtras({}, {}, true));
+			BrawlOnlineCore::StageSetupBeginCustom(1, 3u, { 1u, 2u, 30u }, { 1u, 2u, 20u, 29u, 30u }, { 1u, 1u }, 1u, true, false, false);
+			const auto emptySs = BrawlOnlineCore::StageSetupCurrent();
+			BFG_CHECK(emptySs.omegaStages.empty());
+			BFG_CHECK(emptySs.linkedStages.empty());
+			BFG_CHECK(ResolveDecidedStageForm(emptySs.freePickAllStages, emptySs.alternateStages, emptySs.omegaStages, 30u, 0u, -1) == 0u);
+			BrawlOnlineCore::StageSetupEnd();
+			BrawlOnlineCore::Shutdown();
+			ForGloryOnline::CoreBackend::SetActive(false);
+			fs::remove_all(tmpHost, ec);
+			fs::remove_all(tmpGuest, ec);
+		}
+
+		// 3. Multi-peer 4P/8P S4RM -> S4SK setup-key parity on custom Omega-only room (starters=[30], omegaStages=[30])
+		//    and backward-compatibility with legacy 64B Host (no S4RE trailer).
+		{
+			const auto base = makeS4rmBase({ 30u }, { 30u }, 3u, 0u); // RandomLegal on custom Omega-only [30]
+			smash4_online::S4rmStageExtras omegaOnly{};
+			omegaOnly.has_explicit_omega_stages = true;
+			omegaOnly.has_explicit_linked_stages = true;
+			omegaOnly.omega_stages = { 30u };
+			std::vector<uint8_t> wire;
+			BFG_CHECK(smash4_online::encode_s4rm_wire_with_extras(base.data(), omegaOnly, wire));
+
+			const auto manifest = smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256;
+			MatchSetup hostSetup{};
+			hostSetup.stageId = 30u;
+			hostSetup.stageForm = ResolveInitialMatchStageForm(true, 30u, true, { 30u }, false, {});
+			BFG_CHECK(hostSetup.stageForm == 1u);
+			hostSetup.stockCount = 2u;
+			hostSetup.timeMinutes = 6u;
+			hostSetup.matchSeed = 0x123456789ABCDEF0ULL;
+			for (int s = 0; s < 8; ++s)
+			{
+				hostSetup.players[s].active = true;
+				hostSetup.players[s].fighterId = static_cast<uint8_t>(4u + s);
+				hostSetup.players[s].padSlot = static_cast<int8_t>(s + 1);
+			}
+			const uint64_t hostKey = ComputeMatchSetupKeyPure(
+				hostSetup, 0u, manifest, 1u, 10u, 0u, false, true, false, { 0u, 0u });
+
+			// Every guest slot 1..7 decodes identical S4RM+S4RE and computes bit-identical S4SK.
+			for (int guestSlot = 1; guestSlot < 8; ++guestSlot)
+			{
+				std::array<uint8_t, smash4_online::kS4rmBaseWireBytes> gb{};
+				smash4_online::S4rmStageExtras ge{};
+				BFG_CHECK(smash4_online::decode_s4rm_wire_with_extras(wire.data(), wire.size(), gb, ge));
+				MatchSetup gs = hostSetup;
+				gs.stageForm = ResolveRematchStageForm(gs.stageId, ge.omega_stages);
+				BFG_CHECK(gs.stageForm == 1u);
+				const uint64_t gKey = ComputeMatchSetupKeyPure(
+					gs, 0u, manifest, 1u, 10u, 0u, false, true, false, { 0u, 0u });
+				BFG_CHECK(gKey == hostKey);
+			}
+
+			// Legacy 64B Host (no S4RE): Guest decodes cleanly and keeps stageForm=0 matching legacy Host's S4SK.
+			std::array<uint8_t, smash4_online::kS4rmBaseWireBytes> legBase{};
+			smash4_online::S4rmStageExtras legExtras{};
+			BFG_CHECK(smash4_online::decode_s4rm_wire_with_extras(base.data(), base.size(), legBase, legExtras));
+			BFG_CHECK(!legExtras.has_explicit_omega_stages && !legExtras.has_explicit_linked_stages);
+			BFG_CHECK(ResolveInitialMatchStageForm(true, 30u, false, {}, true, { 30u }) == 0u);
+		}
+
+		std::printf("  [PASS] Suite 72: 0.3.27 S4RM+S4RE Custom omegaStages & linkedStages Sync (2P-8P, Stale-Clear, Legacy 64B)\n");
+	}
 } // namespace
 
 int main()
@@ -17091,10 +17282,13 @@ int main()
 		std::printf("[70/71] TestV0325Sm4RepV3DoublesS4sdS4efAndReplayDir...\n");
 		std::fflush(stdout);
 		TestV0325Sm4RepV3DoublesS4sdS4efAndReplayDir();
-		std::printf("[71/71] TestV0326LiveCssMiiSpecialsAndTraps...\n");
+		std::printf("[71/72] TestV0326LiveCssMiiSpecialsAndTraps...\n");
 		std::fflush(stdout);
 		TestV0326LiveCssMiiSpecialsAndTraps();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 71 SUITES PASSED\n");
+		std::printf("[72/72] TestV0327S4rmOmegaAndLinkedStageSync...\n");
+		std::fflush(stdout);
+		TestV0327S4rmOmegaAndLinkedStageSync();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 72 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

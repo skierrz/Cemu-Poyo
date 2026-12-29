@@ -1008,6 +1008,17 @@ namespace BrawlOnlineCore
 #endif
 	}
 
+	bool RoomSetStageExtras(const std::vector<uint16_t>& omegaStages,
+	                        const std::vector<std::vector<uint8_t>>& linkedStages,
+	                        bool hasExplicitStageExtras)
+	{
+		FORGLORY_DELEGATE_RET(RoomSetStageExtras, omegaStages, linkedStages, hasExplicitStageExtras);
+		(void)omegaStages;
+		(void)linkedStages;
+		(void)hasExplicitStageExtras;
+		return false;
+	}
+
 	bool RoomSetRuleset(const std::string& code)
 	{
 		FORGLORY_DELEGATE_RET(RoomSetRuleset, code);

@@ -1790,6 +1790,9 @@ namespace Smash4Online
 		std::vector<uint8_t> strikes{ 1, 2, 1 };
 		std::vector<uint16_t> starters{ 1, 2, 20, 29, 30 };
 		std::vector<uint16_t> counterpicks{ 48 };
+		std::vector<uint16_t> omegaStages;
+		std::vector<std::vector<uint8_t>> linkedStages;
+		bool hasExplicitStageExtras = false;
 		std::string rulesetCode;
 		std::string rulesetName;
 		bool rulesetCustom = false;
@@ -8276,6 +8279,31 @@ namespace Smash4Online
 		return (std::find(explicitOmegaStages.begin(), explicitOmegaStages.end(), stageId) != explicitOmegaStages.end())
 			? 1u
 			: 0u;
+	}
+
+	// Resolves initial MatchSetup::stageForm across both Rooms (explicit omegaStages synced via S4RM)
+	// and non-Room official modes (Unranked/Ranked/Direct/Doubles). For Rooms without explicit
+	// stage extras (legacy 64B S4RM Host), preserves 0u to keep S4SK bit-identical with older peers.
+	inline uint8_t ResolveInitialMatchStageForm(
+		bool inRoom,
+		uint8_t stageId,
+		bool hasRoomExplicitStageExtras,
+		const std::vector<uint16_t>& roomOmegaStages,
+		bool hasHandoverOmegaStages,
+		const std::vector<uint8_t>& handoverOmegaStages) noexcept
+	{
+		if (inRoom)
+		{
+			if (hasRoomExplicitStageExtras || !roomOmegaStages.empty())
+			{
+				return (std::find(roomOmegaStages.begin(), roomOmegaStages.end(),
+				                  static_cast<uint16_t>(stageId)) != roomOmegaStages.end())
+					? 1u
+					: 0u;
+			}
+			return 0u;
+		}
+		return hasHandoverOmegaStages ? ResolveRematchStageForm(stageId, handoverOmegaStages) : 0u;
 	}
 
 	// Resolves stageForm for Anyone-Picks / Random tile picks:
