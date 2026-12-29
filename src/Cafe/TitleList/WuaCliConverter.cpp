@@ -53,6 +53,27 @@ namespace WuaCliConverter
 			std::fflush(stream);
 		}
 
+		void FlushCliStreams()
+		{
+			std::fflush(stdout);
+			std::fflush(stderr);
+#if BOOST_OS_WINDOWS
+			for (DWORD stdId : { STD_OUTPUT_HANDLE, STD_ERROR_HANDLE })
+			{
+				HANDLE h = GetStdHandle(stdId);
+				if (h != nullptr && h != INVALID_HANDLE_VALUE)
+				{
+					// Flush disk-backed redirected stdout/stderr cleanly before immediate exit.
+					// On pipes, WriteCliLine already writes directly via WriteFile() into the kernel
+					// pipe buffer, whereas FlushFileBuffers() on a Windows pipe blocks until the
+					// reader drains every byte (which would deadlock callers waiting for exit first).
+					if (GetFileType(h) == FILE_TYPE_DISK)
+						FlushFileBuffers(h);
+				}
+			}
+#endif
+		}
+
 		fs::path ResolveExecutablePathHeadless()
 		{
 #if BOOST_OS_WINDOWS
@@ -468,32 +489,48 @@ namespace WuaCliConverter
 		fsc_init();
 		KeyCache_Prepare();
 
+		int rc = 0;
 		const auto& inputs = LaunchSettings::GetWuaInputs();
 		const auto outOpt = LaunchSettings::GetWuaOutput();
 		if (inputs.empty())
 		{
 			WriteCliLine(true, "[WUA] ERROR: --convert-wua requires at least one --wua-input <path>.");
-			return 1;
+			rc = 1;
 		}
-		if (!outOpt.has_value() || outOpt->empty())
+		else if (!outOpt.has_value() || outOpt->empty())
 		{
 			WriteCliLine(true, "[WUA] ERROR: --convert-wua requires --wua-output <path>.");
-			return 1;
+			rc = 1;
 		}
-
-		std::string err;
-		const bool ok = ConvertTitlesToWua(
-			inputs,
-			*outOpt,
-			[](uint32_t pct, uint64_t bytesWritten) {
-				WriteCliLine(false, fmt::format("WUA_PROGRESS {} {}", pct, bytesWritten));
-			},
-			err);
-		if (!ok)
+		else
 		{
-			WriteCliLine(true, fmt::format("[WUA] ERROR: {}", err));
-			return 1;
+			std::string err;
+			const bool ok = ConvertTitlesToWua(
+				inputs,
+				*outOpt,
+				[](uint32_t pct, uint64_t bytesWritten) {
+					WriteCliLine(false, fmt::format("WUA_PROGRESS {} {}", pct, bytesWritten));
+				},
+				err);
+			if (!ok)
+			{
+				WriteCliLine(true, fmt::format("[WUA] ERROR: {}", err));
+				rc = 1;
+			}
 		}
-		return 0;
+		FlushCliStreams();
+		return rc;
+	}
+
+	[[noreturn]] void ExitHeadlessProcess(int exitCode)
+	{
+		FlushCliStreams();
+#if BOOST_OS_WINDOWS
+		// Match CemuApp::OnExit() (src/gui/wxgui/CemuApp.cpp): bypass Windows CRT atexit and
+		// global static destructors (e.g. _LogContext::~_LogContext() joining log_writer under
+		// loader lock) so headless --convert-wua never hangs after emitting WUA_PROGRESS 100.
+		TerminateProcess(GetCurrentProcess(), static_cast<UINT>(exitCode));
+#endif
+		std::_Exit(exitCode);
 	}
 } // namespace WuaCliConverter
