@@ -2875,6 +2875,9 @@ namespace Smash4Online
 			g_roomRules.hasRulesetHandicapPolicy = false;
 			g_roomRules.itemSwitchMask = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
 			g_roomRules.hasCustomMiiSizeOverride = false;
+			g_roomRules.hasExplicitStageExtras = false;
+			g_roomRules.omegaStages.clear();
+			g_roomRules.linkedStages.clear();
 			if (wasOn1v1Css)
 			{
 				g_onCssLive = false;
@@ -2922,6 +2925,9 @@ namespace Smash4Online
 			g_roomRules.hasRulesetHandicapPolicy = false;
 			g_roomRules.itemSwitchMask = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
 			g_roomRules.hasCustomMiiSizeOverride = false;
+			g_roomRules.hasExplicitStageExtras = false;
+			g_roomRules.omegaStages.clear();
+			g_roomRules.linkedStages.clear();
 			if (wasOn1v1Css)
 			{
 				g_onCssLive = false;
@@ -2966,6 +2972,9 @@ namespace Smash4Online
 			g_roomRules.hasRulesetHandicapPolicy = false;
 			g_roomRules.itemSwitchMask = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
 			g_roomRules.hasCustomMiiSizeOverride = false;
+			g_roomRules.hasExplicitStageExtras = false;
+			g_roomRules.omegaStages.clear();
+			g_roomRules.linkedStages.clear();
 			g_directKickHoldSlot = -1;
 			g_directKickHoldFrames = 0;
 		}
@@ -4829,6 +4838,9 @@ namespace Smash4Online
 						g_panelP1McForced = false;
 						g_rulesSigInitialized = false;
 						g_lastSyncedRulesSig.clear();
+						g_roomRules.hasExplicitStageExtras = false;
+						g_roomRules.omegaStages.clear();
+						g_roomRules.linkedStages.clear();
 						g_lastCommittedPanel.fill({});
 						g_cssBoundLumenTexts.clear();
 						g_roomBarFocused = false;

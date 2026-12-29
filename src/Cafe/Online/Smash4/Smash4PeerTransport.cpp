@@ -7,6 +7,7 @@
 #include "Cafe/Online/ForGlory/CoreBackendNatTraversal.h"
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
+#include "smash4_online/game_setup_session.h"
 #include "smash4_online/guest_layout.h"
 #include "smash4_online/mii_sync.h"
 #include "smash4_online/nametag_filter.h"
@@ -149,6 +150,15 @@ namespace Smash4Online::Detail
 		uint32_t crc32Be;        // big-endian IEEE CRC-32 over bytes [0..59]
 	};
 	static_assert(sizeof(PreMatchRoomRulesPacket) == 64);
+
+	struct S4rmWireBuffer
+	{
+		std::array<uint8_t, 256u> bytes{};
+		size_t len = 0u;
+		const uint8_t* data() const noexcept { return bytes.data(); }
+		size_t size() const noexcept { return len; }
+		bool empty() const noexcept { return len == 0u; }
+	};
 
 	struct alignas(8) SetupKeyPacket
 	{
@@ -310,7 +320,7 @@ namespace Smash4Online::Detail
 		bool hasMii = false;
 		PreMatchMiiPacket miiPkt{};
 		bool hasRoomRules = false;
-		PreMatchRoomRulesPacket roomRulesPkt{};
+		S4rmWireBuffer roomRulesPkt{};
 		bool hasItemMask = false;
 		PreMatchItemMaskPacket itemMaskPkt{};
 	};
@@ -362,8 +372,8 @@ namespace Smash4Online::Detail
 			sock.SendTo(&snap.basePkt, sizeof(snap.basePkt), from);
 			if (snap.hasMii)
 				sock.SendTo(&snap.miiPkt, sizeof(snap.miiPkt), from);
-			if (snap.hasRoomRules)
-				sock.SendTo(&snap.roomRulesPkt, sizeof(snap.roomRulesPkt), from);
+			if (snap.hasRoomRules && !snap.roomRulesPkt.empty())
+				sock.SendTo(snap.roomRulesPkt.data(), snap.roomRulesPkt.size(), from);
 			if (snap.hasItemMask)
 				sock.SendTo(&snap.itemMaskPkt, sizeof(snap.itemMaskPkt), from);
 			sock.SendTo(&snap.skPkt, sizeof(snap.skPkt), from);
@@ -661,7 +671,13 @@ namespace Smash4Online::Detail
 			if (effectiveDecided != 0xFFFFu)
 			{
 				pkt.flags |= kS4ssFlagDecided;
-				const uint8_t decForm = turnAckCopy.active ? turnAckCopy.decidedForm : activeStageFormCopy;
+				const uint8_t rawDecForm = turnAckCopy.active ? turnAckCopy.decidedForm : activeStageFormCopy;
+				const uint8_t decForm = ResolveDecidedStageForm(
+					ss.freePickAllStages,
+					ss.alternateStages,
+					ss.omegaStages,
+					static_cast<uint8_t>(effectiveDecided & 0xFFu),
+					rawDecForm);
 				if (decForm != 0u)
 					pkt.flags |= kS4ssFlagPickOmega;
 				if (!turnAckCopy.active || !turnAckCopy.localDecided)
@@ -1042,16 +1058,22 @@ namespace Smash4Online::Detail
 						const auto afterSync = BrawlOnlineCore::StageSetupCurrent();
 						if (afterSync.active && afterSync.decidedStage != 0xFFFFu)
 						{
-							const bool decidedOmega = ((rx.flags & kS4ssFlagDecided) != 0u)
-								? ((rx.flags & kS4ssFlagPickOmega) != 0u)
-								: ResolveRemoteS4ssActionIsOmega(
-									static_cast<uint8_t>(afterSync.decidedStage & 0xFFu),
-									afterSync.omegaStages,
-									afterSync.freePickAllStages || afterSync.alternateStages,
-									rx.isOmega != 0u);
+							const uint8_t rawDecForm = ((rx.flags & kS4ssFlagDecided) != 0u)
+								? (((rx.flags & kS4ssFlagPickOmega) != 0u) ? 1u : 0u)
+								: (ResolveRemoteS4ssActionIsOmega(
+								       static_cast<uint8_t>(afterSync.decidedStage & 0xFFu),
+								       afterSync.omegaStages,
+								       afterSync.freePickAllStages || afterSync.alternateStages,
+								       rx.isOmega != 0u) ? 1u : 0u);
+							const uint8_t resolvedDecForm = ResolveDecidedStageForm(
+								afterSync.freePickAllStages,
+								afterSync.alternateStages,
+								afterSync.omegaStages,
+								static_cast<uint8_t>(afterSync.decidedStage & 0xFFu),
+								rawDecForm);
 							{
 								std::lock_guard lk(g_mtx);
-								g_activeSetup.stageForm = decidedOmega ? 1u : 0u;
+								g_activeSetup.stageForm = resolvedDecForm;
 							}
 							if (!hadDecidedBefore)
 								turnSendAckBurst = true;
@@ -1091,7 +1113,13 @@ namespace Smash4Online::Detail
 			{
 				const uint8_t decStage = rx.actionStages[rx.actionCount - 1u];
 				const uint8_t decActor = rx.actionActors[rx.actionCount - 1u];
-				const uint8_t decForm = ((rx.flags & kS4ssFlagPickOmega) != 0u) ? 1u : 0u;
+				const uint8_t rawDecForm = ((rx.flags & kS4ssFlagPickOmega) != 0u) ? 1u : 0u;
+				const uint8_t decForm = ResolveDecidedStageForm(
+					afterAllActions.freePickAllStages,
+					afterAllActions.alternateStages,
+					afterAllActions.omegaStages,
+					decStage,
+					rawDecForm);
 				const bool stageLegal = (decStage != 0u && decStage != 0xFFu) &&
 				                        (afterAllActions.freePickAllStages ||
 				                         IsStageInList(afterAllActions.page, decStage) ||
@@ -3144,7 +3172,7 @@ namespace Smash4Online::Detail
 		}
 
 		bool hasLocalRoomRulesPkt = false;
-		PreMatchRoomRulesPacket localRoomRulesPkt{};
+		S4rmWireBuffer localRoomRulesPkt{};
 		bool hasLocalItemMaskPkt = false;
 		PreMatchItemMaskPacket localItemMaskPkt{};
 		auto refreshLocalRoomRulesPkt = [&]() {
@@ -3202,7 +3230,69 @@ namespace Smash4Online::Detail
 			rcrcDst[1] = static_cast<uint8_t>((rcrc >> 16u) & 0xFFu);
 			rcrcDst[2] = static_cast<uint8_t>((rcrc >> 8u) & 0xFFu);
 			rcrcDst[3] = static_cast<uint8_t>(rcrc & 0xFFu);
-			localRoomRulesPkt = pkt;
+			S4rmWireBuffer builtBuf{};
+			std::memcpy(builtBuf.bytes.data(), &pkt, sizeof(pkt));
+			builtBuf.len = sizeof(pkt);
+#if defined(ENABLE_4GLORY_PLUGIN)
+			{
+				smash4_online::S4rmStageExtras extras{};
+				extras.has_explicit_omega_stages = true;
+				extras.has_explicit_linked_stages = true;
+				bool haveExtras = rrCopy.hasExplicitStageExtras ||
+				                  !rrCopy.omegaStages.empty() ||
+				                  !rrCopy.linkedStages.empty();
+				std::vector<uint16_t> effOmega16 = rrCopy.omegaStages;
+				std::vector<std::vector<uint8_t>> effLinked = rrCopy.linkedStages;
+				if (!haveExtras && BrawlOnlineCore::IsAvailable() && g_coreInited)
+				{
+					const auto rmSnap = BrawlOnlineCore::GetRoomSnapshot();
+					if (rmSnap.inRoom &&
+					    (rmSnap.ruleset.hasExplicitStageExtras ||
+					     !rmSnap.ruleset.omegaStages.empty() ||
+					     !rmSnap.ruleset.linkedStages.empty() ||
+					     !rmSnap.ruleset.code.empty() ||
+					     !rmSnap.ruleset.starters.empty() ||
+					     !rmSnap.ruleset.counterpicks.empty()))
+					{
+						effOmega16 = rmSnap.ruleset.omegaStages;
+						effLinked = rmSnap.ruleset.linkedStages;
+						haveExtras = true;
+					}
+					else if (IsForGloryMode())
+					{
+						const auto officialMode = setup.teamBattle
+							? smash4_online::OfficialPlayMode::kDoubles2v2
+							: smash4_online::OfficialPlayMode::kRanked1v1;
+						const auto official = ForGloryOnline::CoreBackend::GetOfficialModeRuleset(
+							ForGloryOnline::CoreBackend::ResolveActiveOfficialGameSlug(), officialMode);
+						effOmega16.assign(official.ruleset.omega_stages.begin(), official.ruleset.omega_stages.end());
+						effLinked = official.ruleset.linked_stages;
+						haveExtras = true;
+					}
+				}
+				if (haveExtras)
+				{
+					extras.omega_stages.reserve(effOmega16.size());
+					for (uint16_t s : effOmega16)
+					{
+						const uint8_t s8 = static_cast<uint8_t>(s & 0xFFu);
+						if (s8 != 0u && s8 != 0xFFu)
+							extras.omega_stages.push_back(s8);
+					}
+					extras.linked_stages = std::move(effLinked);
+					std::vector<uint8_t> fullWire;
+					if (smash4_online::encode_s4rm_wire_with_extras(
+					        reinterpret_cast<const uint8_t*>(&pkt), extras, fullWire) &&
+					    fullWire.size() >= sizeof(pkt) &&
+					    fullWire.size() <= builtBuf.bytes.size())
+					{
+						std::memcpy(builtBuf.bytes.data(), fullWire.data(), fullWire.size());
+						builtBuf.len = fullWire.size();
+					}
+				}
+			}
+#endif
+			localRoomRulesPkt = builtBuf;
 			hasLocalRoomRulesPkt = true;
 			localPkt.reserved[1] |= 0x08u;
 			hasLocalItemMaskPkt = false;
@@ -3397,8 +3487,8 @@ namespace Smash4Online::Detail
 					sock.SendTo(&localPkt, sizeof(localPkt), ra);
 					if (hasLocalMiiPkt)
 						sock.SendTo(&localMiiPkt, sizeof(localMiiPkt), ra);
-					if (hasLocalRoomRulesPkt)
-						sock.SendTo(&localRoomRulesPkt, sizeof(localRoomRulesPkt), ra);
+					if (hasLocalRoomRulesPkt && !localRoomRulesPkt.empty())
+						sock.SendTo(localRoomRulesPkt.data(), localRoomRulesPkt.size(), ra);
 					if (hasLocalItemMaskPkt)
 						sock.SendTo(&localItemMaskPkt, sizeof(localItemMaskPkt), ra);
 				}
@@ -3442,7 +3532,7 @@ namespace Smash4Online::Detail
 					std::lock_guard lk(g_mtx);
 					g_roomRules.itemSwitchMask = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
 					cemuLog_log(LogType::Force,
-						"[Smash4S4IM] Timed out waiting for Host S4IM after 1000ms (itemFreq={}) - falling back to all-items-ON",
+						"[Smash4S4IM] Timed out waiting for Host S4IM after 2500ms (itemFreq={}) - falling back to all-items-ON",
 						static_cast<unsigned>(receivedRoomItemFreq));
 				}
 				allPicksComplete = true;
@@ -3454,8 +3544,8 @@ namespace Smash4Online::Detail
 						sock.SendTo(&localPkt, sizeof(localPkt), ra);
 						if (hasLocalMiiPkt)
 							sock.SendTo(&localMiiPkt, sizeof(localMiiPkt), ra);
-						if (hasLocalRoomRulesPkt)
-							sock.SendTo(&localRoomRulesPkt, sizeof(localRoomRulesPkt), ra);
+						if (hasLocalRoomRulesPkt && !localRoomRulesPkt.empty())
+							sock.SendTo(localRoomRulesPkt.data(), localRoomRulesPkt.size(), ra);
 						if (hasLocalItemMaskPkt)
 							sock.SendTo(&localItemMaskPkt, sizeof(localItemMaskPkt), ra);
 					}
@@ -3468,7 +3558,7 @@ namespace Smash4Online::Detail
 				break;
 			}
 
-			uint8_t rxRaw[256]{};
+			uint8_t rxRaw[512]{};
 			Online::UdpEndpoint fromEp{};
 			const int n = sock.RecvFrom(rxRaw, sizeof(rxRaw), &fromEp);
 			if (n == static_cast<int>(sizeof(PreMatchPacket)) &&
@@ -3544,17 +3634,42 @@ namespace Smash4Online::Detail
 				}
 			}
 #endif
-			else if (n == static_cast<int>(sizeof(PreMatchRoomRulesPacket)) &&
+			else if (n >= static_cast<int>(sizeof(PreMatchRoomRulesPacket)) &&
+			         n <= 256 &&
 			         std::memcmp(rxRaw, "S4RM", 4) == 0 && rxRaw[4] == 1 && rxRaw[5] == 0u && localPkt.slot != 0u)
 			{
 				PreMatchRoomRulesPacket rrx{};
-				std::memcpy(&rrx, rxRaw, sizeof(rrx));
-				const uint32_t rxCrc =
-					(static_cast<uint32_t>(rxRaw[60]) << 24u) |
-					(static_cast<uint32_t>(rxRaw[61]) << 16u) |
-					(static_cast<uint32_t>(rxRaw[62]) << 8u) |
-					static_cast<uint32_t>(rxRaw[63]);
-				if (rxCrc == Crc32Bytes(rxRaw, 60u))
+				bool s4rmValid = false;
+				bool hasExplicitOmega = false;
+				bool hasExplicitLinked = false;
+				std::vector<uint8_t> rxOmegaStages;
+				std::vector<std::vector<uint8_t>> rxLinkedStages;
+#if defined(ENABLE_4GLORY_PLUGIN)
+				std::array<uint8_t, smash4_online::kS4rmBaseWireBytes> base64{};
+				smash4_online::S4rmStageExtras stageExtras{};
+				if (smash4_online::decode_s4rm_wire_with_extras(
+				        rxRaw, static_cast<size_t>(n), base64, stageExtras))
+				{
+					std::memcpy(&rrx, base64.data(), sizeof(rrx));
+					s4rmValid = true;
+					hasExplicitOmega = stageExtras.has_explicit_omega_stages;
+					hasExplicitLinked = stageExtras.has_explicit_linked_stages;
+					rxOmegaStages = std::move(stageExtras.omega_stages);
+					rxLinkedStages = std::move(stageExtras.linked_stages);
+				}
+#else
+				if (n == static_cast<int>(sizeof(PreMatchRoomRulesPacket)))
+				{
+					std::memcpy(&rrx, rxRaw, sizeof(rrx));
+					const uint32_t rxCrc =
+						(static_cast<uint32_t>(rxRaw[60]) << 24u) |
+						(static_cast<uint32_t>(rxRaw[61]) << 16u) |
+						(static_cast<uint32_t>(rxRaw[62]) << 8u) |
+						static_cast<uint32_t>(rxRaw[63]);
+					s4rmValid = (rxCrc == Crc32Bytes(rxRaw, 60u));
+				}
+#endif
+				if (s4rmValid)
 				{
 					receivedRoomRules = true;
 					RoomRulesConfig syncedGuestRules{};
@@ -3607,9 +3722,17 @@ namespace Smash4Online::Detail
 						g_roomRules.counterpicks.assign(rrx.counterpicks, rrx.counterpicks + cc);
 						const uint8_t stc = std::min<uint8_t>(rrx.strikeCount, 8u);
 						g_roomRules.strikes.assign(rrx.strikes, rrx.strikes + stc);
+						if (hasExplicitOmega || hasExplicitLinked)
+						{
+							g_roomRules.hasExplicitStageExtras = true;
+							if (hasExplicitOmega)
+								g_roomRules.omegaStages.assign(rxOmegaStages.begin(), rxOmegaStages.end());
+							if (hasExplicitLinked)
+								g_roomRules.linkedStages = rxLinkedStages;
+						}
 						syncedGuestRules = g_roomRules;
 					}
-					// Mirror ALL authoritative S4RM rules + stageChoice/pool/bestOf back into local
+					// Mirror ALL authoritative S4RM rules + stageChoice/pool/omega/linked/bestOf back into local
 					// CoreBackend snapshot AND refresh g_lastSyncedRulesSig silently so returning to
 					// Room CSS after Game 1+ never reverts rules or fires a false "Host changed the rules" toast.
 					if (BrawlOnlineCore::IsAvailable() && g_coreInited)
@@ -3635,6 +3758,11 @@ namespace Smash4Online::Detail
 						BrawlOnlineCore::RoomSetRules(wr);
 						BrawlOnlineCore::RoomSetStages(syncedGuestRules.starters, syncedGuestRules.counterpicks,
 							StageChoiceToWire(syncedGuestRules.stageChoice));
+						if (hasExplicitOmega || hasExplicitLinked)
+						{
+							BrawlOnlineCore::RoomSetStageExtras(
+								syncedGuestRules.omegaStages, syncedGuestRules.linkedStages, true);
+						}
 						BrawlOnlineCore::RoomSetFormat(StageChoiceToWire(syncedGuestRules.stageChoice),
 							syncedGuestRules.strikes, syncedGuestRules.bans, syncedGuestRules.dsr,
 							syncedGuestRules.alternateStages);
@@ -3682,37 +3810,43 @@ namespace Smash4Online::Detail
 					if (!roomPool.empty() && (sc > 0u || cc > 0u || hostRoomSeq != 0u))
 					{
 						const auto rmSnapForStage = GetEffectiveRoomSnapshot();
-						const auto& roomLinked = !rmSnapForStage.ruleset.linkedStages.empty()
-							? rmSnapForStage.ruleset.linkedStages
-							: ho.linkedStages;
-						std::vector<uint8_t> roomOmegas;
-						if (!rmSnapForStage.ruleset.omegaStages.empty())
-						{
-							roomOmegas.reserve(rmSnapForStage.ruleset.omegaStages.size());
-							for (uint16_t om : rmSnapForStage.ruleset.omegaStages)
-							{
-								if (om > 0u && om < 0xFFu)
-									roomOmegas.push_back(static_cast<uint8_t>(om));
-							}
-						}
-						else
-						{
-							roomOmegas = ho.omegaStages;
-						}
+						const auto& roomLinked = hasExplicitLinked
+							? rxLinkedStages
+							: ResolveRoomEffectiveLinkedStages(
+								syncedGuestRules.hasExplicitStageExtras, syncedGuestRules.linkedStages,
+								rmSnapForStage.ruleset.hasExplicitStageExtras, rmSnapForStage.ruleset.linkedStages,
+								ho.linkedStages);
 						const uint64_t roomBaseSeed = Fnv1a64(ho.matchId);
 						setup.stageId = (hostRoomSeq != 0u)
 							? SelectRoomRandomBagStage(roomPool, roomLinked, roomBaseSeed, hostRoomSeq)
 							: SelectDeterministicWeightedStage(roomPool, roomLinked, setup.matchSeed, 0u, 0xFFu);
-						setup.stageForm = !roomOmegas.empty()
-							? ResolveRematchStageForm(setup.stageId, roomOmegas)
-							: 0u;
+						if (hasExplicitOmega)
+						{
+							setup.stageForm = ResolveRematchStageForm(setup.stageId, rxOmegaStages);
+						}
+						else
+						{
+							const bool hasSnapExtras =
+								syncedGuestRules.hasExplicitStageExtras || rmSnapForStage.ruleset.hasExplicitStageExtras;
+							const auto& effOmegas = syncedGuestRules.hasExplicitStageExtras
+								? syncedGuestRules.omegaStages
+								: rmSnapForStage.ruleset.omegaStages;
+							setup.stageForm = ResolveInitialMatchStageForm(
+								true, setup.stageId, hasSnapExtras, effOmegas,
+								ho.hasOfficialOmegaStages, ho.omegaStages);
+						}
+					}
+					else if (hasExplicitOmega)
+					{
+						setup.stageForm = ResolveRematchStageForm(setup.stageId, rxOmegaStages);
 					}
 					const EffectiveHandicapPolicy appliedHc = GetActiveOnlineHandicapPolicy();
-					cemuLog_log(LogType::Force, "[Smash4S4RM] Applied Host room rules (stocks={}, mins={}, pause={}, hc={}:{}, stageChoice={}, bestOf={}, starters={}, cp={}, seq={})",
+					cemuLog_log(LogType::Force, "[Smash4S4RM] Applied Host room rules (stocks={}, mins={}, pause={}, hc={}:{}, stageChoice={}, bestOf={}, starters={}, cp={}, omega={}, linked={}, seq={})",
 						setup.stockCount, setup.timeMinutes, setup.pauseEnabled ? 1 : 0,
 						static_cast<unsigned>(appliedHc.handicapMode), static_cast<unsigned>(appliedHc.maxHandicapPct),
 						static_cast<unsigned>(rrx.stageChoice), static_cast<unsigned>(rrx.bestOf),
 						static_cast<unsigned>(rrx.starterCount), static_cast<unsigned>(rrx.cpCount),
+						static_cast<unsigned>(rxOmegaStages.size()), static_cast<unsigned>(rxLinkedStages.size()),
 						static_cast<unsigned>(hostRoomSeq));
 				}
 			}
@@ -3763,8 +3897,8 @@ namespace Smash4Online::Detail
 				sock.SendTo(&localPkt, sizeof(localPkt), fromEp);
 				if (hasLocalMiiPkt)
 					sock.SendTo(&localMiiPkt, sizeof(localMiiPkt), fromEp);
-				if (hasLocalRoomRulesPkt)
-					sock.SendTo(&localRoomRulesPkt, sizeof(localRoomRulesPkt), fromEp);
+				if (hasLocalRoomRulesPkt && !localRoomRulesPkt.empty())
+					sock.SendTo(localRoomRulesPkt.data(), localRoomRulesPkt.size(), fromEp);
 				if (hasLocalItemMaskPkt)
 					sock.SendTo(&localItemMaskPkt, sizeof(localItemMaskPkt), fromEp);
 			}
@@ -3847,8 +3981,8 @@ namespace Smash4Online::Detail
 						sock.SendTo(&localPkt, sizeof(localPkt), ra);
 						if (hasLocalMiiPkt)
 							sock.SendTo(&localMiiPkt, sizeof(localMiiPkt), ra);
-						if (hasLocalRoomRulesPkt)
-							sock.SendTo(&localRoomRulesPkt, sizeof(localRoomRulesPkt), ra);
+						if (hasLocalRoomRulesPkt && !localRoomRulesPkt.empty())
+							sock.SendTo(localRoomRulesPkt.data(), localRoomRulesPkt.size(), ra);
 						if (hasLocalItemMaskPkt)
 							sock.SendTo(&localItemMaskPkt, sizeof(localItemMaskPkt), ra);
 					}
@@ -3929,7 +4063,7 @@ namespace Smash4Online::Detail
 				break;
 			}
 
-			uint8_t rxBuf[256]{};
+			uint8_t rxBuf[512]{};
 			const int n = sock.RecvFrom(rxBuf, sizeof(rxBuf));
 			if (n == static_cast<int>(sizeof(SetupKeyPacket)) && std::memcmp(rxBuf, "S4SK", 4) == 0)
 			{
@@ -4033,8 +4167,8 @@ namespace Smash4Online::Detail
 					sock.SendTo(&localPkt, sizeof(localPkt), ra);
 					if (hasLocalMiiPkt)
 						sock.SendTo(&localMiiPkt, sizeof(localMiiPkt), ra);
-					if (hasLocalRoomRulesPkt)
-						sock.SendTo(&localRoomRulesPkt, sizeof(localRoomRulesPkt), ra);
+					if (hasLocalRoomRulesPkt && !localRoomRulesPkt.empty())
+						sock.SendTo(localRoomRulesPkt.data(), localRoomRulesPkt.size(), ra);
 					if (hasLocalItemMaskPkt)
 						sock.SendTo(&localItemMaskPkt, sizeof(localItemMaskPkt), ra);
 				}

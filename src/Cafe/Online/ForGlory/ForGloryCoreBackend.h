@@ -221,6 +221,9 @@ namespace ForGloryOnline::CoreBackend
 	                   uint8_t bans, bool dsr, bool alternateStages);
 	bool RoomSetStages(const std::vector<uint16_t>& starters, const std::vector<uint16_t>& counterpicks,
 	                   const std::string& stageChoice = {});
+	bool RoomSetStageExtras(const std::vector<uint16_t>& omegaStages,
+	                        const std::vector<std::vector<uint8_t>>& linkedStages,
+	                        bool hasExplicitStageExtras = true);
 	bool RoomSetRuleset(const std::string& code);
 	bool RoomSetAction(bool resume);
 	void RoomRequestRulesetList();

@@ -1340,6 +1340,22 @@ namespace Smash4Online::Detail
 					g_roomRules.pauseNormal = rm.rules.pauseNormal;
 				}
 			}
+			const bool rmHasExtras = rm.ruleset.hasExplicitStageExtras ||
+			                         !rm.ruleset.omegaStages.empty() ||
+			                         !rm.ruleset.linkedStages.empty();
+			if (rm.isHost && !rules.hasExplicitStageExtras && rmHasExtras)
+			{
+				rules.omegaStages = rm.ruleset.omegaStages;
+				rules.linkedStages = rm.ruleset.linkedStages;
+				rules.hasExplicitStageExtras = true;
+				std::lock_guard lk(g_mtx);
+				if (!g_roomRules.hasExplicitStageExtras)
+				{
+					g_roomRules.omegaStages = rm.ruleset.omegaStages;
+					g_roomRules.linkedStages = rm.ruleset.linkedStages;
+					g_roomRules.hasExplicitStageExtras = true;
+				}
+			}
 		}
 
 		// Snapshot local NameTag & KeyConfig cleanly: only polls live guest CSS RAM when
@@ -1372,37 +1388,34 @@ namespace Smash4Online::Detail
 			std::vector<uint16_t> roomPool = BuildStageRandomPoolUnion(rules.starters, rules.counterpicks);
 			if (roomPool.empty())
 				roomPool = !ho.stages.empty() ? ho.stages : ho.starters;
-			const auto& roomLinked = !rm.ruleset.linkedStages.empty()
-				? rm.ruleset.linkedStages
-				: ho.linkedStages;
-			std::vector<uint8_t> roomOmegas;
-			if (!rm.ruleset.omegaStages.empty())
-			{
-				roomOmegas.reserve(rm.ruleset.omegaStages.size());
-				for (uint16_t om : rm.ruleset.omegaStages)
-				{
-					if (om > 0u && om < 0xFFu)
-						roomOmegas.push_back(static_cast<uint8_t>(om));
-				}
-			}
-			else
-			{
-				roomOmegas = ho.omegaStages;
-			}
+			const auto& roomLinked = ResolveRoomEffectiveLinkedStages(
+				rules.hasExplicitStageExtras, rules.linkedStages,
+				rm.ruleset.hasExplicitStageExtras, rm.ruleset.linkedStages,
+				ho.linkedStages);
+			const bool hasRoomExtras = rules.hasExplicitStageExtras || rm.ruleset.hasExplicitStageExtras;
+			const auto& roomOmegas = rules.hasExplicitStageExtras
+				? rules.omegaStages
+				: (rm.ruleset.hasExplicitStageExtras
+					? rm.ruleset.omegaStages
+					: (!rules.omegaStages.empty() ? rules.omegaStages : rm.ruleset.omegaStages));
+			const bool unconfiguredHostOfficialFallback =
+				rm.isHost && !hasRoomExtras && roomOmegas.empty() &&
+				rm.ruleset.code.empty() && rm.ruleset.starters.empty() && rm.ruleset.counterpicks.empty() &&
+				ho.hasOfficialOmegaStages;
 			s.stageId = (roomMatchSeq != 0u)
 				? SelectRoomRandomBagStage(roomPool, roomLinked, baseSeed, roomMatchSeq)
 				: SelectDeterministicWeightedStage(roomPool, roomLinked, baseSeed, 0u, 0xFFu);
-			s.stageForm = !roomOmegas.empty()
-				? ResolveRematchStageForm(s.stageId, roomOmegas)
-				: 0u;
+			s.stageForm = unconfiguredHostOfficialFallback
+				? ResolveRematchStageForm(s.stageId, ho.omegaStages)
+				: ResolveInitialMatchStageForm(
+					true, s.stageId, hasRoomExtras, roomOmegas, ho.hasOfficialOmegaStages, ho.omegaStages);
 		}
 		else
 		{
 			const auto& legalPool = !ho.stages.empty() ? ho.stages : ho.starters;
 			s.stageId = SelectDeterministicWeightedStage(legalPool, ho.linkedStages, baseSeed, 0u, 0xFFu);
-			s.stageForm = ho.hasOfficialOmegaStages
-				? ResolveRematchStageForm(s.stageId, ho.omegaStages)
-				: 0u;
+			s.stageForm = ResolveInitialMatchStageForm(
+				false, s.stageId, false, {}, ho.hasOfficialOmegaStages, ho.omegaStages);
 		}
 		s.bgmId = 0xFF;
 		s.stockCount = inRoom ? rules.stocks : defStocks;
