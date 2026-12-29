@@ -56,10 +56,16 @@ namespace nsyshid
 		bool g_hpadHookInstalled = false;
 		std::atomic<GameCubeAdapterDevice::NetReportHook> g_netReportHook{nullptr};
 
+		struct MonotonicGcSample
+		{
+			GameCube::PadStatus pad{};
+			uint32_t rawMappedVpad = 0u;
+		};
+
 		// Host-only PadMonotonic tracker for scheduled due-time online reads (W1.3 + W1.4).
 		// Never serialized in rollback savestates; reset on every session start/stop.
 		std::mutex g_padMonotonicMutex;
-		Rollback::PadMonotonicTracker<GameCube::PadStatus, GameCubeAdapterDevice::kTotalGcPorts> g_padMonotonicTracker{};
+		Rollback::PadMonotonicTracker<MonotonicGcSample, GameCubeAdapterDevice::kTotalGcPorts> g_padMonotonicTracker{};
 
 		// Host-shadow motor command state per GC port (0..7), updated by both nn_hpad::HPADControlMotor
 		// (ForwardPortRumble) and nsyshid 0x11 packets (ApplyRumbleCommand) so post-resimulation
@@ -1008,26 +1014,33 @@ namespace nsyshid
 			const bool wantHistory = useScheduledDue &&
 				Rollback::PadMonotonicTracker<GameCube::PadStatus, GameCubeAdapterDevice::kTotalGcPorts>::ShouldQueryHistoricalAt(due, now);
 
-			auto applyMonotonicIfScheduled = [&](GameCube::PadStatus& pad, GameCube::Clock::time_point dataAt) noexcept {
+			auto applyMonotonicIfScheduled = [&](GameCube::PadStatus& pad, uint32_t* rawVpad, GameCube::Clock::time_point dataAt) noexcept {
 				if (!useScheduledDue)
 					return;
+				MonotonicGcSample sample{ pad, rawVpad ? *rawVpad : 0u };
 				std::scoped_lock lk(g_padMonotonicMutex);
-				(void)g_padMonotonicTracker.ApplyMonotonicClamp(chan, pad, dataAt, /*monotonicEnabled=*/true);
+				if (g_padMonotonicTracker.ApplyMonotonicClamp(chan, sample, dataAt, /*monotonicEnabled=*/true))
+				{
+					pad = sample.pad;
+					if (rawVpad)
+						*rawVpad = sample.rawMappedVpad;
+				}
 			};
 
 			auto sampleMappedScheduled = [&](GameCube::PadStatus& padOut) -> bool {
 				uint32_t mappedRawVpad = 0u;
 				if (wantHistory && Rollback::TryGetMappedHostGcPadAt(due, padOut, &mappedRawVpad))
 				{
-					applyMonotonicIfScheduled(padOut, due);
+					applyMonotonicIfScheduled(padOut, &mappedRawVpad, due);
 					Rollback::SetLastLocalMappedVpadHold(mappedRawVpad);
 					if (rawMappedVpadOut)
 						*rawMappedVpadOut = mappedRawVpad;
 					return true;
 				}
-				if (SampleFromMappedController(chan, padOut, &mappedRawVpad, /*updateGlobalHold=*/true))
+				if (SampleFromMappedController(chan, padOut, &mappedRawVpad, /*updateGlobalHold=*/false))
 				{
-					applyMonotonicIfScheduled(padOut, now);
+					applyMonotonicIfScheduled(padOut, &mappedRawVpad, now);
+					Rollback::SetLastLocalMappedVpadHold(mappedRawVpad);
 					if (rawMappedVpadOut)
 						*rawMappedVpadOut = mappedRawVpad;
 					return true;
@@ -1083,7 +1096,7 @@ namespace nsyshid
 							float cStickRangeScale = kDefaultPhysicalStickRangeScale;
 							GetEffectivePortStickRangeScales(chan, mainStickRangeScale, cStickRangeScale);
 							GameCubeAdapterDevice::NormalizeLocalPhysicalPad(raw, orig, mainStickRangeScale, cStickRangeScale);
-							applyMonotonicIfScheduled(raw, dataAt);
+							applyMonotonicIfScheduled(raw, nullptr, dataAt);
 							outPad = raw;
 							return true;
 						}

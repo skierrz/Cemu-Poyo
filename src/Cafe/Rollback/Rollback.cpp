@@ -2778,6 +2778,7 @@ namespace Rollback
 		g_activeNetRollbackDepth = 0u;
 		g_prevRenderedHostMarker = 0;
 		g_net.SetPostMatchStallTimeoutMs(0u);
+		ResetDelayedLocalMappedVpadHold();
 
 		if (startNetSession && g_net.IsConfigured())
 		{
@@ -2797,7 +2798,6 @@ namespace Rollback
 			}
 			EnsureMappedSamplerWired();
 			ResetNonGcPadMonotonicHistory();
-			ResetDelayedLocalMappedVpadHold();
 			if (!g_net.StartSession(ramHash0, thrHash0))
 			{
 				OnlinePlugin::OnRollbackMatchEnd();
