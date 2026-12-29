@@ -1,0 +1,1530 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include "Cafe/Online/Smash4/Smash4Spectate.h"
+
+#include "Cafe/Online/ForGlory/CoreBackendSpectate.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
+#include "smash4_online/mii_sync.h"
+#include "smash4_online/nametag_filter.h"
+#include "smash4_online/replay_format.h"
+#if !defined(CEMU_SPECTATE_HEADLESS_TEST)
+#include "Cafe/Online/Smash4/Smash4Internal.h"
+#include "Cemu/Logging/CemuLogging.h"
+#include "audio/IAudioAPI.h"
+#include "config/ActiveSettings.h"
+#include "config/LaunchSettings.h"
+#include <shared_mutex>
+#endif
+
+#include <picojson.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+namespace Smash4Spectate
+{
+	namespace
+	{
+		namespace fs = std::filesystem;
+
+		constexpr uint64_t kCommPollIntervalMs = 150u;
+		constexpr uint64_t kChatPollIntervalMs = 200u;
+		constexpr uint64_t kStatusWriteIntervalMs = 200u;
+		constexpr size_t kMaxSmallJsonBytes = 512u * 1024u;
+		constexpr size_t kTailReadChunkBytes = 64u * 1024u;
+		constexpr size_t kMaxChatOutboxEntries = 64u;
+		constexpr float kBehindLivePillThresholdSec = 4.0f;
+
+		struct HostAudioMuteGuard
+		{
+			bool muted = false;
+			int32_t savedTvVol = 50;
+			int32_t savedPadVol = 0;
+
+			void SetMuted(bool wantMuted) noexcept
+			{
+				if (muted == wantMuted)
+					return;
+				muted = wantMuted;
+#if !defined(CEMU_SPECTATE_HEADLESS_TEST)
+				std::shared_lock lock(g_audioMutex);
+				if (wantMuted)
+				{
+					if (g_tvAudio)
+					{
+						savedTvVol = g_tvAudio->GetVolume();
+						g_tvAudio->SetVolume(0);
+					}
+					if (g_padAudio)
+					{
+						savedPadVol = g_padAudio->GetVolume();
+						g_padAudio->SetVolume(0);
+					}
+				}
+				else
+				{
+					if (g_tvAudio)
+						g_tvAudio->SetVolume(savedTvVol);
+					if (g_padAudio)
+						g_padAudio->SetVolume(savedPadVol);
+				}
+#endif
+			}
+		};
+		HostAudioMuteGuard g_hostAudioMute{};
+
+		uint64_t SteadyNowMs() noexcept
+		{
+			return static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::milliseconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count());
+		}
+
+		std::string MakeProcessRunId()
+		{
+			const uint64_t nowMs = SteadyNowMs();
+			char buf[48]{};
+			std::snprintf(buf, sizeof(buf), "cemu-spectate-%llx", static_cast<unsigned long long>(nowMs));
+			return std::string(buf);
+		}
+
+		bool ReadFileBounded(const fs::path& p, size_t maxBytes, std::string& out)
+		{
+			out.clear();
+			std::error_code ec;
+			if (!fs::exists(p, ec) || ec)
+				return false;
+			const auto sz = fs::file_size(p, ec);
+			if (ec || sz == 0u || sz > maxBytes)
+				return false;
+			std::ifstream f(p, std::ios::binary);
+			if (!f.is_open())
+				return false;
+			out.resize(static_cast<size_t>(sz));
+			f.read(out.data(), static_cast<std::streamsize>(out.size()));
+			const auto got = static_cast<size_t>(std::max<std::streamsize>(0, f.gcount()));
+			out.resize(got);
+			return !out.empty();
+		}
+
+		bool WriteFileAtomic(const fs::path& target, std::string_view content)
+		{
+			if (target.empty())
+				return false;
+			std::error_code ec;
+			if (target.has_parent_path())
+				fs::create_directories(target.parent_path(), ec);
+			static std::atomic<uint64_t> s_tmpCounter{ 0u };
+			const uint64_t seq = s_tmpCounter.fetch_add(1u, std::memory_order_relaxed) + 1u;
+			const fs::path tmpPath = target.parent_path() /
+				(target.filename().string() + ".tmp-" + std::to_string(seq));
+			{
+				std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+				if (!out.is_open())
+					return false;
+				out.write(content.data(), static_cast<std::streamsize>(content.size()));
+				out.flush();
+				if (!out.good())
+				{
+					out.close();
+					fs::remove(tmpPath, ec);
+					return false;
+				}
+			}
+			fs::rename(tmpPath, target, ec);
+			if (ec)
+			{
+				// Windows rename cannot overwrite an existing target on older stdlib builds;
+				// fall back to remove + rename cleanly.
+				std::error_code ec2;
+				fs::remove(target, ec2);
+				ec.clear();
+				fs::rename(tmpPath, target, ec);
+				if (ec)
+				{
+					fs::remove(tmpPath, ec2);
+					return false;
+				}
+			}
+			return true;
+		}
+
+		uint64_t Fnv1a64(std::string_view sv) noexcept
+		{
+			uint64_t h = 14695981039346656037ULL;
+			for (unsigned char c : sv)
+			{
+				h ^= static_cast<uint64_t>(c);
+				h *= 1099511628211ULL;
+			}
+			return h;
+		}
+
+		int SafeIntFromDouble(double raw, int lo, int hi, int fallback) noexcept
+		{
+			if (!std::isfinite(raw))
+				return fallback;
+			if (raw < static_cast<double>(lo))
+				return lo;
+			if (raw > static_cast<double>(hi))
+				return hi;
+			return static_cast<int>(raw);
+		}
+
+		struct ChatOutboxEntry
+		{
+			uint64_t seq = 0u;
+			std::string stream;
+			enum class Kind : uint8_t
+			{
+				kSend = 0,
+				kHide = 1,
+				kReport = 2,
+				kList = 3,
+			} kind = Kind::kSend;
+			std::string text;
+			std::string targetUid;
+			bool hidden = false;
+			uint64_t reportLineId = 0u;
+			bool listNext = false;
+		};
+
+		struct SpectateState
+		{
+			std::mutex mtx;
+			std::condition_variable bufferWaitCv;
+			bool enabled = false;
+			fs::path commPath;
+			std::string runId;
+
+			CommConfig comm{};
+			bool hasComm = false;
+			uint64_t lastCommHash = 0u;
+			uint64_t lastCommPollMs = 0u;
+
+			size_t activeQueueIndex = 0u;
+			std::string activeFilePath;
+			uint64_t activeFileOffset = 0u;
+			uint32_t activeGameNumber = 1u;
+
+			smash4_online::SpectateClient client;
+			bool matchLaunchedForCurrentFile = false;
+			bool matchSimStarted = false;
+			bool bootCssDispatched = false;
+			bool forceCatchUp = false;
+			bool exitRequested = false;
+			bool closeTriggered = false;
+			bool statusDirty = true;
+			uint64_t lastStatusWriteMs = 0u;
+			std::string lastWrittenStatusState;
+
+			// Active deterministic frame slot for Smash4InputRouter injection.
+			bool hasActiveStep = false;
+			uint8_t activePortsMask = 0u;
+			uint8_t activeGcMask = 0u;
+			std::array<GameCube::PadStatus, 8> activeGcPads{};
+			uint32_t catchupFrameCounter = 0u;
+
+			// Overlay & Chat IPC state.
+			OverlaySnapshot overlay{};
+			ChatSnapshot chat{};
+			uint64_t lastChatPollMs = 0u;
+			uint64_t lastChatFileHash = 0u;
+			uint64_t lastSpecListFileHash = 0u;
+			uint64_t nextOutboxSeq = 1u;
+			std::vector<ChatOutboxEntry> chatOutbox;
+		};
+
+		SpectateState g_sp;
+		std::atomic<bool> g_enabledAtomic{ false };
+		std::atomic<bool> g_activeMatchPlaybackAtomic{ false };
+		std::atomic<bool> g_muteAudioCatchupAtomic{ false };
+		std::atomic<bool> g_skipPresentCatchupAtomic{ false };
+
+		const char* ComputeStatusStateStringLocked() noexcept
+		{
+			if (g_sp.exitRequested)
+				return "close";
+			const auto st = g_sp.client.status();
+			if (st.phase == smash4_online::SpectatePlaybackPhase::kError)
+				return "error";
+
+			const bool curCut = (g_sp.activeQueueIndex < g_sp.comm.queue.size()) &&
+			                    g_sp.comm.queue[g_sp.activeQueueIndex].cut;
+			const bool hasNextQueued = (g_sp.activeQueueIndex + 1u) < g_sp.comm.queue.size();
+			const bool gameFinished = (st.phase == smash4_online::SpectatePlaybackPhase::kGameEnded) ||
+			                          (curCut && st.buffered_ahead_frames == 0u);
+
+			if (gameFinished)
+			{
+				if (hasNextQueued)
+					return "between";
+				if (g_sp.comm.streamOver)
+				{
+					if (g_sp.comm.autoPlay)
+						return "next";
+					if (g_sp.comm.closeOnEnd)
+						return "close";
+					return "ended";
+				}
+				return "between";
+			}
+
+			if (!g_sp.matchLaunchedForCurrentFile)
+				return "loading";
+			if (st.phase == smash4_online::SpectatePlaybackPhase::kCatchingUp || g_sp.forceCatchUp)
+				return "seeking";
+			if (st.phase == smash4_online::SpectatePlaybackPhase::kBufferingInitial ||
+			    st.phase == smash4_online::SpectatePlaybackPhase::kUnderrunBuffering ||
+			    st.phase == smash4_online::SpectatePlaybackPhase::kWaitingForStream)
+				return "waiting";
+			return "playing";
+		}
+
+		void UpdateOverlaySnapshotLocked(const smash4_online::SpectateLiveEdgeDecision& dec)
+		{
+			const auto st = g_sp.client.status();
+			g_sp.overlay.active = g_sp.enabled;
+			g_sp.overlay.currentFrame = st.cursor_frame;
+			g_sp.overlay.liveEdgeFrame = st.buffered_frames;
+			g_sp.overlay.gameNumber = (st.game_number > 0u) ? st.game_number : g_sp.activeGameNumber;
+			g_sp.overlay.viewers = std::max(g_sp.chat.viewers, g_sp.chat.spectatorsListCount);
+			g_sp.overlay.liveLagSeconds = dec.live_lag_seconds;
+			g_sp.overlay.catchingUp = dec.fast_forward_catchup || g_sp.forceCatchUp;
+			g_sp.overlay.muteAudio = dec.mute_audio || g_sp.forceCatchUp;
+			g_sp.overlay.presentStride = std::max<uint32_t>(1u, dec.present_stride);
+			g_sp.overlay.closeOnEnd = g_sp.comm.closeOnEnd;
+			g_sp.overlay.banner = g_sp.comm.banner;
+			g_sp.overlay.errorMessage = st.error_message;
+
+			const bool curCut = (g_sp.activeQueueIndex < g_sp.comm.queue.size()) &&
+			                    g_sp.comm.queue[g_sp.activeQueueIndex].cut;
+			const bool hasNextQueued = (g_sp.activeQueueIndex + 1u) < g_sp.comm.queue.size();
+			const bool gameFinished = (st.phase == smash4_online::SpectatePlaybackPhase::kGameEnded) ||
+			                          (curCut && st.buffered_ahead_frames == 0u);
+
+			if (st.phase == smash4_online::SpectatePlaybackPhase::kError)
+			{
+				g_sp.overlay.phase = UiPillPhase::kError;
+			}
+			else if (gameFinished)
+			{
+				g_sp.overlay.phase = (g_sp.comm.streamOver && !hasNextQueued)
+					? UiPillPhase::kEnded
+					: UiPillPhase::kBetweenGames;
+			}
+			else if (!g_sp.matchLaunchedForCurrentFile)
+			{
+				g_sp.overlay.phase = UiPillPhase::kLoading;
+			}
+			else if (dec.phase == smash4_online::SpectatePlaybackPhase::kBufferingInitial ||
+			         dec.phase == smash4_online::SpectatePlaybackPhase::kUnderrunBuffering ||
+			         dec.phase == smash4_online::SpectatePlaybackPhase::kWaitingForStream)
+			{
+				g_sp.overlay.phase = UiPillPhase::kBuffering;
+			}
+			else if (dec.fast_forward_catchup || g_sp.forceCatchUp || dec.live_lag_seconds > kBehindLivePillThresholdSec)
+			{
+				g_sp.overlay.phase = UiPillPhase::kBehindLive;
+			}
+			else
+			{
+				g_sp.overlay.phase = UiPillPhase::kLive;
+			}
+
+			g_muteAudioCatchupAtomic.store(g_sp.overlay.muteAudio, std::memory_order_release);
+		}
+
+		void WriteStatusJsonLocked(bool force)
+		{
+			if (!g_sp.enabled || g_sp.comm.statusPath.empty())
+				return;
+			const uint64_t nowMs = SteadyNowMs();
+			const char* stateStr = ComputeStatusStateStringLocked();
+			if (!force && !g_sp.statusDirty &&
+			    g_sp.lastWrittenStatusState == stateStr &&
+			    nowMs >= g_sp.lastStatusWriteMs &&
+			    (nowMs - g_sp.lastStatusWriteMs) < kStatusWriteIntervalMs)
+			{
+				return;
+			}
+
+			const auto st = g_sp.client.status();
+			picojson::object o;
+			if (!g_sp.comm.commandId.empty())
+				o["commandId"] = picojson::value(g_sp.comm.commandId);
+			o["run"] = picojson::value(g_sp.runId);
+			o["state"] = picojson::value(std::string(stateStr));
+			if (!g_sp.activeFilePath.empty())
+				o["replay"] = picojson::value(g_sp.activeFilePath);
+			o["frame"] = picojson::value(static_cast<double>(st.cursor_frame));
+			o["currentFrame"] = picojson::value(static_cast<double>(st.cursor_frame));
+			o["liveEdgeFrame"] = picojson::value(static_cast<double>(st.buffered_frames));
+			o["last_frame"] = picojson::value(static_cast<double>(st.buffered_frames));
+			o["index"] = picojson::value(static_cast<double>(g_sp.activeQueueIndex));
+			o["count"] = picojson::value(static_cast<double>(g_sp.comm.queue.size()));
+			o["game"] = picojson::value(static_cast<double>((st.game_number > 0u) ? st.game_number : g_sp.activeGameNumber));
+			o["viewers"] = picojson::value(static_cast<double>(std::max(g_sp.chat.viewers, g_sp.chat.spectatorsListCount)));
+			o["closeOnEnd"] = picojson::value(g_sp.comm.closeOnEnd);
+			if (!st.error_message.empty())
+				o["error"] = picojson::value(st.error_message);
+
+			if (!g_sp.chatOutbox.empty())
+			{
+				picojson::object chatObj;
+				chatObj["run"] = picojson::value(g_sp.runId);
+				picojson::array outArr;
+				for (const auto& item : g_sp.chatOutbox)
+				{
+					picojson::object io;
+					io["seq"] = picojson::value(static_cast<double>(item.seq));
+					io["stream"] = picojson::value(item.stream);
+					switch (item.kind)
+					{
+					case ChatOutboxEntry::Kind::kSend:
+						io["send"] = picojson::value(item.text);
+						break;
+					case ChatOutboxEntry::Kind::kHide:
+						io["hide"] = picojson::value(item.targetUid);
+						io["hidden"] = picojson::value(item.hidden);
+						break;
+					case ChatOutboxEntry::Kind::kReport:
+						io["report"] = picojson::value(static_cast<double>(item.reportLineId));
+						break;
+					case ChatOutboxEntry::Kind::kList:
+						io["list"] = picojson::value(std::string(item.listNext ? "next" : "first"));
+						break;
+					}
+					outArr.emplace_back(std::move(io));
+				}
+				chatObj["out"] = picojson::value(std::move(outArr));
+				o["chat"] = picojson::value(std::move(chatObj));
+			}
+
+			const std::string serialized = picojson::value(std::move(o)).serialize();
+			if (WriteFileAtomic(fs::path(g_sp.comm.statusPath), serialized))
+			{
+				g_sp.lastStatusWriteMs = nowMs;
+				g_sp.lastWrittenStatusState = stateStr;
+				g_sp.statusDirty = false;
+			}
+		}
+
+		void ResetClientForFileLocked(const std::string& filePath, size_t queueIdx, uint32_t gameNum)
+		{
+			g_sp.activeQueueIndex = queueIdx;
+			g_sp.activeFilePath = filePath;
+			g_sp.activeFileOffset = 0u;
+			g_sp.activeGameNumber = std::max<uint32_t>(1u, gameNum);
+			g_sp.matchLaunchedForCurrentFile = false;
+			g_sp.matchSimStarted = false;
+			g_sp.forceCatchUp = false;
+			g_sp.hasActiveStep = false;
+			g_sp.activePortsMask = 0u;
+			g_sp.activeGcMask = 0u;
+			g_sp.activeGcPads.fill(GameCube::PadStatus::Neutral());
+			g_sp.catchupFrameCounter = 0u;
+
+			auto jcfg = smash4_online::SpectateJitterConfig::from_target_buffer(
+				smash4_online::kSpectateDefaultLiveBufferFrames);
+			jcfg.catchup_present_stride = smash4_online::kSpectateCatchupPresentStride;
+			g_sp.client.configure(jcfg);
+			g_sp.client.set_expected_manifest({}, false);
+			g_sp.client.start();
+			g_sp.statusDirty = true;
+
+			g_activeMatchPlaybackAtomic.store(false, std::memory_order_release);
+			g_muteAudioCatchupAtomic.store(false, std::memory_order_release);
+			g_skipPresentCatchupAtomic.store(false, std::memory_order_release);
+		}
+
+		// Returns true when comm.json changed target stream/game immediately (requiring BaseSnapshot reset).
+		bool PollCommJsonLocked(bool force, bool& outNeedDisengage)
+		{
+			outNeedDisengage = false;
+			const uint64_t nowMs = SteadyNowMs();
+			if (!force && nowMs >= g_sp.lastCommPollMs && (nowMs - g_sp.lastCommPollMs) < kCommPollIntervalMs)
+				return false;
+			g_sp.lastCommPollMs = nowMs;
+
+			std::string raw;
+			if (!ReadFileBounded(g_sp.commPath, kMaxSmallJsonBytes, raw))
+				return false;
+			const uint64_t h = Fnv1a64(raw);
+			if (g_sp.hasComm && h == g_sp.lastCommHash)
+				return false;
+
+			CommConfig next{};
+			if (!ParseCommJson(raw, g_sp.commPath, next))
+				return false;
+
+			const bool firstLoad = !g_sp.hasComm;
+			const bool commandChanged = !firstLoad && !next.commandId.empty() && next.commandId != g_sp.comm.commandId;
+			const bool flatGameIncremented = !firstLoad && next.explicitGame > 0u && next.explicitGame != g_sp.comm.explicitGame;
+			const std::string nextPrimaryPath = next.queue.empty() ? std::string{} : next.queue.front().path;
+			const bool flatFileChanged = !firstLoad && next.queue.size() == 1u && !nextPrimaryPath.empty() &&
+			                             nextPrimaryPath != g_sp.activeFilePath && next.commandId == g_sp.comm.commandId;
+
+			g_sp.comm = std::move(next);
+			g_sp.hasComm = true;
+			g_sp.lastCommHash = h;
+			g_sp.statusDirty = true;
+
+			if (firstLoad || commandChanged || flatGameIncremented || flatFileChanged)
+			{
+				const uint32_t targetGame = (g_sp.comm.explicitGame > 0u) ? g_sp.comm.explicitGame : 1u;
+				if (!g_sp.comm.queue.empty())
+				{
+					const bool wasRunning = g_sp.matchLaunchedForCurrentFile;
+					ResetClientForFileLocked(g_sp.comm.queue[0].path, 0u, targetGame);
+					if (wasRunning)
+						outNeedDisengage = true;
+					return true;
+				}
+			}
+			return false;
+		}
+
+		void TailActiveSm4LiveLocked()
+		{
+			if (g_sp.activeFilePath.empty())
+				return;
+			std::ifstream f(fs::path(g_sp.activeFilePath), std::ios::binary);
+			if (!f.is_open())
+				return;
+			f.seekg(0, std::ios::end);
+			const std::streamoff endPos = f.tellg();
+			if (endPos <= 0 || static_cast<uint64_t>(endPos) <= g_sp.activeFileOffset)
+				return;
+
+			f.seekg(static_cast<std::streamoff>(g_sp.activeFileOffset), std::ios::beg);
+			std::vector<uint8_t> buf(kTailReadChunkBytes);
+			size_t totalRead = 0u;
+			while (totalRead < 512u * 1024u)
+			{
+				f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+				const auto got = static_cast<size_t>(std::max<std::streamsize>(0, f.gcount()));
+				if (got == 0u)
+					break;
+				g_sp.activeFileOffset += got;
+				totalRead += got;
+				std::string err;
+				(void)g_sp.client.feed_bytes(buf.data(), got, &err);
+				if (!err.empty())
+				{
+#if !defined(CEMU_SPECTATE_HEADLESS_TEST)
+					cemuLog_log(LogType::Force, "[Smash4Spectate] Stream decode error on '{}': {}", g_sp.activeFilePath, err);
+#endif
+					g_sp.statusDirty = true;
+					break;
+				}
+			}
+		}
+
+		void PollChatFilesLocked(bool force)
+		{
+			if (!g_sp.hasComm)
+				return;
+			const uint64_t nowMs = SteadyNowMs();
+			if (!force && nowMs >= g_sp.lastChatPollMs && (nowMs - g_sp.lastChatPollMs) < kChatPollIntervalMs)
+				return;
+			g_sp.lastChatPollMs = nowMs;
+
+			if (!g_sp.comm.chatPath.empty())
+			{
+				std::string raw;
+				if (ReadFileBounded(fs::path(g_sp.comm.chatPath), kMaxSmallJsonBytes, raw))
+				{
+					const uint64_t h = Fnv1a64(raw);
+					if (h != g_sp.lastChatFileHash)
+					{
+						g_sp.lastChatFileHash = h;
+						std::string doneRun;
+						uint64_t doneSeq = 0u;
+						if (ParseSpectatorChatJson(raw, g_sp.chat, &doneRun, &doneSeq))
+						{
+							g_sp.chat.lastMessageMs = nowMs;
+							if (!doneRun.empty() && doneRun == g_sp.runId && doneSeq > 0u)
+							{
+								const size_t before = g_sp.chatOutbox.size();
+								g_sp.chatOutbox.erase(
+									std::remove_if(g_sp.chatOutbox.begin(), g_sp.chatOutbox.end(),
+									               [doneSeq](const ChatOutboxEntry& e) { return e.seq <= doneSeq; }),
+									g_sp.chatOutbox.end());
+								if (g_sp.chatOutbox.size() != before)
+									g_sp.statusDirty = true;
+							}
+						}
+					}
+				}
+				else if (g_sp.chat.active)
+				{
+					g_sp.chat.active = false;
+					g_sp.lastChatFileHash = 0u;
+				}
+			}
+
+			if (!g_sp.comm.spectatorsPath.empty())
+			{
+				std::string raw;
+				if (ReadFileBounded(fs::path(g_sp.comm.spectatorsPath), kMaxSmallJsonBytes, raw))
+				{
+					const uint64_t h = Fnv1a64(raw);
+					if (h != g_sp.lastSpecListFileHash)
+					{
+						g_sp.lastSpecListFileHash = h;
+						(void)ParseSpectatorListJson(raw, g_sp.chat);
+					}
+				}
+			}
+		}
+
+		bool AdvanceToNextQueuedGameIfReadyLocked(bool& outNeedDisengage)
+		{
+			outNeedDisengage = false;
+			if (!g_sp.hasComm || (g_sp.activeQueueIndex + 1u) >= g_sp.comm.queue.size())
+				return false;
+			const auto st = g_sp.client.status();
+			const bool curCut = g_sp.comm.queue[g_sp.activeQueueIndex].cut;
+			const bool finishedCurrent =
+				(st.phase == smash4_online::SpectatePlaybackPhase::kGameEnded) ||
+				(curCut && st.buffered_ahead_frames == 0u) ||
+				(st.phase == smash4_online::SpectatePlaybackPhase::kError);
+			if (!finishedCurrent)
+				return false;
+
+			const size_t nextIdx = g_sp.activeQueueIndex + 1u;
+			const uint32_t nextGame = g_sp.activeGameNumber + 1u;
+			const bool wasRunning = g_sp.matchLaunchedForCurrentFile;
+			ResetClientForFileLocked(g_sp.comm.queue[nextIdx].path, nextIdx, nextGame);
+			if (wasRunning)
+				outNeedDisengage = true;
+#if !defined(CEMU_SPECTATE_HEADLESS_TEST)
+			cemuLog_log(LogType::Force, "[Smash4Spectate] Seamless set transition -> queue[{}] '{}' (no process restart)",
+				nextIdx, g_sp.activeFilePath);
+#endif
+			return true;
+		}
+	} // namespace
+
+	bool ParseCommJson(std::string_view jsonText,
+	                   const fs::path& commFilePath,
+	                   CommConfig& out)
+	{
+		out = {};
+		const std::string text(jsonText);
+		if (text.empty() || !ForGloryOnline::Hygiene::ValidateJsonNestingDepth(text))
+			return false;
+		picojson::value v;
+		if (!picojson::parse(v, text).empty() || !v.is<picojson::object>())
+			return false;
+		const auto& o = v.get<picojson::object>();
+
+		auto str = [&](const char* k) -> std::string {
+			auto it = o.find(k);
+			return (it != o.end() && it->second.is<std::string>()) ? it->second.get<std::string>() : std::string{};
+		};
+		auto bl = [&](const char* k, bool def) -> bool {
+			auto it = o.find(k);
+			return (it != o.end() && it->second.is<bool>()) ? it->second.get<bool>() : def;
+		};
+
+		out.mode = str("mode");
+		out.commandId = str("commandId");
+		out.streamOver = bl("streamOver", false);
+		out.closeOnEnd = bl("closeOnEnd", false);
+		out.autoPlay = bl("autoPlay", false);
+		out.banner = str("banner");
+
+		if (auto it = o.find("game"); it != o.end() && it->second.is<double>() && std::isfinite(it->second.get<double>()) && it->second.get<double>() > 0.0)
+			out.explicitGame = static_cast<uint32_t>(it->second.get<double>());
+
+		if (auto qit = o.find("queue"); qit != o.end() && qit->second.is<picojson::array>())
+		{
+			for (const auto& item : qit->second.get<picojson::array>())
+			{
+				if (item.is<std::string>() && !item.get<std::string>().empty())
+				{
+					out.queue.push_back(CommQueueEntry{ item.get<std::string>(), false });
+				}
+				else if (item.is<picojson::object>())
+				{
+					const auto& io = item.get<picojson::object>();
+					auto pit = io.find("path");
+					if (pit != io.end() && pit->second.is<std::string>() && !pit->second.get<std::string>().empty())
+					{
+						CommQueueEntry qe{};
+						qe.path = pit->second.get<std::string>();
+						if (auto cit = io.find("cut"); cit != io.end() && cit->second.is<bool>())
+							qe.cut = cit->second.get<bool>();
+						out.queue.push_back(std::move(qe));
+					}
+				}
+			}
+		}
+
+		// Flat direct schema support: `{ "file": ".../1.sm4live", "game": 1, "closeOnEnd": true, ... }`
+		if (out.queue.empty())
+		{
+			std::string filePath = str("file");
+			if (filePath.empty())
+				filePath = str("replay");
+			if (!filePath.empty())
+				out.queue.push_back(CommQueueEntry{ std::move(filePath), false });
+		}
+
+		const std::string commStr = commFilePath.string();
+		out.chatPath = str("chatPath");
+		if (out.chatPath.empty() && !commStr.empty())
+			out.chatPath = commStr + ".chat.json";
+		out.spectatorsPath = str("spectatorsPath");
+		if (out.spectatorsPath.empty() && !commStr.empty())
+			out.spectatorsPath = commStr + ".spectators.json";
+		out.statusPath = str("statusPath");
+		if (out.statusPath.empty() && !commStr.empty())
+			out.statusPath = commStr + ".status.json";
+
+		return !out.queue.empty() || !out.commandId.empty() || out.streamOver;
+	}
+
+	bool ParseSpectatorChatJson(std::string_view jsonText,
+	                            ChatSnapshot& inOut,
+	                            std::string* doneRunOut,
+	                            uint64_t* doneSeqOut)
+	{
+		const std::string text(jsonText);
+		if (text.empty() || !ForGloryOnline::Hygiene::ValidateJsonNestingDepth(text))
+			return false;
+		picojson::value v;
+		if (!picojson::parse(v, text).empty() || !v.is<picojson::object>())
+			return false;
+		const auto& o = v.get<picojson::object>();
+		auto strOf = [](const picojson::object& obj, const char* k) -> std::string {
+			auto it = obj.find(k);
+			return (it != obj.end() && it->second.is<std::string>()) ? it->second.get<std::string>() : std::string{};
+		};
+
+		const std::string stream = strOf(o, "stream");
+		if (stream.empty())
+		{
+			inOut.active = false;
+			return true;
+		}
+		inOut.active = true;
+		inOut.streamId = stream;
+		inOut.localUid = strOf(o, "you");
+		inOut.over = (o.find("over") != o.end() && o.at("over").is<bool>()) ? o.at("over").get<bool>() : false;
+		if (auto it = o.find("count"); it != o.end() && it->second.is<double>() && std::isfinite(it->second.get<double>()) && it->second.get<double>() >= 0.0)
+			inOut.viewers = static_cast<uint32_t>(it->second.get<double>());
+
+		std::unordered_set<std::string> hiddenSet;
+		inOut.hiddenUids.clear();
+		if (auto hit = o.find("hidden"); hit != o.end() && hit->second.is<picojson::array>())
+		{
+			for (const auto& hv : hit->second.get<picojson::array>())
+			{
+				if (hv.is<std::string>() && !hv.get<std::string>().empty())
+				{
+					hiddenSet.insert(hv.get<std::string>());
+					inOut.hiddenUids.push_back(hv.get<std::string>());
+				}
+			}
+		}
+
+		inOut.members.clear();
+		if (auto sit = o.find("spectators"); sit != o.end() && sit->second.is<picojson::array>())
+		{
+			int colorIdx = 0;
+			for (const auto& sv : sit->second.get<picojson::array>())
+			{
+				if (!sv.is<picojson::object>())
+					continue;
+				const auto& so = sv.get<picojson::object>();
+				BrawlOnlineCore::ChatMemberView mv{};
+				mv.uid = strOf(so, "uid");
+				mv.name = strOf(so, "name");
+				mv.code = strOf(so, "code");
+				mv.isMe = (!inOut.localUid.empty() && mv.uid == inOut.localUid);
+				mv.hasKey = false; // Spectator chat is unencrypted (no padlock).
+				mv.hidden = hiddenSet.count(mv.uid) > 0u;
+				mv.color = colorIdx++ % 4;
+				if (!mv.name.empty())
+					inOut.members.push_back(std::move(mv));
+			}
+		}
+
+		inOut.lines.clear();
+		if (auto lit = o.find("lines"); lit != o.end() && lit->second.is<picojson::array>())
+		{
+			for (const auto& lv : lit->second.get<picojson::array>())
+			{
+				if (!lv.is<picojson::object>())
+					continue;
+				const auto& lo = lv.get<picojson::object>();
+				BrawlOnlineCore::ChatMessageView cv{};
+				if (auto idIt = lo.find("id"); idIt != lo.end() && idIt->second.is<double>() && std::isfinite(idIt->second.get<double>()) && idIt->second.get<double>() >= 0.0)
+					cv.id = static_cast<uint64_t>(idIt->second.get<double>());
+				const std::string notice = strOf(lo, "notice");
+				if (!notice.empty())
+				{
+					cv.kind = 2u; // System
+					cv.text = notice;
+				}
+				else
+				{
+					cv.uid = strOf(lo, "uid");
+					cv.sender = strOf(lo, "name");
+					cv.text = strOf(lo, "text");
+					const bool isOwn = (!inOut.localUid.empty() && cv.uid == inOut.localUid);
+					cv.kind = isOwn ? 1u : 0u; // 1=Own, 0=Peer
+					cv.color = static_cast<int>(Fnv1a64(cv.uid) % 4u);
+				}
+				inOut.lines.push_back(std::move(cv));
+			}
+		}
+
+		if (doneRunOut || doneSeqOut)
+		{
+			if (auto dit = o.find("done"); dit != o.end() && dit->second.is<picojson::object>())
+			{
+				const auto& d = dit->second.get<picojson::object>();
+				if (doneRunOut)
+					*doneRunOut = strOf(d, "run");
+				if (doneSeqOut)
+				{
+					auto sq = d.find("seq");
+					if (sq != d.end() && sq->second.is<double>() && std::isfinite(sq->second.get<double>()) && sq->second.get<double>() >= 0.0)
+						*doneSeqOut = static_cast<uint64_t>(sq->second.get<double>());
+				}
+			}
+		}
+
+		++inOut.serial;
+		return true;
+	}
+
+	bool ParseSpectatorListJson(std::string_view jsonText, ChatSnapshot& inOut)
+	{
+		const std::string text(jsonText);
+		if (text.empty() || !ForGloryOnline::Hygiene::ValidateJsonNestingDepth(text))
+			return false;
+		picojson::value v;
+		if (!picojson::parse(v, text).empty() || !v.is<picojson::object>())
+			return false;
+		const auto& o = v.get<picojson::object>();
+		if (auto it = o.find("count"); it != o.end() && it->second.is<double>() && std::isfinite(it->second.get<double>()) && it->second.get<double>() >= 0.0)
+			inOut.spectatorsListCount = static_cast<uint32_t>(it->second.get<double>());
+		inOut.spectatorsListMore = (o.find("more") != o.end() && o.at("more").is<bool>()) ? o.at("more").get<bool>() : false;
+		inOut.spectatorsList.clear();
+		auto nit = o.find("names");
+		if (nit == o.end() || !nit->second.is<picojson::array>())
+			nit = o.find("viewers");
+		if (nit != o.end() && nit->second.is<picojson::array>())
+		{
+			int colorIdx = 0;
+			for (const auto& nv : nit->second.get<picojson::array>())
+			{
+				if (!nv.is<picojson::object>())
+					continue;
+				const auto& no = nv.get<picojson::object>();
+				BrawlOnlineCore::ChatMemberView mv{};
+				if (auto it = no.find("uid"); it != no.end() && it->second.is<std::string>())
+					mv.uid = it->second.get<std::string>();
+				if (auto it = no.find("name"); it != no.end() && it->second.is<std::string>())
+					mv.name = it->second.get<std::string>();
+				if (auto it = no.find("code"); it != no.end() && it->second.is<std::string>())
+					mv.code = it->second.get<std::string>();
+				mv.hasKey = false;
+				mv.color = colorIdx++ % 4;
+				if (!mv.name.empty())
+					inOut.spectatorsList.push_back(std::move(mv));
+			}
+		}
+		++inOut.serial;
+		return true;
+	}
+
+	bool BuildMatchSetupFromSpectateHeader(const smash4_online::SpectateStreamHeader& hdr,
+	                                       const smash4_online::MatchSetupPacket& s4ms,
+	                                       Smash4Online::MatchSetup& outSetup,
+	                                       uint8_t& outGcMask)
+	{
+		if (s4ms.players.size() < 2u)
+			return false;
+		outSetup = {};
+		outGcMask = 0u;
+
+		outSetup.stageId = static_cast<uint8_t>(std::min<uint16_t>(s4ms.stage_id, 255u));
+		outSetup.stageForm = s4ms.stage_form;
+		outSetup.bgmId = 0xFFu;
+		outSetup.stockCount = std::clamp<uint8_t>(s4ms.stock_count, 1u, 99u);
+		outSetup.timeMinutes = static_cast<uint8_t>(std::min<uint32_t>(99u, (static_cast<uint32_t>(s4ms.time_seconds) + 59u) / 60u));
+		outSetup.teamBattle = (s4ms.ruleset_bits & smash4_online::kRuleTeamsOn) != 0u;
+		outSetup.teamAttack = (s4ms.ruleset_bits & smash4_online::kRuleTeamAttack) != 0u;
+		outSetup.allowCustomMiiSize = (s4ms.ruleset_bits & smash4_online::kRuleCustomMiiSize) != 0u;
+		outSetup.customSpecialsEnabled = (s4ms.ruleset_bits & smash4_online::kRuleCustomsOn) != 0u;
+		outSetup.pauseEnabled = false;
+		outSetup.autoSkipResults = true;
+		outSetup.saltyRunback = false;
+		outSetup.rankedMode = false;
+		outSetup.startNetSession = false;
+		outSetup.matchSeed = s4ms.match_seed;
+
+		for (const auto& mp : s4ms.players)
+		{
+			if (mp.slot >= 8u)
+				continue;
+			auto& dst = outSetup.players[mp.slot];
+			dst.active = true;
+			dst.isCpu = false;
+			dst.fighterId = static_cast<uint8_t>(std::min<uint16_t>(mp.fighter_id, 255u));
+			dst.costumeId = mp.costume_id;
+			dst.teamId = (mp.team_id < 4u) ? mp.team_id : 0u;
+			dst.handicapIdx = 0u;
+			if (mp.name_len > 0u)
+			{
+				dst.nametag = smash4_online::filter_synced_custom_nametag(
+					smash4_online::decode_nametag_utf16be(mp.nametag_utf16be, mp.name_len));
+			}
+			// Use canonical HPAD slot routing (9 + slot) for deterministic crossplay input playback.
+			dst.padSlot = static_cast<int8_t>(9 + mp.slot);
+			outGcMask |= static_cast<uint8_t>(1u << mp.slot);
+			if (mp.has_s4cp)
+			{
+				dst.hasKeyConfig = true;
+				dst.keyConfig = mp.key_config;
+				smash4_online::sanitize_key_config(dst.keyConfig, false);
+			}
+		}
+
+		// Optional metadata enrichment (displayName, connectCode, nametag, miis[]) from S4SH meta_json.
+		if (!hdr.meta_json.empty() && ForGloryOnline::Hygiene::ValidateJsonNestingDepth(hdr.meta_json))
+		{
+			picojson::value mv;
+			if (picojson::parse(mv, hdr.meta_json).empty() && mv.is<picojson::object>())
+			{
+				const auto& mo = mv.get<picojson::object>();
+				if (auto pit = mo.find("players"); pit != mo.end() && pit->second.is<picojson::array>())
+				{
+					for (const auto& pv : pit->second.get<picojson::array>())
+					{
+						if (!pv.is<picojson::object>())
+							continue;
+						const auto& po = pv.get<picojson::object>();
+						const int slot = (po.find("slot") != po.end() && po.at("slot").is<double>())
+							? SafeIntFromDouble(po.at("slot").get<double>(), -1, 7, -1)
+							: -1;
+						if (slot < 0 || slot >= 8 || !outSetup.players[slot].active)
+							continue;
+						auto& dst = outSetup.players[slot];
+						if (auto it = po.find("displayName"); it != po.end() && it->second.is<std::string>())
+							dst.displayName = smash4_online::sanitize_replay_display_text(it->second.get<std::string>(), 32u);
+						if (auto it = po.find("connectCode"); it != po.end() && it->second.is<std::string>())
+							dst.connectCode = smash4_online::sanitize_replay_display_text(it->second.get<std::string>(), 16u);
+						if (auto it = po.find("nametag"); it != po.end() && it->second.is<std::string>())
+							dst.nametag = smash4_online::filter_synced_custom_nametag(
+								smash4_online::sanitize_replay_display_text(it->second.get<std::string>(), 32u));
+					}
+				}
+
+				if (auto mit = mo.find("miis"); mit != mo.end() && mit->second.is<picojson::array>())
+				{
+					for (const auto& item : mit->second.get<picojson::array>())
+					{
+						if (!item.is<picojson::object>())
+							continue;
+						const auto& mio = item.get<picojson::object>();
+						const int slot = (mio.find("slot") != mio.end() && mio.at("slot").is<double>())
+							? SafeIntFromDouble(mio.at("slot").get<double>(), -1, 7, -1)
+							: -1;
+						if (slot < 0 || slot >= 8 || !outSetup.players[slot].active)
+							continue;
+						auto hit = mio.find("storeDataHex");
+						if (hit == mio.end() || !hit->second.is<std::string>())
+							continue;
+						smash4_online::CustomMiiSyncRecord rec{};
+						if (!smash4_online::hex_to_bytes_exact(
+						        hit->second.get<std::string>(),
+						        rec.ffl_store_data.data(),
+						        rec.ffl_store_data.size()))
+							continue;
+						auto mnum = [&](const char* k, int lo, int hi, int def) {
+							auto it2 = mio.find(k);
+							return (it2 != mio.end() && it2->second.is<double>())
+								? SafeIntFromDouble(it2->second.get<double>(), lo, hi, def)
+								: def;
+						};
+						rec.mii_class = static_cast<uint8_t>(mnum("miiClass", 0, 2, 0));
+						rec.voice = static_cast<uint8_t>(mnum("voice", 0, 4, 0));
+						rec.hat_id = static_cast<uint16_t>(mnum("hatId", 0, 97, 0));
+						rec.outfit_id = static_cast<uint16_t>(mnum("outfitId", 0, 124, 0));
+						rec.fav_color = static_cast<uint8_t>(mnum("favColor", 0, 11, 0));
+						const bool customSize = (mio.find("customSize") != mio.end() && mio.at("customSize").is<bool>())
+							? mio.at("customSize").get<bool>()
+							: false;
+						rec.flags = customSize ? smash4_online::kMiiSyncFlagCustomSize : 0u;
+						if (smash4_online::extract_ffl_fav_color(rec.ffl_store_data.data()) == rec.fav_color &&
+						    smash4_online::sanitize_custom_mii_sync_record(rec, outSetup.allowCustomMiiSize))
+						{
+							auto& dst = outSetup.players[slot];
+							dst.hasMii = true;
+							dst.miiClass = rec.mii_class;
+							dst.miiVoice = rec.voice;
+							dst.miiHatId = rec.hat_id;
+							dst.miiOutfitId = rec.outfit_id;
+							dst.miiFavColor = rec.fav_color;
+							dst.miiCustomSize = rec.has_custom_size();
+							dst.miiStoreData = rec.ffl_store_data;
+							if (auto sit = mio.find("specials"); sit != mio.end() && sit->second.is<picojson::array>())
+							{
+								const auto& sarr = sit->second.get<picojson::array>();
+								for (size_t si = 0u; si < 4u && si < sarr.size(); ++si)
+								{
+									if (sarr[si].is<double>())
+										dst.customSpecials[si] = static_cast<uint8_t>(SafeIntFromDouble(sarr[si].get<double>(), 0, 2, 0));
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+
+		return true;
+	}
+
+	GameCube::PadStatus Smash4PadToGcStatus(const wiiunet::smash4::Smash4Pad& pad) noexcept
+	{
+		GameCube::PadStatus gc = GameCube::PadStatus::Neutral();
+		gc.buttons = static_cast<uint16_t>(pad.buttons & 0x0FFFu);
+		gc.stickX = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(pad.sx) + 128, 0, 255));
+		gc.stickY = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(pad.sy) + 128, 0, 255));
+		gc.cStickX = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(pad.cx) + 128, 0, 255));
+		gc.cStickY = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(pad.cy) + 128, 0, 255));
+		gc.triggerL = pad.tl;
+		gc.triggerR = pad.tr;
+		return gc;
+	}
+
+	void InitFromLaunchSettings()
+	{
+#if !defined(CEMU_SPECTATE_HEADLESS_TEST)
+		const auto specOpt = LaunchSettings::GetSpectateFile();
+		if (!specOpt.has_value() || specOpt->empty())
+			return;
+		InitWithCommPathForTest(*specOpt);
+#endif
+	}
+
+	void InitWithCommPathForTest(const fs::path& commPath)
+	{
+		std::lock_guard lk(g_sp.mtx);
+		g_sp.enabled = true;
+		g_sp.commPath = commPath;
+		g_sp.runId = MakeProcessRunId();
+		g_sp.comm = {};
+		g_sp.hasComm = false;
+		g_sp.lastCommHash = 0u;
+		g_sp.lastCommPollMs = 0u;
+		g_sp.activeQueueIndex = 0u;
+		g_sp.activeFilePath.clear();
+		g_sp.activeFileOffset = 0u;
+		g_sp.activeGameNumber = 1u;
+		g_sp.matchLaunchedForCurrentFile = false;
+		g_sp.matchSimStarted = false;
+		g_sp.bootCssDispatched = false;
+		g_sp.forceCatchUp = false;
+		g_sp.exitRequested = false;
+		g_sp.closeTriggered = false;
+		g_sp.statusDirty = true;
+		g_sp.lastStatusWriteMs = 0u;
+		g_sp.lastWrittenStatusState.clear();
+		g_sp.hasActiveStep = false;
+		g_sp.activePortsMask = 0u;
+		g_sp.activeGcMask = 0u;
+		g_sp.activeGcPads.fill(GameCube::PadStatus::Neutral());
+		g_sp.overlay = {};
+		g_sp.overlay.active = true;
+		g_sp.overlay.phase = UiPillPhase::kLoading;
+		g_sp.chat = {};
+		g_sp.chatOutbox.clear();
+		g_sp.nextOutboxSeq = 1u;
+		g_sp.lastChatFileHash = 0u;
+		g_sp.lastSpecListFileHash = 0u;
+
+		auto jcfg = smash4_online::SpectateJitterConfig::from_target_buffer(
+			smash4_online::kSpectateDefaultLiveBufferFrames);
+		jcfg.catchup_present_stride = smash4_online::kSpectateCatchupPresentStride;
+		g_sp.client.configure(jcfg);
+		g_sp.client.start();
+
+		g_enabledAtomic.store(true, std::memory_order_release);
+		g_activeMatchPlaybackAtomic.store(false, std::memory_order_release);
+		g_muteAudioCatchupAtomic.store(false, std::memory_order_release);
+		g_skipPresentCatchupAtomic.store(false, std::memory_order_release);
+#if !defined(CEMU_SPECTATE_HEADLESS_TEST)
+		cemuLog_log(LogType::Force, "[Smash4Spectate] Live spectate mode armed (comm='{}')", commPath.string());
+#endif
+	}
+
+	void Shutdown()
+	{
+		{
+			std::lock_guard lk(g_sp.mtx);
+			g_hostAudioMute.SetMuted(false);
+			g_sp.enabled = false;
+			g_sp.hasActiveStep = false;
+			g_sp.client.reset();
+			g_sp.overlay = {};
+			g_sp.chat = {};
+			g_sp.chatOutbox.clear();
+			g_enabledAtomic.store(false, std::memory_order_release);
+			g_activeMatchPlaybackAtomic.store(false, std::memory_order_release);
+			g_muteAudioCatchupAtomic.store(false, std::memory_order_release);
+			g_skipPresentCatchupAtomic.store(false, std::memory_order_release);
+		}
+		g_sp.bufferWaitCv.notify_all();
+	}
+
+	bool IsEnabled() noexcept
+	{
+		return g_enabledAtomic.load(std::memory_order_acquire);
+	}
+
+	bool IsActiveMatchPlayback() noexcept
+	{
+		return g_activeMatchPlaybackAtomic.load(std::memory_order_acquire);
+	}
+
+	bool ShouldMuteAudioForCatchup() noexcept
+	{
+		return g_muteAudioCatchupAtomic.load(std::memory_order_acquire);
+	}
+
+	bool ShouldSkipPresentForCatchup() noexcept
+	{
+		return g_skipPresentCatchupAtomic.load(std::memory_order_acquire);
+	}
+
+	void OnMatchSimStarted() noexcept
+	{
+		if (!IsEnabled())
+			return;
+		std::lock_guard lk(g_sp.mtx);
+		g_sp.matchSimStarted = true;
+		g_sp.statusDirty = true;
+		g_activeMatchPlaybackAtomic.store(true, std::memory_order_release);
+	}
+
+	void OnFrameBoundary(int32_t& coreIndex)
+	{
+		(void)coreIndex;
+#if defined(CEMU_SPECTATE_HEADLESS_TEST)
+		return;
+#else
+		if (!IsEnabled())
+			return;
+
+		// Before BaseSnapshot is captured, fast-boot straight to CSS (bypassing Online menu).
+		if (!Rollback::HasBaseSnapshot())
+		{
+			bool dispatchBootCss = false;
+			{
+				std::lock_guard lk(g_sp.mtx);
+				if (!g_sp.bootCssDispatched && Smash4Online::Detail::g_activeMenuViewId.load(std::memory_order_acquire) >= 0)
+				{
+					g_sp.bootCssDispatched = true;
+					dispatchBootCss = true;
+				}
+				bool dummyDisengage = false;
+				(void)PollCommJsonLocked(false, dummyDisengage);
+				PollChatFilesLocked(false);
+				const auto dec = g_sp.client.evaluate_live_edge();
+				UpdateOverlaySnapshotLocked(dec);
+				WriteStatusJsonLocked(false);
+			}
+			if (dispatchBootCss)
+			{
+				Smash4Online::Detail::ArmBootJoinCurtain("Loading Live Match...");
+				Smash4Online::Detail::ArmPendingOnlineCssReplace(Smash4Online::Addresses::kVaMeleeLocalSeqSceneName);
+			}
+			return;
+		}
+
+		bool needDisengage = false;
+		bool needLaunch = false;
+		bool needCloseApp = false;
+		Smash4Online::MatchSetup launchSetup{};
+		uint8_t launchGcMask = 0u;
+
+		{
+			std::unique_lock lk(g_sp.mtx);
+			bool commDisengage = false;
+			(void)PollCommJsonLocked(false, commDisengage);
+			if (commDisengage)
+				needDisengage = true;
+			TailActiveSm4LiveLocked();
+			PollChatFilesLocked(false);
+
+			bool nextGameDisengage = false;
+			if (AdvanceToNextQueuedGameIfReadyLocked(nextGameDisengage))
+			{
+				if (nextGameDisengage)
+					needDisengage = true;
+				TailActiveSm4LiveLocked();
+			}
+
+			// Launch immediately into BattleScene once S4SH header arrives for current .sm4live!
+			if (!g_sp.matchLaunchedForCurrentFile && g_sp.client.is_header_armed())
+			{
+				if (BuildMatchSetupFromSpectateHeader(
+				        g_sp.client.stream_header(),
+				        g_sp.client.match_setup(),
+				        launchSetup,
+				        launchGcMask))
+				{
+					g_sp.matchLaunchedForCurrentFile = true;
+					g_sp.matchSimStarted = false;
+					g_sp.activePortsMask = g_sp.client.match_setup().active_player_mask;
+					g_sp.activeGcMask = launchGcMask;
+					g_sp.statusDirty = true;
+					needLaunch = true;
+				}
+			}
+
+			// Live frame stepping & jitter-buffer pacing once BattleScene is actively running.
+			auto dec = g_sp.client.evaluate_live_edge();
+			if (g_sp.matchSimStarted && !needDisengage && !needLaunch)
+			{
+				// Hold cleanly on initial buffer or underrun without advancing guest simulation frames
+				// until frames arrive, a new game queues, the stream ends, or Exit is requested.
+				while (dec.hold_playback &&
+				       (dec.phase == smash4_online::SpectatePlaybackPhase::kBufferingInitial ||
+				        dec.phase == smash4_online::SpectatePlaybackPhase::kUnderrunBuffering) &&
+				       g_sp.enabled &&
+				       !needDisengage &&
+				       !g_sp.exitRequested &&
+				       !g_sp.closeTriggered)
+				{
+					const bool hasNext = (g_sp.activeQueueIndex + 1u) < g_sp.comm.queue.size();
+					if (g_sp.comm.streamOver && !hasNext)
+						break;
+					g_hostAudioMute.SetMuted(true);
+					g_skipPresentCatchupAtomic.store(false, std::memory_order_release);
+					UpdateOverlaySnapshotLocked(dec);
+					WriteStatusJsonLocked(true);
+					g_sp.bufferWaitCv.wait_for(lk, std::chrono::milliseconds(16), []() {
+						return !g_sp.enabled || g_sp.exitRequested || g_sp.closeTriggered;
+					});
+					if (!g_sp.enabled || g_sp.exitRequested || g_sp.closeTriggered)
+						break;
+					bool dummyD = false;
+					(void)PollCommJsonLocked(true, dummyD);
+					if (dummyD)
+					{
+						needDisengage = true;
+						break;
+					}
+					TailActiveSm4LiveLocked();
+					PollChatFilesLocked(false);
+					bool nextD = false;
+					if (AdvanceToNextQueuedGameIfReadyLocked(nextD))
+					{
+						if (nextD)
+							needDisengage = true;
+						break;
+					}
+					dec = g_sp.client.evaluate_live_edge();
+				}
+
+				if (g_sp.forceCatchUp && dec.buffered_ahead_frames <= smash4_online::kSpectateDefaultLiveBufferFrames)
+					g_sp.forceCatchUp = false;
+
+				const bool fastForward = dec.fast_forward_catchup || g_sp.forceCatchUp;
+				if (fastForward)
+				{
+					g_hostAudioMute.SetMuted(true);
+					if (ActiveSettings::GetTimerShiftFactor() != 0)
+						ActiveSettings::SetTimerShiftFactor(0);
+					++g_sp.catchupFrameCounter;
+					const uint32_t stride = std::max<uint32_t>(1u, dec.present_stride);
+					g_skipPresentCatchupAtomic.store((g_sp.catchupFrameCounter % stride) != 0u, std::memory_order_release);
+				}
+				else
+				{
+					g_hostAudioMute.SetMuted(false);
+					if (ActiveSettings::GetTimerShiftFactor() != 3)
+						ActiveSettings::SetTimerShiftFactor(3);
+					g_sp.catchupFrameCounter = 0u;
+					g_skipPresentCatchupAtomic.store(false, std::memory_order_release);
+				}
+
+				smash4_online::ReplayCursorStep step{};
+				if (!dec.hold_playback && !needDisengage && g_sp.client.step_playback_frame(step))
+				{
+					g_sp.hasActiveStep = true;
+					for (size_t s = 0u; s < 8u; ++s)
+						g_sp.activeGcPads[s] = Smash4PadToGcStatus(step.slots[s].pad);
+				}
+			}
+
+			UpdateOverlaySnapshotLocked(dec);
+
+			// Clean exit on stream end when closeOnEnd == true (and not autoPlay), or user clicked Exit.
+			const bool hasNextQueued = (g_sp.activeQueueIndex + 1u) < g_sp.comm.queue.size();
+			const bool streamFinished =
+				g_sp.overlay.phase == UiPillPhase::kEnded &&
+				g_sp.comm.streamOver &&
+				!hasNextQueued;
+			if ((g_sp.exitRequested || (streamFinished && g_sp.comm.closeOnEnd && !g_sp.comm.autoPlay)) &&
+			    !g_sp.closeTriggered)
+			{
+				g_sp.closeTriggered = true;
+				g_sp.statusDirty = true;
+				needCloseApp = true;
+			}
+			WriteStatusJsonLocked(needCloseApp);
+		}
+
+		if (needDisengage)
+		{
+			g_hostAudioMute.SetMuted(false);
+			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
+			if (ActiveSettings::GetTimerShiftFactor() != 3)
+				ActiveSettings::SetTimerShiftFactor(3);
+		}
+		if (needLaunch)
+		{
+			Smash4Online::Detail::g_gcSlotMask.store(launchGcMask, std::memory_order_release);
+			cemuLog_log(LogType::Force, "[Smash4Spectate] Launching live spectate match (stage={}, seed=0x{:016x}, gcMask=0x{:x})",
+				launchSetup.stageId, launchSetup.matchSeed, launchGcMask);
+			(void)Smash4Online::RequestMatchLaunch(launchSetup);
+		}
+		if (needCloseApp)
+		{
+			g_hostAudioMute.SetMuted(false);
+			cemuLog_log(LogType::Force, "[Smash4Spectate] Stream ended (closeOnEnd/Exit) -> requesting clean Cemu close");
+			(void)ForGloryOnline::CoreBackend::RequestCleanClose();
+		}
+#endif
+	}
+
+	bool TryGetActiveGcInput(uint32_t globalPort, GameCube::PadStatus& outPad) noexcept
+	{
+		if (!IsActiveMatchPlayback() || globalPort >= 8u)
+			return false;
+		std::lock_guard lk(g_sp.mtx);
+		if (!g_sp.hasActiveStep || (g_sp.activePortsMask & static_cast<uint8_t>(1u << globalPort)) == 0u)
+			return false;
+		outPad = g_sp.activeGcPads[globalPort];
+		return true;
+	}
+
+	OverlaySnapshot GetOverlaySnapshot()
+	{
+		std::lock_guard lk(g_sp.mtx);
+		return g_sp.overlay;
+	}
+
+	ChatSnapshot GetChatSnapshot()
+	{
+		std::lock_guard lk(g_sp.mtx);
+		return g_sp.chat;
+	}
+
+	void RequestCatchUpToLive() noexcept
+	{
+		std::lock_guard lk(g_sp.mtx);
+		if (!g_sp.enabled)
+			return;
+		g_sp.forceCatchUp = true;
+		g_sp.statusDirty = true;
+	}
+
+	void RequestExitSpectate()
+	{
+		bool triggerNow = false;
+		{
+			std::lock_guard lk(g_sp.mtx);
+			if (!g_sp.enabled)
+				return;
+			g_sp.exitRequested = true;
+			g_sp.statusDirty = true;
+			WriteStatusJsonLocked(true);
+			if (!g_sp.closeTriggered)
+			{
+				g_sp.closeTriggered = true;
+				triggerNow = true;
+			}
+		}
+		g_sp.bufferWaitCv.notify_all();
+		if (triggerNow)
+			(void)ForGloryOnline::CoreBackend::RequestCleanClose();
+	}
+
+	bool QueueChatSend(const std::string& text)
+	{
+		std::lock_guard lk(g_sp.mtx);
+		if (!g_sp.enabled || !g_sp.chat.active || g_sp.chat.over || g_sp.chat.streamId.empty() || text.empty())
+			return false;
+		if (g_sp.chatOutbox.size() >= kMaxChatOutboxEntries)
+			g_sp.chatOutbox.erase(g_sp.chatOutbox.begin());
+		ChatOutboxEntry e{};
+		e.seq = g_sp.nextOutboxSeq++;
+		e.stream = g_sp.chat.streamId;
+		e.kind = ChatOutboxEntry::Kind::kSend;
+		e.text = text.substr(0u, 200u);
+		g_sp.chatOutbox.push_back(std::move(e));
+		g_sp.statusDirty = true;
+		WriteStatusJsonLocked(true);
+		return true;
+	}
+
+	void QueueChatSetHidden(const std::string& uid, bool hidden)
+	{
+		std::lock_guard lk(g_sp.mtx);
+		if (!g_sp.enabled || !g_sp.chat.active || g_sp.chat.streamId.empty() || uid.empty())
+			return;
+		if (hidden)
+		{
+			if (std::find(g_sp.chat.hiddenUids.begin(), g_sp.chat.hiddenUids.end(), uid) == g_sp.chat.hiddenUids.end())
+				g_sp.chat.hiddenUids.push_back(uid);
+		}
+		else
+		{
+			g_sp.chat.hiddenUids.erase(
+				std::remove(g_sp.chat.hiddenUids.begin(), g_sp.chat.hiddenUids.end(), uid),
+				g_sp.chat.hiddenUids.end());
+		}
+		if (g_sp.chatOutbox.size() >= kMaxChatOutboxEntries)
+			g_sp.chatOutbox.erase(g_sp.chatOutbox.begin());
+		ChatOutboxEntry e{};
+		e.seq = g_sp.nextOutboxSeq++;
+		e.stream = g_sp.chat.streamId;
+		e.kind = ChatOutboxEntry::Kind::kHide;
+		e.targetUid = uid;
+		e.hidden = hidden;
+		g_sp.chatOutbox.push_back(std::move(e));
+		g_sp.statusDirty = true;
+		WriteStatusJsonLocked(true);
+	}
+
+	bool IsChatUserHidden(const std::string& uid)
+	{
+		std::lock_guard lk(g_sp.mtx);
+		return std::find(g_sp.chat.hiddenUids.begin(), g_sp.chat.hiddenUids.end(), uid) != g_sp.chat.hiddenUids.end();
+	}
+
+	bool QueueChatReportLine(uint64_t lineId)
+	{
+		std::lock_guard lk(g_sp.mtx);
+		if (!g_sp.enabled || !g_sp.chat.active || g_sp.chat.streamId.empty() || lineId == 0u)
+			return false;
+		if (g_sp.chatOutbox.size() >= kMaxChatOutboxEntries)
+			g_sp.chatOutbox.erase(g_sp.chatOutbox.begin());
+		ChatOutboxEntry e{};
+		e.seq = g_sp.nextOutboxSeq++;
+		e.stream = g_sp.chat.streamId;
+		e.kind = ChatOutboxEntry::Kind::kReport;
+		e.reportLineId = lineId;
+		g_sp.chatOutbox.push_back(std::move(e));
+		g_sp.statusDirty = true;
+		WriteStatusJsonLocked(true);
+		return true;
+	}
+
+	bool QueueChatReportUser(const std::string& uid)
+	{
+		uint64_t latestLineId = 0u;
+		{
+			std::lock_guard lk(g_sp.mtx);
+			for (auto it = g_sp.chat.lines.rbegin(); it != g_sp.chat.lines.rend(); ++it)
+			{
+				if (it->uid == uid && it->id != 0u)
+				{
+					latestLineId = it->id;
+					break;
+				}
+			}
+		}
+		return (latestLineId != 0u) ? QueueChatReportLine(latestLineId) : false;
+	}
+
+	void QueueSpectatorsListRequest(bool nextPage)
+	{
+		std::lock_guard lk(g_sp.mtx);
+		if (!g_sp.enabled || !g_sp.chat.active || g_sp.chat.streamId.empty())
+			return;
+		if (g_sp.chatOutbox.size() >= kMaxChatOutboxEntries)
+			g_sp.chatOutbox.erase(g_sp.chatOutbox.begin());
+		ChatOutboxEntry e{};
+		e.seq = g_sp.nextOutboxSeq++;
+		e.stream = g_sp.chat.streamId;
+		e.kind = ChatOutboxEntry::Kind::kList;
+		e.listNext = nextPage;
+		g_sp.chatOutbox.push_back(std::move(e));
+		g_sp.statusDirty = true;
+		WriteStatusJsonLocked(true);
+	}
+
+	bool PollOnceForTest(bool launchReady, bool inMatch, bool* outRequestedLaunch, Smash4Online::MatchSetup* outSetup)
+	{
+		if (outRequestedLaunch)
+			*outRequestedLaunch = false;
+		std::lock_guard lk(g_sp.mtx);
+		if (!g_sp.enabled)
+			return false;
+		bool dummyD = false;
+		(void)PollCommJsonLocked(true, dummyD);
+		TailActiveSm4LiveLocked();
+		PollChatFilesLocked(true);
+		(void)AdvanceToNextQueuedGameIfReadyLocked(dummyD);
+		TailActiveSm4LiveLocked();
+
+		if (launchReady && !g_sp.matchLaunchedForCurrentFile && g_sp.client.is_header_armed())
+		{
+			Smash4Online::MatchSetup s{};
+			uint8_t gcMask = 0u;
+			if (BuildMatchSetupFromSpectateHeader(g_sp.client.stream_header(), g_sp.client.match_setup(), s, gcMask))
+			{
+				g_sp.matchLaunchedForCurrentFile = true;
+				g_sp.matchSimStarted = inMatch;
+				g_sp.activePortsMask = g_sp.client.match_setup().active_player_mask;
+				g_sp.activeGcMask = gcMask;
+				g_sp.statusDirty = true;
+				if (outRequestedLaunch)
+					*outRequestedLaunch = true;
+				if (outSetup)
+					*outSetup = std::move(s);
+			}
+		}
+
+		auto dec = g_sp.client.evaluate_live_edge();
+		if (inMatch && g_sp.matchLaunchedForCurrentFile)
+		{
+			g_sp.matchSimStarted = true;
+			smash4_online::ReplayCursorStep step{};
+			if (!dec.hold_playback && g_sp.client.step_playback_frame(step))
+			{
+				g_sp.hasActiveStep = true;
+				for (size_t s = 0u; s < 8u; ++s)
+					g_sp.activeGcPads[s] = Smash4PadToGcStatus(step.slots[s].pad);
+			}
+		}
+		UpdateOverlaySnapshotLocked(dec);
+		WriteStatusJsonLocked(true);
+		return true;
+	}
+} // namespace Smash4Spectate

@@ -1854,6 +1854,10 @@ namespace Smash4Online
 		bool matchEnding = false;
 		bool chatIsRoom = false;
 		bool chatIsSpectate = false;
+		uint32_t spectateViewerCount = 0u;
+		bool spectateChatOver = false;
+		std::vector<BrawlOnlineCore::ChatMemberView> spectateViewersList;
+		bool spectateViewersMore = false;
 		uint64_t chatSerial = 0;
 		uint64_t chatGroupNumber = 0;
 		uint64_t chatLastMessageMs = 0;

@@ -910,6 +910,9 @@ namespace ForGloryOnline::CoreBackend::Detail
 	BrawlOnlineCore::StageSetupView BuildStageViewLocked();
 	void StageSetupOnGameResultLocked(uint8_t winnerPort, uint16_t stageId);
 	void SpectatePumpOnceLocked(uint64_t nowUs);
+	std::string SpectateUrlEncodeQuery(std::string_view raw);
+	std::string ResolveSpectateApiBaseUrlLocked();
+	std::vector<std::pair<std::string, std::string>> BuildSpectateAuthHeadersLocked(bool isPost);
 	// Precondition: caller holds Detail::g_mtx.
 	void OnPeerChatDisabledSignalLocked(int slot, const std::string& peerName, bool disabled);
 	void ResetFeatureStateLocked();

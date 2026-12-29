@@ -162,6 +162,10 @@ add_library(CemuCafe
   Online/Smash4/Smash4ReplayOverlay.h
   Online/Smash4/Smash4RulesUi.cpp
   Online/Smash4/Smash4Session.cpp
+  Online/Smash4/Smash4Spectate.cpp
+  Online/Smash4/Smash4Spectate.h
+  Online/Smash4/Smash4SpectateOverlay.cpp
+  Online/Smash4/Smash4SpectateOverlay.h
   Online/Smash4/Smash4StageSelect.cpp
   Online/Smash4/Smash4State.cpp
   Online/Smash4/Smash4Theme.cpp
@@ -726,6 +730,8 @@ add_library(CemuBrawlOnlineCore STATIC
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CoreBackendFeatures.cpp>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CoreBackendReplay.h>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CoreBackendReplay.cpp>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CoreBackendSpectate.h>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CoreBackendSpectate.cpp>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryChatCrypto.h>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryChatCrypto.cpp>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryChatClient.h>

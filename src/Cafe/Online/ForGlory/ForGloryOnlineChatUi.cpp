@@ -1300,6 +1300,55 @@ namespace
 
 	void DrawMenuBarPlayers(const FrameInput& f)
 	{
+		if (f.isSpectate)
+		{
+			ImGui::PushStyleColor(ImGuiCol_Text, kSystemColor);
+			ImGui::TextUnformatted("Spectator Chat");
+			ImGui::PopStyleColor();
+			const std::string vLabel = (f.spectateViewerCount == 1u)
+				? std::string("1 watching")
+				: fmt::format("{} watching", f.spectateViewerCount);
+			const float right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
+			const float btnW = ImGui::CalcTextSize(vLabel.c_str()).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+			if (right - btnW > ImGui::GetCursorPosX() + 6.0f * f.scale)
+				ImGui::SetCursorPosX(right - btnW);
+			if (ImGui::SmallButton((vLabel + "##spectators_btn").c_str()))
+			{
+				if (f.requestSpectatorsListFn)
+					f.requestSpectatorsListFn(false);
+				ImGui::OpenPopup("##spectators_popup");
+			}
+			if (ImGui::BeginPopup("##spectators_popup", ImGuiWindowFlags_NoNav))
+			{
+				ImGui::TextUnformatted(vLabel.c_str());
+				ImGui::Separator();
+				if (f.spectatorsList.empty())
+				{
+					ImGui::PushStyleColor(ImGuiCol_Text, kSystemColor);
+					ImGui::TextUnformatted("Loading viewers...");
+					ImGui::PopStyleColor();
+				}
+				else
+				{
+					for (const auto& sp : f.spectatorsList)
+					{
+						const std::string label = sp.code.empty()
+							? sp.name
+							: fmt::format("{} ({})", sp.name, sp.code);
+						ImGui::TextUnformatted(label.data(), label.data() + label.size());
+					}
+					if (f.spectatorsListMore)
+					{
+						ImGui::Separator();
+						if (ImGui::SmallButton("Load more##spectators_more") && f.requestSpectatorsListFn)
+							f.requestSpectatorsListFn(true);
+					}
+				}
+				ImGui::EndPopup();
+			}
+			return;
+		}
+
 		bool anyone = false;
 		for (const auto& m : f.members)
 		{
@@ -2246,7 +2295,14 @@ void Display(const FrameInput& f)
 		}
 
 		ImGui::SetNextItemWidth(-FLT_MIN);
-		if (s.focusInput)
+		const bool inputReadOnly = f.isSpectate && f.spectateChatOver;
+		if (inputReadOnly)
+		{
+			s.focusInput = false;
+			s.refocusFrames = 0;
+			s.edit = Edit::None;
+		}
+		else if (s.focusInput)
 		{
 			if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
 			{
@@ -2260,14 +2316,18 @@ void Display(const FrameInput& f)
 				s.focusInput = false;
 			}
 		}
-		s.deleteWord = ControlKeyDown() && !io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_W, true);
+		s.deleteWord = !inputReadOnly && ControlKeyDown() && !io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_W, true);
+		if (inputReadOnly)
+			ImGui::BeginDisabled(true);
 		const bool enter = ImGui::InputTextWithHint(
-			"##input", "Message", s.input.data(), s.input.size(),
+			"##input", inputReadOnly ? "Stream ended" : "Message", s.input.data(), s.input.size(),
 			ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackEdit |
-			ImGuiInputTextFlags_CallbackAlways,
+			ImGuiInputTextFlags_CallbackAlways | (inputReadOnly ? ImGuiInputTextFlags_ReadOnly : 0),
 			BoxCallback);
+		if (inputReadOnly)
+			ImGui::EndDisabled();
 		s.deleteWord = false;
-		bool active = ImGui::IsItemActive();
+		bool active = !inputReadOnly && ImGui::IsItemActive();
 		if (active && ImGui::IsKeyPressed(ImGuiKey_Escape, false))
 		{
 			// ImGui 1.89.5 InputTextEx routes Esc via Shortcut() which takes 2 frames after

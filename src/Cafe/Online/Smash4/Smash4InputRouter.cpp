@@ -1,6 +1,7 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 #include "Cafe/Online/Smash4/Smash4ClipboardSanitizer.h"
 #include "Cafe/Online/Smash4/Smash4OverlayUi.h"
+#include "Cafe/Online/Smash4/Smash4Spectate.h"
 #include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
 #include "Cafe/OS/libs/padscore/padscore.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
@@ -2649,6 +2650,15 @@ namespace Smash4Online
 		}
 		if (curState == State::InMatchRollback)
 		{
+			if (Smash4Spectate::IsActiveMatchPlayback())
+			{
+				GameCube::PadStatus spPad{};
+				if (Smash4Spectate::TryGetActiveGcInput(globalPort, spPad))
+					pad = spPad;
+				else
+					pad = GameCube::PadStatus{};
+				return;
+			}
 			// P4: Never hijack active local pad mid-match from another bumped GC port.
 			const LocalOnlinePadBinding curB = LoadLocalOnlinePadBinding();
 			if (connected && curB.source == LocalPadSource::GameCube && curB.gcPort == globalPort)

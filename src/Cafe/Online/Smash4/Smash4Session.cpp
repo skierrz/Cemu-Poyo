@@ -1,6 +1,7 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 #include "Cafe/Online/Smash4/Smash4Replay.h"
 #include "Cafe/Online/Smash4/Smash4AudioRollback.h"
+#include "Cafe/Online/Smash4/Smash4Spectate.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanShaderObs.h"
 #include "Cafe/Online/ForGlory/DesyncReportWriter.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
@@ -15,11 +16,13 @@
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "Cafe/Rollback/RollbackNet.h"
 #include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
+#include "config/LaunchSettings.h"
 #include "input/InputManager.h"
 #include "input/api/Controller.h"
 #include "input/api/GameCube/GameCubeControllerProvider.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+#include "Cafe/Online/ForGlory/CoreBackendSpectate.h"
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
@@ -794,6 +797,9 @@ namespace Smash4Online::Detail
 		if (g_coreInited.load(std::memory_order_acquire) || !BrawlOnlineCore::IsAvailable())
 			return;
 		g_coreInited.store(true, std::memory_order_release);
+		Smash4Spectate::InitFromLaunchSettings();
+		if (Smash4Spectate::IsEnabled())
+			g_bootToOnlinePending.store(false, std::memory_order_release);
 		ForGloryOnline::TerminateDiagnostics::InstallHandlers(
 			ActiveSettings::GetUserDataPath("crashdump"), ResolveCemuBuildTag());
 
@@ -1000,6 +1006,8 @@ namespace Smash4Online::Detail
 			return false;
 		if (ForGloryOnline::OnlineChatUi::IsDisabled())
 			return false;
+		if (Smash4Spectate::IsEnabled())
+			return Smash4Spectate::GetChatSnapshot().active;
 		const State st = g_state.load(std::memory_order_acquire);
 		std::lock_guard lk(g_mtx);
 		const bool inChatSession = ResolveOnlineChatActive(
@@ -1014,7 +1022,8 @@ namespace Smash4Online::Detail
 	{
 		if (!g_enabled.load(std::memory_order_relaxed))
 			return false;
-		if (ForGloryOnline::OnlineChatUi::IsShown() ||
+		if (Smash4Spectate::IsEnabled() ||
+		    ForGloryOnline::OnlineChatUi::IsShown() ||
 		    Rollback::IsReplayPlaybackActive() ||
 		    g_bootJoinCurtainActive.load(std::memory_order_acquire) ||
 		    g_inOnlineStageStrike.load(std::memory_order_acquire) ||
@@ -2291,6 +2300,26 @@ namespace Smash4Online
 			const auto sp = BrawlOnlineCore::GetSpectateStatus();
 			if (!sp.summary.empty())
 				out.spectateLine = sp.summary;
+			if (Smash4Spectate::IsEnabled())
+			{
+				auto sc = Smash4Spectate::GetChatSnapshot();
+				out.chatActive = sc.active;
+				out.chatIsSpectate = true;
+				out.chatIsRoom = false;
+				out.matchEnding = sc.over;
+				out.spectateViewerCount = sc.viewers;
+				out.spectateChatOver = sc.over;
+				out.spectateViewersList = std::move(sc.spectatorsList);
+				out.spectateViewersMore = sc.spectatorsListMore;
+				out.chatSerial = sc.serial;
+				out.chatGroupNumber = 1u;
+				out.chatLastMessageMs = sc.lastMessageMs;
+				out.chatCode.clear();
+				out.recentChatLines = std::move(sc.lines);
+				out.chatMembers = std::move(sc.members);
+				g_chatHasLinesOrActive.store(out.chatActive, std::memory_order_release);
+			}
+			else
 			{
 				const uint64_t frameNow = Rollback::GetBootSwapCount();
 				const uint64_t nowMs = NowMonotonicMs();
@@ -2633,7 +2662,11 @@ namespace Smash4Online
 
 	bool SendChatText(const std::string& text)
 	{
-		if (text.empty() || !BrawlOnlineCore::IsAvailable())
+		if (text.empty())
+			return false;
+		if (Smash4Spectate::IsEnabled())
+			return Smash4Spectate::QueueChatSend(text);
+		if (!BrawlOnlineCore::IsAvailable())
 			return false;
 		EnsureBrawlOnlineCoreInit();
 		if (!BrawlOnlineCore::ChatSend(text))
@@ -2657,7 +2690,11 @@ namespace Smash4Online
 
 	bool ReportChatUser(const std::string& uid, const std::string& reason)
 	{
-		if (uid.empty() || !BrawlOnlineCore::IsAvailable())
+		if (uid.empty())
+			return false;
+		if (Smash4Spectate::IsEnabled())
+			return Smash4Spectate::QueueChatReportUser(uid);
+		if (!BrawlOnlineCore::IsAvailable())
 			return false;
 		EnsureBrawlOnlineCoreInit();
 		const bool ok = BrawlOnlineCore::ChatReport(uid, reason);
@@ -2667,7 +2704,14 @@ namespace Smash4Online
 
 	void SetChatUserHidden(const std::string& uid, bool hidden)
 	{
-		if (uid.empty() || !BrawlOnlineCore::IsAvailable())
+		if (uid.empty())
+			return;
+		if (Smash4Spectate::IsEnabled())
+		{
+			Smash4Spectate::QueueChatSetHidden(uid, hidden);
+			return;
+		}
+		if (!BrawlOnlineCore::IsAvailable())
 			return;
 		EnsureBrawlOnlineCoreInit();
 		BrawlOnlineCore::ChatSetHidden(uid, hidden);
@@ -2676,7 +2720,11 @@ namespace Smash4Online
 
 	bool IsChatUserHidden(const std::string& uid)
 	{
-		if (uid.empty() || !BrawlOnlineCore::IsAvailable())
+		if (uid.empty())
+			return false;
+		if (Smash4Spectate::IsEnabled())
+			return Smash4Spectate::IsChatUserHidden(uid);
+		if (!BrawlOnlineCore::IsAvailable())
 			return false;
 		EnsureBrawlOnlineCoreInit();
 		return BrawlOnlineCore::ChatIsHidden(uid);
@@ -6232,6 +6280,9 @@ namespace Smash4Online
 			}
 		}
 
+		// 2b. Live Spectate (--spectate / FORGLORY_SPECTATE) comm.json watcher & .sm4live player
+		Smash4Spectate::OnFrameBoundary(coreIndex);
+
 		// 3. Process pending Match Launch (or Salty Runback) via atomic BaseSnapshot restore!
 		bool doLaunch = false;
 		bool isSaltyRunbackLaunch = false;
@@ -6497,20 +6548,163 @@ namespace Smash4Online
 				if (startNet && ActiveSettings::GetTimerShiftFactor() != 3)
 					ActiveSettings::SetTimerShiftFactor(3);
 				StartMatchDriveKeepAwake();
+				if (!startNet && Smash4Spectate::IsEnabled())
+				{
+					Smash4Spectate::OnMatchSimStarted();
+				}
 				if (startNet && BrawlOnlineCore::IsAvailable() && g_coreInited)
 				{
 					const uint8_t gcMaskNow = g_gcSlotMask.load(std::memory_order_acquire);
+					const bool streamGamesEnabled = LaunchSettings::IsStreamGamesEnabled();
+					std::string mid;
+					uint32_t gnum = 1;
 					BrawlOnlineCore::ReplaySessionMeta rmeta{};
+					MatchSetup curSetup{};
+					BrawlOnlineCore::MatchHandover curHandover{};
+					bool hasHandoverNow = false;
+					bool inRoomNow = false;
+					bool inTwosNow = false;
+					BrawlOnlineCore::SearchMode searchModeNow = BrawlOnlineCore::SearchMode::Direct;
+					uint8_t roomBestOfNow = 0u;
+					std::array<uint8_t, 2> setScoreNow{ 0u, 0u };
 					{
 						std::lock_guard lk(g_mtx);
-						const std::string mid = g_activeMatchId.empty() ? "smash4-match" : g_activeMatchId;
-						const uint32_t gnum = ResolveNextActiveGameNumber(g_activeGameNumber, g_desyncTrack.replayActiveForCurrentLaunch);
+						mid = g_activeMatchId.empty() ? "smash4-match" : g_activeMatchId;
+						gnum = ResolveNextActiveGameNumber(g_activeGameNumber, g_desyncTrack.replayActiveForCurrentLaunch);
 						g_activeGameNumber = gnum;
 						g_desyncTrack.replayActiveForCurrentLaunch = false;
-						rmeta = BuildReplaySessionMetaLocked(mid, gnum, gcMaskNow, /*listed=*/true);
+						rmeta = BuildReplaySessionMetaLocked(mid, gnum, gcMaskNow, /*listed=*/IsForGloryMode() ? false : streamGamesEnabled);
+						curSetup = g_activeSetup;
+						curHandover = g_activeHandover;
+						hasHandoverNow = g_hasActiveHandover;
+						inRoomNow = g_inRoomSessionMode;
+						inTwosNow = g_inTwosPartyMode;
+						searchModeNow = g_hasActiveHandover ? g_activeHandover.mode : g_activeSearchMode;
+						roomBestOfNow = g_inRoomSessionMode ? g_roomRules.bestOf : (g_activeSetup.rankedMode ? 3u : 0u);
+						setScoreNow[0] = static_cast<uint8_t>(std::min<uint16_t>(g_setWins[0], 255u));
+						setScoreNow[1] = static_cast<uint8_t>(std::min<uint16_t>(g_setWins[1], 255u));
 					}
-					if (!BrawlOnlineCore::ReplayBeginGame(rmeta))
-						BrawlOnlineCore::SpectateBeginGame(rmeta.matchId, rmeta.gameNumber, true);
+					const bool replayBegan = BrawlOnlineCore::ReplayBeginGame(rmeta);
+#if defined(ENABLE_4GLORY_PLUGIN)
+					if (IsForGloryMode())
+					{
+						ForGloryOnline::CoreBackend::SpectateMatchMeta smeta{};
+						smeta.matchId = mid;
+						smeta.gameNumber = gnum;
+						smeta.localSlot = hasHandoverNow
+							? static_cast<uint8_t>(std::clamp(curHandover.localSlot, 0, 7))
+							: 0u;
+						smeta.listed = streamGamesEnabled;
+						if (inRoomNow)
+							smeta.mode = "room";
+						else if (inTwosNow || curSetup.teamBattle)
+							smeta.mode = "doubles";
+						else if (curSetup.rankedMode || searchModeNow == BrawlOnlineCore::SearchMode::Ranked)
+							smeta.mode = "ranked";
+						else if (searchModeNow == BrawlOnlineCore::SearchMode::Unranked)
+							smeta.mode = "unranked";
+						else
+							smeta.mode = "direct";
+						smeta.region = curHandover.region;
+						const auto manifestBytes = ForGloryOnline::CoreBackend::GetActiveManifestSha256();
+						smeta.manifestSha256Hex = smash4_online::bytes_to_lower_hex(manifestBytes.data(), manifestBytes.size());
+						if (const char* envMk = std::getenv("FORGLORY_MOD_KEY"); envMk && envMk[0])
+							smeta.modKey = envMk;
+						else
+							smeta.modKey = ForGloryOnline::CoreBackend::GetActiveModName();
+						if (const char* envMl = std::getenv("FORGLORY_MOD_LABEL"); envMl && envMl[0])
+							smeta.modLabel = envMl;
+						if (inRoomNow)
+						{
+							const auto rsnap = BrawlOnlineCore::GetRoomSnapshot();
+							if (rsnap.inRoom && !rsnap.code.empty())
+								smeta.roomCode = rsnap.code;
+						}
+						smeta.bestOf = roomBestOfNow;
+						smeta.score = setScoreNow;
+						smeta.metaJson = rmeta.infoJson;
+
+						smash4_online::MatchSetupPacket s4ms{};
+						s4ms.mode = (smeta.mode == "ranked") ? smash4_online::kMatchModeRanked
+							: (smeta.mode == "unranked") ? smash4_online::kMatchModeUnranked
+							: (smeta.mode == "room") ? smash4_online::kMatchModeRoom
+							: smash4_online::kMatchModeDirect;
+						s4ms.stage_id = curSetup.stageId;
+						s4ms.stage_form = curSetup.stageForm;
+						s4ms.stock_count = curSetup.stockCount;
+						s4ms.time_seconds = static_cast<uint16_t>(curSetup.timeMinutes) * 60u;
+						s4ms.ruleset_bits = smash4_online::kRuleSkipResults;
+						if (curSetup.teamBattle)
+							s4ms.ruleset_bits |= smash4_online::kRuleTeamsOn;
+						if (curSetup.teamAttack)
+							s4ms.ruleset_bits |= smash4_online::kRuleTeamAttack;
+						if (curSetup.allowCustomMiiSize)
+							s4ms.ruleset_bits |= smash4_online::kRuleCustomMiiSize;
+						if (curSetup.customSpecialsEnabled)
+							s4ms.ruleset_bits |= smash4_online::kRuleCustomsOn;
+						s4ms.match_index = gnum;
+						s4ms.set_game_number = static_cast<uint8_t>(std::clamp<uint32_t>(gnum, 1u, smash4_online::kMatchSetupMaxSetGameNumber));
+						s4ms.session_seed = (curSetup.matchSeed != 0ull) ? curSetup.matchSeed : 1ull;
+						s4ms.match_seed = curSetup.matchSeed;
+						s4ms.mod_manifest_sha256 = manifestBytes;
+						uint8_t activeMask = 0u;
+						for (uint8_t s = 0u; s < 8u; ++s)
+						{
+							const auto& ps = curSetup.players[s];
+							if (!ps.active)
+								continue;
+							activeMask |= static_cast<uint8_t>(1u << s);
+							smash4_online::MatchPlayerSetup mp{};
+							mp.slot = s;
+							mp.pad_type = ((gcMaskNow & static_cast<uint8_t>(1u << s)) != 0u)
+								? smash4_online::PadType::kGcc
+								: smash4_online::PadType::kPro;
+							mp.fighter_id = ps.fighterId;
+							mp.costume_id = ps.costumeId;
+							mp.team_id = curSetup.teamBattle ? ps.teamId : 0xFFu;
+							if (ps.hasKeyConfig)
+							{
+								mp.has_s4cp = true;
+								mp.key_config = ps.keyConfig;
+								if (!ps.nametag.empty())
+									(void)smash4_online::encode_nametag_utf16be(ps.nametag, mp.nametag_utf16be, mp.name_len);
+							}
+							s4ms.players.push_back(std::move(mp));
+
+							ForGloryOnline::CoreBackend::SpectateOfferPlayerMeta op{};
+							op.slot = s;
+							op.displayName = ps.displayName;
+							op.connectCode = ps.connectCode;
+							op.fighterId = ps.fighterId;
+							op.costumeId = ps.costumeId;
+							op.teamId = curSetup.teamBattle ? ps.teamId : 0xFFu;
+							for (const auto& hp : curHandover.players)
+							{
+								if (hp.slot == static_cast<int>(s))
+								{
+									op.uid = hp.uid;
+									if (op.displayName.empty())
+										op.displayName = hp.displayName;
+									if (op.connectCode.empty())
+										op.connectCode = hp.connectCode;
+									if (curSetup.teamBattle && op.teamId == 0xFFu && hp.team != 0xFFu)
+										op.teamId = hp.team;
+									break;
+								}
+							}
+							smeta.players.push_back(std::move(op));
+						}
+						s4ms.active_player_mask = activeMask;
+						if (s4ms.players.size() >= 2u)
+							smeta.setupOpt = &s4ms;
+						ForGloryOnline::CoreBackend::SpectateBeginMatch(smeta);
+					}
+					else
+#endif
+					if (!replayBegan)
+					{
+						BrawlOnlineCore::SpectateBeginGame(mid, gnum, streamGamesEnabled);
+					}
 				}
 			}
 			else
@@ -6727,6 +6921,7 @@ namespace Smash4Online
 
 	void Shutdown()
 	{
+		Smash4Spectate::Shutdown();
 		SendShutdownDisconnectBurst();
 		ResetSlowPeerNotices();
 		Smash4AudioRollback::Shutdown();

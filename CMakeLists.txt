@@ -461,6 +461,7 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		src/Cafe/Online/ForGlory/CoreBackendIpc.cpp
 		src/Cafe/Online/ForGlory/CoreBackendFeatures.cpp
 		src/Cafe/Online/ForGlory/CoreBackendReplay.cpp
+		src/Cafe/Online/ForGlory/CoreBackendSpectate.cpp
 		src/Cafe/Online/ForGlory/ForGloryChatCrypto.cpp
 		src/Cafe/Online/ForGlory/ForGloryChatClient.cpp
 		src/Cafe/Online/ForGlory/ForGloryChatText.cpp
@@ -705,6 +706,37 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 	endif()
 	add_test(NAME CemuWmCloseShutdownRegression COMMAND CemuWmCloseShutdownRegressionTest)
 	set_tests_properties(CemuWmCloseShutdownRegression PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
+
+	add_executable(CemuSpectateProtocolAndClientTest
+		tests/spectate_protocol_and_client_test.cpp
+		src/Cafe/Online/Smash4/Smash4Spectate.cpp
+		src/Cafe/Online/Smash4/Smash4SpectateOverlay.cpp
+		$<TARGET_OBJECTS:CemuTestCoreBackendObj>
+	)
+	target_compile_definitions(CemuSpectateProtocolAndClientTest PRIVATE
+		ENABLE_4GLORY_PLUGIN=1
+		CEMU_SPECTATE_HEADLESS_TEST=1
+	)
+	target_include_directories(CemuSpectateProtocolAndClientTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuSpectateProtocolAndClientTest PRIVATE
+		smash4_online::all
+		wiiunet::rollback_core
+		wiiunet::transport
+		wiiunet::smash4_compat
+		brawlonline::picojson
+		brawlonline::monocypher
+		ws2_32
+		winhttp
+		bcrypt
+		advapi32
+	)
+	if(MSVC)
+		set_property(TARGET CemuSpectateProtocolAndClientTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuSpectateProtocolAndClient COMMAND CemuSpectateProtocolAndClientTest)
+	set_tests_properties(CemuSpectateProtocolAndClient PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
 
 	add_executable(CemuVctrlAndControlsRegressionTest
 		tests/vctrl_and_controls_regression_test.cpp

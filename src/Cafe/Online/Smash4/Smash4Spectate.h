@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+
+// Live .sm4live Spectate player controller for Cemu-Poyo Engine #1.
+//
+// Activated when `--spectate <comm.json>` or `FORGLORY_SPECTATE` is set:
+//   - Boots straight to BaseSnapshot (bypassing Online menu & matchmaking)
+//   - Watches comm.json atomic updates (both BrawlOnline mirror queue[] and flat file/game schemas)
+//   - Tails growing .sm4live files (S4SH -> S4SF -> S4SE/S4SW) via smash4_online::SpectateClient
+//   - Drives live-edge pacing (2-4s normal 60 fps, >6s fast-forward catch-up with 15x present
+//     stride & muted audio, clean pause + BUFFERING on underrun)
+//   - Performs seamless set transitions (Game 1 -> Game 2 or same-mod stream switch) by resetting
+//     to BaseSnapshot without restarting Cemu-Poyo
+//   - Writes atomic <comm>.status.json and handles spectator chat IPC (<comm>.chat.json /
+//     <comm>.spectators.json + outbound chat outbox)
+
+#include "Cafe/Online/BrawlOnlineCoreAdapter.h"
+#include "Cafe/Online/Smash4/Smash4Online.h"
+#include "input/api/GameCube/GCPadStatus.h"
+#include "smash4_online/spectate_stream.h"
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace Smash4Spectate
+{
+	struct CommQueueEntry
+	{
+		std::string path;
+		bool cut = false;
+	};
+
+	struct CommConfig
+	{
+		std::string mode;
+		std::string commandId;
+		std::vector<CommQueueEntry> queue;
+		uint32_t explicitGame = 0u;
+		bool streamOver = false;
+		bool closeOnEnd = false;
+		bool autoPlay = false;
+		std::string banner;
+		std::string chatPath;
+		std::string spectatorsPath;
+		std::string statusPath;
+	};
+
+	enum class UiPillPhase : uint8_t
+	{
+		kHidden = 0,
+		kLoading = 1,
+		kBuffering = 2,
+		kLive = 3,
+		kBehindLive = 4,
+		kBetweenGames = 5,
+		kEnded = 6,
+		kError = 7,
+	};
+
+	struct OverlaySnapshot
+	{
+		bool active = false;
+		UiPillPhase phase = UiPillPhase::kHidden;
+		uint32_t currentFrame = 0u;
+		uint32_t liveEdgeFrame = 0u;
+		uint32_t gameNumber = 1u;
+		uint32_t viewers = 0u;
+		float liveLagSeconds = 0.0f;
+		bool catchingUp = false;
+		bool muteAudio = false;
+		uint32_t presentStride = 1u;
+		bool closeOnEnd = false;
+		std::string banner;
+		std::string errorMessage;
+	};
+
+	struct ChatSnapshot
+	{
+		bool active = false;
+		bool over = false;
+		std::string streamId;
+		std::string localUid;
+		uint32_t viewers = 0u;
+		uint64_t serial = 0u;
+		uint64_t lastMessageMs = 0u;
+		std::vector<BrawlOnlineCore::ChatMemberView> members;
+		std::vector<BrawlOnlineCore::ChatMessageView> lines;
+		std::vector<std::string> hiddenUids;
+		// Paginated Spectators window (<comm>.spectators.json)
+		uint32_t spectatorsListCount = 0u;
+		bool spectatorsListMore = false;
+		std::vector<BrawlOnlineCore::ChatMemberView> spectatorsList;
+	};
+
+	// Pure parsers & converters exposed for headless CTest coverage.
+	bool ParseCommJson(std::string_view jsonText,
+	                   const std::filesystem::path& commFilePath,
+	                   CommConfig& out);
+	bool ParseSpectatorChatJson(std::string_view jsonText, ChatSnapshot& inOut, std::string* doneRunOut = nullptr, uint64_t* doneSeqOut = nullptr);
+	bool ParseSpectatorListJson(std::string_view jsonText, ChatSnapshot& inOut);
+	bool BuildMatchSetupFromSpectateHeader(const smash4_online::SpectateStreamHeader& hdr,
+	                                       const smash4_online::MatchSetupPacket& s4ms,
+	                                       Smash4Online::MatchSetup& outSetup,
+	                                       uint8_t& outGcMask);
+	GameCube::PadStatus Smash4PadToGcStatus(const wiiunet::smash4::Smash4Pad& pad) noexcept;
+
+	// Engine lifecycle hooks (called by Smash4Session / Smash4MatchHooks / Smash4InputRouter).
+	void InitFromLaunchSettings();
+	void InitWithCommPathForTest(const std::filesystem::path& commPath);
+	void Shutdown();
+
+	bool IsEnabled() noexcept;
+	bool IsActiveMatchPlayback() noexcept;
+	bool ShouldMuteAudioForCatchup() noexcept;
+	bool ShouldSkipPresentForCatchup() noexcept;
+
+	// Drives comm.json watching, .sm4live tailing, jitter pacing, set transitions, and status.json writes.
+	// Invoked on g_idleLoopFiber[0] inside Smash4Online::OnFrameBoundary().
+	void OnFrameBoundary(int32_t& coreIndex);
+
+	// Called when Smash4Online::OnFrameBoundary transitions into BattleScene::OnSimStart.
+	void OnMatchSimStarted() noexcept;
+
+	// Deterministic pad injection for Smash4InputRouter (blocks physical spectator pads from desyncing playback).
+	bool TryGetActiveGcInput(uint32_t globalPort, GameCube::PadStatus& outPad) noexcept;
+
+	// Overlay & Chat UI queries/actions (thread-safe for render thread).
+	OverlaySnapshot GetOverlaySnapshot();
+	ChatSnapshot GetChatSnapshot();
+	void RequestCatchUpToLive() noexcept;
+	void RequestExitSpectate();
+
+	// Spectator chat outbound IPC actions (serialized into <comm>.status.json `chat` outbox).
+	bool QueueChatSend(const std::string& text);
+	void QueueChatSetHidden(const std::string& uid, bool hidden);
+	bool IsChatUserHidden(const std::string& uid);
+	bool QueueChatReportLine(uint64_t lineId);
+	bool QueueChatReportUser(const std::string& uid);
+	void QueueSpectatorsListRequest(bool nextPage);
+
+	// Headless test step driver (polls comm.json + tails .sm4live + writes status.json without guest RAM).
+	bool PollOnceForTest(bool launchReady, bool inMatch, bool* outRequestedLaunch = nullptr, Smash4Online::MatchSetup* outSetup = nullptr);
+} // namespace Smash4Spectate

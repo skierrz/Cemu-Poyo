@@ -72,6 +72,10 @@ namespace ForGloryOnline::OnlineChatUi
 		bool onStageSelect = false;
 		bool isRoom = false;
 		bool isSpectate = false;
+		uint32_t spectateViewerCount = 0u;
+		bool spectateChatOver = false;
+		std::vector<MemberInfo> spectatorsList;
+		bool spectatorsListMore = false;
 		uint64_t groupNumber = 0;
 		uint64_t serial = 0;
 		uint64_t lastMessageMs = 0;
@@ -97,6 +101,7 @@ namespace ForGloryOnline::OnlineChatUi
 		std::function<void(const std::string&, bool)> setHiddenFn;
 		std::function<bool(const std::string&)> isHiddenFn;
 		std::function<bool(const std::string&)> reportFn;
+		std::function<void(bool)> requestSpectatorsListFn;
 		std::function<void(bool)> blockKeyboardFn;
 	};
 

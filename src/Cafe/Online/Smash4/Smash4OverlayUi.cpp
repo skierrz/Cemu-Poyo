@@ -1,5 +1,7 @@
 #include "Cafe/Online/Smash4/Smash4OverlayUi.h"
 #include "Cafe/Online/Smash4/Smash4ReplayOverlay.h"
+#include "Cafe/Online/Smash4/Smash4Spectate.h"
+#include "Cafe/Online/Smash4/Smash4SpectateOverlay.h"
 #include "Cafe/Online/Smash4/Smash4Theme.h"
 #include "Cafe/Online/ForGlory/ForGloryOnlineChatUi.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -1101,6 +1103,9 @@ namespace
 			s_fi.reportFn = [](const std::string& uid) {
 				return Smash4Online::ReportChatUser(uid);
 			};
+			s_fi.requestSpectatorsListFn = [](bool nextPage) {
+				Smash4Spectate::QueueSpectatorsListRequest(nextPage);
+			};
 			s_fi.blockKeyboardFn = [](bool typing) {
 				WindowSystem::GetWindowInfo().chat_typing.store(typing, std::memory_order_release);
 				WindowSystem::ExtendEscapeHotkeySuppression(450u);
@@ -1123,6 +1128,23 @@ namespace
 			rankedSssActive, rankedSssSceneReady, s4.sssSceneLive, s4.cssSceneVisible, s4.state);
 		s_fi.isRoom = s4.chatIsRoom;
 		s_fi.isSpectate = s4.chatIsSpectate;
+		s_fi.spectateViewerCount = s4.spectateViewerCount;
+		s_fi.spectateChatOver = s4.spectateChatOver;
+		s_fi.spectatorsListMore = s4.spectateViewersMore;
+		s_fi.spectatorsList.clear();
+		s_fi.spectatorsList.reserve(s4.spectateViewersList.size());
+		for (const auto& sp : s4.spectateViewersList)
+		{
+			ForGloryOnline::OnlineChatUi::MemberInfo mi{};
+			mi.uid = sp.uid;
+			mi.name = sp.name;
+			mi.code = sp.code;
+			mi.isMe = sp.isMe;
+			mi.hasKey = sp.hasKey;
+			mi.hidden = sp.hidden;
+			mi.color = sp.color;
+			s_fi.spectatorsList.push_back(std::move(mi));
+		}
 		s_fi.groupNumber = s4.chatGroupNumber;
 		s_fi.serial = s4.chatSerial;
 		s_fi.lastMessageMs = s4.chatLastMessageMs;
@@ -2415,6 +2437,7 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 
 	// 5. Muted dark transition curtain during launcher join-room.json CSS boot (above menus until CSS settles)
 	RenderBootJoinCurtain(v, s4);
+	Smash4SpectateOverlay::RenderSpectateOverlay({ v.gx, v.gy, v.gw, v.gh, v.sc });
 }
 
 float GetBottomRightReservedHeightPx() noexcept

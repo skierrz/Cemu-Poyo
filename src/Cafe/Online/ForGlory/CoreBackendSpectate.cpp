@@ -1,0 +1,1211 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include "Cafe/Online/ForGlory/CoreBackendSpectate.h"
+
+#include <picojson.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace ForGloryOnline::CoreBackend
+{
+	namespace
+	{
+		uint64_t SpectateMonotonicNowUs() noexcept
+		{
+			return static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::microseconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count());
+		}
+
+		uint32_t ParseSpectateMatchIdNum(std::string_view raw) noexcept
+		{
+			if (!raw.empty())
+			{
+				char* endPtr = nullptr;
+				const std::string s(raw);
+				const unsigned long parsed = std::strtoul(s.c_str(), &endPtr, 10);
+				if (endPtr && *endPtr == '\0' && parsed > 0ul)
+					return static_cast<uint32_t>(parsed);
+			}
+			uint32_t h = 2166136261u;
+			for (char c : raw)
+			{
+				h ^= static_cast<uint8_t>(c);
+				h *= 16777619u;
+			}
+			return (h == 0u) ? 1u : h;
+		}
+
+		bool IsHex16Lower(std::string_view sv) noexcept
+		{
+			if (sv.size() != 16u)
+				return false;
+			for (char c : sv)
+			{
+				if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+					return false;
+			}
+			return true;
+		}
+
+		std::string FormatHex16Lower(uint64_t v)
+		{
+			char buf[20]{};
+			std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(v));
+			return std::string(buf);
+		}
+
+		std::string SanitizeStreamIdToken(std::string_view raw)
+		{
+			std::string out;
+			out.reserve(std::min<size_t>(raw.size(), 128u));
+			for (char c : raw)
+			{
+				if (out.size() >= 128u)
+					break;
+				const unsigned char u = static_cast<unsigned char>(c);
+				if ((u >= '0' && u <= '9') || (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || u == '-' || u == '_')
+					out.push_back(c);
+			}
+			return out.empty() ? std::string("smash4") : out;
+		}
+
+		bool ParseSpectateRoleName(std::string_view raw, smash4_online::SpectateRole& out) noexcept
+		{
+			const std::string lower = Detail::ToLowerAscii(Detail::TrimAscii(raw));
+			if (lower == "primary")
+			{
+				out = smash4_online::SpectateRole::kPrimary;
+				return true;
+			}
+			if (lower == "witness")
+			{
+				out = smash4_online::SpectateRole::kWitness;
+				return true;
+			}
+			if (lower == "standby")
+			{
+				out = smash4_online::SpectateRole::kStandby;
+				return true;
+			}
+			if (lower == "none")
+			{
+				out = smash4_online::SpectateRole::kNone;
+				return true;
+			}
+			return false;
+		}
+
+		std::string NormalizeOfferMode(std::string_view raw, bool hasRoomCode, bool isTeams)
+		{
+			const std::string lower = Detail::ToLowerAscii(Detail::TrimAscii(raw));
+			if (lower == "ranked" || lower == "ranked_1v1")
+				return "ranked";
+			if (lower == "unranked" || lower == "for_glory_1v1" || lower == "for_glory_smash" || lower == "for_fun_smash")
+				return "unranked";
+			if (lower == "direct")
+				return "direct";
+			if (lower == "doubles" || lower == "twos" || lower == "2v2" || lower == "teams" ||
+			    lower == "for_glory_team" || lower == "for_fun_team")
+				return "doubles";
+			if (lower == "room" || lower == "with_friends")
+				return isTeams ? "doubles" : "room";
+			if (isTeams)
+				return "doubles";
+			return hasRoomCode ? "room" : "direct";
+		}
+
+		std::string ResolveDefaultModeFromStateLocked(bool isTeams, bool hasRoomCode)
+		{
+			if (isTeams)
+				return "doubles";
+			if (hasRoomCode || Detail::g_room.inRoom)
+				return "room";
+			switch (Detail::g_searchMode)
+			{
+			case BrawlOnlineCore::SearchMode::Ranked:   return "ranked";
+			case BrawlOnlineCore::SearchMode::Unranked: return "unranked";
+			case BrawlOnlineCore::SearchMode::Direct:   return "direct";
+			case BrawlOnlineCore::SearchMode::Teams:
+			case BrawlOnlineCore::SearchMode::Twos:     return "doubles";
+			case BrawlOnlineCore::SearchMode::Party:    return "room";
+			default:                                    return "direct";
+			}
+		}
+
+		// BrawlOnline-style zero-impact LEDBAT + gameplay health guard wrapping HTTP ingest
+		// dispatch so spectate uploads never starve live rollback gameplay UDP.
+		struct SpectateHttpLedbatGuard
+		{
+			static constexpr uint64_t kBucketUs = 60'000'000ull; // 1-minute min-RTT buckets
+			static constexpr size_t kNumBuckets = 10u;
+			static constexpr float kTargetQueuingDelayMs = smash4_online::kSpectateLedbatTargetDelayMs; // 25 ms
+			static constexpr uint32_t kImmediateRollbackPauseDepth = 4u;
+			static constexpr uint64_t kImmediateStallPauseMs = 20u;
+			static constexpr uint64_t kFutileAfterUs = static_cast<uint64_t>(smash4_online::kSpectateFutilePauseMs) * 1000ull; // 4 s
+			static constexpr uint64_t kQuietCleanResumeUs = static_cast<uint64_t>(smash4_online::kSpectateCleanResumeMs) * 1000ull; // 5 s
+			static constexpr uint64_t kLedbatResumeUs = static_cast<uint64_t>(smash4_online::kSpectateLedbatResumeMs) * 1000ull; // 2 s
+			static constexpr uint32_t kMaxRealPauses = smash4_online::kSpectateMaxRealPauses; // 3 strikes
+
+			struct Bucket
+			{
+				uint64_t id = 0ull;
+				float minRttMs = 0.0f;
+				bool valid = false;
+			};
+
+			std::mutex mtx;
+			std::array<Bucket, kNumBuckets> buckets{};
+			float lastIngestRttMs = 0.0f;
+			float lastPeerRttMs = 0.0f;
+			uint32_t lastRollbackDepth = 0u;
+			uint32_t lastStallMs = 0u;
+			bool paused = false;
+			bool pausedForGameplay = false;
+			bool handedOff = false;
+			uint32_t realPauses = 0u;
+			uint32_t excusedPauses = 0u;
+			uint64_t pausedSinceUs = 0ull;
+			uint64_t cleanSinceUs = 0ull;
+			uint32_t httpErrorStreak = 0u;
+			uint64_t backoffUntilUs = 0ull;
+
+			void Reset() noexcept
+			{
+				std::lock_guard lk(mtx);
+				buckets = {};
+				lastIngestRttMs = 0.0f;
+				lastPeerRttMs = 0.0f;
+				lastRollbackDepth = 0u;
+				lastStallMs = 0u;
+				paused = false;
+				pausedForGameplay = false;
+				handedOff = false;
+				realPauses = 0u;
+				excusedPauses = 0u;
+				pausedSinceUs = 0ull;
+				cleanSinceUs = 0ull;
+				httpErrorStreak = 0u;
+				backoffUntilUs = 0ull;
+			}
+
+			float BaseDelayMsLocked(uint64_t nowUs) const noexcept
+			{
+				const uint64_t curBid = nowUs / kBucketUs;
+				float best = 0.0f;
+				for (const auto& b : buckets)
+				{
+					if (!b.valid || curBid < b.id || (curBid - b.id) >= kNumBuckets)
+						continue;
+					if (best == 0.0f || b.minRttMs < best)
+						best = b.minRttMs;
+				}
+				return best;
+			}
+
+			void ObserveGameplayLocked(bool gameplayTroubled, bool ledbatHigh, uint64_t nowUs) noexcept
+			{
+				if (handedOff)
+					return;
+				const bool troubled = gameplayTroubled || ledbatHigh;
+				if (!paused)
+				{
+					if (troubled)
+					{
+						paused = true;
+						pausedForGameplay = gameplayTroubled;
+						pausedSinceUs = nowUs;
+						cleanSinceUs = 0ull;
+					}
+					return;
+				}
+
+				if (troubled)
+				{
+					cleanSinceUs = 0ull;
+					// Futile-after guard: if gameplay trouble persists for >= 4s while upload is paused,
+					// spectate upload was not the cause -> excuse pause and resume.
+					if (pausedForGameplay && nowUs >= pausedSinceUs && (nowUs - pausedSinceUs) >= kFutileAfterUs)
+					{
+						paused = false;
+						pausedForGameplay = false;
+						++excusedPauses;
+					}
+					return;
+				}
+
+				// Quiet-troubles clean resume window: 5s clean gameplay (2s for LEDBAT-only).
+				if (cleanSinceUs == 0ull)
+					cleanSinceUs = nowUs;
+				const uint64_t needUs = pausedForGameplay ? kQuietCleanResumeUs : kLedbatResumeUs;
+				if (nowUs >= cleanSinceUs && (nowUs - cleanSinceUs) >= needUs)
+				{
+					if (pausedForGameplay)
+					{
+						++realPauses;
+						if (realPauses >= kMaxRealPauses)
+							handedOff = true;
+					}
+					paused = false;
+					pausedForGameplay = false;
+					cleanSinceUs = 0ull;
+				}
+			}
+
+			void RecordHttpOutcome(bool ok, float rttMs, uint64_t nowUs, smash4_online::SpectateLinkTelemetry& outTel) noexcept
+			{
+				std::lock_guard lk(mtx);
+				bool ledbatHigh = false;
+				if (ok && std::isfinite(rttMs) && rttMs > 0.0f)
+				{
+					httpErrorStreak = 0u;
+					backoffUntilUs = 0ull;
+					lastIngestRttMs = rttMs;
+					const uint64_t bid = nowUs / kBucketUs;
+					auto& b = buckets[static_cast<size_t>(bid % kNumBuckets)];
+					if (!b.valid || b.id != bid || rttMs < b.minRttMs)
+					{
+						b.id = bid;
+						b.minRttMs = rttMs;
+						b.valid = true;
+					}
+					const float baseMs = BaseDelayMsLocked(nowUs);
+					const float qDelayMs = (baseMs > 0.0f && rttMs > baseMs) ? (rttMs - baseMs) : 0.0f;
+					ledbatHigh = (qDelayMs > kTargetQueuingDelayMs);
+				}
+				else if (!ok)
+				{
+					++httpErrorStreak;
+					const uint64_t shift = std::min<uint64_t>(httpErrorStreak - 1u, 3u);
+					backoffUntilUs = nowUs + (1'000'000ull << shift); // 1s -> 2s -> 4s -> 8s
+					ledbatHigh = true;
+				}
+				ObserveGameplayLocked(/*gameplayTroubled=*/false, ledbatHigh, nowUs);
+				outTel.ingest_rtt_ms = lastIngestRttMs;
+				outTel.peer_rtt_ms = lastPeerRttMs;
+				outTel.recent_rollback_depth = lastRollbackDepth;
+				outTel.transport_stall_ms = lastStallMs;
+			}
+
+			void ObserveTransportMetrics(float peerRttMs, uint32_t rollbackDepth, uint64_t stallMs, uint64_t nowUs,
+			                             smash4_online::SpectateLinkTelemetry& outTel) noexcept
+			{
+				std::lock_guard lk(mtx);
+				if (std::isfinite(peerRttMs) && peerRttMs > 0.0f)
+					lastPeerRttMs = peerRttMs;
+				lastRollbackDepth = rollbackDepth;
+				lastStallMs = static_cast<uint32_t>(std::min<uint64_t>(stallMs, UINT32_MAX));
+				const bool gameplayTroubled =
+					(rollbackDepth >= kImmediateRollbackPauseDepth) || (stallMs > kImmediateStallPauseMs);
+				const float baseMs = BaseDelayMsLocked(nowUs);
+				const float qDelayMs = (baseMs > 0.0f && lastIngestRttMs > baseMs) ? (lastIngestRttMs - baseMs) : 0.0f;
+				const bool ledbatHigh = (qDelayMs > kTargetQueuingDelayMs);
+				ObserveGameplayLocked(gameplayTroubled, ledbatHigh, nowUs);
+				outTel.ingest_rtt_ms = lastIngestRttMs;
+				outTel.peer_rtt_ms = lastPeerRttMs;
+				outTel.recent_rollback_depth = rollbackDepth;
+				outTel.transport_stall_ms = lastStallMs;
+				outTel.own_late_pct = (stallMs > kImmediateStallPauseMs) ? 10.0f : 0.0f;
+			}
+
+			bool CanDispatch(uint64_t nowUs) noexcept
+			{
+				std::lock_guard lk(mtx);
+				if (handedOff || paused)
+					return false;
+				if (backoffUntilUs != 0ull && nowUs < backoffUntilUs)
+					return false;
+				return true;
+			}
+		};
+
+		// Spectate state guarded by Detail::g_mtx, except g_spectateUploader consumer methods which
+		// use the dedicated leaf mutex g_spectateUploaderMtx so async HTTP callbacks never contend
+		// with or recursively acquire Detail::g_mtx (and SPSC ring push stays wait-free on 60 Hz sim).
+		std::mutex g_spectateUploaderMtx;
+		smash4_online::SpectateUploader g_spectateUploader;
+		bool g_spectateWatching = false;
+		bool g_spectateUploadEnabled = false;
+		std::string g_spectateStreamId;
+		std::string g_spectateCanonicalMatchId;
+		std::string g_spectateBaseUrl;
+		std::vector<std::pair<std::string, std::string>> g_spectatePostHeaders;
+		uint8_t g_spectateLocalSlot = 0u;
+		uint32_t g_spectateGameNum = 1u;
+		uint8_t g_spectateNumPlayers = 2u;
+		uint32_t g_spectateLastChunksEmitted = 0u;
+		bool g_spectateOfferSent = false;
+		bool g_spectateStopSent = false;
+		SpectateChunkSinkFn g_spectateChunkSink;
+		std::mutex g_spectateHttpSinkMtx;
+		SpectateHttpSinkFn g_spectateHttpSinkForTest;
+		std::atomic<uint64_t> g_spectateGeneration{ 1ull };
+		// Strictly <= 1 in-flight async WinHTTP spectate upload job at a time (BrawlOnline cap),
+		// using a monotonic token + 6s stale watchdog so a dropped queue job can never wedge uploads.
+		std::atomic<uint64_t> g_spectateActiveHttpToken{ 0ull };
+		std::atomic<uint64_t> g_spectateActiveHttpSinceUs{ 0ull };
+		std::atomic<uint64_t> g_spectateNextHttpToken{ 1ull };
+		constexpr uint64_t kSpectateHttpStaleReclaimUs = 6000000ull;
+		SpectateHttpLedbatGuard g_spectateLedbatGuard;
+
+		void DispatchSpectateHttpAsync(std::string method,
+		                               std::string url,
+		                               std::string bodyJson,
+		                               std::vector<std::pair<std::string, std::string>> headers,
+		                               std::function<void(smash4_online::HttpPostResponse)> cb)
+		{
+			SpectateHttpSinkFn sinkCopy;
+			{
+				std::lock_guard lk(g_spectateHttpSinkMtx);
+				sinkCopy = g_spectateHttpSinkForTest;
+			}
+			if (sinkCopy)
+			{
+				sinkCopy(method, url, bodyJson, headers, std::move(cb));
+				return;
+			}
+			Detail::EnqueueHttpRequestAsync(
+				std::move(method), std::move(url), std::move(bodyJson), std::move(headers), std::move(cb), 4000u);
+		}
+
+		std::string BuildLiveOfferJson(const SpectateMatchMeta& meta,
+		                               const std::string& canonicalMatchId,
+		                               const std::string& streamId,
+		                               uint32_t numericMatchId,
+		                               uint8_t localSlot,
+		                               const std::string& modeStr,
+		                               const std::string& regionStr,
+		                               const std::string& manifestHex,
+		                               const std::string& modKeyStr,
+		                               const std::string& modLabelStr,
+		                               const std::string& roomCodeStr,
+		                               const std::vector<SpectateOfferPlayerMeta>& players)
+		{
+			picojson::object o;
+			o["streamId"] = picojson::value(streamId);
+			if (!canonicalMatchId.empty())
+				o["matchId"] = picojson::value(canonicalMatchId);
+			else
+				o["matchId"] = picojson::value(static_cast<double>(numericMatchId));
+			o["slot"] = picojson::value(static_cast<double>(localSlot));
+			o["mode"] = picojson::value(modeStr);
+			if (!regionStr.empty())
+				o["region"] = picojson::value(regionStr);
+			if (!manifestHex.empty())
+				o["manifestSha256"] = picojson::value(manifestHex);
+			if (!modKeyStr.empty())
+				o["modKey"] = picojson::value(modKeyStr);
+			if (!modLabelStr.empty())
+				o["modLabel"] = picojson::value(modLabelStr);
+			if (!roomCodeStr.empty())
+				o["roomCode"] = picojson::value(roomCodeStr);
+			o["bestOf"] = picojson::value(static_cast<double>(meta.bestOf));
+			picojson::array scoreArr;
+			scoreArr.emplace_back(static_cast<double>(meta.score[0]));
+			scoreArr.emplace_back(static_cast<double>(meta.score[1]));
+			o["score"] = picojson::value(std::move(scoreArr));
+			o["listed"] = picojson::value(meta.listed);
+
+			picojson::array parr;
+			for (const auto& p : players)
+			{
+				picojson::object po;
+				po["slot"] = picojson::value(static_cast<double>(p.slot));
+				if (!p.uid.empty())
+					po["uid"] = picojson::value(p.uid);
+				po["displayName"] = picojson::value(p.displayName.empty() ? ("P" + std::to_string(p.slot + 1u)) : p.displayName);
+				if (!p.connectCode.empty())
+					po["connectCode"] = picojson::value(p.connectCode);
+				po["fighterId"] = picojson::value(static_cast<double>(p.fighterId));
+				po["costumeId"] = picojson::value(static_cast<double>(p.costumeId));
+				po["teamId"] = picojson::value(static_cast<double>(p.teamId));
+				parr.emplace_back(std::move(po));
+			}
+			o["players"] = picojson::value(std::move(parr));
+			return picojson::value(std::move(o)).serialize();
+		}
+
+		std::string BuildLiveChunkJson(uint8_t slot, std::string dataB64)
+		{
+			picojson::object o;
+			o["slot"] = picojson::value(static_cast<double>(slot));
+			o["dataB64"] = picojson::value(std::move(dataB64));
+			return picojson::value(std::move(o)).serialize();
+		}
+
+		std::string BuildLiveControlJson(uint8_t slot, std::string_view reason)
+		{
+			picojson::object o;
+			o["slot"] = picojson::value(static_cast<double>(slot));
+			o["reason"] = picojson::value(std::string(reason.substr(0u, 256u)));
+			return picojson::value(std::move(o)).serialize();
+		}
+
+		void ApplyRoleReplyJsonLocked(uint64_t expectedGen, const std::string& body)
+		{
+			if (g_spectateGeneration.load(std::memory_order_acquire) != expectedGen || !g_spectateUploader.active())
+				return;
+			if (body.empty() || !Hygiene::ValidateJsonNestingDepth(body))
+				return;
+			picojson::value v;
+			if (!picojson::parse(v, body).empty() || !v.is<picojson::object>())
+				return;
+			const auto& o = v.get<picojson::object>();
+			const auto roleIt = o.find("role");
+			if (roleIt == o.end() || !roleIt->second.is<std::string>())
+				return;
+			smash4_online::SpectateRole role = smash4_online::SpectateRole::kNone;
+			if (!ParseSpectateRoleName(roleIt->second.get<std::string>(), role))
+				return;
+			int32_t fromFrame = -1;
+			if (auto it = o.find("fromFrame"); it != o.end() && it->second.is<double>() && std::isfinite(it->second.get<double>()))
+				fromFrame = static_cast<int32_t>(it->second.get<double>());
+			uint32_t rateBps = 0u;
+			if (auto it = o.find("rateBps"); it != o.end() && it->second.is<double>() && std::isfinite(it->second.get<double>()) && it->second.get<double>() > 0.0)
+				rateBps = static_cast<uint32_t>(it->second.get<double>());
+			g_spectateUploader.set_role(role, fromFrame, rateBps);
+		}
+
+		void ApplyChunkResponseTakeoverLocked(uint64_t expectedGen, const std::string& body)
+		{
+			if (g_spectateGeneration.load(std::memory_order_acquire) != expectedGen || !g_spectateUploader.active())
+				return;
+			if (body.empty() || !Hygiene::ValidateJsonNestingDepth(body))
+				return;
+			picojson::value v;
+			if (!picojson::parse(v, body).empty() || !v.is<picojson::object>())
+				return;
+			const auto& o = v.get<picojson::object>();
+			const auto roleIt = o.find("assignedRole");
+			if (roleIt == o.end() || !roleIt->second.is<std::string>())
+				return;
+			smash4_online::SpectateRole assigned = smash4_online::SpectateRole::kNone;
+			if (!ParseSpectateRoleName(roleIt->second.get<std::string>(), assigned))
+				return;
+			int32_t fromFrame = -1;
+			if (auto it = o.find("fromFrame"); it != o.end() && it->second.is<double>() && std::isfinite(it->second.get<double>()))
+				fromFrame = static_cast<int32_t>(it->second.get<double>());
+			uint32_t rateBps = 0u;
+			if (auto it = o.find("rateBps"); it != o.end() && it->second.is<double>() && std::isfinite(it->second.get<double>()) && it->second.get<double>() > 0.0)
+				rateBps = static_cast<uint32_t>(it->second.get<double>());
+			g_spectateUploader.set_role(assigned, fromFrame, rateBps);
+		}
+
+		void HandleSpectateRoleReplyHttp(uint64_t gen, bool shouldParse, smash4_online::HttpPostResponse resp)
+		{
+			if (!shouldParse || !resp.transport_ok || resp.http_status < 200 || resp.http_status >= 300)
+				return;
+			std::lock_guard ulk(g_spectateUploaderMtx);
+			ApplyRoleReplyJsonLocked(gen, resp.body);
+		}
+
+		void HandleSpectateChunkHttpResponse(uint64_t gen,
+		                                     uint64_t myToken,
+		                                     size_t byteLen,
+		                                     uint64_t sentUs,
+		                                     smash4_online::HttpPostResponse resp)
+		{
+			uint64_t expectedTok = myToken;
+			g_spectateActiveHttpToken.compare_exchange_strong(
+				expectedTok, 0ull, std::memory_order_acq_rel, std::memory_order_acquire);
+			g_spectateUploader.ack_bytes(byteLen);
+			const uint64_t nowUs = SpectateMonotonicNowUs();
+			const bool ok = (resp.transport_ok && resp.http_status >= 200 && resp.http_status < 300);
+			const float rttMs = (nowUs > sentUs)
+				? static_cast<float>(nowUs - sentUs) / 1000.0f
+				: 1.0f;
+			smash4_online::SpectateLinkTelemetry tel{};
+			g_spectateLedbatGuard.RecordHttpOutcome(ok, rttMs, nowUs, tel);
+			g_spectateUploader.update_telemetry(tel);
+			if (ok && !resp.body.empty())
+			{
+				std::lock_guard ulk(g_spectateUploaderMtx);
+				ApplyChunkResponseTakeoverLocked(gen, resp.body);
+			}
+		}
+
+		void SendLiveControlLocked(uint64_t gen,
+		                           const std::string& baseUrl,
+		                           const std::string& streamId,
+		                           uint8_t slot,
+		                           const std::vector<std::pair<std::string, std::string>>& headers,
+		                           const char* endpoint,
+		                           std::string_view reason,
+		                           bool parseRoleReply)
+		{
+			if (baseUrl.empty() || streamId.empty())
+				return;
+			std::string url = baseUrl + "/v1/live/" + Detail::SpectateUrlEncodeQuery(streamId) + "/" + endpoint;
+			std::string body = BuildLiveControlJson(slot, reason);
+			DispatchSpectateHttpAsync(
+				"POST",
+				std::move(url),
+				std::move(body),
+				headers,
+				[gen, parseRoleReply](smash4_online::HttpPostResponse resp) {
+					HandleSpectateRoleReplyHttp(gen, parseRoleReply, std::move(resp));
+				});
+		}
+	} // namespace
+
+	std::string EncodeBase64Standard(const uint8_t* data, size_t len)
+	{
+		static constexpr char kTable[65] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+		if (!data || len == 0u)
+			return {};
+		std::string out;
+		out.reserve(((len + 2u) / 3u) * 4u);
+		size_t i = 0u;
+		while (i + 3u <= len)
+		{
+			const uint32_t n = (static_cast<uint32_t>(data[i]) << 16) |
+			                   (static_cast<uint32_t>(data[i + 1u]) << 8) |
+			                   static_cast<uint32_t>(data[i + 2u]);
+			out.push_back(kTable[(n >> 18) & 0x3Fu]);
+			out.push_back(kTable[(n >> 12) & 0x3Fu]);
+			out.push_back(kTable[(n >> 6) & 0x3Fu]);
+			out.push_back(kTable[n & 0x3Fu]);
+			i += 3u;
+		}
+		const size_t rem = len - i;
+		if (rem == 1u)
+		{
+			const uint32_t n = static_cast<uint32_t>(data[i]) << 16;
+			out.push_back(kTable[(n >> 18) & 0x3Fu]);
+			out.push_back(kTable[(n >> 12) & 0x3Fu]);
+			out.push_back('=');
+			out.push_back('=');
+		}
+		else if (rem == 2u)
+		{
+			const uint32_t n = (static_cast<uint32_t>(data[i]) << 16) |
+			                   (static_cast<uint32_t>(data[i + 1u]) << 8);
+			out.push_back(kTable[(n >> 18) & 0x3Fu]);
+			out.push_back(kTable[(n >> 12) & 0x3Fu]);
+			out.push_back(kTable[(n >> 6) & 0x3Fu]);
+			out.push_back('=');
+		}
+		return out;
+	}
+
+	bool DeriveCanonicalLiveOfferIds(std::string_view rawMatchId,
+	                                 uint32_t fallbackNumericMatchId,
+	                                 uint64_t fallbackSessionSeed,
+	                                 std::string_view roomCode,
+	                                 std::string& outCanonicalMatchId,
+	                                 std::string& outStreamId,
+	                                 uint32_t& outNumericMatchId)
+	{
+		outCanonicalMatchId.clear();
+		outStreamId.clear();
+		outNumericMatchId = 0u;
+
+		auto tryParseCanonical = [&](std::string_view cand) -> bool {
+			const std::string trimmed = Detail::TrimAscii(cand);
+			if (trimmed.empty())
+				return false;
+			std::vector<std::string_view> parts;
+			size_t start = 0u;
+			while (start <= trimmed.size())
+			{
+				const size_t pos = trimmed.find('-', start);
+				if (pos == std::string::npos)
+				{
+					parts.emplace_back(trimmed.data() + start, trimmed.size() - start);
+					break;
+				}
+				parts.emplace_back(trimmed.data() + start, pos - start);
+				start = pos + 1u;
+			}
+			std::string_view idTok;
+			std::string_view seedTok;
+			if (parts.size() == 3u && parts[0] == "m")
+			{
+				idTok = parts[1];
+				seedTok = parts[2];
+			}
+			else if (parts.size() == 4u && parts[0] == "r" && !parts[1].empty())
+			{
+				idTok = parts[2];
+				seedTok = parts[3];
+			}
+			else
+			{
+				return false;
+			}
+			char* endPtr = nullptr;
+			const std::string idStr(idTok);
+			const unsigned long parsedId = std::strtoul(idStr.c_str(), &endPtr, 10);
+			if (!endPtr || *endPtr != '\0' || parsedId == 0ul || std::to_string(parsedId) != idStr)
+				return false;
+			if (!IsHex16Lower(seedTok))
+				return false;
+			outCanonicalMatchId = trimmed;
+			outNumericMatchId = static_cast<uint32_t>(parsedId);
+			outStreamId = "s4_" + idStr + "_" + std::string(seedTok);
+			return true;
+		};
+
+		if (tryParseCanonical(rawMatchId))
+			return true;
+
+		if (fallbackNumericMatchId > 0u && fallbackSessionSeed != 0ull)
+		{
+			const std::string idStr = std::to_string(fallbackNumericMatchId);
+			const std::string seed16 = FormatHex16Lower(fallbackSessionSeed);
+			const std::string cleanCode = Detail::ToUpperAscii(Detail::TrimAscii(roomCode));
+			outNumericMatchId = fallbackNumericMatchId;
+			outStreamId = "s4_" + idStr + "_" + seed16;
+			outCanonicalMatchId = cleanCode.empty()
+				? ("m-" + idStr + "-" + seed16)
+				: ("r-" + cleanCode + "-" + idStr + "-" + seed16);
+			return true;
+		}
+
+		outStreamId = SanitizeStreamIdToken(rawMatchId);
+		outNumericMatchId = ParseSpectateMatchIdNum(outStreamId);
+		return false;
+	}
+
+	namespace Detail
+	{
+		void StartSpectateMatchLocked(const SpectateMatchMeta& meta)
+		{
+			if (g_spectateUploader.active())
+			{
+				StopSpectateUploaderLocked(g_replayFramesRecorded, false);
+			}
+			const uint64_t gen = g_spectateGeneration.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
+			g_spectateLedbatGuard.Reset();
+			g_spectateOfferSent = false;
+			g_spectateStopSent = false;
+			g_spectateLastChunksEmitted = 0u;
+			g_spectateGameNum = std::max<uint32_t>(1u, meta.gameNumber);
+
+			const std::string effectiveRoomCode = !meta.roomCode.empty()
+				? meta.roomCode
+				: (g_room.inRoom ? g_room.code : std::string{});
+
+			uint32_t fallbackMatchNum = g_hasStoredAssignment ? g_storedAssignment.match_id : 0u;
+			uint64_t fallbackSeed = g_hasStoredAssignment ? g_storedAssignment.effective_session_seed() : 0ull;
+			const std::string rawId = !meta.matchId.empty()
+				? meta.matchId
+				: (g_hasStoredAssignment && !g_storedAssignment.canonical_match_id.empty()
+					? g_storedAssignment.canonical_match_id
+					: std::string("smash4"));
+
+			uint32_t numericMatchId = 0u;
+			const bool hasCanonicalId = DeriveCanonicalLiveOfferIds(
+				rawId,
+				fallbackMatchNum,
+				fallbackSeed,
+				effectiveRoomCode,
+				g_spectateCanonicalMatchId,
+				g_spectateStreamId,
+				numericMatchId);
+			if (!hasCanonicalId && g_hasStoredAssignment && !g_storedAssignment.canonical_match_id.empty())
+			{
+				(void)DeriveCanonicalLiveOfferIds(
+					g_storedAssignment.canonical_match_id,
+					fallbackMatchNum,
+					fallbackSeed,
+					effectiveRoomCode,
+					g_spectateCanonicalMatchId,
+					g_spectateStreamId,
+					numericMatchId);
+			}
+
+			g_spectateLocalSlot = meta.localSlot;
+			if (g_hasStoredAssignment && g_storedAssignment.local_slot < wiiunet::kMaxPlayers && meta.localSlot == 0u)
+				g_spectateLocalSlot = g_storedAssignment.local_slot;
+
+			g_spectateNumPlayers = meta.setupOpt
+				? static_cast<uint8_t>(std::clamp<size_t>(meta.setupOpt->players.size(), 2u, wiiunet::kMaxPlayers))
+				: static_cast<uint8_t>(std::clamp<size_t>(meta.players.size(), 2u, wiiunet::kMaxPlayers));
+
+			const bool isTeams = meta.setupOpt
+				? ((meta.setupOpt->ruleset_bits & smash4_online::kRuleTeamsOn) != 0u)
+				: std::any_of(meta.players.begin(), meta.players.end(),
+				              [](const SpectateOfferPlayerMeta& p) { return p.teamId < 4u; });
+
+			const std::string modeStr = meta.mode.empty()
+				? ResolveDefaultModeFromStateLocked(isTeams, !effectiveRoomCode.empty())
+				: NormalizeOfferMode(meta.mode, !effectiveRoomCode.empty(), isTeams);
+			const std::string regionStr = !meta.region.empty() ? meta.region : g_region;
+			const std::string manifestHex = !meta.manifestSha256Hex.empty()
+				? meta.manifestSha256Hex
+				: BytesToHexLower(g_activeManifestSha256.data(), g_activeManifestSha256.size());
+			const std::string modKeyStr = !meta.modKey.empty()
+				? meta.modKey
+				: ActiveModRulesetKeyLocked();
+
+			std::vector<SpectateOfferPlayerMeta> offerPlayers = meta.players;
+			if (offerPlayers.empty() && meta.setupOpt)
+			{
+				for (const auto& mp : meta.setupOpt->players)
+				{
+					SpectateOfferPlayerMeta op{};
+					op.slot = mp.slot;
+					op.fighterId = mp.fighter_id;
+					op.costumeId = mp.costume_id;
+					op.teamId = mp.team_id;
+					if (op.slot == g_spectateLocalSlot && !g_userIdentity.uid_str.empty())
+					{
+						op.uid = g_userIdentity.uid_str;
+						op.displayName = g_userIdentity.display_name;
+						op.connectCode = g_userIdentity.connect_code;
+					}
+					offerPlayers.push_back(std::move(op));
+				}
+			}
+
+			const SpectateChunkSinkFn sinkCopy = g_spectateChunkSink;
+			bool hasHttpTestSink = false;
+			{
+				std::lock_guard slk(g_spectateHttpSinkMtx);
+				hasHttpTestSink = static_cast<bool>(g_spectateHttpSinkForTest);
+			}
+
+			const std::string baseUrl = ResolveSpectateApiBaseUrlLocked();
+			const bool hasAuth = !g_userIdentity.uid_str.empty() && !g_userIdentity.play_key.empty();
+			const bool canUseHttpIngest = !baseUrl.empty() && (hasAuth || hasHttpTestSink);
+			g_spectateBaseUrl = canUseHttpIngest ? baseUrl : std::string{};
+			g_spectatePostHeaders = canUseHttpIngest ? BuildSpectateAuthHeadersLocked(/*isPost=*/true) : std::vector<std::pair<std::string, std::string>>{};
+
+			// Always announce POST /v1/live/offer when authenticated on an online match, even when
+			// meta.listed == false, so accounts + mm immediately record explicit_opt_out = true for
+			// unanimous privacy across 2P, 3P Rooms, and 4P 2v2 Doubles!
+			const bool wantOfferHttp = canUseHttpIngest && !sinkCopy &&
+				(!g_spectateCanonicalMatchId.empty() || hasHttpTestSink);
+			if (wantOfferHttp)
+			{
+				const std::string offerUrl = g_spectateBaseUrl + "/v1/live/offer";
+				const std::string offerBody = BuildLiveOfferJson(
+					meta,
+					g_spectateCanonicalMatchId,
+					g_spectateStreamId,
+					numericMatchId,
+					g_spectateLocalSlot,
+					modeStr,
+					regionStr,
+					manifestHex,
+					modKeyStr,
+					meta.modLabel,
+					effectiveRoomCode,
+					offerPlayers);
+				g_spectateOfferSent = true;
+				const bool listedNow = meta.listed;
+				DispatchSpectateHttpAsync(
+					"POST",
+					offerUrl,
+					offerBody,
+					g_spectatePostHeaders,
+					[gen, listedNow](smash4_online::HttpPostResponse resp) {
+						HandleSpectateRoleReplyHttp(gen, listedNow, std::move(resp));
+					});
+			}
+
+			// Fail-closed: never upload game frames when local player opted out (`listed == false`)
+			// unless an explicit unit-test chunk sink is installed.
+			const bool wantUpload = meta.listed && (canUseHttpIngest || static_cast<bool>(sinkCopy) || g_spectateUploadEnabled);
+			if (!wantUpload)
+				return;
+
+			smash4_online::MatchSetupPacket setup{};
+			if (meta.setupOpt && meta.setupOpt->players.size() >= 2u)
+			{
+				setup = *meta.setupOpt;
+			}
+			else
+			{
+				setup.mode = smash4_online::kMatchModeDirect;
+				setup.stage_id = 1u;
+				setup.stock_count = 2u;
+				setup.time_seconds = 360u;
+				setup.ruleset_bits = smash4_online::kRuleSkipResults;
+				if (isTeams)
+					setup.ruleset_bits |= smash4_online::kRuleTeamsOn;
+				setup.match_index = g_spectateGameNum;
+				setup.set_game_number = static_cast<uint8_t>(
+					std::clamp<uint32_t>(g_spectateGameNum, 1u, smash4_online::kMatchSetupMaxSetGameNumber));
+				setup.session_seed = (fallbackSeed != 0ull) ? fallbackSeed : 1ull;
+				setup.match_seed = smash4_online::derive_match_seed_v1(setup.session_seed, setup.match_index);
+				setup.mod_manifest_sha256 = g_activeManifestSha256;
+				setup.active_player_mask = static_cast<uint8_t>((1u << g_spectateNumPlayers) - 1u);
+				for (uint8_t s = 0u; s < g_spectateNumPlayers; ++s)
+				{
+					smash4_online::MatchPlayerSetup mp{};
+					mp.slot = s;
+					mp.pad_type = smash4_online::PadType::kGcc;
+					mp.fighter_id = (s < offerPlayers.size() && offerPlayers[s].fighterId != 0u) ? offerPlayers[s].fighterId : 4u;
+					mp.costume_id = (s < offerPlayers.size()) ? offerPlayers[s].costumeId : 0u;
+					mp.team_id = (s < offerPlayers.size()) ? offerPlayers[s].teamId : smash4_online::kMatchTeamNone;
+					setup.players.push_back(mp);
+				}
+			}
+
+			std::vector<uint8_t> s4msBytes;
+			if (!smash4_online::encode_match_setup_packet(setup, s4msBytes))
+				return;
+
+			smash4_online::SpectateStreamHeader hdr{};
+			hdr.match_id = (numericMatchId != 0u) ? numericMatchId : ParseSpectateMatchIdNum(g_spectateStreamId);
+			hdr.game_number = g_spectateGameNum;
+			hdr.game_uid = smash4_online::compute_spectate_game_uid(
+				hdr.match_id, setup.session_seed, hdr.game_number, s4msBytes);
+			hdr.sim_version = smash4_online::kSm4RepSimVersion;
+			hdr.engine_version = smash4_online::kSm4RepEngineVersion;
+			hdr.mod_abi_version = smash4_online::kSm4RepModAbiVersion;
+			hdr.boot_epoch_ticks = 0ll;
+			hdr.match_setup_bytes = std::move(s4msBytes);
+			hdr.meta_json = meta.metaJson;
+
+			smash4_online::SpectateUploaderConfig ucfg{};
+			// Never hardcode kPrimary for HTTP ingest: wait for /v1/live/offer JSON role reply!
+			ucfg.initial_role = sinkCopy ? smash4_online::SpectateRole::kPrimary : smash4_online::SpectateRole::kNone;
+			ucfg.num_players = g_spectateNumPlayers;
+			ucfg.chunk_frames = smash4_online::kSpectateDefaultChunkFrames;
+			ucfg.enable_xor_rle = true;
+			ucfg.max_queue_bytes = smash4_online::kSpectateMaxQueueBytes;
+			ucfg.max_unacked_bytes = smash4_online::kSpectateMaxUnackedBytes;
+			ucfg.ledbat_target_delay_ms = smash4_online::kSpectateLedbatTargetDelayMs;
+			ucfg.immediate_rollback_pause_depth = 4u;
+			ucfg.immediate_stall_pause_ms = 20u;
+			ucfg.futile_pause_ms = smash4_online::kSpectateFutilePauseMs;
+			ucfg.clean_resume_ms = smash4_online::kSpectateCleanResumeMs;
+			ucfg.ledbat_resume_ms = smash4_online::kSpectateLedbatResumeMs;
+			ucfg.max_real_pauses = smash4_online::kSpectateMaxRealPauses;
+
+			const std::string streamIdCopy = g_spectateStreamId;
+			const std::string baseUrlCopy = g_spectateBaseUrl;
+			const uint8_t localSlotCopy = g_spectateLocalSlot;
+			const auto postHeadersCopy = g_spectatePostHeaders;
+
+			smash4_online::SpectateUploaderCallbacks cbs{};
+			cbs.on_chunk = [gen, baseUrlCopy, streamIdCopy, localSlotCopy, postHeadersCopy, sinkCopy](
+				smash4_online::SpectateChunkKind kind,
+				uint32_t chunkSeq,
+				const std::vector<uint8_t>& chunkBytes) -> bool {
+				if (chunkBytes.empty() || chunkBytes.size() > smash4_online::kSpectateMaxChunkBytes)
+					return false;
+				if (sinkCopy)
+				{
+					const bool accepted = sinkCopy(kind, chunkSeq, chunkBytes);
+					if (accepted)
+						g_spectateUploader.ack_bytes(chunkBytes.size());
+					return accepted;
+				}
+				if (baseUrlCopy.empty())
+					return false;
+				const uint64_t sentUs = SpectateMonotonicNowUs();
+				if (!g_spectateLedbatGuard.CanDispatch(sentUs))
+					return false;
+				// Strictly <= 1 in-flight async WinHTTP spectate upload via atomic CAS.
+				uint64_t curTok = g_spectateActiveHttpToken.load(std::memory_order_acquire);
+				if (curTok != 0ull)
+				{
+					const uint64_t sinceUs = g_spectateActiveHttpSinceUs.load(std::memory_order_acquire);
+					if (sentUs <= sinceUs || (sentUs - sinceUs) < kSpectateHttpStaleReclaimUs)
+						return false;
+				}
+				const uint64_t myToken = g_spectateNextHttpToken.fetch_add(1ull, std::memory_order_acq_rel);
+				if (!g_spectateActiveHttpToken.compare_exchange_strong(
+					curTok, myToken, std::memory_order_acq_rel, std::memory_order_acquire))
+					return false;
+				g_spectateActiveHttpSinceUs.store(sentUs, std::memory_order_release);
+
+				const size_t byteLen = chunkBytes.size();
+				std::string url = baseUrlCopy + "/v1/live/" + Detail::SpectateUrlEncodeQuery(streamIdCopy) + "/chunk";
+				std::string jsonBody = BuildLiveChunkJson(
+					localSlotCopy, EncodeBase64Standard(chunkBytes.data(), chunkBytes.size()));
+
+				DispatchSpectateHttpAsync(
+					"POST",
+					std::move(url),
+					std::move(jsonBody),
+					postHeadersCopy,
+					[gen, myToken, byteLen, sentUs](smash4_online::HttpPostResponse resp) {
+						HandleSpectateChunkHttpResponse(gen, myToken, byteLen, sentUs, std::move(resp));
+					});
+				return true;
+			};
+
+			cbs.on_control = [gen, baseUrlCopy, streamIdCopy, localSlotCopy, postHeadersCopy, sinkCopy](
+				smash4_online::SpectateControlEvent evt,
+				smash4_online::SpectatePauseReason reason) {
+				if (sinkCopy || baseUrlCopy.empty())
+					return;
+				switch (evt)
+				{
+				case smash4_online::SpectateControlEvent::kPause:
+					SendLiveControlLocked(
+						gen, baseUrlCopy, streamIdCopy, localSlotCopy, postHeadersCopy,
+						"pause", smash4_online::spectate_pause_reason_name(reason), /*parseRoleReply=*/false);
+					break;
+				case smash4_online::SpectateControlEvent::kResume:
+					SendLiveControlLocked(
+						gen, baseUrlCopy, streamIdCopy, localSlotCopy, postHeadersCopy,
+						"resume", "clean", /*parseRoleReply=*/true);
+					break;
+				case smash4_online::SpectateControlEvent::kStop:
+					g_spectateStopSent = true;
+					SendLiveControlLocked(
+						gen, baseUrlCopy, streamIdCopy, localSlotCopy, postHeadersCopy,
+						"stop", smash4_online::spectate_pause_reason_name(reason), /*parseRoleReply=*/false);
+					break;
+				default:
+					break;
+				}
+			};
+
+			{
+				std::lock_guard ulk(g_spectateUploaderMtx);
+				(void)g_spectateUploader.start(ucfg, hdr, std::move(cbs), SpectateMonotonicNowUs());
+			}
+		}
+
+		void StartSpectateUploaderLocked(const std::string& matchId,
+		                                 uint32_t game,
+		                                 bool listed,
+		                                 const smash4_online::MatchSetupPacket* setupOpt,
+		                                 const std::string& metaJson)
+		{
+			SpectateMatchMeta meta{};
+			meta.matchId = matchId;
+			meta.gameNumber = game;
+			meta.listed = listed;
+			meta.setupOpt = setupOpt;
+			meta.metaJson = metaJson;
+			StartSpectateMatchLocked(meta);
+		}
+
+		void SpectateRecordLegacy4pFrameLocked(uint32_t frame,
+		                                       const std::array<wiiunet::smash4::Smash4Pad, 4>& pads,
+		                                       uint32_t checksum)
+		{
+			if (!g_spectateUploader.active())
+				return;
+			(void)g_spectateUploader.OnConfirmedReplayFrame(
+				static_cast<int32_t>(frame),
+				pads,
+				0ull,
+				checksum,
+				checksum != 0u,
+				g_spectateNumPlayers);
+		}
+
+		void SpectatePumpOnceLocked(uint64_t nowUs)
+		{
+			if (!g_spectateUploader.active())
+				return;
+			const uint64_t effNowUs = (nowUs != 0ull) ? nowUs : SpectateMonotonicNowUs();
+			if (g_transport.IsConnected())
+			{
+				const auto hud = g_transport.BuildNetHudMetrics();
+				smash4_online::SpectateLinkTelemetry tel{};
+				g_spectateLedbatGuard.ObserveTransportMetrics(
+					hud.avgPingMs,
+					static_cast<uint32_t>(std::min<uint64_t>(hud.maxRollbackDepth, UINT32_MAX)),
+					hud.stallMs,
+					effNowUs,
+					tel);
+				g_spectateUploader.update_telemetry(tel);
+			}
+			{
+				std::lock_guard ulk(g_spectateUploaderMtx);
+				g_spectateUploader.pump_once(effNowUs);
+				g_spectateLastChunksEmitted =
+					static_cast<uint32_t>(std::min<uint64_t>(g_spectateUploader.stats().chunks_emitted, UINT32_MAX));
+			}
+		}
+
+		void StopSpectateUploaderLocked(uint32_t finalFrame, bool completed)
+		{
+			{
+				std::lock_guard ulk(g_spectateUploaderMtx);
+				if (g_spectateUploader.active())
+				{
+					smash4_online::ReplayEndSummary summary{};
+					summary.final_frame = finalFrame;
+					summary.end_flags = completed
+						? smash4_online::kReplayEndFlagCompleted
+						: smash4_online::kReplayEndFlagAborted;
+					g_spectateUploader.stop(&summary, SpectateMonotonicNowUs());
+					g_spectateLastChunksEmitted =
+						static_cast<uint32_t>(std::min<uint64_t>(g_spectateUploader.stats().chunks_emitted, UINT32_MAX));
+				}
+			}
+			if (g_spectateOfferSent && !g_spectateStopSent && !g_spectateBaseUrl.empty() && !g_spectateStreamId.empty())
+			{
+				g_spectateStopSent = true;
+				const uint64_t gen = g_spectateGeneration.load(std::memory_order_acquire);
+				SendLiveControlLocked(
+					gen,
+					g_spectateBaseUrl,
+					g_spectateStreamId,
+					g_spectateLocalSlot,
+					g_spectatePostHeaders,
+					"stop",
+					completed ? "game ended" : "aborted",
+					/*parseRoleReply=*/false);
+			}
+			g_spectateOfferSent = false;
+		}
+
+		void ResetSpectateStateLocked()
+		{
+			StopSpectateUploaderLocked(g_replayFramesRecorded, false);
+			g_spectateGeneration.fetch_add(1ull, std::memory_order_acq_rel);
+			g_spectateWatching = false;
+			g_spectateUploadEnabled = false;
+			g_spectateStreamId.clear();
+			g_spectateCanonicalMatchId.clear();
+			g_spectateBaseUrl.clear();
+			g_spectatePostHeaders.clear();
+			g_spectateLocalSlot = 0u;
+			g_spectateGameNum = 1u;
+			g_spectateNumPlayers = 2u;
+			g_spectateLastChunksEmitted = 0u;
+			g_spectateOfferSent = false;
+			g_spectateStopSent = false;
+			g_spectateActiveHttpToken.store(0ull, std::memory_order_release);
+			g_spectateActiveHttpSinceUs.store(0ull, std::memory_order_release);
+			g_spectateChunkSink = nullptr;
+			g_spectateLedbatGuard.Reset();
+		}
+
+		bool IsSpectateUploaderActiveLocked() noexcept
+		{
+			return g_spectateUploader.active();
+		}
+
+		uint32_t GetSpectateChunksEmittedLocked() noexcept
+		{
+			std::lock_guard ulk(g_spectateUploaderMtx);
+			const uint64_t liveChunks = g_spectateUploader.active()
+				? g_spectateUploader.stats().chunks_emitted
+				: static_cast<uint64_t>(g_spectateLastChunksEmitted);
+			return static_cast<uint32_t>(std::min<uint64_t>(liveChunks, UINT32_MAX));
+		}
+	} // namespace Detail
+
+	void SpectateBeginMatch(const SpectateMatchMeta& meta)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::StartSpectateMatchLocked(meta);
+	}
+
+	bool SpectatePushConfirmedFrame(int32_t frame,
+	                                uint8_t portsMask,
+	                                const std::array<wiiunet::smash4::Smash4Pad, wiiunet::kMaxPlayers>& pads,
+	                                uint8_t numPlayers,
+	                                uint32_t gameplayCrc32) noexcept
+	{
+		if (!g_spectateUploader.active())
+			return false;
+		std::array<smash4_online::ReplaySlotInput, wiiunet::kMaxPlayers> slots{};
+		for (size_t i = 0u; i < wiiunet::kMaxPlayers; ++i)
+		{
+			if ((portsMask & static_cast<uint8_t>(1u << i)) != 0u)
+			{
+				slots[i].pad = pads[i];
+				slots[i].input_flags = smash4_online::kReplayInputFlagConnected;
+			}
+		}
+		return g_spectateUploader.push_confirmed_frame(
+			frame, slots, numPlayers, 0ull, gameplayCrc32, gameplayCrc32 != 0u);
+	}
+
+	void SpectateBeginGame(const std::string& matchId, uint32_t game, bool listed)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::StartSpectateUploaderLocked(matchId, game, listed, nullptr, {});
+	}
+
+	void SpectateEndGame()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::StopSpectateUploaderLocked(Detail::g_replayFramesRecorded, true);
+	}
+
+	void SpectateAbortWatch()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		g_spectateWatching = false;
+		Detail::StopSpectateUploaderLocked(Detail::g_replayFramesRecorded, false);
+	}
+
+	BrawlOnlineCore::SpectateStatus GetSpectateStatus()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		BrawlOnlineCore::SpectateStatus st{};
+		st.watching = g_spectateWatching;
+		st.uploading = g_spectateUploader.active();
+		if (st.uploading)
+		{
+			std::lock_guard ulk(g_spectateUploaderMtx);
+			const auto stats = g_spectateUploader.stats();
+			if (stats.paused_for_congestion)
+				st.summary = "Live spectate paused (congestion)";
+			else
+				st.summary = "Live spectate stream active (" + std::to_string(stats.chunks_emitted) + " chunks)";
+		}
+		else if (st.watching)
+		{
+			st.summary = "Watching live match";
+		}
+		return st;
+	}
+
+	void SetSpectateChunkSink(SpectateChunkSinkFn sink)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		g_spectateChunkSink = std::move(sink);
+	}
+
+	void SetSpectateUploadEnabled(bool enabled)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		g_spectateUploadEnabled = enabled;
+	}
+
+	void SpectatePumpOnce(uint64_t nowUs)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::SpectatePumpOnceLocked(nowUs);
+	}
+
+	smash4_online::SpectateUploaderStats GetSpectateUploaderStats()
+	{
+		std::lock_guard ulk(g_spectateUploaderMtx);
+		return g_spectateUploader.stats();
+	}
+
+	void SetSpectateHttpSinkForTest(SpectateHttpSinkFn sink)
+	{
+		std::lock_guard lk(g_spectateHttpSinkMtx);
+		g_spectateHttpSinkForTest = std::move(sink);
+	}
+
+	bool RequestCleanClose()
+	{
+		std::function<void()> cb;
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			cb = Detail::g_cleanCloseCallback;
+		}
+		if (!cb)
+			return false;
+		cb();
+		return true;
+	}
+} // namespace ForGloryOnline::CoreBackend
