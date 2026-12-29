@@ -2770,6 +2770,7 @@ namespace Smash4Online::Detail
 				SendS4cpPacket();
 
 			std::vector<uint8_t> fallbackOfficialOmegaStages;
+			std::vector<std::vector<uint8_t>> fallbackOfficialLinkedStages;
 #if defined(ENABLE_4GLORY_PLUGIN)
 			if (isRematch && IsForGloryMode())
 			{
@@ -2777,6 +2778,7 @@ namespace Smash4Online::Detail
 					ForGloryOnline::CoreBackend::ResolveActiveOfficialGameSlug(),
 					smash4_online::OfficialPlayMode::kUnranked1v1);
 				fallbackOfficialOmegaStages = official.ruleset.omega_stages;
+				fallbackOfficialLinkedStages = official.ruleset.linked_stages;
 			}
 #endif
 			BrawlOnlineCore::MatchHandover ho{};
@@ -2867,8 +2869,11 @@ namespace Smash4Online::Detail
 					uint8_t nextStage = 1u;
 					uint64_t nextSeed = 0u;
 					const uint64_t baseSeed = Fnv1a64(ho.matchId);
+					const auto& linkedPool = (!ho.linkedStages.empty() || ho.hasOfficialOmegaStages)
+						? ho.linkedStages
+						: fallbackOfficialLinkedStages;
 					ComputeRematchStageAndSeed(baseSeed, g_pairedRematchCount, ho.stages,
-					                           g_pairedLastStageId, nextStage, nextSeed);
+					                           g_pairedLastStageId, nextStage, nextSeed, linkedPool);
 					g_activeSetup.stageId = nextStage;
 					const auto& omegaPool = ho.hasOfficialOmegaStages
 						? ho.omegaStages
@@ -3667,15 +3672,40 @@ namespace Smash4Online::Detail
 						rebuildLocalMiiPkt();
 						nextSend = std::chrono::steady_clock::now();
 					}
-					if (rrx.starterCount > 0u)
+					const uint8_t sc = std::min<uint8_t>(rrx.starterCount, 16u);
+					const uint8_t cc = std::min<uint8_t>(rrx.cpCount, 16u);
+					std::vector<uint16_t> roomStarters(rrx.starters, rrx.starters + sc);
+					std::vector<uint16_t> roomCps(rrx.counterpicks, rrx.counterpicks + cc);
+					std::vector<uint16_t> roomPool = BuildStageRandomPoolUnion(roomStarters, roomCps);
+					if (roomPool.empty())
+						roomPool = !ho.stages.empty() ? ho.stages : ho.starters;
+					if (!roomPool.empty() && (sc > 0u || cc > 0u || hostRoomSeq != 0u))
 					{
-						const uint8_t sc = std::min<uint8_t>(rrx.starterCount, 16u);
-						std::vector<uint16_t> roomStarters(rrx.starters, rrx.starters + sc);
-						setup.stageId = SelectDeterministicStarterStage(roomStarters, setup.matchSeed);
-					}
-					else if (hostRoomSeq != 0u)
-					{
-						setup.stageId = SelectDeterministicStarterStage(ho.starters, setup.matchSeed);
+						const auto rmSnapForStage = GetEffectiveRoomSnapshot();
+						const auto& roomLinked = !rmSnapForStage.ruleset.linkedStages.empty()
+							? rmSnapForStage.ruleset.linkedStages
+							: ho.linkedStages;
+						std::vector<uint8_t> roomOmegas;
+						if (!rmSnapForStage.ruleset.omegaStages.empty())
+						{
+							roomOmegas.reserve(rmSnapForStage.ruleset.omegaStages.size());
+							for (uint16_t om : rmSnapForStage.ruleset.omegaStages)
+							{
+								if (om > 0u && om < 0xFFu)
+									roomOmegas.push_back(static_cast<uint8_t>(om));
+							}
+						}
+						else
+						{
+							roomOmegas = ho.omegaStages;
+						}
+						const uint64_t roomBaseSeed = Fnv1a64(ho.matchId);
+						setup.stageId = (hostRoomSeq != 0u)
+							? SelectRoomRandomBagStage(roomPool, roomLinked, roomBaseSeed, hostRoomSeq)
+							: SelectDeterministicWeightedStage(roomPool, roomLinked, setup.matchSeed, 0u, 0xFFu);
+						setup.stageForm = !roomOmegas.empty()
+							? ResolveRematchStageForm(setup.stageId, roomOmegas)
+							: 0u;
 					}
 					const EffectiveHandicapPolicy appliedHc = GetActiveOnlineHandicapPolicy();
 					cemuLog_log(LogType::Force, "[Smash4S4RM] Applied Host room rules (stocks={}, mins={}, pause={}, hc={}:{}, stageChoice={}, bestOf={}, starters={}, cp={}, seq={})",

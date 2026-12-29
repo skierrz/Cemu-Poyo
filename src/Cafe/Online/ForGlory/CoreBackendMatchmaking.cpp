@@ -2873,6 +2873,7 @@ namespace ForGloryOnline::CoreBackend
 				ho.starters.clear();
 				ho.stages.clear();
 				ho.omegaStages.clear();
+				ho.linkedStages.clear();
 				auto appendUnique = [&](uint16_t sid) {
 					if (std::find(ho.stages.begin(), ho.stages.end(), sid) == ho.stages.end())
 						ho.stages.push_back(sid);
@@ -2883,6 +2884,7 @@ namespace ForGloryOnline::CoreBackend
 				if (useCustomRoomStagelist)
 				{
 					ho.hasOfficialOmegaStages = !g_room.ruleset.omegaStages.empty();
+					ho.linkedStages = g_room.ruleset.linkedStages;
 					for (uint16_t s : g_room.ruleset.starters)
 					{
 						ho.starters.push_back(s);
@@ -2908,6 +2910,7 @@ namespace ForGloryOnline::CoreBackend
 					const auto official = GetOfficialModeRulesetLocked(ActiveModRulesetKeyLocked(), officialMode);
 					const auto& r = official.ruleset;
 					ho.hasOfficialOmegaStages = true;
+					ho.linkedStages = r.linked_stages;
 					for (uint8_t s : r.starters)
 					{
 						ho.starters.push_back(s);

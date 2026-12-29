@@ -1,4 +1,6 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#include "Cafe/Online/Smash4/Smash4Replay.h"
+#include "Cafe/Online/Smash4/Smash4Spectate.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
@@ -634,12 +636,17 @@ namespace Smash4Online::Detail
 	{
 		uint8_t concreteStage = rawStageId;
 		bool wasRandom = false;
+		const auto ssForm = BrawlOnlineCore::StageSetupCurrent();
 		if (concreteStage == 0u)
 		{
 			wasRandom = true;
 			std::lock_guard lk(g_mtx);
 			if (!g_directRandomStagePool.IsInitialized())
-				g_directRandomStagePool.Init(g_activeSetup.matchSeed, {}, Is4xmSssCompactHeader());
+			{
+				std::vector<uint16_t> fallbackPool(ssForm.selectable.begin(), ssForm.selectable.end());
+				g_directRandomStagePool.Init(
+					g_activeSetup.matchSeed, fallbackPool, Is4xmSssCompactHeader(), ssForm.linkedStages);
+			}
 			concreteStage = g_directRandomStagePool.DrawNext();
 		}
 		if (concreteStage == 0u || concreteStage == 0xFFu)
@@ -652,7 +659,6 @@ namespace Smash4Online::Detail
 		bool hostDecidedNow = false;
 		bool hostReadyNow = false;
 		uint8_t pickedBy = 0u;
-		const auto ssForm = BrawlOnlineCore::StageSetupCurrent();
 		const uint8_t effForm = ResolveAnyonePicksStageForm(
 			wasRandom,
 			ssForm.freePickAllStages,
@@ -1329,7 +1335,11 @@ namespace Smash4Online::Detail
 		{
 			std::lock_guard lk(g_mtx);
 			if (!g_directRandomStagePool.IsInitialized())
-				g_directRandomStagePool.Init(g_activeSetup.matchSeed, {}, Is4xmSssCompactHeader());
+			{
+				std::vector<uint16_t> fallbackPool(ss.selectable.begin(), ss.selectable.end());
+				g_directRandomStagePool.Init(
+					g_activeSetup.matchSeed, fallbackPool, Is4xmSssCompactHeader(), ss.linkedStages);
+			}
 			chosenStage = g_directRandomStagePool.DrawNext();
 			if (chosenStage == 0u || chosenStage == 0xFFu)
 				chosenStage = 1u;
@@ -1365,6 +1375,135 @@ namespace Smash4Online::Detail
 			static_cast<unsigned>(stageId), next.selectable.size(), next.decidedStage);
 		if (next.decidedStage != 0xFFFF)
 			FinishOnlineStageStrike(next.decidedStage);
+		return PoyoBridge::GuestHookAction::Return;
+	}
+
+	// Offline Local Random Stage Switch family-weighted selector (USA v304 StageRandom::PickRandomStage
+	// at 0x030197FC): applies active ModRulesetConfig::ranked_linked_stages over live appState Random
+	// Stage Switch masks (Mask A +0xF4 Normal / Mask B +0x104 Omega), honoring all user toggles,
+	// unlocked/DLC state, and player-count limits while skipping online/replay/spectate/custom stages.
+	PoyoBridge::GuestHookAction HookStageRandomPickStage(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+	{
+		if (g_inOnlineStageStrike.load(std::memory_order_acquire) ||
+		    ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode() ||
+		    IsCliReplayModeEnabled() ||
+		    Smash4Spectate::IsActiveMatchPlayback())
+			return PoyoBridge::GuestHookAction::RunOriginal;
+
+		const uint32_t checkMin20 = ctx.gpr[5];
+		if (checkMin20 != 0u)
+			return PoyoBridge::GuestHookAction::RunOriginal;
+
+		{
+			std::lock_guard lk(g_mtx);
+			if (g_onlineCssSession || g_inRoomSessionMode || g_hasActiveHandover)
+				return PoyoBridge::GuestHookAction::RunOriginal;
+		}
+
+		const bool isNormal = (ctx.gpr[3] != 0u);
+		const uint32_t playerCount = ctx.gpr[4];
+		constexpr uint32_t kAppStateVa = 0x10488240u;
+		const uint32_t switchMaskVa = kAppStateVa + (isNormal ? 0xF4u : 0x104u);
+		const uint32_t histMaskVa = kAppStateVa + (isNormal ? 0xA4u : 0xB4u);
+		if (!memory_isAddressRangeAccessible(switchMaskVa, 16u) ||
+		    !memory_isAddressRangeAccessible(histMaskVa, 16u) ||
+		    !memory_isAddressRangeAccessible(0x102F7188u, 4u) ||
+		    !memory_isAddressRangeAccessible(0x1034069Cu, 4u))
+			return PoyoBridge::GuestHookAction::RunOriginal;
+
+		const uint32_t stageDataMgrPtr = ReadBE32(0x102F7188u);
+		const uint32_t stageUnlockMgrPtr = ReadBE32(0x1034069Cu);
+		if (stageDataMgrPtr < 0x10000000u || stageUnlockMgrPtr < 0x10000000u)
+			return PoyoBridge::GuestHookAction::RunOriginal;
+
+		std::array<uint32_t, 4> switchMask{};
+		std::array<uint32_t, 4> histMask{};
+		uint32_t histSwitchOverlap = 0u;
+		for (size_t i = 0u; i < 4u; ++i)
+		{
+			switchMask[i] = ReadBE32(switchMaskVa + static_cast<uint32_t>(i * 4u));
+			histMask[i] = ReadBE32(histMaskVa + static_cast<uint32_t>(i * 4u));
+			histSwitchOverlap |= (switchMask[i] & histMask[i]);
+		}
+
+		const std::vector<uint8_t> switchIds =
+			smash4_online::extract_stage_ids_from_ram_mask(switchMask, smash4_online::kDefaultOfflineMaxStageId);
+		if (switchIds.empty())
+			return PoyoBridge::GuestHookAction::RunOriginal;
+
+		const uint32_t savedR3 = ctx.gpr[3];
+		const uint32_t savedR4 = ctx.gpr[4];
+		const uint32_t savedR5 = ctx.gpr[5];
+		const uint32_t savedR6 = ctx.gpr[6];
+
+		// Keep retail's played-stage history mask non-empty when exhausted so custom-stage
+		// probability computation in StageSelectScene::decideStage (0x0301A598) never sees 0.
+		if (histSwitchOverlap == 0u)
+			(void)PoyoBridge::CallGuest(ctx, 0x02FFB76Cu, kAppStateVa, isNormal ? 1u : 0u);
+
+		std::vector<uint8_t> candidates;
+		candidates.reserve(switchIds.size());
+		for (uint8_t sid : switchIds)
+		{
+			const uint32_t internalId =
+				PoyoBridge::CallGuest(ctx, 0x030A89CCu, stageDataMgrPtr + 4u, static_cast<uint32_t>(sid), 1u) & 0xFFu;
+			if (internalId == 0xFFu)
+				continue;
+			const uint32_t vsValid =
+				PoyoBridge::CallGuest(ctx, 0x0301BA8Cu, internalId, 4u);
+			if (vsValid == 0u)
+				continue;
+			const uint32_t unlocked =
+				PoyoBridge::CallGuest(ctx, 0x02948858u, stageUnlockMgrPtr + 4u, static_cast<uint32_t>(sid));
+			if (unlocked == 0u)
+				continue;
+			const uint32_t maxPlayers =
+				PoyoBridge::CallGuest(ctx, 0x030A9354u, stageDataMgrPtr + 4u, static_cast<uint32_t>(sid), isNormal ? 1u : 0u);
+			if (maxPlayers < playerCount)
+				continue;
+			candidates.push_back(sid);
+		}
+
+		ctx.gpr[3] = savedR3;
+		ctx.gpr[4] = savedR4;
+		ctx.gpr[5] = savedR5;
+		ctx.gpr[6] = savedR6;
+
+		if (candidates.empty())
+			return PoyoBridge::GuestHookAction::RunOriginal;
+
+		std::vector<std::vector<uint8_t>> linkedStages;
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+		{
+			linkedStages = ForGloryOnline::Extensions::GetActiveModRulesetLinkedStages();
+		}
+		else
+#endif
+		if (!Is4xmSssCompactHeader())
+		{
+			linkedStages = { { 1u, 48u }, { 2u, 43u, 31u, 49u } };
+		}
+
+		uint64_t freshSeed = static_cast<uint64_t>(SteadyNowMs()) ^ (isNormal ? 0x4E4F524D414C01ULL : 0x4F4D4547410002ULL);
+		if (memory_isAddressRangeAccessible(0x105759D0u, 16u))
+		{
+			const uint64_t r0 = ReadBE32(0x105759D0u);
+			const uint64_t r1 = ReadBE32(0x105759D4u);
+			const uint64_t r2 = ReadBE32(0x105759D8u);
+			const uint64_t r3 = ReadBE32(0x105759DCu);
+			freshSeed ^= ((r0 << 32u) | r1) ^ ((r2 << 32u) | r3);
+		}
+
+		uint8_t picked = smash4_online::kNoStageId;
+		{
+			std::lock_guard lk(g_mtx);
+			picked = g_offlineRandomStageSelector.draw(isNormal, candidates, linkedStages, freshSeed);
+		}
+		if (picked == 0u || picked == smash4_online::kNoStageId)
+			return PoyoBridge::GuestHookAction::RunOriginal;
+
+		ctx.gpr[3] = static_cast<uint32_t>(picked);
 		return PoyoBridge::GuestHookAction::Return;
 	}
 
@@ -1727,9 +1866,10 @@ namespace Smash4Online::Detail
 			}
 			if (g_sssPendingRandomTrigger.exchange(false, std::memory_order_acq_rel))
 			{
-				const uint8_t curOmega = g_s4ssLocalIsOmega.load(std::memory_order_relaxed);
-				const uint8_t form = (curOmega != 0u && (ss.freePickAllStages || ss.alternateStages)) ? 1u : 0u;
-				SubmitAnyonePicksLocalPick(ctx, sssThis, 0u, form);
+				// START always triggers a legal random stage pick: always request Normal (0u)
+				// so an earlier [X] Omega toggle never forces Omega onto BF/SV/T&C/Lylat, while
+				// ResolveAnyonePicksStageForm still forces Omega (1u) for explicit Omega stages.
+				SubmitAnyonePicksLocalPick(ctx, sssThis, 0u, ResolveStartRandomTriggerRequestedForm());
 				if (!g_inOnlineStageStrike.load(std::memory_order_acquire))
 					return PoyoBridge::GuestHookAction::RunOriginal;
 			}
@@ -2451,6 +2591,13 @@ namespace Smash4Online
 		std::string poolSig = randomPoolSessionKey + (inRoom ? "|room|" : "|direct|") + (is4xm ? "4xm|" : "van|");
 		for (uint16_t sid : randomPoolStages)
 			poolSig += std::to_string(sid) + ",";
+		poolSig += "|lk:";
+		for (const auto& grp : ss.linkedStages)
+		{
+			for (uint8_t sid : grp)
+				poolSig += std::to_string(static_cast<unsigned>(sid)) + ".";
+			poolSig += ";";
+		}
 
 		// Ensure an untouched controller is resolved before locking StageSelectScene
 		// cursor control (e.g. Room Guest who entered via S4CP auto-lock without prior CSS input).
@@ -2500,7 +2647,7 @@ namespace Smash4Online
 			if ((isAnyonePicks || ss.freePickAllStages) &&
 			    (g_directRandomStagePoolKey != poolSig || !g_directRandomStagePool.IsInitialized()))
 			{
-				g_directRandomStagePool.Init(setup.matchSeed, randomPoolStages, is4xm);
+				g_directRandomStagePool.Init(setup.matchSeed, randomPoolStages, is4xm, ss.linkedStages);
 				g_directRandomStagePoolKey = poolSig;
 			}
 			g_activeSetup = setup;

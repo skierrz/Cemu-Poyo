@@ -4033,6 +4033,173 @@ namespace
 			CHECK(jsonWith.find("\"unpausedArm\":") != std::string::npos, "unpausedArm phase present");
 		}
 	}
+
+	static void TestSuite28_WeightedRandomStagePoolsAndStartOmegaLeakFix()
+	{
+		using namespace Smash4Online;
+
+		const std::vector<uint16_t> vanAll = { 1u, 2u, 20u, 29u, 30u, 48u, 43u, 31u, 49u };
+		const std::vector<uint8_t> vanOmegas = { 43u, 31u, 49u };
+		const std::vector<std::vector<uint8_t>> vanLinked = { { 1u, 48u }, { 2u, 43u, 31u, 49u } };
+
+		const std::vector<uint16_t> fxmAll = { 1u, 19u, 22u, 30u, 29u, 3u, 41u, 10u, 21u, 54u };
+		const std::vector<uint8_t> fxmOmegas = { 3u, 41u, 10u };
+		const std::vector<std::vector<uint8_t>> fxmLinked{};
+
+		// 1. SeededRandomStagePool Vanilla 10,000-draw exact-bag uniformity & 0 same-family repeats.
+		{
+			SeededRandomStagePool pool{};
+			pool.Init(0x20260327ULL, vanAll, false, vanLinked);
+			CHECK(pool.BucketCount() == 5u, "Vanilla weighted pool partitions 9 legal stages into 5 family buckets");
+			std::array<uint32_t, 256> counts{};
+			size_t prevFam = smash4_online::kNoStageFamily;
+			uint32_t sameFamRepeats = 0u;
+			for (uint32_t i = 0u; i < 10000u; ++i)
+			{
+				const uint8_t st = pool.DrawNext();
+				const size_t fam = smash4_online::find_stage_family_index(pool.Buckets(), st);
+				CHECK(fam < 5u, "Drawn Vanilla stage maps to one of the 5 family buckets");
+				if (prevFam != smash4_online::kNoStageFamily && fam == prevFam)
+					++sameFamRepeats;
+				prevFam = fam;
+				++counts[st];
+			}
+			CHECK(sameFamRepeats == 0u, "Vanilla weighted pool has zero same-family back-to-back repeats");
+			CHECK(counts[30u] == 2000u && counts[29u] == 2000u && counts[20u] == 2000u,
+				"Vanilla singleton families (SV/T&C/Lylat) hit exact 20% (2000/10000)");
+			CHECK(counts[1u] == 1000u && counts[48u] == 1000u,
+				"Vanilla BF/DL64 family splits exact 20% evenly (1000/1000 each)");
+			CHECK(counts[2u] == 500u && counts[31u] == 500u && counts[43u] == 500u && counts[49u] == 500u,
+				"Vanilla FD/Omega family splits exact 20% evenly (500 each = 5%)");
+		}
+
+		// 2. 4xM 10-stage singleton uniformity (exact 10% each, 0 back-to-back repeats).
+		{
+			SeededRandomStagePool pool{};
+			pool.Init(0x40000001ULL, fxmAll, true, fxmLinked);
+			CHECK(pool.BucketCount() == 10u, "4xM weighted pool has 10 equal singleton buckets");
+			std::array<uint32_t, 256> counts{};
+			uint8_t prev = 0xFFu;
+			uint32_t repeats = 0u;
+			for (uint32_t i = 0u; i < 10000u; ++i)
+			{
+				const uint8_t st = pool.DrawNext();
+				if (st == prev) ++repeats;
+				prev = st;
+				++counts[st];
+			}
+			CHECK(repeats == 0u, "4xM pool has zero back-to-back repeats");
+			for (uint16_t sid : fxmAll)
+				CHECK(counts[static_cast<uint8_t>(sid)] == 1000u, "4xM singleton stage hits exact 10% (1000/10000)");
+		}
+
+		// 3. Custom room subset filtering (drop Omega Wily -> 20% FD family @ 6.67% each; drop BF family -> 25% each).
+		{
+			const std::vector<uint16_t> noWily = { 1u, 2u, 20u, 29u, 30u, 48u, 31u, 49u };
+			SeededRandomStagePool pool{};
+			pool.Init(0x77771111ULL, noWily, false, vanLinked);
+			CHECK(pool.BucketCount() == 5u, "Disabling Omega Wily keeps 5 families");
+			std::array<uint32_t, 256> counts{};
+			for (uint32_t i = 0u; i < 15000u; ++i)
+				++counts[pool.DrawNext()];
+			CHECK(counts[43u] == 0u, "Disabled Omega Wily is never drawn");
+			CHECK(counts[2u] == 1000u && counts[31u] == 1000u && counts[49u] == 1000u,
+				"Remaining 3 FD variants share exact 20% family weight (1000/15000 = 6.67% each)");
+
+			const std::vector<uint16_t> noBf = { 2u, 20u, 29u, 30u, 43u, 31u, 49u };
+			pool.Init(0x77772222ULL, noBf, false, vanLinked);
+			CHECK(pool.BucketCount() == 4u, "Disabling entire BF family drops empty bucket cleanly (4 families)");
+			counts.fill(0u);
+			for (uint32_t i = 0u; i < 10000u; ++i)
+				++counts[pool.DrawNext()];
+			CHECK(counts[1u] == 0u && counts[48u] == 0u, "Disabled BF family never drawn");
+			CHECK(counts[20u] == 2500u && counts[29u] == 2500u && counts[30u] == 2500u,
+				"Remaining 4 families get exact 25% each");
+		}
+
+		// 4. Regression test for [X] Omega toggle leak on START:
+		//    START shortcut MUST always request form=0 so Normal legal stages launch Normal (0u)
+		//    even if [X] Omega was toggled ON earlier, while explicit Omega stages still launch Omega (1u).
+		{
+			CHECK(ResolveStartRandomTriggerRequestedForm() == 0u,
+				"START random shortcut always requests Normal form (0u)");
+			for (uint8_t normStage : { uint8_t(1u), uint8_t(2u), uint8_t(20u), uint8_t(29u), uint8_t(30u), uint8_t(48u) })
+			{
+				CHECK(ResolveOnlineRandomPickStageForm(true, true, true, vanOmegas, normStage, /*liveOmegaToggle=*/1u) == 0u,
+					"START with [X] Omega ON never leaks Omega onto Vanilla Normal legal stage");
+				CHECK(ResolveOnlineRandomPickStageForm(true, false, true, vanOmegas, normStage, /*liveOmegaToggle=*/1u) == 0u,
+					"Room START with [X] Omega ON never leaks Omega onto Normal stage");
+			}
+			for (uint8_t omStage : vanOmegas)
+			{
+				CHECK(ResolveOnlineRandomPickStageForm(true, true, true, vanOmegas, omStage, /*liveOmegaToggle=*/0u) == 1u,
+					"START drawing Vanilla explicit Omega stage launches Omega (1u)");
+				CHECK(ResolveOnlineRandomPickStageForm(true, true, true, vanOmegas, omStage, /*liveOmegaToggle=*/1u) == 1u,
+					"START with [X] ON drawing Vanilla explicit Omega stage launches Omega (1u)");
+			}
+			for (uint8_t norm4xm : { uint8_t(1u), uint8_t(19u), uint8_t(22u), uint8_t(30u), uint8_t(29u), uint8_t(21u), uint8_t(54u) })
+			{
+				CHECK(ResolveOnlineRandomPickStageForm(true, true, true, fxmOmegas, norm4xm, /*liveOmegaToggle=*/1u) == 0u,
+					"4xM START with [X] Omega ON never leaks Omega onto Normal stage");
+			}
+			for (uint8_t om4xm : fxmOmegas)
+			{
+				CHECK(ResolveOnlineRandomPickStageForm(true, true, true, fxmOmegas, om4xm, /*liveOmegaToggle=*/0u) == 1u,
+					"4xM START drawing explicit Omega stage launches Omega (1u)");
+			}
+			// Clicking ? Random tile explicitly while [X] Omega is ON in freePickAllStages honors Omega (1u).
+			CHECK(ResolveOnlineRandomPickStageForm(false, true, true, vanOmegas, 1u, /*liveOmegaToggle=*/1u) == 1u,
+				"Explicit Omega ? Random tile click in freePickAllStages honors Omega (1u)");
+			CHECK(ResolveOnlineRandomPickStageForm(false, true, true, vanOmegas, 1u, /*liveOmegaToggle=*/0u) == 0u,
+				"Normal ? Random tile click on BF resolves Normal (0u)");
+			CHECK(ResolveOnlineRandomPickStageForm(false, true, true, vanOmegas, 43u, /*liveOmegaToggle=*/0u) == 1u,
+				"Normal ? Random tile click drawing Omega Wily resolves Omega (1u)");
+		}
+
+		// 5. Unranked Game 1 + Rematch + Room stageChoice=random determinism & zero FD->Wily repeats.
+		{
+			const auto vanBuckets = smash4_online::build_stage_family_buckets_u16(vanAll, vanLinked);
+			uint8_t prev = 2u; // Start on FD
+			for (uint32_t g = 1u; g <= 500u; ++g)
+			{
+				uint8_t stA = 1u, stB = 1u;
+				uint64_t seedA = 0u, seedB = 0u;
+				ComputeRematchStageAndSeed(0xABCD1234567890EFULL, g, vanAll, prev, stA, seedA, vanLinked);
+				ComputeRematchStageAndSeed(0xABCD1234567890EFULL, g, vanAll, prev, stB, seedB, vanLinked);
+				CHECK(stA == stB && seedA == seedB, "Rematch weighted stage & seed are cross-peer deterministic");
+				const size_t pf = smash4_online::find_stage_family_index(vanBuckets, prev);
+				const size_t nf = smash4_online::find_stage_family_index(vanBuckets, stA);
+				CHECK(pf != nf, "Unranked rematch never repeats same family (e.g. FD -> Omega Wily impossible)");
+				prev = stA;
+			}
+
+			// Room stageChoice=random bag sequence across hostRoomSeq 1..25.
+			size_t prevRoomFam = smash4_online::kNoStageFamily;
+			for (uint32_t seq = 1u; seq <= 25u; ++seq)
+			{
+				const uint8_t hostSt = SelectRoomRandomBagStage(vanAll, vanLinked, 0x9876543210ULL, seq);
+				const uint8_t guestSt = SelectRoomRandomBagStage(vanAll, vanLinked, 0x9876543210ULL, seq);
+				CHECK(hostSt == guestSt, "Room random bag stage matches identically between Host and Guest");
+				const size_t fam = smash4_online::find_stage_family_index(vanBuckets, hostSt);
+				if (prevRoomFam != smash4_online::kNoStageFamily)
+					CHECK(fam != prevRoomFam, "Room random bag never repeats same family back-to-back");
+				prevRoomFam = fam;
+			}
+		}
+
+		// 6. Offline Random Stage Switch family-weighting & live user toggle respect.
+		{
+			const std::vector<uint8_t> vanMaskAIds = { 1u, 2u, 20u, 29u, 30u, 48u };
+			smash4_online::OfflineWeightedRandomStageSelector offline{};
+			std::array<uint32_t, 256> counts{};
+			for (uint32_t i = 0u; i < 1000u; ++i)
+				++counts[offline.draw(true, vanMaskAIds, vanLinked, 0x55443322ULL)];
+			CHECK(counts[1u] == 100u && counts[48u] == 100u,
+				"Offline Vanilla Normal Random weights BF+DL64 at 10% each (20% family)");
+			CHECK(counts[2u] == 200u && counts[20u] == 200u && counts[29u] == 200u && counts[30u] == 200u,
+				"Offline Vanilla Normal Random weights FD/Lylat/T&C/SV at 20% each");
+		}
+	}
 } // namespace
 
 int main()
@@ -4064,12 +4231,13 @@ int main()
 	TestSuite25_V0325PlaybackColdBootAndS4efStocks();
 	TestSuite26_Unified4xmThreeModeGcTriggerPolicy();
 	TestSuite27_AcPreFrame0PrngWindowAndOnlineLanguagePin();
+	TestSuite28_WeightedRandomStagePoolsAndStartOmegaLeakFix();
 
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "zerobleed_and_4xm_regression_test FAILED (%d failures)\n", g_failures);
 		return 1;
 	}
-	std::printf("zerobleed_and_4xm_regression_test PASSED (27/27 suites)\n");
+	std::printf("zerobleed_and_4xm_regression_test PASSED (28/28 suites)\n");
 	return 0;
 }

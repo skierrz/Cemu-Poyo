@@ -127,6 +127,7 @@ namespace Smash4Online::Addresses
 		{ 0x02244A44u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }, "StageSelectScene::onCancel", false },
 		{ 0x02244CE0u, { 0x9421FD78u, 0xBFA1027Cu, 0x7C0802A6u, 0x7C7F1B78u }, "StageSelectScene::checkBackOrRules", false },
 		{ 0x022455B0u, { 0x9421FFB8u, 0x7C0802A6u, 0xBFA1003Cu, 0x7C7F1B78u }, "StageSelectScene::ChangePage", false },
+		{ 0x030197FCu, { 0x9421FEF8u, 0xBDC100C0u, 0x7C0802A6u, 0x7C7C1B78u }, "StageRandom::PickRandomStage", false },
 		{ 0x030A9354u, { 0x280400C7u, 0x81430000u, 0x3920FFFFu, 0x40810040u }, "StageParamMgr::getMaxPlayers", false },
 		{ 0x02895AB4u, { 0x8063003Cu, 0x2C030000u, 0x4D820020u, 0x4BFFFF98u }, "LumenSetTextUtf16_BySlot", false },
 		{ 0x02896360u, { 0x8063003Cu, 0x2C030000u, 0x4D820020u, 0x4BFFFFACu }, "LumenSetTextByLabel_BySlot", false },
@@ -262,6 +263,7 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaMeleeLocalSeqSceneName = 0x100CCB20u;
 	constexpr uint32_t kVaStageSelectSceneName = 0x10020CB0u;
 	constexpr uint32_t kVaStageSelectChangePage = 0x022455B0u;
+	constexpr uint32_t kVaStageRandomPickStage = 0x030197FCu;
 	constexpr uint32_t kVaMenuCommonMgrPtr = 0x102F900Cu;
 	constexpr uint32_t kVaMenuCommonSwitchMode = 0x0309BC84u;
 	constexpr uint32_t kVaMenuCommonLoadSync = 0x0309BFACu;

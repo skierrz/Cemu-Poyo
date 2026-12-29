@@ -960,6 +960,7 @@ namespace Smash4Online::Detail
 	extern TurnBasedSssDecidedAckState g_sssTurnDecidedAck;
 	extern SeededRandomStagePool g_directRandomStagePool;
 	extern std::string g_directRandomStagePoolKey;
+	extern smash4_online::OfflineWeightedRandomStageSelector g_offlineRandomStageSelector;
 	extern uint32_t g_s4ssFrameTick;
 
 	extern std::mutex g_msbtMtx;
@@ -1226,6 +1227,7 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookStageParamGetMaxPlayers(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookStageSelectCanSelect(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookStageSelectDecideStage(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
+	PoyoBridge::GuestHookAction HookStageRandomPickStage(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookStageSelectBlockCancel(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookStageSelectUpdate(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 

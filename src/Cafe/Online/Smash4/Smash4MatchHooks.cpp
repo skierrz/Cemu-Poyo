@@ -3103,6 +3103,8 @@ namespace Smash4Online
 			g_hasSssChangePage = true;
 		if (PoyoBridge::VerifyGuestSig4(0x02245B18u, { 0x9421FF30u, 0xBE210084u, 0xDBE100C0u, 0x13FFFCA0u }))
 			PoyoBridge::RegisterGuestHook(0x02245B18u, &HookStageSelectDecideStage, nullptr, false);
+		if (PoyoBridge::VerifyGuestSig4(kVaStageRandomPickStage, { 0x9421FEF8u, 0xBDC100C0u, 0x7C0802A6u, 0x7C7C1B78u }))
+			PoyoBridge::RegisterGuestHook(kVaStageRandomPickStage, &HookStageRandomPickStage, nullptr, false);
 		if (PoyoBridge::VerifyGuestSig4(0x02245840u, { 0x9421FFE8u, 0xBF810008u, 0x7C0802A6u, 0x7CBF2B78u }))
 			PoyoBridge::RegisterGuestHook(0x02245840u, &HookStageSelectCanSelect, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(0x02244A44u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }))

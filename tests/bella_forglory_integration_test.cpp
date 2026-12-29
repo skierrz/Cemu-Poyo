@@ -16875,6 +16875,136 @@ namespace
 
 		std::printf("  [PASS] Suite 71: 0.3.26 Live CSS Mii Specials State Machine, Trap 1+2 Fixes, S4SK & Pill Bounds\n");
 	}
+
+	static void TestV0327WeightedRandomStagePoolsAndCrossPeerDeterminism()
+	{
+		ForGloryOnline::CoreBackend::ResetOfficialRulesetsToDefaultForTest();
+
+		// 1. Official Vanilla Unranked ruleset: Game 1 rolls all 9 legal stages with exact 20% family weights
+		//    (chi-square verified across 10,000 seeds), explicit Omega forms on 43/31/49, and zero
+		//    same-family back-to-back rematches (never FD -> Omega Wily or BF -> DL64).
+		{
+			const auto vanUnr = ForGloryOnline::CoreBackend::GetOfficialModeRuleset(
+				"vanilla", smash4_online::OfficialPlayMode::kUnranked1v1);
+			BFG_CHECK(vanUnr.ruleset.linked_stages.size() == 2u);
+			std::vector<uint16_t> vanStages;
+			for (uint8_t s : vanUnr.ruleset.starters) vanStages.push_back(s);
+			for (uint8_t c : vanUnr.ruleset.counterpicks)
+				if (std::find(vanStages.begin(), vanStages.end(), c) == vanStages.end()) vanStages.push_back(c);
+			for (uint8_t om : vanUnr.ruleset.omega_stages)
+				if (std::find(vanStages.begin(), vanStages.end(), om) == vanStages.end()) vanStages.push_back(om);
+			BFG_CHECK(vanStages.size() == 9u);
+
+			const auto vanBuckets = smash4_online::build_stage_family_buckets_u16(vanStages, vanUnr.ruleset.linked_stages);
+			BFG_CHECK(vanBuckets.size() == 5u);
+
+			std::array<uint32_t, 5> famCounts{};
+			std::array<uint32_t, 256> stCounts{};
+			for (uint32_t s = 1u; s <= 10000u; ++s)
+			{
+				const uint64_t seed = 0x3000000000000000ULL + static_cast<uint64_t>(s) * 0x9E3779B97F4A7C15ULL;
+				const uint8_t stA = Smash4Online::SelectDeterministicWeightedStage(
+					vanStages, vanUnr.ruleset.linked_stages, seed, 0u, 0xFFu);
+				const uint8_t stB = Smash4Online::SelectDeterministicWeightedStage(
+					vanStages, vanUnr.ruleset.linked_stages, seed, 0u, 0xFFu);
+				BFG_CHECK(stA == stB);
+				const uint8_t form = Smash4Online::ResolveRematchStageForm(stA, vanUnr.ruleset.omega_stages);
+				const bool isOm = (stA == 43u || stA == 31u || stA == 49u);
+				BFG_CHECK(form == (isOm ? 1u : 0u));
+				const size_t fam = smash4_online::find_stage_family_index(vanBuckets, stA);
+				BFG_CHECK(fam < 5u);
+				++famCounts[fam];
+				++stCounts[stA];
+			}
+			double chi2 = 0.0;
+			for (size_t f = 0u; f < 5u; ++f)
+			{
+				const double d = static_cast<double>(famCounts[f]) - 2000.0;
+				chi2 += (d * d) / 2000.0;
+			}
+			BFG_CHECK(chi2 < 18.47);
+			// Game 1 can now draw DL64 (48) at ~10% and Omega Wily/Palutena/Suzaku at ~5% each!
+			BFG_CHECK(stCounts[48u] >= 850u && stCounts[48u] <= 1150u);
+			BFG_CHECK(stCounts[43u] >= 400u && stCounts[31u] >= 400u && stCounts[49u] >= 400u);
+
+			// Unranked Game 2+ rematches: zero same-family transitions across 1,000 consecutive rematches.
+			uint8_t prev = 2u; // FD
+			for (uint32_t g = 1u; g <= 1000u; ++g)
+			{
+				uint8_t nextA = 1u, nextB = 1u;
+				uint64_t seedA = 0u, seedB = 0u;
+				Smash4Online::ComputeRematchStageAndSeed(
+					0xCAFEBABE12345678ULL, g, vanStages, prev, nextA, seedA, vanUnr.ruleset.linked_stages);
+				Smash4Online::ComputeRematchStageAndSeed(
+					0xCAFEBABE12345678ULL, g, vanStages, prev, nextB, seedB, vanUnr.ruleset.linked_stages);
+				BFG_CHECK(nextA == nextB && seedA == seedB);
+				BFG_CHECK(smash4_online::find_stage_family_index(vanBuckets, nextA) !=
+				          smash4_online::find_stage_family_index(vanBuckets, prev));
+				prev = nextA;
+			}
+		}
+
+		// 2. Official 4xM 1.8.2 Unranked ruleset: empty linked_stages -> 10 equal 10% singletons
+		//    on Game 1 + Rematches with Omega form on {3, 41, 10}.
+		{
+			const auto fxUnr = ForGloryOnline::CoreBackend::GetOfficialModeRuleset(
+				"4xm", smash4_online::OfficialPlayMode::kUnranked1v1);
+			BFG_CHECK(fxUnr.ruleset.linked_stages.empty());
+			std::vector<uint16_t> fxStages;
+			for (uint8_t s : fxUnr.ruleset.starters) fxStages.push_back(s);
+			for (uint8_t c : fxUnr.ruleset.counterpicks)
+				if (std::find(fxStages.begin(), fxStages.end(), c) == fxStages.end()) fxStages.push_back(c);
+			BFG_CHECK(fxStages.size() == 10u);
+
+			std::array<uint32_t, 256> counts{};
+			for (uint32_t s = 1u; s <= 10000u; ++s)
+			{
+				const uint64_t seed = 0x4000000000000000ULL + static_cast<uint64_t>(s) * 0xBF58476D1CE4E5B9ULL;
+				const uint8_t st = Smash4Online::SelectDeterministicWeightedStage(
+					fxStages, fxUnr.ruleset.linked_stages, seed, 0u, 0xFFu);
+				const uint8_t form = Smash4Online::ResolveRematchStageForm(st, fxUnr.ruleset.omega_stages);
+				const bool isOm = (st == 3u || st == 41u || st == 10u);
+				BFG_CHECK(form == (isOm ? 1u : 0u));
+				++counts[st];
+			}
+			double chi2 = 0.0;
+			for (uint16_t sid : fxStages)
+			{
+				const double d = static_cast<double>(counts[static_cast<uint8_t>(sid)]) - 1000.0;
+				chi2 += (d * d) / 1000.0;
+			}
+			BFG_CHECK(chi2 < 27.88);
+		}
+
+		// 3. MatchHandover carries linkedStages + Room stageChoice=random bag parity + START [X] fix.
+		{
+			BrawlOnlineCore::MatchHandover ho{};
+			ho.linkedStages = { { 1u, 48u }, { 2u, 43u, 31u, 49u } };
+			ho.omegaStages = { 43u, 31u, 49u };
+			ho.stages = { 1u, 2u, 20u, 29u, 30u, 48u, 43u, 31u, 49u };
+			BFG_CHECK(ho.linkedStages.size() == 2u);
+
+			const auto buckets = smash4_online::build_stage_family_buckets_u16(ho.stages, ho.linkedStages);
+			size_t prevFam = smash4_online::kNoStageFamily;
+			for (uint32_t seq = 1u; seq <= 50u; ++seq)
+			{
+				const uint8_t stHost = Smash4Online::SelectRoomRandomBagStage(ho.stages, ho.linkedStages, 0x13579BDFULL, seq);
+				const uint8_t stGuest = Smash4Online::SelectRoomRandomBagStage(ho.stages, ho.linkedStages, 0x13579BDFULL, seq);
+				BFG_CHECK(stHost == stGuest);
+				const size_t fam = smash4_online::find_stage_family_index(buckets, stHost);
+				BFG_CHECK(fam < 5u);
+				if (prevFam != smash4_online::kNoStageFamily)
+					BFG_CHECK(fam != prevFam);
+				prevFam = fam;
+			}
+
+			// START shortcut never leaks [X] Omega onto Normal legal stages.
+			BFG_CHECK(Smash4Online::ResolveOnlineRandomPickStageForm(true, true, true, ho.omegaStages, 30u, 1u) == 0u);
+			BFG_CHECK(Smash4Online::ResolveOnlineRandomPickStageForm(true, true, true, ho.omegaStages, 49u, 0u) == 1u);
+		}
+
+		std::printf("  [PASS] Suite 72: 0.3.27 Mod-Agnostic Family-Weighted Random Stage Pools & START [X] Fix\n");
+	}
 } // namespace
 
 int main()
@@ -17091,10 +17221,13 @@ int main()
 		std::printf("[70/71] TestV0325Sm4RepV3DoublesS4sdS4efAndReplayDir...\n");
 		std::fflush(stdout);
 		TestV0325Sm4RepV3DoublesS4sdS4efAndReplayDir();
-		std::printf("[71/71] TestV0326LiveCssMiiSpecialsAndTraps...\n");
+		std::printf("[71/72] TestV0326LiveCssMiiSpecialsAndTraps...\n");
 		std::fflush(stdout);
 		TestV0326LiveCssMiiSpecialsAndTraps();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 71 SUITES PASSED\n");
+		std::printf("[72/72] TestV0327WeightedRandomStagePoolsAndCrossPeerDeterminism...\n");
+		std::fflush(stdout);
+		TestV0327WeightedRandomStagePoolsAndCrossPeerDeterminism();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 72 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

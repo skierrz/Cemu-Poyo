@@ -11,6 +11,7 @@
 #include "Cafe/Online/Smash4/Smash4CssChromePlan.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "input/api/GameCube/GCPadStatus.h"
+#include "smash4_online/weighted_random_stage_pool.h"
 
 #include <algorithm>
 #include <array>
@@ -1095,12 +1096,14 @@ namespace Smash4Online
 		}
 	};
 
-	inline void ComputeRematchStageAndSeed(uint64_t baseSeed,
-	                                       uint32_t rematchIndex,
-	                                       const std::vector<uint16_t>& stages,
-	                                       uint8_t prevStageId,
-	                                       uint8_t& outStageId,
-	                                       uint64_t& outSeed) noexcept
+	inline void ComputeRematchStageAndSeed(
+		uint64_t baseSeed,
+		uint32_t rematchIndex,
+		const std::vector<uint16_t>& stages,
+		uint8_t prevStageId,
+		uint8_t& outStageId,
+		uint64_t& outSeed,
+		const std::vector<std::vector<uint8_t>>& linkedStages = {}) noexcept
 	{
 		uint64_t s = baseSeed ^ (static_cast<uint64_t>(rematchIndex) * 0x9E3779B97F4A7C15ULL);
 		s ^= (s >> 30);
@@ -1117,22 +1120,15 @@ namespace Smash4Online
 			pool.reserve(stages.size());
 			for (uint16_t st : stages)
 			{
-				if (st > 0u && st <= 255u)
+				if (st > 0u && st < 0xFFu)
 					pool.push_back(static_cast<uint8_t>(st));
 			}
 		}
 		if (pool.empty())
 			pool.assign(std::begin(kDefaultStages), std::end(kDefaultStages));
 
-		std::vector<uint8_t> nonRepeat;
-		nonRepeat.reserve(pool.size());
-		for (uint8_t st : pool)
-		{
-			if (st != prevStageId)
-				nonRepeat.push_back(st);
-		}
-		const auto& pickFrom = nonRepeat.empty() ? pool : nonRepeat;
-		outStageId = pickFrom[static_cast<size_t>(outSeed % pickFrom.size())];
+		outStageId = smash4_online::draw_weighted_stage_deterministic(
+			baseSeed, rematchIndex, pool, linkedStages, prevStageId);
 	}
 
 	inline constexpr uint64_t kAbortReturnFallbackDeadlineFrames = 180u;
@@ -3130,6 +3126,32 @@ namespace Smash4Online
 			? MixMatchSeedWithGameCounter(matchSeed, gameCounter)
 			: matchSeed;
 		return valid[static_cast<size_t>(effectiveSeed % static_cast<uint64_t>(count))];
+	}
+
+	// Family-weighted deterministic stage draw for Unranked Game 1 and fallback random launches.
+	inline uint8_t SelectDeterministicWeightedStage(
+		const std::vector<uint16_t>& stages,
+		const std::vector<std::vector<uint8_t>>& linkedStages,
+		uint64_t baseSeed,
+		uint32_t gameIndex = 0u,
+		uint8_t prevStageId = 0xFFu) noexcept
+	{
+		return smash4_online::draw_weighted_stage_deterministic_u16(
+			baseSeed, gameIndex, stages, linkedStages, prevStageId);
+	}
+
+	// Family-weighted shuffle-bag sequence draw for Room stageChoice="random" keyed on
+	// (baseSeed, roomMatchSeq) so Host and Guest always agree identically across sequential games
+	// with zero back-to-back same-family repeats.
+	inline uint8_t SelectRoomRandomBagStage(
+		const std::vector<uint16_t>& stages,
+		const std::vector<std::vector<uint8_t>>& linkedStages,
+		uint64_t baseSeed,
+		uint32_t roomMatchSeq) noexcept
+	{
+		const uint32_t drawIdx = (roomMatchSeq > 0u) ? (roomMatchSeq - 1u) : 0u;
+		return smash4_online::draw_weighted_stage_from_bag_index_u16(
+			baseSeed, drawIdx, stages, linkedStages);
 	}
 
 	// Codepoint-safe UTF-8 truncator so multi-byte Japanese/Unicode player names are never
@@ -7433,25 +7455,25 @@ namespace Smash4Online
 		return true;
 	}
 
-	// Deterministic non-repeating shuffle-bag random stage pool (Direct 1v1 START / Random tile).
+	// Deterministic two-level linkedStages family-weighted shuffle-bag random stage pool
+	// (Direct 1v1 START / ? Random tile / Room SSS Random), delegating to shared
+	// smash4_online::WeightedRandomStagePool.
 	struct SeededRandomStagePool
 	{
 		uint64_t seed = 0u;
-		uint32_t generation = 0u;
 		std::vector<uint8_t> basePool;
-		std::vector<uint8_t> bag;
-		size_t cursor = 0u;
 		uint8_t lastDrawn = 0xFFu;
+		smash4_online::WeightedRandomStagePool pool_{};
 
 		static uint64_t NextSplitMix64(uint64_t& x) noexcept
 		{
-			uint64_t z = (x += 0x9E3779B97F4A7C15ULL);
-			z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
-			z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
-			return z ^ (z >> 31u);
+			return smash4_online::splitmix64_next(x);
 		}
 
-		void Init(uint64_t seedIn, const std::vector<uint16_t>& activeStages, bool is4xm)
+		void Init(uint64_t seedIn,
+		          const std::vector<uint16_t>& activeStages,
+		          bool is4xm,
+		          const std::vector<std::vector<uint8_t>>& linkedStages = {})
 		{
 			basePool.clear();
 			for (uint16_t sid : activeStages)
@@ -7462,50 +7484,36 @@ namespace Smash4Online
 				if (std::find(basePool.begin(), basePool.end(), b) == basePool.end())
 					basePool.push_back(b);
 			}
+			std::vector<std::vector<uint8_t>> effectiveLinked = linkedStages;
 			if (basePool.empty())
 			{
 				if (is4xm)
-					basePool = { 1u, 19u, 22u, 30u, 29u, 3u, 41u, 10u, 21u, 54u };
-				else
-					basePool = { 1u, 2u, 20u, 29u, 30u, 48u };
-			}
-			seed = (seedIn != 0u) ? seedIn : 0x534D345355533330ULL;
-			generation = 0u;
-			cursor = 0u;
-			lastDrawn = 0xFFu;
-			bag.clear();
-			RefillBag();
-		}
-
-		bool IsInitialized() const noexcept { return !basePool.empty(); }
-
-		void RefillBag()
-		{
-			bag = basePool;
-			uint64_t st = seed ^ (static_cast<uint64_t>(generation) * 0x9E3779B97F4A7C15ULL);
-			if (bag.size() > 1u)
-			{
-				for (size_t i = bag.size() - 1u; i > 0u; --i)
 				{
-					const size_t j = static_cast<size_t>(NextSplitMix64(st) % static_cast<uint64_t>(i + 1u));
-					std::swap(bag[i], bag[j]);
+					basePool = { 1u, 19u, 22u, 30u, 29u, 3u, 41u, 10u, 21u, 54u };
 				}
-				if (lastDrawn != 0xFFu && bag[0] == lastDrawn)
-					std::swap(bag[0], bag[1]);
+				else
+				{
+					basePool = { 1u, 2u, 20u, 29u, 30u, 48u };
+					if (effectiveLinked.empty())
+						effectiveLinked = { { 1u, 48u }, { 2u, 43u, 31u, 49u } };
+				}
 			}
-			++generation;
-			cursor = 0u;
+			seed = (seedIn != 0u) ? seedIn : smash4_online::kDefaultWeightedStageSeed;
+			lastDrawn = 0xFFu;
+			pool_.init(seed, basePool, effectiveLinked);
 		}
+
+		bool IsInitialized() const noexcept { return pool_.is_initialized(); }
+		size_t BucketCount() const noexcept { return pool_.bucket_count(); }
+		const std::vector<smash4_online::StageFamilyBucket>& Buckets() const noexcept { return pool_.buckets(); }
+		size_t LastFamilyIndex() const noexcept { return pool_.last_family_index(); }
 
 		uint8_t DrawNext()
 		{
-			if (basePool.empty())
+			if (!pool_.is_initialized())
 				Init(seed, {}, false);
-			if (bag.empty() || cursor >= bag.size())
-				RefillBag();
-			const uint8_t picked = bag[cursor++];
-			lastDrawn = picked;
-			return picked;
+			lastDrawn = pool_.draw_next();
+			return lastDrawn;
 		}
 	};
 
@@ -8293,6 +8301,29 @@ namespace Smash4Online
 			return 1u;
 		return ResolveDecidedStageForm(
 			freePickAllStages, alternateStages, explicitOmegaStages, concreteStageId, requestedForm);
+	}
+
+	// START shortcut on StageSelectScene always triggers a legal random pick (requestedForm = 0u):
+	// prevents an earlier [X] Omega toggle from leaking Omega onto Normal legal stages while
+	// ResolveAnyonePicksStageForm still forces Omega (1u) for explicit Omega stages.
+	inline constexpr uint8_t ResolveStartRandomTriggerRequestedForm() noexcept
+	{
+		return 0u;
+	}
+
+	inline uint8_t ResolveOnlineRandomPickStageForm(
+		bool isStartShortcut,
+		bool freePickAllStages,
+		bool alternateStages,
+		const std::vector<uint8_t>& explicitOmegaStages,
+		uint8_t concreteStageId,
+		uint8_t liveOmegaToggle) noexcept
+	{
+		const uint8_t reqForm = isStartShortcut
+			? ResolveStartRandomTriggerRequestedForm()
+			: ((liveOmegaToggle != 0u) ? 1u : 0u);
+		return ResolveAnyonePicksStageForm(
+			/*wasRandom=*/true, freePickAllStages, alternateStages, explicitOmegaStages, concreteStageId, reqForm);
 	}
 
 	// Resolves whether an S4SS stage action targets an Omega stage form without letting
