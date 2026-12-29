@@ -789,6 +789,46 @@ namespace Smash4Online
 			match_result_committed = true;
 		}
 
+		// Telemetry freeze/pause decision on MeleeScene::onEnterResult after calling
+		// on_enter_result() and CommitConfirmedMatchResultIfReadyLocked().
+		// - Committed match end -> permanently freeze combat telemetry.
+		// - Unconfirmed speculative result entry (!is_resimulating && result_entered && !committed)
+		//   -> pause non-destructively so rollback past a speculative KO cleanly resumes tracking.
+		enum class TelemetryAction : uint8_t
+		{
+			kNone = 0,
+			kPauseSpeculative = 1,
+			kResumeAfterRollback = 2,
+			kCommitFreeze = 3,
+		};
+
+		constexpr TelemetryAction resolve_on_enter_result_telemetry_action(bool is_resimulating) const noexcept
+		{
+			if (is_resimulating)
+				return TelemetryAction::kNone;
+			if (match_result_committed)
+				return TelemetryAction::kCommitFreeze;
+			if (result_entered)
+				return TelemetryAction::kPauseSpeculative;
+			return TelemetryAction::kNone;
+		}
+
+		// Telemetry resume decision after on_rollback_restore() runs.
+		// Never un-freezes an already-committed match result; cleanly resumes combat telemetry
+		// when a speculative KO/result entry is canceled by rollback rewind.
+		constexpr TelemetryAction resolve_post_rollback_restore_telemetry_action(
+			bool had_candidate_before_restore,
+			bool had_result_entered_before_restore) const noexcept
+		{
+			if (match_result_committed)
+				return TelemetryAction::kNone;
+			const bool canceled_candidate = had_candidate_before_restore && !match_end_candidate_seen;
+			const bool canceled_result = had_result_entered_before_restore && !result_entered;
+			if (!result_entered && (canceled_result || canceled_candidate))
+				return TelemetryAction::kResumeAfterRollback;
+			return TelemetryAction::kNone;
+		}
+
 		static constexpr bool is_auto_skip_ready(uint32_t post_detach_ticks,
 		                                         bool wipe_still_pending,
 		                                         bool wipe_started_flag,

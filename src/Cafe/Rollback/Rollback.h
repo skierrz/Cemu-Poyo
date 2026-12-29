@@ -208,6 +208,9 @@ namespace Rollback
 	NetHudMetrics GetNetHudMetrics();
 	bool HasPeerDisconnected();
 	void ResetMatchPerfTelemetry() noexcept;
+	void SetMatchPerfSpeculativePaused(bool paused) noexcept;
+	bool IsMatchPerfArmed() noexcept;
+	bool IsMatchPerfSpeculativePaused() noexcept;
 	MatchPerfTelemetry SnapshotAndResetMatchPerfTelemetry() noexcept;
 	bool GetLastMatchPerfTelemetry(MatchPerfTelemetry& out) noexcept;
 	bool IsParallelCore2AudioActive() noexcept;

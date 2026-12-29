@@ -344,6 +344,96 @@ namespace
 		VulkanRenderer_ResetMatchStats();
 	}
 
+	void TestSpeculativeKoRollbackRewindKeepsCombatTelemetryArmed()
+	{
+		VulkanRenderer_ResetMatchStats();
+		VulkanShaderObs::SetInMatchCombatWindow(
+			VulkanShaderObs::ComputeInMatchCombatWindow(
+				true, true, 600u, false,
+				VulkanShaderObs::IsMatchResultEntered() || VulkanShaderObs::IsSpeculativeResultPaused()));
+		CHECK(VulkanShaderObs::IsInMatchCombatWindow());
+		VulkanShaderObs::RecordPipelineCacheMiss(/*isRenderThread=*/true, 7000u);
+
+		Rollback::MatchPerfAccumulator acc;
+		acc.ArmForMatch(/*core2Enabled=*/false);
+		const uint64_t kMs = 1'000'000ull;
+		uint64_t t = 8'000'000'000ull;
+		acc.MarkGuestFrameStart(t);
+		t += 4 * kMs;
+		acc.OnNetFrameCompleted(t, 200'000ull, /*wasResim=*/false, /*burstCont=*/false, t + kMs);
+		const uint64_t f0Wall = t + kMs;
+		t = f0Wall + 11'700'000ull;
+		acc.MarkGuestFrameStart(t);
+		t += 3'900'000ull;
+		acc.OnNetFrameCompleted(t, 200'000ull, /*wasResim=*/false, /*burstCont=*/false, t + 1'100'000ull);
+		CHECK(acc.Snapshot().simSamples == 2u);
+		CHECK(acc.Snapshot().wallSamples == 1u);
+
+		// 1. Unconfirmed speculative KO -> HookOnEnterResult pauses NON-DESTRUCTIVELY:
+		//    g_matchPerfArmed stays true, g_matchResultEntered stays false, and speculative
+		//    Results frames do not pollute combat stats.
+		VulkanShaderObs::SetSpeculativeResultPaused(true);
+		acc.SetSpeculativePaused(true);
+		CHECK(acc.IsArmed());
+		CHECK(acc.IsSpeculativePaused());
+		CHECK(!acc.IsRecordingActive());
+		CHECK(!VulkanShaderObs::IsMatchResultEntered());
+		CHECK(VulkanShaderObs::IsSpeculativeResultPaused());
+		CHECK(!VulkanShaderObs::IsInMatchCombatWindow());
+
+		VulkanShaderObs::RecordPipelineCacheMiss(/*isRenderThread=*/true, 25000u); // speculative Results stall
+		acc.RecordSimSampleUs(99000u);
+		acc.RecordWallSampleUs(99000u);
+		CHECK(acc.Snapshot().simSamples == 2u);
+		CHECK(acc.Snapshot().wallSamples == 1u);
+		CHECK(acc.Snapshot().hitches20ms == 0u);
+
+		// 2. Rollback rewinds past the speculative KO (opponent teched / survived!):
+		//    non-destructive pause clears cleanly and combat tracking resumes with all prior
+		//    samples preserved and zero artificial wall hitch across the paused gap.
+		VulkanShaderObs::SetSpeculativeResultPaused(false);
+		acc.SetSpeculativePaused(false);
+		CHECK(acc.IsArmed());
+		CHECK(!acc.IsSpeculativePaused());
+		CHECK(acc.IsRecordingActive());
+		VulkanShaderObs::SetInMatchCombatWindow(
+			VulkanShaderObs::ComputeInMatchCombatWindow(
+				true, true, 602u, false,
+				VulkanShaderObs::IsMatchResultEntered() || VulkanShaderObs::IsSpeculativeResultPaused()));
+		CHECK(VulkanShaderObs::IsInMatchCombatWindow());
+
+		// Real combat shader stall and frames AFTER rollback rewind MUST be recorded!
+		VulkanShaderObs::RecordPipelineCacheMiss(/*isRenderThread=*/true, 8000u);
+		t += 120 * kMs; // large gap while paused must re-anchor m_lastPresentedWallNs, NOT record a 120ms hitch!
+		acc.MarkGuestFrameStart(t);
+		t += 4 * kMs;
+		acc.OnNetFrameCompleted(t, 200'000ull, /*wasResim=*/false, /*burstCont=*/false, t + kMs);
+		const uint64_t fResumeWall = t + kMs;
+		t = fResumeWall + 11'700'000ull;
+		acc.MarkGuestFrameStart(t);
+		t += 4 * kMs;
+		acc.OnNetFrameCompleted(t, 200'000ull, /*wasResim=*/false, /*burstCont=*/false, t + kMs);
+
+		const auto postRewind = acc.Snapshot();
+		CHECK(postRewind.simSamples == 4u);
+		CHECK(postRewind.wallSamples == 2u);
+		CHECK(postRewind.hitches20ms == 0u);
+
+		// 3. Real confirmed KO commits -> permanently freezes shader/perf tracking.
+		VulkanShaderObs::NotifyMatchResultEntered();
+		acc.Freeze();
+		CHECK(!acc.IsArmed());
+		CHECK(!acc.IsSpeculativePaused());
+		CHECK(VulkanShaderObs::IsMatchResultEntered());
+		CHECK(!VulkanShaderObs::IsSpeculativeResultPaused());
+		VulkanShaderObs::RecordPipelineCacheMiss(/*isRenderThread=*/true, 30000u); // confirmed Results stall
+
+		const VulkanShaderObsStats vkSnap = VulkanRenderer_SnapshotAndResetMatchStats();
+		CHECK(vkSnap.syncCompileStalls == 4u);
+		CHECK(vkSnap.syncCompileStallsInMatch == 2u); // pre-KO combat + post-rewind combat ONLY!
+		VulkanRenderer_ResetMatchStats();
+	}
+
 	void TestHardwareSanitizationPerfModeAndJsonPayload()
 	{
 		using namespace ForGloryOnline::CoreBackend;
@@ -473,6 +563,7 @@ int main()
 	TestShaderSyncStallsInMatchSplitAndReset();
 	TestAccumulatorResetBetweenGame1AndGame2();
 	TestFreezeOnResultEntryBlocksResultsLeak();
+	TestSpeculativeKoRollbackRewindKeepsCombatTelemetryArmed();
 	TestHardwareSanitizationPerfModeAndJsonPayload();
 
 	if (g_failures > 0)

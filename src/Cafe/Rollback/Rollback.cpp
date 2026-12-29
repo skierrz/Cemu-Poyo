@@ -1126,6 +1126,7 @@ namespace Rollback
 		MatchPerfAccumulator g_matchPerf{};
 		MatchPerfTelemetry g_lastMatchPerf{};
 		std::atomic<bool> g_matchPerfArmed{ false };
+		std::atomic<bool> g_matchPerfSpeculativePaused{ false };
 		std::atomic<bool> g_hasLastMatchPerf{ false };
 		std::atomic<bool> g_parallelCore2AudioActive{ false };
 
@@ -2810,6 +2811,7 @@ namespace Rollback
 				g_matchPerf.ArmForMatch(g_parallelCore2AudioActive.load(std::memory_order_acquire));
 				g_lastMatchPerf = MatchPerfTelemetry{};
 				g_hasLastMatchPerf.store(false, std::memory_order_release);
+				g_matchPerfSpeculativePaused.store(false, std::memory_order_release);
 				g_matchPerfArmed.store(true, std::memory_order_release);
 			}
 		}
@@ -3015,14 +3017,38 @@ namespace Rollback
 	{
 		std::lock_guard lk(g_matchPerfMtx);
 		g_matchPerfArmed.store(false, std::memory_order_release);
+		g_matchPerfSpeculativePaused.store(false, std::memory_order_release);
 		g_matchPerf.Reset();
 		g_lastMatchPerf = MatchPerfTelemetry{};
 		g_hasLastMatchPerf.store(false, std::memory_order_release);
 	}
 
+	void SetMatchPerfSpeculativePaused(bool paused) noexcept
+	{
+		std::lock_guard lk(g_matchPerfMtx);
+		if (!g_matchPerfArmed.load(std::memory_order_acquire))
+		{
+			g_matchPerfSpeculativePaused.store(false, std::memory_order_release);
+			return;
+		}
+		g_matchPerfSpeculativePaused.store(paused, std::memory_order_release);
+		g_matchPerf.SetSpeculativePaused(paused);
+	}
+
+	bool IsMatchPerfArmed() noexcept
+	{
+		return g_matchPerfArmed.load(std::memory_order_acquire);
+	}
+
+	bool IsMatchPerfSpeculativePaused() noexcept
+	{
+		return g_matchPerfSpeculativePaused.load(std::memory_order_acquire);
+	}
+
 	MatchPerfTelemetry SnapshotAndResetMatchPerfTelemetry() noexcept
 	{
 		std::lock_guard lk(g_matchPerfMtx);
+		g_matchPerfSpeculativePaused.store(false, std::memory_order_release);
 		if (!g_matchPerfArmed.exchange(false, std::memory_order_acq_rel))
 			return g_lastMatchPerf;
 		g_matchPerf.CancelPendingFrameAndBurst();
@@ -3615,6 +3641,7 @@ namespace Rollback
 				if (!g_resimulating.load(std::memory_order_relaxed))
 					g_lastAllowedAxCycle = vc;
 				if (g_matchPerfArmed.load(std::memory_order_relaxed) &&
+				    !g_matchPerfSpeculativePaused.load(std::memory_order_relaxed) &&
 				    g_sessionRunning.load(std::memory_order_relaxed) &&
 				    g_net.IsConnected() && g_hasActiveNetOp)
 				{
@@ -4402,7 +4429,7 @@ namespace Rollback
 				g_simFrameAtomic.store(g_simFrame, std::memory_order_release);
 				VulkanShaderObs::SetInMatchCombatWindow(VulkanShaderObs::ComputeInMatchCombatWindow(
 					true, true, g_simFrame, OnlinePlugin::ShouldForceSyncPipelineCompile(),
-					VulkanShaderObs::IsMatchResultEntered()));
+					VulkanShaderObs::IsMatchResultEntered() || VulkanShaderObs::IsSpeculativeResultPaused()));
 				// Respect g_activeNetOp.rollingBack so stalled or pre-paid resim-only bursts
 				// never flip g_resimulating=false on the final resimulated frame.
 				const bool stillResim = g_activeNetOp.rollingBack || (g_netOpCursor + 1 < g_netOps.size());
@@ -4495,7 +4522,7 @@ namespace Rollback
 				g_simFrameAtomic.store(g_simFrame, std::memory_order_release);
 				VulkanShaderObs::SetInMatchCombatWindow(VulkanShaderObs::ComputeInMatchCombatWindow(
 					true, true, g_simFrame, OnlinePlugin::ShouldForceSyncPipelineCompile(),
-					VulkanShaderObs::IsMatchResultEntered()));
+					VulkanShaderObs::IsMatchResultEntered() || VulkanShaderObs::IsSpeculativeResultPaused()));
 				const bool isResim = g_activeNetOp.rollingBack || (g_netOps.size() > 1);
 				uint32_t resimOpsInBatch = 0u;
 				for (size_t i = 0; i < g_netOps.size(); ++i)

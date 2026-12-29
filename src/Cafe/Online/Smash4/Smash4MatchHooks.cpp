@@ -1637,7 +1637,13 @@ namespace Smash4Online::Detail
 		}
 		RecordMatchResultFromGuestLocked();
 		if (g_recordedResultForGame == gameNum)
+		{
 			g_matchEndGateRuntime.gate.mark_match_result_committed();
+			// Match end is confirmed past the rollback horizon: permanently freeze combat shader
+			// stall tracking and capture the combat perf snapshot before Victory Results run.
+			VulkanShaderObs::NotifyMatchResultEntered();
+			(void)Rollback::SnapshotAndResetMatchPerfTelemetry();
+		}
 	}
 
 	PoyoBridge::GuestHookAction HookOnEnterResult(PoyoBridge::GuestHookContext& ctx, void*) noexcept
@@ -1653,13 +1659,6 @@ namespace Smash4Online::Detail
 			const bool aborting = g_abortingToCss.load(std::memory_order_acquire);
 			const int32_t curSim = static_cast<int32_t>(Rollback::GetSimFrame());
 			const bool isResim = Rollback::IsResimulating();
-			if (!isResim)
-			{
-				// Close combat shader stall tracking and freeze the combat perf snapshot before
-				// xscene_result.xtal runs so Victory Results frames never pollute match metrics.
-				VulkanShaderObs::NotifyMatchResultEntered();
-				(void)Rollback::SnapshotAndResetMatchPerfTelemetry();
-			}
 			std::lock_guard lk(g_mtx);
 			if (phase == MatchLifecyclePhase::InMatchActive ||
 			    phase == MatchLifecyclePhase::MatchEndedPendingExit)
@@ -1667,6 +1666,15 @@ namespace Smash4Online::Detail
 				g_matchEndGateRuntime.gate.on_sim_frame_observed(curSim);
 				g_matchEndGateRuntime.gate.on_enter_result(curSim, isResim);
 				CommitConfirmedMatchResultIfReadyLocked(/*forceOnExit=*/false);
+				if (g_matchEndGateRuntime.gate.resolve_on_enter_result_telemetry_action(isResim) ==
+				    MatchEndResultGateState::TelemetryAction::kPauseSpeculative)
+				{
+					// Unconfirmed speculative KO/Results entry: pause combat shader/perf tracking
+					// non-destructively (keeps g_matchPerfArmed=true and prior samples intact so
+					// OnRollbackBeforeRestore cleanly resumes if rollback rewinds the KO).
+					VulkanShaderObs::SetSpeculativeResultPaused(true);
+					Rollback::SetMatchPerfSpeculativePaused(true);
+				}
 			}
 			skipRetailOnEnter = ShouldSkipRetailOnEnterResult(aborting, g_activeSetup.saltyRunback);
 			if (!skipRetailOnEnter && !isResim && g_matchEndGateRuntime.gate.native_no_result_armed)
@@ -3575,15 +3583,29 @@ namespace Smash4Online
 				Detail::g_matchEndGateRuntime.gate.reset();
 				Detail::g_matchEndedSeen = false;
 				Detail::g_finalizeWinnerSeen = false;
+				VulkanShaderObs::SetSpeculativeResultPaused(false);
+				Rollback::SetMatchPerfSpeculativePaused(false);
 				return;
 			}
 			const bool hadCandidate = Detail::g_matchEndGateRuntime.gate.match_end_candidate_seen;
+			const bool hadResultEntered = Detail::g_matchEndGateRuntime.gate.result_entered;
 			Detail::g_matchEndGateRuntime.gate.on_rollback_restore(targetSimFrame);
 			if (hadCandidate && !Detail::g_matchEndGateRuntime.gate.match_end_candidate_seen &&
 			    !Detail::g_matchEndGateRuntime.gate.match_result_committed)
 			{
 				Detail::g_matchEndedSeen = false;
 				Detail::g_finalizeWinnerSeen = false;
+			}
+			const auto telemetryResume =
+				Detail::g_matchEndGateRuntime.gate.resolve_post_rollback_restore_telemetry_action(
+					hadCandidate, hadResultEntered);
+			if (telemetryResume == MatchEndResultGateState::TelemetryAction::kResumeAfterRollback ||
+			    (!Detail::g_matchEndGateRuntime.gate.result_entered &&
+			     !Detail::g_matchEndGateRuntime.gate.match_result_committed &&
+			     (VulkanShaderObs::IsSpeculativeResultPaused() || Rollback::IsMatchPerfSpeculativePaused())))
+			{
+				VulkanShaderObs::SetSpeculativeResultPaused(false);
+				Rollback::SetMatchPerfSpeculativePaused(false);
 			}
 		}
 	}

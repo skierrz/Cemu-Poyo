@@ -55,6 +55,7 @@ namespace VulkanShaderObs
 	inline std::atomic<bool> g_hasLastMatchSnapshot{ false };
 	inline std::atomic<bool> g_inMatchCombatWindow{ false };
 	inline std::atomic<bool> g_matchResultEntered{ false };
+	inline std::atomic<bool> g_speculativeResultPaused{ false };
 	// Retail MeleeScene::State_IntroWait -> State_Battle (GO!) lasts ~206 frames from Frame 0.
 	inline constexpr uint64_t kInMatchCombatMinSimFrame = 210u;
 
@@ -73,21 +74,36 @@ namespace VulkanShaderObs
 
 	inline void SetInMatchCombatWindow(bool active) noexcept
 	{
-		if (active && g_matchResultEntered.load(std::memory_order_acquire))
+		if (active && (g_matchResultEntered.load(std::memory_order_acquire) ||
+		               g_speculativeResultPaused.load(std::memory_order_acquire)))
 			active = false;
 		if (g_inMatchCombatWindow.load(std::memory_order_relaxed) != active)
 			g_inMatchCombatWindow.store(active, std::memory_order_release);
 	}
 
+	inline void SetSpeculativeResultPaused(bool paused) noexcept
+	{
+		g_speculativeResultPaused.store(paused, std::memory_order_release);
+		if (paused)
+			SetInMatchCombatWindow(false);
+	}
+
+	inline bool IsSpeculativeResultPaused() noexcept
+	{
+		return g_speculativeResultPaused.load(std::memory_order_acquire);
+	}
+
 	inline void NotifyMatchResultEntered() noexcept
 	{
 		g_matchResultEntered.store(true, std::memory_order_release);
+		g_speculativeResultPaused.store(false, std::memory_order_release);
 		SetInMatchCombatWindow(false);
 	}
 
 	inline void ClearMatchResultEntered() noexcept
 	{
 		g_matchResultEntered.store(false, std::memory_order_release);
+		g_speculativeResultPaused.store(false, std::memory_order_release);
 	}
 
 	inline bool IsMatchResultEntered() noexcept

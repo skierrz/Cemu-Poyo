@@ -168,6 +168,7 @@ namespace Rollback
 			m_hitches20ms = 0u;
 			m_hitches33ms = 0u;
 			m_armed = false;
+			m_speculativePaused = false;
 			m_core2Enabled = false;
 			m_guestStartNs = 0ull;
 			m_lastPresentedWallNs = 0ull;
@@ -183,17 +184,34 @@ namespace Rollback
 		}
 
 		bool IsArmed() const noexcept { return m_armed; }
+		bool IsSpeculativePaused() const noexcept { return m_speculativePaused; }
+		bool IsRecordingActive() const noexcept { return m_armed && !m_speculativePaused; }
+
+		// Non-destructive pause/resume for unconfirmed speculative Results entry.
+		// Preserves m_armed and all accumulated combat samples so a rollback past a
+		// speculative KO cleanly resumes recording for the remainder of the match.
+		void SetSpeculativePaused(bool paused) noexcept
+		{
+			if (!m_armed)
+			{
+				m_speculativePaused = false;
+				return;
+			}
+			m_speculativePaused = paused;
+			CancelPendingFrameAndBurst();
+			m_lastPresentedWallNs = 0ull;
+		}
 
 		void MarkGuestFrameStart(uint64_t nowNs) noexcept
 		{
-			if (!m_armed)
+			if (!m_armed || m_speculativePaused)
 				return;
 			m_guestStartNs = nowNs;
 		}
 
 		void RecordRollbackRestore(uint64_t restoreNs) noexcept
 		{
-			if (!m_armed)
+			if (!m_armed || m_speculativePaused)
 				return;
 			m_resimBurstActive = true;
 			m_resimBurstAccumNs += restoreNs;
@@ -201,14 +219,14 @@ namespace Rollback
 
 		void RecordSimSampleUs(uint64_t simUs) noexcept
 		{
-			if (!m_armed)
+			if (!m_armed || m_speculativePaused)
 				return;
 			m_simHist.Record(simUs);
 		}
 
 		void RecordWallSampleUs(uint64_t wallUs) noexcept
 		{
-			if (!m_armed)
+			if (!m_armed || m_speculativePaused)
 				return;
 			m_wallHist.Record(wallUs);
 			if (wallUs > kHitch20msThresholdUs)
@@ -219,7 +237,7 @@ namespace Rollback
 
 		void RecordResimBurstUs(uint64_t burstUs) noexcept
 		{
-			if (!m_armed)
+			if (!m_armed || m_speculativePaused)
 				return;
 			const uint32_t clamped = static_cast<uint32_t>(std::min<uint64_t>(burstUs, kMaxRecordedUs));
 			++m_resimBurstCount;
@@ -234,12 +252,13 @@ namespace Rollback
 			m_resimBurstAccumNs = 0ull;
 		}
 
-		// Disarms recording once Victory Results begin while preserving the finalized combat snapshot.
+		// Disarms recording once confirmed Victory Results begin while preserving the finalized combat snapshot.
 		void Freeze() noexcept
 		{
 			if (!m_armed)
 				return;
 			CancelPendingFrameAndBurst();
+			m_speculativePaused = false;
 			m_armed = false;
 		}
 
@@ -255,7 +274,7 @@ namespace Rollback
 		                         bool burstContinuing,
 		                         uint64_t presentedWallNs) noexcept
 		{
-			if (!m_armed)
+			if (!m_armed || m_speculativePaused)
 				return;
 
 			const bool hadGuestStart = (m_guestStartNs != 0ull && boundaryEnterNs >= m_guestStartNs);
@@ -325,6 +344,7 @@ namespace Rollback
 		uint32_t m_hitches20ms = 0u;
 		uint32_t m_hitches33ms = 0u;
 		bool m_armed = false;
+		bool m_speculativePaused = false;
 		bool m_core2Enabled = false;
 		uint64_t m_guestStartNs = 0ull;
 		uint64_t m_lastPresentedWallNs = 0ull;

@@ -35,6 +35,7 @@ namespace fs = std::filesystem;
 #include "Cafe/Rollback/Rollback.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
 #include "Cafe/Rollback/RollbackNet.h"
+#include "Cafe/Rollback/RollbackPerfTelemetry.h"
 
 #include "smash4_online/host.h"
 #include "smash4_online/matchmaking_client.h"
@@ -17522,6 +17523,96 @@ namespace
 
 		std::printf("  [PASS] Suite 75: 0.3.27 Bug #343 Boot-to-Online Pad Seeding & Post-RestoreBaseSnapshot Cursor Reconcile\n");
 	}
+
+	// 76. P1 #5: Speculative-KO rollback rewind must not permanently disarm combat shader/perf telemetry.
+	void TestV0328SpeculativeKoRollbackTelemetryNonCorruption()
+	{
+		using Gate = Smash4Online::MatchEndResultGateState;
+		using Action = Gate::TelemetryAction;
+
+		VulkanRenderer_ResetMatchStats();
+		VulkanShaderObs::SetInMatchCombatWindow(
+			VulkanShaderObs::ComputeInMatchCombatWindow(
+				true, true, 700u, false,
+				VulkanShaderObs::IsMatchResultEntered() || VulkanShaderObs::IsSpeculativeResultPaused()));
+		BFG_CHECK(VulkanShaderObs::IsInMatchCombatWindow());
+		VulkanShaderObs::RecordPipelineCacheMiss(/*isRenderThread=*/true, 5000u);
+
+		Rollback::MatchPerfAccumulator acc;
+		acc.ArmForMatch(/*core2Enabled=*/false);
+		acc.RecordSimSampleUs(4100u);
+		acc.RecordWallSampleUs(16683u);
+
+		// 1. Speculative KO + HookOnEnterResult at frame 700 while confirmed frame is still 696:
+		//    gate does NOT commit, telemetry action is kPauseSpeculative (NOT kCommitFreeze!).
+		Gate gate{};
+		gate.on_finalize_winner(700, /*is_resimulating=*/false);
+		gate.on_enter_result(700, /*is_resimulating=*/false);
+		BFG_CHECK(!gate.should_commit_match_result(
+			/*confirmed_sim_frame=*/696, /*is_resimulating=*/false, /*rollback_active=*/true,
+			/*force_on_exit=*/false, /*peer_disconnected=*/false));
+		BFG_CHECK(gate.resolve_on_enter_result_telemetry_action(/*is_resimulating=*/false) == Action::kPauseSpeculative);
+
+		VulkanShaderObs::SetSpeculativeResultPaused(true);
+		acc.SetSpeculativePaused(true);
+		BFG_CHECK(acc.IsArmed());
+		BFG_CHECK(!VulkanShaderObs::IsMatchResultEntered());
+		BFG_CHECK(!VulkanShaderObs::IsInMatchCombatWindow());
+		// Speculative Results frames/stalls while paused do NOT pollute combat stats.
+		VulkanShaderObs::RecordPipelineCacheMiss(/*isRenderThread=*/true, 19000u);
+		acc.RecordSimSampleUs(75000u);
+		BFG_CHECK(acc.Snapshot().simSamples == 1u);
+
+		// 2. Rollback restores frame 698 (<= 700): cancels speculative KO + result entry,
+		//    gate resolves kResumeAfterRollback, and combat telemetry resumes cleanly!
+		const bool hadCandidate = gate.match_end_candidate_seen;
+		const bool hadResultEntered = gate.result_entered;
+		gate.on_rollback_restore(698);
+		BFG_CHECK(!gate.match_end_candidate_seen && !gate.result_entered && !gate.match_result_committed);
+		BFG_CHECK(gate.resolve_post_rollback_restore_telemetry_action(hadCandidate, hadResultEntered) ==
+			Action::kResumeAfterRollback);
+
+		VulkanShaderObs::SetSpeculativeResultPaused(false);
+		acc.SetSpeculativePaused(false);
+		VulkanShaderObs::SetInMatchCombatWindow(
+			VulkanShaderObs::ComputeInMatchCombatWindow(
+				true, true, 705u, false,
+				VulkanShaderObs::IsMatchResultEntered() || VulkanShaderObs::IsSpeculativeResultPaused()));
+		BFG_CHECK(acc.IsArmed());
+		BFG_CHECK(acc.IsRecordingActive());
+		BFG_CHECK(VulkanShaderObs::IsInMatchCombatWindow());
+
+		// Rest-of-match combat frames & shader stalls keep recording!
+		VulkanShaderObs::RecordPipelineCacheMiss(/*isRenderThread=*/true, 6200u);
+		acc.RecordSimSampleUs(4300u);
+		acc.RecordWallSampleUs(16700u);
+		BFG_CHECK(acc.Snapshot().simSamples == 2u);
+		BFG_CHECK(acc.Snapshot().wallSamples == 2u);
+
+		// 3. Real KO at frame 900 confirms at confirmed=900 -> CommitConfirmedMatchResult freezes permanently.
+		gate.on_finalize_winner(900, /*is_resimulating=*/false);
+		gate.on_enter_result(900, /*is_resimulating=*/false);
+		BFG_CHECK(gate.should_commit_match_result(900, false, true, false, false));
+		gate.mark_match_result_committed();
+		BFG_CHECK(gate.resolve_on_enter_result_telemetry_action(false) == Action::kCommitFreeze);
+		VulkanShaderObs::NotifyMatchResultEntered();
+		acc.Freeze();
+		BFG_CHECK(!acc.IsArmed());
+		BFG_CHECK(VulkanShaderObs::IsMatchResultEntered());
+
+		// Post-commit restore call MUST NEVER un-freeze committed match telemetry.
+		BFG_CHECK(gate.resolve_post_rollback_restore_telemetry_action(true, true) == Action::kNone);
+		VulkanShaderObs::RecordPipelineCacheMiss(/*isRenderThread=*/true, 28000u);
+		acc.RecordSimSampleUs(80000u);
+		BFG_CHECK(acc.Snapshot().simSamples == 2u);
+
+		const VulkanShaderObsStats vkSnap = VulkanRenderer_SnapshotAndResetMatchStats();
+		BFG_CHECK(vkSnap.syncCompileStalls == 4u);
+		BFG_CHECK(vkSnap.syncCompileStallsInMatch == 2u);
+		VulkanRenderer_ResetMatchStats();
+
+		std::printf("  [PASS] Suite 76: Speculative-KO Rollback Rewind Telemetry Non-Corruption\n");
+	}
 } // namespace
 
 int main()
@@ -17750,10 +17841,13 @@ int main()
 		std::printf("[74/75] TestV0327CrossFeatureCompositionSuite...\n");
 		std::fflush(stdout);
 		TestV0327CrossFeatureCompositionSuite();
-		std::printf("[75/75] TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile...\n");
+		std::printf("[75/76] TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile...\n");
 		std::fflush(stdout);
 		TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 75 SUITES PASSED\n");
+		std::printf("[76/76] TestV0328SpeculativeKoRollbackTelemetryNonCorruption...\n");
+		std::fflush(stdout);
+		TestV0328SpeculativeKoRollbackTelemetryNonCorruption();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 76 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)
