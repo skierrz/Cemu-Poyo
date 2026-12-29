@@ -218,9 +218,10 @@ PositionVisibility EmulatedController::GetPositionVisibility() const
 	return PositionVisibility::NONE;
 }
 
-void EmulatedController::add_controller(std::shared_ptr<ControllerBase> controller)
+void EmulatedController::add_controller(std::shared_ptr<ControllerBase> controller, bool auto_connect)
 {
-	controller->connect();
+	if (auto_connect)
+		controller->connect();
 
     #if HAS_WIIMOTE
     if (const auto wiimote = std::dynamic_pointer_cast<NativeWiimoteController>(controller)) {

@@ -123,13 +123,129 @@ namespace
 	{
 		const SDL_GUID usb_sdl3 = ParseHexGuid("0300b8c97e0500000920000000006800");
 		const SDL_GUID bt_sdl3 = ParseHexGuid("0500b8c97e0500000920000000006800");
+		const SDL_GUID i2c_sdl3 = ParseHexGuid("1800b8c97e0500000920000000006800");
 		const SDL_GUID usb_sdl2 = ParseHexGuid("030000007e0500000920000000006800");
+		const SDL_GUID bt_sdl2 = ParseHexGuid("050000007e0500000920000000006800");
+		const SDL_GUID usb_sdl3_other = ParseHexGuid("030011227e0500000920000000006800");
 		const SDL_GUID unknown_bus_sdl2 = ParseHexGuid("000000007e0500000920000000006800");
 
-		// USB target must not match Bluetooth-only connected device when both buses are non-zero.
-		CHECK(SDLGuidMatch::MatchGamepadIndex(0, usb_sdl2, std::vector<SDL_GUID>{bt_sdl3}) == -1);
+		// Legacy Cemu 1.25.2 / SDL2 Switch Pro (crc16=0, bus=0x03 USB) matches SDL3 Bluetooth (bus=0x05)
+		// when no USB Switch Pro is connected.
+		bool used_fallback = false;
+		CHECK(SDLGuidMatch::MatchGamepadIndex(0, usb_sdl2, std::vector<SDL_GUID>{bt_sdl3}, &used_fallback) == 0);
+		CHECK(used_fallback);
+
+		// When both BT (slot 0) and USB (slot 1) are connected, same-bus (USB) is strictly preferred.
+		used_fallback = false;
+		CHECK(SDLGuidMatch::MatchGamepadIndex(0, usb_sdl2, std::vector<SDL_GUID>{bt_sdl3, usb_sdl3}, &used_fallback) == 1);
+		CHECK(used_fallback);
+		// And requesting guid_index=1 does not spill into cross-bus when a same-bus candidate existed.
+		used_fallback = false;
+		CHECK(SDLGuidMatch::MatchGamepadIndex(1, usb_sdl2, std::vector<SDL_GUID>{bt_sdl3, usb_sdl3}, &used_fallback) == -1);
+		CHECK(!used_fallback);
+
+		// Legacy SDL2 Bluetooth (crc16=0, bus=0x05) also falls back to USB (0x03) if no BT device exists.
+		used_fallback = false;
+		CHECK(SDLGuidMatch::MatchGamepadIndex(0, bt_sdl2, std::vector<SDL_GUID>{usb_sdl3}, &used_fallback) == 0);
+		CHECK(used_fallback);
+
+		// Non-legacy SDL3 profile (crc16 != 0) keeps strict bus matching and rejects USB <-> BT mismatch.
+		used_fallback = false;
+		CHECK(SDLGuidMatch::MatchGamepadIndex(0, usb_sdl3_other, std::vector<SDL_GUID>{bt_sdl3}, &used_fallback) == -1);
+		CHECK(!used_fallback);
+
+		// Unrelated buses (e.g. 0x18 I2C) are never cross-bus matched even for legacy crc16=0 profiles.
+		CHECK(SDLGuidMatch::MatchGamepadIndex(0, usb_sdl2, std::vector<SDL_GUID>{i2c_sdl3}) == -1);
+
 		// Unknown bus (0) is allowed to match USB connected device.
 		CHECK(SDLGuidMatch::MatchGamepadIndex(0, unknown_bus_sdl2, std::vector<SDL_GUID>{usb_sdl3}) == 0);
+	}
+
+	void TestVirtualGuidsRejectedFromFallback()
+	{
+		// SDL3 virtual joystick GUID: bus=0x00FF, crc16=0, VID/PID=057e:2009, driver_signature='v' (0x76)
+		const SDL_GUID virt_a = ParseHexGuid("ff0000007e0500000920000000007600");
+		const SDL_GUID virt_b = ParseHexGuid("ff0011227e0500000920000000007600");
+		// bus=0x00FF even without 'v' signature
+		const SDL_GUID virt_bus_only = ParseHexGuid("ff0000007e0500000920000000000000");
+		// driver_signature='v' even with bus=0x0003
+		const SDL_GUID virt_sig_only = ParseHexGuid("030000007e0500000920000000007600");
+		// Real hardware & unknown-bus targets
+		const SDL_GUID real_usb = ParseHexGuid("0300b8c97e0500000920000000006800");
+		const SDL_GUID unknown_bus = ParseHexGuid("000000007e0500000920000000006800");
+
+		CHECK(SDLGuidMatch::ParseGuidInfo(virt_a).is_virtual);
+		CHECK(SDLGuidMatch::ParseGuidInfo(virt_bus_only).is_virtual);
+		CHECK(SDLGuidMatch::ParseGuidInfo(virt_sig_only).is_virtual);
+		CHECK(!SDLGuidMatch::ParseGuidInfo(real_usb).is_virtual);
+
+		// Virtual GUIDs must NEVER fallback-match each other or real devices.
+		CHECK(SDLGuidMatch::MatchGamepadIndex(0, virt_a, std::vector<SDL_GUID>{virt_b}) == -1);
+		CHECK(SDLGuidMatch::MatchGamepadIndex(0, virt_a, std::vector<SDL_GUID>{real_usb}) == -1);
+		CHECK(SDLGuidMatch::MatchGamepadIndex(0, virt_bus_only, std::vector<SDL_GUID>{real_usb}) == -1);
+		CHECK(SDLGuidMatch::MatchGamepadIndex(0, virt_sig_only, std::vector<SDL_GUID>{real_usb}) == -1);
+
+		// Real or unknown-bus profiles must NEVER fallback-match virtual devices.
+		CHECK(SDLGuidMatch::MatchGamepadIndex(0, unknown_bus, std::vector<SDL_GUID>{virt_a}) == -1);
+		CHECK(SDLGuidMatch::MatchGamepadIndex(0, unknown_bus, std::vector<SDL_GUID>{virt_bus_only}) == -1);
+		CHECK(SDLGuidMatch::MatchGamepadIndex(0, unknown_bus, std::vector<SDL_GUID>{virt_sig_only}) == -1);
+		CHECK(SDLGuidMatch::MatchGamepadIndex(0, real_usb, std::vector<SDL_GUID>{virt_sig_only}) == -1);
+
+		// Exact 16-byte match on a virtual GUID still succeeds.
+		bool used_fallback = true;
+		CHECK(SDLGuidMatch::MatchGamepadIndex(0, virt_a, std::vector<SDL_GUID>{virt_a}, &used_fallback) == 0);
+		CHECK(!used_fallback);
+	}
+
+	void TestCrossProfileExactMatchNotHijacked()
+	{
+		const SDL_GUID p1_legacy_pro = ParseHexGuid("030000007e0500000920000000006800");
+		const SDL_GUID p1_unplugged_sdl3 = ParseHexGuid("030011227e0500000920000000006800");
+		const SDL_GUID p2_exact_sdl3 = ParseHexGuid("0300b8c97e0500000920000000006800");
+		const SDL_GUID other_usb_sdl3 = ParseHexGuid("0300dddd7e0500000920000000006800");
+		const SDL_GUID other_bt_sdl3 = ParseHexGuid("0500eeee7e0500000920000000006800");
+
+		// Repro 1: Only P2's exact-matched controller is plugged in. P1 fallback must NOT hijack slot 0.
+		{
+			const std::vector<SDL_GUID> connected = {p2_exact_sdl3};
+			const std::vector<SDL_GUID> configured = {p1_legacy_pro, p2_exact_sdl3};
+			bool used_fallback = false;
+			CHECK(SDLGuidMatch::MatchGamepadIndex(0, p1_legacy_pro, connected, &used_fallback, configured) == -1);
+			CHECK(!used_fallback);
+			CHECK(SDLGuidMatch::MatchGamepadIndex(0, p2_exact_sdl3, connected, &used_fallback, configured) == 0);
+			CHECK(!used_fallback);
+		}
+
+		// Repro 2: Unplugged same-VID/PID SDL3 profile also must NOT hijack P2's exact-matched slot 0.
+		{
+			const std::vector<SDL_GUID> connected = {p2_exact_sdl3};
+			const std::vector<SDL_GUID> configured = {p1_unplugged_sdl3, p2_exact_sdl3};
+			bool used_fallback = false;
+			CHECK(SDLGuidMatch::MatchGamepadIndex(0, p1_unplugged_sdl3, connected, &used_fallback, configured) == -1);
+			CHECK(!used_fallback);
+		}
+
+		// Repro 3: Two same-VID/PID controllers plugged in ([P2's exact, another]).
+		// P1 skips P2's reserved slot 0 and claims slot 1 cleanly; P2 takes slot 0.
+		{
+			const std::vector<SDL_GUID> connected = {p2_exact_sdl3, other_usb_sdl3};
+			const std::vector<SDL_GUID> configured = {p1_legacy_pro, p2_exact_sdl3};
+			bool used_fallback = false;
+			CHECK(SDLGuidMatch::MatchGamepadIndex(0, p1_legacy_pro, connected, &used_fallback, configured) == 1);
+			CHECK(used_fallback);
+			used_fallback = false;
+			CHECK(SDLGuidMatch::MatchGamepadIndex(0, p2_exact_sdl3, connected, &used_fallback, configured) == 0);
+			CHECK(!used_fallback);
+		}
+
+		// Repro 4: Cross-bus fallback also skips P2's reserved USB slot 0 and matches unowned BT slot 1.
+		{
+			const std::vector<SDL_GUID> connected = {p2_exact_sdl3, other_bt_sdl3};
+			const std::vector<SDL_GUID> configured = {p1_legacy_pro, p2_exact_sdl3};
+			bool used_fallback = false;
+			CHECK(SDLGuidMatch::MatchGamepadIndex(0, p1_legacy_pro, connected, &used_fallback, configured) == 1);
+			CHECK(used_fallback);
+		}
 	}
 
 	void TestZeroVidPidAndNonStandardGuidsRejectedForFallback()
@@ -166,6 +282,8 @@ int main()
 	TestLegacySdl2SwitchProXboxDualShockFallback();
 	TestGuidIndexDisambiguationForIdenticalControllers();
 	TestBusTypeMatchingRules();
+	TestVirtualGuidsRejectedFromFallback();
+	TestCrossProfileExactMatchNotHijacked();
 	TestZeroVidPidAndNonStandardGuidsRejectedForFallback();
 
 	if (g_failures != 0)

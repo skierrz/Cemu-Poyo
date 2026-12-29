@@ -84,8 +84,20 @@ std::vector<std::shared_ptr<ControllerBase>> SDLControllerProvider::get_controll
 	return result;
 }
 
+void SDLControllerProvider::set_configured_guids(std::vector<SDL_GUID> guids)
+{
+	std::scoped_lock lock(m_configuredGuidsMutex);
+	m_configuredGuids = std::move(guids);
+}
+
 int SDLControllerProvider::get_index(size_t guid_index, const SDL_GUID& guid) const
 {
+	std::vector<SDL_GUID> configured_guids;
+	{
+		std::scoped_lock lock(m_configuredGuidsMutex);
+		configured_guids = m_configuredGuids;
+	}
+
 	int gamepad_count = 0;
 	std::vector<SDL_GUID> connected_guids;
 	{
@@ -103,7 +115,8 @@ int SDLControllerProvider::get_index(size_t guid_index, const SDL_GUID& guid) co
 		return -1;
 
 	bool used_fallback = false;
-	const int matched = SDLGuidMatch::MatchGamepadIndex(guid_index, guid, connected_guids, &used_fallback);
+	const int matched = SDLGuidMatch::MatchGamepadIndex(
+		guid_index, guid, connected_guids, &used_fallback, configured_guids);
 	if (matched >= 0 && used_fallback)
 	{
 		const auto info = SDLGuidMatch::ParseGuidInfo(guid);

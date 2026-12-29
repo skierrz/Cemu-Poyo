@@ -21,6 +21,7 @@ public:
 	std::vector<std::shared_ptr<ControllerBase>> get_controllers() override;
 	
 	int get_index(size_t guid_index, const SDL_GUID& guid) const;
+	void set_configured_guids(std::vector<SDL_GUID> guids);
 
 	MotionSample motion_sample(SDL_JoystickID diid);
 
@@ -66,4 +67,7 @@ private:
 	};
 
 	inline static std::unordered_map<SDL_JoystickID, MotionState> s_motion_states{};
+
+	mutable std::mutex m_configuredGuidsMutex;
+	std::vector<SDL_GUID> m_configuredGuids;
 };

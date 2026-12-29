@@ -78,6 +78,9 @@ public:
 	std::atomic<float> m_mouse_wheel;
 
 private:
+	bool load_internal(size_t player_index, std::string_view filename, bool connect_immediately);
+	void sync_sdl_configured_guids_locked() const;
+	void connect_all_controllers_locked();
 	void update_thread();
 
 	std::thread m_update_thread;

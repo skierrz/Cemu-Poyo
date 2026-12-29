@@ -10,6 +10,7 @@
 #endif
 
 #ifdef HAS_SDL
+#include "input/api/SDL/SDLController.h"
 #include "input/api/SDL/SDLControllerProvider.h"
 #endif
 
@@ -79,16 +80,25 @@ void InputManager::load() noexcept
 	{
 		try
 		{
-			load(i);
+			load_internal(i, {}, false);
 		}
 		catch (const std::exception& ex)
 		{
 			cemuLog_log(LogType::Force, "can't load controller profile: {}", ex.what());
 		}
 	}
+
+	std::shared_lock lock(m_mutex);
+	sync_sdl_configured_guids_locked();
+	connect_all_controllers_locked();
 }
 
 bool InputManager::load(size_t player_index, std::string_view filename)
+{
+	return load_internal(player_index, filename, true);
+}
+
+bool InputManager::load_internal(size_t player_index, std::string_view filename, bool connect_immediately)
 {
 	fs::path file_path;
 	if (filename.empty())
@@ -145,7 +155,7 @@ bool InputManager::load(size_t player_index, std::string_view filename)
 			{
 				const auto api = InputAPI::from_string(api_node.child_value());
 				auto controller = ControllerFactory::CreateController(api, uuid_node.child_value(), display_name);
-				emulated_controller->add_controller(controller);
+				emulated_controller->add_controller(controller, connect_immediately);
 
 				// load optional settings
 				auto settings = controller->get_settings();
@@ -387,6 +397,7 @@ EmulatedControllerPtr InputManager::set_controller(EmulatedControllerPtr control
 			if (!pad)
 			{
 				pad.swap(controller);
+				sync_sdl_configured_guids_locked();
 				return prev_controller;
 			}
 		}
@@ -399,6 +410,7 @@ EmulatedControllerPtr InputManager::set_controller(EmulatedControllerPtr control
 			if (!pad)
 			{
 				pad.swap(controller);
+				sync_sdl_configured_guids_locked();
 				return prev_controller;
 			}
 		}
@@ -431,7 +443,11 @@ EmulatedControllerPtr InputManager::set_controller(size_t player_index, Emulated
 {
 	auto result = set_controller(player_index, type);
 	if (result)
+	{
 		result->add_controller(controller);
+		std::shared_lock lock(m_mutex);
+		sync_sdl_configured_guids_locked();
+	}
 
 	return result;
 }
@@ -463,6 +479,7 @@ EmulatedControllerPtr InputManager::delete_controller(size_t player_index, bool 
 		if (result && result->player_index() == player_index)
 		{
 			controller = {};
+			sync_sdl_configured_guids_locked();
 
 			if(delete_profile)
 			{
@@ -480,6 +497,7 @@ EmulatedControllerPtr InputManager::delete_controller(size_t player_index, bool 
 		if (result && result->player_index() == player_index)
 		{
 			controller = {};
+			sync_sdl_configured_guids_locked();
 
 			if(delete_profile)
 			{
@@ -521,9 +539,40 @@ std::pair<size_t, size_t> InputManager::get_controller_count() const
 	return std::make_pair(vpad, wpad);
 }
 
-void InputManager::on_device_changed()
+void InputManager::sync_sdl_configured_guids_locked() const
 {
-	std::shared_lock lock(m_mutex);
+#ifdef HAS_SDL
+	if (m_api_available[InputAPI::SDLController].empty())
+		return;
+	auto provider = std::dynamic_pointer_cast<SDLControllerProvider>(m_api_available[InputAPI::SDLController].front());
+	if (!provider)
+		return;
+
+	std::vector<SDL_GUID> configured_guids;
+	auto collect_from_pad = [&configured_guids](const EmulatedControllerPtr& pad) {
+		if (!pad)
+			return;
+		std::shared_lock pad_lock(pad->m_mutex);
+		for (const auto& ctrl : pad->m_controllers)
+		{
+			if (ctrl && ctrl->api() == InputAPI::SDLController)
+			{
+				configured_guids.push_back(static_cast<const SDLController*>(ctrl.get())->get_guid());
+			}
+		}
+	};
+
+	for (const auto& pad : m_vpad)
+		collect_from_pad(pad);
+	for (const auto& pad : m_wpad)
+		collect_from_pad(pad);
+
+	provider->set_configured_guids(std::move(configured_guids));
+#endif
+}
+
+void InputManager::connect_all_controllers_locked()
+{
 	for (auto& pad : m_vpad)
 	{
 		if (pad)
@@ -535,6 +584,13 @@ void InputManager::on_device_changed()
 		if (pad)
 			pad->connect();
 	}
+}
+
+void InputManager::on_device_changed()
+{
+	std::shared_lock lock(m_mutex);
+	sync_sdl_configured_guids_locked();
+	connect_all_controllers_locked();
 	lock.unlock();
 
 	EventService::instance().signal<Events::ControllerChanged>();
@@ -567,12 +623,14 @@ ControllerProviderPtr InputManager::get_api_provider(InputAPI::Type api, const C
 void InputManager::apply_game_profile()
 {
 	const auto& profiles = g_current_game_profile->GetControllerProfile();
+	bool any_loaded = false;
 	for (int i = 0; i < kMaxController; ++i)
 	{
 		if (profiles[i] && !profiles[i]->empty())
 		{
-			if (load(i, profiles[i].value()))
+			if (load_internal(i, profiles[i].value(), false))
 			{
+				any_loaded = true;
 				m_is_gameprofile_set[i] = true;
 				if (const auto controller = get_controller(i))
 				{
@@ -581,6 +639,12 @@ void InputManager::apply_game_profile()
 				}
 			}
 		}
+	}
+	if (any_loaded)
+	{
+		std::shared_lock lock(m_mutex);
+		sync_sdl_configured_guids_locked();
+		connect_all_controllers_locked();
 	}
 }
 
