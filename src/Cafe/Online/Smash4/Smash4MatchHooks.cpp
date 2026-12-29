@@ -2002,7 +2002,8 @@ namespace Smash4Online::Detail
 			    memory_isAddressRangeAccessible(bcPtr + kBattleCtrlEndWaitCounterOff, 4u))
 			{
 				const uint32_t waitFrames = ReadBE32(bcPtr + kBattleCtrlEndWaitCounterOff);
-				if (ShouldHoldNativeNoResultWait(nativeArmed, aborting, salty, waitFrames))
+				if (ShouldHoldNativeNoResultWait(nativeArmed, aborting, salty, waitFrames) ||
+				    (!aborting && Smash4Spectate::IsActiveMatchPlayback()))
 				{
 					WriteBE32(bcPtr + kBattleCtrlEndWaitCounterOff, waitFrames + 1u);
 					return PoyoBridge::GuestHookAction::Return;
