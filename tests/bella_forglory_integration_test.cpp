@@ -17712,6 +17712,137 @@ namespace
 			ForGloryOnline::CoreBackend::StageSetupEnd();
 		}
 
+		// 4. Room allow_omega_fd_alias=true on Game 1 final-2: dynamic (Y) Omega alias is rejected
+		//    and both 1v1 (S4SS) and 2v2 (S4T2) 2-peer paths converge identically on Normal form!
+		{
+			auto roomCfg = RankedStageRulesetConfig::default_smash4_competitive();
+			roomCfg.allow_omega_fd_alias = true;
+			const std::vector<uint16_t> starters = { 1u, 2u, 30u, 29u, 20u };
+			const std::vector<uint16_t> allStages = { 1u, 2u, 30u, 29u, 20u, 48u, 43u, 31u, 49u };
+
+			// 4a. 1v1 Room (S4SS) 2-peer convergence with allow_omega_fd_alias=true.
+			{
+				const uint64_t seed = 0x328F1A1000000004ull;
+				const uint8_t p1 = deterministic_first_striker_side(seed);
+				const uint8_t p2 = static_cast<uint8_t>(1u - p1);
+				RankedStageStrikeState localSt{}, peerSt{};
+				BFG_CHECK(localSt.begin_set(roomCfg, seed, p1, 1000ull, false));
+				BFG_CHECK(peerSt.begin_set(roomCfg, seed, p2, 1000ull, false));
+				ForGloryOnline::CoreBackend::StageSetupBeginCustom(
+					0, 3u, starters, allStages, { 1u, 2u, 1u }, 1u, true, false, false, false, false);
+
+				BFG_CHECK(localSt.submit_strike(p1, 1u, 1100ull) == StrikeRejectReason::kOk);
+				BFG_CHECK(peerSt.submit_strike(p1, 1u, 1100ull) == StrikeRejectReason::kOk);
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(1u));
+				BFG_CHECK(localSt.submit_strike(p2, 20u, 1200ull) == StrikeRejectReason::kOk);
+				BFG_CHECK(peerSt.submit_strike(p2, 20u, 1200ull) == StrikeRejectReason::kOk);
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(1, 20u));
+				BFG_CHECK(localSt.submit_strike(p2, 29u, 1300ull) == StrikeRejectReason::kOk);
+				BFG_CHECK(peerSt.submit_strike(p2, 29u, 1300ull) == StrikeRejectReason::kOk);
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(1, 29u));
+
+				BFG_CHECK(localSt.is_final_game1_choice() && peerSt.is_final_game1_choice());
+				BFG_CHECK(!localSt.snapshot(1350ull).omega_selectable_now);
+				BFG_CHECK(localSt.submit_pick(p1, 2u, true, 1380ull) == StrikeRejectReason::kOmegaDisallowed);
+				BFG_CHECK(localSt.submit_pick(p1, 3u, true, 1385ull) == StrikeRejectReason::kOmegaDisallowed);
+				BFG_CHECK(localSt.submit_strike(p1, 30u, 1390ull, true) == StrikeRejectReason::kOmegaDisallowed);
+
+				// Local picks Normal FD(2) -> emits canonical strike SV(30) Normal!
+				BFG_CHECK(localSt.submit_pick(p1, 2u, false, 1400ull) == StrikeRejectReason::kOk);
+				BFG_CHECK(localSt.decided_stage_id() == 2u && localSt.decided_stage_form() == kStageFormNormal);
+				BFG_CHECK(localSt.last_acted_stage_id() == 30u && !localSt.last_acted_is_omega());
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(static_cast<uint8_t>(localSt.last_acted_stage_id())));
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupCurrent().decidedStage == 2u);
+				ForGloryOnline::CoreBackend::StageSetupEnd();
+
+				// Remote peer replays S4SS canonical strike SV(30) Normal -> converges identically on (2, Normal)!
+				ForGloryOnline::CoreBackend::StageSetupBeginCustom(
+					1, 3u, starters, allStages, { 1u, 2u, 1u }, 1u, true, false, false, false, false);
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(0, 1u));
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(20u));
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(29u));
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(
+					0, static_cast<uint8_t>(localSt.last_acted_stage_id())));
+				BFG_CHECK(peerSt.submit_strike(p1, localSt.last_acted_stage_id(), 1400ull, localSt.last_acted_is_omega()) ==
+				          StrikeRejectReason::kOk);
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupCurrent().decidedStage == 2u);
+				BFG_CHECK(peerSt.decided_stage_id() == localSt.decided_stage_id());
+				BFG_CHECK(peerSt.decided_stage_form() == localSt.decided_stage_form());
+				BFG_CHECK(peerSt.decided_stage_form() == kStageFormNormal);
+				ForGloryOnline::CoreBackend::StageSetupEnd();
+			}
+
+			// 4b. 2v2 Room (S4T2) 2-peer convergence with allow_omega_fd_alias=true.
+			{
+				std::array<ForGloryOnline::Teams2v2SeatInput, 4> seats{};
+				seats[0] = { true, 0u };
+				seats[1] = { true, 1u };
+				seats[2] = { true, 0u };
+				seats[3] = { true, 1u };
+				const auto plan = ForGloryOnline::ResolveTeams2v2StageStrikePlan(seats);
+				BFG_CHECK(plan.valid && plan.captainSlot[0] == 0u && plan.captainSlot[1] == 1u);
+
+				const uint64_t seed = 0x328F1A1000000005ull;
+				const uint8_t teamA = deterministic_first_striker_side(seed);
+				const uint8_t teamB = static_cast<uint8_t>(1u - teamA);
+				const uint8_t capA = plan.captainSlot[teamA];
+				const uint8_t capB = plan.captainSlot[teamB];
+
+				RankedStageStrikeState capSt{}, peerSt{};
+				BFG_CHECK(capSt.begin_team_set(roomCfg, seed, capA, teamA, plan.captainSlot[0], plan.captainSlot[1], 1000ull, false));
+				BFG_CHECK(peerSt.begin_team_set(roomCfg, seed, capB, teamB, plan.captainSlot[0], plan.captainSlot[1], 1000ull, false));
+				for (auto* s : { &capSt, &peerSt })
+				{
+					BFG_CHECK(s->submit_strike_for_slot(capA, teamA, 1u, 1100ull) == StrikeRejectReason::kOk);
+					BFG_CHECK(s->submit_strike_for_slot(capB, teamB, 20u, 1200ull) == StrikeRejectReason::kOk);
+					BFG_CHECK(s->submit_strike_for_slot(capB, teamB, 29u, 1300ull) == StrikeRejectReason::kOk);
+					BFG_CHECK(s->is_final_game1_choice());
+				}
+
+				BFG_CHECK(!capSt.snapshot(1350ull).omega_selectable_now);
+				BFG_CHECK(capSt.submit_pick_for_slot(capA, teamA, 2u, true, 1380ull) == StrikeRejectReason::kOmegaDisallowed);
+				BFG_CHECK(capSt.submit_strike_for_slot(capA, teamA, 30u, 1390ull, true) == StrikeRejectReason::kOmegaDisallowed);
+
+				// Team A captain picks Normal FD(2) -> canonical strike SV(30) Normal!
+				BFG_CHECK(capSt.submit_pick_for_slot(capA, teamA, 2u, false, 1400ull) == StrikeRejectReason::kOk);
+				BFG_CHECK(capSt.decided_stage_id() == 2u && capSt.decided_stage_form() == kStageFormNormal);
+				BFG_CHECK(capSt.last_acted_stage_id() == 30u && !capSt.last_acted_is_omega());
+
+				// Wire S4T2 round-trip to remote peer (CoreBackend + RankedStageStrikeState) -> exact convergence!
+				ForGloryOnline::CoreBackend::StageSetupBeginCustom(
+					1, 3u, starters, starters, { 1u, 2u, 1u }, 1u, true, false, false, false, true);
+				ForGloryOnline::CoreBackend::StageSetupConfigureTeams2v2(plan);
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(0, 1u));
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(20u));
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(29u));
+
+				ForGloryOnline::Teams2v2StageSyncPacket pkt{};
+				pkt.version = 1u;
+				pkt.flags = ForGloryOnline::kTeams2v2SyncFlagIs2v2 | ForGloryOnline::kTeams2v2SyncFlagIsDecision;
+				pkt.gameNumber = 1u;
+				pkt.stepIndex = 2u;
+				pkt.actorSlot = 0u;
+				pkt.actorSide = 0u;
+				pkt.stageId = static_cast<uint8_t>(capSt.last_acted_stage_id());
+				pkt.captainSlots = plan.captainSlot;
+				pkt.teamMasks = { plan.TeamMaskForSide(0u), plan.TeamMaskForSide(1u) };
+				pkt.actionSequence = 4u;
+
+				std::array<uint8_t, ForGloryOnline::kTeams2v2StageSyncPacketBytes> wire{};
+				BFG_CHECK(ForGloryOnline::EncodeTeams2v2StageSyncPacket(pkt, wire));
+				ForGloryOnline::Teams2v2StageSyncPacket dec{};
+				BFG_CHECK(ForGloryOnline::DecodeTeams2v2StageSyncPacket(wire.data(), wire.size(), dec));
+				BFG_CHECK((dec.flags & ForGloryOnline::kTeams2v2SyncFlagIsOmega) == 0u);
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupApplySyncPacket(dec));
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupCurrent().decidedStage == 2u);
+				BFG_CHECK(peerSt.submit_strike_for_slot(capA, teamA, dec.stageId, 1400ull, false) == StrikeRejectReason::kOk);
+				BFG_CHECK(peerSt.decided_stage_id() == capSt.decided_stage_id());
+				BFG_CHECK(peerSt.decided_stage_form() == capSt.decided_stage_form());
+				BFG_CHECK(peerSt.decided_stage_form() == kStageFormNormal);
+				ForGloryOnline::CoreBackend::StageSetupEnd();
+			}
+		}
+
 		ForGloryOnline::CoreBackend::SetActive(false);
 		std::printf("  [PASS] Suite 76: 0.3.28 Game 1 Final-Stage Pick (A) or Strike (X) Parity\n");
 	}

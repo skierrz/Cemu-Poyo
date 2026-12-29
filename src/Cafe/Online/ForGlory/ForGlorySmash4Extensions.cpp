@@ -2064,8 +2064,7 @@ namespace ForGloryOnline::Extensions
 		const auto snap = st.rankedSss.current_snapshot();
 		if (!snap.active || snap.stage_locked)
 			return false;
-		if (snap.phase != smash4_online::stage_strike::StageStrikePhase::kGame2PlusLoserPick &&
-		    !snap.is_final_game1_choice)
+		if (snap.phase != smash4_online::stage_strike::StageStrikePhase::kGame2PlusLoserPick)
 			return false;
 		if (!snap.omega_selectable_now)
 			return false;
