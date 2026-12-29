@@ -1170,6 +1170,26 @@ namespace
 			proMapped->clear_mappings();
 			CHECK(!nsyshid::HasAnyConfiguredMapping(*proMapped));
 		}
+
+		// (c) Bug #343 exact MAGIC-NS Pro Controller mapping setup:
+		//     Zero VPAD0 mappings + DirectInput MAGIC-NS mapped on KPAD ProController(0) must report
+		//     !HasAnyConfiguredMapping(vpad0) && HasAnyConfiguredMapping(pro0) and resolve cleanly to pro0.
+		{
+			auto dinputPro = std::make_shared<LiveMockController>(InputAPI::DirectInput, "magic-ns-0", "MAGIC-NS", true);
+			auto pro0 = std::make_shared<ProController>(0);
+			pro0->add_controller(dinputPro);
+			pro0->set_mapping(ProController::kButtonId_A, dinputPro, kButton0);
+			auto vpadEmpty = std::make_shared<VPADController>(0);
+
+			CHECK(!nsyshid::HasAnyConfiguredMapping(*vpadEmpty));
+			CHECK(nsyshid::HasAnyConfiguredMapping(*pro0));
+
+			std::array<EmulatedControllerPtr, 8> slots{};
+			slots[0] = pro0;
+			const auto chosen = nsyshid::SelectMappedHostControllerFromSlots(
+				slots, pro0, 0u, /*preferGlobal=*/true, Rollback::kLocalPadSourceKpad);
+			CHECK(chosen == pro0);
+		}
 	}
 
 	// 16. Wave 2 (#270): Online rumble forwarding to mapped controllers (VPAD / Pro / XInput / 8BitDo),

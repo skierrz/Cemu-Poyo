@@ -2281,6 +2281,61 @@ namespace Smash4Online
 		return false;
 	}
 
+	// Sentinel for LocalOnlinePadRuntimeState::appliedCssCursorEpoch indicating guest
+	// cursor[localSlot]->+0x04/+0x38 has not yet been confirmed to match host binding
+	// (e.g. cold boot, fresh CSS entry, or right after RestoreBaseSnapshot rewinds RAM).
+	inline constexpr uint64_t kUnappliedCssCursorEpoch = ~uint64_t{ 0u };
+
+	// Decides whether retail UiPadManager::getActivePad() (*(0x102F7348)->+0x04->+0x84)
+	// should be adopted into LocalOnlinePadBinding.
+	// Retail UiPadManager initializes +0x84 = 0 (VPAD 0) at cold boot before any human
+	// presses a button (and +0x88 is GetPadTypeIcon(0), not an input-pressed flag).
+	// Never promote unchosen cold-boot default padSlot == 0 to explicitlyChosen = true:
+	// when a human actually presses VPAD 0, FilterVpadInput -> FilterCanonicalMenuInput
+	// already marks {Vpad, vpadChannel=0, explicitlyChosen=true}. Rejecting unchosen
+	// padSlot == 0 lets SeedInitialLocalPadSourceIfUnchosen() run ResolveInitialLocalPadSource()
+	// and select connected WUP-028 GC (9..16) or mapped KPAD (2..8) before CursorManager::Init
+	// and BaseSnapshot capture.
+	inline constexpr bool ShouldAdoptRetailUiPadSlot(
+		int32_t activePadSlot,
+		const LocalOnlinePadBinding& prev,
+		LocalOnlinePadBinding& outDecoded) noexcept
+	{
+		if (!DecodeRetailPadSlot(activePadSlot, outDecoded))
+			return false;
+		if (activePadSlot == 0)
+		{
+			return prev.explicitlyChosen &&
+			       prev.source == LocalPadSource::Vpad &&
+			       prev.vpadChannel == 0u;
+		}
+		return true;
+	}
+
+	// Pure reconciliation predicate for live Online CSS cursor[localSlotIdx] against
+	// host LocalOnlinePadBinding. Returns true whenever the local cursor is active
+	// (cursor->+0x04 != 0) and either host bindingEpoch is unapplied/changed OR live
+	// guest cursor->+0x38 disagrees with wantPadSlot (e.g. after BaseSnapshot rewind).
+	// Intentionally independent of lockedNow so Ranked Blind Pick and Game 2+ waiting
+	// players are already bound to their active GC/Pro/VPAD pad when CSS returns.
+	// Steady state is a 2-word guest RAM check with zero guest calls.
+	inline constexpr bool ShouldRebindLiveOnlineCssCursor(
+		int localSlotIdx,
+		bool cursorActive,
+		int32_t guestCursorPadSlot,
+		int32_t wantPadSlot,
+		uint64_t livePadEpoch,
+		uint64_t appliedCssCursorEpoch) noexcept
+	{
+		if (localSlotIdx < 0 || localSlotIdx >= 4)
+			return false;
+		if (!cursorActive)
+			return false;
+		if (wantPadSlot < 0 || wantPadSlot >= 26)
+			return false;
+		return (livePadEpoch != appliedCssCursorEpoch) || (guestCursorPadSlot != wantPadSlot);
+	}
+
 	// Minimum frames the current local pad must remain idle before a deliberate digital button
 	// press on another port/channel is permitted to claim Online CSS / Practice ownership.
 	// Prevents plugged-in Port 1 stick drift or accidental bumps from hijacking Port 2..8 / KPAD 1..6.

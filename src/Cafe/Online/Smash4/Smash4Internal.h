@@ -495,16 +495,21 @@ namespace Smash4Online::Detail
 	struct LocalOnlinePadRuntimeState
 	{
 		std::atomic<uint32_t> binding{ LocalOnlinePadBinding{}.Pack() };
-		std::atomic<uint32_t> bindingEpoch{ 0u };
-		uint32_t appliedCssCursorEpoch = 0u;
+		std::atomic<uint64_t> bindingEpoch{ 0u };
+		std::atomic<uint64_t> appliedCssCursorEpoch{ kUnappliedCssCursorEpoch };
 		std::array<std::atomic<uint64_t>, 8> gcPortLastActiveFrame{};
 		std::atomic<uint64_t> activePadLastActiveFrame{ 0u };
+
+		void InvalidateAppliedCssCursorEpoch() noexcept
+		{
+			appliedCssCursorEpoch.store(kUnappliedCssCursorEpoch, std::memory_order_release);
+		}
 
 		void Reset() noexcept
 		{
 			binding.store(LocalOnlinePadBinding{}.Pack(), std::memory_order_release);
 			bindingEpoch.store(0u, std::memory_order_release);
-			appliedCssCursorEpoch = 0u;
+			appliedCssCursorEpoch.store(kUnappliedCssCursorEpoch, std::memory_order_release);
 			activePadLastActiveFrame.store(0u, std::memory_order_release);
 			for (auto& f : gcPortLastActiveFrame)
 				f.store(0u, std::memory_order_release);

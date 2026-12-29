@@ -1383,17 +1383,13 @@ namespace Smash4Online::Detail
 		if (uiPadMgr < 0x10000000u || !memory_isAddressRangeAccessible(uiPadMgr + 0x84u, 4u))
 			return false;
 		const int32_t activePadSlot = static_cast<int32_t>(ReadBE32(uiPadMgr + 0x84u));
-		LocalOnlinePadBinding decoded{};
-		if (!DecodeRetailPadSlot(activePadSlot, decoded))
-			return false;
 		const LocalOnlinePadBinding prev = LoadLocalOnlinePadBinding();
-		// Never overwrite an already-explicitly-chosen non-VPAD controller with default padSlot 0
-		// if UiPadManager has not yet recorded a real input press on VPAD 0.
-		if (activePadSlot == 0 && prev.explicitlyChosen && prev.source != LocalPadSource::Vpad)
-		{
-			if (memory_isAddressRangeAccessible(uiPadMgr + 0x88u, 4u) && ReadBE32(uiPadMgr + 0x88u) == 0u)
-				return false;
-		}
+		LocalOnlinePadBinding decoded{};
+		// Retail UiPadManager initializes +0x84 = 0 (VPAD 0) at cold boot before any human
+		// presses a button. Never promote unchosen cold-boot default padSlot 0 to explicitlyChosen;
+		// explicit VPAD 0 presses are already marked by FilterVpadInput -> FilterCanonicalMenuInput.
+		if (!ShouldAdoptRetailUiPadSlot(activePadSlot, prev, decoded))
+			return false;
 		const bool changed = StoreLocalOnlinePadBinding(decoded, /*allowCssCursorRebind=*/false);
 		if (changed)
 		{

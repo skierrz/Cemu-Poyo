@@ -3867,6 +3867,9 @@ namespace Smash4Online
 			if (!Rollback::RestoreBaseSnapshot(coreIndex))
 				return false;
 			ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().BumpSnapshotRestoreEpoch();
+			// Guest RAM was rewound to BaseSnapshot: invalidate appliedCssCursorEpoch so host
+			// state never assumes guest cursor[localSlot]->+0x04/+0x38 still matches activePad.
+			g_localOnlinePadState.InvalidateAppliedCssCursorEpoch();
 
 			if (capturedSave)
 			{
@@ -4097,6 +4100,12 @@ namespace Smash4Online
 			Rollback::DisengageGameplayMatchRollback();
 			WriteBE32(kVaGlobalModeId, 0x01u);
 			RestoreMeleeBattleModeInGuest(/*onlyIfWaitingRoomMode=*/false);
+			// BaseSnapshot already completed CursorManager::Init with P1 Human (kind==2);
+			// sync post-Init guest pad-slot tables cleanly to activePad while preserving RSO-INV-5.
+			const bool slot0Human =
+				memory_isAddressRangeAccessible(kVaCssSelectionBlock + 0x18u + 0x06u, 1u) &&
+				(ReadU8(kVaCssSelectionBlock + 0x18u + 0x06u) == 2u);
+			WriteCssPadSlotsToGuest(0, slot0Human);
 			const PracticeExitCssState exitCss = ResolvePracticeExitCssState();
 			uint8_t rememberedFid = 4u;
 			uint8_t rememberedCid = 0u;

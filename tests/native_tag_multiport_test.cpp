@@ -935,6 +935,179 @@ namespace
 		NTMP_CHECK(!ShouldAllowLocalTagPersistenceMutation(false, false, false, true, false));
 		NTMP_CHECK(!ShouldAllowLocalTagPersistenceMutation(false, false, false, false, true));
 	}
+
+	// 9. Bug #343 regression suite:
+	//    (A) Cold Boot-to-Online default UiPadManager padSlot == 0 must NEVER poison explicitlyChosen = true
+	//        (preserving ResolveInitialLocalPadSource for WUP-028 GC Ports 1..8 and mapped KPAD 0..6, while
+	//        still honoring explicit human VPAD 0 presses).
+	//    (B) Post-RestoreBaseSnapshot reconciliation must rebind live CSS cursor[0..3] whenever host epoch
+	//        is invalidated (kUnappliedCssCursorEpoch) OR live guest cursor->+0x38 disagrees with wantPadSlot
+	//        even when livePadEpoch == appliedCssCursorEpoch == 1 (including Ranked Blind Pick / G2+ locked CSS),
+	//        while preserving RSO-INV-5 / G8.5 1v1 CSS pad-slot safety.
+	void TestBug343BootToOnlineAndBaseSnapshotCursorReconcile()
+	{
+		using namespace Smash4Online;
+
+		// (A1) Cold Boot-to-Online default padSlot == 0 with unchosen binding MUST be rejected.
+		{
+			const LocalOnlinePadBinding coldDefault{};
+			NTMP_CHECK(!coldDefault.explicitlyChosen);
+			LocalOnlinePadBinding dec{};
+			NTMP_CHECK(!ShouldAdoptRetailUiPadSlot(0, coldDefault, dec));
+
+			// Because explicitlyChosen remains false, ResolveInitialLocalPadSource selects KPAD 0..6
+			// (e.g. DirectInput MAGIC-NS mapped as Wii U Pro Controller with zero VPAD0 configured)
+			// BEFORE CursorManager::Init & BaseSnapshot capture.
+			for (uint32_t ch = 0u; ch < 7u; ++ch)
+			{
+				const auto sel = ResolveInitialLocalPadSource(
+					coldDefault.explicitlyChosen, coldDefault.source, coldDefault.gcPort,
+					/*hasPhysicalGc=*/false, 0u, /*hasConfiguredVpad0=*/false, /*hasConfiguredKpad=*/true,
+					coldDefault.kpadChannel, ch);
+				NTMP_CHECK(sel.source == LocalPadSource::Kpad);
+				NTMP_CHECK(sel.kpadChannel == ch);
+				LocalOnlinePadBinding seeded{ sel.source, 0u, static_cast<uint8_t>(sel.kpadChannel), 0u, false };
+				NTMP_CHECK(ResolveRetailPadSlot(seeded) == static_cast<int8_t>(2 + ch));
+				// Subsequent SyncActiveLocalPadFromRetailUiPadManager with default padSlot 0 still rejects!
+				NTMP_CHECK(!ShouldAdoptRetailUiPadSlot(0, seeded, dec));
+			}
+
+			// Connected WUP-028 GC Adapter Ports 1..8 (even when VPAD0 IS configured!) stay selected.
+			for (uint32_t gp = 0u; gp < 8u; ++gp)
+			{
+				const auto sel = ResolveInitialLocalPadSource(
+					coldDefault.explicitlyChosen, coldDefault.source, coldDefault.gcPort,
+					/*hasPhysicalGc=*/true, gp, /*hasConfiguredVpad0=*/true, /*hasConfiguredKpad=*/true,
+					0u, 0u);
+				NTMP_CHECK(sel.source == LocalPadSource::GameCube);
+				NTMP_CHECK(sel.gcPort == gp);
+				LocalOnlinePadBinding seeded{ sel.source, static_cast<uint8_t>(sel.gcPort), 0u, 0u, false };
+				NTMP_CHECK(ResolveRetailPadSlot(seeded) == static_cast<int8_t>(9 + gp));
+				NTMP_CHECK(!ShouldAdoptRetailUiPadSlot(0, seeded, dec));
+			}
+
+			// Explicit human VPAD 0 press (already marked explicitlyChosen=true by FilterVpadInput)
+			// stays honored!
+			const LocalOnlinePadBinding explicitVpad0{ LocalPadSource::Vpad, 0u, 0u, 0u, true };
+			NTMP_CHECK(ShouldAdoptRetailUiPadSlot(0, explicitVpad0, dec));
+			NTMP_CHECK(dec == explicitVpad0);
+
+			// Explicit human VPAD ch 1 must not be overwritten by default VPAD 0.
+			const LocalOnlinePadBinding explicitVpad1{ LocalPadSource::Vpad, 0u, 0u, 1u, true };
+			NTMP_CHECK(!ShouldAdoptRetailUiPadSlot(0, explicitVpad1, dec));
+
+			// Explicit human KPAD 0..6 and GC 0..7 must never be overwritten by retail default padSlot 0.
+			for (uint8_t ch = 0u; ch < 7u; ++ch)
+			{
+				const LocalOnlinePadBinding explicitKp{ LocalPadSource::Kpad, 0u, ch, 0u, true };
+				NTMP_CHECK(!ShouldAdoptRetailUiPadSlot(0, explicitKp, dec));
+			}
+			for (uint8_t gp = 0u; gp < 8u; ++gp)
+			{
+				const LocalOnlinePadBinding explicitGc{ LocalPadSource::GameCube, gp, 0u, 0u, true };
+				NTMP_CHECK(!ShouldAdoptRetailUiPadSlot(0, explicitGc, dec));
+			}
+
+			// Real non-zero retail UiPadManager slots (KPAD 2..8, GC 9..16) adopt cleanly with explicitlyChosen=true.
+			for (int32_t slot = 2; slot <= 16; ++slot)
+			{
+				NTMP_CHECK(ShouldAdoptRetailUiPadSlot(slot, coldDefault, dec));
+				NTMP_CHECK(dec.explicitlyChosen);
+				NTMP_CHECK(ResolveRetailPadSlot(dec) == slot);
+			}
+
+			// Dummy/3DS/invalid retail slots are rejected.
+			for (int32_t bad : { -1, 1, 17, 25, 26 })
+				NTMP_CHECK(!ShouldAdoptRetailUiPadSlot(bad, explicitVpad0, dec));
+		}
+
+		// (B1) Post-RestoreBaseSnapshot reconciliation across 1v1 (slot 0) and Room (slots 0..3):
+		//      Rebinds even when livePadEpoch == appliedCssCursorEpoch == 1 if guest cursor->+0x38
+		//      was rewound to 0 while host binding wants KPAD (2..8) or WUP-028 GC (9..16).
+		{
+			for (int localSlot = 0; localSlot < 4; ++localSlot)
+			{
+				for (int32_t wantPad : { 2, 3, 8, 9, 10, 12, 13, 16 })
+				{
+					// Exact #343 deadlock condition: host epoch == applied epoch == 1, guest RAM rewound to 0.
+					NTMP_CHECK(ShouldRebindLiveOnlineCssCursor(
+						localSlot, /*cursorActive=*/true, /*guestCursorPadSlot=*/0, wantPad,
+						/*livePadEpoch=*/1u, /*appliedCssCursorEpoch=*/1u));
+
+					// Invalidated applied epoch after RestoreBaseSnapshot or fresh CSS entry.
+					NTMP_CHECK(ShouldRebindLiveOnlineCssCursor(
+						localSlot, /*cursorActive=*/true, wantPad, wantPad,
+						/*livePadEpoch=*/1u, kUnappliedCssCursorEpoch));
+
+					// Steady-state after verified rebind: exact 2-word match -> false (zero guest calls).
+					NTMP_CHECK(!ShouldRebindLiveOnlineCssCursor(
+						localSlot, /*cursorActive=*/true, wantPad, wantPad,
+						/*livePadEpoch=*/1u, /*appliedCssCursorEpoch=*/1u));
+
+					// Live controller switch on CSS bumps bindingEpoch (1 -> 2) -> rebinds immediately.
+					NTMP_CHECK(ShouldRebindLiveOnlineCssCursor(
+						localSlot, /*cursorActive=*/true, wantPad, wantPad,
+						/*livePadEpoch=*/2u, /*appliedCssCursorEpoch=*/1u));
+
+					// Inactive cursor (pre-CursorManager::Init or Room sit-out) -> must wait (false).
+					NTMP_CHECK(!ShouldRebindLiveOnlineCssCursor(
+						localSlot, /*cursorActive=*/false, 0, wantPad,
+						/*livePadEpoch=*/1u, kUnappliedCssCursorEpoch));
+				}
+			}
+
+			// Out-of-range localSlot (-1 awaiting RoomReply, 4) or invalid wantPadSlot -> false.
+			NTMP_CHECK(!ShouldRebindLiveOnlineCssCursor(-1, true, 0, 2, 1u, kUnappliedCssCursorEpoch));
+			NTMP_CHECK(!ShouldRebindLiveOnlineCssCursor(4, true, 0, 2, 1u, kUnappliedCssCursorEpoch));
+			NTMP_CHECK(!ShouldRebindLiveOnlineCssCursor(0, true, 0, -1, 1u, kUnappliedCssCursorEpoch));
+			NTMP_CHECK(!ShouldRebindLiveOnlineCssCursor(0, true, 0, 26, 1u, kUnappliedCssCursorEpoch));
+		}
+
+		// (B2) End-to-end #343 Ranked Blind Pick & Unranked Waiting Room Cancel state-machine replay:
+		//      Even if BaseSnapshot was captured with guest cursor[0]->+0x38 == 0 (e.g. dual VPAD+Pro
+		//      user who switched to Pro/GC after BaseSnapshot), RestoreBaseSnapshot invalidates
+		//      appliedCssCursorEpoch, exitPracticeToCss writes post-Init Human pad slots (preserving
+		//      RSO-INV-5 / G8.5), and HookCssUpdate reconciles cursor[0] immediately even when lockedNow=true.
+		{
+			const std::array<LocalOnlinePadBinding, 3> targets = {
+				LocalOnlinePadBinding{ LocalPadSource::Kpad, 0u, 0u, 0u, true },
+				LocalOnlinePadBinding{ LocalPadSource::GameCube, 0u, 0u, 0u, true },
+				LocalOnlinePadBinding{ LocalPadSource::GameCube, 5u, 0u, 0u, true },
+			};
+			for (const auto& activePad : targets)
+			{
+				const int32_t wantPad = static_cast<int32_t>(ResolveRetailPadSlot(activePad));
+				uint64_t bindingEpoch = 1u;
+				uint64_t appliedEpoch = 1u;
+				int32_t guestCursorPad = wantPad;
+				int32_t baseSnapshotCursorPad = 0; // VPAD 0 frozen in BaseSnapshot
+
+				// Practice Waiting Room -> Match Found (Ranked Blind Pick) or CancelMatchmaking -> RestoreBaseSnapshot:
+				guestCursorPad = baseSnapshotCursorPad;
+				appliedEpoch = kUnappliedCssCursorEpoch;
+
+				// exitPracticeToCss post-Init Human slot0 table sync (RSO-INV-5: Human kind==2 -> bound; Empty -> 0xFF).
+				const auto humanSlots = BuildOnlineCssEntryPadSlots(
+					0, /*slotAlreadyHuman=*/true, activePad.source, activePad.gcPort, activePad.kpadChannel);
+				NTMP_CHECK(humanSlots[0] == static_cast<uint8_t>(wantPad));
+				for (size_t s = 1u; s < 8u; ++s)
+					NTMP_CHECK(humanSlots[s] == 0xFFu);
+
+				const auto emptySlots = BuildOnlineCssEntryPadSlots(
+					0, /*slotAlreadyHuman=*/false, activePad.source, activePad.gcPort, activePad.kpadChannel);
+				for (uint8_t v : emptySlots)
+					NTMP_CHECK(v == 0xFFu);
+
+				// First CSS frame back (even with lockedNow==true in Ranked Blind Pick / G2+ wait):
+				NTMP_CHECK(ShouldRebindLiveOnlineCssCursor(0, true, guestCursorPad, wantPad, bindingEpoch, appliedEpoch));
+				guestCursorPad = wantPad;
+				appliedEpoch = bindingEpoch;
+
+				// Subsequent steady-state CSS frames: zero guest calls.
+				NTMP_CHECK(!ShouldRebindLiveOnlineCssCursor(0, true, guestCursorPad, wantPad, bindingEpoch, appliedEpoch));
+			}
+		}
+	}
 } // namespace
 
 int main()
@@ -949,6 +1122,7 @@ int main()
 	TestBootReadinessAccountReloadAndSaveDataReconcile();
 	TestPersistentTagOverlayPropertyRounds();
 	TestReplayAndSpectateTagPersistenceIsolation();
+	TestBug343BootToOnlineAndBaseSnapshotCursorReconcile();
 
 	if (g_failures != 0)
 	{
