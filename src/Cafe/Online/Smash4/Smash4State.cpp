@@ -108,6 +108,8 @@ namespace Smash4Online::Detail
 			g_disconnectCountdownFrames = 0;
 			g_lrasHoldFrames = 0;
 		}
+		if (ShouldClearPauseQuitHintOnPhase(next))
+			g_pauseQuitHintFrames.store(0, std::memory_order_release);
 		if (g_bootJoinCurtainIsMatchLaunch && ShouldDisarmMatchLaunchCurtainOnPhase(next))
 		{
 			g_bootJoinCurtainActive.store(false, std::memory_order_release);
@@ -176,6 +178,8 @@ namespace Smash4Online::Detail
 	bool g_hasStageInitCore = false;
 	bool g_hasFadeMgrFinishImmediate = false;
 	bool g_hasHomeButtonSetLock = false;
+	bool g_hasPopupManagerForceClose = false;
+	bool g_hasBattleHudClosePause = false;
 	std::atomic<bool> g_bootToOnlinePending{ false };
 	std::atomic<bool> g_bootToOnlineWantWifiView{ false };
 	std::atomic<bool> g_returnToOnlineMenuOnExit{ false };

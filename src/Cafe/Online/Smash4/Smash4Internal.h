@@ -401,6 +401,8 @@ namespace Smash4Online::Detail
 	extern bool g_hasStageInitCore;
 	extern bool g_hasFadeMgrFinishImmediate;
 	extern bool g_hasHomeButtonSetLock;
+	extern bool g_hasPopupManagerForceClose;
+	extern bool g_hasBattleHudClosePause;
 	extern std::atomic<bool> g_bootToOnlinePending;
 	extern std::atomic<bool> g_bootToOnlineWantWifiView;
 	extern std::atomic<bool> g_returnToOnlineMenuOnExit;
@@ -1060,6 +1062,9 @@ namespace Smash4Online::Detail
 	bool ShouldBlockOnlineMenuAction(std::string& bannerOut);
 	void HideDisabledWifiMenuTiles(PoyoBridge::GuestHookContext& ctx, uint32_t viewThis) noexcept;
 	void ClearStuckFadeOutIfNeeded(PoyoBridge::GuestHookContext& ctx) noexcept;
+	void ForceCloseStuckBattlePopupNoCtx() noexcept;
+	void ClearStuckBattlePopupIfNeeded(PoyoBridge::GuestHookContext& ctx) noexcept;
+	void ClearActiveBattlePauseAndPopupIfNeeded(PoyoBridge::GuestHookContext& ctx) noexcept;
 	bool MaybePromptUpdateRequiredIfBlocked(bool allowRefresh = false) noexcept;
 	bool MaybePromptMaintenanceIfBlocked(bool allowRefresh = false) noexcept;
 	void ApplyWaitingRoomBattleModeToGuest() noexcept;

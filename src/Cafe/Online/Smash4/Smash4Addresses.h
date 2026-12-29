@@ -388,7 +388,17 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaPopupManagerShow = 0x02882200u;
 	constexpr uint32_t kVaPopupManagerGetResult = 0x0288220Cu;
 	constexpr uint32_t kVaPopupManagerClose = 0x0288221Cu;
+	constexpr uint32_t kVaPopupManagerForceClose = 0x02882250u;
 	constexpr uint32_t kVaPopupManagerIsBusy = 0x02882340u;
+	constexpr uint32_t kPopupManagerTypeOff = 0x10u;
+	constexpr uint32_t kPopupManagerStateOff = 0xAE0u;
+	constexpr uint32_t kPopupManagerForceCloseFlagOff = 0xAF1u;
+	constexpr uint32_t kVaBattleHudPtr = 0x1033BCB4u;
+	constexpr uint32_t kBattleHudPauseMenuOff = 0x77Cu;
+	constexpr uint32_t kVaBattleHudClosePause = 0x028FB6B0u;
+	constexpr uint32_t kPauseMenuStateCurOff = 0xD0u;
+	constexpr uint32_t kPauseMenuStateNextOff = 0xD8u;
+	constexpr uint32_t kPauseMenuInactiveState = 17u;
 	constexpr uint32_t kVaFixedStrDtor = 0x033FE694u;
 	constexpr uint32_t kVaCssBaseFinalize = 0x02050D74u;
 	constexpr uint32_t kVaCharaFaceOnEvent = 0x028B0380u;

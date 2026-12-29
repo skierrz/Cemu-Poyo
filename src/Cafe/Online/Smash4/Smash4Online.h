@@ -1185,6 +1185,71 @@ namespace Smash4Online
 		return !IsMeleePauseInQuitPipeline(curStateFn);
 	}
 
+	// USA v304 BattleHud (*[0x1033BCB4]) -> PauseMenu (+0x77C) state machine (+0xD0/+0xD8):
+	// PauseMenu::Update (0x02677820) returns immediately only in state 17 (Inactive).
+	// PauseMenu::Close (0x02679864) writes nextState = 17 and hides pause_mc; checking
+	// nextState == 17 prevents duplicate same-frame BattleHud::ClosePause calls.
+	inline constexpr bool ShouldCloseActiveBattlePauseMenu(
+		uint32_t pauseMenuCurState,
+		uint32_t pauseMenuNextState) noexcept
+	{
+		constexpr uint32_t kInactive = 17u;
+		constexpr uint32_t kNoPending = 0xFFFFFFFFu;
+		if (pauseMenuNextState == kInactive)
+			return false;
+		if (pauseMenuCurState != kInactive)
+			return true;
+		return pauseMenuNextState != kNoPending;
+	}
+
+	// USA v304 global PopupManager (*[0x102F7070]) persists across MeleeScene -> CSS.
+	// Retail MeleeScene::onExitBattle (0x02FBA478) never closes PopupManager; when a match
+	// aborts after native PauseMenu opens "End the battle?" (MmenPopup_226), ForceClose
+	// (0x02882250, +0xAF1 = 1) dismisses any opening/interactive popup (states 1..3) silently
+	// without touching already-closing popups (states 4..6) or host-owned CSS/menu popups.
+	inline constexpr bool ShouldForceCloseStuckBattlePopup(
+		uint32_t popupState,
+		uint8_t requestCloseHard,
+		bool hostNativePopupOpen) noexcept
+	{
+		if (hostNativePopupOpen)
+			return false;
+		return popupState >= 1u && popupState <= 3u && requestCloseHard == 0u;
+	}
+
+	// Clear the in-match "Hold L+R+A+START to quit" toast whenever leaving active gameplay.
+	inline constexpr bool ShouldClearPauseQuitHintOnPhase(MatchLifecyclePhase next) noexcept
+	{
+		return next == MatchLifecyclePhase::ReturningToCss ||
+		       next == MatchLifecyclePhase::CssInteractive ||
+		       next == MatchLifecyclePhase::MatchEndedPendingExit ||
+		       next == MatchLifecyclePhase::Disabled;
+	}
+
+	struct BattleAbortUiCleanupPlan
+	{
+		bool closeBattleHudPause = false;
+		bool forceClosePopupMgr = false;
+	};
+
+	inline constexpr BattleAbortUiCleanupPlan ResolveBattleAbortUiCleanup(
+		bool inActiveBattleScene,
+		bool battleHudLive,
+		uint32_t pauseMenuCurState,
+		uint32_t pauseMenuNextState,
+		bool popupMgrLive,
+		uint32_t popupState,
+		uint8_t requestCloseHard,
+		bool hostNativePopupOpen) noexcept
+	{
+		BattleAbortUiCleanupPlan plan{};
+		if (inActiveBattleScene && battleHudLive)
+			plan.closeBattleHudPause = ShouldCloseActiveBattlePauseMenu(pauseMenuCurState, pauseMenuNextState);
+		if (popupMgrLive)
+			plan.forceClosePopupMgr = ShouldForceCloseStuckBattlePopup(popupState, requestCloseHard, hostNativePopupOpen);
+		return plan;
+	}
+
 	// INVARIANT-TIMING(retail MeleeScene State_IntroWait -> State_Battle lasts ~206 frames
 	// from Frame 0 across READY/3-2-1-GO; cap at 270 frames = 4.5s so stalled mod intros still abort).
 	inline constexpr uint32_t kMaxIntroAbortDeferFrames = 270u;

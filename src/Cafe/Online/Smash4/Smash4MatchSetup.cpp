@@ -1923,6 +1923,7 @@ namespace Smash4Online::Detail
 				WriteBE32(meleePausePtr + 0x1F8u, 0x02FC6300u);
 			}
 		}
+		ForceCloseStuckBattlePopupNoCtx();
 		return true;
 	}
 

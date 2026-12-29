@@ -3410,6 +3410,164 @@ namespace
 			CHECK(!beat.active && !beat.ShouldFinishNow(9999ull), "Reset clears beat immediately on abort/peer-left");
 		}
 	}
+
+	// Suite 24: Bug #333 - Direct 1v1 / Pause-ON match abort leaves native "End the battle?"
+	// PopupManager modal (*[0x102F7070], MmenPopup_226) and BattleHud PauseMenu (*[0x1033BCB4]+0x77C)
+	// stuck on Online CSS (and permanently undismissible when localSlot != 0).
+	void TestSuite24_Bug333EndBattlePausePopupCssCleanup()
+	{
+		using namespace Smash4Online;
+		using namespace Smash4Online::Addresses;
+
+		// 1. Exact USA v304 cross_f.rpx address and offset constants
+		CHECK(kVaPopupManagerPtr == 0x102F7070u, "PopupManager global pointer VA matches USA v304");
+		CHECK(kVaPopupManagerForceClose == 0x02882250u, "PopupManager::ForceClose VA matches USA v304");
+		CHECK(kPopupManagerStateOff == 0xAE0u, "PopupManager state offset (+0xAE0) matches USA v304");
+		CHECK(kPopupManagerTypeOff == 0x10u, "PopupManager type offset (+0x10) matches USA v304");
+		CHECK(kPopupManagerForceCloseFlagOff == 0xAF1u, "PopupManager silent close flag (+0xAF1) matches USA v304");
+		CHECK(kVaBattleHudPtr == 0x1033BCB4u, "BattleHud global pointer VA matches USA v304");
+		CHECK(kBattleHudPauseMenuOff == 0x77Cu, "BattleHud->PauseMenu offset (+0x77C) matches USA v304");
+		CHECK(kVaBattleHudClosePause == 0x028FB6B0u, "BattleHud::ClosePause VA matches USA v304");
+		CHECK(kPauseMenuStateCurOff == 0xD0u, "PauseMenu curState offset (+0xD0) matches USA v304");
+		CHECK(kPauseMenuStateNextOff == 0xD8u, "PauseMenu nextState offset (+0xD8) matches USA v304");
+		CHECK(kPauseMenuInactiveState == 17u, "PauseMenu inactive state is 17");
+
+		// 2. Pure PauseMenu close predicate (idempotent, handles pending open & pending close)
+		CHECK(!ShouldCloseActiveBattlePauseMenu(17u, 0xFFFFFFFFu), "Inactive PauseMenu needs no close");
+		CHECK(!ShouldCloseActiveBattlePauseMenu(17u, 17u), "Inactive PauseMenu with redundant next=17 needs no close");
+		CHECK(!ShouldCloseActiveBattlePauseMenu(14u, 17u), "PauseMenu already closing to 17 avoids same-frame double-call");
+		CHECK(!ShouldCloseActiveBattlePauseMenu(3u, 17u), "Active PauseMenu already transitioning to 17 avoids double-call");
+		CHECK(ShouldCloseActiveBattlePauseMenu(17u, 1u), "Pending PauseMenu open (17 -> 1) MUST close immediately");
+		CHECK(ShouldCloseActiveBattlePauseMenu(3u, 0xFFFFFFFFu), "Active PauseMenu (Case 3) MUST close on abort");
+		CHECK(ShouldCloseActiveBattlePauseMenu(3u, 14u), "PauseMenu entering End-Battle Case 14 MUST close on abort");
+		CHECK(ShouldCloseActiveBattlePauseMenu(14u, 0xFFFFFFFFu), "PauseMenu in End-Battle Case 14 MUST close on abort");
+		CHECK(ShouldCloseActiveBattlePauseMenu(12u, 0xFFFFFFFFu), "PauseMenu popup Case 12 MUST close on abort");
+		CHECK(ShouldCloseActiveBattlePauseMenu(13u, 0xFFFFFFFFu), "PauseMenu popup Case 13 MUST close on abort");
+
+		// 3. Pure PopupManager silent ForceClose predicate (states 1..3 only, host popup safe, idempotent)
+		CHECK(!ShouldForceCloseStuckBattlePopup(0u, 0u, false), "Idle PopupManager (state 0) needs no force-close");
+		CHECK(ShouldForceCloseStuckBattlePopup(1u, 0u, false), "Opening battle popup (state 1) MUST arm ForceClose");
+		CHECK(ShouldForceCloseStuckBattlePopup(2u, 0u, false), "FadeIn battle popup (state 2) MUST arm ForceClose");
+		CHECK(ShouldForceCloseStuckBattlePopup(3u, 0u, false), "Interactive End-Battle popup (state 3) MUST arm ForceClose");
+		CHECK(!ShouldForceCloseStuckBattlePopup(1u, 1u, false), "Already-armed state 1 popup is idempotent");
+		CHECK(!ShouldForceCloseStuckBattlePopup(2u, 1u, false), "Already-armed state 2 popup is idempotent");
+		CHECK(!ShouldForceCloseStuckBattlePopup(3u, 1u, false), "Already-armed state 3 popup is idempotent");
+		CHECK(!ShouldForceCloseStuckBattlePopup(4u, 0u, false), "CloseWait (state 4) already closing");
+		CHECK(!ShouldForceCloseStuckBattlePopup(5u, 0u, false), "ClosingOut (state 5) already closing");
+		CHECK(!ShouldForceCloseStuckBattlePopup(6u, 0u, false), "Cooldown (state 6) already hidden");
+		CHECK(!ShouldForceCloseStuckBattlePopup(3u, 0u, true), "Host-owned CSS/Menu native popup is never clobbered");
+
+		// 4. Unified phase-based cleanup of in-match pause quit hint toast
+		CHECK(ShouldClearPauseQuitHintOnPhase(MatchLifecyclePhase::ReturningToCss), "ReturningToCss clears pause quit hint");
+		CHECK(ShouldClearPauseQuitHintOnPhase(MatchLifecyclePhase::CssInteractive), "CssInteractive clears pause quit hint");
+		CHECK(ShouldClearPauseQuitHintOnPhase(MatchLifecyclePhase::MatchEndedPendingExit), "MatchEndedPendingExit clears pause quit hint");
+		CHECK(ShouldClearPauseQuitHintOnPhase(MatchLifecyclePhase::Disabled), "Disabled clears pause quit hint");
+		CHECK(!ShouldClearPauseQuitHintOnPhase(MatchLifecyclePhase::InMatchActive), "InMatchActive preserves active pause quit hint");
+		CHECK(!ShouldClearPauseQuitHintOnPhase(MatchLifecyclePhase::LaunchingMatch), "LaunchingMatch does not suppress in-match hint");
+
+		// 5. Unified ResolveBattleAbortUiCleanup matrix (in-battle vs post-onExitBattle / PushCSS)
+		{
+			const auto inBattle = ResolveBattleAbortUiCleanup(
+				/*inActiveBattleScene=*/true, /*battleHudLive=*/true,
+				/*pauseMenuCurState=*/14u, /*pauseMenuNextState=*/0xFFFFFFFFu,
+				/*popupMgrLive=*/true, /*popupState=*/3u, /*requestCloseHard=*/0u,
+				/*hostNativePopupOpen=*/false);
+			CHECK(inBattle.closeBattleHudPause && inBattle.forceClosePopupMgr,
+				"In-battle abort closes BOTH PauseMenu (Case 14) and PopupManager (End the battle?)");
+
+			const auto sameFrameRetry = ResolveBattleAbortUiCleanup(
+				/*inActiveBattleScene=*/true, /*battleHudLive=*/true,
+				/*pauseMenuCurState=*/14u, /*pauseMenuNextState=*/17u,
+				/*popupMgrLive=*/true, /*popupState=*/3u, /*requestCloseHard=*/1u,
+				/*hostNativePopupOpen=*/false);
+			CHECK(!sameFrameRetry.closeBattleHudPause && !sameFrameRetry.forceClosePopupMgr,
+				"Same-frame retry after cleanup is a strict no-op");
+
+			const auto postExit = ResolveBattleAbortUiCleanup(
+				/*inActiveBattleScene=*/false, /*battleHudLive=*/true,
+				/*pauseMenuCurState=*/14u, /*pauseMenuNextState=*/0xFFFFFFFFu,
+				/*popupMgrLive=*/true, /*popupState=*/3u, /*requestCloseHard=*/0u,
+				/*hostNativePopupOpen=*/false);
+			CHECK(!postExit.closeBattleHudPause && postExit.forceClosePopupMgr,
+				"Post-onExitBattle / PushCSS never calls BattleHud::ClosePause but still force-closes leaked PopupManager");
+
+			const auto hostCssPopup = ResolveBattleAbortUiCleanup(
+				/*inActiveBattleScene=*/false, /*battleHudLive=*/false,
+				/*pauseMenuCurState=*/17u, /*pauseMenuNextState=*/0xFFFFFFFFu,
+				/*popupMgrLive=*/true, /*popupState=*/3u, /*requestCloseHard=*/0u,
+				/*hostNativePopupOpen=*/true);
+			CHECK(!hostCssPopup.closeBattleHudPause && !hostCssPopup.forceClosePopupMgr,
+				"Host-owned CSS native popup is preserved on PushCSS");
+		}
+
+		// 6. End-to-end Bug #333 simulation: Direct 1v1 P2 (localSlot=1) pauses -> Case 14 opens
+		//    MmenPopup_226 ("End the battle?") -> 15f LRAS fires -> PauseMenu closed + PopupManager
+		//    completes retail State 1->2->3->4->5->6->0 before CSS (and fast SceneReplace fallback).
+		{
+			struct SimPopupMgr
+			{
+				uint32_t state = 0u; // 0..6
+				uint8_t closeHard = 0u;
+				int waitTicks = 0;
+				void Open() { state = 1u; closeHard = 0u; waitTicks = 0; }
+				void ForceClose() { if (state != 0u) closeHard = 1u; }
+				void Step()
+				{
+					if (state == 1u) { state = 2u; waitTicks = 0; }
+					else if (state == 2u) { if (++waitTicks >= 8) { state = 3u; waitTicks = 0; } }
+					else if (state == 3u)
+					{
+						// Controller input locked to P2 (slot 1) is unreachable on CSS; only closeHard exits.
+						if (closeHard != 0u) { state = 4u; waitTicks = 0; }
+					}
+					else if (state == 4u) { if (++waitTicks > 12) { state = 5u; waitTicks = 0; } }
+					else if (state == 5u) { if (++waitTicks >= 8) { state = 6u; waitTicks = 0; } }
+					else if (state == 6u) { if (++waitTicks >= 3) { state = 0u; closeHard = 0u; waitTicks = 0; } }
+				}
+			};
+			struct SimPauseMenu
+			{
+				uint32_t cur = 17u;
+				uint32_t next = 0xFFFFFFFFu;
+				void Promote() { if (next != 0xFFFFFFFFu) { cur = next; next = 0xFFFFFFFFu; } }
+				void Close() { next = 17u; }
+			};
+
+			// Scenario A: Direct 1v1 LRAS while paused with "End the battle?" open
+			SimPopupMgr popup{};
+			SimPauseMenu pauseMenu{};
+			pauseMenu.cur = 14u;
+			popup.Open();
+			for (int f = 0; f < 10; ++f) popup.Step();
+			CHECK(popup.state == 3u, "End the battle? reached interactive state 3 during 15f LRAS hold");
+
+			// Frame 15: LRAS abort triggers -> HookCheckLras / HookPauseUpdatePaused runs cleanup
+			const auto planA = ResolveBattleAbortUiCleanup(
+				true, true, pauseMenu.cur, pauseMenu.next, true, popup.state, popup.closeHard, false);
+			CHECK(planA.closeBattleHudPause && planA.forceClosePopupMgr, "Abort arms PauseMenu + PopupManager close");
+			if (planA.closeBattleHudPause) pauseMenu.Close();
+			if (planA.forceClosePopupMgr) popup.ForceClose();
+
+			// During ~60f native white fade + MeleeScene teardown, PauseMenu stays 17 and PopupManager drains to 0
+			for (int f = 0; f < 60; ++f)
+			{
+				pauseMenu.Promote();
+				CHECK(pauseMenu.cur == 17u, "PauseMenu remains inactive (17) throughout abort teardown");
+				popup.Step();
+			}
+			CHECK(popup.state == 0u, "PopupManager completely vanished (state 0) before PushCSS");
+
+			// Scenario B: Fast DirectSceneReplaceToCss while PopupManager is still in state 1 (Opening)
+			SimPopupMgr fastPopup{};
+			fastPopup.Open();
+			const auto planFast = ResolveBattleAbortUiCleanup(
+				false, false, 17u, 0xFFFFFFFFu, true, fastPopup.state, fastPopup.closeHard, false);
+			CHECK(planFast.forceClosePopupMgr, "PushCSS/SceneReplace catches state-1 Opening battle popup");
+			fastPopup.ForceClose();
+			for (int f = 0; f < 50; ++f) fastPopup.Step();
+			CHECK(fastPopup.state == 0u, "Fast SceneReplace battle popup still drains cleanly to state 0 on CSS");
+		}
+	}
 } // namespace
 
 int main()
@@ -3437,12 +3595,13 @@ int main()
 	TestSuite21_V0321P0StartupAndOpenBugs();
 	TestSuite22_Bugs320To323StructuralFixes();
 	TestSuite23_V0324RankedG2CopyMayLockCoinAndRemoteSssPreview();
+	TestSuite24_Bug333EndBattlePausePopupCssCleanup();
 
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "zerobleed_and_4xm_regression_test FAILED (%d failures)\n", g_failures);
 		return 1;
 	}
-	std::printf("zerobleed_and_4xm_regression_test PASSED (23/23 suites)\n");
+	std::printf("zerobleed_and_4xm_regression_test PASSED (24/24 suites)\n");
 	return 0;
 }

@@ -261,6 +261,130 @@ namespace Smash4Online::Detail
 		}
 	}
 
+	void ForceCloseStuckBattlePopupNoCtx() noexcept
+	{
+		if (!memory_isAddressRangeAccessible(kVaPopupManagerPtr, 4u))
+			return;
+		const uint32_t popupMgr = ReadBE32(kVaPopupManagerPtr);
+		if (popupMgr < 0x10000000u || !IsGuestWritable(popupMgr, kPopupManagerForceCloseFlagOff + 1u))
+			return;
+		const uint32_t popupState = ReadBE32(popupMgr + kPopupManagerStateOff);
+		const uint8_t closeHard = ReadU8(popupMgr + kPopupManagerForceCloseFlagOff);
+		if (!ShouldForceCloseStuckBattlePopup(popupState, closeHard, g_nativePopupOpen.load(std::memory_order_acquire)))
+			return;
+		const uint32_t popupType = ReadBE32(popupMgr + kPopupManagerTypeOff);
+		// Exact byte-equivalent of USA v304 PopupManager::ForceClose (0x02882250):
+		// sets +0xAF1 = 1 so PopupManager::Update closes the battle dialog silently.
+		WriteU8(popupMgr + kPopupManagerForceCloseFlagOff, 1u);
+		cemuLog_log(LogType::Force,
+			"[Smash4OnlineUI] Armed silent close on active PopupManager battle dialog (mgr=0x{:08x} state={} type={})",
+			popupMgr, popupState, popupType);
+	}
+
+	void ClearStuckBattlePopupIfNeeded(PoyoBridge::GuestHookContext& ctx) noexcept
+	{
+		if (!memory_isAddressRangeAccessible(kVaPopupManagerPtr, 4u))
+			return;
+		const uint32_t popupMgr = ReadBE32(kVaPopupManagerPtr);
+		const bool popupLive =
+			(popupMgr >= 0x10000000u && memory_isAddressRangeAccessible(popupMgr, kPopupManagerForceCloseFlagOff + 1u));
+		if (!popupLive)
+			return;
+		const uint32_t popupState = ReadBE32(popupMgr + kPopupManagerStateOff);
+		const uint8_t closeHard = ReadU8(popupMgr + kPopupManagerForceCloseFlagOff);
+		const auto plan = ResolveBattleAbortUiCleanup(
+			/*inActiveBattleScene=*/false, /*battleHudLive=*/false,
+			kPauseMenuInactiveState, 0xFFFFFFFFu,
+			popupLive, popupState, closeHard,
+			g_nativePopupOpen.load(std::memory_order_acquire));
+		if (!plan.forceClosePopupMgr)
+			return;
+		const uint32_t popupType = ReadBE32(popupMgr + kPopupManagerTypeOff);
+		if (g_hasPopupManagerForceClose)
+		{
+			const uint32_t sr3 = ctx.gpr[3];
+			const uint32_t sr4 = ctx.gpr[4];
+			const uint32_t sr5 = ctx.gpr[5];
+			const uint32_t sr6 = ctx.gpr[6];
+			PoyoBridge::CallGuest(ctx, kVaPopupManagerForceClose, popupMgr);
+			ctx.gpr[3] = sr3;
+			ctx.gpr[4] = sr4;
+			ctx.gpr[5] = sr5;
+			ctx.gpr[6] = sr6;
+		}
+		else if (IsGuestWritable(popupMgr + kPopupManagerForceCloseFlagOff, 1u))
+		{
+			WriteU8(popupMgr + kPopupManagerForceCloseFlagOff, 1u);
+		}
+		cemuLog_log(LogType::Force,
+			"[Smash4OnlineUI] Force-closed stuck PopupManager battle dialog (mgr=0x{:08x} state={} type={})",
+			popupMgr, popupState, popupType);
+	}
+
+	void ClearActiveBattlePauseAndPopupIfNeeded(PoyoBridge::GuestHookContext& ctx) noexcept
+	{
+		uint32_t battleHud = 0u;
+		uint32_t pauseMenu = 0u;
+		uint32_t curState = kPauseMenuInactiveState;
+		uint32_t nextState = 0xFFFFFFFFu;
+		bool battleHudLive = false;
+		if (memory_isAddressRangeAccessible(kVaBattleHudPtr, 4u))
+		{
+			battleHud = ReadBE32(kVaBattleHudPtr);
+			if (battleHud >= 0x10000000u && memory_isAddressRangeAccessible(battleHud + kBattleHudPauseMenuOff, 4u))
+			{
+				pauseMenu = ReadBE32(battleHud + kBattleHudPauseMenuOff);
+				if (pauseMenu >= 0x10000000u &&
+				    memory_isAddressRangeAccessible(pauseMenu + kPauseMenuStateCurOff, 12u))
+				{
+					curState = ReadBE32(pauseMenu + kPauseMenuStateCurOff);
+					nextState = ReadBE32(pauseMenu + kPauseMenuStateNextOff);
+					battleHudLive = true;
+				}
+			}
+		}
+
+		uint32_t popupMgr = 0u;
+		uint32_t popupState = 0u;
+		uint8_t closeHard = 0u;
+		bool popupLive = false;
+		if (memory_isAddressRangeAccessible(kVaPopupManagerPtr, 4u))
+		{
+			popupMgr = ReadBE32(kVaPopupManagerPtr);
+			if (popupMgr >= 0x10000000u && memory_isAddressRangeAccessible(popupMgr, kPopupManagerForceCloseFlagOff + 1u))
+			{
+				popupState = ReadBE32(popupMgr + kPopupManagerStateOff);
+				closeHard = ReadU8(popupMgr + kPopupManagerForceCloseFlagOff);
+				popupLive = true;
+			}
+		}
+
+		const auto plan = ResolveBattleAbortUiCleanup(
+			/*inActiveBattleScene=*/true, battleHudLive, curState, nextState,
+			popupLive, popupState, closeHard,
+			g_nativePopupOpen.load(std::memory_order_acquire));
+
+		if (plan.closeBattleHudPause && g_hasBattleHudClosePause)
+		{
+			const uint32_t sr3 = ctx.gpr[3];
+			const uint32_t sr4 = ctx.gpr[4];
+			const uint32_t sr5 = ctx.gpr[5];
+			const uint32_t sr6 = ctx.gpr[6];
+			PoyoBridge::CallGuest(ctx, kVaBattleHudClosePause, battleHud);
+			ctx.gpr[3] = sr3;
+			ctx.gpr[4] = sr4;
+			ctx.gpr[5] = sr5;
+			ctx.gpr[6] = sr6;
+			cemuLog_log(LogType::Force,
+				"[Smash4OnlineUI] Closed active BattleHud/PauseMenu on match abort (hud=0x{:08x} pauseMenu=0x{:08x} curState={} nextState={})",
+				battleHud, pauseMenu, curState, nextState);
+		}
+		if (plan.forceClosePopupMgr)
+		{
+			ClearStuckBattlePopupIfNeeded(ctx);
+		}
+	}
+
 	void EnsureMenuCommonFullModeIfNeeded(PoyoBridge::GuestHookContext& ctx) noexcept
 	{
 		// USA v304 MenuCommonMgr (*[0x102F900C]): SystemIngameCallScene::OnEnter (0x0224A960)
@@ -406,6 +530,11 @@ namespace Smash4Online::Detail
 			mgr, curScene, g_hasSceneReqSetName ? 1 : 0, acc ? 1 : 0, nextSceneVa);
 		if (mgr >= 0x01000000u && g_hasSceneReqSetName && acc)
 		{
+			if (curScene == "MeleeScene" &&
+			    (nextSceneVa == kVaMeleeLocalSeqSceneName || nextSceneVa == kVaMenuSequenceSceneName))
+			{
+				ClearActiveBattlePauseAndPopupIfNeeded(ctx);
+			}
 			if (nextSceneVa == kVaMenuSequenceSceneName)
 				EnsureMenuCommonFullModeIfNeeded(ctx);
 			uint8_t* reqPtr = memory_getPointerFromVirtualOffset(sceneReqVa);
@@ -417,6 +546,8 @@ namespace Smash4Online::Detail
 			if (g_hasMenuTearDown && curScene == "MenuButtonSequenceScene")
 				PoyoBridge::CallGuest(ctx, kVaMenuTearDown);
 			ClearStuckFadeOutIfNeeded(ctx);
+			if (nextSceneVa == kVaMeleeLocalSeqSceneName || nextSceneVa == kVaMenuSequenceSceneName)
+				ClearStuckBattlePopupIfNeeded(ctx);
 			g_sceneReplaceFadeState.roomRejectFadeClear.store(false, std::memory_order_release);
 			ctx.gpr[3] = savedR3;
 			ctx.gpr[4] = savedR4;
