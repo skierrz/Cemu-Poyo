@@ -71,6 +71,7 @@ namespace Smash4Online::Addresses
 		// Online Training / Waiting Room (PracticeScene) while queuing for Unranked/Ranked
 		{ 0x02FDC244u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x90010014u }, "PracticeSceneCtrl::updateMatchState", false },
 		{ 0x033B9DD4u, { 0x7C0802A6u, 0x9421FFE8u, 0x93C10010u, 0x93A1000Cu }, "SceneManager::replaceSceneIfNamed", false },
+		{ 0x033BA394u, { 0x7C0802A6u, 0x9421FFF0u, 0x93C10008u, 0x93E1000Cu }, "SceneManager::resetAndReplaceScene", false },
 		{ 0x030CB384u, { 0x39800000u, 0x91830008u, 0x99830010u, 0x9183000Cu }, "StateQueue::clear", false },
 		{ 0x030CB3D0u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }, "StateQueue::push", false },
 		{ 0x029ACE04u, { 0x9421FFF0u, 0x7C0802A6u, 0xBFC10008u, 0x90010014u }, "MenuButtonSequenceScene::openView", false },
@@ -234,6 +235,7 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaSceneManagerReplaceIfNamed = 0x033B9DD4u;
 	constexpr uint32_t kVaSceneManagerPushScene = 0x033BA034u;
 	constexpr uint32_t kVaSceneManagerPopScene = 0x033BA150u;
+	constexpr uint32_t kVaSceneManagerResetAndReplaceScene = 0x033BA394u;
 	constexpr uint32_t kVaSceneRequestSetName = 0x033FD92Cu;
 	constexpr uint32_t kVaStateQueueClear = 0x030CB384u;
 	constexpr uint32_t kVaStateQueuePush = 0x030CB3D0u;

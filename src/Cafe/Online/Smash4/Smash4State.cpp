@@ -174,6 +174,7 @@ namespace Smash4Online::Detail
 	PendingOnlineMenuTransitionState g_onlineMenuTransitionState{};
 	std::atomic<SssSceneLifecycle> g_sssLifecycle{ SssSceneLifecycle::Inactive };
 	bool g_hasReplaceSceneIfNamed = false;
+	bool g_hasResetAndReplaceScene = false;
 	bool g_hasScenePush = false;
 	bool g_hasStateQueueClear = false;
 	bool g_hasStateQueuePush = false;
@@ -756,6 +757,7 @@ namespace Smash4Online::Detail
 	uint8_t g_lastLauncherCreateSeq = 0;
 	uint8_t g_lastLauncherDirectSeq = 0;
 	bool g_launcherSeqInitialized = false;
+	BootCurtainArmedIpcSig g_lastBootCurtainArmedIpcSig{};
 	uint32_t g_stageSelectCtorHits = 0;
 	uint32_t g_friendListCtorHits = 0;
 	uint32_t g_disabledBtnBlockHits = 0;
