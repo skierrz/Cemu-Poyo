@@ -288,6 +288,11 @@ namespace Smash4Online::Detail
 
 	EffectiveHandicapPolicy GetActiveOnlineHandicapPolicy() noexcept
 	{
+		if (Rollback::IsReplayPlaybackActive())
+		{
+			std::lock_guard lk(g_mtx);
+			return ResolveReplayHandicapPolicy(g_replayRuleOverrides);
+		}
 		BrawlOnlineCore::SearchMode searchMode = BrawlOnlineCore::SearchMode::Unranked;
 		bool inRoom = false;
 		bool hasHandicapOverride = false;
@@ -679,6 +684,7 @@ namespace Smash4Online::Detail
 	int g_roomKickHoldFrames = 0;
 	int g_roomKickHoldSlot = -1;
 	RoomRulesConfig g_roomRules{};
+	ReplayRuleOverrides g_replayRuleOverrides{};
 	int g_withFriendsCursor = 0;
 	int g_roomRulesCursor = 0;
 	int g_pingPopupCursor = 1;

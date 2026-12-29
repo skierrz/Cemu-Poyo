@@ -757,6 +757,7 @@ namespace Smash4Online::Detail
 	extern int g_roomKickHoldFrames;
 	extern int g_roomKickHoldSlot;
 	extern RoomRulesConfig g_roomRules;
+	extern ReplayRuleOverrides g_replayRuleOverrides;
 	extern int g_withFriendsCursor;
 	extern int g_roomRulesCursor;
 	extern int g_pingPopupCursor;
@@ -1306,6 +1307,6 @@ namespace Smash4Online::Detail
 	std::optional<std::string> ConfigureGameplayNetForActiveEngine(const BrawlOnlineCore::MatchHandover& ho, uint8_t gcMask);
 
 	// ---- Smash4Replay.cpp ----
-	std::string SerializeMatchSetupJson(const MatchSetup& s, uint8_t gcMask);
+	std::string SerializeMatchSetupJson(const MatchSetup& s, uint8_t gcMask, const RoomRulesConfig* roomRules = nullptr);
 	void DispatchPlaybackColdBootToCss(const char* curtainLabel) noexcept;
 } // namespace Smash4Online::Detail

@@ -1392,10 +1392,19 @@ namespace Smash4Online::Detail
 	// unlocked/DLC state, and player-count limits while skipping online/replay/spectate/custom stages.
 	PoyoBridge::GuestHookAction HookStageRandomPickStage(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
-		if (g_inOnlineStageStrike.load(std::memory_order_acquire) ||
-		    ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode() ||
-		    IsCliReplayModeEnabled() ||
-		    Smash4Spectate::IsActiveMatchPlayback())
+		const bool isReplayNow = Rollback::IsReplayPlaybackActive();
+		const bool isSpectateEnabled = Smash4Spectate::IsEnabled();
+		const bool isSpectatePlayback = Smash4Spectate::IsActiveMatchPlayback();
+		if (ShouldBypassOfflineRandomStageHook(
+		        g_inOnlineStageStrike.load(std::memory_order_acquire),
+		        ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode(),
+		        IsCliReplayModeEnabled(),
+		        isReplayNow,
+		        isSpectateEnabled,
+		        isSpectatePlayback,
+		        false,
+		        false,
+		        false))
 			return PoyoBridge::GuestHookAction::RunOriginal;
 
 		const uint32_t checkMin20 = ctx.gpr[5];
@@ -1404,7 +1413,9 @@ namespace Smash4Online::Detail
 
 		{
 			std::lock_guard lk(g_mtx);
-			if (g_onlineCssSession || g_inRoomSessionMode || g_hasActiveHandover)
+			if (ShouldBypassOfflineRandomStageHook(
+			        false, false, false, false, false, false,
+			        g_onlineCssSession, g_inRoomSessionMode, g_hasActiveHandover))
 				return PoyoBridge::GuestHookAction::RunOriginal;
 		}
 

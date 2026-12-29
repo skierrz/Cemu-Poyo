@@ -200,7 +200,8 @@ namespace Smash4Online
 		};
 		CliReplayLifecycleState s_cliReplay{};
 
-		bool DeserializeMatchSetupJson(const std::string& json, MatchSetup& out, uint8_t& gcMaskOut)
+		bool DeserializeMatchSetupJson(const std::string& json, MatchSetup& out, uint8_t& gcMaskOut,
+		                               ReplayRuleOverrides* ruleOverridesOut = nullptr)
 		{
 			picojson::value v;
 			if (!ForGloryOnline::Hygiene::ValidateJsonNestingDepth(json) ||
@@ -229,6 +230,7 @@ namespace Smash4Online
 			out = {};
 			out.stageId = static_cast<uint8_t>(safeInt(num("stageId", 1.0), 0, 255, 1));
 			out.stageForm = static_cast<uint8_t>(safeInt(num("stageForm", 0.0), 0, 3, 0));
+			out.substageVariant = static_cast<int8_t>(safeInt(num("substageVariant", 0.0), 0, 2, 0));
 			out.bgmId = 0xFFu;
 			out.stockCount = static_cast<uint8_t>(safeInt(num("stockCount", 2.0), 1, 99, 2));
 			out.timeMinutes = static_cast<uint8_t>(safeInt(num("timeMinutes", 6.0), 0, 99, 6));
@@ -241,6 +243,30 @@ namespace Smash4Online
 			out.saltyRunback = false;
 			out.rankedMode = false;
 			out.startNetSession = false;
+			if (ruleOverridesOut)
+			{
+				ReplayRuleOverrides ov{};
+				ov.active = true;
+				ov.style = static_cast<uint8_t>(safeInt(num("style", 1.0), 0, 2, 1));
+				ov.damageRatio = static_cast<uint8_t>(safeInt(num("damageRatio", 10.0), 5, 20, 10));
+				ov.itemFrequency = static_cast<uint8_t>(safeInt(num("itemFrequency", 0.0), 0, 3, 0));
+				ov.scoreDisplay = bl("scoreDisplay", ov.style == 0u);
+				ov.damageGauge = bl("damageGauge", true);
+				ov.handicapPct = static_cast<uint16_t>(safeInt(num("handicapPct", 0.0), 0, 300, 0));
+				if (auto mit = o.find("itemSwitchMask"); mit != o.end() && mit->second.is<picojson::array>())
+				{
+					const auto& arr = mit->second.get<picojson::array>();
+					for (size_t i = 0u; i < 3u && i < arr.size(); ++i)
+					{
+						if (arr[i].is<double>() && std::isfinite(arr[i].get<double>()))
+						{
+							const double dv = std::clamp(arr[i].get<double>(), 0.0, 4294967295.0);
+							ov.itemSwitchMask[i] = static_cast<uint32_t>(dv);
+						}
+					}
+				}
+				*ruleOverridesOut = ov;
+			}
 			gcMaskOut = static_cast<uint8_t>(safeInt(num("gcSlotMask", 0.0), 0, 255, 0));
 			if (auto it = o.find("matchSeed"); it != o.end() && it->second.is<std::string>())
 				out.matchSeed = std::strtoull(it->second.get<std::string>().c_str(), nullptr, 10);
@@ -370,11 +396,24 @@ namespace Smash4Online
 
 	namespace Detail
 	{
-		std::string SerializeMatchSetupJson(const MatchSetup& s, uint8_t gcMask)
+		std::string SerializeMatchSetupJson(const MatchSetup& s, uint8_t gcMask, const RoomRulesConfig* roomRules)
 		{
 			picojson::object o;
 			o["stageId"] = picojson::value(static_cast<double>(s.stageId));
 			o["stageForm"] = picojson::value(static_cast<double>(s.stageForm));
+			o["substageVariant"] = picojson::value(static_cast<double>(std::clamp<int8_t>(s.substageVariant, 0, 2)));
+			o["style"] = picojson::value(static_cast<double>(roomRules ? roomRules->style : 1u));
+			o["damageRatio"] = picojson::value(static_cast<double>(roomRules ? std::clamp<uint8_t>(roomRules->damageRatio, 5u, 20u) : 10u));
+			o["itemFrequency"] = picojson::value(static_cast<double>(roomRules ? std::min<uint8_t>(roomRules->itemFrequency, 3u) : 0u));
+			o["scoreDisplay"] = picojson::value(roomRules ? roomRules->scoreDisplay : false);
+			o["damageGauge"] = picojson::value(roomRules ? roomRules->damageGauge : true);
+			if (roomRules && roomRules->itemFrequency > 0u)
+			{
+				picojson::array maskArr;
+				for (uint32_t w : roomRules->itemSwitchMask)
+					maskArr.emplace_back(static_cast<double>(w));
+				o["itemSwitchMask"] = picojson::value(std::move(maskArr));
+			}
 			o["stockCount"] = picojson::value(static_cast<double>(s.stockCount));
 			o["timeMinutes"] = picojson::value(static_cast<double>(s.timeMinutes));
 			o["teamBattle"] = picojson::value(s.teamBattle);
@@ -537,7 +576,7 @@ namespace Smash4Online
 		rmeta.matchId = matchId;
 		rmeta.gameNumber = gameNumber;
 		rmeta.infoJson = picojson::value(info).serialize();
-		rmeta.setupJson = SerializeMatchSetupJson(curSetup, gcSlotMask);
+		rmeta.setupJson = SerializeMatchSetupJson(curSetup, gcSlotMask, g_inRoomSessionMode ? &g_roomRules : nullptr);
 		rmeta.listed = listed;
 		return rmeta;
 	}
@@ -690,6 +729,7 @@ namespace Smash4Online
 	namespace
 	{
 		std::atomic<uint32_t> g_activeReplaySimVersion{ 0u };
+		std::atomic<uint32_t> g_activeReplayFormatVersion{ 0u };
 
 		bool LaunchReplayInternal(const std::string& path,
 		                          bool isCliReplay,
@@ -705,9 +745,11 @@ namespace Smash4Online
 			}
 
 			MatchSetup setup{};
+			ReplayRuleOverrides replayRules{};
 			uint8_t portsMask = 0u;
 			uint8_t gcMask = 0u;
 			uint32_t replaySimVersion = 0u;
+			uint32_t replayFormatVersion = 0u;
 			std::vector<Rollback::ReplayPlaybackFrame> playFrames;
 			Rollback::ReplayPlaybackOptions opts{};
 			opts.replayPath = path;
@@ -726,6 +768,14 @@ namespace Smash4Online
 					return false;
 				}
 				replaySimVersion = parsed.meta.sim_version;
+				replayFormatVersion = (parsed.meta.format_version != 0u) ? parsed.meta.format_version : parsed.version;
+				replayRules = ResolveReplayRuleOverridesFromMeta(
+					parsed.meta.has_match_setup,
+					parsed.meta.match_setup.stock_count,
+					parsed.meta.match_setup.launch_rate_x10,
+					parsed.meta.match_setup.ruleset_bits,
+					parsed.meta.flags,
+					parsed.meta.handicap_pct);
 				const uint8_t numPlayers = std::clamp<uint8_t>(
 					parsed.meta.num_players, 1u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
 				portsMask = (parsed.meta.has_match_setup && parsed.meta.match_setup.active_player_mask != 0u)
@@ -751,7 +801,9 @@ namespace Smash4Online
 					: ((parsed.meta.stage_id != smash4_online::kReplayUnknownStage) ? parsed.meta.stage_id : 1u));
 				setup.stageForm = parsed.meta.has_match_setup ? parsed.meta.match_setup.stage_form : 0u;
 				setup.bgmId = 0xFFu;
-				setup.stockCount = parsed.meta.has_match_setup ? parsed.meta.match_setup.stock_count : 2u;
+				setup.stockCount = (parsed.meta.has_match_setup && parsed.meta.match_setup.stock_count > 0u)
+					? parsed.meta.match_setup.stock_count
+					: 2u;
 				setup.timeMinutes = parsed.meta.has_match_setup
 					? static_cast<uint8_t>(parsed.meta.match_setup.time_seconds / 60u)
 					: 6u;
@@ -931,7 +983,7 @@ namespace Smash4Online
 					errOut = "Replay contains zero frames";
 					return false;
 				}
-				if (!DeserializeMatchSetupJson(loaded.setupJson, setup, gcMask))
+				if (!DeserializeMatchSetupJson(loaded.setupJson, setup, gcMask, &replayRules))
 				{
 					errOut = "Failed to parse replay SETP JSON";
 					return false;
@@ -953,14 +1005,22 @@ namespace Smash4Online
 				}
 			}
 
+			{
+				std::lock_guard lk(g_mtx);
+				g_replayRuleOverrides = replayRules;
+			}
 			g_activeReplaySimVersion.store(replaySimVersion, std::memory_order_release);
+			g_activeReplayFormatVersion.store(replayFormatVersion, std::memory_order_release);
 			g_gcSlotMask.store(gcMask, std::memory_order_release);
 			const uint32_t totalFrames = static_cast<uint32_t>(playFrames.size());
 			const size_t digestCount = opts.syncDigests.size();
 			Rollback::SetReplayPlayback(true, portsMask, gcMask, std::move(playFrames), std::move(opts));
 			cemuLog_log(LogType::Force,
-				"[Smash4Replay] Starting playback of '{}' (frames={}, digests={}, simVer={}, stage={}, seed=0x{:016x}, ports=0x{:x}, gcMask=0x{:x}, start={}, end={}, exitOnEnd={})",
-				path, totalFrames, digestCount, replaySimVersion, setup.stageId, setup.matchSeed,
+				"[Smash4Replay] Starting playback of '{}' (frames={}, digests={}, fmtVer={}, simVer={}, style={}, dmgRatio={}, items={}, hcPct={}, stage={}, seed=0x{:016x}, ports=0x{:x}, gcMask=0x{:x}, start={}, end={}, exitOnEnd={})",
+				path, totalFrames, digestCount, replayFormatVersion, replaySimVersion,
+				static_cast<unsigned>(replayRules.style), static_cast<unsigned>(replayRules.damageRatio),
+				static_cast<unsigned>(replayRules.itemFrequency), static_cast<unsigned>(replayRules.handicapPct),
+				setup.stageId, setup.matchSeed,
 				portsMask, gcMask, startFrame, endFrame, exitOnEnd ? 1 : 0);
 			if (isCliReplay)
 			{
@@ -981,9 +1041,19 @@ namespace Smash4Online
 		return g_activeReplaySimVersion.load(std::memory_order_acquire);
 	}
 
+	uint32_t GetActiveReplayFormatVersion() noexcept
+	{
+		if (!Rollback::IsReplayPlaybackActive())
+			return 0u;
+		return g_activeReplayFormatVersion.load(std::memory_order_acquire);
+	}
+
 	void ResetActiveReplaySimVersion() noexcept
 	{
 		g_activeReplaySimVersion.store(0u, std::memory_order_release);
+		g_activeReplayFormatVersion.store(0u, std::memory_order_release);
+		std::lock_guard lk(g_mtx);
+		g_replayRuleOverrides = {};
 	}
 
 	bool StartReplayPlayback(const std::string& path, std::string& errOut)

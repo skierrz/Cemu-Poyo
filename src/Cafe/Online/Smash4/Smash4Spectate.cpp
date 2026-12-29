@@ -1340,6 +1340,9 @@ namespace Smash4Spectate
 			g_skipPresentCatchupAtomic.store(false, std::memory_order_release);
 		}
 #if !defined(CEMU_SPECTATE_HEADLESS_TEST)
+		Rollback::SetSpectatePlayback(false, 0u, 0u, {});
+#endif
+#if !defined(CEMU_SPECTATE_HEADLESS_TEST)
 		if (ActiveSettings::GetTimerShiftFactor() != 3)
 			ActiveSettings::SetTimerShiftFactor(3);
 #endif
@@ -1431,6 +1434,7 @@ namespace Smash4Spectate
 		bool needLaunch = false;
 		bool needCloseApp = false;
 		Smash4Online::MatchSetup launchSetup{};
+		uint8_t launchPortsMask = 0u;
 		uint8_t launchGcMask = 0u;
 
 		{
@@ -1463,6 +1467,7 @@ namespace Smash4Spectate
 					g_sp.matchSimStarted = false;
 					g_sp.activePortsMask = g_sp.client.match_setup().active_player_mask;
 					g_sp.activeGcMask = launchGcMask;
+					launchPortsMask = g_sp.activePortsMask;
 					ArmDenseSlotMapLocked(g_sp.client.match_setup());
 					g_sp.statusDirty = true;
 					needLaunch = true;
@@ -1569,6 +1574,7 @@ namespace Smash4Spectate
 		if (needDisengage)
 		{
 			g_hostAudioMute.SetMuted(false);
+			Rollback::SetSpectatePlayback(false, 0u, 0u, {});
 			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
 			if (ActiveSettings::GetTimerShiftFactor() != 3)
 				ActiveSettings::SetTimerShiftFactor(3);
@@ -1576,8 +1582,31 @@ namespace Smash4Spectate
 		if (needLaunch)
 		{
 			Smash4Online::Detail::g_gcSlotMask.store(launchGcMask, std::memory_order_release);
-			cemuLog_log(LogType::Force, "[Smash4Spectate] Launching live spectate match (stage={}, seed=0x{:016x}, gcMask=0x{:x})",
-				launchSetup.stageId, launchSetup.matchSeed, launchGcMask);
+			Rollback::SpectatePlaybackSource spSource{};
+			spSource.tryGetGcInput = [](int32_t port, GameCube::PadStatus& out) noexcept -> bool {
+				return (port >= 0 && port < 8) && TryGetActiveGcInput(static_cast<uint32_t>(port), out);
+			};
+			spSource.tryGetPadInput = [](int32_t slot, Rollback::PadInput& out) noexcept -> bool {
+				if (!IsActiveMatchPlayback() || slot < 0 || slot >= 8)
+					return false;
+				std::lock_guard lk(g_sp.mtx);
+				const uint8_t bit = static_cast<uint8_t>(1u << slot);
+				if (!g_sp.hasActiveStep || (g_sp.activePortsMask & bit) == 0u || (g_sp.activeGcMask & bit) != 0u)
+					return false;
+				const auto& p = g_sp.activeRawPads[static_cast<size_t>(slot)];
+				out = {};
+				out.buttons = g_sp.activeVpadHold[static_cast<size_t>(slot)];
+				out.lx = std::clamp(static_cast<float>(p.sx) / static_cast<float>(wiiunet::smash4::kStickMax), -1.0f, 1.0f);
+				out.ly = std::clamp(static_cast<float>(p.sy) / static_cast<float>(wiiunet::smash4::kStickMax), -1.0f, 1.0f);
+				out.rx = std::clamp(static_cast<float>(p.cx) / static_cast<float>(wiiunet::smash4::kSubstickMax), -1.0f, 1.0f);
+				out.ry = std::clamp(static_cast<float>(p.cy) / static_cast<float>(wiiunet::smash4::kSubstickMax), -1.0f, 1.0f);
+				out.triggerL = std::clamp(static_cast<float>(p.tl) / static_cast<float>(wiiunet::smash4::kTriggerMax), 0.0f, 1.0f);
+				out.triggerR = std::clamp(static_cast<float>(p.tr) / static_cast<float>(wiiunet::smash4::kTriggerMax), 0.0f, 1.0f);
+				return true;
+			};
+			Rollback::SetSpectatePlayback(true, launchPortsMask, launchGcMask, spSource);
+			cemuLog_log(LogType::Force, "[Smash4Spectate] Launching live spectate match (stage={}, seed=0x{:016x}, ports=0x{:x}, gcMask=0x{:x})",
+				launchSetup.stageId, launchSetup.matchSeed, launchPortsMask, launchGcMask);
 			(void)Smash4Online::RequestMatchLaunch(launchSetup);
 		}
 		if (needCloseApp)

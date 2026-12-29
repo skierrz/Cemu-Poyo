@@ -29,6 +29,107 @@ namespace Rollback
 		return PreFrameZeroRollbackIsolationStorage().load(std::memory_order_acquire);
 	}
 
+	struct EffectiveRollbackSlotMasks
+	{
+		uint8_t activeSlotMask = 0u;
+		uint8_t gcSlotMask = 0u;
+		bool isPlayback = false;
+	};
+
+	// Resolves authoritative active slot mask & GC mode slot mask across live netplay,
+	// deterministic replay playback, and live spectate playback so nn_hpad Adapter 0/1,
+	// VPAD suppression, and KPAD suppression all see the recorded/live match topology
+	// even when EmulateGameCubeAdapter is false.
+	inline constexpr EffectiveRollbackSlotMasks ResolveEffectiveRollbackSlotMasks(
+		bool isNetConnected,
+		uint8_t netActiveSlotMask,
+		uint8_t netGcSlotMask,
+		bool isReplayPlaybackActive,
+		uint8_t replayPortsMask,
+		uint8_t replayGcMask,
+		bool isSpectatePlaybackActive = false,
+		uint8_t spectatePortsMask = 0u,
+		uint8_t spectateGcMask = 0u) noexcept
+	{
+		if (isNetConnected)
+			return { netActiveSlotMask, netGcSlotMask, false };
+		if (isReplayPlaybackActive)
+			return { replayPortsMask, replayGcMask, true };
+		if (isSpectatePlaybackActive)
+			return { spectatePortsMask, spectateGcMask, true };
+		return { netActiveSlotMask, netGcSlotMask, false };
+	}
+
+	// Gate for serving recorded replay / live spectate inputs in TryGetRollbackInput /
+	// TryGetRollbackGCInput: NEVER serve Frame-0 inputs before g_sessionRunning flips true
+	// so State::LaunchingMatch receives strictly Neutral() via FillPreFrameZeroRollbackAdapterGcPorts
+	// (preventing Frame-0 input leak and premature HPAD prevHold edge latch).
+	inline constexpr bool ShouldServeReplayPlaybackInput(
+		bool isNetConnected,
+		bool isSessionRunning,
+		bool isPlaybackActive,
+		int32_t slot,
+		uint8_t playbackPortsMask,
+		uint8_t playbackGcMask,
+		bool wantGc) noexcept
+	{
+		if (isNetConnected || !isSessionRunning || !isPlaybackActive)
+			return false;
+		if (slot < 0 || slot >= 8)
+			return false;
+		const uint8_t bit = static_cast<uint8_t>(1u << slot);
+		if ((playbackPortsMask & bit) == 0u)
+			return false;
+		const bool slotIsGc = (playbackGcMask & bit) != 0u;
+		return slotIsGc == wantGc;
+	}
+
+	// Gate for suppressing GamePad (VPAD) channel when a slot uses GC rollback across
+	// live netplay, replay playback, and live spectate playback (matching live GC netplay
+	// even when EmulateGameCubeAdapter is false).
+	inline constexpr bool ShouldSuppressVpadForGcRollbackSlot(
+		bool isNetConnected,
+		bool isReplayPlaybackActive,
+		bool isSpectatePlaybackActive,
+		bool isSlotGc,
+		bool isSessionRunning,
+		bool isGameplayRollbackEligible,
+		bool suppressVpadInGcMode,
+		bool gcEmulationEnabled) noexcept
+	{
+		if (suppressVpadInGcMode && gcEmulationEnabled)
+			return true;
+		const bool netOrPlayback =
+			isNetConnected || isReplayPlaybackActive || isSpectatePlaybackActive;
+		return netOrPlayback && isSlotGc && (isSessionRunning || isGameplayRollbackEligible);
+	}
+
+	// Gate for exposing virtual rollback Pro Controller (URCC) on KPAD channels 0..6
+	// (rollback slots 1..7) for non-GC slots across live netplay, replay, and spectate.
+	inline constexpr bool IsVirtualRollbackProSlotActive(
+		uint8_t slotBit,
+		uint8_t gcModeSlotMask,
+		uint8_t activeSlotMask,
+		bool isNetConnected,
+		bool isReplayPlaybackActive,
+		bool isSpectatePlaybackActive,
+		bool isOnlineMatchActiveForSlot,
+		bool isGameplayRollbackEnabled,
+		bool isChannel0NetEnabled) noexcept
+	{
+		if ((gcModeSlotMask & slotBit) != 0u)
+			return false;
+		const bool netOrPlayback =
+			isNetConnected || isReplayPlaybackActive || isSpectatePlaybackActive;
+		if (netOrPlayback && (activeSlotMask & slotBit) != 0u)
+			return true;
+		if (isOnlineMatchActiveForSlot)
+			return true;
+		if (!isGameplayRollbackEnabled)
+			return isChannel0NetEnabled;
+		return false;
+	}
+
 	// Resolves fallback GameCube adapter port states when no rollback GC frame input
 	// or headless script is active in GameCubeAdapterDevice::SampleEffectivePorts.
 	// Returns true when live host USB polling must be short-circuited.

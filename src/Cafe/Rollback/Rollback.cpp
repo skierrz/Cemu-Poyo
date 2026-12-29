@@ -1092,6 +1092,13 @@ namespace Rollback
 		std::condition_variable g_replayCtrlCv;
 		bool g_replayPlaybackActive = false;
 		std::atomic<bool> g_replayPlaybackActiveAtomic{ false };
+		std::atomic<uint8_t> g_replayPlaybackPortsMaskAtomic{ 0u };
+		std::atomic<uint8_t> g_replayPlaybackGcMaskAtomic{ 0u };
+		std::atomic<bool> g_spectatePlaybackActiveAtomic{ false };
+		std::atomic<uint8_t> g_spectatePlaybackPortsMaskAtomic{ 0u };
+		std::atomic<uint8_t> g_spectatePlaybackGcMaskAtomic{ 0u };
+		std::atomic<bool (*)(int32_t, GameCube::PadStatus&) noexcept> g_spectateTryGetGcInputAtomic{ nullptr };
+		std::atomic<bool (*)(int32_t, PadInput&) noexcept> g_spectateTryGetPadInputAtomic{ nullptr };
 		bool g_gameplayLocalJustEngaged = false;
 		uint8_t g_replayPlaybackPortsMask = 0;
 		uint8_t g_replayPlaybackGcMask = 0;
@@ -1983,22 +1990,70 @@ namespace Rollback
 
 	uint8_t GetNetActiveSlotMask()
 	{
-		return g_net.ActiveSlotMask();
+		return ResolveEffectiveRollbackSlotMasks(
+			g_net.IsConnected(),
+			g_net.ActiveSlotMask(),
+			g_net.GcSlotMask(),
+			g_replayPlaybackActiveAtomic.load(std::memory_order_acquire),
+			g_replayPlaybackPortsMaskAtomic.load(std::memory_order_acquire),
+			g_replayPlaybackGcMaskAtomic.load(std::memory_order_acquire),
+			g_spectatePlaybackActiveAtomic.load(std::memory_order_acquire),
+			g_spectatePlaybackPortsMaskAtomic.load(std::memory_order_acquire),
+			g_spectatePlaybackGcMaskAtomic.load(std::memory_order_acquire)).activeSlotMask;
 	}
 
 	bool IsGCMode()
 	{
+		if (g_net.IsConnected())
+			return g_net.IsGCMode();
+		const auto eff = ResolveEffectiveRollbackSlotMasks(
+			false,
+			g_net.ActiveSlotMask(),
+			g_net.GcSlotMask(),
+			g_replayPlaybackActiveAtomic.load(std::memory_order_acquire),
+			g_replayPlaybackPortsMaskAtomic.load(std::memory_order_acquire),
+			g_replayPlaybackGcMaskAtomic.load(std::memory_order_acquire),
+			g_spectatePlaybackActiveAtomic.load(std::memory_order_acquire),
+			g_spectatePlaybackPortsMaskAtomic.load(std::memory_order_acquire),
+			g_spectatePlaybackGcMaskAtomic.load(std::memory_order_acquire));
+		if (eff.isPlayback)
+			return eff.gcSlotMask != 0u;
 		return g_net.IsGCMode();
 	}
 
 	bool IsSlotGC(int slot)
 	{
+		if (slot < 0 || slot >= 8)
+			return false;
+		if (g_net.IsConnected())
+			return g_net.IsSlotGC(slot);
+		const auto eff = ResolveEffectiveRollbackSlotMasks(
+			false,
+			g_net.ActiveSlotMask(),
+			g_net.GcSlotMask(),
+			g_replayPlaybackActiveAtomic.load(std::memory_order_acquire),
+			g_replayPlaybackPortsMaskAtomic.load(std::memory_order_acquire),
+			g_replayPlaybackGcMaskAtomic.load(std::memory_order_acquire),
+			g_spectatePlaybackActiveAtomic.load(std::memory_order_acquire),
+			g_spectatePlaybackPortsMaskAtomic.load(std::memory_order_acquire),
+			g_spectatePlaybackGcMaskAtomic.load(std::memory_order_acquire));
+		if (eff.isPlayback)
+			return (eff.gcSlotMask & static_cast<uint8_t>(1u << slot)) != 0u;
 		return g_net.IsSlotGC(slot);
 	}
 
 	uint8_t GetGCModeSlotMask()
 	{
-		return g_net.GcSlotMask();
+		return ResolveEffectiveRollbackSlotMasks(
+			g_net.IsConnected(),
+			g_net.ActiveSlotMask(),
+			g_net.GcSlotMask(),
+			g_replayPlaybackActiveAtomic.load(std::memory_order_acquire),
+			g_replayPlaybackPortsMaskAtomic.load(std::memory_order_acquire),
+			g_replayPlaybackGcMaskAtomic.load(std::memory_order_acquire),
+			g_spectatePlaybackActiveAtomic.load(std::memory_order_acquire),
+			g_spectatePlaybackPortsMaskAtomic.load(std::memory_order_acquire),
+			g_spectatePlaybackGcMaskAtomic.load(std::memory_order_acquire)).gcSlotMask;
 	}
 
 	uint32_t GetLocalGCPhysicalPort()
@@ -2040,6 +2095,9 @@ namespace Rollback
 	bool ShouldDeliverHostRumbleForSlot(int guestRollbackSlot)
 	{
 		if (IsResimulating())
+			return false;
+		if (g_replayPlaybackActiveAtomic.load(std::memory_order_acquire) ||
+		    g_spectatePlaybackActiveAtomic.load(std::memory_order_acquire))
 			return false;
 		if (g_net.IsConnected())
 			return guestRollbackSlot == g_net.LocalPlayer();
@@ -2421,6 +2479,10 @@ namespace Rollback
 		g_gameplayLocalMatch = false;
 		g_gameplayLocalJustEngaged = false;
 		g_sessionRunning.store(false, std::memory_order_release);
+		g_replayPlaybackActiveAtomic.store(false, std::memory_order_release);
+		g_replayPlaybackPortsMaskAtomic.store(0u, std::memory_order_release);
+		g_replayPlaybackGcMaskAtomic.store(0u, std::memory_order_release);
+		SetSpectatePlayback(false, 0u, 0u, {});
 		SetPreFrameZeroRollbackIsolationActive(false);
 		g_resimulating.store(false, std::memory_order_release);
 		g_lastMatchRamHashAtomic.store(0, std::memory_order_release);
@@ -2854,10 +2916,13 @@ namespace Rollback
 			std::lock_guard lk(g_replayPlayMtx);
 			g_replayPlaybackActive = false;
 			g_replayPlaybackActiveAtomic.store(false, std::memory_order_release);
+			g_replayPlaybackPortsMaskAtomic.store(0u, std::memory_order_release);
+			g_replayPlaybackGcMaskAtomic.store(0u, std::memory_order_release);
 			g_replayPaused = false;
 			g_replaySeeking = false;
 			g_replayCtrlQueue.clear();
 		}
+		SetSpectatePlayback(false, 0u, 0u, {});
 		g_replayCtrlCv.notify_all();
 		g_replayKeyframes.Shutdown();
 		LatteAsyncCommands_requestResetLastTvFrame();
@@ -2982,6 +3047,8 @@ namespace Rollback
 			}
 #endif
 			g_replayPlaybackFrames = std::move(frames);
+			g_replayPlaybackPortsMaskAtomic.store(active ? portsMask : 0u, std::memory_order_release);
+			g_replayPlaybackGcMaskAtomic.store(active ? gcSlotMask : 0u, std::memory_order_release);
 			g_replayPlaybackActiveAtomic.store(active, std::memory_order_release);
 		}
 		if (!active)
@@ -2991,6 +3058,32 @@ namespace Rollback
 			LatteAsyncCommands_requestResetLastTvFrame();
 		}
 		g_replayCtrlCv.notify_all();
+	}
+
+	void SetSpectatePlayback(bool active, uint8_t portsMask, uint8_t gcSlotMask,
+	                         SpectatePlaybackSource source) noexcept
+	{
+		if (active)
+		{
+			g_spectatePlaybackPortsMaskAtomic.store(portsMask, std::memory_order_release);
+			g_spectatePlaybackGcMaskAtomic.store(gcSlotMask, std::memory_order_release);
+			g_spectateTryGetGcInputAtomic.store(source.tryGetGcInput, std::memory_order_release);
+			g_spectateTryGetPadInputAtomic.store(source.tryGetPadInput, std::memory_order_release);
+			g_spectatePlaybackActiveAtomic.store(true, std::memory_order_release);
+		}
+		else
+		{
+			g_spectatePlaybackActiveAtomic.store(false, std::memory_order_release);
+			g_spectatePlaybackPortsMaskAtomic.store(0u, std::memory_order_release);
+			g_spectatePlaybackGcMaskAtomic.store(0u, std::memory_order_release);
+			g_spectateTryGetGcInputAtomic.store(nullptr, std::memory_order_release);
+			g_spectateTryGetPadInputAtomic.store(nullptr, std::memory_order_release);
+		}
+	}
+
+	bool IsSpectatePlaybackActive() noexcept
+	{
+		return g_spectatePlaybackActiveAtomic.load(std::memory_order_acquire);
 	}
 
 	void ResetReplayPlaybackAudioMute() noexcept
@@ -3232,8 +3325,14 @@ namespace Rollback
 			out = g_activeNetOp.inputs[channel];
 			return true;
 		}
-		if (!g_net.IsConnected() && channel >= 0 && channel < static_cast<int32_t>(kMaxReplaySlots) &&
-		    g_replayPlaybackActiveAtomic.load(std::memory_order_acquire))
+		if (ShouldServeReplayPlaybackInput(
+		        g_net.IsConnected(),
+		        g_sessionRunning.load(std::memory_order_acquire),
+		        g_replayPlaybackActiveAtomic.load(std::memory_order_acquire),
+		        channel,
+		        g_replayPlaybackPortsMaskAtomic.load(std::memory_order_acquire),
+		        g_replayPlaybackGcMaskAtomic.load(std::memory_order_acquire),
+		        /*wantGc=*/false))
 		{
 			std::lock_guard lk(g_replayPlayMtx);
 			if (g_replayPlaybackActive && (g_replayPlaybackPortsMask & (1u << channel)) &&
@@ -3242,6 +3341,19 @@ namespace Rollback
 				out = g_replayPlaybackFrames[g_simFrame].inputs[channel];
 				return true;
 			}
+		}
+		if (ShouldServeReplayPlaybackInput(
+		        g_net.IsConnected(),
+		        g_sessionRunning.load(std::memory_order_acquire),
+		        g_spectatePlaybackActiveAtomic.load(std::memory_order_acquire),
+		        channel,
+		        g_spectatePlaybackPortsMaskAtomic.load(std::memory_order_acquire),
+		        g_spectatePlaybackGcMaskAtomic.load(std::memory_order_acquire),
+		        /*wantGc=*/false))
+		{
+			const auto fn = g_spectateTryGetPadInputAtomic.load(std::memory_order_acquire);
+			if (fn && fn(channel, out))
+				return true;
 		}
 		if (!g_net.IsConnected() && channel >= 0 && channel < kMaxNetPlayers && RollbackHarness::IsRunning())
 		{
@@ -3331,8 +3443,14 @@ namespace Rollback
 			out = g_activeNetOp.gcInputs[port];
 			return true;
 		}
-		if (!g_net.IsConnected() && port >= 0 && port < static_cast<int32_t>(kMaxReplaySlots) &&
-		    g_replayPlaybackActiveAtomic.load(std::memory_order_acquire))
+		if (ShouldServeReplayPlaybackInput(
+		        g_net.IsConnected(),
+		        g_sessionRunning.load(std::memory_order_acquire),
+		        g_replayPlaybackActiveAtomic.load(std::memory_order_acquire),
+		        port,
+		        g_replayPlaybackPortsMaskAtomic.load(std::memory_order_acquire),
+		        g_replayPlaybackGcMaskAtomic.load(std::memory_order_acquire),
+		        /*wantGc=*/true))
 		{
 			std::lock_guard lk(g_replayPlayMtx);
 			if (g_replayPlaybackActive && (g_replayPlaybackPortsMask & (1u << port)) &&
@@ -3341,6 +3459,19 @@ namespace Rollback
 				out = g_replayPlaybackFrames[g_simFrame].gcInputs[port];
 				return true;
 			}
+		}
+		if (ShouldServeReplayPlaybackInput(
+		        g_net.IsConnected(),
+		        g_sessionRunning.load(std::memory_order_acquire),
+		        g_spectatePlaybackActiveAtomic.load(std::memory_order_acquire),
+		        port,
+		        g_spectatePlaybackPortsMaskAtomic.load(std::memory_order_acquire),
+		        g_spectatePlaybackGcMaskAtomic.load(std::memory_order_acquire),
+		        /*wantGc=*/true))
+		{
+			const auto fn = g_spectateTryGetGcInputAtomic.load(std::memory_order_acquire);
+			if (fn && fn(port, out))
+				return true;
 		}
 		if (!g_net.IsConnected() && port >= 0 && port < kMaxNetPlayers && RollbackHarness::IsRunning())
 		{
@@ -3867,6 +3998,8 @@ namespace Rollback
 					{
 						g_replayPlaybackActive = false;
 						g_replayPlaybackActiveAtomic.store(false, std::memory_order_release);
+						g_replayPlaybackPortsMaskAtomic.store(0u, std::memory_order_release);
+						g_replayPlaybackGcMaskAtomic.store(0u, std::memory_order_release);
 						doCleanExit = g_replayPlaybackOpts.isCliReplay;
 						doReturnToCss = !g_replayPlaybackOpts.isCliReplay;
 					}
@@ -3904,12 +4037,16 @@ namespace Rollback
 								g_replayExitRequested = true;
 								g_replayPlaybackActive = false;
 								g_replayPlaybackActiveAtomic.store(false, std::memory_order_release);
+								g_replayPlaybackPortsMaskAtomic.store(0u, std::memory_order_release);
+								g_replayPlaybackGcMaskAtomic.store(0u, std::memory_order_release);
 								doCleanExit = true;
 							}
 							else if (!g_replayPlaybackOpts.isCliReplay)
 							{
 								g_replayPlaybackActive = false;
 								g_replayPlaybackActiveAtomic.store(false, std::memory_order_release);
+								g_replayPlaybackPortsMaskAtomic.store(0u, std::memory_order_release);
+								g_replayPlaybackGcMaskAtomic.store(0u, std::memory_order_release);
 								doReturnToCss = true;
 							}
 							else

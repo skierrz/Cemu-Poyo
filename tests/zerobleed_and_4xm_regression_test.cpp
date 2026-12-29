@@ -4200,6 +4200,100 @@ namespace
 				"Offline Vanilla Normal Random weights FD/Lylat/T&C/SV at 20% each");
 		}
 	}
+
+	// =========================================================================
+	// Suite 29: Bug #342 Legacy format_version <= 2 Replay Compat Gate &
+	//           Custom Room Rules / Handicap Restoration on Playback
+	// =========================================================================
+	void TestSuite29_ReplayDeterminismLegacyV2AndRoomRules()
+	{
+		// 1. Legacy format_version <= 2 (.sm4rep v1/v2, pre-0.3.25) compat bypass gate:
+		//    bypasses 0.3.22..0.3.24 pre-Frame-0 pins ONLY on v1/v2 replays; NEVER affects
+		//    live netplay, live spectate, or format_version >= 3 replays.
+		{
+			CHECK(Smash4Online::kMinReplayFormatVersionForV0322PreFrame0Pins == 3u,
+				"v0.3.22 replay format_version threshold == 3");
+			CHECK(!Smash4Online::ShouldApplyV0322PreFrame0DeterminismPins(false, true, 1u),
+				"legacy format_version=1 replay bypasses 0.3.22..0.3.24 pre-Frame-0 pins");
+			CHECK(!Smash4Online::ShouldApplyV0322PreFrame0DeterminismPins(false, true, 2u),
+				"legacy format_version=2 (0.3.21) replay bypasses 0.3.22..0.3.24 pre-Frame-0 pins");
+			CHECK(!Smash4Online::ShouldApplyV0322PreFrame0DeterminismPins(true, true, 2u),
+				"replay mode precedence: format_version=2 bypasses even if online flag passed");
+			CHECK(Smash4Online::ShouldApplyV0322PreFrame0DeterminismPins(false, true, 3u),
+				"0.3.25/0.3.26 format_version=3 replay keeps 0.3.22..0.3.24 pre-Frame-0 pins");
+			CHECK(Smash4Online::ShouldApplyV0322PreFrame0DeterminismPins(false, true, 4u),
+				"future format_version>=3 replay keeps 0.3.22..0.3.24 pre-Frame-0 pins");
+			CHECK(Smash4Online::ShouldApplyV0322PreFrame0DeterminismPins(false, true, 0u),
+				"unknown/non-sm4rep format_version=0 fails secure with pins enabled");
+			CHECK(Smash4Online::ShouldApplyV0322PreFrame0DeterminismPins(true, false, 0u),
+				"live netplay & spectate unconditionally apply 0.3.22..0.3.24 pins");
+			CHECK(!Smash4Online::ShouldApplyV0322PreFrame0DeterminismPins(false, false, 0u),
+				"offline local play never applies online pre-Frame-0 pins");
+
+			// Legacy format_version=2 unpaused arm gate MUST arm at raw tick 12 even with
+			// stageUpdateTicks == 0 (when hasPostMiiHudBustHook & hasStageUpdateMainHook are gated off).
+			uint32_t rawTicks = 0u;
+			uint32_t post6ATicks = 0u;
+			bool armed = false;
+			for (uint32_t i = 0u; i < 12u; ++i)
+			{
+				const auto dec = Smash4Online::EvaluatePreFrame0UnpausedArmGate(
+					/*isNetOrReplay=*/true, /*isTestWarmup=*/false, /*alreadyPendingEngage=*/false,
+					/*hasPostMiiHudBustHook=*/false, /*postMiiHudBustReached=*/false,
+					/*hasStageUpdateMainHook=*/false, /*stageUpdateTicks=*/0u,
+					300u, rawTicks, post6ATicks);
+				if (i < 11u)
+					CHECK(!dec.shouldArm, "legacy v2 replay waits until raw tick 12");
+				else
+					armed = dec.shouldArm;
+			}
+			CHECK(armed && rawTicks == 12u, "legacy v2 replay arms cleanly at raw tick 12 without deadlocking");
+		}
+
+		// 2. Room rule overrides & handicap policy restoration from .sm4rep metadata
+		{
+			// Standard 2-stock Vanilla/4xM replay (0% handicap, no items, 1.0x launch rate).
+			const auto defOv = Smash4Online::ResolveReplayRuleOverridesFromMeta(
+				/*hasMatchSetup=*/true, /*stock=*/2u, /*launchRate=*/10u,
+				/*rulesetBits=*/0x40u, /*flags=*/0u, /*handicapPct=*/0u);
+			CHECK(defOv.active && defOv.style == 1u && defOv.damageRatio == 10u &&
+			      defOv.itemFrequency == 0u && !defOv.scoreDisplay && defOv.handicapPct == 0u,
+				"default 2-stock replay resolves Stock / 1.0x / Items Off / Handicap 0%");
+			const auto defHc = Smash4Online::ResolveReplayHandicapPolicy(defOv);
+			CHECK(defHc.handicapMode == 0u && defHc.maxHandicapPct == 0u,
+				"0% replay keeps Handicap Off even when viewer has mod room defaults");
+
+			// Custom Room replay: Time mode (stock=0), 1.5x Launch Rate, Items On, 80% Turbo handicap.
+			const auto roomOv = Smash4Online::ResolveReplayRuleOverridesFromMeta(
+				/*hasMatchSetup=*/true, /*stock=*/0u, /*launchRate=*/15u,
+				/*rulesetBits=*/0x01u, /*flags=*/0u, /*handicapPct=*/80u);
+			CHECK(roomOv.active && roomOv.style == 0u && roomOv.damageRatio == 15u &&
+			      roomOv.itemFrequency == 2u && roomOv.scoreDisplay && roomOv.handicapPct == 80u,
+				"custom Room replay restores Time style, 1.5x damageRatio, Items On, and 80% handicapPct");
+			const auto roomHc = Smash4Online::ResolveReplayHandicapPolicy(roomOv);
+			CHECK(roomHc.handicapMode == 2u && roomHc.maxHandicapPct == 80u,
+				"recorded handicapPct > 0 arms Handicap On/Custom capped to recorded pct");
+
+			// Legacy/flag-only Items On + out-of-range clamping (launch_rate=99 -> 10, handicap=999 -> 300).
+			const auto clampOv = Smash4Online::ResolveReplayRuleOverridesFromMeta(
+				/*hasMatchSetup=*/false, /*stock=*/0u, /*launchRate=*/99u,
+				/*rulesetBits=*/0u, /*flags=*/(1u << 3), /*handicapPct=*/999u);
+			CHECK(clampOv.style == 1u && clampOv.damageRatio == 10u &&
+			      clampOv.itemFrequency == 2u && clampOv.handicapPct == 300u,
+				"out-of-range launch rate and handicapPct clamp safely while preserving kReplayFlagItemsOn");
+			const auto clampHc = Smash4Online::ResolveReplayHandicapPolicy(clampOv);
+			CHECK(clampHc.handicapMode == 2u && clampHc.maxHandicapPct == 300u,
+				"clamped replay handicap policy stays <= 300%");
+
+			// Inactive overrides always resolve to Handicap Off.
+			Smash4Online::ReplayRuleOverrides inactiveOv{};
+			inactiveOv.active = false;
+			inactiveOv.handicapPct = 80u;
+			const auto inactiveHc = Smash4Online::ResolveReplayHandicapPolicy(inactiveOv);
+			CHECK(inactiveHc.handicapMode == 0u && inactiveHc.maxHandicapPct == 0u,
+				"inactive ReplayRuleOverrides never arm handicap");
+		}
+	}
 } // namespace
 
 int main()
@@ -4232,6 +4326,7 @@ int main()
 	TestSuite26_Unified4xmThreeModeGcTriggerPolicy();
 	TestSuite27_AcPreFrame0PrngWindowAndOnlineLanguagePin();
 	TestSuite28_WeightedRandomStagePoolsAndStartOmegaLeakFix();
+	TestSuite29_ReplayDeterminismLegacyV2AndRoomRules();
 
 	if (g_failures != 0)
 	{

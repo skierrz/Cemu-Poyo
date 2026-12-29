@@ -459,7 +459,9 @@ namespace Smash4Online::Detail
 		std::array<uint32_t, 3> roomItemMask{ 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
 		{
 			std::lock_guard lk(g_mtx);
-			roomItemMask = g_roomRules.itemSwitchMask;
+			roomItemMask = (Rollback::IsReplayPlaybackActive() && g_replayRuleOverrides.active)
+				? g_replayRuleOverrides.itemSwitchMask
+				: g_roomRules.itemSwitchMask;
 		}
 		const auto effItemMask = ResolveEffectiveOnlineItemSwitchMask(itemFreq, roomItemMask);
 		WriteU8(kVaAppState + 0xE4u, itemFreq);
@@ -531,9 +533,12 @@ namespace Smash4Online::Detail
 				uint16_t slotHandicapDmg = 0u;
 				if (handicapMode == 2u && maxHandicapPct > 0u)
 				{
-					// Use S4MS-synced per-slot handicapIdx for online netplay (deterministic across peers);
-					// fall back to local CSS block only for offline/harness launches.
-					const uint8_t rawIdx = setup.startNetSession ? p.handicapIdx : ReadU8(sb + 0x18u + 0x00u);
+					// Use synced/recorded per-slot handicapIdx for online netplay, replay, and spectate
+					// (deterministic across peers); fall back to local CSS block only for offline launches.
+					const uint8_t rawIdx = setup.startNetSession ? p.handicapIdx
+						: ((Rollback::IsReplayPlaybackActive() || Rollback::IsSpectatePlaybackActive())
+							? p.handicapIdx
+							: ReadU8(sb + 0x18u + 0x00u));
 #if defined(ENABLE_4GLORY_PLUGIN)
 					slotHandicapIdx = smash4_online::guest_layout::clamp_handicap_idx(rawIdx, maxHandicapPct);
 					slotHandicapDmg = smash4_online::guest_layout::handicap_damage_for_idx(slotHandicapIdx);
@@ -1121,6 +1126,16 @@ namespace Smash4Online::Detail
 	                                  bool& scoreDispOut, bool& damageGaugeOut, bool& pauseNormOut) noexcept
 	{
 		std::lock_guard lk(g_mtx);
+		if (Rollback::IsReplayPlaybackActive() && g_replayRuleOverrides.active)
+		{
+			styleOut = g_replayRuleOverrides.style;
+			damageRatioOut = g_replayRuleOverrides.damageRatio;
+			itemFreqOut = g_replayRuleOverrides.itemFrequency;
+			scoreDispOut = g_replayRuleOverrides.scoreDisplay;
+			damageGaugeOut = g_replayRuleOverrides.damageGauge;
+			pauseNormOut = false;
+			return true;
+		}
 		pauseNormOut = ResolveEffectiveMatchPauseEnabled(g_inRoomSessionMode, g_roomRules.pauseNormal, pauseNormOut);
 		if (!g_inRoomSessionMode)
 			return false;
