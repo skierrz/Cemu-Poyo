@@ -2172,6 +2172,30 @@ namespace Smash4Online
 			// Milestone 3: Room summary (matches docs/design/rooms.md - hides code when Invite-only)
 			const auto room = GetEffectiveRoomSnapshot();
 			out.roomSnapshot = room;
+			if (out.inRoomMode && room.inRoom && room.localSlot >= 0 &&
+			    room.localSlot < static_cast<int>(room.slots.size()))
+			{
+				const auto& localSl = room.slots[static_cast<size_t>(room.localSlot)];
+				if (localSl.sittingOut || localSl.watching)
+				{
+					bool cleared = false;
+					bool roomReadyAfter = out.roomLocalReady;
+					bool cssLockedAfter = out.cssLocked;
+					{
+						std::lock_guard lk(g_mtx);
+						cleared = ReconcileRoomLocalReadyAndCssLock(
+							true, room.localSlot, localSl.sittingOut, localSl.watching,
+							g_charPickActive, g_roomLocalReady, g_onlineCssLock);
+						roomReadyAfter = g_roomLocalReady;
+						cssLockedAfter = g_onlineCssLock || (out.state == State::Searching) ||
+							g_roomLocalReady || g_pairedCssLocalReady;
+					}
+					out.roomLocalReady = roomReadyAfter;
+					out.cssLocked = cssLockedAfter;
+					if (cleared)
+						BumpFilterSnapEpoch();
+				}
+			}
 			if (room.inRoom || room.joining)
 			{
 				int occ = 0, rdy = 0, openCnt = 0;
@@ -2774,18 +2798,7 @@ namespace Smash4Online
 			else if (rm.isHost)
 				out.roomHostTag = "Host: You";
 
-			if (!rm.inRoom)
-				out.statusLine = rm.statusText.empty() ? "Connecting to room..." : rm.statusText;
-			else if (rm.localSlot >= 0 && rm.localSlot < static_cast<int>(rm.slots.size()) && rm.slots[rm.localSlot].sittingOut)
-				out.statusLine = "Sitting out - Press START to play";
-			else if (out.roomLocalReady)
-				out.statusLine = "Ready - Waiting for players (B/Z: Cancel)";
-			else if (!out.localCoinPlaced)
-				out.statusLine = "Select your character";
-			else if (!rm.statusText.empty() && !rm.error)
-				out.statusLine = rm.statusText;
-			else
-				out.statusLine = "Press START to ready";
+			out.statusLine = BuildRoomCssStatusLine(rm, out.roomLocalReady, out.localCoinPlaced);
 		}
 		else if (out.state == State::Searching)
 		{
@@ -3306,15 +3319,21 @@ namespace Smash4Online
 		return BrawlOnlineCore::IsAvailable() && g_coreInited ? BrawlOnlineCore::RoomSetTeamColor(clampedTeam) : false;
 	}
 
-	bool RoomSetSitOut(int slot0to3, bool sitOut)
+	bool RoomSetSitOut(int slot0to7, bool sitOut)
 	{
 		{
 			std::lock_guard lk(g_mtx);
-			if (g_mockRoomActive && slot0to3 >= 0 && slot0to3 < static_cast<int>(g_mockRoomSnapshot.slots.size()))
+			if (g_mockRoomActive && slot0to7 >= 0 && slot0to7 < static_cast<int>(g_mockRoomSnapshot.slots.size()))
 			{
-				g_mockRoomSnapshot.slots[slot0to3].sittingOut = sitOut;
-				if (sitOut && slot0to3 == g_mockRoomSnapshot.localSlot)
+				g_mockRoomSnapshot.slots[slot0to7].sittingOut = sitOut;
+				if (sitOut)
+					g_mockRoomSnapshot.slots[slot0to7].ready = false;
+				if (slot0to7 == g_mockRoomSnapshot.localSlot)
+				{
 					g_roomLocalReady = false;
+					g_onlineCssLock = false;
+					BumpFilterSnapEpoch();
+				}
 				++g_cssMockVersion;
 				g_cssMsbtRefreshPending = true;
 				return true;
@@ -3325,12 +3344,78 @@ namespace Smash4Online
 		const auto snap = BrawlOnlineCore::GetRoomSnapshot();
 		{
 			std::lock_guard lk(g_mtx);
-			if (slot0to3 >= 0 && slot0to3 < 4)
-				g_lastCommittedPanel[slot0to3] = {};
-			if (sitOut && slot0to3 == snap.localSlot)
+			if (slot0to7 >= 0 && slot0to7 < 4)
+				g_lastCommittedPanel[slot0to7] = {};
+			if (slot0to7 == snap.localSlot)
+			{
 				g_roomLocalReady = false;
+				g_onlineCssLock = false;
+				BumpFilterSnapEpoch();
+			}
 		}
-		return BrawlOnlineCore::RoomSetSitOut(slot0to3, sitOut);
+		return BrawlOnlineCore::RoomSetSitOut(slot0to7, sitOut);
+	}
+
+	bool RoomSetWatching(bool watching)
+	{
+		{
+			std::lock_guard lk(g_mtx);
+			if (g_mockRoomActive && g_mockRoomSnapshot.localSlot >= 0 &&
+			    g_mockRoomSnapshot.localSlot < static_cast<int>(g_mockRoomSnapshot.slots.size()))
+			{
+				auto& sl = g_mockRoomSnapshot.slots[g_mockRoomSnapshot.localSlot];
+				sl.watching = watching;
+				sl.ready = false;
+				g_roomLocalReady = false;
+				g_onlineCssLock = false;
+				BumpFilterSnapEpoch();
+				++g_cssMockVersion;
+				g_cssMsbtRefreshPending = true;
+				return true;
+			}
+		}
+		if (!BrawlOnlineCore::IsAvailable() || !g_coreInited)
+			return false;
+		const auto snap = BrawlOnlineCore::GetRoomSnapshot();
+		{
+			std::lock_guard lk(g_mtx);
+			if (snap.localSlot >= 0 && snap.localSlot < 4)
+				g_lastCommittedPanel[snap.localSlot] = {};
+			g_roomLocalReady = false;
+			g_onlineCssLock = false;
+			BumpFilterSnapEpoch();
+		}
+		return BrawlOnlineCore::RoomSetWatching(watching);
+	}
+
+	bool RoomKick(int slot0to7)
+	{
+		{
+			std::lock_guard lk(g_mtx);
+			if (g_mockRoomActive && g_mockRoomSnapshot.isHost &&
+			    slot0to7 >= 0 && slot0to7 < static_cast<int>(g_mockRoomSnapshot.slots.size()) &&
+			    slot0to7 != g_mockRoomSnapshot.localSlot)
+			{
+				auto& sl = g_mockRoomSnapshot.slots[slot0to7];
+				sl.occupied = false;
+				sl.ready = false;
+				sl.sittingOut = false;
+				sl.watching = false;
+				sl.name.clear();
+				sl.code.clear();
+				++g_cssMockVersion;
+				g_cssMsbtRefreshPending = true;
+				return true;
+			}
+		}
+		if (!BrawlOnlineCore::IsAvailable() || !g_coreInited)
+			return false;
+		{
+			std::lock_guard lk(g_mtx);
+			if (slot0to7 >= 0 && slot0to7 < 4)
+				g_lastCommittedPanel[slot0to7] = {};
+		}
+		return BrawlOnlineCore::RoomKick(slot0to7);
 	}
 
 	void SetMockRoomState(const BrawlOnlineCore::RoomSnapshot& snap)
@@ -6867,7 +6952,18 @@ namespace Smash4Online
 						smeta.localSlot = hasHandoverNow
 							? static_cast<uint8_t>(std::clamp(curHandover.localSlot, 0, 7))
 							: 0u;
-						smeta.listed = streamGamesEnabled;
+						bool isPrivateRoomNow = false;
+						if (inRoomNow)
+						{
+							const auto rsnap = BrawlOnlineCore::GetRoomSnapshot();
+							if (rsnap.inRoom && !rsnap.code.empty())
+								smeta.roomCode = rsnap.code;
+							isPrivateRoomNow = ForGloryOnline::CoreBackend::IsPrivateRoomForSpectate(true, rsnap);
+						}
+						const auto spectatePrivacy = ForGloryOnline::CoreBackend::ComputeSpectatePrivacyFlags(
+							streamGamesEnabled, inRoomNow, isPrivateRoomNow);
+						smeta.listed = spectatePrivacy.listed;
+						smeta.roomWatchEnabled = spectatePrivacy.roomWatchEnabled;
 						if (inRoomNow)
 							smeta.mode = "room";
 						else if (inTwosNow || curSetup.teamBattle)
@@ -6887,12 +6983,6 @@ namespace Smash4Online
 							smeta.modKey = ForGloryOnline::CoreBackend::GetActiveModName();
 						if (const char* envMl = std::getenv("FORGLORY_MOD_LABEL"); envMl && envMl[0])
 							smeta.modLabel = envMl;
-						if (inRoomNow)
-						{
-							const auto rsnap = BrawlOnlineCore::GetRoomSnapshot();
-							if (rsnap.inRoom && !rsnap.code.empty())
-								smeta.roomCode = rsnap.code;
-						}
 						smeta.bestOf = roomBestOfNow;
 						smeta.score = setScoreNow;
 						{

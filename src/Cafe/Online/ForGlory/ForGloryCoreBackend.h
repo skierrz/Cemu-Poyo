@@ -213,7 +213,9 @@ namespace ForGloryOnline::CoreBackend
 	bool RoomSetVisibility(BrawlOnlineCore::RoomVisibility vis);
 	bool RoomSetPublic(bool isPublic);
 	bool RoomSetTeamColor(uint8_t team0to2);
-	bool RoomSetSitOut(int slot0to3, bool sitOut);
+	bool RoomSetSitOut(int slot0to7, bool sitOut);
+	bool RoomSetWatching(bool watching);
+	bool RoomKick(int slot0to7);
 	void RoomSetLocalLock(bool ready, uint32_t game, uint8_t fighterId, uint8_t costumeId, uint8_t stocks = 2);
 	void RoomSetScreen(uint8_t screen);
 	void RoomSetScene(const std::string& scene);

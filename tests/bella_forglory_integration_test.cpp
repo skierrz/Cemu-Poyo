@@ -13,6 +13,7 @@ namespace fs = std::filesystem;
 
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+#include "Cafe/Online/ForGlory/CoreBackendSpectate.h"
 #include "Cafe/Online/ForGlory/DesyncReportWriter.h"
 #include "Cafe/Online/ForGlory/ForGloryChatClient.h"
 #include "Cafe/Online/ForGlory/ForGloryChatText.h"
@@ -5781,6 +5782,11 @@ namespace
 				BFG_CHECK(BrawlOnlineCore::RoomSetSitOut(0, true));
 				BFG_CHECK(drainMemberState(msFlags, msFid, msCid, msTeam));
 				BFG_CHECK((msFlags & kMmMemberStateSittingOut) != 0u);
+				BFG_CHECK((msFlags & kMmMemberStateReady) == 0u);
+
+				BFG_CHECK(BrawlOnlineCore::RoomSetSitOut(0, false));
+				BFG_CHECK(drainMemberState(msFlags, msFid, msCid, msTeam));
+				BFG_CHECK((msFlags & kMmMemberStateSittingOut) == 0u);
 
 				BrawlOnlineCore::RoomSetLocalLock(/*ready=*/true, /*game=*/1u, /*fighterId=*/18u, /*costumeId=*/3u);
 				BFG_CHECK(drainMemberState(msFlags, msFid, msCid, msTeam));
@@ -17757,6 +17763,573 @@ namespace
 		VulkanRenderer_ResetMatchStats();
 
 		std::printf("  [PASS] Suite 77: Speculative-KO Rollback Rewind Telemetry Non-Corruption\n");
+	// 76. Phase A1: Host Sit-Out, RoomMemberStateExt (WATCHING/ForceSitOut/Kick/8P cap),
+	//     RoomWatch -> CSS latch cleanup, 8P RoomSetSlot/Teams, and BrawlOnline Room CSS status lines.
+	void TestV0328PhaseA1HostSitOut8pCapacityAndRoomWatchLatches()
+	{
+		namespace fs = std::filesystem;
+		using namespace ForGloryOnline::CoreBackend::Detail;
+		wiiunet::udp::ensure_wsa();
+
+		// 1. Wire round-trip for RoomMemberState (0x27) + 4B RoomMemberStateExt (guest + auth).
+		{
+			smash4_online::RoomMemberStateExt ext{};
+			ext.watching = true;
+			ext.action = smash4_online::RoomMemberAction::kForceSitOutOn;
+			ext.target_slot = 6u;
+			ext.max_players = 8u;
+
+			std::array<uint8_t, smash4_online::kAccountUidBytes> emptyUid{};
+			std::vector<uint8_t> wireGuest;
+			BFG_CHECK(EncodeRoomMemberState(1234ull, "PHSA23",
+			                                kMmMemberStateWantsRoster | kMmMemberStateRoomPrivate,
+			                                14u, 2u, smash4_online::kMatchNoTeam,
+			                                false, emptyUid, "", wireGuest, &ext));
+			BFG_CHECK(wireGuest.size() == 36u);
+			RoomMemberStatePacket dec{};
+			BFG_CHECK(DecodeRoomMemberState(wireGuest.data(), wireGuest.size(), dec));
+			BFG_CHECK(dec.clientId == 1234ull && dec.roomCode == "PHSA23");
+			BFG_CHECK(dec.hasExt && dec.ext.watching);
+			BFG_CHECK(dec.ext.action == smash4_online::RoomMemberAction::kForceSitOutOn);
+			BFG_CHECK(dec.ext.target_slot == 6u && dec.ext.max_players == 8u);
+
+			// Extensible >8P capacity (16 / 255) round-trips without wire break.
+			smash4_online::RoomMemberStateExt ext255{};
+			ext255.watching = false;
+			ext255.action = smash4_online::RoomMemberAction::kKick;
+			ext255.target_slot = 11u;
+			ext255.max_players = 255u;
+			std::array<uint8_t, smash4_online::kAccountUidBytes> uid{};
+			uid.fill(0x33u);
+			std::vector<uint8_t> wireAuth;
+			BFG_CHECK(EncodeRoomMemberState(5678ull, "PHSA23",
+			                                kMmMemberStateWantsRoster,
+			                                0xFFu, 0u, 0u,
+			                                true, uid, "v1.test-key-0123456789", wireAuth, &ext255));
+			BFG_CHECK(wireAuth.size() == 96u);
+			RoomMemberStatePacket decAuth{};
+			BFG_CHECK(DecodeRoomMemberState(wireAuth.data(), wireAuth.size(), decAuth));
+			BFG_CHECK(decAuth.hasExt && !decAuth.ext.watching);
+			BFG_CHECK(decAuth.ext.action == smash4_online::RoomMemberAction::kKick);
+			BFG_CHECK(decAuth.ext.target_slot == 11u && decAuth.ext.max_players == 255u);
+		}
+
+		// 2. Live CoreBackend mock-MM checks:
+		//    - RoomSetSitOut(0, true) clears local ready & emits sittingOut without ready
+		//    - Host RoomSetSitOut(1, true/false) sends ForceSitOutOn/Off wire packet (not local-only!)
+		//    - Host RoomKick(2) sends Kick wire packet; RoomKick(0) self-kick refused
+		//    - RoomSetWatching(true/false) clears ready on both enter & exit (zero stale ready latch!)
+		//    - RoomRoster bit 7 (kMmRosterFlagWatching) populates slot.watching and clears local ready
+		//    - RoomSetSlot / RoomSetTeamsMode lift cleanly to 8P (kMaxPlayers) without 4P clamp!
+		{
+			const fs::path tmpDir = fs::temp_directory_path() / "cemu_bella_forglory_phase_a1_test";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+			{
+				std::ofstream u(tmpDir / "user.json", std::ios::out | std::ios::binary | std::ios::trunc);
+				u << R"({"uid":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","displayName":"MilkHost","connectCode":"MLK#1"})";
+			}
+
+			wiiunet::udp::UdpSock mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			BFG_CHECK(mockMm != wiiunet::udp::kBadSock);
+			wiiunet::udp::set_nonblocking(mockMm);
+			sockaddr_in bindAddr{};
+			bindAddr.sin_family = AF_INET;
+			bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			bindAddr.sin_port = 0;
+			BFG_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0);
+			sockaddr_in bound{};
+			wiiunet::udp::SockLen blen = sizeof(bound);
+			BFG_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&bound), &blen) == 0);
+			const uint16_t mmPort = ntohs(bound.sin_port);
+
+			auto drainLastMemberState = [&](RoomMemberStatePacket& outPkt) -> bool {
+				bool got = false;
+				std::array<uint8_t, 2048> buf{};
+				for (int tries = 0; tries < 30; ++tries)
+				{
+					sockaddr_in from{};
+					wiiunet::udp::SockLen flen = sizeof(from);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()),
+						static_cast<int>(buf.size()), 0, reinterpret_cast<sockaddr*>(&from), &flen);
+					if (n > 0)
+					{
+						RoomMemberStatePacket tmp{};
+						if (DecodeRoomMemberState(buf.data(), static_cast<size_t>(n), tmp))
+						{
+							outPkt = std::move(tmp);
+							got = true;
+						}
+						continue;
+					}
+					if (got)
+						break;
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+				return got;
+			};
+
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+			BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", mmPort, "https://4glory.gg", {});
+			BFG_CHECK(BrawlOnlineCore::RoomCreate(false, false));
+
+			// Receive RoomCreate and answer with RoomReply (slot 0, 4/8) + RoomRoster with 3 members.
+			sockaddr_in clientAddr{};
+			smash4_online::MmPacket rxCreate{};
+			{
+				std::array<uint8_t, 2048> buf{};
+				bool gotCreate = false;
+				for (int tries = 0; tries < 60 && !gotCreate; ++tries)
+				{
+					wiiunet::udp::SockLen flen = sizeof(clientAddr);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()),
+						static_cast<int>(buf.size()), 0, reinterpret_cast<sockaddr*>(&clientAddr), &flen);
+					if (n > 0 && smash4_online::decode_mm_packet(buf.data(), static_cast<size_t>(n), rxCreate) &&
+					    rxCreate.type == smash4_online::MmMsgType::kRoomCreate)
+					{
+						gotCreate = true;
+					}
+					else
+					{
+						std::this_thread::sleep_for(std::chrono::milliseconds(5));
+					}
+				}
+				BFG_CHECK(gotCreate);
+			}
+			{
+				smash4_online::MmPacket rep{};
+				rep.type = smash4_online::MmMsgType::kRoomReply;
+				rep.status = smash4_online::MatchmakingError::kOk;
+				rep.client_id = rxCreate.client_id;
+				rep.room_code = rxCreate.room_code;
+				rep.local_slot = 0u;
+				rep.current_players = 3u;
+				rep.max_players = 4u;
+				std::vector<uint8_t> w;
+				BFG_CHECK(smash4_online::encode_mm_packet(rep, w));
+				::sendto(mockMm, reinterpret_cast<const char*>(w.data()), static_cast<int>(w.size()), 0,
+				         reinterpret_cast<const sockaddr*>(&clientAddr), sizeof(clientAddr));
+				std::this_thread::sleep_for(std::chrono::milliseconds(15));
+				BrawlOnlineCore::GameAliveBeat();
+			}
+			{
+				RoomRosterPacket rp{};
+				rp.roomCode = rxCreate.room_code;
+				rp.hostSlot = 0u;
+				rp.rosterSeq = 1u;
+				rp.members.push_back({ 0u, static_cast<uint8_t>(kMmRosterFlagOccupied | kMmRosterFlagIsHost), 0xFFu, 4u, 0u, "MLK#1", "MilkHost" });
+				rp.members.push_back({ 1u, static_cast<uint8_t>(kMmRosterFlagOccupied | kMmRosterFlagReady), 0xFFu, 5u, 0u, "G1#1", "Guest1" });
+				rp.members.push_back({ 2u, static_cast<uint8_t>(kMmRosterFlagOccupied | kMmRosterFlagWatching), 0xFFu, 6u, 0u, "G2#2", "Watcher2" });
+				std::vector<uint8_t> rw;
+				BFG_CHECK(EncodeRoomRoster(rp, rw));
+				::sendto(mockMm, reinterpret_cast<const char*>(rw.data()), static_cast<int>(rw.size()), 0,
+				         reinterpret_cast<const sockaddr*>(&clientAddr), sizeof(clientAddr));
+				std::this_thread::sleep_for(std::chrono::milliseconds(15));
+				BrawlOnlineCore::GameAliveBeat();
+			}
+			{
+				const auto s = BrawlOnlineCore::GetRoomSnapshot();
+				BFG_CHECK(s.inRoom && s.isHost && s.slots.size() >= 4u);
+				BFG_CHECK(s.slots[2].occupied && s.slots[2].watching && !s.slots[2].ready);
+			}
+
+			// Ready up then sit out -> ready MUST clear immediately on wire & snapshot!
+			BrawlOnlineCore::RoomSetLocalLock(true, 1u, 4u, 0u);
+			RoomMemberStatePacket rxMs{};
+			BFG_CHECK(drainLastMemberState(rxMs));
+			BFG_CHECK((rxMs.flags & kMmMemberStateReady) != 0u);
+
+			BFG_CHECK(BrawlOnlineCore::RoomSetSitOut(0, true));
+			BFG_CHECK(drainLastMemberState(rxMs));
+			BFG_CHECK((rxMs.flags & kMmMemberStateSittingOut) != 0u);
+			BFG_CHECK((rxMs.flags & kMmMemberStateReady) == 0u);
+			BFG_CHECK(!BrawlOnlineCore::GetRoomSnapshot().slots[0].ready);
+
+			// Host force-sit-out guest slot 1 -> emits ForceSitOutOn / ForceSitOutOff over wire!
+			BFG_CHECK(BrawlOnlineCore::RoomSetSitOut(1, true));
+			BFG_CHECK(drainLastMemberState(rxMs));
+			BFG_CHECK(rxMs.hasExt && rxMs.ext.action == smash4_online::RoomMemberAction::kForceSitOutOn && rxMs.ext.target_slot == 1u);
+
+			BFG_CHECK(BrawlOnlineCore::RoomSetSitOut(1, false));
+			BFG_CHECK(drainLastMemberState(rxMs));
+			BFG_CHECK(rxMs.hasExt && rxMs.ext.action == smash4_online::RoomMemberAction::kForceSitOutOff && rxMs.ext.target_slot == 1u);
+
+			// Overflow bench seats (slot >= 4) MUST refuse un-sit-out locally on client as well.
+			BFG_CHECK(!BrawlOnlineCore::RoomSetSitOut(4, false));
+
+			// Host kick guest slot 2 -> emits Kick over wire; self-kick slot 0 refused!
+			BFG_CHECK(!BrawlOnlineCore::RoomKick(0));
+			BFG_CHECK(BrawlOnlineCore::RoomKick(2));
+			BFG_CHECK(drainLastMemberState(rxMs));
+			BFG_CHECK(rxMs.hasExt && rxMs.ext.action == smash4_online::RoomMemberAction::kKick && rxMs.ext.target_slot == 2u);
+
+			// Un-sit-out, enter watching=true, then exit watching=false -> ready MUST stay false!
+			BFG_CHECK(BrawlOnlineCore::RoomSetSitOut(0, false));
+			(void)drainLastMemberState(rxMs);
+			BrawlOnlineCore::RoomSetLocalLock(true, 1u, 4u, 0u);
+			(void)drainLastMemberState(rxMs);
+			BFG_CHECK(BrawlOnlineCore::RoomSetWatching(true));
+			BFG_CHECK(drainLastMemberState(rxMs));
+			BFG_CHECK(rxMs.hasExt && rxMs.ext.watching && (rxMs.flags & kMmMemberStateReady) == 0u);
+			BFG_CHECK(BrawlOnlineCore::GetRoomSnapshot().slots[0].watching && !BrawlOnlineCore::GetRoomSnapshot().slots[0].ready);
+
+			BFG_CHECK(BrawlOnlineCore::RoomSetWatching(false));
+			BFG_CHECK(drainLastMemberState(rxMs));
+			BFG_CHECK((!rxMs.hasExt || !rxMs.ext.watching) && (rxMs.flags & kMmMemberStateReady) == 0u);
+			BFG_CHECK(!BrawlOnlineCore::GetRoomSnapshot().slots[0].watching && !BrawlOnlineCore::GetRoomSnapshot().slots[0].ready);
+
+			// P2-6a: 2..4P cap change MUST stay 32B/92B legacy-compatible (no ext trailer) for 0.3.27 rolling deploy!
+			BFG_CHECK(BrawlOnlineCore::RoomSetSlot(3, true));
+			BFG_CHECK(drainLastMemberState(rxMs));
+			BFG_CHECK(!rxMs.hasExt);
+			BFG_CHECK(smash4_online::resolve_room_member_requested_cap(rxMs.flags, nullptr) == 4u);
+
+			// Lift room capacity to 8P via RoomSetSlot(7, true) & verify Teams preserves 8P (zero 4P clamp!).
+			BFG_CHECK(BrawlOnlineCore::RoomSetSlot(7, true));
+			BFG_CHECK(drainLastMemberState(rxMs));
+			BFG_CHECK(rxMs.hasExt && rxMs.ext.max_players == 8u);
+			BFG_CHECK(BrawlOnlineCore::RoomSetTeams(true));
+			BFG_CHECK(drainLastMemberState(rxMs));
+			BFG_CHECK(rxMs.hasExt && rxMs.ext.max_players == 8u);
+
+			BrawlOnlineCore::Shutdown();
+			ForGloryOnline::CoreBackend::SetActive(false);
+			wiiunet::udp::close_sock(mockMm);
+			fs::remove_all(tmpDir, ec);
+		}
+
+		// 2b. P0-2 + P2-6b: Stale g_onlineCssLock & g_roomLocalReady latch recovery on Sit-Out,
+		//     Host Force-Sit-Out, RoomWatch return, and Watching START block.
+		{
+			// (a) Ready -> SitOut -> START un-sit-out (even if a stale lock were set, START MUST un-sit-out!)
+			bool roomReady = true;
+			bool cssLock = true;
+			BFG_CHECK(Smash4Online::ReconcileRoomLocalReadyAndCssLock(
+				/*inRoom=*/true, /*localSlot=*/0, /*localSittingOut=*/true, /*localWatching=*/false,
+				/*charPickActive=*/false, roomReady, cssLock));
+			BFG_CHECK(!roomReady && !cssLock);
+			BFG_CHECK(Smash4Online::ResolveRoomCssStartAction(
+				/*inRoom=*/true, /*localSittingOut=*/true, /*localWatching=*/false,
+				/*locked=*/true, /*postStrikePending=*/false) == Smash4Online::RoomCssStartAction::UnSitOut);
+			BFG_CHECK(Smash4Online::ResolveRoomCssStartAction(
+				/*inRoom=*/true, /*localSittingOut=*/true, /*localWatching=*/false,
+				/*locked=*/false, /*postStrikePending=*/false) == Smash4Online::RoomCssStartAction::UnSitOut);
+
+			// (b) Ready -> Host Force-Sit-Out on guest (localSlot=1) -> authoritative roster
+			//     reconciliation clears BOTH roomLocalReady & onlineCssLock immediately!
+			roomReady = true;
+			cssLock = true;
+			BFG_CHECK(Smash4Online::ReconcileRoomLocalReadyAndCssLock(
+				/*inRoom=*/true, /*localSlot=*/1, /*localSittingOut=*/true, /*localWatching=*/false,
+				/*charPickActive=*/false, roomReady, cssLock));
+			BFG_CHECK(!roomReady && !cssLock);
+			// Idempotent once already cleared.
+			BFG_CHECK(!Smash4Online::ReconcileRoomLocalReadyAndCssLock(
+				/*inRoom=*/true, /*localSlot=*/1, /*localSittingOut=*/true, /*localWatching=*/false,
+				/*charPickActive=*/false, roomReady, cssLock));
+			// Guest can now press START to un-sit-out cleanly.
+			BFG_CHECK(Smash4Online::ResolveRoomCssStartAction(
+				/*inRoom=*/true, /*localSittingOut=*/true, /*localWatching=*/false,
+				/*locked=*/false, /*postStrikePending=*/false) == Smash4Online::RoomCssStartAction::UnSitOut);
+
+			// (c) Watching -> clears ready/lock latches AND pressing START is BLOCKED (cannot flip ready/lock
+			//     locally OR un-sit-out while watching!).
+			roomReady = true;
+			cssLock = true;
+			BFG_CHECK(Smash4Online::ReconcileRoomLocalReadyAndCssLock(
+				/*inRoom=*/true, /*localSlot=*/2, /*localSittingOut=*/false, /*localWatching=*/true,
+				/*charPickActive=*/false, roomReady, cssLock));
+			BFG_CHECK(!roomReady && !cssLock);
+			BFG_CHECK(Smash4Online::ResolveRoomCssStartAction(
+				/*inRoom=*/true, /*localSittingOut=*/false, /*localWatching=*/true,
+				/*locked=*/false, /*postStrikePending=*/false) == Smash4Online::RoomCssStartAction::Block);
+			BFG_CHECK(Smash4Online::ResolveRoomCssStartAction(
+				/*inRoom=*/true, /*localSittingOut=*/true, /*localWatching=*/true,
+				/*locked=*/false, /*postStrikePending=*/false) == Smash4Online::RoomCssStartAction::Block);
+
+			// (d) Normal locked non-sitting-out player stays blocked on START; unlocked proceeds.
+			BFG_CHECK(Smash4Online::ResolveRoomCssStartAction(
+				/*inRoom=*/true, /*localSittingOut=*/false, /*localWatching=*/false,
+				/*locked=*/true, /*postStrikePending=*/false) == Smash4Online::RoomCssStartAction::Block);
+			BFG_CHECK(Smash4Online::ResolveRoomCssStartAction(
+				/*inRoom=*/true, /*localSittingOut=*/false, /*localWatching=*/false,
+				/*locked=*/false, /*postStrikePending=*/false) == Smash4Online::RoomCssStartAction::ProceedNormal);
+			// Post-strike pending blocks even while sitting out.
+			BFG_CHECK(Smash4Online::ResolveRoomCssStartAction(
+				/*inRoom=*/true, /*localSittingOut=*/true, /*localWatching=*/false,
+				/*locked=*/false, /*postStrikePending=*/true) == Smash4Online::RoomCssStartAction::Block);
+		}
+
+		// 3. BrawlOnline-clear Room CSS status line helper checks.
+		{
+			BrawlOnlineCore::RoomSnapshot s{};
+			s.inRoom = true;
+			s.localSlot = 0;
+			s.slots.resize(4);
+			s.slots[0].occupied = true; s.slots[0].name = "Milk"; s.slots[0].sittingOut = true;
+			s.slots[1].occupied = true; s.slots[1].name = "Guest1"; s.slots[1].ready = true;
+			BFG_CHECK(Smash4Online::BuildRoomCssStatusLine(s, false, false) == "Sitting out - Press START to play");
+
+			s.slots[0].sittingOut = false;
+			s.slots[1].sittingOut = true;
+			BFG_CHECK(Smash4Online::BuildRoomCssStatusLine(s, false, true) == "Need 2 players");
+
+			s.slots[1].sittingOut = false;
+			s.slots[1].ready = false;
+			s.teams = true;
+			s.slots[0].team = 0u;
+			s.slots[1].team = 0u;
+			BFG_CHECK(Smash4Online::BuildRoomCssStatusLine(s, false, true) == "Need 2 teams");
+
+			s.slots[1].team = 1u;
+			BFG_CHECK(Smash4Online::BuildRoomCssStatusLine(s, false, false) == "Select your character");
+			BFG_CHECK(Smash4Online::BuildRoomCssStatusLine(s, false, true) == "Press START to ready");
+
+			s.slots[0].ready = true;
+			BFG_CHECK(Smash4Online::BuildRoomCssStatusLine(s, true, true) == "Waiting on: Guest1");
+
+			s.slots[1].ready = true;
+			BFG_CHECK(Smash4Online::BuildRoomCssStatusLine(s, true, true) == "Starting match...");
+		}
+
+		std::printf("  [PASS] Suite 76: Phase A1 Host Sit-Out, 8P Capacity, Host Controls, RoomWatch Latches & Status Line\n");
+	}
+
+	// 77. P0 #2: Private Room Watch privacy (listed=false, roomWatchEnabled=true) + decoupled chunk upload.
+	void TestV0328PrivateRoomWatchDecoupledUploadAndPrivacy()
+	{
+		using namespace ForGloryOnline::CoreBackend;
+
+		// 1. Privacy flag matrix across Public, Private, Invite-Only, Friends-Only, and non-room matches.
+		{
+			BrawlOnlineCore::RoomSnapshot pubRoom{};
+			pubRoom.inRoom = true;
+			pubRoom.isPublic = true;
+			pubRoom.inviteOnly = false;
+			pubRoom.visibility = BrawlOnlineCore::RoomVisibility::Public;
+			BFG_CHECK(!IsPrivateRoomForSpectate(true, pubRoom));
+			const auto pubOn = ComputeSpectatePrivacyFlags(/*streamGamesEnabled=*/true, /*inRoom=*/true, /*roomIsPrivate=*/false);
+			BFG_CHECK(pubOn.listed && pubOn.roomWatchEnabled);
+			const auto pubOff = ComputeSpectatePrivacyFlags(/*streamGamesEnabled=*/false, /*inRoom=*/true, /*roomIsPrivate=*/false);
+			BFG_CHECK(!pubOff.listed && !pubOff.roomWatchEnabled);
+
+			BrawlOnlineCore::RoomSnapshot privRoom{};
+			privRoom.inRoom = true;
+			privRoom.isPublic = false;
+			privRoom.inviteOnly = false;
+			privRoom.visibility = BrawlOnlineCore::RoomVisibility::Private;
+			BFG_CHECK(IsPrivateRoomForSpectate(true, privRoom));
+
+			BrawlOnlineCore::RoomSnapshot inviteRoom{};
+			inviteRoom.inRoom = true;
+			inviteRoom.isPublic = false;
+			inviteRoom.inviteOnly = true;
+			inviteRoom.visibility = BrawlOnlineCore::RoomVisibility::Invite;
+			BFG_CHECK(IsPrivateRoomForSpectate(true, inviteRoom));
+
+			// Even if isPublic were stale=true, inviteOnly=true MUST fail closed as private.
+			BrawlOnlineCore::RoomSnapshot staleInvite = pubRoom;
+			staleInvite.inviteOnly = true;
+			BFG_CHECK(IsPrivateRoomForSpectate(true, staleInvite));
+
+			BrawlOnlineCore::RoomSnapshot friendsRoom{};
+			friendsRoom.inRoom = true;
+			friendsRoom.isPublic = false;
+			friendsRoom.friendsOnly = true;
+			friendsRoom.visibility = BrawlOnlineCore::RoomVisibility::Friends;
+			BFG_CHECK(IsPrivateRoomForSpectate(true, friendsRoom));
+
+			const auto privOn = ComputeSpectatePrivacyFlags(/*streamGamesEnabled=*/true, /*inRoom=*/true, /*roomIsPrivate=*/true);
+			BFG_CHECK(!privOn.listed && privOn.roomWatchEnabled);
+			const auto privOff = ComputeSpectatePrivacyFlags(/*streamGamesEnabled=*/false, /*inRoom=*/true, /*roomIsPrivate=*/true);
+			BFG_CHECK(!privOff.listed && !privOff.roomWatchEnabled);
+
+			const auto rankedOn = ComputeSpectatePrivacyFlags(/*streamGamesEnabled=*/true, /*inRoom=*/false, /*roomIsPrivate=*/false);
+			BFG_CHECK(rankedOn.listed && !rankedOn.roomWatchEnabled);
+		}
+
+		// 2. End-to-end CoreBackendSpectate upload with listed=false, roomWatchEnabled=true:
+		//    must emit {"listed":false,"roomWatchEnabled":true}, parse Primary role reply,
+		//    upload confirmed frame chunks cleanly, and emit /stop on match end!
+		{
+			struct CapturedCall
+			{
+				std::string method;
+				std::string url;
+				std::string body;
+			};
+			std::mutex capMtx;
+			std::vector<CapturedCall> calls;
+			struct PendingReply
+			{
+				std::function<void(smash4_online::HttpPostResponse)> cb;
+				smash4_online::HttpPostResponse resp;
+			};
+			std::vector<PendingReply> replies;
+			auto drainReplies = [&]() {
+				for (;;)
+				{
+					std::vector<PendingReply> batch;
+					{
+						std::lock_guard lk(capMtx);
+						batch.swap(replies);
+					}
+					if (batch.empty())
+						break;
+					for (auto& r : batch)
+					{
+						if (r.cb)
+							r.cb(std::move(r.resp));
+					}
+				}
+			};
+
+			const fs::path tmpDir = fs::temp_directory_path() / "cemu_bfg_priv_room_watch_test";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+			{
+				std::ofstream uout(tmpDir / "user.json", std::ios::binary | std::ios::trunc);
+				uout << R"({"uid":"uid-priv-0","playKey":"pk-priv-secret","connectCode":"PRIV#1","displayName":"PrivP1","accountsUrl":"http://127.0.0.1:18080"})";
+			}
+
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43113u, "http://127.0.0.1:18080");
+			ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(
+				[&](const std::string& method,
+				    const std::string& url,
+				    const std::string& body,
+				    const std::vector<std::pair<std::string, std::string>>&,
+				    std::function<void(smash4_online::HttpPostResponse)> cb) {
+					std::lock_guard lk(capMtx);
+					calls.push_back({ method, url, body });
+					if (url.find("/v1/live/offer") != std::string::npos)
+						replies.push_back({ cb, { true, 200, R"({"role":"primary","fromFrame":0,"rateBps":24576})", {} } });
+					else if (url.find("/chunk") != std::string::npos)
+						replies.push_back({ cb, { true, 200, R"({"accepted":true})", {} } });
+					else
+						replies.push_back({ cb, { true, 200, R"({"ok":true})", {} } });
+				});
+
+			smash4_online::MatchSetupPacket setup{};
+			setup.mode = smash4_online::kMatchModeRoom;
+			setup.session_seed = 0x13572468AABBCCDDULL;
+			setup.match_index = 1u;
+			setup.match_seed = smash4_online::derive_match_seed_v1(setup.session_seed, setup.match_index);
+			setup.stage_id = 1u;
+			setup.stock_count = 2u;
+			setup.time_seconds = 360u;
+			setup.active_player_mask = 0x03u;
+			setup.players.resize(2u);
+			setup.players[0].slot = 0u;
+			setup.players[0].fighter_id = 4u;
+			setup.players[1].slot = 1u;
+			setup.players[1].fighter_id = 5u;
+
+			SpectateMatchMeta meta{};
+			meta.matchId = "r-PRIV8P-901-13572468aabbccdd";
+			meta.gameNumber = 1u;
+			meta.localSlot = 0u;
+			meta.listed = false;
+			meta.roomWatchEnabled = true;
+			meta.mode = "room";
+			meta.region = "us-east";
+			meta.modKey = "vanilla";
+			meta.manifestSha256Hex = std::string(64u, '4');
+			meta.roomCode = "PRIV8P";
+			meta.setupOpt = &setup;
+			for (uint8_t s = 0u; s < 2u; ++s)
+			{
+				SpectateOfferPlayerMeta p{};
+				p.slot = s;
+				p.uid = "uid-priv-" + std::to_string(s);
+				p.displayName = "PrivP" + std::to_string(s + 1u);
+				p.fighterId = static_cast<uint16_t>(4u + s);
+				meta.players.push_back(std::move(p));
+			}
+
+			ForGloryOnline::CoreBackend::SpectateBeginMatch(meta);
+			drainReplies();
+
+			std::array<wiiunet::smash4::Smash4Pad, wiiunet::kMaxPlayers> pads{};
+			for (int32_t f = 0; f < 45; ++f)
+			{
+				pads[0].sx = static_cast<int8_t>(f);
+				BFG_CHECK(ForGloryOnline::CoreBackend::SpectatePushConfirmedFrame(f, 0x03u, pads, 2u, 0x9000u + static_cast<uint32_t>(f)));
+			}
+			ForGloryOnline::CoreBackend::SpectatePumpOnce(1'000'000ull);
+			drainReplies();
+			ForGloryOnline::CoreBackend::SpectatePumpOnce(2'000'000ull);
+			drainReplies();
+			ForGloryOnline::CoreBackend::SpectateEndGame();
+			drainReplies();
+			ForGloryOnline::CoreBackend::NotifyMatchSessionEnded();
+			drainReplies();
+
+			bool sawOffer = false;
+			bool sawChunk = false;
+			bool sawStop = false;
+			{
+				std::lock_guard lk(capMtx);
+				for (const auto& c : calls)
+				{
+					if (c.url.find("/v1/live/offer") != std::string::npos)
+					{
+						sawOffer = true;
+						picojson::value v;
+						BFG_CHECK(picojson::parse(v, c.body).empty() && v.is<picojson::object>());
+						const auto& o = v.get<picojson::object>();
+						BFG_CHECK(o.at("listed").get<bool>() == false);
+						BFG_CHECK(o.at("roomWatchEnabled").get<bool>() == true);
+						BFG_CHECK(o.at("roomCode").get<std::string>() == "PRIV8P");
+					}
+					else if (c.url.find("/chunk") != std::string::npos)
+					{
+						sawChunk = true;
+					}
+					else if (c.url.find("/stop") != std::string::npos)
+					{
+						sawStop = true;
+					}
+				}
+			}
+			BFG_CHECK(sawOffer);
+			BFG_CHECK(sawChunk);
+			BFG_CHECK(sawStop);
+
+			// 3. Full opt-out (listed=false && roomWatchEnabled=false) still announces opt-out /offer
+			//    but uploads ZERO chunks and sends ZERO /stop calls!
+			calls.clear();
+			meta.roomWatchEnabled = false;
+			ForGloryOnline::CoreBackend::SpectateBeginMatch(meta);
+			drainReplies();
+			BFG_CHECK(!ForGloryOnline::CoreBackend::SpectatePushConfirmedFrame(0, 0x03u, pads, 2u, 0x1u));
+			ForGloryOnline::CoreBackend::SpectatePumpOnce(3'000'000ull);
+			drainReplies();
+			ForGloryOnline::CoreBackend::SpectateEndGame();
+			drainReplies();
+			ForGloryOnline::CoreBackend::NotifyMatchSessionEnded();
+			drainReplies();
+			{
+				std::lock_guard lk(capMtx);
+				BFG_CHECK(calls.size() == 1u);
+				BFG_CHECK(calls[0].url.find("/v1/live/offer") != std::string::npos);
+				picojson::value v;
+				BFG_CHECK(picojson::parse(v, calls[0].body).empty() && v.is<picojson::object>());
+				const auto& o = v.get<picojson::object>();
+				BFG_CHECK(o.at("listed").get<bool>() == false);
+				BFG_CHECK(o.at("roomWatchEnabled").get<bool>() == false);
+			}
+
+			ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(nullptr);
+			ForGloryOnline::CoreBackend::Shutdown();
+			ForGloryOnline::CoreBackend::SetActive(false);
+			fs::remove_all(tmpDir, ec);
+		}
+
+		std::printf("  [PASS] Suite 77: Private Room Watch Privacy (listed=false, roomWatchEnabled=true) & Decoupled Upload\n");
 	}
 } // namespace
 
@@ -17995,6 +18568,12 @@ int main()
 		std::printf("[77/77] TestV0328SpeculativeKoRollbackTelemetryNonCorruption...\n");
 		std::fflush(stdout);
 		TestV0328SpeculativeKoRollbackTelemetryNonCorruption();
+		std::printf("[76/77] TestV0328PhaseA1HostSitOut8pCapacityAndRoomWatchLatches...\n");
+		std::fflush(stdout);
+		TestV0328PhaseA1HostSitOut8pCapacityAndRoomWatchLatches();
+		std::printf("[77/77] TestV0328PrivateRoomWatchDecoupledUploadAndPrivacy...\n");
+		std::fflush(stdout);
+		TestV0328PrivateRoomWatchDecoupledUploadAndPrivacy();
 		std::printf("CemuBellaForGloryIntegrationTest: ALL 77 SUITES PASSED\n");
 		return 0;
 	}

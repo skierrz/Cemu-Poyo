@@ -1725,7 +1725,7 @@ namespace Smash4Online
 									}
 									if (doKick)
 									{
-										RoomSetSlot(slotIdx, false);
+										RoomKick(slotIdx);
 										g_pendingCssSfx.store(2u, std::memory_order_release);
 									}
 								}
@@ -1830,7 +1830,7 @@ namespace Smash4Online
 				}
 				if (doKick)
 				{
-					RoomSetSlot(kickSlot, false);
+					RoomKick(kickSlot);
 					g_pendingCssSfx.store(2u, std::memory_order_release);
 				}
 			};

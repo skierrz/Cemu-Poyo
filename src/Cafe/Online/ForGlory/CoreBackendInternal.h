@@ -103,6 +103,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	inline constexpr uint8_t kMmRosterFlagIsHost = 1u << 4u;
 	inline constexpr uint8_t kMmRosterFlagRoomPublic = 1u << 5u;
 	inline constexpr uint8_t kMmRosterFlagRoomPrivate = 1u << 6u;
+	inline constexpr uint8_t kMmRosterFlagWatching = smash4_online::kMmRosterFlagWatching;
 
 	inline constexpr uint8_t kMmMemberStateReady = 1u << 0u;
 	inline constexpr uint8_t kMmMemberStateSittingOut = 1u << 1u;
@@ -132,6 +133,21 @@ namespace ForGloryOnline::CoreBackend::Detail
 		std::vector<RoomRosterMemberWire> members;
 	};
 
+	struct RoomMemberStatePacket
+	{
+		uint64_t clientId = 0ull;
+		std::string roomCode;
+		uint8_t flags = 0u;
+		uint8_t fighterId = kMmFighterNone;
+		uint8_t costumeId = 0u;
+		uint8_t teamId = smash4_online::kMatchNoTeam;
+		bool hasAccount = false;
+		std::array<uint8_t, smash4_online::kAccountUidBytes> uid{};
+		std::string playKey;
+		bool hasExt = false;
+		smash4_online::RoomMemberStateExt ext{};
+	};
+
 	bool StampRoomRosterFlagOnOutboundSm4m(std::vector<uint8_t>& dgram) noexcept;
 
 	bool EncodeRoomMemberState(uint64_t clientId,
@@ -143,7 +159,10 @@ namespace ForGloryOnline::CoreBackend::Detail
 	                           bool hasAccount,
 	                           const std::array<uint8_t, smash4_online::kAccountUidBytes>& uid,
 	                           std::string_view playKey,
-	                           std::vector<uint8_t>& out) noexcept;
+	                           std::vector<uint8_t>& out,
+	                           const smash4_online::RoomMemberStateExt* ext = nullptr) noexcept;
+
+	bool DecodeRoomMemberState(const uint8_t* data, size_t len, RoomMemberStatePacket& out) noexcept;
 
 	bool EncodeRoomRoster(const RoomRosterPacket& pkt, std::vector<uint8_t>& out) noexcept;
 
@@ -634,6 +653,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 		PendingOp pendingOp = PendingOp::None;
 		bool localIntendedReady = false;
 		bool ipv6RefreshQueued = false;
+		bool lastSentWatching = false;
+		uint8_t lastSentMaxPlayers = 0u;
 		uint64_t unconfirmedTxMs = 0u;
 		uint64_t readyReconcileTxMs = 0u;
 
@@ -642,6 +663,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 			pendingOp = PendingOp::None;
 			localIntendedReady = false;
 			ipv6RefreshQueued = false;
+			lastSentWatching = false;
+			lastSentMaxPlayers = 0u;
 			unconfirmedTxMs = 0u;
 			readyReconcileTxMs = 0u;
 		}

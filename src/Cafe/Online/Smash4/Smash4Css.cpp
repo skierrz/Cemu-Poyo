@@ -436,10 +436,10 @@ namespace Smash4Online::Detail
 		}
 		if (baseName.empty())
 			baseName = "Player " + std::to_string(rslot + 1);
+		if (sl.watching)
+			return baseName + " (WATCHING)";
 		if (sl.sittingOut)
 			return baseName + " (SIT OUT)";
-		if (sl.watching)
-			return baseName + " (WATCH)";
 		const bool isRdy = (rslot == rm.localSlot) ? localReady : sl.ready;
 		if (isRdy)
 			return baseName + " [RDY]";
@@ -456,10 +456,10 @@ namespace Smash4Online::Detail
 		const auto& sl = rm.slots[rslot];
 		if (!sl.occupied)
 			return IsRoomSlotOpen(rm, rslot) ? "OPEN" : "CLOSED";
-		if (sl.sittingOut)
-			return "SIT OUT";
 		if (sl.watching)
 			return "WATCHING";
+		if (sl.sittingOut)
+			return "SIT OUT";
 		if (sl.inGame)
 			return "BRAWLING...";
 		if (rslot == rm.localSlot)
@@ -3522,14 +3522,29 @@ namespace Smash4Online::Detail
 		if (rslot >= 0 && rslot < static_cast<int>(rm.slots.size()))
 		{
 			const auto& sl = rm.slots[rslot];
-			if (rslot == localSlot && rm.teamsMode != BrawlOnlineCore::RoomTeamsMode::Ffa)
+			if (rslot == localSlot)
 			{
-				const uint8_t teamMod = (rm.teamsMode == BrawlOnlineCore::RoomTeamsMode::Teams ||
-				                         rm.teamsMode == BrawlOnlineCore::RoomTeamsMode::RandomTeams)
-					? 2u : 3u;
-				const uint8_t nextTeam = static_cast<uint8_t>((sl.team + 1u) % teamMod);
-				RoomSetTeamColor(nextTeam);
-				g_pendingCssSfx.store(1u, std::memory_order_release);
+				if (rm.teamsMode != BrawlOnlineCore::RoomTeamsMode::Ffa && !sl.sittingOut)
+				{
+					const uint8_t teamMod = (rm.teamsMode == BrawlOnlineCore::RoomTeamsMode::Teams ||
+					                         rm.teamsMode == BrawlOnlineCore::RoomTeamsMode::RandomTeams)
+						? 2u : 3u;
+					const uint8_t nextTeam = static_cast<uint8_t>((sl.team + 1u) % teamMod);
+					RoomSetTeamColor(nextTeam);
+					g_pendingCssSfx.store(1u, std::memory_order_release);
+				}
+				else
+				{
+					RoomSetSitOut(rslot, !sl.sittingOut);
+					{
+						std::lock_guard lk(g_mtx);
+						if (rslot >= 0 && rslot < 4)
+							g_lastCommittedPanel[rslot] = {};
+					}
+					g_pendingCssSfx.store(1u, std::memory_order_release);
+					cemuLog_log(LogType::Force, "[Smash4OnlineUI] Room panel P{} plate clicked -> sitOut={}",
+						rslot + 1, !sl.sittingOut ? 1 : 0);
+				}
 			}
 			else if (rslot != localSlot && rm.isHost && sl.occupied && rm.roomStatus == 0)
 			{
@@ -3730,8 +3745,38 @@ namespace Smash4Online::Detail
 			liveCid = g_localLiveCostumeId;
 			mode = g_activeSearchMode;
 		}
-		if (locked || postStrikePending)
+		// Selection entries stay 1:1 with room slots (localSlot = rm.localSlot in Room mode, 0 in 1v1).
+		// Check Room watching / sittingOut BEFORE `locked` so pressing START while sitting out
+		// always un-sits-out cleanly (even if a stale lock existed) and pressing START while
+		// watching RoomWatch never flips local ready/lock latches.
+		BrawlOnlineCore::RoomSnapshot rm{};
+		bool localSittingOut = false;
+		bool localWatching = false;
+		if (inRoom)
+		{
+			rm = GetEffectiveRoomSnapshot();
+			if (rm.localSlot >= 0 && rm.localSlot < static_cast<int>(rm.slots.size()))
+			{
+				localSittingOut = rm.slots[rm.localSlot].sittingOut;
+				localWatching = rm.slots[rm.localSlot].watching;
+			}
+		}
+		const RoomCssStartAction roomStartAction = ResolveRoomCssStartAction(
+			inRoom, localSittingOut, localWatching, locked, postStrikePending);
+		if (roomStartAction == RoomCssStartAction::Block)
 			return;
+		if (roomStartAction == RoomCssStartAction::UnSitOut)
+		{
+			if (rm.localSlot < 0 || rm.localSlot >= 4)
+				return;
+			RoomSetSitOut(rm.localSlot, false);
+			{
+				std::lock_guard lk(g_mtx);
+				g_lastCommittedPanel[rm.localSlot] = {};
+			}
+			g_pendingCssSfx.store(1u, std::memory_order_release);
+			return;
+		}
 		if (charPick && !mayLockNow)
 		{
 			if (cpWinSlot >= 0 && cpWinSlot != cpMySlot)
@@ -3741,11 +3786,6 @@ namespace Smash4Online::Detail
 			}
 			return;
 		}
-
-		// Selection entries stay 1:1 with room slots (localSlot = rm.localSlot in Room mode, 0 in 1v1).
-		BrawlOnlineCore::RoomSnapshot rm{};
-		if (inRoom)
-			rm = GetEffectiveRoomSnapshot();
 		const int localSlot = ResolveLocalCssCursorIdx(inRoom, rm.localSlot);
 		if (localSlot < 0)
 			return;
@@ -4007,53 +4047,37 @@ namespace Smash4Online::Detail
 		}
 		if (inRoom)
 		{
-			if (rm.localSlot >= 0 && rm.localSlot < static_cast<int>(rm.slots.size()) &&
-			    rm.slots[rm.localSlot].sittingOut)
+			if (!autoDropped && (IsLocalCoinHeldInHandForSlot(localSlot) || ReadU8(sb + 0x1Eu) != 2u))
 			{
-				RoomSetSitOut(rm.localSlot, false);
-				g_pendingCssSfx.store(1u, std::memory_order_release);
+				g_pendingCssSfx.store(3u, std::memory_order_release);
+				return;
 			}
-			else
+			uint8_t activePlayingCnt = 0u;
+			for (const auto& sl : rm.slots)
 			{
-				if (!autoDropped && (IsLocalCoinHeldInHandForSlot(localSlot) || ReadU8(sb + 0x1Eu) != 2u))
-				{
-					g_pendingCssSfx.store(3u, std::memory_order_release);
-					return;
-				}
-				if (rm.isHost)
-				{
-					uint8_t occupiedCnt = 0u;
-					for (const auto& sl : rm.slots)
-					{
-						if (sl.occupied)
-							++occupiedCnt;
-					}
-					if (occupiedCnt < 2u)
-					{
-						{
-							std::lock_guard lk(g_mtx);
-							SetTransientCssErrorLocked("Waiting for another player to join", 3);
-						}
-						g_pendingCssSfx.store(3u, std::memory_order_release);
-						return;
-					}
-				}
-				RoomSetReady(true);
-				g_pendingCssSfx.store(1u, std::memory_order_release);
-				{
-					const std::string fields =
-						std::string("{\"context\":\"room\",\"slot\":") + std::to_string(localSlot) +
-						",\"is_host\":" + (rm.isHost ? "true" : "false") +
-						",\"fighter\":" + std::to_string(static_cast<unsigned>(liveFid)) +
-						",\"costume\":" + std::to_string(static_cast<unsigned>(liveCid)) + "}";
-					ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(
-						"css_lock",
-						Rollback::GetBootSwapCount(),
-						GetCurrentSceneName(),
-						ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode(),
-						StateToString(g_state.load(std::memory_order_acquire)),
-						fields);
-				}
+				if (sl.occupied && !sl.sittingOut && !sl.watching)
+					++activePlayingCnt;
+			}
+			if (activePlayingCnt < 2u)
+			{
+				std::lock_guard lk(g_mtx);
+				SetTransientCssErrorLocked("Need 2 players", 2);
+			}
+			RoomSetReady(true);
+			g_pendingCssSfx.store(1u, std::memory_order_release);
+			{
+				const std::string fields =
+					std::string("{\"context\":\"room\",\"slot\":") + std::to_string(localSlot) +
+					",\"is_host\":" + (rm.isHost ? "true" : "false") +
+					",\"fighter\":" + std::to_string(static_cast<unsigned>(liveFid)) +
+					",\"costume\":" + std::to_string(static_cast<unsigned>(liveCid)) + "}";
+				ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(
+					"css_lock",
+					Rollback::GetBootSwapCount(),
+					GetCurrentSceneName(),
+					ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode(),
+					StateToString(g_state.load(std::memory_order_acquire)),
+					fields);
 			}
 		}
 		else if (mode == BrawlOnlineCore::SearchMode::Direct)
@@ -4357,6 +4381,18 @@ namespace Smash4Online::Detail
 				rm.inviteOnly ? 1 : 0, static_cast<unsigned>(rm.roomStatus),
 				static_cast<unsigned>(rm.maxPlayers), static_cast<unsigned>(openMask));
 			std::lock_guard lk(g_mtx);
+			if (rm.inRoom && rm.localSlot >= 0 && rm.localSlot < static_cast<int>(rm.slots.size()))
+			{
+				const auto& localSl = rm.slots[static_cast<size_t>(rm.localSlot)];
+				if (ReconcileRoomLocalReadyAndCssLock(
+				        true, rm.localSlot, localSl.sittingOut, localSl.watching,
+				        g_charPickActive, g_roomLocalReady, g_onlineCssLock))
+				{
+					lockedNow = g_onlineCssLock || g_roomLocalReady;
+					BumpFilterSnapEpoch();
+					needMsbtRefresh = true;
+				}
+			}
 			if (g_cssLastRoomRenderKey != rkey)
 			{
 				g_cssLastRoomRenderKey = rkey;
@@ -5563,8 +5599,10 @@ namespace Smash4Online::Detail
 				{
 					const bool occ = (slotIdx < static_cast<int>(room.slots.size()) && room.slots[slotIdx].occupied);
 					const bool isClosed = !occ && !IsRoomSlotOpen(room, slotIdx);
+					const bool isSitOutOrWatch = occ && (room.slots[slotIdx].sittingOut || room.slots[slotIdx].watching);
+					const bool isDimmed = isClosed || isSitOutOrWatch;
 					if (occ) curOccMask |= static_cast<uint8_t>(1u << slotIdx);
-					if (isClosed) curClosedMask |= static_cast<uint8_t>(1u << slotIdx);
+					if (isDimmed) curClosedMask |= static_cast<uint8_t>(1u << slotIdx);
 					if (ShouldHidePanelPrompt(slotIdx, true)) curHideMask |= static_cast<uint8_t>(1u << slotIdx);
 					const uint16_t wins = roomEffWins[slotIdx];
 					if (wins > 0u) curWinMask |= static_cast<uint8_t>(1u << slotIdx);

@@ -4771,6 +4771,141 @@ namespace
 			fs::remove_all(tmpDir, ec);
 		}
 	}
+	void TestPrivateRoomWatchDecoupledUpload()
+	{
+		struct CapturedHttp
+		{
+			std::string method;
+			std::string url;
+			std::string body;
+		};
+		std::mutex capMtx;
+		std::vector<CapturedHttp> calls;
+		struct PendingReply
+		{
+			std::function<void(smash4_online::HttpPostResponse)> cb;
+			smash4_online::HttpPostResponse resp;
+		};
+		std::vector<PendingReply> replies;
+		auto drainReplies = [&]() {
+			for (;;)
+			{
+				std::vector<PendingReply> batch;
+				{
+					std::lock_guard lk(capMtx);
+					batch.swap(replies);
+				}
+				if (batch.empty())
+					break;
+				for (auto& r : batch)
+				{
+					if (r.cb)
+						r.cb(std::move(r.resp));
+				}
+			}
+		};
+
+		const fs::path tmpDir = fs::temp_directory_path() / "cemu_spectate_priv_room_watch_test";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+		WriteAllText(tmpDir / "user.json",
+			R"({"uid":"u-inv-0","playKey":"pk-inv-secret","connectCode":"INV#1","displayName":"InvP1","accountsUrl":"http://127.0.0.1:18080"})");
+
+		ForGloryOnline::CoreBackend::SetActive(true);
+		ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43113u, "http://127.0.0.1:18080");
+		ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(
+			[&](const std::string& method,
+			    const std::string& url,
+			    const std::string& body,
+			    const std::vector<std::pair<std::string, std::string>>&,
+			    std::function<void(smash4_online::HttpPostResponse)> cb) {
+				std::lock_guard lk(capMtx);
+				calls.push_back({ method, url, body });
+				if (url.find("/v1/live/offer") != std::string::npos)
+					replies.push_back({ cb, { true, 200, R"({"role":"primary","fromFrame":0,"rateBps":24576})", {} } });
+				else if (url.find("/chunk") != std::string::npos)
+					replies.push_back({ cb, { true, 200, R"({"accepted":true})", {} } });
+				else
+					replies.push_back({ cb, { true, 200, R"({"ok":true})", {} } });
+			});
+
+		const auto setup = MakeDoublesSetup(0xCAFEBABE12345678ULL, 1u);
+		ForGloryOnline::CoreBackend::SpectateMatchMeta meta{};
+		meta.matchId = "r-INV999-303-cafebabe12345678";
+		meta.gameNumber = 1u;
+		meta.localSlot = 0u;
+		meta.listed = false;
+		meta.roomWatchEnabled = true;
+		meta.mode = "room";
+		meta.region = "NA";
+		meta.modKey = "vanilla";
+		meta.manifestSha256Hex = std::string(64u, 'c');
+		meta.roomCode = "INV999";
+		meta.setupOpt = &setup;
+		for (uint8_t s = 0u; s < 2u; ++s)
+		{
+			ForGloryOnline::CoreBackend::SpectateOfferPlayerMeta p{};
+			p.slot = s;
+			p.uid = "u-inv-" + std::to_string(s);
+			p.displayName = "InvP" + std::to_string(s + 1u);
+			p.fighterId = static_cast<uint16_t>(4u + s);
+			meta.players.push_back(std::move(p));
+		}
+
+		ForGloryOnline::CoreBackend::SpectateBeginMatch(meta);
+		drainReplies();
+
+		std::array<wiiunet::smash4::Smash4Pad, wiiunet::kMaxPlayers> pads{};
+		for (int32_t f = 0; f < 45; ++f)
+		{
+			pads[0].sx = static_cast<int8_t>(f);
+			CHECK(ForGloryOnline::CoreBackend::SpectatePushConfirmedFrame(f, 0x03u, pads, 2u, 0x5000u + static_cast<uint32_t>(f)));
+		}
+		ForGloryOnline::CoreBackend::SpectatePumpOnce(1'000'000ull);
+		drainReplies();
+		ForGloryOnline::CoreBackend::SpectatePumpOnce(2'000'000ull);
+		drainReplies();
+		ForGloryOnline::CoreBackend::SpectateEndGame();
+		drainReplies();
+		ForGloryOnline::CoreBackend::NotifyMatchSessionEnded();
+		drainReplies();
+
+		bool sawOffer = false;
+		bool sawChunk = false;
+		bool sawStop = false;
+		{
+			std::lock_guard lk(capMtx);
+			for (const auto& c : calls)
+			{
+				if (c.url.find("/v1/live/offer") != std::string::npos)
+				{
+					sawOffer = true;
+					picojson::value v;
+					CHECK(picojson::parse(v, c.body).empty() && v.is<picojson::object>());
+					const auto& o = v.get<picojson::object>();
+					CHECK(o.at("listed").get<bool>() == false);
+					CHECK(o.at("roomWatchEnabled").get<bool>() == true);
+				}
+				else if (c.url.find("/chunk") != std::string::npos)
+				{
+					sawChunk = true;
+				}
+				else if (c.url.find("/stop") != std::string::npos)
+				{
+					sawStop = true;
+				}
+			}
+		}
+		CHECK(sawOffer);
+		CHECK(sawChunk);
+		CHECK(sawStop);
+
+		ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(nullptr);
+		ForGloryOnline::CoreBackend::Shutdown();
+		ForGloryOnline::CoreBackend::SetActive(false);
+		fs::remove_all(tmpDir, ec);
+	}
 } // namespace
 
 int main()
@@ -4793,6 +4928,7 @@ int main()
 	TestEndCountdownBusyExplainerAndCatchupUx();
 	TestSpectatePolishP0P1P2Regressions();
 	TestSpectateBoUiBlindReviewRegressions();
+	TestPrivateRoomWatchDecoupledUpload();
 
 #if defined(_WIN32)
 	::WSACleanup();

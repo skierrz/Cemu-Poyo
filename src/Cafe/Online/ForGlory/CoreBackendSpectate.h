@@ -40,7 +40,8 @@ namespace ForGloryOnline::CoreBackend
 		std::string matchId;
 		uint32_t gameNumber = 1u;
 		uint8_t localSlot = 0u;
-		bool listed = false; // Fail-closed default: caller must supply LaunchSettings::IsStreamGamesEnabled()
+		bool listed = false; // Fail-closed default: caller must supply ComputeSpectatePrivacyFlags()
+		bool roomWatchEnabled = false; // In-room member spectating opt-in (decoupled from public listed)
 		std::string mode;    // "ranked", "unranked", "direct", "room", "doubles"
 		std::string region;
 		std::string modKey;
@@ -53,6 +54,39 @@ namespace ForGloryOnline::CoreBackend
 		std::string metaJson;
 		const smash4_online::MatchSetupPacket* setupOpt = nullptr;
 	};
+
+	struct SpectatePrivacyFlags
+	{
+		bool listed = false;
+		bool roomWatchEnabled = false;
+	};
+
+	// Fail-closed room privacy classifier for live spectate offers.
+	// Any non-public room (Private, Invite-only, Friends-only, or unconfirmed room snapshot)
+	// is treated as private so its secret roomCode can NEVER be publicly listed on /v1/live.
+	inline constexpr bool IsPrivateRoomForSpectate(
+		bool inRoom,
+		const BrawlOnlineCore::RoomSnapshot& rsnap) noexcept
+	{
+		if (!inRoom)
+			return false;
+		return !rsnap.inRoom || !rsnap.isPublic || rsnap.inviteOnly ||
+		       rsnap.visibility != BrawlOnlineCore::RoomVisibility::Public;
+	}
+
+	// Computes fail-closed public listing vs in-room RoomWatch flags.
+	// Private rooms force listed=false while preserving roomWatchEnabled=streamGamesEnabled
+	// so room members can still watch without leaking the room onto public /v1/live.
+	inline constexpr SpectatePrivacyFlags ComputeSpectatePrivacyFlags(
+		bool streamGamesEnabled,
+		bool inRoom,
+		bool roomIsPrivate) noexcept
+	{
+		return SpectatePrivacyFlags{
+			/*listed=*/streamGamesEnabled && !(inRoom && roomIsPrivate),
+			/*roomWatchEnabled=*/inRoom && streamGamesEnabled,
+		};
+	}
 
 	using SpectateHttpSinkFn = std::function<void(
 		const std::string& method,

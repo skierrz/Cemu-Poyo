@@ -852,8 +852,16 @@ namespace Smash4Online
 			const int ls = (rm.localSlot >= 0 && rm.localSlot < static_cast<int>(rm.slots.size())) ? rm.localSlot : 0;
 			if (ls >= 0 && ls < static_cast<int>(rm.slots.size()))
 			{
-				RoomSetSitOut(ls, !rm.slots[ls].sittingOut);
-				g_pendingCssSfx.store(1u, std::memory_order_release);
+				const bool nextSitOut = !rm.slots[ls].sittingOut;
+				if (!nextSitOut && ls >= 4)
+				{
+					g_pendingCssSfx.store(3u, std::memory_order_release);
+				}
+				else
+				{
+					RoomSetSitOut(ls, nextSitOut);
+					g_pendingCssSfx.store(1u, std::memory_order_release);
+				}
 			}
 			else
 			{
