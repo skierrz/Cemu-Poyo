@@ -448,20 +448,21 @@ namespace Smash4Online::Detail
 	extern uint8_t g_rememberedCostumeId;
 	extern uint32_t g_rememberedMiiSlot;
 #if defined(ENABLE_4GLORY_PLUGIN)
-	struct PendingCssMiiSpecialsClick
+	struct PendingCssMiiSpecialsUiEvent
 	{
-		uint8_t slotIdx = 0u;
+		CssMiiSpecialsUiEventKind kind = CssMiiSpecialsUiEventKind::ToggleOpen;
+		uint8_t rowIdx = 0u;
 		int8_t delta = 0;
 	};
-	inline constexpr size_t kMaxPendingCssMiiSpecialsClicks = 8u;
+	inline constexpr size_t kMaxPendingCssMiiSpecialsEvents = 16u;
 	extern smash4_online::CssMiiSpecialsOverride g_cssMiiSpecialsOverride;
 	extern smash4_online::MiiSpecialsPrefs g_miiSpecialsPrefs;
 	extern bool g_miiSpecialsPrefsLoaded;
 	extern bool g_cssMiiSpecialsBaselineLoaded;
 	extern std::string g_cssMiiSpecialsActiveCreateIdHex;
-	extern std::chrono::steady_clock::time_point g_cssMiiSpecialsLastEditAt;
+	extern CssMiiSpecialsPickerState g_cssMiiSpecialsPicker;
 	extern bool g_cssMiiSpecialsGuestWritePending;
-	extern std::vector<PendingCssMiiSpecialsClick> g_pendingCssMiiSpecialsClicks;
+	extern std::vector<PendingCssMiiSpecialsUiEvent> g_pendingCssMiiSpecialsEvents;
 #endif
 	struct RoomHandicapCssTracker
 	{
@@ -1317,7 +1318,16 @@ namespace Smash4Online::Detail
 	// ---- Smash4Css.cpp ----
 	ResolvedOnlineModeRules ResolveCurrentOnlineModeRules(BrawlOnlineCore::SearchMode mode) noexcept;
 	void WriteCssMiiSpecialsToGuestSlot(uint32_t cssSlotIdx, const std::array<uint8_t, 4>& specials) noexcept;
-	bool HandleCssMiiSpecialsDpad(int localSlot, uint8_t localLiveFid, bool localCoinPlaced, bool locked, uint32_t edgePress) noexcept;
+	bool IsCssMiiSpecialsPickerOpen() noexcept;
+	void CloseCssMiiSpecialsPickerIfOpen() noexcept;
+	CssMiiSpecialsPickerStepResult HandleCssMiiSpecialsControllerInput(
+		int localSlot,
+		bool inRoomMode,
+		uint8_t localLiveFid,
+		bool localCoinPlaced,
+		bool canEdit,
+		uint32_t edgePress,
+		uint32_t dirStep) noexcept;
 #if defined(ENABLE_4GLORY_PLUGIN)
 	smash4_online::CssMiiSpecialsOverride SnapshotCssMiiSpecialsOverride() noexcept;
 #endif

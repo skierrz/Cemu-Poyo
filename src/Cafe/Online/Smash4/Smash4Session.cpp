@@ -2522,15 +2522,15 @@ namespace Smash4Online
 			{
 				const bool readOnly = out.cssLocked || out.charPickMyLocked || out.pairedLocalReady || out.roomLocalReady;
 				smash4_online::CssMiiSpecialsOverride ovSnap{};
-				std::chrono::steady_clock::time_point lastEditAt{};
+				CssMiiSpecialsPickerState pickerSnap{};
 				{
 					std::lock_guard lk(g_mtx);
 					ovSnap = g_cssMiiSpecialsOverride;
-					lastEditAt = g_cssMiiSpecialsLastEditAt;
+					pickerSnap = g_cssMiiSpecialsPicker;
 				}
 				const uint8_t cls = smash4_online::mii_class_from_ui_fighter_id(out.localFighterId);
 				std::array<uint8_t, 4> shownSpecials{ 0u, 0u, 0u, 0u };
-				uint8_t focusedSlot = 0u;
+				uint8_t focusedSlot = static_cast<uint8_t>(pickerSnap.focusedRow & 3u);
 				if (ovSnap.fighter_id == out.localFighterId)
 				{
 					shownSpecials = smash4_online::clamp_mii_specials(ovSnap.specials);
@@ -2551,21 +2551,12 @@ namespace Smash4Online
 				}
 				out.cssMiiSpecialsVisible = true;
 				out.cssMiiSpecialsReadOnly = readOnly;
+				out.cssMiiSpecialsPickerOpen = !readOnly && pickerSnap.open;
+				out.cssMiiSpecialsBadgeHovered = !readOnly && !pickerSnap.open && pickerSnap.handHoveredBadge;
 				out.cssMiiSpecialsClass = cls;
 				out.cssMiiSpecialsPanelSlot = std::clamp(localPanelSlot, 0, 3);
 				out.cssMiiSpecials = shownSpecials;
 				out.cssMiiSpecialsFocusedSlot = focusedSlot;
-				if (!readOnly && lastEditAt.time_since_epoch().count() > 0)
-				{
-					const int64_t idleMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastEditAt).count();
-					const float capAlpha = ComputeCssMiiSpecialsCaptionAlpha(idleMs, readOnly);
-					if (capAlpha > 0.005f)
-					{
-						out.cssMiiSpecialsCaptionAlpha = capAlpha;
-						out.cssMiiSpecialsMoveCaption = smash4_online::format_mii_special_caption(
-							cls, focusedSlot, shownSpecials[focusedSlot]);
-					}
-				}
 			}
 		}
 #endif
@@ -7133,11 +7124,11 @@ namespace Smash4Online
 #if defined(ENABLE_4GLORY_PLUGIN)
 			g_cssMiiSpecialsOverride.clear();
 			g_cssMiiSpecialsActiveCreateIdHex.clear();
-			g_cssMiiSpecialsLastEditAt = {};
+			g_cssMiiSpecialsPicker.Reset();
 			g_cssMiiSpecialsGuestWritePending = false;
 			g_cssMiiSpecialsBaselineLoaded = false;
 			g_miiSpecialsPrefsLoaded = false;
-			g_pendingCssMiiSpecialsClicks.clear();
+			g_pendingCssMiiSpecialsEvents.clear();
 #endif
 		}
 		{

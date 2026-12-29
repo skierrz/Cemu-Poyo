@@ -2161,256 +2161,421 @@ namespace
 		AddShadowText(v.dl, txtFont, txtSz, ImVec2(cx, ty), holdCol, holdLabel, nullptr, 230);
 	}
 
-	// Live CSS Mii Fighter Specials (1111..3333) native-chrome pill.
-	// - In 1v1 / 2-panel CSS: anchored cleanly in the open sky beside the inner edge of the local
-	//   player's card (below READY TO FIGHT!, completely clear of the Mii portrait & disconnect bar).
-	// - In 3P/4P Room CSS: anchored over the lower torso strictly below the Mii face/chin and above
-	//   the fighter nameplate / Buffer box.
-	// Uses Smash 4's single +20 deg parallel slash grammar for both the pill and auto-hiding 1.5s
-	// move caption, calm silver/white digits when idle, and #F5C518 gold focus highlight strictly
-	// while actively navigating/editing.
-	void RenderCssMiiSpecialsPill(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	// Crisp geometric Smash 4 Wii U wrench glyph (45 deg diagonal mechanic's wrench with open C-jaw
+	// at upper-left and rounded butt at lower-right) rendered cleanly at any scale via ImDrawList.
+	void DrawSmash4WrenchGlyph(ImDrawList* dl, float cx, float cy, float sz, ImU32 inkCol, ImU32 cutoutCol)
 	{
-		if (!s4.cssMiiSpecialsVisible || !s4.onOnlineCss || !s4.cssSceneVisible ||
-		    s4.codePrompt != Smash4Online::CodePromptKind::None || s4.bootJoinCurtainAlpha > 0.05f)
+		const float r = sz * 0.5f;
+		// Diagonal handle shaft (from head center toward lower-right)
+		const float xA = cx - r * 0.28f;
+		const float yA = cy - r * 0.28f;
+		const float xB = cx + r * 0.66f;
+		const float yB = cy + r * 0.66f;
+		const float hw = r * 0.25f; // perpendicular half-width along (-0.707, +0.707)
+		const float px = -hw * 0.7071f;
+		const float py = hw * 0.7071f;
+		const ImVec2 shaft[4] = {
+			ImVec2(xA + px, yA + py),
+			ImVec2(xA - px, yA - py),
+			ImVec2(xB - px, yB - py),
+			ImVec2(xB + px, yB + py),
+		};
+		dl->AddConvexPolyFilled(shaft, 4, inkCol);
+		dl->AddCircleFilled(ImVec2(xB, yB), hw * 1.12f, inkCol, 12);
+		dl->AddCircleFilled(ImVec2(xB, yB), std::max(1.0f, hw * 0.36f), cutoutCol, 8);
+
+		// Open-end C-jaw head at upper-left
+		const float hx = cx - r * 0.36f;
+		const float hy = cy - r * 0.36f;
+		const float hr = r * 0.52f;
+		dl->AddCircleFilled(ImVec2(hx, hy), hr, inkCol, 16);
+
+		// Diagonal jaw mouth cutout carved in pill face color
+		const float mx0 = hx - hr * 0.24f;
+		const float my0 = hy - hr * 0.24f;
+		const float mx1 = hx - hr * 1.08f;
+		const float my1 = hy - hr * 1.08f;
+		const float jw = hr * 0.44f;
+		const float jpx = -jw * 0.7071f;
+		const float jpy = jw * 0.7071f;
+		const ImVec2 jawCut[4] = {
+			ImVec2(mx0 + jpx, my0 + jpy),
+			ImVec2(mx0 - jpx, my0 - jpy),
+			ImVec2(mx1 - jpx, my1 - jpy),
+			ImVec2(mx1 + jpx, my1 + jpy),
+		};
+		dl->AddConvexPolyFilled(jawCut, 4, cutoutCol);
+	}
+
+	// Native Smash 4 directional B vector symbol:
+	//   row 0 = Neutral B (dot + B disc)
+	//   row 1 = Side B    (left/right opposed arrows + B disc)
+	//   row 2 = Up B      (up arrow + B disc)
+	//   row 3 = Down B    (down arrow + B disc)
+	void DrawDirectionalBSymbol(ImDrawList* dl, ImFont* folkFont, float sc,
+	                            float x0, float cy, uint8_t specialSlot, bool activeRow)
+	{
+		const ImU32 inkCol = IM_COL32(10, 11, 14, 255);
+		const ImU32 pipCol = activeRow ? IM_COL32(255, 206, 57, 255) : IM_COL32(230, 234, 242, 235);
+		const float dirCx = std::round(x0 + 6.8f * sc);
+		const float rowCy = std::round(cy);
+
+		auto drawOutlinedTri = [&](const ImVec2& a, const ImVec2& b, const ImVec2& c) {
+			dl->AddTriangleFilled(a, b, c, pipCol);
+			dl->AddTriangle(a, b, c, inkCol, std::max(1.0f, 1.2f * sc));
+		};
+
+		if (specialSlot == 0u)
 		{
-			return;
+			// Neutral dot pip
+			const float dotR = std::max(2.6f, 3.3f * sc);
+			dl->AddCircleFilled(ImVec2(dirCx, rowCy), dotR + std::max(1.0f, 1.2f * sc), inkCol, 14);
+			dl->AddCircleFilled(ImVec2(dirCx, rowCy), dotR, pipCol, 14);
 		}
-
-		const auto& pal = Pal();
-		const auto bounds = Smash4Online::ComputeCssMiiSpecialsCardBounds(
-			s4.inRoomMode, s4.cssMiiSpecialsPanelSlot, v.gx, v.gy, v.gw, v.gh, v.sc);
-
-		const bool readOnly = s4.cssMiiSpecialsReadOnly;
-		const float capAlpha = std::clamp(s4.cssMiiSpecialsCaptionAlpha, 0.0f, 1.0f);
-		const bool activeEditing = Smash4Online::ShouldHighlightCssMiiSpecialsFocus(readOnly, capAlpha);
-		const float pillH = std::round(bounds.pillH);
-		const float skew = std::round(pillH * 0.364f); // +20 deg Smash 4 parallel slash angle (/)
-		const float lblSz = std::clamp(11.2f * v.sc, 10.0f, 28.0f);
-		const float digSz = std::clamp(15.2f * v.sc, 12.0f, 38.0f);
-		ImFont* const lblFont = v.pickGothic(lblSz);
-		ImFont* const digFont = v.pickFolk(digSz);
-
-		const char* hdrText = "SPECIALS";
-		const ImVec2 hdrSz = lblFont->CalcTextSizeA(lblSz, FLT_MAX, 0.0f, hdrText);
-		const float padL = std::round(10.0f * v.sc);
-		const float hdrGap = std::round(8.0f * v.sc);
-		const float padR = std::round(6.0f * v.sc);
-		const float cardW = bounds.cardX1 - bounds.cardX0;
-		const float maxBodyW = std::max(120.0f * v.sc, cardW - 14.0f * v.sc - skew);
-		const float availDigitsW = std::max(64.0f * v.sc, maxBodyW - (padL + hdrSz.x + hdrGap + padR));
-		const float cellW = std::round(std::min(23.5f * v.sc, availDigitsW * 0.25f));
-		const float digitsTotalW = cellW * 4.0f;
-		const float bodyW = std::round(padL + hdrSz.x + hdrGap + digitsTotalW + padR);
-		const float totalVisualW = bodyW + skew;
-
-		float x0 = 0.0f;
-		if (bounds.anchorMode == Smash4Online::CssMiiSpecialsAnchorMode::SideRightOfCard)
+		else if (specialSlot == 1u)
 		{
-			x0 = std::round(bounds.cardX1 + bounds.sideGap);
+			// Side opposed left + right arrows
+			const float tipOut = 5.8f * sc;
+			const float baseIn = 1.0f * sc;
+			const float halfH = 3.6f * sc;
+			drawOutlinedTri(
+				ImVec2(dirCx - tipOut, rowCy),
+				ImVec2(dirCx - baseIn, rowCy - halfH),
+				ImVec2(dirCx - baseIn, rowCy + halfH));
+			drawOutlinedTri(
+				ImVec2(dirCx + tipOut, rowCy),
+				ImVec2(dirCx + baseIn, rowCy - halfH),
+				ImVec2(dirCx + baseIn, rowCy + halfH));
 		}
-		else if (bounds.anchorMode == Smash4Online::CssMiiSpecialsAnchorMode::SideLeftOfCard)
+		else if (specialSlot == 2u)
 		{
-			x0 = std::round(bounds.cardX0 - totalVisualW - bounds.sideGap);
+			// Up arrow
+			const float halfW = 4.4f * sc;
+			drawOutlinedTri(
+				ImVec2(dirCx, rowCy - 4.6f * sc),
+				ImVec2(dirCx - halfW, rowCy + 3.4f * sc),
+				ImVec2(dirCx + halfW, rowCy + 3.4f * sc));
 		}
 		else
 		{
-			const float cardCenterX = (bounds.cardX0 + bounds.cardX1) * 0.5f;
-			x0 = std::round(std::clamp(
-				cardCenterX - totalVisualW * 0.5f,
-				bounds.cardX0 + 4.0f * v.sc,
-				std::max(bounds.cardX0 + 4.0f * v.sc, bounds.cardX1 - totalVisualW - 4.0f * v.sc)));
+			// Down arrow
+			const float halfW = 4.4f * sc;
+			drawOutlinedTri(
+				ImVec2(dirCx, rowCy + 4.6f * sc),
+				ImVec2(dirCx - halfW, rowCy - 3.4f * sc),
+				ImVec2(dirCx + halfW, rowCy - 3.4f * sc));
 		}
-		const float y0 = std::round(bounds.pillY0);
-		const float x1 = x0 + bodyW;
-		const float y1 = y0 + pillH;
 
-		auto drawSlantedPoly = [&](float px0, float py0, float px1, float py1, float sk,
-		                           ImU32 fillCol, ImU32 borderCol, float borderW) {
-			const ImVec2 pts[4] = {
-				ImVec2(px0 + sk, py0),
-				ImVec2(px1 + sk, py0),
-				ImVec2(px1, py1),
-				ImVec2(px0, py1),
-			};
-			if ((fillCol & IM_COL32_A_MASK) != 0)
-				v.dl->AddConvexPolyFilled(pts, 4, fillCol);
-			if (borderW > 0.0f && (borderCol & IM_COL32_A_MASK) != 0)
-				v.dl->AddPolyline(pts, 4, borderCol, ImDrawFlags_Closed, borderW);
-		};
+		// Circular Smash 4 crimson B button disc
+		const float bCx = std::round(x0 + 21.5f * sc);
+		const float bR = std::max(6.4f, 7.6f * sc);
+		const ImU32 discCol = activeRow ? IM_COL32(218, 34, 42, 255) : IM_COL32(166, 36, 44, 240);
+		dl->AddCircleFilled(ImVec2(bCx, rowCy), bR + std::max(1.3f, 1.6f * sc), inkCol, 20);
+		dl->AddCircleFilled(ImVec2(bCx, rowCy), bR, discCol, 20);
+		// Subtle glossy upper cap highlight matching Smash 4 circular button discs
+		dl->AddCircleFilled(ImVec2(bCx, rowCy - bR * 0.28f), bR * 0.54f, IM_COL32(255, 210, 210, 52), 14);
 
-		auto lerpColor = [](ImU32 a, ImU32 b, float t) noexcept -> ImU32 {
-			const float u = std::clamp(t, 0.0f, 1.0f);
-			const auto mixCh = [a, b, u](int shift) -> ImU32 {
-				const float ca = static_cast<float>((a >> shift) & 0xFF);
-				const float cb = static_cast<float>((b >> shift) & 0xFF);
-				return static_cast<ImU32>(ca + (cb - ca) * u + 0.5f) << shift;
-			};
-			return mixCh(IM_COL32_R_SHIFT) | mixCh(IM_COL32_G_SHIFT) |
-			       mixCh(IM_COL32_B_SHIFT) | mixCh(IM_COL32_A_SHIFT);
-		};
+		const float bSz = std::clamp(11.0f * sc, 9.5f, 26.0f);
+		const ImVec2 bTsz = folkFont->CalcTextSizeA(bSz, FLT_MAX, 0.0f, "B");
+		const float bx = std::round(bCx - bTsz.x * 0.5f);
+		const float by = std::round(rowCy - bTsz.y * 0.5f);
+		AddShadowText(dl, folkFont, bSz, ImVec2(bx, by), IM_COL32(255, 255, 255, 255), "B", nullptr, 220);
+	}
 
-		// 1. Subtle drop shadow + bold Smash 4 #0A0B0E outer ink border + charcoal bevel body.
-		drawSlantedPoly(x0 + 1.0f, y0 + 2.0f * v.sc, x1 + 1.0f, y1 + 2.0f * v.sc, skew,
-			IM_COL32(0, 0, 0, readOnly ? 86 : 128), 0, 0.0f);
-		const ImU32 bodyFill = readOnly ? IM_COL32(20, 22, 27, 204) : IM_COL32(22, 24, 30, 238);
-		const ImU32 outerInk = IM_COL32(10, 11, 14, readOnly ? 210 : 250);
-		const ImU32 rimCol = readOnly ? IM_COL32(154, 160, 170, 74) : IM_COL32(223, 226, 234, 128);
-		drawSlantedPoly(x0, y0, x1, y1, skew, bodyFill, outerInk, std::max(2.0f, 2.4f * v.sc));
-		drawSlantedPoly(x0 + 1.0f, y0 + 1.0f, x1 - 1.0f, y1 - 1.0f, skew, 0, rimCol, std::max(1.0f, 1.1f * v.sc));
-		// Subtle upper inner sheen matching Smash 4 com_hdr / btn_08 top bevel.
-		v.dl->AddLine(
-			ImVec2(x0 + skew + 2.0f * v.sc, y0 + 2.0f),
-			ImVec2(x1 + skew - 2.0f * v.sc, y0 + 2.0f),
-			IM_COL32(255, 255, 255, readOnly ? 16 : 36), 1.0f);
+	// Live CSS Mii Fighter Specials (1111..3333) native card-bound UI:
+	// - Idle (Closed): ONE compact native-styled Smash 4 [Wrench 2122] badge tucked cleanly into
+	//   the top-left corner of the player's CSS card (100% clear of face/chest/arm cannon, P1 +
+	//   costume ring, and bottom fighter nameplate; zero "SPECIALS" clutter; locked/Ready state
+	//   hides the wrench edit cue and shows a calm dimmed 2122 readout only).
+	// - Open: Card-bound 4-row Smash 4 picker strictly inside the portrait frame (keeping top P1
+	//   badge and bottom Tag bar anchored), showing directional B symbols, bold Folk 1/2/3 digits,
+	//   and all 36 retail Smash 4 Wii U English move names with gold selection frame + < > arrows.
+	void RenderCssMiiSpecialsPill(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	{
+		static bool s_prevMouseHoveredBadge = false;
 
-		// 2. "SPECIALS" label (Gothic) + slanted separator line.
-		const float hdrX = std::round(x0 + skew * 0.52f + padL);
-		const float hdrY = std::round(y0 + (pillH - hdrSz.y) * 0.5f);
-		const ImU32 hdrCol = readOnly ? IM_COL32(156, 160, 168, 200) : IM_COL32(204, 208, 218, 240);
-		AddShadowText(v.dl, lblFont, lblSz, ImVec2(hdrX, hdrY), hdrCol, hdrText, nullptr, 200);
+		if (!s4.cssMiiSpecialsVisible || !s4.onOnlineCss || !s4.cssSceneVisible ||
+		    s4.codePrompt != Smash4Online::CodePromptKind::None || s4.bootJoinCurtainAlpha > 0.05f)
+		{
+			s_prevMouseHoveredBadge = false;
+			return;
+		}
 
-		const float cellsBaseX = std::round(x0 + padL + hdrSz.x + hdrGap);
-		const float divPadY = std::round(3.5f * v.sc);
-		const float divInset = divPadY * 0.364f;
-		v.dl->AddLine(
-			ImVec2(cellsBaseX + skew - divInset, y0 + divPadY),
-			ImVec2(cellsBaseX + divInset, y1 - divPadY),
-			IM_COL32(255, 255, 255, readOnly ? 32 : 56), 1.0f);
+		const auto layout = Smash4Online::ComputeCssMiiSpecialsLayout(
+			s4.inRoomMode, s4.cssMiiSpecialsPanelSlot, v.gx, v.gy, v.gw, v.gh, v.sc);
 
-		// 3. Four interactive slanted digit cells (1..3): calm silver/white when idle,
-		//    bright #F5C518 Smash 4 gold highlight strictly on the focused slot while actively
-		//    navigating/editing (1.5s window), plus direct left-click (+1) / right-click (-1).
+		const bool readOnly = s4.cssMiiSpecialsReadOnly;
+		const bool pickerOpen = !readOnly && s4.cssMiiSpecialsPickerOpen;
 		const bool allowMouse = !readOnly && !s4.quickChatOpen && !s4.roomBarFocused &&
 			!ForGloryOnline::OnlineChatUi::IsTyping();
 		const ImVec2 mp = ImGui::GetMousePos();
-		const ImU32 kActiveGold = IM_COL32(0xF5, 0xC5, 0x18, 255);
-		const ImU32 kActiveGoldFill = IM_COL32(0xF5, 0xC5, 0x18, 48);
-		const ImU32 kActiveGoldBorder = IM_COL32(0xF5, 0xC5, 0x18, 232);
+		const ImU32 kInkBlack = IM_COL32(10, 11, 14, 255);
+		const ImU32 kSmashGold = IM_COL32(255, 206, 57, 255);
 
+		// Format 4-digit Smasher shorthand ("2122") with zero heap allocations.
+		char codeStr[5] = {};
 		for (int i = 0; i < 4; ++i)
 		{
-			const float cx0 = cellsBaseX + static_cast<float>(i) * cellW;
-			const float cx1 = cx0 + cellW;
-			if (i > 0)
-			{
-				v.dl->AddLine(
-					ImVec2(cx0 + skew - divInset, y0 + divPadY),
-					ImVec2(cx0 + divInset, y1 - divPadY),
-					IM_COL32(255, 255, 255, readOnly ? 24 : 52), 1.0f);
-			}
+			const uint8_t d = static_cast<uint8_t>(std::min<uint8_t>(s4.cssMiiSpecials[static_cast<size_t>(i)], 2u) + 1u);
+			codeStr[i] = static_cast<char>('0' + d);
+		}
+		codeStr[4] = '\0';
 
-			// Exact slanted parallelogram hit-test for mouse click / hover.
-			bool hovered = false;
-			if (allowMouse && mp.y >= y0 && mp.y <= y1)
-			{
-				const float tY = (y1 > y0) ? ((y1 - mp.y) / (y1 - y0)) : 0.0f;
-				const float shiftX = tY * skew;
-				hovered = (mp.x >= cx0 + shiftX && mp.x < cx1 + shiftX);
-			}
-			if (hovered)
-			{
-				if (ImGui::IsMouseClicked(ImGuiMouseButton_Left))
-					(void)Smash4Online::HandleCssMiiSpecialsClick(static_cast<uint8_t>(i), +1);
-				else if (ImGui::IsMouseClicked(ImGuiMouseButton_Right))
-					(void)Smash4Online::HandleCssMiiSpecialsClick(static_cast<uint8_t>(i), -1);
-			}
+		// 1. Top-Left Native Smash 4 [Wrench 2122] Badge (Idle or Open Live Header; Locked Readout when Ready).
+		const auto& baseBadge = readOnly ? layout.badgeLockedRect : layout.badgeRect;
+		const bool badgeHoveredByMouse = allowMouse && baseBadge.Contains(mp.x, mp.y, 2.0f * v.sc);
+		if (!pickerOpen && allowMouse && badgeHoveredByMouse && !s_prevMouseHoveredBadge)
+		{
+			(void)Smash4Online::EnqueueCssMiiSpecialsUiEvent(Smash4Online::CssMiiSpecialsUiEventKind::HoverTick);
+		}
+		s_prevMouseHoveredBadge = (!pickerOpen && allowMouse && badgeHoveredByMouse);
 
-			const bool isFocused = activeEditing && (static_cast<int>(s4.cssMiiSpecialsFocusedSlot) == i);
-			const float cellInsetY = 2.0f;
-			const float cellBotShift = cellInsetY * 0.364f;
-			const float cellSkew = std::max(0.0f, (pillH - 2.0f * cellInsetY) * 0.364f);
-			if (isFocused)
-			{
-				drawSlantedPoly(cx0 + cellBotShift + 1.0f, y0 + cellInsetY,
-					cx1 + cellBotShift - 1.0f, y1 - cellInsetY, cellSkew,
-					FadeColor(kActiveGoldFill, capAlpha),
-					FadeColor(kActiveGoldBorder, capAlpha),
-					std::max(1.3f, 1.5f * v.sc));
-			}
-			else if (hovered)
-			{
-				drawSlantedPoly(cx0 + cellBotShift + 1.0f, y0 + cellInsetY,
-					cx1 + cellBotShift - 1.0f, y1 - cellInsetY, cellSkew,
-					IM_COL32(255, 255, 255, 28), IM_COL32(255, 255, 255, 92), 1.0f);
-			}
-
-			const uint8_t digitVal = static_cast<uint8_t>(std::min<uint8_t>(s4.cssMiiSpecials[static_cast<size_t>(i)], 2u) + 1u);
-			char digBuf[2] = { static_cast<char>('0' + digitVal), '\0' };
-			const ImVec2 dsz = digFont->CalcTextSizeA(digSz, FLT_MAX, 0.0f, digBuf);
-			const float dx = std::round(cx0 + skew * 0.50f + (cellW - dsz.x) * 0.5f);
-			const float dy = std::round(y0 + (pillH - dsz.y) * 0.5f);
-			const ImU32 dCol = readOnly
-				? IM_COL32(182, 188, 198, 210)
-				: (isFocused ? lerpColor(pal.textPrimary, kActiveGold, capAlpha) : pal.textPrimary);
-			AddShadowText(v.dl, digFont, digSz, ImVec2(dx, dy), dCol, digBuf, nullptr, 225);
+		if (allowMouse && badgeHoveredByMouse && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+		{
+			(void)Smash4Online::EnqueueCssMiiSpecialsUiEvent(Smash4Online::CssMiiSpecialsUiEventKind::ToggleOpen);
 		}
 
-		// 4. Auto-hiding (1.5s idle) 1-line official Smash 4 special move name styled as a matching
-		//    +20 deg slanted dark parallelogram strip strictly while actively editing.
-		if (activeEditing && !s4.cssMiiSpecialsMoveCaption.empty())
-		{
-			const float capSz = std::clamp(11.0f * v.sc, 10.0f, 26.0f);
-			ImFont* const capFont = v.pickGothic(capSz);
-			const ImVec2 csz = capFont->CalcTextSizeA(capSz, FLT_MAX, 0.0f, s4.cssMiiSpecialsMoveCaption.c_str());
-			const float cPadX = std::round(11.0f * v.sc);
-			const float cPadY = std::round(3.5f * v.sc);
-			const float capH = std::round(csz.y + cPadY * 2.0f);
-			const float capSkew = std::round(capH * 0.364f); // +20 deg matching the pill
-			const float maxCapBodyW = (bounds.anchorMode == Smash4Online::CssMiiSpecialsAnchorMode::CardLowerTorso)
-				? std::max(100.0f * v.sc, cardW - 10.0f * v.sc - capSkew)
-				: std::max(140.0f * v.sc, 260.0f * v.sc);
-			const float capBodyW = std::round(std::min(maxCapBodyW, csz.x + cPadX * 2.0f));
-			const float capTotalVisualW = capBodyW + capSkew;
-			const float pillVisualCenterX = x0 + totalVisualW * 0.5f;
+		const bool badgeHovered = !readOnly && (s4.cssMiiSpecialsBadgeHovered || badgeHoveredByMouse);
+		const bool badgeActive = !readOnly && (badgeHovered || pickerOpen);
+		const float badgeScale = (badgeHovered && !pickerOpen) ? 1.06f : 1.0f;
+		const float bcx = (baseBadge.x0 + baseBadge.x1) * 0.5f;
+		const float bcy = (baseBadge.y0 + baseBadge.y1) * 0.5f;
+		const float halfBW = baseBadge.Width() * 0.5f * badgeScale;
+		const float halfBH = baseBadge.Height() * 0.5f * badgeScale;
+		const float bx0 = std::round(bcx - halfBW);
+		const float by0 = std::round(bcy - halfBH);
+		const float bx1 = std::round(bcx + halfBW);
+		const float by1 = std::round(bcy + halfBH);
+		const float bw = bx1 - bx0;
+		const float bh = by1 - by0;
+		const float bRad = bh * 0.5f;
 
-			float capX0 = 0.0f;
-			float capY0 = 0.0f;
-			if (bounds.anchorMode == Smash4Online::CssMiiSpecialsAnchorMode::SideRightOfCard)
+		// Subtle grounded drop shadow + native gold hover halo when hovered/active.
+		v.dl->AddRectFilled(
+			ImVec2(bx0 + 1.0f, by0 + 2.0f * v.sc),
+			ImVec2(bx1 + 1.0f, by1 + 2.0f * v.sc),
+			IM_COL32(0, 0, 0, readOnly ? 84 : 132), bRad);
+		if (badgeActive)
+		{
+			const float glowPad = std::max(2.0f, 2.5f * v.sc);
+			v.dl->AddRect(
+				ImVec2(bx0 - glowPad, by0 - glowPad),
+				ImVec2(bx1 + glowPad, by1 + glowPad),
+				IM_COL32(255, 206, 57, 170), bRad + glowPad, 0, std::max(2.2f, 2.6f * v.sc));
+		}
+
+		const ImU32 badgeFill = readOnly
+			? IM_COL32(194, 198, 208, 222)
+			: (badgeActive ? IM_COL32(255, 248, 212, 255) : IM_COL32(246, 245, 241, 252));
+		const ImU32 badgeInk = readOnly ? IM_COL32(38, 42, 52, 228) : IM_COL32(18, 20, 26, 255);
+		const float outerInkW = std::max(2.0f, (readOnly ? 2.1f : 2.6f) * v.sc);
+
+		v.dl->AddRectFilled(ImVec2(bx0, by0), ImVec2(bx1, by1), badgeFill, bRad);
+		// Subtle glossy upper bevel sheen matching retail Smash 4 Tag/card pills.
+		if (!readOnly)
+		{
+			const float sheenInset = std::max(bRad * 0.65f, 8.0f * v.sc);
+			v.dl->AddLine(
+				ImVec2(bx0 + sheenInset, by0 + 2.0f * v.sc),
+				ImVec2(bx1 - sheenInset, by0 + 2.0f * v.sc),
+				IM_COL32(255, 255, 255, badgeActive ? 235 : 210), std::max(1.0f, 1.2f * v.sc));
+		}
+		if (badgeActive)
+		{
+			const float inOff = std::max(1.5f, 1.8f * v.sc);
+			v.dl->AddRect(
+				ImVec2(bx0 + inOff, by0 + inOff),
+				ImVec2(bx1 - inOff, by1 - inOff),
+				kSmashGold, std::max(1.0f, bRad - inOff), 0, std::max(1.5f, 1.8f * v.sc));
+		}
+		v.dl->AddRect(ImVec2(bx0, by0), ImVec2(bx1, by1),
+			readOnly ? IM_COL32(10, 11, 14, 215) : kInkBlack, bRad, 0, outerInkW);
+
+		const float codeSz = std::clamp(15.2f * v.sc * badgeScale, 11.5f, 38.0f);
+		ImFont* const folkFont = v.pickFolk(codeSz);
+		const ImVec2 csz = folkFont->CalcTextSizeA(codeSz, FLT_MAX, 0.0f, codeStr);
+		if (readOnly)
+		{
+			// Locked / Ready: hide wrench edit cue cleanly, show centered locked 2122 readout only.
+			const float tx = std::round(bx0 + (bw - csz.x) * 0.5f);
+			const float ty = std::round(by0 + (bh - csz.y) * 0.5f);
+			v.dl->AddText(folkFont, codeSz, ImVec2(tx, ty), badgeInk, codeStr);
+		}
+		else
+		{
+			const float wrenchSz = std::clamp(13.0f * v.sc * badgeScale, 10.0f, 32.0f);
+			const float gap = std::round(4.5f * v.sc * badgeScale);
+			const float contentW = wrenchSz + gap + csz.x;
+			const float startX = std::round(bx0 + (bw - contentW) * 0.5f);
+			DrawSmash4WrenchGlyph(
+				v.dl,
+				startX + wrenchSz * 0.5f,
+				by0 + bh * 0.5f,
+				wrenchSz,
+				badgeInk,
+				badgeFill);
+			const float tx = std::round(startX + wrenchSz + gap);
+			const float ty = std::round(by0 + (bh - csz.y) * 0.5f);
+			v.dl->AddText(folkFont, codeSz, ImVec2(tx, ty), badgeInk, codeStr);
+		}
+
+		// 2. Open State: Card-Bound 4-Row Smash 4 Picker Inside Portrait Frame (below P1, above Tag bar).
+		if (!pickerOpen)
+			return;
+
+		const auto& pr = layout.pickerRect;
+		const float px0 = std::round(pr.x0);
+		const float py0 = std::round(pr.y0);
+		const float px1 = std::round(pr.x1);
+		const float py1 = std::round(pr.y1);
+		const float pRad = std::round(7.0f * v.sc);
+
+		// Close cleanly when clicking outside both the picker frame and the header badge.
+		if (allowMouse &&
+		    (ImGui::IsMouseClicked(ImGuiMouseButton_Left) || ImGui::IsMouseClicked(ImGuiMouseButton_Right)) &&
+		    !pr.Contains(mp.x, mp.y) && !baseBadge.Contains(mp.x, mp.y, 2.0f * v.sc))
+		{
+			(void)Smash4Online::EnqueueCssMiiSpecialsUiEvent(Smash4Online::CssMiiSpecialsUiEventKind::Close);
+		}
+
+		// Solid opaque Smash 4 card-flip container with bold #0A0B0E outline & subtle inner silver rim.
+		v.dl->AddRectFilled(
+			ImVec2(px0 + 1.5f * v.sc, py0 + 2.5f * v.sc),
+			ImVec2(px1 + 1.5f * v.sc, py1 + 2.5f * v.sc),
+			IM_COL32(0, 0, 0, 152), pRad);
+		v.dl->AddRectFilled(ImVec2(px0, py0), ImVec2(px1, py1), IM_COL32(22, 24, 31, 250), pRad);
+		v.dl->AddRect(
+			ImVec2(px0 + 1.5f, py0 + 1.5f),
+			ImVec2(px1 - 1.5f, py1 - 1.5f),
+			IM_COL32(224, 228, 238, 84), std::max(1.0f, pRad - 1.5f), 0, 1.0f);
+		v.dl->AddRect(ImVec2(px0, py0), ImVec2(px1, py1), kInkBlack, pRad, 0, std::max(2.4f, 2.8f * v.sc));
+
+		const uint8_t focusedRow = static_cast<uint8_t>(s4.cssMiiSpecialsFocusedSlot & 3u);
+		const float rowDigSz = std::clamp(16.0f * v.sc, 12.0f, 38.0f);
+		const float baseNameSz = std::clamp(13.0f * v.sc, 10.5f, 32.0f);
+		ImFont* const rowDigFont = v.pickFolk(rowDigSz);
+		ImFont* const rowBFont = v.pickFolk(std::clamp(11.0f * v.sc, 9.5f, 26.0f));
+
+		for (uint8_t r = 0u; r < 4u; ++r)
+		{
+			const auto& rl = layout.rows[r];
+			const float rx0 = std::round(rl.rowRect.x0);
+			const float ry0 = std::round(rl.rowRect.y0);
+			const float rx1 = std::round(rl.rowRect.x1);
+			const float ry1 = std::round(rl.rowRect.y1);
+			const float rCy = (ry0 + ry1) * 0.5f;
+			const float rRad = std::round(5.0f * v.sc);
+
+			const bool isFocused = (r == focusedRow);
+			const bool rowHovered = allowMouse && rl.rowRect.Contains(mp.x, mp.y);
+			const bool leftHovered = allowMouse && rl.leftArrowRect.Contains(mp.x, mp.y);
+			const bool rightHovered = allowMouse && rl.rightArrowRect.Contains(mp.x, mp.y);
+
+			if (rowHovered)
 			{
-				const float minX = bounds.cardX1 + bounds.sideGap;
-				const float maxX = std::max(minX, v.gx + 0.738f * v.gw - capTotalVisualW - bounds.sideGap);
-				capX0 = std::round(std::clamp(pillVisualCenterX - capTotalVisualW * 0.5f, minX, maxX));
-				capY0 = y1 + std::round(4.0f * v.sc);
+				if (ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+				{
+					if (leftHovered)
+						(void)Smash4Online::EnqueueCssMiiSpecialsUiEvent(Smash4Online::CssMiiSpecialsUiEventKind::CycleRow, r, -1);
+					else
+						(void)Smash4Online::EnqueueCssMiiSpecialsUiEvent(Smash4Online::CssMiiSpecialsUiEventKind::CycleRow, r, +1);
+				}
+				else if (ImGui::IsMouseClicked(ImGuiMouseButton_Right))
+				{
+					(void)Smash4Online::EnqueueCssMiiSpecialsUiEvent(Smash4Online::CssMiiSpecialsUiEventKind::CycleRow, r, -1);
+				}
 			}
-			else if (bounds.anchorMode == Smash4Online::CssMiiSpecialsAnchorMode::SideLeftOfCard)
+
+			// Row tile background + Smash 4 gold selection frame on active row.
+			const ImU32 rowFill = isFocused
+				? IM_COL32(48, 52, 66, 255)
+				: (rowHovered ? IM_COL32(38, 41, 52, 248) : IM_COL32(30, 33, 42, 246));
+			v.dl->AddRectFilled(ImVec2(rx0, ry0), ImVec2(rx1, ry1), rowFill, rRad);
+			if (isFocused)
 			{
-				const float maxX = bounds.cardX0 - capTotalVisualW - bounds.sideGap;
-				const float minX = std::min(maxX, v.gx + 0.262f * v.gw + bounds.sideGap);
-				capX0 = std::round(std::clamp(pillVisualCenterX - capTotalVisualW * 0.5f, minX, maxX));
-				capY0 = y1 + std::round(4.0f * v.sc);
+				// Subtle top warm highlight inside selected row + bold Smash 4 gold selection border.
+				v.dl->AddLine(
+					ImVec2(rx0 + rRad, ry0 + 2.0f),
+					ImVec2(rx1 - rRad, ry0 + 2.0f),
+					IM_COL32(255, 226, 128, 86), 1.0f);
+				v.dl->AddRect(
+					ImVec2(rx0, ry0), ImVec2(rx1, ry1),
+					kSmashGold, rRad, 0, std::max(2.0f, 2.2f * v.sc));
+			}
+			else if (rowHovered)
+			{
+				v.dl->AddRect(
+					ImVec2(rx0, ry0), ImVec2(rx1, ry1),
+					IM_COL32(236, 240, 248, 108), rRad, 0, 1.1f);
 			}
 			else
 			{
-				const float minX = bounds.cardX0 + 4.0f * v.sc;
-				const float maxX = std::max(minX, bounds.cardX1 - capTotalVisualW - 4.0f * v.sc);
-				capX0 = std::round(std::clamp(pillVisualCenterX - capTotalVisualW * 0.5f, minX, maxX));
-				capY0 = y0 - capH - std::round(3.0f * v.sc);
+				v.dl->AddRect(
+					ImVec2(rx0, ry0), ImVec2(rx1, ry1),
+					IM_COL32(10, 11, 14, 210), rRad, 0, 1.2f);
 			}
-			const float capX1 = capX0 + capBodyW;
-			const float capY1 = capY0 + capH;
 
-			drawSlantedPoly(capX0 + 1.0f, capY0 + 2.0f * v.sc, capX1 + 1.0f, capY1 + 2.0f * v.sc, capSkew,
-				FadeColor(IM_COL32(0, 0, 0, 118), capAlpha), 0, 0.0f);
-			drawSlantedPoly(capX0, capY0, capX1, capY1, capSkew,
-				FadeColor(IM_COL32(20, 22, 28, 236), capAlpha),
-				FadeColor(IM_COL32(10, 11, 14, 246), capAlpha),
-				std::max(1.8f, 2.0f * v.sc));
-			drawSlantedPoly(capX0 + 1.0f, capY0 + 1.0f, capX1 - 1.0f, capY1 - 1.0f, capSkew,
-				0, FadeColor(IM_COL32(223, 226, 234, 116), capAlpha), std::max(0.9f, 1.0f * v.sc));
-			v.dl->AddLine(
-				ImVec2(capX0 + capSkew + 2.0f * v.sc, capY0 + 2.0f),
-				ImVec2(capX1 + capSkew - 2.0f * v.sc, capY0 + 2.0f),
-				FadeColor(IM_COL32(255, 255, 255, 28), capAlpha), 1.0f);
+			// 2a. Native Smash 4 directional B visual symbol (zero "Neutral Special" text wall).
+			DrawDirectionalBSymbol(v.dl, rowBFont, v.sc, rx0 + 2.5f * v.sc, rCy, r, isFocused);
 
-			const float clipLeft = capX0 + capSkew * 0.50f + 2.0f;
-			const float clipRight = capX1 + capSkew * 0.50f - 2.0f;
-			v.dl->PushClipRect(ImVec2(clipLeft, capY0), ImVec2(clipRight, capY1), true);
-			const float textX = std::round(capX0 + capSkew * 0.50f + (capBodyW - csz.x) * 0.5f);
-			const float textY = std::round(capY0 + (capH - csz.y) * 0.5f);
-			AddShadowText(v.dl, capFont, capSz, ImVec2(textX, textY),
-				FadeColor(IM_COL32(245, 247, 252, 255), capAlpha),
-				s4.cssMiiSpecialsMoveCaption.c_str(), nullptr, 220);
+			// 2b. Left & Right < > cycling arrows (bright Smash 4 gold on active row).
+			const float triHalfH = std::max(3.6f, 4.4f * v.sc);
+			const float triW = std::max(4.4f, 5.4f * v.sc);
+			const ImU32 leftArrowCol = leftHovered
+				? IM_COL32(255, 255, 255, 255)
+				: (isFocused ? kSmashGold : IM_COL32(138, 144, 160, rowHovered ? 225 : 155));
+			const ImU32 rightArrowCol = rightHovered
+				? IM_COL32(255, 255, 255, 255)
+				: (isFocused ? kSmashGold : IM_COL32(138, 144, 160, rowHovered ? 225 : 155));
+			{
+				const float lcx = std::round((rl.leftArrowRect.x0 + rl.leftArrowRect.x1) * 0.5f);
+				const ImVec2 a(lcx - triW * 0.5f, rCy);
+				const ImVec2 b(lcx + triW * 0.5f, rCy - triHalfH);
+				const ImVec2 c(lcx + triW * 0.5f, rCy + triHalfH);
+				v.dl->AddTriangleFilled(a, b, c, leftArrowCol);
+				v.dl->AddTriangle(a, b, c, kInkBlack, 1.0f);
+			}
+			{
+				const float rcx = std::round((rl.rightArrowRect.x0 + rl.rightArrowRect.x1) * 0.5f);
+				const ImVec2 a(rcx + triW * 0.5f, rCy);
+				const ImVec2 b(rcx - triW * 0.5f, rCy - triHalfH);
+				const ImVec2 c(rcx - triW * 0.5f, rCy + triHalfH);
+				v.dl->AddTriangleFilled(a, b, c, rightArrowCol);
+				v.dl->AddTriangle(a, b, c, kInkBlack, 1.0f);
+			}
+
+			// 2c. Bold Folk digit (1 / 2 / 3).
+			const uint8_t moveIdx = std::min<uint8_t>(s4.cssMiiSpecials[r], 2u);
+			char digBuf[2] = { static_cast<char>('1' + moveIdx), '\0' };
+			const ImVec2 dsz = rowDigFont->CalcTextSizeA(rowDigSz, FLT_MAX, 0.0f, digBuf);
+			const float digColX0 = std::round(rl.leftArrowRect.x1 + 1.0f * v.sc);
+			const float digColW = std::round(15.0f * v.sc);
+			const float dx = std::round(digColX0 + (digColW - dsz.x) * 0.5f);
+			const float dy = std::round(rCy - dsz.y * 0.5f);
+			const ImU32 digCol = isFocused ? kSmashGold : IM_COL32(236, 239, 245, 248);
+			AddShadowText(v.dl, rowDigFont, rowDigSz, ImVec2(dx, dy), digCol, digBuf, nullptr, 230);
+
+			// 2d. Authentic retail Smash 4 Wii U move name in clean Gothic (auto-fit width, zero clipping).
+			const char* moveName = Smash4Online::CssMiiSpecialMoveName(s4.cssMiiSpecialsClass, r, moveIdx);
+			const float nameX0 = std::round(digColX0 + digColW + 4.0f * v.sc);
+			const float nameX1 = std::round(rl.rightArrowRect.x0 - 2.0f * v.sc);
+			const float availNameW = std::max(40.0f * v.sc, nameX1 - nameX0);
+			float nameSz = baseNameSz;
+			ImFont* nameFont = v.pickGothic(nameSz);
+			ImVec2 nsz = nameFont->CalcTextSizeA(nameSz, FLT_MAX, 0.0f, moveName);
+			if (nsz.x > availNameW && nsz.x > 1.0f)
+			{
+				const float shrink = std::max(0.76f, availNameW / nsz.x);
+				nameSz = std::max(9.5f, baseNameSz * shrink);
+				nameFont = v.pickGothic(nameSz);
+				nsz = nameFont->CalcTextSizeA(nameSz, FLT_MAX, 0.0f, moveName);
+			}
+			const ImU32 nameCol = isFocused ? IM_COL32(255, 255, 255, 255) : IM_COL32(206, 212, 224, 244);
+			v.dl->PushClipRect(ImVec2(nameX0, ry0), ImVec2(nameX1, ry1), true);
+			AddShadowText(
+				v.dl, nameFont, nameSz,
+				ImVec2(nameX0, std::round(rCy - nsz.y * 0.5f)),
+				nameCol, moveName, nullptr, 225);
 			v.dl->PopClipRect();
 		}
 	}

@@ -16886,57 +16886,334 @@ namespace
 			BFG_CHECK(!CanProcessCssMiiSpecialsInput(
 				true, true, false, false, false, 2u, true, 4u, CodePromptKind::None, false, false, false, false)); // non-Mii Mario
 
-			// 1.5s auto-hiding move caption alpha curve + calm idle vs gold active focus highlight.
-			BFG_CHECK(ComputeCssMiiSpecialsCaptionAlpha(0, false) == 1.0f);
-			BFG_CHECK(ComputeCssMiiSpecialsCaptionAlpha(1250, false) == 1.0f);
-			BFG_CHECK(ComputeCssMiiSpecialsCaptionAlpha(1375, false) > 0.45f &&
-			          ComputeCssMiiSpecialsCaptionAlpha(1375, false) < 0.55f);
-			BFG_CHECK(ComputeCssMiiSpecialsCaptionAlpha(1500, false) == 0.0f);
-			BFG_CHECK(ComputeCssMiiSpecialsCaptionAlpha(200, /*readOnly=*/true) == 0.0f);
-			BFG_CHECK(!ShouldHighlightCssMiiSpecialsFocus(/*readOnly=*/false, 0.0f));
-			BFG_CHECK(!ShouldHighlightCssMiiSpecialsFocus(/*readOnly=*/false, 0.005f));
-			BFG_CHECK(ShouldHighlightCssMiiSpecialsFocus(/*readOnly=*/false, 1.0f));
-			BFG_CHECK(ShouldHighlightCssMiiSpecialsFocus(/*readOnly=*/false, 0.5f));
-			BFG_CHECK(!ShouldHighlightCssMiiSpecialsFocus(/*readOnly=*/true, 1.0f));
-
-			// Zero-face-overlap pill bounds at 720p and 1080p:
-			// - 1v1 slot 0: anchored in open sky strictly right of P1 card, below READY TO FIGHT!
-			// - 1v1 slot 1: mirrored in open sky strictly left of P2 card, below READY TO FIGHT!
-			// - 4P Room CSS: anchored over lower torso strictly below Mii face/chin (~0.746*gh)
-			//   and strictly above BRAWLER/SWORDFGHTR + Buffer 0% (~0.794*gh), all 4 cards non-overlapping.
+			// Native card-bound [Wrench 2122] top-left badge + 4-row picker bounds at 720p and 1080p:
+			// - Strictly inside player's own CSS card frame, clear of face/chest/arm cannon, top-right
+			//   P1 + costume ring, and bottom fighter nameplate / Tag bar; non-overlapping in 1v1 and 4P.
 			for (const float gh : { 720.0f, 1080.0f })
 			{
 				const float gw = gh * (16.0f / 9.0f);
 				const float sc = gh / 720.0f;
 
-				const auto p1 = ComputeCssMiiSpecialsCardBounds(false, 0, 0.0f, 0.0f, gw, gh, sc);
-				BFG_CHECK(p1.anchorMode == CssMiiSpecialsAnchorMode::SideRightOfCard);
-				BFG_CHECK(p1.sideGap >= 13.5f * sc);
-				BFG_CHECK(p1.cardX1 + p1.sideGap > 0.270f * gw);
-				BFG_CHECK(p1.pillY0 >= 0.638f * gh && p1.pillY0 <= 0.642f * gh);
-				BFG_CHECK(p1.pillY0 + p1.pillH <= 0.680f * gh);
+				const auto p1 = ComputeCssMiiSpecialsLayout(false, 0, 0.0f, 0.0f, gw, gh, sc);
+				BFG_CHECK(p1.badgeRect.x0 > p1.cardRect.x0);
+				BFG_CHECK(p1.badgeRect.x1 < p1.cardRect.x0 + p1.cardRect.Width() * 0.34f);
+				BFG_CHECK(p1.badgeRect.y0 > p1.portraitRect.y0);
+				BFG_CHECK(p1.badgeRect.y1 < 0.645f * gh);
+				BFG_CHECK(p1.pickerRect.x0 > p1.cardRect.x0 && p1.pickerRect.x1 < p1.cardRect.x1);
+				BFG_CHECK(p1.pickerRect.y0 > p1.badgeRect.y1 && p1.pickerRect.y1 < p1.portraitRect.y1);
 
-				const auto p2 = ComputeCssMiiSpecialsCardBounds(false, 1, 0.0f, 0.0f, gw, gh, sc);
-				BFG_CHECK(p2.anchorMode == CssMiiSpecialsAnchorMode::SideLeftOfCard);
-				BFG_CHECK(p2.sideGap >= 13.5f * sc);
-				BFG_CHECK(p2.cardX0 >= 0.735f * gw);
-				BFG_CHECK(p2.pillY0 == p1.pillY0);
+				const auto p2 = ComputeCssMiiSpecialsLayout(false, 1, 0.0f, 0.0f, gw, gh, sc);
+				BFG_CHECK(p2.cardRect.x0 >= 0.735f * gw);
+				BFG_CHECK(p2.badgeRect.y0 == p1.badgeRect.y0);
+				BFG_CHECK(p2.pickerRect.x0 > p1.pickerRect.x1);
 
 				float prevX1 = 0.0f;
 				for (int s = 0; s < 4; ++s)
 				{
-					const auto b = ComputeCssMiiSpecialsCardBounds(true, s, 0.0f, 0.0f, gw, gh, sc);
-					BFG_CHECK(b.anchorMode == CssMiiSpecialsAnchorMode::CardLowerTorso);
-					BFG_CHECK(b.cardX0 >= prevX1);
-					BFG_CHECK(b.cardX1 <= gw);
-					BFG_CHECK(b.pillY0 >= 0.750f * gh);
-					BFG_CHECK(b.pillY0 + b.pillH <= 0.788f * gh);
-					prevX1 = b.cardX1;
+					const auto b = ComputeCssMiiSpecialsLayout(true, s, 0.0f, 0.0f, gw, gh, sc);
+					BFG_CHECK(b.cardRect.x0 >= prevX1);
+					BFG_CHECK(b.cardRect.x1 <= gw);
+					BFG_CHECK(b.badgeRect.x0 > b.cardRect.x0 && b.badgeRect.x1 < b.cardRect.x1);
+					BFG_CHECK(b.pickerRect.x0 > b.cardRect.x0 && b.pickerRect.x1 < b.cardRect.x1);
+					BFG_CHECK(b.pickerRect.y1 < b.portraitRect.y1);
+					prevX1 = b.cardRect.x1;
 				}
 			}
 		}
 
-		std::printf("  [PASS] Suite 71: 0.3.26 Live CSS Mii Specials State Machine, Trap 1+2 Fixes, S4SK & Pill Bounds\n");
+		std::printf("  [PASS] Suite 71: 0.3.26 Live CSS Mii Specials State Machine, Trap 1+2 Fixes, S4SK & Card Bounds\n");
+	}
+
+	static void TestV0328NativeMiiCssSpecialsCardPickerAndCatalog()
+	{
+		using namespace Smash4Online;
+
+		// 1. Verify ALL 36 retail USA Super Smash Bros. for Wii U Mii Fighter special move names
+		//    (12 Brawler, 12 Swordfighter, 12 Gunner) verbatim + 100% parity with smash4_online catalog.
+		static constexpr const char* kExpected36[3][4][3] = {
+			{
+				{ "Shot Put", "Ultimate Uppercut", "Exploding Side Kick" },
+				{ "Onslaught", "Burning Dropkick", "Headache Maker" },
+				{ "Soaring Axe Kick", "Helicopter Kick", "Piston Punch" },
+				{ "Head-On Assault", "Feint Jump", "Foot Flurry" },
+			},
+			{
+				{ "Gale Strike", "Shuriken of Light", "Blurring Blade" },
+				{ "Airborne Assault", "Slash Launcher", "Chakram" },
+				{ "Stone Scabbard", "Skyward Slash Dash", "Hero's Spin" },
+				{ "Blade Counter", "Reversal Slash", "Power Thrust" },
+			},
+			{
+				{ "Charge Blast", "Laser Blaze", "Grenade Launch" },
+				{ "Flame Pillar", "Stealth Burst", "Gunner Missile" },
+				{ "Lunar Launch", "Cannon Uppercut", "Arm Rocket" },
+				{ "Echo Reflector", "Bomb Drop", "Absorbing Vortex" },
+			},
+		};
+		for (uint8_t cls = 0u; cls < 3u; ++cls)
+		{
+			for (uint8_t slot = 0u; slot < 4u; ++slot)
+			{
+				for (uint8_t idx = 0u; idx < 3u; ++idx)
+				{
+					const char* got = CssMiiSpecialMoveName(cls, slot, idx);
+					const char* exp = kExpected36[cls][slot][idx];
+					BFG_CHECK(std::strcmp(got, exp) == 0);
+					const char* shared = smash4_online::mii_special_move_name(cls, slot, idx);
+					BFG_CHECK(std::strcmp(got, shared) == 0);
+				}
+			}
+		}
+		// Out-of-range indices clamp safely to index 0 without crashing or returning null.
+		BFG_CHECK(std::strcmp(CssMiiSpecialMoveName(99u, 0u, 0u), "Shot Put") == 0);
+		BFG_CHECK(std::strcmp(CssMiiSpecialMoveName(1u, 99u, 0u), "Gale Strike") == 0);
+		BFG_CHECK(std::strcmp(CssMiiSpecialMoveName(2u, 2u, 99u), "Lunar Launch") == 0);
+
+		// 2. Pure picker state machine: hover tick edge, hand-cursor + A open, D-Pad shortcut open,
+		//    Up/Down row wrap navigation, Left/Right 1<->2<->3 cycling, A/B/START zero-bleed close,
+		//    and mouse UI events (ToggleOpen / Close / HoverTick / SelectRow / CycleRow).
+		{
+			CssMiiSpecialsPickerState pk{};
+			smash4_online::CssMiiSpecialsOverride ov{};
+			const std::array<uint8_t, 4> base1111{ 0u, 0u, 0u, 0u };
+			(void)ov.sync_selection(true, 1u, 0u, base1111, nullptr);
+
+			// Hover enter fires HoverEnter strictly once; staying hovered fires None; leave+reenter fires again.
+			auto st = pk.StepController(true, true, 0u, 0u, ov.focused_slot);
+			BFG_CHECK(st.action == CssMiiSpecialsPickerAction::HoverEnter);
+			BFG_CHECK(!st.consumedInput && !pk.open && pk.handHoveredBadge);
+			st = pk.StepController(true, true, 0u, 0u, ov.focused_slot);
+			BFG_CHECK(st.action == CssMiiSpecialsPickerAction::None && pk.handHoveredBadge);
+			st = pk.StepController(true, false, 0u, 0u, ov.focused_slot);
+			BFG_CHECK(st.action == CssMiiSpecialsPickerAction::None && !pk.handHoveredBadge);
+			st = pk.StepController(true, true, 0u, 0u, ov.focused_slot);
+			BFG_CHECK(st.action == CssMiiSpecialsPickerAction::HoverEnter && pk.handHoveredBadge);
+
+			// Pressing A while NOT hovering badge passes through to normal CSS (does NOT open picker).
+			st = pk.StepController(true, false, kCssMiiPickerBtnA, 0u, ov.focused_slot);
+			BFG_CHECK(st.action == CssMiiSpecialsPickerAction::None);
+			BFG_CHECK(!st.consumedInput && !pk.open);
+
+			// Hovering badge + pressing A opens card-bound picker and consumes A (zero costume cycle underneath).
+			st = pk.StepController(true, true, kCssMiiPickerBtnA, 0u, ov.focused_slot);
+			BFG_CHECK(st.action == CssMiiSpecialsPickerAction::Open);
+			BFG_CHECK(st.consumedInput && pk.open && !pk.handHoveredBadge);
+
+			// Neutral frame while open swallows controller input cleanly without mutating.
+			st = pk.StepController(true, false, 0u, 0u, ov.focused_slot);
+			BFG_CHECK(st.action == CssMiiSpecialsPickerAction::None && st.consumedInput && pk.open);
+
+			// Up wraps 0 -> 3; Down wraps 3 -> 0 -> 1.
+			st = pk.StepController(true, false, 0u, kCssMiiPickerBtnUp, ov.focused_slot);
+			BFG_CHECK(st.action == CssMiiSpecialsPickerAction::MoveRow && st.rowIdx == 3u && st.consumedInput);
+			ov.focused_slot = st.rowIdx;
+			st = pk.StepController(true, false, 0u, kCssMiiPickerBtnDown, ov.focused_slot);
+			BFG_CHECK(st.action == CssMiiSpecialsPickerAction::MoveRow && st.rowIdx == 0u && st.consumedInput);
+			ov.focused_slot = st.rowIdx;
+			st = pk.StepController(true, false, 0u, kCssMiiPickerBtnDown, ov.focused_slot);
+			BFG_CHECK(st.action == CssMiiSpecialsPickerAction::MoveRow && st.rowIdx == 1u && st.consumedInput);
+			ov.focused_slot = st.rowIdx;
+
+			// Left/Right cycles 1 <-> 2 <-> 3 on active row and writes into CssMiiSpecialsOverride (2122).
+			st = pk.StepController(true, false, 0u, kCssMiiPickerBtnRight, 0u);
+			BFG_CHECK(st.action == CssMiiSpecialsPickerAction::CycleMove && st.rowIdx == 0u && st.cycleDelta == +1);
+			BFG_CHECK(ov.cycle_slot(st.rowIdx, st.cycleDelta, true, false));
+			st = pk.StepController(true, false, 0u, kCssMiiPickerBtnRight, 2u);
+			BFG_CHECK(ov.cycle_slot(st.rowIdx, st.cycleDelta, true, false));
+			st = pk.StepController(true, false, 0u, kCssMiiPickerBtnRight, 3u);
+			BFG_CHECK(ov.cycle_slot(st.rowIdx, st.cycleDelta, true, false));
+			BFG_CHECK((ov.specials == std::array<uint8_t, 4>{ 1u, 0u, 1u, 1u })); // 2122
+
+			// Left from 0 wraps cleanly to 2 (1 -> 3).
+			st = pk.StepController(true, false, 0u, kCssMiiPickerBtnLeft, 1u);
+			BFG_CHECK(st.action == CssMiiSpecialsPickerAction::CycleMove && st.cycleDelta == -1);
+			BFG_CHECK(ov.cycle_slot(st.rowIdx, st.cycleDelta, true, false));
+			BFG_CHECK(ov.specials[1] == 2u);
+
+			// B closes cleanly with release drain armed + cancel SFX flag.
+			st = pk.StepController(true, false, kCssMiiPickerBtnB, 0u, ov.focused_slot);
+			BFG_CHECK(st.action == CssMiiSpecialsPickerAction::Close);
+			BFG_CHECK(st.consumedInput && st.armCloseReleaseDrain && st.closedByCancelB && !pk.open);
+
+			// Quick D-Pad shortcut (any direction) pops picker open immediately without hovering badge!
+			for (uint32_t dpadBit : { kCssMiiPickerBtnUp, kCssMiiPickerBtnDown, kCssMiiPickerBtnLeft, kCssMiiPickerBtnRight })
+			{
+				st = pk.StepController(true, false, dpadBit, dpadBit, 0u);
+				BFG_CHECK(st.action == CssMiiSpecialsPickerAction::Open && st.consumedInput && pk.open);
+				// Close with A or START: arms release drain + confirm SFX flag (closedByCancelB == false).
+				const uint32_t closeBtn = (dpadBit == kCssMiiPickerBtnUp || dpadBit == kCssMiiPickerBtnLeft)
+					? kCssMiiPickerBtnA
+					: kCssMiiPickerBtnPlus;
+				st = pk.StepController(true, false, closeBtn, 0u, 0u);
+				BFG_CHECK(st.action == CssMiiSpecialsPickerAction::Close);
+				BFG_CHECK(st.consumedInput && st.armCloseReleaseDrain && !st.closedByCancelB && !pk.open);
+			}
+
+			// Mouse UI events: ToggleOpen -> SelectRow -> CycleRow -> Close (outside click).
+			st = pk.StepUiEvent(true, CssMiiSpecialsUiEventKind::HoverTick, 0u, 0, 0u);
+			BFG_CHECK(st.action == CssMiiSpecialsPickerAction::HoverEnter && !pk.open);
+			st = pk.StepUiEvent(true, CssMiiSpecialsUiEventKind::ToggleOpen, 0u, 0, 0u);
+			BFG_CHECK(st.action == CssMiiSpecialsPickerAction::Open && pk.open);
+			st = pk.StepUiEvent(true, CssMiiSpecialsUiEventKind::HoverTick, 0u, 0, 0u);
+			BFG_CHECK(st.action == CssMiiSpecialsPickerAction::None); // no hover tick while open
+			st = pk.StepUiEvent(true, CssMiiSpecialsUiEventKind::SelectRow, 2u, 0, 0u);
+			BFG_CHECK(st.action == CssMiiSpecialsPickerAction::MoveRow && st.rowIdx == 2u);
+			st = pk.StepUiEvent(true, CssMiiSpecialsUiEventKind::CycleRow, 2u, -1, 2u);
+			BFG_CHECK(st.action == CssMiiSpecialsPickerAction::CycleMove && st.rowIdx == 2u && st.cycleDelta == -1);
+			st = pk.StepUiEvent(true, CssMiiSpecialsUiEventKind::Close, 0u, 0, 2u);
+			BFG_CHECK(st.action == CssMiiSpecialsPickerAction::Close && !pk.open);
+		}
+
+		// 3. Ready-lock immutability & fail-closed auto-close:
+		//    becoming Ready/locked immediately closes an open picker, clears hover, rejects all
+		//    controller + mouse events, and leaves specials immutable.
+		{
+			CssMiiSpecialsPickerState pk{};
+			smash4_online::CssMiiSpecialsOverride ov{};
+			const std::array<uint8_t, 4> locked2122{ 1u, 0u, 1u, 1u };
+			(void)ov.sync_selection(true, 1u, 0u, locked2122, nullptr);
+
+			auto st = pk.StepController(true, true, kCssMiiPickerBtnA, 0u, 0u);
+			BFG_CHECK(pk.open && st.action == CssMiiSpecialsPickerAction::Open);
+
+			// Ready/Locked flips canEdit to false -> picker closes immediately and swallows nothing.
+			st = pk.StepController(false, true, kCssMiiPickerBtnRight, kCssMiiPickerBtnRight, 0u);
+			BFG_CHECK(!pk.open && !pk.handHoveredBadge);
+			BFG_CHECK(st.action == CssMiiSpecialsPickerAction::None && !st.consumedInput);
+
+			// D-Pad shortcut, hand+A, and mouse events are strict no-ops while Ready/Locked.
+			st = pk.StepController(false, true, kCssMiiPickerBtnA, 0u, 0u);
+			BFG_CHECK(!pk.open && st.action == CssMiiSpecialsPickerAction::None);
+			st = pk.StepController(false, false, kCssMiiPickerBtnUp, kCssMiiPickerBtnUp, 0u);
+			BFG_CHECK(!pk.open && st.action == CssMiiSpecialsPickerAction::None);
+			st = pk.StepUiEvent(false, CssMiiSpecialsUiEventKind::ToggleOpen, 0u, 0, 0u);
+			BFG_CHECK(!pk.open && st.action == CssMiiSpecialsPickerAction::None);
+			st = pk.StepUiEvent(false, CssMiiSpecialsUiEventKind::CycleRow, 0u, +1, 0u);
+			BFG_CHECK(!pk.open && st.action == CssMiiSpecialsPickerAction::None);
+
+			// Underlying override rejects all edits while locked == true.
+			BFG_CHECK(!ov.cycle_slot(0u, +1, true, /*locked=*/true));
+			BFG_CHECK(!ov.move_focus(+1, true, /*locked=*/true));
+			BFG_CHECK(ov.specials == locked2122);
+		}
+
+		// 4. Card-bounds hit-testing via retail 1920x1080 Lumen CSS hand cursor:
+		//    hits top-left [Wrench 2122] badge cleanly across 1v1 (P1/P2) and 4-panel (slots 0..3);
+		//    strictly misses face/chest/arm-cannon, top-right P1/costume ring, nameplate, Tag bar,
+		//    sibling cards, and invalid/offscreen cursor sentinels.
+		{
+			auto verifyHitTestForSlot = [](bool inRoom, int slot) {
+				const auto L = ComputeCssMiiSpecialsLayout(
+					inRoom, slot, 0.0f, 0.0f, kCssLumenCanvasWidth, kCssLumenCanvasHeight, 1.5f);
+				const float bcx = (L.badgeRect.x0 + L.badgeRect.x1) * 0.5f;
+				const float bcy = (L.badgeRect.y0 + L.badgeRect.y1) * 0.5f;
+				BFG_CHECK(HitTestCssMiiSpecialsBadgeByLumenCursor(inRoom, slot, bcx, bcy));
+				BFG_CHECK(HitTestCssMiiSpecialsBadgeByLumenCursor(inRoom, slot, L.badgeRect.x0, L.badgeRect.y0));
+				BFG_CHECK(HitTestCssMiiSpecialsBadgeByLumenCursor(inRoom, slot, L.badgeRect.x1, L.badgeRect.y1));
+				// Ergonomic +6px margin inside +8px tolerance hits; +20px outside strictly misses.
+				BFG_CHECK(HitTestCssMiiSpecialsBadgeByLumenCursor(inRoom, slot, L.badgeRect.x1 + 6.0f, bcy));
+				BFG_CHECK(!HitTestCssMiiSpecialsBadgeByLumenCursor(inRoom, slot, L.badgeRect.x1 + 20.0f, bcy));
+
+				// Misses Mii face center, chest/arm cannon, top-right P1 + costume ring, bottom nameplate, Tag bar.
+				const float faceX = L.cardRect.x0 + L.cardRect.Width() * 0.50f;
+				const float faceY = L.portraitRect.y0 + L.portraitRect.Height() * 0.35f;
+				const float chestY = L.portraitRect.y0 + L.portraitRect.Height() * 0.65f;
+				const float p1X = L.cardRect.x0 + L.cardRect.Width() * 0.85f;
+				const float p1Y = L.portraitRect.y0 + 18.0f;
+				const float tagY = L.portraitRect.y1 + 40.0f;
+				BFG_CHECK(!HitTestCssMiiSpecialsBadgeByLumenCursor(inRoom, slot, faceX, faceY));
+				BFG_CHECK(!HitTestCssMiiSpecialsBadgeByLumenCursor(inRoom, slot, faceX, chestY));
+				BFG_CHECK(!HitTestCssMiiSpecialsBadgeByLumenCursor(inRoom, slot, p1X, p1Y));
+				BFG_CHECK(!HitTestCssMiiSpecialsBadgeByLumenCursor(inRoom, slot, faceX, tagY));
+			};
+
+			verifyHitTestForSlot(false, 0);
+			verifyHitTestForSlot(false, 1);
+			for (int s = 0; s < 4; ++s)
+				verifyHitTestForSlot(true, s);
+
+			// Invalid/offscreen cursor sentinels strictly miss.
+			BFG_CHECK(!HitTestCssMiiSpecialsBadgeByLumenCursor(false, 0, 0.0f, 0.0f));
+			BFG_CHECK(!HitTestCssMiiSpecialsBadgeByLumenCursor(false, 0, -1.0f, -1.0f));
+			BFG_CHECK(!HitTestCssMiiSpecialsBadgeByLumenCursor(false, 0, -10000.0f, -10000.0f));
+			BFG_CHECK(!HitTestCssMiiSpecialsBadgeByLumenCursor(false, 0, 2000.0f, 700.0f));
+			BFG_CHECK(!HitTestCssMiiSpecialsBadgeByLumenCursor(false, 0, std::numeric_limits<float>::quiet_NaN(), 650.0f));
+			BFG_CHECK(!HitTestCssMiiSpecialsBadgeByLumenCursor(false, 0, 120.0f, std::numeric_limits<float>::infinity()));
+		}
+
+		// 5. 1v1 + 4-panel layout non-overlap, row geometry, and portrait/Tag-bar anchoring invariants
+		//    across 720p, 1080p, 1440p, and letterboxed ultrawide viewports.
+		struct ViewportCase { float gx; float gy; float gw; float gh; };
+		const ViewportCase cases[] = {
+			{ 0.0f, 0.0f, 1280.0f, 720.0f },
+			{ 0.0f, 0.0f, 1920.0f, 1080.0f },
+			{ 0.0f, 0.0f, 2560.0f, 1440.0f },
+			{ 320.0f, 0.0f, 1920.0f, 1080.0f }, // 2560x1080 pillarboxed 16:9
+		};
+		for (const auto& vc : cases)
+		{
+			const float sc = vc.gh / 720.0f;
+
+			auto checkCardInvariants = [&](const CssMiiSpecialsLayout& L) {
+				// Badge strictly inside top-left corner, locked badge strictly narrower (wrench hidden).
+				BFG_CHECK(L.badgeRect.x0 > L.cardRect.x0);
+				BFG_CHECK(L.badgeRect.x1 < L.cardRect.x0 + L.cardRect.Width() * 0.34f);
+				BFG_CHECK(L.badgeRect.y0 > L.portraitRect.y0);
+				BFG_CHECK(L.badgeRect.y1 < vc.gy + 0.645f * vc.gh);
+				BFG_CHECK(L.badgeLockedRect.Width() < L.badgeRect.Width());
+				BFG_CHECK(L.badgeLockedRect.x0 == L.badgeRect.x0 && L.badgeLockedRect.y0 == L.badgeRect.y0);
+
+				// Open picker strictly clamped inside player's portrait frame (below top badge/P1, above Tag bar).
+				BFG_CHECK(L.pickerRect.x0 > L.cardRect.x0);
+				BFG_CHECK(L.pickerRect.x1 < L.cardRect.x1);
+				BFG_CHECK(L.pickerRect.y0 > L.badgeRect.y1);
+				BFG_CHECK(L.pickerRect.y0 >= vc.gy + 0.635f * vc.gh); // clears top-right P1 badge
+				BFG_CHECK(L.pickerRect.y1 < L.portraitRect.y1);       // clears bottom Tag bar divider
+				BFG_CHECK(L.portraitRect.y1 < L.cardRect.y1);         // Tag bar preserved below portrait
+
+				// All 4 rows strictly inside pickerRect, non-overlapping top-to-bottom, arrows non-overlapping
+				// with generous middle room for every retail move name (e.g. "Exploding Side Kick").
+				float prevRowY1 = L.pickerRect.y0;
+				for (size_t r = 0u; r < 4u; ++r)
+				{
+					const auto& rl = L.rows[r];
+					BFG_CHECK(rl.rowRect.x0 >= L.pickerRect.x0);
+					BFG_CHECK(rl.rowRect.x1 <= L.pickerRect.x1);
+					BFG_CHECK(rl.rowRect.y0 > prevRowY1);
+					BFG_CHECK(rl.rowRect.y1 < L.pickerRect.y1);
+					BFG_CHECK(rl.rowRect.Height() >= 28.0f * sc);
+					BFG_CHECK(rl.leftArrowRect.x0 > rl.rowRect.x0);
+					BFG_CHECK(rl.leftArrowRect.x1 < rl.rightArrowRect.x0);
+					BFG_CHECK(rl.rightArrowRect.x1 <= rl.rowRect.x1);
+					BFG_CHECK((rl.rightArrowRect.x0 - rl.leftArrowRect.x1) >= 160.0f * sc);
+					prevRowY1 = rl.rowRect.y1;
+				}
+			};
+
+			// 1v1 P1 & P2 cards strictly non-overlapping.
+			const auto p1 = ComputeCssMiiSpecialsLayout(false, 0, vc.gx, vc.gy, vc.gw, vc.gh, sc);
+			const auto p2 = ComputeCssMiiSpecialsLayout(false, 1, vc.gx, vc.gy, vc.gw, vc.gh, sc);
+			checkCardInvariants(p1);
+			checkCardInvariants(p2);
+			BFG_CHECK(p1.cardRect.x1 < p2.cardRect.x0);
+			BFG_CHECK(p1.pickerRect.x1 < p2.pickerRect.x0);
+
+			// 4-panel Room CSS cards (slots 0..3) strictly inside viewport and strictly non-overlapping.
+			float prevCardX1 = vc.gx;
+			float prevPickerX1 = vc.gx;
+			for (int s = 0; s < 4; ++s)
+			{
+				const auto L = ComputeCssMiiSpecialsLayout(true, s, vc.gx, vc.gy, vc.gw, vc.gh, sc);
+				checkCardInvariants(L);
+				BFG_CHECK(L.cardRect.x0 > prevCardX1);
+				BFG_CHECK(L.cardRect.x1 <= vc.gx + vc.gw);
+				BFG_CHECK(L.pickerRect.x0 > prevPickerX1);
+				prevCardX1 = L.cardRect.x1;
+				prevPickerX1 = L.pickerRect.x1;
+			}
+		}
+
+		std::printf("  [PASS] Suite 76: 0.3.28 Native Smash 4 CSS Mii Specials Card-Bound Picker, 36 Moves & Hit-Test\n");
 	}
 
 	static void TestV0327WeightedRandomStagePoolsAndCrossPeerDeterminism()
@@ -17750,10 +18027,13 @@ int main()
 		std::printf("[74/75] TestV0327CrossFeatureCompositionSuite...\n");
 		std::fflush(stdout);
 		TestV0327CrossFeatureCompositionSuite();
-		std::printf("[75/75] TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile...\n");
+		std::printf("[75/76] TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile...\n");
 		std::fflush(stdout);
 		TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 75 SUITES PASSED\n");
+		std::printf("[76/76] TestV0328NativeMiiCssSpecialsCardPickerAndCatalog...\n");
+		std::fflush(stdout);
+		TestV0328NativeMiiCssSpecialsCardPickerAndCatalog();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 76 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)
