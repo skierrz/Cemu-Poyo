@@ -862,11 +862,29 @@ namespace Smash4Online::Detail
 			const uint32_t entryVa = tableVa + static_cast<uint32_t>(idx) * kNameTagEntryStride;
 			if (!memory_isAddressRangeAccessible(entryVa, kNameTagKeyConfigOff + 60u))
 				return false;
-			std::memcpy(kcOut.data(), memory_getPointerFromVirtualOffset(entryVa + kNameTagKeyConfigOff), 60u);
 			DecodeSaveDataNameTagUtf16Be(entryVa, tagUtf8Out);
+			// Empty/deleted SaveData profile slot has first UTF-16BE unit == 0x0000:
+			// never treat an empty slot as a valid nametag/KeyConfig entry.
+			if (tagUtf8Out.empty())
+				return false;
+			std::memcpy(kcOut.data(), memory_getPointerFromVirtualOffset(entryVa + kNameTagKeyConfigOff), 60u);
 			return true;
 		}
 	} // namespace
+
+	bool IsSaveDataNameTagTableLoaded() noexcept
+	{
+		if (!memory_isAddressRangeAccessible(kVaNameTagTablePtr, 4u))
+			return false;
+		const uint32_t table = ReadBE32(kVaNameTagTablePtr);
+		if (table < 0x10000000u + kNameTagProfilesOff)
+			return false;
+		const uint32_t sysBuf = table - kNameTagProfilesOff;
+		if (!memory_isAddressRangeAccessible(sysBuf, 8u))
+			return false;
+		return ForGloryOnline::Hygiene::IsSaveDataSystemHeaderValid(
+			ReadBE32(sysBuf + 0x00u), ReadBE32(sysBuf + 0x04u));
+	}
 
 	bool LookupSaveDataNameTagEntry(uint8_t preferredIdx, const std::string& expectedTagUtf8,
 	                                uint8_t& resolvedIdxOut, std::array<uint8_t, 60>& kcOut, std::string& tagUtf8Out) noexcept
@@ -874,7 +892,7 @@ namespace Smash4Online::Detail
 		resolvedIdxOut = ForGloryOnline::Hygiene::kNoNameTagIdx;
 		kcOut.fill(0);
 		tagUtf8Out.clear();
-		if (!memory_isAddressRangeAccessible(kVaNameTagTablePtr, 4u))
+		if (!IsSaveDataNameTagTableLoaded())
 			return false;
 		const uint32_t table = ReadBE32(kVaNameTagTablePtr);
 		if (table < 0x10000000u)
@@ -896,7 +914,7 @@ namespace Smash4Online::Detail
 			}
 		}
 
-		// If SaveData shifted after editing/deleting tags, re-find by exact tag name.
+		// If SaveData shifted after editing/deleting tags, re-find by exact tag name first.
 		if (!expectedTagUtf8.empty())
 		{
 			for (uint8_t idx = 0u; idx < ForGloryOnline::Hygiene::kNoNameTagIdx; ++idx)
@@ -911,6 +929,26 @@ namespace Smash4Online::Detail
 					kcOut = candKc;
 					tagUtf8Out = std::move(candTag);
 					return true;
+				}
+			}
+
+			// Fallback: trimmed-sanitized match handles rare retail SaveData tags with
+			// leading/trailing spaces without breaking exact-match precedence.
+			const std::string expectedClean = Smash4Persistence::SanitizeTagUtf8(expectedTagUtf8);
+			if (!expectedClean.empty())
+			{
+				for (uint8_t idx = 0u; idx < ForGloryOnline::Hygiene::kNoNameTagIdx; ++idx)
+				{
+					std::array<uint8_t, 60> candKc{};
+					std::string candTag;
+					if (ReadSaveDataNameTagAtIndex(table, idx, candKc, candTag) &&
+					    Smash4Persistence::SanitizeTagUtf8(candTag) == expectedClean)
+					{
+						resolvedIdxOut = idx;
+						kcOut = candKc;
+						tagUtf8Out = std::move(candTag);
+						return true;
+					}
 				}
 			}
 		}

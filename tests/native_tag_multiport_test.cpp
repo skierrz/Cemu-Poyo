@@ -576,12 +576,57 @@ namespace
 			NTMP_CHECK(loaded.EffectiveInitialTag().empty());
 		}
 
-		// 10-UTF-16-unit clamping + ASCII control stripping.
+		// 10-UTF-16-unit clamping + ASCII control/BiDi/surrogate/overlong stripping + whitespace trim.
 		{
 			NTMP_CHECK(Smash4Persistence::UpdateLastTagSelection(dirStr, uid, "AB\x01\x02" "CDEFGHIJKLMNO"));
 			Smash4Persistence::SavedTagSelection loaded{};
 			NTMP_CHECK(Smash4Persistence::LoadTagSelection(dirStr, uid, loaded));
 			NTMP_CHECK(loaded.lastTag == "ABCDEFGHIJ");
+
+			// Reject overlong NUL (C0 80), UTF-16 surrogate (ED A0 80), BiDi override (U+202E),
+			// BOM (U+FEFF), 4-byte emoji, and trim leading/trailing spaces (lockstep with TS/libs).
+			NTMP_CHECK(Smash4Persistence::UpdateLastTagSelection(
+				dirStr, uid, " \xEF\xBB\xBF\xE2\x80\xAE" "FOO" "\xC0\x80\xED\xA0\x80\xF0\x9F\x98\x80" "BAR\x7F "));
+			Smash4Persistence::SavedTagSelection cleanLoaded{};
+			NTMP_CHECK(Smash4Persistence::LoadTagSelection(dirStr, uid, cleanLoaded));
+			NTMP_CHECK(cleanLoaded.lastTag == "FOOBAR");
+		}
+
+		// Legacy root <onlineDir>/last-tag.json fallback for empty/local UID (isolated from named UIDs).
+		{
+			const auto rootFallbackDir = tmpRoot / "root_fallback_case";
+			std::filesystem::create_directories(rootFallbackDir, ec);
+			std::ofstream ofs(rootFallbackDir / "last-tag.json", std::ios::binary | std::ios::trunc);
+			ofs << R"({"tag":"ROOT_LOCAL"})";
+			ofs.close();
+
+			Smash4Persistence::SavedTagSelection localSel{};
+			NTMP_CHECK(Smash4Persistence::LoadTagSelection(rootFallbackDir.string(), "", localSel));
+			NTMP_CHECK(localSel.EffectiveInitialTag() == "ROOT_LOCAL");
+
+			Smash4Persistence::SavedTagSelection otherSel{};
+			NTMP_CHECK(!Smash4Persistence::LoadTagSelection(rootFallbackDir.string(), "acct_b", otherSel));
+
+			// Explicit clear on empty UID writes <onlineDir>/local/tag-selection.json and MUST NOT resurrect ROOT_LOCAL.
+			NTMP_CHECK(Smash4Persistence::UpdateLastTagSelection(rootFallbackDir.string(), "", ""));
+			Smash4Persistence::SavedTagSelection afterClear{};
+			NTMP_CHECK(Smash4Persistence::LoadTagSelection(rootFallbackDir.string(), "", afterClear));
+			NTMP_CHECK(afterClear.EffectiveInitialTag().empty());
+		}
+
+		// Corrupt primary tag-selection.json fails closed cleanly (MUST NOT resurrect stale last-tag.json).
+		{
+			const auto corruptDir = tmpRoot / "corrupt_case";
+			const auto uidDir = corruptDir / "usr_corrupt";
+			std::filesystem::create_directories(uidDir, ec);
+			{
+				std::ofstream leg(uidDir / "last-tag.json", std::ios::binary | std::ios::trunc);
+				leg << R"({"tag":"STALE"})";
+				std::ofstream bad(uidDir / "tag-selection.json", std::ios::binary | std::ios::trunc);
+				bad << "{corrupt";
+			}
+			Smash4Persistence::SavedTagSelection sel{};
+			NTMP_CHECK(!Smash4Persistence::LoadTagSelection(corruptDir.string(), "usr_corrupt", sel));
 		}
 
 		// Clearing a persisted tag to "" ("No Name") while logged out (uid == "") MUST NOT be skipped!
@@ -610,8 +655,26 @@ namespace
 			NTMP_CHECK(!dedup.ShouldSkip("", emptyUid));
 		}
 
-		// Controls dirty signal file creation for launcher/cloud sync.
+		// Controls dirty signal file creation + rapid atomic overwrite stress (zero .tmp.* leaks).
 		{
+			const std::string cjkTag = "\xE3\x82\xB9\xE3\x83\x9E\xE3\x83\x96\xE3\x83\xA9";
+			for (int r = 0; r < 15; ++r)
+			{
+				const std::string val = (r % 2 == 0) ? cjkTag : ("TAG_" + std::to_string(r));
+				NTMP_CHECK(Smash4Persistence::UpdateLastTagSelection(dirStr, uid, val));
+			}
+			Smash4Persistence::SavedTagSelection cjkLoaded{};
+			NTMP_CHECK(Smash4Persistence::LoadTagSelection(dirStr, uid, cjkLoaded));
+			NTMP_CHECK(cjkLoaded.lastTag == cjkTag);
+
+			size_t tmpLeftovers = 0u;
+			for (const auto& entry : std::filesystem::directory_iterator(tmpRoot / uid))
+			{
+				if (entry.path().filename().string().find(".tmp.") != std::string::npos)
+					++tmpLeftovers;
+			}
+			NTMP_CHECK(tmpLeftovers == 0u);
+
 			NTMP_CHECK(Smash4Persistence::TouchControlsDirtySignal(dirStr, uid));
 			const auto sigPath = tmpRoot / uid / "controls-dirty.signal";
 			NTMP_CHECK(std::filesystem::is_regular_file(sigPath, ec) && !ec);
@@ -619,6 +682,148 @@ namespace
 		}
 
 		std::filesystem::remove_all(tmpRoot, ec);
+	}
+
+	// 7d. SaveData readiness gate, Offline/Training appState+0xDBC[0] boot seed, async account reload,
+	//     and live Options > Controls / Names reconciliation (edit, index shift, rename, delete).
+	void TestBootReadinessAccountReloadAndSaveDataReconcile()
+	{
+		using namespace ForGloryOnline::Hygiene;
+
+		// A. Boot SaveData header readiness gate: zeroed sys_buf before FSReadFile MUST NOT pass!
+		NTMP_CHECK(!IsSaveDataSystemHeaderValid(0u, 0u));
+		NTMP_CHECK(!IsSaveDataSystemHeaderValid(kSystemDataHeaderSizeV304, 0u));
+		NTMP_CHECK(!IsSaveDataSystemHeaderValid(0u, kSystemDataFormatVersionV304));
+		NTMP_CHECK(IsSaveDataSystemHeaderValid(kSystemDataHeaderSizeV304, kSystemDataFormatVersionV304));
+
+		// B. Offline Smash & Training Mode appState+0xDBC[0] boot seed gate (multi-port safe).
+		{
+			// Before InitAppStateAll: slot 0 == 0 (not 0x78) -> wait!
+			std::array<uint8_t, 8> uninitDbc{};
+			NTMP_CHECK(!ShouldSeedOfflineAppDbcSlot0(false, false, false, 5u, uninitDbc));
+
+			// After InitAppStateAll: all 8 slots == 0x78 -> seed slot 0 cleanly!
+			std::array<uint8_t, 8> freshDbc{};
+			freshDbc.fill(kNoNameTagIdx);
+			NTMP_CHECK(ShouldSeedOfflineAppDbcSlot0(false, false, false, 5u, freshDbc));
+			// Respect explicit user "No Name" clear, testOverride, and onlineCssSession.
+			NTMP_CHECK(!ShouldSeedOfflineAppDbcSlot0(false, false, true, 5u, freshDbc));
+			NTMP_CHECK(!ShouldSeedOfflineAppDbcSlot0(false, true, false, 5u, freshDbc));
+			NTMP_CHECK(!ShouldSeedOfflineAppDbcSlot0(true, false, false, 5u, freshDbc));
+			// Multi-port invariant: NEVER steal a tag already held by Offline P2-P8 (slots 1..7)!
+			for (size_t s = 1u; s < 8u; ++s)
+			{
+				std::array<uint8_t, 8> multiDbc = freshDbc;
+				multiDbc[s] = 5u;
+				NTMP_CHECK(!ShouldSeedOfflineAppDbcSlot0(false, false, false, 5u, multiDbc));
+				// Another non-colliding tag (slot 6) IS still allowed on slot 0 while P2-P8 keep slot 5!
+				NTMP_CHECK(ShouldSeedOfflineAppDbcSlot0(false, false, false, 6u, multiDbc));
+			}
+		}
+
+		// C. Async account UID transition (""/"local" -> logged-in account) vs explicit user CSS pick.
+		{
+			// Cold boot: empty state, disk has "CLARK" -> SeedNewBootTag.
+			NTMP_CHECK(EvaluateAccountTagReloadDecision(false, false, false, kNoNameTagIdx, true, true, true) ==
+			           AccountTagReloadAction::SeedNewBootTag);
+			// Pre-login "local" seeded "LOCAL" (idx=2); async login loads account's "CLARK" -> SeedNewBootTag!
+			NTMP_CHECK(EvaluateAccountTagReloadDecision(false, false, true, 2u, false, true, true) ==
+			           AccountTagReloadAction::SeedNewBootTag);
+			// Pre-login "local" seeded "LOCAL"; async login account has mode=None / empty -> ClearPreLoginBootSeed!
+			NTMP_CHECK(EvaluateAccountTagReloadDecision(false, false, true, 2u, false, true, false) ==
+			           AccountTagReloadAction::ClearPreLoginBootSeed);
+			// User ALREADY explicitly picked a tag on CSS before async login finished -> KeepCurrent!
+			NTMP_CHECK(EvaluateAccountTagReloadDecision(false, true, false, 9u, false, true, true) ==
+			           AccountTagReloadAction::KeepCurrent);
+			NTMP_CHECK(EvaluateAccountTagReloadDecision(false, true, false, kNoNameTagIdx, true, true, true) ==
+			           AccountTagReloadAction::KeepCurrent);
+		}
+
+		// D. Live Options > Controls / Names reconciliation (controls edit, CJK/ASCII index shift, rename, delete).
+		{
+			struct FakeSlot {
+				std::string name;
+				std::array<uint8_t, 60> kc{};
+			};
+			std::array<FakeSlot, 120> table{};
+			std::array<uint8_t, 60> kcOld{};
+			kcOld.fill(0x01u);
+			std::array<uint8_t, 60> kcEdited{};
+			kcEdited.fill(0x09u);
+			std::array<uint8_t, 60> kcStranger{};
+			kcStranger.fill(0x07u);
+
+			auto lookupByIdxAndName = [&](uint8_t prefIdx, const std::string& expName, uint8_t& outIdx,
+			                              std::array<uint8_t, 60>& outKc, std::string& outName) noexcept -> bool {
+				if (prefIdx < kNoNameTagIdx && !table[prefIdx].name.empty() &&
+				    (expName.empty() || table[prefIdx].name == expName))
+				{
+					outIdx = prefIdx;
+					outKc = table[prefIdx].kc;
+					outName = table[prefIdx].name;
+					return true;
+				}
+				if (!expName.empty())
+				{
+					for (uint8_t i = 0u; i < kNoNameTagIdx; ++i)
+					{
+						if (!table[i].name.empty() && table[i].name == expName)
+						{
+							outIdx = i;
+							outKc = table[i].kc;
+							outName = table[i].name;
+							return true;
+						}
+					}
+				}
+				return false;
+			};
+			auto lookupByIdxOnly = [&](uint8_t idxOnly, uint8_t& outIdx,
+			                           std::array<uint8_t, 60>& outKc, std::string& outName) noexcept -> bool {
+				return lookupByIdxAndName(idxOnly, std::string{}, outIdx, outKc, outName);
+			};
+
+			// D1. Controls edited in Options > Controls: KeyConfig refreshes from live RAM!
+			const std::string cjkName = "\xE3\x82\xB9\xE3\x83\x9E\xE3\x83\x96\xE3\x83\xA9";
+			table[5] = { cjkName, kcEdited };
+			RememberedNameTagState rem{};
+			rem.idx = 5u;
+			rem.hasKeyConfig = true;
+			rem.keyConfig = kcOld;
+			rem.nameTag = cjkName;
+			bool persistRenamed = false;
+			uint8_t updatedDbc0 = kUnchangedAppDbcSlot;
+			NTMP_CHECK(ReconcileRememberedTagAfterSaveDataEdit(
+				rem, 5u, lookupByIdxAndName, lookupByIdxOnly, persistRenamed, updatedDbc0));
+			NTMP_CHECK(rem.idx == 5u && rem.nameTag == cjkName && rem.keyConfig == kcEdited);
+			NTMP_CHECK(!persistRenamed);
+			NTMP_CHECK(updatedDbc0 == kUnchangedAppDbcSlot);
+
+			// D2. Earlier tag deleted -> CJK tag shifted from index 5 to index 3!
+			table[5] = { "OTHER", kcStranger };
+			table[3] = { cjkName, kcEdited };
+			NTMP_CHECK(ReconcileRememberedTagAfterSaveDataEdit(
+				rem, 5u, lookupByIdxAndName, lookupByIdxOnly, persistRenamed, updatedDbc0));
+			NTMP_CHECK(rem.idx == 3u && rem.nameTag == cjkName && rem.keyConfig == kcEdited);
+			NTMP_CHECK(!persistRenamed);
+			NTMP_CHECK(updatedDbc0 == 3u);
+
+			// D3. Active tag renamed in place ("スマブラ" -> "Éclair") while retail kept appState+0xDBC[0] == 3!
+			table[3] = { "\xC3\x89" "clair", kcOld };
+			NTMP_CHECK(ReconcileRememberedTagAfterSaveDataEdit(
+				rem, 3u, lookupByIdxAndName, lookupByIdxOnly, persistRenamed, updatedDbc0));
+			NTMP_CHECK(rem.idx == 3u && rem.nameTag == "\xC3\x89" "clair" && rem.keyConfig == kcOld);
+			NTMP_CHECK(persistRenamed);
+			NTMP_CHECK(updatedDbc0 == kUnchangedAppDbcSlot);
+
+			// D4. Active tag deleted in Options > Names (retail 0x0302141C cleared appState+0xDBC[0] = 0x78)
+			//     even when a stranger's tag "BOB" shifted into old slot 3! MUST fall back to "No Name"!
+			table[3] = { "BOB", kcStranger };
+			NTMP_CHECK(ReconcileRememberedTagAfterSaveDataEdit(
+				rem, kNoNameTagIdx, lookupByIdxAndName, lookupByIdxOnly, persistRenamed, updatedDbc0));
+			NTMP_CHECK(rem.idx == kNoNameTagIdx && !rem.hasKeyConfig && rem.nameTag.empty());
+			NTMP_CHECK(!persistRenamed);
+		}
 	}
 
 	// 8. Randomized 500-round state-machine property test for OnlinePersistentTagOverlay
@@ -730,6 +935,7 @@ int main()
 	TestOfflineInputDelayEightGcSevenKpad();
 	TestNonDestructivePerSlotTagPersistence();
 	TestCrossBootTagPersistenceAndBootLookup();
+	TestBootReadinessAccountReloadAndSaveDataReconcile();
 	TestPersistentTagOverlayPropertyRounds();
 
 	if (g_failures != 0)

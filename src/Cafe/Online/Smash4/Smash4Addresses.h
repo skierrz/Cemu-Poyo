@@ -559,6 +559,9 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaMatchResultPlayers = 0x10475A40u;
 	constexpr uint32_t kMatchResultPlayerStride = 0x24CCu;
 	constexpr uint32_t kVaNameTagTablePtr = 0x1048EC94u; // sub_03008BD8(0x104D162C) -> 120 x 0x4100 NameTag SaveData entries
+	constexpr uint32_t kNameTagProfilesOff = 0x027388u;  // offset of 120-entry profile table inside system_data.bin
+	constexpr uint32_t kSystemDataHeaderSize = 0x00284030u;
+	constexpr uint32_t kSystemDataFormatVersion = 0x00010015u;
 	constexpr uint32_t kNameTagEntryStride = 0x4100u;
 	constexpr uint32_t kNameTagKeyConfigOff = 0x40B8u;   // sub_030C8CFC -> 60-byte KeyConfig
 	constexpr uint32_t kBtnLrasMask = 0x8038u; // A (0x8000) | L (0x0020) | R (0x0010) | PLUS/START (0x0008)
