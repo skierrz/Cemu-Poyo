@@ -387,6 +387,12 @@ namespace OnlinePlugin
 			p->OnRollbackMatchEnd();
 	}
 
+	void OnRollbackBaseSnapshotRestored()
+	{
+		if (auto* p = g_active.load(std::memory_order_acquire))
+			p->OnRollbackBaseSnapshotRestored();
+	}
+
 	void OnBeforeRollbackRestore(int32_t targetFrame)
 	{
 		if (auto* p = g_active.load(std::memory_order_acquire))
@@ -422,6 +428,12 @@ namespace OnlinePlugin
 	{
 		if (auto* p = g_active.load(std::memory_order_acquire))
 			p->CollectRollbackExcludedAudioThreads(threadGuestVasOut);
+	}
+
+	size_t CopyRollbackExcludedAudioRawSpans(std::pair<uint32_t, uint32_t>* outSpans, size_t maxSpans)
+	{
+		auto* p = g_active.load(std::memory_order_acquire);
+		return p ? p->CopyRollbackExcludedAudioRawSpans(outSpans, maxSpans) : 0u;
 	}
 
 	HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,

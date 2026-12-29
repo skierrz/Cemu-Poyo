@@ -388,6 +388,7 @@ namespace Smash4AudioRollback
 			const uint32_t arg5 = ctx.gpr[5];
 			const uint32_t arg6 = ctx.gpr[6];
 
+			uint32_t prevObj = 0u;
 			if (g_core.IsActiveFast() && g_internalDepth.Depth(curThreadVa) == 0 &&
 			    bgmStreamVa != 0u &&
 			    static_cast<uint64_t>(bgmStreamVa) + V304::kAppBgmStreamStructSize <= UINT32_MAX &&
@@ -411,13 +412,28 @@ namespace Smash4AudioRollback
 						ctx, V304::kNuscHandleBindVa, bgmStreamVa + V304::kAppBgmStreamHandleOff, matchedObj);
 					return PoyoBridge::GuestHookAction::Return;
 				}
+				const uint32_t handleVa = bgmStreamVa + V304::kAppBgmStreamHandleOff;
+				if (memory_isAddressRangeAccessible(handleVa, 12u) &&
+				    ReadBe32(memory_base, handleVa + 8u) == V304::kNusHandleMagic)
+				{
+					prevObj = ReadBe32(memory_base, handleVa + 0u);
+				}
+				std::vector<uint32_t> orphanStops;
+				uint32_t orphanSessionGen = 0u;
+				g_core.PrepareBgmStreamPlayReplace(
+					memory_base, &MemValidCb, nullptr, bgmStreamVa, curThreadVa, orphanStops, orphanSessionGen);
+				if (!orphanStops.empty())
+				{
+					InvokeGuestStops(ctx, orphanStops, orphanSessionGen);
+					g_core.ReleaseStoppedPins(memory_base, &MemValidCb, nullptr, orphanStops);
+				}
 			}
 
 			g_bgmDepth.Enter(curThreadVa);
 			PoyoBridge::CallOriginal(ctx);
 			g_bgmDepth.Leave(curThreadVa);
 			g_core.OnBgmStreamPlayAfterOrig(
-				memory_base, &MemValidCb, nullptr, bgmStreamVa, arg4, arg5, arg6, curThreadVa);
+				memory_base, &MemValidCb, nullptr, bgmStreamVa, arg4, arg5, arg6, curThreadVa, prevObj);
 			return PoyoBridge::GuestHookAction::Return;
 		}
 	} // namespace
@@ -465,6 +481,8 @@ namespace Smash4AudioRollback
 
 		g_hooksRegistered = true;
 		g_core.SetHooksVerified(true);
+		if (memory_base)
+			g_core.ObserveBgmPlayerSingleton(memory_base, &MemValidCb, nullptr);
 		cemuLog_log(LogType::Force, "[Smash4AudioRb] Verified & armed {}/{} USA v304 NUSound2 rollback-free audio hooks (env={})",
 			V304::kAudioHookCount, V304::kAudioHookCount, IsRollbackFreeAudioEnvEnabled() ? "on" : "off");
 	}
@@ -572,6 +590,14 @@ namespace Smash4AudioRollback
 		Smash4Online::Detail::EmitVulkanShaderMatchSummaryOnce();
 	}
 
+	void OnBaseSnapshotRestored() noexcept
+	{
+		g_core.OnBaseSnapshotRestored();
+		g_bgmDepth.Clear();
+		g_internalDepth.Clear();
+		g_bankUnloadDepth.Clear();
+	}
+
 	bool GetLastMatchTelemetry(AudioMatchTelemetry& out) noexcept
 	{
 		std::lock_guard lk(g_lastTelemetryMtx);
@@ -650,5 +676,10 @@ namespace Smash4AudioRollback
 	void CollectExcludedThreads(std::vector<uint32_t>& threadGuestVasOut)
 	{
 		g_core.CollectExcludedThreads(threadGuestVasOut);
+	}
+
+	size_t CopyExcludedRawSpans(std::pair<uint32_t, uint32_t>* outSpans, size_t maxSpans) noexcept
+	{
+		return g_core.CopyExcludedRawSpans(outSpans, maxSpans);
 	}
 } // namespace Smash4AudioRollback

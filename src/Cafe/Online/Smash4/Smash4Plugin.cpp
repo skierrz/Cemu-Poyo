@@ -963,6 +963,11 @@ namespace Smash4Online
 				Smash4Online::Detail::EmitPostMatchTelemetryOnce(/*preMatchTimedOut=*/false);
 			}
 
+			void OnRollbackBaseSnapshotRestored() override
+			{
+				Smash4AudioRollback::OnBaseSnapshotRestored();
+			}
+
 			void OnBeforeRollbackRestore(int32_t targetFrame) override
 			{
 				if (IsRollbackFreeAudioActive())
@@ -995,6 +1000,11 @@ namespace Smash4Online
 			void CollectRollbackExcludedAudioThreads(std::vector<uint32_t>& threadGuestVasOut) const override
 			{
 				Smash4AudioRollback::CollectExcludedThreads(threadGuestVasOut);
+			}
+
+			size_t CopyRollbackExcludedAudioRawSpans(std::pair<uint32_t, uint32_t>* outSpans, size_t maxSpans) const override
+			{
+				return Smash4AudioRollback::CopyExcludedRawSpans(outSpans, maxSpans);
 			}
 
 			OnlinePlugin::HarnessResult HandleHarnessCommand(

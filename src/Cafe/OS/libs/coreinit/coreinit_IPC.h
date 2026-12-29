@@ -10,6 +10,7 @@
 #include <vector>
 
 #ifndef COREINIT_IPC_QUIESCE_ONLY
+#include <span>
 #include "Cafe/IOSU/iosu_ipc_common.h"
 #include "Cafe/IOSU/iosu_types_common.h"
 #endif
@@ -60,14 +61,188 @@ namespace coreinit
 		bool quiesced = true;
 		uint64_t newEpoch = 1;
 		uint32_t remainingInFlight = 0;
+		uint32_t remainingExcludedAudio = 0;
 		uint32_t remainingDeliveries = 0;
 		double waitedMs = 0.0;
 	};
+
+	struct ExcludedAudioRange
+	{
+		uint32_t begin = 0;
+		uint32_t end = 0;
+	};
+
+	struct FsaAudioIpcValidationParams
+	{
+		struct BufferRange
+		{
+			uint32_t va = 0;
+			uint32_t size = 0;
+		};
+
+		uint32_t fsClientVa = 0;
+		uint32_t fsClientSize = 0;
+		uint32_t fsCmdBlockVa = 0;
+		uint32_t fsCmdBlockSize = 0;
+		uint32_t ioMsgQueueVa = 0;
+		uint32_t ioMsgQueueSize = 0;
+		uint32_t ioMsgArrayVa = 0;
+		uint32_t ioMsgArraySize = 0;
+		std::array<BufferRange, 4> buffers{};
+		uint32_t bufferCount = 0;
+		bool hasValidTransferBuffer = false;
+	};
+
+	// Returns true iff [va, va + max(size, 1)) lies strictly inside one excluded audio RAM span
+	// with zero uint32 overflow. Rejects va == 0 (NULL dest) and any tracked RAM range
+	// (such as coreinit _tempFSSpace in g_coreinitStaticData).
+	inline bool IsRangeStrictlyInExcludedAudioRam(uint32_t va,
+	                                              uint32_t size,
+	                                              const ExcludedAudioRange* spans,
+	                                              size_t spanCount) noexcept
+	{
+		if (va == 0u || !spans || spanCount == 0u)
+			return false;
+		const uint64_t effectiveSize = (size > 0u) ? static_cast<uint64_t>(size) : 1ULL;
+		const uint64_t end64 = static_cast<uint64_t>(va) + effectiveSize;
+		if (end64 > 0x100000000ULL)
+			return false;
+		for (size_t i = 0u; i < spanCount; ++i)
+		{
+			if (spans[i].end > spans[i].begin &&
+			    static_cast<uint64_t>(va) >= static_cast<uint64_t>(spans[i].begin) &&
+			    end64 <= static_cast<uint64_t>(spans[i].end))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// Strictly validates that an async /dev/fsa request touches ONLY excluded audio RAM:
+	// FSClient_t, FSCmdBlock_t, optional ioMsgQueue (+ msgArray), and every I/O buffer
+	// (including ioctlvVec[1] read destination, rejecting dest == NULL / _tempFSSpace).
+	inline bool ValidateExcludedAudioFsaRequest(const FsaAudioIpcValidationParams& params,
+	                                            const ExcludedAudioRange* spans,
+	                                            size_t spanCount) noexcept
+	{
+		if (!params.hasValidTransferBuffer || params.bufferCount == 0u || params.bufferCount > params.buffers.size())
+			return false;
+		if (params.fsClientSize == 0u ||
+		    !IsRangeStrictlyInExcludedAudioRam(params.fsClientVa, params.fsClientSize, spans, spanCount))
+			return false;
+		if (params.fsCmdBlockSize == 0u ||
+		    !IsRangeStrictlyInExcludedAudioRam(params.fsCmdBlockVa, params.fsCmdBlockSize, spans, spanCount))
+			return false;
+		if (params.ioMsgQueueVa != 0u)
+		{
+			if (params.ioMsgQueueSize == 0u ||
+			    !IsRangeStrictlyInExcludedAudioRam(params.ioMsgQueueVa, params.ioMsgQueueSize, spans, spanCount))
+				return false;
+			if (params.ioMsgArrayVa != 0u &&
+			    !IsRangeStrictlyInExcludedAudioRam(params.ioMsgArrayVa, params.ioMsgArraySize, spans, spanCount))
+				return false;
+		}
+		for (uint32_t i = 0u; i < params.bufferCount; ++i)
+		{
+			if (!IsRangeStrictlyInExcludedAudioRam(params.buffers[i].va, params.buffers[i].size, spans, spanCount))
+				return false;
+		}
+		return true;
+	}
+
+	struct IpcCallbackMsg
+	{
+		uint32_t message = 0;
+		uint32_t data0 = 0;
+		uint32_t data1 = 0;
+		uint32_t data2 = 0;
+	};
+
+	struct SavedExcludedAudioIpcCallback
+	{
+		uint32_t coreIndex = 0;
+		uint32_t message = 0;
+		uint32_t data0 = 0;
+		uint32_t data1 = 0;
+		uint32_t data2 = 0;
+	};
+
+	inline bool IsExcludedAudioIpcCallbackMsg(const IpcCallbackMsg& m,
+	                                          const ExcludedAudioRange* excludedRam,
+	                                          size_t excludedRamCount) noexcept
+	{
+		return m.data2 == 1u && m.message != 0u &&
+		       IsRangeStrictlyInExcludedAudioRam(m.data1, 1u, excludedRam, excludedRamCount);
+	}
+
+	struct ReconcileAudioQueueResult
+	{
+		uint32_t strippedStaleAudio = 0;
+		uint32_t keptNonAudio = 0;
+		uint32_t insertedLiveAudio = 0;
+		uint32_t spilledToOverflow = 0;
+	};
+
+	// Exact reconciliation of a per-core IPC callback ring buffer after g_cow.Restore():
+	// 1) Strips ALL excluded-audio callbacks from rewound ring buffer while preserving every
+	//    non-audio entry in exact FIFO order (prevents already-delivered M1 captured in S100
+	//    from resurrecting and underflowing FSClient::numCommandsInFlight 0 -> 0xFFFFFFFF).
+	// 2) Re-inserts ONLY the pre-restore live excluded-audio callbacks in exact FIFO order.
+	// 3) Spills any entries beyond capacity into outOverflow instead of silently dropping them.
+	inline ReconcileAudioQueueResult ReconcileIpcCallbackRingBuffer(
+		IpcCallbackMsg* ring,
+		uint32_t capacity,
+		uint32_t& firstIndex,
+		uint32_t& usedCount,
+		const ExcludedAudioRange* excludedRam,
+		size_t excludedRamCount,
+		const IpcCallbackMsg* liveAudioCallbacks,
+		size_t liveAudioCount,
+		std::vector<IpcCallbackMsg>& outOverflow)
+	{
+		ReconcileAudioQueueResult res{};
+		if (!ring || capacity == 0u || usedCount > capacity)
+			return res;
+
+		std::vector<IpcCallbackMsg> keptNonAudio;
+		keptNonAudio.reserve(usedCount);
+		for (uint32_t i = 0u; i < usedCount; ++i)
+		{
+			const IpcCallbackMsg& m = ring[(firstIndex + i) % capacity];
+			if (IsExcludedAudioIpcCallbackMsg(m, excludedRam, excludedRamCount))
+				++res.strippedStaleAudio;
+			else
+				keptNonAudio.push_back(m);
+		}
+
+		res.keptNonAudio = static_cast<uint32_t>(keptNonAudio.size());
+		firstIndex = 0u;
+		usedCount = 0u;
+		for (const auto& m : keptNonAudio)
+			ring[usedCount++] = m;
+
+		for (size_t i = 0u; i < liveAudioCount; ++i)
+		{
+			if (usedCount < capacity)
+			{
+				ring[usedCount++] = liveAudioCallbacks[i];
+				++res.insertedLiveAudio;
+			}
+			else
+			{
+				outOverflow.push_back(liveAudioCallbacks[i]);
+				++res.spilledToOverflow;
+			}
+		}
+		return res;
+	}
 
 	struct IPCQuiesceStats
 	{
 		uint64_t snapshotEpoch = 1;
 		uint32_t inFlightQuiesceable = 0;
+		uint32_t inFlightExcludedAudio = 0;
 		uint32_t inFlightListeners = 0;
 		uint32_t activeReplyDeliveries = 0;
 		uint64_t droppedStaleResponses = 0;
@@ -93,6 +268,8 @@ namespace coreinit
 			m_snapshotEpoch = 1;
 			m_nextReqId = 1;
 			m_inFlightQuiesceable = 0;
+			m_inFlightExcludedAudio = 0;
+			m_activeEpochExcludedAudio = 0;
 			m_inFlightListeners = 0;
 			m_activeReplyDeliveries = 0;
 			m_ramSnapshotBarrierDepth = 0;
@@ -119,21 +296,37 @@ namespace coreinit
 			});
 		}
 
-		IPCRequestToken OnSubmit(uint32_t coreIndex, size_t slotIndex, bool isLongLivedListener)
+		IPCRequestToken OnSubmit(uint32_t coreIndex, size_t slotIndex, bool isLongLivedListener, bool isExcludedAudio = false)
 		{
 			if (coreIndex >= IPC_QUIESCE_CORE_COUNT || slotIndex >= IPC_QUIESCE_NUM_SLOTS)
 				return IPCRequestToken{};
+			const bool excludedAudio = !isLongLivedListener && isExcludedAudio;
 			std::lock_guard lock(m_mtx);
 			SlotState& slot = m_slots[coreIndex][slotIndex];
+			if (slot.activeEpoch == m_snapshotEpoch && slot.activeReqId != 0 &&
+			    slot.activeIsExcludedAudio && m_activeEpochExcludedAudio > 0)
+			{
+				--m_activeEpochExcludedAudio;
+			}
 			const IPCRequestToken tok{ m_snapshotEpoch, m_nextReqId++ };
-			slot.inFlight.push_back(InFlightRequest{ tok.epoch, tok.reqId, isLongLivedListener });
+			slot.inFlight.push_back(InFlightRequest{ tok.epoch, tok.reqId, isLongLivedListener, excludedAudio });
 			slot.activeEpoch = tok.epoch;
 			slot.activeReqId = tok.reqId;
 			slot.activeIsListener = isLongLivedListener;
+			slot.activeIsExcludedAudio = excludedAudio;
 			if (isLongLivedListener)
+			{
 				++m_inFlightListeners;
+			}
+			else if (excludedAudio)
+			{
+				++m_inFlightExcludedAudio;
+				++m_activeEpochExcludedAudio;
+			}
 			else
+			{
 				++m_inFlightQuiesceable;
+			}
 			return tok;
 		}
 
@@ -201,11 +394,17 @@ namespace coreinit
 					continue;
 				}
 				const bool wasListener = it->isListener;
+				const bool wasExcludedAudio = it->isExcludedAudio;
 				slot.inFlight.erase(it);
 				if (wasListener)
 				{
 					if (m_inFlightListeners > 0)
 						--m_inFlightListeners;
+				}
+				else if (wasExcludedAudio)
+				{
+					if (m_inFlightExcludedAudio > 0)
+						--m_inFlightExcludedAudio;
 				}
 				else
 				{
@@ -213,14 +412,17 @@ namespace coreinit
 						--m_inFlightQuiesceable;
 				}
 
-				const bool isLive = (tok.epoch == m_snapshotEpoch &&
-				                     slot.activeEpoch == tok.epoch &&
-				                     slot.activeReqId == tok.reqId);
-				if (isLive)
+				const bool isSameEpochLive = (tok.epoch == m_snapshotEpoch &&
+				                              slot.activeEpoch == tok.epoch &&
+				                              slot.activeReqId == tok.reqId);
+				if (isSameEpochLive)
 				{
+					if (slot.activeIsExcludedAudio && m_activeEpochExcludedAudio > 0)
+						--m_activeEpochExcludedAudio;
 					slot.activeEpoch = 0;
 					slot.activeReqId = 0;
 					slot.activeIsListener = false;
+					slot.activeIsExcludedAudio = false;
 					outLiveResponseIndices[outNumLive++] = i;
 				}
 				else
@@ -234,7 +436,7 @@ namespace coreinit
 			{
 				++m_activeReplyDeliveries;
 			}
-			else if (m_inFlightQuiesceable == 0 && m_activeReplyDeliveries == 0)
+			else if (m_inFlightQuiesceable == 0 || m_inFlightExcludedAudio == 0 || m_activeEpochExcludedAudio == 0)
 			{
 				m_cv.notify_all();
 			}
@@ -293,18 +495,28 @@ namespace coreinit
 				const bool hasActive = (slot.activeEpoch == m_snapshotEpoch && slot.activeReqId != 0);
 				if (staleNonListenerIt != slot.inFlight.end())
 				{
+					const bool wasExcludedAudio = staleNonListenerIt->isExcludedAudio;
 					slot.inFlight.erase(staleNonListenerIt);
-					if (m_inFlightQuiesceable > 0)
+					if (wasExcludedAudio)
+					{
+						if (m_inFlightExcludedAudio > 0)
+							--m_inFlightExcludedAudio;
+					}
+					else if (m_inFlightQuiesceable > 0)
+					{
 						--m_inFlightQuiesceable;
+					}
 					++m_droppedStaleResponses;
 					++outDroppedStale;
 				}
 				else if (hasActive && !(slot.activeIsListener && staleListenerIt != slot.inFlight.end()))
 				{
+					bool wasExcludedAudio = false;
 					for (auto cur = slot.inFlight.begin(); cur != slot.inFlight.end(); ++cur)
 					{
 						if (cur->epoch == slot.activeEpoch && cur->reqId == slot.activeReqId)
 						{
+							wasExcludedAudio = cur->isExcludedAudio;
 							slot.inFlight.erase(cur);
 							break;
 						}
@@ -314,14 +526,22 @@ namespace coreinit
 						if (m_inFlightListeners > 0)
 							--m_inFlightListeners;
 					}
+					else if (wasExcludedAudio)
+					{
+						if (m_inFlightExcludedAudio > 0)
+							--m_inFlightExcludedAudio;
+					}
 					else
 					{
 						if (m_inFlightQuiesceable > 0)
 							--m_inFlightQuiesceable;
 					}
+					if (slot.activeIsExcludedAudio && m_activeEpochExcludedAudio > 0)
+						--m_activeEpochExcludedAudio;
 					slot.activeEpoch = 0;
 					slot.activeReqId = 0;
 					slot.activeIsListener = false;
+					slot.activeIsExcludedAudio = false;
 					outLiveResponseIndices[outNumLive++] = i;
 				}
 				else if (staleListenerIt != slot.inFlight.end())
@@ -344,7 +564,7 @@ namespace coreinit
 			{
 				++m_activeReplyDeliveries;
 			}
-			else if (m_inFlightQuiesceable == 0 && m_activeReplyDeliveries == 0)
+			else if (m_inFlightQuiesceable == 0 && m_inFlightExcludedAudio == 0 && m_activeReplyDeliveries == 0)
 			{
 				m_cv.notify_all();
 			}
@@ -361,15 +581,26 @@ namespace coreinit
 
 		// Drains in-flight short-lived IOSU requests (e.g. /dev/fsa, /dev/mcp) and any
 		// active reply deliveries up to timeout. When advanceEpoch is true (before a RAM
-		// restore), increments m_snapshotEpoch and demotes any remaining in-flight entries
-		// (long-lived listeners or timed-out requests) so late replies are dropped cleanly.
-		IPCQuiesceResult QuiesceForSnapshot(std::chrono::milliseconds timeout, bool advanceEpoch)
+		// restore), increments m_snapshotEpoch and demotes all remaining in-flight entries
+		// so late replies can never race g_cow.Restore() or corrupt rewound guest RAM.
+		// When preserveExcludedAudio is true (mid-match rollback with rollback-free audio active)
+		// and ONLY verified current-epoch excluded-audio /dev/fsa reads remain in flight
+		// (m_inFlightQuiesceable == 0 && m_activeEpochExcludedAudio > 0), extends the clean
+		// drain wait up to audioFsTimeout (250ms default) so typical disk/OneDrive/Defender
+		// spikes finish completely with inFlight == 0 BEFORE g_cow.Restore() begins.
+		// If a disk read is truly stalled > audioFsTimeout, falls back cleanly to normal
+		// ++m_snapshotEpoch demotion (zero FSAIoThread vs g_cow.Restore() race, and subsequent
+		// rollbacks will not pay the extended wait again for already-demoted requests).
+		IPCQuiesceResult QuiesceForSnapshot(std::chrono::milliseconds timeout,
+		                                    bool advanceEpoch,
+		                                    bool preserveExcludedAudio = false,
+		                                    std::chrono::milliseconds audioFsTimeout = std::chrono::milliseconds(250))
 		{
 			std::unique_lock lock(m_mtx);
 			++m_quiesceCalls;
 
 			IPCQuiesceResult res{};
-			const bool needWait = (m_inFlightQuiesceable > 0 || m_activeReplyDeliveries > 0) && !m_shutdown;
+			const bool needWait = (m_inFlightQuiesceable > 0 || m_inFlightExcludedAudio > 0 || m_activeReplyDeliveries > 0) && !m_shutdown;
 			if (needWait)
 			{
 				const auto t0 = std::chrono::steady_clock::now();
@@ -378,21 +609,31 @@ namespace coreinit
 				{
 					const auto deadline = t0 + timeout;
 					m_cv.wait_until(lock, deadline, [this]() {
-						return m_shutdown || (m_inFlightQuiesceable == 0 && m_activeReplyDeliveries == 0);
+						return m_shutdown || (m_inFlightQuiesceable == 0 && m_inFlightExcludedAudio == 0 && m_activeReplyDeliveries == 0);
+					});
+				}
+				if (preserveExcludedAudio && !m_shutdown && audioFsTimeout > timeout &&
+				    m_inFlightQuiesceable == 0 && m_activeEpochExcludedAudio > 0)
+				{
+					const auto audioDeadline = t0 + audioFsTimeout;
+					m_cv.wait_until(lock, audioDeadline, [this]() {
+						return m_shutdown || (m_activeEpochExcludedAudio == 0 && m_activeReplyDeliveries == 0);
 					});
 				}
 				res.waitedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 			}
 
-			res.remainingInFlight = m_inFlightQuiesceable;
+			res.remainingInFlight = m_inFlightQuiesceable + m_inFlightExcludedAudio;
+			res.remainingExcludedAudio = m_inFlightExcludedAudio;
 			res.remainingDeliveries = m_activeReplyDeliveries;
-			res.quiesced = (m_inFlightQuiesceable == 0 && m_activeReplyDeliveries == 0);
+			res.quiesced = (res.remainingInFlight == 0 && m_activeReplyDeliveries == 0);
 			if (!res.quiesced && !m_shutdown)
 				++m_quiesceTimeouts;
 
 			if (advanceEpoch)
 			{
 				++m_snapshotEpoch;
+				m_activeEpochExcludedAudio = 0;
 				for (auto& coreSlots : m_slots)
 				{
 					for (auto& slot : coreSlots)
@@ -400,18 +641,21 @@ namespace coreinit
 						slot.activeEpoch = 0;
 						slot.activeReqId = 0;
 						slot.activeIsListener = false;
+						slot.activeIsExcludedAudio = false;
 					}
 				}
 				m_cv.notify_all();
 				// Drain any already-started reply delivery touching guest RAM now that
-				// all pre-restore requests are demoted to stale and cannot start new deliveries.
+				// all pre-restore requests are demoted to stale.
 				if (m_activeReplyDeliveries > 0 && !m_shutdown)
 				{
 					m_cv.wait(lock, [this]() {
 						return m_shutdown || m_activeReplyDeliveries == 0;
 					});
+					res.remainingInFlight = m_inFlightQuiesceable + m_inFlightExcludedAudio;
+					res.remainingExcludedAudio = m_inFlightExcludedAudio;
 					res.remainingDeliveries = m_activeReplyDeliveries;
-					res.quiesced = (m_inFlightQuiesceable == 0 && m_activeReplyDeliveries == 0);
+					res.quiesced = (res.remainingInFlight == 0 && m_activeReplyDeliveries == 0);
 				}
 			}
 
@@ -454,6 +698,7 @@ namespace coreinit
 			IPCQuiesceStats stats{};
 			stats.snapshotEpoch = m_snapshotEpoch;
 			stats.inFlightQuiesceable = m_inFlightQuiesceable;
+			stats.inFlightExcludedAudio = m_inFlightExcludedAudio;
 			stats.inFlightListeners = m_inFlightListeners;
 			stats.activeReplyDeliveries = m_activeReplyDeliveries;
 			stats.droppedStaleResponses = m_droppedStaleResponses;
@@ -469,6 +714,7 @@ namespace coreinit
 			uint64_t epoch = 0;
 			uint64_t reqId = 0;
 			bool isListener = false;
+			bool isExcludedAudio = false;
 		};
 
 		struct SlotState
@@ -476,6 +722,7 @@ namespace coreinit
 			uint64_t activeEpoch = 0;
 			uint64_t activeReqId = 0;
 			bool activeIsListener = false;
+			bool activeIsExcludedAudio = false;
 			std::vector<InFlightRequest> inFlight;
 		};
 
@@ -581,6 +828,8 @@ namespace coreinit
 		uint64_t m_snapshotEpoch = 1;
 		uint64_t m_nextReqId = 1;
 		uint32_t m_inFlightQuiesceable = 0;
+		uint32_t m_inFlightExcludedAudio = 0;
+		uint32_t m_activeEpochExcludedAudio = 0;
 		uint32_t m_inFlightListeners = 0;
 		uint32_t m_activeReplyDeliveries = 0;
 		uint32_t m_ramSnapshotBarrierDepth = 0;
@@ -596,11 +845,18 @@ namespace coreinit
 	void IPCCloseAllHandles();
 
 	// Quiesce in-flight host IOSU IPC before BaseSnapshot / CoW capture or restore.
-	IPCQuiesceResult IPC_QuiesceForSnapshot(std::chrono::milliseconds timeout = std::chrono::milliseconds(2000), bool advanceEpoch = false);
+	IPCQuiesceResult IPC_QuiesceForSnapshot(std::chrono::milliseconds timeout = std::chrono::milliseconds(2000),
+	                                        bool advanceEpoch = false,
+	                                        bool preserveExcludedAudio = false,
+	                                        std::chrono::milliseconds audioFsTimeout = std::chrono::milliseconds(250));
 	bool IPC_BeginRamSnapshotBarrier(std::chrono::milliseconds timeout = std::chrono::milliseconds(2000));
 	void IPC_EndRamSnapshotBarrier();
 	IPCQuiesceStats IPC_GetQuiesceStats();
 	uint64_t IPC_GetSnapshotEpoch();
+	void IPC_CollectPendingExcludedAudioCallbacks(std::span<const std::pair<uint32_t, uint32_t>> excludedRam,
+	                                              std::vector<SavedExcludedAudioIpcCallback>& out);
+	void IPC_ReconcileExcludedAudioCallbacks(std::span<const std::pair<uint32_t, uint32_t>> excludedRam,
+	                                         const std::vector<SavedExcludedAudioIpcCallback>& saved);
 
 	class IPC_ScopedRamSnapshotBarrier
 	{

@@ -685,6 +685,347 @@ namespace
 		IPC_CHECK(stats.droppedStaleResponses == 0u);
 		std::printf("[OK] TestShutdownWakeupAndReset\n");
 	}
+
+	// =========================================================================
+	// Test 7: Verified excluded-audio /dev/fsa reads drain cleanly inside the
+	// extended 250ms window with inFlight == 0 BEFORE g_cow.Restore(), while
+	// truly-hung >250ms reads fall back cleanly to epoch demotion (zero race
+	// with g_cow.Restore() and zero repeated 250ms stalls on next rollback!).
+	// =========================================================================
+	void TestExcludedAudioFsExtendedDrainAndFallback()
+	{
+		// Subtest A: 80ms OneDrive/Defender BGM read completes cleanly inside extended 250ms window
+		// with inFlight == 0 BEFORE g_cow.Restore() (0 dropped BGM reads, 0 data race!).
+		{
+			coreinit::IPCQuiesceCoordinator coord;
+			const auto audioTok = coord.OnSubmit(/*core=*/2u, /*slot=*/11u, /*isLongLivedListener=*/false, /*isExcludedAudio=*/true);
+			std::atomic<bool> delivered{false};
+			std::thread fsaWorker([&]() {
+				std::this_thread::sleep_for(std::chrono::milliseconds(80));
+				const size_t slots[1] = {11u};
+				const coreinit::IPCRequestToken toks[1] = {audioTok};
+				uint32_t liveIdx[1]{};
+				uint32_t numLive = 0u, dropped = 0u;
+				coord.PrepareReplyDeliveryWithTokens(2u, slots, toks, 1u, liveIdx, numLive, dropped);
+				IPC_CHECK(numLive == 1u && dropped == 0u);
+				coord.FinishReplyDelivery();
+				delivered.store(true, std::memory_order_release);
+			});
+
+			const auto q = coord.QuiesceForSnapshot(
+				std::chrono::milliseconds(50), /*advanceEpoch=*/true,
+				/*preserveExcludedAudio=*/true, std::chrono::milliseconds(250));
+			fsaWorker.join();
+			IPC_CHECK(q.quiesced);
+			IPC_CHECK(q.remainingInFlight == 0u);
+			IPC_CHECK(q.remainingExcludedAudio == 0u);
+			IPC_CHECK(delivered.load(std::memory_order_acquire));
+			IPC_CHECK(coord.GetStats().droppedStaleResponses == 0u);
+			REACHED("audio_fs_extended_drain_before_restore");
+		}
+
+		// Subtest B: Truly-hung >250ms audio read falls back cleanly to normal ++m_snapshotEpoch
+		// demotion (never races g_cow.Restore()), AND a subsequent rollback while that stale read
+		// is still hung does NOT stall another 250ms!
+		{
+			coreinit::IPCQuiesceCoordinator coord;
+			const auto hungAudioTok = coord.OnSubmit(2u, 12u, false, /*isExcludedAudio=*/true);
+
+			// First rollback waits extended audioFsTimeout (80ms in test to keep suite fast) then demotes!
+			const auto q1 = coord.QuiesceForSnapshot(
+				std::chrono::milliseconds(15), /*advanceEpoch=*/true,
+				/*preserveExcludedAudio=*/true, std::chrono::milliseconds(80));
+			IPC_CHECK(!q1.quiesced);
+			IPC_CHECK(q1.newEpoch == 2u);
+			IPC_CHECK(q1.remainingExcludedAudio == 1u);
+			IPC_CHECK(q1.waitedMs >= 60.0);
+
+			// Second rollback while epoch-1 hungAudioTok is STILL in flight:
+			// m_activeEpochExcludedAudio == 0, so it MUST NOT extend to 250ms!
+			const auto q2 = coord.QuiesceForSnapshot(
+				std::chrono::milliseconds(15), /*advanceEpoch=*/true,
+				/*preserveExcludedAudio=*/true, std::chrono::milliseconds(250));
+			IPC_CHECK(!q2.quiesced);
+			IPC_CHECK(q2.newEpoch == 3u);
+			IPC_CHECK(q2.waitedMs < 120.0);
+
+			// Post-restore epoch-3 request on the SAME slot delivers live cleanly!
+			const auto postRestoreTok = coord.OnSubmit(2u, 12u, false, /*isExcludedAudio=*/true);
+			IPC_CHECK(postRestoreTok.epoch == 3u);
+			{
+				const size_t slots[1] = {12u};
+				const coreinit::IPCRequestToken toks[1] = {postRestoreTok};
+				uint32_t liveIdx[1]{};
+				uint32_t numLive = 0u, dropped = 0u;
+				coord.PrepareReplyDeliveryWithTokens(2u, slots, toks, 1u, liveIdx, numLive, dropped);
+				IPC_CHECK(numLive == 1u && dropped == 0u);
+				coord.FinishReplyDelivery();
+			}
+
+			// When hungAudioTok (epoch 1) eventually completes, it MUST be dropped cleanly as stale!
+			{
+				const size_t slots[1] = {12u};
+				const coreinit::IPCRequestToken toks[1] = {hungAudioTok};
+				uint32_t liveIdx[1]{};
+				uint32_t numLive = 0u, dropped = 0u;
+				coord.PrepareReplyDeliveryWithTokens(2u, slots, toks, 1u, liveIdx, numLive, dropped);
+				IPC_CHECK(numLive == 0u && dropped == 1u);
+			}
+			const auto st = coord.GetStats();
+			IPC_CHECK(st.inFlightExcludedAudio == 0u && st.inFlightQuiesceable == 0u);
+			IPC_CHECK(st.droppedStaleResponses == 1u);
+			REACHED("audio_fs_hung_fallback_epoch_demote_no_repeat_stall");
+		}
+
+		// Subtest C: When a non-audio quiesceable request is ALSO hung at timeout, do NOT extend
+		// wait past timeout (extended wait applies ONLY when verified excluded-audio requests remain).
+		{
+			coreinit::IPCQuiesceCoordinator coord;
+			const auto audioTok = coord.OnSubmit(2u, 13u, false, /*isExcludedAudio=*/true);
+			const auto normalTok = coord.OnSubmit(1u, 13u, false, /*isExcludedAudio=*/false);
+			const auto q = coord.QuiesceForSnapshot(
+				std::chrono::milliseconds(15), /*advanceEpoch=*/true,
+				/*preserveExcludedAudio=*/true, std::chrono::milliseconds(250));
+			IPC_CHECK(!q.quiesced);
+			IPC_CHECK(q.waitedMs < 120.0);
+			IPC_CHECK(q.newEpoch == 2u);
+
+			// Both demoted replies drop cleanly.
+			const size_t slots[1] = {13u};
+			uint32_t liveIdx[1]{};
+			uint32_t numLive = 0u, dropped = 0u;
+			coord.PrepareReplyDeliveryWithTokens(2u, slots, &audioTok, 1u, liveIdx, numLive, dropped);
+			IPC_CHECK(numLive == 0u && dropped == 1u);
+			coord.PrepareReplyDeliveryWithTokens(1u, slots, &normalTok, 1u, liveIdx, numLive, dropped);
+			IPC_CHECK(numLive == 0u && dropped == 1u);
+			IPC_CHECK(coord.GetStats().inFlightExcludedAudio == 0u && coord.GetStats().inFlightQuiesceable == 0u);
+			REACHED("audio_fs_no_extend_when_non_audio_hung");
+		}
+
+		std::printf("[OK] TestExcludedAudioFsExtendedDrainAndFallback\n");
+	}
+
+	// =========================================================================
+	// Test 8: Strict ValidateExcludedAudioFsaRequest validation
+	// Proves dest == NULL (_tempFSSpace in tracked coreinit::g_coreinitStaticData)
+	// and any tracked FSClient_t / FSCmdBlock_t / ioMsgQueue / read buffer is
+	// REJECTED, while genuine excluded-audio FS reads are accepted.
+	// =========================================================================
+	void TestStrictExcludedAudioFsaValidation()
+	{
+		const std::array<coreinit::ExcludedAudioRange, 2> spans = {{
+			{ 0x1057B4C0u, 0x1057DBC0u }, // static NUS FSClient_t (0x1057BA28) + FSCmdBlock_t (0x1057D128)
+			{ 0x20000000u, 0x21000000u }, // NUSound2 heap
+		}};
+
+		auto makeValidRead = []() {
+			coreinit::FsaAudioIpcValidationParams p{};
+			p.fsClientVa = 0x1057BA28u;
+			p.fsClientSize = 5888u;
+			p.fsCmdBlockVa = 0x1057D128u;
+			p.fsCmdBlockSize = 2688u;
+			p.ioMsgQueueVa = 0x1057D128u + 0x998u;
+			p.ioMsgQueueSize = 0x3Cu;
+			p.ioMsgArrayVa = 0x1057D128u + 0x9D4u;
+			p.ioMsgArraySize = 16u;
+			p.buffers[0] = { 0x1057D128u + 0x880u, 36u };       // ioctlvVec[0..2]
+			p.buffers[1] = { 0x1057D128u, 0x520u };             // vec[0]: FSARequest
+			p.buffers[2] = { 0x20010000u, 0x8000u };            // vec[1]: read dest in NUSound2 heap
+			p.buffers[3] = { 0x1057D128u + 0x580u, 0x293u };    // vec[2]: FSAResponse
+			p.bufferCount = 4u;
+			p.hasValidTransferBuffer = true;
+			return p;
+		};
+
+		// 1) Valid audio BGM stream read -> ACCEPTED
+		const auto valid = makeValidRead();
+		IPC_CHECK(coreinit::ValidateExcludedAudioFsaRequest(valid, spans.data(), spans.size()));
+
+		// 2) dest == NULL (va == 0) -> REJECTED
+		{
+			auto p = makeValidRead();
+			p.buffers[2] = { 0u, 0x1000u };
+			IPC_CHECK(!coreinit::ValidateExcludedAudioFsaRequest(p, spans.data(), spans.size()));
+		}
+
+		// 3) dest == _tempFSSpace in tracked coreinit::g_coreinitStaticData (even with size == 0!) -> REJECTED
+		{
+			auto p = makeValidRead();
+			p.buffers[2] = { 0x10008040u, 0u }; // tracked coreinit _tempFSSpace fallback for dest == NULL or size == 0
+			IPC_CHECK(!coreinit::ValidateExcludedAudioFsaRequest(p, spans.data(), spans.size()));
+			p.buffers[2] = { 0x10008040u, 128u };
+			IPC_CHECK(!coreinit::ValidateExcludedAudioFsaRequest(p, spans.data(), spans.size()));
+		}
+
+		// 4) Read dest straddling end of NUSound2 heap -> REJECTED
+		{
+			auto p = makeValidRead();
+			p.buffers[2] = { 0x20FFF000u, 0x2000u };
+			IPC_CHECK(!coreinit::ValidateExcludedAudioFsaRequest(p, spans.data(), spans.size()));
+		}
+
+		// 5) Tracked FSClient_t, tracked FSCmdBlock_t, or tracked ioMsgQueue -> REJECTED
+		{
+			auto p1 = makeValidRead();
+			p1.fsClientVa = 0x11000000u;
+			IPC_CHECK(!coreinit::ValidateExcludedAudioFsaRequest(p1, spans.data(), spans.size()));
+
+			auto p2 = makeValidRead();
+			p2.fsCmdBlockVa = 0x11004000u;
+			IPC_CHECK(!coreinit::ValidateExcludedAudioFsaRequest(p2, spans.data(), spans.size()));
+
+			auto p3 = makeValidRead();
+			p3.ioMsgQueueVa = 0x11008000u;
+			IPC_CHECK(!coreinit::ValidateExcludedAudioFsaRequest(p3, spans.data(), spans.size()));
+
+			auto p4 = makeValidRead();
+			p4.ioMsgArrayVa = 0x11008100u;
+			IPC_CHECK(!coreinit::ValidateExcludedAudioFsaRequest(p4, spans.data(), spans.size()));
+		}
+
+		// 6) uint32 overflow on buffer range -> REJECTED
+		{
+			auto p = makeValidRead();
+			p.buffers[2] = { 0xFFFFFFF0u, 0x40u };
+			IPC_CHECK(!coreinit::ValidateExcludedAudioFsaRequest(p, spans.data(), spans.size()));
+		}
+
+		REACHED("audio_fs_strict_buffer_validation");
+		std::printf("[OK] TestStrictExcludedAudioFsaValidation\n");
+	}
+
+	// =========================================================================
+	// Test 9 [P0-2]: Exact reconciliation of gIPCThreadMsgQueue excluded-audio
+	// callbacks across rollback.
+	// Reproduces: M1 queued in S100 -> M1 popped & executed on F101
+	// (numCommandsInFlight 1 -> 0) -> rollback to S100 resurrects M1 in tracked
+	// gIPCThreadMsgQueue. Exact reconciliation MUST strip M1 (zero resurrection,
+	// zero 0 -> 0xFFFFFFFF underflow!), preserve live unconsumed M2, preserve
+	// all non-audio messages in exact FIFO order, and spill safely if full!
+	// =========================================================================
+	void TestExactExcludedAudioCallbackQueueReconciliation()
+	{
+		const std::array<coreinit::ExcludedAudioRange, 2> exclRam = {{
+			{ 0x1057B4C0u, 0x1057DBC0u },
+			{ 0x20000000u, 0x21000000u },
+		}};
+		constexpr uint32_t kFsaCbFunc = 0x02001234u;
+		constexpr uint32_t kAudioCmdVa1 = 0x1057D128u;
+		constexpr uint32_t kAudioCmdVa2 = 0x20004000u;
+		constexpr uint32_t kNonAudioCmdA = 0x11100000u;
+		constexpr uint32_t kNonAudioCmdB = 0x11100400u;
+
+		const coreinit::IpcCallbackMsg nonAudioA{ kFsaCbFunc, 0u, kNonAudioCmdA, 1u };
+		const coreinit::IpcCallbackMsg nonAudioB{ kFsaCbFunc, 0u, kNonAudioCmdB, 1u };
+		const coreinit::IpcCallbackMsg audioM1{ kFsaCbFunc, 0x1000u, kAudioCmdVa1, 1u };
+		const coreinit::IpcCallbackMsg audioM2{ kFsaCbFunc, 0x2000u, kAudioCmdVa2, 1u };
+
+		// Subtest 9a: M1 captured in S100, consumed on F101 (numCommandsInFlight: 1 -> 0),
+		// rollback to S100 with NO live audio callbacks remaining -> M1 MUST be stripped!
+		{
+			std::array<coreinit::IpcCallbackMsg, 8> ring{};
+			// Simulate wrapped ring buffer at S100: [NonAudioA, M1, NonAudioB] starting at firstIndex=6
+			ring[6] = nonAudioA;
+			ring[7] = audioM1;
+			ring[0] = nonAudioB;
+			uint32_t firstIdx = 6u;
+			uint32_t usedCnt = 3u;
+
+			uint32_t numCommandsInFlight = 0u; // F101 already ran M1 (1 -> 0)!
+			std::vector<coreinit::IpcCallbackMsg> overflow;
+			const auto rec = coreinit::ReconcileIpcCallbackRingBuffer(
+				ring.data(), static_cast<uint32_t>(ring.size()),
+				firstIdx, usedCnt,
+				exclRam.data(), exclRam.size(),
+				nullptr, 0u,
+				overflow);
+
+			IPC_CHECK(rec.strippedStaleAudio == 1u);
+			IPC_CHECK(rec.keptNonAudio == 2u);
+			IPC_CHECK(rec.insertedLiveAudio == 0u);
+			IPC_CHECK(rec.spilledToOverflow == 0u);
+			IPC_CHECK(overflow.empty());
+			IPC_CHECK(firstIdx == 0u && usedCnt == 2u);
+			// Non-audio entries preserved in exact FIFO order; M1 completely gone!
+			IPC_CHECK(ring[0].data1 == kNonAudioCmdA);
+			IPC_CHECK(ring[1].data1 == kNonAudioCmdB);
+			// Simulate gIPCThread draining reconciled queue -> audio callback NEVER runs twice!
+			for (uint32_t i = 0u; i < usedCnt; ++i)
+			{
+				if (coreinit::IsExcludedAudioIpcCallbackMsg(ring[(firstIdx + i) % ring.size()], exclRam.data(), exclRam.size()))
+					--numCommandsInFlight; // would underflow 0 -> 0xFFFFFFFF if M1 resurrected!
+			}
+			IPC_CHECK(numCommandsInFlight == 0u);
+		}
+
+		// Subtest 9b: M1 consumed on F101, new audio read M2 queued on F101 (unconsumed,
+		// numCommandsInFlight == 1), rollback to S100 -> M1 stripped, M2 survives cleanly,
+		// non-audio stays exact FIFO!
+		{
+			std::array<coreinit::IpcCallbackMsg, 8> ring{};
+			ring[5] = nonAudioA;
+			ring[6] = audioM1;
+			ring[7] = nonAudioB;
+			uint32_t firstIdx = 5u;
+			uint32_t usedCnt = 3u;
+
+			const coreinit::IpcCallbackMsg live[1] = { audioM2 };
+			std::vector<coreinit::IpcCallbackMsg> overflow;
+			const auto rec = coreinit::ReconcileIpcCallbackRingBuffer(
+				ring.data(), static_cast<uint32_t>(ring.size()),
+				firstIdx, usedCnt,
+				exclRam.data(), exclRam.size(),
+				live, 1u,
+				overflow);
+
+			IPC_CHECK(rec.strippedStaleAudio == 1u);
+			IPC_CHECK(rec.keptNonAudio == 2u);
+			IPC_CHECK(rec.insertedLiveAudio == 1u);
+			IPC_CHECK(rec.spilledToOverflow == 0u);
+			IPC_CHECK(usedCnt == 3u && firstIdx == 0u);
+			IPC_CHECK(ring[0].data1 == kNonAudioCmdA);
+			IPC_CHECK(ring[1].data1 == kNonAudioCmdB);
+			IPC_CHECK(ring[2].data1 == kAudioCmdVa2 && ring[2].data0 == 0x2000u);
+
+			uint32_t numCommandsInFlight = 1u; // Only M2 is in flight!
+			for (uint32_t i = 0u; i < usedCnt; ++i)
+			{
+				if (coreinit::IsExcludedAudioIpcCallbackMsg(ring[i], exclRam.data(), exclRam.size()))
+					--numCommandsInFlight;
+			}
+			IPC_CHECK(numCommandsInFlight == 0u);
+		}
+
+		// Subtest 9c: Full-queue overflow safety (capacity == 2, rewound queue holds 2 non-audio
+		// entries + live audio has [M1, M2]) -> ZERO silent drops, spilled cleanly into overflow!
+		{
+			std::array<coreinit::IpcCallbackMsg, 2> ring{};
+			ring[0] = nonAudioA;
+			ring[1] = nonAudioB;
+			uint32_t firstIdx = 0u;
+			uint32_t usedCnt = 2u;
+
+			const coreinit::IpcCallbackMsg live[2] = { audioM1, audioM2 };
+			std::vector<coreinit::IpcCallbackMsg> overflow;
+			const auto rec = coreinit::ReconcileIpcCallbackRingBuffer(
+				ring.data(), static_cast<uint32_t>(ring.size()),
+				firstIdx, usedCnt,
+				exclRam.data(), exclRam.size(),
+				live, 2u,
+				overflow);
+
+			IPC_CHECK(rec.keptNonAudio == 2u);
+			IPC_CHECK(rec.insertedLiveAudio == 0u);
+			IPC_CHECK(rec.spilledToOverflow == 2u);
+			IPC_CHECK(usedCnt == 2u);
+			IPC_CHECK(ring[0].data1 == kNonAudioCmdA && ring[1].data1 == kNonAudioCmdB);
+			IPC_CHECK(overflow.size() == 2u);
+			IPC_CHECK(overflow[0].data1 == kAudioCmdVa1 && overflow[1].data1 == kAudioCmdVa2);
+		}
+
+		REACHED("audio_ipc_callback_exact_reconciliation");
+		std::printf("[OK] TestExactExcludedAudioCallbackQueueReconciliation\n");
+	}
 }
 
 int main()
@@ -695,6 +1036,9 @@ int main()
 	TestStaleFpdListenerDoesNotStarveLiveFsaOnSameSlot();
 	TestConcurrencyTorture();
 	TestShutdownWakeupAndReset();
+	TestExcludedAudioFsExtendedDrainAndFallback();
+	TestStrictExcludedAudioFsaValidation();
+	TestExactExcludedAudioCallbackQueueReconciliation();
 
 	const char* requiredTags[] = {
 		"legacy_assert_tripped",
@@ -707,6 +1051,11 @@ int main()
 		"fpd_stale_plus_live_fsa_same_slot",
 		"torture_completed",
 		"shutdown_wakeup",
+		"audio_fs_extended_drain_before_restore",
+		"audio_fs_hung_fallback_epoch_demote_no_repeat_stall",
+		"audio_fs_no_extend_when_non_audio_hung",
+		"audio_fs_strict_buffer_validation",
+		"audio_ipc_callback_exact_reconciliation",
 	};
 	for (const char* tag : requiredTags)
 	{
