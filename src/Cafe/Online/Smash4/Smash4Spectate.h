@@ -81,6 +81,8 @@ namespace Smash4Spectate
 	{
 		bool waiting = false;
 		uint64_t waitingSinceMs = 0u;
+		uint64_t lastProgressBytes = 0u;
+		uint32_t lastProgressFrames = 0u;
 		uint32_t waitingSeconds = 0u;
 		bool showBusyExplainer = false;
 	};
@@ -155,6 +157,7 @@ namespace Smash4Spectate
 		bool autoPlay = false;
 		bool closeOnEnd = false;
 		bool forceCatchUp = false;
+		bool userDroppedCatchUp = false;
 		bool holdEndedFrame = false;
 		smash4_online::SpectatePlaybackPhase clientPhase = smash4_online::SpectatePlaybackPhase::kIdle;
 		uint32_t bufferedAheadFrames = 0u;
@@ -166,9 +169,27 @@ namespace Smash4Spectate
 	                         bool autoPlay,
 	                         uint64_t nowMs) noexcept;
 	void CancelEndCountdownState(EndCountdownState& st) noexcept;
+	bool ShouldCountWaitingForBusyExplainer(bool gameFinished,
+	                                        bool curCut,
+	                                        bool streamOver,
+	                                        bool baseSnapshotReady,
+	                                        bool matchLaunchedForCurrentFile,
+	                                        bool headerArmed,
+	                                        UiPillPhase phase) noexcept;
 	void UpdateWaitingExplainer(WaitingExplainerState& st,
 	                            bool isWaitingForData,
-	                            uint64_t nowMs) noexcept;
+	                            uint64_t nowMs,
+	                            uint64_t observedBytes = 0u,
+	                            uint32_t observedFrames = 0u) noexcept;
+	bool ShouldFreezeGuestSimAtGameEnd(bool gameFinished,
+	                                   bool hasNextQueued,
+	                                   bool exitRequested,
+	                                   bool closeTriggered,
+	                                   bool shutdownRequested,
+	                                   bool streamOver,
+	                                   bool closeOnEnd,
+	                                   bool autoPlay,
+	                                   bool endCountdownExpired) noexcept;
 	void UpdateCatchupProgress(CatchupProgressState& st,
 	                           bool catchingUp,
 	                           uint32_t currentFrame,
@@ -249,8 +270,10 @@ namespace Smash4Spectate
 	bool QueueChatReportUser(const std::string& uid);
 	void QueueSpectatorsListRequest(bool nextPage);
 
-	// Headless test helpers (poll comm/stream/status + verify buffering shutdown wakeup).
+	// Headless test helpers (poll comm/stream/status + verify buffering/end-hold shutdown wakeup).
 	void SetTestClockMsForTest(std::optional<uint64_t> nowMs) noexcept;
+	bool IsHostAudioMutedForTest() noexcept;
 	bool PollOnceForTest(bool launchReady, bool inMatch, bool* outRequestedLaunch = nullptr, Smash4Online::MatchSetup* outSetup = nullptr);
 	bool WaitWhileBufferingForTest(uint32_t maxWaitMs);
+	bool RunEndCountdownHoldStepForTest(uint32_t maxWaitMs, bool* outNeedDisengage = nullptr);
 } // namespace Smash4Spectate

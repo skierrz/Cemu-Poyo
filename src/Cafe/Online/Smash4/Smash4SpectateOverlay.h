@@ -8,6 +8,7 @@
 
 #include "Cafe/Online/Smash4/Smash4Spectate.h"
 
+#include <array>
 #include <cstdint>
 #include <string>
 
@@ -39,13 +40,45 @@ namespace Smash4SpectateOverlay
 		float y1 = 0.0f;
 	};
 
-	// Pure layout & copy helpers exposed for headless unit tests.
+	struct CatchupClickInputs
+	{
+		bool catchupPillClicked = false;
+		bool mouseLeftClicked = false;
+		bool anyImGuiWindowHovered = false;
+		bool anyPopupOpen = false;
+		bool appFocused = true;
+		bool appFocusedPrevFrame = true;
+	};
+
+	struct EndCountdownInputSnapshot
+	{
+		bool anyKeyboardKeyPressed = false;
+		bool anyImGuiGamepadKeyPressed = false;
+		uint32_t navButtonsMask = 0u;
+		std::array<uint64_t, 8> emuControllerButtons{};
+		std::array<uint16_t, 16> gcPortButtons{};
+	};
+
+	struct EndCountdownCancelTracker
+	{
+		bool armed = false;
+		uint32_t prevNavButtonsMask = 0u;
+		std::array<uint64_t, 8> prevEmuControllerButtons{};
+		std::array<uint16_t, 16> prevGcPortButtons{};
+	};
+
+	// Pure layout, copy & input-gating helpers exposed for headless unit tests.
 	PillTextPlan BuildPillTextPlan(const Smash4Spectate::OverlaySnapshot& snap);
 	std::string BuildEndCountdownText(const Smash4Spectate::OverlaySnapshot& snap);
 	std::string BuildBusyWaitExplainerText(const Smash4Spectate::OverlaySnapshot& snap);
 	std::string BuildCatchupText(const Smash4Spectate::OverlaySnapshot& snap);
 	PillBounds ComputeTopRightPillBounds(const SafeRect& safe, float contentWidth, float pillHeight) noexcept;
-	PillBounds ComputeBottomCenterPillBounds(const SafeRect& safe, float contentWidth, float pillHeight) noexcept;
+	PillBounds ComputeTopCenterPillBounds(const SafeRect& safe, float contentWidth, float pillHeight) noexcept;
+	bool ShouldCancelCatchupOnCanvasClick(const CatchupClickInputs& in) noexcept;
+	bool DetectEndCountdownCancelEdge(EndCountdownCancelTracker& tracker,
+	                                  bool countdownActive,
+	                                  bool wantTextInput,
+	                                  const EndCountdownInputSnapshot& in) noexcept;
 
 	// Renders the live spectate peripheral pill for the current ImGui frame (no-op when inactive).
 	void RenderSpectateOverlay(const SafeRect& safe);

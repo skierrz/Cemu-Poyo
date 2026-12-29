@@ -60,12 +60,20 @@ namespace Smash4Spectate
 
 		struct HostAudioMuteGuard
 		{
+			mutable std::mutex mtx;
 			bool muted = false;
 			int32_t savedTvVol = 50;
 			int32_t savedPadVol = 0;
 
+			bool IsMuted() const noexcept
+			{
+				std::lock_guard lk(mtx);
+				return muted;
+			}
+
 			void SetMuted(bool wantMuted) noexcept
 			{
+				std::lock_guard lk(mtx);
 				if (muted == wantMuted)
 					return;
 				muted = wantMuted;
@@ -381,6 +389,7 @@ namespace Smash4Spectate
 			in.autoPlay = g_sp.comm.autoPlay;
 			in.closeOnEnd = g_sp.comm.closeOnEnd;
 			in.forceCatchUp = g_sp.forceCatchUp && !g_sp.userDroppedCatchUp;
+			in.userDroppedCatchUp = g_sp.userDroppedCatchUp;
 			in.holdEndedFrame = (g_sp.comm.closeOnEnd || g_sp.comm.autoPlay) && !g_sp.endCountdown.expired;
 			in.clientPhase = st.phase;
 			in.bufferedAheadFrames = st.buffered_ahead_frames;
@@ -464,11 +473,23 @@ namespace Smash4Spectate
 			g_sp.overlay.endCountdownSecondsLeft = g_sp.endCountdown.secondsLeft;
 			g_sp.overlay.endCountdownProgress = g_sp.endCountdown.progress;
 
-			// 2. 15-second busy-connection explainer while waiting for initial or resuming stream data.
-			const bool isWaitingForData =
-				!gameFinished && !curCut && !g_sp.comm.streamOver &&
-				(g_sp.overlay.phase == UiPillPhase::kLoading || g_sp.overlay.phase == UiPillPhase::kBuffering);
-			UpdateWaitingExplainer(g_sp.waitingExplainer, isWaitingForData, nowMs);
+			// 2. 15-second busy-connection explainer while waiting on player stream data
+			//    (excludes cold boot before BaseSnapshot and local load after S4SH arrives;
+			//    resets whenever new stream bytes or frames arrive while buffering).
+			const bool isWaitingForData = ShouldCountWaitingForBusyExplainer(
+				gameFinished,
+				curCut,
+				g_sp.comm.streamOver,
+				g_sp.baseSnapshotReady,
+				g_sp.matchLaunchedForCurrentFile,
+				st.header_armed,
+				g_sp.overlay.phase);
+			UpdateWaitingExplainer(
+				g_sp.waitingExplainer,
+				isWaitingForData,
+				nowMs,
+				g_sp.activeFileOffset,
+				st.buffered_frames);
 			g_sp.overlay.showBusyConnectionExplainer = g_sp.waitingExplainer.showBusyExplainer;
 			g_sp.overlay.waitingSeconds = g_sp.waitingExplainer.waitingSeconds;
 
@@ -826,6 +847,72 @@ namespace Smash4Spectate
 					}
 					outDec = g_sp.client.evaluate_live_edge();
 				}
+
+				// Hold/freeze the final frame cleanly on normal kGameEnded OR mid-match cut
+				// (curCut && buffered == 0) while no next game is queued, so guest simulation
+				// neither drops to CSS during the 5s end countdown nor advances with stale inputs!
+				auto shouldFreezeFinalFrameNow = [&]() -> bool {
+					const auto stNow = g_sp.client.status();
+					const bool curCutNow = IsCurrentQueueEntryCutLocked();
+					const bool hasNext = (g_sp.activeQueueIndex + 1u) < g_sp.comm.queue.size();
+					const bool finishedNow = IsCurrentSpectateGameFinished(
+						g_sp.matchLaunchedForCurrentFile,
+						stNow.phase,
+						curCutNow,
+						stNow.buffered_ahead_frames,
+						g_sp.baseSnapshotReady,
+						stNow.header_armed,
+						g_sp.comm.streamOver,
+						hasNext);
+					return ShouldFreezeGuestSimAtGameEnd(
+						finishedNow,
+						hasNext,
+						g_sp.exitRequested,
+						g_sp.closeTriggered,
+						g_shutdownRequestedAtomic.load(std::memory_order_acquire),
+						g_sp.comm.streamOver,
+						g_sp.comm.closeOnEnd,
+						g_sp.comm.autoPlay,
+						g_sp.endCountdown.expired);
+				};
+
+				while (g_sp.enabled && !inOutNeedDisengage && shouldFreezeFinalFrameNow())
+				{
+					g_hostAudioMute.SetMuted(true);
+					g_skipPresentCatchupAtomic.store(false, std::memory_order_release);
+					UpdateOverlaySnapshotLocked(outDec);
+					WriteStatusJsonLocked(g_sp.statusDirty);
+					if (!shouldFreezeFinalFrameNow())
+						break;
+					if (const auto repaintCb = g_bufferingRepaintCb.load(std::memory_order_acquire))
+						repaintCb();
+					const bool cancelledBeforeWait = g_sp.endCountdown.cancelled;
+					g_sp.bufferWaitCv.wait_for(lk, std::chrono::milliseconds(16), [&]() {
+						return !g_sp.enabled || g_sp.exitRequested || g_sp.closeTriggered ||
+						       g_shutdownRequestedAtomic.load(std::memory_order_acquire) ||
+						       g_sp.endCountdown.cancelled != cancelledBeforeWait;
+					});
+					if (!g_sp.enabled || g_sp.exitRequested || g_sp.closeTriggered ||
+					    g_shutdownRequestedAtomic.load(std::memory_order_acquire))
+						break;
+					bool dummyD = false;
+					(void)PollCommJsonLocked(true, dummyD);
+					if (dummyD)
+					{
+						inOutNeedDisengage = true;
+						break;
+					}
+					TailActiveSm4LiveLocked();
+					PollChatFilesLocked(false);
+					bool nextD = false;
+					if (AdvanceToNextQueuedGameIfReadyLocked(nextD))
+					{
+						if (nextD)
+							inOutNeedDisengage = true;
+						break;
+					}
+					outDec = g_sp.client.evaluate_live_edge();
+				}
 			}
 
 			if (g_sp.forceCatchUp && outDec.buffered_ahead_frames <= smash4_online::kSpectateDefaultLiveBufferFrames)
@@ -931,9 +1018,28 @@ namespace Smash4Spectate
 		st.secondsLeft = 0u;
 	}
 
+	bool ShouldCountWaitingForBusyExplainer(bool gameFinished,
+	                                        bool curCut,
+	                                        bool streamOver,
+	                                        bool baseSnapshotReady,
+	                                        bool matchLaunchedForCurrentFile,
+	                                        bool headerArmed,
+	                                        UiPillPhase phase) noexcept
+	{
+		if (gameFinished || curCut || streamOver || !baseSnapshotReady)
+			return false;
+		if (phase == UiPillPhase::kBuffering)
+			return true;
+		if (phase == UiPillPhase::kLoading && !matchLaunchedForCurrentFile && !headerArmed)
+			return true;
+		return false;
+	}
+
 	void UpdateWaitingExplainer(WaitingExplainerState& st,
 	                            bool isWaitingForData,
-	                            uint64_t nowMs) noexcept
+	                            uint64_t nowMs,
+	                            uint64_t observedBytes,
+	                            uint32_t observedFrames) noexcept
 	{
 		if (!isWaitingForData)
 		{
@@ -944,6 +1050,17 @@ namespace Smash4Spectate
 		{
 			st.waiting = true;
 			st.waitingSinceMs = nowMs;
+			st.lastProgressBytes = observedBytes;
+			st.lastProgressFrames = observedFrames;
+			st.waitingSeconds = 0u;
+			st.showBusyExplainer = false;
+			return;
+		}
+		if (observedBytes > st.lastProgressBytes || observedFrames > st.lastProgressFrames)
+		{
+			st.waitingSinceMs = nowMs;
+			st.lastProgressBytes = observedBytes;
+			st.lastProgressFrames = observedFrames;
 			st.waitingSeconds = 0u;
 			st.showBusyExplainer = false;
 			return;
@@ -951,6 +1068,23 @@ namespace Smash4Spectate
 		const uint64_t elapsedMs = (nowMs >= st.waitingSinceMs) ? (nowMs - st.waitingSinceMs) : 0u;
 		st.waitingSeconds = static_cast<uint32_t>(elapsedMs / 1000u);
 		st.showBusyExplainer = (elapsedMs >= kBusyWaitExplainThresholdMs);
+	}
+
+	bool ShouldFreezeGuestSimAtGameEnd(bool gameFinished,
+	                                   bool hasNextQueued,
+	                                   bool exitRequested,
+	                                   bool closeTriggered,
+	                                   bool shutdownRequested,
+	                                   bool streamOver,
+	                                   bool closeOnEnd,
+	                                   bool autoPlay,
+	                                   bool endCountdownExpired) noexcept
+	{
+		if (!gameFinished || hasNextQueued || exitRequested || closeTriggered || shutdownRequested)
+			return false;
+		if (streamOver && closeOnEnd && !autoPlay && endCountdownExpired)
+			return false;
+		return true;
 	}
 
 	void UpdateCatchupProgress(CatchupProgressState& st,
@@ -981,7 +1115,8 @@ namespace Smash4Spectate
 		if (currentFrame < st.startFrame)
 			st.startFrame = currentFrame;
 
-		const uint32_t targetFrame = (liveEdgeFrame > targetBufferFrames) ? (liveEdgeFrame - targetBufferFrames) : liveEdgeFrame;
+		const uint32_t effectiveTargetBuffer = gameEnded ? 0u : targetBufferFrames;
+		const uint32_t targetFrame = (liveEdgeFrame > effectiveTargetBuffer) ? (liveEdgeFrame - effectiveTargetBuffer) : liveEdgeFrame;
 		const uint32_t span = (targetFrame > st.startFrame) ? (targetFrame - st.startFrame) : 1u;
 		const uint32_t done = (currentFrame > st.startFrame) ? (currentFrame - st.startFrame) : 0u;
 		st.percent = std::clamp<uint32_t>(
@@ -1002,7 +1137,7 @@ namespace Smash4Spectate
 		}
 
 		const uint32_t ahead = (liveEdgeFrame > currentFrame) ? (liveEdgeFrame - currentFrame) : 0u;
-		const uint32_t remainingFrames = (ahead > targetBufferFrames) ? (ahead - targetBufferFrames) : 0u;
+		const uint32_t remainingFrames = (ahead > effectiveTargetBuffer) ? (ahead - effectiveTargetBuffer) : 0u;
 		const float remainingSec = static_cast<float>(remainingFrames) / 60.0f;
 		const uint64_t totalElapsedMs = (nowMs >= st.startedAtMs) ? (nowMs - st.startedAtMs) : 0u;
 		if (st.measuredSpeedX >= kSlowCatchupSpeedThreshold)
@@ -1081,7 +1216,8 @@ namespace Smash4Spectate
 
 		if (!in.matchLaunchedForCurrentFile)
 			return "loading";
-		if (in.clientPhase == smash4_online::SpectatePlaybackPhase::kCatchingUp || in.forceCatchUp)
+		if (!in.userDroppedCatchUp &&
+		    (in.clientPhase == smash4_online::SpectatePlaybackPhase::kCatchingUp || in.forceCatchUp))
 			return "seeking";
 		const bool drainingCutFile = in.curCut && in.bufferedAheadFrames > 0u;
 		if (!drainingCutFile &&
@@ -2081,6 +2217,7 @@ namespace Smash4Spectate
 		g_sp.userDroppedCatchUp = false;
 		g_sp.forceCatchUp = true;
 		g_sp.statusDirty = true;
+		WriteStatusJsonLocked(true);
 	}
 
 	void CancelCatchUpAndWatchHere() noexcept
@@ -2095,21 +2232,26 @@ namespace Smash4Spectate
 		g_sp.overlay.userDroppedCatchUp = true;
 		g_sp.overlay.muteAudio = false;
 		g_sp.overlay.presentStride = 1u;
+		g_hostAudioMute.SetMuted(false);
 		g_muteAudioCatchupAtomic.store(false, std::memory_order_release);
 		g_skipPresentCatchupAtomic.store(false, std::memory_order_release);
 		g_sp.statusDirty = true;
+		WriteStatusJsonLocked(true);
 	}
 
 	void CancelEndCountdown() noexcept
 	{
-		std::lock_guard lk(g_sp.mtx);
-		if (!g_sp.enabled)
-			return;
-		CancelEndCountdownState(g_sp.endCountdown);
-		g_sp.overlay.endCountdownActive = false;
-		g_sp.overlay.endCountdownSecondsLeft = 0u;
-		g_sp.statusDirty = true;
-		WriteStatusJsonLocked(true);
+		{
+			std::lock_guard lk(g_sp.mtx);
+			if (!g_sp.enabled)
+				return;
+			CancelEndCountdownState(g_sp.endCountdown);
+			g_sp.overlay.endCountdownActive = false;
+			g_sp.overlay.endCountdownSecondsLeft = 0u;
+			g_sp.statusDirty = true;
+			WriteStatusJsonLocked(true);
+		}
+		g_sp.bufferWaitCv.notify_all();
 	}
 
 	void RequestExitSpectate()
@@ -2251,6 +2393,11 @@ namespace Smash4Spectate
 		}
 	}
 
+	bool IsHostAudioMutedForTest() noexcept
+	{
+		return g_hostAudioMute.IsMuted();
+	}
+
 	bool PollOnceForTest(bool launchReady, bool inMatch, bool* outRequestedLaunch, Smash4Online::MatchSetup* outSetup)
 	{
 		if (outRequestedLaunch)
@@ -2294,6 +2441,8 @@ namespace Smash4Spectate
 		if (inMatch && g_sp.matchLaunchedForCurrentFile)
 		{
 			g_sp.matchSimStarted = true;
+			const bool fastForward = !g_sp.userDroppedCatchUp && (dec.fast_forward_catchup || g_sp.forceCatchUp);
+			g_hostAudioMute.SetMuted(fastForward);
 			const bool curCutNow = (g_sp.activeQueueIndex < g_sp.comm.queue.size()) &&
 			                       g_sp.comm.queue[g_sp.activeQueueIndex].cut;
 			smash4_online::ReplayCursorStep step{};
@@ -2321,5 +2470,80 @@ namespace Smash4Spectate
 			return !g_sp.enabled || g_sp.exitRequested || g_sp.closeTriggered ||
 			       g_shutdownRequestedAtomic.load(std::memory_order_acquire);
 		});
+	}
+
+	bool RunEndCountdownHoldStepForTest(uint32_t maxWaitMs, bool* outNeedDisengage)
+	{
+		bool needDisengage = false;
+		const auto tStart = std::chrono::steady_clock::now();
+		std::unique_lock lk(g_sp.mtx);
+		if (!g_sp.enabled)
+			return false;
+		smash4_online::SpectateLiveEdgeDecision dec = g_sp.client.evaluate_live_edge();
+		auto shouldFreezeNow = [&]() -> bool {
+			const auto stNow = g_sp.client.status();
+			const bool curCutNow = IsCurrentQueueEntryCutLocked();
+			const bool hasNext = (g_sp.activeQueueIndex + 1u) < g_sp.comm.queue.size();
+			const bool finishedNow = IsCurrentSpectateGameFinished(
+				g_sp.matchLaunchedForCurrentFile,
+				stNow.phase,
+				curCutNow,
+				stNow.buffered_ahead_frames,
+				g_sp.baseSnapshotReady,
+				stNow.header_armed,
+				g_sp.comm.streamOver,
+				hasNext);
+			return ShouldFreezeGuestSimAtGameEnd(
+				finishedNow,
+				hasNext,
+				g_sp.exitRequested,
+				g_sp.closeTriggered,
+				g_shutdownRequestedAtomic.load(std::memory_order_acquire),
+				g_sp.comm.streamOver,
+				g_sp.comm.closeOnEnd,
+				g_sp.comm.autoPlay,
+				g_sp.endCountdown.expired);
+		};
+		bool frozeAtLeastOnce = false;
+		while (g_sp.enabled && !needDisengage && shouldFreezeNow())
+		{
+			frozeAtLeastOnce = true;
+			g_hostAudioMute.SetMuted(true);
+			UpdateOverlaySnapshotLocked(dec);
+			WriteStatusJsonLocked(g_sp.statusDirty);
+			if (!shouldFreezeNow())
+				break;
+			const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now() - tStart).count();
+			if (elapsedMs >= static_cast<long long>(maxWaitMs))
+				break;
+			if (const auto repaintCb = g_bufferingRepaintCb.load(std::memory_order_acquire))
+				repaintCb();
+			const bool cancelledBefore = g_sp.endCountdown.cancelled;
+			g_sp.bufferWaitCv.wait_for(lk, std::chrono::milliseconds(16), [&]() {
+				return !g_sp.enabled || g_sp.exitRequested || g_sp.closeTriggered ||
+				       g_shutdownRequestedAtomic.load(std::memory_order_acquire) ||
+				       g_sp.endCountdown.cancelled != cancelledBefore;
+			});
+			bool dummyD = false;
+			(void)PollCommJsonLocked(true, dummyD);
+			if (dummyD)
+			{
+				needDisengage = true;
+				break;
+			}
+			TailActiveSm4LiveLocked();
+			bool nextD = false;
+			if (AdvanceToNextQueuedGameIfReadyLocked(nextD))
+			{
+				if (nextD)
+					needDisengage = true;
+				break;
+			}
+			dec = g_sp.client.evaluate_live_edge();
+		}
+		if (outNeedDisengage)
+			*outNeedDisengage = needDisengage;
+		return frozeAtLeastOnce;
 	}
 } // namespace Smash4Spectate

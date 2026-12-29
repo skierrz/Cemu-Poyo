@@ -3362,7 +3362,22 @@ namespace
 			}
 
 			// Clicking canvas drops to 1x right here (`CancelCatchUpAndWatchHere`).
+			// P1 #4: Must IMMEDIATELY unmute host audio and flip status.json from "seeking" -> "playing"!
+			CHECK(Smash4Spectate::IsHostAudioMutedForTest());
+			{
+				picojson::value sv;
+				CHECK(picojson::parse(sv, ReadAllText(statusPath)).empty() && sv.is<picojson::object>());
+				if (sv.is<picojson::object>())
+					CHECK(sv.get<picojson::object>().at("state").get<std::string>() == "seeking");
+			}
 			Smash4Spectate::CancelCatchUpAndWatchHere();
+			CHECK(!Smash4Spectate::IsHostAudioMutedForTest());
+			{
+				picojson::value sv;
+				CHECK(picojson::parse(sv, ReadAllText(statusPath)).empty() && sv.is<picojson::object>());
+				if (sv.is<picojson::object>())
+					CHECK(sv.get<picojson::object>().at("state").get<std::string>() == "playing");
+			}
 			CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/true));
 			{
 				const auto ov = Smash4Spectate::GetOverlaySnapshot();
@@ -3370,8 +3385,13 @@ namespace
 				CHECK(ov.userDroppedCatchUp);
 				CHECK(ov.presentStride == 1u);
 				CHECK(!ov.muteAudio);
+				CHECK(!Smash4Spectate::IsHostAudioMutedForTest());
 				const auto pill = Smash4SpectateOverlay::BuildPillTextPlan(ov);
 				CHECK(pill.clickableGoLive);
+				picojson::value sv;
+				CHECK(picojson::parse(sv, ReadAllText(statusPath)).empty() && sv.is<picojson::object>());
+				if (sv.is<picojson::object>())
+					CHECK(sv.get<picojson::object>().at("state").get<std::string>() == "playing");
 			}
 
 			// Clicking GO LIVE re-enables catch-up!
@@ -3416,6 +3436,506 @@ namespace
 			fs::remove_all(tmpDir, ec);
 		}
 	}
+
+	void TestSpectatePolishP0P1P2Regressions()
+	{
+		std::cout << "[Test] 0.3.28 Spectate Polish P0/P1/P2 regressions (click-to-watch, pause/drain/shutdown, final-frame hold, controller cancel, cold-boot wait, ended ETA, top-center HUD)\n";
+
+		// 1. P0 #1 + P2 #11: Click-to-watch-here pill click, hover/popup/focus guards, and top-center placement.
+		{
+			Smash4SpectateOverlay::CatchupClickInputs c{};
+			// Clicking directly on the catch-up pill cancels even when AnyWindow is hovered.
+			c.catchupPillClicked = true;
+			c.mouseLeftClicked = true;
+			c.anyImGuiWindowHovered = true;
+			c.anyPopupOpen = false;
+			c.appFocused = true;
+			c.appFocusedPrevFrame = true;
+			CHECK(Smash4SpectateOverlay::ShouldCancelCatchupOnCanvasClick(c));
+
+			// Clicking Exit / Chat (hovered ImGui window, NOT catch-up pill) MUST NOT cancel.
+			c.catchupPillClicked = false;
+			c.anyImGuiWindowHovered = true;
+			CHECK(!Smash4SpectateOverlay::ShouldCancelCatchupOnCanvasClick(c));
+
+			// Open popup MUST NOT cancel.
+			c.anyImGuiWindowHovered = false;
+			c.anyPopupOpen = true;
+			CHECK(!Smash4SpectateOverlay::ShouldCancelCatchupOnCanvasClick(c));
+
+			// Clicking unfocused window to refocus MUST NOT cancel (even on canvas or pill).
+			c.anyPopupOpen = false;
+			c.appFocused = true;
+			c.appFocusedPrevFrame = false;
+			CHECK(!Smash4SpectateOverlay::ShouldCancelCatchupOnCanvasClick(c));
+			c.catchupPillClicked = true;
+			CHECK(!Smash4SpectateOverlay::ShouldCancelCatchupOnCanvasClick(c));
+
+			// Clean focused open-canvas click cancels!
+			c.catchupPillClicked = false;
+			c.appFocusedPrevFrame = true;
+			c.mouseLeftClicked = true;
+			CHECK(Smash4SpectateOverlay::ShouldCancelCatchupOnCanvasClick(c));
+
+			// P2 #11: Secondary pill sits cleanly in upper-center safe zone (never overlapping bottom 1P-4P HUD or top-right pill).
+			const Smash4SpectateOverlay::SafeRect safe720{ 0.0f, 0.0f, 1280.0f, 720.0f, 1.0f };
+			const auto topCenter = Smash4SpectateOverlay::ComputeTopCenterPillBounds(safe720, 480.0f, 30.0f);
+			const auto topRight = Smash4SpectateOverlay::ComputeTopRightPillBounds(safe720, 220.0f, 30.0f);
+			CHECK(topCenter.y0 >= 10.0f && topCenter.y1 < topRight.y0);
+			CHECK(topCenter.y1 < 100.0f); // completely clear of bottom 1P-4P fighter %/stock HUD (y>=560)
+			CHECK(std::fabs((topCenter.x0 + topCenter.x1) * 0.5f - 640.0f) <= 1.0f);
+		}
+
+		// 2. P1 #3: Controller cancel edge detector (held button ignored, rising edges of NavInputs / Emu / GC cancel, chat text input suppressed).
+		{
+			Smash4SpectateOverlay::EndCountdownCancelTracker tr{};
+			Smash4SpectateOverlay::EndCountdownInputSnapshot snap{};
+			snap.navButtonsMask = 0x01u;
+			snap.emuControllerButtons[0] = 0x02ull;
+			snap.gcPortButtons[0] = 0x0100u; // A already held when countdown starts
+			CHECK(!Smash4SpectateOverlay::DetectEndCountdownCancelEdge(tr, true, false, snap));
+			CHECK(tr.armed);
+			// Same held buttons on next frame -> still false.
+			CHECK(!Smash4SpectateOverlay::DetectEndCountdownCancelEdge(tr, true, false, snap));
+
+			// Rising edge on NavInputs (e.g. B / Cancel) -> cancels!
+			snap.navButtonsMask |= 0x02u;
+			CHECK(Smash4SpectateOverlay::DetectEndCountdownCancelEdge(tr, true, false, snap));
+
+			// Reset and test rising edge on emulated controller (SDL/XInput Start/A/B).
+			CHECK(!Smash4SpectateOverlay::DetectEndCountdownCancelEdge(tr, false, false, snap));
+			snap = {};
+			CHECK(!Smash4SpectateOverlay::DetectEndCountdownCancelEdge(tr, true, false, snap));
+			snap.emuControllerButtons[1] = 0x04ull;
+			CHECK(Smash4SpectateOverlay::DetectEndCountdownCancelEdge(tr, true, false, snap));
+
+			// Reset and test rising edge on native WUP-028 GameCube adapter button (START on port 3).
+			CHECK(!Smash4SpectateOverlay::DetectEndCountdownCancelEdge(tr, false, false, snap));
+			snap = {};
+			CHECK(!Smash4SpectateOverlay::DetectEndCountdownCancelEdge(tr, true, false, snap));
+			snap.gcPortButtons[3] = 0x1000u;
+			CHECK(Smash4SpectateOverlay::DetectEndCountdownCancelEdge(tr, true, false, snap));
+
+			// Typing in chat (wantTextInput=true) suppresses cancel.
+			CHECK(!Smash4SpectateOverlay::DetectEndCountdownCancelEdge(tr, false, false, snap));
+			snap = {};
+			CHECK(!Smash4SpectateOverlay::DetectEndCountdownCancelEdge(tr, true, true, snap));
+			snap.anyKeyboardKeyPressed = true;
+			snap.gcPortButtons[0] = 0x0200u;
+			CHECK(!Smash4SpectateOverlay::DetectEndCountdownCancelEdge(tr, true, true, snap));
+		}
+
+		// 3. P1 #3 (final-frame freeze) + P1 #5 (cold boot exclusion & byte-progress reset) + P2 #10 (gameEnded catch-up math).
+		{
+			// P2 #10: When gameEnded == true, targetBufferFrames (180) is NOT subtracted.
+			Smash4Spectate::CatchupProgressState cp{};
+			Smash4Spectate::UpdateCatchupProgress(cp, true, 0u, 1000u, 180u, /*gameEnded=*/true, 1000u);
+			// Advance 90 frames in 1000ms -> 1.5x speed; jump to frame 820 (180f before end).
+			Smash4Spectate::UpdateCatchupProgress(cp, true, 90u, 1000u, 180u, /*gameEnded=*/true, 2000u);
+			Smash4Spectate::UpdateCatchupProgress(cp, true, 820u, 1000u, 180u, /*gameEnded=*/true, 2100u);
+			CHECK(cp.percent == 82u); // NOT prematurely 99%!
+			CHECK(cp.etaSeconds == 2u); // 180f / 60 = 3s at 1.5x = 2s (NOT 1s!)
+
+			// P1 #5: Cold boot (!baseSnapshotReady) and headerArmed pre-launch NEVER trigger busy explainer;
+			// arriving bytes/frames during kBuffering reset waitingSinceMs!
+			CHECK(!Smash4Spectate::ShouldCountWaitingForBusyExplainer(
+				false, false, false, /*baseSnapshotReady=*/false, false, false, Smash4Spectate::UiPillPhase::kLoading));
+			CHECK(!Smash4Spectate::ShouldCountWaitingForBusyExplainer(
+				false, false, false, /*baseSnapshotReady=*/true, false, /*headerArmed=*/true, Smash4Spectate::UiPillPhase::kLoading));
+			CHECK(Smash4Spectate::ShouldCountWaitingForBusyExplainer(
+				false, false, false, /*baseSnapshotReady=*/true, false, /*headerArmed=*/false, Smash4Spectate::UiPillPhase::kLoading));
+			CHECK(Smash4Spectate::ShouldCountWaitingForBusyExplainer(
+				false, false, false, /*baseSnapshotReady=*/true, true, true, Smash4Spectate::UiPillPhase::kBuffering));
+
+			Smash4Spectate::WaitingExplainerState we{};
+			Smash4Spectate::UpdateWaitingExplainer(we, true, 1000u, /*observedBytes=*/100u, /*observedFrames=*/60u);
+			Smash4Spectate::UpdateWaitingExplainer(we, true, 11000u, /*observedBytes=*/100u, /*observedFrames=*/60u);
+			CHECK(!we.showBusyExplainer);
+			// New chunk arrives at t=11000ms -> resets waitingSinceMs!
+			Smash4Spectate::UpdateWaitingExplainer(we, true, 11000u, /*observedBytes=*/240u, /*observedFrames=*/90u);
+			CHECK(!we.showBusyExplainer);
+			CHECK(we.waitingSeconds == 0u);
+			// At t=17000ms (only 6s after chunk arrived, even though 16s after initial wait), still hidden!
+			Smash4Spectate::UpdateWaitingExplainer(we, true, 17000u, /*observedBytes=*/240u, /*observedFrames=*/90u);
+			CHECK(!we.showBusyExplainer);
+			// At t=26000ms (full 15s of silence since last bytes) -> now shown!
+			Smash4Spectate::UpdateWaitingExplainer(we, true, 26000u, /*observedBytes=*/240u, /*observedFrames=*/90u);
+			CHECK(we.showBusyExplainer);
+
+			// P1 #3: ShouldFreezeGuestSimAtGameEnd pure truth table + multi-threaded freeze/wakeup check.
+			CHECK(Smash4Spectate::ShouldFreezeGuestSimAtGameEnd(true, false, false, false, false, true, true, false, false));
+			CHECK(Smash4Spectate::ShouldFreezeGuestSimAtGameEnd(true, false, false, false, false, false, false, false, false));
+			CHECK(!Smash4Spectate::ShouldFreezeGuestSimAtGameEnd(true, false, false, false, false, true, true, false, /*expired=*/true));
+			CHECK(!Smash4Spectate::ShouldFreezeGuestSimAtGameEnd(true, /*hasNext=*/true, false, false, false, false, false, false, false));
+
+			const fs::path tmpDir = fs::temp_directory_path() / "cemu_spectate_p1_hold_coldboot_test";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+			const fs::path commPath = tmpDir / "hold_comm.json";
+			const fs::path statusPath = tmpDir / "hold_comm.json.status.json";
+			const fs::path g1Path = tmpDir / "hold_game1.sm4live";
+			WriteAllBytes(g1Path, BuildSm4LiveBytes(4196250911u, 1u, 60u, /*includeEnd=*/true, 0x1122334455667788ULL));
+			WriteAllText(commPath,
+				std::string(R"({"mode":"mirror","commandId":"cmd-hold","streamOver":true,"closeOnEnd":true,"queue":[{"path":")") +
+				"hold_game1.sm4live" + R"(","cut":false}]})");
+
+			// Cold boot >= 20s BEFORE BaseSnapshot MUST NOT show busy-connection explainer!
+			Smash4Spectate::SetTestClockMsForTest(50000u);
+			Smash4Spectate::InitWithCommPathForTest(commPath);
+			CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/false, /*inMatch=*/false));
+			Smash4Spectate::SetTestClockMsForTest(70000u);
+			CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/false, /*inMatch=*/false));
+			CHECK(!Smash4Spectate::GetOverlaySnapshot().showBusyConnectionExplainer);
+
+			// Launch & play through all 60 frames to kGameEnded -> RunEndCountdownHoldStepForTest
+			// genuinely holds guest sim frozen and invokes repaint callback until CancelEndCountdown wakes it!
+			bool launched = false;
+			CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/false, &launched));
+			CHECK(launched);
+			Smash4Spectate::OnMatchSimStarted();
+			for (int i = 0; i < 65; ++i)
+				CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/true));
+			CHECK(Smash4Spectate::GetOverlaySnapshot().endCountdownActive);
+
+			static std::atomic<int> s_holdRepaints{ 0 };
+			s_holdRepaints.store(0, std::memory_order_release);
+			Smash4Spectate::RegisterBufferingRepaintCallback([]() noexcept {
+				s_holdRepaints.fetch_add(1, std::memory_order_relaxed);
+			});
+			std::atomic<bool> holdReturned{ false };
+			std::thread waker([&]() {
+				std::this_thread::sleep_for(std::chrono::milliseconds(40));
+				Smash4Spectate::CancelEndCountdown();
+				std::this_thread::sleep_for(std::chrono::milliseconds(30));
+				Smash4Spectate::RequestExitSpectate();
+			});
+			const bool froze = Smash4Spectate::RunEndCountdownHoldStepForTest(2000u);
+			holdReturned.store(true, std::memory_order_release);
+			waker.join();
+			Smash4Spectate::RegisterBufferingRepaintCallback(nullptr);
+			CHECK(froze);
+			CHECK(holdReturned.load(std::memory_order_acquire));
+			CHECK(s_holdRepaints.load(std::memory_order_acquire) >= 1);
+			CHECK(!Smash4Spectate::GetOverlaySnapshot().endCountdownActive);
+
+			Smash4Spectate::SetTestClockMsForTest(std::nullopt);
+			Smash4Spectate::Shutdown();
+			fs::remove_all(tmpDir, ec);
+		}
+
+		// 4. P0 #2 (CoreBackendSpectate): Shutdown while paused (0 /resume, 1 /stop, worker joined),
+		//    ResetSpectateStateLocked while paused (0 HTTP, worker NOT respawned), and normal post-game
+		//    drain while paused with a STRICTLY SYNCHRONOUS test HTTP sink (zero mutex deadlock;
+		//    role=witness drops stale chunks -> 0 chunks; role=primary drains from exact fromFrame + S4SE).
+		{
+			const fs::path tmpDir = fs::temp_directory_path() / "cemu_spectate_p0_2_corebackend_test";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+			WriteAllText(tmpDir / "user.json",
+				R"({"uid":"u-p02","playKey":"pk-p02","connectCode":"P02#123","displayName":"P02Host","accountsUrl":"http://127.0.0.1:18082"})");
+
+			const auto steadyNowUs = []() -> uint64_t {
+				return static_cast<uint64_t>(
+					std::chrono::duration_cast<std::chrono::microseconds>(
+						std::chrono::steady_clock::now().time_since_epoch()).count());
+			};
+
+			auto setupPausedPrimary = [&](const char* matchId,
+			                              const std::string& resumeRoleJson,
+			                              std::mutex& capMtx,
+			                              std::vector<std::string>& urls,
+			                              std::vector<std::string>& chunkBodies,
+			                              bool synchronousSink) {
+				ForGloryOnline::CoreBackend::SetActive(true);
+				ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43118u, "http://127.0.0.1:18082");
+				ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(
+					[&, resumeRoleJson, synchronousSink](
+						const std::string&,
+						const std::string& url,
+						const std::string& body,
+						const std::vector<std::pair<std::string, std::string>>&,
+						std::function<void(smash4_online::HttpPostResponse)> cb) {
+						{
+							std::lock_guard lk(capMtx);
+							urls.push_back(url);
+							if (url.find("/chunk") != std::string::npos)
+								chunkBodies.push_back(body);
+						}
+						if (!synchronousSink || !cb)
+							return;
+						if (url.find("/v1/live/offer") != std::string::npos)
+							cb({ true, 200, R"({"role":"primary","fromFrame":0,"rateBps":24576})", {} });
+						else if (url.find("/resume") != std::string::npos)
+							cb({ true, 200, resumeRoleJson, {} });
+						else if (url.find("/chunk") != std::string::npos)
+							cb({ true, 200, R"({"accepted":true})", {} });
+						else
+							cb({ true, 200, R"({"ok":true})", {} });
+					});
+
+				const auto setup = MakeDoublesSetup(0xDEADBEEF00000002ULL, 1u);
+				ForGloryOnline::CoreBackend::SpectateMatchMeta sm{};
+				sm.matchId = matchId;
+				sm.gameNumber = 1u;
+				sm.localSlot = 0u;
+				sm.listed = true;
+				sm.mode = "ranked";
+				sm.setupOpt = &setup;
+				ForGloryOnline::CoreBackend::SpectateBeginMatch(sm);
+				CHECK(ForGloryOnline::CoreBackend::GetSpectateUploaderStats().role == smash4_online::SpectateRole::kPrimary);
+
+				std::array<wiiunet::smash4::Smash4Pad, wiiunet::kMaxPlayers> pads{};
+				for (int32_t f = 0; f < 60; ++f)
+					CHECK(ForGloryOnline::CoreBackend::SpectatePushConfirmedFrame(f, 0x0Fu, pads, 4u, 0x7000u + static_cast<uint32_t>(f)));
+				const uint64_t t0 = steadyNowUs();
+				ForGloryOnline::CoreBackend::SpectatePumpOnce(t0 + 1'000'000ull);
+				// Trigger congestion pause via 5f rollback spike.
+				ForGloryOnline::CoreBackend::SpectateObserveTransportMetricsForTest(
+					t0 + 1'100'000ull, 20.0f, 60u, 1u, 5u, 5u, 0u, nullptr);
+				ForGloryOnline::CoreBackend::SpectatePumpOnce(t0 + 1'200'000ull);
+				CHECK(ForGloryOnline::CoreBackend::GetSpectateUploaderStats().paused_for_congestion);
+			};
+
+			auto countUrl = [](std::mutex& m, const std::vector<std::string>& urls, const char* needle) -> size_t {
+				std::lock_guard lk(m);
+				size_t n = 0u;
+				for (const auto& u : urls)
+					if (u.find(needle) != std::string::npos)
+						++n;
+				return n;
+			};
+
+			// Subtest A: Shutdown() while paused -> ZERO /resume, 1 /stop (2s timeout), worker cleanly joined!
+			{
+				std::mutex m;
+				std::vector<std::string> urls;
+				std::vector<std::string> chunks;
+				ForGloryOnline::CoreBackend::Detail::ResetLastSpectateStopTimeoutMsForTest();
+				setupPausedPrimary("m-801-1111111122222222", R"({"role":"primary","fromFrame":30})", m, urls, chunks, true);
+				const size_t chunksBeforeShutdown = countUrl(m, urls, "/chunk");
+				ForGloryOnline::CoreBackend::Shutdown();
+				ForGloryOnline::CoreBackend::SetActive(false);
+				CHECK(countUrl(m, urls, "/resume") == 0u);
+				CHECK(countUrl(m, urls, "/stop") == 1u);
+				CHECK(countUrl(m, urls, "/chunk") == chunksBeforeShutdown);
+				CHECK(ForGloryOnline::CoreBackend::Detail::GetLastSpectateStopTimeoutMsForTest() == 2000u);
+				CHECK(!ForGloryOnline::CoreBackend::Detail::IsHttpWorkerJoinableForTest());
+			}
+
+			// Subtest B: ResetSpectateStateLocked() while paused -> ZERO HTTP (no /resume, no /stop) and no worker respawn!
+			{
+				std::mutex m;
+				std::vector<std::string> urls;
+				std::vector<std::string> chunks;
+				setupPausedPrimary("m-802-1111111133333333", R"({"role":"primary","fromFrame":30})", m, urls, chunks, true);
+				const size_t urlsBeforeReset = urls.size();
+				ForGloryOnline::CoreBackend::Detail::ResetSpectateStateLocked();
+				CHECK(urls.size() == urlsBeforeReset);
+				ForGloryOnline::CoreBackend::Shutdown();
+				ForGloryOnline::CoreBackend::SetActive(false);
+				CHECK(!ForGloryOnline::CoreBackend::Detail::IsHttpWorkerJoinableForTest());
+			}
+
+			// Subtest C: Normal game end while paused + synchronous sink replying role=witness ->
+			// ZERO deadlock on g_spectateUploaderMtx, 1 /resume, ZERO stale post-pause chunks (no 403 NotPrimary)!
+			{
+				std::mutex m;
+				std::vector<std::string> urls;
+				std::vector<std::string> chunks;
+				setupPausedPrimary("m-803-1111111144444444", R"({"role":"witness","fromFrame":60,"rateBps":0})", m, urls, chunks, true);
+				const size_t chunksBeforeEnd = countUrl(m, urls, "/chunk");
+				ForGloryOnline::CoreBackend::ReplayEndGame("{}", 60u);
+				ForGloryOnline::CoreBackend::SpectateEndGame();
+				CHECK(countUrl(m, urls, "/resume") == 1u);
+				CHECK(countUrl(m, urls, "/chunk") == chunksBeforeEnd); // ZERO stale Primary chunks sent!
+				CHECK(!ForGloryOnline::CoreBackend::GetSpectateUploaderStats().active);
+				ForGloryOnline::CoreBackend::Shutdown();
+				ForGloryOnline::CoreBackend::SetActive(false);
+			}
+
+			// Subtest D: Normal game end while paused + synchronous sink replying role=primary fromFrame=30 ->
+			// ZERO deadlock, drains frames from 30 + S4SE cleanly!
+			{
+				std::mutex m;
+				std::vector<std::string> urls;
+				std::vector<std::string> chunks;
+				setupPausedPrimary("m-804-1111111155555555", R"({"role":"primary","fromFrame":30,"rateBps":24576})", m, urls, chunks, true);
+				const size_t chunksBeforeEnd = countUrl(m, urls, "/chunk");
+				ForGloryOnline::CoreBackend::ReplayEndGame("{}", 60u);
+				ForGloryOnline::CoreBackend::SpectateEndGame();
+				CHECK(countUrl(m, urls, "/resume") == 1u);
+				CHECK(countUrl(m, urls, "/chunk") > chunksBeforeEnd);
+				CHECK(!ForGloryOnline::CoreBackend::GetSpectateUploaderStats().active);
+				ForGloryOnline::CoreBackend::Shutdown();
+				ForGloryOnline::CoreBackend::SetActive(false);
+			}
+
+			// Subtest E: Failed POST /chunk (transient 429/timeout) retries exact chunk
+			// in-place (0 dropped frames -> 0 400 NonContiguousFrame!), AND permanent drop after
+			// retries exhaust prepends a resync S4SH before the next S4SF (0 400 storm!).
+			{
+				auto decodeChunkKindAndFirstFrame = [](const std::string& body,
+				                                       smash4_online::SpectateChunkKind& outKind,
+				                                       int32_t& outFirstFrame) -> bool {
+					static constexpr int8_t kDec[128] = {
+						-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+						-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+						-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+						52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+						-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+						15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+						-1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+						41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1
+					};
+					picojson::value cv;
+					if (!picojson::parse(cv, body).empty() || !cv.is<picojson::object>())
+						return false;
+					const auto& co = cv.get<picojson::object>();
+					const auto it = co.find("dataB64");
+					if (it == co.end() || !it->second.is<std::string>())
+						return false;
+					std::vector<uint8_t> wire;
+					uint32_t acc = 0u;
+					int bits = 0;
+					for (unsigned char c : it->second.get<std::string>())
+					{
+						if (c == '=' || c >= 128u || kDec[c] < 0) continue;
+						acc = (acc << 6) | static_cast<uint32_t>(kDec[c]);
+						bits += 6;
+						if (bits >= 8) { bits -= 8; wire.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu)); }
+					}
+					smash4_online::SpectateChunk dec{};
+					if (smash4_online::decode_spectate_chunk(wire.data(), wire.size(), dec) !=
+					    smash4_online::SpectateDecodeStatus::kOk)
+						return false;
+					outKind = dec.header.kind;
+					outFirstFrame = (dec.header.kind == smash4_online::SpectateChunkKind::kFrames)
+						? dec.frame_chunk.first_frame
+						: -1;
+					return true;
+				};
+
+				std::mutex m;
+				int failCountForF0 = 0;
+				int failCountForF30 = 0;
+				int accepted400Count = 0;
+				bool resyncPending = false;
+				int32_t expectedNextFrame = 0;
+				std::vector<std::pair<smash4_online::SpectateChunkKind, int32_t>> delivered;
+
+				ForGloryOnline::CoreBackend::SetActive(true);
+				ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43119u, "http://127.0.0.1:18082");
+				ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(
+					[&](const std::string&,
+					    const std::string& url,
+					    const std::string& body,
+					    const std::vector<std::pair<std::string, std::string>>&,
+					    std::function<void(smash4_online::HttpPostResponse)> cb) {
+						if (url.find("/v1/live/offer") != std::string::npos)
+						{
+							cb({ true, 200, R"({"role":"primary","fromFrame":0,"rateBps":24576})", {} });
+							return;
+						}
+						if (url.find("/chunk") != std::string::npos)
+						{
+							smash4_online::SpectateChunkKind kind{};
+							int32_t firstFrame = -1;
+							CHECK(decodeChunkKindAndFirstFrame(body, kind, firstFrame));
+							std::lock_guard lk(m);
+							// Inject 1 transient 429 on firstFrame=0 -> must retry exact chunk & succeed!
+							if (kind == smash4_online::SpectateChunkKind::kFrames && firstFrame == 0 && failCountForF0 < 1)
+							{
+								++failCountForF0;
+								cb({ true, 429, R"({"error":"rate_limited"})", {} });
+								return;
+							}
+							// Inject 3 consecutive 503 failures on firstFrame=30 (exhausting 2 retries) ->
+							// must prepend resync S4SH BEFORE firstFrame=60 so mm accepts f=60 with 200!
+							if (kind == smash4_online::SpectateChunkKind::kFrames && firstFrame == 30 && failCountForF30 < 3)
+							{
+								++failCountForF30;
+								cb({ false, 0, {}, {} });
+								return;
+							}
+							if (kind == smash4_online::SpectateChunkKind::kHeader)
+							{
+								resyncPending = true;
+								delivered.push_back({ kind, -1 });
+								cb({ true, 200, R"({"accepted":true})", {} });
+								return;
+							}
+							if (kind == smash4_online::SpectateChunkKind::kFrames)
+							{
+								if (firstFrame != expectedNextFrame && !resyncPending)
+								{
+									++accepted400Count;
+									cb({ true, 400, R"({"error":"NonContiguousFrame"})", {} });
+									return;
+								}
+								resyncPending = false;
+								expectedNextFrame = firstFrame + 30;
+								delivered.push_back({ kind, firstFrame });
+								cb({ true, 200, R"({"accepted":true})", {} });
+								return;
+							}
+							delivered.push_back({ kind, -1 });
+							cb({ true, 200, R"({"accepted":true})", {} });
+							return;
+						}
+						cb({ true, 200, R"({"ok":true})", {} });
+					});
+
+				const auto setup = MakeDoublesSetup(0xCAFEBABE00000773ULL, 1u);
+				ForGloryOnline::CoreBackend::SpectateMatchMeta sm{};
+				sm.matchId = "m-805-1111111166666666";
+				sm.gameNumber = 1u;
+				sm.localSlot = 0u;
+				sm.listed = true;
+				sm.mode = "ranked";
+				sm.setupOpt = &setup;
+				ForGloryOnline::CoreBackend::SpectateBeginMatch(sm);
+
+				std::array<wiiunet::smash4::Smash4Pad, wiiunet::kMaxPlayers> pads{};
+				for (int32_t f = 0; f < 120; ++f)
+					CHECK(ForGloryOnline::CoreBackend::SpectatePushConfirmedFrame(f, 0x0Fu, pads, 4u, 0x7730u + static_cast<uint32_t>(f)));
+
+				// End game -> post-game drain flushes S4SH + f=0 (retried once after 429) +
+				// f=30 (dropped after 2 retries -> resync S4SH prepended!) + f=60 + f=90 + S4SE.
+				ForGloryOnline::CoreBackend::ReplayEndGame("{}", 120u);
+				ForGloryOnline::CoreBackend::SpectateEndGame();
+
+				CHECK(failCountForF0 == 1);
+				CHECK(failCountForF30 == 3);
+				CHECK(accepted400Count == 0); // ZERO 400 NonContiguousFrame errors!
+				bool sawF0 = false, sawF60 = false, sawF90 = false, sawResyncBeforeF60 = false, sawEnd = false;
+				for (size_t i = 0u; i < delivered.size(); ++i)
+				{
+					if (delivered[i].first == smash4_online::SpectateChunkKind::kFrames && delivered[i].second == 0) sawF0 = true;
+					if (delivered[i].first == smash4_online::SpectateChunkKind::kFrames && delivered[i].second == 60)
+					{
+						sawF60 = true;
+						if (i > 0u && delivered[i - 1u].first == smash4_online::SpectateChunkKind::kHeader)
+							sawResyncBeforeF60 = true;
+					}
+					if (delivered[i].first == smash4_online::SpectateChunkKind::kFrames && delivered[i].second == 90) sawF90 = true;
+					if (delivered[i].first == smash4_online::SpectateChunkKind::kEnd) sawEnd = true;
+				}
+				CHECK(sawF0);
+				CHECK(sawResyncBeforeF60);
+				CHECK(sawF60);
+				CHECK(sawF90);
+				CHECK(sawEnd);
+
+				ForGloryOnline::CoreBackend::Shutdown();
+				ForGloryOnline::CoreBackend::SetActive(false);
+			}
+
+			ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(nullptr);
+			fs::remove_all(tmpDir, ec);
+		}
+	}
 } // namespace
 
 int main()
@@ -3435,6 +3955,7 @@ int main()
 	TestP1PostSetCloseAndSwitchPreserveQueuedStop();
 	TestP1SameStreamGame2OfferFifoBehindGame1Drain();
 	TestEndCountdownBusyExplainerAndCatchupUx();
+	TestSpectatePolishP0P1P2Regressions();
 
 #if defined(_WIN32)
 	::WSACleanup();
