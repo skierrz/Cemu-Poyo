@@ -139,6 +139,11 @@ namespace ForGloryOnline::Extensions
 			auto* slot = static_cast<ExtHookSlot*>(user);
 			if (!slot || !slot->fn)
 				return PoyoBridge::GuestHookAction::RunOriginal;
+			if (slot->va == smash4_online::mii_trophy::kVaFflInitCharModelCpuStep ||
+			    slot->va == smash4_online::mii_trophy::kVaFflInitCharModelGpuStep)
+			{
+				NotifyMiiOffscreenBakeActivity();
+			}
 			smash4_online::GuestCallContext gctx = MakeGuestCallContext(slot->va, ctx);
 			const smash4_online::HookAction act = slot->fn(gctx, slot->user);
 			return (act == smash4_online::HookAction::kReturn)
