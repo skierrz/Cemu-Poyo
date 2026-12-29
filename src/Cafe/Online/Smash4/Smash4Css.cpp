@@ -3767,11 +3767,12 @@ namespace Smash4Online::Detail
 			return;
 		if (roomStartAction == RoomCssStartAction::UnSitOut)
 		{
+			if (rm.localSlot < 0 || rm.localSlot >= 4)
+				return;
 			RoomSetSitOut(rm.localSlot, false);
 			{
 				std::lock_guard lk(g_mtx);
-				if (rm.localSlot >= 0 && rm.localSlot < 4)
-					g_lastCommittedPanel[rm.localSlot] = {};
+				g_lastCommittedPanel[rm.localSlot] = {};
 			}
 			g_pendingCssSfx.store(1u, std::memory_order_release);
 			return;

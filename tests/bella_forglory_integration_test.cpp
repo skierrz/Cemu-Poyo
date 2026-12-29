@@ -17721,6 +17721,9 @@ namespace
 			BFG_CHECK(drainLastMemberState(rxMs));
 			BFG_CHECK(rxMs.hasExt && rxMs.ext.action == smash4_online::RoomMemberAction::kForceSitOutOff && rxMs.ext.target_slot == 1u);
 
+			// Overflow bench seats (slot >= 4) MUST refuse un-sit-out locally on client as well.
+			BFG_CHECK(!BrawlOnlineCore::RoomSetSitOut(4, false));
+
 			// Host kick guest slot 2 -> emits Kick over wire; self-kick slot 0 refused!
 			BFG_CHECK(!BrawlOnlineCore::RoomKick(0));
 			BFG_CHECK(BrawlOnlineCore::RoomKick(2));

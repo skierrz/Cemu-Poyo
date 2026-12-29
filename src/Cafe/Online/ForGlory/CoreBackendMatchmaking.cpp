@@ -2602,6 +2602,11 @@ namespace ForGloryOnline::CoreBackend
 							g_room.slots[i].occupied = true;
 							g_room.slots[i].name = localTag;
 							g_room.slots[i].code = localCode;
+							if (newLocalSlot >= 4)
+							{
+								g_room.slots[i].sittingOut = true;
+								g_room.slots[i].ready = false;
+							}
 						}
 						else if (i < static_cast<size_t>(curP))
 						{
@@ -4083,6 +4088,8 @@ namespace ForGloryOnline::CoreBackend
 	{
 		std::lock_guard lk(Detail::g_mtx);
 		if (!Detail::g_room.inRoom || slot0to7 < 0 || slot0to7 >= wiiunet::kMaxPlayers)
+			return false;
+		if (!sitOut && slot0to7 >= 4)
 			return false;
 		const size_t minSlots = std::max<size_t>(4u, static_cast<size_t>(slot0to7) + 1u);
 		if (Detail::g_room.slots.size() < minSlots)
