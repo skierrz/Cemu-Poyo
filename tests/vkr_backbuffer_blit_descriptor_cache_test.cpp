@@ -426,6 +426,142 @@ namespace
 		VKBB_CHECK(cache.OwnerCount() == 0);
 		VKBB_CHECK(pool.liveSets == 0);
 	}
+
+	void TestBackbufferBlitPipelineCacheStructuredKeyAndRenderPassEviction()
+	{
+		VKRBackbufferBlit::PipelineCache<uint64_t> cache;
+
+		void* vsA = reinterpret_cast<void*>(0x0000020000001000ull);
+		void* fsA = reinterpret_cast<void*>(0x0000020000002000ull);
+		void* vsB = reinterpret_cast<void*>(0x0000020000001002ull);
+		void* fsB = reinterpret_cast<void*>(0x0000020000001FFEull); // vsA + fsA == vsB + fsB!
+
+		const uint64_t modVs1 = 0x1001ull;
+		const uint64_t modFs1 = 0x2001ull;
+		const uint64_t modFs2 = 0x2002ull;
+		const uint64_t layout1 = 0x3001ull;
+		const uint64_t rpDecoupled = 0x4001ull;
+		const uint64_t rpSwapchain = 0x4002ull;
+		const uint64_t rpPad = 0x4003ull;
+		const uint32_t fmtBgra8 = 44u;
+		const uint32_t fmtRgba8 = 37u;
+
+		// 1. Equal pointer sums (and swapped vs/fs) must produce distinct structured keys!
+		const auto kBase = VKRBackbufferBlit::MakePipelineKey(vsA, modVs1, fsA, modFs1, layout1, rpDecoupled, fmtBgra8, false);
+		const auto kSameSum = VKRBackbufferBlit::MakePipelineKey(vsB, modVs1, fsB, modFs1, layout1, rpDecoupled, fmtBgra8, false);
+		const auto kSwapped = VKRBackbufferBlit::MakePipelineKey(fsA, modVs1, vsA, modFs1, layout1, rpDecoupled, fmtBgra8, false);
+		const auto kDiffMod = VKRBackbufferBlit::MakePipelineKey(vsA, modVs1, fsA, modFs2, layout1, rpDecoupled, fmtBgra8, false);
+		const auto kDiffRp = VKRBackbufferBlit::MakePipelineKey(vsA, modVs1, fsA, modFs1, layout1, rpSwapchain, fmtBgra8, false);
+		const auto kDiffFmt = VKRBackbufferBlit::MakePipelineKey(vsA, modVs1, fsA, modFs1, layout1, rpSwapchain, fmtRgba8, false);
+		const auto kPadView = VKRBackbufferBlit::MakePipelineKey(vsA, modVs1, fsA, modFs1, layout1, rpPad, fmtBgra8, true);
+
+		VKBB_CHECK(cache.Insert(kBase, 101ull));
+		VKBB_CHECK(!cache.Insert(kBase, 999ull)); // duplicate insert rejected cleanly
+		VKBB_CHECK(cache.Insert(kSameSum, 102ull));
+		VKBB_CHECK(cache.Insert(kSwapped, 103ull));
+		VKBB_CHECK(cache.Insert(kDiffMod, 104ull));
+		VKBB_CHECK(cache.Insert(kDiffRp, 105ull));
+		VKBB_CHECK(cache.Insert(kDiffFmt, 106ull));
+		VKBB_CHECK(cache.Insert(kPadView, 107ull));
+		VKBB_CHECK(cache.Size() == 7u);
+
+		VKBB_CHECK(cache.Find(kBase) == 101ull);
+		VKBB_CHECK(cache.Find(kSameSum) == 102ull);
+		VKBB_CHECK(cache.Find(kSwapped) == 103ull);
+		VKBB_CHECK(cache.Find(kDiffMod) == 104ull);
+		VKBB_CHECK(cache.Find(kDiffRp) == 105ull);
+		VKBB_CHECK(cache.Find(kDiffFmt) == 106ull);
+		VKBB_CHECK(cache.Find(kPadView) == 107ull);
+
+		// 2. ShutdownDecoupledPresent() / RecreateSwapchain() evicts strictly pipelines bound to
+		//    the outgoing VkRenderPass while preserving unrelated renderpasses.
+		std::vector<uint64_t> destroyed;
+		const size_t evictedDecoupled = cache.EvictByRenderPass(
+			rpDecoupled, [&](uint64_t p) { destroyed.push_back(p); });
+		VKBB_CHECK(evictedDecoupled == 4u);
+		VKBB_CHECK(destroyed.size() == 4u);
+		VKBB_CHECK(cache.Find(kBase) == 0ull);
+		VKBB_CHECK(cache.Find(kDiffRp) == 105ull);
+		VKBB_CHECK(cache.Find(kDiffFmt) == 106ull);
+		VKBB_CHECK(cache.Find(kPadView) == 107ull);
+
+		const size_t evictedSwapchain = cache.EvictByRenderPass(
+			rpSwapchain, [&](uint64_t p) { destroyed.push_back(p); });
+		VKBB_CHECK(evictedSwapchain == 2u);
+		VKBB_CHECK(cache.Size() == 1u);
+		VKBB_CHECK(cache.Find(kPadView) == 107ull);
+
+		const size_t cleared = cache.Clear([&](uint64_t p) { destroyed.push_back(p); });
+		VKBB_CHECK(cleared == 1u);
+		VKBB_CHECK(cache.Empty());
+		VKBB_CHECK(destroyed.size() == 7u);
+	}
+
+	void TestShutdownDestructionQueueForceDrainTerminatesAfterSubmitThrow()
+	{
+		// Simulate ~VulkanRenderer() after SubmitCommandBuffer()/WaitCommandBufferFinished() throws:
+		// WaitDeviceIdle() returned, but m_countCommandBufferFinished did NOT advance past
+		// m_numSubmittedCmdBuffers. Previously, canDestroy() stayed permanently false and
+		// `while (!m_destructionQueue.empty()) ProcessDestructionQueue();` spun forever at 100% CPU.
+		struct MockDestructibleObj
+		{
+			uint64_t lastCmdBufferId{ 0 };
+			MockDestructibleObj* childToReleaseOnDelete{ nullptr };
+		};
+
+		uint64_t numSubmittedCmdBuffers = 42ull;
+		uint64_t countCommandBufferFinished = 41ull; // stuck behind numSubmittedCmdBuffers after throw!
+
+		auto canDestroy = [&](const MockDestructibleObj* o) noexcept -> bool {
+			return countCommandBufferFinished > o->lastCmdBufferId;
+		};
+
+		std::vector<MockDestructibleObj*> queue;
+		auto* child = new MockDestructibleObj{ 42ull, nullptr };
+		auto* parent = new MockDestructibleObj{ 42ull, child };
+		auto* retiredPipeline = new MockDestructibleObj{ 42ull, nullptr };
+		queue.push_back(parent);
+		queue.push_back(retiredPipeline);
+
+		// Confirm precondition: before force-advance, none of these objects are destroyable.
+		VKBB_CHECK(!canDestroy(parent));
+		VKBB_CHECK(!canDestroy(retiredPipeline));
+
+		bool lockHeld = false;
+		size_t destroyedObjs = 0;
+		const size_t drained = VKRBackbufferBlit::ForceDrainDestructionQueueAfterDeviceIdle(
+			queue,
+			numSubmittedCmdBuffers,
+			countCommandBufferFinished,
+			[&]() {
+				VKBB_CHECK(!lockHeld); // must never recursively deadlock
+				lockHeld = true;
+			},
+			[&]() {
+				VKBB_CHECK(lockHeld);
+				lockHeld = false;
+			},
+			[&](MockDestructibleObj* obj) {
+				VKBB_CHECK(!lockHeld); // destructors must run outside the queue spinlock!
+				VKBB_CHECK(canDestroy(obj));
+				if (obj->childToReleaseOnDelete)
+				{
+					// Simulate a destructor cascading a child onto m_destructionQueue.
+					VKBB_CHECK(!lockHeld);
+					lockHeld = true;
+					queue.push_back(obj->childToReleaseOnDelete);
+					lockHeld = false;
+				}
+				delete obj;
+				++destroyedObjs;
+			});
+
+		VKBB_CHECK(!lockHeld);
+		VKBB_CHECK(countCommandBufferFinished == numSubmittedCmdBuffers + 1ull);
+		VKBB_CHECK(queue.empty());
+		VKBB_CHECK(drained == 3u);
+		VKBB_CHECK(destroyedObjs == 3u);
+	}
 } // namespace
 
 int main()
@@ -437,6 +573,8 @@ int main()
 	Test500MatchesBoundedPoolAndZeroMapLeak();
 	Test500MatchesUniqueAddressesNeverExhaustPool();
 	TestEvictByViewUniqueIdCleansOwnerIndex();
+	TestBackbufferBlitPipelineCacheStructuredKeyAndRenderPassEviction();
+	TestShutdownDestructionQueueForceDrainTerminatesAfterSubmitThrow();
 
 	if (g_failures != 0)
 	{

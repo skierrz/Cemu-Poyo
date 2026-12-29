@@ -198,4 +198,196 @@ namespace VKRBackbufferBlit
 		std::unordered_map<Key, Entry, DescriptorKeyHash> m_entries;
 		std::unordered_map<uint64_t, std::vector<Key>> m_keysByOwner;
 	};
+
+	struct PipelineKey
+	{
+		uint64_t vertexShaderPtr{ 0 };
+		uint64_t vertexShaderModule{ 0 };
+		uint64_t fragmentShaderPtr{ 0 };
+		uint64_t fragmentShaderModule{ 0 };
+		uint64_t descriptorLayoutHandle{ 0 };
+		uint64_t renderPassHandle{ 0 };
+		uint32_t targetFormat{ 0 };
+		uint8_t padView{ 0 };
+
+		bool operator==(const PipelineKey& other) const noexcept = default;
+	};
+
+	struct PipelineKeyHash
+	{
+		static constexpr uint64_t Combine(uint64_t seed, uint64_t value) noexcept
+		{
+			return DescriptorKeyHash::Mix64(
+				seed ^ (DescriptorKeyHash::Mix64(value) + 0x9e3779b97f4a7c15ull + (seed << 6) + (seed >> 2)));
+		}
+
+		size_t operator()(const PipelineKey& k) const noexcept
+		{
+			uint64_t h = DescriptorKeyHash::Mix64(k.vertexShaderPtr);
+			h = Combine(h, k.vertexShaderModule);
+			h = Combine(h, k.fragmentShaderPtr);
+			h = Combine(h, k.fragmentShaderModule);
+			h = Combine(h, k.descriptorLayoutHandle);
+			h = Combine(h, k.renderPassHandle);
+			h = Combine(h, (static_cast<uint64_t>(k.targetFormat) << 8) | static_cast<uint64_t>(k.padView));
+			return static_cast<size_t>(h);
+		}
+	};
+
+	template <typename TVertexPtr, typename TVertexMod, typename TFragPtr, typename TFragMod, typename TLayout, typename TRenderPass, typename TFormat>
+	constexpr PipelineKey MakePipelineKey(
+		TVertexPtr vertexShader,
+		TVertexMod vertexModule,
+		TFragPtr fragmentShader,
+		TFragMod fragmentModule,
+		TLayout descriptorLayout,
+		TRenderPass renderPass,
+		TFormat targetFormat,
+		bool padView) noexcept
+	{
+		return PipelineKey{
+			HandleToU64(vertexShader),
+			HandleToU64(vertexModule),
+			HandleToU64(fragmentShader),
+			HandleToU64(fragmentModule),
+			HandleToU64(descriptorLayout),
+			HandleToU64(renderPass),
+			static_cast<uint32_t>(targetFormat),
+			static_cast<uint8_t>(padView ? 1u : 0u)
+		};
+	}
+
+	// Pipeline cache for TV/DRC backbuffer blits keyed by full shader/layout/renderPass/format/padView tuple.
+	template <typename TPipeline>
+	class PipelineCache
+	{
+	public:
+		using Key = PipelineKey;
+
+		TPipeline Find(const Key& key) const noexcept
+		{
+			const auto it = m_entries.find(key);
+			if (it == m_entries.cend())
+				return TPipeline{};
+			return it->second;
+		}
+
+		bool Insert(const Key& key, TPipeline pipeline)
+		{
+			auto [it, inserted] = m_entries.try_emplace(key, pipeline);
+			return inserted;
+		}
+
+		template <typename DestroyFn>
+		size_t EvictByRenderPass(uint64_t renderPassHandle, DestroyFn&& onDestroy)
+		{
+			if (m_entries.empty() || renderPassHandle == 0)
+				return 0;
+
+			std::vector<TPipeline> removed;
+			for (auto it = m_entries.begin(); it != m_entries.end();)
+			{
+				if (it->first.renderPassHandle == renderPassHandle)
+				{
+					removed.push_back(it->second);
+					it = m_entries.erase(it);
+				}
+				else
+				{
+					++it;
+				}
+			}
+
+			for (TPipeline& pipeline : removed)
+				onDestroy(pipeline);
+			return removed.size();
+		}
+
+		template <typename DestroyFn>
+		size_t EvictByPadView(bool padView, DestroyFn&& onDestroy)
+		{
+			if (m_entries.empty())
+				return 0;
+
+			const uint8_t target = padView ? 1u : 0u;
+			std::vector<TPipeline> removed;
+			for (auto it = m_entries.begin(); it != m_entries.end();)
+			{
+				if (it->first.padView == target)
+				{
+					removed.push_back(it->second);
+					it = m_entries.erase(it);
+				}
+				else
+				{
+					++it;
+				}
+			}
+
+			for (TPipeline& pipeline : removed)
+				onDestroy(pipeline);
+			return removed.size();
+		}
+
+		template <typename DestroyFn>
+		size_t Clear(DestroyFn&& onDestroy)
+		{
+			if (m_entries.empty())
+				return 0;
+
+			auto entries = std::move(m_entries);
+			m_entries.clear();
+			for (auto& [key, pipeline] : entries)
+				onDestroy(pipeline);
+			return entries.size();
+		}
+
+		size_t Size() const noexcept { return m_entries.size(); }
+		bool Empty() const noexcept { return m_entries.empty(); }
+
+	private:
+		std::unordered_map<Key, TPipeline, PipelineKeyHash> m_entries;
+	};
+
+	// Advances finished command buffer tracking past all submitted command buffers once
+	// vkDeviceWaitIdle() has returned during renderer destruction (including error/device-lost
+	// catch paths where SubmitCommandBuffer()/WaitCommandBufferFinished() threw before fences
+	// signaled). Prevents ~VulkanRenderer() from spinning forever on m_destructionQueue.
+	inline void ForceAdvanceFinishedCommandBufferCounter(
+		uint64_t numSubmittedCmdBuffers,
+		uint64_t& countCommandBufferFinished) noexcept
+	{
+		if (countCommandBufferFinished <= numSubmittedCmdBuffers)
+			countCommandBufferFinished = numSubmittedCmdBuffers + 1ull;
+	}
+
+	// Unconditionally drains all remaining destruction queue entries (and any children cascaded
+	// during object destruction) after vkDeviceWaitIdle() in renderer teardown.
+	template <typename TObjPtr, typename LockFn, typename UnlockFn, typename DeleteFn>
+	size_t ForceDrainDestructionQueueAfterDeviceIdle(
+		std::vector<TObjPtr>& queue,
+		uint64_t numSubmittedCmdBuffers,
+		uint64_t& countCommandBufferFinished,
+		LockFn&& lockQueue,
+		UnlockFn&& unlockQueue,
+		DeleteFn&& deleteObj)
+	{
+		ForceAdvanceFinishedCommandBufferCounter(numSubmittedCmdBuffers, countCommandBufferFinished);
+		size_t destroyed = 0;
+		for (;;)
+		{
+			std::vector<TObjPtr> batch;
+			lockQueue();
+			batch.swap(queue);
+			unlockQueue();
+			if (batch.empty())
+				break;
+			for (TObjPtr obj : batch)
+			{
+				deleteObj(obj);
+				++destroyed;
+			}
+		}
+		return destroyed;
+	}
 }

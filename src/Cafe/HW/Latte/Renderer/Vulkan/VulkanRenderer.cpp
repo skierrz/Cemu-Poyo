@@ -932,6 +932,11 @@ VulkanRenderer::~VulkanRenderer()
 			cemuLog_log(LogType::Force, "VulkanRenderer::~VulkanRenderer: ignoring unknown Vulkan submit/wait error during shutdown");
 			WaitDeviceIdle();
 		}
+		// Device is idle (normal or device-lost error path): advance finished command buffer
+		// counter past all submitted command buffers so teardown object releases never stall
+		// waiting on unsignaled fences.
+		VKRBackbufferBlit::ForceAdvanceFinishedCommandBufferCounter(
+			m_numSubmittedCmdBuffers, m_countCommandBufferFinished);
 	}
 
 	// shut down pipeline save thread
@@ -959,12 +964,7 @@ VulkanRenderer::~VulkanRenderer()
 	vkDestroyPipelineCache(m_logicalDevice, m_pipeline_cache, nullptr);
 
 	ClearBackbufferBlitDescriptorCache();
-
-	for(auto& i : m_backbufferBlitPipelineCache)
-	{
-		vkDestroyPipeline(m_logicalDevice, i.second, nullptr);
-	}
-	m_backbufferBlitPipelineCache = {};
+	ClearBackbufferBlitPipelineCache();
 
 	if(m_occlusionQueries.queryPool != VK_NULL_HANDLE)
 		vkDestroyQueryPool(m_logicalDevice, m_occlusionQueries.queryPool, nullptr);
@@ -1026,8 +1026,7 @@ VulkanRenderer::~VulkanRenderer()
 		vkDestroyDebugUtilsMessengerEXT(m_instance, m_debugCallback, nullptr);
 	}
 
-	while(!m_destructionQueue.empty())
-		ProcessDestructionQueue();
+	ForceDrainDestructionQueueForShutdown();
 
 	if (m_descriptorPool != VK_NULL_HANDLE)
 	{
@@ -2211,6 +2210,8 @@ void VulkanRenderer::ShutdownDecoupledPresent()
 		st.presentThread.join();
 
 	WaitDeviceIdle();
+	if (st.renderPass != VK_NULL_HANDLE)
+		EvictBackbufferBlitPipelinesForRenderPass(st.renderPass);
 	for (int i = 0; i < DecoupledPresentState::kPresentInFlight; ++i)
 	{
 		if (st.presentFences[i] != VK_NULL_HANDLE)
@@ -2694,6 +2695,13 @@ VkRenderPass VulkanRenderer::GetRenderTargetRenderPass(bool mainWindow) const
 	if (mainWindow && m_mainDecoupledPresent)
 		return m_mainDecoupledPresent->renderPass;
 	return GetChainInfo(mainWindow).m_swapchainRenderPass;
+}
+
+VkFormat VulkanRenderer::GetRenderTargetFormat(bool mainWindow) const
+{
+	if (mainWindow && m_mainDecoupledPresent)
+		return m_mainDecoupledPresent->format;
+	return GetChainInfo(mainWindow).m_surfaceFormat.format;
 }
 
 VkFramebuffer VulkanRenderer::GetRenderTargetFramebuffer(bool mainWindow) const
@@ -4023,22 +4031,30 @@ VkPipeline VulkanRenderer::backbufferBlit_createGraphicsPipeline(VkDescriptorSet
 {
 	RendererShaderVk* vertexRendererShader = static_cast<RendererShaderVk*>(shader->GetVertexShader());
 	RendererShaderVk* fragmentRendererShader = static_cast<RendererShaderVk*>(shader->GetFragmentShader());
+	VkShaderModule vertexModule = vertexRendererShader ? vertexRendererShader->GetShaderModule() : VK_NULL_HANDLE;
+	VkShaderModule fragmentModule = fragmentRendererShader ? fragmentRendererShader->GetShaderModule() : VK_NULL_HANDLE;
+	const VkRenderPass renderPass = GetRenderTargetRenderPass(!padView);
+	const VkFormat targetFormat = GetRenderTargetFormat(!padView);
 
-	uint64 hash = 0;
-	hash += (uint64)vertexRendererShader;
-	hash += (uint64)fragmentRendererShader;
-	hash += ((uint64)padView) << 1;
+	const VKRBackbufferBlit::PipelineKey cacheKey = VKRBackbufferBlit::MakePipelineKey(
+		vertexRendererShader,
+		vertexModule,
+		fragmentRendererShader,
+		fragmentModule,
+		descriptorLayout,
+		renderPass,
+		targetFormat,
+		padView);
 
-	const auto it = m_backbufferBlitPipelineCache.find(hash);
-	if (it != m_backbufferBlitPipelineCache.cend())
-		return it->second;
+	if (VkPipeline cachedPipeline = m_backbufferBlitPipelineCache.Find(cacheKey); cachedPipeline != VK_NULL_HANDLE)
+		return cachedPipeline;
 
 	std::vector<VkPipelineShaderStageCreateInfo> shaderStages;
 	if (vertexRendererShader)
-		shaderStages.emplace_back(CreatePipelineShaderStageCreateInfo(VK_SHADER_STAGE_VERTEX_BIT, vertexRendererShader->GetShaderModule(), "main"));
+		shaderStages.emplace_back(CreatePipelineShaderStageCreateInfo(VK_SHADER_STAGE_VERTEX_BIT, vertexModule, "main"));
 
 	if (fragmentRendererShader)
-		shaderStages.emplace_back(CreatePipelineShaderStageCreateInfo(VK_SHADER_STAGE_FRAGMENT_BIT, fragmentRendererShader->GetShaderModule(), "main"));
+		shaderStages.emplace_back(CreatePipelineShaderStageCreateInfo(VK_SHADER_STAGE_FRAGMENT_BIT, fragmentModule, "main"));
 
 	VkPipelineVertexInputStateCreateInfo vertexInputInfo{};
 	vertexInputInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
@@ -4117,7 +4133,7 @@ VkPipeline VulkanRenderer::backbufferBlit_createGraphicsPipeline(VkDescriptorSet
 	pipelineInfo.pMultisampleState = &multisampling;
 	pipelineInfo.pColorBlendState = &colorBlending;
 	pipelineInfo.layout = m_pipelineLayout;
-	pipelineInfo.renderPass = GetRenderTargetRenderPass(!padView);
+	pipelineInfo.renderPass = renderPass;
 	pipelineInfo.subpass = 0;
 	pipelineInfo.basePipelineHandle = VK_NULL_HANDLE;
 
@@ -4130,7 +4146,11 @@ VkPipeline VulkanRenderer::backbufferBlit_createGraphicsPipeline(VkDescriptorSet
 		throw std::runtime_error(fmt::format("Failed to create graphics pipeline: {}", result));
 	}
 
-	m_backbufferBlitPipelineCache[hash] = pipeline;
+	if (!m_backbufferBlitPipelineCache.Insert(cacheKey, pipeline))
+	{
+		vkDestroyPipeline(m_logicalDevice, pipeline, nullptr);
+		return m_backbufferBlitPipelineCache.Find(cacheKey);
+	}
 	m_pipeline_cache_semaphore.notify();
 
 	return pipeline;
@@ -4189,6 +4209,8 @@ void VulkanRenderer::RecreateSwapchain(bool mainWindow, bool skipCreate)
 	}
 
 	chainInfo.swapchainImageIndex = -1;
+	if (chainInfo.m_swapchainRenderPass != VK_NULL_HANDLE)
+		EvictBackbufferBlitPipelinesForRenderPass(chainInfo.m_swapchainRenderPass);
 	chainInfo.Cleanup();
 	chainInfo.m_desiredExtent = size;
 	if(!skipCreate)
@@ -4696,6 +4718,29 @@ void VulkanRenderer::ClearBackbufferBlitDescriptorCache()
 		});
 }
 
+void VulkanRenderer::ClearBackbufferBlitPipelineCache()
+{
+	m_backbufferBlitPipelineCache.Clear(
+		[this](VkPipeline pipeline)
+		{
+			if (pipeline != VK_NULL_HANDLE && m_logicalDevice != VK_NULL_HANDLE)
+				vkDestroyPipeline(m_logicalDevice, pipeline, nullptr);
+		});
+}
+
+void VulkanRenderer::EvictBackbufferBlitPipelinesForRenderPass(VkRenderPass renderPass)
+{
+	if (renderPass == VK_NULL_HANDLE)
+		return;
+	m_backbufferBlitPipelineCache.EvictByRenderPass(
+		VKRBackbufferBlit::HandleToU64(renderPass),
+		[this](VkPipeline pipeline)
+		{
+			if (pipeline != VK_NULL_HANDLE && m_logicalDevice != VK_NULL_HANDLE)
+				vkDestroyPipeline(m_logicalDevice, pipeline, nullptr);
+		});
+}
+
 void VulkanRenderer::InvalidateTextureDescriptorCaches()
 {
 	ClearBackbufferBlitDescriptorCache();
@@ -4812,6 +4857,17 @@ void VulkanRenderer::ProcessDestructionQueue()
 		++it;
 	}
 	m_spinlockDestructionQueue.unlock();
+}
+
+void VulkanRenderer::ForceDrainDestructionQueueForShutdown()
+{
+	VKRBackbufferBlit::ForceDrainDestructionQueueAfterDeviceIdle(
+		m_destructionQueue,
+		m_numSubmittedCmdBuffers,
+		m_countCommandBufferFinished,
+		[this]() { m_spinlockDestructionQueue.lock(); },
+		[this]() { m_spinlockDestructionQueue.unlock(); },
+		[](VKRDestructibleObject* obj) { delete obj; });
 }
 
 VkDescriptorSetInfo::~VkDescriptorSetInfo()

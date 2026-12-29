@@ -250,6 +250,8 @@ public:
 	void NotifyLatteCommandProcessorIdle() override;
 	void SurfaceSync(Latte::E_COHER_CNTL coher, MPTR address, uint32 size) override;
 	void ClearBackbufferBlitDescriptorCache();
+	void ClearBackbufferBlitPipelineCache();
+	void EvictBackbufferBlitPipelinesForRenderPass(VkRenderPass renderPass);
 	void InvalidateTextureDescriptorCaches() override;
 	void notifyDescriptorSetInfoDeleted(const VkDescriptorSetInfo* dsInfo);
 
@@ -272,6 +274,7 @@ public:
 	// resource destruction queue
 	void ReleaseDestructibleObject(VKRDestructibleObject* destructibleObject);
 	void ProcessDestructionQueue();
+	void ForceDrainDestructionQueueForShutdown();
 
 	FSpinlock m_spinlockDestructionQueue;
 	std::vector<VKRDestructibleObject*> m_destructionQueue;
@@ -460,6 +463,7 @@ private:
 	void DecoupledPresentThreadFunc();
 	bool UpdatePresentSwapchain();
 	VkRenderPass GetRenderTargetRenderPass(bool mainWindow) const;
+	VkFormat GetRenderTargetFormat(bool mainWindow) const;
 	VkFramebuffer GetRenderTargetFramebuffer(bool mainWindow) const;
 	VkImage GetRenderTargetImage(bool mainWindow) const;
 	VkExtent2D GetRenderTargetExtent(bool mainWindow) const;
@@ -644,7 +648,7 @@ private:
 	std::shared_mutex m_pipeline_cache_save_mutex;
 	std::thread m_pipeline_cache_save_thread;
 	VkPipelineCache m_pipeline_cache{ nullptr };
-	std::unordered_map<uint64, VkPipeline> m_backbufferBlitPipelineCache;
+	VKRBackbufferBlit::PipelineCache<VkPipeline> m_backbufferBlitPipelineCache;
 	VKRBackbufferBlit::DescriptorCache<VKRObjectDescriptorSet*> m_backbufferBlitDescriptorSetCache;
 	void releaseBackbufferBlitDescriptorSet(VKRObjectDescriptorSet* vkObjDS);
 	VkPipelineLayout m_pipelineLayout{nullptr};
