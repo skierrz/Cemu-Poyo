@@ -450,8 +450,8 @@ namespace Smash4Online::Detail
 	uint32_t g_s4ssMatchHash = 0;
 	int g_s4ssLocalSlot = 0;
 	std::chrono::steady_clock::time_point g_s4ssNextSend{};
-	std::chrono::steady_clock::time_point g_s4ssLastPeerRxAt{};
-	bool g_s4ssPeerEverSeen = false;
+	S4ssPeerLivenessTracker g_s4ssLiveness{};
+	bool g_s4ssLoggedGameNumMismatch = false;
 
 	void CloseS4ssSocket() noexcept
 	{
@@ -466,8 +466,8 @@ namespace Smash4Online::Detail
 #endif
 			g_s4ssRemotes.clear();
 			g_s4ssMatchHash = 0;
-			g_s4ssLastPeerRxAt = {};
-			g_s4ssPeerEverSeen = false;
+			g_s4ssLiveness.Clear();
+			g_s4ssLoggedGameNumMismatch = false;
 		}
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (relayToDetach)
@@ -514,6 +514,12 @@ namespace Smash4Online::Detail
 #endif
 			return;
 		}
+		uint8_t expectedPeerMask = 0u;
+		for (const auto& p : ho.players)
+		{
+			if (!p.isLocal && !p.isBot && p.slot >= 0 && p.slot < 4)
+				expectedPeerMask |= static_cast<uint8_t>(1u << p.slot);
+		}
 		g_shutdownDisconnectSent.store(false, std::memory_order_release);
 		std::lock_guard lk(g_s4ssMtx);
 		g_s4ssSock = std::move(sock);
@@ -525,10 +531,10 @@ namespace Smash4Online::Detail
 		g_s4ssLocalSlot = std::clamp(ho.localSlot, 0, 3);
 		const auto nowS4ss = std::chrono::steady_clock::now();
 		g_s4ssNextSend = nowS4ss;
-		g_s4ssLastPeerRxAt = nowS4ss;
-		g_s4ssPeerEverSeen = false;
-		cemuLog_log(LogType::Force, "[Smash4S4SS] Opened non-blocking UDP socket on port {} (slot={}, remotes={})",
-			g_s4ssSock.BoundPort(), g_s4ssLocalSlot, g_s4ssRemotes.size());
+		g_s4ssLiveness.Reset(static_cast<uint8_t>(g_s4ssLocalSlot), expectedPeerMask, SteadyNowMs());
+		g_s4ssLoggedGameNumMismatch = false;
+		cemuLog_log(LogType::Force, "[Smash4S4SS] Opened non-blocking UDP socket on port {} (slot={}, remotes={}, expectedMask=0x{:x})",
+			g_s4ssSock.BoundPort(), g_s4ssLocalSlot, g_s4ssRemotes.size(), static_cast<unsigned>(expectedPeerMask));
 	}
 
 	void SendS4ssPacket() noexcept
@@ -760,7 +766,7 @@ namespace Smash4Online::Detail
 		bool guestSendAckBurst = false;
 		bool turnSendAckBurst = false;
 
-		for (int iter = 0; iter < 16; ++iter)
+		for (int iter = 0; iter < 64; ++iter)
 		{
 			uint8_t rawRx[sizeof(PreMatchPacket)]{};
 			Online::UdpEndpoint fromEp{};
@@ -813,8 +819,7 @@ namespace Smash4Online::Detail
 			{
 				PairedCssDisconnectPacket dc{};
 				std::memcpy(&dc, rawRx, sizeof(dc));
-				if (anyonePicksMode &&
-				    IsValidRemoteDisconnectPacket(dc, static_cast<uint8_t>(localSlotSnap), matchHash))
+				if (IsValidRemoteDisconnectPacket(dc, static_cast<uint8_t>(localSlotSnap), matchHash))
 				{
 					g_sssPeerLeftRemote.store(true, std::memory_order_release);
 					cemuLog_log(LogType::Force, "[Smash4S4SS] Received S4DC from P{} -> exiting SSS to CSS",
@@ -831,8 +836,7 @@ namespace Smash4Online::Detail
 				if (IsValidRemoteKeepalivePacket(ka, static_cast<uint8_t>(localSlotSnap), matchHash))
 				{
 					std::lock_guard lk(g_s4ssMtx);
-					g_s4ssLastPeerRxAt = nowTp;
-					g_s4ssPeerEverSeen = true;
+					g_s4ssLiveness.OnPeerPacket(ka.slot, nowMs);
 				}
 				continue;
 			}
@@ -841,13 +845,32 @@ namespace Smash4Online::Detail
 			StageStrikePacket rx{};
 			std::memcpy(&rx, rawRx, sizeof(rx));
 			if (std::memcmp(rx.magic, "S4SS", 4) != 0 || rx.version != 2 ||
-			    rx.matchIdHash != matchHash || rx.gameNum != cur.game || rx.actionCount > 16)
+			    rx.matchIdHash != matchHash || rx.actionCount > 16)
 				continue;
+			if (rx.gameNum != cur.game)
+			{
+				bool shouldLog = false;
+				{
+					std::lock_guard lk(g_s4ssMtx);
+					if (!g_s4ssLoggedGameNumMismatch)
+					{
+						g_s4ssLoggedGameNumMismatch = true;
+						shouldLog = true;
+					}
+				}
+				if (shouldLog)
+				{
+					cemuLog_log(LogType::Force,
+						"[Smash4S4SS] Ignoring S4SS gameNum mismatch (rx.gameNum={}, local.game={}, actorSlot=P{})",
+						static_cast<unsigned>(rx.gameNum), static_cast<unsigned>(cur.game),
+						static_cast<int>(rx.actorSlot) + 1);
+				}
+				continue;
+			}
 			if (rx.actorSlot < 4u && static_cast<int>(rx.actorSlot) != localSlotSnap)
 			{
 				std::lock_guard lk(g_s4ssMtx);
-				g_s4ssLastPeerRxAt = nowTp;
-				g_s4ssPeerEverSeen = true;
+				g_s4ssLiveness.OnPeerPacket(rx.actorSlot, nowMs);
 			}
 
 			uint8_t remotePage = 0xFFu;
@@ -855,8 +878,8 @@ namespace Smash4Online::Detail
 			bool hasRemotePage = false;
 			UnpackS4ssCursorPad(rx.pad, remotePage, padPickedBy, hasRemotePage);
 
-			// Peer initiated Hold-Z disconnect while we are on Direct/Anyone-Picks StageSelectScene.
-			if ((rx.flags & kS4ssFlagPeerLeave) != 0u && anyonePicksMode)
+			// Peer initiated Hold-Z disconnect or window close while we are on StageSelectScene.
+			if ((rx.flags & kS4ssFlagPeerLeave) != 0u)
 			{
 				int localSlot = -1;
 				{
@@ -1032,12 +1055,18 @@ namespace Smash4Online::Detail
 								turnSendAckBurst = true;
 						}
 #if defined(ENABLE_4GLORY_PLUGIN)
-						if (IsForGloryMode() &&
-						    ForGloryOnline::Extensions::IsRankedSssActive() &&
-						    !ForGloryOnline::Extensions::IsRankedSss2v2TeamsActive())
+						if (IsForGloryMode() && ForGloryOnline::Extensions::IsRankedSssActive())
 						{
-							(void)ForGloryOnline::Extensions::ApplyRemoteRankedSss1v1Action(
-								rx.actionActors[i], rx.actionStages[i], actionIsOmega);
+							if (ForGloryOnline::Extensions::IsRankedSss2v2TeamsActive())
+							{
+								(void)ForGloryOnline::Extensions::ApplyRemoteRankedSss2v2Action(
+									rx.actionActors[i], rx.actionStages[i], actionIsOmega);
+							}
+							else
+							{
+								(void)ForGloryOnline::Extensions::ApplyRemoteRankedSss1v1Action(
+									rx.actionActors[i], rx.actionStages[i], actionIsOmega);
+							}
 						}
 #endif
 						cemuLog_log(LogType::Force, "[Smash4S4SS] Applied remote action idx={} actor=P{} stage={} omega={}",
@@ -1116,26 +1145,37 @@ namespace Smash4Online::Detail
 		}
 		if (anyonePicksMode && cur.decidedStage == 0xFFFFu)
 		{
-			bool peerEverSeen = false;
-			std::chrono::steady_clock::time_point lastRx{};
+			S4ssPeerLivenessVerdict verdict{};
+			uint8_t expectedMaskSnap = 0u;
 			{
 				std::lock_guard lk(g_s4ssMtx);
-				peerEverSeen = g_s4ssPeerEverSeen;
-				lastRx = g_s4ssLastPeerRxAt;
-			}
-			if (lastRx.time_since_epoch().count() > 0)
-			{
-				const uint64_t silentMs = (nowTp >= lastRx)
-					? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(nowTp - lastRx).count())
+				const uint64_t gapMs = (g_s4ssLiveness.lastTickMs > 0ull && nowMs >= g_s4ssLiveness.lastTickMs)
+					? (nowMs - g_s4ssLiveness.lastTickMs)
 					: 0ull;
-				if (EvaluateDirectSssPeerLiveness(true, peerEverSeen, silentMs))
+				g_s4ssLiveness.lastTickMs = nowMs;
+				const auto& disp = Smash4Online::GlobalHostDisplayTransitionState();
+				if (ShouldPauseSssTimeoutForHostDisplayStall(
+				        nowMs,
+				        disp.lastTransitionEndMs.load(std::memory_order_acquire),
+				        disp.lastStallMs.load(std::memory_order_acquire),
+				        gapMs))
 				{
-					g_sssPeerLeftRemote.store(true, std::memory_order_release);
-					cemuLog_log(LogType::Force,
-						"[Smash4S4SS] Direct SSS dead-peer timeout (seen={}, silentMs={}) -> exiting SSS to unpaired CSS",
-						peerEverSeen ? 1 : 0, static_cast<unsigned long long>(silentMs));
-					return true;
+					g_s4ssLiveness.ShiftDeadlinesForStall(gapMs);
 				}
+				expectedMaskSnap = g_s4ssLiveness.expectedPeerMask;
+				verdict = g_s4ssLiveness.Evaluate(true, nowMs);
+			}
+			if (verdict.timedOut)
+			{
+				g_sssPeerLeftRemote.store(true, std::memory_order_release);
+				cemuLog_log(LogType::Force,
+					"[Smash4S4SS] Direct/Room SSS dead-peer timeout (seenMask=0x{:x}, expectedMask=0x{:x}, deadMask=0x{:x}, deadSlot=P{}, silentMs={}) -> exiting SSS to CSS",
+					static_cast<unsigned>(verdict.seenPeerMask),
+					static_cast<unsigned>(expectedMaskSnap),
+					static_cast<unsigned>(verdict.deadPeerMask),
+					static_cast<int>(verdict.deadSlot) + 1,
+					static_cast<unsigned long long>(verdict.worstSilentMs));
+				return true;
 			}
 		}
 		return anyApplied;
@@ -3514,7 +3554,7 @@ namespace Smash4Online::Detail
 						g_roomRules.timeMinutes = std::min<uint8_t>(rrx.timeMinutes, 99u);
 						g_roomRules.damageRatio = std::clamp<uint8_t>(rrx.damageRatio, 5u, 20u);
 						g_roomRules.style = std::min<uint8_t>(rrx.style, 2u);
-						g_roomRules.itemFrequency = std::min<uint8_t>(rrx.itemFrequency, 4u);
+						g_roomRules.itemFrequency = std::min<uint8_t>(rrx.itemFrequency, 5u);
 						receivedRoomItemFreq = g_roomRules.itemFrequency;
 						if (g_roomRules.itemFrequency == 0u)
 						{

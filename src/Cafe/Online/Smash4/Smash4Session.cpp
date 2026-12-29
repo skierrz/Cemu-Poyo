@@ -4989,7 +4989,7 @@ namespace Smash4Online
 					if (g_sssAnyonePicksCoord.active && g_sssAnyonePicksCoord.isHost &&
 					    g_sssAnyonePicksCoord.decided && !g_sssAnyonePicksCoord.readyToFinish)
 					{
-						(void)g_sssAnyonePicksCoord.TickHostAckWait();
+						(void)g_sssAnyonePicksCoord.TickHostAckWaitMs(SteadyNowMs());
 					}
 				}
 				uint16_t readyStage = 0xFFFFu;

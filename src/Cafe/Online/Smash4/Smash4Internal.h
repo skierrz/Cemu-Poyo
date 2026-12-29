@@ -939,6 +939,7 @@ namespace Smash4Online::Detail
 	bool ApplyMeleeAbortFlags(uint32_t meleePausePtr) noexcept;
 
 	// ---- Smash4PeerTransport.cpp ----
+	uint64_t SteadyNowMs() noexcept;
 	void CloseS4pgSocket() noexcept;
 	void CloseS4cpSocket() noexcept;
 	void ClearCachedConfirmedS4skEcho() noexcept;

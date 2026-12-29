@@ -1647,8 +1647,36 @@ namespace Smash4Online::Detail
 
 		const bool validWinner = ShouldTreatMatchWinnerValid(
 			endReason, mr.numWinners, mr.isTeamBattle, mr.winnerSlot);
+		uint8_t activePlayerCount = 0u;
+		uint8_t matchSide0Team = 0u;
+		bool foundSide0Team = false;
+		for (int s = 0; s < 4; ++s)
+		{
+			if (g_activeSetup.players[s].active)
+			{
+				++activePlayerCount;
+				if (!foundSide0Team)
+				{
+					matchSide0Team = g_activeSetup.players[s].teamId;
+					foundSide0Team = true;
+				}
+			}
+		}
+		const uint8_t matchWinnerTeam = (mr.winnerSlot < 4u) ? g_activeSetup.players[mr.winnerSlot].teamId : 0u;
+		const uint8_t matchWinSide = ResolveRoomMatchResultWinSide(
+			g_activeSetup.teamBattle,
+			mr.winnerSlot,
+			matchWinnerTeam,
+			matchSide0Team,
+			false,
+			1u);
 		if (validWinner)
-			g_setWins[mr.winnerSlot]++;
+		{
+			if (g_activeSetup.teamBattle)
+				g_setWins[matchWinSide]++;
+			else
+				g_setWins[mr.winnerSlot]++;
+		}
 
 		g_pendingBo3NextGame = false;
 		g_pairedRematchState = PairedRematchState::Idle;
@@ -1660,7 +1688,7 @@ namespace Smash4Online::Detail
 			rep.end = 0u;
 			rep.game = gameNum;
 			rep.winner = mr.winnerSlot;
-			rep.numPlayers = 2;
+			rep.numPlayers = std::max<uint8_t>(2u, activePlayerCount);
 			rep.stageId = g_activeSetup.stageId;
 			rep.frames = static_cast<uint32_t>(Rollback::GetSimFrame());
 			for (int s = 0; s < 4; ++s)
@@ -1684,9 +1712,8 @@ namespace Smash4Online::Detail
 #if defined(ENABLE_4GLORY_PLUGIN)
 				if (IsForGloryMode())
 				{
-					const uint8_t winSide = (mr.winnerSlot == 1u) ? 1u : 0u;
 					(void)ForGloryOnline::Extensions::AdvanceRankedSssNextGame(
-						winSide, g_activeSetup.stageId, g_activeSetup.stageForm);
+						matchWinSide, g_activeSetup.stageId, g_activeSetup.stageForm);
 				}
 #endif
 			}

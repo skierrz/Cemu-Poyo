@@ -16085,6 +16085,142 @@ namespace
 			BFG_CHECK(kTeamA != kTeamB);
 		}
 
+		// ---- 3. #309 P0-B: Per-slot S4SS liveness tracker across 2P/3P/4P Rooms + F11 stall grace ----
+		{
+			// 4P Room Guest (slot 1), expecting Host (slot 0) + Guests (slots 2, 3).
+			Smash4Online::S4ssPeerLivenessTracker tr{};
+			tr.Reset(/*localSlot=*/1u, /*expectedPeerMask=*/0x0Fu, /*nowMs=*/1000ull);
+			BFG_CHECK(tr.expectedPeerMask == 0x0Du); // bits 0, 2, 3 (local bit 1 masked out)
+
+			// Guests 2 & 3 send packets continuously, while Host (slot 0) is completely silent!
+			// Old single-bool tracker hid the dead Host behind live Guest traffic -> permanent deadlock.
+			for (uint64_t t = 2000ull; t <= 12000ull; t += 1000ull)
+			{
+				tr.OnPeerPacket(2u, t);
+				tr.OnPeerPacket(3u, t);
+			}
+			const auto stillWaiting = tr.Evaluate(true, 12999ull);
+			BFG_CHECK(!stillWaiting.timedOut);
+
+			const auto hostSilentTimeout = tr.Evaluate(true, 13000ull);
+			BFG_CHECK(hostSilentTimeout.timedOut);
+			BFG_CHECK(hostSilentTimeout.deadSlot == 0u);
+			BFG_CHECK(hostSilentTimeout.deadPeerMask == 0x01u);
+			BFG_CHECK(hostSilentTimeout.seenPeerMask == 0x0Cu);
+
+			// Now test Host (slot 0) seeing all 3 Guests, then Guest 3 silently disconnects mid-SSS.
+			tr.Reset(/*localSlot=*/0u, /*expectedPeerMask=*/0x0Eu, /*nowMs=*/1000ull);
+			tr.OnPeerPacket(1u, 1200ull);
+			tr.OnPeerPacket(2u, 1200ull);
+			tr.OnPeerPacket(3u, 1200ull);
+			// Guests 1 & 2 keep talking up to deadPeerLimit, Guest 3 stopped at 1200ms.
+			const uint64_t deadLimit = Smash4Online::kS4ssDeadPeerTimeoutMs;
+			tr.OnPeerPacket(1u, 1200ull + deadLimit - 100ull);
+			tr.OnPeerPacket(2u, 1200ull + deadLimit - 100ull);
+			BFG_CHECK(!tr.Evaluate(true, 1200ull + deadLimit - 1ull).timedOut);
+			const auto guest3Dead = tr.Evaluate(true, 1200ull + deadLimit);
+			BFG_CHECK(guest3Dead.timedOut);
+			BFG_CHECK(guest3Dead.deadSlot == 3u);
+			BFG_CHECK(guest3Dead.deadPeerMask == 0x08u);
+
+			// Host display stall (e.g. F11 fullscreen swapchain recreate) shifts deadlines cleanly.
+			tr.ShiftDeadlinesForStall(2000ull);
+			BFG_CHECK(!tr.Evaluate(true, 1200ull + deadLimit + 1300ull).timedOut);
+			BFG_CHECK(tr.Evaluate(true, 1200ull + deadLimit + 2000ull).timedOut);
+		}
+
+		// ---- 4. #309 P0-B: AnyonePicksCoordinator wall-clock 2400ms Host ACK wait (4P slow SSS entry) ----
+		{
+			Smash4Online::AnyonePicksCoordinator hostCoord{};
+			hostCoord.Reset(/*localSlot=*/0u, /*remoteSlotMask=*/0x0Eu); // 4P Room: Guests 1, 2, 3
+			BFG_CHECK(hostCoord.SubmitLocalPick(2u, 0u));
+			BFG_CHECK(hostCoord.decided && !hostCoord.readyToFinish);
+			// At 0ms, 400ms (old 24f cutoff!), 650ms (report-309 Guest CSS->SSS load), 2399ms: still holds socket open!
+			BFG_CHECK(!hostCoord.TickHostAckWaitMs(5000ull));
+			BFG_CHECK(!hostCoord.TickHostAckWaitMs(5400ull));
+			BFG_CHECK(!hostCoord.TickHostAckWaitMs(5650ull));
+			BFG_CHECK(!hostCoord.TickHostAckWaitMs(7399ull));
+			BFG_CHECK(!hostCoord.readyToFinish);
+			// Once all 3 Guests ACK before 2400ms, finishes immediately on the next tick.
+			BFG_CHECK(hostCoord.ApplyRemoteAck(1u));
+			BFG_CHECK(hostCoord.ApplyRemoteAck(2u));
+			BFG_CHECK(!hostCoord.readyToFinish);
+			BFG_CHECK(hostCoord.ApplyRemoteAck(3u));
+			BFG_CHECK(hostCoord.readyToFinish);
+			BFG_CHECK(hostCoord.TickHostAckWaitMs(5700ull));
+
+			// If one Guest drops and never ACKs, bounded 2400ms wall-clock cap prevents deadlock.
+			Smash4Online::AnyonePicksCoordinator hostDrop{};
+			hostDrop.Reset(0u, 0x0Eu);
+			BFG_CHECK(hostDrop.SubmitLocalPick(1u, 0u));
+			BFG_CHECK(!hostDrop.TickHostAckWaitMs(10000ull));
+			BFG_CHECK(!hostDrop.TickHostAckWaitMs(12399ull));
+			BFG_CHECK(hostDrop.TickHostAckWaitMs(12400ull));
+			BFG_CHECK(hostDrop.readyToFinish);
+		}
+
+		// ---- 5. Room/Ranked SSS leave cleanup policy, 4P actor slot labels, and 2v2 first-striker side ----
+		{
+			BFG_CHECK(Smash4Online::ShouldRunRoomOrRankedSssLeaveCleanup(true, BrawlOnlineCore::SearchMode::Teams));
+			BFG_CHECK(Smash4Online::ShouldRunRoomOrRankedSssLeaveCleanup(true, BrawlOnlineCore::SearchMode::Unranked));
+			BFG_CHECK(Smash4Online::ShouldRunRoomOrRankedSssLeaveCleanup(false, BrawlOnlineCore::SearchMode::Ranked));
+			BFG_CHECK(!Smash4Online::ShouldRunRoomOrRankedSssLeaveCleanup(false, BrawlOnlineCore::SearchMode::Direct));
+			BFG_CHECK(!Smash4Online::ShouldRunRoomOrRankedSssLeaveCleanup(false, BrawlOnlineCore::SearchMode::Unranked));
+			BFG_CHECK(!Smash4Online::ShouldRunRoomOrRankedSssLeaveCleanup(false, BrawlOnlineCore::SearchMode::Twos));
+
+			BFG_CHECK(std::string(Smash4Online::FormatSssActorSlotLabel(0)) == "P1");
+			BFG_CHECK(std::string(Smash4Online::FormatSssActorSlotLabel(1)) == "P2");
+			BFG_CHECK(std::string(Smash4Online::FormatSssActorSlotLabel(2)) == "P3");
+			BFG_CHECK(std::string(Smash4Online::FormatSssActorSlotLabel(3)) == "P4");
+
+			// 2v2 {0,1} (Red, Side 0) vs {2,3} (Blue, Side 1): Side 1 captain is slot 2!
+			std::array<ForGloryOnline::Teams2v2SeatInput, 4> seats{};
+			seats[0] = { true, 0u };
+			seats[1] = { true, 0u };
+			seats[2] = { true, 1u };
+			seats[3] = { true, 1u };
+			const auto plan = ForGloryOnline::ResolveTeams2v2StageStrikePlan(seats);
+			BFG_CHECK(plan.valid);
+			BFG_CHECK(plan.captainSlot[0] == 0u && plan.captainSlot[1] == 2u);
+			BFG_CHECK(Smash4Online::ResolveRankedSssFirstStrikerSide(true, 0, true, plan.SideOfSlot(0)) == 0);
+			BFG_CHECK(Smash4Online::ResolveRankedSssFirstStrikerSide(true, 2, true, plan.SideOfSlot(2)) == 1);
+			BFG_CHECK(Smash4Online::ResolveRankedSssFirstStrikerSide(true, 1, false, -1) == 1);
+			BFG_CHECK(Smash4Online::ResolveRankedSssFirstStrikerSide(true, 2, false, -1) == -1);
+
+			// CoreBackend 2v2 StageSetup with {0,1} vs {2,3}: verify captain slot 2 remote strike + Side 1 win -> Game 2 ban.
+			ForGloryOnline::CoreBackend::StageSetupBeginCustom(
+				/*localPort=*/0, /*bestOf=*/3u,
+				{ 1u, 2u, 20u, 29u, 30u }, { 1u, 2u, 20u, 29u, 30u, 48u },
+				{ 1u, 2u, 1u }, /*bans=*/1u, /*dsr=*/true, /*anyonePicks=*/false,
+				/*alternateStages=*/false, /*freePickAllStages=*/false, /*isDoubles=*/true);
+			ForGloryOnline::CoreBackend::StageSetupConfigureTeams2v2(plan);
+			auto v = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(v.active && v.isDoubles && v.actorSlot == 0 && v.myTurn);
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(30u)); // Side 0 strikes Lylat
+			v = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(v.actorSlot == 2 && !v.myTurn);
+			// Side 1 captain (slot 2) strikes twice via remote S4SS sync!
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(2, 29u));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(2, 20u));
+			v = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(v.actorSlot == 0 && v.myTurn);
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(2u)); // Side 0 strikes FD -> BF (1) decided
+			v = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(v.decidedStage == 1u);
+
+			// Team 1 player P4 (slot 3) wins Game 1 -> Side 1 MUST get Game 2 ban (actorSlot == 2)!
+			ForGloryOnline::CoreBackend::StageSetupOnGameResult(/*winnerPort=*/3u, /*stageId=*/1u);
+			v = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(v.active && v.game == 2u && v.type == BrawlOnlineCore::StageStepType::Ban && v.actorSlot == 2 && !v.myTurn);
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(2, 20u)); // Side 1 bans Smashville
+			v = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(v.type == BrawlOnlineCore::StageStepType::Pick && v.actorSlot == 0 && v.myTurn);
+			// Preserve VeryHigh (5) item frequency across S4RR sync (matches Room Rules 0..5 & S4RM).
+			BFG_CHECK(Smash4Online::NormalizeRoomS4rrItemFrequency(5u, true) == 5u);
+			BFG_CHECK(Smash4Online::NormalizeRoomS4rrItemFrequency(6u, true) == 3u);
+			ForGloryOnline::CoreBackend::StageSetupEnd();
+		}
+
 		std::printf("  [PASS] Suite 68: Doubles & 4P Room Hardening (S4RM/S4MS/S4MP/S4SK, S4SS Liveness, 2v2 SSS, Auto-Delay)\n");
 	}
 } // namespace

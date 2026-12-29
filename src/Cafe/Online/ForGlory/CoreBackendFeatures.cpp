@@ -1613,13 +1613,20 @@ namespace ForGloryOnline::CoreBackend
 						Detail::g_stage.linkedStages.push_back(grp);
 				}
 			}
-			if (Detail::g_room.teams && Detail::g_room.slots.size() >= 4u)
+			if (Detail::g_room.teams && !Detail::g_room.slots.empty())
 			{
 				std::array<Teams2v2SeatInput, 4> seats{};
-				for (size_t i = 0u; i < 4u; ++i)
+				size_t activeIdx = 0u;
+				for (const auto& sl : Detail::g_room.slots)
 				{
-					seats[i].active = Detail::g_room.slots[i].occupied;
-					seats[i].team = Detail::g_room.slots[i].team;
+					if (!sl.occupied || sl.sittingOut)
+						continue;
+					if (activeIdx < 4u)
+					{
+						seats[activeIdx].active = true;
+						seats[activeIdx].team = sl.team;
+					}
+					++activeIdx;
 				}
 				const auto plan = ResolveTeams2v2StageStrikePlan(seats);
 				if (plan.valid)
@@ -2036,9 +2043,31 @@ namespace ForGloryOnline::CoreBackend
 			localSlot = Detail::g_rankedLocalSlot;
 			postHeaders = Detail::BuildRankedHeadersLocked(true);
 			getHeaders = Detail::BuildRankedHeadersLocked(false);
-			if (res.end == 0u && res.winner < 2u && !matchId.empty())
+			const bool isTeamReport = (res.numPlayers > 2u);
+			uint8_t bo3WinnerSide = 0xFFu;
+			if (res.end == 0u)
 			{
-				if (Detail::g_rankedLocalBo3.RecordNormalWinAndCheckDecided(std::max<uint32_t>(1u, res.game), res.winner))
+				if (isTeamReport && res.winner < 4u && (res.presentMask & static_cast<uint8_t>(1u << res.winner)) != 0u)
+				{
+					uint8_t side0Team = 0u;
+					for (int s = 0; s < 4; ++s)
+					{
+						if ((res.presentMask & static_cast<uint8_t>(1u << s)) != 0u)
+						{
+							side0Team = res.team[static_cast<size_t>(s)];
+							break;
+						}
+					}
+					bo3WinnerSide = (res.team[res.winner] != side0Team) ? 1u : 0u;
+				}
+				else if (res.winner < 2u)
+				{
+					bo3WinnerSide = res.winner;
+				}
+			}
+			if (res.end == 0u && bo3WinnerSide < 2u && !matchId.empty())
+			{
+				if (Detail::g_rankedLocalBo3.RecordNormalWinAndCheckDecided(std::max<uint32_t>(1u, res.game), bo3WinnerSide))
 				{
 					Detail::g_rankedSetOver = true;
 					locallyDecidedNow = true;
@@ -2090,13 +2119,23 @@ namespace ForGloryOnline::CoreBackend
 		if (!playKey.empty()) o["playKey"] = picojson::value(playKey);
 		o["matchId"] = picojson::value(matchId);
 		o["gameIndex"] = picojson::value(static_cast<double>(std::max<uint32_t>(1u, res.game)));
-		if (res.winner == static_cast<uint8_t>(localSlot))
+		const bool isTeamReport = (res.numPlayers > 2u);
+		const bool localWon = isTeamReport
+			? (res.winner < 4u && localSlot >= 0 && localSlot < 4 &&
+			   (res.presentMask & static_cast<uint8_t>(1u << localSlot)) != 0u &&
+			   (res.presentMask & static_cast<uint8_t>(1u << res.winner)) != 0u &&
+			   res.team[res.winner] == res.team[static_cast<size_t>(localSlot)])
+			: (res.winner == static_cast<uint8_t>(localSlot));
+		const bool opponentWon = isTeamReport
+			? (!localWon && res.winner < 4u && (res.presentMask & static_cast<uint8_t>(1u << res.winner)) != 0u)
+			: (res.winner < 2u && !localWon);
+		if (localWon)
 		{
 			if (!uid.empty())
 				o["winner"] = picojson::value(uid);
 			o["winnerIsOpponent"] = picojson::value(false);
 		}
-		else if (res.winner < 2u)
+		else if (opponentWon)
 		{
 			o["winnerIsOpponent"] = picojson::value(true);
 		}

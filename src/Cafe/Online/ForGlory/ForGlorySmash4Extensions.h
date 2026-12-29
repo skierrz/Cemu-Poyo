@@ -255,6 +255,7 @@ namespace ForGloryOnline::Extensions
 	                             const std::array<smash4_online::stage_strike::RankedSssPlayerCardInput, 4>& players);
 	bool AdvanceRankedSssNextGame(uint8_t prevWinnerSide, uint16_t prevStageId, uint8_t prevStageForm);
 	bool ApplyRemoteRankedSss1v1Action(uint8_t actorSlot, uint16_t stageId, bool isOmega = false);
+	bool ApplyRemoteRankedSss2v2Action(uint8_t actorSlot, uint16_t stageId, bool isOmega = false);
 	bool IsStageInRankedSssPool(uint16_t uiStageId) noexcept;
 	bool IsRankedSssOmegaTogglePermittedNow() noexcept;
 	bool IsRankedSssDrawerOpenNow() noexcept;

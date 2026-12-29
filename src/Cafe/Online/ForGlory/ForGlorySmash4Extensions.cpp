@@ -1829,6 +1829,74 @@ namespace ForGloryOnline::Extensions
 		return applied;
 	}
 
+	bool ApplyRemoteRankedSss2v2Action(uint8_t actorSlot, uint16_t stageId, bool isOmega)
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return false;
+		RankedSssStageDecidedFn decidedCb = nullptr;
+		uint16_t decidedStage = smash4_online::stage_strike::kInvalidStageId;
+		uint8_t decidedForm = smash4_online::stage_strike::kStageFormNormal;
+		bool applied = false;
+		{
+			std::lock_guard lk(st.rankedSssMtx);
+			if (!st.rankedSss.is_active() || !st.teams2v2Plan.valid)
+				return false;
+			const auto before = st.rankedSss.current_snapshot();
+			if (!before.active || before.stage_locked || actorSlot >= 4u || before.active_turn_side >= 2u)
+				return false;
+			if (!st.teams2v2Plan.CanSlotActForSide(static_cast<int>(actorSlot), before.active_turn_side))
+				return false;
+
+			bool effOmega = isOmega;
+			bool hasNormal = false;
+			bool hasOmega = false;
+			for (const auto& t : before.tiles)
+			{
+				if (t.ui_stage_id == stageId || t.stage_id == stageId)
+				{
+					if (t.is_omega) hasOmega = true;
+					else hasNormal = true;
+				}
+			}
+			if (hasOmega && !hasNormal)
+				effOmega = true;
+			else if (!before.allow_omega_fd_alias && !hasOmega)
+				effOmega = false;
+
+			const uint64_t nowMs = st.host.monotonic_now_ms();
+			auto& strike = st.rankedSss.strike_state();
+			smash4_online::stage_strike::StrikeRejectReason res =
+				smash4_online::stage_strike::StrikeRejectReason::kWrongPhase;
+			if (before.phase == smash4_online::stage_strike::StageStrikePhase::kGame1StarterStrike)
+				res = strike.submit_strike_for_slot(actorSlot, before.active_turn_side, stageId, nowMs, effOmega);
+			else if (before.phase == smash4_online::stage_strike::StageStrikePhase::kGame2PlusWinnerBan)
+				res = strike.submit_ban_for_slot(actorSlot, before.active_turn_side, stageId, nowMs, effOmega);
+			else if (before.phase == smash4_online::stage_strike::StageStrikePhase::kGame2PlusLoserPick)
+				res = strike.submit_pick_for_slot(actorSlot, before.active_turn_side, stageId, effOmega, nowMs);
+
+			if (res == smash4_online::stage_strike::StrikeRejectReason::kOk)
+			{
+				applied = true;
+				st.rankedSss.notify_state_changed();
+				const auto after = st.rankedSss.current_snapshot();
+				st.sssReportedStruckMask |= after.struck_mask;
+				st.sssReportedBannedMask |= after.banned_mask;
+				if (after.stage_locked)
+					st.sssReportedStageLocked = true;
+				if (after.stage_locked && after.decided_stage_id != smash4_online::stage_strike::kInvalidStageId)
+				{
+					decidedCb = st.stageDecidedCb;
+					decidedStage = after.decided_stage_id;
+					decidedForm = after.decided_stage_form;
+				}
+			}
+		}
+		if (applied && decidedCb && decidedStage != smash4_online::stage_strike::kInvalidStageId)
+			decidedCb(decidedStage, decidedForm);
+		return applied;
+	}
+
 	bool IsStageInRankedSssPool(uint16_t uiStageId) noexcept
 	{
 		auto& st = State();

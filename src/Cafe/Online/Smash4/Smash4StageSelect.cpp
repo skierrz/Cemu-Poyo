@@ -1,6 +1,7 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/CoreBackendInternal.h"
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #include "smash4_online/plugins/mod_ruleset_plugin.h"
@@ -150,22 +151,40 @@ namespace Smash4Online::Detail
 
 	static void HandleSssPeerLeftToCss(PoyoBridge::GuestHookContext& ctx) noexcept
 	{
+		s_sssPeerTimeout.Reset();
 		CloseS4ssSocket();
 		g_inOnlineStageStrike.store(false, std::memory_order_release);
 		g_pendingEnterStageSelect.store(false, std::memory_order_release);
+		g_sssLocksDirty.store(false, std::memory_order_release);
 		g_sssAnyonePicksActive.store(false, std::memory_order_release);
 		g_sssPendingRandomTrigger.store(false, std::memory_order_release);
+		g_sssPeerLeftRemote.store(false, std::memory_order_release);
+		g_s4ssLocalCursorValid.store(false, std::memory_order_release);
+		g_s4ssLocalCursorX.store(-1, std::memory_order_relaxed);
+		g_s4ssLocalCursorY.store(-1, std::memory_order_relaxed);
+		g_s4ssLocalCursorPage.store(0xFFu, std::memory_order_relaxed);
 		g_postStrikeCharPick.popSssToCss.store(false, std::memory_order_release);
 		uint32_t seqThis = 0u;
+		bool wasInRoom = false;
+		bool wasRanked = false;
+		BrawlOnlineCore::SearchMode searchMode = BrawlOnlineCore::SearchMode::Unranked;
 		{
 			std::lock_guard lk(g_mtx);
 			seqThis = g_seqSceneThis;
+			wasInRoom = g_inRoomSessionMode;
+			wasRanked = g_activeSetup.rankedMode;
+			searchMode = g_activeSearchMode;
 			g_sssAnyonePicksCoord.Clear();
 			g_sssTurnDecidedAck.Reset();
 			g_sssPageSyncCrdt.Clear();
 		}
-		if (BrawlOnlineCore::IsAvailable() && g_coreInited)
-			BrawlOnlineCore::StageSetupEnd();
+		ClearMsbtOverride("MmelRule_36");
+		ClearMsbtOverride("MmelStage_55");
+		ClearMsbtOverride("MmelStage_49");
+		ClearMsbtOverride("MmelStage_50");
+		ClearMsbtOverride("MmelStage_51");
+		ClearMsbtOverride("MmenButton_cmn_16");
+		ClearMsbtOverride("MmenButton_cmn_19");
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
 		{
@@ -174,11 +193,66 @@ namespace Smash4Online::Detail
 			ForGloryOnline::Extensions::ClearRankedSssSet();
 		}
 #endif
-		ClearMsbtOverride("MmelRule_36");
-		ClearMsbtOverride("MmelStage_55");
-		ClearMsbtOverride("MmelStage_49");
-		ClearMsbtOverride("MmelStage_50");
-		DisconnectPairedPeerStayOnCss(/*remoteInitiated=*/true);
+		if (ShouldRunRoomOrRankedSssLeaveCleanup(wasInRoom, searchMode))
+		{
+			{
+				std::lock_guard lk(g_mtx);
+				g_hasPendingNetHandover = false;
+				g_pendingNetHandover = {};
+				g_hasActiveHandover = false;
+				g_activeHandover = {};
+				g_directPeerConnected = false;
+				g_directOpponentName.clear();
+				g_rankedOpponentName.clear();
+				g_activeConnectCode.clear();
+				g_directRandomStagePoolKey.clear();
+				g_pairedRematchState = PairedRematchState::Idle;
+				g_pairedOpponentName.clear();
+				g_pairedPeerEverHeardOnCss = false;
+				g_pairedLastPeerRxAt = {};
+				g_cssLast1v1HideP2 = -1;
+				g_lastCommittedPanel[1] = {};
+				g_cssMsbtRefreshPending = true;
+				g_pendingReenterStageSelectAfterCss = false;
+				g_pendingBo3NextGame = false;
+				g_bo3LastWinnerSlot = -1;
+				g_postStrikeCharPick.active = false;
+				g_postStrikeCharPick.winnerSlot = -1;
+				g_postStrikeCharPick.game = 0u;
+				g_postStrikeCharPick.handover = {};
+				g_roomLocalReady = false;
+				g_onlineCssLock = false;
+				SetTransientCssErrorLocked(
+					wasInRoom ? "A player disconnected during stage select" : "Opponent disconnected during stage strike",
+					5);
+			}
+			if (!wasInRoom)
+				g_forceClear1v1P2Panel.store(true, std::memory_order_release);
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (IsForGloryMode())
+			{
+				ForGloryOnline::CoreBackend::SetLocalHandshakeAppBlob(nullptr, 0u);
+				ForGloryOnline::CoreBackend::Detail::ClosePersistentPreMatchRelay(/*sendDisconnectBurst=*/true);
+			}
+#endif
+			if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+			{
+				if (ShouldCallRankedPeerGoneOnSssTimeout(wasRanked, wasInRoom))
+					BrawlOnlineCore::RankedOnPeerGone(false);
+				BrawlOnlineCore::StageSetupEnd();
+				BrawlOnlineCore::NotifyMatchSessionEnded();
+			}
+			TransitionPhase(MatchLifecyclePhase::ReturningToCss, ExitDisposition::ReturnToCssClear);
+			cemuLog_log(LogType::Force,
+				"[Smash4Online] Room/Ranked SSS peer-leave cleanup complete (inRoom={}, ranked={}) -> returning to CSS",
+				wasInRoom ? 1 : 0, wasRanked ? 1 : 0);
+		}
+		else
+		{
+			if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+				BrawlOnlineCore::StageSetupEnd();
+			DisconnectPairedPeerStayOnCss(/*remoteInitiated=*/true);
+		}
 		s_sssAbortReturn.Begin();
 		PopStageSelectSceneToCssGuest(ctx, seqThis);
 	}
@@ -248,6 +322,7 @@ namespace Smash4Online::Detail
 		if (IsForGloryMode())
 		{
 			ForGloryOnline::CoreBackend::SetLocalHandshakeAppBlob(nullptr, 0u);
+			ForGloryOnline::CoreBackend::Detail::ClosePersistentPreMatchRelay(/*sendDisconnectBurst=*/true);
 			ForGloryOnline::Extensions::SetRankedSssEngaged(false);
 			ForGloryOnline::Extensions::ConfigureTwoPageFreePickSss(false, {});
 			ForGloryOnline::Extensions::ClearRankedSssSet();
@@ -296,7 +371,7 @@ namespace Smash4Online::Detail
 			return ss.freePickAllStages ? "Direct 1v1 - Pick a Stage" : "Anyone Picks";
 		}
 		char buf[64]{};
-		const char* actor = (ss.actorSlot == 1) ? "P2" : "P1";
+		const char* actor = FormatSssActorSlotLabel(ss.actorSlot);
 		if (ss.type == BrawlOnlineCore::StageStepType::Strike)
 		{
 			if (ss.myTurn)
@@ -397,7 +472,7 @@ namespace Smash4Online::Detail
 			return ss.freePickAllStages ? "Direct 1v1 - Pick a Stage" : "Anyone Picks";
 		}
 		char buf[64]{};
-		const char* actor = (ss.actorSlot == 1) ? "P2" : "P1";
+		const char* actor = FormatSssActorSlotLabel(ss.actorSlot);
 		if (ss.type == BrawlOnlineCore::StageStepType::Strike)
 		{
 			const char* verb = ss.isStriking ? "Strike" : "Ban";
@@ -1566,7 +1641,7 @@ namespace Smash4Online::Detail
 				if (g_sssAnyonePicksCoord.active && g_sssAnyonePicksCoord.isHost &&
 				    g_sssAnyonePicksCoord.decided && !g_sssAnyonePicksCoord.readyToFinish)
 				{
-					(void)g_sssAnyonePicksCoord.TickHostAckWait();
+					(void)g_sssAnyonePicksCoord.TickHostAckWaitMs(SteadyNowMs());
 					hostAwaitingAck = !g_sssAnyonePicksCoord.readyToFinish;
 				}
 			}
@@ -1976,17 +2051,8 @@ namespace Smash4Online
 			};
 
 			const auto rulesetCfg = BuildModAgnosticSssRulesetConfig(setup, effectiveInRoom, rr, ss, starters, counterpicks);
-			uint64_t seed = (setup.matchSeed != 0ull) ? setup.matchSeed : 0x534D345355533330ULL;
-			// Align RankedSssPlugin's deterministic first-striker coin flip with BrawlOnlineCore's
-			// authoritative Game 1 actorSlot so S4SS strikes and Hero-Preview turns never desync.
-			if (ss.active && ss.actorSlot < 2)
-			{
-				const uint8_t desiredFirstSide = static_cast<uint8_t>(ss.actorSlot & 1);
-				while (smash4_online::stage_strike::deterministic_first_striker_side(seed) != desiredFirstSide)
-					++seed;
-			}
-
-			// Check for 2v2 Teams mode (4 active seats split 2 vs 2).
+			// Resolve 2v2 Teams plan BEFORE aligning first-striker seed so Side 1 captain slots >= 2
+			// (e.g. {0,1} vs {2,3} where Side 1 captain is slot 2) align identically across peers.
 			std::array<ForGloryOnline::Teams2v2SeatInput, 4> seats{};
 			for (size_t s = 0u; s < 4u; ++s)
 			{
@@ -1996,6 +2062,20 @@ namespace Smash4Online
 			const auto teamsPlan = setup.teamBattle
 				? ForGloryOnline::ResolveTeams2v2StageStrikePlan(seats)
 				: ForGloryOnline::Teams2v2StageStrikePlan{};
+
+			uint64_t seed = (setup.matchSeed != 0ull) ? setup.matchSeed : 0x534D345355533330ULL;
+			// Align RankedSssPlugin's deterministic first-striker coin flip with BrawlOnlineCore's
+			// authoritative Game 1 actorSlot so S4SS strikes and Hero-Preview turns never desync.
+			const int desiredFirstSide = ResolveRankedSssFirstStrikerSide(
+				ss.active,
+				ss.actorSlot,
+				teamsPlan.valid,
+				teamsPlan.valid ? teamsPlan.SideOfSlot(ss.actorSlot) : -1);
+			if (desiredFirstSide == 0 || desiredFirstSide == 1)
+			{
+				while (smash4_online::stage_strike::deterministic_first_striker_side(seed) != static_cast<uint8_t>(desiredFirstSide))
+					++seed;
+			}
 
 			if (teamsPlan.valid)
 			{
@@ -2210,6 +2290,20 @@ namespace Smash4Online
 		}
 		if (setup.rankedMode)
 			BrawlOnlineCore::RankedOnStageSelect();
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode() && setup.teamBattle)
+		{
+			std::array<ForGloryOnline::Teams2v2SeatInput, 4> seats{};
+			for (size_t s = 0u; s < 4u; ++s)
+			{
+				seats[s].active = setup.players[s].active;
+				seats[s].team = setup.players[s].teamId;
+			}
+			const auto teamsPlan = ForGloryOnline::ResolveTeams2v2StageStrikePlan(seats);
+			if (teamsPlan.valid)
+				ForGloryOnline::CoreBackend::StageSetupConfigureTeams2v2(teamsPlan);
+		}
+#endif
 		BrawlOnlineCore::StageSetupRefreshStepTimer();
 		s_sssPeerTimeout.Reset();
 		const auto ss = BrawlOnlineCore::StageSetupCurrent();

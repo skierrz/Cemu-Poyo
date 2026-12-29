@@ -5686,6 +5686,133 @@ namespace Smash4Online
 		return elapsedSinceLastRxMs >= limitMs;
 	}
 
+	struct S4ssPeerLivenessVerdict
+	{
+		bool timedOut = false;
+		uint8_t deadPeerMask = 0u;
+		uint8_t deadSlot = 0xFFu;
+		uint8_t seenPeerMask = 0u;
+		uint64_t worstSilentMs = 0ull;
+	};
+
+	// Per-slot S4SS liveness tracker across 2P-4P matches/rooms (#309):
+	// Tracks each expected remote peer independently so a silent Host drop in a 3P/4P Room
+	// cannot be masked by live Guest traffic (permanent deadlock) and a silent Guest drop
+	// is detected cleanly before launching into a 30s BattleScene handshake hang.
+	struct S4ssPeerLivenessTracker
+	{
+		uint8_t localSlot = 0u;
+		uint8_t expectedPeerMask = 0u;
+		uint8_t seenPeerMask = 0u;
+		uint64_t openedAtMs = 0ull;
+		std::array<uint64_t, 4> lastRxMs{};
+		uint64_t lastTickMs = 0ull;
+
+		void Reset(uint8_t localSlotIn, uint8_t expectedPeerMaskIn, uint64_t nowMs) noexcept
+		{
+			localSlot = static_cast<uint8_t>(std::min<uint8_t>(localSlotIn, 3u));
+			expectedPeerMask = static_cast<uint8_t>((expectedPeerMaskIn & 0x0Fu) & ~(1u << localSlot));
+			seenPeerMask = 0u;
+			openedAtMs = nowMs;
+			lastRxMs.fill(nowMs);
+			lastTickMs = nowMs;
+		}
+
+		void Clear() noexcept
+		{
+			*this = S4ssPeerLivenessTracker{};
+		}
+
+		void OnPeerPacket(uint8_t peerSlot, uint64_t nowMs) noexcept
+		{
+			if (peerSlot >= 4u)
+				return;
+			const uint8_t bit = static_cast<uint8_t>(1u << peerSlot);
+			if ((expectedPeerMask & bit) == 0u)
+				return;
+			seenPeerMask |= bit;
+			if (nowMs >= lastRxMs[peerSlot])
+				lastRxMs[peerSlot] = nowMs;
+		}
+
+		void ShiftDeadlinesForStall(uint64_t shiftMs) noexcept
+		{
+			if (shiftMs == 0ull)
+				return;
+			openedAtMs += shiftMs;
+			for (uint64_t& ts : lastRxMs)
+				ts += shiftMs;
+		}
+
+		S4ssPeerLivenessVerdict Evaluate(bool active,
+		                                 uint64_t nowMs,
+		                                 uint64_t initialJoinTimeoutMs = kS4ssInitialJoinTimeoutMs,
+		                                 uint64_t deadPeerTimeoutMs = kS4ssDeadPeerTimeoutMs) const noexcept
+		{
+			S4ssPeerLivenessVerdict out{};
+			out.seenPeerMask = seenPeerMask;
+			if (!active || expectedPeerMask == 0u || openedAtMs == 0ull)
+				return out;
+			for (uint8_t s = 0u; s < 4u; ++s)
+			{
+				const uint8_t bit = static_cast<uint8_t>(1u << s);
+				if ((expectedPeerMask & bit) == 0u)
+					continue;
+				const bool seen = (seenPeerMask & bit) != 0u;
+				const uint64_t refMs = seen ? lastRxMs[s] : openedAtMs;
+				const uint64_t silentMs = (nowMs >= refMs) ? (nowMs - refMs) : 0ull;
+				const uint64_t limitMs = seen ? deadPeerTimeoutMs : initialJoinTimeoutMs;
+				if (silentMs >= limitMs)
+				{
+					out.timedOut = true;
+					out.deadPeerMask |= bit;
+					if (out.deadSlot == 0xFFu || s == 0u)
+						out.deadSlot = s;
+					if (silentMs > out.worstSilentMs)
+						out.worstSilentMs = silentMs;
+				}
+			}
+			return out;
+		}
+	};
+
+	// DisconnectPairedPeerStayOnCss early-returns for Room and Ranked modes; HandleSssPeerLeftToCss
+	// MUST execute explicit Room/Ranked teardown whenever this returns true.
+	inline constexpr bool ShouldRunRoomOrRankedSssLeaveCleanup(
+		bool inRoomMode,
+		BrawlOnlineCore::SearchMode mode) noexcept
+	{
+		return inRoomMode || mode == BrawlOnlineCore::SearchMode::Ranked;
+	}
+
+	// Maps BrawlOnlineCore StageSetupView::actorSlot to the authoritative 0/1 first-striker side
+	// across both 1v1 (actorSlot 0..1) and 2v2 Teams (captain slot 0..3, e.g. {0,1} vs {2,3} where
+	// Side 1 captain is slot 2).
+	inline constexpr int ResolveRankedSssFirstStrikerSide(
+		bool ssActive,
+		int ssActorSlot,
+		bool teamsPlanValid,
+		int teamSideOfActorSlot) noexcept
+	{
+		if (!ssActive)
+			return -1;
+		if (teamsPlanValid)
+			return (teamSideOfActorSlot == 0 || teamSideOfActorSlot == 1) ? teamSideOfActorSlot : -1;
+		return (ssActorSlot >= 0 && ssActorSlot < 2) ? ssActorSlot : -1;
+	}
+
+	inline constexpr const char* FormatSssActorSlotLabel(int actorSlot) noexcept
+	{
+		switch (actorSlot)
+		{
+		case 0: return "P1";
+		case 1: return "P2";
+		case 2: return "P3";
+		case 3: return "P4";
+		default: return "P1";
+		}
+	}
+
 	// Never carry StayAfterGameEnd into paired CSS if the peer disconnected during Results / match end.
 	inline constexpr bool ShouldStayPairedAfterResultsDetach(
 		bool bo3Next,
@@ -6726,7 +6853,8 @@ namespace Smash4Online
 	// Host-authoritative first-pick-wins coordinator for Direct 1v1 and Room Anyone-Picks.
 	struct AnyonePicksCoordinator
 	{
-		static constexpr uint32_t kHostAckTimeoutFrames = 24u; // ~400ms at 60Hz
+		static constexpr uint32_t kHostAckTimeoutFrames = 24u;   // legacy frame-step unit tests
+		static constexpr uint64_t kHostAckTimeoutMs = 2400ull;   // wall-clock 2.4s ACK wait for 2P-4P WAN / slow SSS load (#309)
 
 		struct PickProposal
 		{
@@ -6751,6 +6879,7 @@ namespace Smash4Online
 
 		uint8_t ackedRemoteMask = 0u;
 		uint32_t framesSinceDecided = 0u;
+		uint64_t decidedAtMs = 0ull;
 		bool readyToFinish = false;
 
 		void Reset(uint8_t localSlotIn, uint8_t remoteSlotMaskIn) noexcept
@@ -6864,6 +6993,30 @@ namespace Smash4Online
 				return true;
 			}
 			if (++framesSinceDecided >= kHostAckTimeoutFrames)
+			{
+				readyToFinish = true;
+				return true;
+			}
+			return false;
+		}
+
+		bool TickHostAckWaitMs(uint64_t nowMs) noexcept
+		{
+			if (!active || !isHost || !decided)
+				return false;
+			if (readyToFinish)
+				return true;
+			if ((ackedRemoteMask & remoteSlotMask) == remoteSlotMask)
+			{
+				readyToFinish = true;
+				return true;
+			}
+			if (decidedAtMs == 0ull)
+			{
+				decidedAtMs = nowMs;
+				return false;
+			}
+			if (nowMs >= decidedAtMs && (nowMs - decidedAtMs) >= kHostAckTimeoutMs)
 			{
 				readyToFinish = true;
 				return true;
@@ -8012,15 +8165,15 @@ namespace Smash4Online
 		       prevSig != nextSig;
 	}
 
-	// Preserve exact itemFrequency (1/2/3/4) across S4RR syncs when items_enabled already matches
-	// the live enabled/disabled state, avoiding spurious signature drift between S4RM and S4RR.
+	// Preserve exact itemFrequency (1..5: VeryLow..VeryHigh) across S4RR syncs when items_enabled
+	// already matches the live enabled/disabled state, avoiding signature/S4SK drift vs S4RM.
 	inline constexpr uint8_t NormalizeRoomS4rrItemFrequency(
 		uint8_t currentItemFrequency,
 		bool wireItemsEnabled) noexcept
 	{
 		if (!wireItemsEnabled)
 			return 0u;
-		return (currentItemFrequency > 0u && currentItemFrequency <= 4u) ? currentItemFrequency : 3u;
+		return (currentItemFrequency > 0u && currentItemFrequency <= 5u) ? currentItemFrequency : 3u;
 	}
 
 	// Normalize S4RR wire bestOf (1 -> 0 for Free Play, 3/5/7 preserved) to match RoomSetBestOf.
