@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "Cafe/Online/ForGlory/CoreBackendSpectate.h"
+#include "Cafe/Online/ForGlory/CoreBackendReplay.h"
 
 #include <picojson.h>
 
@@ -676,6 +677,25 @@ namespace ForGloryOnline::CoreBackend
 				if (meta.setupOpt && meta.setupOpt->players.size() >= 2u)
 				{
 					setup = *meta.setupOpt;
+					if (setup.session_seed == 0ull ||
+					    setup.match_seed != smash4_online::derive_match_seed_v1(setup.session_seed, setup.match_index))
+					{
+						const uint64_t targetSeed = (setup.match_seed != 0ull) ? setup.match_seed : setup.session_seed;
+						const uint64_t invSession = (targetSeed != 0ull)
+							? Detail::InvertMatchSeedV1(targetSeed, setup.match_index)
+							: 0ull;
+						if (invSession != 0ull &&
+						    smash4_online::derive_match_seed_v1(invSession, setup.match_index) == targetSeed)
+						{
+							setup.session_seed = invSession;
+							setup.match_seed = targetSeed;
+						}
+						else
+						{
+							setup.session_seed = (setup.session_seed != 0ull) ? setup.session_seed : 1ull;
+							setup.match_seed = smash4_online::derive_match_seed_v1(setup.session_seed, setup.match_index);
+						}
+					}
 				}
 				else
 				{

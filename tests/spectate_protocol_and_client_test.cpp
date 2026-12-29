@@ -647,6 +647,125 @@ namespace
 			drainReadyResponses();
 		}
 
+		// Case F (Integration Seam 2): 8P Room ReplayRecordFrame unpacks all 8 slots into SpectatePushConfirmedFrame.
+		{
+			const auto steadyNowUs = []() -> uint64_t {
+				return static_cast<uint64_t>(
+					std::chrono::duration_cast<std::chrono::microseconds>(
+						std::chrono::steady_clock::now().time_since_epoch()).count());
+			};
+			ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(
+				[&](const std::string& method,
+				    const std::string& url,
+				    const std::string& body,
+				    const std::vector<std::pair<std::string, std::string>>& headers,
+				    std::function<void(smash4_online::HttpPostResponse)> cb) {
+					(void)method; (void)body; (void)headers;
+					if (url.find("/v1/live/offer") != std::string::npos)
+						cb({ true, 200, R"({"role":"primary","fromFrame":0,"rateBps":24576})", {} });
+					else
+						cb({ true, 200, R"({"ok":true})", {} });
+				});
+
+			std::vector<uint8_t> capturedStream;
+			ForGloryOnline::CoreBackend::SetSpectateChunkSink(
+				[&](smash4_online::SpectateChunkKind, uint32_t, const std::vector<uint8_t>& chunk) -> bool {
+					capturedStream.insert(capturedStream.end(), chunk.begin(), chunk.end());
+					return true;
+				});
+
+			smash4_online::MatchSetupPacket setup8{};
+			setup8.mode = smash4_online::kMatchModeRoom;
+			setup8.stage_id = 1u;
+			setup8.stock_count = 3u;
+			setup8.time_seconds = 480u;
+			setup8.ruleset_bits = smash4_online::kRuleSkipResults;
+			setup8.match_index = 1u;
+			setup8.set_game_number = 1u;
+			setup8.session_seed = 0x8877665544332211ULL;
+			setup8.match_seed = 0x8877665544332211ULL;
+			setup8.active_player_mask = 0xFFu;
+			setup8.mod_manifest_sha256.fill(0x22u);
+			for (uint8_t s = 0u; s < 8u; ++s)
+			{
+				smash4_online::MatchPlayerSetup mp{};
+				mp.slot = s;
+				mp.pad_type = smash4_online::PadType::kGcc;
+				mp.fighter_id = static_cast<uint16_t>(3u + s);
+				mp.costume_id = s;
+				mp.team_id = 0xFFu;
+				setup8.players.push_back(std::move(mp));
+			}
+
+			BrawlOnlineCore::ReplaySessionMeta rm8{};
+			rm8.matchId = "r-8PRM-77-8877665544332211";
+			rm8.gameNumber = 1u;
+			rm8.listed = false;
+			CHECK(ForGloryOnline::CoreBackend::ReplayBeginGame(rm8));
+
+			ForGloryOnline::CoreBackend::SpectateMatchMeta sm8{};
+			sm8.matchId = rm8.matchId;
+			sm8.gameNumber = 1u;
+			sm8.listed = true;
+			sm8.mode = "room";
+			sm8.roomCode = "8PRM";
+			sm8.setupOpt = &setup8;
+			ForGloryOnline::CoreBackend::SpectateBeginMatch(sm8);
+
+			for (uint32_t f = 0u; f < 35u; ++f)
+			{
+				BrawlOnlineCore::ReplayFrameRecord fr{};
+				fr.frame = f;
+				fr.portsMask = 0xFFu;
+				fr.checksum = 0x9000u + f;
+				for (uint8_t s = 0u; s < 8u; ++s)
+				{
+					fr.padSlots[s][0] = static_cast<uint8_t>('S');
+					fr.padSlots[s][1] = 1u; // GC pad
+					const uint16_t btns = static_cast<uint16_t>(1u << s);
+					std::memcpy(fr.padSlots[s].data() + 2, &btns, sizeof(btns));
+					fr.padSlots[s][4] = static_cast<uint8_t>(128 + static_cast<int>((s + 1u) * 10u));
+					fr.padSlots[s][5] = 128u;
+					fr.padSlots[s][6] = 128u;
+					fr.padSlots[s][7] = 128u;
+				}
+				ForGloryOnline::CoreBackend::ReplayRecordFrame(fr);
+			}
+			ForGloryOnline::CoreBackend::SpectatePumpOnce(steadyNowUs() + 1'000'000ull);
+			ForGloryOnline::CoreBackend::SpectatePumpOnce(steadyNowUs() + 2'000'000ull);
+
+			bool recFlag = false;
+			std::string lastPath;
+			uint32_t framesRec = 0u;
+			uint32_t specChunks = 0u;
+			ForGloryOnline::CoreBackend::ReplayGetStats(recFlag, lastPath, framesRec, specChunks);
+			CHECK(specChunks >= 2u);
+
+			smash4_online::SpectateClient sc8;
+			sc8.configure(smash4_online::SpectateJitterConfig::from_target_buffer(1u));
+			sc8.start();
+			std::string err8;
+			CHECK(sc8.feed_bytes(capturedStream.data(), capturedStream.size(), &err8) >= 2u);
+			CHECK(err8.empty());
+			CHECK(sc8.is_header_armed());
+			CHECK(sc8.match_setup().match_seed == 0x8877665544332211ULL);
+			smash4_online::ReplayCursorStep step0{};
+			CHECK(sc8.step_playback_frame(step0));
+			CHECK(step0.has_frame);
+			CHECK(step0.frame_index == 0);
+			CHECK(step0.num_players == 8u);
+			// Verify slots 4..7 (not just 0..3) survived ReplayRecordFrame -> SpectatePushConfirmedFrame!
+			for (uint8_t s = 0u; s < 8u; ++s)
+			{
+				CHECK(step0.slots[s].pad.buttons == static_cast<uint16_t>(1u << s));
+				CHECK(step0.slots[s].pad.sx == static_cast<int8_t>((s + 1u) * 10u));
+			}
+
+			ForGloryOnline::CoreBackend::ReplayEndGame("{}", 35u);
+			ForGloryOnline::CoreBackend::SpectateEndGame();
+			ForGloryOnline::CoreBackend::SetSpectateChunkSink(nullptr);
+		}
+
 		ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(nullptr);
 		ForGloryOnline::CoreBackend::Shutdown();
 		fs::remove_all(tmpDir, ec);

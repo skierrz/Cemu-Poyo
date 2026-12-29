@@ -31,6 +31,19 @@ namespace ForGloryOnline::CoreBackend
 		std::filesystem::path g_replayDirOverride;
 		std::optional<bool> g_replayRecordingEnabledOverride;
 
+		uint64_t InvertMatchSeedV1(uint64_t targetMatchSeed, uint32_t matchIndex) noexcept
+		{
+			constexpr uint64_t kGolden = 0x9E3779B97F4A7C15ull;
+			constexpr uint64_t kInvMulB = 0x319642B2D24D8EC3ull;
+			constexpr uint64_t kInvMulA = 0x96DE1B173F119089ull;
+			uint64_t z = targetMatchSeed ^ (targetMatchSeed >> 31) ^ (targetMatchSeed >> 62);
+			z *= kInvMulB;
+			z = z ^ (z >> 27) ^ (z >> 54);
+			z *= kInvMulA;
+			z = z ^ (z >> 30) ^ (z >> 60);
+			return (z - kGolden) ^ (static_cast<uint64_t>(matchIndex) * kGolden);
+		}
+
 		namespace
 		{
 			constexpr uint16_t kDefaultReplayS4sdStrideFrames = 300u; // 5s at 60 fps
@@ -87,19 +100,6 @@ namespace ForGloryOnline::CoreBackend
 				if (!Detail::g_onlineDir.empty())
 					return Detail::g_onlineDir / "replays";
 				return {};
-			}
-
-			uint64_t InvertMatchSeedV1(uint64_t targetMatchSeed, uint32_t matchIndex) noexcept
-			{
-				constexpr uint64_t kGolden = 0x9E3779B97F4A7C15ull;
-				constexpr uint64_t kInvMulB = 0x319642B2D24D8EC3ull;
-				constexpr uint64_t kInvMulA = 0x96DE1B173F119089ull;
-				uint64_t z = targetMatchSeed ^ (targetMatchSeed >> 31) ^ (targetMatchSeed >> 62);
-				z *= kInvMulB;
-				z = z ^ (z >> 27) ^ (z >> 54);
-				z *= kInvMulA;
-				z = z ^ (z >> 30) ^ (z >> 60);
-				return (z - kGolden) ^ (static_cast<uint64_t>(matchIndex) * kGolden);
 			}
 
 			int SafeJsonInt(double raw, int lo, int hi, int fallback) noexcept
@@ -782,12 +782,19 @@ namespace ForGloryOnline::CoreBackend
 			Detail::g_replayRecording = false;
 		}
 
-		Detail::StartSpectateUploaderLocked(
-			Detail::g_replayMatchId,
-			meta.gameNumber,
-			meta.listed,
-			rm.has_match_setup ? &rm.match_setup : nullptr,
-			meta.infoJson);
+		// When Smash4Session drives SpectateBeginMatch() directly (with full 2P-8P players,
+		// teamId, roomCode, mod metadata, and fail-closed LaunchSettings::IsStreamGamesEnabled()),
+		// it passes meta.listed == false here so ReplayBeginGame never fires a duplicate or
+		// spurious listed=false /v1/live/offer on Game 2+.
+		if (meta.listed)
+		{
+			Detail::StartSpectateUploaderLocked(
+				Detail::g_replayMatchId,
+				meta.gameNumber,
+				meta.listed,
+				rm.has_match_setup ? &rm.match_setup : nullptr,
+				meta.infoJson);
+		}
 		return true;
 	}
 
@@ -795,7 +802,7 @@ namespace ForGloryOnline::CoreBackend
 	{
 		std::lock_guard lk(Detail::g_mtx);
 		const bool wantReplay = Detail::g_replayRecording && Detail::g_replayRecorder.active();
-		const bool wantSpectate = Detail::g_spectateUploader.active();
+		const bool wantSpectate = Detail::IsSpectateUploaderActiveLocked();
 		if (!wantReplay && !wantSpectate)
 			return;
 
@@ -803,19 +810,21 @@ namespace ForGloryOnline::CoreBackend
 			? Detail::g_replayActivePortsMask
 			: rec.portsMask;
 		std::array<smash4_online::ReplaySlotInput, wiiunet::kMaxPlayers> slotInputs{};
-		std::array<wiiunet::smash4::Smash4Pad, 4> spectatePads{};
+		std::array<wiiunet::smash4::Smash4Pad, wiiunet::kMaxPlayers> spectatePads{};
+		uint8_t spectateActiveCount = 0u;
 		size_t denseIdx = 0u;
 		for (size_t s = 0u; s < static_cast<size_t>(wiiunet::kMaxPlayers); ++s)
 		{
 			wiiunet::smash4::Smash4Pad unpacked{};
-			const bool hasInput = (rec.portsMask & (1u << s)) != 0u;
+			const bool hasInput = (rec.portsMask & static_cast<uint8_t>(1u << s)) != 0u;
 			if (hasInput)
 			{
 				Detail::UnpackReplayPadToSmash4Pad(rec.padSlots[s], unpacked);
-				if (s < 4u)
-					spectatePads[s] = unpacked;
+				spectatePads[s] = unpacked;
+				++spectateActiveCount;
 			}
-			if ((effectiveMask & (1u << s)) != 0u && denseIdx < static_cast<size_t>(wiiunet::kMaxPlayers))
+			if ((effectiveMask & static_cast<uint8_t>(1u << s)) != 0u &&
+			    denseIdx < static_cast<size_t>(wiiunet::kMaxPlayers))
 			{
 				if (hasInput)
 				{
@@ -834,13 +843,25 @@ namespace ForGloryOnline::CoreBackend
 		}
 		if (wantSpectate)
 		{
-			(void)Detail::g_spectateUploader.OnConfirmedReplayFrame(
+			const uint8_t spectateMask = (rec.portsMask != 0u) ? rec.portsMask : effectiveMask;
+			uint8_t effCount = spectateActiveCount;
+			if (rec.portsMask == 0u)
+			{
+				effCount = 0u;
+				for (size_t s = 0u; s < static_cast<size_t>(wiiunet::kMaxPlayers); ++s)
+				{
+					if ((spectateMask & static_cast<uint8_t>(1u << s)) != 0u)
+						++effCount;
+				}
+			}
+			const uint8_t effPlayers = static_cast<uint8_t>(
+				std::clamp<uint8_t>(effCount, 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers)));
+			(void)SpectatePushConfirmedFrame(
 				static_cast<int32_t>(rec.frame),
+				spectateMask,
 				spectatePads,
-				0ull,
-				rec.checksum,
-				rec.checksum != 0u,
-				Detail::g_spectateNumPlayers);
+				effPlayers,
+				rec.checksum);
 		}
 	}
 
@@ -1165,9 +1186,6 @@ namespace ForGloryOnline::CoreBackend
 		recording = Detail::g_replayRecording;
 		lastPath = Detail::g_lastReplayPath;
 		framesRecorded = Detail::g_replayFramesRecorded;
-		const uint64_t liveChunks = Detail::g_spectateUploader.active()
-			? Detail::g_spectateUploader.stats().chunks_emitted
-			: static_cast<uint64_t>(Detail::g_spectateLastChunksEmitted);
-		spectateChunks = static_cast<uint32_t>(std::min<uint64_t>(liveChunks, UINT32_MAX));
+		spectateChunks = Detail::GetSpectateChunksEmittedLocked();
 	}
 } // namespace ForGloryOnline::CoreBackend

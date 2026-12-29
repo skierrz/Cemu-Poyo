@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+#include "Cafe/Online/ForGlory/CoreBackendSpectate.h"
 #include "smash4_online/replay_format.h"
 #include "smash4_online/spectate_stream.h"
 
@@ -9,18 +10,6 @@
 
 namespace ForGloryOnline::CoreBackend::Detail
 {
-	// Spectate uploader bridge symbols owned by CoreBackendFeatures / CoreBackendSpectate.
-	extern smash4_online::SpectateUploader g_spectateUploader;
-	extern uint8_t g_spectateNumPlayers;
-	extern uint32_t g_spectateLastChunksEmitted;
-
-	void StartSpectateUploaderLocked(const std::string& matchId,
-	                                 uint32_t game,
-	                                 bool listed,
-	                                 const smash4_online::MatchSetupPacket* setupOpt,
-	                                 const std::string& metaJson);
-	void StopSpectateUploaderLocked(uint32_t finalFrame, bool completed);
-
 	// Shared `.sm4rep` v3 metadata helpers (pure, unit-testable).
 	struct ResolvedReplayModIdentity
 	{
@@ -34,6 +23,10 @@ namespace ForGloryOnline::CoreBackend::Detail
 	                                                   const char* envModLabel = nullptr);
 
 	uint64_t HashRulesetId64(std::string_view rulesetCode) noexcept;
+
+	// Exact algebraic inverse of smash4_online::derive_match_seed_v1(sessionSeed, matchIndex)
+	// so live MatchSetupPacket preserves an exact gameplay match_seed while passing S4MS validation.
+	uint64_t InvertMatchSeedV1(uint64_t targetMatchSeed, uint32_t matchIndex) noexcept;
 
 	void ResolveReplayModes(std::string_view modeStr,
 	                        bool isTeams,

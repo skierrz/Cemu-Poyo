@@ -2,6 +2,8 @@
 #include "Cafe/Online/Smash4/Smash4Replay.h"
 #include "Cafe/Online/Smash4/Smash4AudioRollback.h"
 #include "Cafe/Online/Smash4/Smash4Spectate.h"
+#include "Cafe/HW/Latte/Core/Latte.h"
+#include "Cafe/HW/Latte/Core/LatteAsyncCommands.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanShaderObs.h"
 #include "Cafe/Online/ForGlory/DesyncReportWriter.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
@@ -22,6 +24,7 @@
 #include "input/api/GameCube/GameCubeControllerProvider.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+#include "Cafe/Online/ForGlory/CoreBackendReplay.h"
 #include "Cafe/Online/ForGlory/CoreBackendSpectate.h"
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
@@ -797,6 +800,7 @@ namespace Smash4Online::Detail
 		if (g_coreInited.load(std::memory_order_acquire) || !BrawlOnlineCore::IsAvailable())
 			return;
 		g_coreInited.store(true, std::memory_order_release);
+		Smash4Spectate::RegisterBufferingRepaintCallback(&LatteAsyncCommands_requestOverlayRepaint);
 		Smash4Spectate::InitFromLaunchSettings();
 		if (Smash4Spectate::IsEnabled())
 			g_bootToOnlinePending.store(false, std::memory_order_release);
@@ -6623,7 +6627,22 @@ namespace Smash4Online
 						smeta.bestOf = roomBestOfNow;
 						smeta.score = setScoreNow;
 						{
-							picojson::object smetaInfo = info;
+							picojson::object smetaInfo;
+							picojson::value parsedInfo;
+							if (!rmeta.infoJson.empty() &&
+							    picojson::parse(parsedInfo, rmeta.infoJson).empty() &&
+							    parsedInfo.is<picojson::object>())
+							{
+								smetaInfo = parsedInfo.get<picojson::object>();
+							}
+							else
+							{
+								smetaInfo["matchId"] = picojson::value(mid);
+								smetaInfo["game"] = picojson::value(static_cast<double>(gnum));
+								smetaInfo["stageId"] = picojson::value(static_cast<double>(curSetup.stageId));
+								smetaInfo["stockCount"] = picojson::value(static_cast<double>(curSetup.stockCount));
+								smetaInfo["timeMinutes"] = picojson::value(static_cast<double>(curSetup.timeMinutes));
+							}
 							smetaInfo["modKey"] = picojson::value(smeta.modKey);
 							const bool isNonVanillaMod = !smeta.modKey.empty() && smeta.modKey != "vanilla";
 							smetaInfo["isMod"] = picojson::value(isNonVanillaMod);
@@ -6652,8 +6671,25 @@ namespace Smash4Online
 							s4ms.ruleset_bits |= smash4_online::kRuleCustomsOn;
 						s4ms.match_index = gnum;
 						s4ms.set_game_number = static_cast<uint8_t>(std::clamp<uint32_t>(gnum, 1u, smash4_online::kMatchSetupMaxSetGameNumber));
-						s4ms.session_seed = (curSetup.matchSeed != 0ull) ? curSetup.matchSeed : 1ull;
-						s4ms.match_seed = curSetup.matchSeed;
+						if (curSetup.matchSeed != 0ull)
+						{
+							const uint64_t invSession = ForGloryOnline::CoreBackend::Detail::InvertMatchSeedV1(curSetup.matchSeed, gnum);
+							if (invSession != 0ull && smash4_online::derive_match_seed_v1(invSession, gnum) == curSetup.matchSeed)
+							{
+								s4ms.session_seed = invSession;
+								s4ms.match_seed = curSetup.matchSeed;
+							}
+							else
+							{
+								s4ms.session_seed = curSetup.matchSeed;
+								s4ms.match_seed = smash4_online::derive_match_seed_v1(s4ms.session_seed, gnum);
+							}
+						}
+						else
+						{
+							s4ms.session_seed = 1ull;
+							s4ms.match_seed = smash4_online::derive_match_seed_v1(s4ms.session_seed, gnum);
+						}
 						s4ms.mod_manifest_sha256 = manifestBytes;
 						uint8_t activeMask = 0u;
 						for (uint8_t s = 0u; s < 8u; ++s)
@@ -6931,6 +6967,7 @@ namespace Smash4Online
 	void Shutdown()
 	{
 		Smash4Spectate::Shutdown();
+		Smash4Spectate::RegisterBufferingRepaintCallback(nullptr);
 		SendShutdownDisconnectBurst();
 		ResetSlowPeerNotices();
 		Smash4AudioRollback::Shutdown();
