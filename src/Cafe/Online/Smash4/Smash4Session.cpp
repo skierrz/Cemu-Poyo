@@ -7090,7 +7090,9 @@ namespace Smash4Online
 			g_cssMiiSpecialsActiveCreateIdHex.clear();
 			g_cssMiiSpecialsLastEditAt = {};
 			g_cssMiiSpecialsGuestWritePending = false;
+			g_cssMiiSpecialsBaselineLoaded = false;
 			g_miiSpecialsPrefsLoaded = false;
+			g_pendingCssMiiSpecialsClicks.clear();
 #endif
 		}
 		{

@@ -366,9 +366,11 @@ namespace Smash4Online::Detail
 	smash4_online::CssMiiSpecialsOverride g_cssMiiSpecialsOverride{};
 	smash4_online::MiiSpecialsPrefs g_miiSpecialsPrefs{};
 	bool g_miiSpecialsPrefsLoaded = false;
+	bool g_cssMiiSpecialsBaselineLoaded = false;
 	std::string g_cssMiiSpecialsActiveCreateIdHex;
 	std::chrono::steady_clock::time_point g_cssMiiSpecialsLastEditAt{};
 	bool g_cssMiiSpecialsGuestWritePending = false;
+	std::vector<PendingCssMiiSpecialsClick> g_pendingCssMiiSpecialsClicks;
 #endif
 	uint8_t g_rememberedRoomHandicapIdx = 0u;
 	RoomHandicapCssTracker g_roomHandicapCssTracker{};

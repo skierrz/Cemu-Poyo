@@ -444,12 +444,20 @@ namespace Smash4Online::Detail
 	extern uint8_t g_rememberedCostumeId;
 	extern uint32_t g_rememberedMiiSlot;
 #if defined(ENABLE_4GLORY_PLUGIN)
+	struct PendingCssMiiSpecialsClick
+	{
+		uint8_t slotIdx = 0u;
+		int8_t delta = 0;
+	};
+	inline constexpr size_t kMaxPendingCssMiiSpecialsClicks = 8u;
 	extern smash4_online::CssMiiSpecialsOverride g_cssMiiSpecialsOverride;
 	extern smash4_online::MiiSpecialsPrefs g_miiSpecialsPrefs;
 	extern bool g_miiSpecialsPrefsLoaded;
+	extern bool g_cssMiiSpecialsBaselineLoaded;
 	extern std::string g_cssMiiSpecialsActiveCreateIdHex;
 	extern std::chrono::steady_clock::time_point g_cssMiiSpecialsLastEditAt;
 	extern bool g_cssMiiSpecialsGuestWritePending;
+	extern std::vector<PendingCssMiiSpecialsClick> g_pendingCssMiiSpecialsClicks;
 #endif
 	struct RoomHandicapCssTracker
 	{

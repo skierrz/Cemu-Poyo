@@ -79,6 +79,8 @@ namespace Smash4Online::Detail
 		{
 			bool onlineCssSession = false;
 			bool onCssLive = false;
+			bool cssSceneVisible = false;
+			bool bootCurtainActive = false;
 			bool inRoom = false;
 			bool locked = false;
 			bool barFocused = false;
@@ -109,8 +111,12 @@ namespace Smash4Online::Detail
 				std::lock_guard lk(g_mtx);
 				snap.onlineCssSession = g_onlineCssSession;
 				snap.onCssLive = g_onCssLive;
+				snap.cssSceneVisible = g_onlineCssSession && g_onCssLive &&
+					!g_inNativeRuleFlow.load(std::memory_order_acquire) &&
+					!g_inMeleeScene.load(std::memory_order_acquire);
 				snap.inRoom = g_inRoomSessionMode;
-				snap.locked = g_onlineCssLock || (curState == State::Searching) || g_roomLocalReady || g_pairedCssLocalReady;
+				snap.locked = g_onlineCssLock || (curState == State::Searching) ||
+					g_roomLocalReady || g_pairedCssLocalReady || g_charPickMyLocked;
 				snap.barFocused = g_roomBarFocused;
 				snap.prompt = g_codePrompt;
 				snap.searchMode = g_activeSearchMode;
@@ -118,6 +124,7 @@ namespace Smash4Online::Detail
 				snap.directCodeLatched = !g_activeConnectCode.empty();
 				snap.isSearchingUnpaired = (curState == State::Searching) && !snap.pairedPeerConnected;
 			}
+			snap.bootCurtainActive = g_bootJoinCurtainActive.load(std::memory_order_acquire);
 			snap.quickChatOpen = g_quickChatOpen.load(std::memory_order_acquire);
 			if (frameNow != 0u)
 			{
@@ -2401,16 +2408,32 @@ namespace Smash4Online
 				}
 
 				bool consumedMiiDpad = false;
-				if (!consumedQuickChat && !snap.quickChatOpen && !localSittingOut && localSlot >= 0 && localSlot < 8)
+				if (!consumedQuickChat && localSlot >= 0 && localSlot < 8)
 				{
-					const uint8_t miiLocalFid = ReadU8(kVaCssSelectionBlock + static_cast<uint32_t>(localSlot) * kCssSlotStride + 0x18u + 0x02u);
-					const bool miiCoinPlaced = IsMiiUiFighter(miiLocalFid) && !IsLocalCoinHeldInHandForSlot(localSlot);
-					if (miiCoinPlaced)
+					const uint32_t miiSlotBase = kVaCssSelectionBlock + static_cast<uint32_t>(localSlot) * kCssSlotStride;
+					const uint8_t miiSlotKind = ReadU8(miiSlotBase + 0x1Eu);
+					const uint8_t miiLocalFid = ReadU8(miiSlotBase + 0x18u + 0x02u);
+					const bool miiCoinPlaced = (miiSlotKind == 2u) && IsMiiUiFighter(miiLocalFid) && !IsLocalCoinHeldInHandForSlot(localSlot);
+					const bool canHandleMiiDpad = CanProcessCssMiiSpecialsInput(
+						onCss,
+						snap.cssSceneVisible,
+						snap.bootCurtainActive,
+						snap.locked,
+						localSittingOut,
+						miiSlotKind,
+						miiCoinPlaced,
+						miiLocalFid,
+						prompt,
+						snap.quickChatOpen,
+						/*subWidgetOpen=*/false, // already early-returned at Priority 5 entry
+						Rollback::IsActive(),
+						Rollback::IsResimulating());
+					if (canHandleMiiDpad)
 					{
 						constexpr uint32_t kDpadMask = kBtnLeft | kBtnRight | kBtnUp | kBtnDown;
 						if (newFrame && ((edgePress & kDpadMask) != 0u))
 						{
-							if (HandleCssMiiSpecialsDpad(localSlot, miiLocalFid, true, /*locked=*/false, edgePress))
+							if (HandleCssMiiSpecialsDpad(localSlot, miiLocalFid, miiCoinPlaced, snap.locked, edgePress))
 								consumedMiiDpad = true;
 						}
 						if (((hold | trig | release) & kDpadMask) != 0u)

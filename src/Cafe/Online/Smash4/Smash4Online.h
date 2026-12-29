@@ -2089,6 +2089,32 @@ namespace Smash4Online
 		return IsMiiUiFighter(localFighterId);
 	}
 
+	// Single-source-of-truth input gate shared by PPC D-Pad handler and PPC-thread mouse click drain.
+	inline constexpr bool CanProcessCssMiiSpecialsInput(bool onOnlineCss,
+	                                                    bool cssSceneVisible,
+	                                                    bool bootCurtainActive,
+	                                                    bool locked,
+	                                                    bool localSittingOut,
+	                                                    uint8_t slotKind,
+	                                                    bool localCoinPlaced,
+	                                                    uint8_t localFighterId,
+	                                                    CodePromptKind codePrompt,
+	                                                    bool quickChatOpen,
+	                                                    bool subWidgetOpen,
+	                                                    bool rollbackActive,
+	                                                    bool rollbackResimulating) noexcept
+	{
+		if (!onOnlineCss || !cssSceneVisible || bootCurtainActive || locked || localSittingOut)
+			return false;
+		if (codePrompt != CodePromptKind::None || quickChatOpen || subWidgetOpen)
+			return false;
+		if (rollbackActive || rollbackResimulating)
+			return false;
+		if (slotKind != 2u || !localCoinPlaced)
+			return false;
+		return IsMiiUiFighter(localFighterId);
+	}
+
 	struct CssMiiSpecialsCardBounds
 	{
 		float cardX0 = 0.0f;

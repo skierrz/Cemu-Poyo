@@ -16785,6 +16785,31 @@ namespace
 			BFG_CHECK(!ShouldShowCssMiiSpecialsPill(true, true, false, false, false, CodePromptKind::None, 0.0f, true, 1u, true, false));
 			BFG_CHECK(!ShouldShowCssMiiSpecialsPill(true, true, false, false, false, CodePromptKind::None, 0.0f, true, 1u, false, true));
 
+			// Shared D-Pad + PPC-thread click input gate parity: fail closed on kind0!=2, hidden CSS,
+			// boot curtain, READY lock, QuickChat, sub-widget, sit-out, rollback active/resim, or non-Mii.
+			BFG_CHECK(CanProcessCssMiiSpecialsInput(
+				true, true, false, false, false, 2u, true, 1u, CodePromptKind::None, false, false, false, false));
+			BFG_CHECK(!CanProcessCssMiiSpecialsInput(
+				true, true, false, false, false, 1u, true, 1u, CodePromptKind::None, false, false, false, false)); // kind0 != 2
+			BFG_CHECK(!CanProcessCssMiiSpecialsInput(
+				true, false, false, false, false, 2u, true, 1u, CodePromptKind::None, false, false, false, false)); // !cssSceneVisible
+			BFG_CHECK(!CanProcessCssMiiSpecialsInput(
+				true, true, true, false, false, 2u, true, 1u, CodePromptKind::None, false, false, false, false)); // bootCurtainActive
+			BFG_CHECK(!CanProcessCssMiiSpecialsInput(
+				true, true, false, true, false, 2u, true, 1u, CodePromptKind::None, false, false, false, false)); // locked/READY
+			BFG_CHECK(!CanProcessCssMiiSpecialsInput(
+				true, true, false, false, true, 2u, true, 1u, CodePromptKind::None, false, false, false, false)); // sitting out
+			BFG_CHECK(!CanProcessCssMiiSpecialsInput(
+				true, true, false, false, false, 2u, true, 1u, CodePromptKind::None, true, false, false, false)); // quickChatOpen
+			BFG_CHECK(!CanProcessCssMiiSpecialsInput(
+				true, true, false, false, false, 2u, true, 1u, CodePromptKind::None, false, true, false, false)); // subWidgetOpen
+			BFG_CHECK(!CanProcessCssMiiSpecialsInput(
+				true, true, false, false, false, 2u, true, 1u, CodePromptKind::None, false, false, true, false)); // rollbackActive
+			BFG_CHECK(!CanProcessCssMiiSpecialsInput(
+				true, true, false, false, false, 2u, true, 1u, CodePromptKind::None, false, false, false, true)); // rollbackResimulating
+			BFG_CHECK(!CanProcessCssMiiSpecialsInput(
+				true, true, false, false, false, 2u, true, 4u, CodePromptKind::None, false, false, false, false)); // non-Mii Mario
+
 			// 1.5s auto-hiding move caption alpha curve + read-only suppression.
 			BFG_CHECK(ComputeCssMiiSpecialsCaptionAlpha(0, false) == 1.0f);
 			BFG_CHECK(ComputeCssMiiSpecialsCaptionAlpha(1250, false) == 1.0f);
