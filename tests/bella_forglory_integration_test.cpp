@@ -16875,6 +16875,58 @@ namespace
 
 		std::printf("  [PASS] Suite 71: 0.3.26 Live CSS Mii Specials State Machine, Trap 1+2 Fixes, S4SK & Pill Bounds\n");
 	}
+
+	// Suite 72: 0.3.27 Bug #343 - Cold Boot-to-Online default VPAD0 poisoning + post-RestoreBaseSnapshot
+	// live CSS cursor reconciliation across 1v1 Ranked/Unranked/Direct and Room slots (VPAD, KPAD 0..6, GC 1..8).
+	void TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile()
+	{
+		using namespace Smash4Online;
+
+		// 1. Cold Boot-to-Online default UiPadManager padSlot == 0 must not poison explicitlyChosen.
+		{
+			const LocalOnlinePadBinding cold{};
+			LocalOnlinePadBinding dec{};
+			BFG_CHECK(!ShouldAdoptRetailUiPadSlot(0, cold, dec));
+
+			// Explicit human VPAD 0 remains honored; explicit non-VPAD (KPAD/GC) is never clobbered by 0.
+			const LocalOnlinePadBinding expVpad0{ LocalPadSource::Vpad, 0u, 0u, 0u, true };
+			BFG_CHECK(ShouldAdoptRetailUiPadSlot(0, expVpad0, dec));
+			BFG_CHECK(dec == expVpad0);
+
+			const LocalOnlinePadBinding expKpad0{ LocalPadSource::Kpad, 0u, 0u, 0u, true };
+			BFG_CHECK(!ShouldAdoptRetailUiPadSlot(0, expKpad0, dec));
+			const LocalOnlinePadBinding expGc0{ LocalPadSource::GameCube, 0u, 0u, 0u, true };
+			BFG_CHECK(!ShouldAdoptRetailUiPadSlot(0, expGc0, dec));
+
+			// Non-zero retail UiPadManager active pad slots (KPAD 2..8, GC 9..16) adopt cleanly.
+			BFG_CHECK(ShouldAdoptRetailUiPadSlot(2, cold, dec));
+			BFG_CHECK(dec.source == LocalPadSource::Kpad && dec.kpadChannel == 0u && dec.explicitlyChosen);
+			BFG_CHECK(ShouldAdoptRetailUiPadSlot(9, cold, dec));
+			BFG_CHECK(dec.source == LocalPadSource::GameCube && dec.gcPort == 0u && dec.explicitlyChosen);
+		}
+
+		// 2. Post-RestoreBaseSnapshot CSS cursor reconciliation (including Ranked Blind Pick / G2+ locked CSS).
+		{
+			// Exact #343 deadlock scenario: livePadEpoch == appliedCssCursorEpoch == 1, guest cursor[0]->+0x38 == 0,
+			// wantPadSlot == 2 (KPAD0) or 9 (GC Port 1) -> MUST trigger rebind across all CSS slots 0..3.
+			for (int slot = 0; slot < 4; ++slot)
+			{
+				BFG_CHECK(ShouldRebindLiveOnlineCssCursor(slot, true, 0, 2, 1u, 1u));
+				BFG_CHECK(ShouldRebindLiveOnlineCssCursor(slot, true, 0, 9, 1u, 1u));
+				BFG_CHECK(ShouldRebindLiveOnlineCssCursor(slot, true, 2, 2, 1u, kUnappliedCssCursorEpoch));
+				BFG_CHECK(!ShouldRebindLiveOnlineCssCursor(slot, true, 2, 2, 1u, 1u));
+				BFG_CHECK(!ShouldRebindLiveOnlineCssCursor(slot, false, 0, 2, 1u, kUnappliedCssCursorEpoch));
+			}
+
+			// RSO-INV-5 / G8.5 1v1 CSS pad-slot table invariant: Human kind==2 binds active pad; Empty stays 0xFF.
+			const auto postRestoreHuman = BuildOnlineCssEntryPadSlots(0, true, LocalPadSource::Kpad, 0u, 0u);
+			BFG_CHECK(postRestoreHuman[0] == 2u && postRestoreHuman[1] == 0xFFu);
+			const auto preInitEmpty = BuildOnlineCssEntryPadSlots(0, false, LocalPadSource::Kpad, 0u, 0u);
+			BFG_CHECK(preInitEmpty[0] == 0xFFu && preInitEmpty[1] == 0xFFu);
+		}
+
+		std::printf("  [PASS] Suite 72: 0.3.27 Bug #343 Boot-to-Online Pad Seeding & Post-RestoreBaseSnapshot Cursor Reconcile\n");
+	}
 } // namespace
 
 int main()
@@ -17091,10 +17143,13 @@ int main()
 		std::printf("[70/71] TestV0325Sm4RepV3DoublesS4sdS4efAndReplayDir...\n");
 		std::fflush(stdout);
 		TestV0325Sm4RepV3DoublesS4sdS4efAndReplayDir();
-		std::printf("[71/71] TestV0326LiveCssMiiSpecialsAndTraps...\n");
+		std::printf("[71/72] TestV0326LiveCssMiiSpecialsAndTraps...\n");
 		std::fflush(stdout);
 		TestV0326LiveCssMiiSpecialsAndTraps();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 71 SUITES PASSED\n");
+		std::printf("[72/72] TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile...\n");
+		std::fflush(stdout);
+		TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 72 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

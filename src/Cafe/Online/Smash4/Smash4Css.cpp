@@ -2121,7 +2121,8 @@ namespace Smash4Online::Detail
 	// consume bindingEpoch while the cursor is still transiently inactive).
 	static bool RebindLocalOnlineCssCursorToActivePad(
 		PoyoBridge::GuestHookContext& ctx,
-		int localSlot) noexcept
+		int localSlot,
+		const LocalOnlinePadBinding& activePad) noexcept
 	{
 		if (localSlot < 0 || localSlot >= 4)
 			return false;
@@ -2130,7 +2131,6 @@ namespace Smash4Online::Detail
 			return false;
 		if (ReadBE32(cur + 0x04u) == 0u)
 			return false;
-		const LocalOnlinePadBinding activePad = LoadLocalOnlinePadBinding();
 		const int32_t wantPadSlot = static_cast<int32_t>(ResolveRetailPadSlot(activePad));
 		if (wantPadSlot < 0 || wantPadSlot >= 26)
 			return false;
@@ -4100,7 +4100,7 @@ namespace Smash4Online::Detail
 				g_panelP1McForced = false;
 				g_lastCommittedPanel.fill({});
 				g_cssCoinPosSync.ResetAll();
-				g_localOnlinePadState.appliedCssCursorEpoch = g_localOnlinePadState.bindingEpoch.load(std::memory_order_acquire);
+				g_localOnlinePadState.InvalidateAppliedCssCursorEpoch();
 			}
 			SeedInitialLocalPadSourceIfUnchosen();
 			ApplyOnlineCssRulesAndAutoJoin(true);
@@ -4510,12 +4510,25 @@ namespace Smash4Online::Detail
 			}
 		}
 		const int localSlotIdx = ResolveLocalCssCursorIdx(inRoom, rmSlotProbe.localSlot);
-		const uint32_t livePadEpoch = g_localOnlinePadState.bindingEpoch.load(std::memory_order_acquire);
-		if (!lockedNow && localSlotIdx >= 0 && localSlotIdx < 4 &&
-		    livePadEpoch != g_localOnlinePadState.appliedCssCursorEpoch)
+		if (localSlotIdx >= 0 && localSlotIdx < 4)
 		{
-			if (RebindLocalOnlineCssCursorToActivePad(ctx, localSlotIdx))
-				g_localOnlinePadState.appliedCssCursorEpoch = livePadEpoch;
+			const uint64_t livePadEpoch = g_localOnlinePadState.bindingEpoch.load(std::memory_order_acquire);
+			const uint64_t appliedPadEpoch = g_localOnlinePadState.appliedCssCursorEpoch.load(std::memory_order_acquire);
+			const LocalOnlinePadBinding activePad = LoadLocalOnlinePadBinding();
+			const int32_t wantPadSlot = static_cast<int32_t>(ResolveRetailPadSlot(activePad));
+			const uint32_t cur = ReadCursorPtrForSlot(localSlotIdx);
+			const bool cursorActive = (cur >= 0x10000000u && memory_isAddressRangeAccessible(cur, 0x40u) &&
+			                           ReadBE32(cur + 0x04u) != 0u);
+			const int32_t guestCursorPadSlot = cursorActive ? static_cast<int32_t>(ReadBE32(cur + 0x38u)) : -1;
+			if (ShouldRebindLiveOnlineCssCursor(
+			        localSlotIdx, cursorActive, guestCursorPadSlot, wantPadSlot, livePadEpoch, appliedPadEpoch))
+			{
+				if (RebindLocalOnlineCssCursorToActivePad(ctx, localSlotIdx, activePad) &&
+				    static_cast<int32_t>(ReadBE32(cur + 0x38u)) == wantPadSlot)
+				{
+					g_localOnlinePadState.appliedCssCursorEpoch.store(livePadEpoch, std::memory_order_release);
+				}
+			}
 		}
 
 		// Preserve mod CSS port color (e.g. LaunchMelee 0x02177310 port-color patch _pcrCol[slot])
