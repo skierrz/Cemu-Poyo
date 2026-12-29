@@ -10,8 +10,9 @@ namespace Smash4Online
 	// True when Cemu-Poyo was launched directly in deterministic `--replay` / FORGLORY_REPLAY_FILE mode.
 	bool IsCliReplayModeEnabled() noexcept;
 
-	// Returns the recorded .sm4rep sim_version when replay playback is active, or 0 otherwise.
+	// Returns the recorded .sm4rep sim_version / format_version when replay playback is active, or 0 otherwise.
 	uint32_t GetActiveReplaySimVersion() noexcept;
+	uint32_t GetActiveReplayFormatVersion() noexcept;
 	void ResetActiveReplaySimVersion() noexcept;
 
 	// Builds full `.sm4rep` v3 session metadata JSON + setup JSON (requires g_mtx held).

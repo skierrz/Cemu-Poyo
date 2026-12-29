@@ -6483,8 +6483,10 @@ namespace Smash4Online
 						ResolveMatchLaunchMappedShoulderRouting(nextSetup, launchLocalSlot, IsForGloryMode(), activeSrc));
 				}
 				// P0-4: Arm deterministic pre-Frame-0 HPAD/KPAD/VPAD topology isolation BEFORE
-				// MeleeScene loads or CompleteHandshake flips IsNetConnected().
-				Rollback::SetPreFrameZeroRollbackIsolationActive(nextSetup.startNetSession);
+				// MeleeScene loads or CompleteHandshake flips IsNetConnected() across live netplay,
+				// deterministic replay playback, and live spectate.
+				Rollback::SetPreFrameZeroRollbackIsolationActive(
+					nextSetup.startNetSession || Rollback::IsReplayPlaybackActive() || Smash4Spectate::IsEnabled());
 #if defined(ENABLE_4GLORY_PLUGIN)
 				ResetLocalCrossplayDigestCache();
 				Rollback::ResetLastWiiuNetDesyncDiagnostics();

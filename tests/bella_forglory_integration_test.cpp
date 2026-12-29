@@ -16640,6 +16640,69 @@ namespace
 			BFG_CHECK(spVpBtn2 == (0x8000u | 0x2000u));
 		}
 
+		// Verify custom Room rules (Time style=0, damageRatio=15, itemFrequency=2, handicapPct=80)
+		// survive ReplayBeginGame -> .sm4rep v3 -> ReplayLoadParsed -> ReplayLoadForPlayback!
+		{
+			ForGloryOnline::CoreBackend::SetReplayRecordingEnabledOverride(true);
+			BrawlOnlineCore::ReplaySessionMeta roomMeta{};
+			roomMeta.matchId = "room-custom-rules-replay-test";
+			roomMeta.gameNumber = 2u;
+			roomMeta.listed = false;
+			roomMeta.infoJson =
+				"{\"mode\":\"room\",\"inRoom\":true,\"ranked\":false,\"handicapPct\":80,\"localSlot\":0,\"localDelay\":1}";
+			roomMeta.setupJson =
+				"{\"stageId\":19,\"stageForm\":0,\"substageVariant\":2,\"style\":0,\"damageRatio\":15,\"itemFrequency\":2,"
+				"\"scoreDisplay\":true,\"damageGauge\":true,\"stockCount\":2,\"timeMinutes\":5,"
+				"\"teamBattle\":false,\"teamAttack\":true,\"allowCustomMiiSize\":false,"
+				"\"customSpecialsEnabled\":false,\"gcSlotMask\":3,\"handicapPct\":80,\"matchSeed\":\"1234567890123456\","
+				"\"players\":["
+				"{\"slot\":0,\"active\":true,\"isCpu\":false,\"fighterId\":4,\"costumeId\":0,\"teamId\":0,\"handicapIdx\":8,\"nametag\":\"P1\"},"
+				"{\"slot\":1,\"active\":true,\"isCpu\":false,\"fighterId\":21,\"costumeId\":5,\"teamId\":0,\"handicapIdx\":0,\"nametag\":\"P2\"}"
+				"]}";
+			BFG_CHECK(ForGloryOnline::CoreBackend::ReplayBeginGame(roomMeta));
+			for (uint32_t f = 0u; f < 6u; ++f)
+			{
+				BrawlOnlineCore::ReplayFrameRecord fr{};
+				fr.frame = f;
+				fr.portsMask = 0x03u;
+				fr.checksum = 0x44000000u + f;
+				for (int s = 0; s < 2; ++s)
+				{
+					fr.padSlots[s][0] = static_cast<uint8_t>('S');
+					fr.padSlots[s][1] = 1u;
+					fr.padSlots[s][4] = 128u;
+					fr.padSlots[s][5] = 128u;
+				}
+				ForGloryOnline::CoreBackend::ReplayRecordFrame(fr);
+			}
+			ForGloryOnline::CoreBackend::ReplayEndGame("{\"aborted\":false,\"lastFrame\":6,\"winnerSlot\":0,\"endMethod\":2}", 6u);
+			bool rRec = false;
+			std::string rPath;
+			uint32_t rFrames = 0u, rSpec = 0u;
+			ForGloryOnline::CoreBackend::ReplayGetStats(rRec, rPath, rFrames, rSpec);
+			BFG_CHECK(!rRec && rFrames == 6u && !rPath.empty());
+
+			smash4_online::ParsedSm4Rep rParsed{};
+			std::string rErr;
+			BFG_CHECK(ForGloryOnline::CoreBackend::ReplayLoadParsed(rPath, rParsed, rErr));
+			BFG_CHECK(rParsed.meta.has_match_setup);
+			BFG_CHECK(rParsed.meta.match_setup.stock_count == 0u); // style=0 (Time)
+			BFG_CHECK(rParsed.meta.match_setup.launch_rate_x10 == 15u);
+			BFG_CHECK((rParsed.meta.match_setup.ruleset_bits & smash4_online::kRuleItemsOn) != 0u);
+			BFG_CHECK((rParsed.meta.flags & smash4_online::kReplayFlagItemsOn) != 0u);
+			BFG_CHECK(rParsed.meta.handicap_pct == 80u);
+
+			BrawlOnlineCore::LoadedReplay rLoaded{};
+			BFG_CHECK(ForGloryOnline::CoreBackend::ReplayLoadForPlayback(rPath, rLoaded, rErr));
+			picojson::value rsv;
+			BFG_CHECK(picojson::parse(rsv, rLoaded.setupJson).empty() && rsv.is<picojson::object>());
+			const auto& ro = rsv.get<picojson::object>();
+			BFG_CHECK(static_cast<int>(ro.at("style").get<double>()) == 0);
+			BFG_CHECK(static_cast<int>(ro.at("damageRatio").get<double>()) == 15);
+			BFG_CHECK(static_cast<int>(ro.at("itemFrequency").get<double>()) == 2);
+			BFG_CHECK(static_cast<int>(ro.at("handicapPct").get<double>()) == 80);
+		}
+
 		// Verify DecideReplaySeekPresentStep invariant: final target frame MUST run with
 		// nextResimulating == false (presenting fresh framebuffer) BEFORE entering paused wait.
 		{

@@ -346,6 +346,15 @@ namespace Rollback
 	                       std::vector<ReplayPlaybackFrame> frames,
 	                       ReplayPlaybackOptions opts = {});
 	bool IsReplayPlaybackActive() noexcept;
+
+	struct SpectatePlaybackSource
+	{
+		bool (*tryGetGcInput)(int32_t port, GameCube::PadStatus& out) noexcept = nullptr;
+		bool (*tryGetPadInput)(int32_t slot, PadInput& out) noexcept = nullptr;
+	};
+	void SetSpectatePlayback(bool active, uint8_t portsMask, uint8_t gcSlotMask,
+	                         SpectatePlaybackSource source = {}) noexcept;
+	bool IsSpectatePlaybackActive() noexcept;
 	void GetReplayPlaybackStats(bool& active, uint32_t& totalFrames, uint32_t& mismatches);
 	ReplayPlaybackHudState GetReplayPlaybackHudState();
 	void ReplayControlTogglePause();

@@ -9010,6 +9010,7 @@ namespace Smash4Online
 	inline constexpr uint64_t kSaltAcTick1 = 0x41435449434B3031ULL;
 	inline constexpr uint64_t kSaltAcTick3 = 0x41435449434B3033ULL;
 	inline constexpr uint32_t kMinReplaySimVersionForV0326PreFrame0Prng = 3u;
+	inline constexpr uint32_t kMinReplayFormatVersionForV0322PreFrame0Pins = 3u;
 
 	// Online and live spectate unconditionally apply 0.3.26 pre-Frame-0 PRNG hardening
 	// (BattleInfo+0x18DC zeroing + kSaltAcLoadComplete/kSaltAcTick1/kSaltAcTick3).
@@ -9023,6 +9024,73 @@ namespace Smash4Online
 		if (isReplayPlayback)
 			return replaySimVersion >= kMinReplaySimVersionForV0326PreFrame0Prng;
 		return isOnlineOrSpectate;
+	}
+
+	// Online, live spectate, and format_version >= 3 (.sm4rep v3, 0.3.25+) replays
+	// unconditionally apply the 0.3.22..0.3.24 pre-Frame-0 determinism pins
+	// (BattleScene+0x1E4 battleInitSeed, StageManager::updateMainStage 2+10 cap,
+	// State 0x6A sync, and MainLoopSeam step pin).
+	// Legacy format_version <= 2 (.sm4rep v1/v2, pre-0.3.25 such as 0.3.21) replays
+	// bypass those pins during playback without ever affecting live netplay or v3+ replays.
+	inline constexpr bool ShouldApplyV0322PreFrame0DeterminismPins(
+		bool isOnlineOrSpectate,
+		bool isReplayPlayback,
+		uint32_t replayFormatVersion) noexcept
+	{
+		if (isReplayPlayback)
+			return replayFormatVersion == 0u || replayFormatVersion >= kMinReplayFormatVersionForV0322PreFrame0Pins;
+		return isOnlineOrSpectate;
+	}
+
+	// Recorded room-level rules & handicap policy restored during deterministic replay playback.
+	struct ReplayRuleOverrides
+	{
+		bool active = false;
+		uint8_t style = 1u;             // 0=Time, 1=Stock, 2=Coin
+		uint8_t damageRatio = 10u;      // 5..20 (10 = 1.0x)
+		uint8_t itemFrequency = 0u;     // 0=Off, 1=Low, 2=Medium, 3=High
+		bool scoreDisplay = false;
+		bool damageGauge = true;
+		uint16_t handicapPct = 0u;      // 0..300
+		std::array<uint32_t, 3> itemSwitchMask{ 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+	};
+
+	// Resolves authoritative replay playback rule overrides from parsed .sm4rep metadata
+	// while staying 100% backward compatible with sim_version=2 and sim_version=3 files.
+	inline constexpr ReplayRuleOverrides ResolveReplayRuleOverridesFromMeta(
+		bool hasMatchSetup,
+		uint8_t s4msStockCount,
+		uint8_t s4msLaunchRateX10,
+		uint32_t s4msRulesetBits,
+		uint32_t replayFlags,
+		uint16_t replayHandicapPct) noexcept
+	{
+		ReplayRuleOverrides out{};
+		out.active = true;
+		out.style = (hasMatchSetup && s4msStockCount == 0u) ? 0u : 1u;
+		out.damageRatio = (hasMatchSetup && s4msLaunchRateX10 >= 5u && s4msLaunchRateX10 <= 20u)
+			? s4msLaunchRateX10
+			: 10u;
+		const bool itemsOn =
+			(hasMatchSetup && ((s4msRulesetBits & 0x01u) != 0u)) || // kRuleItemsOn
+			((replayFlags & (1u << 3)) != 0u);                      // kReplayFlagItemsOn
+		out.itemFrequency = itemsOn ? 2u : 0u;
+		out.scoreDisplay = (out.style == 0u);
+		out.damageGauge = true;
+		out.handicapPct = (replayHandicapPct <= 300u) ? replayHandicapPct : 300u;
+		return out;
+	}
+
+	// Resolves effective handicap policy for replay playback: arms Handicap On/Custom (mode=2)
+	// capped to recorded handicapPct (<= 300%) when handicapPct > 0, and keeps Handicap Off
+	// when handicapPct == 0 so standard 0%-handicap replays never inherit viewer/mod defaults.
+	inline constexpr EffectiveHandicapPolicy ResolveReplayHandicapPolicy(
+		const ReplayRuleOverrides& ov) noexcept
+	{
+		if (!ov.active || ov.handicapPct == 0u)
+			return { 0u, 0u };
+		const uint16_t clamped = (ov.handicapPct <= 300u) ? ov.handicapPct : 300u;
+		return { 2u, clamped };
 	}
 
 	inline constexpr uint64_t ComputeSaltedPreFrame0PrngSeed(uint64_t matchSeed, uint64_t salt) noexcept

@@ -556,9 +556,23 @@ namespace ForGloryOnline::CoreBackend
 
 				ms.stage_id = static_cast<uint16_t>(std::clamp(num("stageId", 1.0), 0.0, 65535.0));
 				ms.stage_form = static_cast<uint8_t>(std::clamp(num("stageForm", 0.0), 0.0, 3.0));
-				ms.stock_count = static_cast<uint8_t>(std::clamp(num("stockCount", 2.0), 1.0, 99.0));
+				const int style = Detail::SafeJsonInt(num("style", 1.0), 0, 2, 1);
+				ms.stock_count = (style == 0)
+					? 0u
+					: static_cast<uint8_t>(std::clamp(num("stockCount", 2.0), 1.0, 99.0));
 				ms.time_seconds = static_cast<uint16_t>(std::clamp(num("timeMinutes", 6.0), 0.0, 99.0) * 60.0);
+				ms.launch_rate_x10 = static_cast<uint8_t>(Detail::SafeJsonInt(
+					num("damageRatio", static_cast<double>(smash4_online::kDefaultRoomLaunchRateX10)),
+					static_cast<int>(smash4_online::kMatchSetupMinLaunchRateX10),
+					static_cast<int>(smash4_online::kMatchSetupMaxLaunchRateX10),
+					static_cast<int>(smash4_online::kDefaultRoomLaunchRateX10)));
+				const int itemFreq = Detail::SafeJsonInt(num("itemFrequency", 0.0), 0, 3, 0);
 				ms.ruleset_bits = smash4_online::kRuleSkipResults;
+				if (itemFreq > 0)
+				{
+					ms.ruleset_bits |= smash4_online::kRuleItemsOn;
+					rm.flags |= smash4_online::kReplayFlagItemsOn;
+				}
 				if (teamBattle)
 					ms.ruleset_bits |= smash4_online::kRuleTeamsOn;
 				if (bl("teamAttack", true))
@@ -984,7 +998,19 @@ namespace ForGloryOnline::CoreBackend
 				? parsed.meta.match_setup.stage_id
 				: ((parsed.meta.stage_id != smash4_online::kReplayUnknownStage) ? parsed.meta.stage_id : 1u);
 			const uint8_t stageForm = parsed.meta.has_match_setup ? parsed.meta.match_setup.stage_form : 0u;
-			const uint8_t stockCount = parsed.meta.has_match_setup ? parsed.meta.match_setup.stock_count : 2u;
+			const uint8_t style = (parsed.meta.has_match_setup && parsed.meta.match_setup.stock_count == 0u) ? 0u : 1u;
+			const uint8_t stockCount = (parsed.meta.has_match_setup && parsed.meta.match_setup.stock_count > 0u)
+				? parsed.meta.match_setup.stock_count
+				: 2u;
+			const uint8_t damageRatio = (parsed.meta.has_match_setup &&
+			                             parsed.meta.match_setup.launch_rate_x10 >= smash4_online::kMatchSetupMinLaunchRateX10 &&
+			                             parsed.meta.match_setup.launch_rate_x10 <= smash4_online::kMatchSetupMaxLaunchRateX10)
+				? parsed.meta.match_setup.launch_rate_x10
+				: smash4_online::kDefaultRoomLaunchRateX10;
+			const bool itemsOn =
+				(parsed.meta.has_match_setup && ((parsed.meta.match_setup.ruleset_bits & smash4_online::kRuleItemsOn) != 0u)) ||
+				((parsed.meta.flags & smash4_online::kReplayFlagItemsOn) != 0u);
+			const uint8_t itemFrequency = itemsOn ? 2u : 0u;
 			const uint8_t timeMinutes = parsed.meta.has_match_setup
 				? static_cast<uint8_t>(parsed.meta.match_setup.time_seconds / 60u)
 				: 6u;
@@ -1006,6 +1032,11 @@ namespace ForGloryOnline::CoreBackend
 
 			o["stageId"] = picojson::value(static_cast<double>(stageId));
 			o["stageForm"] = picojson::value(static_cast<double>(stageForm));
+			o["style"] = picojson::value(static_cast<double>(style));
+			o["damageRatio"] = picojson::value(static_cast<double>(damageRatio));
+			o["itemFrequency"] = picojson::value(static_cast<double>(itemFrequency));
+			o["scoreDisplay"] = picojson::value(style == 0u);
+			o["damageGauge"] = picojson::value(true);
 			o["stockCount"] = picojson::value(static_cast<double>(stockCount));
 			o["timeMinutes"] = picojson::value(static_cast<double>(timeMinutes));
 			o["teamBattle"] = picojson::value(teamBattle);

@@ -137,15 +137,16 @@ static bool IsVirtualRollbackProChannel(uint32 channel, int& outRollbackSlot)
 		return false;
 	outRollbackSlot = static_cast<int>(channel) + 1;
 	const uint8_t slotBit = static_cast<uint8_t>(1u << outRollbackSlot);
-	if ((Rollback::GetGCModeSlotMask() & slotBit) != 0)
-		return false;
-	if (Rollback::IsNetConnected() && (Rollback::GetNetActiveSlotMask() & slotBit) != 0)
-		return true;
-	if (OnlinePlugin::IsMatchActiveForSlot(slotBit))
-		return true;
-	if (!OnlinePlugin::IsGameplayRollbackEnabled())
-		return (channel == 0 && Rollback::IsNetEnabled());
-	return false;
+	return Rollback::IsVirtualRollbackProSlotActive(
+		slotBit,
+		Rollback::GetGCModeSlotMask(),
+		Rollback::GetNetActiveSlotMask(),
+		Rollback::IsNetConnected(),
+		Rollback::IsReplayPlaybackActive(),
+		Rollback::IsSpectatePlaybackActive(),
+		OnlinePlugin::IsMatchActiveForSlot(slotBit),
+		OnlinePlugin::IsGameplayRollbackEnabled(),
+		(channel == 0 && Rollback::IsNetEnabled()));
 }
 
 void padscoreExport_WPADProbe(PPCInterpreter_t* hCPU)
@@ -854,7 +855,8 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 	                        Rollback::TryGetRollbackInput(static_cast<int32_t>(channel) + 1, rbPad);
 	if (hasRbInput || isVirtual)
 	{
-		if (!hasRbInput && !Rollback::IsNetConnected())
+		if (!hasRbInput && !Rollback::IsNetConnected() &&
+		    !Rollback::IsReplayPlaybackActive() && !Rollback::IsSpectatePlaybackActive())
 			ApplyScriptedKpad(rbPad);
 		uint64 currentTime = coreinit::OSGetTime();
 		uint64 timeDif = currentTime - g_kpadLastRead[channel];

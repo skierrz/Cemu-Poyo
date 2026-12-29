@@ -67,6 +67,31 @@ namespace Smash4Online::Detail
 			return ShouldApplyV0326PreFrame0PrngHardening(startNet, false, 0u);
 		}
 
+		bool ShouldApplyV0322PreFrame0HardeningNow() noexcept
+		{
+			const bool isReplay = Rollback::IsReplayPlaybackActive();
+			if (isReplay)
+			{
+				return ShouldApplyV0322PreFrame0DeterminismPins(
+					/*isOnlineOrSpectate=*/false,
+					/*isReplayPlayback=*/true,
+					Smash4Online::GetActiveReplayFormatVersion());
+			}
+			if (Smash4Spectate::IsEnabled())
+			{
+				return ShouldApplyV0322PreFrame0DeterminismPins(
+					/*isOnlineOrSpectate=*/true,
+					/*isReplayPlayback=*/false,
+					0u);
+			}
+			bool startNet = false;
+			{
+				std::lock_guard lk(g_mtx);
+				startNet = g_activeSetup.startNetSession;
+			}
+			return ShouldApplyV0322PreFrame0DeterminismPins(startNet, false, 0u);
+		}
+
 		void LogPreFrame0PrngDiagnostic(const char* phaseTag) noexcept
 		{
 			uint8_t stageId = 0u;
@@ -174,6 +199,8 @@ namespace Smash4Online::Detail
 			const State st = g_state.load(std::memory_order_acquire);
 			if (outState)
 				*outState = st;
+			if (Rollback::IsReplayPlaybackActive() && !ShouldApplyV0322PreFrame0HardeningNow())
+				return false;
 			const bool onSimStart = g_onSimStartReached.load(std::memory_order_acquire);
 			bool isNetOrReplay = (st == State::InMatchRollback);
 			if (!isNetOrReplay && st == State::LaunchingMatch && onSimStart)
@@ -1275,6 +1302,8 @@ namespace Smash4Online::Detail
 		if (g_state.load(std::memory_order_acquire) == State::LaunchingMatch &&
 		    callerLr == kVaBattleAppUpdateStageCallerLr)
 		{
+			if (!ShouldApplyV0322PreFrame0HardeningNow())
+				return PoyoBridge::GuestHookAction::RunOriginal;
 			const bool isNetOrReplay = IsOnlineOrPlaybackMatchLaunch();
 			const uint32_t stageMgr = ctx.gpr[3];
 			const bool stagePaused = (stageMgr >= 0x10000000u && stageMgr < 0x50000000u &&
@@ -1311,6 +1340,8 @@ namespace Smash4Online::Detail
 		// residual MiiHudBust pose (0x25A/0x256/0x260) MotionModule cursors + battleScene+0x0C
 		// eliminates Core-1 / cold-Vulkan shader compile frame drift across Mii matches.
 		if (g_state.load(std::memory_order_acquire) != State::LaunchingMatch)
+			return PoyoBridge::GuestHookAction::RunOriginal;
+		if (!ShouldApplyV0322PreFrame0HardeningNow())
 			return PoyoBridge::GuestHookAction::RunOriginal;
 		if (!g_preFrame0LaunchSync.TryMarkPostMiiHudBustReached())
 			return PoyoBridge::GuestHookAction::RunOriginal;
@@ -1408,7 +1439,8 @@ namespace Smash4Online::Detail
 			// MasterPrng::SeedAll(0x105759C0, *(BattleScene + 0x1E4)) never clobbers ReseedMatchPrngNow()
 			// with unseeded/per-machine state (#273/#275, 0322_ac_prng_desync_re.md Bug #1).
 			const uint32_t battleScenePtr = ctx.gpr[3];
-			if (battleScenePtr >= 0x10000000u && IsGuestWritable(battleScenePtr + 0x1E4u, 4u))
+			if (ShouldApplyV0322PreFrame0HardeningNow() &&
+			    battleScenePtr >= 0x10000000u && IsGuestWritable(battleScenePtr + 0x1E4u, 4u))
 			{
 				const uint64_t seed64 = g_activeMatchSeedAtomic.load(std::memory_order_acquire);
 				WriteBE32(battleScenePtr + 0x1E4u, ComputeCanonicalBattleInitSeed(seed64));
@@ -2519,19 +2551,25 @@ namespace Smash4Online::Detail
 			uint32_t post6ATick = 0;
 			{
 				std::lock_guard lk(g_mtx);
+				const bool isReplayNow = Rollback::IsReplayPlaybackActive();
+				const bool isSpectateNow = Smash4Spectate::IsEnabled();
 				const bool isNetOrReplay =
 					g_activeSetup.startNetSession ||
-					Rollback::IsReplayPlaybackActive() ||
-					Smash4Spectate::IsEnabled();
+					isReplayNow ||
+					isSpectateNow;
 				const bool testWarmup = !isNetOrReplay && Rollback::IsTestWaitingStart();
+				const bool applyV0322 = ShouldApplyV0322PreFrame0DeterminismPins(
+					g_activeSetup.startNetSession || isSpectateNow,
+					isReplayNow,
+					isReplayNow ? Smash4Online::GetActiveReplayFormatVersion() : 0u);
 				uint32_t post6ATicksLocal = g_preFrame0LaunchSync.postMiiHudBustUnpausedTicks.load(std::memory_order_acquire);
 				const PreFrame0UnpausedArmDecision armDec = EvaluatePreFrame0UnpausedArmGate(
 					isNetOrReplay,
 					testWarmup,
 					g_pendingOnSimStartEngage,
-					g_preFrame0LaunchSync.hasPostMiiHudBustHook.load(std::memory_order_acquire),
+					applyV0322 && g_preFrame0LaunchSync.hasPostMiiHudBustHook.load(std::memory_order_acquire),
 					g_preFrame0LaunchSync.postMiiHudBustReached.load(std::memory_order_acquire),
-					g_hasStageUpdateMainHook.load(std::memory_order_acquire),
+					applyV0322 && g_hasStageUpdateMainHook.load(std::memory_order_acquire),
 					g_preFrame0StageUpdateTicks.load(std::memory_order_acquire),
 					kTestWarmupTicks,
 					g_unpausedTickCount,

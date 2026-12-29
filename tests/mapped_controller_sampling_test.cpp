@@ -1562,6 +1562,92 @@ namespace
 		CHECK(drained[0] == 0u);
 		CHECK(drained[1] == 1u);
 	}
+
+	// 20. #341/#342 Replay & Live Spectate rollback isolation, Adapter 0/1 masks & g_sessionRunning gate.
+	void TestReplayAndSpectateRollbackIsolationAndMasks341_342()
+	{
+		// 1. Effective slot masks resolve replay / spectate masks when !isNetConnected
+		//    and preserve live netplay precedence when isNetConnected == true.
+		{
+			const auto netWin = Rollback::ResolveEffectiveRollbackSlotMasks(
+				true, 0x03u, 0x03u, true, 0x0Fu, 0x0Fu, true, 0xFFu, 0xFFu);
+			CHECK(netWin.activeSlotMask == 0x03u && netWin.gcSlotMask == 0x03u && !netWin.isPlayback);
+
+			const auto rep2p = Rollback::ResolveEffectiveRollbackSlotMasks(
+				false, 0x00u, 0x00u, true, 0x03u, 0x03u, false, 0x00u, 0x00u);
+			CHECK(rep2p.activeSlotMask == 0x03u && rep2p.gcSlotMask == 0x03u && rep2p.isPlayback);
+			// Adapter 0 activates even when EmulateGameCubeAdapter == false (#341 zero-movement fix).
+			CHECK((rep2p.activeSlotMask & rep2p.gcSlotMask & 0x0Fu) != 0u);
+
+			const auto rep6p = Rollback::ResolveEffectiveRollbackSlotMasks(
+				false, 0x00u, 0x00u, true, 0x3Fu, 0x3Fu, false, 0x00u, 0x00u);
+			CHECK(Rollback::EvaluateHpadAdapter1Active(
+				true, rep6p.activeSlotMask, rep6p.gcSlotMask, /*emulationEnabled=*/false, false, true));
+
+			const auto spec8p = Rollback::ResolveEffectiveRollbackSlotMasks(
+				false, 0x00u, 0x00u, false, 0x00u, 0x00u, true, 0xFFu, 0xF3u);
+			CHECK(spec8p.activeSlotMask == 0xFFu && spec8p.gcSlotMask == 0xF3u && spec8p.isPlayback);
+			CHECK(Rollback::EvaluateHpadAdapter1Active(
+				true, spec8p.activeSlotMask, spec8p.gcSlotMask, /*emulationEnabled=*/false, false, true));
+
+			const auto off = Rollback::ResolveEffectiveRollbackSlotMasks(
+				false, 0x00u, 0x00u, false, 0x03u, 0x03u, false, 0x03u, 0x03u);
+			CHECK(off.activeSlotMask == 0x00u && off.gcSlotMask == 0x00u && !off.isPlayback);
+		}
+
+		// 2. TryGetRollbackInput / TryGetRollbackGCInput replay/spectate gate MUST require
+		//    g_sessionRunning == true so State::LaunchingMatch receives strictly Neutral()
+		//    (zero pre-Frame-0 input leak & zero premature prevHold latch).
+		{
+			CHECK(!Rollback::ShouldServeReplayPlaybackInput(false, false, true, 0, 0x03u, 0x03u, true));
+			CHECK(!Rollback::ShouldServeReplayPlaybackInput(false, false, true, 0, 0x03u, 0x00u, false));
+			CHECK(Rollback::ShouldServeReplayPlaybackInput(false, true, true, 0, 0x03u, 0x03u, true));
+			CHECK(Rollback::ShouldServeReplayPlaybackInput(false, true, true, 1, 0x03u, 0x03u, true));
+			CHECK(!Rollback::ShouldServeReplayPlaybackInput(false, true, true, 0, 0x03u, 0x03u, false));
+			CHECK(!Rollback::ShouldServeReplayPlaybackInput(false, true, true, 2, 0x03u, 0x03u, true));
+			CHECK(Rollback::ShouldServeReplayPlaybackInput(false, true, true, 1, 0x03u, 0x01u, false));
+			CHECK(!Rollback::ShouldServeReplayPlaybackInput(true, true, true, 0, 0x03u, 0x03u, true));
+			CHECK(!Rollback::ShouldServeReplayPlaybackInput(false, true, false, 0, 0x03u, 0x03u, true));
+			CHECK(!Rollback::ShouldServeReplayPlaybackInput(false, true, true, -1, 0xFFu, 0xFFu, true));
+			CHECK(!Rollback::ShouldServeReplayPlaybackInput(false, true, true, 8, 0xFFu, 0xFFu, true));
+		}
+
+		// 3. Pre-Frame-0 isolation + Adapter 0/1 Neutral fill + live VPAD/KPAD suppression during
+		//    replay & spectate playback (even when EmulateGameCubeAdapter == false and !isNetConnected).
+		{
+			Rollback::SetPreFrameZeroRollbackIsolationActive(true);
+			const auto eff = Rollback::ResolveEffectiveRollbackSlotMasks(
+				false, 0x00u, 0x00u, true, 0x3Fu, 0x3Fu, false, 0x00u, 0x00u);
+			std::array<GameCube::PadStatus, GameCube::kNumPorts> a0{};
+			std::array<GameCube::PadStatus, GameCube::kNumPorts> a1{};
+			CHECK(Rollback::FillPreFrameZeroRollbackAdapterGcPorts(
+				0u, /*isSessionRunning=*/false, /*isNetConnected=*/false, /*isGameplayRollbackEligible=*/true,
+				eff.activeSlotMask, eff.gcSlotMask, a0, /*isNetMatchLaunching=*/false));
+			CHECK(Rollback::FillPreFrameZeroRollbackAdapterGcPorts(
+				1u, /*isSessionRunning=*/false, /*isNetConnected=*/false, /*isGameplayRollbackEligible=*/true,
+				eff.activeSlotMask, eff.gcSlotMask, a1, /*isNetMatchLaunching=*/false));
+			CHECK(a0[0].IsConnected() && a0[1].IsConnected() && a0[2].IsConnected() && a0[3].IsConnected());
+			CHECK(a1[0].IsConnected() && a1[1].IsConnected() && !a1[2].IsConnected() && !a1[3].IsConnected());
+			CHECK(a0[0].buttons == 0u && a0[0].stickX == 128u && a0[0].stickY == 128u);
+
+			// Live host KPAD suppressed during GC replay/spectate (both pre-Frame-0 and active playback).
+			CHECK(Rollback::ShouldSuppressLiveKpadInRollback(false, false, true, true, false, false, false));
+			CHECK(Rollback::ShouldSuppressLiveKpadInRollback(true, false, true, true, false, false, false));
+
+			// Live host VPAD suppressed for GC slots during replay/spectate even if EmulateGameCubeAdapter=false.
+			CHECK(Rollback::ShouldSuppressVpadForGcRollbackSlot(false, true, false, true, false, true, false, false));
+			CHECK(Rollback::ShouldSuppressVpadForGcRollbackSlot(false, false, true, true, true, true, false, false));
+			// Non-GC VPAD slot stays enabled (and neutralized pre-Frame-0 via ShouldNeutralizeLiveVpadInRollback).
+			CHECK(!Rollback::ShouldSuppressVpadForGcRollbackSlot(false, true, false, false, true, true, false, false));
+			CHECK(Rollback::ShouldNeutralizeLiveVpadInRollback(false, false, true, false, false, false));
+
+			// Non-GC Pro slots 1..7 exposed cleanly during mixed replay/spectate, GC slots rejected.
+			CHECK(Rollback::IsVirtualRollbackProSlotActive(0x02u, 0x01u, 0x03u, false, true, false, false, true, false));
+			CHECK(Rollback::IsVirtualRollbackProSlotActive(0x02u, 0x01u, 0x03u, false, false, true, false, true, false));
+			CHECK(!Rollback::IsVirtualRollbackProSlotActive(0x02u, 0x03u, 0x03u, false, true, false, false, true, false));
+			Rollback::SetPreFrameZeroRollbackIsolationActive(false);
+		}
+	}
 } // namespace
 
 int main()
@@ -1586,6 +1672,7 @@ int main()
 	TestV0322DualBoundGcSourceStabilityAndCssTagPersistence();
 	TestSdlControllerDeadzoneAndRangeOrder();
 	TestVpadTouchSuppressedWhenImguiCapturesMouse316();
+	TestReplayAndSpectateRollbackIsolationAndMasks341_342();
 
 	if (g_failures != 0)
 	{
