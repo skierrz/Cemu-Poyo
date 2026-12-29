@@ -9009,6 +9009,21 @@ namespace Smash4Online
 	inline constexpr uint64_t kSaltAcLoadComplete = 0x41434C4F41443031ULL;
 	inline constexpr uint64_t kSaltAcTick1 = 0x41435449434B3031ULL;
 	inline constexpr uint64_t kSaltAcTick3 = 0x41435449434B3033ULL;
+	inline constexpr uint32_t kMinReplaySimVersionForV0326PreFrame0Prng = 3u;
+
+	// Online and live spectate unconditionally apply 0.3.26 pre-Frame-0 PRNG hardening
+	// (BattleInfo+0x18DC zeroing + kSaltAcLoadComplete/kSaltAcTick1/kSaltAcTick3).
+	// Replay playback gates on sim_version >= 3 so older 0.3.25 sim_version==2 .sm4rep
+	// files continue playing back with 0 S4SD sync digest drift.
+	inline constexpr bool ShouldApplyV0326PreFrame0PrngHardening(
+		bool isOnlineOrSpectate,
+		bool isReplayPlayback,
+		uint32_t replaySimVersion) noexcept
+	{
+		if (isReplayPlayback)
+			return replaySimVersion >= kMinReplaySimVersionForV0326PreFrame0Prng;
+		return isOnlineOrSpectate;
+	}
 
 	inline constexpr uint64_t ComputeSaltedPreFrame0PrngSeed(uint64_t matchSeed, uint64_t salt) noexcept
 	{

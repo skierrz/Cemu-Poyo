@@ -12,6 +12,7 @@ void CemuConfig::ApplyRuntimeOnlineLanguagePin(bool pinToEnglish)
 	if (!pinToEnglish)
 	{
 		console_language_online_pinned = false;
+		console_language_online_pin_logged = false;
 		persisted_console_language_before_online_pin.reset();
 		return;
 	}
@@ -21,11 +22,20 @@ void CemuConfig::ApplyRuntimeOnlineLanguagePin(bool pinToEnglish)
 	console_language_online_pinned = true;
 	if (loadedLang != CafeConsoleLanguage::EN)
 	{
-		cemuLog_log(LogType::Force,
-			"[Smash4Online] Pinned console_language {} -> 1 (EN) in memory for 4Glory online session (disk preference preserved)",
-			stdx::to_underlying(loadedLang));
+		if (!console_language_online_pin_logged)
+		{
+			console_language_online_pin_logged = true;
+			cemuLog_log(LogType::Force,
+				"[Smash4Online] Pinned console_language {} -> 1 (EN) in memory for 4Glory online session (disk preference preserved)",
+				stdx::to_underlying(loadedLang));
+		}
 		console_language = CafeConsoleLanguage::EN;
 	}
+}
+
+void CemuConfig::ClearOnlineLanguagePinPersistence() noexcept
+{
+	persisted_console_language_before_online_pin.reset();
 }
 
 CafeConsoleLanguage CemuConfig::ResolvePersistedConsoleLanguageForSave() const

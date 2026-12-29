@@ -6459,6 +6459,7 @@ namespace Smash4Online
 					g_desyncDetectedInGame = false;
 					g_desyncCountdownFrames = 0;
 					g_desyncTrack.ResetPerGameDiagnostics();
+					g_preFrame0Forensics = {};
 					g_prevLocalNetPlus = false;
 					g_pendingOnSimStartEngage = false;
 					g_unpausedTickCount = 0;
@@ -6866,6 +6867,7 @@ namespace Smash4Online
 					g_activeSetup.saltyRunback = false;
 					g_pendingSaltyRunback = false;
 					g_desyncTrack.ResetAll();
+					g_preFrame0Forensics = {};
 					ClearMatchSessionHandoverStateLocked();
 					g_pendingClearHandoverOnReturn = true;
 					g_pendingReturnToCss = true;
@@ -7195,6 +7197,7 @@ namespace Smash4Online
 		}
 		g_baseSnapshotBootFrame.store(0u, std::memory_order_release);
 		g_visitedOffline3dBeforeBaseSnapshot.store(false, std::memory_order_release);
+		ResetActiveReplaySimVersion();
 		g_inMeleeScene.store(false, std::memory_order_release);
 		g_activeMatchPauseEnabled.store(false, std::memory_order_release);
 		ResetLocalOnlinePadBinding();

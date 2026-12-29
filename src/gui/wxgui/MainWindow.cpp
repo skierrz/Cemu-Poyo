@@ -1042,6 +1042,7 @@ void MainWindow::OnConsoleLanguage(wxCommandEvent& event)
 		m_game_list->DeleteCachedStrings();
 		m_game_list->ReloadGameEntries();
 	}
+	GetConfig().ClearOnlineLanguagePinPersistence();
 	GetConfigHandle().Save();
 }
 

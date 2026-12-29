@@ -42,6 +42,31 @@ namespace Smash4Online::Detail
 			return g_activeSetup.startNetSession;
 		}
 
+		bool ShouldApplyV0326PreFrame0HardeningNow() noexcept
+		{
+			const bool isReplay = Rollback::IsReplayPlaybackActive();
+			if (isReplay)
+			{
+				return ShouldApplyV0326PreFrame0PrngHardening(
+					/*isOnlineOrSpectate=*/false,
+					/*isReplayPlayback=*/true,
+					Smash4Online::GetActiveReplaySimVersion());
+			}
+			if (Smash4Spectate::IsEnabled())
+			{
+				return ShouldApplyV0326PreFrame0PrngHardening(
+					/*isOnlineOrSpectate=*/true,
+					/*isReplayPlayback=*/false,
+					0u);
+			}
+			bool startNet = false;
+			{
+				std::lock_guard lk(g_mtx);
+				startNet = g_activeSetup.startNetSession;
+			}
+			return ShouldApplyV0326PreFrame0PrngHardening(startNet, false, 0u);
+		}
+
 		void LogPreFrame0PrngDiagnostic(const char* phaseTag) noexcept
 		{
 			uint8_t stageId = 0u;
@@ -1200,8 +1225,8 @@ namespace Smash4Online::Detail
 		if (st == State::LaunchingMatch && !isResim)
 		{
 			LogPreFrame0PrngDiagnostic("StageOnLoadComplete");
-			const bool isOnlineOrPlayback = IsOnlineOrPlaybackMatchLaunch();
-			if (ShouldCanonicalizeBattleInfoToDOnStageLoad(st, isOnlineOrPlayback, isResim) &&
+			const bool applyV0326 = ShouldApplyV0326PreFrame0HardeningNow();
+			if (ShouldCanonicalizeBattleInfoToDOnStageLoad(st, applyV0326, isResim) &&
 			    IsGuestWritable(kVaBattleInfoToDState, kBattleInfoToDStateBytes))
 			{
 				uint8_t* dst = memory_getPointerFromVirtualOffset(kVaBattleInfoToDState);
@@ -1215,11 +1240,11 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookAcStageOnLoadComplete(PoyoBridge::GuestHookContext&, void*) noexcept
 	{
-		// Deterministic MasterPrng reseed right at XVillage::onLoadComplete (0x025CCF84) and
-		// Village2::onLoadComplete (0x02CDC594) entry before AC stage Villager initialization.
+		// Deterministic MasterPrng reseed right at XVillage/Village2 (normal + Omega StageEnd)
+		// onLoadComplete entry before AC stage ToD/Villager initialization.
 		if (g_state.load(std::memory_order_acquire) == State::LaunchingMatch &&
 		    !Rollback::IsResimulating() &&
-		    IsOnlineOrPlaybackMatchLaunch())
+		    ShouldApplyV0326PreFrame0HardeningNow())
 		{
 			LogPreFrame0PrngDiagnostic("AcStageOnLoadComplete");
 			Smash4Online::ReseedMatchPrngWithSalt(kSaltAcLoadComplete);
@@ -1267,7 +1292,8 @@ namespace Smash4Online::Detail
 			if (!allow)
 				return PoyoBridge::GuestHookAction::Return;
 			const uint64_t tickSalt = SelectPreFrame0StageTickReseedSalt(
-				allow, stagePaused, isNetOrReplay, Rollback::IsResimulating(), prevTicks, ticks);
+				allow, stagePaused, ShouldApplyV0326PreFrame0HardeningNow(),
+				Rollback::IsResimulating(), prevTicks, ticks);
 			if (tickSalt != 0ull)
 			{
 				LogPreFrame0PrngDiagnostic(tickSalt == kSaltAcTick1 ? "StageTick1Pre" : "StageTick3Pre");
@@ -2862,6 +2888,10 @@ namespace Smash4Online
 			PoyoBridge::RegisterGuestHook(kVaXVillageOnLoadComplete, &HookAcStageOnLoadComplete, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(kVaVillage2OnLoadComplete, kSig4Village2OnLoadComplete))
 			PoyoBridge::RegisterGuestHook(kVaVillage2OnLoadComplete, &HookAcStageOnLoadComplete, nullptr, true);
+		if (PoyoBridge::VerifyGuestSig4(kVaXVillageEndOnLoadComplete, kSig4XVillageEndOnLoadComplete))
+			PoyoBridge::RegisterGuestHook(kVaXVillageEndOnLoadComplete, &HookAcStageOnLoadComplete, nullptr, true);
+		if (PoyoBridge::VerifyGuestSig4(kVaVillage2EndOnLoadComplete, kSig4Village2EndOnLoadComplete))
+			PoyoBridge::RegisterGuestHook(kVaVillage2EndOnLoadComplete, &HookAcStageOnLoadComplete, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(kVaStageManagerInitPostLoad, { 0x7C0802A6u, 0x9421FFE0u, 0xDBE10010u, 0x13FFFCA0u }))
 			PoyoBridge::RegisterGuestHook(kVaStageManagerInitPostLoad, &HookStageManagerInitPostLoad, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(kVaStageManagerUpdateMainStage, { 0x9421FFA8u, 0x93810008u, 0x7C0802A6u, 0xDBA10028u }))
@@ -3323,6 +3353,7 @@ namespace Smash4Online
 		g_wifiHiddenBtnMask.store(0u, std::memory_order_release);
 		g_baseSnapshotBootFrame.store(0u, std::memory_order_release);
 		g_visitedOffline3dBeforeBaseSnapshot.store(false, std::memory_order_release);
+		ResetActiveReplaySimVersion();
 		{
 			std::lock_guard lk(g_mtx);
 			g_preFrame0Forensics = {};

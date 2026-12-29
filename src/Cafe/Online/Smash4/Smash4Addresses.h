@@ -222,6 +222,8 @@ namespace Smash4Online::Addresses
 		{ 0x03165510u, { 0x7C0802A6u, 0x9421FFE0u, 0xDBE10010u, 0x13FFFCA0u }, "StageManager::initPostLoad", false },
 		{ 0x025CCF84u, { 0x7C0802A6u, 0x9421FFF0u, 0x93C10008u, 0x93E1000Cu }, "XVillage::onLoadComplete", false },
 		{ 0x02CDC594u, { 0x7C0802A6u, 0x9421FFE0u, 0xDBE10010u, 0x13FFFCA0u }, "Village2::onLoadComplete", false },
+		{ 0x023E51D0u, { 0x7C0802A6u, 0x9421FFF0u, 0x93C10008u, 0x93E1000Cu }, "XVillageEnd::onLoadComplete", false },
+		{ 0x023DDBC0u, { 0x7C0802A6u, 0x9421FFF0u, 0x93C10008u, 0x93E1000Cu }, "Village2End::onLoadComplete", false },
 		// Deterministic post-MiiHudBust BattleScene synchronization (state 0x6A after state 0x69 Core-1 bust poll)
 		{ 0x02FF27A4u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }, "BattleScene::State6A_PostMiiHudBust", false },
 	};
@@ -275,11 +277,19 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaStageManagerUpdateMainStage = 0x03164B80u;
 	constexpr uint32_t kVaXVillageOnLoadComplete = 0x025CCF84u;
 	constexpr uint32_t kVaVillage2OnLoadComplete = 0x02CDC594u;
+	constexpr uint32_t kVaXVillageEndOnLoadComplete = 0x023E51D0u;
+	constexpr uint32_t kVaVillage2EndOnLoadComplete = 0x023DDBC0u;
 	constexpr std::array<uint32_t, 4> kSig4XVillageOnLoadComplete = {
 		0x7C0802A6u, 0x9421FFF0u, 0x93C10008u, 0x93E1000Cu
 	};
 	constexpr std::array<uint32_t, 4> kSig4Village2OnLoadComplete = {
 		0x7C0802A6u, 0x9421FFE0u, 0xDBE10010u, 0x13FFFCA0u
+	};
+	constexpr std::array<uint32_t, 4> kSig4XVillageEndOnLoadComplete = {
+		0x7C0802A6u, 0x9421FFF0u, 0x93C10008u, 0x93E1000Cu
+	};
+	constexpr std::array<uint32_t, 4> kSig4Village2EndOnLoadComplete = {
+		0x7C0802A6u, 0x9421FFF0u, 0x93C10008u, 0x93E1000Cu
 	};
 	constexpr uint32_t kVaBattleInfoToDState = 0x10472848u; // BattleInfo (0x10470F6C) + 0x18DC (8 bytes: ToD/group/hour/min)
 	constexpr uint32_t kBattleInfoToDStateBytes = 8u;

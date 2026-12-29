@@ -689,6 +689,8 @@ namespace Smash4Online
 
 	namespace
 	{
+		std::atomic<uint32_t> g_activeReplaySimVersion{ 0u };
+
 		bool LaunchReplayInternal(const std::string& path,
 		                          bool isCliReplay,
 		                          int32_t startFrame,
@@ -705,6 +707,7 @@ namespace Smash4Online
 			MatchSetup setup{};
 			uint8_t portsMask = 0u;
 			uint8_t gcMask = 0u;
+			uint32_t replaySimVersion = 0u;
 			std::vector<Rollback::ReplayPlaybackFrame> playFrames;
 			Rollback::ReplayPlaybackOptions opts{};
 			opts.replayPath = path;
@@ -722,6 +725,7 @@ namespace Smash4Online
 					errOut = "Replay contains zero frames";
 					return false;
 				}
+				replaySimVersion = parsed.meta.sim_version;
 				const uint8_t numPlayers = std::clamp<uint8_t>(
 					parsed.meta.num_players, 1u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
 				portsMask = (parsed.meta.has_match_setup && parsed.meta.match_setup.active_player_mask != 0u)
@@ -949,13 +953,14 @@ namespace Smash4Online
 				}
 			}
 
+			g_activeReplaySimVersion.store(replaySimVersion, std::memory_order_release);
 			g_gcSlotMask.store(gcMask, std::memory_order_release);
 			const uint32_t totalFrames = static_cast<uint32_t>(playFrames.size());
 			const size_t digestCount = opts.syncDigests.size();
 			Rollback::SetReplayPlayback(true, portsMask, gcMask, std::move(playFrames), std::move(opts));
 			cemuLog_log(LogType::Force,
-				"[Smash4Replay] Starting playback of '{}' (frames={}, digests={}, stage={}, seed=0x{:016x}, ports=0x{:x}, gcMask=0x{:x}, start={}, end={}, exitOnEnd={})",
-				path, totalFrames, digestCount, setup.stageId, setup.matchSeed,
+				"[Smash4Replay] Starting playback of '{}' (frames={}, digests={}, simVer={}, stage={}, seed=0x{:016x}, ports=0x{:x}, gcMask=0x{:x}, start={}, end={}, exitOnEnd={})",
+				path, totalFrames, digestCount, replaySimVersion, setup.stageId, setup.matchSeed,
 				portsMask, gcMask, startFrame, endFrame, exitOnEnd ? 1 : 0);
 			if (isCliReplay)
 			{
@@ -968,6 +973,18 @@ namespace Smash4Online
 			return RequestMatchLaunch(setup);
 		}
 	} // namespace
+
+	uint32_t GetActiveReplaySimVersion() noexcept
+	{
+		if (!Rollback::IsReplayPlaybackActive())
+			return 0u;
+		return g_activeReplaySimVersion.load(std::memory_order_acquire);
+	}
+
+	void ResetActiveReplaySimVersion() noexcept
+	{
+		g_activeReplaySimVersion.store(0u, std::memory_order_release);
+	}
 
 	bool StartReplayPlayback(const std::string& path, std::string& errOut)
 	{

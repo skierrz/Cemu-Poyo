@@ -438,8 +438,10 @@ struct CemuConfig
 	ConfigValueBounds<CafeConsoleLanguage> console_language{ CafeConsoleLanguage::EN };
 	std::optional<CafeConsoleLanguage> persisted_console_language_before_online_pin{};
 	bool console_language_online_pinned{ false };
+	bool console_language_online_pin_logged{ false };
 
 	void ApplyRuntimeOnlineLanguagePin(bool pinToEnglish);
+	void ClearOnlineLanguagePinPersistence() noexcept;
 	CafeConsoleLanguage ResolvePersistedConsoleLanguageForSave() const;
 
 	// graphics

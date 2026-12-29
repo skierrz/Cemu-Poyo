@@ -10,6 +10,10 @@ namespace Smash4Online
 	// True when Cemu-Poyo was launched directly in deterministic `--replay` / FORGLORY_REPLAY_FILE mode.
 	bool IsCliReplayModeEnabled() noexcept;
 
+	// Returns the recorded .sm4rep sim_version when replay playback is active, or 0 otherwise.
+	uint32_t GetActiveReplaySimVersion() noexcept;
+	void ResetActiveReplaySimVersion() noexcept;
+
 	// Builds full `.sm4rep` v3 session metadata JSON + setup JSON (requires g_mtx held).
 	BrawlOnlineCore::ReplaySessionMeta BuildReplaySessionMetaLocked(const std::string& matchId,
 	                                                                uint32_t gameNumber,

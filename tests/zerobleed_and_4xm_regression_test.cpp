@@ -3854,9 +3854,11 @@ namespace
 	{
 		std::printf("[Suite 27] AC Stage 29/30 pre-Frame-0 PRNG reseed salts, BattleInfo+0x18DC guard, online console_language pin & desync forensics\n");
 
-		// 1. Verified USA v304 addresses & sig4s for XVillage/Village2 onLoadComplete & BattleInfo+0x18DC
+		// 1. Verified USA v304 addresses & sig4s for XVillage/Village2 (normal + Omega StageEnd) & BattleInfo+0x18DC
 		CHECK(Smash4Online::Addresses::kVaXVillageOnLoadComplete == 0x025CCF84u, "XVillage::onLoadComplete VA");
 		CHECK(Smash4Online::Addresses::kVaVillage2OnLoadComplete == 0x02CDC594u, "Village2::onLoadComplete VA");
+		CHECK(Smash4Online::Addresses::kVaXVillageEndOnLoadComplete == 0x023E51D0u, "XVillageEnd::onLoadComplete VA");
+		CHECK(Smash4Online::Addresses::kVaVillage2EndOnLoadComplete == 0x023DDBC0u, "Village2End::onLoadComplete VA");
 		CHECK(Smash4Online::Addresses::kSig4XVillageOnLoadComplete[0] == 0x7C0802A6u &&
 		      Smash4Online::Addresses::kSig4XVillageOnLoadComplete[1] == 0x9421FFF0u &&
 		      Smash4Online::Addresses::kSig4XVillageOnLoadComplete[2] == 0x93C10008u &&
@@ -3867,8 +3869,39 @@ namespace
 		      Smash4Online::Addresses::kSig4Village2OnLoadComplete[2] == 0xDBE10010u &&
 		      Smash4Online::Addresses::kSig4Village2OnLoadComplete[3] == 0x13FFFCA0u,
 		      "Village2::onLoadComplete USA v304 sig4");
+		CHECK(Smash4Online::Addresses::kSig4XVillageEndOnLoadComplete[0] == 0x7C0802A6u &&
+		      Smash4Online::Addresses::kSig4XVillageEndOnLoadComplete[1] == 0x9421FFF0u &&
+		      Smash4Online::Addresses::kSig4XVillageEndOnLoadComplete[2] == 0x93C10008u &&
+		      Smash4Online::Addresses::kSig4XVillageEndOnLoadComplete[3] == 0x93E1000Cu,
+		      "XVillageEnd::onLoadComplete USA v304 sig4");
+		CHECK(Smash4Online::Addresses::kSig4Village2EndOnLoadComplete[0] == 0x7C0802A6u &&
+		      Smash4Online::Addresses::kSig4Village2EndOnLoadComplete[1] == 0x9421FFF0u &&
+		      Smash4Online::Addresses::kSig4Village2EndOnLoadComplete[2] == 0x93C10008u &&
+		      Smash4Online::Addresses::kSig4Village2EndOnLoadComplete[3] == 0x93E1000Cu,
+		      "Village2End::onLoadComplete USA v304 sig4");
 		CHECK(Smash4Online::Addresses::kVaBattleInfoToDState == 0x10472848u, "BattleInfo+0x18DC VA");
 		CHECK(Smash4Online::Addresses::kBattleInfoToDStateBytes == 8u, "BattleInfo+0x18DC span == 8");
+
+		// 1b. Backward-compat replay sim_version gate (0.3.25 sim_version==2 vs 0.3.26+ sim_version>=3 vs Online/Spectate)
+		{
+			CHECK(Smash4Online::kMinReplaySimVersionForV0326PreFrame0Prng == 3u, "v0.3.26 replay sim_version threshold == 3");
+			CHECK(!Smash4Online::ShouldApplyV0326PreFrame0PrngHardening(false, true, 0u),
+				"legacy replay sim_version=0 skips 0.3.26 reseeds");
+			CHECK(!Smash4Online::ShouldApplyV0326PreFrame0PrngHardening(false, true, 1u),
+				"legacy replay sim_version=1 skips 0.3.26 reseeds");
+			CHECK(!Smash4Online::ShouldApplyV0326PreFrame0PrngHardening(false, true, 2u),
+				"0.3.25 replay sim_version=2 skips 0.3.26 reseeds (zero S4SD drift)");
+			CHECK(!Smash4Online::ShouldApplyV0326PreFrame0PrngHardening(true, true, 2u),
+				"replay mode precedence: sim_version=2 skips even if online/spectate flag passed");
+			CHECK(Smash4Online::ShouldApplyV0326PreFrame0PrngHardening(false, true, 3u),
+				"0.3.26 replay sim_version=3 applies 0.3.26 reseeds");
+			CHECK(Smash4Online::ShouldApplyV0326PreFrame0PrngHardening(false, true, 4u),
+				"future replay sim_version>=3 applies 0.3.26 reseeds");
+			CHECK(Smash4Online::ShouldApplyV0326PreFrame0PrngHardening(true, false, 0u),
+				"Online and Live Spectate unconditionally apply 0.3.26 reseeds");
+			CHECK(!Smash4Online::ShouldApplyV0326PreFrame0PrngHardening(false, false, 0u),
+				"Offline match never applies 0.3.26 reseeds");
+		}
 
 		// 2. Pre-Frame-0 salted PRNG derivation & Tick #1 / Tick #3 reseed selector
 		{
