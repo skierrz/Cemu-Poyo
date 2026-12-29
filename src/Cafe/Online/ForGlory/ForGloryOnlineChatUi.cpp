@@ -62,6 +62,9 @@ namespace
 		IM_COL32(110, 215, 120, 255),
 	};
 	constexpr ImU32 kSystemColor = IM_COL32(170, 170, 180, 255);
+	constexpr ImU32 kSpectateSystemColor = IM_COL32(206, 212, 226, 255);
+	constexpr ImU32 kSpectateViewersPrefixColor = IM_COL32(182, 190, 206, 255);
+	constexpr ImU32 kSpectateViewersNamesColor = IM_COL32(236, 240, 248, 255);
 	constexpr ImU32 kSpoilerColor = IM_COL32(58, 60, 68, 255);
 	constexpr ImU32 kSpoilerHoverColor = IM_COL32(78, 80, 90, 255);
 
@@ -326,6 +329,10 @@ namespace
 		float lastTopClr = 0.0f;
 		float lastScale = 1.0f;
 		bool lastInMatch = false;
+		bool lastIsSpectate = false;
+		int spectateToggleReq = 0; // +1 expand from collapsed pill click, -1 collapse from Hide button
+		bool spectateViewersRequested = false;
+		uint64_t spectateViewersReqGroup = 0;
 		Geometry applied{};
 		// User's persisted/explicit collapse preference (updated only by user toggles or loaded config,
 		// Persistent user collapse preference (true = starts minimized on fresh profiles; once
@@ -449,10 +456,14 @@ namespace
 	// unobstructed; once a player opens chat, their open preference persists across sessions.
 	Geometry DefaultGeometry(const FrameInput& f, float fontPx) noexcept
 	{
-		const float pad = std::round(8.0f * f.scale);
+		const float spectateSc = std::clamp(std::max(1.0f, f.safeH) / 720.0f, 0.55f, 3.0f);
+		const float pad = f.isSpectate ? std::round(12.0f * spectateSc) : std::round(8.0f * f.scale);
 		const float topClr = f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx);
 		Geometry g{};
-		g.size = { std::min(22.0f * fontPx, f.safeW * 0.32f), std::min(12.0f * fontPx, f.safeH * 0.35f) };
+		g.size = {
+			std::min(22.0f * fontPx, f.safeW * (f.isSpectate ? 0.34f : 0.32f)),
+			std::min((f.isSpectate ? 12.5f : 12.0f) * fontPx, f.safeH * (f.isSpectate ? 0.36f : 0.35f))
+		};
 		g.pos = { std::round(f.safeX + pad), std::round(f.safeY + pad + topClr) };
 		g.collapsed = true;
 		return ClampGeometry(g, f, fontPx);
@@ -984,7 +995,7 @@ namespace
 	{
 		if (line.kind == 2u)
 		{
-			DrawWrappedChatText(line.text, kSystemColor, index, 0);
+			DrawWrappedChatText(line.text, f.isSpectate ? kSpectateSystemColor : kSystemColor, index, 0);
 			return;
 		}
 		ImGui::PushID(static_cast<int>(line.id));
@@ -1298,56 +1309,43 @@ namespace
 			0.8f * h, ImGui::GetColorU32(kSystemColor), ImGui::GetColorU32(ImGuiCol_MenuBarBg));
 	}
 
+	std::string FitSingleLineText(ImFont* font, float fontPx, const std::string& text, float maxWidth)
+	{
+		if (text.empty() || maxWidth <= 1.0f)
+			return {};
+		auto measure = [&](std::string_view sv) -> float {
+			if (sv.empty())
+				return 0.0f;
+			return font
+				? font->CalcTextSizeA(fontPx, FLT_MAX, 0.0f, sv.data(), sv.data() + sv.size()).x
+				: ImGui::CalcTextSize(sv.data(), sv.data() + sv.size()).x;
+		};
+		if (measure(text) <= maxWidth)
+			return text;
+		constexpr std::string_view kEllipsis = "...";
+		const float ellW = measure(kEllipsis);
+		if (ellW >= maxWidth)
+			return {};
+		size_t cut = text.size();
+		while (cut > 0u)
+		{
+			--cut;
+			while (cut > 0u && (static_cast<uint8_t>(text[cut]) & 0xC0u) == 0x80u)
+				--cut;
+			if (measure(std::string_view(text.data(), cut)) + ellW <= maxWidth)
+				break;
+		}
+		while (cut > 0u && (text[cut - 1u] == ' ' || text[cut - 1u] == ','))
+			--cut;
+		if (cut == 0u)
+			return {};
+		return text.substr(0u, cut) + "...";
+	}
+
 	void DrawMenuBarPlayers(const FrameInput& f)
 	{
 		if (f.isSpectate)
-		{
-			ImGui::PushStyleColor(ImGuiCol_Text, kSystemColor);
-			ImGui::TextUnformatted("Spectator Chat");
-			ImGui::PopStyleColor();
-			const std::string vLabel = (f.spectateViewerCount == 1u)
-				? std::string("1 watching")
-				: fmt::format("{} watching", f.spectateViewerCount);
-			const float right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
-			const float btnW = ImGui::CalcTextSize(vLabel.c_str()).x + ImGui::GetStyle().FramePadding.x * 2.0f;
-			if (right - btnW > ImGui::GetCursorPosX() + 6.0f * f.scale)
-				ImGui::SetCursorPosX(right - btnW);
-			if (ImGui::SmallButton((vLabel + "##spectators_btn").c_str()))
-			{
-				if (f.requestSpectatorsListFn)
-					f.requestSpectatorsListFn(false);
-				ImGui::OpenPopup("##spectators_popup");
-			}
-			if (ImGui::BeginPopup("##spectators_popup", ImGuiWindowFlags_NoNav))
-			{
-				ImGui::TextUnformatted(vLabel.c_str());
-				ImGui::Separator();
-				if (f.spectatorsList.empty())
-				{
-					ImGui::PushStyleColor(ImGuiCol_Text, kSystemColor);
-					ImGui::TextUnformatted("Loading viewers...");
-					ImGui::PopStyleColor();
-				}
-				else
-				{
-					for (const auto& sp : f.spectatorsList)
-					{
-						const std::string label = sp.code.empty()
-							? sp.name
-							: fmt::format("{} ({})", sp.name, sp.code);
-						ImGui::TextUnformatted(label.data(), label.data() + label.size());
-					}
-					if (f.spectatorsListMore)
-					{
-						ImGui::Separator();
-						if (ImGui::SmallButton("Load more##spectators_more") && f.requestSpectatorsListFn)
-							f.requestSpectatorsListFn(true);
-					}
-				}
-				ImGui::EndPopup();
-			}
 			return;
-		}
 
 		bool anyone = false;
 		for (const auto& m : f.members)
@@ -1854,6 +1852,46 @@ void EnsureClipboardInstalled() noexcept
 	}
 }
 
+std::string FormatSpectatorViewersLine(
+	const std::vector<MemberInfo>& spectators,
+	const std::vector<MemberInfo>& members,
+	uint32_t totalViewerCount,
+	bool hasMore,
+	size_t maxNames)
+{
+	const auto& source = !spectators.empty() ? spectators : members;
+	std::vector<std::string> names;
+	std::set<std::string> seen;
+	names.reserve(source.size());
+	for (const auto& m : source)
+	{
+		const std::string clean = TrimAscii(m.name);
+		if (clean.empty())
+			continue;
+		if (seen.insert(clean).second)
+			names.push_back(clean);
+	}
+	if (names.empty())
+		return {};
+
+	const size_t cap = std::max<size_t>(1u, maxNames);
+	const size_t shown = std::min(names.size(), cap);
+	std::string out = "Viewers: ";
+	for (size_t i = 0u; i < shown; ++i)
+	{
+		if (i > 0u)
+			out += ", ";
+		out += names[i];
+	}
+	const uint32_t totalKnown = static_cast<uint32_t>(names.size());
+	const uint32_t effectiveTotal = std::max(totalViewerCount, totalKnown);
+	if (effectiveTotal > static_cast<uint32_t>(shown))
+		out += fmt::format(" +{}", effectiveTotal - static_cast<uint32_t>(shown));
+	else if (hasMore)
+		out += " ...";
+	return out;
+}
+
 void Display(const FrameInput& f)
 {
 	EnsureClipboardInstalled();
@@ -1867,7 +1905,11 @@ void Display(const FrameInput& f)
 	}
 
 	const uint64_t now = NowSteadyMs();
-	const float fontPx = ComputeChatFontPx(std::max(1.0f, f.safeH), f.scale, TextSizePercent());
+	const float spectateSc = std::clamp(std::max(1.0f, f.safeH) / 720.0f, 0.55f, 3.0f);
+	const float uiScale = f.isSpectate ? spectateSc : f.scale;
+	const float fontPx = f.isSpectate
+		? ComputeSpectateHudFontPx(std::max(1.0f, f.safeH))
+		: ComputeChatFontPx(std::max(1.0f, f.safeH), f.scale, TextSizePercent());
 
 	// Suppress both text chat and Quick-Chat compass cleanly when Disable In-Game Chat is active.
 	if (disabled)
@@ -2003,10 +2045,17 @@ void Display(const FrameInput& f)
 
 	const ImGuiIO& io = ImGui::GetIO();
 	ImGuiWindow* const existingWin = ImGui::FindWindowByName(kWindowId);
-	if (!s.placed && existingWin != nullptr)
+	if ((!s.placed || f.isSpectate) && existingWin != nullptr)
 		existingWin->WantCollapseToggle = false;
-	const bool userToggled = (s.placed && existingWin != nullptr && existingWin->WantCollapseToggle);
-	bool collapsed = existingWin && (existingWin->Collapsed != existingWin->WantCollapseToggle);
+	const int spectateToggle = f.isSpectate ? std::exchange(s.spectateToggleReq, 0) : 0;
+	if (!f.isSpectate)
+		s.spectateToggleReq = 0;
+	const bool userToggled = f.isSpectate
+		? (s.placed && spectateToggle != 0)
+		: (s.placed && existingWin != nullptr && existingWin->WantCollapseToggle);
+	bool collapsed = f.isSpectate
+		? (spectateToggle != 0 ? (spectateToggle < 0) : s.drawnCollapsed)
+		: (existingWin && (existingWin->Collapsed != existingWin->WantCollapseToggle));
 	if (userToggled)
 	{
 		s.peek = false;
@@ -2018,7 +2067,8 @@ void Display(const FrameInput& f)
 		// inside Begin(), without clearing WantCollapseToggle in SetWindowCollapsed().
 		// Consume WantCollapseToggle here now that `collapsed` has incorporated it, so
 		// Begin() does not double-toggle window->Collapsed right back to its previous state.
-		existingWin->WantCollapseToggle = false;
+		if (existingWin != nullptr)
+			existingWin->WantCollapseToggle = false;
 		// Persist user's explicit collapse/expand choice immediately for the rest of the session
 		// (and to chat-ui.ini when configured) so matches/CSS transitions honor it faithfully.
 		s.userCollapsed = collapsed;
@@ -2027,11 +2077,15 @@ void Display(const FrameInput& f)
 	}
 
 	const float topClrNow = f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx);
+	const bool isSpectateChanged = (f.isSpectate != s.lastIsSpectate);
 	const bool layoutMetricsChanged =
 		std::abs(f.safeX - s.lastSafeX) > 0.5f || std::abs(f.safeY - s.lastSafeY) > 0.5f ||
 		std::abs(f.safeW - s.lastSafeW) > 0.5f || std::abs(f.safeH - s.lastSafeH) > 0.5f ||
-		std::abs(topClrNow - s.lastTopClr) > 0.5f || std::abs(f.scale - s.lastScale) > 0.01f;
+		std::abs(topClrNow - s.lastTopClr) > 0.5f || std::abs(f.scale - s.lastScale) > 0.01f ||
+		isSpectateChanged;
 	const bool inMatchChanged = (f.inMatch != s.lastInMatch);
+	if (isSpectateChanged)
+		s.spectateViewersRequested = false;
 	bool place = false;
 	if (!s.placed || io.DisplaySize.x != s.display.x || io.DisplaySize.y != s.display.y)
 	{
@@ -2082,6 +2136,7 @@ void Display(const FrameInput& f)
 	s.lastTopClr = topClrNow;
 	s.lastScale = f.scale;
 	s.lastInMatch = f.inMatch;
+	s.lastIsSpectate = f.isSpectate;
 
 	if (s.restoreCollapsedOnActive)
 	{
@@ -2134,36 +2189,61 @@ void Display(const FrameInput& f)
 		existingWin->FontWindowScale = 1.0f;
 
 	const float pillFontPx = effFontPx;
-	const float pillFramePadX = std::round(6.0f * f.scale);
-	const float pillFramePadY = std::round(4.0f * f.scale);
+	const float pillFramePadX = f.isSpectate ? std::round(9.0f * spectateSc) : std::round(6.0f * f.scale);
+	const float pillFramePadY = f.isSpectate ? std::round(3.0f * spectateSc) : std::round(4.0f * f.scale);
+	const float spPadX = std::round(10.0f * spectateSc);
+	const float spPadY = std::round(4.0f * spectateSc);
+	const float spChevSize = std::max(6.0f, std::round(pillFontPx * 0.42f));
+	const float spChevGap = std::round(7.0f * spectateSc);
 
-	ImGui::SetNextWindowCollapsed(collapsed, ImGuiCond_Always);
+	// Never pass SetNextWindowCollapsed(true) onto a frameless NoTitleBar spectate window;
+	// spectate renders its collapsed pill explicitly inside the window body.
+	ImGui::SetNextWindowCollapsed(f.isSpectate ? false : collapsed, ImGuiCond_Always);
 	bool programmaticPlace = false;
 	if (collapsed)
 	{
-		const ImGuiStyle& style = ImGui::GetStyle();
-		const float pad = std::round(8.0f * f.scale);
-		const float titleTextW = chatFont
-			? chatFont->CalcTextSizeA(pillFontPx, FLT_MAX, 0.0f, title.c_str()).x
-			: ImGui::CalcTextSize(title.c_str()).x;
-		const float rawW = 2.0f * pillFramePadX + pillFontPx + style.ItemInnerSpacing.x +
-		                   titleTextW + 2.0f * f.scale;
-		const float maxPillW = std::max(40.0f, f.safeW - 2.0f * pad);
-		const float w = std::min(std::ceil(rawW), maxPillW);
-		const float pillH = pillFontPx + 2.0f * pillFramePadY;
-		const bool sitBesidePing = (!f.onStageSelect && f.topLeftBoxRightPx > 0.0f);
-		const float pillX = f.onStageSelect
-			? std::round(std::max(f.safeX, f.safeX + f.safeW - pad - w))
-			: (sitBesidePing ? std::round(f.topLeftBoxRightPx + pad) : std::round(f.safeX + pad));
-		const float pillY = sitBesidePing
-			? std::round(f.safeY + pad)
-			: std::round(f.safeY + pad + topClrNow);
-		const float fitW = sitBesidePing
-			? std::min(w, std::max(40.0f, (f.safeX + f.safeW - pad) - pillX))
-			: w;
-		ImGui::SetNextWindowPos(ImVec2(pillX, pillY), ImGuiCond_Always);
-		ImGui::SetNextWindowSize(ImVec2(fitW, pillH), ImGuiCond_Always);
-		programmaticPlace = true;
+		if (f.isSpectate)
+		{
+			const float spMargin = std::round(12.0f * spectateSc);
+			const float titleTextW = std::ceil(chatFont
+				? chatFont->CalcTextSizeA(pillFontPx, FLT_MAX, 0.0f, title.c_str()).x
+				: ImGui::CalcTextSize(title.c_str()).x);
+			const float rawW = 2.0f * spPadX + spChevSize + spChevGap + titleTextW;
+			const float maxPillW = std::max(40.0f, f.safeW - 2.0f * spMargin);
+			const float fitW = std::min(std::ceil(rawW), maxPillW);
+			const float spPillH = pillFontPx + 2.0f * pillFramePadY + 2.0f * spPadY;
+			const float pillX = std::round(f.safeX + spMargin);
+			const float pillY = std::round(f.safeY + spMargin + topClrNow);
+			ImGui::SetNextWindowPos(ImVec2(pillX, pillY), ImGuiCond_Always);
+			ImGui::SetNextWindowSize(ImVec2(fitW, spPillH), ImGuiCond_Always);
+			programmaticPlace = true;
+		}
+		else
+		{
+			const ImGuiStyle& style = ImGui::GetStyle();
+			const float pad = std::round(8.0f * f.scale);
+			const float titleTextW = chatFont
+				? chatFont->CalcTextSizeA(pillFontPx, FLT_MAX, 0.0f, title.c_str()).x
+				: ImGui::CalcTextSize(title.c_str()).x;
+			const float rawW = 2.0f * pillFramePadX + pillFontPx + style.ItemInnerSpacing.x +
+			                   titleTextW + 2.0f * f.scale;
+			const float maxPillW = std::max(40.0f, f.safeW - 2.0f * pad);
+			const float w = std::min(std::ceil(rawW), maxPillW);
+			const float pillH = pillFontPx + 2.0f * pillFramePadY;
+			const bool sitBesidePing = (!f.onStageSelect && f.topLeftBoxRightPx > 0.0f);
+			const float pillX = f.onStageSelect
+				? std::round(std::max(f.safeX, f.safeX + f.safeW - pad - w))
+				: (sitBesidePing ? std::round(f.topLeftBoxRightPx + pad) : std::round(f.safeX + pad));
+			const float pillY = sitBesidePing
+				? std::round(f.safeY + pad)
+				: std::round(f.safeY + pad + topClrNow);
+			const float fitW = sitBesidePing
+				? std::min(w, std::max(40.0f, (f.safeX + f.safeW - pad) - pillX))
+				: w;
+			ImGui::SetNextWindowPos(ImVec2(pillX, pillY), ImGuiCond_Always);
+			ImGui::SetNextWindowSize(ImVec2(fitW, pillH), ImGuiCond_Always);
+			programmaticPlace = true;
+		}
 	}
 	else
 	{
@@ -2184,51 +2264,70 @@ void Display(const FrameInput& f)
 
 	// Exact BrawlOnline in-match idle fade (OnlineChatUI.cpp): dim an open idle chat window to
 	// kFadedAlpha (0.35f) after kFadeAfterMs (8s) without new messages, keeping it hoverable and
-	// interactive (no Alpha=0.0f / NoInputs hiding and no special-casing during GAME!).
+	// interactive. Never idle-fade Spectator Chat: spectators actively watch chat over bright stages.
 	const bool inMatchIdle = (f.lastMessageMs == 0u) ||
 	                         (now >= f.lastMessageMs && (now - f.lastMessageMs) >= kFadeAfterMs);
-	const bool faded = f.inMatch && !collapsed && !s.wasTyping && !s.focusInput &&
+	const bool faded = !f.isSpectate && f.inMatch && !collapsed && !s.wasTyping && !s.focusInput &&
 	                   !s.hovered && !s.interacting && !s.peek &&
 	                   !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) &&
 	                   inMatchIdle;
 	g_lastRect.alpha = faded ? kFadedAlpha : 1.0f;
 	if (faded)
 		ImGui::PushStyleVar(ImGuiStyleVar_Alpha, kFadedAlpha);
-	ImGui::SetNextWindowBgAlpha(f.inMatch ? 0.55f : 0.85f);
+	ImGui::SetNextWindowBgAlpha(f.isSpectate ? 0.90f : (f.inMatch ? 0.55f : 0.85f));
 
-	// Crisp BrawlOnline dark charcoal ImGui styling scoped strictly to the Chat window.
-	ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.067f, 0.071f, 0.090f, 1.0f));
+	// Crisp dark monochrome styling scoped strictly to the Chat window.
+	ImGui::PushStyleColor(ImGuiCol_WindowBg, f.isSpectate
+		? ImVec4(14.0f / 255.0f, 16.0f / 255.0f, 22.0f / 255.0f, 1.0f)
+		: ImVec4(0.067f, 0.071f, 0.090f, 1.0f));
 	ImGui::PushStyleColor(ImGuiCol_TitleBg, ImVec4(0.082f, 0.090f, 0.118f, 0.94f));
 	ImGui::PushStyleColor(ImGuiCol_TitleBgActive, ImVec4(0.106f, 0.118f, 0.157f, 0.96f));
 	ImGui::PushStyleColor(ImGuiCol_TitleBgCollapsed, ImVec4(0.071f, 0.078f, 0.102f, 0.92f));
 	ImGui::PushStyleColor(ImGuiCol_MenuBarBg, ImVec4(0.102f, 0.110f, 0.141f, 0.95f));
-	ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.125f, 0.133f, 0.165f, 0.92f));
-	ImGui::PushStyleColor(ImGuiCol_Border, collapsed
-		? ImVec4(1.0f, 1.0f, 1.0f, 0.28f)
-		: ImVec4(1.0f, 1.0f, 1.0f, 0.14f));
-	ImGui::PushStyleColor(ImGuiCol_Text, collapsed
-		? ImVec4(0.96f, 0.97f, 1.0f, 1.0f)
-		: ImVec4(0.92f, 0.93f, 0.96f, 1.0f));
+	ImGui::PushStyleColor(ImGuiCol_FrameBg, f.isSpectate
+		? ImVec4(26.0f / 255.0f, 30.0f / 255.0f, 40.0f / 255.0f, 0.96f)
+		: ImVec4(0.125f, 0.133f, 0.165f, 0.92f));
+	ImGui::PushStyleColor(ImGuiCol_Border, f.isSpectate
+		? ImVec4(1.0f, 1.0f, 1.0f, 0.14f)
+		: (collapsed ? ImVec4(1.0f, 1.0f, 1.0f, 0.28f) : ImVec4(1.0f, 1.0f, 1.0f, 0.14f)));
+	ImGui::PushStyleColor(ImGuiCol_Text, f.isSpectate
+		? ImVec4(242.0f / 255.0f, 244.0f / 255.0f, 248.0f / 255.0f, 1.0f)
+		: (collapsed ? ImVec4(0.96f, 0.97f, 1.0f, 1.0f) : ImVec4(0.92f, 0.93f, 0.96f, 1.0f)));
 	// High-contrast placeholder text (>= 4.5:1 AA on dark charcoal FrameBg).
 	ImGui::PushStyleColor(ImGuiCol_TextDisabled, ImVec4(0.78f, 0.82f, 0.88f, 1.0f));
+	const bool pushedSpectatePillMinSize = (f.isSpectate && collapsed);
+	if (pushedSpectatePillMinSize)
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1.0f, 1.0f));
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, std::round((collapsed ? 4.0f : 6.0f) * f.scale));
-	ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, std::round(4.0f * f.scale));
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(std::round(8.0f * f.scale), std::round(6.0f * f.scale)));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, f.isSpectate
+		? std::round(6.0f * spectateSc)
+		: std::round((collapsed ? 4.0f : 6.0f) * f.scale));
+	ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, std::round(4.0f * uiScale));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, (f.isSpectate && collapsed)
+		? ImVec2(0.0f, 0.0f)
+		: ImVec2(std::round((f.isSpectate ? 10.0f : 8.0f) * uiScale),
+		         std::round((f.isSpectate ? 8.0f : 6.0f) * uiScale)));
 	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(pillFramePadX, pillFramePadY));
-	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(std::round(8.0f * f.scale), std::round(4.0f * f.scale)));
+	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(std::round(8.0f * uiScale), std::round(4.0f * uiScale)));
 
-	const ImGuiWindowFlags flags =
-		ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings |
-		ImGuiWindowFlags_MenuBar | ImGuiWindowFlags_NoNav |
-		(collapsed ? ImGuiWindowFlags_NoMove : ImGuiWindowFlags_None);
+	const ImGuiWindowFlags flags = f.isSpectate
+		? (ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse |
+		   ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings |
+		   ImGuiWindowFlags_NoNav |
+		   (collapsed
+		       ? (ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
+		          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)
+		       : ImGuiWindowFlags_None))
+		: (ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings |
+		   ImGuiWindowFlags_MenuBar | ImGuiWindowFlags_NoNav |
+		   (collapsed ? ImGuiWindowFlags_NoMove : ImGuiWindowFlags_None));
 
 	bool typing = false;
 	const bool open = ImGui::Begin(fmt::format("{}{}", title, kWindowId).c_str(), nullptr, flags);
 	ImGui::SetWindowFontScale(1.0f);
 
-	const bool nowCollapsed = ImGui::IsWindowCollapsed();
-	if (nowCollapsed != collapsed)
+	const bool nowCollapsed = f.isSpectate ? collapsed : ImGui::IsWindowCollapsed();
+	if (!f.isSpectate && nowCollapsed != collapsed)
 	{
 		s.peek = false;
 		if (!nowCollapsed)
@@ -2241,7 +2340,42 @@ void Display(const FrameInput& f)
 	if (nowCollapsed && !s.drawnCollapsed && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows))
 		ImGui::SetWindowFocus(nullptr);
 
-	if (open)
+	if (f.isSpectate && nowCollapsed)
+	{
+		if (open)
+		{
+			const ImVec2 pillPos = ImGui::GetWindowPos();
+			const ImVec2 pillSz = ImGui::GetWindowSize();
+			ImGui::SetCursorPos(ImVec2(0.0f, 0.0f));
+			if (ImGui::InvisibleButton("##spectate_chat_expand", pillSz))
+				s.spectateToggleReq = +1;
+			const bool hoveredPill = ImGui::IsItemHovered();
+			ImDrawList* const dl = ImGui::GetWindowDrawList();
+			if (hoveredPill)
+			{
+				dl->AddRectFilled(
+					pillPos,
+					ImVec2(pillPos.x + pillSz.x, pillPos.y + pillSz.y),
+					IM_COL32(255, 255, 255, 18),
+					std::round(6.0f * spectateSc));
+			}
+			const float cy = pillPos.y + pillSz.y * 0.5f;
+			const float chevX = pillPos.x + spPadX;
+			const float chevHalfH = spChevSize * 0.52f;
+			dl->AddTriangleFilled(
+				ImVec2(chevX, cy - chevHalfH),
+				ImVec2(chevX, cy + chevHalfH),
+				ImVec2(chevX + spChevSize * 0.85f, cy),
+				hoveredPill ? IM_COL32(242, 244, 248, 255) : IM_COL32(204, 210, 224, 255));
+			const ImVec2 ts = chatFont
+				? chatFont->CalcTextSizeA(pillFontPx, FLT_MAX, 0.0f, title.c_str())
+				: ImGui::CalcTextSize(title.c_str());
+			const float tx = chevX + spChevSize + spChevGap;
+			const float ty = cy - ts.y * 0.5f;
+			dl->AddText(chatFont, pillFontPx, ImVec2(tx, ty), IM_COL32(242, 244, 248, 255), title.c_str());
+		}
+	}
+	else if (open)
 	{
 		if (!s.peek)
 		{
@@ -2250,7 +2384,69 @@ void Display(const FrameInput& f)
 		}
 		s.readUpTo = s.newestLine;
 
-		if (ImGui::BeginMenuBar())
+		if (f.isSpectate)
+		{
+			ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(42.0f / 255.0f, 46.0f / 255.0f, 56.0f / 255.0f, 0.92f));
+			ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(64.0f / 255.0f, 70.0f / 255.0f, 84.0f / 255.0f, 0.98f));
+			ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(78.0f / 255.0f, 84.0f / 255.0f, 100.0f / 255.0f, 1.0f));
+			ImGui::PushStyleColor(ImGuiCol_Separator, ImVec4(1.0f, 1.0f, 1.0f, 0.14f));
+			ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+
+			ImGui::AlignTextToFramePadding();
+			ImGui::TextUnformatted("Spectator Chat");
+			const char* hideLabel = "Hide";
+			const float hideW = std::ceil(ImGui::CalcTextSize(hideLabel).x) + 2.0f * ImGui::GetStyle().FramePadding.x;
+			const float availRight = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
+			ImGui::SameLine();
+			if (availRight - hideW > ImGui::GetCursorPosX())
+				ImGui::SetCursorPosX(availRight - hideW);
+			if (ImGui::Button("Hide##spectate_chat_hide", ImVec2(hideW, ImGui::GetFrameHeight())))
+			{
+				s.spectateToggleReq = -1;
+				s.focusInput = false;
+				s.refocusFrames = 0;
+				s.edit = Edit::None;
+			}
+
+			if (f.spectatorsList.empty() && f.requestSpectatorsListFn &&
+			    (!s.spectateViewersRequested || s.spectateViewersReqGroup != f.groupNumber))
+			{
+				f.requestSpectatorsListFn(false);
+				s.spectateViewersRequested = true;
+				s.spectateViewersReqGroup = f.groupNumber;
+			}
+			const std::string rawViewers = FormatSpectatorViewersLine(
+				f.spectatorsList, f.members, f.spectateViewerCount, f.spectatorsListMore, 4u);
+			if (!rawViewers.empty())
+			{
+				const float availW = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+				const std::string fitted = FitSingleLineText(chatFont, effFontPx, rawViewers, availW);
+				if (!fitted.empty())
+				{
+					constexpr std::string_view kPrefix = "Viewers: ";
+					if (fitted.size() > kPrefix.size() && std::string_view(fitted).substr(0u, kPrefix.size()) == kPrefix)
+					{
+						ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kSpectateViewersPrefixColor));
+						ImGui::TextUnformatted(fitted.data(), fitted.data() + kPrefix.size());
+						ImGui::PopStyleColor();
+						ImGui::SameLine(0.0f, 0.0f);
+						ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kSpectateViewersNamesColor));
+						ImGui::TextUnformatted(fitted.data() + kPrefix.size(), fitted.data() + fitted.size());
+						ImGui::PopStyleColor();
+					}
+					else
+					{
+						ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kSpectateViewersNamesColor));
+						ImGui::TextUnformatted(fitted.data(), fitted.data() + fitted.size());
+						ImGui::PopStyleColor();
+					}
+				}
+			}
+			ImGui::Separator();
+			ImGui::PopStyleVar(1);
+			ImGui::PopStyleColor(4);
+		}
+		else if (ImGui::BeginMenuBar())
 		{
 			if (ImGui::BeginMenu("Options"))
 			{
@@ -2289,7 +2485,7 @@ void Display(const FrameInput& f)
 
 		if (hasNotice)
 		{
-			ImGui::PushStyleColor(ImGuiCol_Text, kSystemColor);
+			ImGui::PushStyleColor(ImGuiCol_Text, f.isSpectate ? kSpectateSystemColor : kSystemColor);
 			ImGui::TextUnformatted(s.notice.data(), s.notice.data() + s.notice.size());
 			ImGui::PopStyleColor();
 		}
@@ -2317,6 +2513,8 @@ void Display(const FrameInput& f)
 			}
 		}
 		s.deleteWord = !inputReadOnly && ControlKeyDown() && !io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_W, true);
+		if (f.isSpectate)
+			ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
 		if (inputReadOnly)
 			ImGui::BeginDisabled(true);
 		const bool enter = ImGui::InputTextWithHint(
@@ -2326,6 +2524,8 @@ void Display(const FrameInput& f)
 			BoxCallback);
 		if (inputReadOnly)
 			ImGui::EndDisabled();
+		if (f.isSpectate)
+			ImGui::PopStyleVar(1);
 		s.deleteWord = false;
 		bool active = !inputReadOnly && ImGui::IsItemActive();
 		if (active && ImGui::IsKeyPressed(ImGuiKey_Escape, false))
@@ -2395,7 +2595,7 @@ void Display(const FrameInput& f)
 	g_lastRect.x0 = winPosNow.x;
 	g_lastRect.y0 = winPosNow.y;
 	g_lastRect.x1 = winPosNow.x + winSizeNow.x;
-	g_lastRect.y1 = winPosNow.y + (nowCollapsed ? ImGui::GetFrameHeight() : winSizeNow.y);
+	g_lastRect.y1 = winPosNow.y + ((nowCollapsed && !f.isSpectate) ? ImGui::GetFrameHeight() : winSizeNow.y);
 	if (!s.autoCollapsed && !s.peek && nowCollapsed != s.applied.collapsed)
 	{
 		s.userCollapsed = nowCollapsed;
@@ -2444,6 +2644,8 @@ void Display(const FrameInput& f)
 
 	ImGui::End();
 	ImGui::PopStyleVar(6);
+	if (pushedSpectatePillMinSize)
+		ImGui::PopStyleVar();
 	ImGui::PopStyleColor(9);
 	if (faded)
 		ImGui::PopStyleVar();

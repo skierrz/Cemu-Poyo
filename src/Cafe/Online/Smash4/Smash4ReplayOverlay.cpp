@@ -95,28 +95,6 @@ namespace
 		dl->AddRectFilled(ImVec2(c.x + gap * 0.5f, c.y - h * 0.5f), ImVec2(c.x + gap * 0.5f + w, c.y + h * 0.5f), col, r);
 	}
 
-	void DrawIconFrameStep(ImDrawList* dl, ImVec2 c, float s, ImU32 col, bool forward)
-	{
-		const float h = s * 0.48f;
-		const float bar = s * 0.11f;
-		const float w = h * 0.80f;
-		const float gap = s * 0.06f;
-		const float total = w + gap + bar;
-		const float x0 = c.x - total * 0.5f;
-		if (forward)
-		{
-			dl->AddRectFilled(ImVec2(x0, c.y - h * 0.5f), ImVec2(x0 + bar, c.y + h * 0.5f), col, bar * 0.3f);
-			const float tx = x0 + bar + gap;
-			dl->AddTriangleFilled(ImVec2(tx, c.y - h * 0.5f), ImVec2(tx, c.y + h * 0.5f), ImVec2(tx + w, c.y), col);
-		}
-		else
-		{
-			dl->AddTriangleFilled(ImVec2(x0 + w, c.y - h * 0.5f), ImVec2(x0 + w, c.y + h * 0.5f), ImVec2(x0, c.y), col);
-			const float bx = x0 + w + gap;
-			dl->AddRectFilled(ImVec2(bx, c.y - h * 0.5f), ImVec2(bx + bar, c.y + h * 0.5f), col, bar * 0.3f);
-		}
-	}
-
 	void AddShadowText(ImDrawList* dl, ImFont* font, float sz, ImVec2 pos, ImU32 col, const char* text)
 	{
 		dl->AddText(font, sz, ImVec2(pos.x + 1.0f, pos.y + 1.0f), IM_COL32(0, 0, 0, 180), text);
@@ -238,15 +216,19 @@ void Render(const Vector2f& windowSize, float fontSize)
 	const int32_t clampedFrame = std::clamp<int32_t>(hud.currentFrame, 0, std::max<int32_t>(1, maxFrame));
 
 	const float padX = 24.0f * sc;
-	const float barH = 74.0f * sc;
+	const float innerPadX = 14.0f * sc;
+	const float barH = 58.0f * sc;
 	const float barX0 = gx + padX;
 	const float barX1 = gx + gw - padX;
-	const float barW = std::max(260.0f * sc, barX1 - barX0);
-	const float barY1 = gy + gh - 14.0f * sc;
+	const float barW = std::max(280.0f * sc, barX1 - barX0);
+	const float barY1 = gy + gh - 8.0f * sc;
 	const float barY0 = barY1 - barH;
+	const float barRad = 8.0f * sc;
+	const float contentX0 = barX0 + innerPadX;
+	const float contentW = std::max(220.0f * sc, barW - 2.0f * innerPadX);
 
 	const bool mouseInBar = (io.MousePos.x >= barX0 - 12.0f * sc && io.MousePos.x <= barX0 + barW + 12.0f * sc &&
-	                         io.MousePos.y >= barY0 - 18.0f * sc && io.MousePos.y <= gy + gh);
+	                         io.MousePos.y >= barY0 - 16.0f * sc && io.MousePos.y <= gy + gh);
 	if (mouseInBar || s_draggingScrubber)
 		s_lastMouseMove = now;
 
@@ -255,15 +237,20 @@ void Render(const Vector2f& windowSize, float fontSize)
 	if (!showBar)
 		return;
 
-	// Subtle dark bottom gradient fade (BrawlOnline ReplayOverlayUI restraint - zero colored accent bars).
-	const float fadeTopY = barY0 - 38.0f * sc;
-	dl->AddRectFilledMultiColor(
-		ImVec2(gx, fadeTopY),
-		ImVec2(gx + gw, gy + gh),
-		IM_COL32(10, 10, 12, 0),
-		IM_COL32(10, 10, 12, 0),
-		IM_COL32(10, 10, 12, 205),
-		IM_COL32(10, 10, 12, 205));
+	// Compact dark monochrome floating bar with subtle 1px outline (zero colored accent bars)
+	// so the scrubber and time readout stay crisp over bottom fighter nameplates and bright stages.
+	dl->AddRectFilled(
+		ImVec2(barX0, barY0),
+		ImVec2(barX0 + barW, barY1),
+		IM_COL32(12, 14, 20, 232),
+		barRad);
+	dl->AddRect(
+		ImVec2(barX0, barY0),
+		ImVec2(barX0 + barW, barY1),
+		IM_COL32(255, 255, 255, 36),
+		barRad,
+		0,
+		1.0f);
 
 	// Invisible ImGui hit window covering the bottom playback bar so clicks never leak.
 	ImGui::SetNextWindowPos(ImVec2(barX0, barY0), ImGuiCond_Always);
@@ -281,13 +268,13 @@ void Render(const Vector2f& windowSize, float fontSize)
 	if (ImGui::Begin("##Smash4ReplayBar", nullptr, winFlags))
 	{
 		// ---- 1. Clickable & draggable timeline scrubber ----
-		const float scrubH = 18.0f * sc;
-		const float trackH = 4.0f * sc;
-		const float scrubY0 = barY0 + 4.0f * sc;
+		const float scrubH = 14.0f * sc;
+		const float trackH = 3.5f * sc;
+		const float scrubY0 = barY0 + 6.0f * sc;
 		const float trackY = scrubY0 + scrubH * 0.5f;
 
-		ImGui::SetCursorPos(ImVec2(0.0f, 4.0f * sc));
-		ImGui::InvisibleButton("##ReplayScrubber", ImVec2(barW, scrubH));
+		ImGui::SetCursorPos(ImVec2(contentX0 - barX0, scrubY0 - barY0));
+		ImGui::InvisibleButton("##ReplayScrubber", ImVec2(contentW, scrubH));
 		const bool scrubHovered = ImGui::IsItemHovered();
 		const bool scrubActive = ImGui::IsItemActive();
 
@@ -298,7 +285,7 @@ void Render(const Vector2f& windowSize, float fontSize)
 		if (scrubActive)
 		{
 			s_draggingScrubber = true;
-			s_dragRatio = std::clamp((io.MousePos.x - barX0) / barW, 0.0f, 1.0f);
+			s_dragRatio = std::clamp((io.MousePos.x - contentX0) / contentW, 0.0f, 1.0f);
 		}
 		else if (s_draggingScrubber)
 		{
@@ -309,52 +296,61 @@ void Render(const Vector2f& windowSize, float fontSize)
 
 		const float shownRatio = s_draggingScrubber ? s_dragRatio : liveRatio;
 		const float effTrackH = (scrubHovered || s_draggingScrubber) ? (trackH * 1.45f) : trackH;
-		const float fillX = barX0 + barW * shownRatio;
+		const float fillX = contentX0 + contentW * shownRatio;
 
 		dl->AddRectFilled(
-			ImVec2(barX0, trackY - effTrackH * 0.5f),
-			ImVec2(barX0 + barW, trackY + effTrackH * 0.5f),
-			IM_COL32(255, 255, 255, 64),
+			ImVec2(contentX0, trackY - effTrackH * 0.5f),
+			ImVec2(contentX0 + contentW, trackY + effTrackH * 0.5f),
+			IM_COL32(255, 255, 255, 68),
 			effTrackH * 0.5f);
-		if (fillX > barX0 + 1.0f)
+		if (fillX > contentX0 + 1.0f)
 		{
 			dl->AddRectFilled(
-				ImVec2(barX0, trackY - effTrackH * 0.5f),
+				ImVec2(contentX0, trackY - effTrackH * 0.5f),
 				ImVec2(fillX, trackY + effTrackH * 0.5f),
-				IM_COL32(236, 236, 240, 245),
+				IM_COL32(242, 244, 248, 250),
 				effTrackH * 0.5f);
 		}
-		const float thumbR = (scrubHovered || s_draggingScrubber) ? (6.5f * sc) : (4.5f * sc);
+		const float thumbR = (scrubHovered || s_draggingScrubber) ? (6.0f * sc) : (4.2f * sc);
 		dl->AddCircleFilled(ImVec2(fillX, trackY), thumbR, pal.textPrimary, 18);
 
-		// Hover / drag timestamp tooltip above the scrubber thumb.
+		// Hover / drag timestamp tooltip above the floating bar.
 		if (scrubHovered || s_draggingScrubber)
 		{
 			const float hoverRatio = s_draggingScrubber
 				? s_dragRatio
-				: std::clamp((io.MousePos.x - barX0) / barW, 0.0f, 1.0f);
+				: std::clamp((io.MousePos.x - contentX0) / contentW, 0.0f, 1.0f);
 			const int32_t hoverFrame = static_cast<int32_t>(std::lround(hoverRatio * static_cast<float>(maxFrame)));
 			const std::string tip = FormatClock60(hoverFrame);
 			const float tipSz = std::clamp(13.0f * sc, 11.0f, 24.0f);
 			const ImVec2 ts = smallFont->CalcTextSizeA(tipSz, FLT_MAX, 0.0f, tip.c_str());
-			const float tx = std::clamp(barX0 + barW * hoverRatio - ts.x * 0.5f, barX0, barX0 + barW - ts.x);
-			const float ty = scrubY0 - ts.y - 8.0f * sc;
+			const float tx = std::clamp(contentX0 + contentW * hoverRatio - ts.x * 0.5f, contentX0, contentX0 + contentW - ts.x);
+			const float ty = barY0 - ts.y - 8.0f * sc;
 			dl->AddRectFilled(
 				ImVec2(tx - 6.0f * sc, ty - 3.0f * sc),
 				ImVec2(tx + ts.x + 6.0f * sc, ty + ts.y + 3.0f * sc),
-				IM_COL32(18, 18, 22, 228),
+				IM_COL32(14, 16, 22, 236),
 				4.0f * sc);
+			dl->AddRect(
+				ImVec2(tx - 6.0f * sc, ty - 3.0f * sc),
+				ImVec2(tx + ts.x + 6.0f * sc, ty + ts.y + 3.0f * sc),
+				IM_COL32(255, 255, 255, 36),
+				4.0f * sc,
+				0,
+				1.0f);
 			dl->AddText(smallFont, tipSz, ImVec2(tx, ty), pal.textPrimary, tip.c_str());
 		}
 
 		// ---- 2. Control Row ----
-		const float rowY = scrubY0 + scrubH + 8.0f * sc;
-		const float btnH = 34.0f * sc;
-		const float iconBtnW = 36.0f * sc;
+		const float rowY = scrubY0 + scrubH + 4.0f * sc;
+		const float btnH = 28.0f * sc;
+		const float iconBtnW = 32.0f * sc;
 		const float gap = 6.0f * sc;
-		const float labelSz = std::clamp(14.0f * sc, 12.0f, 28.0f);
-		const float smallSz = std::clamp(13.0f * sc, 11.0f, 24.0f);
-		const float btnRad = 6.0f * sc;
+		const float labelSz = std::clamp(13.5f * sc, 12.0f, 26.0f);
+		const float smallSz = std::clamp(12.5f * sc, 11.0f, 24.0f);
+		const float btnRad = 5.0f * sc;
+		const ImU32 txtPrimary = IM_COL32(244, 246, 250, 255);
+		const ImU32 txtSecondary = IM_COL32(212, 218, 228, 255);
 
 		auto drawTextButton = [&](const char* id, float x, float w, const char* text, ImU32 textCol, bool subtlePill) -> bool {
 			ImGui::SetCursorPos(ImVec2(x - barX0, rowY - barY0));
@@ -362,18 +358,25 @@ void Render(const Vector2f& windowSize, float fontSize)
 			const bool hovered = ImGui::IsItemHovered();
 			if (hovered || subtlePill)
 			{
-				const ImU32 bg = hovered ? IM_COL32(255, 255, 255, 44) : IM_COL32(255, 255, 255, 22);
+				const ImU32 bg = subtlePill
+					? (hovered ? IM_COL32(64, 70, 84, 242) : IM_COL32(42, 46, 56, 224))
+					: IM_COL32(255, 255, 255, 40);
 				dl->AddRectFilled(ImVec2(x, rowY), ImVec2(x + w, rowY + btnH), bg, btnRad);
+				if (subtlePill)
+				{
+					const ImU32 bdr = hovered ? IM_COL32(255, 255, 255, 64) : IM_COL32(255, 255, 255, 36);
+					dl->AddRect(ImVec2(x, rowY), ImVec2(x + w, rowY + btnH), bdr, btnRad, 0, 1.0f);
+				}
 			}
 			const ImVec2 ts = smallFont->CalcTextSizeA(labelSz, FLT_MAX, 0.0f, text);
 			AddShadowText(dl, smallFont, labelSz,
 				ImVec2(x + (w - ts.x) * 0.5f, rowY + (btnH - ts.y) * 0.5f),
-				hovered ? pal.textPrimary : textCol,
+				hovered ? txtPrimary : textCol,
 				text);
 			return clicked;
 		};
 
-		float cx = barX0;
+		float cx = contentX0;
 
 		// Play / Pause icon button
 		{
@@ -382,51 +385,33 @@ void Render(const Vector2f& windowSize, float fontSize)
 				Rollback::ReplayControlTogglePause();
 			const bool hovered = ImGui::IsItemHovered();
 			if (hovered)
-				dl->AddRectFilled(ImVec2(cx, rowY), ImVec2(cx + iconBtnW, rowY + btnH), IM_COL32(255, 255, 255, 44), btnRad);
+				dl->AddRectFilled(ImVec2(cx, rowY), ImVec2(cx + iconBtnW, rowY + btnH), IM_COL32(255, 255, 255, 40), btnRad);
 			const ImVec2 center(cx + iconBtnW * 0.5f, rowY + btnH * 0.5f);
 			if (hud.paused || hud.reachedEnd)
-				DrawIconPlay(dl, center, 20.0f * sc, pal.textPrimary);
+				DrawIconPlay(dl, center, 18.0f * sc, txtPrimary);
 			else
-				DrawIconPause(dl, center, 20.0f * sc, pal.textPrimary);
+				DrawIconPause(dl, center, 18.0f * sc, txtPrimary);
 			cx += iconBtnW + gap;
 		}
 
-		// -10s jump
-		const float jumpW = 46.0f * sc;
-		if (drawTextButton("##ReplayBack10", cx, jumpW, "-10s", pal.textSecondary, false))
+		// -10s / -1f / +1f / +10s plain-text transport buttons
+		const float jumpW = 44.0f * sc;
+		const float stepW = 36.0f * sc;
+		if (drawTextButton("##ReplayBack10", cx, jumpW, "-10s", txtSecondary, false))
 			Rollback::ReplayControlSeekRelative(-kJump10SecFrames);
 		cx += jumpW + gap * 0.5f;
 
-		// -1f step back
-		{
-			ImGui::SetCursorPos(ImVec2(cx - barX0, rowY - barY0));
-			if (ImGui::InvisibleButton("##ReplayStepBack", ImVec2(iconBtnW, btnH)))
-				Rollback::ReplayControlStepBackward(1);
-			const bool hovered = ImGui::IsItemHovered();
-			if (hovered)
-				dl->AddRectFilled(ImVec2(cx, rowY), ImVec2(cx + iconBtnW, rowY + btnH), IM_COL32(255, 255, 255, 44), btnRad);
-			DrawIconFrameStep(dl, ImVec2(cx + iconBtnW * 0.5f, rowY + btnH * 0.5f), 19.0f * sc,
-				hovered ? pal.textPrimary : pal.textSecondary, false);
-			cx += iconBtnW + gap * 0.5f;
-		}
+		if (drawTextButton("##ReplayStepBack", cx, stepW, "-1f", txtSecondary, false))
+			Rollback::ReplayControlStepBackward(1);
+		cx += stepW + gap * 0.5f;
 
-		// +1f step forward
-		{
-			ImGui::SetCursorPos(ImVec2(cx - barX0, rowY - barY0));
-			if (ImGui::InvisibleButton("##ReplayStepFwd", ImVec2(iconBtnW, btnH)))
-				Rollback::ReplayControlStepForward(1);
-			const bool hovered = ImGui::IsItemHovered();
-			if (hovered)
-				dl->AddRectFilled(ImVec2(cx, rowY), ImVec2(cx + iconBtnW, rowY + btnH), IM_COL32(255, 255, 255, 44), btnRad);
-			DrawIconFrameStep(dl, ImVec2(cx + iconBtnW * 0.5f, rowY + btnH * 0.5f), 19.0f * sc,
-				hovered ? pal.textPrimary : pal.textSecondary, true);
-			cx += iconBtnW + gap * 0.5f;
-		}
+		if (drawTextButton("##ReplayStepFwd", cx, stepW, "+1f", txtSecondary, false))
+			Rollback::ReplayControlStepForward(1);
+		cx += stepW + gap * 0.5f;
 
-		// +10s jump
-		if (drawTextButton("##ReplayFwd10", cx, jumpW, "+10s", pal.textSecondary, false))
+		if (drawTextButton("##ReplayFwd10", cx, jumpW, "+10s", txtSecondary, false))
 			Rollback::ReplayControlSeekRelative(kJump10SecFrames);
-		cx += jumpW + gap * 1.6f;
+		cx += jumpW + gap * 1.8f;
 
 		// Time readout: MM:SS / MM:SS
 		const int32_t displayFrame = s_draggingScrubber
@@ -436,27 +421,28 @@ void Render(const Vector2f& windowSize, float fontSize)
 		const ImVec2 timeSz = smallFont->CalcTextSizeA(labelSz, FLT_MAX, 0.0f, timeText.c_str());
 		AddShadowText(dl, smallFont, labelSz,
 			ImVec2(cx, rowY + (btnH - timeSz.y) * 0.5f),
-			pal.textPrimary, timeText.c_str());
+			txtPrimary, timeText.c_str());
 
-		// Right-aligned controls: Speed pill, Hide (H), Exit.
-		const float exitW = 58.0f * sc;
-		const float hideW = 68.0f * sc;
-		const float speedW = 58.0f * sc;
-		float rx = barX0 + barW;
+		// Right-aligned symmetric button pills: Speed, Hide (H), Exit.
+		const float pillPadX = 10.0f * sc;
+		const std::string speedLbl = FormatSpeedLabel(hud.speed);
+		const float exitW = std::max(54.0f * sc, std::ceil(smallFont->CalcTextSizeA(labelSz, FLT_MAX, 0.0f, "Exit").x) + 2.0f * pillPadX);
+		const float hideW = std::max(74.0f * sc, std::ceil(smallFont->CalcTextSizeA(labelSz, FLT_MAX, 0.0f, "Hide (H)").x) + 2.0f * pillPadX);
+		const float speedW = std::max(54.0f * sc, std::ceil(smallFont->CalcTextSizeA(labelSz, FLT_MAX, 0.0f, speedLbl.c_str()).x) + 2.0f * pillPadX);
+		float rx = contentX0 + contentW;
 
 		rx -= exitW;
-		if (drawTextButton("##ReplayExit", rx, exitW, "Exit", pal.textPrimary, true))
+		if (drawTextButton("##ReplayExit", rx, exitW, "Exit", txtPrimary, true))
 			Rollback::ReplayControlRequestExit();
 
 		rx -= (gap + hideW);
-		if (drawTextButton("##ReplayHide", rx, hideW, "Hide (H)", pal.textSecondary, false))
+		if (drawTextButton("##ReplayHide", rx, hideW, "Hide (H)", txtSecondary, true))
 			s_manuallyHidden = true;
 
 		rx -= (gap + speedW);
-		const std::string speedLbl = FormatSpeedLabel(hud.speed);
 		const bool nonNormalSpeed = std::fabs(hud.speed - 1.0f) > 0.05f;
 		if (drawTextButton("##ReplaySpeed", rx, speedW, speedLbl.c_str(),
-		                   nonNormalSpeed ? pal.textPrimary : pal.textSecondary, true))
+		                   nonNormalSpeed ? txtPrimary : txtSecondary, true))
 		{
 			Rollback::ReplayControlSetSpeed(CycleSpeedPreset(hud.speed, +1));
 		}
@@ -468,7 +454,7 @@ void Render(const Vector2f& windowSize, float fontSize)
 			const ImVec2 ss = smallFont->CalcTextSizeA(smallSz, FLT_MAX, 0.0f, seekTxt);
 			const float sx = rx - gap * 1.8f - ss.x;
 			if (sx > cx + timeSz.x + 12.0f * sc)
-				AddShadowText(dl, smallFont, smallSz, ImVec2(sx, rowY + (btnH - ss.y) * 0.5f), WithAlpha(pal.textSecondary, 210), seekTxt);
+				AddShadowText(dl, smallFont, smallSz, ImVec2(sx, rowY + (btnH - ss.y) * 0.5f), WithAlpha(txtSecondary, 220), seekTxt);
 		}
 	}
 	ImGui::End();

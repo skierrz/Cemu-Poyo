@@ -143,6 +143,24 @@ namespace ForGloryOnline::OnlineChatUi
 		return basePx * static_cast<float>(pct) / 100.0f;
 	}
 
+	// Shared Spectate HUD font pixel size so top-left Spectator Chat and top-right LIVE/BUFFERING
+	// pill render at identical typographic scale across 720p/1080p/1440p/4K (13px@720p, 19px@1080p).
+	inline float ComputeSpectateHudFontPx(float safeH) noexcept
+	{
+		const float h = (std::isfinite(safeH) && safeH > 1.0f) ? std::clamp(safeH, 1.0f, 16384.0f) : 720.0f;
+		const float sc = std::clamp(h / 720.0f, 0.55f, 3.0f);
+		return std::clamp(std::round(12.5f * sc), 12.0f, 30.0f);
+	}
+
+	// Compact single-line spectator viewer list for frameless Spectator Chat
+	// (e.g. "Viewers: Kenji, MarthMain, SpectatorOne" or "Viewers: A, B, C, D +2").
+	std::string FormatSpectatorViewersLine(
+		const std::vector<MemberInfo>& spectators,
+		const std::vector<MemberInfo>& members,
+		uint32_t totalViewerCount,
+		bool hasMore = false,
+		size_t maxNames = 4u);
+
 	// Minimal top-left in-match Ping pill height (matches collapsed "> Chat (T)" frame height so both
 	// sit flush on one compact top-left row) & vertical clearance below it for expanded Chat (T).
 	inline float ComputeTopLeftPingPillHeight(float safeH, float dpiScale) noexcept

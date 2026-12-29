@@ -1655,6 +1655,96 @@ namespace
 		std::filesystem::remove_all(dir, ec);
 		std::printf("[PASS] TestGame1ToCssRematchNoDropAndCustomDragPreservation\n");
 	}
+
+	void TestSpectateFramelessChatNoFadeViewerListAndPillParity()
+	{
+		// 1. Pure viewer-line formatter: empty, 3 viewers, >4 viewer truncation +N, fallback to members, dedup.
+		{
+			std::vector<ForGloryOnline::OnlineChatUi::MemberInfo> empty;
+			CHAT_CHECK(ForGloryOnline::OnlineChatUi::FormatSpectatorViewersLine(empty, empty, 0u).empty());
+			CHAT_CHECK(ForGloryOnline::OnlineChatUi::FormatSpectatorViewersLine(empty, empty, 3u).empty());
+
+			std::vector<ForGloryOnline::OnlineChatUi::MemberInfo> viewers(3);
+			viewers[0].name = "Kenji";
+			viewers[1].name = "MarthMain";
+			viewers[2].name = "SpectatorOne";
+			CHAT_CHECK(ForGloryOnline::OnlineChatUi::FormatSpectatorViewersLine(viewers, empty, 3u) ==
+				"Viewers: Kenji, MarthMain, SpectatorOne");
+
+			// Fallback to members when spectatorsList is empty + deduplicate repeated names.
+			std::vector<ForGloryOnline::OnlineChatUi::MemberInfo> members(6);
+			members[0].name = "Alpha";
+			members[1].name = "Beta";
+			members[2].name = "Alpha"; // duplicate
+			members[3].name = "Gamma";
+			members[4].name = "Delta";
+			members[5].name = "Epsilon";
+			CHAT_CHECK(ForGloryOnline::OnlineChatUi::FormatSpectatorViewersLine(empty, members, 6u, false, 4u) ==
+				"Viewers: Alpha, Beta, Gamma, Delta +2");
+		}
+
+		// 2. Shared spectate HUD font scale parity (720p -> 13px, 1080p -> 19px, 1440p -> 25px).
+		CHAT_CHECK(std::fabs(ForGloryOnline::OnlineChatUi::ComputeSpectateHudFontPx(720.0f) - 13.0f) <= 0.1f);
+		CHAT_CHECK(std::fabs(ForGloryOnline::OnlineChatUi::ComputeSpectateHudFontPx(1080.0f) - 19.0f) <= 0.1f);
+		CHAT_CHECK(std::fabs(ForGloryOnline::OnlineChatUi::ComputeSpectateHudFontPx(1440.0f) - 25.0f) <= 0.1f);
+
+		// 3. Frameless Spectate Chat: collapsed pill -> click expands -> NEVER idle-fades in-match ->
+		//    auto-requests spectator list once -> clicking Hide collapses back to pill.
+		Harness h;
+		ForGloryOnline::OnlineChatUi::Reset();
+		h.frame.safeW = 1920.0f;
+		h.frame.safeH = 1080.0f;
+		h.frame.scale = 1.0f;
+		h.frame.inMatch = true;
+		h.frame.isSpectate = true;
+		h.frame.lastMessageMs = 0u; // Would trigger 0.35f idle fade on normal in-match chat!
+		h.frame.spectateViewerCount = 3u;
+		h.frame.groupNumber = 42u;
+		int listReqCount = 0;
+		h.frame.requestSpectatorsListFn = [&](bool) { ++listReqCount; };
+
+		h.StepFrame();
+		h.StepFrame();
+		bool vis = false, coll = false;
+		float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+		CHAT_CHECK(vis && coll);
+		CHAT_CHECK(!ForGloryOnline::OnlineChatUi::ShowsLines());
+		CHAT_CHECK(std::fabs(ForGloryOnline::OnlineChatUi::GetLastRenderedAlpha() - 1.0f) <= 0.001f);
+		// Pill height matches top-right LIVE/BUFFERING pill at 1080p (19 + 2*5 + 2*6 = 41px).
+		const float pillH = y1 - y0;
+		CHAT_CHECK(pillH >= 38.0f && pillH <= 44.0f);
+
+		// Click center of collapsed pill -> expands frameless Spectator Chat card.
+		h.ClickAt(ImVec2((x0 + x1) * 0.5f, (y0 + y1) * 0.5f));
+		h.StepFrame();
+		h.StepFrame();
+		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+		CHAT_CHECK(vis && !coll);
+		CHAT_CHECK(ForGloryOnline::OnlineChatUi::ShowsLines());
+		// MUST remain full opacity (1.0f), never 0.35f idle-faded!
+		CHAT_CHECK(std::fabs(ForGloryOnline::OnlineChatUi::GetLastRenderedAlpha() - 1.0f) <= 0.001f);
+		// Auto-requested spectator list once on expand when spectatorsList was empty.
+		CHAT_CHECK(listReqCount == 1);
+
+		// Subsequent frames stay expanded, full opacity, and do not spam spectator list requests.
+		h.StepFrame();
+		h.StepFrame();
+		CHAT_CHECK(ForGloryOnline::OnlineChatUi::ShowsLines());
+		CHAT_CHECK(std::fabs(ForGloryOnline::OnlineChatUi::GetLastRenderedAlpha() - 1.0f) <= 0.001f);
+		CHAT_CHECK(listReqCount == 1);
+
+		// Click top-right "Hide" button inside frameless header -> collapses cleanly back to pill.
+		h.ClickAt(ImVec2(x1 - 36.0f, y0 + 26.0f));
+		h.StepFrame();
+		h.StepFrame();
+		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+		CHAT_CHECK(vis && coll);
+		CHAT_CHECK(!ForGloryOnline::OnlineChatUi::ShowsLines());
+		CHAT_CHECK(std::fabs(ForGloryOnline::OnlineChatUi::GetLastRenderedAlpha() - 1.0f) <= 0.001f);
+
+		std::printf("[PASS] TestSpectateFramelessChatNoFadeViewerListAndPillParity\n");
+	}
 } // namespace
 
 int main()
@@ -1676,6 +1766,7 @@ int main()
 	TestInMatchIdleEmptyFadeAndSubHeaderDedup();
 	TestJapaneseCjkFontFallbackMergeAndAtlasBounds();
 	TestGame1ToCssRematchNoDropAndCustomDragPreservation();
-	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (17/17)\n");
+	TestSpectateFramelessChatNoFadeViewerListAndPillParity();
+	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (18/18)\n");
 	return 0;
 }

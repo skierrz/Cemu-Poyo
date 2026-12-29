@@ -5,6 +5,7 @@
 #if !defined(CEMU_SPECTATE_HEADLESS_TEST)
 #include "Cafe/Online/ForGlory/ForGloryOnlineChatUi.h"
 #include "Cafe/Online/Smash4/Smash4Theme.h"
+#include "imgui/imgui_extension.h"
 #include <imgui.h>
 #endif
 
@@ -39,6 +40,7 @@ namespace Smash4SpectateOverlay
 		}
 		case Smash4Spectate::UiPillPhase::kBuffering:
 		case Smash4Spectate::UiPillPhase::kLoading:
+			plan.showAmberDot = true;
 			plan.badgeLabel = "BUFFERING";
 			break;
 		case Smash4Spectate::UiPillPhase::kBetweenGames:
@@ -91,47 +93,63 @@ namespace Smash4SpectateOverlay
 			return;
 
 		const auto& pal = Smash4Theme::GetPalette();
-		const auto fonts = Smash4Theme::GetFonts();
 		const float sc = std::clamp(safe.scale, 0.55f, 3.0f);
-		const float fontPx = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(safe.h, sc, 100);
-		ImFont* uiFont = fonts.small ? fonts.small : (fonts.body ? fonts.body : ImGui::GetFont());
+		const float fontPx = ForGloryOnline::OnlineChatUi::ComputeSpectateHudFontPx(safe.h);
+		ImFont* uiFont = ImGui_GetFont(std::round(fontPx));
+		if (!uiFont)
+		{
+			const auto fonts = Smash4Theme::GetFonts();
+			uiFont = fonts.small ? fonts.small : (fonts.body ? fonts.body : ImGui::GetFont());
+		}
 		if (!uiFont)
 			return;
 
 		const float savedFontScale = uiFont->Scale;
 		const float baseSz = (uiFont->FontSize > 0.0f) ? uiFont->FontSize : 14.0f;
-		uiFont->Scale = savedFontScale * std::clamp(fontPx / baseSz, 0.45f, 2.5f);
+		const float desiredScale = (std::fabs(baseSz - fontPx) <= 0.6f)
+			? 1.0f
+			: std::clamp(fontPx / baseSz, 0.45f, 2.5f);
+		uiFont->Scale = savedFontScale * desiredScale;
 		ImGui::PushFont(uiFont);
 
 		const float padX = std::round(10.0f * sc);
-		const float padY = std::round(5.0f * sc);
+		const float padY = std::round(4.0f * sc);
+		const float exitBtnPadX = std::round(9.0f * sc);
+		const float exitBtnPadY = std::round(3.0f * sc);
+		const float goLivePadX = std::round(6.0f * sc);
 		const float gap = std::round(8.0f * sc);
+		const float dotGap = std::round(6.0f * sc);
+		const bool hasDot = plan.showRedDot || plan.showAmberDot;
 		const float dotRadius = std::max(3.5f, std::round(4.0f * sc));
-		const float dotSlotW = plan.showRedDot ? (dotRadius * 2.0f + std::round(6.0f * sc)) : 0.0f;
+		const float dotSlotW = hasDot ? (dotRadius * 2.0f + dotGap) : 0.0f;
 
-		const float badgeW = ImGui::CalcTextSize(plan.badgeLabel.c_str()).x;
+		const float badgeTextW = std::ceil(ImGui::CalcTextSize(plan.badgeLabel.c_str()).x);
+		const float badgeSlotW = plan.clickableGoLive ? (badgeTextW + 2.0f * goLivePadX) : badgeTextW;
 		const std::string viewerText = plan.viewersLabel.empty() ? std::string{} : (plan.viewersLabel + " watching");
-		const float viewerW = viewerText.empty() ? 0.0f : (gap + ImGui::CalcTextSize(viewerText.c_str()).x);
+		const float viewerSlotW = viewerText.empty() ? 0.0f : (gap + std::ceil(ImGui::CalcTextSize(viewerText.c_str()).x));
 		const char* exitLabel = "Exit";
-		const float exitBtnPadX = std::round(8.0f * sc);
-		const float exitW = gap + ImGui::CalcTextSize(exitLabel).x + 2.0f * exitBtnPadX;
-		const float totalW = 2.0f * padX + dotSlotW + badgeW + viewerW + exitW + std::round(4.0f * sc);
-		const float pillH = fontPx + 2.0f * padY + std::round(2.0f * sc);
+		const float exitBtnW = std::ceil(ImGui::CalcTextSize(exitLabel).x) + 2.0f * exitBtnPadX;
+		const float totalW = 2.0f * padX + dotSlotW + badgeSlotW + viewerSlotW + gap + exitBtnW;
+		const float rowH = std::max(1.0f, ImGui::GetFontSize()) + 2.0f * exitBtnPadY;
+		const float pillH = rowH + 2.0f * padY;
 
 		const PillBounds bounds = ComputeTopRightPillBounds(safe, totalW, pillH);
 
 		ImGui::SetNextWindowPos(ImVec2(bounds.x0, bounds.y0), ImGuiCond_Always);
 		ImGui::SetNextWindowSize(ImVec2(bounds.x1 - bounds.x0, bounds.y1 - bounds.y0), ImGuiCond_Always);
-		ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::ColorConvertU32ToFloat4(pal.cardFillSoft));
-		ImGui::PushStyleColor(ImGuiCol_Border, ImGui::ColorConvertU32ToFloat4(pal.cardBorder));
-		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(pal.textPrimary));
-		ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.19f, 0.22f, 0.90f));
-		ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.29f, 0.34f, 0.96f));
-		ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.34f, 0.35f, 0.40f, 1.0f));
+		ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(14.0f / 255.0f, 16.0f / 255.0f, 22.0f / 255.0f, 0.90f));
+		ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.14f));
+		ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(242.0f / 255.0f, 244.0f / 255.0f, 248.0f / 255.0f, 1.0f));
+		ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(42.0f / 255.0f, 46.0f / 255.0f, 56.0f / 255.0f, 0.92f));
+		ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(64.0f / 255.0f, 70.0f / 255.0f, 84.0f / 255.0f, 0.98f));
+		ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(78.0f / 255.0f, 84.0f / 255.0f, 100.0f / 255.0f, 1.0f));
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1.0f, 1.0f));
 		ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
-		ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, std::round(5.0f * sc));
-		ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, std::round(3.0f * sc));
+		ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, std::round(6.0f * sc));
+		ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, std::round(4.0f * sc));
 		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padX, padY));
+		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(exitBtnPadX, exitBtnPadY));
 		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(gap, 0.0f));
 
 		constexpr ImGuiWindowFlags kFlags =
@@ -148,20 +166,24 @@ namespace Smash4SpectateOverlay
 		if (ImGui::Begin("##4GloryLiveSpectatePill", nullptr, kFlags))
 		{
 			ImDrawList* dl = ImGui::GetWindowDrawList();
-			if (plan.showRedDot)
+			const float frameH = ImGui::GetFrameHeight();
+			if (hasDot)
 			{
 				const ImVec2 cur = ImGui::GetCursorScreenPos();
-				const float cy = cur.y + fontPx * 0.5f;
-				dl->AddCircleFilled(ImVec2(cur.x + dotRadius, cy), dotRadius, pal.accentRanked, 16);
-				ImGui::Dummy(ImVec2(dotRadius * 2.0f, fontPx));
-				ImGui::SameLine(0.0f, std::round(6.0f * sc));
+				const float cy = cur.y + frameH * 0.5f;
+				const ImU32 dotCol = plan.showRedDot
+					? IM_COL32(236, 72, 78, 255)
+					: IM_COL32(245, 184, 65, 255);
+				dl->AddCircleFilled(ImVec2(cur.x + dotRadius, cy), dotRadius, dotCol, 16);
+				ImGui::Dummy(ImVec2(dotRadius * 2.0f, frameH));
+				ImGui::SameLine(0.0f, dotGap);
 			}
 
 			if (plan.clickableGoLive)
 			{
 				ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(pal.accentGold));
-				ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(std::round(4.0f * sc), 0.0f));
-				if (ImGui::Button(plan.badgeLabel.c_str()))
+				ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(goLivePadX, exitBtnPadY));
+				if (ImGui::Button(plan.badgeLabel.c_str(), ImVec2(badgeSlotW, frameH)))
 					Smash4Spectate::RequestCatchUpToLive();
 				ImGui::PopStyleVar();
 				ImGui::PopStyleColor();
@@ -171,8 +193,9 @@ namespace Smash4SpectateOverlay
 				const ImU32 labelCol = (snap.phase == Smash4Spectate::UiPillPhase::kBuffering ||
 				                        snap.phase == Smash4Spectate::UiPillPhase::kLoading ||
 				                        snap.phase == Smash4Spectate::UiPillPhase::kBetweenGames)
-					? pal.textSecondary
-					: (snap.phase == Smash4Spectate::UiPillPhase::kError ? pal.accentCoral : pal.textPrimary);
+					? IM_COL32(230, 234, 242, 255)
+					: (snap.phase == Smash4Spectate::UiPillPhase::kError ? pal.accentCoral : IM_COL32(242, 244, 248, 255));
+				ImGui::AlignTextToFramePadding();
 				ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(labelCol));
 				ImGui::TextUnformatted(plan.badgeLabel.c_str());
 				ImGui::PopStyleColor();
@@ -181,20 +204,22 @@ namespace Smash4SpectateOverlay
 			if (!viewerText.empty())
 			{
 				ImGui::SameLine(0.0f, gap);
-				ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(pal.textSecondary));
+				ImGui::AlignTextToFramePadding();
+				ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(198.0f / 255.0f, 204.0f / 255.0f, 218.0f / 255.0f, 1.0f));
 				ImGui::TextUnformatted(viewerText.c_str());
 				ImGui::PopStyleColor();
 			}
 
 			ImGui::SameLine(0.0f, gap);
-			ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(exitBtnPadX, 0.0f));
-			if (ImGui::Button(exitLabel))
+			const float alignedExitX = ImGui::GetWindowWidth() - padX - exitBtnW;
+			if (alignedExitX > ImGui::GetCursorPosX())
+				ImGui::SetCursorPosX(alignedExitX);
+			if (ImGui::Button(exitLabel, ImVec2(exitBtnW, frameH)))
 				Smash4Spectate::RequestExitSpectate();
-			ImGui::PopStyleVar();
 		}
 		ImGui::End();
 
-		ImGui::PopStyleVar(5);
+		ImGui::PopStyleVar(8);
 		ImGui::PopStyleColor(6);
 		ImGui::PopFont();
 		uiFont->Scale = savedFontScale;

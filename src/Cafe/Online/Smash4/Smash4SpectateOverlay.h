@@ -16,6 +16,7 @@ namespace Smash4SpectateOverlay
 	struct PillTextPlan
 	{
 		bool showRedDot = false;
+		bool showAmberDot = false;
 		bool clickableGoLive = false;
 		std::string badgeLabel;   // "LIVE", "GO LIVE -8s", "BUFFERING", "NEXT GAME SOON", "ENDED"
 		std::string viewersLabel; // e.g. "12" (empty when 0)

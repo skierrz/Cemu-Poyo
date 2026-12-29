@@ -1152,6 +1152,7 @@ namespace
 		liveSnap.viewers = 14u;
 		const auto livePlan = Smash4SpectateOverlay::BuildPillTextPlan(liveSnap);
 		CHECK(livePlan.showRedDot);
+		CHECK(!livePlan.showAmberDot);
 		CHECK(!livePlan.clickableGoLive);
 		CHECK(livePlan.badgeLabel == "LIVE");
 		CHECK(livePlan.viewersLabel == "14");
@@ -1161,13 +1162,23 @@ namespace
 		behindSnap.liveLagSeconds = 7.6f;
 		const auto behindPlan = Smash4SpectateOverlay::BuildPillTextPlan(behindSnap);
 		CHECK(!behindPlan.showRedDot);
+		CHECK(!behindPlan.showAmberDot);
 		CHECK(behindPlan.clickableGoLive);
 		CHECK(behindPlan.badgeLabel == "GO LIVE -8s");
 
 		Smash4Spectate::OverlaySnapshot bufSnap = liveSnap;
 		bufSnap.phase = Smash4Spectate::UiPillPhase::kBuffering;
 		const auto bufPlan = Smash4SpectateOverlay::BuildPillTextPlan(bufSnap);
+		CHECK(!bufPlan.showRedDot);
+		CHECK(bufPlan.showAmberDot);
 		CHECK(bufPlan.badgeLabel == "BUFFERING");
+
+		Smash4Spectate::OverlaySnapshot loadSnap = liveSnap;
+		loadSnap.phase = Smash4Spectate::UiPillPhase::kLoading;
+		const auto loadPlan = Smash4SpectateOverlay::BuildPillTextPlan(loadSnap);
+		CHECK(!loadPlan.showRedDot);
+		CHECK(loadPlan.showAmberDot);
+		CHECK(loadPlan.badgeLabel == "BUFFERING");
 
 		// Verify top-right safe-rect placement across 720p, 1080p, 1440p stays clear of top-left Chat & bottom percent HUD
 		const std::array<Smash4SpectateOverlay::SafeRect, 3> rects{{
