@@ -3743,6 +3743,12 @@ namespace ForGloryOnline::CoreBackend
 		std::lock_guard lk(Detail::g_mtx);
 		if (!Detail::g_initialized)
 			return false;
+		if (Detail::HasActiveUnfinishedRankedSetLocked())
+		{
+			Detail::EmitLog("[ForGlory:MM] Blocked RoomCreate while unfinished Ranked Bo3 set is active (matchId=" +
+				Detail::g_rankedMatchId + ")");
+			return false;
+		}
 		Detail::ParseUserJsonFileLocked(false);
 		Detail::g_searchMode = BrawlOnlineCore::SearchMode::Teams;
 		Detail::g_activeDirectCode.clear();
@@ -3796,6 +3802,13 @@ namespace ForGloryOnline::CoreBackend
 		if (!Detail::g_initialized)
 		{
 			if (errorOut) *errorOut = "4Glory backend not initialized";
+			return false;
+		}
+		if (Detail::HasActiveUnfinishedRankedSetLocked())
+		{
+			Detail::EmitLog("[ForGlory:MM] Blocked RoomJoin while unfinished Ranked Bo3 set is active (matchId=" +
+				Detail::g_rankedMatchId + ")");
+			if (errorOut) *errorOut = "Ranked set in progress";
 			return false;
 		}
 		Detail::ParseUserJsonFileLocked(false);

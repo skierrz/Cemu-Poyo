@@ -17623,12 +17623,132 @@ namespace
 			BFG_CHECK(CB::Detail::g_rankedMatchId == "m-bug350-active-bo3-g1-to-g2");
 		}
 
-		// 2. Legitimate re-queue AFTER Ranked set ends (Game 2 win -> 2-0, g_rankedSetOver == true) MUST succeed!
+		// 1b. P1: Launcher IPC (join-room.json CreateRoom/JoinRoom/Queue/Direct), WriteGameStatusLocked
+		//     ("busy"), and RoomCreate/RoomJoin MUST fail closed between Bo3 Game 1 and Game 2
+		//     while g_transport.IsConnected() == false, without mutating state or incrementing
+		//     any launcher*Seq (preventing both immediate and stale delayed post-set hijack)!
+		auto readGameStatus = [&]() -> picojson::object {
+			std::ifstream sf(tmpDir / "game-status.json", std::ios::in | std::ios::binary);
+			BFG_CHECK(sf.is_open());
+			std::ostringstream ss;
+			ss << sf.rdbuf();
+			picojson::value v;
+			BFG_CHECK(picojson::parse(v, ss.str()).empty() && v.is<picojson::object>());
+			return v.get<picojson::object>();
+		};
+		CB::WriteGameStatusNow();
+		{
+			const auto stObj = readGameStatus();
+			BFG_CHECK(stObj.count("state") && stObj.at("state").is<std::string>() &&
+				stObj.at("state").get<std::string>() == "busy");
+		}
+		{
+			std::lock_guard lk(CB::Detail::g_mtx);
+			BFG_CHECK(!CB::Detail::g_transport.IsConnected());
+			CB::Detail::g_hasStoredAssignment = true;
+			CB::Detail::g_hasStoredHandoverPlan = true;
+		}
+		{
+			std::string roomErr;
+			BFG_CHECK(!CB::RoomCreate(false, false));
+			BFG_CHECK(!CB::RoomJoin("ABCDEF", &roomErr));
+			BFG_CHECK(!roomErr.empty());
+			BFG_CHECK(!CB::GetRoomSnapshot().inRoom);
+			BFG_CHECK(drainMm() == 0);
+		}
+		{
+			const auto beforeIpc = CB::GetRoomSnapshot();
+			const std::array<std::pair<const char*, const char*>, 4> kMidSetIpcCases = {{
+				{ "ipc-midbo3-create", R"({"id":"ipc-midbo3-create","kind":"create","code":"ABCDEF"})" },
+				{ "ipc-midbo3-join",   R"({"id":"ipc-midbo3-join","kind":"join","code":"ABCDEF"})" },
+				{ "ipc-midbo3-queue",  R"({"id":"ipc-midbo3-queue","kind":"queue","queue":"unranked"})" },
+				{ "ipc-midbo3-direct", R"({"id":"ipc-midbo3-direct","kind":"direct","connectCode":"TEST#12"})" },
+			}};
+			for (const auto& [reqId, payload] : kMidSetIpcCases)
+			{
+				{
+					std::ofstream jf(tmpDir / "join-room.json", std::ios::out | std::ios::binary | std::ios::trunc);
+					jf << payload;
+				}
+				CB::PollLauncherIpcNow();
+				BFG_CHECK(!fs::exists(tmpDir / "join-room.json"));
+				BFG_CHECK(CB::GetLastIpcStatus() == "refused");
+				const auto afterIpc = CB::GetRoomSnapshot();
+				BFG_CHECK(!afterIpc.inRoom);
+				BFG_CHECK(afterIpc.launcherCreateSeq == beforeIpc.launcherCreateSeq);
+				BFG_CHECK(afterIpc.launcherJoinSeq == beforeIpc.launcherJoinSeq);
+				BFG_CHECK(afterIpc.launcherDirectSeq == beforeIpc.launcherDirectSeq);
+				{
+					std::lock_guard lk(CB::Detail::g_mtx);
+					BFG_CHECK(CB::Detail::g_hasStoredAssignment);
+					BFG_CHECK(CB::Detail::g_hasStoredHandoverPlan);
+					BFG_CHECK(CB::Detail::g_rankedMatchId == "m-bug350-active-bo3-g1-to-g2");
+				}
+				const auto stObj = readGameStatus();
+				BFG_CHECK(stObj.count("state") && stObj.at("state").is<std::string>() &&
+					stObj.at("state").get<std::string>() == "busy");
+				BFG_CHECK(stObj.count("lastRequest") && stObj.at("lastRequest").is<picojson::object>());
+				const auto& lr = stObj.at("lastRequest").get<picojson::object>();
+				BFG_CHECK(lr.count("id") && lr.at("id").get<std::string>() == reqId);
+				BFG_CHECK(lr.count("status") && lr.at("status").get<std::string>() == "refused");
+				BFG_CHECK(drainMm() == 0);
+			}
+		}
+
+		// 2. Legitimate re-queue & Launcher IPC / Room AFTER Ranked set ends (Game 2 win -> 2-0, g_rankedSetOver == true) MUST succeed!
 		BrawlOnlineCore::ReportedGameResult g2 = g1;
 		g2.game = 2u;
 		CB::RankedOnGameResult(g2);
 		BFG_CHECK(CB::RankedIsSetOver());
 		BFG_CHECK(!CB::RankedHasUnfinishedSet());
+		CB::WriteGameStatusNow();
+		{
+			const auto stObj = readGameStatus();
+			BFG_CHECK(stObj.count("state") && stObj.at("state").is<std::string>() &&
+				stObj.at("state").get<std::string>() == "idle");
+		}
+		{
+			const auto beforePostSet = CB::GetRoomSnapshot();
+			{
+				std::ofstream jf(tmpDir / "join-room.json", std::ios::out | std::ios::binary | std::ios::trunc);
+				jf << R"({"id":"ipc-postset-queue","kind":"queue","queue":"unranked"})";
+			}
+			CB::PollLauncherIpcNow();
+			BFG_CHECK(!fs::exists(tmpDir / "join-room.json"));
+			BFG_CHECK(CB::GetLastIpcStatus() == "accepted");
+			BFG_CHECK(CB::GetRoomSnapshot().launcherDirectSeq == static_cast<uint8_t>(beforePostSet.launcherDirectSeq + 1u));
+			{
+				std::ofstream jf(tmpDir / "join-room.json", std::ios::out | std::ios::binary | std::ios::trunc);
+				jf << R"({"id":"ipc-postset-direct","kind":"direct","connectCode":"TEST#12"})";
+			}
+			CB::PollLauncherIpcNow();
+			BFG_CHECK(CB::GetLastIpcStatus() == "accepted");
+			BFG_CHECK(CB::GetRoomSnapshot().launcherDirectSeq == static_cast<uint8_t>(beforePostSet.launcherDirectSeq + 2u));
+			{
+				std::ofstream jf(tmpDir / "join-room.json", std::ios::out | std::ios::binary | std::ios::trunc);
+				jf << R"({"id":"ipc-postset-create","kind":"create","code":"ABCDEF"})";
+			}
+			CB::PollLauncherIpcNow();
+			BFG_CHECK(CB::GetLastIpcStatus() == "accepted");
+			BFG_CHECK(CB::GetRoomSnapshot().launcherCreateSeq == static_cast<uint8_t>(beforePostSet.launcherCreateSeq + 1u));
+			BFG_CHECK(drainMm() >= 1);
+			CB::RoomLeave();
+			(void)drainMm();
+			{
+				std::ofstream jf(tmpDir / "join-room.json", std::ios::out | std::ios::binary | std::ios::trunc);
+				jf << R"({"id":"ipc-postset-join","kind":"join","code":"ABCDEF"})";
+			}
+			CB::PollLauncherIpcNow();
+			BFG_CHECK(CB::GetLastIpcStatus() == "accepted");
+			BFG_CHECK(CB::GetRoomSnapshot().launcherJoinSeq == static_cast<uint8_t>(beforePostSet.launcherJoinSeq + 1u));
+			BFG_CHECK(drainMm() >= 1);
+			CB::RoomLeave();
+			(void)drainMm();
+			BFG_CHECK(CB::RoomCreate(false, false));
+			BFG_CHECK(drainMm() >= 1);
+			CB::RoomLeave();
+			(void)drainMm();
+		}
 		BFG_CHECK(CB::StartSearch(BrawlOnlineCore::SearchMode::Ranked, {}));
 		BFG_CHECK(drainMm() >= 1);
 		CB::CancelSearch();

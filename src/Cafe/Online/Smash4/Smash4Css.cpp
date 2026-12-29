@@ -3310,8 +3310,10 @@ namespace Smash4Online::Detail
 		bool wasInRoom = false;
 		bool wasPaired = false;
 		bool wasCharPick = false;
+		bool pendingBetweenGame = false;
 		BrawlOnlineCore::SearchMode mode = BrawlOnlineCore::SearchMode::Unranked;
 		const State curState = g_state.load(std::memory_order_acquire);
+		const bool passThroughSss = g_pendingEnterStageSelect.load(std::memory_order_acquire);
 		{
 			std::lock_guard lk(g_mtx);
 			wasOnline = g_onlineCssSession;
@@ -3321,11 +3323,20 @@ namespace Smash4Online::Detail
 			wasPaired = (g_pairedRematchState == PairedRematchState::ActiveOnCss);
 			wasCharPick = g_charPickActive;
 			mode = g_activeSearchMode;
-			if (wasOnline && !CanBackOutFromOnlineCss(curState, mode, wasInRoom, wasPaired, wasCharPick))
+			const bool pairedPendingEntry =
+				(g_pairedRematchState == PairedRematchState::PendingCssEntry ||
+				 g_pairedRematchState == PairedRematchState::StayAfterGameEnd);
+			pendingBetweenGame = IsPendingBetweenGameCssTransition(
+				passThroughSss,
+				g_pendingReenterStageSelectAfterCss,
+				g_pendingBo3NextGame,
+				g_postStrikeCharPick.active,
+				pairedPendingEntry);
+			if (wasOnline && (pendingBetweenGame || !CanBackOutFromOnlineCss(curState, mode, wasInRoom, wasPaired, wasCharPick)))
 			{
 				g_pendingCssSfx.store(3u, std::memory_order_release);
-				cemuLog_log(LogType::Force, "[Smash4OnlineUI] Blocked CSS Go Back (0x020523B8) during Ranked Bo3 mid-set (state={}, charPick={})",
-					static_cast<int>(curState), wasCharPick ? 1 : 0);
+				cemuLog_log(LogType::Force, "[Smash4OnlineUI] Blocked CSS Go Back (0x020523B8) during Ranked Bo3 mid-set / between-game transition (state={}, charPick={}, pendingBg={})",
+					static_cast<int>(curState), wasCharPick ? 1 : 0, pendingBetweenGame ? 1 : 0);
 				return PoyoBridge::GuestHookAction::Return;
 			}
 			if (wasOnline)
@@ -4264,6 +4275,7 @@ namespace Smash4Online::Detail
 		bool builtForRoom = false;
 		bool firstFrame = false;
 		bool lockedNow = false;
+		bool transitionedOnCssLive = false;
 		uint32_t cssF = 0;
 		{
 			std::lock_guard lk(g_mtx);
@@ -4274,6 +4286,7 @@ namespace Smash4Online::Detail
 			lockedNow = g_onlineCssLock || g_roomLocalReady;
 			if (isOnlineCss)
 			{
+				transitionedOnCssLive = !g_onCssLive;
 				g_onCssLive = true;
 				cssF = ++g_cssUpdateFrame;
 				if (!g_cssAutoJoinedThisEntry)
@@ -4286,6 +4299,8 @@ namespace Smash4Online::Detail
 					g_cssEntryLifecycle.OnCssUpdateLive(cssF);
 			}
 		}
+		if (transitionedOnCssLive)
+			BumpFilterSnapEpoch();
 		if (!isOnlineCss || inRoom != builtForRoom)
 			return PoyoBridge::GuestHookAction::RunOriginal;
 

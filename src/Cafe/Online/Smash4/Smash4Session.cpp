@@ -5512,7 +5512,11 @@ namespace Smash4Online
 				    curState == State::LocalCssIdle && g_onCssLive &&
 				    g_cssUpdateFrame >= 10u && g_cssSceneThis >= 0x10000000u)
 				{
-					g_pendingReenterStageSelectAfterCss = false;
+					// Keep g_pendingReenterStageSelectAfterCss armed and lock CSS until the
+					// successor state (StageStriking / LaunchingMatch / CssInteractive) is committed,
+					// and bump filter snapshot epoch AFTER arming so no concurrent PPC core can slip
+					// START/B/A/Hold-Z through during socket open.
+					g_onlineCssLock = true;
 					ho = g_activeHandover;
 					setup = g_activeSetup;
 					g_hasPendingNetHandover = true;
@@ -5523,7 +5527,9 @@ namespace Smash4Online
 				         curState == State::LocalCssIdle && g_onCssLive &&
 				         g_cssUpdateFrame >= 10u && g_cssSceneThis >= 0x10000000u)
 				{
-					g_postStrikeCharPick.active = false;
+					// Keep g_postStrikeCharPick.active armed and lock CSS until StartRankedCharPick
+					// atomically clears it alongside g_charPickActive = true.
+					g_onlineCssLock = true;
 					ho = g_postStrikeCharPick.handover;
 					postStrikeWinnerSlot = g_postStrikeCharPick.winnerSlot;
 					setup = g_activeSetup;
@@ -5535,7 +5541,9 @@ namespace Smash4Online
 				         curState == State::LocalCssIdle && g_onCssLive &&
 				         g_cssUpdateFrame >= 10u && g_cssSceneThis >= 0x10000000u)
 				{
-					g_pairedRematchState = PairedRematchState::Idle;
+					// Keep g_pairedRematchState == PendingCssEntry and lock CSS across socket open
+					// until StartPairedRematchCss atomically transitions to ActiveOnCss (or Idle on fail).
+					g_onlineCssLock = true;
 					ho = g_activeHandover;
 					setup = g_activeSetup;
 					doEnterPairedRematch = true;
@@ -5543,17 +5551,16 @@ namespace Smash4Online
 			}
 			if (doEnterPostStrikeCharPick)
 			{
-				BumpFilterSnapEpoch();
 				StartRankedCharPick(ho, setup, postStrikeWinnerSlot, /*skipStageStrike=*/true, /*preLockLocal=*/false);
+				BumpFilterSnapEpoch();
 			}
 			else if (doEnterPairedRematch)
 			{
-				BumpFilterSnapEpoch();
 				StartPairedRematchCss(ho, setup);
+				BumpFilterSnapEpoch();
 			}
 			else if (doReenterStrike)
 			{
-				BumpFilterSnapEpoch();
 				// Preserve already-synced Game 1 KeyConfig across Bo3 Game 2/3 & StageSetup
 				// (NEVER pass match slot ho.localSlot=1 into 1v1 CSS slot 0, and NEVER overwrite
 				// an already-synced keyConfig without S4MS/S4CP re-exchange!). Backfill only if missing,
@@ -5616,6 +5623,8 @@ namespace Smash4Online
 						cemuLog_log(LogType::Force, "[Smash4Online] Desync replay netplay configure failed: {}", *err);
 						{
 							std::lock_guard lk(g_mtx);
+							g_pendingReenterStageSelectAfterCss = false;
+							g_onlineCssLock = false;
 							g_desyncTrack.ResetAll();
 							ClearMatchSessionHandoverStateLocked();
 							SetTransientCssErrorLocked("Match ended due to desync", 5);
@@ -5661,6 +5670,11 @@ namespace Smash4Online
 						ho.matchId, directAnyone ? 1 : 0, needBeginSetup ? 1 : 0);
 					EnterStageSelectForStrike(setup, ho.localSlot, ho.starters, ho.stages, needBeginSetup, directAnyone);
 				}
+				{
+					std::lock_guard lk(g_mtx);
+					g_pendingReenterStageSelectAfterCss = false;
+				}
+				BumpFilterSnapEpoch();
 			}
 		}
 
