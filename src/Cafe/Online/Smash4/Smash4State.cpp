@@ -907,6 +907,7 @@ namespace Smash4Online::Detail
 	TurnBasedSssDecidedAckState g_sssTurnDecidedAck{};
 	SeededRandomStagePool g_directRandomStagePool{};
 	std::string g_directRandomStagePoolKey{};
+	smash4_online::OfflineWeightedRandomStageSelector g_offlineRandomStageSelector{};
 	uint32_t g_s4ssFrameTick = 0;
 
 

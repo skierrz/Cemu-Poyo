@@ -203,6 +203,7 @@ namespace ForGloryOnline::Extensions
 	                           bool& outTeamAttack, bool& outPauseAllowed) noexcept;
 	void GetDefaultOnlineHandicapPolicy(uint8_t& outHandicapMode, uint16_t& outMaxHandicapPct) noexcept;
 	void GetDefaultOnlineRoomHandicapPolicy(uint8_t& outHandicapMode, uint16_t& outMaxHandicapPct) noexcept;
+	std::vector<std::vector<uint8_t>> GetActiveModRulesetLinkedStages() noexcept;
 	void SetModRulesetSuspendedForOnlineRoom(bool suspended) noexcept;
 	std::array<uint8_t, 32> ResolveActiveManifestSha256() noexcept;
 

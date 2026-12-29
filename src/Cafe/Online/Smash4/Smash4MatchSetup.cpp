@@ -1367,11 +1367,43 @@ namespace Smash4Online::Detail
 			roomMatchSeq = g_roomMatchSeq;
 		}
 		s.matchSeed = (roomMatchSeq != 0u) ? MixMatchSeedWithGameCounter(baseSeed, roomMatchSeq) : baseSeed;
-		const auto& starterPool = (inRoom && !rules.starters.empty()) ? rules.starters : ho.starters;
-		s.stageId = SelectDeterministicStarterStage(starterPool, s.matchSeed);
-		s.stageForm = (!inRoom && ho.hasOfficialOmegaStages)
-			? ResolveRematchStageForm(s.stageId, ho.omegaStages)
-			: 0u;
+		if (inRoom)
+		{
+			std::vector<uint16_t> roomPool = BuildStageRandomPoolUnion(rules.starters, rules.counterpicks);
+			if (roomPool.empty())
+				roomPool = !ho.stages.empty() ? ho.stages : ho.starters;
+			const auto& roomLinked = !rm.ruleset.linkedStages.empty()
+				? rm.ruleset.linkedStages
+				: ho.linkedStages;
+			std::vector<uint8_t> roomOmegas;
+			if (!rm.ruleset.omegaStages.empty())
+			{
+				roomOmegas.reserve(rm.ruleset.omegaStages.size());
+				for (uint16_t om : rm.ruleset.omegaStages)
+				{
+					if (om > 0u && om < 0xFFu)
+						roomOmegas.push_back(static_cast<uint8_t>(om));
+				}
+			}
+			else
+			{
+				roomOmegas = ho.omegaStages;
+			}
+			s.stageId = (roomMatchSeq != 0u)
+				? SelectRoomRandomBagStage(roomPool, roomLinked, baseSeed, roomMatchSeq)
+				: SelectDeterministicWeightedStage(roomPool, roomLinked, baseSeed, 0u, 0xFFu);
+			s.stageForm = !roomOmegas.empty()
+				? ResolveRematchStageForm(s.stageId, roomOmegas)
+				: 0u;
+		}
+		else
+		{
+			const auto& legalPool = !ho.stages.empty() ? ho.stages : ho.starters;
+			s.stageId = SelectDeterministicWeightedStage(legalPool, ho.linkedStages, baseSeed, 0u, 0xFFu);
+			s.stageForm = ho.hasOfficialOmegaStages
+				? ResolveRematchStageForm(s.stageId, ho.omegaStages)
+				: 0u;
+		}
 		s.bgmId = 0xFF;
 		s.stockCount = inRoom ? rules.stocks : defStocks;
 		s.timeMinutes = inRoom ? rules.timeMinutes : defMins;

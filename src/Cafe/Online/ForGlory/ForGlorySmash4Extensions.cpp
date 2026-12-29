@@ -1491,6 +1491,14 @@ namespace ForGloryOnline::Extensions
 		cfg.resolve_room_default_handicap(outHandicapMode, outMaxHandicapPct);
 	}
 
+	std::vector<std::vector<uint8_t>> GetActiveModRulesetLinkedStages() noexcept
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return smash4_online::plugins::ModRulesetConfig::vanilla_smash4().ranked_linked_stages;
+		return st.modRuleset.config().ranked_linked_stages;
+	}
+
 	void SetModRulesetSuspendedForOnlineRoom(bool suspended) noexcept
 	{
 		auto& st = State();
