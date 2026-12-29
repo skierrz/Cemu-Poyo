@@ -197,6 +197,9 @@ namespace Smash4Spectate
 	                           uint32_t targetBufferFrames,
 	                           bool gameEnded,
 	                           uint64_t nowMs) noexcept;
+	uint64_t ComputeSpectatePaceDeadlineNs(uint64_t lastPacedNs,
+	                                       uint64_t nowNs,
+	                                       float targetSpeed) noexcept;
 	bool IsCurrentSpectateGameFinished(bool matchLaunchedForCurrentFile,
 	                                   smash4_online::SpectatePlaybackPhase clientPhase,
 	                                   bool curCut,

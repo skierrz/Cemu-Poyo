@@ -116,6 +116,15 @@ namespace Smash4Spectate
 					std::chrono::steady_clock::now().time_since_epoch()).count());
 		}
 
+		uint64_t SteadyNowNs() noexcept
+		{
+			if (g_useTestClockAtomic.load(std::memory_order_acquire))
+				return g_testClockMsAtomic.load(std::memory_order_acquire) * 1'000'000ull;
+			return static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::nanoseconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count());
+		}
+
 		std::string MakeProcessRunId()
 		{
 			const uint64_t nowMs = SteadyNowMs();
@@ -313,6 +322,7 @@ namespace Smash4Spectate
 			std::array<uint32_t, 8> activeVpadTrig{};
 			std::array<uint32_t, 8> activeVpadRelease{};
 			uint32_t catchupFrameCounter = 0u;
+			uint64_t lastPacedFrameNs = 0u;
 
 			// Overlay & Chat IPC state.
 			OverlaySnapshot overlay{};
@@ -361,6 +371,8 @@ namespace Smash4Spectate
 			g_sp.activeVpadHold.fill(0u);
 			g_sp.activeVpadTrig.fill(0u);
 			g_sp.activeVpadRelease.fill(0u);
+			g_sp.catchupFrameCounter = 0u;
+			g_sp.lastPacedFrameNs = 0u;
 			for (const auto& mp : s4ms.players)
 			{
 				if (mp.slot < 8u && g_sp.denseSlotCount < 8u)
@@ -451,7 +463,9 @@ namespace Smash4Spectate
 			{
 				g_sp.overlay.phase = UiPillPhase::kBuffering;
 			}
-			else if (effectiveCatchingUp || dec.live_lag_seconds > kBehindLivePillThresholdSec)
+			else if (effectiveCatchingUp ||
+			         (g_sp.userDroppedCatchUp && dec.live_lag_seconds >= 1.0f) ||
+			         dec.live_lag_seconds > kBehindLivePillThresholdSec)
 			{
 				g_sp.overlay.phase = UiPillPhase::kBehindLive;
 			}
@@ -603,6 +617,7 @@ namespace Smash4Spectate
 			g_sp.activeGcMask = 0u;
 			g_sp.activeGcPads.fill(GameCube::PadStatus::Neutral());
 			g_sp.catchupFrameCounter = 0u;
+			g_sp.lastPacedFrameNs = 0u;
 
 			auto jcfg = smash4_online::SpectateJitterConfig::from_target_buffer(
 				smash4_online::kSpectateDefaultLiveBufferFrames);
@@ -811,6 +826,7 @@ namespace Smash4Spectate
 				       !g_sp.closeTriggered &&
 				       !g_shutdownRequestedAtomic.load(std::memory_order_acquire))
 				{
+					g_sp.lastPacedFrameNs = 0u;
 					const bool curCutNow = (g_sp.activeQueueIndex < g_sp.comm.queue.size()) &&
 					                       g_sp.comm.queue[g_sp.activeQueueIndex].cut;
 					const bool hasNext = (g_sp.activeQueueIndex + 1u) < g_sp.comm.queue.size();
@@ -878,6 +894,7 @@ namespace Smash4Spectate
 
 				while (g_sp.enabled && !inOutNeedDisengage && shouldFreezeFinalFrameNow())
 				{
+					g_sp.lastPacedFrameNs = 0u;
 					g_hostAudioMute.SetMuted(true);
 					g_skipPresentCatchupAtomic.store(false, std::memory_order_release);
 					UpdateOverlaySnapshotLocked(outDec);
@@ -921,6 +938,7 @@ namespace Smash4Spectate
 			const bool fastForward = !g_sp.userDroppedCatchUp && (outDec.fast_forward_catchup || g_sp.forceCatchUp);
 			if (fastForward)
 			{
+				g_sp.lastPacedFrameNs = 0u;
 				g_hostAudioMute.SetMuted(true);
 #if !defined(CEMU_SPECTATE_HEADLESS_TEST)
 				if (ActiveSettings::GetTimerShiftFactor() != 0)
@@ -943,12 +961,14 @@ namespace Smash4Spectate
 
 			const bool curCutNow = (g_sp.activeQueueIndex < g_sp.comm.queue.size()) &&
 			                       g_sp.comm.queue[g_sp.activeQueueIndex].cut;
+			bool steppedFrame = false;
 			smash4_online::ReplayCursorStep step{};
 			if (!inOutNeedDisengage)
 			{
 				if (!outDec.hold_playback && g_sp.client.step_playback_frame(step))
 				{
 					ApplyDecodedReplayStepLocked(step);
+					steppedFrame = true;
 				}
 				else if (curCutNow && outDec.hold_playback && outDec.buffered_ahead_frames > 0u &&
 				         g_sp.client.cursor().next_frame(step))
@@ -956,8 +976,49 @@ namespace Smash4Spectate
 					// File is permanently cut (no further chunks or S4SE will arrive) with fewer
 					// buffered frames than the live-edge target: drain remaining frames cleanly.
 					ApplyDecodedReplayStepLocked(step);
+					steppedFrame = true;
 				}
 			}
+
+#if !defined(CEMU_SPECTATE_HEADLESS_TEST)
+			// Pace live 1x playback accurately to 60 fps * target_speed even when host VSync is off
+			// so live spectating never runs ahead of the 60 fps stream and drains its jitter buffer.
+			if (allowBufferWait && steppedFrame && !fastForward && !inOutNeedDisengage &&
+			    g_sp.enabled && !g_sp.exitRequested && !g_sp.closeTriggered &&
+			    !g_shutdownRequestedAtomic.load(std::memory_order_acquire))
+			{
+				const float paceSpeed = (g_sp.userDroppedCatchUp || curCutNow)
+					? 1.0f
+					: std::clamp(outDec.target_speed, 0.95f, 1.05f);
+				const uint64_t nowNs = SteadyNowNs();
+				const uint64_t deadlineNs = ComputeSpectatePaceDeadlineNs(g_sp.lastPacedFrameNs, nowNs, paceSpeed);
+				g_sp.lastPacedFrameNs = deadlineNs;
+				while (g_sp.enabled && !g_sp.exitRequested && !g_sp.closeTriggered &&
+				       !g_sp.forceCatchUp && !g_shutdownRequestedAtomic.load(std::memory_order_acquire))
+				{
+					const uint64_t curNs = SteadyNowNs();
+					if (curNs >= deadlineNs)
+						break;
+					const uint64_t remNs = deadlineNs - curNs;
+					if (remNs > 2'000'000ull)
+					{
+						const uint64_t sleepNs = remNs - 1'500'000ull;
+						g_sp.bufferWaitCv.wait_for(lk, std::chrono::nanoseconds(sleepNs), []() {
+							return !g_sp.enabled || g_sp.exitRequested || g_sp.closeTriggered ||
+							       g_sp.forceCatchUp || g_shutdownRequestedAtomic.load(std::memory_order_acquire);
+						});
+					}
+					else
+					{
+						lk.unlock();
+						std::this_thread::yield();
+						lk.lock();
+					}
+				}
+			}
+#else
+			(void)steppedFrame;
+#endif
 		}
 	} // namespace
 
@@ -1158,6 +1219,20 @@ namespace Smash4Spectate
 			st.slow = false;
 			st.etaSeconds = 0u;
 		}
+	}
+
+	uint64_t ComputeSpectatePaceDeadlineNs(uint64_t lastPacedNs,
+	                                       uint64_t nowNs,
+	                                       float targetSpeed) noexcept
+	{
+		const double clampedSpeed = std::clamp(static_cast<double>(targetSpeed), 0.5, 2.0);
+		const uint64_t framePeriodNs = static_cast<uint64_t>(
+			std::llround(1'000'000'000.0 / (60.0 * clampedSpeed)));
+		constexpr uint64_t kMaxAnchorSlipNs = 100'000'000ull; // 100 ms re-anchor threshold
+		if (lastPacedNs == 0u || nowNs > lastPacedNs + kMaxAnchorSlipNs)
+			return nowNs;
+		const uint64_t nextDeadline = lastPacedNs + framePeriodNs;
+		return (nextDeadline > nowNs) ? nextDeadline : nowNs;
 	}
 
 	bool IsCurrentSpectateGameFinished(bool matchLaunchedForCurrentFile,
@@ -1795,6 +1870,8 @@ namespace Smash4Spectate
 		g_sp.activeVpadHold.fill(0u);
 		g_sp.activeVpadTrig.fill(0u);
 		g_sp.activeVpadRelease.fill(0u);
+		g_sp.catchupFrameCounter = 0u;
+		g_sp.lastPacedFrameNs = 0u;
 		g_sp.overlay = {};
 		g_sp.overlay.active = true;
 		g_sp.overlay.phase = UiPillPhase::kLoading;
@@ -2087,7 +2164,8 @@ namespace Smash4Spectate
 			const bool countdownDoneForClose =
 				streamFinished && g_sp.comm.closeOnEnd && !g_sp.comm.autoPlay && g_sp.endCountdown.expired;
 			if ((g_sp.exitRequested || countdownDoneForClose) &&
-			    !g_sp.closeTriggered)
+			    !g_sp.closeTriggered &&
+			    !g_shutdownRequestedAtomic.load(std::memory_order_acquire))
 			{
 				g_sp.closeTriggered = true;
 				g_sp.statusDirty = true;
@@ -2134,7 +2212,7 @@ namespace Smash4Spectate
 				launchSetup.stageId, launchSetup.matchSeed, launchPortsMask, launchGcMask);
 			(void)Smash4Online::RequestMatchLaunch(launchSetup);
 		}
-		if (needCloseApp)
+		if (needCloseApp && !g_shutdownRequestedAtomic.load(std::memory_order_acquire))
 		{
 			g_hostAudioMute.SetMuted(false);
 			cemuLog_log(LogType::Force, "[Smash4Spectate] Stream ended (closeOnEnd/Exit) -> requesting clean Cemu close");
@@ -2211,13 +2289,17 @@ namespace Smash4Spectate
 
 	void RequestCatchUpToLive() noexcept
 	{
-		std::lock_guard lk(g_sp.mtx);
-		if (!g_sp.enabled)
-			return;
-		g_sp.userDroppedCatchUp = false;
-		g_sp.forceCatchUp = true;
-		g_sp.statusDirty = true;
-		WriteStatusJsonLocked(true);
+		{
+			std::lock_guard lk(g_sp.mtx);
+			if (!g_sp.enabled)
+				return;
+			g_sp.userDroppedCatchUp = false;
+			g_sp.forceCatchUp = true;
+			g_sp.lastPacedFrameNs = 0u;
+			g_sp.statusDirty = true;
+			WriteStatusJsonLocked(true);
+		}
+		g_sp.bufferWaitCv.notify_all();
 	}
 
 	void CancelCatchUpAndWatchHere() noexcept

@@ -1043,7 +1043,7 @@ void LatteRenderTarget_ResetLastTvFrame()
 
 void LatteRenderTarget_RePresentLastTvFrame()
 {
-	if (!s_lastTvScanbuffer.valid || !g_renderer)
+	if (!s_lastTvScanbuffer.valid || !g_renderer || Latte_GetStopSignal())
 		return;
 	LatteTextureView* texView = LatteTC_GetTextureSliceViewOrTryCreate(
 		s_lastTvScanbuffer.colorBufferPtr,
@@ -1061,6 +1061,8 @@ void LatteRenderTarget_RePresentLastTvFrame()
 	if (!texView)
 		return;
 	LatteRenderTarget_copyToBackbuffer(texView, false);
+	if (!Latte_GetStopSignal())
+		g_renderer->SwapBuffers(true, false);
 }
 
 void LatteRenderTarget_itHLECopyColorBufferToScanBuffer(MPTR colorBufferPtr, uint32 colorBufferWidth, uint32 colorBufferHeight, uint32 colorBufferSliceIndex, uint32 colorBufferFormat, uint32 colorBufferPitch, Latte::E_HWTILEMODE colorBufferTilemode, uint32 colorBufferSwizzle, uint32 renderTarget)

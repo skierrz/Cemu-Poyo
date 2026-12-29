@@ -19,7 +19,7 @@ namespace Smash4SpectateOverlay
 		bool showRedDot = false;
 		bool showAmberDot = false;
 		bool clickableGoLive = false;
-		std::string badgeLabel;   // "LIVE", "GO LIVE -8s", "BUFFERING", "NEXT GAME SOON", "ENDED"
+		std::string badgeLabel;   // "LIVE", "CATCHING UP", "GO LIVE -8s", "BUFFERING", "NEXT GAME SOON", "ENDED"
 		std::string viewersLabel; // e.g. "12" (empty when 0)
 	};
 
@@ -50,6 +50,12 @@ namespace Smash4SpectateOverlay
 		bool appFocusedPrevFrame = true;
 	};
 
+	struct CatchupCancelTracker
+	{
+		bool armed = false;
+		bool prevCancelButtonDown = false;
+	};
+
 	struct EndCountdownInputSnapshot
 	{
 		bool anyKeyboardKeyPressed = false;
@@ -70,11 +76,16 @@ namespace Smash4SpectateOverlay
 	// Pure layout, copy & input-gating helpers exposed for headless unit tests.
 	PillTextPlan BuildPillTextPlan(const Smash4Spectate::OverlaySnapshot& snap);
 	std::string BuildEndCountdownText(const Smash4Spectate::OverlaySnapshot& snap);
+	std::string BuildBetweenGamesText(const Smash4Spectate::OverlaySnapshot& snap);
 	std::string BuildBusyWaitExplainerText(const Smash4Spectate::OverlaySnapshot& snap);
 	std::string BuildCatchupText(const Smash4Spectate::OverlaySnapshot& snap);
 	PillBounds ComputeTopRightPillBounds(const SafeRect& safe, float contentWidth, float pillHeight) noexcept;
 	PillBounds ComputeTopCenterPillBounds(const SafeRect& safe, float contentWidth, float pillHeight) noexcept;
 	bool ShouldCancelCatchupOnCanvasClick(const CatchupClickInputs& in) noexcept;
+	bool DetectCatchupCancelEdge(CatchupCancelTracker& tracker,
+	                             bool catchingUpActive,
+	                             bool wantTextInput,
+	                             bool cancelButtonDown) noexcept;
 	bool DetectEndCountdownCancelEdge(EndCountdownCancelTracker& tracker,
 	                                  bool countdownActive,
 	                                  bool wantTextInput,

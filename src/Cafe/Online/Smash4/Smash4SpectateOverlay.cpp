@@ -36,12 +36,20 @@ namespace Smash4SpectateOverlay
 			break;
 		case Smash4Spectate::UiPillPhase::kBehindLive:
 		{
-			const int lagSec = std::max(1, static_cast<int>(std::lround(snap.liveLagSeconds)));
 			plan.showRedDot = false;
-			plan.clickableGoLive = !snap.catchingUp;
-			char buf[32]{};
-			std::snprintf(buf, sizeof(buf), "GO LIVE -%ds", lagSec);
-			plan.badgeLabel = buf;
+			if (snap.catchingUp)
+			{
+				plan.clickableGoLive = false;
+				plan.badgeLabel = "CATCHING UP";
+			}
+			else
+			{
+				const int lagSec = std::max(1, static_cast<int>(std::lround(snap.liveLagSeconds)));
+				plan.clickableGoLive = true;
+				char buf[32]{};
+				std::snprintf(buf, sizeof(buf), "GO LIVE -%ds", lagSec);
+				plan.badgeLabel = buf;
+			}
 			break;
 		}
 		case Smash4Spectate::UiPillPhase::kBuffering:
@@ -72,10 +80,17 @@ namespace Smash4SpectateOverlay
 		const uint32_t sec = std::clamp<uint32_t>(snap.endCountdownSecondsLeft, 1u, 5u);
 		char buf[96]{};
 		if (snap.endCountdownAutoPlay)
-			std::snprintf(buf, sizeof(buf), "Next game in %u s", sec);
+			std::snprintf(buf, sizeof(buf), "Next game in %us", sec);
 		else
-			std::snprintf(buf, sizeof(buf), "Closing in %u s - press any key to stay", sec);
+			std::snprintf(buf, sizeof(buf), "Stream ended - closing in %us", sec);
 		return std::string(buf);
+	}
+
+	std::string BuildBetweenGamesText(const Smash4Spectate::OverlaySnapshot& snap)
+	{
+		if (snap.endCountdownActive || snap.phase != Smash4Spectate::UiPillPhase::kBetweenGames)
+			return {};
+		return "Between games - waiting for next match...";
 	}
 
 	std::string BuildBusyWaitExplainerText(const Smash4Spectate::OverlaySnapshot& snap)
@@ -94,7 +109,7 @@ namespace Smash4SpectateOverlay
 		const uint32_t pct = std::min<uint32_t>(snap.catchupPercent, 99u);
 		char buf[96]{};
 		if (snap.catchupEtaSeconds > 0u)
-			std::snprintf(buf, sizeof(buf), "Catching up to live (%u%%) - about %u s", pct, snap.catchupEtaSeconds);
+			std::snprintf(buf, sizeof(buf), "Catching up to live (%u%%) - about %us", pct, snap.catchupEtaSeconds);
 		else
 			std::snprintf(buf, sizeof(buf), "Catching up to live (%u%%)", pct);
 		return std::string(buf);
@@ -145,6 +160,27 @@ namespace Smash4SpectateOverlay
 		if (in.catchupPillClicked)
 			return true;
 		return in.mouseLeftClicked && !in.anyImGuiWindowHovered && !in.anyPopupOpen;
+	}
+
+	bool DetectCatchupCancelEdge(CatchupCancelTracker& tracker,
+	                             bool catchingUpActive,
+	                             bool wantTextInput,
+	                             bool cancelButtonDown) noexcept
+	{
+		if (!catchingUpActive)
+		{
+			tracker = {};
+			return false;
+		}
+		if (!tracker.armed)
+		{
+			tracker.armed = true;
+			tracker.prevCancelButtonDown = cancelButtonDown;
+			return false;
+		}
+		const bool rising = cancelButtonDown && !tracker.prevCancelButtonDown;
+		tracker.prevCancelButtonDown = cancelButtonDown;
+		return !wantTextInput && rising;
 	}
 
 	bool DetectEndCountdownCancelEdge(EndCountdownCancelTracker& tracker,
@@ -220,6 +256,7 @@ namespace Smash4SpectateOverlay
 		const bool wasFocusedPrevFrame = s_prevAppFocused;
 		s_prevAppFocused = appFocused;
 		static EndCountdownCancelTracker s_countdownCancelTracker{};
+		static CatchupCancelTracker s_catchupCancelTracker{};
 
 		const auto& pal = Smash4Theme::GetPalette();
 		const float sc = std::clamp(safe.scale, 0.55f, 3.0f);
@@ -241,11 +278,11 @@ namespace Smash4SpectateOverlay
 		uiFont->Scale = savedFontScale * desiredScale;
 		ImGui::PushFont(uiFont);
 
-		const float padX = std::round(10.0f * sc);
-		const float padY = std::round(4.0f * sc);
+		const float padX = std::round(11.0f * sc);
+		const float padY = std::round(6.0f * sc);
 		const float exitBtnPadX = std::round(9.0f * sc);
-		const float exitBtnPadY = std::round(3.0f * sc);
-		const float goLivePadX = std::round(6.0f * sc);
+		const float exitBtnPadY = std::max(2.0f, std::round(2.5f * sc));
+		const float goLivePadX = std::round(8.0f * sc);
 		const float gap = std::round(8.0f * sc);
 		const float dotGap = std::round(6.0f * sc);
 		const bool hasDot = plan.showRedDot || plan.showAmberDot;
@@ -316,17 +353,22 @@ namespace Smash4SpectateOverlay
 			if (plan.clickableGoLive)
 			{
 				ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(pal.accentGold));
+				ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(54.0f / 255.0f, 48.0f / 255.0f, 34.0f / 255.0f, 0.92f));
+				ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(78.0f / 255.0f, 68.0f / 255.0f, 44.0f / 255.0f, 0.98f));
+				ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(96.0f / 255.0f, 82.0f / 255.0f, 52.0f / 255.0f, 1.0f));
+				ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(245.0f / 255.0f, 198.0f / 255.0f, 92.0f / 255.0f, 0.42f));
 				ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(goLivePadX, exitBtnPadY));
 				if (ImGui::Button(plan.badgeLabel.c_str(), ImVec2(badgeSlotW, frameH)))
 					Smash4Spectate::RequestCatchUpToLive();
 				ImGui::PopStyleVar();
-				ImGui::PopStyleColor();
+				ImGui::PopStyleColor(5);
 			}
 			else
 			{
 				const ImU32 labelCol = (snap.phase == Smash4Spectate::UiPillPhase::kBuffering ||
 				                        snap.phase == Smash4Spectate::UiPillPhase::kLoading ||
-				                        snap.phase == Smash4Spectate::UiPillPhase::kBetweenGames)
+				                        snap.phase == Smash4Spectate::UiPillPhase::kBetweenGames ||
+				                        snap.catchingUp)
 					? IM_COL32(230, 234, 242, 255)
 					: (snap.phase == Smash4Spectate::UiPillPhase::kError ? pal.accentCoral : IM_COL32(242, 244, 248, 255));
 				ImGui::AlignTextToFramePadding();
@@ -353,14 +395,19 @@ namespace Smash4SpectateOverlay
 		}
 		ImGui::End();
 
-		// Secondary upper-center monochrome floating pill (5s cancellable end countdown, 15s busy explainer,
-		// or catch-up %/ETA with clickable watch-here pill + canvas click). Zero colored accent bars.
+		// Secondary upper-center monochrome floating pill (5s cancellable end countdown,
+		// between-games hold, 15s busy explainer, or catch-up %/ETA with clickable/B-button watch-here).
+		// Zero colored accent bars.
 		const std::string countdownText = BuildEndCountdownText(snap);
-		const std::string busyText = countdownText.empty() ? BuildBusyWaitExplainerText(snap) : std::string{};
-		const std::string catchupText = (countdownText.empty() && busyText.empty()) ? BuildCatchupText(snap) : std::string{};
+		const std::string betweenText = countdownText.empty() ? BuildBetweenGamesText(snap) : std::string{};
+		const std::string busyText = (countdownText.empty() && betweenText.empty()) ? BuildBusyWaitExplainerText(snap) : std::string{};
+		const std::string catchupText = (countdownText.empty() && betweenText.empty() && busyText.empty()) ? BuildCatchupText(snap) : std::string{};
+		const char* sepGlyph = "|";
+		const float sepW = std::ceil(ImGui::CalcTextSize(sepGlyph).x);
 
 		if (!countdownText.empty())
 		{
+			s_catchupCancelTracker = {};
 			const ImGuiIO& io = ImGui::GetIO();
 			EndCountdownInputSnapshot inputSnap{};
 			if (!io.WantTextInput)
@@ -449,10 +496,10 @@ namespace Smash4SpectateOverlay
 			if (DetectEndCountdownCancelEdge(s_countdownCancelTracker, /*countdownActive=*/true, io.WantTextInput, inputSnap))
 				Smash4Spectate::CancelEndCountdown();
 
-			const char* cancelX = "X";
-			const float xBtnW = std::ceil(ImGui::CalcTextSize(cancelX).x) + 2.0f * exitBtnPadX;
+			const char* stayLabel = "Stay";
+			const float stayBtnW = std::ceil(ImGui::CalcTextSize(stayLabel).x) + 2.0f * exitBtnPadX;
 			const float msgW = std::ceil(ImGui::CalcTextSize(countdownText.c_str()).x);
-			const float centerW = 2.0f * padX + msgW + gap + xBtnW;
+			const float centerW = 2.0f * padX + msgW + gap + sepW + gap + stayBtnW;
 			const PillBounds cb = ComputeTopCenterPillBounds(safe, centerW, pillH);
 			ImGui::SetNextWindowPos(ImVec2(cb.x0, cb.y0), ImGuiCond_Always);
 			ImGui::SetNextWindowSize(ImVec2(cb.x1 - cb.x0, cb.y1 - cb.y0), ImGuiCond_Always);
@@ -462,7 +509,12 @@ namespace Smash4SpectateOverlay
 				ImGui::AlignTextToFramePadding();
 				ImGui::TextUnformatted(countdownText.c_str());
 				ImGui::SameLine(0.0f, gap);
-				if (ImGui::Button(cancelX, ImVec2(xBtnW, frameH)))
+				ImGui::AlignTextToFramePadding();
+				ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 0.28f));
+				ImGui::TextUnformatted(sepGlyph);
+				ImGui::PopStyleColor();
+				ImGui::SameLine(0.0f, gap);
+				if (ImGui::Button(stayLabel, ImVec2(stayBtnW, frameH)))
 					Smash4Spectate::CancelEndCountdown();
 			}
 			ImGui::End();
@@ -470,8 +522,26 @@ namespace Smash4SpectateOverlay
 		else
 		{
 			s_countdownCancelTracker = {};
-			if (!busyText.empty())
+			if (!betweenText.empty())
 			{
+				s_catchupCancelTracker = {};
+				const float msgW = std::ceil(ImGui::CalcTextSize(betweenText.c_str()).x);
+				const float centerW = 2.0f * padX + msgW;
+				const PillBounds cb = ComputeTopCenterPillBounds(safe, centerW, pillH);
+				ImGui::SetNextWindowPos(ImVec2(cb.x0, cb.y0), ImGuiCond_Always);
+				ImGui::SetNextWindowSize(ImVec2(cb.x1 - cb.x0, cb.y1 - cb.y0), ImGuiCond_Always);
+				if (ImGui::Begin("##4GlorySpectateBetweenGamesPill", nullptr, kFlags))
+				{
+					ImGui::AlignTextToFramePadding();
+					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(230.0f / 255.0f, 234.0f / 255.0f, 242.0f / 255.0f, 1.0f));
+					ImGui::TextUnformatted(betweenText.c_str());
+					ImGui::PopStyleColor();
+				}
+				ImGui::End();
+			}
+			else if (!busyText.empty())
+			{
+				s_catchupCancelTracker = {};
 				const float msgW = std::ceil(ImGui::CalcTextSize(busyText.c_str()).x);
 				const float centerW = 2.0f * padX + msgW;
 				const PillBounds cb = ComputeTopCenterPillBounds(safe, centerW, pillH);
@@ -488,10 +558,50 @@ namespace Smash4SpectateOverlay
 			}
 			else if (!catchupText.empty())
 			{
-				const char* clickHint = "Click to watch here";
+				const ImGuiIO& io = ImGui::GetIO();
+				bool cancelBDown =
+					(io.NavInputs[ImGuiNavInput_Cancel] > 0.5f) ||
+					ImGui::IsKeyDown(ImGuiKey_GamepadFaceRight);
+				auto& im = InputManager::instance();
+				const size_t emuCount = std::min<size_t>(InputManager::kMaxController, 8u);
+				for (size_t i = 0u; i < emuCount && !cancelBDown; ++i)
+				{
+					const auto ec = im.get_controller(i);
+					if (ec && ec->is_b_down())
+						cancelBDown = true;
+				}
+#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
+				if (!cancelBDown)
+				{
+					if (auto provBase = im.get_api_provider(InputAPI::GameCube))
+					{
+						const auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
+						for (uint32 a = 0u; a < static_cast<uint32>(GameCubeControllerProvider::kMaxAdapters) && !cancelBDown; ++a)
+						{
+							if (!prov->is_connected(a))
+								continue;
+							for (uint32 p = 0u; p < static_cast<uint32>(GameCube::kNumPorts); ++p)
+							{
+								if (!prov->device_connected(a, p))
+									continue;
+								const GameCube::PadStatus pad = prov->peek(a, p);
+								if (pad.IsConnected() && (pad.buttons & GameCube::BTN_B) != 0u)
+								{
+									cancelBDown = true;
+									break;
+								}
+							}
+						}
+					}
+				}
+#endif
+				const bool cancelByController =
+					DetectCatchupCancelEdge(s_catchupCancelTracker, /*catchingUpActive=*/true, io.WantTextInput, cancelBDown);
+
+				const char* clickHint = "Click or press B to watch here";
 				const float msgW = std::ceil(ImGui::CalcTextSize(catchupText.c_str()).x);
 				const float hintW = std::ceil(ImGui::CalcTextSize(clickHint).x);
-				const float centerW = 2.0f * padX + msgW + gap + hintW;
+				const float centerW = 2.0f * padX + msgW + gap + sepW + gap + hintW;
 				const PillBounds cb = ComputeTopCenterPillBounds(safe, centerW, pillH);
 				ImGui::SetNextWindowPos(ImVec2(cb.x0, cb.y0), ImGuiCond_Always);
 				ImGui::SetNextWindowSize(ImVec2(cb.x1 - cb.x0, cb.y1 - cb.y0), ImGuiCond_Always);
@@ -531,14 +641,20 @@ namespace Smash4SpectateOverlay
 					ImGui::AlignTextToFramePadding();
 					ImGui::TextUnformatted(catchupText.c_str());
 					ImGui::SameLine(0.0f, gap);
-					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(180.0f / 255.0f, 188.0f / 255.0f, 204.0f / 255.0f, 1.0f));
+					ImGui::AlignTextToFramePadding();
+					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 0.28f));
+					ImGui::TextUnformatted(sepGlyph);
+					ImGui::PopStyleColor();
+					ImGui::SameLine(0.0f, gap);
+					ImGui::AlignTextToFramePadding();
+					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(184.0f / 255.0f, 192.0f / 255.0f, 208.0f / 255.0f, 1.0f));
 					ImGui::TextUnformatted(clickHint);
 					ImGui::PopStyleColor();
 				}
 				ImGui::End();
 
-				// Clicking directly on the catch-up pill OR anywhere on the open game canvas (outside
-				// Exit/Chat/popups, while already focused) drops catch-up to 1x right here.
+				// Clicking directly on the catch-up pill, clicking on the open game canvas (outside
+				// Exit/Chat/popups, while already focused), or pressing B drops catch-up to 1x right here.
 				CatchupClickInputs clickIn{};
 				clickIn.catchupPillClicked = catchupPillClicked;
 				clickIn.mouseLeftClicked = ImGui::IsMouseClicked(ImGuiMouseButton_Left);
@@ -546,8 +662,12 @@ namespace Smash4SpectateOverlay
 				clickIn.anyPopupOpen = anyPopupOpen;
 				clickIn.appFocused = appFocused;
 				clickIn.appFocusedPrevFrame = wasFocusedPrevFrame;
-				if (ShouldCancelCatchupOnCanvasClick(clickIn))
+				if (cancelByController || ShouldCancelCatchupOnCanvasClick(clickIn))
 					Smash4Spectate::CancelCatchUpAndWatchHere();
+			}
+			else
+			{
+				s_catchupCancelTracker = {};
 			}
 		}
 

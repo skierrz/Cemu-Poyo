@@ -3214,13 +3214,13 @@ namespace
 			snap.endCountdownActive = cd.active;
 			snap.endCountdownAutoPlay = cd.autoPlay;
 			snap.endCountdownSecondsLeft = cd.secondsLeft;
-			CHECK(Smash4SpectateOverlay::BuildEndCountdownText(snap) == "Closing in 5 s - press any key to stay");
+			CHECK(Smash4SpectateOverlay::BuildEndCountdownText(snap) == "Stream ended - closing in 5s");
 
 			CHECK(!Smash4Spectate::AdvanceEndCountdown(cd, /*eligible=*/true, /*autoPlay=*/false, 3100u));
 			CHECK(cd.active);
 			CHECK(cd.secondsLeft == 3u);
 			snap.endCountdownSecondsLeft = cd.secondsLeft;
-			CHECK(Smash4SpectateOverlay::BuildEndCountdownText(snap) == "Closing in 3 s - press any key to stay");
+			CHECK(Smash4SpectateOverlay::BuildEndCountdownText(snap) == "Stream ended - closing in 3s");
 
 			CHECK(Smash4Spectate::AdvanceEndCountdown(cd, /*eligible=*/true, /*autoPlay=*/false, 6000u));
 			CHECK(!cd.active);
@@ -3232,7 +3232,7 @@ namespace
 			snap.endCountdownActive = ap.active;
 			snap.endCountdownAutoPlay = ap.autoPlay;
 			snap.endCountdownSecondsLeft = ap.secondsLeft;
-			CHECK(Smash4SpectateOverlay::BuildEndCountdownText(snap) == "Next game in 5 s");
+			CHECK(Smash4SpectateOverlay::BuildEndCountdownText(snap) == "Next game in 5s");
 
 			Smash4Spectate::CancelEndCountdownState(ap);
 			CHECK(!ap.active);
@@ -3295,7 +3295,7 @@ namespace
 			snap.catchupPercent = 42u;
 			snap.catchupEtaSeconds = 12u;
 			snap.catchupSlow = false;
-			CHECK(Smash4SpectateOverlay::BuildCatchupText(snap) == "Catching up to live (42%) - about 12 s");
+			CHECK(Smash4SpectateOverlay::BuildCatchupText(snap) == "Catching up to live (42%) - about 12s");
 
 			// Slow PC: 72 frames in 1000 ms = 1.2x (< 1.5x threshold) -> slow warning!
 			Smash4Spectate::CatchupProgressState slowCp{};
@@ -4289,6 +4289,169 @@ namespace
 			fs::remove_all(tmpDir, ec);
 		}
 	}
+
+	void TestSpectateBoUiBlindReviewRegressions()
+	{
+		std::cout << "[Test] Spectate BO UI blind-review regressions (LIVE pill & 60fps pacer, catch-up vs GO LIVE, between-games hold -> end-countdown, B-button cancel)\n";
+
+		// 1. P0-2: Live 60 fps + target_speed nanosecond pacer prevents VSync-off buffer drain.
+		{
+			constexpr uint64_t t0 = 1'000'000'000ull;
+			// Initial call anchors to nowNs (zero burst).
+			CHECK(Smash4Spectate::ComputeSpectatePaceDeadlineNs(0u, t0, 1.0f) == t0);
+			// 1.0x -> +16,666,667 ns.
+			const uint64_t d1x = Smash4Spectate::ComputeSpectatePaceDeadlineNs(t0, t0 + 1'000'000ull, 1.0f);
+			CHECK(d1x == t0 + 16'666'667ull);
+			// 0.98x slow nudge (when ahead < 120f) -> slower period (~17.007ms) to rebuild jitter buffer.
+			const uint64_t dSlow = Smash4Spectate::ComputeSpectatePaceDeadlineNs(t0, t0 + 1'000'000ull, 0.98f);
+			CHECK(dSlow > d1x && (dSlow - t0) >= 17'000'000ull && (dSlow - t0) <= 17'015'000ull);
+			// 1.02x fast nudge -> slightly faster period (~16.340ms).
+			const uint64_t dFast = Smash4Spectate::ComputeSpectatePaceDeadlineNs(t0, t0 + 1'000'000ull, 1.02f);
+			CHECK(dFast < d1x && (dFast - t0) >= 16'330'000ull && (dFast - t0) <= 16'350'000ull);
+			// Re-anchors cleanly after >100ms stall (never bursts).
+			CHECK(Smash4Spectate::ComputeSpectatePaceDeadlineNs(t0, t0 + 250'000'000ull, 1.0f) == t0 + 250'000'000ull);
+		}
+
+		// 2. P1-1 + P1-2 + P2-1/2: Overlay text plans & B-button catch-up cancel edge detector.
+		{
+			// Active catch-up MUST suppress "GO LIVE -Ns" in the top-right pill!
+			Smash4Spectate::OverlaySnapshot catchupSnap{};
+			catchupSnap.active = true;
+			catchupSnap.phase = Smash4Spectate::UiPillPhase::kBehindLive;
+			catchupSnap.catchingUp = true;
+			catchupSnap.userDroppedCatchUp = false;
+			catchupSnap.liveLagSeconds = 32.0f;
+			catchupSnap.catchupPercent = 11u;
+			catchupSnap.catchupEtaSeconds = 24u;
+			const auto catchupPlan = Smash4SpectateOverlay::BuildPillTextPlan(catchupSnap);
+			CHECK(!catchupPlan.clickableGoLive);
+			CHECK(catchupPlan.badgeLabel == "CATCHING UP");
+			CHECK(catchupPlan.badgeLabel.find("GO LIVE") == std::string::npos);
+			CHECK(Smash4SpectateOverlay::BuildCatchupText(catchupSnap) == "Catching up to live (11%) - about 24s");
+
+			// 1x behind-live (userDroppedCatchUp) MUST enable clickable "GO LIVE -Ns"!
+			Smash4Spectate::OverlaySnapshot behind1x = catchupSnap;
+			behind1x.catchingUp = false;
+			behind1x.userDroppedCatchUp = true;
+			const auto behindPlan = Smash4SpectateOverlay::BuildPillTextPlan(behind1x);
+			CHECK(behindPlan.clickableGoLive);
+			CHECK(behindPlan.badgeLabel == "GO LIVE -32s");
+			CHECK(Smash4SpectateOverlay::BuildCatchupText(behind1x).empty());
+
+			// Between-games hold emits upper-center between-games pill; end-countdown takes over cleanly!
+			Smash4Spectate::OverlaySnapshot betweenSnap{};
+			betweenSnap.active = true;
+			betweenSnap.phase = Smash4Spectate::UiPillPhase::kBetweenGames;
+			CHECK(Smash4SpectateOverlay::BuildBetweenGamesText(betweenSnap) == "Between games - waiting for next match...");
+			CHECK(Smash4SpectateOverlay::BuildEndCountdownText(betweenSnap).empty());
+
+			Smash4Spectate::OverlaySnapshot endSnap = betweenSnap;
+			endSnap.phase = Smash4Spectate::UiPillPhase::kEnded;
+			endSnap.endCountdownActive = true;
+			endSnap.endCountdownSecondsLeft = 5u;
+			CHECK(Smash4SpectateOverlay::BuildBetweenGamesText(endSnap).empty());
+			CHECK(Smash4SpectateOverlay::BuildEndCountdownText(endSnap) == "Stream ended - closing in 5s");
+
+			// Controller B-button rising edge cancels catch-up (held B ignored; chat text input suppressed).
+			Smash4SpectateOverlay::CatchupCancelTracker tr{};
+			CHECK(!Smash4SpectateOverlay::DetectCatchupCancelEdge(tr, true, false, /*cancelButtonDown=*/true));
+			CHECK(!Smash4SpectateOverlay::DetectCatchupCancelEdge(tr, true, false, /*cancelButtonDown=*/true));
+			CHECK(!Smash4SpectateOverlay::DetectCatchupCancelEdge(tr, true, false, /*cancelButtonDown=*/false));
+			CHECK(Smash4SpectateOverlay::DetectCatchupCancelEdge(tr, true, false, /*cancelButtonDown=*/true));
+			// Suppressed while typing in chat.
+			CHECK(!Smash4SpectateOverlay::DetectCatchupCancelEdge(tr, false, false, false));
+			CHECK(!Smash4SpectateOverlay::DetectCatchupCancelEdge(tr, true, true, false));
+			CHECK(!Smash4SpectateOverlay::DetectCatchupCancelEdge(tr, true, true, true));
+		}
+
+		// 3. End-to-end: Playing state with ahead >= 30f emits LIVE (never BUFFERING),
+		//    and frozen BetweenGames hold transitions cleanly to EndCountdown on streamOver=true!
+		{
+			const fs::path tmpDir = fs::temp_directory_path() / "cemu_spectate_bo_ui_regressions_test";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+
+			const fs::path commPath = tmpDir / "bo_comm.json";
+			const fs::path g1Path = tmpDir / "bo_game1.sm4live";
+			WriteAllBytes(g1Path, BuildSm4LiveBytes(4196250922u, 1u, 210u, /*includeEnd=*/false, 0xAABBCCDDEEFF0011ULL));
+			WriteAllText(commPath,
+				R"({"mode":"mirror","commandId":"cmd-bo","streamOver":false,"closeOnEnd":false,"queue":[{"path":"bo_game1.sm4live","cut":false}]})");
+
+			Smash4Spectate::SetTestClockMsForTest(10000u);
+			Smash4Spectate::InitWithCommPathForTest(commPath);
+			bool launched = false;
+			CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/false, &launched));
+			CHECK(launched);
+			Smash4Spectate::OnMatchSimStarted();
+
+			// Play until ahead == 59f (still >= 30f, steady playing) -> MUST emit LIVE, NEVER BUFFERING!
+			for (int i = 0; i < 151; ++i)
+				CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/true));
+			{
+				const auto ov = Smash4Spectate::GetOverlaySnapshot();
+				const uint32_t ahead = (ov.liveEdgeFrame > ov.currentFrame) ? (ov.liveEdgeFrame - ov.currentFrame) : 0u;
+				CHECK(ahead >= 30u);
+				CHECK(ov.phase == Smash4Spectate::UiPillPhase::kLive);
+				const auto plan = Smash4SpectateOverlay::BuildPillTextPlan(ov);
+				CHECK(plan.showRedDot);
+				CHECK(!plan.showAmberDot);
+				CHECK(plan.badgeLabel == "LIVE");
+			}
+
+			// Mark cut=true, streamOver=false and drain remaining frames -> BetweenGames hold!
+			WriteAllText(commPath,
+				R"({"mode":"mirror","commandId":"cmd-bo","streamOver":false,"closeOnEnd":false,"queue":[{"path":"bo_game1.sm4live","cut":true}]})");
+			for (int i = 0; i < 65; ++i)
+				CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/true));
+			{
+				const auto ov = Smash4Spectate::GetOverlaySnapshot();
+				CHECK(ov.phase == Smash4Spectate::UiPillPhase::kBetweenGames);
+				CHECK(!ov.endCountdownActive);
+				CHECK(Smash4SpectateOverlay::BuildBetweenGamesText(ov) == "Between games - waiting for next match...");
+				CHECK(Smash4SpectateOverlay::BuildEndCountdownText(ov).empty());
+			}
+
+			// While still frozen on the final frame, flip streamOver=true + closeOnEnd=true ->
+			// RunEndCountdownHoldStepForTest MUST transition cleanly from BetweenGames -> EndCountdown and repaint!
+			static std::atomic<int> s_repaints{ 0 };
+			s_repaints.store(0, std::memory_order_release);
+			Smash4Spectate::RegisterBufferingRepaintCallback([]() noexcept {
+				s_repaints.fetch_add(1, std::memory_order_relaxed);
+			});
+			std::atomic<bool> observedCountdown{ false };
+			std::thread driver([&]() {
+				std::this_thread::sleep_for(std::chrono::milliseconds(30));
+				WriteAllText(commPath,
+					R"({"mode":"mirror","commandId":"cmd-bo","streamOver":true,"closeOnEnd":true,"queue":[{"path":"bo_game1.sm4live","cut":true}]})");
+				for (int tries = 0; tries < 50; ++tries)
+				{
+					std::this_thread::sleep_for(std::chrono::milliseconds(20));
+					const auto ov = Smash4Spectate::GetOverlaySnapshot();
+					if (ov.phase == Smash4Spectate::UiPillPhase::kEnded &&
+					    ov.endCountdownActive &&
+					    ov.endCountdownSecondsLeft == 5u &&
+					    Smash4SpectateOverlay::BuildEndCountdownText(ov) == "Stream ended - closing in 5s" &&
+					    Smash4SpectateOverlay::BuildBetweenGamesText(ov).empty())
+					{
+						observedCountdown.store(true, std::memory_order_release);
+						break;
+					}
+				}
+				Smash4Spectate::RequestExitSpectate();
+			});
+			const bool froze = Smash4Spectate::RunEndCountdownHoldStepForTest(3000u);
+			driver.join();
+			Smash4Spectate::RegisterBufferingRepaintCallback(nullptr);
+			CHECK(froze);
+			CHECK(observedCountdown.load(std::memory_order_acquire));
+			CHECK(s_repaints.load(std::memory_order_acquire) >= 2);
+
+			Smash4Spectate::SetTestClockMsForTest(std::nullopt);
+			Smash4Spectate::Shutdown();
+			fs::remove_all(tmpDir, ec);
+		}
+	}
 } // namespace
 
 int main()
@@ -4309,6 +4472,7 @@ int main()
 	TestP1SameStreamGame2OfferFifoBehindGame1Drain();
 	TestEndCountdownBusyExplainerAndCatchupUx();
 	TestSpectatePolishP0P1P2Regressions();
+	TestSpectateBoUiBlindReviewRegressions();
 
 #if defined(_WIN32)
 	::WSACleanup();
