@@ -152,6 +152,7 @@ void CemuCommonInit()
 #endif
 	// read config
 	GetConfigHandle().Load();
+	GetConfig().ApplyRuntimeOnlineLanguagePin(LaunchSettings::ShouldPinOnlineConsoleLanguage());
 	if (NetworkConfig::XMLExists())
 		n_config.Load();
 	// parallelize expensive init code

@@ -153,6 +153,9 @@ namespace Smash4Online::Detail
 	uint32_t g_baseSnapshotSceneMgrThis = 0;
 	uint32_t g_baseSnapshotCssSceneThis = 0;
 	bool g_baseSnapshotCssBuiltForRoom = false;
+	std::atomic<uint64_t> g_baseSnapshotBootFrame{ 0u };
+	std::atomic<bool> g_visitedOffline3dBeforeBaseSnapshot{ false };
+	ForGloryOnline::DesyncReport::PreFrame0ForensicsView g_preFrame0Forensics{};
 	uint64_t g_cssEnteredBootFrame = 0;
 	bool g_seenCssEnterState = false;
 	bool g_pendingBaseCapture = false;

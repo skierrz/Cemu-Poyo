@@ -1,9 +1,48 @@
 #include "config/CemuConfig.h"
+#include "config/LaunchSettings.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "util/helpers/helpers.h"
 #include "config/ActiveSettings.h"
 #include "Cafe/Account/Account.h"
 
 #include <algorithm>
+
+void CemuConfig::ApplyRuntimeOnlineLanguagePin(bool pinToEnglish)
+{
+	if (!pinToEnglish)
+	{
+		console_language_online_pinned = false;
+		persisted_console_language_before_online_pin.reset();
+		return;
+	}
+	const CafeConsoleLanguage loadedLang = console_language.GetValue();
+	if (!console_language_online_pinned)
+		persisted_console_language_before_online_pin = loadedLang;
+	console_language_online_pinned = true;
+	if (loadedLang != CafeConsoleLanguage::EN)
+	{
+		cemuLog_log(LogType::Force,
+			"[Smash4Online] Pinned console_language {} -> 1 (EN) in memory for 4Glory online session (disk preference preserved)",
+			stdx::to_underlying(loadedLang));
+		console_language = CafeConsoleLanguage::EN;
+	}
+}
+
+CafeConsoleLanguage CemuConfig::ResolvePersistedConsoleLanguageForSave() const
+{
+	const uint32_t currentRaw = static_cast<uint32_t>(stdx::to_underlying(console_language.GetValue()));
+	const bool hasPersisted = persisted_console_language_before_online_pin.has_value();
+	const uint32_t persistedRaw = hasPersisted
+		? static_cast<uint32_t>(stdx::to_underlying(*persisted_console_language_before_online_pin))
+		: currentRaw;
+	const uint32_t resolvedRaw = ForGloryOnline::Hygiene::ResolvePersistedConsoleLanguageRaw(
+		currentRaw,
+		console_language_online_pinned,
+		hasPersisted,
+		persistedRaw,
+		static_cast<uint32_t>(stdx::to_underlying(CafeConsoleLanguage::EN)));
+	return static_cast<CafeConsoleLanguage>(resolvedRaw);
+}
 
 void CemuConfig::SetMLCPath(fs::path path, bool save)
 {
@@ -33,6 +72,9 @@ XMLConfigParser CemuConfig::Load(XMLConfigParser& parser)
 	disable_screensaver = parser.get("disable_screensaver", disable_screensaver);
 	play_boot_sound = parser.get("play_boot_sound", play_boot_sound);
 	console_language = parser.get("console_language", console_language.GetInitValue());
+	console_language_online_pinned = false;
+	persisted_console_language_before_online_pin.reset();
+	ApplyRuntimeOnlineLanguagePin(LaunchSettings::ShouldPinOnlineConsoleLanguage());
 
 	game_paths.clear();
 	auto game_path_parser = parser.get("GamePaths");
@@ -325,7 +367,7 @@ XMLConfigParser CemuConfig::Save(XMLConfigParser& parser)
 
 	// config.set("cpu_mode", cpu_mode.GetValue());
 	//config.set("console_region", console_region.GetValue());
-	config.set("console_language", console_language.GetValue());
+	config.set("console_language", ResolvePersistedConsoleLanguageForSave());
 
 	// game paths
 	auto game_path_parser = config.set("GamePaths");

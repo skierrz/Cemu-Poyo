@@ -1982,12 +1982,17 @@ namespace Smash4Online
 
 	void ReseedMatchPrngNow()
 	{
+		ReseedMatchPrngWithSalt(0ull);
+	}
+
+	void ReseedMatchPrngWithSalt(uint64_t salt)
+	{
 		uint64_t matchSeed = 0;
 		{
 			std::lock_guard lk(g_mtx);
 			matchSeed = g_activeSetup.matchSeed;
 		}
-		const uint64_t seed64 = (matchSeed != 0ull) ? matchSeed : 0x534D345355533330ULL;
+		const uint64_t seed64 = ComputeSaltedPreFrame0PrngSeed(matchSeed, salt);
 #if defined(ENABLE_4GLORY_PLUGIN)
 		// Shared deterministic USA v304 Master PRNG + nw::snd seeding (wiiunet/smash4/session_seed.h),
 		// bit-identical to 4glory-jit crossplay mode so CrossplayDigestV2::rng_crc matches from Frame 0.

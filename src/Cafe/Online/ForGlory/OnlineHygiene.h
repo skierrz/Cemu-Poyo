@@ -2675,4 +2675,69 @@ namespace ForGloryOnline::Hygiene
 		}
 		return changed;
 	}
+
+	// =========================================================================
+	// 12. Online Console Language Pin (In-Memory Only, Zero Disk Clobber)
+	// =========================================================================
+	// Pins Wii U console_language to English (1) in memory whenever 4Glory
+	// online, replay, or live spectate mode is active so localized stage
+	// archives (e.g. data(us_sp) / data(us_fr) on Animal Crossing stages) can
+	// never diverge against EN peers, while keeping offline launches and
+	// persisted settings.xml language preferences intact.
+	inline constexpr bool IsExplicitlyFalseEnvValue(const char* raw) noexcept
+	{
+		if (!raw || raw[0] == '\0')
+			return false;
+		if (raw[0] == '0' && raw[1] == '\0')
+			return true;
+		if ((raw[0] == 'f' || raw[0] == 'F') &&
+		    (raw[1] == 'a' || raw[1] == 'A') &&
+		    (raw[2] == 'l' || raw[2] == 'L') &&
+		    (raw[3] == 's' || raw[3] == 'S') &&
+		    (raw[4] == 'e' || raw[4] == 'E') &&
+		    raw[5] == '\0')
+			return true;
+		if ((raw[0] == 'o' || raw[0] == 'O') &&
+		    (raw[1] == 'f' || raw[1] == 'F') &&
+		    (raw[2] == 'f' || raw[2] == 'F') &&
+		    raw[3] == '\0')
+			return true;
+		return false;
+	}
+
+	inline constexpr bool IsTruthyEnvValue(const char* raw) noexcept
+	{
+		return raw != nullptr && raw[0] != '\0' && !IsExplicitlyFalseEnvValue(raw);
+	}
+
+	inline constexpr bool ShouldPinOnlineConsoleLanguageToEnglish(
+		bool isForGloryEnabled,
+		bool isReplayOrSpectate,
+		const char* envForGloryOnline,
+		const char* envForGloryMatchmaking,
+		const char* envForGloryBootToOnline) noexcept
+	{
+		if (!isForGloryEnabled)
+			return false;
+		if (isReplayOrSpectate)
+			return true;
+		if (IsExplicitlyFalseEnvValue(envForGloryOnline))
+		{
+			return IsTruthyEnvValue(envForGloryMatchmaking) ||
+			       IsTruthyEnvValue(envForGloryBootToOnline);
+		}
+		return true;
+	}
+
+	inline constexpr uint32_t ResolvePersistedConsoleLanguageRaw(
+		uint32_t currentLangRaw,
+		bool isOnlinePinned,
+		bool hasPersistedLang,
+		uint32_t persistedLangRaw,
+		uint32_t englishLangRaw = 1u) noexcept
+	{
+		if (isOnlinePinned && hasPersistedLang && currentLangRaw == englishLangRaw)
+			return persistedLangRaw;
+		return currentLangRaw;
+	}
 } // namespace ForGloryOnline::Hygiene

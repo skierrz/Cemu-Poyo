@@ -5,6 +5,7 @@
 // and structured online-events.jsonl emission.
 
 #include "Cafe/HW/Latte/Core/LatteCacheInvalidatePolicy.h"
+#include "Cafe/Online/ForGlory/DesyncReportWriter.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Online/ForGlory/TerminateDiagnostics.h"
 #include "Cafe/Online/Smash4/Smash4Addresses.h"
@@ -3848,6 +3849,157 @@ namespace
 		CHECK(!ParseGcTriggerFixStockEmulationArg("off"), "off -> false");
 		CHECK(!ParseGcTriggerFixStockEmulationArg(""), "empty -> false");
 	}
+
+	void TestSuite27_AcPreFrame0PrngWindowAndOnlineLanguagePin()
+	{
+		std::printf("[Suite 27] AC Stage 29/30 pre-Frame-0 PRNG reseed salts, BattleInfo+0x18DC guard, online console_language pin & desync forensics\n");
+
+		// 1. Verified USA v304 addresses & sig4s for XVillage/Village2 onLoadComplete & BattleInfo+0x18DC
+		CHECK(Smash4Online::Addresses::kVaXVillageOnLoadComplete == 0x025CCF84u, "XVillage::onLoadComplete VA");
+		CHECK(Smash4Online::Addresses::kVaVillage2OnLoadComplete == 0x02CDC594u, "Village2::onLoadComplete VA");
+		CHECK(Smash4Online::Addresses::kSig4XVillageOnLoadComplete[0] == 0x7C0802A6u &&
+		      Smash4Online::Addresses::kSig4XVillageOnLoadComplete[1] == 0x9421FFF0u &&
+		      Smash4Online::Addresses::kSig4XVillageOnLoadComplete[2] == 0x93C10008u &&
+		      Smash4Online::Addresses::kSig4XVillageOnLoadComplete[3] == 0x93E1000Cu,
+		      "XVillage::onLoadComplete USA v304 sig4");
+		CHECK(Smash4Online::Addresses::kSig4Village2OnLoadComplete[0] == 0x7C0802A6u &&
+		      Smash4Online::Addresses::kSig4Village2OnLoadComplete[1] == 0x9421FFE0u &&
+		      Smash4Online::Addresses::kSig4Village2OnLoadComplete[2] == 0xDBE10010u &&
+		      Smash4Online::Addresses::kSig4Village2OnLoadComplete[3] == 0x13FFFCA0u,
+		      "Village2::onLoadComplete USA v304 sig4");
+		CHECK(Smash4Online::Addresses::kVaBattleInfoToDState == 0x10472848u, "BattleInfo+0x18DC VA");
+		CHECK(Smash4Online::Addresses::kBattleInfoToDStateBytes == 8u, "BattleInfo+0x18DC span == 8");
+
+		// 2. Pre-Frame-0 salted PRNG derivation & Tick #1 / Tick #3 reseed selector
+		{
+			const uint64_t seed = 0x123456789ABCDEF0ULL;
+			CHECK(Smash4Online::ComputeSaltedPreFrame0PrngSeed(seed, 0ull) == seed, "zero salt preserves seed");
+			CHECK(Smash4Online::ComputeSaltedPreFrame0PrngSeed(0ull, 0ull) == Smash4Online::kDefaultMatchPrngSeed, "zero seed uses default");
+			const uint64_t sAc = Smash4Online::ComputeSaltedPreFrame0PrngSeed(seed, Smash4Online::kSaltAcLoadComplete);
+			const uint64_t sT1 = Smash4Online::ComputeSaltedPreFrame0PrngSeed(seed, Smash4Online::kSaltAcTick1);
+			const uint64_t sT3 = Smash4Online::ComputeSaltedPreFrame0PrngSeed(seed, Smash4Online::kSaltAcTick3);
+			CHECK(sAc != 0ull && sT1 != 0ull && sT3 != 0ull, "salted seeds non-zero");
+			CHECK(sAc != seed && sT1 != seed && sT3 != seed, "salted seeds differ from base");
+			CHECK(sAc != sT1 && sT1 != sT3 && sAc != sT3, "salted seeds pairwise distinct");
+			// Adversarial collision: matchSeed == salt -> XOR is 0, must still yield non-zero deterministic seed
+			CHECK(Smash4Online::ComputeSaltedPreFrame0PrngSeed(Smash4Online::kSaltAcLoadComplete, Smash4Online::kSaltAcLoadComplete) != 0ull,
+				"adversarial seed==salt stays non-zero");
+
+			// Stage update tick reseed selector: strictly Tick #1 (0->1) and Tick #3 (2->3, first post-6A tick)
+			CHECK(Smash4Online::SelectPreFrame0StageTickReseedSalt(true, false, true, false, 0u, 1u) == Smash4Online::kSaltAcTick1,
+				"Tick #1 (0->1) reseeds with kSaltAcTick1");
+			CHECK(Smash4Online::SelectPreFrame0StageTickReseedSalt(true, false, true, false, 1u, 2u) == 0ull,
+				"Tick #2 (1->2) does not reseed");
+			CHECK(Smash4Online::SelectPreFrame0StageTickReseedSalt(true, false, true, false, 2u, 3u) == Smash4Online::kSaltAcTick3,
+				"Tick #3 (2->3 post6A) reseeds with kSaltAcTick3");
+			for (uint32_t t = 3u; t < 12u; ++t)
+			{
+				CHECK(Smash4Online::SelectPreFrame0StageTickReseedSalt(true, false, true, false, t, t + 1u) == 0ull,
+					"Ticks #4..#12 do not reseed");
+			}
+			// Guard checks: paused, disallowed, offline/non-net, or resimulating must NEVER reseed
+			CHECK(Smash4Online::SelectPreFrame0StageTickReseedSalt(false, false, true, false, 0u, 1u) == 0ull, "disallowed tick never reseeds");
+			CHECK(Smash4Online::SelectPreFrame0StageTickReseedSalt(true, true, true, false, 0u, 1u) == 0ull, "paused tick never reseeds");
+			CHECK(Smash4Online::SelectPreFrame0StageTickReseedSalt(true, false, false, false, 0u, 1u) == 0ull, "offline tick never reseeds");
+			CHECK(Smash4Online::SelectPreFrame0StageTickReseedSalt(true, false, true, true, 0u, 1u) == 0ull, "resimulating never reseeds");
+			CHECK(Smash4Online::SelectPreFrame0StageTickReseedSalt(true, false, true, true, 2u, 3u) == 0ull, "resimulating tick #3 never reseeds");
+		}
+
+		// 3. BattleInfo+0x18DC canonicalization guard & buffer zeroing
+		{
+			CHECK(Smash4Online::ShouldCanonicalizeBattleInfoToDOnStageLoad(Smash4Online::State::LaunchingMatch, true, false),
+				"LaunchingMatch online non-resim canonicalizes BattleInfo+0x18DC");
+			CHECK(!Smash4Online::ShouldCanonicalizeBattleInfoToDOnStageLoad(Smash4Online::State::LocalCssIdle, true, false),
+				"LocalCssIdle never canonicalizes BattleInfo+0x18DC");
+			CHECK(!Smash4Online::ShouldCanonicalizeBattleInfoToDOnStageLoad(Smash4Online::State::InMatchRollback, true, false),
+				"InMatchRollback never canonicalizes BattleInfo+0x18DC");
+			CHECK(!Smash4Online::ShouldCanonicalizeBattleInfoToDOnStageLoad(Smash4Online::State::LaunchingMatch, false, false),
+				"Offline match never canonicalizes BattleInfo+0x18DC");
+			CHECK(!Smash4Online::ShouldCanonicalizeBattleInfoToDOnStageLoad(Smash4Online::State::LaunchingMatch, true, true),
+				"Resimulating never canonicalizes BattleInfo+0x18DC");
+
+			std::array<uint8_t, 8> dirty{ 0x02u, 0x01u, 0x15u, 0x3Bu, 0xAAu, 0x55u, 0x01u, 0xFFu };
+			CHECK(!Smash4Online::CanonicalizeBattleInfoToDBuffer(nullptr), "null dst rejected");
+			CHECK(Smash4Online::CanonicalizeBattleInfoToDBuffer(dirty.data()), "valid dst zeroed");
+			for (uint8_t b : dirty)
+				CHECK(b == 0u, "BattleInfo+0x18DC byte zeroed");
+		}
+
+		// 4. In-engine console_language = EN online pin & non-persisted disk preference preservation
+		{
+			CHECK(!Hygiene::ShouldPinOnlineConsoleLanguageToEnglish(false, false, "1", "1", "1"),
+				"Non-4Glory Cemu never pins console_language");
+			CHECK(Hygiene::ShouldPinOnlineConsoleLanguageToEnglish(true, false, "1", "1", "1"),
+				"4Glory online pins console_language to EN");
+			CHECK(Hygiene::ShouldPinOnlineConsoleLanguageToEnglish(true, false, nullptr, nullptr, nullptr),
+				"Direct --4glory CLI pins console_language to EN");
+			CHECK(!Hygiene::ShouldPinOnlineConsoleLanguageToEnglish(true, false, "0", "0", "0"),
+				"Explicit offline launch (FORGLORY_ONLINE=0) preserves user console_language");
+			CHECK(Hygiene::ShouldPinOnlineConsoleLanguageToEnglish(true, true, "0", "0", "0"),
+				"--replay/--spectate always pins console_language to EN even when FORGLORY_ONLINE=0");
+			CHECK(Hygiene::ShouldPinOnlineConsoleLanguageToEnglish(true, false, "0", "1", "0"),
+				"Matchmaking enabled pins console_language to EN");
+			CHECK(Hygiene::ShouldPinOnlineConsoleLanguageToEnglish(true, false, "0", "0", "1"),
+				"Boot-to-online enabled pins console_language to EN");
+
+			// Disk persistence: Spanish (5) loaded -> pinned to EN (1) -> Save() restores Spanish (5)
+			CHECK(Hygiene::ResolvePersistedConsoleLanguageRaw(1u, true, true, 5u, 1u) == 5u,
+				"Pinned EN preserves persisted ES (5) on Save()");
+			// Unpinned -> saves current value verbatim
+			CHECK(Hygiene::ResolvePersistedConsoleLanguageRaw(5u, false, true, 3u, 1u) == 5u,
+				"Unpinned saves current language verbatim");
+			// Explicit user change away from EN while pinned -> respects explicit change
+			CHECK(Hygiene::ResolvePersistedConsoleLanguageRaw(0u, true, true, 5u, 1u) == 0u,
+				"Explicit user language change away from EN is respected");
+		}
+
+		// 5. Desync sidecar preFrame0Forensics JSON serialization
+		{
+			ForGloryOnline::DesyncReport::DesyncReportPayload emptyPayload{};
+			emptyPayload.matchId = "test-empty-pf0";
+			const std::string jsonWithout = ForGloryOnline::DesyncReport::SerializeDesyncReportJson(emptyPayload);
+			CHECK(!jsonWithout.empty(), "base sidecar JSON serializes");
+			CHECK(jsonWithout.find("\"preFrame0Forensics\"") == std::string::npos,
+				"unavailable preFrame0Forensics omitted from JSON");
+
+			ForGloryOnline::DesyncReport::DesyncReportPayload pfPayload{};
+			pfPayload.matchId = "test-ac-pf0";
+			pfPayload.stageId = 29u;
+			pfPayload.preFrame0Forensics.available = true;
+			pfPayload.preFrame0Forensics.consoleLanguage = 1u;
+			pfPayload.preFrame0Forensics.consoleLanguagePinned = true;
+			pfPayload.preFrame0Forensics.baseSnapshotBootFrame = 1891u;
+			pfPayload.preFrame0Forensics.visitedOffline3dBeforeBaseSnapshot = true;
+			pfPayload.preFrame0Forensics.hasBattleInfoToD = true;
+			pfPayload.preFrame0Forensics.battleInfoToDBytes = { 0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0x06u, 0x00u, 0x00u };
+			pfPayload.preFrame0Forensics.hasStageMgrReplayFlag = true;
+			pfPayload.preFrame0Forensics.stageMgrReplayFlag = 0u;
+			pfPayload.preFrame0Forensics.hasBattleMode = true;
+			pfPayload.preFrame0Forensics.battleMode = 0u;
+			pfPayload.preFrame0Forensics.onSimStart = { true, 0u, 1u, 0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u };
+			pfPayload.preFrame0Forensics.stageOnLoadComplete = { true, 0u, 2u, 0xAAAAAAAAu, 0xBBBBBBBBu, 0xCCCCCCCCu, 0xDDDDDDDDu };
+			pfPayload.preFrame0Forensics.acStageOnLoadComplete = { true, 0u, 2u, 0x12345678u, 0x9ABCDEF0u, 0x0FEDCBA9u, 0x87654321u };
+			pfPayload.preFrame0Forensics.stageTick1Pre = { true, 1u, 5u, 0x10101010u, 0x20202020u, 0x30303030u, 0x40404040u };
+			pfPayload.preFrame0Forensics.state6A = { true, 2u, 7u, 0x50505050u, 0x60606060u, 0x70707070u, 0x80808080u };
+			pfPayload.preFrame0Forensics.stageTick3Pre = { true, 3u, 8u, 0x90909090u, 0xA0A0A0A0u, 0xB0B0B0B0u, 0xC0C0C0C0u };
+			pfPayload.preFrame0Forensics.unpausedArm = { true, 12u, 17u, 0xD0D0D0D0u, 0xE0E0E0E0u, 0xF0F0F0F0u, 0x01020304u };
+			const std::string jsonWith = ForGloryOnline::DesyncReport::SerializeDesyncReportJson(pfPayload);
+			CHECK(!jsonWith.empty() && jsonWith.size() < ForGloryOnline::DesyncReport::kMaxReportBytes,
+				"forensics sidecar JSON stays well under 60 KiB cap");
+			CHECK(jsonWith.find("\"preFrame0Forensics\":{") != std::string::npos, "preFrame0Forensics object present");
+			CHECK(jsonWith.find("\"consoleLanguage\":1") != std::string::npos, "consoleLanguage present");
+			CHECK(jsonWith.find("\"consoleLanguagePinned\":true") != std::string::npos, "consoleLanguagePinned present");
+			CHECK(jsonWith.find("\"baseSnapshotBootFrame\":1891") != std::string::npos, "baseSnapshotBootFrame present");
+			CHECK(jsonWith.find("\"visitedOffline3dBeforeBaseSnapshot\":true") != std::string::npos, "visitedOffline3dBeforeBaseSnapshot present");
+			CHECK(jsonWith.find("\"battleInfo18dc\":\"0102030405060000\"") != std::string::npos, "battleInfo18dc hex present");
+			CHECK(jsonWith.find("\"stageMgr100\":0") != std::string::npos, "stageMgr100 present");
+			CHECK(jsonWith.find("\"battleMode\":\"0x00000000\"") != std::string::npos, "battleMode present");
+			CHECK(jsonWith.find("\"acStageOnLoadComplete\":") != std::string::npos, "acStageOnLoadComplete phase present");
+			CHECK(jsonWith.find("\"stageTick1Pre\":") != std::string::npos, "stageTick1Pre phase present");
+			CHECK(jsonWith.find("\"stageTick3Pre\":") != std::string::npos, "stageTick3Pre phase present");
+			CHECK(jsonWith.find("\"unpausedArm\":") != std::string::npos, "unpausedArm phase present");
+		}
+	}
 } // namespace
 
 int main()
@@ -3878,12 +4030,13 @@ int main()
 	TestSuite24_Bug333EndBattlePausePopupCssCleanup();
 	TestSuite25_V0325PlaybackColdBootAndS4efStocks();
 	TestSuite26_Unified4xmThreeModeGcTriggerPolicy();
+	TestSuite27_AcPreFrame0PrngWindowAndOnlineLanguagePin();
 
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "zerobleed_and_4xm_regression_test FAILED (%d failures)\n", g_failures);
 		return 1;
 	}
-	std::printf("zerobleed_and_4xm_regression_test PASSED (26/26 suites)\n");
+	std::printf("zerobleed_and_4xm_regression_test PASSED (27/27 suites)\n");
 	return 0;
 }

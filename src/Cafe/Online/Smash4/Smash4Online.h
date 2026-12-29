@@ -1717,6 +1717,7 @@ namespace Smash4Online
 	std::string DescribeGameplayState();
 	std::string LookupGameplayChecksumTrace(int32_t simFrame);
 	void ReseedMatchPrngNow();
+	void ReseedMatchPrngWithSalt(uint64_t salt);
 	inline constexpr uint32_t kCanonicalMatchFrameAtUnpaused12 = 17u;
 	void CanonicalizePreFrame0MatchTimers() noexcept;
 	uint32_t CanonicalizeMiiHudBustResidualMotionsAtState6A(uint32_t battleScenePtr) noexcept;
@@ -9004,6 +9005,49 @@ namespace Smash4Online
 	inline constexpr uint32_t kCanonicalPostMiiHudBustUnpausedTicks = 10u;
 	inline constexpr uint32_t kLegacyUnpausedArmTargetTicks = 12u;
 	inline constexpr uint32_t kCanonicalBattleAppFrameAtState6A = 2u;
+	inline constexpr uint64_t kDefaultMatchPrngSeed = 0x534D345355533330ULL;
+	inline constexpr uint64_t kSaltAcLoadComplete = 0x41434C4F41443031ULL;
+	inline constexpr uint64_t kSaltAcTick1 = 0x41435449434B3031ULL;
+	inline constexpr uint64_t kSaltAcTick3 = 0x41435449434B3033ULL;
+
+	inline constexpr uint64_t ComputeSaltedPreFrame0PrngSeed(uint64_t matchSeed, uint64_t salt) noexcept
+	{
+		const uint64_t baseSeed = (matchSeed != 0ull) ? matchSeed : kDefaultMatchPrngSeed;
+		const uint64_t mixed = baseSeed ^ salt;
+		return (mixed != 0ull) ? mixed : (salt ^ kDefaultMatchPrngSeed);
+	}
+
+	inline constexpr bool ShouldCanonicalizeBattleInfoToDOnStageLoad(
+		State state, bool isOnlineOrPlaybackMatch, bool isResimulating) noexcept
+	{
+		return state == State::LaunchingMatch && isOnlineOrPlaybackMatch && !isResimulating;
+	}
+
+	inline bool CanonicalizeBattleInfoToDBuffer(uint8_t* dst8Bytes) noexcept
+	{
+		if (!dst8Bytes)
+			return false;
+		std::memset(dst8Bytes, 0, 8u);
+		return true;
+	}
+
+	inline constexpr uint64_t SelectPreFrame0StageTickReseedSalt(
+		bool allowTick,
+		bool stagePaused,
+		bool isNetOrReplay,
+		bool isResimulating,
+		uint32_t prevTicks,
+		uint32_t nextTicks) noexcept
+	{
+		if (!allowTick || stagePaused || !isNetOrReplay || isResimulating)
+			return 0ull;
+		if (prevTicks == 0u && nextTicks == 1u)
+			return kSaltAcTick1;
+		if (prevTicks == kCanonicalPreState6AStageUpdateTicks &&
+		    nextTicks == kCanonicalPreState6AStageUpdateTicks + 1u)
+			return kSaltAcTick3;
+		return 0ull;
+	}
 
 	uint32_t ComputeCanonicalBattleInitSeed(uint64_t matchSeed) noexcept;
 

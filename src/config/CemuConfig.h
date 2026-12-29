@@ -436,6 +436,11 @@ struct CemuConfig
 
 	ConfigValueBounds<CPUMode> cpu_mode{ CPUMode::Auto };
 	ConfigValueBounds<CafeConsoleLanguage> console_language{ CafeConsoleLanguage::EN };
+	std::optional<CafeConsoleLanguage> persisted_console_language_before_online_pin{};
+	bool console_language_online_pinned{ false };
+
+	void ApplyRuntimeOnlineLanguagePin(bool pinToEnglish);
+	CafeConsoleLanguage ResolvePersistedConsoleLanguageForSave() const;
 
 	// graphics
 	ConfigValue<GraphicAPI> graphic_api{ kDefaultGraphicsAPI };

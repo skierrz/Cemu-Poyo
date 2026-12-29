@@ -4,6 +4,7 @@
 // online plugin (src/Cafe/Online/Smash4/*). Not intended for external inclusion.
 
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
+#include "Cafe/Online/ForGlory/DesyncReportWriter.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Online/PeerUdpSocket.h"
 #include "Cafe/Online/Smash4/Smash4Addresses.h"
@@ -340,6 +341,9 @@ namespace Smash4Online::Detail
 	extern uint32_t g_baseSnapshotSceneMgrThis;
 	extern uint32_t g_baseSnapshotCssSceneThis;
 	extern bool g_baseSnapshotCssBuiltForRoom;
+	extern std::atomic<uint64_t> g_baseSnapshotBootFrame;
+	extern std::atomic<bool> g_visitedOffline3dBeforeBaseSnapshot;
+	extern ForGloryOnline::DesyncReport::PreFrame0ForensicsView g_preFrame0Forensics;
 	extern uint64_t g_cssEnteredBootFrame;
 	extern bool g_seenCssEnterState;
 	extern bool g_pendingBaseCapture;

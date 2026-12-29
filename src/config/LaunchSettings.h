@@ -60,6 +60,7 @@ public:
 	static std::optional<fs::path> GetLogFile() { return s_log_file; }
 	static bool HasBrawlOnlineRollbackMode();
 	static bool IsForGloryEnabled();
+	static bool ShouldPinOnlineConsoleLanguage();
 	static std::optional<fs::path> GetForGloryConfigPath() { return s_forglory_config; }
 	static std::optional<std::string> GetGcTriggerFixMode() { return s_gc_trigger_fix_mode; }
 	static bool IsGcTriggerStockEmulationRequested() { return s_gc_trigger_stock_emulation; }

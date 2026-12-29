@@ -104,6 +104,39 @@ namespace ForGloryOnline::DesyncReport
 		std::array<uint16_t, 8> slotButtons{};
 	};
 
+	struct PreFrame0PhasePrngView
+	{
+		bool recorded = false;
+		uint32_t stageTicks = 0u;
+		uint32_t matchFrame = 0u;
+		uint32_t s0a = 0u;
+		uint32_t s0b = 0u;
+		uint32_t s2a = 0u;
+		uint32_t s2b = 0u;
+	};
+
+	struct PreFrame0ForensicsView
+	{
+		bool available = false;
+		uint32_t consoleLanguage = 0u;
+		bool consoleLanguagePinned = false;
+		uint64_t baseSnapshotBootFrame = 0u;
+		bool visitedOffline3dBeforeBaseSnapshot = false;
+		bool hasBattleInfoToD = false;
+		std::array<uint8_t, 8> battleInfoToDBytes{};
+		bool hasStageMgrReplayFlag = false;
+		uint8_t stageMgrReplayFlag = 0u;
+		bool hasBattleMode = false;
+		uint32_t battleMode = 0u;
+		PreFrame0PhasePrngView onSimStart{};
+		PreFrame0PhasePrngView stageOnLoadComplete{};
+		PreFrame0PhasePrngView acStageOnLoadComplete{};
+		PreFrame0PhasePrngView stageTick1Pre{};
+		PreFrame0PhasePrngView state6A{};
+		PreFrame0PhasePrngView stageTick3Pre{};
+		PreFrame0PhasePrngView unpausedArm{};
+	};
+
 	struct DesyncReportPayload
 	{
 		std::string cemuBuild;
@@ -127,6 +160,7 @@ namespace ForGloryOnline::DesyncReport
 
 		std::vector<PlayerSidecarView> players;
 		RollbackStatsView rollbackStats{};
+		PreFrame0ForensicsView preFrame0Forensics{};
 		std::vector<RecentInputFrameView> recentInputs;
 	};
 
@@ -380,6 +414,77 @@ namespace ForGloryOnline::DesyncReport
 			out.push_back('}');
 		}
 
+		inline std::string HexBytes8(const std::array<uint8_t, 8>& b)
+		{
+			char buf[24]{};
+			std::snprintf(buf, sizeof(buf), "%02x%02x%02x%02x%02x%02x%02x%02x",
+				static_cast<unsigned>(b[0]), static_cast<unsigned>(b[1]),
+				static_cast<unsigned>(b[2]), static_cast<unsigned>(b[3]),
+				static_cast<unsigned>(b[4]), static_cast<unsigned>(b[5]),
+				static_cast<unsigned>(b[6]), static_cast<unsigned>(b[7]));
+			return std::string(buf);
+		}
+
+		inline void AppendPreFrame0Phase(std::string& out, const char* key, const PreFrame0PhasePrngView& ph, bool& firstPhase)
+		{
+			if (!ph.recorded)
+				return;
+			if (!firstPhase)
+				out.push_back(',');
+			firstPhase = false;
+			AppendJsonString(out, key);
+			out.append(":{\"stageTicks\":");
+			out.append(std::to_string(ph.stageTicks));
+			out.append(",\"mf\":");
+			out.append(std::to_string(ph.matchFrame));
+			out.append(",\"s0\":");
+			char sbuf[24]{};
+			std::snprintf(sbuf, sizeof(sbuf), "%08x:%08x", ph.s0a, ph.s0b);
+			AppendJsonString(out, sbuf);
+			out.append(",\"s2\":");
+			std::snprintf(sbuf, sizeof(sbuf), "%08x:%08x", ph.s2a, ph.s2b);
+			AppendJsonString(out, sbuf);
+			out.push_back('}');
+		}
+
+		inline void AppendPreFrame0Forensics(std::string& out, const PreFrame0ForensicsView& pf)
+		{
+			out.append(",\"preFrame0Forensics\":{");
+			out.append("\"consoleLanguage\":");
+			out.append(std::to_string(pf.consoleLanguage));
+			out.append(",\"consoleLanguagePinned\":");
+			out.append(pf.consoleLanguagePinned ? "true" : "false");
+			out.append(",\"baseSnapshotBootFrame\":");
+			out.append(std::to_string(pf.baseSnapshotBootFrame));
+			out.append(",\"visitedOffline3dBeforeBaseSnapshot\":");
+			out.append(pf.visitedOffline3dBeforeBaseSnapshot ? "true" : "false");
+			out.append(",\"battleInfo18dc\":");
+			if (pf.hasBattleInfoToD)
+				AppendJsonString(out, HexBytes8(pf.battleInfoToDBytes));
+			else
+				out.append("null");
+			out.append(",\"stageMgr100\":");
+			if (pf.hasStageMgrReplayFlag)
+				out.append(std::to_string(static_cast<unsigned>(pf.stageMgrReplayFlag)));
+			else
+				out.append("null");
+			out.append(",\"battleMode\":");
+			if (pf.hasBattleMode)
+				AppendJsonString(out, HexU32(pf.battleMode));
+			else
+				out.append("null");
+			out.append(",\"phases\":{");
+			bool firstPhase = true;
+			AppendPreFrame0Phase(out, "onSimStart", pf.onSimStart, firstPhase);
+			AppendPreFrame0Phase(out, "stageOnLoadComplete", pf.stageOnLoadComplete, firstPhase);
+			AppendPreFrame0Phase(out, "acStageOnLoadComplete", pf.acStageOnLoadComplete, firstPhase);
+			AppendPreFrame0Phase(out, "stageTick1Pre", pf.stageTick1Pre, firstPhase);
+			AppendPreFrame0Phase(out, "state6A", pf.state6A, firstPhase);
+			AppendPreFrame0Phase(out, "stageTick3Pre", pf.stageTick3Pre, firstPhase);
+			AppendPreFrame0Phase(out, "unpausedArm", pf.unpausedArm, firstPhase);
+			out.append("}}");
+		}
+
 		inline std::string SerializeWithInputLimit(const DesyncReportPayload& payload,
 		                                           size_t maxRecentInputs,
 		                                           size_t maxScalarLen)
@@ -544,6 +649,9 @@ namespace ForGloryOnline::DesyncReport
 			out.append(",\"framesPlayed\":");
 			out.append(std::to_string(std::min<uint64_t>(rs.framesPlayed, 10000000u)));
 			out.push_back('}');
+
+			if (payload.preFrame0Forensics.available)
+				AppendPreFrame0Forensics(out, payload.preFrame0Forensics);
 
 			out.append(",\"recentInputs\":[");
 			const size_t totalInputs = payload.recentInputs.size();

@@ -1,4 +1,5 @@
 #include "LaunchSettings.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 
 #include "util/helpers/helpers.h"
 #include "Cafe/Account/Account.h"
@@ -593,6 +594,16 @@ bool LaunchSettings::IsForGloryEnabled()
 	if (envMode && envMode[0] && envMode[0] != '0')
 		return true;
 	return false;
+}
+
+bool LaunchSettings::ShouldPinOnlineConsoleLanguage()
+{
+	return ForGloryOnline::Hygiene::ShouldPinOnlineConsoleLanguageToEnglish(
+		IsForGloryEnabled(),
+		s_replay_file.has_value() || s_spectate_file.has_value(),
+		std::getenv("FORGLORY_ONLINE"),
+		std::getenv("FORGLORY_MATCHMAKING"),
+		std::getenv("FORGLORY_BOOT_TO_ONLINE"));
 }
 
 bool LaunchSettings::IsReplayRecordingEnabled()

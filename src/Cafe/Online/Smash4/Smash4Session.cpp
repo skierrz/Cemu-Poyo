@@ -18,6 +18,7 @@
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "Cafe/Rollback/RollbackNet.h"
 #include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
+#include "config/CemuConfig.h"
 #include "config/LaunchSettings.h"
 #include "input/InputManager.h"
 #include "input/api/Controller.h"
@@ -244,6 +245,7 @@ namespace Smash4Online::Detail
 			uint32_t digestMaskNow = 0u;
 			bool alreadyWritten = false;
 			bool alreadyHasRemote = false;
+			ForGloryOnline::DesyncReport::PreFrame0ForensicsView preFrame0ForensicsSnap{};
 			ForGloryOnline::DesyncReport::DesyncReportPayload payload{};
 			{
 				std::lock_guard lk(g_mtx);
@@ -254,6 +256,7 @@ namespace Smash4Online::Detail
 				alreadyHasRemote = g_desyncTrack.sidecarHasRemoteDigest;
 				if (alreadyWritten)
 					payload = g_desyncTrack.cachedSidecar;
+				preFrame0ForensicsSnap = g_preFrame0Forensics;
 				baseMatchId = g_activeHandover.matchId;
 				gameNum = std::max<uint32_t>(1u, g_activeGameNumber);
 				matchSeed = g_activeSetup.matchSeed;
@@ -423,6 +426,20 @@ namespace Smash4Online::Detail
 				payload.rollbackStats.route = ForGloryOnline::CoreBackend::NormalizeMatchTelemetryRoute(netHud.route);
 				payload.rollbackStats.switchedToDirect = netHud.switchedToDirect;
 				payload.rollbackStats.framesPlayed = (netHud.framesPlayed > 0u) ? netHud.framesPlayed : netHud.simFrame;
+
+				// Always attach pre-Frame-0 PRNG & boot forensics so any future RNG desync
+				// captures console language, BaseSnapshot bootFrame, offline-3D history,
+				// BattleInfo+0x18DC, StageManager+0x100, BattleMode, and PRE-reseed PRNG states.
+				preFrame0ForensicsSnap.available = true;
+				preFrame0ForensicsSnap.consoleLanguage =
+					static_cast<uint32_t>(GetConfig().console_language.GetValue());
+				preFrame0ForensicsSnap.consoleLanguagePinned =
+					GetConfig().console_language_online_pinned;
+				preFrame0ForensicsSnap.baseSnapshotBootFrame =
+					g_baseSnapshotBootFrame.load(std::memory_order_acquire);
+				preFrame0ForensicsSnap.visitedOffline3dBeforeBaseSnapshot =
+					g_visitedOffline3dBeforeBaseSnapshot.load(std::memory_order_acquire);
+				payload.preFrame0Forensics = preFrame0ForensicsSnap;
 
 				if (hasSnap && !snap.recentInputs.empty())
 				{
@@ -3960,12 +3977,15 @@ namespace Smash4Online
 						if (GetMatchLifecyclePhase() == MatchLifecyclePhase::Booting)
 							TransitionPhaseLocked(MatchLifecyclePhase::CssInteractive);
 					}
-					cemuLog_log(LogType::Force, "[Smash4Online] BaseSnapshot captured at bootFrame={} (scene={}, state={}, seq=0x{:08x}, mgr=0x{:08x}, css=0x{:08x}, portraitState={}) - ready",
+					g_baseSnapshotBootFrame.store(bootFrame, std::memory_order_release);
+					const bool visitedOff3d = g_visitedOffline3dBeforeBaseSnapshot.load(std::memory_order_acquire);
+					cemuLog_log(LogType::Force, "[Smash4Online] BaseSnapshot captured at bootFrame={} (scene={}, state={}, seq=0x{:08x}, mgr=0x{:08x}, css=0x{:08x}, portraitState={}, visitedOffline3d={}) - ready",
 						bootFrame, GetCurrentSceneName(), StateToString(g_state.load(std::memory_order_acquire)),
-						g_baseSnapshotSeqSceneThis, g_baseSnapshotSceneMgrThis, g_baseSnapshotCssSceneThis, portraitTopState);
+						g_baseSnapshotSeqSceneThis, g_baseSnapshotSceneMgrThis, g_baseSnapshotCssSceneThis, portraitTopState, visitedOff3d ? 1 : 0);
 					{
 						const std::string fields =
-							std::string("{\"portrait_state\":") + std::to_string(portraitTopState) + "}";
+							std::string("{\"portrait_state\":") + std::to_string(portraitTopState) +
+							",\"visited_offline_3d\":" + (visitedOff3d ? "true" : "false") + "}";
 						ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(
 							"base_snapshot_capture",
 							bootFrame,
@@ -7169,9 +7189,12 @@ namespace Smash4Online
 		{
 			std::lock_guard lk(g_mtx);
 			g_desyncTrack.ResetAll();
+			g_preFrame0Forensics = {};
 			g_persistentTagOverlay.Reset();
 			g_tagPersistenceSync.Reset();
 		}
+		g_baseSnapshotBootFrame.store(0u, std::memory_order_release);
+		g_visitedOffline3dBeforeBaseSnapshot.store(false, std::memory_order_release);
 		g_inMeleeScene.store(false, std::memory_order_release);
 		g_activeMatchPauseEnabled.store(false, std::memory_order_release);
 		ResetLocalOnlinePadBinding();
