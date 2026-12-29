@@ -16221,6 +16221,88 @@ namespace
 			ForGloryOnline::CoreBackend::StageSetupEnd();
 		}
 
+		// ---- 6. Full permutation matrix (2P/3P/4P/5P-8P, modes/queues, Vanilla/4xM/custom, GC HPAD/Mapped) ----
+		{
+			// 6a. Handicap policy across all modes: Ranked/Unranked/Twos locked at 0%; Direct/Room allow 0-300%.
+			for (auto queueMode : { BrawlOnlineCore::SearchMode::Ranked,
+			                        BrawlOnlineCore::SearchMode::Unranked,
+			                        BrawlOnlineCore::SearchMode::Twos })
+			{
+				const auto lockedPol = Smash4Online::ResolveEffectiveHandicapPolicy(
+					queueMode, /*inRoom=*/false, /*modOrRulesetEnabled=*/true, /*requestedMaxPct=*/300u);
+				BFG_CHECK(lockedPol.handicapMode == 0u && lockedPol.maxHandicapPct == 0u);
+			}
+			const auto directPol = Smash4Online::ResolveEffectiveHandicapPolicy(
+				BrawlOnlineCore::SearchMode::Direct, /*inRoom=*/false, /*modOrRulesetEnabled=*/true, 300u);
+			BFG_CHECK(directPol.handicapMode == 2u && directPol.maxHandicapPct == 300u);
+			const auto roomPol = Smash4Online::ResolveEffectiveHandicapPolicy(
+				BrawlOnlineCore::SearchMode::Teams, /*inRoom=*/true, /*modOrRulesetEnabled=*/true, 300u);
+			BFG_CHECK(roomPol.handicapMode == 2u && roomPol.maxHandicapPct == 300u);
+			const auto vanillaRoomPol = Smash4Online::ResolveEffectiveHandicapPolicy(
+				BrawlOnlineCore::SearchMode::Teams, /*inRoom=*/true, /*modOrRulesetEnabled=*/false, 300u);
+			BFG_CHECK(vanillaRoomPol.handicapMode == 0u && vanillaRoomPol.maxHandicapPct == 0u);
+
+			// 6b. 2P-8P duplicate costume resolution across FFA & Teams + mod-expanded costumes (0..254).
+			for (int nPlayers : { 2, 3, 4, 6, 8 })
+			{
+				Smash4Online::MatchSetup s{};
+				s.teamBattle = (nPlayers == 4 || nPlayers == 8);
+				for (int i = 0; i < nPlayers; ++i)
+				{
+					s.players[i].active = true;
+					s.players[i].fighterId = 15u; // Captain Falcon mirror across all slots
+					s.players[i].costumeId = 0u;
+					s.players[i].teamId = s.teamBattle ? static_cast<uint8_t>(i & 1) : 0u;
+				}
+				Smash4Online::ResolveMatchSetupColorClashes(s, [](uint8_t) noexcept -> uint8_t { return 8u; });
+				uint32_t seenMask = 0u;
+				for (int i = 0; i < nPlayers; ++i)
+				{
+					BFG_CHECK(s.players[i].costumeId < 8u);
+					const uint32_t bit = 1u << s.players[i].costumeId;
+					BFG_CHECK((seenMask & bit) == 0u);
+					seenMask |= bit;
+				}
+			}
+
+			// 6c. 2v2 Teams win-side resolution across both {0,1} vs {2,3} and interleaved {0,2} vs {1,3}.
+			BFG_CHECK(Smash4Online::ResolveRoomMatchResultWinSide(true, 0u, 0u, 0u, false, 1u) == 0u);
+			BFG_CHECK(Smash4Online::ResolveRoomMatchResultWinSide(true, 1u, 0u, 0u, false, 1u) == 0u);
+			BFG_CHECK(Smash4Online::ResolveRoomMatchResultWinSide(true, 2u, 1u, 0u, false, 1u) == 1u);
+			BFG_CHECK(Smash4Online::ResolveRoomMatchResultWinSide(true, 3u, 1u, 0u, false, 1u) == 1u);
+			BFG_CHECK(Smash4Online::ResolveRoomMatchResultWinSide(false, 0u, 0u, 0u, false, 1u) == 0u);
+			BFG_CHECK(Smash4Online::ResolveRoomMatchResultWinSide(false, 1u, 0u, 0u, false, 1u) == 1u);
+
+			// 6d. 2P-8P S4SK determinism across mixed GC HPAD + Mapped controller masks and distinct mod manifests.
+			Smash4Online::MatchSetup s8{};
+			s8.stageId = 1u;
+			s8.stockCount = 4u;
+			s8.timeMinutes = 8u;
+			s8.teamBattle = true;
+			s8.teamAttack = true;
+			s8.matchSeed = 0xCAFEBABE12345678ULL;
+			for (int i = 0; i < 8; ++i)
+			{
+				s8.players[i].active = true;
+				s8.players[i].fighterId = static_cast<uint8_t>(4 + i);
+				s8.players[i].costumeId = static_cast<uint8_t>(i);
+				s8.players[i].teamId = static_cast<uint8_t>(i / 4);
+				s8.players[i].padSlot = static_cast<int8_t>(9 + i); // canonical HPAD ports 0..7
+			}
+			const auto& vanHash = smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256;
+			std::array<uint8_t, 32> customModHash = vanHash;
+			customModHash[0] ^= 0x5Au;
+			const Smash4Online::EffectiveHandicapPolicy noHc{ 0u, 0u };
+			const uint64_t kMixedGc = Smash4Online::ComputeMatchSetupKeyPure(
+				s8, /*gcSlotMask=*/0xA5u, vanHash, 1u, 10u, 0u, false, true, false, noHc);
+			const uint64_t kAllGc = Smash4Online::ComputeMatchSetupKeyPure(
+				s8, /*gcSlotMask=*/0xFFu, vanHash, 1u, 10u, 0u, false, true, false, noHc);
+			const uint64_t kCustomMod = Smash4Online::ComputeMatchSetupKeyPure(
+				s8, /*gcSlotMask=*/0xA5u, customModHash, 1u, 10u, 0u, false, true, false, noHc);
+			BFG_CHECK(kMixedGc != kAllGc);
+			BFG_CHECK(kMixedGc != kCustomMod);
+		}
+
 		std::printf("  [PASS] Suite 68: Doubles & 4P Room Hardening (S4RM/S4MS/S4MP/S4SK, S4SS Liveness, 2v2 SSS, Auto-Delay)\n");
 	}
 } // namespace

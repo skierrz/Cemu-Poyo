@@ -214,7 +214,8 @@ namespace ForGloryOnline
 	                                      int fixedFrames,
 	                                      float rttMs,
 	                                      float jitterMs,
-	                                      int mmDefaultDelay) noexcept
+	                                      int mmDefaultDelay,
+	                                      int numPlayers = 2) noexcept
 	{
 		if (mode == DelayMode::Fixed)
 			return std::clamp<int>(fixedFrames, kMinInputDelayFrames, kMaxInputDelayFrames);
@@ -227,28 +228,37 @@ namespace ForGloryOnline
 			: 0.0f;
 		const float effRttMs = rttMs + 2.0f * safeJitter;
 
+		int delay = 2;
 		switch (profile)
 		{
 		case AutoDelayProfile::Aggressive:
-			if (effRttMs <= 65.0f)  return 1;
-			if (effRttMs <= 115.0f) return 2;
-			if (effRttMs <= 160.0f) return 3;
-			return 4;
+			if (effRttMs <= 65.0f)       delay = 1;
+			else if (effRttMs <= 115.0f) delay = 2;
+			else if (effRttMs <= 160.0f) delay = 3;
+			else                         delay = 4;
+			if (numPlayers >= 3 && delay == 1 && effRttMs >= 45.0f)
+				delay = 2;
+			return delay;
 		case AutoDelayProfile::Smooth:
-			if (effRttMs <= 35.0f)  return 1;
-			if (effRttMs <= 75.0f)  return 2;
-			if (effRttMs <= 115.0f) return 3;
-			if (effRttMs <= 155.0f) return 4;
-			if (effRttMs <= 200.0f) return 5;
+			if (effRttMs <= 35.0f)       return 1;
+			if (effRttMs <= 75.0f)       return 2;
+			if (effRttMs <= 115.0f)      return 3;
+			if (effRttMs <= 155.0f)      return 4;
+			if (effRttMs <= 200.0f)      return 5;
 			return 6;
 		case AutoDelayProfile::Normal:
 		default:
-			if (effRttMs < 50.0f)   return 1;
-			if (effRttMs <= 100.0f) return 2;
-			if (effRttMs <= 140.0f) return 3;
-			if (effRttMs <= 180.0f) return 4;
-			if (effRttMs <= 230.0f) return 5;
-			return 6;
+			if (effRttMs < 50.0f)        delay = 1;
+			else if (effRttMs <= 100.0f) delay = 2;
+			else if (effRttMs <= 140.0f) delay = 3;
+			else if (effRttMs <= 180.0f) delay = 4;
+			else if (effRttMs <= 230.0f) delay = 5;
+			else                         delay = 6;
+			// 3P/4P WAN meshes amplify asymmetric 1f vs 2f rollback thrashing (3 simultaneous
+			// peer links); keep true <35ms LAN at 1f while stepping >=35ms multi-peer WAN to 2f.
+			if (numPlayers >= 3 && delay == 1 && effRttMs >= 35.0f)
+				delay = 2;
+			return delay;
 		}
 	}
 
@@ -279,6 +289,7 @@ namespace ForGloryOnline
 		static constexpr float kProbeRttFloorRatio = 0.92f;
 		static constexpr float kMatchJitterDecayFactor = 0.65f;
 		static constexpr float kMaxRetainedJitterMs = 40.0f;
+		static constexpr float kMaxProbeJitterMs = 20.0f;
 		static constexpr float kSteadyJitterEwmaAlpha = 0.15f;
 		static constexpr float kSteadyJitterSampleClampMs = 45.0f;
 		static constexpr int32_t kMinHealthyFramesForQualityRecord = 300; // 5s at 60 fps
@@ -372,9 +383,11 @@ namespace ForGloryOnline
 			return true;
 		}
 
-		// Called on short pre-match probes (2-3 samples before Frame 0): NEVER erases or
-		// decays retained jitter/RTT! Only raises retainedJitterMs (bounded) on an active spike
-		// and resets ewmaRttMs on a genuine >= 25% route upgrade (e.g. relay -> direct P2P).
+		// Called on short pre-match probes (2-5 samples before Frame 0): NEVER erases or
+		// decays retained jitter/RTT! Caps short probe jitter at kMaxProbeJitterMs (20ms) so
+		// BattleScene-load CPU/shader stutter (#309) cannot launch a clean direct link at 5f
+		// or poison retainedJitterMs to 40ms across rematches, while sustained match jitter
+		// observed via ObserveMatch still retains up to kMaxRetainedJitterMs (40ms).
 		PeerLinkQualityEstimate ObserveProbe(float probeRttMs, float probeJitterMs) noexcept
 		{
 			const float r = SanitizeRtt(probeRttMs);
@@ -385,11 +398,11 @@ namespace ForGloryOnline
 				if (!(ewmaRttMs > 0.0f) || r <= ewmaRttMs * kRouteUpgradeDropRatio)
 					ewmaRttMs = r;
 			}
-			const float cappedProbeJit = std::min(j, kMaxRetainedJitterMs);
-			if (cappedProbeJit > retainedJitterMs)
-				retainedJitterMs = cappedProbeJit;
+			const float effProbeJit = std::min(j, kMaxProbeJitterMs);
+			if (effProbeJit > retainedJitterMs)
+				retainedJitterMs = effProbeJit;
 
-			return ResolveEffective(r, j);
+			return ResolveEffective(r, effProbeJit);
 		}
 
 		// Pure read-only conservative combiner for auto-delay selection.

@@ -394,7 +394,7 @@ namespace ForGloryOnline::CoreBackend
 			const auto est = ResolvePeerQualityLocked(m_lastMeasuredPeerRttMs, m_lastMeasuredPeerJitterMs);
 			m_cfg.localDelay = ComputeEffectiveLocalDelay(
 				m_delayPolicy.mode, m_delayPolicy.profile, m_delayPolicy.fixedFrames,
-				est.effectiveRttMs, est.effectiveJitterMs, m_lastMmDefaultDelay);
+				est.effectiveRttMs, est.effectiveJitterMs, m_lastMmDefaultDelay, m_cfg.numPlayers);
 			(void)m_adapter.UpdateLocalDelayBeforeStart(m_cfg.localDelay);
 		}
 
@@ -531,7 +531,7 @@ namespace ForGloryOnline::CoreBackend
 			{
 				m_cfg.localDelay = ComputeEffectiveLocalDelay(
 					m_delayPolicy.mode, m_delayPolicy.profile, m_delayPolicy.fixedFrames,
-					seeded.effectiveRttMs, seeded.effectiveJitterMs, m_lastMmDefaultDelay);
+					seeded.effectiveRttMs, seeded.effectiveJitterMs, m_lastMmDefaultDelay, m_cfg.numPlayers);
 			}
 
 			const smash4_online::MatchAssignment* matchingAssignment =
@@ -1161,12 +1161,44 @@ namespace ForGloryOnline::CoreBackend
 				{
 					(void)m_portReservation->ReleaseForBind();
 				}
+				auto resolveConfigRelayPolicy = [](const Rollback::WiiuNetConfig& cfg, uint64_t nowS) noexcept {
+					const bool hasRelayEp =
+						(!cfg.relayHost.empty() && cfg.relayPort != 0u) || !cfg.backupRelays.empty();
+					bool hasAnyDirect = false;
+					if (!cfg.relayOnly)
+					{
+						for (const auto& t : cfg.relayPeerTargets)
+						{
+							if (t.slot == cfg.localSlot)
+								continue;
+							if ((!t.external_host.empty() && t.external_port != 0u) ||
+							    (!t.lan_host.empty() && t.lan_port != 0u) ||
+							    (!t.ipv6_host.empty() && t.ipv6_port != 0u))
+							{
+								hasAnyDirect = true;
+								break;
+							}
+						}
+						if (!hasAnyDirect)
+						{
+							for (const auto& ep : cfg.peers)
+							{
+								if (ep.slot != cfg.localSlot && !ep.host.empty() && ep.port != 0u)
+								{
+									hasAnyDirect = true;
+									break;
+								}
+							}
+						}
+					}
+					return ResolveEffectivePreMatchRelayPolicy(
+						cfg.relayOnly, hasAnyDirect, hasRelayEp, cfg.relayExpiryS, nowS);
+				};
 				if (!m_cfg.relayOnly)
 				{
 					const uint32_t expectedMatchId = m_cfg.relayRoomId ? m_cfg.relayRoomId : m_cfg.sessionId;
-					const bool hasRelayEp = (!m_cfg.relayHost.empty() && m_cfg.relayPort != 0u);
 					const wiiunet::RelayPolicy expectedPol =
-						hasRelayEp ? wiiunet::RelayPolicy::kAuto : wiiunet::RelayPolicy::kDirectOnly;
+						resolveConfigRelayPolicy(m_cfg, WallEpochNowSeconds());
 					if (!HasPersistentPreMatchRelayForSession(
 					        expectedMatchId, m_cfg.localSlot, m_cfg.numPlayers, expectedPol))
 					{
@@ -1661,7 +1693,7 @@ namespace ForGloryOnline::CoreBackend
 				{
 					m_cfg.localDelay = ComputeEffectiveLocalDelay(
 						m_delayPolicy.mode, m_delayPolicy.profile, m_delayPolicy.fixedFrames,
-						est.effectiveRttMs, est.effectiveJitterMs, m_lastMmDefaultDelay);
+						est.effectiveRttMs, est.effectiveJitterMs, m_lastMmDefaultDelay, m_cfg.numPlayers);
 				}
 				(void)m_adapter.UpdateLocalDelayBeforeStart(m_cfg.localDelay);
 				m_autoDelayAppliedForMatch = (est.effectiveRttMs > 0.0f);
@@ -1911,7 +1943,7 @@ namespace ForGloryOnline::CoreBackend
 						const auto est = ObservePeerProbeLocked(liveRtt, liveJitter);
 						const int nextDelay = ComputeEffectiveLocalDelay(
 							DelayMode::Auto, m_delayPolicy.profile, m_delayPolicy.fixedFrames,
-							est.effectiveRttMs, est.effectiveJitterMs, m_lastMmDefaultDelay);
+							est.effectiveRttMs, est.effectiveJitterMs, m_lastMmDefaultDelay, m_cfg.numPlayers);
 						m_autoDelayAppliedForMatch = true;
 						if (nextDelay != m_cfg.localDelay && m_adapter.UpdateLocalDelayBeforeStart(nextDelay))
 							m_cfg.localDelay = nextDelay;
@@ -2705,7 +2737,7 @@ namespace ForGloryOnline::CoreBackend
 				return;
 			const int nextDelay = ComputeEffectiveLocalDelay(
 				DelayMode::Auto, m_delayPolicy.profile, m_delayPolicy.fixedFrames,
-				rttMs, jitterMs, m_lastMmDefaultDelay);
+				rttMs, jitterMs, m_lastMmDefaultDelay, m_cfg.numPlayers);
 			if (m_adapter.UpdateLocalDelayBeforeStart(nextDelay))
 			{
 				m_cfg.localDelay = nextDelay;

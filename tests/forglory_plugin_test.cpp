@@ -772,6 +772,30 @@ int main()
 			ForGloryOnline::PeerLinkQualityState capped{};
 			capped.ObserveMatch(90.0f, 132.2f, 132.2f);
 			FG_CHECK(capped.retainedJitterMs <= ForGloryOnline::PeerLinkQualityState::kMaxRetainedJitterMs + 0.01f);
+
+			// #309 L1735 regression: short 5-pong pre-match probe during BattleScene load stutter
+			// (e.g. 56.2ms jitter on a 65ms direct 4P link) MUST be capped at <= 20ms so it neither
+			// launches at 4-5f nor poisons retainedJitterMs to 40ms for subsequent games.
+			ForGloryOnline::PeerLinkQualityState loadSpike{};
+			const auto spikeEst = loadSpike.ObserveProbe(65.0f, 56.2f);
+			FG_CHECK(spikeEst.effectiveJitterMs <= 20.01f);
+			FG_CHECK(spikeEst.retainedJitterMs <= 20.01f);
+			FG_CHECK(ComputeEffectiveLocalDelay(
+				DelayMode::Auto, AutoDelayProfile::Normal, 2,
+				spikeEst.effectiveRttMs, spikeEst.effectiveJitterMs, 1) <= 3);
+			// Sustained real match jitter via ObserveMatch STILL retains up to kMaxRetainedJitterMs (40ms).
+			loadSpike.ObserveMatch(65.0f, 35.0f, 35.0f);
+			FG_CHECK(loadSpike.retainedJitterMs >= 34.9f);
+
+			// 3P/4P WAN auto-delay guard (prevents asymmetric 1f thrashing on 44-49ms 4P WAN links
+			// while keeping true <35ms 4P LAN at 1f and preserving 2P curves identically).
+			FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 44.0f, 1.5f, 1, 2) == 1);
+			FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 44.0f, 1.5f, 1, 3) == 2);
+			FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 44.0f, 1.5f, 1, 4) == 2);
+			FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 20.0f, 1.5f, 1, 4) == 1);
+			FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 40.0f, 1.0f, 1, 4) == 1);
+			FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 46.0f, 1.0f, 1, 4) == 2);
+			FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Fixed, AutoDelayProfile::Normal, 1, 44.0f, 1.5f, 1, 4) == 1);
 		}
 
 		// Smooth curve: <=35 -> 1f, <=75 -> 2f, <=115 -> 3f, <=155 -> 4f, <=200 -> 5f, >200 -> 6f.
