@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace Smash4Persistence
@@ -67,6 +68,11 @@ namespace Smash4Persistence
             lastSavedUid.clear();
         }
     };
+
+    // Sanitizes a Smash 4 nametag in lockstep with libs/smash4_online and Electron
+    // css_persistence.ts cleanTagText (strict UTF-8 BMP, strips controls/BiDi/BOM/surrogates/non-BMP,
+    // trims leading/trailing ASCII spaces, caps at 10 BMP code units).
+    std::string SanitizeTagUtf8(std::string_view raw);
 
     // Stored under <onlineDir>/<uid_or_local>/css-picks.json
     bool LoadCssPick(const std::string& onlineDir, const std::string& uid, SavedCssPick& out);

@@ -516,12 +516,24 @@ namespace Smash4Online::Detail
 		std::optional<std::string> bootInitialTag;
 		std::optional<std::string> queuedSaveTag;
 		Smash4Persistence::TagSaveDedupTracker saveDedup{};
+		bool userExplicitlyPickedTagThisBoot = false;
+		bool currentTagIsBootSeeded = false;
+		bool userExplicitlyClearedOfflineSlot0 = false;
+		bool bootSeedAppliedToAppDbc = false;
+		uint8_t bootSeededAppDbcIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+		std::atomic<bool> profilesDirtyRefreshPending{ false };
 
 		void Reset() noexcept
 		{
 			bootInitialTag.reset();
 			queuedSaveTag.reset();
 			saveDedup.Reset();
+			userExplicitlyPickedTagThisBoot = false;
+			currentTagIsBootSeeded = false;
+			userExplicitlyClearedOfflineSlot0 = false;
+			bootSeedAppliedToAppDbc = false;
+			bootSeededAppDbcIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+			profilesDirtyRefreshPending.store(false, std::memory_order_release);
 		}
 	};
 
@@ -1003,6 +1015,7 @@ namespace Smash4Online::Detail
 	void ApplyPostBuildMatchSetup(const MatchSetup& setup) noexcept;
 	bool ReadLocalCssKeyConfig(std::array<uint8_t, 60>& kcOut, std::string& tagUtf8Out) noexcept;
 	bool ReadLocalCssKeyConfigForSlot(int localSlot, uint8_t& idxOut, std::array<uint8_t, 60>& kcOut, std::string& tagUtf8Out) noexcept;
+	bool IsSaveDataNameTagTableLoaded() noexcept;
 	bool LookupSaveDataNameTagEntry(uint8_t preferredIdx, const std::string& expectedTagUtf8,
 	                                uint8_t& resolvedIdxOut, std::array<uint8_t, 60>& kcOut, std::string& tagUtf8Out) noexcept;
 	void WriteLocalCssSlotNameTagUtf16Be(int slotIdx, const std::string& utf8) noexcept;
@@ -1124,6 +1137,7 @@ namespace Smash4Online::Detail
 	void QueueSaveActiveNameTag(const std::string& tagUtf8);
 	void FlushPendingSavedTag();
 	void TrySeedBootInitialNameTagFromPersistence() noexcept;
+	void ReconcileSaveDataProfilesIfDirty(bool allowDuringOnlineEntry = false) noexcept;
 	void NotifySaveDataProfilesWritten() noexcept;
 	void SetTransientCssErrorLocked(const std::string& msg, int seconds = 4);
 	void PushRecentCodeLocked(const std::string& code);

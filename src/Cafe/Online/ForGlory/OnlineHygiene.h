@@ -1260,6 +1260,154 @@ namespace ForGloryOnline::Hygiene
 		}
 	};
 
+	// Verified USA v304 system_data.bin header words at sys_buf + 0x00 / +0x04.
+	// Prevents boot tag resolution from prematurely wiping bootInitialTag while sys_buf
+	// is still zero-filled before FSReadFile finishes loading system_data.bin.
+	inline constexpr uint32_t kSystemDataHeaderSizeV304 = 0x00284030u;
+	inline constexpr uint32_t kSystemDataFormatVersionV304 = 0x00010015u;
+	inline constexpr uint32_t kSystemDataProfilesOffV304 = 0x027388u;
+	inline constexpr uint8_t kUnchangedAppDbcSlot = 0xFFu;
+
+	inline constexpr bool IsSaveDataSystemHeaderValid(uint32_t headerSizeBe32,
+	                                                  uint32_t headerFormatBe32) noexcept
+	{
+		return headerSizeBe32 == kSystemDataHeaderSizeV304 &&
+		       headerFormatBe32 == kSystemDataFormatVersionV304;
+	}
+
+	// Authoritative gate for seeding retail appState + 0xDBC[0] once on boot / Title return
+	// so Offline Local Smash, Training Mode, and Online CSS all start with the player's tag:
+	// - Waits until InitAppStateAll has initialized liveAppDbc[0] == kNoNameTagIdx (0x78).
+	// - Never overrides an explicit user "No Name" clear on slot 0.
+	// - Never steals a tag already held by Offline Local Smash P2-P8 (slots 1..7).
+	inline constexpr bool ShouldSeedOfflineAppDbcSlot0(bool onlineCssSession,
+	                                                   bool testOverride,
+	                                                   bool userExplicitlyClearedOfflineSlot0,
+	                                                   uint8_t resolvedIdx,
+	                                                   const std::array<uint8_t, 8>& liveAppDbc) noexcept
+	{
+		if (onlineCssSession || testOverride || userExplicitlyClearedOfflineSlot0)
+			return false;
+		if (resolvedIdx >= kNoNameTagIdx)
+			return false;
+		if (liveAppDbc[0] != kNoNameTagIdx)
+			return false;
+		for (size_t s = 1u; s < 8u; ++s)
+		{
+			if (liveAppDbc[s] == resolvedIdx)
+				return false;
+		}
+		return true;
+	}
+
+	enum class AccountTagReloadAction : uint8_t
+	{
+		KeepCurrent = 0,
+		SeedNewBootTag = 1,
+		ClearPreLoginBootSeed = 2,
+	};
+
+	// Governs async account UID transitions at boot (e.g. ""/"local" -> logged-in account UID):
+	// - Never overrides a tag the user already explicitly selected/cleared on CSS this boot.
+	// - Replaces a pre-login "local" boot seed with the logged-in account's effective tag,
+	//   or clears the pre-login boot seed when the logged-in account selects None / "".
+	inline constexpr AccountTagReloadAction EvaluateAccountTagReloadDecision(
+		bool testOverride,
+		bool userExplicitlyPickedTagThisBoot,
+		bool currentTagIsBootSeeded,
+		uint8_t currentRemIdx,
+		bool currentRemNameEmpty,
+		bool loadedFromDisk,
+		bool loadedEffectiveTagNonEmpty) noexcept
+	{
+		if (testOverride || userExplicitlyPickedTagThisBoot)
+			return AccountTagReloadAction::KeepCurrent;
+		if (loadedFromDisk && loadedEffectiveTagNonEmpty)
+		{
+			if (currentTagIsBootSeeded || (currentRemIdx >= kNoNameTagIdx && currentRemNameEmpty))
+				return AccountTagReloadAction::SeedNewBootTag;
+			return AccountTagReloadAction::KeepCurrent;
+		}
+		if (currentTagIsBootSeeded)
+			return AccountTagReloadAction::ClearPreLoginBootSeed;
+		return AccountTagReloadAction::KeepCurrent;
+	}
+
+	// Re-resolves remembered active tag + 60-byte KeyConfig cleanly from live system_data.bin
+	// RAM after in-game Options > Controls or Options > Names writes (matching BrawlOnline's
+	// s.tagChosen = false refresh invariant):
+	//  1. Controls edited in place -> refreshes 60-byte KeyConfig from live RAM.
+	//  2. Earlier tag deleted (index shifted) -> re-finds exact tag name, updates idx + KeyConfig
+	//     and syncs appState + 0xDBC[0] if it still pointed at oldIdx.
+	//  3. Active tag renamed in place -> retail keeps appState + 0xDBC[0] == oldIdx while slot
+	//     now carries the new non-empty tag; adopts renamed tag + fresh KeyConfig and flags
+	//     shouldPersistRenamedTagOut = true so tag-selection.json updates too.
+	//  4. Active tag deleted -> retail 0x0302141C cleared appState + 0xDBC[0] to 0x78 (or slot
+	//     empty); cleanly falls back to "No Name" (120) without crash, garbage index, or
+	//     adopting a stranger's shifted tag.
+	template <typename LookupByIdxAndNameFn, typename LookupByIdxOnlyFn>
+	inline bool ReconcileRememberedTagAfterSaveDataEdit(
+		RememberedNameTagState& rem,
+		uint8_t liveAppDbcSlot0,
+		LookupByIdxAndNameFn&& lookupByIdxAndName,
+		LookupByIdxOnlyFn&& lookupByIdxOnly,
+		bool& shouldPersistRenamedTagOut,
+		uint8_t& updatedAppDbcSlot0Out) noexcept
+	{
+		shouldPersistRenamedTagOut = false;
+		updatedAppDbcSlot0Out = kUnchangedAppDbcSlot;
+		if (rem.idx >= kNoNameTagIdx && rem.nameTag.empty())
+			return false;
+
+		const uint8_t oldIdx = rem.idx;
+		uint8_t resolvedIdx = kNoNameTagIdx;
+		std::array<uint8_t, 60> liveKc{};
+		std::string liveTag;
+		if (lookupByIdxAndName(oldIdx, rem.nameTag, resolvedIdx, liveKc, liveTag) &&
+		    resolvedIdx < kNoNameTagIdx && !liveTag.empty())
+		{
+			const bool changed = (rem.idx != resolvedIdx) ||
+			                     !rem.hasKeyConfig ||
+			                     (rem.keyConfig != liveKc) ||
+			                     (rem.nameTag != liveTag);
+			rem.idx = resolvedIdx;
+			rem.hasKeyConfig = true;
+			rem.keyConfig = liveKc;
+			rem.nameTag = std::move(liveTag);
+			if (oldIdx < kNoNameTagIdx && resolvedIdx != oldIdx && liveAppDbcSlot0 == oldIdx)
+				updatedAppDbcSlot0Out = resolvedIdx;
+			return changed;
+		}
+
+		// Exact name not found: check whether retail kept appState + 0xDBC[0] == oldIdx
+		// (in-place rename in Options > Names) vs cleared it to 0x78 (deletion via 0x0302141C).
+		if (oldIdx < kNoNameTagIdx && liveAppDbcSlot0 == oldIdx)
+		{
+			uint8_t byIdxResolved = kNoNameTagIdx;
+			std::array<uint8_t, 60> byIdxKc{};
+			std::string byIdxTag;
+			if (lookupByIdxOnly(oldIdx, byIdxResolved, byIdxKc, byIdxTag) &&
+			    byIdxResolved == oldIdx && !byIdxTag.empty())
+			{
+				rem.idx = oldIdx;
+				rem.hasKeyConfig = true;
+				rem.keyConfig = byIdxKc;
+				rem.nameTag = std::move(byIdxTag);
+				shouldPersistRenamedTagOut = true;
+				return true;
+			}
+		}
+
+		// Deleted tag: cleanly fall back to "No Name" (120).
+		rem.idx = kNoNameTagIdx;
+		rem.hasKeyConfig = false;
+		rem.keyConfig.fill(0);
+		rem.nameTag.clear();
+		if (liveAppDbcSlot0 == oldIdx && oldIdx < kNoNameTagIdx)
+			updatedAppDbcSlot0Out = kNoNameTagIdx;
+		return true;
+	}
+
 	template <typename LookupSaveDataFn>
 	inline bool SyncCssNameTagFrame(uint8_t& liveSlotTagIdxInOut,
 	                                uint32_t cssFrame,

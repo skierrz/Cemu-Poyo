@@ -535,21 +535,54 @@ namespace Smash4Online::Detail
 		if (onlineDir.empty())
 			return;
 		// Load cross-boot active/default tag selection (tag-selection.json / legacy last-tag.json).
+		// On async login (""/"local" -> account uid), replace any pre-login boot-seeded tag with
+		// the account's selection while never overriding an explicit user CSS selection.
 		Smash4Persistence::SavedTagSelection tagSel{};
-		if (Smash4Persistence::LoadTagSelection(onlineDir, uid, tagSel))
+		const bool loadedTagSel = Smash4Persistence::LoadTagSelection(onlineDir, uid, tagSel);
+		const std::string initialTag = loadedTagSel ? tagSel.EffectiveInitialTag() : std::string{};
+		uint8_t clearAppDbcIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
 		{
-			const std::string initialTag = tagSel.EffectiveInitialTag();
-			if (!initialTag.empty())
+			std::lock_guard lk(g_mtx);
+			const auto action = ForGloryOnline::Hygiene::EvaluateAccountTagReloadDecision(
+				g_testKeyConfigOverride,
+				g_tagPersistenceSync.userExplicitlyPickedTagThisBoot,
+				g_tagPersistenceSync.currentTagIsBootSeeded,
+				g_rememberedNameTagIdx,
+				g_rememberedNameTag.empty(),
+				loadedTagSel,
+				!initialTag.empty());
+			if (action == ForGloryOnline::Hygiene::AccountTagReloadAction::SeedNewBootTag)
 			{
-				std::lock_guard lk(g_mtx);
-				if (!g_testKeyConfigOverride &&
-				    g_rememberedNameTagIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx &&
-				    g_rememberedNameTag.empty())
-				{
-					g_rememberedNameTag = initialTag;
-					g_tagPersistenceSync.bootInitialTag = initialTag;
-				}
+				if (g_tagPersistenceSync.bootSeededAppDbcIdx < ForGloryOnline::Hygiene::kNoNameTagIdx)
+					clearAppDbcIdx = g_tagPersistenceSync.bootSeededAppDbcIdx;
+				g_rememberedNameTag = initialTag;
+				g_rememberedNameTagIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+				g_hasRememberedKeyConfig = false;
+				g_rememberedKeyConfig.fill(0);
+				g_tagPersistenceSync.bootInitialTag = initialTag;
+				g_tagPersistenceSync.currentTagIsBootSeeded = true;
+				g_tagPersistenceSync.bootSeedAppliedToAppDbc = false;
+				g_tagPersistenceSync.bootSeededAppDbcIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
 			}
+			else if (action == ForGloryOnline::Hygiene::AccountTagReloadAction::ClearPreLoginBootSeed)
+			{
+				if (g_tagPersistenceSync.bootSeededAppDbcIdx < ForGloryOnline::Hygiene::kNoNameTagIdx)
+					clearAppDbcIdx = g_tagPersistenceSync.bootSeededAppDbcIdx;
+				g_rememberedNameTag.clear();
+				g_rememberedNameTagIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+				g_hasRememberedKeyConfig = false;
+				g_rememberedKeyConfig.fill(0);
+				g_tagPersistenceSync.bootInitialTag.reset();
+				g_tagPersistenceSync.currentTagIsBootSeeded = false;
+				g_tagPersistenceSync.bootSeedAppliedToAppDbc = false;
+				g_tagPersistenceSync.bootSeededAppDbcIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+			}
+		}
+		if (clearAppDbcIdx < ForGloryOnline::Hygiene::kNoNameTagIdx &&
+		    IsGuestWritable(kVaAppSecondarySlotTagTable, 4u) &&
+		    ReadBE32(kVaAppSecondarySlotTagTable) == static_cast<uint32_t>(clearAppDbcIdx))
+		{
+			WriteBE32(kVaAppSecondarySlotTagTable, ForGloryOnline::Hygiene::kNoNameTagIdx);
 		}
 		// Online CSS never auto-prefills a remembered fighter on entry; keep direct code history only.
 		if (!BrawlOnlineCore::IsAvailable())
@@ -595,71 +628,190 @@ namespace Smash4Online::Detail
 			std::lock_guard lk(g_mtx);
 			if (g_tagPersistenceSync.saveDedup.ShouldSkip(tagName, uid))
 				return;
+		}
+		if (Smash4Persistence::UpdateLastTagSelection(onlineDir, uid, tagName))
+		{
+			std::lock_guard lk(g_mtx);
 			g_tagPersistenceSync.saveDedup.RecordSaved(tagName, uid);
 		}
-		(void)Smash4Persistence::UpdateLastTagSelection(onlineDir, uid, tagName);
+	}
+
+	void ReconcileSaveDataProfilesIfDirty(bool allowDuringOnlineEntry) noexcept
+	{
+		if (!g_tagPersistenceSync.profilesDirtyRefreshPending.load(std::memory_order_acquire))
+			return;
+		if (!IsSaveDataNameTagTableLoaded())
+			return;
+
+		ForGloryOnline::Hygiene::RememberedNameTagState rem{};
+		{
+			std::lock_guard lk(g_mtx);
+			if ((!allowDuringOnlineEntry && g_onlineCssSession) || g_onCssLive || g_testKeyConfigOverride)
+				return;
+			rem.idx = g_rememberedNameTagIdx;
+			rem.hasKeyConfig = g_hasRememberedKeyConfig;
+			rem.keyConfig = g_rememberedKeyConfig;
+			rem.nameTag = g_rememberedNameTag;
+		}
+		g_tagPersistenceSync.profilesDirtyRefreshPending.store(false, std::memory_order_release);
+
+		uint8_t liveAppDbcSlot0 = ForGloryOnline::Hygiene::kNoNameTagIdx;
+		if (memory_isAddressRangeAccessible(kVaAppSecondarySlotTagTable, 4u))
+		{
+			const uint32_t raw = ReadBE32(kVaAppSecondarySlotTagTable);
+			if (raw < ForGloryOnline::Hygiene::kNoNameTagIdx)
+				liveAppDbcSlot0 = static_cast<uint8_t>(raw);
+		}
+
+		bool shouldPersistRenamedTag = false;
+		uint8_t updatedAppDbcSlot0 = ForGloryOnline::Hygiene::kUnchangedAppDbcSlot;
+		const bool changed = ForGloryOnline::Hygiene::ReconcileRememberedTagAfterSaveDataEdit(
+			rem,
+			liveAppDbcSlot0,
+			[](uint8_t prefIdx, const std::string& expName, uint8_t& outIdx,
+			   std::array<uint8_t, 60>& outKc, std::string& outName) noexcept {
+				return LookupSaveDataNameTagEntry(prefIdx, expName, outIdx, outKc, outName);
+			},
+			[](uint8_t idxOnly, uint8_t& outIdx,
+			   std::array<uint8_t, 60>& outKc, std::string& outName) noexcept {
+				return LookupSaveDataNameTagEntry(idxOnly, std::string{}, outIdx, outKc, outName);
+			},
+			shouldPersistRenamedTag,
+			updatedAppDbcSlot0);
+
+		if (changed)
+		{
+			{
+				std::lock_guard lk(g_mtx);
+				if ((!allowDuringOnlineEntry && g_onlineCssSession) || g_onCssLive || g_testKeyConfigOverride)
+					return;
+				g_rememberedNameTagIdx = rem.idx;
+				g_hasRememberedKeyConfig = rem.hasKeyConfig;
+				g_rememberedKeyConfig = rem.keyConfig;
+				g_rememberedNameTag = rem.nameTag;
+				if (rem.idx >= ForGloryOnline::Hygiene::kNoNameTagIdx)
+					g_tagPersistenceSync.currentTagIsBootSeeded = false;
+			}
+			if (updatedAppDbcSlot0 != ForGloryOnline::Hygiene::kUnchangedAppDbcSlot &&
+			    IsGuestWritable(kVaAppSecondarySlotTagTable, 4u))
+			{
+				WriteBE32(kVaAppSecondarySlotTagTable, static_cast<uint32_t>(updatedAppDbcSlot0));
+			}
+			if (shouldPersistRenamedTag && !rem.nameTag.empty())
+				QueueSaveActiveNameTag(rem.nameTag);
+		}
 	}
 
 	void TrySeedBootInitialNameTagFromPersistence() noexcept
 	{
+		ReconcileSaveDataProfilesIfDirty();
+
+		// 1. Resolve pending cross-boot initial tag once system_data.bin header is valid in RAM
+		//    (never prematurely wipe bootInitialTag while sys_buf is still zero-filled!).
 		std::string bootTag;
+		bool hasBootTag = false;
 		bool testOverride = false;
 		{
 			std::lock_guard lk(g_mtx);
-			if (!g_tagPersistenceSync.bootInitialTag.has_value())
-				return;
 			testOverride = g_testKeyConfigOverride;
-			bootTag = *g_tagPersistenceSync.bootInitialTag;
-		}
-		if (testOverride || bootTag.empty())
-		{
-			std::lock_guard lk(g_mtx);
-			g_tagPersistenceSync.bootInitialTag.reset();
-			return;
-		}
-		// Wait until SaveData's 120-entry NameTag table is mounted in guest RAM.
-		if (!memory_isAddressRangeAccessible(kVaNameTagTablePtr, 4u))
-			return;
-		const uint32_t table = ReadBE32(kVaNameTagTablePtr);
-		if (table < 0x10000000u)
-			return;
-
-		uint8_t resolvedIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
-		std::array<uint8_t, 60> kc{};
-		std::string liveTag;
-		const bool found = LookupSaveDataNameTagEntry(
-			ForGloryOnline::Hygiene::kNoNameTagIdx, bootTag, resolvedIdx, kc, liveTag);
-		{
-			std::lock_guard lk(g_mtx);
-			g_tagPersistenceSync.bootInitialTag.reset();
-			if (found && resolvedIdx < ForGloryOnline::Hygiene::kNoNameTagIdx && !g_testKeyConfigOverride)
+			if (g_tagPersistenceSync.bootInitialTag.has_value())
 			{
-				if (g_rememberedNameTagIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx)
+				hasBootTag = true;
+				bootTag = *g_tagPersistenceSync.bootInitialTag;
+			}
+		}
+		if (hasBootTag)
+		{
+			if (testOverride || bootTag.empty())
+			{
+				std::lock_guard lk(g_mtx);
+				g_tagPersistenceSync.bootInitialTag.reset();
+			}
+			else if (IsSaveDataNameTagTableLoaded())
+			{
+				uint8_t resolvedIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+				std::array<uint8_t, 60> kc{};
+				std::string liveTag;
+				const bool found = LookupSaveDataNameTagEntry(
+					ForGloryOnline::Hygiene::kNoNameTagIdx, bootTag, resolvedIdx, kc, liveTag);
+				std::lock_guard lk(g_mtx);
+				g_tagPersistenceSync.bootInitialTag.reset();
+				if (found && resolvedIdx < ForGloryOnline::Hygiene::kNoNameTagIdx &&
+				    !g_testKeyConfigOverride && !g_tagPersistenceSync.userExplicitlyPickedTagThisBoot)
 				{
-					g_rememberedNameTagIdx = resolvedIdx;
-					g_hasRememberedKeyConfig = true;
-					g_rememberedKeyConfig = kc;
-					g_rememberedNameTag = liveTag;
+					if (g_rememberedNameTagIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx ||
+					    g_tagPersistenceSync.currentTagIsBootSeeded)
+					{
+						g_rememberedNameTagIdx = resolvedIdx;
+						g_hasRememberedKeyConfig = true;
+						g_rememberedKeyConfig = kc;
+						g_rememberedNameTag = liveTag;
+						g_tagPersistenceSync.currentTagIsBootSeeded = true;
+					}
+				}
+				else if (!found && g_rememberedNameTagIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx &&
+				         g_rememberedNameTag == bootTag)
+				{
+					g_rememberedNameTag.clear();
+					g_tagPersistenceSync.currentTagIsBootSeeded = false;
 				}
 			}
-			else if (!found && g_rememberedNameTagIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx &&
-			         g_rememberedNameTag == bootTag)
-			{
-				g_rememberedNameTag.clear();
-			}
 		}
-		// Seed retail appState + 0xDBC[0] once on boot ONLY if slot 0 is still "No Name" (0x78),
-		// so Offline Local Smash, Training Mode, and Online CSS all start with the user's tag.
-		if (found && resolvedIdx < ForGloryOnline::Hygiene::kNoNameTagIdx &&
-		    IsGuestWritable(kVaAppSecondarySlotTagTable, 4u) &&
-		    ReadBE32(kVaAppSecondarySlotTagTable) >= ForGloryOnline::Hygiene::kNoNameTagIdx)
+
+		// 2. Seed retail appState + 0xDBC[0] once on boot / Title Screen reset when InitAppStateAll
+		//    has initialized slot 0 to 0x78 ("No Name") and no P2-P8 slot owns our tag, so
+		//    Offline Local Smash, Training Mode, and Online CSS all start with the user's tag.
+		bool onlineCssSession = false;
+		bool clearedOffline = false;
+		bool alreadyApplied = false;
+		uint8_t remIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+		std::string remTag;
 		{
-			WriteBE32(kVaAppSecondarySlotTagTable, static_cast<uint32_t>(resolvedIdx));
+			std::lock_guard lk(g_mtx);
+			onlineCssSession = g_onlineCssSession;
+			testOverride = g_testKeyConfigOverride;
+			clearedOffline = g_tagPersistenceSync.userExplicitlyClearedOfflineSlot0;
+			alreadyApplied = g_tagPersistenceSync.bootSeedAppliedToAppDbc;
+			remIdx = g_rememberedNameTagIdx;
+			remTag = g_rememberedNameTag;
+		}
+		if (!alreadyApplied && !onlineCssSession && !testOverride && !clearedOffline &&
+		    remIdx < ForGloryOnline::Hygiene::kNoNameTagIdx &&
+		    IsSaveDataNameTagTableLoaded() &&
+		    IsGuestWritable(kVaAppSecondarySlotTagTable, 8u * 4u))
+		{
+			std::array<uint8_t, 8> liveAppDbc{};
+			for (uint32_t s = 0u; s < 8u; ++s)
+			{
+				const uint32_t raw = ReadBE32(kVaAppSecondarySlotTagTable + s * 4u);
+				liveAppDbc[s] = (raw < ForGloryOnline::Hygiene::kNoNameTagIdx)
+					? static_cast<uint8_t>(raw)
+					: ForGloryOnline::Hygiene::kNoNameTagIdx;
+			}
+			// Re-validate against live SaveData so a deleted/shifted tag index is never written.
+			uint8_t verifiedIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+			std::array<uint8_t, 60> liveKc{};
+			std::string liveTag;
+			if (LookupSaveDataNameTagEntry(remIdx, remTag, verifiedIdx, liveKc, liveTag) &&
+			    verifiedIdx < ForGloryOnline::Hygiene::kNoNameTagIdx &&
+			    ForGloryOnline::Hygiene::ShouldSeedOfflineAppDbcSlot0(
+			        onlineCssSession, testOverride, clearedOffline, verifiedIdx, liveAppDbc))
+			{
+				WriteBE32(kVaAppSecondarySlotTagTable, static_cast<uint32_t>(verifiedIdx));
+				std::lock_guard lk(g_mtx);
+				g_rememberedNameTagIdx = verifiedIdx;
+				g_hasRememberedKeyConfig = true;
+				g_rememberedKeyConfig = liveKc;
+				g_rememberedNameTag = liveTag;
+				g_tagPersistenceSync.bootSeedAppliedToAppDbc = true;
+				g_tagPersistenceSync.bootSeededAppDbcIdx = verifiedIdx;
+			}
 		}
 	}
 
 	void NotifySaveDataProfilesWritten() noexcept
 	{
+		g_tagPersistenceSync.profilesDirtyRefreshPending.store(true, std::memory_order_release);
 		std::string onlineDir;
 		{
 			std::lock_guard lk(g_mtx);
@@ -738,6 +890,8 @@ namespace Smash4Online::Detail
 	// P1 joins cleanly via Smash 4's native controller join so it gets a real red P1 panel & hand cursor!
 	void SaveOfflineRulesIfNeeded() noexcept
 	{
+		// Re-resolve any in-game Options > Controls / Names edits before snapshotting offline tags.
+		ReconcileSaveDataProfilesIfDirty(/*allowDuringOnlineEntry=*/true);
 		bool adoptOfflineTag = false;
 		uint8_t adoptedTagIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
 		{

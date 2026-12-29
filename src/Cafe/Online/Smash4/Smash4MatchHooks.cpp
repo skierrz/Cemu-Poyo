@@ -439,6 +439,13 @@ namespace Smash4Online::Detail
 						g_onlineCssSession = false;
 						g_onCssLive = false;
 					}
+					if (targetScene == "TitleSequenceScene" || targetScene == "TitleViewTitleScene")
+					{
+						// Retail Title Screen (0x0224A388) resets appState + 0xDBC[0..7] = 0x78;
+						// allow re-seeding slot 0 on return to menus unless user explicitly cleared it.
+						g_tagPersistenceSync.bootSeedAppliedToAppDbc = false;
+						g_tagPersistenceSync.bootSeededAppDbcIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+					}
 					hadSavedOfflineRules = g_savedOfflineRules.saved;
 				}
 				if (hadSavedOfflineRules)
@@ -2618,6 +2625,7 @@ namespace Smash4Online::Detail
 		bool canHandleOnline = false;
 		bool testOverride = false;
 		uint8_t remIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+		std::string remTag;
 		{
 			std::lock_guard lk(g_mtx);
 			isOnlineSession = g_onlineCssSession;
@@ -2626,6 +2634,7 @@ namespace Smash4Online::Detail
 				? g_lastRoomLocalSlot : 0;
 			canHandleOnline = isOnlineSession && g_onCssLive && !testOverride && (panelSlot == localCssSlot);
 			remIdx = g_rememberedNameTagIdx;
+			remTag = g_rememberedNameTag;
 		}
 
 		// Offline Local Smash (1P-8P) / Training Mode CSS: observe explicit user dropdown picks
@@ -2646,6 +2655,10 @@ namespace Smash4Online::Detail
 							g_hasRememberedKeyConfig = false;
 							g_rememberedKeyConfig.fill(0);
 							g_rememberedNameTag.clear();
+							g_tagPersistenceSync.userExplicitlyPickedTagThisBoot = true;
+							g_tagPersistenceSync.currentTagIsBootSeeded = false;
+							g_tagPersistenceSync.userExplicitlyClearedOfflineSlot0 = true;
+							g_tagPersistenceSync.bootInitialTag.reset();
 						}
 						QueueSaveActiveNameTag(std::string{});
 					}
@@ -2664,6 +2677,10 @@ namespace Smash4Online::Detail
 								g_hasRememberedKeyConfig = true;
 								g_rememberedKeyConfig = liveKc;
 								g_rememberedNameTag = liveTag;
+								g_tagPersistenceSync.userExplicitlyPickedTagThisBoot = true;
+								g_tagPersistenceSync.currentTagIsBootSeeded = false;
+								g_tagPersistenceSync.userExplicitlyClearedOfflineSlot0 = false;
+								g_tagPersistenceSync.bootInitialTag.reset();
 							}
 							QueueSaveActiveNameTag(liveTag);
 						}
@@ -2696,6 +2713,10 @@ namespace Smash4Online::Detail
 						g_rememberedKeyConfig.fill(0);
 						g_rememberedNameTag.clear();
 						g_cssMsbtRefreshPending = true;
+						g_tagPersistenceSync.userExplicitlyPickedTagThisBoot = true;
+						g_tagPersistenceSync.currentTagIsBootSeeded = false;
+						g_tagPersistenceSync.userExplicitlyClearedOfflineSlot0 = true;
+						g_tagPersistenceSync.bootInitialTag.reset();
 					}
 				}
 				QueueSaveActiveNameTag(std::string{});
@@ -2719,18 +2740,49 @@ namespace Smash4Online::Detail
 							g_rememberedKeyConfig = liveKc;
 							g_rememberedNameTag = liveTag;
 							g_cssMsbtRefreshPending = true;
+							g_tagPersistenceSync.userExplicitlyPickedTagThisBoot = true;
+							g_tagPersistenceSync.currentTagIsBootSeeded = false;
+							g_tagPersistenceSync.userExplicitlyClearedOfflineSlot0 = false;
+							g_tagPersistenceSync.bootInitialTag.reset();
 						}
 					}
 					QueueSaveActiveNameTag(liveTag);
 				}
 			}
 		}
-		else if (reqTagIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx &&
-		         remIdx < ForGloryOnline::Hygiene::kNoNameTagIdx)
+		else if (reqTagIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx)
 		{
-			// panelNametag_refresh init tried to wipe the local slot back to 0x78 ("No Name"):
-			// preserve remembered nametag index so retail CSS::setNameTagIdx commits our tag cleanly.
-			ctx.gpr[4] = remIdx;
+			if (remIdx < ForGloryOnline::Hygiene::kNoNameTagIdx)
+			{
+				// panelNametag_refresh init tried to wipe the local slot back to 0x78 ("No Name"):
+				// preserve remembered nametag index so retail CSS::setNameTagIdx commits our tag cleanly.
+				ctx.gpr[4] = remIdx;
+			}
+			else if (!remTag.empty())
+			{
+				// Fast --boot-to-css path: cross-boot name-only tag may reach panelNametag_refresh
+				// before TrySeedBootInitialNameTagFromPersistence resolves its index.
+				uint8_t resolvedIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+				std::array<uint8_t, 60> liveKc{};
+				std::string liveTag;
+				if (LookupSaveDataNameTagEntry(ForGloryOnline::Hygiene::kNoNameTagIdx, remTag, resolvedIdx, liveKc, liveTag) &&
+				    resolvedIdx < ForGloryOnline::Hygiene::kNoNameTagIdx)
+				{
+					{
+						std::lock_guard lk(g_mtx);
+						if (g_onlineCssSession && g_onCssLive && !g_testKeyConfigOverride &&
+						    g_rememberedNameTagIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx)
+						{
+							g_rememberedNameTagIdx = resolvedIdx;
+							g_hasRememberedKeyConfig = true;
+							g_rememberedKeyConfig = liveKc;
+							g_rememberedNameTag = liveTag;
+							g_tagPersistenceSync.bootInitialTag.reset();
+						}
+					}
+					ctx.gpr[4] = resolvedIdx;
+				}
+			}
 		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
