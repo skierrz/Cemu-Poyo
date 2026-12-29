@@ -129,6 +129,7 @@ add_library(CemuCafe
   Rollback/RollbackHarnessServer.h
   Rollback/RollbackNet.cpp
   Rollback/RollbackNet.h
+  Rollback/SubframeInputHistory.h
   Online/OnlinePlugin.cpp
   Online/OnlinePlugin.h
   Online/PeerUdpSocket.cpp
@@ -724,6 +725,7 @@ add_library(CemuBrawlOnlineCore STATIC
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryChatCrypto.cpp>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryChatClient.h>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryChatClient.cpp>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/HighResPacingTimer.h>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/WiiuNetAdapter.h>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/WiiuNetAdapter.cpp>
 )

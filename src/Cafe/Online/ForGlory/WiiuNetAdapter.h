@@ -13,6 +13,7 @@
 //      Wire-identical to sm4shnet-jit (9B S4NT stride, InputSuggest v2, CrossplayDigestV2,
 //      canonical session_seed, 32B content_manifest_hash, opaque peer_app_blobs).
 
+#include "Cafe/Online/ForGlory/HighResPacingTimer.h"
 #include "Cafe/Rollback/Rollback.h"
 #include "wiiunet/early_input_core.h"
 #include "wiiunet/loop_watch.h"
@@ -764,6 +765,35 @@ namespace Rollback
 		return isFollowUp ? wiiunet::kEarlyFlagFollowUp : 0u;
 	}
 
+	// Computes the target frame for an event-driven 1000 Hz hardware/mapped report
+	// (BrawlOnline InputSuggest.cpp: k = max(1, ceil((now - lastSubmit) / period)), capped at k <= 2).
+	// Since RollbackSession::current_frame() already points to the upcoming live frame after the
+	// previous StepSession completed, k=1 maps to baseTarget, k=2 (single-frame hitch past 1 period)
+	// maps to baseTarget + 1, and k > 2 (stall/pause) returns false to avoid stale predictions.
+	inline bool ComputeAsyncEarlyTargetFrame(int32_t currentFrame,
+	                                         int32_t localDelay,
+	                                         uint64_t nowUs,
+	                                         uint64_t lastLiveSubmitUs,
+	                                         uint64_t periodUs,
+	                                         int32_t& outTargetFrame) noexcept
+	{
+		const int32_t baseTarget = ComputeEarlyInputTargetFrame(currentFrame, localDelay);
+		if (lastLiveSubmitUs == 0ull || nowUs <= lastLiveSubmitUs || periodUs == 0ull)
+		{
+			outTargetFrame = baseTarget;
+			return true;
+		}
+		const uint64_t elapsedUs = nowUs - lastLiveSubmitUs;
+		const uint64_t k = (elapsedUs + periodUs - 1ull) / periodUs;
+		if (k > 2ull)
+			return false;
+		const int64_t target64 = static_cast<int64_t>(baseTarget) + static_cast<int64_t>(k - 1ull);
+		outTargetFrame = (target64 > static_cast<int64_t>(std::numeric_limits<int32_t>::max()))
+			? std::numeric_limits<int32_t>::max()
+			: static_cast<int32_t>(target64);
+		return true;
+	}
+
 	// Hostile-float-safe pacing adjustment helper (shared with RollbackNet::PaceAndSampleSubframe).
 	inline int64_t ComputeRollbackPacingAdjustmentNs(float rawAhead) noexcept
 	{
@@ -945,6 +975,297 @@ namespace Rollback
 		return pendingLiveDueUs;
 	}
 
+	// #324: Anchored prepaid-rollback recovery calculator.
+	// - On time (nowUs <= pendingLiveDueUs): folds only the incremental drift delta that arrived
+	//   during the prepaid rollback burst (never double-applying priorPaceDeltaUs) and caps forward.
+	// - Minor overrun (0 < nowUs - pendingLiveDueUs <= baseUs): keeps `pendingLiveDueUs` anchored
+	//   so the live frame runs immediately (0 wait) and the following frame sleeps slightly less to
+	//   hold steady 59.941 FPS instead of slipping 0.2-0.5 FPS across high-rollback matches.
+	// - Severe overrun (nowUs - pendingLiveDueUs > baseUs): snaps anchor to `nowUs` to avoid a
+	//   multi-frame burst catch-up after an OS/driver stall.
+	struct PrepaidDeferredRecovery
+	{
+		uint64_t nextFrameWallUs = 0ull;
+		bool overran = false;
+		bool severeClamp = false;
+	};
+
+	inline PrepaidDeferredRecovery ResolvePrepaidDeferredDueUs(uint64_t nowUs,
+	                                                           uint64_t pendingLiveDueUs,
+	                                                           uint64_t baseUs,
+	                                                           int32_t priorPaceDeltaUs = 0,
+	                                                           int32_t livePaceDeltaUs = 0) noexcept
+	{
+		const uint64_t clampedBase = (baseUs > 0ull) ? baseUs : 16683ull;
+		const uint64_t maxForwardUs = std::max<uint64_t>(clampedBase, 17000ull);
+		PrepaidDeferredRecovery out{};
+		if (pendingLiveDueUs == 0ull)
+		{
+			out.nextFrameWallUs = nowUs;
+			return out;
+		}
+		if (nowUs > pendingLiveDueUs)
+		{
+			out.overran = true;
+			if ((nowUs - pendingLiveDueUs) > clampedBase)
+			{
+				out.severeClamp = true;
+				out.nextFrameWallUs = nowUs;
+			}
+			else
+			{
+				out.nextFrameWallUs = pendingLiveDueUs;
+			}
+			return out;
+		}
+		int64_t target = static_cast<int64_t>(pendingLiveDueUs);
+		const int64_t deltaDiff = std::clamp<int64_t>(
+			static_cast<int64_t>(livePaceDeltaUs) - static_cast<int64_t>(priorPaceDeltaUs),
+			-500ll, 500ll);
+		target += deltaDiff;
+		if (target < static_cast<int64_t>(nowUs))
+			target = static_cast<int64_t>(nowUs);
+		const uint64_t cap = nowUs + maxForwardUs;
+		out.nextFrameWallUs = std::min<uint64_t>(static_cast<uint64_t>(target), cap);
+		return out;
+	}
+
+	// #324: Zero-allocation fixed-bucket rollback pacing & spike telemetry snapshot.
+	struct RollbackPerfSnapshot
+	{
+		uint64_t frameSamples = 0ull;
+		double frameWallP50Ms = 0.0;
+		double frameWallP95Ms = 0.0;
+		double frameWallP99Ms = 0.0;
+		double frameWallMaxMs = 0.0;
+		uint64_t resimSamples = 0ull;
+		double resimP95Ms = 0.0;
+		double resimMaxMs = 0.0;
+		uint64_t prepaidBursts = 0ull;
+		uint64_t prepaidOverruns = 0ull;
+		uint64_t prepaidSevereClamps = 0ull;
+		uint64_t holdRxDefers = 0ull;
+		uint64_t discreteCatchups = 0ull;
+		uint64_t slowPaceFrames = 0ull;
+		double maxAbsFramesAhead = 0.0;
+		uint64_t stallMaxMs = 0ull;
+	};
+
+	class RollbackPerfTracker
+	{
+	public:
+		// Frame wall bins: [0..39] = 0.5 ms (0..20 ms), [40..59] = 1.0 ms (20..40 ms),
+		// [60..71] = 5.0 ms (40..100 ms), [72] = >100 ms.
+		static constexpr size_t kFrameBuckets = 73u;
+		// Resim burst bins: [0..39] = 0.25 ms (0..10 ms), [40..59] = 1.0 ms (10..30 ms),
+		// [60..62] = 10.0 ms (30..60 ms), [63] = >60 ms.
+		static constexpr size_t kResimBuckets = 64u;
+
+		void Reset() noexcept
+		{
+			m_frameHist.fill(0u);
+			m_resimHist.fill(0u);
+			m_frameSamples = 0ull;
+			m_maxFrameWallUs = 0ull;
+			m_resimSamples = 0ull;
+			m_maxResimUs = 0ull;
+			m_prepaidBursts = 0ull;
+			m_prepaidOverruns = 0ull;
+			m_prepaidSevereClamps = 0ull;
+			m_holdRxDefers = 0ull;
+			m_discreteCatchups = 0ull;
+			m_slowPaceFrames = 0ull;
+			m_maxAbsFramesAhead = 0.0;
+			m_stallMaxMs = 0ull;
+		}
+
+		void RecordFrameWallUs(uint64_t us) noexcept
+		{
+			++m_frameSamples;
+			if (us > m_maxFrameWallUs)
+				m_maxFrameWallUs = us;
+			++m_frameHist[FrameBucket(us)];
+		}
+
+		void RecordResimUs(uint64_t us) noexcept
+		{
+			++m_resimSamples;
+			if (us > m_maxResimUs)
+				m_maxResimUs = us;
+			++m_resimHist[ResimBucket(us)];
+		}
+
+		void NotePrepaidBurst(bool overran, bool severeClamp) noexcept
+		{
+			++m_prepaidBursts;
+			if (overran)
+				++m_prepaidOverruns;
+			if (severeClamp)
+				++m_prepaidSevereClamps;
+		}
+
+		void NoteHoldRxDefer() noexcept { ++m_holdRxDefers; }
+		void NoteDiscreteCatchup() noexcept { ++m_discreteCatchups; }
+		void NoteSlowPaceFrame() noexcept { ++m_slowPaceFrames; }
+
+		void ObserveFramesAhead(float framesAhead) noexcept
+		{
+			if (!std::isfinite(framesAhead))
+				return;
+			const double absAhead = std::fabs(static_cast<double>(framesAhead));
+			if (absAhead > m_maxAbsFramesAhead)
+				m_maxAbsFramesAhead = absAhead;
+		}
+
+		void NoteStallMs(uint64_t stallMs) noexcept
+		{
+			if (stallMs > m_stallMaxMs)
+				m_stallMaxMs = stallMs;
+		}
+
+		RollbackPerfSnapshot Snapshot() const noexcept
+		{
+			RollbackPerfSnapshot out{};
+			out.frameSamples = m_frameSamples;
+			out.frameWallMaxMs = static_cast<double>(m_maxFrameWallUs) / 1000.0;
+			if (m_frameSamples > 0ull)
+			{
+				out.frameWallP50Ms = std::min(out.frameWallMaxMs, FramePercentileMs(0.50));
+				out.frameWallP95Ms = std::min(out.frameWallMaxMs, FramePercentileMs(0.95));
+				out.frameWallP99Ms = std::min(out.frameWallMaxMs, FramePercentileMs(0.99));
+			}
+			out.resimSamples = m_resimSamples;
+			out.resimMaxMs = static_cast<double>(m_maxResimUs) / 1000.0;
+			if (m_resimSamples > 0ull)
+			{
+				out.resimP95Ms = std::min(out.resimMaxMs, ResimPercentileMs(0.95));
+			}
+			out.prepaidBursts = m_prepaidBursts;
+			out.prepaidOverruns = m_prepaidOverruns;
+			out.prepaidSevereClamps = m_prepaidSevereClamps;
+			out.holdRxDefers = m_holdRxDefers;
+			out.discreteCatchups = m_discreteCatchups;
+			out.slowPaceFrames = m_slowPaceFrames;
+			out.maxAbsFramesAhead = m_maxAbsFramesAhead;
+			out.stallMaxMs = m_stallMaxMs;
+			return out;
+		}
+
+	private:
+		static size_t FrameBucket(uint64_t us) noexcept
+		{
+			if (us < 20'000ull)
+				return static_cast<size_t>(us / 500ull);
+			if (us < 40'000ull)
+				return 40u + static_cast<size_t>((us - 20'000ull) / 1000ull);
+			if (us < 100'000ull)
+				return 60u + static_cast<size_t>((us - 40'000ull) / 5000ull);
+			return kFrameBuckets - 1u;
+		}
+
+		static double FrameBucketUpperMs(size_t idx, uint64_t maxUs) noexcept
+		{
+			if (idx < 40u)
+				return static_cast<double>(idx + 1u) * 0.5;
+			if (idx < 60u)
+				return 20.0 + static_cast<double>(idx - 40u + 1u);
+			if (idx < 72u)
+				return 40.0 + static_cast<double>(idx - 60u + 1u) * 5.0;
+			return static_cast<double>(maxUs) / 1000.0;
+		}
+
+		static size_t ResimBucket(uint64_t us) noexcept
+		{
+			if (us < 10'000ull)
+				return static_cast<size_t>(us / 250ull);
+			if (us < 30'000ull)
+				return 40u + static_cast<size_t>((us - 10'000ull) / 1000ull);
+			if (us < 60'000ull)
+				return 60u + static_cast<size_t>((us - 30'000ull) / 10'000ull);
+			return kResimBuckets - 1u;
+		}
+
+		static double ResimBucketUpperMs(size_t idx, uint64_t maxUs) noexcept
+		{
+			if (idx < 40u)
+				return static_cast<double>(idx + 1u) * 0.25;
+			if (idx < 60u)
+				return 10.0 + static_cast<double>(idx - 40u + 1u);
+			if (idx < 63u)
+				return 30.0 + static_cast<double>(idx - 60u + 1u) * 10.0;
+			return static_cast<double>(maxUs) / 1000.0;
+		}
+
+		double FramePercentileMs(double q) const noexcept
+		{
+			const uint64_t target = std::max<uint64_t>(
+				1ull, static_cast<uint64_t>(std::ceil(q * static_cast<double>(m_frameSamples))));
+			uint64_t acc = 0ull;
+			for (size_t i = 0u; i < kFrameBuckets; ++i)
+			{
+				acc += m_frameHist[i];
+				if (acc >= target)
+					return FrameBucketUpperMs(i, m_maxFrameWallUs);
+			}
+			return static_cast<double>(m_maxFrameWallUs) / 1000.0;
+		}
+
+		double ResimPercentileMs(double q) const noexcept
+		{
+			const uint64_t target = std::max<uint64_t>(
+				1ull, static_cast<uint64_t>(std::ceil(q * static_cast<double>(m_resimSamples))));
+			uint64_t acc = 0ull;
+			for (size_t i = 0u; i < kResimBuckets; ++i)
+			{
+				acc += m_resimHist[i];
+				if (acc >= target)
+					return ResimBucketUpperMs(i, m_maxResimUs);
+			}
+			return static_cast<double>(m_maxResimUs) / 1000.0;
+		}
+
+		std::array<uint32_t, kFrameBuckets> m_frameHist{};
+		std::array<uint32_t, kResimBuckets> m_resimHist{};
+		uint64_t m_frameSamples = 0ull;
+		uint64_t m_maxFrameWallUs = 0ull;
+		uint64_t m_resimSamples = 0ull;
+		uint64_t m_maxResimUs = 0ull;
+		uint64_t m_prepaidBursts = 0ull;
+		uint64_t m_prepaidOverruns = 0ull;
+		uint64_t m_prepaidSevereClamps = 0ull;
+		uint64_t m_holdRxDefers = 0ull;
+		uint64_t m_discreteCatchups = 0ull;
+		uint64_t m_slowPaceFrames = 0ull;
+		double m_maxAbsFramesAhead = 0.0;
+		uint64_t m_stallMaxMs = 0ull;
+	};
+
+	inline std::string FormatRollbackPerfLine(int localSlot, const RollbackPerfSnapshot& s)
+	{
+		const double slowPct = (s.frameSamples > 0ull)
+			? (100.0 * static_cast<double>(s.slowPaceFrames) / static_cast<double>(s.frameSamples))
+			: 0.0;
+		char buf[384]{};
+		std::snprintf(buf, sizeof(buf),
+			"[RollbackPerf] P%d frameWallMs(p50=%.1f p95=%.1f p99=%.1f max=%.1f n=%llu) resimMs(p95=%.1f max=%.1f n=%llu) prepaidOverruns=%llu holdRxDefers=%llu discreteCatchups=%llu maxAhead=%.2f stallMaxMs=%llu slowPacePct=%.1f%%",
+			localSlot,
+			s.frameWallP50Ms,
+			s.frameWallP95Ms,
+			s.frameWallP99Ms,
+			s.frameWallMaxMs,
+			static_cast<unsigned long long>(s.frameSamples),
+			s.resimP95Ms,
+			s.resimMaxMs,
+			static_cast<unsigned long long>(s.resimSamples),
+			static_cast<unsigned long long>(s.prepaidOverruns),
+			static_cast<unsigned long long>(s.holdRxDefers),
+			static_cast<unsigned long long>(s.discreteCatchups),
+			s.maxAbsFramesAhead,
+			static_cast<unsigned long long>(s.stallMaxMs),
+			slowPct);
+		return std::string(buf);
+	}
+
 	// Local pre-wire B0XX / pico-rectangle profile (default Off; env FORGLORY_RECTANGLE_MODE=off|pplus|ultimate,
 	// optional FORGLORY_RECTANGLE_PPLUS_TAUNT_SHIELD=1 in pplus mode).
 	void SetLocalRectangleProfile(wiiunet::smash4::RectangleProfile profile) noexcept;
@@ -1020,13 +1341,14 @@ namespace Rollback
 		WiiuNetWireMode Mode() const noexcept { return m_cfg.mode; }
 		const WiiuNetConfig& Config() const noexcept { return m_cfg; }
 		const wiiunet::HandshakeResult& Handshake() const noexcept { return m_handshake; }
-		int32_t CurrentFrame() const noexcept { return m_session.current_frame(); }
-		int32_t ConfirmedFrame() const noexcept { return m_session.confirmed_frame(); }
+		int32_t CurrentFrame() const noexcept { return m_cachedCurrentFrame.load(std::memory_order_acquire); }
+		int32_t ConfirmedFrame() const noexcept { return m_cachedConfirmedFrame.load(std::memory_order_acquire); }
 		uint32_t MatchIndex() const noexcept { return m_matchIndex; }
 		const wiiunet::DesyncInfo& Desync() const noexcept { return m_session.desync_info(); }
-		wiiunet::SessionStats SessionStats() const noexcept { return m_session.stats(); }
-		wiiunet::TransportStats TransportStats() const noexcept { return m_transport.stats(); }
+		wiiunet::SessionStats SessionStats() const noexcept;
+		wiiunet::TransportStats TransportStats() const noexcept;
 		WiiuNetAdapterStats AdapterStats() const noexcept;
+		RollbackPerfSnapshot PerfSnapshot() const noexcept;
 		WiiuNetSlowPeerTelemetry SlowPeerTelemetry() const noexcept;
 		// Lock-free active follow speed scale in [0.50, 1.0] (1.0 when idle/disconnected/not following)
 		// for zero-stutter host audio rate-matching in Rollback.cpp without header coupling.
@@ -1041,8 +1363,17 @@ namespace Rollback
 		// Zero-allocation sub-frame early input submission (InputSuggest v2) with throttle/damper.
 		bool MaybeSendEarlyInput(int32_t targetFrame, const PadInput& sampled, uint64_t nowUs) noexcept;
 
-		// 59.94 Hz NTSC EMA drift-paced wait with ~1000 Hz subframe input polling,
-		// BrawlOnline hold_rx tail guard, and PacedSleepLead early rollback wake.
+		// Thread-safe event-driven 1000 Hz early input submission from WUP-028 USB reader or
+		// 1000 Hz mapped-controller sampler thread (covers CPU sim/render window with zero blind spot).
+		bool SubmitAsyncEarlyInput(const PadInput& sampled, uint64_t nowUs) noexcept;
+		bool IsEarlyHookArmed() const noexcept { return m_earlyHookArmed.load(std::memory_order_acquire); }
+		bool IsPrepaidRollbackPending() const noexcept { return m_prepaidRollbackPending.load(std::memory_order_acquire); }
+		uint64_t AsyncEarlyInputsSent() const noexcept { return m_asyncEarlyInputsSent.load(std::memory_order_acquire); }
+		void SetPacingTimerModeForTest(PacingTimerMode mode) noexcept { m_pacingTimer.Reconfigure(mode); }
+		bool IsPacingTimerHighResolution() const noexcept { return m_pacingTimer.IsHighResolution(); }
+
+		// 59.94 Hz NTSC EMA drift-paced wait with high-resolution Windows waitable timer,
+		// ~1000 Hz subframe input polling, BrawlOnline hold_rx tail guard, and PacedSleepLead wake.
 		void PaceAndSampleSubframe(int32_t nextInputFrame, const std::function<PadInput(double phase)>& sampleLocal);
 
 		// LoopWatch stall attribution diagnostics (attached automatically to RelayClient;
@@ -1172,14 +1503,24 @@ namespace Rollback
 		static constexpr size_t kMaxDeferredRxPackets = 16u;
 
 		void CloseSocketsForReopen(bool sendDisconnectBurst) noexcept;
-		size_t DrainDeferredRx() noexcept;
-		void EnqueueDeferredRx(uint64_t arrivalUs, int fromSlot, const uint8_t* data, size_t len) noexcept;
-		void FlushOutbox(uint64_t nowUs) noexcept;
-		void SendFrame0ReadySignal(uint64_t nowUs) noexcept;
-		bool AllRemotePeersFrame0Ready() const noexcept;
+		void SyncCachedSessionFramesLocked() noexcept;
+		size_t DrainDeferredRxLocked() noexcept;
+		void EnqueueDeferredRxLocked(uint64_t arrivalUs, int fromSlot, const uint8_t* data, size_t len) noexcept;
+		void FlushOutboxLocked(uint64_t nowUs) noexcept;
+		size_t SendDisconnectBurstLocked(uint32_t burstCount) noexcept;
+		void SendFrame0ReadySignalLocked(uint64_t nowUs) noexcept;
+		bool AllRemotePeersFrame0ReadyLocked() const noexcept;
+		bool SendGameSetupActionLocked(uint8_t actionKind,
+		                               uint8_t targetSlot,
+		                               std::span<const uint8_t> payload,
+		                               uint32_t matchIndex,
+		                               uint64_t nowUs,
+		                               uint32_t setupSeq = 0u) noexcept;
+		size_t PollNetworkLocked(uint64_t nowUs, bool holdRx, bool& outNeedLatchStall) noexcept;
+		bool MaybeSendEarlyInputLocked(int32_t targetFrame, const wiiunet::InputBlob& cur, uint64_t nowUs) noexcept;
 		bool ShouldDropInboundPingPong(const wiiunet::WirePacket& wp, uint64_t nowUs, bool postLocalStallDrain) const noexcept;
-		void DeliverFilteredInboundDatagram(const uint8_t* data, size_t len, uint64_t nowUs, int fromSlot, bool postLocalStallDrain) noexcept;
-		void UpdateDisconnectedFlag() noexcept;
+		void DeliverFilteredInboundDatagramLocked(const uint8_t* data, size_t len, uint64_t nowUs, int fromSlot, bool postLocalStallDrain) noexcept;
+		void UpdateDisconnectedFlagLocked() noexcept;
 		uint64_t CurrentStallMsAt(uint64_t nowUs) const noexcept;
 		void ResetLoopWatchLatch(uint64_t nowUs, uint64_t baselineCount) noexcept;
 		void ClearStallStart(uint64_t nowUs) noexcept;
@@ -1190,8 +1531,13 @@ namespace Rollback
 		std::shared_ptr<wiiunet::RelayClient> SnapshotRelay() const noexcept;
 
 		WiiuNetConfig m_cfg{};
+		// Pure leaf lock protecting m_session, m_transport, and early-input state across the
+		// game thread and 1000 Hz hardware/mapped early-input hooks. NEVER nest m_relayPtrMtx,
+		// m_loopWatchPollMtx, onLoad, sampleLocal, or blocking waits while holding m_ioMtx.
+		mutable std::mutex m_ioMtx;
 		wiiunet::RollbackSession m_session;
 		wiiunet::RollbackTransport m_transport;
+		HighResPacingTimer m_pacingTimer{};
 		mutable std::mutex m_relayPtrMtx;
 		std::shared_ptr<wiiunet::RelayClient> m_relay;
 		std::atomic<bool> m_relayActive{false};
@@ -1204,6 +1550,13 @@ namespace Rollback
 		std::atomic<bool> m_sessionReady{false};
 		std::atomic<bool> m_disconnected{false};
 		std::atomic<bool> m_stopRequested{false};
+		std::atomic<bool> m_earlyHookArmed{false};
+		std::atomic<int32_t> m_cachedCurrentFrame{0};
+		std::atomic<int32_t> m_cachedConfirmedFrame{-1};
+		std::atomic<uint8_t> m_cachedWireMode{0u};
+		std::atomic<bool> m_cachedGcMode{false};
+		std::atomic<uint32_t> m_cachedPeriodUs{16683u};
+		std::atomic<uint64_t> m_asyncEarlyInputsSent{0u};
 		std::atomic<uint64_t> m_attemptGen{0u};
 		std::atomic<uint64_t> m_canceledGen{0u};
 
@@ -1218,11 +1571,16 @@ namespace Rollback
 		size_t m_deferredRxHead = 0u;
 		size_t m_deferredRxCount = 0u;
 		bool m_holdRxActive = false;
-		bool m_prepaidRollbackPending = false;
+		std::atomic<bool> m_prepaidRollbackPending{false};
 		bool m_prepaidResimActive = false;
 		uint64_t m_pendingLiveDueUs = 0u;
+		uint64_t m_pendingLivePeriodUs = 16683u;
+		int32_t m_pendingLivePaceDeltaUs = 0;
 		uint64_t m_prepaidResimStartUs = 0u;
 		uint32_t m_prepaidResimFrames = 0u;
+		uint64_t m_lastLiveSubmitUs = 0u;
+		uint64_t m_lastLiveFrameBoundaryUs = 0u;
+		RollbackPerfTracker m_perf{};
 		double m_emaResimUs = 1500.0;
 		double m_emaBurstMs = 5.5;
 		double m_deferLateRxMsOverride = -1.0;

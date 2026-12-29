@@ -1,0 +1,290 @@
+#pragma once
+
+// High-resolution frame-pacing and 1000 Hz sampler waitable timer.
+//
+// On Windows 10 1803+, uses CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ...)
+// (100 ns relative units, CPU-idle kernel wait without 1-2 ms Sleep/WSAPoll tick sawtooth),
+// with graceful fallback to standard CreateWaitableTimerW and std::this_thread::sleep_until
+// on older OS builds or non-Windows platforms.
+//
+// Optionally finishes the final sub-millisecond window (`spinTailUs`) with a short
+// YieldProcessor() spin tail for <0.05 ms deadline precision while keeping CPU idle during
+// the main wait. Supports instantaneous (<10 us) cancellation via Cancel() / stopFlag.
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <thread>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+#endif
+
+namespace Rollback
+{
+	enum class PacingTimerMode : uint8_t
+	{
+		Auto = 0,
+		ForceStandardWaitable = 1,
+		ForceSleepUntil = 2,
+	};
+
+	class HighResPacingTimer
+	{
+	public:
+		using Clock = std::chrono::steady_clock;
+
+		static constexpr uint64_t kDefaultPacingSpinTailUs = 400ull;
+		static constexpr uint64_t kFallbackPacingSpinTailUs = 1500ull;
+
+		explicit HighResPacingTimer(PacingTimerMode mode = PacingTimerMode::Auto) noexcept
+		{
+			InitHandles(mode);
+		}
+
+		~HighResPacingTimer() noexcept
+		{
+			CloseHandles();
+		}
+
+		HighResPacingTimer(const HighResPacingTimer&) = delete;
+		HighResPacingTimer& operator=(const HighResPacingTimer&) = delete;
+
+		void Reconfigure(PacingTimerMode mode) noexcept
+		{
+			CloseHandles();
+			m_canceled.store(false, std::memory_order_release);
+			InitHandles(mode);
+		}
+
+		PacingTimerMode Mode() const noexcept { return m_mode; }
+		bool IsHighResolution() const noexcept { return m_isHighRes; }
+		bool HasWaitableTimer() const noexcept
+		{
+#if defined(_WIN32)
+			return m_timer != nullptr;
+#else
+			return false;
+#endif
+		}
+
+		void Cancel() noexcept
+		{
+			m_canceled.store(true, std::memory_order_release);
+#if defined(_WIN32)
+			if (m_cancelEvent != nullptr)
+				::SetEvent(m_cancelEvent);
+#endif
+		}
+
+		void ResetCancel() noexcept
+		{
+			m_canceled.store(false, std::memory_order_release);
+#if defined(_WIN32)
+			if (m_cancelEvent != nullptr)
+				::ResetEvent(m_cancelEvent);
+#endif
+		}
+
+		bool IsCanceled() const noexcept
+		{
+			return m_canceled.load(std::memory_order_acquire);
+		}
+
+		static uint64_t SteadyNowUs() noexcept
+		{
+			return static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::microseconds>(
+					Clock::now().time_since_epoch())
+					.count());
+		}
+
+		static void PauseCpuSpin() noexcept
+		{
+#if defined(_WIN32)
+			::YieldProcessor();
+#elif defined(__x86_64__) || defined(__i386__)
+			__builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+			asm volatile("yield" ::: "memory");
+#else
+			std::this_thread::yield();
+#endif
+		}
+
+		// Waits until steady_clock reaches `targetUs` (microseconds since steady_clock epoch).
+		// Keeps CPU idle in kernel wait down to `targetUs - effectiveSpinTailUs`, then finishes
+		// the final sub-millisecond tail with YieldProcessor() when `spinTailUs > 0`.
+		// Pass `spinTailUs = 0` for background samplers that must not spin.
+		// Returns true if the deadline was reached, false if canceled or stopFlag became true.
+		bool WaitUntilSteadyUs(uint64_t targetUs,
+		                       uint64_t spinTailUs = 0ull,
+		                       const std::atomic<bool>* stopFlag = nullptr) noexcept
+		{
+			auto shouldStop = [this, stopFlag]() noexcept -> bool {
+				return m_canceled.load(std::memory_order_acquire) ||
+				       (stopFlag != nullptr && stopFlag->load(std::memory_order_acquire));
+			};
+
+			if (shouldStop())
+				return false;
+
+			uint64_t nowUs = SteadyNowUs();
+			if (nowUs >= targetUs)
+				return true;
+
+			const uint64_t effectiveSpinUs = (spinTailUs > 0ull)
+				? (m_isHighRes ? spinTailUs : std::max<uint64_t>(spinTailUs, kFallbackPacingSpinTailUs))
+				: 0ull;
+
+			const uint64_t remUs = targetUs - nowUs;
+			if (remUs > effectiveSpinUs)
+			{
+				const uint64_t sleepUs = remUs - effectiveSpinUs;
+				if (!KernelWaitUs(sleepUs, targetUs - effectiveSpinUs, shouldStop))
+					return false;
+			}
+
+			if (shouldStop())
+				return false;
+
+			if (spinTailUs > 0ull)
+			{
+				while (SteadyNowUs() < targetUs)
+				{
+					if (shouldStop())
+						return false;
+					PauseCpuSpin();
+				}
+			}
+
+			return !shouldStop();
+		}
+
+		bool WaitUntilTimePoint(Clock::time_point target,
+		                        uint64_t spinTailUs = 0ull,
+		                        const std::atomic<bool>* stopFlag = nullptr) noexcept
+		{
+			const int64_t targetUs = std::chrono::duration_cast<std::chrono::microseconds>(
+				target.time_since_epoch()).count();
+			if (targetUs <= 0)
+				return !m_canceled.load(std::memory_order_acquire) &&
+				       (stopFlag == nullptr || !stopFlag->load(std::memory_order_acquire));
+			return WaitUntilSteadyUs(static_cast<uint64_t>(targetUs), spinTailUs, stopFlag);
+		}
+
+	private:
+		void InitHandles(PacingTimerMode mode) noexcept
+		{
+			m_mode = mode;
+			m_isHighRes = false;
+#if defined(_WIN32)
+			m_timer = nullptr;
+			m_cancelEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+			if (mode == PacingTimerMode::ForceSleepUntil)
+				return;
+
+			if (mode == PacingTimerMode::Auto)
+			{
+				m_timer = ::CreateWaitableTimerExW(
+					nullptr,
+					nullptr,
+					CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+					TIMER_MODIFY_STATE | SYNCHRONIZE);
+				if (m_timer != nullptr)
+				{
+					m_isHighRes = true;
+					return;
+				}
+			}
+
+			// Graceful fallback for older Windows builds (< Win10 1803) or explicit fallback testing.
+			m_timer = ::CreateWaitableTimerW(nullptr, FALSE, nullptr);
+			m_isHighRes = false;
+#endif
+		}
+
+		void CloseHandles() noexcept
+		{
+#if defined(_WIN32)
+			if (m_timer != nullptr)
+			{
+				::CloseHandle(m_timer);
+				m_timer = nullptr;
+			}
+			if (m_cancelEvent != nullptr)
+			{
+				::CloseHandle(m_cancelEvent);
+				m_cancelEvent = nullptr;
+			}
+#endif
+			m_isHighRes = false;
+		}
+
+		template <typename StopFn>
+		bool KernelWaitUs(uint64_t sleepUs, uint64_t sleepTargetUs, StopFn&& shouldStop) noexcept
+		{
+			if (sleepUs == 0ull)
+				return !shouldStop();
+
+#if defined(_WIN32)
+			if (m_timer != nullptr)
+			{
+				// Relative negative 100 ns units (1 us = 10 ticks).
+				const uint64_t clampedUs = std::min<uint64_t>(sleepUs, 60'000'000ull);
+				LARGE_INTEGER due{};
+				due.QuadPart = -static_cast<LONGLONG>(std::max<uint64_t>(clampedUs, 1ull) * 10ull);
+				const BOOL armed = m_isHighRes
+					? ::SetWaitableTimerEx(m_timer, &due, 0, nullptr, nullptr, nullptr, 0)
+					: ::SetWaitableTimer(m_timer, &due, 0, nullptr, nullptr, FALSE);
+				if (armed != FALSE)
+				{
+					if (m_cancelEvent != nullptr)
+					{
+						HANDLE handles[2] = { m_timer, m_cancelEvent };
+						const DWORD rc = ::WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+						if (rc == WAIT_OBJECT_0 + 1)
+							return false;
+					}
+					else
+					{
+						::WaitForSingleObject(m_timer, INFINITE);
+					}
+					return !shouldStop();
+				}
+			}
+#endif
+
+			// Fallback when waitable timers are unavailable or explicitly bypassed.
+			// Slice long waits at <= 2 ms so Cancel() / stopFlag stay responsive.
+			while (true)
+			{
+				if (shouldStop())
+					return false;
+				const uint64_t nowUs = SteadyNowUs();
+				if (nowUs >= sleepTargetUs)
+					return true;
+				const uint64_t stepTargetUs = std::min<uint64_t>(sleepTargetUs, nowUs + 2000ull);
+				std::this_thread::sleep_until(Clock::time_point(std::chrono::microseconds(stepTargetUs)));
+			}
+		}
+
+		PacingTimerMode m_mode = PacingTimerMode::Auto;
+		bool m_isHighRes = false;
+		std::atomic<bool> m_canceled{ false };
+#if defined(_WIN32)
+		HANDLE m_timer = nullptr;
+		HANDLE m_cancelEvent = nullptr;
+#endif
+	};
+} // namespace Rollback

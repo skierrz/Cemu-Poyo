@@ -379,6 +379,12 @@ namespace ForGloryOnline::CoreBackend::Detail
 			std::vector<Rollback::GekkoAdvanceOp>& outOps) override;
 		void PaceAndSampleSubframe(uint64_t nextInputFrame,
 		                           const std::function<Rollback::PadInput(double phase)>& sampleLocal) override;
+		bool OnHardwareGcReport(uint32_t adapterIndex, uint32_t port,
+		                        const GameCube::PadStatus& status,
+		                        GameCube::Clock::time_point timestamp) noexcept override;
+		bool OnMappedSubframeReport(const Rollback::PadInput& sampled,
+		                            GameCube::Clock::time_point timestamp) noexcept override;
+		bool IsPrepaidRollbackPending() const noexcept override;
 		void OnFrameChecksum(int32_t frame, uint64_t ramHash, uint32_t gameplayCrc) override;
 		Rollback::NetHudMetrics BuildNetHudMetrics() const override;
 		Rollback::NetStats Stats() const override;

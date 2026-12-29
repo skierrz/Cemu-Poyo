@@ -2,6 +2,7 @@
 
 #include "Cafe/Rollback/BrawlOnlineBridge.h"
 #include "Cafe/Rollback/Rollback.h"
+#include "Cafe/Rollback/SubframeInputHistory.h"
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -88,6 +89,12 @@ namespace Rollback
 			std::vector<GekkoAdvanceOp>& outOps) = 0;
 		virtual void PaceAndSampleSubframe(uint64_t nextInputFrame,
 		                                   const std::function<PadInput(double phase)>& sampleLocal) = 0;
+		virtual bool OnHardwareGcReport(uint32_t /*adapterIndex*/, uint32_t /*port*/,
+		                                const GameCube::PadStatus& /*status*/,
+		                                GameCube::Clock::time_point /*timestamp*/) noexcept { return false; }
+		virtual bool OnMappedSubframeReport(const PadInput& /*sampled*/,
+		                                    GameCube::Clock::time_point /*timestamp*/) noexcept { return false; }
+		virtual bool IsPrepaidRollbackPending() const noexcept { return false; }
 		virtual void OnFrameChecksum(int32_t /*frame*/, uint64_t /*ramHash*/, uint32_t /*gameplayCrc*/) {}
 		virtual NetHudMetrics BuildNetHudMetrics() const = 0;
 		virtual NetStats Stats() const = 0;
@@ -108,8 +115,16 @@ namespace Rollback
 	class RollbackNet
 	{
 	public:
+		RollbackNet() = default;
+		~RollbackNet();
 		void SetTransportAdapter(ITransportAdapter* adapter) noexcept { m_transport = adapter; }
 		ITransportAdapter* GetTransportAdapter() const noexcept { return m_transport; }
+		void SetMappedSamplerFn(std::function<bool(PadInput&)> fn) { m_mappedSamplerFn = std::move(fn); }
+		bool TryGetMappedPadAt(GameCube::Clock::time_point due, PadInput& out) const noexcept;
+		bool IsPrepaidRollbackPending() const noexcept
+		{
+			return m_transport ? m_transport->IsPrepaidRollbackPending() : false;
+		}
 		void NotifyFrameChecksum(int32_t frame, uint64_t ramHash, uint32_t gameplayCrc)
 		{
 			if (m_transport)
@@ -219,6 +234,7 @@ namespace Rollback
 			std::vector<GekkoAdvanceOp>& outOps);
 
 		// Read local input from optional CEMU_NET_SCRIPT (supports subframe fractional timestamps).
+		bool HasLocalScript() const noexcept { return !m_script.empty(); }
 		bool TryReadLocalScriptInput(uint64_t frameIndex, double subframePhase, PadInput& out) const;
 
 		// Pace 60 Hz frame with BrawlOnline's gekko_frames_ahead() speed adjustment,
@@ -401,5 +417,7 @@ namespace Rollback
 		NetStats m_stats{};
 		std::atomic<uint64_t> m_postMatchStallTimeoutNs{ 0u };
 		ITransportAdapter* m_transport = nullptr;
+		std::function<bool(PadInput&)> m_mappedSamplerFn;
+		MappedInputSamplerT<PadInput> m_mappedSampler;
 	};
 }

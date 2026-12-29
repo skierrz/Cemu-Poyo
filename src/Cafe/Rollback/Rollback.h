@@ -239,6 +239,8 @@ namespace Rollback
 	};
 	bool TryGetRollbackInput(int32_t channel, PadInput& out);
 	bool TryGetRollbackGCInput(int32_t port, GameCube::PadStatus& out);
+	// Queries the 1000 Hz online mapped-controller sampler's MappedHistory<512> at scheduled `due`.
+	bool TryGetMappedHostGcPadAt(GameCube::Clock::time_point due, GameCube::PadStatus& outPad) noexcept;
 
 	struct ReplayPlaybackFrame
 	{

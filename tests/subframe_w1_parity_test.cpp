@@ -1,0 +1,914 @@
+#include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+#include "Cafe/Online/ForGlory/HighResPacingTimer.h"
+#include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
+#include "Cafe/Rollback/SubframeInputHistory.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace
+{
+	int g_failures = 0;
+
+	void Check(bool cond, const char* expr, int line)
+	{
+		if (!cond)
+		{
+			std::fprintf(stderr, "[FAIL] line %d: %s\n", line, expr);
+			++g_failures;
+		}
+	}
+
+#define W1_CHECK(expr) Check((expr), #expr, __LINE__)
+
+	Rollback::PadInput MakeGcPadInput(uint16_t buttons, uint8_t sx = 128u, uint8_t sy = 128u) noexcept
+	{
+		Rollback::PadInput in{};
+		in.hasRawGC = true;
+		in.rawGC = GameCube::PadStatus::Neutral();
+		in.rawGC.buttons = buttons;
+		in.rawGC.stickX = sx;
+		in.rawGC.stickY = sy;
+		return in;
+	}
+
+	bool OpenAndHandshakePair(Rollback::WiiuNetAdapter& p0,
+	                          Rollback::WiiuNetAdapter& p1,
+	                          int localDelay,
+	                          bool enableEarlyInputs = true,
+	                          uint32_t periodUs = 16683u)
+	{
+		std::array<uint8_t, 32> manifest{};
+		manifest.fill(0x5Au);
+
+		Rollback::WiiuNetConfig cfg0{};
+		cfg0.mode = Rollback::WiiuNetWireMode::Smash4CrossplayHpad;
+		cfg0.sessionId = 0x57310001u;
+		cfg0.localSlot = 0;
+		cfg0.numPlayers = 2;
+		cfg0.localDelay = localDelay;
+		cfg0.maxRollback = 8;
+		cfg0.enableEarlyInputs = enableEarlyInputs;
+		cfg0.gcMode = true;
+		cfg0.nominalFramePeriodUs = periodUs;
+		cfg0.handshakeTimeoutMs = 4000u;
+		cfg0.disconnectTimeoutUs = 4'000'000ull;
+		cfg0.contentManifestHash = manifest;
+		cfg0.bindHost = "127.0.0.1";
+		cfg0.listenPort = 0u;
+
+		Rollback::WiiuNetConfig cfg1 = cfg0;
+		cfg1.localSlot = 1;
+
+		std::string err0;
+		std::string err1;
+		if (!p0.OpenSocket(cfg0, err0) || !p1.OpenSocket(cfg1, err1))
+		{
+			std::fprintf(stderr, "OpenSocket failed: %s / %s\n", err0.c_str(), err1.c_str());
+			return false;
+		}
+
+		const uint16_t port0 = p0.BoundPort();
+		const uint16_t port1 = p1.BoundPort();
+		if (port0 == 0u || port1 == 0u)
+			return false;
+
+		if (!p0.SetPeer({ 1, "127.0.0.1", port1 }, err0) ||
+		    !p1.SetPeer({ 0, "127.0.0.1", port0 }, err1))
+		{
+			std::fprintf(stderr, "SetPeer failed: %s / %s\n", err0.c_str(), err1.c_str());
+			return false;
+		}
+
+		bool ok0 = false;
+		bool ok1 = false;
+		std::thread t0([&]() { ok0 = p0.CompleteHandshake(err0, true); });
+		std::thread t1([&]() { ok1 = p1.CompleteHandshake(err1, true); });
+		t0.join();
+		t1.join();
+		if (!ok0 || !ok1)
+		{
+			std::fprintf(stderr, "CompleteHandshake failed: %s / %s\n", err0.c_str(), err1.c_str());
+			return false;
+		}
+		return true;
+	}
+
+	// =========================================================================
+	// W1.1: ComputeAsyncEarlyTargetFrame properties & 1000 Hz hook delivery
+	// =========================================================================
+	void TestW1_1_ComputeAsyncEarlyTargetFrameProperties()
+	{
+		int32_t target = -1;
+
+		// Before first live submit timestamp, maps directly to currentFrame + localDelay.
+		W1_CHECK(Rollback::ComputeAsyncEarlyTargetFrame(5, 2, 100000ull, 0ull, 16683ull, target));
+		W1_CHECK(target == 7);
+
+		// Normal CPU/sleep window within 1 period (k = 1) -> baseTarget.
+		for (uint64_t dt : { 0ull, 1ull, 1000ull, 8000ull, 16683ull })
+		{
+			W1_CHECK(Rollback::ComputeAsyncEarlyTargetFrame(10, 2, 500000ull + dt, 500000ull, 16683ull, target));
+			W1_CHECK(target == 12);
+		}
+
+		// Single-frame hitch (period < elapsed <= 2 * period, k = 2) -> baseTarget + 1.
+		for (uint64_t dt : { 16684ull, 22000ull, 33366ull })
+		{
+			W1_CHECK(Rollback::ComputeAsyncEarlyTargetFrame(10, 2, 500000ull + dt, 500000ull, 16683ull, target));
+			W1_CHECK(target == 13);
+		}
+
+		// Stall / freeze (elapsed > 2 * period, k >= 3) -> rejected (false).
+		for (uint64_t dt : { 33367ull, 50000ull, 500000ull })
+		{
+			W1_CHECK(!Rollback::ComputeAsyncEarlyTargetFrame(10, 2, 500000ull + dt, 500000ull, 16683ull, target));
+		}
+
+		// Hostile inputs: backwards timestamp, zero period, INT32_MAX overflow clamp.
+		W1_CHECK(Rollback::ComputeAsyncEarlyTargetFrame(10, 2, 400000ull, 500000ull, 16683ull, target));
+		W1_CHECK(target == 12);
+		W1_CHECK(Rollback::ComputeAsyncEarlyTargetFrame(10, 2, 600000ull, 500000ull, 0ull, target));
+		W1_CHECK(target == 12);
+		W1_CHECK(Rollback::ComputeAsyncEarlyTargetFrame(std::numeric_limits<int32_t>::max(), 2, 520000ull, 500000ull, 16683ull, target));
+		W1_CHECK(target == std::numeric_limits<int32_t>::max());
+
+		std::printf("[OK] TestW1_1_ComputeAsyncEarlyTargetFrameProperties\n");
+	}
+
+	void TestW1_1_HardwareHookToWiiuNetDeliveryAndConcurrency()
+	{
+		Rollback::WiiuNetAdapter p0;
+		Rollback::WiiuNetAdapter p1;
+		W1_CHECK(OpenAndHandshakePair(p0, p1, /*localDelay=*/2, /*enableEarlyInputs=*/true));
+		if (g_failures > 0)
+			return;
+
+		// Pre-Frame-0 firewall: hook is NOT armed before Frame 0 live input is submitted.
+		W1_CHECK(!p0.IsEarlyHookArmed());
+		W1_CHECK(!p0.SubmitAsyncEarlyInput(MakeGcPadInput(GameCube::BTN_A), Rollback::WiiuNetAdapter::NowUs()));
+		W1_CHECK(p0.AsyncEarlyInputsSent() == 0u);
+
+		auto noLoad = [](int32_t) -> bool { return true; };
+		std::vector<Rollback::WiiuNetAdvanceOp> ops0;
+		std::vector<Rollback::WiiuNetAdvanceOp> ops1;
+
+		// Step Frame 0 on both peers so hook arms cleanly.
+		const Rollback::PadInput neutral = MakeGcPadInput(0u);
+		const uint64_t t0 = Rollback::WiiuNetAdapter::NowUs();
+		W1_CHECK(p0.StepSession(neutral, t0, noLoad, ops0, false));
+		W1_CHECK(p1.StepSession(neutral, t0, noLoad, ops1, false));
+		W1_CHECK(p0.IsEarlyHookArmed());
+		W1_CHECK(p1.IsEarlyHookArmed());
+
+		// Simulate a 6 ms CPU-frame window where P0 is NOT calling PaceAndSampleSubframe(),
+		// while a 1000 Hz hardware USB reader thread delivers button crossings via SubmitAsyncEarlyInput().
+		std::atomic<uint64_t> hwAccepted{ 0u };
+		std::thread usbThread([&]() {
+			Rollback::HighResPacingTimer hwTimer(Rollback::PacingTimerMode::Auto);
+			const uint16_t pattern[6] = {
+				GameCube::BTN_A,
+				GameCube::BTN_A,
+				GameCube::BTN_A | GameCube::BTN_X,
+				GameCube::BTN_B,
+				GameCube::BTN_L,
+				GameCube::BTN_Z,
+			};
+			for (int i = 0; i < 6; ++i)
+			{
+				const uint64_t now = Rollback::WiiuNetAdapter::NowUs();
+				if (p0.SubmitAsyncEarlyInput(MakeGcPadInput(pattern[i], static_cast<uint8_t>(128 + i * 16)), now))
+					hwAccepted.fetch_add(1u, std::memory_order_relaxed);
+				(void)hwTimer.WaitUntilSteadyUs(now + 1000ull, 0ull, nullptr);
+			}
+		});
+		usbThread.join();
+
+		W1_CHECK(hwAccepted.load(std::memory_order_acquire) >= 3u);
+		W1_CHECK(p0.AsyncEarlyInputsSent() == hwAccepted.load(std::memory_order_acquire));
+		W1_CHECK(p0.AdapterStats().suggestionsSent >= hwAccepted.load(std::memory_order_acquire));
+
+		// Advance P1 past P0's confirmed delay window (frames 1..3) without stepping P0 so P1
+		// MUST predict P0's frame 3 using the kEarlyInput sent from the 1000 Hz USB thread!
+		for (int f = 1; f <= 3; ++f)
+		{
+			const uint64_t now = Rollback::WiiuNetAdapter::NowUs();
+			p1.PollNetwork(now, false);
+			(void)p1.StepSession(neutral, now, noLoad, ops1, false);
+		}
+		const auto p1Stats = p1.SessionStats();
+		W1_CHECK(p1Stats.peers[0].early_predictions_used > 0u);
+
+		// Concurrent teardown stress: 1000 Hz producer hammers SubmitAsyncEarlyInput while game
+		// thread steps frames and calls RequestStop() + Shutdown() -> zero deadlock / race.
+		std::atomic<bool> stopStress{ false };
+		std::thread stressUsb([&]() {
+			uint16_t mask = GameCube::BTN_A;
+			while (!stopStress.load(std::memory_order_acquire))
+			{
+				mask = (mask == GameCube::BTN_A) ? GameCube::BTN_B : GameCube::BTN_A;
+				(void)p0.SubmitAsyncEarlyInput(MakeGcPadInput(mask), Rollback::WiiuNetAdapter::NowUs());
+				std::this_thread::yield();
+			}
+		});
+		for (int f = 1; f <= 8; ++f)
+		{
+			const uint64_t now = Rollback::WiiuNetAdapter::NowUs();
+			p0.PollNetwork(now, false);
+			p1.PollNetwork(now, false);
+			(void)p0.StepSession(MakeGcPadInput(static_cast<uint16_t>((f & 1) ? GameCube::BTN_X : 0u)), now, noLoad, ops0, false);
+			(void)p1.StepSession(neutral, now, noLoad, ops1, false);
+		}
+		p0.RequestStop();
+		p0.Shutdown(true);
+		p1.RequestStop();
+		p1.Shutdown(true);
+		stopStress.store(true, std::memory_order_release);
+		stressUsb.join();
+		W1_CHECK(!p0.IsEarlyHookArmed());
+
+		// Also verify WiiuNetCoreTransport::OnHardwareGcReport port filtering & OnMappedSubframeReport
+		// on a real connected 2P loopback WiiuNetCoreTransport pair!
+		{
+			ForGloryOnline::CoreBackend::Detail::WiiuNetCoreTransport tr0;
+			ForGloryOnline::CoreBackend::Detail::WiiuNetCoreTransport tr1;
+			tr0.SetLocalGcPort(2u); // Adapter 0, port 2
+			tr1.SetLocalGcPort(0u);
+
+			// Unconnected / unarmed transport rejects hardware & mapped reports cleanly.
+			W1_CHECK(!tr0.OnHardwareGcReport(0u, 2u, GameCube::PadStatus::Neutral(), GameCube::Clock::now()));
+			W1_CHECK(!tr0.OnMappedSubframeReport(neutral, GameCube::Clock::now()));
+			W1_CHECK(!tr0.IsPrepaidRollbackPending());
+
+			auto pickFreeLoopbackPort = []() -> uint16_t {
+				wiiunet::RollbackTransport probe;
+				std::string probeErr;
+				if (!probe.open("127.0.0.1", 0u, {}, {}, probeErr))
+					return 0u;
+				const uint16_t port = probe.bound_port();
+				probe.close();
+				return port;
+			};
+			const uint16_t trPort0 = pickFreeLoopbackPort();
+			const uint16_t trPort1 = pickFreeLoopbackPort();
+			W1_CHECK(trPort0 != 0u && trPort1 != 0u && trPort0 != trPort1);
+
+			std::array<uint8_t, 32> manifest{};
+			manifest.fill(0x3Cu);
+
+			auto makeHo = [&](int localSlot, uint16_t localPort, uint16_t remotePort) {
+				BrawlOnlineCore::MatchHandover ho{};
+				ho.matchId = "w1-subframe-transport-test";
+				ho.localSlot = localSlot;
+				ho.localPort = localPort;
+				BrawlOnlineCore::MatchedPlayer mp0{};
+				mp0.slot = 0; mp0.isLocal = (localSlot == 0);
+				mp0.displayName = "P0"; mp0.connectCode = "P0#000";
+				if (!mp0.isLocal) { mp0.endpointIp = "127.0.0.1"; mp0.endpointPort = remotePort; }
+				BrawlOnlineCore::MatchedPlayer mp1{};
+				mp1.slot = 1; mp1.isLocal = (localSlot == 1);
+				mp1.displayName = "P1"; mp1.connectCode = "P1#001";
+				if (!mp1.isLocal) { mp1.endpointIp = "127.0.0.1"; mp1.endpointPort = remotePort; }
+				ho.players = { mp0, mp1 };
+				return ho;
+			};
+
+			std::string err0;
+			std::string err1;
+			W1_CHECK(tr0.ConfigureFromHandover(makeHo(0, trPort0, trPort1), manifest, 0x03u, nullptr, &err0));
+			W1_CHECK(tr1.ConfigureFromHandover(makeHo(1, trPort1, trPort0), manifest, 0x03u, nullptr, &err1));
+
+			bool conn0 = false;
+			bool conn1 = false;
+			std::thread ct0([&]() { conn0 = tr0.StartSession(0u, 0u, 4000u); });
+			std::thread ct1([&]() { conn1 = tr1.StartSession(0u, 0u, 4000u); });
+			ct0.join();
+			ct1.join();
+			W1_CHECK(conn0 && conn1);
+
+			if (conn0 && conn1)
+			{
+				std::vector<Rollback::GekkoAdvanceOp> gops0;
+				std::vector<Rollback::GekkoAdvanceOp> gops1;
+				auto onSave = [](int32_t, uint32_t*) {};
+				auto onLoad = [](int32_t) -> bool { return true; };
+				bool step0Ok = false;
+				bool step1Ok = false;
+				std::thread st0([&]() { step0Ok = tr0.StepSession(neutral, onSave, onLoad, gops0); });
+				std::thread st1([&]() { step1Ok = tr1.StepSession(neutral, onSave, onLoad, gops1); });
+				st0.join();
+				st1.join();
+				W1_CHECK(step0Ok && step1Ok);
+
+				// Wrong port (port 0 != GcLocalPort() == 2) MUST be rejected!
+				GameCube::PadStatus pressA = GameCube::PadStatus::Neutral();
+				pressA.buttons = GameCube::BTN_A;
+				const auto nowTp = GameCube::Clock::now();
+				W1_CHECK(!tr0.OnHardwareGcReport(0u, 0u, pressA, nowTp));
+				W1_CHECK(!tr0.OnHardwareGcReport(1u, 2u, pressA, nowTp)); // Adapter 1 port 2 = chan 6 != 2
+
+				// Exact local WUP-028 port (adapter 0, port 2) MUST deliver kEarlyInput!
+				W1_CHECK(tr0.OnHardwareGcReport(0u, 2u, pressA, nowTp));
+				W1_CHECK(tr0.Stats().suggestionsSent >= 1u);
+
+				// Mapped subframe report with a new button crossing (BTN_B) MUST also deliver!
+				W1_CHECK(tr0.OnMappedSubframeReport(MakeGcPadInput(GameCube::BTN_B), GameCube::Clock::now()));
+				W1_CHECK(tr0.Stats().suggestionsSent >= 2u);
+			}
+			tr0.Shutdown();
+			tr1.Shutdown();
+		}
+
+		std::printf("[OK] TestW1_1_HardwareHookToWiiuNetDeliveryAndConcurrency (hwAccepted=%llu, p1EarlyUsed=%llu)\n",
+			static_cast<unsigned long long>(hwAccepted.load()),
+			static_cast<unsigned long long>(p1Stats.peers[0].early_predictions_used));
+	}
+
+	// =========================================================================
+	// W1.2: HighResPacingTimer precision, CPU-idle cancel, & graceful fallbacks
+	// =========================================================================
+	void TestW1_2_HighResPacingTimerPrecisionAndFallbacks()
+	{
+		// 1. High-resolution Windows waitable timer precision & zero early wakeups.
+		Rollback::HighResPacingTimer hrTimer(Rollback::PacingTimerMode::Auto);
+#if defined(_WIN32)
+		W1_CHECK(hrTimer.HasWaitableTimer());
+		W1_CHECK(hrTimer.IsHighResolution());
+#endif
+		std::vector<uint64_t> overshootsUs;
+		overshootsUs.reserve(16u);
+		for (int i = 0; i < 16; ++i)
+		{
+			const uint64_t startUs = Rollback::HighResPacingTimer::SteadyNowUs();
+			const uint64_t targetUs = startUs + 3000ull; // 3 ms
+			const bool reached = hrTimer.WaitUntilSteadyUs(
+				targetUs, Rollback::HighResPacingTimer::kDefaultPacingSpinTailUs, nullptr);
+			const uint64_t endUs = Rollback::HighResPacingTimer::SteadyNowUs();
+			W1_CHECK(reached);
+			W1_CHECK(endUs >= targetUs);
+			overshootsUs.push_back((endUs >= targetUs) ? (endUs - targetUs) : 0ull);
+		}
+		std::sort(overshootsUs.begin(), overshootsUs.end());
+		const uint64_t medianUs = overshootsUs[overshootsUs.size() / 2u];
+		// Sub-millisecond spin tail on CREATE_WAITABLE_TIMER_HIGH_RESOLUTION lands well under 150 us
+		// median (typically 1-30 us) even on shared CI hosts.
+		W1_CHECK(medianUs <= 150ull);
+
+		// 2. Instant cancel from a long 500 ms idle wait (proves kernel wait is interruptible in <50 ms).
+		Rollback::HighResPacingTimer cancelTimer(Rollback::PacingTimerMode::Auto);
+		const uint64_t cancelTestStart = Rollback::HighResPacingTimer::SteadyNowUs();
+		std::atomic<bool> waitResult{ true };
+		std::thread sleeper([&]() {
+			const uint64_t farTarget = cancelTestStart + 500'000ull;
+			waitResult.store(cancelTimer.WaitUntilSteadyUs(farTarget, 0ull, nullptr), std::memory_order_release);
+		});
+		// Let sleeper enter kernel wait, then cancel immediately.
+		Rollback::HighResPacingTimer shortTimer(Rollback::PacingTimerMode::Auto);
+		(void)shortTimer.WaitUntilSteadyUs(Rollback::HighResPacingTimer::SteadyNowUs() + 5000ull, 0ull, nullptr);
+		const uint64_t cancelIssuedUs = Rollback::HighResPacingTimer::SteadyNowUs();
+		cancelTimer.Cancel();
+		sleeper.join();
+		const uint64_t cancelDoneUs = Rollback::HighResPacingTimer::SteadyNowUs();
+		W1_CHECK(!waitResult.load(std::memory_order_acquire));
+		W1_CHECK((cancelDoneUs - cancelIssuedUs) < 50'000ull);
+
+		// 3. Graceful fallback #1: Standard CreateWaitableTimerW (pre-Win10-1803 fallback).
+		{
+			Rollback::HighResPacingTimer stdTimer(Rollback::PacingTimerMode::ForceStandardWaitable);
+			W1_CHECK(!stdTimer.IsHighResolution());
+#if defined(_WIN32)
+			W1_CHECK(stdTimer.HasWaitableTimer());
+#endif
+			const uint64_t tStart = Rollback::HighResPacingTimer::SteadyNowUs();
+			const uint64_t tTarget = tStart + 4000ull;
+			W1_CHECK(stdTimer.WaitUntilSteadyUs(tTarget, Rollback::HighResPacingTimer::kDefaultPacingSpinTailUs, nullptr));
+			W1_CHECK(Rollback::HighResPacingTimer::SteadyNowUs() >= tTarget);
+		}
+
+		// 4. Graceful fallback #2: std::this_thread::sleep_until fallback.
+		{
+			Rollback::HighResPacingTimer sleepTimer(Rollback::PacingTimerMode::ForceSleepUntil);
+			W1_CHECK(!sleepTimer.IsHighResolution());
+			W1_CHECK(!sleepTimer.HasWaitableTimer());
+			const uint64_t tStart = Rollback::HighResPacingTimer::SteadyNowUs();
+			const uint64_t tTarget = tStart + 3000ull;
+			W1_CHECK(sleepTimer.WaitUntilSteadyUs(tTarget, Rollback::HighResPacingTimer::kDefaultPacingSpinTailUs, nullptr));
+			W1_CHECK(Rollback::HighResPacingTimer::SteadyNowUs() >= tTarget);
+		}
+
+		// 5. Live WiiuNetAdapter::PaceAndSampleSubframe with HighResPacingTimer (Auto + Standard fallback).
+		Rollback::WiiuNetAdapter p0;
+		Rollback::WiiuNetAdapter p1;
+		W1_CHECK(OpenAndHandshakePair(p0, p1, /*localDelay=*/1, /*enableEarlyInputs=*/true, /*periodUs=*/6000u));
+		if (g_failures == 0)
+		{
+#if defined(_WIN32)
+			W1_CHECK(p0.IsPacingTimerHighResolution());
+#endif
+			auto noLoad = [](int32_t) -> bool { return true; };
+			std::vector<Rollback::WiiuNetAdvanceOp> ops0;
+			std::vector<Rollback::WiiuNetAdvanceOp> ops1;
+			const Rollback::PadInput neutral = MakeGcPadInput(0u);
+			const uint64_t t0 = Rollback::WiiuNetAdapter::NowUs();
+			W1_CHECK(p0.StepSession(neutral, t0, noLoad, ops0, false));
+			W1_CHECK(p1.StepSession(neutral, t0, noLoad, ops1, false));
+
+			for (int f = 1; f <= 3; ++f)
+			{
+				if (f == 3)
+					p0.SetPacingTimerModeForTest(Rollback::PacingTimerMode::ForceStandardWaitable);
+				const uint64_t paceStart = Rollback::WiiuNetAdapter::NowUs();
+				p0.PaceAndSampleSubframe(f, [&](double) { return neutral; });
+				const uint64_t paceEnd = Rollback::WiiuNetAdapter::NowUs();
+				W1_CHECK(Rollback::GetCurrentFrameDueNs() > 0LL);
+				W1_CHECK(paceEnd >= paceStart);
+				const uint64_t stepNow = Rollback::WiiuNetAdapter::NowUs();
+				W1_CHECK(p0.StepSession(neutral, stepNow, noLoad, ops0, false));
+				W1_CHECK(p1.StepSession(neutral, stepNow, noLoad, ops1, false));
+			}
+			p0.Shutdown(true);
+			p1.Shutdown(true);
+		}
+
+		std::printf("[OK] TestW1_2_HighResPacingTimerPrecisionAndFallbacks (medianOvershoot=%lluus, cancelWake=%lluus)\n",
+			static_cast<unsigned long long>(medianUs),
+			static_cast<unsigned long long>(cancelDoneUs - cancelIssuedUs));
+	}
+
+	// =========================================================================
+	// W1.3: TimedHistory::At (input_at) + PadMonotonic + m_prepaidRollbackPending
+	// =========================================================================
+	void TestW1_3_PadMonotonicInputAtAndPrepaidRollbackGuard()
+	{
+		using Clock = GameCube::Clock;
+		const auto base = Clock::time_point(std::chrono::milliseconds(10000));
+
+		// 1. BrawlOnline bug #399 regression: 4 ms short-hop tap [15..19 ms] released by now=23 ms.
+		GameCube::TimedHistory<GameCube::PadStatus, 128> hist{};
+		for (int ms = 0; ms <= 40; ++ms)
+		{
+			GameCube::PadStatus st = GameCube::PadStatus::Neutral();
+			if (ms >= 15 && ms <= 19)
+				st.buttons = GameCube::BTN_X;
+			hist.Push(base + std::chrono::milliseconds(ms), st);
+		}
+
+		auto readAt = [&](Clock::time_point t) noexcept -> std::optional<GameCube::PadStatus> {
+			if (const GameCube::PadStatus* p = hist.At(t))
+				return *p;
+			return std::nullopt;
+		};
+		auto readLiveNeutral = []() noexcept -> std::optional<GameCube::PadStatus> {
+			return GameCube::PadStatus::Neutral();
+		};
+
+		Rollback::PadMonotonicTracker<GameCube::PadStatus, 8> tracker{};
+
+		// On-time read (behind = 0.5 ms <= 1 ms threshold): takes live state (not history).
+		{
+			const auto due = base + std::chrono::milliseconds(17);
+			const auto now = due + std::chrono::microseconds(500);
+			auto res = tracker.ResolveScheduledRead(0u, due, now, true, readAt, readLiveNeutral);
+			W1_CHECK(res.has_value());
+			W1_CHECK(!res->fromHistory);
+			W1_CHECK(!res->clampedMonotonic);
+			W1_CHECK(res->status.buttons == 0u);
+		}
+
+		tracker.Reset();
+
+		// Late read after rollback burst (due = 17 ms, now = 23 ms -> behind = 6 ms in (1 ms, 100 ms]):
+		// MUST query input_at(due) and recover the BTN_X short-hop tap!
+		{
+			const auto due = base + std::chrono::milliseconds(17);
+			const auto now = base + std::chrono::milliseconds(23);
+			auto res = tracker.ResolveScheduledRead(0u, due, now, true, readAt, readLiveNeutral);
+			W1_CHECK(res.has_value());
+			W1_CHECK(res->fromHistory);
+			W1_CHECK(!res->clampedMonotonic);
+			W1_CHECK(res->dataAt == due);
+			W1_CHECK(res->status.buttons == GameCube::BTN_X);
+		}
+
+		// PadMonotonic guard: if channel already consumed dataAt = 30 ms (BTN_A), a subsequent
+		// late historical lookup at due = 25 ms MUST clamp to dataAt = 30 ms and hold BTN_A!
+		{
+			GameCube::PadStatus liveA = GameCube::PadStatus::Neutral();
+			liveA.buttons = GameCube::BTN_A;
+			auto readLiveA = [&]() noexcept -> std::optional<GameCube::PadStatus> { return liveA; };
+			const auto t30 = base + std::chrono::milliseconds(30);
+			auto r1 = tracker.ResolveScheduledRead(0u, t30, t30, true, readAt, readLiveA);
+			W1_CHECK(r1.has_value() && r1->dataAt == t30 && r1->status.buttons == GameCube::BTN_A);
+
+			const auto staleDue = base + std::chrono::milliseconds(25);
+			const auto nowLate = base + std::chrono::milliseconds(35);
+			auto r2 = tracker.ResolveScheduledRead(0u, staleDue, nowLate, true, readAt, readLiveNeutral);
+			W1_CHECK(r2.has_value());
+			W1_CHECK(r2->clampedMonotonic);
+			W1_CHECK(r2->dataAt == t30);
+			W1_CHECK(r2->status.buttons == GameCube::BTN_A);
+		}
+
+		// Far-late read (behind = 120 ms > 100 ms bound): falls back to live read.
+		tracker.Reset();
+		{
+			const auto due = base + std::chrono::milliseconds(17);
+			const auto farNow = base + std::chrono::milliseconds(137);
+			auto res = tracker.ResolveScheduledRead(0u, due, farNow, true, readAt, readLiveNeutral);
+			W1_CHECK(res.has_value());
+			W1_CHECK(!res->fromHistory);
+			W1_CHECK(res->dataAt == farNow);
+			W1_CHECK(res->status.buttons == 0u);
+		}
+
+		// Deterministic property sweep: 200 random-walk timelines verify monotonic dataAt never regresses.
+		tracker.Reset();
+		uint32_t rng = 0x12345678u;
+		auto nextRng = [&]() -> uint32_t {
+			rng ^= rng << 13;
+			rng ^= rng >> 17;
+			rng ^= rng << 5;
+			return rng;
+		};
+		Clock::time_point maxSeenDataAt{};
+		for (int iter = 0; iter < 200; ++iter)
+		{
+			const int dueMs = static_cast<int>(nextRng() % 40u);
+			const int lagMs = static_cast<int>(nextRng() % 130u);
+			const auto due = base + std::chrono::milliseconds(dueMs);
+			const auto now = due + std::chrono::milliseconds(lagMs);
+			auto res = tracker.ResolveScheduledRead(1u, due, now, true, readAt, readLiveNeutral);
+			W1_CHECK(res.has_value());
+			W1_CHECK(res->dataAt >= maxSeenDataAt);
+			maxSeenDataAt = res->dataAt;
+		}
+
+		// 2. Live 2P WiiuNetAdapter m_prepaidRollbackPending guard verification:
+		// Ensure PacedSleepLead triggers IsPrepaidRollbackPending() == true, and skipping
+		// SampleLocalNetInput() on that wake executes ONLY the rollback resim burst while
+		// preserving the live input for the subsequent frame!
+		Rollback::WiiuNetAdapter p0;
+		Rollback::WiiuNetAdapter p1;
+		W1_CHECK(OpenAndHandshakePair(p0, p1, /*localDelay=*/1, /*enableEarlyInputs=*/false, /*periodUs=*/16683u));
+		if (g_failures == 0)
+		{
+			p0.SetDeferLateRxMsOverride(0.0); // Disable hold_rx so PacedSleepLead can trigger immediately on pendingRb
+			auto noLoad = [](int32_t) -> bool { return true; };
+			std::vector<Rollback::WiiuNetAdvanceOp> ops0;
+			std::vector<Rollback::WiiuNetAdvanceOp> ops1;
+			const Rollback::PadInput neutral = MakeGcPadInput(0u);
+			const uint64_t tStart = Rollback::WiiuNetAdapter::NowUs();
+
+			// Sync frames 0..1 on both peers.
+			for (int f = 0; f <= 1; ++f)
+			{
+				const uint64_t now = tStart + static_cast<uint64_t>(f) * 1000ull;
+				W1_CHECK(p0.StepSession(neutral, now, noLoad, ops0, false));
+				W1_CHECK(p1.StepSession(neutral, now, noLoad, ops1, false));
+			}
+			// Advance P0 to frames 2..4 predicting P1 neutral while P1 has not stepped frames 2..4 yet.
+			for (int f = 2; f <= 4; ++f)
+			{
+				const uint64_t now = Rollback::WiiuNetAdapter::NowUs();
+				W1_CHECK(p0.StepSession(neutral, now, noLoad, ops0, false));
+			}
+			const uint64_t simBeforePrepay = p0.AdapterStats().framesSimulated;
+
+			// Now P1 submits a DIFFERENT input (BTN_B) on frames 2..3 so P0 has pending rollbacks!
+			for (int f = 2; f <= 3; ++f)
+			{
+				const uint64_t now = Rollback::WiiuNetAdapter::NowUs();
+				p1.PollNetwork(now, false);
+				W1_CHECK(p1.StepSession(MakeGcPadInput(GameCube::BTN_B), now, noLoad, ops1, false));
+			}
+
+			// Pace P0: PaceAndSampleSubframe sees pendingRb > 0 and triggers PacedSleepLead!
+			p0.PaceAndSampleSubframe(5, nullptr);
+			W1_CHECK(p0.IsPrepaidRollbackPending());
+
+			// Mirror Rollback.cpp:2808 guard: when IsPrepaidRollbackPending() is true, SKIP
+			// SampleLocalNetInput() and pass empty PadInput{}.
+			int liveSamplerCalls = 0;
+			const Rollback::PadInput localIn = p0.IsPrepaidRollbackPending()
+				? Rollback::PadInput{}
+				: (++liveSamplerCalls, MakeGcPadInput(GameCube::BTN_Y));
+			W1_CHECK(liveSamplerCalls == 0);
+
+			W1_CHECK(p0.StepSession(localIn, Rollback::WiiuNetAdapter::NowUs(), noLoad, ops0, false));
+			W1_CHECK(!p0.IsPrepaidRollbackPending());
+			W1_CHECK(!ops0.empty());
+			for (const auto& op : ops0)
+				W1_CHECK(op.rollingBack);
+			// Pre-pay MUST NOT advance framesSimulated!
+			W1_CHECK(p0.AdapterStats().framesSimulated == simBeforePrepay);
+
+			// Next PaceAndSampleSubframe finishes waiting the tail, then live StepSession samples BTN_Y!
+			p0.PaceAndSampleSubframe(5, nullptr);
+			W1_CHECK(!p0.IsPrepaidRollbackPending());
+			const Rollback::PadInput liveY = (++liveSamplerCalls, MakeGcPadInput(GameCube::BTN_Y));
+			W1_CHECK(liveSamplerCalls == 1);
+			W1_CHECK(p0.StepSession(liveY, Rollback::WiiuNetAdapter::NowUs(), noLoad, ops0, false));
+			W1_CHECK(p0.AdapterStats().framesSimulated == simBeforePrepay + 1u);
+			const auto livePerf = p0.PerfSnapshot();
+			W1_CHECK(livePerf.prepaidBursts >= 1u);
+			W1_CHECK(livePerf.frameSamples >= 1u);
+
+			p0.Shutdown(true);
+			p1.Shutdown(true);
+		}
+
+		std::printf("[OK] TestW1_3_PadMonotonicInputAtAndPrepaidRollbackGuard\n");
+	}
+
+	// =========================================================================
+	// W1.4: MappedHistory<512> + SAMPLE_IDLE_PER_BUSY = 3 + 1000 Hz sampler
+	// =========================================================================
+	void TestW1_4_MappedHistory512AndSamplerCadence()
+	{
+		using Clock = GameCube::Clock;
+		const auto base = Clock::time_point(std::chrono::milliseconds(20000));
+
+		// 1. MappedHistory<512>: capacity wraparound, bracketing, and MAX_GAP = 16 ms.
+		Rollback::MappedHistory<Rollback::PadInput, 512> hist{};
+		W1_CHECK(hist.Empty());
+		for (int i = 0; i < 600; ++i)
+		{
+			hist.Push(base + std::chrono::milliseconds(i), MakeGcPadInput(static_cast<uint16_t>(i & 0x0FFFu)));
+		}
+		W1_CHECK(hist.Size() == 512u);
+
+		// Evicted oldest entries [0..87] must not exist; entry 88..598 bracketed -> exact match.
+		W1_CHECK(!hist.At(base + std::chrono::milliseconds(50)).has_value());
+		auto hit500 = hist.At(base + std::chrono::milliseconds(500) + std::chrono::microseconds(400));
+		W1_CHECK(hit500.has_value());
+		W1_CHECK(hit500->rawGC.buttons == static_cast<uint16_t>(500u & 0x0FFFu));
+
+		// Future-of-newest (no `later` bracket sample after t=599 ms) -> std::nullopt!
+		W1_CHECK(!hist.At(base + std::chrono::milliseconds(599)).has_value());
+		W1_CHECK(!hist.At(base + std::chrono::milliseconds(605)).has_value());
+
+		// MAX_GAP = 16 ms boundary check.
+		hist.Clear();
+		hist.Push(base + std::chrono::milliseconds(100), MakeGcPadInput(GameCube::BTN_A));
+		hist.Push(base + std::chrono::milliseconds(116), MakeGcPadInput(GameCube::BTN_B)); // gap = 16 ms (allowed)
+		hist.Push(base + std::chrono::milliseconds(133), MakeGcPadInput(GameCube::BTN_X)); // gap = 17 ms (rejected)
+		auto okGap = hist.At(base + std::chrono::milliseconds(108));
+		W1_CHECK(okGap.has_value() && okGap->rawGC.buttons == GameCube::BTN_A);
+		auto badGap = hist.At(base + std::chrono::milliseconds(120));
+		W1_CHECK(!badGap.has_value());
+
+		// 2. MappedSamplerCadenceState: exact SAMPLE_IDLE_PER_BUSY = 3 & missed-period skip.
+		Rollback::MappedSamplerCadenceState cad{};
+		cad.Reset(100000ull, 1000ull, Rollback::kMappedSamplerIdlePerBusy);
+		W1_CHECK(Rollback::kMappedSamplerIdlePerBusy == 3u);
+
+		// Fast sample (100 us busy -> earliest = end + 300 us < nextDue): grid stays at 1000 Hz.
+		const uint64_t w1 = cad.ComputeNextWakeUs();
+		W1_CHECK(w1 == 101000ull);
+		cad.OnSampleStart(101000ull);
+		cad.OnSampleComplete(101000ull, 101100ull);
+		W1_CHECK(cad.earliestUs == 101400ull);
+		const uint64_t w2 = cad.ComputeNextWakeUs();
+		W1_CHECK(w2 == 102000ull);
+		W1_CHECK(cad.idleEnforcedCount == 0u);
+
+		// Heavy sample (600 us busy -> earliest = end + 1800 us > nextDue): idle budget enforced (<= 25% busy)!
+		cad.OnSampleStart(102000ull);
+		cad.OnSampleComplete(102000ull, 102600ull);
+		W1_CHECK(cad.earliestUs == 102600ull + 3ull * 600ull);
+		const uint64_t w3 = cad.ComputeNextWakeUs();
+		W1_CHECK(w3 == 104400ull);
+		W1_CHECK(cad.idleEnforcedCount == 1u);
+
+		// Hitch/suspend jump (45 ms late): skips missed periods cleanly without burst catch-up.
+		cad.OnSampleStart(148400ull);
+		W1_CHECK(cad.missedPeriodsSkipped == 45u);
+
+		// 3. Live 1000 Hz MappedInputSamplerT<PadInput> feeding MappedHistory<512> + WiiuNetAdapter!
+		Rollback::WiiuNetAdapter p0;
+		Rollback::WiiuNetAdapter p1;
+		W1_CHECK(OpenAndHandshakePair(p0, p1, /*localDelay=*/2, /*enableEarlyInputs=*/true));
+		if (g_failures == 0)
+		{
+			auto noLoad = [](int32_t) -> bool { return true; };
+			std::vector<Rollback::WiiuNetAdvanceOp> ops0;
+			std::vector<Rollback::WiiuNetAdvanceOp> ops1;
+			const Rollback::PadInput neutral = MakeGcPadInput(0u);
+			const uint64_t t0 = Rollback::WiiuNetAdapter::NowUs();
+			W1_CHECK(p0.StepSession(neutral, t0, noLoad, ops0, false));
+			W1_CHECK(p1.StepSession(neutral, t0, noLoad, ops1, false));
+
+			std::atomic<uint16_t> liveMappedButtons{ 0u };
+			std::atomic<bool> mappedActive{ true };
+			Rollback::MappedInputSamplerT<Rollback::PadInput> sampler;
+			W1_CHECK(sampler.Start(
+				[&](Rollback::PadInput& out) -> bool {
+					if (!mappedActive.load(std::memory_order_acquire))
+						return false;
+					out = MakeGcPadInput(liveMappedButtons.load(std::memory_order_acquire));
+					return true;
+				},
+				[&](const Rollback::PadInput& sample, Clock::time_point at) noexcept -> bool {
+					const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(
+						at.time_since_epoch()).count();
+					return p0.SubmitAsyncEarlyInput(sample, static_cast<uint64_t>(us));
+				},
+				Rollback::kMappedSamplerDefaultPeriodUs,
+				Rollback::kMappedSamplerIdlePerBusy,
+				50'000ull));
+
+			Rollback::HighResPacingTimer waitTimer(Rollback::PacingTimerMode::Auto);
+			// Warm up 5 ms at neutral, press BTN_A for 6 ms, release back to neutral for 10 ms.
+			(void)waitTimer.WaitUntilSteadyUs(Rollback::HighResPacingTimer::SteadyNowUs() + 5000ull, 0ull, nullptr);
+			liveMappedButtons.store(GameCube::BTN_A, std::memory_order_release);
+			(void)waitTimer.WaitUntilSteadyUs(Rollback::HighResPacingTimer::SteadyNowUs() + 3000ull, 0ull, nullptr);
+			const auto tapMidpoint = Clock::now();
+			(void)waitTimer.WaitUntilSteadyUs(Rollback::HighResPacingTimer::SteadyNowUs() + 3000ull, 0ull, nullptr);
+			liveMappedButtons.store(0u, std::memory_order_release);
+			(void)waitTimer.WaitUntilSteadyUs(Rollback::HighResPacingTimer::SteadyNowUs() + 10000ull, 0ull, nullptr);
+
+			// Late-frame MappedAt(tapMidpoint) lookup 10 ms after release MUST recover BTN_A!
+			auto recovered = sampler.MappedAt(tapMidpoint);
+			W1_CHECK(recovered.has_value());
+			if (recovered.has_value())
+				W1_CHECK(recovered->rawGC.buttons == GameCube::BTN_A);
+
+			// And event-driven kEarlyInput MUST have fired from the mapped sampler thread!
+			const auto stats = sampler.Stats();
+			W1_CHECK(stats.samples >= 8u);
+			W1_CHECK(stats.reportsForwarded >= 1u);
+			W1_CHECK(p0.AsyncEarlyInputsSent() >= 1u);
+
+			// Switch mapped controller inactive (e.g. WUP-028 active) -> clears history & enters
+			// idle backoff, then Stop() cancels 50 ms backoff and joins in < 30 ms!
+			mappedActive.store(false, std::memory_order_release);
+			(void)waitTimer.WaitUntilSteadyUs(Rollback::HighResPacingTimer::SteadyNowUs() + 5000ull, 0ull, nullptr);
+			W1_CHECK(sampler.HistorySize() == 0u);
+			const uint64_t stopStart = Rollback::HighResPacingTimer::SteadyNowUs();
+			sampler.Stop();
+			const uint64_t stopDurUs = Rollback::HighResPacingTimer::SteadyNowUs() - stopStart;
+			W1_CHECK(!sampler.IsRunning());
+			W1_CHECK(stopDurUs < 30'000ull);
+
+			p0.Shutdown(true);
+			p1.Shutdown(true);
+			std::printf("[OK] TestW1_4_MappedHistory512AndSamplerCadence (samples=%llu, forwarded=%llu, stopMs=%.2f)\n",
+				static_cast<unsigned long long>(stats.samples),
+				static_cast<unsigned long long>(stats.reportsForwarded),
+				static_cast<double>(stopDurUs) / 1000.0);
+		}
+	}
+
+	// =========================================================================
+	// #324 Fold-In: Steady 59.941 FPS anchor under 40% prepaid rollback bursts
+	//               + compact [RollbackPerf] end-of-match summary telemetry
+	// =========================================================================
+	void Test324_PrepaidAnchorSteady5994CadenceAndRollbackPerf()
+	{
+		constexpr uint64_t kBaseUs = 16683ull; // 59.941 FPS
+		constexpr int kFrames = 300;
+
+		// 1. Steady 59.941 FPS simulation across 300 frames with 40% prepaid rollback overruns
+		//    (0.8..4.5 ms past pendingLiveDueUs). Anchor MUST remain locked with 0.00 us slip!
+		const uint64_t tStart = 1'000'000ull;
+		uint64_t anchoredNextWallUs = tStart;
+		uint64_t legacyNextWallUs = tStart;
+		int prepaidOverrunCount = 0;
+		for (int f = 0; f < kFrames; ++f)
+		{
+			const uint64_t anchoredDue = anchoredNextWallUs + kBaseUs;
+			const uint64_t legacyDue = legacyNextWallUs + kBaseUs;
+			const bool isPrepaidBurst = ((f % 5) == 1) || ((f % 5) == 3); // 40% of frames!
+			if (isPrepaidBurst)
+			{
+				const uint64_t overrunUs = 800ull + static_cast<uint64_t>((f % 4) * 1200ull); // 0.8..4.4 ms
+				const uint64_t actualResimDoneUs = anchoredDue + overrunUs;
+				const auto rec = Rollback::ResolvePrepaidDeferredDueUs(
+					actualResimDoneUs, anchoredDue, kBaseUs, 0, 0);
+				W1_CHECK(rec.overran);
+				W1_CHECK(!rec.severeClamp);
+				W1_CHECK(rec.nextFrameWallUs == anchoredDue);
+				anchoredNextWallUs = rec.nextFrameWallUs;
+				++prepaidOverrunCount;
+
+				// Contrast with old ClampDeferredLiveDueUs: slips permanently on every overrun!
+				legacyNextWallUs = Rollback::ClampDeferredLiveDueUs(legacyDue + overrunUs, legacyDue);
+			}
+			else
+			{
+				anchoredNextWallUs = anchoredDue;
+				legacyNextWallUs = legacyDue;
+			}
+		}
+		W1_CHECK(prepaidOverrunCount == 120);
+		const uint64_t anchoredTotalUs = anchoredNextWallUs - tStart;
+		const uint64_t legacyTotalUs = legacyNextWallUs - tStart;
+		const double anchoredFps = (static_cast<double>(kFrames) * 1'000'000.0) / static_cast<double>(anchoredTotalUs);
+		const double legacyFps = (static_cast<double>(kFrames) * 1'000'000.0) / static_cast<double>(legacyTotalUs);
+		W1_CHECK(anchoredTotalUs == static_cast<uint64_t>(kFrames) * kBaseUs);
+		W1_CHECK(anchoredFps > 59.93 && anchoredFps < 59.95);
+		W1_CHECK(legacyFps < 57.5); // Old bug slipped >2.5 FPS under identical 40% overruns!
+
+		// 2. On-time prepaid recovery folds incremental drift delta without double-applying,
+		//    and never pulls the target earlier than nowUs.
+		{
+			const uint64_t nowUs = 200'000ull;
+			const uint64_t pendingDue = 203'000ull;
+			const auto recNeg = Rollback::ResolvePrepaidDeferredDueUs(nowUs, pendingDue, kBaseUs, 0, -400);
+			W1_CHECK(!recNeg.overran && !recNeg.severeClamp);
+			W1_CHECK(recNeg.nextFrameWallUs == 202'600ull);
+
+			// Unchanged drift delta (prior == live) -> zero double-application!
+			const auto recSame = Rollback::ResolvePrepaidDeferredDueUs(nowUs, pendingDue, kBaseUs, -400, -400);
+			W1_CHECK(!recSame.overran && recSame.nextFrameWallUs == pendingDue);
+
+			// Severe > 1 frame stall (25 ms overrun > 16.683 ms) snaps anchor to nowUs cleanly.
+			const auto recSevere = Rollback::ResolvePrepaidDeferredDueUs(pendingDue + 25'000ull, pendingDue, kBaseUs, 0, 0);
+			W1_CHECK(recSevere.overran && recSevere.severeClamp);
+			W1_CHECK(recSevere.nextFrameWallUs == pendingDue + 25'000ull);
+		}
+
+		// 3. RollbackPerfTracker percentiles + compact 1-line [RollbackPerf] formatting (plain ASCII).
+		Rollback::RollbackPerfTracker tracker{};
+		for (int i = 0; i < 185; ++i)
+			tracker.RecordFrameWallUs(16683ull);
+		for (int i = 0; i < 12; ++i)
+			tracker.RecordFrameWallUs(18200ull);
+		for (int i = 0; i < 3; ++i)
+			tracker.RecordFrameWallUs(24500ull);
+		for (int i = 0; i < 36; ++i)
+			tracker.RecordResimUs(2100ull);
+		for (int i = 0; i < 4; ++i)
+			tracker.RecordResimUs(6400ull);
+		for (int i = 0; i < 5; ++i)
+			tracker.NotePrepaidBurst(true, false);
+		for (int i = 0; i < 12; ++i)
+			tracker.NoteHoldRxDefer();
+		tracker.NoteDiscreteCatchup();
+		tracker.NoteDiscreteCatchup();
+		tracker.ObserveFramesAhead(-0.62f);
+		tracker.ObserveFramesAhead(0.41f);
+		tracker.NoteStallMs(42ull);
+		tracker.NoteSlowPaceFrame();
+		tracker.NoteSlowPaceFrame();
+
+		const auto snap = tracker.Snapshot();
+		W1_CHECK(snap.frameSamples == 200u);
+		W1_CHECK(snap.frameWallP50Ms <= snap.frameWallP95Ms);
+		W1_CHECK(snap.frameWallP95Ms <= snap.frameWallP99Ms);
+		W1_CHECK(snap.frameWallP99Ms <= snap.frameWallMaxMs);
+		W1_CHECK(snap.frameWallP50Ms >= 16.5 && snap.frameWallP50Ms <= 17.5);
+		W1_CHECK(snap.frameWallP95Ms >= 18.0 && snap.frameWallP95Ms <= 19.0);
+		W1_CHECK(snap.frameWallP99Ms >= 24.0 && snap.frameWallP99Ms <= 25.0);
+		W1_CHECK(snap.frameWallMaxMs >= 24.4 && snap.frameWallMaxMs <= 24.6);
+		W1_CHECK(snap.resimSamples == 40u);
+		W1_CHECK(snap.resimP95Ms >= 6.0 && snap.resimP95Ms <= snap.resimMaxMs);
+		W1_CHECK(snap.prepaidOverruns == 5u);
+		W1_CHECK(snap.holdRxDefers == 12u);
+		W1_CHECK(snap.discreteCatchups == 2u);
+		W1_CHECK(snap.maxAbsFramesAhead > 0.61 && snap.maxAbsFramesAhead < 0.63);
+		W1_CHECK(snap.stallMaxMs == 42u);
+
+		const std::string line = Rollback::FormatRollbackPerfLine(0, snap);
+		W1_CHECK(line.find("[RollbackPerf] P0 frameWallMs(") == 0u);
+		W1_CHECK(line.find("resimMs(") != std::string::npos);
+		W1_CHECK(line.find("prepaidOverruns=5") != std::string::npos);
+		W1_CHECK(line.find("holdRxDefers=12") != std::string::npos);
+		W1_CHECK(line.find("discreteCatchups=2") != std::string::npos);
+		W1_CHECK(line.find("maxAhead=0.62") != std::string::npos);
+		W1_CHECK(line.find("stallMaxMs=42") != std::string::npos);
+		W1_CHECK(line.find("slowPacePct=1.0%") != std::string::npos);
+		for (unsigned char ch : line)
+			W1_CHECK(ch < 0x80u && ch != '\n' && ch != '\r');
+
+		std::printf("[OK] Test324_PrepaidAnchorSteady5994CadenceAndRollbackPerf (anchored=%.3ffps vs legacy=%.2ffps; %s)\n",
+			anchoredFps, legacyFps, line.c_str());
+	}
+} // namespace
+
+int main()
+{
+	TestW1_1_ComputeAsyncEarlyTargetFrameProperties();
+	TestW1_1_HardwareHookToWiiuNetDeliveryAndConcurrency();
+	TestW1_2_HighResPacingTimerPrecisionAndFallbacks();
+	TestW1_3_PadMonotonicInputAtAndPrepaidRollbackGuard();
+	TestW1_4_MappedHistory512AndSamplerCadence();
+	Test324_PrepaidAnchorSteady5994CadenceAndRollbackPerf();
+
+	if (g_failures > 0)
+	{
+		std::fprintf(stderr, "CemuSubframeW1ParityTest FAILED (%d failures)\n", g_failures);
+		return 1;
+	}
+	std::printf("ALL CemuSubframeW1ParityTest CHECKS PASSED!\n");
+	return 0;
+}

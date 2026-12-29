@@ -756,67 +756,17 @@ namespace Rollback
 			return false;
 		}
 
-		PadInput SampleLocalNetInput(uint64_t frameIdx, double subframePhase)
+		std::mutex g_nonGcPadMonotonicMtx;
+		PadMonotonicTracker<PadInput, 1> g_nonGcPadMonotonic{};
+
+		void ResetNonGcPadMonotonicHistory() noexcept
 		{
-			PadInput out{};
-			if (RollbackHarness::TryGetInjectedPad(g_net.LocalPlayer(), frameIdx, out))
-				return out;
-			if (g_net.LocalPlayer() != 0 && RollbackHarness::TryGetInjectedPad(0, frameIdx, out))
-				return out;
-			if (g_net.TryReadLocalScriptInput(frameIdx, subframePhase, out))
-				return out;
-			const auto activeSrc = OnlinePlugin::GetActiveLocalPadSource();
-			if (g_net.IsSlotGC(g_net.LocalPlayer()))
-			{
-				GameCube::PadStatus gc{};
-				if (RollbackHarness::TryGetInjectedGCPad(g_net.LocalPlayer(), frameIdx, gc) ||
-				    (g_net.LocalPlayer() != 0 && RollbackHarness::TryGetInjectedGCPad(0, frameIdx, gc)))
-				{
-					out.hasRawGC = true;
-					out.rawGC = gc;
-					return out;
-				}
-				if (activeSrc == OnlinePlugin::LocalPadSource::GameCube)
-				{
-					const uint32_t localGcPort = g_net.GcLocalPort();
-					if (nsyshid::GameCubeAdapterDevice::SampleLocalHostPad(localGcPort, gc, /*allowMappedFallback=*/false))
-					{
-						out.hasRawGC = true;
-						out.rawGC = gc;
-						return out;
-					}
-					for (uint32_t p = 0u; p < static_cast<uint32_t>(nsyshid::GameCubeAdapterDevice::kTotalGcPorts); ++p)
-					{
-						if (p == localGcPort)
-							continue;
-						if (nsyshid::GameCubeAdapterDevice::SampleLocalHostPad(p, gc, /*allowMappedFallback=*/false))
-						{
-							out.hasRawGC = true;
-							out.rawGC = gc;
-							return out;
-						}
-					}
-					const uint32_t fallbackPort = (localGcPort < GameCube::kNumPorts) ? localGcPort : 0u;
-					if (nsyshid::GameCubeAdapterDevice::SampleLocalHostPad(fallbackPort, gc, /*allowMappedFallback=*/true))
-					{
-						out.hasRawGC = true;
-						out.rawGC = gc;
-						return out;
-					}
-				}
-				else
-				{
-					if (nsyshid::GameCubeAdapterDevice::SampleLocalHostPad(0u, gc, /*allowMappedFallback=*/true))
-					{
-						out.hasRawGC = true;
-						out.rawGC = gc;
-						return out;
-					}
-				}
-				out.hasRawGC = true;
-				out.rawGC = GameCube::PadStatus::Neutral();
-				return out;
-			}
+			std::scoped_lock lk(g_nonGcPadMonotonicMtx);
+			g_nonGcPadMonotonic.Reset();
+		}
+
+		bool SampleLiveNonGcMappedPad(OnlinePlugin::LocalPadSource activeSrc, PadInput& out)
+		{
 			auto sampleVpad = [&](bool requireConnected) -> bool {
 				auto& im = InputManager::instance();
 				for (size_t ch = 0u; ch < InputManager::kMaxVPADControllers; ++ch)
@@ -901,15 +851,146 @@ namespace Rollback
 				return false;
 			};
 			if (activeSrc == OnlinePlugin::LocalPadSource::Kpad)
+				return sampleWpad(true) || sampleVpad(true) || sampleWpad(false) || sampleVpad(false);
+			return sampleVpad(true) || sampleWpad(true) || sampleVpad(false) || sampleWpad(false);
+		}
+
+		// Background 1000 Hz mapped-controller sampler callback (W1.4).
+		// Returns false (zero polling overhead) when WUP-028 physical USB is active or scripts/harness drive input.
+		bool SampleLiveMappedPadForOnlineSampler(PadInput& out)
+		{
+			out = PadInput{};
+			if (!g_net.IsConnected() || g_net.HasLocalScript() || RollbackHarness::IsVirtualControllerActive())
+				return false;
+
+			const auto activeSrc = OnlinePlugin::GetActiveLocalPadSource();
+			if (g_net.IsSlotGC(g_net.LocalPlayer()))
 			{
-				if (!sampleWpad(true) && !sampleVpad(true) && !sampleWpad(false))
-					sampleVpad(false);
+				if (activeSrc == OnlinePlugin::LocalPadSource::GameCube)
+				{
+					uint32_t physPort = 0u;
+					if (nsyshid::GameCubeAdapterDevice::TryDetectFirstConnectedPhysicalPort(physPort))
+						return false;
+					const uint32_t localGcPort = g_net.GcLocalPort();
+					const uint32_t fallbackPort = (localGcPort < GameCube::kNumPorts) ? localGcPort : 0u;
+					GameCube::PadStatus gc{};
+					if (!nsyshid::GameCubeAdapterDevice::SampleMappedHostPadForOnline(fallbackPort, gc))
+						return false;
+					out.hasRawGC = true;
+					out.rawGC = gc;
+					return true;
+				}
+				GameCube::PadStatus gc{};
+				if (!nsyshid::GameCubeAdapterDevice::SampleMappedHostPadForOnline(0u, gc))
+					return false;
+				out.hasRawGC = true;
+				out.rawGC = gc;
+				return true;
 			}
-			else
+
+			return SampleLiveNonGcMappedPad(activeSrc, out);
+		}
+
+		void EnsureMappedSamplerWired()
+		{
+			g_net.SetMappedSamplerFn(&SampleLiveMappedPadForOnlineSampler);
+		}
+
+		PadInput SampleLocalNetInput(uint64_t frameIdx, double subframePhase, bool useScheduledDue = false)
+		{
+			PadInput out{};
+			if (RollbackHarness::TryGetInjectedPad(g_net.LocalPlayer(), frameIdx, out))
+				return out;
+			if (g_net.LocalPlayer() != 0 && RollbackHarness::TryGetInjectedPad(0, frameIdx, out))
+				return out;
+			if (g_net.TryReadLocalScriptInput(frameIdx, subframePhase, out))
+				return out;
+			const int64_t dueNs = useScheduledDue ? GetCurrentFrameDueNs() : 0LL;
+			const GameCube::Clock::time_point dueTp = (dueNs > 0LL)
+				? GameCube::Clock::time_point(std::chrono::nanoseconds(dueNs))
+				: GameCube::Clock::time_point{};
+			const auto activeSrc = OnlinePlugin::GetActiveLocalPadSource();
+			if (g_net.IsSlotGC(g_net.LocalPlayer()))
 			{
-				if (!sampleVpad(true) && !sampleWpad(true) && !sampleVpad(false))
-					sampleWpad(false);
+				GameCube::PadStatus gc{};
+				if (RollbackHarness::TryGetInjectedGCPad(g_net.LocalPlayer(), frameIdx, gc) ||
+				    (g_net.LocalPlayer() != 0 && RollbackHarness::TryGetInjectedGCPad(0, frameIdx, gc)))
+				{
+					out.hasRawGC = true;
+					out.rawGC = gc;
+					return out;
+				}
+				auto samplePort = [&](uint32_t port, bool allowMappedFallback) -> bool {
+					return useScheduledDue
+						? nsyshid::GameCubeAdapterDevice::SampleLocalHostPadAt(port, dueTp, gc, allowMappedFallback)
+						: nsyshid::GameCubeAdapterDevice::SampleLocalHostPad(port, gc, allowMappedFallback);
+				};
+				if (activeSrc == OnlinePlugin::LocalPadSource::GameCube)
+				{
+					const uint32_t localGcPort = g_net.GcLocalPort();
+					if (samplePort(localGcPort, /*allowMappedFallback=*/false))
+					{
+						out.hasRawGC = true;
+						out.rawGC = gc;
+						return out;
+					}
+					for (uint32_t p = 0u; p < static_cast<uint32_t>(nsyshid::GameCubeAdapterDevice::kTotalGcPorts); ++p)
+					{
+						if (p == localGcPort)
+							continue;
+						if (samplePort(p, /*allowMappedFallback=*/false))
+						{
+							out.hasRawGC = true;
+							out.rawGC = gc;
+							return out;
+						}
+					}
+					const uint32_t fallbackPort = (localGcPort < GameCube::kNumPorts) ? localGcPort : 0u;
+					if (samplePort(fallbackPort, /*allowMappedFallback=*/true))
+					{
+						out.hasRawGC = true;
+						out.rawGC = gc;
+						return out;
+					}
+				}
+				else
+				{
+					if (samplePort(0u, /*allowMappedFallback=*/true))
+					{
+						out.hasRawGC = true;
+						out.rawGC = gc;
+						return out;
+					}
+				}
+				out.hasRawGC = true;
+				out.rawGC = GameCube::PadStatus::Neutral();
+				return out;
 			}
+			if (useScheduledDue)
+			{
+				const auto now = GameCube::Clock::now();
+				GameCube::Clock::time_point dataAt = now;
+				bool gotSample = false;
+				if (PadMonotonicTracker<PadInput, 1>::ShouldQueryHistoricalAt(dueTp, now))
+				{
+					PadInput histPad{};
+					if (g_net.TryGetMappedPadAt(dueTp, histPad) && !histPad.hasRawGC)
+					{
+						out = histPad;
+						dataAt = dueTp;
+						gotSample = true;
+					}
+				}
+				if (!gotSample)
+					gotSample = SampleLiveNonGcMappedPad(activeSrc, out);
+				if (gotSample)
+				{
+					std::scoped_lock lk(g_nonGcPadMonotonicMtx);
+					(void)g_nonGcPadMonotonic.ApplyMonotonicClamp(0u, out, dataAt, /*monotonicEnabled=*/true);
+				}
+				return out;
+			}
+			(void)SampleLiveNonGcMappedPad(activeSrc, out);
 			return out;
 		}
 
@@ -1836,8 +1917,18 @@ namespace Rollback
 		return true;
 	}
 
+	bool TryGetMappedHostGcPadAt(GameCube::Clock::time_point due, GameCube::PadStatus& outPad) noexcept
+	{
+		PadInput pad{};
+		if (!g_net.TryGetMappedPadAt(due, pad) || !pad.hasRawGC)
+			return false;
+		outPad = pad.rawGC;
+		return true;
+	}
+
 	void SetTransportAdapter(ITransportAdapter* adapter) noexcept
 	{
+		EnsureMappedSamplerWired();
 		g_net.SetTransportAdapter(adapter);
 	}
 
@@ -1982,6 +2073,8 @@ namespace Rollback
 				ramHash0 = g_cow.GetRamXorHash();
 				thrHash0 = coreinit::Rollback_HashThreads();
 			}
+			EnsureMappedSamplerWired();
+			ResetNonGcPadMonotonicHistory();
 			if (!g_net.StartSession(ramHash0, thrHash0))
 			{
 				OnlinePlugin::OnRollbackMatchEnd();
@@ -2069,6 +2162,7 @@ namespace Rollback
 		if (g_net.IsConnected() || g_net.Stats().framesSimulated > 0)
 			g_net.LogSummary();
 		g_net.StopSession(preserveTransport);
+		ResetNonGcPadMonotonicHistory();
 		nsyshid::GameCubeAdapterDevice::StopAllHostRumble();
 		if (auto c = InputManager::instance().get_vpad_controller(0))
 			c->clear_rumble();
@@ -2465,6 +2559,8 @@ namespace Rollback
 					PoyoBridge::InstallResimSkipHooks();
 				const uint64_t ramHash0 = g_cow.GetRamXorHash();
 				const uint64_t thrHash0 = coreinit::Rollback_HashThreads();
+				EnsureMappedSamplerWired();
+				ResetNonGcPadMonotonicHistory();
 				if (!g_net.StartSession(ramHash0, thrHash0))
 					return;
 				g_sessionRunning.store(true, std::memory_order_release);
@@ -2806,7 +2902,12 @@ namespace Rollback
 				return RestoreToFrame(static_cast<uint64_t>(static_cast<int64_t>(frame)), coreIndex, true);
 			};
 
-			const PadInput localIn = SampleLocalNetInput(nextLocalIdx, 0.0);
+			// W1.3: Skip throwaway SampleLocalNetInput() on PacedSleepLead pre-paid rollback wakes
+			// so premature reads never advance PadMonotonic or eat short taps (BrawlOnline #399).
+			const bool skipPrepaidSample = g_net.IsPrepaidRollbackPending();
+			const PadInput localIn = skipPrepaidSample
+				? PadInput{}
+				: SampleLocalNetInput(nextLocalIdx, 0.0, /*useScheduledDue=*/true);
 			if (g_net.StepSession(localIn, saveFrameSlot, onLoad, g_netOps))
 			{
 				const bool wasResim = g_resimulating.load(std::memory_order_relaxed);

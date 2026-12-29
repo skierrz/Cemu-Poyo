@@ -80,6 +80,20 @@ namespace nsyshid
 		static void RefreshPortStickRangeScalesFromInputManager();
 		static bool SampleLocalHostPadForAdapter(uint32 adapterIndex, uint32 port, GameCube::PadStatus& outPad, bool allowMappedFallback = true);
 		static bool SampleLocalHostPad(uint32 port, GameCube::PadStatus& outPad, bool allowMappedFallback = true);
+		// Scheduled due-time host pad sampling (W1.3 + W1.4): when running late by (1 ms, 100 ms],
+		// queries GameCubeControllerProvider::input_at(due) (physical WUP-028) or MappedHistory<512>
+		// (mapped controllers), enforcing BrawlOnline PadMonotonic so data_at never regresses.
+		static bool SampleLocalHostPadForAdapterAt(uint32 adapterIndex,
+		                                           uint32 port,
+		                                           GameCube::Clock::time_point due,
+		                                           GameCube::PadStatus& outPad,
+		                                           bool allowMappedFallback = true);
+		static bool SampleLocalHostPadAt(uint32 port,
+		                                 GameCube::Clock::time_point due,
+		                                 GameCube::PadStatus& outPad,
+		                                 bool allowMappedFallback = true);
+		static void ResetPadMonotonicHistory() noexcept;
+		static bool SampleMappedHostPadForOnline(uint32 port, GameCube::PadStatus& outPad);
 		static bool IsPhysicalAdapterConnected(uint32 adapterIndex);
 		static bool TryDetectFirstConnectedPhysicalPort(uint32& outPort);
 		static uint32 DetectFirstConnectedPhysicalPort();

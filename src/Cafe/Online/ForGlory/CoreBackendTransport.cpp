@@ -2043,6 +2043,47 @@ namespace ForGloryOnline::CoreBackend
 			m_adapter.PaceAndSampleSubframe(static_cast<int32_t>(nextInputFrame), sampleLocal);
 		}
 
+		bool WiiuNetCoreTransport::OnHardwareGcReport(uint32_t adapterIndex, uint32_t port,
+		                                              const GameCube::PadStatus& status,
+		                                              GameCube::Clock::time_point timestamp) noexcept
+		{
+			if (!m_adapter.IsEarlyHookArmed())
+				return false;
+			if (!IsGCMode())
+				return false;
+			const int localSlot = m_cfg.localSlot;
+			if (localSlot < 0 || localSlot >= wiiunet::kMaxPlayers)
+				return false;
+			if ((m_gcSlotMask & static_cast<uint8_t>(1u << localSlot)) == 0u)
+				return false;
+			const uint32_t chan = adapterIndex * static_cast<uint32_t>(GameCube::kNumPorts) + port;
+			if (chan != GcLocalPort())
+				return false;
+			Rollback::PadInput sampled{};
+			sampled.hasRawGC = true;
+			sampled.rawGC = status;
+			const int64_t tsUs = std::chrono::duration_cast<std::chrono::microseconds>(
+				timestamp.time_since_epoch()).count();
+			const uint64_t nowUs = (tsUs > 0) ? static_cast<uint64_t>(tsUs) : Rollback::WiiuNetAdapter::NowUs();
+			return m_adapter.SubmitAsyncEarlyInput(sampled, nowUs);
+		}
+
+		bool WiiuNetCoreTransport::OnMappedSubframeReport(const Rollback::PadInput& sampled,
+		                                                  GameCube::Clock::time_point timestamp) noexcept
+		{
+			if (!m_adapter.IsEarlyHookArmed())
+				return false;
+			const int64_t tsUs = std::chrono::duration_cast<std::chrono::microseconds>(
+				timestamp.time_since_epoch()).count();
+			const uint64_t nowUs = (tsUs > 0) ? static_cast<uint64_t>(tsUs) : Rollback::WiiuNetAdapter::NowUs();
+			return m_adapter.SubmitAsyncEarlyInput(sampled, nowUs);
+		}
+
+		bool WiiuNetCoreTransport::IsPrepaidRollbackPending() const noexcept
+		{
+			return m_adapter.IsPrepaidRollbackPending();
+		}
+
 		void WiiuNetCoreTransport::OnFrameChecksum(int32_t frame, uint64_t ramHash, uint32_t gameplayCrc)
 		{
 			if (!m_adapter.IsConnected())
@@ -2258,6 +2299,8 @@ namespace ForGloryOnline::CoreBackend
 				static_cast<unsigned long long>(st.packetsReceived),
 				static_cast<unsigned long long>(st.stallPolls));
 			EmitLog(buf);
+			const auto perfSnap = m_adapter.PerfSnapshot();
+			EmitLog(Rollback::FormatRollbackPerfLine(m_cfg.localSlot, perfSnap));
 		}
 
 		void WiiuNetCoreTransport::RequestStop() noexcept

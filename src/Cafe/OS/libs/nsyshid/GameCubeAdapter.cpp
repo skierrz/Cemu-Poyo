@@ -6,6 +6,7 @@
 #include "Cafe/Rollback/Rollback.h"
 #include "Cafe/Rollback/RollbackHarness.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
+#include "Cafe/Rollback/SubframeInputHistory.h"
 #include "Cafe/Online/OnlinePlugin.h"
 #include "Cafe/Online/Smash4/Smash4Online.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -54,6 +55,11 @@ namespace nsyshid
 		std::mutex g_reportHookMutex;
 		bool g_hpadHookInstalled = false;
 		std::atomic<GameCubeAdapterDevice::NetReportHook> g_netReportHook{nullptr};
+
+		// Host-only PadMonotonic tracker for scheduled due-time online reads (W1.3 + W1.4).
+		// Never serialized in rollback savestates; reset on every session start/stop.
+		std::mutex g_padMonotonicMutex;
+		Rollback::PadMonotonicTracker<GameCube::PadStatus, GameCubeAdapterDevice::kTotalGcPorts> g_padMonotonicTracker{};
 
 		// Host-shadow motor command state per GC port (0..7), updated by both nn_hpad::HPADControlMotor
 		// (ForwardPortRumble) and nsyshid 0x11 packets (ApplyRumbleCommand) so post-resimulation
@@ -896,135 +902,191 @@ namespace nsyshid
 			netHook(adapter_index, port, processed, timestamp);
 	}
 
-	bool GameCubeAdapterDevice::SampleLocalHostPadForAdapter(uint32 adapterIndex, uint32 port, GameCube::PadStatus& outPad, bool allowMappedFallback)
+	namespace
 	{
-		if (adapterIndex >= kMaxSupportedAdapters || port >= GameCube::kNumPorts)
-			return false;
-		const uint32 chan = adapterIndex * static_cast<uint32>(GameCube::kNumPorts) + port;
-
-		// Zero-bleed VirtualControllerHub fast-path (strictly inert unless armed via --harness-port).
-		if (RollbackHarness::IsVirtualControllerActive()) [[unlikely]]
+		bool SampleLocalHostPadForAdapterImpl(uint32 adapterIndex,
+		                                      uint32 port,
+		                                      GameCube::Clock::time_point due,
+		                                      bool useScheduledDue,
+		                                      GameCube::PadStatus& outPad,
+		                                      bool allowMappedFallback)
 		{
-			RollbackHarness::VirtualDeviceKind vkind = RollbackHarness::VirtualDeviceKind::None;
-			bool vconn = false;
-			Rollback::PadInput vpad{};
-			GameCube::PadStatus vgc{};
-			GameCube::PadStatus vorig = GameCube::PadStatus::Neutral();
-			if (RollbackHarness::GetVirtualControllerHub().TrySampleVirtualGcPort(
-			        static_cast<int32_t>(chan),
-			        Rollback::GetBootSwapCount(),
-			        Rollback::GetSimFrame(),
-			        Rollback::IsSessionRunning(),
-			        vkind, vconn, vpad, vgc, vorig))
-			{
-				if (!vconn)
-					return false;
-				if (vgc.bootZeroInvalid)
-				{
-					outPad = GameCube::PadStatus{};
-					outPad.bootZeroInvalid = true;
-					return true;
-				}
-				if (vkind == RollbackHarness::VirtualDeviceKind::Wup028Raw)
-				{
-					if (chan == 0u)
-						Rollback::SetLastLocalMappedVpadHold(0u);
-					float mainStickRangeScale = kDefaultPhysicalStickRangeScale;
-					float cStickRangeScale = kDefaultPhysicalStickRangeScale;
-					GetEffectivePortStickRangeScales(chan, mainStickRangeScale, cStickRangeScale);
-					NormalizeLocalPhysicalPad(vgc, vorig, mainStickRangeScale, cStickRangeScale);
-					outPad = vgc;
-					return true;
-				}
-				if (RollbackHarness::IsVirtualMappedDeviceKind(vkind))
-				{
-					if (!Rollback::ShouldAllowVirtualMappedGcProjection(allowMappedFallback))
-						return false;
-					ProjectVirtualMappedPadToGc(vkind, vpad, outPad);
-					return true;
-				}
-				if (chan == 0u)
-					Rollback::SetLastLocalMappedVpadHold(0u);
-				outPad = vgc;
-				return true;
-			}
-		}
-
-		// Opt-in Virtual GameCube HPAD E2E self-test mode (FORGLORY_SELFTEST_PAD=gc_port1..gc_port8|mapped_kpad).
-		// Strictly inert (SelfTestPadMode::Off) during normal gameplay.
-		const auto stPad = Smash4Online::GetCachedSelfTestPadConfig();
-		if (stPad.mode == Smash4Online::SelfTestPadMode::GcPort) [[unlikely]]
-		{
-			if (chan != stPad.gcPort)
+			if (adapterIndex >= GameCubeAdapterDevice::kMaxSupportedAdapters || port >= GameCube::kNumPorts)
 				return false;
-			GameCube::PadStatus virt = GameCube::PadStatus::Neutral();
-			if (!SampleFromMappedController(0u, virt))
-				virt = GameCube::PadStatus::Neutral();
-			virt.type = GameCube::ControllerType::Wired;
-			virt.rumblePower = true;
-			virt.bootZeroInvalid = false;
-			NormalizeLocalPhysicalPad(virt, GameCube::PadStatus::Neutral());
-			if (chan == 0u)
-				Rollback::SetLastLocalMappedVpadHold(0u);
-			outPad = virt;
-			return true;
-		}
-		if (stPad.mode == Smash4Online::SelfTestPadMode::MappedKpad) [[unlikely]]
-		{
-			return allowMappedFallback ? SampleFromMappedController(chan, outPad) : false;
-		}
+			const uint32 chan = adapterIndex * static_cast<uint32>(GameCube::kNumPorts) + port;
 
-		// When an online/gameplay-rollback player is actively using VPAD or KPAD (Pro/Classic/
-		// Wiimote/Keyboard), sample their mapped controller BEFORE checking physical WUP-028 so an
-		// idle GameCube controller plugged into port 0 can never hijack them online.
-		const bool preferMappedFirst = (adapterIndex == 0u || Rollback::IsNetConnected()) &&
-			Rollback::ShouldPreferMappedOverPhysicalGc(
-				allowMappedFallback,
-				Rollback::IsNetConnected() || OnlinePlugin::IsGameplayRollbackEligible(),
-				static_cast<uint8_t>(OnlinePlugin::GetActiveLocalPadSource()));
-		if (preferMappedFirst && SampleFromMappedController(chan, outPad))
-			return true;
-
-#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
-		if (!IsPhysicalGcUsbDisabledByEnv())
-		{
-			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+			// Zero-bleed VirtualControllerHub fast-path (strictly inert unless armed via --harness-port).
+			if (RollbackHarness::IsVirtualControllerActive()) [[unlikely]]
 			{
-				auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
-				if (prov->is_connected(adapterIndex))
+				RollbackHarness::VirtualDeviceKind vkind = RollbackHarness::VirtualDeviceKind::None;
+				bool vconn = false;
+				Rollback::PadInput vpad{};
+				GameCube::PadStatus vgc{};
+				GameCube::PadStatus vorig = GameCube::PadStatus::Neutral();
+				if (RollbackHarness::GetVirtualControllerHub().TrySampleVirtualGcPort(
+				        static_cast<int32_t>(chan),
+				        Rollback::GetBootSwapCount(),
+				        Rollback::GetSimFrame(),
+				        Rollback::IsSessionRunning(),
+				        vkind, vconn, vpad, vgc, vorig))
 				{
-					if (prov->device_connected(adapterIndex, port))
-					{
-						GameCube::PadStatus raw = prov->input(adapterIndex, port);
-						if (!raw.IsConnected())
-							return false;
-						if (chan == 0u)
-							Rollback::SetLastLocalMappedVpadHold(0u);
-						const GameCube::PadStatus orig = prov->origin(adapterIndex, port).value_or(GameCube::PadStatus::Neutral());
-						RefreshInputManagerGcRangeCacheIfDue();
-						float mainStickRangeScale = kDefaultPhysicalStickRangeScale;
-						float cStickRangeScale = kDefaultPhysicalStickRangeScale;
-						GetEffectivePortStickRangeScales(chan, mainStickRangeScale, cStickRangeScale);
-						NormalizeLocalPhysicalPad(raw, orig, mainStickRangeScale, cStickRangeScale);
-						outPad = raw;
-						return true;
-					}
-					// PhobGCC / rectangle all-zero boot-frame rejection: do not fall back to a
-					// mapped controller while physical port is booting; propagate bootZeroInvalid
-					// so nn_hpad HPADRead reports retail error = -6.
-					if (prov->peek(adapterIndex, port).bootZeroInvalid)
+					if (!vconn)
+						return false;
+					if (vgc.bootZeroInvalid)
 					{
 						outPad = GameCube::PadStatus{};
 						outPad.bootZeroInvalid = true;
 						return true;
 					}
+					if (vkind == RollbackHarness::VirtualDeviceKind::Wup028Raw)
+					{
+						if (chan == 0u)
+							Rollback::SetLastLocalMappedVpadHold(0u);
+						float mainStickRangeScale = kDefaultPhysicalStickRangeScale;
+						float cStickRangeScale = kDefaultPhysicalStickRangeScale;
+						GetEffectivePortStickRangeScales(chan, mainStickRangeScale, cStickRangeScale);
+						GameCubeAdapterDevice::NormalizeLocalPhysicalPad(vgc, vorig, mainStickRangeScale, cStickRangeScale);
+						outPad = vgc;
+						return true;
+					}
+					if (RollbackHarness::IsVirtualMappedDeviceKind(vkind))
+					{
+						if (!Rollback::ShouldAllowVirtualMappedGcProjection(allowMappedFallback))
+							return false;
+						ProjectVirtualMappedPadToGc(vkind, vpad, outPad);
+						return true;
+					}
+					if (chan == 0u)
+						Rollback::SetLastLocalMappedVpadHold(0u);
+					outPad = vgc;
+					return true;
 				}
 			}
-		}
+
+			// Opt-in Virtual GameCube HPAD E2E self-test mode (FORGLORY_SELFTEST_PAD=gc_port1..gc_port8|mapped_kpad).
+			// Strictly inert (SelfTestPadMode::Off) during normal gameplay.
+			const auto stPad = Smash4Online::GetCachedSelfTestPadConfig();
+			if (stPad.mode == Smash4Online::SelfTestPadMode::GcPort) [[unlikely]]
+			{
+				if (chan != stPad.gcPort)
+					return false;
+				GameCube::PadStatus virt = GameCube::PadStatus::Neutral();
+				if (!SampleFromMappedController(0u, virt))
+					virt = GameCube::PadStatus::Neutral();
+				virt.type = GameCube::ControllerType::Wired;
+				virt.rumblePower = true;
+				virt.bootZeroInvalid = false;
+				GameCubeAdapterDevice::NormalizeLocalPhysicalPad(virt, GameCube::PadStatus::Neutral());
+				if (chan == 0u)
+					Rollback::SetLastLocalMappedVpadHold(0u);
+				outPad = virt;
+				return true;
+			}
+			if (stPad.mode == Smash4Online::SelfTestPadMode::MappedKpad) [[unlikely]]
+			{
+				return allowMappedFallback ? SampleFromMappedController(chan, outPad) : false;
+			}
+
+			const auto now = useScheduledDue ? GameCube::Clock::now() : GameCube::Clock::time_point{};
+			const bool wantHistory = useScheduledDue &&
+				Rollback::PadMonotonicTracker<GameCube::PadStatus, GameCubeAdapterDevice::kTotalGcPorts>::ShouldQueryHistoricalAt(due, now);
+
+			auto applyMonotonicIfScheduled = [&](GameCube::PadStatus& pad, GameCube::Clock::time_point dataAt) noexcept {
+				if (!useScheduledDue)
+					return;
+				std::scoped_lock lk(g_padMonotonicMutex);
+				(void)g_padMonotonicTracker.ApplyMonotonicClamp(chan, pad, dataAt, /*monotonicEnabled=*/true);
+			};
+
+			auto sampleMappedScheduled = [&](GameCube::PadStatus& padOut) -> bool {
+				if (wantHistory && Rollback::TryGetMappedHostGcPadAt(due, padOut))
+				{
+					applyMonotonicIfScheduled(padOut, due);
+					return true;
+				}
+				if (SampleFromMappedController(chan, padOut))
+				{
+					applyMonotonicIfScheduled(padOut, now);
+					return true;
+				}
+				return false;
+			};
+
+			// When an online/gameplay-rollback player is actively using VPAD or KPAD (Pro/Classic/
+			// Wiimote/Keyboard), sample their mapped controller BEFORE checking physical WUP-028 so an
+			// idle GameCube controller plugged into port 0 can never hijack them online.
+			const bool preferMappedFirst = (adapterIndex == 0u || Rollback::IsNetConnected()) &&
+				Rollback::ShouldPreferMappedOverPhysicalGc(
+					allowMappedFallback,
+					Rollback::IsNetConnected() || OnlinePlugin::IsGameplayRollbackEligible(),
+					static_cast<uint8_t>(OnlinePlugin::GetActiveLocalPadSource()));
+			if (preferMappedFirst && sampleMappedScheduled(outPad))
+				return true;
+
+#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
+			if (!IsPhysicalGcUsbDisabledByEnv())
+			{
+				if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+				{
+					auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
+					if (prov->is_connected(adapterIndex))
+					{
+						if (prov->device_connected(adapterIndex, port))
+						{
+							GameCube::PadStatus raw{};
+							GameCube::Clock::time_point dataAt = now;
+							bool gotHistory = false;
+							if (wantHistory)
+							{
+								if (auto hist = prov->input_at(adapterIndex, port, due);
+								    hist.has_value() && hist->IsConnected())
+								{
+									raw = *hist;
+									dataAt = due;
+									gotHistory = true;
+								}
+							}
+							if (!gotHistory)
+							{
+								raw = prov->input(adapterIndex, port);
+								if (!raw.IsConnected())
+									return false;
+							}
+							if (chan == 0u)
+								Rollback::SetLastLocalMappedVpadHold(0u);
+							const GameCube::PadStatus orig = prov->origin(adapterIndex, port).value_or(GameCube::PadStatus::Neutral());
+							RefreshInputManagerGcRangeCacheIfDue();
+							float mainStickRangeScale = kDefaultPhysicalStickRangeScale;
+							float cStickRangeScale = kDefaultPhysicalStickRangeScale;
+							GetEffectivePortStickRangeScales(chan, mainStickRangeScale, cStickRangeScale);
+							GameCubeAdapterDevice::NormalizeLocalPhysicalPad(raw, orig, mainStickRangeScale, cStickRangeScale);
+							applyMonotonicIfScheduled(raw, dataAt);
+							outPad = raw;
+							return true;
+						}
+						// PhobGCC / rectangle all-zero boot-frame rejection: do not fall back to a
+						// mapped controller while physical port is booting; propagate bootZeroInvalid
+						// so nn_hpad HPADRead reports retail error = -6.
+						if (prov->peek(adapterIndex, port).bootZeroInvalid)
+						{
+							outPad = GameCube::PadStatus{};
+							outPad.bootZeroInvalid = true;
+							return true;
+						}
+					}
+				}
+			}
 #endif
-		if (allowMappedFallback && !preferMappedFirst)
-			return SampleFromMappedController(chan, outPad);
-		return false;
+			if (allowMappedFallback && !preferMappedFirst)
+				return sampleMappedScheduled(outPad);
+			return false;
+		}
+	} // namespace
+
+	bool GameCubeAdapterDevice::SampleLocalHostPadForAdapter(uint32 adapterIndex, uint32 port, GameCube::PadStatus& outPad, bool allowMappedFallback)
+	{
+		return SampleLocalHostPadForAdapterImpl(
+			adapterIndex, port, GameCube::Clock::time_point{}, /*useScheduledDue=*/false, outPad, allowMappedFallback);
 	}
 
 	bool GameCubeAdapterDevice::SampleLocalHostPad(uint32 port, GameCube::PadStatus& outPad, bool allowMappedFallback)
@@ -1034,6 +1096,41 @@ namespace nsyshid
 		const uint32 adapterIdx = port / static_cast<uint32>(GameCube::kNumPorts);
 		const uint32 subPort = port % static_cast<uint32>(GameCube::kNumPorts);
 		return SampleLocalHostPadForAdapter(adapterIdx, subPort, outPad, allowMappedFallback);
+	}
+
+	bool GameCubeAdapterDevice::SampleLocalHostPadForAdapterAt(uint32 adapterIndex,
+	                                                           uint32 port,
+	                                                           GameCube::Clock::time_point due,
+	                                                           GameCube::PadStatus& outPad,
+	                                                           bool allowMappedFallback)
+	{
+		return SampleLocalHostPadForAdapterImpl(
+			adapterIndex, port, due, /*useScheduledDue=*/true, outPad, allowMappedFallback);
+	}
+
+	bool GameCubeAdapterDevice::SampleLocalHostPadAt(uint32 port,
+	                                                 GameCube::Clock::time_point due,
+	                                                 GameCube::PadStatus& outPad,
+	                                                 bool allowMappedFallback)
+	{
+		if (port >= kTotalGcPorts)
+			return false;
+		const uint32 adapterIdx = port / static_cast<uint32>(GameCube::kNumPorts);
+		const uint32 subPort = port % static_cast<uint32>(GameCube::kNumPorts);
+		return SampleLocalHostPadForAdapterAt(adapterIdx, subPort, due, outPad, allowMappedFallback);
+	}
+
+	void GameCubeAdapterDevice::ResetPadMonotonicHistory() noexcept
+	{
+		std::scoped_lock lk(g_padMonotonicMutex);
+		g_padMonotonicTracker.Reset();
+	}
+
+	bool GameCubeAdapterDevice::SampleMappedHostPadForOnline(uint32 port, GameCube::PadStatus& outPad)
+	{
+		if (port >= kTotalGcPorts)
+			return false;
+		return SampleFromMappedController(port, outPad);
 	}
 
 	GameCubeAdapterDevice::GameCubeAdapterDevice()
