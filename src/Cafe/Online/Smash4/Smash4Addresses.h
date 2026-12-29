@@ -394,6 +394,8 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kPopupManagerStateOff = 0xAE0u;
 	constexpr uint32_t kPopupManagerForceCloseFlagOff = 0xAF1u;
 	constexpr uint32_t kVaBattleHudPtr = 0x1033BCB4u;
+	constexpr uint32_t kBattleHudVtableOff = 0x98u;
+	constexpr uint32_t kBattleHudClosePauseVfnOff = 0x84u;
 	constexpr uint32_t kBattleHudPauseMenuOff = 0x77Cu;
 	constexpr uint32_t kVaBattleHudClosePause = 0x028FB6B0u;
 	constexpr uint32_t kPauseMenuStateCurOff = 0xD0u;

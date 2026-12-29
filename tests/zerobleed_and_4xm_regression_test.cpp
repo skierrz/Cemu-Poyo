@@ -3426,6 +3426,8 @@ namespace
 		CHECK(kPopupManagerTypeOff == 0x10u, "PopupManager type offset (+0x10) matches USA v304");
 		CHECK(kPopupManagerForceCloseFlagOff == 0xAF1u, "PopupManager silent close flag (+0xAF1) matches USA v304");
 		CHECK(kVaBattleHudPtr == 0x1033BCB4u, "BattleHud global pointer VA matches USA v304");
+		CHECK(kBattleHudVtableOff == 0x98u, "BattleHud vtable offset (+0x98) matches USA v304");
+		CHECK(kBattleHudClosePauseVfnOff == 0x84u, "BattleHud::ClosePause vtable slot offset (+0x84) matches USA v304");
 		CHECK(kBattleHudPauseMenuOff == 0x77Cu, "BattleHud->PauseMenu offset (+0x77C) matches USA v304");
 		CHECK(kVaBattleHudClosePause == 0x028FB6B0u, "BattleHud::ClosePause VA matches USA v304");
 		CHECK(kPauseMenuStateCurOff == 0xD0u, "PauseMenu curState offset (+0xD0) matches USA v304");
@@ -3465,40 +3467,107 @@ namespace
 		CHECK(!ShouldClearPauseQuitHintOnPhase(MatchLifecyclePhase::InMatchActive), "InMatchActive preserves active pause quit hint");
 		CHECK(!ShouldClearPauseQuitHintOnPhase(MatchLifecyclePhase::LaunchingMatch), "LaunchingMatch does not suppress in-match hint");
 
-		// 5. Unified ResolveBattleAbortUiCleanup matrix (in-battle vs post-onExitBattle / PushCSS)
+		// 5. Unified ResolveBattleAbortUiCleanup matrix (resimulation, fail-closed sig4, in-battle vs post-exit)
 		{
 			const auto inBattle = ResolveBattleAbortUiCleanup(
-				/*inActiveBattleScene=*/true, /*battleHudLive=*/true,
+				/*isResimulating=*/false, /*inActiveBattleScene=*/true,
+				/*hasBattleHudClosePause=*/true, /*battleHudLive=*/true,
 				/*pauseMenuCurState=*/14u, /*pauseMenuNextState=*/0xFFFFFFFFu,
-				/*popupMgrLive=*/true, /*popupState=*/3u, /*requestCloseHard=*/0u,
+				/*hasPopupManagerForceClose=*/true, /*popupMgrLive=*/true,
+				/*popupState=*/3u, /*requestCloseHard=*/0u,
 				/*hostNativePopupOpen=*/false);
 			CHECK(inBattle.closeBattleHudPause && inBattle.forceClosePopupMgr,
 				"In-battle abort closes BOTH PauseMenu (Case 14) and PopupManager (End the battle?)");
 
+			const auto resimBlocked = ResolveBattleAbortUiCleanup(
+				/*isResimulating=*/true, /*inActiveBattleScene=*/true,
+				/*hasBattleHudClosePause=*/true, /*battleHudLive=*/true,
+				/*pauseMenuCurState=*/14u, /*pauseMenuNextState=*/0xFFFFFFFFu,
+				/*hasPopupManagerForceClose=*/true, /*popupMgrLive=*/true,
+				/*popupState=*/3u, /*requestCloseHard=*/0u,
+				/*hostNativePopupOpen=*/false);
+			CHECK(!resimBlocked.closeBattleHudPause && !resimBlocked.forceClosePopupMgr,
+				"Active rollback resimulation suppresses BOTH BattleHud::ClosePause and PopupManager::ForceClose");
+
+			const auto noPopupSig4 = ResolveBattleAbortUiCleanup(
+				/*isResimulating=*/false, /*inActiveBattleScene=*/true,
+				/*hasBattleHudClosePause=*/true, /*battleHudLive=*/true,
+				/*pauseMenuCurState=*/14u, /*pauseMenuNextState=*/0xFFFFFFFFu,
+				/*hasPopupManagerForceClose=*/false, /*popupMgrLive=*/true,
+				/*popupState=*/3u, /*requestCloseHard=*/0u,
+				/*hostNativePopupOpen=*/false);
+			CHECK(noPopupSig4.closeBattleHudPause && !noPopupSig4.forceClosePopupMgr,
+				"Unverified PopupManager::ForceClose sig4 fails closed without raw writes");
+
+			const auto noBattleHudSig4 = ResolveBattleAbortUiCleanup(
+				/*isResimulating=*/false, /*inActiveBattleScene=*/true,
+				/*hasBattleHudClosePause=*/false, /*battleHudLive=*/true,
+				/*pauseMenuCurState=*/14u, /*pauseMenuNextState=*/0xFFFFFFFFu,
+				/*hasPopupManagerForceClose=*/true, /*popupMgrLive=*/true,
+				/*popupState=*/3u, /*requestCloseHard=*/0u,
+				/*hostNativePopupOpen=*/false);
+			CHECK(!noBattleHudSig4.closeBattleHudPause && noBattleHudSig4.forceClosePopupMgr,
+				"Unverified BattleHud::ClosePause sig4 fails closed without guest calls");
+
 			const auto sameFrameRetry = ResolveBattleAbortUiCleanup(
-				/*inActiveBattleScene=*/true, /*battleHudLive=*/true,
+				/*isResimulating=*/false, /*inActiveBattleScene=*/true,
+				/*hasBattleHudClosePause=*/true, /*battleHudLive=*/true,
 				/*pauseMenuCurState=*/14u, /*pauseMenuNextState=*/17u,
-				/*popupMgrLive=*/true, /*popupState=*/3u, /*requestCloseHard=*/1u,
+				/*hasPopupManagerForceClose=*/true, /*popupMgrLive=*/true,
+				/*popupState=*/3u, /*requestCloseHard=*/1u,
 				/*hostNativePopupOpen=*/false);
 			CHECK(!sameFrameRetry.closeBattleHudPause && !sameFrameRetry.forceClosePopupMgr,
 				"Same-frame retry after cleanup is a strict no-op");
 
 			const auto postExit = ResolveBattleAbortUiCleanup(
-				/*inActiveBattleScene=*/false, /*battleHudLive=*/true,
+				/*isResimulating=*/false, /*inActiveBattleScene=*/false,
+				/*hasBattleHudClosePause=*/true, /*battleHudLive=*/true,
 				/*pauseMenuCurState=*/14u, /*pauseMenuNextState=*/0xFFFFFFFFu,
-				/*popupMgrLive=*/true, /*popupState=*/3u, /*requestCloseHard=*/0u,
+				/*hasPopupManagerForceClose=*/true, /*popupMgrLive=*/true,
+				/*popupState=*/3u, /*requestCloseHard=*/0u,
 				/*hostNativePopupOpen=*/false);
 			CHECK(!postExit.closeBattleHudPause && postExit.forceClosePopupMgr,
 				"Post-onExitBattle / PushCSS never calls BattleHud::ClosePause but still force-closes leaked PopupManager");
 
 			const auto hostCssPopup = ResolveBattleAbortUiCleanup(
-				/*inActiveBattleScene=*/false, /*battleHudLive=*/false,
+				/*isResimulating=*/false, /*inActiveBattleScene=*/false,
+				/*hasBattleHudClosePause=*/true, /*battleHudLive=*/false,
 				/*pauseMenuCurState=*/17u, /*pauseMenuNextState=*/0xFFFFFFFFu,
-				/*popupMgrLive=*/true, /*popupState=*/3u, /*requestCloseHard=*/0u,
+				/*hasPopupManagerForceClose=*/true, /*popupMgrLive=*/true,
+				/*popupState=*/3u, /*requestCloseHard=*/0u,
 				/*hostNativePopupOpen=*/true);
 			CHECK(!hostCssPopup.closeBattleHudPause && !hostCssPopup.forceClosePopupMgr,
 				"Host-owned CSS native popup is preserved on PushCSS");
 		}
+
+		// 5b. SceneReplace popup cleanup scope and BattleHud vtable (+0x98/+0x84) safety guards
+		CHECK(ShouldCleanupBattlePopupOnSceneReplace("MeleeScene", true),
+			"SceneReplace leaving MeleeScene to CSS/Menu cleans up stuck battle popup");
+		CHECK(!ShouldCleanupBattlePopupOnSceneReplace("MeleeScene", false),
+			"SceneReplace leaving MeleeScene to non-CSS/Menu target does not run battle popup cleanup");
+		CHECK(!ShouldCleanupBattlePopupOnSceneReplace("MenuButtonSequenceScene", true),
+			"Non-battle SceneReplace from MenuButtonSequenceScene preserves retail menu popups");
+		CHECK(!ShouldCleanupBattlePopupOnSceneReplace("CharacterSelectNormalScene", true),
+			"Non-battle SceneReplace from CharacterSelectNormalScene preserves retail CSS popups");
+		CHECK(!ShouldCleanupBattlePopupOnSceneReplace("StageSelectNormalScene", true),
+			"Non-battle SceneReplace from StageSelectNormalScene preserves retail SSS popups");
+		CHECK(!ShouldCleanupBattlePopupOnSceneReplace("", true),
+			"Empty curScene fails closed for SceneReplace battle popup cleanup");
+
+		CHECK(IsBattleHudClosePauseVtableValid(0x1018D000u, true, 0x028FB6FCu, true),
+			"Valid BattleHud vtable + aligned accessible vfn passes ClosePause guard");
+		CHECK(!IsBattleHudClosePauseVtableValid(0u, true, 0x028FB6FCu, true),
+			"Null BattleHud vtable fails ClosePause guard");
+		CHECK(!IsBattleHudClosePauseVtableValid(0x0FF00000u, true, 0x028FB6FCu, true),
+			"Non-data-space BattleHud vtable fails ClosePause guard");
+		CHECK(!IsBattleHudClosePauseVtableValid(0x1018D000u, false, 0x028FB6FCu, true),
+			"Inaccessible BattleHud vtable +0x84 slot fails ClosePause guard");
+		CHECK(!IsBattleHudClosePauseVtableValid(0x1018D000u, true, 0u, true),
+			"Null BattleHud::ClosePause vfn entry fails guard");
+		CHECK(!IsBattleHudClosePauseVtableValid(0x1018D000u, true, 0x028FB6FDu, true),
+			"Unaligned BattleHud::ClosePause vfn entry fails guard");
+		CHECK(!IsBattleHudClosePauseVtableValid(0x1018D000u, true, 0x028FB6FCu, false),
+			"Inaccessible BattleHud::ClosePause vfn target fails guard");
 
 		// 6. End-to-end Bug #333 simulation: Direct 1v1 P2 (localSlot=1) pauses -> Case 14 opens
 		//    MmenPopup_226 ("End the battle?") -> 15f LRAS fires -> PauseMenu closed + PopupManager
@@ -3543,7 +3612,7 @@ namespace
 
 			// Frame 15: LRAS abort triggers -> HookCheckLras / HookPauseUpdatePaused runs cleanup
 			const auto planA = ResolveBattleAbortUiCleanup(
-				true, true, pauseMenu.cur, pauseMenu.next, true, popup.state, popup.closeHard, false);
+				false, true, true, true, pauseMenu.cur, pauseMenu.next, true, true, popup.state, popup.closeHard, false);
 			CHECK(planA.closeBattleHudPause && planA.forceClosePopupMgr, "Abort arms PauseMenu + PopupManager close");
 			if (planA.closeBattleHudPause) pauseMenu.Close();
 			if (planA.forceClosePopupMgr) popup.ForceClose();
@@ -3561,7 +3630,7 @@ namespace
 			SimPopupMgr fastPopup{};
 			fastPopup.Open();
 			const auto planFast = ResolveBattleAbortUiCleanup(
-				false, false, 17u, 0xFFFFFFFFu, true, fastPopup.state, fastPopup.closeHard, false);
+				false, false, true, false, 17u, 0xFFFFFFFFu, true, true, fastPopup.state, fastPopup.closeHard, false);
 			CHECK(planFast.forceClosePopupMgr, "PushCSS/SceneReplace catches state-1 Opening battle popup");
 			fastPopup.ForceClose();
 			for (int f = 0; f < 50; ++f) fastPopup.Step();

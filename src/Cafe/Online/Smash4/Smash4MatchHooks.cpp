@@ -1786,7 +1786,8 @@ namespace Smash4Online::Detail
 			g_battleCtrlThis.store(meleePause, std::memory_order_release);
 		if (g_pendingMeleeAbortFlags.load(std::memory_order_acquire) && meleePause >= 0x10000000u)
 		{
-			ClearActiveBattlePauseAndPopupIfNeeded(ctx);
+			if (!Rollback::IsResimulating())
+				ClearActiveBattlePauseAndPopupIfNeeded(ctx);
 			if (ApplyMeleeAbortFlags(meleePause))
 			{
 				bool expected = false;
@@ -1839,8 +1840,9 @@ namespace Smash4Online::Detail
 		if (IsForGloryMode())
 			ForGloryOnline::Extensions::SetOfflineDelayMatchActive(false);
 #endif
-		if (g_abortingToCss.load(std::memory_order_acquire) ||
-		    g_state.load(std::memory_order_relaxed) == State::InMatchRollback)
+		if (!Rollback::IsResimulating() &&
+		    (g_abortingToCss.load(std::memory_order_acquire) ||
+		     g_state.load(std::memory_order_relaxed) == State::InMatchRollback))
 		{
 			ClearStuckBattlePopupIfNeeded(ctx);
 		}
@@ -1896,8 +1898,9 @@ namespace Smash4Online::Detail
 		if (IsForGloryMode())
 			ForGloryOnline::Extensions::SetOfflineDelayMatchActive(false);
 #endif
-		if (g_abortingToCss.load(std::memory_order_acquire) ||
-		    g_state.load(std::memory_order_relaxed) == State::InMatchRollback)
+		if (!Rollback::IsResimulating() &&
+		    (g_abortingToCss.load(std::memory_order_acquire) ||
+		     g_state.load(std::memory_order_relaxed) == State::InMatchRollback))
 		{
 			ClearStuckBattlePopupIfNeeded(ctx);
 		}
@@ -2520,7 +2523,8 @@ namespace Smash4Online::Detail
 				g_battleCtrlThis.store(meleePause, std::memory_order_release);
 			if (pendingAbort)
 			{
-				ClearActiveBattlePauseAndPopupIfNeeded(ctx);
+				if (!Rollback::IsResimulating())
+					ClearActiveBattlePauseAndPopupIfNeeded(ctx);
 				(void)ApplyMeleeAbortFlags(meleePause);
 				// Clear *(meleePause + 0xD0) so retail UpdatePaused (0x02FC5A80) exits State_Paused
 				// into State_Unpaused where +0x189..+0x18B triggers BeginQuit (fixes #257 Direct 1v1 LRAS).

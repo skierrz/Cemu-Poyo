@@ -1226,6 +1226,30 @@ namespace Smash4Online
 		       next == MatchLifecyclePhase::Disabled;
 	}
 
+	// Scope post-SceneReplace PopupManager battle cleanup strictly to transitions leaving MeleeScene
+	// so non-battle SceneReplace (from MenuButtonSequenceScene or CSS) never clobbers retail popups.
+	inline constexpr bool ShouldCleanupBattlePopupOnSceneReplace(
+		std::string_view curScene,
+		bool targetIsCssOrMenu) noexcept
+	{
+		return targetIsCssOrMenu && curScene == "MeleeScene";
+	}
+
+	// BattleHud::ClosePause (0x028FB6B0) null-checks *(battleHud + 0x77C) but unconditionally
+	// dispatches via r12 = *(battleHud + 0x98); r0 = *(r12 + 0x84); bctrl (0x028FB6FC).
+	inline constexpr bool IsBattleHudClosePauseVtableValid(
+		uint32_t vtablePtr,
+		bool vfnSlotAccessible,
+		uint32_t vfnAddr,
+		bool vfnTargetAccessible) noexcept
+	{
+		return vtablePtr >= 0x10000000u &&
+		       vfnSlotAccessible &&
+		       vfnAddr >= 0x02000000u &&
+		       (vfnAddr & 3u) == 0u &&
+		       vfnTargetAccessible;
+	}
+
 	struct BattleAbortUiCleanupPlan
 	{
 		bool closeBattleHudPause = false;
@@ -1233,19 +1257,24 @@ namespace Smash4Online
 	};
 
 	inline constexpr BattleAbortUiCleanupPlan ResolveBattleAbortUiCleanup(
+		bool isResimulating,
 		bool inActiveBattleScene,
+		bool hasBattleHudClosePause,
 		bool battleHudLive,
 		uint32_t pauseMenuCurState,
 		uint32_t pauseMenuNextState,
+		bool hasPopupManagerForceClose,
 		bool popupMgrLive,
 		uint32_t popupState,
 		uint8_t requestCloseHard,
 		bool hostNativePopupOpen) noexcept
 	{
 		BattleAbortUiCleanupPlan plan{};
-		if (inActiveBattleScene && battleHudLive)
+		if (isResimulating)
+			return plan;
+		if (inActiveBattleScene && hasBattleHudClosePause && battleHudLive)
 			plan.closeBattleHudPause = ShouldCloseActiveBattlePauseMenu(pauseMenuCurState, pauseMenuNextState);
-		if (popupMgrLive)
+		if (hasPopupManagerForceClose && popupMgrLive)
 			plan.forceClosePopupMgr = ShouldForceCloseStuckBattlePopup(popupState, requestCloseHard, hostNativePopupOpen);
 		return plan;
 	}
