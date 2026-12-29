@@ -9282,7 +9282,8 @@ namespace
 			BFG_CHECK(customSzRec.height() == 110u && customSzRec.weight() == 20u);
 			BFG_CHECK(customSzRec.has_custom_size());
 
-			// DEFAULT_MIIS_ONLY=1 falls back gracefully to default 1/1/1/1 Guest Mii.
+			// DEFAULT_MIIS_ONLY=1 falls back gracefully to default 1/1/1/1 Guest Mii with retail
+			// class/gender outfit_id (Swordfighter M = 2 c00, Gunner F = 5 c01).
 			smash4_online::CustomMiiSyncRecord defOnlyRec{};
 			std::array<uint8_t, 4> defOnlySpec{};
 			BFG_CHECK(ForGloryOnline::Extensions::ResolveLocalMiiRecordFromSystemData(
@@ -9290,8 +9291,20 @@ namespace
 				7u, 7u, { 1u, 2u, 0u, 1u },
 				/*allowCustomSize=*/false, /*defaultMiisOnly=*/true,
 				defOnlyRec, defOnlySpec));
-			BFG_CHECK(defOnlyRec.hat_id == 0u && defOnlyRec.outfit_id == 0u);
+			BFG_CHECK(defOnlyRec.hat_id == 0u &&
+			          defOnlyRec.outfit_id == smash4_online::default_guest_mii_outfit_id(smash4_online::kMiiClassSwordfighter));
 			BFG_CHECK((defOnlySpec == std::array<uint8_t, 4>{ 0u, 0u, 0u, 0u }));
+
+			smash4_online::CustomMiiSyncRecord defGunnerRec{};
+			std::array<uint8_t, 4> defGunnerSpec{};
+			BFG_CHECK(ForGloryOnline::Extensions::ResolveLocalMiiRecordFromSystemData(
+				sysData.data(), sysData.size(), /*fighterId=*/3u,
+				Smash4Online::kMiiSlotInvalid, Smash4Online::kMiiSlotInvalid, { 0u, 0u, 0u, 0u },
+				/*allowCustomSize=*/false, /*defaultMiisOnly=*/true,
+				defGunnerRec, defGunnerSpec));
+			BFG_CHECK(defGunnerRec.mii_class == smash4_online::kMiiClassGunner);
+			BFG_CHECK(defGunnerRec.hat_id == 0u &&
+			          defGunnerRec.outfit_id == smash4_online::kDefaultMiiGunnerFemaleOutfitId);
 
 			// Class mismatch (Brawler fid=1 vs Swordfighter slot 7) or missing SaveData falls back gracefully.
 			smash4_online::CustomMiiSyncRecord mismatchRec{};
