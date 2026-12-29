@@ -6,6 +6,7 @@
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "Cafe/Rollback/RollbackNet.h"
 #include "Cafe/Online/OnlinePlugin.h"
+#include "Cafe/Online/ForGlory/HighResPacingTimer.h"
 #include "Cafe/Online/Smash4/Smash4AudioRollbackCore.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
@@ -1100,6 +1101,12 @@ namespace Rollback
 		std::atomic<uint8_t> g_spectatePlaybackGcMaskAtomic{ 0u };
 		std::atomic<bool (*)(int32_t, GameCube::PadStatus&) noexcept> g_spectateTryGetGcInputAtomic{ nullptr };
 		std::atomic<bool (*)(int32_t, PadInput&) noexcept> g_spectateTryGetPadInputAtomic{ nullptr };
+		std::atomic<float> g_spectateTargetSpeedAtomic{ 1.0f };
+		std::atomic<bool> g_spectateFastForwardAtomic{ false };
+		std::atomic<bool> g_spectateSkipPresentAtomic{ false };
+		std::atomic<bool> g_spectateResetPacerAtomic{ true };
+		std::atomic<uint64_t> g_spectateLastPacedNs{ 0 };
+		HighResPacingTimer g_spectatePacingTimer;
 		bool g_gameplayLocalJustEngaged = false;
 		uint8_t g_replayPlaybackPortsMask = 0;
 		uint8_t g_replayPlaybackGcMask = 0;
@@ -2378,6 +2385,7 @@ namespace Rollback
 		}
 		g_boundaryCv.notify_all();
 		g_replayCtrlCv.notify_all();
+		g_spectatePacingTimer.Cancel();
 	}
 
 	void NotifyBrawlOnlineRoomMembers(int localSlot, const std::vector<BrawlOnline::RoomMember>& members,
@@ -2485,6 +2493,7 @@ namespace Rollback
 	{
 		std::lock_guard lk(g_boundaryCvMtx);
 		g_boundaryShuttingDown.store(false, std::memory_order_release);
+		g_spectatePacingTimer.ResetCancel();
 	}
 
 	void OnTitleStopped() noexcept
@@ -2675,6 +2684,8 @@ namespace Rollback
 		g_gameplayLocalMatch = false;
 		g_sessionRunning.store(false, std::memory_order_release);
 		g_resimulating.store(false, std::memory_order_release);
+		g_spectateLastPacedNs.store(0, std::memory_order_release);
+		g_spectateResetPacerAtomic.store(true, std::memory_order_release);
 		g_hasActiveNetOp = false;
 		g_activeNetRollbackDepth = 0u;
 		g_netOps.clear();
@@ -2789,7 +2800,9 @@ namespace Rollback
 			std::lock_guard lk(g_replayPlayMtx);
 			isReplayStart = g_replayPlaybackActive;
 		}
-		if (!isReplayStart)
+		const bool isSpectateStart = !startNetSession &&
+			g_spectatePlaybackActiveAtomic.load(std::memory_order_acquire);
+		if (!isReplayStart && !isSpectateStart)
 		{
 			if (g_cow.Init(memory_base, CollectWritableSpans()) == 0)
 			{
@@ -2801,6 +2814,9 @@ namespace Rollback
 		g_simFrame = 0;
 		g_simFrameAtomic.store(0, std::memory_order_release);
 		g_resimulating.store(false, std::memory_order_release);
+		g_spectateLastPacedNs.store(0, std::memory_order_release);
+		g_spectateResetPacerAtomic.store(true, std::memory_order_release);
+		g_spectatePacingTimer.ResetCancel();
 		g_activeNetRollbackDepth = 0u;
 		g_prevRenderedHostMarker = 0;
 		g_net.SetPostMatchStallTimeoutMs(0u);
@@ -2900,13 +2916,13 @@ namespace Rollback
 					}
 				}
 			}
-			else
+			else if (!isSpectate)
 			{
 				FrameSnapshot s0 = TakeSnapshotSlot();
 				CaptureSnapshot(s0, coreIndex, false);
 				g_history.push_back(std::move(s0));
 			}
-			if (!isReplay && g_test.phase == TestPhase::WaitingStart)
+			if (!isReplay && !isSpectate && g_test.phase == TestPhase::WaitingStart)
 			{
 				g_gameplayLocalMatch = false;
 				g_gameplayLocalJustEngaged = false;
@@ -3189,6 +3205,12 @@ namespace Rollback
 	{
 		if (active)
 		{
+			g_spectateTargetSpeedAtomic.store(1.0f, std::memory_order_release);
+			g_spectateFastForwardAtomic.store(false, std::memory_order_release);
+			g_spectateSkipPresentAtomic.store(false, std::memory_order_release);
+			g_spectateResetPacerAtomic.store(true, std::memory_order_release);
+			g_spectateLastPacedNs.store(0, std::memory_order_release);
+			g_spectatePacingTimer.ResetCancel();
 			g_spectatePlaybackPortsMaskAtomic.store(portsMask, std::memory_order_release);
 			g_spectatePlaybackGcMaskAtomic.store(gcSlotMask, std::memory_order_release);
 			g_spectateTryGetGcInputAtomic.store(source.tryGetGcInput, std::memory_order_release);
@@ -3202,7 +3224,28 @@ namespace Rollback
 			g_spectatePlaybackGcMaskAtomic.store(0u, std::memory_order_release);
 			g_spectateTryGetGcInputAtomic.store(nullptr, std::memory_order_release);
 			g_spectateTryGetPadInputAtomic.store(nullptr, std::memory_order_release);
+			g_spectateTargetSpeedAtomic.store(1.0f, std::memory_order_release);
+			g_spectateFastForwardAtomic.store(false, std::memory_order_release);
+			g_spectateSkipPresentAtomic.store(false, std::memory_order_release);
+			g_spectateResetPacerAtomic.store(true, std::memory_order_release);
+			g_spectateLastPacedNs.store(0, std::memory_order_release);
+			g_resimulating.store(false, std::memory_order_release);
 		}
+	}
+
+	void SetSpectatePlaybackPacing(float targetSpeed,
+	                               bool fastForward,
+	                               bool skipPresent,
+	                               bool resetPacer) noexcept
+	{
+		const float safeSpeed = (std::isfinite(targetSpeed) && targetSpeed > 0.0f)
+			? std::clamp(targetSpeed, kSpectateMinPaceSpeed, kSpectateMaxPaceSpeed)
+			: 1.0f;
+		g_spectateTargetSpeedAtomic.store(safeSpeed, std::memory_order_release);
+		g_spectateFastForwardAtomic.store(fastForward, std::memory_order_release);
+		g_spectateSkipPresentAtomic.store(skipPresent, std::memory_order_release);
+		if (resetPacer)
+			g_spectateResetPacerAtomic.store(true, std::memory_order_release);
 	}
 
 	bool IsSpectatePlaybackActive() noexcept
@@ -3869,13 +3912,44 @@ namespace Rollback
 		{
 			if (!g_replayPlaybackActiveAtomic.load(std::memory_order_acquire))
 			{
+				const bool isSpectate = g_spectatePlaybackActiveAtomic.load(std::memory_order_acquire);
 				if (g_gameplayLocalJustEngaged)
 				{
 					g_gameplayLocalJustEngaged = false;
+					if (isSpectate)
+					{
+						g_spectateLastPacedNs.store(0, std::memory_order_release);
+						g_resimulating.store(false, std::memory_order_release);
+					}
 					return;
 				}
 				g_simFrame++;
 				g_simFrameAtomic.store(g_simFrame, std::memory_order_release);
+				if (isSpectate)
+				{
+					// Live spectate never rolls back: skip per-frame CoW snapshots and pace
+					// cleanly to 59.94 fps (honoring Smash4Spectate 0.98x/1.00x/1.02x nudges)
+					// or run unthrottled fast-forward catch-up with resim leaf/GPU skips.
+					const float targetSpeed = g_spectateTargetSpeedAtomic.load(std::memory_order_acquire);
+					const bool fastForward = g_spectateFastForwardAtomic.load(std::memory_order_acquire);
+					const bool skipPresent = g_spectateSkipPresentAtomic.load(std::memory_order_acquire);
+					const bool resetPacer = g_spectateResetPacerAtomic.exchange(false, std::memory_order_acq_rel);
+					const uint64_t prevPacedNs = g_spectateLastPacedNs.load(std::memory_order_acquire);
+					const uint64_t nowNs = NowNs();
+					const SpectateFramePaceStep pace = ComputeSpectateFramePaceStep(
+						prevPacedNs, nowNs, targetSpeed, fastForward, skipPresent, resetPacer);
+					g_spectateLastPacedNs.store(pace.nextLastPacedNs, std::memory_order_release);
+					if (pace.paceSleepUntilNs > 0 && !g_boundaryShuttingDown.load(std::memory_order_acquire))
+					{
+						const uint64_t targetUs = pace.paceSleepUntilNs / 1000ULL;
+						(void)g_spectatePacingTimer.WaitUntilSteadyUs(
+							targetUs,
+							HighResPacingTimer::kDefaultPacingSpinTailUs,
+							&g_boundaryShuttingDown);
+					}
+					g_resimulating.store(pace.nextResimulating, std::memory_order_release);
+					return;
+				}
 				if (g_cow.IsArmed())
 				{
 					FrameSnapshot snap = TakeSnapshotSlot();

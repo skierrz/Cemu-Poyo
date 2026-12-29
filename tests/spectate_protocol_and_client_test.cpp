@@ -24,8 +24,10 @@
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
 #include "Cafe/Online/ForGlory/CoreBackendSpectate.h"
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
+#include "Cafe/Online/ForGlory/HighResPacingTimer.h"
 #include "Cafe/Online/Smash4/Smash4Spectate.h"
 #include "Cafe/Online/Smash4/Smash4SpectateOverlay.h"
+#include "Cafe/Rollback/Rollback.h"
 #include "smash4_online/spectate_stream.h"
 
 #include <picojson.h>
@@ -3167,6 +3169,323 @@ namespace
 		fs::remove_all(tmpDir, ec);
 #endif
 	}
+
+	void TestBug348LiveSpectatePacingAndCatchup()
+	{
+		std::cout << "[Test] Bug #348: Live spectate pacing, stride-15 catch-up, underrun 120f hysteresis & zero burst\n";
+		const fs::path tmpDir = fs::temp_directory_path() / "cemu_spectate_bug348_test";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+
+		const fs::path g1Path = tmpDir / "game1.sm4live";
+		const fs::path commPath = tmpDir / "comm.json";
+
+		auto writeComm = [&](bool cut, bool streamOver) {
+			picojson::object root;
+			root["mode"] = picojson::value("mirror");
+			root["commandId"] = picojson::value("cmd-348");
+			root["streamOver"] = picojson::value(streamOver);
+			root["closeOnEnd"] = picojson::value(false);
+			picojson::array q;
+			picojson::object q0;
+			q0["path"] = picojson::value(g1Path.string());
+			q0["cut"] = picojson::value(cut);
+			q.emplace_back(std::move(q0));
+			root["queue"] = picojson::value(std::move(q));
+			WriteAllText(commPath, picojson::value(root).serialize());
+		};
+
+		// Subtest 0: Pure Rollback::ComputeSpectateFramePaceStep() 59.94 fps pacing contract:
+		//  - 1.00x -> ~16.683ms/frame (59.94 fps, NOT unthrottled!), 0.98x -> ~17.024ms, 1.02x -> ~16.356ms
+		//  - fastForward runs unthrottled (0 sleep, nextLastPacedNs=0) with nextResimulating == skipPresent
+		//  - exiting fastForward clears nextResimulating=false and re-anchors cleanly
+		//  - resetPacer after BUFFERING wait (both 50ms < 250ms and 2000ms > 250ms) NEVER bursts frames!
+		//  - hostile speeds (NaN, Inf, 0, negative, extreme) clamp safely to [0.90, 1.10] / 1.00x
+		{
+			constexpr uint64_t kT0 = 10'000'000'000ULL;
+			constexpr uint64_t kSimNs = 3'000'000ULL; // 3ms simulated frame execution time
+
+			// Anchor on first frame (lastPacedNs == 0) -> no sleep, anchor at kT0, nextResim == false.
+			const auto p0 = Rollback::ComputeSpectateFramePaceStep(0ULL, kT0, 1.00f, false, false, false);
+			CHECK(p0.nextLastPacedNs == kT0);
+			CHECK(p0.paceSleepUntilNs == 0ULL);
+			CHECK(!p0.nextResimulating);
+			CHECK(p0.framePeriodNs >= 16'683'000ULL && p0.framePeriodNs <= 16'684'000ULL);
+
+			// Steady 1.00x frame: finishes 3ms later -> MUST sleep to kT0 + 16.683ms (59.94 fps!).
+			const auto p1 = Rollback::ComputeSpectateFramePaceStep(p0.nextLastPacedNs, kT0 + kSimNs, 1.00f, false, false, false);
+			CHECK(p1.paceSleepUntilNs == kT0 + p1.framePeriodNs);
+			CHECK(p1.paceSleepUntilNs > kT0 + 16'680'000ULL);
+			CHECK(p1.nextLastPacedNs == p1.paceSleepUntilNs);
+			CHECK(!p1.nextResimulating);
+
+			// Slow nudge 0.98x -> ~17.024ms/frame.
+			const auto pSlow = Rollback::ComputeSpectateFramePaceStep(kT0, kT0 + kSimNs, 0.98f, false, false, false);
+			CHECK(pSlow.framePeriodNs >= 17'020'000ULL && pSlow.framePeriodNs <= 17'028'000ULL);
+			CHECK(pSlow.paceSleepUntilNs == kT0 + pSlow.framePeriodNs);
+			CHECK(!pSlow.nextResimulating);
+
+			// Fast nudge 1.02x -> ~16.356ms/frame.
+			const auto pFast = Rollback::ComputeSpectateFramePaceStep(kT0, kT0 + kSimNs, 1.02f, false, false, false);
+			CHECK(pFast.framePeriodNs >= 16'352'000ULL && pFast.framePeriodNs <= 16'360'000ULL);
+			CHECK(pFast.paceSleepUntilNs == kT0 + pFast.framePeriodNs);
+			CHECK(!pFast.nextResimulating);
+
+			// 60-frame steady pacing check across 0.98x, 1.00x, 1.02x (verifies exact wall-clock rate).
+			auto sim60FramesMs = [&](float speed) -> double {
+				uint64_t lastPaced = 0ULL;
+				uint64_t wallNs = kT0;
+				for (int f = 0; f < 60; ++f)
+				{
+					wallNs += kSimNs;
+					const auto step = Rollback::ComputeSpectateFramePaceStep(lastPaced, wallNs, speed, false, false, false);
+					CHECK(!step.nextResimulating);
+					lastPaced = step.nextLastPacedNs;
+					if (step.paceSleepUntilNs > wallNs)
+						wallNs = step.paceSleepUntilNs;
+				}
+				return static_cast<double>(wallNs - kT0) / 1e6;
+			};
+			const double ms100 = sim60FramesMs(1.00f);
+			const double ms098 = sim60FramesMs(0.98f);
+			const double ms102 = sim60FramesMs(1.02f);
+			CHECK(ms100 >= 980.0 && ms100 <= 1010.0);
+			CHECK(ms098 >= 1000.0 && ms098 <= 1030.0);
+			CHECK(ms102 >= 960.0 && ms102 <= 990.0);
+			CHECK(ms098 > ms100 && ms100 > ms102);
+
+			// fastForward == true: unthrottled (0 sleep, lastPaced reset to 0) + skipPresent -> nextResimulating.
+			const auto ffSkip = Rollback::ComputeSpectateFramePaceStep(kT0, kT0 + kSimNs, 4.0f, true, true, false);
+			CHECK(ffSkip.paceSleepUntilNs == 0ULL);
+			CHECK(ffSkip.nextLastPacedNs == 0ULL);
+			CHECK(ffSkip.nextResimulating);
+
+			const auto ffPres = Rollback::ComputeSpectateFramePaceStep(kT0, kT0 + kSimNs, 4.0f, true, false, false);
+			CHECK(ffPres.paceSleepUntilNs == 0ULL);
+			CHECK(ffPres.nextLastPacedNs == 0ULL);
+			CHECK(!ffPres.nextResimulating);
+
+			// Exiting fastForward -> normal live: clears nextResimulating=false, re-anchors cleanly,
+			// and the VERY NEXT frame sleeps full 16.68ms (zero burst!).
+			const uint64_t tExitFf = kT0 + 500'000'000ULL;
+			const auto exitFf = Rollback::ComputeSpectateFramePaceStep(ffSkip.nextLastPacedNs, tExitFf, 1.00f, false, false, true);
+			CHECK(!exitFf.nextResimulating);
+			CHECK(exitFf.nextLastPacedNs == tExitFf);
+			CHECK(exitFf.paceSleepUntilNs == 0ULL);
+			const auto afterExitFf = Rollback::ComputeSpectateFramePaceStep(exitFf.nextLastPacedNs, tExitFf + kSimNs, 1.00f, false, false, false);
+			CHECK(!afterExitFf.nextResimulating);
+			CHECK(afterExitFf.paceSleepUntilNs == tExitFf + afterExitFf.framePeriodNs);
+
+			// resetPacer after short 50ms BUFFERING wait (< 250ms drift threshold): MUST re-anchor
+			// to nowNs so playback does NOT burst 3 frames at 0ms sleep to "catch up" the 50ms wait!
+			const uint64_t tShortWait = kT0 + 50'000'000ULL;
+			const auto afterShortBuf = Rollback::ComputeSpectateFramePaceStep(kT0, tShortWait, 1.00f, false, false, true);
+			CHECK(afterShortBuf.nextLastPacedNs == tShortWait);
+			CHECK(afterShortBuf.paceSleepUntilNs == 0ULL);
+			const auto nextAfterShortBuf = Rollback::ComputeSpectateFramePaceStep(
+				afterShortBuf.nextLastPacedNs, tShortWait + kSimNs, 1.00f, false, false, false);
+			CHECK(nextAfterShortBuf.paceSleepUntilNs == tShortWait + nextAfterShortBuf.framePeriodNs);
+
+			// Long 2.0s stall (> 250ms drift threshold) re-anchors even without resetPacer!
+			const uint64_t tLongWait = kT0 + 2'000'000'000ULL;
+			const auto afterLongBuf = Rollback::ComputeSpectateFramePaceStep(kT0, tLongWait, 1.00f, false, false, false);
+			CHECK(afterLongBuf.nextLastPacedNs == tLongWait);
+			CHECK(afterLongBuf.paceSleepUntilNs == 0ULL);
+
+			// Hostile speeds (NaN, +Inf, -Inf, 0, negative, extreme) stay finite & bounded in [0.90, 1.10].
+			const auto pNan = Rollback::ComputeSpectateFramePaceStep(kT0, kT0 + kSimNs, std::numeric_limits<float>::quiet_NaN(), false, false, false);
+			const auto pInf = Rollback::ComputeSpectateFramePaceStep(kT0, kT0 + kSimNs, std::numeric_limits<float>::infinity(), false, false, false);
+			const auto pNeg = Rollback::ComputeSpectateFramePaceStep(kT0, kT0 + kSimNs, -2.0f, false, false, false);
+			const auto pLo = Rollback::ComputeSpectateFramePaceStep(kT0, kT0 + kSimNs, 0.20f, false, false, false);
+			const auto pHi = Rollback::ComputeSpectateFramePaceStep(kT0, kT0 + kSimNs, 8.0f, false, false, false);
+			CHECK(pNan.framePeriodNs == p1.framePeriodNs);
+			CHECK(pInf.framePeriodNs == p1.framePeriodNs);
+			CHECK(pNeg.framePeriodNs == p1.framePeriodNs);
+			CHECK(pLo.framePeriodNs >= 18'530'000ULL && pLo.framePeriodNs <= 18'545'000ULL); // 0.90x
+			CHECK(pHi.framePeriodNs >= 15'160'000ULL && pHi.framePeriodNs <= 15'175'000ULL); // 1.10x
+
+			// Real HighResPacingTimer micro-timing check (3 frames at 59.94 fps = ~50.05ms wall clock).
+			Rollback::HighResPacingTimer timer;
+			const uint64_t realStartNs = static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::nanoseconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count());
+			uint64_t realLastPaced = realStartNs;
+			for (int f = 0; f < 3; ++f)
+			{
+				const uint64_t nowNs = static_cast<uint64_t>(
+					std::chrono::duration_cast<std::chrono::nanoseconds>(
+						std::chrono::steady_clock::now().time_since_epoch()).count());
+				const auto ps = Rollback::ComputeSpectateFramePaceStep(realLastPaced, nowNs, 1.00f, false, false, false);
+				realLastPaced = ps.nextLastPacedNs;
+				CHECK(ps.paceSleepUntilNs > nowNs);
+				CHECK(timer.WaitUntilSteadyUs(ps.paceSleepUntilNs / 1000ULL, Rollback::HighResPacingTimer::kDefaultPacingSpinTailUs));
+			}
+			const uint64_t realEndNs = static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::nanoseconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count());
+			const double realElapsedMs = static_cast<double>(realEndNs - realStartNs) / 1e6;
+			CHECK(realElapsedMs >= 42.0 && realElapsedMs <= 150.0);
+		}
+
+		// Subtest 1: Manual "Go Live" (RequestCatchUpToLive) at 270f ahead (between 180f and 360f)
+		// MUST engage stride-15 skipPresent and clear cleanly at <= 180f cushion with resetPacer=true!
+		{
+			WriteAllBytes(g1Path, BuildSm4LiveBytes(348u, 1u, 270u, /*includeEnd=*/false, 0x34800001ULL));
+			writeComm(false, false);
+
+			Smash4Spectate::InitWithCommPathForTest(commPath);
+			bool launched = false;
+			CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/false, &launched));
+			CHECK(launched);
+
+			Smash4Spectate::OnMatchSimStarted();
+			CHECK(Smash4Spectate::IsActiveMatchPlayback());
+			CHECK(!Smash4Spectate::ShouldSkipPresentForCatchup());
+
+			// Trigger manual catch-up at ~269f ahead (above 180f target, below 360f auto-trigger).
+			Smash4Spectate::RequestCatchUpToLive();
+			int skippedCount = 0;
+			int presentedDuringCatchup = 0;
+			bool sawResetOnExitCatchup = false;
+			for (int step = 0; step < 95; ++step)
+			{
+				CHECK(Smash4Spectate::PollOnceForTest(true, true));
+				const auto ov = Smash4Spectate::GetOverlaySnapshot();
+				const auto ps = Smash4Spectate::GetLastPacingStateForTest();
+				if (ov.catchingUp)
+				{
+					CHECK(ps.fastForward);
+					CHECK(ov.presentStride == smash4_online::kSpectateCatchupPresentStride);
+					CHECK(ps.skipPresent == Smash4Spectate::ShouldSkipPresentForCatchup());
+					if (Smash4Spectate::ShouldSkipPresentForCatchup())
+						++skippedCount;
+					else
+						++presentedDuringCatchup;
+				}
+				else
+				{
+					CHECK(!ps.fastForward);
+					CHECK(!ps.skipPresent);
+					sawResetOnExitCatchup = ps.resetPacer;
+					break;
+				}
+			}
+			CHECK(skippedCount >= 70);
+			CHECK(presentedDuringCatchup >= 4);
+			CHECK(sawResetOnExitCatchup);
+			CHECK(!Smash4Spectate::ShouldSkipPresentForCatchup());
+			CHECK(!Smash4Spectate::ShouldMuteAudioForCatchup());
+			const auto ovAfter = Smash4Spectate::GetOverlaySnapshot();
+			CHECK(!ovAfter.catchingUp);
+			CHECK(ovAfter.phase == Smash4Spectate::UiPillPhase::kLive);
+
+			// Drain remaining ~180f -> enter kUnderrunBuffering -> confirm 90f holds, 120f resumes with resetPacer=true.
+			for (int i = 0; i < 185; ++i)
+			{
+				CHECK(Smash4Spectate::PollOnceForTest(true, true));
+				if (Smash4Spectate::GetOverlaySnapshot().phase == Smash4Spectate::UiPillPhase::kBuffering)
+					break;
+			}
+			CHECK(Smash4Spectate::GetOverlaySnapshot().phase == Smash4Spectate::UiPillPhase::kBuffering);
+
+			// Grow stream by +90f (total 360f): still < 120f ahead, MUST hold in BUFFERING.
+			WriteAllBytes(g1Path, BuildSm4LiveBytes(348u, 1u, 360u, /*includeEnd=*/false, 0x34800001ULL));
+			CHECK(Smash4Spectate::PollOnceForTest(true, true));
+			CHECK(Smash4Spectate::GetOverlaySnapshot().phase == Smash4Spectate::UiPillPhase::kBuffering);
+
+			// Grow stream by +30f (total 390f, 120f ahead): resumes cleanly to kLive with resetPacer=true!
+			WriteAllBytes(g1Path, BuildSm4LiveBytes(348u, 1u, 390u, /*includeEnd=*/false, 0x34800001ULL));
+			CHECK(Smash4Spectate::PollOnceForTest(true, true));
+			CHECK(Smash4Spectate::GetOverlaySnapshot().phase == Smash4Spectate::UiPillPhase::kLive);
+			const auto psResume = Smash4Spectate::GetLastPacingStateForTest();
+			CHECK(psResume.resetPacer);
+			CHECK(!psResume.fastForward);
+			CHECK(!psResume.skipPresent);
+			CHECK(!Smash4Spectate::ShouldSkipPresentForCatchup());
+			CHECK(!Smash4Spectate::ShouldMuteAudioForCatchup());
+
+			// Next steady live frame MUST NOT re-trigger resetPacer and must steer smoothly.
+			CHECK(Smash4Spectate::PollOnceForTest(true, true));
+			const auto psSteady = Smash4Spectate::GetLastPacingStateForTest();
+			CHECK(!psSteady.resetPacer);
+			CHECK(!psSteady.fastForward);
+			CHECK(!psSteady.skipPresent);
+			CHECK(psSteady.targetSpeed >= 0.97f && psSteady.targetSpeed <= 1.03f);
+
+			Smash4Spectate::Shutdown();
+		}
+
+		// Subtest 2: Late-join 25s (1500f) in progress -> clean fast-forward down to 180f cushion,
+		// drops to 1.00x with resetPacer=true, skipPresent=false, audio unmuted, and 0 subsequent BUFFERING!
+		{
+			WriteAllBytes(g1Path, BuildSm4LiveBytes(349u, 1u, 1500u, /*includeEnd=*/false, 0x34900002ULL));
+			writeComm(false, false);
+
+			Smash4Spectate::InitWithCommPathForTest(commPath);
+			bool launched = false;
+			CHECK(Smash4Spectate::PollOnceForTest(true, false, &launched));
+			CHECK(launched);
+			Smash4Spectate::OnMatchSimStarted();
+
+			bool exitedCatchup = false;
+			int catchupSteps = 0;
+			int catchupSkips = 0;
+			for (int i = 0; i < 1400; ++i)
+			{
+				CHECK(Smash4Spectate::PollOnceForTest(true, true));
+				const auto ov = Smash4Spectate::GetOverlaySnapshot();
+				const auto ps = Smash4Spectate::GetLastPacingStateForTest();
+				if (ov.catchingUp)
+				{
+					CHECK(ps.fastForward);
+					CHECK(ov.muteAudio);
+					++catchupSteps;
+					if (ps.skipPresent)
+						++catchupSkips;
+				}
+				else
+				{
+					CHECK(ov.phase == Smash4Spectate::UiPillPhase::kLive);
+					CHECK(!ov.muteAudio);
+					CHECK(!ps.fastForward);
+					CHECK(!ps.skipPresent);
+					CHECK(ps.resetPacer);
+					CHECK(std::fabs(ps.targetSpeed - 1.00f) < 0.001f);
+					CHECK((ov.liveEdgeFrame - ov.currentFrame) <= smash4_online::kSpectateDefaultLiveBufferFrames);
+					exitedCatchup = true;
+					break;
+				}
+			}
+			CHECK(exitedCatchup);
+			CHECK(catchupSteps >= 1300);
+			CHECK(catchupSkips >= 1200);
+
+			// Feed steady 30f chunks every 30 frames for 180 frames (3s): ZERO BUFFERING, ZERO catch-up!
+			uint32_t totalWritten = 1500u;
+			for (int f = 0; f < 180; ++f)
+			{
+				if ((f % 30) == 29)
+				{
+					totalWritten += 30u;
+					WriteAllBytes(g1Path, BuildSm4LiveBytes(349u, 1u, totalWritten, /*includeEnd=*/false, 0x34900002ULL));
+				}
+				CHECK(Smash4Spectate::PollOnceForTest(true, true));
+				const auto ov = Smash4Spectate::GetOverlaySnapshot();
+				const auto ps = Smash4Spectate::GetLastPacingStateForTest();
+				CHECK(ov.phase == Smash4Spectate::UiPillPhase::kLive);
+				CHECK(!ov.catchingUp);
+				CHECK(!ov.muteAudio);
+				CHECK(!ps.fastForward);
+				CHECK(!ps.skipPresent);
+				CHECK(!ps.resetPacer);
+			}
+
+			Smash4Spectate::Shutdown();
+		}
+
+		fs::remove_all(tmpDir, ec);
+	}
 } // namespace
 
 int main()
@@ -3185,6 +3504,7 @@ int main()
 	TestP1EmptyCutPostBaseSnapshotAndP2ShortCutPill();
 	TestP1PostSetCloseAndSwitchPreserveQueuedStop();
 	TestP1SameStreamGame2OfferFifoBehindGame1Drain();
+	TestBug348LiveSpectatePacingAndCatchup();
 
 #if defined(_WIN32)
 	::WSACleanup();

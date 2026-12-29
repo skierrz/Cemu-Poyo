@@ -2,8 +2,10 @@
 
 #include "input/api/GameCube/GCPadStatus.h"
 #include "Cafe/Rollback/RollbackPerfTelemetry.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -358,6 +360,69 @@ namespace Rollback
 	                       ReplayPlaybackOptions opts = {});
 	bool IsReplayPlaybackActive() noexcept;
 
+	inline constexpr double kSpectateNominalFps = 59.94005994;
+	inline constexpr double kSpectateNominalFrameNs = 1e9 / kSpectateNominalFps;
+	inline constexpr float kSpectateMinPaceSpeed = 0.90f;
+	inline constexpr float kSpectateMaxPaceSpeed = 1.10f;
+	inline constexpr uint64_t kSpectateReanchorDriftNs = 250'000'000ULL;
+
+	struct SpectateFramePaceStep
+	{
+		uint64_t nextLastPacedNs = 0;
+		uint64_t paceSleepUntilNs = 0;
+		uint64_t framePeriodNs = 0;
+		bool nextResimulating = false;
+	};
+
+	// Pure live-spectate wall-clock pacing step evaluated once per completed frame
+	// in HandleBoundary(). Honors Smash4Spectate's 0.98x / 1.00x / 1.02x live-edge
+	// speed nudges at 59.94 fps, runs unthrottled during fast-forward catch-up with
+	// skipPresent -> nextResimulating (matching --replay fast-forward / --resim-opt 1),
+	// and cleanly re-anchors after buffering waits, catch-up exits, or >250ms stalls
+	// so playback never bursts frames at hyper-speed.
+	inline SpectateFramePaceStep ComputeSpectateFramePaceStep(
+		uint64_t lastPacedNs,
+		uint64_t nowNs,
+		float targetSpeed,
+		bool fastForward,
+		bool skipPresent,
+		bool resetPacer) noexcept
+	{
+		SpectateFramePaceStep out{};
+		if (fastForward)
+		{
+			out.nextLastPacedNs = 0;
+			out.paceSleepUntilNs = 0;
+			out.framePeriodNs = 0;
+			out.nextResimulating = skipPresent;
+			return out;
+		}
+
+		const float safeSpeed = (std::isfinite(targetSpeed) && targetSpeed > 0.0f)
+			? std::clamp(targetSpeed, kSpectateMinPaceSpeed, kSpectateMaxPaceSpeed)
+			: 1.0f;
+		const uint64_t periodNs = static_cast<uint64_t>(
+			kSpectateNominalFrameNs / static_cast<double>(safeSpeed));
+		out.framePeriodNs = periodNs;
+		out.nextResimulating = false;
+
+		const bool drifted = (lastPacedNs != 0) &&
+			((nowNs > lastPacedNs)
+				? ((nowNs - lastPacedNs) > kSpectateReanchorDriftNs)
+				: ((lastPacedNs - nowNs) > kSpectateReanchorDriftNs));
+		if (resetPacer || lastPacedNs == 0 || drifted)
+		{
+			out.nextLastPacedNs = nowNs;
+			out.paceSleepUntilNs = 0;
+			return out;
+		}
+
+		const uint64_t nextTargetNs = lastPacedNs + periodNs;
+		out.nextLastPacedNs = nextTargetNs;
+		out.paceSleepUntilNs = (nextTargetNs > nowNs) ? nextTargetNs : 0;
+		return out;
+	}
+
 	struct SpectatePlaybackSource
 	{
 		bool (*tryGetGcInput)(int32_t port, GameCube::PadStatus& out) noexcept = nullptr;
@@ -365,6 +430,10 @@ namespace Rollback
 	};
 	void SetSpectatePlayback(bool active, uint8_t portsMask, uint8_t gcSlotMask,
 	                         SpectatePlaybackSource source = {}) noexcept;
+	void SetSpectatePlaybackPacing(float targetSpeed,
+	                               bool fastForward,
+	                               bool skipPresent,
+	                               bool resetPacer) noexcept;
 	bool IsSpectatePlaybackActive() noexcept;
 	void GetReplayPlaybackStats(bool& active, uint32_t& totalFrames, uint32_t& mismatches);
 	ReplayPlaybackHudState GetReplayPlaybackHudState();

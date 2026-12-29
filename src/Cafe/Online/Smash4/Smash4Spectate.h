@@ -186,6 +186,15 @@ namespace Smash4Spectate
 	void QueueSpectatorsListRequest(bool nextPage);
 
 	// Headless test helpers (poll comm/stream/status + verify buffering shutdown wakeup).
+	struct PacingStateForTest
+	{
+		float targetSpeed = 1.0f;
+		bool fastForward = false;
+		bool skipPresent = false;
+		bool resetPacer = false;
+		uint64_t updateCount = 0u;
+	};
+	PacingStateForTest GetLastPacingStateForTest() noexcept;
 	bool PollOnceForTest(bool launchReady, bool inMatch, bool* outRequestedLaunch = nullptr, Smash4Online::MatchSetup* outSetup = nullptr);
 	bool WaitWhileBufferingForTest(uint32_t maxWaitMs);
 } // namespace Smash4Spectate
