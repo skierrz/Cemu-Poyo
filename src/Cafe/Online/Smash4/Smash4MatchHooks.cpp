@@ -790,10 +790,14 @@ namespace Smash4Online::Detail
 				const int8_t practicePadSlot = ResolveRetailPadSlot(practicePad);
 				if (fid == 0xFFu || IsRandomFighterId(fid))
 				{
-					const size_t n = std::size(kUnlockedStarterFighterIds);
-					const size_t pick = static_cast<size_t>(Fnv1a64(std::to_string(Rollback::GetBootSwapCount())) % n);
-					fid = kUnlockedStarterFighterIds[pick];
-					cid = 0u;
+					static std::atomic<uint32_t> s_practiceRandomRollSeq{ 0u };
+					const uint32_t rollSeq = s_practiceRandomRollSeq.fetch_add(1u, std::memory_order_relaxed);
+					const uint32_t counter = static_cast<uint32_t>(
+						Rollback::GetBootSwapCount() ^ (static_cast<uint64_t>(rollSeq) * 0x9E3779B9ULL));
+					const auto roll = smash4_online::roll_random_fighter_for_slot(
+						"practice-queue", counter, 0u, ResolveRandomRosterIncludesDlc(), &ResolveFighterCostumeCount);
+					fid = roll.fighter_id;
+					cid = roll.costume_id;
 				}
 				const uint32_t seqMgr = (seqThis >= 0x10000000u && memory_isAddressRangeAccessible(seqThis, 4))
 					? ReadBE32(seqThis)

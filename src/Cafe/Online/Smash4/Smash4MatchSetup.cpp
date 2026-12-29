@@ -260,20 +260,37 @@ namespace Smash4Online::Detail
 		return (dbCount >= 1u && dbCount <= 254u) ? dbCount : ((fighterId == kLittleMacFighterId) ? 16u : 8u);
 	}
 
-	// Deterministically resolve Random picks (0 or 200) across all peers into guaranteed unlocked base starters.
-	void ResolveRandomFighters(MatchSetup& setup, const std::string& matchId) noexcept
+	bool ResolveRandomRosterIncludesDlc() noexcept
 	{
-		constexpr size_t kNumStarters = std::size(kUnlockedStarterFighterIds);
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+		{
+			const auto manifestSha256 = ForGloryOnline::CoreBackend::GetActiveManifestSha256();
+			return smash4_online::manifest_allows_dlc_random_fighters(
+				manifestSha256, /*default_include_dlc_when_zero=*/true);
+		}
+#endif
+		// Standalone non-ForGlory builds default cleanly to the 48 base non-Mii fighters (4..51).
+		return false;
+	}
+
+	// Deterministically resolve Random picks (0 or 200) across all peers using SplitMix64
+	// domain-separated streams over the full eligible non-Mii roster (55 with DLC, 48 No-DLC).
+	void ResolveRandomFighters(MatchSetup& setup, std::string_view matchContext, uint32_t gameCounter) noexcept
+	{
+		const bool includeDlc = ResolveRandomRosterIncludesDlc();
+		const auto roster = smash4_online::eligible_random_fighter_roster(includeDlc);
 		for (size_t s = 0; s < setup.players.size(); ++s)
 		{
 			auto& p = setup.players[s];
 			if (!p.active || !IsRandomFighterId(p.fighterId))
 				continue;
-			const std::string key = matchId + ":rand:" + std::to_string(s);
-			const uint64_t h = Fnv1a64Bytes(reinterpret_cast<const uint8_t*>(key.data()), key.size());
-			p.fighterId = kUnlockedStarterFighterIds[h % kNumStarters];
-			p.costumeId = static_cast<uint8_t>((h >> 16) % ResolveFighterCostumeCount(p.fighterId));
-			cemuLog_log(LogType::Force, "[Smash4Online] Resolved Random slot {} -> fighter={} costume={}", s, p.fighterId, p.costumeId);
+			const auto roll = smash4_online::roll_random_fighter_for_slot(
+				matchContext, gameCounter, static_cast<uint8_t>(s), roster, &ResolveFighterCostumeCount);
+			p.fighterId = roll.fighter_id;
+			p.costumeId = roll.costume_id;
+			cemuLog_log(LogType::Force, "[Smash4Online] Resolved Random slot {} -> fighter={} costume={} (game={}, roster={})",
+				s, p.fighterId, p.costumeId, gameCounter, roster.size());
 		}
 	}
 
@@ -1466,7 +1483,22 @@ namespace Smash4Online::Detail
 		else
 		{
 			const auto& legalPool = !ho.stages.empty() ? ho.stages : ho.starters;
-			s.stageId = SelectDeterministicWeightedStage(legalPool, ho.linkedStages, baseSeed, 0u, 0xFFu);
+			std::vector<std::vector<uint8_t>> fallbackLinkedStages;
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (ho.linkedStages.empty() && !ho.hasOfficialOmegaStages && IsForGloryMode())
+			{
+				const auto officialMode = (ho.mode == BrawlOnlineCore::SearchMode::Twos)
+					? smash4_online::OfficialPlayMode::kDoubles2v2
+					: smash4_online::OfficialPlayMode::kUnranked1v1;
+				const auto official = ForGloryOnline::CoreBackend::GetOfficialModeRuleset(
+					ForGloryOnline::CoreBackend::ResolveActiveOfficialGameSlug(), officialMode);
+				fallbackLinkedStages = official.ruleset.linked_stages;
+			}
+#endif
+			const auto& effLinked = (!ho.linkedStages.empty() || ho.hasOfficialOmegaStages)
+				? ho.linkedStages
+				: fallbackLinkedStages;
+			s.stageId = SelectUnrankedRandomBagStage(legalPool, effLinked, baseSeed, 0u);
 			s.stageForm = ResolveInitialMatchStageForm(
 				false, s.stageId, false, {}, ho.hasOfficialOmegaStages, ho.omegaStages);
 		}

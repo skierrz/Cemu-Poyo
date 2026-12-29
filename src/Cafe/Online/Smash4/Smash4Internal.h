@@ -1020,7 +1020,9 @@ namespace Smash4Online::Detail
 	uint64_t Fnv1a64(const std::string& s) noexcept;
 	uint32_t ComputeAction9Mask(const std::array<uint8_t, 60>& kc) noexcept;
 	void WriteUtf16BeNametag(uint32_t slotBase, const std::string& utf8) noexcept;
-	void ResolveRandomFighters(MatchSetup& setup, const std::string& matchId) noexcept;
+	uint8_t ResolveFighterCostumeCount(uint8_t fighterId) noexcept;
+	bool ResolveRandomRosterIncludesDlc() noexcept;
+	void ResolveRandomFighters(MatchSetup& setup, std::string_view matchContext, uint32_t gameCounter = 0u) noexcept;
 	uint8_t PickTeamColorCostume(uint8_t teamId, uint8_t baseCostume, uint8_t maxCostumes) noexcept;
 	void ResolveColorClashes(MatchSetup& setup, bool enforceTeamColors = false) noexcept;
 	uint64_t ComputeMatchSetupKey(const MatchSetup& setup, uint8_t gcSlotMask) noexcept;

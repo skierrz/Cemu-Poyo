@@ -2911,13 +2911,13 @@ namespace Smash4Online::Detail
 					g_activeSetup.matchSeed = nextSeed;
 					g_pairedLastStageId = nextStage;
 				}
-				const std::string randomTag = isRematch
-					? (ho.matchId + "#r" + std::to_string(g_pairedRematchCount))
-					: ((g_charPickWinnerSlot >= 0)
-						? (ho.matchId + "#g" + std::to_string(std::max<uint32_t>(2u, g_activeGameNumber + 1u)))
-						: ho.matchId);
+				std::string randomTag;
+				uint32_t randomGameCounter = 0u;
+				smash4_online::build_random_fighter_resolve_context(
+					ho.matchId, isRematch, g_pairedRematchCount, g_charPickWinnerSlot,
+					g_activeGameNumber, inRoomNow, g_roomMatchSeq, randomTag, randomGameCounter);
 				MarkRandomPicksBeforeResolve(g_activeSetup);
-				ResolveRandomFighters(g_activeSetup, randomTag);
+				ResolveRandomFighters(g_activeSetup, randomTag, randomGameCounter);
 				ResolveColorClashes(g_activeSetup, g_activeSetup.teamBattle);
 				uint8_t rematchGcMask = g_gcSlotMask.load(std::memory_order_acquire);
 				CanonicalizeHumanPadSlotsForMatch(g_activeSetup, IsForGloryMode(), rematchGcMask);
@@ -3061,8 +3061,19 @@ namespace Smash4Online::Detail
 				CanonicalizeSetupForPreMatchBlindPick(setup, true);
 			else
 			{
+				bool inRoomLocal = false;
+				uint16_t roomSeqLocal = 0u;
+				{
+					std::lock_guard lk(g_mtx);
+					inRoomLocal = g_inRoomSessionMode;
+					roomSeqLocal = g_roomMatchSeq;
+				}
+				std::string randomTag;
+				uint32_t randomGameCounter = 0u;
+				smash4_online::build_random_fighter_resolve_context(
+					ho.matchId, false, 0u, -1, 1u, inRoomLocal, roomSeqLocal, randomTag, randomGameCounter);
 				MarkRandomPicksBeforeResolve(setup);
-				ResolveRandomFighters(setup, ho.matchId);
+				ResolveRandomFighters(setup, randomTag, randomGameCounter);
 			}
 			CanonicalizeHumanPadSlotsForMatch(setup, IsForGloryMode(), gcSlotMaskOut);
 			ResolveColorClashes(setup, enforceTeamColors);
@@ -3089,8 +3100,19 @@ namespace Smash4Online::Detail
 				CanonicalizeSetupForPreMatchBlindPick(setup, true);
 			else
 			{
+				bool inRoomLocal = false;
+				uint16_t roomSeqLocal = 0u;
+				{
+					std::lock_guard lk(g_mtx);
+					inRoomLocal = g_inRoomSessionMode;
+					roomSeqLocal = g_roomMatchSeq;
+				}
+				std::string randomTag;
+				uint32_t randomGameCounter = 0u;
+				smash4_online::build_random_fighter_resolve_context(
+					ho.matchId, false, 0u, -1, 1u, inRoomLocal, roomSeqLocal, randomTag, randomGameCounter);
 				MarkRandomPicksBeforeResolve(setup);
-				ResolveRandomFighters(setup, ho.matchId);
+				ResolveRandomFighters(setup, randomTag, randomGameCounter);
 			}
 			CanonicalizeHumanPadSlotsForMatch(setup, IsForGloryMode(), gcSlotMaskOut);
 			ResolveColorClashes(setup, enforceTeamColors);
@@ -3934,8 +3956,19 @@ namespace Smash4Online::Detail
 		}
 		else
 		{
+			bool inRoomNow = false;
+			uint16_t effRoomSeq = 0u;
+			{
+				std::lock_guard lk(g_mtx);
+				inRoomNow = g_inRoomSessionMode;
+				effRoomSeq = g_roomMatchSeq;
+			}
+			std::string randomTag;
+			uint32_t randomGameCounter = 0u;
+			smash4_online::build_random_fighter_resolve_context(
+				ho.matchId, false, 0u, -1, 1u, inRoomNow, effRoomSeq, randomTag, randomGameCounter);
 			MarkRandomPicksBeforeResolve(setup);
-			ResolveRandomFighters(setup, ho.matchId);
+			ResolveRandomFighters(setup, randomTag, randomGameCounter);
 		}
 		CanonicalizeHumanPadSlotsForMatch(setup, IsForGloryMode(), gcSlotMaskOut);
 		ResolveColorClashes(setup, enforceTeamColors);

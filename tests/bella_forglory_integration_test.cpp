@@ -20306,6 +20306,220 @@ namespace
 		ForGloryOnline::CoreBackend::SetActive(false);
 		std::printf("  [PASS] Suite 83: 0.3.28 Game 1 Final-Stage Pick (A) or Strike (X) Parity\n");
 	}
+
+	void TestV0328Bug363RandomFighterAndStageRng()
+	{
+		using namespace Smash4Online;
+
+		// 1. 10,000 double-Random 1v1 matches: full 55-fighter +DLC roster, zero FNV-1a linear pair/costume lock,
+		//    natural mirror rate + ResolveMatchSetupColorClashes guarantee, and 100% peer S4SK parity.
+		{
+			constexpr uint32_t kTrials = 10000u;
+			std::array<uint32_t, 55> s0Counts{};
+			std::array<uint32_t, 55> s1Counts{};
+			std::array<uint32_t, 55> diffCounts{};
+			std::array<uint8_t, 55 * 55> seenPairs{};
+			uint32_t distinctPairs = 0u;
+			uint32_t mirrorCount = 0u;
+			uint32_t preClashSameCostume = 0u;
+			uint32_t dlcHits = 0u;
+
+			const auto dlcManifest = smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256;
+			BFG_CHECK(smash4_online::manifest_allows_dlc_random_fighters(dlcManifest, false));
+			const EffectiveHandicapPolicy hcOff{ 0u, 0u };
+
+			for (uint32_t i = 0u; i < kTrials; ++i)
+			{
+				const bool isDashSet = (i < 5000u);
+				const std::string matchId = isDashSet ? std::string("2819346470") : std::to_string(2819346470ULL + i);
+				std::string ctx;
+				uint32_t gc = 0u;
+				smash4_online::build_random_fighter_resolve_context(
+					matchId, isDashSet, isDashSet ? (i + 1u) : 0u, -1, 1u, false, 0u, ctx, gc);
+
+				MatchSetup p1{}, p2{};
+				p1.stageId = 30u;
+				p1.stockCount = 2u;
+				p1.timeMinutes = 6u;
+				p1.matchSeed = 0x3F1E693AFB1DBEB3ULL ^ (static_cast<uint64_t>(i) * 0x9E3779B97F4A7C15ULL);
+				p1.players[0].active = true;
+				p1.players[0].fighterId = 200u; // Random internal ID
+				p1.players[1].active = true;
+				p1.players[1].fighterId = 0u;   // Random UI ID
+				p2 = p1;
+
+				MarkRandomPicksBeforeResolve(p1);
+				MarkRandomPicksBeforeResolve(p2);
+				BFG_CHECK(p1.players[0].isRandomPick && p1.players[1].isRandomPick);
+
+				ResolveRandomFightersPure(p1, ctx, gc, true, nullptr);
+				ResolveRandomFightersPure(p2, ctx, gc, true, nullptr);
+
+				const uint8_t f0 = p1.players[0].fighterId;
+				const uint8_t f1 = p1.players[1].fighterId;
+				const uint8_t c0 = p1.players[0].costumeId;
+				const uint8_t c1 = p1.players[1].costumeId;
+				BFG_CHECK(f0 == p2.players[0].fighterId && f1 == p2.players[1].fighterId);
+				BFG_CHECK(c0 == p2.players[0].costumeId && c1 == p2.players[1].costumeId);
+				BFG_CHECK(f0 >= 4u && f0 <= 58u && f1 >= 4u && f1 <= 58u);
+				if (c0 == c1) ++preClashSameCostume;
+
+				// Mirror color clash must resolve deterministically so no mirror shares identical costume.
+				ResolveMatchSetupColorClashes(p1, smash4_online::default_fighter_costume_count);
+				ResolveMatchSetupColorClashes(p2, smash4_online::default_fighter_costume_count);
+				if (f0 == f1)
+				{
+					++mirrorCount;
+					BFG_CHECK(p1.players[0].costumeId != p1.players[1].costumeId);
+				}
+
+				const uint64_t k1 = ComputeMatchSetupKeyPure(p1, 0x03u, dlcManifest, 1u, 10u, 0u, false, true, false, hcOff);
+				const uint64_t k2 = ComputeMatchSetupKeyPure(p2, 0x03u, dlcManifest, 1u, 10u, 0u, false, true, false, hcOff);
+				BFG_CHECK(k1 == k2);
+
+				const size_t idx0 = static_cast<size_t>(f0 - 4u);
+				const size_t idx1 = static_cast<size_t>(f1 - 4u);
+				++s0Counts[idx0];
+				++s1Counts[idx1];
+				++diffCounts[(idx1 + 55u - idx0) % 55u];
+				const size_t pk = idx0 * 55u + idx1;
+				if (seenPairs[pk] == 0u)
+				{
+					seenPairs[pk] = 1u;
+					++distinctPairs;
+				}
+				if (f0 >= 52u || f1 >= 52u) ++dlcHits;
+			}
+
+			const double expN = static_cast<double>(kTrials) / 55.0;
+			double chi0 = 0.0, chi1 = 0.0, chiDiff = 0.0;
+			uint32_t maxDiff = 0u;
+			for (size_t k = 0u; k < 55u; ++k)
+			{
+				BFG_CHECK(s0Counts[k] > 0u && s1Counts[k] > 0u && diffCounts[k] > 0u);
+				if (diffCounts[k] > maxDiff) maxDiff = diffCounts[k];
+				const double d0 = static_cast<double>(s0Counts[k]) - expN;
+				const double d1 = static_cast<double>(s1Counts[k]) - expN;
+				const double dd = static_cast<double>(diffCounts[k]) - expN;
+				chi0 += (d0 * d0) / expN;
+				chi1 += (d1 * d1) / expN;
+				chiDiff += (dd * dd) / expN;
+			}
+			BFG_CHECK(chi0 < 95.0 && chi1 < 95.0 && chiDiff < 95.0);
+			BFG_CHECK(maxDiff < 350u);
+			BFG_CHECK(distinctPairs >= 2800u);
+			BFG_CHECK(mirrorCount >= 120u && mirrorCount <= 260u);
+			BFG_CHECK(preClashSameCostume >= 950u && preClashSameCostume <= 1550u);
+			BFG_CHECK(dlcHits >= 2000u);
+		}
+
+		// 2. No-DLC manifest gating: strictly excludes DLC fighters (52..58) while hitting all 48 base fighters.
+		{
+			BFG_CHECK(!smash4_online::manifest_allows_dlc_random_fighters(
+				smash4_online::kCanonicalVanillaUsaV304NoDlcManifestSha256, true));
+			BFG_CHECK(!smash4_online::manifest_allows_dlc_random_fighters(
+				smash4_online::kCanonicalListedModManifests[1], true));
+			std::array<uint32_t, 48> baseCounts{};
+			for (uint32_t i = 0u; i < 3000u; ++i)
+			{
+				MatchSetup s{};
+				s.players[0].active = true;
+				s.players[0].fighterId = 200u;
+				ResolveRandomFightersPure(s, "nodlc-check", i, false, nullptr);
+				BFG_CHECK(s.players[0].fighterId >= 4u && s.players[0].fighterId <= 51u);
+				++baseCounts[static_cast<size_t>(s.players[0].fighterId - 4u)];
+			}
+			for (uint32_t c : baseCounts) BFG_CHECK(c > 0u);
+		}
+
+		// 3. Rooms hostRoomSeq 1..20, Room Bo3 multi-set, Ranked Bo5, and 8P independence + S4SK parity.
+		{
+			std::vector<uint8_t> roomP1Fighters;
+			for (uint16_t seq = 1u; seq <= 20u; ++seq)
+			{
+				std::string ctxH, ctxG;
+				uint32_t gcH = 0u, gcG = 0u;
+				smash4_online::build_random_fighter_resolve_context("rm-fixed-id", false, 0u, -1, 1u, true, seq, ctxH, gcH);
+				smash4_online::build_random_fighter_resolve_context("rm-fixed-id", false, 0u, -1, 1u, true, seq, ctxG, gcG);
+				BFG_CHECK(ctxH == ctxG && gcH == gcG);
+				MatchSetup hostS{}, guestS{};
+				for (size_t sl = 0u; sl < 8u; ++sl)
+				{
+					hostS.players[sl].active = true;
+					hostS.players[sl].fighterId = 200u;
+					guestS.players[sl].active = true;
+					guestS.players[sl].fighterId = 200u;
+				}
+				ResolveRandomFightersPure(hostS, ctxH, gcH, true, nullptr);
+				ResolveRandomFightersPure(guestS, ctxG, gcG, true, nullptr);
+				for (size_t sl = 0u; sl < 8u; ++sl)
+				{
+					BFG_CHECK(hostS.players[sl].fighterId == guestS.players[sl].fighterId);
+					BFG_CHECK(hostS.players[sl].costumeId == guestS.players[sl].costumeId);
+				}
+				roomP1Fighters.push_back(hostS.players[0].fighterId);
+			}
+			std::sort(roomP1Fighters.begin(), roomP1Fighters.end());
+			roomP1Fighters.erase(std::unique(roomP1Fighters.begin(), roomP1Fighters.end()), roomP1Fighters.end());
+			BFG_CHECK(roomP1Fighters.size() >= 10u);
+
+			// Ranked Game 1..5 and Room Bo3 multi-set contexts must all stay distinct.
+			std::string rk1, rk2, rk3, rmSet1G2, rmSet2G2;
+			uint32_t gRk1 = 0u, gRk2 = 0u, gRk3 = 0u, gRm1 = 0u, gRm2 = 0u;
+			smash4_online::build_random_fighter_resolve_context("rk-99", false, 0u, -1, 1u, false, 0u, rk1, gRk1);
+			smash4_online::build_random_fighter_resolve_context("rk-99", false, 0u, 0, 1u, false, 0u, rk2, gRk2);
+			smash4_online::build_random_fighter_resolve_context("rk-99", false, 0u, 1, 2u, false, 0u, rk3, gRk3);
+			smash4_online::build_random_fighter_resolve_context("rm-99", false, 0u, 0, 1u, true, 1u, rmSet1G2, gRm1);
+			smash4_online::build_random_fighter_resolve_context("rm-99", false, 0u, 0, 1u, true, 2u, rmSet2G2, gRm2);
+			BFG_CHECK(rk1 == "rk-99" && gRk1 == 0u);
+			BFG_CHECK(rk2 == "rk-99#g" && gRk2 == 2u);
+			BFG_CHECK(rk3 == "rk-99#g" && gRk3 == 3u);
+			BFG_CHECK(rmSet1G2 == "rm-99#rm1#g" && gRm1 == 2u);
+			BFG_CHECK(rmSet2G2 == "rm-99#rm2#g" && gRm2 == 2u);
+		}
+
+		// 4. Unranked Random Stage two-level shuffle bag on Dash's exact matchId ("2819346470"):
+		//    balanced across all 5 legal families (4..5 each in 24 games), BF & DL64 both appear >=2x,
+		//    zero back-to-back same-family repeats, 100% peer-deterministic.
+		{
+			const std::vector<uint16_t> vanStages = { 1u, 2u, 20u, 29u, 30u, 48u, 43u, 31u, 49u };
+			const std::vector<std::vector<uint8_t>> vanLinked = { { 1u, 48u }, { 2u, 43u, 31u, 49u } };
+			const auto buckets = smash4_online::build_stage_family_buckets_u16(vanStages, vanLinked);
+			BFG_CHECK(buckets.size() == 5u);
+
+			const uint64_t dashBaseSeed = 0x3F1E693AFB1DBEB3ULL; // Fnv1a64("2819346470")
+			std::array<uint32_t, 5> famCounts{};
+			std::array<uint32_t, 256> stageCounts{};
+
+			uint8_t prev = SelectUnrankedRandomBagStage(vanStages, vanLinked, dashBaseSeed, 0u);
+			BFG_CHECK(prev == SelectUnrankedRandomBagStage(vanStages, vanLinked, dashBaseSeed, 0u));
+			size_t prevFam = smash4_online::find_stage_family_index(buckets, prev);
+			BFG_CHECK(prevFam < 5u);
+			++famCounts[prevFam];
+			++stageCounts[prev];
+
+			for (uint32_t r = 1u; r < 24u; ++r)
+			{
+				uint8_t stA = 0u, stB = 0u;
+				uint64_t sdA = 0u, sdB = 0u;
+				ComputeRematchStageAndSeed(dashBaseSeed, r, vanStages, prev, stA, sdA, vanLinked);
+				ComputeRematchStageAndSeed(dashBaseSeed, r, vanStages, prev, stB, sdB, vanLinked);
+				BFG_CHECK(stA == stB && sdA == sdB);
+				const size_t fam = smash4_online::find_stage_family_index(buckets, stA);
+				BFG_CHECK(fam < 5u && fam != prevFam);
+				++famCounts[fam];
+				++stageCounts[stA];
+				prev = stA;
+				prevFam = fam;
+			}
+			for (size_t f = 0u; f < 5u; ++f)
+				BFG_CHECK(famCounts[f] >= 4u && famCounts[f] <= 5u);
+			// Both Battlefield (1) and Dream Land 64 (48) must cycle evenly in the 24-game set!
+			BFG_CHECK(stageCounts[1u] >= 2u && stageCounts[48u] >= 2u);
+		}
+
+		std::printf("  [PASS] Suite 84: 0.3.28 Bug #363 SplitMix64 Random Fighter Pool, Room Seq & Unranked Stage Bag\n");
+	}
 } // namespace
 
 int main()
@@ -20537,31 +20751,34 @@ int main()
 		std::printf("[75/76] TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile...\n");
 		std::fflush(stdout);
 		TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile();
-		std::printf("[76/83] TestV0328LrasDelayAlignTelemetryAndP2Polish...\n");
+		std::printf("[76/84] TestV0328LrasDelayAlignTelemetryAndP2Polish...\n");
 		std::fflush(stdout);
 		TestV0328LrasDelayAlignTelemetryAndP2Polish();
-		std::printf("[77/83] TestV0328SpeculativeKoRollbackTelemetryNonCorruption...\n");
+		std::printf("[77/84] TestV0328SpeculativeKoRollbackTelemetryNonCorruption...\n");
 		std::fflush(stdout);
 		TestV0328SpeculativeKoRollbackTelemetryNonCorruption();
-		std::printf("[78/83] TestV0328PhaseA1HostSitOut8pCapacityAndRoomWatchLatches...\n");
+		std::printf("[78/84] TestV0328PhaseA1HostSitOut8pCapacityAndRoomWatchLatches...\n");
 		std::fflush(stdout);
 		TestV0328PhaseA1HostSitOut8pCapacityAndRoomWatchLatches();
-		std::printf("[79/83] TestV0328PrivateRoomWatchDecoupledUploadAndPrivacy...\n");
+		std::printf("[79/84] TestV0328PrivateRoomWatchDecoupledUploadAndPrivacy...\n");
 		std::fflush(stdout);
 		TestV0328PrivateRoomWatchDecoupledUploadAndPrivacy();
-		std::printf("[80/83] TestV0328Bug350RankedBo3PassthroughStartSearchFailClosed...\n");
+		std::printf("[80/84] TestV0328Bug350RankedBo3PassthroughStartSearchFailClosed...\n");
 		std::fflush(stdout);
 		TestV0328Bug350RankedBo3PassthroughStartSearchFailClosed();
-		std::printf("[81/83] TestV0328Bug359RankedCssEloRefresh...\n");
+		std::printf("[81/84] TestV0328Bug359RankedCssEloRefresh...\n");
 		std::fflush(stdout);
 		TestV0328Bug359RankedCssEloRefresh();
-		std::printf("[82/83] TestV0328NativeMiiCssSpecialsCardPickerAndCatalog...\n");
+		std::printf("[82/84] TestV0328NativeMiiCssSpecialsCardPickerAndCatalog...\n");
 		std::fflush(stdout);
 		TestV0328NativeMiiCssSpecialsCardPickerAndCatalog();
-		std::printf("[83/83] TestV0328Game1FinalStagePickOrStrike...\n");
+		std::printf("[83/84] TestV0328Game1FinalStagePickOrStrike...\n");
 		std::fflush(stdout);
 		TestV0328Game1FinalStagePickOrStrike();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 83 SUITES PASSED\n");
+		std::printf("[84/84] TestV0328Bug363RandomFighterAndStageRng...\n");
+		std::fflush(stdout);
+		TestV0328Bug363RandomFighterAndStageRng();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 84 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)
