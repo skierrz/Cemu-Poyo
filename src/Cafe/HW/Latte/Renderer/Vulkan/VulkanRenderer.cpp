@@ -4920,6 +4920,15 @@ void VulkanRenderer::texture_setLatteTexture(LatteTextureView* textureView, uint
 	m_state.boundTexture[textureUnit] = static_cast<LatteTextureViewVk*>(textureView);
 }
 
+void VulkanRenderer::texture_notifyDelete(LatteTextureViewVk* textureView)
+{
+	for (auto& bound : m_state.boundTexture)
+	{
+		if (bound == textureView)
+			bound = nullptr;
+	}
+}
+
 void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, sint32 effectiveSrcX, sint32 effectiveSrcY, sint32 srcSlice, LatteTexture* dst, sint32 dstMip, sint32 effectiveDstX, sint32 effectiveDstY, sint32 dstSlice, sint32 effectiveCopyWidth, sint32 effectiveCopyHeight, sint32 srcDepth)
 {
 	LatteTextureVk* srcVk = static_cast<LatteTextureVk*>(src);

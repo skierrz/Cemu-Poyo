@@ -307,6 +307,39 @@ namespace Smash4Online::Detail
 			static_cast<unsigned>(minimalMode), static_cast<unsigned>(newMinimal));
 	}
 
+	void EnsureMenuBgmRestoredIfNeeded(PoyoBridge::GuestHookContext& ctx) noexcept
+	{
+		// When DirectSceneReplaceToCss (or abort-return fallback) tears down MeleeScene via
+		// SceneReplace directly to MeleeLocalSequenceScene, retail State5_ReturnToCSS
+		// (0x02177420..0x0217743C) is bypassed, leaving CSS menu BGM permanently silent (#321).
+		// Execute the exact two retail State5_ReturnToCSS SoundMgr calls once PushCSS completes.
+		if (!g_sceneReplaceFadeState.restoreMenuBgmOnCssPush.exchange(false, std::memory_order_acq_rel))
+			return;
+		if (!g_hasSoundMgrSetMenuBgmFlag || !g_hasSoundMgrPlayBgmGroup)
+			return;
+		if (!memory_isAddressRangeAccessible(kVaSoundMgrPtr, 4u))
+			return;
+		const uint32_t soundMgr = ReadBE32(kVaSoundMgrPtr);
+		if (soundMgr < 0x10000000u || !memory_isAddressRangeAccessible(soundMgr, 4u))
+			return;
+		const uint32_t soundInner = ReadBE32(soundMgr);
+		if (soundInner < 0x10000000u)
+			return;
+		const uint32_t sr3 = ctx.gpr[3];
+		const uint32_t sr4 = ctx.gpr[4];
+		const uint32_t sr5 = ctx.gpr[5];
+		const uint32_t sr6 = ctx.gpr[6];
+		PoyoBridge::CallGuest(ctx, kVaSoundMgrSetMenuBgmFlag, soundMgr, 1u);
+		PoyoBridge::CallGuest(ctx, kVaSoundMgrPlayBgmGroup, soundMgr, kVaMenuBgmName);
+		ctx.gpr[3] = sr3;
+		ctx.gpr[4] = sr4;
+		ctx.gpr[5] = sr5;
+		ctx.gpr[6] = sr6;
+		cemuLog_log(LogType::Force,
+			"[Smash4OnlineUI] Restored CSS menu BGM via SoundMgr::PlayBgmGroup('Menu') after SceneReplace (mgr=0x{:08x})",
+			soundMgr);
+	}
+
 	bool TryConsumePendingSceneReplace(PoyoBridge::GuestHookContext& ctx) noexcept
 	{
 		const uint32_t peekVa = g_pendingReplaceSceneNameVa.load(std::memory_order_acquire);
@@ -336,9 +369,12 @@ namespace Smash4Online::Detail
 		     (curScene == "CharacterSelectNormalScene" && onCssLive && cssF < 25u))) // INVARIANT-TIMING(CSS entry settle)
 			return false;
 
-		const uint32_t nextSceneVa = g_pendingReplaceSceneNameVa.exchange(0u, std::memory_order_acq_rel);
-		if (nextSceneVa == 0)
+		const uint32_t rawNextSceneVa = g_pendingReplaceSceneNameVa.exchange(0u, std::memory_order_acq_rel);
+		if (rawNextSceneVa == 0)
 			return false;
+		const uint32_t nextSceneVa = SanitizePendingSceneReplaceTargetVa(rawNextSceneVa);
+		if (ShouldArmMenuBgmRestoreOnSceneReplace(curScene, nextSceneVa))
+			g_sceneReplaceFadeState.restoreMenuBgmOnCssPush.store(true, std::memory_order_release);
 
 		// Clear live CSS widget handles before scene teardown so no hook touches dangling Lumen pointers.
 		g_btn08Widget.store(0u, std::memory_order_release);
@@ -368,6 +404,8 @@ namespace Smash4Online::Detail
 			mgr, curScene, g_hasSceneReqSetName ? 1 : 0, acc ? 1 : 0, nextSceneVa);
 		if (mgr >= 0x01000000u && g_hasSceneReqSetName && acc)
 		{
+			if (nextSceneVa == kVaMenuSequenceSceneName)
+				EnsureMenuCommonFullModeIfNeeded(ctx);
 			uint8_t* reqPtr = memory_getPointerFromVirtualOffset(sceneReqVa);
 			std::memset(reqPtr, 0, 72);
 			const uint32_t savedR3 = ctx.gpr[3];

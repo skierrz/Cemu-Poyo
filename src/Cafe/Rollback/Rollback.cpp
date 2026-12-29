@@ -16,6 +16,7 @@
 #include "Cafe/HW/Espresso/PoyoBridge.h"
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/HW/Latte/Core/Latte.h"
+#include "Cafe/HW/Latte/Core/LatteAsyncCommands.h"
 #include "Cafe/HW/MMU/MMU.h"
 #include "Cafe/IOSU/fsa/iosu_fsa.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
@@ -1983,6 +1984,17 @@ namespace Rollback
 		if (!g_baseRam.Restore(memory_base, &restoredPages, &zeroedPages))
 			return false;
 
+		// Invalidate Latte GPU texture, buffer, and index caches on the Latte GPU thread
+		// right after rewinding bulk MEM2 pages (e.g. exiting PracticeScene waiting room back
+		// to CSS) so restored guest scenes never sample stale textures/VBs at reused physical
+		// addresses (#323).
+		const bool gpuThreadActiveBeforeInv = Latte_IsGpuThreadActive();
+		const bool gpuCachesInvalidated = LatteAsyncCommands_invalidateGpuCachesSync(2000u);
+		if (gpuThreadActiveBeforeInv && !gpuCachesInvalidated)
+		{
+			cemuLog_log(LogType::Force, "[RollbackBase] Warning: RestoreBaseSnapshot GPU cache invalidation timed out or interrupted");
+		}
+
 		g_simFrame = 0;
 		g_simFrameAtomic.store(0, std::memory_order_release);
 		g_lastMatchRamHashAtomic.store(0, std::memory_order_release);
@@ -2000,8 +2012,8 @@ namespace Rollback
 		RestoreHleBlobs(g_baseHle);
 
 		const double ms = static_cast<double>(NowNs() - t0) / 1e6;
-		cemuLog_log(LogType::Force, "[RollbackBase] Restored BaseSnapshot in {:.2f} ms (restoredPg={}, zeroedPg={}, vcyc={})",
-			ms, restoredPages, zeroedPages, g_baseHle.virtualCycles);
+		cemuLog_log(LogType::Force, "[RollbackBase] Restored BaseSnapshot in {:.2f} ms (restoredPg={}, zeroedPg={}, gpuInv={}, vcyc={})",
+			ms, restoredPages, zeroedPages, gpuCachesInvalidated ? 1 : 0, g_baseHle.virtualCycles);
 		return true;
 	}
 

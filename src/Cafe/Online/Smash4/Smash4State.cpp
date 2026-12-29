@@ -514,6 +514,8 @@ namespace Smash4Online::Detail
 	bool g_hasStateLrasDone = false;
 	bool g_hasMenuCommonSwitchMode = false;
 	bool g_hasMenuCommonLoadSync = false;
+	bool g_hasSoundMgrSetMenuBgmFlag = false;
+	bool g_hasSoundMgrPlayBgmGroup = false;
 	MeleeIntroAbortGate g_meleeIntroAbortGate{};
 	std::atomic<bool> g_pendingMenuSeqToCss{ false };
 	std::atomic<bool> g_pendingMenuViewExit{ false };
@@ -685,6 +687,8 @@ namespace Smash4Online::Detail
 	uint8_t g_charPickPeerFighter = 0xFF;
 	uint8_t g_charPickPeerCostume = 0;
 	uint8_t g_charPickPeerPortColor = 0xFF;
+	bool g_charPickPeerHasHandicap = false;
+	uint8_t g_charPickPeerHandicapIdx = 0;
 	bool g_charPickPeerHasKeyConfig = false;
 	std::array<uint8_t, 60> g_charPickPeerKeyConfig{};
 	std::string g_charPickPeerNametag;

@@ -437,6 +437,7 @@ namespace Smash4Online::Detail
 	struct SceneReplaceFadeState
 	{
 		std::atomic<bool> roomRejectFadeClear{ false };
+		std::atomic<bool> restoreMenuBgmOnCssPush{ false };
 	};
 	extern uint8_t g_rememberedRoomHandicapIdx;
 	extern RoomHandicapCssTracker g_roomHandicapCssTracker;
@@ -608,6 +609,8 @@ namespace Smash4Online::Detail
 	extern bool g_hasStateLrasDone;
 	extern bool g_hasMenuCommonSwitchMode;
 	extern bool g_hasMenuCommonLoadSync;
+	extern bool g_hasSoundMgrSetMenuBgmFlag;
+	extern bool g_hasSoundMgrPlayBgmGroup;
 	extern MeleeIntroAbortGate g_meleeIntroAbortGate;
 	extern std::atomic<bool> g_pendingMenuSeqToCss;
 	extern std::atomic<bool> g_pendingMenuViewExit;
@@ -706,6 +709,9 @@ namespace Smash4Online::Detail
 		uint8_t fighterId = 0xFFu;
 		uint8_t costumeId = 0u;
 		uint8_t portColor = 0xFFu;
+		bool hasHandicap = false;
+		bool handicapLocked = false;
+		uint8_t handicapIdx = 0u;
 		bool hasKeyConfig = false;
 		std::array<uint8_t, 60> keyConfig{};
 		std::string nametag;
@@ -722,6 +728,8 @@ namespace Smash4Online::Detail
 	extern uint8_t g_charPickPeerFighter;
 	extern uint8_t g_charPickPeerCostume;
 	extern uint8_t g_charPickPeerPortColor;
+	extern bool g_charPickPeerHasHandicap;
+	extern uint8_t g_charPickPeerHandicapIdx;
 	extern bool g_charPickPeerHasKeyConfig;
 	extern std::array<uint8_t, 60> g_charPickPeerKeyConfig;
 	extern std::string g_charPickPeerNametag;
@@ -1003,6 +1011,7 @@ namespace Smash4Online::Detail
 	void ApplyWaitingRoomBattleModeToGuest() noexcept;
 	void RestoreMeleeBattleModeInGuest(bool onlyIfWaitingRoomMode) noexcept;
 	void EnsureMenuCommonFullModeIfNeeded(PoyoBridge::GuestHookContext& ctx) noexcept;
+	void EnsureMenuBgmRestoredIfNeeded(PoyoBridge::GuestHookContext& ctx) noexcept;
 	bool TryConsumePendingSceneReplace(PoyoBridge::GuestHookContext& ctx) noexcept;
 	PoyoBridge::GuestHookAction HookFriendListCtor(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookIsMenuButtonEnabled(PoyoBridge::GuestHookContext& ctx, void*) noexcept;

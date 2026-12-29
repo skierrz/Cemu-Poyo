@@ -186,4 +186,5 @@ void LatteRenderTarget_updateViewport();
 void Latte_Start();
 void Latte_Stop();
 bool Latte_GetStopSignal(); // returns true if stop was requested or if in stopped state
+bool Latte_IsGpuThreadActive() noexcept;
 void LatteThread_Exit();

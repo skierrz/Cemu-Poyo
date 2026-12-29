@@ -211,6 +211,9 @@ namespace Smash4Online::Addresses
 		{ 0x02FB1304u, { 0x9421F510u, 0xBF010AD0u, 0x7C0802A6u, 0x90010AF4u }, "MeleeScene::State_Battle", false },
 		{ 0x0309BC84u, { 0x9421FFE8u, 0x7C0802A6u, 0xBF810008u, 0x7C7E1B78u }, "MenuCommonMgr::SwitchMode", false },
 		{ 0x0309BFACu, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x90010014u }, "MenuCommonMgr::LoadSync", false },
+		// SoundMgr menu BGM restoration after MeleeScene SceneReplace bypassing State5_ReturnToCSS (#321)
+		{ 0x0311BC18u, { 0x80630000u, 0x4BFFFFF4u, 0x81830000u, 0x886C02F4u }, "SoundMgr::SetMenuBgmFlag", false },
+		{ 0x0311A6E8u, { 0x80630000u, 0x4BFFF080u, 0x38000009u, 0x3D601016u }, "SoundMgr::PlayBgmGroup", false },
 		// Deterministic stage-load Master PRNG synchronization (Town & City / Smashville + all stages)
 		{ 0x03164A38u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }, "StageManager::onLoadComplete", false },
 		{ 0x03165510u, { 0x7C0802A6u, 0x9421FFE0u, 0xDBE10010u, 0x13FFFCA0u }, "StageManager::initPostLoad", false },
@@ -246,12 +249,17 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaMenuHeaderFooterDestroy = 0x029969FCu;
 	constexpr uint32_t kVaMenuWallpaperDestroy = 0x029A5400u;
 	constexpr uint32_t kVaMenuSequenceSceneName = 0x10004590u;
+	constexpr uint32_t kVaMenuButtonSeqSceneName = 0x100CCAE0u; // Child sub-scene of MenuSequenceScene - NEVER pass to SceneReplace!
 	constexpr uint32_t kVaMeleeLocalSeqSceneName = 0x100CCB20u;
 	constexpr uint32_t kVaStageSelectSceneName = 0x10020CB0u;
 	constexpr uint32_t kVaStageSelectChangePage = 0x022455B0u;
 	constexpr uint32_t kVaMenuCommonMgrPtr = 0x102F900Cu;
 	constexpr uint32_t kVaMenuCommonSwitchMode = 0x0309BC84u;
 	constexpr uint32_t kVaMenuCommonLoadSync = 0x0309BFACu;
+	constexpr uint32_t kVaSoundMgrPtr = 0x102F7050u;
+	constexpr uint32_t kVaSoundMgrSetMenuBgmFlag = 0x0311BC18u;
+	constexpr uint32_t kVaSoundMgrPlayBgmGroup = 0x0311A6E8u;
+	constexpr uint32_t kVaMenuBgmName = 0x10020CE8u; // "Menu" in .rodata (State5_ReturnToCSS 0x02177438)
 	constexpr uint32_t kVaMeleeSceneIntroWait = 0x02FB11F4u;
 	constexpr uint32_t kVaMeleeSceneStateBattle = 0x02FB1304u;
 	constexpr uint32_t kVaBattleCtrlMatchEndBanner = 0x02FD77ECu;

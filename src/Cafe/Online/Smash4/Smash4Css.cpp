@@ -588,6 +588,9 @@ namespace Smash4Online::Detail
 		BrawlOnlineCore::RoomVisibility optVis = BrawlOnlineCore::RoomVisibility::Public;
 		bool roomCpActive = false;
 		bool roomCpMyLock = false;
+		bool roomCpPeerLock = false;
+		int roomCpWinSlot = -1;
+		int roomCpMySlot = 0;
 		std::string roomCpPeerName;
 		int roomCpSecs = 0;
 		{
@@ -605,6 +608,9 @@ namespace Smash4Online::Detail
 			optVis = g_roomOptVisibility;
 			roomCpActive = g_charPickActive;
 			roomCpMyLock = g_charPickMyLocked;
+			roomCpPeerLock = g_charPickPeerLocked;
+			roomCpWinSlot = g_charPickWinnerSlot;
+			roomCpMySlot = std::clamp(g_charPickHandover.localSlot, 0, 7);
 			roomCpPeerName = g_charPickPeerName;
 			if (roomCpActive)
 			{
@@ -667,7 +673,9 @@ namespace Smash4Online::Detail
 
 			publishedHeaderLine1 = roomRuleTitle;
 			publishedHeaderLine2 = roomCpActive
-				? ("Pick Fighter (" + std::to_string(roomCpSecs) + "s)")
+				? ((roomCpWinSlot >= 0)
+					? FormatCharPickHeaderLine2(roomCpMyLock, roomCpWinSlot, roomCpMySlot, roomCpPeerLock, roomCpSecs)
+					: ("Pick Fighter (" + std::to_string(roomCpSecs) + "s)"))
 				: headerVisLine;
 
 			std::string subLabel;
@@ -681,6 +689,11 @@ namespace Smash4Online::Detail
 				if (roomCpMyLock)
 					std::snprintf(cbuf, sizeof(cbuf), "LOCKED - Waiting on %s (%ds)",
 						roomCpPeerName.empty() ? "opponent" : roomCpPeerName.c_str(), roomCpSecs);
+				else if (roomCpWinSlot >= 0 && roomCpMySlot != roomCpWinSlot && !roomCpPeerLock)
+					std::snprintf(cbuf, sizeof(cbuf), "WAIT FOR %s TO PICK (%ds)",
+						roomCpPeerName.empty() ? "WINNER" : roomCpPeerName.c_str(), roomCpSecs);
+				else if (roomCpWinSlot >= 0 && roomCpMySlot != roomCpWinSlot && roomCpPeerLock)
+					std::snprintf(cbuf, sizeof(cbuf), "COUNTERPICK - PRESS START (%ds)", roomCpSecs);
 				else
 					std::snprintf(cbuf, sizeof(cbuf), "PICK FIGHTER - PRESS START (%ds)", roomCpSecs);
 				subLabel = cbuf;
@@ -2960,6 +2973,10 @@ namespace Smash4Online::Detail
 			lockedMiiScratch.fighterId = lockedFid;
 			PopulateLocalPlayerMiiForSlot(static_cast<uint32_t>(std::max(localSlot, 0)),
 			                              allowCustomSizeNow, remMiiSlotNow, lockedMiiScratch);
+			const EffectiveHandicapPolicy liveHcPol = GetActiveOnlineHandicapPolicy();
+			const uint8_t rawLiveHcIdx = memory_isAddressRangeAccessible(sb + 0x18u + 0x00u, 1u)
+				? ReadU8(sb + 0x18u + 0x00u)
+				: 0u;
 			{
 				std::lock_guard lk(g_mtx);
 				g_charPickMyLocked = true;
@@ -2968,6 +2985,8 @@ namespace Smash4Online::Detail
 				dst.fighterId = lockedFid;
 				dst.costumeId = liveCid;
 				dst.portColor = lockedPortCol;
+				dst.handicapIdx = ResolveS4cpLockedHandicapIdx(
+					liveHcPol, /*onCssLive=*/true, rawLiveHcIdx, g_rememberedRoomHandicapIdx);
 				const bool keepExistingKc = ShouldPreserveExistingSlotKeyConfigOnLockIn(
 					lockedHasKc,
 					dst.hasKeyConfig,
@@ -4126,6 +4145,11 @@ namespace Smash4Online::Detail
 			uint32_t mockVer = 0;
 			uint32_t lastMockVer = 0;
 			bool localReadyCopy = false;
+			bool roomCpActive = false;
+			int roomCpWinSlot = -1;
+			bool roomCpPeerLocked = false;
+			uint8_t roomCpPeerFid = 0xFFu;
+			uint8_t roomCpPeerCid = 0u;
 			uint32_t panelDoc = 0u;
 			std::array<uint32_t, 4> panelObjs{};
 			std::array<bool, 4> prevOcc{};
@@ -4140,6 +4164,11 @@ namespace Smash4Online::Detail
 				mockVer = g_cssMockVersion;
 				lastMockVer = g_cssLastMockVersionApplied;
 				localReadyCopy = g_roomLocalReady;
+				roomCpActive = g_charPickActive;
+				roomCpWinSlot = g_charPickWinnerSlot;
+				roomCpPeerLocked = g_charPickPeerLocked;
+				roomCpPeerFid = g_charPickPeerFighter;
+				roomCpPeerCid = g_charPickPeerCostume;
 				panelDoc = g_panelLumenDoc;
 				panelObjs = g_panelNametagObj;
 				prevOcc = g_prevRoomOccupied;
@@ -4294,6 +4323,13 @@ namespace Smash4Online::Detail
 								g_panelPortraits[slotIdx] = 0xFFu;
 							}
 						}
+					}
+					else if (roomCpActive && roomCpWinSlot >= 0 && sl.occupied && !sl.sittingOut && !sl.watching)
+					{
+						if (roomCpPeerLocked && roomCpPeerFid != 0xFFu)
+							commitRoomPanel(slotIdx, 2u, roomCpPeerFid, roomCpPeerCid, t);
+						else
+							commitRoomPanel(slotIdx, 1u, 0xFFu, 0u, t);
 					}
 					else if (ShouldRenderRemoteRoomSlotFighter(
 						         sl.occupied, sl.sittingOut, sl.watching, sl.fighterId, room.gameNumber, room.roomStatus))

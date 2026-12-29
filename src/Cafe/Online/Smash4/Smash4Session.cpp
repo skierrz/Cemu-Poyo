@@ -1481,6 +1481,8 @@ namespace Smash4Online
 			g_charPickPeerFighter = 0xFFu;
 			g_charPickPeerCostume = 0u;
 			g_charPickPeerPortColor = 0xFFu;
+			g_charPickPeerHasHandicap = false;
+			g_charPickPeerHandicapIdx = 0u;
 			g_charPickPeerHasKeyConfig = false;
 			g_charPickPeerKeyConfig.fill(0);
 			g_charPickPeerNametag.clear();
@@ -3623,6 +3625,8 @@ namespace Smash4Online
 			g_charPickPeerFighter = 0xFFu;
 			g_charPickPeerCostume = 0u;
 			g_charPickPeerPortColor = 0xFFu;
+			g_charPickPeerHasHandicap = false;
+			g_charPickPeerHandicapIdx = 0u;
 			g_charPickPeerHasKeyConfig = false;
 			g_charPickPeerKeyConfig.fill(0);
 			g_charPickPeerNametag.clear();
@@ -4161,7 +4165,7 @@ namespace Smash4Online
 					if (onCss)
 					{
 						g_returnToOnlineMenuOnExit.store(true, std::memory_order_release);
-						g_pendingReplaceSceneNameVa.store(0x100CCAE0u, std::memory_order_release); // MenuButtonSequenceScene
+						g_pendingReplaceSceneNameVa.store(kVaMenuSequenceSceneName, std::memory_order_release);
 					}
 				}
 			}
@@ -6701,6 +6705,8 @@ namespace Smash4Online
 		g_inPracticeQueue.store(false, std::memory_order_release);
 		g_practiceCancelHoldFrames.store(0, std::memory_order_release);
 		g_returnToOnlineMenuOnExit.store(false, std::memory_order_release);
+		g_sceneReplaceFadeState.roomRejectFadeClear.store(false, std::memory_order_release);
+		g_sceneReplaceFadeState.restoreMenuBgmOnCssPush.store(false, std::memory_order_release);
 		g_onlineMenuTransitionState.ResetAll();
 		g_practiceFighterActivated.store(false, std::memory_order_release);
 		g_pendingExitPracticeToCss.store(false, std::memory_order_release);

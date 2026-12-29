@@ -246,6 +246,13 @@ bool Latte_GetStopSignal()
 	return !sLatteThreadRunning;
 }
 
+bool Latte_IsGpuThreadActive() noexcept
+{
+	return sLatteThreadRunning.load(std::memory_order_acquire) &&
+	       g_isGPUInitFinished &&
+	       LatteGPUState.gx2InitCalled != 0;
+}
+
 void LatteThread_Exit()
 {
 	if (g_renderer)

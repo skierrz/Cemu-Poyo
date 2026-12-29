@@ -97,6 +97,19 @@ void LatteMRT::NotifyTextureDeletion(LatteTexture* texture)
 			sLatteCurrentRendertargets.colorBuffer[i].view = nullptr;
 		}
 	}
+	if (sLatteCurrentRendertargets.depthBuffer.view && sLatteCurrentRendertargets.depthBuffer.view->baseTexture == texture)
+	{
+		sLatteCurrentRendertargets.depthBuffer.view = nullptr;
+		sLatteCurrentRendertargets.depthBuffer.hasStencil = false;
+	}
+	sint32 writeIdx = 0;
+	for (sint32 i = 0; i < sLatteRenderTargetState.rtUpdateListCount; i++)
+	{
+		LatteTextureView* v = sLatteRenderTargetState.rtUpdateList[i];
+		if (v && v->baseTexture != texture)
+			sLatteRenderTargetState.rtUpdateList[writeIdx++] = v;
+	}
+	sLatteRenderTargetState.rtUpdateListCount = writeIdx;
 }
 
 LatteCachedFBO* LatteMRT::CreateCachedFBO(uint64 key)
@@ -1124,4 +1137,11 @@ void LatteRenderTarget_unloadAll()
 		LatteMRT::DeleteCachedFBO(g_emptyFBO);
 		g_emptyFBO = nullptr;
 	}
+	for (sint32 i = 0; i < Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS; i++)
+		sLatteCurrentRendertargets.colorBuffer[i].view = nullptr;
+	sLatteCurrentRendertargets.depthBuffer.view = nullptr;
+	sLatteCurrentRendertargets.depthBuffer.hasStencil = false;
+	sLatteRenderTargetState.rtUpdateListCount = 0;
+	hasValidFramebufferAttached = false;
+	LatteGPUState.repeatTextureInitialization = true;
 }

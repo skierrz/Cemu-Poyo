@@ -1566,6 +1566,47 @@ namespace Smash4Online
 			return false;
 		return waitElapsedMs < graceMs;
 	}
+
+	// Pure S4CP peer handicap sync hold predicate (#322): when handicapMode == 2 and
+	// maxHandicapPct > 0, wait up to graceMs (300ms) for a locked peer's companion S4HC
+	// packet before launching so Room/Direct S4CP handicap changes never fall back to stale S4MS 0%.
+	inline constexpr uint64_t kS4cpPeerHandicapGraceMs = 300u;
+	inline constexpr bool ShouldWaitForS4cpPeerHandicap(bool handicapEnabled,
+	                                                    bool peerLocked,
+	                                                    bool peerHasLockedHandicap,
+	                                                    uint64_t waitElapsedMs,
+	                                                    uint64_t graceMs = kS4cpPeerHandicapGraceMs) noexcept
+	{
+		if (!handicapEnabled || !peerLocked || peerHasLockedHandicap)
+			return false;
+		return waitElapsedMs < graceMs;
+	}
+
+	// Top-level SceneReplace target sanitizer (#320):
+	// MenuButtonSequenceScene (0x100CCAE0) is a child sub-scene owned by MenuSequenceScene (0x10004590).
+	// Passing 0x100CCAE0 directly to SceneManager::replaceScene bypasses MenuSequenceScene and MenuCommonMgr
+	// setup and freezes on a permanent black screen. Always route menu-return replaces through MenuSequenceScene.
+	inline constexpr uint32_t kVaMenuSequenceSceneNameConst = 0x10004590u;
+	inline constexpr uint32_t kVaMenuButtonSeqSceneNameConst = 0x100CCAE0u;
+	inline constexpr uint32_t kVaMeleeLocalSeqSceneNameConst = 0x100CCB20u;
+
+	inline constexpr uint32_t SanitizePendingSceneReplaceTargetVa(uint32_t sceneNameVa) noexcept
+	{
+		if (sceneNameVa == kVaMenuButtonSeqSceneNameConst)
+			return kVaMenuSequenceSceneNameConst;
+		return sceneNameVa;
+	}
+
+	// Returns true when a forced SceneReplace exits an in-match scene (MeleeScene/PracticeScene)
+	// directly to MeleeLocalSequenceScene, bypassing MeleeLocalSequenceScene::State5_ReturnToCSS
+	// (0x02177420..0x0217743C) so CSS menu BGM must be explicitly restored on PushCSS (#321).
+	inline bool ShouldArmMenuBgmRestoreOnSceneReplace(
+		std::string_view curScene,
+		uint32_t nextSceneVa) noexcept
+	{
+		return (curScene == "MeleeScene" || curScene == "PracticeScene") &&
+		       SanitizePendingSceneReplaceTargetVa(nextSceneVa) == kVaMeleeLocalSeqSceneNameConst;
+	}
 	State GetState();
 	MatchLifecyclePhase GetMatchLifecyclePhase() noexcept;
 	const char* StateToString(State s);
@@ -4215,6 +4256,32 @@ namespace Smash4Online
 		}
 	}
 
+	// Resolves authoritative handicap policy during S4CP: prefers Host-synced S4RM/MatchSetup
+	// policy when active so Host and Guest clamp S4HC indices identically (#322).
+	inline constexpr EffectiveHandicapPolicy ResolveS4cpHandicapPolicy(
+		EffectiveHandicapPolicy livePol,
+		uint8_t setupHandicapMode,
+		uint16_t setupMaxHandicapPct) noexcept
+	{
+		if (setupHandicapMode == 2u && setupMaxHandicapPct > 0u)
+			return { setupHandicapMode, setupMaxHandicapPct };
+		return livePol;
+	}
+
+	// Snapshots the local player's CSS handicap index for S4CP lock-in / live S4HC sync,
+	// falling back to remembered Room handicap when CSS is not live and clamping to active policy.
+	inline constexpr uint8_t ResolveS4cpLockedHandicapIdx(
+		EffectiveHandicapPolicy hcPol,
+		bool onCssLive,
+		uint8_t liveSlotHandicapIdx,
+		uint8_t rememberedHandicapIdx) noexcept
+	{
+		if (hcPol.handicapMode != 2u || hcPol.maxHandicapPct == 0u)
+			return 0u;
+		const uint8_t raw = onCssLive ? liveSlotHandicapIdx : rememberedHandicapIdx;
+		return ClampHandicapIdxForPolicy(raw, hcPol);
+	}
+
 	inline constexpr uint32_t ComputeCrc32Ieee(const uint8_t* data, size_t len) noexcept
 	{
 		uint32_t crc = 0xFFFFFFFFu;
@@ -4225,6 +4292,80 @@ namespace Smash4Online
 				crc = (crc >> 1u) ^ ((crc & 1u) ? 0xEDB88320u : 0u);
 		}
 		return ~crc;
+	}
+
+	// Companion handicap sync packet ("S4HC" v1, 16B) sent alongside S4CP whenever
+	// handicapMode == 2 && maxHandicapPct > 0 so Room/Direct S4CP handicap edits sync
+	// deterministically without colliding with S4CP portColor/ack/stage bits (#322).
+	inline constexpr uint8_t kS4hcFlagCharPickLocked = 0x01u;
+
+	struct alignas(4) PreMatchHandicapPacket
+	{
+		char magic[4];        // "S4HC"
+		uint8_t version;      // 1
+		uint8_t slot;         // 0..7
+		uint8_t handicapIdx;  // 0..12 (clamped by receiver to active policy)
+		uint8_t flags;        // bit0=charPickLocked
+		uint32_t matchIdHash; // FNV-1a low 32 bits of matchId
+		uint32_t crc32Be;     // big-endian IEEE CRC-32 over bytes [0..11]
+	};
+	static_assert(sizeof(PreMatchHandicapPacket) == 16);
+
+	inline PreMatchHandicapPacket PackS4hcPacket(
+		uint8_t slot,
+		uint8_t handicapIdx,
+		bool charPickLocked,
+		uint32_t matchIdHash) noexcept
+	{
+		PreMatchHandicapPacket pkt{};
+		pkt.magic[0] = 'S';
+		pkt.magic[1] = '4';
+		pkt.magic[2] = 'H';
+		pkt.magic[3] = 'C';
+		pkt.version = 1u;
+		pkt.slot = (slot < 8u) ? slot : 0u;
+		pkt.handicapIdx = handicapIdx;
+		pkt.flags = charPickLocked ? kS4hcFlagCharPickLocked : 0u;
+		pkt.matchIdHash = matchIdHash;
+		const uint32_t crc = ComputeCrc32Ieee(reinterpret_cast<const uint8_t*>(&pkt), 12u);
+		auto* crcDst = reinterpret_cast<uint8_t*>(&pkt.crc32Be);
+		crcDst[0] = static_cast<uint8_t>((crc >> 24u) & 0xFFu);
+		crcDst[1] = static_cast<uint8_t>((crc >> 16u) & 0xFFu);
+		crcDst[2] = static_cast<uint8_t>((crc >> 8u) & 0xFFu);
+		crcDst[3] = static_cast<uint8_t>(crc & 0xFFu);
+		return pkt;
+	}
+
+	inline bool UnpackS4hcPacket(
+		const uint8_t* raw,
+		size_t rawLen,
+		uint8_t localSlot,
+		uint32_t expectedMatchHash,
+		uint8_t& outSlot,
+		uint8_t& outHandicapIdx,
+		bool& outLocked) noexcept
+	{
+		if (!raw || rawLen != sizeof(PreMatchHandicapPacket))
+			return false;
+		if (raw[0] != 'S' || raw[1] != '4' || raw[2] != 'H' || raw[3] != 'C')
+			return false;
+		PreMatchHandicapPacket rx{};
+		std::memcpy(&rx, raw, sizeof(rx));
+		if (rx.version != 1u || rx.slot >= 8u || rx.slot == localSlot)
+			return false;
+		if (expectedMatchHash != 0u && rx.matchIdHash != expectedMatchHash)
+			return false;
+		const uint32_t rxCrc =
+			(static_cast<uint32_t>(raw[12]) << 24u) |
+			(static_cast<uint32_t>(raw[13]) << 16u) |
+			(static_cast<uint32_t>(raw[14]) << 8u) |
+			static_cast<uint32_t>(raw[15]);
+		if (rxCrc != ComputeCrc32Ieee(raw, 12u))
+			return false;
+		outSlot = rx.slot;
+		outHandicapIdx = rx.handicapIdx;
+		outLocked = (rx.flags & kS4hcFlagCharPickLocked) != 0u;
+		return true;
 	}
 
 	// Single-source-of-truth S4SK setup-key hash shared by runtime pre-match sync and compiled tests.
@@ -5412,17 +5553,22 @@ namespace Smash4Online
 		return true;
 	}
 
-	// Ranked Bo3/Bo5 Game 2+ post-stage-pick character counterpick gate:
-	// Game 1 picks characters blind before SSS; Game 2+ bans/picks stage first, then returns
-	// to CSS so Winner locks character first -> Loser counterpicks character -> match launches.
+	// Bo3/Bo5 Game 2+ post-stage-pick character counterpick gate (Ranked 1v1 and 2P Bo3/Bo5 Rooms):
+	// Game 1 picks characters before SSS; Game 2+ bans/picks stage first, then returns to CSS
+	// so Winner locks character first -> Loser counterpicks character -> match launches (#321).
+	// 3P/4P Rooms, non-Bo3 Free Play (game == 1), Unranked/Direct, and desync replays stay excluded.
 	inline constexpr bool ShouldEnterPostStrikeBo3CharCounterpick(
 		bool rankedMode,
 		bool inRoom,
 		uint32_t stageSetupGame,
 		int prevWinnerSlot,
-		bool isDesyncReplay) noexcept
+		bool isDesyncReplay,
+		uint32_t activePlayerCount = 2u) noexcept
 	{
-		return rankedMode && !inRoom && !isDesyncReplay &&
+		const bool eligibleMode =
+			(rankedMode && !inRoom) ||
+			(!rankedMode && inRoom && activePlayerCount == 2u);
+		return eligibleMode && !isDesyncReplay &&
 		       stageSetupGame >= 2u && prevWinnerSlot >= 0 && prevWinnerSlot < 2;
 	}
 

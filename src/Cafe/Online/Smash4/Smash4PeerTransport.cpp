@@ -284,6 +284,11 @@ namespace Smash4Online::Detail
 		uint64_t waitStartMs = 0u;
 	};
 	S4cpPeerMiiSyncState g_s4cpPeerMiiSync{};
+	struct S4cpPeerHandicapSyncState
+	{
+		uint64_t waitStartMs = 0u;
+	};
+	S4cpPeerHandicapSyncState g_s4cpPeerHandicapSync{};
 
 	uint64_t SteadyNowMs() noexcept
 	{
@@ -330,6 +335,7 @@ namespace Smash4Online::Detail
 			g_s4kaSeq = 0u;
 			g_s4cpTeardown.Reset(0u, 0u);
 			g_s4cpPeerMiiSync.waitStartMs = 0u;
+			g_s4cpPeerHandicapSync.waitStartMs = 0u;
 		}
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (relayToDetach)
@@ -1060,7 +1066,11 @@ namespace Smash4Online::Detail
 		pkt.version = 1;
 		bool hasMiiPkt = false;
 		PreMatchMiiPacket miiPkt{};
+		bool hasHandicapPkt = false;
+		uint8_t localHandicapIdxSnap = 0u;
+		bool myLockedSnap = false;
 		const auto rmSnap = GetEffectiveRoomSnapshot();
+		const EffectiveHandicapPolicy liveHcPol = GetActiveOnlineHandicapPolicy();
 		bool isRematchSnap = false;
 		bool skipStrikeSnap = false;
 		int winnerSlotSnap = -1;
@@ -1123,6 +1133,20 @@ namespace Smash4Online::Detail
 				: SnapshotLiveLocalPortColor(localCssSlot, g_onCssLive);
 			pkt.reserved[0] = ForGloryOnline::Hygiene::PackS4cpCtrlAndPortColor(
 				localIsGc, localPortCol, pkt.reserved[1]);
+			const EffectiveHandicapPolicy effHcPol = liveHcPol;
+			myLockedSnap = g_charPickMyLocked;
+			if (effHcPol.handicapMode == 2u && effHcPol.maxHandicapPct > 0u)
+			{
+				const uint32_t hcCssSlot = static_cast<uint32_t>(std::clamp(localCssSlot, 0, 7));
+				const uint32_t hcAddr = kVaCssSelectionBlock + hcCssSlot * kCssSlotStride + 0x18u + 0x00u;
+				const uint8_t liveHcByte = (g_onCssLive && memory_isAddressRangeAccessible(hcAddr, 1u))
+					? ReadU8(hcAddr)
+					: g_rememberedRoomHandicapIdx;
+				localHandicapIdxSnap = g_charPickMyLocked
+					? ClampHandicapIdxForPolicy(ps.handicapIdx, effHcPol)
+					: ResolveS4cpLockedHandicapIdx(effHcPol, g_onCssLive, liveHcByte, g_rememberedRoomHandicapIdx);
+				hasHandicapPkt = true;
+			}
 			std::string outTag = ps.nametag;
 #if defined(ENABLE_4GLORY_PLUGIN)
 			outTag = smash4_online::filter_synced_custom_nametag(outTag);
@@ -1185,11 +1209,16 @@ namespace Smash4Online::Detail
 			ForGloryOnline::Hygiene::PackS4cpDecidedStage(
 				decidedStageSnap, decidedStageFormSnap, pkt.stageVote, pkt.reserved[1]);
 		}
+		PreMatchHandicapPacket hcPkt{};
+		if (hasHandicapPkt)
+			hcPkt = PackS4hcPacket(pkt.slot, localHandicapIdxSnap, myLockedSnap, g_s4cpMatchHash);
 		for (const auto& [rslot, ua] : g_s4cpRemotes)
 		{
 			g_s4cpSock.SendTo(&pkt, sizeof(pkt), ua);
 			if (hasMiiPkt)
 				g_s4cpSock.SendTo(&miiPkt, sizeof(miiPkt), ua);
+			if (hasHandicapPkt)
+				g_s4cpSock.SendTo(&hcPkt, sizeof(hcPkt), ua);
 		}
 		g_s4cpNextSend = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
 	}
@@ -1286,6 +1315,8 @@ namespace Smash4Online::Detail
 			g_charPickPeerFighter = 0xFFu;
 			g_charPickPeerCostume = 0u;
 			g_charPickPeerPortColor = 0xFFu;
+			g_charPickPeerHasHandicap = false;
+			g_charPickPeerHandicapIdx = 0u;
 			g_charPickPeerHasKeyConfig = false;
 			g_charPickPeerKeyConfig.fill(0);
 			g_charPickPeerNametag.clear();
@@ -1541,6 +1572,8 @@ namespace Smash4Online::Detail
 			g_charPickPeerFighter = 0xFFu;
 			g_charPickPeerCostume = 0u;
 			g_charPickPeerPortColor = 0xFFu;
+			g_charPickPeerHasHandicap = false;
+			g_charPickPeerHandicapIdx = 0u;
 			g_charPickPeerHasKeyConfig = false;
 			g_charPickPeerKeyConfig.fill(0);
 			g_charPickPeerNametag.clear();
@@ -1646,6 +1679,8 @@ namespace Smash4Online::Detail
 			g_charPickPeerFighter = 0xFFu;
 			g_charPickPeerCostume = 0u;
 			g_charPickPeerPortColor = 0xFFu;
+			g_charPickPeerHasHandicap = false;
+			g_charPickPeerHandicapIdx = 0u;
 			g_charPickPeerHasKeyConfig = false;
 			g_charPickPeerKeyConfig.fill(0);
 			g_charPickPeerNametag.clear();
@@ -1657,6 +1692,7 @@ namespace Smash4Online::Detail
 			g_cssLastCharPickSecRendered = -1;
 			g_charPickHandover = ho;
 			g_charPickSkipStageStrike = skipStageStrike;
+			g_roomLocalReady = false;
 			g_onlineCssLock = preLockLocal;
 			g_onlineCssTransientError.clear();
 			g_cssLast1v1HideP2 = -1;
@@ -2036,6 +2072,7 @@ namespace Smash4Online::Detail
 
 		bool peerChanged = false;
 		bool peerDisconnectedRematch = false;
+		const EffectiveHandicapPolicy liveHcPolPump = GetActiveOnlineHandicapPolicy();
 		{
 			std::lock_guard slk(g_s4cpMtx);
 			if (g_s4cpSock.IsOpen())
@@ -2117,6 +2154,43 @@ namespace Smash4Online::Detail
 						continue;
 					}
 #endif
+					if (n == static_cast<int>(sizeof(PreMatchHandicapPacket)) &&
+					    std::memcmp(rxRaw, "S4HC", 4) == 0)
+					{
+						uint8_t hcSlot = 0u;
+						uint8_t hcRawIdx = 0u;
+						bool hcLocked = false;
+						if (UnpackS4hcPacket(rxRaw, static_cast<size_t>(n),
+						                     static_cast<uint8_t>(localSlotCopy), g_s4cpMatchHash,
+						                     hcSlot, hcRawIdx, hcLocked))
+						{
+							std::lock_guard lk(g_mtx);
+							const uint8_t clampedHc = ClampHandicapIdxForPolicy(hcRawIdx, liveHcPolPump);
+							auto& pSlot = g_charPickPeerSlots[hcSlot];
+							const bool hcChanged = !pSlot.hasHandicap || pSlot.handicapIdx != clampedHc ||
+							                       (!pSlot.handicapLocked && hcLocked);
+							pSlot.hasHandicap = true;
+							pSlot.handicapIdx = clampedHc;
+							if (hcLocked)
+								pSlot.handicapLocked = true;
+							else if (g_pairedRematchState == PairedRematchState::ActiveOnCss)
+								pSlot.handicapLocked = false;
+							if (g_charPickHandover.players.size() <= 2u)
+							{
+								g_charPickPeerHasHandicap = true;
+								g_charPickPeerHandicapIdx = clampedHc;
+							}
+							if (hcChanged && hcLocked)
+							{
+								cemuLog_log(LogType::Force,
+									"[Smash4S4CP] Peer slot={} handicapIdx={} ({}%)",
+									static_cast<unsigned>(hcSlot),
+									static_cast<unsigned>(clampedHc),
+									static_cast<unsigned>(RetailHandicapDamageForIdx(clampedHc)));
+							}
+						}
+						continue;
+					}
 					if (n != static_cast<int>(sizeof(PreMatchPacket)))
 						continue;
 					PreMatchPacket rx{};
@@ -2229,6 +2303,7 @@ namespace Smash4Online::Detail
 						if (wasLocked || g_charPickPeerFighter != rx.fighterId || g_charPickPeerCostume != rx.costumeId)
 						{
 							pSlot.locked = false;
+							pSlot.handicapLocked = false;
 							pSlot.fighterId = rx.fighterId;
 							pSlot.costumeId = rx.costumeId;
 							g_charPickLockedPeerMask &= static_cast<uint8_t>(~(1u << rx.slot));
@@ -2337,9 +2412,17 @@ namespace Smash4Online::Detail
 			{
 				const int localCssSlot = ResolveLocalRoomCssSlot(g_inRoomSessionMode, rmSnapS4cp, mySlot);
 				const uint8_t snappedPortCol = SnapshotLiveLocalPortColor(localCssSlot, g_onCssLive);
+				const uint32_t hcCssSlot = static_cast<uint32_t>(std::clamp(localCssSlot, 0, 7));
+				const uint32_t hcAddr = kVaCssSelectionBlock + hcCssSlot * kCssSlotStride + 0x18u + 0x00u;
+				const uint8_t rawLiveHc = (g_onCssLive && memory_isAddressRangeAccessible(hcAddr, 1u))
+					? ReadU8(hcAddr)
+					: g_rememberedRoomHandicapIdx;
+				const uint8_t snappedHcIdx = ResolveS4cpLockedHandicapIdx(
+					liveHcPolPump, g_onCssLive, rawLiveHc, g_rememberedRoomHandicapIdx);
 				g_charPickMyLocked = true;
 				g_onlineCssLock = true;
 				auto& dst = g_activeSetup.players[mySlot];
+				dst.handicapIdx = snappedHcIdx;
 				const uint8_t prevGameFid = dst.fighterId;
 				const uint8_t prevGameCid = dst.costumeId;
 				dst.fighterId = ResolveCharPickAutoLockFighter(
@@ -2390,6 +2473,9 @@ namespace Smash4Online::Detail
 				g_charPickLockedPeerMask = 0u;
 				g_charPickWinnerSlot = -1;
 				g_charPickPeerFighter = 0xFFu;
+				g_charPickPeerPortColor = 0xFFu;
+				g_charPickPeerHasHandicap = false;
+				g_charPickPeerHandicapIdx = 0u;
 				g_charPickPeerHasKeyConfig = false;
 				g_charPickPeerKeyConfig.fill(0);
 				g_charPickPeerNametag.clear();
@@ -2486,6 +2572,49 @@ namespace Smash4Online::Detail
 				if (waitPeerMii)
 					return;
 			}
+			// When handicap is active (hcMode==2 && maxPct>0), wait up to kS4cpPeerHandicapGraceMs (300ms)
+			// for every locked peer's companion S4HC packet before advancing to launch (#322).
+			{
+				bool missingPeerHc = false;
+				bool hcActiveNow = false;
+				{
+					std::lock_guard lk(g_mtx);
+					hcActiveNow = (liveHcPolPump.handicapMode == 2u && liveHcPolPump.maxHandicapPct > 0u);
+					if (hcActiveNow)
+					{
+						for (const auto& p : g_charPickHandover.players)
+						{
+							if (p.isLocal || p.isBot || p.slot < 0 || p.slot >= 8)
+								continue;
+							if (!g_charPickPeerSlots[p.slot].handicapLocked)
+							{
+								missingPeerHc = true;
+								break;
+							}
+						}
+					}
+				}
+				bool waitPeerHc = false;
+				{
+					std::lock_guard slk(g_s4cpMtx);
+					if (hcActiveNow && missingPeerHc)
+					{
+						if (g_s4cpPeerHandicapSync.waitStartMs == 0u)
+							g_s4cpPeerHandicapSync.waitStartMs = nowMs;
+						const uint64_t waitedMs = (nowMs >= g_s4cpPeerHandicapSync.waitStartMs)
+							? (nowMs - g_s4cpPeerHandicapSync.waitStartMs)
+							: 0u;
+						waitPeerHc = ShouldWaitForS4cpPeerHandicap(
+							true, true, false, waitedMs);
+					}
+					else
+					{
+						g_s4cpPeerHandicapSync.waitStartMs = 0u;
+					}
+				}
+				if (waitPeerHc)
+					return;
+			}
 			// S4SK-style mutual-ACK bounded-linger drain so a dropped final lock packet never strands peer.
 			bool shouldResend = false;
 			bool drainComplete = false;
@@ -2532,6 +2661,23 @@ namespace Smash4Online::Detail
 					? g_activeSetup.players[mySlot].portColor
 					: SnapshotLiveLocalPortColor(localCssSlot, g_onCssLive);
 				g_activeSetup.players[mySlot].portColor = localPortCol;
+				const EffectiveHandicapPolicy effHcPolFinish = liveHcPolPump;
+				const bool hcEnabledFinish = (effHcPolFinish.handicapMode == 2u && effHcPolFinish.maxHandicapPct > 0u);
+				if (hcEnabledFinish)
+				{
+					const uint32_t hcCssSlot = static_cast<uint32_t>(std::clamp(localCssSlot, 0, 7));
+					const uint32_t hcAddr = kVaCssSelectionBlock + hcCssSlot * kCssSlotStride + 0x18u + 0x00u;
+					const uint8_t liveHc = (g_onCssLive && memory_isAddressRangeAccessible(hcAddr, 1u))
+						? ReadU8(hcAddr)
+						: g_rememberedRoomHandicapIdx;
+					g_activeSetup.players[mySlot].handicapIdx = g_charPickMyLocked
+						? ClampHandicapIdxForPolicy(g_activeSetup.players[mySlot].handicapIdx, effHcPolFinish)
+						: ResolveS4cpLockedHandicapIdx(effHcPolFinish, g_onCssLive, liveHc, g_rememberedRoomHandicapIdx);
+				}
+				else
+				{
+					g_activeSetup.players[mySlot].handicapIdx = 0u;
+				}
 				for (const auto& p : ho.players)
 				{
 					if (p.isLocal || p.isBot || p.slot < 0 || p.slot >= 8)
@@ -2545,6 +2691,19 @@ namespace Smash4Online::Detail
 					pdst.fighterId = useSlot ? pSlot.fighterId : g_charPickPeerFighter;
 					pdst.costumeId = useSlot ? pSlot.costumeId : g_charPickPeerCostume;
 					pdst.portColor = useSlot ? pSlot.portColor : g_charPickPeerPortColor;
+					if (hcEnabledFinish)
+					{
+						if (pSlot.hasHandicap)
+							pdst.handicapIdx = ClampHandicapIdxForPolicy(pSlot.handicapIdx, effHcPolFinish);
+						else if (ho.players.size() <= 2u && g_charPickPeerHasHandicap)
+							pdst.handicapIdx = ClampHandicapIdxForPolicy(g_charPickPeerHandicapIdx, effHcPolFinish);
+						else
+							pdst.handicapIdx = ClampHandicapIdxForPolicy(pdst.handicapIdx, effHcPolFinish);
+					}
+					else
+					{
+						pdst.handicapIdx = 0u;
+					}
 					pdst.hasKeyConfig = useSlot ? pSlot.hasKeyConfig : g_charPickPeerHasKeyConfig;
 					pdst.keyConfig = pdst.hasKeyConfig
 						? (useSlot ? pSlot.keyConfig : g_charPickPeerKeyConfig)
@@ -2610,6 +2769,8 @@ namespace Smash4Online::Detail
 				g_charPickExpectedPeerMask = 0u;
 				g_charPickLockedPeerMask = 0u;
 				g_charPickWinnerSlot = -1;
+				g_charPickPeerHasHandicap = false;
+				g_charPickPeerHandicapIdx = 0u;
 				g_charPickPeerHasKeyConfig = false;
 				g_charPickPeerKeyConfig.fill(0);
 				g_charPickPeerNametag.clear();

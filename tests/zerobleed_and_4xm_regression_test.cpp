@@ -4,6 +4,7 @@
 // Mii PracticeScene slot), 25e89ee SaveData preservation, FORGLORY_REPLAY_DIR,
 // and structured online-events.jsonl emission.
 
+#include "Cafe/HW/Latte/Core/LatteCacheInvalidatePolicy.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Online/ForGlory/TerminateDiagnostics.h"
 #include "Cafe/Online/Smash4/Smash4Addresses.h"
@@ -1431,7 +1432,11 @@ namespace
 			CHECK(!ShouldEnterPostStrikeBo3CharCounterpick(false, false, 2u, 0, false),
 				"Non-Ranked mode never triggers Ranked Bo3 post-strike char counterpick");
 			CHECK(!ShouldEnterPostStrikeBo3CharCounterpick(true, true, 2u, 0, false),
-				"Room mode never triggers 1v1 Ranked Bo3 post-strike char counterpick");
+				"Hybrid rankedMode=true && inRoom=true fails closed");
+			CHECK(ShouldEnterPostStrikeBo3CharCounterpick(false, true, 2u, 0, false, 2u),
+				"2P Bo3 Room Game 2 enters post-strike CSS winner-first char counterpick (#321)");
+			CHECK(!ShouldEnterPostStrikeBo3CharCounterpick(false, true, 2u, 0, false, 4u),
+				"4P Bo3 Room does not enter 1v1 post-strike char counterpick");
 			CHECK(!ShouldEnterPostStrikeBo3CharCounterpick(true, false, 2u, -1, false),
 				"Missing previous winner slot fails closed");
 			CHECK(!ShouldEnterPostStrikeBo3CharCounterpick(true, false, 2u, 0, true),
@@ -2950,6 +2955,234 @@ namespace
 			GlobalHostDisplayTransitionState().Reset();
 		}
 	}
+
+	void TestSuite22_Bugs320To323StructuralFixes()
+	{
+		using namespace Smash4Online;
+		using namespace Smash4Online::Addresses;
+
+		// 1. Bug #320: Wrong room code must NEVER pass child sub-scene MenuButtonSequenceScene (0x100CCAE0)
+		// to SceneManager::replaceScene; always route menu-return replaces through MenuSequenceScene (0x10004590).
+		{
+			CHECK(SanitizePendingSceneReplaceTargetVa(kVaMenuButtonSeqSceneName) == kVaMenuSequenceSceneName,
+				"#320: SanitizePendingSceneReplaceTargetVa remaps child MenuButtonSequenceScene (0x100CCAE0) -> MenuSequenceScene (0x10004590)");
+			CHECK(SanitizePendingSceneReplaceTargetVa(kVaMenuSequenceSceneName) == kVaMenuSequenceSceneName,
+				"#320: SanitizePendingSceneReplaceTargetVa preserves top-level MenuSequenceScene");
+			CHECK(SanitizePendingSceneReplaceTargetVa(kVaMeleeLocalSeqSceneName) == kVaMeleeLocalSeqSceneName,
+				"#320: SanitizePendingSceneReplaceTargetVa preserves top-level MeleeLocalSequenceScene");
+			CHECK(SanitizePendingSceneReplaceTargetVa(0u) == 0u,
+				"#320: SanitizePendingSceneReplaceTargetVa preserves 0 (no pending replace)");
+
+			const auto resolveRepoRoot = []() -> std::filesystem::path {
+				std::error_code ec;
+				const std::filesystem::path candidates[] = {
+					std::filesystem::path(__FILE__).parent_path().parent_path(),
+					std::filesystem::current_path(ec),
+					std::filesystem::current_path(ec).parent_path(),
+					std::filesystem::current_path(ec).parent_path().parent_path(),
+				};
+				for (const auto& cand : candidates)
+				{
+					if (!cand.empty() &&
+					    std::filesystem::exists(cand / "src" / "Cafe" / "Online" / "Smash4" / "Smash4Session.cpp", ec))
+						return cand;
+				}
+				return {};
+			};
+			const std::filesystem::path repoRoot = resolveRepoRoot();
+			CHECK(!repoRoot.empty(), "#320: Resolved worktree repo root for source audit");
+			const std::filesystem::path onlineDir = repoRoot / "src" / "Cafe" / "Online" / "Smash4";
+			bool scannedSessionCpp = false;
+			bool foundForbiddenStore = false;
+			std::error_code dirEc;
+			for (const auto& entry : std::filesystem::directory_iterator(onlineDir, dirEc))
+			{
+				if (dirEc || !entry.is_regular_file() || entry.path().extension() != ".cpp")
+					continue;
+				if (entry.path().filename() == "Smash4Session.cpp")
+					scannedSessionCpp = true;
+				std::ifstream in(entry.path());
+				std::string line;
+				while (std::getline(in, line))
+				{
+					if (line.find("g_pendingReplaceSceneNameVa") != std::string::npos &&
+					    (line.find("100CCAE0") != std::string::npos ||
+					     line.find("100ccae0") != std::string::npos ||
+					     line.find("kVaMenuButtonSeqSceneName") != std::string::npos))
+					{
+						foundForbiddenStore = true;
+					}
+				}
+			}
+			CHECK(!dirEc && scannedSessionCpp, "#320: Source audit scanned Smash4Session.cpp");
+			CHECK(!foundForbiddenStore,
+				"#320: Zero sites across src/Cafe/Online/Smash4/*.cpp store child MenuButtonSequenceScene (0x100CCAE0) into g_pendingReplaceSceneNameVa");
+		}
+
+		// 2. Bug #321(A): 2P Bo3/Bo5 Private Rooms enter post-strike Game 2+ CSS winner-first -> loser counterpick,
+		// while Ranked Bo3, 3P/4P Rooms, Game 1 / non-Bo3 Rooms, Unranked/Direct, and desync replays remain exact.
+		{
+			CHECK(ShouldEnterPostStrikeBo3CharCounterpick(false, true, 2u, 0, false, 2u),
+				"#321A: 2P Bo3 Room Game 2 (winnerSlot=0) enters CSS counterpick");
+			CHECK(ShouldEnterPostStrikeBo3CharCounterpick(false, true, 3u, 1, false, 2u),
+				"#321A: 2P Bo3 Room Game 3 (winnerSlot=1) enters CSS counterpick");
+			CHECK(ShouldEnterPostStrikeBo3CharCounterpick(false, true, 5u, 0, false, 2u),
+				"#321A: 2P Bo5 Room Game 5 enters CSS counterpick");
+			CHECK(!ShouldEnterPostStrikeBo3CharCounterpick(false, true, 1u, 0, false, 2u),
+				"#321A: 2P Room Game 1 / non-Bo3 Free Play never re-enters CSS after SSS");
+			CHECK(!ShouldEnterPostStrikeBo3CharCounterpick(false, true, 2u, 0, false, 3u),
+				"#321A: 3P Bo3 Room skips 1v1 winner-first CSS counterpick");
+			CHECK(!ShouldEnterPostStrikeBo3CharCounterpick(false, true, 2u, 0, false, 4u),
+				"#321A: 4P Bo3 Room (FFA/Teams) skips 1v1 winner-first CSS counterpick");
+			CHECK(!ShouldEnterPostStrikeBo3CharCounterpick(false, true, 2u, -1, false, 2u),
+				"#321A: 2P Bo3 Room with missing winnerSlot fails closed");
+			CHECK(!ShouldEnterPostStrikeBo3CharCounterpick(false, true, 2u, 2, false, 2u),
+				"#321A: 2P Bo3 Room with out-of-range winnerSlot fails closed");
+			CHECK(!ShouldEnterPostStrikeBo3CharCounterpick(false, true, 2u, 0, true, 2u),
+				"#321A: 2P Bo3 Room desync replay never re-triggers char counterpick");
+			CHECK(ShouldEnterPostStrikeBo3CharCounterpick(true, false, 2u, 0, false, 2u),
+				"#321A: Ranked Bo3 Game 2 remains intact");
+			CHECK(!ShouldEnterPostStrikeBo3CharCounterpick(false, false, 2u, 0, false, 2u),
+				"#321A: Non-Ranked non-Room mode stays excluded");
+		}
+
+		// 3. Bug #321(B): Menu BGM restoration after DirectSceneReplaceToCss bypassing State5_ReturnToCSS.
+		{
+			CHECK(ShouldArmMenuBgmRestoreOnSceneReplace("MeleeScene", kVaMeleeLocalSeqSceneName),
+				"#321B: MeleeScene -> MeleeLocalSequenceScene SceneReplace arms CSS menu BGM restore");
+			CHECK(ShouldArmMenuBgmRestoreOnSceneReplace("PracticeScene", kVaMeleeLocalSeqSceneName),
+				"#321B: PracticeScene -> MeleeLocalSequenceScene SceneReplace arms CSS menu BGM restore");
+			CHECK(!ShouldArmMenuBgmRestoreOnSceneReplace("CharacterSelectNormalScene", kVaMenuSequenceSceneName),
+				"#321B: CSS -> MenuSequenceScene does not arm MeleeScene BGM restore");
+			CHECK(!ShouldArmMenuBgmRestoreOnSceneReplace("MenuButtonSequenceScene", kVaMeleeLocalSeqSceneName),
+				"#321B: Menu -> CSS does not arm MeleeScene BGM restore");
+			CHECK(!ShouldArmMenuBgmRestoreOnSceneReplace("MeleeScene", kVaMenuSequenceSceneName),
+				"#321B: MeleeScene -> MenuSequenceScene lets MenuSequenceScene handle BGM natively");
+
+			bool foundSetBgmFlag = false;
+			bool foundPlayBgmGroup = false;
+			for (const auto& h : kV304Hooks)
+			{
+				if (h.va == kVaSoundMgrSetMenuBgmFlag)
+				{
+					foundSetBgmFlag = (h.sig4 == std::array<uint32_t, 4>{
+						0x80630000u, 0x4BFFFFF4u, 0x81830000u, 0x886C02F4u });
+				}
+				if (h.va == kVaSoundMgrPlayBgmGroup)
+				{
+					foundPlayBgmGroup = (h.sig4 == std::array<uint32_t, 4>{
+						0x80630000u, 0x4BFFF080u, 0x38000009u, 0x3D601016u });
+				}
+			}
+			CHECK(foundSetBgmFlag, "#321B: kV304Hooks includes SoundMgr::SetMenuBgmFlag (0x0311BC18) with verified sig4");
+			CHECK(foundPlayBgmGroup, "#321B: kV304Hooks includes SoundMgr::PlayBgmGroup (0x0311A6E8) with verified sig4");
+		}
+
+		// 4. Bug #322: S4CP companion handicap sync ("S4HC" v1) + local lock-in snapshot + policy clamping.
+		{
+			const uint32_t kHash = 0x55AA1234u;
+			for (uint8_t idx = 0u; idx <= kMaxRetailHandicapIdx; ++idx)
+			{
+				const auto pkt = PackS4hcPacket(/*slot=*/1u, idx, /*charPickLocked=*/(idx % 2u) == 1u, kHash);
+				uint8_t outSlot = 0xFFu;
+				uint8_t outIdx = 0xFFu;
+				bool outLocked = false;
+				const bool ok = UnpackS4hcPacket(
+					reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt),
+					/*localSlot=*/0u, kHash, outSlot, outIdx, outLocked);
+				CHECK(ok && outSlot == 1u && outIdx == idx && outLocked == ((idx % 2u) == 1u),
+					"#322: S4HC roundtrip preserves slot, locked bit, and retail handicapIdx 0..12");
+			}
+
+			// Corruption, self-echo, wrong matchHash, wrong magic, wrong version, bad length all fail closed.
+			auto badCrc = PackS4hcPacket(1u, 11u, true, kHash);
+			badCrc.crc32Be ^= 0x01000000u;
+			uint8_t sOut = 0u, hOut = 0u;
+			bool lOut = false;
+			CHECK(!UnpackS4hcPacket(reinterpret_cast<const uint8_t*>(&badCrc), sizeof(badCrc), 0u, kHash, sOut, hOut, lOut),
+				"#322: S4HC rejects corrupted CRC-32");
+			const auto selfEcho = PackS4hcPacket(1u, 11u, true, kHash);
+			CHECK(!UnpackS4hcPacket(reinterpret_cast<const uint8_t*>(&selfEcho), sizeof(selfEcho), 1u, kHash, sOut, hOut, lOut),
+				"#322: S4HC rejects self-slot echo");
+			CHECK(!UnpackS4hcPacket(reinterpret_cast<const uint8_t*>(&selfEcho), sizeof(selfEcho), 0u, kHash ^ 1u, sOut, hOut, lOut),
+				"#322: S4HC rejects mismatched matchIdHash");
+			auto badMagic = PackS4hcPacket(1u, 11u, true, kHash);
+			badMagic.magic[0] = 'X';
+			CHECK(!UnpackS4hcPacket(reinterpret_cast<const uint8_t*>(&badMagic), sizeof(badMagic), 0u, kHash, sOut, hOut, lOut),
+				"#322: S4HC rejects wrong magic");
+			auto badVer = PackS4hcPacket(1u, 11u, true, kHash);
+			badVer.version = 2u;
+			CHECK(!UnpackS4hcPacket(reinterpret_cast<const uint8_t*>(&badVer), sizeof(badVer), 0u, kHash, sOut, hOut, lOut),
+				"#322: S4HC rejects unsupported version");
+			CHECK(!UnpackS4hcPacket(reinterpret_cast<const uint8_t*>(&selfEcho), sizeof(selfEcho) - 1u, 0u, kHash, sOut, hOut, lOut),
+				"#322: S4HC rejects truncated packet");
+
+			// Authoritative S4RM/MatchSetup policy resolution & local lock-in snapshot.
+			const EffectiveHandicapPolicy offPol{ 0u, 0u };
+			const EffectiveHandicapPolicy roomPol = ResolveS4cpHandicapPolicy(offPol, 2u, 300u);
+			CHECK(roomPol.handicapMode == 2u && roomPol.maxHandicapPct == 300u,
+				"#322: ResolveS4cpHandicapPolicy prefers authoritative S4RM hc=2:300 over stale local 0%");
+			CHECK(ResolveS4cpLockedHandicapIdx(roomPol, true, 11u, 0u) == 11u,
+				"#322: Live CSS handicapIdx=11 (200%) is captured on S4CP lock-in");
+			CHECK(ResolveS4cpLockedHandicapIdx(roomPol, true, 12u, 0u) == 12u,
+				"#322: Live CSS handicapIdx=12 (300%) is captured without clipping");
+			CHECK(ResolveS4cpLockedHandicapIdx(roomPol, true, 25u, 0u) == 12u,
+				"#322: Out-of-table raw handicapIdx clamps safely to retail maxIdx=12");
+			CHECK(ResolveS4cpLockedHandicapIdx(roomPol, false, 0u, 7u) == 7u,
+				"#322: Non-live CSS falls back to remembered Room handicapIdx");
+			CHECK(ResolveS4cpLockedHandicapIdx(offPol, true, 11u, 11u) == 0u,
+				"#322: Disabled handicap policy forces 0% on S4CP lock-in");
+
+			// S4HC grace-wait predicate.
+			CHECK(ShouldWaitForS4cpPeerHandicap(true, true, false, 0u),
+				"#322: Waits for locked peer S4HC when handicap is active");
+			CHECK(ShouldWaitForS4cpPeerHandicap(true, true, false, kS4cpPeerHandicapGraceMs - 1u),
+				"#322: Continues waiting right up to grace deadline");
+			CHECK(!ShouldWaitForS4cpPeerHandicap(true, true, false, kS4cpPeerHandicapGraceMs),
+				"#322: Releases cleanly at grace timeout for legacy peer compatibility");
+			CHECK(!ShouldWaitForS4cpPeerHandicap(true, true, true, 0u),
+				"#322: Releases immediately with 0ms wait once locked S4HC arrives");
+			CHECK(!ShouldWaitForS4cpPeerHandicap(false, true, false, 0u),
+				"#322: Never waits when handicap is disabled");
+		}
+
+		// 5. Bug #323: Latte GPU cache invalidation synchronous wait predicate & RestoreBaseSnapshot wiring.
+		{
+			CHECK(LatteAsyncCommands_shouldContinueGpuCacheInvalidateWait(0u, 1u, true, 0u, 2000u),
+				"#323: Waits while Latte thread is active and completedGen < targetGen");
+			CHECK(!LatteAsyncCommands_shouldContinueGpuCacheInvalidateWait(1u, 1u, true, 5u, 2000u),
+				"#323: Completes immediately once Latte thread advances completedGen == targetGen");
+			CHECK(!LatteAsyncCommands_shouldContinueGpuCacheInvalidateWait(2u, 1u, true, 5u, 2000u),
+				"#323: Completes immediately if completedGen > targetGen");
+			CHECK(!LatteAsyncCommands_shouldContinueGpuCacheInvalidateWait(0u, 1u, false, 0u, 2000u),
+				"#323: Exits immediately without hanging when Latte GPU thread is inactive (headless/shutdown)");
+			CHECK(!LatteAsyncCommands_shouldContinueGpuCacheInvalidateWait(0u, 1u, true, 2000u, 2000u),
+				"#323: Exits cleanly at timeout bound");
+
+			std::error_code rbEc;
+			std::filesystem::path rbRepoRoot;
+			for (const auto& cand : {
+			         std::filesystem::path(__FILE__).parent_path().parent_path(),
+			         std::filesystem::current_path(rbEc),
+			         std::filesystem::current_path(rbEc).parent_path(),
+			         std::filesystem::current_path(rbEc).parent_path().parent_path() })
+			{
+				if (!cand.empty() &&
+				    std::filesystem::exists(cand / "src" / "Cafe" / "Rollback" / "Rollback.cpp", rbEc))
+				{
+					rbRepoRoot = cand;
+					break;
+				}
+			}
+			std::ifstream rbIn(rbRepoRoot / "src" / "Cafe" / "Rollback" / "Rollback.cpp");
+			std::string rbSrc((std::istreambuf_iterator<char>(rbIn)), std::istreambuf_iterator<char>());
+			const size_t restorePos = rbSrc.find("g_baseRam.Restore(memory_base");
+			const size_t invPos = rbSrc.find("LatteAsyncCommands_invalidateGpuCachesSync");
+			CHECK(!rbRepoRoot.empty() && restorePos != std::string::npos &&
+			      invPos != std::string::npos && invPos > restorePos,
+				"#323: Rollback::RestoreBaseSnapshot invokes LatteAsyncCommands_invalidateGpuCachesSync after g_baseRam.Restore");
+		}
+	}
 } // namespace
 
 int main()
@@ -2975,12 +3208,13 @@ int main()
 	TestSuite19_V0320CharPickTimerLockstepAndHoldZBarFill();
 	TestSuite20_V0321NativeCssParityStarsAnnouncerAndRoomToast();
 	TestSuite21_V0321P0StartupAndOpenBugs();
+	TestSuite22_Bugs320To323StructuralFixes();
 
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "zerobleed_and_4xm_regression_test FAILED (%d failures)\n", g_failures);
 		return 1;
 	}
-	std::printf("zerobleed_and_4xm_regression_test PASSED (21/21 suites)\n");
+	std::printf("zerobleed_and_4xm_regression_test PASSED (22/22 suites)\n");
 	return 0;
 }

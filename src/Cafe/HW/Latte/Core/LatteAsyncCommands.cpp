@@ -1,8 +1,15 @@
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/HW/Latte/Core/LatteAsyncCommands.h"
+#include "Cafe/HW/Latte/Core/LatteBufferCache.h"
+#include "Cafe/HW/Latte/Renderer/Renderer.h"
+#include "Cafe/HW/Latte/Core/LatteIndices.h"
 #include "Cafe/HW/Latte/Core/LatteShader.h"
 #include "Cafe/HW/Latte/Core/LatteSurfaceCopy.h"
 #include "Cafe/HW/Latte/Core/LatteTexture.h"
+
+#include <atomic>
+#include <chrono>
+#include <thread>
 
 void LatteThread_Exit();
 
@@ -49,8 +56,11 @@ typedef struct
 #define ASYNC_CMD_FORCE_TEXTURE_READBACK		1
 #define ASYNC_CMD_DELETE_SHADER					2
 #define ASYNC_CMD_TEXTURE_COPY					3
+#define ASYNC_CMD_INVALIDATE_GPU_CACHES			4
 
 std::queue<LatteAsyncCommand_t> LatteAsyncCommandQueue;
+std::atomic<uint64_t> s_gpuCacheInvalidateQueuedGen{ 0u };
+std::atomic<uint64_t> s_gpuCacheInvalidateCompletedGen{ 0u };
 
 void LatteAsyncCommands_queueForceTextureReadback(MPTR physAddr, MPTR mipAddr, uint32 swizzle, sint32 format, sint32 width, sint32 height, sint32 depth, uint32 pitch, uint32 slice, sint32 dim, Latte::E_HWTILEMODE tilemode, sint32 aa, sint32 level)
 {
@@ -113,6 +123,42 @@ void LatteAsyncCommands_waitUntilAllProcessed()
 	}
 }
 
+bool LatteAsyncCommands_invalidateGpuCachesSync(uint32_t timeoutMs)
+{
+	if (!Latte_IsGpuThreadActive())
+		return false;
+
+	LatteAsyncCommand_t asyncCommand = {};
+	asyncCommand.type = ASYNC_CMD_INVALIDATE_GPU_CACHES;
+
+	uint64_t targetGen = 0u;
+	swl_gpuAsyncCommands.LockWrite();
+	targetGen = s_gpuCacheInvalidateQueuedGen.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+	LatteAsyncCommandQueue.push(asyncCommand);
+	swl_gpuAsyncCommands.UnlockWrite();
+
+	const auto t0 = std::chrono::steady_clock::now();
+	uint32_t spins = 0u;
+	while (true)
+	{
+		const uint64_t completedGen = s_gpuCacheInvalidateCompletedGen.load(std::memory_order_acquire);
+		const uint64_t elapsedMs = static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now() - t0).count());
+		if (!LatteAsyncCommands_shouldContinueGpuCacheInvalidateWait(
+		        completedGen, targetGen, Latte_IsGpuThreadActive(), elapsedMs, timeoutMs))
+		{
+			return completedGen >= targetGen;
+		}
+		if (++spins < 4000u)
+			_mm_pause();
+		else if (spins < 6000u)
+			std::this_thread::yield();
+		else
+			std::this_thread::sleep_for(std::chrono::microseconds(100));
+	}
+}
+
 /*
  * Called by the GPU command processor frequently
  */
@@ -121,7 +167,9 @@ void LatteAsyncCommands_checkAndExecute()
 	// quick check if queue is empty (requires no lock)
 	if (Latte_GetStopSignal())
 		LatteThread_Exit();
-	if (LatteAsyncCommandQueue.empty())
+	if (LatteAsyncCommandQueue.empty() &&
+	    s_gpuCacheInvalidateQueuedGen.load(std::memory_order_acquire) ==
+	    s_gpuCacheInvalidateCompletedGen.load(std::memory_order_acquire))
 		return;
 	swl_gpuAsyncCommands.LockWrite();
 	while (LatteAsyncCommandQueue.empty() == false)
@@ -153,6 +201,19 @@ void LatteAsyncCommands_checkAndExecute()
 		else if (asyncCommand.type == ASYNC_CMD_TEXTURE_COPY)
 		{
 			LatteSurfaceCopy_copySurfaceNew(asyncCommand.textureCopy.src, asyncCommand.textureCopy.dst, asyncCommand.textureCopy.rect);
+		}
+		else if (asyncCommand.type == ASYNC_CMD_INVALIDATE_GPU_CACHES)
+		{
+			// Drain all submitted prior-scene GPU work before tearing down cached textures,
+			// render targets, FBOs, vertex/uniform buffers, and index buffers (#323).
+			if (g_renderer)
+				g_renderer->Flush(true);
+			LatteBufferCache_processDCFlushQueue();
+			LatteBufferCache_processDeallocations();
+			LatteBufferCache_UnloadAll();
+			LatteIndices_invalidateAll();
+			LatteTC_UnloadAllTextures();
+			s_gpuCacheInvalidateCompletedGen.fetch_add(1u, std::memory_order_release);
 		}
 		else
 		{

@@ -837,8 +837,14 @@ namespace Smash4Online::Detail
 				decidedStageForm);
 			setup = g_activeSetup;
 		}
+		uint32_t activeHumanCount = 0u;
+		for (const auto& p : setup.players)
+		{
+			if (p.active && !p.isCpu)
+				++activeHumanCount;
+		}
 		if (hasHo && ShouldEnterPostStrikeBo3CharCounterpick(
-		                 setup.rankedMode, inRoomNow, ssNow.game, prevWinnerSlot, isDesyncReplay))
+		                 setup.rankedMode, inRoomNow, ssNow.game, prevWinnerSlot, isDesyncReplay, activeHumanCount))
 		{
 			const uint64_t nextSeed = ComputeBo3NextGameMatchSeed(
 				Fnv1a64(ho.matchId), ssNow.game, setup.stageId, setup.stageForm);
@@ -853,7 +859,8 @@ namespace Smash4Online::Detail
 			g_postStrikeCharPick.popSssToCss.store(true, std::memory_order_release);
 			TransitionPhase(MatchLifecyclePhase::ReturningToCss, ExitDisposition::ReturnToCssBo3Next);
 			cemuLog_log(LogType::Force,
-				"[Smash4Online] Ranked Bo3 Game {} stage={} [{}] form={} decided -> returning to CSS for winner-first character counterpick (winnerSlot={})",
+				"[Smash4Online] {} Bo3 Game {} stage={} [{}] form={} decided -> returning to CSS for winner-first character counterpick (winnerSlot={})",
+				setup.rankedMode ? "Ranked" : "Room",
 				ssNow.game, decidedStage, Smash4StageShortName(static_cast<uint8_t>(decidedStage)),
 				static_cast<unsigned>(setup.stageForm), prevWinnerSlot);
 			{

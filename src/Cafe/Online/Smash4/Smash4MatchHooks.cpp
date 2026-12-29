@@ -1831,6 +1831,7 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookState5ReturnToCss(PoyoBridge::GuestHookContext&, void*) noexcept
 	{
+		g_sceneReplaceFadeState.restoreMenuBgmOnCssPush.store(false, std::memory_order_release);
 		g_meleeIntroAbortGate.Reset();
 		g_inMeleeScene.store(false, std::memory_order_release);
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -1979,6 +1980,7 @@ namespace Smash4Online::Detail
 			// and restore MenuCommonMgr full mode if a forced SceneReplace bypassed SystemIngameCallScene::OnExit.
 			ClearStuckFadeOutIfNeeded(ctx);
 			EnsureMenuCommonFullModeIfNeeded(ctx);
+			EnsureMenuBgmRestoredIfNeeded(ctx);
 			// Release HomeButtonMgr result-screen lock bit 0x12 ([0x102F706C]) on every return to CSS
 			// so early abort/result teardown can never leave Home/menu state locked.
 			if (g_hasHomeButtonSetLock && memory_isAddressRangeAccessible(kVaHomeButtonMgrPtr, 4u))
@@ -2620,6 +2622,10 @@ namespace Smash4Online
 			g_hasMenuCommonSwitchMode = true;
 		if (PoyoBridge::VerifyGuestSig4(kVaMenuCommonLoadSync, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x90010014u }))
 			g_hasMenuCommonLoadSync = true;
+		if (PoyoBridge::VerifyGuestSig4(kVaSoundMgrSetMenuBgmFlag, { 0x80630000u, 0x4BFFFFF4u, 0x81830000u, 0x886C02F4u }))
+			g_hasSoundMgrSetMenuBgmFlag = true;
+		if (PoyoBridge::VerifyGuestSig4(kVaSoundMgrPlayBgmGroup, { 0x80630000u, 0x4BFFF080u, 0x38000009u, 0x3D601016u }))
+			g_hasSoundMgrPlayBgmGroup = true;
 		// Layer C: Runtime MSBT override + Online menu button hooks (verified above)
 		if (PoyoBridge::VerifyGuestSig4(0x0337A100u, { 0x7C0802A6u, 0x9421FFE8u, 0xBF810008u, 0x7C7C1B78u }))
 			PoyoBridge::RegisterGuestHook(0x0337A100u, &HookMsbtGetTextByLabel, nullptr, true);
