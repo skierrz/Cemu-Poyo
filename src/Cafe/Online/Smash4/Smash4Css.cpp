@@ -20,7 +20,7 @@ namespace Smash4Online::Detail
 
 	void WriteCssMiiSpecialsToGuestSlot(uint32_t cssSlotIdx, const std::array<uint8_t, 4>& specials) noexcept
 	{
-		if (cssSlotIdx >= 8u || Rollback::IsActive() || Rollback::IsResimulating())
+		if (cssSlotIdx >= 8u || Rollback::IsSessionRunning() || Rollback::IsResimulating())
 			return;
 		const uint32_t va = kVaCssSelectionBlock + cssSlotIdx * kCssSlotStride + 0x18u + 0x0Cu;
 		if (!IsGuestWritable(va, 4u))
@@ -174,7 +174,7 @@ namespace Smash4Online::Detail
 		{
 			if (!localCoinPlaced || locked || !IsMiiUiFighter(localLiveFid) ||
 			    localSlot < 0 || localSlot >= 8 ||
-			    Rollback::IsActive() || Rollback::IsResimulating())
+			    Rollback::IsSessionRunning() || Rollback::IsResimulating())
 			{
 				return false;
 			}
@@ -292,7 +292,7 @@ namespace Smash4Online::Detail
 				promptNow,
 				g_quickChatOpen.load(std::memory_order_acquire),
 				HasActiveLocalCssSubWidget(),
-				Rollback::IsActive(),
+				Rollback::IsSessionRunning(),
 				Rollback::IsResimulating());
 			if (!canProcess || localSlotIdx < 0 || localSlotIdx >= 8)
 				return;
@@ -5923,7 +5923,7 @@ namespace Smash4Online
 		// reads/writes and zero blocking disk I/O); drained on the 60 Hz PPC CSS thread.
 		if (slotIdx >= 4u || delta == 0 || !g_enabled.load(std::memory_order_relaxed))
 			return false;
-		if (Rollback::IsActive() || Rollback::IsResimulating())
+		if (Rollback::IsSessionRunning() || Rollback::IsResimulating())
 			return false;
 		if (g_bootJoinCurtainActive.load(std::memory_order_acquire) ||
 		    g_quickChatOpen.load(std::memory_order_acquire))

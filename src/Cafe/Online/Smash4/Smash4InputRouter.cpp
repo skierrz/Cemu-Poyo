@@ -2215,6 +2215,7 @@ namespace Smash4Online
 				}
 
 				bool consumedHoldZ = false;
+				bool injectedShortZ = false;
 				if (inRoom)
 				{
 					const uint32_t zSrcIdx = std::min<uint32_t>(static_cast<uint32_t>(src), 2u);
@@ -2370,7 +2371,7 @@ namespace Smash4Online
 							if (zRes.injectTrigZr)
 								trig |= shortZBtn;
 							release &= ~shortZBtn;
-							consumedQuickChat = true; // mark modified so synthetic short-Z tap writes back
+							injectedShortZ = true; // mark modified so synthetic short-Z tap writes back
 						}
 					}
 					else if (zRes.injectReleaseZr)
@@ -2386,7 +2387,7 @@ namespace Smash4Online
 							hold &= ~shortZBtn;
 							trig &= ~shortZBtn;
 							release |= shortZBtn;
-							consumedQuickChat = true;
+							injectedShortZ = true;
 						}
 					}
 					if (newFrame)
@@ -2426,7 +2427,7 @@ namespace Smash4Online
 						prompt,
 						snap.quickChatOpen,
 						/*subWidgetOpen=*/false, // already early-returned at Priority 5 entry
-						Rollback::IsActive(),
+						Rollback::IsSessionRunning(),
 						Rollback::IsResimulating());
 					if (canHandleMiiDpad)
 					{
@@ -2446,7 +2447,7 @@ namespace Smash4Online
 					}
 				}
 
-				bool modified = consumedQuickChat || consumedMiiDpad;
+				bool modified = consumedQuickChat || injectedShortZ || consumedMiiDpad;
 				if (consumedHoldZ)
 				{
 					hold &= ~kBtnZR;
