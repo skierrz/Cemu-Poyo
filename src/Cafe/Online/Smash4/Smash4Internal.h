@@ -402,6 +402,7 @@ namespace Smash4Online::Detail
 	extern PendingOnlineMenuTransitionState g_onlineMenuTransitionState;
 	extern std::atomic<SssSceneLifecycle> g_sssLifecycle;
 	extern bool g_hasReplaceSceneIfNamed;
+	extern bool g_hasResetAndReplaceScene;
 	extern bool g_hasScenePush;
 	extern bool g_hasStateQueueClear;
 	extern bool g_hasStateQueuePush;
@@ -857,6 +858,19 @@ namespace Smash4Online::Detail
 	extern uint8_t g_lastLauncherCreateSeq;
 	extern uint8_t g_lastLauncherDirectSeq;
 	extern bool g_launcherSeqInitialized;
+	struct BootCurtainArmedIpcSig
+	{
+		uint8_t joinSeq = 0;
+		uint8_t createSeq = 0;
+		uint8_t directSeq = 0;
+		bool valid = false;
+
+		constexpr bool Matches(uint8_t j, uint8_t c, uint8_t d) const noexcept
+		{
+			return valid && joinSeq == j && createSeq == c && directSeq == d;
+		}
+	};
+	extern BootCurtainArmedIpcSig g_lastBootCurtainArmedIpcSig;
 	extern uint32_t g_stageSelectCtorHits;
 	extern uint32_t g_friendListCtorHits;
 	extern uint32_t g_disabledBtnBlockHits;

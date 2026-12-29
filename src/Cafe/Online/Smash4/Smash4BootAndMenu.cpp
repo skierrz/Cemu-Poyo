@@ -488,12 +488,14 @@ namespace Smash4Online::Detail
 		uint32_t mgr = 0;
 		std::string curScene;
 		bool onCssLive = false;
+		bool onlineCssSession = false;
 		uint32_t cssF = 0u;
 		{
 			std::lock_guard lk(g_mtx);
 			mgr = g_sceneMgrThis;
 			curScene = g_currentScene;
 			onCssLive = g_onCssLive;
+			onlineCssSession = g_onlineCssSession;
 			cssF = g_cssUpdateFrame;
 		}
 		// Let MenuButtonSequenceScene::update handle MenuButtonSequenceScene -> CSS natively (zero orange banner!).
@@ -540,8 +542,24 @@ namespace Smash4Online::Detail
 
 		const uint32_t sceneReqVa = VaSceneReqScratch();
 		const bool acc = sceneReqVa != 0u && memory_isAddressRangeAccessible(sceneReqVa, 72);
-		cemuLog_log(LogType::Force, "[Smash4OnlineUI] SceneReplace: mgr=0x{:08x} curScene='{}' hasSetName={} acc={} nextSceneVa=0x{:08x}",
-			mgr, curScene, g_hasSceneReqSetName ? 1 : 0, acc ? 1 : 0, nextSceneVa);
+		bool hasStackedParentScenes = false;
+		bool currentSceneExiting = true;
+		if (mgr >= 0x01000000u && memory_isAddressRangeAccessible(mgr, 0x48u))
+		{
+			const uint32_t stackBegin = ReadBE32(mgr + 0x38u);
+			const uint32_t stackEnd = ReadBE32(mgr + 0x3Cu);
+			hasStackedParentScenes = (stackBegin != 0u && stackEnd > stackBegin);
+			const uint32_t curSceneObj = ReadBE32(mgr + 0x44u);
+			if (curSceneObj >= 0x10000000u && memory_isAddressRangeAccessible(curSceneObj + 0x51u, 1u))
+				currentSceneExiting = (ReadU8(curSceneObj + 0x51u) != 0u);
+		}
+		const bool useResetAndReplace = ShouldUseResetAndReplaceScene(
+			curScene, nextSceneVa, g_hasResetAndReplaceScene,
+			hasStackedParentScenes, currentSceneExiting);
+		cemuLog_log(LogType::Force,
+			"[Smash4OnlineUI] SceneReplace: mgr=0x{:08x} curScene='{}' hasSetName={} acc={} nextSceneVa=0x{:08x} stacked={} resetAndReplace={}",
+			mgr, curScene, g_hasSceneReqSetName ? 1 : 0, acc ? 1 : 0, nextSceneVa,
+			hasStackedParentScenes ? 1 : 0, useResetAndReplace ? 1 : 0);
 		if (mgr >= 0x01000000u && g_hasSceneReqSetName && acc)
 		{
 			const bool leavingMeleeToCssOrMenu = ShouldCleanupBattlePopupOnSceneReplace(
@@ -550,14 +568,20 @@ namespace Smash4Online::Detail
 			{
 				ClearActiveBattlePauseAndPopupIfNeeded(ctx);
 			}
-			if (nextSceneVa == kVaMenuSequenceSceneName)
+			if (nextSceneVa == kVaMenuSequenceSceneName || useResetAndReplace)
 				EnsureMenuCommonFullModeIfNeeded(ctx);
+			if (onlineCssSession && nextSceneVa == kVaMeleeLocalSeqSceneName)
+				WriteBE32(kVaGlobalModeId, 0x01u);
 			uint8_t* reqPtr = memory_getPointerFromVirtualOffset(sceneReqVa);
 			std::memset(reqPtr, 0, 72);
 			const uint32_t savedR3 = ctx.gpr[3];
 			const uint32_t savedR4 = ctx.gpr[4];
 			PoyoBridge::CallGuest(ctx, kVaSceneRequestSetName, sceneReqVa, nextSceneVa);
-			PoyoBridge::CallGuest(ctx, kVaSceneManagerReplaceScene, mgr, sceneReqVa);
+			PoyoBridge::CallGuest(
+				ctx,
+				useResetAndReplace ? kVaSceneManagerResetAndReplaceScene : kVaSceneManagerReplaceScene,
+				mgr,
+				sceneReqVa);
 			if (g_hasMenuTearDown && curScene == "MenuButtonSequenceScene")
 				PoyoBridge::CallGuest(ctx, kVaMenuTearDown);
 			ClearStuckFadeOutIfNeeded(ctx);

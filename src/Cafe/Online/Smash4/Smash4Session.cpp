@@ -4722,32 +4722,46 @@ namespace Smash4Online
 				}
 			}
 
-			// Wait until MenuButtonSequenceScene or a settled CSS (cssUpdateFrame >= 25) is live before triggering
-			// launcher room/queue hand-off so we NEVER replace MeleeLocalSequenceScene / CharacterSelectNormalScene mid-load!
+			// Wait until MenuButtonSequenceScene, a settled Online CSS (cssUpdateFrame >= 25),
+			// or a settled offline CSS / Stage Select / Options / Rules scene is live before
+			// consuming launcher room/queue handoffs - never replace transition or gameplay scenes (#346).
 			uint32_t liveCssFrames = 0u;
 			bool cssEntryTransitionGuarded = false;
+			bool onlineCssSessionFlag = false;
+			bool hasSceneMgrNow = false;
+			const bool pendingMenuSeqToCssNow = g_pendingMenuSeqToCss.load(std::memory_order_acquire);
+			const bool pendingMenuViewExitNow = g_pendingMenuViewExit.load(std::memory_order_acquire);
+			const bool inMeleeSceneNow = g_inMeleeScene.load(std::memory_order_acquire);
+			const bool inOnlineStageStrikeNow = g_inOnlineStageStrike.load(std::memory_order_acquire);
 			{
 				std::lock_guard lk(g_mtx);
 				liveCssFrames = g_cssUpdateFrame;
 				cssExitingFlag = g_cssExitingToMenu;
 				onCssLiveFlag = g_onCssLive;
+				onlineCssSessionFlag = g_onlineCssSession;
+				hasSceneMgrNow = (g_sceneMgrThis >= 0x01000000u);
 				cssEntryTransitionGuarded = IsOnlineCssEntryTransitionGuarded(
 					g_cssEntryLifecycle,
 					Rollback::GetBootSwapCount(),
 					g_pendingReplaceSceneNameVa.load(std::memory_order_acquire) != 0u,
-					g_pendingMenuSeqToCss.load(std::memory_order_acquire),
-					g_pendingMenuViewExit.load(std::memory_order_acquire));
+					pendingMenuSeqToCssNow,
+					pendingMenuViewExitNow);
 			}
-			const bool cssSettled = IsCssSettledForLauncherHandoff(curScene, onCssLiveFlag, cssExitingFlag, liveCssFrames);
-			const bool menuSettled =
-				(g_sceneMgrThis >= 0x01000000u &&
-				 curScene == "MenuButtonSequenceScene" &&
-				 !g_pendingMenuSeqToCss.load(std::memory_order_acquire) &&
-				 !g_pendingMenuViewExit.load(std::memory_order_acquire));
-			const bool fgReadyForLauncherTransition =
-				!cssEntryTransitionGuarded &&
-				(curScene != "MeleeLocalSequenceScene") &&
-				(menuSettled || cssSettled || (!IsForGloryMode() && onCss && liveCssFrames >= 25u));
+			const bool fgReadyForLauncherTransition = IsSceneReadyForLauncherTransition(
+				curScene,
+				hasSceneMgrNow,
+				IsForGloryMode(),
+				onlineCssSessionFlag,
+				onCssLiveFlag,
+				cssExitingFlag,
+				liveCssFrames,
+				cssEntryTransitionGuarded,
+				pendingMenuSeqToCssNow,
+				pendingMenuViewExitNow,
+				inMeleeSceneNow,
+				inPractice,
+				inOnlineStageStrikeNow,
+				inNativeRules);
 			if (!g_launcherSeqInitialized)
 			{
 				g_launcherSeqInitialized = true;
@@ -4765,16 +4779,32 @@ namespace Smash4Online
 					g_lastLauncherDirectSeq = room.launcherDirectSeq;
 				}
 			}
-			// Arm muted dark transition curtain immediately during cold-boot join-room.json
-			// progression (Title -> MenuSequence -> MenuButtonSequence -> MeleeLocalSequence -> CSS)
-			// so rapid menu-zoom transitions are smoothly masked until Online CSS settles.
+			// Arm muted dark transition curtain ONLY during genuine cold-boot progression
+			// (Boot/Title -> MenuSequence -> MenuButtonSequence -> MeleeLocalSequence -> CSS)
+			// or when fgReadyForLauncherTransition is ready to consume the IPC. Never arm over
+			// active gameplay and never re-arm the same unconsumed IPC after a 12s timeout (#346).
 			const bool pendingLauncherBootIpc =
 				(room.launcherJoinSeq != g_lastLauncherJoinSeq) ||
 				(room.launcherCreateSeq != g_lastLauncherCreateSeq) ||
 				(room.launcherDirectSeq != g_lastLauncherDirectSeq);
-			if (IsForGloryMode() && pendingLauncherBootIpc && !onCss &&
-			    !g_bootJoinCurtainActive.load(std::memory_order_acquire) &&
-			    !g_inMeleeScene.load(std::memory_order_acquire))
+			if (!pendingLauncherBootIpc)
+				g_lastBootCurtainArmedIpcSig.valid = false;
+			const bool canAcceptLauncherIpcNow =
+				CanAcceptLauncherIpc(GetMatchLifecyclePhase(), inMeleeSceneNow);
+			const bool onOnlineCssNow = onCss && onlineCssSessionFlag;
+			const bool alreadyArmedCurtainForIpc = g_lastBootCurtainArmedIpcSig.Matches(
+				room.launcherJoinSeq, room.launcherCreateSeq, room.launcherDirectSeq);
+			if (ShouldArmBootJoinCurtainForPendingIpc(
+			        IsForGloryMode(),
+			        pendingLauncherBootIpc,
+			        onOnlineCssNow,
+			        g_bootJoinCurtainActive.load(std::memory_order_acquire),
+			        inMeleeSceneNow,
+			        inPractice,
+			        canAcceptLauncherIpcNow,
+			        fgReadyForLauncherTransition,
+			        curScene,
+			        alreadyArmedCurtainForIpc))
 			{
 				const char* lbl = "Entering Online CSS...";
 				if (room.launcherJoinSeq != g_lastLauncherJoinSeq)
@@ -4789,11 +4819,14 @@ namespace Smash4Online
 					else if (qCode == 3u) lbl = "Entering 2v2 CSS...";
 					else lbl = "Entering Direct CSS...";
 				}
+				g_lastBootCurtainArmedIpcSig = {
+					room.launcherJoinSeq, room.launcherCreateSeq, room.launcherDirectSeq, true
+				};
 				ArmBootJoinCurtain(lbl);
 			}
 			if (g_bootJoinCurtainActive.load(std::memory_order_acquire))
 			{
-				if (g_inMeleeScene.load(std::memory_order_acquire) || curState == State::StageStriking)
+				if (inMeleeSceneNow || curState == State::StageStriking)
 				{
 					ClearBootJoinCurtain();
 				}
@@ -4804,8 +4837,7 @@ namespace Smash4Online
 					BeginBootJoinCurtainFadeOut();
 				}
 			}
-			if (fgReadyForLauncherTransition &&
-			    CanAcceptLauncherIpc(GetMatchLifecyclePhase(), g_inMeleeScene.load(std::memory_order_acquire)))
+			if (fgReadyForLauncherTransition && canAcceptLauncherIpcNow)
 			{
 				if (room.launcherJoinSeq != g_lastLauncherJoinSeq || room.launcherCreateSeq != g_lastLauncherCreateSeq)
 				{
@@ -4908,7 +4940,7 @@ namespace Smash4Online
 						{
 							std::lock_guard lk(g_mtx);
 							needCssRebuild = ShouldRebuildCssForLauncherQueueHandoff(
-								onCss, g_inRoomSessionMode, g_cssBuiltForRoom);
+								onCss, g_inRoomSessionMode, g_cssBuiltForRoom, g_onlineCssSession);
 							hadActiveSession = g_hasActiveHandover || g_hasPendingNetHandover ||
 								g_pairedRematchState != PairedRematchState::Idle ||
 								g_charPickActive || g_directPeerConnected;
@@ -5043,17 +5075,26 @@ namespace Smash4Online
 						if (StartMatchmaking(lmode, lcode))
 						{
 							ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(true);
+							bool needAutoQueueCssRebuild = false;
 							{
 								std::lock_guard lk(g_mtx);
+								needAutoQueueCssRebuild = ShouldRebuildCssForLauncherQueueHandoff(
+									onCss, g_inRoomSessionMode, g_cssBuiltForRoom, g_onlineCssSession);
 								g_onlineCssSession = true;
 								g_cssAutoJoinedThisEntry = false;
 								g_inRoomSessionMode = false;
 								g_inTwosPartyMode = false;
 								g_codePrompt = CodePromptKind::None;
+								if (needAutoQueueCssRebuild)
+								{
+									g_onCssLive = false;
+									g_cssUpdateFrame = 0;
+									g_cssSceneThis = 0u;
+								}
 							}
 							SaveOfflineRulesIfNeeded();
 							WriteBE32(kVaGlobalModeId, 0x01u);
-							if (!onCss)
+							if (needAutoQueueCssRebuild)
 							{
 								ArmPendingOnlineCssReplace(kVaMeleeLocalSeqSceneName);
 							}
@@ -5062,8 +5103,8 @@ namespace Smash4Online
 								ApplyOnlineCssRulesAndAutoJoin(false);
 								g_cssNativeRulesDirty.store(true, std::memory_order_release);
 							}
-							cemuLog_log(LogType::Force, "[Smash4OnlineUI] Explicit harness autoQueue opt-in (mode={}) -> starting matchmaking",
-								static_cast<int>(lmode));
+							cemuLog_log(LogType::Force, "[Smash4OnlineUI] Explicit harness autoQueue opt-in (mode={}) -> starting matchmaking (rebuild={})",
+								static_cast<int>(lmode), needAutoQueueCssRebuild ? 1 : 0);
 						}
 						curState = GetState();
 					}
@@ -7188,6 +7229,7 @@ namespace Smash4Online
 		g_lastLauncherJoinSeq = 0u;
 		g_lastLauncherCreateSeq = 0u;
 		g_lastLauncherDirectSeq = 0u;
+		g_lastBootCurtainArmedIpcSig = {};
 		ClearBootJoinCurtain();
 		if (g_coreInited.exchange(false, std::memory_order_acq_rel))
 		{

@@ -1688,14 +1688,53 @@ namespace Smash4Online
 	}
 
 	// Returns true when a forced SceneReplace exits an in-match scene (MeleeScene/PracticeScene)
-	// directly to MeleeLocalSequenceScene, bypassing MeleeLocalSequenceScene::State5_ReturnToCSS
-	// (0x02177420..0x0217743C) so CSS menu BGM must be explicitly restored on PushCSS (#321).
+	// or stacked offline Training/Stage/Sound scene directly to MeleeLocalSequenceScene,
+	// bypassing State5_ReturnToCSS (0x02177420..0x0217743C) so CSS menu BGM is restored on PushCSS (#321, #346).
 	inline bool ShouldArmMenuBgmRestoreOnSceneReplace(
 		std::string_view curScene,
 		uint32_t nextSceneVa) noexcept
 	{
-		return (curScene == "MeleeScene" || curScene == "PracticeScene") &&
-		       SanitizePendingSceneReplaceTargetVa(nextSceneVa) == kVaMeleeLocalSeqSceneNameConst;
+		if (SanitizePendingSceneReplaceTargetVa(nextSceneVa) != kVaMeleeLocalSeqSceneNameConst)
+			return false;
+		return curScene == "MeleeScene" ||
+		       curScene == "PracticeScene" ||
+		       curScene == "CharacterSelectTrainingScene" ||
+		       curScene == "SingleTrainingSeqCtrlScene" ||
+		       curScene == "StageSelectScene" ||
+		       curScene == "OptionSoundScene";
+	}
+
+	inline constexpr bool IsRootSequenceSceneReplaceTargetVa(uint32_t nextSceneVa) noexcept
+	{
+		const uint32_t sanitized = SanitizePendingSceneReplaceTargetVa(nextSceneVa);
+		return sanitized == kVaMeleeLocalSeqSceneNameConst ||
+		       sanitized == kVaMenuSequenceSceneNameConst;
+	}
+
+	// Retail SceneManager::resetAndReplaceScene (0x033BA394) unwinds stacked parent scenes
+	// in [mgr+0x38 .. mgr+0x3C) in LIFO order (v+0x3C cleanup + v+0x44 finalize + destroy)
+	// before spawning a clean root sequence scene (MeleeLocalSequenceScene / MenuSequenceScene).
+	// Falls back to replaceScene if mgr+0x44->isExiting != 0 (0x033BA3B4 no-ops when exiting),
+	// or for MenuButtonSequenceScene / active MeleeScene / PracticeScene abort paths (#346).
+	inline bool ShouldUseResetAndReplaceScene(
+		std::string_view curScene,
+		uint32_t nextSceneVa,
+		bool hasResetAndReplaceScene,
+		bool hasStackedParentScenes,
+		bool currentSceneExiting) noexcept
+	{
+		if (!hasResetAndReplaceScene || currentSceneExiting)
+			return false;
+		if (!IsRootSequenceSceneReplaceTargetVa(nextSceneVa))
+			return false;
+		if (curScene == "MenuButtonSequenceScene" ||
+		    curScene == "MeleeScene" ||
+		    curScene == "PracticeScene")
+			return false;
+		if (hasStackedParentScenes)
+			return true;
+		return curScene == "CharacterSelectTrainingScene" ||
+		       curScene == "SingleTrainingSeqCtrlScene";
 	}
 	State GetState();
 	MatchLifecyclePhase GetMatchLifecyclePhase() noexcept;
@@ -5455,6 +5494,36 @@ namespace Smash4Online
 		return true;
 	}
 
+	// Computes the next g_inMeleeScene state across SceneManager::replaceScene,
+	// replaceSceneIfNamed (0x033B9DD4), pushScene (0x033BA034), and resetAndReplaceScene (0x033BA394).
+	// - Entering offline MeleeScene / TrainingScene / MeleeTrainingScene sets true immediately so
+	//   Training gameplay (0x02C8FDD8 replaceIfNamed("MeleeScene") + 0x02C8FE14 pushScene("SystemIngameCallScene"))
+	//   is never mistaken for an idle menu/CSS before BattleScene::OnSimStart (#346).
+	// - Pushing SystemIngameCallScene preserves the current g_inMeleeScene flag.
+	// - Online State::LaunchingMatch defers setting true until HookOnSimStart so launch curtains stay intact.
+	inline constexpr bool ResolveInMeleeSceneOnSceneChange(
+		std::string_view targetScene,
+		bool currentInMeleeScene,
+		State curState,
+		bool inPracticeQueue) noexcept
+	{
+		if (inPracticeQueue)
+			return false;
+		if (targetScene == "SystemIngameCallScene")
+			return currentInMeleeScene;
+		if (targetScene == "MeleeScene" ||
+		    targetScene == "TrainingScene" ||
+		    targetScene == "MeleeTrainingScene")
+		{
+			if (curState == State::LaunchingMatch)
+				return currentInMeleeScene;
+			return true;
+		}
+		if (curState == State::InMatchRollback)
+			return currentInMeleeScene;
+		return false;
+	}
+
 	// Input router guard: block CSS/menu routing while returning from a match, pending match exit,
 	// or inside a real MeleeScene outside active rollback - NEVER block PracticeScene waiting room!
 	inline constexpr bool ShouldBlockCanonicalInputForMeleeScene(
@@ -5484,6 +5553,82 @@ namespace Smash4Online
 		       onCssLiveFlag &&
 		       !cssExitingToMenu &&
 		       liveCssFrames >= 25u;
+	}
+
+	// Pure readiness gate for consuming a launcher room/queue handoff IPC (#346).
+	// Permits MenuButtonSequenceScene, settled Online CSS, and settled offline CSS /
+	// Stage Select / Options / Controls / offline Rules scenes, while strictly excluding
+	// boot/title scenes, in-flight sequence/controller transitions, and active gameplay scenes.
+	inline bool IsSceneReadyForLauncherTransition(
+		std::string_view curScene,
+		bool hasSceneMgr,
+		bool isForGloryMode,
+		bool onlineCssSession,
+		bool onCssLiveFlag,
+		bool cssExitingToMenu,
+		uint32_t liveCssFrames,
+		bool cssEntryTransitionGuarded,
+		bool pendingMenuSeqToCss,
+		bool pendingMenuViewExit,
+		bool inMeleeScene,
+		bool inPracticeQueue,
+		bool inOnlineStageStrike,
+		bool inNativeRuleFlow) noexcept
+	{
+		if (!hasSceneMgr || cssEntryTransitionGuarded || inMeleeScene || inPracticeQueue || curScene.empty())
+			return false;
+
+		if (curScene == "MeleeScene" ||
+		    curScene == "PracticeScene" ||
+		    curScene == "TestPracticeScene" ||
+		    curScene == "SystemIngameCallScene" ||
+		    curScene == "TrainingScene" ||
+		    curScene == "MeleeTrainingScene" ||
+		    curScene == "SingleKumiteReplayScene" ||
+		    curScene == "OptionViewButtonTryScene")
+			return false;
+
+		if (curScene == "MeleeLocalSequenceScene" ||
+		    curScene == "MenuSequenceScene" ||
+		    curScene == "SingleTrainingSeqCtrlScene" ||
+		    curScene == "OptionSequenceScene" ||
+		    curScene == "SystemBootSequenceScene" ||
+		    curScene == "BootSequenceScene" ||
+		    curScene == "TitleSequenceScene" ||
+		    curScene.starts_with("Boot") ||
+		    curScene.starts_with("Title") ||
+		    curScene.ends_with("SeqCtrlScene"))
+			return false;
+
+		if (curScene == "MenuButtonSequenceScene")
+			return !pendingMenuSeqToCss && !pendingMenuViewExit;
+
+		if (curScene == "CharacterSelectNormalScene")
+		{
+			if (onlineCssSession)
+				return IsCssSettledForLauncherHandoff(curScene, onCssLiveFlag, cssExitingToMenu, liveCssFrames);
+			if (!isForGloryMode && !cssExitingToMenu && liveCssFrames >= 25u)
+				return true;
+			return !inNativeRuleFlow;
+		}
+
+		if (curScene == "CharacterSelectTrainingScene" ||
+		    curScene == "CharacterSelect8PlayerScene" ||
+		    curScene == "CharacterSelectMelee8Scene" ||
+		    curScene == "CharacterSelectSpecialScene" ||
+		    curScene.starts_with("CharacterSelect"))
+			return true;
+
+		if (curScene == "StageSelectScene")
+			return !inOnlineStageStrike;
+
+		if (curScene.starts_with("OptionView") || curScene == "OptionSoundScene")
+			return true;
+
+		if (curScene.starts_with("RuleView"))
+			return !inNativeRuleFlow;
+
+		return false;
 	}
 
 	// If an in-place (rebuild=0) launcher queue handoff arrived during Go Back (Hold) exit animation
@@ -5851,6 +5996,48 @@ namespace Smash4Online
 			return 0.0f;
 		const float t = static_cast<float>(elapsedFadeMs) / static_cast<float>(kBootJoinCurtainFadeMs);
 		return std::clamp(1.0f - t, 0.0f, 1.0f);
+	}
+
+	// True only during genuine cold-boot progression toward menus/CSS where rapid
+	// boot/title/menu-zoom scenes should be masked by the launcher boot-join curtain (#346).
+	inline bool IsGenuineBootProgressionSceneForCurtain(std::string_view curScene) noexcept
+	{
+		if (curScene.empty())
+			return true;
+		if (curScene == "TitleSequenceScene" ||
+		    curScene == "MenuSequenceScene" ||
+		    curScene == "MenuButtonSequenceScene" ||
+		    curScene == "MeleeLocalSequenceScene" ||
+		    curScene == "SystemBootSequenceScene" ||
+		    curScene == "BootSequenceScene")
+			return true;
+		return curScene.starts_with("Boot") || curScene.starts_with("Title");
+	}
+
+	// Arms the dark BootJoinCurtain from a pending launcher IPC ONLY during genuine boot
+	// progression OR when the current scene is actually ready to consume the IPC, and NEVER
+	// re-arms for the same unconsumed IPC sequence after a 12s timeout/clear (#346).
+	inline bool ShouldArmBootJoinCurtainForPendingIpc(
+		bool isForGloryMode,
+		bool pendingLauncherBootIpc,
+		bool onOnlineCss,
+		bool curtainAlreadyActive,
+		bool inMeleeScene,
+		bool inPracticeQueue,
+		bool canAcceptLauncherIpc,
+		bool readyForLauncherTransition,
+		std::string_view curScene,
+		bool alreadyArmedForThisIpcSeq) noexcept
+	{
+		if (!isForGloryMode || !pendingLauncherBootIpc || onOnlineCss || curtainAlreadyActive)
+			return false;
+		if (inMeleeScene || inPracticeQueue || !canAcceptLauncherIpc)
+			return false;
+		if (alreadyArmedForThisIpcSeq)
+			return false;
+		if (readyForLauncherTransition)
+			return true;
+		return IsGenuineBootProgressionSceneForCurtain(curScene);
 	}
 
 	// S4SS 64-byte StageStrikePacket::flags bit definitions (version 2 backward-compatible)
@@ -8465,13 +8652,15 @@ namespace Smash4Online
 	// Non-Room online queues (Unranked 1v1, Ranked 1v1, Direct 1v1, Doubles 2v2) all share
 	// the exact same native type_3 2-panel CSS layout (!inRoom && !cssBuiltForRoom) and
 	// live-sync Teams/FFA rules inside HookCssUpdate without rebuilding MeleeLocalSequenceScene.
-	// Only rebuild CSS when not yet on CSS or when leaving a 4-panel Room CSS layout (#169).
+	// Rebuild CSS when not yet on Online CSS (including offline Local Smash CSS where
+	// onlineCssSession == false) or when leaving a 4-panel Room CSS layout (#169, #346).
 	inline constexpr bool ShouldRebuildCssForLauncherQueueHandoff(
 		bool onCss,
 		bool inRoomSession,
-		bool cssBuiltForRoom) noexcept
+		bool cssBuiltForRoom,
+		bool onlineCssSession = true) noexcept
 	{
-		return !onCss || inRoomSession || cssBuiltForRoom;
+		return !onCss || !onlineCssSession || inRoomSession || cssBuiltForRoom;
 	}
 
 	// When a launcher queue switch stays in-place on the existing 2-panel Online CSS

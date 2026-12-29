@@ -384,7 +384,8 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookSceneChange(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
-		// SceneManager::replaceScene(r3=mgr, r4=SceneRequest*) / pushScene(r3=mgr, r4=SceneRequest*)
+		// SceneManager::replaceScene (0x033B9F18) / pushScene (0x033BA034) /
+		// replaceSceneIfNamed (0x033B9DD4) / resetAndReplaceScene (0x033BA394).
 		// SceneRequest layout (verified from 0x033FD92C): +0x00 hash, +0x04 len, +0x08 char name[64].
 		if (ctx.gpr[3] >= 0x01000000u)
 		{
@@ -393,6 +394,26 @@ namespace Smash4Online::Detail
 		}
 		if (ctx.gpr[4] >= 0x02000000u)
 		{
+			// Retail replaceSceneIfNamed (0x033B9DD4) is a no-op when req->len == 0.
+			if (ctx.hookedPc == kVaSceneManagerReplaceIfNamed &&
+			    memory_isAddressRangeAccessible(ctx.gpr[4] + 4u, 4u) &&
+			    ReadBE32(ctx.gpr[4] + 4u) == 0u)
+			{
+				return PoyoBridge::GuestHookAction::RunOriginal;
+			}
+			// Retail resetAndReplaceScene (0x033BA394) is a no-op when mgr+0x44->isExiting != 0.
+			if (ctx.hookedPc == kVaSceneManagerResetAndReplaceScene &&
+			    ctx.gpr[3] >= 0x01000000u &&
+			    memory_isAddressRangeAccessible(ctx.gpr[3] + 0x44u, 4u))
+			{
+				const uint32_t curObj = ReadBE32(ctx.gpr[3] + 0x44u);
+				if (curObj >= 0x10000000u &&
+				    memory_isAddressRangeAccessible(curObj + 0x51u, 1u) &&
+				    ReadU8(curObj + 0x51u) != 0u)
+				{
+					return PoyoBridge::GuestHookAction::RunOriginal;
+				}
+			}
 			UpdateSceneNameFromGuestArg(ctx.gpr[4] + 8u);
 			const std::string targetScene = GetCurrentSceneName();
 			if (ShouldDisarmMatchLaunchCurtainOnScene(targetScene))
@@ -464,14 +485,15 @@ namespace Smash4Online::Detail
 					StateToString(g_state.load(std::memory_order_acquire)),
 					fields);
 			}
+			const bool nextInMelee = ResolveInMeleeSceneOnSceneChange(
+				targetScene,
+				g_inMeleeScene.load(std::memory_order_acquire),
+				g_state.load(std::memory_order_acquire),
+				g_inPracticeQueue.load(std::memory_order_acquire));
+			g_inMeleeScene.store(nextInMelee, std::memory_order_release);
 #if defined(ENABLE_4GLORY_PLUGIN)
 			if (IsForGloryMode())
 			{
-				if (!ForGloryOnline::IsOfflineMatchGameplayScene(targetScene) &&
-				    g_state.load(std::memory_order_acquire) != State::InMatchRollback)
-				{
-					g_inMeleeScene.store(false, std::memory_order_release);
-				}
 				ForGloryOnline::CoreBackend::SetCurrentSceneName(targetScene);
 				ForGloryOnline::Extensions::OnSceneChange(targetScene);
 			}
@@ -2257,7 +2279,10 @@ namespace Smash4Online::Detail
 				fields);
 		}
 		if (isOnlineCss)
+		{
 			ApplyOnlineCssRulesAndAutoJoin(true);
+			EnsureMenuBgmRestoredIfNeeded(ctx);
+		}
 		if (GetMatchLifecyclePhase() == MatchLifecyclePhase::ReturningToCss)
 		{
 			// Guarantee FadeManager is never left faded out (solid white from 0x02FC6300 LRAS abort) on CSS entry,
@@ -3402,7 +3427,15 @@ namespace Smash4Online
 		if (PoyoBridge::VerifyGuestSig4(kVaSceneManagerPopScene, { 0x81830044u, 0x880C0051u, 0x2C000000u, 0x4C820020u }))
 			g_hasPopScene = true;
 		if (PoyoBridge::VerifyGuestSig4(kVaSceneManagerReplaceIfNamed, { 0x7C0802A6u, 0x9421FFE8u, 0x93C10010u, 0x93A1000Cu }))
+		{
 			g_hasReplaceSceneIfNamed = true;
+			PoyoBridge::RegisterGuestHook(kVaSceneManagerReplaceIfNamed, &HookSceneChange, nullptr, false);
+		}
+		if (PoyoBridge::VerifyGuestSig4(kVaSceneManagerResetAndReplaceScene, { 0x7C0802A6u, 0x9421FFF0u, 0x93C10008u, 0x93E1000Cu }))
+		{
+			g_hasResetAndReplaceScene = true;
+			PoyoBridge::RegisterGuestHook(kVaSceneManagerResetAndReplaceScene, &HookSceneChange, nullptr, false);
+		}
 		if (PoyoBridge::VerifyGuestSig4(kVaSceneManagerPushScene, { 0x7C0802A6u, 0x9421FFE8u, 0x93C10010u, 0x93A1000Cu }))
 			g_hasScenePush = true;
 		if (PoyoBridge::VerifyGuestSig4(kVaStateQueueClear, { 0x39800000u, 0x91830008u, 0x99830010u, 0x9183000Cu }))

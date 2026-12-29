@@ -4294,6 +4294,204 @@ namespace
 				"inactive ReplayRuleOverrides never arm handicap");
 		}
 	}
+
+	void TestSuite30_Bug346TrainingCssLauncherIpcAndCurtain()
+	{
+		using namespace Smash4Online;
+		using namespace Smash4Online::Addresses;
+
+		// 1. Retail SceneManager::resetAndReplaceScene (0x033BA394) sig4 & stack-unwind policy.
+		bool foundResetAndReplace = false;
+		for (const auto& h : kV304Hooks)
+		{
+			if (h.va == kVaSceneManagerResetAndReplaceScene)
+			{
+				foundResetAndReplace = (h.sig4 == std::array<uint32_t, 4>{
+					0x7C0802A6u, 0x9421FFF0u, 0x93C10008u, 0x93E1000Cu });
+			}
+		}
+		CHECK(foundResetAndReplace,
+			"#346: kV304Hooks registers USA v304 SceneManager::resetAndReplaceScene (0x033BA394) sig4");
+
+		// Stacked offline Training CSS / Stage Select / offline CSS -> root sequence scene uses resetAndReplaceScene.
+		CHECK(ShouldUseResetAndReplaceScene(
+			"CharacterSelectTrainingScene", kVaMeleeLocalSeqSceneName,
+			/*hasReset=*/true, /*hasStacked=*/true, /*exiting=*/false),
+			"#346: Training CSS -> MeleeLocalSequenceScene unwinds SingleTrainingSeqCtrlScene via resetAndReplaceScene");
+		CHECK(ShouldUseResetAndReplaceScene(
+			"CharacterSelectTrainingScene", kVaMenuSequenceSceneName,
+			/*hasReset=*/true, /*hasStacked=*/true, /*exiting=*/false),
+			"#346: Training CSS -> MenuSequenceScene unwinds stack via resetAndReplaceScene");
+		CHECK(ShouldUseResetAndReplaceScene(
+			"CharacterSelectNormalScene", kVaMeleeLocalSeqSceneName,
+			/*hasReset=*/true, /*hasStacked=*/true, /*exiting=*/false),
+			"#346: stacked CSS -> MeleeLocalSequenceScene unwinds parent sequence scene via resetAndReplaceScene");
+		CHECK(ShouldUseResetAndReplaceScene(
+			"StageSelectScene", kVaMeleeLocalSeqSceneName,
+			/*hasReset=*/true, /*hasStacked=*/true, /*exiting=*/false),
+			"#346: offline StageSelectScene -> MeleeLocalSequenceScene unwinds stack via resetAndReplaceScene");
+		CHECK(!ShouldUseResetAndReplaceScene(
+			"CharacterSelectTrainingScene", kVaMeleeLocalSeqSceneName,
+			/*hasReset=*/true, /*hasStacked=*/true, /*exiting=*/true),
+			"#346: currentSceneExiting=true falls back to replaceScene because 0x033BA394 no-ops when +0x51 != 0");
+		CHECK(!ShouldUseResetAndReplaceScene(
+			"CharacterSelectTrainingScene", kVaMeleeLocalSeqSceneName,
+			/*hasReset=*/false, /*hasStacked=*/true, /*exiting=*/false),
+			"#346: missing resetAndReplaceScene sig4 falls back to replaceScene");
+		CHECK(!ShouldUseResetAndReplaceScene(
+			"MenuButtonSequenceScene", kVaMeleeLocalSeqSceneName,
+			/*hasReset=*/true, /*hasStacked=*/true, /*exiting=*/false),
+			"#346: MenuButtonSequenceScene keeps native exit/replace path");
+		CHECK(!ShouldUseResetAndReplaceScene(
+			"MeleeScene", kVaMeleeLocalSeqSceneName,
+			/*hasReset=*/true, /*hasStacked=*/true, /*exiting=*/false),
+			"#346: active MeleeScene keeps existing abort-return replaceScene path");
+		CHECK(!ShouldUseResetAndReplaceScene(
+			"CharacterSelectTrainingScene", kVaPracticeSceneName,
+			/*hasReset=*/true, /*hasStacked=*/true, /*exiting=*/false),
+			"#346: non-root scene replace target never uses resetAndReplaceScene");
+
+		// Leaving Training CSS / Stage Select / Sound Test directly into Online CSS arms menu BGM restore.
+		CHECK(ShouldArmMenuBgmRestoreOnSceneReplace("CharacterSelectTrainingScene", kVaMeleeLocalSeqSceneName),
+			"#346: Training CSS -> MeleeLocalSequenceScene arms CSS menu BGM restore");
+		CHECK(ShouldArmMenuBgmRestoreOnSceneReplace("StageSelectScene", kVaMeleeLocalSeqSceneName),
+			"#346: StageSelectScene -> MeleeLocalSequenceScene arms CSS menu BGM restore");
+		CHECK(ShouldArmMenuBgmRestoreOnSceneReplace("OptionSoundScene", kVaMeleeLocalSeqSceneName),
+			"#346: OptionSoundScene -> MeleeLocalSequenceScene arms CSS menu BGM restore");
+
+		// 2. IsSceneReadyForLauncherTransition & offline Local CSS rebuild=true.
+		auto ready = [](std::string_view scene,
+		                bool onlineCssSession = false,
+		                bool onCssLive = false,
+		                bool cssExiting = false,
+		                uint32_t liveCssFrames = 0u,
+		                bool inMeleeScene = false,
+		                bool inPractice = false,
+		                bool inOnlineStrike = false,
+		                bool inNativeRules = false) {
+			return IsSceneReadyForLauncherTransition(
+				scene, /*hasSceneMgr=*/true, /*isForGloryMode=*/true,
+				onlineCssSession, onCssLive, cssExiting, liveCssFrames,
+				/*cssEntryTransitionGuarded=*/false,
+				/*pendingMenuSeqToCss=*/false, /*pendingMenuViewExit=*/false,
+				inMeleeScene, inPractice, inOnlineStrike, inNativeRules);
+		};
+
+		// Settled offline CSS & offline menu scenes MUST allow launcher Ranked/Unranked/Room IPC.
+		CHECK(ready("CharacterSelectTrainingScene"),
+			"#346: Training CSS is ready for launcher Ranked/Online IPC");
+		CHECK(ready("CharacterSelectNormalScene", /*onlineCssSession=*/false),
+			"#346: offline Local Smash CSS is ready for launcher IPC");
+		CHECK(ready("CharacterSelect8PlayerScene"),
+			"#346: 8P CSS alias is ready for launcher IPC");
+		CHECK(ready("CharacterSelectMelee8Scene"),
+			"#346: retail 8P CSS (CharacterSelectMelee8Scene) is ready for launcher IPC");
+		CHECK(ready("CharacterSelectSpecialScene"),
+			"#346: Special CSS is ready for launcher IPC");
+		CHECK(ready("StageSelectScene", false, false, false, 0u, false, false, /*inOnlineStrike=*/false),
+			"#346: offline StageSelectScene is ready for launcher IPC");
+		CHECK(ready("OptionViewButtonScene"),
+			"#346: Controls (OptionViewButtonScene) is ready for launcher IPC");
+		CHECK(ready("OptionSoundScene"),
+			"#346: Sound Test (OptionSoundScene) is ready for launcher IPC");
+		CHECK(ready("RuleViewRuleScene", false, false, false, 0u, false, false, false, /*inNativeRules=*/false),
+			"#346: offline RuleViewRuleScene is ready for launcher IPC");
+		CHECK(ready("MenuButtonSequenceScene"),
+			"#346: settled MenuButtonSequenceScene is ready for launcher IPC");
+		CHECK(ready("CharacterSelectNormalScene", /*onlineCssSession=*/true, /*onCssLive=*/true, false, 25u),
+			"#346: settled Online CSS (>= 25f) is ready for launcher IPC");
+
+		// Strict exclusions: unsettled Online CSS, in-flight sequence/boot scenes, active gameplay, online modals.
+		CHECK(!ready("CharacterSelectNormalScene", /*onlineCssSession=*/true, /*onCssLive=*/true, false, 24u),
+			"#346: unsettled Online CSS (< 25f) stays gated");
+		CHECK(!ready("CharacterSelectNormalScene", /*onlineCssSession=*/true, /*onCssLive=*/true, /*cssExiting=*/true, 100u),
+			"#346: exiting Online CSS stays gated");
+		CHECK(!ready("MeleeLocalSequenceScene"),
+			"#346: in-flight MeleeLocalSequenceScene stays excluded");
+		CHECK(!ready("MenuSequenceScene"),
+			"#346: in-flight MenuSequenceScene stays excluded");
+		CHECK(!ready("SingleTrainingSeqCtrlScene"),
+			"#346: in-flight SingleTrainingSeqCtrlScene stays excluded");
+		CHECK(!ready("BootSequenceScene") && !ready("TitleSequenceScene"),
+			"#346: boot/title scenes stay excluded");
+		CHECK(!ready("MeleeScene") && !ready("PracticeScene") && !ready("SystemIngameCallScene"),
+			"#346: gameplay and SystemIngameCallScene stay strictly excluded");
+		CHECK(!ready("OptionViewButtonTryScene"),
+			"#346: 3D button-test stage OptionViewButtonTryScene stays strictly excluded");
+		CHECK(!ready("CharacterSelectTrainingScene", false, false, false, 0u, /*inMeleeScene=*/true),
+			"#346: g_inMeleeScene=true strictly excludes launcher transition");
+		CHECK(!ready("StageSelectScene", false, false, false, 0u, false, false, /*inOnlineStrike=*/true),
+			"#346: active Online Stage Striking strictly excludes launcher transition");
+		CHECK(!ready("RuleViewRuleScene", false, false, false, 0u, false, false, false, /*inNativeRules=*/true),
+			"#346: native Online Room Rules editing strictly excludes launcher transition");
+
+		// Offline Local Smash CSS (curScene == CharacterSelectNormalScene with onlineCssSession == false)
+		// MUST ALWAYS force rebuild=true so offline CSS never tries an in-place online handoff.
+		CHECK(ShouldRebuildCssForLauncherQueueHandoff(
+			/*onCss=*/true, /*inRoomSession=*/false, /*cssBuiltForRoom=*/false, /*onlineCssSession=*/false),
+			"#346: offline Local Smash CSS MUST force rebuild=true");
+		CHECK(!ShouldRebuildCssForLauncherQueueHandoff(
+			/*onCss=*/true, /*inRoomSession=*/false, /*cssBuiltForRoom=*/false, /*onlineCssSession=*/true),
+			"#346: live 2-panel Online CSS keeps rebuild=false in-place switch");
+
+		// 3. BootJoinCurtain anti-flicker & gameplay exclusion invariants.
+		// Active Training gameplay (MeleeScene / SystemIngameCallScene / inMeleeScene=true): NEVER arms curtain!
+		CHECK(!ShouldArmBootJoinCurtainForPendingIpc(
+			/*isForGloryMode=*/true, /*pendingIpc=*/true, /*onOnlineCss=*/false,
+			/*curtainActive=*/false, /*inMeleeScene=*/true, /*inPractice=*/false,
+			/*canAcceptIpc=*/false, /*ready=*/false, "MeleeScene", /*alreadyArmed=*/false),
+			"#346: active Training MeleeScene NEVER arms black curtain on launcher IPC");
+		CHECK(!ShouldArmBootJoinCurtainForPendingIpc(
+			/*isForGloryMode=*/true, /*pendingIpc=*/true, /*onOnlineCss=*/false,
+			/*curtainActive=*/false, /*inMeleeScene=*/true, /*inPractice=*/false,
+			/*canAcceptIpc=*/false, /*ready=*/false, "SystemIngameCallScene", /*alreadyArmed=*/false),
+			"#346: active Training SystemIngameCallScene NEVER arms black curtain");
+		// Excluded non-boot scene (e.g. active Online Stage Striking or unknown scene): NEVER arms curtain!
+		CHECK(!ShouldArmBootJoinCurtainForPendingIpc(
+			/*isForGloryMode=*/true, /*pendingIpc=*/true, /*onOnlineCss=*/false,
+			/*curtainActive=*/false, /*inMeleeScene=*/false, /*inPractice=*/false,
+			/*canAcceptIpc=*/true, /*ready=*/false, "StageSelectScene", /*alreadyArmed=*/false),
+			"#346: gated non-boot scene NEVER arms black curtain");
+		// Genuine boot progression DOES arm curtain ONCE, and NEVER re-arms after 12s timeout!
+		CHECK(ShouldArmBootJoinCurtainForPendingIpc(
+			/*isForGloryMode=*/true, /*pendingIpc=*/true, /*onOnlineCss=*/false,
+			/*curtainActive=*/false, /*inMeleeScene=*/false, /*inPractice=*/false,
+			/*canAcceptIpc=*/true, /*ready=*/false, "TitleSequenceScene", /*alreadyArmed=*/false),
+			"#346: genuine TitleSequenceScene boot progression arms curtain on first tick");
+		CHECK(!ShouldArmBootJoinCurtainForPendingIpc(
+			/*isForGloryMode=*/true, /*pendingIpc=*/true, /*onOnlineCss=*/false,
+			/*curtainActive=*/false, /*inMeleeScene=*/false, /*inPractice=*/false,
+			/*canAcceptIpc=*/true, /*ready=*/false, "TitleSequenceScene", /*alreadyArmed=*/true),
+			"#346: same unconsumed IPC NEVER re-arms curtain after 12s timeout (zero flicker loop)");
+		// Training CSS (ready=true) arms curtain cleanly as transition consumes the IPC.
+		CHECK(ShouldArmBootJoinCurtainForPendingIpc(
+			/*isForGloryMode=*/true, /*pendingIpc=*/true, /*onOnlineCss=*/false,
+			/*curtainActive=*/false, /*inMeleeScene=*/false, /*inPractice=*/false,
+			/*canAcceptIpc=*/true, /*ready=*/true, "CharacterSelectTrainingScene", /*alreadyArmed=*/false),
+			"#346: ready Training CSS arms transition curtain cleanly");
+
+		// 4. Training gameplay tracking across replaceIfNamed("MeleeScene") + pushScene("SystemIngameCallScene").
+		bool inMelee = false;
+		inMelee = ResolveInMeleeSceneOnSceneChange("MeleeScene", inMelee, State::Booting, false);
+		CHECK(inMelee,
+			"#346: Training 0x02C8FDD8 replaceIfNamed('MeleeScene') sets g_inMeleeScene=true immediately");
+		inMelee = ResolveInMeleeSceneOnSceneChange("SystemIngameCallScene", inMelee, State::Booting, false);
+		CHECK(inMelee,
+			"#346: Training 0x02C8FE14 pushScene('SystemIngameCallScene') preserves g_inMeleeScene=true");
+		CHECK(!CanAcceptLauncherIpc(MatchLifecyclePhase::Booting, inMelee),
+			"#346: active Training gameplay blocks launcher IPC via g_inMeleeScene=true");
+		inMelee = ResolveInMeleeSceneOnSceneChange("CharacterSelectTrainingScene", inMelee, State::Booting, false);
+		CHECK(!inMelee,
+			"#346: returning to CharacterSelectTrainingScene clears g_inMeleeScene=false");
+		CHECK(CanAcceptLauncherIpc(MatchLifecyclePhase::Booting, inMelee),
+			"#346: settled Training CSS accepts launcher IPC once g_inMeleeScene clears");
+		// Online match launch (State::LaunchingMatch) preserves false until BattleScene::OnSimStart.
+		CHECK(!ResolveInMeleeSceneOnSceneChange("MeleeScene", false, State::LaunchingMatch, false),
+			"#346: online LaunchingMatch defers g_inMeleeScene=true to HookOnSimStart");
+		// PracticeScene waiting room keeps g_inMeleeScene=false.
+		CHECK(!ResolveInMeleeSceneOnSceneChange("MeleeScene", false, State::Searching, true),
+			"#346: PracticeScene waiting room never sets g_inMeleeScene=true");
+	}
 } // namespace
 
 int main()
@@ -4327,12 +4525,13 @@ int main()
 	TestSuite27_AcPreFrame0PrngWindowAndOnlineLanguagePin();
 	TestSuite28_WeightedRandomStagePoolsAndStartOmegaLeakFix();
 	TestSuite29_ReplayDeterminismLegacyV2AndRoomRules();
+	TestSuite30_Bug346TrainingCssLauncherIpcAndCurtain();
 
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "zerobleed_and_4xm_regression_test FAILED (%d failures)\n", g_failures);
 		return 1;
 	}
-	std::printf("zerobleed_and_4xm_regression_test PASSED (28/28 suites)\n");
+	std::printf("zerobleed_and_4xm_regression_test PASSED (30/30 suites)\n");
 	return 0;
 }
