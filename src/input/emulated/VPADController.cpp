@@ -206,30 +206,33 @@ void VPADController::update_touch(VPADStatus_t& status)
 
 		m_last_touch_position = glm::ivec2{status.tpData.x, status.tpData.y};
 	}
-	else if (const auto left_mouse = instance.get_left_down_mouse_info(&pad_view))
+	else if (!WindowSystem::GetWindowInfo().imgui_want_capture_mouse.load(std::memory_order_acquire))
 	{
-		glm::ivec2 image_pos, image_size;
-		LatteRenderTarget_getScreenImageArea(&image_pos.x, &image_pos.y, &image_size.x, &image_size.y, nullptr, nullptr, pad_view);
+		if (const auto left_mouse = instance.get_left_down_mouse_info(&pad_view))
+		{
+			glm::ivec2 image_pos, image_size;
+			LatteRenderTarget_getScreenImageArea(&image_pos.x, &image_pos.y, &image_size.x, &image_size.y, nullptr, nullptr, pad_view);
 
-		glm::vec2 relative_mouse_pos = left_mouse.value() - image_pos;
-		relative_mouse_pos = { std::min(relative_mouse_pos.x, (float)image_size.x), std::min(relative_mouse_pos.y, (float)image_size.y) };
-		relative_mouse_pos = { std::max(relative_mouse_pos.x, 0.0f), std::max(relative_mouse_pos.y, 0.0f) };
-		relative_mouse_pos /= image_size;
+			glm::vec2 relative_mouse_pos = left_mouse.value() - image_pos;
+			relative_mouse_pos = { std::min(relative_mouse_pos.x, (float)image_size.x), std::min(relative_mouse_pos.y, (float)image_size.y) };
+			relative_mouse_pos = { std::max(relative_mouse_pos.x, 0.0f), std::max(relative_mouse_pos.y, 0.0f) };
+			relative_mouse_pos /= image_size;
 
-		status.tpData.touch = kTpTouchOn;
-		status.tpData.validity = kTpValid;
-		status.tpData.x = (uint16)((relative_mouse_pos.x * 3883.0f) + 92.0f);
-		status.tpData.y = (uint16)(4095.0f - (relative_mouse_pos.y * 3694.0f) - 254.0f);
+			status.tpData.touch = kTpTouchOn;
+			status.tpData.validity = kTpValid;
+			status.tpData.x = (uint16)((relative_mouse_pos.x * 3883.0f) + 92.0f);
+			status.tpData.y = (uint16)(4095.0f - (relative_mouse_pos.y * 3694.0f) - 254.0f);
 
-		m_last_touch_position = glm::ivec2{ status.tpData.x, status.tpData.y };
+			m_last_touch_position = glm::ivec2{ status.tpData.x, status.tpData.y };
 
-		/*cemuLog_log(LogType::Force, "TDATA: {},{} -> {},{} -> {},{} -> {},{} -> {},{} -> {},{}",
-			left_mouse->x, left_mouse->y,
-			(left_mouse.value() - image_pos).x, (left_mouse.value() - image_pos).y,
-			relative_mouse_pos.x, relative_mouse_pos.y,
-			(uint16)(relative_mouse_pos.x * 3883.0 + 92.0), (uint16)(4095.0 - relative_mouse_pos.y * 3694.0 - 254.0),
-			status.tpData.x.value(), status.tpData.y.value(), status.tpData.x.bevalue(), status.tpData.y.bevalue()
-		);*/
+			/*cemuLog_log(LogType::Force, "TDATA: {},{} -> {},{} -> {},{} -> {},{} -> {},{} -> {},{}",
+				left_mouse->x, left_mouse->y,
+				(left_mouse.value() - image_pos).x, (left_mouse.value() - image_pos).y,
+				relative_mouse_pos.x, relative_mouse_pos.y,
+				(uint16)(relative_mouse_pos.x * 3883.0 + 92.0), (uint16)(4095.0 - relative_mouse_pos.y * 3694.0 - 254.0),
+				status.tpData.x.value(), status.tpData.y.value(), status.tpData.x.bevalue(), status.tpData.y.bevalue()
+			);*/
+		}
 	}
 
 	status.tpProcessed1 = status.tpData;

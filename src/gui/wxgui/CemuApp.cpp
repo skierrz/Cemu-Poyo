@@ -569,8 +569,28 @@ int CemuApp::FilterEvent(wxEvent& event)
 	else if(event.GetEventType() == wxEVT_ACTIVATE_APP)
 	{
 		const auto& activate_event = (wxActivateEvent&)event;
-		if(!activate_event.GetActive())
+		const bool active = activate_event.GetActive();
+		g_window_info.app_active = active;
+		g_window_info.push_imgui_focus(active);
+		if(!active)
+		{
 			g_window_info.set_keystatesup();
+			auto& inputMgr = InputManager::instance();
+			{
+				std::scoped_lock lock(inputMgr.m_main_mouse.m_mutex);
+				inputMgr.m_main_mouse.left_down = false;
+				inputMgr.m_main_mouse.right_down = false;
+				inputMgr.m_main_mouse.left_down_toggle = false;
+				inputMgr.m_main_mouse.right_down_toggle = false;
+			}
+			{
+				std::scoped_lock lock(inputMgr.m_pad_mouse.m_mutex);
+				inputMgr.m_pad_mouse.left_down = false;
+				inputMgr.m_pad_mouse.right_down = false;
+				inputMgr.m_pad_mouse.left_down_toggle = false;
+				inputMgr.m_pad_mouse.right_down_toggle = false;
+			}
+		}
 	}
 
 	// track if debugger window or its child windows are focused

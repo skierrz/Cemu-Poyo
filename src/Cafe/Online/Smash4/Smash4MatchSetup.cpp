@@ -503,7 +503,7 @@ namespace Smash4Online::Detail
 			dst[0] = setup.stageId;                          // raw/clicked UI stage ID
 			dst[1] = setup.stageId;                          // resolved UI stage ID (read by sub_03019780 & sub_0301480C)
 			dst[2] = (setup.stageForm == 0u) ? 1u : 0u;      // 1 = Normal, 0 = Omega (verified in sub_02245B18 & sub_030A9000)
-			dst[8] = (setup.stageId == 20u)                  // Lylat (UI ID 20 -> internal 0x0C Assault)
+			dst[8] = (setup.stageId == 19u)                  // Orbital Gate Assault (UI ID 19 -> internal 0x0C Assault)
 				? static_cast<uint8_t>(std::clamp<int8_t>(setup.substageVariant, 0, 2))
 				: 0u;
 		};

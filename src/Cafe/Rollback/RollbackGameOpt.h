@@ -23,6 +23,14 @@ namespace RollbackGameOpt
 	// deferred scene-object registration/update/removal ops. Skipping it across multi-frame rollback
 	// resimulation bursts leaves freed objects queued, causing a use-after-free 0xC0000005 crash
 	// dereferencing vtable+0x9c in 0x0372FAAC on the next rendered frame.
+	// NOTE: 0x02BF3C68 (BattleObjectManager::updateVisuals) is intentionally EXCLUDED from Level 1
+	// (moved to Level 2) because it is the sole per-frame caller of MotionModule::vt[+0x174] ->
+	// 0x0331630C -> 0x03316448 (`stb r0, 0xf1(r31)`) that clears FighterModel+0xF1 for every fighter
+	// with SwingBone/cape/hair/dress data (+0xF0 == 1). Skipping it during rollback resimulation
+	// leaves +0xF1 stuck at 1 across resim frames and into the next live frame, causing
+	// FighterModel::stepSwingBone (0x03314FB8) to rewind SwingBone state back to the stale T-k
+	// backup buffer via 0x036B726C instead of advancing (and also skips SwingBoneObj::vt[+0x2C]
+	// at 0x036B5970 and ModelObj+0x74C reset at 0x0342485C).
 	inline constexpr ResimSkipHookDesc kSmash4UsaV304Level1Descs[] = {
 		{ 0x03333a48u, false, "core0_scene_render",                 { 0x9421ffb0u, 0xbee1000cu, 0xdbc10030u, 0x13def4a0u } },
 		{ 0x03333060u, false, "RenderManager::renderMainCore1",     { 0x7c2b0b78u, 0x9421fef0u, 0xbeabffd4u, 0x7c0802a6u } },
@@ -31,7 +39,7 @@ namespace RollbackGameOpt
 		{ 0x037173ecu, false, "NU::CommandDrawModel::execute",      { 0x9421ffe0u, 0xbf410008u, 0x7c0802a6u, 0x7c7c1b78u } },
 		{ 0x03717748u, false, "NU::CommandDrawCustomDraw::execute", { 0x9421ffe0u, 0x7c0802a6u, 0xbf61000cu, 0x7c7e1b78u } },
 		{ 0x036decc4u, false, "NU3G::drawSubmitA",                  { 0x9421ffd0u, 0xbf410018u, 0x7c0802a6u, 0x7c7c1b78u } },
-		{ 0x036df03cu, false, "NU3G::drawSubmitB",                  { 0x9421ffd0u, 0xbf41001cu, 0x7c0802a6u, 0x7c9f2378u } },
+		{ 0x036df03cu, false, "NU3G::drawSubmitB",                  { 0x9421ffd0u, 0xbf61001cu, 0x7c0802a6u, 0x7c9f2378u } },
 		{ 0x023a7fe0u, false, "MeleeScene::preUpdate1",             { 0x9421ffe0u, 0xbf61000cu, 0x7c0802a6u, 0x90010024u } },
 		{ 0x02919e48u, false, "MeleeScene::preUpdate2_submitA",     { 0x7c0802a6u, 0x9421ffe8u, 0x93810008u, 0x93a1000cu } },
 		{ 0x03023dc8u, false, "MeleeScene::preUpdate2_submitB",     { 0x7c0802a6u, 0x9421ffd0u, 0xdbe10020u, 0x13fffca0u } },
@@ -39,7 +47,6 @@ namespace RollbackGameOpt
 		{ 0x0309bef4u, false, "MeleeScene::preUpdate2_uiA",         { 0x7c0802a6u, 0x9421fff0u, 0x93e1000cu, 0x90010014u } },
 		{ 0x0309bf60u, false, "MeleeScene::preUpdate2_uiB",         { 0x7c0802a6u, 0x90010004u, 0x9421fff8u, 0x81830000u } },
 		{ 0x02fbd46cu, false, "BattleApp::preRenderUi",             { 0x7c0802a6u, 0x9421ffd8u, 0x93c10020u, 0x93a1001cu } },
-		{ 0x02bf3c68u, false, "BattleObjectManager::updateVisuals", { 0x7c0802a6u, 0x9421fff0u, 0x93c10008u, 0x93e1000cu } },
 		{ 0x02fca150u, false, "BattleApp::updateVisualList",        { 0x9421ffd0u, 0xbf210014u, 0x7c0802a6u, 0x90010034u } },
 		{ 0x033fbe6cu, false, "BattleApp::runRenderCallbacks",      { 0x7c0802a6u, 0x9421fff0u, 0x93e1000cu, 0x7c7f1b78u } },
 	};

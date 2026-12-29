@@ -26,6 +26,11 @@ namespace WindowSystem
 	void CaptureInput(const ControllerState&, const ControllerState&) {}
 	void GetWindowPhysSize(int& w, int& h) { w = 1280; h = 720; }
 	void GetPadWindowPhysSize(int& w, int& h) { w = 854; h = 480; }
+	WindowInfo& GetWindowInfo()
+	{
+		static WindowInfo s_info{};
+		return s_info;
+	}
 }
 
 namespace CafeSystem
@@ -56,7 +61,17 @@ std::string_view& ltrim(std::string_view& s, const std::string& chars)
 InputManager::InputManager() = default;
 InputManager::~InputManager() = default;
 glm::ivec2 InputManager::get_mouse_position(bool) const { return {0, 0}; }
-std::optional<glm::ivec2> InputManager::get_left_down_mouse_info(bool*) { return std::nullopt; }
+std::optional<glm::ivec2> InputManager::get_left_down_mouse_info(bool* is_pad)
+{
+	if (is_pad)
+		*is_pad = false;
+	std::unique_lock lock(m_main_mouse.m_mutex);
+	if (std::exchange(m_main_mouse.left_down_toggle, false))
+		return m_main_mouse.position;
+	if (m_main_mouse.left_down)
+		return m_main_mouse.position;
+	return std::nullopt;
+}
 std::optional<glm::ivec2> InputManager::get_right_down_mouse_info(bool*) { return std::nullopt; }
 
 namespace
@@ -1496,6 +1511,57 @@ namespace
 			CHECK(stR.axis.x == 0.0f && stR.axis.y == 0.0f);
 		}
 	}
+
+	// Regression #316: VPADController::update_touch MUST suppress mouse-to-GamePad touch forwarding
+	// whenever ImGui captures mouse (Chat/overlays), without stealing left_down_toggle, and
+	// WindowInfo focus events must round-trip loss/gain cleanly.
+	void TestVpadTouchSuppressedWhenImguiCapturesMouse316()
+	{
+		auto& winInfo = WindowSystem::GetWindowInfo();
+		auto& mgr = InputManager::instance();
+		VPADController vpad(0);
+
+		// 1. ImGui captures mouse (Chat/overlay active): click must NOT fire GamePad touch and
+		//    must NOT consume left_down_toggle away from ImGui_UpdateWindowInformation.
+		BtnRepeat noRepeat{};
+		winInfo.imgui_want_capture_mouse.store(true, std::memory_order_release);
+		{
+			std::scoped_lock lock(mgr.m_main_mouse.m_mutex);
+			mgr.m_main_mouse.position = { 640, 360 };
+			mgr.m_main_mouse.left_down = true;
+			mgr.m_main_mouse.left_down_toggle = true;
+		}
+		VPADStatus_t stBlocked{};
+		vpad.VPADRead(stBlocked, noRepeat);
+		CHECK(stBlocked.tpData.touch == kTpTouchOff);
+		{
+			std::shared_lock lock(mgr.m_main_mouse.m_mutex);
+			CHECK(mgr.m_main_mouse.left_down_toggle == true);
+		}
+
+		// 2. ImGui releases mouse capture: main-window click forwards cleanly to GamePad touch.
+		winInfo.imgui_want_capture_mouse.store(false, std::memory_order_release);
+		VPADStatus_t stAllowed{};
+		vpad.VPADRead(stAllowed, noRepeat);
+		CHECK(stAllowed.tpData.touch == kTpTouchOn);
+		CHECK(stAllowed.tpData.validity == kTpValid);
+
+		// Clean up shared mouse state.
+		{
+			std::scoped_lock lock(mgr.m_main_mouse.m_mutex);
+			mgr.m_main_mouse.left_down = false;
+			mgr.m_main_mouse.left_down_toggle = false;
+		}
+
+		// 3. Focus event queue preserves loss -> gain ordering for ImGui_UpdateWindowInformation.
+		winInfo.push_imgui_focus(false);
+		winInfo.push_imgui_focus(true);
+		std::vector<uint8_t> drained;
+		winInfo.drain_imgui_focus(drained);
+		CHECK(drained.size() == 2u);
+		CHECK(drained[0] == 0u);
+		CHECK(drained[1] == 1u);
+	}
 } // namespace
 
 int main()
@@ -1519,6 +1585,7 @@ int main()
 	TestMappedHostRumbleRoutingAndSuppression();
 	TestV0322DualBoundGcSourceStabilityAndCssTagPersistence();
 	TestSdlControllerDeadzoneAndRangeOrder();
+	TestVpadTouchSuppressedWhenImguiCapturesMouse316();
 
 	if (g_failures != 0)
 	{

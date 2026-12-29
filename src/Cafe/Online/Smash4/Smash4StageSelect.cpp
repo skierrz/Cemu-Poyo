@@ -1524,6 +1524,9 @@ namespace Smash4Online::Detail
 				needPageSync = g_sssPageSyncCrdt.ConsumePendingSync(syncTargetPage);
 			}
 			if (needPageSync && syncTargetPage <= 2u && g_hasSssChangePage &&
+#if defined(ENABLE_4GLORY_PLUGIN)
+			    !(IsForGloryMode() && ForGloryOnline::Extensions::IsRankedSssActive()) &&
+#endif
 			    sssThis >= 0x10000000u && memory_isAddressRangeAccessible(sssThis + 0x18Cu, 4u))
 			{
 				const uint32_t curPage = ReadBE32(sssThis + 0x18Cu);

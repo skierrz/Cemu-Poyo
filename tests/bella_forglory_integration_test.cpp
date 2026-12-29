@@ -3363,15 +3363,25 @@ namespace
 	//     Isolation, BrawlOnline ChatText/CoreBackend Chat, and Non-4xM Ruleset Non-Bleed!
 	void TestWave03HudChatModAgnosticAndSuddenDeathInvariants()
 	{
-		// 17a. Verify 0x028FA184 (BattleUiManager::update) is strictly excluded from USA v304 L1
-		//      resim-skip hooks (Flow 19 Sudden Death TIME! banner sync) and every entry has sig4!
+		// 17a. Verify 0x028FA184 (BattleUiManager::update) and 0x02BF3C68
+		//      (BattleObjectManager::updateVisuals, #319 SwingBone FighterModel+0xF1 rewind)
+		//      are strictly excluded from USA v304 L1 resim-skip hooks, every entry has sig4,
+		//      and 0x036DF03C (NU3G::drawSubmitB) carries retail word 0xbf61001c!
 		const auto l1 = RollbackGameOpt::GetSmash4UsaV304Level1Descs();
 		BFG_CHECK(!l1.empty());
+		bool foundDrawSubmitB = false;
 		for (const auto& desc : l1)
 		{
 			BFG_CHECK(desc.pc != 0x028FA184u);
+			BFG_CHECK(desc.pc != 0x02BF3C68u);
 			BFG_CHECK(desc.sig4[0] != 0u || desc.sig4[1] != 0u || desc.sig4[2] != 0u || desc.sig4[3] != 0u);
+			if (desc.pc == 0x036DF03Cu)
+			{
+				foundDrawSubmitB = true;
+				BFG_CHECK(desc.sig4[1] == 0xbf61001cu);
+			}
 		}
+		BFG_CHECK(foundDrawSubmitB);
 
 		// 17b. Verify 16 KiB host OS page alignment & padded size on Smash4 scratch arena so
 		//      mod PatchGroup code caves and host scratch arenas NEVER share a CoW page (G7.2).

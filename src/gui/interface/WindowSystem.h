@@ -46,6 +46,7 @@ namespace WindowSystem
 		std::atomic_bool is_fullscreen;
 		std::atomic_bool debugger_focused;
 		std::atomic_bool chat_typing{ false };
+		std::atomic_bool imgui_want_capture_mouse{ false };
 		std::atomic<uint64_t> suppress_esc_hotkey_until_ms{ 0u };
 
 		struct QueuedImGuiKey
@@ -83,6 +84,20 @@ namespace WindowSystem
 			const std::lock_guard<std::mutex> lock(imgui_input_mutex);
 			out.swap(m_imgui_chars);
 			m_imgui_chars.clear();
+		}
+
+		void push_imgui_focus(bool focused)
+		{
+			const std::lock_guard<std::mutex> lock(imgui_input_mutex);
+			if (m_imgui_focus_events.size() < 64)
+				m_imgui_focus_events.push_back(focused ? 1u : 0u);
+		}
+
+		void drain_imgui_focus(std::vector<uint8_t>& out)
+		{
+			const std::lock_guard<std::mutex> lock(imgui_input_mutex);
+			out.swap(m_imgui_focus_events);
+			m_imgui_focus_events.clear();
 		}
 
 		void set_keystate(uint32 keycode, bool state)
@@ -126,6 +141,7 @@ namespace WindowSystem
 		std::mutex imgui_input_mutex;
 		std::vector<QueuedImGuiKey> m_imgui_keys;
 		std::vector<uint32_t> m_imgui_chars;
+		std::vector<uint8_t> m_imgui_focus_events;
 	};
 
 	enum class ErrorCategory

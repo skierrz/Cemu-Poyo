@@ -175,8 +175,20 @@ ImFont* ImGui_GetFont(float size)
 
 void ImGui_UpdateWindowInformation(bool mainWindow)
 {
+	if (!ImGui::GetCurrentContext())
+		return;
 	auto& windowInfo = WindowSystem::GetWindowInfo();
 	ImGuiIO& io = ImGui::GetIO();
+	if (mainWindow)
+	{
+		windowInfo.imgui_want_capture_mouse.store(io.WantCaptureMouse, std::memory_order_release);
+		std::vector<uint8_t> queuedFocus;
+		windowInfo.drain_imgui_focus(queuedFocus);
+		for (uint8_t focused : queuedFocus)
+		{
+			io.AddFocusEvent(focused != 0u);
+		}
+	}
 	io.BackendFlags |= ImGuiBackendFlags_HasMouseCursors;
 	const bool chatTyping = windowInfo.chat_typing.load(std::memory_order_acquire);
 	if (chatTyping)

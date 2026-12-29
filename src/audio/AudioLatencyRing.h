@@ -404,6 +404,15 @@ public:
 			m_rollbackFloorHoldFrames = holdFrames;
 		}
 		m_rollbackExtraMsAtomic.store(m_rollbackExtraMs, std::memory_order_release);
+		// Active rollback bursts must never trigger aggressive auto slow-pace pitch drops (#318):
+		// immediately release any latched auto-slow state and mark this window as rollback-active.
+		if (m_autoSlowActive || m_autoSlowWindows > 0u)
+		{
+			ResetAutoSlowPaceLocked();
+			if (m_explicitSlowPaceRate >= kSlowPaceEngageThreshold)
+				m_skewIntegral = std::clamp(m_skewIntegral, -kMaxSkewIntegral, kMaxSkewIntegral);
+		}
+		m_autoWindowHadRollback = true;
 		++m_stats.rollbackNotes;
 	}
 
@@ -1196,6 +1205,11 @@ private:
 		return 1.0;
 	}
 
+	bool IsRollbackActiveLocked() const noexcept
+	{
+		return m_rollbackExtraMs > 0u || m_rollbackActiveFloorMs > 0u || m_rollbackSuppressFrames > 0u;
+	}
+
 	void ResetAutoSlowPaceLocked() noexcept
 	{
 		m_autoSlowActive = false;
@@ -1206,6 +1220,7 @@ private:
 		m_autoWindowPulledFrames = 0u;
 		m_autoWindowPushBlocks = 0u;
 		m_autoWindowUnderruns = 0u;
+		m_autoWindowHadRollback = false;
 	}
 
 	void UpdateAutoSlowPaceLocked(size_t pulledFrames, size_t targetFrames) noexcept
@@ -1222,10 +1237,12 @@ private:
 			static_cast<double>(m_autoWindowPulledFrames);
 		const uint32_t blocks = m_autoWindowPushBlocks;
 		const uint32_t underruns = m_autoWindowUnderruns;
+		const bool hadRollback = m_autoWindowHadRollback || IsRollbackActiveLocked();
 		m_autoWindowPushedFrames = 0u;
 		m_autoWindowPulledFrames = 0u;
 		m_autoWindowPushBlocks = 0u;
 		m_autoWindowUnderruns = 0u;
+		m_autoWindowHadRollback = false;
 
 		// Skip auto-deficit tracking while an explicit peer_follow pace rate is already active.
 		if (m_explicitSlowPaceRate < kSlowPaceEngageThreshold)
@@ -1234,6 +1251,22 @@ private:
 			m_autoSlowWindows = 0u;
 			m_autoFreezeWindows = 0u;
 			m_autoPaceRatioEma = 1.0;
+			return;
+		}
+
+		// Gate off aggressive [0.50, 0.975] auto slow-pace pitch-down during active rollback
+		// bursts (#318): keep playback inside the crisp +/-0.5% clock-skew servo + crossfaded
+		// reprime envelope so heavy rollbacks never warp/pitch-down stage music.
+		if (hadRollback)
+		{
+			m_autoSlowWindows = 0u;
+			m_autoFreezeWindows = 0u;
+			if (m_autoSlowActive)
+			{
+				m_autoSlowActive = false;
+				m_autoPaceRatioEma = 1.0;
+				m_skewIntegral = std::clamp(m_skewIntegral, -kMaxSkewIntegral, kMaxSkewIntegral);
+			}
 			return;
 		}
 
@@ -1562,6 +1595,7 @@ private:
 	uint64_t m_autoWindowPulledFrames = 0u;
 	uint32_t m_autoWindowPushBlocks = 0u;
 	uint32_t m_autoWindowUnderruns = 0u;
+	bool m_autoWindowHadRollback = false;
 
 	void ArmTemporaryCushion(uint32_t extraMs, uint32_t suppressMs) noexcept
 	{

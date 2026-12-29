@@ -81,14 +81,26 @@ namespace
 	{
 		const auto l1 = RollbackGameOpt::GetSmash4UsaV304Level1Descs();
 		HRTT_CHECK(!l1.empty());
+		bool foundDrawSubmitB = false;
 		for (const auto& desc : l1)
 		{
 			HRTT_CHECK(desc.pc != 0x033027b4u); // SceneManager::prepareRender2 (deferred queue UAF)
 			HRTT_CHECK(desc.pc != 0x028FA184u); // BattleUiManager::update (Sudden Death TIME! banner)
+			HRTT_CHECK(desc.pc != 0x02BF3C68u); // BattleObjectManager::updateVisuals (SwingBone FighterModel+0xF1 rewind #319)
 			HRTT_CHECK(desc.pc != 0u);
 			HRTT_CHECK(desc.label != nullptr && desc.label[0] != '\0');
 			HRTT_CHECK(desc.sig4[0] != 0u || desc.sig4[1] != 0u || desc.sig4[2] != 0u || desc.sig4[3] != 0u);
+			if (desc.pc == 0x036DF03Cu)
+			{
+				foundDrawSubmitB = true;
+				// Verified retail USA v304 prologue at 0x036DF03C: stmw r27, 0x1c(r1) = 0xbf61001c
+				HRTT_CHECK(desc.sig4[0] == 0x9421ffd0u);
+				HRTT_CHECK(desc.sig4[1] == 0xbf61001cu);
+				HRTT_CHECK(desc.sig4[2] == 0x7c0802a6u);
+				HRTT_CHECK(desc.sig4[3] == 0x7c9f2378u);
+			}
 		}
+		HRTT_CHECK(foundDrawSubmitB);
 		const auto baseL1 = RollbackGameOpt::GetSmash4UsaBaseLevel1Descs();
 		HRTT_CHECK(!baseL1.empty());
 		for (const auto& desc : baseL1)

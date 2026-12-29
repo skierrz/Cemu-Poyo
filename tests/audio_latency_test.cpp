@@ -3411,7 +3411,52 @@ void TestSlowPeer495FpsZeroUnderrunAndRecovery()
 		REACHED("slow_peer_hostile_and_stall_immune");
 	}
 
-	std::printf("  [PASS] Slow-peer 49.5 FPS audio rate-matching (explicit 0 underruns, +/-6%% PI trim, auto-deficit 0 steady underruns, smooth 60 FPS unity recovery)\n");
+	// Subtest F (Report #318): Sustained starvation during active rollback bursts MUST NOT
+	// trigger UpdateAutoSlowPaceLocked pitch-down! Playback rate must stay strictly inside
+	// the crisp +/-0.5% clock-skew servo floor (>= 1.0 - kMaxRateShift) while crossfaded
+	// reprime handles any transient starvation cleanly.
+	{
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		uint64_t blk = 0;
+		for (int i = 0; i < 2; ++i)
+		{
+			makeToneBlock(blk++);
+			ring.PushBlock(blockBuf.data(), kDelayBlocks);
+		}
+		double nextPushMs = 12.0 / 0.80; // Severe sustained 20% starvation under heavy rollbacks
+		double nextPullMs = 10.0;
+		double nextRbMs = 50.0;
+		double minObservedRate = 2.0;
+		bool anySlowPace = false;
+		for (double now = 0.0; now <= 6000.0; now += kStepMs)
+		{
+			while (now >= nextRbMs)
+			{
+				nextRbMs += 150.0; // Periodic 4-frame rollbacks (high-RTT match burst)
+				ring.NoteRollback(4u);
+			}
+			while (now >= nextPushMs)
+			{
+				nextPushMs += 12.0 / 0.80;
+				makeToneBlock(blk++);
+				ring.PushBlock(blockBuf.data(), kDelayBlocks);
+			}
+			while (now >= nextPullMs)
+			{
+				nextPullMs += 10.0;
+				ring.Pull(pullBuf.data(), kPullFrames, kDelayBlocks);
+				if (ring.IsSlowPaceActive())
+					anySlowPace = true;
+				minObservedRate = std::min(minObservedRate, ring.GetSkewRate());
+			}
+		}
+		CHECK(!anySlowPace);
+		CHECK(!ring.IsSlowPaceActive());
+		CHECK(minObservedRate >= 1.0 - AudioLatencyRing::kMaxRateShift - 1e-6);
+		REACHED("rollback_starvation_no_auto_slow_pitch_drop");
+	}
+
+	std::printf("  [PASS] Slow-peer 49.5 FPS audio rate-matching (explicit 0 underruns, +/-6%% PI trim, auto-deficit 0 steady underruns, rollback pitch-drop immune, smooth 60 FPS unity recovery)\n");
 }
 
 void TestSlowPeerNoticeBrawlOnlineParity()
@@ -4027,6 +4072,7 @@ int main()
 		"bgm_post_match_aba_replaced_stream_skipped",
 		"bgm_post_match_pinch_stream_stopped_and_unpinned",
 		"tiny_single_block_underrun_no_reprime_blackout",
+		"rollback_starvation_no_auto_slow_pitch_drop",
 	};
 	for (const char* tag : requiredTags)
 	{

@@ -33,7 +33,12 @@ namespace RollbackGameOpt
 
 		// ---- USA Update v304 / v1.1.7 (cross_f.rpx hash 0xc80dd694) ----
 		// Level 1 table lives in RollbackGameOpt.h (kSmash4UsaV304Level1Descs) as single source of truth.
+		// BattleObjectManager::updateVisuals (0x02BF3C68) lives in Level 2 (not Level 1) because
+		// skipping it during resim leaves FighterModel+0xF1 stuck at 1 (cleared only at 0x03316448
+		// via 0x0331630C), causing FighterModel::stepSwingBone (0x03314FB8) to rewind SwingBone
+		// chains back to the stale backup buffer at 0x036B726C across rollback bursts.
 		constexpr ResimSkipHookDesc kSmash4UsaV304Level2Extra[] = {
+			{ 0x02bf3c68u, false, "BattleObjectManager::updateVisuals", { 0x7c0802a6u, 0x9421fff0u, 0x93c10008u, 0x93e1000cu } },
 			{ 0x02d88b28u, false, "EffectPreRenderPass1",               { 0x3d801035u, 0x8c0c256au, 0x2c000000u, 0x4c820020u } },
 			{ 0x02ff53fcu, false, "BattleApp::updateGraphicsAndEffects",{ 0x7c0802a6u, 0x9421ffe8u, 0x93e10014u, 0x93a1000cu } },
 		};
