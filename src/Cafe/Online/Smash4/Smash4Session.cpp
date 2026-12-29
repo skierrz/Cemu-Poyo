@@ -2523,11 +2523,20 @@ namespace Smash4Online
 				const bool readOnly = out.cssLocked || out.charPickMyLocked || out.pairedLocalReady || out.roomLocalReady;
 				smash4_online::CssMiiSpecialsOverride ovSnap{};
 				CssMiiSpecialsPickerState pickerSnap{};
+				bool hasOptTeamsSnap = false;
+				BrawlOnlineCore::RoomTeamsMode optTeamsSnap = BrawlOnlineCore::RoomTeamsMode::Ffa;
 				{
 					std::lock_guard lk(g_mtx);
 					ovSnap = g_cssMiiSpecialsOverride;
 					pickerSnap = g_cssMiiSpecialsPicker;
+					hasOptTeamsSnap = g_roomOptHasTeams;
+					optTeamsSnap = g_roomOptTeamsMode;
 				}
+				const BrawlOnlineCore::RoomTeamsMode activeTeamsSnap =
+					(out.roomSnapshot.inRoom && !hasOptTeamsSnap) ? out.roomSnapshot.teamsMode
+					: (hasOptTeamsSnap ? optTeamsSnap : out.roomSnapshot.teamsMode);
+				const bool hasTeamFlagTopLeft = CssHasTopLeftTeamFlag(
+					out.inRoomMode, activeTeamsSnap, out.inTwosPartyMode, sm);
 				const uint8_t cls = smash4_online::mii_class_from_ui_fighter_id(out.localFighterId);
 				std::array<uint8_t, 4> shownSpecials{ 0u, 0u, 0u, 0u };
 				uint8_t focusedSlot = static_cast<uint8_t>(pickerSnap.focusedRow & 3u);
@@ -2555,6 +2564,7 @@ namespace Smash4Online
 				out.cssMiiSpecialsBadgeHovered = !readOnly && !pickerSnap.open && pickerSnap.handHoveredBadge;
 				out.cssMiiSpecialsClass = cls;
 				out.cssMiiSpecialsPanelSlot = std::clamp(localPanelSlot, 0, 3);
+				out.cssMiiSpecialsHasTeamFlag = hasTeamFlagTopLeft;
 				out.cssMiiSpecials = shownSpecials;
 				out.cssMiiSpecialsFocusedSlot = focusedSlot;
 			}
@@ -7129,6 +7139,7 @@ namespace Smash4Online
 			g_cssMiiSpecialsBaselineLoaded = false;
 			g_miiSpecialsPrefsLoaded = false;
 			g_pendingCssMiiSpecialsEvents.clear();
+			g_cssMiiSpecialsPickerOrQueueActive.store(false, std::memory_order_release);
 #endif
 		}
 		{

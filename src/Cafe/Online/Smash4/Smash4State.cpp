@@ -379,6 +379,7 @@ namespace Smash4Online::Detail
 	CssMiiSpecialsPickerState g_cssMiiSpecialsPicker{};
 	bool g_cssMiiSpecialsGuestWritePending = false;
 	std::vector<PendingCssMiiSpecialsUiEvent> g_pendingCssMiiSpecialsEvents;
+	std::atomic<bool> g_cssMiiSpecialsPickerOrQueueActive{ false };
 #endif
 	uint8_t g_rememberedRoomHandicapIdx = 0u;
 	RoomHandicapCssTracker g_roomHandicapCssTracker{};

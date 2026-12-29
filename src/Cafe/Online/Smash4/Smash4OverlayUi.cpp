@@ -2302,7 +2302,14 @@ namespace
 		}
 
 		const auto layout = Smash4Online::ComputeCssMiiSpecialsLayout(
-			s4.inRoomMode, s4.cssMiiSpecialsPanelSlot, v.gx, v.gy, v.gw, v.gh, v.sc);
+			s4.inRoomMode,
+			s4.cssMiiSpecialsPanelSlot,
+			v.gx,
+			v.gy,
+			v.gw,
+			v.gh,
+			v.sc,
+			s4.cssMiiSpecialsHasTeamFlag);
 
 		const bool readOnly = s4.cssMiiSpecialsReadOnly;
 		const bool pickerOpen = !readOnly && s4.cssMiiSpecialsPickerOpen;
@@ -2321,8 +2328,12 @@ namespace
 		}
 		codeStr[4] = '\0';
 
-		// 1. Top-Left Native Smash 4 [Wrench 2122] Badge (Idle or Open Live Header; Locked Readout when Ready).
-		const auto& baseBadge = readOnly ? layout.badgeLockedRect : layout.badgeRect;
+		// 1. Native Smash 4 [Wrench 2122] Badge (Idle or Open Live Header; Locked Readout when Ready).
+		//    In Teams/2v2 CSS, idle/locked badges sit cleanly below the native top-left Team ribbon,
+		//    and while open the live header badge centers cleanly between Team ribbon and P1 above pickerRect.
+		const auto& baseBadge = readOnly
+			? layout.badgeLockedRect
+			: (pickerOpen ? layout.openBadgeRect : layout.badgeRect);
 		const bool badgeHoveredByMouse = allowMouse && baseBadge.Contains(mp.x, mp.y, 2.0f * v.sc);
 		if (!pickerOpen && allowMouse && badgeHoveredByMouse && !s_prevMouseHoveredBadge)
 		{

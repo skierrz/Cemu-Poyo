@@ -1378,6 +1378,7 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookOnSimStart(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
+		CloseCssMiiSpecialsPickerIfOpen();
 		ClearMatchLaunchTransitionCurtain();
 		if (g_state.load(std::memory_order_acquire) != State::InMatchRollback)
 			g_matchCtrlThis.store(0u, std::memory_order_release);
@@ -2497,18 +2498,21 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookCssFinalize(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		const uint32_t cssThis = ctx.gpr[3];
-		std::lock_guard lk(g_mtx);
-		if (g_cssSceneThis == cssThis || cssThis == 0u)
 		{
-			g_cssSceneThis = 0u;
-			g_onCssLive = false;
-			g_cssUpdateFrame = 0u;
-			g_cssExitingToMenu = true;
-			g_cssEntryLifecycle.OnCssFinalize();
-			g_panelLumenDoc = 0u;
-			g_cssBoundLumenTexts.clear();
-			g_panelLumenBindings.clear();
+			std::lock_guard lk(g_mtx);
+			if (g_cssSceneThis == cssThis || cssThis == 0u)
+			{
+				g_cssSceneThis = 0u;
+				g_onCssLive = false;
+				g_cssUpdateFrame = 0u;
+				g_cssExitingToMenu = true;
+				g_cssEntryLifecycle.OnCssFinalize();
+				g_panelLumenDoc = 0u;
+				g_cssBoundLumenTexts.clear();
+				g_panelLumenBindings.clear();
+			}
 		}
+		CloseCssMiiSpecialsPickerIfOpen();
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 

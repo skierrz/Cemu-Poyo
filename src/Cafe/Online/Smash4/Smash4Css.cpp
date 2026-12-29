@@ -56,6 +56,40 @@ namespace Smash4Online::Detail
 			}
 		}
 
+#if defined(ENABLE_4GLORY_PLUGIN)
+		void SyncCssMiiSpecialsActiveFlagLocked() noexcept
+		{
+			const bool active =
+				g_cssMiiSpecialsPicker.open ||
+				g_cssMiiSpecialsPicker.handHoveredBadge ||
+				!g_pendingCssMiiSpecialsEvents.empty();
+			g_cssMiiSpecialsPickerOrQueueActive.store(active, std::memory_order_release);
+		}
+
+		bool ResolveCssMiiSpecialsHasTeamFlag(bool inRoomMode) noexcept
+		{
+			bool hasOptTeams = false;
+			BrawlOnlineCore::RoomTeamsMode optTeams = BrawlOnlineCore::RoomTeamsMode::Ffa;
+			bool inTwosParty = false;
+			BrawlOnlineCore::SearchMode searchMode = BrawlOnlineCore::SearchMode::Unranked;
+			{
+				std::lock_guard lk(g_mtx);
+				hasOptTeams = g_roomOptHasTeams;
+				optTeams = g_roomOptTeamsMode;
+				inTwosParty = g_inTwosPartyMode;
+				searchMode = g_activeSearchMode;
+			}
+			BrawlOnlineCore::RoomTeamsMode activeTeams = BrawlOnlineCore::RoomTeamsMode::Ffa;
+			if (inRoomMode)
+			{
+				const auto rm = GetEffectiveRoomSnapshot();
+				activeTeams = (rm.inRoom && !hasOptTeams) ? rm.teamsMode
+					: (hasOptTeams ? optTeams : rm.teamsMode);
+			}
+			return CssHasTopLeftTeamFlag(inRoomMode, activeTeams, inTwosParty, searchMode);
+		}
+#endif
+
 		void SyncCssMiiSpecialsStateOnCss(int localSlotIdx,
 		                                  bool coinPlaced,
 		                                  uint8_t liveFid,
@@ -64,8 +98,7 @@ namespace Smash4Online::Detail
 			if (!coinPlaced)
 			{
 				std::lock_guard lk(g_mtx);
-				g_cssMiiSpecialsPicker.EnforceEditable(false);
-				g_pendingCssMiiSpecialsEvents.clear();
+				CloseCssMiiSpecialsPickerIfOpenLocked();
 				return;
 			}
 			if (!IsMiiUiFighter(liveFid))
@@ -81,6 +114,7 @@ namespace Smash4Online::Detail
 					g_cssMiiSpecialsGuestWritePending = false;
 					g_cssMiiSpecialsBaselineLoaded = false;
 					g_pendingCssMiiSpecialsEvents.clear();
+					SyncCssMiiSpecialsActiveFlagLocked();
 				}
 				return;
 			}
@@ -153,7 +187,11 @@ namespace Smash4Online::Detail
 				g_cssMiiSpecialsActiveCreateIdHex = std::move(createIdHex);
 				g_cssMiiSpecialsBaselineLoaded = true;
 				if (selectionChanged || stillSelectionChanged)
+				{
 					g_cssMiiSpecialsPicker.Reset();
+					g_pendingCssMiiSpecialsEvents.clear();
+					SyncCssMiiSpecialsActiveFlagLocked();
+				}
 				g_cssMiiSpecialsGuestWritePending = false;
 				if (shouldApply)
 				{
@@ -282,7 +320,10 @@ namespace Smash4Online::Detail
 			{
 				std::lock_guard lk(g_mtx);
 				if (!g_pendingCssMiiSpecialsEvents.empty())
+				{
 					pending.swap(g_pendingCssMiiSpecialsEvents);
+					SyncCssMiiSpecialsActiveFlagLocked();
+				}
 				const bool inRuleFlow = g_inNativeRuleFlow.load(std::memory_order_acquire);
 				const bool inMelee = g_inMeleeScene.load(std::memory_order_acquire);
 				onOnlineCss = !inRuleFlow &&
@@ -313,20 +354,19 @@ namespace Smash4Online::Detail
 			if (!canProcess || localSlotIdx < 0 || localSlotIdx >= 8)
 			{
 				std::lock_guard lk(g_mtx);
-				(void)g_cssMiiSpecialsPicker.EnforceEditable(false);
+				CloseCssMiiSpecialsPickerIfOpenLocked();
 				return;
 			}
 
-			// Update live CSS hand-cursor hover state over the top-left [Wrench 2122] badge.
-			float handX = 0.0f;
-			float handY = 0.0f;
-			const int panelSlot = inRoomMode ? std::clamp(localSlotIdx, 0, 3) : 0;
-			const bool cursorOverBadge = TryReadLocalCssCursorPos(handX, handY) &&
-				HitTestCssMiiSpecialsBadgeByLumenCursor(inRoomMode, panelSlot, handX, handY);
+			// Update live CSS hand-cursor hover state over the [Wrench 2122] badge.
+			const bool hasTeamFlagTopLeft = ResolveCssMiiSpecialsHasTeamFlag(inRoomMode);
+			const bool cursorOverBadge = IsLocalCssCursorOverMiiSpecialsBadge(
+				localSlotIdx, inRoomMode, hasTeamFlagTopLeft);
 			bool hoverEntered = false;
 			{
 				std::lock_guard lk(g_mtx);
 				hoverEntered = g_cssMiiSpecialsPicker.UpdateHandHover(true, cursorOverBadge);
+				SyncCssMiiSpecialsActiveFlagLocked();
 			}
 			if (hoverEntered)
 				g_pendingCssSfx.store(kPracticeCancelTickSeCode, std::memory_order_release);
@@ -338,6 +378,7 @@ namespace Smash4Online::Detail
 					std::lock_guard lk(g_mtx);
 					step = g_cssMiiSpecialsPicker.StepUiEvent(
 						true, ev.kind, ev.rowIdx, static_cast<int>(ev.delta), g_cssMiiSpecialsOverride.focused_slot);
+					SyncCssMiiSpecialsActiveFlagLocked();
 				}
 				ApplyCssMiiSpecialsStepOutcome(localSlotIdx, liveFid, step);
 			}
@@ -355,20 +396,53 @@ namespace Smash4Online::Detail
 #endif
 	}
 
+	void CloseCssMiiSpecialsPickerIfOpenLocked() noexcept
+	{
+#if defined(ENABLE_4GLORY_PLUGIN)
+		(void)CloseCssMiiSpecialsPickerAndClearQueue(
+			g_cssMiiSpecialsPicker, g_pendingCssMiiSpecialsEvents);
+		g_cssMiiSpecialsPickerOrQueueActive.store(false, std::memory_order_release);
+#endif
+	}
+
 	void CloseCssMiiSpecialsPickerIfOpen() noexcept
 	{
 #if defined(ENABLE_4GLORY_PLUGIN)
+		if (!g_cssMiiSpecialsPickerOrQueueActive.load(std::memory_order_acquire))
+			return;
 		std::lock_guard lk(g_mtx);
-		(void)g_cssMiiSpecialsPicker.EnforceEditable(false);
+		CloseCssMiiSpecialsPickerIfOpenLocked();
+#endif
+	}
+
+	bool IsLocalCssCursorOverMiiSpecialsBadge(
+		int localSlot,
+		bool inRoomMode,
+		bool hasTeamFlagTopLeft) noexcept
+	{
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (localSlot < 0 || localSlot >= 8)
+			return false;
+		float handX = 0.0f;
+		float handY = 0.0f;
+		const int panelSlot = inRoomMode ? std::clamp(localSlot, 0, 3) : 0;
+		return TryReadLocalCssCursorPos(handX, handY) &&
+			HitTestCssMiiSpecialsBadgeByLumenCursor(
+				inRoomMode, panelSlot, handX, handY, hasTeamFlagTopLeft);
+#else
+		(void)localSlot;
+		(void)inRoomMode;
+		(void)hasTeamFlagTopLeft;
+		return false;
 #endif
 	}
 
 	CssMiiSpecialsPickerStepResult HandleCssMiiSpecialsControllerInput(
 		int localSlot,
-		bool inRoomMode,
 		uint8_t localLiveFid,
 		bool localCoinPlaced,
 		bool canEdit,
+		bool cursorOverBadge,
 		uint32_t edgePress,
 		uint32_t dirStep) noexcept
 	{
@@ -379,29 +453,24 @@ namespace Smash4Online::Detail
 		    Rollback::IsSessionRunning() || Rollback::IsResimulating())
 		{
 			std::lock_guard lk(g_mtx);
-			(void)g_cssMiiSpecialsPicker.EnforceEditable(false);
+			CloseCssMiiSpecialsPickerIfOpenLocked();
 			return step;
 		}
-
-		float handX = 0.0f;
-		float handY = 0.0f;
-		const int panelSlot = inRoomMode ? std::clamp(localSlot, 0, 3) : 0;
-		const bool cursorOverBadge = TryReadLocalCssCursorPos(handX, handY) &&
-			HitTestCssMiiSpecialsBadgeByLumenCursor(inRoomMode, panelSlot, handX, handY);
 
 		{
 			std::lock_guard lk(g_mtx);
 			step = g_cssMiiSpecialsPicker.StepController(
 				true, cursorOverBadge, edgePress, dirStep, g_cssMiiSpecialsOverride.focused_slot);
+			SyncCssMiiSpecialsActiveFlagLocked();
 		}
 		ApplyCssMiiSpecialsStepOutcome(localSlot, localLiveFid, step);
 		return step;
 #else
 		(void)localSlot;
-		(void)inRoomMode;
 		(void)localLiveFid;
 		(void)localCoinPlaced;
 		(void)canEdit;
+		(void)cursorOverBadge;
 		(void)edgePress;
 		(void)dirStep;
 		return CssMiiSpecialsPickerStepResult{};
@@ -6212,7 +6281,10 @@ namespace Smash4Online
 		if (Rollback::IsSessionRunning() || Rollback::IsResimulating())
 			return false;
 		if (g_bootJoinCurtainActive.load(std::memory_order_acquire) ||
-		    g_quickChatOpen.load(std::memory_order_acquire))
+		    g_quickChatOpen.load(std::memory_order_acquire) ||
+		    g_inPracticeQueue.load(std::memory_order_acquire) ||
+		    g_inOnlineStageStrike.load(std::memory_order_acquire) ||
+		    g_nativePopupOpen.load(std::memory_order_acquire))
 		{
 			return false;
 		}
@@ -6236,6 +6308,7 @@ namespace Smash4Online
 		const int8_t clampedDelta = (delta > 0) ? int8_t{ +1 } : ((delta < 0) ? int8_t{ -1 } : int8_t{ 0 });
 		g_pendingCssMiiSpecialsEvents.push_back(
 			PendingCssMiiSpecialsUiEvent{ kind, static_cast<uint8_t>(rowIdx & 3u), clampedDelta });
+		SyncCssMiiSpecialsActiveFlagLocked();
 		return true;
 #else
 		(void)kind;

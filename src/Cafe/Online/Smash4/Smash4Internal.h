@@ -463,6 +463,7 @@ namespace Smash4Online::Detail
 	extern CssMiiSpecialsPickerState g_cssMiiSpecialsPicker;
 	extern bool g_cssMiiSpecialsGuestWritePending;
 	extern std::vector<PendingCssMiiSpecialsUiEvent> g_pendingCssMiiSpecialsEvents;
+	extern std::atomic<bool> g_cssMiiSpecialsPickerOrQueueActive;
 #endif
 	struct RoomHandicapCssTracker
 	{
@@ -1319,13 +1320,18 @@ namespace Smash4Online::Detail
 	ResolvedOnlineModeRules ResolveCurrentOnlineModeRules(BrawlOnlineCore::SearchMode mode) noexcept;
 	void WriteCssMiiSpecialsToGuestSlot(uint32_t cssSlotIdx, const std::array<uint8_t, 4>& specials) noexcept;
 	bool IsCssMiiSpecialsPickerOpen() noexcept;
+	void CloseCssMiiSpecialsPickerIfOpenLocked() noexcept;
 	void CloseCssMiiSpecialsPickerIfOpen() noexcept;
-	CssMiiSpecialsPickerStepResult HandleCssMiiSpecialsControllerInput(
+	bool IsLocalCssCursorOverMiiSpecialsBadge(
 		int localSlot,
 		bool inRoomMode,
+		bool hasTeamFlagTopLeft) noexcept;
+	CssMiiSpecialsPickerStepResult HandleCssMiiSpecialsControllerInput(
+		int localSlot,
 		uint8_t localLiveFid,
 		bool localCoinPlaced,
 		bool canEdit,
+		bool cursorOverBadge,
 		uint32_t edgePress,
 		uint32_t dirStep) noexcept;
 #if defined(ENABLE_4GLORY_PLUGIN)

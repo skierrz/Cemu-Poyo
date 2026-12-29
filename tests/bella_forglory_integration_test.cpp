@@ -17213,6 +17213,202 @@ namespace
 			}
 		}
 
+		// 6. P0 #1: Teams Room (Teams / RandomTeams / RainbowTeams / RainbowRandom) & 2v2 Unranked
+		//    top-left "Red Team" / "Blue Team" / "Green Team" ribbon clearance + unobstructed HookCssTeamFlagClick.
+		{
+			// CssHasTopLeftTeamFlag truth table across all room & matchmaking modes.
+			BFG_CHECK(!CssHasTopLeftTeamFlag(false, BrawlOnlineCore::RoomTeamsMode::Ffa, false, BrawlOnlineCore::SearchMode::Unranked));
+			BFG_CHECK(!CssHasTopLeftTeamFlag(false, BrawlOnlineCore::RoomTeamsMode::Ffa, false, BrawlOnlineCore::SearchMode::Ranked));
+			BFG_CHECK(!CssHasTopLeftTeamFlag(false, BrawlOnlineCore::RoomTeamsMode::Ffa, false, BrawlOnlineCore::SearchMode::Direct));
+			BFG_CHECK(!CssHasTopLeftTeamFlag(true, BrawlOnlineCore::RoomTeamsMode::Ffa, false, BrawlOnlineCore::SearchMode::Unranked));
+			BFG_CHECK(CssHasTopLeftTeamFlag(true, BrawlOnlineCore::RoomTeamsMode::Teams, false, BrawlOnlineCore::SearchMode::Unranked));
+			BFG_CHECK(CssHasTopLeftTeamFlag(true, BrawlOnlineCore::RoomTeamsMode::RandomTeams, false, BrawlOnlineCore::SearchMode::Unranked));
+			BFG_CHECK(CssHasTopLeftTeamFlag(true, BrawlOnlineCore::RoomTeamsMode::RainbowTeams, false, BrawlOnlineCore::SearchMode::Unranked));
+			BFG_CHECK(CssHasTopLeftTeamFlag(true, BrawlOnlineCore::RoomTeamsMode::RainbowRandom, false, BrawlOnlineCore::SearchMode::Unranked));
+			BFG_CHECK(CssHasTopLeftTeamFlag(false, BrawlOnlineCore::RoomTeamsMode::Ffa, true, BrawlOnlineCore::SearchMode::Unranked));
+			BFG_CHECK(CssHasTopLeftTeamFlag(false, BrawlOnlineCore::RoomTeamsMode::Ffa, false, BrawlOnlineCore::SearchMode::Twos));
+
+			// Across 720p, 1080p, 1440p, and 2560x1080 pillarbox, verify zero overlap with native team-flag rect
+			// in both 2v2 Unranked (2-panel, slots 0..1) and 4-panel Teams Room (slots 0..3).
+			for (const auto& vc : cases)
+			{
+				const float sc = vc.gh / 720.0f;
+				auto verifyTeamsClearance = [&](bool inRoom, int slot) {
+					const auto tf = ComputeCssNativeTeamFlagRect(inRoom, slot, vc.gx, vc.gy, vc.gw, vc.gh, sc);
+					const auto L = ComputeCssMiiSpecialsLayout(inRoom, slot, vc.gx, vc.gy, vc.gw, vc.gh, sc, true);
+
+					// Idle & locked badges sit strictly below native team ribbon with clean gap and inside portrait.
+					BFG_CHECK(!L.badgeRect.Overlaps(tf));
+					BFG_CHECK(!L.badgeLockedRect.Overlaps(tf));
+					BFG_CHECK(L.badgeRect.y0 >= tf.y1 + 6.0f * sc);
+					BFG_CHECK(L.badgeRect.x0 > L.cardRect.x0 && L.badgeRect.x1 < L.cardRect.x0 + L.cardRect.Width() * 0.34f);
+					BFG_CHECK(L.badgeRect.y1 < vc.gy + 0.715f * vc.gh); // strictly above fighter shoulder/nameplate
+					BFG_CHECK(L.badgeLockedRect.Width() < L.badgeRect.Width());
+
+					// Open header badge sits cleanly centered between native team ribbon and top-right P1, above pickerRect.
+					BFG_CHECK(!L.openBadgeRect.Overlaps(tf));
+					BFG_CHECK(L.openBadgeRect.x0 > tf.x1);
+					BFG_CHECK(L.openBadgeRect.x1 < L.cardRect.x0 + L.cardRect.Width() * 0.67f);
+					BFG_CHECK(!L.openBadgeRect.Overlaps(L.pickerRect));
+					BFG_CHECK(L.openBadgeRect.y1 < L.pickerRect.y0);
+
+					// Open 4-row picker sits strictly below native team ribbon, strictly above Tag bar, rows >= 28*sc.
+					BFG_CHECK(!L.pickerRect.Overlaps(tf));
+					BFG_CHECK(L.pickerRect.y0 > tf.y1);
+					BFG_CHECK(L.pickerRect.y1 < L.portraitRect.y1);
+					BFG_CHECK(L.pickerRect.x0 > L.cardRect.x0 && L.pickerRect.x1 < L.cardRect.x1);
+					float prevY1 = L.pickerRect.y0;
+					for (size_t r = 0u; r < 4u; ++r)
+					{
+						const auto& rl = L.rows[r];
+						BFG_CHECK(rl.rowRect.y0 > prevY1 && rl.rowRect.y1 < L.pickerRect.y1);
+						BFG_CHECK(rl.rowRect.Height() >= 28.0f * sc);
+						BFG_CHECK((rl.rightArrowRect.x0 - rl.leftArrowRect.x1) >= 160.0f * sc);
+						prevY1 = rl.rowRect.y1;
+					}
+				};
+
+				verifyTeamsClearance(false, 0);
+				verifyTeamsClearance(false, 1);
+				for (int s = 0; s < 4; ++s)
+					verifyTeamsClearance(true, s);
+			}
+
+			// Lumen 1920x1080 cursor hit-testing in Teams/2v2 CSS: NEVER steals any click inside teamFlagRect
+			// (center, corners, bottom-left tip), while accurately hitting the repositioned badge below it.
+			auto verifyTeamsHitTest = [](bool inRoom, int slot) {
+				const auto tf = ComputeCssNativeTeamFlagRect(
+					inRoom, slot, 0.0f, 0.0f, kCssLumenCanvasWidth, kCssLumenCanvasHeight, 1.5f);
+				const auto L = ComputeCssMiiSpecialsLayout(
+					inRoom, slot, 0.0f, 0.0f, kCssLumenCanvasWidth, kCssLumenCanvasHeight, 1.5f, true);
+
+				// Even expanded by the +8px Lumen hand-tip margin, badgeRect must not touch teamFlagRect.
+				BFG_CHECK(!L.badgeRect.Overlaps(tf, 8.0f));
+
+				// Every point inside native "Red Team" / "Blue Team" ribbon strictly misses Mii badge!
+				BFG_CHECK(!HitTestCssMiiSpecialsBadgeByLumenCursor(inRoom, slot, (tf.x0 + tf.x1) * 0.5f, (tf.y0 + tf.y1) * 0.5f, true));
+				BFG_CHECK(!HitTestCssMiiSpecialsBadgeByLumenCursor(inRoom, slot, tf.x0 + 2.0f, tf.y0 + 10.0f, true));
+				BFG_CHECK(!HitTestCssMiiSpecialsBadgeByLumenCursor(inRoom, slot, tf.x1 - 1.0f, tf.y1 - 1.0f, true));
+				BFG_CHECK(!HitTestCssMiiSpecialsBadgeByLumenCursor(inRoom, slot, tf.x0 + 4.0f, tf.y1, true));
+
+				// Repositioned badge directly below team ribbon hits cleanly.
+				BFG_CHECK(HitTestCssMiiSpecialsBadgeByLumenCursor(
+					inRoom, slot, (L.badgeRect.x0 + L.badgeRect.x1) * 0.5f, (L.badgeRect.y0 + L.badgeRect.y1) * 0.5f, true));
+			};
+			verifyTeamsHitTest(false, 0);
+			verifyTeamsHitTest(false, 1);
+			for (int s = 0; s < 4; ++s)
+				verifyTeamsHitTest(true, s);
+		}
+
+		// 7. P0 #2: Fail-closed shutdown clears open picker, hover state, AND queued mouse UI events
+		//    (across HookOnSimStart / HookCssFinalize / Stage Strike / Practice / non-CSS transitions).
+		{
+			CssMiiSpecialsPickerState pk{};
+			std::vector<CssMiiSpecialsUiEventKind> pendingMouseEvents;
+			// Open picker, simulate hover, and enqueue stale mouse events right as CSS exits.
+			(void)pk.StepController(true, true, kCssMiiPickerBtnA, 0u, 0u);
+			BFG_CHECK(pk.open);
+			pk.handHoveredBadge = true;
+			pendingMouseEvents.push_back(CssMiiSpecialsUiEventKind::ToggleOpen);
+			pendingMouseEvents.push_back(CssMiiSpecialsUiEventKind::CycleRow);
+
+			BFG_CHECK(CloseCssMiiSpecialsPickerAndClearQueue(pk, pendingMouseEvents));
+			BFG_CHECK(!pk.open);
+			BFG_CHECK(!pk.handHoveredBadge);
+			BFG_CHECK(pendingMouseEvents.empty());
+
+			// Idempotent when already closed and queue empty (returns false).
+			BFG_CHECK(!CloseCssMiiSpecialsPickerAndClearQueue(pk, pendingMouseEvents));
+
+			// Even if picker was closed with a queued mouse ToggleOpen right before HookCssFinalize / HookOnSimStart,
+			// fail-closed close wipes the pending queue so CSS re-entry never pops the picker open uninvited.
+			pendingMouseEvents.push_back(CssMiiSpecialsUiEventKind::ToggleOpen);
+			BFG_CHECK(CloseCssMiiSpecialsPickerAndClearQueue(pk, pendingMouseEvents));
+			BFG_CHECK(!pk.open && pendingMouseEvents.empty());
+		}
+
+		// 8. P1 #1: Multi-poll same-frame A leak guard while hovering [Wrench 2122].
+		{
+			const uint32_t maskOffBadge = ComputeCssMiiSpecialsClosedStripMask(false);
+			BFG_CHECK((maskOffBadge & kCssMiiPickerDpadMask) == kCssMiiPickerDpadMask);
+			BFG_CHECK((maskOffBadge & kCssMiiPickerBtnA) == 0u); // off-badge A passes through to CSS
+
+			const uint32_t maskOnBadge = ComputeCssMiiSpecialsClosedStripMask(true);
+			BFG_CHECK((maskOnBadge & kCssMiiPickerDpadMask) == kCssMiiPickerDpadMask);
+			BFG_CHECK((maskOnBadge & kCssMiiPickerBtnA) == kCssMiiPickerBtnA); // hovered A stripped on newFrame==false polls
+		}
+
+		// 9. P1 #2: Cross-source same-frame open -> immediate close race AND D-Pad open -> immediate cycle race.
+		{
+			ModalInputCrossSourceDeduper deduper{};
+			CssMiiSpecialsPickerState pk{};
+			constexpr uint64_t kFrame = 420u;
+			constexpr int64_t kNowUs = 10'000'000;
+
+			// Non-trigger button (A pressed off-badge) MUST NOT touch deduper.
+			BFG_CHECK(FilterCssMiiSpecialsClosedOpenTrigger(deduper, 0u, kFrame, kNowUs, false, kCssMiiPickerBtnA, 0u) == 0u);
+			BFG_CHECK(deduper.lastPressSrcIdx == UINT32_MAX && deduper.lastDirSrcIdx == UINT32_MAX);
+
+			// Source 0 (VPAD) opens picker via badge-hovered A; mirrored Source 2 (GC) polls same frame with A.
+			const uint32_t openA = FilterCssMiiSpecialsClosedOpenTrigger(
+				deduper, 0u, kFrame, kNowUs, true, kCssMiiPickerBtnA, 0u);
+			BFG_CHECK(openA == kCssMiiPickerBtnA);
+			auto st0 = pk.StepController(true, true, openA, 0u, 0u);
+			BFG_CHECK(st0.action == CssMiiSpecialsPickerAction::Open && pk.open);
+
+			// Source 2 now sees picker open and runs g_modalCrossSourceDeduper.Filter -> A is suppressed, picker stays OPEN!
+			uint32_t src2Dir = 0u;
+			uint32_t src2Press = kCssMiiPickerBtnA;
+			deduper.Filter(2u, kFrame, kNowUs + 1000, src2Dir, src2Press);
+			BFG_CHECK(src2Press == 0u);
+			auto st2 = pk.StepController(true, true, src2Press, src2Dir, 0u);
+			BFG_CHECK(st2.action == CssMiiSpecialsPickerAction::None && pk.open);
+
+			// Close on Source 0 (next frame + 30ms later) via A, then Source 2 polls same frame while closed+hovered:
+			// Source 2 MUST NOT immediately re-open the picker on the same frame!
+			uint32_t closeDir0 = 0u;
+			uint32_t closePress0 = kCssMiiPickerBtnA;
+			deduper.Filter(0u, kFrame + 2u, kNowUs + 35'000, closeDir0, closePress0);
+			auto stClose = pk.StepController(true, true, closePress0, closeDir0, 0u);
+			BFG_CHECK(stClose.action == CssMiiSpecialsPickerAction::Close && !pk.open);
+			const uint32_t reopenTry2 = FilterCssMiiSpecialsClosedOpenTrigger(
+				deduper, 2u, kFrame + 2u, kNowUs + 36'000, true, kCssMiiPickerBtnA, 0u);
+			BFG_CHECK(reopenTry2 == 0u && !pk.open);
+
+			// D-Pad Right open on Source 0 -> Source 2 polls same frame with D-Pad Right:
+			// BOTH edgePress AND dirStep are suppressed so picker opens cleanly without a phantom +1 move cycle!
+			const uint32_t openDpad = FilterCssMiiSpecialsClosedOpenTrigger(
+				deduper, 0u, kFrame + 5u, kNowUs + 90'000, false, kCssMiiPickerBtnRight, kCssMiiPickerBtnRight);
+			BFG_CHECK(openDpad == kCssMiiPickerBtnRight);
+			auto stOpenDpad = pk.StepController(true, false, openDpad, 0u, 0u);
+			BFG_CHECK(stOpenDpad.action == CssMiiSpecialsPickerAction::Open && pk.open);
+			uint32_t src2DpadDir = kCssMiiPickerBtnRight;
+			uint32_t src2DpadPress = kCssMiiPickerBtnRight;
+			deduper.Filter(2u, kFrame + 5u, kNowUs + 91'000, src2DpadDir, src2DpadPress);
+			BFG_CHECK(src2DpadDir == 0u && src2DpadPress == 0u);
+			auto stAfterDpad = pk.StepController(true, false, src2DpadPress, src2DpadDir, 0u);
+			BFG_CHECK(stAfterDpad.action == CssMiiSpecialsPickerAction::None && pk.open);
+		}
+
+		// 10. P2 #1: Modal close-release drain swallows held frames AND the exact falling-edge release frame.
+		{
+			bool latch = true;
+			// While button is still held after close -> swallow frame and keep latch armed.
+			BFG_CHECK(ShouldDrainModalCloseReleaseFrame(latch, kCssMiiPickerBtnB, 0u));
+			BFG_CHECK(latch);
+			// Exact falling-edge release frame (hold == 0, release != 0) -> swallow frame AND disarm latch!
+			BFG_CHECK(ShouldDrainModalCloseReleaseFrame(latch, 0u, kCssMiiPickerBtnB));
+			BFG_CHECK(!latch);
+			// Next frame (neutral or new press) passes through cleanly.
+			BFG_CHECK(!ShouldDrainModalCloseReleaseFrame(latch, 0u, 0u));
+			BFG_CHECK(!ShouldDrainModalCloseReleaseFrame(latch, kCssMiiPickerBtnA, 0u));
+			// If button was already fully released before next poll (hold == 0, release == 0) -> disarm without swallowing.
+			latch = true;
+			BFG_CHECK(!ShouldDrainModalCloseReleaseFrame(latch, 0u, 0u));
+			BFG_CHECK(!latch);
+		}
+
 		std::printf("  [PASS] Suite 76: 0.3.28 Native Smash 4 CSS Mii Specials Card-Bound Picker, 36 Moves & Hit-Test\n");
 	}
 
