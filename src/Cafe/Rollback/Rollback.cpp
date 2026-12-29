@@ -2735,7 +2735,14 @@ namespace Rollback
 		g_simFrame = 0;
 		g_simFrameAtomic.store(0, std::memory_order_release);
 		g_lastMatchRamHashAtomic.store(0, std::memory_order_release);
+		ResetNonGcPadMonotonicHistory();
 		ResetDelayedLocalMappedVpadHold();
+		nsyshid::GameCubeAdapterDevice::StopAllHostRumble();
+		if (auto c = InputManager::instance().get_vpad_controller(0))
+			c->clear_rumble();
+		for (int i = 0; i < InputManager::kMaxWPADControllers; ++i)
+			if (auto w = InputManager::instance().get_wpad_controller(i))
+				w->stop_rumble();
 		coreIndex = g_baseHle.coreIndex;
 		g_virtualCycles.store(g_baseHle.virtualCycles, std::memory_order_relaxed);
 		g_nextVsyncCycle = g_baseHle.nextVsyncCycle;

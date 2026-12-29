@@ -3705,6 +3705,11 @@ namespace
 				CHECK(ov.presentStride == 1u);
 				CHECK(!ov.muteAudio);
 				CHECK(!Smash4Spectate::IsHostAudioMutedForTest());
+				const auto ps = Smash4Spectate::GetLastPacingStateForTest();
+				CHECK(ps.targetSpeed == 1.0f);
+				CHECK(!ps.fastForward);
+				CHECK(!ps.skipPresent);
+				CHECK(ps.resetPacer);
 				const auto pill = Smash4SpectateOverlay::BuildPillTextPlan(ov);
 				CHECK(pill.clickableGoLive);
 				picojson::value sv;
