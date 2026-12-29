@@ -11,6 +11,7 @@
 #include "Cafe/Online/Smash4/Smash4CssChromePlan.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "input/api/GameCube/GCPadStatus.h"
+#include "smash4_online/random_fighter_pool.h"
 #include "smash4_online/weighted_random_stage_pool.h"
 
 #include <algorithm>
@@ -1127,8 +1128,28 @@ namespace Smash4Online
 		if (pool.empty())
 			pool.assign(std::begin(kDefaultStages), std::end(kDefaultStages));
 
-		outStageId = smash4_online::draw_weighted_stage_deterministic(
-			baseSeed, rematchIndex, pool, linkedStages, prevStageId);
+		// Draw from the two-level family + variant shuffle bag keyed on (baseSeed, rematchIndex)
+		// so Unranked G1 (index 0) and rematches G2..GN (index 1..N-1) cycle every legal family
+		// and linked variant evenly with zero back-to-back same-family repeats. If a caller
+		// passed a prevStageId outside the bag sequence whose family matches this slot, fall back
+		// to deterministic prev-family avoidance so no same-family transition ever occurs.
+		uint8_t picked = smash4_online::draw_weighted_stage_from_bag_index(
+			baseSeed, rematchIndex, pool, linkedStages);
+		if (prevStageId != smash4_online::kNoStageId)
+		{
+			const auto buckets = smash4_online::build_stage_family_buckets(pool, linkedStages);
+			if (buckets.size() > 1u)
+			{
+				const size_t prevFam = smash4_online::find_stage_family_index(buckets, prevStageId);
+				const size_t pickedFam = smash4_online::find_stage_family_index(buckets, picked);
+				if (prevFam != smash4_online::kNoStageFamily && pickedFam == prevFam)
+				{
+					picked = smash4_online::draw_weighted_stage_deterministic(
+						baseSeed, rematchIndex, pool, linkedStages, prevStageId);
+				}
+			}
+		}
+		outStageId = picked;
 	}
 
 	inline constexpr uint64_t kAbortReturnFallbackDeadlineFrames = 180u;
@@ -3210,6 +3231,18 @@ namespace Smash4Online
 		const uint32_t drawIdx = (roomMatchSeq > 0u) ? (roomMatchSeq - 1u) : 0u;
 		return smash4_online::draw_weighted_stage_from_bag_index_u16(
 			baseSeed, drawIdx, stages, linkedStages);
+	}
+
+	// Family-weighted shuffle-bag sequence draw for Unranked Game 1 (gameIndex=0) and rematches
+	// (gameIndex=1..N), sharing one canonical outer-family + inner-variant bag across the set.
+	inline uint8_t SelectUnrankedRandomBagStage(
+		const std::vector<uint16_t>& stages,
+		const std::vector<std::vector<uint8_t>>& linkedStages,
+		uint64_t baseSeed,
+		uint32_t gameIndex = 0u) noexcept
+	{
+		return smash4_online::draw_weighted_stage_from_bag_index_u16(
+			baseSeed, gameIndex, stages, linkedStages);
 	}
 
 	// Codepoint-safe UTF-8 truncator so multi-byte Japanese/Unicode player names are never
@@ -6461,12 +6494,35 @@ namespace Smash4Online
 	}
 
 	// Record whether each active slot selected Random (0u or 200u) BEFORE ResolveRandomFighters overwrites
-	// fighterId with the deterministic starter roll so SSS Hero Preview cards keep showing "? / Random".
+	// fighterId with the deterministic roll so SSS Hero Preview cards keep showing "? / Random".
 	inline void MarkRandomPicksBeforeResolve(MatchSetup& setup) noexcept
 	{
 		for (auto& p : setup.players)
 		{
 			p.isRandomPick = p.active && IsRandomFighterUiOrInternalId(p.fighterId);
+		}
+	}
+
+	// Pure, cross-peer deterministic Random fighter & costume resolver backed by shared
+	// smash4_online::roll_random_fighter_for_slot (SplitMix64, full 55-fighter +DLC or
+	// 48-fighter No-DLC non-Mii roster, independent per-slot fighter and costume streams).
+	inline void ResolveRandomFightersPure(
+		MatchSetup& setup,
+		std::string_view matchContext,
+		uint32_t gameCounter,
+		bool includeDlc,
+		smash4_online::FighterCostumeCountFn costumeCountFn = nullptr) noexcept
+	{
+		const auto roster = smash4_online::eligible_random_fighter_roster(includeDlc);
+		for (size_t s = 0u; s < setup.players.size(); ++s)
+		{
+			auto& p = setup.players[s];
+			if (!p.active || !IsRandomFighterUiOrInternalId(p.fighterId))
+				continue;
+			const auto roll = smash4_online::roll_random_fighter_for_slot(
+				matchContext, gameCounter, static_cast<uint8_t>(s), roster, costumeCountFn);
+			p.fighterId = roll.fighter_id;
+			p.costumeId = roll.costume_id;
 		}
 	}
 
