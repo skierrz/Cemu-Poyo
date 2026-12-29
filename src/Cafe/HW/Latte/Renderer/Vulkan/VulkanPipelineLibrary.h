@@ -12,11 +12,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <list>
+#include <mutex>
 #include <optional>
 #include <string_view>
 #include <unordered_map>
@@ -190,6 +194,242 @@ namespace VulkanGpl
 			return 0u;
 		return in.rasterizerDiscardEnable ? 2u : 4u;
 	}
+
+	enum class PreRastDslSlotKind : uint8_t
+	{
+		NullHandle = 0,       // VK_NULL_HANDLE (independent set owned by FragmentShader)
+		Vertex = 1,           // set 0: vertex shader DSL
+		Pixel = 2,            // set 1: pixel shader DSL
+		EmptyPlaceholder = 3, // set 1: non-null empty DSL (bindingCount == 0) matching InitDescriptorSetLayouts
+		Geometry = 4,         // set 2: geometry shader DSL
+	};
+
+	struct PreRastLayoutPlan
+	{
+		uint32_t setLayoutCount = 0;
+		std::array<PreRastDslSlotKind, 3> slots = {
+			PreRastDslSlotKind::NullHandle,
+			PreRastDslSlotKind::NullHandle,
+			PreRastDslSlotKind::NullHandle
+		};
+
+		bool operator==(const PreRastLayoutPlan& rhs) const noexcept = default;
+	};
+
+	// Plans the descriptor set layout slots for the Pre-Rasterization library so
+	// the union of linked library layouts always matches m_pipelineLayout
+	// (VUID-VkGraphicsPipelineCreateInfo-flags-06730 & 06729).
+	// When rasterizerDiscardEnable is true, no FragmentShader library is linked,
+	// so PreRast must carry the exact same set slots as m_pipelineLayout:
+	//   set 0 = VS
+	//   set 1 = PS if hasPixelDsl, else non-null empty placeholder if hasGeometryDsl
+	//   set 2 = GS if hasGeometryDsl
+	inline PreRastLayoutPlan PlanPreRastPipelineLayout(
+		bool rasterizerDiscardEnable,
+		bool hasPixelDsl,
+		bool hasGeometryDsl) noexcept
+	{
+		PreRastLayoutPlan plan{};
+		plan.slots[0] = PreRastDslSlotKind::Vertex;
+		plan.setLayoutCount = 1;
+
+		if (rasterizerDiscardEnable)
+		{
+			if (hasPixelDsl)
+			{
+				plan.slots[1] = PreRastDslSlotKind::Pixel;
+				plan.setLayoutCount = 2;
+			}
+			else if (hasGeometryDsl)
+			{
+				plan.slots[1] = PreRastDslSlotKind::EmptyPlaceholder;
+				plan.setLayoutCount = 2;
+			}
+
+			if (hasGeometryDsl)
+			{
+				plan.slots[2] = PreRastDslSlotKind::Geometry;
+				plan.setLayoutCount = 3;
+			}
+		}
+		else if (hasGeometryDsl)
+		{
+			plan.slots[1] = PreRastDslSlotKind::NullHandle;
+			plan.slots[2] = PreRastDslSlotKind::Geometry;
+			plan.setLayoutCount = 3;
+		}
+
+		return plan;
+	}
+
+	struct DynamicStateList
+	{
+		std::array<VkDynamicState, 4> states{};
+		uint32_t count = 0;
+
+		bool Contains(VkDynamicState state) const noexcept
+		{
+			for (uint32_t i = 0; i < count; ++i)
+			{
+				if (states[i] == state)
+					return true;
+			}
+			return false;
+		}
+
+		bool operator==(const DynamicStateList& rhs) const noexcept
+		{
+			if (count != rhs.count)
+				return false;
+			for (uint32_t i = 0; i < count; ++i)
+			{
+				if (states[i] != rhs.states[i])
+					return false;
+			}
+			return true;
+		}
+	};
+
+	// Dynamic states for each GPL subset.
+	// VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT is declared on PreRast,
+	// FragShader, AND FragOutput whenever enabled so:
+	// - 2-library rasterizerDiscardEnable==VK_TRUE pipelines preserve dynamic feedback
+	//   loop state on the command buffer (VUID-vkCmdDraw-None-08877 / vkCmdDrawIndexed-None-08877).
+	// - Cross-vendor and VVL subset checks (Khronos Vulkan-Docs #2504) stay satisfied.
+	inline DynamicStateList BuildPreRastDynamicStates(
+		bool dynamicDepthBias,
+		bool dynamicAttachmentFeedbackLoop) noexcept
+	{
+		DynamicStateList list{};
+		list.states[list.count++] = VK_DYNAMIC_STATE_VIEWPORT;
+		list.states[list.count++] = VK_DYNAMIC_STATE_SCISSOR;
+		if (dynamicDepthBias)
+			list.states[list.count++] = VK_DYNAMIC_STATE_DEPTH_BIAS;
+		if (dynamicAttachmentFeedbackLoop)
+			list.states[list.count++] = VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT;
+		return list;
+	}
+
+	inline DynamicStateList BuildFragShaderDynamicStates(
+		bool dynamicAttachmentFeedbackLoop) noexcept
+	{
+		DynamicStateList list{};
+		if (dynamicAttachmentFeedbackLoop)
+			list.states[list.count++] = VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT;
+		return list;
+	}
+
+	inline DynamicStateList BuildFragOutputDynamicStates(
+		bool dynamicBlendConstants,
+		bool dynamicAttachmentFeedbackLoop) noexcept
+	{
+		DynamicStateList list{};
+		if (dynamicBlendConstants)
+			list.states[list.count++] = VK_DYNAMIC_STATE_BLEND_CONSTANTS;
+		if (dynamicAttachmentFeedbackLoop)
+			list.states[list.count++] = VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT;
+		return list;
+	}
+
+	// Reference-safe shutdown barrier for concurrent pipeline library cache calls.
+	// Uses seq_cst Dekker ordering between m_shuttingDown and m_activeCalls so:
+	// - Active callers take zero mutex locks on the non-shutdown hot path.
+	// - BeginShutdownAndWait() never returns while any in-flight call holds a Guard.
+	class ActiveCallBarrier
+	{
+	public:
+		class Guard
+		{
+		public:
+			explicit Guard(ActiveCallBarrier* barrier) noexcept
+				: m_barrier(barrier)
+			{
+				if (m_barrier)
+					m_active = m_barrier->TryEnter();
+			}
+
+			Guard(const Guard&) = delete;
+			Guard& operator=(const Guard&) = delete;
+
+			~Guard()
+			{
+				if (m_active && m_barrier)
+					m_barrier->Leave();
+			}
+
+			bool IsActive() const noexcept { return m_active; }
+
+		private:
+			ActiveCallBarrier* m_barrier = nullptr;
+			bool m_active = false;
+		};
+
+		bool IsShuttingDown() const noexcept
+		{
+			return m_shuttingDown.load(std::memory_order_acquire);
+		}
+
+		uint32_t ActiveCount() const noexcept
+		{
+			return m_activeCalls.load(std::memory_order_acquire);
+		}
+
+		// Marks shutdown active and blocks until all in-flight Guards have unwound.
+		// Returns true for the first caller that transitions active -> shutting down.
+		template <typename SlowCallback>
+		bool BeginShutdownAndWait(std::chrono::milliseconds slowWarnInterval, SlowCallback&& onSlowDrain)
+		{
+			const bool wasShuttingDown = m_shuttingDown.exchange(true, std::memory_order_seq_cst);
+			std::unique_lock lock(m_mutex);
+			bool notifiedSlow = false;
+			while (m_activeCalls.load(std::memory_order_seq_cst) != 0)
+			{
+				if (!m_cv.wait_for(lock, slowWarnInterval, [this]() {
+					return m_activeCalls.load(std::memory_order_seq_cst) == 0;
+				}))
+				{
+					if (!notifiedSlow)
+					{
+						notifiedSlow = true;
+						const uint32_t remaining = m_activeCalls.load(std::memory_order_acquire);
+						lock.unlock();
+						onSlowDrain(remaining);
+						lock.lock();
+					}
+				}
+			}
+			return !wasShuttingDown;
+		}
+
+	private:
+		bool TryEnter() noexcept
+		{
+			if (m_shuttingDown.load(std::memory_order_acquire))
+				return false;
+			m_activeCalls.fetch_add(1, std::memory_order_seq_cst);
+			if (m_shuttingDown.load(std::memory_order_seq_cst))
+			{
+				Leave();
+				return false;
+			}
+			return true;
+		}
+
+		void Leave() noexcept
+		{
+			if (m_activeCalls.fetch_sub(1, std::memory_order_seq_cst) == 1 &&
+				m_shuttingDown.load(std::memory_order_seq_cst))
+			{
+				std::lock_guard lock(m_mutex);
+				m_cv.notify_all();
+			}
+		}
+
+		std::atomic<bool> m_shuttingDown{ false };
+		std::atomic<uint32_t> m_activeCalls{ 0 };
+		std::mutex m_mutex;
+		std::condition_variable m_cv;
+	};
 
 	// Deterministic 64-bit SplitMix-based hash combiner.
 	class HashCombiner
@@ -480,6 +720,7 @@ namespace VulkanGpl
 		bool hasDepthClipExt = false;
 		VkBool32 depthClipEnable = VK_FALSE;
 		bool dynamicDepthBias = false;
+		bool dynamicAttachmentFeedbackLoop = false;
 		bool robustBufferAccess = false;
 
 		bool operator==(const PreRasterizationKey& rhs) const noexcept = default;
@@ -494,6 +735,7 @@ namespace VulkanGpl
 			const VkPipelineRasterizationStateCreateInfo& rast,
 			const VkPipelineRasterizationDepthClipStateCreateInfoEXT* depthClipExt,
 			bool hasDynamicDepthBias,
+			bool hasDynamicAttachmentFeedbackLoop,
 			bool useRobustBufferAccess) noexcept
 		{
 			PreRasterizationKey key{};
@@ -523,6 +765,7 @@ namespace VulkanGpl
 				key.depthClipEnable = depthClipExt->depthClipEnable ? VK_TRUE : VK_FALSE;
 			}
 			key.dynamicDepthBias = hasDynamicDepthBias;
+			key.dynamicAttachmentFeedbackLoop = hasDynamicAttachmentFeedbackLoop;
 			key.robustBufferAccess = useRobustBufferAccess;
 			return key;
 		}
@@ -550,6 +793,7 @@ namespace VulkanGpl
 			h.AddBool(hasDepthClipExt);
 			h.AddU32(static_cast<uint32_t>(depthClipEnable));
 			h.AddBool(dynamicDepthBias);
+			h.AddBool(dynamicAttachmentFeedbackLoop);
 			h.AddBool(robustBufferAccess);
 			return h.Finish();
 		}
@@ -603,6 +847,7 @@ namespace VulkanGpl
 		VkBool32 alphaToCoverageEnable = VK_FALSE;
 		VkBool32 alphaToOneEnable = VK_FALSE;
 
+		bool dynamicAttachmentFeedbackLoop = false;
 		bool robustBufferAccess = false;
 
 		bool operator==(const FragmentShaderKey& rhs) const noexcept = default;
@@ -614,6 +859,7 @@ namespace VulkanGpl
 			uint32_t subpassIndex,
 			const VkPipelineDepthStencilStateCreateInfo& ds,
 			const VkPipelineMultisampleStateCreateInfo& ms,
+			bool hasDynamicAttachmentFeedbackLoop,
 			bool useRobustBufferAccess) noexcept
 		{
 			FragmentShaderKey key{};
@@ -650,6 +896,7 @@ namespace VulkanGpl
 			key.alphaToCoverageEnable = ms.alphaToCoverageEnable ? VK_TRUE : VK_FALSE;
 			key.alphaToOneEnable = ms.alphaToOneEnable ? VK_TRUE : VK_FALSE;
 
+			key.dynamicAttachmentFeedbackLoop = hasDynamicAttachmentFeedbackLoop;
 			key.robustBufferAccess = useRobustBufferAccess;
 			return key;
 		}
@@ -686,6 +933,7 @@ namespace VulkanGpl
 			h.AddU32(minSampleShadingBits);
 			h.AddU32(static_cast<uint32_t>(alphaToCoverageEnable));
 			h.AddU32(static_cast<uint32_t>(alphaToOneEnable));
+			h.AddBool(dynamicAttachmentFeedbackLoop);
 			h.AddBool(robustBufferAccess);
 			return h.Finish();
 		}

@@ -54,19 +54,17 @@ VulkanPipelineLibraryCache::~VulkanPipelineLibraryCache()
 
 void VulkanPipelineLibraryCache::Shutdown()
 {
-	const bool wasShuttingDown = m_shuttingDown.exchange(true, std::memory_order_acq_rel);
+	// Block until every in-flight library/link call has unwound so cached Vulkan
+	// handles and m_device are never destroyed while another thread is inside the driver.
+	const bool firstShutdown = m_activeCallBarrier.BeginShutdownAndWait(
+		std::chrono::seconds(2),
+		[](uint32_t remaining) {
+			cemuLog_log(LogType::Force,
+				"Vulkan-GPL: Shutdown waiting for {} in-flight pipeline library call(s) to finish",
+				remaining);
+		});
 
-	// Wait briefly for any concurrent library compile call to unwind before tearing down
-	// cached Vulkan objects (CompileThreadPool_Stop runs before Shutdown() during normal teardown).
-	const auto waitStart = std::chrono::steady_clock::now();
-	while (m_activeCalls.load(std::memory_order_acquire) != 0)
-	{
-		if (std::chrono::steady_clock::now() - waitStart > std::chrono::seconds(2))
-			break;
-		std::this_thread::sleep_for(std::chrono::milliseconds(1));
-	}
-
-	if (!wasShuttingDown && !m_summaryLogged.exchange(true, std::memory_order_acq_rel))
+	if (firstShutdown && !m_summaryLogged.exchange(true, std::memory_order_acq_rel))
 	{
 		const StatsSnapshot s = GetStats();
 		cemuLog_log(LogType::Force,
@@ -301,7 +299,7 @@ std::shared_ptr<GplRenderPassHandle> VulkanPipelineLibraryCache::GetOrCreateRend
 		m_device, rp, m_nextObjectId.fetch_add(1, std::memory_order_relaxed));
 
 	std::lock_guard lock(m_renderPassMutex);
-	if (m_shuttingDown.load(std::memory_order_acquire))
+	if (IsShuttingDown())
 		return {};
 	auto [it, inserted] = m_renderPasses.emplace(key, candidate);
 	return it->second;
@@ -347,7 +345,7 @@ std::shared_ptr<GplDescriptorSetLayoutHandle> VulkanPipelineLibraryCache::GetOrC
 		m_device, dsl, m_nextObjectId.fetch_add(1, std::memory_order_relaxed));
 
 	std::lock_guard lock(m_dslMutex);
-	if (m_shuttingDown.load(std::memory_order_acquire))
+	if (IsShuttingDown())
 		return {};
 	auto [it, inserted] = m_descriptorSetLayouts.emplace(key, candidate);
 	return it->second;
@@ -398,7 +396,7 @@ std::shared_ptr<GplPipelineLayoutHandle> VulkanPipelineLibraryCache::GetOrCreate
 		m_device, pl, m_nextObjectId.fetch_add(1, std::memory_order_relaxed), dsls);
 
 	std::lock_guard lock(m_pipelineLayoutMutex);
-	if (m_shuttingDown.load(std::memory_order_acquire))
+	if (IsShuttingDown())
 		return {};
 	auto [it, inserted] = m_pipelineLayouts.emplace(key, candidate);
 	return it->second;
@@ -455,7 +453,7 @@ VulkanPipelineLibraryCache::AcquisitionResult VulkanPipelineLibraryCache::GetOrC
 	std::vector<std::shared_ptr<GplLibraryHandle>> evicted;
 	{
 		std::lock_guard lock(m_viMutex);
-		if (m_shuttingDown.load(std::memory_order_acquire))
+		if (IsShuttingDown())
 		{
 			out.vkResult = VK_ERROR_DEVICE_LOST;
 			return out;
@@ -478,6 +476,7 @@ VulkanPipelineLibraryCache::AcquisitionResult VulkanPipelineLibraryCache::GetOrC
 	const std::shared_ptr<GplPipelineLayoutHandle>& layout,
 	const std::shared_ptr<GplRenderPassHandle>& renderPass,
 	bool dynamicDepthBias,
+	bool dynamicAttachmentFeedbackLoop,
 	bool robustBufferAccess,
 	bool failOnCompileRequired,
 	VulkanRenderer* vkRenderer)
@@ -502,15 +501,11 @@ VulkanPipelineLibraryCache::AcquisitionResult VulkanPipelineLibraryCache::GetOrC
 		}
 	}
 
-	std::array<VkDynamicState, 3> dynStates = {
-		VK_DYNAMIC_STATE_VIEWPORT,
-		VK_DYNAMIC_STATE_SCISSOR,
-		VK_DYNAMIC_STATE_DEPTH_BIAS
-	};
+	const auto dynStates = VulkanGpl::BuildPreRastDynamicStates(dynamicDepthBias, dynamicAttachmentFeedbackLoop);
 	VkPipelineDynamicStateCreateInfo dynStateInfo{};
 	dynStateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-	dynStateInfo.dynamicStateCount = dynamicDepthBias ? 3u : 2u;
-	dynStateInfo.pDynamicStates = dynStates.data();
+	dynStateInfo.dynamicStateCount = dynStates.count;
+	dynStateInfo.pDynamicStates = dynStates.states.data();
 
 	VkGraphicsPipelineLibraryCreateInfoEXT libInfo{};
 	libInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT;
@@ -553,7 +548,7 @@ VulkanPipelineLibraryCache::AcquisitionResult VulkanPipelineLibraryCache::GetOrC
 	std::vector<std::shared_ptr<GplLibraryHandle>> evicted;
 	{
 		std::lock_guard lock(m_preRastMutex);
-		if (m_shuttingDown.load(std::memory_order_acquire))
+		if (IsShuttingDown())
 		{
 			out.vkResult = VK_ERROR_DEVICE_LOST;
 			return out;
@@ -573,6 +568,7 @@ VulkanPipelineLibraryCache::AcquisitionResult VulkanPipelineLibraryCache::GetOrC
 	const VkPipelineMultisampleStateCreateInfo& multisample,
 	const std::shared_ptr<GplPipelineLayoutHandle>& layout,
 	const std::shared_ptr<GplRenderPassHandle>& renderPass,
+	bool dynamicAttachmentFeedbackLoop,
 	bool robustBufferAccess,
 	bool failOnCompileRequired,
 	VulkanRenderer* vkRenderer)
@@ -596,6 +592,12 @@ VulkanPipelineLibraryCache::AcquisitionResult VulkanPipelineLibraryCache::GetOrC
 			return out;
 		}
 	}
+
+	const auto dynStates = VulkanGpl::BuildFragShaderDynamicStates(dynamicAttachmentFeedbackLoop);
+	VkPipelineDynamicStateCreateInfo dynStateInfo{};
+	dynStateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+	dynStateInfo.dynamicStateCount = dynStates.count;
+	dynStateInfo.pDynamicStates = dynStates.count > 0 ? dynStates.states.data() : nullptr;
 
 	VkGraphicsPipelineLibraryCreateInfoEXT libInfo{};
 	libInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT;
@@ -622,6 +624,7 @@ VulkanPipelineLibraryCache::AcquisitionResult VulkanPipelineLibraryCache::GetOrC
 	pipeInfo.pStages = &fragStage;
 	pipeInfo.pDepthStencilState = &depthStencil;
 	pipeInfo.pMultisampleState = &multisample;
+	pipeInfo.pDynamicState = dynStates.count > 0 ? &dynStateInfo : nullptr;
 	pipeInfo.layout = layout->layout;
 	pipeInfo.renderPass = renderPass->renderPass;
 	pipeInfo.subpass = key.subpass;
@@ -637,7 +640,7 @@ VulkanPipelineLibraryCache::AcquisitionResult VulkanPipelineLibraryCache::GetOrC
 	std::vector<std::shared_ptr<GplLibraryHandle>> evicted;
 	{
 		std::lock_guard lock(m_fragShaderMutex);
-		if (m_shuttingDown.load(std::memory_order_acquire))
+		if (IsShuttingDown())
 		{
 			out.vkResult = VK_ERROR_DEVICE_LOST;
 			return out;
@@ -680,17 +683,11 @@ VulkanPipelineLibraryCache::AcquisitionResult VulkanPipelineLibraryCache::GetOrC
 		}
 	}
 
-	std::array<VkDynamicState, 2> dynStates{};
-	uint32_t dynCount = 0;
-	if (dynamicBlendConstants)
-		dynStates[dynCount++] = VK_DYNAMIC_STATE_BLEND_CONSTANTS;
-	if (dynamicAttachmentFeedbackLoop)
-		dynStates[dynCount++] = VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT;
-
+	const auto dynStates = VulkanGpl::BuildFragOutputDynamicStates(dynamicBlendConstants, dynamicAttachmentFeedbackLoop);
 	VkPipelineDynamicStateCreateInfo dynStateInfo{};
 	dynStateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-	dynStateInfo.dynamicStateCount = dynCount;
-	dynStateInfo.pDynamicStates = dynStates.data();
+	dynStateInfo.dynamicStateCount = dynStates.count;
+	dynStateInfo.pDynamicStates = dynStates.count > 0 ? dynStates.states.data() : nullptr;
 
 	VkGraphicsPipelineLibraryCreateInfoEXT libInfo{};
 	libInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT;
@@ -704,7 +701,7 @@ VulkanPipelineLibraryCache::AcquisitionResult VulkanPipelineLibraryCache::GetOrC
 		pipeInfo.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT;
 	pipeInfo.pColorBlendState = &colorBlend;
 	pipeInfo.pMultisampleState = &multisample;
-	pipeInfo.pDynamicState = dynCount > 0 ? &dynStateInfo : nullptr;
+	pipeInfo.pDynamicState = dynStates.count > 0 ? &dynStateInfo : nullptr;
 	pipeInfo.renderPass = renderPass->renderPass;
 	pipeInfo.subpass = key.subpass;
 
@@ -719,7 +716,7 @@ VulkanPipelineLibraryCache::AcquisitionResult VulkanPipelineLibraryCache::GetOrC
 	std::vector<std::shared_ptr<GplLibraryHandle>> evicted;
 	{
 		std::lock_guard lock(m_fragOutputMutex);
-		if (m_shuttingDown.load(std::memory_order_acquire))
+		if (IsShuttingDown())
 		{
 			out.vkResult = VK_ERROR_DEVICE_LOST;
 			return out;

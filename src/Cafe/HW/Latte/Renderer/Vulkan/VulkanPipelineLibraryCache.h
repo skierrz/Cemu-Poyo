@@ -121,7 +121,7 @@ public:
 	VulkanPipelineLibraryCache& operator=(const VulkanPipelineLibraryCache&) = delete;
 
 	void Shutdown();
-	bool IsShuttingDown() const noexcept { return m_shuttingDown.load(std::memory_order_acquire); }
+	bool IsShuttingDown() const noexcept { return m_activeCallBarrier.IsShuttingDown(); }
 	bool HasIndependentInterpolationDecoration() const noexcept { return m_independentInterpolationDecoration; }
 
 	std::shared_ptr<GplRenderPassHandle> GetOrCreateRenderPass(const VulkanGpl::RenderPassKey& key);
@@ -147,6 +147,7 @@ public:
 		const std::shared_ptr<GplPipelineLayoutHandle>& layout,
 		const std::shared_ptr<GplRenderPassHandle>& renderPass,
 		bool dynamicDepthBias,
+		bool dynamicAttachmentFeedbackLoop,
 		bool robustBufferAccess,
 		bool failOnCompileRequired,
 		VulkanRenderer* vkRenderer);
@@ -158,6 +159,7 @@ public:
 		const VkPipelineMultisampleStateCreateInfo& multisample,
 		const std::shared_ptr<GplPipelineLayoutHandle>& layout,
 		const std::shared_ptr<GplRenderPassHandle>& renderPass,
+		bool dynamicAttachmentFeedbackLoop,
 		bool robustBufferAccess,
 		bool failOnCompileRequired,
 		VulkanRenderer* vkRenderer);
@@ -194,31 +196,13 @@ public:
 private:
 	struct ActiveCallGuard
 	{
-		VulkanPipelineLibraryCache* cache = nullptr;
+		VulkanGpl::ActiveCallBarrier::Guard inner;
 		bool active = false;
 
 		explicit ActiveCallGuard(VulkanPipelineLibraryCache* c) noexcept
-			: cache(c)
-		{
-			if (cache && !cache->m_shuttingDown.load(std::memory_order_acquire))
-			{
-				cache->m_activeCalls.fetch_add(1, std::memory_order_acq_rel);
-				if (cache->m_shuttingDown.load(std::memory_order_acquire))
-				{
-					cache->m_activeCalls.fetch_sub(1, std::memory_order_release);
-				}
-				else
-				{
-					active = true;
-				}
-			}
-		}
-
-		~ActiveCallGuard()
-		{
-			if (active && cache)
-				cache->m_activeCalls.fetch_sub(1, std::memory_order_release);
-		}
+			: inner(c ? &c->m_activeCallBarrier : nullptr)
+			, active(inner.IsActive())
+		{}
 	};
 
 	VkResult CreateGraphicsPipelineWithRetry(
@@ -230,9 +214,8 @@ private:
 	bool m_independentInterpolationDecoration = false;
 	bool m_useAttachmentFeedbackLoop = false;
 
-	std::atomic<bool> m_shuttingDown{ false };
+	VulkanGpl::ActiveCallBarrier m_activeCallBarrier{};
 	std::atomic<bool> m_summaryLogged{ false };
-	std::atomic<uint32_t> m_activeCalls{ 0 };
 	std::atomic<uint64_t> m_nextObjectId{ 1 };
 
 	// Canonical auxiliary object pools (kept alive via shared_ptr inside libraries).

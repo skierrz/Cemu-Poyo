@@ -8,6 +8,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineLibrary.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineLibraryCache.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineStableCache.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanFormatFeatures.h"
 
 #include "Cafe/HW/Latte/Core/LatteTextureLoader.h"
@@ -966,7 +967,8 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 
 	if (IsGraphicsPipelineLibraryEnabled())
 	{
-		m_gplCache = std::make_unique<VulkanPipelineLibraryCache>(
+		std::lock_guard lock(m_gplCacheMutex);
+		m_gplCache = std::make_shared<VulkanPipelineLibraryCache>(
 			m_logicalDevice,
 			m_featureControl.graphicsPipelineLibrary.independentInterpolationDecoration,
 			UseAttachmentFeedbackLoop());
@@ -1018,13 +1020,11 @@ VulkanRenderer::~VulkanRenderer()
 	if (m_pipeline_cache_save_thread.joinable())
 		m_pipeline_cache_save_thread.join();
 
-	// ensure worker threads and GPL cached libraries are destroyed before pipeline cache / device teardown
+	// ensure preload threads, worker threads, and GPL cached libraries are torn down
+	// cleanly before pipeline cache / device destruction
+	VulkanPipelineStableCache::GetInstance().EndLoading();
 	PipelineCompiler::CompileThreadPool_Stop();
-	if (m_gplCache)
-	{
-		m_gplCache->Shutdown();
-		m_gplCache.reset();
-	}
+	ShutdownPipelineLibraryCache();
 
 	const VulkanShaderObsStats sessionObs = VulkanRenderer_GetSessionStats();
 	cemuLog_log(LogType::Force,
@@ -1134,13 +1134,26 @@ VulkanRenderer::~VulkanRenderer()
 		if (m_logicalDevice != VK_NULL_HANDLE)
 		{
 			vkDestroyDevice(m_logicalDevice, nullptr);
+			m_logicalDevice = VK_NULL_HANDLE;
 		}
 
 		vkDestroyInstance(m_instance, nullptr);
+		m_instance = VK_NULL_HANDLE;
 	}
 
 	// crashes?
 	//glslang::FinalizeProcess();
+}
+
+void VulkanRenderer::ShutdownPipelineLibraryCache()
+{
+	std::shared_ptr<VulkanPipelineLibraryCache> cache;
+	{
+		std::lock_guard lock(m_gplCacheMutex);
+		cache = std::move(m_gplCache);
+	}
+	if (cache)
+		cache->Shutdown();
 }
 
 VulkanRenderer* VulkanRenderer::GetInstance()
@@ -3023,14 +3036,11 @@ void VulkanRenderer::Shutdown()
 			WaitDeviceIdle();
 		}
 	}
-	// stop compilation threads
+	// stop preload and compilation threads before tearing down GPL cache
+	VulkanPipelineStableCache::GetInstance().EndLoading();
 	RendererShaderVk::Shutdown();
 	PipelineCompiler::CompileThreadPool_Stop();
-	if (m_gplCache)
-	{
-		m_gplCache->Shutdown();
-		m_gplCache.reset();
-	}
+	ShutdownPipelineLibraryCache();
 
 	OnlinePlugin::ReleaseOverlayGpuResources();
 	DeleteFontTextures();
@@ -5777,7 +5787,9 @@ VKRObjectRetiredPipeline::~VKRObjectRetiredPipeline()
 	if (m_pipeline != VK_NULL_HANDLE)
 	{
 		auto vkr = VulkanRenderer::GetInstance();
-		vkDestroyPipeline(vkr->GetLogicalDevice(), m_pipeline, nullptr);
+		if (vkr && vkr->GetLogicalDevice() != VK_NULL_HANDLE)
+			vkDestroyPipeline(vkr->GetLogicalDevice(), m_pipeline, nullptr);
+		m_pipeline = VK_NULL_HANDLE;
 	}
 }
 
@@ -5808,7 +5820,8 @@ void VKRObjectPipeline::SubmitLtoPipeline(VkPipeline ltoPipeline)
 	if (prevPending != VK_NULL_HANDLE && prevPending != ltoPipeline)
 	{
 		auto vkr = VulkanRenderer::GetInstance();
-		vkDestroyPipeline(vkr->GetLogicalDevice(), prevPending, nullptr);
+		if (vkr && vkr->GetLogicalDevice() != VK_NULL_HANDLE)
+			vkDestroyPipeline(vkr->GetLogicalDevice(), prevPending, nullptr);
 	}
 }
 
@@ -5834,25 +5847,30 @@ void VKRObjectPipeline::AdoptPendingLtoPipeline()
 VKRObjectPipeline::~VKRObjectPipeline()
 {
 	auto vkr = VulkanRenderer::GetInstance();
+	const VkDevice device = vkr ? vkr->GetLogicalDevice() : VK_NULL_HANDLE;
 	const VkPipeline activePipeline = m_pipeline.exchange(VK_NULL_HANDLE, std::memory_order_acq_rel);
 	if (activePipeline != VK_NULL_HANDLE)
 	{
-		vkDestroyPipeline(vkr->GetLogicalDevice(), activePipeline, nullptr);
+		if (device != VK_NULL_HANDLE)
+			vkDestroyPipeline(device, activePipeline, nullptr);
 		performanceMonitor.vk.numGraphicPipelines.decrement();
 	}
 	const VkPipeline pendingLto = m_pendingLtoPipeline.exchange(VK_NULL_HANDLE, std::memory_order_acq_rel);
-	if (pendingLto != VK_NULL_HANDLE && pendingLto != activePipeline)
+	if (pendingLto != VK_NULL_HANDLE && pendingLto != activePipeline && device != VK_NULL_HANDLE)
 	{
-		vkDestroyPipeline(vkr->GetLogicalDevice(), pendingLto, nullptr);
+		vkDestroyPipeline(device, pendingLto, nullptr);
 	}
-	if (m_vertexDSL != VK_NULL_HANDLE)
-		vkDestroyDescriptorSetLayout(vkr->GetLogicalDevice(), m_vertexDSL, nullptr);
-	if (m_pixelDSL != VK_NULL_HANDLE)
-		vkDestroyDescriptorSetLayout(vkr->GetLogicalDevice(), m_pixelDSL, nullptr);
-	if (m_geometryDSL != VK_NULL_HANDLE)
-		vkDestroyDescriptorSetLayout(vkr->GetLogicalDevice(), m_geometryDSL, nullptr);
-	if (m_pipelineLayout != VK_NULL_HANDLE)
-		vkDestroyPipelineLayout(vkr->GetLogicalDevice(), m_pipelineLayout, nullptr);
+	if (device != VK_NULL_HANDLE)
+	{
+		if (m_vertexDSL != VK_NULL_HANDLE)
+			vkDestroyDescriptorSetLayout(device, m_vertexDSL, nullptr);
+		if (m_pixelDSL != VK_NULL_HANDLE)
+			vkDestroyDescriptorSetLayout(device, m_pixelDSL, nullptr);
+		if (m_geometryDSL != VK_NULL_HANDLE)
+			vkDestroyDescriptorSetLayout(device, m_geometryDSL, nullptr);
+		if (m_pipelineLayout != VK_NULL_HANDLE)
+			vkDestroyPipelineLayout(device, m_pipelineLayout, nullptr);
+	}
 }
 
 VKRObjectDescriptorSet::VKRObjectDescriptorSet()

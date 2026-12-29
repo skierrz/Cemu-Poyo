@@ -1167,7 +1167,7 @@ bool PipelineCompiler::TryCompileWithGpl(bool forceCompile, bool isRenderThread,
 	m_needsBackgroundLto = false;
 
 	VulkanRenderer* vkRenderer = VulkanRenderer::GetInstance();
-	VulkanPipelineLibraryCache* gplCache = vkRenderer->GetPipelineLibraryCache();
+	auto gplCache = vkRenderer->AcquirePipelineLibraryCache();
 	if (!vkRenderer->IsGraphicsPipelineLibraryEnabled() || !gplCache || gplCache->IsShuttingDown())
 		return false;
 
@@ -1225,28 +1225,75 @@ bool PipelineCompiler::TryCompileWithGpl(bool forceCompile, bool isRenderThread,
 		return false;
 	}
 
-	auto vsDsl = m_hasVertexDsl ? gplCache->GetOrCreateDescriptorSetLayout(m_vertexDslKey) : nullptr;
-	if (!vsDsl)
+	if (m_hasGeometryDsl != (m_vkGeometryShader != nullptr))
 	{
 		gplCache->RecordMonolithicFallback();
 		return false;
 	}
-	std::array<std::shared_ptr<GplDescriptorSetLayoutHandle>, 3> preRastDsls{};
-	preRastDsls[0] = vsDsl;
-	uint32_t preRastSetCount = 1;
-	if (m_vkGeometryShader != nullptr)
+
+	const auto preRastLayoutPlan = VulkanGpl::PlanPreRastPipelineLayout(
+		rasterizerDiscard,
+		m_hasPixelDsl,
+		m_hasGeometryDsl);
+	if (rasterizerDiscard &&
+		preRastLayoutPlan.setLayoutCount != static_cast<uint32_t>(descriptorSetLayoutCount))
 	{
-		auto gsDsl = m_hasGeometryDsl ? gplCache->GetOrCreateDescriptorSetLayout(m_geometryDslKey) : nullptr;
-		if (!gsDsl)
+		gplCache->RecordMonolithicFallback();
+		return false;
+	}
+
+	std::array<std::shared_ptr<GplDescriptorSetLayoutHandle>, 3> preRastDsls{};
+	for (uint32_t slot = 0; slot < preRastLayoutPlan.setLayoutCount; ++slot)
+	{
+		switch (preRastLayoutPlan.slots[slot])
 		{
-			gplCache->RecordMonolithicFallback();
-			return false;
+		case VulkanGpl::PreRastDslSlotKind::NullHandle:
+			preRastDsls[slot] = nullptr;
+			break;
+		case VulkanGpl::PreRastDslSlotKind::Vertex:
+			preRastDsls[slot] = m_hasVertexDsl
+				? gplCache->GetOrCreateDescriptorSetLayout(m_vertexDslKey)
+				: nullptr;
+			if (!preRastDsls[slot])
+			{
+				gplCache->RecordMonolithicFallback();
+				return false;
+			}
+			break;
+		case VulkanGpl::PreRastDslSlotKind::Pixel:
+			preRastDsls[slot] = m_hasPixelDsl
+				? gplCache->GetOrCreateDescriptorSetLayout(m_pixelDslKey)
+				: nullptr;
+			if (!preRastDsls[slot])
+			{
+				gplCache->RecordMonolithicFallback();
+				return false;
+			}
+			break;
+		case VulkanGpl::PreRastDslSlotKind::EmptyPlaceholder:
+			preRastDsls[slot] = gplCache->GetOrCreateDescriptorSetLayout(VulkanGpl::DescriptorSetLayoutKey{});
+			if (!preRastDsls[slot])
+			{
+				gplCache->RecordMonolithicFallback();
+				return false;
+			}
+			break;
+		case VulkanGpl::PreRastDslSlotKind::Geometry:
+			preRastDsls[slot] = m_hasGeometryDsl
+				? gplCache->GetOrCreateDescriptorSetLayout(m_geometryDslKey)
+				: nullptr;
+			if (!preRastDsls[slot])
+			{
+				gplCache->RecordMonolithicFallback();
+				return false;
+			}
+			break;
 		}
-		preRastDsls[2] = gsDsl;
-		preRastSetCount = 3;
 	}
 	auto preRastLayout = gplCache->GetOrCreatePipelineLayout(
-		VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT, preRastSetCount, preRastDsls);
+		VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT,
+		preRastLayoutPlan.setLayoutCount,
+		preRastDsls);
 	if (!preRastLayout)
 	{
 		gplCache->RecordMonolithicFallback();
@@ -1287,6 +1334,7 @@ bool PipelineCompiler::TryCompileWithGpl(bool forceCompile, bool isRenderThread,
 
 	const bool useRobustPreRast = vkRenderer->m_featureControl.deviceExtensions.pipeline_robustness && m_preRastRobust;
 	const bool useRobustFrag = vkRenderer->m_featureControl.deviceExtensions.pipeline_robustness && m_fragRobust;
+	const bool useDynamicAttachmentFeedbackLoop = vkRenderer->UseAttachmentFeedbackLoop();
 
 	const auto viKey = VulkanGpl::VertexInputKey::FromVulkan(vertexInputInfo, inputAssembly, divisorPtr);
 	const auto preRastKey = VulkanGpl::PreRasterizationKey::FromVulkan(
@@ -1299,6 +1347,7 @@ bool PipelineCompiler::TryCompileWithGpl(bool forceCompile, bool isRenderThread,
 		rasterizer,
 		depthClipPtr,
 		m_usesDepthBias,
+		useDynamicAttachmentFeedbackLoop,
 		useRobustPreRast);
 
 	const auto compileStart = showInOverlay ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -1315,6 +1364,7 @@ bool PipelineCompiler::TryCompileWithGpl(bool forceCompile, bool isRenderThread,
 		preRastLayout,
 		canonicalRp,
 		m_usesDepthBias,
+		useDynamicAttachmentFeedbackLoop,
 		useRobustPreRast,
 		probeShaderLibsOnly,
 		vkRenderer);
@@ -1340,6 +1390,7 @@ bool PipelineCompiler::TryCompileWithGpl(bool forceCompile, bool isRenderThread,
 			0u,
 			canonicalDepthStencil,
 			multisampling,
+			useDynamicAttachmentFeedbackLoop,
 			useRobustFrag);
 
 		fragRes = gplCache->GetOrCreateFragmentShaderLibrary(
@@ -1349,6 +1400,7 @@ bool PipelineCompiler::TryCompileWithGpl(bool forceCompile, bool isRenderThread,
 			multisampling,
 			fragLayout,
 			canonicalRp,
+			useDynamicAttachmentFeedbackLoop,
 			useRobustFrag,
 			probeShaderLibsOnly,
 			vkRenderer);
@@ -1383,7 +1435,7 @@ bool PipelineCompiler::TryCompileWithGpl(bool forceCompile, bool isRenderThread,
 			colorBlending,
 			multisampling,
 			m_usesBlendConstants,
-			vkRenderer->UseAttachmentFeedbackLoop());
+			useDynamicAttachmentFeedbackLoop);
 
 		fragOutRes = gplCache->GetOrCreateFragmentOutputLibrary(
 			fragOutKey,
@@ -1391,7 +1443,7 @@ bool PipelineCompiler::TryCompileWithGpl(bool forceCompile, bool isRenderThread,
 			multisampling,
 			canonicalRp,
 			m_usesBlendConstants,
-			vkRenderer->UseAttachmentFeedbackLoop(),
+			useDynamicAttachmentFeedbackLoop,
 			false,
 			vkRenderer);
 		if (fragOutRes.vkResult != VK_SUCCESS || !fragOutRes.handle)
@@ -1483,8 +1535,10 @@ bool PipelineCompiler::TryCompileWithGpl(bool forceCompile, bool isRenderThread,
 	m_gplLibraryCount = libCount;
 	m_gplRenderPass = std::move(canonicalRp);
 
-	if (isRenderThread)
-		m_needsBackgroundLto = true;
+	// Schedule LTO optimization on the low-priority queue for both render-thread
+	// and worker-thread fast-links so high-priority async fast-links never starve
+	// behind synchronous inline LTO work.
+	m_needsBackgroundLto = true;
 
 	const bool allPartsCached = viRes.cacheHit && preRastRes.cacheHit &&
 		(rasterizerDiscard || (fragRes.cacheHit && fragOutRes.cacheHit));
@@ -1509,11 +1563,6 @@ bool PipelineCompiler::TryCompileWithGpl(bool forceCompile, bool isRenderThread,
 	else
 		VulkanShaderObs::RecordPipelineCacheMiss(isRenderThread, elapsedUs);
 
-	// On background worker threads, fast-linked pipeline is already published for drawing;
-	// immediately perform LTO optimization on this worker thread.
-	if (!isRenderThread)
-		CompileLtoOptimization();
-
 	handledByGpl = true;
 	return true;
 }
@@ -1528,7 +1577,7 @@ void PipelineCompiler::CompileLtoOptimization()
 		return;
 
 	VulkanRenderer* vkRenderer = VulkanRenderer::GetInstance();
-	VulkanPipelineLibraryCache* gplCache = vkRenderer->GetPipelineLibraryCache();
+	auto gplCache = vkRenderer->AcquirePipelineLibraryCache();
 	if (!gplCache || gplCache->IsShuttingDown())
 		return;
 
@@ -1592,14 +1641,24 @@ static void compilePipeline_thread(sint32 threadIndex)
 		if (isLtoJob)
 		{
 			request->CompileLtoOptimization();
+			delete request;
 		}
 		else
 		{
 			request->Compile(true, false, true);
 			if (request->m_vkrObjPipeline)
 				request->m_vkrObjPipeline->SetAsyncCompilePending(false);
+			if (request->NeedsBackgroundLto())
+			{
+				// Re-queue onto the lower-priority LTO queue so all pending high-priority
+				// async fast-links drain before heavy LTO work executes.
+				PipelineCompiler::CompileThreadPool_QueueLtoOptimization(request);
+			}
+			else
+			{
+				delete request;
+			}
 		}
-		delete request;
 	}
 }
 

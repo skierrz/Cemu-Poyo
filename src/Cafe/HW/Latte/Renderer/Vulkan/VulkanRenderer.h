@@ -14,6 +14,8 @@
 #include "util/containers/robin_hood.h"
 
 #include <atomic>
+#include <memory>
+#include <mutex>
 
 struct VkSupportedFormatInfo_t
 {
@@ -651,7 +653,9 @@ private:
 	std::shared_mutex m_pipeline_cache_save_mutex;
 	std::thread m_pipeline_cache_save_thread;
 	VkPipelineCache m_pipeline_cache{ nullptr };
-	std::unique_ptr<VulkanPipelineLibraryCache> m_gplCache;
+	mutable std::mutex m_gplCacheMutex;
+	std::shared_ptr<VulkanPipelineLibraryCache> m_gplCache;
+	void ShutdownPipelineLibraryCache();
 	std::unordered_map<uint64, VkPipeline> m_backbufferBlitPipelineCache;
 	std::unordered_map<uint64, VkDescriptorSet> m_backbufferBlitDescriptorSetCache;
 	VkPipelineLayout m_pipelineLayout{nullptr};
@@ -1008,7 +1012,11 @@ public:
 	bool IsTracingToolEnabled() const { return m_featureControl.usingTracingTool; }
 	bool UseAttachmentFeedbackLoop() const { return m_featureControl.deviceExtensions.attachment_feedback_loop_dynamic_state; }
 	bool IsGraphicsPipelineLibraryEnabled() const { return m_featureControl.deviceExtensions.graphics_pipeline_library; }
-	VulkanPipelineLibraryCache* GetPipelineLibraryCache() const { return m_gplCache.get(); }
+	std::shared_ptr<VulkanPipelineLibraryCache> AcquirePipelineLibraryCache() const
+	{
+		std::lock_guard lock(m_gplCacheMutex);
+		return m_gplCache;
+	}
 
 private:
 

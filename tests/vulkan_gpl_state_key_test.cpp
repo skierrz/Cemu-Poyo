@@ -6,9 +6,13 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineLibrary.h"
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -171,9 +175,17 @@ namespace
 		depthClip.depthClipEnable = VK_TRUE;
 
 		const auto base = VulkanGpl::PreRasterizationKey::FromVulkan(
-			101, 202, 303, MakeBaseRenderPassKey(), 0, vp, rast, &depthClip, true, true);
+			101, 202, 303, MakeBaseRenderPassKey(), 0, vp, rast, &depthClip, true, true, true);
 		GPL_CHECK(base == VulkanGpl::PreRasterizationKey::FromVulkan(
-			101, 202, 303, MakeBaseRenderPassKey(), 0, vp, rast, &depthClip, true, true));
+			101, 202, 303, MakeBaseRenderPassKey(), 0, vp, rast, &depthClip, true, true, true));
+
+		// Verify FromVulkan dynamicAttachmentFeedbackLoop sensitivity directly
+		{
+			const auto withoutFeedback = VulkanGpl::PreRasterizationKey::FromVulkan(
+				101, 202, 303, MakeBaseRenderPassKey(), 0, vp, rast, &depthClip, true, false, true);
+			GPL_CHECK(withoutFeedback != base);
+			GPL_CHECK(withoutFeedback.HashValue() != base.HashValue());
+		}
 
 		GPL_EXPECT_FLIP(base, [](auto& k) { k.vertexShaderId = 102; });
 		GPL_EXPECT_FLIP(base, [](auto& k) { k.geometryShaderId = 0; });
@@ -196,6 +208,7 @@ namespace
 		GPL_EXPECT_FLIP(base, [](auto& k) { k.hasDepthClipExt = false; });
 		GPL_EXPECT_FLIP(base, [](auto& k) { k.depthClipEnable = VK_FALSE; });
 		GPL_EXPECT_FLIP(base, [](auto& k) { k.dynamicDepthBias = false; });
+		GPL_EXPECT_FLIP(base, [](auto& k) { k.dynamicAttachmentFeedbackLoop = false; });
 		GPL_EXPECT_FLIP(base, [](auto& k) { k.robustBufferAccess = false; });
 	}
 
@@ -222,9 +235,17 @@ namespace
 		ms.alphaToOneEnable = VK_FALSE;
 
 		const auto base = VulkanGpl::FragmentShaderKey::FromVulkan(
-			505, 606, MakeBaseRenderPassKey(), 0, ds, ms, true);
+			505, 606, MakeBaseRenderPassKey(), 0, ds, ms, true, true);
 		GPL_CHECK(base == VulkanGpl::FragmentShaderKey::FromVulkan(
-			505, 606, MakeBaseRenderPassKey(), 0, ds, ms, true));
+			505, 606, MakeBaseRenderPassKey(), 0, ds, ms, true, true));
+
+		// Verify FromVulkan dynamicAttachmentFeedbackLoop sensitivity directly
+		{
+			const auto withoutFeedback = VulkanGpl::FragmentShaderKey::FromVulkan(
+				505, 606, MakeBaseRenderPassKey(), 0, ds, ms, false, true);
+			GPL_CHECK(withoutFeedback != base);
+			GPL_CHECK(withoutFeedback.HashValue() != base.HashValue());
+		}
 
 		GPL_EXPECT_FLIP(base, [](auto& k) { k.pixelShaderId = 506; });
 		GPL_EXPECT_FLIP(base, [](auto& k) { k.pipelineLayoutId = 607; });
@@ -256,6 +277,7 @@ namespace
 		GPL_EXPECT_FLIP(base, [](auto& k) { k.minSampleShadingBits = VulkanGpl::FloatBits(0.5f); });
 		GPL_EXPECT_FLIP(base, [](auto& k) { k.alphaToCoverageEnable = VK_TRUE; });
 		GPL_EXPECT_FLIP(base, [](auto& k) { k.alphaToOneEnable = VK_TRUE; });
+		GPL_EXPECT_FLIP(base, [](auto& k) { k.dynamicAttachmentFeedbackLoop = false; });
 		GPL_EXPECT_FLIP(base, [](auto& k) { k.robustBufferAccess = false; });
 	}
 
@@ -542,6 +564,284 @@ namespace
 		GPL_CHECK(minCap.Size() == 1);
 		GPL_CHECK(minCap.EvictionCount() == 1);
 	}
+
+	void TestRasterizerDiscardLayoutParity()
+	{
+		using Slot = VulkanGpl::PreRastDslSlotKind;
+
+		// Reference m_pipelineLayout slot plan produced by InitDescriptorSetLayouts
+		auto expectedLinkedLayout = [](bool hasPixelDsl, bool hasGeometryDsl) -> VulkanGpl::PreRastLayoutPlan {
+			VulkanGpl::PreRastLayoutPlan expected{};
+			expected.slots[0] = Slot::Vertex;
+			expected.setLayoutCount = 1;
+			if (hasPixelDsl)
+			{
+				expected.slots[1] = Slot::Pixel;
+				expected.setLayoutCount = 2;
+			}
+			else if (hasGeometryDsl)
+			{
+				expected.slots[1] = Slot::EmptyPlaceholder;
+				expected.setLayoutCount = 2;
+			}
+			if (hasGeometryDsl)
+			{
+				expected.slots[2] = Slot::Geometry;
+				expected.setLayoutCount = 3;
+			}
+			return expected;
+		};
+
+		// P0-1 Case A1: rasterizerDiscard && hasPixelDsl && !hasGeometryDsl
+		// StreamOut pass while _activePixelShader is still bound: setLayoutCount=2, [VS, PS].
+		{
+			const auto plan = VulkanGpl::PlanPreRastPipelineLayout(true, true, false);
+			GPL_CHECK(plan.setLayoutCount == 2u);
+			GPL_CHECK(plan.slots[0] == Slot::Vertex);
+			GPL_CHECK(plan.slots[1] == Slot::Pixel);
+			GPL_CHECK(plan.slots[2] == Slot::NullHandle);
+			GPL_CHECK(plan == expectedLinkedLayout(true, false));
+		}
+
+		// P0-1 Case A2: rasterizerDiscard && hasPixelDsl && hasGeometryDsl
+		// StreamOut with GS while _activePixelShader is still bound: setLayoutCount=3, [VS, PS, GS].
+		{
+			const auto plan = VulkanGpl::PlanPreRastPipelineLayout(true, true, true);
+			GPL_CHECK(plan.setLayoutCount == 3u);
+			GPL_CHECK(plan.slots[0] == Slot::Vertex);
+			GPL_CHECK(plan.slots[1] == Slot::Pixel);
+			GPL_CHECK(plan.slots[2] == Slot::Geometry);
+			GPL_CHECK(plan == expectedLinkedLayout(true, true));
+		}
+
+		// P0-1 Case B: rasterizerDiscard && !hasPixelDsl && hasGeometryDsl
+		// StreamOut with GS and no PS: set 1 MUST be a non-null EmptyPlaceholder (NOT NullHandle).
+		{
+			const auto plan = VulkanGpl::PlanPreRastPipelineLayout(true, false, true);
+			GPL_CHECK(plan.setLayoutCount == 3u);
+			GPL_CHECK(plan.slots[0] == Slot::Vertex);
+			GPL_CHECK(plan.slots[1] == Slot::EmptyPlaceholder);
+			GPL_CHECK(plan.slots[1] != Slot::NullHandle);
+			GPL_CHECK(plan.slots[2] == Slot::Geometry);
+			GPL_CHECK(plan == expectedLinkedLayout(false, true));
+		}
+
+		// 2-library rasterizerDiscard with VS only
+		{
+			const auto plan = VulkanGpl::PlanPreRastPipelineLayout(true, false, false);
+			GPL_CHECK(plan.setLayoutCount == 1u);
+			GPL_CHECK(plan.slots[0] == Slot::Vertex);
+			GPL_CHECK(plan.slots[1] == Slot::NullHandle);
+			GPL_CHECK(plan.slots[2] == Slot::NullHandle);
+			GPL_CHECK(plan == expectedLinkedLayout(false, false));
+		}
+
+		// Normal 4-library VS+PS: PreRast=[VS] union FragShader=[NULL, PS] == [VS, PS]
+		{
+			const auto plan = VulkanGpl::PlanPreRastPipelineLayout(false, true, false);
+			GPL_CHECK(plan.setLayoutCount == 1u);
+			GPL_CHECK(plan.slots[0] == Slot::Vertex);
+			GPL_CHECK(plan.slots[1] == Slot::NullHandle);
+
+			VulkanGpl::PreRastLayoutPlan merged = plan;
+			merged.slots[1] = Slot::Pixel;
+			merged.setLayoutCount = std::max<uint32_t>(merged.setLayoutCount, 2u);
+			GPL_CHECK(merged == expectedLinkedLayout(true, false));
+		}
+
+		// Normal 4-library VS+GS+PS: PreRast=[VS, NULL, GS] union FragShader=[NULL, PS] == [VS, PS, GS]
+		{
+			const auto plan = VulkanGpl::PlanPreRastPipelineLayout(false, true, true);
+			GPL_CHECK(plan.setLayoutCount == 3u);
+			GPL_CHECK(plan.slots[0] == Slot::Vertex);
+			GPL_CHECK(plan.slots[1] == Slot::NullHandle);
+			GPL_CHECK(plan.slots[2] == Slot::Geometry);
+
+			VulkanGpl::PreRastLayoutPlan merged = plan;
+			merged.slots[1] = Slot::Pixel;
+			GPL_CHECK(merged == expectedLinkedLayout(true, true));
+		}
+
+		// PipelineLayoutKey must separate VK_NULL_HANDLE (id=0), non-null empty DSL (id>0), and PS DSL
+		{
+			VulkanGpl::PipelineLayoutKey nullSlot1{};
+			nullSlot1.flags = VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT;
+			nullSlot1.setLayoutCount = 3;
+			nullSlot1.setLayoutIds = { 10, 0, 30 };
+
+			VulkanGpl::PipelineLayoutKey emptySlot1 = nullSlot1;
+			emptySlot1.setLayoutIds[1] = 20; // non-null empty DescriptorSetLayoutKey{} handle id
+
+			VulkanGpl::PipelineLayoutKey psSlot1 = nullSlot1;
+			psSlot1.setLayoutIds[1] = 25;
+
+			GPL_CHECK(nullSlot1 != emptySlot1);
+			GPL_CHECK(nullSlot1.HashValue() != emptySlot1.HashValue());
+			GPL_CHECK(emptySlot1 != psSlot1);
+			GPL_CHECK(emptySlot1.HashValue() != psSlot1.HashValue());
+		}
+	}
+
+	void TestDynamicAttachmentFeedbackLoopParity()
+	{
+		auto assertUnique = [](const VulkanGpl::DynamicStateList& list) {
+			std::unordered_set<uint32_t> seen;
+			for (uint32_t i = 0; i < list.count; ++i)
+				GPL_CHECK(seen.insert(static_cast<uint32_t>(list.states[i])).second);
+		};
+
+		// Enabled: PreRast, FragShader, AND FragOutput must ALL include
+		// VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT (VUID 08877 & Vulkan-Docs #2504).
+		for (bool depthBias : { false, true })
+		{
+			const auto preRast = VulkanGpl::BuildPreRastDynamicStates(depthBias, true);
+			assertUnique(preRast);
+			GPL_CHECK(preRast.Contains(VK_DYNAMIC_STATE_VIEWPORT));
+			GPL_CHECK(preRast.Contains(VK_DYNAMIC_STATE_SCISSOR));
+			GPL_CHECK(preRast.Contains(VK_DYNAMIC_STATE_DEPTH_BIAS) == depthBias);
+			GPL_CHECK(preRast.Contains(VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT));
+			GPL_CHECK(preRast.count == (depthBias ? 4u : 3u));
+		}
+		{
+			const auto fragShader = VulkanGpl::BuildFragShaderDynamicStates(true);
+			assertUnique(fragShader);
+			GPL_CHECK(fragShader.count == 1u);
+			GPL_CHECK(fragShader.Contains(VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT));
+		}
+		for (bool blendConstants : { false, true })
+		{
+			const auto fragOutput = VulkanGpl::BuildFragOutputDynamicStates(blendConstants, true);
+			assertUnique(fragOutput);
+			GPL_CHECK(fragOutput.Contains(VK_DYNAMIC_STATE_BLEND_CONSTANTS) == blendConstants);
+			GPL_CHECK(fragOutput.Contains(VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT));
+			GPL_CHECK(fragOutput.count == (blendConstants ? 2u : 1u));
+		}
+
+		// Disabled: NONE of the 3 subsets may include VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT.
+		for (bool depthBias : { false, true })
+		{
+			const auto preRast = VulkanGpl::BuildPreRastDynamicStates(depthBias, false);
+			assertUnique(preRast);
+			GPL_CHECK(preRast.Contains(VK_DYNAMIC_STATE_VIEWPORT));
+			GPL_CHECK(preRast.Contains(VK_DYNAMIC_STATE_SCISSOR));
+			GPL_CHECK(preRast.Contains(VK_DYNAMIC_STATE_DEPTH_BIAS) == depthBias);
+			GPL_CHECK(!preRast.Contains(VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT));
+			GPL_CHECK(preRast.count == (depthBias ? 3u : 2u));
+		}
+		{
+			const auto fragShader = VulkanGpl::BuildFragShaderDynamicStates(false);
+			GPL_CHECK(fragShader.count == 0u);
+			GPL_CHECK(!fragShader.Contains(VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT));
+		}
+		for (bool blendConstants : { false, true })
+		{
+			const auto fragOutput = VulkanGpl::BuildFragOutputDynamicStates(blendConstants, false);
+			assertUnique(fragOutput);
+			GPL_CHECK(fragOutput.Contains(VK_DYNAMIC_STATE_BLEND_CONSTANTS) == blendConstants);
+			GPL_CHECK(!fragOutput.Contains(VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT));
+			GPL_CHECK(fragOutput.count == (blendConstants ? 1u : 0u));
+		}
+	}
+
+	void TestActiveCallBarrierShutdownDrain()
+	{
+		// Slow in-flight call exceeding slowWarnInterval must NEVER be abandoned early
+		// by BeginShutdownAndWait() (eliminates Race B timeout UAF).
+		{
+			auto barrier = std::make_shared<VulkanGpl::ActiveCallBarrier>();
+			std::atomic<bool> entered{ false };
+			std::atomic<bool> finishedWork{ false };
+			std::atomic<uint32_t> slowCallbacks{ 0 };
+
+			std::thread worker([barrier, &entered, &finishedWork]() {
+				VulkanGpl::ActiveCallBarrier::Guard guard(barrier.get());
+				GPL_CHECK(guard.IsActive());
+				entered.store(true, std::memory_order_release);
+				std::this_thread::sleep_for(std::chrono::milliseconds(80));
+				finishedWork.store(true, std::memory_order_release);
+			});
+
+			while (!entered.load(std::memory_order_acquire))
+				std::this_thread::yield();
+
+			const bool first = barrier->BeginShutdownAndWait(
+				std::chrono::milliseconds(20),
+				[&slowCallbacks](uint32_t remaining) {
+					GPL_CHECK(remaining >= 1u);
+					slowCallbacks.fetch_add(1, std::memory_order_relaxed);
+				});
+
+			// Must have waited until worker completed and released its Guard.
+			GPL_CHECK(first);
+			GPL_CHECK(finishedWork.load(std::memory_order_acquire));
+			GPL_CHECK(barrier->ActiveCount() == 0u);
+			GPL_CHECK(barrier->IsShuttingDown());
+			GPL_CHECK(slowCallbacks.load(std::memory_order_relaxed) == 1u);
+
+			// Subsequent Guard attempts must be rejected cleanly.
+			{
+				VulkanGpl::ActiveCallBarrier::Guard afterShutdown(barrier.get());
+				GPL_CHECK(!afterShutdown.IsActive());
+				GPL_CHECK(barrier->ActiveCount() == 0u);
+			}
+
+			// Second shutdown call is idempotent and returns false.
+			GPL_CHECK(!barrier->BeginShutdownAndWait(std::chrono::milliseconds(20), [](uint32_t) {}));
+			worker.join();
+		}
+
+		// Concurrent shared_ptr Acquire + Guard + Shutdown race stress (eliminates Race A TOCTOU).
+		for (int iter = 0; iter < 40; ++iter)
+		{
+			std::mutex slotMutex;
+			auto slot = std::make_shared<VulkanGpl::ActiveCallBarrier>();
+			std::atomic<bool> start{ false };
+			std::atomic<bool> deviceDestroyed{ false };
+
+			auto acquire = [&]() -> std::shared_ptr<VulkanGpl::ActiveCallBarrier> {
+				std::lock_guard lock(slotMutex);
+				return slot;
+			};
+
+			std::vector<std::thread> workers;
+			workers.reserve(4);
+			for (int t = 0; t < 4; ++t)
+			{
+				workers.emplace_back([&]() {
+					while (!start.load(std::memory_order_acquire))
+						std::this_thread::yield();
+					for (int k = 0; k < 25; ++k)
+					{
+						auto ref = acquire();
+						if (!ref)
+							break;
+						VulkanGpl::ActiveCallBarrier::Guard guard(ref.get());
+						if (!guard.IsActive())
+							break;
+						// While guard is active, device teardown must NOT have proceeded.
+						GPL_CHECK(!deviceDestroyed.load(std::memory_order_acquire));
+						if ((k & 7) == 0)
+							std::this_thread::yield();
+					}
+				});
+			}
+
+			start.store(true, std::memory_order_release);
+			std::this_thread::yield();
+
+			std::shared_ptr<VulkanGpl::ActiveCallBarrier> closing;
+			{
+				std::lock_guard lock(slotMutex);
+				closing = std::move(slot);
+			}
+			closing->BeginShutdownAndWait(std::chrono::milliseconds(50), [](uint32_t) {});
+			GPL_CHECK(closing->ActiveCount() == 0u);
+			deviceDestroyed.store(true, std::memory_order_release);
+
+			for (auto& w : workers)
+				w.join();
+		}
+	}
 } // namespace
 
 int main()
@@ -554,6 +854,9 @@ int main()
 	TestCapabilityAndEnvToggleMatrix();
 	TestPipelineEligibilityGuards();
 	TestBoundedLruEvictionAndLifetimeSafety();
+	TestRasterizerDiscardLayoutParity();
+	TestDynamicAttachmentFeedbackLoopParity();
+	TestActiveCallBarrierShutdownDrain();
 
 	if (g_failures != 0)
 	{
