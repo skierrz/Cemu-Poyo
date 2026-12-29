@@ -1096,10 +1096,10 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookStageManagerUpdateMainStage(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
-		// Lock pre-Frame-0 StageManager::updateMainStage (0x03164B80) tick count during
-		// LaunchingMatch (net/replay) to exactly kCanonicalPreFrame0StageUpdateTicks (12) so
-		// Village2/XVillage timers (Shabon/Balloon/Sub2/Villager) and moving-stage phases
-		// cannot drift across variable load/shader timings (#273/#275).
+		// Lock pre-Frame-0 StageManager::updateMainStage (0x03164B80) real tick count during
+		// LaunchingMatch (net/replay) to exactly kCanonicalPreFrame0StageUpdateTicks (12: 2 before
+		// BattleScene::state 0x6A + 10 after state 0x6A) while ignoring paused no-op calls where
+		// StageManager+0xD0 != 0 (set by MiiHudBust 0x0316505C during state 0x69).
 		const uint32_t callerLr = ctx.lr ? *ctx.lr : 0u;
 		if (g_state.load(std::memory_order_acquire) == State::LaunchingMatch &&
 		    callerLr == kVaBattleAppUpdateStageCallerLr)
@@ -1110,12 +1110,54 @@ namespace Smash4Online::Detail
 				std::lock_guard lk(g_mtx);
 				isNetOrReplay = g_activeSetup.startNetSession;
 			}
+			const uint32_t stageMgr = ctx.gpr[3];
+			const bool stagePaused = (stageMgr >= 0x10000000u && stageMgr < 0x50000000u &&
+			                          memory_isAddressRangeAccessible(stageMgr + kStageManagerPausedFlagOff, 1u))
+				? (ReadU8(stageMgr + kStageManagerPausedFlagOff) != 0u)
+				: false;
+			const bool gateOnPost6A = g_preFrame0LaunchSync.hasPostMiiHudBustHook.load(std::memory_order_acquire);
+			const bool post6AReached = g_preFrame0LaunchSync.postMiiHudBustReached.load(std::memory_order_acquire);
 			uint32_t ticks = g_preFrame0StageUpdateTicks.load(std::memory_order_acquire);
 			const bool allow = EvaluatePreFrame0StageTickGate(
-				true, isNetOrReplay, true, ticks, kCanonicalPreFrame0StageUpdateTicks);
+				true, isNetOrReplay, true, ticks, kCanonicalPreFrame0StageUpdateTicks,
+				stagePaused, gateOnPost6A, post6AReached, kCanonicalPreState6AStageUpdateTicks);
 			g_preFrame0StageUpdateTicks.store(ticks, std::memory_order_release);
 			if (!allow)
 				return PoyoBridge::GuestHookAction::Return;
+		}
+		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
+	PoyoBridge::GuestHookAction HookBattleScenePostMiiHudBust(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+	{
+		// Retail BattleScene::state 0x6A (0x02FF27A4) executes once on the very first frame after
+		// state 0x69 (MiiHudBust) finishes all async Core-1 3D Mii bust captures (isDone() == 1).
+		// Synchronizing UnpausedArm + pre-Frame-0 stage ticks on state 0x6A and canonicalizing any
+		// residual MiiHudBust pose (0x25A/0x256/0x260) MotionModule cursors + battleScene+0x0C
+		// eliminates Core-1 / cold-Vulkan shader compile frame drift across Mii matches.
+		if (g_state.load(std::memory_order_acquire) != State::LaunchingMatch)
+			return PoyoBridge::GuestHookAction::RunOriginal;
+		if (!g_preFrame0LaunchSync.TryMarkPostMiiHudBustReached())
+			return PoyoBridge::GuestHookAction::RunOriginal;
+
+		bool isNetOrReplay = Rollback::IsReplayPlaybackActive();
+		uint32_t rawUnpaused = 0u;
+		{
+			std::lock_guard lk(g_mtx);
+			if (!isNetOrReplay)
+				isNetOrReplay = g_activeSetup.startNetSession;
+			rawUnpaused = g_unpausedTickCount;
+		}
+		if (isNetOrReplay)
+		{
+			const uint32_t miiCanonicalized = Smash4Online::CanonicalizeMiiHudBustResidualMotionsAtState6A(ctx.gpr[3]);
+			g_preFrame0LaunchSync.canonicalizedMiiMotionCount.store(miiCanonicalized, std::memory_order_release);
+			cemuLog_log(LogType::Force,
+				"[Smash4Online] BattleScene::State6A_PostMiiHudBust (0x02FF27A4) reached at bootFrame={} rawUnpaused={} stageTicks={} miiMotionsCanonicalized={}",
+				Rollback::GetBootSwapCount(),
+				rawUnpaused,
+				g_preFrame0StageUpdateTicks.load(std::memory_order_acquire),
+				miiCanonicalized);
 		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
@@ -1174,6 +1216,7 @@ namespace Smash4Online::Detail
 					g_pendingOnSimStartEngage = true;
 			}
 			g_preFrame0StageUpdateTicks.store(0u, std::memory_order_release);
+			g_preFrame0LaunchSync.ResetForLaunch();
 			g_onSimStartReached.store(true, std::memory_order_release);
 			g_activeMatchPauseEnabled.store(pauseAllowed, std::memory_order_release);
 			// Pin *(BattleScene + 0x1E4) to canonical battleInitSeed so 0x02FF6A0C -> 0x02D87E00 ->
@@ -2270,24 +2313,30 @@ namespace Smash4Online::Detail
 			}();
 			bool shouldArmNet = false;
 			uint32_t unpausedTick = 0;
+			uint32_t post6ATick = 0;
 			{
 				std::lock_guard lk(g_mtx);
-				const bool testWarmup = !g_activeSetup.startNetSession &&
-					!Rollback::IsReplayPlaybackActive() &&
-					Rollback::IsTestWaitingStart();
-				const uint32_t targetTicks = testWarmup ? kTestWarmupTicks : 12u;
-				if ((g_activeSetup.startNetSession || Rollback::IsReplayPlaybackActive() || testWarmup) && !g_pendingOnSimStartEngage)
+				const bool isNetOrReplay = g_activeSetup.startNetSession || Rollback::IsReplayPlaybackActive();
+				const bool testWarmup = !isNetOrReplay && Rollback::IsTestWaitingStart();
+				uint32_t post6ATicksLocal = g_preFrame0LaunchSync.postMiiHudBustUnpausedTicks.load(std::memory_order_acquire);
+				const PreFrame0UnpausedArmDecision armDec = EvaluatePreFrame0UnpausedArmGate(
+					isNetOrReplay,
+					testWarmup,
+					g_pendingOnSimStartEngage,
+					g_preFrame0LaunchSync.hasPostMiiHudBustHook.load(std::memory_order_acquire),
+					g_preFrame0LaunchSync.postMiiHudBustReached.load(std::memory_order_acquire),
+					g_hasStageUpdateMainHook.load(std::memory_order_acquire),
+					g_preFrame0StageUpdateTicks.load(std::memory_order_acquire),
+					kTestWarmupTicks,
+					g_unpausedTickCount,
+					post6ATicksLocal);
+				g_preFrame0LaunchSync.postMiiHudBustUnpausedTicks.store(post6ATicksLocal, std::memory_order_release);
+				unpausedTick = armDec.rawUnpausedTicks;
+				post6ATick = armDec.postMiiHudBustTicks;
+				if (armDec.shouldArm)
 				{
-					++g_unpausedTickCount;
-					unpausedTick = g_unpausedTickCount;
-					const bool stageTicksReady = testWarmup ||
-						!g_hasStageUpdateMainHook.load(std::memory_order_acquire) ||
-						g_preFrame0StageUpdateTicks.load(std::memory_order_acquire) >= kCanonicalPreFrame0StageUpdateTicks;
-					if (g_unpausedTickCount >= targetTicks && stageTicksReady)
-					{
-						g_pendingOnSimStartEngage = true;
-						shouldArmNet = true;
-					}
+					g_pendingOnSimStartEngage = true;
+					shouldArmNet = true;
 				}
 			}
 			if (shouldArmNet)
@@ -2295,8 +2344,8 @@ namespace Smash4Online::Detail
 				Smash4Online::ReseedMatchPrngNow();
 				Smash4Online::CanonicalizePreFrame0MatchTimers();
 				LogPreFrame0PrngDiagnostic("UnpausedArm");
-				cemuLog_log(LogType::Force, "[Smash4Online] Post-load MeleePause::State_Unpaused tick={} (0x{:08x}) at bootFrame={} loopTopDrained={} - arming Frame-0 Rollback!",
-					unpausedTick, meleePause, Rollback::GetBootSwapCount(), GX2::IsLoopTopDrained() ? 1 : 0);
+				cemuLog_log(LogType::Force, "[Smash4Online] Post-load MeleePause::State_Unpaused tick={} (post6ATick={}, 0x{:08x}) at bootFrame={} loopTopDrained={} - arming Frame-0 Rollback!",
+					unpausedTick, post6ATick, meleePause, Rollback::GetBootSwapCount(), GX2::IsLoopTopDrained() ? 1 : 0);
 			}
 		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
@@ -2572,6 +2621,11 @@ namespace Smash4Online
 		{
 			PoyoBridge::RegisterGuestHook(kVaStageManagerUpdateMainStage, &HookStageManagerUpdateMainStage, nullptr, true);
 			g_hasStageUpdateMainHook.store(true, std::memory_order_release);
+		}
+		if (PoyoBridge::VerifyGuestSig4(kVaBattleSceneState6APostMiiHudBust, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }))
+		{
+			PoyoBridge::RegisterGuestHook(kVaBattleSceneState6APostMiiHudBust, &HookBattleScenePostMiiHudBust, nullptr, true);
+			g_preFrame0LaunchSync.hasPostMiiHudBustHook.store(true, std::memory_order_release);
 		}
 		if (PoyoBridge::VerifyGuestSig4(kVaCssSetNameTagIdx, { 0x7C0802A6u, 0x9421FF78u, 0x93C10080u, 0x93E10084u }))
 		{

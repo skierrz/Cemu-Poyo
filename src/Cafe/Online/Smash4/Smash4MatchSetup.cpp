@@ -2016,6 +2016,62 @@ namespace Smash4Online
 		}
 	}
 
+	uint32_t CanonicalizeMiiHudBustResidualMotionsAtState6A(uint32_t battleScenePtr) noexcept
+	{
+		// Canonicalize BattleScene::battleAppFrameCounter (+0x0C, incremented every BattleApp::update)
+		// to the retail 0-Mii value (2u) so variable state 0x69 (MiiHudBust) Core-1 polling frames
+		// cannot shift battleScene+0x0C across peers.
+		if (battleScenePtr >= 0x10000000u && battleScenePtr < 0x50000000u &&
+		    IsGuestWritable(battleScenePtr + kBattleSceneFrameCounterOff, 4u))
+		{
+			uint8_t* cntDst = memory_getPointerFromVirtualOffset(battleScenePtr + kBattleSceneFrameCounterOff);
+			Rollback::EnsureWritable(cntDst, 4u);
+			WriteBE32(battleScenePtr + kBattleSceneFrameCounterOff, kCanonicalBattleAppFrameAtState6A);
+		}
+
+		// Walk FighterManager (0x102F7024) using the exact same pointer chain as CrossplayDigestV2
+		// and zero residual MiiHudBust pose (0x25A/0x256/0x260) MotionModuleImpl frame cursors
+		// (+0x3C/+0x40/+0x44/+0x4C/+0x50) left dirty by 0x029C6C9C -> 0x029C6FF8 during state 0x69.
+		auto validMem2Aligned = [](uint32_t va) noexcept -> bool {
+			return va >= 0x10000000u && va < 0x50000000u && (va & 3u) == 0u;
+		};
+		if (!memory_isAddressRangeAccessible(0x102F7024u, 4u))
+			return 0u;
+		const uint32_t fmPtr = ReadBE32(0x102F7024u);
+		if (!validMem2Aligned(fmPtr) || !memory_isAddressRangeAccessible(fmPtr + 0x18u, 4u))
+			return 0u;
+		const uint32_t slotCount = std::min<uint32_t>(ReadBE32(fmPtr + 0x18u), 8u);
+		uint32_t canonicalized = 0u;
+		for (uint32_t slot = 0u; slot < slotCount; ++slot)
+		{
+			const uint32_t entrySlotVa = fmPtr + 0x24u + slot * 4u;
+			if (!memory_isAddressRangeAccessible(entrySlotVa, 4u))
+				continue;
+			const uint32_t entryPtr = ReadBE32(entrySlotVa);
+			if (!validMem2Aligned(entryPtr) || !memory_isAddressRangeAccessible(entryPtr + 0x14EFu, 1u))
+				continue;
+			const uint8_t entryState = ReadU8(entryPtr + 0x14EFu);
+			if (entryState == 0u || entryState == 7u)
+				continue;
+			if (!memory_isAddressRangeAccessible(entryPtr + 0xDC0u, 4u))
+				continue;
+			const uint32_t fighterPtr = ReadBE32(entryPtr + 0xDC0u);
+			if (!validMem2Aligned(fighterPtr) || !memory_isAddressRangeAccessible(fighterPtr + 0x28u, 4u))
+				continue;
+			const uint32_t accPtr = ReadBE32(fighterPtr + 0x28u);
+			if (!validMem2Aligned(accPtr) || !memory_isAddressRangeAccessible(accPtr + 0x44u, 4u))
+				continue;
+			const uint32_t motionPtr = ReadBE32(accPtr + 0x44u);
+			if (!validMem2Aligned(motionPtr) || !IsGuestWritable(motionPtr, 0x60u))
+				continue;
+			uint8_t* motionDst = memory_getPointerFromVirtualOffset(motionPtr);
+			Rollback::EnsureWritable(motionDst, 0x60u);
+			if (CanonicalizeMiiHudBustResidualMotionBuffer(motionDst))
+				++canonicalized;
+		}
+		return canonicalized;
+	}
+
 	uint32_t ComputeGameplayChecksum(int32_t simFrame)
 	{
 		std::string desc;

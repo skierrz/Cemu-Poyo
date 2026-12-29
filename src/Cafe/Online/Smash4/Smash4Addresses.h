@@ -217,6 +217,8 @@ namespace Smash4Online::Addresses
 		// Deterministic stage-load Master PRNG synchronization (Town & City / Smashville + all stages)
 		{ 0x03164A38u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }, "StageManager::onLoadComplete", false },
 		{ 0x03165510u, { 0x7C0802A6u, 0x9421FFE0u, 0xDBE10010u, 0x13FFFCA0u }, "StageManager::initPostLoad", false },
+		// Deterministic post-MiiHudBust BattleScene synchronization (state 0x6A after state 0x69 Core-1 bust poll)
+		{ 0x02FF27A4u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }, "BattleScene::State6A_PostMiiHudBust", false },
 	};
 
 	// Verified USA v304 guest RAM addresses & function VAs
@@ -267,6 +269,15 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaStageManagerInitPostLoad = 0x03165510u;
 	constexpr uint32_t kVaStageManagerUpdateMainStage = 0x03164B80u;
 	constexpr uint32_t kVaBattleAppUpdateStageCallerLr = 0x02FF4EE0u;
+	constexpr uint32_t kVaBattleSceneState6APostMiiHudBust = 0x02FF27A4u;
+	constexpr std::array<uint32_t, 4> kSig4BattleSceneState6APostMiiHudBust = {
+		0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u
+	};
+	constexpr uint32_t kStageManagerPausedFlagOff = 0xD0u;
+	constexpr uint32_t kBattleSceneFrameCounterOff = 0x0Cu;
+	constexpr uint32_t kMiiHudBustMotionKindBrawler = 0x25Au;
+	constexpr uint32_t kMiiHudBustMotionKindSwordfighter = 0x256u;
+	constexpr uint32_t kMiiHudBustMotionKindGunner = 0x260u;
 	constexpr uint32_t kVaMainLoopTimingBase = 0x1042B99Cu;
 	constexpr uint32_t kMainLoopTimingSpan = 0x30u; // 0x1042B99C..0x1042B9CB
 	constexpr uint32_t kVaMainLoopFrameAccum = 0x1042B99Cu;

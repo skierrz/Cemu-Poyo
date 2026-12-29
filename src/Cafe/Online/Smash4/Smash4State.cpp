@@ -385,6 +385,7 @@ namespace Smash4Online::Detail
 	std::atomic<bool> g_onSimStartReached{ false };
 	std::atomic<uint32_t> g_preFrame0StageUpdateTicks{ 0u };
 	std::atomic<bool> g_hasStageUpdateMainHook{ false };
+	PreFrame0LaunchSyncState g_preFrame0LaunchSync{};
 	std::atomic<uint32_t> g_mainLoopStepClampLogCount{ 0u };
 	std::atomic<bool> g_hasCssSetNameTagIdxHook{ false };
 	std::atomic<uint32_t> g_lastPrimaryHoldCanonical{ 0u };

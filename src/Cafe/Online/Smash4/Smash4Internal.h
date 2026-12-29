@@ -466,6 +466,7 @@ namespace Smash4Online::Detail
 	extern std::atomic<bool> g_onSimStartReached;
 	extern std::atomic<uint32_t> g_preFrame0StageUpdateTicks;
 	extern std::atomic<bool> g_hasStageUpdateMainHook;
+	extern PreFrame0LaunchSyncState g_preFrame0LaunchSync;
 	extern std::atomic<uint32_t> g_mainLoopStepClampLogCount;
 	extern std::atomic<bool> g_hasCssSetNameTagIdxHook;
 	extern std::atomic<uint32_t> g_lastPrimaryHoldCanonical;
@@ -1149,6 +1150,7 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookOnSimStart(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookStageManagerOnLoadComplete(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookStageManagerInitPostLoad(PoyoBridge::GuestHookContext&, void*) noexcept;
+	PoyoBridge::GuestHookAction HookBattleScenePostMiiHudBust(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookSetSlotKeyConfig(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookOnEnterResult(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookUpdateResult(PoyoBridge::GuestHookContext&, void*) noexcept;

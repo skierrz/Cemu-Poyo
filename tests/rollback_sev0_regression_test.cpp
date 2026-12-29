@@ -2196,6 +2196,359 @@ namespace
 
 		std::printf("[OK] TestV0319Frame0CancelModulePaddingAnd4PSubFieldAttribution\n");
 	}
+
+	// =========================================================================
+	// Test [0.3.23]: BattleScene::state 0x69 (MiiHudBust) Core-1 async race ->
+	// f0:motion Frame-30 desync root-cause fix (Test 4A & 4P Mii matches).
+	// Red-before-fix: legacy raw-12 UnpausedArm & unpaused-checked StageManager
+	// gate drift BattleScene state phase, real StageManager ticks, and residual
+	// Mii MotionModule (0x25A/0x256/0x260) cursors when Core-1 bust capture
+	// takes K_p1 != K_p2 frames across peers (or arms mid-MiiHudBust when K>=12).
+	// Green-after-fix: state 0x6A (0x02FF27A4) sync barrier + StageManager+0xD0
+	// pause guard + pre-6A stage cap + Mii MotionModule canonicalization produce
+	// bit-identical post-6A BattleScene phase, real stage ticks (12), and
+	// CrossplayDigestV2 f0:motion CRC-32 across 0-Mii, 1-Mii, and 4P/8P Mii runs.
+	// =========================================================================
+	void TestV0323MiiHudBustPostState6AFrame0Sync()
+	{
+		using namespace Smash4Online;
+
+		auto makeMotionBuf = [](uint32_t motionKind, float frame, float prevFrame, float savedFrame,
+		                        float rate, float subFrame, float prevSubFrame, float endFrame, uint8_t loopFlag) {
+			std::array<uint8_t, 0x60u> buf{};
+			auto putBe32 = [&](size_t off, uint32_t v) {
+				buf[off + 0u] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+				buf[off + 1u] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+				buf[off + 2u] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+				buf[off + 3u] = static_cast<uint8_t>(v & 0xFFu);
+			};
+			auto putF32 = [&](size_t off, float f) {
+				uint32_t bits = 0u;
+				std::memcpy(&bits, &f, 4u);
+				putBe32(off, bits);
+			};
+			putBe32(0x38u, motionKind);
+			putF32(0x3Cu, frame);
+			putF32(0x40u, prevFrame);
+			putF32(0x44u, savedFrame);
+			putF32(0x48u, rate);
+			putF32(0x4Cu, subFrame);
+			putF32(0x50u, prevSubFrame);
+			putF32(0x58u, endFrame);
+			buf[0x5Cu] = loopFlag;
+			return buf;
+		};
+
+		auto computeMotionSubCrc = [](const std::array<uint8_t, 0x60u>& mot) -> uint32_t {
+			uint32_t c = 0u;
+			c = wiiunet::smash4::crc_append_span(c, 0x25u, true, mot.data() + 0x38u, 12u);
+			c = wiiunet::smash4::crc_append_span(c, 0x26u, true, mot.data() + 0x58u, 4u);
+			return c;
+		};
+
+		struct SimPeerResult
+		{
+			bool armed = false;
+			bool armedMidMiiHudBust = false;
+			uint32_t armFrame = 0u;
+			uint32_t armRawUnpausedTicks = 0u;
+			uint32_t armPost6ATicks = 0u;
+			int32_t battleScenePost6AFramesAtArm = -1;
+			uint32_t realStageTicksExecuted = 0u;
+			uint32_t stageTicksBefore6A = 0u;
+			uint32_t stageTicksFrom6A = 0u;
+			uint32_t suppressedStageCalls = 0u;
+			uint32_t miiMotionSubCrcAtArm = 0u;
+			uint32_t f0MotionSubCrcAtFrame30 = 0u;
+		};
+
+		// Exact model of retail USA v304 BattleScene::updateFrame (0x02FF4B18):
+		//   Frame 1: state 0x68 (MeleePause transitions 0x02FC5D08->0x02FC5D54, BattleApp runs stageTick 1)
+		//   Frames 2..(1 + state69Frames): state 0x69 (MiiHudBust; State2 pauses StageManager+0xD0=1
+		//     on frames 3..(1 + state69Frames) for Mii matches and ticks f0 MotionModule 0x25A)
+		//   Frame (2 + state69Frames): state 0x6A (0x02FF27A4 -> postMiiHudBustReached=true BEFORE BattleApp)
+		//   Subsequent frames: states 0x6B..0x72 (deterministic Core-0 intro; f0 Entry 0x1E0 starts
+		//     at post6AFrame == 20, running through simFrame = 30 just like Test 4A / report-298).
+		auto runPreFrame0Sim = [&](uint32_t state69Frames, bool hasMii,
+		                           bool useState6AGate, bool useMotionCanon) -> SimPeerResult {
+			SimPeerResult res{};
+			PreFrame0LaunchSyncState sync{};
+			sync.hasPostMiiHudBustHook.store(useState6AGate, std::memory_order_relaxed);
+			sync.ResetForLaunch();
+			uint32_t rawUnpaused = 0u;
+			uint32_t post6AUnpaused = 0u;
+			uint32_t stageCounter = 0u;
+			bool pendingEngage = false;
+
+			auto miiMotion = makeMotionBuf(
+				hasMii ? 0x25Au : 0xFFFFFFFFu,
+				0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 60.0f, hasMii ? 1u : 0u);
+			float miiFrame = 0.0f;
+
+			const uint32_t state6AFrame = 2u + state69Frames;
+			for (uint32_t frame = 1u; frame <= 80u && !pendingEngage; ++frame)
+			{
+				// 1. MeleePause::State_Unpaused runs starting at Frame 2 (after 0x02FC5D08 on Frame 1).
+				if (frame >= 2u)
+				{
+					if (useState6AGate)
+					{
+						const auto dec = EvaluatePreFrame0UnpausedArmGate(
+							/*isNetOrReplay=*/true,
+							/*isTestWarmup=*/false,
+							pendingEngage,
+							sync.hasPostMiiHudBustHook.load(std::memory_order_relaxed),
+							sync.postMiiHudBustReached.load(std::memory_order_relaxed),
+							/*hasStageUpdateMainHook=*/true,
+							stageCounter,
+							/*testWarmupTargetTicks=*/300u,
+							rawUnpaused,
+							post6AUnpaused);
+						if (dec.shouldArm)
+						{
+							pendingEngage = true;
+							res.armed = true;
+							res.armedMidMiiHudBust = (frame < state6AFrame);
+							res.armFrame = frame;
+							res.armRawUnpausedTicks = dec.rawUnpausedTicks;
+							res.armPost6ATicks = dec.postMiiHudBustTicks;
+							res.battleScenePost6AFramesAtArm = static_cast<int32_t>(frame) - static_cast<int32_t>(state6AFrame);
+							res.miiMotionSubCrcAtArm = computeMotionSubCrc(miiMotion);
+							break;
+						}
+					}
+					else
+					{
+						// Legacy pre-fix logic: rawUnpaused >= 12 && stageCounter >= 12 without state 0x6A sync.
+						++rawUnpaused;
+						if (rawUnpaused >= kLegacyUnpausedArmTargetTicks &&
+						    stageCounter >= kCanonicalPreFrame0StageUpdateTicks)
+						{
+							pendingEngage = true;
+							res.armed = true;
+							res.armedMidMiiHudBust = (frame < state6AFrame);
+							res.armFrame = frame;
+							res.armRawUnpausedTicks = rawUnpaused;
+							res.battleScenePost6AFramesAtArm = static_cast<int32_t>(frame) - static_cast<int32_t>(state6AFrame);
+							res.miiMotionSubCrcAtArm = computeMotionSubCrc(miiMotion);
+							break;
+						}
+					}
+				}
+
+				// 2. BattleScene state handler (state 0x6A fires BEFORE BattleApp::update on state6AFrame).
+				const bool inMiiBustCapture = hasMii && (frame >= 3u && frame < state6AFrame);
+				if (frame == state6AFrame)
+				{
+					if (useState6AGate && sync.TryMarkPostMiiHudBustReached() && useMotionCanon)
+					{
+						if (CanonicalizeMiiHudBustResidualMotionBuffer(miiMotion.data()))
+							miiFrame = 0.0f;
+					}
+				}
+
+				// 3. BattleApp::update -> StageManager::updateMainStage + BattleObjectManager::update.
+				const bool stagePaused = inMiiBustCapture;
+				bool allowStage = false;
+				if (useState6AGate)
+				{
+					allowStage = EvaluatePreFrame0StageTickGate(
+						true, true, true, stageCounter, kCanonicalPreFrame0StageUpdateTicks,
+						stagePaused,
+						sync.hasPostMiiHudBustHook.load(std::memory_order_relaxed),
+						sync.postMiiHudBustReached.load(std::memory_order_relaxed),
+						kCanonicalPreState6AStageUpdateTicks);
+				}
+				else
+				{
+					// Legacy pre-fix logic: ignored stagePaused and pre-6A cap.
+					allowStage = EvaluatePreFrame0StageTickGate(
+						true, true, true, stageCounter, kCanonicalPreFrame0StageUpdateTicks);
+				}
+
+				if (!allowStage)
+				{
+					++res.suppressedStageCalls;
+				}
+				else if (!stagePaused)
+				{
+					++res.realStageTicksExecuted;
+					if (frame < state6AFrame)
+						++res.stageTicksBefore6A;
+					else
+						++res.stageTicksFrom6A;
+				}
+
+				// MiiHudBust sets 0x25A on frame 3 and BattleObjectManager ticks +1.0f/frame thereafter.
+				if (hasMii && frame >= 3u)
+				{
+					const float prev = miiFrame;
+					miiFrame = (miiFrame + 1.0f >= 60.0f) ? 0.0f : (miiFrame + 1.0f);
+					miiMotion = makeMotionBuf(0x25Au, miiFrame, prev, miiFrame, 1.0f, miiFrame, prev, 60.0f, 1u);
+				}
+			}
+
+			// Advance 30 rollback frames (simFrame = 0..30) and compute f0:motion at frame=30.
+			// f0 begins Entry (0x1E0) at post6AFrame == 20 (deterministic post-state-0x6A trigger).
+			if (res.armed)
+			{
+				auto f0Mot = miiMotion;
+				float curF = miiFrame;
+				bool inEntry = false;
+				for (uint32_t sf = 0u; sf < 30u; ++sf)
+				{
+					const int32_t post6ANow = res.battleScenePost6AFramesAtArm + static_cast<int32_t>(sf);
+					if (!inEntry && post6ANow >= 20)
+					{
+						inEntry = true;
+						curF = 0.0f;
+						f0Mot = makeMotionBuf(0x1E0u, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 90.0f, 0u);
+					}
+					else if (inEntry)
+					{
+						const float prev = curF;
+						curF += 1.0f;
+						f0Mot = makeMotionBuf(0x1E0u, curF, prev, curF, 1.0f, curF, prev, 90.0f, 0u);
+					}
+				}
+				res.f0MotionSubCrcAtFrame30 = computeMotionSubCrc(f0Mot);
+			}
+			return res;
+		};
+
+		// 1. Red-before-fix vs ablation vs Green-after-fix on Test 4A asymmetric Core-1 Mii bust (K=4 vs K=7):
+		{
+			const auto legacyP1 = runPreFrame0Sim(/*state69Frames=*/4u, /*hasMii=*/true, /*useState6AGate=*/false, /*useMotionCanon=*/false);
+			const auto legacyP2 = runPreFrame0Sim(/*state69Frames=*/7u, /*hasMii=*/true, /*useState6AGate=*/false, /*useMotionCanon=*/false);
+			SEV0_CHECK(legacyP1.armed && legacyP2.armed);
+			// Red-before-fix proofs: legacy diverges in BattleScene phase, real stage ticks, AND Frame-30 f0:motion!
+			SEV0_CHECK(legacyP1.battleScenePost6AFramesAtArm != legacyP2.battleScenePost6AFramesAtArm);
+			SEV0_CHECK(legacyP1.realStageTicksExecuted != legacyP2.realStageTicksExecuted);
+			SEV0_CHECK(legacyP1.f0MotionSubCrcAtFrame30 != legacyP2.f0MotionSubCrcAtFrame30);
+
+			// Ablation proof: state-0x6A gate WITHOUT Mii MotionModule canonicalization STILL leaves
+			// residual 0x25A frame cursors diverged at simFrame=0 (affecting any Mii slot before Entry)!
+			const auto gateOnlyP1 = runPreFrame0Sim(/*state69Frames=*/4u, /*hasMii=*/true, /*useState6AGate=*/true, /*useMotionCanon=*/false);
+			const auto gateOnlyP2 = runPreFrame0Sim(/*state69Frames=*/7u, /*hasMii=*/true, /*useState6AGate=*/true, /*useMotionCanon=*/false);
+			SEV0_CHECK(gateOnlyP1.battleScenePost6AFramesAtArm == gateOnlyP2.battleScenePost6AFramesAtArm);
+			SEV0_CHECK(gateOnlyP1.miiMotionSubCrcAtArm != gateOnlyP2.miiMotionSubCrcAtArm);
+
+			// Full structural fix: BattleScene phase, real stage ticks (12), simFrame=0 Mii 0x25A motion,
+			// AND simFrame=30 Entry f0:motion ALL converge bit-identically across P1 and P2!
+			const auto fixedP1 = runPreFrame0Sim(/*state69Frames=*/4u, /*hasMii=*/true, /*useState6AGate=*/true, /*useMotionCanon=*/true);
+			const auto fixedP2 = runPreFrame0Sim(/*state69Frames=*/7u, /*hasMii=*/true, /*useState6AGate=*/true, /*useMotionCanon=*/true);
+			SEV0_CHECK(fixedP1.armed && fixedP2.armed);
+			SEV0_CHECK(!fixedP1.armedMidMiiHudBust && !fixedP2.armedMidMiiHudBust);
+			SEV0_CHECK(fixedP1.armPost6ATicks == kCanonicalPostMiiHudBustUnpausedTicks);
+			SEV0_CHECK(fixedP2.armPost6ATicks == kCanonicalPostMiiHudBustUnpausedTicks);
+			SEV0_CHECK(fixedP1.battleScenePost6AFramesAtArm == fixedP2.battleScenePost6AFramesAtArm);
+			SEV0_CHECK(fixedP1.battleScenePost6AFramesAtArm == 10);
+			SEV0_CHECK(fixedP1.realStageTicksExecuted == kCanonicalPreFrame0StageUpdateTicks);
+			SEV0_CHECK(fixedP2.realStageTicksExecuted == kCanonicalPreFrame0StageUpdateTicks);
+			SEV0_CHECK(fixedP1.stageTicksBefore6A == kCanonicalPreState6AStageUpdateTicks);
+			SEV0_CHECK(fixedP2.stageTicksBefore6A == kCanonicalPreState6AStageUpdateTicks);
+			SEV0_CHECK(fixedP1.stageTicksFrom6A == 10u && fixedP2.stageTicksFrom6A == 10u);
+			SEV0_CHECK(fixedP1.miiMotionSubCrcAtArm == fixedP2.miiMotionSubCrcAtArm);
+			SEV0_CHECK(fixedP1.f0MotionSubCrcAtFrame30 == fixedP2.f0MotionSubCrcAtFrame30);
+			REACHED("v0323_mii_hud_bust_asymmetric_k_converges_exact");
+		}
+
+		// 2. 0-Mii 4glory-jit crossplay parity: 0 suppressed stage calls, arms at exact raw tick 12!
+		{
+			const auto nonMii = runPreFrame0Sim(/*state69Frames=*/1u, /*hasMii=*/false, /*useState6AGate=*/true, /*useMotionCanon=*/true);
+			SEV0_CHECK(nonMii.armed && !nonMii.armedMidMiiHudBust);
+			SEV0_CHECK(nonMii.armRawUnpausedTicks == kLegacyUnpausedArmTargetTicks);
+			SEV0_CHECK(nonMii.armPost6ATicks == kCanonicalPostMiiHudBustUnpausedTicks);
+			SEV0_CHECK(nonMii.realStageTicksExecuted == kCanonicalPreFrame0StageUpdateTicks);
+			SEV0_CHECK(nonMii.stageTicksBefore6A == kCanonicalPreState6AStageUpdateTicks);
+			SEV0_CHECK(nonMii.stageTicksFrom6A == 10u);
+			SEV0_CHECK(nonMii.suppressedStageCalls == 0u);
+			REACHED("v0323_non_mii_crossplay_tick12_parity");
+		}
+
+		// 3. Multi-Mii (2P mirror / 4P all-Mii / 8P all-Mii) where state 0x69 exceeds 12 frames (K=24 vs K=31):
+		{
+			const auto legacy4Mii = runPreFrame0Sim(/*state69Frames=*/24u, /*hasMii=*/true, /*useState6AGate=*/false, /*useMotionCanon=*/false);
+			SEV0_CHECK(legacy4Mii.armedMidMiiHudBust); // Red-before-fix: legacy armed mid-bust-capture!
+
+			const auto fixed4MiiP1 = runPreFrame0Sim(/*state69Frames=*/24u, /*hasMii=*/true, /*useState6AGate=*/true, /*useMotionCanon=*/true);
+			const auto fixed4MiiP2 = runPreFrame0Sim(/*state69Frames=*/31u, /*hasMii=*/true, /*useState6AGate=*/true, /*useMotionCanon=*/true);
+			SEV0_CHECK(fixed4MiiP1.armed && fixed4MiiP2.armed);
+			SEV0_CHECK(!fixed4MiiP1.armedMidMiiHudBust && !fixed4MiiP2.armedMidMiiHudBust);
+			SEV0_CHECK(fixed4MiiP1.battleScenePost6AFramesAtArm == fixed4MiiP2.battleScenePost6AFramesAtArm);
+			SEV0_CHECK(fixed4MiiP1.realStageTicksExecuted == kCanonicalPreFrame0StageUpdateTicks);
+			SEV0_CHECK(fixed4MiiP2.realStageTicksExecuted == kCanonicalPreFrame0StageUpdateTicks);
+			SEV0_CHECK(fixed4MiiP1.miiMotionSubCrcAtArm == fixed4MiiP2.miiMotionSubCrcAtArm);
+			SEV0_CHECK(fixed4MiiP1.f0MotionSubCrcAtFrame30 == fixed4MiiP2.f0MotionSubCrcAtFrame30);
+			REACHED("v0323_multi_mii_never_arms_mid_bust");
+		}
+
+		// 4. MotionModule buffer canonicalization: all 3 Mii bust poses canonicalize; non-bust poses untouched!
+		{
+			for (uint32_t bustKind : { 0x25Au, 0x256u, 0x260u })
+			{
+				auto buf = makeMotionBuf(bustKind, 14.0f, 13.0f, 14.0f, 1.0f, 14.0f, 13.0f, 45.0f, 1u);
+				SEV0_CHECK(IsMiiHudBustPoseMotionKind(bustKind));
+				SEV0_CHECK(CanonicalizeMiiHudBustResidualMotionBuffer(buf.data()));
+				auto expected = makeMotionBuf(bustKind, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 45.0f, 1u);
+				SEV0_CHECK(buf == expected);
+			}
+			for (uint32_t nonBustKind : { 0xFFFFFFFFu, 0x000u, 0x1DFu, 0x255u, 0x25Bu, 0x261u })
+			{
+				auto buf = makeMotionBuf(nonBustKind, 9.0f, 8.0f, 9.0f, 1.25f, 9.0f, 8.0f, 30.0f, 0u);
+				const auto before = buf;
+				SEV0_CHECK(!IsMiiHudBustPoseMotionKind(nonBustKind));
+				SEV0_CHECK(!CanonicalizeMiiHudBustResidualMotionBuffer(buf.data()));
+				SEV0_CHECK(buf == before);
+			}
+			SEV0_CHECK(!CanonicalizeMiiHudBustResidualMotionBuffer(nullptr));
+			REACHED("v0323_mii_motion_canonicalizer_selective");
+		}
+
+		// 5. Rematch reset, one-shot state 0x6A latch, testWarmup bypass, offline passthrough, and fallback:
+		{
+			PreFrame0LaunchSyncState st{};
+			st.hasPostMiiHudBustHook.store(true, std::memory_order_relaxed);
+			SEV0_CHECK(st.TryMarkPostMiiHudBustReached());
+			SEV0_CHECK(!st.TryMarkPostMiiHudBustReached()); // One-shot per launch!
+			st.postMiiHudBustUnpausedTicks.store(10u, std::memory_order_relaxed);
+			st.canonicalizedMiiMotionCount.store(2u, std::memory_order_relaxed);
+			st.ResetForLaunch();
+			SEV0_CHECK(st.hasPostMiiHudBustHook.load(std::memory_order_relaxed)); // Hook presence survives reset!
+			SEV0_CHECK(!st.postMiiHudBustReached.load(std::memory_order_relaxed));
+			SEV0_CHECK(st.postMiiHudBustUnpausedTicks.load(std::memory_order_relaxed) == 0u);
+			SEV0_CHECK(st.canonicalizedMiiMotionCount.load(std::memory_order_relaxed) == 0u);
+			SEV0_CHECK(st.TryMarkPostMiiHudBustReached()); // Ready for Game 2 rematch!
+
+			// testWarmup ignores postMiiHudBustReached and arms on testWarmupTargetTicks:
+			uint32_t rawW = 0u;
+			uint32_t postW = 0u;
+			for (uint32_t i = 0u; i < 4u; ++i)
+			{
+				auto d = EvaluatePreFrame0UnpausedArmGate(
+					false, true, false, true, false, true, 0u, 5u, rawW, postW);
+				SEV0_CHECK(!d.shouldArm);
+			}
+			auto d5 = EvaluatePreFrame0UnpausedArmGate(
+				false, true, false, true, false, true, 0u, 5u, rawW, postW);
+			SEV0_CHECK(d5.shouldArm && d5.rawUnpausedTicks == 5u && d5.postMiiHudBustTicks == 0u);
+
+			// Offline passthrough never suppresses StageManager::updateMainStage:
+			uint32_t offTicks = 50u;
+			SEV0_CHECK(EvaluatePreFrame0StageTickGate(true, false, true, offTicks, 12u, false, true, false, 2u));
+			SEV0_CHECK(offTicks == 50u);
+
+			// Hook-unavailable fallback arms cleanly at legacy tick 12:
+			uint32_t rawFb = 11u;
+			uint32_t postFb = 0u;
+			auto dFb = EvaluatePreFrame0UnpausedArmGate(
+				true, false, false, /*hasPostMiiHudBustHook=*/false, false, true, 12u, 300u, rawFb, postFb);
+			SEV0_CHECK(dFb.shouldArm && dFb.rawUnpausedTicks == 12u);
+			REACHED("v0323_mii_hud_bust_reset_and_fallbacks");
+		}
+
+		std::printf("[OK] TestV0323MiiHudBustPostState6AFrame0Sync\n");
+	}
 }
 
 int main()
@@ -2214,6 +2567,7 @@ int main()
 	TestV0318P03PostS4cpPostS4ssSetupKeyBarrier();
 	TestV0319Frame0ReadyBarrierAndStaleLoadPingFilter();
 	TestV0319Frame0CancelModulePaddingAnd4PSubFieldAttribution();
+	TestV0323MiiHudBustPostState6AFrame0Sync();
 
 	// Deep-path reachability gate: ensure every critical fix path actually executed!
 	static constexpr const char* kRequiredTags[] = {
@@ -2267,6 +2621,11 @@ int main()
 		"v0319_all_8_fighter_subfields_attributed",
 		"v0319_digest_v3_and_v2_wire_roundtrip",
 		"v0319_4p_peer_slot_attribution_no_mask0_clobber",
+		"v0323_mii_hud_bust_asymmetric_k_converges_exact",
+		"v0323_non_mii_crossplay_tick12_parity",
+		"v0323_multi_mii_never_arms_mid_bust",
+		"v0323_mii_motion_canonicalizer_selective",
+		"v0323_mii_hud_bust_reset_and_fallbacks",
 	};
 	for (const char* tag : kRequiredTags)
 	{

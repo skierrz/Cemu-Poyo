@@ -6265,6 +6265,7 @@ namespace Smash4Online
 				}
 				g_onSimStartReached.store(false, std::memory_order_release);
 				g_preFrame0StageUpdateTicks.store(0u, std::memory_order_release);
+				g_preFrame0LaunchSync.ResetForLaunch();
 				g_mainLoopStepClampLogCount.store(0u, std::memory_order_release);
 				{
 					uint8_t launchHumanMask = 0u;
@@ -6490,6 +6491,8 @@ namespace Smash4Online
 					rankedNow = g_activeSetup.rankedMode;
 					g_unpausedTickCount = 0;
 					g_pendingOnSimStartEngage = false;
+					g_preFrame0StageUpdateTicks.store(0u, std::memory_order_release);
+					g_preFrame0LaunchSync.ResetForLaunch();
 					g_activeSetup.saltyRunback = false;
 					g_pendingSaltyRunback = false;
 					g_desyncTrack.ResetAll();

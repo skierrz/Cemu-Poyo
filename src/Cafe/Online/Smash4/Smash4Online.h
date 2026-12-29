@@ -1625,6 +1625,7 @@ namespace Smash4Online
 	void ReseedMatchPrngNow();
 	inline constexpr uint32_t kCanonicalMatchFrameAtUnpaused12 = 17u;
 	void CanonicalizePreFrame0MatchTimers() noexcept;
+	uint32_t CanonicalizeMiiHudBustResidualMotionsAtState6A(uint32_t battleScenePtr) noexcept;
 
 	// Read local player's current CSS selection (slot 0) from 0x1048BDCC.
 	bool ReadLocalCssPick(uint8_t& fighterIdOut, uint8_t& costumeIdOut);
@@ -8171,24 +8172,163 @@ namespace Smash4Online
 	// Canonical pre-Frame-0 StageManager::updateMainStage tick count during LaunchingMatch
 	// (locks Village2/XVillage timers and moving-stage geometry phase across load speeds).
 	inline constexpr uint32_t kCanonicalPreFrame0StageUpdateTicks = 12u;
+	// Retail 0-Mii BattleScene executes exactly 2 StageManager::updateMainStage ticks before
+	// BattleScene::state 0x6A (0x02FF27A4: state 0x68 + state 0x69), then 10 ticks across
+	// states 0x6A..0x72 before MeleePause::State_Unpaused tick 12 arms Frame-0 Rollback.
+	// Capping pre-state-0x6A stage ticks at 2 and counting 10 post-state-0x6A unpaused ticks
+	// keeps 0-Mii matches bit-exact with 4glory-jit while eliminating Core-1 async variance
+	// in state 0x69 (MiiHudBust 0x029C758C -> RenderManager::isCaptureDone 0x03301E1C).
+	inline constexpr uint32_t kCanonicalPreState6AStageUpdateTicks = 2u;
+	inline constexpr uint32_t kCanonicalPostMiiHudBustUnpausedTicks = 10u;
+	inline constexpr uint32_t kLegacyUnpausedArmTargetTicks = 12u;
+	inline constexpr uint32_t kCanonicalBattleAppFrameAtState6A = 2u;
 
 	uint32_t ComputeCanonicalBattleInitSeed(uint64_t matchSeed) noexcept;
 
+	struct PreFrame0LaunchSyncState
+	{
+		std::atomic<bool> hasPostMiiHudBustHook{ false };
+		std::atomic<bool> postMiiHudBustReached{ false };
+		std::atomic<uint32_t> postMiiHudBustUnpausedTicks{ 0u };
+		std::atomic<uint32_t> canonicalizedMiiMotionCount{ 0u };
+
+		void ResetForLaunch() noexcept
+		{
+			postMiiHudBustReached.store(false, std::memory_order_release);
+			postMiiHudBustUnpausedTicks.store(0u, std::memory_order_release);
+			canonicalizedMiiMotionCount.store(0u, std::memory_order_release);
+		}
+
+		bool TryMarkPostMiiHudBustReached() noexcept
+		{
+			return !postMiiHudBustReached.exchange(true, std::memory_order_acq_rel);
+		}
+	};
+
+	struct PreFrame0UnpausedArmDecision
+	{
+		bool shouldArm = false;
+		bool waitedForPostMiiHudBust = false;
+		uint32_t rawUnpausedTicks = 0u;
+		uint32_t postMiiHudBustTicks = 0u;
+	};
+
 	// Gates StageManager::updateMainStage (0x03164B80) called from BattleApp::update (0x02FF4EDC)
-	// during LaunchingMatch (net/replay): executes exactly targetTicks ticks before Frame-0 engage
-	// and suppresses excess pre-Frame-0 ticks so moving stages and Animal Crossing timers stay in phase.
+	// during LaunchingMatch (net/replay):
+	// - Never charges paused no-op calls (StageManager+0xD0 != 0, set by MiiHudBust 0x0316505C
+	//   during state 0x69) against the canonical tick budget because retail 0x03164BD0 early-returns.
+	// - Caps active pre-state-0x6A stage ticks at preState6ACap (2) while state 0x69 polls Core 1.
+	// - Executes exactly targetTicks (12) real ticks total before Frame-0 engage so moving stages
+	//   and Animal Crossing timers stay in exact phase across Mii and non-Mii matches.
 	inline constexpr bool EvaluatePreFrame0StageTickGate(
 		bool isLaunchingMatch,
 		bool isNetOrReplay,
 		bool fromBattleAppUpdate,
 		uint32_t& tickCountInOut,
-		uint32_t targetTicks = kCanonicalPreFrame0StageUpdateTicks) noexcept
+		uint32_t targetTicks = kCanonicalPreFrame0StageUpdateTicks,
+		bool stagePaused = false,
+		bool gateOnPostMiiHudBust = false,
+		bool postMiiHudBustReached = true,
+		uint32_t preState6ACap = kCanonicalPreState6AStageUpdateTicks) noexcept
 	{
 		if (!isLaunchingMatch || !isNetOrReplay || !fromBattleAppUpdate)
 			return true;
-		if (tickCountInOut >= targetTicks)
+		if (stagePaused)
+			return true;
+		const uint32_t activeCap = (gateOnPostMiiHudBust && !postMiiHudBustReached)
+			? std::min(preState6ACap, targetTicks)
+			: targetTicks;
+		if (tickCountInOut >= activeCap)
 			return false;
 		++tickCountInOut;
+		return true;
+	}
+
+	// Authoritative Frame-0 Rollback arm gate in MeleePause::State_Unpaused (0x02FC5D54):
+	// - Waits until BattleScene::state 0x6A (0x02FF27A4, post-MiiHudBust) has been reached so
+	//   variable Core-1 Mii offscreen bust capture duration (state 0x69) can never shift
+	//   BattleScene state phase at simFrame=0 or arm Rollback mid-MiiHudBust in multi-Mii matches.
+	// - Counts kCanonicalPostMiiHudBustUnpausedTicks (10) post-state-0x6A ticks (= raw tick 12
+	//   on 0-Mii matches, preserving bit-exact 4glory-jit crossplay parity).
+	inline constexpr PreFrame0UnpausedArmDecision EvaluatePreFrame0UnpausedArmGate(
+		bool isNetOrReplay,
+		bool isTestWarmup,
+		bool alreadyPendingEngage,
+		bool hasPostMiiHudBustHook,
+		bool postMiiHudBustReached,
+		bool hasStageUpdateMainHook,
+		uint32_t stageUpdateTicks,
+		uint32_t testWarmupTargetTicks,
+		uint32_t& rawUnpausedTicksInOut,
+		uint32_t& postMiiHudBustTicksInOut,
+		uint32_t postMiiHudBustTargetTicks = kCanonicalPostMiiHudBustUnpausedTicks,
+		uint32_t legacyTargetTicks = kLegacyUnpausedArmTargetTicks,
+		uint32_t stageTicksTarget = kCanonicalPreFrame0StageUpdateTicks) noexcept
+	{
+		PreFrame0UnpausedArmDecision out{};
+		out.rawUnpausedTicks = rawUnpausedTicksInOut;
+		out.postMiiHudBustTicks = postMiiHudBustTicksInOut;
+		if ((!isNetOrReplay && !isTestWarmup) || alreadyPendingEngage)
+			return out;
+
+		++rawUnpausedTicksInOut;
+		out.rawUnpausedTicks = rawUnpausedTicksInOut;
+		if (isTestWarmup)
+		{
+			out.shouldArm = (rawUnpausedTicksInOut >= testWarmupTargetTicks);
+			return out;
+		}
+
+		const bool stageTicksReady = !hasStageUpdateMainHook || (stageUpdateTicks >= stageTicksTarget);
+		if (hasPostMiiHudBustHook)
+		{
+			if (!postMiiHudBustReached)
+			{
+				out.waitedForPostMiiHudBust = true;
+				return out;
+			}
+			++postMiiHudBustTicksInOut;
+			out.postMiiHudBustTicks = postMiiHudBustTicksInOut;
+			out.shouldArm = (postMiiHudBustTicksInOut >= postMiiHudBustTargetTicks && stageTicksReady);
+			return out;
+		}
+
+		out.shouldArm = (rawUnpausedTicksInOut >= legacyTargetTicks && stageTicksReady);
+		return out;
+	}
+
+	inline constexpr bool IsMiiHudBustPoseMotionKind(uint32_t motionKind) noexcept
+	{
+		return motionKind == 0x25Au || motionKind == 0x256u || motionKind == 0x260u;
+	}
+
+	// Canonicalizes residual MiiHudBust (0x029C6C9C -> 0x02BF032C) MotionModuleImpl frame
+	// cursors (+0x3C frame, +0x40 prev_frame, +0x44 saved_frame, +0x4C sub_frame,
+	// +0x50 prev_sub_frame) to IEEE-754 +0.0f when a fighter enters BattleScene::state 0x6A
+	// still holding a MiiHudBust pose (0x25A Brawler / 0x256 Swordfighter / 0x260 Gunner).
+	// Leaves all non-Mii and non-bust-pose MotionModule buffers completely untouched.
+	inline bool CanonicalizeMiiHudBustResidualMotionBuffer(uint8_t* motionBase96Bytes) noexcept
+	{
+		if (!motionBase96Bytes)
+			return false;
+		const uint32_t motionKind =
+			(static_cast<uint32_t>(motionBase96Bytes[0x38u]) << 24) |
+			(static_cast<uint32_t>(motionBase96Bytes[0x39u]) << 16) |
+			(static_cast<uint32_t>(motionBase96Bytes[0x3Au]) << 8) |
+			static_cast<uint32_t>(motionBase96Bytes[0x3Bu]);
+		if (!IsMiiHudBustPoseMotionKind(motionKind))
+			return false;
+		auto writeZeroBe32 = [&](size_t off) noexcept {
+			motionBase96Bytes[off + 0u] = 0u;
+			motionBase96Bytes[off + 1u] = 0u;
+			motionBase96Bytes[off + 2u] = 0u;
+			motionBase96Bytes[off + 3u] = 0u;
+		};
+		writeZeroBe32(0x3Cu); // frame = 0.0f
+		writeZeroBe32(0x40u); // prev_frame = 0.0f
+		writeZeroBe32(0x44u); // saved_frame = 0.0f
+		writeZeroBe32(0x4Cu); // sub_frame = 0.0f
+		writeZeroBe32(0x50u); // prev_sub_frame = 0.0f
 		return true;
 	}
 
