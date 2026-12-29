@@ -2095,30 +2095,32 @@ namespace
 
 		// 5. Ranked CharPick CSS chrome text + Chat (T) clearance below B Go Back (Hold)
 		{
-			CHECK(FormatCharPickHeaderLine2(false, -1, 0, false, 45) == "Blind Pick (45s)", "G1 unlocked header");
-			CHECK(FormatCharPickHeaderLine2(true, -1, 0, false, 32) == "Locked - Wait (32s)", "G1 locked header");
-			CHECK(FormatCharPickHeaderLine2(false, 0, 0, false, 45) == "Winner Pick (45s)", "G2 Winner unlocked header");
-			CHECK(FormatCharPickHeaderLine2(false, 0, 1, false, 45) == "Winner Pick (45s)", "G2 Loser waiting header");
-			CHECK(FormatCharPickHeaderLine2(false, 0, 1, true, 45) == "Counterpick (45s)", "G2 Loser counterpick header");
+			CHECK(FormatCharPickHeaderLine2(false, -1, 0, false, 45) == "Blind Pick (45)", "G1 unlocked header");
+			CHECK(FormatCharPickHeaderLine2(true, -1, 0, false, 32) == "Waiting (32)", "G1 locked header");
+			CHECK(FormatCharPickHeaderLine2(false, 0, 0, false, 45) == "Pick Fighter (45)", "G2 Winner unlocked header fallback");
+			CHECK(FormatCharPickHeaderLine2(false, 0, 1, false, 45) == "Waiting (45)", "G2 Loser waiting header fallback");
+			CHECK(FormatCharPickHeaderLine2(false, 0, 1, true, 45) == "Counterpick (45)", "G2 Loser counterpick header fallback");
+			CHECK(FormatCharPickHeaderLine2(false, 0, 0, false, 45, "Smashville") == "Smashville (45)",
+				"G2 Winner header shows decided stage");
 
 			CHECK(FormatRankedCharPickStatusStrip(-1, 0, false, false, 0xFFu, "Rival", 45) ==
-				"Blind Pick - Press START (45s)", "G1 Blind Pick unlocked strip");
+				"Opponent: Rival - Press START (45)", "G1 Blind Pick unlocked strip");
 			CHECK(FormatRankedCharPickStatusStrip(-1, 0, true, false, 0xFFu, "Rival", 32) ==
-				"Locked - Waiting for Rival (32s)", "G1 Blind Pick locked strip");
+				"Opponent: Rival - Waiting (32)", "G1 Blind Pick locked strip");
 			CHECK(FormatRankedCharPickStatusStrip(-1, 0, true, false, 0xFFu, "????", 32) ==
-				"Locked - Waiting for ???? (32s)", "G1 Blind Pick blind-mode strip");
-			CHECK(FormatRankedCharPickStatusStrip(0, 0, false, false, 0xFFu, "Rival", 45) ==
-				"You won - Pick your fighter (45s)", "G2 Winner turn strip");
+				"Opponent: ???? - Waiting (32)", "G1 Blind Pick blind-mode strip");
+			CHECK(FormatRankedCharPickStatusStrip(0, 0, false, false, 0xFFu, "Rival", 45, "Battlefield") ==
+				"Battlefield - Press START to lock in (45)", "G2 Winner turn strip with stage");
 			CHECK(FormatRankedCharPickStatusStrip(0, 1, false, false, 0xFFu, "Rival", 45) ==
-				"Waiting for Rival to pick... (45s)", "G2 Loser waiting strip");
+				"Rival is picking, then you (45)", "G2 Loser waiting strip");
 			CHECK(FormatRankedCharPickStatusStrip(0, 0, true, false, 0xFFu, "Rival", 45) ==
-				"Waiting for Rival to counterpick... (45s)", "G2 Winner waiting on Loser strip");
+				"Rival is picking (45)", "G2 Winner waiting on Loser strip");
 			CHECK(FormatRankedCharPickStatusStrip(0, 1, false, true, 4u, "Rival", 45) ==
-				"Counterpick - Rival picked Mario (45s)", "G2 Loser counterpick named fighter strip");
+				"Your turn: Rival picked Mario (45)", "G2 Loser counterpick named fighter strip");
 			CHECK(FormatRankedCharPickStatusStrip(0, 1, false, true, 0u, "Rival", 45) ==
-				"Counterpick - Rival picked Random (45s)", "G2 Loser counterpick Random (0u) strip");
+				"Your turn: Rival picked Random (45)", "G2 Loser counterpick Random (0u) strip");
 			CHECK(FormatRankedCharPickStatusStrip(0, 1, false, true, 200u, "????", 45) ==
-				"Counterpick - ???? picked Random (45s)", "G2 Loser counterpick Random (200u) + blind strip");
+				"Your turn: ???? picked Random (45)", "G2 Loser counterpick Random (200u) + blind strip");
 
 			const float cssChatOff1080 = ComputeCssChatTopOffsetPx(1080.0f, /*compact4xmCss=*/false);
 			CHECK(cssChatOff1080 >= 105.0f && cssChatOff1080 <= 120.0f,
@@ -2383,9 +2385,9 @@ namespace
 			// Verify both formatted strings carry the exact same second for every countdown step 45 -> 0
 			for (int sec = 45; sec >= 0; --sec)
 			{
-				const std::string hdr = FormatCharPickHeaderLine2(false, 0, 1, true, sec);
-				const std::string strip = FormatRankedCharPickStatusStrip(0, 1, false, true, 4u, "SelfP2", sec);
-				const std::string needle = "(" + std::to_string(sec) + "s)";
+				const std::string hdr = FormatCharPickHeaderLine2(false, 0, 1, true, sec, "Battlefield");
+				const std::string strip = FormatRankedCharPickStatusStrip(0, 1, false, true, 4u, "SelfP2", sec, "Battlefield");
+				const std::string needle = "(" + std::to_string(sec) + ")";
 				CHECK(hdr.find(needle) != std::string::npos && strip.find(needle) != std::string::npos,
 					"Top-right header and bottom status strip stay locked-step to exact second");
 			}
@@ -3183,6 +3185,231 @@ namespace
 				"#323: Rollback::RestoreBaseSnapshot invokes LatteAsyncCommands_invalidateGpuCachesSync after g_baseRam.Restore");
 		}
 	}
+
+	// Suite 23: 0.3.24 BrawlOnline-exact Game 2+ CharPick copy (1v1 & 2v2, zero "You won"),
+	// strict READY TO FIGHT! mayLock gating, mod-agnostic remembered CSS coin tile alignment,
+	// and Ranked SSS remote hover preview + ~0.5s selected-stage highlight beat.
+	void TestSuite23_V0324RankedG2CopyMayLockCoinAndRemoteSssPreview()
+	{
+		using namespace Smash4Online;
+
+		auto isPlainAscii = [](const std::string& s) noexcept -> bool {
+			for (unsigned char c : s)
+			{
+				if (c < 0x20u || c >= 0x7Fu)
+					return false;
+			}
+			return true;
+		};
+
+		// 1. BrawlOnline-exact CharPick copy (1v1 + 2v2 + stage-first, zero "You won" confusion)
+		{
+			// Game 1 Blind Pick (1v1 and 2v2)
+			CHECK(FormatRankedCharPickStatusStrip(-1, 0, false, false, 0xFFu, "Nep", 45) ==
+				"Opponent: Nep - Press START (45)", "G1 1v1 active");
+			CHECK(FormatRankedCharPickStatusStrip(-1, 0, true, false, 0xFFu, "Nep", 41) ==
+				"Opponent: Nep - Waiting (41)", "G1 1v1 locked");
+			CHECK(FormatRankedCharPickStatusStrip(-1, 0, false, false, 0xFFu, "", 45) ==
+				"Opponent found - Press START (45)", "G1 1v1 empty peer active");
+			CHECK(FormatRankedCharPickStatusStrip(-1, 0, true, false, 0xFFu, "", 38) ==
+				"Opponent found - Waiting (38)", "G1 1v1 empty peer locked");
+			CHECK(FormatRankedCharPickStatusStrip(-1, 0, false, false, 0xFFu, "Nep & Marlian", 45, {}, true) ==
+				"Opponents: Nep & Marlian - Press START (45)", "G1 2v2 active");
+			CHECK(FormatRankedCharPickStatusStrip(-1, 0, true, false, 0xFFu, "Nep & Marlian", 40, {}, true) ==
+				"Opponents: Nep & Marlian - Waiting (40)", "G1 2v2 locked");
+			CHECK(FormatRankedCharPickStatusStrip(-1, 0, false, false, 0xFFu, "", 45, {}, true) ==
+				"Opponents found - Press START (45)", "G1 2v2 empty peer active");
+
+			// Game 2+ Winner Pick (1st)
+			const std::string wStage = FormatRankedCharPickStatusStrip(
+				0, 0, false, false, 0xFFu, "Nep", 44, Smash4StageDisplayName(30u, 0u), false);
+			CHECK(wStage == "Smashville - Press START to lock in (44)", "G2 Winner sees decided stage + lock-in prompt");
+			CHECK(wStage.find("You won") == std::string::npos, "G2 Winner copy never says 'You won'");
+
+			const std::string wOmega = FormatRankedCharPickStatusStrip(
+				0, 0, false, false, 0xFFu, "Nep", 44, Smash4StageDisplayName(43u, 1u), false);
+			CHECK(wOmega == "Wily Castle [O] - Press START to lock in (44)", "G2 Winner Omega stage uses plain ASCII [O]");
+			CHECK(isPlainAscii(wOmega), "G2 Winner Omega stage is strictly plain ASCII");
+
+			const std::string wNoStage = FormatRankedCharPickStatusStrip(0, 0, false, false, 0xFFu, "Nep", 44);
+			CHECK(wNoStage == "Press START to lock in (44)", "G2 Winner fallback without stage");
+			CHECK(wNoStage.find("You won") == std::string::npos, "G2 Winner fallback never says 'You won'");
+
+			CHECK(FormatRankedCharPickStatusStrip(0, 1, false, false, 0xFFu, "Marlian", 44, "Smashville", false) ==
+				"Marlian is picking, then you (44)", "G2 Loser waiting 1v1");
+			CHECK(FormatRankedCharPickStatusStrip(0, 1, false, false, 0xFFu, "", 44, "Smashville", false) ==
+				"Opponent is picking, then you (44)", "G2 Loser waiting 1v1 empty peer");
+			CHECK(FormatRankedCharPickStatusStrip(0, 1, false, false, 0xFFu, "A & B", 44, "Smashville", true) ==
+				"A & B are picking, then you (44)", "G2 Loser waiting 2v2");
+			CHECK(FormatRankedCharPickStatusStrip(0, 1, false, false, 0xFFu, "", 44, "Smashville", true) ==
+				"Opponents are picking, then you (44)", "G2 Loser waiting 2v2 empty peer");
+
+			// Game 2+ Loser Counterpick (2nd, after Winner locks)
+			CHECK(FormatRankedCharPickStatusStrip(0, 1, false, true, 35u, "Marlian", 43, "Smashville", false) ==
+				"Your turn: Marlian picked Sonic (43)", "G2 Loser sees Winner picked Sonic");
+			CHECK(FormatRankedCharPickStatusStrip(0, 1, false, true, 0u, "Marlian", 43, "Smashville", false) ==
+				"Your turn: Marlian picked Random (43)", "G2 Loser sees Winner picked Random (0u)");
+			CHECK(FormatRankedCharPickStatusStrip(0, 1, false, true, 35u, "A & B", 43, "Smashville", true) ==
+				"Your turn: they locked in (43)", "G2 2v2 Loser counterpick copy");
+			CHECK(FormatRankedCharPickStatusStrip(0, 0, true, false, 0xFFu, "Nep", 43, "Smashville", false) ==
+				"Nep is picking (43)", "G2 Winner waiting on Loser 1v1");
+			CHECK(FormatRankedCharPickStatusStrip(0, 0, true, false, 0xFFu, "A & B", 43, "Smashville", true) ==
+				"A & B are picking (43)", "G2 Winner waiting on Losers 2v2");
+			CHECK(FormatRankedCharPickStatusStrip(0, 1, true, true, 40u, "Marlian", 42, "Smashville", false) ==
+				"Opponent: Marlian - Waiting (42)", "G2 Loser locked waiting");
+
+			// Top-right btn_07 header pill stays concise, plain ASCII, and preserves stage pick
+			const std::array<std::pair<uint8_t, uint8_t>, 6> sampleStages = {{
+				{ 1u, 0u }, { 2u, 0u }, { 29u, 0u }, { 30u, 0u }, { 43u, 1u }, { 48u, 0u }
+			}};
+			for (const auto& [sid, form] : sampleStages)
+			{
+				const std::string h = FormatCharPickHeaderLine2(false, 0, 0, false, 45, Smash4StageHeaderName(sid, form));
+				CHECK(isPlainAscii(h), "CharPick header stage label is plain ASCII");
+				CHECK(h.size() <= 24u, "CharPick header stage label fits btn_07 without truncation");
+				CHECK(h.find("(45)") != std::string::npos, "CharPick header carries exact (45) countdown");
+			}
+			CHECK(Smash4StageHeaderName(2u, 0u) == "Final Dest.", "Final Destination compacts cleanly for btn_07");
+			CHECK(Smash4StageDisplayName(2u, 0u) == "Final Destination", "Final Destination full name for bottom bar");
+			CHECK(Smash4StageDisplayName(29u, 0u) == "Town & City", "Town & City display name");
+		}
+
+		// 2. READY TO FIGHT! strictly gated on mayLock (BrawlOnline online_menu.cpp:1189, 5283)
+		{
+			// Ranked G2 Loser waiting on Winner: mayLock == false -> banner MUST stay hidden even with coinPlaced!
+			const bool loserWaitMayLock = ComputeOnlineCssMayLock(
+				/*charPickActive=*/true, /*pairedRematch=*/false, /*postStrikePending=*/false,
+				/*winnerSlot=*/0, /*localSlot=*/1, /*myLocked=*/false, /*peerLocked=*/false, /*passThroughSss=*/false);
+			CHECK(!loserWaitMayLock, "G2 Loser waiting on Winner cannot lock in");
+			CHECK(!ShouldShowOnlineCssReadyBanner(false, 0, false, /*coinPlaced=*/true, false, false, loserWaitMayLock),
+				"READY TO FIGHT! strictly hidden when G2 Loser waits on Winner even if remembered coin is placed");
+
+			// Once Winner locks, G2 Loser mayLock flips true -> READY TO FIGHT! allowed!
+			const bool loserTurnMayLock = ComputeOnlineCssMayLock(
+				true, false, false, 0, 1, false, true, false);
+			CHECK(loserTurnMayLock, "G2 Loser can lock in once Winner locks");
+			CHECK(ShouldShowOnlineCssReadyBanner(false, 0, false, true, false, false, loserTurnMayLock),
+				"READY TO FIGHT! appears once Winner locks and coin is placed");
+
+			// G2 Winner picking 1st: mayLock == true until Winner locks, then false!
+			CHECK(ComputeOnlineCssMayLock(true, false, false, 0, 0, false, false, false),
+				"G2 Winner can lock in on Winner Pick");
+			CHECK(!ComputeOnlineCssMayLock(true, false, false, 0, 0, true, false, false),
+				"G2 Winner cannot lock in after locking");
+
+			// G1 Blind Pick: both unlocked players may lock; locked player cannot.
+			CHECK(ComputeOnlineCssMayLock(true, false, false, -1, 0, false, false, false), "G1 unlocked mayLock");
+			CHECK(!ComputeOnlineCssMayLock(true, false, false, -1, 0, true, false, false), "G1 locked !mayLock");
+
+			// Post-strike SSS->CSS pending transition or passThroughSss: never flash READY TO FIGHT!
+			CHECK(!ComputeOnlineCssMayLock(false, false, /*postStrikePending=*/true, 0, 0, false, false, false),
+				"postStrikePending blocks READY TO FIGHT!");
+			CHECK(!ComputeOnlineCssMayLock(false, false, false, -1, 0, false, false, /*passThroughSss=*/true),
+				"passThroughSss blocks READY TO FIGHT!");
+			CHECK(ComputeOnlineCssMayLock(true, /*pairedRematch=*/true, false, 0, 1, false, false, false),
+				"Paired rematch unlocked allows READY TO FIGHT!");
+		}
+
+		// 3. Mod-agnostic remembered CSS coin tile alignment (Vanilla + 4xM 1.8.2 + 4xM Dev)
+		{
+			// Reject retail PanelMgr::getFighterIconPos (-1,-1) not-found sentinel + offscreen sentinels
+			CHECK(!IsValidCssFighterIconPos(-1.0f, -1.0f), "Rejects retail PanelMgr (-1,-1) sentinel");
+			CHECK(!IsValidCssFighterIconPos(0.0f, 0.0f), "Rejects (0,0) sentinel");
+			CHECK(!IsValidCssFighterIconPos(-100.0f, -100.0f), "Rejects CssCoin::ctor (-100,-100) sentinel");
+			CHECK(!IsValidCssFighterIconPos(-10000.0f, -10000.0f), "Rejects Cursor::update (-10000,-10000) sentinel");
+			CHECK(!IsValidCssFighterIconPos(2500.0f, 300.0f), "Rejects out-of-canvas X");
+			CHECK(IsValidCssFighterIconPos(620.0f, 410.0f), "Accepts valid Vanilla/4xM tile center");
+
+			CHECK(!IsValidCssFighterIconSize(-1.0f, -1.0f), "Rejects PanelMgr (-1,-1) size sentinel");
+			CHECK(IsValidCssFighterIconSize(126.0f, 84.0f), "Accepts Vanilla tile size");
+			CHECK(IsValidCssFighterIconSize(92.0f, 68.0f), "Accepts compact 4xM tile size");
+
+			// Distinguish placed remembered fighter (holderSlot == 0xFF) vs hovering with coin in hand (holderSlot == 0)
+			CHECK(IsCssSlotRememberedPlaced(2u, 35u, 0xFFu), "Sonic placed (kind=2, fid=35, holder=0xFF)");
+			CHECK(!IsCssSlotRememberedPlaced(2u, 35u, 0u), "Hovering Sonic with coin in hand is NOT placed");
+			CHECK(!IsCssSlotRememberedPlaced(2u, 0xFFu, 0xFFu), "Empty fighter is NOT placed");
+			CHECK(!IsCssSlotRememberedPlaced(1u, 40u, 0xFFu), "Empty panel kind=1 is NOT placed");
+
+			// Marlian clip t=14.2s: coin stranded over Sonic's bottom-left portrait card (260, 860)
+			// while live PanelMgr places Sonic's roster tile at (620, 410) size (126, 84) -> OFF TILE!
+			CHECK(!IsPlacedCoinInsideFighterTileRect(260.0f, 860.0f, 620.0f, 410.0f, 126.0f, 84.0f),
+				"Coin floating over bottom-left portrait card is detected as off-tile");
+			CHECK(ShouldSyncPlacedCoinToTile(/*alreadySyncedSameFid=*/true, /*onlyIfOffTile=*/true, false),
+				"Off-tile portrait-card coin forces re-sync onto roster tile");
+
+			// Player manual drop inside Sonic's tile is preserved cleanly
+			CHECK(IsPlacedCoinInsideFighterTileRect(645.0f, 422.0f, 620.0f, 410.0f, 126.0f, 84.0f),
+				"Manual coin drop inside Sonic tile rect is accepted");
+			CHECK(!ShouldSyncPlacedCoinToTile(true, true, true),
+				"In-tile coin is not needlessly snapped during drift check");
+
+			// 4xM shifted tile coordinates: coin at old Vanilla coords is detected off-tile vs live 4xM tile
+			CHECK(!IsPlacedCoinInsideFighterTileRect(620.0f, 410.0f, 1120.0f, 315.0f, 92.0f, 68.0f),
+				"Mod-agnostic PanelMgr tile rect catches Vanilla-vs-4xM offset mismatch");
+			CHECK(IsPlacedCoinInsideFighterTileRect(1120.0f, 315.0f, 1120.0f, 315.0f, 92.0f, 68.0f),
+				"4xM live tile center passes inside-rect check");
+		}
+
+		// 4. Ranked SSS remote hover target resolution + ~0.5s selected-stage highlight beat
+		{
+			std::array<bool, 4> valid = { false, true, false, false };
+			std::array<uint8_t, 4> stage = { 0xFFu, 30u, 0xFFu, 0xFFu };
+			std::array<uint8_t, 4> omega = { 0u, 0u, 0u, 0u };
+			std::array<uint64_t, 4> seen = { 0ull, 5000ull, 0ull, 0ull };
+
+			// Local turn: MUST suppress remote hover so local cursor owns Hero Preview + BLASTZONES
+			const auto localTurnRes = ResolveActiveRemoteSssHoverTarget(
+				true, false, /*localCanAct=*/true, 0, 0, valid, stage, omega, seen, 5100ull);
+			CHECK(!localTurnRes.valid, "Remote hover suppressed during local player's turn");
+
+			// Opponent turn (1v1 Nep's Pick): selects slot 1's live Smashville hover
+			const auto oppTurnRes = ResolveActiveRemoteSssHoverTarget(
+				true, false, /*localCanAct=*/false, 1, 0, valid, stage, omega, seen, 5100ull);
+			CHECK(oppTurnRes.valid && oppTurnRes.stageId == 30u && !oppTurnRes.isOmega && oppTurnRes.sourceSlot == 1,
+				"1v1 opponent turn resolves remote Smashville hover");
+
+			// Stale hover past kSssRemoteCursorTimeoutMs is ignored cleanly
+			const auto staleRes = ResolveActiveRemoteSssHoverTarget(
+				true, false, false, 1, 0, valid, stage, omega, seen, 5000ull + kSssRemoteCursorTimeoutMs + 1ull);
+			CHECK(!staleRes.valid, "Stale remote SSS hover ignored after timeout");
+
+			// 2v2 Teams: prioritizes active turn captain (slot 2) with explicit Omega bit (Wily Castle 43)
+			std::array<bool, 4> v2 = { false, true, true, true };
+			std::array<uint8_t, 4> s2 = { 0xFFu, 1u, 43u, 29u };
+			std::array<uint8_t, 4> o2 = { 0u, 0u, 1u, 0u };
+			std::array<uint64_t, 4> t2 = { 0ull, 5050ull, 5040ull, 5080ull };
+			const auto teamsRes = ResolveActiveRemoteSssHoverTarget(
+				true, false, false, /*activeTurnSlot=*/2, /*localSlot=*/0, v2, s2, o2, t2, 5100ull);
+			CHECK(teamsRes.valid && teamsRes.stageId == 43u && teamsRes.isOmega && teamsRes.sourceSlot == 2,
+				"2v2 Teams resolves active captain remote Omega hover");
+
+			// Stage locked: remote hover suppressed so selected stage stays locked
+			const auto lockedRes = ResolveActiveRemoteSssHoverTarget(
+				true, /*stageLocked=*/true, false, 1, 0, valid, stage, omega, seen, 5100ull);
+			CHECK(!lockedRes.valid, "Remote hover suppressed once stage is locked");
+
+			// ~0.5s selected-stage highlight beat:
+			// Local decided with instant ACK still holds 500ms beat, hard-capped at 600ms if ACK drops.
+			TurnBasedSssDecidedAckState beat{};
+			beat.Arm(0u, 0x02u, 30u, 0u, 1000ull, /*decidedLocally=*/true, 600ull, 50ull,
+				kRankedSssSelectedStageHighlightBeatMs);
+			CHECK(beat.OnPeerAck(1u) && beat.AllPeersAcked(), "Peer ACK latched immediately");
+			CHECK(!beat.ShouldFinishNow(1030ull), "Holds selected-stage highlight beat at 30ms despite fast ACK");
+			CHECK(!beat.ShouldFinishNow(1499ull), "Holds selected-stage highlight beat through 499ms");
+			CHECK(beat.ShouldFinishNow(1500ull), "Transitions cleanly at 500ms beat completion");
+
+			// Remote decided: holds ~500ms highlight beat cleanly with expectedPeerMask == 0
+			beat.Arm(0u, 0x02u, 43u, 1u, 2000ull, /*decidedLocally=*/false, 550ull, 50ull,
+				kRankedSssSelectedStageHighlightBeatMs);
+			CHECK(beat.expectedPeerMask == 0u && beat.AllPeersAcked(), "Remote-decided beat needs no incoming peer ACK");
+			CHECK(!beat.ShouldFinishNow(2499ull), "Remote-decided highlight beat holds through 499ms");
+			CHECK(beat.ShouldFinishNow(2500ull), "Remote-decided highlight beat finishes at 500ms");
+
+			// Abort resets immediately with zero stall
+			beat.Reset();
+			CHECK(!beat.active && !beat.ShouldFinishNow(9999ull), "Reset clears beat immediately on abort/peer-left");
+		}
+	}
 } // namespace
 
 int main()
@@ -3209,12 +3436,13 @@ int main()
 	TestSuite20_V0321NativeCssParityStarsAnnouncerAndRoomToast();
 	TestSuite21_V0321P0StartupAndOpenBugs();
 	TestSuite22_Bugs320To323StructuralFixes();
+	TestSuite23_V0324RankedG2CopyMayLockCoinAndRemoteSssPreview();
 
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "zerobleed_and_4xm_regression_test FAILED (%d failures)\n", g_failures);
 		return 1;
 	}
-	std::printf("zerobleed_and_4xm_regression_test PASSED (22/22 suites)\n");
+	std::printf("zerobleed_and_4xm_regression_test PASSED (23/23 suites)\n");
 	return 0;
 }

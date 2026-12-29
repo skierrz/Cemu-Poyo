@@ -906,6 +906,8 @@ namespace Smash4Online::Detail
 				dst.valid = (rx.hoverStageId != 0xFFu) || hasCursor;
 				dst.stageId = rx.hoverStageId;
 				dst.isOmega = rx.isOmega;
+				if (rx.hoverStageId != 0xFFu)
+					dst.lastHoverMs = nowMs;
 				if (hasCursor)
 				{
 					dst.hasCursor = true;
@@ -1846,10 +1848,11 @@ namespace Smash4Online::Detail
 			}
 			else
 			{
-				// Game 2+ CharPick: clear stale Game 1 coin-placed / ready-banner state so
-				// Frame 0 CSS never flashes a bogus READY TO FIGHT! banner before coin drop.
-				g_localCoinPlaced = false;
+				// Game 2+ CharPick: keep remembered coin cleanly placed on its roster tile;
+				// READY TO FIGHT! banner is strictly gated by ComputeOnlineCssMayLock() so waiting
+				// players never see a premature banner while their coin stays aligned to its tile.
 				g_cssReadyBannerShown = false;
+				g_cssCoinPosSync.InvalidateSlot(0);
 			}
 			if (preLockLocal)
 				g_cssReadyBannerShown = false;

@@ -288,6 +288,7 @@ namespace Smash4Online::Detail
 		bool hasCursor = false;
 		uint8_t cursorPage = 0xFF;
 		uint64_t lastCursorMs = 0;
+		uint64_t lastHoverMs = 0;
 	};
 
 	enum class PreMatchOutcome : uint8_t
@@ -580,7 +581,10 @@ namespace Smash4Online::Detail
 	extern bool g_hasCursorMgrActivate;
 	extern bool g_hasCursorMgrDeactivate;
 	extern bool g_hasCssCoinSetPos;
+	extern bool g_hasCssCoinSetFighterId;
 	extern bool g_hasPanelMgrGetFighterIconPos;
+	extern bool g_hasPanelMgrGetFighterIconSize;
+	extern bool g_hasPanelMgrHasFighterIcon;
 	extern bool g_hasPadMgrGetPad;
 	extern bool g_hasCssBtn03ClickRules;
 	extern bool g_hasLumenMcCopyHandle;

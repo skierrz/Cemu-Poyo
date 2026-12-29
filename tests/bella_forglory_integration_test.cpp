@@ -16305,6 +16305,92 @@ namespace
 
 		std::printf("  [PASS] Suite 68: Doubles & 4P Room Hardening (S4RM/S4MS/S4MP/S4SK, S4SS Liveness, 2v2 SSS, Auto-Delay)\n");
 	}
+
+	void TestV0324RankedG2CopyMayLockCoinAndAtomicSssPreview()
+	{
+		// 1. Atomic ShowStage -> BLASTZONES hovered-stage predicate (0-frame lag invariant)
+		{
+			uint16_t outStage = smash4_online::stage_strike::kInvalidStageId;
+			bool outOmega = false;
+			BFG_CHECK(ForGloryOnline::Extensions::ShouldSyncHoveredStageOnPreviewShowStage(
+				smash4_online::HookAction::kRunOriginal, 30u, 0u, outStage, outOmega));
+			BFG_CHECK(outStage == 30u && !outOmega);
+
+			BFG_CHECK(ForGloryOnline::Extensions::ShouldSyncHoveredStageOnPreviewShowStage(
+				smash4_online::HookAction::kRunOriginal, 43u, 1u, outStage, outOmega));
+			BFG_CHECK(outStage == 43u && outOmega);
+
+			// Blocked ShowStage (kReturn), Random (0), or invalid stage ID must NOT clobber hover state
+			BFG_CHECK(!ForGloryOnline::Extensions::ShouldSyncHoveredStageOnPreviewShowStage(
+				smash4_online::HookAction::kReturn, 30u, 0u, outStage, outOmega));
+			BFG_CHECK(!ForGloryOnline::Extensions::ShouldSyncHoveredStageOnPreviewShowStage(
+				smash4_online::HookAction::kRunOriginal, 0u, 0u, outStage, outOmega));
+			BFG_CHECK(!ForGloryOnline::Extensions::ShouldSyncHoveredStageOnPreviewShowStage(
+				smash4_online::HookAction::kRunOriginal,
+				smash4_online::stage_strike::kInvalidStageId, 0u, outStage, outOmega));
+		}
+
+		// 2. BrawlOnline-exact Game 2+ CharPick strings (1v1 + 2v2) + READY TO FIGHT! mayLock gate
+		{
+			BFG_CHECK(Smash4Online::FormatRankedCharPickStatusStrip(
+				0, 0, false, false, 0xFFu, "Nep", 44, "Smashville", false) ==
+				"Smashville - Press START to lock in (44)");
+			BFG_CHECK(Smash4Online::FormatRankedCharPickStatusStrip(
+				0, 1, false, false, 0xFFu, "Marlian", 44, "Smashville", false) ==
+				"Marlian is picking, then you (44)");
+			BFG_CHECK(Smash4Online::FormatRankedCharPickStatusStrip(
+				0, 1, false, true, 35u, "Marlian", 43, "Smashville", false) ==
+				"Your turn: Marlian picked Sonic (43)");
+			BFG_CHECK(Smash4Online::FormatRankedCharPickStatusStrip(
+				0, 1, false, true, 35u, "A & B", 43, "Smashville", true) ==
+				"Your turn: they locked in (43)");
+			BFG_CHECK(Smash4Online::FormatRankedCharPickStatusStrip(
+				0, 0, true, false, 0xFFu, "Nep", 43, "Smashville", false) ==
+				"Nep is picking (43)");
+
+			const bool mayLockWait = Smash4Online::ComputeOnlineCssMayLock(
+				true, false, false, 0, 1, false, false, false);
+			BFG_CHECK(!mayLockWait);
+			BFG_CHECK(!Smash4Online::ShouldShowOnlineCssReadyBanner(
+				false, 0, false, true, false, false, mayLockWait));
+			const bool mayLockTurn = Smash4Online::ComputeOnlineCssMayLock(
+				true, false, false, 0, 1, false, true, false);
+			BFG_CHECK(mayLockTurn);
+			BFG_CHECK(Smash4Online::ShouldShowOnlineCssReadyBanner(
+				false, 0, false, true, false, false, mayLockTurn));
+		}
+
+		// 3. Remembered P1 CSS coin validation rejects retail (-1,-1) sentinel & bottom portrait drift
+		{
+			BFG_CHECK(!Smash4Online::IsValidCssFighterIconPos(-1.0f, -1.0f));
+			BFG_CHECK(!Smash4Online::IsValidCssFighterIconPos(-100.0f, -100.0f));
+			BFG_CHECK(!Smash4Online::IsValidCssFighterIconPos(-10000.0f, -10000.0f));
+			BFG_CHECK(!Smash4Online::IsPlacedCoinInsideFighterTileRect(260.0f, 860.0f, 620.0f, 410.0f, 126.0f, 84.0f));
+			BFG_CHECK(Smash4Online::IsPlacedCoinInsideFighterTileRect(620.0f, 410.0f, 620.0f, 410.0f, 126.0f, 84.0f));
+			BFG_CHECK(Smash4Online::IsCssSlotRememberedPlaced(2u, 35u, 0xFFu));
+			BFG_CHECK(!Smash4Online::IsCssSlotRememberedPlaced(2u, 35u, 0u));
+		}
+
+		// 4. Remote SSS hover resolution + ~500ms selected-stage highlight beat
+		{
+			std::array<bool, 4> rv = { false, true, false, false };
+			std::array<uint8_t, 4> rs = { 0xFFu, 29u, 0xFFu, 0xFFu };
+			std::array<uint8_t, 4> ro = { 0u, 0u, 0u, 0u };
+			std::array<uint64_t, 4> rt = { 0ull, 2000ull, 0ull, 0ull };
+			const auto tgt = Smash4Online::ResolveActiveRemoteSssHoverTarget(
+				true, false, false, 1, 0, rv, rs, ro, rt, 2100ull);
+			BFG_CHECK(tgt.valid && tgt.stageId == 29u && !tgt.isOmega && tgt.sourceSlot == 1);
+
+			Smash4Online::TurnBasedSssDecidedAckState ackBeat{};
+			ackBeat.Arm(0u, 0x02u, 29u, 0u, 3000ull, true, 600ull, 50ull,
+				Smash4Online::kRankedSssSelectedStageHighlightBeatMs);
+			BFG_CHECK(ackBeat.OnPeerAck(1u));
+			BFG_CHECK(!ackBeat.ShouldFinishNow(3499ull));
+			BFG_CHECK(ackBeat.ShouldFinishNow(3500ull));
+		}
+
+		std::printf("  [PASS] Suite 69: 0.3.24 Ranked G2 Copy, mayLock Banner, CSS Coin Alignment & Remote SSS Preview\n");
+	}
 } // namespace
 
 int main()
@@ -16512,10 +16598,13 @@ int main()
 		std::printf("[67/68] TestV0322DiscordBatchSixFixes...\n");
 		std::fflush(stdout);
 		TestV0322DiscordBatchSixFixes();
-		std::printf("[68/68] TestV0323Doubles4pHardening...\n");
+		std::printf("[68/69] TestV0323Doubles4pHardening...\n");
 		std::fflush(stdout);
 		TestV0323Doubles4pHardening();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 68 SUITES PASSED\n");
+		std::printf("[69/69] TestV0324RankedG2CopyMayLockCoinAndAtomicSssPreview...\n");
+		std::fflush(stdout);
+		TestV0324RankedG2CopyMayLockCoinAndAtomicSssPreview();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 69 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

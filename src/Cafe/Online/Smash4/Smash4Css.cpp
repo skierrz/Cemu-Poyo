@@ -786,8 +786,12 @@ namespace Smash4Online::Detail
 		bool roomCpActive = false;
 		bool roomCpMyLock = false;
 		bool roomCpPeerLock = false;
+		bool roomCpIsDoubles = false;
 		int roomCpWinSlot = -1;
 		int roomCpMySlot = 0;
+		uint8_t roomCpPeerFid = 0xFFu;
+		uint8_t roomCpStageId = 0xFFu;
+		uint8_t roomCpStageForm = 0u;
 		std::string roomCpPeerName;
 		int roomCpSecs = 0;
 		{
@@ -806,9 +810,34 @@ namespace Smash4Online::Detail
 			roomCpActive = g_charPickActive;
 			roomCpMyLock = g_charPickMyLocked;
 			roomCpPeerLock = g_charPickPeerLocked;
+			roomCpIsDoubles = g_activeSetup.teamBattle ||
+				(g_charPickHandover.mode == BrawlOnlineCore::SearchMode::Twos);
 			roomCpWinSlot = g_charPickWinnerSlot;
 			roomCpMySlot = std::clamp(g_charPickHandover.localSlot, 0, 7);
+			roomCpPeerFid = g_charPickPeerFighter;
+			roomCpStageId = g_activeSetup.stageId;
+			roomCpStageForm = g_activeSetup.stageForm;
 			roomCpPeerName = g_charPickPeerName;
+			if (roomCpIsDoubles && roomCpMySlot >= 0 && roomCpMySlot < 4)
+			{
+				const uint8_t myTeam = g_activeSetup.players[roomCpMySlot].teamId;
+				std::string oppPair;
+				for (int s = 0; s < 4; ++s)
+				{
+					if (s == roomCpMySlot || !g_activeSetup.players[s].active)
+						continue;
+					if (g_activeSetup.players[s].teamId == myTeam)
+						continue;
+					const std::string& nm = g_activeSetup.players[s].displayName;
+					if (nm.empty())
+						continue;
+					if (!oppPair.empty())
+						oppPair += " & ";
+					oppPair += nm;
+				}
+				if (!oppPair.empty())
+					roomCpPeerName = oppPair;
+			}
 			if (roomCpActive)
 			{
 				roomCpSecs = ComputeCharPickSecondsLeft(std::chrono::steady_clock::now(), g_charPickDeadline);
@@ -868,11 +897,16 @@ namespace Smash4Online::Detail
 				headerVisLine += " | " + std::to_string(roomCap) + "P";
 			}
 
+			const std::string roomCpStageHeader = (roomCpWinSlot >= 0 && roomCpStageId != 0u && roomCpStageId != 0xFFu)
+				? Smash4StageHeaderName(roomCpStageId, roomCpStageForm)
+				: std::string{};
+			const std::string roomCpStageFull = (roomCpWinSlot >= 0 && roomCpStageId != 0u && roomCpStageId != 0xFFu)
+				? Smash4StageDisplayName(roomCpStageId, roomCpStageForm)
+				: std::string{};
 			publishedHeaderLine1 = roomRuleTitle;
 			publishedHeaderLine2 = roomCpActive
-				? ((roomCpWinSlot >= 0)
-					? FormatCharPickHeaderLine2(roomCpMyLock, roomCpWinSlot, roomCpMySlot, roomCpPeerLock, roomCpSecs)
-					: ("Pick Fighter (" + std::to_string(roomCpSecs) + "s)"))
+				? FormatCharPickHeaderLine2(
+					roomCpMyLock, roomCpWinSlot, roomCpMySlot, roomCpPeerLock, roomCpSecs, roomCpStageHeader)
 				: headerVisLine;
 
 			std::string subLabel;
@@ -882,18 +916,9 @@ namespace Smash4Online::Detail
 			}
 			else if (roomCpActive)
 			{
-				char cbuf[128]{};
-				if (roomCpMyLock)
-					std::snprintf(cbuf, sizeof(cbuf), "LOCKED - Waiting on %s (%ds)",
-						roomCpPeerName.empty() ? "opponent" : roomCpPeerName.c_str(), roomCpSecs);
-				else if (roomCpWinSlot >= 0 && roomCpMySlot != roomCpWinSlot && !roomCpPeerLock)
-					std::snprintf(cbuf, sizeof(cbuf), "WAIT FOR %s TO PICK (%ds)",
-						roomCpPeerName.empty() ? "WINNER" : roomCpPeerName.c_str(), roomCpSecs);
-				else if (roomCpWinSlot >= 0 && roomCpMySlot != roomCpWinSlot && roomCpPeerLock)
-					std::snprintf(cbuf, sizeof(cbuf), "COUNTERPICK - PRESS START (%ds)", roomCpSecs);
-				else
-					std::snprintf(cbuf, sizeof(cbuf), "PICK FIGHTER - PRESS START (%ds)", roomCpSecs);
-				subLabel = cbuf;
+				subLabel = FormatRankedCharPickStatusStrip(
+					roomCpWinSlot, roomCpMySlot, roomCpMyLock, roomCpPeerLock,
+					roomCpPeerFid, roomCpPeerName, roomCpSecs, roomCpStageFull, roomCpIsDoubles);
 			}
 			else
 			{
@@ -942,6 +967,8 @@ namespace Smash4Online::Detail
 			int cpMySlot = 0;
 			int cpWinSlot = -1;
 			uint8_t cpPeerFid = 0xFF;
+			uint8_t cpStageId = 0xFFu;
+			uint8_t cpStageForm = 0u;
 			std::string cpPeerName;
 			int cpSecs = 0;
 			bool pendingReenterSss = false;
@@ -949,6 +976,8 @@ namespace Smash4Online::Detail
 			bool postStrikeActive = false;
 			int postStrikeWinSlot = -1;
 			int postStrikeMySlot = 0;
+			uint8_t postStrikeStageId = 0xFFu;
+			uint8_t postStrikeStageForm = 0u;
 			bool pendingPairedEntry = false;
 			std::string rankedOppCopy;
 			{
@@ -971,12 +1000,16 @@ namespace Smash4Online::Detail
 				cpMySlot = std::clamp(g_charPickHandover.localSlot, 0, 7);
 				cpWinSlot = g_charPickWinnerSlot;
 				cpPeerFid = g_charPickPeerFighter;
+				cpStageId = g_activeSetup.stageId;
+				cpStageForm = g_activeSetup.stageForm;
 				cpPeerName = g_charPickPeerName;
 				pendingReenterSss = g_pendingReenterStageSelectAfterCss;
 				pendingBo3Next = g_pendingBo3NextGame;
 				postStrikeActive = g_postStrikeCharPick.active;
 				postStrikeWinSlot = g_postStrikeCharPick.winnerSlot;
 				postStrikeMySlot = std::clamp(g_postStrikeCharPick.handover.localSlot, 0, 7);
+				postStrikeStageId = g_activeSetup.stageId;
+				postStrikeStageForm = g_activeSetup.stageForm;
 				if (cpActive && !pairedRematch)
 				{
 					cpSecs = ComputeCharPickSecondsLeft(std::chrono::steady_clock::now(), g_charPickDeadline);
@@ -1060,13 +1093,21 @@ namespace Smash4Online::Detail
 			{
 				// Keep P2's dimmed empty slot (MmelChara_57) spotless during Ranked CharPick;
 				// Smash4OverlayUi renders the restrained BrawlOnline-style status strip cleanly at bottom-center.
+				const std::string cpStageHeader = (cpWinSlot >= 0 && cpStageId != 0u && cpStageId != 0xFFu)
+					? Smash4StageHeaderName(cpStageId, cpStageForm)
+					: std::string{};
 				bannerTxt.clear();
-				btn08Line2 = FormatCharPickHeaderLine2(cpMyLock, cpWinSlot, cpMySlot, cpPeerLock, cpSecs);
+				btn08Line2 = FormatCharPickHeaderLine2(
+					cpMyLock, cpWinSlot, cpMySlot, cpPeerLock, cpSecs, cpStageHeader);
 			}
 			else if (pendingTrans == CssBo3TransitionDisplay::EnteringCharPick)
 			{
+				const std::string psStageHeader = (postStrikeWinSlot >= 0 && postStrikeStageId != 0u && postStrikeStageId != 0xFFu)
+					? Smash4StageHeaderName(postStrikeStageId, postStrikeStageForm)
+					: std::string{};
 				bannerTxt.clear();
-				btn08Line2 = FormatCharPickHeaderLine2(false, postStrikeWinSlot, postStrikeMySlot, false, kCharPickSeconds);
+				btn08Line2 = FormatCharPickHeaderLine2(
+					false, postStrikeWinSlot, postStrikeMySlot, false, kCharPickSeconds, psStageHeader);
 			}
 			else if (pendingTrans == CssBo3TransitionDisplay::EnteringStageSelect)
 			{
@@ -1402,15 +1443,49 @@ namespace Smash4Online::Detail
 		}
 	}
 
-	// Mod-agnostic coin positioning (fixes #240 on 4xM shifted face_NNN tiles):
-	// Queries Smash 4's live PanelMgr::getFighterIconPos (0x028C0B44 -> r3=xBits, r4=yBits)
-	// populated from the mounted chara.lm and applies CssCoin::setPos (0x028A2CD0), matching
-	// retail 0x0204F618..0x0204F638 exactly. Returns true iff PanelMgr yielded a valid non-zero
-	// icon position and CssCoin::setPos executed.
+	// Clears a stale cursor+0x20 heldCoin pointer ONLY when LocalCssBlock[slotIdx] confirms the
+	// fighter is actually placed (kind==2, fid!=0xFF, holderSlot==0xFF). Never touches a genuinely
+	// held/hovering coin (where holderSlot==slotIdx != 0xFF). Prevents Cursor::update (0x0289D0F0)
+	// and SnapLocalHeldCoinToHandIfNeeded from dragging a placed coin onto the bottom portrait card.
+	static void ClearStaleHeldCoinIfSlotPlaced(int slotIdx) noexcept
+	{
+		if (slotIdx < 0 || slotIdx >= 4)
+			return;
+		const uint32_t sb = kVaCssSelectionBlock + static_cast<uint32_t>(slotIdx) * kCssSlotStride;
+		if (!memory_isAddressRangeAccessible(sb + 0x18u, 0x08u))
+			return;
+		const uint8_t kind = ReadU8(sb + 0x18u + 0x06u);
+		const uint8_t fid = ReadU8(sb + 0x18u + 0x02u);
+		const uint8_t holderSlot = ReadU8(sb + 0x18u + 0x03u);
+		if (!IsCssSlotRememberedPlaced(kind, fid, holderSlot))
+			return;
+		if (!memory_isAddressRangeAccessible(kVaCssCursorManagerPtr, 4u))
+			return;
+		const uint32_t cursorMgr = ReadBE32(kVaCssCursorManagerPtr);
+		if (cursorMgr < 0x10000000u ||
+		    !memory_isAddressRangeAccessible(cursorMgr + 0x34u + static_cast<uint32_t>(slotIdx) * 4u, 4u))
+			return;
+		const uint32_t coin = ReadBE32(cursorMgr + 0x34u + static_cast<uint32_t>(slotIdx) * 4u);
+		const uint32_t cur = ReadCursorPtrForSlot(slotIdx);
+		if (cur >= 0x10000000u && coin >= 0x10000000u &&
+		    memory_isAddressRangeAccessible(cur + 0x20u, 4u) &&
+		    ReadBE32(cur + 0x20u) == coin)
+		{
+			WriteBE32(cur + 0x20u, 0u);
+		}
+	}
+
+	// Mod-agnostic coin positioning (Vanilla, 4xM 1.8.2, 4xM Dev, and custom chara.lm rosters):
+	// Verifies PanelMgr::hasFighterIcon (0x028C0C1C), queries live PanelMgr::getFighterIconPos
+	// (0x028C0B44 -> r3=xBits, r4=yBits; rejects (-1,-1) sentinel) & getFighterIconSize (0x028C0BB0),
+	// clears stale held/moveTarget state, syncs CssCoin::setFighterId (0x028A3524), and applies
+	// CssCoin::setPos (0x028A2CD0). When onlyIfOffTile=true, preserves manual in-tile drops while
+	// immediately snapping any coin drifted onto (-100,-100) or the bottom-left portrait card.
 	static bool SyncPlacedCoinPositionToFighterTile(
 		PoyoBridge::GuestHookContext& ctx,
 		int slotIdx,
-		uint8_t fighterId) noexcept
+		uint8_t fighterId,
+		bool onlyIfOffTile = false) noexcept
 	{
 		if (slotIdx < 0 || slotIdx >= 4 || fighterId == 0xFFu)
 			return false;
@@ -1431,9 +1506,22 @@ namespace Smash4Online::Detail
 		if (posVa == 0u || !memory_isAddressRangeAccessible(posVa, 8u))
 			return false;
 
+		ClearStaleHeldCoinIfSlotPlaced(slotIdx);
+
 		const uint32_t savedR3 = ctx.gpr[3];
 		const uint32_t savedR4 = ctx.gpr[4];
 		const uint32_t iconArgs[2] = { panelMgr, static_cast<uint32_t>(fighterId) };
+		if (g_hasPanelMgrHasFighterIcon)
+		{
+			const auto hasRes = PoyoBridge::CallGuestFull(ctx, kVaPanelMgrHasFighterIcon, iconArgs, 2u, nullptr, 0u);
+			if ((hasRes.r3 & 0xFFu) == 0u)
+			{
+				ctx.gpr[3] = savedR3;
+				ctx.gpr[4] = savedR4;
+				return false;
+			}
+		}
+
 		const auto posRes = PoyoBridge::CallGuestFull(ctx, kVaPanelMgrGetFighterIconPos, iconArgs, 2u, nullptr, 0u);
 		float fx = 0.0f;
 		float fy = 0.0f;
@@ -1442,11 +1530,37 @@ namespace Smash4Online::Detail
 		bool applied = false;
 		if (IsValidCssFighterIconPos(fx, fy))
 		{
-			WriteU8(coin + 0x24u, 0u);
-			WriteBE32(posVa + 0u, posRes.r3);
-			WriteBE32(posVa + 4u, posRes.r4);
-			PoyoBridge::CallGuest(ctx, kVaCssCoinSetPos, coin, posVa);
-			applied = true;
+			float fw = -1.0f;
+			float fh = -1.0f;
+			if (g_hasPanelMgrGetFighterIconSize)
+			{
+				const auto szRes = PoyoBridge::CallGuestFull(ctx, kVaPanelMgrGetFighterIconSize, iconArgs, 2u, nullptr, 0u);
+				std::memcpy(&fw, &szRes.r3, sizeof(float));
+				std::memcpy(&fh, &szRes.r4, sizeof(float));
+			}
+
+			const float coinX = ReadBEFloat(coin + 0x10u);
+			const float coinY = ReadBEFloat(coin + 0x14u);
+			const uint8_t coinMoving = ReadU8(coin + 0x24u);
+			const uint32_t coinTarget = ReadBE32(coin + 0x28u);
+			const uint8_t coinFid = ReadU8(coin + 0x1Cu);
+			const bool insideTile = IsPlacedCoinInsideFighterTileRect(coinX, coinY, fx, fy, fw, fh);
+
+			if (onlyIfOffTile && insideTile && coinMoving == 0u && coinTarget == 0u && coinFid == fighterId)
+			{
+				applied = true;
+			}
+			else
+			{
+				WriteU8(coin + 0x24u, 0u);
+				WriteBE32(coin + 0x28u, 0u);
+				if (g_hasCssCoinSetFighterId && coinFid != fighterId)
+					PoyoBridge::CallGuest(ctx, kVaCssCoinSetFighterId, coin, static_cast<uint32_t>(fighterId));
+				WriteBE32(posVa + 0u, posRes.r3);
+				WriteBE32(posVa + 4u, posRes.r4);
+				PoyoBridge::CallGuest(ctx, kVaCssCoinSetPos, coin, posVa);
+				applied = true;
+			}
 		}
 		ctx.gpr[3] = savedR3;
 		ctx.gpr[4] = savedR4;
@@ -1458,7 +1572,7 @@ namespace Smash4Online::Detail
 		int slotIdx,
 		uint8_t fighterId) noexcept
 	{
-		const bool ok = SyncPlacedCoinPositionToFighterTile(ctx, slotIdx, fighterId);
+		const bool ok = SyncPlacedCoinPositionToFighterTile(ctx, slotIdx, fighterId, /*onlyIfOffTile=*/false);
 		std::lock_guard lk(g_mtx);
 		g_cssCoinPosSync.RecordAttempt(slotIdx, fighterId, ok);
 	}
@@ -1467,7 +1581,8 @@ namespace Smash4Online::Detail
 		PoyoBridge::GuestHookContext& ctx,
 		int localSlotIdx,
 		bool localCoinHeld,
-		bool forceRecheck) noexcept
+		bool forceRecheck,
+		bool checkOffTileDrift = false) noexcept
 	{
 		for (int slotIdx = 0; slotIdx < 4; ++slotIdx)
 		{
@@ -1476,7 +1591,12 @@ namespace Smash4Online::Detail
 				continue;
 			const uint8_t kind = ReadU8(sb + 0x18u + 0x06u);
 			const uint8_t fid = ReadU8(sb + 0x18u + 0x02u);
-			const bool isHeld = (slotIdx == localSlotIdx) ? localCoinHeld : false;
+			const uint8_t holderSlot = ReadU8(sb + 0x18u + 0x03u);
+			if (IsCssSlotRememberedPlaced(kind, fid, holderSlot))
+				ClearStaleHeldCoinIfSlotPlaced(slotIdx);
+			const bool isHeld = (slotIdx == localSlotIdx)
+				? (localCoinHeld && holderSlot != 0xFFu)
+				: (holderSlot != 0xFFu);
 			const bool placed = (kind == 2u && fid != 0xFFu && !isHeld);
 			bool needSync = false;
 			{
@@ -1485,6 +1605,8 @@ namespace Smash4Online::Detail
 			}
 			if (needSync)
 				SyncPlacedCoinAndTrack(ctx, slotIdx, fid);
+			else if (placed && checkOffTileDrift)
+				(void)SyncPlacedCoinPositionToFighterTile(ctx, slotIdx, fid, /*onlyIfOffTile=*/true);
 		}
 	}
 
@@ -1816,6 +1938,28 @@ namespace Smash4Online::Detail
 		    !memory_isAddressRangeAccessible(stateObj + 0x78u, 8u) ||
 		    !memory_isAddressRangeAccessible(offPtr, 8u))
 			return PoyoBridge::GuestHookAction::RunOriginal;
+
+		// Never snap a placed remembered coin (kind==2, fid!=0xFF, holderSlot==0xFF) onto the hand.
+		if (memory_isAddressRangeAccessible(kVaCssCursorManagerPtr, 4u))
+		{
+			const uint32_t cursorMgr = ReadBE32(kVaCssCursorManagerPtr);
+			if (cursorMgr >= 0x10000000u && memory_isAddressRangeAccessible(cursorMgr + 0x34u, 16u))
+			{
+				for (int s = 0; s < 4; ++s)
+				{
+					if (ReadBE32(cursorMgr + 0x34u + static_cast<uint32_t>(s) * 4u) == coin)
+					{
+						const uint32_t sb = kVaCssSelectionBlock + static_cast<uint32_t>(s) * kCssSlotStride;
+						if (memory_isAddressRangeAccessible(sb + 0x18u, 0x08u) &&
+						    IsCssSlotRememberedPlaced(ReadU8(sb + 0x18u + 0x06u),
+						                              ReadU8(sb + 0x18u + 0x02u),
+						                              ReadU8(sb + 0x18u + 0x03u)))
+							return PoyoBridge::GuestHookAction::RunOriginal;
+						break;
+					}
+				}
+			}
+		}
 
 		const float handX = ReadBEFloat(stateObj + 0x78u);
 		const float handY = ReadBEFloat(stateObj + 0x7Cu);
@@ -3005,6 +3149,21 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
+	static bool ComputeCurrentOnlineCssMayLockLocked(bool passThroughSss) noexcept
+	{
+		const bool pairedRematchActive = (g_pairedRematchState == PairedRematchState::ActiveOnCss);
+		const int cpLocalSlot = std::clamp(g_charPickHandover.localSlot, 0, 7);
+		return ComputeOnlineCssMayLock(
+			g_charPickActive,
+			pairedRematchActive,
+			g_postStrikeCharPick.active,
+			g_charPickWinnerSlot,
+			cpLocalSlot,
+			g_charPickMyLocked,
+			g_charPickPeerLocked,
+			passThroughSss);
+	}
+
 	void TriggerOnlineCssStart()
 	{
 		// Fail closed outside CssInteractive / CharPick or while inside MeleeScene (prevents #50 white-screen hijack).
@@ -3015,12 +3174,15 @@ namespace Smash4Online::Detail
 		bool locked = false;
 		bool charPick = false;
 		bool inTwos = false;
+		bool postStrikePending = false;
+		bool mayLockNow = true;
 		int cpWinSlot = -1;
 		int cpMySlot = 0;
 		uint8_t cpPeerFid = 0xFF;
 		uint8_t liveFid = 0xFF;
 		uint8_t liveCid = 0;
 		BrawlOnlineCore::SearchMode mode = BrawlOnlineCore::SearchMode::Unranked;
+		const bool passThroughSss = g_pendingEnterStageSelect.load(std::memory_order_acquire);
 		{
 			std::lock_guard lk(g_mtx);
 			coinPlaced = g_localCoinPlaced;
@@ -3028,6 +3190,9 @@ namespace Smash4Online::Detail
 			locked = g_onlineCssLock || g_roomLocalReady;
 			charPick = g_charPickActive;
 			inTwos = g_inTwosPartyMode;
+			postStrikePending = g_postStrikeCharPick.active;
+			mayLockNow = ComputeCurrentOnlineCssMayLockLocked(
+				passThroughSss || g_pendingReenterStageSelectAfterCss || g_pendingBo3NextGame);
 			cpWinSlot = g_charPickWinnerSlot;
 			cpMySlot = std::clamp(g_charPickHandover.localSlot, 0, 7);
 			cpPeerFid = g_charPickPeerFighter;
@@ -3035,8 +3200,17 @@ namespace Smash4Online::Detail
 			liveCid = g_localLiveCostumeId;
 			mode = g_activeSearchMode;
 		}
-		if (locked)
+		if (locked || postStrikePending)
 			return;
+		if (charPick && !mayLockNow)
+		{
+			if (cpWinSlot >= 0 && cpWinSlot != cpMySlot)
+			{
+				std::lock_guard lk(g_mtx);
+				SetTransientCssErrorLocked("Wait for winner to pick", 2);
+			}
+			return;
+		}
 
 		// Selection entries stay 1:1 with room slots (localSlot = rm.localSlot in Room mode, 0 in 1v1).
 		BrawlOnlineCore::RoomSnapshot rm{};
@@ -3407,12 +3581,18 @@ namespace Smash4Online::Detail
 		// When P1 clicks Smash 4's flaming READY TO FIGHT! banner directly with their hand cursor on Online CSS,
 		// trigger BrawlOnline matchmaking / Room Ready instead of launching offline Stage Select!
 		bool isOnline = false;
+		bool mayLock = true;
+		const bool pendingSssAtom = g_pendingEnterStageSelect.load(std::memory_order_acquire);
 		{
 			std::lock_guard lk(g_mtx);
 			isOnline = g_onlineCssSession;
+			mayLock = ComputeCurrentOnlineCssMayLockLocked(
+				pendingSssAtom || g_pendingReenterStageSelectAfterCss || g_pendingBo3NextGame);
 		}
 		if (!isOnline)
 			return PoyoBridge::GuestHookAction::RunOriginal;
+		if (!mayLock)
+			return PoyoBridge::GuestHookAction::Return;
 		TriggerOnlineCssStart();
 		return PoyoBridge::GuestHookAction::Return;
 	}
@@ -3420,14 +3600,16 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookCssIsReadyToFight(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		// CSS::isReadyToFight() at 0x0290CD88 (queried every frame by readyObj::updateDisplay at 0x028AED58).
-		// In Online CSS, return 1 as soon as the local player drops their own coin (and is not locked/searching/sitting out)
-		// so Smash 4 natively animates its flaming READY TO FIGHT! banner in & out with zero manual guest calls!
+		// In Online CSS, return 1 ONLY when the local player has placed their coin AND mayLock is true
+		// (BrawlOnline online_menu.cpp:1189, 5283 parity: never slam READY TO FIGHT! when !myTurn).
 		bool isOnline = false;
 		bool inRoom = false;
 		bool coinPlaced = false;
 		bool cssLock = false;
 		bool roomReady = false;
 		bool passThroughSss = false;
+		bool mayLock = true;
+		const bool pendingSssAtom = g_pendingEnterStageSelect.load(std::memory_order_acquire);
 		{
 			std::lock_guard lk(g_mtx);
 			isOnline = g_onlineCssSession;
@@ -3435,11 +3617,11 @@ namespace Smash4Online::Detail
 			coinPlaced = g_localCoinPlaced;
 			cssLock = g_onlineCssLock;
 			roomReady = g_roomLocalReady;
-			passThroughSss = g_pendingReenterStageSelectAfterCss || g_pendingBo3NextGame;
+			passThroughSss = pendingSssAtom || g_pendingReenterStageSelectAfterCss || g_pendingBo3NextGame;
+			mayLock = ComputeCurrentOnlineCssMayLockLocked(passThroughSss);
 		}
 		if (!isOnline)
 			return PoyoBridge::GuestHookAction::RunOriginal;
-		passThroughSss = passThroughSss || g_pendingEnterStageSelect.load(std::memory_order_acquire);
 		int roomSlot = 0;
 		bool localSittingOut = false;
 		if (inRoom)
@@ -3450,7 +3632,7 @@ namespace Smash4Online::Detail
 			                   (rm.slots[roomSlot].sittingOut || rm.slots[roomSlot].watching));
 		}
 		const bool wantBanner = ShouldShowOnlineCssReadyBanner(
-			inRoom, roomSlot, localSittingOut, coinPlaced, cssLock || passThroughSss, roomReady);
+			inRoom, roomSlot, localSittingOut, coinPlaced, cssLock || passThroughSss, roomReady, mayLock);
 		{
 			std::lock_guard lk(g_mtx);
 			g_cssReadyBannerShown = wantBanner;
@@ -3462,14 +3644,15 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookCssSetReadyBanner(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		// CharacterSelectBaseScene::setReadyBanner(r3=cssThis, r4=visible) at 0x02049BC0.
-		// In Online CSS, show Smash 4's native flaming banner when the local player has placed their own coin
-		// and is NOT locked/searching/sitting out!
+		// In Online CSS, show Smash 4's native flaming banner strictly when coinPlaced && mayLock.
 		bool isOnline = false;
 		bool inRoom = false;
 		bool coinPlaced = false;
 		bool cssLock = false;
 		bool roomReady = false;
 		bool passThroughSss = false;
+		bool mayLock = true;
+		const bool pendingSssAtom = g_pendingEnterStageSelect.load(std::memory_order_acquire);
 		{
 			std::lock_guard lk(g_mtx);
 			isOnline = g_onlineCssSession;
@@ -3477,11 +3660,11 @@ namespace Smash4Online::Detail
 			coinPlaced = g_localCoinPlaced;
 			cssLock = g_onlineCssLock;
 			roomReady = g_roomLocalReady;
-			passThroughSss = g_pendingReenterStageSelectAfterCss || g_pendingBo3NextGame;
+			passThroughSss = pendingSssAtom || g_pendingReenterStageSelectAfterCss || g_pendingBo3NextGame;
+			mayLock = ComputeCurrentOnlineCssMayLockLocked(passThroughSss);
 		}
 		if (isOnline)
 		{
-			passThroughSss = passThroughSss || g_pendingEnterStageSelect.load(std::memory_order_acquire);
 			int roomSlot = 0;
 			bool localSittingOut = false;
 			if (inRoom)
@@ -3492,7 +3675,7 @@ namespace Smash4Online::Detail
 				                   (rm.slots[roomSlot].sittingOut || rm.slots[roomSlot].watching));
 			}
 			const bool wantBanner = ShouldShowOnlineCssReadyBanner(
-				inRoom, roomSlot, localSittingOut, coinPlaced, cssLock || passThroughSss, roomReady);
+				inRoom, roomSlot, localSittingOut, coinPlaced, cssLock || passThroughSss, roomReady, mayLock);
 			ctx.gpr[4] = wantBanner ? 1u : 0u;
 			std::lock_guard lk(g_mtx);
 			g_cssReadyBannerShown = wantBanner;
@@ -3554,6 +3737,22 @@ namespace Smash4Online::Detail
 
 		if (firstFrame)
 		{
+			bool alreadyPlacedOnEntry = false;
+			{
+				const int probeSlot = inRoom ? ResolveLocalCssCursorIdx(true, GetEffectiveRoomSnapshot().localSlot) : 0;
+				if (probeSlot >= 0 && probeSlot < 4)
+				{
+					const uint32_t sbEntry = kVaCssSelectionBlock + static_cast<uint32_t>(probeSlot) * kCssSlotStride;
+					if (memory_isAddressRangeAccessible(sbEntry + 0x18u, 0x08u) &&
+					    IsCssSlotRememberedPlaced(ReadU8(sbEntry + 0x18u + 0x06u),
+					                              ReadU8(sbEntry + 0x18u + 0x02u),
+					                              ReadU8(sbEntry + 0x18u + 0x03u)))
+					{
+						alreadyPlacedOnEntry = true;
+						ClearStaleHeldCoinIfSlotPlaced(probeSlot);
+					}
+				}
+			}
 			{
 				std::lock_guard lk(g_mtx);
 				g_currentScene = "CharacterSelectNormalScene";
@@ -3564,7 +3763,7 @@ namespace Smash4Online::Detail
 				g_cssVisitMiiRestore.Reset();
 				g_lastRoomLocalSlot = -1;
 				g_roomSlotTransitionFrame = 0;
-				g_cssCoinEntrySnapPending = true;
+				g_cssCoinEntrySnapPending = !alreadyPlacedOnEntry;
 				g_panelP1McForced = false;
 				g_lastCommittedPanel.fill({});
 				g_cssCoinPosSync.ResetAll();
@@ -3939,6 +4138,7 @@ namespace Smash4Online::Detail
 						g_inCommitSlotEntry = false;
 						if (!localHeldEmpty)
 						{
+							ClearStaleHeldCoinIfSlotPlaced(newSlot);
 							SyncPlacedCoinAndTrack(ctx, newSlot, initFid);
 							ApplyLocalCursorSelectedState(newSlot);
 							std::lock_guard lk(g_mtx);
@@ -4178,7 +4378,10 @@ namespace Smash4Online::Detail
 				ctx.gpr[3] = savedR3;
 				ctx.gpr[4] = savedR4;
 				if (cFid != 0xFFu)
+				{
+					ClearStaleHeldCoinIfSlotPlaced(cSlot);
 					SyncPlacedCoinAndTrack(ctx, cSlot, cFid);
+				}
 				if (cSlot == localSlotIdx && cFid != 0xFFu)
 					ApplyLocalCursorSelectedState(localSlotIdx);
 				std::lock_guard lk(g_mtx);
@@ -4200,7 +4403,10 @@ namespace Smash4Online::Detail
 			: 0u;
 		uint8_t kind0 = (sb0 != 0u) ? ReadU8(sb0 + 0x18u + 0x06u) : 1u;
 		uint8_t liveFid = (sb0 != 0u) ? ReadU8(sb0 + 0x18u + 0x02u) : 0xFFu;
+		uint8_t liveHolder0 = (sb0 != 0u) ? ReadU8(sb0 + 0x18u + 0x03u) : 0xFFu;
 		uint8_t liveCid = (sb0 != 0u) ? ReadU8(sb0 + 0x18u + 0x04u) : 0u;
+		if (localSlotIdx >= 0 && IsCssSlotRememberedPlaced(kind0, liveFid, liveHolder0))
+			ClearStaleHeldCoinIfSlotPlaced(localSlotIdx);
 		bool coinHeld = (localSlotIdx >= 0) ? IsLocalCoinHeldInHandForSlot(localSlotIdx) : false;
 		const bool localCursorActive = (localSlotIdx >= 0) ? IsLocalCursorActiveForSlot(localSlotIdx) : false;
 		const bool localSittingOut =
@@ -4255,13 +4461,17 @@ namespace Smash4Online::Detail
 		const bool coinPlaced = (localSlotIdx >= 0 && !localSittingOut && kind0 == 2u && liveFid != 0xFFu && !coinHeld);
 
 		bool passThroughSssNow = g_pendingEnterStageSelect.load(std::memory_order_acquire);
+		bool roomLocalReadyNow = false;
+		bool mayLockNow = true;
 		{
 			std::lock_guard lk(g_mtx);
 			if (g_pendingReenterStageSelectAfterCss || g_pendingBo3NextGame)
 				passThroughSssNow = true;
+			roomLocalReadyNow = g_roomLocalReady;
+			mayLockNow = ComputeCurrentOnlineCssMayLockLocked(passThroughSssNow);
 		}
 		const bool wantBanner = ShouldShowOnlineCssReadyBanner(
-			inRoom, localSlotIdx, localSittingOut, coinPlaced, lockedNow || passThroughSssNow, false);
+			inRoom, localSlotIdx, localSittingOut, coinPlaced, lockedNow || passThroughSssNow, roomLocalReadyNow, mayLockNow);
 		bool needBannerSync = false;
 		std::vector<BoundLumenText> textsToFlush;
 		bool restoreCustomMiiInGuestNow = false;
@@ -4671,10 +4881,16 @@ namespace Smash4Online::Detail
 				// FFA <-> Team Battle / rule rebuilds reset native CSS coin visuals; re-sync all placed coins.
 				g_cssCoinPosSync.ResetAll();
 			}
-			// Retry any placed Room coins whose early PanelMgr::getFighterIconPos returned (0,0)
+			// Retry any placed Room coins whose early PanelMgr::getFighterIconPos returned (-1,-1)/(0,0)
 			// or that were invalidated by a rules/FFA<->Teams rebuild or intro settle checkpoint.
-			if (cssF >= kRoomCssCursorReadyFrame)
-				RetryUnsyncedPlacedCoinsOnCssFrame(ctx, localRoomSlot, coinHeld, syncedRulesThisFrame || IsCssIntroSettleCheckpoint(cssF));
+			if (cssF >= 1u)
+			{
+				const bool settleOrRules = syncedRulesThisFrame || IsCssIntroSettleCheckpoint(cssF);
+				RetryUnsyncedPlacedCoinsOnCssFrame(
+					ctx, localRoomSlot, coinHeld,
+					settleOrRules,
+					settleOrRules);
+			}
 			const bool canEditNow = (!room.inRoom || room.isHost) && (room.roomStatus == 0u);
 			const int canEditVal = canEditNow ? 1 : 0;
 			if (cssF >= 1u && (cssF == 1u || cssF == 20u || syncedRulesThisFrame || canEditVal != lastHeaderCanEdit))
@@ -5066,8 +5282,11 @@ namespace Smash4Online::Detail
 				g_cssLastRulesSyncSig = curNonRoomRulesSig;
 				g_cssCoinPosSync.ResetAll();
 			}
-			if (cssF >= kRoomCssCursorReadyFrame)
-				RetryUnsyncedPlacedCoinsOnCssFrame(ctx, localSlotIdx, coinHeld, IsCssIntroSettleCheckpoint(cssF));
+			if (cssF >= 1u)
+			{
+				const bool settleCheckpoint = IsCssIntroSettleCheckpoint(cssF);
+				RetryUnsyncedPlacedCoinsOnCssFrame(ctx, localSlotIdx, coinHeld, settleCheckpoint, settleCheckpoint);
+			}
 			if (cssF >= 1u && g_hasLumenMcSetVisible)
 			{
 				const bool hideP2 = ShouldHidePanelPrompt(1, false);

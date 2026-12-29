@@ -265,6 +265,15 @@ namespace ForGloryOnline::Extensions
 	bool CanLocalSlotActOnRankedSss() noexcept;
 	int GetRankedSssActiveTurnSlot() noexcept;
 	int GetRankedSssLocalSlot() noexcept;
+	bool GetRankedSssHoveredStage(uint16_t& outStageId, bool& outIsOmega) noexcept;
+	bool SyncRankedSssRemoteHoverPreview(PoyoBridge::GuestHookContext& ctx,
+	                                     uint32_t sssThis,
+	                                     uint16_t stageId,
+	                                     bool isOmega) noexcept;
+	bool SyncRankedSssDecidedStagePreview(PoyoBridge::GuestHookContext& ctx,
+	                                      uint32_t sssThis,
+	                                      uint16_t stageId,
+	                                      bool isOmega) noexcept;
 	std::string FormatRankedSss2v2StatusLine() noexcept;
 	bool SubmitLocalRankedSss2v2Action(uint16_t stageId, bool isPick, bool isOmega = false);
 	bool ApplyRemoteRankedSss2v2Sync(const Teams2v2StageSyncPacket& pkt);
@@ -498,6 +507,24 @@ namespace ForGloryOnline::Extensions
 	bool TryHandleRankedSssHook(uint32_t va, PoyoBridge::GuestHookContext& ctx,
 	                            PoyoBridge::GuestHookAction& outAction) noexcept;
 	bool TryHandleRankedSssMsbt(PoyoBridge::GuestHookContext& ctx) noexcept;
+
+	// Pure atomic-sync predicate used by ExtHookTrampoline on StagePreviewController::ShowStage
+	// (0x0298BDE4) so Hero Preview and BLASTZONES update on the exact same frame (0-frame lag).
+	inline constexpr bool ShouldSyncHoveredStageOnPreviewShowStage(
+		smash4_online::HookAction act,
+		uint16_t shownStageId,
+		uint32_t shownOmegaReg,
+		uint16_t& outStageId,
+		bool& outIsOmega) noexcept
+	{
+		if (act != smash4_online::HookAction::kRunOriginal ||
+		    shownStageId == 0u ||
+		    shownStageId == smash4_online::stage_strike::kInvalidStageId)
+			return false;
+		outStageId = shownStageId;
+		outIsOmega = (shownOmegaReg != 0u);
+		return true;
+	}
 
 	// ---- Mii Fighter runtime helpers (clean-room FFL DBs, BYOF FFLGetAdditionalInfo fallback, GuestMiiManager) ----
 	bool HasNativeFflResources() noexcept;

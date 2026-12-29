@@ -1768,11 +1768,39 @@ namespace Smash4Online
 			{
 				const int mySlot = std::clamp(g_charPickHandover.localSlot, 0, 7);
 				const bool cpRanked = (g_charPickHandover.mode == BrawlOnlineCore::SearchMode::Ranked);
+				const bool cpIsDoubles = g_activeSetup.teamBattle ||
+					(g_charPickHandover.mode == BrawlOnlineCore::SearchMode::Twos);
+				std::string rawPeerLabel = g_charPickPeerName;
+				if (cpIsDoubles && mySlot >= 0 && mySlot < 4)
+				{
+					const uint8_t myTeam = g_activeSetup.players[mySlot].teamId;
+					std::string oppPair;
+					for (int s = 0; s < 4; ++s)
+					{
+						if (s == mySlot || !g_activeSetup.players[s].active)
+							continue;
+						if (g_activeSetup.players[s].teamId == myTeam)
+							continue;
+						const std::string& nm = g_activeSetup.players[s].displayName;
+						if (nm.empty())
+							continue;
+						if (!oppPair.empty())
+							oppPair += " & ";
+						oppPair += nm;
+					}
+					if (!oppPair.empty())
+						rawPeerLabel = oppPair;
+				}
 				const std::string shownPeer = ResolveMaskedRankedPeerName(
-					cpRanked, IsRankedOpponentBlind(), g_charPickPeerName, "opponent");
+					cpRanked, IsRankedOpponentBlind(), rawPeerLabel, "");
+				const std::string decidedStageName = (g_charPickWinnerSlot >= 0 &&
+				                                      g_activeSetup.stageId != 0u &&
+				                                      g_activeSetup.stageId != 0xFFu)
+					? Smash4StageDisplayName(g_activeSetup.stageId, g_activeSetup.stageForm)
+					: std::string{};
 				out.charPickLocalSlot = mySlot;
 				out.charPickWinnerSlot = g_charPickWinnerSlot;
-				out.charPickPeerName = shownPeer;
+				out.charPickPeerName = !shownPeer.empty() ? shownPeer : std::string("opponent");
 				out.charPickTurnSlot = ComputeCharPickTurnSlot(
 					true, g_charPickWinnerSlot, mySlot, g_charPickMyLocked, g_charPickPeerLocked);
 				const int liveCpSecs = ComputeCharPickSecondsLeft(now, g_charPickDeadline);
@@ -1788,7 +1816,8 @@ namespace Smash4Online
 				{
 					out.charPickStatusStrip = FormatRankedCharPickStatusStrip(
 						g_charPickWinnerSlot, mySlot, g_charPickMyLocked, g_charPickPeerLocked,
-						g_charPickPeerFighter, shownPeer, out.charPickSeconds);
+						g_charPickPeerFighter, shownPeer, out.charPickSeconds,
+						decidedStageName, cpIsDoubles);
 				}
 			}
 			out.desyncDetectedInGame = g_desyncDetectedInGame;

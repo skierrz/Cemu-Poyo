@@ -2928,8 +2928,14 @@ namespace Smash4Online
 			g_hasCursorMgrDeactivate = true;
 		if (PoyoBridge::VerifyGuestSig4(kVaCssCoinSetPos, { 0x81840000u, 0x80040004u, 0x91830010u, 0x90030014u }))
 			g_hasCssCoinSetPos = true;
+		if (PoyoBridge::VerifyGuestSig4(kVaCssCoinSetFighterId, { 0x9421FFE0u, 0xBF61000Cu, 0x7C0802A6u, 0x7C7C1B78u }))
+			g_hasCssCoinSetFighterId = true;
 		if (PoyoBridge::VerifyGuestSig4(kVaPanelMgrGetFighterIconPos, { 0x7C0802A6u, 0x9421FFE8u, 0x93E10014u, 0x9001001Cu }))
 			g_hasPanelMgrGetFighterIconPos = true;
+		if (PoyoBridge::VerifyGuestSig4(kVaPanelMgrGetFighterIconSize, { 0x7C0802A6u, 0x9421FFE8u, 0x93E10014u, 0x9001001Cu }))
+			g_hasPanelMgrGetFighterIconSize = true;
+		if (PoyoBridge::VerifyGuestSig4(kVaPanelMgrHasFighterIcon, { 0x7C0802A6u, 0x90010004u, 0x9421FFF8u, 0x4BFFEC51u }))
+			g_hasPanelMgrHasFighterIcon = true;
 		if (PoyoBridge::VerifyGuestSig4(kVaMenuCtrlDecide, { 0x7C0802A6u, 0x9421FF90u, 0x93E1006Cu, 0x7C7F1B78u }))
 			PoyoBridge::RegisterGuestHook(kVaMenuCtrlDecide, &HookMenuCtrlDecide, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(kVaCssCoinMoveToward, { 0xD0230034u, 0x39800001u, 0x99830024u, 0x81650004u }))

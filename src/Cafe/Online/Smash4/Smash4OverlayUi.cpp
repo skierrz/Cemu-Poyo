@@ -1998,7 +1998,7 @@ namespace
 			return;
 		}
 
-		const float maxStripW = std::max(220.0f, v.gw * 0.45f);
+		const float maxStripW = std::max(240.0f, v.gw * 0.46f);
 		float txtSz = std::clamp(v.smallSz * 0.88f, 12.0f, 34.0f);
 		ImFont* txtFont = v.pickGothic(txtSz);
 		ImVec2 tsz = txtFont->CalcTextSizeA(txtSz, FLT_MAX, 0.0f, s4.charPickStatusStrip.c_str());
@@ -2006,8 +2006,8 @@ namespace
 		const float padY = std::round(6.0f * v.sc);
 		if (tsz.x + padX * 2.0f > maxStripW && tsz.x > 1.0f)
 		{
-			const float shrink = std::max(0.75f, (maxStripW - padX * 2.0f) / tsz.x);
-			txtSz = std::max(11.0f, txtSz * shrink);
+			const float shrink = std::max(0.68f, (maxStripW - padX * 2.0f) / tsz.x);
+			txtSz = std::max(10.5f, txtSz * shrink);
 			txtFont = v.pickGothic(txtSz);
 			tsz = txtFont->CalcTextSizeA(txtSz, FLT_MAX, 0.0f, s4.charPickStatusStrip.c_str());
 		}

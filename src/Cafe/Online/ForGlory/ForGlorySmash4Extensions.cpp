@@ -135,6 +135,8 @@ namespace ForGloryOnline::Extensions
 			return gctx;
 		}
 
+		void SyncRankedSssHoveredStageFromPreview(uint16_t shownId, bool shownOmega) noexcept;
+
 		PoyoBridge::GuestHookAction ExtHookTrampoline(PoyoBridge::GuestHookContext& ctx, void* user) noexcept
 		{
 			auto* slot = static_cast<ExtHookSlot*>(user);
@@ -147,6 +149,19 @@ namespace ForGloryOnline::Extensions
 			}
 			smash4_online::GuestCallContext gctx = MakeGuestCallContext(slot->va, ctx);
 			const smash4_online::HookAction act = slot->fn(gctx, slot->user);
+			// Eliminate 1-frame BLASTZONES lag: whenever StagePreviewController::ShowStage runs
+			// (after on_preview_show_stage canonicalizes r5), synchronize RankedSssPlugin's
+			// hovered stage/form and overlay epoch atomically on the exact same guest frame.
+			if (slot->va == smash4_online::plugins::sss_v304::kVaStagePreviewShowStage && ctx.gpr)
+			{
+				uint16_t shownId = smash4_online::stage_strike::kInvalidStageId;
+				bool shownOmega = false;
+				if (ShouldSyncHoveredStageOnPreviewShowStage(
+				        act, static_cast<uint16_t>(ctx.gpr[4] & 0xFFFFu), ctx.gpr[5], shownId, shownOmega))
+				{
+					SyncRankedSssHoveredStageFromPreview(shownId, shownOmega);
+				}
+			}
 			return (act == smash4_online::HookAction::kReturn)
 				? PoyoBridge::GuestHookAction::Return
 				: PoyoBridge::GuestHookAction::RunOriginal;
@@ -670,6 +685,9 @@ namespace ForGloryOnline::Extensions
 			uint64_t sssReportedStruckMask = 0ull;
 			uint64_t sssReportedBannedMask = 0ull;
 			bool sssReportedStageLocked = false;
+			uint32_t sssLastSyncedPreviewScene = 0u;
+			uint16_t sssLastSyncedPreviewStage = smash4_online::stage_strike::kInvalidStageId;
+			bool sssLastSyncedPreviewOmega = false;
 			Teams2v2StageStrikePlan teams2v2Plan{};
 			uint8_t teams2v2LocalSlot = 0u;
 			uint16_t teams2v2SyncSeq = 0u;
@@ -713,6 +731,13 @@ namespace ForGloryOnline::Extensions
 		{
 			static ExtensionsState s_state;
 			return s_state;
+		}
+
+		void SyncRankedSssHoveredStageFromPreview(uint16_t shownId, bool shownOmega) noexcept
+		{
+			auto& st = State();
+			if (st.armed.load(std::memory_order_acquire) && st.rankedSss.is_active())
+				st.rankedSss.set_hovered_stage_id(shownId, shownOmega);
 		}
 
 		void RecomputeEffectiveOfflineDelayLocked(ExtensionsState& st) noexcept
@@ -1239,6 +1264,9 @@ namespace ForGloryOnline::Extensions
 			st.sssReportedStruckMask = 0ull;
 			st.sssReportedBannedMask = 0ull;
 			st.sssReportedStageLocked = false;
+			st.sssLastSyncedPreviewScene = 0u;
+			st.sssLastSyncedPreviewStage = smash4_online::stage_strike::kInvalidStageId;
+			st.sssLastSyncedPreviewOmega = false;
 			st.rankedSss.set_two_page_free_pick(false, {});
 			st.rankedSss.clear_strike_set();
 			st.rankedSss.uninstall_hooks();
@@ -2043,6 +2071,145 @@ namespace ForGloryOnline::Extensions
 		return static_cast<int>(snap.local_side);
 	}
 
+	bool GetRankedSssHoveredStage(uint16_t& outStageId, bool& outIsOmega) noexcept
+	{
+		outStageId = smash4_online::stage_strike::kInvalidStageId;
+		outIsOmega = false;
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return false;
+		std::lock_guard lk(st.rankedSssMtx);
+		if (!st.rankedSss.is_active())
+			return false;
+		const uint16_t hov = st.rankedSss.hovered_stage_id();
+		if (hov == 0u || hov == smash4_online::stage_strike::kInvalidStageId)
+			return false;
+		outStageId = hov;
+		outIsOmega = st.rankedSss.hovered_is_omega();
+		return true;
+	}
+
+	static bool SyncRankedSssPreviewCommon(PoyoBridge::GuestHookContext& ctx,
+	                                       uint32_t sssThis,
+	                                       uint16_t stageId,
+	                                       bool isOmega,
+	                                       bool allowWhenLocked) noexcept
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return false;
+		if (sssThis < 0x1000u || stageId == 0u || stageId == smash4_online::stage_strike::kInvalidStageId)
+			return false;
+
+		uint16_t effStageId = smash4_online::stage_strike::kInvalidStageId;
+		bool effOmega = false;
+		bool needShowStage = false;
+		{
+			std::lock_guard lk(st.rankedSssMtx);
+			if (!st.armed.load(std::memory_order_acquire) || !st.rankedSss.is_active())
+				return false;
+			const auto snap = st.rankedSss.current_snapshot();
+			if (!snap.active)
+				return false;
+			if (!allowWhenLocked)
+			{
+				if (snap.stage_locked)
+					return false;
+				const bool canLocalAct = st.teams2v2Plan.valid
+					? st.teams2v2Plan.CanSlotActForSide(static_cast<int>(st.teams2v2LocalSlot), snap.active_turn_side)
+					: snap.is_local_turn;
+				if (canLocalAct)
+					return false;
+			}
+
+			bool matched = false;
+			for (const auto& t : snap.tiles)
+			{
+				const uint16_t tid = (t.ui_stage_id != smash4_online::stage_strike::kInvalidStageId)
+					? t.ui_stage_id
+					: t.stage_id;
+				if (t.ui_stage_id == stageId || t.stage_id == stageId)
+				{
+					if (!matched || t.is_omega == isOmega)
+					{
+						matched = true;
+						effStageId = tid;
+						effOmega = t.is_omega || (isOmega && st.rankedSss.policy().allow_omega_fd_alias);
+						if (t.is_omega == isOmega)
+							break;
+					}
+				}
+			}
+			if (!matched && !allowWhenLocked)
+				return false;
+			if (!matched)
+			{
+				effStageId = stageId;
+				effOmega = isOmega;
+			}
+
+			const bool alreadySynced =
+				(st.sssLastSyncedPreviewScene == sssThis) &&
+				(st.sssLastSyncedPreviewStage == effStageId) &&
+				(st.sssLastSyncedPreviewOmega == effOmega) &&
+				(st.rankedSss.hovered_stage_id() == effStageId) &&
+				(st.rankedSss.hovered_is_omega() == effOmega);
+			// Always keep BLASTZONES card synchronized atomically with the active preview stage.
+			if (st.rankedSss.hovered_stage_id() != effStageId || st.rankedSss.hovered_is_omega() != effOmega)
+				st.rankedSss.set_hovered_stage_id(effStageId, effOmega);
+			if (alreadySynced)
+				return true;
+			st.sssLastSyncedPreviewScene = sssThis;
+			st.sssLastSyncedPreviewStage = effStageId;
+			st.sssLastSyncedPreviewOmega = effOmega;
+			needShowStage = true;
+		}
+
+		if (needShowStage && ctx.gpr &&
+		    st.host.is_accessible(sssThis + smash4_online::plugins::sss_v304::kSssPreviewCtrlOff, 4u))
+		{
+			const uint32_t previewCtrl = st.host.mem().read_be32(
+				sssThis + smash4_online::plugins::sss_v304::kSssPreviewCtrlOff);
+			if (previewCtrl >= 0x1000u)
+			{
+				const uint32_t sr3 = ctx.gpr[3];
+				const uint32_t sr4 = ctx.gpr[4];
+				const uint32_t sr5 = ctx.gpr[5];
+				const uint32_t sr6 = ctx.gpr[6];
+				smash4_online::GuestCallContext gctx = MakeGuestCallContext(
+					smash4_online::plugins::sss_v304::kVaStagePreviewShowStage, ctx);
+				(void)st.host.hooks().call_u32(
+					gctx,
+					smash4_online::plugins::sss_v304::kVaStagePreviewShowStage,
+					previewCtrl,
+					static_cast<uint32_t>(effStageId),
+					effOmega ? 1u : 0u,
+					0u);
+				ctx.gpr[3] = sr3;
+				ctx.gpr[4] = sr4;
+				ctx.gpr[5] = sr5;
+				ctx.gpr[6] = sr6;
+			}
+		}
+		return true;
+	}
+
+	bool SyncRankedSssRemoteHoverPreview(PoyoBridge::GuestHookContext& ctx,
+	                                     uint32_t sssThis,
+	                                     uint16_t stageId,
+	                                     bool isOmega) noexcept
+	{
+		return SyncRankedSssPreviewCommon(ctx, sssThis, stageId, isOmega, /*allowWhenLocked=*/false);
+	}
+
+	bool SyncRankedSssDecidedStagePreview(PoyoBridge::GuestHookContext& ctx,
+	                                      uint32_t sssThis,
+	                                      uint16_t stageId,
+	                                      bool isOmega) noexcept
+	{
+		return SyncRankedSssPreviewCommon(ctx, sssThis, stageId, isOmega, /*allowWhenLocked=*/true);
+	}
+
 	std::string FormatRankedSss2v2StatusLine() noexcept
 	{
 		auto& st = State();
@@ -2196,6 +2363,9 @@ namespace ForGloryOnline::Extensions
 		st.sssReportedStruckMask = 0ull;
 		st.sssReportedBannedMask = 0ull;
 		st.sssReportedStageLocked = false;
+		st.sssLastSyncedPreviewScene = 0u;
+		st.sssLastSyncedPreviewStage = smash4_online::stage_strike::kInvalidStageId;
+		st.sssLastSyncedPreviewOmega = false;
 		st.rankedSss.clear_strike_set();
 	}
 
@@ -2556,6 +2726,12 @@ namespace ForGloryOnline::Extensions
 		// v15_Finalize always restores patched UVs cleanly.
 		if (va == kVaSssV11Init)
 		{
+			{
+				std::lock_guard lk(st.rankedSssMtx);
+				st.sssLastSyncedPreviewScene = 0u;
+				st.sssLastSyncedPreviewStage = smash4_online::stage_strike::kInvalidStageId;
+				st.sssLastSyncedPreviewOmega = false;
+			}
 			const smash4_online::HookAction act = st.rankedSss.on_v11_init(gctx);
 			outAction = (act == smash4_online::HookAction::kReturn)
 				? PoyoBridge::GuestHookAction::Return
@@ -2564,6 +2740,12 @@ namespace ForGloryOnline::Extensions
 		}
 		if (va == kVaSssV15Finalize)
 		{
+			{
+				std::lock_guard lk(st.rankedSssMtx);
+				st.sssLastSyncedPreviewScene = 0u;
+				st.sssLastSyncedPreviewStage = smash4_online::stage_strike::kInvalidStageId;
+				st.sssLastSyncedPreviewOmega = false;
+			}
 			const smash4_online::HookAction act = st.rankedSss.on_v15_finalize(gctx);
 			outAction = (act == smash4_online::HookAction::kReturn)
 				? PoyoBridge::GuestHookAction::Return

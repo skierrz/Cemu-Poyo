@@ -203,7 +203,10 @@ namespace Smash4Online::Addresses
 		{ 0x0289F178u, { 0x9421FD58u, 0xBF010288u, 0x7C0802A6u, 0x7C7B1B78u }, "CursorManager::deactivateCursor", false },
 		{ 0x028A2CD0u, { 0x81840000u, 0x80040004u, 0x91830010u, 0x90030014u }, "CssCoin::setPos", false },
 		{ 0x028A33A8u, { 0xD0230034u, 0x39800001u, 0x99830024u, 0x81650004u }, "CssCoin::moveToward", false },
+		{ 0x028A3524u, { 0x9421FFE0u, 0xBF61000Cu, 0x7C0802A6u, 0x7C7C1B78u }, "CssCoin::setFighterId", false },
 		{ 0x028C0B44u, { 0x7C0802A6u, 0x9421FFE8u, 0x93E10014u, 0x9001001Cu }, "PanelMgr::getFighterIconPos", false },
+		{ 0x028C0BB0u, { 0x7C0802A6u, 0x9421FFE8u, 0x93E10014u, 0x9001001Cu }, "PanelMgr::getFighterIconSize", false },
+		{ 0x028C0C1Cu, { 0x7C0802A6u, 0x90010004u, 0x9421FFF8u, 0x4BFFEC51u }, "PanelMgr::hasFighterIcon", false },
 		{ 0x0299EAECu, { 0x7C0802A6u, 0x9421FF90u, 0x93E1006Cu, 0x7C7F1B78u }, "MenuCtrl::decideSelectedButton", false },
 		{ 0x03372158u, { 0x89830000u, 0x2C0C0000u, 0x41820020u, 0x2804001Au }, "PadManager::getPad", false },
 		// MeleeScene intro/battle abort deferral & MenuCommonMgr full-mode invariant restoration
@@ -399,6 +402,7 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaCursorMgrDeactivateCursor = 0x0289F178u;
 	constexpr uint32_t kVaCssCoinSetPos = 0x028A2CD0u;
 	constexpr uint32_t kVaCssCoinMoveToward = 0x028A33A8u;
+	constexpr uint32_t kVaCssCoinSetFighterId = 0x028A3524u;
 	constexpr uint32_t kVaUiManagerGlobalPtr = 0x102F7348u;
 	constexpr uint32_t kVaPadManagerGlobalPtr = 0x102F734Cu;
 	constexpr uint32_t kVaPadManagerGetPad = 0x03372158u;
@@ -495,6 +499,8 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaCssCursorManagerPtr = 0x102F72C4u;
 	constexpr uint32_t kVaPanelMgrPtr = 0x102F718Cu;
 	constexpr uint32_t kVaPanelMgrGetFighterIconPos = 0x028C0B44u;
+	constexpr uint32_t kVaPanelMgrGetFighterIconSize = 0x028C0BB0u;
+	constexpr uint32_t kVaPanelMgrHasFighterIcon = 0x028C0C1Cu;
 	constexpr uint32_t kVaMenuCtrlDecide = 0x0299EAECu;
 	// Verified retail snd_se_narration_menu.nus3bank announcer SE IDs (USA v304 cross_f.rpx)
 	constexpr uint32_t kSeAnnouncerTime = 0x00370014u;

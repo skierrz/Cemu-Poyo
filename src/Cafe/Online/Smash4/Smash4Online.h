@@ -2605,8 +2605,59 @@ namespace Smash4Online
 
 	inline bool IsValidCssFighterIconPos(float fx, float fy) noexcept
 	{
-		return std::isfinite(fx) && std::isfinite(fy) &&
-		       (std::fabs(fx) >= 0.5f || std::fabs(fy) >= 0.5f);
+		if (!std::isfinite(fx) || !std::isfinite(fy))
+			return false;
+		// Reject (0,0) uninitialized values and retail PanelMgr::getFighterIconPos not-found
+		// sentinel (-1.0f, -1.0f) at 0x028C0B64..0x028C0B74 as well as CssCoin::ctor (-100,-100)
+		// and Cursor::update parked (-10000,-10000) offscreen sentinels.
+		if (std::fabs(fx) < 0.5f && std::fabs(fy) < 0.5f)
+			return false;
+		if (std::fabs(fx + 1.0f) < 0.01f && std::fabs(fy + 1.0f) < 0.01f)
+			return false;
+		return fx >= 0.0f && fx <= 1920.0f && fy >= 0.0f && fy <= 1080.0f;
+	}
+
+	inline bool IsValidCssFighterIconSize(float fw, float fh) noexcept
+	{
+		return std::isfinite(fw) && std::isfinite(fh) &&
+		       fw >= 8.0f && fw <= 600.0f &&
+		       fh >= 8.0f && fh <= 600.0f;
+	}
+
+	// Retail LocalCssBlock[slot]+0x18 placed-fighter state check (matches 0x0204F5F8..0x0204F614):
+	// kind == 2 (Human), fighterId != 0xFF, and holderSlot == 0xFF (not held in hand).
+	inline constexpr bool IsCssSlotRememberedPlaced(uint8_t kind, uint8_t fighterId, uint8_t holderSlot) noexcept
+	{
+		return kind == 2u && fighterId != 0xFFu && holderSlot == 0xFFu;
+	}
+
+	// Checks whether a placed CSS coin lies within its fighter's live PanelMgr roster tile rect
+	// (mod-agnostic across Vanilla, 4xM 1.8.2, 4xM Dev, and custom chara.lm rosters). Returns false
+	// if the coin drifted onto (-1,-1), (-100,-100), (-10000,-10000), or the bottom portrait card.
+	inline bool IsPlacedCoinInsideFighterTileRect(
+		float coinX,
+		float coinY,
+		float tileCenterX,
+		float tileCenterY,
+		float tileW,
+		float tileH) noexcept
+	{
+		if (!IsValidCssFighterIconPos(coinX, coinY) || !IsValidCssFighterIconPos(tileCenterX, tileCenterY))
+			return false;
+		const float halfW = IsValidCssFighterIconSize(tileW, tileH) ? (tileW * 0.5f + 18.0f) : 72.0f;
+		const float halfH = IsValidCssFighterIconSize(tileW, tileH) ? (tileH * 0.5f + 18.0f) : 56.0f;
+		return std::fabs(coinX - tileCenterX) <= halfW &&
+		       std::fabs(coinY - tileCenterY) <= halfH;
+	}
+
+	inline constexpr bool ShouldSyncPlacedCoinToTile(
+		bool alreadySyncedSameFid,
+		bool onlyIfOffTile,
+		bool coinInsideTileRect) noexcept
+	{
+		if (!alreadySyncedSameFid)
+			return true;
+		return onlyIfOffTile && !coinInsideTileRect;
 	}
 
 	// Per-CSS-visit custom Mii restoration latch replacing the brittle 45-frame cutoff.
@@ -3497,17 +3548,46 @@ namespace Smash4Online
 		outCid = 0u;
 	}
 
+	// BrawlOnline online_menu.cpp:1189, 5283 parity:
+	// Only permit READY TO FIGHT! banner and START lock-in when it is actually the local
+	// player's turn to lock in (never while waiting for the Game 2+ winner to pick first,
+	// never during an active post-strike transition, and never while already locked).
+	inline constexpr bool ComputeOnlineCssMayLock(
+		bool charPickActive,
+		bool pairedRematchActive,
+		bool postStrikePending,
+		int charPickWinnerSlot,
+		int charPickLocalSlot,
+		bool charPickMyLocked,
+		bool charPickPeerLocked,
+		bool passThroughSss) noexcept
+	{
+		if (passThroughSss || postStrikePending)
+			return false;
+		if (!charPickActive)
+			return true;
+		if (charPickMyLocked)
+			return false;
+		if (pairedRematchActive)
+			return true;
+		if (charPickWinnerSlot >= 0 && charPickLocalSlot != charPickWinnerSlot && !charPickPeerLocked)
+			return false;
+		return true;
+	}
+
 	// Gate native READY TO FIGHT! banner so Guests awaiting RoomReply or sitting out never
-	// see a false banner, and active players see it only when their own slot's coin is placed.
+	// see a false banner, and active players see it only when their own slot's coin is placed
+	// AND it is actually their turn to lock in (mayLock == true).
 	inline constexpr bool ShouldShowOnlineCssReadyBanner(
 		bool inRoom,
 		int roomLocalSlot,
 		bool localSittingOut,
 		bool coinPlaced,
 		bool onlineLocked,
-		bool roomLocalReady) noexcept
+		bool roomLocalReady,
+		bool mayLock = true) noexcept
 	{
-		if (!coinPlaced || onlineLocked || roomLocalReady)
+		if (!coinPlaced || onlineLocked || roomLocalReady || !mayLock)
 			return false;
 		if (inRoom && (roomLocalSlot < 0 || roomLocalSlot >= 4 || localSittingOut))
 			return false;
@@ -6189,24 +6269,150 @@ namespace Smash4Online
 		return liveClamped;
 	}
 
+	// Plain-ASCII Smash 4 Wii U stage display names (matching USA v304 UI stage IDs)
+	// for Game 2+ Ranked/Room CharPick status bar and top-right header pill.
+	inline std::string Smash4StageDisplayName(uint8_t stageId, uint8_t stageForm = 0u)
+	{
+		const char* base = nullptr;
+		switch (stageId)
+		{
+		case 1:  base = "Battlefield"; break;
+		case 2:  base = "Final Destination"; break;
+		case 3:  base = "Mario Galaxy"; break;
+		case 4:  base = "Mushroom Kingdom U"; break;
+		case 5:  base = "Mario Circuit"; break;
+		case 6:  base = "Luigi's Mansion"; break;
+		case 7:  base = "Delfino Plaza"; break;
+		case 8:  base = "Mario Circuit (Brawl)"; break;
+		case 9:  base = "Jungle Hijinxs"; break;
+		case 10: base = "Kongo Jungle 64"; break;
+		case 11: base = "Skyloft"; break;
+		case 12: base = "Bridge of Eldin"; break;
+		case 13: base = "Pyrosphere"; break;
+		case 14: base = "Norfair"; break;
+		case 15: base = "Woolly World"; break;
+		case 16: base = "Yoshi's Island"; break;
+		case 17: base = "Great Cave Offensive"; break;
+		case 18: base = "Halberd"; break;
+		case 19: base = "Orbital Gate Assault"; break;
+		case 20: base = "Lylat Cruise"; break;
+		case 21: base = "Kalos Pokemon League"; break;
+		case 22: base = "Pokemon Stadium 2"; break;
+		case 23: base = "Port Town Aero Dive"; break;
+		case 24: base = "Garden of Hope"; break;
+		case 25: base = "Coliseum"; break;
+		case 26: base = "Castle Siege"; break;
+		case 27: base = "Gamer"; break;
+		case 28: base = "Onett"; break;
+		case 29: base = "Town & City"; break;
+		case 30: base = "Smashville"; break;
+		case 31: base = "Palutena's Temple"; break;
+		case 32: base = "Skyworld"; break;
+		case 33: base = "Wuhu Island"; break;
+		case 34: base = "Pilotwings"; break;
+		case 35: base = "Wii Fit Studio"; break;
+		case 36: base = "Boxing Ring"; break;
+		case 37: base = "Gaur Plain"; break;
+		case 38: base = "Temple"; break;
+		case 39: base = "Duck Hunt"; break;
+		case 40: base = "Wrecking Crew"; break;
+		case 41: base = "75 m"; break;
+		case 42: base = "Flat Zone X"; break;
+		case 43: base = "Wily Castle"; break;
+		case 44: base = "PAC-LAND"; break;
+		case 45: base = "Windy Hill Zone"; break;
+		case 46: base = "Miiverse"; break;
+		case 47: base = "Big Battlefield"; break;
+		case 48: base = "Dream Land 64"; break;
+		case 49: base = "Suzaku Castle"; break;
+		case 50: base = "Peach's Castle 64"; break;
+		case 51: base = "Hyrule Castle 64"; break;
+		case 52: base = "Super Mario Maker"; break;
+		case 53: base = "Pirate Ship"; break;
+		case 54: base = "Midgar"; break;
+		case 55: base = "Umbra Clock Tower"; break;
+		default: return {};
+		}
+		std::string out(base);
+		if (stageForm != 0u && stageId != 2u)
+			out += " [O]";
+		return out;
+	}
+
+	// Compact plain-ASCII stage label sized to fit cleanly inside top-right btn_07 pill
+	// alongside " (45)" without truncation.
+	inline std::string Smash4StageHeaderName(uint8_t stageId, uint8_t stageForm = 0u)
+	{
+		const char* base = nullptr;
+		switch (stageId)
+		{
+		case 1:  base = "Battlefield"; break;
+		case 2:  base = "Final Dest."; break;
+		case 3:  base = "Mario Galaxy"; break;
+		case 7:  base = "Delfino Plaza"; break;
+		case 10: base = "Kongo 64"; break;
+		case 11: base = "Skyloft"; break;
+		case 16: base = "Yoshi's Isl."; break;
+		case 18: base = "Halberd"; break;
+		case 20: base = "Lylat Cruise"; break;
+		case 21: base = "Kalos"; break;
+		case 22: base = "Stadium 2"; break;
+		case 26: base = "Castle Siege"; break;
+		case 29: base = "Town & City"; break;
+		case 30: base = "Smashville"; break;
+		case 31: base = "Palutena"; break;
+		case 33: base = "Wuhu Island"; break;
+		case 39: base = "Duck Hunt"; break;
+		case 41: base = "75 m"; break;
+		case 43: base = "Wily Castle"; break;
+		case 46: base = "Miiverse"; break;
+		case 48: base = "Dream Land"; break;
+		case 49: base = "Suzaku"; break;
+		case 54: base = "Midgar"; break;
+		case 55: base = "Umbra Clock"; break;
+		default:
+		{
+			std::string full = Smash4StageDisplayName(stageId, 0u);
+			if (full.empty())
+				return {};
+			if (full.size() > 13u)
+				full = full.substr(0u, 12u) + ".";
+			if (stageForm != 0u && stageId != 2u)
+				full += " [O]";
+			return full;
+		}
+		}
+		std::string out(base);
+		if (stageForm != 0u && stageId != 2u)
+			out += " [O]";
+		return out;
+	}
+
 	inline std::string FormatCharPickHeaderLine2(
 		bool myLocked,
 		int winnerSlot,
 		int localSlot,
 		bool peerLocked,
-		int secs)
+		int secs,
+		std::string_view decidedStageHeaderName = {})
 	{
 		const int clampedSecs = std::clamp(secs, 0, kCharPickSeconds);
-		const std::string suffix = " (" + std::to_string(clampedSecs) + "s)";
-		if (myLocked)
-			return "Locked - Wait" + suffix;
+		const std::string suffix = " (" + std::to_string(clampedSecs) + ")";
 		if (winnerSlot < 0)
-			return "Blind Pick" + suffix;
-		if (localSlot == winnerSlot || !peerLocked)
-			return "Winner Pick" + suffix;
+			return (myLocked ? "Waiting" : "Blind Pick") + suffix;
+		if (!decidedStageHeaderName.empty())
+			return std::string(decidedStageHeaderName) + suffix;
+		if (myLocked)
+			return "Waiting" + suffix;
+		if (localSlot == winnerSlot)
+			return "Pick Fighter" + suffix;
+		if (!peerLocked)
+			return "Waiting" + suffix;
 		return "Counterpick" + suffix;
 	}
 
+	// BrawlOnline-exact (GameSetup.cpp:1308-1365) Ranked / Room CharPick status copy
+	// adapted cleanly for Smash 4 stage-first (zero "You won" set-win confusion, plain ASCII).
 	inline std::string FormatRankedCharPickStatusStrip(
 		int winnerSlot,
 		int localSlot,
@@ -6214,31 +6420,57 @@ namespace Smash4Online
 		bool peerLocked,
 		uint8_t peerFighterId,
 		std::string_view shownPeerName,
-		int secs)
+		int secs,
+		std::string_view decidedStageName = {},
+		bool isDoubles = false)
 	{
 		const int clampedSecs = std::clamp(secs, 0, kCharPickSeconds);
-		const std::string suffix = " (" + std::to_string(clampedSecs) + "s)";
-		const std::string opp = !shownPeerName.empty() ? std::string(shownPeerName) : std::string("opponent");
+		const std::string suffix = " (" + std::to_string(clampedSecs) + ")";
+		const bool hasName = !shownPeerName.empty();
+		const std::string opp(shownPeerName);
+		const char* oppPrefix = isDoubles ? "Opponents" : "Opponent";
+
+		// Game 1 Blind Pick
 		if (winnerSlot < 0)
 		{
-			if (myLocked)
-				return "Locked - Waiting for " + opp + suffix;
-			return "Blind Pick - Press START" + suffix;
+			const char* action = myLocked ? "Waiting" : "Press START";
+			if (hasName)
+				return std::string(oppPrefix) + ": " + opp + " - " + action + suffix;
+			return std::string(oppPrefix) + " found - " + action + suffix;
 		}
+
+		// Game 2+ Winner Pick (1st) and Loser Counterpick (2nd)
 		if (localSlot == winnerSlot)
 		{
-			if (myLocked)
-				return "Waiting for " + opp + " to counterpick..." + suffix;
-			return "You won - Pick your fighter" + suffix;
+			if (!myLocked)
+			{
+				if (!decidedStageName.empty())
+					return std::string(decidedStageName) + " - Press START to lock in" + suffix;
+				return std::string("Press START to lock in") + suffix;
+			}
+			const std::string who = hasName ? opp : std::string(oppPrefix);
+			return who + (isDoubles ? " are picking" : " is picking") + suffix;
 		}
+
+		// Loser side
 		if (!peerLocked)
-			return "Waiting for " + opp + " to pick..." + suffix;
+		{
+			const std::string who = hasName ? opp : std::string(oppPrefix);
+			return who + (isDoubles ? " are picking, then you" : " is picking, then you") + suffix;
+		}
 		if (myLocked)
-			return "Locked - Waiting for " + opp + suffix;
+		{
+			if (hasName)
+				return std::string(oppPrefix) + ": " + opp + " - Waiting" + suffix;
+			return std::string(oppPrefix) + " found - Waiting" + suffix;
+		}
+		if (isDoubles)
+			return std::string("Your turn: they locked in") + suffix;
 		const char* fighterLbl = IsRandomFighterUiOrInternalId(peerFighterId)
 			? "Random"
 			: CanonicalSmash4FighterName(peerFighterId);
-		return "Counterpick - " + opp + " picked " + std::string(fighterLbl) + suffix;
+		const std::string who = hasName ? opp : std::string("Opponent");
+		return "Your turn: " + who + " picked " + std::string(fighterLbl) + suffix;
 	}
 
 	// Clearance below the native CSS top-left circular "B Go Back (Hold)" corner icon so
@@ -8720,9 +8952,82 @@ namespace Smash4Online
 		return isLocalSlot ? resolveLocalSlot() : resolveRemoteSlot();
 	}
 
+	// Resolves which opponent's live S4SS hovered stage should drive the Ranked SSS Hero Preview
+	// and BLASTZONES card while waiting on the opponent's turn (1v1 and 2v2 Teams).
+	struct RemoteSssHoverTarget
+	{
+		bool valid = false;
+		uint8_t stageId = 0xFFu;
+		bool isOmega = false;
+		int sourceSlot = -1;
+	};
+
+	inline RemoteSssHoverTarget ResolveActiveRemoteSssHoverTarget(
+		bool rankedSssActive,
+		bool stageLocked,
+		bool localCanAct,
+		int activeTurnSlot,
+		int localSlot,
+		const std::array<bool, 4>& slotValid,
+		const std::array<uint8_t, 4>& slotStageId,
+		const std::array<uint8_t, 4>& slotIsOmega,
+		const std::array<uint64_t, 4>& slotLastSeenMs,
+		uint64_t nowMs) noexcept
+	{
+		RemoteSssHoverTarget out{};
+		if (!rankedSssActive || stageLocked || localCanAct)
+			return out;
+		auto trySlot = [&](int s) noexcept -> bool {
+			if (s < 0 || s >= 4 || s == localSlot)
+				return false;
+			if (!slotValid[s])
+				return false;
+			const uint8_t sid = slotStageId[s];
+			if (sid == 0u || sid == 0xFFu)
+				return false;
+			const uint64_t seen = slotLastSeenMs[s];
+			if (seen != 0ull && (nowMs < seen || (nowMs - seen) > kSssRemoteCursorTimeoutMs))
+				return false;
+			out.valid = true;
+			out.stageId = sid;
+			out.isOmega = (slotIsOmega[s] != 0u);
+			out.sourceSlot = s;
+			return true;
+		};
+		if (activeTurnSlot >= 0 && activeTurnSlot < 4)
+		{
+			if (trySlot(activeTurnSlot))
+				return out;
+		}
+		uint64_t bestSeen = 0ull;
+		for (int s = 0; s < 4; ++s)
+		{
+			if (s == localSlot || !slotValid[s])
+				continue;
+			const uint8_t sid = slotStageId[s];
+			if (sid == 0u || sid == 0xFFu)
+				continue;
+			const uint64_t seen = slotLastSeenMs[s];
+			if (seen != 0ull && (nowMs < seen || (nowMs - seen) > kSssRemoteCursorTimeoutMs))
+				continue;
+			if (!out.valid || seen >= bestSeen)
+			{
+				bestSeen = seen;
+				out.valid = true;
+				out.stageId = sid;
+				out.isOmega = (slotIsOmega[s] != 0u);
+				out.sourceSlot = s;
+			}
+		}
+		return out;
+	}
+
+	inline constexpr uint64_t kRankedSssSelectedStageHighlightBeatMs = 500ull;
+
 	// Non-blocking bounded decided-stage ACK coordinator for turn-based Ranked / Room SSS (#300/#275).
 	// Replaces the instant <0.1ms un-ACKed 3-packet burst + immediate CloseS4ssSocket() with spaced
-	// 50ms S4SS retransmits until all peers return kS4ssFlagDecidedAck or maxWaitMs (600ms) elapses.
+	// 50ms S4SS retransmits until all peers return kS4ssFlagDecidedAck or maxWaitMs (600ms) elapses,
+	// optionally holding a brief (~500ms) selected-stage highlight beat before transitioning.
 	struct TurnBasedSssDecidedAckState
 	{
 		static constexpr uint64_t kDefaultMaxWaitMs = 600ull;
@@ -8737,6 +9042,7 @@ namespace Smash4Online
 		uint8_t ackedPeerMask = 0u;
 		uint64_t startMs = 0ull;
 		uint64_t nextSendMs = 0ull;
+		uint64_t minDisplayMs = 0ull;
 		uint64_t maxWaitMs = kDefaultMaxWaitMs;
 		uint64_t resendIntervalMs = kDefaultResendIntervalMs;
 
@@ -8752,18 +9058,23 @@ namespace Smash4Online
 		         uint64_t nowMs,
 		         bool decidedLocally = true,
 		         uint64_t waitMs = kDefaultMaxWaitMs,
-		         uint64_t resendMs = kDefaultResendIntervalMs) noexcept
+		         uint64_t resendMs = kDefaultResendIntervalMs,
+		         uint64_t minBeatMs = 0ull) noexcept
 		{
 			active = true;
 			localDecided = decidedLocally;
 			decidedStage = stageId;
 			decidedForm = (stageForm != 0u) ? 1u : 0u;
 			actorSlot = localSlot;
-			expectedPeerMask = static_cast<uint8_t>(peerMask & ~(1u << std::min<uint8_t>(localSlot, 7u)));
+			expectedPeerMask = decidedLocally
+				? static_cast<uint8_t>(peerMask & ~(1u << std::min<uint8_t>(localSlot, 7u)))
+				: 0u;
 			ackedPeerMask = 0u;
 			startMs = nowMs;
 			nextSendMs = nowMs;
-			maxWaitMs = (waitMs > 0ull) ? waitMs : kDefaultMaxWaitMs;
+			const uint64_t effWait = (waitMs > 0ull) ? waitMs : kDefaultMaxWaitMs;
+			minDisplayMs = std::min(minBeatMs, effWait);
+			maxWaitMs = effWait;
 			resendIntervalMs = (resendMs > 0ull) ? resendMs : kDefaultResendIntervalMs;
 		}
 
@@ -8783,6 +9094,13 @@ namespace Smash4Online
 			return (expectedPeerMask == 0u) || ((ackedPeerMask & expectedPeerMask) == expectedPeerMask);
 		}
 
+		bool HasMinDisplayElapsed(uint64_t nowMs) const noexcept
+		{
+			if (minDisplayMs == 0ull)
+				return true;
+			return (nowMs >= startMs) && ((nowMs - startMs) >= minDisplayMs);
+		}
+
 		bool ShouldSendNow(uint64_t nowMs) noexcept
 		{
 			if (!active)
@@ -8799,9 +9117,9 @@ namespace Smash4Online
 		{
 			if (!active)
 				return false;
-			if (AllPeersAcked())
+			if ((nowMs >= startMs) && ((nowMs - startMs) >= maxWaitMs))
 				return true;
-			return (nowMs >= startMs) && ((nowMs - startMs) >= maxWaitMs);
+			return AllPeersAcked() && HasMinDisplayElapsed(nowMs);
 		}
 	};
 

@@ -443,7 +443,10 @@ namespace Smash4Online::Detail
 	bool g_hasCursorMgrActivate = false;
 	bool g_hasCursorMgrDeactivate = false;
 	bool g_hasCssCoinSetPos = false;
+	bool g_hasCssCoinSetFighterId = false;
 	bool g_hasPanelMgrGetFighterIconPos = false;
+	bool g_hasPanelMgrGetFighterIconSize = false;
+	bool g_hasPanelMgrHasFighterIcon = false;
 	bool g_hasPadMgrGetPad = false;
 	bool g_hasCssBtn03ClickRules = false;
 	bool g_hasLumenMcCopyHandle = false;
