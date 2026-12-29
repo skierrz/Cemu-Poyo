@@ -4,12 +4,15 @@
 #include "Cafe/HW/Espresso/PPCCallback.h"
 #include "Cafe/HW/MMU/MMU.h"
 #include "Cafe/Online/OnlinePlugin.h"
+#include "coreinit_FS.h"
 #include "coreinit_MessageQueue.h"
 #include "coreinit_IPC.h"
 #include "util/helpers/fspinlock.h"
 #include "Cafe/Rollback/Rollback.h"
+#include <array>
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -195,6 +198,64 @@ namespace coreinit
 	CafeStaticVar<OSMessageQueue, Espresso::CORE_COUNT> gIPCThreadMsgQueue{coreinit::g_coreinitStaticData};
 	CafeStaticVar<OSMessage, Espresso::CORE_COUNT * IPC_NUM_RESOURCE_BUFFERS> _gIPCThreadSemaphoreStorage{coreinit::g_coreinitStaticData};
 
+	static std::mutex s_ipcOverflowMtx;
+	static std::array<std::deque<IpcCallbackMsg>, Espresso::CORE_COUNT> s_excludedAudioCallbackOverflow;
+	static std::atomic<uint32_t> s_excludedAudioOverflowCount{ 0u };
+
+	static void ClearExcludedAudioCallbackOverflow()
+	{
+		std::lock_guard lock(s_ipcOverflowMtx);
+		for (auto& q : s_excludedAudioCallbackOverflow)
+			q.clear();
+		s_excludedAudioOverflowCount.store(0u, std::memory_order_release);
+	}
+
+	static void EnsureIpcMsgQueueWritable(OSMessageQueue* q, uint32 ppcCoreIndex)
+	{
+		if (!q)
+			return;
+		Rollback::EnsureWritable(q, sizeof(OSMessageQueue));
+		if (OSMessage* arr = q->msgArray.GetPtr(); arr != nullptr && q->msgCount.value() > 0)
+			Rollback::EnsureWritable(arr, static_cast<size_t>(q->msgCount.value()) * sizeof(OSMessage));
+		if (ppcCoreIndex < Espresso::CORE_COUNT)
+			Rollback::EnsureWritable(gIPCThread.GetPtr() + ppcCoreIndex, sizeof(OSThread_t));
+	}
+
+	static void DrainExcludedAudioCallbackOverflow(uint32 coreIndex)
+	{
+		if (coreIndex >= Espresso::CORE_COUNT)
+			return;
+		while (true)
+		{
+			IpcCallbackMsg next{};
+			{
+				std::lock_guard lock(s_ipcOverflowMtx);
+				auto& q = s_excludedAudioCallbackOverflow[coreIndex];
+				if (q.empty())
+					return;
+				next = q.front();
+				q.pop_front();
+				const uint32_t prev = s_excludedAudioOverflowCount.load(std::memory_order_relaxed);
+				if (prev > 0u)
+					s_excludedAudioOverflowCount.store(prev - 1u, std::memory_order_release);
+			}
+			OSMessageQueue* mq = gIPCThreadMsgQueue.GetPtr() + coreIndex;
+			EnsureIpcMsgQueueWritable(mq, coreIndex);
+			OSMessage msg;
+			msg.message = next.message;
+			msg.data0 = next.data0;
+			msg.data1 = next.data1;
+			msg.data2 = next.data2;
+			if (OSSendMessage(mq, &msg, 0) == 0)
+			{
+				std::lock_guard lock(s_ipcOverflowMtx);
+				s_excludedAudioCallbackOverflow[coreIndex].push_front(next);
+				s_excludedAudioOverflowCount.fetch_add(1u, std::memory_order_release);
+				return;
+			}
+		}
+	}
+
 	// handler thread for asynchronous callbacks for IPC responses
 	void __IPCDriverThreadFunc(PPCInterpreter_t* hCPU)
 	{
@@ -203,6 +264,8 @@ namespace coreinit
 		{
 			OSMessage msg;
 			OSReceiveMessage(gIPCThreadMsgQueue.GetPtr() + coreIndex, &msg, OS_MESSAGE_BLOCK);
+			if (s_excludedAudioOverflowCount.load(std::memory_order_acquire) != 0u)
+				DrainExcludedAudioCallbackOverflow(coreIndex);
 			cemu_assert(msg.data2 == 1); // type must be callback
 			MEMPTR<void> cbFunc{ msg.message };
 			cemu_assert(cbFunc != nullptr);
@@ -246,10 +309,6 @@ namespace coreinit
 		uint32 coreIndex = 0;
 		size_t slotIndex = IPC_NUM_RESOURCE_BUFFERS;
 		IPCRequestToken token{};
-		bool isExcludedAudio = false;
-		MEMPTR<OSMessageQueue> asyncMsgQueue = nullptr;
-		MEMPTR<void> asyncResultFunc = nullptr;
-		MEMPTR<void> asyncResultUserParam = nullptr;
 	};
 
 	static std::mutex s_ipcTrackedMtx;
@@ -272,11 +331,141 @@ namespace coreinit
 		return true;
 	}
 
+	static bool IsVerifiedExcludedAudioFsaRequest(const IPCResourceBufferDescriptor* res)
+	{
+		if (!res || res->asyncResultFunc == nullptr || res->asyncResultUserParam == nullptr || !res->resourcePtr)
+			return false;
+		std::array<std::pair<uint32_t, uint32_t>, 8> rawSpans{};
+		const size_t spanCount = OnlinePlugin::CopyRollbackExcludedAudioRawSpans(rawSpans.data(), rawSpans.size());
+		if (spanCount == 0u)
+			return false;
+		std::array<ExcludedAudioRange, 8> spans{};
+		for (size_t i = 0u; i < spanCount; ++i)
+		{
+			spans[i].begin = rawSpans[i].first;
+			spans[i].end = rawSpans[i].second;
+		}
+
+		const uint32_t cmdBodyVa = res->asyncResultUserParam.GetMPTR();
+		if (cmdBodyVa == 0u || !memory_isAddressRangeAccessible(cmdBodyVa, sizeof(FSCmdBlockBody)))
+			return false;
+		const FSCmdBlockBody* cmdBody = MEMPTR<FSCmdBlockBody>(cmdBodyVa).GetPtr();
+		if (!cmdBody)
+			return false;
+
+		const uint32_t selfCmdBlockVa = cmdBody->selfCmdBlock.GetMPTR();
+		if (selfCmdBlockVa == 0u ||
+		    cmdBodyVa < selfCmdBlockVa ||
+		    static_cast<uint64_t>(cmdBodyVa) + sizeof(FSCmdBlockBody) > static_cast<uint64_t>(selfCmdBlockVa) + sizeof(FSCmdBlock_t))
+		{
+			return false;
+		}
+
+		const uint32_t clientBodyVa = cmdBody->fsClientBody.GetMPTR();
+		if (clientBodyVa == 0u || !memory_isAddressRangeAccessible(clientBodyVa, sizeof(FSClientBody_t)))
+			return false;
+		const FSClientBody_t* clientBody = cmdBody->fsClientBody.GetPtr();
+		if (!clientBody)
+			return false;
+		const uint32_t selfClientVa = clientBody->selfClient.GetMPTR();
+		if (selfClientVa == 0u ||
+		    selfClientVa != cmdBody->asyncResult.fsClient.GetMPTR() ||
+		    clientBodyVa < selfClientVa ||
+		    static_cast<uint64_t>(clientBodyVa) + sizeof(FSClientBody_t) > static_cast<uint64_t>(selfClientVa) + sizeof(FSClient_t))
+		{
+			return false;
+		}
+
+		FsaAudioIpcValidationParams params{};
+		params.fsClientVa = selfClientVa;
+		params.fsClientSize = sizeof(FSClient_t);
+		params.fsCmdBlockVa = selfCmdBlockVa;
+		params.fsCmdBlockSize = sizeof(FSCmdBlock_t);
+
+		const uint32_t ioMsgQueueVa = cmdBody->asyncResult.fsAsyncParamsNew.ioMsgQueue.GetMPTR();
+		if (ioMsgQueueVa != 0u)
+		{
+			if (!memory_isAddressRangeAccessible(ioMsgQueueVa, sizeof(OSMessageQueue)))
+				return false;
+			const OSMessageQueue* ioQ = cmdBody->asyncResult.fsAsyncParamsNew.ioMsgQueue.GetPtr();
+			if (!ioQ)
+				return false;
+			params.ioMsgQueueVa = ioMsgQueueVa;
+			params.ioMsgQueueSize = sizeof(OSMessageQueue);
+			const uint32_t qMsgCount = ioQ->msgCount.value();
+			if (qMsgCount > 0u)
+			{
+				const uint64_t arrBytes64 = static_cast<uint64_t>(qMsgCount) * sizeof(OSMessage);
+				const uint32_t arrVa = ioQ->msgArray.GetMPTR();
+				if (arrVa == 0u || arrBytes64 > UINT32_MAX)
+					return false;
+				params.ioMsgArrayVa = arrVa;
+				params.ioMsgArraySize = static_cast<uint32_t>(arrBytes64);
+			}
+		}
+
+		const IPCCommandBody& ipcCmd = res->resourcePtr->commandBody;
+		const FSA_CMD_OPERATION_TYPE opType = static_cast<FSA_CMD_OPERATION_TYPE>(ipcCmd.args[0].value());
+		if (ipcCmd.cmdId == IPCCommandId::IOS_IOCTLV)
+		{
+			if (opType != FSA_CMD_OPERATION_TYPE::READ)
+				return false;
+			const uint32_t numIn = ipcCmd.args[1].value();
+			const uint32_t numOut = ipcCmd.args[2].value();
+			const uint32_t vecVa = ipcCmd.args[3].value();
+			if (numIn != 1u || numOut != 2u || vecVa == 0u)
+				return false;
+			const uint32_t vecBytes = static_cast<uint32_t>(3u * sizeof(IPCIoctlVector));
+			if (!memory_isAddressRangeAccessible(vecVa, vecBytes))
+				return false;
+			const IPCIoctlVector* vec = MEMPTR<IPCIoctlVector>(vecVa).GetPtr();
+			if (!vec)
+				return false;
+			params.buffers[0] = { vecVa, vecBytes };
+			params.buffers[1] = { vec[0].baseVirt.GetMPTR(), vec[0].size.value() };
+			params.buffers[2] = { vec[1].baseVirt.GetMPTR(), vec[1].size.value() };
+			params.buffers[3] = { vec[2].baseVirt.GetMPTR(), vec[2].size.value() };
+			params.bufferCount = 4u;
+			params.hasValidTransferBuffer = true;
+		}
+		else if (ipcCmd.cmdId == IPCCommandId::IOS_IOCTL)
+		{
+			params.buffers[0] = { ipcCmd.args[1].value(), ipcCmd.args[2].value() };
+			params.buffers[1] = { ipcCmd.args[3].value(), ipcCmd.args[4].value() };
+			params.bufferCount = 2u;
+			switch (opType)
+			{
+			case FSA_CMD_OPERATION_TYPE::OPENFILE:
+				params.buffers[params.bufferCount++] = { cmdBody->returnValues.cmdOpenFile.handlePtr.GetMPTR(), sizeof(uint32_t) };
+				break;
+			case FSA_CMD_OPERATION_TYPE::GETPOS:
+				params.buffers[params.bufferCount++] = { cmdBody->returnValues.cmdGetPosFile.filePosPtr.GetMPTR(), sizeof(uint32_t) };
+				break;
+			case FSA_CMD_OPERATION_TYPE::GETSTATFILE:
+				params.buffers[params.bufferCount++] = { cmdBody->returnValues.cmdStatFile.resultPtr.GetMPTR(), sizeof(FSStat_t) };
+				break;
+			case FSA_CMD_OPERATION_TYPE::CLOSEFILE:
+			case FSA_CMD_OPERATION_TYPE::SETPOS:
+			case FSA_CMD_OPERATION_TYPE::ISEOF:
+			case FSA_CMD_OPERATION_TYPE::FLUSHFILE:
+				break;
+			default:
+				return false;
+			}
+			params.hasValidTransferBuffer = true;
+		}
+		else
+		{
+			return false;
+		}
+
+		return ValidateExcludedAudioFsaRequest(params, spans.data(), spanCount);
+	}
+
 	static void IPCSubmitFromKernel(uint32 coreIndex,
 	                                IPCCommandBody* command,
 	                                bool isLongLivedListener = false,
-	                                bool isExcludedAudio = false,
-	                                const IPCResourceBufferDescriptor* descriptor = nullptr)
+	                                bool isExcludedAudio = false)
 	{
 		if (command->cmdId == IPCCommandId::IOS_OPEN || command->cmdId == IPCCommandId::IOS_CLOSE)
 		{
@@ -297,13 +486,6 @@ namespace coreinit
 				tracked->coreIndex = coreIndex;
 				tracked->slotIndex = slotIndex;
 				tracked->token = tok;
-				tracked->isExcludedAudio = isExcludedAudio;
-				if (descriptor)
-				{
-					tracked->asyncMsgQueue = descriptor->asyncMsgQueue;
-					tracked->asyncResultFunc = descriptor->asyncResultFunc;
-					tracked->asyncResultUserParam = descriptor->asyncResultUserParam;
-				}
 				submitBody = &tracked->hostBody;
 				{
 					std::lock_guard lock(s_ipcTrackedMtx);
@@ -357,14 +539,9 @@ namespace coreinit
 						isLongLivedListener = true;
 				}
 				if (isFsa && !isLongLivedListener && OnlinePlugin::IsRollbackFreeAudioActive())
-				{
-					uint32_t curThreadVa = 0u;
-					if (OSThread_t* curThr = OSGetCurrentThread(); curThr && MMU_IsInPPCMemorySpace(curThr))
-						curThreadVa = memory_getVirtualOffsetFromPointer(curThr);
-					isExcludedAudio = OnlinePlugin::IsExcludedAudioIpcRequest(curThreadVa, res->asyncResultUserParam.GetMPTR());
-				}
+					isExcludedAudio = IsVerifiedExcludedAudioFsaRequest(res);
 			}
-			IPCSubmitFromKernel(ipcDriver.coreIndex, &res->resourcePtr->commandBody, isLongLivedListener, isExcludedAudio, res);
+			IPCSubmitFromKernel(ipcDriver.coreIndex, &res->resourcePtr->commandBody, isLongLivedListener, isExcludedAudio);
 		}
 		ipcDriver.state = IPCDriverState::READY;
 	}
@@ -470,48 +647,6 @@ namespace coreinit
 		ipcDriver.kernelSharedArea.numAvailableResponses = 0;
 	}
 
-	static void EnsureIpcMsgQueueWritable(OSMessageQueue* q, uint32 ppcCoreIndex)
-	{
-		if (!q)
-			return;
-		Rollback::EnsureWritable(q, sizeof(OSMessageQueue));
-		if (OSMessage* arr = q->msgArray.GetPtr(); arr != nullptr && q->msgCount.value() > 0)
-			Rollback::EnsureWritable(arr, static_cast<size_t>(q->msgCount.value()) * sizeof(OSMessage));
-		if (ppcCoreIndex < Espresso::CORE_COUNT)
-			Rollback::EnsureWritable(gIPCThread.GetPtr() + ppcCoreIndex, sizeof(OSThread_t));
-	}
-
-	static void DeliverSurvivedExcludedAudioReply(uint32 ppcCoreIndex, const TrackedIPCCommand& tr)
-	{
-		if (tr.asyncMsgQueue != nullptr)
-		{
-			OSMessageQueue* q = tr.asyncMsgQueue.GetPtr();
-			EnsureIpcMsgQueueWritable(q, ppcCoreIndex);
-			OSMessage msg;
-			msg.message = 0;
-			msg.data0 = tr.hostBody.result;
-			msg.data1 = tr.asyncResultUserParam.GetMPTR();
-			msg.data2 = 0;
-			sint32 r = OSSendMessage(q, &msg, 0);
-			if (r == 0)
-				cemuLog_log(LogType::Force, "[IPC] Warning: failed to deliver survived excluded audio msgQueue reply on core {}", ppcCoreIndex);
-			return;
-		}
-		if (tr.asyncResultFunc != nullptr && ppcCoreIndex < Espresso::CORE_COUNT)
-		{
-			OSMessageQueue* q = gIPCThreadMsgQueue.GetPtr() + ppcCoreIndex;
-			EnsureIpcMsgQueueWritable(q, ppcCoreIndex);
-			OSMessage msg;
-			msg.message = tr.asyncResultFunc.GetMPTR();
-			msg.data0 = tr.hostBody.result;
-			msg.data1 = tr.asyncResultUserParam.GetMPTR();
-			msg.data2 = 1;
-			sint32 r = OSSendMessage(q, &msg, 0);
-			if (r == 0)
-				cemuLog_log(LogType::Force, "[IPC] Warning: failed to deliver survived excluded audio callback on core {}", ppcCoreIndex);
-		}
-	}
-
 	// called by our HLE'd IOSU directly
 	void IPCDriver_NotifyResponses(uint32 ppcCoreIndex, IPCCommandBody** responseArray, uint32 numResponses)
 	{
@@ -572,14 +707,13 @@ namespace coreinit
 		}
 
 		uint32 liveIndices[11]{};
-		bool survivedRestore[11]{};
 		uint32 numLive = 0;
 		uint32 droppedStale = 0;
 		// Filter stale pre-restore replies using exact monotonic (epoch, reqId) tokens
 		// and wait for any active RAM snapshot capture barrier before touching guest RAM.
 		// Reply delivery acquires the scheduler lock, so s_ipcKernelLock and s_ipcQuiesce are not held across it.
 		if (allHaveTokens)
-			s_ipcQuiesce.PrepareReplyDeliveryWithTokens(ppcCoreIndex, slotIndices, tokens, numResponses, liveIndices, numLive, droppedStale, survivedRestore);
+			s_ipcQuiesce.PrepareReplyDeliveryWithTokens(ppcCoreIndex, slotIndices, tokens, numResponses, liveIndices, numLive, droppedStale);
 		else
 			s_ipcQuiesce.PrepareReplyDelivery(ppcCoreIndex, slotIndices, numResponses, liveIndices, numLive, droppedStale);
 		if (droppedStale > 0)
@@ -590,47 +724,21 @@ namespace coreinit
 		if (numLive == 0)
 			return;
 
-		uint32 normalCount = 0;
 		for (uint32 i = 0; i < numLive; i++)
 		{
 			const uint32 srcIdx = liveIndices[i];
-			if (allHaveTokens && survivedRestore[i] && ownedTracked[srcIdx])
-			{
-				TrackedIPCCommand* tr = ownedTracked[srcIdx].get();
-				IPCResourceBufferDescriptor* desc =
-					(tr->slotIndex < IPC_NUM_RESOURCE_BUFFERS) ? (ipcDriver.resBufferDescriptor + tr->slotIndex) : nullptr;
-				const bool slotStillOwned =
-					desc != nullptr &&
-					desc->IsAllocated != 0 &&
-					desc->asyncMsgQueue == tr->asyncMsgQueue &&
-					desc->asyncResultFunc == tr->asyncResultFunc &&
-					desc->asyncResultUserParam == tr->asyncResultUserParam;
-				if (slotStillOwned && tr->guestBody)
-				{
-					Rollback::EnsureWritable(tr->guestBody, sizeof(IPCCommandBody));
-					tr->guestBody->result = tr->hostBody.result;
-					ipcDriver.kernelSharedArea.responseArray[normalCount++] = tr->guestBody;
-				}
-				else
-				{
-					DeliverSurvivedExcludedAudioReply(ppcCoreIndex, *tr);
-				}
-			}
-			else if (ownedTracked[srcIdx] && ownedTracked[srcIdx]->guestBody)
+			if (ownedTracked[srcIdx] && ownedTracked[srcIdx]->guestBody)
 			{
 				ownedTracked[srcIdx]->guestBody->result = ownedTracked[srcIdx]->hostBody.result;
-				ipcDriver.kernelSharedArea.responseArray[normalCount++] = ownedTracked[srcIdx]->guestBody;
+				ipcDriver.kernelSharedArea.responseArray[i] = ownedTracked[srcIdx]->guestBody;
 			}
 			else
 			{
-				ipcDriver.kernelSharedArea.responseArray[normalCount++] = responseArray[srcIdx];
+				ipcDriver.kernelSharedArea.responseArray[i] = responseArray[srcIdx];
 			}
 		}
-		if (normalCount > 0)
-		{
-			ipcDriver.kernelSharedArea.numAvailableResponses = normalCount;
-			IPCDriver_KernelCallback(ipcDriver);
-		}
+		ipcDriver.kernelSharedArea.numAvailableResponses = numLive;
+		IPCDriver_KernelCallback(ipcDriver);
 
 		s_ipcQuiesce.FinishReplyDelivery();
 	}
@@ -640,7 +748,10 @@ namespace coreinit
 	                                        bool preserveExcludedAudio,
 	                                        std::chrono::milliseconds audioFsTimeout)
 	{
-		return s_ipcQuiesce.QuiesceForSnapshot(timeout, advanceEpoch, preserveExcludedAudio, audioFsTimeout);
+		const auto res = s_ipcQuiesce.QuiesceForSnapshot(timeout, advanceEpoch, preserveExcludedAudio, audioFsTimeout);
+		if (advanceEpoch && !preserveExcludedAudio)
+			ClearExcludedAudioCallbackOverflow();
+		return res;
 	}
 
 	void IPC_CollectPendingExcludedAudioCallbacks(std::span<const std::pair<uint32_t, uint32_t>> excludedRam,
@@ -649,81 +760,134 @@ namespace coreinit
 		out.clear();
 		if (excludedRam.empty())
 			return;
-		auto inExcluded = [&](uint32_t va) noexcept -> bool {
-			for (const auto& [b, e] : excludedRam)
+		std::vector<ExcludedAudioRange> ranges;
+		ranges.reserve(excludedRam.size());
+		for (const auto& [b, e] : excludedRam)
+			ranges.push_back(ExcludedAudioRange{ b, e });
+
+		for (uint32_t core = 0; core < Espresso::CORE_COUNT; ++core)
+		{
+			OSMessageQueue* q = gIPCThreadMsgQueue.GetPtr() + core;
+			if (q)
 			{
-				if (va >= b && va < e)
-					return true;
+				const uint32_t msgCount = q->msgCount.value();
+				const uint32_t usedCount = q->usedCount.value();
+				const uint32_t firstIndex = q->firstIndex.value();
+				OSMessage* arr = q->msgArray.GetPtr();
+				if (arr && msgCount > 0u && usedCount > 0u && usedCount <= msgCount)
+				{
+					for (uint32_t i = 0; i < usedCount; ++i)
+					{
+						const OSMessage& m = arr[(firstIndex + i) % msgCount];
+						const IpcCallbackMsg msg{ m.message.value(), m.data0.value(), m.data1.value(), m.data2.value() };
+						if (IsExcludedAudioIpcCallbackMsg(msg, ranges.data(), ranges.size()))
+						{
+							out.push_back(SavedExcludedAudioIpcCallback{ core, msg.message, msg.data0, msg.data1, msg.data2 });
+						}
+					}
+				}
 			}
-			return false;
-		};
+			{
+				std::lock_guard lock(s_ipcOverflowMtx);
+				for (const IpcCallbackMsg& ov : s_excludedAudioCallbackOverflow[core])
+				{
+					if (IsExcludedAudioIpcCallbackMsg(ov, ranges.data(), ranges.size()))
+					{
+						out.push_back(SavedExcludedAudioIpcCallback{ core, ov.message, ov.data0, ov.data1, ov.data2 });
+					}
+				}
+			}
+		}
+	}
+
+	void IPC_ReconcileExcludedAudioCallbacks(std::span<const std::pair<uint32_t, uint32_t>> excludedRam,
+	                                         const std::vector<SavedExcludedAudioIpcCallback>& saved)
+	{
+		if (excludedRam.empty())
+			return;
+		std::vector<ExcludedAudioRange> ranges;
+		ranges.reserve(excludedRam.size());
+		for (const auto& [b, e] : excludedRam)
+			ranges.push_back(ExcludedAudioRange{ b, e });
+
 		for (uint32_t core = 0; core < Espresso::CORE_COUNT; ++core)
 		{
 			OSMessageQueue* q = gIPCThreadMsgQueue.GetPtr() + core;
 			if (!q)
 				continue;
 			const uint32_t msgCount = q->msgCount.value();
-			const uint32_t usedCount = q->usedCount.value();
-			const uint32_t firstIndex = q->firstIndex.value();
-			OSMessage* arr = q->msgArray.GetPtr();
-			if (!arr || msgCount == 0u || usedCount == 0u || usedCount > msgCount)
-				continue;
-			for (uint32_t i = 0; i < usedCount; ++i)
-			{
-				const OSMessage& m = arr[(firstIndex + i) % msgCount];
-				if (m.data2.value() == 1u && m.message.value() != 0u && inExcluded(m.data1.value()))
-				{
-					SavedExcludedAudioIpcCallback saved{};
-					saved.coreIndex = core;
-					saved.message = m.message.value();
-					saved.data0 = m.data0.value();
-					saved.data1 = m.data1.value();
-					saved.data2 = m.data2.value();
-					out.push_back(saved);
-				}
-			}
-		}
-	}
-
-	void IPC_RestoreMissingExcludedAudioCallbacks(const std::vector<SavedExcludedAudioIpcCallback>& saved)
-	{
-		if (saved.empty())
-			return;
-		for (const auto& cb : saved)
-		{
-			if (cb.coreIndex >= Espresso::CORE_COUNT)
-				continue;
-			OSMessageQueue* q = gIPCThreadMsgQueue.GetPtr() + cb.coreIndex;
-			if (!q)
-				continue;
-			const uint32_t msgCount = q->msgCount.value();
-			const uint32_t usedCount = q->usedCount.value();
-			const uint32_t firstIndex = q->firstIndex.value();
+			uint32_t usedCount = q->usedCount.value();
+			uint32_t firstIndex = q->firstIndex.value();
 			OSMessage* arr = q->msgArray.GetPtr();
 			if (!arr || msgCount == 0u || usedCount > msgCount)
 				continue;
-			bool alreadyQueued = false;
+
+			std::vector<IpcCallbackMsg> ring(msgCount);
 			for (uint32_t i = 0; i < usedCount; ++i)
 			{
-				const OSMessage& m = arr[(firstIndex + i) % msgCount];
-				if (m.message.value() == cb.message &&
-				    m.data0.value() == cb.data0 &&
-				    m.data1.value() == cb.data1 &&
-				    m.data2.value() == cb.data2)
+				const uint32_t idx = (firstIndex + i) % msgCount;
+				ring[idx] = IpcCallbackMsg{
+					arr[idx].message.value(),
+					arr[idx].data0.value(),
+					arr[idx].data1.value(),
+					arr[idx].data2.value()
+				};
+			}
+
+			std::vector<IpcCallbackMsg> liveForCore;
+			for (const auto& cb : saved)
+			{
+				if (cb.coreIndex == core)
+					liveForCore.push_back(IpcCallbackMsg{ cb.message, cb.data0, cb.data1, cb.data2 });
+			}
+
+			std::vector<IpcCallbackMsg> overflowForCore;
+			const ReconcileAudioQueueResult rec = ReconcileIpcCallbackRingBuffer(
+				ring.data(), msgCount, firstIndex, usedCount,
+				ranges.data(), ranges.size(),
+				liveForCore.data(), liveForCore.size(),
+				overflowForCore);
+
+			if (rec.strippedStaleAudio > 0u || rec.insertedLiveAudio > 0u)
+			{
+				EnsureIpcMsgQueueWritable(q, core);
+				__OSLockScheduler();
+				for (uint32_t i = 0; i < usedCount; ++i)
 				{
-					alreadyQueued = true;
-					break;
+					arr[i].message = ring[i].message;
+					arr[i].data0 = ring[i].data0;
+					arr[i].data1 = ring[i].data1;
+					arr[i].data2 = ring[i].data2;
+				}
+				q->firstIndex = firstIndex;
+				q->usedCount = usedCount;
+				if (usedCount > 0u && !q->threadQueueReceive.isEmpty())
+					q->threadQueueReceive.wakeupSingleThreadWaitQueue(true);
+				if (usedCount < msgCount && !q->threadQueueSend.isEmpty())
+					q->threadQueueSend.wakeupSingleThreadWaitQueue(true);
+				__OSUnlockScheduler();
+			}
+
+			{
+				std::lock_guard lock(s_ipcOverflowMtx);
+				auto& ovQ = s_excludedAudioCallbackOverflow[core];
+				const uint32_t oldSize = static_cast<uint32_t>(ovQ.size());
+				ovQ.clear();
+				for (const auto& m : overflowForCore)
+					ovQ.push_back(m);
+				const uint32_t newSize = static_cast<uint32_t>(ovQ.size());
+				if (newSize != oldSize)
+				{
+					uint32_t total = 0u;
+					for (const auto& cq : s_excludedAudioCallbackOverflow)
+						total += static_cast<uint32_t>(cq.size());
+					s_excludedAudioOverflowCount.store(total, std::memory_order_release);
 				}
 			}
-			if (!alreadyQueued)
+			if (rec.spilledToOverflow > 0u)
 			{
-				EnsureIpcMsgQueueWritable(q, cb.coreIndex);
-				OSMessage msg;
-				msg.message = cb.message;
-				msg.data0 = cb.data0;
-				msg.data1 = cb.data1;
-				msg.data2 = cb.data2;
-				(void)OSSendMessage(q, &msg, 0);
+				cemuLog_log(LogType::Force, "[IPC] Core {} gIPCThreadMsgQueue full during audio reconcile; spilled {} callback(s) to host overflow",
+					core, rec.spilledToOverflow);
 			}
 		}
 	}
@@ -761,6 +925,7 @@ namespace coreinit
 		s_ipcQuiesce.SetShutdown(true);
 		// wait for any coreinit reply delivery already in progress
 		s_ipcQuiesce.WaitForActiveDeliveriesToDrain();
+		ClearExcludedAudioCallbackOverflow();
 		std::unique_lock lock(s_ipcKernelLock);
 		// wait for Open/Close replies; other requests may need Close to cancel them
 		while (s_pendingOpenClose != 0)
@@ -976,6 +1141,7 @@ namespace coreinit
 			std::lock_guard lock(s_ipcTrackedMtx);
 			s_trackedCommands.clear();
 		}
+		ClearExcludedAudioCallbackOverflow();
 		s_ipcQuiesce.Reset();
 		for (uint32 i = 0; i < Espresso::CORE_COUNT; i++)
 		{

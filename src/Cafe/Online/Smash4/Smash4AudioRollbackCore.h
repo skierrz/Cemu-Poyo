@@ -677,17 +677,35 @@ namespace Smash4AudioRollback
 			ScanBgmPlayerSingletonLocked(base, memValid, user, sgen, heapBase, heapEnd);
 		}
 
-		// Fast check used by coreinit_IPC to classify /dev/fsa requests owned by excluded
-		// audio threads (e.g. BnfaThread) or excluded audio RAM (e.g. kNusFsClientVa / FSCmdBlock).
-		bool IsExcludedAudioIpcRequest(uint32_t curThreadVa, uint32_t userParamVa) const noexcept
+		// Copies the active raw excluded audio RAM spans [begin, end) into caller-provided
+		// stack storage with zero heap allocation so coreinit_IPC can strictly validate every
+		// pointer/buffer range (FSClient_t, FSCmdBlock_t, ioMsgQueue, ioctlvVec[1] dest).
+		size_t CopyExcludedRawSpans(std::pair<uint32_t, uint32_t>* outSpans, size_t maxSpans) const noexcept
 		{
-			if (!IsActiveFast())
+			if (!IsActiveFast() || !outSpans || maxSpans == 0u)
+				return 0u;
+			std::lock_guard lk(m_mtx);
+			if (!m_active)
+				return 0u;
+			const size_t n = (m_exclCount < maxSpans) ? m_exclCount : maxSpans;
+			for (size_t i = 0u; i < n; ++i)
+				outSpans[i] = { m_exclBegin[i], m_exclEnd[i] };
+			return n;
+		}
+
+		// Returns true iff [va, va + max(size, 1)) lies strictly inside one excluded audio RAM span.
+		bool IsExcludedAudioRamRange(uint32_t va, uint32_t size) const noexcept
+		{
+			if (!IsActiveFast() || va == 0u)
+				return false;
+			const uint64_t effectiveSize = (size > 0u) ? static_cast<uint64_t>(size) : 1ULL;
+			const uint64_t end64 = static_cast<uint64_t>(va) + effectiveSize;
+			if (end64 > 0x100000000ULL)
 				return false;
 			std::lock_guard lk(m_mtx);
 			if (!m_active)
 				return false;
-			return IsExcludedThreadLocked(curThreadVa) ||
-			       (userParamVa != 0u && InExcludedRamLocked(userParamVa));
+			return InExcludedRamRangeLocked(va, end64);
 		}
 
 		// Records a live BGM SoundHandle's object pointer (safe pre-match, mid-match, and from
@@ -1100,8 +1118,19 @@ namespace Smash4AudioRollback
 						{
 							if (rit->second.objPtr != e.objPtr)
 							{
-								// Transfer previous rescued stream's 1 rescue pin into m_pendingStops so it stops cleanly.
-								m_pendingStops.push_back(PendingStopCmd{ rit->second.objPtr, 0u, false, false, true, false, 0u });
+								// Transfer previous rescued stream's 1 rescue pin into m_pendingStops so it stops cleanly
+								// (or release its pin if a stop already executed on it).
+								const auto oldSmIt = m_stoppedMask.find(rit->second.objPtr);
+								if (oldSmIt != m_stoppedMask.end() && (oldSmIt->second & 1u) != 0u)
+								{
+									ReleasePinRefLocked(base, rit->second.objPtr, true);
+								}
+								else
+								{
+									m_stoppedMask[rit->second.objPtr] |= 1u;
+									m_pendingStops.push_back(PendingStopCmd{ rit->second.objPtr, 0u, false, false, true, false, 0u });
+									++m_stats.bgmStopsExecuted;
+								}
 								AcquirePinRefLocked(base, e.objPtr, true);
 								rit->second = RescuedBgmStream{ e.objPtr, e.supersededObj, e.arg4Hash, e.arg5, e.arg6, e.structBytes };
 								++m_stats.bgmPreserved;
@@ -1249,6 +1278,33 @@ namespace Smash4AudioRollback
 			m_active = false;
 			m_inFrame = false;
 			m_activeAtomic.store(false, std::memory_order_release);
+		}
+
+		// Called by Rollback::RestoreBaseSnapshot() immediately after g_baseRam.Restore()
+		// rewinds ALL guest RAM (including the entire NUSound2 heap) back to CSS BaseSnapshot.
+		// Discards all match & post-match queues and pin refs WITHOUT writing guest RAM refcounts
+		// so CSS DrainPendingStops() / next BeginMatch() never stop an innocent CSS voice or
+		// underflow CSS heap refcounts (0 -> 0xFFFFFFFF at objPtr + 24).
+		void OnBaseSnapshotRestored() noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			m_pendingStops.clear();
+			m_pendingBankUnloads.clear();
+			m_postMatchPendingStops.clear();
+			m_postMatchPendingBankUnloads.clear();
+			m_postMatchSessionGen = 0u;
+			m_postMatchHeapBase = 0u;
+			m_postMatchHeapEnd = 0u;
+			m_postMatchPinRefs.clear();
+			m_postMatchPinSessionGen = 0u;
+			m_postMatchPinHeapBase = 0u;
+			m_postMatchPinHeapEnd = 0u;
+			ClearTrackingLocked(nullptr, nullptr, nullptr, /*releaseGuestPins=*/false);
+			m_active = false;
+			m_inFrame = false;
+			m_matchEndConfirmed = false;
+			m_activeAtomic.store(false, std::memory_order_release);
+			m_hasPostMatchPendingAtomic.store(false, std::memory_order_release);
 		}
 
 		// Drains post-match deferred BGM stops after EndMatch() once guest execution resumes,
@@ -1711,7 +1767,8 @@ namespace Smash4AudioRollback
 					const BgmStreamEntry& cand = vec[i];
 					if (!cand.matched && cand.bgmStreamVa == bgmStreamVa && cand.arg4Hash == h4 &&
 					    cand.arg5 == arg5 && cand.arg6 == arg6 && InHeapLocked(cand.objPtr) &&
-					    ReadBe32(base, cand.objPtr + V304::kNusObjRefCountOff) > 0u)
+					    ReadBe32(base, cand.objPtr + V304::kNusObjRefCountOff) > 0u &&
+					    !HasExecutedStopLocked(cand.objPtr))
 					{
 						bestMapIt = it;
 						bestIdx = i;
@@ -1727,10 +1784,22 @@ namespace Smash4AudioRollback
 				if (auto rit = m_rescuedBgmStreams.find(bgmStreamVa); rit != m_rescuedBgmStreams.end())
 				{
 					const RescuedBgmStream& r = rit->second;
-					if (r.arg4Hash == h4 && r.arg5 == arg5 && r.arg6 == arg6 &&
-					    InHeapLocked(r.objPtr) &&
-					    ReadBe32(base, r.objPtr + V304::kNusObjRefCountOff) > 0u)
+					const bool heapAlive = InHeapLocked(r.objPtr) &&
+					                       ReadBe32(base, r.objPtr + V304::kNusObjRefCountOff) > 0u;
+					const bool alreadyStopped = HasExecutedStopLocked(r.objPtr);
+					if (!heapAlive || alreadyStopped)
 					{
+						// Rescued stream was already stopped/freed in NUSound2: never re-attach guest
+						// to silence; drop the dead rescued entry and release its rescue pin cleanly.
+						const uint32_t deadObj = r.objPtr;
+						m_rescuedBgmStreams.erase(rit);
+						CancelDeferredBgmStopsForObjLocked(base, deadObj, /*onlyPause=*/false);
+						ReleasePinRefLocked(base, deadObj, true);
+						return false;
+					}
+					if (r.arg4Hash == h4 && r.arg5 == arg5 && r.arg6 == arg6)
+					{
+						CancelDeferredBgmStopsForObjLocked(base, r.objPtr, /*onlyPause=*/false);
 						outMatchedObj = r.objPtr;
 						outStructBytes = r.structBytes;
 						// Transfer the rescued stream's 1 pin directly into m_history[m_curFrame].
@@ -1757,6 +1826,7 @@ namespace Smash4AudioRollback
 
 			const int32_t matchedFrame = bestMapIt->first;
 			BgmStreamEntry e = bestMapIt->second[bestIdx];
+			CancelDeferredBgmStopsForObjLocked(base, e.objPtr, /*onlyPause=*/false);
 			e.matched = true;
 			if (matchedFrame != m_curFrame)
 			{
@@ -2143,6 +2213,27 @@ namespace Smash4AudioRollback
 				}
 			}
 
+			// Scrub matching BGM bank entries from m_bgmStreamHistory so a subsequent ConfirmFrame
+			// or OnBgmStreamPlayBegin can never rescue/re-pin an already-unloaded stream object
+			// (pin ownership belongs to m_history and was already transferred into outToStop above).
+			for (auto bit = m_bgmStreamHistory.begin(); bit != m_bgmStreamHistory.end();)
+			{
+				auto& vec = bit->second;
+				size_t keep = 0u;
+				for (size_t i = 0u; i < vec.size(); ++i)
+				{
+					if (matchesUnloadingBank(vec[i].objPtr))
+						flushedObjs.push_back(vec[i].objPtr);
+					else
+						vec[keep++] = vec[i];
+				}
+				vec.resize(keep);
+				if (vec.empty())
+					bit = m_bgmStreamHistory.erase(bit);
+				else
+					++bit;
+			}
+
 			for (auto dit = m_deferredBgmStops.begin(); dit != m_deferredBgmStops.end();)
 			{
 				auto& vec = dit->second;
@@ -2393,15 +2484,15 @@ namespace Smash4AudioRollback
 			}
 		}
 
-		void ScanBgmStreamHandleLocked(const uint8_t* base, MemValidFn memValid, void* user,
+		bool ScanBgmStreamHandleLocked(const uint8_t* base, MemValidFn memValid, void* user,
 		                               uint32_t bgmStreamVa, uint32_t sgen,
 		                               uint32_t heapBase, uint32_t heapEnd) noexcept
 		{
 			if (!base || bgmStreamVa == 0u)
-				return;
+				return false;
 			const uint64_t handle64 = static_cast<uint64_t>(bgmStreamVa) + V304::kAppBgmStreamHandleOff;
 			if (handle64 > UINT32_MAX || !CheckMem(memValid, user, static_cast<uint32_t>(handle64), 12u))
-				return;
+				return false;
 			const uint32_t hVa = static_cast<uint32_t>(handle64);
 			const uint32_t obj = ReadBe32(base, hVa + 0u);
 			const uint32_t hgen = ReadBe32(base, hVa + 4u);
@@ -2410,7 +2501,9 @@ namespace Smash4AudioRollback
 			    AddrInHeapRange(obj, heapBase, heapEnd))
 			{
 				RecordBgmObjLocked(base, obj, heapBase, heapEnd);
+				return true;
 			}
+			return false;
 		}
 
 		void ScanBgmPlayerSingletonLocked(const uint8_t* base, MemValidFn memValid, void* user,
@@ -2419,7 +2512,7 @@ namespace Smash4AudioRollback
 			if (!base)
 				return;
 			if (m_observedBgmStreamVa != 0u)
-				ScanBgmStreamHandleLocked(base, memValid, user, m_observedBgmStreamVa, sgen, heapBase, heapEnd);
+				(void)ScanBgmStreamHandleLocked(base, memValid, user, m_observedBgmStreamVa, sgen, heapBase, heapEnd);
 			if (!CheckMem(memValid, user, V304::kAppBgmPlayerHolderPtrVa, 4u))
 				return;
 			const uint32_t holderVa = ReadBe32(base, V304::kAppBgmPlayerHolderPtrVa);
@@ -2430,8 +2523,8 @@ namespace Smash4AudioRollback
 			if (bgmPlayerVa == 0u || stream64 > UINT32_MAX)
 				return;
 			const uint32_t streamVa = static_cast<uint32_t>(stream64);
-			m_observedBgmStreamVa = streamVa;
-			ScanBgmStreamHandleLocked(base, memValid, user, streamVa, sgen, heapBase, heapEnd);
+			if (ScanBgmStreamHandleLocked(base, memValid, user, streamVa, sgen, heapBase, heapEnd))
+				m_observedBgmStreamVa = streamVa;
 		}
 
 		bool IsKnownBgmBankLocked(uint32_t bankObj) const noexcept
@@ -2527,12 +2620,37 @@ namespace Smash4AudioRollback
 
 		bool InExcludedRamLocked(uint32_t addr) const noexcept
 		{
+			return InExcludedRamRangeLocked(addr, static_cast<uint64_t>(addr) + 1ULL);
+		}
+
+		bool InExcludedRamRangeLocked(uint32_t addr, uint64_t end64) const noexcept
+		{
 			for (size_t i = 0; i < m_exclCount; ++i)
 			{
-				if (addr >= m_exclBegin[i] && addr < m_exclEnd[i])
+				if (static_cast<uint64_t>(addr) >= static_cast<uint64_t>(m_exclBegin[i]) &&
+				    end64 <= static_cast<uint64_t>(m_exclEnd[i]))
 					return true;
 			}
 			return false;
+		}
+
+		// Returns true iff a Stop (bit 0) or KeyOff (bit 1) has already been executed on guest
+		// for obj (i.e. set in m_stoppedMask and no longer waiting unexecuted in m_pendingStops).
+		bool HasExecutedStopLocked(uint32_t obj) const noexcept
+		{
+			const auto smIt = m_stoppedMask.find(obj);
+			if (smIt == m_stoppedMask.end())
+				return false;
+			const uint8_t masked = static_cast<uint8_t>(smIt->second & 3u);
+			if (masked == 0u)
+				return false;
+			uint8_t pendingStopBits = 0u;
+			for (const PendingStopCmd& cmd : m_pendingStops)
+			{
+				if (cmd.objPtr == obj && !cmd.isPause)
+					pendingStopBits |= (cmd.isKeyOff ? 2u : 1u);
+			}
+			return (masked & static_cast<uint8_t>(~pendingStopBits)) != 0u;
 		}
 
 		bool IsExcludedThreadLocked(uint32_t threadVa) const noexcept
@@ -2737,7 +2855,8 @@ namespace Smash4AudioRollback
 				return;
 			}
 			m_postMatchPinRefs.erase(it);
-			if (genOk && base && AddrInHeapRange(obj, heapBase, heapEnd))
+			if (genOk && base && AddrInHeapRange(obj, heapBase, heapEnd) &&
+			    ReadBe32(base, obj + V304::kNusObjRefCountOff) > 0u)
 				AtomicAddRefLocked(base, obj, -1);
 			++m_stats.pinsReleased;
 			m_stats.pinsActive = m_pinRefs.size() + m_postMatchPinRefs.size();
@@ -2754,7 +2873,8 @@ namespace Smash4AudioRollback
 					ReadBe32(base, V304::kNusSessionGenVa) == m_postMatchPinSessionGen;
 				for (const auto& [obj, cnt] : m_postMatchPinRefs)
 				{
-					if (cnt > 0u && genOk && AddrInHeapRange(obj, m_postMatchPinHeapBase, m_postMatchPinHeapEnd))
+					if (cnt > 0u && genOk && AddrInHeapRange(obj, m_postMatchPinHeapBase, m_postMatchPinHeapEnd) &&
+					    ReadBe32(base, obj + V304::kNusObjRefCountOff) > 0u)
 						AtomicAddRefLocked(base, obj, -1);
 					++m_stats.pinsReleased;
 				}

@@ -590,6 +590,14 @@ namespace Smash4AudioRollback
 		Smash4Online::Detail::EmitVulkanShaderMatchSummaryOnce();
 	}
 
+	void OnBaseSnapshotRestored() noexcept
+	{
+		g_core.OnBaseSnapshotRestored();
+		g_bgmDepth.Clear();
+		g_internalDepth.Clear();
+		g_bankUnloadDepth.Clear();
+	}
+
 	bool GetLastMatchTelemetry(AudioMatchTelemetry& out) noexcept
 	{
 		std::lock_guard lk(g_lastTelemetryMtx);
@@ -670,8 +678,8 @@ namespace Smash4AudioRollback
 		g_core.CollectExcludedThreads(threadGuestVasOut);
 	}
 
-	bool IsExcludedAudioIpcRequest(uint32_t curThreadVa, uint32_t userParamVa) noexcept
+	size_t CopyExcludedRawSpans(std::pair<uint32_t, uint32_t>* outSpans, size_t maxSpans) noexcept
 	{
-		return g_core.IsExcludedAudioIpcRequest(curThreadVa, userParamVa);
+		return g_core.CopyExcludedRawSpans(outSpans, maxSpans);
 	}
 } // namespace Smash4AudioRollback

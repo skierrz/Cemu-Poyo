@@ -23,6 +23,7 @@ namespace Smash4AudioRollback
 	// Match lifecycle (invoked by Rollback.cpp via OnlinePlugin).
 	void OnMatchBegin(bool isGameplayMode, bool isFullRamVerify, uint32_t axIstThreadVa) noexcept;
 	void OnMatchEnd() noexcept;
+	void OnBaseSnapshotRestored() noexcept;
 	void OnBeforeRestore(int32_t targetFrame) noexcept;
 	void OnFrameBegin(int32_t frame, bool isResim) noexcept;
 	void OnFrameEnd(int32_t frame, bool isResim) noexcept;
@@ -47,5 +48,5 @@ namespace Smash4AudioRollback
 	void CollectExcludedRam(std::vector<std::pair<uint32_t, uint32_t>>& pageExcludedOut,
 	                        std::vector<std::pair<uint32_t, uint32_t>>& subPagePreservedOut);
 	void CollectExcludedThreads(std::vector<uint32_t>& threadGuestVasOut);
-	bool IsExcludedAudioIpcRequest(uint32_t curThreadVa, uint32_t userParamVa) noexcept;
+	size_t CopyExcludedRawSpans(std::pair<uint32_t, uint32_t>* outSpans, size_t maxSpans) noexcept;
 } // namespace Smash4AudioRollback

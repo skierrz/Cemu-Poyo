@@ -148,6 +148,7 @@ namespace OnlinePlugin
 		virtual bool IsRollbackFreeAudioActive() const { return false; }
 		virtual void OnRollbackMatchBegin(bool /*isGameplayMode*/, bool /*isFullRamVerify*/, uint32_t /*axIstThreadVa*/) {}
 		virtual void OnRollbackMatchEnd() {}
+		virtual void OnRollbackBaseSnapshotRestored() {}
 		virtual void OnBeforeRollbackRestore(int32_t /*targetFrame*/) {}
 		virtual void OnRollbackFrameBegin(int32_t /*frame*/, bool /*isResim*/) {}
 		virtual void OnRollbackFrameEnd(int32_t /*frame*/, bool /*isResim*/) {}
@@ -155,7 +156,7 @@ namespace OnlinePlugin
 		virtual void CollectRollbackExcludedAudioRam(std::vector<std::pair<uint32_t, uint32_t>>& /*pageExcludedOut*/,
 		                                             std::vector<std::pair<uint32_t, uint32_t>>& /*subPagePreservedOut*/) const {}
 		virtual void CollectRollbackExcludedAudioThreads(std::vector<uint32_t>& /*threadGuestVasOut*/) const {}
-		virtual bool IsExcludedAudioIpcRequest(uint32_t /*curThreadVa*/, uint32_t /*userParamVa*/) const { return false; }
+		virtual size_t CopyRollbackExcludedAudioRawSpans(std::pair<uint32_t, uint32_t>* /*outSpans*/, size_t /*maxSpans*/) const { return 0u; }
 
 		// Harness IPC dispatch
 		virtual HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,
@@ -238,6 +239,7 @@ namespace OnlinePlugin
 	bool IsRollbackFreeAudioActive();
 	void OnRollbackMatchBegin(bool isGameplayMode, bool isFullRamVerify, uint32_t axIstThreadVa);
 	void OnRollbackMatchEnd();
+	void OnRollbackBaseSnapshotRestored();
 	void OnBeforeRollbackRestore(int32_t targetFrame);
 	void OnRollbackFrameBegin(int32_t frame, bool isResim);
 	void OnRollbackFrameEnd(int32_t frame, bool isResim);
@@ -245,7 +247,7 @@ namespace OnlinePlugin
 	void CollectRollbackExcludedAudioRam(std::vector<std::pair<uint32_t, uint32_t>>& pageExcludedOut,
 	                                     std::vector<std::pair<uint32_t, uint32_t>>& subPagePreservedOut);
 	void CollectRollbackExcludedAudioThreads(std::vector<uint32_t>& threadGuestVasOut);
-	bool IsExcludedAudioIpcRequest(uint32_t curThreadVa, uint32_t userParamVa);
+	size_t CopyRollbackExcludedAudioRawSpans(std::pair<uint32_t, uint32_t>* outSpans, size_t maxSpans);
 
 	HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,
 	                                   picojson::object& res, std::string& errOut);

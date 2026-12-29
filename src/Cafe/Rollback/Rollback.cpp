@@ -1771,14 +1771,15 @@ namespace Rollback
 
 			// Quiesce any in-flight host IOSU async IPC and advance snapshot epoch so late
 			// pre-restore replies cannot write into rewound guest RAM or trip IPCDriver asserts.
-			// When rollback-free audio is active, preserve excluded audio FS reads (BnfaThread /
-			// kNusFsClientVa) across mid-match rollbacks so >50ms disk/OneDrive spikes never drop
-			// BGM stream replies and stall BnfaThread.
+			// When rollback-free audio is active and only verified excluded-audio /dev/fsa reads
+			// remain in flight, extend the clean drain wait up to 250ms so disk/OneDrive spikes
+			// finish completely (inFlight == 0) BEFORE g_cow.Restore() begins.
 			const bool preserveAudio = OnlinePlugin::IsRollbackFreeAudioActive();
 			const auto ipcQuiesce = coreinit::IPC_QuiesceForSnapshot(
 				std::chrono::milliseconds(50),
 				/*advanceEpoch=*/true,
-				/*preserveExcludedAudio=*/preserveAudio);
+				/*preserveExcludedAudio=*/preserveAudio,
+				std::chrono::milliseconds(250));
 			if (!ipcQuiesce.quiesced)
 			{
 				cemuLog_log(LogType::Force, "[Rollback] Warning: RestoreToFrame IPC quiesce timed out after {:.2f} ms (inFlight={}, audioFs={}, deliveries={}, epoch={})",
@@ -1807,16 +1808,12 @@ namespace Rollback
 			std::vector<SavedByteSpan> savedSubPages;
 			std::vector<SavedAudioThread> savedAudioThreads;
 			std::vector<coreinit::SavedExcludedAudioIpcCallback> savedAudioIpcCallbacks;
-			std::optional<coreinit::IPC_ScopedRamSnapshotBarrier> ipcRestoreBarrier;
 			// Always notify the active online plugin BEFORE g_cow.Restore() regardless of
 			// preserveAudio, so speculative-KO match-end gates rewind cleanly even when
 			// rollback-free audio is off (CEMU_ROLLBACK_FREE_AUDIO=0 / full-RAM verify).
 			OnlinePlugin::OnBeforeRollbackRestore(static_cast<int32_t>(targetSimFrame));
 			if (preserveAudio)
 			{
-				// Hold surviving excluded-audio IOSU reply deliveries off guest RAM while
-				// snapshotting/restoring excluded audio sub-pages, threads, and IPC callbacks.
-				ipcRestoreBarrier.emplace(std::chrono::milliseconds(50));
 				audioLayout = CollectActiveAudioExclusionLayout();
 				coreinit::IPC_CollectPendingExcludedAudioCallbacks(audioLayout.ram.allExcludedRam, savedAudioIpcCallbacks);
 				savedSubPages.reserve(audioLayout.ram.subPagePreserved.size());
@@ -1916,10 +1913,9 @@ namespace Rollback
 					tDst->activeThreadChain = restoredActiveChains[i];
 				}
 				coreinit::Rollback_RelinkExcludedThreadsToRunQueues(savedThreadVas, savedCoreMasks);
-				coreinit::IPC_RestoreMissingExcludedAudioCallbacks(savedAudioIpcCallbacks);
+				coreinit::IPC_ReconcileExcludedAudioCallbacks(audioLayout.ram.allExcludedRam, savedAudioIpcCallbacks);
 			}
 			coreinit::Rollback_RebuildCoreRunQueueCounts();
-			ipcRestoreBarrier.reset();
 
 			// Defer snapshot slot teardown off the restore critical path (drained on next TrimHistory).
 			while (g_history.size() > targetIdx + 1)
@@ -2684,6 +2680,9 @@ namespace Rollback
 		size_t zeroedPages = 0;
 		if (!g_baseRam.Restore(memory_base, &restoredPages, &zeroedPages))
 			return false;
+		// Guest RAM (including the entire NUSound2 heap) just rewound back to CSS BaseSnapshot:
+		// discard all Match-N post-match stop queues & pins without touching CSS heap refcounts.
+		OnlinePlugin::OnRollbackBaseSnapshotRestored();
 
 		// Invalidate Latte GPU texture, buffer, and index caches on the Latte GPU thread
 		// right after rewinding bulk MEM2 pages (e.g. exiting PracticeScene waiting room back
