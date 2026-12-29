@@ -15,6 +15,8 @@
 #include "util/containers/robin_hood.h"
 
 #include <atomic>
+#include <memory>
+#include <mutex>
 
 struct VkSupportedFormatInfo_t
 {
@@ -140,11 +142,14 @@ namespace WindowSystem
 	struct WindowHandleInfo;
 };
 
+class VulkanPipelineLibraryCache;
+
 class VulkanRenderer : public Renderer
 {
 	friend class LatteQueryObjectVk;
 	friend class LatteTextureReadbackInfoVk;
 	friend class PipelineCompiler;
+	friend class VulkanPipelineLibraryCache;
 
 	using VSync = SwapchainInfoVk::VSync;
 
@@ -511,7 +516,15 @@ private:
 			bool vertex_attribute_divisor = false; // VK_KHR_vertex_attribute_divisor (with supportsNonZeroFirstInstance, vertexAttributeInstanceRateDivisor and maxVertexAttribDivisor >= 0xFFFF)
 			bool attachment_feedback_loop_layout = false; // VK_EXT_attachment_feedback_loop_layout
 			bool attachment_feedback_loop_dynamic_state = false; // VK_EXT_attachment_feedback_loop_dynamic_state (this is forced to false if VK_EXT_attachment_feedback_loop_layout is not supported)
+			bool pipeline_library = false; // VK_KHR_pipeline_library
+			bool graphics_pipeline_library = false; // VK_EXT_graphics_pipeline_library (requires pipeline_library + feature + fastLinking unless disabled via CEMU_VK_GPL=0)
 		}deviceExtensions;
+
+		struct
+		{
+			bool fastLinking{ false };
+			bool independentInterpolationDecoration{ false };
+		}graphicsPipelineLibrary;
 
 		struct
 		{
@@ -649,6 +662,9 @@ private:
 	std::shared_mutex m_pipeline_cache_save_mutex;
 	std::thread m_pipeline_cache_save_thread;
 	VkPipelineCache m_pipeline_cache{ nullptr };
+	mutable std::mutex m_gplCacheMutex;
+	std::shared_ptr<VulkanPipelineLibraryCache> m_gplCache;
+	void ShutdownPipelineLibraryCache();
 	VKRBackbufferBlit::PipelineCache<VkPipeline> m_backbufferBlitPipelineCache;
 	VKRBackbufferBlit::DescriptorCache<VKRObjectDescriptorSet*> m_backbufferBlitDescriptorSetCache;
 	void releaseBackbufferBlitDescriptorSet(VKRObjectDescriptorSet* vkObjDS);
@@ -1007,6 +1023,12 @@ public:
 	bool IsDebugMarkersEnabled() const { return m_featureControl.usingDebugMarkerTool; }
 	bool IsTracingToolEnabled() const { return m_featureControl.usingTracingTool; }
 	bool UseAttachmentFeedbackLoop() const { return m_featureControl.deviceExtensions.attachment_feedback_loop_dynamic_state; }
+	bool IsGraphicsPipelineLibraryEnabled() const { return m_featureControl.deviceExtensions.graphics_pipeline_library; }
+	std::shared_ptr<VulkanPipelineLibraryCache> AcquirePipelineLibraryCache() const
+	{
+		std::lock_guard lock(m_gplCacheMutex);
+		return m_gplCache;
+	}
 
 private:
 

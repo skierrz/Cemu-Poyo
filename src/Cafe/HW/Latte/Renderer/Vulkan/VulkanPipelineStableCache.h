@@ -1,6 +1,10 @@
 #pragma once
 #include "util/helpers/fspinlock.h"
 
+#include <mutex>
+#include <thread>
+#include <vector>
+
 struct VulkanPipelineHash
 {
 	VulkanPipelineHash() = default;
@@ -61,6 +65,8 @@ private:
 	class FileCache* s_cache;
 
 	std::atomic_uint32_t m_numCompilationThreads{ 0 };
+	std::mutex m_compilationThreadsMutex;
+	std::vector<std::thread> m_compilationThreads;
 	ConcurrentQueue<std::vector<uint8>> m_compilationQueue;
 	std::atomic_uint32_t m_compilationCount;
 };

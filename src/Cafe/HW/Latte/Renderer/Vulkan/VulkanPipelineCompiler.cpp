@@ -4,6 +4,9 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineStableCache.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanShaderObs.h"
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include "Cafe/HW/Latte/Core/LatteShader.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #include "Cafe/OS/libs/gx2/GX2.h"
@@ -241,7 +244,7 @@ bool PipelineCompiler::ConsumesBlendConstants(VkBlendFactor blendFactor)
 	return false;
 }
 
-void PipelineCompiler::CreateDescriptorSetLayout(VulkanRenderer* vkRenderer, LatteDecompilerShader* shader, VkDescriptorSetLayout& layout, PipelineInfo* vkrPipelineInfo)
+void PipelineCompiler::CreateDescriptorSetLayout(VulkanRenderer* vkRenderer, LatteDecompilerShader* shader, VkDescriptorSetLayout& layout, PipelineInfo* vkrPipelineInfo, VulkanGpl::DescriptorSetLayoutKey* outDslKey)
 {
 	// create vertex shader descriptor set
 	std::vector<VkDescriptorSetLayoutBinding> descriptorSetLayoutBindings;
@@ -327,6 +330,16 @@ void PipelineCompiler::CreateDescriptorSetLayout(VulkanRenderer* vkRenderer, Lat
 		vkrPipelineInfo->dynamicOffsetInfo.hasUniformVar[stageIndex] = true;
 	if (shader->resourceMapping.hasUniformBuffers())
 		vkrPipelineInfo->dynamicOffsetInfo.hasUniformBuffers[stageIndex] = true;
+
+	if (outDslKey)
+	{
+		outDslKey->bindings.clear();
+		outDslKey->bindings.reserve(descriptorSetLayoutBindings.size());
+		for (const auto& b : descriptorSetLayoutBindings)
+		{
+			outDslKey->bindings.push_back({ b.binding, b.descriptorType, b.descriptorCount, b.stageFlags });
+		}
+	}
 
 	VkDescriptorSetLayoutCreateInfo layoutInfo = {};
 	layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
@@ -700,7 +713,8 @@ void PipelineCompiler::InitDescriptorSetLayouts(VulkanRenderer* vkRenderer, Pipe
 	if (vertexShader)
 	{
 		cemu_assert_debug(descriptorSetLayoutCount == 0);
-		CreateDescriptorSetLayout(vkRenderer, vertexShader, descriptorSetLayout[descriptorSetLayoutCount], vkrPipelineInfo);
+		CreateDescriptorSetLayout(vkRenderer, vertexShader, descriptorSetLayout[descriptorSetLayoutCount], vkrPipelineInfo, &m_vertexDslKey);
+		m_hasVertexDsl = true;
 		vkObjPipeline->m_vertexDSL = descriptorSetLayout[descriptorSetLayoutCount];
 		descriptorSetLayoutCount++;
 	}
@@ -708,7 +722,8 @@ void PipelineCompiler::InitDescriptorSetLayouts(VulkanRenderer* vkRenderer, Pipe
 	if (pixelShader)
 	{
 		cemu_assert_debug(descriptorSetLayoutCount == 1);
-		CreateDescriptorSetLayout(vkRenderer, pixelShader, descriptorSetLayout[descriptorSetLayoutCount], vkrPipelineInfo);
+		CreateDescriptorSetLayout(vkRenderer, pixelShader, descriptorSetLayout[descriptorSetLayoutCount], vkrPipelineInfo, &m_pixelDslKey);
+		m_hasPixelDsl = true;
 		vkObjPipeline->m_pixelDSL = descriptorSetLayout[descriptorSetLayoutCount];
 		descriptorSetLayoutCount++;
 	}
@@ -727,7 +742,8 @@ void PipelineCompiler::InitDescriptorSetLayouts(VulkanRenderer* vkRenderer, Pipe
 	if (geometryShader)
 	{
 		cemu_assert_debug(descriptorSetLayoutCount == 2);
-		CreateDescriptorSetLayout(vkRenderer, geometryShader, descriptorSetLayout[descriptorSetLayoutCount], vkrPipelineInfo);
+		CreateDescriptorSetLayout(vkRenderer, geometryShader, descriptorSetLayout[descriptorSetLayoutCount], vkrPipelineInfo, &m_geometryDslKey);
+		m_hasGeometryDsl = true;
 		vkObjPipeline->m_geometryDSL = descriptorSetLayout[descriptorSetLayoutCount];
 		descriptorSetLayoutCount++;
 	}
@@ -881,14 +897,29 @@ bool PipelineCompiler::InitFromCurrentGPUState(PipelineInfo* pipelineInfo, const
 	InitViewportState();
 	bool usesDepthBias = false;
 	InitRasterizerState(latteRegister, vkRenderer, isPrimitiveRect, usesDepthBias);
+	m_usesDepthBias = usesDepthBias;
 	bool usesBlendConstants = false;
 	InitBlendState(latteRegister, pipelineInfo, usesBlendConstants, renderPassObj);
+	m_usesBlendConstants = usesBlendConstants;
 	InitDescriptorSetLayouts(vkRenderer, pipelineInfo, pipelineInfo->vertexShader, pipelineInfo->pixelShader, pipelineInfo->geometryShader);
+
+	m_preRastRobust = false;
+	if (pipelineInfo->vertexShader)
+		m_preRastRobust |= pipelineInfo->vertexShader->hasStreamoutBufferWrite ||
+			(pipelineInfo->vertexShader->uniformMode == LATTE_DECOMPILER_UNIFORM_MODE_FULL_CBANK);
+	if (pipelineInfo->geometryShader)
+		m_preRastRobust |= pipelineInfo->geometryShader->hasStreamoutBufferWrite ||
+			(pipelineInfo->geometryShader->uniformMode == LATTE_DECOMPILER_UNIFORM_MODE_FULL_CBANK);
+	m_fragRobust = false;
+	if (pipelineInfo->pixelShader)
+		m_fragRobust |= (pipelineInfo->pixelShader->uniformMode == LATTE_DECOMPILER_UNIFORM_MODE_FULL_CBANK);
 
 	// ##########################################################################################################################################
 
 	VkPipelineLayoutCreateInfo pipelineLayoutInfo{};
 	pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	if (vkRenderer->IsGraphicsPipelineLibraryEnabled())
+		pipelineLayoutInfo.flags = VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT;
 	pipelineLayoutInfo.setLayoutCount = descriptorSetLayoutCount;
 	pipelineLayoutInfo.pSetLayouts = descriptorSetLayout;
 	pipelineLayoutInfo.pPushConstantRanges = nullptr;
@@ -952,6 +983,11 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 		if (!InitShaderStages(vkRenderer, m_vkVertexShader, m_vkPixelShader, m_vkGeometryShader))
 			return true; // invalid shaders, cannot compile
 	}
+
+	bool handledByGpl = false;
+	const bool gplResult = TryCompileWithGpl(forceCompile, isRenderThread, showInOverlay, handledByGpl);
+	if (handledByGpl)
+		return gplResult;
 
 	VkGraphicsPipelineCreateInfo pipelineInfo{};
 	pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -1119,8 +1155,451 @@ bool PipelineCompiler::CalcRobustBufferAccessRequirement(LatteDecompilerShader* 
 }
 
 static std::vector<std::thread> s_compileThreads;
-static std::atomic_bool s_compileThreadsShutdownSignal{};
-static ConcurrentQueue<PipelineCompiler*> s_pipelineCompileRequests;
+static std::atomic_bool s_compileThreadsShutdownSignal{ false };
+static std::mutex s_compileQueueMutex;
+static std::condition_variable s_compileQueueCv;
+static std::deque<PipelineCompiler*> s_highPrioCompileRequests;
+static std::deque<PipelineCompiler*> s_ltoCompileRequests;
+
+bool PipelineCompiler::TryCompileWithGpl(bool forceCompile, bool isRenderThread, bool showInOverlay, bool& handledByGpl)
+{
+	handledByGpl = false;
+	m_needsBackgroundLto = false;
+
+	VulkanRenderer* vkRenderer = VulkanRenderer::GetInstance();
+	auto gplCache = vkRenderer->AcquirePipelineLibraryCache();
+	if (!vkRenderer->IsGraphicsPipelineLibraryEnabled() || !gplCache || gplCache->IsShuttingDown())
+		return false;
+
+	const bool rasterizerDiscard = (rasterizer.rasterizerDiscardEnable == VK_TRUE);
+	VulkanGpl::PipelineEligibilityInput elig{};
+	elig.gplEnabled = true;
+	elig.independentInterpolationDecoration = gplCache->HasIndependentInterpolationDecoration();
+	elig.hasVertexShader = (m_vkVertexShader != nullptr);
+	elig.hasPixelShader = (m_vkPixelShader != nullptr);
+	elig.hasGeometryShader = (m_vkGeometryShader != nullptr);
+	elig.hasRectEmulationGS = (m_rectEmulationGS != nullptr);
+	elig.rasterizerDiscardEnable = rasterizerDiscard;
+
+	if (!VulkanGpl::IsPipelineEligible(elig))
+	{
+		gplCache->RecordMonolithicFallback();
+		return false;
+	}
+
+	if (shaderStages.empty())
+		return false;
+
+	std::array<VkPipelineShaderStageCreateInfo, 2> preRastStages{};
+	uint32_t preRastStageCount = 0;
+	const VkPipelineShaderStageCreateInfo* fragStage = nullptr;
+	for (const auto& st : shaderStages)
+	{
+		if (st.stage == VK_SHADER_STAGE_VERTEX_BIT || st.stage == VK_SHADER_STAGE_GEOMETRY_BIT)
+		{
+			if (preRastStageCount < 2u)
+				preRastStages[preRastStageCount++] = st;
+		}
+		else if (st.stage == VK_SHADER_STAGE_FRAGMENT_BIT)
+		{
+			fragStage = &st;
+		}
+	}
+	if (preRastStageCount == 0 || (!rasterizerDiscard && fragStage == nullptr))
+	{
+		gplCache->RecordMonolithicFallback();
+		return false;
+	}
+
+	VulkanGpl::RenderPassKey rpKey{};
+	for (size_t i = 0; i < 8; ++i)
+		rpKey.colorFormats[i] = m_renderPassObj->GetColorFormat(i);
+	rpKey.depthFormat = m_renderPassObj->GetDepthFormat();
+	rpKey.colorAttachmentCount = static_cast<uint32_t>(std::max<sint32>(0, m_renderPassObj->m_colorAttachmentCount));
+	rpKey.useAttachmentFeedbackLoop = vkRenderer->UseAttachmentFeedbackLoop();
+
+	auto canonicalRp = gplCache->GetOrCreateRenderPass(rpKey);
+	if (!canonicalRp)
+	{
+		gplCache->RecordMonolithicFallback();
+		return false;
+	}
+
+	if (m_hasGeometryDsl != (m_vkGeometryShader != nullptr))
+	{
+		gplCache->RecordMonolithicFallback();
+		return false;
+	}
+
+	const auto preRastLayoutPlan = VulkanGpl::PlanPreRastPipelineLayout(
+		rasterizerDiscard,
+		m_hasPixelDsl,
+		m_hasGeometryDsl);
+	if (rasterizerDiscard &&
+		preRastLayoutPlan.setLayoutCount != static_cast<uint32_t>(descriptorSetLayoutCount))
+	{
+		gplCache->RecordMonolithicFallback();
+		return false;
+	}
+
+	std::array<std::shared_ptr<GplDescriptorSetLayoutHandle>, 3> preRastDsls{};
+	for (uint32_t slot = 0; slot < preRastLayoutPlan.setLayoutCount; ++slot)
+	{
+		switch (preRastLayoutPlan.slots[slot])
+		{
+		case VulkanGpl::PreRastDslSlotKind::NullHandle:
+			preRastDsls[slot] = nullptr;
+			break;
+		case VulkanGpl::PreRastDslSlotKind::Vertex:
+			preRastDsls[slot] = m_hasVertexDsl
+				? gplCache->GetOrCreateDescriptorSetLayout(m_vertexDslKey)
+				: nullptr;
+			if (!preRastDsls[slot])
+			{
+				gplCache->RecordMonolithicFallback();
+				return false;
+			}
+			break;
+		case VulkanGpl::PreRastDslSlotKind::Pixel:
+			preRastDsls[slot] = m_hasPixelDsl
+				? gplCache->GetOrCreateDescriptorSetLayout(m_pixelDslKey)
+				: nullptr;
+			if (!preRastDsls[slot])
+			{
+				gplCache->RecordMonolithicFallback();
+				return false;
+			}
+			break;
+		case VulkanGpl::PreRastDslSlotKind::EmptyPlaceholder:
+			preRastDsls[slot] = gplCache->GetOrCreateDescriptorSetLayout(VulkanGpl::DescriptorSetLayoutKey{});
+			if (!preRastDsls[slot])
+			{
+				gplCache->RecordMonolithicFallback();
+				return false;
+			}
+			break;
+		case VulkanGpl::PreRastDslSlotKind::Geometry:
+			preRastDsls[slot] = m_hasGeometryDsl
+				? gplCache->GetOrCreateDescriptorSetLayout(m_geometryDslKey)
+				: nullptr;
+			if (!preRastDsls[slot])
+			{
+				gplCache->RecordMonolithicFallback();
+				return false;
+			}
+			break;
+		}
+	}
+	auto preRastLayout = gplCache->GetOrCreatePipelineLayout(
+		VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT,
+		preRastLayoutPlan.setLayoutCount,
+		preRastDsls);
+	if (!preRastLayout)
+	{
+		gplCache->RecordMonolithicFallback();
+		return false;
+	}
+
+	std::shared_ptr<GplPipelineLayoutHandle> fragLayout{};
+	if (!rasterizerDiscard)
+	{
+		auto psDsl = m_hasPixelDsl ? gplCache->GetOrCreateDescriptorSetLayout(m_pixelDslKey) : nullptr;
+		if (!psDsl)
+		{
+			gplCache->RecordMonolithicFallback();
+			return false;
+		}
+		std::array<std::shared_ptr<GplDescriptorSetLayoutHandle>, 3> fragDsls{};
+		fragDsls[1] = psDsl;
+		fragLayout = gplCache->GetOrCreatePipelineLayout(
+			VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT, 2, fragDsls);
+		if (!fragLayout)
+		{
+			gplCache->RecordMonolithicFallback();
+			return false;
+		}
+	}
+
+	VkPipelineDepthStencilStateCreateInfo canonicalDepthStencil = depthStencilState;
+	if (canonicalDepthStencil.stencilTestEnable == VK_FALSE)
+	{
+		canonicalDepthStencil.front = {};
+		canonicalDepthStencil.back = {};
+	}
+
+	const VkPipelineRasterizationDepthClipStateCreateInfoEXT* depthClipPtr =
+		vkRenderer->m_featureControl.deviceExtensions.depth_clip_enable ? &rasterizerExt : nullptr;
+	const VkPipelineVertexInputDivisorStateCreateInfoKHR* divisorPtr =
+		!m_vertexInputBindingDivisors.empty() ? &m_vertexInputDivisorState : nullptr;
+
+	const bool useRobustPreRast = vkRenderer->m_featureControl.deviceExtensions.pipeline_robustness && m_preRastRobust;
+	const bool useRobustFrag = vkRenderer->m_featureControl.deviceExtensions.pipeline_robustness && m_fragRobust;
+	const bool useDynamicAttachmentFeedbackLoop = vkRenderer->UseAttachmentFeedbackLoop();
+
+	const auto viKey = VulkanGpl::VertexInputKey::FromVulkan(vertexInputInfo, inputAssembly, divisorPtr);
+	const auto preRastKey = VulkanGpl::PreRasterizationKey::FromVulkan(
+		m_vkVertexShader->GetGplShaderId(),
+		m_vkGeometryShader ? m_vkGeometryShader->GetGplShaderId() : 0ull,
+		preRastLayout->id,
+		rpKey,
+		0u,
+		viewportState,
+		rasterizer,
+		depthClipPtr,
+		m_usesDepthBias,
+		useDynamicAttachmentFeedbackLoop,
+		useRobustPreRast);
+
+	const auto compileStart = showInOverlay ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+	const bool probeShaderLibsOnly = !forceCompile;
+
+	// Acquire shader libraries first so async-eligible draws fail fast without
+	// blocking the render thread when a brand-new shader is not cached yet.
+	auto preRastRes = gplCache->GetOrCreatePreRasterizationLibrary(
+		preRastKey,
+		preRastStages.data(),
+		preRastStageCount,
+		viewportState,
+		rasterizer,
+		preRastLayout,
+		canonicalRp,
+		m_usesDepthBias,
+		useDynamicAttachmentFeedbackLoop,
+		useRobustPreRast,
+		probeShaderLibsOnly,
+		vkRenderer);
+	if (preRastRes.vkResult == VK_ERROR_PIPELINE_COMPILE_REQUIRED_EXT)
+	{
+		handledByGpl = true;
+		return false;
+	}
+	if (preRastRes.vkResult != VK_SUCCESS || !preRastRes.handle)
+	{
+		cemuLog_log(LogType::Force, "Vulkan-GPL: Pre-rasterization library creation failed ({}); falling back to monolithic pipeline", static_cast<sint32>(preRastRes.vkResult));
+		gplCache->RecordMonolithicFallback();
+		return false;
+	}
+
+	VulkanPipelineLibraryCache::AcquisitionResult fragRes{};
+	if (!rasterizerDiscard)
+	{
+		const auto fragKey = VulkanGpl::FragmentShaderKey::FromVulkan(
+			m_vkPixelShader->GetGplShaderId(),
+			fragLayout->id,
+			rpKey,
+			0u,
+			canonicalDepthStencil,
+			multisampling,
+			useDynamicAttachmentFeedbackLoop,
+			useRobustFrag);
+
+		fragRes = gplCache->GetOrCreateFragmentShaderLibrary(
+			fragKey,
+			*fragStage,
+			canonicalDepthStencil,
+			multisampling,
+			fragLayout,
+			canonicalRp,
+			useDynamicAttachmentFeedbackLoop,
+			useRobustFrag,
+			probeShaderLibsOnly,
+			vkRenderer);
+		if (fragRes.vkResult == VK_ERROR_PIPELINE_COMPILE_REQUIRED_EXT)
+		{
+			handledByGpl = true;
+			return false;
+		}
+		if (fragRes.vkResult != VK_SUCCESS || !fragRes.handle)
+		{
+			cemuLog_log(LogType::Force, "Vulkan-GPL: Fragment shader library creation failed ({}); falling back to monolithic pipeline", static_cast<sint32>(fragRes.vkResult));
+			gplCache->RecordMonolithicFallback();
+			return false;
+		}
+	}
+
+	auto viRes = gplCache->GetOrCreateVertexInputLibrary(
+		viKey, vertexInputInfo, inputAssembly, false, vkRenderer);
+	if (viRes.vkResult != VK_SUCCESS || !viRes.handle)
+	{
+		cemuLog_log(LogType::Force, "Vulkan-GPL: Vertex input library creation failed ({}); falling back to monolithic pipeline", static_cast<sint32>(viRes.vkResult));
+		gplCache->RecordMonolithicFallback();
+		return false;
+	}
+
+	VulkanPipelineLibraryCache::AcquisitionResult fragOutRes{};
+	if (!rasterizerDiscard)
+	{
+		const auto fragOutKey = VulkanGpl::FragmentOutputKey::FromVulkan(
+			rpKey,
+			0u,
+			colorBlending,
+			multisampling,
+			m_usesBlendConstants,
+			useDynamicAttachmentFeedbackLoop);
+
+		fragOutRes = gplCache->GetOrCreateFragmentOutputLibrary(
+			fragOutKey,
+			colorBlending,
+			multisampling,
+			canonicalRp,
+			m_usesBlendConstants,
+			useDynamicAttachmentFeedbackLoop,
+			false,
+			vkRenderer);
+		if (fragOutRes.vkResult != VK_SUCCESS || !fragOutRes.handle)
+		{
+			cemuLog_log(LogType::Force, "Vulkan-GPL: Fragment output library creation failed ({}); falling back to monolithic pipeline", static_cast<sint32>(fragOutRes.vkResult));
+			gplCache->RecordMonolithicFallback();
+			return false;
+		}
+	}
+
+	std::array<std::shared_ptr<GplLibraryHandle>, 4> libs{};
+	uint32_t libCount = 0;
+	libs[libCount++] = std::move(viRes.handle);
+	libs[libCount++] = std::move(preRastRes.handle);
+	if (!rasterizerDiscard)
+	{
+		libs[libCount++] = std::move(fragRes.handle);
+		libs[libCount++] = std::move(fragOutRes.handle);
+	}
+
+	// Startup transferable cache preload (showInOverlay == false):
+	// Libraries are now warmed in VulkanPipelineLibraryCache; link directly with LTO
+	// to warm the driver VkPipelineCache without spawning background LTO tasks.
+	if (!showInOverlay)
+	{
+		VkPipeline ltoPipeline = VK_NULL_HANDLE;
+		VkResult ltoRes = gplCache->LinkLibraries(
+			libs.data(), libCount, m_pipelineLayout, canonicalRp->renderPass, 0u,
+			true, false, nullptr, vkRenderer, ltoPipeline);
+		if (ltoRes != VK_SUCCESS || ltoPipeline == VK_NULL_HANDLE)
+		{
+			gplCache->RecordMonolithicFallback();
+			return false;
+		}
+		m_vkrObjPipeline->SetPipeline(ltoPipeline);
+		vkRenderer->m_pipeline_cache_semaphore.notify();
+		gplCache->RecordLtoCompiled();
+		handledByGpl = true;
+		return true;
+	}
+
+	// Check if the driver pipeline cache already holds the LTO-optimized pipeline.
+	if (vkRenderer->m_featureControl.deviceExtensions.pipeline_creation_cache_control)
+	{
+		VkPipeline cachedLtoPipeline = VK_NULL_HANDLE;
+		VkResult probeRes = gplCache->LinkLibraries(
+			libs.data(), libCount, m_pipelineLayout, canonicalRp->renderPass, 0u,
+			true, true, nullptr, vkRenderer, cachedLtoPipeline);
+		if (probeRes == VK_SUCCESS && cachedLtoPipeline != VK_NULL_HANDLE)
+		{
+			m_vkrObjPipeline->SetPipeline(cachedLtoPipeline);
+			gplCache->RecordLtoCacheHit();
+			VulkanShaderObs::RecordPipelineCacheHit();
+			handledByGpl = true;
+			return true;
+		}
+	}
+
+	// Fast-link without LTO so the draw proceeds immediately with minimal latency.
+	VkPipelineCreationFeedbackCreateInfoEXT feedbackCreateInfo{};
+	VkPipelineCreationFeedbackEXT creationFeedback{};
+	VkPipelineCreationFeedbackCreateInfoEXT* feedbackPtr = nullptr;
+	if (vkRenderer->m_featureControl.deviceExtensions.pipeline_feedback)
+	{
+		creationFeedback.flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT;
+		feedbackCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO_EXT;
+		feedbackCreateInfo.pPipelineCreationFeedback = &creationFeedback;
+		feedbackCreateInfo.pipelineStageCreationFeedbackCount = 0;
+		feedbackCreateInfo.pPipelineStageCreationFeedbacks = nullptr;
+		feedbackPtr = &feedbackCreateInfo;
+	}
+
+	VkPipeline fastLinkedPipeline = VK_NULL_HANDLE;
+	VkResult linkRes = gplCache->LinkLibraries(
+		libs.data(), libCount, m_pipelineLayout, canonicalRp->renderPass, 0u,
+		false, false, feedbackPtr, vkRenderer, fastLinkedPipeline);
+	if (linkRes != VK_SUCCESS || fastLinkedPipeline == VK_NULL_HANDLE)
+	{
+		cemuLog_log(LogType::Force, "Vulkan-GPL: Fast-link failed ({}); falling back to monolithic pipeline", static_cast<sint32>(linkRes));
+		gplCache->RecordMonolithicFallback();
+		return false;
+	}
+
+	m_vkrObjPipeline->SetPipeline(fastLinkedPipeline);
+	vkRenderer->m_pipeline_cache_semaphore.notify();
+	gplCache->RecordFastLink();
+
+	m_gplLibraries = std::move(libs);
+	m_gplLibraryCount = libCount;
+	m_gplRenderPass = std::move(canonicalRp);
+
+	// Schedule LTO optimization on the low-priority queue for both render-thread
+	// and worker-thread fast-links so high-priority async fast-links never starve
+	// behind synchronous inline LTO work.
+	m_needsBackgroundLto = true;
+
+	const bool allPartsCached = viRes.cacheHit && preRastRes.cacheHit &&
+		(rasterizerDiscard || (fragRes.cacheHit && fragOutRes.cacheHit));
+	const bool feedbackValid = feedbackPtr &&
+		HAS_FLAG(creationFeedback.flags, VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT);
+	const bool feedbackHit = feedbackValid &&
+		HAS_FLAG(creationFeedback.flags, VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT_EXT);
+
+	if (!feedbackHit)
+	{
+		if (isRenderThread && feedbackValid)
+			g_compiling_pipelines_syncTimeSum += creationFeedback.duration;
+		else if (!isRenderThread)
+			g_compiling_pipelines_async++;
+		g_compiling_pipelines++;
+	}
+
+	const uint64_t elapsedUs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+		std::chrono::steady_clock::now() - compileStart).count());
+	if (allPartsCached && feedbackHit)
+		VulkanShaderObs::RecordPipelineCacheHit();
+	else
+		VulkanShaderObs::RecordPipelineCacheMiss(isRenderThread, elapsedUs);
+
+	handledByGpl = true;
+	return true;
+}
+
+void PipelineCompiler::CompileLtoOptimization()
+{
+	if (m_gplLibraryCount == 0 || !m_gplRenderPass || !m_vkrObjPipeline)
+		return;
+	if (s_compileThreadsShutdownSignal.load(std::memory_order_acquire))
+		return;
+	if (m_vkrObjPipeline->IsOrphaned())
+		return;
+
+	VulkanRenderer* vkRenderer = VulkanRenderer::GetInstance();
+	auto gplCache = vkRenderer->AcquirePipelineLibraryCache();
+	if (!gplCache || gplCache->IsShuttingDown())
+		return;
+
+	VkPipeline ltoPipeline = VK_NULL_HANDLE;
+	VkResult res = gplCache->LinkLibraries(
+		m_gplLibraries.data(),
+		m_gplLibraryCount,
+		m_pipelineLayout,
+		m_gplRenderPass->renderPass,
+		0u,
+		true,
+		false,
+		nullptr,
+		vkRenderer,
+		ltoPipeline);
+	if (res == VK_SUCCESS && ltoPipeline != VK_NULL_HANDLE)
+	{
+		m_vkrObjPipeline->SubmitLtoPipeline(ltoPipeline);
+		vkRenderer->m_pipeline_cache_semaphore.notify();
+		gplCache->RecordLtoCompiled();
+	}
+}
 
 static void compilePipeline_thread(sint32 threadIndex)
 {
@@ -1131,22 +1610,65 @@ static void compilePipeline_thread(sint32 threadIndex)
 	if(threadIndex != 0)
 		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 #endif
-	while (!s_compileThreadsShutdownSignal)
+	while (true)
 	{
-		PipelineCompiler* request = s_pipelineCompileRequests.pop();
+		PipelineCompiler* request = nullptr;
+		bool isLtoJob = false;
+		{
+			std::unique_lock lock(s_compileQueueMutex);
+			s_compileQueueCv.wait(lock, []() {
+				return s_compileThreadsShutdownSignal.load(std::memory_order_acquire) ||
+					!s_highPrioCompileRequests.empty() ||
+					!s_ltoCompileRequests.empty();
+			});
+			if (s_compileThreadsShutdownSignal.load(std::memory_order_acquire))
+				break;
+			if (!s_highPrioCompileRequests.empty())
+			{
+				request = s_highPrioCompileRequests.front();
+				s_highPrioCompileRequests.pop_front();
+				isLtoJob = false;
+			}
+			else if (!s_ltoCompileRequests.empty())
+			{
+				request = s_ltoCompileRequests.front();
+				s_ltoCompileRequests.pop_front();
+				isLtoJob = true;
+			}
+		}
 		if (!request)
 			continue;
-		request->Compile(true, false, true);
-		if (request->m_vkrObjPipeline)
-			request->m_vkrObjPipeline->SetAsyncCompilePending(false);
-		delete request;
+		if (isLtoJob)
+		{
+			request->CompileLtoOptimization();
+			delete request;
+		}
+		else
+		{
+			request->Compile(true, false, true);
+			if (request->m_vkrObjPipeline)
+				request->m_vkrObjPipeline->SetAsyncCompilePending(false);
+			if (request->NeedsBackgroundLto())
+			{
+				// Re-queue onto the lower-priority LTO queue so all pending high-priority
+				// async fast-links drain before heavy LTO work executes.
+				PipelineCompiler::CompileThreadPool_QueueLtoOptimization(request);
+			}
+			else
+			{
+				delete request;
+			}
+		}
 	}
 }
 
 void PipelineCompiler::CompileThreadPool_Start()
 {
 	cemu_assert_debug(s_compileThreads.empty());
-	s_compileThreadsShutdownSignal = false;
+	{
+		std::lock_guard lock(s_compileQueueMutex);
+		s_compileThreadsShutdownSignal.store(false, std::memory_order_release);
+	}
 	uint32 numCompileThreads;
 
 	uint32 cpuCoreCount = GetPhysicalCoreCount();
@@ -1165,27 +1687,63 @@ void PipelineCompiler::CompileThreadPool_Start()
 
 void PipelineCompiler::CompileThreadPool_Stop()
 {
-	s_compileThreadsShutdownSignal = true;
 	{
-		// push one empty workload for each thread
-		// this way we can make sure that each waiting thread is woken up to see the shutdown signal
-		for (auto& thread : s_compileThreads)
-			s_pipelineCompileRequests.push(nullptr);
+		std::lock_guard lock(s_compileQueueMutex);
+		s_compileThreadsShutdownSignal.store(true, std::memory_order_release);
 	}
+	s_compileQueueCv.notify_all();
 	for (auto& thread : s_compileThreads)
-		thread.join();
-	while (!s_pipelineCompileRequests.empty())
 	{
-		PipelineCompiler* pipelineCompiler = s_pipelineCompileRequests.pop();
-		if (pipelineCompiler)
-			delete pipelineCompiler;
+		if (thread.joinable())
+			thread.join();
 	}
 	s_compileThreads.clear();
+
+	std::deque<PipelineCompiler*> drainedHigh;
+	std::deque<PipelineCompiler*> drainedLto;
+	{
+		std::lock_guard lock(s_compileQueueMutex);
+		drainedHigh.swap(s_highPrioCompileRequests);
+		drainedLto.swap(s_ltoCompileRequests);
+	}
+	for (PipelineCompiler* p : drainedHigh)
+		delete p;
+	for (PipelineCompiler* p : drainedLto)
+		delete p;
 }
 
 void PipelineCompiler::CompileThreadPool_QueueCompilation(PipelineCompiler* v)
 {
-	if (v && v->m_vkrObjPipeline)
-		v->m_vkrObjPipeline->SetAsyncCompilePending(true);
-	s_pipelineCompileRequests.push(v);
+	if (!v)
+		return;
+	{
+		std::lock_guard lock(s_compileQueueMutex);
+		if (s_compileThreadsShutdownSignal.load(std::memory_order_acquire) || s_compileThreads.empty())
+		{
+			delete v;
+			return;
+		}
+		if (v->m_vkrObjPipeline)
+			v->m_vkrObjPipeline->SetAsyncCompilePending(true);
+		s_highPrioCompileRequests.push_back(v);
+	}
+	s_compileQueueCv.notify_one();
+}
+
+void PipelineCompiler::CompileThreadPool_QueueLtoOptimization(PipelineCompiler* v)
+{
+	if (!v)
+		return;
+	{
+		std::lock_guard lock(s_compileQueueMutex);
+		if (s_compileThreadsShutdownSignal.load(std::memory_order_acquire) ||
+			s_compileThreads.empty() ||
+			s_ltoCompileRequests.size() >= VulkanGpl::kDefaultMaxPendingLtoJobs)
+		{
+			delete v;
+			return;
+		}
+		s_ltoCompileRequests.push_back(v);
+	}
+	s_compileQueueCv.notify_one();
 }

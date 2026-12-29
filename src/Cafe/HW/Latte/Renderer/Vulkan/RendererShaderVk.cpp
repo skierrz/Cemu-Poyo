@@ -201,6 +201,8 @@ private:
 RendererShaderVk::RendererShaderVk(ShaderType type, uint64 baseHash, uint64 auxHash, bool isGameShader, bool isGfxPackShader, const std::string& glslCode)
 	: RendererShader(type, baseHash, auxHash, isGameShader, isGfxPackShader), m_glslCode(glslCode)
 {
+	static std::atomic<uint64_t> s_nextGplShaderId{ 1 };
+	m_gplShaderId = s_nextGplShaderId.fetch_add(1, std::memory_order_relaxed);
 	// start async compilation
 	ShaderVkThreadPool.s_compilationQueueMutex.lock();
 	m_compilationState.setValue(COMPILATION_STATE::QUEUED);

@@ -31,6 +31,8 @@ VulkanPipelineStableCache& VulkanPipelineStableCache::GetInstance()
 
 uint32 VulkanPipelineStableCache::BeginLoading(uint64 cacheTitleId)
 {
+	EndLoading();
+
 	std::error_code ec;
 	fs::create_directories(ActiveSettings::GetCachePath("shaderCache/transferable"), ec);
 	const auto pathCacheFile = ActiveSettings::GetCachePath("shaderCache/transferable/{:016x}_vkpipeline.bin", cacheTitleId);
@@ -47,14 +49,18 @@ uint32 VulkanPipelineStableCache::BeginLoading(uint64 cacheTitleId)
 
 	// get core count
 	uint32 cpuCoreCount = GetPhysicalCoreCount();
-	m_numCompilationThreads = std::clamp(cpuCoreCount, 1u, 8u);
+	uint32 threadCount = std::clamp(cpuCoreCount, 1u, 8u);
 	if (VulkanRenderer::GetInstance()->GetDisableMultithreadedCompilation())
-		m_numCompilationThreads = 1;
+		threadCount = 1;
 
-	for (uint32 i = 0; i < m_numCompilationThreads; i++)
 	{
-		std::thread compileThread(&VulkanPipelineStableCache::CompilerThread, this);
-		compileThread.detach();
+		std::lock_guard lock(m_compilationThreadsMutex);
+		m_numCompilationThreads.store(threadCount, std::memory_order_release);
+		m_compilationThreads.reserve(threadCount);
+		for (uint32 i = 0; i < threadCount; i++)
+		{
+			m_compilationThreads.emplace_back(&VulkanPipelineStableCache::CompilerThread, this);
+		}
 	}
 
 	// open cache file or create it
@@ -63,6 +69,7 @@ uint32 VulkanPipelineStableCache::BeginLoading(uint64 cacheTitleId)
 	if (!s_cache)
 	{
 		cemuLog_log(LogType::Force, "Failed to open or create Vulkan pipeline cache file: {}", _pathToUtf8(pathCacheFile));
+		EndLoading();
 		return 0;
 	}
 	else
@@ -107,18 +114,33 @@ bool VulkanPipelineStableCache::UpdateLoading(uint32& pipelinesLoadedTotal, uint
 
 void VulkanPipelineStableCache::EndLoading()
 {
-	// shut down compilation threads
-	uint32 threadCount = m_numCompilationThreads;
-	m_numCompilationThreads = 0; // signal thread shutdown
-	for (uint32 i = 0; i < threadCount; i++)
+	// shut down and join compilation threads cleanly so no preload worker outlives renderer teardown
+	std::vector<std::thread> threadsToJoin;
 	{
-		m_compilationQueue.push({}); // push empty workload for every thread. Threads then will shutdown after checking for m_numCompilationThreads == 0
+		std::lock_guard lock(m_compilationThreadsMutex);
+		m_numCompilationThreads.store(0, std::memory_order_release);
+		threadsToJoin.swap(m_compilationThreads);
 	}
+	if (threadsToJoin.empty())
+		return;
+
+	m_compilationQueue.clear();
+	for (size_t i = 0; i < threadsToJoin.size(); i++)
+	{
+		m_compilationQueue.push({}); // wake every blocked worker so it observes m_numCompilationThreads == 0 and exits
+	}
+	for (auto& thread : threadsToJoin)
+	{
+		if (thread.joinable() && thread.get_id() != std::this_thread::get_id())
+			thread.join();
+	}
+	m_compilationQueue.clear();
 	// keep cache file open for writing of new pipelines
 }
 
 void VulkanPipelineStableCache::Close()
 {
+    EndLoading();
     if(s_cache)
     {
         delete s_cache;
@@ -409,10 +431,10 @@ bool VulkanPipelineStableCache::DeserializePipeline(MemStreamReader& memReader, 
 int VulkanPipelineStableCache::CompilerThread()
 {
 	SetThreadName("plCacheCompiler");
-	while (m_numCompilationThreads != 0)
+	while (m_numCompilationThreads.load(std::memory_order_acquire) != 0)
 	{
 		std::vector<uint8> pipelineData = m_compilationQueue.pop();
-		if(pipelineData.empty())
+		if (pipelineData.empty() || m_numCompilationThreads.load(std::memory_order_acquire) == 0)
 			continue;
 		LoadPipelineFromCache(pipelineData);
 		++g_vkCacheState.pipelinesLoaded;

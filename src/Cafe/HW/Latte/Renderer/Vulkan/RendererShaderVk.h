@@ -32,6 +32,7 @@ public:
 	static void Shutdown();
 
 	VkShaderModule& GetShaderModule() { return m_shader_module; }
+	uint64_t GetGplShaderId() const noexcept { return m_gplShaderId; }
 
 	static inline FSpinlock s_dependencyLock;
 
@@ -59,6 +60,7 @@ private:
 	void FinishCompilation();
 
 	VkShaderModule m_shader_module = nullptr;
+	uint64_t m_gplShaderId = 0;
 
 	StateSemaphore<COMPILATION_STATE> m_compilationState{ COMPILATION_STATE::NONE };
 
