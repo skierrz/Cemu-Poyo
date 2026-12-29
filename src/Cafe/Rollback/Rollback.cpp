@@ -18,6 +18,7 @@
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/HW/Latte/Core/LatteAsyncCommands.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanShaderObs.h"
 void LatteRenderTarget_ResetLastTvFrame();
 #include "Cafe/HW/MMU/MMU.h"
 #include "Cafe/IOSU/fsa/iosu_fsa.h"
@@ -1119,6 +1120,14 @@ namespace Rollback
 #if defined(ENABLE_4GLORY_PLUGIN)
 		smash4_online::ReplayCursor g_replayCursor;
 #endif
+		// Zero-alloc per-match CPU/wall/resim perf telemetry (mutated on g_idleLoopFiber[0],
+		// snapshotted once on match end under g_matchPerfMtx for thread-safe post-match read).
+		std::mutex g_matchPerfMtx;
+		MatchPerfAccumulator g_matchPerf{};
+		MatchPerfTelemetry g_lastMatchPerf{};
+		std::atomic<bool> g_matchPerfArmed{ false };
+		std::atomic<bool> g_hasLastMatchPerf{ false };
+		std::atomic<bool> g_parallelCore2AudioActive{ false };
 
 		// Self-test / fuzzer state machine (CEMU_ROLLBACK_TEST=1 or CEMU_ROLLBACK_FUZZ=1)
 		enum class TestPhase : uint8_t
@@ -2791,9 +2800,19 @@ namespace Rollback
 			}
 			g_gameplayLocalMatch = false;
 			g_sessionRunning.store(true, std::memory_order_release);
+			VulkanShaderObs::SetInMatchCombatWindow(false);
+			{
+				std::lock_guard lk(g_matchPerfMtx);
+				g_matchPerf.ArmForMatch(g_parallelCore2AudioActive.load(std::memory_order_acquire));
+				g_lastMatchPerf = MatchPerfTelemetry{};
+				g_hasLastMatchPerf.store(false, std::memory_order_release);
+				g_matchPerfArmed.store(true, std::memory_order_release);
+			}
 		}
 		else
 		{
+			ResetMatchPerfTelemetry();
+			VulkanShaderObs::SetInMatchCombatWindow(false);
 			bool isReplay = false;
 			{
 				std::lock_guard lk(g_replayPlayMtx);
@@ -2927,6 +2946,8 @@ namespace Rollback
 		g_replayCtrlCv.notify_all();
 		g_replayKeyframes.Shutdown();
 		LatteAsyncCommands_requestResetLastTvFrame();
+		VulkanShaderObs::SetInMatchCombatWindow(false);
+		(void)SnapshotAndResetMatchPerfTelemetry();
 		OnlinePlugin::OnRollbackMatchEnd();
 		if (g_net.IsConnected() || g_net.Stats().framesSimulated > 0)
 			g_net.LogSummary();
@@ -2982,6 +3003,47 @@ namespace Rollback
 		if (simAtomic > m.simFrame)
 			m.simFrame = simAtomic;
 		return m;
+	}
+
+	void ResetMatchPerfTelemetry() noexcept
+	{
+		std::lock_guard lk(g_matchPerfMtx);
+		g_matchPerfArmed.store(false, std::memory_order_release);
+		g_matchPerf.Reset();
+		g_lastMatchPerf = MatchPerfTelemetry{};
+		g_hasLastMatchPerf.store(false, std::memory_order_release);
+	}
+
+	MatchPerfTelemetry SnapshotAndResetMatchPerfTelemetry() noexcept
+	{
+		std::lock_guard lk(g_matchPerfMtx);
+		if (!g_matchPerfArmed.exchange(false, std::memory_order_acq_rel))
+			return g_lastMatchPerf;
+		g_matchPerf.CancelPendingFrameAndBurst();
+		const MatchPerfTelemetry snap = g_matchPerf.Snapshot();
+		g_matchPerf.Reset();
+		g_lastMatchPerf = snap;
+		g_hasLastMatchPerf.store(true, std::memory_order_release);
+		return snap;
+	}
+
+	bool GetLastMatchPerfTelemetry(MatchPerfTelemetry& out) noexcept
+	{
+		std::lock_guard lk(g_matchPerfMtx);
+		if (!g_hasLastMatchPerf.load(std::memory_order_acquire))
+			return false;
+		out = g_lastMatchPerf;
+		return true;
+	}
+
+	bool IsParallelCore2AudioActive() noexcept
+	{
+		return g_parallelCore2AudioActive.load(std::memory_order_acquire);
+	}
+
+	void SetParallelCore2AudioActive(bool active) noexcept
+	{
+		g_parallelCore2AudioActive.store(active, std::memory_order_release);
 	}
 
 	void SetReplayPlayback(bool active, uint8_t portsMask, uint8_t gcSlotMask,
@@ -3535,6 +3597,8 @@ namespace Rollback
 
 	void HandleBoundary(int32_t& coreIndex)
 	{
+		const uint64_t boundaryEnterNs = g_matchPerfArmed.load(std::memory_order_relaxed) ? NowNs() : 0ull;
+
 		struct FrameStartResetGuard
 		{
 			~FrameStartResetGuard()
@@ -3544,6 +3608,12 @@ namespace Rollback
 				g_resimAxFallbackLoggedThisFrame = false;
 				if (!g_resimulating.load(std::memory_order_relaxed))
 					g_lastAllowedAxCycle = vc;
+				if (g_matchPerfArmed.load(std::memory_order_relaxed) &&
+				    g_sessionRunning.load(std::memory_order_relaxed) &&
+				    g_net.IsConnected() && g_hasActiveNetOp)
+				{
+					g_matchPerf.MarkGuestFrameStart(NowNs());
+				}
 			}
 		} frameStartResetGuard;
 
@@ -4219,15 +4289,23 @@ namespace Rollback
 
 		if (g_net.IsConnected())
 		{
+			const bool perfArmedNow = g_matchPerfArmed.load(std::memory_order_relaxed);
+			const bool completedWasResim = g_resimulating.load(std::memory_order_relaxed);
+			const uint64_t presentedWallNs = (perfArmedNow && !completedWasResim) ? NowNs() : 0ull;
+			uint64_t completedCowSaveNs = 0ull;
+
 			auto saveFrameSlotImpl = [&](int32_t frame, uint32_t* checksumOut, int32_t explicitReplayFrame) {
 				const uint64_t fKey = static_cast<uint64_t>(static_cast<int64_t>(frame));
 				g_simFrame = fKey;
 				if (g_history.empty() || g_history.back().simFrame != fKey)
 				{
+					const uint64_t tCow0 = (perfArmedNow && explicitReplayFrame >= 0) ? NowNs() : 0ull;
 					FrameSnapshot snap = TakeSnapshotSlot();
 					CaptureSnapshot(snap, coreIndex, true);
 					g_history.push_back(std::move(snap));
 					TrimHistory();
+					if (tCow0 != 0ull)
+						completedCowSaveNs += (NowNs() - tCow0);
 				}
 				const bool gameplayRollback = OnlinePlugin::IsGameplayRollbackEnabled();
 				const uint64_t rh = gameplayRollback ? 0ULL : g_cow.GetRamXorHash();
@@ -4301,6 +4379,13 @@ namespace Rollback
 				saveFrameSlotImpl(g_activeNetOp.saveFrame, g_activeNetOp.checksumOut, g_activeNetOp.frame);
 			}
 
+			if (perfArmedNow && g_hasActiveNetOp)
+			{
+				const bool burstContinuing = (g_netOpCursor + 1 < g_netOps.size());
+				g_matchPerf.OnNetFrameCompleted(
+					boundaryEnterNs, completedCowSaveNs, completedWasResim, burstContinuing, presentedWallNs);
+			}
+
 			// Continue executing remaining ops in the current GekkoNet/WiiuNet rollback burst, if any.
 			if (g_netOpCursor + 1 < g_netOps.size())
 			{
@@ -4309,6 +4394,8 @@ namespace Rollback
 				g_activeNetOp = g_netOps[g_netOpCursor];
 				g_simFrame = static_cast<uint64_t>(g_activeNetOp.frame);
 				g_simFrameAtomic.store(g_simFrame, std::memory_order_release);
+				VulkanShaderObs::SetInMatchCombatWindow(VulkanShaderObs::ComputeInMatchCombatWindow(
+					true, true, g_simFrame, OnlinePlugin::ShouldForceSyncPipelineCompile()));
 				// Respect g_activeNetOp.rollingBack so stalled or pre-paid resim-only bursts
 				// never flip g_resimulating=false on the final resimulated frame.
 				const bool stillResim = g_activeNetOp.rollingBack || (g_netOpCursor + 1 < g_netOps.size());
@@ -4370,7 +4457,11 @@ namespace Rollback
 			bool didLoad = false;
 			auto onLoad = [&](int32_t frame) -> bool {
 				didLoad = true;
-				return RestoreToFrame(static_cast<uint64_t>(static_cast<int64_t>(frame)), coreIndex, true);
+				const uint64_t tLoad0 = perfArmedNow ? NowNs() : 0ull;
+				const bool ok = RestoreToFrame(static_cast<uint64_t>(static_cast<int64_t>(frame)), coreIndex, true);
+				if (ok && tLoad0 != 0ull)
+					g_matchPerf.RecordRollbackRestore(NowNs() - tLoad0);
+				return ok;
 			};
 
 			// W1.3: Flush armed PacedSleepLead pre-paid rollback BEFORE sampling live input so
@@ -4395,6 +4486,8 @@ namespace Rollback
 				g_hasActiveNetOp = true;
 				g_simFrame = static_cast<uint64_t>(g_activeNetOp.frame);
 				g_simFrameAtomic.store(g_simFrame, std::memory_order_release);
+				VulkanShaderObs::SetInMatchCombatWindow(VulkanShaderObs::ComputeInMatchCombatWindow(
+					true, true, g_simFrame, OnlinePlugin::ShouldForceSyncPipelineCompile()));
 				const bool isResim = g_activeNetOp.rollingBack || (g_netOps.size() > 1);
 				uint32_t resimOpsInBatch = 0u;
 				for (size_t i = 0; i < g_netOps.size(); ++i)
@@ -4424,6 +4517,7 @@ namespace Rollback
 			}
 			else if (g_net.HasPeerDisconnected())
 			{
+				VulkanShaderObs::SetInMatchCombatWindow(false);
 				g_hasActiveNetOp = false;
 				g_activeNetRollbackDepth = 0u;
 				g_netOps.clear();

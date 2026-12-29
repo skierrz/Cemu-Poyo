@@ -129,6 +129,7 @@ add_library(CemuCafe
   Rollback/RollbackHarnessServer.h
   Rollback/RollbackNet.cpp
   Rollback/RollbackNet.h
+  Rollback/RollbackPerfTelemetry.h
   Rollback/SubframeInputHistory.h
   Online/OnlinePlugin.cpp
   Online/OnlinePlugin.h

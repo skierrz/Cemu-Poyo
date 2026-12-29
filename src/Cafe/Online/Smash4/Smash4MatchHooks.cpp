@@ -262,13 +262,14 @@ namespace Smash4Online::Detail
 			return;
 		const VulkanShaderObsStats vkObs = VulkanRenderer_SnapshotAndResetMatchStats();
 		cemuLog_log(LogType::Force,
-			"[VulkanShader] Match summary: runtimeShaders={} pipelinesHit={} pipelinesMiss={} pipelinesAsync={} asyncDrawSkips={} syncStalls={} syncTotalUs={} maxCompileUs={}",
+			"[VulkanShader] Match summary: runtimeShaders={} pipelinesHit={} pipelinesMiss={} pipelinesAsync={} asyncDrawSkips={} syncStalls={} syncStallsInMatch={} syncTotalUs={} maxCompileUs={}",
 			vkObs.runtimeShadersCompiled,
 			vkObs.pipelinesCacheHit,
 			vkObs.pipelinesCacheMiss,
 			vkObs.pipelinesAsyncCompiled,
 			vkObs.asyncDrawSkips,
 			vkObs.syncCompileStalls,
+			vkObs.syncCompileStallsInMatch,
 			vkObs.syncCompileTotalUs,
 			vkObs.maxCompileUs);
 	}
@@ -1418,6 +1419,7 @@ namespace Smash4Online::Detail
 		if (g_state.load(std::memory_order_relaxed) == State::LaunchingMatch)
 		{
 			VulkanRenderer_ResetMatchStats();
+			Rollback::ResetMatchPerfTelemetry();
 			g_vulkanShaderMatchObsArmed.store(true, std::memory_order_release);
 			bool deferToUnpaused = false;
 			bool pauseAllowed = false;

@@ -2814,6 +2814,125 @@ namespace ForGloryOnline::CoreBackend
 		return clean + ":g" + std::to_string(gn);
 	}
 
+	std::string SanitizeMatchTelemetryHardwareLabel(std::string_view raw, size_t maxLen)
+	{
+		std::string out;
+		out.reserve(std::min<size_t>(raw.size(), maxLen));
+		bool prevSpace = true;
+		for (char c : raw)
+		{
+			const unsigned char u = static_cast<unsigned char>(c);
+			if (u == ' ' || u == '\t' || u == '\r' || u == '\n')
+			{
+				if (!prevSpace && out.size() < maxLen)
+				{
+					out.push_back(' ');
+					prevSpace = true;
+				}
+				continue;
+			}
+			if (u < 0x20u || u > 0x7Eu)
+				continue;
+			if (out.size() >= maxLen)
+				break;
+			out.push_back(c);
+			prevSpace = false;
+		}
+		while (!out.empty() && out.back() == ' ')
+			out.pop_back();
+		return out;
+	}
+
+	std::string SanitizeMatchTelemetryPerfMode(std::string_view raw, size_t maxLen)
+	{
+		std::string out;
+		out.reserve(std::min<size_t>(raw.size(), maxLen));
+		for (char c : raw)
+		{
+			const unsigned char u = static_cast<unsigned char>(c);
+			char lower = c;
+			if (u >= 'A' && u <= 'Z')
+				lower = static_cast<char>(u + ('a' - 'A'));
+			const unsigned char lu = static_cast<unsigned char>(lower);
+			if ((lu >= 'a' && lu <= 'z') || (lu >= '0' && lu <= '9') || lower == '-' || lower == '_')
+			{
+				if (out.size() >= maxLen)
+					break;
+				out.push_back(lower);
+			}
+		}
+		return out;
+	}
+
+	std::string ResolveMatchTelemetryPerfMode(
+		const char* envOverride,
+		const std::vector<std::pair<std::string, std::string>>& activePackNameAndPreset)
+	{
+		auto toLowerAscii = [](std::string_view s) {
+			std::string out;
+			out.reserve(s.size());
+			for (char c : s)
+			{
+				const unsigned char u = static_cast<unsigned char>(c);
+				if (u >= 'A' && u <= 'Z')
+					out.push_back(static_cast<char>(u + ('a' - 'A')));
+				else
+					out.push_back(c);
+			}
+			return out;
+		};
+
+		if (envOverride && envOverride[0] != '\0')
+		{
+			const std::string envClean = SanitizeMatchTelemetryPerfMode(envOverride, 24u);
+			if (envClean == "potato")
+				return "540p";
+			if (envClean == "balanced")
+				return "720p";
+			if (!envClean.empty() && envClean != "off" && envClean != "default")
+				return envClean;
+		}
+
+		std::string detectedRes;
+		std::string lowSpecFallback;
+		for (const auto& [packName, presetName] : activePackNameAndPreset)
+		{
+			const std::string pLow = toLowerAscii(packName);
+			const std::string vLow = toLowerAscii(presetName);
+			const bool isResPack =
+				pLow.find("resolution") != std::string::npos ||
+				pLow.find("4glorydisplay") != std::string::npos ||
+				pLow.find("graphics") != std::string::npos;
+			if (isResPack && !vLow.empty())
+			{
+				if (vLow.find("540p") != std::string::npos || vLow.find("960x540") != std::string::npos)
+					detectedRes = "540p";
+				else if (vLow.find("720p") != std::string::npos || vLow.find("1280x720") != std::string::npos)
+					detectedRes = "720p";
+				else if (vLow.find("900p") != std::string::npos || vLow.find("1600x900") != std::string::npos)
+					detectedRes = "900p";
+				else if (vLow.find("1440p") != std::string::npos || vLow.find("2560x1440") != std::string::npos)
+					detectedRes = "1440p";
+				else if (vLow.find("2160p") != std::string::npos || vLow.find("3840x2160") != std::string::npos || vLow.find("4k") != std::string::npos)
+					detectedRes = "2160p";
+				else if (vLow.find("1080p") != std::string::npos || vLow.find("1920x1080") != std::string::npos)
+					detectedRes = "1080p";
+			}
+			if (pLow.find("lowspec") != std::string::npos || pLow.find("low-spec") != std::string::npos)
+			{
+				if (vLow.find("potato") != std::string::npos)
+					lowSpecFallback = "540p";
+				else if (vLow.find("balanced") != std::string::npos)
+					lowSpecFallback = "720p";
+			}
+		}
+		if (!detectedRes.empty())
+			return detectedRes;
+		if (!lowSpecFallback.empty())
+			return lowSpecFallback;
+		return "1080p";
+	}
+
 	std::string BuildMatchTelemetryJson(const MatchTelemetryPayload& payload)
 	{
 		auto sanitizeId = [](std::string_view raw, size_t maxLen) {
@@ -2925,6 +3044,86 @@ namespace ForGloryOnline::CoreBackend
 			o["digest_mismatch_mask"] = picojson::value(static_cast<double>(std::min<uint32_t>(*payload.digestMismatchMask, 0xFFFFu)));
 		else
 			o["digest_mismatch_mask"] = picojson::value();
+
+		// Optional CPU-vs-Wall-vs-Shader-In-Match performance and anonymized hardware context
+		auto putOptU32 = [&](const char* key, const std::optional<uint32_t>& val, uint32_t maxVal) {
+			if (val.has_value())
+				o[key] = picojson::value(static_cast<double>(std::min<uint32_t>(*val, maxVal)));
+			else
+				o[key] = picojson::value();
+		};
+		auto putOptFrameMs = [&](const char* key, const std::optional<double>& val) {
+			if (val.has_value() && std::isfinite(*val))
+			{
+				const double clamped = std::clamp(*val, 0.0, 60000.0);
+				const double rounded = std::round(clamped * 10.0) / 10.0;
+				o[key] = picojson::value(rounded);
+			}
+			else
+			{
+				o[key] = picojson::value();
+			}
+		};
+		putOptU32("sim_p50_us", payload.simP50Us, 60000000u);
+		putOptU32("sim_p95_us", payload.simP95Us, 60000000u);
+		putOptU32("sim_p99_us", payload.simP99Us, 60000000u);
+		putOptU32("resim_max_us", payload.resimMaxUs, 60000000u);
+		putOptFrameMs("frame_p50_ms", payload.frameP50Ms);
+		putOptFrameMs("frame_p95_ms", payload.frameP95Ms);
+		putOptFrameMs("frame_p99_ms", payload.frameP99Ms);
+		putOptFrameMs("frame_max_ms", payload.frameMaxMs);
+		putOptU32("hitches_20ms", payload.hitches20ms, 10000000u);
+		putOptU32("hitches_33ms", payload.hitches33ms, 10000000u);
+		if (payload.shaderSyncStallsInMatch.has_value())
+		{
+			uint64_t inMatch = std::min<uint64_t>(*payload.shaderSyncStallsInMatch, 1000000000u);
+			if (payload.shaderSyncStalls.has_value())
+				inMatch = std::min<uint64_t>(inMatch, *payload.shaderSyncStalls);
+			o["shader_sync_stalls_in_match"] = picojson::value(static_cast<double>(inMatch));
+		}
+		else
+		{
+			o["shader_sync_stalls_in_match"] = picojson::value();
+		}
+		if (payload.cpuModel.has_value())
+		{
+			const std::string clean = SanitizeMatchTelemetryHardwareLabel(*payload.cpuModel, 96u);
+			o["cpu_model"] = clean.empty() ? picojson::value() : picojson::value(clean);
+		}
+		else
+		{
+			o["cpu_model"] = picojson::value();
+		}
+		if (payload.cpuCores.has_value() && *payload.cpuCores > 0u)
+			o["cpu_cores"] = picojson::value(static_cast<double>(std::clamp<uint32_t>(*payload.cpuCores, 1u, 1024u)));
+		else
+			o["cpu_cores"] = picojson::value();
+		if (payload.gpuName.has_value())
+		{
+			const std::string clean = SanitizeMatchTelemetryHardwareLabel(*payload.gpuName, 96u);
+			o["gpu_name"] = clean.empty() ? picojson::value() : picojson::value(clean);
+		}
+		else
+		{
+			o["gpu_name"] = picojson::value();
+		}
+		if (payload.ramGb.has_value() && *payload.ramGb > 0u)
+			o["ram_gb"] = picojson::value(static_cast<double>(std::clamp<uint32_t>(*payload.ramGb, 1u, 16384u)));
+		else
+			o["ram_gb"] = picojson::value();
+		if (payload.perfMode.has_value())
+		{
+			const std::string clean = SanitizeMatchTelemetryPerfMode(*payload.perfMode, 24u);
+			o["perf_mode"] = clean.empty() ? picojson::value() : picojson::value(clean);
+		}
+		else
+		{
+			o["perf_mode"] = picojson::value();
+		}
+		if (payload.core2Enabled.has_value())
+			o["core2_enabled"] = picojson::value(*payload.core2Enabled);
+		else
+			o["core2_enabled"] = picojson::value();
 
 		const std::string json = picojson::value(o).serialize();
 		if (json.size() > kMatchTelemetryMaxJsonBytes)

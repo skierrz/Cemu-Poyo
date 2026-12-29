@@ -1,6 +1,7 @@
 #pragma once
 
 #include "input/api/GameCube/GCPadStatus.h"
+#include "Cafe/Rollback/RollbackPerfTelemetry.h"
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -206,6 +207,11 @@ namespace Rollback
 	};
 	NetHudMetrics GetNetHudMetrics();
 	bool HasPeerDisconnected();
+	void ResetMatchPerfTelemetry() noexcept;
+	MatchPerfTelemetry SnapshotAndResetMatchPerfTelemetry() noexcept;
+	bool GetLastMatchPerfTelemetry(MatchPerfTelemetry& out) noexcept;
+	bool IsParallelCore2AudioActive() noexcept;
+	void SetParallelCore2AudioActive(bool active) noexcept;
 	void SetPostMatchStallTimeoutMs(uint32_t timeoutMs) noexcept;
 	size_t FlushMatchEndInputTail(uint32_t tailFrames = 8u) noexcept;
 	struct GameplayNetPeer

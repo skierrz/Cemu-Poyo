@@ -4,7 +4,16 @@
 #include "Cafe/Online/Smash4/Smash4Spectate.h"
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/HW/Latte/Core/LatteAsyncCommands.h"
+#include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanShaderObs.h"
+#include "Cafe/GraphicPack/GraphicPack2.h"
+#include "Common/cpu_features.h"
+#include "util/helpers/helpers.h"
+#if BOOST_OS_LINUX
+#include <sys/sysinfo.h>
+#elif BOOST_OS_MACOS || BOOST_OS_BSD
+#include <sys/sysctl.h>
+#endif
 #include "Cafe/Online/ForGlory/DesyncReportWriter.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Online/ForGlory/SlowPeerNotice.h"
@@ -591,6 +600,66 @@ namespace Smash4Online::Detail
 			(void)isEnrichmentUpdate;
 #endif
 		}
+
+		uint32_t QueryTotalSystemRamGbCached() noexcept
+		{
+			static uint32_t s_ramGb = []() noexcept -> uint32_t {
+				uint64_t totalBytes = 0ull;
+#if BOOST_OS_WINDOWS
+				MEMORYSTATUSEX statex{};
+				statex.dwLength = sizeof(statex);
+				if (::GlobalMemoryStatusEx(&statex))
+					totalBytes = static_cast<uint64_t>(statex.ullTotalPhys);
+#elif BOOST_OS_LINUX
+				struct sysinfo info{};
+				if (::sysinfo(&info) == 0)
+					totalBytes = static_cast<uint64_t>(info.totalram) * static_cast<uint64_t>(info.mem_unit);
+#elif BOOST_OS_MACOS
+				int64_t totalRam = 0;
+				size_t size = sizeof(totalRam);
+				if (::sysctlbyname("hw.memsize", &totalRam, &size, nullptr, 0) == 0 && totalRam > 0)
+					totalBytes = static_cast<uint64_t>(totalRam);
+#elif BOOST_OS_BSD
+				int64_t totalRam = 0;
+				size_t size = sizeof(totalRam);
+				if (::sysctlbyname("hw.physmem", &totalRam, &size, nullptr, 0) == 0 && totalRam > 0)
+					totalBytes = static_cast<uint64_t>(totalRam);
+#endif
+				if (totalBytes == 0ull)
+					return 0u;
+				const uint64_t roundedGb = (totalBytes + (1ull << 29)) >> 30;
+				return static_cast<uint32_t>(std::clamp<uint64_t>(roundedGb, 1ull, 16384ull));
+			}();
+			return s_ramGb;
+		}
+
+		std::string CollectActivePerfModeForTelemetry()
+		{
+			std::vector<std::pair<std::string, std::string>> activePacks;
+			const auto& packs = GraphicPack2::GetActiveGraphicPacks();
+			activePacks.reserve(packs.size());
+			for (const auto& gp : packs)
+			{
+				if (!gp)
+					continue;
+				std::string preset = gp->GetActivePreset("Resolution");
+				if (preset.empty())
+				{
+					const auto activePresets = gp->GetActivePresets();
+					for (const auto& pr : activePresets)
+					{
+						if (pr && !pr->name.empty())
+						{
+							preset = pr->name;
+							break;
+						}
+					}
+				}
+				activePacks.emplace_back(gp->GetName(), std::move(preset));
+			}
+			return ForGloryOnline::CoreBackend::ResolveMatchTelemetryPerfMode(
+				std::getenv("FORGLORY_PERF_MODE"), activePacks);
+		}
 	} // namespace
 
 	void EmitPostMatchTelemetryOnce(bool preMatchTimedOut) noexcept
@@ -603,11 +672,14 @@ namespace Smash4Online::Detail
 
 		const auto netHud = Rollback::GetNetHudMetrics();
 		EmitVulkanShaderMatchSummaryOnce();
+		(void)Rollback::SnapshotAndResetMatchPerfTelemetry();
 
 		VulkanShaderObsStats vkObs{};
 		const bool hasVkObs = VulkanRenderer_GetLastMatchStats(vkObs);
 		Smash4AudioRollback::AudioMatchTelemetry audioTel{};
 		const bool hasAudioTel = Smash4AudioRollback::GetLastMatchTelemetry(audioTel);
+		Rollback::MatchPerfTelemetry perfTel{};
+		const bool hasPerfTel = Rollback::GetLastMatchPerfTelemetry(perfTel);
 
 		std::string baseMatchId;
 		std::string handoverRegion;
@@ -756,8 +828,53 @@ namespace Smash4Online::Detail
 		{
 			p.shaderRuntimeCompiled = vkObs.runtimeShadersCompiled;
 			p.shaderSyncStalls = vkObs.syncCompileStalls;
+			p.shaderSyncStallsInMatch = vkObs.syncCompileStallsInMatch;
 			p.shaderAsyncSkips = vkObs.asyncDrawSkips;
 			p.shaderMaxCompileUs = vkObs.maxCompileUs;
+		}
+		if (hasPerfTel)
+		{
+			if (perfTel.simSamples > 0u)
+			{
+				p.simP50Us = perfTel.simP50Us;
+				p.simP95Us = perfTel.simP95Us;
+				p.simP99Us = perfTel.simP99Us;
+				p.resimMaxUs = perfTel.resimMaxUs;
+			}
+			if (perfTel.wallSamples > 0u)
+			{
+				p.frameP50Ms = perfTel.frameP50Ms;
+				p.frameP95Ms = perfTel.frameP95Ms;
+				p.frameP99Ms = perfTel.frameP99Ms;
+				p.frameMaxMs = perfTel.frameMaxMs;
+				p.hitches20ms = perfTel.hitches20ms;
+				p.hitches33ms = perfTel.hitches33ms;
+			}
+		}
+		{
+			const std::string cpuClean = ForGloryOnline::CoreBackend::SanitizeMatchTelemetryHardwareLabel(
+				g_CPUFeatures.GetCPUName(), 96u);
+			if (!cpuClean.empty())
+				p.cpuModel = cpuClean;
+			uint32_t cores = GetPhysicalCoreCount();
+			if (cores == 0u)
+				cores = std::thread::hardware_concurrency();
+			if (cores > 0u)
+				p.cpuCores = cores;
+			if (g_renderer)
+			{
+				const std::string gpuClean = ForGloryOnline::CoreBackend::SanitizeMatchTelemetryHardwareLabel(
+					g_renderer->GetDeviceName(), 96u);
+				if (!gpuClean.empty())
+					p.gpuName = gpuClean;
+			}
+			const uint32_t ramGb = QueryTotalSystemRamGbCached();
+			if (ramGb > 0u)
+				p.ramGb = ramGb;
+			const std::string perfMode = CollectActivePerfModeForTelemetry();
+			if (!perfMode.empty())
+				p.perfMode = perfMode;
+			p.core2Enabled = hasPerfTel ? perfTel.core2Enabled : Rollback::IsParallelCore2AudioActive();
 		}
 		if (stageIdNow != 0u)
 		{

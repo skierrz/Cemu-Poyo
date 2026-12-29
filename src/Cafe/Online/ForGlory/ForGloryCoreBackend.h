@@ -362,6 +362,7 @@ namespace ForGloryOnline::CoreBackend
 
 		std::optional<uint64_t> shaderRuntimeCompiled;
 		std::optional<uint64_t> shaderSyncStalls;
+		std::optional<uint64_t> shaderSyncStallsInMatch;
 		std::optional<uint64_t> shaderAsyncSkips;
 		std::optional<uint64_t> shaderMaxCompileUs;
 
@@ -370,6 +371,24 @@ namespace ForGloryOnline::CoreBackend
 		std::optional<uint16_t> stageId;
 		std::optional<uint8_t> stageForm;
 		std::optional<uint32_t> digestMismatchMask;
+
+		// Optional CPU-vs-Wall-vs-Shader-In-Match performance and anonymized hardware context
+		std::optional<uint32_t> simP50Us;
+		std::optional<uint32_t> simP95Us;
+		std::optional<uint32_t> simP99Us;
+		std::optional<uint32_t> resimMaxUs;
+		std::optional<double> frameP50Ms;
+		std::optional<double> frameP95Ms;
+		std::optional<double> frameP99Ms;
+		std::optional<double> frameMaxMs;
+		std::optional<uint32_t> hitches20ms;
+		std::optional<uint32_t> hitches33ms;
+		std::optional<std::string> cpuModel;
+		std::optional<uint32_t> cpuCores;
+		std::optional<std::string> gpuName;
+		std::optional<uint32_t> ramGb;
+		std::optional<std::string> perfMode;
+		std::optional<bool> core2Enabled;
 	};
 
 	std::string GetConfiguredRegion();
@@ -382,6 +401,11 @@ namespace ForGloryOnline::CoreBackend
 	std::string BuildHttpUserAgent(const char* envOverride = nullptr);
 	std::wstring BuildHttpUserAgentWide(const char* envOverride = nullptr);
 	std::string BuildMatchTelemetryMatchId(std::string_view baseMatchId, uint32_t gameNumber, uint64_t matchSeed);
+	std::string SanitizeMatchTelemetryHardwareLabel(std::string_view raw, size_t maxLen = 96u);
+	std::string SanitizeMatchTelemetryPerfMode(std::string_view raw, size_t maxLen = 24u);
+	std::string ResolveMatchTelemetryPerfMode(
+		const char* envOverride,
+		const std::vector<std::pair<std::string, std::string>>& activePackNameAndPreset);
 
 	// ---- Backend-driven Official Rulesets (GET /v1/rulesets/official + ETag + rev refresh) ----
 	void RefreshOfficialRulesetsAsync(bool force = false);
