@@ -224,10 +224,14 @@ namespace
 		SaveConfigLocked();
 	}
 
-	// ---- Win32 Clipboard integration for ImGui 1.89.5 ----
+	// ---- Clipboard integration for ImGui 1.89.5 ----
 	std::string g_clipCache;
+#if !defined(_WIN32)
+	ClipboardGetFn g_clipboardGet = nullptr;
+	ClipboardSetFn g_clipboardSet = nullptr;
+#endif
 
-	const char* Win32GetClipboardText(void*)
+	const char* ImGuiGetClipboardText(void*)
 	{
 		g_clipCache.clear();
 #if defined(_WIN32)
@@ -249,11 +253,14 @@ namespace
 			}
 		}
 		::CloseClipboard();
+#else
+		if (g_clipboardGet)
+			g_clipCache = g_clipboardGet();
 #endif
 		return g_clipCache.c_str();
 	}
 
-	void Win32SetClipboardText(void*, const char* text)
+	void ImGuiSetClipboardText(void*, const char* text)
 	{
 #if defined(_WIN32)
 		if (!text)
@@ -284,7 +291,8 @@ namespace
 			::GlobalFree(h);
 		}
 #else
-		(void)text;
+		if (g_clipboardSet)
+			g_clipboardSet(text ? text : "");
 #endif
 	}
 
@@ -1868,15 +1876,23 @@ float GetLastRenderedAlpha() noexcept
 	return g_lastRect.alpha;
 }
 
+#if !defined(_WIN32)
+void SetClipboardHandlers(ClipboardGetFn get, ClipboardSetFn set) noexcept
+{
+	g_clipboardGet = get;
+	g_clipboardSet = set;
+}
+#endif
+
 void EnsureClipboardInstalled() noexcept
 {
 	if (!ImGui::GetCurrentContext())
 		return;
 	ImGuiIO& io = ImGui::GetIO();
-	if (io.GetClipboardTextFn != &Win32GetClipboardText)
+	if (io.GetClipboardTextFn != &ImGuiGetClipboardText)
 	{
-		io.GetClipboardTextFn = &Win32GetClipboardText;
-		io.SetClipboardTextFn = &Win32SetClipboardText;
+		io.GetClipboardTextFn = &ImGuiGetClipboardText;
+		io.SetClipboardTextFn = &ImGuiSetClipboardText;
 	}
 }
 

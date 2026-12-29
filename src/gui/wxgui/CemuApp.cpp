@@ -47,6 +47,9 @@ wxIMPLEMENT_APP_NO_MAIN(CemuApp);
 // defined in wxWindowSystem.cpp
 extern WindowSystem::WindowInfo g_window_info;
 extern std::shared_mutex g_mutex;
+#if !BOOST_OS_WINDOWS
+void RefreshClipboardText();
+#endif
 
 // forward declarations from main.cpp
 void UnitTests();
@@ -554,6 +557,12 @@ int CemuApp::FilterEvent(wxEvent& event)
 				return Event_Processed;
 			}
 		}
+#if !BOOST_OS_WINDOWS
+		// Before the key is queued, so that the overlay pastes the text of this moment.
+		if (g_window_info.chat_typing &&
+		    ((ctrl && (wxCode == 'V' || wxCode == 'v')) || (shift && wxCode == WXK_INSERT)))
+			RefreshClipboardText();
+#endif
 		g_window_info.push_imgui_key(wxCode, true, ctrl, shift, alt);
 		if (g_window_info.chat_typing)
 			g_window_info.set_keystatesup();
@@ -566,6 +575,14 @@ int CemuApp::FilterEvent(wxEvent& event)
 		g_window_info.push_imgui_key(key_event.GetKeyCode(), false, key_event.ControlDown(), key_event.ShiftDown(), key_event.AltDown());
 		g_window_info.set_keystate(fix_raw_keycode(key_event.GetRawKeyCode(), key_event.GetRawKeyFlags()), false);
 	}
+#if !BOOST_OS_WINDOWS
+	else if(event.GetEventType() == wxEVT_RIGHT_DOWN)
+	{
+		// The chat box menu enables and performs Paste from the copied text.
+		if (OnlinePlugin::HasActiveChat())
+			RefreshClipboardText();
+	}
+#endif
 	else if(event.GetEventType() == wxEVT_ACTIVATE_APP)
 	{
 		const auto& activate_event = (wxActivateEvent&)event;

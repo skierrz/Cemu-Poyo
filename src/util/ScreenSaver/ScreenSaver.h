@@ -1,12 +1,89 @@
 #include "Cemu/Logging/CemuLogging.h"
 
-#ifdef HAS_SDL
+#if BOOST_OS_LINUX || BOOST_OS_BSD
+#include <gio/gio.h>
+#elif defined(HAS_SDL)
 #include <SDL3/SDL.h>
 #endif
 
 class ScreenSaver
 {
-#ifdef HAS_SDL
+#if BOOST_OS_LINUX || BOOST_OS_BSD
+	// SDL is built without its X11 and Wayland video drivers here (vcpkg.json), so it cannot do this. The desktop can:
+	// it holds the screen saver back until it is told otherwise or this process leaves the session bus.
+  public:
+	static void SetInhibit(bool inhibit)
+	{
+		// The state below belongs to the main thread, and so do GIO's callbacks.
+		g_main_context_invoke(nullptr, inhibit ? OnRequest<true> : OnRequest<false>, nullptr);
+	}
+
+  private:
+	static constexpr const char* kService = "org.freedesktop.ScreenSaver";
+	static constexpr const char* kPath = "/org/freedesktop/ScreenSaver";
+
+	static inline bool s_wanted = false;
+	static inline bool s_requestPending = false;
+	static inline std::optional<guint32> s_cookie; // identifies the inhibition to the desktop, while there is one
+
+	template<bool TInhibit>
+	static gboolean OnRequest(gpointer)
+	{
+		s_wanted = TInhibit;
+		Update();
+		return G_SOURCE_REMOVE;
+	}
+
+	static void Update()
+	{
+		// While a request is pending there is no cookie to give back yet. OnInhibited() comes back here.
+		if (s_requestPending || s_wanted == s_cookie.has_value())
+			return;
+		GError* error = nullptr;
+		GDBusConnection* bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &error);
+		if (!bus)
+		{
+			LogFailure(error);
+			return;
+		}
+		if (s_wanted)
+		{
+			s_requestPending = true;
+			g_dbus_connection_call(bus, kService, kPath, kService, "Inhibit", g_variant_new("(ss)", "Cemu", "Playing a game"),
+				G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, -1, nullptr, OnInhibited, nullptr);
+		}
+		else
+		{
+			g_dbus_connection_call(bus, kService, kPath, kService, "UnInhibit", g_variant_new("(u)", *s_cookie),
+				nullptr, G_DBUS_CALL_FLAGS_NONE, -1, nullptr, nullptr, nullptr);
+			s_cookie.reset();
+		}
+		g_object_unref(bus);
+	}
+
+	static void OnInhibited(GObject* bus, GAsyncResult* result, gpointer)
+	{
+		s_requestPending = false;
+		GError* error = nullptr;
+		GVariant* reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(bus), result, &error);
+		if (!reply)
+		{
+			LogFailure(error);
+			return;
+		}
+		guint32 cookie = 0;
+		g_variant_get(reply, "(u)", &cookie);
+		s_cookie = cookie;
+		g_variant_unref(reply);
+		Update();
+	}
+
+	static void LogFailure(GError* error)
+	{
+		cemuLog_log(LogType::Force, "Could not disable screen saver: {}", error ? error->message : "unknown error");
+		g_clear_error(&error);
+	}
+#elif defined(HAS_SDL)
   public:
 	static void SetInhibit(bool inhibit)
 	{

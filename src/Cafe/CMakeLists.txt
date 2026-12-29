@@ -762,6 +762,12 @@ if(ENABLE_4GLORY_PLUGIN)
   )
   if(WIN32)
     target_link_libraries(CemuBrawlOnlineCore PRIVATE ws2_32 winhttp bcrypt advapi32)
+  else()
+    target_sources(CemuBrawlOnlineCore PRIVATE
+      Online/ForGlory/CurlHttp.h
+      Online/ForGlory/CurlHttp.cpp
+    )
+    target_link_libraries(CemuBrawlOnlineCore PRIVATE CURL::libcurl)
   endif()
 endif()
 

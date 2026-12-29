@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
-// BrawlOnline-parity invisible E2EE chat engine and WinHTTP NDJSON transport client.
+// BrawlOnline-parity invisible E2EE chat engine and NDJSON transport client
+// (WinHTTP on Windows, libcurl elsewhere).
 //
 // Wire contract:
 //   - Stream:  POST {base}/v1/chat/stream  (JSON `hello` with Ed25519 `chatKey`, response NDJSON)
@@ -36,6 +37,13 @@
 
 namespace ForGloryOnline
 {
+#ifndef _WIN32
+	namespace CurlHttp
+	{
+		class Transfer;
+	}
+#endif
+
 	class ChatClient
 	{
 	public:
@@ -262,12 +270,18 @@ namespace ForGloryOnline
 		std::thread m_streamThread;
 		std::thread m_outboxThread;
 		std::mutex m_handleMtx;
+#ifdef _WIN32
 		void* m_activeSession = nullptr;
 		void* m_activeConnect = nullptr;
 		void* m_activeRequest = nullptr;
 		void* m_outboxActiveSession = nullptr;
 		void* m_outboxActiveConnect = nullptr;
 		void* m_outboxActiveRequest = nullptr;
+#else
+		// Transfers owned by StreamThreadMain / OutboxThreadMain; only set while cancellable.
+		CurlHttp::Transfer* m_activeTransfer = nullptr;
+		CurlHttp::Transfer* m_outboxActiveTransfer = nullptr;
+#endif
 	};
 
 	ChatClient& GlobalChatClient();

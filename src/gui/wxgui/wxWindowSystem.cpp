@@ -3,6 +3,9 @@
 
 #include "helpers/wxHelpers.h"
 
+#include <wx/clipbrd.h>
+#include <wx/dataobj.h>
+
 #if BOOST_OS_LINUX || BOOST_OS_BSD
 #include <gdk/gdkkeysyms.h>
 #include <gtk/gtk.h>
@@ -316,6 +319,74 @@ std::string WindowSystem::GetKeyCodeName(uint32 button)
 	return fmt::format("key_{}", button);
 #endif
 }
+
+#if !BOOST_OS_WINDOWS
+namespace
+{
+	// Far more than any text box in the overlay takes. The chat menu copies the text every frame while it is open.
+	constexpr size_t kMaxClipboardChars = 16384;
+
+	std::mutex s_clipboardMutex;
+	std::string s_clipboardText;
+	bool s_clipboardWritePending = false; // s_clipboardText still has to be written to the system clipboard
+
+	// Main thread only. Returns false if there was nothing to write.
+	bool WritePendingClipboardText()
+	{
+		std::string text;
+		{
+			std::lock_guard lock(s_clipboardMutex);
+			if (!std::exchange(s_clipboardWritePending, false))
+				return false;
+			text = s_clipboardText;
+		}
+		if (!wxTheClipboard->IsOpened() && wxTheClipboard->Open())
+		{
+			wxTheClipboard->SetData(new wxTextDataObject(wxString::FromUTF8(text)));
+			wxTheClipboard->Close();
+		}
+		return true;
+	}
+} // namespace
+
+// Main thread only: takes the copy that WindowSystem::GetClipboardText() returns.
+void RefreshClipboardText()
+{
+	// Our own text is newer than the system clipboard until it has been written.
+	if (WritePendingClipboardText())
+		return;
+	// The owner of the clipboard can be slow to answer, so the mutex is not held while asking.
+	if (wxTheClipboard->IsOpened() || !wxTheClipboard->Open())
+		return;
+	std::string text;
+	wxTextDataObject data;
+	if (wxTheClipboard->IsSupported(wxDF_UNICODETEXT) && wxTheClipboard->GetData(data))
+		text = data.GetText().Left(kMaxClipboardChars).utf8_string();
+	wxTheClipboard->Close();
+
+	std::lock_guard lock(s_clipboardMutex);
+	if (!s_clipboardWritePending)
+		s_clipboardText = std::move(text);
+}
+
+std::string WindowSystem::GetClipboardText()
+{
+	std::lock_guard lock(s_clipboardMutex);
+	return s_clipboardText;
+}
+
+void WindowSystem::SetClipboardText(std::string_view text)
+{
+	{
+		std::lock_guard lock(s_clipboardMutex);
+		s_clipboardText = text;
+		s_clipboardWritePending = true;
+	}
+	std::shared_lock lock(g_mutex);
+	if (g_mainFrame)
+		g_mainFrame->CallAfter([] { WritePendingClipboardText(); });
+}
+#endif
 
 bool WindowSystem::InputConfigWindowHasFocus()
 {

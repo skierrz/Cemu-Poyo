@@ -2783,6 +2783,9 @@ namespace
 
 void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize, float fontSize)
 {
+#if !defined(_WIN32)
+	ForGloryOnline::OnlineChatUi::SetClipboardHandlers(&WindowSystem::GetClipboardText, &WindowSystem::SetClipboardText);
+#endif
 	ForGloryOnline::OnlineChatUi::EnsureClipboardInstalled();
 	Smash4Theme::RequestLoad();
 	ImFont* baseFont = ImGui_GetFont(fontSize);
