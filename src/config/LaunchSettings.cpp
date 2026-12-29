@@ -136,6 +136,8 @@ std::optional<int> LaunchSettings::HandleCommandline(const std::vector<std::wstr
 		("log-file", po::wvalue<std::wstring>(), "Write Cemu log output to a custom file path")
 		("4glory", po::value<bool>()->implicit_value(true), "Enable 4Glory Smash 4 Online plugin (modular Smash4 + libs/smash4_online + libwiiunet)")
 		("4glory-config", po::wvalue<std::wstring>(), "Optional JSON configuration path for 4Glory Smash 4 Online mode")
+		("gc-trigger-fix", po::value<std::string>()->implicit_value("1"), "GameCube trigger fix mode for non-Vanilla mods (1, 0, auto, stock)")
+		("no-gc-trigger-fix", po::value<bool>()->implicit_value(true), "Disable host GameCube trigger fix")
 		("replay", po::wvalue<std::wstring>(), "Path to a .sm4rep replay file to play back directly")
 		("replay-dir", po::wvalue<std::wstring>(), "Directory where recorded .sm4rep replays are stored")
 		("replay-start-frame", po::value<int>(), "Optional starting frame for replay playback")
@@ -383,6 +385,32 @@ std::optional<int> LaunchSettings::HandleCommandline(const std::vector<std::wstr
 				tmp.erase(tmp.begin());
 			s_forglory_config = tmp;
 			s_forglory_mode = true;
+		}
+
+		s_gc_trigger_fix_mode.reset();
+		s_gc_trigger_stock_emulation = false;
+		if (vm.count("gc-trigger-fix"))
+		{
+			std::string rawMode = vm["gc-trigger-fix"].as<std::string>();
+			if (!rawMode.empty() && rawMode.front() == '=')
+				rawMode.erase(rawMode.begin());
+			std::string lowMode;
+			lowMode.reserve(rawMode.size());
+			for (unsigned char c : rawMode)
+				lowMode.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c));
+			s_gc_trigger_fix_mode = lowMode;
+			s_gc_trigger_stock_emulation =
+				(lowMode == "stock" || lowMode == "stock_emulation" || lowMode == "stock-emulation");
+		}
+		else if (vm.count("no-gc-trigger-fix"))
+		{
+			s_gc_trigger_fix_mode = "0";
+			s_gc_trigger_stock_emulation = false;
+		}
+		else if (ParseEnvFlag("FORGLORY_GC_TRIGGER_STOCK_EMULATION", "SM4SHNET_GC_TRIGGER_STOCK_EMULATION", false))
+		{
+			s_gc_trigger_fix_mode = "stock";
+			s_gc_trigger_stock_emulation = true;
 		}
 
 		if (vm.count("replay"))

@@ -61,6 +61,8 @@ public:
 	static bool HasBrawlOnlineRollbackMode();
 	static bool IsForGloryEnabled();
 	static std::optional<fs::path> GetForGloryConfigPath() { return s_forglory_config; }
+	static std::optional<std::string> GetGcTriggerFixMode() { return s_gc_trigger_fix_mode; }
+	static bool IsGcTriggerStockEmulationRequested() { return s_gc_trigger_stock_emulation; }
 	static std::optional<fs::path> GetReplayFile() { return s_replay_file; }
 	static std::optional<fs::path> GetReplayDir() { return s_replay_dir; }
 	static std::optional<uint32> GetReplayStartFrame() { return s_replay_start_frame; }
@@ -95,6 +97,8 @@ private:
 	inline static std::optional<fs::path> s_log_file{};
 	inline static bool s_forglory_mode = false;
 	inline static std::optional<fs::path> s_forglory_config{};
+	inline static std::optional<std::string> s_gc_trigger_fix_mode{};
+	inline static bool s_gc_trigger_stock_emulation = false;
 	inline static std::optional<fs::path> s_replay_file{};
 	inline static std::optional<fs::path> s_replay_dir{};
 	inline static std::optional<uint32> s_replay_start_frame{};

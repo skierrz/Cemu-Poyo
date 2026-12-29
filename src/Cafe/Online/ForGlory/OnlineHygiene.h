@@ -2066,6 +2066,99 @@ namespace ForGloryOnline::Hygiene
 		return false;
 	}
 
+	enum class GcTriggerFixRuntimeMode : uint8_t
+	{
+		Off = 0,            // Vanilla hard-lock, or non-Vanilla mod without guest hooks and host fix disabled
+		HostPrewireFix = 1, // Non-Vanilla mod without guest hooks, host pre-wire trigger fix active
+		GuestAutoYield = 2, // Non-Vanilla mod with guest trigger hooks (e.g. Sm4shGccTriggers_v304), Auto/On -> host yields
+		StockEmulation = 3, // Non-Vanilla mod with guest trigger hooks, user explicitly OFF -> local pre-wire stock emulation
+	};
+
+	struct ResolvedGcTriggerFixRuntimePolicy
+	{
+		GcTriggerFixRuntimeMode mode = GcTriggerFixRuntimeMode::Off;
+		bool effectiveHostPrewireFix = false;
+		bool guestTriggerAutoYield = false;
+		uint8_t threshold = 48u;
+	};
+
+	inline constexpr const char* GcTriggerFixRuntimeModeName(GcTriggerFixRuntimeMode mode) noexcept
+	{
+		switch (mode)
+		{
+		case GcTriggerFixRuntimeMode::Off: return "off";
+		case GcTriggerFixRuntimeMode::HostPrewireFix: return "host_prewire";
+		case GcTriggerFixRuntimeMode::GuestAutoYield: return "guest_auto_yield";
+		case GcTriggerFixRuntimeMode::StockEmulation: return "stock_emulation";
+		}
+		return "off";
+	}
+
+	inline bool ParseGcTriggerFixStockEmulationArg(std::string_view raw) noexcept
+	{
+		while (!raw.empty() && (raw.front() == '=' || raw.front() == ' ' || raw.front() == '\t'))
+			raw.remove_prefix(1u);
+		while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t'))
+			raw.remove_suffix(1u);
+		if (raw.empty())
+			return false;
+		std::string low;
+		low.reserve(raw.size());
+		for (unsigned char c : raw)
+			low.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c));
+		return low == "stock" || low == "stock_emulation" || low == "stock-emulation";
+	}
+
+	// Resolves runtime local GC trigger-fix behavior across all 3 operating modes:
+	//  1. Vanilla Smash 4: HARD-LOCKED OFF regardless of CLI/env stock-emulation requests.
+	//  2. Non-Vanilla mod with guest trigger hooks (Sm4shGccTriggers_v304, e.g. unified CDN 4xM af58749fc80a):
+	//     - Auto/On (stockEmulationRequested=false): GuestAutoYield (host yields so Melee/P+ light-press separation works).
+	//     - Off (stockEmulationRequested=true): StockEmulation (apply pre-wire tl>=48 => BTN_L ONLY on this player's
+	//       local GC pad before wire serialization so both peers run identical guest code with 0 desyncs).
+	//  3. Non-Vanilla mod without guest trigger hooks (e.g. Stock 4xM 73e4aad4): honors baseHostFixEffective cleanly.
+	inline constexpr ResolvedGcTriggerFixRuntimePolicy ResolveGcTriggerFixRuntimePolicy(
+		bool isVanillaManifest,
+		bool baseHostFixEffective,
+		uint8_t threshold,
+		bool guestTriggerPatchDetected,
+		bool stockEmulationRequested) noexcept
+	{
+		ResolvedGcTriggerFixRuntimePolicy out{};
+		out.threshold = threshold;
+		if (isVanillaManifest)
+		{
+			out.mode = GcTriggerFixRuntimeMode::Off;
+			out.effectiveHostPrewireFix = false;
+			out.guestTriggerAutoYield = guestTriggerPatchDetected;
+			return out;
+		}
+		if (guestTriggerPatchDetected)
+		{
+			if (stockEmulationRequested)
+			{
+				out.mode = GcTriggerFixRuntimeMode::StockEmulation;
+				out.effectiveHostPrewireFix = true;
+				out.guestTriggerAutoYield = false;
+				return out;
+			}
+			out.mode = GcTriggerFixRuntimeMode::GuestAutoYield;
+			out.effectiveHostPrewireFix = false;
+			out.guestTriggerAutoYield = true;
+			return out;
+		}
+		if (baseHostFixEffective)
+		{
+			out.mode = GcTriggerFixRuntimeMode::HostPrewireFix;
+			out.effectiveHostPrewireFix = true;
+			out.guestTriggerAutoYield = false;
+			return out;
+		}
+		out.mode = GcTriggerFixRuntimeMode::Off;
+		out.effectiveHostPrewireFix = false;
+		out.guestTriggerAutoYield = false;
+		return out;
+	}
+
 	inline constexpr uint32_t kMaxValidMiiSaveSlots = 99u;
 	inline constexpr uint32_t kInvalidMiiSaveSlot = 0xFFFFFFFFu;
 

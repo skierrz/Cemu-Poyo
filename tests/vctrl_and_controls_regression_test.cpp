@@ -1,3 +1,4 @@
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Online/Smash4/Smash4Online.h"
 #include "Cafe/Rollback/RollbackHarness.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
@@ -1307,6 +1308,102 @@ namespace
 
 		std::printf("[OK] TestV0321VirtualHpadSelfTestPadEnv\n");
 	}
+
+	// -------------------------------------------------------------------------
+	// Suite 15: Report #325 Step 2 - Unified 4xM Pre-Wire Stock Trigger Emulation
+	// -------------------------------------------------------------------------
+	void TestUnified4xmPrewireStockTriggerEmulation()
+	{
+		using ForGloryOnline::Hygiene::GcTriggerFixRuntimeMode;
+		using ForGloryOnline::Hygiene::ResolveGcTriggerFixRuntimePolicy;
+
+#if defined(ENABLE_4GLORY_PLUGIN)
+		// 1. Vanilla hard-locked OFF even if stockEmulationRequested=true -> light analog press untouched.
+		{
+			const auto pol = ResolveGcTriggerFixRuntimePolicy(
+				/*isVanillaManifest=*/true, /*baseHostFixEffective=*/false,
+				wiiunet::smash4::kTriggerLine, /*guestTriggerPatchDetected=*/false,
+				/*stockEmulationRequested=*/true);
+			VC_CHECK(pol.mode == GcTriggerFixRuntimeMode::Off);
+			VC_CHECK(!pol.effectiveHostPrewireFix);
+			wiiunet::smash4::Smash4Pad pad{};
+			pad.tl = 55u;
+			pad.buttons = 0u;
+			wiiunet::smash4::apply_local_gc_trigger_fix(pad, pol.effectiveHostPrewireFix, pol.threshold);
+			VC_CHECK((pad.buttons & wiiunet::smash4::kBtnL) == 0u);
+			VC_CHECK(pad.tl == 55u);
+			Reached("report325:vanilla_hard_off");
+		}
+
+		// 2. Peer A on unified CDN 4xM (af58749fc80a) with Trigger Fix = Auto -> GuestAutoYield:
+		//    analog light-press (tl=55, no digital click) stays un-promoted on wire so Melee/P+
+		//    analog light-press separation works natively!
+		{
+			const auto pol = ResolveGcTriggerFixRuntimePolicy(
+				/*isVanillaManifest=*/false, /*baseHostFixEffective=*/false,
+				wiiunet::smash4::kTriggerLine, /*guestTriggerPatchDetected=*/true,
+				/*stockEmulationRequested=*/false);
+			VC_CHECK(pol.mode == GcTriggerFixRuntimeMode::GuestAutoYield);
+			VC_CHECK(!pol.effectiveHostPrewireFix);
+			VC_CHECK(pol.guestTriggerAutoYield);
+			wiiunet::smash4::Smash4Pad peerA{};
+			peerA.tl = 55u;
+			peerA.tr = 60u;
+			peerA.buttons = 0u;
+			wiiunet::smash4::apply_local_gc_trigger_fix(peerA, pol.effectiveHostPrewireFix, pol.threshold);
+			VC_CHECK((peerA.buttons & wiiunet::smash4::kBtnL) == 0u);
+			VC_CHECK((peerA.buttons & wiiunet::smash4::kBtnR) == 0u);
+			VC_CHECK(peerA.tl == 55u);
+			VC_CHECK(peerA.tr == 60u);
+			Reached("report325:4xm_auto_yield");
+		}
+
+		// 3. Peer B on unified CDN 4xM (af58749fc80a) with Trigger Fix = Off -> StockEmulation:
+		//    pre-wire apply_local_gc_trigger_fix promotes tl >= 48 to BTN_L (and tr >= 48 to BTN_R)
+		//    ONLY on Peer B's outgoing local GC pad -> 100% stock Smash 4 trigger feel on unified
+		//    af58749fc80a guest code with 0 desyncs while Peer A keeps Melee/P+ light-press separation!
+		{
+			const auto pol = ResolveGcTriggerFixRuntimePolicy(
+				/*isVanillaManifest=*/false, /*baseHostFixEffective=*/false,
+				wiiunet::smash4::kTriggerLine, /*guestTriggerPatchDetected=*/true,
+				/*stockEmulationRequested=*/true);
+			VC_CHECK(pol.mode == GcTriggerFixRuntimeMode::StockEmulation);
+			VC_CHECK(pol.effectiveHostPrewireFix);
+			VC_CHECK(!pol.guestTriggerAutoYield);
+
+			// Analog light-press at threshold (tl=48, tr=55, no digital click) -> promotes BTN_L and BTN_R!
+			wiiunet::smash4::Smash4Pad peerBLight{};
+			peerBLight.tl = 48u;
+			peerBLight.tr = 55u;
+			peerBLight.buttons = 0u;
+			wiiunet::smash4::apply_local_gc_trigger_fix(peerBLight, pol.effectiveHostPrewireFix, pol.threshold);
+			VC_CHECK((peerBLight.buttons & wiiunet::smash4::kBtnL) != 0u);
+			VC_CHECK((peerBLight.buttons & wiiunet::smash4::kBtnR) != 0u);
+			VC_CHECK(peerBLight.tl == 48u);
+			VC_CHECK(peerBLight.tr == 55u);
+
+			// Sub-threshold analog (tl=47, tr=20) -> stays unpressed!
+			wiiunet::smash4::Smash4Pad peerBSub{};
+			peerBSub.tl = 47u;
+			peerBSub.tr = 20u;
+			peerBSub.buttons = 0u;
+			wiiunet::smash4::apply_local_gc_trigger_fix(peerBSub, pol.effectiveHostPrewireFix, pol.threshold);
+			VC_CHECK((peerBSub.buttons & wiiunet::smash4::kBtnL) == 0u);
+			VC_CHECK((peerBSub.buttons & wiiunet::smash4::kBtnR) == 0u);
+
+			// Springless digital click (BTN_L=1, tl=0) -> promotes tl to kTriggerMax (150)!
+			wiiunet::smash4::Smash4Pad peerBSpringless{};
+			peerBSpringless.tl = 0u;
+			peerBSpringless.buttons = wiiunet::smash4::kBtnL;
+			wiiunet::smash4::apply_local_gc_trigger_fix(peerBSpringless, pol.effectiveHostPrewireFix, pol.threshold);
+			VC_CHECK((peerBSpringless.buttons & wiiunet::smash4::kBtnL) != 0u);
+			VC_CHECK(peerBSpringless.tl == wiiunet::smash4::kTriggerMax);
+
+			Reached("report325:4xm_off_stock_emulation");
+		}
+#endif
+		std::printf("[OK] TestUnified4xmPrewireStockTriggerEmulation\n");
+	}
 } // namespace
 
 int main()
@@ -1322,8 +1419,9 @@ int main()
 	TestFlow26ModalHighFpsStickRepeatAndCrossSourceDedup();
 	TestV0318P04PreFrameZeroInputIsolationWithoutNetConnected();
 	TestV0321VirtualHpadSelfTestPadEnv();
+	TestUnified4xmPrewireStockTriggerEmulation();
 
-	const std::array<const char*, 34> kRequiredReach = {
+	const std::array<const char*, 37> kRequiredReach = {
 		"vctrl:gc_mode_alias",
 		"vctrl:all_10_device_kinds",
 		"vctrl:8port_hpad_adapter0_and_1",
@@ -1358,6 +1456,9 @@ int main()
 		"v0321:selftest_pad_inert_by_default",
 		"v0321:selftest_pad_gc_ports_1_to_8",
 		"v0321:selftest_pad_mapped_kpad",
+		"report325:vanilla_hard_off",
+		"report325:4xm_auto_yield",
+		"report325:4xm_off_stock_emulation",
 	};
 	for (const char* tag : kRequiredReach)
 	{

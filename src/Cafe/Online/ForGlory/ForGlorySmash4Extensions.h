@@ -12,6 +12,7 @@
 
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4HostAdapter.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 
 #include "smash4_online/guest_layout.h"
 #include "smash4_online/mii_sync.h"
@@ -189,8 +190,9 @@ namespace ForGloryOnline::Extensions
 	// Current resolved policies.
 	smash4_online::Wave1QueueGatePolicy GetWave1QueueGatePolicy() noexcept;
 	smash4_online::GcTriggerFixPolicy GetGcTriggerFixPolicy() noexcept;
+	ForGloryOnline::Hygiene::GcTriggerFixRuntimeMode GetGcTriggerFixRuntimeMode() noexcept;
 	// Re-scans USA v304 guest trigger hook sites after graphic packs apply (e.g. Sm4shGccTriggers_v304)
-	// and auto-yields host trigger-click synthesis if a guest .asm mod owns trigger separation.
+	// and updates local host trigger-fix mode (GuestAutoYield vs StockEmulation) cleanly.
 	void RefreshGcTriggerFixAutoYield() noexcept;
 	bool IsModRulesetOverlayActive() noexcept;
 	// True only when a non-staged mod-shipped/built-in/explicit ruleset overlay should drive

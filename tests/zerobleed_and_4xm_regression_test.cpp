@@ -3754,6 +3754,100 @@ namespace
 			CHECK(!ShouldSuppressChatOverlayForReplay(false, false, false), "Normal online match keeps chat enabled");
 		}
 	}
+
+	void TestSuite26_Unified4xmThreeModeGcTriggerPolicy()
+	{
+		using Hygiene::GcTriggerFixRuntimeMode;
+		using Hygiene::GcTriggerFixRuntimeModeName;
+		using Hygiene::ParseGcTriggerFixStockEmulationArg;
+		using Hygiene::ResolveGcTriggerFixRuntimePolicy;
+
+		constexpr uint8_t kLine = 48u;
+
+		// 1. Mode 1: Vanilla Smash 4 -> HARD-LOCKED OFF regardless of stock emulation or base flags.
+		{
+			const auto vanPlain = ResolveGcTriggerFixRuntimePolicy(
+				/*isVanillaManifest=*/true, /*baseHostFixEffective=*/false, kLine,
+				/*guestTriggerPatchDetected=*/false, /*stockEmulationRequested=*/false);
+			CHECK(vanPlain.mode == GcTriggerFixRuntimeMode::Off, "Vanilla plain -> Off");
+			CHECK(!vanPlain.effectiveHostPrewireFix, "Vanilla plain -> host pre-wire fix OFF");
+			CHECK(!vanPlain.guestTriggerAutoYield, "Vanilla plain -> no guest auto-yield");
+			CHECK(std::strcmp(GcTriggerFixRuntimeModeName(vanPlain.mode), "off") == 0, "Mode name off");
+
+			// Hostile/spoofed stock emulation or baseHostFixEffective on Vanilla MUST remain OFF!
+			const auto vanSpoofed = ResolveGcTriggerFixRuntimePolicy(
+				/*isVanillaManifest=*/true, /*baseHostFixEffective=*/true, kLine,
+				/*guestTriggerPatchDetected=*/false, /*stockEmulationRequested=*/true);
+			CHECK(vanSpoofed.mode == GcTriggerFixRuntimeMode::Off, "Vanilla spoofed stock emulation -> still Off");
+			CHECK(!vanSpoofed.effectiveHostPrewireFix, "Vanilla spoofed -> host pre-wire fix hard-locked OFF");
+
+			const auto vanSpoofedWithPatch = ResolveGcTriggerFixRuntimePolicy(
+				/*isVanillaManifest=*/true, /*baseHostFixEffective=*/true, kLine,
+				/*guestTriggerPatchDetected=*/true, /*stockEmulationRequested=*/true);
+			CHECK(vanSpoofedWithPatch.mode == GcTriggerFixRuntimeMode::Off, "Vanilla + unexpected patch + stock -> Off");
+			CHECK(!vanSpoofedWithPatch.effectiveHostPrewireFix, "Vanilla + unexpected patch -> pre-wire OFF");
+		}
+
+		// 2. Mode 2: Unified CDN 4xM (af58749fc80a, Sm4shGccTriggers_v304 active) with Auto/On -> GuestAutoYield.
+		{
+			const auto autoYield = ResolveGcTriggerFixRuntimePolicy(
+				/*isVanillaManifest=*/false, /*baseHostFixEffective=*/false, kLine,
+				/*guestTriggerPatchDetected=*/true, /*stockEmulationRequested=*/false);
+			CHECK(autoYield.mode == GcTriggerFixRuntimeMode::GuestAutoYield, "4xM auto + guest patch -> GuestAutoYield");
+			CHECK(!autoYield.effectiveHostPrewireFix, "4xM auto -> host pre-wire fix yields (OFF)");
+			CHECK(autoYield.guestTriggerAutoYield, "4xM auto -> guestTriggerAutoYield TRUE");
+			CHECK(std::strcmp(GcTriggerFixRuntimeModeName(autoYield.mode), "guest_auto_yield") == 0, "Mode name guest_auto_yield");
+
+			// Even if baseHostFixEffective was true before graphic packs applied, Auto still yields!
+			const auto autoYieldFromBaseOn = ResolveGcTriggerFixRuntimePolicy(
+				/*isVanillaManifest=*/false, /*baseHostFixEffective=*/true, kLine,
+				/*guestTriggerPatchDetected=*/true, /*stockEmulationRequested=*/false);
+			CHECK(autoYieldFromBaseOn.mode == GcTriggerFixRuntimeMode::GuestAutoYield, "4xM baseOn + guest patch + auto -> GuestAutoYield");
+			CHECK(!autoYieldFromBaseOn.effectiveHostPrewireFix, "4xM baseOn + auto -> host pre-wire yields");
+			CHECK(autoYieldFromBaseOn.guestTriggerAutoYield, "4xM baseOn + auto -> guestTriggerAutoYield TRUE");
+		}
+
+		// 3. Mode 3: Unified CDN 4xM (af58749fc80a, Sm4shGccTriggers_v304 active) with Trigger Fix = OFF -> StockEmulation.
+		{
+			const auto stockEmu = ResolveGcTriggerFixRuntimePolicy(
+				/*isVanillaManifest=*/false, /*baseHostFixEffective=*/false, kLine,
+				/*guestTriggerPatchDetected=*/true, /*stockEmulationRequested=*/true);
+			CHECK(stockEmu.mode == GcTriggerFixRuntimeMode::StockEmulation, "4xM off + guest patch -> StockEmulation");
+			CHECK(stockEmu.effectiveHostPrewireFix, "4xM off -> host pre-wire fix ON for local GC stock emulation");
+			CHECK(!stockEmu.guestTriggerAutoYield, "4xM off -> guestTriggerAutoYield FALSE");
+			CHECK(stockEmu.threshold == kLine, "4xM off -> preserves retail 48 threshold");
+			CHECK(std::strcmp(GcTriggerFixRuntimeModeName(stockEmu.mode), "stock_emulation") == 0, "Mode name stock_emulation");
+		}
+
+		// 4. Stock 4xM (73e4aad4, NO guest trigger patch):
+		{
+			const auto stock4xmAuto = ResolveGcTriggerFixRuntimePolicy(
+				/*isVanillaManifest=*/false, /*baseHostFixEffective=*/true, kLine,
+				/*guestTriggerPatchDetected=*/false, /*stockEmulationRequested=*/false);
+			CHECK(stock4xmAuto.mode == GcTriggerFixRuntimeMode::HostPrewireFix, "Stock 4xM auto (no guest patch) -> HostPrewireFix");
+			CHECK(stock4xmAuto.effectiveHostPrewireFix, "Stock 4xM auto -> host pre-wire ON");
+			CHECK(std::strcmp(GcTriggerFixRuntimeModeName(stock4xmAuto.mode), "host_prewire") == 0, "Mode name host_prewire");
+
+			// Stock 4xM with user OFF must NEVER fire stock emulation because guest code is already stock!
+			const auto stock4xmOff = ResolveGcTriggerFixRuntimePolicy(
+				/*isVanillaManifest=*/false, /*baseHostFixEffective=*/false, kLine,
+				/*guestTriggerPatchDetected=*/false, /*stockEmulationRequested=*/true);
+			CHECK(stock4xmOff.mode == GcTriggerFixRuntimeMode::Off, "Stock 4xM off (no guest patch) -> Off");
+			CHECK(!stock4xmOff.effectiveHostPrewireFix, "Stock 4xM off -> host pre-wire OFF");
+		}
+
+		// 5. CLI flag parsing helper
+		CHECK(ParseGcTriggerFixStockEmulationArg("stock"), "stock -> true");
+		CHECK(ParseGcTriggerFixStockEmulationArg("=stock"), "=stock -> true");
+		CHECK(ParseGcTriggerFixStockEmulationArg("STOCK"), "STOCK -> true");
+		CHECK(ParseGcTriggerFixStockEmulationArg("stock_emulation"), "stock_emulation -> true");
+		CHECK(ParseGcTriggerFixStockEmulationArg("stock-emulation"), "stock-emulation -> true");
+		CHECK(!ParseGcTriggerFixStockEmulationArg("1"), "1 -> false");
+		CHECK(!ParseGcTriggerFixStockEmulationArg("0"), "0 -> false");
+		CHECK(!ParseGcTriggerFixStockEmulationArg("auto"), "auto -> false");
+		CHECK(!ParseGcTriggerFixStockEmulationArg("off"), "off -> false");
+		CHECK(!ParseGcTriggerFixStockEmulationArg(""), "empty -> false");
+	}
 } // namespace
 
 int main()
@@ -3783,12 +3877,13 @@ int main()
 	TestSuite23_V0324RankedG2CopyMayLockCoinAndRemoteSssPreview();
 	TestSuite24_Bug333EndBattlePausePopupCssCleanup();
 	TestSuite25_V0325PlaybackColdBootAndS4efStocks();
+	TestSuite26_Unified4xmThreeModeGcTriggerPolicy();
 
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "zerobleed_and_4xm_regression_test FAILED (%d failures)\n", g_failures);
 		return 1;
 	}
-	std::printf("zerobleed_and_4xm_regression_test PASSED (25/25 suites)\n");
+	std::printf("zerobleed_and_4xm_regression_test PASSED (26/26 suites)\n");
 	return 0;
 }

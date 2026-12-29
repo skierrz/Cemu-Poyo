@@ -674,6 +674,8 @@ namespace ForGloryOnline::Extensions
 			std::atomic<bool> hasNativeFflRes{ false };
 			std::atomic<uint64_t> miiOffscreenBakeUntilMs{ 0u };
 			std::atomic<bool> guestTriggerPatchDetected{ false };
+			std::atomic<bool> gcTriggerStockEmulationRequested{ false };
+			std::atomic<uint8_t> gcTriggerRuntimeMode{ static_cast<uint8_t>(ForGloryOnline::Hygiene::GcTriggerFixRuntimeMode::Off) };
 			std::atomic<bool> roomSuspendedModRuleset{ false };
 			std::atomic<uint32_t> pendingSaveRestoreCount{ 0u };
 			std::mutex rankedSssMtx;
@@ -990,6 +992,34 @@ namespace ForGloryOnline::Extensions
 				return;
 			SyncModRulesetOnlineGate(st);
 		}
+		bool IsGcTriggerStockEmulationRequested(const ExtensionsHost& host) noexcept
+		{
+			if (LaunchSettings::IsGcTriggerStockEmulationRequested())
+				return true;
+			bool envVal = false;
+			if (smash4_online::parse_bool_flag(host.get_env_4glory("GC_TRIGGER_STOCK_EMULATION"), envVal))
+				return envVal;
+			return false;
+		}
+
+		ForGloryOnline::Hygiene::ResolvedGcTriggerFixRuntimePolicy ApplyResolvedGcTriggerPolicy(
+			ExtensionsState& st,
+			const smash4_online::GcTriggerFixPolicy& basePol,
+			bool guestPatchDetected,
+			bool stockEmulationRequested) noexcept
+		{
+			const auto resolved = ForGloryOnline::Hygiene::ResolveGcTriggerFixRuntimePolicy(
+				basePol.is_vanilla_manifest,
+				basePol.effective_enabled,
+				basePol.threshold,
+				guestPatchDetected,
+				stockEmulationRequested);
+			st.gcTriggerRuntimeMode.store(static_cast<uint8_t>(resolved.mode), std::memory_order_release);
+			Rollback::SetGuestTriggerPatchAutoYield(resolved.guestTriggerAutoYield);
+			Rollback::SetLocalGcTriggerFixPolicy(resolved.effectiveHostPrewireFix, resolved.threshold);
+			return resolved;
+		}
+
 		void RecordLocalSaveWriteSwitches(ExtensionsState& st, uint64_t filePos, const uint8_t* data, size_t len) noexcept
 		{
 			{
@@ -1016,12 +1046,22 @@ namespace ForGloryOnline::Extensions
 		if (HasGuestTriggerPatchApplied(st.host, va, liveWord, vanillaWord))
 		{
 			st.guestTriggerPatchDetected.store(true, std::memory_order_release);
-			Rollback::SetGuestTriggerPatchAutoYield(true);
-			if (Rollback::IsLocalGcTriggerFixEffective())
-				Rollback::SetLocalGcTriggerFixPolicy(false, Rollback::GetLocalGcTriggerFixThreshold());
-			cemuLog_log(LogType::Force,
-				"[ForGlory:Ext] Guest mod patches trigger hook (VA=0x{:08x} word=0x{:08x} != 0x{:08x}) -> auto-yielding host GC trigger-click synthesis",
-				va, liveWord, vanillaWord);
+			const auto basePol = smash4_online::resolve_gc_trigger_fix_policy(
+				CoreBackend::GetActiveManifestSha256(), std::nullopt, &st.host);
+			const bool stockRequested = st.gcTriggerStockEmulationRequested.load(std::memory_order_acquire);
+			const auto resolved = ApplyResolvedGcTriggerPolicy(st, basePol, /*guestPatchDetected=*/true, stockRequested);
+			if (resolved.mode == ForGloryOnline::Hygiene::GcTriggerFixRuntimeMode::StockEmulation)
+			{
+				cemuLog_log(LogType::Force,
+					"[ForGlory:Ext] Guest mod patches trigger hook (VA=0x{:08x} word=0x{:08x} != 0x{:08x}) + user trigger fix OFF -> enabling local pre-wire stock trigger emulation",
+					va, liveWord, vanillaWord);
+			}
+			else
+			{
+				cemuLog_log(LogType::Force,
+					"[ForGlory:Ext] Guest mod patches trigger hook (VA=0x{:08x} word=0x{:08x} != 0x{:08x}) -> auto-yielding host GC trigger-click synthesis",
+					va, liveWord, vanillaWord);
+			}
 		}
 	}
 
@@ -1030,6 +1070,10 @@ namespace ForGloryOnline::Extensions
 		Shutdown();
 		auto& st = State();
 		st.guestTriggerPatchDetected.store(false, std::memory_order_release);
+		st.gcTriggerStockEmulationRequested.store(false, std::memory_order_release);
+		st.gcTriggerRuntimeMode.store(
+			static_cast<uint8_t>(ForGloryOnline::Hygiene::GcTriggerFixRuntimeMode::Off),
+			std::memory_order_release);
 		Rollback::SetGuestTriggerPatchAutoYield(false);
 		st.roomSuspendedModRuleset.store(false, std::memory_order_release);
 		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().Reset();
@@ -1049,22 +1093,34 @@ namespace ForGloryOnline::Extensions
 			return;
 		}
 
-		// Configure GC Trigger Fix hard-lock policy (OFF on Vanilla, auto-enabled on verified non-Vanilla mods).
+		// Configure GC Trigger Fix policy (Vanilla hard-locked OFF; non-Vanilla with guest trigger hooks
+		// resolves cleanly between GuestAutoYield and local pre-wire StockEmulation).
 		const auto gcPol = smash4_online::resolve_gc_trigger_fix_policy(manifest, std::nullopt, &st.host);
-		bool effectiveGcTriggerFix = gcPol.effective_enabled;
+		const bool stockEmulationRequested = IsGcTriggerStockEmulationRequested(st.host);
+		st.gcTriggerStockEmulationRequested.store(stockEmulationRequested, std::memory_order_release);
+		bool guestPatchDetected = false;
+		uint32_t trigVa = 0u, trigLiveWord = 0u, trigVanillaWord = 0u;
+		if (HasGuestTriggerPatchApplied(st.host, trigVa, trigLiveWord, trigVanillaWord))
 		{
-			uint32_t va = 0u, liveWord = 0u, vanillaWord = 0u;
-			if (HasGuestTriggerPatchApplied(st.host, va, liveWord, vanillaWord))
+			guestPatchDetected = true;
+			st.guestTriggerPatchDetected.store(true, std::memory_order_release);
+		}
+		const auto resolvedGc = ApplyResolvedGcTriggerPolicy(st, gcPol, guestPatchDetected, stockEmulationRequested);
+		if (guestPatchDetected)
+		{
+			if (resolvedGc.mode == ForGloryOnline::Hygiene::GcTriggerFixRuntimeMode::StockEmulation)
 			{
-				st.guestTriggerPatchDetected.store(true, std::memory_order_release);
-				Rollback::SetGuestTriggerPatchAutoYield(true);
-				effectiveGcTriggerFix = false;
+				cemuLog_log(LogType::Force,
+					"[ForGlory:Ext] Guest mod patches trigger hook (VA=0x{:08x} word=0x{:08x} != 0x{:08x}) + user trigger fix OFF -> enabling local pre-wire stock trigger emulation",
+					trigVa, trigLiveWord, trigVanillaWord);
+			}
+			else
+			{
 				cemuLog_log(LogType::Force,
 					"[ForGlory:Ext] Guest mod patches trigger hook (VA=0x{:08x} word=0x{:08x} != 0x{:08x}) -> auto-yielding host GC trigger-click synthesis",
-					va, liveWord, vanillaWord);
+					trigVa, trigLiveWord, trigVanillaWord);
 			}
 		}
-		Rollback::SetLocalGcTriggerFixPolicy(effectiveGcTriggerFix, gcPol.threshold);
 
 		// Wire SaveUnlockPlugin + ModRulesetPlugin (strictly gated on IsOnlineMode() so pure
 		// Offline Smash / 4xM rules, Item Switch, and Random Stage Switch always persist cleanly).
@@ -1223,8 +1279,11 @@ namespace ForGloryOnline::Extensions
 
 		st.armed.store(true, std::memory_order_release);
 		cemuLog_log(LogType::Force,
-			"[ForGlory:Ext] Armed SaveUnlockPlugin + ModRulesetPlugin(active={}) + RankedSssPlugin(hooks={}) (gcTriggerFix={}, offlineDelay={}f)",
-			modRulesActive ? 1 : 0, rankedSssHooksOk ? 1 : 0, gcPol.effective_enabled ? 1 : 0, GetEffectiveOfflineInputDelayFrames());
+			"[ForGlory:Ext] Armed SaveUnlockPlugin + ModRulesetPlugin(active={}) + RankedSssPlugin(hooks={}) (gcTriggerFix={}, gcTriggerMode={}, offlineDelay={}f)",
+			modRulesActive ? 1 : 0, rankedSssHooksOk ? 1 : 0,
+			resolvedGc.effectiveHostPrewireFix ? 1 : 0,
+			ForGloryOnline::Hygiene::GcTriggerFixRuntimeModeName(resolvedGc.mode),
+			GetEffectiveOfflineInputDelayFrames());
 	}
 
 	void Shutdown()
@@ -1237,6 +1296,10 @@ namespace ForGloryOnline::Extensions
 		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().Reset();
 		ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Shutdown();
 		st.guestTriggerPatchDetected.store(false, std::memory_order_release);
+		st.gcTriggerStockEmulationRequested.store(false, std::memory_order_release);
+		st.gcTriggerRuntimeMode.store(
+			static_cast<uint8_t>(ForGloryOnline::Hygiene::GcTriggerFixRuntimeMode::Off),
+			std::memory_order_release);
 		Rollback::SetGuestTriggerPatchAutoYield(false);
 		st.roomSuspendedModRuleset.store(false, std::memory_order_release);
 		CoreBackend::SetOfflineDelayChangedCallback(nullptr);
@@ -1341,6 +1404,12 @@ namespace ForGloryOnline::Extensions
 			CoreBackend::GetActiveManifestSha256(),
 			std::nullopt,
 			st.armed.load(std::memory_order_acquire) ? &st.host : nullptr);
+	}
+
+	ForGloryOnline::Hygiene::GcTriggerFixRuntimeMode GetGcTriggerFixRuntimeMode() noexcept
+	{
+		return static_cast<ForGloryOnline::Hygiene::GcTriggerFixRuntimeMode>(
+			State().gcTriggerRuntimeMode.load(std::memory_order_acquire));
 	}
 
 	bool IsModRulesetOverlayActive() noexcept
