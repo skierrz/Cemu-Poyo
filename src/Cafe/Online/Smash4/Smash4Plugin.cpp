@@ -733,6 +733,7 @@ namespace Smash4Online
 				}
 			}
 			uint32_t GetActiveLocalGcPort() const override { return Smash4Online::GetActiveLocalGcPort(); }
+			uint32_t GetActiveLocalKpadChannel() const override { return Smash4Online::GetActiveLocalKpadChannel(); }
 			bool FilterVpadInput(int channel, uint32_t& hold, uint32_t& trig, uint32_t& release,
 			                     float& lx, float& ly, float& rx, float& ry) override
 			{
@@ -747,6 +748,17 @@ namespace Smash4Online
 			void FilterGCAdapterPorts(std::array<GameCube::PadStatus, GameCube::kNumPorts>& ports) override
 			{
 				Smash4Online::FilterGCAdapterPorts(ports);
+			}
+			void FilterGCAdapterPortsForAdapter(uint32_t adapterIndex,
+			                                    std::array<GameCube::PadStatus, GameCube::kNumPorts>& ports) override
+			{
+				Smash4Online::FilterGCAdapterPortsForAdapter(adapterIndex, ports);
+			}
+			void FilterSingleGcAdapterPort(uint32_t globalPort,
+			                               GameCube::PadStatus& pad,
+			                               uint8_t connectedPortMask) override
+			{
+				Smash4Online::FilterSingleGcAdapterPort(globalPort, pad, connectedPortMask);
 			}
 			bool ApplyOfflineGcSubframePacket(uint32_t port, GameCube::PadStatus* samples,
 			                                  size_t& inOutCount, size_t capacity) override

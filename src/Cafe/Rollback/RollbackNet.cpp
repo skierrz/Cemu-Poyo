@@ -592,7 +592,8 @@ namespace Rollback
 		}
 		if (!self->m_connected.load(std::memory_order_acquire) || !self->IsSlotGC(self->m_localPlayer) || !self->m_subframeEnabled)
 			return;
-		if (port != self->m_gcLocalPort)
+		const uint32_t globalPort = adapterIdx * static_cast<uint32_t>(GameCube::kNumPorts) + port;
+		if (globalPort != self->m_gcLocalPort)
 			return;
 		const WireInput cur = GCPadToWire(status);
 		std::lock_guard _lk(self->m_ioMtx);
@@ -952,7 +953,7 @@ namespace Rollback
 		if (const char* envFrames = std::getenv("CEMU_NET_FRAMES"); envFrames && envFrames[0])
 			m_sessionFrames = std::strtoull(envFrames, nullptr, 10);
 		if (const char* envGcPort = std::getenv("CEMU_NET_GC_PORT"); envGcPort && envGcPort[0])
-			m_gcLocalPort = static_cast<uint32_t>(std::clamp(std::atoi(envGcPort), 0, 3));
+			m_gcLocalPort = static_cast<uint32_t>(std::clamp(std::atoi(envGcPort), 0, 7));
 
 		// Optional scripted inputs (CEMU_NET_SCRIPT)
 		if (const char* envScript = std::getenv("CEMU_NET_SCRIPT"); envScript && envScript[0])
@@ -2191,7 +2192,7 @@ namespace Rollback
 			if (!envGcPort || !envGcPort[0])
 			{
 				if (OnlinePlugin::GetActiveLocalPadSource() == OnlinePlugin::LocalPadSource::GameCube)
-					m_gcLocalPort = std::clamp<uint32_t>(OnlinePlugin::GetActiveLocalGcPort(), 0u, 3u);
+					m_gcLocalPort = std::clamp<uint32_t>(OnlinePlugin::GetActiveLocalGcPort(), 0u, 7u);
 				else
 					m_gcLocalPort = nsyshid::GameCubeAdapterDevice::DetectFirstConnectedPhysicalPort();
 			}

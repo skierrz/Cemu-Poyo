@@ -103,6 +103,7 @@ namespace Smash4Online::Detail
 				ctx.gpr[4] = sr4;
 				g_activeMenuViewId.store(static_cast<int32_t>(kMenuViewIdOnlineWifi), std::memory_order_release);
 				g_activeMenuViewVtbl.store(kVtblMenuViewWifi, std::memory_order_release);
+				(void)SyncActiveLocalPadFromRetailUiPadManager();
 				cemuLog_log(LogType::Force, "[Smash4OnlineUI] MenuButtonSequenceScene::switchView -> MenuViewWifiScene (viewId=2)");
 				return PoyoBridge::GuestHookAction::RunOriginal;
 			}
@@ -172,6 +173,7 @@ namespace Smash4Online::Detail
 					g_currentScene = "MeleeLocalSequenceScene";
 				}
 				WriteBE32(menuSeq + 140u, kMenuSeqModeMeleeLocalCss);
+				(void)SyncActiveLocalPadFromRetailUiPadManager();
 				// ApplyOnlineCssRulesAndAutoJoin calls SaveOfflineRulesIfNeeded() BEFORE writing
 				// kVaGlobalModeId=0x01 so the saved offline globalMode is never polluted to 0x01.
 				ApplyOnlineCssRulesAndAutoJoin(true);
@@ -848,6 +850,11 @@ namespace Smash4Online::Detail
 		}
 #endif
 
+		// Authoritatively seed LocalOnlinePadBinding from retail UiPadManager::getActivePad()
+		// (*(0x102F7348) -> +0x04 -> +0x84) whenever the player confirms an Online menu tile.
+		if (vtable == 0x1010F20Cu || vtable == 0x1010F05Cu || (vtable == 0x1010E208u && globalButtonId == 1u))
+			(void)SyncActiveLocalPadFromRetailUiPadManager();
+
 		// 0b. Native "Connect to 4Glory?" (Yes/No) confirmation when clicking Online (btnId=1)
 		//     on the Main Menu (MenuViewMainScene 0x1010E208). Boot-to-Online and Launcher
 		//     quick-launch bypass Main Menu directly; clicking No stays cleanly on Main Menu.
@@ -1071,6 +1078,9 @@ namespace Smash4Online::Detail
 		if (TryHandleInPlaceMenuDecision(ctx, viewThis, vtable, slot, buttonCount, globalButtonId, localActionId))
 			return PoyoBridge::GuestHookAction::Return;
 
+		if (vtable == 0x1010F20Cu || vtable == 0x1010F05Cu)
+			(void)SyncActiveLocalPadFromRetailUiPadManager();
+
 		auto cancelWithoutReopen = [&]() {
 			WriteBE32(viewThis + 0x138u, 0u);
 			const uint32_t ctrl = ReadBE32(viewThis + 0x228u);
@@ -1197,12 +1207,54 @@ namespace Smash4Online::Detail
 		}
 		g_activeMenuViewId.store(static_cast<int32_t>(ctx.gpr[4]), std::memory_order_release);
 		if (ctx.gpr[4] == kMenuViewIdOnlineWifi)
+		{
 			g_activeMenuViewVtbl.store(kVtblMenuViewWifi, std::memory_order_release);
+			(void)SyncActiveLocalPadFromRetailUiPadManager();
+		}
 		else if (ctx.gpr[4] == kMenuViewIdMain)
 			g_activeMenuViewVtbl.store(kVtblMenuViewMain, std::memory_order_release);
 		else
 			g_activeMenuViewVtbl.store(0u, std::memory_order_release);
 		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
+	bool SyncActiveLocalPadFromRetailUiPadManager() noexcept
+	{
+		// Respect explicit self-test pad harness overrides.
+		const SelfTestPadConfig stPad = GetCachedSelfTestPadConfig();
+		if (stPad.mode != SelfTestPadMode::Off)
+			return false;
+		if (!memory_isAddressRangeAccessible(kVaUiManagerGlobalPtr, 4u))
+			return false;
+		const uint32_t uiMgr = ReadBE32(kVaUiManagerGlobalPtr);
+		if (uiMgr < 0x10000000u || !memory_isAddressRangeAccessible(uiMgr + 0x04u, 4u))
+			return false;
+		const uint32_t uiPadMgr = ReadBE32(uiMgr + 0x04u);
+		if (uiPadMgr < 0x10000000u || !memory_isAddressRangeAccessible(uiPadMgr + 0x84u, 4u))
+			return false;
+		const int32_t activePadSlot = static_cast<int32_t>(ReadBE32(uiPadMgr + 0x84u));
+		LocalOnlinePadBinding decoded{};
+		if (!DecodeRetailPadSlot(activePadSlot, decoded))
+			return false;
+		const LocalOnlinePadBinding prev = LoadLocalOnlinePadBinding();
+		// Never overwrite an already-explicitly-chosen non-VPAD controller with default padSlot 0
+		// if UiPadManager has not yet recorded a real input press on VPAD 0.
+		if (activePadSlot == 0 && prev.explicitlyChosen && prev.source != LocalPadSource::Vpad)
+		{
+			if (memory_isAddressRangeAccessible(uiPadMgr + 0x88u, 4u) && ReadBE32(uiPadMgr + 0x88u) == 0u)
+				return false;
+		}
+		const bool changed = StoreLocalOnlinePadBinding(decoded, /*allowCssCursorRebind=*/false);
+		if (changed)
+		{
+			cemuLog_log(LogType::Force,
+				"[Smash4Input] Synced active local pad from retail UiPadManager (padSlot={} -> src={}, gcPort={}, kpadCh={})",
+				activePadSlot,
+				static_cast<unsigned>(decoded.source),
+				static_cast<unsigned>(decoded.gcPort),
+				static_cast<unsigned>(decoded.kpadChannel));
+		}
+		return true;
 	}
 
 

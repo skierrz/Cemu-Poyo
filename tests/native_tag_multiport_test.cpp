@@ -1,0 +1,742 @@
+// Regression & property test suite for native Smash 4 USA v304 multi-port online
+// navigation (VPAD 0..1, KPAD ch 0..6, GC Adapter #1/#2 ports 0..7) and non-destructive
+// per-slot nametag persistence across Local Smash, Training, Online 1v1, and Rooms.
+
+#include "Cafe/Online/ForGlory/ForGloryOnline.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
+#include "Cafe/Online/Smash4/Smash4Online.h"
+#include "Cafe/Online/Smash4/Smash4Persistence.h"
+
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace
+{
+	int g_failures = 0;
+
+	void Check(bool cond, const char* expr, int line)
+	{
+		if (!cond)
+		{
+			std::cerr << "[FAIL] line " << line << ": " << expr << "\n";
+			++g_failures;
+		}
+	}
+
+#define NTMP_CHECK(x) Check((x), #x, __LINE__)
+
+	// 1. LocalOnlinePadBinding atomic pack/unpack + retail 0..25 PadManager bidirectional parity (P1..P5, P8)
+	void TestLocalOnlinePadBindingAndRetailPadSlots()
+	{
+		using namespace Smash4Online;
+
+		// Exhaustive pack/unpack round-trip across all valid VPAD/KPAD/GC ports & explicit flag.
+		for (uint8_t srcRaw = 0u; srcRaw <= 2u; ++srcRaw)
+		{
+			for (uint8_t gc = 0u; gc < 8u; ++gc)
+			{
+				for (uint8_t kp = 0u; kp < 7u; ++kp)
+				{
+					for (uint8_t vp = 0u; vp < 2u; ++vp)
+					{
+						for (int exp = 0; exp < 2; ++exp)
+						{
+							LocalOnlinePadBinding b{};
+							b.source = static_cast<LocalPadSource>(srcRaw);
+							b.gcPort = gc;
+							b.kpadChannel = kp;
+							b.vpadChannel = vp;
+							b.explicitlyChosen = (exp != 0);
+							const LocalOnlinePadBinding rt = LocalOnlinePadBinding::Unpack(b.Pack());
+							NTMP_CHECK(rt == b);
+						}
+					}
+				}
+			}
+		}
+
+		// Retail USA v304 PadManager 0..25 table verification:
+		//   0      = VPAD 0
+		//   1      = dummy (must reject)
+		//   2..8   = KPAD 0..6
+		//   9..16  = HPAD 0..7 (GC Adapter #1 ports 1..4 = 9..12; Adapter #2 ports 5..8 = 13..16)
+		//   17..25 = 3DS/dummy (must reject)
+		{
+			LocalOnlinePadBinding dec{};
+			NTMP_CHECK(DecodeRetailPadSlot(0, dec));
+			NTMP_CHECK(dec.source == LocalPadSource::Vpad && dec.vpadChannel == 0u && dec.explicitlyChosen);
+			NTMP_CHECK(ResolveRetailPadSlot(dec) == 0);
+
+			NTMP_CHECK(!DecodeRetailPadSlot(-1, dec));
+			NTMP_CHECK(!DecodeRetailPadSlot(1, dec));
+			NTMP_CHECK(!DecodeRetailPadSlot(17, dec));
+			NTMP_CHECK(!DecodeRetailPadSlot(25, dec));
+			NTMP_CHECK(!DecodeRetailPadSlot(26, dec));
+
+			for (int32_t ch = 0; ch < 7; ++ch)
+			{
+				const int32_t slot = 2 + ch;
+				NTMP_CHECK(DecodeRetailPadSlot(slot, dec));
+				NTMP_CHECK(dec.source == LocalPadSource::Kpad);
+				NTMP_CHECK(dec.kpadChannel == static_cast<uint8_t>(ch));
+				NTMP_CHECK(dec.explicitlyChosen);
+				NTMP_CHECK(ResolveRetailPadSlot(dec) == slot);
+				NTMP_CHECK(ResolveLocalPracticePadSlot(LocalPadSource::Kpad, 0u, static_cast<uint32_t>(ch)) == slot);
+			}
+
+			for (int32_t p = 0; p < 8; ++p)
+			{
+				const int32_t slot = 9 + p;
+				NTMP_CHECK(DecodeRetailPadSlot(slot, dec));
+				NTMP_CHECK(dec.source == LocalPadSource::GameCube);
+				NTMP_CHECK(dec.gcPort == static_cast<uint8_t>(p));
+				NTMP_CHECK(dec.explicitlyChosen);
+				NTMP_CHECK(ResolveRetailPadSlot(dec) == slot);
+				NTMP_CHECK(ResolveLocalPracticePadSlot(LocalPadSource::GameCube, static_cast<uint32_t>(p), 0u) == slot);
+			}
+		}
+
+		// BuildPostMatchCssPadSlots / BuildRoomCssPadSlots / BuildOnlineCssEntryPadSlots for KPAD 0..6 & GC 0..7
+		for (int localSlot = 0; localSlot < 4; ++localSlot)
+		{
+			for (uint32_t ch = 0u; ch < 7u; ++ch)
+			{
+				const auto slots = BuildPostMatchCssPadSlots(localSlot, LocalPadSource::Kpad, 0u, ch);
+				for (int s = 0; s < 8; ++s)
+				{
+					const uint8_t expected = (s == localSlot) ? static_cast<uint8_t>(2u + ch) : 0xFFu;
+					NTMP_CHECK(slots[static_cast<size_t>(s)] == expected);
+				}
+				const auto entryHuman = BuildOnlineCssEntryPadSlots(localSlot, true, LocalPadSource::Kpad, 0u, ch);
+				NTMP_CHECK(entryHuman == slots);
+				const auto entryEmpty = BuildOnlineCssEntryPadSlots(localSlot, false, LocalPadSource::Kpad, 0u, ch);
+				for (uint8_t v : entryEmpty)
+					NTMP_CHECK(v == 0xFFu);
+			}
+
+			for (uint32_t gp = 0u; gp < 8u; ++gp)
+			{
+				const auto slots = BuildRoomCssPadSlots(localSlot, LocalPadSource::GameCube, gp, 0u);
+				for (int s = 0; s < 8; ++s)
+				{
+					const uint8_t expected = (s == localSlot) ? static_cast<uint8_t>(9u + gp) : 0xFFu;
+					NTMP_CHECK(slots[static_cast<size_t>(s)] == expected);
+				}
+			}
+		}
+		const auto pendingGuest = BuildRoomCssPadSlots(-1, LocalPadSource::GameCube, 5u, 0u);
+		for (uint8_t v : pendingGuest)
+			NTMP_CHECK(v == 0xFFu);
+	}
+
+	// 2. Initial pad resolution, Adapter #2 ports 4..7, KPAD ch 0..6, and CSS auto-join parity (P1, P3)
+	void TestInitialPadAndAutoJoinParity()
+	{
+		using namespace Smash4Online;
+
+		// Adapter #2 ports 4..7 must NOT wrap to 0..3 via & 3u.
+		for (uint32_t p = 0u; p < 8u; ++p)
+		{
+			const auto selAuto = ResolveInitialLocalPadSource(false, LocalPadSource::Vpad, 0u, true, p, true, true, 0u, 0u);
+			NTMP_CHECK(selAuto.source == LocalPadSource::GameCube);
+			NTMP_CHECK(selAuto.gcPort == p);
+
+			const auto selExplicit = ResolveInitialLocalPadSource(true, LocalPadSource::GameCube, p, false, 0u, true, true, 0u, 0u);
+			NTMP_CHECK(selExplicit.source == LocalPadSource::GameCube);
+			NTMP_CHECK(selExplicit.gcPort == p);
+		}
+
+		// Cold-boot fallback with no VPAD0 and KPAD configured on channels 1..6 (including 4..6).
+		for (uint32_t ch = 0u; ch < 7u; ++ch)
+		{
+			const auto selKp = ResolveInitialLocalPadSource(false, LocalPadSource::Vpad, 0u, false, 0u, false, true, 0u, ch);
+			NTMP_CHECK(selKp.source == LocalPadSource::Kpad);
+			NTMP_CHECK(selKp.kpadChannel == ch);
+
+			const auto selExpKp = ResolveStageSelectPadLock(true, LocalPadSource::Kpad, 0u, true, 0u, true, true, ch, 0u);
+			NTMP_CHECK(selExpKp.source == LocalPadSource::Kpad);
+			NTMP_CHECK(selExpKp.kpadChannel == ch);
+		}
+
+		// Auto-join A injection matches exact GC port (0..7) and exact KPAD channel (0..6) without collision.
+		for (uint32_t p = 0u; p < 8u; ++p)
+		{
+			for (uint32_t q = 0u; q < 8u; ++q)
+			{
+				const bool inj = ShouldInjectCssAutoJoinA(
+					LocalPadSource::GameCube, q, LocalPadSource::GameCube, p, true, false, 0u);
+				NTMP_CHECK(inj == (p == q));
+			}
+		}
+		for (uint32_t ch = 0u; ch < 7u; ++ch)
+		{
+			for (uint32_t callCh = 0u; callCh < 7u; ++callCh)
+			{
+				const bool inj = ShouldInjectCssAutoJoinA(
+					LocalPadSource::Kpad, 0u, LocalPadSource::Kpad, 0u, true, false, 0u, callCh, ch);
+				NTMP_CHECK(inj == (callCh == ch));
+			}
+		}
+	}
+
+	// 3. KPAD ch 1..6 & VPAD ch 1 Online CSS/SSS/Practice routing + Stage Strike lock parity (P1, P5)
+	void TestKpadAndVpadOnlineRoutingAndStageStrikeLock()
+	{
+		using namespace Smash4Online;
+
+		for (uint8_t activeCh = 1u; activeCh < 7u; ++activeCh)
+		{
+			LocalOnlinePadBinding activeB{ LocalPadSource::Kpad, 0u, activeCh, 0u, true };
+
+			// Online CSS: active KPAD ch 1..6 routes cleanly; idle KPAD ch 0 is neutralized.
+			NTMP_CHECK(EvaluatePadChannelOnlineRoute(
+				LocalPadSource::Kpad, static_cast<int>(activeCh), activeB,
+				/*onlineCssSession=*/true, /*inStageStrike=*/false, /*inPracticeQueue=*/false,
+				CodePromptKind::None, /*isLaunchingMatch=*/false, /*hasActiveInputNow=*/false,
+				/*canSwitchToThisChannel=*/false) == PadChannelOnlineRoute::RouteToOnlineFilter);
+
+			NTMP_CHECK(EvaluatePadChannelOnlineRoute(
+				LocalPadSource::Kpad, 0, activeB,
+				true, false, false, CodePromptKind::None, false, false, false) ==
+				PadChannelOnlineRoute::NeutralizeSecondary);
+
+			// Offline Local Smash: non-active KPAD channels are NEVER neutralized!
+			NTMP_CHECK(EvaluatePadChannelOnlineRoute(
+				LocalPadSource::Kpad, 0, activeB,
+				false, false, false, CodePromptKind::None, false, false, false) !=
+				PadChannelOnlineRoute::NeutralizeSecondary);
+			const int otherOfflineCh = (activeCh == 5u) ? 6 : 5;
+			NTMP_CHECK(EvaluatePadChannelOnlineRoute(
+				LocalPadSource::Kpad, otherOfflineCh, activeB,
+				false, false, false, CodePromptKind::None, false, false, false) ==
+				PadChannelOnlineRoute::PassThroughOffline);
+
+			// Stage Strike lock on KPAD ch activeCh: allows ONLY activeCh, blocks all other KPAD, VPAD, GC 0..7.
+			bool startNeedRel = false;
+			bool prevPlus = false;
+			const auto okRes = EvaluateStageSelectControllerFilter(
+				LocalPadSource::Kpad, static_cast<int>(activeCh),
+				LocalPadSource::Kpad, 0u, /*anyonePicks=*/true, /*plusHeldNow=*/true,
+				startNeedRel, prevPlus, false, true, false, false, activeCh, 0u);
+			NTMP_CHECK(!okRes.blockAll);
+			NTMP_CHECK(okRes.triggerRandom);
+
+			for (int otherCh = 0; otherCh < 7; ++otherCh)
+			{
+				if (otherCh == static_cast<int>(activeCh))
+					continue;
+				bool s2 = false, p2 = false;
+				const auto blocked = EvaluateStageSelectControllerFilter(
+					LocalPadSource::Kpad, otherCh,
+					LocalPadSource::Kpad, 0u, false, false, s2, p2, false, true, false, false, activeCh, 0u);
+				NTMP_CHECK(blocked.blockAll);
+			}
+			for (int gp = 0; gp < 8; ++gp)
+			{
+				bool s2 = false, p2 = false;
+				const auto blocked = EvaluateStageSelectControllerFilter(
+					LocalPadSource::GameCube, gp,
+					LocalPadSource::Kpad, 0u, false, false, s2, p2, false, true, false, false, activeCh, 0u);
+				NTMP_CHECK(blocked.blockAll);
+			}
+		}
+
+		// Stage Strike lock on GC Adapter #2 Port 5..8 (ports 4..7): must NOT collide with Ports 1..4 (0..3)!
+		for (uint32_t lockedGc = 4u; lockedGc < 8u; ++lockedGc)
+		{
+			for (int testPort = 0; testPort < 8; ++testPort)
+			{
+				bool s = false, p = false;
+				const auto res = EvaluateStageSelectControllerFilter(
+					LocalPadSource::GameCube, testPort,
+					LocalPadSource::GameCube, lockedGc, false, false, s, p);
+				NTMP_CHECK(res.blockAll == (testPort != static_cast<int>(lockedGc)));
+			}
+		}
+
+		// Stage Strike lock on VPAD ch 1: allows ch 1, blocks ch 0.
+		{
+			bool s = false, p = false;
+			NTMP_CHECK(!EvaluateStageSelectControllerFilter(
+				LocalPadSource::Vpad, 1, LocalPadSource::Vpad, 0u, false, false, s, p,
+				false, true, false, false, 0u, 1u).blockAll);
+			NTMP_CHECK(EvaluateStageSelectControllerFilter(
+				LocalPadSource::Vpad, 0, LocalPadSource::Vpad, 0u, false, false, s, p,
+				false, true, false, false, 0u, 1u).blockAll);
+		}
+	}
+
+	// 4. Simultaneous plugged Port 1 drift/bump resistance + deliberate idle switch (P2, P4)
+	void TestMultiPortDriftAndBumpResistance()
+	{
+		using namespace Smash4Online;
+
+		// Port 1 stick drift (candidateDigitalButtonPressed == false): NEVER hijacks Port 2, even if idle forever!
+		NTMP_CHECK(!CanSwitchOnlineActivePad(true, false, 10000u, 10u, false));
+		NTMP_CHECK(!CanSwitchOnlineActivePad(false, false, 10000u, 10u, false));
+
+		// Port 2 actively pressed right now: Port 1 digital bump MUST NOT hijack!
+		NTMP_CHECK(!CanSwitchOnlineActivePad(true, true, 500u, 400u, true));
+
+		// Port 2 active within last < kOnlinePadSwitchIdleFrames (e.g. 5 frames ago): Port 1 bump MUST NOT hijack!
+		NTMP_CHECK(!CanSwitchOnlineActivePad(true, false, 505u, 500u, true));
+		NTMP_CHECK(!CanSwitchOnlineActivePad(true, false, 500u + kOnlinePadSwitchIdleFrames - 1u, 500u, true));
+
+		// Port 2 idle >= kOnlinePadSwitchIdleFrames AND deliberate digital button press on Port 1: switch allowed!
+		NTMP_CHECK(CanSwitchOnlineActivePad(true, false, 500u + kOnlinePadSwitchIdleFrames, 500u, true));
+
+		// Port 2 physically unplugged AND deliberate digital button press on Port 1: immediate switch allowed!
+		NTMP_CHECK(CanSwitchOnlineActivePad(false, false, 501u, 500u, true));
+
+		// Secondary GC ports MUST be neutralized during Online Practice Queue even when blockOthers == false
+		// (matches EvaluatePadChannelOnlineRoute for VPAD/KPAD), while offline 2P-8P stays unblocked!
+		NTMP_CHECK(ShouldNeutralizeInactiveGcPort(/*blockOthers=*/false, /*inPracticeQueue=*/true));
+		NTMP_CHECK(ShouldNeutralizeInactiveGcPort(/*blockOthers=*/true, /*inPracticeQueue=*/false));
+		NTMP_CHECK(ShouldNeutralizeInactiveGcPort(/*blockOthers=*/true, /*inPracticeQueue=*/true));
+		NTMP_CHECK(!ShouldNeutralizeInactiveGcPort(/*blockOthers=*/false, /*inPracticeQueue=*/false));
+	}
+
+	// 5. OfflineInputDelayControllerBank 8-port GC + 7-channel KPAD parity (P3)
+	void TestOfflineInputDelayEightGcSevenKpad()
+	{
+		using namespace ForGloryOnline;
+
+		OfflineInputDelayControllerBank bank;
+
+		// All 8 GC ports (including Adapter #2 ports 4..7) delay independently across 2f guest-frame stepping.
+		for (int p = 0; p < 8; ++p)
+		{
+			OfflineGcPadSample s0{};
+			s0.connected = true;
+			s0.buttons = static_cast<uint16_t>(0x0100u + p);
+			NTMP_CHECK(bank.ApplyGcPortAtFrame(p, 2u, 10u, s0));
+			NTMP_CHECK(s0.buttons == static_cast<uint16_t>(0x0100u + p)); // warmup emits frame 10
+
+			OfflineGcPadSample s1{};
+			s1.connected = true;
+			s1.buttons = static_cast<uint16_t>(0x0200u + p);
+			NTMP_CHECK(bank.ApplyGcPortAtFrame(p, 2u, 11u, s1));
+			NTMP_CHECK(s1.buttons == static_cast<uint16_t>(0x0100u + p)); // delayed 2f -> still frame 10
+
+			OfflineGcPadSample s2{};
+			s2.connected = true;
+			s2.buttons = static_cast<uint16_t>(0x0300u + p);
+			NTMP_CHECK(bank.ApplyGcPortAtFrame(p, 2u, 12u, s2));
+			NTMP_CHECK(s2.buttons == static_cast<uint16_t>(0x0100u + p)); // frame 12 emits frame 10
+
+			OfflineGcPadSample s3{};
+			s3.connected = true;
+			s3.buttons = static_cast<uint16_t>(0x0400u + p);
+			NTMP_CHECK(bank.ApplyGcPortAtFrame(p, 2u, 13u, s3));
+			NTMP_CHECK(s3.buttons == static_cast<uint16_t>(0x0200u + p)); // frame 13 emits frame 11!
+		}
+
+		// Subframe burst delay on Adapter #2 Port 7 (global index 7).
+		OfflineInputDelayControllerBank subframeBank;
+		{
+			OfflineGcFramePacket p10{};
+			p10.connected = true;
+			p10.count = 2u;
+			p10.samples[0].connected = true;
+			p10.samples[0].buttons = 0x0001u;
+			p10.samples[1].connected = true;
+			p10.samples[1].buttons = 0x0002u;
+			NTMP_CHECK(subframeBank.ApplyGcSubframePacketAtFrame(7, 1u, 100u, p10));
+			NTMP_CHECK(p10.count == 2u && p10.samples[1].buttons == 0x0002u);
+
+			OfflineGcFramePacket p11{};
+			p11.connected = true;
+			p11.count = 1u;
+			p11.samples[0].connected = true;
+			p11.samples[0].buttons = 0x0004u;
+			NTMP_CHECK(subframeBank.ApplyGcSubframePacketAtFrame(7, 1u, 101u, p11));
+			NTMP_CHECK(p11.samples[0].buttons == 0x0002u); // steady tail of frame 100
+		}
+
+		// Out-of-range GC ports fail closed.
+		{
+			OfflineGcPadSample bad{};
+			bad.connected = true;
+			NTMP_CHECK(!bank.ApplyGcPortAtFrame(-1, 2u, 10u, bad));
+			NTMP_CHECK(!bank.ApplyGcPortAtFrame(8, 2u, 10u, bad));
+		}
+
+		// All 7 KPAD channels (0..6, including 4..6 for 5P-8P local Smash) delay independently.
+		for (int ch = 0; ch < 7; ++ch)
+		{
+			uint32_t hold = static_cast<uint32_t>(1u << ch), trig = hold, rel = 0u;
+			float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f;
+			NTMP_CHECK(bank.ApplyKpadAtFrame(ch, 1u, 20u, hold, trig, rel, lx, ly, rx, ry));
+			NTMP_CHECK(hold == static_cast<uint32_t>(1u << ch));
+
+			hold = 0x8000u;
+			trig = 0x8000u;
+			rel = 0u;
+			NTMP_CHECK(bank.ApplyKpadAtFrame(ch, 1u, 21u, hold, trig, rel, lx, ly, rx, ry));
+			NTMP_CHECK(hold == static_cast<uint32_t>(1u << ch)); // delayed 1f -> frame 20
+
+			hold = 0u;
+			trig = 0u;
+			rel = 0u;
+			NTMP_CHECK(bank.ApplyKpadAtFrame(ch, 1u, 22u, hold, trig, rel, lx, ly, rx, ry));
+			NTMP_CHECK(hold == 0x8000u); // frame 22 emits frame 21!
+		}
+		{
+			uint32_t h = 1u, t = 1u, r = 0u;
+			float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f;
+			NTMP_CHECK(!bank.ApplyKpadAtFrame(-1, 1u, 20u, h, t, r, lx, ly, rx, ry));
+			NTMP_CHECK(!bank.ApplyKpadAtFrame(7, 1u, 20u, h, t, r, lx, ly, rx, ry));
+		}
+	}
+
+	// 6. Non-destructive per-slot appState + 0xDBC[0..7] tag persistence across Local <-> Online (T1, T2)
+	void TestNonDestructivePerSlotTagPersistence()
+	{
+		using namespace ForGloryOnline::Hygiene;
+
+		// Scenario A: 8P Local Smash -> Online 1v1 -> Exit back to Local Smash (ALL 8 slots preserved!)
+		{
+			OnlinePersistentTagOverlay ov{};
+			const std::array<uint8_t, 8> local8p{ 3u, 7u, 12u, 25u, 40u, 51u, 62u, 73u };
+			uint8_t remIdx = kNoNameTagIdx;
+			NTMP_CHECK(ov.SnapshotOnOnlineEnter(local8p, remIdx, false));
+			NTMP_CHECK(remIdx == 3u);
+
+			std::array<uint8_t, 8> restored{};
+			NTMP_CHECK(ov.BuildOfflineRestoreTable(remIdx, true, restored));
+			NTMP_CHECK(restored == local8p);
+		}
+
+		// Scenario B: 4P Local Smash -> Online Room Guest (slot 2) -> Guest changes tag to 19 -> Exit to Local Smash
+		{
+			OnlinePersistentTagOverlay ov{};
+			const std::array<uint8_t, 8> local4p{ 3u, 7u, 12u, 25u, 120u, 120u, 120u, 120u };
+			uint8_t remIdx = kNoNameTagIdx;
+			NTMP_CHECK(ov.SnapshotOnOnlineEnter(local4p, remIdx, false));
+			NTMP_CHECK(remIdx == 3u);
+
+			// Guest changes tag to 19 while sitting in Room slot 2.
+			ov.OnOnlineLocalTagChanged(19u);
+			remIdx = 19u;
+
+			std::array<uint8_t, 8> restored{};
+			NTMP_CHECK(ov.BuildOfflineRestoreTable(remIdx, true, restored));
+			NTMP_CHECK(restored[0] == 19u);
+			NTMP_CHECK(restored[1] == 7u);
+			NTMP_CHECK(restored[2] == 12u);
+			NTMP_CHECK(restored[3] == 25u);
+		}
+
+		// Scenario C: Online player switches to Tag 12 (which P3 held in Local Smash) -> retail uniqueness 0x03021370
+		{
+			OnlinePersistentTagOverlay ov{};
+			const std::array<uint8_t, 8> local4p{ 3u, 7u, 12u, 25u, 120u, 120u, 120u, 120u };
+			uint8_t remIdx = 3u;
+			(void)ov.SnapshotOnOnlineEnter(local4p, remIdx, false);
+			ov.OnOnlineLocalTagChanged(12u);
+
+			std::array<uint8_t, 8> restored{};
+			NTMP_CHECK(ov.BuildOfflineRestoreTable(12u, true, restored));
+			NTMP_CHECK(restored[0] == 12u);
+			NTMP_CHECK(restored[1] == 7u);
+			NTMP_CHECK(restored[2] == kNoNameTagIdx); // deduped cleanly
+			NTMP_CHECK(restored[3] == 25u);
+		}
+
+		// Scenario D: Offline Local Smash / Training slot 0 change overrides stale Online tag (T2)
+		{
+			OnlinePersistentTagOverlay ov{};
+			uint8_t remIdx = 3u; // stale Online tag from previous visit
+			ov.OnOfflineSlotTagSelected(0, 9u); // user picked Tag 9 in Local Smash / Training
+			ov.OnOfflineSlotTagSelected(2, 44u); // P3 changed offline; must NOT affect slot 0
+			const std::array<uint8_t, 8> liveOffline{ 9u, 7u, 44u, 25u, 120u, 120u, 120u, 120u };
+			NTMP_CHECK(ov.SnapshotOnOnlineEnter(liveOffline, remIdx, false));
+			NTMP_CHECK(remIdx == 9u);
+
+			// User goes back offline, switches slot 0 explicitly to "No Name" (120), then enters Online.
+			std::array<uint8_t, 8> restored{};
+			NTMP_CHECK(ov.BuildOfflineRestoreTable(remIdx, true, restored));
+			NTMP_CHECK(restored == liveOffline);
+
+			ov.OnOfflineSlotTagSelected(0, kNoNameTagIdx);
+			const std::array<uint8_t, 8> liveNoName{ kNoNameTagIdx, 7u, 44u, 25u, 120u, 120u, 120u, 120u };
+			NTMP_CHECK(ov.SnapshotOnOnlineEnter(liveNoName, remIdx, false));
+			NTMP_CHECK(remIdx == kNoNameTagIdx);
+		}
+	}
+
+	// 7. Cross-boot tag-selection.json persistence & SyncCssNameTagFrame name-only boot lookup (T4)
+	void TestCrossBootTagPersistenceAndBootLookup()
+	{
+		using namespace ForGloryOnline::Hygiene;
+
+		// 7a. SyncCssNameTagFrame resolves cross-boot name-only tag (idx == 120, nameTag == "CLARK").
+		{
+			RememberedNameTagState rem{};
+			rem.idx = kNoNameTagIdx;
+			rem.nameTag = "CLARK";
+			rem.restoredThisCssVisit = false;
+			uint8_t liveIdx = kNoNameTagIdx;
+
+			auto lookup = [](uint8_t prefIdx, const std::string& expName, uint8_t& outIdx,
+			                 std::array<uint8_t, 60>& outKc, std::string& outName) noexcept -> bool {
+				(void)prefIdx;
+				if (expName == "CLARK")
+				{
+					outIdx = 17u;
+					outKc.fill(0x05u);
+					outName = "CLARK";
+					return true;
+				}
+				return false;
+			};
+
+			NTMP_CHECK(SyncCssNameTagFrame(liveIdx, 2u, rem, false, lookup));
+			NTMP_CHECK(liveIdx == 17u);
+			NTMP_CHECK(rem.idx == 17u);
+			NTMP_CHECK(rem.hasKeyConfig && rem.keyConfig[0] == 0x05u);
+			NTMP_CHECK(rem.restoredThisCssVisit);
+		}
+
+		// 7b. Missing/deleted saved tag clears cleanly on settle without spinning.
+		{
+			RememberedNameTagState rem{};
+			rem.idx = kNoNameTagIdx;
+			rem.nameTag = "DELETED";
+			rem.restoredThisCssVisit = false;
+			uint8_t liveIdx = kNoNameTagIdx;
+			auto lookupNone = [](uint8_t, const std::string&, uint8_t&, std::array<uint8_t, 60>&, std::string&) noexcept -> bool {
+				return false;
+			};
+			NTMP_CHECK(!SyncCssNameTagFrame(liveIdx, 2u, rem, false, lookupNone));
+			NTMP_CHECK(liveIdx == kNoNameTagIdx);
+			NTMP_CHECK(rem.idx == kNoNameTagIdx && rem.nameTag.empty());
+			NTMP_CHECK(rem.restoredThisCssVisit);
+		}
+
+		// 7c. Smash4Persistence tag-selection.json atomic round-trip, mode preservation, legacy fallback, dirty signal.
+		const auto tmpRoot = std::filesystem::temp_directory_path() /
+			("cemu_native_tag_multiport_test_" + std::to_string(
+				std::chrono::steady_clock::now().time_since_epoch().count()));
+		std::error_code ec;
+		std::filesystem::remove_all(tmpRoot, ec);
+		std::filesystem::create_directories(tmpRoot, ec);
+
+		const std::string dirStr = tmpRoot.string();
+		const std::string uid = "usr_001";
+
+		// Legacy last-tag.json backward compatibility
+		{
+			const auto legacyDir = tmpRoot / uid;
+			std::filesystem::create_directories(legacyDir, ec);
+			std::ofstream ofs(legacyDir / "last-tag.json", std::ios::binary | std::ios::trunc);
+			ofs << R"({"tag":"LEGACY"})";
+			ofs.close();
+
+			Smash4Persistence::SavedTagSelection sel{};
+			NTMP_CHECK(Smash4Persistence::LoadTagSelection(dirStr, uid, sel));
+			NTMP_CHECK(sel.mode == Smash4Persistence::TagSelectionMode::Last);
+			NTMP_CHECK(sel.EffectiveInitialTag() == "LEGACY");
+		}
+
+		// Pinned mode preserved when UpdateLastTagSelection updates lastTag on CSS pick!
+		{
+			Smash4Persistence::SavedTagSelection pinned{};
+			pinned.mode = Smash4Persistence::TagSelectionMode::Pinned;
+			pinned.pinnedTag = "MAIN";
+			pinned.lastTag = "ALT";
+			NTMP_CHECK(Smash4Persistence::SaveTagSelection(dirStr, uid, pinned));
+			NTMP_CHECK(Smash4Persistence::UpdateLastTagSelection(dirStr, uid, "SECOND"));
+
+			Smash4Persistence::SavedTagSelection loaded{};
+			NTMP_CHECK(Smash4Persistence::LoadTagSelection(dirStr, uid, loaded));
+			NTMP_CHECK(loaded.mode == Smash4Persistence::TagSelectionMode::Pinned);
+			NTMP_CHECK(loaded.pinnedTag == "MAIN");
+			NTMP_CHECK(loaded.lastTag == "SECOND");
+			NTMP_CHECK(loaded.EffectiveInitialTag() == "MAIN");
+		}
+
+		// None mode returns empty initial tag even if lastTag/pinnedTag exist.
+		{
+			Smash4Persistence::SavedTagSelection noneSel{};
+			noneSel.mode = Smash4Persistence::TagSelectionMode::None;
+			noneSel.pinnedTag = "MAIN";
+			noneSel.lastTag = "SECOND";
+			NTMP_CHECK(Smash4Persistence::SaveTagSelection(dirStr, uid, noneSel));
+			Smash4Persistence::SavedTagSelection loaded{};
+			NTMP_CHECK(Smash4Persistence::LoadTagSelection(dirStr, uid, loaded));
+			NTMP_CHECK(loaded.mode == Smash4Persistence::TagSelectionMode::None);
+			NTMP_CHECK(loaded.EffectiveInitialTag().empty());
+		}
+
+		// 10-UTF-16-unit clamping + ASCII control stripping.
+		{
+			NTMP_CHECK(Smash4Persistence::UpdateLastTagSelection(dirStr, uid, "AB\x01\x02" "CDEFGHIJKLMNO"));
+			Smash4Persistence::SavedTagSelection loaded{};
+			NTMP_CHECK(Smash4Persistence::LoadTagSelection(dirStr, uid, loaded));
+			NTMP_CHECK(loaded.lastTag == "ABCDEFGHIJ");
+		}
+
+		// Clearing a persisted tag to "" ("No Name") while logged out (uid == "") MUST NOT be skipped!
+		{
+			const std::string emptyUid;
+			Smash4Persistence::SavedTagSelection seed{};
+			seed.mode = Smash4Persistence::TagSelectionMode::Last;
+			seed.lastTag = "CLARK";
+			NTMP_CHECK(Smash4Persistence::SaveTagSelection(dirStr, emptyUid, seed));
+
+			Smash4Persistence::TagSaveDedupTracker dedup{};
+			// Fresh boot: dedup.hasSaved == false, so clearing to "" under uid == "" MUST execute.
+			NTMP_CHECK(!dedup.ShouldSkip("", emptyUid));
+			dedup.RecordSaved("", emptyUid);
+			NTMP_CHECK(Smash4Persistence::UpdateLastTagSelection(dirStr, emptyUid, ""));
+
+			Smash4Persistence::SavedTagSelection reloaded{};
+			NTMP_CHECK(Smash4Persistence::LoadTagSelection(dirStr, emptyUid, reloaded));
+			NTMP_CHECK(reloaded.lastTag.empty());
+			NTMP_CHECK(reloaded.EffectiveInitialTag().empty());
+
+			// Duplicate "" write for same emptyUid IS skipped once recorded; switching uid writes cleanly.
+			NTMP_CHECK(dedup.ShouldSkip("", emptyUid));
+			NTMP_CHECK(!dedup.ShouldSkip("", uid));
+			dedup.Reset();
+			NTMP_CHECK(!dedup.ShouldSkip("", emptyUid));
+		}
+
+		// Controls dirty signal file creation for launcher/cloud sync.
+		{
+			NTMP_CHECK(Smash4Persistence::TouchControlsDirtySignal(dirStr, uid));
+			const auto sigPath = tmpRoot / uid / "controls-dirty.signal";
+			NTMP_CHECK(std::filesystem::is_regular_file(sigPath, ec) && !ec);
+			NTMP_CHECK(std::filesystem::file_size(sigPath, ec) > 0u && !ec);
+		}
+
+		std::filesystem::remove_all(tmpRoot, ec);
+	}
+
+	// 8. Randomized 500-round state-machine property test for OnlinePersistentTagOverlay
+	void TestPersistentTagOverlayPropertyRounds()
+	{
+		using namespace ForGloryOnline::Hygiene;
+
+		uint64_t rng = 0x464C4F5259303332ULL;
+		auto nextU32 = [&]() noexcept -> uint32_t {
+			rng ^= rng << 13u;
+			rng ^= rng >> 7u;
+			rng ^= rng << 17u;
+			return static_cast<uint32_t>(rng);
+		};
+
+		OnlinePersistentTagOverlay ov{};
+		std::array<uint8_t, 8> offlineTable{};
+		offlineTable.fill(kNoNameTagIdx);
+		uint8_t remIdx = kNoNameTagIdx;
+
+		auto assignOfflineRetailUnique = [&](int slot, uint8_t tag) {
+			if (tag < kNoNameTagIdx)
+			{
+				for (int i = 0; i < 8; ++i)
+				{
+					if (i != slot && offlineTable[static_cast<size_t>(i)] == tag)
+						offlineTable[static_cast<size_t>(i)] = kNoNameTagIdx;
+				}
+			}
+			offlineTable[static_cast<size_t>(slot)] = tag;
+			ov.OnOfflineSlotTagSelected(slot, tag);
+		};
+
+		for (int round = 0; round < 500; ++round)
+		{
+			// Offline phase: 0..4 random Local Smash 8P tag edits across slots 0..7.
+			const int edits = static_cast<int>(nextU32() % 5u);
+			bool offlineTouchedSlot0 = false;
+			for (int e = 0; e < edits; ++e)
+			{
+				const int slot = static_cast<int>(nextU32() % 8u);
+				const uint8_t tag = ((nextU32() % 6u) == 0u)
+					? kNoNameTagIdx
+					: static_cast<uint8_t>(nextU32() % 40u);
+				assignOfflineRetailUnique(slot, tag);
+				if (slot == 0)
+					offlineTouchedSlot0 = true;
+			}
+
+			const std::array<uint8_t, 8> preOnlineSnapshot = offlineTable;
+			const uint8_t expectedOnlineStart = offlineTouchedSlot0
+				? preOnlineSnapshot[0]
+				: ((remIdx < kNoNameTagIdx) ? remIdx : preOnlineSnapshot[0]);
+
+			(void)ov.SnapshotOnOnlineEnter(preOnlineSnapshot, remIdx, false);
+			NTMP_CHECK(remIdx == expectedOnlineStart);
+
+			// Online phase: optional explicit tag switch (including Room Guest slot 1..3).
+			uint8_t expectedSlot0AfterExit = preOnlineSnapshot[0];
+			if ((nextU32() % 2u) == 0u)
+			{
+				const uint8_t onlinePick = ((nextU32() % 5u) == 0u)
+					? kNoNameTagIdx
+					: static_cast<uint8_t>(nextU32() % 40u);
+				ov.OnOnlineLocalTagChanged(onlinePick);
+				remIdx = onlinePick;
+				expectedSlot0AfterExit = onlinePick;
+			}
+			else if (remIdx < kNoNameTagIdx)
+			{
+				expectedSlot0AfterExit = remIdx;
+			}
+
+			std::array<uint8_t, 8> restored{};
+			NTMP_CHECK(ov.BuildOfflineRestoreTable(remIdx, remIdx < kNoNameTagIdx, restored));
+			NTMP_CHECK(restored[0] == expectedSlot0AfterExit);
+
+			// Invariant 1: Every Local Smash P2-P8 tag NOT equal to slot 0's final tag is 100% invariant.
+			for (int s = 1; s < 8; ++s)
+			{
+				const uint8_t before = preOnlineSnapshot[static_cast<size_t>(s)];
+				if (expectedSlot0AfterExit < kNoNameTagIdx && before == expectedSlot0AfterExit)
+					NTMP_CHECK(restored[static_cast<size_t>(s)] == kNoNameTagIdx);
+				else
+					NTMP_CHECK(restored[static_cast<size_t>(s)] == before);
+			}
+
+			// Invariant 2: Retail global uniqueness across all 8 restored slots.
+			for (int a = 0; a < 8; ++a)
+			{
+				const uint8_t ta = restored[static_cast<size_t>(a)];
+				if (ta >= kNoNameTagIdx)
+					continue;
+				for (int b = a + 1; b < 8; ++b)
+					NTMP_CHECK(restored[static_cast<size_t>(b)] != ta);
+			}
+
+			offlineTable = restored;
+		}
+	}
+} // namespace
+
+int main()
+{
+	TestLocalOnlinePadBindingAndRetailPadSlots();
+	TestInitialPadAndAutoJoinParity();
+	TestKpadAndVpadOnlineRoutingAndStageStrikeLock();
+	TestMultiPortDriftAndBumpResistance();
+	TestOfflineInputDelayEightGcSevenKpad();
+	TestNonDestructivePerSlotTagPersistence();
+	TestCrossBootTagPersistenceAndBootLookup();
+	TestPersistentTagOverlayPropertyRounds();
+
+	if (g_failures != 0)
+	{
+		std::cerr << "[CemuNativeTagMultiportTest] FAILED with " << g_failures << " error(s)\n";
+		return 1;
+	}
+	std::cout << "[CemuNativeTagMultiportTest] ALL CHECKS PASSED\n";
+	return 0;
+}

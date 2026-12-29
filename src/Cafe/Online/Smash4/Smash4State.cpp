@@ -380,8 +380,11 @@ namespace Smash4Online::Detail
 	std::atomic<uint8_t> g_activeLocalSource{ static_cast<uint8_t>(LocalPadSource::Vpad) };
 	std::atomic<uint32_t> g_activeLocalGcPort{ 0u };
 	std::atomic<bool> g_localSourceExplicitlyChosen{ false };
+	LocalOnlinePadRuntimeState g_localOnlinePadState{};
 	std::atomic<uint8_t> g_connectedPhysicalGcPortMask{ 0u };
 	std::atomic<uint8_t> g_activePhysicalGcInputMask{ 0u };
+	ForGloryOnline::Hygiene::OnlinePersistentTagOverlay g_persistentTagOverlay{};
+	TagPersistenceSyncState g_tagPersistenceSync{};
 	std::atomic<bool> g_onSimStartReached{ false };
 	std::atomic<uint32_t> g_preFrame0StageUpdateTicks{ 0u };
 	std::atomic<bool> g_hasStageUpdateMainHook{ false };
@@ -837,6 +840,47 @@ namespace Smash4Online::Detail
 	std::atomic<bool> g_sssPendingRandomTrigger{ false };
 	std::atomic<uint8_t> g_sssLockedPadSource{ 0 };
 	std::atomic<uint32_t> g_sssLockedGcPort{ 0 };
+	std::atomic<uint32_t> g_sssLockedKpadChannel{ 0 };
+	std::atomic<uint32_t> g_sssLockedVpadChannel{ 0 };
+
+	LocalOnlinePadBinding LoadLocalOnlinePadBinding() noexcept
+	{
+		return LocalOnlinePadBinding::Unpack(g_localOnlinePadState.binding.load(std::memory_order_acquire));
+	}
+
+	bool StoreLocalOnlinePadBinding(const LocalOnlinePadBinding& binding, bool allowCssCursorRebind) noexcept
+	{
+		LocalOnlinePadBinding norm = binding;
+		norm.gcPort &= 7u;
+		if (norm.kpadChannel > 6u)
+			norm.kpadChannel = 6u;
+		norm.vpadChannel &= 1u;
+		const uint32_t packedNew = norm.Pack();
+		const uint32_t packedOld = g_localOnlinePadState.binding.exchange(packedNew, std::memory_order_acq_rel);
+		const LocalOnlinePadBinding oldB = LocalOnlinePadBinding::Unpack(packedOld);
+		g_activeLocalSource.store(static_cast<uint8_t>(norm.source), std::memory_order_release);
+		g_activeLocalGcPort.store(static_cast<uint32_t>(norm.gcPort), std::memory_order_release);
+		g_localSourceExplicitlyChosen.store(norm.explicitlyChosen, std::memory_order_release);
+		if (norm.source == LocalPadSource::Kpad)
+			Rollback::SetActiveLocalKpadChannel(static_cast<uint32_t>(norm.kpadChannel));
+		const bool padSlotChanged = (ResolveRetailPadSlot(norm) != ResolveRetailPadSlot(oldB));
+		if (allowCssCursorRebind && padSlotChanged)
+			g_localOnlinePadState.bindingEpoch.fetch_add(1u, std::memory_order_acq_rel);
+		return padSlotChanged || (packedNew != packedOld);
+	}
+
+	void ResetLocalOnlinePadBinding() noexcept
+	{
+		g_localOnlinePadState.Reset();
+		g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::Vpad), std::memory_order_release);
+		g_activeLocalGcPort.store(0u, std::memory_order_release);
+		g_localSourceExplicitlyChosen.store(false, std::memory_order_release);
+		g_sssLockedPadSource.store(0u, std::memory_order_release);
+		g_sssLockedGcPort.store(0u, std::memory_order_release);
+		g_sssLockedKpadChannel.store(0u, std::memory_order_release);
+		g_sssLockedVpadChannel.store(0u, std::memory_order_release);
+		Rollback::SetActiveLocalKpadChannel(0u);
+	}
 	bool g_sssStartNeedRelease = true;
 	bool g_sssPrevPlusHeld = false;
 	AnyonePicksCoordinator g_sssAnyonePicksCoord{};

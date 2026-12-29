@@ -2354,12 +2354,26 @@ namespace Smash4Online
 		for (uint16_t sid : randomPoolStages)
 			poolSig += std::to_string(sid) + ",";
 
-		// Ensure an untouched GameCube controller is resolved before locking StageSelectScene
+		// Ensure an untouched controller is resolved before locking StageSelectScene
 		// cursor control (e.g. Room Guest who entered via S4CP auto-lock without prior CSS input).
 		SeedInitialLocalPadSourceIfUnchosen();
-		// Lock StageSelectScene cursor control strictly to the single active local controller.
-		g_sssLockedPadSource.store(g_activeLocalSource.load(std::memory_order_acquire), std::memory_order_release);
-		g_sssLockedGcPort.store(g_activeLocalGcPort.load(std::memory_order_acquire), std::memory_order_release);
+		const LocalOnlinePadBinding lockedPad = LoadLocalOnlinePadBinding();
+		// Lock StageSelectScene cursor control strictly to the single active local controller
+		// (supports VPAD 0..1, KPAD ch 0..6, and GameCube Adapter #1/#2 ports 0..7).
+		g_sssLockedPadSource.store(static_cast<uint8_t>(lockedPad.source), std::memory_order_release);
+		g_sssLockedGcPort.store(static_cast<uint32_t>(lockedPad.gcPort & 7u), std::memory_order_release);
+		g_sssLockedKpadChannel.store(static_cast<uint32_t>(lockedPad.kpadChannel), std::memory_order_release);
+		g_sssLockedVpadChannel.store(static_cast<uint32_t>(lockedPad.vpadChannel & 1u), std::memory_order_release);
+		// Sync retail GameState + 0x4C4 (read by StageSelectSceneBase 0x022410FC) so native
+		// UiPadManager locks cleanly to our exact padSlot (0, 2..8, 9..16) and shows authentic glyphs,
+		// or leaves all pads enabled (-1) when unchosen so cold-boot Guests can promote any controller.
+		if (IsGuestWritable(kVaCssSelectionBlock + kCssStageSelectPadSlotOff, 4u))
+		{
+			const uint32_t sssGuestPadSlot = lockedPad.explicitlyChosen
+				? static_cast<uint32_t>(static_cast<int32_t>(ResolveRetailPadSlot(lockedPad)))
+				: 0xFFFFFFFFu;
+			WriteBE32(kVaCssSelectionBlock + kCssStageSelectPadSlotOff, sssGuestPadSlot);
+		}
 		g_s4ssLocalCursorValid.store(false, std::memory_order_release);
 		g_s4ssLocalCursorX.store(-1, std::memory_order_relaxed);
 		g_s4ssLocalCursorY.store(-1, std::memory_order_relaxed);

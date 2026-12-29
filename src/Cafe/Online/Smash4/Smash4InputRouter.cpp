@@ -13,11 +13,6 @@
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #endif
 
-namespace Rollback
-{
-	void SetActiveLocalKpadChannel(uint32_t channel) noexcept;
-}
-
 namespace Smash4Online::Detail
 {
 	namespace
@@ -157,39 +152,50 @@ namespace Smash4Online::Detail
 		const SelfTestPadConfig stPad = GetCachedSelfTestPadConfig();
 		if (stPad.mode == SelfTestPadMode::GcPort)
 		{
-			g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::GameCube), std::memory_order_release);
-			g_activeLocalGcPort.store(stPad.gcPort & 7u, std::memory_order_release);
-			g_localSourceExplicitlyChosen.store(true, std::memory_order_release);
+			LocalOnlinePadBinding b{};
+			b.source = LocalPadSource::GameCube;
+			b.gcPort = static_cast<uint8_t>(stPad.gcPort & 7u);
+			b.explicitlyChosen = true;
+			StoreLocalOnlinePadBinding(b, /*allowCssCursorRebind=*/false);
 			return;
 		}
 		if (stPad.mode == SelfTestPadMode::MappedKpad)
 		{
-			g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::Kpad), std::memory_order_release);
-			g_localSourceExplicitlyChosen.store(true, std::memory_order_release);
+			LocalOnlinePadBinding b{};
+			b.source = LocalPadSource::Kpad;
+			b.kpadChannel = 0u;
+			b.explicitlyChosen = true;
+			StoreLocalOnlinePadBinding(b, /*allowCssCursorRebind=*/false);
 			return;
 		}
-		if (g_localSourceExplicitlyChosen.load(std::memory_order_acquire))
+		const LocalOnlinePadBinding cur = LoadLocalOnlinePadBinding();
+		if (cur.explicitlyChosen)
 			return;
 		uint32 physGcPort = 0u;
 		const bool hasPhysGc = nsyshid::GameCubeAdapterDevice::TryDetectFirstConnectedPhysicalPort(physGcPort);
 		const auto& im = InputManager::instance();
 		const bool hasVpad0 = HasAnyMappedControl(im.get_vpad_controller(0).get());
-		bool hasKpad0 = false;
-		for (int ch = 0; ch < 4; ++ch)
+		bool hasKpad = false;
+		uint32_t firstKpadCh = 0u;
+		for (size_t ch = 0u; ch < InputManager::kMaxWPADControllers; ++ch)
 		{
 			if (HasAnyMappedControl(im.get_wpad_controller(ch).get()))
 			{
-				hasKpad0 = true;
+				hasKpad = true;
+				firstKpadCh = static_cast<uint32_t>(ch);
 				break;
 			}
 		}
-		const auto curSrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
-		const uint32_t curGcPort = g_activeLocalGcPort.load(std::memory_order_acquire);
 		const auto resolved = ResolveInitialLocalPadSource(
-			false, curSrc, curGcPort, hasPhysGc, physGcPort, hasVpad0, hasKpad0);
-		g_activeLocalSource.store(static_cast<uint8_t>(resolved.source), std::memory_order_release);
+			false, cur.source, cur.gcPort, hasPhysGc, physGcPort, hasVpad0, hasKpad,
+			cur.kpadChannel, firstKpadCh);
+		LocalOnlinePadBinding next = cur;
+		next.source = resolved.source;
 		if (resolved.source == LocalPadSource::GameCube)
-			g_activeLocalGcPort.store(hasPhysGc ? (physGcPort & 7u) : resolved.gcPort, std::memory_order_release);
+			next.gcPort = static_cast<uint8_t>(hasPhysGc ? (physGcPort & 7u) : (resolved.gcPort & 7u));
+		else if (resolved.source == LocalPadSource::Kpad)
+			next.kpadChannel = static_cast<uint8_t>(std::min<uint32_t>(resolved.kpadChannel, 6u));
+		StoreLocalOnlinePadBinding(next, /*allowCssCursorRebind=*/false);
 	}
 
 	void BumpFilterSnapEpoch() noexcept
@@ -1068,7 +1074,7 @@ namespace Smash4Online
 			       std::fabs(rx) >= 0.35f || std::fabs(ry) >= 0.35f;
 		}
 
-		bool FilterCanonicalMenuInput(LocalPadSource src, int gcPort,
+		bool FilterCanonicalMenuInput(LocalPadSource src, int channelOrGcPort,
 		                              uint32_t& hold, uint32_t& trig, uint32_t& release,
 		                              float& lx, float& ly, float& rx, float& ry,
 		                              const MenuFilterSnapshot* preSnap = nullptr,
@@ -1104,20 +1110,25 @@ namespace Smash4Online
 				return false;
 			}
 			const bool inStageStrike = (curPhase == MatchLifecyclePhase::StageStriking) || g_inOnlineStageStrike.load(std::memory_order_acquire);
-			if (allowSourceSwitch && !inStageStrike && HasActiveCanonicalInput(hold, lx, ly, rx, ry))
-			{
-				g_activeLocalSource.store(static_cast<uint8_t>(src), std::memory_order_release);
-				if (src == LocalPadSource::GameCube && gcPort >= 0 && gcPort < 8)
-					g_activeLocalGcPort.store(static_cast<uint32_t>(gcPort), std::memory_order_release);
-				g_localSourceExplicitlyChosen.store(true, std::memory_order_release);
-			}
+			const int clampedPortOrCh = std::max(channelOrGcPort, 0);
+			const uint64_t bootFrameNow = Rollback::GetBootSwapCount();
 			if (curPhase == MatchLifecyclePhase::InMatchActive)
 			{
-				if (static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire)) == src &&
-				    (src != LocalPadSource::GameCube || static_cast<uint32_t>(gcPort) == g_activeLocalGcPort.load(std::memory_order_acquire)))
+				// Never hijack active local pad mid-match from a bumped secondary controller (P4).
+				const LocalOnlinePadBinding curB = LoadLocalOnlinePadBinding();
+				const bool matchesActive =
+					(curB.source == src) &&
+					((src == LocalPadSource::GameCube)
+						? (static_cast<uint32_t>(clampedPortOrCh) == curB.gcPort)
+						: ((src == LocalPadSource::Kpad)
+							? (static_cast<uint32_t>(clampedPortOrCh) == curB.kpadChannel)
+							: (static_cast<uint32_t>(clampedPortOrCh) == curB.vpadChannel)));
+				if (matchesActive)
 				{
 					g_lastInMatchVpadHold.store(hold, std::memory_order_relaxed);
 					g_lastPrimaryHoldCanonical.store(hold, std::memory_order_relaxed);
+					if (HasActiveCanonicalInput(hold, lx, ly, rx, ry))
+						g_localOnlinePadState.activePadLastActiveFrame.store(bootFrameNow, std::memory_order_release);
 					const uint32_t srcIdx = std::min<uint32_t>(static_cast<uint32_t>(src), 2u);
 					const bool plusNow = (hold & kMenuBtnPlus) != 0u;
 					const bool plusEdge = plusNow && !g_prevInMatchPlus[srcIdx];
@@ -1136,6 +1147,50 @@ namespace Smash4Online
 					}
 				}
 				return false;
+			}
+			if (allowSourceSwitch && !inStageStrike && HasActiveCanonicalInput(hold, lx, ly, rx, ry))
+			{
+				LocalOnlinePadBinding curB = LoadLocalOnlinePadBinding();
+				const bool samePad =
+					(curB.source == src) &&
+					((src == LocalPadSource::GameCube)
+						? (static_cast<uint32_t>(clampedPortOrCh) == curB.gcPort)
+						: ((src == LocalPadSource::Kpad)
+							? (static_cast<uint32_t>(clampedPortOrCh) == curB.kpadChannel)
+							: (static_cast<uint32_t>(clampedPortOrCh) == curB.vpadChannel)));
+				if (samePad)
+				{
+					if (!curB.explicitlyChosen)
+					{
+						curB.explicitlyChosen = true;
+						StoreLocalOnlinePadBinding(curB, /*allowCssCursorRebind=*/false);
+					}
+					g_localOnlinePadState.activePadLastActiveFrame.store(bootFrameNow, std::memory_order_release);
+				}
+				else
+				{
+					const bool onOnlineCssNow = preSnap ? preSnap->onlineCssSession : SnapshotMenuFilterState(curState).onlineCssSession;
+					const bool gcActiveNow = (curB.source == LocalPadSource::GameCube) &&
+					                         ((g_activePhysicalGcInputMask.load(std::memory_order_acquire) & (1u << curB.gcPort)) != 0u);
+					const uint64_t lastActF = g_localOnlinePadState.activePadLastActiveFrame.load(std::memory_order_acquire);
+					const bool allowSwitchNow = !onOnlineCssNow
+						? (!gcActiveNow)
+						: CanSwitchOnlineActivePad(true, gcActiveNow, bootFrameNow, lastActF, hold != 0u);
+					if (allowSwitchNow)
+					{
+						LocalOnlinePadBinding nextB = curB;
+						nextB.source = src;
+						if (src == LocalPadSource::GameCube && clampedPortOrCh < 8)
+							nextB.gcPort = static_cast<uint8_t>(clampedPortOrCh);
+						else if (src == LocalPadSource::Kpad && clampedPortOrCh < 7)
+							nextB.kpadChannel = static_cast<uint8_t>(clampedPortOrCh);
+						else if (src == LocalPadSource::Vpad && clampedPortOrCh < 2)
+							nextB.vpadChannel = static_cast<uint8_t>(clampedPortOrCh);
+						nextB.explicitlyChosen = true;
+						StoreLocalOnlinePadBinding(nextB, /*allowCssCursorRebind=*/onOnlineCssNow);
+						g_localOnlinePadState.activePadLastActiveFrame.store(bootFrameNow, std::memory_order_release);
+					}
+				}
 			}
 
 			constexpr uint32_t kBtnA     = kMenuBtnA;
@@ -1216,8 +1271,39 @@ namespace Smash4Online
 			// intercept START/+ rising edge for the seeded random stage pool.
 			if (inStageStrike)
 			{
-				const LocalPadSource lockedSrc = static_cast<LocalPadSource>(g_sssLockedPadSource.load(std::memory_order_acquire));
-				const uint32_t lockedGc = g_sssLockedGcPort.load(std::memory_order_acquire);
+				LocalPadSource lockedSrc = static_cast<LocalPadSource>(g_sssLockedPadSource.load(std::memory_order_acquire));
+				uint32_t lockedGc = g_sssLockedGcPort.load(std::memory_order_acquire) & 7u;
+				uint32_t lockedKpad = std::min<uint32_t>(g_sssLockedKpadChannel.load(std::memory_order_acquire), 6u);
+				uint32_t lockedVpad = g_sssLockedVpadChannel.load(std::memory_order_acquire) & 1u;
+				if (allowSourceSwitch && !g_localSourceExplicitlyChosen.load(std::memory_order_acquire) && hold != 0u)
+				{
+					const bool differs =
+						(src != lockedSrc) ||
+						(src == LocalPadSource::GameCube && static_cast<uint32_t>(clampedPortOrCh) != lockedGc) ||
+						(src == LocalPadSource::Kpad && static_cast<uint32_t>(clampedPortOrCh) != lockedKpad) ||
+						(src == LocalPadSource::Vpad && static_cast<uint32_t>(clampedPortOrCh) != lockedVpad);
+					if (differs)
+					{
+						LocalOnlinePadBinding promoted = LoadLocalOnlinePadBinding();
+						promoted.source = src;
+						if (src == LocalPadSource::GameCube && clampedPortOrCh < 8)
+							promoted.gcPort = static_cast<uint8_t>(clampedPortOrCh);
+						else if (src == LocalPadSource::Kpad && clampedPortOrCh < 7)
+							promoted.kpadChannel = static_cast<uint8_t>(clampedPortOrCh);
+						else if (src == LocalPadSource::Vpad && clampedPortOrCh < 2)
+							promoted.vpadChannel = static_cast<uint8_t>(clampedPortOrCh);
+						promoted.explicitlyChosen = true;
+						StoreLocalOnlinePadBinding(promoted, /*allowCssCursorRebind=*/false);
+						g_sssLockedPadSource.store(static_cast<uint8_t>(promoted.source), std::memory_order_release);
+						g_sssLockedGcPort.store(static_cast<uint32_t>(promoted.gcPort), std::memory_order_release);
+						g_sssLockedKpadChannel.store(static_cast<uint32_t>(promoted.kpadChannel), std::memory_order_release);
+						g_sssLockedVpadChannel.store(static_cast<uint32_t>(promoted.vpadChannel), std::memory_order_release);
+						lockedSrc = promoted.source;
+						lockedGc = promoted.gcPort;
+						lockedKpad = promoted.kpadChannel;
+						lockedVpad = promoted.vpadChannel;
+					}
+				}
 				const bool anyonePicks = g_sssAnyonePicksActive.load(std::memory_order_acquire);
 				bool allowYOmegaToggle = false;
 				bool allowBCloseDrawer = false;
@@ -1230,7 +1316,7 @@ namespace Smash4Online
 					stripPageTurnLR = ForGloryOnline::Extensions::IsRankedSssActive();
 				}
 #endif
-				const int chOrPort = (src == LocalPadSource::GameCube) ? gcPort : 0;
+				const int chOrPort = clampedPortOrCh;
 				const bool sssLive = (g_sssLifecycle.load(std::memory_order_acquire) == SssSceneLifecycle::Live);
 				const uint32_t sssFrames = g_sssUpdateFrames.load(std::memory_order_acquire);
 				StageSelectInputFilterResult res{};
@@ -1240,7 +1326,8 @@ namespace Smash4Online
 					res = EvaluateStageSelectControllerFilter(
 						src, chOrPort, lockedSrc, lockedGc, anyonePicks,
 						(hold & kBtnPlus) != 0u, g_sssStartNeedRelease, g_sssPrevPlusHeld,
-						allowYOmegaToggle, sssInteractiveReady, allowBCloseDrawer, stripPageTurnLR);
+						allowYOmegaToggle, sssInteractiveReady, allowBCloseDrawer, stripPageTurnLR,
+						lockedKpad, lockedVpad);
 				}
 				if (res.blockAll)
 				{
@@ -2066,8 +2153,12 @@ namespace Smash4Online
 				if (HasActiveLocalCssSubWidget())
 					return consumedQuickChat;
 				SeedInitialLocalPadSourceIfUnchosen();
-				const auto primarySrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
-				const uint32_t primaryGcPort = g_activeLocalGcPort.load(std::memory_order_acquire);
+				const LocalOnlinePadBinding primaryBinding = LoadLocalOnlinePadBinding();
+				const auto primarySrc = primaryBinding.source;
+				const uint32_t primaryGcPort = primaryBinding.gcPort;
+				const uint32_t primaryPadCh = (primarySrc == LocalPadSource::Kpad)
+					? static_cast<uint32_t>(primaryBinding.kpadChannel)
+					: static_cast<uint32_t>(primaryBinding.vpadChannel);
 				uint32_t cssF = 0;
 				uint32_t transF = 0;
 				bool hasOptTeams = false;
@@ -2095,12 +2186,14 @@ namespace Smash4Online
 					 IsLocalCursorActiveForSlot(localSlot));
 				if (ShouldInjectCssAutoJoinA(
 						src,
-						static_cast<uint32_t>(std::max(gcPort, 0)),
+						static_cast<uint32_t>(clampedPortOrCh),
 						primarySrc,
 						primaryGcPort,
 						inInitialAutoJoin || inTransitionAutoJoin,
 						slotAlreadyJoined,
-						hold))
+						hold,
+						static_cast<uint32_t>(clampedPortOrCh),
+						primaryPadCh))
 				{
 					const uint32_t baseF = inInitialAutoJoin ? 22u : transF;
 					const uint32_t phase = (cssF - baseF) % 16u;
@@ -2353,34 +2446,40 @@ namespace Smash4Online
 			}
 		}
 		const State curState = g_state.load(std::memory_order_acquire);
-		if (channel != 0)
+		const MenuFilterSnapshot snap = SnapshotMenuFilterState(curState);
+		const bool inStageStrike = (curState == State::StageStriking) || g_inOnlineStageStrike.load(std::memory_order_acquire);
+		const bool inPractice = g_inPracticeQueue.load(std::memory_order_acquire);
+		const bool isLaunching = (curState == State::LaunchingMatch);
+		const LocalOnlinePadBinding activeB = LoadLocalOnlinePadBinding();
+		const uint64_t frameNow = Rollback::GetBootSwapCount();
+		const bool activeInputNow = HasActiveCanonicalInput(hold, lx, ly, rx, ry);
+		const bool gcActiveNow = (activeB.source == LocalPadSource::GameCube) &&
+		                         ((g_activePhysicalGcInputMask.load(std::memory_order_acquire) & (1u << activeB.gcPort)) != 0u);
+		const bool canSwitch = !dualGc.suppressSourceSwitch &&
+		                       CanSwitchOnlineActivePad(true, gcActiveNow, frameNow,
+		                                                g_localOnlinePadState.activePadLastActiveFrame.load(std::memory_order_acquire),
+		                                                hold != 0u);
+		const PadChannelOnlineRoute route = EvaluatePadChannelOnlineRoute(
+			LocalPadSource::Vpad, channel, activeB,
+			snap.onlineCssSession, inStageStrike, inPractice, snap.prompt, isLaunching,
+			activeInputNow, canSwitch);
+		if (route == PadChannelOnlineRoute::NeutralizeSecondary)
 		{
-			const MenuFilterSnapshot snap = SnapshotMenuFilterState(curState);
-			const bool inPractice = g_inPracticeQueue.load(std::memory_order_acquire);
-			if (ShouldRouteSecondaryPadChannelToOnlineFilter(channel, inPractice, snap.prompt))
-			{
-				return FilterCanonicalMenuInput(LocalPadSource::Vpad, -1, hold, trig, release, lx, ly, rx, ry, &snap, !dualGc.suppressSourceSwitch);
-			}
-			const bool block = snap.onlineCssSession || snap.prompt != CodePromptKind::None;
-			if (block || curState == State::StageStriking || curState == State::LaunchingMatch ||
-			    g_inOnlineStageStrike.load(std::memory_order_acquire))
-			{
-				hold = trig = release = 0u;
-				lx = ly = rx = ry = 0.0f;
-				return true;
-			}
-#if defined(ENABLE_4GLORY_PLUGIN)
-			if (IsForGloryMode() && ForGloryOnline::Extensions::GetEffectiveOfflineInputDelayFrames() > 0)
-				return ForGloryOnline::Extensions::ApplyOfflineVpadDelay(channel, hold, trig, release, lx, ly, rx, ry);
-#endif
-			return false;
+			hold = trig = release = 0u;
+			lx = ly = rx = ry = 0.0f;
+			return true;
 		}
-		const bool menuModified = FilterCanonicalMenuInput(LocalPadSource::Vpad, -1, hold, trig, release, lx, ly, rx, ry, nullptr, !dualGc.suppressSourceSwitch);
+		bool menuModified = false;
+		if (route == PadChannelOnlineRoute::RouteToOnlineFilter)
+		{
+			menuModified = FilterCanonicalMenuInput(
+				LocalPadSource::Vpad, channel, hold, trig, release, lx, ly, rx, ry, &snap, !dualGc.suppressSourceSwitch);
+		}
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (curState != State::LaunchingMatch && IsForGloryMode() && ForGloryOnline::Extensions::GetEffectiveOfflineInputDelayFrames() > 0)
 		{
 			if (ForGloryOnline::Extensions::ApplyOfflineVpadDelay(channel, hold, trig, release, lx, ly, rx, ry))
-				return true;
+				menuModified = true;
 		}
 #endif
 		return menuModified;
@@ -2418,68 +2517,43 @@ namespace Smash4Online
 		auto fromCanonical = [&](uint32_t v) noexcept -> uint32_t {
 			return isWiimote ? CanonicalToWiimoteButtons(v, devType) : CanonicalToProButtons(v);
 		};
-		auto noteActiveKpadChannelIfMenuActive = [&](uint32_t canonHold) noexcept {
-			if (dualGc.suppressSourceSwitch)
-				return;
-			if (channel < 0 || channel >= static_cast<int>(InputManager::kMaxWPADControllers))
-				return;
-			const MatchLifecyclePhase phaseNow = GetMatchLifecyclePhase();
-			if (phaseNow == MatchLifecyclePhase::LaunchingMatch ||
-			    phaseNow == MatchLifecyclePhase::ReturningToCss ||
-			    phaseNow == MatchLifecyclePhase::MatchEndedPendingExit ||
-			    phaseNow == MatchLifecyclePhase::InMatchActive ||
-			    phaseNow == MatchLifecyclePhase::StageStriking ||
-			    g_inOnlineStageStrike.load(std::memory_order_acquire))
-			{
-				return;
-			}
-			if (HasActiveCanonicalInput(canonHold, lx, ly, rx, ry))
-				Rollback::SetActiveLocalKpadChannel(static_cast<uint32_t>(channel));
-		};
-		if (channel != 0)
-		{
-			const MenuFilterSnapshot snap = SnapshotMenuFilterState(curState);
-			const bool inPractice = g_inPracticeQueue.load(std::memory_order_acquire);
-			if (ShouldRouteSecondaryPadChannelToOnlineFilter(channel, inPractice, snap.prompt))
-			{
-				uint32_t ch = toCanonical(hold);
-				uint32_t ct = toCanonical(trig);
-				uint32_t cr = toCanonical(release);
-				noteActiveKpadChannelIfMenuActive(ch);
-				if (FilterCanonicalMenuInput(LocalPadSource::Kpad, -1, ch, ct, cr, lx, ly, rx, ry, &snap, !dualGc.suppressSourceSwitch))
-				{
-					hold = fromCanonical(ch);
-					trig = fromCanonical(ct);
-					release = fromCanonical(cr);
-					return true;
-				}
-				return false;
-			}
-			const bool block = snap.onlineCssSession || snap.prompt != CodePromptKind::None;
-			if (block || curState == State::StageStriking || curState == State::LaunchingMatch ||
-			    g_inOnlineStageStrike.load(std::memory_order_acquire))
-			{
-				hold = trig = release = 0u;
-				lx = ly = rx = ry = 0.0f;
-				return true;
-			}
-			noteActiveKpadChannelIfMenuActive(toCanonical(hold));
-#if defined(ENABLE_4GLORY_PLUGIN)
-			if (IsForGloryMode() && ForGloryOnline::Extensions::GetEffectiveOfflineInputDelayFrames() > 0)
-				return ForGloryOnline::Extensions::ApplyOfflineKpadDelay(channel, hold, trig, release, lx, ly, rx, ry);
-#endif
-			return false;
-		}
+		const MenuFilterSnapshot snap = SnapshotMenuFilterState(curState);
+		const bool inStageStrike = (curState == State::StageStriking) || g_inOnlineStageStrike.load(std::memory_order_acquire);
+		const bool inPractice = g_inPracticeQueue.load(std::memory_order_acquire);
+		const bool isLaunching = (curState == State::LaunchingMatch);
+		const LocalOnlinePadBinding activeB = LoadLocalOnlinePadBinding();
+		const uint64_t frameNow = Rollback::GetBootSwapCount();
 		uint32_t ch = toCanonical(hold);
 		uint32_t ct = toCanonical(trig);
 		uint32_t cr = toCanonical(release);
-		noteActiveKpadChannelIfMenuActive(ch);
-		bool modified = FilterCanonicalMenuInput(LocalPadSource::Kpad, -1, ch, ct, cr, lx, ly, rx, ry, nullptr, !dualGc.suppressSourceSwitch);
-		if (modified)
+		const bool activeInputNow = HasActiveCanonicalInput(ch, lx, ly, rx, ry);
+		const bool gcActiveNow = (activeB.source == LocalPadSource::GameCube) &&
+		                         ((g_activePhysicalGcInputMask.load(std::memory_order_acquire) & (1u << activeB.gcPort)) != 0u);
+		const bool canSwitch = !dualGc.suppressSourceSwitch &&
+		                       CanSwitchOnlineActivePad(true, gcActiveNow, frameNow,
+		                                                g_localOnlinePadState.activePadLastActiveFrame.load(std::memory_order_acquire),
+		                                                ch != 0u);
+		const PadChannelOnlineRoute route = EvaluatePadChannelOnlineRoute(
+			LocalPadSource::Kpad, channel, activeB,
+			snap.onlineCssSession, inStageStrike, inPractice, snap.prompt, isLaunching,
+			activeInputNow, canSwitch);
+		if (route == PadChannelOnlineRoute::NeutralizeSecondary)
 		{
-			hold = fromCanonical(ch);
-			trig = fromCanonical(ct);
-			release = fromCanonical(cr);
+			hold = trig = release = 0u;
+			lx = ly = rx = ry = 0.0f;
+			return true;
+		}
+		bool modified = false;
+		if (route == PadChannelOnlineRoute::RouteToOnlineFilter)
+		{
+			modified = FilterCanonicalMenuInput(
+				LocalPadSource::Kpad, channel, ch, ct, cr, lx, ly, rx, ry, &snap, !dualGc.suppressSourceSwitch);
+			if (modified)
+			{
+				hold = fromCanonical(ch);
+				trig = fromCanonical(ct);
+				release = fromCanonical(cr);
+			}
 		}
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (curState != State::LaunchingMatch && IsForGloryMode() && ForGloryOnline::Extensions::GetEffectiveOfflineInputDelayFrames() > 0)
@@ -2493,49 +2567,55 @@ namespace Smash4Online
 
 	bool ShouldBlockSecondaryGcAdapter()
 	{
-		if (!g_enabled.load(std::memory_order_relaxed))
-			return false;
-		const SelfTestPadConfig stPad = GetCachedSelfTestPadConfig();
-		if (stPad.mode == SelfTestPadMode::GcPort && stPad.gcPort >= 4u) [[unlikely]]
-			return false;
-		const State curState = GetState();
-		const MenuFilterSnapshot snap = SnapshotMenuFilterState(curState);
-		const bool inStageStrike = (curState == State::StageStriking) ||
-		                           g_inOnlineStageStrike.load(std::memory_order_acquire);
-		const bool inPractice = g_inPracticeQueue.load(std::memory_order_acquire);
-		return ShouldFilterGcAdapterBlockSecondaryPorts(
-		           snap.onlineCssSession, snap.prompt != CodePromptKind::None, inStageStrike) ||
-		       inPractice;
+		// Unified 8-port filtering in FilterSingleGcAdapterPort / FilterGCAdapterPortsForAdapter
+		// enforces single-active-port isolation across all 8 GC ports (Adapter #1 0..3 and
+		// Adapter #2 4..7) during Online CSS / Stage Strike / modals / Practice, while in-match
+		// rollback topology independently gates Adapter #2 via EvaluateHpadAdapter1Active.
+		return false;
 	}
 
-	void FilterGCAdapterPorts(std::array<GameCube::PadStatus, GameCube::kNumPorts>& ports)
+	namespace
 	{
-		if (!g_enabled.load(std::memory_order_relaxed))
-			return;
-		// Track connected & actively-driven physical WUP-028 ports so FilterKpadInput/FilterVpadInput
-		// never let a duplicate <api>GameCube</api> emulated profile race g_activeLocalSource (#292/#293).
+		bool HasActiveGcPadInput(const GameCube::PadStatus& pad) noexcept
 		{
-			uint8_t connMask = 0u;
-			uint8_t actMask = 0u;
-			for (int p = 0; p < static_cast<int>(GameCube::kNumPorts) && p < 8; ++p)
-			{
-				if (!ports[p].IsConnected())
-					continue;
-				connMask |= static_cast<uint8_t>(1u << p);
-				if (ports[p].buttons != 0u ||
-				    std::abs(static_cast<int>(ports[p].stickX) - 128) >= 35 ||
-				    std::abs(static_cast<int>(ports[p].stickY) - 128) >= 35 ||
-				    std::abs(static_cast<int>(ports[p].cStickX) - 128) >= 35 ||
-				    std::abs(static_cast<int>(ports[p].cStickY) - 128) >= 35 ||
-				    ports[p].triggerL >= 48u ||
-				    ports[p].triggerR >= 48u)
-				{
-					actMask |= static_cast<uint8_t>(1u << p);
-				}
-			}
-			g_connectedPhysicalGcPortMask.store(connMask, std::memory_order_release);
-			g_activePhysicalGcInputMask.store(actMask, std::memory_order_release);
+			return pad.buttons != 0u ||
+			       std::abs(static_cast<int>(pad.stickX) - 128) >= 35 ||
+			       std::abs(static_cast<int>(pad.stickY) - 128) >= 35 ||
+			       std::abs(static_cast<int>(pad.cStickX) - 128) >= 35 ||
+			       std::abs(static_cast<int>(pad.cStickY) - 128) >= 35 ||
+			       pad.triggerL >= 48u ||
+			       pad.triggerR >= 48u;
 		}
+
+		void UpdatePerBitGcMasks(uint32_t globalPort, bool connected, bool activeNow) noexcept
+		{
+			if (globalPort >= 8u)
+				return;
+			const uint8_t bit = static_cast<uint8_t>(1u << globalPort);
+			if (connected)
+				g_connectedPhysicalGcPortMask.fetch_or(bit, std::memory_order_acq_rel);
+			else
+				g_connectedPhysicalGcPortMask.fetch_and(static_cast<uint8_t>(~bit), std::memory_order_acq_rel);
+			if (activeNow)
+				g_activePhysicalGcInputMask.fetch_or(bit, std::memory_order_acq_rel);
+			else
+				g_activePhysicalGcInputMask.fetch_and(static_cast<uint8_t>(~bit), std::memory_order_acq_rel);
+		}
+	} // namespace
+
+	void FilterSingleGcAdapterPort(uint32_t globalPort,
+	                               GameCube::PadStatus& pad,
+	                               uint8_t connectedPortMask)
+	{
+		if (!g_enabled.load(std::memory_order_relaxed) || globalPort >= 8u)
+			return;
+		const bool connected = pad.IsConnected();
+		const bool activeNow = connected && HasActiveGcPadInput(pad);
+		UpdatePerBitGcMasks(globalPort, connected, activeNow);
+		const uint64_t frameNow = Rollback::GetBootSwapCount();
+		if (activeNow)
+			g_localOnlinePadState.gcPortLastActiveFrame[globalPort].store(frameNow, std::memory_order_release);
+
 		const MatchLifecyclePhase curPhase = GetMatchLifecyclePhase();
 		const State curState = MatchLifecyclePhaseToState(curPhase);
 		if (curPhase == MatchLifecyclePhase::ReturningToCss ||
@@ -2545,61 +2625,43 @@ namespace Smash4Online
 		}
 		if (curPhase == MatchLifecyclePhase::LaunchingMatch || curState == State::LaunchingMatch)
 		{
-			// Neutralize all live GC inputs during pre-Frame-0 launch WITHOUT mutating g_activeLocalSource.
-			for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
+			if (connected)
 			{
-				if (!ports[p].IsConnected())
-					continue;
-				ports[p].buttons = 0u;
-				ports[p].stickX = 128u;
-				ports[p].stickY = 128u;
-				ports[p].cStickX = 128u;
-				ports[p].cStickY = 128u;
-				ports[p].triggerL = 0u;
-				ports[p].triggerR = 0u;
+				pad.buttons = 0u;
+				pad.stickX = 128u;
+				pad.stickY = 128u;
+				pad.cStickX = 128u;
+				pad.cStickY = 128u;
+				pad.triggerL = 0u;
+				pad.triggerR = 0u;
 			}
-			// Present identical connected-neutral HPAD port topology across all PCs during
-			// pre-Frame-0 MeleeScene load (State 0x60..0x63 -> State_Unpaused tick=1..12) so
-			// 1-controller vs 2-controller / VPAD PCs never diverge via ports[1] hot-plug at Frame 0.
 			const uint8_t activeGcMask = static_cast<uint8_t>(
 				g_activeHumanSlotMask.load(std::memory_order_acquire) &
 				g_gcSlotMask.load(std::memory_order_acquire));
 			if (activeGcMask != 0u)
 			{
-				for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
-				{
-					if (p < 8 && (activeGcMask & (1u << p)) != 0u)
-						ports[p] = GameCube::PadStatus::Neutral();
-					else
-						ports[p] = GameCube::PadStatus{};
-				}
+				if ((activeGcMask & static_cast<uint8_t>(1u << globalPort)) != 0u)
+					pad = GameCube::PadStatus::Neutral();
+				else
+					pad = GameCube::PadStatus{};
 			}
 			return;
 		}
 		if (curState == State::InMatchRollback)
 		{
-			for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
+			// P4: Never hijack active local pad mid-match from another bumped GC port.
+			const LocalOnlinePadBinding curB = LoadLocalOnlinePadBinding();
+			if (connected && curB.source == LocalPadSource::GameCube && curB.gcPort == globalPort)
 			{
-				if (!ports[p].IsConnected())
-					continue;
 				const bool activeInMatchGc =
-					ports[p].buttons != 0u ||
-					ports[p].triggerL >= kGcLrasTriggerThreshold ||
-					ports[p].triggerR >= kGcLrasTriggerThreshold ||
-					std::abs(static_cast<int>(ports[p].stickX) - 128) >= 35 ||
-					std::abs(static_cast<int>(ports[p].stickY) - 128) >= 35;
+					pad.buttons != 0u ||
+					pad.triggerL >= kGcLrasTriggerThreshold ||
+					pad.triggerR >= kGcLrasTriggerThreshold ||
+					std::abs(static_cast<int>(pad.stickX) - 128) >= 35 ||
+					std::abs(static_cast<int>(pad.stickY) - 128) >= 35;
+				g_lastPrimaryHoldCanonical.store(activeInMatchGc ? GcPadToCanonicalInMatch(pad) : 0u, std::memory_order_relaxed);
 				if (activeInMatchGc)
-				{
-					g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::GameCube), std::memory_order_release);
-					g_activeLocalGcPort.store(static_cast<uint32_t>(p), std::memory_order_release);
-					g_localSourceExplicitlyChosen.store(true, std::memory_order_release);
-					g_lastPrimaryHoldCanonical.store(GcPadToCanonicalInMatch(ports[p]), std::memory_order_relaxed);
-				}
-				else if (static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire)) == LocalPadSource::GameCube &&
-				         static_cast<uint32_t>(p) == g_activeLocalGcPort.load(std::memory_order_acquire))
-				{
-					g_lastPrimaryHoldCanonical.store(0u, std::memory_order_relaxed);
-				}
+					g_localOnlinePadState.activePadLastActiveFrame.store(frameNow, std::memory_order_release);
 			}
 			return;
 		}
@@ -2610,277 +2672,250 @@ namespace Smash4Online
 		const bool blockOthers = ShouldFilterGcAdapterBlockSecondaryPorts(
 			snap.onlineCssSession, snap.prompt != CodePromptKind::None, inStageStrike);
 
-		const auto hasActiveGcInput = [](const GameCube::PadStatus& pad) noexcept -> bool {
-			return pad.buttons != 0u ||
-			       std::abs(static_cast<int>(pad.stickX) - 128) >= 35 ||
-			       std::abs(static_cast<int>(pad.stickY) - 128) >= 35 ||
-			       std::abs(static_cast<int>(pad.cStickX) - 128) >= 35 ||
-			       std::abs(static_cast<int>(pad.cStickY) - 128) >= 35 ||
-			       pad.triggerL >= 48u ||
-			       pad.triggerR >= 48u;
-		};
+		uint8_t effConnMask = connectedPortMask;
+		if (effConnMask == 0u)
+			effConnMask = g_connectedPhysicalGcPortMask.load(std::memory_order_acquire);
+		if (connected)
+			effConnMask |= static_cast<uint8_t>(1u << globalPort);
 
-		int activePort = static_cast<int>(inStageStrike
-			? g_sssLockedGcPort.load(std::memory_order_acquire)
-			: g_activeLocalGcPort.load(std::memory_order_acquire));
+		LocalOnlinePadBinding curB = LoadLocalOnlinePadBinding();
+		bool isActivePort = false;
+
 		if (inStageStrike)
 		{
 			LocalPadSource lockedSrc = static_cast<LocalPadSource>(g_sssLockedPadSource.load(std::memory_order_acquire));
+			uint32_t lockedGc = g_sssLockedGcPort.load(std::memory_order_acquire) & 7u;
 			if (lockedSrc != LocalPadSource::GameCube)
 			{
-				const bool explicitlyChosen = g_localSourceExplicitlyChosen.load(std::memory_order_acquire);
-				int promotedPort = -1;
-				if (!explicitlyChosen)
+				if (ShouldPromoteUnchosenGcOnStageSelect(curB.explicitlyChosen, lockedSrc, connected, pad.buttons))
 				{
-					for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
-					{
-						if (ShouldPromoteUnchosenGcOnStageSelect(
-								explicitlyChosen, lockedSrc, ports[p].IsConnected(), ports[p].buttons))
-						{
-							promotedPort = p;
-							break;
-						}
-					}
-				}
-				if (promotedPort >= 0)
-				{
-					g_localSourceExplicitlyChosen.store(true, std::memory_order_release);
-					g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::GameCube), std::memory_order_release);
-					g_activeLocalGcPort.store(static_cast<uint32_t>(promotedPort), std::memory_order_release);
+					LocalOnlinePadBinding nextB = curB;
+					nextB.source = LocalPadSource::GameCube;
+					nextB.gcPort = static_cast<uint8_t>(globalPort);
+					nextB.explicitlyChosen = true;
+					StoreLocalOnlinePadBinding(nextB, /*allowCssCursorRebind=*/false);
 					g_sssLockedPadSource.store(static_cast<uint8_t>(LocalPadSource::GameCube), std::memory_order_release);
-					g_sssLockedGcPort.store(static_cast<uint32_t>(promotedPort), std::memory_order_release);
-					activePort = promotedPort;
-					lockedSrc = LocalPadSource::GameCube;
+					g_sssLockedGcPort.store(globalPort, std::memory_order_release);
+					g_localOnlinePadState.activePadLastActiveFrame.store(frameNow, std::memory_order_release);
+					isActivePort = true;
 				}
 				else
 				{
-					// Locked to VPAD or KPAD during StageSelectScene: neutralize ALL GC ports so zero
-					// GC stick drift or secondary plugs can fight over the local cursor.
-					for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
-					{
-						if (ports[p].IsConnected())
-							ports[p] = GameCube::PadStatus::Neutral(ports[p].type, ports[p].rumblePower);
-					}
+					if (connected)
+						pad = GameCube::PadStatus::Neutral(pad.type, pad.rumblePower);
 					return;
 				}
 			}
-			// Locked to GameCube: NEVER switch activePort unless the locked port was physically unplugged.
-			if (activePort < 0 || activePort >= static_cast<int>(GameCube::kNumPorts) || !ports[activePort].IsConnected())
+			else if (globalPort == lockedGc)
 			{
-				int fallbackPort = -1;
-				for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
+				if (connected)
 				{
-					if (ports[p].IsConnected())
-					{
-						fallbackPort = p;
-						break;
-					}
+					isActivePort = true;
+					if (activeNow)
+						g_localOnlinePadState.activePadLastActiveFrame.store(frameNow, std::memory_order_release);
 				}
-				if (fallbackPort >= 0)
+			}
+			else
+			{
+				// Locked to another GC port: never switch unless the locked port was physically unplugged.
+				const bool lockedStillConnected = (effConnMask & static_cast<uint8_t>(1u << lockedGc)) != 0u;
+				if (!lockedStillConnected && connected)
 				{
-					activePort = fallbackPort;
-					g_sssLockedGcPort.store(static_cast<uint32_t>(activePort), std::memory_order_release);
-					g_activeLocalGcPort.store(static_cast<uint32_t>(activePort), std::memory_order_release);
+					LocalOnlinePadBinding nextB = curB;
+					nextB.source = LocalPadSource::GameCube;
+					nextB.gcPort = static_cast<uint8_t>(globalPort);
+					StoreLocalOnlinePadBinding(nextB, /*allowCssCursorRebind=*/false);
+					g_sssLockedGcPort.store(globalPort, std::memory_order_release);
+					isActivePort = true;
 				}
 				else
 				{
-					g_sssLockedPadSource.store(static_cast<uint8_t>(LocalPadSource::Vpad), std::memory_order_release);
+					if (connected)
+						pad = GameCube::PadStatus::Neutral(pad.type, pad.rumblePower);
 					return;
-				}
-			}
-		}
-		else if (activePort < 0 || activePort >= static_cast<int>(GameCube::kNumPorts) || !ports[activePort].IsConnected())
-		{
-			for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
-			{
-				if (ports[p].IsConnected())
-				{
-					activePort = p;
-					g_activeLocalGcPort.store(static_cast<uint32_t>(p), std::memory_order_release);
-					break;
 				}
 			}
 		}
 		else
 		{
-			bool switchedToPracticeStart = false;
-			if (inPractice && (ports[activePort].buttons & GameCube::BTN_START) == 0u)
+			isActivePort = (curB.source == LocalPadSource::GameCube && curB.gcPort == globalPort);
+			if (connected)
 			{
-				for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
+				if (isActivePort)
 				{
-					if (p != activePort && ports[p].IsConnected() && (ports[p].buttons & GameCube::BTN_START) != 0u)
+					if (activeNow)
 					{
-						activePort = p;
-						g_activeLocalGcPort.store(static_cast<uint32_t>(p), std::memory_order_release);
-						g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::GameCube), std::memory_order_release);
-						g_localSourceExplicitlyChosen.store(true, std::memory_order_release);
-						switchedToPracticeStart = true;
-						break;
+						if (!curB.explicitlyChosen)
+						{
+							curB.explicitlyChosen = true;
+							StoreLocalOnlinePadBinding(curB, /*allowCssCursorRebind=*/false);
+						}
+						g_localOnlinePadState.activePadLastActiveFrame.store(frameNow, std::memory_order_release);
 					}
 				}
-			}
-			if (!switchedToPracticeStart && !hasActiveGcInput(ports[activePort]))
-			{
-				for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
+				else
 				{
-					if (p != activePort && ports[p].IsConnected() && hasActiveGcInput(ports[p]))
+					const bool curGcConnected = (curB.source != LocalPadSource::GameCube) ||
+					                            ((effConnMask & static_cast<uint8_t>(1u << curB.gcPort)) != 0u);
+					const bool curGcActiveNow = (curB.source == LocalPadSource::GameCube) &&
+					                            ((g_activePhysicalGcInputMask.load(std::memory_order_acquire) & (1u << curB.gcPort)) != 0u);
+					const uint64_t lastActF = g_localOnlinePadState.activePadLastActiveFrame.load(std::memory_order_acquire);
+					bool wantSwitch = false;
+					bool explicitSwitch = false;
+					if (inPractice && (pad.buttons & GameCube::BTN_START) != 0u && !curGcActiveNow)
 					{
-						activePort = p;
-						g_activeLocalGcPort.store(static_cast<uint32_t>(p), std::memory_order_release);
-						g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::GameCube), std::memory_order_release);
-						g_localSourceExplicitlyChosen.store(true, std::memory_order_release);
-						break;
+						wantSwitch = true;
+						explicitSwitch = true;
+					}
+					else if (blockOthers || inPractice)
+					{
+						// Online CSS / modals / Practice: ONLY switch on a deliberate digital button press
+						// after the current active pad has been idle for >= kOnlinePadSwitchIdleFrames
+						// (or was physically unplugged). Zero stick-drift or subframe-placeholder hijacks!
+						if (CanSwitchOnlineActivePad(curGcConnected, curGcActiveNow, frameNow, lastActF, pad.buttons != 0u))
+						{
+							wantSwitch = true;
+							explicitSwitch = true;
+						}
+						else if (!curGcConnected && curB.source == LocalPadSource::GameCube)
+						{
+							wantSwitch = true;
+							explicitSwitch = curB.explicitlyChosen;
+						}
+					}
+					else
+					{
+						// Offline menus (Title / Main Menu / Online Menu): allow digital button or idle-guarded stick.
+						if (CanSwitchOnlineActivePad(curGcConnected, curGcActiveNow, frameNow, lastActF, pad.buttons != 0u || activeNow))
+						{
+							wantSwitch = true;
+							explicitSwitch = true;
+						}
+						else if (!curGcConnected && curB.source == LocalPadSource::GameCube)
+						{
+							wantSwitch = true;
+							explicitSwitch = curB.explicitlyChosen;
+						}
+					}
+					if (wantSwitch)
+					{
+						LocalOnlinePadBinding nextB = curB;
+						nextB.source = LocalPadSource::GameCube;
+						nextB.gcPort = static_cast<uint8_t>(globalPort);
+						nextB.explicitlyChosen = explicitSwitch;
+						StoreLocalOnlinePadBinding(nextB, /*allowCssCursorRebind=*/snap.onlineCssSession);
+						if (activeNow)
+							g_localOnlinePadState.activePadLastActiveFrame.store(frameNow, std::memory_order_release);
+						isActivePort = true;
 					}
 				}
 			}
 		}
 
-		// Fast path: when outside online CSS/modals/stage-strike/practice, only track active local pad source
-		// (and apply optional local OfflineInputDelay strictly when GetEffectiveOfflineInputDelayFrames() > 0).
+		// Fast path: outside online CSS/modals/stage-strike/practice, leave all 8 GC ports unblocked
+		// and apply optional guest-frame-stepped OfflineInputDelay when active.
 		if (!blockOthers && !inPractice)
 		{
-			if (activePort >= 0 && activePort < static_cast<int>(GameCube::kNumPorts) && ports[activePort].IsConnected())
-			{
-				if (hasActiveGcInput(ports[activePort]))
-				{
-					g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::GameCube), std::memory_order_release);
-					g_activeLocalGcPort.store(static_cast<uint32_t>(activePort), std::memory_order_release);
-					g_localSourceExplicitlyChosen.store(true, std::memory_order_release);
-				}
-			}
 #if defined(ENABLE_4GLORY_PLUGIN)
-			if (IsForGloryMode() && ForGloryOnline::Extensions::GetEffectiveOfflineInputDelayFrames() > 0)
+			if (connected && IsForGloryMode() && ForGloryOnline::Extensions::GetEffectiveOfflineInputDelayFrames() > 0)
 			{
-				bool anyPreProcessed = false;
-				bool anyUnprocessedConnected = false;
-				for (size_t p = 0u; p < GameCube::kNumPorts && p < 4u; ++p)
+				ForGloryOnline::OfflineGcPadSample s{};
+				s.connected = true;
+				s.buttons = pad.buttons;
+				s.stickX = pad.stickX;
+				s.stickY = pad.stickY;
+				s.cStickX = pad.cStickX;
+				s.cStickY = pad.cStickY;
+				s.triggerL = pad.triggerL;
+				s.triggerR = pad.triggerR;
+				if (ForGloryOnline::Extensions::ApplyOfflineGcPortSampleDelay(static_cast<int>(globalPort), s))
 				{
-					if (!ports[p].IsConnected())
-						continue;
-					if (ports[p].preProcessed)
-						anyPreProcessed = true;
-					else
-						anyUnprocessedConnected = true;
-				}
-				if (anyPreProcessed && anyUnprocessedConnected)
-				{
-					// Single-port USB subframe ring call from nn_hpad: delay ONLY the real preProcessed
-					// port(s) without disturbing other ports' rings via synthetic Neutral placeholders.
-					for (size_t p = 0u; p < GameCube::kNumPorts && p < 4u; ++p)
-					{
-						if (!ports[p].IsConnected() || !ports[p].preProcessed)
-							continue;
-						ForGloryOnline::OfflineGcPadSample s{};
-						s.connected = true;
-						s.buttons = ports[p].buttons;
-						s.stickX = ports[p].stickX;
-						s.stickY = ports[p].stickY;
-						s.cStickX = ports[p].cStickX;
-						s.cStickY = ports[p].cStickY;
-						s.triggerL = ports[p].triggerL;
-						s.triggerR = ports[p].triggerR;
-						if (ForGloryOnline::Extensions::ApplyOfflineGcPortSampleDelay(static_cast<int>(p), s))
-						{
-							ports[p].buttons = s.buttons;
-							ports[p].stickX = s.stickX;
-							ports[p].stickY = s.stickY;
-							ports[p].cStickX = s.cStickX;
-							ports[p].cStickY = s.cStickY;
-							ports[p].triggerL = s.triggerL;
-							ports[p].triggerR = s.triggerR;
-						}
-					}
-				}
-				else
-				{
-					std::array<ForGloryOnline::OfflineGcPadSample, 4> samples{};
-					for (size_t p = 0u; p < GameCube::kNumPorts && p < 4u; ++p)
-					{
-						if (!ports[p].IsConnected())
-							continue;
-						samples[p].connected = true;
-						samples[p].buttons = ports[p].buttons;
-						samples[p].stickX = ports[p].stickX;
-						samples[p].stickY = ports[p].stickY;
-						samples[p].cStickX = ports[p].cStickX;
-						samples[p].cStickY = ports[p].cStickY;
-						samples[p].triggerL = ports[p].triggerL;
-						samples[p].triggerR = ports[p].triggerR;
-					}
-					ForGloryOnline::Extensions::ApplyOfflineGcPadSamplesDelay(samples);
-					for (size_t p = 0u; p < GameCube::kNumPorts && p < 4u; ++p)
-					{
-						if (!ports[p].IsConnected() || !samples[p].connected)
-							continue;
-						ports[p].buttons = samples[p].buttons;
-						ports[p].stickX = samples[p].stickX;
-						ports[p].stickY = samples[p].stickY;
-						ports[p].cStickX = samples[p].cStickX;
-						ports[p].cStickY = samples[p].cStickY;
-						ports[p].triggerL = samples[p].triggerL;
-						ports[p].triggerR = samples[p].triggerR;
-					}
+					pad.buttons = s.buttons;
+					pad.stickX = s.stickX;
+					pad.stickY = s.stickY;
+					pad.cStickX = s.cStickX;
+					pad.cStickY = s.cStickY;
+					pad.triggerL = s.triggerL;
+					pad.triggerR = s.triggerR;
 				}
 			}
 #endif
 			return;
 		}
 
-		// Detect single-port USB subframe ring calls from nn_hpad (where the active drained port
-		// has preProcessed==true while other connected ports are synthetic Neutral placeholders with
-		// preProcessed==false) so draining another port never feeds a fake Neutral() into
-		// FilterCanonicalMenuInput and resets active hold/cancel counters (practiceCancelHoldFrames, holdZ).
-		bool anyPreProcessedPort = false;
-		for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
+		if (!connected)
+			return;
+		if (!isActivePort)
 		{
-			if (ports[p].IsConnected() && ports[p].preProcessed)
+			if (ShouldNeutralizeInactiveGcPort(blockOthers, inPractice))
+				pad = GameCube::PadStatus::Neutral(pad.type, pad.rumblePower);
+			return;
+		}
+		uint32_t ch = GcButtonsToCanonical(pad.buttons);
+		uint32_t ct = 0u, cr = 0u;
+		float lx = std::clamp((static_cast<float>(pad.stickX) - 128.0f) / 100.0f, -1.0f, 1.0f);
+		float ly = std::clamp((static_cast<float>(pad.stickY) - 128.0f) / 100.0f, -1.0f, 1.0f);
+		float rx = std::clamp((static_cast<float>(pad.cStickX) - 128.0f) / 100.0f, -1.0f, 1.0f);
+		float ry = std::clamp((static_cast<float>(pad.cStickY) - 128.0f) / 100.0f, -1.0f, 1.0f);
+		if (FilterCanonicalMenuInput(LocalPadSource::GameCube, static_cast<int>(globalPort), ch, ct, cr, lx, ly, rx, ry, &snap))
+		{
+			if (ch == 0u && lx == 0.0f && ly == 0.0f && rx == 0.0f && ry == 0.0f)
 			{
-				anyPreProcessedPort = true;
-				break;
+				pad = GameCube::PadStatus::Neutral(pad.type, pad.rumblePower);
+			}
+			else
+			{
+				pad.buttons = CanonicalToGcButtons(ch);
+				pad.stickX = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(128.0f + lx * 100.0f)), 0, 255));
+				pad.stickY = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(128.0f + ly * 100.0f)), 0, 255));
+				pad.cStickX = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(128.0f + rx * 100.0f)), 0, 255));
+				pad.cStickY = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(128.0f + ry * 100.0f)), 0, 255));
 			}
 		}
+	}
 
-		for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
+	void FilterGCAdapterPortsForAdapter(uint32_t adapterIndex,
+	                                    std::array<GameCube::PadStatus, GameCube::kNumPorts>& ports)
+	{
+		if (!g_enabled.load(std::memory_order_relaxed) || adapterIndex >= 2u)
+			return;
+		const uint32_t basePort = adapterIndex * static_cast<uint32_t>(GameCube::kNumPorts);
+		// Pre-update this adapter's 4 bits in both masks BEFORE evaluating individual ports so
+		// an active Port 2..4 in the same packet is visible when Port 1 is checked first.
+		uint8_t adapterConnBits = 0u;
+		bool anyPreProcessed = false;
+		bool anyUnprocessedConnected = false;
+		for (uint32_t p = 0u; p < static_cast<uint32_t>(GameCube::kNumPorts); ++p)
 		{
-			auto& pad = ports[p];
-			if (!pad.IsConnected())
-				continue;
-			if (p != activePort)
+			const uint32_t globalPort = basePort + p;
+			const bool conn = ports[p].IsConnected();
+			const bool act = conn && HasActiveGcPadInput(ports[p]);
+			if (conn)
 			{
-				if (blockOthers)
-					pad = GameCube::PadStatus::Neutral(pad.type, pad.rumblePower);
-				continue;
-			}
-			if (anyPreProcessedPort && !pad.preProcessed)
-				continue;
-			if (!inStageStrike && hasActiveGcInput(pad))
-			{
-				g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::GameCube), std::memory_order_release);
-				g_activeLocalGcPort.store(static_cast<uint32_t>(p), std::memory_order_release);
-				g_localSourceExplicitlyChosen.store(true, std::memory_order_release);
-			}
-			uint32_t ch = GcButtonsToCanonical(pad.buttons);
-			uint32_t ct = 0u, cr = 0u;
-			float lx = std::clamp((static_cast<float>(pad.stickX) - 128.0f) / 100.0f, -1.0f, 1.0f);
-			float ly = std::clamp((static_cast<float>(pad.stickY) - 128.0f) / 100.0f, -1.0f, 1.0f);
-			float rx = std::clamp((static_cast<float>(pad.cStickX) - 128.0f) / 100.0f, -1.0f, 1.0f);
-			float ry = std::clamp((static_cast<float>(pad.cStickY) - 128.0f) / 100.0f, -1.0f, 1.0f);
-			if (FilterCanonicalMenuInput(LocalPadSource::GameCube, p, ch, ct, cr, lx, ly, rx, ry, &snap))
-			{
-				if (ch == 0u && lx == 0.0f && ly == 0.0f && rx == 0.0f && ry == 0.0f)
-				{
-					pad = GameCube::PadStatus::Neutral(pad.type, pad.rumblePower);
-				}
+				adapterConnBits |= static_cast<uint8_t>(1u << globalPort);
+				if (ports[p].preProcessed)
+					anyPreProcessed = true;
 				else
-				{
-					pad.buttons = CanonicalToGcButtons(ch);
-					pad.stickX = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(128.0f + lx * 100.0f)), 0, 255));
-					pad.stickY = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(128.0f + ly * 100.0f)), 0, 255));
-					pad.cStickX = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(128.0f + rx * 100.0f)), 0, 255));
-					pad.cStickY = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(128.0f + ry * 100.0f)), 0, 255));
-				}
+					anyUnprocessedConnected = true;
 			}
+			UpdatePerBitGcMasks(globalPort, conn, act);
 		}
+		const uint8_t otherAdapterMask = static_cast<uint8_t>(
+			g_connectedPhysicalGcPortMask.load(std::memory_order_acquire) &
+			static_cast<uint8_t>(~(0x0Fu << basePort)));
+		const uint8_t fullConnMask = static_cast<uint8_t>(otherAdapterMask | adapterConnBits);
+		const bool mixedSinglePortCall = anyPreProcessed && anyUnprocessedConnected;
+		for (uint32_t p = 0u; p < static_cast<uint32_t>(GameCube::kNumPorts); ++p)
+		{
+			if (mixedSinglePortCall && ports[p].IsConnected() && !ports[p].preProcessed)
+				continue;
+			FilterSingleGcAdapterPort(basePort + p, ports[p], fullConnMask);
+		}
+	}
+
+	void FilterGCAdapterPorts(std::array<GameCube::PadStatus, GameCube::kNumPorts>& ports)
+	{
+		FilterGCAdapterPortsForAdapter(0u, ports);
 	}
 
 	bool ApplyOfflineGcSubframePacket(uint32_t port, GameCube::PadStatus* samples,
@@ -2889,7 +2924,7 @@ namespace Smash4Online
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (!g_enabled.load(std::memory_order_relaxed) || !IsForGloryMode())
 			return false;
-		if (!samples || inOutCount == 0u || capacity == 0u || port >= 4u)
+		if (!samples || inOutCount == 0u || capacity == 0u || port >= 8u)
 			return false;
 		if (ForGloryOnline::Extensions::GetEffectiveOfflineInputDelayFrames() <= 0)
 			return false;

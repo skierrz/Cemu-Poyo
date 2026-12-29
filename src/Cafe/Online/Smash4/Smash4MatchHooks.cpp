@@ -22,12 +22,13 @@ namespace Smash4Online::Detail
 		std::atomic<uint8_t> g_rememberedLocalPortColor{ 0xFFu };
 		std::atomic<bool> g_vulkanShaderMatchObsArmed{ false };
 
-		bool SyncLivePracticeKeyConfigAndTag(std::array<uint8_t, 60>& kcOut, bool& hasKcOut, std::string& tagOut) noexcept
+		bool SyncLivePracticeKeyConfigAndTag(int localCssSlot, std::array<uint8_t, 60>& kcOut, bool& hasKcOut, std::string& tagOut) noexcept
 		{
 			// Never wipe remembered nametag/KeyConfig if CSS re-entry restore has not yet run
 			// or if we are already off live CSS / in Waiting Room. PracticeScene uses native
-			// local padSlot (VPAD=0 / KPAD=2 / GC=9+port), so keep raw unprojected SaveData KeyConfig.
-			SnapshotLocalKeyConfigAndNameTagForMatch(0, /*projectForNetplay=*/false, hasKcOut, kcOut, tagOut);
+			// local padSlot (VPAD=0 / KPAD=2..8 / GC=9..16), so keep raw unprojected SaveData KeyConfig.
+			const int safeSlot = (localCssSlot >= 0 && localCssSlot < 8) ? localCssSlot : 0;
+			SnapshotLocalKeyConfigAndNameTagForMatch(safeSlot, /*projectForNetplay=*/false, hasKcOut, kcOut, tagOut);
 			return true;
 		}
 
@@ -583,11 +584,18 @@ namespace Smash4Online::Detail
 					remMiiSlot = g_rememberedMiiSlot;
 				}
 				allowCustomMiiSize = GetActiveOnlineCustomMiiSize();
-				SyncLivePracticeKeyConfigAndTag(kc, hasKc, tag);
+				int practiceLocalCssSlot = 0;
+				{
+					std::lock_guard lk(g_mtx);
+					if (g_inRoomSessionMode && g_lastRoomLocalSlot >= 0 && g_lastRoomLocalSlot < 4)
+						practiceLocalCssSlot = g_lastRoomLocalSlot;
+				}
+				SyncLivePracticeKeyConfigAndTag(practiceLocalCssSlot, kc, hasKc, tag);
 				SeedInitialLocalPadSourceIfUnchosen();
-				const auto activeSrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
-				const uint32_t activeGcPort = g_activeLocalGcPort.load(std::memory_order_acquire);
-				const int8_t practicePadSlot = ResolveLocalPracticePadSlot(activeSrc, activeGcPort);
+				const LocalOnlinePadBinding practicePad = LoadLocalOnlinePadBinding();
+				const auto activeSrc = practicePad.source;
+				const uint32_t activeGcPort = practicePad.gcPort;
+				const int8_t practicePadSlot = ResolveRetailPadSlot(practicePad);
 				if (fid == 0xFFu || IsRandomFighterId(fid))
 				{
 					const size_t n = std::size(kUnlockedStarterFighterIds);
@@ -671,12 +679,13 @@ namespace Smash4Online::Detail
 		    g_state.load(std::memory_order_acquire) == State::Searching)
 		{
 			// Keep BattleMapper slot 0 pad binding (0x102F7038 -> +0x2F4) synced with the live local
-			// controller source (GameCube Port 1..4 = 9..12, Pro/KPAD 0 = 2, GamePad/VPAD 0 = 0) so
-			// players can control P1 immediately with GC/Pro/VPAD or hot-switch mid-Waiting-Room.
+			// controller source (GameCube Port 1..8 = 9..16, Pro/KPAD 0..6 = 2..8, GamePad/VPAD 0 = 0)
+			// so players can control P1 immediately with any port/channel or hot-switch mid-Waiting-Room.
 			constexpr uint32_t kVaBattleMapperPtr = 0x102F7038u;
-			const auto liveSrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
-			const uint32_t liveGcPort = g_activeLocalGcPort.load(std::memory_order_acquire);
-			const uint32_t wantPadSlot = static_cast<uint32_t>(ResolveLocalPracticePadSlot(liveSrc, liveGcPort));
+			const LocalOnlinePadBinding livePad = LoadLocalOnlinePadBinding();
+			const auto liveSrc = livePad.source;
+			const uint32_t liveGcPort = livePad.gcPort;
+			const uint32_t wantPadSlot = static_cast<uint32_t>(static_cast<int32_t>(ResolveRetailPadSlot(livePad)));
 			const uint32_t battleMapper = memory_isAddressRangeAccessible(kVaBattleMapperPtr, 4u)
 				? ReadBE32(kVaBattleMapperPtr)
 				: 0u;
@@ -2135,15 +2144,14 @@ namespace Smash4Online::Detail
 						ClearNonMiiCssSlotCustomMoveFields(sbOther, oKind, oFid);
 					}
 					WriteLocalCssSlotNameTagUtf16Be(s, {});
-					if (IsGuestWritable(kVaAppSecondarySlotTagTable + static_cast<uint32_t>(s) * 4u, 4u))
-						WriteBE32(kVaAppSecondarySlotTagTable + static_cast<uint32_t>(s) * 4u, ForGloryOnline::Hygiene::kNoNameTagIdx);
 				}
 			}
 			else
 			{
 				// In 1v1 modes (Unranked/Ranked/Direct), always clear non-local slots 1..3 cleanly
 				// including custom-move fields (+0x38/+0x3C/+0x40) and UTF-16BE nametag (+0x5C) so
-				// neither stale P2 fighter cards, equip_mc rings, nor duplicate-tag wipes survive.
+				// neither stale P2 fighter cards nor equip_mc rings survive, WITHOUT clobbering
+				// retail appState + 0xDBC[1..3] (preserved non-destructively for Local Smash, T1).
 				for (int s = 1; s < 4; ++s)
 				{
 					const uint32_t sbOther = kVaCssSelectionBlock + static_cast<uint32_t>(s) * kCssSlotStride;
@@ -2160,8 +2168,6 @@ namespace Smash4Online::Detail
 						ClearNonMiiCssSlotCustomMoveFields(sbOther, 1u, 0xFFu);
 					}
 					WriteLocalCssSlotNameTagUtf16Be(s, {});
-					if (IsGuestWritable(kVaAppSecondarySlotTagTable + static_cast<uint32_t>(s) * 4u, 4u))
-						WriteBE32(kVaAppSecondarySlotTagTable + static_cast<uint32_t>(s) * 4u, ForGloryOnline::Hygiene::kNoNameTagIdx);
 				}
 				if (!stayPairedActive)
 					g_forceClear1v1P2Panel.store(true, std::memory_order_release);
@@ -2351,10 +2357,10 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
-	// Hook retail CSS::setNameTagIdx (0x028B70A0) so explicit user "No Name" (0x78) selections
-	// (caller LR 0x028B7B2C) cleanly clear remembered nametag/KeyConfig, while automatic
-	// CSS::panelNametag_refresh init wipes (LR in [0x028B7430, 0x028B7600)) never wipe custom
-	// controls across Game 1 -> Game 2 transitions (#45 RC 2A).
+	// Hook retail CSS::setNameTagIdx (0x028B70A0) across BOTH Online CSS and Offline CSS
+	// (Local Smash 1P-8P & Training Mode, T2/T3/T4) so explicit user dropdown clicks
+	// (caller LR 0x028B7B2C) keep active tag + KeyConfig + cross-boot tag-selection.json in sync
+	// across every menu, while automatic online panelNametag_refresh wipes never clobber custom controls.
 	PoyoBridge::GuestHookAction HookCssSetNameTagIdx(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		if (!g_enabled.load(std::memory_order_relaxed) ||
@@ -2364,40 +2370,97 @@ namespace Smash4Online::Detail
 		if (widgetPtr < 0x10000000u || !memory_isAddressRangeAccessible(widgetPtr + 0x18u, 1u))
 			return PoyoBridge::GuestHookAction::RunOriginal;
 		const int panelSlot = static_cast<int>(static_cast<int8_t>(ReadU8(widgetPtr + 0x18u)));
-		if (panelSlot < 0 || panelSlot >= 4)
-			return PoyoBridge::GuestHookAction::RunOriginal;
-
-		const State curState = g_state.load(std::memory_order_acquire);
-		if (!IsInteractiveCssNameTagState(curState))
-			return PoyoBridge::GuestHookAction::RunOriginal;
-
-		bool canHandle = false;
-		uint8_t remIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
-		{
-			std::lock_guard lk(g_mtx);
-			const int localCssSlot = (g_inRoomSessionMode && g_lastRoomLocalSlot >= 0 && g_lastRoomLocalSlot < 4)
-				? g_lastRoomLocalSlot : 0;
-			canHandle = g_onlineCssSession && g_onCssLive && !g_testKeyConfigOverride && (panelSlot == localCssSlot);
-			remIdx = g_rememberedNameTagIdx;
-		}
-		if (!canHandle)
+		if (panelSlot < 0 || panelSlot >= 8)
 			return PoyoBridge::GuestHookAction::RunOriginal;
 
 		const uint8_t reqTagIdx = static_cast<uint8_t>(ctx.gpr[4] & 0xFFu);
 		const uint32_t callerLr = ctx.lr ? *ctx.lr : 0u;
+
+		bool isOnlineSession = false;
+		bool canHandleOnline = false;
+		bool testOverride = false;
+		uint8_t remIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+		{
+			std::lock_guard lk(g_mtx);
+			isOnlineSession = g_onlineCssSession;
+			testOverride = g_testKeyConfigOverride;
+			const int localCssSlot = (g_inRoomSessionMode && g_lastRoomLocalSlot >= 0 && g_lastRoomLocalSlot < 4)
+				? g_lastRoomLocalSlot : 0;
+			canHandleOnline = isOnlineSession && g_onCssLive && !testOverride && (panelSlot == localCssSlot);
+			remIdx = g_rememberedNameTagIdx;
+		}
+
+		// Offline Local Smash (1P-8P) / Training Mode CSS: observe explicit user dropdown picks
+		// so slot 0 tag changes flow seamlessly into Online CSS and cross-boot persistence (T2/T4),
+		// without ever interfering with retail offline panel refresh or P2-P8 tags!
+		if (!isOnlineSession)
+		{
+			if (!testOverride && IsExplicitUserCssNameTagCall(callerLr))
+			{
+				if (panelSlot == 0)
+				{
+					if (reqTagIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx)
+					{
+						{
+							std::lock_guard lk(g_mtx);
+							g_persistentTagOverlay.OnOfflineSlotTagSelected(0, ForGloryOnline::Hygiene::kNoNameTagIdx);
+							g_rememberedNameTagIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+							g_hasRememberedKeyConfig = false;
+							g_rememberedKeyConfig.fill(0);
+							g_rememberedNameTag.clear();
+						}
+						QueueSaveActiveNameTag(std::string{});
+					}
+					else
+					{
+						uint8_t resolvedIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+						std::array<uint8_t, 60> liveKc{};
+						std::string liveTag;
+						if (LookupSaveDataNameTagEntry(reqTagIdx, std::string{}, resolvedIdx, liveKc, liveTag) &&
+						    resolvedIdx == reqTagIdx)
+						{
+							{
+								std::lock_guard lk(g_mtx);
+								g_persistentTagOverlay.OnOfflineSlotTagSelected(0, resolvedIdx);
+								g_rememberedNameTagIdx = resolvedIdx;
+								g_hasRememberedKeyConfig = true;
+								g_rememberedKeyConfig = liveKc;
+								g_rememberedNameTag = liveTag;
+							}
+							QueueSaveActiveNameTag(liveTag);
+						}
+					}
+				}
+				else
+				{
+					std::lock_guard lk(g_mtx);
+					g_persistentTagOverlay.OnOfflineSlotTagSelected(panelSlot, reqTagIdx);
+				}
+			}
+			return PoyoBridge::GuestHookAction::RunOriginal;
+		}
+
+		const State curState = g_state.load(std::memory_order_acquire);
+		if (!IsInteractiveCssNameTagState(curState) || !canHandleOnline)
+			return PoyoBridge::GuestHookAction::RunOriginal;
+
 		if (IsExplicitUserCssNameTagCall(callerLr))
 		{
 			if (reqTagIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx)
 			{
-				std::lock_guard lk(g_mtx);
-				if (g_onlineCssSession && g_onCssLive && !g_testKeyConfigOverride)
 				{
-					g_rememberedNameTagIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
-					g_hasRememberedKeyConfig = false;
-					g_rememberedKeyConfig.fill(0);
-					g_rememberedNameTag.clear();
-					g_cssMsbtRefreshPending = true;
+					std::lock_guard lk(g_mtx);
+					if (g_onlineCssSession && g_onCssLive && !g_testKeyConfigOverride)
+					{
+						g_persistentTagOverlay.OnOnlineLocalTagChanged(ForGloryOnline::Hygiene::kNoNameTagIdx);
+						g_rememberedNameTagIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+						g_hasRememberedKeyConfig = false;
+						g_rememberedKeyConfig.fill(0);
+						g_rememberedNameTag.clear();
+						g_cssMsbtRefreshPending = true;
+					}
 				}
+				QueueSaveActiveNameTag(std::string{});
 				g_restoredNameTagThisCssVisit.store(true, std::memory_order_release);
 			}
 			else
@@ -2408,15 +2471,19 @@ namespace Smash4Online::Detail
 				if (LookupSaveDataNameTagEntry(reqTagIdx, std::string{}, resolvedIdx, liveKc, liveTag) &&
 				    resolvedIdx == reqTagIdx)
 				{
-					std::lock_guard lk(g_mtx);
-					if (g_onlineCssSession && g_onCssLive && !g_testKeyConfigOverride)
 					{
-						g_rememberedNameTagIdx = resolvedIdx;
-						g_hasRememberedKeyConfig = true;
-						g_rememberedKeyConfig = liveKc;
-						g_rememberedNameTag = liveTag;
-						g_cssMsbtRefreshPending = true;
+						std::lock_guard lk(g_mtx);
+						if (g_onlineCssSession && g_onCssLive && !g_testKeyConfigOverride)
+						{
+							g_persistentTagOverlay.OnOnlineLocalTagChanged(resolvedIdx);
+							g_rememberedNameTagIdx = resolvedIdx;
+							g_hasRememberedKeyConfig = true;
+							g_rememberedKeyConfig = liveKc;
+							g_rememberedNameTag = liveTag;
+							g_cssMsbtRefreshPending = true;
+						}
 					}
+					QueueSaveActiveNameTag(liveTag);
 				}
 			}
 		}

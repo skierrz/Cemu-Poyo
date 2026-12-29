@@ -209,6 +209,183 @@ namespace Smash4Persistence
         }
     }
 
+    namespace
+    {
+        TagSelectionMode ParseTagSelectionMode(const std::string& s) noexcept
+        {
+            if (s == "pinned")
+                return TagSelectionMode::Pinned;
+            if (s == "none")
+                return TagSelectionMode::None;
+            return TagSelectionMode::Last;
+        }
+
+        const char* TagSelectionModeToString(TagSelectionMode mode) noexcept
+        {
+            switch (mode)
+            {
+            case TagSelectionMode::Pinned: return "pinned";
+            case TagSelectionMode::None: return "none";
+            case TagSelectionMode::Last:
+            default: return "last";
+            }
+        }
+
+        std::string ClampTagUtf8(const std::string& raw)
+        {
+            // Smash 4 nametags are <= 10 UTF-16 BMP code units (at most 30 UTF-8 bytes), no ASCII controls.
+            std::string out;
+            out.reserve(std::min<size_t>(raw.size(), 30u));
+            size_t utf16Units = 0u;
+            size_t i = 0u;
+            while (i < raw.size() && utf16Units < 10u)
+            {
+                const uint8_t b0 = static_cast<uint8_t>(raw[i]);
+                if (b0 < 0x80u)
+                {
+                    if (b0 >= 0x20u && b0 != 0x7Fu)
+                    {
+                        out.push_back(static_cast<char>(b0));
+                        ++utf16Units;
+                    }
+                    ++i;
+                }
+                else if ((b0 & 0xE0u) == 0xC0u && i + 1u < raw.size() &&
+                         (static_cast<uint8_t>(raw[i + 1u]) & 0xC0u) == 0x80u)
+                {
+                    out.append(raw, i, 2u);
+                    ++utf16Units;
+                    i += 2u;
+                }
+                else if ((b0 & 0xF0u) == 0xE0u && i + 2u < raw.size() &&
+                         (static_cast<uint8_t>(raw[i + 1u]) & 0xC0u) == 0x80u &&
+                         (static_cast<uint8_t>(raw[i + 2u]) & 0xC0u) == 0x80u)
+                {
+                    out.append(raw, i, 3u);
+                    ++utf16Units;
+                    i += 3u;
+                }
+                else
+                {
+                    ++i;
+                }
+            }
+            return out;
+        }
+    } // namespace
+
+    bool LoadTagSelection(const std::string& onlineDir, const std::string& uid, SavedTagSelection& out)
+    {
+        try
+        {
+            const auto primaryPath = FilePathFor(onlineDir, uid, "tag-selection.json");
+            std::string contents;
+            if (ReadFileToString(primaryPath, contents))
+            {
+                picojson::value root;
+                if (!ForGloryOnline::Hygiene::ValidateJsonNestingDepth(contents) ||
+                    !picojson::parse(root, contents).empty() || !root.is<picojson::object>())
+                    return false;
+                const auto& obj = root.get<picojson::object>();
+                SavedTagSelection parsed{};
+                if (auto it = obj.find("version"); it != obj.end() && it->second.is<double>())
+                {
+                    int64_t v = 1;
+                    if (ForGloryOnline::Hygiene::TryDoubleToInt64Clamped(it->second.get<double>(), v) && v >= 1 && v <= 100)
+                        parsed.version = static_cast<int>(v);
+                }
+                if (auto it = obj.find("mode"); it != obj.end() && it->second.is<std::string>())
+                    parsed.mode = ParseTagSelectionMode(it->second.get<std::string>());
+                if (auto it = obj.find("pinnedTag"); it != obj.end() && it->second.is<std::string>())
+                    parsed.pinnedTag = ClampTagUtf8(it->second.get<std::string>());
+                if (auto it = obj.find("lastTag"); it != obj.end() && it->second.is<std::string>())
+                    parsed.lastTag = ClampTagUtf8(it->second.get<std::string>());
+                else if (auto itTag = obj.find("tag"); itTag != obj.end() && itTag->second.is<std::string>())
+                    parsed.lastTag = ClampTagUtf8(itTag->second.get<std::string>());
+                if (auto it = obj.find("updatedAtMs"); it != obj.end() && it->second.is<double>())
+                    (void)ForGloryOnline::Hygiene::TryDoubleToInt64Clamped(it->second.get<double>(), parsed.updatedAtMs);
+                out = std::move(parsed);
+                return true;
+            }
+
+            // Backward-compatible reader for legacy <onlineDir>/<uid>/last-tag.json {"tag": "..."}
+            const auto legacyPath = FilePathFor(onlineDir, uid, "last-tag.json");
+            if (ReadFileToString(legacyPath, contents))
+            {
+                picojson::value root;
+                if (!ForGloryOnline::Hygiene::ValidateJsonNestingDepth(contents) ||
+                    !picojson::parse(root, contents).empty() || !root.is<picojson::object>())
+                    return false;
+                const auto& obj = root.get<picojson::object>();
+                SavedTagSelection parsed{};
+                if (auto it = obj.find("tag"); it != obj.end() && it->second.is<std::string>())
+                    parsed.lastTag = ClampTagUtf8(it->second.get<std::string>());
+                out = std::move(parsed);
+                return true;
+            }
+            return false;
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
+    bool SaveTagSelection(const std::string& onlineDir, const std::string& uid, const SavedTagSelection& sel)
+    {
+        try
+        {
+            const auto path = FilePathFor(onlineDir, uid, "tag-selection.json");
+            if (path.empty())
+                return false;
+            const int64_t nowMs = (sel.updatedAtMs > 0)
+                ? sel.updatedAtMs
+                : std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::system_clock::now().time_since_epoch())
+                      .count();
+            picojson::object obj;
+            obj["version"] = picojson::value(static_cast<double>(sel.version > 0 ? sel.version : 1));
+            obj["mode"] = picojson::value(std::string(TagSelectionModeToString(sel.mode)));
+            obj["pinnedTag"] = picojson::value(ClampTagUtf8(sel.pinnedTag));
+            obj["lastTag"] = picojson::value(ClampTagUtf8(sel.lastTag));
+            obj["updatedAtMs"] = picojson::value(static_cast<double>(nowMs));
+            return WriteFileAtomic(path, picojson::value(obj).serialize());
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
+    bool UpdateLastTagSelection(const std::string& onlineDir, const std::string& uid, const std::string& lastTag)
+    {
+        SavedTagSelection sel{};
+        (void)LoadTagSelection(onlineDir, uid, sel);
+        sel.lastTag = ClampTagUtf8(lastTag);
+        sel.updatedAtMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::system_clock::now().time_since_epoch())
+                              .count();
+        return SaveTagSelection(onlineDir, uid, sel);
+    }
+
+    bool TouchControlsDirtySignal(const std::string& onlineDir, const std::string& uid)
+    {
+        try
+        {
+            const auto path = FilePathFor(onlineDir, uid, "controls-dirty.signal");
+            if (path.empty())
+                return false;
+            const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::system_clock::now().time_since_epoch())
+                                      .count();
+            return WriteFileAtomic(path, std::to_string(nowMs) + "\n");
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
     std::vector<std::string> LoadDirectCodes(const std::string& onlineDir, const std::string& uid)
     {
         try

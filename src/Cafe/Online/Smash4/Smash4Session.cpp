@@ -787,6 +787,7 @@ namespace Smash4Online::Detail
 			ForGloryOnline::CoreBackend::SetActive(true);
 			ForGloryOnline::CoreBackend::SetGuestMemReader(&ReadGuestMemForCrossplayDigest);
 			ForGloryOnline::CoreBackend::Detail::SetLocalGcPortResolver(&ResolveLiveLocalGcPortForCoreBackend);
+			ForGloryOnline::Extensions::SetSaveDataProfilesWrittenCallback(&NotifySaveDataProfilesWritten);
 		}
 #endif
 		if (g_coreInited.load(std::memory_order_acquire) || !BrawlOnlineCore::IsAvailable())
@@ -1187,12 +1188,17 @@ namespace Smash4Online
 
 	LocalPadSource GetActiveLocalPadSource()
 	{
-		return static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
+		return LoadLocalOnlinePadBinding().source;
 	}
 
 	uint32_t GetActiveLocalGcPort()
 	{
-		return g_activeLocalGcPort.load(std::memory_order_acquire);
+		return static_cast<uint32_t>(LoadLocalOnlinePadBinding().gcPort);
+	}
+
+	uint32_t GetActiveLocalKpadChannel()
+	{
+		return static_cast<uint32_t>(LoadLocalOnlinePadBinding().kpadChannel);
 	}
 
 
@@ -4097,8 +4103,11 @@ namespace Smash4Online
 			}
 		}
 
-		// Flush throttled persisted CSS pick and reload if user logged in after initial boot.
+		// Flush throttled persisted CSS pick & active tag, seed boot initial tag once SaveData mounts,
+		// and reload if user logged in after initial boot.
 		FlushPendingSavedPick();
+		FlushPendingSavedTag();
+		TrySeedBootInitialNameTagFromPersistence();
 		if (BrawlOnlineCore::IsAvailable() && g_coreInited)
 		{
 			const auto accNow = BrawlOnlineCore::GetAccountInfo();
@@ -6675,6 +6684,7 @@ namespace Smash4Online
 		SendShutdownDisconnectBurst();
 		StopMatchDriveKeepAwake();
 		FlushPendingSavedPick();
+		FlushPendingSavedTag();
 		if (!Rollback::IsActive())
 			RestoreOfflineRulesIfSaved();
 		{
@@ -6692,6 +6702,7 @@ namespace Smash4Online
 		Smash4AudioRollback::Shutdown();
 		StopMatchDriveKeepAwake();
 		FlushPendingSavedPick();
+		FlushPendingSavedTag();
 		CloseS4ssSocket();
 		CloseS4pgSocket();
 		CloseS4cpSocket();
@@ -6785,6 +6796,7 @@ namespace Smash4Online
 		{
 			Rollback::SetTransportAdapter(nullptr);
 			ForGloryOnline::CoreBackend::Detail::SetLocalGcPortResolver(nullptr);
+			ForGloryOnline::Extensions::SetSaveDataProfilesWrittenCallback(nullptr);
 			ForGloryOnline::CoreBackend::SetGuestMemReader(nullptr);
 			ForGloryOnline::CoreBackend::DisconnectWiiuNetHandover();
 			ForGloryOnline::Extensions::Shutdown();
@@ -6792,19 +6804,18 @@ namespace Smash4Online
 		}
 #endif
 		g_bootControllerReconnectDone.store(false, std::memory_order_release);
-		Rollback::SetActiveLocalKpadChannel(0u);
 		ReleaseScratchArena();
 		g_meleeIntroAbortGate.Reset();
 		Rollback::SetPreFrameZeroRollbackIsolationActive(false);
 		{
 			std::lock_guard lk(g_mtx);
 			g_desyncTrack.ResetAll();
+			g_persistentTagOverlay.Reset();
+			g_tagPersistenceSync.Reset();
 		}
 		g_inMeleeScene.store(false, std::memory_order_release);
 		g_activeMatchPauseEnabled.store(false, std::memory_order_release);
-		g_localSourceExplicitlyChosen.store(false, std::memory_order_release);
-		g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::Vpad), std::memory_order_release);
-		g_activeLocalGcPort.store(0u, std::memory_order_release);
+		ResetLocalOnlinePadBinding();
 		g_enabled.store(false, std::memory_order_release);
 		g_eligible.store(false, std::memory_order_release);
 		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().Reset();

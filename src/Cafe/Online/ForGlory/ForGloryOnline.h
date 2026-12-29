@@ -1918,8 +1918,8 @@ namespace ForGloryOnline
 		};
 
 		std::array<ChannelDelayState, 2> m_vpad{};
-		std::array<ChannelDelayState, 4> m_kpad{};
-		std::array<GcPortDelayState, 4> m_gc{};
+		std::array<ChannelDelayState, 7> m_kpad{};
+		std::array<GcPortDelayState, 8> m_gc{};
 	};
 
 	// ---- BrawlOnline-Aligned 2v2 Teams Room Stage Banning Plumbing ----

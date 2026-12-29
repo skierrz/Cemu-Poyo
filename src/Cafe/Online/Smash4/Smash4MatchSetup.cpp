@@ -942,7 +942,7 @@ namespace Smash4Online::Detail
 			prefIdx = g_rememberedNameTagIdx;
 			prefTag = g_rememberedNameTag;
 		}
-		if (testOverride || prefIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx)
+		if (testOverride || (prefIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx && prefTag.empty()))
 			return false;
 
 		uint8_t resolvedIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;

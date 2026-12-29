@@ -873,7 +873,7 @@ namespace Rollback
 					if (nsyshid::GameCubeAdapterDevice::TryDetectFirstConnectedPhysicalPort(physPort))
 						return false;
 					const uint32_t localGcPort = g_net.GcLocalPort();
-					const uint32_t fallbackPort = (localGcPort < GameCube::kNumPorts) ? localGcPort : 0u;
+					const uint32_t fallbackPort = (localGcPort < static_cast<uint32_t>(nsyshid::GameCubeAdapterDevice::kTotalGcPorts)) ? localGcPort : 0u;
 					GameCube::PadStatus gc{};
 					if (!nsyshid::GameCubeAdapterDevice::SampleMappedHostPadForOnline(fallbackPort, gc))
 						return false;
@@ -946,7 +946,7 @@ namespace Rollback
 							return out;
 						}
 					}
-					const uint32_t fallbackPort = (localGcPort < GameCube::kNumPorts) ? localGcPort : 0u;
+					const uint32_t fallbackPort = (localGcPort < static_cast<uint32_t>(nsyshid::GameCubeAdapterDevice::kTotalGcPorts)) ? localGcPort : 0u;
 					if (samplePort(fallbackPort, /*allowMappedFallback=*/true))
 					{
 						out.hasRawGC = true;

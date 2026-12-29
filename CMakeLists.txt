@@ -735,6 +735,24 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		set_property(TARGET CemuZeroBleedAnd4xmRegressionTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuZeroBleedAnd4xmRegression COMMAND CemuZeroBleedAnd4xmRegressionTest)
+
+	add_executable(CemuNativeTagMultiportTest
+		tests/native_tag_multiport_test.cpp
+		src/Cafe/Online/Smash4/Smash4Persistence.cpp
+	)
+	target_compile_definitions(CemuNativeTagMultiportTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
+	target_include_directories(CemuNativeTagMultiportTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuNativeTagMultiportTest PRIVATE
+		smash4_online::core
+		wiiunet::smash4_compat
+		brawlonline::picojson
+	)
+	if(MSVC)
+		set_property(TARGET CemuNativeTagMultiportTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuNativeTagMultiport COMMAND CemuNativeTagMultiportTest)
 endif()
 
 if(CEMU_BUILD_TESTS)

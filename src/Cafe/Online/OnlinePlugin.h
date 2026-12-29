@@ -79,12 +79,30 @@ namespace OnlinePlugin
 		// Local controller routing & filtering
 		virtual LocalPadSource GetActiveLocalPadSource() const = 0;
 		virtual uint32_t GetActiveLocalGcPort() const = 0;
+		virtual uint32_t GetActiveLocalKpadChannel() const { return 0u; }
 		virtual bool FilterVpadInput(int channel, uint32_t& hold, uint32_t& trig, uint32_t& release,
 		                             float& lx, float& ly, float& rx, float& ry) = 0;
 		virtual bool FilterKpadInput(int channel, uint8_t devType,
 		                             uint32_t& hold, uint32_t& trig, uint32_t& release,
 		                             float& lx, float& ly, float& rx, float& ry) = 0;
 		virtual void FilterGCAdapterPorts(std::array<GameCube::PadStatus, GameCube::kNumPorts>& ports) = 0;
+		virtual void FilterGCAdapterPortsForAdapter(uint32_t adapterIndex,
+		                                            std::array<GameCube::PadStatus, GameCube::kNumPorts>& ports)
+		{
+			if (adapterIndex == 0u)
+				FilterGCAdapterPorts(ports);
+		}
+		virtual void FilterSingleGcAdapterPort(uint32_t globalPort,
+		                                       GameCube::PadStatus& pad,
+		                                       uint8_t /*connectedPortMask*/)
+		{
+			const uint32_t adapterIndex = globalPort / static_cast<uint32_t>(GameCube::kNumPorts);
+			const uint32_t subPort = globalPort % static_cast<uint32_t>(GameCube::kNumPorts);
+			std::array<GameCube::PadStatus, GameCube::kNumPorts> ports{};
+			ports[subPort] = pad;
+			FilterGCAdapterPortsForAdapter(adapterIndex, ports);
+			pad = ports[subPort];
+		}
 		// Offline match guest-frame-stepped GC sub-frame burst delay (1000 Hz 16-sample ring).
 		// Returns true ONLY when active offline match delay replaced samples[0..inOutCount-1].
 		virtual bool ApplyOfflineGcSubframePacket(uint32_t /*port*/,
@@ -175,12 +193,18 @@ namespace OnlinePlugin
 
 	LocalPadSource GetActiveLocalPadSource();
 	uint32_t GetActiveLocalGcPort();
+	uint32_t GetActiveLocalKpadChannel();
 	bool FilterVpadInput(int channel, uint32_t& hold, uint32_t& trig, uint32_t& release,
 	                     float& lx, float& ly, float& rx, float& ry);
 	bool FilterKpadInput(int channel, uint8_t devType,
 	                     uint32_t& hold, uint32_t& trig, uint32_t& release,
 	                     float& lx, float& ly, float& rx, float& ry);
 	void FilterGCAdapterPorts(std::array<GameCube::PadStatus, GameCube::kNumPorts>& ports);
+	void FilterGCAdapterPortsForAdapter(uint32_t adapterIndex,
+	                                    std::array<GameCube::PadStatus, GameCube::kNumPorts>& ports);
+	void FilterSingleGcAdapterPort(uint32_t globalPort,
+	                               GameCube::PadStatus& pad,
+	                               uint8_t connectedPortMask);
 	bool ApplyOfflineGcSubframePacket(uint32_t port, GameCube::PadStatus* samples,
 	                                  size_t& inOutCount, size_t capacity);
 	bool ShouldBlockSecondaryGcAdapter();

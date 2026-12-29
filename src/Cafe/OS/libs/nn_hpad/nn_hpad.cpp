@@ -390,34 +390,36 @@ namespace nn::hpad
 		if (n > 0u)
 		{
 			// Offline match guest-frame-stepped GC input delay (1000 Hz burst-preserving):
-			// Runs ONCE per HPADRead on the intact oldest->newest burst (idempotent within the
-			// same guestFrame), replacing ringSamples[0..n-1] with the delayed frame's sub-frame
-			// samples so 1000 Hz accumTrig/accumRel edges survive with zero wall-clock drift.
+			// Runs ONCE per HPADRead on the intact oldest->newest burst across all 8 GC ports (0..7)
+			// (idempotent within the same guestFrame), replacing ringSamples[0..n-1] with the delayed
+			// frame's sub-frame samples so 1000 Hz accumTrig/accumRel edges survive with zero wall-clock drift.
 			bool offlineDelayed = false;
-			if (ggggChan == 0u && OnlinePlugin::GetActive() != nullptr)
+			if (ggggChan < kMaxAdapters && OnlinePlugin::GetActive() != nullptr)
 			{
 				offlineDelayed = OnlinePlugin::ApplyOfflineGcSubframePacket(
-					port, ringSamples.data(), n, ringSamples.size());
+					chan, ringSamples.data(), n, ringSamples.size());
 			}
-			// Hoist online plugin check and connected-port mask ONCE outside the up-to-16-sample loop.
-			// Adapter 1 (ports 4..7) passes straight through in offline local 5-8P Smash.
-			// When offlineDelayed is true we are in an active offline match and already delayed the
-			// burst cleanly, so never re-enter FilterGCAdapterPorts inside the sub-frame loop.
-			const bool filterActive = !offlineDelayed && (ggggChan == 0u) &&
+			// Hoist online plugin check and full 8-port connected mask ONCE outside the up-to-16-sample loop.
+			// Both Adapter #1 (ports 0..3) and Adapter #2 (ports 4..7) route through single-port filtering
+			// without fabricating synthetic Neutral() placeholders for other ports (zero Port 1 drift hijack).
+			const bool filterActive = !offlineDelayed && (ggggChan < kMaxAdapters) &&
 			                          (OnlinePlugin::GetActive() != nullptr && OnlinePlugin::IsOverlayActive(false));
-			std::array<GameCube::PadStatus, GameCube::kNumPorts> baseConn{};
+			uint8_t connectedPortMask = 0u;
 			if (filterActive)
 			{
+				connectedPortMask |= static_cast<uint8_t>(1u << (chan & 7u));
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
 				if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
 				{
 					auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
-					if (prov->is_connected(0))
+					for (uint32 a = 0u; a < kMaxAdapters; ++a)
 					{
-						for (uint32 q = 0; q < GameCube::kNumPorts; ++q)
+						if (!prov->is_connected(a))
+							continue;
+						for (uint32 q = 0u; q < GameCube::kNumPorts; ++q)
 						{
-							if (q != port && prov->device_connected(0, q))
-								baseConn[q] = GameCube::PadStatus::Neutral();
+							if (prov->device_connected(a, q))
+								connectedPortMask |= static_cast<uint8_t>(1u << (a * GameCube::kNumPorts + q));
 						}
 					}
 				}
@@ -452,12 +454,9 @@ namespace nn::hpad
 					}
 					else
 					{
-						std::array<GameCube::PadStatus, GameCube::kNumPorts> filterPorts = baseConn;
-						filterPorts[port] = ringSamples[i];
-						OnlinePlugin::FilterGCAdapterPorts(filterPorts);
 						prevRaw = ringSamples[i];
-						prevFiltered = filterPorts[port];
-						effectivePad = prevFiltered;
+						OnlinePlugin::FilterSingleGcAdapterPort(chan, effectivePad, connectedPortMask);
+						prevFiltered = effectivePad;
 					}
 				}
 				FillHPADStatus(chan, effectivePad, statuses[i]);

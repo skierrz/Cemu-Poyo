@@ -192,6 +192,12 @@ namespace OnlinePlugin
 		return p ? p->GetActiveLocalGcPort() : 0u;
 	}
 
+	uint32_t GetActiveLocalKpadChannel()
+	{
+		auto* p = g_active.load(std::memory_order_acquire);
+		return p ? p->GetActiveLocalKpadChannel() : 0u;
+	}
+
 	bool FilterVpadInput(int channel, uint32_t& hold, uint32_t& trig, uint32_t& release,
 	                     float& lx, float& ly, float& rx, float& ry)
 	{
@@ -211,6 +217,21 @@ namespace OnlinePlugin
 	{
 		if (auto* p = g_active.load(std::memory_order_acquire))
 			p->FilterGCAdapterPorts(ports);
+	}
+
+	void FilterGCAdapterPortsForAdapter(uint32_t adapterIndex,
+	                                    std::array<GameCube::PadStatus, GameCube::kNumPorts>& ports)
+	{
+		if (auto* p = g_active.load(std::memory_order_acquire))
+			p->FilterGCAdapterPortsForAdapter(adapterIndex, ports);
+	}
+
+	void FilterSingleGcAdapterPort(uint32_t globalPort,
+	                               GameCube::PadStatus& pad,
+	                               uint8_t connectedPortMask)
+	{
+		if (auto* p = g_active.load(std::memory_order_acquire))
+			p->FilterSingleGcAdapterPort(globalPort, pad, connectedPortMask);
 	}
 
 	bool ApplyOfflineGcSubframePacket(uint32_t port, GameCube::PadStatus* samples,

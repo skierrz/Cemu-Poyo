@@ -1211,8 +1211,8 @@ namespace nsyshid
 		}
 		if (anyRollbackGC)
 		{
-			if (adapterIndex == 0u && !Rollback::IsNetConnected() && !Rollback::IsSessionRunning())
-				OnlinePlugin::FilterGCAdapterPorts(outPorts);
+			if (adapterIndex < kMaxSupportedAdapters && !Rollback::IsNetConnected() && !Rollback::IsSessionRunning())
+				OnlinePlugin::FilterGCAdapterPortsForAdapter(adapterIndex, outPorts);
 			return;
 		}
 
@@ -1259,9 +1259,9 @@ namespace nsyshid
 			return;
 		}
 
-		// 4. Live play: prefer physical USB WUP-028 adapter ports; optionally map Cemu controllers on empty ports.
-		//    Suppress live physical Adapter #2 (ports 4..7) during Online CSS / Stage Strike / modals / Practice
-		//    so secondary plugged-in controllers never leak unblocked inputs into online menus.
+		// 4. Live play: prefer physical USB WUP-028 adapter ports across BOTH Adapter #1 (ports 0..3)
+		//    and Adapter #2 (ports 4..7); optionally map Cemu controllers on empty ports.
+		//    Unified 8-port filtering neutralizes non-active ports during Online CSS / Stage Strike / modals.
 		if (adapterIndex == 1u && OnlinePlugin::ShouldBlockSecondaryGcAdapter())
 			return;
 		const bool mapFallback = GetConfig().emulated_usb_devices.gamecube_adapter_map_controllers;
@@ -1271,8 +1271,8 @@ namespace nsyshid
 			if (SampleLocalHostPadForAdapter(adapterIndex, p, pad, mapFallback))
 				outPorts[p] = pad;
 		}
-		if (adapterIndex == 0u)
-			OnlinePlugin::FilterGCAdapterPorts(outPorts);
+		if (adapterIndex < kMaxSupportedAdapters)
+			OnlinePlugin::FilterGCAdapterPortsForAdapter(adapterIndex, outPorts);
 	}
 
 	void GameCubeAdapterDevice::SampleEffectivePorts(std::array<GameCube::PadStatus, GameCube::kNumPorts>& outPorts)

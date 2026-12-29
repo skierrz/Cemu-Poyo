@@ -4,6 +4,7 @@
 // online plugin (src/Cafe/Online/Smash4/*). Not intended for external inclusion.
 
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Online/PeerUdpSocket.h"
 #include "Cafe/Online/Smash4/Smash4Addresses.h"
 #include "Cafe/Online/Smash4/Smash4Online.h"
@@ -33,6 +34,11 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+
+namespace Rollback
+{
+	void SetActiveLocalKpadChannel(uint32_t channel) noexcept;
+}
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -458,11 +464,47 @@ namespace Smash4Online::Detail
 	extern std::array<uint8_t, 60> g_testKeyConfig;
 	extern std::atomic<uint8_t> g_gcSlotMask;
 	extern std::atomic<uint8_t> g_activeHumanSlotMask;
+	struct LocalOnlinePadRuntimeState
+	{
+		std::atomic<uint32_t> binding{ LocalOnlinePadBinding{}.Pack() };
+		std::atomic<uint32_t> bindingEpoch{ 0u };
+		uint32_t appliedCssCursorEpoch = 0u;
+		std::array<std::atomic<uint64_t>, 8> gcPortLastActiveFrame{};
+		std::atomic<uint64_t> activePadLastActiveFrame{ 0u };
+
+		void Reset() noexcept
+		{
+			binding.store(LocalOnlinePadBinding{}.Pack(), std::memory_order_release);
+			bindingEpoch.store(0u, std::memory_order_release);
+			appliedCssCursorEpoch = 0u;
+			activePadLastActiveFrame.store(0u, std::memory_order_release);
+			for (auto& f : gcPortLastActiveFrame)
+				f.store(0u, std::memory_order_release);
+		}
+	};
+
+	struct TagPersistenceSyncState
+	{
+		std::optional<std::string> bootInitialTag;
+		std::optional<std::string> queuedSaveTag;
+		Smash4Persistence::TagSaveDedupTracker saveDedup{};
+
+		void Reset() noexcept
+		{
+			bootInitialTag.reset();
+			queuedSaveTag.reset();
+			saveDedup.Reset();
+		}
+	};
+
 	extern std::atomic<uint8_t> g_activeLocalSource;
 	extern std::atomic<uint32_t> g_activeLocalGcPort;
 	extern std::atomic<bool> g_localSourceExplicitlyChosen;
+	extern LocalOnlinePadRuntimeState g_localOnlinePadState;
 	extern std::atomic<uint8_t> g_connectedPhysicalGcPortMask;
 	extern std::atomic<uint8_t> g_activePhysicalGcInputMask;
+	extern ForGloryOnline::Hygiene::OnlinePersistentTagOverlay g_persistentTagOverlay;
+	extern TagPersistenceSyncState g_tagPersistenceSync;
 	extern std::atomic<bool> g_onSimStartReached;
 	extern std::atomic<uint32_t> g_preFrame0StageUpdateTicks;
 	extern std::atomic<bool> g_hasStageUpdateMainHook;
@@ -879,6 +921,8 @@ namespace Smash4Online::Detail
 	extern std::atomic<bool> g_sssPendingRandomTrigger;
 	extern std::atomic<uint8_t> g_sssLockedPadSource;
 	extern std::atomic<uint32_t> g_sssLockedGcPort;
+	extern std::atomic<uint32_t> g_sssLockedKpadChannel;
+	extern std::atomic<uint32_t> g_sssLockedVpadChannel;
 	extern bool g_sssStartNeedRelease;
 	extern bool g_sssPrevPlusHeld;
 	extern AnyonePicksCoordinator g_sssAnyonePicksCoord;
@@ -898,6 +942,9 @@ namespace Smash4Online::Detail
 	bool IsRankedOpponentBlind() noexcept;
 	const char* Smash4StageShortName(uint8_t stageId) noexcept;
 	const char* Smash4FighterName(uint8_t fid) noexcept;
+	LocalOnlinePadBinding LoadLocalOnlinePadBinding() noexcept;
+	bool StoreLocalOnlinePadBinding(const LocalOnlinePadBinding& binding, bool allowCssCursorRebind = true) noexcept;
+	void ResetLocalOnlinePadBinding() noexcept;
 
 	// ---- Smash4MatchSetup.cpp ----
 	uint32_t Crc32Bytes(const uint8_t* data, size_t len) noexcept;
@@ -1027,6 +1074,7 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookMenuCtrlDecide(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookBootSeqEnterState(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookMenuButtonOpenView(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
+	bool SyncActiveLocalPadFromRetailUiPadManager() noexcept;
 
 	// ---- Smash4Css.cpp ----
 	int RoomSlotToPanelIdx(const BrawlOnlineCore::RoomSnapshot&, int roomSlot) noexcept;
@@ -1037,6 +1085,10 @@ namespace Smash4Online::Detail
 	std::string BuildPanelStatusText(const BrawlOnlineCore::RoomSnapshot& rm, int panelIdx, bool localReady, bool localCoinPlaced);
 	void EnsurePersistedPickLoaded(const std::string& uid);
 	void FlushPendingSavedPick();
+	void QueueSaveActiveNameTag(const std::string& tagUtf8);
+	void FlushPendingSavedTag();
+	void TrySeedBootInitialNameTagFromPersistence() noexcept;
+	void NotifySaveDataProfilesWritten() noexcept;
 	void SetTransientCssErrorLocked(const std::string& msg, int seconds = 4);
 	void PushRecentCodeLocked(const std::string& code);
 	void SaveOfflineRulesIfNeeded() noexcept;

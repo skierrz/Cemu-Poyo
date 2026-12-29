@@ -490,6 +490,9 @@ namespace ForGloryOnline::Extensions
 	                                       OfflineGcFramePacket& packet,
 	                                       std::optional<uint64_t> guestFrameOverride = std::nullopt) noexcept;
 
+	using SaveDataProfilesWrittenFn = void (*)() noexcept;
+	void SetSaveDataProfilesWrittenCallback(SaveDataProfilesWrittenFn cb) noexcept;
+
 	// Delegates shared StageSelectScene VAs (0x02244A44, 0x02244CE0, 0x02245840, 0x02245B18, 0x02246218)
 	// and MSBT labels to RankedSssPlugin when Ranked SSS is active.
 	bool TryHandleRankedSssHook(uint32_t va, PoyoBridge::GuestHookContext& ctx,

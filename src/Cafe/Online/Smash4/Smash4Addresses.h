@@ -491,6 +491,7 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaCssSelectionBlock = 0x1048BDCCu;
 	constexpr uint32_t kCssSlotStride = 0x80u;
 	constexpr uint32_t kCssStageBlockOff = 0x470u;
+	constexpr uint32_t kCssStageSelectPadSlotOff = 0x4C4u; // StageSelectSceneBase (0x022410FC) active UiPadManager lock padSlot (-1 = all pads)
 	constexpr uint32_t kVaCssCursorManagerPtr = 0x102F72C4u;
 	constexpr uint32_t kVaPanelMgrPtr = 0x102F718Cu;
 	constexpr uint32_t kVaPanelMgrGetFighterIconPos = 0x028C0B44u;

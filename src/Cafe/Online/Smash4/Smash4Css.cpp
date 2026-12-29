@@ -205,6 +205,23 @@ namespace Smash4Online::Detail
 		}
 		if (onlineDir.empty())
 			return;
+		// Load cross-boot active/default tag selection (tag-selection.json / legacy last-tag.json).
+		Smash4Persistence::SavedTagSelection tagSel{};
+		if (Smash4Persistence::LoadTagSelection(onlineDir, uid, tagSel))
+		{
+			const std::string initialTag = tagSel.EffectiveInitialTag();
+			if (!initialTag.empty())
+			{
+				std::lock_guard lk(g_mtx);
+				if (!g_testKeyConfigOverride &&
+				    g_rememberedNameTagIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx &&
+				    g_rememberedNameTag.empty())
+				{
+					g_rememberedNameTag = initialTag;
+					g_tagPersistenceSync.bootInitialTag = initialTag;
+				}
+			}
+		}
 		// Online CSS never auto-prefills a remembered fighter on entry; keep direct code history only.
 		if (!BrawlOnlineCore::IsAvailable())
 		{
@@ -215,6 +232,116 @@ namespace Smash4Online::Detail
 				g_recentCodes = std::move(codes);
 			}
 		}
+	}
+
+	void QueueSaveActiveNameTag(const std::string& tagUtf8)
+	{
+		std::lock_guard lk(g_mtx);
+		if (g_testKeyConfigOverride)
+			return;
+		g_tagPersistenceSync.queuedSaveTag = tagUtf8;
+	}
+
+	void FlushPendingSavedTag()
+	{
+		bool doSave = false;
+		std::string tagName;
+		std::string onlineDir;
+		{
+			std::lock_guard lk(g_mtx);
+			if (g_tagPersistenceSync.queuedSaveTag.has_value() && !g_onlineDir.empty())
+			{
+				doSave = true;
+				tagName = std::move(*g_tagPersistenceSync.queuedSaveTag);
+				g_tagPersistenceSync.queuedSaveTag.reset();
+				onlineDir = g_onlineDir;
+			}
+		}
+		if (!doSave)
+			return;
+		std::string uid;
+		if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+			uid = BrawlOnlineCore::GetAccountInfo().uid;
+		{
+			std::lock_guard lk(g_mtx);
+			if (g_tagPersistenceSync.saveDedup.ShouldSkip(tagName, uid))
+				return;
+			g_tagPersistenceSync.saveDedup.RecordSaved(tagName, uid);
+		}
+		(void)Smash4Persistence::UpdateLastTagSelection(onlineDir, uid, tagName);
+	}
+
+	void TrySeedBootInitialNameTagFromPersistence() noexcept
+	{
+		std::string bootTag;
+		bool testOverride = false;
+		{
+			std::lock_guard lk(g_mtx);
+			if (!g_tagPersistenceSync.bootInitialTag.has_value())
+				return;
+			testOverride = g_testKeyConfigOverride;
+			bootTag = *g_tagPersistenceSync.bootInitialTag;
+		}
+		if (testOverride || bootTag.empty())
+		{
+			std::lock_guard lk(g_mtx);
+			g_tagPersistenceSync.bootInitialTag.reset();
+			return;
+		}
+		// Wait until SaveData's 120-entry NameTag table is mounted in guest RAM.
+		if (!memory_isAddressRangeAccessible(kVaNameTagTablePtr, 4u))
+			return;
+		const uint32_t table = ReadBE32(kVaNameTagTablePtr);
+		if (table < 0x10000000u)
+			return;
+
+		uint8_t resolvedIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+		std::array<uint8_t, 60> kc{};
+		std::string liveTag;
+		const bool found = LookupSaveDataNameTagEntry(
+			ForGloryOnline::Hygiene::kNoNameTagIdx, bootTag, resolvedIdx, kc, liveTag);
+		{
+			std::lock_guard lk(g_mtx);
+			g_tagPersistenceSync.bootInitialTag.reset();
+			if (found && resolvedIdx < ForGloryOnline::Hygiene::kNoNameTagIdx && !g_testKeyConfigOverride)
+			{
+				if (g_rememberedNameTagIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx)
+				{
+					g_rememberedNameTagIdx = resolvedIdx;
+					g_hasRememberedKeyConfig = true;
+					g_rememberedKeyConfig = kc;
+					g_rememberedNameTag = liveTag;
+				}
+			}
+			else if (!found && g_rememberedNameTagIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx &&
+			         g_rememberedNameTag == bootTag)
+			{
+				g_rememberedNameTag.clear();
+			}
+		}
+		// Seed retail appState + 0xDBC[0] once on boot ONLY if slot 0 is still "No Name" (0x78),
+		// so Offline Local Smash, Training Mode, and Online CSS all start with the user's tag.
+		if (found && resolvedIdx < ForGloryOnline::Hygiene::kNoNameTagIdx &&
+		    IsGuestWritable(kVaAppSecondarySlotTagTable, 4u) &&
+		    ReadBE32(kVaAppSecondarySlotTagTable) >= ForGloryOnline::Hygiene::kNoNameTagIdx)
+		{
+			WriteBE32(kVaAppSecondarySlotTagTable, static_cast<uint32_t>(resolvedIdx));
+		}
+	}
+
+	void NotifySaveDataProfilesWritten() noexcept
+	{
+		std::string onlineDir;
+		{
+			std::lock_guard lk(g_mtx);
+			onlineDir = g_onlineDir;
+		}
+		if (onlineDir.empty())
+			return;
+		std::string uid;
+		if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+			uid = BrawlOnlineCore::GetAccountInfo().uid;
+		(void)Smash4Persistence::TouchControlsDirtySignal(onlineDir, uid);
 	}
 
 	void FlushPendingSavedPick()
@@ -282,31 +409,89 @@ namespace Smash4Online::Detail
 	// P1 joins cleanly via Smash 4's native controller join so it gets a real red P1 panel & hand cursor!
 	void SaveOfflineRulesIfNeeded() noexcept
 	{
-		std::lock_guard lk(g_mtx);
-		if (g_savedOfflineRules.saved)
-			return;
-		if (!memory_isAddressRangeAccessible(kVaAppState + kAppRuleLiveOff, 0x18u) ||
-		    !memory_isAddressRangeAccessible(kVaAppState + kAppRuleBackupOff, 0x18u) ||
-		    !memory_isAddressRangeAccessible(kVaAppState + 0xE4u, 0x10u))
-			return;
-		std::memcpy(g_savedOfflineRules.live.data(), memory_getPointerFromVirtualOffset(kVaAppState + kAppRuleLiveOff), 0x18u);
-		std::memcpy(g_savedOfflineRules.backup.data(), memory_getPointerFromVirtualOffset(kVaAppState + kAppRuleBackupOff), 0x18u);
-		std::memcpy(g_savedOfflineRules.items.data(), memory_getPointerFromVirtualOffset(kVaAppState + 0xE4u), 0x10u);
-		if (memory_isAddressRangeAccessible(
-		        kVaAppState + ForGloryOnline::Hygiene::kAppStageSwitchRangeOff,
-		        ForGloryOnline::Hygiene::kAppStageSwitchRangeSize))
+		bool adoptOfflineTag = false;
+		uint8_t adoptedTagIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
 		{
-			std::memcpy(g_savedOfflineStageSwitch.bytes.data(),
-			            memory_getPointerFromVirtualOffset(kVaAppState + ForGloryOnline::Hygiene::kAppStageSwitchRangeOff),
-			            ForGloryOnline::Hygiene::kAppStageSwitchRangeSize);
-			g_savedOfflineStageSwitch.saved = true;
+			std::lock_guard lk(g_mtx);
+			if (g_savedOfflineRules.saved)
+				return;
+			if (!memory_isAddressRangeAccessible(kVaAppState + kAppRuleLiveOff, 0x18u) ||
+			    !memory_isAddressRangeAccessible(kVaAppState + kAppRuleBackupOff, 0x18u) ||
+			    !memory_isAddressRangeAccessible(kVaAppState + 0xE4u, 0x10u))
+				return;
+			std::memcpy(g_savedOfflineRules.live.data(), memory_getPointerFromVirtualOffset(kVaAppState + kAppRuleLiveOff), 0x18u);
+			std::memcpy(g_savedOfflineRules.backup.data(), memory_getPointerFromVirtualOffset(kVaAppState + kAppRuleBackupOff), 0x18u);
+			std::memcpy(g_savedOfflineRules.items.data(), memory_getPointerFromVirtualOffset(kVaAppState + 0xE4u), 0x10u);
+			if (memory_isAddressRangeAccessible(
+			        kVaAppState + ForGloryOnline::Hygiene::kAppStageSwitchRangeOff,
+			        ForGloryOnline::Hygiene::kAppStageSwitchRangeSize))
+			{
+				std::memcpy(g_savedOfflineStageSwitch.bytes.data(),
+				            memory_getPointerFromVirtualOffset(kVaAppState + ForGloryOnline::Hygiene::kAppStageSwitchRangeOff),
+				            ForGloryOnline::Hygiene::kAppStageSwitchRangeSize);
+				g_savedOfflineStageSwitch.saved = true;
+			}
+			else
+			{
+				g_savedOfflineStageSwitch.saved = false;
+			}
+			// Snapshot retail appState + 0xDBC[0..7] BEFORE Online CSS runs so visiting Online
+			// (1v1 or Room Guest) NEVER destroys Local Smash P1-P8 persistent tags (T1/T2).
+			if (memory_isAddressRangeAccessible(kVaAppSecondarySlotTagTable, 8u * 4u))
+			{
+				std::array<uint8_t, 8> liveOfflineTags{};
+				for (uint32_t s = 0u; s < 8u; ++s)
+				{
+					const uint32_t raw = ReadBE32(kVaAppSecondarySlotTagTable + s * 4u);
+					liveOfflineTags[s] = (raw < ForGloryOnline::Hygiene::kNoNameTagIdx)
+						? static_cast<uint8_t>(raw)
+						: ForGloryOnline::Hygiene::kNoNameTagIdx;
+				}
+				const bool hasPendingBootName = !g_rememberedNameTag.empty() &&
+				                                g_rememberedNameTagIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx;
+				uint8_t candidateIdx = g_rememberedNameTagIdx;
+				if (!g_testKeyConfigOverride &&
+				    g_persistentTagOverlay.SnapshotOnOnlineEnter(liveOfflineTags, candidateIdx, hasPendingBootName))
+				{
+					adoptOfflineTag = true;
+					adoptedTagIdx = candidateIdx;
+				}
+			}
+			g_savedOfflineRules.globalMode = ReadBE32(kVaGlobalModeId);
+			g_savedOfflineRules.saved = true;
 		}
-		else
+		if (adoptOfflineTag)
 		{
-			g_savedOfflineStageSwitch.saved = false;
+			if (adoptedTagIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx)
+			{
+				std::lock_guard lk(g_mtx);
+				if (!g_testKeyConfigOverride)
+				{
+					g_rememberedNameTagIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+					g_hasRememberedKeyConfig = false;
+					g_rememberedKeyConfig.fill(0);
+					g_rememberedNameTag.clear();
+				}
+			}
+			else
+			{
+				uint8_t resolvedIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+				std::array<uint8_t, 60> liveKc{};
+				std::string liveTag;
+				if (LookupSaveDataNameTagEntry(adoptedTagIdx, std::string{}, resolvedIdx, liveKc, liveTag) &&
+				    resolvedIdx == adoptedTagIdx)
+				{
+					std::lock_guard lk(g_mtx);
+					if (!g_testKeyConfigOverride)
+					{
+						g_rememberedNameTagIdx = resolvedIdx;
+						g_hasRememberedKeyConfig = true;
+						g_rememberedKeyConfig = liveKc;
+						g_rememberedNameTag = liveTag;
+					}
+				}
+			}
 		}
-		g_savedOfflineRules.globalMode = ReadBE32(kVaGlobalModeId);
-		g_savedOfflineRules.saved = true;
 	}
 
 	void RestoreOfflineRulesIfSaved() noexcept
@@ -344,11 +529,23 @@ namespace Smash4Online::Detail
 			            ForGloryOnline::Hygiene::kAppStageSwitchRangeSize);
 		}
 		g_savedOfflineStageSwitch.saved = false;
+		// Restore saved Local Smash appState + 0xDBC[0..7] tags non-destructively (preserving P2-P8
+		// and carrying the local player's final Online tag cleanly back to slot 0, T1/T2).
+		std::array<uint8_t, 8> restoredTags{};
+		const bool hasFinalOnlineTag = !g_testKeyConfigOverride &&
+		                               g_rememberedNameTagIdx < ForGloryOnline::Hygiene::kNoNameTagIdx;
+		if (g_persistentTagOverlay.BuildOfflineRestoreTable(
+		        g_rememberedNameTagIdx, hasFinalOnlineTag, restoredTags) &&
+		    IsGuestWritable(kVaAppSecondarySlotTagTable, 8u * 4u))
+		{
+			for (uint32_t s = 0u; s < 8u; ++s)
+				WriteBE32(kVaAppSecondarySlotTagTable + s * 4u, static_cast<uint32_t>(restoredTags[s]));
+		}
 		const uint32_t restoredGlobalMode = ResolveRestoredGlobalModeOnMenuExit(
 			g_currentScene, g_savedOfflineRules.globalMode);
 		WriteBE32(kVaGlobalModeId, restoredGlobalMode);
 		g_savedOfflineRules.saved = false;
-		cemuLog_log(LogType::Force, "[Smash4OnlineUI] Restored saved offline rules & stage switch on Online CSS exit (globalMode={})",
+		cemuLog_log(LogType::Force, "[Smash4OnlineUI] Restored saved offline rules, stage switch & per-slot tags on Online CSS exit (globalMode={})",
 			restoredGlobalMode);
 	}
 
@@ -1014,9 +1211,9 @@ namespace Smash4Online::Detail
 	static void WriteCssPadSlotsToGuestWithPad(int localSlot, int32_t overridePadSlot, bool slotAlreadyHuman) noexcept
 	{
 		SeedInitialLocalPadSourceIfUnchosen();
-		const auto activeSrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
-		const uint32_t activeGcPort = g_activeLocalGcPort.load(std::memory_order_acquire);
-		auto padSlots = BuildOnlineCssEntryPadSlots(localSlot, slotAlreadyHuman, activeSrc, activeGcPort);
+		const LocalOnlinePadBinding activePad = LoadLocalOnlinePadBinding();
+		auto padSlots = BuildOnlineCssEntryPadSlots(
+			localSlot, slotAlreadyHuman, activePad.source, activePad.gcPort, activePad.kpadChannel);
 		if (slotAlreadyHuman && localSlot >= 0 && localSlot < 8 && overridePadSlot >= 0 && overridePadSlot < 26)
 			padSlots[static_cast<size_t>(localSlot)] = static_cast<uint8_t>(overridePadSlot);
 		ForGloryOnline::Hygiene::WriteAllCssPadSlotTables(
@@ -1432,9 +1629,8 @@ namespace Smash4Online::Detail
 		if (padSlot < 0 || padSlot >= 26)
 		{
 			SeedInitialLocalPadSourceIfUnchosen();
-			const auto activeSrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
-			const uint32_t activeGcPort = g_activeLocalGcPort.load(std::memory_order_acquire);
-			padSlot = static_cast<int32_t>(ResolveLocalPracticePadSlot(activeSrc, activeGcPort));
+			const LocalOnlinePadBinding activePad = LoadLocalOnlinePadBinding();
+			padSlot = static_cast<int32_t>(ResolveRetailPadSlot(activePad));
 		}
 
 		const uint32_t savedR3 = ctx.gpr[3];
@@ -1464,6 +1660,54 @@ namespace Smash4Online::Detail
 		ctx.gpr[4] = savedR4;
 		ctx.gpr[5] = savedR5;
 		ctx.gpr[6] = savedR6;
+	}
+
+	// Event-driven live Online CSS cursor rebind when the player deliberately switches
+	// controllers on CSS (e.g. GC Port 1 -> Port 2..8, GC -> Pro KPAD 0..6, VPAD -> GC):
+	// rebinds cursors[localSlot]->+0x04 (padObj) & +0x38 (padSlot) in-place without dropping
+	// a held coin or resetting cursor position, preventing the P2 live-switch hand freeze.
+	// Returns true once the live cursor is active and bound to wantPadSlot (so callers do not
+	// consume bindingEpoch while the cursor is still transiently inactive).
+	static bool RebindLocalOnlineCssCursorToActivePad(
+		PoyoBridge::GuestHookContext& ctx,
+		int localSlot) noexcept
+	{
+		if (localSlot < 0 || localSlot >= 4)
+			return false;
+		const uint32_t cur = ReadCursorPtrForSlot(localSlot);
+		if (cur < 0x10000000u || !memory_isAddressRangeAccessible(cur, 0x40u))
+			return false;
+		if (ReadBE32(cur + 0x04u) == 0u)
+			return false;
+		const LocalOnlinePadBinding activePad = LoadLocalOnlinePadBinding();
+		const int32_t wantPadSlot = static_cast<int32_t>(ResolveRetailPadSlot(activePad));
+		if (wantPadSlot < 0 || wantPadSlot >= 26)
+			return false;
+		const int32_t curPadSlot = static_cast<int32_t>(ReadBE32(cur + 0x38u));
+		if (curPadSlot == wantPadSlot)
+			return true;
+		if (!g_hasPadMgrGetPad || !memory_isAddressRangeAccessible(kVaPadManagerGlobalPtr, 4u))
+			return false;
+		const uint32_t padMgr = ReadBE32(kVaPadManagerGlobalPtr);
+		if (padMgr < 0x10000000u)
+			return false;
+		const uint32_t savedR3 = ctx.gpr[3];
+		const uint32_t savedR4 = ctx.gpr[4];
+		const uint32_t wantPadObj = PoyoBridge::CallGuest(ctx, kVaPadManagerGetPad, padMgr, static_cast<uint32_t>(wantPadSlot));
+		ctx.gpr[3] = savedR3;
+		ctx.gpr[4] = savedR4;
+		if (wantPadObj < 0x10000000u)
+			return false;
+		WriteBE32(cur + 0x04u, wantPadObj);
+		WriteBE32(cur + 0x38u, static_cast<uint32_t>(wantPadSlot));
+		WriteCssPadSlotsToGuestWithPad(localSlot, wantPadSlot, true);
+		cemuLog_log(LogType::Force,
+			"[Smash4OnlineUI] Rebound live Online CSS cursor[{}] padSlot {} -> {} (src={}, gcPort={}, kpadCh={})",
+			localSlot, curPadSlot, wantPadSlot,
+			static_cast<unsigned>(activePad.source),
+			static_cast<unsigned>(activePad.gcPort),
+			static_cast<unsigned>(activePad.kpadChannel));
+		return true;
 	}
 
 	static void SnapLocalHeldCoinToHandIfNeeded(
@@ -3324,6 +3568,7 @@ namespace Smash4Online::Detail
 				g_panelP1McForced = false;
 				g_lastCommittedPanel.fill({});
 				g_cssCoinPosSync.ResetAll();
+				g_localOnlinePadState.appliedCssCursorEpoch = g_localOnlinePadState.bindingEpoch.load(std::memory_order_acquire);
 			}
 			SeedInitialLocalPadSourceIfUnchosen();
 			ApplyOnlineCssRulesAndAutoJoin(true);
@@ -3600,6 +3845,49 @@ namespace Smash4Online::Detail
 					}
 					if (newSlot > 0 && oldLocalSlot != 0)
 					{
+						// T2: Harvest slot 0's tag BEFORE wiping appState+0xB58[0] so a Room Guest
+						// entering Online for the first time after Local Smash keeps their slot-0 tag!
+						bool needHarvestSlot0 = false;
+						{
+							std::lock_guard lk(g_mtx);
+							needHarvestSlot0 = !g_testKeyConfigOverride &&
+								g_rememberedNameTagIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx &&
+								g_rememberedNameTag.empty();
+						}
+						if (needHarvestSlot0)
+						{
+							uint8_t s0Idx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+							std::array<uint8_t, 60> s0Kc{};
+							std::string s0Tag;
+							bool harvested = ReadLocalCssKeyConfigForSlot(0, s0Idx, s0Kc, s0Tag) &&
+							                 s0Idx < ForGloryOnline::Hygiene::kNoNameTagIdx;
+							if (!harvested && memory_isAddressRangeAccessible(kVaAppSecondarySlotTagTable, 4u))
+							{
+								const uint32_t rawS0 = ReadBE32(kVaAppSecondarySlotTagTable);
+								if (rawS0 < ForGloryOnline::Hygiene::kNoNameTagIdx)
+								{
+									uint8_t resIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+									if (LookupSaveDataNameTagEntry(static_cast<uint8_t>(rawS0), std::string{}, resIdx, s0Kc, s0Tag) &&
+									    resIdx < ForGloryOnline::Hygiene::kNoNameTagIdx)
+									{
+										s0Idx = resIdx;
+										harvested = true;
+									}
+								}
+							}
+							if (harvested)
+							{
+								std::lock_guard lk(g_mtx);
+								if (!g_testKeyConfigOverride &&
+								    g_rememberedNameTagIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx)
+								{
+									g_rememberedNameTagIdx = s0Idx;
+									g_hasRememberedKeyConfig = true;
+									g_rememberedKeyConfig = s0Kc;
+									g_rememberedNameTag = s0Tag;
+								}
+							}
+						}
 						WriteU8(kVaAppState + 0xB58u + 1u, ForGloryOnline::Hygiene::kNoNameTagIdx);
 						WriteLocalCssSlotNameTagUtf16Be(0, {});
 					}
@@ -3689,6 +3977,13 @@ namespace Smash4Online::Detail
 			}
 		}
 		const int localSlotIdx = ResolveLocalCssCursorIdx(inRoom, rmSlotProbe.localSlot);
+		const uint32_t livePadEpoch = g_localOnlinePadState.bindingEpoch.load(std::memory_order_acquire);
+		if (!lockedNow && localSlotIdx >= 0 && localSlotIdx < 4 &&
+		    livePadEpoch != g_localOnlinePadState.appliedCssCursorEpoch)
+		{
+			if (RebindLocalOnlineCssCursorToActivePad(ctx, localSlotIdx))
+				g_localOnlinePadState.appliedCssCursorEpoch = livePadEpoch;
+		}
 
 		// Preserve mod CSS port color (e.g. LaunchMelee 0x02177310 port-color patch _pcrCol[slot])
 		// across BaseSnapshot restores so non-team online matches keep the player's chosen port color.

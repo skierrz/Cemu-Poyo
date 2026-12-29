@@ -1150,6 +1150,116 @@ namespace ForGloryOnline::Hygiene
 		return {};
 	}
 
+	// Non-destructive preservation state for retail Smash 4's 8-slot persistent nametag table
+	// at appState + 0xDBC (kVaAppSecondarySlotTagTable, 8 x be32, USA v304 0x03021308/0x03021370).
+	// Guarantees:
+	//  - Visiting Online (1v1 or Room Guest in slot 1..3) NEVER destroys Local Smash P2-P8 tags.
+	//  - Tag changes made in Offline Local Smash / Training slot 0 flow into Online CSS.
+	//  - Tag changes made in Online CSS (including Room Guest slot 1..3) flow back to slot 0
+	//    on Online exit with retail uniqueness semantics (0x03021370) while keeping P2-P8 intact.
+	struct OnlinePersistentTagOverlay
+	{
+		bool saved = false;
+		std::array<uint8_t, 8> savedOfflineTags{
+			kNoNameTagIdx, kNoNameTagIdx, kNoNameTagIdx, kNoNameTagIdx,
+			kNoNameTagIdx, kNoNameTagIdx, kNoNameTagIdx, kNoNameTagIdx
+		};
+		uint8_t lastObservedOfflineSlot0Tag = kNoNameTagIdx;
+		bool offlineSlot0ChangedSinceLastOnline = false;
+		bool onlineTagExplicitlyUpdated = false;
+		uint8_t latestOnlineTagIdx = kNoNameTagIdx;
+
+		void Reset() noexcept
+		{
+			saved = false;
+			savedOfflineTags.fill(kNoNameTagIdx);
+			lastObservedOfflineSlot0Tag = kNoNameTagIdx;
+			offlineSlot0ChangedSinceLastOnline = false;
+			onlineTagExplicitlyUpdated = false;
+			latestOnlineTagIdx = kNoNameTagIdx;
+		}
+
+		void OnOfflineSlotTagSelected(int panelSlot, uint8_t tagIdx) noexcept
+		{
+			const uint8_t clamped = (tagIdx < kNoNameTagIdx) ? tagIdx : kNoNameTagIdx;
+			if (panelSlot == 0)
+			{
+				lastObservedOfflineSlot0Tag = clamped;
+				offlineSlot0ChangedSinceLastOnline = true;
+			}
+			else if (clamped < kNoNameTagIdx && clamped == lastObservedOfflineSlot0Tag)
+			{
+				lastObservedOfflineSlot0Tag = kNoNameTagIdx;
+			}
+		}
+
+		void OnOnlineLocalTagChanged(uint8_t tagIdx) noexcept
+		{
+			onlineTagExplicitlyUpdated = true;
+			latestOnlineTagIdx = (tagIdx < kNoNameTagIdx) ? tagIdx : kNoNameTagIdx;
+		}
+
+		// Captures retail appState + 0xDBC[0..7] on Online entry and resolves the initial
+		// online local tag index (returning true when rememberedIdxInOut was updated from offline).
+		bool SnapshotOnOnlineEnter(const std::array<uint8_t, 8>& liveTable,
+		                           uint8_t& rememberedIdxInOut,
+		                           bool hasPendingBootTagName = false) noexcept
+		{
+			const uint8_t liveSlot0 = (liveTable[0] < kNoNameTagIdx) ? liveTable[0] : kNoNameTagIdx;
+			if (!saved)
+			{
+				for (size_t i = 0u; i < 8u; ++i)
+					savedOfflineTags[i] = (liveTable[i] < kNoNameTagIdx) ? liveTable[i] : kNoNameTagIdx;
+				saved = true;
+				onlineTagExplicitlyUpdated = false;
+				latestOnlineTagIdx = kNoNameTagIdx;
+			}
+			if (offlineSlot0ChangedSinceLastOnline)
+			{
+				offlineSlot0ChangedSinceLastOnline = false;
+				rememberedIdxInOut = liveSlot0;
+				return true;
+			}
+			if (rememberedIdxInOut >= kNoNameTagIdx && !hasPendingBootTagName && liveSlot0 < kNoNameTagIdx)
+			{
+				rememberedIdxInOut = liveSlot0;
+				return true;
+			}
+			return false;
+		}
+
+		// Computes the 8-slot appState + 0xDBC[0..7] table to restore on Online exit.
+		// Preserves savedOfflineTags[1..7] untouched (except clearing a duplicate if slot 0 now
+		// owns that exact tag index, matching retail SetPersistentNameTag 0x03021370).
+		bool BuildOfflineRestoreTable(uint8_t finalOnlineTagIdx,
+		                              bool hasFinalOnlineTag,
+		                              std::array<uint8_t, 8>& outTable) noexcept
+		{
+			if (!saved)
+				return false;
+			outTable = savedOfflineTags;
+			uint8_t slot0Tag = savedOfflineTags[0];
+			if (onlineTagExplicitlyUpdated)
+				slot0Tag = latestOnlineTagIdx;
+			else if (hasFinalOnlineTag)
+				slot0Tag = (finalOnlineTagIdx < kNoNameTagIdx) ? finalOnlineTagIdx : kNoNameTagIdx;
+
+			outTable[0] = slot0Tag;
+			if (slot0Tag < kNoNameTagIdx)
+			{
+				for (size_t s = 1u; s < 8u; ++s)
+				{
+					if (outTable[s] == slot0Tag)
+						outTable[s] = kNoNameTagIdx;
+				}
+			}
+			saved = false;
+			onlineTagExplicitlyUpdated = false;
+			latestOnlineTagIdx = kNoNameTagIdx;
+			return true;
+		}
+	};
+
 	template <typename LookupSaveDataFn>
 	inline bool SyncCssNameTagFrame(uint8_t& liveSlotTagIdxInOut,
 	                                uint32_t cssFrame,
@@ -1190,7 +1300,7 @@ namespace ForGloryOnline::Hygiene
 					}
 					return false;
 				}
-				if (rem.idx < kNoNameTagIdx)
+				if (rem.idx < kNoNameTagIdx || !rem.nameTag.empty())
 				{
 					uint8_t resolvedIdx = kNoNameTagIdx;
 					std::array<uint8_t, 60> kc{};
@@ -1207,7 +1317,7 @@ namespace ForGloryOnline::Hygiene
 				}
 				return false;
 			}
-			if (rem.idx < kNoNameTagIdx)
+			if (rem.idx < kNoNameTagIdx || !rem.nameTag.empty())
 			{
 				uint8_t resolvedIdx = kNoNameTagIdx;
 				std::array<uint8_t, 60> kc{};

@@ -43,6 +43,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -692,6 +693,9 @@ namespace ForGloryOnline::Extensions
 
 			std::mutex saveRestoreMtx;
 			std::unordered_map<const void*, PendingSaveRestore> pendingSaveRestores;
+			std::unordered_set<const void*> pendingProfileWriteTokens;
+			std::atomic<uint32_t> pendingProfileWriteCount{ 0u };
+			std::atomic<SaveDataProfilesWrittenFn> profilesWrittenCb{ nullptr };
 			smash4_online::OverlayViewport lastViewport{};
 			std::mutex vpMtx;
 
@@ -1253,6 +1257,8 @@ namespace ForGloryOnline::Extensions
 			std::lock_guard lk(st.saveRestoreMtx);
 			st.pendingSaveRestores.clear();
 			st.pendingSaveRestoreCount.store(0u, std::memory_order_release);
+			st.pendingProfileWriteTokens.clear();
+			st.pendingProfileWriteCount.store(0u, std::memory_order_release);
 		}
 		st.host.ReleaseScratch();
 	}
@@ -1396,6 +1402,11 @@ namespace ForGloryOnline::Extensions
 			SyncModRulesetOnlineGate(st);
 	}
 
+	void SetSaveDataProfilesWrittenCallback(SaveDataProfilesWrittenFn cb) noexcept
+	{
+		State().profilesWrittenCb.store(cb, std::memory_order_release);
+	}
+
 	void OnSaveDataRead(uint64_t filePos, const uint8_t* data, size_t len)
 	{
 		auto& st = State();
@@ -1436,6 +1447,18 @@ namespace ForGloryOnline::Extensions
 			snapshotSpan(kModRulesetProtectedSpan.start, kOptionsNoticeFlagsOff + 4u);
 		else if (!boundary.IsOnlineMode())
 			RecordLocalSaveWriteSwitches(st, filePos, data, len);
+
+		// Track writes touching the 120-profile NameTag / KeyConfig region (0x027388..0x20EB88)
+		// so OnSaveDataWriteEnd can emit controls-dirty.signal for launcher/cloud sync (zero coreinit_FS diff).
+		constexpr uint64_t kProfilesSpanStart = 0x027388ull;
+		constexpr uint64_t kProfilesSpanEnd = 0x027388ull + 0x1E7800ull;
+		const bool touchesProfiles = (filePos < kProfilesSpanEnd) && (writeEnd > kProfilesSpanStart);
+		if (touchesProfiles)
+		{
+			std::lock_guard lk(st.saveRestoreMtx);
+			st.pendingProfileWriteTokens.insert(token);
+			st.pendingProfileWriteCount.store(static_cast<uint32_t>(st.pendingProfileWriteTokens.size()), std::memory_order_release);
+		}
 		if (restore.spans.empty())
 			return;
 
@@ -1461,6 +1484,21 @@ namespace ForGloryOnline::Extensions
 		if (!token)
 			return;
 		auto& st = State();
+		bool profileWriteCompleted = false;
+		if (st.pendingProfileWriteCount.load(std::memory_order_acquire) != 0u)
+		{
+			std::lock_guard lk(st.saveRestoreMtx);
+			if (st.pendingProfileWriteTokens.erase(token) > 0u)
+			{
+				profileWriteCompleted = true;
+				st.pendingProfileWriteCount.store(static_cast<uint32_t>(st.pendingProfileWriteTokens.size()), std::memory_order_release);
+			}
+		}
+		if (profileWriteCompleted)
+		{
+			if (const auto cb = st.profilesWrittenCb.load(std::memory_order_acquire))
+				cb();
+		}
 		if (st.pendingSaveRestoreCount.load(std::memory_order_acquire) == 0u)
 			return;
 		PendingSaveRestore restore{};
@@ -2463,7 +2501,7 @@ namespace ForGloryOnline::Extensions
 	                                   std::optional<uint64_t> guestFrameOverride) noexcept
 	{
 		const int delayFrames = GetEffectiveOfflineInputDelayFrames();
-		if (delayFrames <= 0 || port < 0 || port >= 4)
+		if (delayFrames <= 0 || port < 0 || port >= 8)
 			return false;
 		auto& st = State();
 		const uint64_t gf = guestFrameOverride.has_value()
@@ -2478,7 +2516,7 @@ namespace ForGloryOnline::Extensions
 	                                       std::optional<uint64_t> guestFrameOverride) noexcept
 	{
 		const int delayFrames = GetEffectiveOfflineInputDelayFrames();
-		if (delayFrames <= 0 || port < 0 || port >= 4)
+		if (delayFrames <= 0 || port < 0 || port >= 8)
 			return false;
 		auto& st = State();
 		const uint64_t gf = guestFrameOverride.has_value()

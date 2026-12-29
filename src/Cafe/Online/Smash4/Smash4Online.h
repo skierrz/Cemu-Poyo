@@ -1961,17 +1961,120 @@ namespace Smash4Online
 		return isForGloryMode || (activeSource == LocalPadSource::GameCube);
 	}
 
+	// Single authoritative local online controller binding covering all 26 retail Smash 4
+	// PadManager device slots (0=VPAD0, 2..8=KPAD ch 0..6, 9..16=HPAD GC Ports 1..8).
+	struct LocalOnlinePadBinding
+	{
+		LocalPadSource source = LocalPadSource::Vpad;
+		uint8_t gcPort = 0u;      // 0..7 (Adapter #1 ports 0..3, Adapter #2 ports 4..7)
+		uint8_t kpadChannel = 0u; // 0..6 (Pro / Classic / Wiimote / XInput / SDL ch 0..6)
+		uint8_t vpadChannel = 0u; // 0..1 (VPAD ch 0..1)
+		bool explicitlyChosen = false;
+
+		constexpr bool operator==(const LocalOnlinePadBinding&) const noexcept = default;
+
+		constexpr uint32_t Pack() const noexcept
+		{
+			const uint32_t srcBits = static_cast<uint32_t>(source) & 0x3u;
+			const uint32_t gcBits = static_cast<uint32_t>(gcPort & 0x7u);
+			const uint32_t kpBits = static_cast<uint32_t>(kpadChannel <= 6u ? kpadChannel : 6u) & 0x7u;
+			const uint32_t vpBits = static_cast<uint32_t>(vpadChannel & 0x1u);
+			const uint32_t expBit = explicitlyChosen ? 1u : 0u;
+			return srcBits | (gcBits << 2u) | (kpBits << 5u) | (vpBits << 8u) | (expBit << 9u);
+		}
+
+		static constexpr LocalOnlinePadBinding Unpack(uint32_t bits) noexcept
+		{
+			LocalOnlinePadBinding b{};
+			const uint8_t rawSrc = static_cast<uint8_t>(bits & 0x3u);
+			b.source = (rawSrc <= static_cast<uint8_t>(LocalPadSource::GameCube))
+				? static_cast<LocalPadSource>(rawSrc)
+				: LocalPadSource::Vpad;
+			b.gcPort = static_cast<uint8_t>((bits >> 2u) & 0x7u);
+			const uint8_t rawKp = static_cast<uint8_t>((bits >> 5u) & 0x7u);
+			b.kpadChannel = (rawKp <= 6u) ? rawKp : 6u;
+			b.vpadChannel = static_cast<uint8_t>((bits >> 8u) & 0x1u);
+			b.explicitlyChosen = ((bits >> 9u) & 0x1u) != 0u;
+			return b;
+		}
+	};
+
+	// Maps a LocalOnlinePadBinding to retail Smash 4 USA v304 PadManager device index (0..25):
+	//   0      = VPAD 0 (retail Smash 4 PadManager slot 1 is a dummy stub at 0x10575884)
+	//   2..8   = KPAD 0..6 (Pro / Wiimote / Classic / mapped ch 0..6)
+	//   9..16  = HPAD 0..7 (GC Adapter #1 Ports 1..4 = 9..12; Adapter #2 Ports 5..8 = 13..16)
+	inline constexpr int8_t ResolveRetailPadSlot(const LocalOnlinePadBinding& binding) noexcept
+	{
+		switch (binding.source)
+		{
+		case LocalPadSource::GameCube:
+			return static_cast<int8_t>(9u + (binding.gcPort & 7u));
+		case LocalPadSource::Kpad:
+			return static_cast<int8_t>(2u + ((binding.kpadChannel <= 6u) ? binding.kpadChannel : 6u));
+		case LocalPadSource::Vpad:
+		default:
+			return 0;
+		}
+	}
+
+	// Decodes a retail Smash 4 PadManager device index (e.g. UiPadManager::getActivePad()
+	// at *(0x102F7348)->+0x04->+0x84) back into LocalOnlinePadBinding.
+	// Returns false for dummy/3DS/invalid slots (1, 17..25, <0, >=26).
+	inline constexpr bool DecodeRetailPadSlot(int32_t padSlot, LocalOnlinePadBinding& out) noexcept
+	{
+		if (padSlot == 0)
+		{
+			out = LocalOnlinePadBinding{ LocalPadSource::Vpad, 0u, 0u, 0u, true };
+			return true;
+		}
+		if (padSlot >= 2 && padSlot <= 8)
+		{
+			out = LocalOnlinePadBinding{ LocalPadSource::Kpad, 0u, static_cast<uint8_t>(padSlot - 2), 0u, true };
+			return true;
+		}
+		if (padSlot >= 9 && padSlot <= 16)
+		{
+			out = LocalOnlinePadBinding{ LocalPadSource::GameCube, static_cast<uint8_t>(padSlot - 9), 0u, 0u, true };
+			return true;
+		}
+		return false;
+	}
+
+	// Minimum frames the current local pad must remain idle before a deliberate digital button
+	// press on another port/channel is permitted to claim Online CSS / Practice ownership.
+	// Prevents plugged-in Port 1 stick drift or accidental bumps from hijacking Port 2..8 / KPAD 1..6.
+	inline constexpr uint64_t kOnlinePadSwitchIdleFrames = 15u;
+
+	inline constexpr bool CanSwitchOnlineActivePad(
+		bool currentPadConnected,
+		bool currentPadActiveNow,
+		uint64_t currentFrame,
+		uint64_t currentPadLastActiveFrame,
+		bool candidateDigitalButtonPressed) noexcept
+	{
+		if (!candidateDigitalButtonPressed)
+			return false;
+		if (!currentPadConnected)
+			return true;
+		if (currentPadActiveNow)
+			return false;
+		if (currentPadLastActiveFrame == 0u || currentFrame < currentPadLastActiveFrame)
+			return true;
+		return (currentFrame - currentPadLastActiveFrame) >= kOnlinePadSwitchIdleFrames;
+	}
+
 	struct InitialLocalPadSelection
 	{
 		LocalPadSource source = LocalPadSource::Vpad;
 		uint32_t gcPort = 0u;
+		uint32_t kpadChannel = 0u;
 	};
 
 	// Resolves the initial local pad source before any explicit human button/stick input
 	// (e.g. cold-boot launcher join-room.json handoff directly to Online CSS or Practice):
-	// - Preserves explicit human choice when already made.
-	// - Prefers a connected physical WUP-028 GameCube port over GamePad fallback.
-	// - Uses KPAD0 (Pro/Wiimote) when no VPAD0 is configured and KPAD0 is configured.
+	// - Preserves explicit human choice when already made (all 8 GC ports 0..7 & KPAD ch 0..6).
+	// - Prefers a connected physical WUP-028 GameCube port (0..7 across Adapter #1 & #2).
+	// - Uses first configured KPAD channel (0..6) when no VPAD0 is configured.
 	// - Defaults to VPAD0 otherwise (including headless CI where CEMU_GC_ADAPTER=0).
 	inline constexpr InitialLocalPadSelection ResolveInitialLocalPadSource(
 		bool hasExplicitHumanInput,
@@ -1980,15 +2083,17 @@ namespace Smash4Online
 		bool hasPhysicalGc,
 		uint32_t firstPhysicalGcPort,
 		bool hasConfiguredVpad0,
-		bool hasConfiguredKpad0) noexcept
+		bool hasConfiguredKpad,
+		uint32_t currentKpadChannel = 0u,
+		uint32_t firstConfiguredKpadChannel = 0u) noexcept
 	{
 		if (hasExplicitHumanInput)
-			return { currentSource, currentGcPort & 3u };
+			return { currentSource, currentGcPort & 7u, (currentKpadChannel <= 6u) ? currentKpadChannel : 6u };
 		if (hasPhysicalGc)
-			return { LocalPadSource::GameCube, firstPhysicalGcPort & 3u };
-		if (!hasConfiguredVpad0 && hasConfiguredKpad0)
-			return { LocalPadSource::Kpad, 0u };
-		return { LocalPadSource::Vpad, 0u };
+			return { LocalPadSource::GameCube, firstPhysicalGcPort & 7u, 0u };
+		if (!hasConfiguredVpad0 && hasConfiguredKpad)
+			return { LocalPadSource::Kpad, 0u, (firstConfiguredKpadChannel <= 6u) ? firstConfiguredKpadChannel : 6u };
+		return { LocalPadSource::Vpad, 0u, 0u };
 	}
 
 	// Resolves the local controller locked for StageSelectScene cursor control.
@@ -2001,11 +2106,14 @@ namespace Smash4Online
 		bool hasPhysicalGc,
 		uint32_t firstPhysicalGcPort,
 		bool hasConfiguredVpad0,
-		bool hasConfiguredKpad0) noexcept
+		bool hasConfiguredKpad,
+		uint32_t currentKpadChannel = 0u,
+		uint32_t firstConfiguredKpadChannel = 0u) noexcept
 	{
 		return ResolveInitialLocalPadSource(
 			hasExplicitHumanInput, currentSource, currentGcPort,
-			hasPhysicalGc, firstPhysicalGcPort, hasConfiguredVpad0, hasConfiguredKpad0);
+			hasPhysicalGc, firstPhysicalGcPort, hasConfiguredVpad0, hasConfiguredKpad,
+			currentKpadChannel, firstConfiguredKpadChannel);
 	}
 
 	// On StageSelectScene, if no local input source was explicitly chosen prior to entering SSS
@@ -2034,16 +2142,37 @@ namespace Smash4Online
 		return onlineCssSession || modalPromptOpen || inStageStrike;
 	}
 
+	// Returns true when an inactive (non-selected) GameCube port must be neutralized rather than
+	// leaking raw inputs / BTN_START into guest nn_hpad: covers Online CSS, modals, Stage Strike,
+	// AND Online Practice Queue (matching EvaluatePadChannelOnlineRoute for VPAD/KPAD).
+	inline constexpr bool ShouldNeutralizeInactiveGcPort(
+		bool blockOthers,
+		bool inPracticeQueue) noexcept
+	{
+		return blockOthers || inPracticeQueue;
+	}
+
 	inline constexpr bool ShouldInjectCssAutoJoinA(LocalPadSource callSrc,
 	                                               uint32_t callGcPort,
 	                                               LocalPadSource primarySrc,
 	                                               uint32_t primaryGcPort,
 	                                               bool inAutoJoinWindow,
 	                                               bool slotAlreadyJoined,
-	                                               uint32_t hold) noexcept
+	                                               uint32_t hold,
+	                                               uint32_t callChannel = 0u,
+	                                               uint32_t primaryChannel = 0u) noexcept
 	{
-		const bool isPrimary = (primarySrc == callSrc) &&
-		                       (callSrc != LocalPadSource::GameCube || (callGcPort & 3u) == (primaryGcPort & 3u));
+		bool isPrimary = (primarySrc == callSrc);
+		if (isPrimary)
+		{
+			if (callSrc == LocalPadSource::GameCube)
+				isPrimary = ((callGcPort & 7u) == (primaryGcPort & 7u));
+			else if (callSrc == LocalPadSource::Kpad)
+				isPrimary = (((callChannel <= 6u) ? callChannel : 6u) ==
+				             ((primaryChannel <= 6u) ? primaryChannel : 6u));
+			else
+				isPrimary = ((callChannel & 1u) == (primaryChannel & 1u));
+		}
 		return isPrimary && inAutoJoinWindow && !slotAlreadyJoined && hold == 0u;
 	}
 
@@ -2561,12 +2690,18 @@ namespace Smash4Online
 	};
 	LocalPadSource GetActiveLocalPadSource();
 	uint32_t GetActiveLocalGcPort();
+	uint32_t GetActiveLocalKpadChannel();
 	bool FilterVpadInput(int channel, uint32_t& hold, uint32_t& trig, uint32_t& release,
 	                     float& lx, float& ly, float& rx, float& ry);
 	bool FilterKpadInput(int channel, uint8_t devType,
 	                     uint32_t& hold, uint32_t& trig, uint32_t& release,
 	                     float& lx, float& ly, float& rx, float& ry);
 	void FilterGCAdapterPorts(std::array<GameCube::PadStatus, GameCube::kNumPorts>& ports);
+	void FilterGCAdapterPortsForAdapter(uint32_t adapterIndex,
+	                                    std::array<GameCube::PadStatus, GameCube::kNumPorts>& ports);
+	void FilterSingleGcAdapterPort(uint32_t globalPort,
+	                               GameCube::PadStatus& pad,
+	                               uint8_t connectedPortMask);
 	bool ApplyOfflineGcSubframePacket(uint32_t port, GameCube::PadStatus* samples,
 	                                  size_t& inOutCount, size_t capacity);
 	bool ShouldBlockSecondaryGcAdapter();
@@ -3026,32 +3161,29 @@ namespace Smash4Online
 	// Resolve the physical Smash 4 Wii U PadManager device index (0x1057581C[0..25],
 	// verified in USA v304 PadManager::Init 0x03372014..0x033720EC):
 	//   0      = VPAD 0 (Wii U GamePad)
-	//   2..8   = KPAD 0..6 (Pro Controller / Wii Remote)
+	//   2..8   = KPAD 0..6 (Pro Controller / Wii Remote / Classic / mapped ch 0..6)
 	//   9..16  = HPAD 0..7 (GameCube Adapter Ports 1..8)
-	inline constexpr int8_t ResolveLocalPracticePadSlot(LocalPadSource src, uint32_t gcPort) noexcept
+	inline constexpr int8_t ResolveLocalPracticePadSlot(
+		LocalPadSource src, uint32_t gcPort, uint32_t kpadChannel = 0u) noexcept
 	{
-		switch (src)
-		{
-		case LocalPadSource::GameCube:
-			return static_cast<int8_t>(9u + (gcPort & 7u));
-		case LocalPadSource::Kpad:
-			return 2;
-		case LocalPadSource::Vpad:
-		default:
-			return 0;
-		}
+		LocalOnlinePadBinding b{};
+		b.source = src;
+		b.gcPort = static_cast<uint8_t>(gcPort & 7u);
+		b.kpadChannel = static_cast<uint8_t>((kpadChannel <= 6u) ? kpadChannel : 6u);
+		return ResolveRetailPadSlot(b);
 	}
 
 	// Build the 8-slot appState + 0xB58 + s*12 + 0 pad-slot table when returning to CSS
 	// from a netplay match: bind retSlot to the local player's real physical padSlot and
 	// clear all non-local slots to 0xFF so CharacterSelectNormalScene activates cursors[retSlot] cleanly.
 	inline constexpr std::array<uint8_t, 8> BuildPostMatchCssPadSlots(
-		int retSlot, LocalPadSource activeSrc, uint32_t activeGcPort) noexcept
+		int retSlot, LocalPadSource activeSrc, uint32_t activeGcPort,
+		uint32_t activeKpadChannel = 0u) noexcept
 	{
 		std::array<uint8_t, 8> slots{ 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu };
 		const int clampedSlot = (retSlot >= 0 && retSlot < 8) ? retSlot : 0;
 		slots[static_cast<size_t>(clampedSlot)] =
-			static_cast<uint8_t>(ResolveLocalPracticePadSlot(activeSrc, activeGcPort));
+			static_cast<uint8_t>(ResolveLocalPracticePadSlot(activeSrc, activeGcPort, activeKpadChannel));
 		return slots;
 	}
 
@@ -3060,11 +3192,12 @@ namespace Smash4Online
 	// when localSlot < 0 (Guest awaiting RoomReply), leave all slots 0xFF so
 	// CursorManager::Init never binds cursor 0 onto Host's Slot 0 prematurely.
 	inline constexpr std::array<uint8_t, 8> BuildRoomCssPadSlots(
-		int localSlot, LocalPadSource activeSrc, uint32_t activeGcPort) noexcept
+		int localSlot, LocalPadSource activeSrc, uint32_t activeGcPort,
+		uint32_t activeKpadChannel = 0u) noexcept
 	{
 		if (localSlot < 0 || localSlot >= 8)
 			return { 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu };
-		return BuildPostMatchCssPadSlots(localSlot, activeSrc, activeGcPort);
+		return BuildPostMatchCssPadSlots(localSlot, activeSrc, activeGcPort, activeKpadChannel);
 	}
 
 	// Build the 8-slot pad-slot table written BEFORE CursorManager::Init (0x0289E98C):
@@ -3076,11 +3209,12 @@ namespace Smash4Online
 		int localSlot,
 		bool slotAlreadyHuman,
 		LocalPadSource activeSrc,
-		uint32_t activeGcPort) noexcept
+		uint32_t activeGcPort,
+		uint32_t activeKpadChannel = 0u) noexcept
 	{
 		if (localSlot < 0 || localSlot >= 8 || !slotAlreadyHuman)
 			return { 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu };
-		return BuildPostMatchCssPadSlots(localSlot, activeSrc, activeGcPort);
+		return BuildPostMatchCssPadSlots(localSlot, activeSrc, activeGcPort, activeKpadChannel);
 	}
 
 	// Resolve which native CursorManager::cursors[idx] belongs to the local player:
@@ -5229,9 +5363,8 @@ namespace Smash4Online
 		return static_cast<float>(holdFrames) / static_cast<float>(kPracticeCancelHoldThresholdFrames);
 	}
 
-	// Allows active secondary KPAD/VPAD channels (e.g. XInput configured on Controller 2+)
-	// to cancel PracticeScene waiting room search and navigate/dismiss online modals instead
-	// of being silenced and softlocking the player.
+	// Allows active secondary KPAD/VPAD channels (e.g. XInput/Pro/SDL on Controller 2..7)
+	// to drive Online CSS, Stage Strike, PracticeScene waiting room, and online modals.
 	inline constexpr bool ShouldRouteSecondaryPadChannelToOnlineFilter(
 		int channel,
 		bool inPracticeQueue,
@@ -5240,6 +5373,58 @@ namespace Smash4Online
 		if (channel == 0)
 			return true;
 		return inPracticeQueue || prompt != CodePromptKind::None;
+	}
+
+	enum class PadChannelOnlineRoute : uint8_t
+	{
+		PassThroughOffline = 0, // Offline local 2P-8P / normal menus: leave unblocked
+		RouteToOnlineFilter = 1, // Active channel (or SSS/Practice/Modal arbitration): route into FilterCanonicalMenuInput
+		NeutralizeSecondary = 2, // Inactive channel during online lock (CSS/SSS/Modal/Launching): zero inputs
+	};
+
+	// Pure routing decision for VPAD (0..1) and KPAD (0..6) channels across offline & online states.
+	inline constexpr PadChannelOnlineRoute EvaluatePadChannelOnlineRoute(
+		LocalPadSource callSrc,
+		int channel,
+		const LocalOnlinePadBinding& activeBinding,
+		bool onlineCssSession,
+		bool inStageStrike,
+		bool inPracticeQueue,
+		CodePromptKind prompt,
+		bool isLaunchingMatch,
+		bool hasActiveInputNow,
+		bool canSwitchToThisChannel) noexcept
+	{
+		if (isLaunchingMatch || inStageStrike)
+			return PadChannelOnlineRoute::RouteToOnlineFilter;
+
+		const bool isActiveChannel =
+			(activeBinding.source == callSrc) &&
+			((callSrc == LocalPadSource::Kpad)
+				? (channel >= 0 && static_cast<uint32_t>(channel) == activeBinding.kpadChannel)
+				: (callSrc == LocalPadSource::Vpad && channel >= 0 && static_cast<uint32_t>(channel) == activeBinding.vpadChannel));
+
+		if (inPracticeQueue || prompt != CodePromptKind::None)
+		{
+			if (isActiveChannel || (hasActiveInputNow && canSwitchToThisChannel))
+				return PadChannelOnlineRoute::RouteToOnlineFilter;
+			if (prompt != CodePromptKind::None)
+				return PadChannelOnlineRoute::NeutralizeSecondary;
+			return PadChannelOnlineRoute::NeutralizeSecondary;
+		}
+
+		if (onlineCssSession)
+		{
+			if (isActiveChannel || (hasActiveInputNow && canSwitchToThisChannel))
+				return PadChannelOnlineRoute::RouteToOnlineFilter;
+			return PadChannelOnlineRoute::NeutralizeSecondary;
+		}
+
+		// Offline menus / Local Smash / Training: route channel 0 or active channel or any active input
+		// for non-blocking source tracking, while never neutralizing secondary local players!
+		if (isActiveChannel || channel == 0 || hasActiveInputNow)
+			return PadChannelOnlineRoute::RouteToOnlineFilter;
+		return PadChannelOnlineRoute::PassThroughOffline;
 	}
 
 	// Muted dark transition curtain opacity during launcher join-room.json CSS boot.
@@ -7235,7 +7420,9 @@ namespace Smash4Online
 		bool allowYOmegaToggle = false,
 		bool sssInteractiveReady = true,
 		bool allowBCloseDrawer = false,
-		bool stripPageTurnLR = false) noexcept
+		bool stripPageTurnLR = false,
+		uint32_t lockedKpadChannel = 0u,
+		uint32_t lockedVpadChannel = 0u) noexcept
 	{
 		StageSelectInputFilterResult res{};
 		if (src != lockedSource)
@@ -7245,7 +7432,16 @@ namespace Smash4Online
 		}
 		if (src == LocalPadSource::GameCube)
 		{
-			if (channelOrGcPort < 0 || static_cast<uint32_t>(channelOrGcPort) != lockedGcPort)
+			if (channelOrGcPort < 0 || static_cast<uint32_t>(channelOrGcPort) != (lockedGcPort & 7u))
+			{
+				res.blockAll = true;
+				return res;
+			}
+		}
+		else if (src == LocalPadSource::Kpad)
+		{
+			const uint32_t clampedLockedKp = (lockedKpadChannel <= 6u) ? lockedKpadChannel : 6u;
+			if (channelOrGcPort < 0 || static_cast<uint32_t>(channelOrGcPort) != clampedLockedKp)
 			{
 				res.blockAll = true;
 				return res;
@@ -7253,7 +7449,7 @@ namespace Smash4Online
 		}
 		else
 		{
-			if (channelOrGcPort != 0)
+			if (channelOrGcPort < 0 || static_cast<uint32_t>(channelOrGcPort) != (lockedVpadChannel & 1u))
 			{
 				res.blockAll = true;
 				return res;
