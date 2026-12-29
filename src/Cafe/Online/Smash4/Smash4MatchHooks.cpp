@@ -1680,12 +1680,13 @@ namespace Smash4Online::Detail
 			const bool needsSuddenDeath = ReadGuestNeedsSuddenDeath(bcPtr);
 			bool armNativeNoResult = false;
 			{
+				const bool playbackMatchActive = Rollback::IsReplayPlaybackActive() || Smash4Spectate::IsEnabled();
 				std::lock_guard lk(g_mtx);
 				g_matchEndedSeen = true;
 				g_matchEndGateRuntime.gate.on_sim_frame_observed(curSim);
 				g_matchEndGateRuntime.gate.on_finalize_winner(curSim, isResim);
 				armNativeNoResult = ShouldArmNativeNoResultGameEnd(
-					g_activeSetup.startNetSession,
+					g_activeSetup.startNetSession || playbackMatchActive,
 					g_activeSetup.autoSkipResults,
 					aborting,
 					g_activeSetup.saltyRunback,
@@ -3275,6 +3276,16 @@ namespace Smash4Online
 		if (GetMatchLifecyclePhase() == MatchLifecyclePhase::InMatchActive)
 		{
 			std::lock_guard lk(Detail::g_mtx);
+			if (Rollback::IsReplayPlaybackActive() &&
+			    Detail::g_matchEndGateRuntime.gate.match_end_candidate_seen &&
+			    targetSimFrame >= 0 &&
+			    targetSimFrame <= Detail::g_matchEndGateRuntime.gate.match_end_candidate_sim_frame)
+			{
+				Detail::g_matchEndGateRuntime.gate.reset();
+				Detail::g_matchEndedSeen = false;
+				Detail::g_finalizeWinnerSeen = false;
+				return;
+			}
 			const bool hadCandidate = Detail::g_matchEndGateRuntime.gate.match_end_candidate_seen;
 			Detail::g_matchEndGateRuntime.gate.on_rollback_restore(targetSimFrame);
 			if (hadCandidate && !Detail::g_matchEndGateRuntime.gate.match_end_candidate_seen &&

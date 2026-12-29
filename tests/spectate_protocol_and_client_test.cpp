@@ -1178,10 +1178,10 @@ namespace
 		for (const auto& r : rects)
 		{
 			const auto b = Smash4SpectateOverlay::ComputeTopRightPillBounds(r, 170.0f * r.scale, 28.0f * r.scale);
-			CHECK(b.x0 > r.x + r.w * 0.5f);      // strictly right half (never overlaps top-left Chat (T))
+			CHECK(b.x0 > r.x + r.w * 0.5f);                         // strictly right half (never overlaps top-left Chat (T))
 			CHECK(b.x1 <= r.x + r.w);
-			CHECK(b.y0 >= r.y);
-			CHECK(b.y1 < r.y + r.h * 0.15f);     // strictly top peripheral band (never overlaps bottom percent HUD)
+			CHECK(b.y0 >= r.y + std::round(74.0f * r.scale));       // strictly below Smash 4 top-right match timer (~29..68*sc)
+			CHECK(b.y1 < r.y + r.h * 0.16f);                        // strictly top peripheral band (never overlaps fighters/HUD)
 		}
 	}
 } // namespace

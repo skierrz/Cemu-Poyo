@@ -3734,6 +3734,25 @@ namespace
 			CHECK(ClassifyReplayEndMethod(false, false, false, true, 9u, -1, false, a2, noTeams, st1v1Game) == 3, "endReason 9 -> NoContest (3)");
 			CHECK(ClassifyReplayEndMethod(false, false, false, true, 7u, -1, false, a2, noTeams, st1v1Time) == 6, "endReason 7 -> Draw (6)");
 		}
+
+		// 5. Post-GAME! bit 16 parity for --replay/--spectate & offline replay chat suppression
+		{
+			// Replay/spectate has startNetSession=false but passes (startNetSession || playbackMatchActive)=true
+			// so MatchRuleSetup+0x18 bit 16 arms identically to live netplay (0 S4SD drift on post-GAME! Slot 0x71).
+			CHECK(ShouldArmNativeNoResultGameEnd(/*startNetOrPlayback=*/true, true, false, false, false),
+				"Replay/spectate arms bit 16 no-results Slot 0x71 identically to live netplay");
+			CHECK(!ShouldArmNativeNoResultGameEnd(true, true, false, false, true),
+				"Sudden Death never arms bit 16 during replay/spectate");
+			CHECK(!ShouldArmNativeNoResultGameEnd(false, true, false, false, false),
+				"Offline Local VS stays strictly untouched");
+
+			// Offline --replay suppresses "> Chat (T)"; live --spectate keeps spectator chat active!
+			CHECK(ShouldSuppressChatOverlayForReplay(true, false, false), "Replay playback hides > Chat (T)");
+			CHECK(ShouldSuppressChatOverlayForReplay(false, true, false), "CLI --replay mode hides > Chat (T)");
+			CHECK(!ShouldSuppressChatOverlayForReplay(false, false, true), "Live --spectate keeps spectator chat enabled");
+			CHECK(!ShouldSuppressChatOverlayForReplay(true, false, true), "Spectate active always allows spectator chat");
+			CHECK(!ShouldSuppressChatOverlayForReplay(false, false, false), "Normal online match keeps chat enabled");
+		}
 	}
 } // namespace
 

@@ -60,14 +60,16 @@ namespace Smash4SpectateOverlay
 	PillBounds ComputeTopRightPillBounds(const SafeRect& safe, float contentWidth, float pillHeight) noexcept
 	{
 		const float sc = (std::isfinite(safe.scale) && safe.scale > 0.0f) ? std::clamp(safe.scale, 0.55f, 3.0f) : 1.0f;
-		const float margin = std::round(12.0f * sc);
-		const float maxW = std::max(80.0f, safe.w - 2.0f * margin);
+		const float marginX = std::round(12.0f * sc);
+		// Sit cleanly beneath Smash 4's top-right match timer (~29..68 virtual px at 720p base).
+		const float topOffset = std::round(78.0f * sc);
+		const float maxW = std::max(80.0f, safe.w - 2.0f * marginX);
 		const float w = std::min(std::ceil(std::max(40.0f, contentWidth)), maxW);
 		const float h = std::ceil(std::max(22.0f, pillHeight));
 		PillBounds b{};
-		b.x1 = std::round(safe.x + safe.w - margin);
+		b.x1 = std::round(safe.x + safe.w - marginX);
 		b.x0 = std::round(b.x1 - w);
-		b.y0 = std::round(safe.y + margin);
+		b.y0 = std::round(safe.y + topOffset);
 		b.y1 = std::round(b.y0 + h);
 		return b;
 	}

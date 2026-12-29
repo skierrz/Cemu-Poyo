@@ -1010,6 +1010,9 @@ namespace Smash4Online::Detail
 			return false;
 		if (Smash4Spectate::IsEnabled())
 			return Smash4Spectate::GetChatSnapshot().active;
+		if (ShouldSuppressChatOverlayForReplay(
+		        Rollback::IsReplayPlaybackActive(), IsCliReplayModeEnabled(), false))
+			return false;
 		const State st = g_state.load(std::memory_order_acquire);
 		std::lock_guard lk(g_mtx);
 		const bool inChatSession = ResolveOnlineChatActive(
@@ -2361,7 +2364,9 @@ namespace Smash4Online
 					g_chatViewCache.refreshedMs = nowMs;
 					cv = g_chatViewCache.snap;
 				}
-				const bool chatSessionOpen = ResolveOnlineChatActive(
+				const bool suppressOfflineReplayChat = ShouldSuppressChatOverlayForReplay(
+					Rollback::IsReplayPlaybackActive(), IsCliReplayModeEnabled(), false);
+				const bool chatSessionOpen = !suppressOfflineReplayChat && ResolveOnlineChatActive(
 					out.inRoomMode || out.roomSnapshot.inRoom,
 					!activeMatchId.empty(),
 					out.inMatchNet,
@@ -2401,7 +2406,7 @@ namespace Smash4Online
 						break;
 					}
 				}
-				if (!hasRemoteChatMember && out.state == State::InMatchRollback && out.matchHudPlayerCount > 0u)
+				if (chatSessionOpen && !hasRemoteChatMember && out.state == State::InMatchRollback && out.matchHudPlayerCount > 0u)
 				{
 					out.chatMembers.clear();
 					out.chatCode.clear();

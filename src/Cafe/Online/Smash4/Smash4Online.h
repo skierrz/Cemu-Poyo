@@ -9586,6 +9586,15 @@ namespace Smash4Online
 		return (survivingPlayers >= 2) ? 2 : 1;
 	}
 
+	// Suppress top-left "> Chat (T)" during offline --replay playback while preserving live --spectate chat.
+	inline constexpr bool ShouldSuppressChatOverlayForReplay(
+		bool replayPlaybackActive,
+		bool cliReplayMode,
+		bool spectateEnabled) noexcept
+	{
+		return !spectateEnabled && (replayPlaybackActive || cliReplayMode);
+	}
+
 	// Shutdown / reset state on emulator exit.
 	void PrepareShutdownBeforeTitleStop();
 	void Shutdown();
