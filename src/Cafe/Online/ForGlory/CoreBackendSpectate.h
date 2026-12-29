@@ -84,6 +84,14 @@ namespace ForGloryOnline::CoreBackend
 	                                 std::string& outStreamId,
 	                                 uint32_t& outNumericMatchId);
 	void SetSpectateHttpSinkForTest(SpectateHttpSinkFn sink);
+	void SpectateObserveTransportMetricsForTest(uint64_t nowUs,
+	                                            float peerRttMs,
+	                                            uint64_t simFrame,
+	                                            uint64_t rollbacksTriggered,
+	                                            uint64_t rollbackFramesTotal,
+	                                            uint64_t maxRollbackDepth,
+	                                            uint64_t stallMs,
+	                                            smash4_online::SpectateLinkTelemetry* outTelemetry = nullptr);
 } // namespace ForGloryOnline::CoreBackend
 
 namespace ForGloryOnline::CoreBackend::Detail
@@ -97,7 +105,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	void SpectateRecordLegacy4pFrameLocked(uint32_t frame,
 	                                       const std::array<wiiunet::smash4::Smash4Pad, 4>& pads,
 	                                       uint32_t checksum);
-	void StopSpectateUploaderLocked(uint32_t finalFrame, bool completed);
+	void StopSpectateUploaderLocked(uint32_t finalFrame, bool completed, bool sendStop = false);
 	void ResetSpectateStateLocked();
 	bool IsSpectateUploaderActiveLocked() noexcept;
 	uint32_t GetSpectateChunksEmittedLocked() noexcept;

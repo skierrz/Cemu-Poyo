@@ -1,5 +1,6 @@
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
 #include "Cafe/Online/ForGlory/CoreBackendNatTraversal.h"
+#include "Cafe/Online/ForGlory/CoreBackendSpectate.h"
 #include "Cafe/Online/ForGlory/ForGloryChatClient.h"
 #include "smash4_online/plugins/mod_ruleset_plugin.h"
 
@@ -3576,6 +3577,7 @@ namespace ForGloryOnline::CoreBackend
 	{
 		Detail::ClosePersistentPreMatchRelay(/*sendDisconnectBurst=*/true);
 		std::lock_guard lk(Detail::g_mtx);
+		Detail::StopSpectateUploaderLocked(Detail::g_replayFramesRecorded, /*completed=*/false, /*sendStop=*/true);
 		if (!Detail::g_initialized)
 			return;
 		Detail::g_searchAckWatchdog.Reset();
@@ -3833,6 +3835,7 @@ namespace ForGloryOnline::CoreBackend
 	{
 		Detail::ClosePersistentPreMatchRelay(/*sendDisconnectBurst=*/true);
 		std::lock_guard lk(Detail::g_mtx);
+		Detail::StopSpectateUploaderLocked(Detail::g_replayFramesRecorded, /*completed=*/false, /*sendStop=*/true);
 		if (!Detail::g_initialized)
 			return false;
 		(void)Detail::g_mmClient.leave_room();
@@ -4350,6 +4353,9 @@ namespace ForGloryOnline::CoreBackend
 	{
 		Detail::ClosePersistentPreMatchRelay(/*sendDisconnectBurst=*/false);
 		std::lock_guard lk(Detail::g_mtx);
+		// Set/session ended (leave opponent, unpair, final game of set, disconnect, or room match end):
+		// send POST /v1/live/{id}/stop once so ended streams never linger as zombies.
+		Detail::StopSpectateUploaderLocked(Detail::g_replayFramesRecorded, /*completed=*/true, /*sendStop=*/true);
 		const bool keepRoom = Detail::g_room.inRoom && !Detail::g_room.code.empty();
 		const std::string prevRoomCode = Detail::g_room.code;
 		const bool prevIsHost = Detail::g_room.isHost;

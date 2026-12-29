@@ -885,7 +885,8 @@ namespace ForGloryOnline::CoreBackend
 		std::string finalPathUtf8;
 		{
 			std::lock_guard lk(Detail::g_mtx);
-			Detail::StopSpectateUploaderLocked(lastFrame, true);
+			// Flush S4SE without POST /stop so multi-game sets transition cleanly to Between for Game 2+.
+			Detail::StopSpectateUploaderLocked(lastFrame, /*completed=*/true, /*sendStop=*/false);
 			if (!Detail::g_replayRecording)
 			{
 				Detail::g_replayRecorder.reset();

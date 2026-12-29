@@ -2812,7 +2812,8 @@ namespace Rollback
 					g_replayCtrlQueue.clear();
 				}
 			}
-			if (isReplay && OnlinePlugin::IsGameplayRollbackEnabled())
+			const bool isSpectate = g_spectatePlaybackActiveAtomic.load(std::memory_order_acquire);
+			if ((isReplay || isSpectate) && OnlinePlugin::IsGameplayRollbackEnabled())
 				OnlinePlugin::ReseedMatchPrngNow();
 			if (isReplay)
 			{
@@ -2866,7 +2867,7 @@ namespace Rollback
 			else
 			{
 				g_gameplayLocalMatch = true;
-				g_gameplayLocalJustEngaged = isReplay;
+				g_gameplayLocalJustEngaged = isReplay || isSpectate;
 				g_sessionRunning.store(true, std::memory_order_release);
 			}
 		}

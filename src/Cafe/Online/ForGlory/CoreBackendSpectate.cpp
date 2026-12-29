@@ -2,6 +2,7 @@
 
 #include "Cafe/Online/ForGlory/CoreBackendSpectate.h"
 #include "Cafe/Online/ForGlory/CoreBackendReplay.h"
+#include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 
 #include <picojson.h>
 
@@ -148,23 +149,45 @@ namespace ForGloryOnline::CoreBackend
 		// 4s futile-pause, 5s/2s clean resume, and 3-strike permanent-disable state machine!
 		struct SpectateHttpErrorBackoff
 		{
+			// Expire cached HTTPS ingest RTT after 2.0s without a completed upload so idle or
+			// paused ticks never freeze a transient RTT spike permanently in kLedbatDelay.
+			static constexpr uint64_t kIngestRttStaleUs = 2'000'000ull;
+
 			std::mutex mtx;
 			float lastIngestRttMs = 0.0f;
+			uint64_t lastIngestRttAtUs = 0ull;
 			float lastPeerRttMs = 0.0f;
 			uint32_t lastRollbackDepth = 0u;
 			uint32_t lastStallMs = 0u;
 			uint32_t httpErrorStreak = 0u;
 			uint64_t backoffUntilUs = 0ull;
+			ForGloryOnline::Extensions::RollingRollbackWindow60f recentRbWindow{};
 
 			void Reset() noexcept
 			{
 				std::lock_guard lk(mtx);
 				lastIngestRttMs = 0.0f;
+				lastIngestRttAtUs = 0ull;
 				lastPeerRttMs = 0.0f;
 				lastRollbackDepth = 0u;
 				lastStallMs = 0u;
 				httpErrorStreak = 0u;
 				backoffUntilUs = 0ull;
+				recentRbWindow.Reset();
+			}
+
+			bool ExpireStaleIngestRttLocked(uint64_t nowUs) noexcept
+			{
+				if (lastIngestRttMs <= 0.0f)
+					return false;
+				if (lastIngestRttAtUs == 0ull || nowUs < lastIngestRttAtUs ||
+				    (nowUs - lastIngestRttAtUs) >= kIngestRttStaleUs)
+				{
+					lastIngestRttMs = 0.0f;
+					lastIngestRttAtUs = 0ull;
+					return true;
+				}
+				return false;
 			}
 
 			void RecordHttpOutcome(bool ok, float rttMs, uint64_t nowUs, smash4_online::SpectateLinkTelemetry& outTel) noexcept
@@ -175,32 +198,60 @@ namespace ForGloryOnline::CoreBackend
 					httpErrorStreak = 0u;
 					backoffUntilUs = 0ull;
 					lastIngestRttMs = rttMs;
+					lastIngestRttAtUs = nowUs;
 				}
-				else if (!ok)
+				else
 				{
-					++httpErrorStreak;
-					const uint64_t shift = std::min<uint64_t>(httpErrorStreak - 1u, 3u);
-					backoffUntilUs = nowUs + (1'000'000ull << shift); // 1s -> 2s -> 4s -> 8s
+					(void)ExpireStaleIngestRttLocked(nowUs);
+					if (!ok)
+					{
+						++httpErrorStreak;
+						const uint64_t shift = std::min<uint64_t>(httpErrorStreak - 1u, 3u);
+						backoffUntilUs = nowUs + (1'000'000ull << shift); // 1s -> 2s -> 4s -> 8s
+					}
 				}
 				outTel.ingest_rtt_ms = lastIngestRttMs;
 				outTel.peer_rtt_ms = lastPeerRttMs;
 				outTel.recent_rollback_depth = lastRollbackDepth;
 				outTel.transport_stall_ms = lastStallMs;
+				outTel.own_late_pct = (lastStallMs > 20u) ? 10.0f : 0.0f;
 			}
 
-			void ObserveTransportMetrics(float peerRttMs, uint32_t rollbackDepth, uint64_t stallMs,
+			void ObserveTransportMetrics(uint64_t nowUs,
+			                             float peerRttMs,
+			                             uint64_t simFrame,
+			                             uint64_t rollbacksTriggered,
+			                             uint64_t rollbackFramesTotal,
+			                             uint64_t maxRollbackDepth,
+			                             uint64_t stallMs,
 			                             smash4_online::SpectateLinkTelemetry& outTel) noexcept
 			{
 				std::lock_guard lk(mtx);
+				(void)ExpireStaleIngestRttLocked(nowUs);
 				if (std::isfinite(peerRttMs) && peerRttMs > 0.0f)
 					lastPeerRttMs = peerRttMs;
-				lastRollbackDepth = rollbackDepth;
+				const uint32_t recentRb = static_cast<uint32_t>(recentRbWindow.Observe(
+					simFrame, rollbacksTriggered, rollbackFramesTotal, maxRollbackDepth));
+				lastRollbackDepth = recentRb;
 				lastStallMs = static_cast<uint32_t>(std::min<uint64_t>(stallMs, UINT32_MAX));
 				outTel.ingest_rtt_ms = lastIngestRttMs;
 				outTel.peer_rtt_ms = lastPeerRttMs;
-				outTel.recent_rollback_depth = rollbackDepth;
+				outTel.recent_rollback_depth = recentRb;
 				outTel.transport_stall_ms = lastStallMs;
 				outTel.own_late_pct = (stallMs > 20u) ? 10.0f : 0.0f;
+			}
+
+			bool ExpireStaleIngestRttIfNeeded(uint64_t nowUs, smash4_online::SpectateLinkTelemetry& outTel) noexcept
+			{
+				std::lock_guard lk(mtx);
+				if (!ExpireStaleIngestRttLocked(nowUs))
+					return false;
+				outTel.ingest_rtt_ms = lastIngestRttMs;
+				outTel.peer_rtt_ms = lastPeerRttMs;
+				outTel.recent_rollback_depth = lastRollbackDepth;
+				outTel.transport_stall_ms = lastStallMs;
+				outTel.own_late_pct = (lastStallMs > 20u) ? 10.0f : 0.0f;
+				return true;
 			}
 
 			bool CanDispatch(uint64_t nowUs) noexcept
@@ -236,6 +287,7 @@ namespace ForGloryOnline::CoreBackend
 		std::atomic<uint64_t> g_spectateActiveHttpToken{ 0ull };
 		std::atomic<uint64_t> g_spectateActiveHttpSinceUs{ 0ull };
 		std::atomic<uint64_t> g_spectateNextHttpToken{ 1ull };
+		std::atomic<bool> g_spectateDrainingForStop{ false };
 		constexpr uint64_t kSpectateHttpStaleReclaimUs = 6000000ull;
 		SpectateHttpErrorBackoff g_spectateHttpBackoff;
 
@@ -396,9 +448,12 @@ namespace ForGloryOnline::CoreBackend
 		                                     uint64_t sentUs,
 		                                     smash4_online::HttpPostResponse resp)
 		{
-			uint64_t expectedTok = myToken;
-			g_spectateActiveHttpToken.compare_exchange_strong(
-				expectedTok, 0ull, std::memory_order_acq_rel, std::memory_order_acquire);
+			if (myToken != 0ull)
+			{
+				uint64_t expectedTok = myToken;
+				g_spectateActiveHttpToken.compare_exchange_strong(
+					expectedTok, 0ull, std::memory_order_acq_rel, std::memory_order_acquire);
+			}
 			// Discard stale-generation replies before mutating unacked_bytes or RTT telemetry!
 			if (g_spectateGeneration.load(std::memory_order_acquire) != gen)
 				return;
@@ -565,19 +620,6 @@ namespace ForGloryOnline::CoreBackend
 	{
 		void StartSpectateMatchLocked(const SpectateMatchMeta& meta)
 		{
-			if (g_spectateUploader.active())
-			{
-				StopSpectateUploaderLocked(g_replayFramesRecorded, false);
-			}
-			const uint64_t gen = g_spectateGeneration.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
-			g_spectateHttpBackoff.Reset();
-			g_spectateOfferSent = false;
-			g_spectateStopSent.store(false, std::memory_order_release);
-			g_spectateActiveHttpToken.store(0ull, std::memory_order_release);
-			g_spectateActiveHttpSinceUs.store(0ull, std::memory_order_release);
-			g_spectateLastChunksEmitted = 0u;
-			g_spectateGameNum = std::max<uint32_t>(1u, meta.gameNumber);
-
 			const std::string effectiveRoomCode = !meta.roomCode.empty()
 				? meta.roomCode
 				: (g_room.inRoom ? g_room.code : std::string{});
@@ -590,14 +632,16 @@ namespace ForGloryOnline::CoreBackend
 					? g_storedAssignment.canonical_match_id
 					: std::string("smash4"));
 
+			std::string nextCanonicalMatchId;
+			std::string nextStreamId;
 			uint32_t numericMatchId = 0u;
 			const bool hasCanonicalId = DeriveCanonicalLiveOfferIds(
 				rawId,
 				fallbackMatchNum,
 				fallbackSeed,
 				effectiveRoomCode,
-				g_spectateCanonicalMatchId,
-				g_spectateStreamId,
+				nextCanonicalMatchId,
+				nextStreamId,
 				numericMatchId);
 			if (!hasCanonicalId && g_hasStoredAssignment && !g_storedAssignment.canonical_match_id.empty())
 			{
@@ -606,10 +650,31 @@ namespace ForGloryOnline::CoreBackend
 					fallbackMatchNum,
 					fallbackSeed,
 					effectiveRoomCode,
-					g_spectateCanonicalMatchId,
-					g_spectateStreamId,
+					nextCanonicalMatchId,
+					nextStreamId,
 					numericMatchId);
 			}
+
+			const bool switchingStreams = !g_spectateStreamId.empty() && g_spectateStreamId != nextStreamId;
+			if (g_spectateUploader.active())
+			{
+				StopSpectateUploaderLocked(g_replayFramesRecorded, !switchingStreams, /*sendStop=*/switchingStreams);
+			}
+			else if (switchingStreams && g_spectateOfferSent)
+			{
+				StopSpectateUploaderLocked(g_replayFramesRecorded, /*completed=*/true, /*sendStop=*/true);
+			}
+
+			const uint64_t gen = g_spectateGeneration.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
+			g_spectateHttpBackoff.Reset();
+			g_spectateOfferSent = false;
+			g_spectateStopSent.store(false, std::memory_order_release);
+			g_spectateActiveHttpToken.store(0ull, std::memory_order_release);
+			g_spectateActiveHttpSinceUs.store(0ull, std::memory_order_release);
+			g_spectateLastChunksEmitted = 0u;
+			g_spectateGameNum = std::max<uint32_t>(1u, meta.gameNumber);
+			g_spectateCanonicalMatchId = std::move(nextCanonicalMatchId);
+			g_spectateStreamId = std::move(nextStreamId);
 
 			g_spectateLocalSlot = meta.localSlot;
 			if (g_hasStoredAssignment && g_storedAssignment.local_slot < wiiunet::kMaxPlayers && meta.localSlot == 0u)
@@ -778,21 +843,27 @@ namespace ForGloryOnline::CoreBackend
 						if (baseUrlCopy.empty())
 							return false;
 						const uint64_t sentUs = SpectateMonotonicNowUs();
-						if (!g_spectateHttpBackoff.CanDispatch(sentUs))
-							return false;
-						// Strictly <= 1 in-flight async WinHTTP spectate upload via atomic CAS.
-						uint64_t curTok = g_spectateActiveHttpToken.load(std::memory_order_acquire);
-						if (curTok != 0ull)
+						const bool postGameDrain = g_spectateDrainingForStop.load(std::memory_order_acquire) ||
+						                           kind == smash4_online::SpectateChunkKind::kEnd;
+						uint64_t myToken = 0ull;
+						if (!postGameDrain)
 						{
-							const uint64_t sinceUs = g_spectateActiveHttpSinceUs.load(std::memory_order_acquire);
-							if (sentUs <= sinceUs || (sentUs - sinceUs) < kSpectateHttpStaleReclaimUs)
+							if (!g_spectateHttpBackoff.CanDispatch(sentUs))
 								return false;
+							// Strictly <= 1 in-flight async WinHTTP spectate upload via atomic CAS during gameplay.
+							uint64_t curTok = g_spectateActiveHttpToken.load(std::memory_order_acquire);
+							if (curTok != 0ull)
+							{
+								const uint64_t sinceUs = g_spectateActiveHttpSinceUs.load(std::memory_order_acquire);
+								if (sentUs <= sinceUs || (sentUs - sinceUs) < kSpectateHttpStaleReclaimUs)
+									return false;
+							}
+							myToken = g_spectateNextHttpToken.fetch_add(1ull, std::memory_order_acq_rel);
+							if (!g_spectateActiveHttpToken.compare_exchange_strong(
+								curTok, myToken, std::memory_order_acq_rel, std::memory_order_acquire))
+								return false;
+							g_spectateActiveHttpSinceUs.store(sentUs, std::memory_order_release);
 						}
-						const uint64_t myToken = g_spectateNextHttpToken.fetch_add(1ull, std::memory_order_acq_rel);
-						if (!g_spectateActiveHttpToken.compare_exchange_strong(
-							curTok, myToken, std::memory_order_acq_rel, std::memory_order_acquire))
-							return false;
-						g_spectateActiveHttpSinceUs.store(sentUs, std::memory_order_release);
 
 						const size_t byteLen = chunkBytes.size();
 						std::string url = baseUrlCopy + "/v1/live/" + Detail::SpectateUrlEncodeQuery(streamIdCopy) + "/chunk";
@@ -870,8 +941,10 @@ namespace ForGloryOnline::CoreBackend
 					meta.modLabel,
 					effectiveRoomCode,
 					offerPlayers);
-				g_spectateOfferSent = true;
 				const bool listedNow = meta.listed;
+				// Only listed=true offers participate in live streaming; listed=false opt-out
+				// offers record explicit_opt_out on mm and must never emit spurious /stop calls.
+				g_spectateOfferSent = listedNow;
 				DispatchSpectateHttpAsync(
 					"POST",
 					offerUrl,
@@ -923,11 +996,21 @@ namespace ForGloryOnline::CoreBackend
 				const auto hud = g_transport.BuildNetHudMetrics();
 				smash4_online::SpectateLinkTelemetry tel{};
 				g_spectateHttpBackoff.ObserveTransportMetrics(
+					effNowUs,
 					hud.avgPingMs,
-					static_cast<uint32_t>(std::min<uint64_t>(hud.maxRollbackDepth, UINT32_MAX)),
+					hud.simFrame,
+					hud.rollbacksTriggered,
+					hud.rollbackFramesTotal,
+					hud.maxRollbackDepth,
 					hud.stallMs,
 					tel);
 				g_spectateUploader.update_telemetry(tel);
+			}
+			else
+			{
+				smash4_online::SpectateLinkTelemetry tel{};
+				if (g_spectateHttpBackoff.ExpireStaleIngestRttIfNeeded(effNowUs, tel))
+					g_spectateUploader.update_telemetry(tel);
 			}
 			{
 				std::lock_guard ulk(g_spectateUploaderMtx);
@@ -937,7 +1020,7 @@ namespace ForGloryOnline::CoreBackend
 			}
 		}
 
-		void StopSpectateUploaderLocked(uint32_t finalFrame, bool completed)
+		void StopSpectateUploaderLocked(uint32_t finalFrame, bool completed, bool sendStop)
 		{
 			{
 				std::lock_guard ulk(g_spectateUploaderMtx);
@@ -948,31 +1031,39 @@ namespace ForGloryOnline::CoreBackend
 					summary.end_flags = completed
 						? smash4_online::kReplayEndFlagCompleted
 						: smash4_online::kReplayEndFlagAborted;
+					struct ScopedDrainGuard
+					{
+						ScopedDrainGuard() noexcept { g_spectateDrainingForStop.store(true, std::memory_order_release); }
+						~ScopedDrainGuard() noexcept { g_spectateDrainingForStop.store(false, std::memory_order_release); }
+					} drainGuard;
 					g_spectateUploader.stop(&summary, SpectateMonotonicNowUs());
 					g_spectateLastChunksEmitted =
 						static_cast<uint32_t>(std::min<uint64_t>(g_spectateUploader.stats().chunks_emitted, UINT32_MAX));
 				}
 			}
-			if (g_spectateOfferSent && !g_spectateBaseUrl.empty() && !g_spectateStreamId.empty() &&
-			    !g_spectateStopSent.exchange(true, std::memory_order_acq_rel))
+			if (sendStop)
 			{
-				const uint64_t gen = g_spectateGeneration.load(std::memory_order_acquire);
-				SendLiveControlLocked(
-					gen,
-					g_spectateBaseUrl,
-					g_spectateStreamId,
-					g_spectateLocalSlot,
-					g_spectatePostHeaders,
-					"stop",
-					completed ? "game ended" : "aborted",
-					/*parseRoleReply=*/false);
+				if (g_spectateOfferSent && !g_spectateBaseUrl.empty() && !g_spectateStreamId.empty() &&
+				    !g_spectateStopSent.exchange(true, std::memory_order_acq_rel))
+				{
+					const uint64_t gen = g_spectateGeneration.load(std::memory_order_acquire);
+					SendLiveControlLocked(
+						gen,
+						g_spectateBaseUrl,
+						g_spectateStreamId,
+						g_spectateLocalSlot,
+						g_spectatePostHeaders,
+						"stop",
+						completed ? "set ended" : "aborted",
+						/*parseRoleReply=*/false);
+				}
+				g_spectateOfferSent = false;
 			}
-			g_spectateOfferSent = false;
 		}
 
 		void ResetSpectateStateLocked()
 		{
-			StopSpectateUploaderLocked(g_replayFramesRecorded, false);
+			StopSpectateUploaderLocked(g_replayFramesRecorded, false, /*sendStop=*/true);
 			g_spectateGeneration.fetch_add(1ull, std::memory_order_acq_rel);
 			g_spectateWatching = false;
 			g_spectateUploadEnabled = false;
@@ -1050,14 +1141,16 @@ namespace ForGloryOnline::CoreBackend
 	void SpectateEndGame()
 	{
 		std::lock_guard lk(Detail::g_mtx);
-		Detail::StopSpectateUploaderLocked(Detail::g_replayFramesRecorded, true);
+		// Flush S4SE without POST /stop so mm transitions cleanly to Between for Game 2+.
+		// Set teardown (NotifyMatchSessionEnded / CancelSearch / RoomLeave / Shutdown / Abort) sends /stop.
+		Detail::StopSpectateUploaderLocked(Detail::g_replayFramesRecorded, /*completed=*/true, /*sendStop=*/false);
 	}
 
 	void SpectateAbortWatch()
 	{
 		std::lock_guard lk(Detail::g_mtx);
 		g_spectateWatching = false;
-		Detail::StopSpectateUploaderLocked(Detail::g_replayFramesRecorded, false);
+		Detail::StopSpectateUploaderLocked(Detail::g_replayFramesRecorded, /*completed=*/false, /*sendStop=*/true);
 	}
 
 	BrawlOnlineCore::SpectateStatus GetSpectateStatus()
@@ -1110,6 +1203,23 @@ namespace ForGloryOnline::CoreBackend
 	{
 		std::lock_guard lk(g_spectateHttpSinkMtx);
 		g_spectateHttpSinkForTest = std::move(sink);
+	}
+
+	void SpectateObserveTransportMetricsForTest(uint64_t nowUs,
+	                                            float peerRttMs,
+	                                            uint64_t simFrame,
+	                                            uint64_t rollbacksTriggered,
+	                                            uint64_t rollbackFramesTotal,
+	                                            uint64_t maxRollbackDepth,
+	                                            uint64_t stallMs,
+	                                            smash4_online::SpectateLinkTelemetry* outTelemetry)
+	{
+		smash4_online::SpectateLinkTelemetry tel{};
+		g_spectateHttpBackoff.ObserveTransportMetrics(
+			nowUs, peerRttMs, simFrame, rollbacksTriggered, rollbackFramesTotal, maxRollbackDepth, stallMs, tel);
+		g_spectateUploader.update_telemetry(tel);
+		if (outTelemetry)
+			*outTelemetry = tel;
 	}
 
 	bool RequestCleanClose()

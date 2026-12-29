@@ -901,14 +901,44 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 
 VulkanRenderer::~VulkanRenderer()
 {
-	ShutdownDecoupledPresent();
-	SubmitCommandBuffer();
-	WaitDeviceIdle();
-	WaitCommandBufferFinished(GetCurrentCommandBufferId());
+	try
+	{
+		ShutdownDecoupledPresent();
+	}
+	catch (const std::exception& ex)
+	{
+		cemuLog_log(LogType::Force, "VulkanRenderer::~VulkanRenderer: ignoring ShutdownDecoupledPresent error during shutdown: {}", ex.what());
+	}
+	catch (...)
+	{
+		cemuLog_log(LogType::Force, "VulkanRenderer::~VulkanRenderer: ignoring unknown ShutdownDecoupledPresent error during shutdown");
+	}
+
+	if (m_logicalDevice != VK_NULL_HANDLE)
+	{
+		try
+		{
+			SubmitCommandBuffer();
+			WaitDeviceIdle();
+			WaitCommandBufferFinished(GetCurrentCommandBufferId());
+		}
+		catch (const std::exception& ex)
+		{
+			cemuLog_log(LogType::Force, "VulkanRenderer::~VulkanRenderer: ignoring Vulkan submit/wait error during shutdown: {}", ex.what());
+			WaitDeviceIdle();
+		}
+		catch (...)
+		{
+			cemuLog_log(LogType::Force, "VulkanRenderer::~VulkanRenderer: ignoring unknown Vulkan submit/wait error during shutdown");
+			WaitDeviceIdle();
+		}
+	}
+
 	// shut down pipeline save thread
 	m_destructionRequested.store(true, std::memory_order_release);
 	m_pipeline_cache_semaphore.notify();
-	m_pipeline_cache_save_thread.join();
+	if (m_pipeline_cache_save_thread.joinable())
+		m_pipeline_cache_save_thread.join();
 
 	const VulkanShaderObsStats sessionObs = VulkanRenderer_GetSessionStats();
 	cemuLog_log(LogType::Force,

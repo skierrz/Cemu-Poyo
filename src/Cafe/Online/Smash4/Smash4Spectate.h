@@ -97,7 +97,26 @@ namespace Smash4Spectate
 		std::vector<BrawlOnlineCore::ChatMemberView> spectatorsList;
 	};
 
+	struct SpectateStatusInputs
+	{
+		bool exitRequested = false;
+		bool matchLaunchedForCurrentFile = false;
+		bool curCut = false;
+		bool hasNextQueued = false;
+		bool streamOver = false;
+		bool autoPlay = false;
+		bool closeOnEnd = false;
+		bool forceCatchUp = false;
+		smash4_online::SpectatePlaybackPhase clientPhase = smash4_online::SpectatePlaybackPhase::kIdle;
+		uint32_t bufferedAheadFrames = 0u;
+	};
+
 	// Pure parsers & converters exposed for headless CTest coverage.
+	bool IsCurrentSpectateGameFinished(bool matchLaunchedForCurrentFile,
+	                                   smash4_online::SpectatePlaybackPhase clientPhase,
+	                                   bool curCut,
+	                                   uint32_t bufferedAheadFrames) noexcept;
+	const char* ComputeSpectateStatusState(const SpectateStatusInputs& in) noexcept;
 	bool ValidateSpectateContainedPath(std::string_view rawPath,
 	                                   const std::filesystem::path& commDir,
 	                                   std::filesystem::path& outPath);
@@ -133,6 +152,9 @@ namespace Smash4Spectate
 
 	// Called when Smash4Online::OnFrameBoundary transitions into BattleScene::OnSimStart.
 	void OnMatchSimStarted() noexcept;
+
+	// Returns the active latched frame index (0, 1, 2, ...), or -1 if no frame step is active yet.
+	int32_t GetActiveStepFrameIndex() noexcept;
 
 	// Deterministic pad injection for Smash4InputRouter (GC, VPAD, and KPAD Pro/Wiimote slots).
 	bool TryGetActiveGcInput(uint32_t globalPort, GameCube::PadStatus& outPad) noexcept;
