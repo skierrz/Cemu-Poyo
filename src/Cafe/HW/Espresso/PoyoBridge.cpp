@@ -1,6 +1,8 @@
 #include "Cafe/HW/Espresso/PoyoBridge.h"
+#include "Cafe/HW/Espresso/PoyoGx2DrawDonePolicy.h"
 #include "Cafe/HW/Espresso/PPCState.h"
 #include "Cafe/HW/Espresso/EspressoISA.h"
+#include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/HW/Latte/Core/LatteBufferCache.h"
 #include "Cafe/HW/MMU/MMU.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Scheduler.h"
@@ -731,6 +733,9 @@ namespace PoyoBridge
 			return HleGx2LeafHookThunk<false>(state, user);
 		}
 
+		// Forward declaration for HleGX2DrawDoneThunk (defined below alongside HleHookThunk).
+		poyo::HookResult HleGX2DrawDoneThunk(poyo::State& state, void* user) noexcept;
+
 		void InstallTrampolineOnEngine(const TrampolineEntry& t) noexcept
 		{
 			if (!g_engine)
@@ -777,6 +782,9 @@ namespace PoyoBridge
 			case HleHookKind::GX2Invalidate:
 				g_engine->SetLeafHook(t.addr, &HleGX2InvalidateLeafThunk,
 					reinterpret_cast<void*>(PackGx2User(t.id, 0, 0, false)));
+				break;
+			case HleHookKind::GX2DrawDone:
+				g_engine->SetHook(t.addr, &HleGX2DrawDoneThunk, idPtr);
 				break;
 			case HleHookKind::Gx2Leaf:
 				g_engine->SetLeafHook(t.addr, &HleGx2LeafHookThunk<false>,
@@ -839,6 +847,26 @@ namespace PoyoBridge
 				return poyo::HookResult::Return;
 			state.pc = hCPU->instructionPointer;
 			return poyo::HookResult::ContinueAt;
+		}
+
+		// Full HLE hook for gx2.GX2DrawDone: when Rollback::IsActive() is true (including
+		// deterministic BattleLoad between RestoreBaseSnapshot and Frame-0 arming),
+		// TCLSubmitRetireMarker retires the guest timestamp immediately on the CPU thread,
+		// so GX2WaitTimeStamp returns without waiting on the async Latte GPU thread.
+		// Drain the host-only GPU marker here on non-resimulating calls so shared uniform
+		// blocks and temporary FFL buffers are never overwritten in-flight while keeping
+		// guest RAM, virtual cycles, and thread scheduling 100% untouched.
+		poyo::HookResult HleGX2DrawDoneThunk(poyo::State& state, void* user) noexcept
+		{
+			const poyo::HookResult res = HleHookThunk(state, user);
+			if (PoyoGx2DrawDonePolicy::ShouldDrainHostGpuOnGx2DrawDone(
+			        Rollback::IsActive(),
+			        Rollback::IsResimulating(),
+			        Latte_IsGpuThreadActive()))
+			{
+				TCL::Rollback_WaitGpuIdle(false);
+			}
+			return res;
 		}
 	}
 

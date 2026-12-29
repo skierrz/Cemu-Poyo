@@ -913,6 +913,7 @@ uint32 rpl_mapHLEImport(RPLModule* rplLoaderContext, const char* rplName, const 
 				{"GX2SetVertexUniformReg", PoyoBridge::HleHookKind::Gx2Leaf, 0, 0, false},
 				{"GX2SetPixelUniformReg", PoyoBridge::HleHookKind::Gx2Leaf, 0, 0, false},
 				{"GX2Invalidate", PoyoBridge::HleHookKind::GX2Invalidate, 0, 0, false},
+				{"GX2DrawDone", PoyoBridge::HleHookKind::GX2DrawDone, 0, 0, false},
 				{"GX2Flush", PoyoBridge::HleHookKind::Gx2Leaf, 0, 0, false},
 				{"GX2SetSpecialState", PoyoBridge::HleHookKind::Gx2Leaf, 0, 0, false},
 				{"GX2SetShaderModeEx", PoyoBridge::HleHookKind::Gx2Leaf, 0, 0, false},

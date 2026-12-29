@@ -4,6 +4,7 @@
 //   2. libs/smash4_online host adapter contract + OnlineSession + Phase 4 replay/spectate + Vanilla GC policy
 //   3. WiiuNetAdapter 8-byte Smash4Pad crossplay wire packing/unpacking & loopback handshake
 
+#include "Cafe/HW/Espresso/PoyoGx2DrawDonePolicy.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteSmash4SyncPipelinePolicy.h"
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
 #define FORGLORY_WAVE03_WITH_HOST_ADAPTER 1
@@ -1335,6 +1336,21 @@ int main()
 		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true,  1u, 0u,    1080u, false, false, 24u, true,  true));
 		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true,  1u, 1920u, 0u,    false, false, 24u, true,  true));
 
+		// 12g. Smash 4 Battle % HUD 3D Mii bust wide-strip capture atlas (1920x244 at 1080p,
+		// 1280x164 at 720p, 3840x488 at 4K) must compile synchronously during forceSyncWindow
+		// so cold caches and first-match Mii body/head/arm-cannon draws never async-skip,
+		// while staying async outside forceSyncWindow, for depth-only passes, and for non-strip FBOs.
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true,  1u, 1920u, 244u, true, true,  2832u, true,  false));
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true,  1u, 1920u, 244u, true, true,  8418u, true,  false));
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true,  1u, 1280u, 164u, true, true,  2832u, true,  false));
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true,  1u, 3840u, 488u, true, true,  2832u, true,  false));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 1920u, 244u, true, true,  2832u, false, false));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 0u, 1920u, 244u, true, true,  2832u, true,  false));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, false,1u, 1920u, 244u, true, true,  2832u, true,  false));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 1025u, 512u, true, true,  2832u, true,  false));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 1920u, 513u, true, true,  2832u, true,  false));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 4097u, 244u, true, true,  2832u, true,  false));
+
 		// 12f. Exhaustive property check across representative matrix:
 		//   - StreamOut != 0 ALWAYS forces sync.
 		//   - Any 3D gameplay main viewport pass (TV 1080p/720p/1440p/4K, DRC 854x480 with Z_ENABLE==true
@@ -1391,7 +1407,31 @@ int main()
 		}
 	}
 
-	std::printf("CemuForGloryPluginTest: ALL PASSED (%u hooks, Gems 1-4, SaveSanitizer, Persistence, Replay, 8B crossplay wire, IPC, MenuGuard, Auto/Fixed/Offline Delay, 2v2 StageBan, HostAdapter, CodeCaveArena, ModalQueue, StatusSnapshot, MiiSync, DeferredQueueGate, Smash4SyncPipelinePolicy)\n",
+	// 13. Validate PoyoGx2DrawDonePolicy exhaustive 8-state truth table.
+	// Only non-resimulating GX2DrawDone() calls while Rollback::IsActive() and the host
+	// Latte GPU thread is live may drain the host GPU marker (preventing BattleLoad FFL
+	// shared-UBO / temp-buffer races while never touching non-rollback, resim, or shutdown paths).
+	{
+		using PoyoGx2DrawDonePolicy::ShouldDrainHostGpuOnGx2DrawDone;
+		int drainTrueCount = 0;
+		for (bool rbActive : { false, true })
+		{
+			for (bool rbResim : { false, true })
+			{
+				for (bool gpuActive : { false, true })
+				{
+					const bool drain = ShouldDrainHostGpuOnGx2DrawDone(rbActive, rbResim, gpuActive);
+					const bool expected = (rbActive && !rbResim && gpuActive);
+					FG_CHECK(drain == expected);
+					if (drain)
+						++drainTrueCount;
+				}
+			}
+		}
+		FG_CHECK(drainTrueCount == 1);
+	}
+
+	std::printf("CemuForGloryPluginTest: ALL PASSED (%u hooks, Gems 1-4, SaveSanitizer, Persistence, Replay, 8B crossplay wire, IPC, MenuGuard, Auto/Fixed/Offline Delay, 2v2 StageBan, HostAdapter, CodeCaveArena, ModalQueue, StatusSnapshot, MiiSync, DeferredQueueGate, Smash4SyncPipelinePolicy, Gx2DrawDonePolicy)\n",
 		hooksInstalled);
 	return 0;
 }

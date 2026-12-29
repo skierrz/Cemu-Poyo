@@ -9,6 +9,9 @@
 namespace LatteSmash4SyncPipelinePolicy
 {
 	inline constexpr uint32_t kMaxOffscreenRttExtent = 1024u;
+	inline constexpr uint32_t kMaxMiiBustStripWidth = 4096u;
+	inline constexpr uint32_t kMaxMiiBustStripHeight = 512u;
+	inline constexpr uint32_t kMiiBustStripMinAspect = 3u;
 	inline constexpr uint32_t kDrcWidth = 854u;
 	inline constexpr uint32_t kDrcHeight = 480u;
 	inline constexpr uint32_t kPersistentQuadMaxIndices = 6u;
@@ -59,6 +62,25 @@ namespace LatteSmash4SyncPipelinePolicy
 			!(fboWidth == kDrcWidth && fboHeight == kDrcHeight);
 
 		if (isOffscreenColorRtt && (!hasDepthBuffer || !zEnable || forceSyncWindow))
+			return true;
+
+		// Smash 4 Battle % HUD 3D Mii bust capture strip (MiiHudBust 0x029C7188 ->
+		// RenderManager capture atlas: 1920x244 at native 1080p, 1280x164 at 720p,
+		// up to 3840x488 at 4K). Width exceeds 1024 so the square <=1024x1024 filter
+		// misses it, causing cold caches and first-match Mii body/cannon draws to
+		// async-skip into missing limbs or empty HUD squares. Strictly gated on
+		// forceSyncWindow + height <= 512 + wide-strip aspect (>= 3:1) so 16:9 TV/DRC
+		// gameplay passes always stay async.
+		const bool isMiiHudBustStripRtt =
+			forceSyncWindow &&
+			numColorBuffers > 0u &&
+			fboWidth > kMaxOffscreenRttExtent &&
+			fboWidth <= kMaxMiiBustStripWidth &&
+			fboHeight > 0u &&
+			fboHeight <= kMaxMiiBustStripHeight &&
+			fboWidth >= fboHeight * kMiiBustStripMinAspect;
+
+		if (isMiiHudBustStripRtt)
 			return true;
 
 		return false;

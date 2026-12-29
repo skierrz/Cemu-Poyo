@@ -38,6 +38,7 @@ namespace PoyoBridge
 		GetCoreId,
 		DCZeroRange,
 		GX2Invalidate,
+		GX2DrawDone,
 		Gx2Leaf,
 		Gx2FloatLeaf,
 	};
