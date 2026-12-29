@@ -326,8 +326,11 @@ namespace nsyshid
 		// exact same shoulder-routing & digital-trigger pipeline as SampleFromMappedController.
 		void ProjectVirtualMappedPadToGc(RollbackHarness::VirtualDeviceKind kind,
 		                                 const Rollback::PadInput& in,
-		                                 GameCube::PadStatus& outPad) noexcept
+		                                 GameCube::PadStatus& outPad,
+		                                 uint32_t* rawMappedVpadOut = nullptr) noexcept
 		{
+			if (rawMappedVpadOut)
+				*rawMappedVpadOut = 0u;
 			const uint32_t v = in.buttons;
 			if (kind == RollbackHarness::VirtualDeviceKind::MappedWiimote)
 			{
@@ -379,6 +382,8 @@ namespace nsyshid
 			}
 
 			Rollback::SetLastLocalMappedVpadHold(v);
+			if (rawMappedVpadOut)
+				*rawMappedVpadOut = v;
 			uint16_t btns = 0u;
 			if (v & 0x8000u) btns |= GameCube::BTN_A;
 			if (v & 0x4000u) btns |= GameCube::BTN_B;
@@ -448,8 +453,12 @@ namespace nsyshid
 		// Map a Cemu EmulatedController (VPAD, Pro, Classic, or Wiimote/Nunchuk) into a native
 		// 8-bit GameCube::PadStatus. Resolves across InputManager slots 0..7 for online/local host
 		// so controllers configured in controller1.xml..controller7.xml work seamlessly online.
-		bool SampleFromMappedController(uint32 port, GameCube::PadStatus& outPad)
+		bool SampleFromMappedController(uint32 port, GameCube::PadStatus& outPad,
+		                                uint32_t* rawMappedVpadOut = nullptr,
+		                                bool updateGlobalHold = true)
 		{
+			if (rawMappedVpadOut)
+				*rawMappedVpadOut = 0u;
 			auto& im = InputManager::instance();
 			const bool preferGlobal = (port == 0u) ||
 			                          Rollback::IsNetConnected() ||
@@ -515,7 +524,12 @@ namespace nsyshid
 #endif
 				);
 			if (ok)
-				Rollback::SetLastLocalMappedVpadHold(rawVpadButtons);
+			{
+				if (rawMappedVpadOut)
+					*rawMappedVpadOut = rawVpadButtons;
+				if (updateGlobalHold)
+					Rollback::SetLastLocalMappedVpadHold(rawVpadButtons);
+			}
 			return ok;
 		}
 	} // namespace
@@ -909,8 +923,11 @@ namespace nsyshid
 		                                      GameCube::Clock::time_point due,
 		                                      bool useScheduledDue,
 		                                      GameCube::PadStatus& outPad,
-		                                      bool allowMappedFallback)
+		                                      bool allowMappedFallback,
+		                                      uint32_t* rawMappedVpadOut)
 		{
+			if (rawMappedVpadOut)
+				*rawMappedVpadOut = 0u;
 			if (adapterIndex >= GameCubeAdapterDevice::kMaxSupportedAdapters || port >= GameCube::kNumPorts)
 				return false;
 			const uint32 chan = adapterIndex * static_cast<uint32>(GameCube::kNumPorts) + port;
@@ -953,7 +970,7 @@ namespace nsyshid
 					{
 						if (!Rollback::ShouldAllowVirtualMappedGcProjection(allowMappedFallback))
 							return false;
-						ProjectVirtualMappedPadToGc(vkind, vpad, outPad);
+						ProjectVirtualMappedPadToGc(vkind, vpad, outPad, rawMappedVpadOut);
 						return true;
 					}
 					if (chan == 0u)
@@ -984,7 +1001,7 @@ namespace nsyshid
 			}
 			if (stPad.mode == Smash4Online::SelfTestPadMode::MappedKpad) [[unlikely]]
 			{
-				return allowMappedFallback ? SampleFromMappedController(chan, outPad) : false;
+				return allowMappedFallback ? SampleFromMappedController(chan, outPad, rawMappedVpadOut, /*updateGlobalHold=*/true) : false;
 			}
 
 			const auto now = useScheduledDue ? GameCube::Clock::now() : GameCube::Clock::time_point{};
@@ -999,14 +1016,20 @@ namespace nsyshid
 			};
 
 			auto sampleMappedScheduled = [&](GameCube::PadStatus& padOut) -> bool {
-				if (wantHistory && Rollback::TryGetMappedHostGcPadAt(due, padOut))
+				uint32_t mappedRawVpad = 0u;
+				if (wantHistory && Rollback::TryGetMappedHostGcPadAt(due, padOut, &mappedRawVpad))
 				{
 					applyMonotonicIfScheduled(padOut, due);
+					Rollback::SetLastLocalMappedVpadHold(mappedRawVpad);
+					if (rawMappedVpadOut)
+						*rawMappedVpadOut = mappedRawVpad;
 					return true;
 				}
-				if (SampleFromMappedController(chan, padOut))
+				if (SampleFromMappedController(chan, padOut, &mappedRawVpad, /*updateGlobalHold=*/true))
 				{
 					applyMonotonicIfScheduled(padOut, now);
+					if (rawMappedVpadOut)
+						*rawMappedVpadOut = mappedRawVpad;
 					return true;
 				}
 				return false;
@@ -1083,41 +1106,45 @@ namespace nsyshid
 		}
 	} // namespace
 
-	bool GameCubeAdapterDevice::SampleLocalHostPadForAdapter(uint32 adapterIndex, uint32 port, GameCube::PadStatus& outPad, bool allowMappedFallback)
+	bool GameCubeAdapterDevice::SampleLocalHostPadForAdapter(uint32 adapterIndex, uint32 port, GameCube::PadStatus& outPad,
+	                                                         bool allowMappedFallback, uint32_t* rawMappedVpadOut)
 	{
 		return SampleLocalHostPadForAdapterImpl(
-			adapterIndex, port, GameCube::Clock::time_point{}, /*useScheduledDue=*/false, outPad, allowMappedFallback);
+			adapterIndex, port, GameCube::Clock::time_point{}, /*useScheduledDue=*/false, outPad, allowMappedFallback, rawMappedVpadOut);
 	}
 
-	bool GameCubeAdapterDevice::SampleLocalHostPad(uint32 port, GameCube::PadStatus& outPad, bool allowMappedFallback)
+	bool GameCubeAdapterDevice::SampleLocalHostPad(uint32 port, GameCube::PadStatus& outPad,
+	                                               bool allowMappedFallback, uint32_t* rawMappedVpadOut)
 	{
 		if (port >= kTotalGcPorts)
 			return false;
 		const uint32 adapterIdx = port / static_cast<uint32>(GameCube::kNumPorts);
 		const uint32 subPort = port % static_cast<uint32>(GameCube::kNumPorts);
-		return SampleLocalHostPadForAdapter(adapterIdx, subPort, outPad, allowMappedFallback);
+		return SampleLocalHostPadForAdapter(adapterIdx, subPort, outPad, allowMappedFallback, rawMappedVpadOut);
 	}
 
 	bool GameCubeAdapterDevice::SampleLocalHostPadForAdapterAt(uint32 adapterIndex,
 	                                                           uint32 port,
 	                                                           GameCube::Clock::time_point due,
 	                                                           GameCube::PadStatus& outPad,
-	                                                           bool allowMappedFallback)
+	                                                           bool allowMappedFallback,
+	                                                           uint32_t* rawMappedVpadOut)
 	{
 		return SampleLocalHostPadForAdapterImpl(
-			adapterIndex, port, due, /*useScheduledDue=*/true, outPad, allowMappedFallback);
+			adapterIndex, port, due, /*useScheduledDue=*/true, outPad, allowMappedFallback, rawMappedVpadOut);
 	}
 
 	bool GameCubeAdapterDevice::SampleLocalHostPadAt(uint32 port,
 	                                                 GameCube::Clock::time_point due,
 	                                                 GameCube::PadStatus& outPad,
-	                                                 bool allowMappedFallback)
+	                                                 bool allowMappedFallback,
+	                                                 uint32_t* rawMappedVpadOut)
 	{
 		if (port >= kTotalGcPorts)
 			return false;
 		const uint32 adapterIdx = port / static_cast<uint32>(GameCube::kNumPorts);
 		const uint32 subPort = port % static_cast<uint32>(GameCube::kNumPorts);
-		return SampleLocalHostPadForAdapterAt(adapterIdx, subPort, due, outPad, allowMappedFallback);
+		return SampleLocalHostPadForAdapterAt(adapterIdx, subPort, due, outPad, allowMappedFallback, rawMappedVpadOut);
 	}
 
 	void GameCubeAdapterDevice::ResetPadMonotonicHistory() noexcept
@@ -1126,11 +1153,14 @@ namespace nsyshid
 		g_padMonotonicTracker.Reset();
 	}
 
-	bool GameCubeAdapterDevice::SampleMappedHostPadForOnline(uint32 port, GameCube::PadStatus& outPad)
+	bool GameCubeAdapterDevice::SampleMappedHostPadForOnline(uint32 port, GameCube::PadStatus& outPad,
+	                                                         uint32_t* rawMappedVpadOut)
 	{
 		if (port >= kTotalGcPorts)
 			return false;
-		return SampleFromMappedController(port, outPad);
+		// Background 1000 Hz sampler returns rawVpadOut into MappedHistory<512> without racing the
+		// main-thread LastLocalMappedVpadHold atomic.
+		return SampleFromMappedController(port, outPad, rawMappedVpadOut, /*updateGlobalHold=*/false);
 	}
 
 	GameCubeAdapterDevice::GameCubeAdapterDevice()

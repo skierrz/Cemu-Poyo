@@ -4,6 +4,7 @@
 #include "Cafe/Online/Smash4/Smash4AudioRollback.h"
 #include "Cafe/Online/Smash4/Smash4Online.h"
 #include "Cafe/Online/Smash4/Smash4OverlayUi.h"
+#include "Cafe/Online/Smash4/Smash4Replay.h"
 #include "Cafe/Rollback/Rollback.h"
 #include "config/LaunchSettings.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -961,6 +962,8 @@ namespace Smash4Online
 			{
 				Smash4AudioRollback::OnMatchEnd();
 				Smash4Online::Detail::EmitPostMatchTelemetryOnce(/*preMatchTimedOut=*/false);
+				if (Smash4Online::ShouldResetReplayMetadataOnRollbackMatchEnd(Rollback::IsReplayPlaybackActive()))
+					Smash4Online::ResetActiveReplaySimVersion();
 			}
 
 			void OnBeforeRollbackRestore(int32_t targetFrame) override

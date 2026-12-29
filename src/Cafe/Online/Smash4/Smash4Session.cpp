@@ -622,6 +622,7 @@ namespace Smash4Online::Detail
 		bool desyncDetected = false;
 		bool peerDisconnected = false;
 		bool localLrasAbort = false;
+		bool endedNoContest = false;
 		bool matchEndedNormally = false;
 		uint16_t stageIdNow = 0u;
 		uint8_t stageFormNow = 0u;
@@ -657,12 +658,26 @@ namespace Smash4Online::Detail
 					postKoDesyncCheckFrame = wiiuFrameCheck;
 			}
 #endif
-			const bool rawNetDesync = (netHud.desyncs > 0u) &&
-				!IsMatchEndPostKoDesyncSuppressedLocked(postKoDesyncCheckFrame);
-			desyncDetected = g_desyncDetectedInGame || rawNetDesync;
-			peerDisconnected = g_peerDisconnectedLatched || netHud.peerDisconnected;
 			localLrasAbort = g_abortingToCss.load(std::memory_order_acquire) ||
 			                 g_pendingLrasAbort.load(std::memory_order_acquire);
+			const bool suppressPostLrasDesync =
+				ShouldSuppressPostLrasDesync(localLrasAbort, g_lrasAbortSimFrame, postKoDesyncCheckFrame);
+			const bool rawNetDesync = (netHud.desyncs > 0u) &&
+				!IsMatchEndPostKoDesyncSuppressedLocked(postKoDesyncCheckFrame) &&
+				!suppressPostLrasDesync;
+			const bool inGameDesyncSuppressedByLras =
+				g_desyncDetectedInGame && g_desyncTrack.hasDesyncFrame &&
+				ShouldSuppressPostLrasDesync(
+					localLrasAbort,
+					g_lrasAbortSimFrame,
+					static_cast<int32_t>(g_desyncTrack.desyncFrame));
+			desyncDetected = (g_desyncDetectedInGame && !inGameDesyncSuppressedByLras) || rawNetDesync;
+			peerDisconnected = g_peerDisconnectedLatched || netHud.peerDisconnected;
+			endedNoContest = IsNoContestMatchResult(
+				g_lastMatchResult.valid,
+				gameNum,
+				g_lastMatchResult.gameNumber,
+				g_lastMatchResult.endReason);
 			matchEndedNormally = g_matchEndedSeen ||
 			                     IsCurrentGameResultDecided(g_activeGameNumber, g_recordedResultForGame);
 			hasDesyncFrame = g_desyncTrack.hasDesyncFrame;
@@ -743,7 +758,7 @@ namespace Smash4Online::Detail
 		p.maxDepth = netHud.maxRollbackDepth;
 		p.stalls = netHud.stallWaits;
 		p.endReason = ResolveMatchTelemetryEndReason(
-			desyncDetected, peerDisconnected, localLrasAbort, matchEndedNormally, preMatchTimedOut);
+			desyncDetected, peerDisconnected, localLrasAbort, matchEndedNormally, preMatchTimedOut, endedNoContest);
 
 		if (hasAudioTel)
 		{
@@ -1256,6 +1271,11 @@ namespace Smash4Online
 		g_pendingEnterStageSelect.store(false, std::memory_order_release);
 		if (g_state.load(std::memory_order_relaxed) == State::InMatchRollback)
 		{
+			{
+				std::lock_guard lk(g_mtx);
+				if (g_lrasAbortSimFrame < 0 && !g_desyncDetectedInGame && !g_peerDisconnectedLatched)
+					g_lrasAbortSimFrame = static_cast<int32_t>(std::min<uint64_t>(Rollback::GetSimFrame(), 10000000u));
+			}
 			g_abortingToCss.store(true, std::memory_order_release);
 			g_loggedUnpausedAbort.store(false, std::memory_order_release);
 			g_loggedLrasFadeAbort.store(false, std::memory_order_release);
@@ -5294,6 +5314,7 @@ namespace Smash4Online
 					g_desyncRecoveryCount = 0;
 					g_lrasHoldFrames = 0;
 					g_lrasLastSimFrame = UINT64_MAX;
+					g_lrasAbortSimFrame = -1;
 					g_roomLocalReady = false;
 					g_onlineCssLock = false;
 					g_onlineCssTransientError.clear();
@@ -5818,7 +5839,9 @@ namespace Smash4Online
 					const uint8_t gcMaskNow = g_gcSlotMask.load(std::memory_order_acquire);
 					const bool localPadIsGc =
 						(GetActiveLocalPadSource() == LocalPadSource::GameCube);
-					const uint32_t rawLocalMappedHold = Rollback::GetLastLocalMappedVpadHold();
+					// Sample the delay_frames-aligned local mapped VPAD hold matching TryGetRollbackGCInput
+					// so local mapped LRAS never fires 1..D frames ahead of remote peers (#669).
+					const uint32_t delayedLocalMappedHold = Rollback::GetDelayedLocalMappedVpadHold(simF);
 					for (int s = 0; s < 8; ++s)
 					{
 						if (!activeHuman[s])
@@ -5837,7 +5860,7 @@ namespace Smash4Online
 								gc.triggerL,
 								gc.triggerR,
 								p.buttons,
-								rawLocalMappedHold))
+								delayedLocalMappedHold))
 						{
 							lrasHeldNow = true;
 							break;
@@ -6207,6 +6230,11 @@ namespace Smash4Online
 							? static_cast<int32_t>(g_desyncTrack.desyncFrame)
 							: static_cast<int32_t>(std::min<uint64_t>(Rollback::GetSimFrame(), 10000000u));
 						finalDesyncRec = g_desyncRecoveryCount;
+					}
+					else if (isLocalLrasAbort && !isPeerDiscAbort && g_lrasAbortSimFrame < 0)
+					{
+						g_lrasAbortSimFrame = static_cast<int32_t>(
+							std::min<uint64_t>(Rollback::GetSimFrame(), 10000000u));
 					}
 				}
 #if defined(ENABLE_4GLORY_PLUGIN)

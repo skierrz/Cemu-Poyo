@@ -13,6 +13,8 @@
 #include "Cafe/Online/Smash4/Smash4CssChromePlan.h"
 #include "Cafe/Online/Smash4/Smash4Online.h"
 #include "gui/interface/EscHotkeyGuard.h"
+#include "smash4_online/guest_layout.h"
+#include "smash4_online/replay_format.h"
 
 #include <array>
 #include <cstdint>
@@ -4294,6 +4296,274 @@ namespace
 				"inactive ReplayRuleOverrides never arm handicap");
 		}
 	}
+
+	// =========================================================================
+	// Suite 30: Direct 1v1 Mapped-Controller LRAS Delay Alignment, Post-LRAS
+	//           Telemetry Fence, NoContest Classification & 0.3.27 P2 Polish
+	// =========================================================================
+	void TestSuite30_LrasDelayAlignTelemetryAnd0327P2Polish()
+	{
+		// Part A.1: Delay-aligned local mapped-controller LRAS across delay 0..8
+		// (GC HPAD, mapped KPAD/VPAD L+R+A+START & ZL+ZR+A+START, custom shoulder remap, rollback re-lookup).
+		{
+			constexpr uint32_t kA = 0x8000u;
+			constexpr uint32_t kZL = 0x0080u;
+			constexpr uint32_t kZR = 0x0040u;
+			constexpr uint32_t kL = 0x0020u;
+			constexpr uint32_t kR = 0x0010u;
+			constexpr uint32_t kPlus = 0x0008u;
+			const uint32_t vpadLR = kA | kPlus | kL | kR;
+			const uint32_t vpadZLZR = kA | kPlus | kZL | kZR;
+			const auto defaultRouting = Rollback::MappedShoulderRouting{};
+			const uint16_t gcLR = Rollback::MapVpadButtonsToGcWithRouting(vpadLR, defaultRouting);
+			const uint16_t gcZLZR = Rollback::MapVpadButtonsToGcWithRouting(vpadZLZR, defaultRouting);
+
+			Rollback::MappedShoulderRouting customRouting{};
+			customRouting.gcBitForL = GameCube::BTN_X;
+			customRouting.gcBitForR = GameCube::BTN_Z;
+			customRouting.gcBitForZL = GameCube::BTN_L;
+			customRouting.gcBitForZR = GameCube::BTN_R;
+			const uint16_t gcCustomLR = Rollback::MapVpadButtonsToGcWithRouting(vpadLR, customRouting);
+
+			for (int32_t delay = 0; delay <= 8; ++delay)
+			{
+				Rollback::DelayedLocalMappedVpadRing ring{};
+				const uint64_t holdStartSample = 314u;
+				const uint64_t expectedEffectiveStart = holdStartSample + static_cast<uint64_t>(delay);
+				const uint64_t expectedTriggerSim = expectedEffectiveStart + 14u;
+
+				int localLrHold = 0, remoteLrHold = 0;
+				int localZlZrHold = 0, localCustomLrHold = 0;
+				int gcPhysHold = 0, vpadTransportHold = 0;
+				int64_t localLrTrig = -1, remoteLrTrig = -1;
+				int64_t localZlZrTrig = -1, localCustomLrTrig = -1;
+				int64_t gcPhysTrig = -1, vpadTransportTrig = -1;
+
+				for (uint64_t f = 0u; f <= expectedTriggerSim + 5u; ++f)
+				{
+					const uint32_t sampledLr = (f >= holdStartSample) ? vpadLR : 0u;
+					ring.RecordSample(f, delay, sampledLr);
+					const uint32_t delayedLr = ring.LookupForSimFrame(f);
+					const uint16_t wireGcLr = (f >= expectedEffectiveStart) ? gcLR : 0u;
+					const uint16_t wireGcZlZr = (f >= expectedEffectiveStart) ? gcZLZR : 0u;
+					const uint16_t wireGcCustomLr = (f >= expectedEffectiveStart) ? gcCustomLR : 0u;
+					const uint32_t wireVpad = (f >= expectedEffectiveStart) ? vpadLR : 0u;
+
+					// Pre-delay frames [0..delay-1] MUST always be 0u.
+					if (f < static_cast<uint64_t>(delay))
+						CHECK(delayedLr == 0u, "Part A.1: pre-delay frames resolve to 0u");
+
+					const bool localLrHeld = Smash4Online::IsSlotLrasHeld(
+						true, true, false, wireGcLr, 0u, 0u, 0u, delayedLr);
+					const bool remoteLrHeld = Smash4Online::IsSlotLrasHeld(
+						true, false, false, wireGcLr, 0u, 0u, 0u, 0u);
+					const bool localZlZrHeld = Smash4Online::IsSlotLrasHeld(
+						true, true, false, wireGcZlZr, 0u, 0u, 0u, (delayedLr != 0u) ? vpadZLZR : 0u);
+					const bool localCustomLrHeld = Smash4Online::IsSlotLrasHeld(
+						true, true, false, wireGcCustomLr, 0u, 0u, 0u, delayedLr);
+					const bool gcPhysHeld = Smash4Online::IsSlotLrasHeld(
+						true, true, true, wireGcLr, 0u, 0u, 0u, vpadZLZR);
+					const bool vpadTransHeld = Smash4Online::IsSlotLrasHeld(
+						false, true, false, 0u, 0u, 0u, wireVpad, 0u);
+
+					localLrHold = localLrHeld ? (localLrHold + 1) : 0;
+					remoteLrHold = remoteLrHeld ? (remoteLrHold + 1) : 0;
+					localZlZrHold = localZlZrHeld ? (localZlZrHold + 1) : 0;
+					localCustomLrHold = localCustomLrHeld ? (localCustomLrHold + 1) : 0;
+					gcPhysHold = gcPhysHeld ? (gcPhysHold + 1) : 0;
+					vpadTransportHold = vpadTransHeld ? (vpadTransportHold + 1) : 0;
+
+					if (localLrTrig < 0 && localLrHold >= 15) localLrTrig = static_cast<int64_t>(f);
+					if (remoteLrTrig < 0 && remoteLrHold >= 15) remoteLrTrig = static_cast<int64_t>(f);
+					if (localZlZrTrig < 0 && localZlZrHold >= 15) localZlZrTrig = static_cast<int64_t>(f);
+					if (localCustomLrTrig < 0 && localCustomLrHold >= 15) localCustomLrTrig = static_cast<int64_t>(f);
+					if (gcPhysTrig < 0 && gcPhysHold >= 15) gcPhysTrig = static_cast<int64_t>(f);
+					if (vpadTransportTrig < 0 && vpadTransportHold >= 15) vpadTransportTrig = static_cast<int64_t>(f);
+				}
+
+				CHECK(localLrTrig == static_cast<int64_t>(expectedTriggerSim) &&
+				      remoteLrTrig == static_cast<int64_t>(expectedTriggerSim),
+					"Part A.1: mapped L+R+A+START and remote GC wire hit 15f on exact same simFrame");
+				CHECK(localZlZrTrig == static_cast<int64_t>(expectedTriggerSim),
+					"Part A.1: mapped ZL+ZR+A+START hits 15f on exact delay-aligned simFrame");
+				CHECK(localCustomLrTrig == static_cast<int64_t>(expectedTriggerSim),
+					"Part A.1: custom-bound L+R+A+START hits 15f on exact delay-aligned simFrame");
+				CHECK(gcPhysTrig == static_cast<int64_t>(expectedTriggerSim),
+					"Part A.1: physical GC HPAD hits 15f on exact delay-aligned simFrame without stale VPAD leak");
+				CHECK(vpadTransportTrig == static_cast<int64_t>(expectedTriggerSim),
+					"Part A.1: mapped VPAD/KPAD transport hits 15f on exact delay-aligned simFrame");
+
+				// Rollback re-lookup inside the 64-frame ring stays deterministic, and Reset() wipes cleanly.
+				CHECK(ring.LookupForSimFrame(expectedEffectiveStart - 1u) == 0u,
+					"Part A.1: frame before effective start stays 0u under rollback re-lookup");
+				CHECK(ring.LookupForSimFrame(expectedEffectiveStart) == vpadLR,
+					"Part A.1: effective start frame stays vpadLR under rollback re-lookup");
+				ring.Reset();
+				CHECK(ring.LookupForSimFrame(expectedEffectiveStart) == 0u,
+					"Part A.1: Reset() clears all ring entries");
+			}
+
+			// Verify global ring wrapper round-trip + reset.
+			Rollback::ResetDelayedLocalMappedVpadHold();
+			Rollback::RecordDelayedLocalMappedVpadHold(315u, vpadZLZR);
+			CHECK(Rollback::GetDelayedLocalMappedVpadHold(314u) == 0u &&
+			      Rollback::GetDelayedLocalMappedVpadHold(315u) == vpadZLZR,
+				"Part A.1: global delayed mapped LRAS ring matches exact targetSimFrame");
+			Rollback::ResetDelayedLocalMappedVpadHold();
+			CHECK(Rollback::GetDelayedLocalMappedVpadHold(315u) == 0u,
+				"Part A.1: global delayed mapped LRAS ring resets cleanly");
+		}
+
+		// Part A.2: Post-LRAS Desync Telemetry Fence (suppress >= lrasAbortSimFrame, preserve < lrasAbortSimFrame).
+		{
+			CHECK(!Smash4Online::ShouldSuppressPostLrasDesync(false, 329, 330),
+				"Part A.2: never suppress desync when localLrasAbort is false");
+			CHECK(!Smash4Online::ShouldSuppressPostLrasDesync(true, -1, 330),
+				"Part A.2: never suppress desync when lrasAbortSimFrame is unset (-1)");
+			CHECK(!Smash4Online::ShouldSuppressPostLrasDesync(true, 329, 0),
+				"Part A.2: preserve genuine pre-LRAS desync at frame 0");
+			CHECK(!Smash4Online::ShouldSuppressPostLrasDesync(true, 329, 300),
+				"Part A.2: preserve genuine pre-LRAS desync at frame 300 < 329");
+			CHECK(!Smash4Online::ShouldSuppressPostLrasDesync(true, 329, 328),
+				"Part A.2: preserve genuine pre-LRAS desync at frame 328 < 329");
+			CHECK(Smash4Online::ShouldSuppressPostLrasDesync(true, 329, 329),
+				"Part A.2: suppress post-LRAS desync at exact lrasAbortSimFrame (329 == 329)");
+			CHECK(Smash4Online::ShouldSuppressPostLrasDesync(true, 329, 330),
+				"Part A.2: suppress post-LRAS desync at frame 330 >= 329 (#669)");
+
+			// Simulated EmitPostMatchTelemetryOnce classification:
+			const bool suppressed330 = Smash4Online::ShouldSuppressPostLrasDesync(true, 329, 330);
+			CHECK(std::string_view(Smash4Online::ResolveMatchTelemetryEndReason(
+				/*desyncDetected=*/!suppressed330, false, /*localLrasAbort=*/true, false, false, false)) == "lras",
+				"Part A.2: post-LRAS f=330 mismatch classifies as lras, not desync");
+			const bool suppressed300 = Smash4Online::ShouldSuppressPostLrasDesync(true, 329, 300);
+			CHECK(std::string_view(Smash4Online::ResolveMatchTelemetryEndReason(
+				/*desyncDetected=*/!suppressed300, false, /*localLrasAbort=*/true, false, false, false)) == "desync",
+				"Part A.2: genuine pre-LRAS f=300 mismatch still classifies as desync");
+		}
+
+		// Part A.3: Retail Pause -> End Battle (kEndReasonNoContest = 9) telemetry classification.
+		{
+			CHECK(Smash4Online::kEndReasonNoContest == 9u, "Part A.3: kEndReasonNoContest == 9");
+			CHECK(Smash4Online::IsNoContestMatchResult(true, 9u, 9u, 9u),
+				"Part A.3: active game with endReason=9 is No Contest");
+			CHECK(!Smash4Online::IsNoContestMatchResult(true, 9u, 9u, 8u),
+				"Part A.3: normal game finish (endReason=8) is not No Contest");
+			CHECK(!Smash4Online::IsNoContestMatchResult(true, 10u, 9u, 9u),
+				"Part A.3: stale previous-game No Contest result does not leak to game 10");
+			CHECK(!Smash4Online::IsNoContestMatchResult(false, 9u, 9u, 9u),
+				"Part A.3: invalid MatchResultSummary is not No Contest");
+
+			// Retail Pause -> End Battle sets matchEndedNormally=true via g_recordedResultForGame,
+			// yet endedNoContest=true MUST classify as "lras" (not "complete")!
+			CHECK(std::string_view(Smash4Online::ResolveMatchTelemetryEndReason(
+				false, false, false, /*matchEndedNormally=*/true, false, /*endedNoContest=*/true)) == "lras",
+				"Part A.3: retail Pause -> End Battle (kEndReasonNoContest=9) classifies as lras");
+			// Priority invariants: timeout > desync > endedNoContest > disconnect > localLras > complete.
+			CHECK(std::string_view(Smash4Online::ResolveMatchTelemetryEndReason(
+				true, false, false, true, false, true)) == "desync",
+				"Part A.3: genuine desync retains precedence over No Contest");
+			CHECK(std::string_view(Smash4Online::ResolveMatchTelemetryEndReason(
+				false, false, false, true, true, true)) == "timeout",
+				"Part A.3: pre-match timeout retains precedence over No Contest");
+			CHECK(std::string_view(Smash4Online::ResolveMatchTelemetryEndReason(
+				false, false, false, true, false, false)) == "complete",
+				"Part A.3: normal KO/TIME finish stays complete");
+		}
+
+		// Part B.1: >16-stage custom room random pool aligns cleanly with S4RM wire cap (kS4rmMaxStages == 16).
+		{
+			CHECK(Smash4Online::kS4rmMaxStages == 16u, "Part B.1: kS4rmMaxStages == 16");
+			std::vector<uint16_t> hostStarters20;
+			std::vector<uint16_t> hostCps20;
+			for (uint16_t s = 1u; s <= 20u; ++s) hostStarters20.push_back(s);
+			for (uint16_t s = 21u; s <= 40u; ++s) hostCps20.push_back(s);
+			std::vector<uint16_t> guestStarters16(hostStarters20.begin(), hostStarters20.begin() + 16);
+			std::vector<uint16_t> guestCps16(hostCps20.begin(), hostCps20.begin() + 16);
+
+			const auto hostPool = Smash4Online::BuildS4rmCappedRoomStagePool(hostStarters20, hostCps20);
+			const auto guestPool = Smash4Online::BuildS4rmCappedRoomStagePool(guestStarters16, guestCps16);
+			CHECK(hostPool == guestPool && hostPool.size() == 32u,
+				"Part B.1: Host >16 starters/counterpicks pool matches Guest S4RM 16+16 wire pool exactly");
+			for (uint32_t seq = 1u; seq <= 60u; ++seq)
+			{
+				const uint8_t hSt = Smash4Online::SelectRoomRandomBagStage(hostPool, {}, 0x123456789ULL, seq);
+				const uint8_t gSt = Smash4Online::SelectRoomRandomBagStage(guestPool, {}, 0x123456789ULL, seq);
+				CHECK(hSt == gSt && hSt != 17u && hSt != 20u && hSt != 37u && hSt != 40u,
+					"Part B.1: Host and Guest draw bit-identical Room Random stages inside S4RM wire cap");
+			}
+		}
+
+		// Part B.2: Replay metadata reset gate on OnRollbackMatchEnd preserves newly armed replay across
+		// pre-launch RestoreBaseSnapshot while resetting cleanly once replay playback is disarmed.
+		{
+			CHECK(!Smash4Online::ShouldResetReplayMetadataOnRollbackMatchEnd(/*replayPlaybackStillArmed=*/true),
+				"Part B.2: preserve newly armed replay sim_version across pre-launch RestoreBaseSnapshot");
+			CHECK(Smash4Online::ShouldResetReplayMetadataOnRollbackMatchEnd(/*replayPlaybackStillArmed=*/false),
+				"Part B.2: reset replay sim_version & rule overrides on match end after disarm");
+		}
+
+		// Part B.3: Per-slot .sm4rep handicapIdx flag packing & non-linear handicap_damage_for_idx mapping.
+		{
+			for (uint8_t idx = 0u; idx <= Smash4Online::kMaxRetailHandicapIdx; ++idx)
+			{
+				const uint8_t packed = Smash4Online::PackReplayPlayerHandicapFlags(
+					smash4_online::kReplayPlayerFlagLocal | smash4_online::kReplayPlayerFlagCpu, idx);
+				CHECK((packed & smash4_online::kReplayPlayerFlagLocal) != 0u &&
+				      (packed & smash4_online::kReplayPlayerFlagCpu) != 0u,
+					"Part B.3: packing handicapIdx preserves Local and CPU player_flags bits");
+				CHECK(Smash4Online::UnpackReplayPlayerHandicapIdx(packed) == idx,
+					"Part B.3: per-slot handicapIdx 0..12 round-trips cleanly through player_flags");
+				CHECK(Smash4Online::RetailHandicapDamageForIdx(idx) ==
+				      smash4_online::guest_layout::handicap_damage_for_idx(idx),
+					"Part B.3: RetailHandicapDamageForIdx matches guest_layout::handicap_damage_for_idx");
+			}
+			// Out-of-range upper nibble clamps cleanly to kMaxRetailHandicapIdx (12 = 300%).
+			CHECK(Smash4Online::UnpackReplayPlayerHandicapIdx(0xF1u) == Smash4Online::kMaxRetailHandicapIdx,
+				"Part B.3: out-of-range upper nibble clamps to retail max handicapIdx=12");
+			CHECK(Smash4Online::PackReplayPlayerHandicapFlags(0x01u, 25u) == 0xC1u,
+				"Part B.3: out-of-range pack clamps to retail max handicapIdx=12");
+			CHECK(smash4_online::guest_layout::handicap_damage_for_idx(7u) == 80u &&
+			      smash4_online::guest_layout::handicap_damage_for_idx(8u) == 100u &&
+			      smash4_online::guest_layout::handicap_damage_for_idx(9u) == 125u &&
+			      smash4_online::guest_layout::handicap_damage_for_idx(11u) == 200u &&
+			      smash4_online::guest_layout::handicap_damage_for_idx(12u) == 300u,
+				"Part B.3: non-linear retail handicap table preserves 80% Turbo through 300%");
+		}
+
+		// Part B.4: Offline 0x030197FC Normal Mask A link scoping (strip Omega-only 43/31/49 when Omega is off).
+		{
+			const std::vector<uint8_t> maskA = { 1u, 2u, 20u, 29u, 30u, 31u, 43u, 48u, 49u };
+			const std::vector<std::vector<uint8_t>> rawVanillaLinked = { { 1u, 48u }, { 2u, 43u, 31u, 49u } };
+			const std::vector<uint8_t> vanOmegas = { 43u, 31u, 49u };
+
+			const auto normalScoped = Smash4Online::ScopeOfflineRandomLinkedStages(
+				/*isNormal=*/true, rawVanillaLinked, vanOmegas);
+			CHECK(normalScoped.size() == 1u && (normalScoped[0] == std::vector<uint8_t>{ 1u, 48u }),
+				"Part B.4: Normal Mask A strips Omega-only 43/31/49 and keeps only {1,48}");
+
+			const auto normalBuckets = smash4_online::build_stage_family_buckets(maskA, normalScoped);
+			CHECK(normalBuckets.size() == 8u,
+				"Part B.4: Normal Mask A leaves 2, 31, 43, 49 as independent singletons (8 buckets)");
+
+			// Draw distribution over 16,000 draws: 8 buckets -> 2000 each; {1,48} splits 1000/1000;
+			// Normal FD(2), Palutena(31), Wily(43), Suzaku(49) each hit exact 2000 (12.5%), NOT 500!
+			smash4_online::OfflineWeightedRandomStageSelector sel{};
+			std::array<uint32_t, 256> counts{};
+			for (uint32_t i = 0u; i < 16000u; ++i)
+				++counts[sel.draw(true, maskA, normalScoped, 0x30197FCULL)];
+			CHECK(counts[1u] == 1000u && counts[48u] == 1000u,
+				"Part B.4: Normal Mask A keeps BF/DL64 family split (1000 each)");
+			CHECK(counts[2u] == 2000u && counts[31u] == 2000u && counts[43u] == 2000u && counts[49u] == 2000u,
+				"Part B.4: Normal FD/Palutena/Wily/Suzaku each receive full singleton weight (2000/16000)");
+
+			// Omega mode (Mask B, isNormal=false) preserves full linked stages including {2,43,31,49}.
+			const auto omegaScoped = Smash4Online::ScopeOfflineRandomLinkedStages(
+				/*isNormal=*/false, rawVanillaLinked, vanOmegas);
+			CHECK(omegaScoped == rawVanillaLinked,
+				"Part B.4: Omega Mask B preserves full linked groups including {2,43,31,49}");
+		}
+	}
 } // namespace
 
 int main()
@@ -4327,12 +4597,13 @@ int main()
 	TestSuite27_AcPreFrame0PrngWindowAndOnlineLanguagePin();
 	TestSuite28_WeightedRandomStagePoolsAndStartOmegaLeakFix();
 	TestSuite29_ReplayDeterminismLegacyV2AndRoomRules();
+	TestSuite30_LrasDelayAlignTelemetryAnd0327P2Polish();
 
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "zerobleed_and_4xm_regression_test FAILED (%d failures)\n", g_failures);
 		return 1;
 	}
-	std::printf("zerobleed_and_4xm_regression_test PASSED (28/28 suites)\n");
+	std::printf("zerobleed_and_4xm_regression_test PASSED (30/30 suites)\n");
 	return 0;
 }

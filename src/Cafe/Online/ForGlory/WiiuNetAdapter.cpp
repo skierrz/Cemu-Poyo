@@ -2325,6 +2325,12 @@ namespace Rollback
 				m_lastEarlyTargetFrame = -1;
 			}
 			m_session.submit_local_input(localBlob, nowUs);
+			if (localTargetFrame >= 0)
+			{
+				Rollback::RecordDelayedLocalMappedVpadHold(
+					static_cast<uint64_t>(localTargetFrame),
+					localInput.rawMappedVpadButtons);
+			}
 			m_lastLiveSubmitUs = nowUs;
 			FlushOutboxLocked(nowUs);
 			if (isFirstLiveSubmit)

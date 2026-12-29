@@ -1495,17 +1495,21 @@ namespace Rollback
 					const uint32_t localGcPort = g_net.GcLocalPort();
 					const uint32_t fallbackPort = (localGcPort < static_cast<uint32_t>(nsyshid::GameCubeAdapterDevice::kTotalGcPorts)) ? localGcPort : 0u;
 					GameCube::PadStatus gc{};
-					if (!nsyshid::GameCubeAdapterDevice::SampleMappedHostPadForOnline(fallbackPort, gc))
+					uint32_t rawVpad = 0u;
+					if (!nsyshid::GameCubeAdapterDevice::SampleMappedHostPadForOnline(fallbackPort, gc, &rawVpad))
 						return false;
 					out.hasRawGC = true;
 					out.rawGC = gc;
+					out.rawMappedVpadButtons = rawVpad;
 					return true;
 				}
 				GameCube::PadStatus gc{};
-				if (!nsyshid::GameCubeAdapterDevice::SampleMappedHostPadForOnline(0u, gc))
+				uint32_t rawVpad = 0u;
+				if (!nsyshid::GameCubeAdapterDevice::SampleMappedHostPadForOnline(0u, gc, &rawVpad))
 					return false;
 				out.hasRawGC = true;
 				out.rawGC = gc;
+				out.rawMappedVpadButtons = rawVpad;
 				return true;
 			}
 
@@ -1541,10 +1545,12 @@ namespace Rollback
 					out.rawGC = gc;
 					return out;
 				}
+				uint32_t sampledRawMappedVpad = 0u;
 				auto samplePort = [&](uint32_t port, bool allowMappedFallback) -> bool {
+					sampledRawMappedVpad = 0u;
 					return useScheduledDue
-						? nsyshid::GameCubeAdapterDevice::SampleLocalHostPadAt(port, dueTp, gc, allowMappedFallback)
-						: nsyshid::GameCubeAdapterDevice::SampleLocalHostPad(port, gc, allowMappedFallback);
+						? nsyshid::GameCubeAdapterDevice::SampleLocalHostPadAt(port, dueTp, gc, allowMappedFallback, &sampledRawMappedVpad)
+						: nsyshid::GameCubeAdapterDevice::SampleLocalHostPad(port, gc, allowMappedFallback, &sampledRawMappedVpad);
 				};
 				if (activeSrc == OnlinePlugin::LocalPadSource::GameCube)
 				{
@@ -1553,6 +1559,7 @@ namespace Rollback
 					{
 						out.hasRawGC = true;
 						out.rawGC = gc;
+						out.rawMappedVpadButtons = sampledRawMappedVpad;
 						return out;
 					}
 					for (uint32_t p = 0u; p < static_cast<uint32_t>(nsyshid::GameCubeAdapterDevice::kTotalGcPorts); ++p)
@@ -1563,6 +1570,7 @@ namespace Rollback
 						{
 							out.hasRawGC = true;
 							out.rawGC = gc;
+							out.rawMappedVpadButtons = sampledRawMappedVpad;
 							return out;
 						}
 					}
@@ -1571,6 +1579,7 @@ namespace Rollback
 					{
 						out.hasRawGC = true;
 						out.rawGC = gc;
+						out.rawMappedVpadButtons = sampledRawMappedVpad;
 						return out;
 					}
 				}
@@ -1580,6 +1589,7 @@ namespace Rollback
 					{
 						out.hasRawGC = true;
 						out.rawGC = gc;
+						out.rawMappedVpadButtons = sampledRawMappedVpad;
 						return out;
 					}
 				}
@@ -2603,12 +2613,15 @@ namespace Rollback
 		return true;
 	}
 
-	bool TryGetMappedHostGcPadAt(GameCube::Clock::time_point due, GameCube::PadStatus& outPad) noexcept
+	bool TryGetMappedHostGcPadAt(GameCube::Clock::time_point due, GameCube::PadStatus& outPad,
+	                             uint32_t* rawMappedVpadOut) noexcept
 	{
 		PadInput pad{};
 		if (!g_net.TryGetMappedPadAt(due, pad) || !pad.hasRawGC)
 			return false;
 		outPad = pad.rawGC;
+		if (rawMappedVpadOut)
+			*rawMappedVpadOut = pad.rawMappedVpadButtons;
 		return true;
 	}
 
@@ -2685,6 +2698,7 @@ namespace Rollback
 		g_simFrame = 0;
 		g_simFrameAtomic.store(0, std::memory_order_release);
 		g_lastMatchRamHashAtomic.store(0, std::memory_order_release);
+		ResetDelayedLocalMappedVpadHold();
 		coreIndex = g_baseHle.coreIndex;
 		g_virtualCycles.store(g_baseHle.virtualCycles, std::memory_order_relaxed);
 		g_nextVsyncCycle = g_baseHle.nextVsyncCycle;
@@ -2783,6 +2797,7 @@ namespace Rollback
 			}
 			EnsureMappedSamplerWired();
 			ResetNonGcPadMonotonicHistory();
+			ResetDelayedLocalMappedVpadHold();
 			if (!g_net.StartSession(ramHash0, thrHash0))
 			{
 				OnlinePlugin::OnRollbackMatchEnd();
@@ -2932,6 +2947,7 @@ namespace Rollback
 			g_net.LogSummary();
 		g_net.StopSession(preserveTransport);
 		ResetNonGcPadMonotonicHistory();
+		ResetDelayedLocalMappedVpadHold();
 		nsyshid::GameCubeAdapterDevice::StopAllHostRumble();
 		if (auto c = InputManager::instance().get_vpad_controller(0))
 			c->clear_rumble();
@@ -3612,6 +3628,7 @@ namespace Rollback
 				const uint64_t thrHash0 = coreinit::Rollback_HashThreads();
 				EnsureMappedSamplerWired();
 				ResetNonGcPadMonotonicHistory();
+				ResetDelayedLocalMappedVpadHold();
 				if (!g_net.StartSession(ramHash0, thrHash0))
 					return;
 				g_sessionRunning.store(true, std::memory_order_release);
