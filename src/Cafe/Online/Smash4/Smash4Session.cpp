@@ -6806,7 +6806,18 @@ namespace Smash4Online
 						smeta.localSlot = hasHandoverNow
 							? static_cast<uint8_t>(std::clamp(curHandover.localSlot, 0, 7))
 							: 0u;
-						smeta.listed = streamGamesEnabled;
+						bool isPrivateRoomNow = false;
+						if (inRoomNow)
+						{
+							const auto rsnap = BrawlOnlineCore::GetRoomSnapshot();
+							if (rsnap.inRoom && !rsnap.code.empty())
+								smeta.roomCode = rsnap.code;
+							isPrivateRoomNow = ForGloryOnline::CoreBackend::IsPrivateRoomForSpectate(true, rsnap);
+						}
+						const auto spectatePrivacy = ForGloryOnline::CoreBackend::ComputeSpectatePrivacyFlags(
+							streamGamesEnabled, inRoomNow, isPrivateRoomNow);
+						smeta.listed = spectatePrivacy.listed;
+						smeta.roomWatchEnabled = spectatePrivacy.roomWatchEnabled;
 						if (inRoomNow)
 							smeta.mode = "room";
 						else if (inTwosNow || curSetup.teamBattle)
@@ -6826,12 +6837,6 @@ namespace Smash4Online
 							smeta.modKey = ForGloryOnline::CoreBackend::GetActiveModName();
 						if (const char* envMl = std::getenv("FORGLORY_MOD_LABEL"); envMl && envMl[0])
 							smeta.modLabel = envMl;
-						if (inRoomNow)
-						{
-							const auto rsnap = BrawlOnlineCore::GetRoomSnapshot();
-							if (rsnap.inRoom && !rsnap.code.empty())
-								smeta.roomCode = rsnap.code;
-						}
 						smeta.bestOf = roomBestOfNow;
 						smeta.score = setScoreNow;
 						{

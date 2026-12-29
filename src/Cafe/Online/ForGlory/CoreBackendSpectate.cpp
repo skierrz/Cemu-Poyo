@@ -441,6 +441,7 @@ namespace ForGloryOnline::CoreBackend
 			scoreArr.emplace_back(static_cast<double>(meta.score[1]));
 			o["score"] = picojson::value(std::move(scoreArr));
 			o["listed"] = picojson::value(meta.listed);
+			o["roomWatchEnabled"] = picojson::value(meta.roomWatchEnabled);
 
 			picojson::array parr;
 			for (const auto& p : players)
@@ -931,9 +932,12 @@ namespace ForGloryOnline::CoreBackend
 			g_spectateBaseUrl = canUseHttpIngest ? baseUrl : std::string{};
 			g_spectatePostHeaders = canUseHttpIngest ? BuildSpectateAuthHeadersLocked(/*isPost=*/true) : std::vector<std::pair<std::string, std::string>>{};
 
-			// Fail-closed: start uploader BEFORE dispatching POST /v1/live/offer when listed == true
-			// so fast/synchronous offer replies are never dropped or overwritten back to kNone!
-			const bool wantUpload = meta.listed && (canUseHttpIngest || static_cast<bool>(sinkCopy) || g_spectateUploadEnabled);
+			// Fail-closed: start uploader BEFORE dispatching POST /v1/live/offer whenever either
+			// public listing (`listed`) or in-room watching (`roomWatchEnabled`) is enabled so
+			// fast/synchronous offer replies are never dropped or overwritten back to kNone, and
+			// private rooms (listed=false, roomWatchEnabled=true) still upload chunks cleanly!
+			const bool wantLiveStream = meta.listed || meta.roomWatchEnabled;
+			const bool wantUpload = wantLiveStream && (canUseHttpIngest || static_cast<bool>(sinkCopy) || g_spectateUploadEnabled);
 			if (wantUpload)
 			{
 				smash4_online::MatchSetupPacket setup{};
@@ -1162,10 +1166,11 @@ namespace ForGloryOnline::CoreBackend
 					meta.modLabel,
 					effectiveRoomCode,
 					offerPlayers);
-				const bool listedNow = meta.listed;
-				// Only listed=true offers participate in live streaming; listed=false opt-out
-				// offers record explicit_opt_out on mm and must never emit spurious /stop calls.
-				g_spectateOfferSent = listedNow;
+				const bool parseRoleNow = wantLiveStream;
+				// Both public listed streams and private roomWatchEnabled streams participate in
+				// live streaming (role replies + clean /stop); full opt-out offers
+				// (listed=false && roomWatchEnabled=false) only record explicit opt-out on mm.
+				g_spectateOfferSent = parseRoleNow;
 				const bool deferOfferBehindDrain = !switchingStreams &&
 					(HasPendingSpectateDrainItems() ||
 					 g_spectateActiveHttpToken.load(std::memory_order_acquire) != 0ull);
@@ -1181,7 +1186,7 @@ namespace ForGloryOnline::CoreBackend
 					offerItem.headers = g_spectatePostHeaders;
 					offerItem.wireByteLen = 0u;
 					offerItem.timeoutMs = kSpectateChunkHttpTimeoutMs;
-					offerItem.parseRoleReply = listedNow;
+					offerItem.parseRoleReply = parseRoleNow;
 					EnqueueSpectateDrainItem(std::move(offerItem));
 					PumpSpectateDrainQueue();
 				}
@@ -1192,8 +1197,8 @@ namespace ForGloryOnline::CoreBackend
 						offerUrl,
 						offerBody,
 						g_spectatePostHeaders,
-						[gen, listedNow](smash4_online::HttpPostResponse resp) {
-							HandleSpectateRoleReplyHttp(gen, listedNow, std::move(resp));
+						[gen, parseRoleNow](smash4_online::HttpPostResponse resp) {
+							HandleSpectateRoleReplyHttp(gen, parseRoleNow, std::move(resp));
 						});
 				}
 			}

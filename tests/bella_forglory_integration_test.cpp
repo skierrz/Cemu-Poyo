@@ -13,6 +13,7 @@ namespace fs = std::filesystem;
 
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+#include "Cafe/Online/ForGlory/CoreBackendSpectate.h"
 #include "Cafe/Online/ForGlory/DesyncReportWriter.h"
 #include "Cafe/Online/ForGlory/ForGloryChatClient.h"
 #include "Cafe/Online/ForGlory/ForGloryChatText.h"
@@ -17861,6 +17862,241 @@ namespace
 
 		std::printf("  [PASS] Suite 76: Phase A1 Host Sit-Out, 8P Capacity, Host Controls, RoomWatch Latches & Status Line\n");
 	}
+
+	// 77. P0 #2: Private Room Watch privacy (listed=false, roomWatchEnabled=true) + decoupled chunk upload.
+	void TestV0328PrivateRoomWatchDecoupledUploadAndPrivacy()
+	{
+		using namespace ForGloryOnline::CoreBackend;
+
+		// 1. Privacy flag matrix across Public, Private, Invite-Only, Friends-Only, and non-room matches.
+		{
+			BrawlOnlineCore::RoomSnapshot pubRoom{};
+			pubRoom.inRoom = true;
+			pubRoom.isPublic = true;
+			pubRoom.inviteOnly = false;
+			pubRoom.visibility = BrawlOnlineCore::RoomVisibility::Public;
+			BFG_CHECK(!IsPrivateRoomForSpectate(true, pubRoom));
+			const auto pubOn = ComputeSpectatePrivacyFlags(/*streamGamesEnabled=*/true, /*inRoom=*/true, /*roomIsPrivate=*/false);
+			BFG_CHECK(pubOn.listed && pubOn.roomWatchEnabled);
+			const auto pubOff = ComputeSpectatePrivacyFlags(/*streamGamesEnabled=*/false, /*inRoom=*/true, /*roomIsPrivate=*/false);
+			BFG_CHECK(!pubOff.listed && !pubOff.roomWatchEnabled);
+
+			BrawlOnlineCore::RoomSnapshot privRoom{};
+			privRoom.inRoom = true;
+			privRoom.isPublic = false;
+			privRoom.inviteOnly = false;
+			privRoom.visibility = BrawlOnlineCore::RoomVisibility::Private;
+			BFG_CHECK(IsPrivateRoomForSpectate(true, privRoom));
+
+			BrawlOnlineCore::RoomSnapshot inviteRoom{};
+			inviteRoom.inRoom = true;
+			inviteRoom.isPublic = false;
+			inviteRoom.inviteOnly = true;
+			inviteRoom.visibility = BrawlOnlineCore::RoomVisibility::Invite;
+			BFG_CHECK(IsPrivateRoomForSpectate(true, inviteRoom));
+
+			// Even if isPublic were stale=true, inviteOnly=true MUST fail closed as private.
+			BrawlOnlineCore::RoomSnapshot staleInvite = pubRoom;
+			staleInvite.inviteOnly = true;
+			BFG_CHECK(IsPrivateRoomForSpectate(true, staleInvite));
+
+			BrawlOnlineCore::RoomSnapshot friendsRoom{};
+			friendsRoom.inRoom = true;
+			friendsRoom.isPublic = false;
+			friendsRoom.friendsOnly = true;
+			friendsRoom.visibility = BrawlOnlineCore::RoomVisibility::Friends;
+			BFG_CHECK(IsPrivateRoomForSpectate(true, friendsRoom));
+
+			const auto privOn = ComputeSpectatePrivacyFlags(/*streamGamesEnabled=*/true, /*inRoom=*/true, /*roomIsPrivate=*/true);
+			BFG_CHECK(!privOn.listed && privOn.roomWatchEnabled);
+			const auto privOff = ComputeSpectatePrivacyFlags(/*streamGamesEnabled=*/false, /*inRoom=*/true, /*roomIsPrivate=*/true);
+			BFG_CHECK(!privOff.listed && !privOff.roomWatchEnabled);
+
+			const auto rankedOn = ComputeSpectatePrivacyFlags(/*streamGamesEnabled=*/true, /*inRoom=*/false, /*roomIsPrivate=*/false);
+			BFG_CHECK(rankedOn.listed && !rankedOn.roomWatchEnabled);
+		}
+
+		// 2. End-to-end CoreBackendSpectate upload with listed=false, roomWatchEnabled=true:
+		//    must emit {"listed":false,"roomWatchEnabled":true}, parse Primary role reply,
+		//    upload confirmed frame chunks cleanly, and emit /stop on match end!
+		{
+			struct CapturedCall
+			{
+				std::string method;
+				std::string url;
+				std::string body;
+			};
+			std::mutex capMtx;
+			std::vector<CapturedCall> calls;
+			struct PendingReply
+			{
+				std::function<void(smash4_online::HttpPostResponse)> cb;
+				smash4_online::HttpPostResponse resp;
+			};
+			std::vector<PendingReply> replies;
+			auto drainReplies = [&]() {
+				for (;;)
+				{
+					std::vector<PendingReply> batch;
+					{
+						std::lock_guard lk(capMtx);
+						batch.swap(replies);
+					}
+					if (batch.empty())
+						break;
+					for (auto& r : batch)
+					{
+						if (r.cb)
+							r.cb(std::move(r.resp));
+					}
+				}
+			};
+
+			const fs::path tmpDir = fs::temp_directory_path() / "cemu_bfg_priv_room_watch_test";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+			{
+				std::ofstream uout(tmpDir / "user.json", std::ios::binary | std::ios::trunc);
+				uout << R"({"uid":"uid-priv-0","playKey":"pk-priv-secret","connectCode":"PRIV#1","displayName":"PrivP1","accountsUrl":"http://127.0.0.1:18080"})";
+			}
+
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43113u, "http://127.0.0.1:18080");
+			ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(
+				[&](const std::string& method,
+				    const std::string& url,
+				    const std::string& body,
+				    const std::vector<std::pair<std::string, std::string>>&,
+				    std::function<void(smash4_online::HttpPostResponse)> cb) {
+					std::lock_guard lk(capMtx);
+					calls.push_back({ method, url, body });
+					if (url.find("/v1/live/offer") != std::string::npos)
+						replies.push_back({ cb, { true, 200, R"({"role":"primary","fromFrame":0,"rateBps":24576})", {} } });
+					else if (url.find("/chunk") != std::string::npos)
+						replies.push_back({ cb, { true, 200, R"({"accepted":true})", {} } });
+					else
+						replies.push_back({ cb, { true, 200, R"({"ok":true})", {} } });
+				});
+
+			smash4_online::MatchSetupPacket setup{};
+			setup.mode = smash4_online::kMatchModeRoom;
+			setup.session_seed = 0x13572468AABBCCDDULL;
+			setup.match_index = 1u;
+			setup.match_seed = smash4_online::derive_match_seed_v1(setup.session_seed, setup.match_index);
+			setup.stage_id = 1u;
+			setup.stock_count = 2u;
+			setup.time_seconds = 360u;
+			setup.active_player_mask = 0x03u;
+			setup.players.resize(2u);
+			setup.players[0].slot = 0u;
+			setup.players[0].fighter_id = 4u;
+			setup.players[1].slot = 1u;
+			setup.players[1].fighter_id = 5u;
+
+			SpectateMatchMeta meta{};
+			meta.matchId = "r-PRIV8P-901-13572468aabbccdd";
+			meta.gameNumber = 1u;
+			meta.localSlot = 0u;
+			meta.listed = false;
+			meta.roomWatchEnabled = true;
+			meta.mode = "room";
+			meta.region = "us-east";
+			meta.modKey = "vanilla";
+			meta.manifestSha256Hex = std::string(64u, '4');
+			meta.roomCode = "PRIV8P";
+			meta.setupOpt = &setup;
+			for (uint8_t s = 0u; s < 2u; ++s)
+			{
+				SpectateOfferPlayerMeta p{};
+				p.slot = s;
+				p.uid = "uid-priv-" + std::to_string(s);
+				p.displayName = "PrivP" + std::to_string(s + 1u);
+				p.fighterId = static_cast<uint16_t>(4u + s);
+				meta.players.push_back(std::move(p));
+			}
+
+			ForGloryOnline::CoreBackend::SpectateBeginMatch(meta);
+			drainReplies();
+
+			std::array<wiiunet::smash4::Smash4Pad, wiiunet::kMaxPlayers> pads{};
+			for (int32_t f = 0; f < 45; ++f)
+			{
+				pads[0].sx = static_cast<int8_t>(f);
+				BFG_CHECK(ForGloryOnline::CoreBackend::SpectatePushConfirmedFrame(f, 0x03u, pads, 2u, 0x9000u + static_cast<uint32_t>(f)));
+			}
+			ForGloryOnline::CoreBackend::SpectatePumpOnce(1'000'000ull);
+			drainReplies();
+			ForGloryOnline::CoreBackend::SpectatePumpOnce(2'000'000ull);
+			drainReplies();
+			ForGloryOnline::CoreBackend::SpectateEndGame();
+			drainReplies();
+			ForGloryOnline::CoreBackend::NotifyMatchSessionEnded();
+			drainReplies();
+
+			bool sawOffer = false;
+			bool sawChunk = false;
+			bool sawStop = false;
+			{
+				std::lock_guard lk(capMtx);
+				for (const auto& c : calls)
+				{
+					if (c.url.find("/v1/live/offer") != std::string::npos)
+					{
+						sawOffer = true;
+						picojson::value v;
+						BFG_CHECK(picojson::parse(v, c.body).empty() && v.is<picojson::object>());
+						const auto& o = v.get<picojson::object>();
+						BFG_CHECK(o.at("listed").get<bool>() == false);
+						BFG_CHECK(o.at("roomWatchEnabled").get<bool>() == true);
+						BFG_CHECK(o.at("roomCode").get<std::string>() == "PRIV8P");
+					}
+					else if (c.url.find("/chunk") != std::string::npos)
+					{
+						sawChunk = true;
+					}
+					else if (c.url.find("/stop") != std::string::npos)
+					{
+						sawStop = true;
+					}
+				}
+			}
+			BFG_CHECK(sawOffer);
+			BFG_CHECK(sawChunk);
+			BFG_CHECK(sawStop);
+
+			// 3. Full opt-out (listed=false && roomWatchEnabled=false) still announces opt-out /offer
+			//    but uploads ZERO chunks and sends ZERO /stop calls!
+			calls.clear();
+			meta.roomWatchEnabled = false;
+			ForGloryOnline::CoreBackend::SpectateBeginMatch(meta);
+			drainReplies();
+			BFG_CHECK(!ForGloryOnline::CoreBackend::SpectatePushConfirmedFrame(0, 0x03u, pads, 2u, 0x1u));
+			ForGloryOnline::CoreBackend::SpectatePumpOnce(3'000'000ull);
+			drainReplies();
+			ForGloryOnline::CoreBackend::SpectateEndGame();
+			drainReplies();
+			ForGloryOnline::CoreBackend::NotifyMatchSessionEnded();
+			drainReplies();
+			{
+				std::lock_guard lk(capMtx);
+				BFG_CHECK(calls.size() == 1u);
+				BFG_CHECK(calls[0].url.find("/v1/live/offer") != std::string::npos);
+				picojson::value v;
+				BFG_CHECK(picojson::parse(v, calls[0].body).empty() && v.is<picojson::object>());
+				const auto& o = v.get<picojson::object>();
+				BFG_CHECK(o.at("listed").get<bool>() == false);
+				BFG_CHECK(o.at("roomWatchEnabled").get<bool>() == false);
+			}
+
+			ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(nullptr);
+			ForGloryOnline::CoreBackend::Shutdown();
+			ForGloryOnline::CoreBackend::SetActive(false);
+			fs::remove_all(tmpDir, ec);
+		}
+
+		std::printf("  [PASS] Suite 77: Private Room Watch Privacy (listed=false, roomWatchEnabled=true) & Decoupled Upload\n");
+	}
 } // namespace
 
 int main()
@@ -18092,10 +18328,13 @@ int main()
 		std::printf("[75/76] TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile...\n");
 		std::fflush(stdout);
 		TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile();
-		std::printf("[76/76] TestV0328PhaseA1HostSitOut8pCapacityAndRoomWatchLatches...\n");
+		std::printf("[76/77] TestV0328PhaseA1HostSitOut8pCapacityAndRoomWatchLatches...\n");
 		std::fflush(stdout);
 		TestV0328PhaseA1HostSitOut8pCapacityAndRoomWatchLatches();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 76 SUITES PASSED\n");
+		std::printf("[77/77] TestV0328PrivateRoomWatchDecoupledUploadAndPrivacy...\n");
+		std::fflush(stdout);
+		TestV0328PrivateRoomWatchDecoupledUploadAndPrivacy();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 77 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)
