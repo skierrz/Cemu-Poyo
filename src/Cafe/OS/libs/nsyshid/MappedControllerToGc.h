@@ -250,41 +250,19 @@ namespace nsyshid
 	}
 #endif
 
-	// Inspects loaded Cemu EmulatedController slots for an explicit non-default <api>GameCube</api>
-	// <axis><range> or <rotation><range> override matching (adapterIndex, port). Untouched stock
-	// Cemu defaults (1.20f / 1.25f) and non-GameCube APIs are ignored so OEM/PhobGCC stays 1.00f.
-	inline bool ResolveConfiguredGcPortStickRangeScales(const std::array<EmulatedControllerPtr, 8>& slots,
-	                                                    uint32_t adapterIndex,
-	                                                    uint32_t port,
+	// Native WUP-028 physical GameCube controllers must remain bit-exact 1.000x passthrough
+	// (`nn_hpad.rpl` verified 0/65,536 mismatch). Never silently bridge legacy Cemu
+	// `controller*.xml` `<api>GameCube</api>` `<range>` values into native WUP-028 sticks,
+	// because Cemu's 1.20f/1.25f GC defaults caused `<range>1.0</range>` ("100%") to shrink
+	// native GCC sticks by -16.7% / -20% and legacy range hacks to overshoot calibrated notches.
+	inline bool ResolveConfiguredGcPortStickRangeScales(const std::array<EmulatedControllerPtr, 8>& /*slots*/,
+	                                                    uint32_t /*adapterIndex*/,
+	                                                    uint32_t /*port*/,
 	                                                    float& outMainScale,
 	                                                    float& outCStickScale) noexcept
 	{
 		outMainScale = kDefaultPhysicalStickRangeScale;
 		outCStickScale = kDefaultPhysicalStickRangeScale;
-		for (const auto& ctrl : slots)
-		{
-			if (!ctrl)
-				continue;
-			for (const auto& dev : ctrl->get_controllers())
-			{
-				if (!dev || dev->api() != InputAPI::GameCube)
-					continue;
-				if (!MatchesGcAdapterPortUuid(dev->uuid(), adapterIndex, port))
-					continue;
-				const auto settings = dev->get_settings();
-				const float mainScale = BridgeConfiguredGcRangeToPhysicalScale(
-					settings.axis.range, kCemuDefaultGcAxisRange);
-				const float cStickScale = BridgeConfiguredGcRangeToPhysicalScale(
-					settings.rotation.range, kCemuDefaultGcRotationRange);
-				if (std::fabs(mainScale - kDefaultPhysicalStickRangeScale) >= 1e-4f ||
-				    std::fabs(cStickScale - kDefaultPhysicalStickRangeScale) >= 1e-4f)
-				{
-					outMainScale = mainScale;
-					outCStickScale = cStickScale;
-					return true;
-				}
-			}
-		}
 		return false;
 	}
 

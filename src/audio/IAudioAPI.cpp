@@ -144,6 +144,11 @@ AudioAPIPtr IAudioAPI::CreateDeviceFromConfig(AudioType type, sint32 rate, sint3
 				device_description = std::make_shared<CubebAPI::CubebDeviceDescription>(nullptr, "default", L"Default Device");
 			}
 #endif
+			else if (!devices.empty())
+			{
+				cemuLog_log(LogType::Force, "audio: configured output device unavailable for audio_api={}; falling back to first available device", static_cast<int>(audio_api));
+				device_description = devices.front();
+			}
 		}
 	}
 	if (!device_description)

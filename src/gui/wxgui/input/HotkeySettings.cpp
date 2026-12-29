@@ -202,9 +202,11 @@ void HotkeySettings::Init(MainWindow* mainWindowFrame)
 			 ActiveSettings::SetTimerShiftFactor((ActiveSettings::GetTimerShiftFactor() < 3) ? 3 : 1);
 		 }},
 		{&s_cfgHotkeys.exitApplication, [](void) {
-			auto closeEvent = new wxCloseEvent{wxEVT_CLOSE_WINDOW, s_mainWindow->GetId()};
-			closeEvent->SetCanVeto(false);
-			wxQueueEvent(s_mainWindow, closeEvent);
+			 if (OnlinePlugin::IsOnlineSessionActive() || Rollback::IsNetConnected())
+				 return;
+			 auto closeEvent = new wxCloseEvent{wxEVT_CLOSE_WINDOW, s_mainWindow->GetId()};
+			 closeEvent->SetCanVeto(false);
+			 wxQueueEvent(s_mainWindow, closeEvent);
 		 }},
 #ifdef CEMU_DEBUG_ASSERT
 		{&s_cfgHotkeys.endEmulation, [](void) {

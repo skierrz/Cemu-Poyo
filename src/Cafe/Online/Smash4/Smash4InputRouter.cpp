@@ -40,10 +40,12 @@ namespace Smash4Online::Detail
 		DualBoundGcPadDecision EvaluateEmulatedChannelDualBoundGcPolicy(
 			const EmulatedController* ec, const char* kindTag, int channel) noexcept
 		{
+			const bool mapControllers = GetConfig().emulated_usb_devices.gamecube_adapter_map_controllers.GetValue();
+			const uint8_t connPhysMask = GetLiveConnectedPhysicalGcPortMask();
+			EmulatedController::SetSuppressedGameCubePortMask(mapControllers ? 0u : connPhysMask);
 			if (!ec)
 				return {};
 			uint8_t gcPortMask = 0u;
-			bool hasNonGc = false;
 			for (const auto& ctrl : ec->get_controllers())
 			{
 				if (!ctrl)
@@ -54,23 +56,21 @@ namespace Smash4Online::Detail
 					if (TryParseGameCubeControllerUuid(ctrl->uuid(), gport) && gport < 8u)
 						gcPortMask |= static_cast<uint8_t>(1u << gport);
 				}
-				else
-				{
-					hasNonGc = true;
-				}
 			}
 			if (gcPortMask == 0u)
 				return {};
-			const bool mapControllers = GetConfig().emulated_usb_devices.gamecube_adapter_map_controllers.GetValue();
-			const uint8_t connPhysMask = GetLiveConnectedPhysicalGcPortMask();
+			// Only treat a slot as hybrid if a non-GC controller actually has configured mappings
+			// (ignores maps=0 ghost Keyboard/XInput blocks that otherwise masked pure-GC slots).
+			const bool hasNonGc = ec->has_mapped_non_gc_controller();
 			const uint8_t activePhysMask = g_activePhysicalGcInputMask.load(std::memory_order_acquire);
 			const DualBoundGcPadDecision d = EvaluateDualBoundGameCubeEmulatedPadPolicy(
 				mapControllers, connPhysMask, activePhysMask, gcPortMask, hasNonGc);
-			if (d.suppressInput && !g_loggedDualBoundGcSuppress.exchange(true, std::memory_order_acq_rel))
+			if ((d.suppressInput || d.suppressGcDeviceReads) &&
+			    !g_loggedDualBoundGcSuppress.exchange(true, std::memory_order_acq_rel))
 			{
 				cemuLog_log(LogType::Force,
-					"[Smash4Input] Suppressing duplicate <api>GameCube</api> {} ch={} (gcMask=0x{:02x}) while physical WUP-028 (mask=0x{:02x}) is active with GameCubeAdapterMapControllers=false",
-					kindTag, channel, static_cast<unsigned>(gcPortMask), static_cast<unsigned>(connPhysMask));
+					"[Smash4Input] Suppressing duplicate <api>GameCube</api> {} ch={} (gcMask=0x{:02x}, hybrid={}) while physical WUP-028 (mask=0x{:02x}) is active with GameCubeAdapterMapControllers=false",
+					kindTag, channel, static_cast<unsigned>(gcPortMask), hasNonGc ? 1 : 0, static_cast<unsigned>(connPhysMask));
 			}
 			return d;
 		}
@@ -2665,10 +2665,13 @@ namespace Smash4Online
 			if (globalPort >= 8u)
 				return;
 			const uint8_t bit = static_cast<uint8_t>(1u << globalPort);
+			uint8_t nextConnMask = 0u;
 			if (connected)
-				g_connectedPhysicalGcPortMask.fetch_or(bit, std::memory_order_acq_rel);
+				nextConnMask = static_cast<uint8_t>(g_connectedPhysicalGcPortMask.fetch_or(bit, std::memory_order_acq_rel) | bit);
 			else
-				g_connectedPhysicalGcPortMask.fetch_and(static_cast<uint8_t>(~bit), std::memory_order_acq_rel);
+				nextConnMask = static_cast<uint8_t>(g_connectedPhysicalGcPortMask.fetch_and(static_cast<uint8_t>(~bit), std::memory_order_acq_rel) & static_cast<uint8_t>(~bit));
+			const bool mapControllers = GetConfig().emulated_usb_devices.gamecube_adapter_map_controllers.GetValue();
+			EmulatedController::SetSuppressedGameCubePortMask(mapControllers ? 0u : nextConnMask);
 			if (activeNow)
 				g_activePhysicalGcInputMask.fetch_or(bit, std::memory_order_acq_rel);
 			else

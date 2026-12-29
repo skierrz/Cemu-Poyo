@@ -108,7 +108,7 @@ glm::vec2 ProController::get_axis() const
 	glm::vec2 result;
 	result.x = (left > right) ? -left : right;
 	result.y = (up > down) ? up : -down;
-	return result;
+	return length(result) > 1.0f ? normalize(result) : result;
 }
 
 glm::vec2 ProController::get_rotation() const
@@ -122,7 +122,7 @@ glm::vec2 ProController::get_rotation() const
 	glm::vec2 result;
 	result.x = (left > right) ? -left : right;
 	result.y = (up > down) ? up : -down;
-	return result;
+	return length(result) > 1.0f ? normalize(result) : result;
 }
 
 glm::vec2 ProController::get_trigger() const

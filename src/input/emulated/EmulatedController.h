@@ -102,6 +102,14 @@ public:
 
 	virtual bool set_default_mapping(const std::shared_ptr<ControllerBase>& controller) { return false; }
 
+	// Suppresses individual <api>GameCube</api> device reads/rumble inside emulated slots for
+	// overlapping physical WUP-028 ports when native passthrough is active, so hybrid slots
+	// (e.g. GameCube + XInput/Keyboard) can never double-fire GC inputs into VPAD/KPAD + HPAD
+	// while keeping sibling non-GC controllers functional.
+	static void SetSuppressedGameCubePortMask(uint8_t mask) noexcept;
+	static uint8_t GetSuppressedGameCubePortMask() noexcept;
+	bool has_mapped_non_gc_controller() const;
+
 protected:
 	size_t m_player_index;
 	std::string m_profile_name = "default";

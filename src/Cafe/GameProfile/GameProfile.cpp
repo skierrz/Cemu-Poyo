@@ -4,6 +4,7 @@
 #include "boost/nowide/convert.hpp"
 
 #include "config/ActiveSettings.h"
+#include "config/LaunchSettings.h"
 #include "Common/FileStream.h"
 #include "util/IniParser/IniParser.h"
 #include "util/helpers/StringHelpers.h"
@@ -172,10 +173,23 @@ void gameProfile_load()
 	g_current_game_profile->Load(CafeSystem::GetForegroundTitleId());
 
 	// apply some settings immediately
-	ppcThreadQuantum = g_current_game_profile->GetThreadQuantum();
+	if (LaunchSettings::IsForGloryEnabled() || LaunchSettings::HasBrawlOnlineRollbackMode())
+	{
+		if (g_current_game_profile->GetThreadQuantum() != GameProfile::kThreadQuantumDefault)
+		{
+			cemuLog_log(LogType::Force,
+				"Rollback/4Glory mode active: overriding non-default gameProfile threadQuantum {} -> {}",
+				g_current_game_profile->GetThreadQuantum(), GameProfile::kThreadQuantumDefault);
+		}
+		ppcThreadQuantum = GameProfile::kThreadQuantumDefault;
+	}
+	else
+	{
+		ppcThreadQuantum = g_current_game_profile->GetThreadQuantum();
 
-	if (ppcThreadQuantum != GameProfile::kThreadQuantumDefault)
-		cemuLog_log(LogType::Force, "Thread quantum set to {}", ppcThreadQuantum);
+		if (ppcThreadQuantum != GameProfile::kThreadQuantumDefault)
+			cemuLog_log(LogType::Force, "Thread quantum set to {}", ppcThreadQuantum);
+	}
 }
 
 bool GameProfile::Load(uint64_t title_id)

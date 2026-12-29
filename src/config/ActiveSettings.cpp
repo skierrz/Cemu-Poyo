@@ -66,6 +66,9 @@ bool ActiveSettings::DisplayDRCEnabled()
 
 CPUMode ActiveSettings::GetCPUMode()
 {
+	if (LaunchSettings::IsForGloryEnabled() || LaunchSettings::HasBrawlOnlineRollbackMode())
+		return CPUMode::SinglecoreRecompiler;
+
 	auto mode = g_current_game_profile->GetCPUMode().value_or(CPUMode::Auto);
 
 	if (mode == CPUMode::Auto)
@@ -108,11 +111,13 @@ bool ActiveSettings::WaitForGX2DrawDoneEnabled()
 
 GraphicAPI ActiveSettings::GetGraphicsAPI()
 {
-	const GraphicAPI api = g_current_game_profile->GetGraphicsAPI().value_or(GetConfig().graphic_api);
+	GraphicAPI api = g_current_game_profile->GetGraphicsAPI().value_or(GetConfig().graphic_api);
 	std::optional<GraphicAPI> fallbackAPI;
 #ifdef ENABLE_VULKAN
 	if (g_vulkan_available)
 	{
+		if (LaunchSettings::IsForGloryEnabled())
+			return kVulkan;
 		if (api == kVulkan)
 			return api;
 		fallbackAPI = kVulkan;

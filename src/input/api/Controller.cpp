@@ -37,7 +37,7 @@ ControllerState ControllerBase::update_state()
 		auto settings = get_settings();
 		apply_axis_setting(result.axis, m_default_state.axis, settings.axis);
 		apply_axis_setting(result.rotation, m_default_state.rotation, settings.rotation);
-		apply_axis_setting(result.trigger, m_default_state.trigger, settings.trigger);
+		apply_trigger_setting(result.trigger, m_default_state.trigger, settings.trigger);
 
 		apply_axis_button(result.buttons, result.axis, kAxisXP);
 		apply_axis_button(result.buttons, result.rotation, kRotationXP);
@@ -57,7 +57,9 @@ void ControllerBase::apply_axis_setting(glm::vec2& axis, const glm::vec2& defaul
                                         const AxisSetting& setting) const
 {
 	constexpr float kMaxValue = 1.0f + ControllerState::kMinAxisValue;
-	if (std::isfinite(setting.deadzone) && setting.deadzone >= 0.0f && setting.deadzone < 1.0f)
+	if (std::isfinite(axis.x) && std::isfinite(axis.y) &&
+	    std::isfinite(default_value.x) && std::isfinite(default_value.y) &&
+	    std::isfinite(setting.deadzone) && setting.deadzone >= 0.0f && setting.deadzone < 1.0f)
 	{
 		if (axis.x < default_value.x)
 			axis.x = (axis.x - default_value.x) / (kMaxValue + default_value.x);
@@ -99,6 +101,41 @@ void ControllerBase::apply_axis_setting(glm::vec2& axis, const glm::vec2& defaul
 	}
 
 	axis = {0, 0};
+}
+
+void ControllerBase::apply_trigger_setting(glm::vec2& trigger, const glm::vec2& default_value,
+                                           const AxisSetting& setting) const
+{
+	// Apply independent 1D per-axis deadzone and range scaling to left (x) and right (y) triggers.
+	// Treating (triggerL, triggerR) as a 2D radial vector allowed holding one trigger (e.g. ZR=1.0)
+	// to push vector length past the deadzone and completely defeat the other trigger's deadzone.
+	constexpr float kMaxValue = 1.0f + ControllerState::kMinAxisValue;
+	if (!std::isfinite(setting.deadzone) || setting.deadzone < 0.0f || setting.deadzone >= 1.0f)
+	{
+		trigger = {0, 0};
+		return;
+	}
+	const float denom = kMaxValue - setting.deadzone;
+	const float safeRange = (std::isfinite(setting.range) && setting.range > 0.0f) ? setting.range : 0.0f;
+
+	auto apply1D = [&](float v, float def) -> float {
+		if (!std::isfinite(v) || !std::isfinite(def) || denom <= 0.0f)
+			return 0.0f;
+		const float norm = (v < def)
+			? (v - def) / (kMaxValue + def)
+			: (v - def) / (kMaxValue - def);
+		const float absNorm = std::abs(norm);
+		if (absNorm < setting.deadzone)
+			return 0.0f;
+		float scaled = ((absNorm - setting.deadzone) / denom) * safeRange;
+		scaled = std::clamp(scaled, 0.0f, 1.0f);
+		if (scaled > 0.0f && scaled < ControllerState::kMinAxisValue)
+			scaled = ControllerState::kMinAxisValue;
+		return (norm < 0.0f) ? -scaled : scaled;
+	};
+
+	trigger.x = apply1D(trigger.x, default_value.x);
+	trigger.y = apply1D(trigger.y, default_value.y);
 }
 
 bool ControllerBase::operator==(const ControllerBase& c) const

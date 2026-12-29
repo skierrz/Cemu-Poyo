@@ -25,7 +25,11 @@ XInputController::XInputController(uint32 index)
 
 	m_index = index;
 
+#if defined(ENABLE_4GLORY_PLUGIN)
+	m_settings.axis.deadzone = m_settings.rotation.deadzone = m_settings.trigger.deadzone = 0.05f;
+#else
 	m_settings.axis.deadzone = m_settings.rotation.deadzone = m_settings.trigger.deadzone = 0.15f;
+#endif
 }
 
 bool XInputController::connect()

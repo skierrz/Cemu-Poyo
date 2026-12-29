@@ -18,6 +18,7 @@
 #include "input/api/GameCube/GameCubeControllerProvider.h"
 
 #include "config/ActiveSettings.h"
+#include "config/LaunchSettings.h"
 #include "input/ControllerFactory.h"
 #include <pugixml.hpp>
 #include "Cafe/GameProfile/GameProfile.h"
@@ -561,6 +562,8 @@ ControllerProviderPtr InputManager::get_api_provider(InputAPI::Type api, const C
 
 void InputManager::apply_game_profile()
 {
+	if (LaunchSettings::IsForGloryEnabled())
+		return;
 	const auto& profiles = g_current_game_profile->GetControllerProfile();
 	for (int i = 0; i < kMaxController; ++i)
 	{
