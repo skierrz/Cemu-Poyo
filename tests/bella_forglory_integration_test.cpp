@@ -17163,9 +17163,12 @@ namespace
 				BFG_CHECK(L.badgeLockedRect.Width() < L.badgeRect.Width());
 				BFG_CHECK(L.badgeLockedRect.x0 == L.badgeRect.x0 && L.badgeLockedRect.y0 == L.badgeRect.y0);
 
-				// Open picker strictly clamped inside player's portrait frame (below top badge/P1, above Tag bar).
-				BFG_CHECK(L.pickerRect.x0 > L.cardRect.x0);
-				BFG_CHECK(L.pickerRect.x1 < L.cardRect.x1);
+				// Open picker strictly and symmetrically inset inside player's card interior (zero right-edge
+				// overhang past retail black card outline), below top badge/P1, above Tag bar.
+				BFG_CHECK(L.cardRect.Width() <= 0.222f * vc.gw);
+				BFG_CHECK(L.pickerRect.x0 >= L.cardRect.x0 + 7.5f * sc);
+				BFG_CHECK(L.pickerRect.x1 <= L.cardRect.x1 - 7.5f * sc);
+				BFG_CHECK(std::fabs((L.pickerRect.x0 - L.cardRect.x0) - (L.cardRect.x1 - L.pickerRect.x1)) < 0.01f);
 				BFG_CHECK(L.pickerRect.y0 > L.badgeRect.y1);
 				BFG_CHECK(L.pickerRect.y0 >= vc.gy + 0.635f * vc.gh); // clears top-right P1 badge
 				BFG_CHECK(L.pickerRect.y1 < L.portraitRect.y1);       // clears bottom Tag bar divider
@@ -17237,26 +17240,33 @@ namespace
 					const auto tf = ComputeCssNativeTeamFlagRect(inRoom, slot, vc.gx, vc.gy, vc.gw, vc.gh, sc);
 					const auto L = ComputeCssMiiSpecialsLayout(inRoom, slot, vc.gx, vc.gy, vc.gw, vc.gh, sc, true);
 
-					// Idle & locked badges sit strictly below native team ribbon with clean gap and inside portrait.
+					// Idle, locked, AND open badges share ONE fixed top-center anchor between native team
+					// ribbon and top-right P1..P4 above the Mii's eyes/face (zero teleport on open/close).
 					BFG_CHECK(!L.badgeRect.Overlaps(tf));
 					BFG_CHECK(!L.badgeLockedRect.Overlaps(tf));
-					BFG_CHECK(L.badgeRect.y0 >= tf.y1 + 6.0f * sc);
-					BFG_CHECK(L.badgeRect.x0 > L.cardRect.x0 && L.badgeRect.x1 < L.cardRect.x0 + L.cardRect.Width() * 0.34f);
-					BFG_CHECK(L.badgeRect.y1 < vc.gy + 0.715f * vc.gh); // strictly above fighter shoulder/nameplate
+					BFG_CHECK(L.badgeRect.x0 >= tf.x1 + 8.0f * sc);
+					BFG_CHECK(L.badgeRect.x1 < L.cardRect.x0 + L.cardRect.Width() * 0.67f);
+					BFG_CHECK(L.badgeRect.y0 > L.portraitRect.y0);
+					BFG_CHECK(L.badgeRect.y1 < vc.gy + 0.645f * vc.gh); // strictly above Mii eyes/face
 					BFG_CHECK(L.badgeLockedRect.Width() < L.badgeRect.Width());
+					BFG_CHECK(L.badgeLockedRect.y0 == L.badgeRect.y0 && L.badgeLockedRect.y1 == L.badgeRect.y1);
+					BFG_CHECK(std::fabs(((L.badgeLockedRect.x0 + L.badgeLockedRect.x1) * 0.5f) -
+					                    ((L.badgeRect.x0 + L.badgeRect.x1) * 0.5f)) < 0.01f);
 
-					// Open header badge sits cleanly centered between native team ribbon and top-right P1, above pickerRect.
-					BFG_CHECK(!L.openBadgeRect.Overlaps(tf));
-					BFG_CHECK(L.openBadgeRect.x0 > tf.x1);
-					BFG_CHECK(L.openBadgeRect.x1 < L.cardRect.x0 + L.cardRect.Width() * 0.67f);
+					// Open header badge has identical geometry to idle badgeRect (zero jump on toggle).
+					BFG_CHECK(L.openBadgeRect.x0 == L.badgeRect.x0 && L.openBadgeRect.y0 == L.badgeRect.y0);
+					BFG_CHECK(L.openBadgeRect.x1 == L.badgeRect.x1 && L.openBadgeRect.y1 == L.badgeRect.y1);
 					BFG_CHECK(!L.openBadgeRect.Overlaps(L.pickerRect));
 					BFG_CHECK(L.openBadgeRect.y1 < L.pickerRect.y0);
 
-					// Open 4-row picker sits strictly below native team ribbon, strictly above Tag bar, rows >= 28*sc.
+					// Open 4-row picker sits symmetrically inset inside card interior with a clean vertical gap
+					// below the native team ribbon tail, strictly above Tag bar, rows >= 28*sc.
 					BFG_CHECK(!L.pickerRect.Overlaps(tf));
-					BFG_CHECK(L.pickerRect.y0 > tf.y1);
+					BFG_CHECK(L.pickerRect.y0 >= tf.y1 + 8.0f * sc);
 					BFG_CHECK(L.pickerRect.y1 < L.portraitRect.y1);
-					BFG_CHECK(L.pickerRect.x0 > L.cardRect.x0 && L.pickerRect.x1 < L.cardRect.x1);
+					BFG_CHECK(L.pickerRect.x0 >= L.cardRect.x0 + 7.5f * sc);
+					BFG_CHECK(L.pickerRect.x1 <= L.cardRect.x1 - 7.5f * sc);
+					BFG_CHECK(std::fabs((L.pickerRect.x0 - L.cardRect.x0) - (L.cardRect.x1 - L.pickerRect.x1)) < 0.01f);
 					float prevY1 = L.pickerRect.y0;
 					for (size_t r = 0u; r < 4u; ++r)
 					{

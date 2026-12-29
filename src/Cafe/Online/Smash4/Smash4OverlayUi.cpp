@@ -2220,9 +2220,14 @@ namespace
 		const float dirCx = std::round(x0 + 6.8f * sc);
 		const float rowCy = std::round(cy);
 
-		auto drawOutlinedTri = [&](const ImVec2& a, const ImVec2& b, const ImVec2& c) {
+		auto drawOutlinedTri = [&](ImVec2 a, ImVec2 b, ImVec2 c) {
+			// ImGui AddTriangleFilled requires clockwise winding in screen space (y-down) so
+			// anti-aliased fringes extrude cleanly outward rather than inverting into edge bars.
+			const float cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+			if (cross < 0.0f)
+				std::swap(b, c);
+			dl->AddTriangle(a, b, c, inkCol, std::max(1.8f, 2.2f * sc));
 			dl->AddTriangleFilled(a, b, c, pipCol);
-			dl->AddTriangle(a, b, c, inkCol, std::max(1.0f, 1.2f * sc));
 		};
 
 		if (specialSlot == 0u)
@@ -2282,6 +2287,40 @@ namespace
 		AddShadowText(dl, folkFont, bSz, ImVec2(bx, by), IM_COL32(255, 255, 255, 255), "B", nullptr, 220);
 	}
 
+	// Fixed tabular cell width and ink-centered drawing for 4-digit Mii specials codes
+	// (e.g. "3133", "2122", "1111") so narrow glyphs like '1' keep visually even spacing.
+	float CalcTabularSpecialsCodeCellWidth(ImFont* font, float fontSz)
+	{
+		const float w1 = font->CalcTextSizeA(fontSz, FLT_MAX, 0.0f, "1").x;
+		const float w2 = font->CalcTextSizeA(fontSz, FLT_MAX, 0.0f, "2").x;
+		const float w3 = font->CalcTextSizeA(fontSz, FLT_MAX, 0.0f, "3").x;
+		return std::round(std::max({ w1, w2, w3 }));
+	}
+
+	float CalcGlyphInkCenterOffset(ImFont* font, float fontSz, char ch)
+	{
+		char buf[2] = { ch, '\0' };
+		const float scale = fontSz / std::max(1.0f, font->FontSize);
+		if (const ImFontGlyph* g = font->FindGlyphNoFallback(static_cast<ImWchar>(static_cast<unsigned char>(ch))))
+		{
+			if (g->X1 > g->X0)
+				return 0.5f * (g->X0 + g->X1) * scale;
+		}
+		return font->CalcTextSizeA(fontSz, FLT_MAX, 0.0f, buf).x * 0.5f;
+	}
+
+	void DrawTabularSpecialsCode(ImDrawList* dl, ImFont* font, float fontSz,
+	                             float x0, float y0, float cellW, ImU32 col, const char code[5])
+	{
+		for (int i = 0; i < 4; ++i)
+		{
+			char buf[2] = { code[i], '\0' };
+			const float cellCenterX = x0 + (static_cast<float>(i) + 0.5f) * cellW;
+			const float drawX = std::round(cellCenterX - CalcGlyphInkCenterOffset(font, fontSz, code[i]));
+			dl->AddText(font, fontSz, ImVec2(drawX, y0), col, buf, buf + 1);
+		}
+	}
+
 	// Live CSS Mii Fighter Specials (1111..3333) native card-bound UI:
 	// - Idle (Closed): ONE compact native-styled Smash 4 [Wrench 2122] badge tucked cleanly into
 	//   the top-left corner of the player's CSS card (100% clear of face/chest/arm cannon, P1 +
@@ -2329,8 +2368,8 @@ namespace
 		codeStr[4] = '\0';
 
 		// 1. Native Smash 4 [Wrench 2122] Badge (Idle or Open Live Header; Locked Readout when Ready).
-		//    In Teams/2v2 CSS, idle/locked badges sit cleanly below the native top-left Team ribbon,
-		//    and while open the live header badge centers cleanly between Team ribbon and P1 above pickerRect.
+		//    In Teams/2v2 CSS, idle, locked, and open states share ONE fixed top-center slot between
+		//    the native Team ribbon and top-right P1..P4 emblem above pickerRect (zero jump on toggle).
 		const auto& baseBadge = readOnly
 			? layout.badgeLockedRect
 			: (pickerOpen ? layout.openBadgeRect : layout.badgeRect);
@@ -2404,19 +2443,21 @@ namespace
 
 		const float codeSz = std::clamp(15.2f * v.sc * badgeScale, 11.5f, 38.0f);
 		ImFont* const folkFont = v.pickFolk(codeSz);
-		const ImVec2 csz = folkFont->CalcTextSizeA(codeSz, FLT_MAX, 0.0f, codeStr);
+		const float digitCellW = CalcTabularSpecialsCodeCellWidth(folkFont, codeSz);
+		const float codeW = digitCellW * 4.0f;
+		const float codeH = folkFont->CalcTextSizeA(codeSz, FLT_MAX, 0.0f, "3").y;
 		if (readOnly)
 		{
 			// Locked / Ready: hide wrench edit cue cleanly, show centered locked 2122 readout only.
-			const float tx = std::round(bx0 + (bw - csz.x) * 0.5f);
-			const float ty = std::round(by0 + (bh - csz.y) * 0.5f);
-			v.dl->AddText(folkFont, codeSz, ImVec2(tx, ty), badgeInk, codeStr);
+			const float tx = std::round(bx0 + (bw - codeW) * 0.5f);
+			const float ty = std::round(by0 + (bh - codeH) * 0.5f);
+			DrawTabularSpecialsCode(v.dl, folkFont, codeSz, tx, ty, digitCellW, badgeInk, codeStr);
 		}
 		else
 		{
 			const float wrenchSz = std::clamp(13.0f * v.sc * badgeScale, 10.0f, 32.0f);
 			const float gap = std::round(4.5f * v.sc * badgeScale);
-			const float contentW = wrenchSz + gap + csz.x;
+			const float contentW = wrenchSz + gap + codeW;
 			const float startX = std::round(bx0 + (bw - contentW) * 0.5f);
 			DrawSmash4WrenchGlyph(
 				v.dl,
@@ -2426,8 +2467,8 @@ namespace
 				badgeInk,
 				badgeFill);
 			const float tx = std::round(startX + wrenchSz + gap);
-			const float ty = std::round(by0 + (bh - csz.y) * 0.5f);
-			v.dl->AddText(folkFont, codeSz, ImVec2(tx, ty), badgeInk, codeStr);
+			const float ty = std::round(by0 + (bh - codeH) * 0.5f);
+			DrawTabularSpecialsCode(v.dl, folkFont, codeSz, tx, ty, digitCellW, badgeInk, codeStr);
 		}
 
 		// 2. Open State: Card-Bound 4-Row Smash 4 Picker Inside Portrait Frame (below P1, above Tag bar).
@@ -2543,25 +2584,27 @@ namespace
 				const ImVec2 a(lcx - triW * 0.5f, rCy);
 				const ImVec2 b(lcx + triW * 0.5f, rCy - triHalfH);
 				const ImVec2 c(lcx + triW * 0.5f, rCy + triHalfH);
+				v.dl->AddTriangle(a, b, c, kInkBlack, 1.8f);
 				v.dl->AddTriangleFilled(a, b, c, leftArrowCol);
-				v.dl->AddTriangle(a, b, c, kInkBlack, 1.0f);
 			}
 			{
 				const float rcx = std::round((rl.rightArrowRect.x0 + rl.rightArrowRect.x1) * 0.5f);
+				// Clockwise winding in screen space (y-down): tip -> bottom-left -> top-left.
 				const ImVec2 a(rcx + triW * 0.5f, rCy);
-				const ImVec2 b(rcx - triW * 0.5f, rCy - triHalfH);
-				const ImVec2 c(rcx - triW * 0.5f, rCy + triHalfH);
+				const ImVec2 b(rcx - triW * 0.5f, rCy + triHalfH);
+				const ImVec2 c(rcx - triW * 0.5f, rCy - triHalfH);
+				v.dl->AddTriangle(a, b, c, kInkBlack, 1.8f);
 				v.dl->AddTriangleFilled(a, b, c, rightArrowCol);
-				v.dl->AddTriangle(a, b, c, kInkBlack, 1.0f);
 			}
 
-			// 2c. Bold Folk digit (1 / 2 / 3).
+			// 2c. Bold Folk digit (1 / 2 / 3), optically ink-centered in a fixed column.
 			const uint8_t moveIdx = std::min<uint8_t>(s4.cssMiiSpecials[r], 2u);
-			char digBuf[2] = { static_cast<char>('1' + moveIdx), '\0' };
+			const char digCh = static_cast<char>('1' + moveIdx);
+			char digBuf[2] = { digCh, '\0' };
 			const ImVec2 dsz = rowDigFont->CalcTextSizeA(rowDigSz, FLT_MAX, 0.0f, digBuf);
 			const float digColX0 = std::round(rl.leftArrowRect.x1 + 1.0f * v.sc);
 			const float digColW = std::round(15.0f * v.sc);
-			const float dx = std::round(digColX0 + (digColW - dsz.x) * 0.5f);
+			const float dx = std::round(digColX0 + digColW * 0.5f - CalcGlyphInkCenterOffset(rowDigFont, rowDigSz, digCh));
 			const float dy = std::round(rCy - dsz.y * 0.5f);
 			const ImU32 digCol = isFocused ? kSmashGold : IM_COL32(236, 239, 245, 248);
 			AddShadowText(v.dl, rowDigFont, rowDigSz, ImVec2(dx, dy), digCol, digBuf, nullptr, 230);

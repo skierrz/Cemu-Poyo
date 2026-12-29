@@ -2195,12 +2195,12 @@ namespace Smash4Online
 
 	struct CssMiiSpecialsLayout
 	{
-		CssMiiSpecialsRect cardRect{};        // Full retail CSS card bounds (portrait + tag bar)
+		CssMiiSpecialsRect cardRect{};        // Full retail CSS card face bounds (portrait + tag bar, excluding right drop-shadow)
 		CssMiiSpecialsRect portraitRect{};    // Portrait frame strictly above the Tag bar divider
-		CssMiiSpecialsRect badgeRect{};       // Idle interactive [Wrench 2122] badge (below team flag in Teams/2v2)
-		CssMiiSpecialsRect badgeLockedRect{}; // Compact [2122] locked readout (no wrench cue)
-		CssMiiSpecialsRect openBadgeRect{};   // Live [Wrench 2122] header badge while 4-row picker is open
-		CssMiiSpecialsRect pickerRect{};      // Card-bound 4-row picker strictly inside portrait frame
+		CssMiiSpecialsRect badgeRect{};       // Idle interactive [Wrench 2122] badge (top-left in 1v1/FFA; top-center in Teams/2v2)
+		CssMiiSpecialsRect badgeLockedRect{}; // Compact [2122] locked readout (no wrench cue, same anchor as badgeRect)
+		CssMiiSpecialsRect openBadgeRect{};   // Live [Wrench 2122] header badge while 4-row picker is open (identical to badgeRect)
+		CssMiiSpecialsRect pickerRect{};      // Card-bound 4-row picker symmetrically inset inside portrait frame
 		std::array<CssMiiSpecialsRowLayout, 4> rows{};
 	};
 
@@ -2218,7 +2218,7 @@ namespace Smash4Online
 	}
 
 	// Retail Smash 4 CSS top-left "Red Team" / "Blue Team" / "Green Team" clickable ribbon bounds
-	// calibrated against live 4P Teams CSS captures (covers visual ribbon + bottom-left diagonal tip).
+	// calibrated against live 4P Teams CSS captures (covers visual ribbon + bottom-left diagonal tail/shadow).
 	inline constexpr CssMiiSpecialsRect ComputeCssNativeTeamFlagRect(
 		bool inRoomMode,
 		int panelSlot,
@@ -2229,7 +2229,7 @@ namespace Smash4Online
 		float sc) noexcept
 	{
 		constexpr float kCardBaseX0 = 0.0320f;
-		constexpr float kCardWidthNorm = 0.2300f;
+		constexpr float kCardWidthNorm = 0.2210f;
 		constexpr float kCard1v1P2X0 = 0.7380f;
 		constexpr float kCard4pStride = 0.2354f;
 		constexpr float kPortraitTopNorm = 0.5935f;
@@ -2251,24 +2251,26 @@ namespace Smash4Online
 		return {
 			cardX0,
 			portraitY0 - 4.0f * sc,
-			cardX0 + cardW * 0.31f,
-			portraitY0 + 45.0f * sc
+			cardX0 + cardW * 0.315f,
+			portraitY0 + 46.0f * sc
 		};
 	}
 
 	// Pure retail Smash 4 CSS card-bound geometry for 1v1 (2-panel), 2v2 Teams, and 4-panel Room CSS.
 	// Calibrated directly against 1920x1080, 1280x720, and 4P Teams retail Smash 4 Wii U CSS captures:
-	// - Card width = 0.2300*gw; 1v1 cards sit at x=0.0320 (P1) and x=0.7380 (P2);
-	//   4-panel cards sit at x=0.0320 + slot*0.2354 (0.0054*gw gap between sibling cards).
+	// - Visible card face width = 0.2210*gw (from left black border at 0.0320 to right black border inner
+	//   edge at 0.2530, excluding the ~10px right drop-shadow so pickerRect centers symmetrically inside
+	//   the red card face with zero right-edge overhang); 1v1 cards sit at x=0.0320 (P1) and x=0.7380 (P2);
+	//   4-panel cards sit at x=0.0320 + slot*0.2354.
 	// - Portrait frame spans y=0.5935 (below READY TO FIGHT!) to y=0.8574 (Tag bar divider).
-	// - When hasTeamFlagTopLeft == false (1v1 / FFA Room): idle [Wrench 2122] badge sits flush in the
-	//   top-left corner of the card, clear of Mii face/chest/arm cannon, top-right P1 + costume ring,
-	//   and bottom fighter nameplate.
-	// - When hasTeamFlagTopLeft == true (Teams Room / 2v2 Unranked): idle & locked badges shift cleanly
-	//   below the native top-left "Red Team" / "Blue Team" ribbon (portraitY0 + 52*sc) so the team ribbon
-	//   and HookCssTeamFlagClick stay 100% visible and unobstructed (even with the +8px Lumen hit margin);
-	//   while open, openBadgeRect centers cleanly between the team ribbon and P1 above pickerRect.
-	// - Open 4-row picker drops strictly inside the portrait frame (below top header/team ribbon, above Tag bar).
+	// - When hasTeamFlagTopLeft == false (1v1 / FFA Room): [Wrench 2122] badge sits in the top-left
+	//   corner of the card, clear of Mii face/chest/arm cannon, top-right P1 + costume ring, and nameplate.
+	// - When hasTeamFlagTopLeft == true (Teams Room / 2v2 Unranked): idle, locked, AND open badges share
+	//   ONE fixed non-face anchor in the top-center slot between the native "Red Team" / "Blue Team"
+	//   ribbon and top-right P1..P4 emblem (above the Mii's eyebrows/eyes, zero teleport on open/close,
+	//   and strictly clear of teamFlag even with the +8px Lumen hit-test margin).
+	// - Open 4-row picker sits symmetrically inset inside the card interior, cleanly below the native
+	//   team ribbon tail in Teams/2v2 (portraitY0 + 55*sc) and strictly above the bottom Tag bar divider.
 	inline constexpr CssMiiSpecialsLayout ComputeCssMiiSpecialsLayout(
 		bool inRoomMode,
 		int panelSlot,
@@ -2280,7 +2282,7 @@ namespace Smash4Online
 		bool hasTeamFlagTopLeft = false) noexcept
 	{
 		constexpr float kCardBaseX0 = 0.0320f;
-		constexpr float kCardWidthNorm = 0.2300f;
+		constexpr float kCardWidthNorm = 0.2210f;
 		constexpr float kCard1v1P2X0 = 0.7380f;
 		constexpr float kCard4pStride = 0.2354f;
 		constexpr float kPortraitTopNorm = 0.5935f;
@@ -2305,12 +2307,9 @@ namespace Smash4Online
 		const float portraitY1 = gy + kPortraitBottomNorm * gh;
 		const float cardY1 = gy + kCardBottomNorm * gh;
 
-		// Compact [Wrench 2122] badge: top-left in 1v1/FFA, or cleanly below native Team ribbon in Teams/2v2.
+		// Compact [Wrench 2122] badge: top-left in 1v1/FFA, or fixed top-center slot between native
+		// Team ribbon and P1..P4 in Teams/2v2 (identical idle & open rect - zero teleport, zero face overlap).
 		const float badgeH = 26.0f * sc;
-		const float badgeX0 = cardX0 + 7.0f * sc;
-		const float badgeY0 = hasTeamFlagTopLeft
-			? (portraitY0 + 52.0f * sc)
-			: (portraitY0 + 6.0f * sc);
 		const float rawBadgeW = 82.0f * sc;
 		const float maxBadgeW = cardW * 0.31f;
 		const float badgeW = (rawBadgeW < maxBadgeW) ? rawBadgeW : maxBadgeW;
@@ -2318,19 +2317,24 @@ namespace Smash4Online
 		const float maxLockedW = cardW * 0.24f;
 		const float lockedW = (rawLockedW < maxLockedW) ? rawLockedW : maxLockedW;
 
-		const float openBadgeX0 = hasTeamFlagTopLeft
+		const float badgeX0 = hasTeamFlagTopLeft
 			? (cardX0 + (cardW - badgeW) * 0.5f)
+			: (cardX0 + 7.0f * sc);
+		const float badgeY0 = hasTeamFlagTopLeft
+			? (portraitY0 + 7.0f * sc)
+			: (portraitY0 + 6.0f * sc);
+		const float lockedX0 = hasTeamFlagTopLeft
+			? (cardX0 + (cardW - lockedW) * 0.5f)
 			: badgeX0;
-		const float openBadgeY0 = hasTeamFlagTopLeft
-			? (portraitY0 + 10.0f * sc)
-			: badgeY0;
 
-		// Card-bound 4-row picker inside portrait frame: strictly below top header & native team ribbon,
-		// strictly above the bottom Tag bar divider, strictly inside [cardX0, cardX1].
-		const float pickerX0 = cardX0 + 4.0f * sc;
-		const float pickerX1 = cardX1 - 4.0f * sc;
+		// Card-bound 4-row picker symmetrically inset inside the card interior (~5px red card margin
+		// on both left and right strictly inside the black card outline), cleanly below the native
+		// team ribbon tail in Teams/2v2 and strictly above the bottom Tag bar divider.
+		const float pickerInsetX = 8.0f * sc;
+		const float pickerX0 = cardX0 + pickerInsetX;
+		const float pickerX1 = cardX1 - pickerInsetX;
 		const float pickerY0 = hasTeamFlagTopLeft
-			? (portraitY0 + 47.0f * sc)
+			? (portraitY0 + 55.0f * sc)
 			: (badgeY0 + badgeH + 3.0f * sc);
 		const float pickerY1 = portraitY1 - 2.0f * sc;
 
@@ -2338,12 +2342,12 @@ namespace Smash4Online
 		out.cardRect = { cardX0, portraitY0, cardX1, cardY1 };
 		out.portraitRect = { cardX0, portraitY0, cardX1, portraitY1 };
 		out.badgeRect = { badgeX0, badgeY0, badgeX0 + badgeW, badgeY0 + badgeH };
-		out.badgeLockedRect = { badgeX0, badgeY0, badgeX0 + lockedW, badgeY0 + badgeH };
-		out.openBadgeRect = { openBadgeX0, openBadgeY0, openBadgeX0 + badgeW, openBadgeY0 + badgeH };
+		out.badgeLockedRect = { lockedX0, badgeY0, lockedX0 + lockedW, badgeY0 + badgeH };
+		out.openBadgeRect = out.badgeRect;
 		out.pickerRect = { pickerX0, pickerY0, pickerX1, pickerY1 };
 
 		const float padX = 5.0f * sc;
-		const float padY = 5.0f * sc;
+		const float padY = 4.5f * sc;
 		const float rowGap = 3.0f * sc;
 		const float pickerH = pickerY1 - pickerY0;
 		const float rowH = (pickerH - 2.0f * padY - 3.0f * rowGap) * 0.25f;
