@@ -17522,6 +17522,163 @@ namespace
 
 		std::printf("  [PASS] Suite 75: 0.3.27 Bug #343 Boot-to-Online Pad Seeding & Post-RestoreBaseSnapshot Cursor Reconcile\n");
 	}
+
+	void TestV0328Bug350RankedBo3PassthroughStartSearchFailClosed()
+	{
+		namespace fs = std::filesystem;
+		namespace CB = ForGloryOnline::CoreBackend;
+		std::error_code ec;
+		const fs::path tmpDir = fs::temp_directory_path() / "cemu_v0328_bug350_bo3_test";
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+		{
+			std::ofstream uf(tmpDir / "user.json", std::ios::binary | std::ios::trunc);
+			uf << R"({"uid":"3acb0861-d2fa-4550-b129-0400bc1b8eeb","connectCode":"GOLD#549","displayName":"Glare","playKey":"pk-bug350-test"})";
+		}
+
+		wiiunet::udp::UdpSock mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+		BFG_CHECK(mockMm != wiiunet::udp::kBadSock);
+		(void)wiiunet::udp::set_nonblocking(mockMm);
+		sockaddr_in bindAddr{};
+		bindAddr.sin_family = AF_INET;
+		bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		bindAddr.sin_port = 0;
+		BFG_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0);
+		sockaddr_in bound{};
+		wiiunet::udp::SockLen blen = sizeof(bound);
+		BFG_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&bound), &blen) == 0);
+		const uint16_t mmPort = ntohs(bound.sin_port);
+		BFG_CHECK(mmPort != 0u);
+
+		auto getEnvCopy = [](const char* key) -> std::string {
+#if defined(_WIN32)
+			char* buf = nullptr;
+			size_t len = 0u;
+			std::string res;
+			if (_dupenv_s(&buf, &len, key) == 0 && buf)
+			{
+				res = buf;
+				std::free(buf);
+			}
+			return res;
+#else
+			const char* v = std::getenv(key);
+			return v ? std::string(v) : std::string{};
+#endif
+		};
+		const std::string savedRanked = getEnvCopy("FORGLORY_RANKED_ENABLED");
+		const std::string savedDisableChat = getEnvCopy("FORGLORY_DISABLE_CHAT");
+		_putenv_s("FORGLORY_RANKED_ENABLED", "1");
+		_putenv_s("FORGLORY_DISABLE_CHAT", "1");
+
+		auto drainMm = [&]() -> int {
+			int count = 0;
+			std::array<uint8_t, 512> buf{};
+			for (int i = 0; i < 30; ++i)
+			{
+				sockaddr_in from{};
+				wiiunet::udp::SockLen flen = sizeof(from);
+				const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()),
+					static_cast<int>(buf.size()), 0, reinterpret_cast<sockaddr*>(&from), &flen);
+				if (n > 0)
+					++count;
+				else
+					std::this_thread::sleep_for(std::chrono::milliseconds(3));
+			}
+			return count;
+		};
+
+		CB::SetActive(true);
+		CB::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+		CB::Init(tmpDir.string(), "127.0.0.1", mmPort, "http://127.0.0.1:1");
+		(void)drainMm();
+
+		// 1. Active unfinished Ranked Bo3 set (after Game 1 1-0: g_rankedSetOver=false, g_rankedAbortReported=false).
+		//    RankedHasUnfinishedSet() MUST be true, CoreBackend::StartSearch MUST fail closed, and 0 QueueJoin packets sent!
+		BrawlOnlineCore::MatchHandover rho{};
+		rho.matchId = "m-bug350-active-bo3-g1-to-g2";
+		rho.mode = BrawlOnlineCore::SearchMode::Ranked;
+		rho.localSlot = 0;
+		CB::RankedOnSessionStart(rho);
+		BFG_CHECK(CB::RankedHasUnfinishedSet());
+		BFG_CHECK(BrawlOnlineCore::RankedHasUnfinishedSet());
+		// Simulate Game 1 win (1-0, set still unfinished -> Bo3 Game 2 pending):
+		BrawlOnlineCore::ReportedGameResult g1{};
+		g1.end = 0u;
+		g1.game = 1u;
+		g1.winner = 0u;
+		g1.numPlayers = 2;
+		g1.presentMask = 0x03u;
+		g1.fighterId[0] = 57u;
+		g1.fighterId[1] = 6u;
+		g1.stageId = 30u;
+		CB::RankedOnGameResult(g1);
+		BFG_CHECK(!CB::RankedIsSetOver());
+		BFG_CHECK(CB::RankedHasUnfinishedSet());
+		BFG_CHECK(!CB::StartSearch(BrawlOnlineCore::SearchMode::Ranked, {}));
+		BFG_CHECK(!CB::StartSearch(BrawlOnlineCore::SearchMode::Unranked, {}));
+		BFG_CHECK(drainMm() == 0);
+		{
+			std::lock_guard lk(CB::Detail::g_mtx);
+			BFG_CHECK(CB::Detail::g_rankedMatchId == "m-bug350-active-bo3-g1-to-g2");
+		}
+
+		// 2. Legitimate re-queue AFTER Ranked set ends (Game 2 win -> 2-0, g_rankedSetOver == true) MUST succeed!
+		BrawlOnlineCore::ReportedGameResult g2 = g1;
+		g2.game = 2u;
+		CB::RankedOnGameResult(g2);
+		BFG_CHECK(CB::RankedIsSetOver());
+		BFG_CHECK(!CB::RankedHasUnfinishedSet());
+		BFG_CHECK(CB::StartSearch(BrawlOnlineCore::SearchMode::Ranked, {}));
+		BFG_CHECK(drainMm() >= 1);
+		CB::CancelSearch();
+		(void)drainMm();
+
+		// 3. Legitimate re-queue AFTER opponent disconnect (RankedOnPeerGone -> g_rankedAbortReported/SetOver) MUST succeed!
+		rho.matchId = "m-bug350-abort-requeue";
+		CB::RankedOnSessionStart(rho);
+		BFG_CHECK(CB::RankedHasUnfinishedSet());
+		BFG_CHECK(!CB::StartSearch(BrawlOnlineCore::SearchMode::Ranked, {}));
+		CB::RankedOnPeerGone(false);
+		BFG_CHECK(!CB::RankedHasUnfinishedSet());
+		BFG_CHECK(CB::StartSearch(BrawlOnlineCore::SearchMode::Ranked, {}));
+		BFG_CHECK(drainMm() >= 1);
+		CB::CancelSearch();
+		(void)drainMm();
+
+		// 4. Legitimate re-queue AFTER explicit abort-reported flag (e.g. desync end==3) MUST succeed!
+		rho.matchId = "m-bug350-desync-abort-requeue";
+		CB::RankedOnSessionStart(rho);
+		BFG_CHECK(CB::RankedHasUnfinishedSet());
+		{
+			std::lock_guard lk(CB::Detail::g_mtx);
+			CB::Detail::g_rankedAbortReported = true;
+		}
+		BFG_CHECK(!CB::RankedHasUnfinishedSet());
+		BFG_CHECK(CB::StartSearch(BrawlOnlineCore::SearchMode::Ranked, {}));
+		BFG_CHECK(drainMm() >= 1);
+		CB::CancelSearch();
+		(void)drainMm();
+
+		// 5. Legitimate re-queue AFTER NotifyMatchSessionEnded() clears g_rankedMatchId MUST succeed!
+		rho.matchId = "m-bug350-ended-requeue";
+		CB::RankedOnSessionStart(rho);
+		BFG_CHECK(CB::RankedHasUnfinishedSet());
+		BFG_CHECK(!CB::StartSearch(BrawlOnlineCore::SearchMode::Ranked, {}));
+		CB::NotifyMatchSessionEnded();
+		BFG_CHECK(!CB::RankedHasUnfinishedSet());
+		BFG_CHECK(CB::StartSearch(BrawlOnlineCore::SearchMode::Ranked, {}));
+		BFG_CHECK(drainMm() >= 1);
+		CB::CancelSearch();
+
+		wiiunet::udp::close_sock(mockMm);
+		CB::Shutdown();
+		CB::SetActive(false);
+		_putenv_s("FORGLORY_RANKED_ENABLED", savedRanked.c_str());
+		_putenv_s("FORGLORY_DISABLE_CHAT", savedDisableChat.c_str());
+		fs::remove_all(tmpDir, ec);
+		std::printf("  [PASS] Suite 76: 0.3.28 Bug #350 Ranked Bo3 Pass-Through StartSearch Fail-Closed\n");
+	}
 } // namespace
 
 int main()
@@ -17750,10 +17907,13 @@ int main()
 		std::printf("[74/75] TestV0327CrossFeatureCompositionSuite...\n");
 		std::fflush(stdout);
 		TestV0327CrossFeatureCompositionSuite();
-		std::printf("[75/75] TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile...\n");
+		std::printf("[75/76] TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile...\n");
 		std::fflush(stdout);
 		TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 75 SUITES PASSED\n");
+		std::printf("[76/76] TestV0328Bug350RankedBo3PassthroughStartSearchFailClosed...\n");
+		std::fflush(stdout);
+		TestV0328Bug350RankedBo3PassthroughStartSearchFailClosed();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 76 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

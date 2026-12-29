@@ -3479,6 +3479,13 @@ namespace ForGloryOnline::CoreBackend
 		std::lock_guard lk(Detail::g_mtx);
 		if (!Detail::g_initialized)
 			return false;
+		if (Detail::HasActiveUnfinishedRankedSetLocked())
+		{
+			Detail::EmitLog("[ForGlory:MM] Blocked StartSearch(mode=" +
+				std::to_string(static_cast<int>(mode)) +
+				") while unfinished Ranked Bo3 set is active (matchId=" + Detail::g_rankedMatchId + ")");
+			return false;
+		}
 		Detail::ParseUserJsonFileLocked(false);
 
 		uint8_t maxPlayers = 2u;

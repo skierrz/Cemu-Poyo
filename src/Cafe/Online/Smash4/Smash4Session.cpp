@@ -1273,9 +1273,42 @@ namespace Smash4Online
 	{
 		if (!g_eligible.load(std::memory_order_acquire) || !BrawlOnlineCore::IsAvailable())
 			return false;
-		// Fail closed outside Booting / CssInteractive or while inside MeleeScene (prevents #50 white-screen hijack).
-		if (!CanStartMatchmaking(GetMatchLifecyclePhase(), g_inMeleeScene.load(std::memory_order_acquire)))
+		bool pendingBetweenGame = false;
+		bool unfinishedRankedLocal = false;
+		const bool pendingEnterSss = g_pendingEnterStageSelect.load(std::memory_order_acquire);
+		{
+			std::lock_guard lk(g_mtx);
+			const bool pairedPendingEntry =
+				(g_pairedRematchState == PairedRematchState::PendingCssEntry ||
+				 g_pairedRematchState == PairedRematchState::StayAfterGameEnd);
+			pendingBetweenGame = IsPendingBetweenGameCssTransition(
+				pendingEnterSss,
+				g_pendingReenterStageSelectAfterCss,
+				g_pendingBo3NextGame,
+				g_postStrikeCharPick.active,
+				pairedPendingEntry);
+			unfinishedRankedLocal = g_hasActiveHandover &&
+				g_activeHandover.mode == BrawlOnlineCore::SearchMode::Ranked;
+		}
+		const bool unfinishedRankedCore = g_coreInited && BrawlOnlineCore::RankedHasUnfinishedSet();
+		const bool unfinishedRankedSet = unfinishedRankedCore ||
+			(!IsForGloryMode() && unfinishedRankedLocal && g_coreInited && !BrawlOnlineCore::RankedIsSetOver());
+		// Fail closed outside Booting / CssInteractive, while inside MeleeScene (#50),
+		// during any pending between-game CSS pass-through, or while a Ranked Bo3 set is unfinished (#350).
+		if (!CanStartMatchmaking(GetMatchLifecyclePhase(),
+		                         g_inMeleeScene.load(std::memory_order_acquire),
+		                         pendingBetweenGame,
+		                         unfinishedRankedSet))
+		{
+			if (pendingBetweenGame || unfinishedRankedSet)
+			{
+				cemuLog_log(LogType::Force,
+					"[Smash4Online] Blocked StartMatchmaking(mode={}) while pendingBetweenGame={} unfinishedRankedSet={} (phase={})",
+					static_cast<int>(mode), pendingBetweenGame ? 1 : 0, unfinishedRankedSet ? 1 : 0,
+					MatchLifecyclePhaseToString(GetMatchLifecyclePhase()));
+			}
 			return false;
+		}
 		g_shutdownDisconnectSent.store(false, std::memory_order_release);
 		EnsureBrawlOnlineCoreInit();
 		// If transitioning from a preserved between-game paired CSS transport into fresh matchmaking
@@ -4772,7 +4805,28 @@ namespace Smash4Online
 				(room.launcherJoinSeq != g_lastLauncherJoinSeq) ||
 				(room.launcherCreateSeq != g_lastLauncherCreateSeq) ||
 				(room.launcherDirectSeq != g_lastLauncherDirectSeq);
+			bool pendingBetweenGameIpc = false;
+			bool unfinishedRankedLocalIpc = false;
+			const bool pendingEnterSssIpc = g_pendingEnterStageSelect.load(std::memory_order_acquire);
+			{
+				std::lock_guard lk(g_mtx);
+				const bool pairedPendingEntryIpc =
+					(g_pairedRematchState == PairedRematchState::PendingCssEntry ||
+					 g_pairedRematchState == PairedRematchState::StayAfterGameEnd);
+				pendingBetweenGameIpc = IsPendingBetweenGameCssTransition(
+					pendingEnterSssIpc,
+					g_pendingReenterStageSelectAfterCss,
+					g_pendingBo3NextGame,
+					g_postStrikeCharPick.active,
+					pairedPendingEntryIpc);
+				unfinishedRankedLocalIpc = g_hasActiveHandover &&
+					g_activeHandover.mode == BrawlOnlineCore::SearchMode::Ranked;
+			}
+			const bool unfinishedRankedSetIpc =
+				(g_coreInited && BrawlOnlineCore::RankedHasUnfinishedSet()) ||
+				(!IsForGloryMode() && unfinishedRankedLocalIpc && g_coreInited && !BrawlOnlineCore::RankedIsSetOver());
 			if (IsForGloryMode() && pendingLauncherBootIpc && !onCss &&
+			    !pendingBetweenGameIpc && !unfinishedRankedSetIpc &&
 			    !g_bootJoinCurtainActive.load(std::memory_order_acquire) &&
 			    !g_inMeleeScene.load(std::memory_order_acquire))
 			{
@@ -4805,7 +4859,10 @@ namespace Smash4Online
 				}
 			}
 			if (fgReadyForLauncherTransition &&
-			    CanAcceptLauncherIpc(GetMatchLifecyclePhase(), g_inMeleeScene.load(std::memory_order_acquire)))
+			    CanAcceptLauncherIpc(GetMatchLifecyclePhase(),
+			                         g_inMeleeScene.load(std::memory_order_acquire),
+			                         pendingBetweenGameIpc,
+			                         unfinishedRankedSetIpc))
 			{
 				if (room.launcherJoinSeq != g_lastLauncherJoinSeq || room.launcherCreateSeq != g_lastLauncherCreateSeq)
 				{
@@ -5405,10 +5462,13 @@ namespace Smash4Online
 					{
 						if (exitPracticeToCss(coreIndex))
 						{
-							std::lock_guard lk(g_mtx);
-							g_activeSetup = setup;
-							g_pendingReenterStageSelectAfterCss = true;
-							TransitionPhaseLocked(MatchLifecyclePhase::CssInteractive);
+							{
+								std::lock_guard lk(g_mtx);
+								g_activeSetup = setup;
+								g_pendingReenterStageSelectAfterCss = true;
+								TransitionPhaseLocked(MatchLifecyclePhase::CssInteractive);
+							}
+							BumpFilterSnapEpoch();
 						}
 						else
 						{
@@ -5483,14 +5543,17 @@ namespace Smash4Online
 			}
 			if (doEnterPostStrikeCharPick)
 			{
+				BumpFilterSnapEpoch();
 				StartRankedCharPick(ho, setup, postStrikeWinnerSlot, /*skipStageStrike=*/true, /*preLockLocal=*/false);
 			}
 			else if (doEnterPairedRematch)
 			{
+				BumpFilterSnapEpoch();
 				StartPairedRematchCss(ho, setup);
 			}
 			else if (doReenterStrike)
 			{
+				BumpFilterSnapEpoch();
 				// Preserve already-synced Game 1 KeyConfig across Bo3 Game 2/3 & StageSetup
 				// (NEVER pass match slot ho.localSlot=1 into 1v1 CSS slot 0, and NEVER overwrite
 				// an already-synced keyConfig without S4MS/S4CP re-exchange!). Backfill only if missing,

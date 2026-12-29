@@ -1989,6 +1989,12 @@ namespace ForGloryOnline::CoreBackend
 		return Detail::g_rankedSetOver;
 	}
 
+	bool RankedHasUnfinishedSet()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		return Detail::HasActiveUnfinishedRankedSetLocked();
+	}
+
 	std::string RankedTakeEndNotice()
 	{
 		std::lock_guard lk(Detail::g_mtx);

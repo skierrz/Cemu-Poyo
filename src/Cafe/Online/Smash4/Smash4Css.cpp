@@ -3682,6 +3682,15 @@ namespace Smash4Online::Detail
 	static bool ComputeCurrentOnlineCssMayLockLocked(bool passThroughSss) noexcept
 	{
 		const bool pairedRematchActive = (g_pairedRematchState == PairedRematchState::ActiveOnCss);
+		const bool pairedPendingEntry =
+			(g_pairedRematchState == PairedRematchState::PendingCssEntry ||
+			 g_pairedRematchState == PairedRematchState::StayAfterGameEnd);
+		const bool pendingBetweenGame = IsPendingBetweenGameCssTransition(
+			passThroughSss,
+			g_pendingReenterStageSelectAfterCss,
+			g_pendingBo3NextGame,
+			g_postStrikeCharPick.active,
+			pairedPendingEntry);
 		const int cpLocalSlot = std::clamp(g_charPickHandover.localSlot, 0, 7);
 		return ComputeOnlineCssMayLock(
 			g_charPickActive,
@@ -3691,7 +3700,7 @@ namespace Smash4Online::Detail
 			cpLocalSlot,
 			g_charPickMyLocked,
 			g_charPickPeerLocked,
-			passThroughSss);
+			pendingBetweenGame);
 	}
 
 	void TriggerOnlineCssStart()
@@ -3705,6 +3714,7 @@ namespace Smash4Online::Detail
 		bool charPick = false;
 		bool inTwos = false;
 		bool postStrikePending = false;
+		bool pendingBetweenGame = false;
 		bool mayLockNow = true;
 		int cpWinSlot = -1;
 		int cpMySlot = 0;
@@ -3721,8 +3731,16 @@ namespace Smash4Online::Detail
 			charPick = g_charPickActive;
 			inTwos = g_inTwosPartyMode;
 			postStrikePending = g_postStrikeCharPick.active;
-			mayLockNow = ComputeCurrentOnlineCssMayLockLocked(
-				passThroughSss || g_pendingReenterStageSelectAfterCss || g_pendingBo3NextGame);
+			const bool pairedPendingEntry =
+				(g_pairedRematchState == PairedRematchState::PendingCssEntry ||
+				 g_pairedRematchState == PairedRematchState::StayAfterGameEnd);
+			pendingBetweenGame = IsPendingBetweenGameCssTransition(
+				passThroughSss,
+				g_pendingReenterStageSelectAfterCss,
+				g_pendingBo3NextGame,
+				g_postStrikeCharPick.active,
+				pairedPendingEntry);
+			mayLockNow = ComputeCurrentOnlineCssMayLockLocked(passThroughSss);
 			cpWinSlot = g_charPickWinnerSlot;
 			cpMySlot = std::clamp(g_charPickHandover.localSlot, 0, 7);
 			cpPeerFid = g_charPickPeerFighter;
@@ -3730,11 +3748,11 @@ namespace Smash4Online::Detail
 			liveCid = g_localLiveCostumeId;
 			mode = g_activeSearchMode;
 		}
-		if (locked || postStrikePending)
-			return;
-		if (charPick && !mayLockNow)
+		const OnlineCssStartGateResult startGate = EvaluateOnlineCssStartGate(
+			locked, postStrikePending, pendingBetweenGame, charPick, mayLockNow, cpWinSlot, cpMySlot);
+		if (startGate != OnlineCssStartGateResult::Allow)
 		{
-			if (cpWinSlot >= 0 && cpWinSlot != cpMySlot)
+			if (startGate == OnlineCssStartGateResult::BlockWaitForWinnerToast)
 			{
 				std::lock_guard lk(g_mtx);
 				SetTransientCssErrorLocked("Wait for winner to pick", 2);
@@ -4120,8 +4138,7 @@ namespace Smash4Online::Detail
 		{
 			std::lock_guard lk(g_mtx);
 			isOnline = g_onlineCssSession;
-			mayLock = ComputeCurrentOnlineCssMayLockLocked(
-				pendingSssAtom || g_pendingReenterStageSelectAfterCss || g_pendingBo3NextGame);
+			mayLock = ComputeCurrentOnlineCssMayLockLocked(pendingSssAtom);
 		}
 		if (!isOnline)
 			return PoyoBridge::GuestHookAction::RunOriginal;
@@ -4151,8 +4168,13 @@ namespace Smash4Online::Detail
 			coinPlaced = g_localCoinPlaced;
 			cssLock = g_onlineCssLock;
 			roomReady = g_roomLocalReady;
-			passThroughSss = pendingSssAtom || g_pendingReenterStageSelectAfterCss || g_pendingBo3NextGame;
-			mayLock = ComputeCurrentOnlineCssMayLockLocked(passThroughSss);
+			const bool pairedPendingEntry =
+				(g_pairedRematchState == PairedRematchState::PendingCssEntry ||
+				 g_pairedRematchState == PairedRematchState::StayAfterGameEnd);
+			passThroughSss = IsPendingBetweenGameCssTransition(
+				pendingSssAtom, g_pendingReenterStageSelectAfterCss, g_pendingBo3NextGame,
+				g_postStrikeCharPick.active, pairedPendingEntry);
+			mayLock = ComputeCurrentOnlineCssMayLockLocked(pendingSssAtom);
 		}
 		if (!isOnline)
 			return PoyoBridge::GuestHookAction::RunOriginal;
@@ -4194,8 +4216,13 @@ namespace Smash4Online::Detail
 			coinPlaced = g_localCoinPlaced;
 			cssLock = g_onlineCssLock;
 			roomReady = g_roomLocalReady;
-			passThroughSss = pendingSssAtom || g_pendingReenterStageSelectAfterCss || g_pendingBo3NextGame;
-			mayLock = ComputeCurrentOnlineCssMayLockLocked(passThroughSss);
+			const bool pairedPendingEntry =
+				(g_pairedRematchState == PairedRematchState::PendingCssEntry ||
+				 g_pairedRematchState == PairedRematchState::StayAfterGameEnd);
+			passThroughSss = IsPendingBetweenGameCssTransition(
+				pendingSssAtom, g_pendingReenterStageSelectAfterCss, g_pendingBo3NextGame,
+				g_postStrikeCharPick.active, pairedPendingEntry);
+			mayLock = ComputeCurrentOnlineCssMayLockLocked(pendingSssAtom);
 		}
 		if (isOnline)
 		{
@@ -5008,15 +5035,20 @@ namespace Smash4Online::Detail
 		}
 		const bool coinPlaced = (localSlotIdx >= 0 && !localSittingOut && kind0 == 2u && liveFid != 0xFFu && !coinHeld);
 
-		bool passThroughSssNow = g_pendingEnterStageSelect.load(std::memory_order_acquire);
+		const bool pendingEnterSssNow = g_pendingEnterStageSelect.load(std::memory_order_acquire);
+		bool passThroughSssNow = false;
 		bool roomLocalReadyNow = false;
 		bool mayLockNow = true;
 		{
 			std::lock_guard lk(g_mtx);
-			if (g_pendingReenterStageSelectAfterCss || g_pendingBo3NextGame)
-				passThroughSssNow = true;
+			const bool pairedPendingEntryNow =
+				(g_pairedRematchState == PairedRematchState::PendingCssEntry ||
+				 g_pairedRematchState == PairedRematchState::StayAfterGameEnd);
+			passThroughSssNow = IsPendingBetweenGameCssTransition(
+				pendingEnterSssNow, g_pendingReenterStageSelectAfterCss, g_pendingBo3NextGame,
+				g_postStrikeCharPick.active, pairedPendingEntryNow);
 			roomLocalReadyNow = g_roomLocalReady;
-			mayLockNow = ComputeCurrentOnlineCssMayLockLocked(passThroughSssNow);
+			mayLockNow = ComputeCurrentOnlineCssMayLockLocked(pendingEnterSssNow);
 		}
 		const bool wantBanner = ShouldShowOnlineCssReadyBanner(
 			inRoom, localSlotIdx, localSittingOut, coinPlaced, lockedNow || passThroughSssNow, roomLocalReadyNow, mayLockNow);
