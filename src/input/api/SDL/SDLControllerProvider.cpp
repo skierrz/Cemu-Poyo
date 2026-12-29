@@ -1,6 +1,7 @@
 #include "input/api/SDL/SDLControllerProvider.h"
 
 #include "input/api/SDL/SDLController.h"
+#include "input/api/SDL/SDLGuidMatch.h"
 #include "util/helpers/TempState.h"
 
 #include <SDL3/SDL.h>
@@ -83,29 +84,47 @@ std::vector<std::shared_ptr<ControllerBase>> SDLControllerProvider::get_controll
 	return result;
 }
 
+void SDLControllerProvider::set_configured_guids(std::vector<SDL_GUID> guids)
+{
+	std::scoped_lock lock(m_configuredGuidsMutex);
+	m_configuredGuids = std::move(guids);
+}
+
 int SDLControllerProvider::get_index(size_t guid_index, const SDL_GUID& guid) const
 {
-	size_t index = 0;
-	int gamepad_count = 0;
-	TempState lock(SDL_LockJoysticks, SDL_UnlockJoysticks);
-	SDL_JoystickID *gamepad_ids = SDL_GetGamepads(&gamepad_count);
-	if (gamepad_ids)
+	std::vector<SDL_GUID> configured_guids;
 	{
-		for (size_t i = 0; i < gamepad_count; ++i)
+		std::scoped_lock lock(m_configuredGuidsMutex);
+		configured_guids = m_configuredGuids;
+	}
+
+	int gamepad_count = 0;
+	std::vector<SDL_GUID> connected_guids;
+	{
+		TempState lock(SDL_LockJoysticks, SDL_UnlockJoysticks);
+		SDL_JoystickID *gamepad_ids = SDL_GetGamepads(&gamepad_count);
+		if (gamepad_ids && gamepad_count > 0)
 		{
-			if (guid == SDL_GetGamepadGUIDForID(gamepad_ids[i]))
-			{
-				if (index == guid_index)
-				{
-					SDL_free(gamepad_ids);
-					return i;
-				}
-				++index;
-			}
+			connected_guids.reserve(static_cast<size_t>(gamepad_count));
+			for (int i = 0; i < gamepad_count; ++i)
+				connected_guids.push_back(SDL_GetGamepadGUIDForID(gamepad_ids[i]));
 		}
 		SDL_free(gamepad_ids);
 	}
-	return -1;
+	if (connected_guids.empty())
+		return -1;
+
+	bool used_fallback = false;
+	const int matched = SDLGuidMatch::MatchGamepadIndex(
+		guid_index, guid, connected_guids, &used_fallback, configured_guids);
+	if (matched >= 0 && used_fallback)
+	{
+		const auto info = SDLGuidMatch::ParseGuidInfo(guid);
+		cemuLog_log(LogType::Force,
+			"SDLControllerProvider: matched legacy SDL GUID (vid={:04x}, pid={:04x}, index={}) via VID/PID fallback to gamepad slot {}",
+			info.vendor, info.product, guid_index, matched);
+	}
+	return matched;
 }
 
 MotionSample SDLControllerProvider::motion_sample(SDL_JoystickID diid)

@@ -102,6 +102,7 @@ if(ENABLE_SDL)
 		api/SDL/SDLControllerProvider.cpp
 		api/SDL/SDLController.h
 		api/SDL/SDLControllerProvider.h
+		api/SDL/SDLGuidMatch.h
 	)
 	target_link_libraries(CemuInput PRIVATE	SDL3::SDL3)
 endif()

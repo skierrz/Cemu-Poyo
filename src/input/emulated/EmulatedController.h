@@ -69,7 +69,7 @@ public:
 	glm::vec2 get_prev_position() const;
 	PositionVisibility GetPositionVisibility() const;
 
-	void add_controller(std::shared_ptr<ControllerBase> controller);
+	void add_controller(std::shared_ptr<ControllerBase> controller, bool auto_connect = true);
 	void remove_controller(const std::shared_ptr<ControllerBase>& controller);
 	void clear_controllers();
 	const std::vector<std::shared_ptr<ControllerBase>>& get_controllers() const { return m_controllers; }
