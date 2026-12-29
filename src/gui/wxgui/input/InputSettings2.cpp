@@ -733,6 +733,7 @@ void InputSettings2::on_emulated_controller_selected(wxCommandEvent& event)
 						new_controller->add_controller(controller->ref());
 					}
 				}
+				InputManager::instance().sync_sdl_configured_guids();
 			}
 
 			// set default mappings if any controllers available
@@ -877,6 +878,7 @@ void InputSettings2::on_controller_add(wxCommandEvent& event)
 	if(page_data.m_controller)
 	{
 		page_data.m_controller->add_controller(controller);
+		InputManager::instance().sync_sdl_configured_guids();
 
 		const auto type = page_data.m_controller->type();
 		// if first controller and we got no mappings, add default mappings
@@ -902,6 +904,7 @@ void InputSettings2::on_controller_remove(wxCommandEvent& event)
 		if (auto* controller = (wxControllerData*)page_data.m_controllers->GetClientObject(selection))
 		{
 			page_data.m_controller->remove_controller(controller->ref());
+			InputManager::instance().sync_sdl_configured_guids();
 			page_data.m_panels[page_data.m_controller->type()]->load_controller(page_data.m_controller);
 		}
 	}

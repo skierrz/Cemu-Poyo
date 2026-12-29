@@ -56,6 +56,7 @@ public:
 
 	void apply_game_profile();
 	void on_device_changed();
+	void sync_sdl_configured_guids() const;
 
 
 	static std::vector<std::string> get_profiles();
@@ -78,7 +79,7 @@ public:
 	std::atomic<float> m_mouse_wheel;
 
 private:
-	bool load_internal(size_t player_index, std::string_view filename, bool connect_immediately);
+	bool load_internal(size_t player_index, std::string_view filename);
 	void sync_sdl_configured_guids_locked() const;
 	void connect_all_controllers_locked();
 	void update_thread();

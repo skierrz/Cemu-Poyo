@@ -80,7 +80,7 @@ void InputManager::load() noexcept
 	{
 		try
 		{
-			load_internal(i, {}, false);
+			load_internal(i, {});
 		}
 		catch (const std::exception& ex)
 		{
@@ -95,10 +95,16 @@ void InputManager::load() noexcept
 
 bool InputManager::load(size_t player_index, std::string_view filename)
 {
-	return load_internal(player_index, filename, true);
+	if (!load_internal(player_index, filename))
+		return false;
+
+	if (auto pad = get_controller(player_index))
+		pad->connect();
+
+	return true;
 }
 
-bool InputManager::load_internal(size_t player_index, std::string_view filename, bool connect_immediately)
+bool InputManager::load_internal(size_t player_index, std::string_view filename)
 {
 	fs::path file_path;
 	if (filename.empty())
@@ -155,7 +161,7 @@ bool InputManager::load_internal(size_t player_index, std::string_view filename,
 			{
 				const auto api = InputAPI::from_string(api_node.child_value());
 				auto controller = ControllerFactory::CreateController(api, uuid_node.child_value(), display_name);
-				emulated_controller->add_controller(controller, connect_immediately);
+				emulated_controller->add_controller(controller, false);
 
 				// load optional settings
 				auto settings = controller->get_settings();
@@ -539,6 +545,12 @@ std::pair<size_t, size_t> InputManager::get_controller_count() const
 	return std::make_pair(vpad, wpad);
 }
 
+void InputManager::sync_sdl_configured_guids() const
+{
+	std::shared_lock lock(m_mutex);
+	sync_sdl_configured_guids_locked();
+}
+
 void InputManager::sync_sdl_configured_guids_locked() const
 {
 #ifdef HAS_SDL
@@ -628,7 +640,7 @@ void InputManager::apply_game_profile()
 	{
 		if (profiles[i] && !profiles[i]->empty())
 		{
-			if (load_internal(i, profiles[i].value(), false))
+			if (load_internal(i, profiles[i].value()))
 			{
 				any_loaded = true;
 				m_is_gameprofile_set[i] = true;

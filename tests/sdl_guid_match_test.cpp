@@ -248,6 +248,43 @@ namespace
 		}
 	}
 
+	void TestSameSlotReplacementClearsOldGuidBeforeConnect()
+	{
+		const SDL_GUID old_slot_sdl3 = ParseHexGuid("0300b8c97e0500000920000000006800");
+		const SDL_GUID new_slot_sdl2 = ParseHexGuid("030000007e0500000920000000006800");
+		const std::vector<SDL_GUID> connected = {old_slot_sdl3};
+
+		// Before the replaced slot's old SDL3 GUID is cleared from configured_guids,
+		// the newly loaded legacy SDL2 GUID would self-block on its own slot.
+		{
+			const std::vector<SDL_GUID> stale_configured = {old_slot_sdl3};
+			bool used_fallback = false;
+			CHECK(SDLGuidMatch::MatchGamepadIndex(0, new_slot_sdl2, connected, &used_fallback, stale_configured) == -1);
+			CHECK(!used_fallback);
+		}
+
+		// Once set_controller() swaps the slot and syncs configured_guids before connect(),
+		// the old SDL3 GUID is gone and the legacy SDL2 profile connects cleanly to slot 0.
+		{
+			const std::vector<SDL_GUID> replaced_configured = {new_slot_sdl2};
+			bool used_fallback = false;
+			CHECK(SDLGuidMatch::MatchGamepadIndex(0, new_slot_sdl2, connected, &used_fallback, replaced_configured) == 0);
+			CHECK(used_fallback);
+		}
+
+		// Removing another slot's exact SDL3 controller and syncing configured_guids
+		// immediately releases slot 0 for a waiting legacy SDL2 profile.
+		{
+			const std::vector<SDL_GUID> before_remove = {new_slot_sdl2, old_slot_sdl3};
+			const std::vector<SDL_GUID> after_remove = {new_slot_sdl2};
+			bool used_fallback = false;
+			CHECK(SDLGuidMatch::MatchGamepadIndex(0, new_slot_sdl2, connected, &used_fallback, before_remove) == -1);
+			CHECK(!used_fallback);
+			CHECK(SDLGuidMatch::MatchGamepadIndex(0, new_slot_sdl2, connected, &used_fallback, after_remove) == 0);
+			CHECK(used_fallback);
+		}
+	}
+
 	void TestZeroVidPidAndNonStandardGuidsRejectedForFallback()
 	{
 		const SDL_GUID zero_both_a = ParseHexGuid("03000000000000000000000000000000");
@@ -284,6 +321,7 @@ int main()
 	TestBusTypeMatchingRules();
 	TestVirtualGuidsRejectedFromFallback();
 	TestCrossProfileExactMatchNotHijacked();
+	TestSameSlotReplacementClearsOldGuidBeforeConnect();
 	TestZeroVidPidAndNonStandardGuidsRejectedForFallback();
 
 	if (g_failures != 0)
