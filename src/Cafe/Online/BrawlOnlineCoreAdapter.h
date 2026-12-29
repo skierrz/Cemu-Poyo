@@ -375,6 +375,7 @@ namespace BrawlOnlineCore
 	void StageSetupOnGameResult(uint8_t winnerPort, uint16_t stageId);
 	void StageSetupOnGameNotCounted();
 	void StageSetupOnGameDesyncRestart(uint16_t stageId, uint8_t stageForm = 0u);
+	void StageSetupRefreshStepTimer();
 	StageSetupView StageSetupCurrent();
 
 	// ---- Wave 2: Ranked Reporting & Elo (Online::Ranked) ----

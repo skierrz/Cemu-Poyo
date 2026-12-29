@@ -1571,6 +1571,17 @@ namespace BrawlOnlineCore
 #endif
 	}
 
+	void StageSetupRefreshStepTimer()
+	{
+		FORGLORY_DELEGATE_VOID(StageSetupRefreshStepTimer);
+#ifdef CEMU_HAS_BRAWL_ONLINE_CORE
+		std::lock_guard lk(g_mtx);
+		if (!g_stageSetup.active || !g_stageSetup.actionHistory.empty())
+			return;
+		g_stageSetup.stepStartedAt = std::chrono::steady_clock::now();
+#endif
+	}
+
 	StageSetupView StageSetupCurrent()
 	{
 		FORGLORY_DELEGATE_RET(StageSetupCurrent);

@@ -898,6 +898,9 @@ namespace Smash4Online::Detail
 					// Invoke PracticeScene's own match/stage setup helpers (from 0x02177290 & 0x02fdcb54).
 					// kVaStageSetPractice (0x03014D3C) rebuilds MatchPlayerSetup[0..7] via BuildMatchFromCSS (0x03012D34),
 					// so ApplyPostBuildMatchSetup MUST run after it to preserve padSlot, nametag, specials, and Mii FFL.
+					// Smoothly fade CSS audio out across the PracticeScene load boundary so
+					// waiting-room transitions never hard-underrun or glitch during stage load.
+					Rollback::NotifyHostAudioTransitionFade();
 					PoyoBridge::CallGuest(ctx, kVaStageInit1, 0u);
 					PoyoBridge::CallGuest(ctx, kVaStageInit2);
 					// Explicitly set internal stage 0x62 ("stage/other/OnlineTraining_f") matching retail
@@ -1887,6 +1890,7 @@ namespace Smash4Online::Detail
 			}
 			g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 			g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
+			g_cssVisitMiiRestore.Reset();
 			if (isOnlineCss)
 			{
 				g_cssAutoJoinedThisEntry = false;
@@ -1895,6 +1899,7 @@ namespace Smash4Online::Detail
 				g_roomSlotTransitionFrame = 0;
 				g_panelP1McForced = false;
 				g_lastCommittedPanel.fill({});
+				g_cssCoinPosSync.ResetAll();
 			}
 			if (isOnlineCss && !g_seenCssEnterState)
 			{
@@ -2128,6 +2133,7 @@ namespace Smash4Online::Detail
 			}
 			g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 			g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
+			g_cssVisitMiiRestore.Reset();
 			(void)RestoreRememberedNameTagToCssSlot(retSlot);
 			g_pendingLrasAbort.store(false, std::memory_order_release);
 			g_pendingMeleeAbortFlags.store(false, std::memory_order_release);

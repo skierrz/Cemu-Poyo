@@ -1629,6 +1629,10 @@ namespace Smash4Online::Detail
 		}
 		if (winnerSlot < 0)
 			g_forceClear1v1P2Panel.store(true, std::memory_order_release);
+		bool restorePrePlacedMii = false;
+		uint8_t restorePrePlacedFid = 0xFFu;
+		uint32_t restorePrePlacedMiiSlot = kMiiSlotInvalid;
+		bool restorePrePlacedAllowCustomSize = false;
 		{
 			std::lock_guard lk(g_mtx);
 			g_activeSetup = setup;
@@ -1671,6 +1675,13 @@ namespace Smash4Online::Detail
 					g_pendingLocalCommitFid = g_rememberedFighterId;
 					g_pendingLocalCommitCid = g_rememberedCostumeId;
 					g_pendingLocalCommitTeam = 0u;
+					if (g_rememberedFighterId >= 1u && g_rememberedFighterId <= 3u)
+					{
+						restorePrePlacedMii = true;
+						restorePrePlacedFid = g_rememberedFighterId;
+						restorePrePlacedMiiSlot = g_rememberedMiiSlot;
+						restorePrePlacedAllowCustomSize = g_activeSetup.allowCustomMiiSize;
+					}
 				}
 			}
 			else
@@ -1684,6 +1695,19 @@ namespace Smash4Online::Detail
 				g_cssReadyBannerShown = false;
 			g_cssMsbtRefreshPending = true;
 		}
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (restorePrePlacedMii)
+		{
+			const uint32_t restoredSlot = ForGloryOnline::Extensions::RestoreCustomMiiToGuestCssSlot(
+				0u, restorePrePlacedFid, restorePrePlacedMiiSlot, restorePrePlacedAllowCustomSize,
+				/*injectGuestMiiManager=*/true);
+			if (restoredSlot < ForGloryOnline::Hygiene::kMaxValidMiiSaveSlots)
+			{
+				std::lock_guard lk(g_mtx);
+				g_rememberedMiiSlot = restoredSlot;
+			}
+		}
+#endif
 		// Ranked rated-leave boundary (BrawlOnline GameBridge.cpp parity): once opponent name is shown
 		// in Game 1 Blind Pick, disconnecting is rated (no free dodge).
 		if (ho.mode == BrawlOnlineCore::SearchMode::Ranked && BrawlOnlineCore::IsAvailable() && g_coreInited)

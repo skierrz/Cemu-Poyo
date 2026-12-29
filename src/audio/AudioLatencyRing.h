@@ -867,6 +867,7 @@ public:
 			const double relaxTau = slowPace ? kSlowPaceRateSmoothTauSec : kRateSmoothTauSec;
 			m_skewRate += (relaxRate - m_skewRate) * std::min(1.0, dt / relaxTau);
 
+			const size_t minSevereMissing = std::max<size_t>(1u, static_cast<size_t>(m_sampleRate) / 200u); // 5 ms (240 frames @ 48 kHz)
 			if (canRampS16 && !m_inUnderrun)
 			{
 				m_inUnderrun = true;
@@ -880,9 +881,11 @@ public:
 					if (m_consecutiveUnderruns < 16u)
 						++m_consecutiveUnderruns;
 					m_cleanPlaybackFrames = 0u;
-					// Only enter multi-callback silence re-priming on severe (>= 50% missing or empty)
-					// or repeated starvation; a 1-sample micro-jitter fades cleanly without a 30-45 ms hole.
-					const bool severeStarvation = (produced == 0u) || (missing * 2u >= nframes) || (m_consecutiveUnderruns >= 2u);
+					// Only enter multi-callback silence re-priming on severe (>= 5 ms and >= 50% missing)
+					// or repeated starvation; tiny single-block/sub-5ms underruns fade cleanly without a 30-45 ms hole.
+					const bool severeStarvation =
+						(m_consecutiveUnderruns >= 2u) ||
+						(missing >= minSevereMissing && ((produced == 0u) || (missing * 2u >= nframes)));
 					if (severeStarvation)
 					{
 						m_repriming = true;
@@ -896,12 +899,26 @@ public:
 					m_underrunFadeRem = 0;
 				}
 			}
+			else if (canRampS16 && m_inUnderrun && !m_repriming && m_hasOutput)
+			{
+				if (m_consecutiveUnderruns < 16u)
+					++m_consecutiveUnderruns;
+				m_cleanPlaybackFrames = 0u;
+				if (m_consecutiveUnderruns >= 2u)
+				{
+					m_repriming = true;
+					m_reprimingAtomic.store(true, std::memory_order_release);
+					++m_stats.reprimeEvents;
+				}
+			}
 			else if (!canRampS16 && m_hasOutput && !m_repriming)
 			{
 				if (m_consecutiveUnderruns < 16u)
 					++m_consecutiveUnderruns;
 				m_cleanPlaybackFrames = 0u;
-				const bool severeStarvation = (produced == 0u) || (missing * 2u >= nframes) || (m_consecutiveUnderruns >= 2u);
+				const bool severeStarvation =
+					(m_consecutiveUnderruns >= 2u) ||
+					(missing >= minSevereMissing && ((produced == 0u) || (missing * 2u >= nframes)));
 				if (severeStarvation)
 				{
 					m_repriming = true;

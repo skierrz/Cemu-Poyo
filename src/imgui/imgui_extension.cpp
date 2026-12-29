@@ -1,4 +1,5 @@
 #include "imgui_extension.h"
+#include "imgui_cjk_fallback.h"
 #include "WindowSystem.h"
 #include <atomic>
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
@@ -121,6 +122,8 @@ void ImGui_PrecacheFonts()
 #else
 		io.Fonts->AddFontFromMemoryTTF((void*)g_fontawesome_data, (int)g_fontawesome_size, (float)size, &cfgmerge, icon_ranges);
 #endif
+
+		(void)ImGuiCjkFallback::MergeJapaneseFallbackIntoAtlas(io.Fonts, static_cast<float>(size));
 
 		g_imgui_fonts[(int)size] = font;
 		rebuilt = true;

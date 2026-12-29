@@ -3871,6 +3871,61 @@ void TestBgmSingleSlotSwitchRollbackAndPostMatchAba()
 	std::printf("  [PASS] BgmStream single-slot switch, F->F+1 rollback shift, and post-match ABA protection (#290/#271/#238)\n");
 }
 
+void TestTinySingleBlockUnderrunNoReprimeBlackout()
+{
+	// 1. Small 3ms WASAPI callback (144 frames < 5 ms threshold): a single isolated empty callback
+	//    must fade smoothly without triggering a full 30-45 ms m_repriming blackout.
+	{
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		std::vector<int16_t> blk(kBlockFrames * kChannels, 9000);
+		std::vector<int16_t> out(144 * kChannels, 0);
+		CHECK(ring.PushBlock(blk.data(), kDelayBlocks)); // 576
+		for (int i = 0; i < 4; ++i)
+			CHECK(ring.Pull(out.data(), 144, kDelayBlocks) == 144); // drains to 0 cleanly
+		CHECK(ring.BufferedFrames() == 0u);
+		// Single 3ms callback underrun (missing=144 < 240 frames / 5 ms): NO reprime blackout!
+		CHECK(ring.Pull(out.data(), 144, kDelayBlocks) == 144);
+		CHECK(ring.GetStats().underrunEvents == 1u);
+		CHECK(!ring.IsRepriming());
+		CHECK(ring.GetStats().reprimeEvents == 0u);
+		// Next block arrives -> resumes immediately on next pull without multi-callback silence hole!
+		CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+		CHECK(ring.Pull(out.data(), 144, kDelayBlocks) == 144);
+		CHECK(!ring.IsRepriming());
+		CHECK(ring.GetStats().reprimeEvents == 0u);
+	}
+
+	// 2. Small 5.3ms WASAPI callback (256 frames): 120/256 (missing=136 < 240 frames) stays non-repriming.
+	{
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		std::vector<int16_t> blk(kBlockFrames * kChannels, 8000);
+		std::vector<int16_t> out(456 * kChannels, 0);
+		CHECK(ring.PushBlock(blk.data(), kDelayBlocks)); // 576
+		CHECK(ring.Pull(out.data(), 456, kDelayBlocks) == 456); // 120 left
+		CHECK(ring.Pull(out.data(), 256, kDelayBlocks) == 256); // 136 missing (< 5 ms)
+		CHECK(ring.GetStats().underrunEvents == 1u);
+		CHECK(!ring.IsRepriming());
+		CHECK(ring.GetStats().reprimeEvents == 0u);
+	}
+
+	// 3. Sustained starvation: tiny partial underrun on callback #1 followed by empty callback #2
+	//    (while m_inUnderrun is already true) MUST engage reprime on callback #2 cleanly.
+	{
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		std::vector<int16_t> blk(kBlockFrames * kChannels, 8500);
+		std::vector<int16_t> out(480 * kChannels, 0);
+		CHECK(ring.PushBlock(blk.data(), kDelayBlocks)); // 576
+		CHECK(ring.Pull(out.data(), 276, kDelayBlocks) == 276); // 300 left
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480); // 180 missing (< 5 ms) -> no reprime
+		CHECK(!ring.IsRepriming());
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480); // 2nd consecutive callback still empty -> reprime!
+		CHECK(ring.IsRepriming());
+		CHECK(ring.GetStats().reprimeEvents == 1u);
+	}
+	REACHED("tiny_single_block_underrun_no_reprime_blackout");
+	std::printf("  [PASS] Tiny single-block underrun non-reprime & sustained starvation recovery\n");
+}
+
 } // namespace
 
 int main()
@@ -3898,6 +3953,7 @@ int main()
 	TestSlowPeer495FpsZeroUnderrunAndRecovery();
 	TestSlowPeerNoticeBrawlOnlineParity();
 	TestBgmSingleSlotSwitchRollbackAndPostMatchAba();
+	TestTinySingleBlockUnderrunNoReprimeBlackout();
 
 	// Verify all required deep-path REACHED() counters fired
 	const char* requiredTags[] = {
@@ -3970,6 +4026,7 @@ int main()
 		"bgm_post_match_aba_pause_excluded_and_pin_held",
 		"bgm_post_match_aba_replaced_stream_skipped",
 		"bgm_post_match_pinch_stream_stopped_and_unpinned",
+		"tiny_single_block_underrun_no_reprime_blackout",
 	};
 	for (const char* tag : requiredTags)
 	{

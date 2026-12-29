@@ -7,6 +7,7 @@
 #include "Common/CafeString.h"
 #include "config/ActiveSettings.h"
 #include "imgui/imgui_extension.h"
+#include "imgui/imgui_cjk_fallback.h"
 #include "util/helpers/helpers.h"
 
 #include <zlib.h>
@@ -1435,7 +1436,8 @@ namespace
 		ExtractVanillaStockIconsToCacheIfMissing(lsMap);
 	}
 
-	void RegisterOneFont(ImFontAtlas* atlas, void* fallbackTtfData, int fallbackTtfSize, ExtractedBitmapFont& f)
+	void RegisterOneFont(ImFontAtlas* atlas, void* fallbackTtfData, int fallbackTtfSize, ExtractedBitmapFont& f,
+	                     bool mergeCjkFallback)
 	{
 		if (f.glyphs.empty() || f.imFont != nullptr)
 			return;
@@ -1447,6 +1449,8 @@ namespace
 		f.imFont = atlas->AddFontFromMemoryTTF(fallbackTtfData, fallbackTtfSize, f.targetSize, &cfg, kSpaceOnlyRange);
 		if (!f.imFont)
 			return;
+		if (mergeCjkFallback)
+			(void)ImGuiCjkFallback::MergeJapaneseFallbackIntoAtlas(atlas, f.targetSize);
 		for (auto& g : f.glyphs)
 		{
 			const ImVec2 off(g.bearX, f.ascent - g.bearY);
@@ -1626,11 +1630,12 @@ void RegisterAtlasFonts(ImFontAtlas* atlas, void* fallbackTtfData, int fallbackT
 	if (g_loadState.load(std::memory_order_acquire) != 2 || !atlas || !fallbackTtfData || fallbackTtfSize <= 0)
 		return;
 	std::lock_guard lk(g_mtx);
-	RegisterOneFont(atlas, fallbackTtfData, fallbackTtfSize, g_folkDisplay);
-	RegisterOneFont(atlas, fallbackTtfData, fallbackTtfSize, g_folkSmall);
-	RegisterOneFont(atlas, fallbackTtfData, fallbackTtfSize, g_gothicBody);
-	RegisterOneFont(atlas, fallbackTtfData, fallbackTtfSize, g_gothicSmall);
-	RegisterOneFont(atlas, fallbackTtfData, fallbackTtfSize, g_extraIcons);
+	// Register body/small fonts before 40px display so primary text fonts always get full Kanji budget.
+	RegisterOneFont(atlas, fallbackTtfData, fallbackTtfSize, g_gothicSmall, true);
+	RegisterOneFont(atlas, fallbackTtfData, fallbackTtfSize, g_folkSmall, true);
+	RegisterOneFont(atlas, fallbackTtfData, fallbackTtfSize, g_gothicBody, true);
+	RegisterOneFont(atlas, fallbackTtfData, fallbackTtfSize, g_folkDisplay, true);
+	RegisterOneFont(atlas, fallbackTtfData, fallbackTtfSize, g_extraIcons, false);
 	g_fontsRegisteredInAtlas.store(true, std::memory_order_release);
 }
 

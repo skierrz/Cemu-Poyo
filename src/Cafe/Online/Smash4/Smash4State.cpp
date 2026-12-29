@@ -366,6 +366,8 @@ namespace Smash4Online::Detail
 	std::string g_rememberedNameTag;
 	uint8_t g_rememberedNameTagIdx = 120u;
 	std::atomic<bool> g_restoredNameTagThisCssVisit{ false };
+	CssVisitMiiRestoreState g_cssVisitMiiRestore{};
+	CssCoinPositionSyncState g_cssCoinPosSync{};
 	std::atomic<uint64_t> g_activeMatchSeedAtomic{ 0 };
 	std::array<bool, 3> g_prevInMatchPlus{};
 	bool g_prevLocalNetPlus = false;
@@ -933,8 +935,7 @@ namespace Smash4Online::Detail
 		{
 			if (!sceneName || len == 0u)
 				return false;
-			const std::string_view sv(sceneName, len);
-			return sv == "TrainingScene" || sv == "MeleeScene" || sv == "PracticeScene";
+			return ShouldArmSceneLoadSyncCompileForScene(std::string_view(sceneName, len));
 		}
 
 		void Arm(const char* sceneName, size_t len) noexcept
@@ -1012,10 +1013,10 @@ namespace Smash4Online
 
 	bool ShouldForceSyncPipelineCompile() noexcept
 	{
-		// Keep upstream Cemu-Poyo async Vulkan/Metal pipeline compilation enabled everywhere for TV/DRC
-		// and 3D gameplay, while synchronously compiling tiny one-shot offscreen color RTT bakes
-		// (<=1024x1024) during the bounded 2.5s Mii or scene-load (TrainingScene / MeleeScene /
-		// PracticeScene) bake window so cold caches never drop fighter/Mii RTT bakes (offline or online).
+		// Keep upstream Cemu-Poyo async Vulkan/Metal pipeline compilation enabled everywhere for TV/DRC,
+		// TrainingScene, PracticeScene, and 3D gameplay, while synchronously compiling tiny one-shot
+		// offscreen color RTT bakes (<=1024x1024) during the bounded 2.5s Mii or MeleeScene bake window
+		// so cold caches never drop fighter/Mii RTT bakes (offline or online).
 		bool miiBakeActive = false;
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())

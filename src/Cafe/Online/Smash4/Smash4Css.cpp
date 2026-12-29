@@ -1195,30 +1195,31 @@ namespace Smash4Online::Detail
 	// Mod-agnostic coin positioning (fixes #240 on 4xM shifted face_NNN tiles):
 	// Queries Smash 4's live PanelMgr::getFighterIconPos (0x028C0B44 -> r3=xBits, r4=yBits)
 	// populated from the mounted chara.lm and applies CssCoin::setPos (0x028A2CD0), matching
-	// retail 0x0204F618..0x0204F638 exactly.
-	static void SyncPlacedCoinPositionToFighterTile(
+	// retail 0x0204F618..0x0204F638 exactly. Returns true iff PanelMgr yielded a valid non-zero
+	// icon position and CssCoin::setPos executed.
+	static bool SyncPlacedCoinPositionToFighterTile(
 		PoyoBridge::GuestHookContext& ctx,
 		int slotIdx,
 		uint8_t fighterId) noexcept
 	{
 		if (slotIdx < 0 || slotIdx >= 4 || fighterId == 0xFFu)
-			return;
+			return false;
 		if (!g_hasPanelMgrGetFighterIconPos || !g_hasCssCoinSetPos)
-			return;
+			return false;
 		if (!memory_isAddressRangeAccessible(kVaPanelMgrPtr, 4u) ||
 		    !memory_isAddressRangeAccessible(kVaCssCursorManagerPtr, 4u))
-			return;
+			return false;
 		const uint32_t panelMgr = ReadBE32(kVaPanelMgrPtr);
 		const uint32_t cursorMgr = ReadBE32(kVaCssCursorManagerPtr);
 		if (panelMgr < 0x10000000u || cursorMgr < 0x10000000u ||
 		    !memory_isAddressRangeAccessible(cursorMgr + 0x34u + static_cast<uint32_t>(slotIdx) * 4u, 4u))
-			return;
+			return false;
 		const uint32_t coin = ReadBE32(cursorMgr + 0x34u + static_cast<uint32_t>(slotIdx) * 4u);
 		if (coin < 0x10000000u || !memory_isAddressRangeAccessible(coin, 0x38u))
-			return;
+			return false;
 		const uint32_t posVa = VaCoinPosScratch();
 		if (posVa == 0u || !memory_isAddressRangeAccessible(posVa, 8u))
-			return;
+			return false;
 
 		const uint32_t savedR3 = ctx.gpr[3];
 		const uint32_t savedR4 = ctx.gpr[4];
@@ -1228,15 +1229,53 @@ namespace Smash4Online::Detail
 		float fy = 0.0f;
 		std::memcpy(&fx, &posRes.r3, sizeof(float));
 		std::memcpy(&fy, &posRes.r4, sizeof(float));
-		if (std::isfinite(fx) && std::isfinite(fy) && (std::fabs(fx) >= 0.5f || std::fabs(fy) >= 0.5f))
+		bool applied = false;
+		if (IsValidCssFighterIconPos(fx, fy))
 		{
 			WriteU8(coin + 0x24u, 0u);
 			WriteBE32(posVa + 0u, posRes.r3);
 			WriteBE32(posVa + 4u, posRes.r4);
 			PoyoBridge::CallGuest(ctx, kVaCssCoinSetPos, coin, posVa);
+			applied = true;
 		}
 		ctx.gpr[3] = savedR3;
 		ctx.gpr[4] = savedR4;
+		return applied;
+	}
+
+	static void SyncPlacedCoinAndTrack(
+		PoyoBridge::GuestHookContext& ctx,
+		int slotIdx,
+		uint8_t fighterId) noexcept
+	{
+		const bool ok = SyncPlacedCoinPositionToFighterTile(ctx, slotIdx, fighterId);
+		std::lock_guard lk(g_mtx);
+		g_cssCoinPosSync.RecordAttempt(slotIdx, fighterId, ok);
+	}
+
+	static void RetryUnsyncedPlacedCoinsOnCssFrame(
+		PoyoBridge::GuestHookContext& ctx,
+		int localSlotIdx,
+		bool localCoinHeld,
+		bool forceRecheck) noexcept
+	{
+		for (int slotIdx = 0; slotIdx < 4; ++slotIdx)
+		{
+			const uint32_t sb = kVaCssSelectionBlock + static_cast<uint32_t>(slotIdx) * kCssSlotStride;
+			if (!memory_isAddressRangeAccessible(sb + 0x18u, 0x10u))
+				continue;
+			const uint8_t kind = ReadU8(sb + 0x18u + 0x06u);
+			const uint8_t fid = ReadU8(sb + 0x18u + 0x02u);
+			const bool isHeld = (slotIdx == localSlotIdx) ? localCoinHeld : false;
+			const bool placed = (kind == 2u && fid != 0xFFu && !isHeld);
+			bool needSync = false;
+			{
+				std::lock_guard lk(g_mtx);
+				needSync = g_cssCoinPosSync.ShouldSyncSlot(slotIdx, placed, fid, forceRecheck);
+			}
+			if (needSync)
+				SyncPlacedCoinAndTrack(ctx, slotIdx, fid);
+		}
 	}
 
 	static uint32_t ResolvePanelWinWidgetForSlot(
@@ -2786,12 +2825,17 @@ namespace Smash4Online::Detail
 			WriteU8(sb + 0x18u + 0x07u, liveFid);
 			WriteU8(sb + 0x18u + 0x08u, liveCid);
 			ClearNonMiiCssSlotCustomMoveFields(sb, 2u, liveFid);
+			uint32_t autoDropPreservedMiiSlot = kMiiSlotInvalid;
+			bool autoDropAllowCustomSize = false;
 			{
 				const uint32_t liveMiiSlot = (liveFid >= 1u && liveFid <= 3u && memory_isAddressRangeAccessible(sb + 0x18u + 0x40u, 4u))
 					? ReadBE32(sb + 0x18u + 0x40u) : 0xFFFFFFFFu;
 				std::lock_guard lk(g_mtx);
 				const uint32_t preservedMiiSlot = ForGloryOnline::Hygiene::ResolveObservedCssRememberedMiiSlot(
-					liveFid, liveMiiSlot, g_rememberedFighterId, g_rememberedMiiSlot, /*cssFrame=*/0u);
+					liveFid, liveMiiSlot, g_rememberedFighterId, g_rememberedMiiSlot, /*cssFrame=*/0u,
+					ForGloryOnline::Hygiene::kCssNameTagSettleFrame, /*customMiiRestoredThisVisit=*/false);
+				autoDropPreservedMiiSlot = preservedMiiSlot;
+				autoDropAllowCustomSize = g_activeSetup.allowCustomMiiSize;
 				g_localCoinPlaced = true;
 				g_localLiveFighterId = liveFid;
 				g_localLiveCostumeId = liveCid;
@@ -2804,7 +2848,24 @@ namespace Smash4Online::Detail
 				g_pendingLocalCommitFid = liveFid;
 				g_pendingLocalCommitCid = liveCid;
 				g_pendingLocalCommitTeam = team;
+				g_cssCoinPosSync.InvalidateSlot(localSlot);
 			}
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (liveFid >= 1u && liveFid <= 3u && localSlot >= 0 && localSlot < 8)
+			{
+				const uint32_t restoredSlot = ForGloryOnline::Extensions::RestoreCustomMiiToGuestCssSlot(
+					static_cast<uint32_t>(localSlot),
+					liveFid,
+					autoDropPreservedMiiSlot,
+					autoDropAllowCustomSize,
+					/*injectGuestMiiManager=*/true);
+				if (restoredSlot < ForGloryOnline::Hygiene::kMaxValidMiiSaveSlots)
+				{
+					std::lock_guard lk(g_mtx);
+					g_rememberedMiiSlot = restoredSlot;
+				}
+			}
+#endif
 			coinPlaced = true;
 			autoDropped = true;
 			cemuLog_log(LogType::Force, "[Smash4OnlineUI] START auto-dropped coin onto slot={} fighter={} costume={} team={}",
@@ -2841,17 +2902,58 @@ namespace Smash4Online::Detail
 			lockedTag = smash4_online::filter_synced_custom_nametag(lockedTag);
 #endif
 			const uint8_t lockedFid = (liveFid != 0xFFu) ? liveFid : 4u;
+			bool allowCustomSizeNow = false;
+			uint32_t preRemMiiSlot = kMiiSlotInvalid;
+			uint8_t preRemFid = 0xFFu;
+			uint32_t cssFrameNow = 0u;
+			{
+				std::lock_guard lk(g_mtx);
+				allowCustomSizeNow = g_activeSetup.allowCustomMiiSize;
+				preRemMiiSlot = g_rememberedMiiSlot;
+				preRemFid = g_rememberedFighterId;
+				cssFrameNow = g_cssUpdateFrame;
+			}
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (IsMiiUiFighter(lockedFid) && localSlot >= 0 && localSlot < 8)
+			{
+				const uint32_t preLiveMiiSlot = memory_isAddressRangeAccessible(sb + 0x18u + 0x40u, 4u)
+					? ReadBE32(sb + 0x18u + 0x40u)
+					: kMiiSlotInvalid;
+				const bool miiRestoredPre = !autoDropped && g_cssVisitMiiRestore.IsRestored();
+				const uint32_t wantedMiiSlot = ForGloryOnline::Hygiene::ResolveObservedCssRememberedMiiSlot(
+					lockedFid, preLiveMiiSlot, preRemFid, preRemMiiSlot,
+					autoDropped ? 0u : cssFrameNow,
+					ForGloryOnline::Hygiene::kCssNameTagSettleFrame,
+					miiRestoredPre);
+				if (wantedMiiSlot < ForGloryOnline::Hygiene::kMaxValidMiiSaveSlots &&
+				    (autoDropped || preLiveMiiSlot != wantedMiiSlot))
+				{
+					const uint32_t restoredSlot = ForGloryOnline::Extensions::RestoreCustomMiiToGuestCssSlot(
+						static_cast<uint32_t>(localSlot),
+						lockedFid,
+						wantedMiiSlot,
+						allowCustomSizeNow,
+						/*injectGuestMiiManager=*/true);
+					if (restoredSlot < ForGloryOnline::Hygiene::kMaxValidMiiSaveSlots)
+					{
+						std::lock_guard lk(g_mtx);
+						g_rememberedMiiSlot = restoredSlot;
+					}
+				}
+			}
+#endif
 			const uint32_t liveMiiSlotNow = (IsMiiUiFighter(lockedFid) && memory_isAddressRangeAccessible(sb + 0x18u + 0x40u, 4u))
 				? ReadBE32(sb + 0x18u + 0x40u)
 				: kMiiSlotInvalid;
-			bool allowCustomSizeNow = false;
 			uint32_t remMiiSlotNow = kMiiSlotInvalid;
 			{
 				std::lock_guard lk(g_mtx);
 				allowCustomSizeNow = g_activeSetup.allowCustomMiiSize;
 				g_rememberedMiiSlot = ForGloryOnline::Hygiene::ResolveObservedCssRememberedMiiSlot(
 					lockedFid, liveMiiSlotNow, g_rememberedFighterId, g_rememberedMiiSlot,
-					autoDropped ? 0u : g_cssUpdateFrame);
+					autoDropped ? 0u : g_cssUpdateFrame,
+					ForGloryOnline::Hygiene::kCssNameTagSettleFrame,
+					!autoDropped && g_cssVisitMiiRestore.IsRestored());
 				remMiiSlotNow = g_rememberedMiiSlot;
 			}
 			PlayerSetup lockedMiiScratch{};
@@ -3184,6 +3286,7 @@ namespace Smash4Online::Detail
 		{
 			g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 			g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
+			g_cssVisitMiiRestore.Reset();
 		}
 
 		if (firstFrame)
@@ -3195,11 +3298,13 @@ namespace Smash4Online::Detail
 				g_restoredPickActive = false;
 				g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 				g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
+				g_cssVisitMiiRestore.Reset();
 				g_lastRoomLocalSlot = -1;
 				g_roomSlotTransitionFrame = 0;
 				g_cssCoinEntrySnapPending = true;
 				g_panelP1McForced = false;
 				g_lastCommittedPanel.fill({});
+				g_cssCoinPosSync.ResetAll();
 			}
 			SeedInitialLocalPadSourceIfUnchosen();
 			ApplyOnlineCssRulesAndAutoJoin(true);
@@ -3345,14 +3450,19 @@ namespace Smash4Online::Detail
 						g_restoredPickThisVisit = false;
 						g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 						g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
+						g_cssVisitMiiRestore.Reset();
 						g_roomLocalReady = false;
 						if (!g_charPickActive)
 							g_onlineCssLock = false;
 						g_panelTexts.fill({});
 						g_cssLastPanelOccMask = 0xFFu;
 						if (oldLocalSlot >= 0 && oldLocalSlot < 4)
+						{
 							g_lastCommittedPanel[oldLocalSlot] = {};
+							g_cssCoinPosSync.InvalidateSlot(oldLocalSlot);
+						}
 						g_lastCommittedPanel[rmSlotProbe.localSlot] = {};
+						g_cssCoinPosSync.InvalidateSlot(rmSlotProbe.localSlot);
 						const bool restoreRoomPostMatch = g_returningFromRoomMatch;
 						g_returningFromRoomMatch = false;
 						if (nativeAlreadyPlaced)
@@ -3380,7 +3490,7 @@ namespace Smash4Online::Detail
 				{
 					// Native 0x0204F5A8 + 0x0204F80C already placed coin & home-panel hand; confirm
 					// exact live PanelMgr tile alignment (4xM shifted tiles) without touching cursor!
-					SyncPlacedCoinPositionToFighterTile(ctx, rmSlotProbe.localSlot, remFid);
+					SyncPlacedCoinAndTrack(ctx, rmSlotProbe.localSlot, remFid);
 				}
 				if (transitioned)
 				{
@@ -3517,12 +3627,12 @@ namespace Smash4Online::Detail
 							PrepareSlotEntry92(dst, 0, false, s0Kind, s0Fid, s0Cid, s0Team);
 							PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, 0u, slotEntryVa);
 							if (s0Kind == 2u && s0Fid != 0xFFu)
-								SyncPlacedCoinPositionToFighterTile(ctx, 0, s0Fid);
+								SyncPlacedCoinAndTrack(ctx, 0, s0Fid);
 						}
 						g_inCommitSlotEntry = false;
 						if (!localHeldEmpty)
 						{
-							SyncPlacedCoinPositionToFighterTile(ctx, newSlot, initFid);
+							SyncPlacedCoinAndTrack(ctx, newSlot, initFid);
 							ApplyLocalCursorSelectedState(newSlot);
 							std::lock_guard lk(g_mtx);
 							g_cssCoinEntrySnapPending = false;
@@ -3754,7 +3864,7 @@ namespace Smash4Online::Detail
 				ctx.gpr[3] = savedR3;
 				ctx.gpr[4] = savedR4;
 				if (cFid != 0xFFu)
-					SyncPlacedCoinPositionToFighterTile(ctx, cSlot, cFid);
+					SyncPlacedCoinAndTrack(ctx, cSlot, cFid);
 				if (cSlot == localSlotIdx && cFid != 0xFFu)
 					ApplyLocalCursorSelectedState(localSlotIdx);
 				std::lock_guard lk(g_mtx);
@@ -3842,6 +3952,8 @@ namespace Smash4Online::Detail
 		std::vector<BoundLumenText> textsToFlush;
 		bool restoreCustomMiiInGuestNow = false;
 		uint32_t restoreCustomMiiSlotNow = ForGloryOnline::Hygiene::kInvalidMiiSaveSlot;
+		bool markCustomMiiRestoredAfterSettle = false;
+		const bool miiRestoredThisVisit = g_cssVisitMiiRestore.IsRestored();
 		{
 			std::lock_guard lk(g_mtx);
 			g_localCoinPlaced = coinPlaced;
@@ -3854,14 +3966,23 @@ namespace Smash4Online::Detail
 				const uint32_t liveMiiSlot = (liveFid >= 1u && liveFid <= 3u && memory_isAddressRangeAccessible(sb0 + 0x18u + 0x40u, 4u))
 					? ReadBE32(sb0 + 0x18u + 0x40u) : 0xFFFFFFFFu;
 				const uint32_t resolvedRemMiiSlot = ForGloryOnline::Hygiene::ResolveObservedCssRememberedMiiSlot(
-					liveFid, liveMiiSlot, g_rememberedFighterId, g_rememberedMiiSlot, cssF);
-				if (liveFid >= 1u && liveFid <= 3u &&
-				    cssF < ForGloryOnline::Hygiene::kCssNameTagSettleFrame &&
-				    resolvedRemMiiSlot < ForGloryOnline::Hygiene::kMaxValidMiiSaveSlots &&
-				    liveMiiSlot != resolvedRemMiiSlot)
+					liveFid, liveMiiSlot, g_rememberedFighterId, g_rememberedMiiSlot, cssF,
+					ForGloryOnline::Hygiene::kCssNameTagSettleFrame, miiRestoredThisVisit);
+				if (liveFid < 1u || liveFid > 3u)
+				{
+					g_cssVisitMiiRestore.Reset();
+				}
+				else if (ForGloryOnline::Hygiene::ShouldRestoreCustomMiiOnCssFrame(
+				             liveFid, liveMiiSlot, resolvedRemMiiSlot, cssF, miiRestoredThisVisit))
 				{
 					restoreCustomMiiInGuestNow = true;
 					restoreCustomMiiSlotNow = resolvedRemMiiSlot;
+				}
+				else if (resolvedRemMiiSlot < ForGloryOnline::Hygiene::kMaxValidMiiSaveSlots &&
+				         liveMiiSlot == resolvedRemMiiSlot &&
+				         cssF >= ForGloryOnline::Hygiene::kCssNameTagSettleFrame)
+				{
+					markCustomMiiRestoredAfterSettle = true;
 				}
 				g_hasRememberedPick = true;
 				g_rememberedFighterId = liveFid;
@@ -3882,13 +4003,25 @@ namespace Smash4Online::Detail
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (restoreCustomMiiInGuestNow && localSlotIdx >= 0 && localSlotIdx < 8)
 		{
-			(void)ForGloryOnline::Extensions::RestoreCustomMiiToGuestCssSlot(
+			const uint32_t restoredSlot = ForGloryOnline::Extensions::RestoreCustomMiiToGuestCssSlot(
 				static_cast<uint32_t>(localSlotIdx),
 				liveFid,
 				restoreCustomMiiSlotNow,
 				GetActiveOnlineCustomMiiSize(),
 				/*injectGuestMiiManager=*/true);
+			if (restoredSlot < ForGloryOnline::Hygiene::kMaxValidMiiSaveSlots &&
+			    cssF >= ForGloryOnline::Hygiene::kCssNameTagSettleFrame)
+			{
+				g_cssVisitMiiRestore.MarkRestored();
+			}
 		}
+		else if (markCustomMiiRestoredAfterSettle)
+		{
+			g_cssVisitMiiRestore.MarkRestored();
+		}
+#else
+		if (markCustomMiiRestoredAfterSettle)
+			g_cssVisitMiiRestore.MarkRestored();
 #endif
 
 		// Keep decided slots synced when coin is placed
@@ -4043,6 +4176,7 @@ namespace Smash4Online::Detail
 					if (prev.kind == kind && prev.fid == fid && prev.cid == cid && prev.team == team && prev.mockVer == mockVer)
 						return;
 					prev = { kind, fid, cid, team, mockVer };
+					g_cssCoinPosSync.InvalidateSlot(slotIdx);
 				}
 				const uint32_t slotEntryVa = VaSlotEntry92Scratch();
 				if (g_hasCommitSlotEntry && !g_inCommitSlotEntry && slotEntryVa != 0u && memory_isAddressRangeAccessible(slotEntryVa, 92))
@@ -4063,7 +4197,7 @@ namespace Smash4Online::Detail
 					ctx.gpr[3] = savedR3;
 					ctx.gpr[4] = savedR4;
 					if (kind == 2u && fid != 0xFFu)
-						SyncPlacedCoinPositionToFighterTile(ctx, slotIdx, fid);
+						SyncPlacedCoinAndTrack(ctx, slotIdx, fid);
 				}
 				else
 				{
@@ -4203,7 +4337,13 @@ namespace Smash4Online::Detail
 				g_cssLastTeamModeApplied = wantTeams ? 1 : 0;
 				g_cssLastMockVersionApplied = mockVer;
 				g_cssLastRulesSyncSig = curRulesSig;
+				// FFA <-> Team Battle / rule rebuilds reset native CSS coin visuals; re-sync all placed coins.
+				g_cssCoinPosSync.ResetAll();
 			}
+			// Retry any placed Room coins whose early PanelMgr::getFighterIconPos returned (0,0)
+			// or that were invalidated by a rules/FFA<->Teams rebuild or intro settle checkpoint.
+			if (cssF >= kRoomCssCursorReadyFrame)
+				RetryUnsyncedPlacedCoinsOnCssFrame(ctx, localRoomSlot, coinHeld, syncedRulesThisFrame || IsCssIntroSettleCheckpoint(cssF));
 			const bool canEditNow = (!room.inRoom || room.isHost) && (room.roomStatus == 0u);
 			const int canEditVal = canEditNow ? 1 : 0;
 			if (cssF >= 1u && (cssF == 1u || cssF == 20u || syncedRulesThisFrame || canEditVal != lastHeaderCanEdit))
@@ -4507,7 +4647,7 @@ namespace Smash4Online::Detail
 						ctx.gpr[3] = savedR3;
 						ctx.gpr[4] = savedR4;
 						if (wantKind == 2u && pairedFid != 0xFFu)
-							SyncPlacedCoinPositionToFighterTile(ctx, 1, pairedFid);
+							SyncPlacedCoinAndTrack(ctx, 1, pairedFid);
 					}
 					else
 					{
@@ -4593,7 +4733,10 @@ namespace Smash4Online::Detail
 				std::lock_guard lk(g_mtx);
 				g_cssLastTeamModeApplied = isTwosLive ? 1 : 0;
 				g_cssLastRulesSyncSig = curNonRoomRulesSig;
+				g_cssCoinPosSync.ResetAll();
 			}
+			if (cssF >= kRoomCssCursorReadyFrame)
+				RetryUnsyncedPlacedCoinsOnCssFrame(ctx, localSlotIdx, coinHeld, IsCssIntroSettleCheckpoint(cssF));
 			if (cssF >= 1u && g_hasLumenMcSetVisible)
 			{
 				const bool hideP2 = ShouldHidePanelPrompt(1, false);

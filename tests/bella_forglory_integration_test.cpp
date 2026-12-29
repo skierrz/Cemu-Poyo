@@ -13,6 +13,7 @@ namespace fs = std::filesystem;
 
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+#include "Cafe/Online/ForGlory/DesyncReportWriter.h"
 #include "Cafe/Online/ForGlory/ForGloryChatClient.h"
 #include "Cafe/Online/ForGlory/ForGloryChatText.h"
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
@@ -58,6 +59,7 @@ namespace fs = std::filesystem;
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <clocale>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -15685,6 +15687,293 @@ namespace
 
 		std::printf("  [PASS] Suite 66: v0.3.22 #298 Mii Catch-Up Pin, #296 4P Room Hydration & #297 LoopWatch Latch\n");
 	}
+
+	static void TestV0322DiscordBatchSixFixes()
+	{
+		// ---- 1A/1B: Ranked SSS peer timeout grace (9s), StageSetupRefreshStepTimer, and rejected S4SS guard ----
+		{
+			BFG_CHECK(Smash4Online::kSssPeerTimeoutGraceMs == 9000);
+			BFG_CHECK(!Smash4Online::ShouldBroadcastRankedSssLocalAction(true, false));
+			BFG_CHECK(Smash4Online::ShouldBroadcastRankedSssLocalAction(true, true));
+			BFG_CHECK(Smash4Online::ShouldBroadcastRankedSssLocalAction(false, false));
+
+			ForGloryOnline::CoreBackend::StageSetupBeginCustom(
+				0, 3u, { 1u, 2u, 19u, 22u, 30u }, { 1u, 2u, 19u, 22u, 30u, 31u },
+				{ 1u, 2u, 1u }, 1u, true, false, false, false, false);
+			ForGloryOnline::CoreBackend::StageSetupOnGameResult(0u, 2u); // Advance to Game 2
+			// Simulate 12s MatchResult -> StageSelectScene load delay pre-burning the step timer.
+			{
+				std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
+				ForGloryOnline::CoreBackend::Detail::g_stage.stepStartSteady =
+					std::chrono::steady_clock::now() - std::chrono::seconds(12);
+			}
+			const auto preRefresh = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(preRefresh.active && preRefresh.game == 2u && preRefresh.seconds <= 19u);
+
+			// Entering StageSelectScene refreshes stepStartSteady while actions are still empty.
+			ForGloryOnline::CoreBackend::StageSetupRefreshStepTimer();
+			const auto postRefresh = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(postRefresh.seconds >= 28u);
+
+			// Once an action is committed, RefreshStepTimer does not rewind mid-turn timers.
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(1u));
+			{
+				std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
+				ForGloryOnline::CoreBackend::Detail::g_stage.stepStartSteady =
+					std::chrono::steady_clock::now() - std::chrono::seconds(10);
+			}
+			ForGloryOnline::CoreBackend::StageSetupRefreshStepTimer();
+			const auto midTurn = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(midTurn.seconds <= 21u);
+			ForGloryOnline::CoreBackend::StageSetupEnd();
+		}
+
+		// ---- 1C: DesyncReportWriter locale-independent percent formatting (EU comma locale safety) ----
+		{
+			char buf[24]{};
+			ForGloryOnline::DesyncReport::Detail::FormatLocaleIndependentTenths(0.0, buf, sizeof(buf));
+			BFG_CHECK(std::string(buf) == "0.0");
+			ForGloryOnline::DesyncReport::Detail::FormatLocaleIndependentTenths(123.45, buf, sizeof(buf));
+			BFG_CHECK(std::string(buf) == "123.5");
+			ForGloryOnline::DesyncReport::Detail::FormatLocaleIndependentTenths(-0.04, buf, sizeof(buf));
+			BFG_CHECK(std::string(buf) == "0.0");
+			ForGloryOnline::DesyncReport::Detail::FormatLocaleIndependentTenths(-0.5, buf, sizeof(buf));
+			BFG_CHECK(std::string(buf) == "-0.5");
+			ForGloryOnline::DesyncReport::Detail::FormatLocaleIndependentTenths(-12.34, buf, sizeof(buf));
+			BFG_CHECK(std::string(buf) == "-12.3");
+			ForGloryOnline::DesyncReport::Detail::FormatLocaleIndependentTenths(999.9, buf, sizeof(buf));
+			BFG_CHECK(std::string(buf) == "999.9");
+			ForGloryOnline::DesyncReport::Detail::FormatLocaleIndependentTenths(std::numeric_limits<double>::quiet_NaN(), buf, sizeof(buf));
+			BFG_CHECK(std::string(buf) == "0.0");
+
+			struct LocaleGuard
+			{
+				std::string prev;
+				LocaleGuard()
+				{
+					if (const char* cur = std::setlocale(LC_NUMERIC, nullptr))
+						prev = cur;
+				}
+				~LocaleGuard()
+				{
+					if (!prev.empty())
+						std::setlocale(LC_NUMERIC, prev.c_str());
+				}
+			} locGuard;
+			// Try common European comma-decimal locales if available on the host OS.
+			const char* euLocales[] = { "de_DE.UTF-8", "de-DE", "German_Germany.1252", "fr_FR.UTF-8", "fr-FR" };
+			for (const char* loc : euLocales)
+			{
+				if (std::setlocale(LC_NUMERIC, loc) != nullptr)
+					break;
+			}
+			ForGloryOnline::DesyncReport::DesyncReportPayload payload{};
+			payload.matchId = "eu-locale-test";
+			payload.desyncFrame = 150;
+			ForGloryOnline::DesyncReport::PlayerSidecarView p0{};
+			p0.slot = 0;
+			p0.isLocal = true;
+			p0.fighterId = 4u;
+			p0.hasStocks = true;
+			p0.stocks = 2;
+			p0.hasPercent = true;
+			p0.percent = 0.0;
+			ForGloryOnline::DesyncReport::PlayerSidecarView p1{};
+			p1.slot = 1;
+			p1.fighterId = 47u;
+			p1.hasStocks = true;
+			p1.stocks = 2;
+			p1.hasPercent = true;
+			p1.percent = 123.5;
+			payload.players = { p0, p1 };
+			const std::string json = ForGloryOnline::DesyncReport::Detail::SerializeWithInputLimit(payload, 30u, 96u);
+			BFG_CHECK(json.find("\"percent\":0.0") != std::string::npos);
+			BFG_CHECK(json.find("\"percent\":123.5") != std::string::npos);
+			BFG_CHECK(json.find("\"percent\":0,0") == std::string::npos);
+			BFG_CHECK(json.find("\"percent\":123,5") == std::string::npos);
+			picojson::value parsed;
+			BFG_CHECK(picojson::parse(parsed, json).empty() && parsed.is<picojson::object>());
+		}
+
+		// ---- 3A/3C: Custom Mii rematch preference over seeded defaultClassSlot & per-CSS-visit restore latch ----
+		{
+			constexpr size_t kSysLen = smash4_online::plugins::save_layout::kSystemDataSize;
+			std::vector<uint8_t> sysData(kSysLen, 0u);
+			auto writeMiiSlot = [&](uint32_t slot, uint8_t cls, uint16_t hat, uint16_t outfit,
+			                        const std::array<uint8_t, 4>& specials) {
+				smash4_online::CustomMiiSyncRecord seed{};
+				BFG_CHECK(smash4_online::build_default_custom_mii_sync_record(cls, seed));
+				const size_t off = smash4_online::kMiiFightersTableOff +
+				                   static_cast<size_t>(slot) * smash4_online::kMiiFighterEntryStride;
+				uint8_t* e = sysData.data() + off;
+				std::memcpy(e, seed.ffl_store_data.data(), smash4_online::kFflStoreDataSize);
+				e[0x082u] = 0u; e[0x083u] = cls;
+				e[0x084u] = static_cast<uint8_t>((hat >> 8u) & 0xFFu);
+				e[0x085u] = static_cast<uint8_t>(hat & 0xFFu);
+				e[0x086u] = static_cast<uint8_t>((outfit >> 8u) & 0xFFu);
+				e[0x087u] = static_cast<uint8_t>(outfit & 0xFFu);
+				for (size_t i = 0u; i < 4u; ++i)
+				{
+					e[0x092u + i * 2u] = 0u;
+					e[0x093u + i * 2u] = specials[i];
+				}
+				e[0x0B0u] = 0x01u;
+			};
+			// Slot 0 = seeded default BRAWLER1111, Slot 5 = custom BRAWLER1232,
+			// Slot 7 = custom BRAWLER2123, Slot 8 = custom SWORDF2222 (class 1).
+			writeMiiSlot(0u, smash4_online::kMiiClassBrawler, 0u, 0u, { 0u, 0u, 0u, 0u });
+			writeMiiSlot(5u, smash4_online::kMiiClassBrawler, 26u, 13u, { 0u, 1u, 2u, 1u });
+			writeMiiSlot(7u, smash4_online::kMiiClassBrawler, 33u, 19u, { 1u, 0u, 1u, 2u });
+			writeMiiSlot(8u, smash4_online::kMiiClassSwordfighter, 44u, 22u, { 1u, 1u, 1u, 1u });
+
+			// Bug 3A regression: guest RAM holds seeded slot 0 (BRAWLER1111) while rememberedMiiSlot is 5 (BRAWLER1232).
+			// MUST resolve slot 5 (hat=26, outfit=13, specials=1232), NEVER revert to seeded slot 0!
+			smash4_online::CustomMiiSyncRecord rec{};
+			std::array<uint8_t, 4> spec{};
+			BFG_CHECK(ForGloryOnline::Extensions::ResolveLocalMiiRecordFromSystemData(
+				sysData.data(), sysData.size(), /*fighterId=*/1u,
+				/*liveCssMiiSlot=*/0u, /*rememberedMiiSlot=*/5u,
+				{ 0u, 0u, 0u, 0u }, false, false, rec, spec));
+			BFG_CHECK(rec.mii_class == 0u && rec.hat_id == 26u && rec.outfit_id == 13u);
+			BFG_CHECK((spec == std::array<uint8_t, 4>{ 0u, 1u, 2u, 1u }));
+
+			// Deliberate switch to another custom Mii (live=7 != defaultClassSlot 0) prefers live=7.
+			BFG_CHECK(ForGloryOnline::Extensions::ResolveLocalMiiRecordFromSystemData(
+				sysData.data(), sysData.size(), 1u, 7u, 5u, { 0u, 0u, 0u, 0u }, false, false, rec, spec));
+			BFG_CHECK(rec.hat_id == 33u && rec.outfit_id == 19u);
+			BFG_CHECK((spec == std::array<uint8_t, 4>{ 1u, 0u, 1u, 2u }));
+
+			// Deliberate switch to default Brawler (live=0, remembered=0) resolves seeded slot 0 cleanly.
+			BFG_CHECK(ForGloryOnline::Extensions::ResolveLocalMiiRecordFromSystemData(
+				sysData.data(), sysData.size(), 1u, 0u, 0u, { 0u, 0u, 0u, 0u }, false, false, rec, spec));
+			BFG_CHECK(rec.hat_id == 0u && rec.outfit_id == 0u);
+
+			// Class mismatch (remembered=8 is Swordfighter, active fid=1 is Brawler) falls back to live=0 cleanly.
+			BFG_CHECK(ForGloryOnline::Extensions::ResolveLocalMiiRecordFromSystemData(
+				sysData.data(), sysData.size(), 1u, 0u, 8u, { 0u, 0u, 0u, 0u }, false, false, rec, spec));
+			BFG_CHECK(rec.mii_class == 0u && rec.hat_id == 0u);
+
+			// Bug 3C regression: per-CSS-visit restore latch protects slot 5 past cssF >= 45 (e.g. cssF=120, 600).
+			using namespace ForGloryOnline::Hygiene;
+			for (uint32_t f : { 0u, 10u, 45u, 120u, 600u })
+			{
+				const uint32_t res = ResolveObservedCssRememberedMiiSlot(
+					1u, 0u, 1u, 5u, f, kCssNameTagSettleFrame, /*customMiiRestoredThisVisit=*/false);
+				BFG_CHECK(res == 5u);
+				BFG_CHECK(ShouldRestoreCustomMiiOnCssFrame(1u, 0u, res, f, /*customMiiRestoredThisVisit=*/false));
+			}
+			// Once restored & settled on this CSS visit, deliberate user switch to default slot 0 is honored.
+			BFG_CHECK(ResolveObservedCssRememberedMiiSlot(
+				1u, 0u, 1u, 5u, 120u, kCssNameTagSettleFrame, /*customMiiRestoredThisVisit=*/true) == 0u);
+			BFG_CHECK(!ShouldRestoreCustomMiiOnCssFrame(1u, 5u, 5u, 120u, true));
+		}
+
+		// ---- 4: Ranked SSS custom Mii portrait slot & Koopaling/Alph costume-aware names ----
+		{
+			BFG_CHECK(std::string(Smash4Online::CanonicalSmash4FighterNameWithCostume(44u, 0u)) == "Bowser Jr.");
+			BFG_CHECK(std::string(Smash4Online::CanonicalSmash4FighterNameWithCostume(44u, 1u)) == "Larry");
+			BFG_CHECK(std::string(Smash4Online::CanonicalSmash4FighterNameWithCostume(44u, 2u)) == "Roy");
+			BFG_CHECK(std::string(Smash4Online::CanonicalSmash4FighterNameWithCostume(44u, 3u)) == "Wendy");
+			BFG_CHECK(std::string(Smash4Online::CanonicalSmash4FighterNameWithCostume(44u, 4u)) == "Iggy");
+			BFG_CHECK(std::string(Smash4Online::CanonicalSmash4FighterNameWithCostume(44u, 5u)) == "Morton");
+			BFG_CHECK(std::string(Smash4Online::CanonicalSmash4FighterNameWithCostume(44u, 6u)) == "Lemmy");
+			BFG_CHECK(std::string(Smash4Online::CanonicalSmash4FighterNameWithCostume(44u, 7u)) == "Ludwig");
+			BFG_CHECK(std::string(Smash4Online::CanonicalSmash4FighterNameWithCostume(27u, 3u)) == "Olimar");
+			BFG_CHECK(std::string(Smash4Online::CanonicalSmash4FighterNameWithCostume(27u, 4u)) == "Alph");
+			BFG_CHECK(std::string(Smash4Online::CanonicalSmash4FighterNameWithCostume(27u, 7u)) == "Alph");
+			BFG_CHECK(std::string(Smash4Online::CanonicalSmash4FighterNameWithCostume(47u, 2u)) == "Lucina");
+			BFG_CHECK(std::string(Smash4Online::CanonicalSmash4FighterNameWithCostume(55u, 0u)) == "Roy");
+
+			auto matchBrawler = [](uint32_t slot, uint8_t cls) noexcept { return cls == 0u && (slot == 0u || slot == 5u); };
+			BFG_CHECK(Smash4Online::ResolveRankedSssCardMiiSlot(true, false, 1u, 5u, 0u, matchBrawler) == 5u);
+			BFG_CHECK(Smash4Online::ResolveRankedSssCardMiiSlot(true, true, 1u, 5u, 0u, matchBrawler) == Smash4Online::kMiiSlotInvalid);
+			BFG_CHECK(Smash4Online::ResolveRankedSssCardMiiSlot(false, false, 1u, 5u, 0u, matchBrawler) == Smash4Online::kMiiSlotInvalid);
+			BFG_CHECK(Smash4Online::ResolveRankedSssCardMiiSlot(true, false, 4u, 5u, 0u, matchBrawler) == Smash4Online::kMiiSlotInvalid);
+			BFG_CHECK(Smash4Online::ResolveRankedSssCardMiiSlot(true, false, 1u, 9u, 5u, matchBrawler) == 5u);
+		}
+
+		// ---- 5: SyncPlacedCoinPositionToFighterTile (0,0) retry & FFA<->Teams invalidation ----
+		{
+			BFG_CHECK(!Smash4Online::IsValidCssFighterIconPos(0.0f, 0.0f));
+			BFG_CHECK(!Smash4Online::IsValidCssFighterIconPos(0.1f, -0.1f));
+			BFG_CHECK(!Smash4Online::IsValidCssFighterIconPos(std::numeric_limits<float>::quiet_NaN(), 100.0f));
+			BFG_CHECK(Smash4Online::IsValidCssFighterIconPos(420.0f, 180.0f));
+
+			Smash4Online::CssCoinPositionSyncState sync{};
+			// Frame 18: PanelMgr not populated yet -> (0,0) failure MUST keep retrying!
+			BFG_CHECK(sync.ShouldSyncSlot(0, true, 36u, false));
+			sync.RecordAttempt(0, 36u, false);
+			BFG_CHECK(!sync.synced[0]);
+			BFG_CHECK(sync.ShouldSyncSlot(0, true, 36u, false));
+			// Frame 19: PanelMgr ready -> valid icon coords -> synced cleanly, stops redundant calls.
+			sync.RecordAttempt(0, 36u, true);
+			BFG_CHECK(sync.synced[0] && sync.syncedFid[0] == 36u);
+			BFG_CHECK(!sync.ShouldSyncSlot(0, true, 36u, false));
+			// Fighter swap invalidates automatically.
+			BFG_CHECK(sync.ShouldSyncSlot(0, true, 21u, false));
+			sync.RecordAttempt(0, 21u, true);
+			BFG_CHECK(!sync.ShouldSyncSlot(0, true, 21u, false));
+			// FFA <-> Team Battle (SyncNativeRules) calls ResetAll() -> re-syncs placed remote coins!
+			sync.ResetAll();
+			BFG_CHECK(sync.ShouldSyncSlot(0, true, 21u, false));
+			BFG_CHECK(sync.ShouldSyncSlot(1, true, 4u, false));
+			// Unplaced slot clears state and skips sync.
+			BFG_CHECK(!sync.ShouldSyncSlot(2, false, 0xFFu, false));
+		}
+
+		// ---- 6: Scene-load sync Vulkan compile window excludes TrainingScene / PracticeScene ----
+		{
+			BFG_CHECK(!Smash4Online::ShouldArmSceneLoadSyncCompileForScene("TrainingScene"));
+			BFG_CHECK(!Smash4Online::ShouldArmSceneLoadSyncCompileForScene("PracticeScene"));
+			BFG_CHECK(!Smash4Online::ShouldArmSceneLoadSyncCompileForScene("CharacterSelectNormalScene"));
+			BFG_CHECK(Smash4Online::ShouldArmSceneLoadSyncCompileForScene("MeleeScene"));
+		}
+
+		// ---- 8B: game-status.json exports running Cemu activeManifestSha256 (lowercase 64-char hex) ----
+		{
+			const fs::path tmpDir = fs::temp_directory_path() / "forglory_suite67_game_status_manifest";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+			BrawlOnlineCore::Shutdown();
+			BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", 43996u, "https://4glory.gg", {});
+
+			auto readActiveManifestHex = [&]() -> std::string {
+				std::ifstream sf(tmpDir / "game-status.json", std::ios::in | std::ios::binary);
+				if (!sf.is_open())
+					return {};
+				std::ostringstream ss;
+				ss << sf.rdbuf();
+				picojson::value root;
+				if (!picojson::parse(root, ss.str()).empty() || !root.is<picojson::object>())
+					return {};
+				const auto& obj = root.get<picojson::object>();
+				auto it = obj.find("activeManifestSha256");
+				if (it == obj.end() || !it->second.is<std::string>())
+					return {};
+				return it->second.get<std::string>();
+			};
+
+			const auto& mod4xm = smash4_online::plugins::mod_ruleset_v304::kCanonical4xm182Manifests[0];
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(mod4xm);
+			const std::string hex4xm = readActiveManifestHex();
+			const std::string expected4xm =
+				ForGloryOnline::CoreBackend::Detail::BytesToHexLower(mod4xm.data(), mod4xm.size());
+			BFG_CHECK(hex4xm.size() == 64u && hex4xm == expected4xm);
+
+			const auto& vanilla = smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256;
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(vanilla);
+			const std::string hexVanilla = readActiveManifestHex();
+			const std::string expectedVanilla =
+				ForGloryOnline::CoreBackend::Detail::BytesToHexLower(vanilla.data(), vanilla.size());
+			BFG_CHECK(hexVanilla.size() == 64u && hexVanilla == expectedVanilla && hexVanilla != hex4xm);
+
+			BrawlOnlineCore::Shutdown();
+			fs::remove_all(tmpDir, ec);
+		}
+
+		std::printf("  [PASS] Suite 67: v0.3.22 Discord Batch 6 Cemu Fixes (SSS Grace/EU JSON, Mii Rematch, SSS Portrait/Koopalings, Coin Retry, Training Sync, IPC Manifest)\n");
+	}
 } // namespace
 
 int main()
@@ -15886,10 +16175,13 @@ int main()
 		std::printf("[65/66] TestV0322BugGapFixes...\n");
 		std::fflush(stdout);
 		TestV0322BugGapFixes();
-		std::printf("[66/66] TestV0322MiiCatchupPin4pRoomAndLoopWatchLatch...\n");
+		std::printf("[66/67] TestV0322MiiCatchupPin4pRoomAndLoopWatchLatch...\n");
 		std::fflush(stdout);
 		TestV0322MiiCatchupPin4pRoomAndLoopWatchLatch();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 66 SUITES PASSED\n");
+		std::printf("[67/67] TestV0322DiscordBatchSixFixes...\n");
+		std::fflush(stdout);
+		TestV0322DiscordBatchSixFixes();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 67 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

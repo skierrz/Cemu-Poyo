@@ -2101,14 +2101,16 @@ namespace ForGloryOnline::Hygiene
 		entry92[0x43u] = static_cast<uint8_t>(fields.miiSaveSlot & 0xFFu);
 	}
 
-	// Guards HookCssUpdate live Mii slot polling against transient CSS-init default/invalid
-	// reads clobbering a valid remembered custom Mii slot before CSS has settled.
+	// Guards HookCssUpdate live Mii slot polling against transient CSS-init or post-match
+	// default/invalid reads clobbering a valid remembered custom Mii slot before custom Mii
+	// restoration has latched for this CSS visit.
 	inline constexpr uint32_t ResolveObservedCssRememberedMiiSlot(uint8_t liveFid,
 	                                                              uint32_t liveMiiSlot,
 	                                                              uint8_t prevRememberedFid,
 	                                                              uint32_t prevRememberedMiiSlot,
 	                                                              uint32_t cssFrame,
-	                                                              uint32_t settleFrame = kCssNameTagSettleFrame) noexcept
+	                                                              uint32_t settleFrame = kCssNameTagSettleFrame,
+	                                                              bool customMiiRestoredThisVisit = true) noexcept
 	{
 		if (liveFid < 1u || liveFid > 3u)
 			return kInvalidMiiSaveSlot;
@@ -2119,9 +2121,26 @@ namespace ForGloryOnline::Hygiene
 			(prevRememberedMiiSlot != defaultClassSlot);
 		if (liveMiiSlot >= kMaxValidMiiSaveSlots)
 			return hadCustomSameClass ? prevRememberedMiiSlot : kInvalidMiiSaveSlot;
-		if (cssFrame < settleFrame && hadCustomSameClass && liveMiiSlot == defaultClassSlot)
+		if ((!customMiiRestoredThisVisit || cssFrame < settleFrame) &&
+		    hadCustomSameClass && liveMiiSlot == defaultClassSlot)
 			return prevRememberedMiiSlot;
 		return liveMiiSlot;
+	}
+
+	inline constexpr bool ShouldRestoreCustomMiiOnCssFrame(uint8_t liveFid,
+	                                                       uint32_t liveMiiSlot,
+	                                                       uint32_t resolvedRememberedMiiSlot,
+	                                                       uint32_t cssFrame,
+	                                                       bool customMiiRestoredThisVisit,
+	                                                       uint32_t settleFrame = kCssNameTagSettleFrame) noexcept
+	{
+		if (liveFid < 1u || liveFid > 3u)
+			return false;
+		if (resolvedRememberedMiiSlot >= kMaxValidMiiSaveSlots)
+			return false;
+		if (liveMiiSlot == resolvedRememberedMiiSlot)
+			return false;
+		return !customMiiRestoredThisVisit || (cssFrame < settleFrame);
 	}
 
 	inline void ResolveHandicapFromNativeRuleRow(uint8_t rawHandicapByte,

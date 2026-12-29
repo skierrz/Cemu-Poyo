@@ -267,6 +267,29 @@ namespace ForGloryOnline::DesyncReport
 			out.push_back('"');
 		}
 
+		inline void FormatLocaleIndependentTenths(double value, char* out, size_t outSize) noexcept
+		{
+			if (!out || outSize == 0u)
+				return;
+			if (!std::isfinite(value))
+			{
+				std::snprintf(out, outSize, "0.0");
+				return;
+			}
+			const double clamped = std::clamp(value, -9999.9, 9999.9);
+			const long long tenths = std::llround(clamped * 10.0);
+			const bool neg = (tenths < 0);
+			const unsigned long long absTenths = neg
+				? static_cast<unsigned long long>(-(tenths + 1)) + 1ull
+				: static_cast<unsigned long long>(tenths);
+			const unsigned long long whole = absTenths / 10ull;
+			const unsigned long long frac = absTenths % 10ull;
+			if (neg)
+				std::snprintf(out, outSize, "-%llu.%llu", whole, frac);
+			else
+				std::snprintf(out, outSize, "%llu.%llu", whole, frac);
+		}
+
 		inline std::string HexU16(uint16_t v)
 		{
 			char buf[16]{};
@@ -487,7 +510,7 @@ namespace ForGloryOnline::DesyncReport
 				if (p.hasPercent && std::isfinite(p.percent) && p.percent >= 0.0 && p.percent <= 999.9)
 				{
 					char pbuf[24]{};
-					std::snprintf(pbuf, sizeof(pbuf), "%.1f", p.percent);
+					FormatLocaleIndependentTenths(p.percent, pbuf, sizeof(pbuf));
 					out.append(pbuf);
 				}
 				else

@@ -12,8 +12,8 @@ namespace Smash4Online::Detail
 	{
 		std::chrono::steady_clock::time_point expiredSince{};
 		uint64_t lastTickMs{ 0u };
-		// INVARIANT-TIMING(5s wall-clock grace past 0s turn timer regardless of menu FPS so waiting peer never aborts before acting peer's auto-action packet arrives)
-		static constexpr int64_t kGraceMs = 5000;
+		// INVARIANT-TIMING(9s wall-clock grace past 0s turn timer regardless of menu FPS so waiting peer never aborts before acting peer's auto-action packet arrives)
+		static constexpr int64_t kGraceMs = kSssPeerTimeoutGraceMs;
 
 		void Reset() noexcept
 		{
@@ -971,6 +971,11 @@ namespace Smash4Online::Detail
 				g_currentScene = "StageSelectScene";
 		}
 		g_sssLifecycle.store(SssSceneLifecycle::Live, std::memory_order_release);
+		if (g_inOnlineStageStrike.load(std::memory_order_acquire) && BrawlOnlineCore::IsAvailable())
+		{
+			BrawlOnlineCore::StageSetupRefreshStepTimer();
+			s_sssPeerTimeout.Reset();
+		}
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
 		{
@@ -1663,11 +1668,11 @@ namespace Smash4Online
 		void OnRankedSssLocalAction(uint8_t actorSlot, uint16_t stageId, bool isOmega)
 		{
 			const uint8_t s8 = static_cast<uint8_t>(stageId & 0xFFu);
-			g_s4ssLocalHoverStage.store(s8, std::memory_order_relaxed);
-			g_s4ssLocalIsOmega.store(isOmega ? 1u : 0u, std::memory_order_relaxed);
-			if (BrawlOnlineCore::IsAvailable())
+			const bool coreAvailable = BrawlOnlineCore::IsAvailable();
+			bool acted = true;
+			if (coreAvailable)
 			{
-				const bool acted = BrawlOnlineCore::StageSetupAct(s8);
+				acted = BrawlOnlineCore::StageSetupAct(s8);
 				if (!acted)
 				{
 					const auto ssDbg = BrawlOnlineCore::StageSetupCurrent();
@@ -1678,6 +1683,10 @@ namespace Smash4Online
 						ssDbg.selectable.size(), static_cast<unsigned>(ssDbg.decidedStage));
 				}
 			}
+			if (!ShouldBroadcastRankedSssLocalAction(coreAvailable, acted))
+				return;
+			g_s4ssLocalHoverStage.store(s8, std::memory_order_relaxed);
+			g_s4ssLocalIsOmega.store(isOmega ? 1u : 0u, std::memory_order_relaxed);
 			SendS4ssPacket();
 		}
 
@@ -1847,10 +1856,12 @@ namespace Smash4Online
 
 			uint8_t bestOf = setup.rankedMode ? 3u : ((rr.bestOf >= 3u) ? rr.bestOf : 3u);
 			std::array<uint8_t, 2> winsCopy = { 0u, 0u };
+			uint32_t localRememberedMiiSlot = kMiiSlotInvalid;
 			{
 				std::lock_guard lk(g_mtx);
 				winsCopy[0] = static_cast<uint8_t>(std::min<uint32_t>(g_setWins[0], 7u));
 				winsCopy[1] = static_cast<uint8_t>(std::min<uint32_t>(g_setWins[1], 7u));
+				localRememberedMiiSlot = g_rememberedMiiSlot;
 			}
 			if (effectiveInRoom && rm.set.active)
 			{
@@ -1879,9 +1890,25 @@ namespace Smash4Online
 				card.fighter_id = (ps.fighterId != 0xFFu) ? ps.fighterId : 0u;
 				card.costume_id = ps.costumeId;
 				card.is_random_locked = ShouldShowSssCardAsRandom(ps);
+				card.mii_slot = kMiiSlotInvalid;
+				if (!card.is_random_locked &&
+				    static_cast<int>(slotIdx) == localPort &&
+				    IsMiiUiFighter(static_cast<uint8_t>(card.fighter_id & 0xFFu)))
+				{
+					uint32_t liveCssSlot = kMiiSlotInvalid;
+					const uint32_t cssSb = kVaCssSelectionBlock + static_cast<uint32_t>(slotIdx) * kCssSlotStride;
+					if (memory_isAddressRangeAccessible(cssSb + 0x18u + 0x40u, 4u))
+						liveCssSlot = ReadBE32(cssSb + 0x18u + 0x40u);
+					card.mii_slot = ResolveRankedSssCardMiiSlot(
+						true, false, card.fighter_id, localRememberedMiiSlot, liveCssSlot,
+						[](uint32_t cand, uint8_t cls) noexcept {
+							return ForGloryOnline::Extensions::IsSystemDataMiiSlotMatchingClass(cand, cls);
+						});
+				}
 				if (!card.is_random_locked)
 				{
-					const char* fn = Smash4FighterName(static_cast<uint8_t>(card.fighter_id & 0xFFu));
+					const char* fn = CanonicalSmash4FighterNameWithCostume(
+						static_cast<uint8_t>(card.fighter_id & 0xFFu), card.costume_id);
 					if (fn && fn[0])
 						card.fighter_name = fn;
 				}
@@ -2173,6 +2200,8 @@ namespace Smash4Online
 		}
 		if (setup.rankedMode)
 			BrawlOnlineCore::RankedOnStageSelect();
+		BrawlOnlineCore::StageSetupRefreshStepTimer();
+		s_sssPeerTimeout.Reset();
 		const auto ss = BrawlOnlineCore::StageSetupCurrent();
 		const bool isAnyonePicks = effectiveDirectAnyone || ss.anyonePicks;
 		std::vector<uint16_t> randomPoolStages = inRoom

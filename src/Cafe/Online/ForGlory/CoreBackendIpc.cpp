@@ -126,6 +126,8 @@ namespace ForGloryOnline::CoreBackend
 			root["version"] = picojson::value(1.0);
 			root["engine"] = picojson::value(std::string("cemu-poyo"));
 			root["modKey"] = picojson::value(activeModKey.empty() ? std::string("smash4") : activeModKey);
+			root["activeManifestSha256"] = picojson::value(
+				BytesToHexLower(g_activeManifestSha256.data(), g_activeManifestSha256.size()));
 			root["state"] = picojson::value(std::string(stateStr));
 			root["screen"] = picojson::value(std::string(screenStr));
 			if (inRoom && !roomCode.empty())

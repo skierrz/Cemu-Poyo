@@ -558,7 +558,7 @@ namespace ForGloryOnline::Extensions
 
 		if (sysBuf != nullptr && sysLen > 0u)
 		{
-			auto tryExtract = [&](uint32_t slot) noexcept -> bool {
+			auto tryExtract = [&](uint32_t slot, bool preferEntrySpecials) noexcept -> bool {
 				if (slot >= smash4_online::kMiiFighterSlotCount)
 					return false;
 				std::array<uint8_t, 4> entrySpecials{ 0u, 0u, 0u, 0u };
@@ -572,15 +572,25 @@ namespace ForGloryOnline::Extensions
 					outRecord = rec;
 					const bool cssHasNonZero =
 						(outSpecials[0] | outSpecials[1] | outSpecials[2] | outSpecials[3]) != 0u;
-					if (!cssHasNonZero)
+					if (preferEntrySpecials || !cssHasNonZero)
 						outSpecials = entrySpecials;
 					return true;
 				}
 				return false;
 			};
-			if (tryExtract(liveCssMiiSlot))
+			// Seeded default guest Mii slots (0=Brawler, 1=Swordfighter, 2=Gunner) are always
+			// valid in SaveData; when guest CSS RAM still holds the seeded default class slot
+			// while a custom rememberedMiiSlot of the same class is active, prefer the custom slot.
+			const uint32_t defaultClassSlot = static_cast<uint32_t>(expectedClass);
+			const bool preferRememberedOverSeededDefault =
+				(liveCssMiiSlot == defaultClassSlot) &&
+				(rememberedMiiSlot < smash4_online::kMiiFighterSlotCount) &&
+				(rememberedMiiSlot != defaultClassSlot);
+			if (preferRememberedOverSeededDefault && tryExtract(rememberedMiiSlot, true))
 				return true;
-			if (rememberedMiiSlot != liveCssMiiSlot && tryExtract(rememberedMiiSlot))
+			if (tryExtract(liveCssMiiSlot, false))
+				return true;
+			if (rememberedMiiSlot != liveCssMiiSlot && tryExtract(rememberedMiiSlot, true))
 				return true;
 		}
 

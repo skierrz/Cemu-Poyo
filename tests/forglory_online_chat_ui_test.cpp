@@ -20,6 +20,7 @@
 #include "Cafe/Online/ForGlory/ForGloryOnlineChatUi.h"
 #include "Cafe/Online/Smash4/Smash4ClipboardSanitizer.h"
 #include "imgui/imgui_extension.h"
+#include "imgui/imgui_cjk_fallback.h"
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -1337,6 +1338,111 @@ namespace
 
 		std::printf("[PASS] TestInMatchIdleEmptyFadeAndSubHeaderDedup\n");
 	}
+
+	void TestJapaneseCjkFontFallbackMergeAndAtlasBounds()
+	{
+		// 1. ValidateFontCollectionBuffer rejects corrupt / truncated / out-of-range FontNo buffers.
+		{
+			const uint8_t garbage[16] = { 'B', 'A', 'D', '!', 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 16 };
+			CHAT_CHECK(!ImGuiCjkFallback::ValidateFontCollectionBuffer(garbage, sizeof(garbage), 0));
+			CHAT_CHECK(!ImGuiCjkFallback::ValidateFontCollectionBuffer(garbage, 4u, 0));
+
+			// Valid minimal TTC header with 1 font pointing to TrueType sfnt at offset 16.
+			uint8_t validTtc[32]{};
+			validTtc[0] = 't'; validTtc[1] = 't'; validTtc[2] = 'c'; validTtc[3] = 'f';
+			validTtc[8] = 0; validTtc[9] = 0; validTtc[10] = 0; validTtc[11] = 1; // numFonts = 1
+			validTtc[12] = 0; validTtc[13] = 0; validTtc[14] = 0; validTtc[15] = 16; // offset[0] = 16
+			validTtc[16] = 0x00; validTtc[17] = 0x01; validTtc[18] = 0x00; validTtc[19] = 0x00;
+			CHAT_CHECK(ImGuiCjkFallback::ValidateFontCollectionBuffer(validTtc, sizeof(validTtc), 0));
+			CHAT_CHECK(!ImGuiCjkFallback::ValidateFontCollectionBuffer(validTtc, sizeof(validTtc), 1));
+			CHAT_CHECK(!ImGuiCjkFallback::ValidateFontCollectionBuffer(validTtc, sizeof(validTtc), -1));
+		}
+
+		// 2. Discover OS-installed Japanese font and verify real ImFontAtlas merge + <= 4096x4096 cap.
+		ImGuiCjkFallback::DiscoveredOsFont discovered{};
+		const bool foundOsFont = ImGuiCjkFallback::DiscoverOsJapaneseFont(discovered);
+#if defined(_WIN32)
+		CHAT_CHECK(foundOsFont);
+#endif
+		if (foundOsFont)
+		{
+			ImFontAtlas atlas;
+			// Mirror production Cemu + Smash4Theme text font stack (Chat 15px, HUD 18px, Gothic 18/28, Folk 20/40).
+			const float sizes[] = { 15.0f, 18.0f, 20.0f, 28.0f, 40.0f };
+			std::vector<ImFont*> fonts;
+			for (float sz : sizes)
+			{
+				ImFontConfig baseCfg{};
+				baseCfg.SizePixels = sz;
+				ImFont* f = atlas.AddFontDefault(&baseCfg);
+				CHAT_CHECK(f != nullptr);
+				CHAT_CHECK(ImGuiCjkFallback::MergeJapaneseFallbackIntoAtlas(&atlas, sz));
+				fonts.push_back(f);
+			}
+			// Simulate Smash 4 custom bitmap font rects + many extra dynamic window-resize font sizes;
+			// atlas MUST still stay strictly <= 4096x4096!
+			for (int r = 0; r < 600; ++r)
+				(void)atlas.AddCustomRectRegular(28, 28);
+			for (int extra = 0; extra < 6; ++extra)
+			{
+				const float sz = 14.0f + static_cast<float>(extra) * 2.0f;
+				ImFontConfig baseCfg{};
+				baseCfg.SizePixels = sz;
+				ImFont* f = atlas.AddFontDefault(&baseCfg);
+				CHAT_CHECK(f != nullptr);
+				(void)ImGuiCjkFallback::MergeJapaneseFallbackIntoAtlas(&atlas, sz);
+			}
+
+			unsigned char* pixels = nullptr;
+			int atlasW = 0;
+			int atlasH = 0;
+			CHAT_CHECK(atlas.Build());
+			atlas.GetTexDataAsRGBA32(&pixels, &atlasW, &atlasH);
+			CHAT_CHECK(pixels != nullptr);
+			CHAT_CHECK(atlasW > 0 && atlasW <= ImGuiCjkFallback::kMaxCjkAtlasDim);
+			CHAT_CHECK(atlasH > 0 && atlasH <= ImGuiCjkFallback::kMaxCjkAtlasDim);
+
+			// Verify Katakana (U+30ED, U+30AF, U+30B5, U+30B9) + Hiragana + Kanji resolve cleanly
+			// to real non-fallback glyphs (glyph->Codepoint != '?') on the primary Chat/HUD/Theme fonts.
+			const ImWchar kKatakana[] = { 0x30EDu, 0x30AFu, 0x30B5u, 0x30B9u };
+			const ImWchar kHiragana[] = { 0x3042u, 0x3044u, 0x3093u };
+			const ImWchar kKanji[] = { 0x65E5u, 0x672Cu, 0x8A9Eu, 0x5927u };
+			for (size_t idx = 0; idx < 4u; ++idx)
+			{
+				ImFont* f = fonts[idx];
+				for (ImWchar cp : kKatakana)
+				{
+					const ImFontGlyph* g = f->FindGlyphNoFallback(cp);
+					CHAT_CHECK(g != nullptr && g->Codepoint == cp && g->Codepoint != static_cast<ImWchar>('?') && g->AdvanceX > 0.0f);
+				}
+				for (ImWchar cp : kHiragana)
+				{
+					const ImFontGlyph* g = f->FindGlyphNoFallback(cp);
+					CHAT_CHECK(g != nullptr && g->Codepoint == cp && g->AdvanceX > 0.0f);
+				}
+				for (ImWchar cp : kKanji)
+				{
+					const ImFontGlyph* g = f->FindGlyphNoFallback(cp);
+					CHAT_CHECK(g != nullptr && g->Codepoint == cp && g->AdvanceX > 0.0f);
+				}
+				// Latin ASCII glyphs remain intact.
+				const ImFontGlyph* gA = f->FindGlyphNoFallback(static_cast<ImWchar>('A'));
+				CHAT_CHECK(gA != nullptr && gA->Codepoint == static_cast<ImWchar>('A'));
+			}
+			// 40px display font also resolves Katakana/Hiragana without fallback '?'!
+			for (ImWchar cp : kKatakana)
+			{
+				const ImFontGlyph* g = fonts[4]->FindGlyphNoFallback(cp);
+				CHAT_CHECK(g != nullptr && g->Codepoint == cp && g->AdvanceX > 0.0f);
+			}
+			std::printf("[PASS] TestJapaneseCjkFontFallbackMergeAndAtlasBounds (atlas=%dx%d, font=%s)\n",
+				atlasW, atlasH, discovered.path.filename().string().c_str());
+		}
+		else
+		{
+			std::printf("[PASS] TestJapaneseCjkFontFallbackMergeAndAtlasBounds (no OS JP font on host)\n");
+		}
+	}
 } // namespace
 
 int main()
@@ -1356,6 +1462,7 @@ int main()
 	TestLegacyGeometryMigrationAndExplicitUserDragPersistence();
 	TestClipboardSanitizerMatrixAndEnsureClipboard();
 	TestInMatchIdleEmptyFadeAndSubHeaderDedup();
-	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (15/15)\n");
+	TestJapaneseCjkFontFallbackMergeAndAtlasBounds();
+	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (16/16)\n");
 	return 0;
 }

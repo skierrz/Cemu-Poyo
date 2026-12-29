@@ -3040,6 +3040,7 @@ namespace ForGloryOnline::CoreBackend
 			}
 		}
 		Detail::g_activeManifestExplicitlySet = anyNonZero;
+		Detail::WriteGameStatusLocked(true);
 	}
 
 	std::array<uint8_t, 32> GetActiveManifestSha256() noexcept

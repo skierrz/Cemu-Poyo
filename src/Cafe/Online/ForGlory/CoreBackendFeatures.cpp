@@ -1978,6 +1978,15 @@ namespace ForGloryOnline::CoreBackend
 		(void)stageForm;
 	}
 
+	void StageSetupRefreshStepTimer()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (!Detail::g_stage.active || Detail::g_stage.decidedStage != 0xFFFFu)
+			return;
+		if (Detail::g_stage.actions.empty())
+			Detail::g_stage.stepStartSteady = std::chrono::steady_clock::now();
+	}
+
 	BrawlOnlineCore::StageSetupView StageSetupCurrent()
 	{
 		std::lock_guard lk(Detail::g_mtx);

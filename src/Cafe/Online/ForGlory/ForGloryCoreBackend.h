@@ -256,6 +256,7 @@ namespace ForGloryOnline::CoreBackend
 	void StageSetupOnGameResult(uint8_t winnerPort, uint16_t stageId);
 	void StageSetupOnGameNotCounted();
 	void StageSetupOnGameDesyncRestart(uint16_t stageId, uint8_t stageForm = 0u);
+	void StageSetupRefreshStepTimer();
 	BrawlOnlineCore::StageSetupView StageSetupCurrent();
 
 	void RankedOnSessionStart(const BrawlOnlineCore::MatchHandover& handover);

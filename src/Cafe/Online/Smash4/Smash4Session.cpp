@@ -1754,7 +1754,7 @@ namespace Smash4Online
 				{
 					out.charPickWinnerFighter = IsRandomFighterId(g_charPickPeerFighter)
 						? std::string("Random")
-						: std::string(Smash4FighterName(g_charPickPeerFighter));
+						: std::string(CanonicalSmash4FighterNameWithCostume(g_charPickPeerFighter, g_charPickPeerCostume));
 				}
 				if (!pairedActive)
 				{
@@ -3819,6 +3819,7 @@ namespace Smash4Online
 			g_practiceFighterActivated.store(false, std::memory_order_release);
 			g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 			g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
+			g_cssVisitMiiRestore.Reset();
 			g_btn08Widget.store(0u, std::memory_order_release);
 			Rollback::DisengageGameplayMatchRollback();
 			{
@@ -3827,6 +3828,7 @@ namespace Smash4Online
 				g_cssBoundLumenTexts.clear();
 				g_panelLumenBindings.clear();
 				g_lastCommittedPanel.fill({});
+				g_cssCoinPosSync.ResetAll();
 			}
 			g_inPracticeQueue.store(false, std::memory_order_release);
 		};
@@ -3896,6 +3898,7 @@ namespace Smash4Online
 			// and wipes remembered nametag/KeyConfig.
 			g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 			g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
+			g_cssVisitMiiRestore.Reset();
 			(void)RestoreRememberedNameTagToCssSlot(0);
 			g_btn08Widget.store(0u, std::memory_order_release);
 			g_inPracticeQueue.store(false, std::memory_order_release);
@@ -6134,6 +6137,7 @@ namespace Smash4Online
 				g_cssUpdateFrame = 0u;
 				g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 				g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
+				g_cssVisitMiiRestore.Reset();
 			}
 		}
 		if (doLaunch)
@@ -6214,6 +6218,7 @@ namespace Smash4Online
 #endif
 				g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 				g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
+				g_cssVisitMiiRestore.Reset();
 				g_btn08Widget.store(0u, std::memory_order_release);
 				g_inNativeRuleFlow.store(false, std::memory_order_release);
 				g_pendingEnterStageSelect.store(false, std::memory_order_release);

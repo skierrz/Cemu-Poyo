@@ -2363,6 +2363,160 @@ namespace Smash4Online
 		default: return "Fighter";
 		}
 	}
+
+	// Costume-aware USA v304 fighter name for Koopaling alts (Bowser Jr. fid=44, cid 1..7)
+	// and Alph (Olimar fid=27, cid 4..7); delegates all other fighters to CanonicalSmash4FighterName.
+	inline constexpr const char* CanonicalSmash4FighterNameWithCostume(uint8_t fid, uint8_t costumeId) noexcept
+	{
+		if (fid == 44u)
+		{
+			switch (costumeId)
+			{
+			case 0u: return "Bowser Jr.";
+			case 1u: return "Larry";
+			case 2u: return "Roy";
+			case 3u: return "Wendy";
+			case 4u: return "Iggy";
+			case 5u: return "Morton";
+			case 6u: return "Lemmy";
+			case 7u: return "Ludwig";
+			default: return "Bowser Jr.";
+			}
+		}
+		if (fid == 27u && costumeId >= 4u && costumeId <= 7u)
+			return "Alph";
+		return CanonicalSmash4FighterName(fid);
+	}
+
+	// INVARIANT-TIMING(9s wall-clock grace past 0s turn timer so Game 2+ scene-load skew never
+	// causes the waiting peer to abort before the acting peer's authoritative 30s auto-action arrives)
+	inline constexpr int64_t kSssPeerTimeoutGraceMs = 9000;
+
+	inline constexpr bool ShouldBroadcastRankedSssLocalAction(bool coreAvailable,
+	                                                          bool stageSetupActSucceeded) noexcept
+	{
+		return !coreAvailable || stageSetupActSucceeded;
+	}
+
+	// Resolves local SaveData Mii slot (0..98) for Ranked SSS portrait lookup (/vol/save/common/texture/mtex_%02u_00.tex).
+	// Strictly scoped to the local player (remote SaveData Mii indices never map onto local mtex files).
+	template <typename ClassMatchFn>
+	inline uint32_t ResolveRankedSssCardMiiSlot(bool isLocalPlayer,
+	                                            bool isRandomLocked,
+	                                            uint16_t fighterId,
+	                                            uint32_t rememberedMiiSlot,
+	                                            uint32_t liveCssMiiSlot,
+	                                            ClassMatchFn&& classMatches) noexcept
+	{
+		constexpr uint32_t kInvalid = 0xFFFFFFFFu;
+		if (!isLocalPlayer || isRandomLocked || fighterId < 1u || fighterId > 3u)
+			return kInvalid;
+		const uint8_t expectedClass = static_cast<uint8_t>(fighterId - 1u);
+		if (rememberedMiiSlot < ForGloryOnline::Hygiene::kMaxValidMiiSaveSlots &&
+		    classMatches(rememberedMiiSlot, expectedClass))
+		{
+			return rememberedMiiSlot;
+		}
+		if (liveCssMiiSlot < ForGloryOnline::Hygiene::kMaxValidMiiSaveSlots &&
+		    classMatches(liveCssMiiSlot, expectedClass))
+		{
+			return liveCssMiiSlot;
+		}
+		return kInvalid;
+	}
+
+	// Only arm the bounded 2.5s sync Vulkan pipeline compile window on MeleeScene (never
+	// TrainingScene or PracticeScene, where sync compiles stall the PPC thread and starve AX audio).
+	inline constexpr bool ShouldArmSceneLoadSyncCompileForScene(std::string_view sceneName) noexcept
+	{
+		return sceneName == "MeleeScene";
+	}
+
+	inline bool IsValidCssFighterIconPos(float fx, float fy) noexcept
+	{
+		return std::isfinite(fx) && std::isfinite(fy) &&
+		       (std::fabs(fx) >= 0.5f || std::fabs(fy) >= 0.5f);
+	}
+
+	// Per-CSS-visit custom Mii restoration latch replacing the brittle 45-frame cutoff.
+	struct CssVisitMiiRestoreState
+	{
+		std::atomic<bool> restored{ false };
+
+		void Reset() noexcept { restored.store(false, std::memory_order_release); }
+		bool IsRestored() const noexcept { return restored.load(std::memory_order_acquire); }
+		void MarkRestored() noexcept { restored.store(true, std::memory_order_release); }
+	};
+
+	// Tracks per-slot PanelMgr::getFighterIconPos -> CssCoin::setPos alignment across CSS entry,
+	// panel commits, and FFA <-> Team Battle rule switches so early (0,0) icon queries retry cleanly.
+	struct CssCoinPositionSyncState
+	{
+		static constexpr uint8_t kDefaultRetryBudget = 45u;
+		std::array<bool, 4> synced{ false, false, false, false };
+		std::array<uint8_t, 4> syncedFid{ 0xFFu, 0xFFu, 0xFFu, 0xFFu };
+		std::array<uint8_t, 4> retryBudget{ kDefaultRetryBudget, kDefaultRetryBudget, kDefaultRetryBudget, kDefaultRetryBudget };
+
+		void ResetAll() noexcept
+		{
+			synced.fill(false);
+			syncedFid.fill(0xFFu);
+			retryBudget.fill(kDefaultRetryBudget);
+		}
+
+		void InvalidateSlot(int slotIdx) noexcept
+		{
+			if (slotIdx < 0 || slotIdx >= 4)
+				return;
+			synced[slotIdx] = false;
+			syncedFid[slotIdx] = 0xFFu;
+			retryBudget[slotIdx] = kDefaultRetryBudget;
+		}
+
+		void MarkUnplaced(int slotIdx) noexcept
+		{
+			if (slotIdx < 0 || slotIdx >= 4)
+				return;
+			synced[slotIdx] = false;
+			syncedFid[slotIdx] = 0xFFu;
+			retryBudget[slotIdx] = kDefaultRetryBudget;
+		}
+
+		void RecordAttempt(int slotIdx, uint8_t fid, bool ok) noexcept
+		{
+			if (slotIdx < 0 || slotIdx >= 4)
+				return;
+			if (ok)
+			{
+				synced[slotIdx] = true;
+				syncedFid[slotIdx] = fid;
+				retryBudget[slotIdx] = 0u;
+			}
+			else
+			{
+				synced[slotIdx] = false;
+				syncedFid[slotIdx] = 0xFFu;
+				if (retryBudget[slotIdx] > 0u)
+					--retryBudget[slotIdx];
+			}
+		}
+
+		bool ShouldSyncSlot(int slotIdx, bool placed, uint8_t fid, bool forceRecheck) noexcept
+		{
+			if (slotIdx < 0 || slotIdx >= 4)
+				return false;
+			if (!placed || fid == 0xFFu)
+			{
+				MarkUnplaced(slotIdx);
+				return false;
+			}
+			if (forceRecheck || (synced[slotIdx] && syncedFid[slotIdx] != fid))
+				InvalidateSlot(slotIdx);
+			if (synced[slotIdx] && syncedFid[slotIdx] == fid)
+				return false;
+			return retryBudget[slotIdx] > 0u;
+		}
+	};
 	LocalPadSource GetActiveLocalPadSource();
 	uint32_t GetActiveLocalGcPort();
 	bool FilterVpadInput(int channel, uint32_t& hold, uint32_t& trig, uint32_t& release,

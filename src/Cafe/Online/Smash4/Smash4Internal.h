@@ -446,6 +446,8 @@ namespace Smash4Online::Detail
 	extern std::string g_rememberedNameTag;
 	extern uint8_t g_rememberedNameTagIdx;
 	extern std::atomic<bool> g_restoredNameTagThisCssVisit;
+	extern CssVisitMiiRestoreState g_cssVisitMiiRestore;
+	extern CssCoinPositionSyncState g_cssCoinPosSync;
 	extern std::atomic<uint64_t> g_activeMatchSeedAtomic;
 	extern std::array<bool, 3> g_prevInMatchPlus;
 	extern bool g_prevLocalNetPlus;
