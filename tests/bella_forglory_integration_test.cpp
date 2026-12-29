@@ -16810,28 +16810,51 @@ namespace
 			BFG_CHECK(!CanProcessCssMiiSpecialsInput(
 				true, true, false, false, false, 2u, true, 4u, CodePromptKind::None, false, false, false, false)); // non-Mii Mario
 
-			// 1.5s auto-hiding move caption alpha curve + read-only suppression.
+			// 1.5s auto-hiding move caption alpha curve + calm idle vs gold active focus highlight.
 			BFG_CHECK(ComputeCssMiiSpecialsCaptionAlpha(0, false) == 1.0f);
 			BFG_CHECK(ComputeCssMiiSpecialsCaptionAlpha(1250, false) == 1.0f);
 			BFG_CHECK(ComputeCssMiiSpecialsCaptionAlpha(1375, false) > 0.45f &&
 			          ComputeCssMiiSpecialsCaptionAlpha(1375, false) < 0.55f);
 			BFG_CHECK(ComputeCssMiiSpecialsCaptionAlpha(1500, false) == 0.0f);
 			BFG_CHECK(ComputeCssMiiSpecialsCaptionAlpha(200, /*readOnly=*/true) == 0.0f);
+			BFG_CHECK(!ShouldHighlightCssMiiSpecialsFocus(/*readOnly=*/false, 0.0f));
+			BFG_CHECK(!ShouldHighlightCssMiiSpecialsFocus(/*readOnly=*/false, 0.005f));
+			BFG_CHECK(ShouldHighlightCssMiiSpecialsFocus(/*readOnly=*/false, 1.0f));
+			BFG_CHECK(ShouldHighlightCssMiiSpecialsFocus(/*readOnly=*/false, 0.5f));
+			BFG_CHECK(!ShouldHighlightCssMiiSpecialsFocus(/*readOnly=*/true, 1.0f));
 
-			// Card bounds at 1080p and 720p stay strictly below READY banner (0.588) and above nametag bar (0.86),
-			// and all 4 Room cards stay strictly non-overlapping inside the 16:9 viewport.
+			// Zero-face-overlap pill bounds at 720p and 1080p:
+			// - 1v1 slot 0: anchored in open sky strictly right of P1 card, below READY TO FIGHT!
+			// - 1v1 slot 1: mirrored in open sky strictly left of P2 card, below READY TO FIGHT!
+			// - 4P Room CSS: anchored over lower torso strictly below Mii face/chin (~0.746*gh)
+			//   and strictly above BRAWLER/SWORDFGHTR + Buffer 0% (~0.794*gh), all 4 cards non-overlapping.
 			for (const float gh : { 720.0f, 1080.0f })
 			{
 				const float gw = gh * (16.0f / 9.0f);
 				const float sc = gh / 720.0f;
+
+				const auto p1 = ComputeCssMiiSpecialsCardBounds(false, 0, 0.0f, 0.0f, gw, gh, sc);
+				BFG_CHECK(p1.anchorMode == CssMiiSpecialsAnchorMode::SideRightOfCard);
+				BFG_CHECK(p1.sideGap >= 13.5f * sc);
+				BFG_CHECK(p1.cardX1 + p1.sideGap > 0.270f * gw);
+				BFG_CHECK(p1.pillY0 >= 0.638f * gh && p1.pillY0 <= 0.642f * gh);
+				BFG_CHECK(p1.pillY0 + p1.pillH <= 0.680f * gh);
+
+				const auto p2 = ComputeCssMiiSpecialsCardBounds(false, 1, 0.0f, 0.0f, gw, gh, sc);
+				BFG_CHECK(p2.anchorMode == CssMiiSpecialsAnchorMode::SideLeftOfCard);
+				BFG_CHECK(p2.sideGap >= 13.5f * sc);
+				BFG_CHECK(p2.cardX0 >= 0.735f * gw);
+				BFG_CHECK(p2.pillY0 == p1.pillY0);
+
 				float prevX1 = 0.0f;
 				for (int s = 0; s < 4; ++s)
 				{
 					const auto b = ComputeCssMiiSpecialsCardBounds(true, s, 0.0f, 0.0f, gw, gh, sc);
+					BFG_CHECK(b.anchorMode == CssMiiSpecialsAnchorMode::CardLowerTorso);
 					BFG_CHECK(b.cardX0 >= prevX1);
 					BFG_CHECK(b.cardX1 <= gw);
-					BFG_CHECK(b.pillY0 >= 0.595f * gh);
-					BFG_CHECK(b.pillY0 + b.pillH <= 0.640f * gh);
+					BFG_CHECK(b.pillY0 >= 0.750f * gh);
+					BFG_CHECK(b.pillY0 + b.pillH <= 0.788f * gh);
 					prevX1 = b.cardX1;
 				}
 			}

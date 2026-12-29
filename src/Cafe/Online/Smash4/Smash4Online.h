@@ -2115,12 +2115,26 @@ namespace Smash4Online
 		return IsMiiUiFighter(localFighterId);
 	}
 
+	inline constexpr bool ShouldHighlightCssMiiSpecialsFocus(bool readOnly, float captionAlpha) noexcept
+	{
+		return !readOnly && captionAlpha > 0.01f;
+	}
+
+	enum class CssMiiSpecialsAnchorMode : uint8_t
+	{
+		SideRightOfCard = 0, // 1v1 P1 (left card): open sky right of P1 card
+		SideLeftOfCard = 1,  // 1v1 P2 (right card): open sky left of P2 card
+		CardLowerTorso = 2,  // 3P/4P Room CSS (4 cards across bottom): lower torso above nameplate
+	};
+
 	struct CssMiiSpecialsCardBounds
 	{
 		float cardX0 = 0.0f;
 		float cardX1 = 0.0f;
 		float pillY0 = 0.0f;
 		float pillH = 0.0f;
+		float sideGap = 0.0f;
+		CssMiiSpecialsAnchorMode anchorMode = CssMiiSpecialsAnchorMode::SideRightOfCard;
 	};
 
 	inline constexpr CssMiiSpecialsCardBounds ComputeCssMiiSpecialsCardBounds(
@@ -2132,15 +2146,41 @@ namespace Smash4Online
 		float gh,
 		float sc) noexcept
 	{
-		const int clampedSlot = inRoomMode
-			? ((panelSlot < 0) ? 0 : ((panelSlot > 3) ? 3 : panelSlot))
-			: 0;
-		const float normX0 = 0.030f + static_cast<float>(clampedSlot) * 0.238f;
-		const float cardX0 = gx + normX0 * gw;
-		const float cardX1 = cardX0 + 0.226f * gw;
-		const float pillY0 = gy + 0.597f * gh;
 		const float pillH = 24.0f * sc;
-		return CssMiiSpecialsCardBounds{ cardX0, cardX1, pillY0, pillH };
+		if (!inRoomMode)
+		{
+			// 1v1 / 2-panel CSS: anchor in the wide open sky beside the inner edge of the local
+			// player's card, safely below READY TO FIGHT! (0.590*gh) and completely clear of the
+			// Mii portrait head/body, Hold Z: Disconnect, and opponent card.
+			const float cardTop = gy + 0.590f * gh;
+			const float pillY0 = cardTop + 36.0f * sc;
+			const float sideGap = 14.0f * sc;
+			if (panelSlot == 1)
+			{
+				const float cardX0 = gx + 0.738f * gw;
+				const float cardX1 = gx + 0.968f * gw;
+				return CssMiiSpecialsCardBounds{
+					cardX0, cardX1, pillY0, pillH, sideGap, CssMiiSpecialsAnchorMode::SideLeftOfCard
+				};
+			}
+			const float cardX0 = gx + 0.032f * gw;
+			const float cardX1 = gx + 0.262f * gw;
+			return CssMiiSpecialsCardBounds{
+				cardX0, cardX1, pillY0, pillH, sideGap, CssMiiSpecialsAnchorMode::SideRightOfCard
+			};
+		}
+
+		// 3P/4P Room CSS (4 cards across bottom): anchor cleanly over the lower torso/chest
+		// strictly below the Mii head/face/chin (~0.746*gh) and above the fighter nameplate
+		// (BRAWLER/SWORDFGHTR + Buffer 0% at ~0.794*gh) and nametag bar.
+		const int clampedSlot = (panelSlot < 0) ? 0 : ((panelSlot > 3) ? 3 : panelSlot);
+		const float normX0 = 0.022f + static_cast<float>(clampedSlot) * 0.2405f;
+		const float cardX0 = gx + normX0 * gw;
+		const float cardX1 = cardX0 + 0.2345f * gw;
+		const float pillY0 = gy + 0.752f * gh;
+		return CssMiiSpecialsCardBounds{
+			cardX0, cardX1, pillY0, pillH, 0.0f, CssMiiSpecialsAnchorMode::CardLowerTorso
+		};
 	}
 
 	// Controller input hooks called from VPADRead, _KPADRead, and GameCubeAdapter::SampleEffectivePorts
