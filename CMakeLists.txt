@@ -890,3 +890,19 @@ if(CEMU_BUILD_TESTS AND ENABLE_4GLORY_PLUGIN)
 	)
 	add_test(NAME CemuTitleListMandatoryScan COMMAND CemuTitleListMandatoryScanTest)
 endif()
+
+if(CEMU_BUILD_TESTS AND ENABLE_SDL)
+	add_executable(CemuSDLGuidMatchTest
+		tests/sdl_guid_match_test.cpp
+	)
+	if(MSVC)
+		set_property(TARGET CemuSDLGuidMatchTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	target_include_directories(CemuSDLGuidMatchTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuSDLGuidMatchTest PRIVATE
+		SDL3::Headers
+	)
+	add_test(NAME CemuSDLGuidMatch COMMAND CemuSDLGuidMatchTest)
+endif()

@@ -340,7 +340,12 @@ bool InputManager::save(size_t player_index, std::string_view filename)
 	}
 	FileStream* fs = FileStream::createFile2(file_path);
 	if (!fs)
+	{
+		cemuLog_log(LogType::Force,
+			"can't save controller profile '{}' (check file permissions or read-only attribute)",
+			_pathToUtf8(file_path));
 		return false;
+	}
 	std::stringstream xmlData;
 	doc.save(xmlData);
 	std::string xmlStr = xmlData.str();
