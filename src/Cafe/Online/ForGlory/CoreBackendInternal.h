@@ -904,6 +904,9 @@ namespace ForGloryOnline::CoreBackend::Detail
 	BrawlOnlineCore::MatchHandover BuildBrawlHandoverFromAssignmentLocked(const smash4_online::MatchAssignment& ma);
 	void InitRoomSlotsLocked(uint8_t maxPlayers, bool isHost, const std::string& code);
 	std::string ActiveModRulesetKeyLocked();
+	std::string ActiveRankedLadderSlugLocked();
+	void ResetRankedEloStateLocked();
+	void FlushPendingRankedPollCancelUnlocked() noexcept;
 	void RefreshRoomRulesetCatalogLocked();
 	bool ApplyRoomRulesetCodeLocked(const std::string& code);
 	bool ApplyRulesetJsonLocked(const std::string& jsonText);

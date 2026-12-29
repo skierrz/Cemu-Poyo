@@ -3352,6 +3352,11 @@ namespace Smash4Online::Detail
 			if (wasInRoom) RoomSetReady(false);
 			else CancelMatchmaking();
 		}
+		if (!wasInRoom && mode == BrawlOnlineCore::SearchMode::Ranked &&
+		    BrawlOnlineCore::IsAvailable() && g_coreInited)
+		{
+			BrawlOnlineCore::RankedOnCleanup();
+		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
@@ -4239,6 +4244,7 @@ namespace Smash4Online::Detail
 		bool firstFrame = false;
 		bool lockedNow = false;
 		bool inCharPick = false;
+		bool inBo3Transition = false;
 		BrawlOnlineCore::SearchMode activeSearchMode = BrawlOnlineCore::SearchMode::Unranked;
 		uint32_t cssF = 0;
 		{
@@ -4249,6 +4255,10 @@ namespace Smash4Online::Detail
 			builtForRoom = g_cssBuiltForRoom;
 			lockedNow = g_onlineCssLock || g_roomLocalReady;
 			inCharPick = g_charPickActive;
+			inBo3Transition = g_postStrikeCharPick.active ||
+			                  g_pendingReenterStageSelectAfterCss ||
+			                  g_pendingBo3NextGame ||
+			                  g_hasActiveHandover;
 			activeSearchMode = g_activeSearchMode;
 			if (isOnlineCss)
 			{
@@ -4313,7 +4323,8 @@ namespace Smash4Online::Detail
 			UpdateOnlineCssMsbtOverrides();
 			if (inRoom && BrawlOnlineCore::IsAvailable() && g_coreInited)
 				BrawlOnlineCore::RoomRequestRulesetList();
-			else if (!inRoom && !inCharPick && activeSearchMode == BrawlOnlineCore::SearchMode::Ranked &&
+			else if (!inRoom && !inCharPick && !inBo3Transition &&
+			         activeSearchMode == BrawlOnlineCore::SearchMode::Ranked &&
 			         BrawlOnlineCore::IsAvailable() && g_coreInited)
 				BrawlOnlineCore::RankedOnSearch();
 		}

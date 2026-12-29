@@ -1474,10 +1474,21 @@ namespace ForGloryOnline::CoreBackend
 			std::error_code ec;
 			if (!std::filesystem::is_regular_file(userPath, ec))
 			{
-				if (g_userJsonLoaded)
+				if (g_userJsonLoaded || !g_userIdentity.uid_str.empty() || g_userIdentity.present)
 				{
+					const bool hadUid = !g_userIdentity.uid_str.empty() || g_userIdentity.present;
 					g_userIdentity = {};
 					g_userJsonLoaded = false;
+					if (hadUid)
+					{
+						ResetRankedEloStateLocked();
+						if (g_initialized)
+						{
+							g_clientId = GenerateClientId(g_userIdentity.uid_str, g_userIdentity.effective_player_tag());
+							ConfigureMmClientLocked();
+							g_chatConfigDirty = true;
+						}
+					}
 				}
 				return;
 			}
@@ -1505,6 +1516,12 @@ namespace ForGloryOnline::CoreBackend
 				g_userIdentity = std::move(parsed);
 				g_userJsonMtime = mtime;
 				g_userJsonLoaded = true;
+			}
+			else if (!prevUid.empty())
+			{
+				g_userIdentity = {};
+				g_userJsonMtime = mtime;
+				g_userJsonLoaded = false;
 			}
 
 			picojson::value root;
@@ -1563,6 +1580,11 @@ namespace ForGloryOnline::CoreBackend
 					netCidr = ReadLauncherSettingsNetplayNetwork(g_onlineDir);
 				g_netplayNetworkCidr = std::move(netCidr);
 				PublishNetplayNetworkLeaf(g_netplayNetworkCidr);
+			}
+
+			if (g_userIdentity.uid_str != prevUid)
+			{
+				ResetRankedEloStateLocked();
 			}
 
 			if (g_initialized)
@@ -3087,19 +3109,31 @@ namespace ForGloryOnline::CoreBackend
 
 	void SetActiveManifestSha256(const std::array<uint8_t, 32>& sha256) noexcept
 	{
-		std::lock_guard lk(Detail::g_mtx);
-		Detail::g_activeManifestSha256 = sha256;
-		bool anyNonZero = false;
-		for (uint8_t b : sha256)
+		bool ladderChanged = false;
 		{
-			if (b != 0u)
+			std::lock_guard lk(Detail::g_mtx);
+			const std::string prevLadder = Detail::ActiveRankedLadderSlugLocked();
+			Detail::g_activeManifestSha256 = sha256;
+			bool anyNonZero = false;
+			for (uint8_t b : sha256)
 			{
-				anyNonZero = true;
-				break;
+				if (b != 0u)
+				{
+					anyNonZero = true;
+					break;
+				}
 			}
+			Detail::g_activeManifestExplicitlySet = anyNonZero;
+			const std::string newLadder = Detail::ActiveRankedLadderSlugLocked();
+			if (newLadder != prevLadder)
+			{
+				Detail::ResetRankedEloStateLocked();
+				ladderChanged = true;
+			}
+			Detail::WriteGameStatusLocked(true);
 		}
-		Detail::g_activeManifestExplicitlySet = anyNonZero;
-		Detail::WriteGameStatusLocked(true);
+		if (ladderChanged)
+			Detail::FlushPendingRankedPollCancelUnlocked();
 	}
 
 	std::array<uint8_t, 32> GetActiveManifestSha256() noexcept
@@ -3360,6 +3394,7 @@ namespace ForGloryOnline::CoreBackend
 		ForGloryOnline::GlobalChatClient().SetLogCallback(&Detail::EmitLog);
 		ForGloryOnline::GlobalChatClient().Configure(
 			chatOnlineDir, chatUid, chatPlayKey, chatBaseUrl, clientVer, startChatTransport);
+		Detail::FlushPendingRankedPollCancelUnlocked();
 		RefreshOfficialRulesetsAsync(/*force=*/false);
 		RefreshServerStatusAsync(/*force=*/false);
 		Detail::RefreshKnownRelaysAsync();
@@ -3436,13 +3471,16 @@ namespace ForGloryOnline::CoreBackend
 
 	BrawlOnlineCore::AccountInfo GetAccountInfo()
 	{
-		std::lock_guard lk(Detail::g_mtx);
-		Detail::ParseUserJsonFileLocked(false);
 		BrawlOnlineCore::AccountInfo info{};
-		info.loggedIn = Detail::g_userIdentity.present;
-		info.uid = Detail::g_userIdentity.uid_str;
-		info.displayName = Detail::g_userIdentity.display_name;
-		info.connectCode = Detail::g_userIdentity.connect_code;
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			Detail::ParseUserJsonFileLocked(false);
+			info.loggedIn = Detail::g_userIdentity.present;
+			info.uid = Detail::g_userIdentity.uid_str;
+			info.displayName = Detail::g_userIdentity.display_name;
+			info.connectCode = Detail::g_userIdentity.connect_code;
+		}
+		Detail::FlushPendingRankedPollCancelUnlocked();
 		return info;
 	}
 
@@ -3488,6 +3526,8 @@ namespace ForGloryOnline::CoreBackend
 		if (!smash4_online::evaluate_wave1_queue_gate(qmode, pol, gateNotice))
 		{
 			Detail::g_lastSearchError = gateNotice;
+			lk.unlock();
+			Detail::FlushPendingRankedPollCancelUnlocked();
 			return false;
 		}
 
@@ -3562,6 +3602,8 @@ namespace ForGloryOnline::CoreBackend
 			Detail::g_activeDirectCode.clear();
 			Detail::g_searchAckWatchdog.Reset();
 			Detail::g_lastSearchError = err.empty() ? Detail::g_mmClient.last_error_notice() : err;
+			lk.unlock();
+			Detail::FlushPendingRankedPollCancelUnlocked();
 			return false;
 		}
 		const uint64_t resendMs = (Detail::g_searchAckRebindMsOverride > 0u)
@@ -3574,6 +3616,7 @@ namespace ForGloryOnline::CoreBackend
 		Detail::FlushAndPumpMmLocked();
 		Detail::WriteGameStatusLocked(true);
 		lk.unlock();
+		Detail::FlushPendingRankedPollCancelUnlocked();
 		if (mode == BrawlOnlineCore::SearchMode::Ranked)
 			RankedOnSearch();
 		return true;
@@ -3736,49 +3779,57 @@ namespace ForGloryOnline::CoreBackend
 
 	bool RoomCreate(bool isPublic, bool teams)
 	{
-		std::lock_guard lk(Detail::g_mtx);
-		if (!Detail::g_initialized)
-			return false;
-		Detail::ParseUserJsonFileLocked(false);
-		Detail::g_searchMode = BrawlOnlineCore::SearchMode::Teams;
-		Detail::g_activeDirectCode.clear();
-		Detail::g_directAutoCreatePending = false;
-		Detail::g_roomMatchStartRequested = false;
-		Detail::g_ipcAutoStartRoomHost = false;
-		Detail::g_handoverConsumed = false;
-		Detail::g_hasStoredAssignment = false;
-		Detail::g_hasStoredHandoverPlan = false;
-		(void)Detail::g_mmSock.EnsureOpen();
-		Detail::PrepareNatAndIpv6ForMmLocked(NatTraversal::kPreMmNatHeadstartMs);
-		Detail::ConfigureMmClientLocked();
+		bool ok = false;
 		{
-			smash4_online::MatchmakingClientConfig rcfg = Detail::g_mmClient.config();
-			rcfg.teams_enabled = teams;
-			rcfg.preferred_team_id = teams ? 0u : smash4_online::kMatchNoTeam;
-			Detail::g_mmClient.configure(rcfg);
+			std::lock_guard lk(Detail::g_mtx);
+			if (!Detail::g_initialized)
+				return false;
+			Detail::ParseUserJsonFileLocked(false);
+			Detail::g_searchMode = BrawlOnlineCore::SearchMode::Teams;
+			Detail::g_activeDirectCode.clear();
+			Detail::g_directAutoCreatePending = false;
+			Detail::g_roomMatchStartRequested = false;
+			Detail::g_ipcAutoStartRoomHost = false;
+			Detail::g_handoverConsumed = false;
+			Detail::g_hasStoredAssignment = false;
+			Detail::g_hasStoredHandoverPlan = false;
+			(void)Detail::g_mmSock.EnsureOpen();
+			Detail::PrepareNatAndIpv6ForMmLocked(NatTraversal::kPreMmNatHeadstartMs);
+			Detail::ConfigureMmClientLocked();
+			{
+				smash4_online::MatchmakingClientConfig rcfg = Detail::g_mmClient.config();
+				rcfg.teams_enabled = teams;
+				rcfg.preferred_team_id = teams ? 0u : smash4_online::kMatchNoTeam;
+				Detail::g_mmClient.configure(rcfg);
+			}
+			const std::string preferred = smash4_online::generate_room_code(Detail::MonotonicNowMs() ^ Detail::g_clientId);
+			const uint8_t initialMaxPlayers = teams ? 4u : 2u;
+			std::string err;
+			if (!Detail::g_mmClient.create_room(preferred, initialMaxPlayers, !isPublic, &err))
+			{
+				Detail::g_room.error = true;
+				Detail::g_room.statusText = err.empty() ? Detail::g_mmClient.last_error_notice() : err;
+				ok = false;
+			}
+			else
+			{
+				Detail::g_room.isPublic = isPublic;
+				Detail::g_room.visibility = isPublic ? BrawlOnlineCore::RoomVisibility::Public : BrawlOnlineCore::RoomVisibility::Private;
+				Detail::g_room.friendsOnly = false;
+				Detail::g_room.inviteOnly = false;
+				Detail::g_room.teams = teams;
+				Detail::g_room.teamsMode = teams ? BrawlOnlineCore::RoomTeamsMode::Teams : BrawlOnlineCore::RoomTeamsMode::Ffa;
+				Detail::g_room.teamColors = teams;
+				Detail::g_ipcExpectedMinPlayers = teams ? 4u : 2u;
+				Detail::InitRoomSlotsLocked(teams ? 4u : 2u, true, Detail::g_mmClient.room_code().empty() ? preferred : Detail::g_mmClient.room_code());
+				Detail::g_roomLobbySync.BeginPending(Detail::RoomLobbySyncState::PendingOp::Create, Detail::MonotonicNowMs());
+				Detail::FlushAndPumpMmLocked();
+				Detail::WriteGameStatusLocked(true);
+				ok = true;
+			}
 		}
-		const std::string preferred = smash4_online::generate_room_code(Detail::MonotonicNowMs() ^ Detail::g_clientId);
-		const uint8_t initialMaxPlayers = teams ? 4u : 2u;
-		std::string err;
-		if (!Detail::g_mmClient.create_room(preferred, initialMaxPlayers, !isPublic, &err))
-		{
-			Detail::g_room.error = true;
-			Detail::g_room.statusText = err.empty() ? Detail::g_mmClient.last_error_notice() : err;
-			return false;
-		}
-		Detail::g_room.isPublic = isPublic;
-		Detail::g_room.visibility = isPublic ? BrawlOnlineCore::RoomVisibility::Public : BrawlOnlineCore::RoomVisibility::Private;
-		Detail::g_room.friendsOnly = false;
-		Detail::g_room.inviteOnly = false;
-		Detail::g_room.teams = teams;
-		Detail::g_room.teamsMode = teams ? BrawlOnlineCore::RoomTeamsMode::Teams : BrawlOnlineCore::RoomTeamsMode::Ffa;
-		Detail::g_room.teamColors = teams;
-		Detail::g_ipcExpectedMinPlayers = teams ? 4u : 2u;
-		Detail::InitRoomSlotsLocked(teams ? 4u : 2u, true, Detail::g_mmClient.room_code().empty() ? preferred : Detail::g_mmClient.room_code());
-		Detail::g_roomLobbySync.BeginPending(Detail::RoomLobbySyncState::PendingOp::Create, Detail::MonotonicNowMs());
-		Detail::FlushAndPumpMmLocked();
-		Detail::WriteGameStatusLocked(true);
-		return true;
+		Detail::FlushPendingRankedPollCancelUnlocked();
+		return ok;
 	}
 
 	bool RoomCreateTwosParty()
@@ -3788,53 +3839,62 @@ namespace ForGloryOnline::CoreBackend
 
 	bool RoomJoin(const std::string& roomCode, std::string* errorOut)
 	{
-		std::lock_guard lk(Detail::g_mtx);
-		if (!Detail::g_initialized)
+		bool ok = false;
 		{
-			if (errorOut) *errorOut = "4Glory backend not initialized";
-			return false;
+			std::lock_guard lk(Detail::g_mtx);
+			if (!Detail::g_initialized)
+			{
+				if (errorOut) *errorOut = "4Glory backend not initialized";
+				return false;
+			}
+			Detail::ParseUserJsonFileLocked(false);
+			std::string norm;
+			if (!smash4_online::normalize_room_code(roomCode, norm))
+			{
+				if (errorOut) *errorOut = "Invalid room code";
+			}
+			else
+			{
+				Detail::g_searchMode = BrawlOnlineCore::SearchMode::Teams;
+				Detail::g_activeDirectCode.clear();
+				Detail::g_directAutoCreatePending = false;
+				Detail::g_roomMatchStartRequested = false;
+				Detail::g_ipcAutoStartRoomHost = false;
+				Detail::g_handoverConsumed = false;
+				Detail::g_hasStoredAssignment = false;
+				Detail::g_hasStoredHandoverPlan = false;
+				(void)Detail::g_mmSock.EnsureOpen();
+				Detail::PrepareNatAndIpv6ForMmLocked(NatTraversal::kPreMmNatHeadstartMs);
+				Detail::ConfigureMmClientLocked();
+				{
+					smash4_online::MatchmakingClientConfig rcfg = Detail::g_mmClient.config();
+					rcfg.teams_enabled = false;
+					rcfg.preferred_team_id = smash4_online::kMatchNoTeam;
+					Detail::g_mmClient.configure(rcfg);
+				}
+				std::string err;
+				if (!Detail::g_mmClient.join_room(norm, &err))
+				{
+					if (errorOut) *errorOut = err.empty() ? Detail::g_mmClient.last_error_notice() : err;
+				}
+				else
+				{
+					// Fail closed on guest join: SM4M RoomState does not yet convey host privacy, so never
+					// advertise a joined room as public on Discord Rich Presence unless confirmed public.
+					Detail::g_room.isPublic = false;
+					Detail::g_room.visibility = BrawlOnlineCore::RoomVisibility::Private;
+					Detail::g_room.friendsOnly = false;
+					Detail::g_room.inviteOnly = false;
+					Detail::InitRoomSlotsLocked(4u, false, norm);
+					Detail::g_roomLobbySync.BeginPending(Detail::RoomLobbySyncState::PendingOp::Join, Detail::MonotonicNowMs());
+					Detail::FlushAndPumpMmLocked();
+					Detail::WriteGameStatusLocked(true);
+					ok = true;
+				}
+			}
 		}
-		Detail::ParseUserJsonFileLocked(false);
-		std::string norm;
-		if (!smash4_online::normalize_room_code(roomCode, norm))
-		{
-			if (errorOut) *errorOut = "Invalid room code";
-			return false;
-		}
-		Detail::g_searchMode = BrawlOnlineCore::SearchMode::Teams;
-		Detail::g_activeDirectCode.clear();
-		Detail::g_directAutoCreatePending = false;
-		Detail::g_roomMatchStartRequested = false;
-		Detail::g_ipcAutoStartRoomHost = false;
-		Detail::g_handoverConsumed = false;
-		Detail::g_hasStoredAssignment = false;
-		Detail::g_hasStoredHandoverPlan = false;
-		(void)Detail::g_mmSock.EnsureOpen();
-		Detail::PrepareNatAndIpv6ForMmLocked(NatTraversal::kPreMmNatHeadstartMs);
-		Detail::ConfigureMmClientLocked();
-		{
-			smash4_online::MatchmakingClientConfig rcfg = Detail::g_mmClient.config();
-			rcfg.teams_enabled = false;
-			rcfg.preferred_team_id = smash4_online::kMatchNoTeam;
-			Detail::g_mmClient.configure(rcfg);
-		}
-		std::string err;
-		if (!Detail::g_mmClient.join_room(norm, &err))
-		{
-			if (errorOut) *errorOut = err.empty() ? Detail::g_mmClient.last_error_notice() : err;
-			return false;
-		}
-		// Fail closed on guest join: SM4M RoomState does not yet convey host privacy, so never
-		// advertise a joined room as public on Discord Rich Presence unless confirmed public.
-		Detail::g_room.isPublic = false;
-		Detail::g_room.visibility = BrawlOnlineCore::RoomVisibility::Private;
-		Detail::g_room.friendsOnly = false;
-		Detail::g_room.inviteOnly = false;
-		Detail::InitRoomSlotsLocked(4u, false, norm);
-		Detail::g_roomLobbySync.BeginPending(Detail::RoomLobbySyncState::PendingOp::Join, Detail::MonotonicNowMs());
-		Detail::FlushAndPumpMmLocked();
-		Detail::WriteGameStatusLocked(true);
-		return true;
+		Detail::FlushPendingRankedPollCancelUnlocked();
+		return ok;
 	}
 
 	bool RoomLeave()
