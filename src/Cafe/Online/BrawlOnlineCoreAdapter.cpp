@@ -1866,6 +1866,12 @@ namespace BrawlOnlineCore
 #endif
 	}
 
+	bool RankedHasUnfinishedSet()
+	{
+		FORGLORY_DELEGATE_RET(RankedHasUnfinishedSet);
+		return false;
+	}
+
 	std::string RankedTakeEndNotice()
 	{
 		FORGLORY_DELEGATE_RET(RankedTakeEndNotice);

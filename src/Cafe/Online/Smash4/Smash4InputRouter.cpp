@@ -82,6 +82,7 @@ namespace Smash4Online::Detail
 			bool cssSceneVisible = false;
 			bool bootCurtainActive = false;
 			bool inRoom = false;
+			bool pendingBetweenGameTransition = false;
 			bool locked = false;
 			bool barFocused = false;
 			CodePromptKind prompt = CodePromptKind::None;
@@ -106,17 +107,32 @@ namespace Smash4Online::Detail
 			{
 				return s_cached;
 			}
+			const bool pendingEnterSss = g_pendingEnterStageSelect.load(std::memory_order_acquire);
 			MenuFilterSnapshot snap{};
 			{
 				std::lock_guard lk(g_mtx);
+				const bool pairedPendingEntry =
+					(g_pairedRematchState == PairedRematchState::PendingCssEntry ||
+					 g_pairedRematchState == PairedRematchState::StayAfterGameEnd);
+				snap.pendingBetweenGameTransition = IsPendingBetweenGameCssTransition(
+					pendingEnterSss,
+					g_pendingReenterStageSelectAfterCss,
+					g_pendingBo3NextGame,
+					g_postStrikeCharPick.active,
+					pairedPendingEntry);
 				snap.onlineCssSession = g_onlineCssSession;
 				snap.onCssLive = g_onCssLive;
 				snap.cssSceneVisible = g_onlineCssSession && g_onCssLive &&
 					!g_inNativeRuleFlow.load(std::memory_order_acquire) &&
 					!g_inMeleeScene.load(std::memory_order_acquire);
 				snap.inRoom = g_inRoomSessionMode;
-				snap.locked = g_onlineCssLock || (curState == State::Searching) ||
-					g_roomLocalReady || g_pairedCssLocalReady || g_charPickMyLocked;
+				snap.locked = ShouldLockOnlineCssMenuInput(
+					g_onlineCssLock,
+					curState == State::Searching,
+					g_roomLocalReady,
+					g_pairedCssLocalReady,
+					g_charPickMyLocked,
+					snap.pendingBetweenGameTransition);
 				snap.barFocused = g_roomBarFocused;
 				snap.prompt = g_codePrompt;
 				snap.searchMode = g_activeSearchMode;
@@ -1858,13 +1874,15 @@ namespace Smash4Online
 			// ---- PRIORITY 4: Locked / Searching State on Online CSS ----
 			if (onCss && locked)
 			{
-				const bool inActiveTransition = IsCssVisualRefreshSuppressedDuringTransition() ||
-				                                curState == State::LaunchingMatch ||
-				                                curState == State::StageStriking;
+				const bool inActiveTransition = ShouldSealLockedOnlineCssInput(
+					IsCssVisualRefreshSuppressedDuringTransition(),
+					snap.pendingBetweenGameTransition,
+					curState);
 				if (inActiveTransition)
 				{
 					// Fail completely closed during LaunchingMatch / StageStriking / Ready-To-Fight
-					// CSS exit so neither A clicks nor B/ZR unready packets leak mid-transition.
+					// CSS exit / between-game Bo3 pass-through so neither START, A, B, nor Hold-Z
+					// inputs leak mid-transition.
 					st.bHoldFramesWhileLocked = 0;
 					zeroAll();
 					return true;

@@ -428,6 +428,7 @@ namespace BrawlOnlineCore
 	void RankedOnSearch();
 	void RankedOnCleanup();
 	bool RankedIsSetOver();
+	bool RankedHasUnfinishedSet();
 	std::string RankedTakeEndNotice();
 	RankedRankInfo GetRankedRankInfo();
 

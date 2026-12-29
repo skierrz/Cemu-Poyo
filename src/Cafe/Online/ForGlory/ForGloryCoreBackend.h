@@ -277,6 +277,7 @@ namespace ForGloryOnline::CoreBackend
 	void RankedOnSearch();
 	void RankedOnCleanup();
 	bool RankedIsSetOver();
+	bool RankedHasUnfinishedSet();
 	std::string RankedTakeEndNotice();
 	BrawlOnlineCore::RankedRankInfo GetRankedRankInfo();
 

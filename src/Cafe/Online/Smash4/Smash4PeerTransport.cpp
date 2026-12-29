@@ -1823,6 +1823,7 @@ namespace Smash4Online::Detail
 		{
 			std::lock_guard lk(g_mtx);
 			g_activeSetup = setup;
+			g_postStrikeCharPick.active = false;
 			g_charPickActive = true;
 			g_charPickMyLocked = preLockLocal;
 			g_charPickPeerLocked = false;

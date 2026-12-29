@@ -789,6 +789,11 @@ namespace ForGloryOnline::CoreBackend::Detail
 	void ParseUserJsonFileLocked(bool force);
 	bool EnqueueRankedWindowCloseLeaveIfActiveLocked();
 
+	inline bool HasActiveUnfinishedRankedSetLocked() noexcept
+	{
+		return !g_rankedMatchId.empty() && !g_rankedSetOver && !g_rankedAbortReported;
+	}
+
 	// Matches every terminal Ranked match status returned by accounts/common ranked.rs
 	// ("COMPLETE", "TERMINATED", "ABANDONED", "ORPHANED", "ERROR") plus legacy aliases.
 	inline constexpr bool IsTerminalRankedReportStatus(std::string_view status) noexcept

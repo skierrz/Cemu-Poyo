@@ -4905,6 +4905,131 @@ namespace
 		CHECK(!ResolveInMeleeSceneOnSceneChange("MeleeScene", false, State::Searching, true),
 			"#346: PracticeScene waiting room never sets g_inMeleeScene=true");
 	}
+
+	void TestSuite32_Bug350RankedBo3PassthroughAndCounterpickParity()
+	{
+		using namespace Smash4Online;
+
+		// 1. Pure predicate IsPendingBetweenGameCssTransition covers every pass-through flag.
+		CHECK(!IsPendingBetweenGameCssTransition(false, false, false, false, false),
+			"idle CSS has no pending between-game transition");
+		CHECK(IsPendingBetweenGameCssTransition(true, false, false, false, false),
+			"pendingEnterSss arms between-game pass-through");
+		CHECK(IsPendingBetweenGameCssTransition(false, true, false, false, false),
+			"pendingReenterSss (G1->G2 Bo3) arms between-game pass-through");
+		CHECK(IsPendingBetweenGameCssTransition(false, false, true, false, false),
+			"pendingBo3Next arms between-game pass-through");
+		CHECK(IsPendingBetweenGameCssTransition(false, false, false, true, false),
+			"postStrikeCharPickActive (10f SSS->CSS before StartRankedCharPick) arms between-game pass-through");
+		CHECK(IsPendingBetweenGameCssTransition(false, false, false, false, true),
+			"pairedPendingEntry (10f stay-paired rematch entry) arms between-game pass-through");
+
+		// 2. Glare Bug #350 exact window: G1 -> G2 Ranked Bo3 10-frame CSS pass-through
+		//    (g_pendingReenterStageSelectAfterCss=true, g_charPickActive=false, g_onlineCssLock=false).
+		{
+			const bool pendingBg = IsPendingBetweenGameCssTransition(
+				/*pendingEnterSss=*/false, /*pendingReenterSss=*/true,
+				/*pendingBo3Next=*/false, /*postStrikeCharPickActive=*/false,
+				/*pairedPendingEntry=*/false);
+			CHECK(pendingBg, "G1->G2 reenter SSS is pending between-game transition");
+
+			// Layer 2: TriggerOnlineCssStart / ComputeOnlineCssMayLock MUST block START (0 StartMatchmaking calls).
+			const bool mayLock = ComputeOnlineCssMayLock(
+				/*charPickActive=*/false, /*pairedRematchActive=*/false,
+				/*postStrikePending=*/false, /*winnerSlot=*/-1, /*localSlot=*/0,
+				/*myLocked=*/false, /*peerLocked=*/false, /*passThroughSss=*/pendingBg);
+			CHECK(!mayLock, "mayLock MUST be false during G1->G2 Bo3 CSS pass-through");
+			CHECK(EvaluateOnlineCssStartGate(
+				      /*locked=*/false, /*postStrikePending=*/false, pendingBg,
+				      /*charPick=*/false, mayLock, -1, 0) == OnlineCssStartGateResult::BlockSilent,
+				"START during G1->G2 pass-through MUST silently block without falling through to StartMatchmaking");
+			// Even if pendingBg were false, !charPick && !mayLockNow must still block silently.
+			CHECK(EvaluateOnlineCssStartGate(false, false, false, false, false, -1, 0) ==
+				      OnlineCssStartGateResult::BlockSilent,
+				"!mayLockNow without charPick must never fall through to StartMatchmaking");
+
+			// Layer 3: SnapshotMenuFilterState + Priority 4 MUST seal START/B/A/Hold-Z via zeroAll().
+			const bool snapLocked = ShouldLockOnlineCssMenuInput(
+				/*onlineCssLock=*/false, /*isSearching=*/false, /*roomLocalReady=*/false,
+				/*pairedCssLocalReady=*/false, /*charPickMyLocked=*/false, pendingBg);
+			CHECK(snapLocked, "SnapshotMenuFilterState must lock CSS during 10-frame pass-through");
+			CHECK(ShouldSealLockedOnlineCssInput(
+				      /*visualRefreshSuppressed=*/false, pendingBg, State::LocalCssIdle),
+				"Priority 4 must seal (zeroAll) START/B/A/Hold-Z during 10-frame pass-through");
+
+			// Layer 4: Session StartMatchmaking & Launcher IPC MUST fail closed during pass-through or unfinished Ranked set.
+			CHECK(!CanStartMatchmaking(MatchLifecyclePhase::CssInteractive, false, pendingBg, false),
+				"CanStartMatchmaking fails closed on pending between-game transition");
+			CHECK(!CanStartMatchmaking(MatchLifecyclePhase::CssInteractive, false, false, /*hasUnfinishedRankedSet=*/true),
+				"CanStartMatchmaking fails closed on active unfinished Ranked Bo3 set");
+			CHECK(!CanAcceptLauncherIpc(MatchLifecyclePhase::CssInteractive, false, pendingBg, false),
+				"CanAcceptLauncherIpc fails closed on pending between-game transition");
+			CHECK(!CanAcceptLauncherIpc(MatchLifecyclePhase::CssInteractive, false, false, /*hasUnfinishedRankedSet=*/true),
+				"CanAcceptLauncherIpc fails closed on active unfinished Ranked Bo3 set");
+		}
+
+		// 3. Post-strike SSS -> CSS 10-frame pass-through (g_postStrikeCharPick.active == true BEFORE StartRankedCharPick)
+		//    is sealed; once frame 10 clears g_postStrikeCharPick.active and starts Game 2+ CharPick (g_charPickActive == true),
+		//    legitimate winner & loser counterpicks MUST work normally!
+		{
+			const bool preCounterpickPass = IsPendingBetweenGameCssTransition(false, false, false, true, false);
+			CHECK(preCounterpickPass, "postStrikeCharPickActive seals 10f SSS->CSS pass-through");
+			CHECK(ShouldLockOnlineCssMenuInput(false, false, false, false, false, preCounterpickPass),
+				"10f post-strike pass-through is locked in input router");
+			CHECK(ShouldSealLockedOnlineCssInput(false, preCounterpickPass, State::LocalCssIdle),
+				"10f post-strike pass-through is sealed in Priority 4");
+
+			// Frame 10 -> StartRankedCharPick clears g_postStrikeCharPick.active = false, sets g_charPickActive = true.
+			const bool liveCounterpickPending = IsPendingBetweenGameCssTransition(false, false, false, false, false);
+			CHECK(!liveCounterpickPending, "live Game 2+ counterpick CSS is NOT a pending pass-through");
+			CHECK(!ShouldLockOnlineCssMenuInput(false, false, false, false, false, liveCounterpickPending),
+				"live Game 2+ counterpick CSS stays unlocked for character selection");
+
+			// Winner's turn (slot 0 == winnerSlot 0): START allowed!
+			const bool winnerMayLock = ComputeOnlineCssMayLock(true, false, false, 0, 0, false, false, liveCounterpickPending);
+			CHECK(winnerMayLock, "Game 2+ winner may lock counterpick");
+			CHECK(EvaluateOnlineCssStartGate(false, false, liveCounterpickPending, true, winnerMayLock, 0, 0) ==
+				      OnlineCssStartGateResult::Allow,
+				"Game 2+ winner START lock-in allowed");
+
+			// Loser waiting for winner (slot 1 != winnerSlot 0, peerLocked=false): unlocked for browsing, START shows toast!
+			const bool loserWaitMayLock = ComputeOnlineCssMayLock(true, false, false, 0, 1, false, false, liveCounterpickPending);
+			CHECK(!loserWaitMayLock, "Game 2+ loser cannot lock before winner");
+			CHECK(EvaluateOnlineCssStartGate(false, false, liveCounterpickPending, true, loserWaitMayLock, 0, 1) ==
+				      OnlineCssStartGateResult::BlockWaitForWinnerToast,
+				"Game 2+ loser pressing START early preserves Wait for winner to pick toast");
+
+			// Loser after winner locks (peerLocked=true): START allowed!
+			const bool loserTurnMayLock = ComputeOnlineCssMayLock(true, false, false, 0, 1, false, true, liveCounterpickPending);
+			CHECK(loserTurnMayLock, "Game 2+ loser may lock once winner locked");
+			CHECK(EvaluateOnlineCssStartGate(false, false, liveCounterpickPending, true, loserTurnMayLock, 0, 1) ==
+				      OnlineCssStartGateResult::Allow,
+				"Game 2+ loser START counterpick allowed after winner locks");
+		}
+
+		// 4. Legitimate stay-paired rematch: 10f PendingCssEntry sealed; ActiveOnCss unlocked & allowed.
+		{
+			const bool pairedPending = IsPendingBetweenGameCssTransition(false, false, false, false, true);
+			CHECK(ShouldLockOnlineCssMenuInput(false, false, false, false, false, pairedPending) &&
+			      ShouldSealLockedOnlineCssInput(false, pairedPending, State::LocalCssIdle),
+				"10f paired rematch pass-through sealed");
+			const bool pairedActive = IsPendingBetweenGameCssTransition(false, false, false, false, false);
+			CHECK(!ShouldLockOnlineCssMenuInput(false, false, false, false, false, pairedActive),
+				"ActiveOnCss paired rematch unlocked");
+			const bool rematchMayLock = ComputeOnlineCssMayLock(true, true, false, -1, 0, false, false, pairedActive);
+			CHECK(rematchMayLock && EvaluateOnlineCssStartGate(false, false, pairedActive, true, rematchMayLock, -1, 0) ==
+				      OnlineCssStartGateResult::Allow,
+				"ActiveOnCss paired rematch START allowed");
+		}
+
+		// 5. Legitimate re-queue after Ranked set over / opponent disconnect (pending=false, unfinishedRanked=false).
+		{
+			CHECK(CanStartMatchmaking(MatchLifecyclePhase::CssInteractive, false, false, false),
+				"legitimate re-queue allowed once set ends or peer disconnects");
+			CHECK(CanAcceptLauncherIpc(MatchLifecyclePhase::CssInteractive, false, false, false),
+				"Launcher IPC allowed once set ends or peer disconnects");
+		}
+	}
 } // namespace
 
 int main()
@@ -4940,6 +5065,7 @@ int main()
 	TestSuite29_ReplayDeterminismLegacyV2AndRoomRules();
 	TestSuite30_LrasDelayAlignTelemetryAnd0327P2Polish();
 	TestSuite31_Bug346TrainingCssLauncherIpcAndCurtain();
+	TestSuite32_Bug350RankedBo3PassthroughAndCounterpickParity();
 
 	if (g_failures != 0)
 	{

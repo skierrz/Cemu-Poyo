@@ -975,6 +975,7 @@ namespace Smash4Online::Detail
 				g_postStrikeCharPick.handover = ho;
 			}
 			g_postStrikeCharPick.popSssToCss.store(true, std::memory_order_release);
+			BumpFilterSnapEpoch();
 			TransitionPhase(MatchLifecyclePhase::ReturningToCss, ExitDisposition::ReturnToCssBo3Next);
 			cemuLog_log(LogType::Force,
 				"[Smash4Online] {} Bo3 Game {} stage={} [{}] form={} decided -> returning to CSS for winner-first character counterpick (winnerSlot={})",
@@ -2696,6 +2697,7 @@ namespace Smash4Online
 		TransitionPhase(MatchLifecyclePhase::StageStriking);
 		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(true);
 		g_pendingEnterStageSelect.store(true, std::memory_order_release);
+		BumpFilterSnapEpoch();
 		cemuLog_log(LogType::Force, "[Smash4Online] EnterStageSelectForStrike (localPort={}, starters={}, counterpicks={}, directAnyone={}, freePickAll={}, remoteMask=0x{:x}) -> armed State::StageStriking",
 			localPort, starters.size(), counterpicks.size(), effectiveDirectAnyone ? 1 : 0,
 			ss.freePickAllStages ? 1 : 0, static_cast<unsigned>(remoteSlotMask));

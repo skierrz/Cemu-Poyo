@@ -196,9 +196,14 @@ namespace Smash4Online
 		       phase == MatchLifecyclePhase::CharPick;
 	}
 
-	inline bool CanStartMatchmaking(MatchLifecyclePhase phase, bool inMeleeScene) noexcept
+	inline bool CanStartMatchmaking(MatchLifecyclePhase phase,
+	                                bool inMeleeScene,
+	                                bool pendingBetweenGameTransition = false,
+	                                bool hasUnfinishedRankedSet = false) noexcept
 	{
 		return !inMeleeScene &&
+		       !pendingBetweenGameTransition &&
+		       !hasUnfinishedRankedSet &&
 		       (phase == MatchLifecyclePhase::Booting ||
 		        phase == MatchLifecyclePhase::CssInteractive);
 	}
@@ -210,9 +215,14 @@ namespace Smash4Online
 		        phase == MatchLifecyclePhase::CharPick);
 	}
 
-	inline bool CanAcceptLauncherIpc(MatchLifecyclePhase phase, bool inMeleeScene) noexcept
+	inline bool CanAcceptLauncherIpc(MatchLifecyclePhase phase,
+	                                 bool inMeleeScene,
+	                                 bool pendingBetweenGameTransition = false,
+	                                 bool hasUnfinishedRankedSet = false) noexcept
 	{
 		return !inMeleeScene &&
+		       !pendingBetweenGameTransition &&
+		       !hasUnfinishedRankedSet &&
 		       (phase == MatchLifecyclePhase::Booting ||
 		        phase == MatchLifecyclePhase::CssInteractive ||
 		        phase == MatchLifecyclePhase::Searching);
@@ -9491,6 +9501,87 @@ namespace Smash4Online
 		EnteringCharPick = 2,
 		EnteringPairedRematch = 3,
 	};
+
+	// True during any between-game, post-match, or pre-SSS CSS pass-through window
+	// (such as the ~10-frame settle window after Game 1 Results before Game 2 Stage Select,
+	// post-strike SSS -> CSS before StartRankedCharPick starts, or stay-paired rematch CSS entry).
+	// Note: postStrikeCharPickActive (g_postStrikeCharPick.active) is true ONLY during the
+	// SSS -> CSS pass-through before StartRankedCharPick runs; during live Game 2+ counterpick
+	// CSS (g_charPickActive == true), postStrikeCharPickActive is false.
+	inline constexpr bool IsPendingBetweenGameCssTransition(
+		bool pendingEnterSss,
+		bool pendingReenterSss,
+		bool pendingBo3Next,
+		bool postStrikeCharPickActive,
+		bool pairedPendingEntry) noexcept
+	{
+		return pendingEnterSss ||
+		       pendingReenterSss ||
+		       pendingBo3Next ||
+		       postStrikeCharPickActive ||
+		       pairedPendingEntry;
+	}
+
+	enum class OnlineCssStartGateResult : uint8_t
+	{
+		Allow = 0,
+		BlockSilent = 1,
+		BlockWaitForWinnerToast = 2,
+	};
+
+	// Gate for TriggerOnlineCssStart: NEVER allow START to fall through to StartMatchmaking
+	// when locked, during any pending between-game CSS transition, or whenever !mayLockNow
+	// (preserving the "Wait for winner to pick" toast when waiting on the Game 2+ winner).
+	inline constexpr OnlineCssStartGateResult EvaluateOnlineCssStartGate(
+		bool locked,
+		bool postStrikePending,
+		bool pendingBetweenGameTransition,
+		bool charPick,
+		bool mayLockNow,
+		int cpWinSlot,
+		int cpMySlot) noexcept
+	{
+		if (locked || postStrikePending || pendingBetweenGameTransition)
+			return OnlineCssStartGateResult::BlockSilent;
+		if (!mayLockNow)
+		{
+			if (charPick && cpWinSlot >= 0 && cpWinSlot != cpMySlot)
+				return OnlineCssStartGateResult::BlockWaitForWinnerToast;
+			return OnlineCssStartGateResult::BlockSilent;
+		}
+		return OnlineCssStartGateResult::Allow;
+	}
+
+	// Input-router CSS lock predicate: treat any pending between-game pass-through window
+	// as locked so Priority 4 hermetically seals START/B/A/Hold-Z before Priority 5 runs.
+	inline constexpr bool ShouldLockOnlineCssMenuInput(
+		bool onlineCssLock,
+		bool isSearching,
+		bool roomLocalReady,
+		bool pairedCssLocalReady,
+		bool charPickMyLocked,
+		bool pendingBetweenGameTransition) noexcept
+	{
+		return onlineCssLock ||
+		       isSearching ||
+		       roomLocalReady ||
+		       pairedCssLocalReady ||
+		       charPickMyLocked ||
+		       pendingBetweenGameTransition;
+	}
+
+	// Priority 4 transition seal: fail closed (zeroAll) while launching, stage striking,
+	// refreshing transitions, or passing through CSS between Bo3 / paired games.
+	inline constexpr bool ShouldSealLockedOnlineCssInput(
+		bool visualRefreshSuppressed,
+		bool pendingBetweenGameTransition,
+		State curState) noexcept
+	{
+		return visualRefreshSuppressed ||
+		       pendingBetweenGameTransition ||
+		       curState == State::LaunchingMatch ||
+		       curState == State::StageStriking;
+	}
 
 	// Suppresses transient idle "PRESS START TO SEARCH" / "Press START" / "1v1 Opponent" flashes
 	// during the 10-frame CSS settle window across Ranked Bo3 (G1 -> G2 SSS -> G2 CSS) and

@@ -96,7 +96,8 @@ namespace ForGloryOnline::CoreBackend
 			                    g_currentScene == "CharacterSelectNormalScene" ||
 			                    g_currentScene == "MeleeLocalSequenceScene");
 
-			const char* stateStr = (inMatch || searching) ? "busy" : "idle";
+			const bool inUnfinishedRankedSet = HasActiveUnfinishedRankedSetLocked();
+			const char* stateStr = (inMatch || searching || inUnfinishedRankedSet) ? "busy" : "idle";
 			const char* screenStr = "menus";
 			if (inMatch)
 				screenStr = "match";
@@ -602,10 +603,16 @@ namespace ForGloryOnline::CoreBackend
 				}
 			}
 
-			if (g_transport.IsConnected())
+			if (g_transport.IsConnected() || HasActiveUnfinishedRankedSetLocked())
 			{
+				const bool matchConnected = g_transport.IsConnected();
+				if (!matchConnected)
+				{
+					EmitLog("[ForGlory:IPC] refused req=" + reqId +
+						" (unfinished Ranked Bo3 set active, matchId=" + g_rankedMatchId + ")");
+				}
 				g_lastIpcStatus = "refused";
-				g_lastIpcMsg = "match already in progress";
+				g_lastIpcMsg = matchConnected ? "match already in progress" : "ranked set in progress";
 				WriteGameStatusLocked(true);
 				return;
 			}
