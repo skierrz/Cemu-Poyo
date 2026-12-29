@@ -362,6 +362,14 @@ namespace Smash4Online::Detail
 	uint8_t g_rememberedFighterId = 4u; // Mario CSS ID 4 (never Mii Brawler 0)
 	uint8_t g_rememberedCostumeId = 0;
 	uint32_t g_rememberedMiiSlot = 0xFFFFFFFFu;
+#if defined(ENABLE_4GLORY_PLUGIN)
+	smash4_online::CssMiiSpecialsOverride g_cssMiiSpecialsOverride{};
+	smash4_online::MiiSpecialsPrefs g_miiSpecialsPrefs{};
+	bool g_miiSpecialsPrefsLoaded = false;
+	std::string g_cssMiiSpecialsActiveCreateIdHex;
+	std::chrono::steady_clock::time_point g_cssMiiSpecialsLastEditAt{};
+	bool g_cssMiiSpecialsGuestWritePending = false;
+#endif
 	uint8_t g_rememberedRoomHandicapIdx = 0u;
 	RoomHandicapCssTracker g_roomHandicapCssTracker{};
 	bool g_hasRememberedPick = false;

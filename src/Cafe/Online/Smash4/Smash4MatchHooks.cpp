@@ -895,12 +895,14 @@ namespace Smash4Online::Detail
 						const uint32_t preferredSlot =
 							(remMiiSlot < 99u) ? remMiiSlot : preLiveMiiSlot;
 #if defined(ENABLE_4GLORY_PLUGIN)
+						const smash4_online::CssMiiSpecialsOverride miiSpecSnap = SnapshotCssMiiSpecialsOverride();
 						(void)ForGloryOnline::Extensions::RestoreCustomMiiToGuestCssSlot(
 							0u,
 							ps.players[0].fighterId,
 							preferredSlot,
 							ps.allowCustomMiiSize,
-							/*injectGuestMiiManager=*/true);
+							/*injectGuestMiiManager=*/true,
+							miiSpecSnap.active ? &miiSpecSnap : nullptr);
 #else
 						const uint32_t validSlot = ForGloryOnline::Hygiene::ResolvePostMatchCssMiiSaveSlot(
 							ps.players[0].fighterId, remMiiSlot, preLiveMiiSlot,
@@ -2212,12 +2214,14 @@ namespace Smash4Online::Detail
 				if (resetFid >= 1u && resetFid <= 3u)
 				{
 #if defined(ENABLE_4GLORY_PLUGIN)
+					const smash4_online::CssMiiSpecialsOverride miiSpecSnap = SnapshotCssMiiSpecialsOverride();
 					(void)ForGloryOnline::Extensions::RestoreCustomMiiToGuestCssSlot(
 						static_cast<uint32_t>(retSlot),
 						resetFid,
 						remMiiSlot,
 						GetActiveOnlineCustomMiiSize(),
-						/*injectGuestMiiManager=*/true);
+						/*injectGuestMiiManager=*/true,
+						miiSpecSnap.active ? &miiSpecSnap : nullptr);
 #else
 					const uint32_t liveMiiSlot = ReadBE32(sb0 + 0x18u + kCssSelMiiSlotOffset);
 					const uint32_t restoredMiiSlot = ForGloryOnline::Hygiene::ResolvePostMatchCssMiiSaveSlot(

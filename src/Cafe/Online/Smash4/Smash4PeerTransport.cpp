@@ -1861,9 +1861,11 @@ namespace Smash4Online::Detail
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (restorePrePlacedMii)
 		{
+			const smash4_online::CssMiiSpecialsOverride miiSpecSnap = SnapshotCssMiiSpecialsOverride();
 			const uint32_t restoredSlot = ForGloryOnline::Extensions::RestoreCustomMiiToGuestCssSlot(
 				0u, restorePrePlacedFid, restorePrePlacedMiiSlot, restorePrePlacedAllowCustomSize,
-				/*injectGuestMiiManager=*/true);
+				/*injectGuestMiiManager=*/true,
+				miiSpecSnap.active ? &miiSpecSnap : nullptr);
 			if (restoredSlot < ForGloryOnline::Hygiene::kMaxValidMiiSaveSlots)
 			{
 				std::lock_guard lk(g_mtx);

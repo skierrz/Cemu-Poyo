@@ -2037,8 +2037,85 @@ namespace Smash4Online
 		// Muted dark transition curtain during launcher join-room.json CSS boot
 		float bootJoinCurtainAlpha = 0.0f;
 		std::string bootJoinCurtainLabel;
+
+		// Live CSS Mii Fighter Specials (1111..3333) pill state (hidden for non-Mii / unplaced coin)
+		bool cssMiiSpecialsVisible = false;
+		bool cssMiiSpecialsReadOnly = false;
+		uint8_t cssMiiSpecialsClass = 0u; // 0=Brawler, 1=Swordfighter, 2=Gunner
+		int cssMiiSpecialsPanelSlot = 0;  // 0 in 1v1, 0..3 in 4-panel Room CSS
+		std::array<uint8_t, 4> cssMiiSpecials{ 0u, 0u, 0u, 0u };
+		uint8_t cssMiiSpecialsFocusedSlot = 0u;
+		std::string cssMiiSpecialsMoveCaption;
+		float cssMiiSpecialsCaptionAlpha = 0.0f;
 	};
 	OverlayHudState GetOverlayHudState();
+
+	// Handles left/right mouse clicks on a digit cell (0..3) of the live CSS Mii Specials pill.
+	// Strictly no-op when locked/READY, unplaced, non-Mii, non-CSS, or while rollback is active.
+	bool HandleCssMiiSpecialsClick(uint8_t slotIdx, int delta) noexcept;
+
+	// Pure helpers for CSS Mii Specials pill visibility, 1.5s auto-hide move caption alpha, and card bounds.
+	inline constexpr int64_t kCssMiiSpecialsCaptionHoldMs = 1250;
+	inline constexpr int64_t kCssMiiSpecialsCaptionTotalMs = 1500;
+
+	inline constexpr float ComputeCssMiiSpecialsCaptionAlpha(int64_t idleMs, bool readOnly) noexcept
+	{
+		if (readOnly || idleMs < 0 || idleMs >= kCssMiiSpecialsCaptionTotalMs)
+			return 0.0f;
+		if (idleMs <= kCssMiiSpecialsCaptionHoldMs)
+			return 1.0f;
+		const int64_t fadeSpan = kCssMiiSpecialsCaptionTotalMs - kCssMiiSpecialsCaptionHoldMs;
+		return static_cast<float>(kCssMiiSpecialsCaptionTotalMs - idleMs) / static_cast<float>(fadeSpan);
+	}
+
+	inline constexpr bool ShouldShowCssMiiSpecialsPill(bool onOnlineCss,
+	                                                   bool cssSceneVisible,
+	                                                   bool inPracticeQueue,
+	                                                   bool inMatchNet,
+	                                                   bool sssSceneLive,
+	                                                   CodePromptKind codePrompt,
+	                                                   float bootCurtainAlpha,
+	                                                   bool localCoinPlaced,
+	                                                   uint8_t localFighterId,
+	                                                   bool localSittingOut,
+	                                                   bool subWidgetOpen) noexcept
+	{
+		if (!onOnlineCss || !cssSceneVisible || inPracticeQueue || inMatchNet || sssSceneLive)
+			return false;
+		if (codePrompt != CodePromptKind::None || bootCurtainAlpha > 0.05f)
+			return false;
+		if (!localCoinPlaced || localSittingOut || subWidgetOpen)
+			return false;
+		return IsMiiUiFighter(localFighterId);
+	}
+
+	struct CssMiiSpecialsCardBounds
+	{
+		float cardX0 = 0.0f;
+		float cardX1 = 0.0f;
+		float pillY0 = 0.0f;
+		float pillH = 0.0f;
+	};
+
+	inline constexpr CssMiiSpecialsCardBounds ComputeCssMiiSpecialsCardBounds(
+		bool inRoomMode,
+		int panelSlot,
+		float gx,
+		float gy,
+		float gw,
+		float gh,
+		float sc) noexcept
+	{
+		const int clampedSlot = inRoomMode
+			? ((panelSlot < 0) ? 0 : ((panelSlot > 3) ? 3 : panelSlot))
+			: 0;
+		const float normX0 = 0.030f + static_cast<float>(clampedSlot) * 0.238f;
+		const float cardX0 = gx + normX0 * gw;
+		const float cardX1 = cardX0 + 0.226f * gw;
+		const float pillY0 = gy + 0.597f * gh;
+		const float pillH = 24.0f * sc;
+		return CssMiiSpecialsCardBounds{ cardX0, cardX1, pillY0, pillH };
+	}
 
 	// Controller input hooks called from VPADRead, _KPADRead, and GameCubeAdapter::SampleEffectivePorts
 	// so Online CSS, With Friends, Keypad, Room Bar, Room Rules, Ping Check, Stage Striking, and QuickChat

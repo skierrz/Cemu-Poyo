@@ -10,6 +10,261 @@
 
 namespace Smash4Online::Detail
 {
+#if defined(ENABLE_4GLORY_PLUGIN)
+	smash4_online::CssMiiSpecialsOverride SnapshotCssMiiSpecialsOverride() noexcept
+	{
+		std::lock_guard lk(g_mtx);
+		return g_cssMiiSpecialsOverride;
+	}
+#endif
+
+	void WriteCssMiiSpecialsToGuestSlot(uint32_t cssSlotIdx, const std::array<uint8_t, 4>& specials) noexcept
+	{
+		if (cssSlotIdx >= 8u || Rollback::IsActive() || Rollback::IsResimulating())
+			return;
+		const uint32_t va = kVaCssSelectionBlock + cssSlotIdx * kCssSlotStride + 0x18u + 0x0Cu;
+		if (!IsGuestWritable(va, 4u))
+			return;
+		uint8_t* dst = reinterpret_cast<uint8_t*>(memory_getPointerFromVirtualOffset(va));
+		Rollback::EnsureWritable(dst, 4u);
+		for (size_t i = 0u; i < 4u; ++i)
+			dst[i] = (specials[i] <= 2u) ? specials[i] : 0u;
+	}
+
+	namespace
+	{
+#if defined(ENABLE_4GLORY_PLUGIN)
+		void EnsureMiiSpecialsPrefsLoaded() noexcept
+		{
+			std::string onlineDirCopy;
+			{
+				std::lock_guard lk(g_mtx);
+				if (g_miiSpecialsPrefsLoaded)
+					return;
+				g_miiSpecialsPrefsLoaded = true;
+				onlineDirCopy = g_onlineDir;
+			}
+			if (onlineDirCopy.empty())
+				return;
+			smash4_online::MiiSpecialsPrefs loaded{};
+			if (smash4_online::load_mii_specials_prefs_file(std::filesystem::path(onlineDirCopy), loaded))
+			{
+				std::lock_guard lk(g_mtx);
+				g_miiSpecialsPrefs = std::move(loaded);
+			}
+		}
+
+		void SyncCssMiiSpecialsStateOnCss(int localSlotIdx,
+		                                  bool coinPlaced,
+		                                  uint8_t liveFid,
+		                                  uint32_t resolvedMiiSlot) noexcept
+		{
+			if (!coinPlaced)
+				return;
+			if (!IsMiiUiFighter(liveFid))
+			{
+				std::lock_guard lk(g_mtx);
+				if (g_cssMiiSpecialsOverride.active || g_cssMiiSpecialsOverride.fighter_id != 0xFFu)
+				{
+					g_cssMiiSpecialsOverride.clear();
+					g_cssMiiSpecialsActiveCreateIdHex.clear();
+					g_cssMiiSpecialsLastEditAt = {};
+					g_cssMiiSpecialsGuestWritePending = false;
+				}
+				return;
+			}
+			if (localSlotIdx < 0 || localSlotIdx >= 8)
+				return;
+
+			EnsureMiiSpecialsPrefsLoaded();
+
+			const uint32_t normSlot = (resolvedMiiSlot < smash4_online::kMiiFighterSlotCount)
+				? resolvedMiiSlot
+				: static_cast<uint32_t>(liveFid - 1u);
+
+			bool needBaselineLoad = false;
+			bool needGuestWrite = false;
+			std::array<uint8_t, 4> guestWriteSpecials{ 0u, 0u, 0u, 0u };
+			{
+				std::lock_guard lk(g_mtx);
+				if (g_cssMiiSpecialsOverride.fighter_id != liveFid ||
+				    g_cssMiiSpecialsOverride.mii_save_slot != normSlot ||
+				    g_cssMiiSpecialsActiveCreateIdHex.empty())
+				{
+					needBaselineLoad = true;
+				}
+				else if (g_cssMiiSpecialsOverride.active)
+				{
+					guestWriteSpecials = smash4_online::clamp_mii_specials(g_cssMiiSpecialsOverride.specials);
+					if (g_cssMiiSpecialsGuestWritePending)
+					{
+						g_cssMiiSpecialsGuestWritePending = false;
+						needGuestWrite = true;
+					}
+					else
+					{
+						const uint32_t spVa = kVaCssSelectionBlock +
+							static_cast<uint32_t>(localSlotIdx) * kCssSlotStride + 0x18u + 0x0Cu;
+						if (memory_isAddressRangeAccessible(spVa, 4u))
+						{
+							for (size_t i = 0u; i < 4u; ++i)
+							{
+								if (ReadU8(spVa + static_cast<uint32_t>(i)) != guestWriteSpecials[i])
+								{
+									needGuestWrite = true;
+									break;
+								}
+							}
+						}
+					}
+				}
+			}
+
+			if (needBaselineLoad)
+			{
+				std::array<uint8_t, 4> baselineSpecials{ 0u, 0u, 0u, 0u };
+				std::string createIdHex;
+				(void)ForGloryOnline::Extensions::ReadSystemDataMiiBaseline(
+					liveFid, normSlot, baselineSpecials, createIdHex);
+				const uint8_t cls = smash4_online::mii_class_from_ui_fighter_id(liveFid);
+
+				std::lock_guard lk(g_mtx);
+				std::array<uint8_t, 4> savedPref{ 0u, 0u, 0u, 0u };
+				const bool hasPref = !createIdHex.empty() &&
+					smash4_online::find_mii_specials_pref(g_miiSpecialsPrefs, cls, createIdHex, savedPref);
+				const bool shouldApply = g_cssMiiSpecialsOverride.sync_selection(
+					true, liveFid, normSlot, baselineSpecials, hasPref ? &savedPref : nullptr);
+				g_cssMiiSpecialsActiveCreateIdHex = std::move(createIdHex);
+				g_cssMiiSpecialsLastEditAt = {};
+				g_cssMiiSpecialsGuestWritePending = false;
+				if (shouldApply)
+				{
+					needGuestWrite = true;
+					guestWriteSpecials = smash4_online::clamp_mii_specials(g_cssMiiSpecialsOverride.specials);
+				}
+			}
+
+			if (needGuestWrite)
+			{
+				WriteCssMiiSpecialsToGuestSlot(static_cast<uint32_t>(localSlotIdx), guestWriteSpecials);
+			}
+		}
+
+		bool ApplyCssMiiSpecialsMutation(int localSlot,
+		                                 uint8_t localLiveFid,
+		                                 bool localCoinPlaced,
+		                                 bool locked,
+		                                 int focusDelta,
+		                                 int slotToCycle,
+		                                 int cycleDelta) noexcept
+		{
+			if (!localCoinPlaced || locked || !IsMiiUiFighter(localLiveFid) ||
+			    localSlot < 0 || localSlot >= 8 ||
+			    Rollback::IsActive() || Rollback::IsResimulating())
+			{
+				return false;
+			}
+
+			uint32_t liveMiiSlot = kMiiSlotInvalid;
+			const uint32_t slotVa = kVaCssSelectionBlock + static_cast<uint32_t>(localSlot) * kCssSlotStride + 0x18u + 0x40u;
+			if (memory_isAddressRangeAccessible(slotVa, 4u))
+				liveMiiSlot = ReadBE32(slotVa);
+			uint32_t remSlotSnap = kMiiSlotInvalid;
+			{
+				std::lock_guard lk(g_mtx);
+				remSlotSnap = g_rememberedMiiSlot;
+			}
+			const uint32_t resolvedSlot = ResolveEffectiveLocalMiiSlot(liveMiiSlot, remSlotSnap);
+			SyncCssMiiSpecialsStateOnCss(localSlot, true, localLiveFid, resolvedSlot);
+
+			bool changed = false;
+			bool specialsMutated = false;
+			std::array<uint8_t, 4> newSpecials{ 0u, 0u, 0u, 0u };
+			std::string onlineDirCopy;
+			smash4_online::MiiSpecialsPrefs prefsCopy{};
+			bool shouldPersist = false;
+			{
+				std::lock_guard lk(g_mtx);
+				if (focusDelta != 0)
+				{
+					changed = g_cssMiiSpecialsOverride.move_focus(focusDelta, true, false);
+				}
+				else if (cycleDelta != 0)
+				{
+					if (slotToCycle >= 0 && slotToCycle < 4)
+						changed = g_cssMiiSpecialsOverride.cycle_slot(static_cast<uint8_t>(slotToCycle), cycleDelta, true, false);
+					else
+						changed = g_cssMiiSpecialsOverride.cycle_focused(cycleDelta, true, false);
+					specialsMutated = changed;
+				}
+				if (changed)
+				{
+					g_cssMiiSpecialsLastEditAt = std::chrono::steady_clock::now();
+					newSpecials = smash4_online::clamp_mii_specials(g_cssMiiSpecialsOverride.specials);
+					if (specialsMutated)
+					{
+						g_cssMiiSpecialsGuestWritePending = true;
+						const uint8_t cls = smash4_online::mii_class_from_ui_fighter_id(localLiveFid);
+						if (!g_cssMiiSpecialsActiveCreateIdHex.empty() &&
+						    smash4_online::upsert_mii_specials_pref(
+						        g_miiSpecialsPrefs, cls, g_cssMiiSpecialsActiveCreateIdHex, newSpecials) &&
+						    !g_onlineDir.empty())
+						{
+							onlineDirCopy = g_onlineDir;
+							prefsCopy = g_miiSpecialsPrefs;
+							shouldPersist = true;
+						}
+					}
+				}
+			}
+
+			if (!changed)
+				return false;
+			if (specialsMutated)
+			{
+				WriteCssMiiSpecialsToGuestSlot(static_cast<uint32_t>(localSlot), newSpecials);
+				if (shouldPersist)
+				{
+					(void)smash4_online::save_mii_specials_prefs_file(
+						std::filesystem::path(onlineDirCopy), prefsCopy);
+				}
+			}
+			g_pendingCssSfx.store(kPracticeCancelTickSeCode, std::memory_order_release);
+			return true;
+		}
+#endif
+	} // namespace
+
+	bool HandleCssMiiSpecialsDpad(int localSlot,
+	                              uint8_t localLiveFid,
+	                              bool localCoinPlaced,
+	                              bool locked,
+	                              uint32_t edgePress) noexcept
+	{
+#if defined(ENABLE_4GLORY_PLUGIN)
+		constexpr uint32_t kDpadLeft = 0x00000800u;
+		constexpr uint32_t kDpadRight = 0x00000400u;
+		constexpr uint32_t kDpadUp = 0x00000200u;
+		constexpr uint32_t kDpadDown = 0x00000100u;
+		if ((edgePress & kDpadLeft) != 0u)
+			return ApplyCssMiiSpecialsMutation(localSlot, localLiveFid, localCoinPlaced, locked, -1, -1, 0);
+		if ((edgePress & kDpadRight) != 0u)
+			return ApplyCssMiiSpecialsMutation(localSlot, localLiveFid, localCoinPlaced, locked, +1, -1, 0);
+		if ((edgePress & kDpadUp) != 0u)
+			return ApplyCssMiiSpecialsMutation(localSlot, localLiveFid, localCoinPlaced, locked, 0, -1, +1);
+		if ((edgePress & kDpadDown) != 0u)
+			return ApplyCssMiiSpecialsMutation(localSlot, localLiveFid, localCoinPlaced, locked, 0, -1, -1);
+		return false;
+#else
+		(void)localSlot;
+		(void)localLiveFid;
+		(void)localCoinPlaced;
+		(void)locked;
+		(void)edgePress;
+		return false;
+#endif
+	}
+
 	namespace
 	{
 
@@ -3284,12 +3539,14 @@ namespace Smash4Online::Detail
 #if defined(ENABLE_4GLORY_PLUGIN)
 			if (liveFid >= 1u && liveFid <= 3u && localSlot >= 0 && localSlot < 8)
 			{
+				const smash4_online::CssMiiSpecialsOverride miiSpecSnap = SnapshotCssMiiSpecialsOverride();
 				const uint32_t restoredSlot = ForGloryOnline::Extensions::RestoreCustomMiiToGuestCssSlot(
 					static_cast<uint32_t>(localSlot),
 					liveFid,
 					autoDropPreservedMiiSlot,
 					autoDropAllowCustomSize,
-					/*injectGuestMiiManager=*/true);
+					/*injectGuestMiiManager=*/true,
+					miiSpecSnap.active ? &miiSpecSnap : nullptr);
 				if (restoredSlot < ForGloryOnline::Hygiene::kMaxValidMiiSaveSlots)
 				{
 					std::lock_guard lk(g_mtx);
@@ -3359,12 +3616,14 @@ namespace Smash4Online::Detail
 				if (wantedMiiSlot < ForGloryOnline::Hygiene::kMaxValidMiiSaveSlots &&
 				    (autoDropped || preLiveMiiSlot != wantedMiiSlot))
 				{
+					const smash4_online::CssMiiSpecialsOverride miiSpecSnap = SnapshotCssMiiSpecialsOverride();
 					const uint32_t restoredSlot = ForGloryOnline::Extensions::RestoreCustomMiiToGuestCssSlot(
 						static_cast<uint32_t>(localSlot),
 						lockedFid,
 						wantedMiiSlot,
 						allowCustomSizeNow,
-						/*injectGuestMiiManager=*/true);
+						/*injectGuestMiiManager=*/true,
+						miiSpecSnap.active ? &miiSpecSnap : nullptr);
 					if (restoredSlot < ForGloryOnline::Hygiene::kMaxValidMiiSaveSlots)
 					{
 						std::lock_guard lk(g_mtx);
@@ -4527,12 +4786,14 @@ namespace Smash4Online::Detail
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (restoreCustomMiiInGuestNow && localSlotIdx >= 0 && localSlotIdx < 8)
 		{
+			const smash4_online::CssMiiSpecialsOverride miiSpecSnap = SnapshotCssMiiSpecialsOverride();
 			const uint32_t restoredSlot = ForGloryOnline::Extensions::RestoreCustomMiiToGuestCssSlot(
 				static_cast<uint32_t>(localSlotIdx),
 				liveFid,
 				restoreCustomMiiSlotNow,
 				GetActiveOnlineCustomMiiSize(),
-				/*injectGuestMiiManager=*/true);
+				/*injectGuestMiiManager=*/true,
+				miiSpecSnap.active ? &miiSpecSnap : nullptr);
 			if (restoredSlot < ForGloryOnline::Hygiene::kMaxValidMiiSaveSlots &&
 			    cssF >= ForGloryOnline::Hygiene::kCssNameTagSettleFrame)
 			{
@@ -4542,6 +4803,14 @@ namespace Smash4Online::Detail
 		else if (markCustomMiiRestoredAfterSettle)
 		{
 			g_cssVisitMiiRestore.MarkRestored();
+		}
+		{
+			uint32_t syncedMiiSlot = kMiiSlotInvalid;
+			{
+				std::lock_guard lk(g_mtx);
+				syncedMiiSlot = g_rememberedMiiSlot;
+			}
+			SyncCssMiiSpecialsStateOnCss(localSlotIdx, coinPlaced, liveFid, syncedMiiSlot);
 		}
 #else
 		if (markCustomMiiRestoredAfterSettle)
@@ -5570,5 +5839,55 @@ namespace Smash4Online
 		return true;
 	}
 
+	bool HandleCssMiiSpecialsClick(uint8_t slotIdx, int delta) noexcept
+	{
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (slotIdx >= 4u || delta == 0 || !g_enabled.load(std::memory_order_relaxed))
+			return false;
+		if (Rollback::IsActive() || Rollback::IsResimulating())
+			return false;
+		const MatchLifecyclePhase curPhase = GetMatchLifecyclePhase();
+		bool onOnlineCss = false;
+		bool locked = false;
+		bool inRoom = false;
+		bool coinPlaced = false;
+		uint8_t liveFid = 0xFFu;
+		CodePromptKind prompt = CodePromptKind::None;
+		{
+			std::lock_guard lk(g_mtx);
+			onOnlineCss = !g_inNativeRuleFlow.load(std::memory_order_acquire) &&
+				CanRouteOnlineCssInput(curPhase, g_onlineCssSession, g_onCssLive, g_inMeleeScene.load(std::memory_order_acquire));
+			locked = g_onlineCssLock || (MatchLifecyclePhaseToState(curPhase) == State::Searching) ||
+				g_roomLocalReady || g_pairedCssLocalReady || g_charPickMyLocked;
+			inRoom = g_inRoomSessionMode;
+			coinPlaced = g_localCoinPlaced;
+			liveFid = g_localLiveFighterId;
+			prompt = g_codePrompt;
+		}
+		if (!onOnlineCss || locked || !coinPlaced || !IsMiiUiFighter(liveFid) ||
+		    prompt != CodePromptKind::None || HasActiveLocalCssSubWidget())
+		{
+			return false;
+		}
+		int localSlot = 0;
+		if (inRoom)
+		{
+			const auto rm = GetEffectiveRoomSnapshot();
+			localSlot = ResolveLocalCssCursorIdx(true, rm.localSlot);
+			if (localSlot < 0 || localSlot >= static_cast<int>(rm.slots.size()) ||
+			    rm.slots[static_cast<size_t>(localSlot)].sittingOut ||
+			    rm.slots[static_cast<size_t>(localSlot)].watching)
+			{
+				return false;
+			}
+		}
+		return ApplyCssMiiSpecialsMutation(
+			localSlot, liveFid, coinPlaced, locked, 0, static_cast<int>(slotIdx), (delta > 0) ? +1 : -1);
+#else
+		(void)slotIdx;
+		(void)delta;
+		return false;
+#endif
+	}
 
 } // namespace Smash4Online

@@ -16395,6 +16395,7 @@ namespace
 
 		std::printf("  [PASS] Suite 69: 0.3.24 Ranked G2 Copy, mayLock Banner, CSS Coin Alignment & Remote SSS Preview\n");
 	}
+
 	void TestV0325Sm4RepV3DoublesS4sdS4efAndReplayDir()
 	{
 		namespace fs = std::filesystem;
@@ -16658,6 +16659,161 @@ namespace
 		BrawlOnlineCore::Shutdown();
 		fs::remove_all(tmpDir, ec);
 	}
+
+	void TestV0326LiveCssMiiSpecialsAndTraps()
+	{
+		// 1. Trap 1 regression: ResolveLocalMiiRecordFromSystemData with cssSpecialsAuthoritative=true
+		//    MUST honor 1111 ({0,0,0,0}) over SaveData's saved 2122 ({1,0,1,1}), even when
+		//    preferRememberedOverSeededDefault is active (liveCssMiiSlot=0, rememberedMiiSlot=5).
+		{
+			std::vector<uint8_t> sysData(smash4_online::plugins::save_layout::kSystemDataSize, 0u);
+			auto writeMiiSlot = [&](uint32_t slot, uint8_t cls, uint16_t hat, uint16_t outfit,
+			                        std::array<uint8_t, 4> sp) {
+				smash4_online::CustomMiiSyncRecord seed{};
+				BFG_CHECK(smash4_online::build_default_custom_mii_sync_record(cls, seed));
+				const size_t off = smash4_online::kMiiFightersTableOff +
+				                   static_cast<size_t>(slot) * smash4_online::kMiiFighterEntryStride;
+				uint8_t* e = sysData.data() + off;
+				std::memcpy(e, seed.ffl_store_data.data(), smash4_online::kFflStoreDataSize);
+				e[0x082u] = 0u; e[0x083u] = cls;
+				e[0x084u] = static_cast<uint8_t>((hat >> 8u) & 0xFFu); e[0x085u] = static_cast<uint8_t>(hat & 0xFFu);
+				e[0x086u] = static_cast<uint8_t>((outfit >> 8u) & 0xFFu); e[0x087u] = static_cast<uint8_t>(outfit & 0xFFu);
+				for (size_t i = 0u; i < 4u; ++i)
+				{
+					e[0x092u + i * 2u] = 0u;
+					e[0x093u + i * 2u] = sp[i];
+				}
+				e[0x0B0u] = 0x01u;
+			};
+			writeMiiSlot(0u, smash4_online::kMiiClassBrawler, 0u, 0u, { 0u, 0u, 0u, 0u });
+			writeMiiSlot(5u, smash4_online::kMiiClassBrawler, 26u, 13u, { 1u, 0u, 1u, 1u }); // saved 2122
+			writeMiiSlot(7u, smash4_online::kMiiClassBrawler, 33u, 19u, { 2u, 1u, 0u, 2u }); // saved 3213
+
+			smash4_online::CustomMiiSyncRecord rec{};
+			std::array<uint8_t, 4> spec{};
+
+			// Legacy non-authoritative: {0,0,0,0} recovers SaveData 2122.
+			BFG_CHECK(ForGloryOnline::Extensions::ResolveLocalMiiRecordFromSystemData(
+				sysData.data(), sysData.size(), 1u, 5u, 5u,
+				{ 0u, 0u, 0u, 0u }, false, false, rec, spec, /*cssSpecialsAuthoritative=*/false));
+			BFG_CHECK((spec == std::array<uint8_t, 4>{ 1u, 0u, 1u, 1u }));
+
+			// Authoritative 1111 edit over SaveData 2122 (live=5, remembered=5) -> MUST keep 1111!
+			BFG_CHECK(ForGloryOnline::Extensions::ResolveLocalMiiRecordFromSystemData(
+				sysData.data(), sysData.size(), 1u, 5u, 5u,
+				{ 0u, 0u, 0u, 0u }, false, false, rec, spec, /*cssSpecialsAuthoritative=*/true));
+			BFG_CHECK(rec.hat_id == 26u && rec.outfit_id == 13u);
+			BFG_CHECK((spec == std::array<uint8_t, 4>{ 0u, 0u, 0u, 0u }));
+
+			// Authoritative 1111 edit even when preferRememberedOverSeededDefault triggers (live=0, remembered=5)!
+			BFG_CHECK(ForGloryOnline::Extensions::ResolveLocalMiiRecordFromSystemData(
+				sysData.data(), sysData.size(), 1u, 0u, 5u,
+				{ 0u, 0u, 0u, 0u }, false, false, rec, spec, /*cssSpecialsAuthoritative=*/true));
+			BFG_CHECK(rec.hat_id == 26u && rec.outfit_id == 13u);
+			BFG_CHECK((spec == std::array<uint8_t, 4>{ 0u, 0u, 0u, 0u }));
+
+			// Authoritative 2122 edit even when defaultMiisOnly=true!
+			BFG_CHECK(ForGloryOnline::Extensions::ResolveLocalMiiRecordFromSystemData(
+				sysData.data(), sysData.size(), 1u, 5u, 5u,
+				{ 1u, 0u, 1u, 1u }, false, /*defaultMiisOnly=*/true, rec, spec, /*cssSpecialsAuthoritative=*/true));
+			BFG_CHECK((spec == std::array<uint8_t, 4>{ 1u, 0u, 1u, 1u }));
+
+			// 2. Trap 2 regression: Game 1 -> Game 2 CSS return preserves active override on entry92.
+			smash4_online::CssMiiSpecialsOverride ov{};
+			BFG_CHECK(!ov.sync_selection(true, 1u, 5u, { 1u, 0u, 1u, 1u }, nullptr));
+			BFG_CHECK(ov.set_override(1u, 5u, { 0u, 0u, 0u, 0u }, true, false));
+			BFG_CHECK(ov.is_authoritative_for(1u, 5u));
+			// Simulate Game 2 CSS return reading SaveData fields for slot 5 and applying override to entry92.
+			ForGloryOnline::Hygiene::CssMiiSelectionFields fields{};
+			BFG_CHECK(ForGloryOnline::Hygiene::ExtractCssMiiSelectionFieldsFromSystemData(
+				sysData.data(), sysData.size(), 1u, 0u, 5u, fields));
+			BFG_CHECK((fields.specials == std::array<uint8_t, 4>{ 1u, 0u, 1u, 1u }));
+			if (ov.is_authoritative_for(1u, fields.miiSaveSlot))
+				fields.specials = smash4_online::clamp_mii_specials(ov.specials);
+			std::array<uint8_t, 92> entry92{};
+			ForGloryOnline::Hygiene::ApplyCssMiiSelectionFieldsToEntry92(entry92.data(), fields);
+			BFG_CHECK(entry92[0x0Cu] == 0u && entry92[0x0Du] == 0u && entry92[0x0Eu] == 0u && entry92[0x0Fu] == 0u);
+
+			// Picking different SaveData Mii (slot 7) clears slot 5 override cleanly.
+			BFG_CHECK(!ov.sync_selection(true, 1u, 7u, { 2u, 1u, 0u, 2u }, nullptr));
+			BFG_CHECK(!ov.active);
+			BFG_CHECK(!ov.is_authoritative_for(1u, 5u));
+			BFG_CHECK((ov.specials == std::array<uint8_t, 4>{ 2u, 1u, 0u, 2u }));
+		}
+
+		// 3. S4SK deterministic hash sensitivity + FORGLORY_MII_MOVESET_NAMES=1 formatting.
+		{
+			Smash4Online::MatchSetup sA{};
+			sA.stageId = 1u;
+			sA.stockCount = 2u;
+			sA.timeMinutes = 6u;
+			sA.players[0].active = true;
+			sA.players[0].fighterId = 1u;
+			sA.players[0].customSpecials = { 0u, 0u, 0u, 0u };
+			sA.players[1].active = true;
+			sA.players[1].fighterId = 4u;
+			Smash4Online::MatchSetup sB = sA;
+			sB.players[0].customSpecials = { 1u, 0u, 1u, 1u };
+			const std::array<uint8_t, 32> manifest{};
+			const Smash4Online::EffectiveHandicapPolicy hcPol{};
+			BFG_CHECK(Smash4Online::ComputeMatchSetupKeyPure(
+				sA, 0x03u, manifest, 1u, 10u, 0u, false, true, false, hcPol) !=
+			          Smash4Online::ComputeMatchSetupKeyPure(
+				sB, 0x03u, manifest, 1u, 10u, 0u, false, true, false, hcPol));
+			BFG_CHECK(smash4_online::resolve_mii_hud_display_name(0u, { 1u, 0u, 1u, 1u }, true) == "BRAWL2122");
+			BFG_CHECK(smash4_online::resolve_mii_hud_display_name(1u, { 0u, 2u, 2u, 1u }, true) == "SWORD1332");
+			BFG_CHECK(smash4_online::resolve_mii_hud_display_name(2u, { 2u, 0u, 0u, 1u }, true) == "GUN3112");
+		}
+
+		// 4. Pill visibility, 1.5s auto-hide move caption alpha, and 1080p/720p card bounds (zero overlap).
+		{
+			using namespace Smash4Online;
+			// Visible ONLY when on live Online CSS with Mii coin placed and no modal/sub-widget/sit-out.
+			for (uint8_t fid : { uint8_t{1u}, uint8_t{2u}, uint8_t{3u} })
+			{
+				BFG_CHECK(ShouldShowCssMiiSpecialsPill(
+					true, true, false, false, false, CodePromptKind::None, 0.0f, true, fid, false, false));
+			}
+			// Hidden for non-Mii fighters, unplaced coin, non-CSS scenes, modals, sub-widgets, and sit-out.
+			BFG_CHECK(!ShouldShowCssMiiSpecialsPill(true, true, false, false, false, CodePromptKind::None, 0.0f, true, 4u, false, false));
+			BFG_CHECK(!ShouldShowCssMiiSpecialsPill(true, true, false, false, false, CodePromptKind::None, 0.0f, false, 1u, false, false));
+			BFG_CHECK(!ShouldShowCssMiiSpecialsPill(false, true, false, false, false, CodePromptKind::None, 0.0f, true, 1u, false, false));
+			BFG_CHECK(!ShouldShowCssMiiSpecialsPill(true, true, true, false, false, CodePromptKind::None, 0.0f, true, 1u, false, false));
+			BFG_CHECK(!ShouldShowCssMiiSpecialsPill(true, true, false, false, true, CodePromptKind::None, 0.0f, true, 1u, false, false));
+			BFG_CHECK(!ShouldShowCssMiiSpecialsPill(true, true, false, false, false, CodePromptKind::RoomRulesModal, 0.0f, true, 1u, false, false));
+			BFG_CHECK(!ShouldShowCssMiiSpecialsPill(true, true, false, false, false, CodePromptKind::None, 0.5f, true, 1u, false, false));
+			BFG_CHECK(!ShouldShowCssMiiSpecialsPill(true, true, false, false, false, CodePromptKind::None, 0.0f, true, 1u, true, false));
+			BFG_CHECK(!ShouldShowCssMiiSpecialsPill(true, true, false, false, false, CodePromptKind::None, 0.0f, true, 1u, false, true));
+
+			// 1.5s auto-hiding move caption alpha curve + read-only suppression.
+			BFG_CHECK(ComputeCssMiiSpecialsCaptionAlpha(0, false) == 1.0f);
+			BFG_CHECK(ComputeCssMiiSpecialsCaptionAlpha(1250, false) == 1.0f);
+			BFG_CHECK(ComputeCssMiiSpecialsCaptionAlpha(1375, false) > 0.45f &&
+			          ComputeCssMiiSpecialsCaptionAlpha(1375, false) < 0.55f);
+			BFG_CHECK(ComputeCssMiiSpecialsCaptionAlpha(1500, false) == 0.0f);
+			BFG_CHECK(ComputeCssMiiSpecialsCaptionAlpha(200, /*readOnly=*/true) == 0.0f);
+
+			// Card bounds at 1080p and 720p stay strictly below READY banner (0.588) and above nametag bar (0.86),
+			// and all 4 Room cards stay strictly non-overlapping inside the 16:9 viewport.
+			for (const float gh : { 720.0f, 1080.0f })
+			{
+				const float gw = gh * (16.0f / 9.0f);
+				const float sc = gh / 720.0f;
+				float prevX1 = 0.0f;
+				for (int s = 0; s < 4; ++s)
+				{
+					const auto b = ComputeCssMiiSpecialsCardBounds(true, s, 0.0f, 0.0f, gw, gh, sc);
+					BFG_CHECK(b.cardX0 >= prevX1);
+					BFG_CHECK(b.cardX1 <= gw);
+					BFG_CHECK(b.pillY0 >= 0.595f * gh);
+					BFG_CHECK(b.pillY0 + b.pillH <= 0.640f * gh);
+					prevX1 = b.cardX1;
+				}
+			}
+		}
+
+		std::printf("  [PASS] Suite 71: 0.3.26 Live CSS Mii Specials State Machine, Trap 1+2 Fixes, S4SK & Pill Bounds\n");
+	}
 } // namespace
 
 int main()
@@ -16871,10 +17027,13 @@ int main()
 		std::printf("[69/70] TestV0324RankedG2CopyMayLockCoinAndAtomicSssPreview...\n");
 		std::fflush(stdout);
 		TestV0324RankedG2CopyMayLockCoinAndAtomicSssPreview();
-		std::printf("[70/70] TestV0325Sm4RepV3DoublesS4sdS4efAndReplayDir...\n");
+		std::printf("[70/71] TestV0325Sm4RepV3DoublesS4sdS4efAndReplayDir...\n");
 		std::fflush(stdout);
 		TestV0325Sm4RepV3DoublesS4sdS4efAndReplayDir();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 70 SUITES PASSED\n");
+		std::printf("[71/71] TestV0326LiveCssMiiSpecialsAndTraps...\n");
+		std::fflush(stdout);
+		TestV0326LiveCssMiiSpecialsAndTraps();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 71 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

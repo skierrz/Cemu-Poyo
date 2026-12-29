@@ -3176,7 +3176,8 @@ namespace ForGloryOnline::Extensions
 	                     bool allowCustomSize,
 	                     smash4_online::CustomMiiSyncRecord& outRecord,
 	                     std::array<uint8_t, 4>& outSpecials,
-	                     uint32_t fallbackMiiSlot) noexcept
+	                     uint32_t fallbackMiiSlot,
+	                     const smash4_online::CssMiiSpecialsOverride* cssSpecialsOverride) noexcept
 	{
 		outRecord = smash4_online::CustomMiiSyncRecord{};
 		outSpecials = { 0u, 0u, 0u, 0u };
@@ -3229,9 +3230,31 @@ namespace ForGloryOnline::Extensions
 			sysLen = smash4_online::plugins::save_layout::kSystemDataSize;
 		}
 
+		bool cssSpecialsAuthoritative = false;
+		if (cssSpecialsOverride != nullptr && cssSpecialsOverride->active &&
+		    cssSpecialsOverride->fighter_id == fighterId)
+		{
+			const uint32_t defaultClassSlot = static_cast<uint32_t>(fighterId - 1u);
+			const bool preferRemOverDefault =
+				(liveMiiSlot == defaultClassSlot) &&
+				(fallbackMiiSlot < smash4_online::kMiiFighterSlotCount) &&
+				(fallbackMiiSlot != defaultClassSlot);
+			const uint32_t resolvedCandSlot = preferRemOverDefault
+				? fallbackMiiSlot
+				: ((liveMiiSlot < smash4_online::kMiiFighterSlotCount)
+					? liveMiiSlot
+					: ((fallbackMiiSlot < smash4_online::kMiiFighterSlotCount) ? fallbackMiiSlot : defaultClassSlot));
+			if (cssSpecialsOverride->is_authoritative_for(fighterId, resolvedCandSlot))
+			{
+				cssSpecials = smash4_online::clamp_mii_specials(cssSpecialsOverride->specials);
+				cssSpecialsAuthoritative = true;
+			}
+		}
+
 		return ResolveLocalMiiRecordFromSystemData(
 			sysBuf, sysLen, fighterId, liveMiiSlot, fallbackMiiSlot,
-			cssSpecials, allowCustomSize, defaultMiisOnly, outRecord, outSpecials);
+			cssSpecials, allowCustomSize, defaultMiisOnly, outRecord, outSpecials,
+			cssSpecialsAuthoritative);
 	}
 
 	bool InjectGuestMiiManagerSlots(const std::array<bool, 8>& active,
@@ -3382,6 +3405,46 @@ namespace ForGloryOnline::Extensions
 		}
 	} // namespace
 
+	bool ReadSystemDataMiiBaseline(uint8_t fighterId,
+	                               uint32_t miiSlot,
+	                               std::array<uint8_t, 4>& outBaselineSpecials,
+	                               std::string& outCreateIdHex) noexcept
+	{
+		outBaselineSpecials = { 0u, 0u, 0u, 0u };
+		outCreateIdHex.clear();
+		if (fighterId < 1u || fighterId > 3u)
+			return false;
+		const uint8_t expectedClass = static_cast<uint8_t>(fighterId - 1u);
+		const uint32_t normSlot = (miiSlot < smash4_online::kMiiFighterSlotCount)
+			? miiSlot
+			: static_cast<uint32_t>(expectedClass);
+
+		const uint8_t* sysBuf = nullptr;
+		size_t sysLen = 0u;
+		if (ResolveLiveSystemDataBuffer(sysBuf, sysLen))
+		{
+			smash4_online::CustomMiiSyncRecord rec{};
+			std::array<uint8_t, 4> entrySpec{ 0u, 0u, 0u, 0u };
+			if (smash4_online::extract_mii_from_system_data_slot(sysBuf, sysLen, normSlot, rec, entrySpec) &&
+			    rec.mii_class == expectedClass)
+			{
+				outBaselineSpecials = smash4_online::clamp_mii_specials(entrySpec);
+				outCreateIdHex = smash4_online::extract_ffl_create_id_hex(
+					rec.ffl_store_data.data(), rec.ffl_store_data.size());
+				if (!outCreateIdHex.empty())
+					return true;
+			}
+		}
+
+		std::array<uint8_t, smash4_online::kFflStoreDataSize> defFfl{};
+		if (smash4_online::build_default_guest_mii_store_data(expectedClass, defFfl))
+		{
+			outCreateIdHex = smash4_online::extract_ffl_create_id_hex(defFfl.data(), defFfl.size());
+			return !outCreateIdHex.empty();
+		}
+		return false;
+	}
+
 	bool IsSystemDataMiiSlotMatchingClass(uint32_t miiSlot, uint8_t expectedClass) noexcept
 	{
 		const uint8_t* sysBuf = nullptr;
@@ -3397,7 +3460,8 @@ namespace ForGloryOnline::Extensions
 	                                                uint32_t preferredMiiSlot,
 	                                                uint32_t fallbackLiveMiiSlot,
 	                                                bool allowCustomSize,
-	                                                bool injectGuestMiiManager) noexcept
+	                                                bool injectGuestMiiManager,
+	                                                const smash4_online::CssMiiSpecialsOverride* cssSpecialsOverride) noexcept
 	{
 		if (fighterId < 1u || fighterId > 3u || !entry92)
 			return ForGloryOnline::Hygiene::kInvalidMiiSaveSlot;
@@ -3419,6 +3483,13 @@ namespace ForGloryOnline::Extensions
 		if (hasSys && ForGloryOnline::Hygiene::ExtractCssMiiSelectionFieldsFromSystemData(
 		                  sysBuf, sysLen, fighterId, cssSlotIdx, resolvedSlot, fields))
 		{
+			// Trap 2 fix: preserve active live CSS Mii Specials override across Game 1 -> Game 2
+			// CSS returns and slot re-commits whenever (fighterId, resolvedSlot) still matches.
+			if (cssSpecialsOverride != nullptr &&
+			    cssSpecialsOverride->is_authoritative_for(fighterId, resolvedSlot))
+			{
+				fields.specials = smash4_online::clamp_mii_specials(cssSpecialsOverride->specials);
+			}
 			ForGloryOnline::Hygiene::ApplyCssMiiSelectionFieldsToEntry92(entry92, fields);
 			if (injectGuestMiiManager && cssSlotIdx < 8u)
 			{
@@ -3441,7 +3512,15 @@ namespace ForGloryOnline::Extensions
 			return resolvedSlot;
 		}
 
-		// Fallback when SaveData is unreadable: stamp slotId (+0x3C) and resolved Mii slot (+0x40).
+		// Fallback when SaveData is unreadable: stamp specials override (if authoritative),
+		// slotId (+0x3C), and resolved Mii slot (+0x40).
+		if (cssSpecialsOverride != nullptr &&
+		    cssSpecialsOverride->is_authoritative_for(fighterId, resolvedSlot))
+		{
+			const auto clamped = smash4_online::clamp_mii_specials(cssSpecialsOverride->specials);
+			for (size_t i = 0u; i < 4u; ++i)
+				entry92[0x0Cu + i] = clamped[i];
+		}
 		const uint32_t slotId = (cssSlotIdx < 4u) ? cssSlotIdx : 0xFFu;
 		entry92[0x3Cu] = static_cast<uint8_t>((slotId >> 24u) & 0xFFu);
 		entry92[0x3Du] = static_cast<uint8_t>((slotId >> 16u) & 0xFFu);
@@ -3458,7 +3537,8 @@ namespace ForGloryOnline::Extensions
 	                                        uint8_t fighterId,
 	                                        uint32_t rememberedMiiSlot,
 	                                        bool allowCustomSize,
-	                                        bool injectGuestMiiManager) noexcept
+	                                        bool injectGuestMiiManager,
+	                                        const smash4_online::CssMiiSpecialsOverride* cssSpecialsOverride) noexcept
 	{
 		if (cssSlotIdx >= 8u || fighterId < 1u || fighterId > 3u)
 			return ForGloryOnline::Hygiene::kInvalidMiiSaveSlot;
@@ -3476,6 +3556,6 @@ namespace ForGloryOnline::Extensions
 		Rollback::EnsureWritable(entry92, 0x44u);
 		return PopulateEntry92MiiFieldsFromSystemData(
 			entry92, cssSlotIdx, fighterId, rememberedMiiSlot, liveMiiSlot,
-			allowCustomSize, injectGuestMiiManager);
+			allowCustomSize, injectGuestMiiManager, cssSpecialsOverride);
 	}
 } // namespace ForGloryOnline::Extensions

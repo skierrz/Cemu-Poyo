@@ -10,6 +10,9 @@
 #include "Cafe/Online/Smash4/Smash4Online.h"
 #include "Cafe/Online/Smash4/Smash4Persistence.h"
 #include "Cafe/Online/Smash4/Smash4QueueGate.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "smash4_online/mii_sync.h"
+#endif
 #include "Cafe/CafeSystem.h"
 #include "Cafe/HW/Espresso/PoyoBridge.h"
 #include "Cafe/HW/MMU/MMU.h"
@@ -440,6 +443,14 @@ namespace Smash4Online::Detail
 	extern uint8_t g_rememberedFighterId;
 	extern uint8_t g_rememberedCostumeId;
 	extern uint32_t g_rememberedMiiSlot;
+#if defined(ENABLE_4GLORY_PLUGIN)
+	extern smash4_online::CssMiiSpecialsOverride g_cssMiiSpecialsOverride;
+	extern smash4_online::MiiSpecialsPrefs g_miiSpecialsPrefs;
+	extern bool g_miiSpecialsPrefsLoaded;
+	extern std::string g_cssMiiSpecialsActiveCreateIdHex;
+	extern std::chrono::steady_clock::time_point g_cssMiiSpecialsLastEditAt;
+	extern bool g_cssMiiSpecialsGuestWritePending;
+#endif
 	struct RoomHandicapCssTracker
 	{
 		uint8_t observedFid = 0xFFu;
@@ -1271,6 +1282,11 @@ namespace Smash4Online::Detail
 
 	// ---- Smash4Css.cpp ----
 	ResolvedOnlineModeRules ResolveCurrentOnlineModeRules(BrawlOnlineCore::SearchMode mode) noexcept;
+	void WriteCssMiiSpecialsToGuestSlot(uint32_t cssSlotIdx, const std::array<uint8_t, 4>& specials) noexcept;
+	bool HandleCssMiiSpecialsDpad(int localSlot, uint8_t localLiveFid, bool localCoinPlaced, bool locked, uint32_t edgePress) noexcept;
+#if defined(ENABLE_4GLORY_PLUGIN)
+	smash4_online::CssMiiSpecialsOverride SnapshotCssMiiSpecialsOverride() noexcept;
+#endif
 
 	// ---- Smash4PeerTransport.cpp ----
 	std::optional<std::string> ConfigureGameplayNetForActiveEngine(const BrawlOnlineCore::MatchHandover& ho, uint8_t gcMask);

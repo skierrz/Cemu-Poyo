@@ -2400,7 +2400,30 @@ namespace Smash4Online
 					}
 				}
 
-				bool modified = consumedQuickChat;
+				bool consumedMiiDpad = false;
+				if (!consumedQuickChat && !snap.quickChatOpen && !localSittingOut && localSlot >= 0 && localSlot < 8)
+				{
+					const uint8_t miiLocalFid = ReadU8(kVaCssSelectionBlock + static_cast<uint32_t>(localSlot) * kCssSlotStride + 0x18u + 0x02u);
+					const bool miiCoinPlaced = IsMiiUiFighter(miiLocalFid) && !IsLocalCoinHeldInHandForSlot(localSlot);
+					if (miiCoinPlaced)
+					{
+						constexpr uint32_t kDpadMask = kBtnLeft | kBtnRight | kBtnUp | kBtnDown;
+						if (newFrame && ((edgePress & kDpadMask) != 0u))
+						{
+							if (HandleCssMiiSpecialsDpad(localSlot, miiLocalFid, true, /*locked=*/false, edgePress))
+								consumedMiiDpad = true;
+						}
+						if (((hold | trig | release) & kDpadMask) != 0u)
+						{
+							hold &= ~kDpadMask;
+							trig &= ~kDpadMask;
+							release &= ~kDpadMask;
+							consumedMiiDpad = true;
+						}
+					}
+				}
+
+				bool modified = consumedQuickChat || consumedMiiDpad;
 				if (consumedHoldZ)
 				{
 					hold &= ~kBtnZR;

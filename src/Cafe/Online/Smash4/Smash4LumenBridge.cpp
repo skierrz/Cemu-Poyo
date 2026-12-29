@@ -113,6 +113,16 @@ namespace Smash4Online::Detail
 				if (memory_isAddressRangeAccessible(liveSlotVa, 4u))
 					liveMiiSlot = ReadBE32(liveSlotVa);
 			}
+			int localMiiCssSlot = 0;
+			smash4_online::CssMiiSpecialsOverride localMiiSpecOv{};
+			{
+				std::lock_guard lk(g_mtx);
+				if (g_inRoomSessionMode && g_lastRoomLocalSlot >= 0 && g_lastRoomLocalSlot < 4)
+					localMiiCssSlot = g_lastRoomLocalSlot;
+				localMiiSpecOv = g_cssMiiSpecialsOverride;
+			}
+			const smash4_online::CssMiiSpecialsOverride* miiSpecPtr =
+				(slotIdx == localMiiCssSlot && localMiiSpecOv.active) ? &localMiiSpecOv : nullptr;
 			(void)ForGloryOnline::Extensions::PopulateEntry92MiiFieldsFromSystemData(
 				dst,
 				static_cast<uint32_t>(std::max(slotIdx, 0)),
@@ -120,7 +130,8 @@ namespace Smash4Online::Detail
 				miiSlot,
 				liveMiiSlot,
 				GetActiveOnlineCustomMiiSize(),
-				/*injectGuestMiiManager=*/true);
+				/*injectGuestMiiManager=*/true,
+				miiSpecPtr);
 #else
 			const uint32_t resolvedMii = (miiSlot < 99u) ? miiSlot : static_cast<uint32_t>(fid - 1u);
 			const uint32_t slotId = (slotIdx >= 0 && slotIdx < 4) ? static_cast<uint32_t>(slotIdx) : 0xFFu;

@@ -2478,6 +2478,81 @@ namespace Smash4Online
 		if (out.errorLine.empty() && !transientErr.empty())
 			out.errorLine = transientErr;
 
+#if defined(ENABLE_4GLORY_PLUGIN)
+		{
+			const int localPanelSlot = out.inRoomMode
+				? ResolveLocalCssCursorIdx(true, out.roomSnapshot.localSlot)
+				: 0;
+			const bool localSittingOut =
+				out.inRoomMode &&
+				localPanelSlot >= 0 &&
+				localPanelSlot < static_cast<int>(out.roomSnapshot.slots.size()) &&
+				(out.roomSnapshot.slots[static_cast<size_t>(localPanelSlot)].sittingOut ||
+				 out.roomSnapshot.slots[static_cast<size_t>(localPanelSlot)].watching);
+			const bool subWidgetOpen = out.onOnlineCss && HasActiveLocalCssSubWidget();
+			if (ShouldShowCssMiiSpecialsPill(
+			        out.onOnlineCss,
+			        out.cssSceneVisible,
+			        out.inPracticeQueue,
+			        out.inMatchNet,
+			        out.sssSceneLive,
+			        out.codePrompt,
+			        out.bootJoinCurtainAlpha,
+			        out.localCoinPlaced,
+			        out.localFighterId,
+			        localSittingOut,
+			        subWidgetOpen))
+			{
+				const bool readOnly = out.cssLocked || out.charPickMyLocked || out.pairedLocalReady || out.roomLocalReady;
+				smash4_online::CssMiiSpecialsOverride ovSnap{};
+				std::chrono::steady_clock::time_point lastEditAt{};
+				{
+					std::lock_guard lk(g_mtx);
+					ovSnap = g_cssMiiSpecialsOverride;
+					lastEditAt = g_cssMiiSpecialsLastEditAt;
+				}
+				const uint8_t cls = smash4_online::mii_class_from_ui_fighter_id(out.localFighterId);
+				std::array<uint8_t, 4> shownSpecials{ 0u, 0u, 0u, 0u };
+				uint8_t focusedSlot = 0u;
+				if (ovSnap.fighter_id == out.localFighterId)
+				{
+					shownSpecials = smash4_online::clamp_mii_specials(ovSnap.specials);
+					focusedSlot = static_cast<uint8_t>(ovSnap.focused_slot & 3u);
+				}
+				else if (localPanelSlot >= 0 && localPanelSlot < 8)
+				{
+					const uint32_t spVa = kVaCssSelectionBlock +
+						static_cast<uint32_t>(localPanelSlot) * kCssSlotStride + 0x18u + 0x0Cu;
+					if (memory_isAddressRangeAccessible(spVa, 4u))
+					{
+						for (size_t i = 0u; i < 4u; ++i)
+						{
+							const uint8_t rawSp = ReadU8(spVa + static_cast<uint32_t>(i));
+							shownSpecials[i] = (rawSp <= smash4_online::kMaxMiiSpecialIdx) ? rawSp : 0u;
+						}
+					}
+				}
+				out.cssMiiSpecialsVisible = true;
+				out.cssMiiSpecialsReadOnly = readOnly;
+				out.cssMiiSpecialsClass = cls;
+				out.cssMiiSpecialsPanelSlot = std::clamp(localPanelSlot, 0, 3);
+				out.cssMiiSpecials = shownSpecials;
+				out.cssMiiSpecialsFocusedSlot = focusedSlot;
+				if (!readOnly && lastEditAt.time_since_epoch().count() > 0)
+				{
+					const int64_t idleMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastEditAt).count();
+					const float capAlpha = ComputeCssMiiSpecialsCaptionAlpha(idleMs, readOnly);
+					if (capAlpha > 0.005f)
+					{
+						out.cssMiiSpecialsCaptionAlpha = capAlpha;
+						out.cssMiiSpecialsMoveCaption = smash4_online::format_mii_special_caption(
+							cls, focusedSlot, shownSpecials[focusedSlot]);
+					}
+				}
+			}
+		}
+#endif
+
 		if (out.inRoomMode)
 		{
 			out.modeLabel = "ROOM";
@@ -7010,6 +7085,13 @@ namespace Smash4Online
 			g_rememberedRoomHandicapIdx = 0u;
 			g_roomHandicapCssTracker.observedFid = 0xFFu;
 			g_roomHandicapCssTracker.observedCoinHeld = true;
+#if defined(ENABLE_4GLORY_PLUGIN)
+			g_cssMiiSpecialsOverride.clear();
+			g_cssMiiSpecialsActiveCreateIdHex.clear();
+			g_cssMiiSpecialsLastEditAt = {};
+			g_cssMiiSpecialsGuestWritePending = false;
+			g_miiSpecialsPrefsLoaded = false;
+#endif
 		}
 		{
 			std::lock_guard lk(g_msbtMtx);

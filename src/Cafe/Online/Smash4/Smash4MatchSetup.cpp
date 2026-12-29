@@ -1550,8 +1550,11 @@ namespace Smash4Online::Detail
 #if defined(ENABLE_4GLORY_PLUGIN)
 		smash4_online::CustomMiiSyncRecord localMii{};
 		std::array<uint8_t, 4> localSpecials{ 0u, 0u, 0u, 0u };
+		const smash4_online::CssMiiSpecialsOverride miiSpecialsSnap = SnapshotCssMiiSpecialsOverride();
+		const smash4_online::CssMiiSpecialsOverride* miiSpecialsPtr =
+			miiSpecialsSnap.active ? &miiSpecialsSnap : nullptr;
 		bool ok = ForGloryOnline::Extensions::ReadLocalCssMii(
-			cssSlot, dst.fighterId, allowCustomSize, localMii, localSpecials, rememberedMiiSlot);
+			cssSlot, dst.fighterId, allowCustomSize, localMii, localSpecials, rememberedMiiSlot, miiSpecialsPtr);
 		if (!ok)
 		{
 			const uint8_t cls = static_cast<uint8_t>(dst.fighterId - 1u);
