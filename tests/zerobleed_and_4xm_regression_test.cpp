@@ -3637,6 +3637,104 @@ namespace
 			CHECK(fastPopup.state == 0u, "Fast SceneReplace battle popup still drains cleanly to state 0 on CSS");
 		}
 	}
+
+	void TestSuite25_V0325PlaybackColdBootAndS4efStocks()
+	{
+		std::printf("[Suite 25] 0.3.25 --replay/--spectate cold-boot BaseSnapshot policy & S4EF stocksRemaining\n");
+		using namespace Smash4Online;
+		using namespace ForGloryOnline::Hygiene;
+
+		// 1. Exhaustive 8-state matrix for EvaluatePlaybackColdBootPolicy
+		for (int mask = 0; mask < 8; ++mask)
+		{
+			const bool cliReplay = (mask & 1) != 0;
+			const bool spectate = (mask & 2) != 0;
+			const bool bootToOnline = (mask & 4) != 0;
+			const auto pol = EvaluatePlaybackColdBootPolicy(cliReplay, spectate, bootToOnline);
+			const bool isPlayback = cliReplay || spectate;
+			CHECK(pol.isPlaybackBoot == isPlayback, "isPlaybackBoot matches cliReplay || spectate");
+			if (isPlayback)
+			{
+				CHECK(pol.bypassBootSpotPass, "Playback cold boot always bypasses SpotPass prompt");
+				CHECK(pol.rewriteTitleToMenuSeq, "Playback cold boot always bypasses TitleSequenceScene even if bootToOnline=false");
+				CHECK(!pol.wantWifiViewOnMenuBoot, "Playback cold boot never opens MenuViewWifiScene");
+				CHECK(pol.treatCssAsOnline, "Playback cold boot marks MeleeLocalSequenceScene/PushCSS as online for BaseSnapshot");
+				CHECK(pol.keepBootCurtainOnCss, "Playback cold boot keeps dark loading curtain until BattleScene");
+			}
+			else
+			{
+				CHECK(pol.bypassBootSpotPass == bootToOnline, "Normal boot SpotPass follows bootToOnlinePending");
+				CHECK(pol.rewriteTitleToMenuSeq == bootToOnline, "Normal boot Title rewrite follows bootToOnlinePending");
+				CHECK(pol.wantWifiViewOnMenuBoot == bootToOnline, "Normal boot opens MenuViewWifiScene iff bootToOnlinePending");
+				CHECK(!pol.treatCssAsOnline, "Normal boot does not force offline CSS online");
+				CHECK(!pol.keepBootCurtainOnCss, "Normal boot allows CSS curtain fadeout");
+			}
+		}
+
+		// 2. OnlineSessionBoundary: MeleeLocalSequenceScene with onlineCssNow=true (playback boot)
+		//    MUST NEVER trigger enteredOfflineScene / RestoreOfflineRulesIfSaved()!
+		{
+			OnlineSessionBoundary boundary;
+			boundary.SetOnlineMode(true);
+			CHECK(!boundary.OnSceneEntered("MenuSequenceScene", false, true, false, false, false),
+				"Playback boot MenuSequenceScene stays online");
+			CHECK(!boundary.OnSceneEntered("MenuButtonSequenceScene", false, true, false, false, false),
+				"Playback boot MenuButtonSequenceScene stays online");
+			CHECK(!boundary.OnSceneEntered("MeleeLocalSequenceScene", false, true, false, false, false),
+				"Playback boot MeleeLocalSequenceScene NEVER triggers RestoreOfflineRulesIfSaved");
+			CHECK(boundary.IsOnlineMode(), "Boundary remains online through BaseSnapshot CSS capture");
+		}
+
+		// 3. ResolveLatchedMatchResultStocks: USA v304 +0x10 (s8) authoritative + FighterEntry +0xC4 fallback
+		{
+			// E1 live repro: P1 won with 2 stocks remaining, P2 SD'd twice (elimFrame > 0).
+			CHECK(ResolveLatchedMatchResultStocks(0u, 2, 2u, true) == 2u,
+				"Winner reads exact 2 remaining stocks from MatchResult+0x10");
+			CHECK(ResolveLatchedMatchResultStocks(1270u, 2, 2u, true) == 0u,
+				"Eliminated player (elimFrame != 0) always reports 0 stocks even if memory stale");
+			// Fallback to FighterEntry+0xC4 if MatchResult+0x10 has not mirrored yet at latch tick
+			CHECK(ResolveLatchedMatchResultStocks(0u, 0, 3u, true) == 3u,
+				"Survivor falls back to live FighterEntry+0xC4 when MatchResult+0x10 is 0");
+			CHECK(ResolveLatchedMatchResultStocks(0u, -1, 1u, true) == 1u,
+				"Negative s8 at MatchResult+0x10 falls back cleanly to FighterEntry+0xC4");
+			// Bounds clamp (corrupt >99 ignored)
+			CHECK(ResolveLatchedMatchResultStocks(0u, 120, 4u, true) == 4u,
+				"Out-of-range >99 MatchResult+0x10 falls back to valid FighterEntry+0xC4");
+			CHECK(ResolveLatchedMatchResultStocks(0u, 0, 999u, true) == 0u,
+				"Out-of-range >99 FighterEntry+0xC4 rejected safely to 0");
+			CHECK(ResolveLatchedMatchResultStocks(0u, 0, 0u, false) == 0u,
+				"Zero stocks without FighterEntry returns 0");
+		}
+
+		// 4. ClassifyReplayEndMethod: 1v1 GAME!/TIME!, 2v2 Doubles GAME!/TIME!, Draw, NoContest, Disconnect, Desync
+		{
+			const std::array<bool, 8> a2 = { true, true, false, false, false, false, false, false };
+			const std::array<uint8_t, 8> noTeams = { 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu };
+			const std::array<uint16_t, 8> st1v1Game = { 2u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+			const std::array<uint16_t, 8> st1v1Time = { 2u, 1u, 0u, 0u, 0u, 0u, 0u, 0u };
+			CHECK(ClassifyReplayEndMethod(false, false, false, true, 0u, 0, false, a2, noTeams, st1v1Game) == 1,
+				"1v1 winner=2 loser=0 classifies as GAME! (1)");
+			CHECK(ClassifyReplayEndMethod(false, false, false, true, 0u, 0, false, a2, noTeams, st1v1Time) == 2,
+				"1v1 winner=2 loser=1 classifies as TIME! (2)");
+
+			// 2v2 Doubles: Red (slots 0,1 team 0) vs Blue (slots 2,3 team 1)
+			const std::array<bool, 8> a4 = { true, true, true, true, false, false, false, false };
+			const std::array<uint8_t, 8> t4 = { 0u, 0u, 1u, 1u, 0xFFu, 0xFFu, 0xFFu, 0xFFu };
+			const std::array<uint16_t, 8> st2v2Game = { 2u, 1u, 0u, 0u, 0u, 0u, 0u, 0u };
+			const std::array<uint16_t, 8> st2v2TimeOneOut = { 1u, 0u, 1u, 1u, 0u, 0u, 0u, 0u };
+			CHECK(ClassifyReplayEndMethod(false, false, false, true, 0u, 0, true, a4, t4, st2v2Game) == 1,
+				"2v2 Red alive (2,1) vs Blue out (0,0) classifies as GAME! (1)");
+			CHECK(ClassifyReplayEndMethod(false, false, false, true, 0u, 2, true, a4, t4, st2v2TimeOneOut) == 2,
+				"2v2 timeout with 1 Red teammate eliminated still classifies as TIME! (2)");
+
+			// Non-standard completions
+			CHECK(ClassifyReplayEndMethod(true, false, false, true, 0u, 0, false, a2, noTeams, st1v1Game) == 5, "Desync -> 5");
+			CHECK(ClassifyReplayEndMethod(false, true, false, false, 0u, -1, false, a2, noTeams, st1v1Game) == 4, "Disconnect -> 4");
+			CHECK(ClassifyReplayEndMethod(false, false, true, false, 0u, -1, false, a2, noTeams, st1v1Game) == 3, "Abort -> 3");
+			CHECK(ClassifyReplayEndMethod(false, false, false, true, 9u, -1, false, a2, noTeams, st1v1Game) == 3, "endReason 9 -> NoContest (3)");
+			CHECK(ClassifyReplayEndMethod(false, false, false, true, 7u, -1, false, a2, noTeams, st1v1Time) == 6, "endReason 7 -> Draw (6)");
+		}
+	}
 } // namespace
 
 int main()
@@ -3665,12 +3763,13 @@ int main()
 	TestSuite22_Bugs320To323StructuralFixes();
 	TestSuite23_V0324RankedG2CopyMayLockCoinAndRemoteSssPreview();
 	TestSuite24_Bug333EndBattlePausePopupCssCleanup();
+	TestSuite25_V0325PlaybackColdBootAndS4efStocks();
 
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "zerobleed_and_4xm_regression_test FAILED (%d failures)\n", g_failures);
 		return 1;
 	}
-	std::printf("zerobleed_and_4xm_regression_test PASSED (24/24 suites)\n");
+	std::printf("zerobleed_and_4xm_regression_test PASSED (25/25 suites)\n");
 	return 0;
 }

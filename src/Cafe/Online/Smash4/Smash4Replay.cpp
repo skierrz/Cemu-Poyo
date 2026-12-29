@@ -581,33 +581,26 @@ namespace Smash4Online
 		endObj["disconnectSlot"] = picojson::value(static_cast<double>(disconnectSlot));
 
 		// Map end method cleanly into ReplayEndMethod (1=Game, 2=Time, 3=NoContest, 4=Disconnect, 5=Desync, 6=Draw).
-		int endMethod = 0;
-		if (desynced)
-			endMethod = 5;
-		else if (peerDisconnected && !hasValidResult)
-			endMethod = 4;
-		else if (aborted || (hasValidResult && g_lastMatchResult.endReason == 9u))
-			endMethod = 3;
-		else if (hasValidResult)
+		std::array<bool, 8> activeSlots{};
+		std::array<uint8_t, 8> teamIds{};
+		std::array<uint16_t, 8> resultStocks{};
+		for (size_t s = 0u; s < 8u; ++s)
 		{
-			if (g_lastMatchResult.endReason == 7u || winnerSlot < 0)
-				endMethod = 6; // Draw
-			else
-			{
-				// Check if time expired (all active slots still have stocks > 0 -> TIME!, else GAME!).
-				bool allActiveAlive = true;
-				int activeCount = 0;
-				for (int s = 0; s < 8; ++s)
-				{
-					if (!g_activeSetup.players[s].active)
-						continue;
-					++activeCount;
-					if (g_lastMatchResult.players[s].stocks == 0u)
-						allActiveAlive = false;
-				}
-				endMethod = (activeCount >= 2 && allActiveAlive) ? 2 : 1;
-			}
+			activeSlots[s] = g_activeSetup.players[s].active;
+			teamIds[s] = g_activeSetup.players[s].teamId;
+			resultStocks[s] = hasValidResult ? g_lastMatchResult.players[s].stocks : 0u;
 		}
+		const int endMethod = ClassifyReplayEndMethod(
+			desynced,
+			peerDisconnected,
+			aborted,
+			hasValidResult,
+			hasValidResult ? g_lastMatchResult.endReason : 0u,
+			winnerSlot,
+			g_activeSetup.teamBattle,
+			activeSlots,
+			teamIds,
+			resultStocks);
 		endObj["endMethod"] = picojson::value(static_cast<double>(endMethod));
 
 		picojson::array stocksArr;
@@ -631,12 +624,13 @@ namespace Smash4Online
 						static_cast<uint32_t>(s) * wiiunet::smash4::kMatchResultPortStride;
 					if (memory_isAddressRangeAccessible(portBase + wiiunet::smash4::kMatchResultStocksOff, 1u))
 					{
-						const uint8_t liveSt = ReadU8(portBase + wiiunet::smash4::kMatchResultStocksOff);
-						if (liveSt <= 99u)
+						const int8_t liveSt = static_cast<int8_t>(ReadU8(portBase + wiiunet::smash4::kMatchResultStocksOff));
+						if (liveSt >= 0 && liveSt <= 99)
 							stVal = static_cast<int>(liveSt);
 					}
 				}
-				if (dmgVal == 65535 && inMelee &&
+				if (inMelee &&
+				    (dmgVal == 65535 || stVal == 255 || stVal == 0) &&
 				    memory_isAddressRangeAccessible(wiiunet::smash4::kFighterManagerPtrAddr, 4u))
 				{
 					const uint32_t fmPtr = ReadBE32(wiiunet::smash4::kFighterManagerPtrAddr);
@@ -645,14 +639,24 @@ namespace Smash4Online
 					    memory_isAddressRangeAccessible(fmPtr + entryOff, 4u))
 					{
 						const uint32_t entryPtr = ReadBE32(fmPtr + entryOff);
-						if (wiiunet::smash4::valid_mem2_ptr(entryPtr) &&
-						    memory_isAddressRangeAccessible(entryPtr + wiiunet::smash4::kEntryDamageOff, 4u))
+						if (wiiunet::smash4::valid_mem2_ptr(entryPtr))
 						{
-							const uint32_t dmgBits = ReadBE32(entryPtr + wiiunet::smash4::kEntryDamageOff);
-							float dmg = 0.0f;
-							std::memcpy(&dmg, &dmgBits, sizeof(dmg));
-							if (std::isfinite(dmg) && dmg >= 0.0f && dmg <= 999.9f)
-								dmgVal = std::clamp<int>(static_cast<int>(std::lround(dmg)), 0, 999);
+							if ((stVal == 255 || (!hasValidResult && stVal == 0)) &&
+							    memory_isAddressRangeAccessible(entryPtr + 0xC4u, 4u))
+							{
+								const uint32_t entryStocks = ReadBE32(entryPtr + 0xC4u);
+								if (entryStocks <= 99u && (stVal == 255 || entryStocks > 0u))
+									stVal = static_cast<int>(entryStocks);
+							}
+							if (dmgVal == 65535 &&
+							    memory_isAddressRangeAccessible(entryPtr + wiiunet::smash4::kEntryDamageOff, 4u))
+							{
+								const uint32_t dmgBits = ReadBE32(entryPtr + wiiunet::smash4::kEntryDamageOff);
+								float dmg = 0.0f;
+								std::memcpy(&dmg, &dmgBits, sizeof(dmg));
+								if (std::isfinite(dmg) && dmg >= 0.0f && dmg <= 999.9f)
+									dmgVal = std::clamp<int>(static_cast<int>(std::lround(dmg)), 0, 999);
+							}
 						}
 					}
 				}
@@ -998,6 +1002,26 @@ namespace Smash4Online
 		return ok;
 	}
 
+	void Detail::DispatchPlaybackColdBootToCss(const char* curtainLabel) noexcept
+	{
+		if (curtainLabel && curtainLabel[0])
+			ArmBootJoinCurtain(curtainLabel);
+		SaveOfflineRulesIfNeeded();
+		WriteBE32(kVaGlobalModeId, 0x01u);
+		{
+			std::lock_guard lk(g_mtx);
+			g_onlineCssSession = true;
+			g_onCssLive = false;
+			g_cssAutoJoinedThisEntry = false;
+			g_cssUpdateFrame = 0;
+			g_inRoomSessionMode = false;
+			g_returningFromRoomMatch = false;
+			g_codePrompt = CodePromptKind::None;
+		}
+		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(true);
+		ArmPendingOnlineCssReplace(kVaMeleeLocalSeqSceneName);
+	}
+
 	void TickCliReplayLifecycle(uint64_t /*bootFrame*/, const std::string& curScene)
 	{
 		if (!IsCliReplayModeEnabled())
@@ -1006,20 +1030,23 @@ namespace Smash4Online
 		// 1. Cold-boot bypass: mask menus behind dark curtain and jump straight to CSS -> BaseSnapshot.
 		if (!Rollback::HasBaseSnapshot())
 		{
-			if (!g_bootJoinCurtainActive.load(std::memory_order_acquire) &&
-			    !g_inMeleeScene.load(std::memory_order_acquire))
+			if (!g_inMeleeScene.load(std::memory_order_acquire))
 			{
-				ArmBootJoinCurtain("Loading Replay...");
-				const auto rf = LaunchSettings::GetReplayFile();
-				if (rf.has_value())
+				if (!g_bootJoinCurtainActive.load(std::memory_order_acquire))
+					ArmBootJoinCurtain("Loading Replay...");
+				if (s_cliReplay.lastStatusState.empty())
 				{
-					const auto u8Path = rf->u8string();
-					WritePlaybackStatusJsonAtomic(
-						"loading",
-						std::string(reinterpret_cast<const char*>(u8Path.data()), u8Path.size()),
-						0, 0u, false, 1.0f, 0u);
-					s_cliReplay.lastStatusState = "loading";
-					s_cliReplay.lastStatusWriteMs = SteadyNowMs();
+					const auto rf = LaunchSettings::GetReplayFile();
+					if (rf.has_value())
+					{
+						const auto u8Path = rf->u8string();
+						WritePlaybackStatusJsonAtomic(
+							"loading",
+							std::string(reinterpret_cast<const char*>(u8Path.data()), u8Path.size()),
+							0, 0u, false, 1.0f, 0u);
+						s_cliReplay.lastStatusState = "loading";
+						s_cliReplay.lastStatusWriteMs = SteadyNowMs();
+					}
 				}
 			}
 
@@ -1030,9 +1057,7 @@ namespace Smash4Online
 			    !g_pendingMenuViewExit.load(std::memory_order_acquire))
 			{
 				s_cliReplay.cssTransitionSent.store(true, std::memory_order_release);
-				SaveOfflineRulesIfNeeded();
-				WriteBE32(kVaGlobalModeId, 0x01u);
-				ArmPendingOnlineCssReplace(kVaMeleeLocalSeqSceneName);
+				Detail::DispatchPlaybackColdBootToCss("Loading Replay...");
 				cemuLog_log(LogType::Force, "[Smash4Replay] CLI --replay boot: transitioning MenuButtonSequenceScene -> MeleeLocalSequenceScene for BaseSnapshot");
 			}
 			return;

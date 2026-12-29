@@ -9492,6 +9492,100 @@ namespace Smash4Online
 	using ForGloryOnline::Hygiene::IsExplicitUserCssNameTagCall;
 	using ForGloryOnline::Hygiene::ShouldPreserveExistingSlotKeyConfigOnLockIn;
 
+	// Cold-boot scene policy for standalone --replay / --spectate launches vs normal Online boot.
+	struct PlaybackColdBootPolicy
+	{
+		bool isPlaybackBoot = false;
+		bool bypassBootSpotPass = false;
+		bool rewriteTitleToMenuSeq = false;
+		bool wantWifiViewOnMenuBoot = false;
+		bool treatCssAsOnline = false;
+		bool keepBootCurtainOnCss = false;
+	};
+
+	inline PlaybackColdBootPolicy EvaluatePlaybackColdBootPolicy(
+		bool cliReplayEnabled,
+		bool spectateEnabled,
+		bool bootToOnlinePending) noexcept
+	{
+		PlaybackColdBootPolicy p{};
+		p.isPlaybackBoot = cliReplayEnabled || spectateEnabled;
+		p.bypassBootSpotPass = bootToOnlinePending || p.isPlaybackBoot;
+		p.rewriteTitleToMenuSeq = bootToOnlinePending || p.isPlaybackBoot;
+		p.wantWifiViewOnMenuBoot = bootToOnlinePending && !p.isPlaybackBoot;
+		p.treatCssAsOnline = p.isPlaybackBoot;
+		p.keepBootCurtainOnCss = p.isPlaybackBoot;
+		return p;
+	}
+
+	// Resolves authoritative remaining stocks at MatchResult latch (USA v304):
+	// MatchResult[s] + 0x10 (s8, mirrored from FighterEntry + 0xC4), with live FighterEntry + 0xC4 fallback.
+	inline uint16_t ResolveLatchedMatchResultStocks(
+		uint32_t elimFrame,
+		int8_t matchResultStocksAt0x10,
+		uint32_t fighterEntryStocksAt0xC4,
+		bool hasFighterEntryStocks) noexcept
+	{
+		if (elimFrame != 0u)
+			return 0u;
+		if (matchResultStocksAt0x10 > 0 && matchResultStocksAt0x10 <= 99)
+			return static_cast<uint16_t>(matchResultStocksAt0x10);
+		if (hasFighterEntryStocks && fighterEntryStocksAt0xC4 > 0u && fighterEntryStocksAt0xC4 <= 99u)
+			return static_cast<uint16_t>(fighterEntryStocksAt0xC4);
+		return 0u;
+	}
+
+	// Maps match completion outcome to ReplayEndMethod (1=Game, 2=Time, 3=NoContest, 4=Disconnect, 5=Desync, 6=Draw).
+	// Distinguishes GAME! vs TIME! by counting distinct surviving sides (players in FFA, teams in 2v2 Doubles).
+	inline int ClassifyReplayEndMethod(
+		bool desynced,
+		bool peerDisconnected,
+		bool aborted,
+		bool hasValidResult,
+		uint8_t endReason,
+		int winnerSlot,
+		bool isTeamBattle,
+		const std::array<bool, 8>& activeSlots,
+		const std::array<uint8_t, 8>& teamIds,
+		const std::array<uint16_t, 8>& stocksRemaining) noexcept
+	{
+		if (desynced)
+			return 5;
+		if (peerDisconnected && !hasValidResult)
+			return 4;
+		if (aborted || (hasValidResult && endReason == 9u))
+			return 3;
+		if (!hasValidResult)
+			return 0;
+		if (endReason == 7u || winnerSlot < 0)
+			return 6;
+		if (isTeamBattle)
+		{
+			uint32_t survivingTeamMask = 0u;
+			int survivingTeams = 0;
+			for (size_t s = 0u; s < 8u; ++s)
+			{
+				if (!activeSlots[s] || stocksRemaining[s] == 0u)
+					continue;
+				const uint8_t tid = (teamIds[s] < 8u) ? teamIds[s] : static_cast<uint8_t>(s);
+				const uint32_t bit = 1u << tid;
+				if ((survivingTeamMask & bit) == 0u)
+				{
+					survivingTeamMask |= bit;
+					++survivingTeams;
+				}
+			}
+			return (survivingTeams >= 2) ? 2 : 1;
+		}
+		int survivingPlayers = 0;
+		for (size_t s = 0u; s < 8u; ++s)
+		{
+			if (activeSlots[s] && stocksRemaining[s] > 0u)
+				++survivingPlayers;
+		}
+		return (survivingPlayers >= 2) ? 2 : 1;
+	}
+
 	// Shutdown / reset state on emulator exit.
 	void PrepareShutdownBeforeTitleStop();
 	void Shutdown();

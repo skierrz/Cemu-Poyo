@@ -802,8 +802,6 @@ namespace Smash4Online::Detail
 		g_coreInited.store(true, std::memory_order_release);
 		Smash4Spectate::RegisterBufferingRepaintCallback(&LatteAsyncCommands_requestOverlayRepaint);
 		Smash4Spectate::InitFromLaunchSettings();
-		if (Smash4Spectate::IsEnabled())
-			g_bootToOnlinePending.store(false, std::memory_order_release);
 		ForGloryOnline::TerminateDiagnostics::InstallHandlers(
 			ActiveSettings::GetUserDataPath("crashdump"), ResolveCemuBuildTag());
 
@@ -4682,6 +4680,7 @@ namespace Smash4Online
 					ClearBootJoinCurtain();
 				}
 				else if (onCss && liveCssFrames >= 16u && !pendingLauncherBootIpc &&
+				         !IsCliReplayModeEnabled() && !Smash4Spectate::IsEnabled() &&
 				         g_pendingReplaceSceneNameVa.load(std::memory_order_acquire) == 0u)
 				{
 					BeginBootJoinCurtainFadeOut();

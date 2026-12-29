@@ -1277,4 +1277,5 @@ namespace Smash4Online::Detail
 
 	// ---- Smash4Replay.cpp ----
 	std::string SerializeMatchSetupJson(const MatchSetup& s, uint8_t gcMask);
+	void DispatchPlaybackColdBootToCss(const char* curtainLabel) noexcept;
 } // namespace Smash4Online::Detail

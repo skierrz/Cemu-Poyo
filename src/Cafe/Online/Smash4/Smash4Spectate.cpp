@@ -1388,10 +1388,26 @@ namespace Smash4Spectate
 		// Before BaseSnapshot is captured, fast-boot straight to CSS (bypassing Online menu).
 		if (!Rollback::HasBaseSnapshot())
 		{
+			if (!Smash4Online::Detail::g_bootJoinCurtainActive.load(std::memory_order_acquire) &&
+			    !Smash4Online::Detail::g_inMeleeScene.load(std::memory_order_acquire))
+			{
+				Smash4Online::Detail::ArmBootJoinCurtain("Loading Live Match...");
+			}
+			const std::string curScene = Smash4Online::GetCurrentSceneName();
+			bool menuReadyForCss = false;
+			{
+				std::lock_guard slk(Smash4Online::Detail::g_mtx);
+				menuReadyForCss = (Smash4Online::Detail::g_sceneMgrThis >= 0x01000000u) &&
+				                  (curScene == "MenuButtonSequenceScene");
+			}
+			menuReadyForCss = menuReadyForCss &&
+			                  !Smash4Online::Detail::g_pendingMenuSeqToCss.load(std::memory_order_acquire) &&
+			                  !Smash4Online::Detail::g_pendingMenuViewExit.load(std::memory_order_acquire);
+
 			bool dispatchBootCss = false;
 			{
 				std::lock_guard lk(g_sp.mtx);
-				if (!g_sp.bootCssDispatched && Smash4Online::Detail::g_activeMenuViewId.load(std::memory_order_acquire) >= 0)
+				if (!g_sp.bootCssDispatched && menuReadyForCss)
 				{
 					g_sp.bootCssDispatched = true;
 					dispatchBootCss = true;
@@ -1405,8 +1421,8 @@ namespace Smash4Spectate
 			}
 			if (dispatchBootCss)
 			{
-				Smash4Online::Detail::ArmBootJoinCurtain("Loading Live Match...");
-				Smash4Online::Detail::ArmPendingOnlineCssReplace(Smash4Online::Addresses::kVaMeleeLocalSeqSceneName);
+				Smash4Online::Detail::DispatchPlaybackColdBootToCss("Loading Live Match...");
+				cemuLog_log(LogType::Force, "[Smash4Spectate] CLI --spectate boot: transitioning MenuButtonSequenceScene -> MeleeLocalSequenceScene for BaseSnapshot");
 			}
 			return;
 		}

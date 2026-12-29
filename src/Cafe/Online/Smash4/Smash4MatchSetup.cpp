@@ -1627,12 +1627,14 @@ namespace Smash4Online::Detail
 			auto& pr = mr.players[s];
 			pr.kind = static_cast<int8_t>(ReadU8(base + 0x03u));
 			pr.elimFrame = ReadBE32(base + 0x2470u);
-			pr.stocks = (pr.elimFrame == 0u) ? ReadBE16(base + 0x0Eu) : 0u;
+			const int8_t mrStocksAt0x10 = static_cast<int8_t>(ReadU8(base + wiiunet::smash4::kMatchResultStocksOff));
 			pr.rank = ReadU8(base + 0x15u);
 			pr.kos = ReadBE32(base + 0x18u);
 			pr.falls = ReadBE32(base + 0x1Cu);
 			pr.sds = ReadBE16(base + 0x20u);
-			// Latch live fighter damage % from FighterManager before Results clears fighters.
+			uint32_t entryStocksAt0xC4 = 0u;
+			bool hasEntryStocks = false;
+			// Latch live fighter stocks (+0xC4) & damage % (+0xB4) from FighterManager before Results clears fighters.
 			if (memory_isAddressRangeAccessible(wiiunet::smash4::kFighterManagerPtrAddr, 4u))
 			{
 				const uint32_t fmPtr = ReadBE32(wiiunet::smash4::kFighterManagerPtrAddr);
@@ -1641,17 +1643,26 @@ namespace Smash4Online::Detail
 				    memory_isAddressRangeAccessible(fmPtr + entryOff, 4u))
 				{
 					const uint32_t entryPtr = ReadBE32(fmPtr + entryOff);
-					if (wiiunet::smash4::valid_mem2_ptr(entryPtr) &&
-					    memory_isAddressRangeAccessible(entryPtr + wiiunet::smash4::kEntryDamageOff, 4u))
+					if (wiiunet::smash4::valid_mem2_ptr(entryPtr))
 					{
-						const uint32_t dmgBits = ReadBE32(entryPtr + wiiunet::smash4::kEntryDamageOff);
-						float dmg = 0.0f;
-						std::memcpy(&dmg, &dmgBits, sizeof(dmg));
-						if (std::isfinite(dmg) && dmg >= 0.0f && dmg <= 999.9f)
-							pr.damagePercent = static_cast<uint16_t>(std::clamp<int>(static_cast<int>(std::lround(dmg)), 0, 999));
+						if (memory_isAddressRangeAccessible(entryPtr + 0xC4u, 4u))
+						{
+							entryStocksAt0xC4 = ReadBE32(entryPtr + 0xC4u);
+							hasEntryStocks = true;
+						}
+						if (memory_isAddressRangeAccessible(entryPtr + wiiunet::smash4::kEntryDamageOff, 4u))
+						{
+							const uint32_t dmgBits = ReadBE32(entryPtr + wiiunet::smash4::kEntryDamageOff);
+							float dmg = 0.0f;
+							std::memcpy(&dmg, &dmgBits, sizeof(dmg));
+							if (std::isfinite(dmg) && dmg >= 0.0f && dmg <= 999.9f)
+								pr.damagePercent = static_cast<uint16_t>(std::clamp<int>(static_cast<int>(std::lround(dmg)), 0, 999));
+						}
 					}
 				}
 			}
+			pr.stocks = ResolveLatchedMatchResultStocks(
+				pr.elimFrame, mrStocksAt0x10, entryStocksAt0xC4, hasEntryStocks);
 		}
 
 		g_recordedResultForGame = gameNum;

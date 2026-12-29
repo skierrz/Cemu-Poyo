@@ -1,4 +1,6 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#include "Cafe/Online/Smash4/Smash4Replay.h"
+#include "Cafe/Online/Smash4/Smash4Spectate.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
@@ -1310,7 +1312,11 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookBootSeqEnterState(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		const uint32_t bootSeq = ctx.gpr[3];
-		if (g_bootToOnlinePending.load(std::memory_order_acquire) &&
+		const auto bootPol = EvaluatePlaybackColdBootPolicy(
+			IsCliReplayModeEnabled(),
+			Smash4Spectate::IsEnabled(),
+			g_bootToOnlinePending.load(std::memory_order_acquire));
+		if (bootPol.bypassBootSpotPass &&
 		    bootSeq >= 0x10000000u && memory_isAddressRangeAccessible(bootSeq + 0x8Cu, 4u))
 		{
 			const uint32_t st = ReadBE32(bootSeq + 0x8Cu);

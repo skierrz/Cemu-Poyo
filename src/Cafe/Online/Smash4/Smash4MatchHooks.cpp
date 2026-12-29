@@ -1,4 +1,6 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#include "Cafe/Online/Smash4/Smash4Replay.h"
+#include "Cafe/Online/Smash4/Smash4Spectate.h"
 #include "Cafe/Online/Smash4/Smash4AudioRollback.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanShaderObs.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
@@ -253,12 +255,13 @@ namespace Smash4Online::Detail
 			const std::string targetScene = GetCurrentSceneName();
 			if (ShouldDisarmMatchLaunchCurtainOnScene(targetScene))
 				ClearMatchLaunchTransitionCurtain();
+			const bool playbackBootActive = IsCliReplayModeEnabled() || Smash4Spectate::IsEnabled();
 			bool inRoomNow = false;
 			bool onlineCssNow = false;
 			{
 				std::lock_guard lk(g_mtx);
 				inRoomNow = g_inRoomSessionMode && g_onlineCssSession;
-				onlineCssNow = g_onlineCssSession;
+				onlineCssNow = g_onlineCssSession || playbackBootActive;
 			}
 			const int32_t curViewId = g_activeMenuViewId.load(std::memory_order_acquire);
 			const uint32_t curViewVtbl = g_activeMenuViewVtbl.load(std::memory_order_acquire);
@@ -316,18 +319,27 @@ namespace Smash4Online::Detail
 				ForGloryOnline::Extensions::OnSceneChange(targetScene);
 			}
 #endif
+			const auto titleBootPol = EvaluatePlaybackColdBootPolicy(
+				IsCliReplayModeEnabled(),
+				Smash4Spectate::IsEnabled(),
+				g_bootToOnlinePending.load(std::memory_order_acquire));
 			if (targetScene == "TitleSequenceScene" &&
-			    g_bootToOnlinePending.exchange(false, std::memory_order_acq_rel) &&
+			    titleBootPol.rewriteTitleToMenuSeq &&
 			    g_hasSceneReqSetName)
 			{
-				cemuLog_log(LogType::Force, "[Smash4OnlineUI] Boot-to-Online: rewriting TitleSequenceScene -> MenuSequenceScene");
+				g_bootToOnlinePending.store(false, std::memory_order_release);
+				cemuLog_log(LogType::Force, "[Smash4OnlineUI] Boot-to-Online: rewriting TitleSequenceScene -> MenuSequenceScene{}",
+					titleBootPol.isPlaybackBoot ? " (playback cold-boot)" : "");
 				const uint32_t origR3 = ctx.gpr[3];
 				const uint32_t origR4 = ctx.gpr[4];
 				PoyoBridge::CallGuest(ctx, kVaSceneRequestSetName, origR4, kVaMenuSequenceSceneName);
 				ctx.gpr[3] = origR3;
 				ctx.gpr[4] = origR4;
 				UpdateSceneNameFromGuestArg(origR4 + 8u);
-				g_bootToOnlineWantWifiView.store(true, std::memory_order_release);
+				if (titleBootPol.wantWifiViewOnMenuBoot)
+					g_bootToOnlineWantWifiView.store(true, std::memory_order_release);
+				if (titleBootPol.isPlaybackBoot)
+					ArmBootJoinCurtain(IsCliReplayModeEnabled() ? "Loading Replay..." : "Loading Live Match...");
 				ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(true);
 			}
 			else if (targetScene == "MeleeViewAnyoneMatchingScene" && g_hasSceneReqSetName)
@@ -1983,6 +1995,8 @@ namespace Smash4Online::Detail
 			g_panelWinWidgets.fill(0u);
 			g_panelWinCount = 0u;
 			g_panelLastWins.fill(0xFFFFu);
+			if (IsCliReplayModeEnabled() || Smash4Spectate::IsEnabled())
+				g_onlineCssSession = true;
 			isOnlineCss = g_onlineCssSession;
 			g_onCssLive = false;
 			if (isOnlineCss)
