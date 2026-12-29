@@ -3476,7 +3476,7 @@ namespace ForGloryOnline::CoreBackend
 
 	bool StartSearch(BrawlOnlineCore::SearchMode mode, const std::string& connectCode)
 	{
-		std::lock_guard lk(Detail::g_mtx);
+		std::unique_lock lk(Detail::g_mtx);
 		if (!Detail::g_initialized)
 			return false;
 		Detail::ParseUserJsonFileLocked(false);
@@ -3573,6 +3573,9 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_searchAckWatchdog.Start(Detail::MonotonicNowMs(), resendMs, abortMs);
 		Detail::FlushAndPumpMmLocked();
 		Detail::WriteGameStatusLocked(true);
+		lk.unlock();
+		if (mode == BrawlOnlineCore::SearchMode::Ranked)
+			RankedOnSearch();
 		return true;
 	}
 
@@ -4399,7 +4402,9 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_activeDirectCode.clear();
 		// Terminal return to CSS: clear active Ranked matchId so closing Cemu later on CSS
 		// can never fire a stale penalized report-leave for an already-ended set (#269/#279).
-		// Keep g_rankedEndNotice and g_rankedRankInfo intact so CSS still renders the result.
+		// Keep g_lastPendingRankedMatchId, g_rankedResultPollGen, g_rankedEndNotice, and
+		// g_rankedRankInfo intact so pending /v1/ranked/result backoff polls continue cleanly
+		// and CSS renders the settled ELO as soon as it arrives.
 		Detail::g_rankedMatchId.clear();
 		if (Detail::g_initialized)
 		{

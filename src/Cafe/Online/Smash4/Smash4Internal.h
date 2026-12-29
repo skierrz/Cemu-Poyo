@@ -755,6 +755,7 @@ namespace Smash4Online::Detail
 	extern bool g_roomOptHasVis;
 	extern BrawlOnlineCore::RoomVisibility g_roomOptVisibility;
 	extern std::string g_cssLastRoomRenderKey;
+	extern std::string g_cssLastRankedRenderKey;
 	extern bool g_inRoomSessionMode;
 	extern std::vector<BoundLumenText> g_cssBoundLumenTexts;
 	extern bool g_roomLocalReady;

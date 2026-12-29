@@ -61,6 +61,7 @@ namespace fs = std::filesystem;
 #include <chrono>
 #include <clocale>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -17522,6 +17523,418 @@ namespace
 
 		std::printf("  [PASS] Suite 75: 0.3.27 Bug #343 Boot-to-Online Pad Seeding & Post-RestoreBaseSnapshot Cursor Reconcile\n");
 	}
+
+	// Suite 76: 0.3.28 Bug #359 Ranked CSS ELO Refresh (ASSIGNED backoff polling, opponent_left grace,
+	//           generation fencing + stale delta clearing, profile fallback, and <100ms shutdown safety).
+	void TestV0328Bug359RankedCssEloRefresh()
+	{
+#if defined(_WIN32)
+		namespace Detail = ForGloryOnline::CoreBackend::Detail;
+
+		const fs::path tmpDir = fs::temp_directory_path() / "forglory_v0328_bug359_ranked_elo_test";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+		{
+			std::ofstream ofs(tmpDir / "user.json", std::ios::out | std::ios::binary | std::ios::trunc);
+			ofs << R"({"uid":"35900000-1111-2222-3333-444444444444","playKey":"pk-test-359-0123456789abcdef","connectCode":"JAVI#794","displayName":"javi"})";
+		}
+		_putenv_s("FORGLORY_DISABLE_CHAT", "1");
+
+		WSADATA wsa{};
+		(void)::WSAStartup(MAKEWORD(2, 2), &wsa);
+
+		SOCKET httpListen = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		BFG_CHECK(httpListen != INVALID_SOCKET);
+		sockaddr_in haddr{};
+		haddr.sin_family = AF_INET;
+		haddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		haddr.sin_port = 0;
+		BFG_CHECK(::bind(httpListen, reinterpret_cast<const sockaddr*>(&haddr), sizeof(haddr)) == 0);
+		int hlen = sizeof(haddr);
+		BFG_CHECK(::getsockname(httpListen, reinterpret_cast<sockaddr*>(&haddr), &hlen) == 0);
+		const uint16_t httpPort = ntohs(haddr.sin_port);
+		BFG_CHECK(::listen(httpListen, 16) == 0);
+
+		struct MockServerState
+		{
+			std::mutex mtx;
+			std::condition_variable cv;
+			std::atomic<bool> stop{ false };
+			std::unordered_map<std::string, int> resultHitsByMatch;
+			std::atomic<int> reportGameHits{ 0 };
+			std::atomic<int> reportLeaveHits{ 0 };
+			std::atomic<int> profileHits{ 0 };
+			bool holdStaleOldResult = false;
+			bool staleOldResultEntered = false;
+			bool releaseStaleOldResult = false;
+			std::string lastProfilePath;
+		} srv{};
+
+		std::thread httpThread([&]() {
+			while (!srv.stop.load(std::memory_order_acquire))
+			{
+				fd_set rfds;
+				FD_ZERO(&rfds);
+				FD_SET(httpListen, &rfds);
+				timeval tv{};
+				tv.tv_sec = 0;
+				tv.tv_usec = 20000;
+				const int ready = ::select(0, &rfds, nullptr, nullptr, &tv);
+				if (ready <= 0)
+					continue;
+				SOCKET cli = ::accept(httpListen, nullptr, nullptr);
+				if (cli == INVALID_SOCKET)
+					continue;
+				DWORD rto = 1000u;
+				::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
+				std::string raw;
+				char buf[2048];
+				for (;;)
+				{
+					const int n = ::recv(cli, buf, sizeof(buf), 0);
+					if (n <= 0)
+						break;
+					raw.append(buf, static_cast<size_t>(n));
+					const size_t hdrEnd = raw.find("\r\n\r\n");
+					if (hdrEnd != std::string::npos)
+					{
+						size_t contentLen = 0u;
+						const size_t clPos = raw.find("Content-Length:");
+						if (clPos != std::string::npos && clPos < hdrEnd)
+							contentLen = static_cast<size_t>(std::strtoul(raw.c_str() + clPos + 15u, nullptr, 10));
+						if (raw.size() >= hdrEnd + 4u + contentLen)
+							break;
+					}
+				}
+				std::string method;
+				std::string path;
+				const size_t lineEnd = raw.find("\r\n");
+				const std::string reqLine = (lineEnd != std::string::npos) ? raw.substr(0, lineEnd) : raw;
+				const size_t sp1 = reqLine.find(' ');
+				const size_t sp2 = (sp1 != std::string::npos) ? reqLine.find(' ', sp1 + 1u) : std::string::npos;
+				if (sp1 != std::string::npos && sp2 != std::string::npos)
+				{
+					method = reqLine.substr(0, sp1);
+					path = reqLine.substr(sp1 + 1u, sp2 - sp1 - 1u);
+				}
+
+				std::string respBody = R"({"ok":true})";
+				if (path.rfind("/v1/ranked/report-game", 0) == 0)
+				{
+					srv.reportGameHits.fetch_add(1, std::memory_order_acq_rel);
+					// First reporter always gets status="ASSIGNED" before opponent reports!
+					respBody = R"({"ok":true,"status":"ASSIGNED"})";
+				}
+				else if (path.rfind("/v1/ranked/report-leave", 0) == 0)
+				{
+					srv.reportLeaveHits.fetch_add(1, std::memory_order_acq_rel);
+					// Unilateral opponent_left starts 2m grace with status="ASSIGNED".
+					respBody = R"({"ok":true,"status":"ASSIGNED"})";
+				}
+				else if (path.rfind("/v1/ranked/result", 0) == 0)
+				{
+					std::string mid;
+					const size_t mpos = path.find("matchId=");
+					if (mpos != std::string::npos)
+					{
+						const size_t mend = path.find('&', mpos + 8u);
+						mid = path.substr(mpos + 8u, mend == std::string::npos ? std::string::npos : (mend - (mpos + 8u)));
+					}
+					int hit = 0;
+					bool shouldHold = false;
+					{
+						std::lock_guard lk(srv.mtx);
+						hit = ++srv.resultHitsByMatch[mid];
+						if (mid == "rm-359-stale-old" && srv.holdStaleOldResult)
+						{
+							shouldHold = true;
+							srv.staleOldResultEntered = true;
+							srv.cv.notify_all();
+						}
+					}
+					if (shouldHold)
+					{
+						std::unique_lock lk(srv.mtx);
+						srv.cv.wait_for(lk, std::chrono::milliseconds(1500), [&] {
+							return srv.releaseStaleOldResult || srv.stop.load(std::memory_order_acquire);
+						});
+					}
+					if (mid == "rm-359-first-rep")
+					{
+						if (hit < 3)
+							respBody = R"({"settled":false})";
+						else
+							respBody = R"({"settled":true,"ratingBefore":1524.0,"ratingAfter":1542.0,"delta":18.0})";
+					}
+					else if (mid == "rm-359-opp-left")
+					{
+						if (hit < 2)
+							respBody = R"({"settled":false})";
+						else
+							respBody = R"({"settled":true,"ratingBefore":1542.0,"ratingAfter":1555.0,"delta":13.0})";
+					}
+					else if (mid == "rm-359-stale-old")
+					{
+						// Poison payload that MUST be rejected once a newer set starts.
+						respBody = R"({"settled":true,"ratingBefore":1555.0,"ratingAfter":999.0,"delta":-556.0})";
+					}
+					else
+					{
+						respBody = R"({"settled":false})";
+					}
+				}
+				else if (path.rfind("/v1/profiles/", 0) == 0)
+				{
+					{
+						std::lock_guard lk(srv.mtx);
+						srv.lastProfilePath = path;
+					}
+					srv.profileHits.fetch_add(1, std::memory_order_acq_rel);
+					respBody = R"({"uid":"35900000-1111-2222-3333-444444444444","displayName":"javi","ranked":{"ladder":"vanilla","rating":1610.0,"setsPlayed":9,"wins":6,"losses":3}})";
+				}
+
+				const std::string httpResp =
+					"HTTP/1.1 200 OK\r\n"
+					"Content-Type: application/json\r\n"
+					"Connection: close\r\n"
+					"Content-Length: " + std::to_string(respBody.size()) + "\r\n\r\n" + respBody;
+				(void)::send(cli, httpResp.data(), static_cast<int>(httpResp.size()), 0);
+				::closesocket(cli);
+			}
+		});
+
+		const std::string mockHttpBase = "http://127.0.0.1:" + std::to_string(httpPort);
+		ForGloryOnline::CoreBackend::SetActive(true);
+		ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+		ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43359u, mockHttpBase, {});
+		Detail::SetRankedResultBackoffScheduleForTest({ 20u, 30u, 40u, 60u });
+
+		// (a) First-reporter report-game returns status="ASSIGNED" -> NotifyMatchSessionEnded() clears
+		//     g_rankedMatchId -> backoff poll hits /v1/ranked/result (settled=false x2 -> settled=true)
+		//     and updates g_rankedRankInfo cleanly!
+		{
+			BrawlOnlineCore::MatchHandover ho{};
+			ho.matchId = "rm-359-first-rep";
+			ho.mode = BrawlOnlineCore::SearchMode::Ranked;
+			ho.localSlot = 0;
+			ForGloryOnline::CoreBackend::RankedOnSessionStart(ho);
+			ForGloryOnline::CoreBackend::RankedOnStageSelect();
+
+			// Game 1 win (1-0, set NOT over yet): ASSIGNED must NOT trigger premature result polling.
+			BrawlOnlineCore::ReportedGameResult g1{};
+			g1.end = 0u;
+			g1.game = 1u;
+			g1.winner = 0u;
+			g1.numPlayers = 2;
+			g1.presentMask = 0x03u;
+			g1.stageId = 1u;
+			ForGloryOnline::CoreBackend::RankedOnGameResult(g1);
+			for (int i = 0; i < 40 && srv.reportGameHits.load(std::memory_order_acquire) < 1; ++i)
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			std::this_thread::sleep_for(std::chrono::milliseconds(60));
+			{
+				std::lock_guard lk(srv.mtx);
+				BFG_CHECK(srv.resultHitsByMatch["rm-359-first-rep"] == 0);
+			}
+
+			// Deciding Game 2 win (2-0): report-game returns ASSIGNED; immediately return to CSS!
+			BrawlOnlineCore::ReportedGameResult g2 = g1;
+			g2.game = 2u;
+			ForGloryOnline::CoreBackend::RankedOnGameResult(g2);
+			ForGloryOnline::CoreBackend::NotifyMatchSessionEnded();
+			{
+				std::lock_guard lk(Detail::g_mtx);
+				BFG_CHECK(Detail::g_rankedMatchId.empty());
+				BFG_CHECK(Detail::g_lastPendingRankedMatchId == "rm-359-first-rep");
+			}
+
+			bool settledA = false;
+			for (int i = 0; i < 120; ++i)
+			{
+				const auto ri = ForGloryOnline::CoreBackend::GetRankedRankInfo();
+				if (ri.state == 2u && std::fabs(ri.rating - 1542.0f) < 0.01f)
+				{
+					BFG_CHECK(ri.hasChange && std::fabs(ri.change - 18.0f) < 0.01f);
+					settledA = true;
+					break;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(20));
+			}
+			BFG_CHECK(settledA);
+			{
+				std::lock_guard lk(srv.mtx);
+				BFG_CHECK(srv.resultHitsByMatch["rm-359-first-rep"] >= 3);
+			}
+			{
+				std::lock_guard lk(Detail::g_mtx);
+				BFG_CHECK(Detail::g_lastPendingRankedMatchId.empty());
+			}
+		}
+
+		// (b) report-leave (opponent_left) returns status="ASSIGNED" -> settles on backoff poll
+		//     even after NotifyMatchSessionEnded() cleared g_rankedMatchId.
+		{
+			BrawlOnlineCore::MatchHandover ho{};
+			ho.matchId = "rm-359-opp-left";
+			ho.mode = BrawlOnlineCore::SearchMode::Ranked;
+			ho.localSlot = 0;
+			ForGloryOnline::CoreBackend::RankedOnSessionStart(ho);
+			ForGloryOnline::CoreBackend::RankedOnStageSelect();
+			ForGloryOnline::CoreBackend::RankedOnPeerGone(false);
+			ForGloryOnline::CoreBackend::NotifyMatchSessionEnded();
+
+			bool settledB = false;
+			for (int i = 0; i < 120; ++i)
+			{
+				const auto ri = ForGloryOnline::CoreBackend::GetRankedRankInfo();
+				if (ri.state == 2u && std::fabs(ri.rating - 1555.0f) < 0.01f)
+				{
+					BFG_CHECK(ri.hasChange && std::fabs(ri.change - 13.0f) < 0.01f);
+					settledB = true;
+					break;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(20));
+			}
+			BFG_CHECK(settledB);
+			BFG_CHECK(srv.reportLeaveHits.load(std::memory_order_acquire) >= 1);
+		}
+
+		// (c) Newer set (RankedOnSessionStart) clears stale hasChange, supersedes in-flight/delayed
+		//     polls from older matchId, and RankedOnSearch profile refresh updates rating with hasChange=false.
+		{
+			{
+				std::lock_guard lk(srv.mtx);
+				srv.holdStaleOldResult = true;
+				srv.staleOldResultEntered = false;
+				srv.releaseStaleOldResult = false;
+			}
+			BrawlOnlineCore::MatchHandover hoOld{};
+			hoOld.matchId = "rm-359-stale-old";
+			hoOld.mode = BrawlOnlineCore::SearchMode::Ranked;
+			hoOld.localSlot = 0;
+			ForGloryOnline::CoreBackend::RankedOnSessionStart(hoOld);
+			// Immediately after starting a new set, stale +13 badge from (b) MUST be cleared while keeping 1555.0 rating!
+			{
+				const auto riAfterStart = ForGloryOnline::CoreBackend::GetRankedRankInfo();
+				BFG_CHECK(riAfterStart.state == 2u);
+				BFG_CHECK(std::fabs(riAfterStart.rating - 1555.0f) < 0.01f);
+				BFG_CHECK(!riAfterStart.hasChange);
+				BFG_CHECK(std::fabs(riAfterStart.change) < 0.001f);
+			}
+			uint64_t oldPollGen = 0u;
+			{
+				std::lock_guard lk(Detail::g_mtx);
+				oldPollGen = Detail::g_rankedResultPollGen;
+			}
+			// Trigger an in-flight /v1/ranked/result for rm-359-stale-old and pause server mid-response.
+			ForGloryOnline::CoreBackend::RankedOnPeerGone(false);
+			{
+				std::unique_lock lk(srv.mtx);
+				BFG_CHECK(srv.cv.wait_for(lk, std::chrono::milliseconds(1500), [&] { return srv.staleOldResultEntered; }));
+			}
+
+			// Start a newer ranked set WHILE the old /v1/ranked/result response is still in flight!
+			BrawlOnlineCore::MatchHandover hoNew{};
+			hoNew.matchId = "rm-359-new-set";
+			hoNew.mode = BrawlOnlineCore::SearchMode::Ranked;
+			hoNew.localSlot = 0;
+			ForGloryOnline::CoreBackend::RankedOnSessionStart(hoNew);
+
+			// Release the in-flight poison response (rating=999, delta=-556) AND inject a stale report response.
+			{
+				std::lock_guard lk(srv.mtx);
+				srv.releaseStaleOldResult = true;
+				srv.cv.notify_all();
+			}
+			smash4_online::HttpPostResponse staleRep{};
+			staleRep.transport_ok = true;
+			staleRep.http_status = 200;
+			staleRep.body = R"({"status":"COMPLETE"})";
+			Detail::HandleRankedReportResponse(mockHttpBase, "rm-359-stale-old",
+				"35900000-1111-2222-3333-444444444444", "pk-test-359-0123456789abcdef", {},
+				staleRep, oldPollGen, false, false);
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+			// Old responses MUST NOT clobber the new set's rating, setOver flag, or stale hasChange!
+			const auto riGuarded = ForGloryOnline::CoreBackend::GetRankedRankInfo();
+			BFG_CHECK(std::fabs(riGuarded.rating - 1555.0f) < 0.01f);
+			BFG_CHECK(!riGuarded.hasChange);
+			BFG_CHECK(!ForGloryOnline::CoreBackend::RankedIsSetOver());
+
+			// Profile refresh fallback via RankedOnSearch when no pending matchId settles:
+			// finishes with /v1/profiles/{uid}?profile=vanilla -> rating=1610.0, setsPlayed=9, hasChange=false!
+			ForGloryOnline::CoreBackend::NotifyMatchSessionEnded();
+			{
+				std::lock_guard lk(Detail::g_mtx);
+				Detail::g_lastPendingRankedMatchId.clear();
+				Detail::g_rankedRankInfo.hasChange = true;
+				Detail::g_rankedRankInfo.change = 99.0f;
+			}
+			ForGloryOnline::CoreBackend::RankedOnSearch();
+			bool gotProfile = false;
+			for (int i = 0; i < 100; ++i)
+			{
+				const auto ri = ForGloryOnline::CoreBackend::GetRankedRankInfo();
+				if (ri.state == 2u && std::fabs(ri.rating - 1610.0f) < 0.01f)
+				{
+					BFG_CHECK(ri.setsPlayed == 9u);
+					BFG_CHECK(!ri.hasChange);
+					BFG_CHECK(std::fabs(ri.change) < 0.001f);
+					gotProfile = true;
+					break;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(20));
+			}
+			BFG_CHECK(gotProfile);
+			{
+				std::lock_guard lk(srv.mtx);
+				BFG_CHECK(srv.lastProfilePath == "/v1/profiles/35900000-1111-2222-3333-444444444444?profile=vanilla");
+			}
+		}
+
+		// (d) Clean immediate shutdown while a long 60s-130s backoff poll is pending (<100ms, zero hang!).
+		{
+			Detail::SetRankedResultBackoffScheduleForTest({ 60000u, 130000u });
+			BrawlOnlineCore::MatchHandover hoShut{};
+			hoShut.matchId = "rm-359-shutdown-pending";
+			hoShut.mode = BrawlOnlineCore::SearchMode::Ranked;
+			hoShut.localSlot = 0;
+			ForGloryOnline::CoreBackend::RankedOnSessionStart(hoShut);
+			ForGloryOnline::CoreBackend::RankedOnPeerGone(false);
+
+			bool delayedArmed = false;
+			for (int i = 0; i < 100; ++i)
+			{
+				if (Detail::GetDelayedHttpQueueSizeForTest() >= 1u)
+				{
+					delayedArmed = true;
+					break;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			}
+			BFG_CHECK(delayedArmed);
+
+			const auto t0 = std::chrono::steady_clock::now();
+			ForGloryOnline::CoreBackend::Shutdown();
+			const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now() - t0).count();
+			BFG_CHECK(elapsedMs < 100);
+			BFG_CHECK(Detail::GetDelayedHttpQueueSizeForTest() == 0u);
+			BFG_CHECK(!Detail::IsHttpWorkerJoinableForTest());
+		}
+
+		srv.stop.store(true, std::memory_order_release);
+		srv.cv.notify_all();
+		::closesocket(httpListen);
+		if (httpThread.joinable())
+			httpThread.join();
+		fs::remove_all(tmpDir, ec);
+		std::printf("  [PASS] Suite 76: 0.3.28 Bug #359 Ranked CSS ELO Refresh, Backoff Polling, Generation Fence & Fast Shutdown\n");
+#else
+		std::printf("  [SKIP] Suite 76: WinHTTP loopback test skipped on non-Win32\n");
+#endif
+	}
 } // namespace
 
 int main()
@@ -17750,10 +18163,13 @@ int main()
 		std::printf("[74/75] TestV0327CrossFeatureCompositionSuite...\n");
 		std::fflush(stdout);
 		TestV0327CrossFeatureCompositionSuite();
-		std::printf("[75/75] TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile...\n");
+		std::printf("[75/76] TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile...\n");
 		std::fflush(stdout);
 		TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 75 SUITES PASSED\n");
+		std::printf("[76/76] TestV0328Bug359RankedCssEloRefresh...\n");
+		std::fflush(stdout);
+		TestV0328Bug359RankedCssEloRefresh();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 76 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

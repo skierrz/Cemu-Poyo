@@ -1777,6 +1777,7 @@ namespace Smash4Online::Detail
 		g_roomOptHasTeams = false;
 		g_roomOptHasVis = false;
 		g_cssLastRoomRenderKey.clear();
+		g_cssLastRankedRenderKey.clear();
 	}
 
 	static void WriteCssPadSlotsToGuestWithPad(int localSlot, int32_t overridePadSlot, bool slotAlreadyHuman) noexcept
@@ -4237,6 +4238,8 @@ namespace Smash4Online::Detail
 		bool builtForRoom = false;
 		bool firstFrame = false;
 		bool lockedNow = false;
+		bool inCharPick = false;
+		BrawlOnlineCore::SearchMode activeSearchMode = BrawlOnlineCore::SearchMode::Unranked;
 		uint32_t cssF = 0;
 		{
 			std::lock_guard lk(g_mtx);
@@ -4245,6 +4248,8 @@ namespace Smash4Online::Detail
 			inRoom = g_inRoomSessionMode;
 			builtForRoom = g_cssBuiltForRoom;
 			lockedNow = g_onlineCssLock || g_roomLocalReady;
+			inCharPick = g_charPickActive;
+			activeSearchMode = g_activeSearchMode;
 			if (isOnlineCss)
 			{
 				g_onCssLive = true;
@@ -4308,6 +4313,9 @@ namespace Smash4Online::Detail
 			UpdateOnlineCssMsbtOverrides();
 			if (inRoom && BrawlOnlineCore::IsAvailable() && g_coreInited)
 				BrawlOnlineCore::RoomRequestRulesetList();
+			else if (!inRoom && !inCharPick && activeSearchMode == BrawlOnlineCore::SearchMode::Ranked &&
+			         BrawlOnlineCore::IsAvailable() && g_coreInited)
+				BrawlOnlineCore::RankedOnSearch();
 		}
 
 		// Refresh native Lumen MSBT strings whenever search timer, Ranked CharPick countdown,
@@ -4365,6 +4373,25 @@ namespace Smash4Online::Detail
 					if (g_roomOptHasTeams && rm.teamsMode == g_roomOptTeamsMode) g_roomOptHasTeams = false;
 					if (g_roomOptHasVis && rm.visibility == g_roomOptVisibility) g_roomOptHasVis = false;
 				}
+				needMsbtRefresh = true;
+			}
+		}
+		if (!inRoom && activeSearchMode == BrawlOnlineCore::SearchMode::Ranked &&
+		    BrawlOnlineCore::IsAvailable() && g_coreInited)
+		{
+			const auto rk = BrawlOnlineCore::GetRankedRankInfo();
+			const int ratingRounded = (rk.state == 2u && rk.rating > 0.0f) ? static_cast<int>(rk.rating + 0.5f) : 0;
+			const int changeRounded = (rk.state == 2u && rk.hasChange)
+				? static_cast<int>(rk.change >= 0.0f ? rk.change + 0.5f : rk.change - 0.5f)
+				: 0;
+			char rkKey[64]{};
+			std::snprintf(rkKey, sizeof(rkKey), "%u:%d:%d:%d:%u",
+				static_cast<unsigned>(rk.state), ratingRounded, rk.hasChange ? 1 : 0, changeRounded,
+				static_cast<unsigned>(rk.setsPlayed));
+			std::lock_guard lk(g_mtx);
+			if (g_cssLastRankedRenderKey != rkKey)
+			{
+				g_cssLastRankedRenderKey = rkKey;
 				needMsbtRefresh = true;
 			}
 		}

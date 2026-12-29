@@ -1300,6 +1300,8 @@ namespace Smash4Online::Detail
 				g_cssLastCharPickSecRendered = -1;
 			}
 			EnsureBrawlOnlineCoreInit();
+			if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+				BrawlOnlineCore::RankedOnSearch();
 			UpdateOnlineCssMsbtOverrides();
 			cemuLog_log(LogType::Force, "[Smash4OnlineUI] For Glory (btnId=24) -> jumping IMMEDIATELY to {} Ranked 1v1 CSS (idle; press START to search)", BrandName());
 			ArmPendingOnlineCssReplace(kVaMeleeLocalSeqSceneName);
