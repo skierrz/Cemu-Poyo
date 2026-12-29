@@ -2213,34 +2213,69 @@ namespace Smash4Online
 		float bootJoinCurtainAlpha = 0.0f;
 		std::string bootJoinCurtainLabel;
 
-		// Live CSS Mii Fighter Specials (1111..3333) pill state (hidden for non-Mii / unplaced coin)
+		// Live CSS Mii Fighter Specials (1111..3333) native card-bound badge & picker state
+		// (hidden for non-Mii / unplaced coin)
 		bool cssMiiSpecialsVisible = false;
 		bool cssMiiSpecialsReadOnly = false;
-		uint8_t cssMiiSpecialsClass = 0u; // 0=Brawler, 1=Swordfighter, 2=Gunner
-		int cssMiiSpecialsPanelSlot = 0;  // 0 in 1v1, 0..3 in 4-panel Room CSS
+		bool cssMiiSpecialsPickerOpen = false;
+		bool cssMiiSpecialsBadgeHovered = false; // True when local CSS hand cursor hovers [Wrench 2122]
+		uint8_t cssMiiSpecialsClass = 0u;        // 0=Brawler, 1=Swordfighter, 2=Gunner
+		int cssMiiSpecialsPanelSlot = 0;         // 0..1 in 1v1, 0..3 in 4-panel Room CSS
+		bool cssMiiSpecialsHasTeamFlag = false;  // True in Teams Room or 2v2 Unranked (top-left Red/Blue Team ribbon)
 		std::array<uint8_t, 4> cssMiiSpecials{ 0u, 0u, 0u, 0u };
-		uint8_t cssMiiSpecialsFocusedSlot = 0u;
-		std::string cssMiiSpecialsMoveCaption;
-		float cssMiiSpecialsCaptionAlpha = 0.0f;
+		uint8_t cssMiiSpecialsFocusedSlot = 0u;  // 0..3 active row inside card-bound picker
 	};
 	OverlayHudState GetOverlayHudState();
 
-	// Handles left/right mouse clicks on a digit cell (0..3) of the live CSS Mii Specials pill.
+	// Render-thread-safe UI events enqueued by mouse clicks/hover and drained on the 60 Hz PPC CSS thread.
+	enum class CssMiiSpecialsUiEventKind : uint8_t
+	{
+		ToggleOpen = 0, // Click on [Wrench 2122] badge
+		Close = 1,      // Click outside open card-bound picker
+		SelectRow = 2,  // Focus row 0..3 inside open picker
+		CycleRow = 3,   // Cycle move 1 <-> 2 <-> 3 on row 0..3 (delta -1 / +1)
+		HoverTick = 4,  // Play subtle native hover tick SFX on mouse hover-enter
+	};
+
+	bool EnqueueCssMiiSpecialsUiEvent(CssMiiSpecialsUiEventKind kind, uint8_t rowIdx = 0u, int delta = 0) noexcept;
+
+	// Handles direct slot cycling click on row (0..3) of the live CSS Mii Specials UI.
 	// Strictly no-op when locked/READY, unplaced, non-Mii, non-CSS, or while rollback is active.
 	bool HandleCssMiiSpecialsClick(uint8_t slotIdx, int delta) noexcept;
 
-	// Pure helpers for CSS Mii Specials pill visibility, 1.5s auto-hide move caption alpha, and card bounds.
-	inline constexpr int64_t kCssMiiSpecialsCaptionHoldMs = 1250;
-	inline constexpr int64_t kCssMiiSpecialsCaptionTotalMs = 1500;
-
-	inline constexpr float ComputeCssMiiSpecialsCaptionAlpha(int64_t idleMs, bool readOnly) noexcept
+	// Official Super Smash Bros. for Wii U (USA) retail English Mii Fighter special move names
+	// indexed by [miiClass 0..2][specialSlot 0..3][moveIdx 0..2] (36 total moves).
+	inline constexpr const char* CssMiiSpecialMoveName(uint8_t miiClass,
+	                                                   uint8_t specialSlot,
+	                                                   uint8_t moveIdx) noexcept
 	{
-		if (readOnly || idleMs < 0 || idleMs >= kCssMiiSpecialsCaptionTotalMs)
-			return 0.0f;
-		if (idleMs <= kCssMiiSpecialsCaptionHoldMs)
-			return 1.0f;
-		const int64_t fadeSpan = kCssMiiSpecialsCaptionTotalMs - kCssMiiSpecialsCaptionHoldMs;
-		return static_cast<float>(kCssMiiSpecialsCaptionTotalMs - idleMs) / static_cast<float>(fadeSpan);
+		constexpr const char* kRetailMoveNames[3][4][3] = {
+			// 0: Mii Brawler
+			{
+				{ "Shot Put", "Ultimate Uppercut", "Exploding Side Kick" },
+				{ "Onslaught", "Burning Dropkick", "Headache Maker" },
+				{ "Soaring Axe Kick", "Helicopter Kick", "Piston Punch" },
+				{ "Head-On Assault", "Feint Jump", "Foot Flurry" },
+			},
+			// 1: Mii Swordfighter
+			{
+				{ "Gale Strike", "Shuriken of Light", "Blurring Blade" },
+				{ "Airborne Assault", "Slash Launcher", "Chakram" },
+				{ "Stone Scabbard", "Skyward Slash Dash", "Hero's Spin" },
+				{ "Blade Counter", "Reversal Slash", "Power Thrust" },
+			},
+			// 2: Mii Gunner
+			{
+				{ "Charge Blast", "Laser Blaze", "Grenade Launch" },
+				{ "Flame Pillar", "Stealth Burst", "Gunner Missile" },
+				{ "Lunar Launch", "Cannon Uppercut", "Arm Rocket" },
+				{ "Echo Reflector", "Bomb Drop", "Absorbing Vortex" },
+			},
+		};
+		const uint8_t cls = (miiClass <= 2u) ? miiClass : 0u;
+		const uint8_t slot = (specialSlot < 4u) ? specialSlot : 0u;
+		const uint8_t idx = (moveIdx <= 2u) ? moveIdx : 0u;
+		return kRetailMoveNames[cls][slot][idx];
 	}
 
 	inline constexpr bool ShouldShowCssMiiSpecialsPill(bool onOnlineCss,
@@ -2264,7 +2299,7 @@ namespace Smash4Online
 		return IsMiiUiFighter(localFighterId);
 	}
 
-	// Single-source-of-truth input gate shared by PPC D-Pad handler and PPC-thread mouse click drain.
+	// Single-source-of-truth input gate shared by PPC controller router and PPC-thread UI event drain.
 	inline constexpr bool CanProcessCssMiiSpecialsInput(bool onOnlineCss,
 	                                                    bool cssSceneVisible,
 	                                                    bool bootCurtainActive,
@@ -2290,29 +2325,76 @@ namespace Smash4Online
 		return IsMiiUiFighter(localFighterId);
 	}
 
-	inline constexpr bool ShouldHighlightCssMiiSpecialsFocus(bool readOnly, float captionAlpha) noexcept
+	// Canonical Smash4InputRouter button bit masks used by CssMiiSpecialsPickerState.
+	inline constexpr uint32_t kCssMiiPickerBtnA     = 0x8000u;
+	inline constexpr uint32_t kCssMiiPickerBtnB     = 0x4000u;
+	inline constexpr uint32_t kCssMiiPickerBtnLeft  = 0x0800u;
+	inline constexpr uint32_t kCssMiiPickerBtnRight = 0x0400u;
+	inline constexpr uint32_t kCssMiiPickerBtnUp    = 0x0200u;
+	inline constexpr uint32_t kCssMiiPickerBtnDown  = 0x0100u;
+	inline constexpr uint32_t kCssMiiPickerBtnPlus  = 0x0008u;
+	inline constexpr uint32_t kCssMiiPickerDpadMask =
+		kCssMiiPickerBtnLeft | kCssMiiPickerBtnRight | kCssMiiPickerBtnUp | kCssMiiPickerBtnDown;
+
+	// Retail Smash 4 Wii U Lumen CSS canvas dimensions (matching PanelMgr & Cursor stateObj+0x78/+0x7C).
+	inline constexpr float kCssLumenCanvasWidth = 1920.0f;
+	inline constexpr float kCssLumenCanvasHeight = 1080.0f;
+
+	struct CssMiiSpecialsRect
 	{
-		return !readOnly && captionAlpha > 0.01f;
+		float x0 = 0.0f;
+		float y0 = 0.0f;
+		float x1 = 0.0f;
+		float y1 = 0.0f;
+
+		constexpr float Width() const noexcept { return x1 - x0; }
+		constexpr float Height() const noexcept { return y1 - y0; }
+		constexpr bool Contains(float px, float py, float pad = 0.0f) const noexcept
+		{
+			return px >= (x0 - pad) && px <= (x1 + pad) &&
+			       py >= (y0 - pad) && py <= (y1 + pad);
+		}
+		constexpr bool Overlaps(const CssMiiSpecialsRect& other, float pad = 0.0f) const noexcept
+		{
+			return (x0 - pad) < other.x1 && (x1 + pad) > other.x0 &&
+			       (y0 - pad) < other.y1 && (y1 + pad) > other.y0;
+		}
+	};
+
+	struct CssMiiSpecialsRowLayout
+	{
+		CssMiiSpecialsRect rowRect{};
+		CssMiiSpecialsRect leftArrowRect{};
+		CssMiiSpecialsRect rightArrowRect{};
+	};
+
+	struct CssMiiSpecialsLayout
+	{
+		CssMiiSpecialsRect cardRect{};        // Full retail CSS card face bounds (portrait + tag bar, excluding right drop-shadow)
+		CssMiiSpecialsRect portraitRect{};    // Portrait frame strictly above the Tag bar divider
+		CssMiiSpecialsRect badgeRect{};       // Idle interactive [Wrench 2122] badge (top-left in 1v1/FFA; top-center in Teams/2v2)
+		CssMiiSpecialsRect badgeLockedRect{}; // Compact [2122] locked readout (no wrench cue, same anchor as badgeRect)
+		CssMiiSpecialsRect openBadgeRect{};   // Live [Wrench 2122] header badge while 4-row picker is open (identical to badgeRect)
+		CssMiiSpecialsRect pickerRect{};      // Card-bound 4-row picker symmetrically inset inside portrait frame
+		std::array<CssMiiSpecialsRowLayout, 4> rows{};
+	};
+
+	// Returns true whenever retail Smash 4 renders the top-left "Red Team" / "Blue Team" / "Green Team"
+	// clickable ribbon on CSS cards (Teams/Random/Rainbow Rooms or 2v2 Unranked party/queue).
+	inline constexpr bool CssHasTopLeftTeamFlag(
+		bool inRoomMode,
+		BrawlOnlineCore::RoomTeamsMode roomTeamsMode,
+		bool inTwosPartyMode,
+		BrawlOnlineCore::SearchMode searchMode = BrawlOnlineCore::SearchMode::Unranked) noexcept
+	{
+		if (inRoomMode)
+			return roomTeamsMode != BrawlOnlineCore::RoomTeamsMode::Ffa;
+		return inTwosPartyMode || (searchMode == BrawlOnlineCore::SearchMode::Twos);
 	}
 
-	enum class CssMiiSpecialsAnchorMode : uint8_t
-	{
-		SideRightOfCard = 0, // 1v1 P1 (left card): open sky right of P1 card
-		SideLeftOfCard = 1,  // 1v1 P2 (right card): open sky left of P2 card
-		CardLowerTorso = 2,  // 3P/4P Room CSS (4 cards across bottom): lower torso above nameplate
-	};
-
-	struct CssMiiSpecialsCardBounds
-	{
-		float cardX0 = 0.0f;
-		float cardX1 = 0.0f;
-		float pillY0 = 0.0f;
-		float pillH = 0.0f;
-		float sideGap = 0.0f;
-		CssMiiSpecialsAnchorMode anchorMode = CssMiiSpecialsAnchorMode::SideRightOfCard;
-	};
-
-	inline constexpr CssMiiSpecialsCardBounds ComputeCssMiiSpecialsCardBounds(
+	// Retail Smash 4 CSS top-left "Red Team" / "Blue Team" / "Green Team" clickable ribbon bounds
+	// calibrated against live 4P Teams CSS captures (covers visual ribbon + bottom-left diagonal tail/shadow).
+	inline constexpr CssMiiSpecialsRect ComputeCssNativeTeamFlagRect(
 		bool inRoomMode,
 		int panelSlot,
 		float gx,
@@ -2321,41 +2403,482 @@ namespace Smash4Online
 		float gh,
 		float sc) noexcept
 	{
-		const float pillH = 24.0f * sc;
+		constexpr float kCardBaseX0 = 0.0320f;
+		constexpr float kCardWidthNorm = 0.2210f;
+		constexpr float kCard1v1P2X0 = 0.7380f;
+		constexpr float kCard4pStride = 0.2354f;
+		constexpr float kPortraitTopNorm = 0.5935f;
+
+		float normX0 = kCardBaseX0;
 		if (!inRoomMode)
 		{
-			// 1v1 / 2-panel CSS: anchor in the wide open sky beside the inner edge of the local
-			// player's card, safely below READY TO FIGHT! (0.590*gh) and completely clear of the
-			// Mii portrait head/body, Hold Z: Disconnect, and opponent card.
-			const float cardTop = gy + 0.590f * gh;
-			const float pillY0 = cardTop + 36.0f * sc;
-			const float sideGap = 14.0f * sc;
-			if (panelSlot == 1)
-			{
-				const float cardX0 = gx + 0.738f * gw;
-				const float cardX1 = gx + 0.968f * gw;
-				return CssMiiSpecialsCardBounds{
-					cardX0, cardX1, pillY0, pillH, sideGap, CssMiiSpecialsAnchorMode::SideLeftOfCard
-				};
-			}
-			const float cardX0 = gx + 0.032f * gw;
-			const float cardX1 = gx + 0.262f * gw;
-			return CssMiiSpecialsCardBounds{
-				cardX0, cardX1, pillY0, pillH, sideGap, CssMiiSpecialsAnchorMode::SideRightOfCard
-			};
+			normX0 = (panelSlot == 1) ? kCard1v1P2X0 : kCardBaseX0;
+		}
+		else
+		{
+			const int clampedSlot = (panelSlot < 0) ? 0 : ((panelSlot > 3) ? 3 : panelSlot);
+			normX0 = kCardBaseX0 + static_cast<float>(clampedSlot) * kCard4pStride;
 		}
 
-		// 3P/4P Room CSS (4 cards across bottom): anchor cleanly over the lower torso/chest
-		// strictly below the Mii head/face/chin (~0.746*gh) and above the fighter nameplate
-		// (BRAWLER/SWORDFGHTR + Buffer 0% at ~0.794*gh) and nametag bar.
-		const int clampedSlot = (panelSlot < 0) ? 0 : ((panelSlot > 3) ? 3 : panelSlot);
-		const float normX0 = 0.022f + static_cast<float>(clampedSlot) * 0.2405f;
 		const float cardX0 = gx + normX0 * gw;
-		const float cardX1 = cardX0 + 0.2345f * gw;
-		const float pillY0 = gy + 0.752f * gh;
-		return CssMiiSpecialsCardBounds{
-			cardX0, cardX1, pillY0, pillH, 0.0f, CssMiiSpecialsAnchorMode::CardLowerTorso
+		const float cardW = kCardWidthNorm * gw;
+		const float portraitY0 = gy + kPortraitTopNorm * gh;
+		return {
+			cardX0,
+			portraitY0 - 4.0f * sc,
+			cardX0 + cardW * 0.315f,
+			portraitY0 + 46.0f * sc
 		};
+	}
+
+	// Pure retail Smash 4 CSS card-bound geometry for 1v1 (2-panel), 2v2 Teams, and 4-panel Room CSS.
+	// Calibrated directly against 1920x1080, 1280x720, and 4P Teams retail Smash 4 Wii U CSS captures:
+	// - Visible card face width = 0.2210*gw (from left black border at 0.0320 to right black border inner
+	//   edge at 0.2530, excluding the ~10px right drop-shadow so pickerRect centers symmetrically inside
+	//   the red card face with zero right-edge overhang); 1v1 cards sit at x=0.0320 (P1) and x=0.7380 (P2);
+	//   4-panel cards sit at x=0.0320 + slot*0.2354.
+	// - Portrait frame spans y=0.5935 (below READY TO FIGHT!) to y=0.8574 (Tag bar divider).
+	// - When hasTeamFlagTopLeft == false (1v1 / FFA Room): [Wrench 2122] badge sits in the top-left
+	//   corner of the card, clear of Mii face/chest/arm cannon, top-right P1 + costume ring, and nameplate.
+	// - When hasTeamFlagTopLeft == true (Teams Room / 2v2 Unranked): idle, locked, AND open badges share
+	//   ONE fixed non-face anchor in the top-center slot between the native "Red Team" / "Blue Team"
+	//   ribbon and top-right P1..P4 emblem (above the Mii's eyebrows/eyes, zero teleport on open/close,
+	//   and strictly clear of teamFlag even with the +8px Lumen hit-test margin).
+	// - Open 4-row picker sits symmetrically inset inside the card interior, cleanly below the native
+	//   team ribbon tail in Teams/2v2 (portraitY0 + 55*sc) and strictly above the bottom Tag bar divider.
+	inline constexpr CssMiiSpecialsLayout ComputeCssMiiSpecialsLayout(
+		bool inRoomMode,
+		int panelSlot,
+		float gx,
+		float gy,
+		float gw,
+		float gh,
+		float sc,
+		bool hasTeamFlagTopLeft = false) noexcept
+	{
+		constexpr float kCardBaseX0 = 0.0320f;
+		constexpr float kCardWidthNorm = 0.2210f;
+		constexpr float kCard1v1P2X0 = 0.7380f;
+		constexpr float kCard4pStride = 0.2354f;
+		constexpr float kPortraitTopNorm = 0.5935f;
+		constexpr float kPortraitBottomNorm = 0.8574f;
+		constexpr float kCardBottomNorm = 0.9685f;
+
+		float normX0 = kCardBaseX0;
+		if (!inRoomMode)
+		{
+			normX0 = (panelSlot == 1) ? kCard1v1P2X0 : kCardBaseX0;
+		}
+		else
+		{
+			const int clampedSlot = (panelSlot < 0) ? 0 : ((panelSlot > 3) ? 3 : panelSlot);
+			normX0 = kCardBaseX0 + static_cast<float>(clampedSlot) * kCard4pStride;
+		}
+
+		const float cardX0 = gx + normX0 * gw;
+		const float cardX1 = gx + (normX0 + kCardWidthNorm) * gw;
+		const float cardW = cardX1 - cardX0;
+		const float portraitY0 = gy + kPortraitTopNorm * gh;
+		const float portraitY1 = gy + kPortraitBottomNorm * gh;
+		const float cardY1 = gy + kCardBottomNorm * gh;
+
+		// Compact [Wrench 2122] badge: top-left in 1v1/FFA, or fixed top-center slot between native
+		// Team ribbon and P1..P4 in Teams/2v2 (identical idle & open rect - zero teleport, zero face overlap).
+		const float badgeH = 26.0f * sc;
+		const float rawBadgeW = 82.0f * sc;
+		const float maxBadgeW = cardW * 0.31f;
+		const float badgeW = (rawBadgeW < maxBadgeW) ? rawBadgeW : maxBadgeW;
+		const float rawLockedW = 60.0f * sc;
+		const float maxLockedW = cardW * 0.24f;
+		const float lockedW = (rawLockedW < maxLockedW) ? rawLockedW : maxLockedW;
+
+		const float badgeX0 = hasTeamFlagTopLeft
+			? (cardX0 + (cardW - badgeW) * 0.5f)
+			: (cardX0 + 7.0f * sc);
+		const float badgeY0 = hasTeamFlagTopLeft
+			? (portraitY0 + 7.0f * sc)
+			: (portraitY0 + 6.0f * sc);
+		const float lockedX0 = hasTeamFlagTopLeft
+			? (cardX0 + (cardW - lockedW) * 0.5f)
+			: badgeX0;
+
+		// Card-bound 4-row picker symmetrically inset inside the card interior (~5px red card margin
+		// on both left and right strictly inside the black card outline), cleanly below the native
+		// team ribbon tail in Teams/2v2 and strictly above the bottom Tag bar divider.
+		const float pickerInsetX = 8.0f * sc;
+		const float pickerX0 = cardX0 + pickerInsetX;
+		const float pickerX1 = cardX1 - pickerInsetX;
+		const float pickerY0 = hasTeamFlagTopLeft
+			? (portraitY0 + 55.0f * sc)
+			: (badgeY0 + badgeH + 3.0f * sc);
+		const float pickerY1 = portraitY1 - 2.0f * sc;
+
+		CssMiiSpecialsLayout out{};
+		out.cardRect = { cardX0, portraitY0, cardX1, cardY1 };
+		out.portraitRect = { cardX0, portraitY0, cardX1, portraitY1 };
+		out.badgeRect = { badgeX0, badgeY0, badgeX0 + badgeW, badgeY0 + badgeH };
+		out.badgeLockedRect = { lockedX0, badgeY0, lockedX0 + lockedW, badgeY0 + badgeH };
+		out.openBadgeRect = out.badgeRect;
+		out.pickerRect = { pickerX0, pickerY0, pickerX1, pickerY1 };
+
+		const float padX = 5.0f * sc;
+		const float padY = 4.5f * sc;
+		const float rowGap = 3.0f * sc;
+		const float pickerH = pickerY1 - pickerY0;
+		const float rowH = (pickerH - 2.0f * padY - 3.0f * rowGap) * 0.25f;
+		const float rx0 = pickerX0 + padX;
+		const float rx1 = pickerX1 - padX;
+		const float dirColW = 34.0f * sc;
+		const float arrowW = 18.0f * sc;
+
+		for (size_t r = 0u; r < 4u; ++r)
+		{
+			const float ry0 = pickerY0 + padY + static_cast<float>(r) * (rowH + rowGap);
+			const float ry1 = ry0 + rowH;
+			const float leftAx0 = rx0 + dirColW;
+			const float leftAx1 = leftAx0 + arrowW;
+			const float rightAx1 = rx1 - 2.0f * sc;
+			const float rightAx0 = rightAx1 - arrowW;
+			out.rows[r].rowRect = { rx0, ry0, rx1, ry1 };
+			out.rows[r].leftArrowRect = { leftAx0, ry0 + 2.0f * sc, leftAx1, ry1 - 2.0f * sc };
+			out.rows[r].rightArrowRect = { rightAx0, ry0 + 2.0f * sc, rightAx1, ry1 - 2.0f * sc };
+		}
+		return out;
+	}
+
+	// Hit-tests Smash 4's native CSS hand cursor position (1920x1080 Lumen canvas) against the
+	// local player's [Wrench 2122] badge with an ergonomic +8px (@1080p) hand-tip margin.
+	// In Teams/2v2 CSS, strictly excludes the native top-left team-flag rect so HookCssTeamFlagClick
+	// is 100% unobstructed.
+	inline bool HitTestCssMiiSpecialsBadgeByLumenCursor(
+		bool inRoomMode,
+		int panelSlot,
+		float lumenX,
+		float lumenY,
+		bool hasTeamFlagTopLeft = false) noexcept
+	{
+		if (!std::isfinite(lumenX) || !std::isfinite(lumenY))
+			return false;
+		if ((std::fabs(lumenX) < 0.5f && std::fabs(lumenY) < 0.5f) ||
+		    lumenX < 0.0f || lumenX > kCssLumenCanvasWidth ||
+		    lumenY < 0.0f || lumenY > kCssLumenCanvasHeight)
+		{
+			return false;
+		}
+		if (hasTeamFlagTopLeft)
+		{
+			const auto teamFlag = ComputeCssNativeTeamFlagRect(
+				inRoomMode, panelSlot, 0.0f, 0.0f, kCssLumenCanvasWidth, kCssLumenCanvasHeight, 1.5f);
+			if (teamFlag.Contains(lumenX, lumenY))
+				return false;
+		}
+		const auto layout = ComputeCssMiiSpecialsLayout(
+			inRoomMode, panelSlot, 0.0f, 0.0f, kCssLumenCanvasWidth, kCssLumenCanvasHeight, 1.5f, hasTeamFlagTopLeft);
+		return layout.badgeRect.Contains(lumenX, lumenY, 8.0f);
+	}
+
+	// Bitmask of controller buttons that must be stripped from Smash 4 CSS while the Mii Specials
+	// picker is closed (including on same-frame sub-polls where newFrame == false, e.g. 1000 Hz GC
+	// polling): always strips D-Pad (quick-open shortcut) and strips A while hovering [Wrench 2122]
+	// so multi-poll A presses never leak to Smash 4 CSS (cycling costume) before newFrame opens the picker.
+	inline constexpr uint32_t ComputeCssMiiSpecialsClosedStripMask(bool cursorOverBadge) noexcept
+	{
+		return kCssMiiPickerDpadMask | (cursorOverBadge ? kCssMiiPickerBtnA : 0u);
+	}
+
+	// Drains held modal-close frames AND the final falling-edge release bit on the exact frame the
+	// player releases A/B/START after closing a modal/picker so zero release edges reach Smash 4.
+	inline constexpr bool ShouldDrainModalCloseReleaseFrame(
+		bool& lastFrameConsumedByModal,
+		uint32_t hold,
+		uint32_t release) noexcept
+	{
+		if (!lastFrameConsumedByModal)
+			return false;
+		if (hold == 0u)
+		{
+			lastFrameConsumedByModal = false;
+			return (release != 0u);
+		}
+		return true;
+	}
+
+	enum class CssMiiSpecialsPickerAction : uint8_t
+	{
+		None = 0,
+		Open = 1,
+		Close = 2,
+		HoverEnter = 3,
+		MoveRow = 4,
+		CycleMove = 5,
+	};
+
+	struct CssMiiSpecialsPickerStepResult
+	{
+		CssMiiSpecialsPickerAction action = CssMiiSpecialsPickerAction::None;
+		bool consumedInput = false;        // True when controller input must be swallowed from CSS
+		bool armCloseReleaseDrain = false; // True when closing via A/B/START so release won't bleed into CSS
+		bool closedByCancelB = false;      // True when closed via B (cancel SFX), false via A/START (confirm SFX)
+		uint8_t rowIdx = 0u;               // Active row 0..3
+		int cycleDelta = 0;                // -1 or +1 when action == CycleMove
+	};
+
+	// Pure, single-source-of-truth state machine for the native CSS Mii Specials card-bound picker.
+	// Guarantees Ready-lock immutability, fail-closed auto-close when leaving CSS/Mii/editable state,
+	// clean hover-enter edge SFX, and zero-bleed open/navigate/cycle/close transitions.
+	struct CssMiiSpecialsPickerState
+	{
+		bool open = false;
+		bool handHoveredBadge = false;
+		uint8_t focusedRow = 0u; // 0..3 (Neutral, Side, Up, Down)
+
+		constexpr void Reset() noexcept
+		{
+			open = false;
+			handHoveredBadge = false;
+			focusedRow = 0u;
+		}
+
+		constexpr bool EnforceEditable(bool canEdit) noexcept
+		{
+			if (canEdit)
+				return false;
+			const bool wasOpen = open;
+			open = false;
+			handHoveredBadge = false;
+			return wasOpen;
+		}
+
+		constexpr bool UpdateHandHover(bool canEdit, bool cursorOverBadge) noexcept
+		{
+			if (!canEdit || open)
+			{
+				handHoveredBadge = false;
+				return false;
+			}
+			const bool entered = (!handHoveredBadge && cursorOverBadge);
+			handHoveredBadge = cursorOverBadge;
+			return entered;
+		}
+
+		constexpr CssMiiSpecialsPickerStepResult StepController(
+			bool canEdit,
+			bool cursorOverBadge,
+			uint32_t edgePress,
+			uint32_t dirStep,
+			uint8_t currentFocusedRow) noexcept
+		{
+			CssMiiSpecialsPickerStepResult res{};
+			if (!canEdit)
+			{
+				(void)EnforceEditable(false);
+				return res;
+			}
+
+			focusedRow = static_cast<uint8_t>(currentFocusedRow & 3u);
+
+			if (!open)
+			{
+				// Hand cursor hovering [Wrench 2122] + A opens card-bound picker cleanly.
+				if (cursorOverBadge && ((edgePress & kCssMiiPickerBtnA) != 0u))
+				{
+					open = true;
+					handHoveredBadge = false;
+					res.action = CssMiiSpecialsPickerAction::Open;
+					res.consumedInput = true;
+					res.rowIdx = focusedRow;
+					return res;
+				}
+				// Quick D-Pad shortcut pops the card-bound picker open immediately without dragging hand.
+				if ((edgePress & kCssMiiPickerDpadMask) != 0u)
+				{
+					open = true;
+					handHoveredBadge = false;
+					res.action = CssMiiSpecialsPickerAction::Open;
+					res.consumedInput = true;
+					res.rowIdx = focusedRow;
+					return res;
+				}
+				if (UpdateHandHover(true, cursorOverBadge))
+				{
+					res.action = CssMiiSpecialsPickerAction::HoverEnter;
+					res.rowIdx = focusedRow;
+				}
+				return res;
+			}
+
+			// Picker is OPEN: swallow all controller inputs so CSS cursor stays parked cleanly.
+			handHoveredBadge = false;
+			res.consumedInput = true;
+			res.rowIdx = focusedRow;
+
+			// A / B / START closes cleanly back to portrait (with release-drain so CSS never sees button!).
+			if ((edgePress & (kCssMiiPickerBtnA | kCssMiiPickerBtnB | kCssMiiPickerBtnPlus)) != 0u)
+			{
+				open = false;
+				res.action = CssMiiSpecialsPickerAction::Close;
+				res.armCloseReleaseDrain = true;
+				res.closedByCancelB = ((edgePress & kCssMiiPickerBtnB) != 0u);
+				return res;
+			}
+
+			// Up / Down (stick or D-Pad) moves between the 4 special rows with wrap-around.
+			if ((dirStep & kCssMiiPickerBtnUp) != 0u)
+			{
+				focusedRow = static_cast<uint8_t>((focusedRow + 3u) & 3u);
+				res.action = CssMiiSpecialsPickerAction::MoveRow;
+				res.rowIdx = focusedRow;
+				return res;
+			}
+			if ((dirStep & kCssMiiPickerBtnDown) != 0u)
+			{
+				focusedRow = static_cast<uint8_t>((focusedRow + 1u) & 3u);
+				res.action = CssMiiSpecialsPickerAction::MoveRow;
+				res.rowIdx = focusedRow;
+				return res;
+			}
+
+			// Left / Right (stick or D-Pad) cycles 1 <-> 2 <-> 3 on the active row.
+			if ((dirStep & kCssMiiPickerBtnLeft) != 0u)
+			{
+				res.action = CssMiiSpecialsPickerAction::CycleMove;
+				res.rowIdx = focusedRow;
+				res.cycleDelta = -1;
+				return res;
+			}
+			if ((dirStep & kCssMiiPickerBtnRight) != 0u)
+			{
+				res.action = CssMiiSpecialsPickerAction::CycleMove;
+				res.rowIdx = focusedRow;
+				res.cycleDelta = +1;
+				return res;
+			}
+
+			return res;
+		}
+
+		constexpr CssMiiSpecialsPickerStepResult StepUiEvent(
+			bool canEdit,
+			CssMiiSpecialsUiEventKind kind,
+			uint8_t rowIdx,
+			int delta,
+			uint8_t currentFocusedRow) noexcept
+		{
+			CssMiiSpecialsPickerStepResult res{};
+			if (!canEdit)
+			{
+				(void)EnforceEditable(false);
+				return res;
+			}
+
+			focusedRow = static_cast<uint8_t>(currentFocusedRow & 3u);
+			res.rowIdx = focusedRow;
+
+			switch (kind)
+			{
+			case CssMiiSpecialsUiEventKind::ToggleOpen:
+				if (!open)
+				{
+					open = true;
+					handHoveredBadge = false;
+					res.action = CssMiiSpecialsPickerAction::Open;
+				}
+				else
+				{
+					open = false;
+					handHoveredBadge = false;
+					res.action = CssMiiSpecialsPickerAction::Close;
+					res.closedByCancelB = true;
+				}
+				return res;
+			case CssMiiSpecialsUiEventKind::Close:
+				if (open)
+				{
+					open = false;
+					handHoveredBadge = false;
+					res.action = CssMiiSpecialsPickerAction::Close;
+					res.closedByCancelB = true;
+				}
+				return res;
+			case CssMiiSpecialsUiEventKind::HoverTick:
+				if (!open)
+					res.action = CssMiiSpecialsPickerAction::HoverEnter;
+				return res;
+			case CssMiiSpecialsUiEventKind::SelectRow:
+				if (open && rowIdx < 4u)
+				{
+					focusedRow = rowIdx;
+					res.action = CssMiiSpecialsPickerAction::MoveRow;
+					res.rowIdx = focusedRow;
+				}
+				return res;
+			case CssMiiSpecialsUiEventKind::CycleRow:
+				if (rowIdx < 4u && delta != 0)
+				{
+					focusedRow = rowIdx;
+					res.action = CssMiiSpecialsPickerAction::CycleMove;
+					res.rowIdx = focusedRow;
+					res.cycleDelta = (delta > 0) ? +1 : -1;
+				}
+				return res;
+			default:
+				return res;
+			}
+		}
+	};
+
+	// Atomically enforces fail-closed picker shutdown AND drains any pending mouse UI events
+	// queued by the render thread so stale ToggleOpen/CycleRow events can never survive across
+	// HookOnSimStart, HookCssFinalize, Rules entry, BaseSnapshot restore, Stage Striking,
+	// Practice Queue, Shutdown, or native popups.
+	template <typename PendingQueueT>
+	inline bool CloseCssMiiSpecialsPickerAndClearQueue(
+		CssMiiSpecialsPickerState& picker,
+		PendingQueueT& pendingEvents) noexcept
+	{
+		const bool hadState = picker.open || picker.handHoveredBadge || !pendingEvents.empty();
+		(void)picker.EnforceEditable(false);
+		pendingEvents.clear();
+		return hadState;
+	}
+
+	// Single source of truth for resetting all cached guest CSS Lumen widget pointers and
+	// closing the modal Mii Specials picker + pending mouse queue across CSS finalize,
+	// PrepareAndEnterNativeRules, RestoreBaseSnapshot, scene replace, and Shutdown.
+	template <typename BoundTextVecT, typename BindingVecT, typename PendingQueueT>
+	inline bool ResetCssLumenWidgetCachesAndPickerState(
+		std::atomic<uint32_t>& btn08Widget,
+		uint32_t& btn08LastRepurposedWidget,
+		uint32_t& btn08LastRepurposedEpoch,
+		std::string& btn08LastRepurposedLine2,
+		std::array<uint32_t, 4>& panelNothingCtrWidgets,
+		uint32_t& panelNothingCtrCount,
+		std::array<uint32_t, 4>& panelWinWidgets,
+		uint32_t& panelWinCount,
+		std::array<uint16_t, 4>& panelLastWins,
+		std::array<uint32_t, 4>& panelNametagObj,
+		uint32_t& panelLumenDoc,
+		std::array<std::string, 4>& panelTexts,
+		BoundTextVecT& cssBoundLumenTexts,
+		BindingVecT& panelLumenBindings,
+		CssMiiSpecialsPickerState& picker,
+		PendingQueueT& pendingEvents) noexcept
+	{
+		btn08Widget.store(0u, std::memory_order_release);
+		btn08LastRepurposedWidget = 0u;
+		btn08LastRepurposedEpoch = 0u;
+		btn08LastRepurposedLine2.clear();
+		panelNothingCtrWidgets.fill(0u);
+		panelNothingCtrCount = 0u;
+		panelWinWidgets.fill(0u);
+		panelWinCount = 0u;
+		panelLastWins.fill(0xFFFFu);
+		panelNametagObj.fill(0u);
+		panelLumenDoc = 0u;
+		panelTexts.fill({});
+		cssBoundLumenTexts.clear();
+		panelLumenBindings.clear();
+		return CloseCssMiiSpecialsPickerAndClearQueue(picker, pendingEvents);
 	}
 
 	// Controller input hooks called from VPADRead, _KPADRead, and GameCubeAdapter::SampleEffectivePorts
@@ -4193,8 +4716,9 @@ namespace Smash4Online
 	}
 
 	// Gate native READY TO FIGHT! banner so Guests awaiting RoomReply or sitting out never
-	// see a false banner, and active players see it only when their own slot's coin is placed
-	// AND it is actually their turn to lock in (mayLock == true).
+	// see a false banner, and active players see it only when their own slot's coin is placed,
+	// it is actually their turn to lock in (mayLock == true), and the modal Mii Specials picker
+	// is not open over the P1 card.
 	inline constexpr bool ShouldShowOnlineCssReadyBanner(
 		bool inRoom,
 		int roomLocalSlot,
@@ -4202,9 +4726,10 @@ namespace Smash4Online
 		bool coinPlaced,
 		bool onlineLocked,
 		bool roomLocalReady,
-		bool mayLock = true) noexcept
+		bool mayLock = true,
+		bool miiSpecialsPickerOpen = false) noexcept
 	{
-		if (!coinPlaced || onlineLocked || roomLocalReady || !mayLock)
+		if (!coinPlaced || onlineLocked || roomLocalReady || !mayLock || miiSpecialsPickerOpen)
 			return false;
 		if (inRoom && (roomLocalSlot < 0 || roomLocalSlot >= 4 || localSittingOut))
 			return false;
@@ -7651,6 +8176,32 @@ namespace Smash4Online
 			}
 		}
 	};
+
+	// Filters closed->open Mii Specials picker trigger bits (D-Pad shortcut and badge-hovered A)
+	// through the shared cross-source deduper so mirrored controllers (e.g. VPAD + GC on the same
+	// frame or within 25ms) cannot open on Source A and immediately close or cycle on Source B,
+	// nor re-open on the exact frame Source A closed the picker. Non-trigger CSS buttons are never
+	// recorded in the deduper so normal CSS clicks remain completely unaffected.
+	inline uint32_t FilterCssMiiSpecialsClosedOpenTrigger(
+		ModalInputCrossSourceDeduper& deduper,
+		uint32_t srcIdx,
+		uint64_t bootFrame,
+		int64_t nowUs,
+		bool cursorOverBadge,
+		uint32_t edgePress,
+		uint32_t dirStep) noexcept
+	{
+		const uint32_t openTriggerMask =
+			kCssMiiPickerDpadMask | (cursorOverBadge ? kCssMiiPickerBtnA : 0u);
+		uint32_t filteredPress = edgePress & openTriggerMask;
+		if (filteredPress == 0u)
+			return 0u;
+		uint32_t filteredDir = ((filteredPress & kCssMiiPickerDpadMask) != 0u)
+			? (dirStep & kCssMiiPickerDpadMask)
+			: 0u;
+		deduper.Filter(srcIdx, bootFrame, nowUs, filteredDir, filteredPress);
+		return filteredPress;
+	}
 
 	struct CssHoldZClock
 	{

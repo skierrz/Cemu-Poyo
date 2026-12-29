@@ -2717,15 +2717,24 @@ namespace Smash4Online
 			{
 				const bool readOnly = out.cssLocked || out.charPickMyLocked || out.pairedLocalReady || out.roomLocalReady;
 				smash4_online::CssMiiSpecialsOverride ovSnap{};
-				std::chrono::steady_clock::time_point lastEditAt{};
+				CssMiiSpecialsPickerState pickerSnap{};
+				bool hasOptTeamsSnap = false;
+				BrawlOnlineCore::RoomTeamsMode optTeamsSnap = BrawlOnlineCore::RoomTeamsMode::Ffa;
 				{
 					std::lock_guard lk(g_mtx);
 					ovSnap = g_cssMiiSpecialsOverride;
-					lastEditAt = g_cssMiiSpecialsLastEditAt;
+					pickerSnap = g_cssMiiSpecialsPicker;
+					hasOptTeamsSnap = g_roomOptHasTeams;
+					optTeamsSnap = g_roomOptTeamsMode;
 				}
+				const BrawlOnlineCore::RoomTeamsMode activeTeamsSnap =
+					(out.roomSnapshot.inRoom && !hasOptTeamsSnap) ? out.roomSnapshot.teamsMode
+					: (hasOptTeamsSnap ? optTeamsSnap : out.roomSnapshot.teamsMode);
+				const bool hasTeamFlagTopLeft = CssHasTopLeftTeamFlag(
+					out.inRoomMode, activeTeamsSnap, out.inTwosPartyMode, sm);
 				const uint8_t cls = smash4_online::mii_class_from_ui_fighter_id(out.localFighterId);
 				std::array<uint8_t, 4> shownSpecials{ 0u, 0u, 0u, 0u };
-				uint8_t focusedSlot = 0u;
+				uint8_t focusedSlot = static_cast<uint8_t>(pickerSnap.focusedRow & 3u);
 				if (ovSnap.fighter_id == out.localFighterId)
 				{
 					shownSpecials = smash4_online::clamp_mii_specials(ovSnap.specials);
@@ -2746,21 +2755,13 @@ namespace Smash4Online
 				}
 				out.cssMiiSpecialsVisible = true;
 				out.cssMiiSpecialsReadOnly = readOnly;
+				out.cssMiiSpecialsPickerOpen = !readOnly && pickerSnap.open;
+				out.cssMiiSpecialsBadgeHovered = !readOnly && !pickerSnap.open && pickerSnap.handHoveredBadge;
 				out.cssMiiSpecialsClass = cls;
 				out.cssMiiSpecialsPanelSlot = std::clamp(localPanelSlot, 0, 3);
+				out.cssMiiSpecialsHasTeamFlag = hasTeamFlagTopLeft;
 				out.cssMiiSpecials = shownSpecials;
 				out.cssMiiSpecialsFocusedSlot = focusedSlot;
-				if (!readOnly && lastEditAt.time_since_epoch().count() > 0)
-				{
-					const int64_t idleMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastEditAt).count();
-					const float capAlpha = ComputeCssMiiSpecialsCaptionAlpha(idleMs, readOnly);
-					if (capAlpha > 0.005f)
-					{
-						out.cssMiiSpecialsCaptionAlpha = capAlpha;
-						out.cssMiiSpecialsMoveCaption = smash4_online::format_mii_special_caption(
-							cls, focusedSlot, shownSpecials[focusedSlot]);
-					}
-				}
 			}
 		}
 #endif
@@ -4323,13 +4324,11 @@ namespace Smash4Online
 			g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 			g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 			g_cssVisitMiiRestore.Reset();
-			g_btn08Widget.store(0u, std::memory_order_release);
 			Rollback::DisengageGameplayMatchRollback();
 			{
 				std::lock_guard lk(g_mtx);
 				g_onlineCssLock = false;
-				g_cssBoundLumenTexts.clear();
-				g_panelLumenBindings.clear();
+				ClearCssLumenWidgetCachesAndPickerLocked();
 				g_lastCommittedPanel.fill({});
 				g_cssCoinPosSync.ResetAll();
 			}
@@ -4390,16 +4389,8 @@ namespace Smash4Online
 				g_cssMsbtRefreshPending = true;
 				g_currentScene = "CharacterSelectNormalScene";
 				g_pendingLocalCommit = exitCss.pendingLocalCommit;
-				g_panelNothingCtrWidgets.fill(0u);
-				g_panelNothingCtrCount = 0u;
-				g_panelWinWidgets.fill(0u);
-				g_panelWinCount = 0u;
-				g_panelNametagObj.fill(0u);
-				g_panelLumenDoc = 0u;
-				g_panelTexts.fill({});
+				ClearCssLumenWidgetCachesAndPickerLocked();
 				g_cssLastPanelClosedMask = 0xFFu;
-				g_cssBoundLumenTexts.clear();
-				g_panelLumenBindings.clear();
 				g_lastCommittedPanel.fill({});
 			}
 			// Reset visit restore latches and pre-seed remembered nametag BEFORE clearing
@@ -4409,7 +4400,6 @@ namespace Smash4Online
 			g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 			g_cssVisitMiiRestore.Reset();
 			(void)RestoreRememberedNameTagToCssSlot(0);
-			g_btn08Widget.store(0u, std::memory_order_release);
 			g_inPracticeQueue.store(false, std::memory_order_release);
 			g_practiceCancelHoldFrames.store(0, std::memory_order_release);
 			UpdateOnlineCssMsbtOverrides();
@@ -4838,7 +4828,6 @@ namespace Smash4Online
 				ClearBootJoinCurtain();
 				CloseS4pgSocket();
 				CloseS4cpSocket();
-				g_btn08Widget.store(0u, std::memory_order_release);
 				g_cssDisconnectHoldFrames.store(0, std::memory_order_release);
 				for (auto& s : g_srcInput)
 					s.holdZ.Reset(false);
@@ -4867,17 +4856,8 @@ namespace Smash4Online
 					g_onCssLive = false;
 					g_cssAutoJoinedThisEntry = false;
 					g_cssUpdateFrame = 0;
-					g_btn08LastRepurposedWidget = 0u;
-					g_btn08LastRepurposedLine2.clear();
-					g_panelNothingCtrWidgets.fill(0u);
-					g_panelNothingCtrCount = 0u;
-					g_panelWinWidgets.fill(0u);
-					g_panelWinCount = 0u;
-					g_panelLastWins.fill(0xFFFFu);
+					ClearCssLumenWidgetCachesAndPickerLocked();
 					g_setWins = {};
-					g_panelNametagObj.fill(0u);
-					g_panelLumenDoc = 0u;
-					g_panelTexts.fill({});
 					g_cssLastPanelClosedMask = 0xFFu;
 					g_lastRoomLocalSlot = -1;
 					g_roomSlotTransitionFrame = 0;
@@ -5139,7 +5119,6 @@ namespace Smash4Online
 					g_lastLauncherCreateSeq = room.launcherCreateSeq;
 					ArmBootJoinCurtain(isJoinReq ? "Joining Room..." : "Creating Room...");
 					ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(true);
-					g_btn08Widget.store(0u, std::memory_order_release);
 					{
 						std::lock_guard lk(g_mtx);
 						ClearMatchSessionHandoverStateLocked();
@@ -5151,16 +5130,7 @@ namespace Smash4Online
 						g_cssAutoJoinedThisEntry = false;
 						g_cssUpdateFrame = 0;
 						g_cssSceneThis = 0u;
-						g_btn08LastRepurposedWidget = 0u;
-						g_btn08LastRepurposedLine2.clear();
-						g_panelNothingCtrWidgets.fill(0u);
-						g_panelNothingCtrCount = 0u;
-						g_panelWinWidgets.fill(0u);
-						g_panelWinCount = 0u;
-						g_panelLastWins.fill(0xFFFFu);
-						g_panelNametagObj.fill(0u);
-						g_panelLumenDoc = 0u;
-						g_panelTexts.fill({});
+						ClearCssLumenWidgetCachesAndPickerLocked();
 						g_cssLastPanelOccMask = 0xFFu;
 						g_cssLastPanelClosedMask = 0xFFu;
 						g_cssLastPanelHidePromptMask = 0xFFu;
@@ -5176,7 +5146,6 @@ namespace Smash4Online
 						g_roomRules.omegaStages.clear();
 						g_roomRules.linkedStages.clear();
 						g_lastCommittedPanel.fill({});
-						g_cssBoundLumenTexts.clear();
 						g_roomBarFocused = false;
 						g_roomLocalReady = false;
 						g_returningFromRoomMatch = false;
@@ -5264,21 +5233,11 @@ namespace Smash4Online
 							if (needCssRebuild)
 							{
 								g_inPlaceLauncherHandoff.Reset();
-								g_btn08Widget.store(0u, std::memory_order_release);
 								g_onCssLive = false;
 								g_cssAutoJoinedThisEntry = false;
 								g_cssUpdateFrame = 0;
 								g_cssSceneThis = 0u;
-								g_btn08LastRepurposedWidget = 0u;
-								g_btn08LastRepurposedLine2.clear();
-								g_panelNothingCtrWidgets.fill(0u);
-								g_panelNothingCtrCount = 0u;
-								g_panelWinWidgets.fill(0u);
-								g_panelWinCount = 0u;
-								g_panelLastWins.fill(0xFFFFu);
-								g_panelNametagObj.fill(0u);
-								g_panelLumenDoc = 0u;
-								g_panelTexts.fill({});
+								ClearCssLumenWidgetCachesAndPickerLocked();
 								g_cssLastPanelClosedMask = 0xFFu;
 								g_cssLastPanelWinVisMask = 0xFFu;
 								g_lastCommittedPanel.fill({});
@@ -6831,13 +6790,7 @@ namespace Smash4Online
 					g_cssBuiltForRoom = g_baseSnapshotCssBuiltForRoom;
 					g_onCssLive = false;
 					g_cssUpdateFrame = 0u;
-					g_panelNothingCtrWidgets.fill(0u);
-					g_panelNothingCtrCount = 0u;
-					g_panelWinWidgets.fill(0u);
-					g_panelWinCount = 0u;
-					g_panelNametagObj.fill(0u);
-					g_panelLumenDoc = 0u;
-					g_panelTexts.fill({});
+					ClearCssLumenWidgetCachesAndPickerLocked();
 					g_cssLastPanelClosedMask = 0xFFu;
 					g_activeSetup = nextSetup;
 					if (g_hasActiveHandover && g_activeHandover.localSlot >= 0 && g_activeHandover.localSlot < 8)
@@ -6890,7 +6843,6 @@ namespace Smash4Online
 				g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 				g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 				g_cssVisitMiiRestore.Reset();
-				g_btn08Widget.store(0u, std::memory_order_release);
 				g_inNativeRuleFlow.store(false, std::memory_order_release);
 				g_pendingEnterStageSelect.store(false, std::memory_order_release);
 				g_abortingToCss.store(false, std::memory_order_release);
@@ -7498,17 +7450,16 @@ namespace Smash4Online
 		ClearNativeRuleMsbtOverrides();
 		{
 			std::lock_guard lk(g_mtx);
+			ClearCssLumenWidgetCachesAndPickerLocked();
 			g_rememberedRoomHandicapIdx = 0u;
 			g_roomHandicapCssTracker.observedFid = 0xFFu;
 			g_roomHandicapCssTracker.observedCoinHeld = true;
 #if defined(ENABLE_4GLORY_PLUGIN)
 			g_cssMiiSpecialsOverride.clear();
 			g_cssMiiSpecialsActiveCreateIdHex.clear();
-			g_cssMiiSpecialsLastEditAt = {};
 			g_cssMiiSpecialsGuestWritePending = false;
 			g_cssMiiSpecialsBaselineLoaded = false;
 			g_miiSpecialsPrefsLoaded = false;
-			g_pendingCssMiiSpecialsClicks.clear();
 #endif
 		}
 		{

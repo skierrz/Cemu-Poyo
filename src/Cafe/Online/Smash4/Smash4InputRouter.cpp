@@ -648,7 +648,6 @@ namespace Smash4Online
 				return;
 			}
 			// Create Room -> open 4-Panel Room CSS immediately & post ROOM_CREATE (public, slots 1-2 open, 3-4 closed)
-			g_btn08Widget.store(0u, std::memory_order_release);
 			{
 				std::lock_guard lk(g_mtx);
 				g_codePrompt = CodePromptKind::None;
@@ -658,16 +657,7 @@ namespace Smash4Online
 				g_cssAutoJoinedThisEntry = false;
 				g_cssUpdateFrame = 0;
 				g_cssSceneThis = 0u;
-				g_btn08LastRepurposedWidget = 0u;
-				g_btn08LastRepurposedLine2.clear();
-				g_panelNothingCtrWidgets.fill(0u);
-				g_panelNothingCtrCount = 0u;
-				g_panelWinWidgets.fill(0u);
-				g_panelWinCount = 0u;
-				g_panelLastWins.fill(0xFFFFu);
-				g_panelNametagObj.fill(0u);
-				g_panelLumenDoc = 0u;
-				g_panelTexts.fill({});
+				ClearCssLumenWidgetCachesAndPickerLocked();
 				g_cssLastPanelOccMask = 0xFFu;
 				g_cssLastPanelClosedMask = 0xFFu;
 				g_cssLastPanelHidePromptMask = 0xFFu;
@@ -823,19 +813,9 @@ namespace Smash4Online
 				g_filterSnapEpoch.fetch_add(1u, std::memory_order_release);
 				if (needRebuild)
 				{
-					g_btn08Widget.store(0u, std::memory_order_release);
 					g_onCssLive = false;
 					g_cssSceneThis = 0u;
-					g_btn08LastRepurposedWidget = 0u;
-					g_btn08LastRepurposedLine2.clear();
-					g_panelNothingCtrWidgets.fill(0u);
-					g_panelNothingCtrCount = 0u;
-					g_panelWinWidgets.fill(0u);
-					g_panelWinCount = 0u;
-					g_panelLastWins.fill(0xFFFFu);
-					g_panelNametagObj.fill(0u);
-					g_panelLumenDoc = 0u;
-					g_panelTexts.fill({});
+					ClearCssLumenWidgetCachesAndPickerLocked();
 					g_cssLastPanelOccMask = 0xFFu;
 					g_cssLastPanelClosedMask = 0xFFu;
 					g_cssLastPanelHidePromptMask = 0xFFu;
@@ -848,7 +828,6 @@ namespace Smash4Online
 					g_roomSlotTransitionFrame = 0;
 					g_panelP1McForced = false;
 					g_lastCommittedPanel.fill({});
-					g_cssBoundLumenTexts.clear();
 					g_cssReadyBannerShown = false;
 				}
 			}
@@ -1110,6 +1089,7 @@ namespace Smash4Online
 			const State curState = MatchLifecyclePhaseToState(curPhase);
 			if (curPhase == MatchLifecyclePhase::LaunchingMatch)
 			{
+				CloseCssMiiSpecialsPickerIfOpen();
 				// Neutralize all live host inputs while MeleeScene loads (RestoreBaseSnapshot through
 				// MeleePause::State_Unpaused tick 12) BEFORE touching g_activeLocalSource so button presses
 				// or stick drift during stage load never leak host controller source transitions or inputs
@@ -1125,6 +1105,7 @@ namespace Smash4Online
 			        g_inMeleeScene.load(std::memory_order_acquire),
 			        g_inPracticeQueue.load(std::memory_order_acquire)))
 			{
+				CloseCssMiiSpecialsPickerIfOpen();
 				if (curPhase == MatchLifecyclePhase::ReturningToCss)
 					Rollback::ResetActiveMappedShoulderRouting();
 		Rollback::SetLastLocalMappedVpadHold(0u);
@@ -1138,6 +1119,7 @@ namespace Smash4Online
 			const uint64_t bootFrameNow = Rollback::GetBootSwapCount();
 			if (curPhase == MatchLifecyclePhase::InMatchActive)
 			{
+				CloseCssMiiSpecialsPickerIfOpen();
 				// Never hijack active local pad mid-match from a bumped secondary controller (P4).
 				const LocalOnlinePadBinding curB = LoadLocalOnlinePadBinding();
 				const bool matchesActive =
@@ -1239,6 +1221,7 @@ namespace Smash4Online
 			// START has been released (brief START taps never exit).
 			if (g_inPracticeQueue.load(std::memory_order_acquire))
 			{
+				CloseCssMiiSpecialsPickerIfOpen();
 				const uint32_t srcIdx = std::min<uint32_t>(static_cast<uint32_t>(src), 2u);
 				auto& st = g_srcInput[srcIdx];
 				const uint64_t frameNow = Rollback::GetBootSwapCount();
@@ -1295,6 +1278,7 @@ namespace Smash4Online
 			// intercept START/+ rising edge for the seeded random stage pool.
 			if (inStageStrike)
 			{
+				CloseCssMiiSpecialsPickerIfOpen();
 				LocalPadSource lockedSrc = static_cast<LocalPadSource>(g_sssLockedPadSource.load(std::memory_order_acquire));
 				uint32_t lockedGc = g_sssLockedGcPort.load(std::memory_order_acquire) & 7u;
 				uint32_t lockedKpad = std::min<uint32_t>(g_sssLockedKpadChannel.load(std::memory_order_acquire), 6u);
@@ -1410,7 +1394,10 @@ namespace Smash4Online
 			const CodePromptKind prompt = snap.prompt;
 
 			if (!onCss && prompt == CodePromptKind::None)
+			{
+				CloseCssMiiSpecialsPickerIfOpen();
 				return false;
+			}
 
 			// Per-source edge/repeat tracking so idle VPAD polling never swallows KPAD/GC rising edges!
 			const uint32_t srcIdx = std::min<uint32_t>(static_cast<uint32_t>(src), 2u);
@@ -1446,6 +1433,7 @@ namespace Smash4Online
 			// ---- PRIORITY 1: Controller-driven BrawlOnline Modals ----
 			if (prompt != CodePromptKind::None)
 			{
+				CloseCssMiiSpecialsPickerIfOpen();
 				if (newFrame)
 				{
 					{
@@ -1657,14 +1645,17 @@ namespace Smash4Online
 				return true;
 			}
 
-			if (st.lastFrameConsumedByModal)
+			if (ShouldDrainModalCloseReleaseFrame(st.lastFrameConsumedByModal, hold, release))
 			{
-				if (hold == 0u) st.lastFrameConsumedByModal = false;
-				else { zeroAll(); return true; }
+				zeroAll();
+				return true;
 			}
 
 			if (g_nativePopupOpen.load(std::memory_order_acquire))
+			{
+				CloseCssMiiSpecialsPickerIfOpen();
 				return false;
+			}
 			if (g_nativePopupDrainRelease.load(std::memory_order_acquire))
 			{
 				if (hold == 0u)
@@ -1676,11 +1667,15 @@ namespace Smash4Online
 				}
 			}
 			if (g_inNativeRuleFlow.load(std::memory_order_acquire))
+			{
+				CloseCssMiiSpecialsPickerIfOpen();
 				return false;
+			}
 
 			// ---- PRIORITY 2: Visible Room Bar & Slot Focus Mode on 4-Panel Room CSS ----
 			if (onCss && inRoom && barFocused)
 			{
+				CloseCssMiiSpecialsPickerIfOpen();
 				if (newFrame)
 				{
 					{
@@ -1788,7 +1783,8 @@ namespace Smash4Online
 
 			// ---- PRIORITY 3: D-Pad QuickChat on Online CSS ----
 			bool consumedQuickChat = false;
-			if (onCss && newFrame && BrawlOnlineCore::IsAvailable() && g_coreInited)
+			const bool miiPickerOpenBeforeQc = IsCssMiiSpecialsPickerOpen();
+			if (onCss && !miiPickerOpenBeforeQc && newFrame && BrawlOnlineCore::IsAvailable() && g_coreInited)
 			{
 				uint16_t gcDpad = 0u;
 				if (hold & kBtnLeft)  gcDpad |= 0x0001u;
@@ -1874,6 +1870,7 @@ namespace Smash4Online
 			// ---- PRIORITY 4: Locked / Searching State on Online CSS ----
 			if (onCss && locked)
 			{
+				CloseCssMiiSpecialsPickerIfOpen();
 				const bool inActiveTransition = ShouldSealLockedOnlineCssInput(
 					IsCssVisualRefreshSuppressedDuringTransition(),
 					snap.pendingBetweenGameTransition,
@@ -2177,7 +2174,10 @@ namespace Smash4Online
 			if (onCss && !locked)
 			{
 				if (HasActiveLocalCssSubWidget())
+				{
+					CloseCssMiiSpecialsPickerIfOpen();
 					return consumedQuickChat;
+				}
 				SeedInitialLocalPadSourceIfUnchosen();
 				const LocalOnlinePadBinding primaryBinding = LoadLocalOnlinePadBinding();
 				const auto primarySrc = primaryBinding.source;
@@ -2189,16 +2189,23 @@ namespace Smash4Online
 				uint32_t transF = 0;
 				bool hasOptTeams = false;
 				BrawlOnlineCore::RoomTeamsMode optTeams = BrawlOnlineCore::RoomTeamsMode::Ffa;
+				bool inTwosParty = false;
 				{
 					std::lock_guard lk(g_mtx);
 					cssF = g_cssUpdateFrame;
 					transF = g_roomSlotTransitionFrame;
 					hasOptTeams = g_roomOptHasTeams;
 					optTeams = g_roomOptTeamsMode;
+					inTwosParty = g_inTwosPartyMode;
 				}
 				BrawlOnlineCore::RoomSnapshot rm{};
 				if (inRoom)
 					rm = GetEffectiveRoomSnapshot();
+				const BrawlOnlineCore::RoomTeamsMode activeTeamsNow =
+					(inRoom && rm.inRoom && !hasOptTeams) ? rm.teamsMode
+					: (hasOptTeams ? optTeams : rm.teamsMode);
+				const bool hasTeamFlagTopLeft = CssHasTopLeftTeamFlag(
+					inRoom, activeTeamsNow, inTwosParty, snap.searchMode);
 				const int localSlot = ResolveLocalCssCursorIdx(inRoom, rm.localSlot);
 				const bool localSittingOut =
 					(inRoom && localSlot >= 0 && localSlot < static_cast<int>(rm.slots.size()) &&
@@ -2230,6 +2237,91 @@ namespace Smash4Online
 						release = 0u;
 						return true;
 					}
+				}
+
+				// ---- Native Card-Bound Mii Specials Picker & Top-Left [Wrench 2122] Badge ----
+				// Handled before Room/Solo CSS actions so while open, stick + D-Pad navigate the
+				// 4 rows and A/B/START close cleanly with zero leak into Ready-up, coin recall,
+				// or costume cycling; while closed, hovering [Wrench 2122] + A or pressing D-Pad
+				// pops the card-bound picker open immediately.
+				bool consumedMiiDpad = false;
+				if (!consumedQuickChat && localSlot >= 0 && localSlot < 8)
+				{
+					const uint32_t miiSlotBase = kVaCssSelectionBlock + static_cast<uint32_t>(localSlot) * kCssSlotStride;
+					const uint8_t miiSlotKind = ReadU8(miiSlotBase + 0x1Eu);
+					const uint8_t miiLocalFid = ReadU8(miiSlotBase + 0x18u + 0x02u);
+					const bool miiCoinPlaced = (miiSlotKind == 2u) && IsMiiUiFighter(miiLocalFid) && !IsLocalCoinHeldInHandForSlot(localSlot);
+					const bool canHandleMiiSpecials = CanProcessCssMiiSpecialsInput(
+						onCss,
+						snap.cssSceneVisible,
+						snap.bootCurtainActive,
+						snap.locked,
+						localSittingOut,
+						miiSlotKind,
+						miiCoinPlaced,
+						miiLocalFid,
+						prompt,
+						snap.quickChatOpen,
+						/*subWidgetOpen=*/false, // already early-returned at Priority 5 entry
+						Rollback::IsSessionRunning(),
+						Rollback::IsResimulating());
+					const bool wasPickerOpen = IsCssMiiSpecialsPickerOpen();
+					if (!canHandleMiiSpecials)
+					{
+						CloseCssMiiSpecialsPickerIfOpen();
+					}
+					else if (wasPickerOpen)
+					{
+						if (newFrame)
+						{
+							uint32_t pickerDirStep = dirStep;
+							uint32_t pickerEdgePress = edgePress;
+							{
+								std::lock_guard lk(g_mtx);
+								g_modalCrossSourceDeduper.Filter(srcIdx, frameNow, nowUs, pickerDirStep, pickerEdgePress);
+							}
+							const auto step = HandleCssMiiSpecialsControllerInput(
+								localSlot, miiLocalFid, miiCoinPlaced, true, false, pickerEdgePress, pickerDirStep);
+							if (step.armCloseReleaseDrain)
+								st.lastFrameConsumedByModal = true;
+						}
+						zeroAll();
+						return true;
+					}
+					else
+					{
+						const bool cursorOverBadge = IsLocalCssCursorOverMiiSpecialsBadge(
+							localSlot, inRoom, hasTeamFlagTopLeft);
+						if (newFrame)
+						{
+							uint32_t pickerEdgePress = 0u;
+							{
+								std::lock_guard lk(g_mtx);
+								pickerEdgePress = FilterCssMiiSpecialsClosedOpenTrigger(
+									g_modalCrossSourceDeduper, srcIdx, frameNow, nowUs,
+									cursorOverBadge, edgePress, dirStep);
+							}
+							const auto step = HandleCssMiiSpecialsControllerInput(
+								localSlot, miiLocalFid, miiCoinPlaced, true, cursorOverBadge, pickerEdgePress, 0u);
+							if (step.consumedInput)
+							{
+								zeroAll();
+								return true;
+							}
+						}
+						const uint32_t stripMask = ComputeCssMiiSpecialsClosedStripMask(cursorOverBadge);
+						if (((hold | trig | release) & stripMask) != 0u)
+						{
+							hold &= ~stripMask;
+							trig &= ~stripMask;
+							release &= ~stripMask;
+							consumedMiiDpad = true;
+						}
+					}
+				}
+				else
+				{
+					CloseCssMiiSpecialsPickerIfOpen();
 				}
 
 				bool consumedHoldZ = false;
@@ -2422,45 +2514,6 @@ namespace Smash4Online
 						{
 							std::lock_guard lk(g_mtx);
 							g_inPlaceLauncherHandoff.TickCssInput(Rollback::GetBootSwapCount(), (hold & kBtnB) != 0u);
-						}
-					}
-				}
-
-				bool consumedMiiDpad = false;
-				if (!consumedQuickChat && localSlot >= 0 && localSlot < 8)
-				{
-					const uint32_t miiSlotBase = kVaCssSelectionBlock + static_cast<uint32_t>(localSlot) * kCssSlotStride;
-					const uint8_t miiSlotKind = ReadU8(miiSlotBase + 0x1Eu);
-					const uint8_t miiLocalFid = ReadU8(miiSlotBase + 0x18u + 0x02u);
-					const bool miiCoinPlaced = (miiSlotKind == 2u) && IsMiiUiFighter(miiLocalFid) && !IsLocalCoinHeldInHandForSlot(localSlot);
-					const bool canHandleMiiDpad = CanProcessCssMiiSpecialsInput(
-						onCss,
-						snap.cssSceneVisible,
-						snap.bootCurtainActive,
-						snap.locked,
-						localSittingOut,
-						miiSlotKind,
-						miiCoinPlaced,
-						miiLocalFid,
-						prompt,
-						snap.quickChatOpen,
-						/*subWidgetOpen=*/false, // already early-returned at Priority 5 entry
-						Rollback::IsSessionRunning(),
-						Rollback::IsResimulating());
-					if (canHandleMiiDpad)
-					{
-						constexpr uint32_t kDpadMask = kBtnLeft | kBtnRight | kBtnUp | kBtnDown;
-						if (newFrame && ((edgePress & kDpadMask) != 0u))
-						{
-							if (HandleCssMiiSpecialsDpad(localSlot, miiLocalFid, miiCoinPlaced, snap.locked, edgePress))
-								consumedMiiDpad = true;
-						}
-						if (((hold | trig | release) & kDpadMask) != 0u)
-						{
-							hold &= ~kDpadMask;
-							trig &= ~kDpadMask;
-							release &= ~kDpadMask;
-							consumedMiiDpad = true;
 						}
 					}
 				}

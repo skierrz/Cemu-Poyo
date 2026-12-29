@@ -430,22 +430,12 @@ namespace Smash4Online::Detail
 	void PrepareAndEnterNativeRules()
 	{
 		RoomRulesConfig cfg{};
-		g_btn08Widget.store(0u, std::memory_order_release);
 		{
 			std::lock_guard lk(g_mtx);
 			cfg = g_roomRules;
 			g_onCssLive = false;
 			g_cssSceneThis = 0u;
-			g_btn08LastRepurposedWidget = 0u;
-			g_btn08LastRepurposedLine2.clear();
-			g_panelNothingCtrWidgets.fill(0u);
-			g_panelNothingCtrCount = 0u;
-			g_panelWinWidgets.fill(0u);
-			g_panelWinCount = 0u;
-			g_panelLastWins.fill(0xFFFFu);
-			g_panelNametagObj.fill(0u);
-			g_panelLumenDoc = 0u;
-			g_panelTexts.fill({});
+			ClearCssLumenWidgetCachesAndPickerLocked();
 		}
 		WriteRoomRulesToAppState(cfg);
 		g_inNativeRuleFlow.store(true, std::memory_order_release);
