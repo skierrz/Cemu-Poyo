@@ -68,8 +68,8 @@ namespace OnlinePlugin
 
 		// Replay capture
 		virtual void OnConfirmedReplayFrame(uint32_t frame, uint8_t activeSlotMask, uint8_t gcSlotMask,
-		                                    const Rollback::PadInput inputs[4],
-		                                    const GameCube::PadStatus gcInputs[4],
+		                                    const Rollback::PadInput inputs[8],
+		                                    const GameCube::PadStatus gcInputs[8],
 		                                    uint32_t checksum) = 0;
 
 		// Synthetic NNID/FPD (IOSU ACT/FPD)
@@ -184,8 +184,8 @@ namespace OnlinePlugin
 	void RequestReturnToCss();
 
 	void OnConfirmedReplayFrame(uint32_t frame, uint8_t activeSlotMask, uint8_t gcSlotMask,
-	                            const Rollback::PadInput inputs[4],
-	                            const GameCube::PadStatus gcInputs[4],
+	                            const Rollback::PadInput inputs[8],
+	                            const GameCube::PadStatus gcInputs[8],
 	                            uint32_t checksum);
 
 	uint32_t GetSyntheticPrincipalId();

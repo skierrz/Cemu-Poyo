@@ -242,17 +242,71 @@ namespace Rollback
 	// Queries the 1000 Hz online mapped-controller sampler's MappedHistory<512> at scheduled `due`.
 	bool TryGetMappedHostGcPadAt(GameCube::Clock::time_point due, GameCube::PadStatus& outPad) noexcept;
 
+	inline constexpr size_t kMaxReplaySlots = 8u;
+
 	struct ReplayPlaybackFrame
 	{
 		uint32_t frame = 0;
 		uint8_t portsMask = 0;
 		uint32_t checksum = 0;
-		std::array<PadInput, 4> inputs{};
-		std::array<GameCube::PadStatus, 4> gcInputs{};
+		std::array<PadInput, kMaxReplaySlots> inputs{};
+		std::array<GameCube::PadStatus, kMaxReplaySlots> gcInputs{};
 	};
-	void SetReplayPlayback(bool active, uint8_t portsMask, uint8_t gcSlotMask, std::vector<ReplayPlaybackFrame> frames);
+
+	struct ReplaySyncDigestPoint
+	{
+		int32_t frame = 0;
+		uint32_t gameplayCrc32 = 0;
+		uint64_t stateXxh64 = 0;
+	};
+
+	struct ReplayPlaybackOptions
+	{
+		std::string replayPath;
+		std::string modLabel;
+		uint8_t netplayMode = 0;
+		int32_t startFrame = 0;
+		int32_t endFrame = -1; // -1 = play to end of file
+		bool exitOnEnd = false;
+		bool isCliReplay = false;
+		std::vector<ReplaySyncDigestPoint> syncDigests;
+	};
+
+	struct ReplayPlaybackHudState
+	{
+		bool active = false;
+		bool isCliReplay = false;
+		bool paused = false;
+		bool seeking = false;
+		bool reachedEnd = false;
+		bool audioMuted = false;
+		bool exitRequested = false;
+		int32_t currentFrame = 0;
+		uint32_t totalFrames = 0;
+		int32_t startFrame = 0;
+		int32_t endFrame = -1;
+		float speed = 1.0f;
+		uint32_t driftCount = 0;
+		size_t keyframeCount = 0;
+		uint64_t keyframeBytes = 0;
+		std::string replayPath;
+		std::string modLabel;
+	};
+
+	void SetReplayPlayback(bool active, uint8_t portsMask, uint8_t gcSlotMask,
+	                       std::vector<ReplayPlaybackFrame> frames,
+	                       ReplayPlaybackOptions opts = {});
 	bool IsReplayPlaybackActive() noexcept;
 	void GetReplayPlaybackStats(bool& active, uint32_t& totalFrames, uint32_t& mismatches);
+	ReplayPlaybackHudState GetReplayPlaybackHudState();
+	void ReplayControlTogglePause();
+	void ReplayControlSetPaused(bool paused);
+	void ReplayControlStepForward(int32_t frames = 1);
+	void ReplayControlStepBackward(int32_t frames = 1);
+	void ReplayControlSetSpeed(float speed);
+	void ReplayControlSeekToFrame(int32_t targetFrame);
+	void ReplayControlSeekRelative(int32_t deltaFrames);
+	void ReplayControlRequestExit();
 	void FlushReplayRecording();
 	void ClearReplayRecording();
 

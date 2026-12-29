@@ -2889,7 +2889,7 @@ namespace Smash4Online
 	bool IsChatUserHidden(const std::string& uid);
 	void SetChatForceOpen(bool open);
 	void OnConfirmedReplayFrame(uint32_t frame, uint8_t activeSlotMask, uint8_t gcSlotMask,
-	                            const Rollback::PadInput inputs[4], const GameCube::PadStatus gcInputs[4],
+	                            const Rollback::PadInput inputs[8], const GameCube::PadStatus gcInputs[8],
 	                            uint32_t checksum);
 	bool StartReplayPlayback(const std::string& path, std::string& errOut);
 	void SetRoomBarFocus(bool focused, int idx = 0);

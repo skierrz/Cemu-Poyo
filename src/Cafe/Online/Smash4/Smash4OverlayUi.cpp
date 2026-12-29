@@ -1,4 +1,5 @@
 #include "Cafe/Online/Smash4/Smash4OverlayUi.h"
+#include "Cafe/Online/Smash4/Smash4ReplayOverlay.h"
 #include "Cafe/Online/Smash4/Smash4Theme.h"
 #include "Cafe/Online/ForGlory/ForGloryOnlineChatUi.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -2409,7 +2410,10 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 
 	ImGui::PopFont();
 
-	// 4. Muted dark transition curtain during launcher join-room.json CSS boot (above menus until CSS settles)
+	// 4. Compact BrawlOnline-restraint Replay Playback bar (active only during replay playback)
+	Smash4ReplayOverlay::Render(windowSize, fontSize);
+
+	// 5. Muted dark transition curtain during launcher join-room.json CSS boot (above menus until CSS settles)
 	RenderBootJoinCurtain(v, s4);
 }
 

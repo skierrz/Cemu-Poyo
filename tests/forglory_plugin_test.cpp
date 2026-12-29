@@ -233,7 +233,7 @@ namespace
 		std::string LookupGameplayChecksumTrace(int32_t) const override { return {}; }
 		void ReseedMatchPrngNow() override {}
 		void RequestReturnToCss() override {}
-		void OnConfirmedReplayFrame(uint32_t, uint8_t, uint8_t, const Rollback::PadInput[4], const GameCube::PadStatus[4], uint32_t) override {}
+		void OnConfirmedReplayFrame(uint32_t, uint8_t, uint8_t, const Rollback::PadInput[8], const GameCube::PadStatus[8], uint32_t) override {}
 		uint32_t GetSyntheticPrincipalId() const override { return 42u; }
 		std::string GetSyntheticAccountId() const override { return "test"; }
 		OnlinePlugin::LocalPadSource GetActiveLocalPadSource() const override { return OnlinePlugin::LocalPadSource::GameCube; }

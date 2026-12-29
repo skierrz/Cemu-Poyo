@@ -515,7 +515,7 @@ namespace BrawlOnlineCore
 	{
 		uint32_t frame = 0;
 		uint8_t portsMask = 0;
-		std::array<std::array<uint8_t, 64>, 4> padSlots{};
+		std::array<std::array<uint8_t, 64>, 8> padSlots{};
 		uint32_t checksum = 0;
 	};
 

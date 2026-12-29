@@ -1018,6 +1018,44 @@ void LatteRenderTarget_copyToBackbuffer(LatteTextureView* textureView, bool isPa
 	g_renderer->HandleOverlayScreenshotRequest(isPadView);
 }
 
+namespace
+{
+	struct LastTvScanbufferDesc
+	{
+		bool valid = false;
+		MPTR colorBufferPtr = MPTR_NULL;
+		uint32 colorBufferWidth = 0;
+		uint32 colorBufferHeight = 0;
+		uint32 colorBufferFormat = 0;
+		uint32 colorBufferPitch = 0;
+		Latte::E_HWTILEMODE colorBufferTilemode = Latte::E_HWTILEMODE::TM_LINEAR_GENERAL;
+		uint32 colorBufferSwizzle = 0;
+	};
+	LastTvScanbufferDesc s_lastTvScanbuffer{};
+} // namespace
+
+void LatteRenderTarget_RePresentLastTvFrame()
+{
+	if (!s_lastTvScanbuffer.valid || !g_renderer)
+		return;
+	LatteTextureView* texView = LatteTC_GetTextureSliceViewOrTryCreate(
+		s_lastTvScanbuffer.colorBufferPtr,
+		MPTR_NULL,
+		(Latte::E_GX2SURFFMT)s_lastTvScanbuffer.colorBufferFormat,
+		s_lastTvScanbuffer.colorBufferTilemode,
+		s_lastTvScanbuffer.colorBufferWidth,
+		s_lastTvScanbuffer.colorBufferHeight,
+		1,
+		s_lastTvScanbuffer.colorBufferPitch,
+		s_lastTvScanbuffer.colorBufferSwizzle,
+		0,
+		0,
+		false);
+	if (!texView)
+		return;
+	LatteRenderTarget_copyToBackbuffer(texView, false);
+}
+
 void LatteRenderTarget_itHLECopyColorBufferToScanBuffer(MPTR colorBufferPtr, uint32 colorBufferWidth, uint32 colorBufferHeight, uint32 colorBufferSliceIndex, uint32 colorBufferFormat, uint32 colorBufferPitch, Latte::E_HWTILEMODE colorBufferTilemode, uint32 colorBufferSwizzle, uint32 renderTarget)
 {
 	cemu_assert_debug(colorBufferSliceIndex == 0); // todo - support for non-zero slice
@@ -1056,7 +1094,17 @@ void LatteRenderTarget_itHLECopyColorBufferToScanBuffer(MPTR colorBufferPtr, uin
 	if ((renderTarget & RENDER_TARGET_DRC) && g_renderer->IsPadWindowActive())
 		LatteRenderTarget_copyToBackbuffer(texView, true);
 	if (((renderTarget & RENDER_TARGET_TV) && !showDRC) || ((renderTarget & RENDER_TARGET_DRC) && showDRC))
+	{
+		s_lastTvScanbuffer.valid = true;
+		s_lastTvScanbuffer.colorBufferPtr = colorBufferPtr;
+		s_lastTvScanbuffer.colorBufferWidth = colorBufferWidth;
+		s_lastTvScanbuffer.colorBufferHeight = colorBufferHeight;
+		s_lastTvScanbuffer.colorBufferFormat = colorBufferFormat;
+		s_lastTvScanbuffer.colorBufferPitch = colorBufferPitch;
+		s_lastTvScanbuffer.colorBufferTilemode = colorBufferTilemode;
+		s_lastTvScanbuffer.colorBufferSwizzle = colorBufferSwizzle;
 		LatteRenderTarget_copyToBackbuffer(texView, false);
+	}
 }
 
 

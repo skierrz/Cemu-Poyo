@@ -15,4 +15,8 @@ void LatteAsyncCommands_waitUntilAllProcessed();
 // Returns true if completed on the Latte thread, false if Latte is inactive or timed out.
 bool LatteAsyncCommands_invalidateGpuCachesSync(uint32_t timeoutMs = 2000u);
 
+// Requests a non-blocking re-present of the last TV frame + ImGui overlay on the Latte GPU thread
+// when PPC execution is paused or slow-stepping (e.g. replay pause / 0.25x-0.5x playback).
+void LatteAsyncCommands_requestOverlayRepaint() noexcept;
+
 void LatteAsyncCommands_checkAndExecute();

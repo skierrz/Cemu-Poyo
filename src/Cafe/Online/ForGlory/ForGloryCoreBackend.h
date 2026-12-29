@@ -317,10 +317,13 @@ namespace ForGloryOnline::CoreBackend
 	void SpectatePumpOnce(uint64_t nowUs = 0ull);
 	smash4_online::SpectateUploaderStats GetSpectateUploaderStats();
 
+	void SetReplayDirOverride(const std::filesystem::path& dir);
+	void SetReplayRecordingEnabledOverride(std::optional<bool> enabled);
 	bool ReplayBeginGame(const BrawlOnlineCore::ReplaySessionMeta& meta);
 	void ReplayRecordFrame(const BrawlOnlineCore::ReplayFrameRecord& rec);
 	void ReplayEndGame(const std::string& endgJson, uint32_t lastFrame);
 	bool ReplayLoadForPlayback(const std::string& path, BrawlOnlineCore::LoadedReplay& out, std::string& errOut);
+	bool ReplayLoadParsed(const std::string& path, smash4_online::ParsedSm4Rep& out, std::string& errOut);
 	void ReplayGetStats(bool& recording, std::string& lastPath, uint32_t& framesRecorded, uint32_t& spectateChunks);
 
 	// ---- Zero-in-match-cost 1-shot post-match telemetry (POST /v1/matches/telemetry) ----

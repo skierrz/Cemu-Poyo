@@ -1,6 +1,20 @@
+#include "Cafe/Online/Smash4/Smash4Replay.h"
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
+#include "Cafe/OS/libs/TCL/TCL.h"
+#include "config/LaunchSettings.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "smash4_online/mii_sync.h"
@@ -109,98 +123,83 @@ namespace Smash4Online
 				out[i] = static_cast<uint8_t>((nib(hex[i * 2]) << 4) | nib(hex[i * 2 + 1]));
 		}
 
-	} // namespace
-
-	namespace Detail
-	{
-		std::string SerializeMatchSetupJson(const MatchSetup& s, uint8_t gcMask)
+		uint32_t MapSmash4HpadToVpad(uint16_t hpad) noexcept
 		{
-			picojson::object o;
-			o["stageId"] = picojson::value(static_cast<double>(s.stageId));
-			o["stageForm"] = picojson::value(static_cast<double>(s.stageForm));
-			o["stockCount"] = picojson::value(static_cast<double>(s.stockCount));
-			o["timeMinutes"] = picojson::value(static_cast<double>(s.timeMinutes));
-			o["teamBattle"] = picojson::value(s.teamBattle);
-			o["teamAttack"] = picojson::value(s.teamAttack);
-			o["allowCustomMiiSize"] = picojson::value(s.allowCustomMiiSize);
-			o["customSpecialsEnabled"] = picojson::value(s.customSpecialsEnabled);
-			o["gcSlotMask"] = picojson::value(static_cast<double>(gcMask));
-			o["matchSeed"] = picojson::value(std::to_string(s.matchSeed));
-#if defined(ENABLE_4GLORY_PLUGIN)
-			if (IsForGloryMode())
-			{
-				const auto manifest = ForGloryOnline::CoreBackend::GetActiveManifestSha256();
-				o["manifestSha256"] = picojson::value(BytesToHex(manifest.data(), manifest.size()));
-			}
-#endif
-			picojson::array parr;
-			for (int i = 0; i < 4; ++i)
-			{
-				const auto& p = s.players[i];
-				picojson::object po;
-				po["slot"] = picojson::value(static_cast<double>(i));
-				po["active"] = picojson::value(p.active);
-				po["isCpu"] = picojson::value(p.isCpu);
-				po["fighterId"] = picojson::value(static_cast<double>(p.fighterId));
-				po["costumeId"] = picojson::value(static_cast<double>(p.costumeId));
-				po["teamId"] = picojson::value(static_cast<double>(p.teamId));
-				po["cpuLevel"] = picojson::value(static_cast<double>(p.cpuLevel));
-				po["padSlot"] = picojson::value(static_cast<double>(p.padSlot));
-				po["nametag"] = picojson::value(p.nametag);
-				if (!p.displayName.empty())
-					po["displayName"] = picojson::value(p.displayName);
-				if (!p.connectCode.empty())
-					po["connectCode"] = picojson::value(p.connectCode);
-				po["hasKeyConfig"] = picojson::value(p.hasKeyConfig);
-				if (p.hasKeyConfig)
-					po["keyConfig"] = picojson::value(BytesToHex(p.keyConfig.data(), p.keyConfig.size()));
-				if (p.active && p.fighterId >= 1u && p.fighterId <= 3u)
-				{
-#if defined(ENABLE_4GLORY_PLUGIN)
-					smash4_online::CustomMiiSyncRecord rec{};
-					const uint8_t cls = static_cast<uint8_t>(p.fighterId - 1u);
-					if (p.hasMii)
-					{
-						rec.mii_class = cls;
-						rec.voice = p.miiVoice;
-						rec.hat_id = p.miiHatId;
-						rec.outfit_id = p.miiOutfitId;
-						rec.fav_color = p.miiFavColor;
-						rec.flags = p.miiCustomSize ? smash4_online::kMiiSyncFlagCustomSize : 0u;
-						rec.ffl_store_data = p.miiStoreData;
-						if (!smash4_online::scrub_custom_mii_sync_record_name(rec) ||
-						    !smash4_online::sanitize_custom_mii_sync_record(rec, s.allowCustomMiiSize))
-							(void)smash4_online::build_default_custom_mii_sync_record(cls, rec);
-					}
-					else
-					{
-						(void)smash4_online::build_default_custom_mii_sync_record(cls, rec);
-					}
-					picojson::object mo;
-					mo["miiClass"] = picojson::value(static_cast<double>(rec.mii_class));
-					mo["voice"] = picojson::value(static_cast<double>(rec.voice));
-					mo["hatId"] = picojson::value(static_cast<double>(rec.hat_id));
-					mo["outfitId"] = picojson::value(static_cast<double>(rec.outfit_id));
-					mo["favColor"] = picojson::value(static_cast<double>(rec.fav_color));
-					mo["customSize"] = picojson::value(rec.has_custom_size());
-					picojson::array spArr;
-					for (uint8_t sp : p.customSpecials)
-						spArr.emplace_back(static_cast<double>(sp <= 2u ? sp : 0u));
-					mo["specials"] = picojson::value(std::move(spArr));
-					mo["storeDataHex"] = picojson::value(
-						smash4_online::bytes_to_lower_hex(rec.ffl_store_data.data(), rec.ffl_store_data.size()));
-					po["mii"] = picojson::value(std::move(mo));
-#endif
-				}
-				parr.emplace_back(po);
-			}
-			o["players"] = picojson::value(parr);
-			return picojson::value(o).serialize();
+			return Rollback::MapGcButtonsToVpadDefault(hpad);
 		}
-	} // namespace Detail
 
-	namespace
-	{
+		std::filesystem::path ResolvePlaybackStatusFilePath()
+		{
+			if (const char* p = std::getenv("FORGLORY_PLAYBACK_STATUS_FILE"); p && p[0])
+				return std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(p), std::strlen(p)));
+			if (const char* p = std::getenv("SM4SHNET_PLAYBACK_STATUS_FILE"); p && p[0])
+				return std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(p), std::strlen(p)));
+			if (auto onlineDir = LaunchSettings::GetBrawlOnlineDir(); onlineDir.has_value() && !onlineDir->empty())
+				return *onlineDir / "playback-status.json";
+			return {};
+		}
+
+		void WritePlaybackStatusJsonAtomic(const std::string& state,
+		                                   const std::string& replayPath,
+		                                   int32_t frame,
+		                                   uint32_t totalFrames,
+		                                   bool paused,
+		                                   float speed,
+		                                   uint32_t mismatches,
+		                                   const std::string& errorMsg = {})
+		{
+			const auto statusPath = ResolvePlaybackStatusFilePath();
+			if (statusPath.empty())
+				return;
+			picojson::object o;
+			o["state"] = picojson::value(state);
+			if (!replayPath.empty())
+				o["replay"] = picojson::value(replayPath);
+			o["frame"] = picojson::value(static_cast<double>(std::max<int32_t>(0, frame)));
+			o["totalFrames"] = picojson::value(static_cast<double>(totalFrames));
+			o["paused"] = picojson::value(paused);
+			o["speed"] = picojson::value(static_cast<double>(speed));
+			o["mismatches"] = picojson::value(static_cast<double>(mismatches));
+			if (!errorMsg.empty())
+				o["error"] = picojson::value(errorMsg);
+			const std::string body = picojson::value(o).serialize();
+
+			std::error_code ec;
+			if (statusPath.has_parent_path())
+				std::filesystem::create_directories(statusPath.parent_path(), ec);
+			auto tmpPath = statusPath;
+			tmpPath += ".tmp";
+			{
+				std::ofstream out(tmpPath, std::ios::out | std::ios::binary | std::ios::trunc);
+				if (!out.is_open())
+					return;
+				out.write(body.data(), static_cast<std::streamsize>(body.size()));
+				out.flush();
+				if (!out.good())
+					return;
+			}
+			std::filesystem::rename(tmpPath, statusPath, ec);
+			if (ec)
+			{
+				std::error_code rmEc;
+				std::filesystem::remove(statusPath, rmEc);
+				ec.clear();
+				std::filesystem::rename(tmpPath, statusPath, ec);
+				if (ec)
+					std::filesystem::remove(tmpPath, rmEc);
+			}
+		}
+
+		// Cohesive CLI `--replay` auto-boot & status writer state.
+		struct CliReplayLifecycleState
+		{
+			std::atomic<bool> launched{ false };
+			std::atomic<bool> cssTransitionSent{ false };
+			std::string lastStatusState;
+			uint64_t lastStatusWriteMs = 0u;
+		};
+		CliReplayLifecycleState s_cliReplay{};
+
 		bool DeserializeMatchSetupJson(const std::string& json, MatchSetup& out, uint8_t& gcMaskOut)
 		{
 			picojson::value v;
@@ -262,15 +261,16 @@ namespace Smash4Online
 						return (pit != po.end() && pit->second.is<bool>()) ? pit->second.get<bool>() : d;
 					};
 					const int slot = safeInt(pnum("slot", -1.0), -1, 7, -1);
-					if (slot < 0 || slot >= 4) continue;
+					if (slot < 0 || slot >= 8) continue;
 					auto& p = out.players[slot];
 					p.active = pbl("active", false);
 					p.isCpu = pbl("isCpu", false);
 					p.fighterId = static_cast<uint8_t>(safeInt(pnum("fighterId", 255.0), 0, 255, 255));
 					p.costumeId = static_cast<uint8_t>(safeInt(pnum("costumeId", 0.0), 0, 255, 0));
 					p.teamId = static_cast<uint8_t>(safeInt(pnum("teamId", 0.0), 0, 3, 0));
+					p.handicapIdx = static_cast<uint8_t>(safeInt(pnum("handicapIdx", 0.0), 0, 30, 0));
 					p.cpuLevel = static_cast<uint8_t>(safeInt(pnum("cpuLevel", 0.0), 0, 9, 0));
-					p.padSlot = static_cast<int8_t>(safeInt(pnum("padSlot", -1.0), -1, 15, -1));
+					p.padSlot = static_cast<int8_t>(safeInt(pnum("padSlot", -1.0), -1, 16, -1));
 					if (auto pit = po.find("nametag"); pit != po.end() && pit->second.is<std::string>())
 					{
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -368,8 +368,305 @@ namespace Smash4Online
 		}
 	} // namespace
 
+	namespace Detail
+	{
+		std::string SerializeMatchSetupJson(const MatchSetup& s, uint8_t gcMask)
+		{
+			picojson::object o;
+			o["stageId"] = picojson::value(static_cast<double>(s.stageId));
+			o["stageForm"] = picojson::value(static_cast<double>(s.stageForm));
+			o["stockCount"] = picojson::value(static_cast<double>(s.stockCount));
+			o["timeMinutes"] = picojson::value(static_cast<double>(s.timeMinutes));
+			o["teamBattle"] = picojson::value(s.teamBattle);
+			o["teamAttack"] = picojson::value(s.teamAttack);
+			o["rankedMode"] = picojson::value(s.rankedMode);
+			o["allowCustomMiiSize"] = picojson::value(s.allowCustomMiiSize);
+			o["customSpecialsEnabled"] = picojson::value(s.customSpecialsEnabled);
+			o["gcSlotMask"] = picojson::value(static_cast<double>(gcMask));
+			o["matchSeed"] = picojson::value(std::to_string(s.matchSeed));
+			uint16_t maxHandicapPct = 0u;
+			for (int i = 0; i < 8; ++i)
+			{
+				if (s.players[i].active && s.players[i].handicapIdx > 0u)
+					maxHandicapPct = std::max<uint16_t>(maxHandicapPct, static_cast<uint16_t>(s.players[i].handicapIdx * 10u));
+			}
+			o["handicapPct"] = picojson::value(static_cast<double>(maxHandicapPct));
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (IsForGloryMode())
+			{
+				const auto manifest = ForGloryOnline::CoreBackend::GetActiveManifestSha256();
+				o["manifestSha256"] = picojson::value(BytesToHex(manifest.data(), manifest.size()));
+			}
+#endif
+			picojson::array parr;
+			for (int i = 0; i < 8; ++i)
+			{
+				const auto& p = s.players[i];
+				if (i >= 4 && !p.active)
+					continue;
+				picojson::object po;
+				po["slot"] = picojson::value(static_cast<double>(i));
+				po["active"] = picojson::value(p.active);
+				po["isCpu"] = picojson::value(p.isCpu);
+				po["fighterId"] = picojson::value(static_cast<double>(p.fighterId));
+				po["costumeId"] = picojson::value(static_cast<double>(p.costumeId));
+				po["teamId"] = picojson::value(static_cast<double>(p.teamId));
+				po["handicapIdx"] = picojson::value(static_cast<double>(p.handicapIdx));
+				po["cpuLevel"] = picojson::value(static_cast<double>(p.cpuLevel));
+				po["padSlot"] = picojson::value(static_cast<double>(p.padSlot));
+				po["nametag"] = picojson::value(p.nametag);
+				if (!p.displayName.empty())
+					po["displayName"] = picojson::value(p.displayName);
+				if (!p.connectCode.empty())
+					po["connectCode"] = picojson::value(p.connectCode);
+				po["hasKeyConfig"] = picojson::value(p.hasKeyConfig);
+				if (p.hasKeyConfig)
+					po["keyConfig"] = picojson::value(BytesToHex(p.keyConfig.data(), p.keyConfig.size()));
+				if (p.active && p.fighterId >= 1u && p.fighterId <= 3u)
+				{
+#if defined(ENABLE_4GLORY_PLUGIN)
+					smash4_online::CustomMiiSyncRecord rec{};
+					const uint8_t cls = static_cast<uint8_t>(p.fighterId - 1u);
+					if (p.hasMii)
+					{
+						rec.mii_class = cls;
+						rec.voice = p.miiVoice;
+						rec.hat_id = p.miiHatId;
+						rec.outfit_id = p.miiOutfitId;
+						rec.fav_color = p.miiFavColor;
+						rec.flags = p.miiCustomSize ? smash4_online::kMiiSyncFlagCustomSize : 0u;
+						rec.ffl_store_data = p.miiStoreData;
+						if (!smash4_online::scrub_custom_mii_sync_record_name(rec) ||
+						    !smash4_online::sanitize_custom_mii_sync_record(rec, s.allowCustomMiiSize))
+							(void)smash4_online::build_default_custom_mii_sync_record(cls, rec);
+					}
+					else
+					{
+						(void)smash4_online::build_default_custom_mii_sync_record(cls, rec);
+					}
+					picojson::object mo;
+					mo["miiClass"] = picojson::value(static_cast<double>(rec.mii_class));
+					mo["voice"] = picojson::value(static_cast<double>(rec.voice));
+					mo["hatId"] = picojson::value(static_cast<double>(rec.hat_id));
+					mo["outfitId"] = picojson::value(static_cast<double>(rec.outfit_id));
+					mo["favColor"] = picojson::value(static_cast<double>(rec.fav_color));
+					mo["customSize"] = picojson::value(rec.has_custom_size());
+					picojson::array spArr;
+					for (uint8_t sp : p.customSpecials)
+						spArr.emplace_back(static_cast<double>(sp <= 2u ? sp : 0u));
+					mo["specials"] = picojson::value(std::move(spArr));
+					mo["storeDataHex"] = picojson::value(
+						smash4_online::bytes_to_lower_hex(rec.ffl_store_data.data(), rec.ffl_store_data.size()));
+					po["mii"] = picojson::value(std::move(mo));
+#endif
+				}
+				parr.emplace_back(po);
+			}
+			o["players"] = picojson::value(parr);
+			return picojson::value(o).serialize();
+		}
+	} // namespace Detail
+
+	bool IsCliReplayModeEnabled() noexcept
+	{
+		const auto rf = LaunchSettings::GetReplayFile();
+		return rf.has_value() && !rf->empty();
+	}
+
+	BrawlOnlineCore::ReplaySessionMeta BuildReplaySessionMetaLocked(const std::string& matchId,
+	                                                                uint32_t gameNumber,
+	                                                                uint8_t gcSlotMask,
+	                                                                bool listed)
+	{
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (auto rdir = LaunchSettings::GetReplayDir(); rdir.has_value() && !rdir->empty())
+			ForGloryOnline::CoreBackend::SetReplayDirOverride(*rdir);
+		ForGloryOnline::CoreBackend::SetReplayRecordingEnabledOverride(LaunchSettings::IsReplayRecordingEnabled());
+#endif
+		const MatchSetup& curSetup = g_activeSetup;
+		std::string modeName = "unranked";
+		if (curSetup.rankedMode)
+			modeName = "ranked";
+		else if (g_inRoomSessionMode)
+			modeName = "room";
+		else if (g_hasActiveHandover)
+		{
+			switch (g_activeHandover.mode)
+			{
+			case BrawlOnlineCore::SearchMode::Ranked: modeName = "ranked"; break;
+			case BrawlOnlineCore::SearchMode::Unranked: modeName = curSetup.teamBattle ? "for_glory_team" : "unranked"; break;
+			case BrawlOnlineCore::SearchMode::Direct: modeName = "direct"; break;
+			case BrawlOnlineCore::SearchMode::Twos: modeName = "for_glory_team"; break;
+			default: modeName = "unranked"; break;
+			}
+		}
+		else if (!curSetup.startNetSession)
+		{
+			modeName = "offline";
+		}
+
+		uint16_t handicapPct = 0u;
+		for (int s = 0; s < 8; ++s)
+		{
+			if (curSetup.players[s].active && curSetup.players[s].handicapIdx > 0u)
+				handicapPct = std::max<uint16_t>(handicapPct, static_cast<uint16_t>(curSetup.players[s].handicapIdx * 10u));
+		}
+		if (g_inRoomSessionMode && g_roomRules.handicap && g_roomRules.handicapMaxPercent > handicapPct)
+			handicapPct = std::min<uint16_t>(g_roomRules.handicapMaxPercent, 300u);
+
+		const int localSlot = g_hasActiveHandover ? std::clamp(g_activeHandover.localSlot, 0, 7) : 0;
+		const auto netHud = Rollback::GetNetHudMetrics();
+
+		picojson::object info;
+		info["matchId"] = picojson::value(matchId);
+		info["game"] = picojson::value(static_cast<double>(gameNumber));
+		info["mode"] = picojson::value(modeName);
+		info["inRoom"] = picojson::value(g_inRoomSessionMode);
+		info["ranked"] = picojson::value(curSetup.rankedMode);
+		info["stageId"] = picojson::value(static_cast<double>(curSetup.stageId));
+		info["stockCount"] = picojson::value(static_cast<double>(curSetup.stockCount));
+		info["timeMinutes"] = picojson::value(static_cast<double>(curSetup.timeMinutes));
+		info["handicapPct"] = picojson::value(static_cast<double>(handicapPct));
+		info["localSlot"] = picojson::value(static_cast<double>(localSlot));
+		info["localDelay"] = picojson::value(static_cast<double>(std::clamp(netHud.inputDelay, 0, 8)));
+		info["isRelay"] = picojson::value(netHud.route == "relay");
+		if (!g_roomRules.rulesetCode.empty())
+			info["rulesetCode"] = picojson::value(g_roomRules.rulesetCode);
+
+		BrawlOnlineCore::ReplaySessionMeta rmeta{};
+		rmeta.matchId = matchId;
+		rmeta.gameNumber = gameNumber;
+		rmeta.infoJson = picojson::value(info).serialize();
+		rmeta.setupJson = SerializeMatchSetupJson(curSetup, gcSlotMask);
+		rmeta.listed = listed;
+		return rmeta;
+	}
+
+	std::string BuildReplayEndGameJsonLocked(uint32_t lastFrame,
+	                                         bool aborted,
+	                                         bool peerDisconnected,
+	                                         int32_t desyncFrame)
+	{
+		picojson::object endObj;
+		endObj["aborted"] = picojson::value(aborted);
+		endObj["lastFrame"] = picojson::value(static_cast<double>(lastFrame));
+
+		const bool desynced = g_desyncDetectedInGame;
+		endObj["desynced"] = picojson::value(desynced);
+		endObj["peerDisconnected"] = picojson::value(peerDisconnected);
+		if (desynced && desyncFrame >= 0)
+			endObj["desyncFrame"] = picojson::value(static_cast<double>(desyncFrame));
+		else
+			endObj["desyncFrame"] = picojson::value(-1.0);
+
+		const bool hasValidResult = g_lastMatchResult.valid &&
+			(g_lastMatchResult.gameNumber == g_activeGameNumber || g_activeGameNumber == 0u);
+		int winnerSlot = -1;
+		if (hasValidResult && g_lastMatchResult.winnerSlot < 8u && g_lastMatchResult.numWinners > 0u)
+			winnerSlot = static_cast<int>(g_lastMatchResult.winnerSlot);
+		endObj["winnerSlot"] = picojson::value(static_cast<double>(winnerSlot));
+
+		int disconnectSlot = -1;
+		if (peerDisconnected && g_hasActiveHandover)
+		{
+			for (const auto& mp : g_activeHandover.players)
+			{
+				if (!mp.isLocal && mp.slot >= 0 && mp.slot < 8)
+				{
+					disconnectSlot = mp.slot;
+					break;
+				}
+			}
+		}
+		endObj["disconnectSlot"] = picojson::value(static_cast<double>(disconnectSlot));
+
+		// Map end method cleanly into ReplayEndMethod (1=Game, 2=Time, 3=NoContest, 4=Disconnect, 5=Desync, 6=Draw).
+		int endMethod = 0;
+		if (desynced)
+			endMethod = 5;
+		else if (peerDisconnected && !hasValidResult)
+			endMethod = 4;
+		else if (aborted || (hasValidResult && g_lastMatchResult.endReason == 9u))
+			endMethod = 3;
+		else if (hasValidResult)
+		{
+			if (g_lastMatchResult.endReason == 7u || winnerSlot < 0)
+				endMethod = 6; // Draw
+			else
+			{
+				// Check if time expired (all active slots still have stocks > 0 -> TIME!, else GAME!).
+				bool allActiveAlive = true;
+				int activeCount = 0;
+				for (int s = 0; s < 8; ++s)
+				{
+					if (!g_activeSetup.players[s].active)
+						continue;
+					++activeCount;
+					if (g_lastMatchResult.players[s].stocks == 0u)
+						allActiveAlive = false;
+				}
+				endMethod = (activeCount >= 2 && allActiveAlive) ? 2 : 1;
+			}
+		}
+		endObj["endMethod"] = picojson::value(static_cast<double>(endMethod));
+
+		picojson::array stocksArr;
+		picojson::array dmgArr;
+		const bool inMelee = g_inMeleeScene.load(std::memory_order_acquire);
+		for (int s = 0; s < 8; ++s)
+		{
+			int stVal = 255;
+			int dmgVal = 65535;
+			if (g_activeSetup.players[s].active)
+			{
+				if (hasValidResult)
+				{
+					stVal = static_cast<int>(std::min<uint16_t>(g_lastMatchResult.players[s].stocks, 99u));
+					if (g_lastMatchResult.players[s].damagePercent <= 999u)
+						dmgVal = static_cast<int>(g_lastMatchResult.players[s].damagePercent);
+				}
+				if (stVal == 255 && inMelee)
+				{
+					const uint32_t portBase = wiiunet::smash4::kMatchResultPortsBase +
+						static_cast<uint32_t>(s) * wiiunet::smash4::kMatchResultPortStride;
+					if (memory_isAddressRangeAccessible(portBase + wiiunet::smash4::kMatchResultStocksOff, 1u))
+					{
+						const uint8_t liveSt = ReadU8(portBase + wiiunet::smash4::kMatchResultStocksOff);
+						if (liveSt <= 99u)
+							stVal = static_cast<int>(liveSt);
+					}
+				}
+				if (dmgVal == 65535 && inMelee &&
+				    memory_isAddressRangeAccessible(wiiunet::smash4::kFighterManagerPtrAddr, 4u))
+				{
+					const uint32_t fmPtr = ReadBE32(wiiunet::smash4::kFighterManagerPtrAddr);
+					const uint32_t entryOff = wiiunet::smash4::kFmEntriesOff + static_cast<uint32_t>(s) * 4u;
+					if (wiiunet::smash4::valid_mem2_ptr(fmPtr) &&
+					    memory_isAddressRangeAccessible(fmPtr + entryOff, 4u))
+					{
+						const uint32_t entryPtr = ReadBE32(fmPtr + entryOff);
+						if (wiiunet::smash4::valid_mem2_ptr(entryPtr) &&
+						    memory_isAddressRangeAccessible(entryPtr + wiiunet::smash4::kEntryDamageOff, 4u))
+						{
+							const uint32_t dmgBits = ReadBE32(entryPtr + wiiunet::smash4::kEntryDamageOff);
+							float dmg = 0.0f;
+							std::memcpy(&dmg, &dmgBits, sizeof(dmg));
+							if (std::isfinite(dmg) && dmg >= 0.0f && dmg <= 999.9f)
+								dmgVal = std::clamp<int>(static_cast<int>(std::lround(dmg)), 0, 999);
+						}
+					}
+				}
+			}
+			stocksArr.emplace_back(static_cast<double>(stVal));
+			dmgArr.emplace_back(static_cast<double>(dmgVal));
+		}
+		endObj["stocksRemaining"] = picojson::value(std::move(stocksArr));
+		endObj["damagePercent"] = picojson::value(std::move(dmgArr));
+		return picojson::value(endObj).serialize();
+	}
+
 	void OnConfirmedReplayFrame(uint32_t frame, uint8_t activeSlotMask, uint8_t gcSlotMask,
-	                            const Rollback::PadInput inputs[4], const GameCube::PadStatus gcInputs[4],
+	                            const Rollback::PadInput inputs[8], const GameCube::PadStatus gcInputs[8],
 	                            uint32_t checksum)
 	{
 		if (!BrawlOnlineCore::IsAvailable() || !g_coreInited)
@@ -378,7 +675,7 @@ namespace Smash4Online
 		rec.frame = frame;
 		rec.portsMask = activeSlotMask;
 		rec.checksum = checksum;
-		for (int s = 0; s < 4; ++s)
+		for (int s = 0; s < 8; ++s)
 		{
 			if (activeSlotMask & (1u << s))
 				PackPadSlot(rec.padSlots[s].data(), (gcSlotMask & (1u << s)) != 0u, inputs[s], gcInputs[s]);
@@ -386,49 +683,392 @@ namespace Smash4Online
 		BrawlOnlineCore::ReplayRecordFrame(rec);
 	}
 
+	namespace
+	{
+		bool LaunchReplayInternal(const std::string& path,
+		                          bool isCliReplay,
+		                          int32_t startFrame,
+		                          int32_t endFrame,
+		                          bool exitOnEnd,
+		                          std::string& errOut)
+		{
+			if (!g_eligible.load(std::memory_order_acquire) || !Rollback::HasBaseSnapshot())
+			{
+				errOut = "BaseSnapshot not ready for replay playback";
+				return false;
+			}
+
+			MatchSetup setup{};
+			uint8_t portsMask = 0u;
+			uint8_t gcMask = 0u;
+			std::vector<Rollback::ReplayPlaybackFrame> playFrames;
+			Rollback::ReplayPlaybackOptions opts{};
+			opts.replayPath = path;
+			opts.startFrame = std::max<int32_t>(0, startFrame);
+			opts.endFrame = endFrame;
+			opts.exitOnEnd = exitOnEnd;
+			opts.isCliReplay = isCliReplay;
+
+#if defined(ENABLE_4GLORY_PLUGIN)
+			smash4_online::ParsedSm4Rep parsed{};
+			if (ForGloryOnline::CoreBackend::ReplayLoadParsed(path, parsed, errOut))
+			{
+				if (parsed.frames.empty())
+				{
+					errOut = "Replay contains zero frames";
+					return false;
+				}
+				const uint8_t numPlayers = std::clamp<uint8_t>(
+					parsed.meta.num_players, 1u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
+				portsMask = (parsed.meta.has_match_setup && parsed.meta.match_setup.active_player_mask != 0u)
+					? parsed.meta.match_setup.active_player_mask
+					: static_cast<uint8_t>((1u << numPlayers) - 1u);
+
+				if (parsed.meta.has_match_setup)
+				{
+					for (const auto& mp : parsed.meta.match_setup.players)
+					{
+						if (mp.slot < 8u && mp.pad_type == smash4_online::PadType::kGcc)
+							gcMask |= static_cast<uint8_t>(1u << mp.slot);
+					}
+				}
+				else
+				{
+					gcMask = portsMask;
+				}
+
+				setup = {};
+				setup.stageId = static_cast<uint8_t>(parsed.meta.has_match_setup
+					? parsed.meta.match_setup.stage_id
+					: ((parsed.meta.stage_id != smash4_online::kReplayUnknownStage) ? parsed.meta.stage_id : 1u));
+				setup.stageForm = parsed.meta.has_match_setup ? parsed.meta.match_setup.stage_form : 0u;
+				setup.bgmId = 0xFFu;
+				setup.stockCount = parsed.meta.has_match_setup ? parsed.meta.match_setup.stock_count : 2u;
+				setup.timeMinutes = parsed.meta.has_match_setup
+					? static_cast<uint8_t>(parsed.meta.match_setup.time_seconds / 60u)
+					: 6u;
+				setup.teamBattle = parsed.meta.has_match_setup
+					? ((parsed.meta.match_setup.ruleset_bits & smash4_online::kRuleTeamsOn) != 0u)
+					: ((parsed.meta.flags & smash4_online::kReplayFlagTeams) != 0u);
+				setup.teamAttack = parsed.meta.has_match_setup
+					? ((parsed.meta.match_setup.ruleset_bits & smash4_online::kRuleTeamAttack) != 0u)
+					: true;
+				setup.allowCustomMiiSize = parsed.meta.has_match_setup
+					? ((parsed.meta.match_setup.ruleset_bits & smash4_online::kRuleCustomMiiSize) != 0u)
+					: false;
+				setup.customSpecialsEnabled = parsed.meta.has_match_setup
+					? ((parsed.meta.match_setup.ruleset_bits & smash4_online::kRuleCustomsOn) != 0u)
+					: false;
+				setup.pauseEnabled = false;
+				setup.autoSkipResults = true;
+				setup.saltyRunback = false;
+				setup.rankedMode = false;
+				setup.startNetSession = false;
+				setup.matchSeed = (parsed.meta.match_seed != 0ull)
+					? parsed.meta.match_seed
+					: (parsed.meta.has_match_setup ? parsed.meta.match_setup.match_seed : 0x534D345355533330ULL);
+
+				const bool allowModKc = smash4_online::is_non_zero_manifest(parsed.meta.manifest_sha256) &&
+					!smash4_online::is_canonical_vanilla_manifest(parsed.meta.manifest_sha256);
+
+				for (uint8_t s = 0u; s < 8u; ++s)
+				{
+					if ((portsMask & (1u << s)) == 0u)
+						continue;
+					auto& p = setup.players[s];
+					p.active = true;
+					p.fighterId = 4u;
+					p.costumeId = 0u;
+					p.teamId = 0u;
+					const bool isGc = (gcMask & (1u << s)) != 0u;
+					p.padSlot = static_cast<int8_t>(isGc ? (9 + s) : s);
+
+					if (parsed.meta.has_match_setup)
+					{
+						for (const auto& mp : parsed.meta.match_setup.players)
+						{
+							if (mp.slot == s)
+							{
+								p.fighterId = static_cast<uint8_t>(mp.fighter_id & 0xFFu);
+								p.costumeId = mp.costume_id;
+								p.teamId = (mp.team_id == smash4_online::kMatchTeamNone) ? 0u : mp.team_id;
+								if (mp.name_len > 0u)
+								{
+									p.nametag = smash4_online::filter_synced_custom_nametag(
+										smash4_online::decode_nametag_utf16be(mp.nametag_utf16be, mp.name_len));
+								}
+								if (mp.has_s4cp)
+								{
+									p.hasKeyConfig = true;
+									p.keyConfig = mp.key_config;
+									smash4_online::sanitize_key_config(p.keyConfig, allowModKc);
+								}
+								break;
+							}
+						}
+					}
+
+					const smash4_online::ReplayPlayerMeta* matchedRpm = nullptr;
+					for (const auto& candidate : parsed.meta.players)
+					{
+						if (candidate.port == static_cast<uint8_t>(s + 1u))
+						{
+							matchedRpm = &candidate;
+							break;
+						}
+					}
+					if (!matchedRpm && s < parsed.meta.players.size() && parsed.meta.players[s].port == 0u)
+						matchedRpm = &parsed.meta.players[s];
+					if (matchedRpm)
+					{
+						if (p.fighterId == 4u && matchedRpm->fighter_id != smash4_online::kReplayUnknownFighter)
+							p.fighterId = static_cast<uint8_t>(matchedRpm->fighter_id & 0xFFu);
+						if (p.costumeId == 0u && matchedRpm->costume_id != smash4_online::kReplayUnknownCostume)
+							p.costumeId = matchedRpm->costume_id;
+						if (matchedRpm->team_id != smash4_online::kReplayNoTeam)
+							p.teamId = matchedRpm->team_id;
+						p.isCpu = ((matchedRpm->player_flags & smash4_online::kReplayPlayerFlagCpu) != 0u);
+						p.displayName = smash4_online::sanitize_replay_display_text(matchedRpm->display_name, 32u);
+						p.connectCode = smash4_online::sanitize_replay_display_text(matchedRpm->connect_code, 16u);
+						if (p.nametag.empty() && !p.displayName.empty())
+							p.nametag = smash4_online::filter_synced_custom_nametag(p.displayName);
+					}
+
+					// Inject embedded S4MT Mii Fighter record + specials if present.
+					for (const auto& sme : parsed.meta.mii_entries)
+					{
+						if (sme.slot == s)
+						{
+							smash4_online::CustomMiiSyncRecord rec = sme.record;
+							if (smash4_online::scrub_custom_mii_sync_record_name(rec) &&
+							    smash4_online::sanitize_custom_mii_sync_record(rec, setup.allowCustomMiiSize))
+							{
+								p.hasMii = true;
+								p.miiClass = rec.mii_class;
+								p.miiVoice = rec.voice;
+								p.miiHatId = rec.hat_id;
+								p.miiOutfitId = rec.outfit_id;
+								p.miiFavColor = rec.fav_color;
+								p.miiCustomSize = rec.has_custom_size();
+								p.miiStoreData = rec.ffl_store_data;
+								for (size_t si = 0; si < 4u; ++si)
+									p.customSpecials[si] = (sme.specials[si] <= 2u) ? sme.specials[si] : 0u;
+							}
+							break;
+						}
+					}
+				}
+
+				opts.netplayMode = static_cast<uint8_t>(parsed.meta.netplay_mode);
+				opts.modLabel = parsed.meta.mod_label;
+				opts.syncDigests.reserve(parsed.meta.sync_digests.size());
+				for (const auto& sd : parsed.meta.sync_digests)
+					opts.syncDigests.push_back(Rollback::ReplaySyncDigestPoint{ sd.frame_index, sd.gameplay_crc32, sd.state_xxh64 });
+
+				playFrames.reserve(parsed.frames.size());
+				for (const auto& fr : parsed.frames)
+				{
+					Rollback::ReplayPlaybackFrame pf{};
+					pf.frame = static_cast<uint32_t>(std::max<int32_t>(0, fr.frame_index));
+					pf.portsMask = portsMask;
+					pf.checksum = fr.gameplay_crc32;
+					for (size_t s = 0u; s < Rollback::kMaxReplaySlots && s < numPlayers; ++s)
+					{
+						if ((portsMask & (1u << s)) == 0u)
+							continue;
+						const auto& pad = fr.slots[s].pad;
+						if ((gcMask & (1u << s)) != 0u)
+						{
+							auto& gc = pf.gcInputs[s];
+							gc = GameCube::PadStatus::Neutral();
+							gc.buttons = pad.buttons;
+							gc.stickX = static_cast<uint8_t>(std::clamp(128 + static_cast<int>(pad.sx), 0, 255));
+							gc.stickY = static_cast<uint8_t>(std::clamp(128 + static_cast<int>(pad.sy), 0, 255));
+							gc.cStickX = static_cast<uint8_t>(std::clamp(128 + static_cast<int>(pad.cx), 0, 255));
+							gc.cStickY = static_cast<uint8_t>(std::clamp(128 + static_cast<int>(pad.cy), 0, 255));
+							gc.triggerL = pad.tl;
+							gc.triggerR = pad.tr;
+						}
+						else
+						{
+							auto& vp = pf.inputs[s];
+							vp = {};
+							vp.buttons = MapSmash4HpadToVpad(pad.buttons);
+							vp.lx = std::clamp(static_cast<float>(pad.sx) / static_cast<float>(wiiunet::smash4::kStickMax), -1.0f, 1.0f);
+							vp.ly = std::clamp(static_cast<float>(pad.sy) / static_cast<float>(wiiunet::smash4::kStickMax), -1.0f, 1.0f);
+							vp.rx = std::clamp(static_cast<float>(pad.cx) / static_cast<float>(wiiunet::smash4::kSubstickMax), -1.0f, 1.0f);
+							vp.ry = std::clamp(static_cast<float>(pad.cy) / static_cast<float>(wiiunet::smash4::kSubstickMax), -1.0f, 1.0f);
+							vp.triggerL = std::clamp(static_cast<float>(pad.tl) / static_cast<float>(wiiunet::smash4::kTriggerMax), 0.0f, 1.0f);
+							vp.triggerR = std::clamp(static_cast<float>(pad.tr) / static_cast<float>(wiiunet::smash4::kTriggerMax), 0.0f, 1.0f);
+						}
+					}
+					playFrames.push_back(std::move(pf));
+				}
+			}
+			else
+#endif
+			{
+				BrawlOnlineCore::LoadedReplay loaded{};
+				if (!BrawlOnlineCore::ReplayLoadForPlayback(path, loaded, errOut))
+					return false;
+				if (loaded.frames.empty())
+				{
+					errOut = "Replay contains zero frames";
+					return false;
+				}
+				if (!DeserializeMatchSetupJson(loaded.setupJson, setup, gcMask))
+				{
+					errOut = "Failed to parse replay SETP JSON";
+					return false;
+				}
+				portsMask = loaded.portsMask;
+				playFrames.reserve(loaded.frames.size());
+				for (const auto& r : loaded.frames)
+				{
+					Rollback::ReplayPlaybackFrame pf{};
+					pf.frame = r.frame;
+					pf.portsMask = r.portsMask;
+					pf.checksum = r.checksum;
+					for (size_t s = 0; s < Rollback::kMaxReplaySlots; ++s)
+					{
+						bool isGc = false;
+						UnpackPadSlot(r.padSlots[s].data(), isGc, pf.inputs[s], pf.gcInputs[s]);
+					}
+					playFrames.push_back(std::move(pf));
+				}
+			}
+
+			g_gcSlotMask.store(gcMask, std::memory_order_release);
+			const uint32_t totalFrames = static_cast<uint32_t>(playFrames.size());
+			const size_t digestCount = opts.syncDigests.size();
+			Rollback::SetReplayPlayback(true, portsMask, gcMask, std::move(playFrames), std::move(opts));
+			cemuLog_log(LogType::Force,
+				"[Smash4Replay] Starting playback of '{}' (frames={}, digests={}, stage={}, seed=0x{:016x}, ports=0x{:x}, gcMask=0x{:x}, start={}, end={}, exitOnEnd={})",
+				path, totalFrames, digestCount, setup.stageId, setup.matchSeed,
+				portsMask, gcMask, startFrame, endFrame, exitOnEnd ? 1 : 0);
+			if (isCliReplay)
+			{
+				WritePlaybackStatusJsonAtomic(
+					startFrame > 0 ? "seeking" : "loading",
+					path, 0, totalFrames, false, 1.0f, 0u);
+				s_cliReplay.lastStatusState = startFrame > 0 ? "seeking" : "loading";
+				s_cliReplay.lastStatusWriteMs = SteadyNowMs();
+			}
+			return RequestMatchLaunch(setup);
+		}
+	} // namespace
+
 	bool StartReplayPlayback(const std::string& path, std::string& errOut)
 	{
-		if (!g_eligible.load(std::memory_order_acquire) || !Rollback::HasBaseSnapshot())
-		{
-			errOut = "BaseSnapshot not ready for replay playback";
-			return false;
-		}
-		BrawlOnlineCore::LoadedReplay loaded{};
-		if (!BrawlOnlineCore::ReplayLoadForPlayback(path, loaded, errOut))
-			return false;
-		if (loaded.frames.empty())
-		{
-			errOut = "Replay contains zero frames";
-			return false;
-		}
-		MatchSetup setup{};
-		uint8_t gcMask = 0;
-		if (!DeserializeMatchSetupJson(loaded.setupJson, setup, gcMask))
-		{
-			errOut = "Failed to parse replay SETP JSON";
-			return false;
-		}
-		std::vector<Rollback::ReplayPlaybackFrame> playFrames;
-		playFrames.reserve(loaded.frames.size());
-		for (const auto& r : loaded.frames)
-		{
-			Rollback::ReplayPlaybackFrame pf{};
-			pf.frame = r.frame;
-			pf.portsMask = r.portsMask;
-			pf.checksum = r.checksum;
-			for (int s = 0; s < 4; ++s)
-			{
-				bool isGc = false;
-				UnpackPadSlot(r.padSlots[s].data(), isGc, pf.inputs[s], pf.gcInputs[s]);
-			}
-			playFrames.push_back(std::move(pf));
-		}
-		g_gcSlotMask.store(gcMask, std::memory_order_release);
-		Rollback::SetReplayPlayback(true, loaded.portsMask, gcMask, std::move(playFrames));
-		cemuLog_log(LogType::Force, "[Smash4Replay] Starting playback of '{}' (frames={}, stage={}, seed=0x{:016x}, gcMask=0x{:x})",
-			path, loaded.frames.size(), setup.stageId, setup.matchSeed, gcMask);
-		return RequestMatchLaunch(setup);
+		return LaunchReplayInternal(path, /*isCliReplay=*/false, 0, -1, /*exitOnEnd=*/false, errOut);
 	}
 
+	bool StartReplayPlaybackFromLaunchSettings(std::string* errOut)
+	{
+		const auto rf = LaunchSettings::GetReplayFile();
+		if (!rf.has_value() || rf->empty())
+		{
+			if (errOut) *errOut = "No --replay file configured";
+			return false;
+		}
+		const auto u8Path = rf->u8string();
+		const std::string pathUtf8(reinterpret_cast<const char*>(u8Path.data()), u8Path.size());
+		const int32_t startFrame = LaunchSettings::GetReplayStartFrame().has_value()
+			? static_cast<int32_t>(*LaunchSettings::GetReplayStartFrame())
+			: 0;
+		const int32_t endFrame = LaunchSettings::GetReplayEndFrame().has_value()
+			? static_cast<int32_t>(*LaunchSettings::GetReplayEndFrame())
+			: -1;
+		const bool exitOnEnd = LaunchSettings::ReplayExitOnEndEnabled();
+		std::string err;
+		const bool ok = LaunchReplayInternal(pathUtf8, /*isCliReplay=*/true, startFrame, endFrame, exitOnEnd, err);
+		if (!ok)
+		{
+			cemuLog_log(LogType::Force, "[Smash4Replay] Failed to launch CLI replay '{}': {}", pathUtf8, err);
+			WritePlaybackStatusJsonAtomic("error", pathUtf8, 0, 0u, false, 1.0f, 0u, err);
+			if (errOut) *errOut = err;
+		}
+		return ok;
+	}
 
+	void TickCliReplayLifecycle(uint64_t /*bootFrame*/, const std::string& curScene)
+	{
+		if (!IsCliReplayModeEnabled())
+			return;
+
+		// 1. Cold-boot bypass: mask menus behind dark curtain and jump straight to CSS -> BaseSnapshot.
+		if (!Rollback::HasBaseSnapshot())
+		{
+			if (!g_bootJoinCurtainActive.load(std::memory_order_acquire) &&
+			    !g_inMeleeScene.load(std::memory_order_acquire))
+			{
+				ArmBootJoinCurtain("Loading Replay...");
+				const auto rf = LaunchSettings::GetReplayFile();
+				if (rf.has_value())
+				{
+					const auto u8Path = rf->u8string();
+					WritePlaybackStatusJsonAtomic(
+						"loading",
+						std::string(reinterpret_cast<const char*>(u8Path.data()), u8Path.size()),
+						0, 0u, false, 1.0f, 0u);
+					s_cliReplay.lastStatusState = "loading";
+					s_cliReplay.lastStatusWriteMs = SteadyNowMs();
+				}
+			}
+
+			if (!s_cliReplay.cssTransitionSent.load(std::memory_order_acquire) &&
+			    g_sceneMgrThis >= 0x01000000u &&
+			    curScene == "MenuButtonSequenceScene" &&
+			    !g_pendingMenuSeqToCss.load(std::memory_order_acquire) &&
+			    !g_pendingMenuViewExit.load(std::memory_order_acquire))
+			{
+				s_cliReplay.cssTransitionSent.store(true, std::memory_order_release);
+				SaveOfflineRulesIfNeeded();
+				WriteBE32(kVaGlobalModeId, 0x01u);
+				ArmPendingOnlineCssReplace(kVaMeleeLocalSeqSceneName);
+				cemuLog_log(LogType::Force, "[Smash4Replay] CLI --replay boot: transitioning MenuButtonSequenceScene -> MeleeLocalSequenceScene for BaseSnapshot");
+			}
+			return;
+		}
+
+		// 2. BaseSnapshot is ready: launch replay directly into BattleScene once.
+		if (!s_cliReplay.launched.exchange(true, std::memory_order_acq_rel))
+		{
+			std::string err;
+			if (!StartReplayPlaybackFromLaunchSettings(&err) && LaunchSettings::ReplayExitOnEndEnabled())
+			{
+				TCL::Rollback_WaitGpuIdle(true);
+				std::_Exit(1);
+			}
+			return;
+		}
+
+		// 3. Keep `<comm>.status.json` / `FORGLORY_PLAYBACK_STATUS_FILE` fresh and handle clean exit.
+		const auto hud = Rollback::GetReplayPlaybackHudState();
+		if (hud.exitRequested)
+		{
+			WritePlaybackStatusJsonAtomic(
+				"close", hud.replayPath, hud.currentFrame, hud.totalFrames,
+				hud.paused, hud.speed, hud.driftCount);
+			cemuLog_log(LogType::Force,
+				"[Smash4Replay] Clean exit requested (frame={}/{}, mismatches={})",
+				hud.currentFrame, hud.totalFrames, hud.driftCount);
+			TCL::Rollback_WaitGpuIdle(true);
+			std::_Exit(0);
+		}
+
+		if (hud.active)
+		{
+			const std::string curStateStr = hud.seeking ? "seeking" : (hud.reachedEnd ? "ended" : "playing");
+			const uint64_t nowMs = SteadyNowMs();
+			if (curStateStr != s_cliReplay.lastStatusState || (nowMs - s_cliReplay.lastStatusWriteMs) >= 500u)
+			{
+				WritePlaybackStatusJsonAtomic(
+					curStateStr, hud.replayPath, hud.currentFrame, hud.totalFrames,
+					hud.paused, hud.speed, hud.driftCount);
+				s_cliReplay.lastStatusState = curStateStr;
+				s_cliReplay.lastStatusWriteMs = nowMs;
+			}
+		}
+	}
 } // namespace Smash4Online

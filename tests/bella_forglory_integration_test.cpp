@@ -496,7 +496,7 @@ namespace
 			BFG_CHECK(so.at("timeMinutes").get<double>() == 8.0);
 			BFG_CHECK(so.at("matchSeed").get<std::string>() == "987654321");
 		}
-		// Verify GC slot 0 & VPAD slot 1 unpacked back to Smash4Replay 'S' GC format with real inputs!
+		// Verify GC slot 0 unpacked as 'S' GC (isGc=1) and VPAD slot 1 preserved as 'S' VPAD (isGc=0) from gcSlotMask=1!
 		BFG_CHECK(loaded.frames[3].frame == 3u);
 		BFG_CHECK(loaded.frames[3].padSlots[0][0] == static_cast<uint8_t>('S'));
 		BFG_CHECK(loaded.frames[3].padSlots[0][1] == 1u);
@@ -509,13 +509,17 @@ namespace
 		BFG_CHECK(loaded.frames[3].padSlots[0][9] == 90u);
 
 		BFG_CHECK(loaded.frames[3].padSlots[1][0] == static_cast<uint8_t>('S'));
-		BFG_CHECK(loaded.frames[3].padSlots[1][1] == 1u);
-		uint16_t reloadedBtn1 = 0u;
-		std::memcpy(&reloadedBtn1, loaded.frames[3].padSlots[1].data() + 2, sizeof(reloadedBtn1));
-		BFG_CHECK(reloadedBtn1 == (wiiunet::smash4::kBtnA | wiiunet::smash4::kBtnX));
-		BFG_CHECK(loaded.frames[3].padSlots[1][4] > 128u);
-		BFG_CHECK(loaded.frames[3].padSlots[1][5] < 128u);
-		BFG_CHECK(loaded.frames[3].padSlots[1][8] > 0u);
+		BFG_CHECK(loaded.frames[3].padSlots[1][1] == 0u);
+		uint32_t reloadedVpBtn1 = 0u;
+		float reloadedLx1 = 0.0f, reloadedLy1 = 0.0f, reloadedTl1 = 0.0f;
+		std::memcpy(&reloadedVpBtn1, loaded.frames[3].padSlots[1].data() + 2, sizeof(reloadedVpBtn1));
+		std::memcpy(&reloadedLx1, loaded.frames[3].padSlots[1].data() + 6, sizeof(float));
+		std::memcpy(&reloadedLy1, loaded.frames[3].padSlots[1].data() + 10, sizeof(float));
+		std::memcpy(&reloadedTl1, loaded.frames[3].padSlots[1].data() + 22, sizeof(float));
+		BFG_CHECK(reloadedVpBtn1 == (0x8000u | 0x2000u));
+		BFG_CHECK(reloadedLx1 > 0.25f);
+		BFG_CHECK(reloadedLy1 < -0.25f);
+		BFG_CHECK(reloadedTl1 > 0.5f);
 
 		// NotifyMatchSessionEnded resets MatchmakingClient cleanly so a fresh StartSearch succeeds!
 		BrawlOnlineCore::NotifyMatchSessionEnded();
@@ -16391,6 +16395,146 @@ namespace
 
 		std::printf("  [PASS] Suite 69: 0.3.24 Ranked G2 Copy, mayLock Banner, CSS Coin Alignment & Remote SSS Preview\n");
 	}
+	void TestV0325Sm4RepV3DoublesS4sdS4efAndReplayDir()
+	{
+		namespace fs = std::filesystem;
+		std::error_code ec;
+		const fs::path tmpDir = fs::temp_directory_path() / "cemu_v0325_sm4rep_v3_test";
+		const fs::path customReplayDir = tmpDir / "custom_replays_root";
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+
+		ForGloryOnline::CoreBackend::SetActive(true);
+		ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 0u, "");
+		ForGloryOnline::CoreBackend::SetReplayDirOverride(customReplayDir);
+		ForGloryOnline::CoreBackend::SetReplayRecordingEnabledOverride(true);
+
+		BrawlOnlineCore::ReplaySessionMeta meta{};
+		meta.matchId = "doubles-room-v3";
+		meta.gameNumber = 2u;
+		meta.listed = false;
+		meta.infoJson =
+			"{\"matchId\":\"doubles-room-v3\",\"game\":2,\"mode\":\"room\",\"inRoom\":true,"
+			"\"ranked\":false,\"handicapPct\":80,\"localSlot\":1,\"localDelay\":2,"
+			"\"rulesetCode\":\"4XM2V2\"}";
+		// Mixed GCC (slots 0, 2) + VPAD (slots 1, 3) => gcSlotMask = 0x05, 4 players on 2 teams.
+		meta.setupJson =
+			"{\"stageId\":30,\"stageForm\":0,\"stockCount\":4,\"timeMinutes\":8,"
+			"\"teamBattle\":true,\"teamAttack\":true,\"allowCustomMiiSize\":false,"
+			"\"customSpecialsEnabled\":false,\"gcSlotMask\":5,\"matchSeed\":\"9876543210123456\","
+			"\"players\":["
+			"{\"slot\":0,\"active\":true,\"isCpu\":false,\"fighterId\":56,\"costumeId\":0,\"teamId\":0,\"nametag\":\"Kst\",\"displayName\":\"Kestrel\",\"connectCode\":\"KST#101\"},"
+			"{\"slot\":1,\"active\":true,\"isCpu\":false,\"fighterId\":4,\"costumeId\":2,\"teamId\":0,\"nametag\":\"Mrw\",\"displayName\":\"Marrow\",\"connectCode\":\"MRW#202\"},"
+			"{\"slot\":2,\"active\":true,\"isCpu\":false,\"fighterId\":57,\"costumeId\":1,\"teamId\":1,\"nametag\":\"Vsp\",\"displayName\":\"Vesper\",\"connectCode\":\"VSP#303\"},"
+			"{\"slot\":3,\"active\":true,\"isCpu\":false,\"fighterId\":18,\"costumeId\":3,\"teamId\":1,\"nametag\":\"Qtz\",\"displayName\":\"Quartz\",\"connectCode\":\"QTZ#404\"}"
+			"]}";
+
+		BFG_CHECK(ForGloryOnline::CoreBackend::ReplayBeginGame(meta));
+		for (uint32_t f = 0u; f < 650u; ++f)
+		{
+			BrawlOnlineCore::ReplayFrameRecord fr{};
+			fr.frame = f;
+			fr.portsMask = 0x0Fu;
+			fr.checksum = 0x20000000u + f * 17u;
+			for (int s = 0; s < 4; ++s)
+			{
+				const bool isGc = ((0x05u & (1u << s)) != 0u);
+				fr.padSlots[s][0] = static_cast<uint8_t>('S');
+				fr.padSlots[s][1] = isGc ? 1u : 0u;
+				if (isGc)
+				{
+					const uint16_t btns = static_cast<uint16_t>((f + s) & 0x0FFFu);
+					std::memcpy(fr.padSlots[s].data() + 2, &btns, sizeof(btns));
+					fr.padSlots[s][4] = 180u;
+					fr.padSlots[s][5] = 128u;
+				}
+				else
+				{
+					const uint32_t vpBtns = 0x8000u; // A
+					const float lx = -0.5f;
+					std::memcpy(fr.padSlots[s].data() + 2, &vpBtns, sizeof(vpBtns));
+					std::memcpy(fr.padSlots[s].data() + 6, &lx, sizeof(float));
+				}
+			}
+			ForGloryOnline::CoreBackend::ReplayRecordFrame(fr);
+		}
+		const std::string endgJson =
+			"{\"aborted\":false,\"desynced\":false,\"peerDisconnected\":false,\"lastFrame\":650,"
+			"\"winnerSlot\":0,\"endMethod\":1,\"disconnectSlot\":-1,\"desyncFrame\":-1,"
+			"\"stocksRemaining\":[2,1,0,0,255,255,255,255],"
+			"\"damagePercent\":[44,91,150,118,65535,65535,65535,65535]}";
+		ForGloryOnline::CoreBackend::ReplayEndGame(endgJson, 650u);
+
+		bool recNow = false;
+		std::string savedPath;
+		uint32_t framesRec = 0u;
+		uint32_t specChunks = 0u;
+		ForGloryOnline::CoreBackend::ReplayGetStats(recNow, savedPath, framesRec, specChunks);
+		BFG_CHECK(!recNow && framesRec == 650u && !savedPath.empty());
+		BFG_CHECK(savedPath.find("custom_replays_root") != std::string::npos);
+
+		smash4_online::ParsedSm4Rep parsed{};
+		std::string parseErr;
+		BFG_CHECK(ForGloryOnline::CoreBackend::ReplayLoadParsed(savedPath, parsed, parseErr));
+		BFG_CHECK(parsed.version == smash4_online::kSm4RepVersionV3);
+		BFG_CHECK(parsed.meta.engine_kind == smash4_online::kReplayEngineCemuPoyo);
+		BFG_CHECK(parsed.meta.has_nonzero_game_uid());
+		BFG_CHECK(parsed.meta.netplay_mode == smash4_online::ReplayNetplayMode::kRoom);
+		BFG_CHECK(parsed.meta.has_match_setup);
+		BFG_CHECK(parsed.meta.match_setup.mode == smash4_online::kMatchModeRoom);
+		BFG_CHECK((parsed.meta.flags & smash4_online::kReplayFlagTeams) != 0u);
+		BFG_CHECK(parsed.meta.handicap_pct == 80u);
+		BFG_CHECK(parsed.meta.ruleset_id_hash != 0ull);
+		BFG_CHECK(parsed.meta.num_players == 4u);
+		BFG_CHECK(parsed.meta.match_setup.players.size() == 4u);
+		BFG_CHECK(parsed.meta.match_setup.players[0].pad_type == smash4_online::PadType::kGcc);
+		BFG_CHECK(parsed.meta.match_setup.players[1].pad_type == smash4_online::PadType::kGamePad);
+		BFG_CHECK(parsed.meta.match_setup.players[2].pad_type == smash4_online::PadType::kGcc);
+		BFG_CHECK(parsed.meta.match_setup.players[3].pad_type == smash4_online::PadType::kGamePad);
+		BFG_CHECK(parsed.meta.players.size() == 4u);
+		BFG_CHECK(parsed.meta.players[1].display_name == "Marrow");
+		BFG_CHECK(parsed.meta.players[1].connect_code == "MRW#202");
+		// Periodic S4SD digests every 300 frames -> frames 0, 300, 600.
+		BFG_CHECK(parsed.meta.s4sd_stride_frames == 300u);
+		BFG_CHECK(parsed.meta.sync_digests.size() == 3u);
+		BFG_CHECK(parsed.meta.sync_digests[0].frame_index == 0);
+		BFG_CHECK(parsed.meta.sync_digests[1].frame_index == 300);
+		BFG_CHECK(parsed.meta.sync_digests[2].frame_index == 600);
+		BFG_CHECK(parsed.meta.sync_digests[2].gameplay_crc32 == 0x20000000u + 600u * 17u);
+		// Complete S4EF footer fields.
+		BFG_CHECK(parsed.summary.winner_slot == 0);
+		BFG_CHECK(parsed.summary.end_method == smash4_online::ReplayEndMethod::kGame);
+		BFG_CHECK(parsed.summary.stocks_remaining[0] == 2u && parsed.summary.stocks_remaining[1] == 1u);
+		BFG_CHECK(parsed.summary.damage_percent[0] == 44u && parsed.summary.damage_percent[3] == 118u);
+
+		// Verify ReplayLoadForPlayback preserves true mixed gcSlotMask = 0x05 (never hardcodes all-GCC).
+		BrawlOnlineCore::LoadedReplay loaded{};
+		std::string loadErr;
+		BFG_CHECK(ForGloryOnline::CoreBackend::ReplayLoadForPlayback(savedPath, loaded, loadErr));
+		picojson::value sv;
+		BFG_CHECK(picojson::parse(sv, loaded.setupJson).empty() && sv.is<picojson::object>());
+		BFG_CHECK(static_cast<int>(sv.get<picojson::object>().at("gcSlotMask").get<double>()) == 5);
+		BFG_CHECK(loaded.frames.size() == 650u);
+		BFG_CHECK(loaded.frames[0].padSlots[0][1] == 1u); // GCC
+		BFG_CHECK(loaded.frames[0].padSlots[1][1] == 0u); // VPAD
+
+		// Verify FORGLORY_ENABLE_REPLAYS=0 (override false) is a clean no-op writing zero files.
+		const fs::path disabledDir = tmpDir / "disabled_replays_root";
+		ForGloryOnline::CoreBackend::SetReplayDirOverride(disabledDir);
+		ForGloryOnline::CoreBackend::SetReplayRecordingEnabledOverride(false);
+		BFG_CHECK(ForGloryOnline::CoreBackend::ReplayBeginGame(meta));
+		BrawlOnlineCore::ReplayFrameRecord fr0{};
+		fr0.frame = 0u;
+		fr0.portsMask = 0x0Fu;
+		ForGloryOnline::CoreBackend::ReplayRecordFrame(fr0);
+		ForGloryOnline::CoreBackend::ReplayEndGame(endgJson, 1u);
+		BFG_CHECK(!fs::exists(disabledDir));
+
+		ForGloryOnline::CoreBackend::SetReplayDirOverride({});
+		ForGloryOnline::CoreBackend::SetReplayRecordingEnabledOverride(std::nullopt);
+		BrawlOnlineCore::Shutdown();
+		fs::remove_all(tmpDir, ec);
+	}
 } // namespace
 
 int main()
@@ -16601,10 +16745,13 @@ int main()
 		std::printf("[68/69] TestV0323Doubles4pHardening...\n");
 		std::fflush(stdout);
 		TestV0323Doubles4pHardening();
-		std::printf("[69/69] TestV0324RankedG2CopyMayLockCoinAndAtomicSssPreview...\n");
+		std::printf("[69/70] TestV0324RankedG2CopyMayLockCoinAndAtomicSssPreview...\n");
 		std::fflush(stdout);
 		TestV0324RankedG2CopyMayLockCoinAndAtomicSssPreview();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 69 SUITES PASSED\n");
+		std::printf("[70/70] TestV0325Sm4RepV3DoublesS4sdS4efAndReplayDir...\n");
+		std::fflush(stdout);
+		TestV0325Sm4RepV3DoublesS4sdS4efAndReplayDir();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 70 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

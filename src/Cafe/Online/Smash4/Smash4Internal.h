@@ -251,6 +251,7 @@ namespace Smash4Online::Detail
 	{
 		int8_t kind = 2;
 		uint16_t stocks = 0;
+		uint16_t damagePercent = 0xFFFFu;
 		uint8_t rank = 0xFF;
 		uint32_t kos = 0;
 		uint32_t falls = 0;
@@ -262,6 +263,7 @@ namespace Smash4Online::Detail
 	{
 		bool valid = false;
 		bool isTeamBattle = false;
+		uint8_t endReason = 0;
 		uint8_t numWinners = 0;
 		uint8_t winnerSlot = 0xFF;
 		uint8_t winnerTeam = 0xFF;

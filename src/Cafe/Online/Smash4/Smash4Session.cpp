@@ -1,4 +1,5 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#include "Cafe/Online/Smash4/Smash4Replay.h"
 #include "Cafe/Online/Smash4/Smash4AudioRollback.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanShaderObs.h"
 #include "Cafe/Online/ForGlory/DesyncReportWriter.h"
@@ -1014,6 +1015,7 @@ namespace Smash4Online::Detail
 		if (!g_enabled.load(std::memory_order_relaxed))
 			return false;
 		if (ForGloryOnline::OnlineChatUi::IsShown() ||
+		    Rollback::IsReplayPlaybackActive() ||
 		    g_bootJoinCurtainActive.load(std::memory_order_acquire) ||
 		    g_inOnlineStageStrike.load(std::memory_order_acquire) ||
 		    g_inPracticeQueue.load(std::memory_order_acquire) ||
@@ -3855,7 +3857,10 @@ namespace Smash4Online
 			}
 		}
 
-		// 1a. Dispatch any cold-boot deferred matchmaking search now that BaseSnapshot is ready.
+		// 1a. Drive deterministic CLI `--replay` auto-boot -> BaseSnapshot -> BattleScene + status file.
+		TickCliReplayLifecycle(bootFrame, GetCurrentSceneName());
+
+		// 1b. Dispatch any cold-boot deferred matchmaking search now that BaseSnapshot is ready.
 		if (Rollback::HasBaseSnapshot())
 		{
 			BrawlOnlineCore::SearchMode deferredMode = BrawlOnlineCore::SearchMode::Unranked;
@@ -5531,10 +5536,14 @@ namespace Smash4Online
 			{
 				Rollback::FlushReplayRecording();
 				const uint32_t lastF = static_cast<uint32_t>(Rollback::GetSimFrame());
-				picojson::object endObj;
-				endObj["aborted"] = picojson::value(false);
-				endObj["lastFrame"] = picojson::value(static_cast<double>(lastF));
-				BrawlOnlineCore::ReplayEndGame(picojson::value(endObj).serialize(), lastF);
+				std::string endgJson;
+				{
+					std::lock_guard lk(g_mtx);
+					const int32_t dFrame = g_desyncTrack.hasDesyncFrame
+						? static_cast<int32_t>(g_desyncTrack.desyncFrame) : -1;
+					endgJson = BuildReplayEndGameJsonLocked(lastF, /*aborted=*/false, detachedOnPeerDisc, dFrame);
+				}
+				BrawlOnlineCore::ReplayEndGame(endgJson, lastF);
 				BrawlOnlineCore::SpectateEndGame();
 			}
 			// Flush a symmetric match-end input tail to all 2P/3P/4P remote peers BEFORE
@@ -6490,32 +6499,18 @@ namespace Smash4Online
 				StartMatchDriveKeepAwake();
 				if (startNet && BrawlOnlineCore::IsAvailable() && g_coreInited)
 				{
-					std::string mid;
-					uint32_t gnum = 1;
-					MatchSetup curSetup{};
+					const uint8_t gcMaskNow = g_gcSlotMask.load(std::memory_order_acquire);
+					BrawlOnlineCore::ReplaySessionMeta rmeta{};
 					{
 						std::lock_guard lk(g_mtx);
-						mid = g_activeMatchId.empty() ? "smash4-match" : g_activeMatchId;
-						gnum = ResolveNextActiveGameNumber(g_activeGameNumber, g_desyncTrack.replayActiveForCurrentLaunch);
+						const std::string mid = g_activeMatchId.empty() ? "smash4-match" : g_activeMatchId;
+						const uint32_t gnum = ResolveNextActiveGameNumber(g_activeGameNumber, g_desyncTrack.replayActiveForCurrentLaunch);
 						g_activeGameNumber = gnum;
 						g_desyncTrack.replayActiveForCurrentLaunch = false;
-						curSetup = g_activeSetup;
+						rmeta = BuildReplaySessionMetaLocked(mid, gnum, gcMaskNow, /*listed=*/true);
 					}
-					const uint8_t gcMaskNow = g_gcSlotMask.load(std::memory_order_acquire);
-					picojson::object info;
-					info["matchId"] = picojson::value(mid);
-					info["game"] = picojson::value(static_cast<double>(gnum));
-					info["stageId"] = picojson::value(static_cast<double>(curSetup.stageId));
-					info["stockCount"] = picojson::value(static_cast<double>(curSetup.stockCount));
-					info["timeMinutes"] = picojson::value(static_cast<double>(curSetup.timeMinutes));
-					BrawlOnlineCore::ReplaySessionMeta rmeta{};
-					rmeta.matchId = mid;
-					rmeta.gameNumber = gnum;
-					rmeta.infoJson = picojson::value(info).serialize();
-					rmeta.setupJson = SerializeMatchSetupJson(curSetup, gcMaskNow);
-					rmeta.listed = true;
 					if (!BrawlOnlineCore::ReplayBeginGame(rmeta))
-						BrawlOnlineCore::SpectateBeginGame(mid, gnum, true);
+						BrawlOnlineCore::SpectateBeginGame(rmeta.matchId, rmeta.gameNumber, true);
 				}
 			}
 			else
@@ -6627,10 +6622,16 @@ namespace Smash4Online
 			{
 				Rollback::FlushReplayRecording();
 				const uint32_t lastF = static_cast<uint32_t>(Rollback::GetSimFrame());
-				picojson::object endObj;
-				endObj["aborted"] = picojson::value(g_abortingToCss.load(std::memory_order_relaxed));
-				endObj["lastFrame"] = picojson::value(static_cast<double>(lastF));
-				BrawlOnlineCore::ReplayEndGame(picojson::value(endObj).serialize(), lastF);
+				const bool abortedNow = g_abortingToCss.load(std::memory_order_relaxed);
+				std::string endgJson;
+				{
+					std::lock_guard lk(g_mtx);
+					const int32_t dFrame = g_desyncTrack.hasDesyncFrame
+						? static_cast<int32_t>(g_desyncTrack.desyncFrame) : -1;
+					endgJson = BuildReplayEndGameJsonLocked(
+						lastF, abortedNow, g_peerDisconnectedLatched || netMetricsRet.peerDisconnected, dFrame);
+				}
+				BrawlOnlineCore::ReplayEndGame(endgJson, lastF);
 				BrawlOnlineCore::SpectateEndGame();
 			}
 			// Always disengage rollback BEFORE NotifyMatchSessionEnded() so LogSummary() captures

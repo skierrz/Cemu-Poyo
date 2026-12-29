@@ -1597,6 +1597,7 @@ namespace Smash4Online::Detail
 
 		MatchResultSummary mr{};
 		mr.valid = true;
+		mr.endReason = endReason;
 		mr.gameNumber = gameNum;
 		mr.isTeamBattle = (ReadU8(kVaMatchResult + 0x02u) != 0u);
 		mr.numWinners = ReadU8(kVaMatchResult + 0x12u);
@@ -1631,6 +1632,26 @@ namespace Smash4Online::Detail
 			pr.kos = ReadBE32(base + 0x18u);
 			pr.falls = ReadBE32(base + 0x1Cu);
 			pr.sds = ReadBE16(base + 0x20u);
+			// Latch live fighter damage % from FighterManager before Results clears fighters.
+			if (memory_isAddressRangeAccessible(wiiunet::smash4::kFighterManagerPtrAddr, 4u))
+			{
+				const uint32_t fmPtr = ReadBE32(wiiunet::smash4::kFighterManagerPtrAddr);
+				const uint32_t entryOff = wiiunet::smash4::kFmEntriesOff + s * 4u;
+				if (wiiunet::smash4::valid_mem2_ptr(fmPtr) &&
+				    memory_isAddressRangeAccessible(fmPtr + entryOff, 4u))
+				{
+					const uint32_t entryPtr = ReadBE32(fmPtr + entryOff);
+					if (wiiunet::smash4::valid_mem2_ptr(entryPtr) &&
+					    memory_isAddressRangeAccessible(entryPtr + wiiunet::smash4::kEntryDamageOff, 4u))
+					{
+						const uint32_t dmgBits = ReadBE32(entryPtr + wiiunet::smash4::kEntryDamageOff);
+						float dmg = 0.0f;
+						std::memcpy(&dmg, &dmgBits, sizeof(dmg));
+						if (std::isfinite(dmg) && dmg >= 0.0f && dmg <= 999.9f)
+							pr.damagePercent = static_cast<uint16_t>(std::clamp<int>(static_cast<int>(std::lround(dmg)), 0, 999));
+					}
+				}
+			}
 		}
 
 		g_recordedResultForGame = gameNum;
