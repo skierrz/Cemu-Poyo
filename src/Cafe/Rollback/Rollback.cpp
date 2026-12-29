@@ -2642,6 +2642,9 @@ namespace Rollback
 		ResetReplayHostAudioMute();
 		NotifyHostAudioTransitionFade();
 		g_replayKeyframes.Shutdown();
+		VulkanShaderObs::ClearMatchResultEntered();
+		VulkanShaderObs::SetInMatchCombatWindow(false);
+		(void)SnapshotAndResetMatchPerfTelemetry();
 		OnlinePlugin::OnRollbackMatchEnd();
 		const uint64_t t0 = NowNs();
 		// Stop any active per-match CoW tracker before restoring the base RAM image.
@@ -2800,6 +2803,7 @@ namespace Rollback
 			}
 			g_gameplayLocalMatch = false;
 			g_sessionRunning.store(true, std::memory_order_release);
+			VulkanShaderObs::ClearMatchResultEntered();
 			VulkanShaderObs::SetInMatchCombatWindow(false);
 			{
 				std::lock_guard lk(g_matchPerfMtx);
@@ -2812,6 +2816,7 @@ namespace Rollback
 		else
 		{
 			ResetMatchPerfTelemetry();
+			VulkanShaderObs::ClearMatchResultEntered();
 			VulkanShaderObs::SetInMatchCombatWindow(false);
 			bool isReplay = false;
 			{
@@ -2946,6 +2951,7 @@ namespace Rollback
 		g_replayCtrlCv.notify_all();
 		g_replayKeyframes.Shutdown();
 		LatteAsyncCommands_requestResetLastTvFrame();
+		VulkanShaderObs::ClearMatchResultEntered();
 		VulkanShaderObs::SetInMatchCombatWindow(false);
 		(void)SnapshotAndResetMatchPerfTelemetry();
 		OnlinePlugin::OnRollbackMatchEnd();
@@ -4395,7 +4401,8 @@ namespace Rollback
 				g_simFrame = static_cast<uint64_t>(g_activeNetOp.frame);
 				g_simFrameAtomic.store(g_simFrame, std::memory_order_release);
 				VulkanShaderObs::SetInMatchCombatWindow(VulkanShaderObs::ComputeInMatchCombatWindow(
-					true, true, g_simFrame, OnlinePlugin::ShouldForceSyncPipelineCompile()));
+					true, true, g_simFrame, OnlinePlugin::ShouldForceSyncPipelineCompile(),
+					VulkanShaderObs::IsMatchResultEntered()));
 				// Respect g_activeNetOp.rollingBack so stalled or pre-paid resim-only bursts
 				// never flip g_resimulating=false on the final resimulated frame.
 				const bool stillResim = g_activeNetOp.rollingBack || (g_netOpCursor + 1 < g_netOps.size());
@@ -4487,7 +4494,8 @@ namespace Rollback
 				g_simFrame = static_cast<uint64_t>(g_activeNetOp.frame);
 				g_simFrameAtomic.store(g_simFrame, std::memory_order_release);
 				VulkanShaderObs::SetInMatchCombatWindow(VulkanShaderObs::ComputeInMatchCombatWindow(
-					true, true, g_simFrame, OnlinePlugin::ShouldForceSyncPipelineCompile()));
+					true, true, g_simFrame, OnlinePlugin::ShouldForceSyncPipelineCompile(),
+					VulkanShaderObs::IsMatchResultEntered()));
 				const bool isResim = g_activeNetOp.rollingBack || (g_netOps.size() > 1);
 				uint32_t resimOpsInBatch = 0u;
 				for (size_t i = 0; i < g_netOps.size(); ++i)

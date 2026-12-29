@@ -828,7 +828,8 @@ namespace Smash4Online::Detail
 		{
 			p.shaderRuntimeCompiled = vkObs.runtimeShadersCompiled;
 			p.shaderSyncStalls = vkObs.syncCompileStalls;
-			p.shaderSyncStallsInMatch = vkObs.syncCompileStallsInMatch;
+			if (!preMatchTimedOut && (hasPerfTel || p.framesPlayed > 0u))
+				p.shaderSyncStallsInMatch = vkObs.syncCompileStallsInMatch;
 			p.shaderAsyncSkips = vkObs.asyncDrawSkips;
 			p.shaderMaxCompileUs = vkObs.maxCompileUs;
 		}

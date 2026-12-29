@@ -54,23 +54,45 @@ namespace VulkanShaderObs
 	inline AtomicCounters g_lastMatchSnapshot{};
 	inline std::atomic<bool> g_hasLastMatchSnapshot{ false };
 	inline std::atomic<bool> g_inMatchCombatWindow{ false };
-	inline constexpr uint64_t kInMatchCombatMinSimFrame = 60u;
+	inline std::atomic<bool> g_matchResultEntered{ false };
+	// Retail MeleeScene::State_IntroWait -> State_Battle (GO!) lasts ~206 frames from Frame 0.
+	inline constexpr uint64_t kInMatchCombatMinSimFrame = 210u;
 
 	inline constexpr bool ComputeInMatchCombatWindow(
 		bool sessionRunning,
 		bool netConnected,
 		uint64_t simFrame,
-		bool forceSyncCompileWindowActive) noexcept
+		bool forceSyncCompileWindowActive,
+		bool matchResultEntered = false) noexcept
 	{
 		return sessionRunning && netConnected &&
 		       simFrame >= kInMatchCombatMinSimFrame &&
-		       !forceSyncCompileWindowActive;
+		       !forceSyncCompileWindowActive &&
+		       !matchResultEntered;
 	}
 
 	inline void SetInMatchCombatWindow(bool active) noexcept
 	{
+		if (active && g_matchResultEntered.load(std::memory_order_acquire))
+			active = false;
 		if (g_inMatchCombatWindow.load(std::memory_order_relaxed) != active)
 			g_inMatchCombatWindow.store(active, std::memory_order_release);
+	}
+
+	inline void NotifyMatchResultEntered() noexcept
+	{
+		g_matchResultEntered.store(true, std::memory_order_release);
+		SetInMatchCombatWindow(false);
+	}
+
+	inline void ClearMatchResultEntered() noexcept
+	{
+		g_matchResultEntered.store(false, std::memory_order_release);
+	}
+
+	inline bool IsMatchResultEntered() noexcept
+	{
+		return g_matchResultEntered.load(std::memory_order_acquire);
 	}
 
 	inline bool IsInMatchCombatWindow() noexcept
@@ -175,6 +197,7 @@ inline VulkanShaderObsStats VulkanRenderer_SnapshotAndResetMatchStats() noexcept
 
 inline void VulkanRenderer_ResetMatchStats() noexcept
 {
+	VulkanShaderObs::ClearMatchResultEntered();
 	VulkanShaderObs::SetInMatchCombatWindow(false);
 	VulkanShaderObs::g_hasLastMatchSnapshot.store(false, std::memory_order_release);
 	VulkanShaderObs::g_matchCounters.runtimeShadersCompiled.store(0, std::memory_order_relaxed);

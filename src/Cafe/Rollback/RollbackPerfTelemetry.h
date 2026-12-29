@@ -234,6 +234,15 @@ namespace Rollback
 			m_resimBurstAccumNs = 0ull;
 		}
 
+		// Disarms recording once Victory Results begin while preserving the finalized combat snapshot.
+		void Freeze() noexcept
+		{
+			if (!m_armed)
+				return;
+			CancelPendingFrameAndBurst();
+			m_armed = false;
+		}
+
 		// Records a completed live or resimulated online gameplay frame.
 		// - `boundaryEnterNs`: monotonic timestamp right at HandleBoundary entry (before GPU/pacing/net wait).
 		// - `cowSaveNs`: CoW CaptureSnapshot duration for this frame (0 if no CoW capture ran).

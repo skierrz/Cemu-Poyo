@@ -1653,6 +1653,13 @@ namespace Smash4Online::Detail
 			const bool aborting = g_abortingToCss.load(std::memory_order_acquire);
 			const int32_t curSim = static_cast<int32_t>(Rollback::GetSimFrame());
 			const bool isResim = Rollback::IsResimulating();
+			if (!isResim)
+			{
+				// Close combat shader stall tracking and freeze the combat perf snapshot before
+				// xscene_result.xtal runs so Victory Results frames never pollute match metrics.
+				VulkanShaderObs::NotifyMatchResultEntered();
+				(void)Rollback::SnapshotAndResetMatchPerfTelemetry();
+			}
 			std::lock_guard lk(g_mtx);
 			if (phase == MatchLifecyclePhase::InMatchActive ||
 			    phase == MatchLifecyclePhase::MatchEndedPendingExit)

@@ -167,15 +167,17 @@ namespace
 		VulkanRenderer_ResetMatchStats();
 		CHECK(!VulkanShaderObs::IsInMatchCombatWindow());
 
-		// Stage load / pre-GO! windows MUST NOT count as in-match stalls.
+		// Stage load / pre-GO! intro wait windows (~206f retail) MUST NOT count as in-match stalls.
 		CHECK(!VulkanShaderObs::ComputeInMatchCombatWindow(true, true, 0u, true));
 		CHECK(!VulkanShaderObs::ComputeInMatchCombatWindow(true, true, 59u, false));
-		CHECK(!VulkanShaderObs::ComputeInMatchCombatWindow(true, true, 120u, true));
-		CHECK(!VulkanShaderObs::ComputeInMatchCombatWindow(false, true, 120u, false));
-		CHECK(!VulkanShaderObs::ComputeInMatchCombatWindow(true, false, 120u, false));
-		// Active post-GO! online combat window (simFrame >= 60 && !forceSyncCompileWindowActive)
-		CHECK(VulkanShaderObs::ComputeInMatchCombatWindow(true, true, 60u, false));
+		CHECK(!VulkanShaderObs::ComputeInMatchCombatWindow(true, true, 209u, false));
+		CHECK(!VulkanShaderObs::ComputeInMatchCombatWindow(true, true, 250u, true));
+		CHECK(!VulkanShaderObs::ComputeInMatchCombatWindow(false, true, 250u, false));
+		CHECK(!VulkanShaderObs::ComputeInMatchCombatWindow(true, false, 250u, false));
+		// Active post-GO! online combat window (simFrame >= 210 && !forceSyncCompileWindowActive && !matchResultEntered)
+		CHECK(VulkanShaderObs::ComputeInMatchCombatWindow(true, true, 210u, false));
 		CHECK(VulkanShaderObs::ComputeInMatchCombatWindow(true, true, 500u, false));
+		CHECK(!VulkanShaderObs::ComputeInMatchCombatWindow(true, true, 500u, false, true));
 
 		// 1. Load-window render-thread stalls -> total ONLY (in-match stays 0)
 		VulkanShaderObs::SetInMatchCombatWindow(
@@ -187,7 +189,7 @@ namespace
 
 		// 2. Combat-window render-thread stall -> BOTH total and in-match increment!
 		VulkanShaderObs::SetInMatchCombatWindow(
-			VulkanShaderObs::ComputeInMatchCombatWindow(true, true, 60u, false));
+			VulkanShaderObs::ComputeInMatchCombatWindow(true, true, 210u, false));
 		CHECK(VulkanShaderObs::IsInMatchCombatWindow());
 		VulkanShaderObs::RecordPipelineCacheMiss(/*isRenderThread=*/true, 18200u);
 		// Async miss in combat still does not count as sync stall
@@ -261,6 +263,85 @@ namespace
 		CHECK(empty.simSamples == 0u);
 		CHECK(empty.wallSamples == 0u);
 		CHECK(empty.resimMaxUs == 0u);
+	}
+
+	void TestFreezeOnResultEntryBlocksResultsLeak()
+	{
+		VulkanRenderer_ResetMatchStats();
+		CHECK(!VulkanShaderObs::IsMatchResultEntered());
+		CHECK(!VulkanShaderObs::IsInMatchCombatWindow());
+
+		// Enter active combat window and record 1 in-match stall + combat perf frames
+		VulkanShaderObs::SetInMatchCombatWindow(
+			VulkanShaderObs::ComputeInMatchCombatWindow(
+				true, true, 300u, false, VulkanShaderObs::IsMatchResultEntered()));
+		CHECK(VulkanShaderObs::IsInMatchCombatWindow());
+		VulkanShaderObs::RecordPipelineCacheMiss(/*isRenderThread=*/true, 11000u);
+
+		Rollback::MatchPerfAccumulator acc;
+		acc.ArmForMatch(/*core2Enabled=*/false);
+		const uint64_t kMs = 1'000'000ull;
+		uint64_t t = 5'000'000'000ull;
+		acc.MarkGuestFrameStart(t);
+		t += 4 * kMs;
+		acc.OnNetFrameCompleted(t, 200'000ull, /*wasResim=*/false, /*burstCont=*/false, t + kMs);
+		const uint64_t f0Wall = t + kMs;
+		t = f0Wall + 11'700'000ull;
+		acc.MarkGuestFrameStart(t);
+		t += 3'800'000ull;
+		acc.OnNetFrameCompleted(t, 200'000ull, /*wasResim=*/false, /*burstCont=*/false, t + 1'200'000ull);
+		const auto combatSnap = acc.Snapshot();
+		CHECK(combatSnap.simSamples == 2u);
+		CHECK(combatSnap.wallSamples == 1u);
+		CHECK(combatSnap.hitches20ms == 0u);
+
+		// HookOnEnterResult (!isResim): close combat window, latch result-entered, freeze perf accumulator
+		VulkanShaderObs::NotifyMatchResultEntered();
+		acc.Freeze();
+		CHECK(VulkanShaderObs::IsMatchResultEntered());
+		CHECK(!VulkanShaderObs::IsInMatchCombatWindow());
+		CHECK(!acc.IsArmed());
+
+		// Simulated Results-screen HandleBoundary ticks MUST NOT re-open combat window
+		CHECK(!VulkanShaderObs::ComputeInMatchCombatWindow(
+			true, true, 4000u, false, VulkanShaderObs::IsMatchResultEntered()));
+		VulkanShaderObs::SetInMatchCombatWindow(true);
+		CHECK(!VulkanShaderObs::IsInMatchCombatWindow());
+
+		// Victory-pose sync compile stalls MUST NOT increment syncCompileStallsInMatch
+		VulkanShaderObs::RecordPipelineCacheMiss(/*isRenderThread=*/true, 22000u);
+		VulkanShaderObs::RecordPipelineCacheMiss(/*isRenderThread=*/true, 18000u);
+
+		// Results-screen frames/hitches MUST NOT alter the frozen combat perf snapshot
+		acc.MarkGuestFrameStart(t + 50 * kMs);
+		acc.RecordRollbackRestore(25 * kMs);
+		acc.OnNetFrameCompleted(t + 90 * kMs, 1 * kMs, /*wasResim=*/false, /*burstCont=*/false, t + 120 * kMs);
+		acc.RecordSimSampleUs(88000u);
+		acc.RecordWallSampleUs(95000u);
+		acc.RecordResimBurstUs(77000u);
+		const auto afterResultsSnap = acc.Snapshot();
+		CHECK(afterResultsSnap.simSamples == combatSnap.simSamples);
+		CHECK(afterResultsSnap.simP50Us == combatSnap.simP50Us);
+		CHECK(afterResultsSnap.simP99Us == combatSnap.simP99Us);
+		CHECK(afterResultsSnap.wallSamples == combatSnap.wallSamples);
+		CHECK(std::fabs(afterResultsSnap.frameMaxMs - combatSnap.frameMaxMs) < 1e-6);
+		CHECK(afterResultsSnap.hitches20ms == 0u);
+		CHECK(afterResultsSnap.hitches33ms == 0u);
+		CHECK(afterResultsSnap.resimBurstCount == 0u);
+		CHECK(afterResultsSnap.resimMaxUs == 0u);
+
+		const VulkanShaderObsStats vkSnap = VulkanRenderer_SnapshotAndResetMatchStats();
+		CHECK(vkSnap.syncCompileStalls == 3u);
+		CHECK(vkSnap.syncCompileStallsInMatch == 1u);
+
+		// Next match reset clears the latch so Game 2 opens combat window cleanly
+		VulkanRenderer_ResetMatchStats();
+		CHECK(!VulkanShaderObs::IsMatchResultEntered());
+		VulkanShaderObs::SetInMatchCombatWindow(
+			VulkanShaderObs::ComputeInMatchCombatWindow(
+				true, true, 210u, false, VulkanShaderObs::IsMatchResultEntered()));
+		CHECK(VulkanShaderObs::IsInMatchCombatWindow());
+		VulkanRenderer_ResetMatchStats();
 	}
 
 	void TestHardwareSanitizationPerfModeAndJsonPayload()
@@ -371,6 +452,17 @@ namespace
 		CHECK(ho.at("shader_sync_stalls_in_match").get<double>() == 2.0);
 		CHECK(ho.at("cpu_cores").is<picojson::null>());
 		CHECK(ho.at("ram_gb").is<picojson::null>());
+
+		// 5. JSON escaping round-trip with '"' and '\' in cpuModel and gpuName
+		MatchTelemetryPayload escaped = p;
+		escaped.cpuModel = "AMD \"Zen 5\" \\ Ryzen 9";
+		escaped.gpuName = "NVIDIA \\ \"RTX\" 5080";
+		const std::string escJson = BuildMatchTelemetryJson(escaped);
+		picojson::value ev;
+		CHECK(picojson::parse(ev, escJson).empty() && ev.is<picojson::object>());
+		const auto& eo = ev.get<picojson::object>();
+		CHECK(eo.at("cpu_model").get<std::string>() == "AMD \"Zen 5\" \\ Ryzen 9");
+		CHECK(eo.at("gpu_name").get<std::string>() == "NVIDIA \\ \"RTX\" 5080");
 	}
 } // namespace
 
@@ -380,6 +472,7 @@ int main()
 	TestFrameLoopSimVsResimVsWallSeparation();
 	TestShaderSyncStallsInMatchSplitAndReset();
 	TestAccumulatorResetBetweenGame1AndGame2();
+	TestFreezeOnResultEntryBlocksResultsLeak();
 	TestHardwareSanitizationPerfModeAndJsonPayload();
 
 	if (g_failures > 0)
