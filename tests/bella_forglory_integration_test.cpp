@@ -17742,6 +17742,12 @@ namespace
 			BFG_CHECK((!rxMs.hasExt || !rxMs.ext.watching) && (rxMs.flags & kMmMemberStateReady) == 0u);
 			BFG_CHECK(!BrawlOnlineCore::GetRoomSnapshot().slots[0].watching && !BrawlOnlineCore::GetRoomSnapshot().slots[0].ready);
 
+			// P2-6a: 2..4P cap change MUST stay 32B/92B legacy-compatible (no ext trailer) for 0.3.27 rolling deploy!
+			BFG_CHECK(BrawlOnlineCore::RoomSetSlot(3, true));
+			BFG_CHECK(drainLastMemberState(rxMs));
+			BFG_CHECK(!rxMs.hasExt);
+			BFG_CHECK(smash4_online::resolve_room_member_requested_cap(rxMs.flags, nullptr) == 4u);
+
 			// Lift room capacity to 8P via RoomSetSlot(7, true) & verify Teams preserves 8P (zero 4P clamp!).
 			BFG_CHECK(BrawlOnlineCore::RoomSetSlot(7, true));
 			BFG_CHECK(drainLastMemberState(rxMs));
@@ -17754,6 +17760,68 @@ namespace
 			ForGloryOnline::CoreBackend::SetActive(false);
 			wiiunet::udp::close_sock(mockMm);
 			fs::remove_all(tmpDir, ec);
+		}
+
+		// 2b. P0-2 + P2-6b: Stale g_onlineCssLock & g_roomLocalReady latch recovery on Sit-Out,
+		//     Host Force-Sit-Out, RoomWatch return, and Watching START block.
+		{
+			// (a) Ready -> SitOut -> START un-sit-out (even if a stale lock were set, START MUST un-sit-out!)
+			bool roomReady = true;
+			bool cssLock = true;
+			BFG_CHECK(Smash4Online::ReconcileRoomLocalReadyAndCssLock(
+				/*inRoom=*/true, /*localSlot=*/0, /*localSittingOut=*/true, /*localWatching=*/false,
+				/*charPickActive=*/false, roomReady, cssLock));
+			BFG_CHECK(!roomReady && !cssLock);
+			BFG_CHECK(Smash4Online::ResolveRoomCssStartAction(
+				/*inRoom=*/true, /*localSittingOut=*/true, /*localWatching=*/false,
+				/*locked=*/true, /*postStrikePending=*/false) == Smash4Online::RoomCssStartAction::UnSitOut);
+			BFG_CHECK(Smash4Online::ResolveRoomCssStartAction(
+				/*inRoom=*/true, /*localSittingOut=*/true, /*localWatching=*/false,
+				/*locked=*/false, /*postStrikePending=*/false) == Smash4Online::RoomCssStartAction::UnSitOut);
+
+			// (b) Ready -> Host Force-Sit-Out on guest (localSlot=1) -> authoritative roster
+			//     reconciliation clears BOTH roomLocalReady & onlineCssLock immediately!
+			roomReady = true;
+			cssLock = true;
+			BFG_CHECK(Smash4Online::ReconcileRoomLocalReadyAndCssLock(
+				/*inRoom=*/true, /*localSlot=*/1, /*localSittingOut=*/true, /*localWatching=*/false,
+				/*charPickActive=*/false, roomReady, cssLock));
+			BFG_CHECK(!roomReady && !cssLock);
+			// Idempotent once already cleared.
+			BFG_CHECK(!Smash4Online::ReconcileRoomLocalReadyAndCssLock(
+				/*inRoom=*/true, /*localSlot=*/1, /*localSittingOut=*/true, /*localWatching=*/false,
+				/*charPickActive=*/false, roomReady, cssLock));
+			// Guest can now press START to un-sit-out cleanly.
+			BFG_CHECK(Smash4Online::ResolveRoomCssStartAction(
+				/*inRoom=*/true, /*localSittingOut=*/true, /*localWatching=*/false,
+				/*locked=*/false, /*postStrikePending=*/false) == Smash4Online::RoomCssStartAction::UnSitOut);
+
+			// (c) Watching -> clears ready/lock latches AND pressing START is BLOCKED (cannot flip ready/lock
+			//     locally OR un-sit-out while watching!).
+			roomReady = true;
+			cssLock = true;
+			BFG_CHECK(Smash4Online::ReconcileRoomLocalReadyAndCssLock(
+				/*inRoom=*/true, /*localSlot=*/2, /*localSittingOut=*/false, /*localWatching=*/true,
+				/*charPickActive=*/false, roomReady, cssLock));
+			BFG_CHECK(!roomReady && !cssLock);
+			BFG_CHECK(Smash4Online::ResolveRoomCssStartAction(
+				/*inRoom=*/true, /*localSittingOut=*/false, /*localWatching=*/true,
+				/*locked=*/false, /*postStrikePending=*/false) == Smash4Online::RoomCssStartAction::Block);
+			BFG_CHECK(Smash4Online::ResolveRoomCssStartAction(
+				/*inRoom=*/true, /*localSittingOut=*/true, /*localWatching=*/true,
+				/*locked=*/false, /*postStrikePending=*/false) == Smash4Online::RoomCssStartAction::Block);
+
+			// (d) Normal locked non-sitting-out player stays blocked on START; unlocked proceeds.
+			BFG_CHECK(Smash4Online::ResolveRoomCssStartAction(
+				/*inRoom=*/true, /*localSittingOut=*/false, /*localWatching=*/false,
+				/*locked=*/true, /*postStrikePending=*/false) == Smash4Online::RoomCssStartAction::Block);
+			BFG_CHECK(Smash4Online::ResolveRoomCssStartAction(
+				/*inRoom=*/true, /*localSittingOut=*/false, /*localWatching=*/false,
+				/*locked=*/false, /*postStrikePending=*/false) == Smash4Online::RoomCssStartAction::ProceedNormal);
+			// Post-strike pending blocks even while sitting out.
+			BFG_CHECK(Smash4Online::ResolveRoomCssStartAction(
+				/*inRoom=*/true, /*localSittingOut=*/true, /*localWatching=*/false,
+				/*locked=*/false, /*postStrikePending=*/true) == Smash4Online::RoomCssStartAction::Block);
 		}
 
 		// 3. BrawlOnline-clear Room CSS status line helper checks.

@@ -2034,6 +2034,30 @@ namespace Smash4Online
 			// Milestone 3: Room summary (matches docs/design/rooms.md - hides code when Invite-only)
 			const auto room = GetEffectiveRoomSnapshot();
 			out.roomSnapshot = room;
+			if (out.inRoomMode && room.inRoom && room.localSlot >= 0 &&
+			    room.localSlot < static_cast<int>(room.slots.size()))
+			{
+				const auto& localSl = room.slots[static_cast<size_t>(room.localSlot)];
+				if (localSl.sittingOut || localSl.watching)
+				{
+					bool cleared = false;
+					bool roomReadyAfter = out.roomLocalReady;
+					bool cssLockedAfter = out.cssLocked;
+					{
+						std::lock_guard lk(g_mtx);
+						cleared = ReconcileRoomLocalReadyAndCssLock(
+							true, room.localSlot, localSl.sittingOut, localSl.watching,
+							g_charPickActive, g_roomLocalReady, g_onlineCssLock);
+						roomReadyAfter = g_roomLocalReady;
+						cssLockedAfter = g_onlineCssLock || (out.state == State::Searching) ||
+							g_roomLocalReady || g_pairedCssLocalReady;
+					}
+					out.roomLocalReady = roomReadyAfter;
+					out.cssLocked = cssLockedAfter;
+					if (cleared)
+						BumpFilterSnapEpoch();
+				}
+			}
 			if (room.inRoom || room.joining)
 			{
 				int occ = 0, rdy = 0, openCnt = 0;
@@ -3166,8 +3190,12 @@ namespace Smash4Online
 				g_mockRoomSnapshot.slots[slot0to7].sittingOut = sitOut;
 				if (sitOut)
 					g_mockRoomSnapshot.slots[slot0to7].ready = false;
-				if (sitOut && slot0to7 == g_mockRoomSnapshot.localSlot)
+				if (slot0to7 == g_mockRoomSnapshot.localSlot)
+				{
 					g_roomLocalReady = false;
+					g_onlineCssLock = false;
+					BumpFilterSnapEpoch();
+				}
 				++g_cssMockVersion;
 				g_cssMsbtRefreshPending = true;
 				return true;
@@ -3180,8 +3208,12 @@ namespace Smash4Online
 			std::lock_guard lk(g_mtx);
 			if (slot0to7 >= 0 && slot0to7 < 4)
 				g_lastCommittedPanel[slot0to7] = {};
-			if (sitOut && slot0to7 == snap.localSlot)
+			if (slot0to7 == snap.localSlot)
+			{
 				g_roomLocalReady = false;
+				g_onlineCssLock = false;
+				BumpFilterSnapEpoch();
+			}
 		}
 		return BrawlOnlineCore::RoomSetSitOut(slot0to7, sitOut);
 	}
@@ -3197,6 +3229,8 @@ namespace Smash4Online
 				sl.watching = watching;
 				sl.ready = false;
 				g_roomLocalReady = false;
+				g_onlineCssLock = false;
+				BumpFilterSnapEpoch();
 				++g_cssMockVersion;
 				g_cssMsbtRefreshPending = true;
 				return true;
@@ -3210,6 +3244,8 @@ namespace Smash4Online
 			if (snap.localSlot >= 0 && snap.localSlot < 4)
 				g_lastCommittedPanel[snap.localSlot] = {};
 			g_roomLocalReady = false;
+			g_onlineCssLock = false;
+			BumpFilterSnapEpoch();
 		}
 		return BrawlOnlineCore::RoomSetWatching(watching);
 	}

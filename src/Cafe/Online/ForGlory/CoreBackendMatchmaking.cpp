@@ -717,7 +717,7 @@ namespace ForGloryOnline::CoreBackend
 			ext.target_slot = hasAction ? targetSlot : smash4_online::kMmTargetSlotNone;
 			ext.max_players = extMaxPlayers;
 			const smash4_online::RoomMemberStateExt* extPtr =
-				(ext.watching || hasAction || ext.max_players > 4u || ext.max_players >= 2u)
+				(ext.watching || hasAction || ext.max_players > 4u)
 					? &ext
 					: nullptr;
 
@@ -2263,7 +2263,8 @@ namespace ForGloryOnline::CoreBackend
 						}
 						EmitLog("SM4M RoomReply(status=" + std::string(smash4_online::matchmaking_error_name(decoded.status)) +
 							", code=" + decoded.room_code + ", players=" + std::to_string(decoded.current_players) +
-							"/" + std::to_string(decoded.max_players) + ")");
+							"/" + std::to_string(decoded.max_players) +
+							(decoded.detail.empty() ? std::string{} : (", detail=" + decoded.detail)) + ")");
 					}
 					else if (decoded.type == smash4_online::MmMsgType::kMatchFound)
 					{

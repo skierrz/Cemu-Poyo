@@ -3660,6 +3660,66 @@ namespace Smash4Online
 		return (roomLocalSlot >= 0 && roomLocalSlot < 4) ? roomLocalSlot : -1;
 	}
 
+	// Reconcile local CSS ready/lock latches against authoritative room slot flags.
+	// Whenever the local player is sitting out or watching (whether via local toggle,
+	// Host Force-Sit-Out, or RoomWatch), both g_roomLocalReady and g_onlineCssLock MUST
+	// clear immediately so CSS input and START un-sit-out are never deadlocked.
+	inline constexpr bool ReconcileRoomLocalReadyAndCssLock(
+		bool inRoom,
+		int localSlot,
+		bool localSittingOut,
+		bool localWatching,
+		bool charPickActive,
+		bool& roomLocalReady,
+		bool& onlineCssLock) noexcept
+	{
+		if (!inRoom || localSlot < 0 || (!localSittingOut && !localWatching))
+			return false;
+		bool changed = false;
+		if (roomLocalReady)
+		{
+			roomLocalReady = false;
+			changed = true;
+		}
+		if (!charPickActive && onlineCssLock)
+		{
+			onlineCssLock = false;
+			changed = true;
+		}
+		return changed;
+	}
+
+	enum class RoomCssStartAction : uint8_t
+	{
+		ProceedNormal = 0,
+		UnSitOut = 1,
+		Block = 2,
+	};
+
+	// Decide what pressing START on Online CSS should do in Room mode:
+	// 1) Block during post-strike char pick or while actively watching RoomWatch (never flip
+	//    g_roomLocalReady / g_onlineCssLock locally while watching).
+	// 2) If sitting out, ALWAYS un-sit-out BEFORE checking `locked` (so even a stale ready/lock
+	//    latch can never deadlock START un-sit-out).
+	// 3) Otherwise block if already locked/ready, else proceed to normal coin/ready lock.
+	inline constexpr RoomCssStartAction ResolveRoomCssStartAction(
+		bool inRoom,
+		bool localSittingOut,
+		bool localWatching,
+		bool locked,
+		bool postStrikePending) noexcept
+	{
+		if (postStrikePending)
+			return RoomCssStartAction::Block;
+		if (inRoom && localWatching)
+			return RoomCssStartAction::Block;
+		if (inRoom && localSittingOut)
+			return RoomCssStartAction::UnSitOut;
+		if (locked)
+			return RoomCssStartAction::Block;
+		return RoomCssStartAction::ProceedNormal;
+	}
+
 	// Resolve effective local room slot when RankedCharPick / Room S4CP is active and
 	// the RoomSnapshot has not yet hydrated localSlot (e.g. Guest jumping straight from
 	// joining -> kMatchFound before RoomReply arrives).

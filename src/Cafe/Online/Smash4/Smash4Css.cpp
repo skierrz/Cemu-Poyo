@@ -3745,26 +3745,27 @@ namespace Smash4Online::Detail
 			liveCid = g_localLiveCostumeId;
 			mode = g_activeSearchMode;
 		}
-		if (locked || postStrikePending)
-			return;
-		if (charPick && !mayLockNow)
-		{
-			if (cpWinSlot >= 0 && cpWinSlot != cpMySlot)
-			{
-				std::lock_guard lk(g_mtx);
-				SetTransientCssErrorLocked("Wait for winner to pick", 2);
-			}
-			return;
-		}
-
 		// Selection entries stay 1:1 with room slots (localSlot = rm.localSlot in Room mode, 0 in 1v1).
+		// Check Room watching / sittingOut BEFORE `locked` so pressing START while sitting out
+		// always un-sits-out cleanly (even if a stale lock existed) and pressing START while
+		// watching RoomWatch never flips local ready/lock latches.
 		BrawlOnlineCore::RoomSnapshot rm{};
+		bool localSittingOut = false;
+		bool localWatching = false;
 		if (inRoom)
+		{
 			rm = GetEffectiveRoomSnapshot();
-		// Pressing START while sitting out immediately re-joins play WITHOUT requiring a
-		// placed coin (cursor is disabled while sitting out) and WITHOUT auto-readying.
-		if (inRoom && rm.localSlot >= 0 && rm.localSlot < static_cast<int>(rm.slots.size()) &&
-		    rm.slots[rm.localSlot].sittingOut)
+			if (rm.localSlot >= 0 && rm.localSlot < static_cast<int>(rm.slots.size()))
+			{
+				localSittingOut = rm.slots[rm.localSlot].sittingOut;
+				localWatching = rm.slots[rm.localSlot].watching;
+			}
+		}
+		const RoomCssStartAction roomStartAction = ResolveRoomCssStartAction(
+			inRoom, localSittingOut, localWatching, locked, postStrikePending);
+		if (roomStartAction == RoomCssStartAction::Block)
+			return;
+		if (roomStartAction == RoomCssStartAction::UnSitOut)
 		{
 			RoomSetSitOut(rm.localSlot, false);
 			{
@@ -3773,6 +3774,15 @@ namespace Smash4Online::Detail
 					g_lastCommittedPanel[rm.localSlot] = {};
 			}
 			g_pendingCssSfx.store(1u, std::memory_order_release);
+			return;
+		}
+		if (charPick && !mayLockNow)
+		{
+			if (cpWinSlot >= 0 && cpWinSlot != cpMySlot)
+			{
+				std::lock_guard lk(g_mtx);
+				SetTransientCssErrorLocked("Wait for winner to pick", 2);
+			}
 			return;
 		}
 		const int localSlot = ResolveLocalCssCursorIdx(inRoom, rm.localSlot);
@@ -4370,6 +4380,18 @@ namespace Smash4Online::Detail
 				rm.inviteOnly ? 1 : 0, static_cast<unsigned>(rm.roomStatus),
 				static_cast<unsigned>(rm.maxPlayers), static_cast<unsigned>(openMask));
 			std::lock_guard lk(g_mtx);
+			if (rm.inRoom && rm.localSlot >= 0 && rm.localSlot < static_cast<int>(rm.slots.size()))
+			{
+				const auto& localSl = rm.slots[static_cast<size_t>(rm.localSlot)];
+				if (ReconcileRoomLocalReadyAndCssLock(
+				        true, rm.localSlot, localSl.sittingOut, localSl.watching,
+				        g_charPickActive, g_roomLocalReady, g_onlineCssLock))
+				{
+					lockedNow = g_onlineCssLock || g_roomLocalReady;
+					BumpFilterSnapEpoch();
+					needMsbtRefresh = true;
+				}
+			}
 			if (g_cssLastRoomRenderKey != rkey)
 			{
 				g_cssLastRoomRenderKey = rkey;
