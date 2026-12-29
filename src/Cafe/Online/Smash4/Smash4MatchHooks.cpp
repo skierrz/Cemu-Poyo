@@ -2225,9 +2225,9 @@ namespace Smash4Online::Detail
 				g_onlineCssSession = true;
 			isOnlineCss = g_onlineCssSession;
 			g_onCssLive = false;
+			g_cssExitingToMenu = false;
 			if (isOnlineCss)
 			{
-				g_cssExitingToMenu = false;
 				g_cssEntryLifecycle.OnCssPush(Rollback::GetBootSwapCount());
 			}
 			g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
@@ -2280,6 +2280,7 @@ namespace Smash4Online::Detail
 		}
 		if (isOnlineCss)
 		{
+			EnsureMenuCommonFullModeIfNeeded(ctx);
 			ApplyOnlineCssRulesAndAutoJoin(true);
 			EnsureMenuBgmRestoredIfNeeded(ctx);
 		}

@@ -1688,7 +1688,7 @@ namespace Smash4Online
 	}
 
 	// Returns true when a forced SceneReplace exits an in-match scene (MeleeScene/PracticeScene)
-	// or stacked offline Training/Stage/Sound scene directly to MeleeLocalSequenceScene,
+	// or stacked offline Training/Stage/Sound/MyMusic scene directly to MeleeLocalSequenceScene,
 	// bypassing State5_ReturnToCSS (0x02177420..0x0217743C) so CSS menu BGM is restored on PushCSS (#321, #346).
 	inline bool ShouldArmMenuBgmRestoreOnSceneReplace(
 		std::string_view curScene,
@@ -1701,7 +1701,8 @@ namespace Smash4Online
 		       curScene == "CharacterSelectTrainingScene" ||
 		       curScene == "SingleTrainingSeqCtrlScene" ||
 		       curScene == "StageSelectScene" ||
-		       curScene == "OptionSoundScene";
+		       curScene == "OptionSoundScene" ||
+		       curScene == "OptionViewMyMusicScene";
 	}
 
 	inline constexpr bool IsRootSequenceSceneReplaceTargetVa(uint32_t nextSceneVa) noexcept
@@ -1711,19 +1712,24 @@ namespace Smash4Online
 		       sanitized == kVaMenuSequenceSceneNameConst;
 	}
 
-	// Retail SceneManager::resetAndReplaceScene (0x033BA394) unwinds stacked parent scenes
-	// in [mgr+0x38 .. mgr+0x3C) in LIFO order (v+0x3C cleanup + v+0x44 finalize + destroy)
-	// before spawning a clean root sequence scene (MeleeLocalSequenceScene / MenuSequenceScene).
-	// Falls back to replaceScene if mgr+0x44->isExiting != 0 (0x033BA3B4 no-ops when exiting),
-	// or for MenuButtonSequenceScene / active MeleeScene / PracticeScene abort paths (#346).
-	inline bool ShouldUseResetAndReplaceScene(
+	// Validates SceneManager parent-scene pointer vector [mgr+0x38 .. mgr+0x3C) matching
+	// USA v304 0x033BA41C..0x033BA428 (MEM2 pointer array, 4-byte aligned, non-empty).
+	inline constexpr bool HasValidStackedParentScenes(
+		uint32_t stackBegin,
+		uint32_t stackEnd) noexcept
+	{
+		return stackBegin >= 0x10000000u &&
+		       stackEnd > stackBegin &&
+		       ((stackEnd - stackBegin) & 3u) == 0u;
+	}
+
+	inline bool NeedsStackUnwindForRootSceneReplace(
 		std::string_view curScene,
 		uint32_t nextSceneVa,
 		bool hasResetAndReplaceScene,
-		bool hasStackedParentScenes,
-		bool currentSceneExiting) noexcept
+		bool hasStackedParentScenes) noexcept
 	{
-		if (!hasResetAndReplaceScene || currentSceneExiting)
+		if (!hasResetAndReplaceScene)
 			return false;
 		if (!IsRootSequenceSceneReplaceTargetVa(nextSceneVa))
 			return false;
@@ -1735,6 +1741,61 @@ namespace Smash4Online
 			return true;
 		return curScene == "CharacterSelectTrainingScene" ||
 		       curScene == "SingleTrainingSeqCtrlScene";
+	}
+
+	enum class PendingSceneReplaceAction : uint8_t
+	{
+		Defer = 0,           // Keep pending target armed until curSceneObj != 0 && isExiting == 0
+		ReplaceScene = 1,    // Invoke SceneManager::replaceScene (0x033B9F18)
+		ResetAndReplace = 2  // Invoke SceneManager::resetAndReplaceScene (0x033BA394)
+	};
+
+	// Retail SceneManager::resetAndReplaceScene (0x033BA394) unwinds stacked parent scenes
+	// in [mgr+0x38 .. mgr+0x3C) in LIFO order (v+0x3C cleanup + v+0x44 finalize + destroy)
+	// before spawning a clean root sequence scene (MeleeLocalSequenceScene / MenuSequenceScene).
+	// Because 0x033BA3B4 no-ops when mgr+0x44->isExiting != 0 (or crashes on null mgr+0x44),
+	// defer WITHOUT consuming the pending target when a stack unwind is required while
+	// curSceneObj == 0 or isExiting != 0 instead of falling back to non-unwinding replaceScene (#346).
+	inline PendingSceneReplaceAction ResolvePendingSceneReplaceAction(
+		std::string_view curScene,
+		uint32_t nextSceneVa,
+		bool hasResetAndReplaceScene,
+		bool hasStackedParentScenes,
+		bool curSceneObjValid,
+		bool currentSceneExiting) noexcept
+	{
+		if (!NeedsStackUnwindForRootSceneReplace(
+		        curScene, nextSceneVa, hasResetAndReplaceScene, hasStackedParentScenes))
+			return PendingSceneReplaceAction::ReplaceScene;
+		if (!curSceneObjValid || currentSceneExiting)
+			return PendingSceneReplaceAction::Defer;
+		return PendingSceneReplaceAction::ResetAndReplace;
+	}
+
+	inline bool ShouldUseResetAndReplaceScene(
+		std::string_view curScene,
+		uint32_t nextSceneVa,
+		bool hasResetAndReplaceScene,
+		bool hasStackedParentScenes,
+		bool currentSceneExiting) noexcept
+	{
+		return ResolvePendingSceneReplaceAction(
+			curScene, nextSceneVa, hasResetAndReplaceScene,
+			hasStackedParentScenes, /*curSceneObjValid=*/!currentSceneExiting,
+			currentSceneExiting) == PendingSceneReplaceAction::ResetAndReplace;
+	}
+
+	// Never switch MenuCommonMgr to full mode BEFORE SceneManager::resetAndReplaceScene unwinds
+	// stacked parent scenes: if SystemIngameCallScene is stacked, its OnExit (0x0224A9D8) frees
+	// the 3D in-game heap [0x102F9E3C] before calling MenuCommonMgr::SwitchMode(mgr, 0).
+	// Post-unwind restoration runs in PushCSS (for MeleeLocalSequenceScene) and MenuButtonOpenView (#346).
+	inline constexpr bool ShouldRestoreMenuCommonBeforeSceneReplace(
+		uint32_t nextSceneVa,
+		bool useResetAndReplace) noexcept
+	{
+		if (useResetAndReplace)
+			return false;
+		return SanitizePendingSceneReplaceTargetVa(nextSceneVa) == kVaMenuSequenceSceneNameConst;
 	}
 	State GetState();
 	MatchLifecyclePhase GetMatchLifecyclePhase() noexcept;
@@ -5555,10 +5616,12 @@ namespace Smash4Online
 		       liveCssFrames >= 25u;
 	}
 
-	// Pure readiness gate for consuming a launcher room/queue handoff IPC (#346).
-	// Permits MenuButtonSequenceScene, settled Online CSS, and settled offline CSS /
-	// Stage Select / Options / Controls / offline Rules scenes, while strictly excluding
-	// boot/title scenes, in-flight sequence/controller transitions, and active gameplay scenes.
+	// Pure readiness gate for consuming a launcher room/queue transition IPC (#346).
+	// Permits MenuButtonSequenceScene, settled Online CSS, and an explicit allowlist of
+	// verified menu-heap-only offline CSS / Stage Select / Options / offline Rules scenes,
+	// while strictly excluding boot/title scenes, in-flight sequence/controller transitions,
+	// active gameplay, SystemIngameCallScene-backed Controls, 3D/StageMake/3DS/Wi-Fi CSS,
+	// Online Stage Striking, and native Online Room Rules.
 	inline bool IsSceneReadyForLauncherTransition(
 		std::string_view curScene,
 		bool hasSceneMgr,
@@ -5567,6 +5630,7 @@ namespace Smash4Online
 		bool onCssLiveFlag,
 		bool cssExitingToMenu,
 		uint32_t liveCssFrames,
+		bool cssSceneObjValid,
 		bool cssEntryTransitionGuarded,
 		bool pendingMenuSeqToCss,
 		bool pendingMenuViewExit,
@@ -5585,7 +5649,9 @@ namespace Smash4Online
 		    curScene == "TrainingScene" ||
 		    curScene == "MeleeTrainingScene" ||
 		    curScene == "SingleKumiteReplayScene" ||
-		    curScene == "OptionViewButtonTryScene")
+		    curScene == "OptionViewButtonScene" ||
+		    curScene == "OptionViewButtonTryScene" ||
+		    curScene == "OptionViewWifiScene")
 			return false;
 
 		if (curScene == "MeleeLocalSequenceScene" ||
@@ -5607,25 +5673,50 @@ namespace Smash4Online
 		{
 			if (onlineCssSession)
 				return IsCssSettledForLauncherHandoff(curScene, onCssLiveFlag, cssExitingToMenu, liveCssFrames);
-			if (!isForGloryMode && !cssExitingToMenu && liveCssFrames >= 25u)
-				return true;
-			return !inNativeRuleFlow;
+			if (!isForGloryMode)
+				return !cssExitingToMenu && liveCssFrames >= 25u;
+			return !cssExitingToMenu && !inNativeRuleFlow && cssSceneObjValid;
 		}
 
+		// Explicit allowlist of verified menu-heap-only offline CharacterSelect scenes
+		// (rejects StageMake, Customize, 3ds, Record, and all retail Wi-Fi CSS scenes).
 		if (curScene == "CharacterSelectTrainingScene" ||
-		    curScene == "CharacterSelect8PlayerScene" ||
 		    curScene == "CharacterSelectMelee8Scene" ||
+		    curScene == "CharacterSelect8PlayerScene" ||
 		    curScene == "CharacterSelectSpecialScene" ||
-		    curScene.starts_with("CharacterSelect"))
+		    curScene == "CharacterSelectSimpleScene" ||
+		    curScene == "CharacterSelectSimpleMultiScene" ||
+		    curScene == "CharacterSelectAllstarScene" ||
+		    curScene == "CharacterSelectAllstarMultiScene" ||
+		    curScene == "CharacterSelectEventScene" ||
+		    curScene == "CharacterSelectEventMultiScene" ||
+		    curScene == "CharacterSelectBombScene" ||
+		    curScene == "CharacterSelectBombMultiScene" ||
+		    curScene == "CharacterSelectHomerunContestScene" ||
+		    curScene == "CharacterSelectHomerunContestMultiCombiScene" ||
+		    curScene == "CharacterSelectHomerunContestMultiVsScene" ||
+		    curScene == "CharacterSelectKumiteScene" ||
+		    curScene == "CharacterSelectKumiteMultiScene" ||
+		    curScene == "CharacterSelectOrderMasterScene" ||
+		    curScene == "CharacterSelectOrderCrazyScene" ||
+		    curScene == "CharacterSelectFigureRushScene")
 			return true;
 
 		if (curScene == "StageSelectScene")
 			return !inOnlineStageStrike;
 
-		if (curScene.starts_with("OptionView") || curScene == "OptionSoundScene")
+		// Explicit allowlist of verified menu-heap-only Options scenes
+		// (OptionViewButtonScene & OptionViewButtonTryScene run under SystemIngameCallScene 3D heap).
+		if (curScene == "OptionViewNameScene" ||
+		    curScene == "OptionViewProfileScene" ||
+		    curScene == "OptionViewMyMusicScene" ||
+		    curScene == "OptionSoundScene")
 			return true;
 
-		if (curScene.starts_with("RuleView"))
+		if (curScene == "RuleViewRuleScene" ||
+		    curScene == "RuleViewRuleSpScene" ||
+		    curScene == "RuleViewItemSwitchScene" ||
+		    curScene == "RuleViewStageSwitchScene")
 			return !inNativeRuleFlow;
 
 		return false;
@@ -6038,6 +6129,14 @@ namespace Smash4Online
 		if (readyForLauncherTransition)
 			return true;
 		return IsGenuineBootProgressionSceneForCurtain(curScene);
+	}
+
+	inline constexpr bool ShouldClearBootJoinCurtainImmediately(
+		bool inMeleeScene,
+		bool inPracticeQueue,
+		State curState) noexcept
+	{
+		return inMeleeScene || inPracticeQueue || curState == State::StageStriking;
 	}
 
 	// S4SS 64-byte StageStrikePacket::flags bit definitions (version 2 backward-compatible)

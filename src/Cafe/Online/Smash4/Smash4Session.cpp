@@ -4724,22 +4724,26 @@ namespace Smash4Online
 
 			// Wait until MenuButtonSequenceScene, a settled Online CSS (cssUpdateFrame >= 25),
 			// or a settled offline CSS / Stage Select / Options / Rules scene is live before
-			// consuming launcher room/queue handoffs - never replace transition or gameplay scenes (#346).
+			// consuming launcher room/queue requests - never replace transition or gameplay scenes (#346).
 			uint32_t liveCssFrames = 0u;
+			bool cssSceneObjValidNow = false;
 			bool cssEntryTransitionGuarded = false;
 			bool onlineCssSessionFlag = false;
 			bool hasSceneMgrNow = false;
-			const bool pendingMenuSeqToCssNow = g_pendingMenuSeqToCss.load(std::memory_order_acquire);
-			const bool pendingMenuViewExitNow = g_pendingMenuViewExit.load(std::memory_order_acquire);
+			bool pendingMenuSeqToCssNow = false;
+			bool pendingMenuViewExitNow = false;
 			const bool inMeleeSceneNow = g_inMeleeScene.load(std::memory_order_acquire);
 			const bool inOnlineStageStrikeNow = g_inOnlineStageStrike.load(std::memory_order_acquire);
 			{
 				std::lock_guard lk(g_mtx);
 				liveCssFrames = g_cssUpdateFrame;
+				cssSceneObjValidNow = (g_cssSceneThis >= 0x10000000u);
 				cssExitingFlag = g_cssExitingToMenu;
 				onCssLiveFlag = g_onCssLive;
 				onlineCssSessionFlag = g_onlineCssSession;
 				hasSceneMgrNow = (g_sceneMgrThis >= 0x01000000u);
+				pendingMenuSeqToCssNow = g_pendingMenuSeqToCss.load(std::memory_order_acquire);
+				pendingMenuViewExitNow = g_pendingMenuViewExit.load(std::memory_order_acquire);
 				cssEntryTransitionGuarded = IsOnlineCssEntryTransitionGuarded(
 					g_cssEntryLifecycle,
 					Rollback::GetBootSwapCount(),
@@ -4747,21 +4751,24 @@ namespace Smash4Online
 					pendingMenuSeqToCssNow,
 					pendingMenuViewExitNow);
 			}
-			const bool fgReadyForLauncherTransition = IsSceneReadyForLauncherTransition(
-				curScene,
-				hasSceneMgrNow,
-				IsForGloryMode(),
-				onlineCssSessionFlag,
-				onCssLiveFlag,
-				cssExitingFlag,
-				liveCssFrames,
-				cssEntryTransitionGuarded,
-				pendingMenuSeqToCssNow,
-				pendingMenuViewExitNow,
-				inMeleeSceneNow,
-				inPractice,
-				inOnlineStageStrikeNow,
-				inNativeRules);
+			const bool fgReadyForLauncherTransition =
+				!cssEntryTransitionGuarded &&
+				IsSceneReadyForLauncherTransition(
+					curScene,
+					hasSceneMgrNow,
+					IsForGloryMode(),
+					onlineCssSessionFlag,
+					onCssLiveFlag,
+					cssExitingFlag,
+					liveCssFrames,
+					cssSceneObjValidNow,
+					cssEntryTransitionGuarded,
+					pendingMenuSeqToCssNow,
+					pendingMenuViewExitNow,
+					inMeleeSceneNow,
+					inPractice,
+					inOnlineStageStrikeNow,
+					inNativeRules);
 			if (!g_launcherSeqInitialized)
 			{
 				g_launcherSeqInitialized = true;
@@ -4826,7 +4833,7 @@ namespace Smash4Online
 			}
 			if (g_bootJoinCurtainActive.load(std::memory_order_acquire))
 			{
-				if (inMeleeSceneNow || curState == State::StageStriking)
+				if (ShouldClearBootJoinCurtainImmediately(inMeleeSceneNow, inPractice, curState))
 				{
 					ClearBootJoinCurtain();
 				}
@@ -5105,6 +5112,10 @@ namespace Smash4Online
 							}
 							cemuLog_log(LogType::Force, "[Smash4OnlineUI] Explicit harness autoQueue opt-in (mode={}) -> starting matchmaking (rebuild={})",
 								static_cast<int>(lmode), needAutoQueueCssRebuild ? 1 : 0);
+						}
+						else
+						{
+							ClearBootJoinCurtain();
 						}
 						curState = GetState();
 					}
