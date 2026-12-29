@@ -118,15 +118,57 @@ namespace
 		if (g_cfgPath.empty())
 			return;
 		std::error_code ec;
-		std::filesystem::create_directories(g_cfgPath.parent_path(), ec);
-		std::ofstream f(g_cfgPath, std::ios::trunc);
-		if (!f)
-			return;
-		f << "[Online]\n";
-		f << "ChatTextSize = " << g_cfgTextSize << "\n";
-		f << "ChatWindow = " << g_cfgWindow << "\n";
-		f << "DisableChat = " << (g_cfgDisableChat ? "true" : "false") << "\n";
-		f << "ChatKey = " << g_cfgChatKey << "\n";
+		const auto parent = g_cfgPath.parent_path();
+		if (!parent.empty())
+			std::filesystem::create_directories(parent, ec);
+
+		const std::string payload = fmt::format(
+			"[Online]\n"
+			"ChatTextSize = {}\n"
+			"ChatWindow = {}\n"
+			"DisableChat = {}\n"
+			"ChatKey = {}\n",
+			g_cfgTextSize,
+			g_cfgWindow,
+			g_cfgDisableChat ? "true" : "false",
+			g_cfgChatKey);
+
+		std::filesystem::path tmpPath = g_cfgPath;
+		tmpPath += ".tmp";
+		{
+			std::ofstream f(tmpPath, std::ios::binary | std::ios::trunc);
+			if (!f)
+				return;
+			f.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+			f.flush();
+			if (!f.good())
+			{
+				f.close();
+				std::filesystem::remove(tmpPath, ec);
+				return;
+			}
+		}
+#if defined(_WIN32)
+		if (!::MoveFileExW(tmpPath.c_str(), g_cfgPath.c_str(),
+		                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+		{
+			std::filesystem::rename(tmpPath, g_cfgPath, ec);
+			if (ec)
+			{
+				std::ofstream direct(g_cfgPath, std::ios::binary | std::ios::trunc);
+				if (direct)
+				{
+					direct.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+					direct.flush();
+				}
+				std::filesystem::remove(tmpPath, ec);
+			}
+		}
+#else
+		std::filesystem::rename(tmpPath, g_cfgPath, ec);
+		if (ec)
+			std::filesystem::remove(tmpPath, ec);
+#endif
 	}
 
 	void LoadConfigLocked()
@@ -320,6 +362,8 @@ namespace
 		bool menuWasTyping = false;
 
 		bool placed = false;
+		bool configLoaded = false;
+		bool needsPlace = false;
 		bool customPos = false;
 		ImVec2 display{};
 		float lastSafeX = 0.0f;
@@ -329,32 +373,16 @@ namespace
 		float lastTopClr = 0.0f;
 		float lastScale = 1.0f;
 		bool lastInMatch = false;
-		bool lastIsSpectate = false;
 		int spectateToggleReq = 0; // +1 expand from collapsed pill click, -1 collapse from Hide button
 		bool spectateViewersRequested = false;
 		uint64_t spectateViewersReqGroup = 0;
 		Geometry applied{};
-		// User's persisted/explicit collapse preference (updated only by user toggles or loaded config,
-		// Persistent user collapse preference (true = starts minimized on fresh profiles; once
-		// the player explicitly opens chat, false persists across CSS/Matches/Rooms/Restarts and
-		// is never overwritten by transient SetForceOpen() session-teardown calls or auto-collapse).
-		bool userCollapsed = true;
-		bool hasForceOverride = false;
-		bool restoreCollapsedOnActive = false;
+		// Single authoritative collapse state machine (see CollapseState / StepCollapseState).
+		CollapseState collapseState{};
 		bool interacting = false;
 
 		bool drawnCollapsed = false;
-		bool peek = false;
-		bool foldBack = false;
 		uint64_t readUpTo = 0;
-
-		uint64_t groupNumber = 0;
-		bool allIgnored = false;
-		bool onStageSelect = false;
-		bool stageSelectAutoCollapsed = false;
-		bool collapse = false;
-		bool expand = false;
-		bool autoCollapsed = false;
 
 		bool openMenu = false;
 		std::string menuUid;
@@ -1892,6 +1920,122 @@ std::string FormatSpectatorViewersLine(
 	return out;
 }
 
+CollapseStepResult StepCollapseState(CollapseState& st, const CollapseStepInput& in) noexcept
+{
+	CollapseStepResult res{};
+	if (!in.active)
+	{
+		st.hasForceOverride = false;
+		st.forceCollapsed = false;
+		st.peek = false;
+		st.stageSelectAutoCollapsed = false;
+		st.prevActive = false;
+		st.prevOnCss = false;
+		st.prevOnStageSelect = false;
+		st.prevInMatch = false;
+		st.prevIsSpectate = false;
+		st.lastEffectiveCollapsed = EffectiveCollapsed(st);
+		res.collapsed = st.lastEffectiveCollapsed;
+		return res;
+	}
+
+	const bool firstActive = !st.initialized || !st.prevActive;
+	const bool groupChanged = !st.initialized || (in.groupNumber != st.prevGroupNumber);
+	const bool spectateChanged = st.initialized && st.prevActive && (in.isSpectate != st.prevIsSpectate);
+	const bool stageSelectChanged = st.initialized && st.prevActive && (in.onStageSelect != st.prevOnStageSelect);
+	const bool matchStarted = st.initialized && st.prevActive && (!st.prevInMatch && in.inMatch);
+	const bool cssChanged = st.initialized && st.prevActive && (in.onCss != st.prevOnCss);
+
+	// 1. Group transitions clear transient overrides & peek, and recompute all-ignored.
+	if (groupChanged)
+	{
+		st.hasForceOverride = false;
+		st.forceCollapsed = false;
+		if (st.peek)
+		{
+			st.peek = false;
+			res.clearTypingForSceneChange = true;
+		}
+		st.ignoredAutoCollapsed = in.allIgnored;
+	}
+	else if (in.allIgnored && !st.prevAllIgnored)
+	{
+		st.ignoredAutoCollapsed = true;
+		if (st.peek)
+		{
+			st.peek = false;
+			res.clearTypingForSceneChange = true;
+		}
+	}
+	else if (!in.allIgnored && st.prevAllIgnored)
+	{
+		st.ignoredAutoCollapsed = false;
+	}
+
+	// 2. Scene / match-start / spectate transitions fold back any temporary peek without
+	//    mutating userCollapsed.
+	if (st.peek && (matchStarted || stageSelectChanged || cssChanged || spectateChanged))
+	{
+		st.peek = false;
+		res.clearTypingForSceneChange = true;
+	}
+
+	// 3. Stage Select temporary auto-collapse (never mutates userCollapsed; leaving SSS
+	//    naturally restores userCollapsed: stays minimized if true, opens if false).
+	if (in.isSpectate)
+	{
+		st.stageSelectAutoCollapsed = false;
+	}
+	else if (in.onStageSelect && (!st.prevOnStageSelect || firstActive))
+	{
+		const bool effectivelyTyping = in.wasTyping && !res.clearTypingForSceneChange;
+		if (!effectivelyTyping && !st.peek)
+			st.stageSelectAutoCollapsed = true;
+	}
+	else if (!in.onStageSelect)
+	{
+		st.stageSelectAutoCollapsed = false;
+	}
+
+	// 4. Explicit pre-Begin user toggle (chevron click / spectate pill / Hide button).
+	if (in.userToggled)
+	{
+		ApplyExplicitUserToggle(st, in.userToggleTargetCollapsed);
+		res.userPreferenceChanged = true;
+	}
+
+	// 5. Transient programmatic SetForceOpen (never mutates userCollapsed or chat-ui.ini).
+	if (in.forceOpenReq != 0)
+	{
+		st.hasForceOverride = true;
+		st.forceCollapsed = (in.forceOpenReq < 0);
+		st.peek = false;
+		st.stageSelectAutoCollapsed = false;
+		st.ignoredAutoCollapsed = false;
+		res.forceApplied = true;
+	}
+
+	// 6. Hotkey Activate (T): if currently collapsed, open as temporary peek without
+	//    mutating userCollapsed or chat-ui.ini.
+	if (in.activateReq)
+	{
+		if (EffectiveCollapsed(st))
+			st.peek = true;
+	}
+
+	st.initialized = true;
+	st.prevActive = true;
+	st.prevOnCss = in.onCss;
+	st.prevOnStageSelect = in.onStageSelect;
+	st.prevInMatch = in.inMatch;
+	st.prevIsSpectate = in.isSpectate;
+	st.prevAllIgnored = in.allIgnored;
+	st.prevGroupNumber = in.groupNumber;
+	st.lastEffectiveCollapsed = EffectiveCollapsed(st);
+	res.collapsed = st.lastEffectiveCollapsed;
+	return res;
+}
+
 void Display(const FrameInput& f)
 {
 	EnsureClipboardInstalled();
@@ -1919,12 +2063,11 @@ void Display(const FrameInput& f)
 		g_lastRect = {};
 		g_activate.store(false, std::memory_order_release);
 		g_forceOpenReq.store(0, std::memory_order_release);
-		if (s.hasForceOverride)
-		{
-			s.applied.collapsed = s.userCollapsed;
-			s.hasForceOverride = false;
-			s.restoreCollapsedOnActive = true;
-		}
+		s.spectateToggleReq = 0;
+		CollapseStepInput inactiveIn{};
+		inactiveIn.active = false;
+		(void)StepCollapseState(s.collapseState, inactiveIn);
+		s.applied.collapsed = s.collapseState.userCollapsed;
 		s.interacting = false;
 		StopTyping(f);
 		return;
@@ -1946,19 +2089,13 @@ void Display(const FrameInput& f)
 		// Discard any session-teardown SetForceOpen(false) queued when leaving a match/room
 		// so it never leaks into the next active session and forces chat minimized.
 		g_forceOpenReq.store(0, std::memory_order_release);
-		if (s.hasForceOverride)
-		{
-			s.applied.collapsed = s.userCollapsed;
-			s.hasForceOverride = false;
-			s.restoreCollapsedOnActive = true;
-		}
+		s.spectateToggleReq = 0;
+		CollapseStepInput inactiveIn{};
+		inactiveIn.active = false;
+		(void)StepCollapseState(s.collapseState, inactiveIn);
+		s.applied.collapsed = s.collapseState.userCollapsed;
 		s.interacting = false;
 		StopTyping(f);
-		if (s.peek)
-		{
-			s.peek = false;
-			s.foldBack = true;
-		}
 		return;
 	}
 
@@ -1970,48 +2107,7 @@ void Display(const FrameInput& f)
 		if (s.atBottom)
 			s.scrollToBottom = true;
 	}
-	// Track ignored-all auto-collapse transitions per group
 	const bool ignoredAll = AllOthersIgnored(f);
-	if (f.groupNumber != s.groupNumber)
-	{
-		s.groupNumber = f.groupNumber;
-		if (s.hasForceOverride)
-		{
-			s.applied.collapsed = s.userCollapsed;
-			s.hasForceOverride = false;
-			s.restoreCollapsedOnActive = true;
-		}
-		s.collapse = ignoredAll;
-		s.expand = !ignoredAll && s.autoCollapsed && !f.onStageSelect;
-	}
-	else if (ignoredAll && !s.allIgnored)
-	{
-		s.collapse = true;
-		s.expand = false;
-	}
-	s.allIgnored = ignoredAll;
-
-	// Auto-collapse Chat (T) on Stage Select so it never covers the native header or stage preview;
-	// players can still expand it anytime with T or by clicking the top-right pill.
-	if (f.onStageSelect && (!s.onStageSelect || !s.placed))
-	{
-		if (!s.wasTyping && !s.peek)
-		{
-			s.collapse = true;
-			s.expand = false;
-			s.stageSelectAutoCollapsed = true;
-		}
-	}
-	else if (!f.onStageSelect && s.onStageSelect)
-	{
-		if (s.stageSelectAutoCollapsed)
-		{
-			s.stageSelectAutoCollapsed = false;
-			if (!ignoredAll)
-				s.expand = true;
-		}
-	}
-	s.onStageSelect = f.onStageSelect;
 
 	// Pick crisp ImGui font sized to fontPx (precaches native TTF font at exact pixel height).
 	// Scale chatFont->Scale BEFORE PushFont() and Begin() so the collapsed title bar ("> Chat (T)"),
@@ -2045,39 +2141,11 @@ void Display(const FrameInput& f)
 
 	const ImGuiIO& io = ImGui::GetIO();
 	ImGuiWindow* const existingWin = ImGui::FindWindowByName(kWindowId);
-	if ((!s.placed || f.isSpectate) && existingWin != nullptr)
-		existingWin->WantCollapseToggle = false;
-	const int spectateToggle = f.isSpectate ? std::exchange(s.spectateToggleReq, 0) : 0;
-	if (!f.isSpectate)
-		s.spectateToggleReq = 0;
-	const bool userToggled = f.isSpectate
-		? (s.placed && spectateToggle != 0)
-		: (s.placed && existingWin != nullptr && existingWin->WantCollapseToggle);
-	bool collapsed = f.isSpectate
-		? (spectateToggle != 0 ? (spectateToggle < 0) : s.drawnCollapsed)
-		: (existingWin && (existingWin->Collapsed != existingWin->WantCollapseToggle));
-	if (userToggled)
-	{
-		s.peek = false;
-		s.autoCollapsed = false;
-		s.stageSelectAutoCollapsed = false;
-		s.hasForceOverride = false;
-		s.restoreCollapsedOnActive = false;
-		// ImGui 1.89.5 applies SetNextWindowCollapsed BEFORE processing WantCollapseToggle
-		// inside Begin(), without clearing WantCollapseToggle in SetWindowCollapsed().
-		// Consume WantCollapseToggle here now that `collapsed` has incorporated it, so
-		// Begin() does not double-toggle window->Collapsed right back to its previous state.
-		if (existingWin != nullptr)
-			existingWin->WantCollapseToggle = false;
-		// Persist user's explicit collapse/expand choice immediately for the rest of the session
-		// (and to chat-ui.ini when configured) so matches/CSS transitions honor it faithfully.
-		s.userCollapsed = collapsed;
-		s.applied.collapsed = collapsed;
-		SaveGeometry(s.applied, s.customPos, io.DisplaySize);
-	}
 
+	const bool wasPlaced = s.placed;
+	const bool wasActive = s.collapseState.prevActive;
+	const bool isSpectateChanged = s.collapseState.initialized && (f.isSpectate != s.collapseState.prevIsSpectate);
 	const float topClrNow = f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx);
-	const bool isSpectateChanged = (f.isSpectate != s.lastIsSpectate);
 	const bool layoutMetricsChanged =
 		std::abs(f.safeX - s.lastSafeX) > 0.5f || std::abs(f.safeY - s.lastSafeY) > 0.5f ||
 		std::abs(f.safeW - s.lastSafeW) > 0.5f || std::abs(f.safeH - s.lastSafeH) > 0.5f ||
@@ -2086,40 +2154,48 @@ void Display(const FrameInput& f)
 	const bool inMatchChanged = (f.inMatch != s.lastInMatch);
 	if (isSpectateChanged)
 		s.spectateViewersRequested = false;
-	bool place = false;
-	if (!s.placed || io.DisplaySize.x != s.display.x || io.DisplaySize.y != s.display.y)
+
+	bool place = std::exchange(s.needsPlace, false);
+	if (existingWin == nullptr)
+		place = true;
+	const bool displayChanged = (io.DisplaySize.x != s.display.x || io.DisplaySize.y != s.display.y);
+	if (!s.placed || displayChanged)
 	{
-		const bool wasPlaced = s.placed;
 		s.display = io.DisplaySize;
-		const auto loaded = LoadGeometry(io.DisplaySize, f, fontPx);
+		const bool validDisplay = (io.DisplaySize.x > 0.0f && io.DisplaySize.y > 0.0f);
+		const auto loaded = validDisplay ? LoadGeometry(io.DisplaySize, f, fontPx) : std::nullopt;
 		if (loaded.has_value())
 		{
 			s.customPos = loaded->customPos;
 			s.applied = loaded->geom;
-			s.userCollapsed = s.applied.collapsed;
-			s.hasForceOverride = false;
+			if (!s.configLoaded)
+			{
+				s.collapseState.userCollapsed = loaded->geom.collapsed;
+				s.configLoaded = true;
+			}
+			s.applied.collapsed = s.collapseState.userCollapsed;
 			if (loaded->needsMigrationSave)
 				SaveGeometry(s.applied, s.customPos, io.DisplaySize);
 		}
 		else
 		{
 			Geometry def = DefaultGeometry(f, fontPx);
-			if (wasPlaced)
-				def.collapsed = s.applied.collapsed;
-			else
-				s.userCollapsed = def.collapsed;
+			if (!s.configLoaded && validDisplay)
+			{
+				s.collapseState.userCollapsed = def.collapsed;
+				s.configLoaded = true;
+			}
+			def.collapsed = s.collapseState.userCollapsed;
 			s.customPos = false;
 			s.applied = def;
 		}
-		collapsed = (s.applied.collapsed || s.autoCollapsed) && !s.peek;
-		s.restoreCollapsedOnActive = false;
 		s.placed = true;
 		place = true;
 	}
 	else if (!s.customPos && layoutMetricsChanged)
 	{
 		Geometry def = DefaultGeometry(f, fontPx);
-		def.collapsed = s.applied.collapsed;
+		def.collapsed = s.collapseState.userCollapsed;
 		s.applied = def;
 		place = true;
 	}
@@ -2136,52 +2212,80 @@ void Display(const FrameInput& f)
 	s.lastTopClr = topClrNow;
 	s.lastScale = f.scale;
 	s.lastInMatch = f.inMatch;
-	s.lastIsSpectate = f.isSpectate;
 
-	if (s.restoreCollapsedOnActive)
+	// Never derive collapse state from existingWin->Collapsed (spectate forces it false and
+	// context recreation sets existingWin == nullptr). Consume only explicit user toggle signals.
+	const bool canProcessPreToggle = wasPlaced && wasActive && !isSpectateChanged;
+	if ((!canProcessPreToggle || f.isSpectate) && existingWin != nullptr)
+		existingWin->WantCollapseToggle = false;
+	const int spectateToggle = (canProcessPreToggle && f.isSpectate)
+		? std::exchange(s.spectateToggleReq, 0) : 0;
+	if (!f.isSpectate || !canProcessPreToggle)
+		s.spectateToggleReq = 0;
+
+	bool preUserToggle = false;
+	bool preUserToggleTarget = s.collapseState.userCollapsed;
+	if (canProcessPreToggle)
 	{
-		collapsed = (s.applied.collapsed || s.autoCollapsed) && !s.peek;
-		s.restoreCollapsedOnActive = false;
+		if (f.isSpectate && spectateToggle != 0)
+		{
+			preUserToggle = true;
+			preUserToggleTarget = (spectateToggle < 0);
+		}
+		else if (!f.isSpectate && existingWin != nullptr && existingWin->WantCollapseToggle)
+		{
+			// ImGui 1.89.5 applies SetNextWindowCollapsed BEFORE processing WantCollapseToggle
+			// inside Begin(), without clearing WantCollapseToggle in SetWindowCollapsed().
+			// Consume WantCollapseToggle here so Begin() does not double-toggle it back.
+			existingWin->WantCollapseToggle = false;
+			preUserToggle = true;
+			preUserToggleTarget = !s.collapseState.lastEffectiveCollapsed;
+		}
+	}
+
+	const int forceReq = g_forceOpenReq.exchange(0, std::memory_order_acq_rel);
+	const bool activateReq = g_activate.exchange(false, std::memory_order_acq_rel);
+
+	CollapseStepInput stepIn{};
+	stepIn.active = true;
+	stepIn.onCss = f.onCss;
+	stepIn.onStageSelect = f.onStageSelect;
+	stepIn.inMatch = f.inMatch;
+	stepIn.isSpectate = f.isSpectate;
+	stepIn.allIgnored = ignoredAll;
+	stepIn.wasTyping = s.wasTyping;
+	stepIn.groupNumber = f.groupNumber;
+	stepIn.userToggled = preUserToggle;
+	stepIn.userToggleTargetCollapsed = preUserToggleTarget;
+	stepIn.forceOpenReq = forceReq;
+	stepIn.activateReq = activateReq;
+
+	const CollapseStepResult stepRes = StepCollapseState(s.collapseState, stepIn);
+	bool userToggled = stepRes.userPreferenceChanged;
+	if (stepRes.userPreferenceChanged)
+	{
+		s.configLoaded = true;
+		s.applied.collapsed = s.collapseState.userCollapsed;
+		SaveGeometry(s.applied, s.customPos, io.DisplaySize);
+	}
+	if (stepRes.forceApplied)
 		place = true;
-	}
-	if (s.foldBack)
+	if (stepRes.clearTypingForSceneChange)
 	{
-		collapsed = true;
-		s.foldBack = false;
+		s.focusInput = false;
+		StopTyping(f);
+		if (ImGui::GetActiveID() != 0)
+			ImGui::ClearActiveID();
 	}
-	if (s.collapse)
+	if (activateReq)
 	{
-		collapsed = true;
-		s.autoCollapsed = true;
-		s.collapse = false;
-		s.peek = false;
-	}
-	else if (s.expand)
-	{
-		collapsed = s.applied.collapsed && !s.peek;
-		s.autoCollapsed = false;
-		s.expand = false;
-	}
-	if (const int forceReq = g_forceOpenReq.exchange(0, std::memory_order_acq_rel); forceReq != 0)
-	{
-		collapsed = (forceReq < 0);
-		s.peek = false;
-		s.autoCollapsed = false;
-		s.stageSelectAutoCollapsed = false;
-		s.applied.collapsed = collapsed;
-		s.hasForceOverride = true;
-		place = true;
-	}
-	if (g_activate.exchange(false, std::memory_order_acq_rel))
-	{
-		if (collapsed)
-			s.peek = true;
-		collapsed = false;
 		// Prevent any stray character from the chat hotkey frame from landing in ##input.
 		ImGui::GetIO().ClearInputCharacters();
 		s.focusInput = true;
 		s.refocusFrames = kRefocusFrames;
 	}
+
+	const bool collapsed = stepRes.collapsed;
 
 	const int unread = collapsed ? UnreadCount(f) : 0;
 	const std::string title = MakeTitle(unread);
@@ -2268,7 +2372,7 @@ void Display(const FrameInput& f)
 	const bool inMatchIdle = (f.lastMessageMs == 0u) ||
 	                         (now >= f.lastMessageMs && (now - f.lastMessageMs) >= kFadeAfterMs);
 	const bool faded = !f.isSpectate && f.inMatch && !collapsed && !s.wasTyping && !s.focusInput &&
-	                   !s.hovered && !s.interacting && !s.peek &&
+	                   !s.hovered && !s.interacting && !s.collapseState.peek &&
 	                   !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) &&
 	                   inMatchIdle;
 	g_lastRect.alpha = faded ? kFadedAlpha : 1.0f;
@@ -2329,12 +2433,19 @@ void Display(const FrameInput& f)
 	const bool nowCollapsed = f.isSpectate ? collapsed : ImGui::IsWindowCollapsed();
 	if (!f.isSpectate && nowCollapsed != collapsed)
 	{
-		s.peek = false;
+		// Title-bar double-click handled synchronously inside ImGui::Begin() is an explicit
+		// user toggle; persist immediately and preserve any custom drag position on expand.
+		userToggled = true;
+		ApplyExplicitUserToggle(s.collapseState, nowCollapsed);
+		s.configLoaded = true;
+		s.applied.collapsed = nowCollapsed;
+		SaveGeometry(s.applied, s.customPos, io.DisplaySize);
 		if (!nowCollapsed)
 		{
-			const Geometry clamped = ClampGeometry(s.applied, f, fontPx);
+			const Geometry clamped = ClampGeometryForState(s.applied, s.customPos, f, fontPx);
 			ImGui::SetWindowPos(clamped.pos, ImGuiCond_Always);
 			ImGui::SetWindowSize(clamped.size, ImGuiCond_Always);
+			s.needsPlace = true;
 		}
 	}
 	if (nowCollapsed && !s.drawnCollapsed && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows))
@@ -2377,11 +2488,6 @@ void Display(const FrameInput& f)
 	}
 	else if (open)
 	{
-		if (!s.peek)
-		{
-			s.autoCollapsed = false;
-			s.stageSelectAutoCollapsed = false;
-		}
 		s.readUpTo = s.newestLine;
 
 		if (f.isSpectate)
@@ -2596,14 +2702,8 @@ void Display(const FrameInput& f)
 	g_lastRect.y0 = winPosNow.y;
 	g_lastRect.x1 = winPosNow.x + winSizeNow.x;
 	g_lastRect.y1 = winPosNow.y + ((nowCollapsed && !f.isSpectate) ? ImGui::GetFrameHeight() : winSizeNow.y);
-	if (!s.autoCollapsed && !s.peek && nowCollapsed != s.applied.collapsed)
-	{
-		s.userCollapsed = nowCollapsed;
-		s.applied.collapsed = nowCollapsed;
-		s.hasForceOverride = false;
-		SaveGeometry(s.applied, s.customPos, io.DisplaySize);
-	}
-	nowGeom.collapsed = s.applied.collapsed;
+	s.collapseState.lastEffectiveCollapsed = nowCollapsed;
+	nowGeom.collapsed = s.collapseState.userCollapsed;
 	s.drawnCollapsed = nowCollapsed;
 	g_linesShown.store(!nowCollapsed, std::memory_order_release);
 	g_shown.store(true, std::memory_order_release);
@@ -2637,7 +2737,7 @@ void Display(const FrameInput& f)
 			if (resized)
 				s.applied.size = nowGeom.size;
 			Geometry toSave = s.applied;
-			toSave.collapsed = s.hasForceOverride ? s.userCollapsed : s.applied.collapsed;
+			toSave.collapsed = s.collapseState.userCollapsed;
 			SaveGeometry(toSave, true, io.DisplaySize);
 		}
 	}
@@ -2664,11 +2764,31 @@ void Display(const FrameInput& f)
 	const bool wasTyping = s.wasTyping;
 	s.wasTyping = typing || guard;
 	g_typing.store(s.wasTyping, std::memory_order_release);
-	if (s.peek && wasTyping && !s.wasTyping)
+	const bool anyPopupOpen = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
+	if (s.collapseState.peek)
 	{
-		s.peek = false;
-		s.foldBack = !(s.hovered && (ImGui::IsMouseDown(ImGuiMouseButton_Left) ||
-		                             ImGui::IsMouseReleased(ImGuiMouseButton_Left)));
+		const bool clickInsideChat =
+			s.hovered && (ImGui::IsMouseDown(ImGuiMouseButton_Left) ||
+			              ImGui::IsMouseReleased(ImGuiMouseButton_Left) ||
+			              ImGui::IsMouseDown(ImGuiMouseButton_Right) ||
+			              ImGui::IsMouseReleased(ImGuiMouseButton_Right));
+		const bool clickedOutside =
+			!s.hovered && !anyPopupOpen &&
+			(ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
+			 ImGui::IsMouseClicked(ImGuiMouseButton_Right));
+		const bool escWhileNotTyping =
+			!s.wasTyping && !anyPopupOpen && ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+		const bool finishedTypingOutsideOrKey =
+			wasTyping && !s.wasTyping && (!clickInsideChat && !anyPopupOpen);
+		if (finishedTypingOutsideOrKey || clickedOutside || escWhileNotTyping)
+		{
+			s.collapseState.peek = false;
+			if (clickedOutside && s.wasTyping)
+			{
+				s.focusInput = false;
+				StopTyping(f);
+			}
+		}
 	}
 	if (f.blockKeyboardFn)
 		f.blockKeyboardFn(s.wasTyping);

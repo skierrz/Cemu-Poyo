@@ -123,6 +123,81 @@ namespace ForGloryOnline::OnlineChatUi
 	// Explicitly expand or collapse the chat window (e.g. harness). Thread-safe.
 	void SetForceOpen(bool open) noexcept;
 
+	// Authoritative collapse preference and transient override state machine.
+	// `userCollapsed` is the single source of truth for minimized vs expanded and is
+	// mutated ONLY by initial config load (chat-ui.ini) or an explicit user toggle
+	// (collapse chevron click, title-bar double-click, or spectate pill / Hide button).
+	// Transient overrides (`peek`, `hasForceOverride`, `stageSelectAutoCollapsed`,
+	// `ignoredAutoCollapsed`) never mutate `userCollapsed` or chat-ui.ini.
+	struct CollapseState
+	{
+		bool userCollapsed = true;
+		bool hasForceOverride = false;
+		bool forceCollapsed = false;
+		bool stageSelectAutoCollapsed = false;
+		bool ignoredAutoCollapsed = false;
+		bool peek = false;
+
+		bool initialized = false;
+		bool prevActive = false;
+		bool prevOnCss = false;
+		bool prevOnStageSelect = false;
+		bool prevInMatch = false;
+		bool prevIsSpectate = false;
+		bool prevAllIgnored = false;
+		uint64_t prevGroupNumber = 0;
+		bool lastEffectiveCollapsed = true;
+	};
+
+	struct CollapseStepInput
+	{
+		bool active = false;
+		bool onCss = false;
+		bool onStageSelect = false;
+		bool inMatch = false;
+		bool isSpectate = false;
+		bool allIgnored = false;
+		bool wasTyping = false;
+		uint64_t groupNumber = 0;
+
+		bool userToggled = false;
+		bool userToggleTargetCollapsed = false;
+		int forceOpenReq = 0; // 0=none, >0=force open, <0=force collapse
+		bool activateReq = false;
+	};
+
+	struct CollapseStepResult
+	{
+		bool collapsed = true;
+		bool userPreferenceChanged = false;
+		bool forceApplied = false;
+		bool clearTypingForSceneChange = false;
+	};
+
+	inline constexpr bool EffectiveCollapsed(const CollapseState& st) noexcept
+	{
+		if (st.peek)
+			return false;
+		if (st.hasForceOverride)
+			return st.forceCollapsed;
+		if (st.stageSelectAutoCollapsed || st.ignoredAutoCollapsed)
+			return true;
+		return st.userCollapsed;
+	}
+
+	inline constexpr void ApplyExplicitUserToggle(CollapseState& st, bool targetCollapsed) noexcept
+	{
+		st.userCollapsed = targetCollapsed;
+		st.hasForceOverride = false;
+		st.forceCollapsed = false;
+		st.stageSelectAutoCollapsed = false;
+		st.ignoredAutoCollapsed = false;
+		st.peek = false;
+		st.lastEffectiveCollapsed = targetCollapsed;
+	}
+
+	CollapseStepResult StepCollapseState(CollapseState& st, const CollapseStepInput& in) noexcept;
+
 	// Crisp BrawlOnline-parity chat & top-left Ping font pixel height calculator (exact BrawlOnline
 	// OnlineChatUI.cpp formula: clamp(13 * (logicalH / 720)^0.30, 12, 18) * dpi * pct / 100).
 	// Produces 13.0px at 720p, ~14.7px at 1080p, ~16.0px at 1440p, capped at 18.0px at 4K (100% DPI).

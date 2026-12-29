@@ -1745,6 +1745,604 @@ namespace
 
 		std::printf("[PASS] TestSpectateFramelessChatNoFadeViewerListAndPillParity\n");
 	}
+
+	int ReadIniCollapsedFlag(const std::filesystem::path& dir)
+	{
+		const std::string ini = ReadIniFile(dir);
+		const size_t pos = ini.find("ChatWindow = ");
+		if (pos == std::string::npos)
+			return -1;
+		const size_t start = pos + std::strlen("ChatWindow = ");
+		const size_t eol = ini.find('\n', start);
+		std::istringstream ss(ini.substr(start, eol == std::string::npos ? std::string::npos : (eol - start)));
+		int ver = 0, x = 0, y = 0, w = 0, h = 0, c = -1, custom = 0;
+		if (!(ss >> ver >> x >> y >> w >> h >> c >> custom))
+			return -1;
+		return (ver == 4) ? c : -1;
+	}
+
+	void TestPersistentToggleSpectateLeakPeekAndDoubleClick()
+	{
+		const std::filesystem::path dir =
+			std::filesystem::temp_directory_path() / "forglory_chat_ui_0326_persist_test";
+		std::error_code ec;
+
+		auto makeBoot = [&](std::unique_ptr<Harness>& out) {
+			out = std::make_unique<Harness>();
+			ForGloryOnline::OnlineChatUi::Reset();
+			ForGloryOnline::OnlineChatUi::Configure(dir);
+		};
+
+		auto doubleClickTitleBar = [](Harness& h, const ImGuiWindow* win) {
+			CHAT_CHECK(win != nullptr);
+			const ImRect bar = win->TitleBarRect();
+			const float padX = std::round(6.0f * h.frame.scale);
+			const float btnW = win->CalcFontSize() + 2.0f * padX;
+			const ImVec2 titleTextPt(bar.Min.x + btnW + 24.0f, (bar.Min.y + bar.Max.y) * 0.5f);
+			// Hover first so HoveredWindow == win and HoveredId == 0.
+			h.StepFrame(titleTextPt, false);
+			// Click 1
+			h.StepFrame(titleTextPt, true);
+			h.StepFrame(titleTextPt, false);
+			// Click 2 within MouseDoubleClickTime -> MouseClickedCount[0] == 2 in Begin()
+			h.StepFrame(titleTextPt, true);
+			h.StepFrame(titleTextPt, false);
+		};
+
+		// (d) 0.3.25 REGRESSION: Minimized (c=1) -> Spectate match (isSpectate=true) -> Normal match (isSpectate=false)
+		//     MUST stay minimized AND keep c=1 in chat-ui.ini!
+		{
+			std::filesystem::remove_all(dir, ec);
+			WriteIniWindowLine(dir, "4 41 112 1682 1630 1 0");
+			std::unique_ptr<Harness> h;
+			makeBoot(h);
+			h->frame.isSpectate = true;
+			h->frame.inMatch = true;
+			h->frame.onCss = false;
+			h->frame.groupNumber = 100u;
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(!ForGloryOnline::OnlineChatUi::ShowsLines());
+			CHAT_CHECK(ReadIniCollapsedFlag(dir) == 1);
+
+			// Leave spectate and start normal game -> MUST remain minimized (never read existingWin->Collapsed == false!).
+			h->frame.isSpectate = false;
+			h->frame.inMatch = true;
+			h->frame.onCss = false;
+			h->frame.groupNumber = 101u;
+			h->StepFrame();
+			h->StepFrame();
+			ImGuiWindow* win = h->ChatWindow();
+			CHAT_CHECK(win != nullptr && win->Collapsed);
+			CHAT_CHECK(!ForGloryOnline::OnlineChatUi::ShowsLines());
+			CHAT_CHECK(ReadIniCollapsedFlag(dir) == 1);
+
+			// Reboot after Spectate -> Normal transition -> STILL minimized (c=1)!
+			makeBoot(h);
+			h->frame.isSpectate = false;
+			h->frame.inMatch = true;
+			h->frame.onCss = false;
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(h->ChatWindow() != nullptr && h->ChatWindow()->Collapsed);
+			CHAT_CHECK(!ForGloryOnline::OnlineChatUi::ShowsLines());
+			CHAT_CHECK(ReadIniCollapsedFlag(dir) == 1);
+		}
+
+		// (c) Minimized (c=1) -> Press T peek -> type/send -> click inside chat -> match starts / Esc / click outside
+		//     MUST fold back to minimized AND chat-ui.ini MUST stay c=1!
+		{
+			std::filesystem::remove_all(dir, ec);
+			WriteIniWindowLine(dir, "4 41 112 1682 1630 1 0");
+			std::unique_ptr<Harness> h;
+			makeBoot(h);
+			h->frame.onCss = true;
+			h->frame.inMatch = false;
+			h->frame.onStageSelect = false;
+			h->StepFrame();
+			h->StepFrame();
+			ImGuiWindow* win = h->ChatWindow();
+			CHAT_CHECK(win != nullptr && win->Collapsed);
+
+			// Press T -> peek opens, type & send "gg", then click INSIDE chat message area!
+			ForGloryOnline::OnlineChatUi::Activate();
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(!win->Collapsed);
+			CHAT_CHECK(ForGloryOnline::OnlineChatUi::IsTyping());
+			ImGui::GetIO().AddInputCharacter('g');
+			ImGui::GetIO().AddInputCharacter('g');
+			h->StepFrame();
+			ImGui::GetIO().AddKeyEvent(ImGuiKey_Enter, true);
+			h->StepFrame();
+			ImGui::GetIO().AddKeyEvent(ImGuiKey_Enter, false);
+			h->StepFrame();
+			CHAT_CHECK(h->sentMessages.size() == 1u && h->sentMessages[0] == "gg");
+
+			// Click inside chat window (releases input focus while hovering chat).
+			const ImVec2 insideChat(win->Pos.x + win->Size.x * 0.5f, win->Pos.y + win->Size.y * 0.5f);
+			h->ClickAt(insideChat);
+			h->StepFrame();
+			// chat-ui.ini MUST STILL be c=1 (clicking inside a peek MUST NEVER overwrite userCollapsed!).
+			CHAT_CHECK(ReadIniCollapsedFlag(dir) == 1);
+
+			// Now Match Starts -> peek MUST immediately fold back to minimized!
+			h->frame.onCss = false;
+			h->frame.inMatch = true;
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(win->Collapsed);
+			CHAT_CHECK(!ForGloryOnline::OnlineChatUi::ShowsLines());
+			CHAT_CHECK(!ForGloryOnline::OnlineChatUi::IsTyping());
+			CHAT_CHECK(ReadIniCollapsedFlag(dir) == 1);
+
+			// Second peek: press T -> click inside -> press Esc -> folds back to minimized, c=1 intact!
+			ForGloryOnline::OnlineChatUi::Activate();
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(!win->Collapsed);
+			h->ClickAt(ImVec2(win->Pos.x + win->Size.x * 0.5f, win->Pos.y + win->Size.y * 0.5f));
+			h->StepFrame();
+			CHAT_CHECK(ReadIniCollapsedFlag(dir) == 1);
+			ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, true);
+			h->StepFrame();
+			ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, false);
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(win->Collapsed);
+			CHAT_CHECK(!ForGloryOnline::OnlineChatUi::ShowsLines());
+			CHAT_CHECK(ReadIniCollapsedFlag(dir) == 1);
+
+			// Third peek: press T -> click inside -> click OUTSIDE chat -> folds back to minimized, c=1 intact!
+			ForGloryOnline::OnlineChatUi::Activate();
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(!win->Collapsed);
+			h->ClickAt(ImVec2(win->Pos.x + win->Size.x * 0.5f, win->Pos.y + win->Size.y * 0.5f));
+			h->StepFrame();
+			h->ClickAt(ImVec2(1400.0f, 800.0f));
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(win->Collapsed);
+			CHAT_CHECK(!ForGloryOnline::OnlineChatUi::ShowsLines());
+			CHAT_CHECK(ReadIniCollapsedFlag(dir) == 1);
+
+			// Fourth peek: press T on CSS -> active=false -> active=true -> folds back, c=1 intact!
+			ForGloryOnline::OnlineChatUi::Activate();
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(!win->Collapsed);
+			h->frame.active = false;
+			h->StepFrame();
+			h->frame.active = true;
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(win->Collapsed);
+			CHAT_CHECK(!ForGloryOnline::OnlineChatUi::ShowsLines());
+			CHAT_CHECK(ReadIniCollapsedFlag(dir) == 1);
+		}
+
+		// (a) + (b) + (e) + (f): Full Minimized/Expanded toggle persistence (chevron AND title-bar double-click),
+		//     across Game 1 -> Stage Select -> Game 2 -> SetForceOpen(false) teardown -> Reboots, plus zero .tmp leaks!
+		{
+			std::filesystem::remove_all(dir, ec);
+			WriteIniWindowLine(dir, "4 41 112 1682 1630 1 0");
+			// (a) Minimized (c=1) -> Game 1 -> SSS -> Game 2 -> Reboot -> STILL minimized (c=1).
+			{
+				std::unique_ptr<Harness> h;
+				makeBoot(h);
+				h->frame.onCss = false;
+				h->frame.inMatch = true;
+				h->frame.onStageSelect = false;
+				h->frame.groupNumber = 1u;
+				h->StepFrame();
+				h->StepFrame();
+				CHAT_CHECK(h->ChatWindow()->Collapsed);
+				CHAT_CHECK(!ForGloryOnline::OnlineChatUi::ShowsLines());
+
+				// Stage Select -> Game 2 start
+				h->frame.inMatch = false;
+				h->frame.onStageSelect = true;
+				h->StepFrame();
+				h->StepFrame();
+				CHAT_CHECK(h->ChatWindow()->Collapsed);
+				h->frame.onStageSelect = false;
+				h->frame.inMatch = true;
+				h->frame.groupNumber = 2u;
+				h->StepFrame();
+				h->StepFrame();
+				CHAT_CHECK(h->ChatWindow()->Collapsed);
+				CHAT_CHECK(!ForGloryOnline::OnlineChatUi::ShowsLines());
+				CHAT_CHECK(ReadIniCollapsedFlag(dir) == 1);
+			}
+			// Reboot -> STILL minimized (c=1), then expand via TITLE-BAR DOUBLE-CLICK -> immediately c=0!
+			{
+				std::unique_ptr<Harness> h;
+				makeBoot(h);
+				h->frame.onCss = true;
+				h->frame.inMatch = false;
+				h->StepFrame();
+				h->StepFrame();
+				ImGuiWindow* win = h->ChatWindow();
+				CHAT_CHECK(win != nullptr && win->Collapsed);
+
+				doubleClickTitleBar(*h, win);
+				h->StepFrame();
+				CHAT_CHECK(!win->Collapsed);
+				CHAT_CHECK(ForGloryOnline::OnlineChatUi::ShowsLines());
+				CHAT_CHECK(ReadIniCollapsedFlag(dir) == 0);
+				CHAT_CHECK(!std::filesystem::exists(dir / "chat-ui.ini.tmp"));
+
+				// (b) Expanded (c=0) -> Game 1 -> Stage Select (temp collapsed) -> Game 2 (restores expanded!).
+				h->frame.onCss = false;
+				h->frame.inMatch = true;
+				h->StepFrame();
+				h->StepFrame();
+				CHAT_CHECK(!win->Collapsed);
+
+				h->frame.inMatch = false;
+				h->frame.onStageSelect = true;
+				h->StepFrame();
+				h->StepFrame();
+				CHAT_CHECK(win->Collapsed); // Temporarily collapsed on Stage Select
+				CHAT_CHECK(ReadIniCollapsedFlag(dir) == 0); // Disk pref untouched!
+
+				h->frame.onStageSelect = false;
+				h->frame.inMatch = true;
+				h->StepFrame();
+				h->StepFrame();
+				CHAT_CHECK(!win->Collapsed); // Restores expanded on Game 2 start!
+				CHAT_CHECK(ForGloryOnline::OnlineChatUi::ShowsLines());
+
+				// (f) SetForceOpen(false) teardown does NOT corrupt c=0!
+				ForGloryOnline::OnlineChatUi::SetForceOpen(false);
+				h->StepFrame();
+				h->frame.active = false;
+				h->StepFrame();
+				h->frame.active = true;
+				h->frame.groupNumber = 7u;
+				h->StepFrame();
+				h->StepFrame();
+				CHAT_CHECK(!win->Collapsed);
+				CHAT_CHECK(ReadIniCollapsedFlag(dir) == 0);
+			}
+			// Reboot -> STILL expanded (c=0), then minimize via TITLE-BAR DOUBLE-CLICK -> immediately c=1!
+			{
+				std::unique_ptr<Harness> h;
+				makeBoot(h);
+				h->frame.onCss = true;
+				h->frame.inMatch = false;
+				h->StepFrame();
+				h->StepFrame();
+				ImGuiWindow* win = h->ChatWindow();
+				CHAT_CHECK(win != nullptr && !win->Collapsed);
+
+				for (int i = 0; i < 30; ++i)
+					h->StepFrame();
+				doubleClickTitleBar(*h, win);
+				h->StepFrame();
+				CHAT_CHECK(win->Collapsed);
+				CHAT_CHECK(!ForGloryOnline::OnlineChatUi::ShowsLines());
+				CHAT_CHECK(ReadIniCollapsedFlag(dir) == 1);
+				CHAT_CHECK(!std::filesystem::exists(dir / "chat-ui.ini.tmp"));
+
+				// (f) SetForceOpen(false) / SetForceOpen(true) teardown does NOT corrupt c=1!
+				ForGloryOnline::OnlineChatUi::SetForceOpen(true);
+				h->StepFrame();
+				CHAT_CHECK(!win->Collapsed);
+				CHAT_CHECK(ReadIniCollapsedFlag(dir) == 1);
+				ForGloryOnline::OnlineChatUi::SetForceOpen(false);
+				h->StepFrame();
+				h->frame.active = false;
+				h->StepFrame();
+				h->frame.active = true;
+				h->frame.groupNumber = 8u;
+				h->StepFrame();
+				h->StepFrame();
+				CHAT_CHECK(win->Collapsed);
+				CHAT_CHECK(ReadIniCollapsedFlag(dir) == 1);
+			}
+			// Reboot -> STILL minimized (c=1)!
+			{
+				std::unique_ptr<Harness> h;
+				makeBoot(h);
+				h->StepFrame();
+				h->StepFrame();
+				CHAT_CHECK(h->ChatWindow() != nullptr && h->ChatWindow()->Collapsed);
+				CHAT_CHECK(ReadIniCollapsedFlag(dir) == 1);
+			}
+		}
+
+		// ImGui context recreation (existingWin == nullptr while s.placed == true & DisplaySize unchanged)
+		// MUST NEVER pop chat open or overwrite c=1!
+		{
+			std::filesystem::remove_all(dir, ec);
+			WriteIniWindowLine(dir, "4 41 112 1682 1630 1 0");
+			std::unique_ptr<Harness> h;
+			makeBoot(h);
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(h->ChatWindow() != nullptr && h->ChatWindow()->Collapsed);
+
+			// Destroy and recreate ImGui context without calling OnlineChatUi::Reset() (same 1920x1080 DisplaySize).
+			ImGui::DestroyContext(h->ctx);
+			h->ctx = ImGui::CreateContext();
+			ImGui::SetCurrentContext(h->ctx);
+			ImGuiIO& io = ImGui::GetIO();
+			io.DisplaySize = ImVec2(1920.0f, 1080.0f);
+			io.DeltaTime = 1.0f / 60.0f;
+			unsigned char* pixels = nullptr;
+			int w = 0, ht = 0;
+			io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &ht);
+			h->frame.fallbackFont = io.Fonts->Fonts[0];
+
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(h->ChatWindow() != nullptr && h->ChatWindow()->Collapsed);
+			CHAT_CHECK(!ForGloryOnline::OnlineChatUi::ShowsLines());
+			CHAT_CHECK(ReadIniCollapsedFlag(dir) == 1);
+		}
+
+		// Spectate explicit toggle (pill click / Hide button) persists across normal matches and reboots,
+		// AND DisplaySize (0,0) -> valid -> resize never corrupts saved c=0 / c=1!
+		{
+			std::filesystem::remove_all(dir, ec);
+			WriteIniWindowLine(dir, "4 41 112 1682 1630 1 0");
+			std::unique_ptr<Harness> h;
+			makeBoot(h);
+			h->frame.isSpectate = true;
+			h->frame.inMatch = true;
+			h->frame.onCss = false;
+			h->StepFrame();
+			h->StepFrame();
+			bool vis = false, coll = false;
+			float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+			CHAT_CHECK(vis && coll);
+
+			// Click Spectate collapsed pill -> expands and writes c=0 immediately!
+			h->ClickAt(ImVec2((x0 + x1) * 0.5f, (y0 + y1) * 0.5f));
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(ForGloryOnline::OnlineChatUi::ShowsLines());
+			CHAT_CHECK(ReadIniCollapsedFlag(dir) == 0);
+
+			// Leave Spectate -> Normal match stays expanded!
+			h->frame.isSpectate = false;
+			h->frame.inMatch = true;
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(h->ChatWindow() != nullptr && !h->ChatWindow()->Collapsed);
+			CHAT_CHECK(ReadIniCollapsedFlag(dir) == 0);
+
+			// Enter Spectate and click Hide -> collapses and writes c=1 immediately!
+			h->frame.isSpectate = true;
+			h->StepFrame();
+			h->StepFrame();
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+			CHAT_CHECK(vis && !coll);
+			h->ClickAt(ImVec2(x1 - 36.0f, y0 + 26.0f));
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(!ForGloryOnline::OnlineChatUi::ShowsLines());
+			CHAT_CHECK(ReadIniCollapsedFlag(dir) == 1);
+
+			// Reboot with initial (0,0) DisplaySize frame followed by 1920x1080, then resize to 1280x720:
+			// Must faithfully restore c=1 and never flip!
+			makeBoot(h);
+			ImGui::GetIO().DisplaySize = ImVec2(0.0f, 0.0f);
+			h->StepFrame();
+			ImGui::GetIO().DisplaySize = ImVec2(1920.0f, 1080.0f);
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(h->ChatWindow() != nullptr && h->ChatWindow()->Collapsed);
+			ImGui::GetIO().DisplaySize = ImVec2(1280.0f, 720.0f);
+			h->frame.safeW = 1280.0f;
+			h->frame.safeH = 720.0f;
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(h->ChatWindow() != nullptr && h->ChatWindow()->Collapsed);
+			CHAT_CHECK(ReadIniCollapsedFlag(dir) == 1);
+
+			// Verify same (0,0) boot resilience for saved expanded c=0!
+			WriteIniWindowLine(dir, "4 41 112 1682 1630 0 0");
+			makeBoot(h);
+			ImGui::GetIO().DisplaySize = ImVec2(0.0f, 0.0f);
+			h->StepFrame();
+			ImGui::GetIO().DisplaySize = ImVec2(1920.0f, 1080.0f);
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(h->ChatWindow() != nullptr && !h->ChatWindow()->Collapsed);
+			CHAT_CHECK(ForGloryOnline::OnlineChatUi::ShowsLines());
+			ImGui::GetIO().DisplaySize = ImVec2(1280.0f, 720.0f);
+			h->frame.safeW = 1280.0f;
+			h->frame.safeH = 720.0f;
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(h->ChatWindow() != nullptr && !h->ChatWindow()->Collapsed);
+			CHAT_CHECK(ReadIniCollapsedFlag(dir) == 0);
+		}
+
+		std::filesystem::remove_all(dir, ec);
+		std::printf("[PASS] TestPersistentToggleSpectateLeakPeekAndDoubleClick\n");
+	}
+
+	void TestExhaustiveCollapseStateMachineInvariants()
+	{
+		using ForGloryOnline::OnlineChatUi::ApplyExplicitUserToggle;
+		using ForGloryOnline::OnlineChatUi::CollapseState;
+		using ForGloryOnline::OnlineChatUi::CollapseStepInput;
+		using ForGloryOnline::OnlineChatUi::CollapseStepResult;
+		using ForGloryOnline::OnlineChatUi::EffectiveCollapsed;
+		using ForGloryOnline::OnlineChatUi::StepCollapseState;
+
+		// Exhaustively verify all 2^11 = 2048 boolean state configurations across non-user and user inputs.
+		uint64_t checkedTransitions = 0u;
+		uint64_t reachedNonUserPreserved = 0u;
+		uint64_t reachedExplicitToggle = 0u;
+		uint64_t reachedStageSelectRoundTrip = 0u;
+		uint64_t reachedSpectateRoundTrip = 0u;
+		uint64_t reachedPeekFoldOnMatchStart = 0u;
+		uint64_t reachedTeardownRestore = 0u;
+
+		for (uint32_t stateBits = 0u; stateBits < (1u << 11); ++stateBits)
+		{
+			CollapseState base{};
+			base.userCollapsed            = ((stateBits >> 0) & 1u) != 0u;
+			base.hasForceOverride         = ((stateBits >> 1) & 1u) != 0u;
+			base.forceCollapsed           = ((stateBits >> 2) & 1u) != 0u;
+			base.stageSelectAutoCollapsed = ((stateBits >> 3) & 1u) != 0u;
+			base.ignoredAutoCollapsed     = ((stateBits >> 4) & 1u) != 0u;
+			base.peek                     = ((stateBits >> 5) & 1u) != 0u;
+			base.initialized              = ((stateBits >> 6) & 1u) != 0u;
+			base.prevActive               = ((stateBits >> 7) & 1u) != 0u;
+			base.prevOnStageSelect        = ((stateBits >> 8) & 1u) != 0u;
+			base.prevInMatch              = ((stateBits >> 9) & 1u) != 0u;
+			base.prevIsSpectate           = ((stateBits >> 10) & 1u) != 0u;
+			base.prevGroupNumber          = 1u;
+
+			// Invariant I1: NO non-user input (userToggled == false) can EVER mutate userCollapsed!
+			for (uint32_t inBits = 0u; inBits < (1u << 7); ++inBits)
+			{
+				for (int forceReq : { -1, 0, 1 })
+				{
+					CollapseState st = base;
+					CollapseStepInput in{};
+					in.active        = ((inBits >> 0) & 1u) != 0u;
+					in.onCss         = ((inBits >> 1) & 1u) != 0u;
+					in.onStageSelect = ((inBits >> 2) & 1u) != 0u;
+					in.inMatch       = ((inBits >> 3) & 1u) != 0u;
+					in.isSpectate    = ((inBits >> 4) & 1u) != 0u;
+					in.allIgnored    = ((inBits >> 5) & 1u) != 0u;
+					in.activateReq   = ((inBits >> 6) & 1u) != 0u;
+					in.groupNumber   = (in.active && (inBits & 1u)) ? 2u : 1u;
+					in.forceOpenReq  = forceReq;
+					in.userToggled   = false;
+
+					const CollapseStepResult res = StepCollapseState(st, in);
+					CHAT_CHECK(st.userCollapsed == base.userCollapsed);
+					CHAT_CHECK(!res.userPreferenceChanged);
+					CHAT_CHECK(res.collapsed == EffectiveCollapsed(st));
+					++checkedTransitions;
+					++reachedNonUserPreserved;
+				}
+			}
+
+			// Invariant I2: Explicit user toggle always sets userCollapsed, clears transients, and returns target!
+			for (bool target : { false, true })
+			{
+				CollapseState st = base;
+				CollapseStepInput in{};
+				in.active = true;
+				in.groupNumber = 1u;
+				in.userToggled = true;
+				in.userToggleTargetCollapsed = target;
+				const CollapseStepResult res = StepCollapseState(st, in);
+				CHAT_CHECK(st.userCollapsed == target);
+				CHAT_CHECK(res.userPreferenceChanged);
+				CHAT_CHECK(res.collapsed == target);
+				CHAT_CHECK(!st.hasForceOverride && !st.peek && !st.stageSelectAutoCollapsed && !st.ignoredAutoCollapsed);
+				++reachedExplicitToggle;
+			}
+
+			// Invariant I3: Session teardown (active=false) + fresh normal match always restores userCollapsed!
+			{
+				CollapseState st = base;
+				CollapseStepInput off{};
+				off.active = false;
+				(void)StepCollapseState(st, off);
+				CHAT_CHECK(st.userCollapsed == base.userCollapsed);
+				CHAT_CHECK(!st.hasForceOverride && !st.peek && !st.stageSelectAutoCollapsed);
+
+				CollapseStepInput nextMatch{};
+				nextMatch.active = true;
+				nextMatch.inMatch = true;
+				nextMatch.groupNumber = 99u;
+				const CollapseStepResult res = StepCollapseState(st, nextMatch);
+				CHAT_CHECK(st.userCollapsed == base.userCollapsed);
+				CHAT_CHECK(res.collapsed == base.userCollapsed);
+				++reachedTeardownRestore;
+			}
+		}
+
+		// Invariants I4, I5, I6 for both userCollapsed = true (minimized) and false (expanded):
+		for (bool prefCollapsed : { true, false })
+		{
+			// I4: Stage Select round-trip restores exact userCollapsed on Game Start!
+			{
+				CollapseState st{};
+				ApplyExplicitUserToggle(st, prefCollapsed);
+				CollapseStepInput css{};
+				css.active = true; css.onCss = true; css.groupNumber = 1u;
+				CHAT_CHECK(StepCollapseState(st, css).collapsed == prefCollapsed);
+
+				CollapseStepInput sss{};
+				sss.active = true; sss.onStageSelect = true; sss.groupNumber = 1u;
+				CHAT_CHECK(StepCollapseState(st, sss).collapsed == true);
+				CHAT_CHECK(st.userCollapsed == prefCollapsed);
+
+				CollapseStepInput gameStart{};
+				gameStart.active = true; gameStart.inMatch = true; gameStart.groupNumber = 1u;
+				CHAT_CHECK(StepCollapseState(st, gameStart).collapsed == prefCollapsed);
+				CHAT_CHECK(st.userCollapsed == prefCollapsed);
+				++reachedStageSelectRoundTrip;
+			}
+
+			// I5: Spectate -> Normal Match round-trip preserves exact userCollapsed!
+			{
+				CollapseState st{};
+				ApplyExplicitUserToggle(st, prefCollapsed);
+				CollapseStepInput sp{};
+				sp.active = true; sp.inMatch = true; sp.isSpectate = true; sp.groupNumber = 10u;
+				CHAT_CHECK(StepCollapseState(st, sp).collapsed == prefCollapsed);
+
+				CollapseStepInput norm{};
+				norm.active = true; norm.inMatch = true; norm.isSpectate = false; norm.groupNumber = 11u;
+				CHAT_CHECK(StepCollapseState(st, norm).collapsed == prefCollapsed);
+				CHAT_CHECK(st.userCollapsed == prefCollapsed);
+				++reachedSpectateRoundTrip;
+			}
+		}
+
+		// I6: Minimized -> T peek -> Match start / Stage Select / Spectate / Group change always folds back!
+		for (int transitionKind = 0; transitionKind < 5; ++transitionKind)
+		{
+			CollapseState st{};
+			ApplyExplicitUserToggle(st, true);
+			CollapseStepInput css{};
+			css.active = true; css.onCss = true; css.groupNumber = 1u;
+			CHAT_CHECK(StepCollapseState(st, css).collapsed == true);
+
+			CollapseStepInput act = css;
+			act.activateReq = true;
+			CHAT_CHECK(StepCollapseState(st, act).collapsed == false);
+			CHAT_CHECK(st.peek && st.userCollapsed);
+
+			CollapseStepInput next = css;
+			next.wasTyping = true;
+			if (transitionKind == 0)      { next.onCss = false; next.inMatch = true; }        // Match start
+			else if (transitionKind == 1) { next.onCss = false; next.onStageSelect = true; }  // Stage Select
+			else if (transitionKind == 2) { next.isSpectate = true; }                         // Enter Spectate
+			else if (transitionKind == 3) { next.groupNumber = 2u; }                          // Group change
+			else                          { next.active = false; }                            // Session end
+			const CollapseStepResult res = StepCollapseState(st, next);
+			CHAT_CHECK(!st.peek);
+			CHAT_CHECK(st.userCollapsed == true);
+			CHAT_CHECK(res.collapsed == true);
+			if (transitionKind < 4)
+				CHAT_CHECK(res.clearTypingForSceneChange);
+			++reachedPeekFoldOnMatchStart;
+		}
+
+		CHAT_CHECK(reachedNonUserPreserved == 2048u * 128u * 3u);
+		CHAT_CHECK(reachedExplicitToggle == 2048u * 2u);
+		CHAT_CHECK(reachedTeardownRestore == 2048u);
+		CHAT_CHECK(reachedStageSelectRoundTrip == 2u);
+		CHAT_CHECK(reachedSpectateRoundTrip == 2u);
+		CHAT_CHECK(reachedPeekFoldOnMatchStart == 5u);
+		std::printf("[PASS] TestExhaustiveCollapseStateMachineInvariants (transitions=%llu)\n",
+			static_cast<unsigned long long>(checkedTransitions));
+	}
 } // namespace
 
 int main()
@@ -1767,6 +2365,8 @@ int main()
 	TestJapaneseCjkFontFallbackMergeAndAtlasBounds();
 	TestGame1ToCssRematchNoDropAndCustomDragPreservation();
 	TestSpectateFramelessChatNoFadeViewerListAndPillParity();
-	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (18/18)\n");
+	TestPersistentToggleSpectateLeakPeekAndDoubleClick();
+	TestExhaustiveCollapseStateMachineInvariants();
+	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (20/20)\n");
 	return 0;
 }
