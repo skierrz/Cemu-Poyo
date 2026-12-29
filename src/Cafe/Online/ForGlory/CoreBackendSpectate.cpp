@@ -298,21 +298,32 @@ namespace ForGloryOnline::CoreBackend
 		constexpr size_t kMaxSpectateDrainItems = 256u;
 		SpectateHttpErrorBackoff g_spectateHttpBackoff;
 
+		enum class SpectateDrainKind : uint8_t
+		{
+			kChunk = 0u,
+			kControlStop = 1u,
+			kOffer = 2u,
+		};
+
 		struct SpectateDrainItem
 		{
+			SpectateDrainKind kind = SpectateDrainKind::kChunk;
 			uint64_t gen = 0ull;
 			std::string url;
 			std::string bodyJson;
 			std::vector<std::pair<std::string, std::string>> headers;
 			size_t wireByteLen = 0u;
 			uint32_t timeoutMs = kSpectateChunkHttpTimeoutMs;
-			bool isControlStop = false;
+			bool parseRoleReply = false;
 		};
 
 		// Dedicated FIFO async drain buffer for postGameDrain chunks + S4SE (+ trailing /stop on
-		// set end) so post-game drain never floods the shared 32-item g_httpQueue synchronously.
+		// set end, or same-stream Game 2+ /offer queued behind Game 1 drain) so post-game drain
+		// never floods the shared 32-item g_httpQueue synchronously.
 		std::mutex g_spectateDrainMtx;
 		std::deque<SpectateDrainItem> g_spectateDrainQueue;
+
+		void HandleSpectateRoleReplyHttp(uint64_t gen, bool shouldParse, smash4_online::HttpPostResponse resp);
 
 		bool HasPendingSpectateDrainItems() noexcept
 		{
@@ -320,19 +331,18 @@ namespace ForGloryOnline::CoreBackend
 			return !g_spectateDrainQueue.empty();
 		}
 
-		void ClearSpectateDrainQueue() noexcept
-		{
-			std::lock_guard dlk(g_spectateDrainMtx);
-			g_spectateDrainQueue.clear();
-		}
-
 		void EnqueueSpectateDrainItem(SpectateDrainItem item)
 		{
 			std::lock_guard dlk(g_spectateDrainMtx);
 			if (g_spectateDrainQueue.size() >= kMaxSpectateDrainItems)
 			{
-				// Never drop an end/stop marker; drop oldest frame chunk if safety cap is ever hit.
-				g_spectateDrainQueue.pop_front();
+				// Never drop an offer or stop marker; drop oldest frame chunk if safety cap is ever hit.
+				auto it = std::find_if(g_spectateDrainQueue.begin(), g_spectateDrainQueue.end(),
+					[](const SpectateDrainItem& q) { return q.kind == SpectateDrainKind::kChunk; });
+				if (it != g_spectateDrainQueue.end())
+					g_spectateDrainQueue.erase(it);
+				else
+					g_spectateDrainQueue.pop_front();
 			}
 			g_spectateDrainQueue.push_back(std::move(item));
 		}
@@ -356,6 +366,40 @@ namespace ForGloryOnline::CoreBackend
 			}
 			Detail::EnqueueHttpRequestAsync(
 				std::move(method), std::move(url), std::move(bodyJson), std::move(headers), std::move(cb), timeoutMs);
+		}
+
+		void ClearSpectateDrainQueue(bool flushPendingStop = false)
+		{
+			std::vector<SpectateDrainItem> pendingStops;
+			{
+				std::lock_guard dlk(g_spectateDrainMtx);
+				if (flushPendingStop)
+				{
+					for (auto& item : g_spectateDrainQueue)
+					{
+						if (item.kind == SpectateDrainKind::kControlStop)
+							pendingStops.push_back(std::move(item));
+					}
+				}
+				g_spectateDrainQueue.clear();
+			}
+			for (auto& stopItem : pendingStops)
+			{
+				const uint64_t itemGen = stopItem.gen;
+				const uint32_t timeoutMs = (stopItem.timeoutMs != 0u)
+					? std::min<uint32_t>(stopItem.timeoutMs, kSpectateStopHttpTimeoutMs)
+					: kSpectateStopHttpTimeoutMs;
+				g_spectateLastStopTimeoutMs.store(timeoutMs, std::memory_order_release);
+				DispatchSpectateHttpAsync(
+					"POST",
+					std::move(stopItem.url),
+					std::move(stopItem.bodyJson),
+					std::move(stopItem.headers),
+					[itemGen](smash4_online::HttpPostResponse resp) {
+						HandleSpectateRoleReplyHttp(itemGen, /*shouldParse=*/false, std::move(resp));
+					},
+					timeoutMs);
+			}
 		}
 
 		void PumpSpectateDrainQueue();
@@ -549,6 +593,15 @@ namespace ForGloryOnline::CoreBackend
 				uint64_t sentUs = 0ull;
 				{
 					std::lock_guard dlk(g_spectateDrainMtx);
+					// Discard superseded queued /offer items before claiming the 1-in-flight slot,
+					// while preserving draining previous-game chunks and trailing /stop controls.
+					const uint64_t curGen = g_spectateGeneration.load(std::memory_order_acquire);
+					while (!g_spectateDrainQueue.empty() &&
+					       g_spectateDrainQueue.front().kind == SpectateDrainKind::kOffer &&
+					       g_spectateDrainQueue.front().gen != curGen)
+					{
+						g_spectateDrainQueue.pop_front();
+					}
 					if (g_spectateDrainQueue.empty())
 						return;
 					sentUs = SpectateMonotonicNowUs();
@@ -570,19 +623,28 @@ namespace ForGloryOnline::CoreBackend
 
 				const uint64_t itemGen = item.gen;
 				const size_t byteLen = item.wireByteLen;
-				const bool isStop = item.isControlStop;
+				const SpectateDrainKind itemKind = item.kind;
+				const bool parseRoleReply = item.parseRoleReply;
 				DispatchSpectateHttpAsync(
 					"POST",
 					std::move(item.url),
 					std::move(item.bodyJson),
 					std::move(item.headers),
-					[itemGen, myToken, byteLen, sentUs, isStop](smash4_online::HttpPostResponse resp) {
-						if (isStop)
+					[itemGen, myToken, byteLen, sentUs, itemKind, parseRoleReply](smash4_online::HttpPostResponse resp) {
+						if (itemKind == SpectateDrainKind::kControlStop)
 						{
 							uint64_t expectedTok = myToken;
 							g_spectateActiveHttpToken.compare_exchange_strong(
 								expectedTok, 0ull, std::memory_order_acq_rel, std::memory_order_acquire);
 							HandleSpectateRoleReplyHttp(itemGen, /*shouldParse=*/false, std::move(resp));
+							PumpSpectateDrainQueue();
+						}
+						else if (itemKind == SpectateDrainKind::kOffer)
+						{
+							uint64_t expectedTok = myToken;
+							g_spectateActiveHttpToken.compare_exchange_strong(
+								expectedTok, 0ull, std::memory_order_acq_rel, std::memory_order_acquire);
+							HandleSpectateRoleReplyHttp(itemGen, parseRoleReply, std::move(resp));
 							PumpSpectateDrainQueue();
 						}
 						else
@@ -794,7 +856,7 @@ namespace ForGloryOnline::CoreBackend
 			}
 			if (switchingStreams)
 			{
-				ClearSpectateDrainQueue();
+				ClearSpectateDrainQueue(/*flushPendingStop=*/true);
 			}
 
 			const uint64_t gen = g_spectateGeneration.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
@@ -802,7 +864,7 @@ namespace ForGloryOnline::CoreBackend
 			g_spectateHttpBackoff.Reset();
 			g_spectateOfferSent = false;
 			g_spectateStopSent.store(false, std::memory_order_release);
-			if (switchingStreams || !HasPendingSpectateDrainItems())
+			if (switchingStreams)
 			{
 				g_spectateActiveHttpToken.store(0ull, std::memory_order_release);
 				g_spectateActiveHttpSinceUs.store(0ull, std::memory_order_release);
@@ -993,13 +1055,13 @@ namespace ForGloryOnline::CoreBackend
 							// Queue onto dedicated FIFO drain buffer (never flood the 32-item g_httpQueue
 							// synchronously); PumpSpectateDrainQueue() dispatches strictly 1 in flight at a time.
 							SpectateDrainItem item{};
+							item.kind = SpectateDrainKind::kChunk;
 							item.gen = gen;
 							item.url = std::move(url);
 							item.bodyJson = std::move(jsonBody);
 							item.headers = postHeadersCopy;
 							item.wireByteLen = byteLen;
 							item.timeoutMs = kSpectateChunkHttpTimeoutMs;
-							item.isControlStop = false;
 							EnqueueSpectateDrainItem(std::move(item));
 							return true;
 						}
@@ -1104,14 +1166,36 @@ namespace ForGloryOnline::CoreBackend
 				// Only listed=true offers participate in live streaming; listed=false opt-out
 				// offers record explicit_opt_out on mm and must never emit spurious /stop calls.
 				g_spectateOfferSent = listedNow;
-				DispatchSpectateHttpAsync(
-					"POST",
-					offerUrl,
-					offerBody,
-					g_spectatePostHeaders,
-					[gen, listedNow](smash4_online::HttpPostResponse resp) {
-						HandleSpectateRoleReplyHttp(gen, listedNow, std::move(resp));
-					});
+				const bool deferOfferBehindDrain = !switchingStreams &&
+					(HasPendingSpectateDrainItems() ||
+					 g_spectateActiveHttpToken.load(std::memory_order_acquire) != 0ull);
+				if (deferOfferBehindDrain)
+				{
+					// Same-stream Game 2+ offer MUST trail Game 1's draining S4SF/S4SE strictly
+					// in FIFO wire order so mm transitions Playing -> Between before returning fromFrame=0.
+					SpectateDrainItem offerItem{};
+					offerItem.kind = SpectateDrainKind::kOffer;
+					offerItem.gen = gen;
+					offerItem.url = offerUrl;
+					offerItem.bodyJson = offerBody;
+					offerItem.headers = g_spectatePostHeaders;
+					offerItem.wireByteLen = 0u;
+					offerItem.timeoutMs = kSpectateChunkHttpTimeoutMs;
+					offerItem.parseRoleReply = listedNow;
+					EnqueueSpectateDrainItem(std::move(offerItem));
+					PumpSpectateDrainQueue();
+				}
+				else
+				{
+					DispatchSpectateHttpAsync(
+						"POST",
+						offerUrl,
+						offerBody,
+						g_spectatePostHeaders,
+						[gen, listedNow](smash4_online::HttpPostResponse resp) {
+							HandleSpectateRoleReplyHttp(gen, listedNow, std::move(resp));
+						});
+				}
 			}
 		}
 
@@ -1185,7 +1269,7 @@ namespace ForGloryOnline::CoreBackend
 			if (forShutdown)
 			{
 				g_spectateDrainShutdown.store(true, std::memory_order_release);
-				ClearSpectateDrainQueue();
+				ClearSpectateDrainQueue(/*flushPendingStop=*/sendStop);
 			}
 			{
 				std::lock_guard ulk(g_spectateUploaderMtx);
@@ -1222,7 +1306,7 @@ namespace ForGloryOnline::CoreBackend
 			if (sendStop)
 			{
 				if (forShutdown || !completed)
-					ClearSpectateDrainQueue();
+					ClearSpectateDrainQueue(/*flushPendingStop=*/true);
 				if (g_spectateOfferSent && !g_spectateBaseUrl.empty() && !g_spectateStreamId.empty() &&
 				    !g_spectateStopSent.exchange(true, std::memory_order_acq_rel))
 				{
@@ -1243,6 +1327,7 @@ namespace ForGloryOnline::CoreBackend
 					         g_spectateActiveHttpToken.load(std::memory_order_acquire) != 0ull)
 					{
 						SpectateDrainItem stopItem{};
+						stopItem.kind = SpectateDrainKind::kControlStop;
 						stopItem.gen = gen;
 						stopItem.url = g_spectateBaseUrl + "/v1/live/" +
 							Detail::SpectateUrlEncodeQuery(g_spectateStreamId) + "/stop";
@@ -1250,7 +1335,6 @@ namespace ForGloryOnline::CoreBackend
 						stopItem.headers = g_spectatePostHeaders;
 						stopItem.wireByteLen = 0u;
 						stopItem.timeoutMs = kSpectateStopHttpTimeoutMs;
-						stopItem.isControlStop = true;
 						g_spectateLastStopTimeoutMs.store(stopItem.timeoutMs, std::memory_order_release);
 						EnqueueSpectateDrainItem(std::move(stopItem));
 					}
@@ -1295,7 +1379,7 @@ namespace ForGloryOnline::CoreBackend
 			g_spectateActiveHttpSinceUs.store(0ull, std::memory_order_release);
 			g_spectateChunkSink = nullptr;
 			g_spectateHttpBackoff.Reset();
-			ClearSpectateDrainQueue();
+			ClearSpectateDrainQueue(/*flushPendingStop=*/false);
 			g_spectateDrainShutdown.store(false, std::memory_order_release);
 		}
 

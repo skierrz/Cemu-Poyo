@@ -657,9 +657,10 @@ namespace
 			ForGloryOnline::CoreBackend::SpectatePumpOnce(steadyNowUs() + 2'000'000ull);
 			CHECK(static_cast<bool>(staleG1Cb));
 
-			// Start Game 2 before Game 1's chunk reply returns
+			// Start a new stream before the previous stream's chunk reply returns
 			ForGloryOnline::CoreBackend::SpectateMatchMeta sm2 = sm1;
-			sm2.gameNumber = 2u;
+			sm2.matchId = "m-92-deadbeef12345678";
+			sm2.gameNumber = 1u;
 			ForGloryOnline::CoreBackend::SpectateBeginMatch(sm2);
 			const auto beforeStale = ForGloryOnline::CoreBackend::GetSpectateUploaderStats();
 			CHECK(beforeStale.role == smash4_online::SpectateRole::kPrimary);
@@ -2303,6 +2304,869 @@ namespace
 
 		fs::remove_all(tmpDir, ec);
 	}
+
+	// P1 #1: Queued POST /v1/live/{id}/stop sitting in g_spectateDrainQueue behind draining
+	// S4SF/S4SE chunks MUST still be delivered when Shutdown() (post-set close) or a stream
+	// switch (switchingStreams == true) clears the drain queue, while keeping g_httpWorker
+	// cleanly stopped after Shutdown().
+	void TestP1PostSetCloseAndSwitchPreserveQueuedStop()
+	{
+#if defined(_WIN32)
+		std::cout << "[Test] P1 #1: Queued /stop in g_spectateDrainQueue survives post-set Shutdown() and stream switch\n";
+		SOCKET ls = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		CHECK(ls != INVALID_SOCKET);
+		if (ls == INVALID_SOCKET)
+			return;
+		int reuse = 1;
+		::setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+		sockaddr_in addr{};
+		addr.sin_family = AF_INET;
+		addr.sin_port = htons(0);
+		::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+		CHECK(::bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+		CHECK(::listen(ls, 16) == 0);
+		sockaddr_in bound{};
+		int blen = sizeof(bound);
+		CHECK(::getsockname(ls, reinterpret_cast<sockaddr*>(&bound), &blen) == 0);
+		const uint16_t port = ntohs(bound.sin_port);
+
+		std::mutex srvMtx;
+		std::condition_variable srvCv;
+		bool holdNextChunk = false;
+		bool chunkHeld = false;
+		bool releaseHeldChunk = false;
+		std::vector<std::string> requestPaths;
+		std::atomic<bool> stopSrv{ false };
+
+		auto readHttpReq = [](SOCKET conn) -> std::string {
+			DWORD rto = 1500;
+			::setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
+			std::string raw;
+			char buf[4096]{};
+			size_t headerEnd = std::string::npos;
+			size_t contentLen = 0u;
+			for (;;)
+			{
+				const int n = ::recv(conn, buf, sizeof(buf), 0);
+				if (n <= 0)
+					break;
+				raw.append(buf, static_cast<size_t>(n));
+				if (headerEnd == std::string::npos)
+				{
+					headerEnd = raw.find("\r\n\r\n");
+					if (headerEnd != std::string::npos)
+					{
+						const std::string hdrs = raw.substr(0u, headerEnd);
+						size_t p = hdrs.find("Content-Length:");
+						if (p == std::string::npos)
+							p = hdrs.find("content-length:");
+						if (p != std::string::npos)
+						{
+							const size_t vStart = hdrs.find_first_not_of(" \t", p + 15u);
+							if (vStart != std::string::npos)
+								contentLen = static_cast<size_t>(std::strtoull(hdrs.c_str() + vStart, nullptr, 10));
+						}
+					}
+				}
+				if (headerEnd != std::string::npos && raw.size() >= headerEnd + 4u + contentLen)
+					break;
+			}
+			return raw;
+		};
+
+		auto extractPath = [](const std::string& raw) -> std::string {
+			const size_t sp1 = raw.find(' ');
+			if (sp1 == std::string::npos)
+				return {};
+			const size_t sp2 = raw.find(' ', sp1 + 1u);
+			if (sp2 == std::string::npos)
+				return {};
+			return raw.substr(sp1 + 1u, sp2 - sp1 - 1u);
+		};
+
+		std::thread srv([&] {
+			std::vector<std::thread> connThreads;
+			while (!stopSrv.load(std::memory_order_acquire))
+			{
+				fd_set rfds;
+				FD_ZERO(&rfds);
+				FD_SET(ls, &rfds);
+				timeval tv{ 0, 15'000 };
+				if (::select(static_cast<int>(ls) + 1, &rfds, nullptr, nullptr, &tv) > 0)
+				{
+					SOCKET conn = ::accept(ls, nullptr, nullptr);
+					if (conn != INVALID_SOCKET)
+					{
+						connThreads.emplace_back([&, conn]() {
+							const std::string req = readHttpReq(conn);
+							const std::string path = extractPath(req);
+							std::string replyBody = R"({"ok":true})";
+							if (path.find("/v1/live/offer") != std::string::npos)
+							{
+								replyBody = R"({"role":"primary","fromFrame":0,"rateBps":24576})";
+								{
+									std::lock_guard lk(srvMtx);
+									requestPaths.push_back(path);
+								}
+								srvCv.notify_all();
+							}
+							else if (path.find("/chunk") != std::string::npos)
+							{
+								replyBody = R"({"accepted":true})";
+								std::unique_lock lk(srvMtx);
+								requestPaths.push_back(path);
+								if (holdNextChunk)
+								{
+									holdNextChunk = false;
+									chunkHeld = true;
+									srvCv.notify_all();
+									srvCv.wait_for(lk, std::chrono::seconds(5), [&] {
+										return releaseHeldChunk || stopSrv.load(std::memory_order_acquire);
+									});
+								}
+								else
+								{
+									srvCv.notify_all();
+								}
+							}
+							else if (!path.empty())
+							{
+								{
+									std::lock_guard lk(srvMtx);
+									requestPaths.push_back(path);
+								}
+								srvCv.notify_all();
+							}
+							const std::string resp =
+								"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+								std::to_string(replyBody.size()) + "\r\nConnection: close\r\n\r\n" + replyBody;
+							(void)::send(conn, resp.c_str(), static_cast<int>(resp.size()), 0);
+							::closesocket(conn);
+						});
+					}
+				}
+			}
+			for (auto& t : connThreads)
+			{
+				if (t.joinable())
+					t.join();
+			}
+			::closesocket(ls);
+		});
+
+		const fs::path tmpDir = fs::temp_directory_path() / "cemu_spectate_queued_stop_test";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+		const std::string baseUrl = "http://127.0.0.1:" + std::to_string(port);
+		WriteAllText(tmpDir / "user.json",
+			std::string(R"({"uid":"u-qstop","playKey":"pk-qstop","connectCode":"STP#601","displayName":"QueuedStop","accountsUrl":")") +
+			baseUrl + R"("})");
+
+		const auto steadyNowUs = []() -> uint64_t {
+			return static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::microseconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count());
+		};
+
+		auto waitForPrimary = [&]() {
+			const auto t0 = std::chrono::steady_clock::now();
+			while (ForGloryOnline::CoreBackend::GetSpectateUploaderStats().role != smash4_online::SpectateRole::kPrimary &&
+			       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() < 3000)
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+		};
+
+		_putenv_s("FORGLORY_DISABLE_CHAT", "1");
+		ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(nullptr);
+
+		// Subtest A: Post-set Shutdown() while /stop is queued behind S4SF + S4SE in g_spectateDrainQueue.
+		{
+			{
+				std::lock_guard lk(srvMtx);
+				requestPaths.clear();
+				holdNextChunk = true;
+				chunkHeld = false;
+				releaseHeldChunk = false;
+			}
+			ForGloryOnline::CoreBackend::Detail::ResetLastSpectateStopTimeoutMsForTest();
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43114u, baseUrl);
+
+			const auto setup1 = MakeDoublesSetup(0x1111222233334444ULL, 1u);
+			ForGloryOnline::CoreBackend::SpectateMatchMeta sm1{};
+			sm1.matchId = "m-601-1111222233334444";
+			sm1.gameNumber = 1u;
+			sm1.localSlot = 0u;
+			sm1.listed = true;
+			sm1.mode = "ranked";
+			sm1.setupOpt = &setup1;
+			ForGloryOnline::CoreBackend::SpectateBeginMatch(sm1);
+			waitForPrimary();
+			CHECK(ForGloryOnline::CoreBackend::GetSpectateUploaderStats().role == smash4_online::SpectateRole::kPrimary);
+
+			std::array<wiiunet::smash4::Smash4Pad, wiiunet::kMaxPlayers> pads{};
+			for (int32_t f = 0; f < 60; ++f)
+				CHECK(ForGloryOnline::CoreBackend::SpectatePushConfirmedFrame(f, 0x0Fu, pads, 4u, 0x6100u + static_cast<uint32_t>(f)));
+
+			// Hold S4SH in flight so NotifyMatchSessionEnded() queues S4SF + S4SE + /stop in g_spectateDrainQueue.
+			ForGloryOnline::CoreBackend::SpectatePumpOnce(steadyNowUs() + 1'000'000ull);
+			{
+				std::unique_lock lk(srvMtx);
+				CHECK(srvCv.wait_for(lk, std::chrono::seconds(5), [&] { return chunkHeld; }));
+			}
+
+			ForGloryOnline::CoreBackend::NotifyMatchSessionEnded();
+			// Close immediately BEFORE the drain queue finishes: /stop MUST still be delivered,
+			// and Shutdown() must leave g_httpWorker cleanly joined (not respawned).
+			ForGloryOnline::CoreBackend::Shutdown();
+			ForGloryOnline::CoreBackend::SetActive(false);
+
+			{
+				std::lock_guard lk(srvMtx);
+				releaseHeldChunk = true;
+			}
+			srvCv.notify_all();
+
+			bool sawStop1 = false;
+			{
+				std::lock_guard lk(srvMtx);
+				for (const auto& p : requestPaths)
+				{
+					if (p == "/v1/live/s4_601_1111222233334444/stop")
+						sawStop1 = true;
+				}
+			}
+			CHECK(sawStop1);
+			CHECK(ForGloryOnline::CoreBackend::Detail::GetLastSpectateStopTimeoutMsForTest() == 2000u);
+			CHECK(!ForGloryOnline::CoreBackend::Detail::IsHttpWorkerJoinableForTest());
+		}
+
+		// Subtest B: Immediate stream switch while previous set's /stop is still queued in g_spectateDrainQueue.
+		{
+			{
+				std::lock_guard lk(srvMtx);
+				requestPaths.clear();
+				holdNextChunk = true;
+				chunkHeld = false;
+				releaseHeldChunk = false;
+			}
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43115u, baseUrl);
+
+			const auto setup2 = MakeDoublesSetup(0x2222333344445555ULL, 1u);
+			ForGloryOnline::CoreBackend::SpectateMatchMeta sm2{};
+			sm2.matchId = "m-602-2222333344445555";
+			sm2.gameNumber = 1u;
+			sm2.localSlot = 0u;
+			sm2.listed = true;
+			sm2.mode = "ranked";
+			sm2.setupOpt = &setup2;
+			ForGloryOnline::CoreBackend::SpectateBeginMatch(sm2);
+			waitForPrimary();
+			CHECK(ForGloryOnline::CoreBackend::GetSpectateUploaderStats().role == smash4_online::SpectateRole::kPrimary);
+
+			std::array<wiiunet::smash4::Smash4Pad, wiiunet::kMaxPlayers> pads{};
+			for (int32_t f = 0; f < 60; ++f)
+				CHECK(ForGloryOnline::CoreBackend::SpectatePushConfirmedFrame(f, 0x0Fu, pads, 4u, 0x6200u + static_cast<uint32_t>(f)));
+
+			ForGloryOnline::CoreBackend::SpectatePumpOnce(steadyNowUs() + 1'000'000ull);
+			{
+				std::unique_lock lk(srvMtx);
+				CHECK(srvCv.wait_for(lk, std::chrono::seconds(5), [&] { return chunkHeld; }));
+			}
+
+			// End set 2 -> queues S4SF + S4SE + stopItem for stream 602.
+			ForGloryOnline::CoreBackend::NotifyMatchSessionEnded();
+
+			// Immediately start a brand-new stream 603 before stream 602's drain finishes!
+			const auto setup3 = MakeDoublesSetup(0x3333444455556666ULL, 1u);
+			ForGloryOnline::CoreBackend::SpectateMatchMeta sm3{};
+			sm3.matchId = "m-603-3333444455556666";
+			sm3.gameNumber = 1u;
+			sm3.localSlot = 0u;
+			sm3.listed = true;
+			sm3.mode = "ranked";
+			sm3.setupOpt = &setup3;
+			ForGloryOnline::CoreBackend::SpectateBeginMatch(sm3);
+
+			{
+				std::lock_guard lk(srvMtx);
+				releaseHeldChunk = true;
+			}
+			srvCv.notify_all();
+
+			{
+				std::unique_lock lk(srvMtx);
+				CHECK(srvCv.wait_for(lk, std::chrono::seconds(5), [&] {
+					bool sawStop602 = false;
+					int offerCount = 0;
+					for (const auto& p : requestPaths)
+					{
+						if (p == "/v1/live/s4_602_2222333344445555/stop")
+							sawStop602 = true;
+						if (p == "/v1/live/offer")
+							++offerCount;
+					}
+					return sawStop602 && offerCount >= 2;
+				}));
+			}
+
+			ForGloryOnline::CoreBackend::Shutdown();
+			ForGloryOnline::CoreBackend::SetActive(false);
+			CHECK(!ForGloryOnline::CoreBackend::Detail::IsHttpWorkerJoinableForTest());
+		}
+
+		_putenv_s("FORGLORY_DISABLE_CHAT", "");
+		stopSrv.store(true, std::memory_order_release);
+		srv.join();
+		fs::remove_all(tmpDir, ec);
+#endif
+	}
+
+	// P1 #2: Starting Game 2 on the same stream while Game 1 is still draining S4SF + S4SE in
+	// g_spectateDrainQueue MUST enqueue Game 2's POST /v1/live/offer behind G1_S4SE so wire order
+	// is strictly G1_S4SF... -> G1_S4SE -> G2 /offer -> G2_S4SH -> G2_S4SF(first_frame=0).
+	// Also verifies a queued Game 2 /offer is cleanly discarded on stream switch before dispatch.
+	void TestP1SameStreamGame2OfferFifoBehindGame1Drain()
+	{
+#if defined(_WIN32)
+		std::cout << "[Test] P1 #2: Same-stream Game 2 /offer queues strictly behind G1 S4SF/S4SE (zero Frame-0 desync) and discards cleanly on switch\n";
+		SOCKET ls = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		CHECK(ls != INVALID_SOCKET);
+		if (ls == INVALID_SOCKET)
+			return;
+		int reuse = 1;
+		::setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+		sockaddr_in addr{};
+		addr.sin_family = AF_INET;
+		addr.sin_port = htons(0);
+		::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+		CHECK(::bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+		CHECK(::listen(ls, 16) == 0);
+		sockaddr_in bound{};
+		int blen = sizeof(bound);
+		CHECK(::getsockname(ls, reinterpret_cast<sockaddr*>(&bound), &blen) == 0);
+		const uint16_t port = ntohs(bound.sin_port);
+
+		auto decodeB64 = [](const std::string& b64) -> std::vector<uint8_t> {
+			static constexpr int8_t kDec[128] = {
+				-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+				-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+				-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+				52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+				-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+				15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+				-1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+				41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1
+			};
+			std::vector<uint8_t> out;
+			uint32_t acc = 0u;
+			int bits = 0;
+			for (unsigned char c : b64)
+			{
+				if (c == '=' || c >= 128u || kDec[c] < 0)
+					continue;
+				acc = (acc << 6) | static_cast<uint32_t>(kDec[c]);
+				bits += 6;
+				if (bits >= 8)
+				{
+					bits -= 8;
+					out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu));
+				}
+			}
+			return out;
+		};
+
+		struct WireEvent
+		{
+			std::string path;
+			std::string body;
+			bool hasChunk = false;
+			smash4_online::SpectateChunkKind chunkKind = smash4_online::SpectateChunkKind::kHeader;
+			int32_t firstFrame = -1;
+			uint32_t frameCount = 0u;
+			uint32_t headerGameNumber = 0u;
+		};
+
+		std::mutex srvMtx;
+		std::condition_variable srvCv;
+		bool holdNextChunk = false;
+		bool chunkHeld = false;
+		bool releaseHeldChunk = false;
+		bool gameInProgress = false;
+		int32_t nextExpectedFrame = 0;
+		std::vector<WireEvent> wireEvents;
+		std::atomic<bool> stopSrv{ false };
+
+		auto readHttpReq = [](SOCKET conn) -> std::string {
+			DWORD rto = 1500;
+			::setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
+			std::string raw;
+			char buf[4096]{};
+			size_t headerEnd = std::string::npos;
+			size_t contentLen = 0u;
+			for (;;)
+			{
+				const int n = ::recv(conn, buf, sizeof(buf), 0);
+				if (n <= 0)
+					break;
+				raw.append(buf, static_cast<size_t>(n));
+				if (headerEnd == std::string::npos)
+				{
+					headerEnd = raw.find("\r\n\r\n");
+					if (headerEnd != std::string::npos)
+					{
+						const std::string hdrs = raw.substr(0u, headerEnd);
+						size_t p = hdrs.find("Content-Length:");
+						if (p == std::string::npos)
+							p = hdrs.find("content-length:");
+						if (p != std::string::npos)
+						{
+							const size_t vStart = hdrs.find_first_not_of(" \t", p + 15u);
+							if (vStart != std::string::npos)
+								contentLen = static_cast<size_t>(std::strtoull(hdrs.c_str() + vStart, nullptr, 10));
+						}
+					}
+				}
+				if (headerEnd != std::string::npos && raw.size() >= headerEnd + 4u + contentLen)
+					break;
+			}
+			return raw;
+		};
+
+		auto extractPath = [](const std::string& raw) -> std::string {
+			const size_t sp1 = raw.find(' ');
+			if (sp1 == std::string::npos)
+				return {};
+			const size_t sp2 = raw.find(' ', sp1 + 1u);
+			if (sp2 == std::string::npos)
+				return {};
+			return raw.substr(sp1 + 1u, sp2 - sp1 - 1u);
+		};
+
+		std::thread srv([&] {
+			while (!stopSrv.load(std::memory_order_acquire))
+			{
+				fd_set rfds;
+				FD_ZERO(&rfds);
+				FD_SET(ls, &rfds);
+				timeval tv{ 0, 15'000 };
+				if (::select(static_cast<int>(ls) + 1, &rfds, nullptr, nullptr, &tv) > 0)
+				{
+					SOCKET conn = ::accept(ls, nullptr, nullptr);
+					if (conn != INVALID_SOCKET)
+					{
+						const std::string req = readHttpReq(conn);
+						const std::string path = extractPath(req);
+						const size_t bodyPos = req.find("\r\n\r\n");
+						const std::string body = (bodyPos != std::string::npos) ? req.substr(bodyPos + 4u) : std::string{};
+						std::string replyBody = R"({"ok":true})";
+
+						if (path == "/v1/live/offer")
+						{
+							std::lock_guard lk(srvMtx);
+							// Mirror mm/src/live.rs: if Game 1 has NOT received S4SE yet, mm is still
+							// Playing and returns fromFrame = nextExpectedFrame (non-zero!). Once S4SE
+							// transitions the stream to Between, mm returns fromFrame = 0.
+							const int32_t fromFrame = gameInProgress ? nextExpectedFrame : 0;
+							replyBody = std::string(R"({"role":"primary","fromFrame":)") +
+								std::to_string(fromFrame) + R"(,"rateBps":24576})";
+							WireEvent ev{};
+							ev.path = path;
+							ev.body = body;
+							wireEvents.push_back(std::move(ev));
+							srvCv.notify_all();
+						}
+						else if (path.find("/chunk") != std::string::npos)
+						{
+							replyBody = R"({"accepted":true})";
+							WireEvent ev{};
+							ev.path = path;
+							ev.body = body;
+							picojson::value cv;
+							if (picojson::parse(cv, body).empty() && cv.is<picojson::object>())
+							{
+								const auto& co = cv.get<picojson::object>();
+								const auto it = co.find("dataB64");
+								if (it != co.end() && it->second.is<std::string>())
+								{
+									const auto wire = decodeB64(it->second.get<std::string>());
+									smash4_online::SpectateChunk decoded{};
+									size_t consumed = 0u;
+									if (smash4_online::decode_spectate_chunk(wire.data(), wire.size(), decoded, &consumed) ==
+									    smash4_online::SpectateDecodeStatus::kOk)
+									{
+										ev.hasChunk = true;
+										ev.chunkKind = decoded.header.kind;
+										if (decoded.header.kind == smash4_online::SpectateChunkKind::kHeader)
+											ev.headerGameNumber = decoded.stream_header.game_number;
+										else if (decoded.header.kind == smash4_online::SpectateChunkKind::kFrames)
+										{
+											ev.firstFrame = decoded.frame_chunk.first_frame;
+											ev.frameCount = decoded.frame_chunk.frame_count;
+										}
+									}
+								}
+							}
+							std::unique_lock lk(srvMtx);
+							if (ev.hasChunk)
+							{
+								if (ev.chunkKind == smash4_online::SpectateChunkKind::kHeader)
+								{
+									gameInProgress = true;
+									nextExpectedFrame = 90;
+								}
+								else if (ev.chunkKind == smash4_online::SpectateChunkKind::kFrames)
+								{
+									nextExpectedFrame = ev.firstFrame + static_cast<int32_t>(ev.frameCount);
+								}
+								else if (ev.chunkKind == smash4_online::SpectateChunkKind::kEnd)
+								{
+									gameInProgress = false;
+									nextExpectedFrame = 0;
+								}
+							}
+							wireEvents.push_back(std::move(ev));
+							if (holdNextChunk)
+							{
+								holdNextChunk = false;
+								chunkHeld = true;
+								srvCv.notify_all();
+								srvCv.wait_for(lk, std::chrono::seconds(5), [&] {
+									return releaseHeldChunk || stopSrv.load(std::memory_order_acquire);
+								});
+							}
+							else
+							{
+								srvCv.notify_all();
+							}
+						}
+						else if (!path.empty())
+						{
+							std::lock_guard lk(srvMtx);
+							if (path.find("/stop") != std::string::npos)
+							{
+								gameInProgress = false;
+								nextExpectedFrame = 0;
+							}
+							WireEvent ev{};
+							ev.path = path;
+							ev.body = body;
+							wireEvents.push_back(std::move(ev));
+							srvCv.notify_all();
+						}
+
+						const std::string resp =
+							"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+							std::to_string(replyBody.size()) + "\r\nConnection: close\r\n\r\n" + replyBody;
+						(void)::send(conn, resp.c_str(), static_cast<int>(resp.size()), 0);
+						::closesocket(conn);
+					}
+				}
+			}
+			::closesocket(ls);
+		});
+
+		const fs::path tmpDir = fs::temp_directory_path() / "cemu_spectate_g2_offer_fifo_test";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+		const std::string baseUrl = "http://127.0.0.1:" + std::to_string(port);
+		WriteAllText(tmpDir / "user.json",
+			std::string(R"({"uid":"u-g2fifo","playKey":"pk-g2fifo","connectCode":"FIF#701","displayName":"Game2Fifo","accountsUrl":")") +
+			baseUrl + R"("})");
+
+		const auto steadyNowUs = []() -> uint64_t {
+			return static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::microseconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count());
+		};
+
+		auto waitForPrimary = [&]() {
+			const auto t0 = std::chrono::steady_clock::now();
+			while (ForGloryOnline::CoreBackend::GetSpectateUploaderStats().role != smash4_online::SpectateRole::kPrimary &&
+			       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() < 5000)
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+		};
+
+		_putenv_s("FORGLORY_DISABLE_CHAT", "1");
+		ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(nullptr);
+
+		// Subtest A: Same-stream Game 2 /offer MUST wait behind G1 S4SF + S4SE in exact wire FIFO.
+		{
+			{
+				std::lock_guard lk(srvMtx);
+				wireEvents.clear();
+				holdNextChunk = true;
+				chunkHeld = false;
+				releaseHeldChunk = false;
+				gameInProgress = false;
+				nextExpectedFrame = 0;
+			}
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43116u, baseUrl);
+
+			const auto setup1 = MakeDoublesSetup(0x7070707012345678ULL, 1u);
+			ForGloryOnline::CoreBackend::SpectateMatchMeta sm1{};
+			sm1.matchId = "m-701-7070707012345678";
+			sm1.gameNumber = 1u;
+			sm1.localSlot = 0u;
+			sm1.listed = true;
+			sm1.mode = "ranked";
+			sm1.score = { 0u, 0u };
+			sm1.setupOpt = &setup1;
+			ForGloryOnline::CoreBackend::SpectateBeginMatch(sm1);
+			waitForPrimary();
+			CHECK(ForGloryOnline::CoreBackend::GetSpectateUploaderStats().role == smash4_online::SpectateRole::kPrimary);
+
+			std::array<wiiunet::smash4::Smash4Pad, wiiunet::kMaxPlayers> pads{};
+			for (int32_t f = 0; f < 90; ++f)
+				CHECK(ForGloryOnline::CoreBackend::SpectatePushConfirmedFrame(f, 0x0Fu, pads, 4u, 0x7100u + static_cast<uint32_t>(f)));
+
+			// Send Game 1 S4SH and hold it in flight on the server.
+			ForGloryOnline::CoreBackend::SpectatePumpOnce(steadyNowUs() + 1'000'000ull);
+			{
+				std::unique_lock lk(srvMtx);
+				CHECK(srvCv.wait_for(lk, std::chrono::seconds(5), [&] { return chunkHeld; }));
+			}
+
+			// End Game 1 -> pushes 3 S4SF chunks + S4SE onto g_spectateDrainQueue.
+			ForGloryOnline::CoreBackend::SpectateEndGame();
+
+			// Immediately start Game 2 on the SAME stream while Game 1 is still draining!
+			const auto setup2 = MakeDoublesSetup(0x7070707012345678ULL, 2u);
+			ForGloryOnline::CoreBackend::SpectateMatchMeta sm2 = sm1;
+			sm2.gameNumber = 2u;
+			sm2.score = { 1u, 0u };
+			sm2.setupOpt = &setup2;
+			ForGloryOnline::CoreBackend::SpectateBeginMatch(sm2);
+
+			// Push Game 2 frames 0..29 while Game 1 is still draining.
+			for (int32_t f = 0; f < 30; ++f)
+				CHECK(ForGloryOnline::CoreBackend::SpectatePushConfirmedFrame(f, 0x0Fu, pads, 4u, 0x7200u + static_cast<uint32_t>(f)));
+
+			// Release Game 1's held S4SH so the entire FIFO drains cleanly.
+			{
+				std::lock_guard lk(srvMtx);
+				releaseHeldChunk = true;
+			}
+			srvCv.notify_all();
+
+			waitForPrimary();
+			CHECK(ForGloryOnline::CoreBackend::GetSpectateUploaderStats().role == smash4_online::SpectateRole::kPrimary);
+
+			// Pump Game 2 so G2_S4SH + G2_S4SF(0..29) are delivered.
+			const auto tPump = std::chrono::steady_clock::now();
+			while (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tPump).count() < 5000)
+			{
+				ForGloryOnline::CoreBackend::SpectatePumpOnce(steadyNowUs() + 2'000'000ull);
+				{
+					std::lock_guard lk(srvMtx);
+					int s4shCount = 0;
+					bool sawG2Frames = false;
+					for (const auto& ev : wireEvents)
+					{
+						if (ev.hasChunk && ev.chunkKind == smash4_online::SpectateChunkKind::kHeader)
+							++s4shCount;
+						else if (s4shCount >= 2 && ev.hasChunk && ev.chunkKind == smash4_online::SpectateChunkKind::kFrames)
+							sawG2Frames = true;
+					}
+					if (s4shCount >= 2 && sawG2Frames)
+						break;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			}
+
+			std::vector<WireEvent> eventsCopy;
+			{
+				std::lock_guard lk(srvMtx);
+				eventsCopy = wireEvents;
+			}
+
+			int idxG1Offer = -1;
+			int idxG1Header = -1;
+			int idxG1LastFrames = -1;
+			int idxG1End = -1;
+			int idxG2Offer = -1;
+			int idxG2Header = -1;
+			int idxG2FirstFrames = -1;
+			int32_t g2FirstFrameNum = -1;
+			int offerCount = 0;
+			int headerCount = 0;
+			for (int i = 0; i < static_cast<int>(eventsCopy.size()); ++i)
+			{
+				const auto& ev = eventsCopy[static_cast<size_t>(i)];
+				if (ev.path == "/v1/live/offer")
+				{
+					++offerCount;
+					if (offerCount == 1)
+						idxG1Offer = i;
+					else if (offerCount == 2)
+						idxG2Offer = i;
+				}
+				else if (ev.hasChunk)
+				{
+					if (ev.chunkKind == smash4_online::SpectateChunkKind::kHeader)
+					{
+						++headerCount;
+						if (headerCount == 1)
+							idxG1Header = i;
+						else if (headerCount == 2)
+							idxG2Header = i;
+					}
+					else if (ev.chunkKind == smash4_online::SpectateChunkKind::kFrames)
+					{
+						if (headerCount == 1)
+							idxG1LastFrames = i;
+						else if (headerCount == 2 && idxG2FirstFrames < 0)
+						{
+							idxG2FirstFrames = i;
+							g2FirstFrameNum = ev.firstFrame;
+						}
+					}
+					else if (ev.chunkKind == smash4_online::SpectateChunkKind::kEnd && idxG1End < 0)
+					{
+						idxG1End = i;
+					}
+				}
+			}
+
+			CHECK(idxG1Offer >= 0);
+			CHECK(idxG1Header > idxG1Offer);
+			CHECK(idxG1LastFrames > idxG1Header);
+			CHECK(idxG1End > idxG1LastFrames);
+			CHECK(idxG2Offer > idxG1End);
+			CHECK(idxG2Header > idxG2Offer);
+			CHECK(idxG2FirstFrames > idxG2Header);
+			CHECK(g2FirstFrameNum == 0);
+
+			ForGloryOnline::CoreBackend::Shutdown();
+			ForGloryOnline::CoreBackend::SetActive(false);
+		}
+
+		// Subtest B: Switching streams before a queued Game 2 /offer dispatches MUST discard
+		// the queued Game 2 /offer cleanly without leaking or corrupting the next stream.
+		{
+			{
+				std::lock_guard lk(srvMtx);
+				wireEvents.clear();
+				holdNextChunk = true;
+				chunkHeld = false;
+				releaseHeldChunk = false;
+				gameInProgress = false;
+				nextExpectedFrame = 0;
+			}
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43117u, baseUrl);
+
+			const auto setupX1 = MakeDoublesSetup(0x8080808012345678ULL, 1u);
+			ForGloryOnline::CoreBackend::SpectateMatchMeta smX1{};
+			smX1.matchId = "m-702-8080808012345678";
+			smX1.gameNumber = 1u;
+			smX1.localSlot = 0u;
+			smX1.listed = true;
+			smX1.mode = "ranked";
+			smX1.score = { 0u, 0u };
+			smX1.setupOpt = &setupX1;
+			ForGloryOnline::CoreBackend::SpectateBeginMatch(smX1);
+			waitForPrimary();
+			CHECK(ForGloryOnline::CoreBackend::GetSpectateUploaderStats().role == smash4_online::SpectateRole::kPrimary);
+
+			std::array<wiiunet::smash4::Smash4Pad, wiiunet::kMaxPlayers> pads{};
+			for (int32_t f = 0; f < 60; ++f)
+				CHECK(ForGloryOnline::CoreBackend::SpectatePushConfirmedFrame(f, 0x0Fu, pads, 4u, 0x7300u + static_cast<uint32_t>(f)));
+
+			ForGloryOnline::CoreBackend::SpectatePumpOnce(steadyNowUs() + 1'000'000ull);
+			{
+				std::unique_lock lk(srvMtx);
+				CHECK(srvCv.wait_for(lk, std::chrono::seconds(5), [&] { return chunkHeld; }));
+			}
+
+			// End Game 1 on Stream X and queue Game 2 /offer (score [1,0]) behind it.
+			ForGloryOnline::CoreBackend::SpectateEndGame();
+			const auto setupX2 = MakeDoublesSetup(0x8080808012345678ULL, 2u);
+			ForGloryOnline::CoreBackend::SpectateMatchMeta smX2 = smX1;
+			smX2.gameNumber = 2u;
+			smX2.score = { 1u, 0u };
+			smX2.setupOpt = &setupX2;
+			ForGloryOnline::CoreBackend::SpectateBeginMatch(smX2);
+
+			// Immediately switch to Stream Y before Stream X's queued Game 2 /offer dispatches!
+			const auto setupY1 = MakeDoublesSetup(0x9090909012345678ULL, 1u);
+			ForGloryOnline::CoreBackend::SpectateMatchMeta smY1{};
+			smY1.matchId = "m-703-9090909012345678";
+			smY1.gameNumber = 1u;
+			smY1.localSlot = 0u;
+			smY1.listed = true;
+			smY1.mode = "ranked";
+			smY1.score = { 0u, 0u };
+			smY1.setupOpt = &setupY1;
+			ForGloryOnline::CoreBackend::SpectateBeginMatch(smY1);
+
+			{
+				std::lock_guard lk(srvMtx);
+				releaseHeldChunk = true;
+			}
+			srvCv.notify_all();
+
+			waitForPrimary();
+			CHECK(ForGloryOnline::CoreBackend::GetSpectateUploaderStats().role == smash4_online::SpectateRole::kPrimary);
+
+			{
+				std::unique_lock lk(srvMtx);
+				CHECK(srvCv.wait_for(lk, std::chrono::seconds(5), [&] {
+					bool sawStopX = false;
+					bool sawOfferY = false;
+					for (const auto& ev : wireEvents)
+					{
+						if (ev.path == "/v1/live/s4_702_8080808012345678/stop")
+							sawStopX = true;
+						if (ev.path == "/v1/live/offer" && ev.body.find("s4_703_9090909012345678") != std::string::npos)
+							sawOfferY = true;
+					}
+					return sawStopX && sawOfferY;
+				}));
+			}
+
+			int offersForStreamX = 0;
+			int offersForStreamY = 0;
+			bool sawStaleG2ScoreOnX = false;
+			{
+				std::lock_guard lk(srvMtx);
+				for (const auto& ev : wireEvents)
+				{
+					if (ev.path == "/v1/live/offer")
+					{
+						if (ev.body.find("s4_702_8080808012345678") != std::string::npos)
+						{
+							++offersForStreamX;
+							if (ev.body.find("[1,0]") != std::string::npos)
+								sawStaleG2ScoreOnX = true;
+						}
+						if (ev.body.find("s4_703_9090909012345678") != std::string::npos)
+							++offersForStreamY;
+					}
+				}
+			}
+			// Only Stream X Game 1's initial /offer should have been sent; queued Game 2 /offer was discarded!
+			CHECK(offersForStreamX == 1);
+			CHECK(!sawStaleG2ScoreOnX);
+			CHECK(offersForStreamY == 1);
+
+			ForGloryOnline::CoreBackend::Shutdown();
+			ForGloryOnline::CoreBackend::SetActive(false);
+		}
+
+		_putenv_s("FORGLORY_DISABLE_CHAT", "");
+		stopSrv.store(true, std::memory_order_release);
+		srv.join();
+		fs::remove_all(tmpDir, ec);
+#endif
+	}
 } // namespace
 
 int main()
@@ -2319,6 +3183,8 @@ int main()
 	TestBug345RegressionsA1B1C1C5();
 	TestP1PostGameDrainAsyncFifo50ChunksNoOverflow();
 	TestP1EmptyCutPostBaseSnapshotAndP2ShortCutPill();
+	TestP1PostSetCloseAndSwitchPreserveQueuedStop();
+	TestP1SameStreamGame2OfferFifoBehindGame1Drain();
 
 #if defined(_WIN32)
 	::WSACleanup();
