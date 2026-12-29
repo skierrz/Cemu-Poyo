@@ -1911,7 +1911,7 @@ bool ChatClient::PostChatCommandSync(const std::string& baseUrl, const std::stri
 		m_outboxActiveTransfer = nullptr;
 	}
 	const bool ok = (resp.status >= 200 && resp.status < 300);
-	if (!ok)
+	if (!ok && !m_stopRequested.load(std::memory_order_acquire) && !resp.cancelled)
 	{
 		EmitLog("[ForGlory:Chat] POST /v1/chat/send failed (http=" + std::to_string(resp.status) +
 			", curlErr=" + (resp.error.empty() ? std::string("0") : resp.error) + ")");

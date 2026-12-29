@@ -1046,6 +1046,79 @@ namespace
 			REACHED("p0_spectate_shutdown_stop_flushed_no_respawn");
 		}
 	}
+
+	// Test 9: P1 Linux/CurlHttp parity - a truncated mid-body HTTP response (headers say
+	// 200 OK + Content-Length: 5000, server drops socket after 12 bytes) MUST report
+	// transport_ok == false and a non-empty error rather than lying transport_ok == true.
+	void TestP1HttpMidBodyTruncationReportsTransportFailure()
+	{
+#if !defined(_WIN32)
+		uint16_t port = 0u;
+		TcpSock ls = BindLoopbackListener(port);
+		WMC_CHECK(ls != kInvalidTcpSock && port != 0u);
+		if (ls == kInvalidTcpSock)
+			return;
+
+		std::atomic<bool> stopSrv{ false };
+		std::thread srv([&] {
+			while (!stopSrv.load(std::memory_order_acquire))
+			{
+				fd_set rfds;
+				FD_ZERO(&rfds);
+				FD_SET(ls, &rfds);
+				timeval tv{ 0, 20'000 };
+				if (::select(static_cast<int>(ls) + 1, &rfds, nullptr, nullptr, &tv) > 0)
+				{
+					TcpSock conn = ::accept(ls, nullptr, nullptr);
+					if (conn != kInvalidTcpSock)
+					{
+						char reqBuf[1024]{};
+						(void)::recv(conn, reqBuf, sizeof(reqBuf), 0);
+						const char* truncated =
+							"HTTP/1.1 200 OK\r\n"
+							"Content-Type: application/json\r\n"
+							"Content-Length: 5000\r\n"
+							"Connection: close\r\n\r\n"
+							"{\"partial\":1";
+						(void)::send(conn, truncated, static_cast<int>(std::strlen(truncated)), 0);
+						CloseTcpSock(conn);
+					}
+				}
+			}
+			CloseTcpSock(ls);
+		});
+
+		std::mutex doneMtx;
+		std::condition_variable doneCv;
+		bool done = false;
+		smash4_online::HttpPostResponse gotResp{};
+		ForGloryOnline::CoreBackend::Detail::EnqueueHttpRequestAsync(
+			"GET",
+			"http://127.0.0.1:" + std::to_string(port) + "/v1/truncated-body",
+			"",
+			{},
+			[&](smash4_online::HttpPostResponse r) {
+				std::lock_guard lk(doneMtx);
+				gotResp = std::move(r);
+				done = true;
+				doneCv.notify_all();
+			},
+			/*timeoutMs=*/4000u);
+
+		{
+			std::unique_lock lk(doneMtx);
+			WMC_CHECK(doneCv.wait_for(lk, std::chrono::seconds(4), [&] { return done; }));
+		}
+		WMC_CHECK(!gotResp.transport_ok);
+		WMC_CHECK(!gotResp.error.empty());
+		if (!gotResp.transport_ok && !gotResp.error.empty())
+			REACHED("p1_http_mid_body_truncation_fails_closed");
+
+		ForGloryOnline::CoreBackend::Detail::StopHttpWorker();
+		stopSrv.store(true, std::memory_order_release);
+		srv.join();
+#endif
+	}
 } // namespace
 
 int main()
@@ -1063,6 +1136,7 @@ int main()
 	TestP1ChatClientShutdownAbortsStalledOutboxPost();
 	TestP1ARankedPreMatchWindowClosePreservesReportLeave();
 	TestP0SpectateShutdownFlushesStopAndNeverRespawnsHttpWorker();
+	TestP1HttpMidBodyTruncationReportsTransportFailure();
 
 	// Verify deep reachability counters so no branch silently skipped.
 	WMC_CHECK(ReachedCount("p0_send_disconnect_burst_after_stop") >= 1u);
@@ -1079,6 +1153,9 @@ int main()
 	WMC_CHECK(ReachedCount("p1_chat_client_stalled_outbox_and_stream_shutdown_fast") >= 1u);
 	WMC_CHECK(ReachedCount("p1a_ranked_window_close_report_leave_sent") >= 1u);
 	WMC_CHECK(ReachedCount("p0_spectate_shutdown_stop_flushed_no_respawn") >= 1u);
+#if !defined(_WIN32)
+	WMC_CHECK(ReachedCount("p1_http_mid_body_truncation_fails_closed") >= 1u);
+#endif
 
 #if defined(_WIN32)
 	::WSACleanup();

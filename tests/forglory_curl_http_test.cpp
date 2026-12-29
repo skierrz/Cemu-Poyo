@@ -272,6 +272,13 @@ namespace
 		req.body = {};
 		HTTP_CHECK(Perform(req).status == 201);
 		HTTP_CHECK(Contains(server.Last().head, "\r\nContent-Length: 0\r\n"));
+
+		// Binary POST body with embedded NUL bytes (mirrors spectate/replay binary payloads).
+		const std::string binaryPayload("S4SH\x00\x01\x02\x00\xff\x00END", 13u);
+		req.body = binaryPayload;
+		resp = Perform(req);
+		HTTP_CHECK(resp.status == 201 && resp.error.empty());
+		HTTP_CHECK(server.Last().body.size() == binaryPayload.size() && server.Last().body == binaryPayload);
 	}
 
 	void TestBodyCap()
@@ -340,6 +347,7 @@ namespace
 		const std::string port = hostPort.substr(hostPort.find(':'));
 		for (const std::string& url : {
 			std::string("ftp://") + hostPort + "/", std::string("file:///etc/hostname"),
+			std::string("file://localhost/etc/hostname"),
 			"http://127.0.0.2" + port + "/", "http://example.invalid" + port + "/",
 			"http://user@" + hostPort + "/", "http://localhost" + port + "\r\nX: 1", std::string() })
 		{
@@ -428,8 +436,14 @@ namespace
 			ms = MsSince(cancelAt);
 			HTTP_CHECK(resp.cancelled && resp.status == 0);
 		}
+#if LIBCURL_VERSION_NUM >= 0x081400
 		HTTP_CHECK(ms < 200);
 		std::printf("       cancel during a name lookup took %lld ms\n", ms);
+#else
+		// CURLMOPT_QUICK_EXIT was added in libcurl 8.14.0 (used by vcpkg/AppImage builds);
+		// older distro libcurl joins the resolver thread on curl_multi_cleanup().
+		std::printf("       cancel during a name lookup took %lld ms (libcurl < 8.14.0, no CURLMOPT_QUICK_EXIT)\n", ms);
+#endif
 		// Let the detached lookup finish before the process goes on.
 		std::this_thread::sleep_for(std::chrono::milliseconds(1700));
 	}

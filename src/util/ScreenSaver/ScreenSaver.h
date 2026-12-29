@@ -2,6 +2,7 @@
 
 #if BOOST_OS_LINUX || BOOST_OS_BSD
 #include <gio/gio.h>
+#include <optional>
 #elif defined(HAS_SDL)
 #include <SDL3/SDL.h>
 #endif

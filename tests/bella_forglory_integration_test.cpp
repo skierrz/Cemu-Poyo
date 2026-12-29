@@ -14609,7 +14609,7 @@ namespace
 				std::ofstream ofs(tmpDir / "user.json");
 				ofs << R"({"uid":"u-v0322-ranked","playKey":"pk-v0322-ranked","connectCode":"RNK#322","displayName":"Ranker"})";
 			}
-			_putenv_s("FORGLORY_DISABLE_CHAT", "1");
+			TestEnv::Set("FORGLORY_DISABLE_CHAT", "1");
 
 			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43122u, "http://127.0.0.1:1");
 			BrawlOnlineCore::MatchHandover rho{};
@@ -14657,7 +14657,7 @@ namespace
 			}
 
 			ForGloryOnline::CoreBackend::Shutdown();
-			_putenv_s("FORGLORY_DISABLE_CHAT", "");
+			TestEnv::Set("FORGLORY_DISABLE_CHAT", "");
 			fs::remove_all(tmpDir, ec);
 		}
 

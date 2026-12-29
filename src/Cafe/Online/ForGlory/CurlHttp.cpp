@@ -239,9 +239,10 @@ namespace
 			::curl_free(text);
 			return out;
 		};
+		const std::string scheme = part(CURLUPART_SCHEME);
 		const std::string host = part(CURLUPART_HOST);
 		isLoopback = (host == "127.0.0.1" || host == "[::1]" || EqualsNoCase(host, "localhost"));
-		return part(CURLUPART_SCHEME) == "https" || isLoopback;
+		return scheme == "https" || (scheme == "http" && isLoopback);
 	}
 } // namespace
 

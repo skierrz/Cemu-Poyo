@@ -167,12 +167,14 @@ namespace ForGloryOnline::CoreBackend
 			std::atomic<bool> g_httpStoppingFast{ false };
 			std::thread g_httpWorker;
 			std::vector<uint32_t> g_rankedResultBackoffOverrideMs;
-#if defined(_WIN32)
 			std::mutex g_httpHandleMtx;
+			bool g_activeHttpAllowCancelOnStop = true;
+#if defined(_WIN32)
 			HINTERNET g_activeHttpSession = nullptr;
 			HINTERNET g_activeHttpConnect = nullptr;
 			HINTERNET g_activeHttpRequest = nullptr;
-			bool g_activeHttpAllowCancelOnStop = true;
+#else
+			CurlHttp::Transfer* g_activeHttpTransfer = nullptr;
 #endif
 			std::mutex g_telemetryTestSinkMtx;
 			MatchTelemetryTestSinkFn g_telemetryTestSink;
@@ -464,19 +466,34 @@ namespace ForGloryOnline::CoreBackend
 					req.shouldAbort = [] { return g_httpStoppingFast.load(std::memory_order_acquire); };
 
 				CurlHttp::Transfer transfer;
+				{
+					std::lock_guard hlk(g_httpHandleMtx);
+					if (g_httpStoppingFast.load(std::memory_order_acquire) && !isFlushPost)
+					{
+						resp.error = "http worker stopping";
+						return out;
+					}
+					g_activeHttpTransfer = &transfer;
+					g_activeHttpAllowCancelOnStop = !isFlushPost;
+				}
 				CurlHttp::Response got = transfer.Perform(req);
+				{
+					std::lock_guard hlk(g_httpHandleMtx);
+					g_activeHttpTransfer = nullptr;
+					g_activeHttpAllowCancelOnStop = true;
+				}
 				if (!got.error.empty() && !got.cancelled)
 				{
 					// Not the URL: ranked result URLs carry the play key.
 					EmitLog("[ForGlory:Ranked] HTTP " + req.method + " failed (http=" +
 						std::to_string(got.status) + ", curlErr=" + got.error + ")");
 				}
-				resp.transport_ok = (got.status != 0);
+				resp.transport_ok = (got.status != 0 && got.error.empty() && !got.cancelled);
 				resp.http_status = got.status;
 				resp.body = std::move(got.body);
 				out.etag = std::move(got.etag);
 				if (!resp.transport_ok)
-					resp.error = std::move(got.error);
+					resp.error = !got.error.empty() ? std::move(got.error) : std::string("http transfer failed");
 #endif
 				return out;
 			}
@@ -1241,6 +1258,14 @@ namespace ForGloryOnline::CoreBackend
 						g_activeHttpSession = nullptr;
 					}
 				}
+			}
+#else
+			// Abort any in-flight cancelable background HTTP job immediately via curl_multi_wakeup()
+			// while allowing short flush POSTs (telemetry, report-leave, spectate /stop) to finish.
+			{
+				std::lock_guard hlk(g_httpHandleMtx);
+				if (g_activeHttpAllowCancelOnStop && g_activeHttpTransfer)
+					g_activeHttpTransfer->Cancel();
 			}
 #endif
 			if (toJoin.joinable())
