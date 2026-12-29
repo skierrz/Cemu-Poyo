@@ -582,9 +582,4 @@ namespace Smash4Online::Addresses
 	{
 		return fid == kRandomFighterId || fid == kRandomFighterInternalId;
 	}
-
-	inline uint8_t CostumeCountForFighter(uint8_t fighterId) noexcept
-	{
-		return (fighterId == kLittleMacFighterId) ? 16u : 8u;
-	}
 } // namespace Smash4Online::Addresses

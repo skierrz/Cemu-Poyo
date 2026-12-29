@@ -2609,7 +2609,13 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookCssSetNameTagIdx(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		if (!g_enabled.load(std::memory_order_relaxed) ||
-		    g_inPracticeQueue.load(std::memory_order_acquire))
+		    g_inPracticeQueue.load(std::memory_order_acquire) ||
+		    !ForGloryOnline::Hygiene::ShouldAllowLocalTagPersistenceMutation(
+		        IsCliReplayModeEnabled(),
+		        Rollback::IsReplayPlaybackActive(),
+		        Smash4Spectate::IsEnabled(),
+		        Smash4Spectate::IsActiveMatchPlayback(),
+		        false))
 			return PoyoBridge::GuestHookAction::RunOriginal;
 		const uint32_t widgetPtr = ctx.gpr[3];
 		if (widgetPtr < 0x10000000u || !memory_isAddressRangeAccessible(widgetPtr + 0x18u, 1u))

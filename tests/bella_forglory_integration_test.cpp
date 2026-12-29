@@ -17259,6 +17259,217 @@ namespace
 
 		std::printf("  [PASS] Suite 73: 0.3.27 S4RM+S4RE Custom omegaStages & linkedStages Sync (2P-8P, Stale-Clear, Legacy 64B)\n");
 	}
+
+	void TestV0327CrossFeatureCompositionSuite()
+	{
+		namespace fs = std::filesystem;
+		using namespace Smash4Online;
+
+		// 1. Composition: s4rm-omega-sync + weighted-random-stages end-to-end
+		//    Room Host sends custom omegaStages=[30] & linkedStages=[[1,30]] via S4RM+S4RE ->
+		//    Guest (with stale Vanilla defaults in handover + prior ruleset) consumes synced extras
+		//    across RoomSetStageExtras, StageSetupView::linkedStages, SeededRandomStagePool,
+		//    SelectRoomRandomBagStage, and BuildHandover / ResolveInitialMatchStageForm.
+		{
+			const fs::path tmpDir = fs::temp_directory_path() / "forglory_suite74_composition_s4rm_rand";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+			BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", 43995, {}, {});
+			BFG_CHECK(BrawlOnlineCore::RoomCreate(false, false));
+			BFG_CHECK(BrawlOnlineCore::RoomSetRuleset("4GLORY1V1")); // seed stale Vanilla linkedStages/omegaStages
+
+			// Host sends custom S4RM+S4RE: starters=[1,2,30], cp=[20,29], omegaStages=[30], linkedStages=[[1,30]]
+			std::array<uint8_t, smash4_online::kS4rmBaseWireBytes> base{};
+			std::memcpy(base.data(), "S4RM", 4u);
+			base[4] = 1u;
+			base[6] = 2u;
+			base[7] = 6u;
+			base[8] = 10u;
+			base[9] = 1u;
+			base[11] = 0x11u;
+			base[12] = 3u; // stageChoice = random
+			base[15] = 3u;
+			base[16] = 2u;
+			base[20] = 1u; base[21] = 2u; base[22] = 30u;
+			base[36] = 20u; base[37] = 29u;
+			const uint32_t crc = wiiunet::wire_crc32(base.data(), 60u);
+			base[60] = static_cast<uint8_t>((crc >> 24u) & 0xFFu);
+			base[61] = static_cast<uint8_t>((crc >> 16u) & 0xFFu);
+			base[62] = static_cast<uint8_t>((crc >> 8u) & 0xFFu);
+			base[63] = static_cast<uint8_t>(crc & 0xFFu);
+
+			smash4_online::S4rmStageExtras customExtras{};
+			customExtras.has_explicit_omega_stages = true;
+			customExtras.has_explicit_linked_stages = true;
+			customExtras.omega_stages = { 30u };
+			customExtras.linked_stages = { { 1u, 30u } };
+			std::vector<uint8_t> customWire;
+			BFG_CHECK(smash4_online::encode_s4rm_wire_with_extras(base.data(), customExtras, customWire));
+
+			std::array<uint8_t, smash4_online::kS4rmBaseWireBytes> decBase{};
+			smash4_online::S4rmStageExtras decCustom{};
+			BFG_CHECK(smash4_online::decode_s4rm_wire_with_extras(customWire.data(), customWire.size(), decBase, decCustom));
+			BFG_CHECK(decCustom.has_explicit_omega_stages && decCustom.has_explicit_linked_stages);
+
+			const std::vector<uint16_t> pool16 = BuildStageRandomPoolUnion({ 1u, 2u, 30u }, { 20u, 29u });
+			const std::vector<uint16_t> customOmega16(decCustom.omega_stages.begin(), decCustom.omega_stages.end());
+			BFG_CHECK(BrawlOnlineCore::RoomSetStages({ 1u, 2u, 30u }, { 20u, 29u }, "random"));
+			BFG_CHECK(BrawlOnlineCore::RoomSetStageExtras(customOmega16, decCustom.linked_stages, true));
+			BrawlOnlineCore::StageSetupBeginCustom(1, 0u, { 1u, 2u, 30u }, { 20u, 29u }, {}, 0u, false, true, true);
+			const auto customSs = BrawlOnlineCore::StageSetupCurrent();
+			BFG_CHECK((customSs.omegaStages == std::vector<uint8_t>{ 30u }));
+			BFG_CHECK((customSs.linkedStages == std::vector<std::vector<uint8_t>>{ { 1u, 30u } }));
+
+			// SeededRandomStagePool (Direct/Room START & ? Random) uses synced linkedStages=[[1,30]] -> 4 families:
+			// {1,30}, {2}, {20}, {29} (never repeating {1,30} back-to-back).
+			SeededRandomStagePool sssPool{};
+			sssPool.Init(0x740012345678ULL, pool16, false, customSs.linkedStages);
+			BFG_CHECK(sssPool.BucketCount() == 4u);
+			size_t prevFam = smash4_online::kNoStageFamily;
+			for (int i = 0; i < 60; ++i)
+			{
+				const uint8_t st = sssPool.DrawNext();
+				const size_t fam = smash4_online::find_stage_family_index(sssPool.Buckets(), st);
+				BFG_CHECK(fam < 4u);
+				if (prevFam != smash4_online::kNoStageFamily)
+					BFG_CHECK(fam != prevFam);
+				prevFam = fam;
+				const uint8_t form = ResolveOnlineRandomPickStageForm(true, true, true, customSs.omegaStages, st, 1u);
+				BFG_CHECK(form == (st == 30u ? 1u : 0u));
+			}
+
+			// SelectRoomRandomBagStage (Room stageChoice="random") matches Host & Guest identically
+			// with synced linkedStages=[[1,30]] and omegaStages=[30] even when handover had stale Vanilla defaults.
+			const std::vector<std::vector<uint8_t>> staleVanillaLinked{ { 1u, 48u }, { 2u, 43u, 31u, 49u } };
+			const std::vector<uint8_t> staleVanillaOmega{ 43u, 31u, 49u };
+			const auto& effLinkedCustom = ResolveRoomEffectiveLinkedStages(
+				true, decCustom.linked_stages, true, customSs.linkedStages, staleVanillaLinked);
+			BFG_CHECK((effLinkedCustom == std::vector<std::vector<uint8_t>>{ { 1u, 30u } }));
+			const auto customBuckets = smash4_online::build_stage_family_buckets_u16(pool16, effLinkedCustom);
+			BFG_CHECK(customBuckets.size() == 4u);
+			size_t prevBagFam = smash4_online::kNoStageFamily;
+			for (uint32_t seq = 1u; seq <= 60u; ++seq)
+			{
+				const uint8_t hostSt = SelectRoomRandomBagStage(pool16, customExtras.linked_stages, 0xABCDEF01ULL, seq);
+				const uint8_t guestSt = SelectRoomRandomBagStage(pool16, effLinkedCustom, 0xABCDEF01ULL, seq);
+				BFG_CHECK(hostSt == guestSt);
+				const uint8_t hostForm = ResolveInitialMatchStageForm(
+					true, hostSt, true, customOmega16, true, staleVanillaOmega);
+				const uint8_t guestForm = ResolveRematchStageForm(guestSt, decCustom.omega_stages);
+				BFG_CHECK(hostForm == guestForm && hostForm == (hostSt == 30u ? 1u : 0u));
+				const size_t fam = smash4_online::find_stage_family_index(customBuckets, guestSt);
+				BFG_CHECK(fam < 4u);
+				if (prevBagFam != smash4_online::kNoStageFamily)
+					BFG_CHECK(fam != prevBagFam);
+				prevBagFam = fam;
+			}
+			BrawlOnlineCore::StageSetupEnd();
+
+			// Explicit EMPTY omegaStages=[] + linkedStages=[] via S4RM+S4RE MUST NOT leak stale Vanilla defaults!
+			smash4_online::S4rmStageExtras emptyExtras{};
+			emptyExtras.has_explicit_omega_stages = true;
+			emptyExtras.has_explicit_linked_stages = true;
+			std::vector<uint8_t> emptyWire;
+			BFG_CHECK(smash4_online::encode_s4rm_wire_with_extras(base.data(), emptyExtras, emptyWire));
+			smash4_online::S4rmStageExtras decEmpty{};
+			BFG_CHECK(smash4_online::decode_s4rm_wire_with_extras(emptyWire.data(), emptyWire.size(), decBase, decEmpty));
+			BFG_CHECK(decEmpty.has_explicit_omega_stages && decEmpty.has_explicit_linked_stages);
+			BFG_CHECK(decEmpty.omega_stages.empty() && decEmpty.linked_stages.empty());
+
+			BFG_CHECK(BrawlOnlineCore::RoomSetStageExtras({}, {}, true));
+			BrawlOnlineCore::StageSetupBeginCustom(1, 0u, { 1u, 2u, 48u }, { 43u, 31u }, {}, 0u, false, true, true);
+			const auto emptySs = BrawlOnlineCore::StageSetupCurrent();
+			BFG_CHECK(emptySs.omegaStages.empty());
+			BFG_CHECK(emptySs.linkedStages.empty());
+
+			const std::vector<uint16_t> emptyTestPool = { 1u, 2u, 48u, 43u, 31u };
+			const auto& effLinkedEmpty = ResolveRoomEffectiveLinkedStages(
+				true, decEmpty.linked_stages, true, emptySs.linkedStages, staleVanillaLinked);
+			BFG_CHECK(effLinkedEmpty.empty());
+			SeededRandomStagePool emptySssPool{};
+			emptySssPool.Init(0x740099999999ULL, emptyTestPool, false, emptySs.linkedStages);
+			// All 5 stages (including 1+48 and 2+43+31) MUST be 5 independent singletons, NOT Vanilla 2-family grouped!
+			BFG_CHECK(emptySssPool.BucketCount() == 5u);
+			for (uint32_t seq = 1u; seq <= 40u; ++seq)
+			{
+				const uint8_t hostSt = SelectRoomRandomBagStage(emptyTestPool, {}, 0x55AA55AAULL, seq);
+				const uint8_t guestSt = SelectRoomRandomBagStage(emptyTestPool, effLinkedEmpty, 0x55AA55AAULL, seq);
+				BFG_CHECK(hostSt == guestSt);
+				BFG_CHECK(ResolveInitialMatchStageForm(true, guestSt, true, {}, true, staleVanillaOmega) == 0u);
+				BFG_CHECK(ResolveRematchStageForm(guestSt, decEmpty.omega_stages) == 0u);
+			}
+			BrawlOnlineCore::StageSetupEnd();
+			BrawlOnlineCore::Shutdown();
+			ForGloryOnline::CoreBackend::SetActive(false);
+			fs::remove_all(tmpDir, ec);
+		}
+
+		// 2. Composition: replay-342 + weighted-random-stages
+		//    Offline Random Stage Switch hook (0x030197FC) stays 100% bypassed during --replay,
+		//    in-client replay playback, --spectate, active spectate playback, and all online/room modes.
+		{
+			BFG_CHECK(!ShouldBypassOfflineRandomStageHook(false, false, false, false, false, false, false, false, false));
+			BFG_CHECK(ShouldBypassOfflineRandomStageHook(false, false, true, false, false, false, false, false, false));  // --replay
+			BFG_CHECK(ShouldBypassOfflineRandomStageHook(false, false, false, true, false, false, false, false, false));  // replay active
+			BFG_CHECK(ShouldBypassOfflineRandomStageHook(false, false, false, false, true, false, false, false, false));  // --spectate
+			BFG_CHECK(ShouldBypassOfflineRandomStageHook(false, false, false, false, false, true, false, false, false));  // spectate active
+			BFG_CHECK(ShouldBypassOfflineRandomStageHook(true, false, false, false, false, false, false, false, false));  // online SSS
+			BFG_CHECK(ShouldBypassOfflineRandomStageHook(false, true, false, false, false, false, false, false, false));  // online boundary
+			BFG_CHECK(ShouldBypassOfflineRandomStageHook(false, false, false, false, false, false, true, false, false));  // online CSS
+			BFG_CHECK(ShouldBypassOfflineRandomStageHook(false, false, false, false, false, false, false, true, false));  // room mode
+			BFG_CHECK(ShouldBypassOfflineRandomStageHook(false, false, false, false, false, false, false, false, true));  // active handover
+		}
+
+		// 3. Composition: tag-persistence + replay-342
+		//    --replay and --spectate NEVER overwrite or pollute tag-selection.json / last-tag.json / controls-dirty.signal.
+		{
+			using ForGloryOnline::Hygiene::ShouldAllowLocalTagPersistenceMutation;
+			BFG_CHECK(ShouldAllowLocalTagPersistenceMutation(false, false, false, false, false));
+			BFG_CHECK(!ShouldAllowLocalTagPersistenceMutation(true, false, false, false, false));  // --replay
+			BFG_CHECK(!ShouldAllowLocalTagPersistenceMutation(false, true, false, false, false));  // active replay
+			BFG_CHECK(!ShouldAllowLocalTagPersistenceMutation(false, false, true, false, false));  // --spectate
+			BFG_CHECK(!ShouldAllowLocalTagPersistenceMutation(false, false, false, true, false));  // active spectate
+			BFG_CHECK(!ShouldAllowLocalTagPersistenceMutation(false, false, false, false, true));  // test override
+
+			const fs::path tmpTagDir = fs::temp_directory_path() / "forglory_suite74_composition_tag_replay";
+			std::error_code ec;
+			fs::remove_all(tmpTagDir, ec);
+			fs::create_directories(tmpTagDir / "usr_comp", ec);
+			Smash4Persistence::SavedTagSelection seed{};
+			seed.mode = Smash4Persistence::TagSelectionMode::Last;
+			seed.lastTag = "CLARK";
+			BFG_CHECK(Smash4Persistence::SaveTagSelection(tmpTagDir.string(), "usr_comp", seed));
+			{
+				std::ofstream legacy(tmpTagDir / "usr_comp" / "last-tag.json", std::ios::binary | std::ios::trunc);
+				legacy << R"({"tag":"LEGACY_OK"})";
+			}
+			// Simulate replay & spectate guard preventing any disk mutation.
+			if (ShouldAllowLocalTagPersistenceMutation(true, true, false, false, false))
+			{
+				(void)Smash4Persistence::UpdateLastTagSelection(tmpTagDir.string(), "usr_comp", "REPLAY_P1");
+				(void)Smash4Persistence::TouchControlsDirtySignal(tmpTagDir.string(), "usr_comp");
+			}
+			if (ShouldAllowLocalTagPersistenceMutation(false, false, true, true, false))
+			{
+				(void)Smash4Persistence::UpdateLastTagSelection(tmpTagDir.string(), "usr_comp", "SPECTATE_P1");
+				(void)Smash4Persistence::TouchControlsDirtySignal(tmpTagDir.string(), "usr_comp");
+			}
+			Smash4Persistence::SavedTagSelection after{};
+			BFG_CHECK(Smash4Persistence::LoadTagSelection(tmpTagDir.string(), "usr_comp", after));
+			BFG_CHECK(after.lastTag == "CLARK");
+			BFG_CHECK(!fs::exists(tmpTagDir / "usr_comp" / "controls-dirty.signal", ec));
+			std::ifstream legIn(tmpTagDir / "usr_comp" / "last-tag.json", std::ios::binary);
+			std::string legText((std::istreambuf_iterator<char>(legIn)), std::istreambuf_iterator<char>());
+			BFG_CHECK(legText == R"({"tag":"LEGACY_OK"})");
+			fs::remove_all(tmpTagDir, ec);
+		}
+
+		std::printf("  [PASS] Suite 74: 0.3.27 Cross-Feature Composition (S4RM+WeightedRand, Replay+OfflineRand, Replay+TagIsolation)\n");
+	}
 } // namespace
 
 int main()
@@ -17478,13 +17689,16 @@ int main()
 		std::printf("[71/72] TestV0326LiveCssMiiSpecialsAndTraps...\n");
 		std::fflush(stdout);
 		TestV0326LiveCssMiiSpecialsAndTraps();
-		std::printf("[72/73] TestV0327WeightedRandomStagePoolsAndCrossPeerDeterminism...\n");
+		std::printf("[72/74] TestV0327WeightedRandomStagePoolsAndCrossPeerDeterminism...\n");
 		std::fflush(stdout);
 		TestV0327WeightedRandomStagePoolsAndCrossPeerDeterminism();
-		std::printf("[73/73] TestV0327S4rmOmegaAndLinkedStageSync...\n");
+		std::printf("[73/74] TestV0327S4rmOmegaAndLinkedStageSync...\n");
 		std::fflush(stdout);
 		TestV0327S4rmOmegaAndLinkedStageSync();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 73 SUITES PASSED\n");
+		std::printf("[74/74] TestV0327CrossFeatureCompositionSuite...\n");
+		std::fflush(stdout);
+		TestV0327CrossFeatureCompositionSuite();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 74 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

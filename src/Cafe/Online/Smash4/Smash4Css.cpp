@@ -1,5 +1,7 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 #include "Cafe/Online/Smash4/Smash4OverlayUi.h"
+#include "Cafe/Online/Smash4/Smash4Replay.h"
+#include "Cafe/Online/Smash4/Smash4Spectate.h"
 #include "Cafe/Online/Smash4/Smash4Theme.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -598,6 +600,14 @@ namespace Smash4Online::Detail
 
 	void QueueSaveActiveNameTag(const std::string& tagUtf8)
 	{
+		const bool allowOutsideLock = ForGloryOnline::Hygiene::ShouldAllowLocalTagPersistenceMutation(
+			IsCliReplayModeEnabled(),
+			Rollback::IsReplayPlaybackActive(),
+			Smash4Spectate::IsEnabled(),
+			Smash4Spectate::IsActiveMatchPlayback(),
+			false);
+		if (!allowOutsideLock)
+			return;
 		std::lock_guard lk(g_mtx);
 		if (g_testKeyConfigOverride)
 			return;
@@ -606,6 +616,18 @@ namespace Smash4Online::Detail
 
 	void FlushPendingSavedTag()
 	{
+		const bool allowMutation = ForGloryOnline::Hygiene::ShouldAllowLocalTagPersistenceMutation(
+			IsCliReplayModeEnabled(),
+			Rollback::IsReplayPlaybackActive(),
+			Smash4Spectate::IsEnabled(),
+			Smash4Spectate::IsActiveMatchPlayback(),
+			false);
+		if (!allowMutation)
+		{
+			std::lock_guard lk(g_mtx);
+			g_tagPersistenceSync.queuedSaveTag.reset();
+			return;
+		}
 		bool doSave = false;
 		std::string tagName;
 		std::string onlineDir;
@@ -704,6 +726,13 @@ namespace Smash4Online::Detail
 
 	void TrySeedBootInitialNameTagFromPersistence() noexcept
 	{
+		if (!ForGloryOnline::Hygiene::ShouldAllowLocalTagPersistenceMutation(
+		        IsCliReplayModeEnabled(),
+		        Rollback::IsReplayPlaybackActive(),
+		        Smash4Spectate::IsEnabled(),
+		        Smash4Spectate::IsActiveMatchPlayback(),
+		        false))
+			return;
 		ReconcileSaveDataProfilesIfDirty();
 
 		// 1. Resolve pending cross-boot initial tag once system_data.bin header is valid in RAM
@@ -811,6 +840,13 @@ namespace Smash4Online::Detail
 
 	void NotifySaveDataProfilesWritten() noexcept
 	{
+		if (!ForGloryOnline::Hygiene::ShouldAllowLocalTagPersistenceMutation(
+		        IsCliReplayModeEnabled(),
+		        Rollback::IsReplayPlaybackActive(),
+		        Smash4Spectate::IsEnabled(),
+		        Smash4Spectate::IsActiveMatchPlayback(),
+		        false))
+			return;
 		g_tagPersistenceSync.profilesDirtyRefreshPending.store(true, std::memory_order_release);
 		std::string onlineDir;
 		{
@@ -827,6 +863,17 @@ namespace Smash4Online::Detail
 
 	void FlushPendingSavedPick()
 	{
+		if (!ForGloryOnline::Hygiene::ShouldAllowLocalTagPersistenceMutation(
+		        IsCliReplayModeEnabled(),
+		        Rollback::IsReplayPlaybackActive(),
+		        Smash4Spectate::IsEnabled(),
+		        Smash4Spectate::IsActiveMatchPlayback(),
+		        false))
+		{
+			std::lock_guard lk(g_mtx);
+			g_pendingSavePick = false;
+			return;
+		}
 		bool doSave = false;
 		uint8_t fid = 0xFFu;
 		uint8_t cid = 0u;

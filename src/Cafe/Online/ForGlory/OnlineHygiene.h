@@ -1408,6 +1408,21 @@ namespace ForGloryOnline::Hygiene
 		return true;
 	}
 
+	// Replay and Spectate playback sessions are strictly read-only with respect to local
+	// player persistence (tag-selection.json, last-tag.json, controls-dirty.signal, css-pick.json)
+	// and must never mutate guest appState tag slots during playback boot.
+	inline constexpr bool ShouldAllowLocalTagPersistenceMutation(
+		bool isCliReplay,
+		bool isReplayPlaybackActive,
+		bool isSpectateEnabled,
+		bool isSpectatePlaybackActive,
+		bool isTestKeyConfigOverride) noexcept
+	{
+		return !isCliReplay && !isReplayPlaybackActive &&
+		       !isSpectateEnabled && !isSpectatePlaybackActive &&
+		       !isTestKeyConfigOverride;
+	}
+
 	template <typename LookupSaveDataFn>
 	inline bool SyncCssNameTagFrame(uint8_t& liveSlotTagIdxInOut,
 	                                uint32_t cssFrame,

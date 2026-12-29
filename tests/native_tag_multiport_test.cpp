@@ -924,6 +924,17 @@ namespace
 			offlineTable = restored;
 		}
 	}
+
+	void TestReplayAndSpectateTagPersistenceIsolation()
+	{
+		using ForGloryOnline::Hygiene::ShouldAllowLocalTagPersistenceMutation;
+		NTMP_CHECK(ShouldAllowLocalTagPersistenceMutation(false, false, false, false, false));
+		NTMP_CHECK(!ShouldAllowLocalTagPersistenceMutation(true, false, false, false, false));
+		NTMP_CHECK(!ShouldAllowLocalTagPersistenceMutation(false, true, false, false, false));
+		NTMP_CHECK(!ShouldAllowLocalTagPersistenceMutation(false, false, true, false, false));
+		NTMP_CHECK(!ShouldAllowLocalTagPersistenceMutation(false, false, false, true, false));
+		NTMP_CHECK(!ShouldAllowLocalTagPersistenceMutation(false, false, false, false, true));
+	}
 } // namespace
 
 int main()
@@ -937,6 +948,7 @@ int main()
 	TestCrossBootTagPersistenceAndBootLookup();
 	TestBootReadinessAccountReloadAndSaveDataReconcile();
 	TestPersistentTagOverlayPropertyRounds();
+	TestReplayAndSpectateTagPersistenceIsolation();
 
 	if (g_failures != 0)
 	{

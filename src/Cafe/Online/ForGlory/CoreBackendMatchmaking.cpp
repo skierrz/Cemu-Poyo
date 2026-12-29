@@ -2942,8 +2942,6 @@ namespace ForGloryOnline::CoreBackend
 								: smash4_online::OfficialPlayMode::kRanked1v1));
 					const auto official = GetOfficialModeRulesetLocked(ActiveModRulesetKeyLocked(), officialMode);
 					const auto& r = official.ruleset;
-					ho.hasOfficialOmegaStages = true;
-					ho.linkedStages = r.linked_stages;
 					for (uint8_t s : r.starters)
 					{
 						ho.starters.push_back(s);
@@ -2951,10 +2949,25 @@ namespace ForGloryOnline::CoreBackend
 					}
 					for (uint8_t cp : r.counterpicks)
 						appendUnique(cp);
-					for (uint8_t om : r.omega_stages)
+					if (!isDirectMatch && g_room.inRoom && g_room.ruleset.hasExplicitStageExtras)
 					{
-						appendUnique(om);
-						ho.omegaStages.push_back(om);
+						ho.hasOfficialOmegaStages = true;
+						ho.linkedStages = g_room.ruleset.linkedStages;
+						for (uint16_t om : g_room.ruleset.omegaStages)
+						{
+							appendUnique(om);
+							ho.omegaStages.push_back(static_cast<uint8_t>(om & 0xFFu));
+						}
+					}
+					else
+					{
+						ho.hasOfficialOmegaStages = true;
+						ho.linkedStages = r.linked_stages;
+						for (uint8_t om : r.omega_stages)
+						{
+							appendUnique(om);
+							ho.omegaStages.push_back(om);
+						}
 					}
 					if (!g_room.inRoom)
 						ho.teamAttack = r.team_attack;
