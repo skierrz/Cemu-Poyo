@@ -149,14 +149,55 @@ void LoadMainExecutable()
 			cemu_assert(false);
 		}
 	}
-	// extract and load RPX
+	// extract and load RPX (with bounded retry for transient AV file locks or commit spikes)
+	constexpr uint32 kMaxExtractAttempts = 3;
+	constexpr uint32 kRetryDelayMs = 150;
 	uint32 rpxSize = 0;
-	uint8* rpxData = fsc_extractFile(_pathToExecutable.c_str(), &rpxSize);
+	uint8* rpxData = nullptr;
+	FscExtractDiagnostics extractDiag{};
+	for (uint32 attempt = 0; attempt < kMaxExtractAttempts; ++attempt)
+	{
+		rpxSize = 0;
+		extractDiag = {};
+		rpxData = fsc_extractFile(_pathToExecutable.c_str(), &rpxSize, FSC_PRIORITY_MAX, &extractDiag);
+		if (rpxData != nullptr)
+		{
+			if (attempt > 0)
+			{
+				cemuLog_log(LogType::Force,
+					"LoadMainExecutable: loaded \"{}\" ({} bytes) on retry attempt {}/{}",
+					_pathToExecutable, rpxSize, attempt + 1, kMaxExtractAttempts);
+			}
+			break;
+		}
+		cemuLog_log(LogType::Force,
+			"LoadMainExecutable: attempt {}/{} failed to load \"{}\" (stage={}, fscStatus={}, fscFileSize={}, bytesRead={}, osError={})",
+			attempt + 1, kMaxExtractAttempts, _pathToExecutable,
+			fsc_extractFailureStageToString(extractDiag.stage),
+			extractDiag.fscStatus, extractDiag.fscFileSize, extractDiag.bytesRead, extractDiag.osError);
+		if (attempt + 1 < kMaxExtractAttempts)
+			std::this_thread::sleep_for(std::chrono::milliseconds(kRetryDelayMs));
+	}
 	if (rpxData == nullptr)
 	{
-		cemuLog_log(LogType::Force, "Failed to load \"{}\"", _pathToExecutable);
+		const char* reasonHint = "Verify your game files are intact and not blocked by antivirus software.";
+		if (extractDiag.stage == FscExtractFailureStage::OutOfMemory)
+			reasonHint = "Not enough system RAM was available to load the executable. Close other applications and try again.";
+		else if (extractDiag.stage == FscExtractFailureStage::ShortRead)
+			reasonHint = "The executable could not be read completely. Verify your game files or check antivirus exclusions.";
+		std::string errorMsg = fmt::format(
+			"Failed to load game executable \"{}\".\n"
+			"Reason: {} (fscStatus={}, fileSize={}, bytesRead={}, osError={}).\n{}",
+			_pathToExecutable,
+			fsc_extractFailureStageToString(extractDiag.stage),
+			extractDiag.fscStatus, extractDiag.fscFileSize, extractDiag.bytesRead, extractDiag.osError,
+			reasonHint);
+		cemuLog_log(LogType::Force, "Unrecoverable error in LoadMainExecutable: {}", errorMsg);
+		cemuLog_createLogFile(false);
 		cemuLog_waitForFlush();
-		cemu_assert(false);
+		if (!LaunchSettings::GetHarnessPort().has_value())
+			WindowSystem::ShowErrorDialog(errorMsg, _tr("Error"));
+		exit(1);
 	}
 	currentUpdatedApplicationHash = generateHashFromRawRPXData(rpxData, rpxSize);
 	// determine if this file is an ELF

@@ -193,7 +193,38 @@ bool fsc_isWritable(FSCVirtualFile* fscFile);
 uint32 fsc_readFile(FSCVirtualFile* fscFile, void* buffer, uint32 size);
 uint32 fsc_writeFile(FSCVirtualFile* fscFile, void* buffer, uint32 size);
 
-uint8* fsc_extractFile(const char* path, uint32* fileSize, sint32 maxPriority = FSC_PRIORITY_MAX);
+enum class FscExtractFailureStage : uint8
+{
+	None = 0,
+	InvalidArgument,
+	OpenFailed,
+	OutOfMemory,
+	ShortRead,
+};
+
+struct FscExtractDiagnostics
+{
+	FscExtractFailureStage stage{ FscExtractFailureStage::None };
+	sint32 fscStatus{ FSC_STATUS_UNDEFINED };
+	uint32 fscFileSize{ 0 };
+	uint32 bytesRead{ 0 };
+	uint32 osError{ 0 };
+};
+
+inline const char* fsc_extractFailureStageToString(FscExtractFailureStage stage)
+{
+	switch (stage)
+	{
+	case FscExtractFailureStage::None: return "none";
+	case FscExtractFailureStage::InvalidArgument: return "invalid_argument";
+	case FscExtractFailureStage::OpenFailed: return "open_failed";
+	case FscExtractFailureStage::OutOfMemory: return "out_of_memory";
+	case FscExtractFailureStage::ShortRead: return "short_read";
+	}
+	return "unknown";
+}
+
+uint8* fsc_extractFile(const char* path, uint32* fileSize, sint32 maxPriority = FSC_PRIORITY_MAX, FscExtractDiagnostics* outDiag = nullptr);
 std::optional<std::vector<uint8>> fsc_extractFile(const char* path, sint32 maxPriority = FSC_PRIORITY_MAX);
 bool fsc_doesFileExist(const char* path, sint32 maxPriority = FSC_PRIORITY_MAX);
 bool fsc_doesDirectoryExist(const char* path, sint32 maxPriority = FSC_PRIORITY_MAX);

@@ -1,5 +1,7 @@
 #include "Cafe/Filesystem/fsc.h"
 #include "Cafe/Filesystem/FST/fstUtil.h"
+#include <cerrno>
+#include <new>
 
 struct FSCMountPathNode
 {
@@ -632,29 +634,136 @@ uint32 fsc_writeFile(FSCVirtualFile* fscFile, void* buffer, uint32 size)
 	return fscStatus;
 }
 
-// helper function to load a file into memory
-uint8* fsc_extractFile(const char* path, uint32* fileSize, sint32 maxPriority)
+namespace
 {
-	fscDeviceC* fscDevice = nullptr;
+	void fsc_clearLastOsError()
+	{
+#if BOOST_OS_WINDOWS
+		SetLastError(0);
+#else
+		errno = 0;
+#endif
+	}
+
+	uint32 fsc_getLastOsError()
+	{
+#if BOOST_OS_WINDOWS
+		return static_cast<uint32>(GetLastError());
+#else
+		return static_cast<uint32>(errno);
+#endif
+	}
+
+	bool fsc_isBenignNotFoundOsError(uint32 osError)
+	{
+#if BOOST_OS_WINDOWS
+		return osError == 0 || osError == ERROR_FILE_NOT_FOUND || osError == ERROR_PATH_NOT_FOUND;
+#else
+		return osError == 0 || osError == ENOENT || osError == ENOTDIR;
+#endif
+	}
+}
+
+// helper function to load a file into memory
+uint8* fsc_extractFile(const char* path, uint32* fileSize, sint32 maxPriority, FscExtractDiagnostics* outDiag)
+{
+	if (outDiag)
+		*outDiag = FscExtractDiagnostics{};
+	if (!path || !fileSize)
+	{
+		if (fileSize)
+			*fileSize = 0;
+		if (outDiag)
+			outDiag->stage = FscExtractFailureStage::InvalidArgument;
+		cemuLog_log(LogType::Force, "fsc_extractFile: invalid arguments (path={}, fileSizePtr={})",
+			path ? path : "<null>", fileSize ? "valid" : "<null>");
+		return nullptr;
+	}
+
 	sint32 fscStatus = FSC_STATUS_UNDEFINED;
 	fscEnter();
+	fsc_clearLastOsError();
 	FSCVirtualFile* fscFile = fsc_open(path, FSC_ACCESS_FLAG::OPEN_FILE | FSC_ACCESS_FLAG::READ_PERMISSION, &fscStatus, maxPriority);
-	if( !fscFile )
+	if (!fscFile)
 	{
+		const uint32 osError = fsc_getLastOsError();
+		if (outDiag)
+		{
+			outDiag->stage = FscExtractFailureStage::OpenFailed;
+			outDiag->fscStatus = fscStatus;
+			outDiag->fscFileSize = 0;
+			outDiag->bytesRead = 0;
+			outDiag->osError = osError;
+		}
+		if (fscStatus != FSC_STATUS_FILE_NOT_FOUND || !fsc_isBenignNotFoundOsError(osError))
+		{
+			cemuLog_log(LogType::Force,
+				"fsc_extractFile: failed to open \"{}\" (fscStatus={}, osError={})",
+				path, fscStatus, osError);
+		}
 		*fileSize = 0;
 		fscLeave();
 		return nullptr;
 	}
-	uint32 fscFileSize = fsc_getFileSize(fscFile);
+
+	const uint32 fscFileSize = fsc_getFileSize(fscFile);
 	*fileSize = fscFileSize;
-	uint8* fileMem = (uint8*)malloc(fscFileSize);
-	if( fsc_readFile(fscFile, fileMem, fscFileSize) != fscFileSize )
+	fsc_clearLastOsError();
+	const size_t allocBytes = fscFileSize > 0 ? static_cast<size_t>(fscFileSize) : 1u;
+	uint8* fileMem = static_cast<uint8*>(malloc(allocBytes));
+	if (!fileMem)
 	{
-		free(fileMem);
+		const uint32 osError = fsc_getLastOsError();
+		if (outDiag)
+		{
+			outDiag->stage = FscExtractFailureStage::OutOfMemory;
+			outDiag->fscStatus = fscStatus;
+			outDiag->fscFileSize = fscFileSize;
+			outDiag->bytesRead = 0;
+			outDiag->osError = osError;
+		}
+		cemuLog_log(LogType::Force,
+			"fsc_extractFile: out of memory allocating {} bytes for \"{}\" (fscStatus={}, osError={})",
+			fscFileSize, path, fscStatus, osError);
 		fsc_close(fscFile);
 		*fileSize = 0;
 		fscLeave();
 		return nullptr;
+	}
+
+	if (fscFileSize > 0)
+	{
+		fsc_clearLastOsError();
+		const uint32 bytesRead = fsc_readFile(fscFile, fileMem, fscFileSize);
+		if (bytesRead != fscFileSize)
+		{
+			const uint32 osError = fsc_getLastOsError();
+			if (outDiag)
+			{
+				outDiag->stage = FscExtractFailureStage::ShortRead;
+				outDiag->fscStatus = fscStatus;
+				outDiag->fscFileSize = fscFileSize;
+				outDiag->bytesRead = bytesRead;
+				outDiag->osError = osError;
+			}
+			cemuLog_log(LogType::Force,
+				"fsc_extractFile: short read for \"{}\" (fscStatus={}, fscFileSize={}, bytesRead={}, osError={})",
+				path, fscStatus, fscFileSize, bytesRead, osError);
+			free(fileMem);
+			fsc_close(fscFile);
+			*fileSize = 0;
+			fscLeave();
+			return nullptr;
+		}
+	}
+
+	if (outDiag)
+	{
+		outDiag->stage = FscExtractFailureStage::None;
+		outDiag->fscStatus = FSC_STATUS_OK;
+		outDiag->fscFileSize = fscFileSize;
+		outDiag->bytesRead = fscFileSize;
+		outDiag->osError = 0;
 	}
 	fsc_close(fscFile);
 	fscLeave();
@@ -663,26 +772,57 @@ uint8* fsc_extractFile(const char* path, uint32* fileSize, sint32 maxPriority)
 
 std::optional<std::vector<uint8>> fsc_extractFile(const char* path, sint32 maxPriority)
 {
-	fscDeviceC* fscDevice = nullptr;
+	if (!path)
+	{
+		cemuLog_log(LogType::Force, "fsc_extractFile: invalid null path");
+		return std::nullopt;
+	}
+
 	sint32 fscStatus = FSC_STATUS_UNDEFINED;
 	fscEnter();
+	fsc_clearLastOsError();
 	FSCVirtualFile* fscFile = fsc_open(path, FSC_ACCESS_FLAG::OPEN_FILE | FSC_ACCESS_FLAG::READ_PERMISSION, &fscStatus, maxPriority);
 	if (!fscFile)
 	{
+		const uint32 osError = fsc_getLastOsError();
+		if (fscStatus != FSC_STATUS_FILE_NOT_FOUND || !fsc_isBenignNotFoundOsError(osError))
+		{
+			cemuLog_log(LogType::Force,
+				"fsc_extractFile: failed to open \"{}\" (fscStatus={}, osError={})",
+				path, fscStatus, osError);
+		}
 		fscLeave();
 		return std::nullopt;
 	}
 	std::vector<uint8> fileData;
-	uint32 fscFileSize = fsc_getFileSize(fscFile);
-	fileData.resize(fscFileSize);
+	const uint32 fscFileSize = fsc_getFileSize(fscFile);
+	try
+	{
+		fileData.resize(fscFileSize);
+	}
+	catch (const std::bad_alloc&)
+	{
+		const uint32 osError = fsc_getLastOsError();
+		cemuLog_log(LogType::Force,
+			"fsc_extractFile: out of memory resizing {} bytes for \"{}\" (fscStatus={}, osError={})",
+			fscFileSize, path, fscStatus, osError);
+		fsc_close(fscFile);
+		fscLeave();
+		return std::nullopt;
+	}
 
 	uint32 readOffset = 0;
 	while (readOffset < fscFileSize)
 	{
-		uint32 stepReadSize = std::min(fscFileSize - readOffset, (uint32)1024 * 1024 * 32);
-		uint32 numBytesRead = fsc_readFile(fscFile, fileData.data() + readOffset, stepReadSize);
+		const uint32 stepReadSize = std::min(fscFileSize - readOffset, static_cast<uint32>(1024 * 1024 * 32));
+		fsc_clearLastOsError();
+		const uint32 numBytesRead = fsc_readFile(fscFile, fileData.data() + readOffset, stepReadSize);
 		if (numBytesRead != stepReadSize)
 		{
+			const uint32 osError = fsc_getLastOsError();
+			cemuLog_log(LogType::Force,
+				"fsc_extractFile: short read for \"{}\" (fscStatus={}, fscFileSize={}, bytesRead={}, osError={})",
+				path, fscStatus, fscFileSize, readOffset + numBytesRead, osError);
 			fsc_close(fscFile);
 			fscLeave();
 			return std::nullopt;

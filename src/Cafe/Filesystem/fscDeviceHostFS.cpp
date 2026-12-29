@@ -4,6 +4,7 @@
 #include "Cafe/Rollback/Rollback.h"
 
 #include "Common/FileStream.h"
+#include <cerrno>
 
 /* FSCVirtualFile implementation for HostFS */
 
@@ -189,6 +190,29 @@ FSCVirtualFile* FSCVirtualFile_Host::OpenFile(const fs::path& path, FSC_ACCESS_F
 		else
 		{
 			fs = FileStream::openFile2(path, writeAccessRequested);
+			if (!fs)
+			{
+#if BOOST_OS_WINDOWS
+				const DWORD osError = GetLastError();
+				const bool isUnexpectedOsError = (osError != 0 && osError != ERROR_FILE_NOT_FOUND && osError != ERROR_PATH_NOT_FOUND);
+#else
+				const int osError = errno;
+				const bool isUnexpectedOsError = (osError != 0 && osError != ENOENT && osError != ENOTDIR);
+#endif
+				if (isUnexpectedOsError && !HAS_FLAG(accessFlags, FSC_ACCESS_FLAG::OPEN_DIR))
+				{
+					std::error_code ec;
+					if (!fs::is_directory(path, ec))
+					{
+						cemuLog_log(LogType::Force, "FSC: Failed to open host file \"{}\" (osError={})", _pathToUtf8(path), static_cast<uint32>(osError));
+					}
+#if BOOST_OS_WINDOWS
+					SetLastError(osError);
+#else
+					errno = osError;
+#endif
+				}
+			}
 		}
 		if (fs)
 		{
