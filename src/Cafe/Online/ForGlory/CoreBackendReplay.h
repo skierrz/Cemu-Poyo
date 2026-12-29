@@ -46,5 +46,6 @@ namespace ForGloryOnline::CoreBackend::Detail
 	bool ParseReplayEndSummaryJson(const std::string& endgJson,
 	                               uint32_t lastFrame,
 	                               uint8_t numPlayers,
-	                               smash4_online::ReplayEndSummary& outSummary) noexcept;
+	                               smash4_online::ReplayEndSummary& outSummary,
+	                               uint8_t activePortsMask = 0u) noexcept;
 } // namespace ForGloryOnline::CoreBackend::Detail

@@ -25,6 +25,7 @@ namespace ForGloryOnline::CoreBackend
 		bool g_replayRecording = false;
 		std::string g_lastReplayPath;
 		uint32_t g_replayFramesRecorded = 0u;
+		uint8_t g_replayActivePortsMask = 0u;
 		std::string g_replayMatchId;
 		uint32_t g_replayGameNum = 1u;
 		std::filesystem::path g_replayDirOverride;
@@ -33,6 +34,31 @@ namespace ForGloryOnline::CoreBackend
 		namespace
 		{
 			constexpr uint16_t kDefaultReplayS4sdStrideFrames = 300u; // 5s at 60 fps
+
+			uint8_t BuildDenseSlotMap(uint8_t portsMask,
+			                          uint8_t fallbackCount,
+			                          std::array<uint8_t, wiiunet::kMaxPlayers>& denseToPhys,
+			                          std::array<int8_t, wiiunet::kMaxPlayers>& physToDense) noexcept
+			{
+				denseToPhys.fill(0u);
+				physToDense.fill(-1);
+				uint8_t effectiveMask = portsMask;
+				if (effectiveMask == 0u)
+				{
+					const uint8_t n = std::clamp<uint8_t>(fallbackCount, 1u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
+					effectiveMask = (n >= 8u) ? 0xFFu : static_cast<uint8_t>((1u << n) - 1u);
+				}
+				uint8_t count = 0u;
+				for (uint8_t phys = 0u; phys < static_cast<uint8_t>(wiiunet::kMaxPlayers); ++phys)
+				{
+					if ((effectiveMask & (1u << phys)) != 0u)
+					{
+						physToDense[phys] = static_cast<int8_t>(count);
+						denseToPhys[count++] = phys;
+					}
+				}
+				return count;
+			}
 
 			bool ResolveReplayRecordingEnabledLocked() noexcept
 			{
@@ -288,7 +314,8 @@ namespace ForGloryOnline::CoreBackend
 		bool ParseReplayEndSummaryJson(const std::string& endgJson,
 		                               uint32_t lastFrame,
 		                               uint8_t numPlayers,
-		                               smash4_online::ReplayEndSummary& outSummary) noexcept
+		                               smash4_online::ReplayEndSummary& outSummary,
+		                               uint8_t activePortsMask) noexcept
 		{
 			outSummary = {};
 			outSummary.final_frame = lastFrame;
@@ -299,6 +326,10 @@ namespace ForGloryOnline::CoreBackend
 			outSummary.desync_frame = smash4_online::kReplayNoDesyncFrame;
 
 			const uint8_t clampedPlayers = std::clamp<uint8_t>(numPlayers, 1u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
+			std::array<uint8_t, wiiunet::kMaxPlayers> denseToPhys{};
+			std::array<int8_t, wiiunet::kMaxPlayers> physToDense{};
+			const uint8_t mappedCount = BuildDenseSlotMap(activePortsMask, clampedPlayers, denseToPhys, physToDense);
+			const uint8_t denseLimit = std::min<uint8_t>(clampedPlayers, mappedCount);
 			if (endgJson.empty())
 				return true;
 
@@ -327,11 +358,21 @@ namespace ForGloryOnline::CoreBackend
 			const bool desynced = getBool("desynced", false);
 			const bool peerDisconnected = getBool("peerDisconnected", false);
 
-			const int rawWinner = SafeJsonInt(getNum("winnerSlot", -1.0), -1, static_cast<int>(clampedPlayers) - 1, -1);
-			outSummary.winner_slot = static_cast<int8_t>(rawWinner);
+			const int rawWinnerPhys = SafeJsonInt(getNum("winnerSlot", -1.0), -1, static_cast<int>(wiiunet::kMaxPlayers) - 1, -1);
+			if (rawWinnerPhys >= 0 && rawWinnerPhys < static_cast<int>(wiiunet::kMaxPlayers))
+			{
+				const int8_t denseWin = physToDense[static_cast<size_t>(rawWinnerPhys)];
+				outSummary.winner_slot = (denseWin >= 0 && denseWin < static_cast<int8_t>(denseLimit)) ? denseWin : -1;
+			}
 
-			const int rawDisc = SafeJsonInt(getNum("disconnectSlot", -1.0), -1, static_cast<int>(clampedPlayers) - 1, -1);
-			outSummary.disconnect_slot = (rawDisc >= 0) ? static_cast<uint8_t>(rawDisc) : smash4_online::kReplayNoSlot;
+			const int rawDiscPhys = SafeJsonInt(getNum("disconnectSlot", -1.0), -1, static_cast<int>(wiiunet::kMaxPlayers) - 1, -1);
+			if (rawDiscPhys >= 0 && rawDiscPhys < static_cast<int>(wiiunet::kMaxPlayers))
+			{
+				const int8_t denseDisc = physToDense[static_cast<size_t>(rawDiscPhys)];
+				outSummary.disconnect_slot = (denseDisc >= 0 && denseDisc < static_cast<int8_t>(denseLimit))
+					? static_cast<uint8_t>(denseDisc)
+					: smash4_online::kReplayNoSlot;
+			}
 
 			const int rawDesyncFrame = SafeJsonInt(getNum("desyncFrame", -1.0), -1, INT32_MAX, -1);
 			outSummary.desync_frame = (rawDesyncFrame >= 0)
@@ -365,12 +406,13 @@ namespace ForGloryOnline::CoreBackend
 			if (auto it = eo.find("stocksRemaining"); it != eo.end() && it->second.is<picojson::array>())
 			{
 				const auto& arr = it->second.get<picojson::array>();
-				for (size_t i = 0u; i < wiiunet::kMaxPlayers && i < arr.size(); ++i)
+				for (uint8_t d = 0u; d < denseLimit; ++d)
 				{
-					if (!arr[i].is<double>() || !std::isfinite(arr[i].get<double>()))
+					const size_t phys = denseToPhys[d];
+					if (phys >= arr.size() || !arr[phys].is<double>() || !std::isfinite(arr[phys].get<double>()))
 						continue;
-					const int v = SafeJsonInt(arr[i].get<double>(), 0, 255, smash4_online::kReplayUnusedStock);
-					outSummary.stocks_remaining[i] = (v <= 99)
+					const int v = SafeJsonInt(arr[phys].get<double>(), 0, 255, smash4_online::kReplayUnusedStock);
+					outSummary.stocks_remaining[d] = (v <= 99)
 						? static_cast<uint8_t>(v)
 						: smash4_online::kReplayUnusedStock;
 				}
@@ -379,12 +421,13 @@ namespace ForGloryOnline::CoreBackend
 			if (auto it = eo.find("damagePercent"); it != eo.end() && it->second.is<picojson::array>())
 			{
 				const auto& arr = it->second.get<picojson::array>();
-				for (size_t i = 0u; i < wiiunet::kMaxPlayers && i < arr.size(); ++i)
+				for (uint8_t d = 0u; d < denseLimit; ++d)
 				{
-					if (!arr[i].is<double>() || !std::isfinite(arr[i].get<double>()))
+					const size_t phys = denseToPhys[d];
+					if (phys >= arr.size() || !arr[phys].is<double>() || !std::isfinite(arr[phys].get<double>()))
 						continue;
-					const int v = SafeJsonInt(arr[i].get<double>(), 0, 65535, smash4_online::kReplayUnknownDamage);
-					outSummary.damage_percent[i] = (v <= 999)
+					const int v = SafeJsonInt(arr[phys].get<double>(), 0, 65535, smash4_online::kReplayUnknownDamage);
+					outSummary.damage_percent[d] = (v <= 999)
 						? static_cast<uint16_t>(v)
 						: smash4_online::kReplayUnknownDamage;
 				}
@@ -688,11 +731,33 @@ namespace ForGloryOnline::CoreBackend
 					ms.active_player_mask = activeMask;
 					rm.num_players = static_cast<uint8_t>(
 						std::clamp<size_t>(ms.players.size(), 2u, static_cast<size_t>(wiiunet::kMaxPlayers)));
+					// Remap physical local_slot (0..7) to dense player-table index (0..num_players-1)
+					// so non-contiguous Room slots (e.g. portsMask 0b0101) validate cleanly.
+					const uint8_t rawLocalPhys = rm.local_slot;
+					std::array<uint8_t, wiiunet::kMaxPlayers> denseToPhys{};
+					std::array<int8_t, wiiunet::kMaxPlayers> physToDense{};
+					(void)Detail::BuildDenseSlotMap(activeMask, rm.num_players, denseToPhys, physToDense);
+					const int8_t denseLocal = (rawLocalPhys < wiiunet::kMaxPlayers)
+						? physToDense[rawLocalPhys]
+						: -1;
+					rm.local_slot = (denseLocal >= 0 && denseLocal < static_cast<int8_t>(rm.num_players))
+						? static_cast<uint8_t>(denseLocal)
+						: smash4_online::kReplayNoSlot;
+					for (size_t d = 0u; d < rm.players.size(); ++d)
+					{
+						rm.players[d].player_flags &= static_cast<uint8_t>(~smash4_online::kReplayPlayerFlagLocal);
+						if (static_cast<uint8_t>(d) == rm.local_slot)
+							rm.players[d].player_flags |= smash4_online::kReplayPlayerFlagLocal;
+					}
 					rm.has_match_setup = true;
 					rm.match_setup = std::move(ms);
 				}
 			}
 		}
+
+		Detail::g_replayActivePortsMask = rm.has_match_setup && rm.match_setup.active_player_mask != 0u
+			? rm.match_setup.active_player_mask
+			: static_cast<uint8_t>((rm.num_players >= 8u) ? 0xFFu : ((1u << rm.num_players) - 1u));
 
 		rm.game_uid = smash4_online::derive_replay_game_uid_v3(
 			rm.match_id_str,
@@ -734,16 +799,31 @@ namespace ForGloryOnline::CoreBackend
 		if (!wantReplay && !wantSpectate)
 			return;
 
+		const uint8_t effectiveMask = (Detail::g_replayActivePortsMask != 0u)
+			? Detail::g_replayActivePortsMask
+			: rec.portsMask;
 		std::array<smash4_online::ReplaySlotInput, wiiunet::kMaxPlayers> slotInputs{};
 		std::array<wiiunet::smash4::Smash4Pad, 4> spectatePads{};
+		size_t denseIdx = 0u;
 		for (size_t s = 0u; s < static_cast<size_t>(wiiunet::kMaxPlayers); ++s)
 		{
-			if ((rec.portsMask & (1u << s)) == 0u)
-				continue;
-			slotInputs[s].input_flags = smash4_online::kReplayInputFlagConnected;
-			Detail::UnpackReplayPadToSmash4Pad(rec.padSlots[s], slotInputs[s].pad);
-			if (s < 4u)
-				spectatePads[s] = slotInputs[s].pad;
+			wiiunet::smash4::Smash4Pad unpacked{};
+			const bool hasInput = (rec.portsMask & (1u << s)) != 0u;
+			if (hasInput)
+			{
+				Detail::UnpackReplayPadToSmash4Pad(rec.padSlots[s], unpacked);
+				if (s < 4u)
+					spectatePads[s] = unpacked;
+			}
+			if ((effectiveMask & (1u << s)) != 0u && denseIdx < static_cast<size_t>(wiiunet::kMaxPlayers))
+			{
+				if (hasInput)
+				{
+					slotInputs[denseIdx].input_flags = smash4_online::kReplayInputFlagConnected;
+					slotInputs[denseIdx].pad = unpacked;
+				}
+				++denseIdx;
+			}
 		}
 
 		if (wantReplay)
@@ -766,72 +846,82 @@ namespace ForGloryOnline::CoreBackend
 
 	void ReplayEndGame(const std::string& endgJson, uint32_t lastFrame)
 	{
-		std::lock_guard lk(Detail::g_mtx);
-		Detail::StopSpectateUploaderLocked(lastFrame, true);
-		if (!Detail::g_replayRecording)
-		{
-			Detail::g_replayRecorder.reset();
-			return;
-		}
-		Detail::g_replayRecording = false;
-
-		if (!Detail::ResolveReplayRecordingEnabledLocked() || Detail::g_replayFramesRecorded == 0u)
-		{
-			Detail::g_replayRecorder.reset();
-			return;
-		}
-
-		const std::filesystem::path replayRoot = Detail::ResolveReplayRootDirLocked();
-		if (replayRoot.empty())
-		{
-			Detail::g_replayRecorder.reset();
-			return;
-		}
-
-		smash4_online::ReplayEndSummary summary{};
-		(void)Detail::ParseReplayEndSummaryJson(
-			endgJson,
-			lastFrame,
-			Detail::g_replayRecorder.num_players(),
-			summary);
-
 		std::vector<uint8_t> bytes;
-		std::string err;
-		if (!Detail::g_replayRecorder.serialize(summary, bytes, &err))
+		std::string finalPathUtf8;
 		{
+			std::lock_guard lk(Detail::g_mtx);
+			Detail::StopSpectateUploaderLocked(lastFrame, true);
+			if (!Detail::g_replayRecording)
+			{
+				Detail::g_replayRecorder.reset();
+				return;
+			}
+			Detail::g_replayRecording = false;
+
+			if (!Detail::ResolveReplayRecordingEnabledLocked() || Detail::g_replayFramesRecorded == 0u)
+			{
+				Detail::g_replayRecorder.reset();
+				return;
+			}
+
+			const std::filesystem::path replayRoot = Detail::ResolveReplayRootDirLocked();
+			if (replayRoot.empty())
+			{
+				Detail::g_replayRecorder.reset();
+				return;
+			}
+
+			smash4_online::ReplayEndSummary summary{};
+			(void)Detail::ParseReplayEndSummaryJson(
+				endgJson,
+				lastFrame,
+				Detail::g_replayRecorder.num_players(),
+				summary,
+				Detail::g_replayActivePortsMask);
+
+			std::string err;
+			if (!Detail::g_replayRecorder.serialize(summary, bytes, &err))
+			{
+				Detail::g_replayRecorder.reset();
+				return;
+			}
 			Detail::g_replayRecorder.reset();
-			return;
-		}
-		Detail::g_replayRecorder.reset();
 
-		const std::time_t tt = std::time(nullptr);
-		std::tm tmBuf{};
+			const std::time_t tt = std::time(nullptr);
+			std::tm tmBuf{};
 #if defined(_WIN32)
-		localtime_s(&tmBuf, &tt);
+			localtime_s(&tmBuf, &tt);
 #else
-		localtime_r(&tt, &tmBuf);
+			localtime_r(&tt, &tmBuf);
 #endif
-		char monthDir[16]{};
-		std::snprintf(monthDir, sizeof(monthDir), "%04d-%02d", tmBuf.tm_year + 1900, tmBuf.tm_mon + 1);
-		std::string safeMatch;
-		for (char c : Detail::g_replayMatchId)
-		{
-			if (std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_')
-				safeMatch.push_back(c);
-			if (safeMatch.size() >= 24u)
-				break;
-		}
-		if (safeMatch.empty())
-			safeMatch = "smash4";
+			char monthDir[16]{};
+			std::snprintf(monthDir, sizeof(monthDir), "%04d-%02d", tmBuf.tm_year + 1900, tmBuf.tm_mon + 1);
+			std::string safeMatch;
+			for (char c : Detail::g_replayMatchId)
+			{
+				if (std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_')
+					safeMatch.push_back(c);
+				if (safeMatch.size() >= 24u)
+					break;
+			}
+			if (safeMatch.empty())
+				safeMatch = "smash4";
 
-		const std::filesystem::path dir = replayRoot / monthDir;
-		const std::string fileName = safeMatch + "_g" + std::to_string(Detail::g_replayGameNum) + "_" +
-			std::to_string(static_cast<long long>(tt)) + ".sm4rep";
-		const std::filesystem::path finalPath = dir / fileName;
-		const auto u8Final = finalPath.u8string();
-		const std::string finalPathUtf8(reinterpret_cast<const char*>(u8Final.data()), u8Final.size());
-		if (smash4_online::write_replay_file_atomic(finalPathUtf8, bytes, &err))
+			const std::filesystem::path dir = replayRoot / monthDir;
+			const std::string fileName = safeMatch + "_g" + std::to_string(Detail::g_replayGameNum) + "_" +
+				std::to_string(static_cast<long long>(tt)) + ".sm4rep";
+			const std::filesystem::path finalPath = dir / fileName;
+			const auto u8Final = finalPath.u8string();
+			finalPathUtf8.assign(reinterpret_cast<const char*>(u8Final.data()), u8Final.size());
+		}
+
+		// Perform atomic `.tmp` + flush + rename disk I/O strictly outside Detail::g_mtx.
+		std::string writeErr;
+		if (smash4_online::write_replay_file_atomic(finalPathUtf8, bytes, &writeErr))
+		{
+			std::lock_guard lk(Detail::g_mtx);
 			Detail::g_lastReplayPath = finalPathUtf8;
+		}
 	}
 
 	bool ReplayLoadParsed(const std::string& path, smash4_online::ParsedSm4Rep& out, std::string& errOut)
@@ -906,7 +996,15 @@ namespace ForGloryOnline::CoreBackend
 			o["handicapPct"] = picojson::value(static_cast<double>(parsed.meta.handicap_pct));
 
 			picojson::array parr;
-			const uint8_t slotLimit = (numPlayers > 4u) ? static_cast<uint8_t>(wiiunet::kMaxPlayers) : 4u;
+			uint8_t highestPhysSlot = 3u;
+			for (uint8_t phys = 0u; phys < static_cast<uint8_t>(wiiunet::kMaxPlayers); ++phys)
+			{
+				if ((out.portsMask & (1u << phys)) != 0u && phys > highestPhysSlot)
+					highestPhysSlot = phys;
+			}
+			const uint8_t slotLimit = static_cast<uint8_t>(std::min<uint8_t>(
+				static_cast<uint8_t>(wiiunet::kMaxPlayers),
+				static_cast<uint8_t>(highestPhysSlot + 1u)));
 			for (uint8_t s = 0u; s < slotLimit; ++s)
 			{
 				const bool active = ((out.portsMask & (1u << s)) != 0u);
@@ -1009,6 +1107,10 @@ namespace ForGloryOnline::CoreBackend
 			out.setupJson = picojson::value(o).serialize();
 		}
 
+		std::array<uint8_t, wiiunet::kMaxPlayers> denseToPhys{};
+		std::array<int8_t, wiiunet::kMaxPlayers> physToDense{};
+		const uint8_t denseCount = Detail::BuildDenseSlotMap(out.portsMask, numPlayers, denseToPhys, physToDense);
+
 		out.frames.reserve(parsed.frames.size());
 		for (const auto& fr : parsed.frames)
 		{
@@ -1016,22 +1118,23 @@ namespace ForGloryOnline::CoreBackend
 			dst.frame = static_cast<uint32_t>(std::max<int32_t>(0, fr.frame_index));
 			dst.portsMask = out.portsMask;
 			dst.checksum = fr.gameplay_crc32;
-			for (size_t s = 0u; s < static_cast<size_t>(wiiunet::kMaxPlayers) && s < numPlayers; ++s)
+			for (uint8_t d = 0u; d < denseCount && d < numPlayers; ++d)
 			{
-				const auto& pad = fr.slots[s].pad;
-				const bool isGc = (gcMask & (1u << s)) != 0u;
-				dst.padSlots[s][0] = static_cast<uint8_t>('S');
-				dst.padSlots[s][1] = isGc ? 1u : 0u;
+				const uint8_t phys = denseToPhys[d];
+				const auto& pad = fr.slots[d].pad;
+				const bool isGc = (gcMask & (1u << phys)) != 0u;
+				dst.padSlots[phys][0] = static_cast<uint8_t>('S');
+				dst.padSlots[phys][1] = isGc ? 1u : 0u;
 				if (isGc)
 				{
 					const uint16_t btns = pad.buttons;
-					std::memcpy(dst.padSlots[s].data() + 2, &btns, sizeof(btns));
-					dst.padSlots[s][4] = static_cast<uint8_t>(std::clamp(128 + static_cast<int>(pad.sx), 0, 255));
-					dst.padSlots[s][5] = static_cast<uint8_t>(std::clamp(128 + static_cast<int>(pad.sy), 0, 255));
-					dst.padSlots[s][6] = static_cast<uint8_t>(std::clamp(128 + static_cast<int>(pad.cx), 0, 255));
-					dst.padSlots[s][7] = static_cast<uint8_t>(std::clamp(128 + static_cast<int>(pad.cy), 0, 255));
-					dst.padSlots[s][8] = pad.tl;
-					dst.padSlots[s][9] = pad.tr;
+					std::memcpy(dst.padSlots[phys].data() + 2, &btns, sizeof(btns));
+					dst.padSlots[phys][4] = static_cast<uint8_t>(std::clamp(128 + static_cast<int>(pad.sx), 0, 255));
+					dst.padSlots[phys][5] = static_cast<uint8_t>(std::clamp(128 + static_cast<int>(pad.sy), 0, 255));
+					dst.padSlots[phys][6] = static_cast<uint8_t>(std::clamp(128 + static_cast<int>(pad.cx), 0, 255));
+					dst.padSlots[phys][7] = static_cast<uint8_t>(std::clamp(128 + static_cast<int>(pad.cy), 0, 255));
+					dst.padSlots[phys][8] = pad.tl;
+					dst.padSlots[phys][9] = pad.tr;
 				}
 				else
 				{
@@ -1042,13 +1145,13 @@ namespace ForGloryOnline::CoreBackend
 					const float ry = std::clamp(static_cast<float>(pad.cy) / static_cast<float>(wiiunet::smash4::kSubstickMax), -1.0f, 1.0f);
 					const float tl = std::clamp(static_cast<float>(pad.tl) / static_cast<float>(wiiunet::smash4::kTriggerMax), 0.0f, 1.0f);
 					const float tr = std::clamp(static_cast<float>(pad.tr) / static_cast<float>(wiiunet::smash4::kTriggerMax), 0.0f, 1.0f);
-					std::memcpy(dst.padSlots[s].data() + 2, &vpBtns, sizeof(vpBtns));
-					std::memcpy(dst.padSlots[s].data() + 6, &lx, sizeof(float));
-					std::memcpy(dst.padSlots[s].data() + 10, &ly, sizeof(float));
-					std::memcpy(dst.padSlots[s].data() + 14, &rx, sizeof(float));
-					std::memcpy(dst.padSlots[s].data() + 18, &ry, sizeof(float));
-					std::memcpy(dst.padSlots[s].data() + 22, &tl, sizeof(float));
-					std::memcpy(dst.padSlots[s].data() + 26, &tr, sizeof(float));
+					std::memcpy(dst.padSlots[phys].data() + 2, &vpBtns, sizeof(vpBtns));
+					std::memcpy(dst.padSlots[phys].data() + 6, &lx, sizeof(float));
+					std::memcpy(dst.padSlots[phys].data() + 10, &ly, sizeof(float));
+					std::memcpy(dst.padSlots[phys].data() + 14, &rx, sizeof(float));
+					std::memcpy(dst.padSlots[phys].data() + 18, &ry, sizeof(float));
+					std::memcpy(dst.padSlots[phys].data() + 22, &tl, sizeof(float));
+					std::memcpy(dst.padSlots[phys].data() + 26, &tr, sizeof(float));
 				}
 			}
 			out.frames.push_back(std::move(dst));

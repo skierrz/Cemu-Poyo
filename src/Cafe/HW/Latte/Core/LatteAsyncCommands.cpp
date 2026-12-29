@@ -13,6 +13,7 @@
 
 void LatteThread_Exit();
 void LatteRenderTarget_RePresentLastTvFrame();
+void LatteRenderTarget_ResetLastTvFrame();
 
 SlimRWLock swl_gpuAsyncCommands;
 
@@ -64,6 +65,8 @@ std::atomic<uint64_t> s_gpuCacheInvalidateQueuedGen{ 0u };
 std::atomic<uint64_t> s_gpuCacheInvalidateCompletedGen{ 0u };
 std::atomic<uint64_t> s_overlayRepaintRequestedGen{ 0u };
 std::atomic<uint64_t> s_overlayRepaintCompletedGen{ 0u };
+std::atomic<uint64_t> s_resetLastTvRequestedGen{ 0u };
+std::atomic<uint64_t> s_resetLastTvCompletedGen{ 0u };
 
 void LatteAsyncCommands_queueForceTextureReadback(MPTR physAddr, MPTR mipAddr, uint32 swizzle, sint32 format, sint32 width, sint32 height, sint32 depth, uint32 pitch, uint32 slice, sint32 dim, Latte::E_HWTILEMODE tilemode, sint32 aa, sint32 level)
 {
@@ -167,6 +170,11 @@ void LatteAsyncCommands_requestOverlayRepaint() noexcept
 	s_overlayRepaintRequestedGen.fetch_add(1u, std::memory_order_release);
 }
 
+void LatteAsyncCommands_requestResetLastTvFrame() noexcept
+{
+	s_resetLastTvRequestedGen.fetch_add(1u, std::memory_order_release);
+}
+
 /*
  * Called by the GPU command processor frequently
  */
@@ -175,6 +183,13 @@ void LatteAsyncCommands_checkAndExecute()
 	// quick check if queue is empty (requires no lock)
 	if (Latte_GetStopSignal())
 		LatteThread_Exit();
+	const uint64_t reqResetTv = s_resetLastTvRequestedGen.load(std::memory_order_acquire);
+	const uint64_t doneResetTv = s_resetLastTvCompletedGen.load(std::memory_order_acquire);
+	if (reqResetTv != doneResetTv)
+	{
+		s_resetLastTvCompletedGen.store(reqResetTv, std::memory_order_release);
+		LatteRenderTarget_ResetLastTvFrame();
+	}
 	const uint64_t reqRepaint = s_overlayRepaintRequestedGen.load(std::memory_order_acquire);
 	const uint64_t doneRepaint = s_overlayRepaintCompletedGen.load(std::memory_order_acquire);
 	if (reqRepaint != doneRepaint)

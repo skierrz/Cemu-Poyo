@@ -1034,6 +1034,11 @@ namespace
 	LastTvScanbufferDesc s_lastTvScanbuffer{};
 } // namespace
 
+void LatteRenderTarget_ResetLastTvFrame()
+{
+	s_lastTvScanbuffer = {};
+}
+
 void LatteRenderTarget_RePresentLastTvFrame()
 {
 	if (!s_lastTvScanbuffer.valid || !g_renderer)

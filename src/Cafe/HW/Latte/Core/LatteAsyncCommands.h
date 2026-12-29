@@ -19,4 +19,7 @@ bool LatteAsyncCommands_invalidateGpuCachesSync(uint32_t timeoutMs = 2000u);
 // when PPC execution is paused or slow-stepping (e.g. replay pause / 0.25x-0.5x playback).
 void LatteAsyncCommands_requestOverlayRepaint() noexcept;
 
+// Clears the cached TV scanbuffer descriptor on the Latte GPU thread (title stop / replay disengage).
+void LatteAsyncCommands_requestResetLastTvFrame() noexcept;
+
 void LatteAsyncCommands_checkAndExecute();

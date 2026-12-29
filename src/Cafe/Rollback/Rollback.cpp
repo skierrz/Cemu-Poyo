@@ -18,6 +18,7 @@
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/HW/Latte/Core/LatteAsyncCommands.h"
+void LatteRenderTarget_ResetLastTvFrame();
 #include "Cafe/HW/MMU/MMU.h"
 #include "Cafe/IOSU/fsa/iosu_fsa.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
@@ -450,7 +451,7 @@ namespace Rollback
 		std::mutex g_boundaryCvMtx;
 		std::condition_variable g_boundaryCv;
 		bool g_harnessPaused = false;
-		bool g_boundaryShuttingDown = false;
+		std::atomic<bool> g_boundaryShuttingDown{ false };
 		uint64_t g_harnessStepFrames = 0;
 		uint64_t g_prevRenderedHostMarker = 0;
 
@@ -552,6 +553,8 @@ namespace Rollback
 		{
 		public:
 			static constexpr uint64_t kMaxBytes = 512ULL * 1024ULL * 1024ULL;
+			static constexpr uint64_t kBackpressureWatermarkBytes = (kMaxBytes * 3u) / 4u;
+			static constexpr size_t kMaxPendingJobs = 2u;
 			static constexpr int32_t kIntervalFrames = 300;
 			static constexpr size_t kPageSize = CowTracker::kPageSize;
 			static constexpr size_t kDeltaEntryBytes = sizeof(uint32_t) + kPageSize;
@@ -589,7 +592,8 @@ namespace Rollback
 						hle.hidBlob.capacity() +
 						hle.hpadBlob.capacity() +
 						hle.latteTimingBlob.capacity() +
-						hle.tclBlob.capacity();
+						hle.tclBlob.capacity() +
+						coreinit::Rollback_GetThreadsSnapshotBytes(hle.threadsSnap);
 					return n;
 				}
 			};
@@ -652,6 +656,25 @@ namespace Rollback
 				return ComputeBytesLocked();
 			}
 
+			int32_t NearestAtOrBefore(int32_t frame) const
+			{
+				std::lock_guard lk(m_mtx);
+				if (m_keys.empty())
+					return 0;
+				auto it = m_keys.upper_bound(frame);
+				if (it == m_keys.begin())
+					return m_keys.begin()->first;
+				--it;
+				return it->first;
+			}
+
+			bool IsOverBackpressureBudget() const
+			{
+				std::lock_guard lk(m_mtx);
+				return m_jobs.size() >= kMaxPendingJobs ||
+					(!m_jobs.empty() && ComputeBytesLocked() >= kBackpressureWatermarkBytes);
+			}
+
 			bool Capture(int32_t frame, uint8_t* memBase, FrameSnapshot&& hle)
 			{
 				if (!memBase)
@@ -659,9 +682,22 @@ namespace Rollback
 				std::vector<WritableSpan> spansCopy;
 				std::shared_ptr<Key> baseCopy;
 				{
-					std::lock_guard lk(m_mtx);
+					std::unique_lock lk(m_mtx);
 					if (m_spans.empty() || m_keys.count(frame))
 						return false;
+					// Backpressure: wait for pending ZSTD-1 worker jobs before allocating another
+					// uncompressed rawDelta so fast-forward / 4x playback cannot bypass the 512 MiB cap.
+					if (m_base && (m_jobs.size() >= kMaxPendingJobs ||
+					               (!m_jobs.empty() && ComputeBytesLocked() >= kBackpressureWatermarkBytes)))
+					{
+						m_doneCv.wait(lk, [this] {
+							return m_quit ||
+								(m_jobs.size() < kMaxPendingJobs &&
+								 (m_jobs.empty() || ComputeBytesLocked() < kBackpressureWatermarkBytes));
+						});
+						if (m_quit || m_spans.empty() || m_keys.count(frame))
+							return false;
+					}
 					spansCopy = m_spans;
 					baseCopy = m_base;
 				}
@@ -737,27 +773,74 @@ namespace Rollback
 				}
 				key->rawDeltaBytes = static_cast<uint32_t>(key->rawDelta.size());
 
+				// If adding uncompressed rawDelta would exceed the hard 512 MiB budget,
+				// drain pending worker jobs, trim ready keyframes, and compress synchronously if needed.
+				bool needSyncCompress = false;
+				std::vector<int32_t> preEvicted;
+				{
+					std::unique_lock lk(m_mtx);
+					if (m_quit || m_base != baseCopy)
+						return false;
+					if (!key->rawDelta.empty() && (ComputeBytesLocked() + key->ApproxBytes()) > kMaxBytes)
+					{
+						TrimLocked(preEvicted);
+						if (!m_jobs.empty() && (ComputeBytesLocked() + key->ApproxBytes()) > kMaxBytes)
+						{
+							m_doneCv.wait(lk, [this] { return m_quit || m_jobs.empty(); });
+							if (m_quit || m_base != baseCopy)
+								return false;
+							TrimLocked(preEvicted);
+						}
+						if ((ComputeBytesLocked() + key->ApproxBytes()) > kMaxBytes)
+							needSyncCompress = true;
+					}
+				}
+				NotifyEvicted(preEvicted);
+
+				if (needSyncCompress && !key->rawDelta.empty())
+				{
+					const size_t bound = ZSTD_compressBound(key->rawDelta.size());
+					std::vector<uint8_t> tmp(bound);
+					const size_t zsz = ZSTD_compress(tmp.data(), tmp.size(), key->rawDelta.data(), key->rawDelta.size(), 1);
+					if (!ZSTD_isError(zsz) && zsz < key->rawDelta.size())
+					{
+						std::vector<uint8_t> exact(tmp.begin(), tmp.begin() + static_cast<ptrdiff_t>(zsz));
+						std::vector<uint8_t>().swap(tmp);
+						key->packedDelta = std::move(exact);
+						std::vector<uint8_t>().swap(key->rawDelta);
+					}
+					key->ready = true;
+				}
+
 				std::vector<int32_t> evicted;
+				bool stored = false;
 				{
 					std::lock_guard lk(m_mtx);
 					if (m_quit || m_base != baseCopy)
 						return false;
-					m_keys[frame] = key;
-					if (key->rawDelta.empty())
+					// Respect hard 512 MiB cap strictly: never keep a new non-base keyframe that overflows even after trimming.
+					if (ComputeBytesLocked() + key->ApproxBytes() > kMaxBytes)
+						TrimLocked(evicted);
+					if (!key->ready || (ComputeBytesLocked() + key->ApproxBytes() <= kMaxBytes))
 					{
-						key->ready = true;
+						m_keys[frame] = key;
+						if (key->ready || key->rawDelta.empty())
+						{
+							key->ready = true;
+						}
+						else
+						{
+							m_jobs.push_back(key);
+							if (!m_worker.joinable())
+								m_worker = std::thread([this] { WorkerLoop(); });
+							m_cv.notify_one();
+						}
+						TrimLocked(evicted);
+						stored = true;
 					}
-					else
-					{
-						m_jobs.push_back(key);
-						if (!m_worker.joinable())
-							m_worker = std::thread([this] { WorkerLoop(); });
-						m_cv.notify_one();
-					}
-					TrimLocked(evicted);
 				}
 				NotifyEvicted(evicted);
-				return true;
+				return stored;
 			}
 
 			bool Restore(int32_t frame, uint8_t* memBase, FrameSnapshot& outHle)
@@ -896,7 +979,7 @@ namespace Rollback
 
 			void TrimLocked(std::vector<int32_t>& evictedOut)
 			{
-				while (ComputeBytesLocked() > kMaxBytes && m_keys.size() > 2u)
+				while (ComputeBytesLocked() > kMaxBytes && m_keys.size() > 1u)
 				{
 					std::vector<int32_t> readyNonBase;
 					readyNonBase.reserve(m_keys.size());
@@ -905,8 +988,15 @@ namespace Rollback
 						if (k != m_base && k->ready)
 							readyNonBase.push_back(f);
 					}
-					if (readyNonBase.size() < 2u)
+					if (readyNonBase.empty())
 						return;
+					if (readyNonBase.size() == 1u)
+					{
+						const int32_t dropFrame = readyNonBase[0];
+						m_keys.erase(dropFrame);
+						evictedOut.push_back(dropFrame);
+						continue;
+					}
 					// Oldest-even thinning (mirrors BrawlOnline ReplayKeyframes::Trim).
 					const size_t half = std::max<size_t>(readyNonBase.size() / 2u, 1u);
 					for (size_t i = 0; i < half; i += 2u)
@@ -2159,10 +2249,10 @@ namespace Rollback
 	{
 		std::unique_lock lk(g_boundaryCvMtx);
 		const bool reached = g_boundaryCv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] {
-			return g_boundaryShuttingDown ||
+			return g_boundaryShuttingDown.load(std::memory_order_acquire) ||
 			       g_bootSwapCountAtomic.load(std::memory_order_acquire) >= targetFrame;
 		});
-		return reached && !g_boundaryShuttingDown;
+		return reached && !g_boundaryShuttingDown.load(std::memory_order_acquire);
 	}
 
 	void SetHarnessPaused(bool paused)
@@ -2189,11 +2279,14 @@ namespace Rollback
 
 	void CancelBoundaryWaits() noexcept
 	{
+		g_boundaryShuttingDown.store(true, std::memory_order_release);
 		{
 			std::lock_guard lk(g_boundaryCvMtx);
-			g_boundaryShuttingDown = true;
 			g_harnessPaused = false;
 			g_harnessStepFrames = 0;
+		}
+		{
+			std::lock_guard lk(g_replayPlayMtx);
 		}
 		g_boundaryCv.notify_all();
 		g_replayCtrlCv.notify_all();
@@ -2303,7 +2396,7 @@ namespace Rollback
 	void OnTitleStarted() noexcept
 	{
 		std::lock_guard lk(g_boundaryCvMtx);
-		g_boundaryShuttingDown = false;
+		g_boundaryShuttingDown.store(false, std::memory_order_release);
 	}
 
 	void OnTitleStopped() noexcept
@@ -2313,6 +2406,7 @@ namespace Rollback
 		// BEFORE DestroyMemorySpace() unmaps guest RAM so CowTracker::Shutdown() restores
 		// page protections and removes its VEH handler cleanly.
 		CancelBoundaryWaits();
+		LatteRenderTarget_ResetLastTvFrame();
 		g_replayCtrlCv.notify_all();
 		ResetReplayHostAudioMute();
 		g_replayKeyframes.Shutdown();
@@ -2766,6 +2860,7 @@ namespace Rollback
 		}
 		g_replayCtrlCv.notify_all();
 		g_replayKeyframes.Shutdown();
+		LatteAsyncCommands_requestResetLastTvFrame();
 		OnlinePlugin::OnRollbackMatchEnd();
 		if (g_net.IsConnected() || g_net.Stats().framesSimulated > 0)
 			g_net.LogSummary();
@@ -2893,8 +2988,14 @@ namespace Rollback
 		{
 			ResetReplayHostAudioMute();
 			g_replayKeyframes.Shutdown();
+			LatteAsyncCommands_requestResetLastTvFrame();
 		}
 		g_replayCtrlCv.notify_all();
+	}
+
+	void ResetReplayPlaybackAudioMute() noexcept
+	{
+		ResetReplayHostAudioMute();
 	}
 
 	bool IsReplayPlaybackActive() noexcept
@@ -2921,7 +3022,10 @@ namespace Rollback
 			st.seeking = g_replaySeeking;
 			st.reachedEnd = g_replayReachedEnd;
 			st.exitRequested = g_replayExitRequested;
-			st.currentFrame = static_cast<int32_t>(g_simFrameAtomic.load(std::memory_order_acquire));
+			const int32_t simF = static_cast<int32_t>(g_simFrameAtomic.load(std::memory_order_acquire));
+			st.currentFrame = ((g_replayPaused || g_replayReachedEnd) && !g_replaySeeking && simF > 0)
+				? (simF - 1)
+				: simF;
 			st.totalFrames = static_cast<uint32_t>(g_replayPlaybackFrames.size());
 			st.startFrame = g_replayPlaybackOpts.startFrame;
 			st.endFrame = g_replayPlaybackOpts.endFrame;
@@ -3332,12 +3436,12 @@ namespace Rollback
 		// Honor harness pause / frame_advance cleanly at frame boundary
 		{
 			std::unique_lock lk(g_boundaryCvMtx);
-			if (g_harnessPaused && !g_boundaryShuttingDown)
+			if (g_harnessPaused && !g_boundaryShuttingDown.load(std::memory_order_acquire))
 			{
 				g_boundaryCv.wait(lk, [&] {
-					return g_boundaryShuttingDown || !g_harnessPaused || g_harnessStepFrames > 0;
+					return g_boundaryShuttingDown.load(std::memory_order_acquire) || !g_harnessPaused || g_harnessStepFrames > 0;
 				});
-				if (!g_boundaryShuttingDown && g_harnessPaused && g_harnessStepFrames > 0)
+				if (!g_boundaryShuttingDown.load(std::memory_order_acquire) && g_harnessPaused && g_harnessStepFrames > 0)
 					g_harnessStepFrames--;
 			}
 		}
@@ -3595,10 +3699,20 @@ namespace Rollback
 				g_simFrameAtomic.store(g_simFrame, std::memory_order_release);
 
 				// 2. Capture periodic in-memory keyframe every 300 frames (5s) for fast scrubbing & -1f step.
+				// Avoid spamming uncompressed captures during high-speed seeks when worker backpressure is active.
 				const int32_t curFrameNow = static_cast<int32_t>(g_simFrame);
+				bool seekInFlight = false;
+				{
+					std::lock_guard lk(g_replayPlayMtx);
+#if defined(ENABLE_4GLORY_PLUGIN)
+					g_replayCursor.sync_current_frame(curFrameNow);
+#endif
+					seekInFlight = g_replaySeeking;
+				}
 				if (curFrameNow > 0 &&
 				    (curFrameNow % ReplayKeyframeRing::kIntervalFrames) == 0 &&
-				    !g_replayKeyframes.Has(curFrameNow))
+				    !g_replayKeyframes.Has(curFrameNow) &&
+				    (!seekInFlight || !g_replayKeyframes.IsOverBackpressureBudget()))
 				{
 					FrameSnapshot kfHle = TakeSnapshotSlot();
 					CaptureSnapshot(kfHle, coreIndex, false);
@@ -3629,7 +3743,7 @@ namespace Rollback
 
 				{
 					std::lock_guard lk(g_replayPlayMtx);
-					if (!g_replayPlaybackActive || g_boundaryShuttingDown)
+					if (!g_replayPlaybackActive || g_boundaryShuttingDown.load(std::memory_order_acquire))
 						break;
 
 					const uint32_t totalFrames = static_cast<uint32_t>(g_replayPlaybackFrames.size());
@@ -3648,6 +3762,7 @@ namespace Rollback
 						{
 						case ReplayCtrlCmdKind::RequestExit:
 							g_replayExitRequested = true;
+							needRestore = false;
 							break;
 						case ReplayCtrlCmdKind::TogglePause:
 							if (g_replayReachedEnd && g_replayPaused)
@@ -3678,31 +3793,30 @@ namespace Rollback
 							if (!g_replayReachedEnd)
 							{
 								g_replayPaused = true;
+								g_replaySeeking = false;
+								needRestore = false;
 								g_replayPendingSteps = std::min<int32_t>(600, g_replayPendingSteps + cmd.intArg);
 							}
 							break;
 						case ReplayCtrlCmdKind::StepBackward:
 						{
 							const int32_t curF = static_cast<int32_t>(g_simFrame);
-							const int32_t target = std::clamp<int32_t>(curF - cmd.intArg, 0, maxValidFrame);
+							const int32_t displayedF = (curF > 0) ? (curF - 1) : 0;
+							const int32_t target = std::clamp<int32_t>(displayedF - cmd.intArg, 0, maxValidFrame);
 							g_replayPaused = true;
 							g_replayPausedBeforeSeek = true;
 							g_replayPendingSteps = 0;
 							g_replayReachedEnd = false;
-							int32_t bestKf = 0;
+							// Query live surviving keyframes directly so evicted entries never degrade to frame 0.
+							const int32_t bestKf = g_replayKeyframes.NearestAtOrBefore(target);
 #if defined(ENABLE_4GLORY_PLUGIN)
-							smash4_online::ReplaySeekPlan plan{};
-							if (g_replayCursor.seek_to_frame(target, &plan))
-								bestKf = plan.restore_keyframe_frame;
-							else
-								bestKf = g_replayCursor.nearest_keyframe_at_or_before(target);
+							g_replayCursor.sync_current_frame(bestKf);
 #endif
-							if (!g_replayKeyframes.Has(bestKf))
-								bestKf = 0;
 							needRestore = true;
 							restoreTargetKf = bestKf;
 							g_replaySeekTargetFrame = target;
-							g_replaySeeking = (target > bestKf);
+							// Keep seeking armed even when target == bestKf so target executes 1 non-resim present frame!
+							g_replaySeeking = true;
 							break;
 						}
 						case ReplayCtrlCmdKind::SetSpeed:
@@ -3716,38 +3830,32 @@ namespace Rollback
 						case ReplayCtrlCmdKind::SeekRelative:
 						{
 							const int32_t curF = static_cast<int32_t>(g_simFrame);
+							const int32_t displayedF = (curF > 0) ? (curF - 1) : 0;
 							const int32_t rawTarget = (cmd.kind == ReplayCtrlCmdKind::SeekRelative)
-								? (curF + cmd.intArg)
+								? (displayedF + cmd.intArg)
 								: cmd.intArg;
 							const int32_t target = std::clamp<int32_t>(rawTarget, 0, maxValidFrame);
 							if (!g_replaySeeking)
 								g_replayPausedBeforeSeek = g_replayPaused;
 							g_replayPendingSteps = 0;
 							g_replayReachedEnd = false;
-							int32_t bestKf = 0;
-#if defined(ENABLE_4GLORY_PLUGIN)
-							smash4_online::ReplaySeekPlan plan{};
-							if (g_replayCursor.seek_to_frame(target, &plan))
-								bestKf = plan.restore_keyframe_frame;
-							else
-								bestKf = g_replayCursor.nearest_keyframe_at_or_before(target);
-#endif
-							if (!g_replayKeyframes.Has(bestKf))
-								bestKf = 0;
+							const int32_t bestKf = g_replayKeyframes.NearestAtOrBefore(target);
 							if (target < curF || (bestKf > curF && bestKf <= target))
 							{
 								needRestore = true;
 								restoreTargetKf = bestKf;
 								g_replaySeekTargetFrame = target;
-								g_replaySeeking = (target > bestKf);
+								g_replaySeeking = true;
 							}
-							else if (target > curF)
+							else if (target > displayedF || curF == 0)
 							{
+								needRestore = false;
 								g_replaySeekTargetFrame = target;
 								g_replaySeeking = true;
 							}
 							else
 							{
+								needRestore = false;
 								g_replaySeeking = false;
 							}
 							break;
@@ -3764,12 +3872,21 @@ namespace Rollback
 					}
 					else if (!needRestore)
 					{
-						// Check seek arrival.
-						if (g_replaySeeking && static_cast<int32_t>(g_simFrame) >= g_replaySeekTargetFrame)
+						// Authoritative seek/present decision: frame `g_replaySeekTargetFrame` MUST run with
+						// nextResim = false (presenting to GPU) BEFORE seeking clears and paused wait parks!
+						if (g_replaySeeking)
 						{
-							g_replaySeeking = false;
-							g_replayPaused = g_replayPausedBeforeSeek;
-							g_replayLastPacedNs = NowNs();
+							const auto stepDec = DecideReplaySeekPresentStep(
+								static_cast<int32_t>(g_simFrame),
+								g_replaySeekTargetFrame,
+								true,
+								g_replayPausedBeforeSeek);
+							if (!stepDec.stillSeeking)
+							{
+								g_replaySeeking = false;
+								g_replayPaused = stepDec.nextPaused;
+								g_replayLastPacedNs = NowNs();
+							}
 						}
 
 						// Check end-of-replay boundary.
@@ -3807,7 +3924,12 @@ namespace Rollback
 						{
 							if (g_replaySeeking)
 							{
-								nextResim = true;
+								const auto stepDec = DecideReplaySeekPresentStep(
+									static_cast<int32_t>(g_simFrame),
+									g_replaySeekTargetFrame,
+									true,
+									g_replayPausedBeforeSeek);
+								nextResim = stepDec.nextResimulating;
 								shouldMuteAudio = true;
 							}
 							else if (g_replayPaused)
@@ -3862,20 +3984,29 @@ namespace Rollback
 					SetReplayHostAudioMuted(true);
 					if (restoreReplayKeyframe(restoreTargetKf))
 					{
-						bool stillSeeking = false;
+						ReplaySeekPresentDecision postRestore{};
 						{
 							std::lock_guard lk(g_replayPlayMtx);
-							stillSeeking = g_replaySeeking && (static_cast<int32_t>(g_simFrame) < g_replaySeekTargetFrame);
-							if (!stillSeeking)
+#if defined(ENABLE_4GLORY_PLUGIN)
+							g_replayCursor.sync_current_frame(static_cast<int32_t>(g_simFrame));
+#endif
+							postRestore = DecideReplaySeekPresentStep(
+								static_cast<int32_t>(g_simFrame),
+								g_replaySeekTargetFrame,
+								g_replaySeeking,
+								g_replayPausedBeforeSeek);
+							if (!postRestore.stillSeeking)
 							{
 								g_replaySeeking = false;
-								g_replayPaused = g_replayPausedBeforeSeek;
+								g_replayPaused = postRestore.nextPaused;
 								g_replayLastPacedNs = NowNs();
 							}
 						}
-						g_resimulating.store(stillSeeking, std::memory_order_release);
-						if (stillSeeking)
-							return; // Execute headless fast-forward frames immediately!
+						// When stillSeeking (including exact-keyframe restore where simFrame == targetFrame),
+						// immediately return into the guest to simulate/present (nextResimulating=false on targetFrame!).
+						g_resimulating.store(postRestore.nextResimulating, std::memory_order_release);
+						if (postRestore.stillSeeking)
+							return;
 						LatteAsyncCommands_requestOverlayRepaint();
 						continue;
 					}
@@ -3889,12 +4020,14 @@ namespace Rollback
 				if (doCleanExit)
 				{
 					ResetReplayHostAudioMute();
+					LatteAsyncCommands_requestResetLastTvFrame();
 					g_resimulating.store(false, std::memory_order_release);
 					return;
 				}
 				if (doReturnToCss)
 				{
 					ResetReplayHostAudioMute();
+					LatteAsyncCommands_requestResetLastTvFrame();
 					g_resimulating.store(false, std::memory_order_release);
 					OnlinePlugin::RequestReturnToCss();
 					return;
@@ -3908,7 +4041,7 @@ namespace Rollback
 					LatteAsyncCommands_requestOverlayRepaint();
 					std::unique_lock lk(g_replayPlayMtx);
 					g_replayCtrlCv.wait_for(lk, std::chrono::milliseconds(16), [&] {
-						return g_boundaryShuttingDown || !g_replayPlaybackActive || !g_replayCtrlQueue.empty();
+						return g_boundaryShuttingDown.load(std::memory_order_acquire) || !g_replayPlaybackActive || !g_replayCtrlQueue.empty();
 					});
 					continue;
 				}
@@ -3930,7 +4063,7 @@ namespace Rollback
 								lk,
 								std::chrono::nanoseconds(chunkNs),
 								[&] {
-									return g_boundaryShuttingDown || !g_replayPlaybackActive || !g_replayCtrlQueue.empty();
+									return g_boundaryShuttingDown.load(std::memory_order_acquire) || !g_replayPlaybackActive || !g_replayCtrlQueue.empty();
 								});
 						}
 						if (!interrupted && remNs > 16000000ULL)

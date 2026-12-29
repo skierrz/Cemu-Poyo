@@ -951,7 +951,8 @@ namespace Smash4Online
 				// Re-canonicalize GameFrameTimer (0x10470D14 / 0x10470D20 = 17) right before Frame-0 S0
 				// snapshot capture inside EngageGameplayMatchRollback() so pre-Frame-0 Mii FFL bake /
 				// shader stalls can never skew MatchFrameCounter across peers (#291/#284/#281).
-				if (isGameplayMode && !isFullRamVerify)
+				// Replay playback runs the same canonicalization so deterministic playback matches netplay.
+				if (isGameplayMode && (!isFullRamVerify || Rollback::IsReplayPlaybackActive()))
 					Smash4Online::CanonicalizePreFrame0MatchTimers();
 				Smash4AudioRollback::OnMatchBegin(isGameplayMode, isFullRamVerify, axIstThreadVa);
 			}

@@ -293,6 +293,55 @@ namespace Rollback
 		std::string modLabel;
 	};
 
+	struct ReplaySeekPresentDecision
+	{
+		bool stillSeeking = false;
+		bool nextResimulating = false;
+		bool nextPaused = false;
+		bool enterPausedWait = false;
+	};
+
+	// Pure replay seek/present transition evaluated before simulating `simFrame`.
+	// Guarantees `targetFrame` simulates and presents with `nextResimulating == false`
+	// BEFORE seeking completes or paused wait parks, preventing stale pre-seek framebuffers.
+	inline constexpr ReplaySeekPresentDecision DecideReplaySeekPresentStep(
+		int32_t simFrame,
+		int32_t targetFrame,
+		bool seeking,
+		bool pausedBeforeSeek) noexcept
+	{
+		ReplaySeekPresentDecision d{};
+		if (!seeking)
+		{
+			d.stillSeeking = false;
+			d.nextResimulating = false;
+			d.nextPaused = pausedBeforeSeek;
+			d.enterPausedWait = pausedBeforeSeek;
+			return d;
+		}
+		if (simFrame < targetFrame)
+		{
+			d.stillSeeking = true;
+			d.nextResimulating = true;
+			d.nextPaused = false;
+			d.enterPausedWait = false;
+			return d;
+		}
+		if (simFrame == targetFrame)
+		{
+			d.stillSeeking = true;
+			d.nextResimulating = false;
+			d.nextPaused = false;
+			d.enterPausedWait = false;
+			return d;
+		}
+		d.stillSeeking = false;
+		d.nextResimulating = false;
+		d.nextPaused = pausedBeforeSeek;
+		d.enterPausedWait = pausedBeforeSeek;
+		return d;
+	}
+
 	void SetReplayPlayback(bool active, uint8_t portsMask, uint8_t gcSlotMask,
 	                       std::vector<ReplayPlaybackFrame> frames,
 	                       ReplayPlaybackOptions opts = {});
@@ -307,6 +356,7 @@ namespace Rollback
 	void ReplayControlSeekToFrame(int32_t targetFrame);
 	void ReplayControlSeekRelative(int32_t deltaFrames);
 	void ReplayControlRequestExit();
+	void ResetReplayPlaybackAudioMute() noexcept;
 	void FlushReplayRecording();
 	void ClearReplayRecording();
 

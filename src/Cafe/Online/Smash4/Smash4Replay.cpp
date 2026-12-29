@@ -865,6 +865,14 @@ namespace Smash4Online
 				for (const auto& sd : parsed.meta.sync_digests)
 					opts.syncDigests.push_back(Rollback::ReplaySyncDigestPoint{ sd.frame_index, sd.gameplay_crc32, sd.state_xxh64 });
 
+				std::array<uint8_t, Rollback::kMaxReplaySlots> denseToPhys{};
+				uint8_t denseCount = 0u;
+				for (uint8_t phys = 0u; phys < Rollback::kMaxReplaySlots; ++phys)
+				{
+					if ((portsMask & (1u << phys)) != 0u)
+						denseToPhys[denseCount++] = phys;
+				}
+
 				playFrames.reserve(parsed.frames.size());
 				for (const auto& fr : parsed.frames)
 				{
@@ -872,14 +880,13 @@ namespace Smash4Online
 					pf.frame = static_cast<uint32_t>(std::max<int32_t>(0, fr.frame_index));
 					pf.portsMask = portsMask;
 					pf.checksum = fr.gameplay_crc32;
-					for (size_t s = 0u; s < Rollback::kMaxReplaySlots && s < numPlayers; ++s)
+					for (uint8_t d = 0u; d < denseCount && d < numPlayers; ++d)
 					{
-						if ((portsMask & (1u << s)) == 0u)
-							continue;
-						const auto& pad = fr.slots[s].pad;
-						if ((gcMask & (1u << s)) != 0u)
+						const uint8_t phys = denseToPhys[d];
+						const auto& pad = fr.slots[d].pad;
+						if ((gcMask & (1u << phys)) != 0u)
 						{
-							auto& gc = pf.gcInputs[s];
+							auto& gc = pf.gcInputs[phys];
 							gc = GameCube::PadStatus::Neutral();
 							gc.buttons = pad.buttons;
 							gc.stickX = static_cast<uint8_t>(std::clamp(128 + static_cast<int>(pad.sx), 0, 255));
@@ -891,7 +898,7 @@ namespace Smash4Online
 						}
 						else
 						{
-							auto& vp = pf.inputs[s];
+							auto& vp = pf.inputs[phys];
 							vp = {};
 							vp.buttons = MapSmash4HpadToVpad(pad.buttons);
 							vp.lx = std::clamp(static_cast<float>(pad.sx) / static_cast<float>(wiiunet::smash4::kStickMax), -1.0f, 1.0f);
@@ -1037,7 +1044,9 @@ namespace Smash4Online
 			std::string err;
 			if (!StartReplayPlaybackFromLaunchSettings(&err) && LaunchSettings::ReplayExitOnEndEnabled())
 			{
+				Rollback::ResetReplayPlaybackAudioMute();
 				TCL::Rollback_WaitGpuIdle(true);
+				cemuLog_waitForFlush();
 				std::_Exit(1);
 			}
 			return;
@@ -1053,7 +1062,9 @@ namespace Smash4Online
 			cemuLog_log(LogType::Force,
 				"[Smash4Replay] Clean exit requested (frame={}/{}, mismatches={})",
 				hud.currentFrame, hud.totalFrames, hud.driftCount);
+			Rollback::ResetReplayPlaybackAudioMute();
 			TCL::Rollback_WaitGpuIdle(true);
+			cemuLog_waitForFlush();
 			std::_Exit(0);
 		}
 

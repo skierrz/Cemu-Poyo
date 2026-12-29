@@ -16530,6 +16530,129 @@ namespace
 		ForGloryOnline::CoreBackend::ReplayEndGame(endgJson, 1u);
 		BFG_CHECK(!fs::exists(disabledDir));
 
+		// Verify non-contiguous Room slots (portsMask = 0b0101: physical slots 0 & 2) preserve
+		// inputs, local_slot, S4EF winnerSlot/disconnectSlot/stocks/damage, and playback unpack.
+		{
+			const fs::path sparseDir = tmpDir / "sparse_room_replays";
+			ForGloryOnline::CoreBackend::SetReplayDirOverride(sparseDir);
+			ForGloryOnline::CoreBackend::SetReplayRecordingEnabledOverride(true);
+			BrawlOnlineCore::ReplaySessionMeta sparseMeta{};
+			sparseMeta.matchId = "sparse-room-0101";
+			sparseMeta.gameNumber = 1u;
+			sparseMeta.listed = false;
+			sparseMeta.infoJson =
+				"{\"matchId\":\"sparse-room-0101\",\"game\":1,\"mode\":\"room\",\"inRoom\":true,"
+				"\"ranked\":false,\"localSlot\":2,\"localDelay\":2}";
+			// Slot 0 = GCC, Slot 2 = VPAD => portsMask = 0x05, gcSlotMask = 0x01.
+			sparseMeta.setupJson =
+				"{\"stageId\":29,\"stageForm\":0,\"stockCount\":2,\"timeMinutes\":6,"
+				"\"teamBattle\":false,\"teamAttack\":true,\"gcSlotMask\":1,\"matchSeed\":\"1234567890123\","
+				"\"players\":["
+				"{\"slot\":0,\"active\":true,\"isCpu\":false,\"fighterId\":4,\"costumeId\":0,\"teamId\":0,\"padSlot\":9,\"nametag\":\"P1\",\"displayName\":\"Kestrel\",\"connectCode\":\"KST#101\",\"hasKeyConfig\":false},"
+				"{\"slot\":1,\"active\":false,\"isCpu\":false,\"fighterId\":255,\"costumeId\":0,\"teamId\":0,\"padSlot\":-1,\"nametag\":\"\",\"hasKeyConfig\":false},"
+				"{\"slot\":2,\"active\":true,\"isCpu\":false,\"fighterId\":12,\"costumeId\":2,\"teamId\":0,\"padSlot\":2,\"nametag\":\"P3\",\"displayName\":\"Marrow\",\"connectCode\":\"MRW#202\",\"hasKeyConfig\":false},"
+				"{\"slot\":3,\"active\":false,\"isCpu\":false,\"fighterId\":255,\"costumeId\":0,\"teamId\":0,\"padSlot\":-1,\"nametag\":\"\",\"hasKeyConfig\":false}"
+				"]}";
+			BFG_CHECK(ForGloryOnline::CoreBackend::ReplayBeginGame(sparseMeta));
+			for (uint32_t f = 0u; f < 10u; ++f)
+			{
+				BrawlOnlineCore::ReplayFrameRecord fr{};
+				fr.frame = f;
+				fr.portsMask = 0x05u; // physical slots 0 and 2
+				fr.checksum = 0x33000000u + f;
+				// Physical slot 0: GCC pressing A
+				fr.padSlots[0][0] = static_cast<uint8_t>('S');
+				fr.padSlots[0][1] = 1u;
+				const uint16_t gcBtn0 = wiiunet::smash4::kBtnA;
+				std::memcpy(fr.padSlots[0].data() + 2, &gcBtn0, sizeof(gcBtn0));
+				fr.padSlots[0][4] = static_cast<uint8_t>(128 + 30);
+				fr.padSlots[0][5] = 128u;
+				// Physical slot 2: VPAD pressing A+X with stick (+0.5, -0.5)
+				fr.padSlots[2][0] = static_cast<uint8_t>('S');
+				fr.padSlots[2][1] = 0u;
+				const uint32_t vpBtn2 = 0x8000u | 0x2000u;
+				const float lx = 0.5f, ly = -0.5f, rx = 0.0f, ry = 0.0f, tl = 0.0f, tr = 0.0f;
+				std::memcpy(fr.padSlots[2].data() + 2, &vpBtn2, sizeof(vpBtn2));
+				std::memcpy(fr.padSlots[2].data() + 6, &lx, sizeof(float));
+				std::memcpy(fr.padSlots[2].data() + 10, &ly, sizeof(float));
+				std::memcpy(fr.padSlots[2].data() + 14, &rx, sizeof(float));
+				std::memcpy(fr.padSlots[2].data() + 18, &ry, sizeof(float));
+				std::memcpy(fr.padSlots[2].data() + 22, &tl, sizeof(float));
+				std::memcpy(fr.padSlots[2].data() + 26, &tr, sizeof(float));
+				ForGloryOnline::CoreBackend::ReplayRecordFrame(fr);
+			}
+			// Physical slot 2 won (dense index 1), physical slot 0 disconnected (dense index 0).
+			const std::string sparseEndg =
+				"{\"lastFrame\":10,\"aborted\":false,\"desynced\":false,\"peerDisconnected\":true,"
+				"\"endMethod\":4,\"winnerSlot\":2,\"disconnectSlot\":0,\"desyncFrame\":-1,"
+				"\"stocksRemaining\":[0,255,2,255,255,255,255,255],"
+				"\"damagePercent\":[120,65535,37,65535,65535,65535,65535,65535]}";
+			ForGloryOnline::CoreBackend::ReplayEndGame(sparseEndg, 10u);
+
+			bool sparseRec = true;
+			std::string sparsePath;
+			uint32_t sparseFrames = 0u, sparseSp = 0u;
+			ForGloryOnline::CoreBackend::ReplayGetStats(sparseRec, sparsePath, sparseFrames, sparseSp);
+			BFG_CHECK(!sparseRec && sparseFrames == 10u && !sparsePath.empty());
+
+			smash4_online::ParsedSm4Rep spParsed{};
+			std::string spErr;
+			BFG_CHECK(ForGloryOnline::CoreBackend::ReplayLoadParsed(sparsePath, spParsed, spErr));
+			BFG_CHECK(spParsed.meta.num_players == 2u);
+			BFG_CHECK(spParsed.meta.local_slot == 1u); // physical slot 2 -> dense index 1
+			BFG_CHECK(spParsed.meta.has_match_setup && spParsed.meta.match_setup.active_player_mask == 0x05u);
+			BFG_CHECK(spParsed.meta.players.size() == 2u);
+			BFG_CHECK(spParsed.meta.players[0].port == 1u && spParsed.meta.players[1].port == 3u);
+			BFG_CHECK(spParsed.summary.winner_slot == 1);     // dense index 1 (physical slot 2)
+			BFG_CHECK(spParsed.summary.disconnect_slot == 0u); // dense index 0 (physical slot 0)
+			BFG_CHECK(spParsed.summary.stocks_remaining[0] == 0u && spParsed.summary.stocks_remaining[1] == 2u);
+			BFG_CHECK(spParsed.summary.damage_percent[0] == 120u && spParsed.summary.damage_percent[1] == 37u);
+			// Dense frame index 1 holds physical slot 2's A+X input (never dropped!).
+			BFG_CHECK(spParsed.frames.size() == 10u);
+			BFG_CHECK(spParsed.frames[4].slots[0].pad.buttons == wiiunet::smash4::kBtnA);
+			BFG_CHECK(spParsed.frames[4].slots[1].pad.buttons == (wiiunet::smash4::kBtnA | wiiunet::smash4::kBtnX));
+			BFG_CHECK(spParsed.frames[4].slots[1].pad.sx > 20 && spParsed.frames[4].slots[1].pad.sy < -20);
+
+			// ReplayLoadForPlayback unpacks dense index 1 back into physical padSlots[2] with VPAD format.
+			BrawlOnlineCore::LoadedReplay spLoaded{};
+			BFG_CHECK(ForGloryOnline::CoreBackend::ReplayLoadForPlayback(sparsePath, spLoaded, spErr));
+			BFG_CHECK(spLoaded.portsMask == 0x05u);
+			BFG_CHECK(spLoaded.frames.size() == 10u);
+			BFG_CHECK(spLoaded.frames[4].padSlots[0][0] == static_cast<uint8_t>('S') && spLoaded.frames[4].padSlots[0][1] == 1u);
+			BFG_CHECK(spLoaded.frames[4].padSlots[1][0] == 0u); // inactive slot 1 stays empty
+			BFG_CHECK(spLoaded.frames[4].padSlots[2][0] == static_cast<uint8_t>('S') && spLoaded.frames[4].padSlots[2][1] == 0u);
+			uint32_t spVpBtn2 = 0u;
+			std::memcpy(&spVpBtn2, spLoaded.frames[4].padSlots[2].data() + 2, sizeof(spVpBtn2));
+			BFG_CHECK(spVpBtn2 == (0x8000u | 0x2000u));
+		}
+
+		// Verify DecideReplaySeekPresentStep invariant: final target frame MUST run with
+		// nextResimulating == false (presenting fresh framebuffer) BEFORE entering paused wait.
+		{
+			// 1. Paused -1f (305 -> 304, keyframe 300): 300..303 headless, 304 presents, 305 parks paused.
+			for (int32_t f = 300; f < 304; ++f)
+			{
+				const auto d = Rollback::DecideReplaySeekPresentStep(f, 304, true, true);
+				BFG_CHECK(d.stillSeeking && d.nextResimulating && !d.enterPausedWait);
+			}
+			const auto dPresent = Rollback::DecideReplaySeekPresentStep(304, 304, true, true);
+			BFG_CHECK(dPresent.stillSeeking && !dPresent.nextResimulating && !dPresent.enterPausedWait);
+			const auto dPark = Rollback::DecideReplaySeekPresentStep(305, 304, true, true);
+			BFG_CHECK(!dPark.stillSeeking && !dPark.nextResimulating && dPark.nextPaused && dPark.enterPausedWait);
+
+			// 2. Paused exact-keyframe restore (305 -> 300): frame 300 presents non-resimulated before 301 parks.
+			const auto dExact = Rollback::DecideReplaySeekPresentStep(300, 300, true, true);
+			BFG_CHECK(dExact.stillSeeking && !dExact.nextResimulating && !dExact.enterPausedWait);
+			const auto dExactDone = Rollback::DecideReplaySeekPresentStep(301, 300, true, true);
+			BFG_CHECK(!dExactDone.stillSeeking && dExactDone.nextPaused && dExactDone.enterPausedWait);
+
+			// 3. Playing forward seek (100 -> 500): frame 500 presents, frame 501 resumes unpaused playback.
+			const auto dPlay = Rollback::DecideReplaySeekPresentStep(500, 500, true, false);
+			BFG_CHECK(dPlay.stillSeeking && !dPlay.nextResimulating && !dPlay.enterPausedWait);
+			const auto dResume = Rollback::DecideReplaySeekPresentStep(501, 500, true, false);
+			BFG_CHECK(!dResume.stillSeeking && !dResume.nextPaused && !dResume.enterPausedWait);
+		}
+
 		ForGloryOnline::CoreBackend::SetReplayDirOverride({});
 		ForGloryOnline::CoreBackend::SetReplayRecordingEnabledOverride(std::nullopt);
 		BrawlOnlineCore::Shutdown();
