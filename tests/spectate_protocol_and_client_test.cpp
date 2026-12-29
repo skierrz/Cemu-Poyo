@@ -3755,6 +3755,43 @@ namespace
 				ForGloryOnline::CoreBackend::SetActive(false);
 			}
 
+			// Subtest C2 (Finding 1 - P0): 61 frames (non-multiple of 30, leaving 1 partial tail frame
+			// in batch_frames_) on synchronous HTTP sink replying role=witness AND role=primary ->
+			// ZERO self-deadlock on g_spectateUploaderMtx, 1 /resume, ZERO spurious S4SW digests on Witness!
+			{
+				std::mutex m;
+				std::vector<std::string> urls;
+				std::vector<std::string> chunks;
+				setupPausedPrimary("m-812-11111111aaaa1111", R"({"role":"witness","fromFrame":61,"rateBps":0})", m, urls, chunks, true);
+				// Push frame 60 (total 61 frames, non-multiple of 30!) so batch_frames_ has 1 tail frame.
+				std::array<wiiunet::smash4::Smash4Pad, wiiunet::kMaxPlayers> tailPads{};
+				CHECK(ForGloryOnline::CoreBackend::SpectatePushConfirmedFrame(60, 0x0Fu, tailPads, 4u, 0x7060u));
+				const size_t chunksBeforeEnd = countUrl(m, urls, "/chunk");
+				ForGloryOnline::CoreBackend::ReplayEndGame("{}", 61u);
+				ForGloryOnline::CoreBackend::SpectateEndGame();
+				CHECK(countUrl(m, urls, "/resume") == 1u);
+				CHECK(countUrl(m, urls, "/chunk") == chunksBeforeEnd); // ZERO spurious S4SW digest & ZERO deadlock!
+				CHECK(!ForGloryOnline::CoreBackend::GetSpectateUploaderStats().active);
+				ForGloryOnline::CoreBackend::Shutdown();
+				ForGloryOnline::CoreBackend::SetActive(false);
+			}
+			{
+				std::mutex m;
+				std::vector<std::string> urls;
+				std::vector<std::string> chunks;
+				setupPausedPrimary("m-813-11111111aaaa2222", R"({"role":"primary","fromFrame":30,"rateBps":24576})", m, urls, chunks, true);
+				std::array<wiiunet::smash4::Smash4Pad, wiiunet::kMaxPlayers> tailPads{};
+				CHECK(ForGloryOnline::CoreBackend::SpectatePushConfirmedFrame(60, 0x0Fu, tailPads, 4u, 0x7061u));
+				const size_t chunksBeforeEnd = countUrl(m, urls, "/chunk");
+				ForGloryOnline::CoreBackend::ReplayEndGame("{}", 61u);
+				ForGloryOnline::CoreBackend::SpectateEndGame();
+				CHECK(countUrl(m, urls, "/resume") == 1u);
+				CHECK(countUrl(m, urls, "/chunk") > chunksBeforeEnd); // Drains S4SH + [30..60) + [60..61) + S4SE cleanly!
+				CHECK(!ForGloryOnline::CoreBackend::GetSpectateUploaderStats().active);
+				ForGloryOnline::CoreBackend::Shutdown();
+				ForGloryOnline::CoreBackend::SetActive(false);
+			}
+
 			// Subtest D: Normal game end while paused + synchronous sink replying role=primary fromFrame=30 ->
 			// ZERO deadlock, drains frames from 30 + S4SE cleanly!
 			{
@@ -3901,10 +3938,45 @@ namespace
 				for (int32_t f = 0; f < 120; ++f)
 					CHECK(ForGloryOnline::CoreBackend::SpectatePushConfirmedFrame(f, 0x0Fu, pads, 4u, 0x7730u + static_cast<uint32_t>(f)));
 
-				// End game -> post-game drain flushes S4SH + f=0 (retried once after 429) +
-				// f=30 (dropped after 2 retries -> resync S4SH prepended!) + f=60 + f=90 + S4SE.
+				// End game -> post-game drain flushes S4SH + f=0 (retried once after 429 with >=1s backoff) +
+				// f=30 (dropped after 2 backed-off retries -> resync S4SH prepended with >=1s backoff!) +
+				// f=60 + f=90 + S4SE.
+				const uint64_t tEnd = steadyNowUs();
 				ForGloryOnline::CoreBackend::ReplayEndGame("{}", 120u);
 				ForGloryOnline::CoreBackend::SpectateEndGame();
+
+				// Finding 4a: HTTP 429 retry MUST NOT fire 0ms back-to-back inside the same 1s window!
+				CHECK(failCountForF0 == 1);
+				CHECK(failCountForF30 == 0);
+				// Still inside the 1s backoff window (+0.5s) -> still 0 retries!
+				ForGloryOnline::CoreBackend::SpectatePumpOnce(tEnd + 500'000ull);
+				CHECK(failCountForF30 == 0);
+				// Past 1s backoff (+1.1s) -> f=0 retry succeeds, then f=30 hits first failure & backs off 1s!
+				ForGloryOnline::CoreBackend::SpectatePumpOnce(tEnd + 1'100'000ull);
+				CHECK(failCountForF30 == 1);
+				// Still inside f=30's 1s backoff (+1.6s) -> no immediate retry!
+				ForGloryOnline::CoreBackend::SpectatePumpOnce(tEnd + 1'600'000ull);
+				CHECK(failCountForF30 == 1);
+				// Past f=30's 1s backoff (+2.2s) -> f=30 retry #1 fails & backs off 2s!
+				ForGloryOnline::CoreBackend::SpectatePumpOnce(tEnd + 2'200'000ull);
+				CHECK(failCountForF30 == 2);
+				// Still inside f=30's 2s backoff (+3.7s) -> no retry yet!
+				ForGloryOnline::CoreBackend::SpectatePumpOnce(tEnd + 3'700'000ull);
+				CHECK(failCountForF30 == 2);
+				// Past f=30's 2s backoff (+4.3s) -> f=30 retry #2 fails (exhausted) & prepends resync S4SH with 1s backoff!
+				ForGloryOnline::CoreBackend::SpectatePumpOnce(tEnd + 4'300'000ull);
+				CHECK(failCountForF30 == 3);
+				// Resync S4SH must NOT fire immediately inside the same 1s window (+4.8s)!
+				{
+					std::lock_guard lk(m);
+					bool sawF60Early = false;
+					for (const auto& d : delivered)
+						if (d.first == smash4_online::SpectateChunkKind::kFrames && d.second == 60)
+							sawF60Early = true;
+					CHECK(!sawF60Early);
+				}
+				// Past resync S4SH 1s backoff (+5.4s) -> resync S4SH + f=60 + f=90 + S4SE all deliver cleanly!
+				ForGloryOnline::CoreBackend::SpectatePumpOnce(tEnd + 5'400'000ull);
 
 				CHECK(failCountForF0 == 1);
 				CHECK(failCountForF30 == 3);
@@ -3927,6 +3999,287 @@ namespace
 				CHECK(sawF60);
 				CHECK(sawF90);
 				CHECK(sawEnd);
+
+				ForGloryOnline::CoreBackend::Shutdown();
+				ForGloryOnline::CoreBackend::SetActive(false);
+			}
+
+			// Subtest F (Finding 3): Failed mid-game POST /resume (429 -> 503 -> 200) MUST NOT wedge
+			// permanently in kStandby; retries with bounded exponential backoff (1s -> 2s) and recovers!
+			{
+				std::mutex m;
+				int resumeAttempts = 0;
+				std::vector<std::string> urls;
+				ForGloryOnline::CoreBackend::SetActive(true);
+				ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43120u, "http://127.0.0.1:18082");
+				ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(
+					[&](const std::string&,
+					    const std::string& url,
+					    const std::string&,
+					    const std::vector<std::pair<std::string, std::string>>&,
+					    std::function<void(smash4_online::HttpPostResponse)> cb) {
+						{
+							std::lock_guard lk(m);
+							urls.push_back(url);
+						}
+						if (url.find("/v1/live/offer") != std::string::npos)
+							cb({ true, 200, R"({"role":"primary","fromFrame":0,"rateBps":24576})", {} });
+						else if (url.find("/resume") != std::string::npos)
+						{
+							int attempt = 0;
+							{
+								std::lock_guard lk(m);
+								attempt = ++resumeAttempts;
+							}
+							if (attempt == 1)
+								cb({ true, 429, R"({"error":"rate_limited"})", {} });
+							else if (attempt == 2)
+								cb({ true, 503, R"({"error":"unavailable"})", {} });
+							else
+								cb({ true, 200, R"({"role":"primary","fromFrame":60,"rateBps":24576})", {} });
+						}
+						else
+							cb({ true, 200, R"({"accepted":true})", {} });
+					});
+
+				const auto setup = MakeDoublesSetup(0xCAFEBABE00000806ULL, 1u);
+				ForGloryOnline::CoreBackend::SpectateMatchMeta sm{};
+				sm.matchId = "m-806-1111111177777777";
+				sm.gameNumber = 1u;
+				sm.localSlot = 0u;
+				sm.listed = true;
+				sm.mode = "ranked";
+				sm.setupOpt = &setup;
+				ForGloryOnline::CoreBackend::SpectateBeginMatch(sm);
+				CHECK(ForGloryOnline::CoreBackend::GetSpectateUploaderStats().role == smash4_online::SpectateRole::kPrimary);
+
+				std::array<wiiunet::smash4::Smash4Pad, wiiunet::kMaxPlayers> pads{};
+				for (int32_t f = 0; f < 60; ++f)
+					CHECK(ForGloryOnline::CoreBackend::SpectatePushConfirmedFrame(f, 0x0Fu, pads, 4u, 0x8060u + static_cast<uint32_t>(f)));
+				const uint64_t t0 = steadyNowUs();
+				ForGloryOnline::CoreBackend::SpectatePumpOnce(t0 + 1'000'000ull);
+				// Trigger congestion pause (5f rollback spike) -> kStandby.
+				ForGloryOnline::CoreBackend::SpectateObserveTransportMetricsForTest(
+					t0 + 1'100'000ull, 20.0f, 60u, 1u, 5u, 5u, 0u, nullptr);
+				ForGloryOnline::CoreBackend::SpectatePumpOnce(t0 + 1'200'000ull);
+				CHECK(ForGloryOnline::CoreBackend::GetSpectateUploaderStats().paused_for_congestion);
+				CHECK(ForGloryOnline::CoreBackend::GetSpectateUploaderStats().role == smash4_online::SpectateRole::kStandby);
+
+				// Clean telemetry for >=5s (clean_resume_ms) -> mid-game POST /resume attempt #1 returns 429!
+				ForGloryOnline::CoreBackend::SpectateObserveTransportMetricsForTest(
+					t0 + 1'300'000ull, 20.0f, 120u, 1u, 5u, 0u, 0u, nullptr);
+				ForGloryOnline::CoreBackend::SpectatePumpOnce(t0 + 1'400'000ull);
+				ForGloryOnline::CoreBackend::SpectatePumpOnce(t0 + 6'500'000ull);
+				CHECK(resumeAttempts == 1);
+				CHECK(!ForGloryOnline::CoreBackend::GetSpectateUploaderStats().paused_for_congestion);
+				CHECK(ForGloryOnline::CoreBackend::GetSpectateUploaderStats().role == smash4_online::SpectateRole::kStandby);
+
+				// Before 1s backoff (+7.0s): MUST NOT retry yet.
+				ForGloryOnline::CoreBackend::SpectatePumpOnce(t0 + 7'000'000ull);
+				CHECK(resumeAttempts == 1);
+
+				// Past 1s backoff (+7.6s): retry #2 fires and gets 503 -> schedules 2s backoff.
+				ForGloryOnline::CoreBackend::SpectatePumpOnce(t0 + 7'600'000ull);
+				CHECK(resumeAttempts == 2);
+				CHECK(ForGloryOnline::CoreBackend::GetSpectateUploaderStats().role == smash4_online::SpectateRole::kStandby);
+
+				// Before 2s backoff (+9.1s): MUST NOT retry yet.
+				ForGloryOnline::CoreBackend::SpectatePumpOnce(t0 + 9'100'000ull);
+				CHECK(resumeAttempts == 2);
+
+				// Past 2s backoff (+9.7s): retry #3 fires, gets 200 role=primary -> recovers cleanly!
+				ForGloryOnline::CoreBackend::SpectatePumpOnce(t0 + 9'700'000ull);
+				CHECK(resumeAttempts == 3);
+				CHECK(ForGloryOnline::CoreBackend::GetSpectateUploaderStats().role == smash4_online::SpectateRole::kPrimary);
+
+				ForGloryOnline::CoreBackend::Shutdown();
+				ForGloryOnline::CoreBackend::SetActive(false);
+			}
+
+			// Subtest G (Finding 4b): Cross-stream stale retry drop -> timed-out/5xx in-flight chunk
+			// from Match A completing AFTER switching to Match B MUST be dropped (0 retries of Match A)!
+			{
+				std::mutex m;
+				std::vector<std::string> urls;
+				std::function<void(smash4_online::HttpPostResponse)> deferredMatchAChunkCb;
+				ForGloryOnline::CoreBackend::SetActive(true);
+				ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43121u, "http://127.0.0.1:18082");
+				ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(
+					[&](const std::string&,
+					    const std::string& url,
+					    const std::string&,
+					    const std::vector<std::pair<std::string, std::string>>&,
+					    std::function<void(smash4_online::HttpPostResponse)> cb) {
+						{
+							std::lock_guard lk(m);
+							urls.push_back(url);
+						}
+						if (url.find("/v1/live/offer") != std::string::npos)
+						{
+							cb({ true, 200, R"({"role":"primary","fromFrame":0,"rateBps":24576})", {} });
+							return;
+						}
+						// Hold Match A's first /chunk in-flight asynchronously!
+						if (url.find("s4_810_") != std::string::npos && url.find("/chunk") != std::string::npos &&
+						    !deferredMatchAChunkCb)
+						{
+							deferredMatchAChunkCb = std::move(cb);
+							return;
+						}
+						cb({ true, 200, R"({"accepted":true})", {} });
+					});
+
+				const auto setupA = MakeDoublesSetup(0xCAFEBABE00000810ULL, 1u);
+				ForGloryOnline::CoreBackend::SpectateMatchMeta smA{};
+				smA.matchId = "m-810-1111111188888888";
+				smA.gameNumber = 1u;
+				smA.localSlot = 0u;
+				smA.listed = true;
+				smA.mode = "ranked";
+				smA.setupOpt = &setupA;
+				ForGloryOnline::CoreBackend::SpectateBeginMatch(smA);
+
+				std::array<wiiunet::smash4::Smash4Pad, wiiunet::kMaxPlayers> pads{};
+				for (int32_t f = 0; f < 30; ++f)
+					CHECK(ForGloryOnline::CoreBackend::SpectatePushConfirmedFrame(f, 0x0Fu, pads, 4u, 0x8100u + static_cast<uint32_t>(f)));
+				const uint64_t t0 = steadyNowUs();
+				ForGloryOnline::CoreBackend::SpectatePumpOnce(t0 + 1'000'000ull);
+				CHECK(static_cast<bool>(deferredMatchAChunkCb));
+
+				// Switch to Match B BEFORE Match A's in-flight chunk finishes!
+				const auto setupB = MakeDoublesSetup(0xCAFEBABE00000811ULL, 1u);
+				ForGloryOnline::CoreBackend::SpectateMatchMeta smB{};
+				smB.matchId = "m-811-1111111199999999";
+				smB.gameNumber = 1u;
+				smB.localSlot = 0u;
+				smB.listed = true;
+				smB.mode = "ranked";
+				smB.setupOpt = &setupB;
+				ForGloryOnline::CoreBackend::SpectateBeginMatch(smB);
+
+				const size_t matchAChunksBeforeFailure = countUrl(m, urls, "s4_810_1111111188888888/chunk");
+				// Now Match A's stale in-flight chunk times out (503/transport failure)!
+				deferredMatchAChunkCb({ false, 0, {}, {} });
+				// Advance past any retry backoff window and pump Match B!
+				ForGloryOnline::CoreBackend::SpectatePumpOnce(t0 + 3'000'000ull);
+				ForGloryOnline::CoreBackend::SpectatePumpOnce(t0 + 5'000'000ull);
+				// Match A MUST NOT have been retried into Match B's drain queue!
+				CHECK(countUrl(m, urls, "s4_810_1111111188888888/chunk") == matchAChunksBeforeFailure);
+
+				ForGloryOnline::CoreBackend::Shutdown();
+				ForGloryOnline::CoreBackend::SetActive(false);
+			}
+
+			// Subtest H (Finding 2 - P1): TOCTOU race on g_spectateDeferredStop ->
+			// (1) /resume completing synchronously INSIDE deferred.FlushUnlocked() during
+			//     StopSpectateUploaderLocked(..., completed=true, sendStop=true) fires POST /stop
+			//     EXACTLY ONCE strictly after /resume and drain chunks!
+			// (2) Async /resume completing after StopSpectateUploaderLocked returns also fires POST /stop
+			//     EXACTLY ONCE strictly after drain chunks!
+			// (3) Re-entrant SpectateEndGame() while awaiting /resume emits at most ONE POST /resume,
+			//     and subsequent StopSpectateUploaderLocked(..., completed=true, sendStop=true) still
+			//     fires POST /stop EXACTLY ONCE!
+			{
+				// H1: Synchronous /resume inside FlushUnlocked() on 61 frames with sendStop=true.
+				std::mutex m;
+				std::vector<std::string> urls;
+				std::vector<std::string> chunks;
+				setupPausedPrimary("m-814-11111111bbbb1111", R"({"role":"primary","fromFrame":30,"rateBps":24576})", m, urls, chunks, true);
+				std::array<wiiunet::smash4::Smash4Pad, wiiunet::kMaxPlayers> tailPads{};
+				CHECK(ForGloryOnline::CoreBackend::SpectatePushConfirmedFrame(60, 0x0Fu, tailPads, 4u, 0x8140u));
+				{
+					std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
+					ForGloryOnline::CoreBackend::Detail::StopSpectateUploaderLocked(
+						61u, /*completed=*/true, /*sendStop=*/true, /*forShutdown=*/false);
+				}
+				CHECK(countUrl(m, urls, "/resume") == 1u);
+				CHECK(countUrl(m, urls, "/stop") == 1u);
+				// /stop MUST come strictly AFTER /resume and the drained chunks!
+				{
+					std::lock_guard lk(m);
+					size_t resumeIdx = SIZE_MAX;
+					size_t lastChunkIdx = 0u;
+					size_t stopIdx = SIZE_MAX;
+					for (size_t i = 0u; i < urls.size(); ++i)
+					{
+						if (urls[i].find("/resume") != std::string::npos) resumeIdx = i;
+						if (urls[i].find("/chunk") != std::string::npos) lastChunkIdx = i;
+						if (urls[i].find("/stop") != std::string::npos) stopIdx = i;
+					}
+					CHECK(resumeIdx != SIZE_MAX);
+					CHECK(stopIdx != SIZE_MAX);
+					CHECK(resumeIdx < lastChunkIdx);
+					CHECK(lastChunkIdx < stopIdx);
+				}
+				ForGloryOnline::CoreBackend::Shutdown();
+				ForGloryOnline::CoreBackend::SetActive(false);
+			}
+			{
+				// H2 + Finding 3b: Async /resume captured from SpectateEndGame(), re-entrant
+				// SpectateEndGame() emits 0 duplicate /resume, then StopSpectateUploaderLocked(true, true)
+				// arms deferred stop and async /resume completion fires POST /stop EXACTLY ONCE!
+				std::mutex m;
+				std::vector<std::string> urls;
+				std::function<void(smash4_online::HttpPostResponse)> pendingResumeCb;
+				ForGloryOnline::CoreBackend::SetActive(true);
+				ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43122u, "http://127.0.0.1:18082");
+				ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(
+					[&](const std::string&,
+					    const std::string& url,
+					    const std::string&,
+					    const std::vector<std::pair<std::string, std::string>>&,
+					    std::function<void(smash4_online::HttpPostResponse)> cb) {
+						{
+							std::lock_guard lk(m);
+							urls.push_back(url);
+						}
+						if (url.find("/v1/live/offer") != std::string::npos)
+							cb({ true, 200, R"({"role":"primary","fromFrame":0,"rateBps":24576})", {} });
+						else if (url.find("/resume") != std::string::npos)
+							pendingResumeCb = std::move(cb);
+						else
+							cb({ true, 200, R"({"accepted":true})", {} });
+					});
+
+				const auto setup = MakeDoublesSetup(0xCAFEBABE00000815ULL, 1u);
+				ForGloryOnline::CoreBackend::SpectateMatchMeta sm{};
+				sm.matchId = "m-815-11111111bbbb2222";
+				sm.gameNumber = 1u;
+				sm.localSlot = 0u;
+				sm.listed = true;
+				sm.mode = "ranked";
+				sm.setupOpt = &setup;
+				ForGloryOnline::CoreBackend::SpectateBeginMatch(sm);
+
+				std::array<wiiunet::smash4::Smash4Pad, wiiunet::kMaxPlayers> pads{};
+				for (int32_t f = 0; f < 61; ++f)
+					CHECK(ForGloryOnline::CoreBackend::SpectatePushConfirmedFrame(f, 0x0Fu, pads, 4u, 0x8150u + static_cast<uint32_t>(f)));
+				const uint64_t t0 = steadyNowUs();
+				ForGloryOnline::CoreBackend::SpectatePumpOnce(t0 + 1'000'000ull);
+				ForGloryOnline::CoreBackend::SpectateObserveTransportMetricsForTest(
+					t0 + 1'100'000ull, 20.0f, 61u, 1u, 5u, 5u, 0u, nullptr);
+				ForGloryOnline::CoreBackend::SpectatePumpOnce(t0 + 1'200'000ull);
+				CHECK(ForGloryOnline::CoreBackend::GetSpectateUploaderStats().paused_for_congestion);
+
+				// First SpectateEndGame() sends 1 /resume (held async); re-entrant SpectateEndGame() sends 0 more!
+				ForGloryOnline::CoreBackend::ReplayEndGame("{}", 61u);
+				ForGloryOnline::CoreBackend::SpectateEndGame();
+				ForGloryOnline::CoreBackend::SpectateEndGame();
+				CHECK(countUrl(m, urls, "/resume") == 1u);
+				CHECK(static_cast<bool>(pendingResumeCb));
+
+				// Now set ends while /resume is still in flight -> arms deferred stop, 0 /stop yet.
+				{
+					std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
+					ForGloryOnline::CoreBackend::Detail::StopSpectateUploaderLocked(
+						61u, /*completed=*/true, /*sendStop=*/true, /*forShutdown=*/false);
+				}
+				CHECK(countUrl(m, urls, "/resume") == 1u);
+				CHECK(countUrl(m, urls, "/stop") == 0u);
+
+				// Now async /resume resolves -> drains remaining chunks + fires POST /stop EXACTLY ONCE!
+				pendingResumeCb({ true, 200, R"({"role":"primary","fromFrame":30,"rateBps":24576})", {} });
+				CHECK(countUrl(m, urls, "/stop") == 1u);
 
 				ForGloryOnline::CoreBackend::Shutdown();
 				ForGloryOnline::CoreBackend::SetActive(false);

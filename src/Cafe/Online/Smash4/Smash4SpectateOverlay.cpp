@@ -498,8 +498,18 @@ namespace Smash4SpectateOverlay
 
 				// Evaluate current-frame ImGui hover state BEFORE opening the catch-up pill so
 				// Exit, GO LIVE, and Chat windows never get confused with an open canvas click.
+				bool chatRectHovered = false;
+				{
+					bool chatVisible = false;
+					bool chatCollapsed = true;
+					float cx0 = 0.0f, cy0 = 0.0f, cx1 = 0.0f, cy1 = 0.0f;
+					ForGloryOnline::OnlineChatUi::GetLastRenderedRect(chatVisible, chatCollapsed, cx0, cy0, cx1, cy1);
+					if (chatVisible && cx1 > cx0 && cy1 > cy0)
+						chatRectHovered = ImGui::IsMouseHoveringRect(ImVec2(cx0, cy0), ImVec2(cx1, cy1), false);
+				}
 				const bool otherWindowHovered =
 					topRightPillHovered ||
+					chatRectHovered ||
 					ImGui::IsWindowHovered(ImGuiHoveredFlags_AnyWindow |
 					                       ImGuiHoveredFlags_AllowWhenBlockedByActiveItem |
 					                       ImGuiHoveredFlags_AllowWhenBlockedByPopup) ||
