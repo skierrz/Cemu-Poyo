@@ -42,6 +42,7 @@
 #include <iostream>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -499,6 +500,153 @@ namespace
 			ForGloryOnline::CoreBackend::SpectateEndGame();
 		}
 
+		// Case D (Fix #1 & #2): Synchronous offer reply arms uploader immediately (uploader.start() before offer),
+		// and Game 1 -> Game 2 ReplayBeginGame(listed=false) NEVER fires a spurious listed=false offer!
+		{
+			calls.clear();
+			std::atomic<int> syncListedFalseOffers{ 0 };
+			const auto steadyNowUs = []() -> uint64_t {
+				return static_cast<uint64_t>(
+					std::chrono::duration_cast<std::chrono::microseconds>(
+						std::chrono::steady_clock::now().time_since_epoch()).count());
+			};
+			ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(
+				[&](const std::string& method,
+				    const std::string& url,
+				    const std::string& body,
+				    const std::vector<std::pair<std::string, std::string>>& headers,
+				    std::function<void(smash4_online::HttpPostResponse)> cb) {
+					bool isOffer = (url.find("/v1/live/offer") != std::string::npos);
+					{
+						std::lock_guard lk(capMtx);
+						calls.push_back({ method, url, body, headers, cb });
+						if (!isOffer)
+						{
+							if (url.find("/chunk") != std::string::npos)
+								readyResponses.push_back({ cb, { true, 200, R"({"accepted":true})", {} } });
+							else
+								readyResponses.push_back({ cb, { true, 200, R"({"ok":true})", {} } });
+						}
+					}
+					if (isOffer)
+					{
+						picojson::value ov;
+						if (picojson::parse(ov, body).empty() && ov.is<picojson::object>() &&
+						    ov.get<picojson::object>().find("listed") != ov.get<picojson::object>().end() &&
+						    !ov.get<picojson::object>().at("listed").get<bool>())
+						{
+							syncListedFalseOffers.fetch_add(1);
+						}
+						// Synchronous immediate reply (proves Fix #2: uploader.start() ran BEFORE offer dispatch!)
+						cb({ true, 200, R"({"role":"primary","fromFrame":0,"rateBps":24576})", {} });
+					}
+				});
+
+			const auto setup1 = MakeDoublesSetup(0xCAFEBABE11112222ULL, 1u);
+			BrawlOnlineCore::ReplaySessionMeta rm1{};
+			rm1.matchId = "m-88-cafebabe11112222";
+			rm1.gameNumber = 1u;
+			rm1.listed = false;
+			CHECK(ForGloryOnline::CoreBackend::ReplayBeginGame(rm1));
+
+			ForGloryOnline::CoreBackend::SpectateMatchMeta sm1{};
+			sm1.matchId = "m-88-cafebabe11112222";
+			sm1.gameNumber = 1u;
+			sm1.listed = true;
+			sm1.mode = "ranked";
+			sm1.setupOpt = &setup1;
+			ForGloryOnline::CoreBackend::SpectateBeginMatch(sm1);
+			// Synchronous offer reply armed kPrimary immediately!
+			CHECK(ForGloryOnline::CoreBackend::GetSpectateUploaderStats().role == smash4_online::SpectateRole::kPrimary);
+
+			std::array<wiiunet::smash4::Smash4Pad, wiiunet::kMaxPlayers> pads{};
+			for (int32_t f = 0; f < 40; ++f)
+				CHECK(ForGloryOnline::CoreBackend::SpectatePushConfirmedFrame(f, 0x0Fu, pads, 4u, 0x7000u + static_cast<uint32_t>(f)));
+			ForGloryOnline::CoreBackend::SpectatePumpOnce(steadyNowUs() + 2'000'000ull);
+			drainReadyResponses();
+			CHECK(ForGloryOnline::CoreBackend::GetSpectateUploaderStats().chunks_emitted >= 1u);
+			ForGloryOnline::CoreBackend::ReplayEndGame("{}", 40u);
+			ForGloryOnline::CoreBackend::SpectateEndGame();
+			drainReadyResponses();
+
+			// Game 2: ReplayBeginGame(listed=false) MUST NOT fire a listed=false offer even though Game 1 emitted chunks!
+			BrawlOnlineCore::ReplaySessionMeta rm2{};
+			rm2.matchId = "m-88-cafebabe11112222";
+			rm2.gameNumber = 2u;
+			rm2.listed = false;
+			CHECK(ForGloryOnline::CoreBackend::ReplayBeginGame(rm2));
+			CHECK(syncListedFalseOffers.load() == 0);
+
+			ForGloryOnline::CoreBackend::SpectateMatchMeta sm2 = sm1;
+			sm2.gameNumber = 2u;
+			ForGloryOnline::CoreBackend::SpectateBeginMatch(sm2);
+			CHECK(syncListedFalseOffers.load() == 0);
+			CHECK(ForGloryOnline::CoreBackend::GetSpectateUploaderStats().role == smash4_online::SpectateRole::kPrimary);
+			ForGloryOnline::CoreBackend::ReplayEndGame("{}", 10u);
+			ForGloryOnline::CoreBackend::SpectateEndGame();
+			drainReadyResponses();
+		}
+
+		// Case E (Fix #6): Stale Game 1 chunk response arriving after Game 2 starts MUST NOT corrupt Game 2!
+		{
+			const auto steadyNowUs = []() -> uint64_t {
+				return static_cast<uint64_t>(
+					std::chrono::duration_cast<std::chrono::microseconds>(
+						std::chrono::steady_clock::now().time_since_epoch()).count());
+			};
+			std::function<void(smash4_online::HttpPostResponse)> staleG1Cb;
+			ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(
+				[&](const std::string& method,
+				    const std::string& url,
+				    const std::string& body,
+				    const std::vector<std::pair<std::string, std::string>>& headers,
+				    std::function<void(smash4_online::HttpPostResponse)> cb) {
+					(void)method; (void)body; (void)headers;
+					if (url.find("/v1/live/offer") != std::string::npos)
+					{
+						cb({ true, 200, R"({"role":"primary","fromFrame":0,"rateBps":24576})", {} });
+					}
+					else if (url.find("/chunk") != std::string::npos && !staleG1Cb)
+					{
+						staleG1Cb = cb;
+					}
+					else
+					{
+						std::lock_guard lk(capMtx);
+						readyResponses.push_back({ cb, { true, 200, R"({"ok":true})", {} } });
+					}
+				});
+
+			const auto setup1 = MakeDoublesSetup(0xDEADBEEF12345678ULL, 1u);
+			ForGloryOnline::CoreBackend::SpectateMatchMeta sm1{};
+			sm1.matchId = "m-91-deadbeef12345678";
+			sm1.gameNumber = 1u;
+			sm1.listed = true;
+			sm1.mode = "ranked";
+			sm1.setupOpt = &setup1;
+			ForGloryOnline::CoreBackend::SpectateBeginMatch(sm1);
+			std::array<wiiunet::smash4::Smash4Pad, wiiunet::kMaxPlayers> pads{};
+			for (int32_t f = 0; f < 35; ++f)
+				CHECK(ForGloryOnline::CoreBackend::SpectatePushConfirmedFrame(f, 0x0Fu, pads, 4u, 0x8000u + static_cast<uint32_t>(f)));
+			ForGloryOnline::CoreBackend::SpectatePumpOnce(steadyNowUs() + 2'000'000ull);
+			CHECK(static_cast<bool>(staleG1Cb));
+
+			// Start Game 2 before Game 1's chunk reply returns
+			ForGloryOnline::CoreBackend::SpectateMatchMeta sm2 = sm1;
+			sm2.gameNumber = 2u;
+			ForGloryOnline::CoreBackend::SpectateBeginMatch(sm2);
+			const auto beforeStale = ForGloryOnline::CoreBackend::GetSpectateUploaderStats();
+			CHECK(beforeStale.role == smash4_online::SpectateRole::kPrimary);
+			// Deliver stale Game 1 reply trying to demote/corrupt role & ack bytes
+			if (staleG1Cb)
+				staleG1Cb({ true, 200, R"({"accepted":true,"assignedRole":"standby","fromFrame":999})", {} });
+			const auto afterStale = ForGloryOnline::CoreBackend::GetSpectateUploaderStats();
+			CHECK(afterStale.role == smash4_online::SpectateRole::kPrimary);
+			CHECK(afterStale.unacked_bytes == beforeStale.unacked_bytes);
+			ForGloryOnline::CoreBackend::SpectateEndGame();
+			drainReadyResponses();
+		}
+
 		ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(nullptr);
 		ForGloryOnline::CoreBackend::Shutdown();
 		fs::remove_all(tmpDir, ec);
@@ -700,6 +848,182 @@ namespace
 		fs::remove_all(tmpDir, ec);
 	}
 
+	void TestFix3Fix4Fix7Regressions()
+	{
+		std::cout << "[Test] Fix #3 (shutdown wakeup + repaint), Fix #4 (Pro/mod/sparse slots), Fix #7 (comm path containment)\n";
+		const fs::path tmpDir = fs::temp_directory_path() / "cemu_spectate_fix347_test";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+
+		// Fix #7: ValidateSpectateContainedPath & ParseCommJson reject traversal and outside paths
+		{
+			const fs::path commPath = tmpDir / "comm.json";
+			fs::path outP;
+			CHECK(!Smash4Spectate::ValidateSpectateContainedPath("../escape.sm4live", tmpDir, outP));
+			CHECK(!Smash4Spectate::ValidateSpectateContainedPath("sub/../../escape.json", tmpDir, outP));
+			CHECK(!Smash4Spectate::ValidateSpectateContainedPath("C:\\Windows\\System32\\drivers\\etc\\hosts", tmpDir, outP));
+			CHECK(Smash4Spectate::ValidateSpectateContainedPath("Spectate/s4_1/1.sm4live", tmpDir, outP));
+
+			Smash4Spectate::CommConfig cfg{};
+			const std::string hostileComm = R"({
+				"mode":"mirror",
+				"commandId":"cmd-hostile",
+				"queue":[{"path":"../escape.sm4live","cut":false},{"path":"Spectate/ok/1.sm4live","cut":false}],
+				"statusPath":"../pwned.status.json",
+				"chatPath":"C:\\Windows\\win.ini",
+				"spectatorsPath":"../../etc.json"
+			})";
+			CHECK(Smash4Spectate::ParseCommJson(hostileComm, commPath, cfg));
+			CHECK(cfg.queue.size() == 1u); // traversal entry dropped; contained entry kept
+			CHECK(cfg.statusPath.empty()); // hostile explicit sidecars fail closed
+			CHECK(cfg.chatPath.empty());
+			CHECK(cfg.spectatorsPath.empty());
+		}
+
+		// Fix #4: Mixed GC (slot 0) + Pro/KPAD (slot 2 sparse!) + 4xM mod keyConfig sanitization
+		{
+			smash4_online::MatchSetupPacket s4ms{};
+			s4ms.mode = smash4_online::kMatchModeRoom;
+			s4ms.stage_id = 1u;
+			s4ms.stock_count = 2u;
+			s4ms.time_seconds = 360u;
+			s4ms.ruleset_bits = smash4_online::kRuleSkipResults;
+			s4ms.match_index = 1u;
+			s4ms.set_game_number = 1u;
+			s4ms.session_seed = 0x1122334455667788ULL;
+			s4ms.match_seed = smash4_online::derive_match_seed_v1(s4ms.session_seed, 1u);
+			s4ms.active_player_mask = 0x05u; // Sparse Room slots 0 and 2!
+
+			smash4_online::MatchPlayerSetup p0{};
+			p0.slot = 0u;
+			p0.pad_type = smash4_online::PadType::kGcc;
+			p0.fighter_id = 4u;
+			p0.has_s4cp = true;
+			p0.key_config[0] = 0x81u; // 4xM mod substick action ID (0x80..0x8F)
+
+			smash4_online::MatchPlayerSetup p2{};
+			p2.slot = 2u;
+			p2.pad_type = smash4_online::PadType::kPro;
+			p2.fighter_id = 10u;
+			p2.has_s4cp = true;
+			p2.key_config[0] = 0x81u;
+
+			s4ms.players.push_back(p0);
+			s4ms.players.push_back(p2);
+
+			smash4_online::SpectateStreamHeader hdr4xm{};
+			hdr4xm.match_id = 301u;
+			hdr4xm.game_number = 1u;
+			CHECK(smash4_online::encode_match_setup_packet(s4ms, hdr4xm.match_setup_bytes));
+			hdr4xm.meta_json = R"({"modKey":"4xm-1.8.2","isMod":true})";
+
+			Smash4Online::MatchSetup setup4xm{};
+			uint8_t gcMask4xm = 0u;
+			CHECK(Smash4Spectate::BuildMatchSetupFromSpectateHeader(hdr4xm, s4ms, setup4xm, gcMask4xm));
+			CHECK(gcMask4xm == 0x01u); // ONLY slot 0 is GC; slot 2 is Pro/KPAD!
+			CHECK(setup4xm.players[0].padSlot == 9);
+			CHECK(setup4xm.players[2].padSlot == 3); // slot 2 -> KPAD ch 1 (padSlot = slot + 1 = 3)
+			CHECK(setup4xm.players[0].keyConfig[0] == 0x81u); // 4xM mod keyConfig preserved!
+			CHECK(setup4xm.players[2].keyConfig[0] == 0x81u);
+
+			// On Vanilla, mod substick byte 0x81 MUST be clamped to 0.
+			smash4_online::SpectateStreamHeader hdrVan = hdr4xm;
+			hdrVan.meta_json = R"({"modKey":"vanilla","isMod":false})";
+			Smash4Online::MatchSetup setupVan{};
+			uint8_t gcMaskVan = 0u;
+			CHECK(Smash4Spectate::BuildMatchSetupFromSpectateHeader(hdrVan, s4ms, setupVan, gcMaskVan));
+			CHECK(setupVan.players[0].keyConfig[0] == 0u);
+
+			// Dense-to-guest playback check for sparse slots 0 (GC) & 2 (Pro/KPAD ch 1)
+			std::vector<uint8_t> sparseLive;
+			{
+				smash4_online::SpectateUploader up;
+				smash4_online::SpectateUploaderConfig ucfg{};
+				ucfg.initial_role = smash4_online::SpectateRole::kPrimary;
+				ucfg.num_players = 2u;
+				ucfg.chunk_frames = 30u;
+				ucfg.warmup_rate_bps = 1000000u;
+				ucfg.steady_rate_bps = 1000000u;
+				ucfg.drain_rate_bps = 1000000u;
+				ucfg.max_unacked_bytes = 1024u * 1024u;
+				ucfg.max_queue_bytes = 1024u * 1024u;
+				smash4_online::SpectateUploaderCallbacks cbs{};
+				cbs.on_chunk = [&](smash4_online::SpectateChunkKind, uint32_t, const std::vector<uint8_t>& b) {
+					sparseLive.insert(sparseLive.end(), b.begin(), b.end());
+					up.ack_bytes(b.size());
+					return true;
+				};
+				CHECK(up.start(ucfg, hdr4xm, std::move(cbs), 1000ull));
+				std::array<smash4_online::ReplaySlotInput, wiiunet::kMaxPlayers> denseIn{};
+				// Push 240 frames (4.0s > initial live buffer) so playback steps immediately!
+				for (int32_t f = 0; f < 240; ++f)
+				{
+					denseIn[0].pad.buttons = 0x0100u; // slot 0 GC A
+					denseIn[0].pad.sx = 40;
+					denseIn[0].input_flags = smash4_online::kReplayInputFlagConnected;
+					denseIn[1].pad.buttons = (f == 0) ? 0x0200u : 0x0000u; // slot 2 Pro B on f==0, release on f==1
+					denseIn[1].pad.sx = -50;
+					denseIn[1].input_flags = smash4_online::kReplayInputFlagConnected;
+					CHECK(up.push_confirmed_frame(f, denseIn, 2u, 0ull, 0x9000u + static_cast<uint32_t>(f), true));
+				}
+				up.pump_once(5000000ull);
+			}
+
+			const fs::path sparseFile = tmpDir / "sparse.sm4live";
+			const fs::path commPath = tmpDir / "comm.json";
+			WriteAllBytes(sparseFile, sparseLive);
+			WriteAllText(commPath, R"({"mode":"mirror","commandId":"cmd-sparse","queue":[{"path":"sparse.sm4live","cut":false}]})");
+
+			Smash4Spectate::InitWithCommPathForTest(commPath);
+			bool reqLaunch = false;
+			Smash4Online::MatchSetup sOut{};
+			CHECK(Smash4Spectate::PollOnceForTest(true, false, &reqLaunch, &sOut));
+			CHECK(reqLaunch);
+			Smash4Spectate::OnMatchSimStarted();
+			CHECK(Smash4Spectate::PollOnceForTest(true, true)); // frame 0
+
+			GameCube::PadStatus gc0{}, gc2{};
+			CHECK(Smash4Spectate::TryGetActiveGcInput(0u, gc0) && (gc0.buttons & 0x0100u) != 0u);
+			CHECK(!Smash4Spectate::TryGetActiveGcInput(2u, gc2)); // slot 2 is Pro, NOT GC!
+			uint32_t kh = 0u, kt = 0u, kr = 0u;
+			float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f;
+			// Guest slot 2 maps to KPAD channel 1 (slot = channel + 1)
+			CHECK(!Smash4Spectate::TryGetActiveKpadCanonicalInput(0, kh, kt, kr, lx, ly, rx, ry));
+			CHECK(Smash4Spectate::TryGetActiveKpadCanonicalInput(1, kh, kt, kr, lx, ly, rx, ry));
+			CHECK(kh != 0u && kt == kh && kr == 0u);
+			CHECK(lx < -0.3f);
+
+			// Frame 1: B released -> kr != 0, kh == 0!
+			CHECK(Smash4Spectate::PollOnceForTest(true, true));
+			CHECK(Smash4Spectate::TryGetActiveKpadCanonicalInput(1, kh, kt, kr, lx, ly, rx, ry));
+			CHECK(kh == 0u && kr != 0u);
+
+			// Fix #3: CancelWaitsForShutdown wakes buffering wait immediately & invokes repaint callback!
+			static std::atomic<int> s_repaints{ 0 };
+			s_repaints.store(0);
+			Smash4Spectate::RegisterBufferingRepaintCallback([]() noexcept { s_repaints.fetch_add(1); });
+			auto t0 = std::chrono::steady_clock::now();
+			std::atomic<bool> woke{ false };
+			std::thread waiter([&]() {
+				woke.store(Smash4Spectate::WaitWhileBufferingForTest(5000u));
+			});
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+			Smash4Spectate::CancelWaitsForShutdown();
+			waiter.join();
+			const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now() - t0).count();
+			CHECK(woke.load());
+			CHECK(elapsedMs < 1000);
+			CHECK(s_repaints.load() >= 1);
+			CHECK(!Smash4Spectate::ShouldSkipPresentForCatchup());
+			Smash4Spectate::RegisterBufferingRepaintCallback(nullptr);
+			Smash4Spectate::Shutdown();
+		}
+
+		fs::remove_all(tmpDir, ec);
+	}
+
 	void TestSpectateOverlayPlanAndLayout()
 	{
 		std::cout << "[Test] Smash4SpectateOverlay pill plans & zero-overlap top-right geometry\n";
@@ -748,6 +1072,7 @@ int main()
 	TestCanonicalIdsAndBase64();
 	TestSpectateHttpProtocolAndWitnessTakeover();
 	TestSpectateClientSeamlessSetAndChatIpc();
+	TestFix3Fix4Fix7Regressions();
 	TestSpectateOverlayPlanAndLayout();
 
 	if (g_failures != 0)

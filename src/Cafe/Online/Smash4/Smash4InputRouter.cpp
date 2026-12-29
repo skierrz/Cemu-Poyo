@@ -2447,6 +2447,15 @@ namespace Smash4Online
 			}
 		}
 		const State curState = g_state.load(std::memory_order_acquire);
+		if (curState == State::InMatchRollback && Smash4Spectate::IsActiveMatchPlayback())
+		{
+			if (!Smash4Spectate::TryGetActiveVpadInput(channel, hold, trig, release, lx, ly, rx, ry))
+			{
+				hold = trig = release = 0u;
+				lx = ly = rx = ry = 0.0f;
+			}
+			return true;
+		}
 		const MenuFilterSnapshot snap = SnapshotMenuFilterState(curState);
 		const bool inStageStrike = (curState == State::StageStriking) || g_inOnlineStageStrike.load(std::memory_order_acquire);
 		const bool inPractice = g_inPracticeQueue.load(std::memory_order_acquire);
@@ -2518,6 +2527,22 @@ namespace Smash4Online
 		auto fromCanonical = [&](uint32_t v) noexcept -> uint32_t {
 			return isWiimote ? CanonicalToWiimoteButtons(v, devType) : CanonicalToProButtons(v);
 		};
+		if (curState == State::InMatchRollback && Smash4Spectate::IsActiveMatchPlayback())
+		{
+			uint32_t chSp = 0u, ctSp = 0u, crSp = 0u;
+			if (Smash4Spectate::TryGetActiveKpadCanonicalInput(channel, chSp, ctSp, crSp, lx, ly, rx, ry))
+			{
+				hold = fromCanonical(chSp);
+				trig = fromCanonical(ctSp);
+				release = fromCanonical(crSp);
+			}
+			else
+			{
+				hold = trig = release = 0u;
+				lx = ly = rx = ry = 0.0f;
+			}
+			return true;
+		}
 		const MenuFilterSnapshot snap = SnapshotMenuFilterState(curState);
 		const bool inStageStrike = (curState == State::StageStriking) || g_inOnlineStageStrike.load(std::memory_order_acquire);
 		const bool inPractice = g_inPracticeQueue.load(std::memory_order_acquire);

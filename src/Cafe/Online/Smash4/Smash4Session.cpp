@@ -6622,7 +6622,15 @@ namespace Smash4Online
 						}
 						smeta.bestOf = roomBestOfNow;
 						smeta.score = setScoreNow;
-						smeta.metaJson = rmeta.infoJson;
+						{
+							picojson::object smetaInfo = info;
+							smetaInfo["modKey"] = picojson::value(smeta.modKey);
+							const bool isNonVanillaMod = !smeta.modKey.empty() && smeta.modKey != "vanilla";
+							smetaInfo["isMod"] = picojson::value(isNonVanillaMod);
+							if (!smeta.modLabel.empty())
+								smetaInfo["modLabel"] = picojson::value(smeta.modLabel);
+							smeta.metaJson = picojson::value(std::move(smetaInfo)).serialize();
+						}
 
 						smash4_online::MatchSetupPacket s4ms{};
 						s4ms.mode = (smeta.mode == "ranked") ? smash4_online::kMatchModeRanked
@@ -6905,6 +6913,7 @@ namespace Smash4Online
 
 	void PrepareShutdownBeforeTitleStop()
 	{
+		Smash4Spectate::CancelWaitsForShutdown();
 		SendShutdownDisconnectBurst();
 		StopMatchDriveKeepAwake();
 		FlushPendingSavedPick();

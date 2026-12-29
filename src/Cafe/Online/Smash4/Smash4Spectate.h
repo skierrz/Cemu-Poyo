@@ -98,6 +98,9 @@ namespace Smash4Spectate
 	};
 
 	// Pure parsers & converters exposed for headless CTest coverage.
+	bool ValidateSpectateContainedPath(std::string_view rawPath,
+	                                   const std::filesystem::path& commDir,
+	                                   std::filesystem::path& outPath);
 	bool ParseCommJson(std::string_view jsonText,
 	                   const std::filesystem::path& commFilePath,
 	                   CommConfig& out);
@@ -112,7 +115,12 @@ namespace Smash4Spectate
 	// Engine lifecycle hooks (called by Smash4Session / Smash4MatchHooks / Smash4InputRouter).
 	void InitFromLaunchSettings();
 	void InitWithCommPathForTest(const std::filesystem::path& commPath);
+	void CancelWaitsForShutdown() noexcept;
 	void Shutdown();
+
+	// Optional UI repaint hook invoked during BUFFERING waits so overlay & Exit stay responsive.
+	using BufferingRepaintCallback = void (*)() noexcept;
+	void RegisterBufferingRepaintCallback(BufferingRepaintCallback cb) noexcept;
 
 	bool IsEnabled() noexcept;
 	bool IsActiveMatchPlayback() noexcept;
@@ -126,8 +134,14 @@ namespace Smash4Spectate
 	// Called when Smash4Online::OnFrameBoundary transitions into BattleScene::OnSimStart.
 	void OnMatchSimStarted() noexcept;
 
-	// Deterministic pad injection for Smash4InputRouter (blocks physical spectator pads from desyncing playback).
+	// Deterministic pad injection for Smash4InputRouter (GC, VPAD, and KPAD Pro/Wiimote slots).
 	bool TryGetActiveGcInput(uint32_t globalPort, GameCube::PadStatus& outPad) noexcept;
+	bool TryGetActiveVpadInput(int channel,
+	                           uint32_t& hold, uint32_t& trig, uint32_t& release,
+	                           float& lx, float& ly, float& rx, float& ry) noexcept;
+	bool TryGetActiveKpadCanonicalInput(int channel,
+	                                    uint32_t& hold, uint32_t& trig, uint32_t& release,
+	                                    float& lx, float& ly, float& rx, float& ry) noexcept;
 
 	// Overlay & Chat UI queries/actions (thread-safe for render thread).
 	OverlaySnapshot GetOverlaySnapshot();
@@ -143,6 +157,7 @@ namespace Smash4Spectate
 	bool QueueChatReportUser(const std::string& uid);
 	void QueueSpectatorsListRequest(bool nextPage);
 
-	// Headless test step driver (polls comm.json + tails .sm4live + writes status.json without guest RAM).
+	// Headless test helpers (poll comm/stream/status + verify buffering shutdown wakeup).
 	bool PollOnceForTest(bool launchReady, bool inMatch, bool* outRequestedLaunch = nullptr, Smash4Online::MatchSetup* outSetup = nullptr);
+	bool WaitWhileBufferingForTest(uint32_t maxWaitMs);
 } // namespace Smash4Spectate

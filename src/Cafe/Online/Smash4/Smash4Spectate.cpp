@@ -4,10 +4,21 @@
 
 #include "Cafe/Online/ForGlory/CoreBackendSpectate.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
+#include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "smash4_online/mii_sync.h"
 #include "smash4_online/nametag_filter.h"
 #include "smash4_online/replay_format.h"
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #if !defined(CEMU_SPECTATE_HEADLESS_TEST)
+#include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 #include "Cemu/Logging/CemuLogging.h"
 #include "audio/IAudioAPI.h"
@@ -119,13 +130,53 @@ namespace Smash4Spectate
 			return !out.empty();
 		}
 
+		bool IsSymlinkOrReparsePoint(const fs::path& p) noexcept
+		{
+			std::error_code ec;
+			const auto st = fs::symlink_status(p, ec);
+			if (!ec && st.type() == fs::file_type::symlink)
+				return true;
+#if defined(_WIN32)
+			const DWORD attrs = ::GetFileAttributesW(p.c_str());
+			if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u)
+				return true;
+#endif
+			return false;
+		}
+
+		bool PathComponentEquals(const fs::path& a, const fs::path& b) noexcept
+		{
+#if defined(_WIN32)
+			const std::wstring wa = a.native();
+			const std::wstring wb = b.native();
+			if (wa.size() != wb.size())
+				return false;
+			for (size_t i = 0u; i < wa.size(); ++i)
+			{
+				wchar_t ca = wa[i];
+				wchar_t cb = wb[i];
+				if (ca >= L'A' && ca <= L'Z') ca = static_cast<wchar_t>(ca - L'A' + L'a');
+				if (cb >= L'A' && cb <= L'Z') cb = static_cast<wchar_t>(cb - L'A' + L'a');
+				if (ca != cb)
+					return false;
+			}
+			return true;
+#else
+			return a.native() == b.native();
+#endif
+		}
+
 		bool WriteFileAtomic(const fs::path& target, std::string_view content)
 		{
-			if (target.empty())
+			if (target.empty() || IsSymlinkOrReparsePoint(target))
 				return false;
 			std::error_code ec;
 			if (target.has_parent_path())
+			{
+				if (IsSymlinkOrReparsePoint(target.parent_path()))
+					return false;
 				fs::create_directories(target.parent_path(), ec);
+			}
 			static std::atomic<uint64_t> s_tmpCounter{ 0u };
 			const uint64_t seq = s_tmpCounter.fetch_add(1u, std::memory_order_relaxed) + 1u;
 			const fs::path tmpPath = target.parent_path() /
@@ -234,7 +285,14 @@ namespace Smash4Spectate
 			bool hasActiveStep = false;
 			uint8_t activePortsMask = 0u;
 			uint8_t activeGcMask = 0u;
+			uint8_t denseSlotCount = 0u;
+			std::array<uint8_t, 8> denseToGuestSlot{ 0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u };
+			std::array<wiiunet::smash4::Smash4Pad, 8> activeRawPads{};
 			std::array<GameCube::PadStatus, 8> activeGcPads{};
+			std::array<uint32_t, 8> prevVpadHold{};
+			std::array<uint32_t, 8> activeVpadHold{};
+			std::array<uint32_t, 8> activeVpadTrig{};
+			std::array<uint32_t, 8> activeVpadRelease{};
 			uint32_t catchupFrameCounter = 0u;
 
 			// Overlay & Chat IPC state.
@@ -252,6 +310,43 @@ namespace Smash4Spectate
 		std::atomic<bool> g_activeMatchPlaybackAtomic{ false };
 		std::atomic<bool> g_muteAudioCatchupAtomic{ false };
 		std::atomic<bool> g_skipPresentCatchupAtomic{ false };
+		std::atomic<bool> g_shutdownRequestedAtomic{ false };
+		std::atomic<BufferingRepaintCallback> g_bufferingRepaintCb{ nullptr };
+
+		void ApplyDecodedReplayStepLocked(const smash4_online::ReplayCursorStep& step) noexcept
+		{
+			g_sp.hasActiveStep = true;
+			const uint8_t count = std::min<uint8_t>(g_sp.denseSlotCount, 8u);
+			for (uint8_t denseIdx = 0u; denseIdx < count; ++denseIdx)
+			{
+				const uint8_t gs = g_sp.denseToGuestSlot[denseIdx];
+				if (gs >= 8u)
+					continue;
+				const auto& pad = step.slots[denseIdx].pad;
+				g_sp.activeRawPads[gs] = pad;
+				g_sp.activeGcPads[gs] = Smash4PadToGcStatus(pad);
+				const uint32_t prev = g_sp.prevVpadHold[gs];
+				const uint32_t nextHold = Rollback::MapGcButtonsToVpadDefault(pad.buttons);
+				g_sp.activeVpadHold[gs] = nextHold;
+				g_sp.activeVpadTrig[gs] = nextHold & ~prev;
+				g_sp.activeVpadRelease[gs] = prev & ~nextHold;
+				g_sp.prevVpadHold[gs] = nextHold;
+			}
+		}
+
+		void ArmDenseSlotMapLocked(const smash4_online::MatchSetupPacket& s4ms) noexcept
+		{
+			g_sp.denseSlotCount = 0u;
+			g_sp.prevVpadHold.fill(0u);
+			g_sp.activeVpadHold.fill(0u);
+			g_sp.activeVpadTrig.fill(0u);
+			g_sp.activeVpadRelease.fill(0u);
+			for (const auto& mp : s4ms.players)
+			{
+				if (mp.slot < 8u && g_sp.denseSlotCount < 8u)
+					g_sp.denseToGuestSlot[g_sp.denseSlotCount++] = mp.slot;
+			}
+		}
 
 		const char* ComputeStatusStateStringLocked() noexcept
 		{
@@ -619,6 +714,76 @@ namespace Smash4Spectate
 		}
 	} // namespace
 
+	bool ValidateSpectateContainedPath(std::string_view rawPath,
+	                                   const fs::path& commDir,
+	                                   fs::path& outPath)
+	{
+		outPath.clear();
+		if (rawPath.empty() || commDir.empty())
+			return false;
+		for (unsigned char c : rawPath)
+		{
+			if (c < 0x20u)
+				return false;
+		}
+		const fs::path rawP{ std::string(rawPath) };
+		for (const auto& part : rawP)
+		{
+			if (part == "..")
+				return false;
+		}
+
+		std::error_code ec;
+		fs::path baseRoot = fs::weakly_canonical(commDir, ec);
+		if (ec || baseRoot.empty())
+			baseRoot = commDir.lexically_normal();
+		if (baseRoot.empty())
+			return false;
+
+		const fs::path candidate = rawP.is_absolute() ? rawP : (baseRoot / rawP);
+		const fs::path candNorm = candidate.lexically_normal();
+		for (const auto& part : candNorm)
+		{
+			if (part == "..")
+				return false;
+		}
+
+		ec.clear();
+		fs::path candCanon = fs::weakly_canonical(candNorm, ec);
+		if (ec || candCanon.empty())
+			candCanon = candNorm;
+
+		// Verify candCanon is strictly contained under baseRoot (component-by-component prefix match).
+		auto bIt = baseRoot.begin();
+		auto cIt = candCanon.begin();
+		for (; bIt != baseRoot.end(); ++bIt, ++cIt)
+		{
+			if (bIt->empty())
+				continue;
+			if (cIt == candCanon.end() || !PathComponentEquals(*bIt, *cIt))
+				return false;
+		}
+		// Reject pointing directly at baseRoot directory itself (must be a file inside baseRoot).
+		if (cIt == candCanon.end())
+			return false;
+
+		// Reject symlinks and NTFS junctions/reparse points along every component below baseRoot.
+		fs::path walk = baseRoot;
+		for (; cIt != candCanon.end(); ++cIt)
+		{
+			if (cIt->empty())
+				continue;
+			walk /= *cIt;
+			if (IsSymlinkOrReparsePoint(walk))
+				return false;
+		}
+		if (IsSymlinkOrReparsePoint(candNorm))
+			return false;
+
+		outPath = std::move(candCanon);
+		return true;
+	}
+
 	bool ParseCommJson(std::string_view jsonText,
 	                   const fs::path& commFilePath,
 	                   CommConfig& out)
@@ -641,6 +806,8 @@ namespace Smash4Spectate
 			return (it != o.end() && it->second.is<bool>()) ? it->second.get<bool>() : def;
 		};
 
+		const fs::path commDir = commFilePath.has_parent_path() ? commFilePath.parent_path() : fs::path{};
+
 		out.mode = str("mode");
 		out.commandId = str("commandId");
 		out.streamOver = bl("streamOver", false);
@@ -651,13 +818,19 @@ namespace Smash4Spectate
 		if (auto it = o.find("game"); it != o.end() && it->second.is<double>() && std::isfinite(it->second.get<double>()) && it->second.get<double>() > 0.0)
 			out.explicitGame = static_cast<uint32_t>(it->second.get<double>());
 
+		auto pushValidatedQueuePath = [&](const std::string& raw, bool cut) {
+			fs::path safePath;
+			if (ValidateSpectateContainedPath(raw, commDir, safePath))
+				out.queue.push_back(CommQueueEntry{ safePath.string(), cut });
+		};
+
 		if (auto qit = o.find("queue"); qit != o.end() && qit->second.is<picojson::array>())
 		{
 			for (const auto& item : qit->second.get<picojson::array>())
 			{
 				if (item.is<std::string>() && !item.get<std::string>().empty())
 				{
-					out.queue.push_back(CommQueueEntry{ item.get<std::string>(), false });
+					pushValidatedQueuePath(item.get<std::string>(), false);
 				}
 				else if (item.is<picojson::object>())
 				{
@@ -665,11 +838,8 @@ namespace Smash4Spectate
 					auto pit = io.find("path");
 					if (pit != io.end() && pit->second.is<std::string>() && !pit->second.get<std::string>().empty())
 					{
-						CommQueueEntry qe{};
-						qe.path = pit->second.get<std::string>();
-						if (auto cit = io.find("cut"); cit != io.end() && cit->second.is<bool>())
-							qe.cut = cit->second.get<bool>();
-						out.queue.push_back(std::move(qe));
+						const bool cut = (io.find("cut") != io.end() && io.at("cut").is<bool>()) ? io.at("cut").get<bool>() : false;
+						pushValidatedQueuePath(pit->second.get<std::string>(), cut);
 					}
 				}
 			}
@@ -682,19 +852,27 @@ namespace Smash4Spectate
 			if (filePath.empty())
 				filePath = str("replay");
 			if (!filePath.empty())
-				out.queue.push_back(CommQueueEntry{ std::move(filePath), false });
+				pushValidatedQueuePath(filePath, false);
 		}
 
 		const std::string commStr = commFilePath.string();
-		out.chatPath = str("chatPath");
-		if (out.chatPath.empty() && !commStr.empty())
-			out.chatPath = commStr + ".chat.json";
-		out.spectatorsPath = str("spectatorsPath");
-		if (out.spectatorsPath.empty() && !commStr.empty())
-			out.spectatorsPath = commStr + ".spectators.json";
-		out.statusPath = str("statusPath");
-		if (out.statusPath.empty() && !commStr.empty())
-			out.statusPath = commStr + ".status.json";
+		auto resolveSidecarPath = [&](const char* key, const char* defaultSuffix) -> std::string {
+			const std::string explicitRaw = str(key);
+			if (!explicitRaw.empty())
+			{
+				fs::path safePath;
+				return ValidateSpectateContainedPath(explicitRaw, commDir, safePath) ? safePath.string() : std::string{};
+			}
+			if (!commStr.empty())
+			{
+				fs::path safePath;
+				return ValidateSpectateContainedPath(commStr + defaultSuffix, commDir, safePath) ? safePath.string() : std::string{};
+			}
+			return {};
+		};
+		out.chatPath = resolveSidecarPath("chatPath", ".chat.json");
+		out.spectatorsPath = resolveSidecarPath("spectatorsPath", ".spectators.json");
+		out.statusPath = resolveSidecarPath("statusPath", ".status.json");
 
 		return !out.queue.empty() || !out.commandId.empty() || out.streamOver;
 	}
@@ -882,6 +1060,38 @@ namespace Smash4Spectate
 		outSetup.startNetSession = false;
 		outSetup.matchSeed = s4ms.match_seed;
 
+		// Determine whether mod key-config substick/extended action IDs should be preserved
+		// (e.g. 4xM / custom mods) vs strictly clamped to Vanilla Smash 4 action IDs.
+		bool allowModKeyConfig = false;
+		picojson::value parsedMeta;
+		bool hasMetaObj = false;
+		if (!hdr.meta_json.empty() && ForGloryOnline::Hygiene::ValidateJsonNestingDepth(hdr.meta_json))
+		{
+			if (picojson::parse(parsedMeta, hdr.meta_json).empty() && parsedMeta.is<picojson::object>())
+			{
+				hasMetaObj = true;
+				const auto& mo = parsedMeta.get<picojson::object>();
+				if (auto it = mo.find("isMod"); it != mo.end() && it->second.is<bool>() && it->second.get<bool>())
+					allowModKeyConfig = true;
+				if (auto it = mo.find("modKey"); it != mo.end() && it->second.is<std::string>())
+				{
+					std::string mk = it->second.get<std::string>();
+					for (char& c : mk)
+						if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+					if (!mk.empty() && mk != "vanilla")
+						allowModKeyConfig = true;
+				}
+			}
+		}
+#if !defined(CEMU_SPECTATE_HEADLESS_TEST)
+		if (!allowModKeyConfig)
+		{
+			const std::string localMod = ForGloryOnline::CoreBackend::GetActiveModName();
+			if (!localMod.empty() && localMod != "vanilla")
+				allowModKeyConfig = true;
+		}
+#endif
+
 		for (const auto& mp : s4ms.players)
 		{
 			if (mp.slot >= 8u)
@@ -898,24 +1108,29 @@ namespace Smash4Spectate
 				dst.nametag = smash4_online::filter_synced_custom_nametag(
 					smash4_online::decode_nametag_utf16be(mp.nametag_utf16be, mp.name_len));
 			}
-			// Use canonical HPAD slot routing (9 + slot) for deterministic crossplay input playback.
-			dst.padSlot = static_cast<int8_t>(9 + mp.slot);
-			outGcMask |= static_cast<uint8_t>(1u << mp.slot);
+			// Honor true recorded pad_type matching Smash4MatchSetup.cpp (GC -> HPAD 9+slot,
+			// non-GC Pro/GamePad -> VPAD 0 for slot 0 or KPAD slot+1 for slots 1..7).
+			if (mp.pad_type == smash4_online::PadType::kGcc)
+			{
+				dst.padSlot = static_cast<int8_t>(9 + mp.slot);
+				outGcMask |= static_cast<uint8_t>(1u << mp.slot);
+			}
+			else
+			{
+				dst.padSlot = (mp.slot == 0u) ? 0 : static_cast<int8_t>(mp.slot + 1u);
+			}
 			if (mp.has_s4cp)
 			{
 				dst.hasKeyConfig = true;
 				dst.keyConfig = mp.key_config;
-				smash4_online::sanitize_key_config(dst.keyConfig, false);
+				smash4_online::sanitize_key_config(dst.keyConfig, allowModKeyConfig);
 			}
 		}
 
 		// Optional metadata enrichment (displayName, connectCode, nametag, miis[]) from S4SH meta_json.
-		if (!hdr.meta_json.empty() && ForGloryOnline::Hygiene::ValidateJsonNestingDepth(hdr.meta_json))
+		if (hasMetaObj)
 		{
-			picojson::value mv;
-			if (picojson::parse(mv, hdr.meta_json).empty() && mv.is<picojson::object>())
-			{
-				const auto& mo = mv.get<picojson::object>();
+			const auto& mo = parsedMeta.get<picojson::object>();
 				if (auto pit = mo.find("players"); pit != mo.end() && pit->second.is<picojson::array>())
 				{
 					for (const auto& pv : pit->second.get<picojson::array>())
@@ -999,7 +1214,6 @@ namespace Smash4Spectate
 						}
 					}
 				}
-			}
 		}
 
 		return true;
@@ -1054,7 +1268,13 @@ namespace Smash4Spectate
 		g_sp.hasActiveStep = false;
 		g_sp.activePortsMask = 0u;
 		g_sp.activeGcMask = 0u;
+		g_sp.denseSlotCount = 0u;
+		g_sp.activeRawPads.fill({});
 		g_sp.activeGcPads.fill(GameCube::PadStatus::Neutral());
+		g_sp.prevVpadHold.fill(0u);
+		g_sp.activeVpadHold.fill(0u);
+		g_sp.activeVpadTrig.fill(0u);
+		g_sp.activeVpadRelease.fill(0u);
 		g_sp.overlay = {};
 		g_sp.overlay.active = true;
 		g_sp.overlay.phase = UiPillPhase::kLoading;
@@ -1070,6 +1290,7 @@ namespace Smash4Spectate
 		g_sp.client.configure(jcfg);
 		g_sp.client.start();
 
+		g_shutdownRequestedAtomic.store(false, std::memory_order_release);
 		g_enabledAtomic.store(true, std::memory_order_release);
 		g_activeMatchPlaybackAtomic.store(false, std::memory_order_release);
 		g_muteAudioCatchupAtomic.store(false, std::memory_order_release);
@@ -1079,8 +1300,31 @@ namespace Smash4Spectate
 #endif
 	}
 
+	void CancelWaitsForShutdown() noexcept
+	{
+		g_shutdownRequestedAtomic.store(true, std::memory_order_release);
+		g_skipPresentCatchupAtomic.store(false, std::memory_order_release);
+		g_muteAudioCatchupAtomic.store(false, std::memory_order_release);
+		{
+			std::lock_guard lk(g_sp.mtx);
+			g_sp.exitRequested = true;
+			g_hostAudioMute.SetMuted(false);
+		}
+#if !defined(CEMU_SPECTATE_HEADLESS_TEST)
+		if (ActiveSettings::GetTimerShiftFactor() != 3)
+			ActiveSettings::SetTimerShiftFactor(3);
+#endif
+		g_sp.bufferWaitCv.notify_all();
+	}
+
+	void RegisterBufferingRepaintCallback(BufferingRepaintCallback cb) noexcept
+	{
+		g_bufferingRepaintCb.store(cb, std::memory_order_release);
+	}
+
 	void Shutdown()
 	{
+		g_shutdownRequestedAtomic.store(true, std::memory_order_release);
 		{
 			std::lock_guard lk(g_sp.mtx);
 			g_hostAudioMute.SetMuted(false);
@@ -1095,6 +1339,10 @@ namespace Smash4Spectate
 			g_muteAudioCatchupAtomic.store(false, std::memory_order_release);
 			g_skipPresentCatchupAtomic.store(false, std::memory_order_release);
 		}
+#if !defined(CEMU_SPECTATE_HEADLESS_TEST)
+		if (ActiveSettings::GetTimerShiftFactor() != 3)
+			ActiveSettings::SetTimerShiftFactor(3);
+#endif
 		g_sp.bufferWaitCv.notify_all();
 	}
 
@@ -1199,6 +1447,7 @@ namespace Smash4Spectate
 					g_sp.matchSimStarted = false;
 					g_sp.activePortsMask = g_sp.client.match_setup().active_player_mask;
 					g_sp.activeGcMask = launchGcMask;
+					ArmDenseSlotMapLocked(g_sp.client.match_setup());
 					g_sp.statusDirty = true;
 					needLaunch = true;
 				}
@@ -1209,14 +1458,15 @@ namespace Smash4Spectate
 			if (g_sp.matchSimStarted && !needDisengage && !needLaunch)
 			{
 				// Hold cleanly on initial buffer or underrun without advancing guest simulation frames
-				// until frames arrive, a new game queues, the stream ends, or Exit is requested.
+				// until frames arrive, a new game queues, the stream ends, Exit is clicked, or shutdown starts.
 				while (dec.hold_playback &&
 				       (dec.phase == smash4_online::SpectatePlaybackPhase::kBufferingInitial ||
 				        dec.phase == smash4_online::SpectatePlaybackPhase::kUnderrunBuffering) &&
 				       g_sp.enabled &&
 				       !needDisengage &&
 				       !g_sp.exitRequested &&
-				       !g_sp.closeTriggered)
+				       !g_sp.closeTriggered &&
+				       !g_shutdownRequestedAtomic.load(std::memory_order_acquire))
 				{
 					const bool hasNext = (g_sp.activeQueueIndex + 1u) < g_sp.comm.queue.size();
 					if (g_sp.comm.streamOver && !hasNext)
@@ -1225,10 +1475,14 @@ namespace Smash4Spectate
 					g_skipPresentCatchupAtomic.store(false, std::memory_order_release);
 					UpdateOverlaySnapshotLocked(dec);
 					WriteStatusJsonLocked(true);
+					if (const auto repaintCb = g_bufferingRepaintCb.load(std::memory_order_acquire))
+						repaintCb();
 					g_sp.bufferWaitCv.wait_for(lk, std::chrono::milliseconds(16), []() {
-						return !g_sp.enabled || g_sp.exitRequested || g_sp.closeTriggered;
+						return !g_sp.enabled || g_sp.exitRequested || g_sp.closeTriggered ||
+						       g_shutdownRequestedAtomic.load(std::memory_order_acquire);
 					});
-					if (!g_sp.enabled || g_sp.exitRequested || g_sp.closeTriggered)
+					if (!g_sp.enabled || g_sp.exitRequested || g_sp.closeTriggered ||
+					    g_shutdownRequestedAtomic.load(std::memory_order_acquire))
 						break;
 					bool dummyD = false;
 					(void)PollCommJsonLocked(true, dummyD);
@@ -1274,9 +1528,7 @@ namespace Smash4Spectate
 				smash4_online::ReplayCursorStep step{};
 				if (!dec.hold_playback && !needDisengage && g_sp.client.step_playback_frame(step))
 				{
-					g_sp.hasActiveStep = true;
-					for (size_t s = 0u; s < 8u; ++s)
-						g_sp.activeGcPads[s] = Smash4PadToGcStatus(step.slots[s].pad);
+					ApplyDecodedReplayStepLocked(step);
 				}
 			}
 
@@ -1326,9 +1578,52 @@ namespace Smash4Spectate
 		if (!IsActiveMatchPlayback() || globalPort >= 8u)
 			return false;
 		std::lock_guard lk(g_sp.mtx);
-		if (!g_sp.hasActiveStep || (g_sp.activePortsMask & static_cast<uint8_t>(1u << globalPort)) == 0u)
+		const uint8_t bit = static_cast<uint8_t>(1u << globalPort);
+		if (!g_sp.hasActiveStep || (g_sp.activePortsMask & bit) == 0u || (g_sp.activeGcMask & bit) == 0u)
 			return false;
 		outPad = g_sp.activeGcPads[globalPort];
+		return true;
+	}
+
+	bool TryGetActiveVpadInput(int channel,
+	                           uint32_t& hold, uint32_t& trig, uint32_t& release,
+	                           float& lx, float& ly, float& rx, float& ry) noexcept
+	{
+		if (!IsActiveMatchPlayback() || channel != 0)
+			return false;
+		std::lock_guard lk(g_sp.mtx);
+		if (!g_sp.hasActiveStep || (g_sp.activePortsMask & 1u) == 0u || (g_sp.activeGcMask & 1u) != 0u)
+			return false;
+		const auto& p = g_sp.activeRawPads[0];
+		hold = g_sp.activeVpadHold[0];
+		trig = g_sp.activeVpadTrig[0];
+		release = g_sp.activeVpadRelease[0];
+		lx = std::clamp(static_cast<float>(p.sx) / static_cast<float>(wiiunet::smash4::kStickMax), -1.0f, 1.0f);
+		ly = std::clamp(static_cast<float>(p.sy) / static_cast<float>(wiiunet::smash4::kStickMax), -1.0f, 1.0f);
+		rx = std::clamp(static_cast<float>(p.cx) / static_cast<float>(wiiunet::smash4::kSubstickMax), -1.0f, 1.0f);
+		ry = std::clamp(static_cast<float>(p.cy) / static_cast<float>(wiiunet::smash4::kSubstickMax), -1.0f, 1.0f);
+		return true;
+	}
+
+	bool TryGetActiveKpadCanonicalInput(int channel,
+	                                    uint32_t& hold, uint32_t& trig, uint32_t& release,
+	                                    float& lx, float& ly, float& rx, float& ry) noexcept
+	{
+		if (!IsActiveMatchPlayback() || channel < 0 || channel > 6)
+			return false;
+		const uint32_t slot = static_cast<uint32_t>(channel + 1);
+		std::lock_guard lk(g_sp.mtx);
+		const uint8_t bit = static_cast<uint8_t>(1u << slot);
+		if (!g_sp.hasActiveStep || (g_sp.activePortsMask & bit) == 0u || (g_sp.activeGcMask & bit) != 0u)
+			return false;
+		const auto& p = g_sp.activeRawPads[slot];
+		hold = g_sp.activeVpadHold[slot];
+		trig = g_sp.activeVpadTrig[slot];
+		release = g_sp.activeVpadRelease[slot];
+		lx = std::clamp(static_cast<float>(p.sx) / static_cast<float>(wiiunet::smash4::kStickMax), -1.0f, 1.0f);
+		ly = std::clamp(static_cast<float>(p.sy) / static_cast<float>(wiiunet::smash4::kStickMax), -1.0f, 1.0f);
+		rx = std::clamp(static_cast<float>(p.cx) / static_cast<float>(wiiunet::smash4::kSubstickMax), -1.0f, 1.0f);
+		ry = std::clamp(static_cast<float>(p.cy) / static_cast<float>(wiiunet::smash4::kSubstickMax), -1.0f, 1.0f);
 		return true;
 	}
 
@@ -1503,6 +1798,7 @@ namespace Smash4Spectate
 				g_sp.matchSimStarted = inMatch;
 				g_sp.activePortsMask = g_sp.client.match_setup().active_player_mask;
 				g_sp.activeGcMask = gcMask;
+				ArmDenseSlotMapLocked(g_sp.client.match_setup());
 				g_sp.statusDirty = true;
 				if (outRequestedLaunch)
 					*outRequestedLaunch = true;
@@ -1518,13 +1814,22 @@ namespace Smash4Spectate
 			smash4_online::ReplayCursorStep step{};
 			if (!dec.hold_playback && g_sp.client.step_playback_frame(step))
 			{
-				g_sp.hasActiveStep = true;
-				for (size_t s = 0u; s < 8u; ++s)
-					g_sp.activeGcPads[s] = Smash4PadToGcStatus(step.slots[s].pad);
+				ApplyDecodedReplayStepLocked(step);
 			}
 		}
 		UpdateOverlaySnapshotLocked(dec);
 		WriteStatusJsonLocked(true);
 		return true;
+	}
+
+	bool WaitWhileBufferingForTest(uint32_t maxWaitMs)
+	{
+		std::unique_lock lk(g_sp.mtx);
+		if (const auto repaintCb = g_bufferingRepaintCb.load(std::memory_order_acquire))
+			repaintCb();
+		return g_sp.bufferWaitCv.wait_for(lk, std::chrono::milliseconds(maxWaitMs), []() {
+			return !g_sp.enabled || g_sp.exitRequested || g_sp.closeTriggered ||
+			       g_shutdownRequestedAtomic.load(std::memory_order_acquire);
+		});
 	}
 } // namespace Smash4Spectate
