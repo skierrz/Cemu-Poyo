@@ -2039,7 +2039,8 @@ namespace ForGloryOnline
 		                               uint8_t activeTurnSide,
 		                               bool isBan,
 		                               bool isPick,
-		                               uint8_t count) const
+		                               uint8_t count,
+		                               bool isFinalPickOrStrike = false) const
 		{
 			if (!valid || activeTurnSide >= 2u)
 				return "Stage Select";
@@ -2048,11 +2049,13 @@ namespace ForGloryOnline
 			const char* verb = isPick ? "Pick stage" : (isBan ? "Ban" : "Strike");
 			if (role == Teams2v2Role::CaptainActiveTurn)
 			{
+				if (isFinalPickOrStrike)
+					return std::string(teamLabel) + " Captain: Pick or Strike";
 				if (isPick)
 					return std::string(teamLabel) + " Captain: Pick stage";
 				return std::string(teamLabel) + " Captain: " + verb + " " + std::to_string(count);
 			}
-			if (isPick)
+			if (isPick || isFinalPickOrStrike)
 				return std::string("Waiting for ") + teamLabel + " Captain to pick";
 			return std::string("Waiting for ") + teamLabel + " Captain to " +
 			       (isBan ? "ban " : "strike ") + std::to_string(count);

@@ -17522,6 +17522,199 @@ namespace
 
 		std::printf("  [PASS] Suite 75: 0.3.27 Bug #343 Boot-to-Online Pad Seeding & Post-RestoreBaseSnapshot Cursor Reconcile\n");
 	}
+
+	void TestV0328Game1FinalStagePickOrStrike()
+	{
+		using namespace smash4_online::stage_strike;
+		ForGloryOnline::CoreBackend::SetActive(true);
+
+		// 1. 1v1 Vanilla (5 starters, 1-2-1): final 2-stage turn A (pick) AND X (strike)
+		//    converge 100% identically across RankedStageStrikeState + CoreBackend StageSetupAct/Sync!
+		{
+			const std::vector<uint16_t> starters = { 1u, 2u, 30u, 29u, 20u };
+			const std::vector<uint16_t> allStages = { 1u, 2u, 30u, 29u, 20u, 48u, 43u, 31u, 49u };
+			const uint64_t seed = 0x328F1A1000000001ull;
+			const uint8_t p1 = deterministic_first_striker_side(seed);
+			const uint8_t p2 = static_cast<uint8_t>(1u - p1);
+
+			// Path A: A-button Pick on Smashville (30) when {FD(2), SV(30)} remain.
+			{
+				RankedStageStrikeState localSt{}, peerSt{};
+				BFG_CHECK(localSt.begin_set(RankedStageRulesetConfig::default_smash4_competitive(), seed, p1, 1000ull, false));
+				BFG_CHECK(peerSt.begin_set(RankedStageRulesetConfig::default_smash4_competitive(), seed, p2, 1000ull, false));
+
+				// CoreBackend StageSetupBeginCustom starts on port 0; align localPort with first striker.
+				ForGloryOnline::CoreBackend::StageSetupBeginCustom(
+					static_cast<int>(p1), 3u, starters, allStages, { 1u, 2u, 1u }, 1u, true, false, false, false, false);
+				// Note: CoreBackend's first actor is port 0; map CoreBackend actor 0 -> p1, 1 -> p2.
+				auto toCorePort = [&](uint8_t side) -> int { return (side == p1) ? 0 : 1; };
+
+				// Non-final turns (5, 4, 3 left): submit_pick MUST be rejected!
+				BFG_CHECK(!localSt.is_final_game1_choice());
+				BFG_CHECK(localSt.submit_pick(p1, 1u, false, 1050ull) == StrikeRejectReason::kWrongPhase);
+				BFG_CHECK(localSt.submit_strike(p1, 1u, 1100ull) == StrikeRejectReason::kOk);
+				BFG_CHECK(peerSt.submit_strike(p1, 1u, 1100ull) == StrikeRejectReason::kOk);
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(1u));
+
+				BFG_CHECK(!localSt.is_final_game1_choice());
+				BFG_CHECK(localSt.submit_pick(p2, 20u, false, 1150ull) == StrikeRejectReason::kWrongPhase);
+				BFG_CHECK(localSt.submit_strike(p2, 20u, 1200ull) == StrikeRejectReason::kOk);
+				BFG_CHECK(peerSt.submit_strike(p2, 20u, 1200ull) == StrikeRejectReason::kOk);
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(toCorePort(p2), 20u));
+
+				BFG_CHECK(!localSt.is_final_game1_choice());
+				BFG_CHECK(localSt.submit_pick(p2, 29u, false, 1250ull) == StrikeRejectReason::kWrongPhase);
+				BFG_CHECK(localSt.submit_strike(p2, 29u, 1300ull) == StrikeRejectReason::kOk);
+				BFG_CHECK(peerSt.submit_strike(p2, 29u, 1300ull) == StrikeRejectReason::kOk);
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(toCorePort(p2), 29u));
+
+				// Final 2-stage turn ({FD=2, SV=30}): P1 presses A to pick Smashville (30)!
+				BFG_CHECK(localSt.is_final_game1_choice() && peerSt.is_final_game1_choice());
+				BFG_CHECK(localSt.snapshot(1350ull).action_prompt_text == "(A) Pick | (X) Strike");
+				BFG_CHECK(localSt.submit_pick(p1, 30u, false, 1400ull) == StrikeRejectReason::kOk);
+				BFG_CHECK(localSt.decided_stage_id() == 30u);
+				BFG_CHECK(localSt.last_acted_stage_id() == 2u); // Canonical wire strike = FD(2)
+
+				// CoreBackend on local peer commits canonical wire strike FD(2) -> decides SV(30)!
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(static_cast<uint8_t>(localSt.last_acted_stage_id())));
+				const auto localCoreView = ForGloryOnline::CoreBackend::StageSetupCurrent();
+				BFG_CHECK(localCoreView.decidedStage == 30u);
+				ForGloryOnline::CoreBackend::StageSetupEnd();
+
+				// Remote peer CoreBackend + RankedStageStrikeState replay canonical wire strike FD(2) -> decides SV(30)!
+				ForGloryOnline::CoreBackend::StageSetupBeginCustom(
+					1, 3u, starters, allStages, { 1u, 2u, 1u }, 1u, true, false, false, false, false);
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(0, 1u));
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(20u));
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(29u));
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(0, static_cast<uint8_t>(localSt.last_acted_stage_id())));
+				BFG_CHECK(peerSt.submit_strike(p1, localSt.last_acted_stage_id(), 1400ull, localSt.last_acted_is_omega()) ==
+				          StrikeRejectReason::kOk);
+				const auto peerCoreView = ForGloryOnline::CoreBackend::StageSetupCurrent();
+				BFG_CHECK(peerCoreView.decidedStage == 30u);
+				BFG_CHECK(peerSt.decided_stage_id() == 30u);
+				BFG_CHECK(peerSt.snapshot(1400ull).struck_mask == localSt.snapshot(1400ull).struck_mask);
+				ForGloryOnline::CoreBackend::StageSetupEnd();
+			}
+
+			// Path B: X-button Strike on Smashville (30) when {FD(2), SV(30)} remain -> decides FD(2)!
+			{
+				RankedStageStrikeState localSt{}, peerSt{};
+				BFG_CHECK(localSt.begin_set(RankedStageRulesetConfig::default_smash4_competitive(), seed, p1, 1000ull, false));
+				BFG_CHECK(peerSt.begin_set(RankedStageRulesetConfig::default_smash4_competitive(), seed, p2, 1000ull, false));
+				ForGloryOnline::CoreBackend::StageSetupBeginCustom(
+					0, 3u, starters, allStages, { 1u, 2u, 1u }, 1u, true, false, false, false, false);
+				BFG_CHECK(localSt.submit_strike(p1, 1u, 1100ull) == StrikeRejectReason::kOk);
+				BFG_CHECK(peerSt.submit_strike(p1, 1u, 1100ull) == StrikeRejectReason::kOk);
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(1u));
+				BFG_CHECK(localSt.submit_strike(p2, 20u, 1200ull) == StrikeRejectReason::kOk);
+				BFG_CHECK(peerSt.submit_strike(p2, 20u, 1200ull) == StrikeRejectReason::kOk);
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(1, 20u));
+				BFG_CHECK(localSt.submit_strike(p2, 29u, 1300ull) == StrikeRejectReason::kOk);
+				BFG_CHECK(peerSt.submit_strike(p2, 29u, 1300ull) == StrikeRejectReason::kOk);
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(1, 29u));
+
+				BFG_CHECK(localSt.submit_strike(p1, 30u, 1400ull) == StrikeRejectReason::kOk);
+				BFG_CHECK(peerSt.submit_strike(p1, 30u, 1400ull) == StrikeRejectReason::kOk);
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(30u));
+				BFG_CHECK(localSt.decided_stage_id() == 2u && peerSt.decided_stage_id() == 2u);
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupCurrent().decidedStage == 2u);
+				ForGloryOnline::CoreBackend::StageSetupEnd();
+			}
+		}
+
+		// 2. 4xM 1.8.2 (5 starters, 1-2-1) + Room custom 3-starter {1,1} and 7-starter {1,2,2,1} pools!
+		{
+			// 4xM 1.8.2:
+			const std::vector<uint16_t> s4xm = { 1u, 19u, 22u, 30u, 29u };
+			const std::vector<uint16_t> a4xm = { 1u, 19u, 22u, 30u, 29u, 3u, 41u, 10u, 21u, 54u };
+			const uint64_t seed = 0x328F1A1000000002ull;
+			const uint8_t p1 = deterministic_first_striker_side(seed);
+			const uint8_t p2 = static_cast<uint8_t>(1u - p1);
+			RankedStageStrikeState st4xm{};
+			BFG_CHECK(st4xm.begin_set(RankedStageRulesetConfig::default_4xm_182_competitive(), seed, p1, 1000ull, false));
+			ForGloryOnline::CoreBackend::StageSetupBeginCustom(
+				0, 3u, s4xm, a4xm, { 1u, 2u, 1u }, 3u, true, false, false, false, false);
+			BFG_CHECK(st4xm.submit_strike(p1, 19u, 1100ull) == StrikeRejectReason::kOk);
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(19u));
+			BFG_CHECK(st4xm.submit_strike(p2, 22u, 1200ull) == StrikeRejectReason::kOk);
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(1, 22u));
+			BFG_CHECK(st4xm.submit_strike(p2, 29u, 1300ull) == StrikeRejectReason::kOk);
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(1, 29u));
+			BFG_CHECK(st4xm.is_final_game1_choice());
+			BFG_CHECK(st4xm.submit_pick(p1, 30u, false, 1400ull) == StrikeRejectReason::kOk);
+			BFG_CHECK(st4xm.decided_stage_id() == 30u && st4xm.last_acted_stage_id() == 1u);
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(static_cast<uint8_t>(st4xm.last_acted_stage_id())));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupCurrent().decidedStage == 30u);
+			ForGloryOnline::CoreBackend::StageSetupEnd();
+
+			// Room stageChoice==2 with 3-starter {1, 1}:
+			const std::vector<uint16_t> s3 = { 1u, 2u, 30u };
+			ForGloryOnline::CoreBackend::StageSetupBeginCustom(
+				1, 3u, s3, s3, { 1u, 1u }, 1u, true, false, false, false, false);
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(0, 1u));
+			// Remaining: {2, 30}; local port 1 picks 30 by committing wire strike 2!
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(2u));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupCurrent().decidedStage == 30u);
+			ForGloryOnline::CoreBackend::StageSetupEnd();
+		}
+
+		// 3. 2v2 Teams captain-only enforcement, FormatStatusPrompt, and S4T2 wire sync parity!
+		{
+			std::array<ForGloryOnline::Teams2v2SeatInput, 4> seats{};
+			seats[0] = { true, 0u }; // Team Red captain
+			seats[1] = { true, 1u }; // Team Blue captain
+			seats[2] = { true, 0u }; // Team Red teammate
+			seats[3] = { true, 1u }; // Team Blue teammate
+			const auto plan = ForGloryOnline::ResolveTeams2v2StageStrikePlan(seats);
+			BFG_CHECK(plan.valid && plan.captainSlot[0] == 0u && plan.captainSlot[1] == 1u);
+
+			// Verify 2v2 status prompts on final 2-stage turn (captain vs teammate/opponents).
+			BFG_CHECK(plan.FormatStatusPrompt(0, 0u, false, false, 1u, true) == "Team Red Captain: Pick or Strike");
+			BFG_CHECK(plan.FormatStatusPrompt(2, 0u, false, false, 1u, true) == "Waiting for Team Red Captain to pick");
+			BFG_CHECK(plan.FormatStatusPrompt(1, 0u, false, false, 1u, true) == "Waiting for Team Red Captain to pick");
+
+			// End-to-end 2v2 S4T2 wire convergence when captain picks SV(30) on final 2 stages {FD(2), SV(30)}.
+			const std::vector<uint16_t> starters = { 1u, 2u, 30u, 29u, 20u };
+			ForGloryOnline::CoreBackend::StageSetupBeginCustom(
+				1, 3u, starters, starters, { 1u, 2u, 1u }, 1u, true, false, false, false, true);
+			ForGloryOnline::CoreBackend::StageSetupConfigureTeams2v2(plan);
+
+			// Team Red captain (slot 0) strikes 1; Team Blue captain (slot 1) strikes 20, 29.
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(0, 1u));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(20u));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(29u));
+
+			// Team Red captain picks SV(30) -> wire S4T2 carries canonical struck FD(2), isPick=false, isDecision=true!
+			ForGloryOnline::Teams2v2StageSyncPacket pkt{};
+			pkt.version = 1u;
+			pkt.flags = ForGloryOnline::kTeams2v2SyncFlagIs2v2 | ForGloryOnline::kTeams2v2SyncFlagIsDecision;
+			pkt.gameNumber = 1u;
+			pkt.stepIndex = 2u;
+			pkt.actorSlot = 0u;
+			pkt.actorSide = 0u;
+			pkt.stageId = 2u; // Struck FD -> decides SV(30)
+			pkt.captainSlots = plan.captainSlot;
+			pkt.teamMasks = { plan.TeamMaskForSide(0u), plan.TeamMaskForSide(1u) };
+			pkt.actionSequence = 4u;
+
+			std::array<uint8_t, ForGloryOnline::kTeams2v2StageSyncPacketBytes> wire{};
+			BFG_CHECK(ForGloryOnline::EncodeTeams2v2StageSyncPacket(pkt, wire));
+			ForGloryOnline::Teams2v2StageSyncPacket dec{};
+			BFG_CHECK(ForGloryOnline::DecodeTeams2v2StageSyncPacket(wire.data(), wire.size(), dec));
+			// Non-captain spoof (slot 2) MUST be rejected!
+			auto spoof = dec;
+			spoof.actorSlot = 2u;
+			BFG_CHECK(!ForGloryOnline::CoreBackend::StageSetupApplySyncPacket(spoof));
+			// Captain packet applies cleanly and converges on SV(30)!
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupApplySyncPacket(dec));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupCurrent().decidedStage == 30u);
+			ForGloryOnline::CoreBackend::StageSetupEnd();
+		}
+
+		ForGloryOnline::CoreBackend::SetActive(false);
+		std::printf("  [PASS] Suite 76: 0.3.28 Game 1 Final-Stage Pick (A) or Strike (X) Parity\n");
+	}
 } // namespace
 
 int main()
@@ -17750,10 +17943,13 @@ int main()
 		std::printf("[74/75] TestV0327CrossFeatureCompositionSuite...\n");
 		std::fflush(stdout);
 		TestV0327CrossFeatureCompositionSuite();
-		std::printf("[75/75] TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile...\n");
+		std::printf("[75/76] TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile...\n");
 		std::fflush(stdout);
 		TestV0327Bug343BootToOnlineAndBaseSnapshotCursorReconcile();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 75 SUITES PASSED\n");
+		std::printf("[76/76] TestV0328Game1FinalStagePickOrStrike...\n");
+		std::fflush(stdout);
+		TestV0328Game1FinalStagePickOrStrike();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 76 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)
