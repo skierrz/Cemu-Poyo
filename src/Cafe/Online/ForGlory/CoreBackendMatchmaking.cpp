@@ -3368,11 +3368,14 @@ namespace ForGloryOnline::CoreBackend
 	void Shutdown()
 	{
 		Detail::ClosePersistentPreMatchRelay(/*sendDisconnectBurst=*/false);
-		// BrawlOnline LeaveUnfinishedSet parity: report an unfinished Ranked set on window close
-		// BEFORE StopHttpWorker() so the bounded flush (<= 2s) settles immediately on the server.
+		// BrawlOnline LeaveUnfinishedSet parity: report an unfinished Ranked set AND stop any
+		// active/between-games live spectate stream BEFORE StopHttpWorker() so both short-timeout
+		// (<= 2s) POSTs flush cleanly on window close without respawning g_httpWorker afterwards.
 		{
 			std::lock_guard lk(Detail::g_mtx);
 			(void)Detail::EnqueueRankedWindowCloseLeaveIfActiveLocked();
+			Detail::StopSpectateUploaderLocked(
+				Detail::g_replayFramesRecorded, /*completed=*/false, /*sendStop=*/true, /*forShutdown=*/true);
 		}
 		ForGloryOnline::GlobalChatClient().Shutdown();
 		Detail::StopHttpWorker();

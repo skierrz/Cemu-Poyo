@@ -105,8 +105,13 @@ namespace ForGloryOnline::CoreBackend::Detail
 	void SpectateRecordLegacy4pFrameLocked(uint32_t frame,
 	                                       const std::array<wiiunet::smash4::Smash4Pad, 4>& pads,
 	                                       uint32_t checksum);
-	void StopSpectateUploaderLocked(uint32_t finalFrame, bool completed, bool sendStop = false);
+	void StopSpectateUploaderLocked(uint32_t finalFrame,
+	                                bool completed,
+	                                bool sendStop = false,
+	                                bool forShutdown = false);
 	void ResetSpectateStateLocked();
 	bool IsSpectateUploaderActiveLocked() noexcept;
 	uint32_t GetSpectateChunksEmittedLocked() noexcept;
+	uint32_t GetLastSpectateStopTimeoutMsForTest() noexcept;
+	void ResetLastSpectateStopTimeoutMsForTest() noexcept;
 } // namespace ForGloryOnline::CoreBackend::Detail

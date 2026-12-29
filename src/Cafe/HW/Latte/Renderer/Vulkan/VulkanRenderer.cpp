@@ -2897,9 +2897,37 @@ void VulkanRenderer::Initialize()
 
 void VulkanRenderer::Shutdown()
 {
-	ShutdownDecoupledPresent();
-	SubmitCommandBuffer();
-	WaitDeviceIdle();
+	try
+	{
+		ShutdownDecoupledPresent();
+	}
+	catch (const std::exception& ex)
+	{
+		cemuLog_log(LogType::Force, "VulkanRenderer::Shutdown: ignoring ShutdownDecoupledPresent error during shutdown: {}", ex.what());
+	}
+	catch (...)
+	{
+		cemuLog_log(LogType::Force, "VulkanRenderer::Shutdown: ignoring unknown ShutdownDecoupledPresent error during shutdown");
+	}
+
+	if (m_logicalDevice != VK_NULL_HANDLE)
+	{
+		try
+		{
+			SubmitCommandBuffer();
+			WaitDeviceIdle();
+		}
+		catch (const std::exception& ex)
+		{
+			cemuLog_log(LogType::Force, "VulkanRenderer::Shutdown: ignoring Vulkan submit/wait error during shutdown: {}", ex.what());
+			WaitDeviceIdle();
+		}
+		catch (...)
+		{
+			cemuLog_log(LogType::Force, "VulkanRenderer::Shutdown: ignoring unknown Vulkan submit/wait error during shutdown");
+			WaitDeviceIdle();
+		}
+	}
 	// stop compilation threads
 	RendererShaderVk::Shutdown();
 	PipelineCompiler::CompileThreadPool_Stop();

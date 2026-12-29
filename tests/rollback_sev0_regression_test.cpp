@@ -926,22 +926,65 @@ namespace
 		SEV0_CHECK(chunksSeen == 1u); // Blocked by 1-in-flight unacked cap!
 		REACHED("spectate_single_inflight_enforced");
 
-		// Ack bytes + inject LEDBAT queuing delay spike (> 25ms above base RTT) -> pauses for LEDBAT!
+		// Ack bytes + establish steady baseline past warmup_ms, then inject HTTPS RTT spike (20ms -> 250ms):
+		// LEDBAT MUST smoothly back off effective_rate_bps WITHOUT entering sticky paused_for_congestion!
 		up.ack_bytes(65536u);
 		smash4_online::SpectateLinkTelemetry tel{};
 		tel.ingest_rtt_ms = 20.0f;
 		up.update_telemetry(tel);
 		up.pump_once(baseUs + 3'000'000ull);
-		tel.ingest_rtt_ms = 80.0f; // +60ms queuing delay > 25ms target!
+		up.pump_once(baseUs + 12'000'000ull);
+		const uint32_t steadyBeforeSpike = up.stats().effective_rate_bps;
+		SEV0_CHECK(!up.stats().paused_for_congestion);
+		SEV0_CHECK(steadyBeforeSpike == ucfg.steady_rate_bps);
+
+		tel.ingest_rtt_ms = 250.0f; // +230ms queuing delay (> 100ms LEDBAT target)
 		up.update_telemetry(tel);
-		up.pump_once(baseUs + 4'000'000ull);
-		const auto st = up.stats();
-		SEV0_CHECK(st.paused_for_congestion);
-		SEV0_CHECK(st.last_pause_reason == smash4_online::SpectatePauseReason::kLedbatDelay);
-		REACHED("spectate_ledbat_pause_verified");
-		up.stop(nullptr, baseUs + 5'000'000ull);
-		std::printf("[OK] TestMidMatchQosUnmarkAndSpectateLedbat (chunks=%u, ledbatPauses=%llu)\n",
-			chunksSeen, static_cast<unsigned long long>(st.pause_count));
+		for (uint64_t step = 0ull; step < 8ull; ++step)
+			up.pump_once(baseUs + 12'100'000ull + step * 50'000ull);
+		const auto stLedbat = up.stats();
+		SEV0_CHECK(!stLedbat.paused_for_congestion);
+		SEV0_CHECK(stLedbat.pause_count == 0u);
+		SEV0_CHECK(stLedbat.ledbat_backoffs > 0u);
+		SEV0_CHECK(stLedbat.effective_rate_bps < steadyBeforeSpike);
+		SEV0_CHECK(stLedbat.effective_rate_bps >= ucfg.min_ledbat_rate_bps);
+		REACHED("spectate_ledbat_smooth_backoff_verified");
+
+		// Real gameplay impact (kRollback and kLoss) MUST still pause upload immediately!
+		tel.ingest_rtt_ms = 20.0f;
+		tel.recent_rollback_depth = 5u;
+		up.update_telemetry(tel);
+		up.pump_once(baseUs + 13'000'000ull);
+		const auto stRb = up.stats();
+		SEV0_CHECK(stRb.paused_for_congestion);
+		SEV0_CHECK(stRb.last_pause_reason == smash4_online::SpectatePauseReason::kRollback);
+
+		smash4_online::SpectateUploader upLoss;
+		smash4_online::SpectateUploaderCallbacks lossCbs{};
+		lossCbs.on_chunk = [&](smash4_online::SpectateChunkKind, uint32_t, const std::vector<uint8_t>& b) -> bool {
+			upLoss.ack_bytes(b.size());
+			return true;
+		};
+		SEV0_CHECK(upLoss.start(ucfg, hdr, std::move(lossCbs), baseUs));
+		smash4_online::SpectateLinkTelemetry lossTel{};
+		lossTel.ingest_rtt_ms = 20.0f;
+		lossTel.packet_loss_pct = 5.0f;
+		upLoss.update_telemetry(lossTel);
+		upLoss.pump_once(baseUs + 1'000'000ull);
+		const auto stLoss = upLoss.stats();
+		SEV0_CHECK(stLoss.paused_for_congestion);
+		SEV0_CHECK(stLoss.last_pause_reason == smash4_online::SpectatePauseReason::kLoss);
+		upLoss.stop(nullptr, baseUs + 2'000'000ull);
+		REACHED("spectate_gameplay_pause_verified");
+
+		up.stop(nullptr, baseUs + 8'000'000ull);
+		std::printf("[OK] TestMidMatchQosUnmarkAndSpectateLedbat (chunks=%u, ledbatBackoffs=%llu, rate=%u->%u, rbPauses=%llu, lossPauses=%llu)\n",
+			chunksSeen,
+			static_cast<unsigned long long>(stLedbat.ledbat_backoffs),
+			steadyBeforeSpike,
+			stLedbat.effective_rate_bps,
+			static_cast<unsigned long long>(stRb.pause_count),
+			static_cast<unsigned long long>(stLoss.pause_count));
 	}
 
 	// =========================================================================
@@ -2594,7 +2637,8 @@ int main()
 		"qos_midmatch_500ms_unmark",
 		"dscp_clear_socket_verified",
 		"spectate_single_inflight_enforced",
-		"spectate_ledbat_pause_verified",
+		"spectate_ledbat_smooth_backoff_verified",
+		"spectate_gameplay_pause_verified",
 		"mm_dns_fast_paths",
 		"mm_dns_nonblocking_backoff",
 		"g89_chat_disabled_under_g_mtx_no_deadlock",

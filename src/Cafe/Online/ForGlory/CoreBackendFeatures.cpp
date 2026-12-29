@@ -109,7 +109,9 @@ namespace ForGloryOnline::CoreBackend
 			std::mutex g_httpMtx;
 			std::condition_variable g_httpCv;
 			std::deque<PendingHttpJob> g_httpQueue;
+			uint64_t g_httpQueueEvictedCount = 0ull;
 			bool g_httpStop = false;
+			bool g_httpDrainingStop = false;
 			std::atomic<bool> g_httpStoppingFast{ false };
 			std::thread g_httpWorker;
 #if defined(_WIN32)
@@ -566,6 +568,8 @@ namespace ForGloryOnline::CoreBackend
 		                             uint32_t timeoutMs)
 		{
 			std::lock_guard lk(g_httpMtx);
+			if (g_httpDrainingStop)
+				return;
 			if (g_httpStop)
 			{
 				if (g_httpWorker.joinable())
@@ -574,7 +578,10 @@ namespace ForGloryOnline::CoreBackend
 				g_httpStoppingFast.store(false, std::memory_order_release);
 			}
 			if (g_httpQueue.size() >= 32u)
+			{
 				g_httpQueue.pop_front();
+				++g_httpQueueEvictedCount;
+			}
 			g_httpQueue.push_back(PendingHttpJob{
 				std::move(method), std::move(url), std::move(bodyJson), std::move(headers), std::move(cb), {}, timeoutMs
 			});
@@ -591,6 +598,8 @@ namespace ForGloryOnline::CoreBackend
 		                               uint32_t timeoutMs = 4000u)
 		{
 			std::lock_guard lk(g_httpMtx);
+			if (g_httpDrainingStop)
+				return;
 			if (g_httpStop)
 			{
 				if (g_httpWorker.joinable())
@@ -599,7 +608,10 @@ namespace ForGloryOnline::CoreBackend
 				g_httpStoppingFast.store(false, std::memory_order_release);
 			}
 			if (g_httpQueue.size() >= 32u)
+			{
 				g_httpQueue.pop_front();
+				++g_httpQueueEvictedCount;
+			}
 			g_httpQueue.push_back(PendingHttpJob{
 				std::move(method), std::move(url), std::move(bodyJson), std::move(headers), {}, std::move(cbEx), timeoutMs
 			});
@@ -615,13 +627,14 @@ namespace ForGloryOnline::CoreBackend
 			{
 				std::lock_guard lk(g_httpMtx);
 				g_httpStop = true;
-				// Retain up to 2 short-timeout POST jobs (e.g. match-end telemetry / ranked report-leave)
-				// capped at 2000 ms so closing Cemu right after or mid-Ranked set flushes cleanly,
-				// while discarding any queued background GETs immediately.
+				g_httpDrainingStop = true;
+				// Retain up to 3 short-timeout POST jobs (e.g. match-end telemetry, ranked
+				// report-leave, and spectate /stop) capped at 2000 ms so closing Cemu flushes
+				// cleanly without discarding shutdown control signals, while dropping background GETs.
 				std::deque<PendingHttpJob> flushPosts;
 				for (auto& j : g_httpQueue)
 				{
-					if (j.method == "POST" && j.timeoutMs <= 2500u && flushPosts.size() < 2u)
+					if (j.method == "POST" && j.timeoutMs <= 2500u && flushPosts.size() < 3u)
 					{
 						j.timeoutMs = std::min<uint32_t>(j.timeoutMs, 2000u);
 						flushPosts.push_back(std::move(j));
@@ -661,7 +674,32 @@ namespace ForGloryOnline::CoreBackend
 				toJoin.join();
 			std::lock_guard lk(g_httpMtx);
 			g_httpStop = false;
+			g_httpDrainingStop = false;
 			g_httpStoppingFast.store(false, std::memory_order_release);
+		}
+
+		bool IsHttpWorkerJoinableForTest() noexcept
+		{
+			std::lock_guard lk(g_httpMtx);
+			return g_httpWorker.joinable();
+		}
+
+		size_t GetHttpQueueSizeForTest() noexcept
+		{
+			std::lock_guard lk(g_httpMtx);
+			return g_httpQueue.size();
+		}
+
+		uint64_t GetHttpQueueEvictedCountForTest() noexcept
+		{
+			std::lock_guard lk(g_httpMtx);
+			return g_httpQueueEvictedCount;
+		}
+
+		void ResetHttpQueueEvictedCountForTest() noexcept
+		{
+			std::lock_guard lk(g_httpMtx);
+			g_httpQueueEvictedCount = 0ull;
 		}
 
 		smash4_online::OfficialModeRulesetEntry GetOfficialModeRulesetLocked(

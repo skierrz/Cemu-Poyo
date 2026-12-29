@@ -30,12 +30,25 @@
 
 #include <picojson.h>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -1824,17 +1837,492 @@ namespace
 
 		fs::remove_all(tmpDir, ec);
 	}
+
+	// P1 #3: postGameDrain MUST pump queued chunks asynchronously (<= 1-2 in flight)
+	// instead of flooding the 32-item g_httpQueue synchronously, preserving 0 evictions,
+	// unrelated non-spectate POSTs, and 100% FIFO delivery of all 50+ chunks + S4SE!
+	void TestP1PostGameDrainAsyncFifo50ChunksNoOverflow()
+	{
+#if defined(_WIN32)
+		std::cout << "[Test] P1 #3: Async postGameDrain (50+ chunks) never overflows 32-item g_httpQueue and preserves FIFO + non-spectate POSTs\n";
+		SOCKET ls = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		CHECK(ls != INVALID_SOCKET);
+		if (ls == INVALID_SOCKET)
+			return;
+		int reuse = 1;
+		::setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+		sockaddr_in addr{};
+		addr.sin_family = AF_INET;
+		addr.sin_port = htons(0);
+		::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+		CHECK(::bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+		CHECK(::listen(ls, 16) == 0);
+		sockaddr_in bound{};
+		int blen = sizeof(bound);
+		CHECK(::getsockname(ls, reinterpret_cast<sockaddr*>(&bound), &blen) == 0);
+		const uint16_t port = ntohs(bound.sin_port);
+
+		std::mutex srvMtx;
+		std::condition_variable srvCv;
+		bool releaseFirstChunk = false;
+		bool firstChunkHeld = false;
+		bool sawOffer = false;
+		bool sawRankedReport = false;
+		std::vector<std::string> chunkBodies;
+		std::atomic<bool> stopSrv{ false };
+
+		auto readHttpReq = [](SOCKET conn) -> std::string {
+			DWORD rto = 1500;
+			::setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
+			std::string raw;
+			char buf[4096]{};
+			size_t headerEnd = std::string::npos;
+			size_t contentLen = 0u;
+			for (;;)
+			{
+				const int n = ::recv(conn, buf, sizeof(buf), 0);
+				if (n <= 0)
+					break;
+				raw.append(buf, static_cast<size_t>(n));
+				if (headerEnd == std::string::npos)
+				{
+					headerEnd = raw.find("\r\n\r\n");
+					if (headerEnd != std::string::npos)
+					{
+						const std::string hdrs = raw.substr(0u, headerEnd);
+						size_t p = hdrs.find("Content-Length:");
+						if (p == std::string::npos)
+							p = hdrs.find("content-length:");
+						if (p != std::string::npos)
+						{
+							const size_t vStart = hdrs.find_first_not_of(" \t", p + 15u);
+							if (vStart != std::string::npos)
+								contentLen = static_cast<size_t>(std::strtoull(hdrs.c_str() + vStart, nullptr, 10));
+						}
+					}
+				}
+				if (headerEnd != std::string::npos && raw.size() >= headerEnd + 4u + contentLen)
+					break;
+			}
+			return raw;
+		};
+
+		std::thread srv([&] {
+			while (!stopSrv.load(std::memory_order_acquire))
+			{
+				fd_set rfds;
+				FD_ZERO(&rfds);
+				FD_SET(ls, &rfds);
+				timeval tv{ 0, 15'000 };
+				if (::select(static_cast<int>(ls) + 1, &rfds, nullptr, nullptr, &tv) > 0)
+				{
+					SOCKET conn = ::accept(ls, nullptr, nullptr);
+					if (conn != INVALID_SOCKET)
+					{
+						const std::string req = readHttpReq(conn);
+						const size_t bodyPos = req.find("\r\n\r\n");
+						const std::string body = (bodyPos != std::string::npos) ? req.substr(bodyPos + 4u) : std::string{};
+						std::string replyBody = R"({"ok":true})";
+						if (req.find("/v1/live/offer") != std::string::npos)
+						{
+							replyBody = R"({"role":"primary","fromFrame":0,"rateBps":24576})";
+							{
+								std::lock_guard lk(srvMtx);
+								sawOffer = true;
+							}
+							srvCv.notify_all();
+						}
+						else if (req.find("/v1/ranked/report-game") != std::string::npos)
+						{
+							{
+								std::lock_guard lk(srvMtx);
+								sawRankedReport = true;
+							}
+							srvCv.notify_all();
+						}
+						else if (req.find("/chunk") != std::string::npos)
+						{
+							replyBody = R"({"accepted":true})";
+							std::unique_lock lk(srvMtx);
+							chunkBodies.push_back(body);
+							if (!firstChunkHeld)
+							{
+								firstChunkHeld = true;
+								srvCv.notify_all();
+								srvCv.wait_for(lk, std::chrono::seconds(5), [&] {
+									return releaseFirstChunk || stopSrv.load(std::memory_order_acquire);
+								});
+							}
+							else
+							{
+								srvCv.notify_all();
+							}
+						}
+						const std::string resp =
+							"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+							std::to_string(replyBody.size()) + "\r\nConnection: close\r\n\r\n" + replyBody;
+						(void)::send(conn, resp.c_str(), static_cast<int>(resp.size()), 0);
+						::closesocket(conn);
+					}
+				}
+			}
+			::closesocket(ls);
+		});
+
+		const fs::path tmpDir = fs::temp_directory_path() / "cemu_spectate_drain50_test";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+		const std::string baseUrl = "http://127.0.0.1:" + std::to_string(port);
+		WriteAllText(tmpDir / "user.json",
+			std::string(R"({"uid":"u-drain50","playKey":"pk-drain50","connectCode":"DRN#050","displayName":"Drain50","accountsUrl":")") +
+			baseUrl + R"("})");
+
+		_putenv_s("FORGLORY_DISABLE_CHAT", "1");
+		ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(nullptr);
+		ForGloryOnline::CoreBackend::SetActive(true);
+		ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43113u, baseUrl);
+
+		const auto setup = MakeDoublesSetup(0x5050505012345678ULL, 1u);
+		ForGloryOnline::CoreBackend::SpectateMatchMeta sm{};
+		sm.matchId = "m-550-5050505012345678";
+		sm.gameNumber = 1u;
+		sm.localSlot = 0u;
+		sm.listed = true;
+		sm.mode = "ranked";
+		sm.setupOpt = &setup;
+		ForGloryOnline::CoreBackend::SpectateBeginMatch(sm);
+
+		{
+			std::unique_lock lk(srvMtx);
+			CHECK(srvCv.wait_for(lk, std::chrono::seconds(5), [&] { return sawOffer; }));
+		}
+		// Give the HTTP worker callback a brief moment to apply role=primary.
+		const auto tRole = std::chrono::steady_clock::now();
+		while (ForGloryOnline::CoreBackend::GetSpectateUploaderStats().role != smash4_online::SpectateRole::kPrimary &&
+		       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tRole).count() < 2000)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		CHECK(ForGloryOnline::CoreBackend::GetSpectateUploaderStats().role == smash4_online::SpectateRole::kPrimary);
+
+		// Push 55 chunks worth of neutral frames (1650 frames; XOR-RLE keeps each chunk ~45 B so
+		// all 55 S4SF chunks fit inside the 8 KiB send_queue_ without drop-oldest eviction!).
+		std::array<wiiunet::smash4::Smash4Pad, wiiunet::kMaxPlayers> pads{};
+		for (int32_t f = 0; f < 1650; ++f)
+			CHECK(ForGloryOnline::CoreBackend::SpectatePushConfirmedFrame(f, 0x0Fu, pads, 4u, 0x6000u + static_cast<uint32_t>(f)));
+
+		const auto steadyNowUs = []() -> uint64_t {
+			return static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::microseconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count());
+		};
+		// Pump once: sends chunk 0 (S4SH), which the server holds in flight while 55 S4SF chunks
+		// remain queued in SpectateUploader::send_queue_.
+		ForGloryOnline::CoreBackend::SpectatePumpOnce(steadyNowUs() + 1'000'000ull);
+		{
+			std::unique_lock lk(srvMtx);
+			CHECK(srvCv.wait_for(lk, std::chrono::seconds(5), [&] { return firstChunkHeld; }));
+		}
+
+		// Enqueue a non-spectate ranked POST right before postGameDrain; MUST NOT be evicted!
+		ForGloryOnline::CoreBackend::Detail::ResetHttpQueueEvictedCountForTest();
+		ForGloryOnline::CoreBackend::Detail::EnqueueHttpRequestAsync(
+			"POST",
+			baseUrl + "/v1/ranked/report-game",
+			R"({"matchId":"m-550-5050505012345678","game":1})",
+			{ { "Content-Type", "application/json" } },
+			{},
+			4000u);
+
+		// End game -> triggers postGameDrain for 55 queued S4SF chunks + S4SE (56 items > 32 cap)!
+		ForGloryOnline::CoreBackend::SpectateEndGame();
+		const uint64_t evictedImmediately = ForGloryOnline::CoreBackend::Detail::GetHttpQueueEvictedCountForTest();
+		const size_t queueDepthImmediately = ForGloryOnline::CoreBackend::Detail::GetHttpQueueSizeForTest();
+		CHECK(evictedImmediately == 0u);
+		CHECK(queueDepthImmediately <= 4u);
+
+		// Release the held first chunk and wait for all 57 chunks (1 S4SH + 55 S4SF + 1 S4SE)
+		// AND the non-spectate /v1/ranked/report-game POST to finish!
+		{
+			std::lock_guard lk(srvMtx);
+			releaseFirstChunk = true;
+		}
+		srvCv.notify_all();
+
+		{
+			std::unique_lock lk(srvMtx);
+			CHECK(srvCv.wait_for(lk, std::chrono::seconds(15), [&] {
+				return sawRankedReport && chunkBodies.size() >= 57u;
+			}));
+		}
+		CHECK(ForGloryOnline::CoreBackend::Detail::GetHttpQueueEvictedCountForTest() == 0u);
+
+		// Decode every delivered chunk and verify 100% FIFO order: S4SH -> 55 contiguous S4SF -> S4SE!
+		auto decodeB64 = [](const std::string& b64) -> std::vector<uint8_t> {
+			static constexpr int8_t kDec[128] = {
+				-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+				-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+				-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+				52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+				-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+				15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+				-1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+				41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1
+			};
+			std::vector<uint8_t> out;
+			uint32_t acc = 0u;
+			int bits = 0;
+			for (unsigned char c : b64)
+			{
+				if (c == '=' || c >= 128u || kDec[c] < 0)
+					continue;
+				acc = (acc << 6) | static_cast<uint32_t>(kDec[c]);
+				bits += 6;
+				if (bits >= 8)
+				{
+					bits -= 8;
+					out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu));
+				}
+			}
+			return out;
+		};
+
+		std::vector<std::string> bodiesCopy;
+		bool rankedOk = false;
+		{
+			std::lock_guard lk(srvMtx);
+			bodiesCopy = chunkBodies;
+			rankedOk = sawRankedReport;
+		}
+		CHECK(rankedOk);
+		CHECK(bodiesCopy.size() == 57u);
+		uint32_t expectedSeq = 0u;
+		int32_t expectedFrame = 0;
+		bool sawHeader = false;
+		uint32_t frameChunks = 0u;
+		bool sawEnd = false;
+		for (size_t idx = 0u; idx < bodiesCopy.size(); ++idx)
+		{
+			picojson::value cv;
+			CHECK(picojson::parse(cv, bodiesCopy[idx]).empty() && cv.is<picojson::object>());
+			if (!cv.is<picojson::object>())
+				continue;
+			const auto& co = cv.get<picojson::object>();
+			const auto it = co.find("dataB64");
+			CHECK(it != co.end() && it->second.is<std::string>());
+			if (it == co.end() || !it->second.is<std::string>())
+				continue;
+			const auto wire = decodeB64(it->second.get<std::string>());
+			smash4_online::SpectateChunk decoded{};
+			size_t consumed = 0u;
+			CHECK(smash4_online::decode_spectate_chunk(wire.data(), wire.size(), decoded, &consumed) ==
+			      smash4_online::SpectateDecodeStatus::kOk);
+			CHECK(decoded.header.chunk_seq == expectedSeq);
+			++expectedSeq;
+			if (idx == 0u)
+			{
+				CHECK(decoded.header.kind == smash4_online::SpectateChunkKind::kHeader);
+				sawHeader = (decoded.header.kind == smash4_online::SpectateChunkKind::kHeader);
+			}
+			else if (idx + 1u == bodiesCopy.size())
+			{
+				CHECK(decoded.header.kind == smash4_online::SpectateChunkKind::kEnd);
+				sawEnd = (decoded.header.kind == smash4_online::SpectateChunkKind::kEnd);
+			}
+			else
+			{
+				CHECK(decoded.header.kind == smash4_online::SpectateChunkKind::kFrames);
+				CHECK(decoded.frame_chunk.first_frame == expectedFrame);
+				expectedFrame += static_cast<int32_t>(decoded.frame_chunk.frame_count);
+				++frameChunks;
+			}
+		}
+		CHECK(sawHeader);
+		CHECK(frameChunks == 55u);
+		CHECK(expectedFrame == 1650);
+		CHECK(sawEnd);
+
+		ForGloryOnline::CoreBackend::Shutdown();
+		ForGloryOnline::CoreBackend::SetActive(false);
+		_putenv_s("FORGLORY_DISABLE_CHAT", "");
+		stopSrv.store(true, std::memory_order_release);
+		srv.join();
+		fs::remove_all(tmpDir, ec);
+#endif
+	}
+
+	// P1 #4 (empty/missing 1.sm4live with cut=true, streamOver=true, closeOnEnd=true after
+	// BaseSnapshot must NOT hang in "loading") + P2 #7 (short <60f cut=true drain must report
+	// LIVE / "playing" instead of BUFFERING / "waiting" while draining!).
+	void TestP1EmptyCutPostBaseSnapshotAndP2ShortCutPill()
+	{
+		std::cout << "[Test] P1 #4 (empty/missing cut post-BaseSnapshot close/advance) + P2 #7 (short <60f cut drain LIVE/playing)\n";
+		const fs::path tmpDir = fs::temp_directory_path() / "cemu_spectate_p1_4_p2_7_test";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+
+		// P1 #4a: Missing/empty 1.sm4live with cut=true, streamOver=true, closeOnEnd=true.
+		// Before BaseSnapshot (launchReady=false) -> "loading".
+		// After BaseSnapshot (launchReady=true) -> MUST transition cleanly to "close" / kEnded!
+		{
+			const fs::path commPath = tmpDir / "p14a_comm.json";
+			const fs::path statusPath = tmpDir / "p14a_comm.json.status.json";
+			const fs::path missingG1 = tmpDir / "missing_1.sm4live";
+
+			picojson::object root;
+			root["mode"] = picojson::value("mirror");
+			root["commandId"] = picojson::value("cmd-p14a");
+			root["streamOver"] = picojson::value(true);
+			root["closeOnEnd"] = picojson::value(true);
+			picojson::array q;
+			picojson::object q0;
+			q0["path"] = picojson::value(missingG1.string());
+			q0["cut"] = picojson::value(true);
+			q.emplace_back(std::move(q0));
+			root["queue"] = picojson::value(std::move(q));
+			WriteAllText(commPath, picojson::value(root).serialize());
+
+			Smash4Spectate::InitWithCommPathForTest(commPath);
+			CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/false, /*inMatch=*/false));
+			{
+				picojson::value sv;
+				CHECK(picojson::parse(sv, ReadAllText(statusPath)).empty() && sv.is<picojson::object>());
+				if (sv.is<picojson::object>())
+					CHECK(sv.get<picojson::object>().at("state").get<std::string>() == "loading");
+				CHECK(Smash4Spectate::GetOverlaySnapshot().phase == Smash4Spectate::UiPillPhase::kLoading);
+			}
+
+			// BaseSnapshot is now ready and missing_1.sm4live was tailed (!is_header_armed, ahead==0):
+			CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/false));
+			{
+				picojson::value sv;
+				CHECK(picojson::parse(sv, ReadAllText(statusPath)).empty() && sv.is<picojson::object>());
+				if (sv.is<picojson::object>())
+					CHECK(sv.get<picojson::object>().at("state").get<std::string>() == "close");
+				CHECK(Smash4Spectate::GetOverlaySnapshot().phase == Smash4Spectate::UiPillPhase::kEnded);
+			}
+			Smash4Spectate::Shutdown();
+		}
+
+		// P1 #4b: Empty 1.sm4live (cut=true) followed by valid queued 2.sm4live after BaseSnapshot
+		// MUST advance cleanly to Game 2 and launch it instead of sticking in "loading"!
+		{
+			const fs::path commPath = tmpDir / "p14b_comm.json";
+			const fs::path emptyG1 = tmpDir / "empty_1.sm4live";
+			const fs::path validG2 = tmpDir / "valid_2.sm4live";
+			WriteAllBytes(emptyG1, {});
+			WriteAllBytes(validG2, BuildSm4LiveBytes(4196250780u, 2u, 120u, /*includeEnd=*/false, 0x2222333344445555ULL));
+
+			picojson::object root;
+			root["mode"] = picojson::value("mirror");
+			root["commandId"] = picojson::value("cmd-p14b");
+			root["streamOver"] = picojson::value(true);
+			root["closeOnEnd"] = picojson::value(true);
+			picojson::array q;
+			picojson::object q0;
+			q0["path"] = picojson::value(emptyG1.string());
+			q0["cut"] = picojson::value(true);
+			q.emplace_back(std::move(q0));
+			picojson::object q1;
+			q1["path"] = picojson::value(validG2.string());
+			q1["cut"] = picojson::value(false);
+			q.emplace_back(std::move(q1));
+			root["queue"] = picojson::value(std::move(q));
+			WriteAllText(commPath, picojson::value(root).serialize());
+
+			Smash4Spectate::InitWithCommPathForTest(commPath);
+			bool launched = false;
+			Smash4Online::MatchSetup setupOut{};
+			CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/false, &launched, &setupOut));
+			CHECK(launched);
+			CHECK(Smash4Spectate::GetOverlaySnapshot().gameNumber == 2u);
+			Smash4Spectate::Shutdown();
+		}
+
+		// P2 #7: Short cut=true file (<60f, no S4SE) MUST report LIVE / "playing" while draining
+		// (NOT BUFFERING / "waiting") until ahead == 0!
+		{
+			Smash4Spectate::SpectateStatusInputs in{};
+			in.matchLaunchedForCurrentFile = true;
+			in.curCut = true;
+			in.bufferedAheadFrames = 30u;
+			in.clientPhase = smash4_online::SpectatePlaybackPhase::kBufferingInitial;
+			CHECK(std::string(Smash4Spectate::ComputeSpectateStatusState(in)) == "playing");
+			in.curCut = false;
+			CHECK(std::string(Smash4Spectate::ComputeSpectateStatusState(in)) == "waiting");
+
+			const fs::path commPath = tmpDir / "p27_comm.json";
+			const fs::path statusPath = tmpDir / "p27_comm.json.status.json";
+			const fs::path shortG1 = tmpDir / "short_30f.sm4live";
+			WriteAllBytes(shortG1, BuildSm4LiveBytes(4196250781u, 1u, 30u, /*includeEnd=*/false, 0x3333444455556666ULL));
+			picojson::object root;
+			root["mode"] = picojson::value("mirror");
+			root["commandId"] = picojson::value("cmd-p27");
+			root["streamOver"] = picojson::value(true);
+			root["closeOnEnd"] = picojson::value(true);
+			picojson::array q;
+			picojson::object q0;
+			q0["path"] = picojson::value(shortG1.string());
+			q0["cut"] = picojson::value(true);
+			q.emplace_back(std::move(q0));
+			root["queue"] = picojson::value(std::move(q));
+			WriteAllText(commPath, picojson::value(root).serialize());
+
+			Smash4Spectate::InitWithCommPathForTest(commPath);
+			bool launched = false;
+			CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/false, &launched));
+			CHECK(launched);
+			Smash4Spectate::OnMatchSimStarted();
+
+			// Mid-drain (frame 10 of 30, ahead > 0): pill MUST be kLive and status MUST be "playing"!
+			for (int i = 0; i < 10; ++i)
+				CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/true));
+			CHECK(Smash4Spectate::GetOverlaySnapshot().phase == Smash4Spectate::UiPillPhase::kLive);
+			{
+				picojson::value sv;
+				CHECK(picojson::parse(sv, ReadAllText(statusPath)).empty() && sv.is<picojson::object>());
+				if (sv.is<picojson::object>())
+					CHECK(sv.get<picojson::object>().at("state").get<std::string>() == "playing");
+			}
+
+			// Drain remaining frames -> ends cleanly with "close" and kEnded!
+			for (int i = 0; i < 25; ++i)
+				CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/true));
+			CHECK(Smash4Spectate::GetActiveStepFrameIndex() == 29);
+			CHECK(Smash4Spectate::GetOverlaySnapshot().phase == Smash4Spectate::UiPillPhase::kEnded);
+			{
+				picojson::value sv;
+				CHECK(picojson::parse(sv, ReadAllText(statusPath)).empty() && sv.is<picojson::object>());
+				if (sv.is<picojson::object>())
+					CHECK(sv.get<picojson::object>().at("state").get<std::string>() == "close");
+			}
+			Smash4Spectate::Shutdown();
+		}
+
+		fs::remove_all(tmpDir, ec);
+	}
 } // namespace
 
 int main()
 {
+#if defined(_WIN32)
+	WSADATA wsa{};
+	CHECK(::WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+#endif
 	TestCanonicalIdsAndBase64();
 	TestSpectateHttpProtocolAndWitnessTakeover();
 	TestSpectateClientSeamlessSetAndChatIpc();
 	TestFix3Fix4Fix7Regressions();
 	TestSpectateOverlayPlanAndLayout();
 	TestBug345RegressionsA1B1C1C5();
+	TestP1PostGameDrainAsyncFifo50ChunksNoOverflow();
+	TestP1EmptyCutPostBaseSnapshotAndP2ShortCutPill();
 
+#if defined(_WIN32)
+	::WSACleanup();
+#endif
 	if (g_failures != 0)
 	{
 		std::cerr << "[FAIL] CemuSpectateProtocolAndClientTest had " << g_failures << " failure(s)\n";

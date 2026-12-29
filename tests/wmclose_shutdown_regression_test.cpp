@@ -6,6 +6,7 @@
 // Strictly headless and loopback-only: zero GUI windows, zero LAN/WAN packets.
 
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+#include "Cafe/Online/ForGlory/CoreBackendSpectate.h"
 #include "Cafe/Online/ForGlory/ForGloryChatClient.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/Rollback/RollbackHarnessServer.h"
@@ -406,6 +407,43 @@ namespace
 		const std::string reqStopBody = SliceFunctionBody(netCls, "void RequestStop() noexcept");
 		WMC_CHECK(!reqStopBody.empty());
 		WMC_CHECK(reqStopBody.find("m_stopRequested.store(true") != std::string::npos);
+
+		// P1 #5: VulkanRenderer::Shutdown() runs on LatteThread before ~VulkanRenderer() and
+		// MUST guard ShutdownDecoupledPresent(), SubmitCommandBuffer(), and WaitDeviceIdle()
+		// inside try/catch blocks so VK_ERROR_DEVICE_LOST never calls std::terminate().
+		const std::string vkCode = StripComments(ReadWholeFile(root / "src/Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.cpp"));
+		const std::string vkShutBody = SliceFunctionBody(vkCode, "void VulkanRenderer::Shutdown()");
+		WMC_CHECK(!vkShutBody.empty());
+		const size_t posTry1 = vkShutBody.find("try");
+		const size_t posDecoupled = vkShutBody.find("ShutdownDecoupledPresent()");
+		const size_t posCatch1 = (posDecoupled != std::string::npos)
+			? vkShutBody.find("catch", posDecoupled)
+			: std::string::npos;
+		const size_t posSubmit = vkShutBody.find("SubmitCommandBuffer()");
+		const size_t posWaitIdle = (posSubmit != std::string::npos)
+			? vkShutBody.find("WaitDeviceIdle()", posSubmit)
+			: std::string::npos;
+		const size_t posCatch2 = (posSubmit != std::string::npos)
+			? vkShutBody.find("catch", posSubmit)
+			: std::string::npos;
+		const size_t posShaderShut = vkShutBody.find("RendererShaderVk::Shutdown()");
+		const size_t posPipeStop = vkShutBody.find("PipelineCompiler::CompileThreadPool_Stop()");
+		WMC_CHECK(posTry1 != std::string::npos);
+		WMC_CHECK(posDecoupled != std::string::npos && posTry1 < posDecoupled);
+		WMC_CHECK(posCatch1 != std::string::npos && posDecoupled < posCatch1);
+		WMC_CHECK(posSubmit != std::string::npos && posTry1 < posSubmit);
+		WMC_CHECK(posWaitIdle != std::string::npos && posSubmit < posWaitIdle);
+		WMC_CHECK(posCatch2 != std::string::npos && posWaitIdle < posCatch2);
+		WMC_CHECK(posShaderShut != std::string::npos && posCatch2 < posShaderShut);
+		WMC_CHECK(posPipeStop != std::string::npos && posCatch2 < posPipeStop);
+		if (posTry1 != std::string::npos && posDecoupled != std::string::npos &&
+		    posCatch1 != std::string::npos && posSubmit != std::string::npos &&
+		    posWaitIdle != std::string::npos && posCatch2 != std::string::npos &&
+		    posTry1 < posDecoupled && posDecoupled < posCatch1 &&
+		    posSubmit < posWaitIdle && posWaitIdle < posCatch2 && posCatch2 < posPipeStop)
+		{
+			REACHED("p1_vulkan_shutdown_submit_guarded");
+		}
 		REACHED("p0_structural_invariants_verified");
 #endif
 	}
@@ -826,6 +864,169 @@ namespace
 		}
 #endif
 	}
+
+	// Test 8: P0 #2 - CoreBackend::Shutdown() MUST dispatch POST /v1/live/{id}/stop
+	// BEFORE StopHttpWorker() with timeoutMs <= 2500u so it flushes cleanly on close,
+	// MUST leave g_httpWorker non-joinable after Shutdown() (never respawning an unjoined
+	// std::thread -> std::terminate() at exit), and ResetSpectateStateLocked() MUST
+	// enqueue 0 HTTP requests!
+	void TestP0SpectateShutdownFlushesStopAndNeverRespawnsHttpWorker()
+	{
+#if defined(_WIN32)
+		uint16_t port = 0u;
+		SOCKET ls = BindLoopbackListener(port);
+		WMC_CHECK(ls != INVALID_SOCKET && port != 0u);
+		if (ls == INVALID_SOCKET)
+			return;
+
+		std::mutex capMtx;
+		std::vector<std::string> capturedReqs;
+		std::atomic<bool> sawOffer{ false };
+		std::atomic<bool> stopServer{ false };
+		std::thread server([&] {
+			while (!stopServer.load(std::memory_order_acquire))
+			{
+				fd_set rfds;
+				FD_ZERO(&rfds);
+				FD_SET(ls, &rfds);
+				timeval tv{ 0, 20'000 };
+				if (::select(static_cast<int>(ls) + 1, &rfds, nullptr, nullptr, &tv) > 0)
+				{
+					SOCKET conn = ::accept(ls, nullptr, nullptr);
+					if (conn != INVALID_SOCKET)
+					{
+						DWORD rto = 500;
+						::setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
+						std::string req;
+						char buf[2048]{};
+						const int n = ::recv(conn, buf, sizeof(buf) - 1, 0);
+						if (n > 0)
+							req.assign(buf, static_cast<size_t>(n));
+						const bool isOffer = (req.find("/v1/live/offer") != std::string::npos);
+						{
+							std::lock_guard lk(capMtx);
+							capturedReqs.push_back(req);
+						}
+						if (isOffer)
+							sawOffer.store(true, std::memory_order_release);
+						const std::string body = isOffer
+							? R"({"role":"primary","fromFrame":0,"rateBps":24576})"
+							: R"({"ok":true})";
+						const std::string resp =
+							"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+							std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+						(void)::send(conn, resp.c_str(), static_cast<int>(resp.size()), 0);
+						::closesocket(conn);
+					}
+				}
+			}
+			::closesocket(ls);
+		});
+
+		const std::filesystem::path tmpDir =
+			std::filesystem::temp_directory_path() / "cemu_wmclose_spectate_stop_test";
+		std::error_code ec;
+		std::filesystem::remove_all(tmpDir, ec);
+		std::filesystem::create_directories(tmpDir, ec);
+		const std::string baseUrl = "http://127.0.0.1:" + std::to_string(port);
+		{
+			std::ofstream f(tmpDir / "user.json", std::ios::binary | std::ios::trunc);
+			f << R"({"uid":"u-spec-shut","playKey":"pk-spec-shut","connectCode":"SPEC#002","displayName":"SpecShut","accountsUrl":")"
+			  << baseUrl << R"("})";
+		}
+
+		_putenv_s("FORGLORY_DISABLE_CHAT", "1");
+		ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(nullptr);
+		ForGloryOnline::CoreBackend::SetActive(true);
+		ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43113u, baseUrl);
+
+		// Start a listed Game 1, wait for /offer to settle, then end Game 1 (leaving
+		// g_spectateOfferSent=true across Between - exact C5 multi-game shutdown repro!).
+		ForGloryOnline::CoreBackend::SpectateMatchMeta sm{};
+		sm.matchId = "m-502-aabbccdd11223344";
+		sm.gameNumber = 1u;
+		sm.localSlot = 0u;
+		sm.listed = true;
+		sm.mode = "ranked";
+		ForGloryOnline::CoreBackend::SpectateBeginMatch(sm);
+
+		const auto tWait = std::chrono::steady_clock::now();
+		while (!sawOffer.load(std::memory_order_acquire) && ElapsedMs(tWait) < 3000)
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		WMC_CHECK(sawOffer.load(std::memory_order_acquire));
+
+		ForGloryOnline::CoreBackend::SpectateEndGame();
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+		// CoreBackend::Shutdown() MUST flush POST /v1/live/s4_502_aabbccdd11223344/stop
+		// BEFORE StopHttpWorker() with timeoutMs <= 2500u and MUST leave g_httpWorker non-joinable!
+		ForGloryOnline::CoreBackend::Detail::ResetLastSpectateStopTimeoutMsForTest();
+		ForGloryOnline::CoreBackend::Shutdown();
+		const uint32_t stopTimeoutMs =
+			ForGloryOnline::CoreBackend::Detail::GetLastSpectateStopTimeoutMsForTest();
+		WMC_CHECK(stopTimeoutMs > 0u && stopTimeoutMs <= 2500u);
+		const bool workerJoinableAfterShutdown =
+			ForGloryOnline::CoreBackend::Detail::IsHttpWorkerJoinableForTest();
+		WMC_CHECK(!workerJoinableAfterShutdown);
+		if (workerJoinableAfterShutdown)
+			ForGloryOnline::CoreBackend::Detail::StopHttpWorker();
+
+		stopServer.store(true, std::memory_order_release);
+		server.join();
+
+		bool sawStop = false;
+		{
+			std::lock_guard lk(capMtx);
+			for (const auto& r : capturedReqs)
+			{
+				if (r.find("POST /v1/live/s4_502_aabbccdd11223344/stop") != std::string::npos)
+					sawStop = true;
+			}
+		}
+		WMC_CHECK(sawStop);
+
+		// Directly verify ResetSpectateStateLocked() enqueues 0 HTTP requests even when
+		// a listed spectate session is active/offered.
+		ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43113u, baseUrl);
+		std::atomic<int> httpCallsDuringReset{ 0 };
+		std::atomic<bool> countingReset{ false };
+		ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(
+			[&](const std::string&,
+			    const std::string& url,
+			    const std::string&,
+			    const std::vector<std::pair<std::string, std::string>>&,
+			    std::function<void(smash4_online::HttpPostResponse)> cb) {
+				if (countingReset.load(std::memory_order_acquire))
+					httpCallsDuringReset.fetch_add(1, std::memory_order_acq_rel);
+				if (url.find("/v1/live/offer") != std::string::npos)
+					cb({ true, 200, R"({"role":"primary","fromFrame":0,"rateBps":24576})", {} });
+				else
+					cb({ true, 200, R"({"ok":true})", {} });
+			});
+		ForGloryOnline::CoreBackend::SpectateBeginMatch(sm);
+		ForGloryOnline::CoreBackend::Detail::StopHttpWorker();
+		countingReset.store(true, std::memory_order_release);
+		{
+			std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
+			ForGloryOnline::CoreBackend::Detail::ResetSpectateStateLocked();
+		}
+		countingReset.store(false, std::memory_order_release);
+		WMC_CHECK(httpCallsDuringReset.load(std::memory_order_acquire) == 0);
+		WMC_CHECK(!ForGloryOnline::CoreBackend::Detail::IsHttpWorkerJoinableForTest());
+
+		ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(nullptr);
+		ForGloryOnline::CoreBackend::Shutdown();
+		ForGloryOnline::CoreBackend::SetActive(false);
+		_putenv_s("FORGLORY_DISABLE_CHAT", "");
+		std::filesystem::remove_all(tmpDir, ec);
+
+		if (sawStop && !workerJoinableAfterShutdown &&
+		    httpCallsDuringReset.load(std::memory_order_acquire) == 0)
+		{
+			REACHED("p0_spectate_shutdown_stop_flushed_no_respawn");
+		}
+#endif
+	}
 } // namespace
 
 int main()
@@ -842,6 +1043,7 @@ int main()
 	TestP1StopHttpWorkerAbortsStalledBackgroundGet();
 	TestP1ChatClientShutdownAbortsStalledOutboxPost();
 	TestP1ARankedPreMatchWindowClosePreservesReportLeave();
+	TestP0SpectateShutdownFlushesStopAndNeverRespawnsHttpWorker();
 
 	// Verify deep reachability counters so no branch silently skipped.
 	WMC_CHECK(ReachedCount("p0_send_disconnect_burst_after_stop") >= 1u);
@@ -850,6 +1052,7 @@ int main()
 	WMC_CHECK(ReachedCount("p0_post_join_transport_shutdown") >= 1u);
 #if defined(CEMU_REPO_ROOT_DIR)
 	WMC_CHECK(ReachedCount("p0_structural_invariants_verified") >= 1u);
+	WMC_CHECK(ReachedCount("p1_vulkan_shutdown_submit_guarded") >= 1u);
 #endif
 #if defined(_WIN32)
 	WMC_CHECK(ReachedCount("p1_harness_idle_client_shutdown_fast") >= 1u);
@@ -857,6 +1060,7 @@ int main()
 	WMC_CHECK(ReachedCount("p1_http_worker_stalled_get_aborted_fast") >= 1u);
 	WMC_CHECK(ReachedCount("p1_chat_client_stalled_outbox_and_stream_shutdown_fast") >= 1u);
 	WMC_CHECK(ReachedCount("p1a_ranked_window_close_report_leave_sent") >= 1u);
+	WMC_CHECK(ReachedCount("p0_spectate_shutdown_stop_flushed_no_respawn") >= 1u);
 #endif
 
 #if defined(_WIN32)

@@ -101,6 +101,8 @@ namespace Smash4Spectate
 	{
 		bool exitRequested = false;
 		bool matchLaunchedForCurrentFile = false;
+		bool baseSnapshotReady = false;
+		bool headerArmed = false;
 		bool curCut = false;
 		bool hasNextQueued = false;
 		bool streamOver = false;
@@ -115,7 +117,11 @@ namespace Smash4Spectate
 	bool IsCurrentSpectateGameFinished(bool matchLaunchedForCurrentFile,
 	                                   smash4_online::SpectatePlaybackPhase clientPhase,
 	                                   bool curCut,
-	                                   uint32_t bufferedAheadFrames) noexcept;
+	                                   uint32_t bufferedAheadFrames,
+	                                   bool baseSnapshotReady = false,
+	                                   bool headerArmed = false,
+	                                   bool streamOver = false,
+	                                   bool hasNextQueued = false) noexcept;
 	const char* ComputeSpectateStatusState(const SpectateStatusInputs& in) noexcept;
 	bool ValidateSpectateContainedPath(std::string_view rawPath,
 	                                   const std::filesystem::path& commDir,

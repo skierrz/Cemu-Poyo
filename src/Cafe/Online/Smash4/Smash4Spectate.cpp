@@ -271,6 +271,7 @@ namespace Smash4Spectate
 			uint32_t activeGameNumber = 1u;
 
 			smash4_online::SpectateClient client;
+			bool baseSnapshotReady = false;
 			bool matchLaunchedForCurrentFile = false;
 			bool matchSimStarted = false;
 			bool bootCssDispatched = false;
@@ -350,14 +351,22 @@ namespace Smash4Spectate
 			}
 		}
 
+		bool IsCurrentQueueEntryCutLocked() noexcept
+		{
+			if (g_sp.activeQueueIndex < g_sp.comm.queue.size())
+				return g_sp.comm.queue[g_sp.activeQueueIndex].cut;
+			return g_sp.hasComm && g_sp.comm.streamOver;
+		}
+
 		const char* ComputeStatusStateStringLocked() noexcept
 		{
 			const auto st = g_sp.client.status();
 			SpectateStatusInputs in{};
 			in.exitRequested = g_sp.exitRequested;
 			in.matchLaunchedForCurrentFile = g_sp.matchLaunchedForCurrentFile;
-			in.curCut = (g_sp.activeQueueIndex < g_sp.comm.queue.size()) &&
-			            g_sp.comm.queue[g_sp.activeQueueIndex].cut;
+			in.baseSnapshotReady = g_sp.baseSnapshotReady;
+			in.headerArmed = st.header_armed;
+			in.curCut = IsCurrentQueueEntryCutLocked();
 			in.hasNextQueued = (g_sp.activeQueueIndex + 1u) < g_sp.comm.queue.size();
 			in.streamOver = g_sp.comm.streamOver;
 			in.autoPlay = g_sp.comm.autoPlay;
@@ -371,6 +380,19 @@ namespace Smash4Spectate
 		void UpdateOverlaySnapshotLocked(const smash4_online::SpectateLiveEdgeDecision& dec)
 		{
 			const auto st = g_sp.client.status();
+			const bool curCut = IsCurrentQueueEntryCutLocked();
+			const bool hasNextQueued = (g_sp.activeQueueIndex + 1u) < g_sp.comm.queue.size();
+			const bool drainingCutFile = g_sp.matchLaunchedForCurrentFile && curCut && st.buffered_ahead_frames > 0u;
+			const bool gameFinished = IsCurrentSpectateGameFinished(
+				g_sp.matchLaunchedForCurrentFile,
+				st.phase,
+				curCut,
+				st.buffered_ahead_frames,
+				g_sp.baseSnapshotReady,
+				st.header_armed,
+				g_sp.comm.streamOver,
+				hasNextQueued);
+
 			g_sp.overlay.active = g_sp.enabled;
 			g_sp.overlay.currentFrame = st.cursor_frame;
 			g_sp.overlay.liveEdgeFrame = st.buffered_frames;
@@ -378,17 +400,11 @@ namespace Smash4Spectate
 			g_sp.overlay.viewers = std::max(g_sp.chat.viewers, g_sp.chat.spectatorsListCount);
 			g_sp.overlay.liveLagSeconds = dec.live_lag_seconds;
 			g_sp.overlay.catchingUp = dec.fast_forward_catchup || g_sp.forceCatchUp;
-			g_sp.overlay.muteAudio = dec.mute_audio || g_sp.forceCatchUp;
+			g_sp.overlay.muteAudio = ((dec.mute_audio && !drainingCutFile) || g_sp.forceCatchUp);
 			g_sp.overlay.presentStride = std::max<uint32_t>(1u, dec.present_stride);
 			g_sp.overlay.closeOnEnd = g_sp.comm.closeOnEnd;
 			g_sp.overlay.banner = g_sp.comm.banner;
 			g_sp.overlay.errorMessage = st.error_message;
-
-			const bool curCut = (g_sp.activeQueueIndex < g_sp.comm.queue.size()) &&
-			                    g_sp.comm.queue[g_sp.activeQueueIndex].cut;
-			const bool hasNextQueued = (g_sp.activeQueueIndex + 1u) < g_sp.comm.queue.size();
-			const bool gameFinished = IsCurrentSpectateGameFinished(
-				g_sp.matchLaunchedForCurrentFile, st.phase, curCut, st.buffered_ahead_frames);
 
 			if (st.phase == smash4_online::SpectatePlaybackPhase::kError)
 			{
@@ -404,9 +420,10 @@ namespace Smash4Spectate
 			{
 				g_sp.overlay.phase = UiPillPhase::kLoading;
 			}
-			else if (dec.phase == smash4_online::SpectatePlaybackPhase::kBufferingInitial ||
-			         dec.phase == smash4_online::SpectatePlaybackPhase::kUnderrunBuffering ||
-			         dec.phase == smash4_online::SpectatePlaybackPhase::kWaitingForStream)
+			else if (!drainingCutFile &&
+			         (dec.phase == smash4_online::SpectatePlaybackPhase::kBufferingInitial ||
+			          dec.phase == smash4_online::SpectatePlaybackPhase::kUnderrunBuffering ||
+			          dec.phase == smash4_online::SpectatePlaybackPhase::kWaitingForStream))
 			{
 				g_sp.overlay.phase = UiPillPhase::kBuffering;
 			}
@@ -675,7 +692,15 @@ namespace Smash4Spectate
 			const auto st = g_sp.client.status();
 			const bool curCut = g_sp.comm.queue[g_sp.activeQueueIndex].cut;
 			const bool finishedCurrent =
-				IsCurrentSpectateGameFinished(g_sp.matchLaunchedForCurrentFile, st.phase, curCut, st.buffered_ahead_frames) ||
+				IsCurrentSpectateGameFinished(
+					g_sp.matchLaunchedForCurrentFile,
+					st.phase,
+					curCut,
+					st.buffered_ahead_frames,
+					g_sp.baseSnapshotReady,
+					st.header_armed,
+					g_sp.comm.streamOver,
+					/*hasNextQueued=*/true) ||
 				(st.phase == smash4_online::SpectatePlaybackPhase::kError);
 			if (!finishedCurrent)
 				return false;
@@ -799,10 +824,20 @@ namespace Smash4Spectate
 	bool IsCurrentSpectateGameFinished(bool matchLaunchedForCurrentFile,
 	                                   smash4_online::SpectatePlaybackPhase clientPhase,
 	                                   bool curCut,
-	                                   uint32_t bufferedAheadFrames) noexcept
+	                                   uint32_t bufferedAheadFrames,
+	                                   bool baseSnapshotReady,
+	                                   bool headerArmed,
+	                                   bool streamOver,
+	                                   bool hasNextQueued) noexcept
 	{
 		if (!matchLaunchedForCurrentFile)
-			return false;
+		{
+			// Once BaseSnapshot is ready and the active .sm4live file has been tailed, an
+			// unlaunchable cut file (no S4SH header and 0 buffered frames) must NOT trap
+			// the viewer in "loading" forever (BrawlOnline ReplayPlayback.cpp:502-562 parity).
+			return baseSnapshotReady && !headerArmed && curCut &&
+			       bufferedAheadFrames == 0u && (streamOver || hasNextQueued);
+		}
 		return (clientPhase == smash4_online::SpectatePlaybackPhase::kGameEnded) ||
 		       (curCut && bufferedAheadFrames == 0u);
 	}
@@ -815,7 +850,14 @@ namespace Smash4Spectate
 			return "error";
 
 		const bool gameFinished = IsCurrentSpectateGameFinished(
-			in.matchLaunchedForCurrentFile, in.clientPhase, in.curCut, in.bufferedAheadFrames);
+			in.matchLaunchedForCurrentFile,
+			in.clientPhase,
+			in.curCut,
+			in.bufferedAheadFrames,
+			in.baseSnapshotReady,
+			in.headerArmed,
+			in.streamOver,
+			in.hasNextQueued);
 		if (gameFinished)
 		{
 			if (in.hasNextQueued)
@@ -835,9 +877,11 @@ namespace Smash4Spectate
 			return "loading";
 		if (in.clientPhase == smash4_online::SpectatePlaybackPhase::kCatchingUp || in.forceCatchUp)
 			return "seeking";
-		if (in.clientPhase == smash4_online::SpectatePlaybackPhase::kBufferingInitial ||
-		    in.clientPhase == smash4_online::SpectatePlaybackPhase::kUnderrunBuffering ||
-		    in.clientPhase == smash4_online::SpectatePlaybackPhase::kWaitingForStream)
+		const bool drainingCutFile = in.curCut && in.bufferedAheadFrames > 0u;
+		if (!drainingCutFile &&
+		    (in.clientPhase == smash4_online::SpectatePlaybackPhase::kBufferingInitial ||
+		     in.clientPhase == smash4_online::SpectatePlaybackPhase::kUnderrunBuffering ||
+		     in.clientPhase == smash4_online::SpectatePlaybackPhase::kWaitingForStream))
 			return "waiting";
 		return "playing";
 	}
@@ -1384,6 +1428,7 @@ namespace Smash4Spectate
 		g_sp.activeFilePath.clear();
 		g_sp.activeFileOffset = 0u;
 		g_sp.activeGameNumber = 1u;
+		g_sp.baseSnapshotReady = false;
 		g_sp.matchLaunchedForCurrentFile = false;
 		g_sp.matchSimStarted = false;
 		g_sp.bootCssDispatched = false;
@@ -1458,6 +1503,7 @@ namespace Smash4Spectate
 			std::lock_guard lk(g_sp.mtx);
 			g_hostAudioMute.SetMuted(false);
 			g_sp.enabled = false;
+			g_sp.baseSnapshotReady = false;
 			g_sp.hasActiveStep = false;
 			g_sp.activeFrameIndex = -1;
 			g_sp.client.reset();
@@ -1605,6 +1651,7 @@ namespace Smash4Spectate
 			bool dispatchBootCss = false;
 			{
 				std::lock_guard lk(g_sp.mtx);
+				g_sp.baseSnapshotReady = false;
 				if (!g_sp.bootCssDispatched && menuReadyForCss)
 				{
 					g_sp.bootCssDispatched = true;
@@ -1635,6 +1682,7 @@ namespace Smash4Spectate
 
 		{
 			std::unique_lock lk(g_sp.mtx);
+			g_sp.baseSnapshotReady = true;
 			bool commDisengage = false;
 			(void)PollCommJsonLocked(false, commDisengage);
 			if (commDisengage)
@@ -1642,9 +1690,12 @@ namespace Smash4Spectate
 			TailActiveSm4LiveLocked();
 			PollChatFilesLocked(false);
 
-			bool nextGameDisengage = false;
-			if (AdvanceToNextQueuedGameIfReadyLocked(nextGameDisengage))
+			const size_t maxAdvances = g_sp.comm.queue.size();
+			for (size_t adv = 0u; adv < maxAdvances; ++adv)
 			{
+				bool nextGameDisengage = false;
+				if (!AdvanceToNextQueuedGameIfReadyLocked(nextGameDisengage))
+					break;
 				if (nextGameDisengage)
 					needDisengage = true;
 				TailActiveSm4LiveLocked();
@@ -1950,12 +2001,18 @@ namespace Smash4Spectate
 		std::lock_guard lk(g_sp.mtx);
 		if (!g_sp.enabled)
 			return false;
+		g_sp.baseSnapshotReady = launchReady;
 		bool dummyD = false;
 		(void)PollCommJsonLocked(true, dummyD);
 		TailActiveSm4LiveLocked();
 		PollChatFilesLocked(true);
-		(void)AdvanceToNextQueuedGameIfReadyLocked(dummyD);
-		TailActiveSm4LiveLocked();
+		const size_t maxAdvances = g_sp.comm.queue.size();
+		for (size_t adv = 0u; adv < maxAdvances; ++adv)
+		{
+			if (!AdvanceToNextQueuedGameIfReadyLocked(dummyD))
+				break;
+			TailActiveSm4LiveLocked();
+		}
 
 		if (launchReady && !g_sp.matchLaunchedForCurrentFile && g_sp.client.is_header_armed())
 		{

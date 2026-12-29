@@ -927,4 +927,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 	                             std::function<void(smash4_online::HttpPostResponse)> cb,
 	                             uint32_t timeoutMs = 5000u);
 	void StopHttpWorker() noexcept;
+	bool IsHttpWorkerJoinableForTest() noexcept;
+	size_t GetHttpQueueSizeForTest() noexcept;
+	uint64_t GetHttpQueueEvictedCountForTest() noexcept;
+	void ResetHttpQueueEvictedCountForTest() noexcept;
 } // namespace ForGloryOnline::CoreBackend::Detail
