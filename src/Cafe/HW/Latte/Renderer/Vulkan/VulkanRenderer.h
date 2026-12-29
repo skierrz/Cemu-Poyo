@@ -6,6 +6,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureViewVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/CachedFBOVk.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VKRBackbufferBlitDescriptorCache.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VKRMemoryManager.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/SwapchainInfoVk.h"
 #include "util/math/vector2.h"
@@ -248,6 +249,11 @@ public:
 	void Flush(bool waitIdle = false) override;
 	void NotifyLatteCommandProcessorIdle() override;
 	void SurfaceSync(Latte::E_COHER_CNTL coher, MPTR address, uint32 size) override;
+	void ClearBackbufferBlitDescriptorCache();
+	void ClearBackbufferBlitPipelineCache();
+	void EvictBackbufferBlitPipelinesForRenderPass(VkRenderPass renderPass);
+	void InvalidateTextureDescriptorCaches() override;
+	void notifyDescriptorSetInfoDeleted(const VkDescriptorSetInfo* dsInfo);
 
 	uint64 GenUniqueId(); // return unique id (uses incrementing counter)
 
@@ -268,7 +274,7 @@ public:
 	// resource destruction queue
 	void ReleaseDestructibleObject(VKRDestructibleObject* destructibleObject);
 	void ProcessDestructionQueue();
-	void DrainDestructionQueueForShutdown() noexcept;
+	void ForceDrainDestructionQueueForShutdown() noexcept;
 
 	FSpinlock m_spinlockDestructionQueue;
 	std::vector<VKRDestructibleObject*> m_destructionQueue;
@@ -283,7 +289,7 @@ public:
 
 	void DrawBackbufferQuad(LatteTextureView* texView, RendererOutputShader* shader, bool useLinearTexFilter, sint32 imageX, sint32 imageY, sint32 imageWidth, sint32 imageHeight, bool padView, bool clearBackground) override;
 	void CreateDescriptorPool();
-	VkDescriptorSet backbufferBlit_createDescriptorSet(VkDescriptorSetLayout descriptor_set_layout, LatteTextureViewVk* texViewVk, bool useLinearTexFilter);
+	VKRObjectDescriptorSet* backbufferBlit_createDescriptorSet(VkDescriptorSetLayout descriptor_set_layout, LatteTextureViewVk* texViewVk, bool useLinearTexFilter);
 
 	robin_hood::unordered_flat_map<uint64, robin_hood::unordered_flat_map<uint64, PipelineInfo*> > m_pipeline_info_cache; // using robin_hood::unordered_flat_map is twice as fast (1-2% overall CPU time reduction)
 	void draw_debugPipelineHashState();
@@ -458,6 +464,7 @@ private:
 	void DecoupledPresentThreadLoop();
 	bool UpdatePresentSwapchain();
 	VkRenderPass GetRenderTargetRenderPass(bool mainWindow) const;
+	VkFormat GetRenderTargetFormat(bool mainWindow) const;
 	VkFramebuffer GetRenderTargetFramebuffer(bool mainWindow) const;
 	VkImage GetRenderTargetImage(bool mainWindow) const;
 	VkExtent2D GetRenderTargetExtent(bool mainWindow) const;
@@ -466,7 +473,7 @@ private:
 
 	VkRenderPass m_imguiRenderPass = VK_NULL_HANDLE;
 
-	VkDescriptorPool m_descriptorPool;
+	VkDescriptorPool m_descriptorPool{ VK_NULL_HANDLE };
 
   public:
 	struct QueueFamilyIndices
@@ -642,8 +649,9 @@ private:
 	std::shared_mutex m_pipeline_cache_save_mutex;
 	std::thread m_pipeline_cache_save_thread;
 	VkPipelineCache m_pipeline_cache{ nullptr };
-	std::unordered_map<uint64, VkPipeline> m_backbufferBlitPipelineCache;
-	std::unordered_map<uint64, VkDescriptorSet> m_backbufferBlitDescriptorSetCache;
+	VKRBackbufferBlit::PipelineCache<VkPipeline> m_backbufferBlitPipelineCache;
+	VKRBackbufferBlit::DescriptorCache<VKRObjectDescriptorSet*> m_backbufferBlitDescriptorSetCache;
+	void releaseBackbufferBlitDescriptorSet(VKRObjectDescriptorSet* vkObjDS);
 	VkPipelineLayout m_pipelineLayout{nullptr};
 	VkCommandPool m_commandPool{ nullptr };
 

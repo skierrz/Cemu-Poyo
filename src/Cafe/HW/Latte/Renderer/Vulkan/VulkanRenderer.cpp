@@ -979,6 +979,11 @@ VulkanRenderer::~VulkanRenderer()
 		{
 			waitDeviceIdleNoexcept();
 		}
+		// Device is idle (normal or device-lost error path): advance finished command buffer
+		// counter past all submitted command buffers so teardown object releases never stall
+		// waiting on unsignaled fences.
+		VKRBackbufferBlit::ForceAdvanceFinishedCommandBufferCounter(
+			m_numSubmittedCmdBuffers, m_countCommandBufferFinished);
 	}
 
 	// shut down pipeline save thread
@@ -1060,59 +1065,14 @@ VulkanRenderer::~VulkanRenderer()
 		return;
 	}
 
-	// After best-effort GPU idle / device-lost drain, mark all submitted command buffers
-	// as finished so queued Vulkan objects can be destroyed without spinning forever.
-	// Drain before destroying m_descriptorPool so queued VKRObjectDescriptorSet entries
-	// free from a live pool.
-	if (m_countCommandBufferFinished <= m_numSubmittedCmdBuffers)
-	{
-		m_countCommandBufferFinished = m_numSubmittedCmdBuffers + 1;
-		if (memoryManager)
-		{
-			try
-			{
-				memoryManager->cleanupBuffers(m_countCommandBufferFinished);
-			}
-			catch (...)
-			{
-			}
-		}
-	}
-	DrainDestructionQueueForShutdown();
-
 	if (m_pipeline_cache != VK_NULL_HANDLE)
 	{
 		vkDestroyPipelineCache(m_logicalDevice, m_pipeline_cache, nullptr);
 		m_pipeline_cache = VK_NULL_HANDLE;
 	}
 
-	if (m_descriptorPool != VK_NULL_HANDLE)
-	{
-		if (!m_backbufferBlitDescriptorSetCache.empty())
-		{
-			try
-			{
-				std::vector<VkDescriptorSet> freeVector;
-				freeVector.reserve(m_backbufferBlitDescriptorSetCache.size());
-				std::transform(m_backbufferBlitDescriptorSetCache.begin(), m_backbufferBlitDescriptorSetCache.end(), std::back_inserter(freeVector), [](auto& i) {
-					return i.second;
-				});
-				vkFreeDescriptorSets(m_logicalDevice, m_descriptorPool, static_cast<uint32>(freeVector.size()), freeVector.data());
-			}
-			catch (...)
-			{
-			}
-		}
-		vkDestroyDescriptorPool(m_logicalDevice, m_descriptorPool, nullptr);
-		m_descriptorPool = VK_NULL_HANDLE;
-	}
-	m_backbufferBlitDescriptorSetCache.clear();
-
-	for (auto& i : m_backbufferBlitPipelineCache)
-	{
-		vkDestroyPipeline(m_logicalDevice, i.second, nullptr);
-	}
-	m_backbufferBlitPipelineCache = {};
+	ClearBackbufferBlitDescriptorCache();
+	ClearBackbufferBlitPipelineCache();
 
 	if (m_occlusionQueries.queryPool != VK_NULL_HANDLE)
 	{
@@ -1198,8 +1158,26 @@ VulkanRenderer::~VulkanRenderer()
 		m_debugCallback = nullptr;
 	}
 
-	// Drain any objects released by surfaceCopy_cleanup() / DestroyCache()
-	DrainDestructionQueueForShutdown();
+	// After best-effort GPU idle / device-lost drain, mark all submitted command buffers
+	// as finished and force-drain queued objects in refcount order before destroying
+	// m_descriptorPool so queued VKRObjectDescriptorSet entries free from a live pool.
+	ForceDrainDestructionQueueForShutdown();
+	if (memoryManager)
+	{
+		try
+		{
+			memoryManager->cleanupBuffers(m_countCommandBufferFinished);
+		}
+		catch (...)
+		{
+		}
+	}
+
+	if (m_descriptorPool != VK_NULL_HANDLE)
+	{
+		vkDestroyDescriptorPool(m_logicalDevice, m_descriptorPool, nullptr);
+		m_descriptorPool = VK_NULL_HANDLE;
+	}
 
 	// destroy memory manager
 	memoryManager.reset();
@@ -2385,6 +2363,8 @@ void VulkanRenderer::ShutdownDecoupledPresent()
 	if (m_logicalDevice != VK_NULL_HANDLE)
 	{
 		WaitDeviceIdle();
+		if (st.renderPass != VK_NULL_HANDLE)
+			EvictBackbufferBlitPipelinesForRenderPass(st.renderPass);
 		for (int i = 0; i < DecoupledPresentState::kPresentInFlight; ++i)
 		{
 			if (st.presentFences[i] != VK_NULL_HANDLE)
@@ -2946,6 +2926,13 @@ VkRenderPass VulkanRenderer::GetRenderTargetRenderPass(bool mainWindow) const
 	if (mainWindow && m_mainDecoupledPresent)
 		return m_mainDecoupledPresent->renderPass;
 	return GetChainInfo(mainWindow).m_swapchainRenderPass;
+}
+
+VkFormat VulkanRenderer::GetRenderTargetFormat(bool mainWindow) const
+{
+	if (mainWindow && m_mainDecoupledPresent)
+		return m_mainDecoupledPresent->format;
+	return GetChainInfo(mainWindow).m_surfaceFormat.format;
 }
 
 VkFramebuffer VulkanRenderer::GetRenderTargetFramebuffer(bool mainWindow) const
@@ -4305,22 +4292,30 @@ VkPipeline VulkanRenderer::backbufferBlit_createGraphicsPipeline(VkDescriptorSet
 {
 	RendererShaderVk* vertexRendererShader = static_cast<RendererShaderVk*>(shader->GetVertexShader());
 	RendererShaderVk* fragmentRendererShader = static_cast<RendererShaderVk*>(shader->GetFragmentShader());
+	VkShaderModule vertexModule = vertexRendererShader ? vertexRendererShader->GetShaderModule() : VK_NULL_HANDLE;
+	VkShaderModule fragmentModule = fragmentRendererShader ? fragmentRendererShader->GetShaderModule() : VK_NULL_HANDLE;
+	const VkRenderPass renderPass = GetRenderTargetRenderPass(!padView);
+	const VkFormat targetFormat = GetRenderTargetFormat(!padView);
 
-	uint64 hash = 0;
-	hash += (uint64)vertexRendererShader;
-	hash += (uint64)fragmentRendererShader;
-	hash += ((uint64)padView) << 1;
+	const VKRBackbufferBlit::PipelineKey cacheKey = VKRBackbufferBlit::MakePipelineKey(
+		vertexRendererShader,
+		vertexModule,
+		fragmentRendererShader,
+		fragmentModule,
+		descriptorLayout,
+		renderPass,
+		targetFormat,
+		padView);
 
-	const auto it = m_backbufferBlitPipelineCache.find(hash);
-	if (it != m_backbufferBlitPipelineCache.cend())
-		return it->second;
+	if (VkPipeline cachedPipeline = m_backbufferBlitPipelineCache.Find(cacheKey); cachedPipeline != VK_NULL_HANDLE)
+		return cachedPipeline;
 
 	std::vector<VkPipelineShaderStageCreateInfo> shaderStages;
 	if (vertexRendererShader)
-		shaderStages.emplace_back(CreatePipelineShaderStageCreateInfo(VK_SHADER_STAGE_VERTEX_BIT, vertexRendererShader->GetShaderModule(), "main"));
+		shaderStages.emplace_back(CreatePipelineShaderStageCreateInfo(VK_SHADER_STAGE_VERTEX_BIT, vertexModule, "main"));
 
 	if (fragmentRendererShader)
-		shaderStages.emplace_back(CreatePipelineShaderStageCreateInfo(VK_SHADER_STAGE_FRAGMENT_BIT, fragmentRendererShader->GetShaderModule(), "main"));
+		shaderStages.emplace_back(CreatePipelineShaderStageCreateInfo(VK_SHADER_STAGE_FRAGMENT_BIT, fragmentModule, "main"));
 
 	VkPipelineVertexInputStateCreateInfo vertexInputInfo{};
 	vertexInputInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
@@ -4399,7 +4394,7 @@ VkPipeline VulkanRenderer::backbufferBlit_createGraphicsPipeline(VkDescriptorSet
 	pipelineInfo.pMultisampleState = &multisampling;
 	pipelineInfo.pColorBlendState = &colorBlending;
 	pipelineInfo.layout = m_pipelineLayout;
-	pipelineInfo.renderPass = GetRenderTargetRenderPass(!padView);
+	pipelineInfo.renderPass = renderPass;
 	pipelineInfo.subpass = 0;
 	pipelineInfo.basePipelineHandle = VK_NULL_HANDLE;
 
@@ -4412,7 +4407,11 @@ VkPipeline VulkanRenderer::backbufferBlit_createGraphicsPipeline(VkDescriptorSet
 		throw std::runtime_error(fmt::format("Failed to create graphics pipeline: {}", result));
 	}
 
-	m_backbufferBlitPipelineCache[hash] = pipeline;
+	if (!m_backbufferBlitPipelineCache.Insert(cacheKey, pipeline))
+	{
+		vkDestroyPipeline(m_logicalDevice, pipeline, nullptr);
+		return m_backbufferBlitPipelineCache.Find(cacheKey);
+	}
 	m_pipeline_cache_semaphore.notify();
 
 	return pipeline;
@@ -4471,6 +4470,8 @@ void VulkanRenderer::RecreateSwapchain(bool mainWindow, bool skipCreate)
 	}
 
 	chainInfo.swapchainImageIndex = -1;
+	if (chainInfo.m_swapchainRenderPass != VK_NULL_HANDLE)
+		EvictBackbufferBlitPipelinesForRenderPass(chainInfo.m_swapchainRenderPass);
 	chainInfo.Cleanup();
 	chainInfo.m_desiredExtent = size;
 	if(!skipCreate)
@@ -4839,7 +4840,9 @@ void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutpu
 	scissor.extent = targetExtent;
 	vkCmdSetScissor(m_state.currentCommandBuffer, 0, 1, &scissor);
 
-	auto descriptSet = backbufferBlit_createDescriptorSet(m_swapchainDescriptorSetLayout, texViewVk, useLinearTexFilter);
+	auto* vkObjDescriptorSet = backbufferBlit_createDescriptorSet(m_swapchainDescriptorSetLayout, texViewVk, useLinearTexFilter);
+	vkObjDescriptorSet->flagForCurrentCommandBuffer();
+	texViewVk->GetBaseImage()->GetImageObj()->flagForCurrentCommandBuffer();
 
 	vkCmdBeginRenderPass(m_state.currentCommandBuffer, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
 
@@ -4860,7 +4863,7 @@ void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutpu
 
 	auto outputUniformOffset = uniformData_uploadUniformDataBufferGetOffset({(uint8*)&outputUniforms, sizeof(decltype(outputUniforms))});
 
-	vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 0, 1, &descriptSet,
+	vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 0, 1, &vkObjDescriptorSet->descriptorSet,
 		1, &outputUniformOffset);
 
 	vkCmdDraw(m_state.currentCommandBuffer, 6, 1, 0, 0);
@@ -4897,17 +4900,14 @@ void VulkanRenderer::CreateDescriptorPool()
 		UnrecoverableError("Failed to create descriptor pool!");
 }
 
-VkDescriptorSet VulkanRenderer::backbufferBlit_createDescriptorSet(VkDescriptorSetLayout descriptor_set_layout, LatteTextureViewVk* texViewVk, bool useLinearTexFilter)
+VKRObjectDescriptorSet* VulkanRenderer::backbufferBlit_createDescriptorSet(VkDescriptorSetLayout descriptor_set_layout, LatteTextureViewVk* texViewVk, bool useLinearTexFilter)
 {
 	auto* view = texViewVk->GetSamplerView(LatteTextureViewVk::LATTE_RGBA_SWIZZLE);
 	VkSampler sampler = texViewVk->GetDefaultTextureSampler(useLinearTexFilter);
-	uint64 hash = 0;
-	hash += (uint64)view;
-	hash += (uint64)sampler;
+	const auto key = VKRBackbufferBlit::MakeDescriptorKey(view, view->GetUniqueId(), sampler, descriptor_set_layout);
 
-	const auto it = m_backbufferBlitDescriptorSetCache.find(hash);
-	if (it != m_backbufferBlitDescriptorSetCache.cend())
-		return it->second;
+	if (auto* cached = m_backbufferBlitDescriptorSetCache.Find(key))
+		return cached;
 
 	VkDescriptorSetAllocateInfo allocInfo = {};
 	allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -4915,10 +4915,13 @@ VkDescriptorSet VulkanRenderer::backbufferBlit_createDescriptorSet(VkDescriptorS
 	allocInfo.descriptorSetCount = 1;
 	allocInfo.pSetLayouts = &descriptor_set_layout;
 
-	VkDescriptorSet result;
+	VkDescriptorSet result = VK_NULL_HANDLE;
 	if (vkAllocateDescriptorSets(m_logicalDevice, &allocInfo, &result) != VK_SUCCESS)
 		UnrecoverableError("Failed to allocate descriptor sets for backbuffer blit");
-	performanceMonitor.vk.numDescriptorSets.increment();
+
+	auto* vkObjDS = new VKRObjectDescriptorSet();
+	vkObjDS->descriptorSet = result;
+	vkObjDS->addRef(view);
 
 	VkDescriptorImageInfo imageInfo = {};
 	imageInfo.imageLayout = static_cast<LatteTextureVk*>(texViewVk->baseTexture)->GetDefaultLayout();
@@ -4949,12 +4952,76 @@ VkDescriptorSet VulkanRenderer::backbufferBlit_createDescriptorSet(VkDescriptorS
 	uniformBufferInfo.range = sizeof(RendererOutputShader::OutputUniformVariables);
 	uniformBufferWrite.pBufferInfo = &uniformBufferInfo;
 
-
 	vkUpdateDescriptorSets(m_logicalDevice, std::size(descriptorWrites), descriptorWrites, 0, nullptr);
 	performanceMonitor.vk.numDescriptorSamplerTextures.increment();
+	performanceMonitor.vk.numDescriptorDynUniformBuffers.increment();
 
-	m_backbufferBlitDescriptorSetCache[hash] = result;
-	return result;
+	const bool inserted = m_backbufferBlitDescriptorSetCache.Insert(key, texViewVk->GetUniqueId(), vkObjDS);
+	cemu_assert_debug(inserted);
+	return vkObjDS;
+}
+
+void VulkanRenderer::releaseBackbufferBlitDescriptorSet(VKRObjectDescriptorSet* vkObjDS)
+{
+	if (!vkObjDS)
+		return;
+	performanceMonitor.vk.numDescriptorSamplerTextures.decrement();
+	performanceMonitor.vk.numDescriptorDynUniformBuffers.decrement();
+	ReleaseDestructibleObject(vkObjDS);
+}
+
+void VulkanRenderer::ClearBackbufferBlitDescriptorCache()
+{
+	m_backbufferBlitDescriptorSetCache.Clear(
+		[this](VKRObjectDescriptorSet* vkObjDS)
+		{
+			releaseBackbufferBlitDescriptorSet(vkObjDS);
+		});
+}
+
+void VulkanRenderer::ClearBackbufferBlitPipelineCache()
+{
+	m_backbufferBlitPipelineCache.Clear(
+		[this](VkPipeline pipeline)
+		{
+			if (pipeline != VK_NULL_HANDLE && m_logicalDevice != VK_NULL_HANDLE)
+				vkDestroyPipeline(m_logicalDevice, pipeline, nullptr);
+		});
+}
+
+void VulkanRenderer::EvictBackbufferBlitPipelinesForRenderPass(VkRenderPass renderPass)
+{
+	if (renderPass == VK_NULL_HANDLE)
+		return;
+	m_backbufferBlitPipelineCache.EvictByRenderPass(
+		VKRBackbufferBlit::HandleToU64(renderPass),
+		[this](VkPipeline pipeline)
+		{
+			if (pipeline != VK_NULL_HANDLE && m_logicalDevice != VK_NULL_HANDLE)
+				vkDestroyPipeline(m_logicalDevice, pipeline, nullptr);
+		});
+}
+
+void VulkanRenderer::InvalidateTextureDescriptorCaches()
+{
+	ClearBackbufferBlitDescriptorCache();
+	for (auto& bound : m_state.boundTexture)
+		bound = nullptr;
+	m_state.activeVertexDS = nullptr;
+	m_state.activePixelDS = nullptr;
+	m_state.activeGeometryDS = nullptr;
+	m_state.descriptorSetsChanged = true;
+	ProcessDestructionQueue();
+}
+
+void VulkanRenderer::notifyDescriptorSetInfoDeleted(const VkDescriptorSetInfo* dsInfo)
+{
+	if (m_state.activeVertexDS == dsInfo)
+		m_state.activeVertexDS = nullptr;
+	if (m_state.activePixelDS == dsInfo)
+		m_state.activePixelDS = nullptr;
+	if (m_state.activeGeometryDS == dsInfo)
+		m_state.activeGeometryDS = nullptr;
 }
 
 void VulkanRenderer::renderTarget_setViewport(float x, float y, float width, float height, float nearZ, float farZ, bool halfZ)
@@ -5053,47 +5120,49 @@ void VulkanRenderer::ProcessDestructionQueue()
 	m_spinlockDestructionQueue.unlock();
 }
 
-void VulkanRenderer::DrainDestructionQueueForShutdown() noexcept
+void VulkanRenderer::ForceDrainDestructionQueueForShutdown() noexcept
 {
-	while (!m_destructionQueue.empty())
+	try
 	{
-		const size_t beforeSize = m_destructionQueue.size();
-		try
-		{
-			ProcessDestructionQueue();
-		}
-		catch (const std::exception& ex)
+		const auto drainResult = VKRBackbufferBlit::ForceDrainDestructionQueueAfterDeviceIdle(
+			m_destructionQueue,
+			m_numSubmittedCmdBuffers,
+			m_countCommandBufferFinished,
+			[this]() { m_spinlockDestructionQueue.lock(); },
+			[this]() { m_spinlockDestructionQueue.unlock(); },
+			[](VKRDestructibleObject* obj) { return obj->canDestroy(); },
+			[](VKRDestructibleObject* obj) { delete obj; });
+		if (drainResult.remaining > 0)
 		{
 			try
 			{
-				cemuLog_log(LogType::Force, "VulkanRenderer::~VulkanRenderer: ignoring destruction queue error: {}", ex.what());
+				cemuLog_log(LogType::Force,
+					"VulkanRenderer::ForceDrainDestructionQueueForShutdown: {} queued object(s) left undestroyed with non-zero refcount",
+					drainResult.remaining);
 			}
 			catch (...)
 			{
 			}
-			break;
+		}
+	}
+	catch (const std::exception& ex)
+	{
+		try
+		{
+			cemuLog_log(LogType::Force, "VulkanRenderer::ForceDrainDestructionQueueForShutdown: ignoring destruction queue error: {}", ex.what());
 		}
 		catch (...)
 		{
-			try
-			{
-				cemuLog_log(LogType::Force, "VulkanRenderer::~VulkanRenderer: ignoring unknown destruction queue error");
-			}
-			catch (...)
-			{
-			}
-			break;
 		}
-		if (m_destructionQueue.size() == beforeSize)
+	}
+	catch (...)
+	{
+		try
 		{
-			try
-			{
-				cemuLog_log(LogType::Force, "VulkanRenderer::~VulkanRenderer: {} object(s) remained in destruction queue with active references; stopping drain", beforeSize);
-			}
-			catch (...)
-			{
-			}
-			break;
+			cemuLog_log(LogType::Force, "VulkanRenderer::ForceDrainDestructionQueueForShutdown: ignoring unknown destruction queue error");
+		}
+		catch (...)
+		{
 		}
 	}
 }
@@ -5111,6 +5180,7 @@ VkDescriptorSetInfo::~VkDescriptorSetInfo()
 	performanceMonitor.vk.numDescriptorStorageBuffers.decrement(statsNumStorageBuffers);
 
 	auto renderer = VulkanRenderer::GetInstance();
+	renderer->notifyDescriptorSetInfoDeleted(this);
 	renderer->ReleaseDestructibleObject(m_vkObjDescriptorSet);
 	m_vkObjDescriptorSet = nullptr;
 }
@@ -5303,11 +5373,19 @@ void VulkanRenderer::texture_setLatteTexture(LatteTextureView* textureView, uint
 
 void VulkanRenderer::texture_notifyDelete(LatteTextureViewVk* textureView)
 {
+	if (!textureView)
+		return;
 	for (auto& bound : m_state.boundTexture)
 	{
 		if (bound == textureView)
 			bound = nullptr;
 	}
+	m_backbufferBlitDescriptorSetCache.EvictByOwner(
+		textureView->GetUniqueId(),
+		[this](VKRObjectDescriptorSet* vkObjDS)
+		{
+			releaseBackbufferBlitDescriptorSet(vkObjDS);
+		});
 }
 
 void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, sint32 effectiveSrcX, sint32 effectiveSrcY, sint32 srcSlice, LatteTexture* dst, sint32 dstMip, sint32 effectiveDstX, sint32 effectiveDstY, sint32 dstSlice, sint32 effectiveCopyWidth, sint32 effectiveCopyHeight, sint32 srcDepth)
@@ -5420,12 +5498,11 @@ LatteTextureReadbackInfo* VulkanRenderer::texture_createReadback(LatteTextureVie
 	return result;
 }
 
-uint32 s_vkCurrentUniqueId = 0;
+std::atomic<uint64> s_vkCurrentUniqueId{ 0 };
 
 uint64 VulkanRenderer::GenUniqueId()
 {
-	s_vkCurrentUniqueId++;
-	return s_vkCurrentUniqueId;
+	return s_vkCurrentUniqueId.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
 void VulkanRenderer::streamout_setupXfbBuffer(uint32 bufferIndex, sint32 ringBufferOffset, uint32 rangeAddr, uint32 rangeSize)
@@ -5687,6 +5764,8 @@ VKRObjectTexture::~VKRObjectTexture()
 
 VKRObjectTextureView::VKRObjectTextureView(VKRObjectTexture* tex, VkImageView view)
 {
+	if (auto* vkr = VulkanRenderer::GetInstance())
+		m_uniqueId = vkr->GenUniqueId();
 	m_textureImageView = view;
 	this->addRef(tex);
 	performanceMonitor.vk.numImageViews.increment();

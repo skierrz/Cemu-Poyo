@@ -242,7 +242,10 @@ void LatteAsyncCommands_checkAndExecute()
 			LatteBufferCache_processDeallocations();
 			LatteBufferCache_UnloadAll();
 			LatteIndices_invalidateAll();
+			LatteRenderTarget_ResetLastTvFrame();
 			LatteTC_UnloadAllTextures();
+			if (g_renderer)
+				g_renderer->InvalidateTextureDescriptorCaches();
 			s_gpuCacheInvalidateCompletedGen.fetch_add(1u, std::memory_order_release);
 		}
 		else
