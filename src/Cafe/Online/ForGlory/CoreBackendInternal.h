@@ -377,6 +377,9 @@ namespace ForGloryOnline::CoreBackend::Detail
 			const std::function<void(int32_t frame, uint32_t* checksumOut)>& onSave,
 			const std::function<bool(int32_t frame)>& onLoad,
 			std::vector<Rollback::GekkoAdvanceOp>& outOps) override;
+		bool TryFlushPrepaidRollback(
+			const std::function<bool(int32_t frame)>& onLoad,
+			std::vector<Rollback::GekkoAdvanceOp>& outOps) override;
 		void PaceAndSampleSubframe(uint64_t nextInputFrame,
 		                           const std::function<Rollback::PadInput(double phase)>& sampleLocal) override;
 		bool OnHardwareGcReport(uint32_t adapterIndex, uint32_t port,

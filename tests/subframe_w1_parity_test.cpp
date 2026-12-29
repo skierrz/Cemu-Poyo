@@ -595,15 +595,19 @@ namespace
 			p0.PaceAndSampleSubframe(5, nullptr);
 			W1_CHECK(p0.IsPrepaidRollbackPending());
 
-			// Mirror Rollback.cpp:2808 guard: when IsPrepaidRollbackPending() is true, SKIP
-			// SampleLocalNetInput() and pass empty PadInput{}.
+			// Mirror Rollback.cpp guard: attempt TryFlushPrepaidRollback FIRST without calling
+			// SampleLocalNetInput(), and only sample real live input when no prepaid rollback ran.
 			int liveSamplerCalls = 0;
-			const Rollback::PadInput localIn = p0.IsPrepaidRollbackPending()
-				? Rollback::PadInput{}
-				: (++liveSamplerCalls, MakeGcPadInput(GameCube::BTN_Y));
+			bool stepped = false;
+			if (p0.IsPrepaidRollbackPending())
+				stepped = p0.TryFlushPrepaidRollback(Rollback::WiiuNetAdapter::NowUs(), noLoad, ops0);
+			if (!stepped && !p0.IsDisconnected())
+			{
+				const Rollback::PadInput fallbackLive = (++liveSamplerCalls, MakeGcPadInput(GameCube::BTN_Y));
+				stepped = p0.StepSession(fallbackLive, Rollback::WiiuNetAdapter::NowUs(), noLoad, ops0, false);
+			}
+			W1_CHECK(stepped);
 			W1_CHECK(liveSamplerCalls == 0);
-
-			W1_CHECK(p0.StepSession(localIn, Rollback::WiiuNetAdapter::NowUs(), noLoad, ops0, false));
 			W1_CHECK(!p0.IsPrepaidRollbackPending());
 			W1_CHECK(!ops0.empty());
 			for (const auto& op : ops0)
@@ -624,6 +628,94 @@ namespace
 
 			p0.Shutdown(true);
 			p1.Shutdown(true);
+		}
+
+		// 3. P1 Regression: Prepaid-pending fallthrough MUST sample & submit REAL live input
+		//    (NEVER dummy all-zero PadInput{}), and onLoad failure MUST fail closed (IsDisconnected() == true)!
+		{
+			Rollback::WiiuNetAdapter p0;
+			Rollback::WiiuNetAdapter p1;
+			W1_CHECK(OpenAndHandshakePair(p0, p1, /*localDelay=*/1, /*enableEarlyInputs=*/false, /*periodUs=*/16683u));
+			if (g_failures == 0)
+			{
+				p0.SetDeferLateRxMsOverride(0.0);
+				auto okLoad = [](int32_t) -> bool { return true; };
+				auto failLoad = [](int32_t) -> bool { return false; };
+				std::vector<Rollback::WiiuNetAdvanceOp> ops0;
+				std::vector<Rollback::WiiuNetAdvanceOp> ops1;
+				const Rollback::PadInput neutral = MakeGcPadInput(0u);
+				const uint64_t tStart = Rollback::WiiuNetAdapter::NowUs();
+				for (int f = 0; f <= 1; ++f)
+				{
+					const uint64_t now = tStart + static_cast<uint64_t>(f) * 1000ull;
+					W1_CHECK(p0.StepSession(neutral, now, okLoad, ops0, false));
+					W1_CHECK(p1.StepSession(neutral, now, okLoad, ops1, false));
+				}
+				for (int f = 2; f <= 4; ++f)
+					W1_CHECK(p0.StepSession(neutral, Rollback::WiiuNetAdapter::NowUs(), okLoad, ops0, false));
+				for (int f = 2; f <= 3; ++f)
+				{
+					const uint64_t now = Rollback::WiiuNetAdapter::NowUs();
+					p1.PollNetwork(now, false);
+					W1_CHECK(p1.StepSession(MakeGcPadInput(GameCube::BTN_A), now, okLoad, ops1, false));
+				}
+
+				// Case A: Arm prepaid rollback, then drain pending rollback BEFORE TryFlushPrepaidRollback
+				// so TryFlushPrepaidRollback returns false (simulating already-resolved misprediction).
+				// Caller MUST fall through to sample real live BTN_Z (never dummy 0)!
+				p0.PaceAndSampleSubframe(5, nullptr);
+				W1_CHECK(p0.IsPrepaidRollbackPending());
+				W1_CHECK(p0.FlushPendingRollback(Rollback::WiiuNetAdapter::NowUs(), okLoad, ops0));
+				W1_CHECK(p0.IsPrepaidRollbackPending()); // Still armed until TryFlushPrepaidRollback consumes it
+
+				int fallbackSampleCount = 0;
+				bool steppedA = false;
+				if (p0.IsPrepaidRollbackPending())
+					steppedA = p0.TryFlushPrepaidRollback(Rollback::WiiuNetAdapter::NowUs(), okLoad, ops0);
+				W1_CHECK(!steppedA);
+				W1_CHECK(!p0.IsPrepaidRollbackPending());
+				W1_CHECK(!p0.IsDisconnected());
+				if (!steppedA && !p0.IsDisconnected())
+				{
+					const Rollback::PadInput realLiveZ = (++fallbackSampleCount, MakeGcPadInput(GameCube::BTN_Z));
+					steppedA = p0.StepSession(realLiveZ, Rollback::WiiuNetAdapter::NowUs(), okLoad, ops0, false);
+				}
+				W1_CHECK(steppedA);
+				W1_CHECK(fallbackSampleCount == 1);
+				// Confirm P0 submitted real BTN_Z (target frame = 5 + delay 1 = 6), NOT dummy 0!
+				std::array<uint16_t, 8> confirmedBtns{};
+				// Advance 2 more frames so frame 6 is confirmed on P0.
+				for (int f = 0; f < 2; ++f)
+				{
+					const uint64_t now = Rollback::WiiuNetAdapter::NowUs();
+					p1.PollNetwork(now, false);
+					(void)p1.StepSession(neutral, now, okLoad, ops1, false);
+					p0.PollNetwork(now, false);
+					(void)p0.StepSession(neutral, now, okLoad, ops0, false);
+				}
+				const bool gotF6 = p0.GetConfirmedFrameButtons(6, confirmedBtns);
+				W1_CHECK(gotF6 && confirmedBtns[0] == GameCube::BTN_Z);
+
+				// Case B: Arm prepaid rollback and fail onLoad -> MUST fail closed (IsDisconnected() == true)
+				// and MUST NOT fall through to live StepSession!
+				for (int f = 0; f < 2; ++f)
+					(void)p0.StepSession(neutral, Rollback::WiiuNetAdapter::NowUs(), okLoad, ops0, false);
+				for (int f = 0; f < 3; ++f)
+				{
+					const uint64_t now = Rollback::WiiuNetAdapter::NowUs();
+					p1.PollNetwork(now, false);
+					(void)p1.StepSession(MakeGcPadInput(GameCube::BTN_L), now, okLoad, ops1, false);
+				}
+				p0.PaceAndSampleSubframe(10, nullptr);
+				W1_CHECK(p0.IsPrepaidRollbackPending());
+				const bool flushedFail = p0.TryFlushPrepaidRollback(Rollback::WiiuNetAdapter::NowUs(), failLoad, ops0);
+				W1_CHECK(!flushedFail);
+				W1_CHECK(!p0.IsPrepaidRollbackPending());
+				W1_CHECK(p0.IsDisconnected());
+
+				p0.Shutdown(true);
+				p1.Shutdown(true);
+			}
 		}
 
 		std::printf("[OK] TestW1_3_PadMonotonicInputAtAndPrepaidRollbackGuard\n");

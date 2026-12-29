@@ -1421,6 +1421,15 @@ namespace Rollback
 		                 std::vector<WiiuNetAdvanceOp>& outOps,
 		                 bool blockingWait = true);
 
+		// Attempts to execute an armed PacedSleepLead pre-paid rollback without submitting live input.
+		// Returns true iff pre-paid rollback resim ops were produced in outOps.
+		// Returns false if no prepaid rollback was pending, if pending rollbacks resolved before
+		// flush (caller must then sample real live input and call StepSession), or if onLoad failed
+		// (sets m_disconnected=true so caller fails closed without submitting dummy input).
+		bool TryFlushPrepaidRollback(uint64_t nowUs,
+		                             const std::function<bool(int32_t frame)>& onLoad,
+		                             std::vector<WiiuNetAdvanceOp>& outOps);
+
 		// Drains any pending rollback without advancing past the current frame (useful at match tail).
 		bool FlushPendingRollback(uint64_t nowUs,
 		                          const std::function<bool(int32_t frame)>& onLoad,

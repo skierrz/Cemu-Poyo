@@ -87,6 +87,9 @@ namespace Rollback
 			const std::function<void(int32_t frame, uint32_t* checksumOut)>& onSave,
 			const std::function<bool(int32_t frame)>& onLoad,
 			std::vector<GekkoAdvanceOp>& outOps) = 0;
+		virtual bool TryFlushPrepaidRollback(
+			const std::function<bool(int32_t frame)>& /*onLoad*/,
+			std::vector<GekkoAdvanceOp>& /*outOps*/) { return false; }
 		virtual void PaceAndSampleSubframe(uint64_t nextInputFrame,
 		                                   const std::function<PadInput(double phase)>& sampleLocal) = 0;
 		virtual bool OnHardwareGcReport(uint32_t /*adapterIndex*/, uint32_t /*port*/,
@@ -117,59 +120,110 @@ namespace Rollback
 	public:
 		RollbackNet() = default;
 		~RollbackNet();
-		void SetTransportAdapter(ITransportAdapter* adapter) noexcept { m_transport = adapter; }
-		ITransportAdapter* GetTransportAdapter() const noexcept { return m_transport; }
+		void SetTransportAdapter(ITransportAdapter* adapter) noexcept;
+		ITransportAdapter* GetTransportAdapter() const noexcept
+		{
+			return m_transport.load(std::memory_order_acquire);
+		}
 		void SetMappedSamplerFn(std::function<bool(PadInput&)> fn) { m_mappedSamplerFn = std::move(fn); }
 		bool TryGetMappedPadAt(GameCube::Clock::time_point due, PadInput& out) const noexcept;
 		bool IsPrepaidRollbackPending() const noexcept
 		{
-			return m_transport ? m_transport->IsPrepaidRollbackPending() : false;
+			ITransportAdapter* tr = m_transport.load(std::memory_order_acquire);
+			return tr ? tr->IsPrepaidRollbackPending() : false;
+		}
+		bool TryFlushPrepaidRollback(
+			const std::function<bool(int32_t frame)>& onLoad,
+			std::vector<GekkoAdvanceOp>& outOps)
+		{
+			ITransportAdapter* tr = m_transport.load(std::memory_order_acquire);
+			return tr ? tr->TryFlushPrepaidRollback(onLoad, outOps) : false;
 		}
 		void NotifyFrameChecksum(int32_t frame, uint64_t ramHash, uint32_t gameplayCrc)
 		{
-			if (m_transport)
-				m_transport->OnFrameChecksum(frame, ramHash, gameplayCrc);
+			if (ITransportAdapter* tr = m_transport.load(std::memory_order_acquire))
+				tr->OnFrameChecksum(frame, ramHash, gameplayCrc);
 		}
 		void RequestStop() noexcept
 		{
 			m_stopRequested.store(true, std::memory_order_release);
-			if (m_transport)
-				m_transport->RequestStop();
+			if (ITransportAdapter* tr = m_transport.load(std::memory_order_acquire))
+				tr->RequestStop();
 		}
 		size_t SendDisconnectBurstOnly(uint32_t burstCount = 3u) noexcept
 		{
-			if (m_transport)
-				return m_transport->SendDisconnectBurstOnly(burstCount);
+			if (ITransportAdapter* tr = m_transport.load(std::memory_order_acquire))
+				return tr->SendDisconnectBurstOnly(burstCount);
 			return 0u;
 		}
 		void SetPostMatchStallTimeoutMs(uint32_t timeoutMs) noexcept
 		{
 			const uint64_t ns = static_cast<uint64_t>(timeoutMs) * 1'000'000ULL;
 			m_postMatchStallTimeoutNs.store(ns, std::memory_order_release);
-			if (m_transport)
-				m_transport->SetPostMatchStallTimeoutUs(static_cast<uint64_t>(timeoutMs) * 1000ULL);
+			if (ITransportAdapter* tr = m_transport.load(std::memory_order_acquire))
+				tr->SetPostMatchStallTimeoutUs(static_cast<uint64_t>(timeoutMs) * 1000ULL);
 		}
 		size_t FlushMatchEndInputTail(uint32_t tailFrames = 8u) noexcept;
 		bool InitFromEnv();
-		bool IsConfigured() const { return m_transport ? m_transport->IsConfigured() : m_configured.load(std::memory_order_acquire); }
-		bool IsConnected() const { return m_transport ? m_transport->IsConnected() : m_connected.load(std::memory_order_acquire); }
-		bool HasPeerDisconnected() const { return m_transport ? m_transport->HasPeerDisconnected() : m_peerDisconnected.load(std::memory_order_acquire); }
+		bool IsConfigured() const
+		{
+			ITransportAdapter* tr = m_transport.load(std::memory_order_acquire);
+			return tr ? tr->IsConfigured() : m_configured.load(std::memory_order_acquire);
+		}
+		bool IsConnected() const
+		{
+			ITransportAdapter* tr = m_transport.load(std::memory_order_acquire);
+			return tr ? tr->IsConnected() : m_connected.load(std::memory_order_acquire);
+		}
+		bool HasPeerDisconnected() const
+		{
+			ITransportAdapter* tr = m_transport.load(std::memory_order_acquire);
+			return tr ? tr->HasPeerDisconnected() : m_peerDisconnected.load(std::memory_order_acquire);
+		}
 		uint64_t GetLiveStallMs() const;
 		NetHudMetrics BuildNetHudMetrics() const;
 		bool IsRoomMode() const { return m_roomMode; }
 		bool SubframeEnabled() const { return m_subframeEnabled; }
-		bool IsGCMode() const { return m_transport ? m_transport->IsGCMode() : m_gcMode; }
-		uint8_t GcSlotMask() const { return m_transport ? m_transport->GcSlotMask() : m_gcSlotMask; }
+		bool IsGCMode() const
+		{
+			ITransportAdapter* tr = m_transport.load(std::memory_order_acquire);
+			return tr ? tr->IsGCMode() : m_gcMode;
+		}
+		uint8_t GcSlotMask() const
+		{
+			ITransportAdapter* tr = m_transport.load(std::memory_order_acquire);
+			return tr ? tr->GcSlotMask() : m_gcSlotMask;
+		}
 		bool IsSlotGC(int slot) const { return slot >= 0 && slot < kMaxNetPlayers && ((GcSlotMask() & (1u << slot)) != 0); }
-		uint32_t GcLocalPort() const { return m_transport ? m_transport->GcLocalPort() : m_gcLocalPort; }
+		uint32_t GcLocalPort() const
+		{
+			ITransportAdapter* tr = m_transport.load(std::memory_order_acquire);
+			return tr ? tr->GcLocalPort() : m_gcLocalPort;
+		}
 		uint8_t ActiveSlotMask() const;
-		int LocalPlayer() const { return m_transport ? m_transport->LocalPlayer() : m_localPlayer; }
-		int NumPlayers() const { return m_transport ? m_transport->NumPlayers() : m_numPlayers; }
-		int InputDelay() const { return m_transport ? m_transport->InputDelay() : m_inputDelay; }
+		int LocalPlayer() const
+		{
+			ITransportAdapter* tr = m_transport.load(std::memory_order_acquire);
+			return tr ? tr->LocalPlayer() : m_localPlayer;
+		}
+		int NumPlayers() const
+		{
+			ITransportAdapter* tr = m_transport.load(std::memory_order_acquire);
+			return tr ? tr->NumPlayers() : m_numPlayers;
+		}
+		int InputDelay() const
+		{
+			ITransportAdapter* tr = m_transport.load(std::memory_order_acquire);
+			return tr ? tr->InputDelay() : m_inputDelay;
+		}
 		int MaxRollback() const { return m_maxRollback; }
 		uint64_t StartBootFrame() const { return m_startBootFrame; }
 		uint64_t SessionFrames() const { return m_sessionFrames; }
-		uint64_t SessionRtc() const { return m_transport ? m_transport->SessionRtc() : m_rtc; }
+		uint64_t SessionRtc() const
+		{
+			ITransportAdapter* tr = m_transport.load(std::memory_order_acquire);
+			return tr ? tr->SessionRtc() : m_rtc;
+		}
 		int32_t CurrentGekkoFrame() const;
 		int32_t ConfirmedGekkoFrame() const;
 		std::string LastError() const;
@@ -208,19 +262,20 @@ namespace Rollback
 		bool StartSession(uint64_t localRamHash, uint64_t localThrHash, uint64_t timeoutMs = 30000);
 		bool StartPreMatchAsync(uint64_t timeoutMs = 30000)
 		{
-			return m_transport ? m_transport->StartPreMatchAsync(timeoutMs) : false;
+			ITransportAdapter* tr = m_transport.load(std::memory_order_acquire);
+			return tr ? tr->StartPreMatchAsync(timeoutMs) : false;
 		}
 		PreMatchConnectState PollPreMatchAsync(uint64_t* elapsedMsOut = nullptr) const
 		{
-			if (m_transport)
-				return m_transport->PollPreMatchAsync(elapsedMsOut);
+			if (ITransportAdapter* tr = m_transport.load(std::memory_order_acquire))
+				return tr->PollPreMatchAsync(elapsedMsOut);
 			if (elapsedMsOut) *elapsedMsOut = 0u;
 			return IsConnected() ? PreMatchConnectState::Succeeded : PreMatchConnectState::Idle;
 		}
 		void CancelPreMatchAsync() noexcept
 		{
-			if (m_transport)
-				m_transport->CancelPreMatchAsync();
+			if (ITransportAdapter* tr = m_transport.load(std::memory_order_acquire))
+				tr->CancelPreMatchAsync();
 		}
 
 		// Pump UDP socket (including optional simulated latency queue) and demux BrawlOnline 'S' subframe suggestions.
@@ -247,7 +302,11 @@ namespace Rollback
 		BrawlOnline::HudSnapshot BuildHudSnapshot() const;
 		void PushTelemetryToBridge() const;
 
-		NetStats Stats() const { return m_transport ? m_transport->Stats() : m_stats; }
+		NetStats Stats() const
+		{
+			ITransportAdapter* tr = m_transport.load(std::memory_order_acquire);
+			return tr ? tr->Stats() : m_stats;
+		}
 		void LogSummary() const;
 		void Shutdown();
 
@@ -416,7 +475,7 @@ namespace Rollback
 
 		NetStats m_stats{};
 		std::atomic<uint64_t> m_postMatchStallTimeoutNs{ 0u };
-		ITransportAdapter* m_transport = nullptr;
+		std::atomic<ITransportAdapter*> m_transport{ nullptr };
 		std::function<bool(PadInput&)> m_mappedSamplerFn;
 		MappedInputSamplerT<PadInput> m_mappedSampler;
 	};

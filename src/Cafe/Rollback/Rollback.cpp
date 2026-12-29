@@ -2902,13 +2902,21 @@ namespace Rollback
 				return RestoreToFrame(static_cast<uint64_t>(static_cast<int64_t>(frame)), coreIndex, true);
 			};
 
-			// W1.3: Skip throwaway SampleLocalNetInput() on PacedSleepLead pre-paid rollback wakes
-			// so premature reads never advance PadMonotonic or eat short taps (BrawlOnline #399).
-			const bool skipPrepaidSample = g_net.IsPrepaidRollbackPending();
-			const PadInput localIn = skipPrepaidSample
-				? PadInput{}
-				: SampleLocalNetInput(nextLocalIdx, 0.0, /*useScheduledDue=*/true);
-			if (g_net.StepSession(localIn, saveFrameSlot, onLoad, g_netOps))
+			// W1.3: Flush armed PacedSleepLead pre-paid rollback BEFORE sampling live input so
+			// premature reads never advance PadMonotonic or eat short taps (BrawlOnline #399).
+			// If no prepaid rollback ran (e.g. pending misprediction resolved before flush),
+			// fall through and sample the real live input (never submitting dummy PadInput{}).
+			// If onLoad failed inside TryFlushPrepaidRollback, HasPeerDisconnected() is already
+			// true so we fail closed immediately without sampling or stepping.
+			bool stepped = false;
+			if (g_net.IsPrepaidRollbackPending())
+				stepped = g_net.TryFlushPrepaidRollback(onLoad, g_netOps);
+			if (!stepped && !g_net.HasPeerDisconnected())
+			{
+				const PadInput localIn = SampleLocalNetInput(nextLocalIdx, 0.0, /*useScheduledDue=*/true);
+				stepped = g_net.StepSession(localIn, saveFrameSlot, onLoad, g_netOps);
+			}
+			if (stepped)
 			{
 				const bool wasResim = g_resimulating.load(std::memory_order_relaxed);
 				g_netOpCursor = 0;

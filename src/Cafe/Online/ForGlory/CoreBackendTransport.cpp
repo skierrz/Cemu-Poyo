@@ -2037,6 +2037,47 @@ namespace ForGloryOnline::CoreBackend
 			return !outOps.empty();
 		}
 
+		bool WiiuNetCoreTransport::TryFlushPrepaidRollback(
+			const std::function<bool(int32_t frame)>& onLoad,
+			std::vector<Rollback::GekkoAdvanceOp>& outOps)
+		{
+			outOps.clear();
+			if (m_adapter.IsDisconnected())
+				return false;
+			m_scratchOps.clear();
+			const uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
+			if (!m_adapter.TryFlushPrepaidRollback(nowUs, onLoad, m_scratchOps))
+				return false;
+			if (!m_scratchOps.empty())
+			{
+				const int32_t firstFrame = m_scratchOps.front().frame;
+				m_burstEndFrame = m_scratchOps.back().frame;
+				if (m_scratchOps.front().rollingBack)
+					InvalidateChecksumsFrom(firstFrame);
+				if (m_cfg.mode == Rollback::WiiuNetWireMode::Smash4CrossplayHpad && firstFrame > 0)
+					FlushConfirmedChecksums(firstFrame - 1, nowUs);
+			}
+			outOps.reserve(m_scratchOps.size());
+			for (const auto& wop : m_scratchOps)
+			{
+				Rollback::GekkoAdvanceOp op{};
+				op.frame = wop.frame;
+				op.rollingBack = wop.rollingBack;
+				op.saveAfter = wop.saveAfter;
+				op.saveFrame = wop.saveFrame;
+				op.checksumOut = &m_scratchChecksum;
+				op.numPlayers = wop.numPlayers;
+				op.activeSlotMask = wop.activeSlotMask;
+				for (int s = 0; s < Rollback::kMaxNetPlayers; ++s)
+				{
+					op.inputs[s] = wop.inputs[s];
+					op.gcInputs[s] = wop.gcInputs[s];
+				}
+				outOps.push_back(op);
+			}
+			return !outOps.empty();
+		}
+
 		void WiiuNetCoreTransport::PaceAndSampleSubframe(uint64_t nextInputFrame,
 		                                                 const std::function<Rollback::PadInput(double phase)>& sampleLocal)
 		{
@@ -2057,7 +2098,13 @@ namespace ForGloryOnline::CoreBackend
 			if ((m_gcSlotMask & static_cast<uint8_t>(1u << localSlot)) == 0u)
 				return false;
 			const uint32_t chan = adapterIndex * static_cast<uint32_t>(GameCube::kNumPorts) + port;
-			if (chan != GcLocalPort())
+			// Lock-free cached port check on the 1000 Hz USB reader thread (never invoking
+			// InputManager or device_connected() mutexes per USB packet).
+			const int envPort = m_envGcPortOverride.load(std::memory_order_acquire);
+			const uint32_t cachedLocalPort = (envPort >= 0)
+				? static_cast<uint32_t>(std::min<int>(envPort, static_cast<int>(kMaxLocalGcPortIndex)))
+				: (m_gcLocalPort.load(std::memory_order_acquire) & kMaxLocalGcPortIndex);
+			if (chan != cachedLocalPort)
 				return false;
 			Rollback::PadInput sampled{};
 			sampled.hasRawGC = true;

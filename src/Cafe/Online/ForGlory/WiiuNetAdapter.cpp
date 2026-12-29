@@ -2285,17 +2285,16 @@ namespace Rollback
 
 		// PacedSleepLead pre-pay path: execute pending rollback resims BEFORE sampling/submitting
 		// this live frame's input, then PaceAndSampleSubframe finishes waiting the remaining slack.
-		if (m_prepaidRollbackPending.exchange(false, std::memory_order_acq_rel))
+		if (m_prepaidRollbackPending.load(std::memory_order_acquire))
 		{
 			const uint64_t rbStartUs = blockingWait ? NowUs() : nowUs;
-			if (FlushPendingRollback(rbStartUs, onLoad, outOps))
-			{
-				m_prepaidResimActive = true;
-				m_prepaidResimStartUs = rbStartUs;
-				m_prepaidResimFrames = static_cast<uint32_t>(outOps.size());
+			if (TryFlushPrepaidRollback(rbStartUs, onLoad, outOps))
 				return true;
-			}
-			m_pendingLiveDueUs = 0u;
+			// If onLoad failed inside FlushPendingRollback, m_disconnected is now true: fail closed
+			// rather than falling through to submit localInput on a torn-down session.
+			if (m_disconnected.load(std::memory_order_acquire) ||
+			    m_stopRequested.load(std::memory_order_acquire))
+				return false;
 		}
 
 		const wiiunet::InputBlob localBlob = PackPadInputToWiiuNetBlob(localInput, m_cfg.mode, m_cfg.gcMode);
@@ -2600,6 +2599,32 @@ namespace Rollback
 		return !outOps.empty();
 	}
 
+	bool WiiuNetAdapter::TryFlushPrepaidRollback(uint64_t nowUs,
+	                                             const std::function<bool(int32_t frame)>& onLoad,
+	                                             std::vector<WiiuNetAdvanceOp>& outOps)
+	{
+		wiiunet::mark_game_thread();
+		outOps.clear();
+		if (!m_prepaidRollbackPending.exchange(false, std::memory_order_acq_rel))
+			return false;
+		if (!m_connected.load(std::memory_order_acquire) ||
+		    m_stopRequested.load(std::memory_order_acquire) ||
+		    m_disconnected.load(std::memory_order_acquire))
+		{
+			m_pendingLiveDueUs = 0u;
+			return false;
+		}
+		if (FlushPendingRollback(nowUs, onLoad, outOps))
+		{
+			m_prepaidResimActive = true;
+			m_prepaidResimStartUs = nowUs;
+			m_prepaidResimFrames = static_cast<uint32_t>(outOps.size());
+			return true;
+		}
+		m_pendingLiveDueUs = 0u;
+		return false;
+	}
+
 	bool WiiuNetAdapter::FlushPendingRollback(uint64_t nowUs,
 	                                          const std::function<bool(int32_t frame)>& onLoad,
 	                                          std::vector<WiiuNetAdvanceOp>& outOps)
@@ -2623,7 +2648,11 @@ namespace Rollback
 		if (!plan.need_rollback || plan.step_count <= 0)
 			return false;
 		if (onLoad && !onLoad(plan.rollback_target_frame))
+		{
+			m_lastError = "failed to restore rollback snapshot";
+			m_disconnected.store(true, std::memory_order_release);
 			return false;
+		}
 		const uint8_t activeMask = static_cast<uint8_t>((1u << std::min(m_cfg.numPlayers, wiiunet::kMaxPlayers)) - 1u);
 		for (int32_t i = 0; i < plan.step_count; ++i)
 		{

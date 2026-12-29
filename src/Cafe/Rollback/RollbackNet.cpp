@@ -362,8 +362,8 @@ namespace Rollback
 
 	uint8_t RollbackNet::ActiveSlotMask() const
 	{
-		if (m_transport)
-			return m_transport->ActiveSlotMask();
+		if (ITransportAdapter* tr = m_transport.load(std::memory_order_acquire))
+			return tr->ActiveSlotMask();
 		uint8_t mask = 0;
 		std::lock_guard lk(m_metaMtx);
 		for (int i = 0; i < kMaxNetPlayers; ++i)
@@ -544,8 +544,21 @@ namespace Rollback
 	RollbackNet::~RollbackNet()
 	{
 		m_mappedSampler.Stop();
+		nsyshid::GameCubeAdapterDevice::SetNetReportHook(nullptr);
 		RollbackNet* expected = this;
 		(void)g_activeNet.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+	}
+
+	void RollbackNet::SetTransportAdapter(ITransportAdapter* adapter) noexcept
+	{
+		// Stop the 1000 Hz mapped sampler and unhook the 1000 Hz WUP-028 report callback BEFORE
+		// swapping or clearing m_transport so no background thread can dereference a torn-down
+		// transport adapter during teardown.
+		m_mappedSampler.Stop();
+		nsyshid::GameCubeAdapterDevice::SetNetReportHook(nullptr);
+		RollbackNet* expected = this;
+		(void)g_activeNet.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+		m_transport.store(adapter, std::memory_order_release);
 	}
 
 	bool RollbackNet::TryGetMappedPadAt(GameCube::Clock::time_point due, PadInput& out) const noexcept
@@ -564,7 +577,7 @@ namespace Rollback
 		RollbackNet* self = g_activeNet.load(std::memory_order_acquire);
 		if (!self)
 			return;
-		if (ITransportAdapter* tr = self->m_transport)
+		if (ITransportAdapter* tr = self->m_transport.load(std::memory_order_acquire))
 		{
 			// In 4Glory crossplay mode, forward physical WUP-028 reports only when the active
 			// local pad source is GameCube so an idle plugged-in adapter never sends neutral
@@ -1177,9 +1190,9 @@ namespace Rollback
 	{
 		const int clamped = std::clamp(delay, 0, 9);
 		m_inputDelay = clamped;
-		if (m_transport)
+		if (ITransportAdapter* tr = m_transport.load(std::memory_order_acquire))
 		{
-			m_transport->SetInputDelay(clamped);
+			tr->SetInputDelay(clamped);
 			return;
 		}
 		if (m_gekko && m_localHandle >= 0)
@@ -1366,13 +1379,13 @@ namespace Rollback
 	void RollbackNet::StopSession(bool preserveTransport)
 	{
 		m_mappedSampler.Stop();
-		if (m_transport)
+		if (ITransportAdapter* tr = m_transport.load(std::memory_order_acquire))
 		{
 			nsyshid::GameCubeAdapterDevice::SetNetReportHook(nullptr);
 			nsyshid::GameCubeAdapterDevice::ResetPadMonotonicHistory();
 			RollbackNet* expected = this;
 			(void)g_activeNet.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
-			m_transport->StopSession(preserveTransport);
+			tr->StopSession(preserveTransport);
 			return;
 		}
 		m_stopRequested.store(true, std::memory_order_release);
@@ -1757,9 +1770,9 @@ namespace Rollback
 
 	void RollbackNet::PollNetwork()
 	{
-		if (m_transport)
+		if (ITransportAdapter* tr = m_transport.load(std::memory_order_acquire))
 		{
-			m_transport->PollNetwork();
+			tr->PollNetwork();
 			return;
 		}
 		DrainSocketIntoQueues();
@@ -1836,24 +1849,24 @@ namespace Rollback
 		m_mappedSampler.Stop();
 		nsyshid::GameCubeAdapterDevice::FlushSubframeRings();
 		nsyshid::GameCubeAdapterDevice::ResetPadMonotonicHistory();
-		if (m_transport)
+		if (ITransportAdapter* tr = m_transport.load(std::memory_order_acquire))
 		{
-			const bool ok = m_transport->StartSession(localRamHash, localThrHash, timeoutMs);
+			const bool ok = tr->StartSession(localRamHash, localThrHash, timeoutMs);
 			if (ok)
 			{
 				g_activeNet.store(this, std::memory_order_release);
-				if (m_transport->IsGCMode())
+				if (tr->IsGCMode())
 				{
 					nsyshid::GameCubeAdapterDevice::InstallHardwareReportHook();
 					nsyshid::GameCubeAdapterDevice::SetNetReportHook(&RollbackNet::OnHardwareGCReport);
 				}
 				if (m_mappedSamplerFn)
 				{
-					ITransportAdapter* tr = m_transport;
 					m_mappedSampler.Start(
 						m_mappedSamplerFn,
-						[tr](const PadInput& sampled, GameCube::Clock::time_point at) noexcept -> bool {
-							return tr ? tr->OnMappedSubframeReport(sampled, at) : false;
+						[this](const PadInput& sampled, GameCube::Clock::time_point at) noexcept -> bool {
+							ITransportAdapter* curTr = m_transport.load(std::memory_order_acquire);
+							return curTr ? curTr->OnMappedSubframeReport(sampled, at) : false;
 						},
 						kMappedSamplerDefaultPeriodUs,
 						kMappedSamplerIdlePerBusy);
@@ -2197,22 +2210,22 @@ namespace Rollback
 
 	int32_t RollbackNet::CurrentGekkoFrame() const
 	{
-		if (m_transport)
-			return m_transport->CurrentFrame();
+		if (ITransportAdapter* tr = m_transport.load(std::memory_order_acquire))
+			return tr->CurrentFrame();
 		return m_gekko ? gekko_current_frame(m_gekko) : 0;
 	}
 
 	int32_t RollbackNet::ConfirmedGekkoFrame() const
 	{
-		if (m_transport)
-			return m_transport->ConfirmedFrame();
+		if (ITransportAdapter* tr = m_transport.load(std::memory_order_acquire))
+			return tr->ConfirmedFrame();
 		return m_gekko ? gekko_confirmed_frame(m_gekko) : -1;
 	}
 
 	size_t RollbackNet::FlushMatchEndInputTail(uint32_t tailFrames) noexcept
 	{
-		if (m_transport)
-			return m_transport->FlushMatchEndInputTail(tailFrames);
+		if (ITransportAdapter* tr = m_transport.load(std::memory_order_acquire))
+			return tr->FlushMatchEndInputTail(tailFrames);
 		if (!m_gekko || !m_connected.load(std::memory_order_acquire))
 			return 0u;
 		const uint32_t count = std::min<uint32_t>(tailFrames, 16u);
@@ -2262,8 +2275,8 @@ namespace Rollback
 		const std::function<bool(int32_t frame)>& onLoad,
 		std::vector<GekkoAdvanceOp>& outOps)
 	{
-		if (m_transport)
-			return m_transport->StepSession(localInput, onSave, onLoad, outOps);
+		if (ITransportAdapter* tr = m_transport.load(std::memory_order_acquire))
+			return tr->StepSession(localInput, onSave, onLoad, outOps);
 		outOps.clear();
 		if (!m_gekko || !m_connected.load(std::memory_order_acquire))
 			return false;
@@ -2442,9 +2455,9 @@ namespace Rollback
 
 	void RollbackNet::PaceAndSampleSubframe(uint64_t nextInputFrame, const std::function<PadInput(double phase)>& sampleLocal)
 	{
-		if (m_transport)
+		if (ITransportAdapter* tr = m_transport.load(std::memory_order_acquire))
 		{
-			m_transport->PaceAndSampleSubframe(nextInputFrame, sampleLocal);
+			tr->PaceAndSampleSubframe(nextInputFrame, sampleLocal);
 			return;
 		}
 		constexpr uint64_t kBaseFrameNs = 16'666'667ULL;
@@ -2574,8 +2587,8 @@ namespace Rollback
 
 	NetHudMetrics RollbackNet::BuildNetHudMetrics() const
 	{
-		if (m_transport)
-			return m_transport->BuildNetHudMetrics();
+		if (ITransportAdapter* tr = m_transport.load(std::memory_order_acquire))
+			return tr->BuildNetHudMetrics();
 		std::lock_guard lk(m_metaMtx);
 		NetHudMetrics m{};
 		m.connected = m_connected.load(std::memory_order_acquire);
@@ -2666,9 +2679,9 @@ namespace Rollback
 
 	void RollbackNet::LogSummary() const
 	{
-		if (m_transport)
+		if (ITransportAdapter* tr = m_transport.load(std::memory_order_acquire))
 		{
-			m_transport->LogSummary();
+			tr->LogSummary();
 			return;
 		}
 		double avgPing = 0.0;
@@ -2714,8 +2727,8 @@ namespace Rollback
 		nsyshid::GameCubeAdapterDevice::ResetPadMonotonicHistory();
 		RollbackNet* expected = this;
 		(void)g_activeNet.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
-		if (m_transport)
-			m_transport->Shutdown();
+		if (ITransportAdapter* tr = m_transport.load(std::memory_order_acquire))
+			tr->Shutdown();
 		m_stopRequested.store(true, std::memory_order_release);
 		m_connected.store(false, std::memory_order_release);
 		StopIoThread();
