@@ -61,6 +61,14 @@ public:
 	static bool HasBrawlOnlineRollbackMode();
 	static bool IsForGloryEnabled();
 	static std::optional<fs::path> GetForGloryConfigPath() { return s_forglory_config; }
+	static std::optional<fs::path> GetReplayFile() { return s_replay_file; }
+	static std::optional<fs::path> GetReplayDir() { return s_replay_dir; }
+	static std::optional<uint32> GetReplayStartFrame() { return s_replay_start_frame; }
+	static std::optional<uint32> GetReplayEndFrame() { return s_replay_end_frame; }
+	static bool ReplayExitOnEndEnabled() { return s_replay_exit_on_end; }
+	static std::optional<fs::path> GetSpectateFile() { return s_spectate_file; }
+	static bool IsReplayRecordingEnabled();
+	static bool IsStreamGamesEnabled();
 	static bool ConvertWuaEnabled() { return s_convert_wua; }
 	static const std::vector<fs::path>& GetWuaInputs() { return s_wua_inputs; }
 	static std::optional<fs::path> GetWuaOutput() { return s_wua_output; }
@@ -87,6 +95,12 @@ private:
 	inline static std::optional<fs::path> s_log_file{};
 	inline static bool s_forglory_mode = false;
 	inline static std::optional<fs::path> s_forglory_config{};
+	inline static std::optional<fs::path> s_replay_file{};
+	inline static std::optional<fs::path> s_replay_dir{};
+	inline static std::optional<uint32> s_replay_start_frame{};
+	inline static std::optional<uint32> s_replay_end_frame{};
+	inline static bool s_replay_exit_on_end = false;
+	inline static std::optional<fs::path> s_spectate_file{};
 	inline static bool s_convert_wua = false;
 	inline static std::vector<fs::path> s_wua_inputs{};
 	inline static std::optional<fs::path> s_wua_output{};

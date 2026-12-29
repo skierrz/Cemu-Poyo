@@ -17,6 +17,44 @@
 
 void requireConsole();
 
+namespace
+{
+bool ParseEnvFlag(const char* primary, const char* fallback, bool defaultValue)
+{
+	const char* raw = primary ? std::getenv(primary) : nullptr;
+	if ((!raw || !raw[0]) && fallback)
+		raw = std::getenv(fallback);
+	if (!raw || !raw[0])
+		return defaultValue;
+
+	std::string lower;
+	for (const char* p = raw; *p; ++p)
+	{
+		char c = *p;
+		if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+			continue;
+		if (c >= 'A' && c <= 'Z')
+			c = static_cast<char>(c + ('a' - 'A'));
+		lower.push_back(c);
+	}
+	if (lower.empty())
+		return defaultValue;
+	if (lower == "0" || lower == "false" || lower == "off" || lower == "no")
+		return false;
+	return true;
+}
+
+std::optional<fs::path> GetEnvPath(const char* primary, const char* fallback)
+{
+	const char* raw = primary ? std::getenv(primary) : nullptr;
+	if ((!raw || !raw[0]) && fallback)
+		raw = std::getenv(fallback);
+	if (!raw || !raw[0])
+		return std::nullopt;
+	return fs::path(boost::nowide::widen(raw));
+}
+} // namespace
+
 std::optional<int> LaunchSettings::HandleCommandline(const wchar_t* lpCmdLine)
 {
 	#if BOOST_OS_WINDOWS
@@ -98,6 +136,12 @@ std::optional<int> LaunchSettings::HandleCommandline(const std::vector<std::wstr
 		("log-file", po::wvalue<std::wstring>(), "Write Cemu log output to a custom file path")
 		("4glory", po::value<bool>()->implicit_value(true), "Enable 4Glory Smash 4 Online plugin (modular Smash4 + libs/smash4_online + libwiiunet)")
 		("4glory-config", po::wvalue<std::wstring>(), "Optional JSON configuration path for 4Glory Smash 4 Online mode")
+		("replay", po::wvalue<std::wstring>(), "Path to a .sm4rep replay file to play back directly")
+		("replay-dir", po::wvalue<std::wstring>(), "Directory where recorded .sm4rep replays are stored")
+		("replay-start-frame", po::value<int>(), "Optional starting frame for replay playback")
+		("replay-end-frame", po::value<int>(), "Optional ending frame for replay playback")
+		("replay-exit-on-end", po::value<bool>()->implicit_value(true), "Exit automatically when replay playback finishes")
+		("spectate", po::wvalue<std::wstring>(), "Path to a live spectate comm.json file or stream target")
 		("convert-wua", po::value<bool>()->implicit_value(true), "Headlessly convert title inputs to a .wua archive and exit")
 		("wua-input", po::wvalue<std::vector<std::wstring>>()->composing(), "Input title.tmd, unpacked title directory, or WUD/WUX path (repeatable)")
 		("wua-output", po::wvalue<std::wstring>(), "Output .wua archive file path");
@@ -340,6 +384,65 @@ std::optional<int> LaunchSettings::HandleCommandline(const std::vector<std::wstr
 			s_forglory_config = tmp;
 			s_forglory_mode = true;
 		}
+
+		if (vm.count("replay"))
+		{
+			std::wstring tmp = vm["replay"].as<std::wstring>();
+			if (!tmp.empty() && tmp.front() == L'=')
+				tmp.erase(tmp.begin());
+			if (!tmp.empty())
+				s_replay_file = tmp;
+		}
+		else if (auto envReplay = GetEnvPath("FORGLORY_REPLAY_FILE", "SM4SHNET_REPLAY_FILE"))
+		{
+			s_replay_file = std::move(envReplay);
+		}
+
+		if (vm.count("replay-dir"))
+		{
+			std::wstring tmp = vm["replay-dir"].as<std::wstring>();
+			if (!tmp.empty() && tmp.front() == L'=')
+				tmp.erase(tmp.begin());
+			if (!tmp.empty())
+				s_replay_dir = tmp;
+		}
+		else if (auto envReplayDir = GetEnvPath("FORGLORY_REPLAY_DIR", "SM4SHNET_REPLAY_DIR"))
+		{
+			s_replay_dir = std::move(envReplayDir);
+		}
+
+		if (vm.count("replay-start-frame"))
+		{
+			const int frame = vm["replay-start-frame"].as<int>();
+			if (frame >= 0)
+				s_replay_start_frame = static_cast<uint32>(frame);
+		}
+
+		if (vm.count("replay-end-frame"))
+		{
+			const int frame = vm["replay-end-frame"].as<int>();
+			if (frame >= 0)
+				s_replay_end_frame = static_cast<uint32>(frame);
+		}
+
+		if (vm.count("replay-exit-on-end"))
+			s_replay_exit_on_end = vm["replay-exit-on-end"].as<bool>();
+		else
+			s_replay_exit_on_end = ParseEnvFlag("FORGLORY_REPLAY_EXIT_ON_END", nullptr, false);
+
+		if (vm.count("spectate"))
+		{
+			std::wstring tmp = vm["spectate"].as<std::wstring>();
+			if (!tmp.empty() && tmp.front() == L'=')
+				tmp.erase(tmp.begin());
+			if (!tmp.empty())
+				s_spectate_file = tmp;
+		}
+		else if (auto envSpectate = GetEnvPath("FORGLORY_SPECTATE", "SM4SHNET_SPECTATE"))
+		{
+			s_spectate_file = std::move(envSpectate);
+		}
+
 		if (vm.count("convert-wua"))
 			s_convert_wua = vm["convert-wua"].as<bool>();
 		if (vm.count("wua-input"))
@@ -453,7 +556,7 @@ bool LaunchSettings::HasBrawlOnlineRollbackMode()
 
 bool LaunchSettings::IsForGloryEnabled()
 {
-	if (s_forglory_mode)
+	if (s_forglory_mode || s_replay_file.has_value() || s_spectate_file.has_value())
 		return true;
 	const char* envOnline = std::getenv("FORGLORY_ONLINE");
 	if (envOnline && envOnline[0] && envOnline[0] != '0')
@@ -462,6 +565,16 @@ bool LaunchSettings::IsForGloryEnabled()
 	if (envMode && envMode[0] && envMode[0] != '0')
 		return true;
 	return false;
+}
+
+bool LaunchSettings::IsReplayRecordingEnabled()
+{
+	return ParseEnvFlag("FORGLORY_ENABLE_REPLAYS", "SM4SHNET_ENABLE_REPLAYS", true);
+}
+
+bool LaunchSettings::IsStreamGamesEnabled()
+{
+	return ParseEnvFlag("FORGLORY_STREAM_GAMES", "SM4SHNET_STREAM_GAMES", false);
 }
 
 bool LaunchSettings::ExtractorTool(std::wstring_view wud_path, std::string_view output_path, std::wstring_view log_path)
