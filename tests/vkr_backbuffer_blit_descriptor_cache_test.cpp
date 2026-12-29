@@ -529,7 +529,7 @@ namespace
 
 		bool lockHeld = false;
 		size_t destroyedObjs = 0;
-		const size_t drained = VKRBackbufferBlit::ForceDrainDestructionQueueAfterDeviceIdle(
+		const auto drainResult = VKRBackbufferBlit::ForceDrainDestructionQueueAfterDeviceIdle(
 			queue,
 			numSubmittedCmdBuffers,
 			countCommandBufferFinished,
@@ -540,6 +540,10 @@ namespace
 			[&]() {
 				VKBB_CHECK(lockHeld);
 				lockHeld = false;
+			},
+			[&](const MockDestructibleObj* obj) {
+				VKBB_CHECK(lockHeld);
+				return canDestroy(obj);
 			},
 			[&](MockDestructibleObj* obj) {
 				VKBB_CHECK(!lockHeld); // destructors must run outside the queue spinlock!
@@ -559,8 +563,240 @@ namespace
 		VKBB_CHECK(!lockHeld);
 		VKBB_CHECK(countCommandBufferFinished == numSubmittedCmdBuffers + 1ull);
 		VKBB_CHECK(queue.empty());
-		VKBB_CHECK(drained == 3u);
+		VKBB_CHECK(drainResult.destroyed == 3u);
+		VKBB_CHECK(drainResult.remaining == 0u);
 		VKBB_CHECK(destroyedObjs == 3u);
+	}
+
+	struct MockRefCountedObj
+	{
+		int id{ 0 };
+		uint64_t lastCmdBufferId{ 0 };
+		int refCount{ 0 };
+		bool destroyed{ false };
+		std::vector<MockRefCountedObj*> refs;
+		std::vector<MockRefCountedObj*> cascadeOnDelete;
+
+		void AddRef(MockRefCountedObj* child)
+		{
+			refs.push_back(child);
+			++child->refCount;
+		}
+	};
+
+	void TestShutdownDestructionQueueRespectsRefCountOrderChildBeforeParent()
+	{
+		uint64_t numSubmittedCmdBuffers = 99ull;
+		uint64_t countCommandBufferFinished = 98ull;
+
+		auto canDestroy = [&](const MockRefCountedObj* o) noexcept -> bool {
+			return o->refCount == 0 && countCommandBufferFinished > o->lastCmdBufferId;
+		};
+
+		MockRefCountedObj child{ 1, 99ull };
+		MockRefCountedObj parent{ 2, 99ull };
+		parent.AddRef(&child);
+
+		// Child queued strictly BEFORE parent (matches VulkanSurfaceCopy / LatteTextureViewVk).
+		std::vector<MockRefCountedObj*> queue{ &child, &parent };
+		VKBB_CHECK(!canDestroy(&child));
+		VKBB_CHECK(!canDestroy(&parent));
+
+		bool lockHeld = false;
+		std::vector<int> destroyOrder;
+		const auto drainResult = VKRBackbufferBlit::ForceDrainDestructionQueueAfterDeviceIdle(
+			queue,
+			numSubmittedCmdBuffers,
+			countCommandBufferFinished,
+			[&]() {
+				VKBB_CHECK(!lockHeld);
+				lockHeld = true;
+			},
+			[&]() {
+				VKBB_CHECK(lockHeld);
+				lockHeld = false;
+			},
+			[&](const MockRefCountedObj* obj) {
+				VKBB_CHECK(lockHeld);
+				return canDestroy(obj);
+			},
+			[&](MockRefCountedObj* obj) {
+				VKBB_CHECK(!lockHeld);
+				VKBB_CHECK(obj->refCount == 0);
+				VKBB_CHECK(canDestroy(obj));
+				VKBB_CHECK(!obj->destroyed);
+				for (MockRefCountedObj* ref : obj->refs)
+				{
+					// Must never touch an already-destroyed child (heap UAF).
+					VKBB_CHECK(!ref->destroyed);
+					VKBB_CHECK(ref->refCount > 0);
+					--ref->refCount;
+				}
+				obj->refs.clear();
+				obj->destroyed = true;
+				destroyOrder.push_back(obj->id);
+			});
+
+		VKBB_CHECK(!lockHeld);
+		VKBB_CHECK(drainResult.destroyed == 2u);
+		VKBB_CHECK(drainResult.remaining == 0u);
+		VKBB_CHECK(queue.empty());
+		VKBB_CHECK(parent.destroyed && child.destroyed);
+		VKBB_CHECK(child.refCount == 0);
+		VKBB_CHECK(destroyOrder.size() == 2u && destroyOrder[0] == 2 && destroyOrder[1] == 1);
+	}
+
+	void TestShutdownDestructionQueueMultiLevelRefChain()
+	{
+		uint64_t numSubmittedCmdBuffers = 120ull;
+		uint64_t countCommandBufferFinished = 119ull;
+
+		auto canDestroy = [&](const MockRefCountedObj* o) noexcept -> bool {
+			return o->refCount == 0 && countCommandBufferFinished > o->lastCmdBufferId;
+		};
+
+		MockRefCountedObj grandchild{ 1, 120ull };
+		MockRefCountedObj child{ 2, 120ull };
+		MockRefCountedObj parent{ 3, 120ull };
+		MockRefCountedObj sibling{ 4, 120ull };
+		MockRefCountedObj cascadedLeaf{ 5, 120ull };
+
+		child.AddRef(&grandchild);
+		parent.AddRef(&child);
+		child.cascadeOnDelete.push_back(&cascadedLeaf);
+
+		// Worst-case reverse topological order: [grandchild, child, parent, sibling].
+		std::vector<MockRefCountedObj*> queue{ &grandchild, &child, &parent, &sibling };
+
+		bool lockHeld = false;
+		std::vector<int> destroyOrder;
+		const auto drainResult = VKRBackbufferBlit::ForceDrainDestructionQueueAfterDeviceIdle(
+			queue,
+			numSubmittedCmdBuffers,
+			countCommandBufferFinished,
+			[&]() {
+				VKBB_CHECK(!lockHeld);
+				lockHeld = true;
+			},
+			[&]() {
+				VKBB_CHECK(lockHeld);
+				lockHeld = false;
+			},
+			[&](const MockRefCountedObj* obj) {
+				VKBB_CHECK(lockHeld);
+				return canDestroy(obj);
+			},
+			[&](MockRefCountedObj* obj) {
+				VKBB_CHECK(!lockHeld);
+				VKBB_CHECK(obj->refCount == 0);
+				VKBB_CHECK(canDestroy(obj));
+				VKBB_CHECK(!obj->destroyed);
+				for (MockRefCountedObj* ref : obj->refs)
+				{
+					VKBB_CHECK(!ref->destroyed);
+					VKBB_CHECK(ref->refCount > 0);
+					--ref->refCount;
+				}
+				obj->refs.clear();
+				for (MockRefCountedObj* cascaded : obj->cascadeOnDelete)
+				{
+					VKBB_CHECK(!lockHeld);
+					lockHeld = true;
+					queue.push_back(cascaded);
+					lockHeld = false;
+				}
+				obj->cascadeOnDelete.clear();
+				obj->destroyed = true;
+				destroyOrder.push_back(obj->id);
+			});
+
+		VKBB_CHECK(!lockHeld);
+		VKBB_CHECK(drainResult.destroyed == 5u);
+		VKBB_CHECK(drainResult.remaining == 0u);
+		VKBB_CHECK(queue.empty());
+		VKBB_CHECK(grandchild.destroyed && child.destroyed && parent.destroyed && sibling.destroyed && cascadedLeaf.destroyed);
+		VKBB_CHECK(destroyOrder.size() == 5u);
+
+		auto indexOf = [&](int id) -> size_t {
+			for (size_t i = 0; i < destroyOrder.size(); ++i)
+			{
+				if (destroyOrder[i] == id)
+					return i;
+			}
+			return destroyOrder.size();
+		};
+		// Strict topological destruction order: parent -> child -> grandchild, and child -> cascadedLeaf.
+		VKBB_CHECK(indexOf(3) < indexOf(2));
+		VKBB_CHECK(indexOf(2) < indexOf(1));
+		VKBB_CHECK(indexOf(2) < indexOf(5));
+	}
+
+	void TestShutdownDestructionQueueLeakedRefCountTerminatesBounded()
+	{
+		uint64_t numSubmittedCmdBuffers = 77ull;
+		uint64_t countCommandBufferFinished = 77ull;
+
+		auto canDestroy = [&](const MockRefCountedObj* o) noexcept -> bool {
+			return o->refCount == 0 && countCommandBufferFinished > o->lastCmdBufferId;
+		};
+
+		MockRefCountedObj leakedChild{ 1, 77ull };
+		leakedChild.refCount = 1; // Leaked refcount with no parent anywhere!
+		MockRefCountedObj cycleA{ 2, 77ull };
+		MockRefCountedObj cycleB{ 3, 77ull };
+		cycleA.AddRef(&cycleB);
+		cycleB.AddRef(&cycleA);
+		MockRefCountedObj healthyChild{ 4, 77ull };
+		MockRefCountedObj healthyParent{ 5, 77ull };
+		healthyParent.AddRef(&healthyChild);
+
+		std::vector<MockRefCountedObj*> queue{ &leakedChild, &cycleA, &cycleB, &healthyChild, &healthyParent };
+
+		bool lockHeld = false;
+		size_t lockPasses = 0;
+		std::vector<int> destroyOrder;
+		const auto drainResult = VKRBackbufferBlit::ForceDrainDestructionQueueAfterDeviceIdle(
+			queue,
+			numSubmittedCmdBuffers,
+			countCommandBufferFinished,
+			[&]() {
+				VKBB_CHECK(!lockHeld);
+				lockHeld = true;
+				++lockPasses;
+			},
+			[&]() {
+				VKBB_CHECK(lockHeld);
+				lockHeld = false;
+			},
+			[&](const MockRefCountedObj* obj) {
+				VKBB_CHECK(lockHeld);
+				return canDestroy(obj);
+			},
+			[&](MockRefCountedObj* obj) {
+				VKBB_CHECK(!lockHeld);
+				VKBB_CHECK(obj->refCount == 0);
+				VKBB_CHECK(canDestroy(obj));
+				VKBB_CHECK(!obj->destroyed);
+				for (MockRefCountedObj* ref : obj->refs)
+				{
+					VKBB_CHECK(!ref->destroyed);
+					VKBB_CHECK(ref->refCount > 0);
+					--ref->refCount;
+				}
+				obj->refs.clear();
+				obj->destroyed = true;
+				destroyOrder.push_back(obj->id);
+			});
+
+		VKBB_CHECK(!lockHeld);
+		VKBB_CHECK(drainResult.destroyed == 2u);
+		VKBB_CHECK(drainResult.remaining == 3u);
+		VKBB_CHECK(queue.size() == 3u);
+		VKBB_CHECK(lockPasses == 3u); // pass 1: healthyParent, pass 2: healthyChild, pass 3: 0 ready -> break
+		VKBB_CHECK(healthyParent.destroyed && healthyChild.destroyed);
+		VKBB_CHECK(!leakedChild.destroyed && !cycleA.destroyed && !cycleB.destroyed);
+		VKBB_CHECK(leakedChild.refCount == 1);
+		VKBB_CHECK(destroyOrder.size() == 2u && destroyOrder[0] == 5 && destroyOrder[1] == 4);
 	}
 } // namespace
 
@@ -575,6 +811,9 @@ int main()
 	TestEvictByViewUniqueIdCleansOwnerIndex();
 	TestBackbufferBlitPipelineCacheStructuredKeyAndRenderPassEviction();
 	TestShutdownDestructionQueueForceDrainTerminatesAfterSubmitThrow();
+	TestShutdownDestructionQueueRespectsRefCountOrderChildBeforeParent();
+	TestShutdownDestructionQueueMultiLevelRefChain();
+	TestShutdownDestructionQueueLeakedRefCountTerminatesBounded();
 
 	if (g_failures != 0)
 	{

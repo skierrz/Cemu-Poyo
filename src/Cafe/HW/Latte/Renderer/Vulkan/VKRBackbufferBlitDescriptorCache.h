@@ -361,33 +361,62 @@ namespace VKRBackbufferBlit
 			countCommandBufferFinished = numSubmittedCmdBuffers + 1ull;
 	}
 
-	// Unconditionally drains all remaining destruction queue entries (and any children cascaded
+	struct DestructionQueueDrainResult
+	{
+		size_t destroyed{ 0 };
+		size_t remaining{ 0 };
+	};
+
+	// Refcount-safe drain of remaining destruction queue entries (and any children cascaded
 	// during object destruction) after vkDeviceWaitIdle() in renderer teardown.
-	template <typename TObjPtr, typename LockFn, typename UnlockFn, typename DeleteFn>
-	size_t ForceDrainDestructionQueueAfterDeviceIdle(
+	//
+	// Because ForceAdvanceFinishedCommandBufferCounter() satisfies HasCommandBufferFinished(),
+	// canDestroyObj(obj) strictly enforces m_refCount == 0. Objects still referenced by a
+	// queued parent remain deferred in `queue` until their parent is destroyed in an earlier
+	// pass and decrements their refcount to zero. If a pass finds no destroyable objects while
+	// `queue` is non-empty, those entries have leaked non-zero refcounts and are left intact
+	// (bounded termination, zero UAF, zero deadlock).
+	template <typename TObjPtr, typename LockFn, typename UnlockFn, typename CanDestroyFn, typename DeleteFn>
+	DestructionQueueDrainResult ForceDrainDestructionQueueAfterDeviceIdle(
 		std::vector<TObjPtr>& queue,
 		uint64_t numSubmittedCmdBuffers,
 		uint64_t& countCommandBufferFinished,
 		LockFn&& lockQueue,
 		UnlockFn&& unlockQueue,
+		CanDestroyFn&& canDestroyObj,
 		DeleteFn&& deleteObj)
 	{
 		ForceAdvanceFinishedCommandBufferCounter(numSubmittedCmdBuffers, countCommandBufferFinished);
-		size_t destroyed = 0;
+		DestructionQueueDrainResult result{};
 		for (;;)
 		{
-			std::vector<TObjPtr> batch;
+			std::vector<TObjPtr> ready;
+			std::vector<TObjPtr> deferred;
 			lockQueue();
-			batch.swap(queue);
+			ready.reserve(queue.size());
+			for (TObjPtr obj : queue)
+			{
+				if (canDestroyObj(obj))
+					ready.push_back(obj);
+				else
+					deferred.push_back(obj);
+			}
+			queue.swap(deferred);
+			const size_t remainingCount = queue.size();
 			unlockQueue();
-			if (batch.empty())
+
+			if (ready.empty())
+			{
+				result.remaining = remainingCount;
 				break;
-			for (TObjPtr obj : batch)
+			}
+
+			for (TObjPtr obj : ready)
 			{
 				deleteObj(obj);
-				++destroyed;
+				++result.destroyed;
 			}
 		}
-		return destroyed;
+		return result;
 	}
 }

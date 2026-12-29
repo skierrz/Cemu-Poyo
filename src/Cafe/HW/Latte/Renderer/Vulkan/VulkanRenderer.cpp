@@ -4861,13 +4861,20 @@ void VulkanRenderer::ProcessDestructionQueue()
 
 void VulkanRenderer::ForceDrainDestructionQueueForShutdown()
 {
-	VKRBackbufferBlit::ForceDrainDestructionQueueAfterDeviceIdle(
+	const auto drainResult = VKRBackbufferBlit::ForceDrainDestructionQueueAfterDeviceIdle(
 		m_destructionQueue,
 		m_numSubmittedCmdBuffers,
 		m_countCommandBufferFinished,
 		[this]() { m_spinlockDestructionQueue.lock(); },
 		[this]() { m_spinlockDestructionQueue.unlock(); },
+		[](VKRDestructibleObject* obj) { return obj->canDestroy(); },
 		[](VKRDestructibleObject* obj) { delete obj; });
+	if (drainResult.remaining > 0)
+	{
+		cemuLog_log(LogType::Force,
+			"VulkanRenderer::ForceDrainDestructionQueueForShutdown: {} queued object(s) left undestroyed with non-zero refcount",
+			drainResult.remaining);
+	}
 }
 
 VkDescriptorSetInfo::~VkDescriptorSetInfo()
