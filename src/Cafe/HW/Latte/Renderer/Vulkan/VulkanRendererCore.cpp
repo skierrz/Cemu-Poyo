@@ -292,11 +292,16 @@ PipelineInfo* VulkanRenderer::draw_createGraphicsPipeline(uint32 indexCount)
 
 	if (allowAsyncCompile)
 	{
-		// even when async is allowed, attempt synchronous creation first (which will immediately fail if the pipeline is not cached)
+		// even when async is allowed, attempt fast driver-cache hit or GPL fast-link first
 		if (pipelineCompiler->Compile(false, true, true) == false)
 		{
 			// shaders or pipeline not cached -> asynchronous compilation
 			PipelineCompiler::CompileThreadPool_QueueCompilation(pipelineCompiler);
+		}
+		else if (pipelineCompiler->NeedsBackgroundLto())
+		{
+			// fast-linked GPL pipeline is ready immediately -> optimize with LTO in the background
+			PipelineCompiler::CompileThreadPool_QueueLtoOptimization(pipelineCompiler);
 		}
 		else
 		{
@@ -305,9 +310,16 @@ PipelineInfo* VulkanRenderer::draw_createGraphicsPipeline(uint32 indexCount)
 	}
 	else
 	{
-		// synchronous compilation
+		// synchronous compilation (GPL fast-links cached libraries in microseconds)
 		pipelineCompiler->Compile(true, true, true);
-		delete pipelineCompiler;
+		if (pipelineCompiler->NeedsBackgroundLto())
+		{
+			PipelineCompiler::CompileThreadPool_QueueLtoOptimization(pipelineCompiler);
+		}
+		else
+		{
+			delete pipelineCompiler;
+		}
 	}
 
 	return pipelineInfo;
@@ -1622,7 +1634,8 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	m_state.activePipelineInfo = pipeline_info;
 
 	auto vkObjPipeline = pipeline_info->m_vkrObjPipeline;
-	if (vkObjPipeline->GetPipeline() == VK_NULL_HANDLE)
+	const VkPipeline boundPipeline = vkObjPipeline->AcquirePipelineForDraw();
+	if (boundPipeline == VK_NULL_HANDLE)
 	{
 		// invalid/uninitialized pipeline: unwind active streamout cleanly before skipping
 		LatteStreamout_AbortDrawcall();
@@ -1640,11 +1653,11 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 
 	draw_setRenderPass();
 
-	if (m_state.currentPipeline != vkObjPipeline->GetPipeline())
+	if (m_state.currentPipeline != boundPipeline)
 	{
-		vkCmdBindPipeline(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->GetPipeline());
+		vkCmdBindPipeline(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, boundPipeline);
 		vkObjPipeline->flagForCurrentCommandBuffer();
-		m_state.currentPipeline = vkObjPipeline->GetPipeline();
+		m_state.currentPipeline = boundPipeline;
 		// depth bias
 		if (pipeline_info->usesDepthBias)
 			draw_updateDepthBias(true);
@@ -1796,7 +1809,8 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	}
 
 	auto vkObjPipeline = pipeline_info->m_vkrObjPipeline;
-	if (vkObjPipeline->GetPipeline() == VK_NULL_HANDLE)
+	const VkPipeline boundPipeline = vkObjPipeline->AcquirePipelineForDraw();
+	if (boundPipeline == VK_NULL_HANDLE)
 	{
 		// invalid/uninitialized pipeline: unwind active streamout cleanly before skipping
 		LatteStreamout_AbortDrawcall();
@@ -1818,11 +1832,11 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 
 	draw_setRenderPass();
 
-	if (m_state.currentPipeline != vkObjPipeline->GetPipeline())
+	if (m_state.currentPipeline != boundPipeline)
 	{
-		vkCmdBindPipeline(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->GetPipeline());
+		vkCmdBindPipeline(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, boundPipeline);
 		vkObjPipeline->flagForCurrentCommandBuffer();
-		m_state.currentPipeline = vkObjPipeline->GetPipeline();
+		m_state.currentPipeline = boundPipeline;
 		// depth bias
 		if (pipeline_info->usesDepthBias)
 			draw_updateDepthBias(true);

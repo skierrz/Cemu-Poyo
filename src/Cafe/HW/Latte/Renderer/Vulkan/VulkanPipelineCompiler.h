@@ -1,6 +1,10 @@
 #pragma once
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineLibraryCache.h"
 #include "VKRBase.h"
+
+#include <array>
+#include <memory>
 
 class PipelineCompiler : public VKRMoveableRefCounter
 {
@@ -9,7 +13,8 @@ private:
 	VkFormat GetVertexFormat(Latte::E_HWFMT format);
 	bool ConsumesBlendConstants(VkBlendFactor blendFactor);
 
-	void CreateDescriptorSetLayout(VulkanRenderer* vkRenderer, LatteDecompilerShader* shader, VkDescriptorSetLayout& layout, PipelineInfo* vkrPipelineInfo);
+	void CreateDescriptorSetLayout(VulkanRenderer* vkRenderer, LatteDecompilerShader* shader, VkDescriptorSetLayout& layout, PipelineInfo* vkrPipelineInfo, VulkanGpl::DescriptorSetLayoutKey* outDslKey = nullptr);
+	bool TryCompileWithGpl(bool forceCompile, bool isRenderThread, bool showInOverlay, bool& handledByGpl);
 
 private:
 
@@ -49,6 +54,10 @@ public:
 	static void CompileThreadPool_Start();
 	static void CompileThreadPool_Stop();
 	static void CompileThreadPool_QueueCompilation(PipelineCompiler* v);
+	static void CompileThreadPool_QueueLtoOptimization(PipelineCompiler* v);
+
+	bool NeedsBackgroundLto() const noexcept { return m_needsBackgroundLto; }
+	void CompileLtoOptimization();
 
 	VkPipelineLayout m_pipelineLayout;
 	VKRObjectRenderPass* m_renderPassObj{};
@@ -93,4 +102,20 @@ public:
 	// returns true if the shader was compiled (even if errors occurred)
 	bool Compile(bool forceCompile, bool isRenderThread, bool showInOverlay);
 
+private:
+	VulkanGpl::DescriptorSetLayoutKey m_vertexDslKey{};
+	VulkanGpl::DescriptorSetLayoutKey m_pixelDslKey{};
+	VulkanGpl::DescriptorSetLayoutKey m_geometryDslKey{};
+	bool m_hasVertexDsl{ false };
+	bool m_hasPixelDsl{ false };
+	bool m_hasGeometryDsl{ false };
+	bool m_usesDepthBias{ false };
+	bool m_usesBlendConstants{ false };
+	bool m_preRastRobust{ false };
+	bool m_fragRobust{ false };
+	bool m_needsBackgroundLto{ false };
+
+	std::array<std::shared_ptr<GplLibraryHandle>, 4> m_gplLibraries{};
+	uint32_t m_gplLibraryCount{ 0 };
+	std::shared_ptr<GplRenderPassHandle> m_gplRenderPass{};
 };

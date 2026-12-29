@@ -139,11 +139,14 @@ namespace WindowSystem
 	struct WindowHandleInfo;
 };
 
+class VulkanPipelineLibraryCache;
+
 class VulkanRenderer : public Renderer
 {
 	friend class LatteQueryObjectVk;
 	friend class LatteTextureReadbackInfoVk;
 	friend class PipelineCompiler;
+	friend class VulkanPipelineLibraryCache;
 
 	using VSync = SwapchainInfoVk::VSync;
 
@@ -502,7 +505,15 @@ private:
 			bool vertex_attribute_divisor = false; // VK_KHR_vertex_attribute_divisor (with supportsNonZeroFirstInstance, vertexAttributeInstanceRateDivisor and maxVertexAttribDivisor >= 0xFFFF)
 			bool attachment_feedback_loop_layout = false; // VK_EXT_attachment_feedback_loop_layout
 			bool attachment_feedback_loop_dynamic_state = false; // VK_EXT_attachment_feedback_loop_dynamic_state (this is forced to false if VK_EXT_attachment_feedback_loop_layout is not supported)
+			bool pipeline_library = false; // VK_KHR_pipeline_library
+			bool graphics_pipeline_library = false; // VK_EXT_graphics_pipeline_library (requires pipeline_library + feature + fastLinking unless disabled via CEMU_VK_GPL=0)
 		}deviceExtensions;
+
+		struct
+		{
+			bool fastLinking{ false };
+			bool independentInterpolationDecoration{ false };
+		}graphicsPipelineLibrary;
 
 		struct
 		{
@@ -640,6 +651,7 @@ private:
 	std::shared_mutex m_pipeline_cache_save_mutex;
 	std::thread m_pipeline_cache_save_thread;
 	VkPipelineCache m_pipeline_cache{ nullptr };
+	std::unique_ptr<VulkanPipelineLibraryCache> m_gplCache;
 	std::unordered_map<uint64, VkPipeline> m_backbufferBlitPipelineCache;
 	std::unordered_map<uint64, VkDescriptorSet> m_backbufferBlitDescriptorSetCache;
 	VkPipelineLayout m_pipelineLayout{nullptr};
@@ -995,6 +1007,8 @@ public:
 	bool IsDebugMarkersEnabled() const { return m_featureControl.usingDebugMarkerTool; }
 	bool IsTracingToolEnabled() const { return m_featureControl.usingTracingTool; }
 	bool UseAttachmentFeedbackLoop() const { return m_featureControl.deviceExtensions.attachment_feedback_loop_dynamic_state; }
+	bool IsGraphicsPipelineLibraryEnabled() const { return m_featureControl.deviceExtensions.graphics_pipeline_library; }
+	VulkanPipelineLibraryCache* GetPipelineLibraryCache() const { return m_gplCache.get(); }
 
 private:
 

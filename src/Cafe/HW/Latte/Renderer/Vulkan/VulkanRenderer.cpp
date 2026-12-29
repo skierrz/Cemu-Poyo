@@ -6,6 +6,8 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanTextureReadback.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/CocoaSurface.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineLibrary.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineLibraryCache.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanFormatFeatures.h"
 
 #include "Cafe/HW/Latte/Core/LatteTextureLoader.h"
@@ -38,6 +40,7 @@
 #include "Cafe/Rollback/Rollback.h"
 
 #include <condition_variable>
+#include <cstdlib>
 #include <cstdint>
 #include <cmath>
 #include <thread>
@@ -65,7 +68,9 @@ const  std::vector<const char*> kOptionalDeviceExtensions =
 	VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME,
 	VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME,
 	VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME,
-	VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME
+	VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME,
+	VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME,
+	VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME
 };
 
 const std::vector<const char*> kRequiredDeviceExtensions =
@@ -308,6 +313,14 @@ void VulkanRenderer::GetDeviceFeatures()
 		prevStruct = &vertexAttributeDivisorFeature;
 	}
 
+	VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gplFeatures{};
+	if (m_featureControl.deviceExtensions.graphics_pipeline_library)
+	{
+		gplFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT;
+		gplFeatures.pNext = prevStruct;
+		prevStruct = &gplFeatures;
+	}
+
 	VkPhysicalDeviceFeatures2 physicalDeviceFeatures2{};
 	physicalDeviceFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
 	physicalDeviceFeatures2.pNext = prevStruct;
@@ -332,6 +345,14 @@ void VulkanRenderer::GetDeviceFeatures()
 		vertexAttributeDivisorProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_KHR;
 		vertexAttributeDivisorProperties.pNext = prevStruct;
 		prevStruct = &vertexAttributeDivisorProperties;
+	}
+
+	VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT gplProperties{};
+	if (m_featureControl.deviceExtensions.graphics_pipeline_library)
+	{
+		gplProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT;
+		gplProperties.pNext = prevStruct;
+		prevStruct = &gplProperties;
 	}
 
 	VkPhysicalDeviceProperties2 prop2{};
@@ -385,6 +406,45 @@ void VulkanRenderer::GetDeviceFeatures()
 		m_featureControl.deviceExtensions.attachment_feedback_loop_dynamic_state = attachmentFeedbackLoopDynamicStateFeature.attachmentFeedbackLoopDynamicState == VK_TRUE;
 	if (!UseAttachmentFeedbackLoop())
 		cemuLog_log(LogType::Force, "VK_EXT_attachment_feedback_loop_layout(_dynamic_state) not supported");
+
+	// Evaluate VK_EXT_graphics_pipeline_library support and CEMU_VK_GPL toggle
+	const bool gplExtSupported = m_featureControl.deviceExtensions.graphics_pipeline_library;
+	const bool gplFeatureSupported = gplExtSupported && (gplFeatures.graphicsPipelineLibrary == VK_TRUE);
+	const bool gplFastLinkingProp = gplExtSupported && (gplProperties.graphicsPipelineLibraryFastLinking == VK_TRUE);
+	const bool gplIndependentInterpProp = gplExtSupported && (gplProperties.graphicsPipelineLibraryIndependentInterpolationDecoration == VK_TRUE);
+	std::string gplEnvStr;
+	const char* gplEnvPtr = nullptr;
+#ifdef _WIN32
+	{
+		char* rawEnv = nullptr;
+		size_t rawLen = 0;
+		if (_dupenv_s(&rawEnv, &rawLen, "CEMU_VK_GPL") == 0 && rawEnv != nullptr)
+		{
+			gplEnvStr.assign(rawEnv);
+			std::free(rawEnv);
+			gplEnvPtr = gplEnvStr.c_str();
+		}
+	}
+#else
+	gplEnvPtr = std::getenv("CEMU_VK_GPL");
+#endif
+	const VulkanGpl::CapabilityResult gplCap = VulkanGpl::EvaluateCapability(
+		gplExtSupported,
+		gplFeatureSupported,
+		gplFastLinkingProp,
+		gplIndependentInterpProp,
+		gplEnvPtr);
+	m_featureControl.deviceExtensions.graphics_pipeline_library = gplCap.enabled;
+	m_featureControl.graphicsPipelineLibrary.fastLinking = gplCap.fastLinking;
+	m_featureControl.graphicsPipelineLibrary.independentInterpolationDecoration = gplCap.independentInterpolationDecoration;
+	cemuLog_log(LogType::Force,
+		"Vulkan: VK_EXT_graphics_pipeline_library: {} (ext={}, feature={}, fastLinking={}, independentInterp={}, CEMU_VK_GPL={})",
+		gplCap.enabled ? "enabled" : "disabled",
+		gplExtSupported ? 1 : 0,
+		gplFeatureSupported ? 1 : 0,
+		gplCap.fastLinking ? 1 : 0,
+		gplCap.independentInterpolationDecoration ? 1 : 0,
+		VulkanGpl::EnvToggleToString(gplCap.envToggle));
 	// get limits
 	m_featureControl.limits.minUniformBufferOffsetAlignment = std::max(prop2.properties.limits.minUniformBufferOffsetAlignment, (VkDeviceSize)4);
 	m_featureControl.limits.nonCoherentAtomSize = std::max(prop2.properties.limits.nonCoherentAtomSize, (VkDeviceSize)4);
@@ -792,6 +852,16 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		vertexAttributeDivisorFeature.vertexAttributeInstanceRateDivisor = VK_TRUE;
 	}
 
+	// enable VK_EXT_graphics_pipeline_library
+	VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gplDeviceFeature{};
+	if (m_featureControl.deviceExtensions.graphics_pipeline_library)
+	{
+		gplDeviceFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT;
+		gplDeviceFeature.pNext = deviceExtensionFeatures;
+		deviceExtensionFeatures = &gplDeviceFeature;
+		gplDeviceFeature.graphicsPipelineLibrary = VK_TRUE;
+	}
+
 	std::vector<const char*> used_extensions;
 	VkDeviceCreateInfo createInfo = CreateDeviceCreateInfo(queueCreateInfos, deviceFeatures, deviceExtensionFeatures, used_extensions);
 
@@ -894,6 +964,14 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 	for (sint32 i = 0; i < OCCLUSION_QUERY_POOL_SIZE; i++)
 		m_occlusionQueries.list_availableQueryIndices.emplace_back(i);
 
+	if (IsGraphicsPipelineLibraryEnabled())
+	{
+		m_gplCache = std::make_unique<VulkanPipelineLibraryCache>(
+			m_logicalDevice,
+			m_featureControl.graphicsPipelineLibrary.independentInterpolationDecoration,
+			UseAttachmentFeedbackLoop());
+	}
+
 	// start compilation threads
 	RendererShaderVk::Init(); // shaders
 	PipelineCompiler::CompileThreadPool_Start(); // pipelines
@@ -939,6 +1017,14 @@ VulkanRenderer::~VulkanRenderer()
 	m_pipeline_cache_semaphore.notify();
 	if (m_pipeline_cache_save_thread.joinable())
 		m_pipeline_cache_save_thread.join();
+
+	// ensure worker threads and GPL cached libraries are destroyed before pipeline cache / device teardown
+	PipelineCompiler::CompileThreadPool_Stop();
+	if (m_gplCache)
+	{
+		m_gplCache->Shutdown();
+		m_gplCache.reset();
+	}
 
 	const VulkanShaderObsStats sessionObs = VulkanRenderer_GetSessionStats();
 	cemuLog_log(LogType::Force,
@@ -1534,6 +1620,11 @@ VkDeviceCreateInfo VulkanRenderer::CreateDeviceCreateInfo(const std::vector<VkDe
 		used_extensions.emplace_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
 		used_extensions.emplace_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
 	}
+	if (m_featureControl.deviceExtensions.graphics_pipeline_library)
+	{
+		used_extensions.emplace_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+		used_extensions.emplace_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+	}
 
 	VkDeviceCreateInfo createInfo{};
 	createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -1634,6 +1725,10 @@ bool VulkanRenderer::CheckDeviceExtensionSupport(const VkPhysicalDevice device, 
 	info.deviceExtensions.vertex_attribute_divisor = isExtensionAvailable(VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
 	info.deviceExtensions.attachment_feedback_loop_layout = isExtensionAvailable(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
 	info.deviceExtensions.attachment_feedback_loop_dynamic_state = isExtensionAvailable(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
+	info.deviceExtensions.pipeline_library = isExtensionAvailable(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+	info.deviceExtensions.graphics_pipeline_library =
+		info.deviceExtensions.pipeline_library &&
+		isExtensionAvailable(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
 	// dynamic rendering doesn't provide any benefits for us right now. Driver implementations are very unoptimized as of Feb 2022
 	info.deviceExtensions.present_wait = isExtensionAvailable(VK_KHR_PRESENT_WAIT_EXTENSION_NAME) && isExtensionAvailable(VK_KHR_PRESENT_ID_EXTENSION_NAME);
 
@@ -2931,6 +3026,11 @@ void VulkanRenderer::Shutdown()
 	// stop compilation threads
 	RendererShaderVk::Shutdown();
 	PipelineCompiler::CompileThreadPool_Stop();
+	if (m_gplCache)
+	{
+		m_gplCache->Shutdown();
+		m_gplCache.reset();
+	}
 
 	OnlinePlugin::ReleaseOverlayGpuResources();
 	DeleteFontTextures();
@@ -5507,6 +5607,7 @@ VKRObjectRenderPass::VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint3
 		stateHash = std::rotl<uint64>(stateHash, 7);
 	}
 	m_hashForPipeline = stateHash;
+	m_colorAttachmentCount = colorAttachmentCount;
 
 	// setup Vulkan renderpass
 	std::vector<VkAttachmentDescription> attachments_descriptions;
@@ -5671,31 +5772,78 @@ VKRObjectFramebuffer::~VKRObjectFramebuffer()
 	performanceMonitor.vk.numFramebuffer.decrement();
 }
 
+VKRObjectRetiredPipeline::~VKRObjectRetiredPipeline()
+{
+	if (m_pipeline != VK_NULL_HANDLE)
+	{
+		auto vkr = VulkanRenderer::GetInstance();
+		vkDestroyPipeline(vkr->GetLogicalDevice(), m_pipeline, nullptr);
+	}
+}
+
 VKRObjectPipeline::VKRObjectPipeline()
 {
 }
 
 void VKRObjectPipeline::SetPipeline(VkPipeline newPipeline)
 {
-	if (m_pipeline == newPipeline)
+	const VkPipeline cur = m_pipeline.load(std::memory_order_acquire);
+	if (cur == newPipeline)
 		return;
-	cemu_assert_debug(m_pipeline == VK_NULL_HANDLE); // replacing an already assigned pipeline is not intended
-	if(m_pipeline == VK_NULL_HANDLE && newPipeline != VK_NULL_HANDLE)
+	cemu_assert_debug(cur == VK_NULL_HANDLE); // replacing an already assigned pipeline is not intended
+	if (cur == VK_NULL_HANDLE && newPipeline != VK_NULL_HANDLE)
 		performanceMonitor.vk.numGraphicPipelines.increment();
-	else if(m_pipeline != VK_NULL_HANDLE && newPipeline == VK_NULL_HANDLE)
+	else if (cur != VK_NULL_HANDLE && newPipeline == VK_NULL_HANDLE)
 		performanceMonitor.vk.numGraphicPipelines.decrement();
-	m_pipeline = newPipeline;
+	m_pipeline.store(newPipeline, std::memory_order_release);
 	if (newPipeline != VK_NULL_HANDLE)
 		m_asyncCompilePending.store(false, std::memory_order_relaxed);
+}
+
+void VKRObjectPipeline::SubmitLtoPipeline(VkPipeline ltoPipeline)
+{
+	if (ltoPipeline == VK_NULL_HANDLE)
+		return;
+	const VkPipeline prevPending = m_pendingLtoPipeline.exchange(ltoPipeline, std::memory_order_acq_rel);
+	if (prevPending != VK_NULL_HANDLE && prevPending != ltoPipeline)
+	{
+		auto vkr = VulkanRenderer::GetInstance();
+		vkDestroyPipeline(vkr->GetLogicalDevice(), prevPending, nullptr);
+	}
+}
+
+void VKRObjectPipeline::AdoptPendingLtoPipeline()
+{
+	const VkPipeline ltoPipeline = m_pendingLtoPipeline.exchange(VK_NULL_HANDLE, std::memory_order_acq_rel);
+	if (ltoPipeline == VK_NULL_HANDLE)
+		return;
+	const VkPipeline oldPipeline = m_pipeline.exchange(ltoPipeline, std::memory_order_acq_rel);
+	if (oldPipeline != VK_NULL_HANDLE && oldPipeline != ltoPipeline)
+	{
+		auto* retired = new VKRObjectRetiredPipeline(oldPipeline);
+		retired->flagForCurrentCommandBuffer();
+		VulkanRenderer::GetInstance()->ReleaseDestructibleObject(retired);
+	}
+	else if (oldPipeline == VK_NULL_HANDLE)
+	{
+		performanceMonitor.vk.numGraphicPipelines.increment();
+		m_asyncCompilePending.store(false, std::memory_order_relaxed);
+	}
 }
 
 VKRObjectPipeline::~VKRObjectPipeline()
 {
 	auto vkr = VulkanRenderer::GetInstance();
-	if (m_pipeline != VK_NULL_HANDLE)
+	const VkPipeline activePipeline = m_pipeline.exchange(VK_NULL_HANDLE, std::memory_order_acq_rel);
+	if (activePipeline != VK_NULL_HANDLE)
 	{
-		vkDestroyPipeline(vkr->GetLogicalDevice(), m_pipeline, nullptr);
+		vkDestroyPipeline(vkr->GetLogicalDevice(), activePipeline, nullptr);
 		performanceMonitor.vk.numGraphicPipelines.decrement();
+	}
+	const VkPipeline pendingLto = m_pendingLtoPipeline.exchange(VK_NULL_HANDLE, std::memory_order_acq_rel);
+	if (pendingLto != VK_NULL_HANDLE && pendingLto != activePipeline)
+	{
+		vkDestroyPipeline(vkr->GetLogicalDevice(), pendingLto, nullptr);
 	}
 	if (m_vertexDSL != VK_NULL_HANDLE)
 		vkDestroyDescriptorSetLayout(vkr->GetLogicalDevice(), m_vertexDSL, nullptr);

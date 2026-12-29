@@ -78,6 +78,7 @@ PipelineInfo::~PipelineInfo()
 	// queue pipeline for destruction
 	if (m_vkrObjPipeline)
 	{
+		m_vkrObjPipeline->MarkOrphaned();
 		VulkanRenderer::GetInstance()->ReleaseDestructibleObject(m_vkrObjPipeline);
 		m_vkrObjPipeline = nullptr;
 	}
