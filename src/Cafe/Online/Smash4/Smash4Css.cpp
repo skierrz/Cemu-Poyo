@@ -1777,6 +1777,7 @@ namespace Smash4Online::Detail
 		g_roomOptHasTeams = false;
 		g_roomOptHasVis = false;
 		g_cssLastRoomRenderKey.clear();
+		g_cssLastRankedRenderKey.clear();
 	}
 
 	static void WriteCssPadSlotsToGuestWithPad(int localSlot, int32_t overridePadSlot, bool slotAlreadyHuman) noexcept
@@ -3362,6 +3363,11 @@ namespace Smash4Online::Detail
 			if (wasInRoom) RoomSetReady(false);
 			else CancelMatchmaking();
 		}
+		if (!wasInRoom && mode == BrawlOnlineCore::SearchMode::Ranked &&
+		    BrawlOnlineCore::IsAvailable() && g_coreInited)
+		{
+			BrawlOnlineCore::RankedOnCleanup();
+		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
@@ -4302,6 +4308,9 @@ namespace Smash4Online::Detail
 		bool firstFrame = false;
 		bool lockedNow = false;
 		bool transitionedOnCssLive = false;
+		bool inCharPick = false;
+		bool inBo3Transition = false;
+		BrawlOnlineCore::SearchMode activeSearchMode = BrawlOnlineCore::SearchMode::Unranked;
 		uint32_t cssF = 0;
 		{
 			std::lock_guard lk(g_mtx);
@@ -4310,6 +4319,12 @@ namespace Smash4Online::Detail
 			inRoom = g_inRoomSessionMode;
 			builtForRoom = g_cssBuiltForRoom;
 			lockedNow = g_onlineCssLock || g_roomLocalReady;
+			inCharPick = g_charPickActive;
+			inBo3Transition = g_postStrikeCharPick.active ||
+			                  g_pendingReenterStageSelectAfterCss ||
+			                  g_pendingBo3NextGame ||
+			                  g_hasActiveHandover;
+			activeSearchMode = g_activeSearchMode;
 			if (isOnlineCss)
 			{
 				transitionedOnCssLive = !g_onCssLive;
@@ -4376,6 +4391,11 @@ namespace Smash4Online::Detail
 			UpdateOnlineCssMsbtOverrides();
 			if (inRoom && BrawlOnlineCore::IsAvailable() && g_coreInited)
 				BrawlOnlineCore::RoomRequestRulesetList();
+			else if (!inRoom && !inCharPick && !inBo3Transition &&
+			         activeSearchMode == BrawlOnlineCore::SearchMode::Ranked &&
+			         BrawlOnlineCore::IsAvailable() && g_coreInited &&
+			         !BrawlOnlineCore::RankedHasUnfinishedSet())
+				BrawlOnlineCore::RankedOnSearch();
 		}
 
 		// Refresh native Lumen MSBT strings whenever search timer, Ranked CharPick countdown,
@@ -4445,6 +4465,25 @@ namespace Smash4Online::Detail
 					if (g_roomOptHasTeams && rm.teamsMode == g_roomOptTeamsMode) g_roomOptHasTeams = false;
 					if (g_roomOptHasVis && rm.visibility == g_roomOptVisibility) g_roomOptHasVis = false;
 				}
+				needMsbtRefresh = true;
+			}
+		}
+		if (!inRoom && activeSearchMode == BrawlOnlineCore::SearchMode::Ranked &&
+		    BrawlOnlineCore::IsAvailable() && g_coreInited)
+		{
+			const auto rk = BrawlOnlineCore::GetRankedRankInfo();
+			const int ratingRounded = (rk.state == 2u && rk.rating > 0.0f) ? static_cast<int>(rk.rating + 0.5f) : 0;
+			const int changeRounded = (rk.state == 2u && rk.hasChange)
+				? static_cast<int>(rk.change >= 0.0f ? rk.change + 0.5f : rk.change - 0.5f)
+				: 0;
+			char rkKey[64]{};
+			std::snprintf(rkKey, sizeof(rkKey), "%u:%d:%d:%d:%u",
+				static_cast<unsigned>(rk.state), ratingRounded, rk.hasChange ? 1 : 0, changeRounded,
+				static_cast<unsigned>(rk.setsPlayed));
+			std::lock_guard lk(g_mtx);
+			if (g_cssLastRankedRenderKey != rkKey)
+			{
+				g_cssLastRankedRenderKey = rkKey;
 				needMsbtRefresh = true;
 			}
 		}

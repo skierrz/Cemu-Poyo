@@ -52,10 +52,51 @@ namespace ForGloryOnline::CoreBackend
 		bool g_rankedSetOver = false;
 		std::string g_rankedEndNotice;
 		std::string g_rankedMatchId;
+		std::string g_lastPendingRankedMatchId;
+		uint64_t g_rankedResultPollGen = 1u;
+		uint64_t g_rankedResultPollToken = 1u;
+		bool g_rankedResultSettledThisGen = false;
+		bool g_rankedResultPollActive = false;
+		std::string g_rankedResultPollMatchId;
+		uint64_t g_rankedResultPollActiveGen = 0u;
+		uint64_t g_rankedResultLastFetchMs = 0u;
+		uint64_t g_rankedProfileRefreshInFlightGen = 0u;
+		uint64_t g_rankedProfileLastFetchMs = 0u;
 		int g_rankedLocalSlot = 0;
 		bool g_rankedEnteredStageSelect = false;
 		bool g_rankedAbortReported = false;
 		BrawlOnlineCore::RankedRankInfo g_rankedRankInfo{};
+		std::atomic<bool> g_rankedDelayedPollCancelPending{ false };
+
+		std::string ActiveRankedLadderSlugLocked()
+		{
+			const std::string key = ActiveModRulesetKeyLocked();
+			if (key.empty() || key == "smash4" || key == "default")
+				return std::string("vanilla");
+			return key;
+		}
+
+		void ResetRankedEloStateLocked()
+		{
+			g_rankedRankInfo = {};
+			g_lastPendingRankedMatchId.clear();
+			g_rankedResultSettledThisGen = false;
+			g_rankedResultPollActive = false;
+			g_rankedResultPollMatchId.clear();
+			g_rankedResultPollActiveGen = 0u;
+			g_rankedResultLastFetchMs = 0u;
+			g_rankedProfileRefreshInFlightGen = 0u;
+			g_rankedProfileLastFetchMs = 0u;
+			++g_rankedResultPollGen;
+			++g_rankedResultPollToken;
+			g_rankedDelayedPollCancelPending.store(true, std::memory_order_release);
+		}
+
+		void FlushPendingRankedPollCancelUnlocked() noexcept
+		{
+			if (g_rankedDelayedPollCancelPending.exchange(false, std::memory_order_acq_rel))
+				CancelDelayedRankedResultPolls(0u);
+		}
 
 		struct RankedLocalBo3Tracker
 		{
@@ -106,14 +147,24 @@ namespace ForGloryOnline::CoreBackend
 				uint32_t timeoutMs = 5000u;
 			};
 
+			struct DelayedHttpJob
+			{
+				std::chrono::steady_clock::time_point dueAt{};
+				uint64_t rankedPollGen = 0u;
+				PendingHttpJob job{};
+			};
+
 			std::mutex g_httpMtx;
 			std::condition_variable g_httpCv;
 			std::deque<PendingHttpJob> g_httpQueue;
+			std::vector<DelayedHttpJob> g_delayedHttpJobs;
+			uint64_t g_delayedHttpSeq = 0ull;
 			uint64_t g_httpQueueEvictedCount = 0ull;
 			bool g_httpStop = false;
 			bool g_httpDrainingStop = false;
 			std::atomic<bool> g_httpStoppingFast{ false };
 			std::thread g_httpWorker;
+			std::vector<uint32_t> g_rankedResultBackoffOverrideMs;
 #if defined(_WIN32)
 			std::mutex g_httpHandleMtx;
 			HINTERNET g_activeHttpSession = nullptr;
@@ -399,11 +450,57 @@ namespace ForGloryOnline::CoreBackend
 					PendingHttpJob job{};
 					{
 						std::unique_lock lk(g_httpMtx);
-						g_httpCv.wait(lk, [] { return g_httpStop || !g_httpQueue.empty(); });
-						if (g_httpStop && g_httpQueue.empty())
-							return;
-						job = std::move(g_httpQueue.front());
-						g_httpQueue.pop_front();
+						for (;;)
+						{
+							if (!g_httpStop && !g_delayedHttpJobs.empty())
+							{
+								const auto now = std::chrono::steady_clock::now();
+								auto it = g_delayedHttpJobs.begin();
+								while (it != g_delayedHttpJobs.end())
+								{
+									if (it->dueAt <= now)
+									{
+										if (g_httpQueue.size() >= 32u)
+										{
+											g_httpQueue.pop_front();
+											++g_httpQueueEvictedCount;
+										}
+										g_httpQueue.push_back(std::move(it->job));
+										it = g_delayedHttpJobs.erase(it);
+									}
+									else
+									{
+										++it;
+									}
+								}
+							}
+
+							if (!g_httpQueue.empty())
+							{
+								job = std::move(g_httpQueue.front());
+								g_httpQueue.pop_front();
+								break;
+							}
+							if (g_httpStop)
+								return;
+							if (!g_delayedHttpJobs.empty())
+							{
+								auto nextDue = g_delayedHttpJobs.front().dueAt;
+								for (const auto& dj : g_delayedHttpJobs)
+								{
+									if (dj.dueAt < nextDue)
+										nextDue = dj.dueAt;
+								}
+								const uint64_t seenSeq = g_delayedHttpSeq;
+								g_httpCv.wait_until(lk, nextDue, [seenSeq] {
+									return g_httpStop || !g_httpQueue.empty() || g_delayedHttpSeq != seenSeq;
+								});
+								continue;
+							}
+							g_httpCv.wait(lk, [] {
+								return g_httpStop || !g_httpQueue.empty() || !g_delayedHttpJobs.empty();
+							});
+						}
 					}
 					const auto respEx = ExecuteHttpSync(job);
 					if (job.cbEx)
@@ -460,11 +557,184 @@ namespace ForGloryOnline::CoreBackend
 				return hdrs;
 			}
 
-			void ScheduleRankedResultFetch(const std::string& baseUrl,
-			                               const std::string& matchId,
-			                               const std::string& uid,
-			                               const std::string& playKey,
-			                               std::vector<std::pair<std::string, std::string>> headers)
+			std::vector<uint32_t> GetRankedResultBackoffScheduleLocked()
+			{
+				if (!g_rankedResultBackoffOverrideMs.empty())
+					return g_rankedResultBackoffOverrideMs;
+				// Covers typical 1-3s opponent report lag plus the 2-minute unilateral
+				// opponent_left settlement grace window (~3m57s total).
+				return { 1500u, 3000u, 6000u, 12000u, 25000u, 60000u, 130000u };
+			}
+
+			void EnqueueDelayedHttpRequestAsync(uint32_t delayMs,
+			                                    uint64_t rankedPollGen,
+			                                    std::string method,
+			                                    std::string url,
+			                                    std::string bodyJson,
+			                                    std::vector<std::pair<std::string, std::string>> headers,
+			                                    std::function<void(smash4_online::HttpPostResponse)> cb,
+			                                    uint32_t timeoutMs = 5000u)
+			{
+				if (delayMs == 0u)
+				{
+					EnqueueHttpRequestAsync(std::move(method), std::move(url), std::move(bodyJson),
+						std::move(headers), std::move(cb), timeoutMs);
+					return;
+				}
+				std::lock_guard lk(g_httpMtx);
+				if (g_httpDrainingStop)
+					return;
+				if (g_httpStop)
+				{
+					if (g_httpWorker.joinable())
+						return;
+					g_httpStop = false;
+					g_httpStoppingFast.store(false, std::memory_order_release);
+				}
+				if (g_delayedHttpJobs.size() >= 16u)
+					g_delayedHttpJobs.erase(g_delayedHttpJobs.begin());
+				DelayedHttpJob dj{};
+				dj.dueAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(delayMs);
+				dj.rankedPollGen = rankedPollGen;
+				dj.job = PendingHttpJob{
+					std::move(method), std::move(url), std::move(bodyJson), std::move(headers), std::move(cb), {}, timeoutMs
+				};
+				g_delayedHttpJobs.push_back(std::move(dj));
+				++g_delayedHttpSeq;
+				if (!g_httpWorker.joinable())
+					g_httpWorker = std::thread(&HttpWorkerLoop);
+				g_httpCv.notify_one();
+			}
+
+			void ScheduleRankedProfileRefresh(const std::string& baseUrl,
+			                                  const std::string& uid,
+			                                  const std::string& ladder,
+			                                  uint64_t pollGen,
+			                                  std::vector<std::pair<std::string, std::string>> headers,
+			                                  bool force)
+			{
+				if (baseUrl.empty() || uid.empty())
+					return;
+				{
+					std::lock_guard lk(g_mtx);
+					if (pollGen != g_rankedResultPollGen || g_rankedResultSettledThisGen)
+						return;
+					if (g_rankedProfileRefreshInFlightGen == pollGen)
+						return;
+					const uint64_t nowMs = MonotonicNowMs();
+					if (!force && g_rankedProfileLastFetchMs != 0u && nowMs >= g_rankedProfileLastFetchMs &&
+					    (nowMs - g_rankedProfileLastFetchMs) < 5000u)
+						return;
+					g_rankedProfileRefreshInFlightGen = pollGen;
+					g_rankedProfileLastFetchMs = nowMs;
+				}
+				const std::string effLadder = ladder.empty() ? std::string("vanilla") : ladder;
+				std::string url = baseUrl + "/v1/profiles/" + UrlEncodeQuery(uid) +
+					"?profile=" + UrlEncodeQuery(effLadder);
+				EnqueueHttpRequestAsync("GET", std::move(url), {}, std::move(headers),
+					[effLadder, pollGen](smash4_online::HttpPostResponse resp) {
+						bool hasRankedObj = false;
+						float profileRating = 0.0f;
+						bool hasRating = false;
+						uint32_t setsPlayed = 0u;
+						bool hasSetsPlayed = false;
+						if (resp.transport_ok && resp.http_status >= 200 && resp.http_status < 300 && !resp.body.empty())
+						{
+							picojson::value v;
+							if (Hygiene::ValidateJsonNestingDepth(resp.body) &&
+							    picojson::parse(v, resp.body).empty() && v.is<picojson::object>())
+							{
+								const auto& root = v.get<picojson::object>();
+								if (auto itRk = root.find("ranked"); itRk != root.end() && itRk->second.is<picojson::object>())
+								{
+									hasRankedObj = true;
+									const auto& rkObj = itRk->second.get<picojson::object>();
+									if (auto itR = rkObj.find("rating"); itR != rkObj.end() && itR->second.is<double>())
+									{
+										const double rVal = itR->second.get<double>();
+										if (std::isfinite(rVal) && rVal > 0.0)
+										{
+											profileRating = static_cast<float>(rVal);
+											hasRating = true;
+										}
+									}
+									if (auto itS = rkObj.find("setsPlayed"); itS != rkObj.end() && itS->second.is<double>())
+									{
+										const double sVal = itS->second.get<double>();
+										if (std::isfinite(sVal) && sVal >= 0.0)
+										{
+											setsPlayed = static_cast<uint32_t>(sVal);
+											hasSetsPlayed = true;
+										}
+									}
+								}
+							}
+						}
+						bool applied = false;
+						{
+							std::lock_guard lk(g_mtx);
+							if (g_rankedProfileRefreshInFlightGen == pollGen)
+								g_rankedProfileRefreshInFlightGen = 0u;
+							if (pollGen != g_rankedResultPollGen || g_rankedResultSettledThisGen)
+								return;
+							if (hasRating)
+							{
+								g_rankedRankInfo.state = 2u;
+								g_rankedRankInfo.rating = profileRating;
+								if (hasSetsPlayed)
+									g_rankedRankInfo.setsPlayed = setsPlayed;
+								// Profile refresh has no per-set delta; never leave a stale delta badge.
+								g_rankedRankInfo.hasChange = false;
+								g_rankedRankInfo.change = 0.0f;
+								applied = true;
+							}
+							else if (hasRankedObj)
+							{
+								// Unplaced player (e.g. rating: null, setsPlayed < 5): update setsPlayed
+								// and clear any stale placed rating from another ladder/account.
+								g_rankedRankInfo.state = 0u;
+								g_rankedRankInfo.rating = 0.0f;
+								g_rankedRankInfo.setsPlayed = hasSetsPlayed ? setsPlayed : 0u;
+								g_rankedRankInfo.hasChange = false;
+								g_rankedRankInfo.change = 0.0f;
+								applied = true;
+							}
+						}
+						if (applied)
+						{
+							char buf[144]{};
+							if (hasRating)
+							{
+								std::snprintf(buf, sizeof(buf),
+									"[ForGlory:Ranked] profile rating refreshed (ladder=%s, gen=%llu, rating=%.1f, sets=%u)",
+									effLadder.c_str(), static_cast<unsigned long long>(pollGen),
+									static_cast<double>(profileRating), static_cast<unsigned>(setsPlayed));
+							}
+							else
+							{
+								std::snprintf(buf, sizeof(buf),
+									"[ForGlory:Ranked] profile unplaced refreshed (ladder=%s, gen=%llu, sets=%u)",
+									effLadder.c_str(), static_cast<unsigned long long>(pollGen),
+									static_cast<unsigned>(setsPlayed));
+							}
+							EmitLog(buf);
+						}
+					},
+					4000u);
+			}
+
+			void DispatchRankedResultAttempt(const std::string& baseUrl,
+			                                 const std::string& matchId,
+			                                 const std::string& uid,
+			                                 const std::string& playKey,
+			                                 std::vector<std::pair<std::string, std::string>> headers,
+			                                 const std::string& ladder,
+			                                 uint64_t pollGen,
+			                                 uint64_t pollToken,
+			                                 size_t nextRetryIdx,
+			                                 uint32_t delayMs,
+			                                 bool allowRetry,
+			                                 uint32_t attemptNumber)
 			{
 				if (baseUrl.empty() || matchId.empty() || uid.empty())
 					return;
@@ -472,43 +742,226 @@ namespace ForGloryOnline::CoreBackend
 					"&uid=" + UrlEncodeQuery(uid);
 				if (!playKey.empty())
 					url += "&playKey=" + UrlEncodeQuery(playKey);
-				EnqueueHttpRequestAsync("GET", std::move(url), {}, std::move(headers),
-					[](smash4_online::HttpPostResponse resp) {
-						if (!resp.transport_ok || resp.http_status < 200 || resp.http_status >= 300 || resp.body.empty())
+				EnqueueDelayedHttpRequestAsync(delayMs, pollGen, "GET", std::move(url), {}, headers,
+					[baseUrl, matchId, uid, playKey, headers, ladder, pollGen, pollToken, nextRetryIdx, allowRetry, attemptNumber](
+						smash4_online::HttpPostResponse resp) {
+						if (g_httpStoppingFast.load(std::memory_order_acquire))
 							return;
-						picojson::value v;
-						if (!Hygiene::ValidateJsonNestingDepth(resp.body) ||
-						    !picojson::parse(v, resp.body).empty() || !v.is<picojson::object>())
+
+						// Stop immediately on permanent client errors (400/401/403/404).
+						if (resp.transport_ok &&
+						    (resp.http_status == 400 || resp.http_status == 401 ||
+						     resp.http_status == 403 || resp.http_status == 404))
+						{
+							bool cleared = false;
+							{
+								std::lock_guard lk(g_mtx);
+								if (pollGen == g_rankedResultPollGen && pollToken == g_rankedResultPollToken)
+								{
+									g_rankedResultLastFetchMs = MonotonicNowMs();
+									g_rankedResultPollActive = false;
+									g_rankedResultPollMatchId.clear();
+									if (g_lastPendingRankedMatchId == matchId)
+										g_lastPendingRankedMatchId.clear();
+									cleared = true;
+								}
+							}
+							if (cleared)
+							{
+								CancelDelayedRankedResultPolls(0u);
+								EmitLog("[ForGlory:Ranked] result poll stopped on HTTP " +
+									std::to_string(resp.http_status) + " (matchId=" + matchId +
+									", gen=" + std::to_string(pollGen) + ")");
+							}
 							return;
-						const auto& o = v.get<picojson::object>();
-						const auto itSettled = o.find("settled");
-						if (itSettled == o.end() || !itSettled->second.is<bool>() || !itSettled->second.get<bool>())
-							return;
+						}
+
+						bool settled = false;
 						float ratingAfter = 0.0f;
 						bool hasRating = false;
-						if (auto it = o.find("ratingAfter"); it != o.end() && it->second.is<double>())
-						{
-							ratingAfter = static_cast<float>(it->second.get<double>());
-							hasRating = true;
-						}
 						float delta = 0.0f;
 						bool hasDelta = false;
-						if (auto it = o.find("delta"); it != o.end() && it->second.is<double>())
+						if (resp.transport_ok && resp.http_status >= 200 && resp.http_status < 300 && !resp.body.empty())
 						{
-							delta = static_cast<float>(it->second.get<double>());
-							hasDelta = true;
+							picojson::value v;
+							if (Hygiene::ValidateJsonNestingDepth(resp.body) &&
+							    picojson::parse(v, resp.body).empty() && v.is<picojson::object>())
+							{
+								const auto& o = v.get<picojson::object>();
+								const auto itSettled = o.find("settled");
+								if (itSettled != o.end() && itSettled->second.is<bool>() && itSettled->second.get<bool>())
+								{
+									settled = true;
+									if (auto it = o.find("ratingAfter"); it != o.end() && it->second.is<double>())
+									{
+										const double rVal = it->second.get<double>();
+										if (std::isfinite(rVal))
+										{
+											ratingAfter = static_cast<float>(rVal);
+											hasRating = true;
+										}
+									}
+									if (auto it = o.find("delta"); it != o.end() && it->second.is<double>())
+									{
+										const double dVal = it->second.get<double>();
+										if (std::isfinite(dVal))
+										{
+											delta = static_cast<float>(dVal);
+											hasDelta = true;
+										}
+									}
+								}
+							}
 						}
-						std::lock_guard lk(g_mtx);
-						if (hasRating)
+
+						if (settled)
 						{
-							g_rankedRankInfo.state = 2u;
-							g_rankedRankInfo.rating = ratingAfter;
-							g_rankedRankInfo.setsPlayed = std::max<uint32_t>(1u, g_rankedRankInfo.setsPlayed + 1u);
-							g_rankedRankInfo.hasChange = hasDelta;
-							g_rankedRankInfo.change = delta;
+							bool applied = false;
+							uint64_t curGen = 0u;
+							{
+								std::lock_guard lk(g_mtx);
+								curGen = g_rankedResultPollGen;
+								if (pollGen == g_rankedResultPollGen)
+								{
+									if (hasRating)
+									{
+										g_rankedRankInfo.state = 2u;
+										g_rankedRankInfo.rating = ratingAfter;
+										g_rankedRankInfo.setsPlayed = std::max<uint32_t>(1u, g_rankedRankInfo.setsPlayed + 1u);
+										g_rankedRankInfo.hasChange = hasDelta;
+										g_rankedRankInfo.change = hasDelta ? delta : 0.0f;
+									}
+									g_rankedSetOver = true;
+									g_rankedResultSettledThisGen = true;
+									if (g_lastPendingRankedMatchId == matchId)
+										g_lastPendingRankedMatchId.clear();
+									g_rankedResultPollActive = false;
+									g_rankedResultPollMatchId.clear();
+									applied = true;
+								}
+							}
+							if (applied)
+							{
+								CancelDelayedRankedResultPolls(0u);
+								char buf[160]{};
+								std::snprintf(buf, sizeof(buf),
+									"[ForGlory:Ranked] result settled (matchId=%s, gen=%llu, attempt=%u, rating=%.1f, delta=%+.1f)",
+									matchId.c_str(), static_cast<unsigned long long>(pollGen),
+									static_cast<unsigned>(attemptNumber),
+									static_cast<double>(ratingAfter),
+									hasDelta ? static_cast<double>(delta) : 0.0);
+								EmitLog(buf);
+							}
+							else
+							{
+								EmitLog("[ForGlory:Ranked] ignored stale result response (matchId=" + matchId +
+									", gen=" + std::to_string(pollGen) +
+									", curGen=" + std::to_string(curGen) + ")");
+							}
+							return;
 						}
-						g_rankedSetOver = true;
-					});
+
+						bool willRetry = false;
+						uint32_t nextDelayMs = 0u;
+						bool triggerProfileFallback = false;
+						{
+							std::lock_guard lk(g_mtx);
+							if (pollGen != g_rankedResultPollGen || pollToken != g_rankedResultPollToken)
+								return;
+							g_rankedResultLastFetchMs = MonotonicNowMs();
+							const auto backoff = GetRankedResultBackoffScheduleLocked();
+							if (allowRetry && nextRetryIdx < backoff.size())
+							{
+								nextDelayMs = backoff[nextRetryIdx];
+								willRetry = true;
+							}
+							else
+							{
+								g_rankedResultPollActive = false;
+								g_rankedResultPollMatchId.clear();
+								if (!allowRetry && g_lastPendingRankedMatchId == matchId)
+									g_lastPendingRankedMatchId.clear();
+								triggerProfileFallback = !g_rankedResultSettledThisGen;
+							}
+						}
+
+						if (willRetry)
+						{
+							EmitLog("[ForGlory:Ranked] result pending (matchId=" + matchId +
+								", gen=" + std::to_string(pollGen) +
+								", attempt=" + std::to_string(attemptNumber) +
+								", http=" + std::to_string(resp.http_status) +
+								") -> retry in " + std::to_string(nextDelayMs) + "ms");
+							DispatchRankedResultAttempt(baseUrl, matchId, uid, playKey, headers, ladder,
+								pollGen, pollToken, nextRetryIdx + 1u, nextDelayMs, allowRetry, attemptNumber + 1u);
+						}
+						else
+						{
+							EmitLog("[ForGlory:Ranked] result poll finished unsettled (matchId=" + matchId +
+								", gen=" + std::to_string(pollGen) +
+								", attempts=" + std::to_string(attemptNumber) +
+								", allowRetry=" + std::to_string(allowRetry ? 1 : 0) + ")");
+							if (triggerProfileFallback)
+								ScheduleRankedProfileRefresh(baseUrl, uid, ladder, pollGen, headers, /*force=*/true);
+						}
+					},
+					5000u);
+			}
+
+			void ScheduleRankedResultPoll(const std::string& baseUrl,
+			                              const std::string& matchId,
+			                              const std::string& uid,
+			                              const std::string& playKey,
+			                              std::vector<std::pair<std::string, std::string>> headers,
+			                              uint64_t expectedPollGen,
+			                              bool immediateFirst,
+			                              bool allowRetry,
+			                              const char* reason,
+			                              bool forceSupersedeSameMatch)
+			{
+				if (baseUrl.empty() || matchId.empty() || uid.empty())
+					return;
+				uint64_t pollGen = 0u;
+				uint64_t pollToken = 0u;
+				std::string ladder;
+				std::vector<uint32_t> backoff;
+				{
+					std::lock_guard lk(g_mtx);
+					if (expectedPollGen != 0u && expectedPollGen != g_rankedResultPollGen)
+						return;
+					pollGen = g_rankedResultPollGen;
+					if (g_rankedResultSettledThisGen)
+						return;
+					if (!forceSupersedeSameMatch &&
+					    g_rankedResultPollActive &&
+					    g_rankedResultPollMatchId == matchId &&
+					    g_rankedResultPollActiveGen == pollGen)
+						return;
+					g_lastPendingRankedMatchId = matchId;
+					g_rankedResultPollActive = true;
+					g_rankedResultPollMatchId = matchId;
+					g_rankedResultPollActiveGen = pollGen;
+					if (immediateFirst)
+						g_rankedResultLastFetchMs = MonotonicNowMs();
+					pollToken = ++g_rankedResultPollToken;
+					ladder = ActiveRankedLadderSlugLocked();
+					backoff = GetRankedResultBackoffScheduleLocked();
+				}
+				CancelDelayedRankedResultPolls(0u);
+				uint32_t firstDelayMs = 0u;
+				size_t nextRetryIdx = 0u;
+				if (!immediateFirst && !backoff.empty())
+				{
+					firstDelayMs = backoff[0];
+					nextRetryIdx = 1u;
+				}
+				EmitLog("[ForGlory:Ranked] result poll armed (matchId=" + matchId +
+					", reason=" + std::string(reason ? reason : "unknown") +
+					", gen=" + std::to_string(pollGen) +
+					", delayMs=" + std::to_string(firstDelayMs) +
+					", allowRetry=" + std::to_string(allowRetry ? 1 : 0) + ")");
+				DispatchRankedResultAttempt(baseUrl, matchId, uid, playKey, std::move(headers), ladder,
+					pollGen, pollToken, nextRetryIdx, firstDelayMs, allowRetry, 1u);
 			}
 
 			void HandleRankedReportResponseImpl(const std::string& baseUrl,
@@ -516,12 +969,37 @@ namespace ForGloryOnline::CoreBackend
 			                                    const std::string& uid,
 			                                    const std::string& playKey,
 			                                    const std::vector<std::pair<std::string, std::string>>& getHeaders,
-			                                    const smash4_online::HttpPostResponse& resp)
+			                                    const smash4_online::HttpPostResponse& resp,
+			                                    uint64_t expectedPollGen,
+			                                    bool isLeaveReport,
+			                                    bool isPingDeclined)
 			{
+				uint64_t effectiveGen = 0u;
+				bool setDoneOrAborted = false;
+				{
+					std::lock_guard lk(g_mtx);
+					if (expectedPollGen != 0u && expectedPollGen != g_rankedResultPollGen)
+					{
+						EmitLog("[ForGlory:Ranked] ignored stale report response (matchId=" + matchId +
+							", gen=" + std::to_string(expectedPollGen) +
+							", curGen=" + std::to_string(g_rankedResultPollGen) + ")");
+						return;
+					}
+					effectiveGen = (expectedPollGen != 0u) ? expectedPollGen : g_rankedResultPollGen;
+					setDoneOrAborted = g_rankedSetOver || g_rankedAbortReported || isLeaveReport;
+				}
+
 				if (!resp.transport_ok || resp.http_status < 200 || resp.http_status >= 300)
 				{
 					EmitLog("[ForGlory:Ranked] report HTTP failed status=" + std::to_string(resp.http_status) +
 						(resp.error.empty() ? std::string{} : (" err=" + resp.error)));
+					const bool transientFail = !resp.transport_ok || resp.http_status >= 500 || resp.http_status == 429;
+					if (transientFail && setDoneOrAborted && !isPingDeclined)
+					{
+						ScheduleRankedResultPoll(baseUrl, matchId, uid, playKey, getHeaders,
+							effectiveGen, /*immediateFirst=*/false, /*allowRetry=*/true,
+							"report_http_transient", /*forceSupersedeSameMatch=*/false);
+					}
 					return;
 				}
 				picojson::value v;
@@ -535,18 +1013,66 @@ namespace ForGloryOnline::CoreBackend
 				const bool ended = IsTerminalRankedReportStatus(status);
 				if (ended)
 				{
+					bool stillCurrent = false;
 					{
 						std::lock_guard lk(g_mtx);
-						g_rankedSetOver = true;
-						g_rankedAbortReported = true;
-						if (status == "COMPLETE" || status == "SETTLED")
-							g_rankedEndNotice = "Ranked set complete";
-						else if (status == "ABANDONED")
-							g_rankedEndNotice = "Ranked set ended (opponent left)";
-						else
-							g_rankedEndNotice = "Ranked set ended (" + status + ")";
+						if (effectiveGen == g_rankedResultPollGen)
+						{
+							stillCurrent = true;
+							g_rankedSetOver = true;
+							g_rankedAbortReported = true;
+							if (status == "COMPLETE" || status == "SETTLED")
+								g_rankedEndNotice = "Ranked set complete";
+							else if (status == "ABANDONED")
+								g_rankedEndNotice = "Ranked set ended (opponent left)";
+							else
+								g_rankedEndNotice = "Ranked set ended (" + status + ")";
+							if (isPingDeclined)
+							{
+								if (g_lastPendingRankedMatchId == matchId)
+									g_lastPendingRankedMatchId.clear();
+							}
+							else
+							{
+								g_lastPendingRankedMatchId = matchId;
+							}
+						}
 					}
-					ScheduleRankedResultFetch(baseUrl, matchId, uid, playKey, getHeaders);
+					if (stillCurrent && !isPingDeclined)
+					{
+						const bool settlesRating =
+							(status == "COMPLETE" || status == "SETTLED" || status == "ABANDONED");
+						ScheduleRankedResultPoll(baseUrl, matchId, uid, playKey, getHeaders,
+							effectiveGen, /*immediateFirst=*/true, /*allowRetry=*/settlesRating,
+							settlesRating ? "report_terminal_settled" : "report_terminal_other",
+							/*forceSupersedeSameMatch=*/true);
+					}
+					return;
+				}
+
+				// Non-terminal status (e.g. "ASSIGNED") after local set end or leave report:
+				// local player reported before opponent (or unilateral opponent_left grace is active).
+				// Arm bounded backoff polling against /v1/ranked/result keyed by (matchId, pollGen).
+				if ((status == "ASSIGNED" || status.empty()) && setDoneOrAborted && !isPingDeclined)
+				{
+					bool stillCurrent = false;
+					{
+						std::lock_guard lk(g_mtx);
+						if (effectiveGen == g_rankedResultPollGen)
+						{
+							stillCurrent = true;
+							g_lastPendingRankedMatchId = matchId;
+							if (g_rankedRankInfo.state == 0u)
+								g_rankedRankInfo.state = 1u;
+						}
+					}
+					if (stillCurrent)
+					{
+						ScheduleRankedResultPoll(baseUrl, matchId, uid, playKey, getHeaders,
+							effectiveGen, /*immediateFirst=*/false, /*allowRetry=*/true,
+							isLeaveReport ? "report_leave_assigned" : "report_game_assigned",
+							/*forceSupersedeSameMatch=*/true);
+					}
 				}
 			}
 		} // namespace
@@ -556,9 +1082,13 @@ namespace ForGloryOnline::CoreBackend
 		                                const std::string& uid,
 		                                const std::string& playKey,
 		                                const std::vector<std::pair<std::string, std::string>>& getHeaders,
-		                                const smash4_online::HttpPostResponse& resp)
+		                                const smash4_online::HttpPostResponse& resp,
+		                                uint64_t expectedPollGen,
+		                                bool isLeaveReport,
+		                                bool isPingDeclined)
 		{
-			HandleRankedReportResponseImpl(baseUrl, matchId, uid, playKey, getHeaders, resp);
+			HandleRankedReportResponseImpl(baseUrl, matchId, uid, playKey, getHeaders, resp,
+				expectedPollGen, isLeaveReport, isPingDeclined);
 		}
 
 		void EnqueueHttpRequestAsync(std::string method,
@@ -629,6 +1159,10 @@ namespace ForGloryOnline::CoreBackend
 				std::lock_guard lk(g_httpMtx);
 				g_httpStop = true;
 				g_httpDrainingStop = true;
+				// Immediately drop all pending delayed background polls (e.g. 60-130s ranked
+				// result backoff timers) so shutdown exits promptly without sleeping.
+				g_delayedHttpJobs.clear();
+				++g_delayedHttpSeq;
 				// Retain up to 3 short-timeout POST jobs (e.g. match-end telemetry, ranked
 				// report-leave, and spectate /stop) capped at 2000 ms so closing Cemu flushes
 				// cleanly without discarding shutdown control signals, while dropping background GETs.
@@ -679,6 +1213,37 @@ namespace ForGloryOnline::CoreBackend
 			g_httpStoppingFast.store(false, std::memory_order_release);
 		}
 
+		void CancelDelayedRankedResultPolls(uint64_t onlyGen) noexcept
+		{
+			std::lock_guard lk(g_httpMtx);
+			const size_t before = g_delayedHttpJobs.size();
+			g_delayedHttpJobs.erase(
+				std::remove_if(g_delayedHttpJobs.begin(), g_delayedHttpJobs.end(),
+					[onlyGen](const DelayedHttpJob& dj) {
+						if (onlyGen == 0u)
+							return dj.rankedPollGen != 0u;
+						return dj.rankedPollGen == onlyGen;
+					}),
+				g_delayedHttpJobs.end());
+			if (g_delayedHttpJobs.size() != before)
+			{
+				++g_delayedHttpSeq;
+				g_httpCv.notify_one();
+			}
+		}
+
+		void SetRankedResultBackoffScheduleForTest(std::vector<uint32_t> delaysMs)
+		{
+			std::lock_guard lk(g_mtx);
+			g_rankedResultBackoffOverrideMs = std::move(delaysMs);
+		}
+
+		void ResetRankedResultBackoffScheduleForTest()
+		{
+			std::lock_guard lk(g_mtx);
+			g_rankedResultBackoffOverrideMs.clear();
+		}
+
 		bool IsHttpWorkerJoinableForTest() noexcept
 		{
 			std::lock_guard lk(g_httpMtx);
@@ -689,6 +1254,12 @@ namespace ForGloryOnline::CoreBackend
 		{
 			std::lock_guard lk(g_httpMtx);
 			return g_httpQueue.size();
+		}
+
+		size_t GetDelayedHttpQueueSizeForTest() noexcept
+		{
+			std::lock_guard lk(g_httpMtx);
+			return g_delayedHttpJobs.size();
 		}
 
 		uint64_t GetHttpQueueEvictedCountForTest() noexcept
@@ -1122,7 +1693,10 @@ namespace ForGloryOnline::CoreBackend
 					// Immediately mark local Ranked set complete so closing the window while the
 					// server report-game response is still PENDING never sends a spurious report-leave.
 					if (!g_rankedMatchId.empty())
+					{
 						g_rankedSetOver = true;
+						g_lastPendingRankedMatchId = g_rankedMatchId;
+					}
 				}
 			}
 			RebuildStageStepLocked();
@@ -1138,6 +1712,17 @@ namespace ForGloryOnline::CoreBackend
 			g_rankedSetOver = false;
 			g_rankedEndNotice.clear();
 			g_rankedMatchId.clear();
+			g_lastPendingRankedMatchId.clear();
+			++g_rankedResultPollGen;
+			++g_rankedResultPollToken;
+			g_rankedResultSettledThisGen = false;
+			g_rankedResultPollActive = false;
+			g_rankedResultPollMatchId.clear();
+			g_rankedResultPollActiveGen = 0u;
+			g_rankedResultLastFetchMs = 0u;
+			g_rankedProfileRefreshInFlightGen = 0u;
+			g_rankedProfileLastFetchMs = 0u;
+			g_rankedResultBackoffOverrideMs.clear();
 			g_rankedLocalSlot = 0;
 			g_rankedEnteredStageSelect = false;
 			g_rankedAbortReported = false;
@@ -1649,18 +2234,36 @@ namespace ForGloryOnline::CoreBackend
 	// ---- Ranked ----
 	void RankedOnSessionStart(const BrawlOnlineCore::MatchHandover& handover)
 	{
-		std::lock_guard lk(Detail::g_mtx);
-		Detail::g_rankedMatchId = ResolveCanonicalRankedMatchId(
-			handover.matchId,
-			Detail::g_hasStoredAssignment,
-			Detail::g_storedAssignment.match_id,
-			Detail::g_storedAssignment.canonical_match_id);
-		Detail::g_rankedLocalSlot = std::clamp(handover.localSlot, 0, 7);
-		Detail::g_rankedEnteredStageSelect = false;
-		Detail::g_rankedAbortReported = false;
-		Detail::g_rankedSetOver = false;
-		Detail::g_rankedEndNotice.clear();
-		Detail::g_rankedLocalBo3.Reset();
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			Detail::g_rankedMatchId = ResolveCanonicalRankedMatchId(
+				handover.matchId,
+				Detail::g_hasStoredAssignment,
+				Detail::g_storedAssignment.match_id,
+				Detail::g_storedAssignment.canonical_match_id);
+			// Do NOT promote g_lastPendingRankedMatchId until this set actually ends or aborts;
+			// otherwise mid-Bo3 CSS pass-throughs would prematurely poll /v1/ranked/result.
+			Detail::g_lastPendingRankedMatchId.clear();
+			++Detail::g_rankedResultPollGen;
+			++Detail::g_rankedResultPollToken;
+			Detail::g_rankedResultSettledThisGen = false;
+			Detail::g_rankedResultPollActive = false;
+			Detail::g_rankedResultPollMatchId.clear();
+			Detail::g_rankedResultPollActiveGen = 0u;
+			Detail::g_rankedResultLastFetchMs = 0u;
+			Detail::g_rankedProfileRefreshInFlightGen = 0u;
+			Detail::g_rankedProfileLastFetchMs = 0u;
+			// Clear stale ELO delta from any prior set while preserving the last known rating.
+			Detail::g_rankedRankInfo.hasChange = false;
+			Detail::g_rankedRankInfo.change = 0.0f;
+			Detail::g_rankedLocalSlot = std::clamp(handover.localSlot, 0, 7);
+			Detail::g_rankedEnteredStageSelect = false;
+			Detail::g_rankedAbortReported = false;
+			Detail::g_rankedSetOver = false;
+			Detail::g_rankedEndNotice.clear();
+			Detail::g_rankedLocalBo3.Reset();
+		}
+		Detail::CancelDelayedRankedResultPolls(0u);
 	}
 
 	void RankedOnStageSelect()
@@ -1676,6 +2279,7 @@ namespace ForGloryOnline::CoreBackend
 		std::string uid;
 		std::string playKey;
 		int localSlot = 0;
+		uint64_t pollGen = 0u;
 		std::vector<std::pair<std::string, std::string>> postHeaders;
 		std::vector<std::pair<std::string, std::string>> getHeaders;
 		bool locallyDecidedNow = false;
@@ -1687,6 +2291,7 @@ namespace ForGloryOnline::CoreBackend
 			uid = Detail::g_userIdentity.uid_str;
 			playKey = Detail::g_userIdentity.play_key;
 			localSlot = Detail::g_rankedLocalSlot;
+			pollGen = Detail::g_rankedResultPollGen;
 			postHeaders = Detail::BuildRankedHeadersLocked(true);
 			getHeaders = Detail::BuildRankedHeadersLocked(false);
 			const bool isTeamReport = (res.numPlayers > 2u);
@@ -1716,14 +2321,17 @@ namespace ForGloryOnline::CoreBackend
 				if (Detail::g_rankedLocalBo3.RecordNormalWinAndCheckDecided(std::max<uint32_t>(1u, res.game), bo3WinnerSide))
 				{
 					Detail::g_rankedSetOver = true;
+					Detail::g_lastPendingRankedMatchId = matchId;
 					locallyDecidedNow = true;
 				}
 			}
 			else if ((res.end == 3u || (res.end == 1u && res.quitter == static_cast<uint8_t>(localSlot))) && !matchId.empty())
 			{
 				Detail::g_rankedAbortReported = true;
+				Detail::g_lastPendingRankedMatchId = matchId;
 			}
 		}
+		Detail::FlushPendingRankedPollCancelUnlocked();
 		if (locallyDecidedNow)
 		{
 			Detail::EmitLog("[ForGlory:Ranked] Local Bo3 set decided on game " +
@@ -1754,8 +2362,9 @@ namespace ForGloryOnline::CoreBackend
 				" kind=" + std::string(res.end == 3u ? "desync" : "left") + ")");
 			Detail::EnqueueHttpRequestAsync(
 				"POST", baseUrl + "/v1/ranked/report-leave", picojson::value(o).serialize(), std::move(postHeaders),
-				[baseUrl, matchId, uid, playKey, getHeaders](smash4_online::HttpPostResponse resp) {
-					Detail::HandleRankedReportResponse(baseUrl, matchId, uid, playKey, getHeaders, resp);
+				[baseUrl, matchId, uid, playKey, getHeaders, pollGen](smash4_online::HttpPostResponse resp) {
+					Detail::HandleRankedReportResponse(baseUrl, matchId, uid, playKey, getHeaders, resp,
+						pollGen, /*isLeaveReport=*/true, /*isPingDeclined=*/false);
 				});
 			return;
 		}
@@ -1800,8 +2409,9 @@ namespace ForGloryOnline::CoreBackend
 			" winner=" + std::to_string(res.winner) + ")");
 		Detail::EnqueueHttpRequestAsync(
 			"POST", baseUrl + "/v1/ranked/report-game", picojson::value(o).serialize(), std::move(postHeaders),
-			[baseUrl, matchId, uid, playKey, getHeaders](smash4_online::HttpPostResponse resp) {
-				Detail::HandleRankedReportResponse(baseUrl, matchId, uid, playKey, getHeaders, resp);
+			[baseUrl, matchId, uid, playKey, getHeaders, pollGen](smash4_online::HttpPostResponse resp) {
+				Detail::HandleRankedReportResponse(baseUrl, matchId, uid, playKey, getHeaders, resp,
+					pollGen, /*isLeaveReport=*/false, /*isPingDeclined=*/false);
 			});
 	}
 
@@ -1812,6 +2422,7 @@ namespace ForGloryOnline::CoreBackend
 		std::string uid;
 		std::string playKey;
 		bool beforeSss = true;
+		uint64_t pollGen = 0u;
 		std::vector<std::pair<std::string, std::string>> postHeaders;
 		std::vector<std::pair<std::string, std::string>> getHeaders;
 		bool alreadyHandled = false;
@@ -1822,16 +2433,19 @@ namespace ForGloryOnline::CoreBackend
 			matchId = Detail::g_rankedMatchId;
 			uid = Detail::g_userIdentity.uid_str;
 			playKey = Detail::g_userIdentity.play_key;
+			pollGen = Detail::g_rankedResultPollGen;
 			beforeSss = !Detail::g_rankedEnteredStageSelect;
 			alreadyHandled = Detail::g_rankedSetOver || Detail::g_rankedAbortReported;
 			if (!alreadyHandled && !matchId.empty())
 			{
 				Detail::g_rankedSetOver = true;
 				Detail::g_rankedAbortReported = true;
+				Detail::g_lastPendingRankedMatchId = matchId;
 			}
 			postHeaders = Detail::BuildRankedHeadersLocked(true);
 			getHeaders = Detail::BuildRankedHeadersLocked(false);
 		}
+		Detail::FlushPendingRankedPollCancelUnlocked();
 		if (alreadyHandled)
 		{
 			Detail::EmitLog("[ForGlory:Ranked] RankedOnPeerGone skipped (set already decided/reported, matchId=" + matchId + ")");
@@ -1856,8 +2470,9 @@ namespace ForGloryOnline::CoreBackend
 			" kind=opponent_left early=" + std::to_string(early ? 1 : 0) + ")");
 		Detail::EnqueueHttpRequestAsync(
 			"POST", baseUrl + "/v1/ranked/report-leave", picojson::value(o).serialize(), std::move(postHeaders),
-			[baseUrl, matchId, uid, playKey, getHeaders](smash4_online::HttpPostResponse resp) {
-				Detail::HandleRankedReportResponse(baseUrl, matchId, uid, playKey, getHeaders, resp);
+			[baseUrl, matchId, uid, playKey, getHeaders, pollGen](smash4_online::HttpPostResponse resp) {
+				Detail::HandleRankedReportResponse(baseUrl, matchId, uid, playKey, getHeaders, resp,
+					pollGen, /*isLeaveReport=*/true, /*isPingDeclined=*/false);
 			});
 	}
 
@@ -1901,6 +2516,8 @@ namespace ForGloryOnline::CoreBackend
 			Detail::g_rankedSetOver = true;
 			Detail::g_rankedAbortReported = true;
 			Detail::g_rankedEnteredStageSelect = true;
+			if (!Detail::g_rankedMatchId.empty())
+				Detail::g_lastPendingRankedMatchId = Detail::g_rankedMatchId;
 		}
 		BrawlOnlineCore::ReportedGameResult rep{};
 		rep.end = 1u;
@@ -1917,6 +2534,7 @@ namespace ForGloryOnline::CoreBackend
 		std::string matchId;
 		std::string uid;
 		std::string playKey;
+		uint64_t pollGen = 0u;
 		std::vector<std::pair<std::string, std::string>> postHeaders;
 		std::vector<std::pair<std::string, std::string>> getHeaders;
 		{
@@ -1926,6 +2544,7 @@ namespace ForGloryOnline::CoreBackend
 			matchId = Detail::g_rankedMatchId;
 			uid = Detail::g_userIdentity.uid_str;
 			playKey = Detail::g_userIdentity.play_key;
+			pollGen = Detail::g_rankedResultPollGen;
 			postHeaders = Detail::BuildRankedHeadersLocked(true);
 			getHeaders = Detail::BuildRankedHeadersLocked(false);
 			// High-ping decline cleanly cancels before match start; never allow window-close
@@ -1934,8 +2553,11 @@ namespace ForGloryOnline::CoreBackend
 			{
 				Detail::g_rankedAbortReported = true;
 				Detail::g_rankedSetOver = true;
+				if (Detail::g_lastPendingRankedMatchId == matchId)
+					Detail::g_lastPendingRankedMatchId.clear();
 			}
 		}
+		Detail::FlushPendingRankedPollCancelUnlocked();
 		if (baseUrl.empty() || matchId.empty())
 			return;
 		picojson::object o;
@@ -1947,41 +2569,104 @@ namespace ForGloryOnline::CoreBackend
 		o["cause"] = picojson::value("ping_declined");
 		Detail::EnqueueHttpRequestAsync(
 			"POST", baseUrl + "/v1/ranked/report-leave", picojson::value(o).serialize(), std::move(postHeaders),
-			[baseUrl, matchId, uid, playKey, getHeaders](smash4_online::HttpPostResponse resp) {
-				Detail::HandleRankedReportResponse(baseUrl, matchId, uid, playKey, getHeaders, resp);
+			[baseUrl, matchId, uid, playKey, getHeaders, pollGen](smash4_online::HttpPostResponse resp) {
+				Detail::HandleRankedReportResponse(baseUrl, matchId, uid, playKey, getHeaders, resp,
+					pollGen, /*isLeaveReport=*/true, /*isPingDeclined=*/true);
 			});
 	}
 
 	void RankedOnSearch()
 	{
 		std::string baseUrl;
-		std::string matchId;
+		std::string pendingMatchId;
 		std::string uid;
 		std::string playKey;
+		std::string ladder;
+		uint64_t pollGen = 0u;
+		bool activeSetInProgress = false;
+		bool shouldPollResultNow = false;
+		bool needProfileFallback = false;
 		std::vector<std::pair<std::string, std::string>> getHeaders;
 		{
 			std::lock_guard lk(Detail::g_mtx);
-			Detail::ParseUserJsonFileLocked(false);
-			baseUrl = Detail::ResolveRankedApiBaseUrlLocked();
-			matchId = Detail::g_rankedMatchId;
-			uid = Detail::g_userIdentity.uid_str;
-			playKey = Detail::g_userIdentity.play_key;
-			getHeaders = Detail::BuildRankedHeadersLocked(false);
-			if (!matchId.empty() && !uid.empty() && Detail::g_rankedRankInfo.state == 0u)
-				Detail::g_rankedRankInfo.state = 1u;
+			Detail::ParseUserJsonFileLocked(true);
+			activeSetInProgress =
+				!Detail::g_rankedMatchId.empty() &&
+				!Detail::g_rankedSetOver &&
+				!Detail::g_rankedAbortReported;
+			if (!activeSetInProgress)
+			{
+				baseUrl = Detail::ResolveRankedApiBaseUrlLocked();
+				pendingMatchId = Detail::g_lastPendingRankedMatchId;
+				uid = Detail::g_userIdentity.uid_str;
+				playKey = Detail::g_userIdentity.play_key;
+				ladder = Detail::ActiveRankedLadderSlugLocked();
+				pollGen = Detail::g_rankedResultPollGen;
+				getHeaders = Detail::BuildRankedHeadersLocked(false);
+				if (!baseUrl.empty() && !uid.empty())
+				{
+					if (!pendingMatchId.empty() && !Detail::g_rankedResultSettledThisGen)
+					{
+						if (Detail::g_rankedRankInfo.state == 0u)
+							Detail::g_rankedRankInfo.state = 1u;
+						const uint64_t nowMs = Detail::MonotonicNowMs();
+						const bool recentlyFetched =
+							Detail::g_rankedResultPollActive &&
+							Detail::g_rankedResultPollMatchId == pendingMatchId &&
+							Detail::g_rankedResultPollActiveGen == pollGen &&
+							Detail::g_rankedResultLastFetchMs != 0u &&
+							nowMs >= Detail::g_rankedResultLastFetchMs &&
+							(nowMs - Detail::g_rankedResultLastFetchMs) < 1000u;
+						shouldPollResultNow = !recentlyFetched;
+						needProfileFallback = (Detail::g_rankedRankInfo.state != 2u);
+					}
+					else if (!Detail::g_rankedResultSettledThisGen)
+					{
+						if (Detail::g_rankedRankInfo.state == 0u)
+							Detail::g_rankedRankInfo.state = 1u;
+						needProfileFallback = true;
+					}
+				}
+			}
 		}
-		if (!baseUrl.empty() && !matchId.empty() && !uid.empty())
-			Detail::ScheduleRankedResultFetch(baseUrl, matchId, uid, playKey, std::move(getHeaders));
+		Detail::FlushPendingRankedPollCancelUnlocked();
+		if (activeSetInProgress)
+			return;
+		if (shouldPollResultNow)
+		{
+			Detail::ScheduleRankedResultPoll(baseUrl, pendingMatchId, uid, playKey, getHeaders,
+				pollGen, /*immediateFirst=*/true, /*allowRetry=*/true,
+				"ranked_on_search", /*forceSupersedeSameMatch=*/true);
+		}
+		if (needProfileFallback)
+		{
+			Detail::ScheduleRankedProfileRefresh(baseUrl, uid, ladder, pollGen, std::move(getHeaders), /*force=*/false);
+		}
 	}
 
 	void RankedOnCleanup()
 	{
-		std::lock_guard lk(Detail::g_mtx);
-		Detail::g_rankedSetOver = false;
-		Detail::g_rankedEndNotice.clear();
-		Detail::g_rankedMatchId.clear();
-		Detail::g_rankedEnteredStageSelect = false;
-		Detail::g_rankedAbortReported = false;
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			Detail::g_rankedSetOver = false;
+			Detail::g_rankedEndNotice.clear();
+			Detail::g_rankedMatchId.clear();
+			Detail::g_lastPendingRankedMatchId.clear();
+			++Detail::g_rankedResultPollGen;
+			++Detail::g_rankedResultPollToken;
+			Detail::g_rankedResultSettledThisGen = false;
+			Detail::g_rankedResultPollActive = false;
+			Detail::g_rankedResultPollMatchId.clear();
+			Detail::g_rankedResultPollActiveGen = 0u;
+			Detail::g_rankedResultLastFetchMs = 0u;
+			Detail::g_rankedProfileRefreshInFlightGen = 0u;
+			Detail::g_rankedProfileLastFetchMs = 0u;
+			Detail::g_rankedEnteredStageSelect = false;
+			Detail::g_rankedAbortReported = false;
+			Detail::g_rankedRankInfo.hasChange = false;
+			Detail::g_rankedRankInfo.change = 0.0f;
+		}
+		Detail::CancelDelayedRankedResultPolls(0u);
 	}
 
 	bool RankedIsSetOver()

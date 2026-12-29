@@ -638,6 +638,7 @@ namespace Smash4Online::Detail
 	bool g_roomOptHasVis = false;
 	BrawlOnlineCore::RoomVisibility g_roomOptVisibility = BrawlOnlineCore::RoomVisibility::Public;
 	std::string g_cssLastRoomRenderKey;
+	std::string g_cssLastRankedRenderKey;
 
 	BrawlOnlineCore::RoomSnapshot GetEffectiveRoomSnapshot()
 	{

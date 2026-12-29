@@ -772,6 +772,16 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern bool g_rankedSetOver;
 	extern std::string g_rankedEndNotice;
 	extern std::string g_rankedMatchId;
+	extern std::string g_lastPendingRankedMatchId;
+	extern uint64_t g_rankedResultPollGen;
+	extern uint64_t g_rankedResultPollToken;
+	extern bool g_rankedResultSettledThisGen;
+	extern bool g_rankedResultPollActive;
+	extern std::string g_rankedResultPollMatchId;
+	extern uint64_t g_rankedResultPollActiveGen;
+	extern uint64_t g_rankedResultLastFetchMs;
+	extern uint64_t g_rankedProfileRefreshInFlightGen;
+	extern uint64_t g_rankedProfileLastFetchMs;
 	extern int g_rankedLocalSlot;
 	extern bool g_rankedEnteredStageSelect;
 	extern bool g_rankedAbortReported;
@@ -813,7 +823,10 @@ namespace ForGloryOnline::CoreBackend::Detail
 	                                const std::string& uid,
 	                                const std::string& playKey,
 	                                const std::vector<std::pair<std::string, std::string>>& getHeaders,
-	                                const smash4_online::HttpPostResponse& resp);
+	                                const smash4_online::HttpPostResponse& resp,
+	                                uint64_t expectedPollGen = 0u,
+	                                bool isLeaveReport = false,
+	                                bool isPingDeclined = false);
 
 	// Resolve game-status.json room.players count cleanly without upward-only max clamping:
 	// - When an authoritative RoomRoster snapshot is active, trust occupiedSlots directly
@@ -920,6 +933,9 @@ namespace ForGloryOnline::CoreBackend::Detail
 	BrawlOnlineCore::MatchHandover BuildBrawlHandoverFromAssignmentLocked(const smash4_online::MatchAssignment& ma);
 	void InitRoomSlotsLocked(uint8_t maxPlayers, bool isHost, const std::string& code);
 	std::string ActiveModRulesetKeyLocked();
+	std::string ActiveRankedLadderSlugLocked();
+	void ResetRankedEloStateLocked();
+	void FlushPendingRankedPollCancelUnlocked() noexcept;
 	void RefreshRoomRulesetCatalogLocked();
 	bool ApplyRoomRulesetCodeLocked(const std::string& code);
 	bool ApplyRulesetJsonLocked(const std::string& jsonText);
@@ -956,8 +972,12 @@ namespace ForGloryOnline::CoreBackend::Detail
 	                             std::function<void(smash4_online::HttpPostResponse)> cb,
 	                             uint32_t timeoutMs = 5000u);
 	void StopHttpWorker() noexcept;
+	void CancelDelayedRankedResultPolls(uint64_t onlyGen = 0u) noexcept;
+	void SetRankedResultBackoffScheduleForTest(std::vector<uint32_t> delaysMs);
+	void ResetRankedResultBackoffScheduleForTest();
 	bool IsHttpWorkerJoinableForTest() noexcept;
 	size_t GetHttpQueueSizeForTest() noexcept;
+	size_t GetDelayedHttpQueueSizeForTest() noexcept;
 	uint64_t GetHttpQueueEvictedCountForTest() noexcept;
 	void ResetHttpQueueEvictedCountForTest() noexcept;
 } // namespace ForGloryOnline::CoreBackend::Detail

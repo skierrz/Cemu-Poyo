@@ -4843,6 +4843,7 @@ namespace Smash4Online
 				for (auto& s : g_srcInput)
 					s.holdZ.Reset(false);
 				bool reenterAfterInPlaceHandoff = false;
+				bool wasRankedCss = false;
 				BrawlOnlineCore::SearchMode reenterMode = BrawlOnlineCore::SearchMode::Unranked;
 				std::string reenterCode;
 				uint8_t reenterMaxP = 2u;
@@ -4850,6 +4851,7 @@ namespace Smash4Online
 				uint8_t reenterTeamId = 0xFFu;
 				{
 					std::lock_guard lk(g_mtx);
+					wasRankedCss = (!g_inRoomSessionMode && g_activeSearchMode == BrawlOnlineCore::SearchMode::Ranked);
 					g_cssExitingToMenu = false;
 					if (g_inPlaceLauncherHandoff.ConsumeReenterOnMenuReturn(Rollback::GetBootSwapCount()))
 					{
@@ -4916,6 +4918,11 @@ namespace Smash4Online
 				}
 				if (curState == State::Searching)
 					CancelMatchmaking();
+				if (wasRankedCss && !reenterAfterInPlaceHandoff &&
+				    BrawlOnlineCore::IsAvailable() && g_coreInited)
+				{
+					BrawlOnlineCore::RankedOnCleanup();
+				}
 				if (room.inRoom || room.joining)
 				{
 					cemuLog_log(LogType::Force, "[Smash4Online] Returned to menus - leaving active {} room", BrandName());
