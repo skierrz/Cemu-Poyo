@@ -2834,7 +2834,8 @@ namespace ForGloryOnline::CoreBackend
 			return false;
 
 		auto& chat = ForGloryOnline::GlobalChatClient();
-		chat.TickPostSetGrace();
+		if (chat.TickPostSetGrace())
+			return false;
 		if (chat.HasActiveGroup())
 		{
 			const auto res = chat.Send(text);
@@ -2980,7 +2981,8 @@ namespace ForGloryOnline::CoreBackend
 		if (text.empty())
 			return;
 		auto& chat = ForGloryOnline::GlobalChatClient();
-		chat.TickPostSetGrace();
+		if (chat.TickPostSetGrace())
+			return;
 		if (chat.HasActiveGroup())
 		{
 			chat.AddNotice(text);

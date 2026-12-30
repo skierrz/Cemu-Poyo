@@ -23214,17 +23214,17 @@ namespace
 		BFG_CHECK(!grace.active && grace.matchId.empty());
 		BFG_CHECK(!grace.ExpireIfElapsed(62000u));
 
-		// 2) ShouldArmPostSetRankedChatGrace truth table across Ranked, Unranked, Room, Bo3, desync, and peer-exit races.
-		// Normal Ranked set completion (neither player dropped) -> arm.
+		// 2) ShouldArmPostSetRankedChatGrace truth table across Ranked, Unranked, Room, Bo3, abort, desync, and undecided exits.
+		// Normal Ranked set completion (decided result, not aborted) -> arm.
 		BFG_CHECK(Smash4Online::ShouldArmPostSetRankedChatGrace(true, false, false, false, false, false, true, true));
-		// Ranked set completed & result already decided, even if peer exited Results 200ms earlier -> arm.
-		BFG_CHECK(Smash4Online::ShouldArmPostSetRankedChatGrace(true, false, false, false, false, true, true, true));
-		// Mid-match Ranked disconnect (result NOT decided) -> do NOT arm.
-		BFG_CHECK(!Smash4Online::ShouldArmPostSetRankedChatGrace(true, false, false, false, false, true, false, true));
+		// Undecided Ranked exit (even without peer disconnect!) -> MUST NOT arm (never unmask Blind opponent on aborted G1!).
+		BFG_CHECK(!Smash4Online::ShouldArmPostSetRankedChatGrace(true, false, false, false, false, false, false, true));
+		// Local abort (wasAborted=true, even if gameResultDecided=true) -> MUST NOT arm.
+		BFG_CHECK(!Smash4Online::ShouldArmPostSetRankedChatGrace(true, false, false, false, true, false, true, true));
 		// Ranked mid-set Bo3 next game -> do NOT arm (handover stays active).
 		BFG_CHECK(!Smash4Online::ShouldArmPostSetRankedChatGrace(true, false, true, false, false, false, true, true));
 		// Ranked desync abort -> do NOT arm.
-		BFG_CHECK(!Smash4Online::ShouldArmPostSetRankedChatGrace(true, false, false, false, true, false, true, true));
+		BFG_CHECK(!Smash4Online::ShouldArmPostSetRankedChatGrace(true, false, false, false, false, true, true, true));
 		// Room or Unranked/Direct stayPaired -> do NOT arm.
 		BFG_CHECK(!Smash4Online::ShouldArmPostSetRankedChatGrace(true, true, false, false, false, false, true, true));
 		BFG_CHECK(!Smash4Online::ShouldArmPostSetRankedChatGrace(false, false, false, false, false, false, true, true));
@@ -23237,7 +23237,8 @@ namespace
 		BFG_CHECK(!Smash4Online::ResolveOnlineChatActive(false, false, false, false, false));
 		BFG_CHECK(Smash4Online::ResolveOnlineChatActive(false, false, false, false, true));
 
-		// 4) CoreBackend StartSearch immediately tears down any active post-set match chat group on GlobalChatClient.
+		// 4) CoreBackend grace lifecycle: strict match-ID keying, clean leave, AND zero fake local-echo
+		//    fallthrough when post-set grace expires mid-ChatSend / mid-ChatAddNotice.
 		const fs::path tmpDir = fs::temp_directory_path() / "forglory_suite99_postset_chat";
 		std::error_code ec;
 		fs::remove_all(tmpDir, ec);
@@ -23270,6 +23271,25 @@ namespace
 			const auto outLeave = chat.TakeOutbox();
 			BFG_CHECK(outLeave.size() == 1u && outLeave[0].find("chat-leave") != std::string::npos &&
 			          outLeave[0].find(mid) != std::string::npos);
+
+			// Grace expiring right before CoreBackend::ChatSend / ChatAddNotice MUST bail cleanly
+			// without falling through into legacy Detail::g_chatLines local echo!
+			BFG_CHECK(chat.OnServerMessage(grp));
+			(void)chat.TakeOutbox();
+			BFG_CHECK(ForGloryOnline::CoreBackend::ChatBeginPostSetGrace(mid, 60u));
+			chat.ExpirePostSetGraceTimerForTest();
+			BFG_CHECK(!ForGloryOnline::CoreBackend::ChatSend("too late echo"));
+			bool changed = false;
+			auto viewAfterSend = ForGloryOnline::CoreBackend::ChatGetView(0u, changed);
+			BFG_CHECK(!viewAfterSend.active && viewAfterSend.recentLines.empty());
+
+			BFG_CHECK(chat.OnServerMessage(grp));
+			(void)chat.TakeOutbox();
+			BFG_CHECK(ForGloryOnline::CoreBackend::ChatBeginPostSetGrace(mid, 60u));
+			chat.ExpirePostSetGraceTimerForTest();
+			ForGloryOnline::CoreBackend::ChatAddNotice("stale notice after expiry");
+			auto viewAfterNotice = ForGloryOnline::CoreBackend::ChatGetView(0u, changed);
+			BFG_CHECK(!viewAfterNotice.active && viewAfterNotice.recentLines.empty());
 			chat.Shutdown();
 		}
 		fs::remove_all(tmpDir, ec);

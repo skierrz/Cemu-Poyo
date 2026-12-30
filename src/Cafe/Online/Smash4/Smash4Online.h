@@ -4412,11 +4412,11 @@ namespace Smash4Online
 
 	inline constexpr bool ShouldArmPostSetRankedChatGrace(
 		bool wasRanked, bool inRoom, bool bo3Next, bool stayPaired,
-		bool wasDesyncAbort, bool peerDisconnected, bool gameResultDecided,
+		bool wasAborted, bool wasDesyncAbort, bool gameResultDecided,
 		bool hasMatchId) noexcept
 	{
 		return wasRanked && !inRoom && !bo3Next && !stayPaired &&
-		       !wasDesyncAbort && (gameResultDecided || !peerDisconnected) &&
+		       !wasAborted && !wasDesyncAbort && gameResultDecided &&
 		       hasMatchId;
 	}
 

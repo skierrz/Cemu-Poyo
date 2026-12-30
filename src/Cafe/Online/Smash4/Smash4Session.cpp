@@ -6300,7 +6300,7 @@ namespace Smash4Online
 					: g_activeMatchId;
 				armPostSetRankedChat = ShouldArmPostSetRankedChatGrace(
 					wasRankedSet, g_inRoomSessionMode, bo3Next, stayPaired,
-					/*wasDesyncAbort=*/false, detachedOnPeerDisc, gameResultDecided,
+					/*wasAborted=*/false, /*wasDesyncAbort=*/false, gameResultDecided,
 					!endedRankedMatchId.empty());
 				if (detachedOnPeerDisc)
 				{
@@ -7571,6 +7571,7 @@ namespace Smash4Online
 		bool stayPairedNext = false;
 		bool clearHandover = false;
 		bool wasDesyncAbort = false;
+		bool wasAbortedRet = false;
 		{
 			std::lock_guard lk(g_mtx);
 			if (g_pendingReturnToCss)
@@ -7579,6 +7580,7 @@ namespace Smash4Online
 				doReturn = true;
 				wasDesyncAbort = g_desyncDetectedInGame;
 				const bool abortingNow = g_abortingToCss.load(std::memory_order_relaxed);
+				wasAbortedRet = abortingNow;
 				const bool stayOnAbort = abortingNow && ShouldStayPairedAfterMatch(
 					g_activeSetup.rankedMode, g_inRoomSessionMode,
 					g_activeHandover.mode, g_hasActiveHandover,
@@ -7657,7 +7659,7 @@ namespace Smash4Online
 				else if (clearHandover)
 				{
 					const bool showDesyncNotice = wasDesyncAbort && !g_peerDisconnectedLatched;
-					const bool alreadyArmed = g_postSetRankedChat.active && !wasDesyncAbort;
+					const bool alreadyArmed = g_postSetRankedChat.active && !wasAbortedRet && !wasDesyncAbort;
 					const bool wasRankedSet = g_activeSetup.rankedMode ||
 						(g_activeHandover.mode == BrawlOnlineCore::SearchMode::Ranked);
 					const bool gameResultDecided =
@@ -7667,8 +7669,8 @@ namespace Smash4Online
 						: g_activeMatchId;
 					armPostSetRankedChatOnRet = !alreadyArmed && ShouldArmPostSetRankedChatGrace(
 						wasRankedSet, g_inRoomSessionMode, bo3NextGame, stayPairedNext,
-						wasDesyncAbort, g_peerDisconnectedLatched || netMetricsRet.peerDisconnected,
-						gameResultDecided, !endedRankedMatchIdRet.empty());
+						wasAbortedRet, wasDesyncAbort, gameResultDecided,
+						!endedRankedMatchIdRet.empty());
 					keepPostSetRankedChat = alreadyArmed || armPostSetRankedChatOnRet;
 					g_desyncTrack.ResetAll();
 					ClearMatchSessionHandoverStateLocked();
