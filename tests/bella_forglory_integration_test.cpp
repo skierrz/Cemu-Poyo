@@ -22761,7 +22761,29 @@ namespace
 		CoreBackend::Shutdown();
 		std::filesystem::remove_all(tmpDir, ec);
 
-		std::printf("  [PASS] Suite 95: 0.3.30 Option A Ranked DLC Gate (1v1/2v2, Vanilla/4xM, Menu + IPC Popup)\n");
+		// 4. Interactive CLI --replay blocked on unowned DLC stage must NEVER hang on boot curtain:
+		//    must clear curtain, reset replay audio mute, and request clean Cemu close (or std::_Exit(1) when --replay-exit-on-end).
+		{
+			const auto interactive = Smash4Online::DecideFailedCliReplayLaunchAction(/*replayExitOnEndEnabled=*/false);
+			BFG_CHECK(interactive.clearBootCurtain);
+			BFG_CHECK(interactive.resetReplayAudioMute);
+			BFG_CHECK(interactive.requestCleanClose);
+			BFG_CHECK(!interactive.exitProcessWithFailure);
+
+			const auto headless = Smash4Online::DecideFailedCliReplayLaunchAction(/*replayExitOnEndEnabled=*/true);
+			BFG_CHECK(headless.clearBootCurtain);
+			BFG_CHECK(headless.resetReplayAudioMute);
+			BFG_CHECK(!headless.requestCleanClose);
+			BFG_CHECK(headless.exitProcessWithFailure);
+
+			bool closeInvoked = false;
+			ForGloryOnline::CoreBackend::RegisterCleanCloseCallback([&]() { closeInvoked = true; });
+			BFG_CHECK(ForGloryOnline::CoreBackend::RequestCleanClose());
+			BFG_CHECK(closeInvoked);
+			ForGloryOnline::CoreBackend::RegisterCleanCloseCallback(nullptr);
+		}
+
+		std::printf("  [PASS] Suite 95: 0.3.30 Option A Ranked DLC Gate (1v1/2v2, Vanilla/4xM, Menu + IPC Popup + Replay Fail-Closed)\n");
 	}
 } // namespace
 

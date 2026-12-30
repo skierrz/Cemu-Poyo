@@ -16,6 +16,7 @@
 #include <fstream>
 
 #if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/CoreBackendSpectate.h"
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "smash4_online/mii_sync.h"
 #include "smash4_online/nametag_filter.h"
@@ -1203,12 +1204,28 @@ namespace Smash4Online
 		if (!s_cliReplay.launched.exchange(true, std::memory_order_acq_rel))
 		{
 			std::string err;
-			if (!StartReplayPlaybackFromLaunchSettings(&err) && LaunchSettings::ReplayExitOnEndEnabled())
+			if (!StartReplayPlaybackFromLaunchSettings(&err))
 			{
-				Rollback::ResetReplayPlaybackAudioMute();
-				TCL::Rollback_WaitGpuIdle(true);
-				cemuLog_waitForFlush();
-				std::_Exit(1);
+				const auto action = DecideFailedCliReplayLaunchAction(LaunchSettings::ReplayExitOnEndEnabled());
+				if (action.clearBootCurtain)
+					ClearBootJoinCurtain();
+				if (action.resetReplayAudioMute)
+					Rollback::ResetReplayPlaybackAudioMute();
+				if (action.exitProcessWithFailure)
+				{
+					TCL::Rollback_WaitGpuIdle(true);
+					cemuLog_waitForFlush();
+					std::_Exit(1);
+				}
+				if (action.requestCleanClose)
+				{
+					cemuLog_log(LogType::Force,
+						"[Smash4Replay] Interactive CLI --replay blocked/failed ('{}') -> cleared boot curtain and requesting clean Cemu close",
+						err);
+#if defined(ENABLE_4GLORY_PLUGIN)
+					(void)ForGloryOnline::CoreBackend::RequestCleanClose();
+#endif
+				}
 			}
 			return;
 		}

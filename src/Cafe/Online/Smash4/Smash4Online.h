@@ -7922,6 +7922,27 @@ namespace Smash4Online
 		return IsStageUnownedByDlcMask(stageId, localUnownedDlcStageMask);
 	}
 
+	struct FailedCliReplayLaunchAction
+	{
+		bool clearBootCurtain = true;
+		bool resetReplayAudioMute = true;
+		bool exitProcessWithFailure = false;
+		bool requestCleanClose = false;
+	};
+
+	// Fail-closed CLI --replay failure policy: never leave the "Loading Replay..." boot
+	// curtain stuck indefinitely on an interactive replay launch (e.g. blocked unowned DLC stage).
+	inline constexpr FailedCliReplayLaunchAction DecideFailedCliReplayLaunchAction(
+		bool replayExitOnEndEnabled) noexcept
+	{
+		FailedCliReplayLaunchAction action{};
+		action.clearBootCurtain = true;
+		action.resetReplayAudioMute = true;
+		action.exitProcessWithFailure = replayExitOnEndEnabled;
+		action.requestCleanClose = !replayExitOnEndEnabled;
+		return action;
+	}
+
 	// Retail Wii U Smash 4 v1.1.7 online/replay BGM policy (0x0311BD44 -> SoundMgr+0x34C):
 	// allow DLC stage BGM during online matches (including DLC stages picked by a DLC peer)
 	// and during authorized replay/spectate playback ONLY when the stage is locally owned
