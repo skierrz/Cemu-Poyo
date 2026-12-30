@@ -3899,6 +3899,48 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::Return;
 	}
 
+	PoyoBridge::GuestHookAction HookCssIsCostumeOccupied(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+	{
+		// CSS::isCostumeOccupied(r3=fighterId, r4=costumeId, r5=slot) @ 0x02909C30.
+		// Online CSS only: allow selecting and cycling onto costumes held by other room slots.
+		// Offline/local Smash runs original retail duplicate-costume skipping untouched.
+		bool onlineCss = false;
+		{
+			std::lock_guard lk(g_mtx);
+			onlineCss = g_onlineCssSession;
+		}
+		if (!ShouldAllowDuplicateCssCostume(onlineCss))
+			return PoyoBridge::GuestHookAction::RunOriginal;
+		ctx.gpr[3] = 0u;
+		return PoyoBridge::GuestHookAction::Return;
+	}
+
+	PoyoBridge::GuestHookAction HookCssDedupSlotCostume(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+	{
+		// CSS::dedupSlotCostume(r3=LocalCssBlock*, r4=slot, r5=costumeId) @ 0x0290A05C.
+		// Called by CSS::commitSlotEntry (0x0290ADA4 @ 0x0290B184) to re-bump duplicate costumes
+		// across all 8 CSS slots. Online CSS preserves requested costumes unchanged while keeping
+		// retail empty-slot behavior (fighterId == 0xFF -> 0); offline/local Smash runs untouched.
+		bool onlineCss = false;
+		{
+			std::lock_guard lk(g_mtx);
+			onlineCss = g_onlineCssSession;
+		}
+		if (!ShouldAllowDuplicateCssCostume(onlineCss))
+			return PoyoBridge::GuestHookAction::RunOriginal;
+		const uint32_t blockVa = ctx.gpr[3];
+		const uint32_t slot = ctx.gpr[4];
+		if (slot < 8u && blockVa >= 0x10000000u &&
+		    memory_isAddressRangeAccessible(blockVa + slot * kCssSlotStride + 0x18u + 0x02u, 1u) &&
+		    ReadU8(blockVa + slot * kCssSlotStride + 0x18u + 0x02u) == 0xFFu)
+		{
+			ctx.gpr[3] = 0u;
+			return PoyoBridge::GuestHookAction::Return;
+		}
+		ctx.gpr[3] = ctx.gpr[5] & 0xFFu;
+		return PoyoBridge::GuestHookAction::Return;
+	}
+
 	PoyoBridge::GuestHookAction HookCssPanelWidgetDispatch(PoyoBridge::GuestHookContext&, void*) noexcept
 	{
 		return PoyoBridge::GuestHookAction::RunOriginal;

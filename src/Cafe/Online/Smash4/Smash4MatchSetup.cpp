@@ -316,13 +316,78 @@ namespace Smash4Online::Detail
 		return static_cast<uint8_t>(baseCostume % maxCostumes);
 	}
 
-	// Resolve identical (fighterId, costumeId) mirror collisions deterministically via (cid + 1) % maxCostumes
-	// in both FFA and Teams (#307). Preserves all 8 stock costumes and mod-expanded costume IDs (0..254).
+	// Preserve duplicate (fighterId, costumeId) picks online across 1v1, 2v2 Teams, FFA, and 3P-8P;
+	// native Smash 4 Team-Ditto brightening (MatchPlayerSetup+0x07 sub_color) differentiates dittos.
 	void ResolveColorClashes(MatchSetup& setup, bool /*enforceTeamColors*/) noexcept
 	{
 		ResolveMatchSetupColorClashes(setup, [](uint8_t fid) noexcept {
 			return ResolveFighterCostumeCount(fid);
 		});
+	}
+
+	uint32_t ReadLiveSubColorTableEntryCount(uint32_t fallbackCount) noexcept
+	{
+		if (!memory_isAddressRangeAccessible(kVaGlobalFighterParamPtr, 4u))
+			return fallbackCount;
+		const uint32_t globalParam = ReadBE32(kVaGlobalFighterParamPtr);
+		if (globalParam < 0x10000000u ||
+		    !memory_isAddressRangeAccessible(globalParam + kGlobalFighterParamSubColorCountOff, 8u))
+			return fallbackCount;
+		const uint32_t count = ReadBE32(globalParam + kGlobalFighterParamSubColorCountOff);
+		const uint32_t dataPtr = ReadBE32(globalParam + kGlobalFighterParamSubColorCountOff + 4u);
+		if (count == 0u || dataPtr < 0x10000000u)
+			return 0u; // Fail-safe: loaded table is empty/unmapped -> clamp sub_color to 0
+		if (count > 64u)
+			return fallbackCount;
+		if (!memory_isAddressRangeAccessible(dataPtr, count * 16u))
+			return 0u;
+		return count;
+	}
+
+	void ApplyOnlineSameSkinSubColorsToGuestMatchPlayers(bool onlineMatchEnabled) noexcept
+	{
+		if (!onlineMatchEnabled)
+			return;
+		std::array<SameSkinSlotInput, 8> inputs{};
+		for (uint32_t slot = 0u; slot < 8u; ++slot)
+		{
+			const uint32_t mpBase = kVaMatchPlayerSetupBase + slot * kMatchPlayerSetupStride;
+			if (!memory_isAddressRangeAccessible(mpBase, 0x66u))
+				continue;
+			const uint8_t uiFighterId = ReadU8(mpBase + 0x00u);
+			const uint8_t internalFighterId = ReadU8(mpBase + 0x01u);
+			const uint8_t playerType = ReadU8(mpBase + 0x02u);
+			const uint8_t costumeId = ReadU8(mpBase + 0x08u);
+			const bool isMii = (ReadU8(mpBase + 0x65u) != 0u) || IsMiiUiFighterId(uiFighterId);
+			inputs[slot].active = (playerType != 2u && internalFighterId != 0xFFu);
+			inputs[slot].fighterId = internalFighterId;
+			inputs[slot].costumeId = costumeId;
+			inputs[slot].isMii = isMii;
+		}
+		const uint32_t tableCount = ReadLiveSubColorTableEntryCount(kDefaultFallbackSubColorTableCount);
+		const auto subColors = ComputeSameSkinSubColors(inputs, tableCount, true);
+		bool anyBrightened = false;
+		for (uint32_t slot = 0u; slot < 8u; ++slot)
+		{
+			const uint32_t mpBase = kVaMatchPlayerSetupBase + slot * kMatchPlayerSetupStride;
+			if (!IsGuestWritable(mpBase + kMpSubColorOff, 1u))
+				continue;
+			uint8_t* ptr = memory_getPointerFromVirtualOffset(mpBase + kMpSubColorOff);
+			Rollback::EnsureWritable(ptr, 1u);
+			*ptr = subColors[slot];
+			if (subColors[slot] > 0u)
+				anyBrightened = true;
+		}
+		if (anyBrightened)
+		{
+			cemuLog_log(LogType::Force,
+				"[Smash4Online] Applied native same-skin sub_color overlay tiers=[{},{},{},{},{},{},{},{}] (tableCount={})",
+				static_cast<unsigned>(subColors[0]), static_cast<unsigned>(subColors[1]),
+				static_cast<unsigned>(subColors[2]), static_cast<unsigned>(subColors[3]),
+				static_cast<unsigned>(subColors[4]), static_cast<unsigned>(subColors[5]),
+				static_cast<unsigned>(subColors[6]), static_cast<unsigned>(subColors[7]),
+				tableCount);
+		}
 	}
 
 	uint64_t ComputeMatchSetupKey(const MatchSetup& setup, uint8_t gcSlotMask) noexcept
@@ -740,6 +805,10 @@ namespace Smash4Online::Detail
 		uint8_t style = 1u, damageRatio = 10u, itemFreq = 0u;
 		bool scoreDisp = false, damageGauge = true, pauseNorm = setup.pauseEnabled;
 		(void)GetRoomRuleOverridesForMatch(style, damageRatio, itemFreq, scoreDisp, damageGauge, pauseNorm);
+		const bool onlineSubColorEnabled =
+			setup.startNetSession || Rollback::IsReplayPlaybackActive() || Rollback::IsSpectatePlaybackActive();
+		const auto postBuildSubColors = ResolveMatchSetupSameSkinSubColors(
+			setup, ReadLiveSubColorTableEntryCount(kDefaultFallbackSubColorTableCount), onlineSubColorEnabled);
 		for (uint32_t slot = 0; slot < 8; ++slot)
 		{
 			const auto& p = setup.players[slot];
@@ -757,6 +826,7 @@ namespace Smash4Online::Detail
 				continue;
 			WriteU8(mpBase + 0x05u, (style == 1u) ? setup.stockCount : 0u); // MatchPlayerSetup +0x05 = per-player stockCount (0=Time/Coin, >0=Stock)
 			WriteU8(mpBase + 0x06u, p.costumeId);
+			WriteU8(mpBase + kMpSubColorOff, postBuildSubColors[slot]);
 			WriteU8(mpBase + 0x08u, p.costumeId);
 			if (!p.isCpu && p.padSlot >= 0)
 				WriteU8(mpBase + 0x09u, static_cast<uint8_t>(p.padSlot));

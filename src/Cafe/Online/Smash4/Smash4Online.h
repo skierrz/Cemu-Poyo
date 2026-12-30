@@ -11,6 +11,7 @@
 #include "Cafe/Online/Smash4/Smash4CssChromePlan.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "input/api/GameCube/GCPadStatus.h"
+#include "smash4_online/guest_layout.h"
 #include "smash4_online/random_fighter_pool.h"
 #include "smash4_online/weighted_random_stage_pool.h"
 
@@ -9863,6 +9864,7 @@ namespace Smash4Online
 			mpSlot[0x01u] = 0xFFu;
 			mpSlot[0x02u] = 2u; // Empty/Absent
 			mpSlot[0x05u] = 0u;
+			mpSlot[0x07u] = 0u; // Clear sub_color on inactive slots
 			mpSlot[0x09u] = 0xFFu;
 			mpSlot[0x26u] = 120u; // Default KeyConfig
 			mpSlot[0x32u] = 0u;
@@ -11807,40 +11809,106 @@ namespace Smash4Online
 		return 0;
 	}
 
-	// #307: Pure SSOT Smash 4 Wii U color-clash resolution shared by runtime Smash4MatchSetup.cpp
-	// and compiled tests. Retail Smash 4 Teams allows ALL 8 costumes freely (team identity uses
-	// colored outlines/HUD, not Brawl/Melee 2-palette locking); resolve ONLY exact (fighterId,
-	// costumeId) mirror collisions by stepping (cid + 1) % maxCostumes.
+	// Online-only CSS duplicate-costume selection gate (zero offline/local impact).
+	inline constexpr bool ShouldAllowDuplicateCssCostume(bool isOnlineCss) noexcept
+	{
+#if defined(ENABLE_4GLORY_PLUGIN)
+		return smash4_online::guest_layout::should_allow_duplicate_css_costume(isOnlineCss);
+#else
+		return isOnlineCss;
+#endif
+	}
+
+	// Online same-skin costume preservation (1v1, 2v2 Teams, FFA, 3P-8P):
+	// Preserves exact duplicate (fighterId, costumeId) picks across all active online slots so
+	// players can use the same skin while the native Smash 4 Team-Ditto brightened overlay
+	// (MatchPlayerSetup+0x07 sub_color) handles visual clarity. Sanitizes only sentinel 0xFF -> 0,
+	// preserving all Vanilla (0..15) and mod-expanded (0..254) costumes and Random preference bytes.
 	template <typename CostumeCountFn>
 	inline void ResolveMatchSetupColorClashes(MatchSetup& setup, CostumeCountFn&& resolveCostumeCount) noexcept
 	{
+		(void)resolveCostumeCount;
 		for (size_t i = 0; i < setup.players.size(); ++i)
 		{
 			auto& p = setup.players[i];
 			if (!p.active || p.fighterId == 0xFFu || IsRandomFighterUiOrInternalId(p.fighterId))
 				continue;
-			const uint8_t dbCostumes = resolveCostumeCount(p.fighterId);
+#if defined(ENABLE_4GLORY_PLUGIN)
+			p.costumeId = smash4_online::guest_layout::sanitize_online_same_skin_costume_id(p.costumeId);
+#else
 			if (p.costumeId >= 0xFFu)
 				p.costumeId = 0u;
-			const uint8_t maxCostumes = std::max<uint8_t>(
-				dbCostumes, static_cast<uint8_t>(std::min<uint32_t>(254u, static_cast<uint32_t>(p.costumeId) + 1u)));
-			for (uint8_t tries = 0u; tries < maxCostumes; ++tries)
-			{
-				bool clash = false;
-				for (size_t j = 0; j < i; ++j)
-				{
-					const auto& o = setup.players[j];
-					if (o.active && o.fighterId == p.fighterId && o.costumeId == p.costumeId)
-					{
-						clash = true;
-						break;
-					}
-				}
-				if (!clash)
-					break;
-				p.costumeId = static_cast<uint8_t>((p.costumeId + 1u) % maxCostumes);
-			}
+#endif
 		}
+	}
+
+	struct SameSkinSlotInput
+	{
+		bool active = false;
+		uint8_t fighterId = 0xFFu;
+		uint8_t costumeId = 0u;
+		bool isMii = false;
+	};
+
+	// Pure SSOT native sub_color tier computation mirroring retail 0x02FF5F80 for ALL online
+	// matches (1v1, 2v2 Teams, FFA, 3P-8P) while clamping to live fighter_param_etc table bounds.
+	inline std::array<uint8_t, 8> ComputeSameSkinSubColors(
+		const std::array<SameSkinSlotInput, 8>& slots,
+		uint32_t tableEntryCount,
+		bool onlineMatchEnabled) noexcept
+	{
+#if defined(ENABLE_4GLORY_PLUGIN)
+		std::array<smash4_online::guest_layout::SameSkinSlotInput, 8> glSlots{};
+		for (size_t i = 0u; i < 8u; ++i)
+		{
+			glSlots[i].active = slots[i].active;
+			glSlots[i].fighter_id = slots[i].fighterId;
+			glSlots[i].costume_id = slots[i].costumeId;
+			glSlots[i].is_mii = slots[i].isMii;
+		}
+		return smash4_online::guest_layout::compute_same_skin_sub_colors(
+			glSlots, tableEntryCount, onlineMatchEnabled);
+#else
+		std::array<uint8_t, 8> out{};
+		if (!onlineMatchEnabled || tableEntryCount <= 1u)
+			return out;
+		const uint8_t maxTier = static_cast<uint8_t>(std::min<uint32_t>(tableEntryCount - 1u, 7u));
+		for (size_t i = 0u; i < 8u; ++i)
+		{
+			const auto& cur = slots[i];
+			if (!cur.active || cur.fighterId == 0xFFu || cur.isMii)
+				continue;
+			uint8_t dupCount = 0u;
+			for (size_t j = 0u; j < i; ++j)
+			{
+				const auto& prev = slots[j];
+				if (!prev.active || prev.fighterId == 0xFFu || prev.isMii)
+					continue;
+				if (prev.fighterId == cur.fighterId && prev.costumeId == cur.costumeId)
+					++dupCount;
+			}
+			out[i] = std::min<uint8_t>(dupCount, maxTier);
+		}
+		return out;
+#endif
+	}
+
+	inline std::array<uint8_t, 8> ResolveMatchSetupSameSkinSubColors(
+		const MatchSetup& setup,
+		uint32_t tableEntryCount,
+		bool onlineMatchEnabled) noexcept
+	{
+		std::array<SameSkinSlotInput, 8> inputs{};
+		for (size_t i = 0u; i < 8u; ++i)
+		{
+			const auto& p = setup.players[i];
+			const bool isRandom = IsRandomFighterUiOrInternalId(p.fighterId);
+			inputs[i].active = p.active && p.fighterId != 0xFFu && !isRandom;
+			inputs[i].fighterId = p.fighterId;
+			inputs[i].costumeId = (p.costumeId < 0xFFu) ? p.costumeId : 0u;
+			inputs[i].isMii = (p.fighterId >= 1u && p.fighterId <= 3u);
+		}
+		return ComputeSameSkinSubColors(inputs, tableEntryCount, onlineMatchEnabled);
 	}
 
 	// #300: Only Game 2+ post-strike character counterpick (skipStageStrike && winnerSlot >= 0)

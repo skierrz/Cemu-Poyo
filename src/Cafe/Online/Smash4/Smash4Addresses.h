@@ -147,6 +147,8 @@ namespace Smash4Online::Addresses
 		{ 0x0290953Cu, { 0x7C0802A6u, 0x9421FFF0u, 0xBFC10008u, 0x7C7F1B78u }, "CSS::cursorIdxToSlot", false },
 		{ 0x029098C4u, { 0x7C0802A6u, 0x9421FFF0u, 0xBFC10008u, 0x7C7F1B78u }, "CSS::cursorIdxToSlot2", false },
 		{ 0x02909BB4u, { 0x7C0802A6u, 0x9421FFF0u, 0xBFC10008u, 0x7C7F1B78u }, "CSS::slotToCursorIdx", false },
+		{ 0x02909C30u, { 0x9421F928u, 0x7C0802A6u, 0xBF4106C0u, 0x7C9E2378u }, "CSS::isCostumeOccupied", false },
+		{ 0x0290A05Cu, { 0x9421FFC0u, 0xBF010020u, 0x7C0802A6u, 0x7C7A1B78u }, "CSS::dedupSlotCostume", false },
 		// Native Smash 4 Rules, Stage Switch & Item Switch (RuleSequenceScene)
 		{ 0x021F70C8u, { 0x7C0802A6u, 0x9421FF58u, 0x93810098u, 0x93A1009Cu }, "RuleViewRuleScene::onSetupLayout", false },
 		{ 0x021F4A14u, { 0x28050001u, 0x41800010u, 0x41820098u, 0x38600000u }, "RuleViewRuleScene::isRowEditable", false },
@@ -240,6 +242,9 @@ namespace Smash4Online::Addresses
 		{ 0x03055D10u, { 0x80030094u, 0x28000002u, 0x4182000Cu, 0x28000004u }, "ItemManager::CanDropReward", true },
 		// Deterministic post-MiiHudBust BattleScene synchronization (state 0x6A after state 0x69 Core-1 bust poll)
 		{ 0x02FF27A4u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }, "BattleScene::State6A_PostMiiHudBust", false },
+		// Online-only native Team-Ditto brightened overlay (sub_color) activation & live table bounds clamp
+		{ 0x02FF5F80u, { 0x9421FFD0u, 0xBEE1000Cu, 0x7C0802A6u, 0x90010034u }, "BattleApp::ComputeDuplicateCostumeSubColors", false },
+		{ 0x02FF141Cu, { 0x9421FF38u, 0xBDC10060u, 0xDBC100A8u, 0xDBE100B8u }, "BattleScene::spawnFightersFromMatchPlayerSetup", false },
 	};
 
 	// Verified USA v304 guest RAM addresses & function VAs
@@ -332,6 +337,26 @@ namespace Smash4Online::Addresses
 	constexpr std::array<uint32_t, 4> kSig4ItemManagerCanDropReward = {
 		0x80030094u, 0x28000002u, 0x4182000Cu, 0x28000004u
 	};
+	constexpr uint32_t kVaCssIsCostumeOccupied = 0x02909C30u;
+	constexpr std::array<uint32_t, 4> kSig4CssIsCostumeOccupied = {
+		0x9421F928u, 0x7C0802A6u, 0xBF4106C0u, 0x7C9E2378u
+	};
+	constexpr uint32_t kVaCssDedupSlotCostume = 0x0290A05Cu;
+	constexpr std::array<uint32_t, 4> kSig4CssDedupSlotCostume = {
+		0x9421FFC0u, 0xBF010020u, 0x7C0802A6u, 0x7C7A1B78u
+	};
+	constexpr uint32_t kVaBattleComputeDuplicateSubColors = 0x02FF5F80u;
+	constexpr std::array<uint32_t, 4> kSig4BattleComputeDuplicateSubColors = {
+		0x9421FFD0u, 0xBEE1000Cu, 0x7C0802A6u, 0x90010034u
+	};
+	constexpr uint32_t kVaBattleSpawnFighters = 0x02FF141Cu;
+	constexpr std::array<uint32_t, 4> kSig4BattleSpawnFighters = {
+		0x9421FF38u, 0xBDC10060u, 0xDBC100A8u, 0xDBE100B8u
+	};
+	constexpr uint32_t kVaGlobalFighterParamPtr = 0x102FF448u;
+	constexpr uint32_t kGlobalFighterParamSubColorCountOff = 0xE44u; // +0xDA0 (fighter_param_etc) + 0xA4 (count)
+	constexpr uint32_t kMpSubColorOff = 0x07u;                       // MatchPlayerSetup + 0x07 (sub_color)
+	constexpr uint32_t kDefaultFallbackSubColorTableCount = 4u;
 	constexpr uint32_t kVaBattleInfoXStadiumLeader = 0x10472844u; // BattleInfo (0x10470F6C) + 0x18D8 (3 bytes: XStadium leader)
 	constexpr uint32_t kBattleInfoXStadiumLeaderBytes = 3u;
 	constexpr uint32_t kVaBattleInfoToDState = 0x10472848u; // BattleInfo (0x10470F6C) + 0x18DC (8 bytes: ToD/group/hour/min)

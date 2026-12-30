@@ -3232,6 +3232,23 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
+	PoyoBridge::GuestHookAction HookBattleSpawnFighters(PoyoBridge::GuestHookContext&, void*) noexcept
+	{
+		// BattleScene::spawnFightersFromMatchPlayerSetup (0x02FF141C -> 0x02FF1624):
+		// Runs unconditionally for 1v1, 2v2 Teams, FFA, and 3P-8P AFTER BattleScene::init (0x02FF6090
+		// / 0x02FF5F80) and AFTER BattleScene::initManagers (0x02FF6774 -> 0x02EA5BC0) has loaded
+		// fighter_param_etc.bin into GlobalFighterParam ([0x102FF448] + 0xE44), immediately before
+		// MatchPlayerSetup+0x07 (sub_color) is copied into FighterCreateParam+0x24 -> Fighter::init.
+		// Strictly gated to online/replay/spectate match launches so offline/local Smash is untouched.
+		if (g_state.load(std::memory_order_acquire) == State::LaunchingMatch &&
+		    !Rollback::IsResimulating() &&
+		    IsOnlineOrPlaybackMatchLaunch())
+		{
+			ApplyOnlineSameSkinSubColorsToGuestMatchPlayers(/*onlineMatchEnabled=*/true);
+		}
+		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
 	PoyoBridge::GuestHookAction HookItemManagerCanDropReward(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		// Online SaveData firewall for ItemManager::CanDropReward (0x03055D10):
@@ -3427,6 +3444,8 @@ namespace Smash4Online
 			PoyoBridge::RegisterGuestHook(kVaMarioMakerRollThemeAndSeed, &HookMarioMakerRollThemeAndSeed, nullptr, false);
 		if (PoyoBridge::VerifyGuestSig4(kVaItemManagerCanDropReward, kSig4ItemManagerCanDropReward))
 			PoyoBridge::RegisterGuestHook(kVaItemManagerCanDropReward, &HookItemManagerCanDropReward, nullptr, true);
+		if (PoyoBridge::VerifyGuestSig4(kVaBattleSpawnFighters, kSig4BattleSpawnFighters))
+			PoyoBridge::RegisterGuestHook(kVaBattleSpawnFighters, &HookBattleSpawnFighters, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(kVaStageManagerInitPostLoad, { 0x7C0802A6u, 0x9421FFE0u, 0xDBE10010u, 0x13FFFCA0u }))
 			PoyoBridge::RegisterGuestHook(kVaStageManagerInitPostLoad, &HookStageManagerInitPostLoad, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(kVaStageManagerUpdateMainStage, { 0x9421FFA8u, 0x93810008u, 0x7C0802A6u, 0xDBA10028u }))
@@ -3622,6 +3641,11 @@ namespace Smash4Online
 			PoyoBridge::RegisterGuestHook(0x028B8E98u, &HookCssPanelFrameUpdateTeam, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(0x028B8C64u, { 0x9421FF28u, 0xBF2100BCu, 0x7C0802A6u, 0x7C9F2378u }))
 			PoyoBridge::RegisterGuestHook(0x028B8C64u, &HookCssPanelFrameBuildLabel, nullptr, true);
+		// Online-only CSS same-skin selection hooks (zero offline/local Smash impact)
+		if (PoyoBridge::VerifyGuestSig4(kVaCssIsCostumeOccupied, kSig4CssIsCostumeOccupied))
+			PoyoBridge::RegisterGuestHook(kVaCssIsCostumeOccupied, &HookCssIsCostumeOccupied, nullptr, true);
+		if (PoyoBridge::VerifyGuestSig4(kVaCssDedupSlotCostume, kSig4CssDedupSlotCostume))
+			PoyoBridge::RegisterGuestHook(kVaCssDedupSlotCostume, &HookCssDedupSlotCostume, nullptr, true);
 		// Layer C Phase 3: Native StageSelectScene stage striking & counterpicking hooks
 		if (PoyoBridge::VerifyGuestSig4(0x02176C04u, { 0x7C0802A6u, 0x90010004u, 0x9421FFC8u, 0x38610008u }))
 			g_hasBuildMatchFromCss = true;

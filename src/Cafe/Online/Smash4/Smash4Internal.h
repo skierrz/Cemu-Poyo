@@ -1075,6 +1075,8 @@ namespace Smash4Online::Detail
 	void ResolveRandomFighters(MatchSetup& setup, std::string_view matchContext, uint32_t gameCounter = 0u) noexcept;
 	uint8_t PickTeamColorCostume(uint8_t teamId, uint8_t baseCostume, uint8_t maxCostumes) noexcept;
 	void ResolveColorClashes(MatchSetup& setup, bool enforceTeamColors = false) noexcept;
+	uint32_t ReadLiveSubColorTableEntryCount(uint32_t fallbackCount = kDefaultFallbackSubColorTableCount) noexcept;
+	void ApplyOnlineSameSkinSubColorsToGuestMatchPlayers(bool onlineMatchEnabled) noexcept;
 	uint64_t ComputeMatchSetupKey(const MatchSetup& setup, uint8_t gcSlotMask) noexcept;
 #if defined(ENABLE_4GLORY_PLUGIN)
 	bool BuildLocalHandshakeSetupKeyBlob(const MatchSetup& setup, int localSlot, uint8_t gcSlotMask, std::vector<uint8_t>& out) noexcept;
@@ -1271,6 +1273,8 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookCssOnReadyBannerPressed(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCssIsReadyToFight(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCssSetReadyBanner(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
+	PoyoBridge::GuestHookAction HookCssIsCostumeOccupied(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
+	PoyoBridge::GuestHookAction HookCssDedupSlotCostume(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCssUpdate(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 
 	// ---- Smash4RulesUi.cpp ----

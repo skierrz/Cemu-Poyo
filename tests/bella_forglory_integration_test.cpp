@@ -15225,7 +15225,8 @@ namespace
 				BFG_CHECK(s.players[1].costumeId == static_cast<uint8_t>((cid + 5u) % 8u));
 			}
 
-			// Exact same-fighter mirror on Teams (e.g. 4x Mario all picking costume 7) steps 7 -> 0 -> 1 -> 2.
+			// Online same-skin mirror on Teams (e.g. 4x Mario all picking costume 7) preserves
+			// all duplicate costumes cleanly (native sub_color brightened overlay handles visibility).
 			Smash4Online::MatchSetup mirror{};
 			mirror.teamBattle = true;
 			for (int i = 0; i < 4; ++i)
@@ -15237,9 +15238,9 @@ namespace
 			}
 			Smash4Online::ResolveMatchSetupColorClashes(mirror, [](uint8_t) noexcept -> uint8_t { return 8u; });
 			BFG_CHECK(mirror.players[0].costumeId == 7u);
-			BFG_CHECK(mirror.players[1].costumeId == 0u);
-			BFG_CHECK(mirror.players[2].costumeId == 1u);
-			BFG_CHECK(mirror.players[3].costumeId == 2u);
+			BFG_CHECK(mirror.players[1].costumeId == 7u);
+			BFG_CHECK(mirror.players[2].costumeId == 7u);
+			BFG_CHECK(mirror.players[3].costumeId == 7u);
 		}
 
 		// 4) #308: Retail 0x100B0258 handicap index table (0..12 -> 0..300%) and 4xM 3f-buffer warning.
@@ -16273,7 +16274,7 @@ namespace
 				BrawlOnlineCore::SearchMode::Teams, /*inRoom=*/true, /*modOrRulesetEnabled=*/false, 300u);
 			BFG_CHECK(vanillaRoomPol.handicapMode == 0u && vanillaRoomPol.maxHandicapPct == 0u);
 
-			// 6b. 2P-8P duplicate costume resolution across FFA & Teams + mod-expanded costumes (0..254).
+			// 6b. 2P-8P online same-skin preservation across FFA & Teams + mod-expanded costumes (0..254).
 			for (int nPlayers : { 2, 3, 4, 6, 8 })
 			{
 				Smash4Online::MatchSetup s{};
@@ -16286,13 +16287,9 @@ namespace
 					s.players[i].teamId = s.teamBattle ? static_cast<uint8_t>(i & 1) : 0u;
 				}
 				Smash4Online::ResolveMatchSetupColorClashes(s, [](uint8_t) noexcept -> uint8_t { return 8u; });
-				uint32_t seenMask = 0u;
 				for (int i = 0; i < nPlayers; ++i)
 				{
-					BFG_CHECK(s.players[i].costumeId < 8u);
-					const uint32_t bit = 1u << s.players[i].costumeId;
-					BFG_CHECK((seenMask & bit) == 0u);
-					seenMask |= bit;
+					BFG_CHECK(s.players[i].costumeId == 0u);
 				}
 			}
 
@@ -22258,6 +22255,135 @@ namespace
 
 		std::printf("  [PASS] Suite 92: 0.3.30 FadeManager Backdrop Parity & Popup Policy\n");
 	}
+
+	static void TestV0330OnlineSameSkinCssAndNativeSubColor()
+	{
+		// 1) Compile-time USA v304 VA & offset parity with libs/smash4_online::guest_layout.
+		static_assert(Smash4Online::Addresses::kVaCssIsCostumeOccupied ==
+		              smash4_online::guest_layout::kVaCssIsCostumeOccupied);
+		static_assert(Smash4Online::Addresses::kVaCssDedupSlotCostume ==
+		              smash4_online::guest_layout::kVaCssDedupSlotCostume);
+		static_assert(Smash4Online::Addresses::kVaBattleComputeDuplicateSubColors ==
+		              smash4_online::guest_layout::kVaBattleComputeDuplicateSubColors);
+		static_assert(Smash4Online::Addresses::kVaBattleSpawnFighters ==
+		              smash4_online::guest_layout::kVaBattleSpawnFighters);
+		static_assert(Smash4Online::Addresses::kVaGlobalFighterParamPtr ==
+		              smash4_online::guest_layout::kAddrGlobalFighterParamPtr);
+		static_assert(Smash4Online::Addresses::kGlobalFighterParamSubColorCountOff ==
+		              smash4_online::guest_layout::kGlobalFighterParamSubColorCountOff);
+		static_assert(Smash4Online::Addresses::kMpSubColorOff ==
+		              smash4_online::guest_layout::kMpSubColorOff);
+
+		// Verify all 4 USA v304 hook specs exist in kV304Hooks with non-zero fail-closed sig4s.
+		auto hasHookSpec = [](uint32_t va, const std::array<uint32_t, 4>& sig4) noexcept {
+			for (const auto& h : Smash4Online::Addresses::kV304Hooks)
+			{
+				if (h.va == va && h.sig4 == sig4)
+					return true;
+			}
+			return false;
+		};
+		BFG_CHECK(hasHookSpec(Smash4Online::Addresses::kVaCssIsCostumeOccupied,
+		                      Smash4Online::Addresses::kSig4CssIsCostumeOccupied));
+		BFG_CHECK(hasHookSpec(Smash4Online::Addresses::kVaCssDedupSlotCostume,
+		                      Smash4Online::Addresses::kSig4CssDedupSlotCostume));
+		BFG_CHECK(hasHookSpec(Smash4Online::Addresses::kVaBattleComputeDuplicateSubColors,
+		                      Smash4Online::Addresses::kSig4BattleComputeDuplicateSubColors));
+		BFG_CHECK(hasHookSpec(Smash4Online::Addresses::kVaBattleSpawnFighters,
+		                      Smash4Online::Addresses::kSig4BattleSpawnFighters));
+
+		// 2) Online-only CSS duplicate-costume gate (offline/local Smash stays 100% untouched).
+		BFG_CHECK(!Smash4Online::ShouldAllowDuplicateCssCostume(false));
+		BFG_CHECK(Smash4Online::ShouldAllowDuplicateCssCostume(true));
+
+		// 3) ResolveMatchSetupColorClashes preserves duplicate (fighterId, costumeId) picks
+		//    across 1v1, 2v2 Teams, FFA, 3P-8P, and mod-expanded alts (0..254), while sanitizing
+		//    0xFF -> 0 and leaving unresolved Random 1-bit costume policy bytes intact.
+		{
+			Smash4Online::MatchSetup s{};
+			s.players[0].active = true; s.players[0].fighterId = 17u; s.players[0].costumeId = 25u; // 4xM alt 25
+			s.players[1].active = true; s.players[1].fighterId = 17u; s.players[1].costumeId = 25u;
+			s.players[2].active = true; s.players[2].fighterId = 4u;  s.players[2].costumeId = 0xFFu; // sentinel -> 0
+			s.players[3].active = true; s.players[3].fighterId = 0u;  s.players[3].costumeId = 1u; // Random retail70 pref
+			s.players[4].active = true; s.players[4].fighterId = 200u; s.players[4].costumeId = 1u; // Internal Random pref
+			Smash4Online::ResolveMatchSetupColorClashes(s, [](uint8_t) noexcept -> uint8_t { return 8u; });
+			BFG_CHECK(s.players[0].costumeId == 25u);
+			BFG_CHECK(s.players[1].costumeId == 25u);
+			BFG_CHECK(s.players[2].costumeId == 0u);
+			BFG_CHECK(s.players[3].costumeId == 1u);
+			BFG_CHECK(s.players[4].costumeId == 1u);
+		}
+
+		// 4) Native Smash 4 sub_color brightened overlay tiers: offline=0, 1v1 ditto, 2v2 Teams
+		//    (same-team & cross-team), 8P dittos, Mii exclusion, and live table OOB clamping.
+		{
+			Smash4Online::MatchSetup d1v1{};
+			d1v1.players[0].active = true; d1v1.players[0].fighterId = 4u; d1v1.players[0].costumeId = 3u;
+			d1v1.players[1].active = true; d1v1.players[1].fighterId = 4u; d1v1.players[1].costumeId = 3u;
+
+			// Offline/local disabled -> always 0 across all slots.
+			const auto offTiers = Smash4Online::ResolveMatchSetupSameSkinSubColors(d1v1, 8u, false);
+			for (uint8_t t : offTiers)
+				BFG_CHECK(t == 0u);
+
+			// Online 1v1 same-skin ditto -> [0, 1, 0, ...].
+			const auto on1v1 = Smash4Online::ResolveMatchSetupSameSkinSubColors(d1v1, 4u, true);
+			BFG_CHECK(on1v1[0] == 0u && on1v1[1] == 1u && on1v1[2] == 0u);
+
+			// Online 1v1 same fighter different costume -> [0, 0, ...].
+			d1v1.players[1].costumeId = 4u;
+			const auto diffAlt = Smash4Online::ResolveMatchSetupSameSkinSubColors(d1v1, 4u, true);
+			BFG_CHECK(diffAlt[0] == 0u && diffAlt[1] == 0u);
+
+			// 2v2 Teams: same-team ditto + cross-team ditto + 4x identical ditto.
+			Smash4Online::MatchSetup teams{};
+			teams.teamBattle = true;
+			teams.players[0].active = true; teams.players[0].fighterId = 4u;  teams.players[0].costumeId = 0u; teams.players[0].teamId = 0u;
+			teams.players[1].active = true; teams.players[1].fighterId = 17u; teams.players[1].costumeId = 2u; teams.players[1].teamId = 0u;
+			teams.players[2].active = true; teams.players[2].fighterId = 4u;  teams.players[2].costumeId = 0u; teams.players[2].teamId = 1u;
+			teams.players[3].active = true; teams.players[3].fighterId = 17u; teams.players[3].costumeId = 2u; teams.players[3].teamId = 1u;
+			const auto crossT = Smash4Online::ResolveMatchSetupSameSkinSubColors(teams, 4u, true);
+			BFG_CHECK(crossT[0] == 0u && crossT[1] == 0u && crossT[2] == 1u && crossT[3] == 1u);
+
+			// Mii Fighters (IDs 1..3) stay sub_color=0 (matching retail 0x02FF5F80 -> 0x030A04C0).
+			Smash4Online::MatchSetup miis{};
+			miis.players[0].active = true; miis.players[0].fighterId = 1u; miis.players[0].costumeId = 0u;
+			miis.players[1].active = true; miis.players[1].fighterId = 1u; miis.players[1].costumeId = 0u;
+			miis.players[2].active = true; miis.players[2].fighterId = 57u; miis.players[2].costumeId = 1u; // Bayonetta
+			miis.players[3].active = true; miis.players[3].fighterId = 57u; miis.players[3].costumeId = 1u;
+			const auto miiT = Smash4Online::ResolveMatchSetupSameSkinSubColors(miis, 4u, true);
+			BFG_CHECK(miiT[0] == 0u && miiT[1] == 0u && miiT[2] == 0u && miiT[3] == 1u);
+
+			// 8P same-skin ditto with table bounds clamping (0, 1, 2, 4, 8, 16) -> never OOB!
+			Smash4Online::MatchSetup all8{};
+			for (int i = 0; i < 8; ++i)
+			{
+				all8.players[i].active = true;
+				all8.players[i].fighterId = 15u;
+				all8.players[i].costumeId = 23u;
+			}
+			for (uint8_t t : Smash4Online::ResolveMatchSetupSameSkinSubColors(all8, 0u, true)) BFG_CHECK(t == 0u);
+			for (uint8_t t : Smash4Online::ResolveMatchSetupSameSkinSubColors(all8, 1u, true)) BFG_CHECK(t == 0u);
+			const auto c2 = Smash4Online::ResolveMatchSetupSameSkinSubColors(all8, 2u, true);
+			BFG_CHECK(c2[0] == 0u && c2[1] == 1u && c2[7] == 1u);
+			const auto c4 = Smash4Online::ResolveMatchSetupSameSkinSubColors(all8, 4u, true);
+			BFG_CHECK(c4[0] == 0u && c4[1] == 1u && c4[2] == 2u && c4[3] == 3u && c4[4] == 3u && c4[7] == 3u);
+			const auto c8 = Smash4Online::ResolveMatchSetupSameSkinSubColors(all8, 8u, true);
+			for (size_t i = 0u; i < 8u; ++i)
+				BFG_CHECK(c8[i] == static_cast<uint8_t>(i));
+		}
+
+		// 5) CanonicalizePostBuildMatchPlayerSlotTeamAndInactive zeroes sub_color (+0x07) on inactive slots.
+		{
+			std::array<uint8_t, Smash4Online::Addresses::kMatchPlayerSetupStride> mp{};
+			mp[Smash4Online::Addresses::kMpSubColorOff] = 3u;
+			Smash4Online::CanonicalizePostBuildMatchPlayerSlotTeamAndInactive(
+				mp.data(), mp.size(), 2u, /*active=*/false, false, false, 0u);
+			BFG_CHECK(mp[Smash4Online::Addresses::kMpSubColorOff] == 0u);
+		}
+
+		std::printf("  [PASS] Suite 93: 0.3.30 Online Same-Skin CSS & Native Team-Ditto sub_color Overlay\n");
+	}
 } // namespace
 
 int main()
@@ -22528,19 +22654,22 @@ int main()
 		std::printf("[88/89] TestV0330CssCrashPausePhotoCustomFightersAndG2Mii...\n");
 		std::fflush(stdout);
 		TestV0330CssCrashPausePhotoCustomFightersAndG2Mii();
-		std::printf("[89/92] TestV0330ModalCloseDrainAndOfflineOnlyMode...\n");
+		std::printf("[89/93] TestV0330ModalCloseDrainAndOfflineOnlyMode...\n");
 		std::fflush(stdout);
 		TestV0330ModalCloseDrainAndOfflineOnlyMode();
-		std::printf("[90/92] TestV0330CloudTagRamSeedRumbleAndClassicAbSmash...\n");
+		std::printf("[90/93] TestV0330CloudTagRamSeedRumbleAndClassicAbSmash...\n");
 		std::fflush(stdout);
 		TestV0330CloudTagRamSeedRumbleAndClassicAbSmash();
-		std::printf("[91/92] TestV0330RankedTimeoutBayoClauseAndCustomRulesets...\n");
+		std::printf("[91/93] TestV0330RankedTimeoutBayoClauseAndCustomRulesets...\n");
 		std::fflush(stdout);
 		TestV0330RankedTimeoutBayoClauseAndCustomRulesets();
-		std::printf("[92/92] TestV0330FadeBackdropAndPopupPolicy...\n");
+		std::printf("[92/93] TestV0330FadeBackdropAndPopupPolicy...\n");
 		std::fflush(stdout);
 		TestV0330FadeBackdropAndPopupPolicy();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 92 SUITES PASSED\n");
+		std::printf("[93/93] TestV0330OnlineSameSkinCssAndNativeSubColor...\n");
+		std::fflush(stdout);
+		TestV0330OnlineSameSkinCssAndNativeSubColor();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 93 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)
