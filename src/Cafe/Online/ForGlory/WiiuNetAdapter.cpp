@@ -1,5 +1,6 @@
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
+#include "smash4_online/kpad_codec.h"
 #include "wiiunet/crc32.h"
 
 #include <algorithm>
@@ -385,6 +386,109 @@ namespace Rollback
 		return xp && xp[0] != '\0' && xp[0] != '0' && std::strcmp(xp, "off") != 0 && std::strcmp(xp, "false") != 0;
 	}
 
+	namespace
+	{
+		uint16_t FallbackVpadButtonsToWpadMask(uint32_t vpadButtons, uint8_t slotPadType) noexcept
+		{
+			const bool isNunchuk = (slotPadType == static_cast<uint8_t>(smash4_online::PadType::kNunchuk));
+			uint16_t w = 0u;
+			if (isNunchuk)
+			{
+				if (vpadButtons & 0x8000u) w |= smash4_online::kWpadBtnA;
+				if (vpadButtons & 0x4000u) w |= smash4_online::kWpadBtnB;
+				if (vpadButtons & 0x2000u) w |= smash4_online::kWpadBtnC;
+				if (vpadButtons & 0x1000u) w |= smash4_online::kWpadBtn2;
+				if (vpadButtons & 0x0020u) w |= smash4_online::kWpadBtnZ;
+				if (vpadButtons & (0x0010u | 0x0040u)) w |= smash4_online::kWpadBtn1;
+				if (vpadButtons & 0x0008u) w |= smash4_online::kWpadBtnPlus;
+				if (vpadButtons & 0x0004u) w |= smash4_online::kWpadBtnMinus;
+				if (vpadButtons & 0x0200u) w |= smash4_online::kWpadBtnUp;
+				if (vpadButtons & 0x0100u) w |= smash4_online::kWpadBtnDown;
+				if (vpadButtons & 0x0800u) w |= smash4_online::kWpadBtnLeft;
+				if (vpadButtons & 0x0400u) w |= smash4_online::kWpadBtnRight;
+			}
+			else
+			{
+				if (vpadButtons & 0x8000u) w |= smash4_online::kWpadBtn2;
+				if (vpadButtons & 0x4000u) w |= smash4_online::kWpadBtn1;
+				if (vpadButtons & 0x0020u) w |= smash4_online::kWpadBtnB;
+				if (vpadButtons & (0x0010u | 0x0040u)) w |= smash4_online::kWpadBtnA;
+				if (vpadButtons & 0x0008u) w |= smash4_online::kWpadBtnPlus;
+				if (vpadButtons & 0x0004u) w |= smash4_online::kWpadBtnMinus;
+				if (vpadButtons & 0x0200u) w |= smash4_online::kWpadBtnRight;
+				if (vpadButtons & 0x0100u) w |= smash4_online::kWpadBtnLeft;
+				if (vpadButtons & 0x0800u) w |= smash4_online::kWpadBtnUp;
+				if (vpadButtons & 0x0400u) w |= smash4_online::kWpadBtnDown;
+			}
+			return w;
+		}
+	} // namespace
+
+	wiiunet::InputBlob PackPadInputToWiiuNetBlobForPadType(const PadInput& in,
+	                                                       WiiuNetWireMode mode,
+	                                                       bool gcMode,
+	                                                       uint8_t slotPadType) noexcept
+	{
+		if (mode == WiiuNetWireMode::Smash4CrossplayHpad &&
+		    smash4_online::is_native_kpad_pad_type_u8(slotPadType))
+		{
+			smash4_online::Smash4Kpad kpad{};
+			if (in.hasRawKpad)
+			{
+				kpad.wpad_hold = in.kpadHold;
+				kpad.fs_sx = smash4_online::quantize_kpad_fs_stick(in.kpadFsStickX);
+				kpad.fs_sy = smash4_online::quantize_kpad_fs_stick(in.kpadFsStickY);
+				kpad.acc_speed_q8 = smash4_online::quantize_kpad_acc_speed(in.kpadAccSpeed);
+				kpad.acc_x_q7 = smash4_online::quantize_kpad_acc_axis(in.kpadAccX);
+				kpad.acc_y_q7 = smash4_online::quantize_kpad_acc_axis(in.kpadAccY);
+				kpad.acc_vert_x_q7 = smash4_online::quantize_kpad_acc_vert_x(in.kpadAccVertX);
+			}
+			else
+			{
+				kpad.wpad_hold = FallbackVpadButtonsToWpadMask(in.buttons, slotPadType);
+				kpad.fs_sx = smash4_online::quantize_kpad_fs_stick(in.lx);
+				kpad.fs_sy = smash4_online::quantize_kpad_fs_stick(in.ly);
+			}
+			smash4_online::canonicalize_smash4_kpad(
+				kpad, static_cast<smash4_online::PadType>(slotPadType));
+			return smash4_online::pack_smash4_kpad_blob(kpad, wiiunet::kInputFlagConnected);
+		}
+		return PackPadInputToWiiuNetBlob(in, mode, gcMode);
+	}
+
+	void UnpackWiiuNetBlobToPadInputForPadType(const wiiunet::InputBlob& blob,
+	                                           WiiuNetWireMode mode,
+	                                           bool gcMode,
+	                                           uint8_t slotPadType,
+	                                           PadInput& outPad,
+	                                           GameCube::PadStatus& outGc) noexcept
+	{
+		if (mode == WiiuNetWireMode::Smash4CrossplayHpad &&
+		    smash4_online::is_native_kpad_pad_type_u8(slotPadType))
+		{
+			outPad = PadInput{};
+			outGc = GameCube::PadStatus::Neutral();
+			smash4_online::Smash4Kpad kpad = smash4_online::unpack_smash4_kpad_blob(blob);
+			smash4_online::canonicalize_smash4_kpad(
+				kpad, static_cast<smash4_online::PadType>(slotPadType));
+			outPad.hasRawKpad = true;
+			outPad.kpadDevType = (slotPadType == static_cast<uint8_t>(smash4_online::PadType::kNunchuk))
+				? smash4_online::kWpadDevFreestyle
+				: smash4_online::kWpadDevCore;
+			outPad.kpadHold = kpad.wpad_hold;
+			outPad.kpadFsStickX = smash4_online::dequantize_kpad_fs_stick(kpad.fs_sx);
+			outPad.kpadFsStickY = smash4_online::dequantize_kpad_fs_stick(kpad.fs_sy);
+			outPad.kpadAccSpeed = smash4_online::dequantize_kpad_acc_speed(kpad.acc_speed_q8);
+			outPad.kpadAccX = smash4_online::dequantize_kpad_acc_axis(kpad.acc_x_q7);
+			outPad.kpadAccY = smash4_online::dequantize_kpad_acc_axis(kpad.acc_y_q7);
+			outPad.kpadAccVertX = smash4_online::dequantize_kpad_acc_vert_x(kpad.acc_vert_x_q7);
+			outPad.lx = outPad.kpadFsStickX;
+			outPad.ly = outPad.kpadFsStickY;
+			return;
+		}
+		UnpackWiiuNetBlobToPadInput(blob, mode, gcMode, outPad, outGc);
+	}
+
 	wiiunet::InputBlob PackPadInputToWiiuNetBlob(const PadInput& in, WiiuNetWireMode mode, bool gcMode) noexcept
 	{
 		if (mode == WiiuNetWireMode::Smash4CrossplayHpad)
@@ -560,11 +664,38 @@ namespace Rollback
 			: wiiunet::smash4::kGenericVpadInputSize;
 	}
 
+	uint8_t WiiuNetAdapter::SlotPadType(int slot) const noexcept
+	{
+		if (slot < 0 || slot >= wiiunet::kMaxPlayers)
+			return static_cast<uint8_t>(smash4_online::PadType::kGcc);
+		return m_cfg.slotPadTypes[static_cast<size_t>(slot)];
+	}
+
 	const wiiunet::InputClassifierVTable* WiiuNetAdapter::ActiveClassifier() const noexcept
 	{
-		return (m_cfg.mode == WiiuNetWireMode::Smash4CrossplayHpad)
-			? &wiiunet::smash4::smash4_hpad_classifier()
-			: &wiiunet::smash4::generic_vpad_classifier();
+		if (m_cfg.mode != WiiuNetWireMode::Smash4CrossplayHpad)
+			return &wiiunet::smash4::generic_vpad_classifier();
+		const int n = std::clamp(m_cfg.numPlayers, 1, wiiunet::kMaxPlayers);
+		int kpadCount = 0;
+		for (int s = 0; s < n; ++s)
+		{
+			if (smash4_online::is_native_kpad_pad_type_u8(m_cfg.slotPadTypes[static_cast<size_t>(s)]))
+				++kpadCount;
+		}
+		if (kpadCount == 0)
+			return &wiiunet::smash4::smash4_hpad_classifier();
+		if (kpadCount == n)
+			return &smash4_online::smash4_kpad_classifier();
+		return &smash4_online::smash4_mixed_neutral_classifier();
+	}
+
+	const wiiunet::InputClassifierVTable* WiiuNetAdapter::LocalEarlyClassifier() const noexcept
+	{
+		if (m_cfg.mode != WiiuNetWireMode::Smash4CrossplayHpad)
+			return &wiiunet::smash4::generic_vpad_classifier();
+		if (smash4_online::is_native_kpad_pad_type_u8(SlotPadType(m_cfg.localSlot)))
+			return &smash4_online::smash4_kpad_classifier();
+		return &wiiunet::smash4::smash4_hpad_classifier();
 	}
 
 	std::string ResolveEffectiveBindHost(const WiiuNetConfig& cfg)
@@ -999,9 +1130,9 @@ namespace Rollback
 			m_lastEarlyPayload = wiiunet::InputBlob{};
 			const EarlySuggestRuleMode earlyRuleMode = m_cfg.earlyRuleMode.value_or(
 				ResolveLiveEarlySuggestRuleMode(m_cfg.mode == WiiuNetWireMode::Smash4CrossplayHpad));
-			m_earlyFilter.Configure(InputSizeBytes(), ActiveClassifier(), earlyRuleMode);
+			m_earlyFilter.Configure(InputSizeBytes(), LocalEarlyClassifier(), earlyRuleMode);
 			m_earlyFilter.ResetFrame(-1, m_lastSentLocal.data.data());
-			m_earlyDamper.configure(InputSizeBytes(), ActiveClassifier());
+			m_earlyDamper.configure(InputSizeBytes(), LocalEarlyClassifier());
 			m_earlyDamper.reset();
 			m_earlySeq = 0u;
 			m_hasLastEarly = false;
@@ -1044,6 +1175,7 @@ namespace Rollback
 			m_prevFrameRollbackOrStall = false;
 			m_cachedWireMode.store(static_cast<uint8_t>(m_cfg.mode), std::memory_order_release);
 			m_cachedGcMode.store(m_cfg.gcMode, std::memory_order_release);
+			m_cachedLocalPadType.store(SlotPadType(m_cfg.localSlot), std::memory_order_release);
 			m_cachedPeriodUs.store(m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16683u, std::memory_order_release);
 			m_earlyHookArmed.store(false, std::memory_order_release);
 			SyncCachedSessionFramesLocked();
@@ -1938,7 +2070,8 @@ namespace Rollback
 			return false;
 		const auto mode = static_cast<WiiuNetWireMode>(m_cachedWireMode.load(std::memory_order_acquire));
 		const bool gcMode = m_cachedGcMode.load(std::memory_order_acquire);
-		const wiiunet::InputBlob cur = PackPadInputToWiiuNetBlob(sampled, mode, gcMode);
+		const uint8_t localPadType = m_cachedLocalPadType.load(std::memory_order_acquire);
+		const wiiunet::InputBlob cur = PackPadInputToWiiuNetBlobForPadType(sampled, mode, gcMode, localPadType);
 		std::lock_guard ioLk(m_ioMtx);
 		return MaybeSendEarlyInputLocked(targetFrame, cur, nowUs);
 	}
@@ -1956,9 +2089,10 @@ namespace Rollback
 
 		const auto mode = static_cast<WiiuNetWireMode>(m_cachedWireMode.load(std::memory_order_acquire));
 		const bool gcMode = m_cachedGcMode.load(std::memory_order_acquire);
+		const uint8_t localPadType = m_cachedLocalPadType.load(std::memory_order_acquire);
 		const uint64_t periodUs = static_cast<uint64_t>(std::max<uint32_t>(
 			m_cachedPeriodUs.load(std::memory_order_acquire), 1000u));
-		const wiiunet::InputBlob cur = PackPadInputToWiiuNetBlob(sampled, mode, gcMode);
+		const wiiunet::InputBlob cur = PackPadInputToWiiuNetBlobForPadType(sampled, mode, gcMode, localPadType);
 
 		std::lock_guard ioLk(m_ioMtx);
 		if (!m_earlyHookArmed.load(std::memory_order_acquire) ||
@@ -2314,7 +2448,8 @@ namespace Rollback
 			m_pendingLiveDueUs = 0u;
 		}
 
-		const wiiunet::InputBlob localBlob = PackPadInputToWiiuNetBlob(localInput, m_cfg.mode, m_cfg.gcMode);
+		const wiiunet::InputBlob localBlob = PackPadInputToWiiuNetBlobForPadType(
+			localInput, m_cfg.mode, m_cfg.gcMode, SlotPadType(m_cfg.localSlot));
 		bool enterFrame0Barrier = false;
 		{
 			std::lock_guard ioLk(m_ioMtx);
@@ -2598,10 +2733,10 @@ namespace Rollback
 			for (int s = 0; s < m_cfg.numPlayers && s < wiiunet::kMaxPlayers; ++s)
 			{
 				op.rawBlobs[static_cast<size_t>(s)] = step.slots[static_cast<size_t>(s)];
-				UnpackWiiuNetBlobToPadInput(step.slots[static_cast<size_t>(s)],
-				                            m_cfg.mode, m_cfg.gcMode,
-				                            op.inputs[static_cast<size_t>(s)],
-				                            op.gcInputs[static_cast<size_t>(s)]);
+				UnpackWiiuNetBlobToPadInputForPadType(step.slots[static_cast<size_t>(s)],
+				                                      m_cfg.mode, m_cfg.gcMode, SlotPadType(s),
+				                                      op.inputs[static_cast<size_t>(s)],
+				                                      op.gcInputs[static_cast<size_t>(s)]);
 			}
 			outOps.push_back(op);
 		}
@@ -2713,10 +2848,10 @@ namespace Rollback
 			for (int s = 0; s < m_cfg.numPlayers && s < wiiunet::kMaxPlayers; ++s)
 			{
 				op.rawBlobs[static_cast<size_t>(s)] = step.slots[static_cast<size_t>(s)];
-				UnpackWiiuNetBlobToPadInput(step.slots[static_cast<size_t>(s)],
-				                            m_cfg.mode, m_cfg.gcMode,
-				                            op.inputs[static_cast<size_t>(s)],
-				                            op.gcInputs[static_cast<size_t>(s)]);
+				UnpackWiiuNetBlobToPadInputForPadType(step.slots[static_cast<size_t>(s)],
+				                                      m_cfg.mode, m_cfg.gcMode, SlotPadType(s),
+				                                      op.inputs[static_cast<size_t>(s)],
+				                                      op.gcInputs[static_cast<size_t>(s)]);
 			}
 			outOps.push_back(op);
 		}
@@ -2768,9 +2903,9 @@ namespace Rollback
 			m_lastEarlyPayload = wiiunet::InputBlob{};
 			const EarlySuggestRuleMode earlyRuleMode = m_cfg.earlyRuleMode.value_or(
 				ResolveLiveEarlySuggestRuleMode(m_cfg.mode == WiiuNetWireMode::Smash4CrossplayHpad));
-			m_earlyFilter.Configure(InputSizeBytes(), ActiveClassifier(), earlyRuleMode);
+			m_earlyFilter.Configure(InputSizeBytes(), LocalEarlyClassifier(), earlyRuleMode);
 			m_earlyFilter.ResetFrame(-1, m_lastSentLocal.data.data());
-			m_earlyDamper.configure(InputSizeBytes(), ActiveClassifier());
+			m_earlyDamper.configure(InputSizeBytes(), LocalEarlyClassifier());
 			m_earlyDamper.reset();
 			m_earlySeq = 0u;
 			m_hasLastEarly = false;
@@ -2813,6 +2948,7 @@ namespace Rollback
 			m_lastPollNetworkUs = nowUs;
 			m_cachedWireMode.store(static_cast<uint8_t>(m_cfg.mode), std::memory_order_release);
 			m_cachedGcMode.store(m_cfg.gcMode, std::memory_order_release);
+			m_cachedLocalPadType.store(SlotPadType(m_cfg.localSlot), std::memory_order_release);
 			m_cachedPeriodUs.store(m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16683u, std::memory_order_release);
 			SyncCachedSessionFramesLocked();
 		}
@@ -3278,8 +3414,18 @@ namespace Rollback
 		{
 			if (m_cfg.mode == WiiuNetWireMode::Smash4CrossplayHpad)
 			{
-				const auto pad = wiiunet::smash4::unpack_smash4_blob(blobs.slots[static_cast<size_t>(s)]);
-				outButtons[static_cast<size_t>(s)] = pad.buttons;
+				const uint8_t pt = SlotPadType(s);
+				if (smash4_online::is_native_kpad_pad_type_u8(pt))
+				{
+					auto kpad = smash4_online::unpack_smash4_kpad_blob(blobs.slots[static_cast<size_t>(s)]);
+					smash4_online::canonicalize_smash4_kpad(kpad, static_cast<smash4_online::PadType>(pt));
+					outButtons[static_cast<size_t>(s)] = kpad.wpad_hold;
+				}
+				else
+				{
+					const auto pad = wiiunet::smash4::unpack_smash4_blob(blobs.slots[static_cast<size_t>(s)]);
+					outButtons[static_cast<size_t>(s)] = pad.buttons;
+				}
 			}
 			else
 			{
@@ -3312,9 +3458,22 @@ namespace Rollback
 		{
 			const auto& blob = blobs.slots[static_cast<size_t>(s)];
 			wiiunet::smash4::Smash4Pad pad{};
+			uint8_t raw[wiiunet::smash4::kSmash4WireStride]{};
 			if (m_cfg.mode == WiiuNetWireMode::Smash4CrossplayHpad)
 			{
-				pad = wiiunet::smash4::unpack_smash4_blob(blob);
+				const uint8_t pt = SlotPadType(s);
+				if (smash4_online::is_native_kpad_pad_type_u8(pt))
+				{
+					auto kpad = smash4_online::unpack_smash4_kpad_blob(blob);
+					smash4_online::canonicalize_smash4_kpad(kpad, static_cast<smash4_online::PadType>(pt));
+					pad = smash4_online::smash4_kpad_to_replay_pad(kpad);
+					smash4_online::pack_smash4_kpad(kpad, raw);
+				}
+				else
+				{
+					pad = wiiunet::smash4::unpack_smash4_blob(blob);
+					wiiunet::smash4::pack_smash4_pad(pad, raw);
+				}
 			}
 			else
 			{
@@ -3330,11 +3489,10 @@ namespace Rollback
 				                                           pad.cx, pad.cy);
 				pad.tl = wiiunet::smash4::retail_clamp_trigger(gc.triggerL);
 				pad.tr = wiiunet::smash4::retail_clamp_trigger(gc.triggerR);
+				wiiunet::smash4::pack_smash4_pad(pad, raw);
 			}
 			outPads[static_cast<size_t>(s)] = pad;
 			outFlags[static_cast<size_t>(s)] = blob.flags;
-			uint8_t raw[wiiunet::smash4::kSmash4WireStride]{};
-			wiiunet::smash4::pack_smash4_pad(pad, raw);
 			raw[wiiunet::smash4::kSmash4InputSize] = blob.flags;
 			inCrc = wiiunet::crc32(raw, sizeof(raw), inCrc);
 		}

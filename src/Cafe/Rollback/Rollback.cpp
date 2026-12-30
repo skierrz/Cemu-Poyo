@@ -1363,7 +1363,8 @@ namespace Rollback
 				const InputAPI::Type api = dev->api();
 				if (api == InputAPI::SDLController ||
 				    api == InputAPI::XInput ||
-				    api == InputAPI::DirectInput)
+				    api == InputAPI::DirectInput ||
+				    api == InputAPI::Wiimote)
 				{
 					anyReconnectable = true;
 				}
@@ -1383,7 +1384,8 @@ namespace Rollback
 						const InputAPI::Type api = dev->api();
 						if (api == InputAPI::SDLController ||
 						    api == InputAPI::XInput ||
-						    api == InputAPI::DirectInput)
+						    api == InputAPI::DirectInput ||
+						    api == InputAPI::Wiimote)
 						{
 							if (dev->connect() && dev->is_connected())
 								return true;
@@ -1433,9 +1435,13 @@ namespace Rollback
 				if (requireConnected && !HasConnectedLocalController(*controller, /*allowThrottledReconnect=*/true))
 					return false;
 				KPADStatus_t ks{};
+				const uint8_t effDevType = NormalizeKpadDevTypeForTitle(
+					static_cast<uint8_t>(controller->get_device_type()), false);
+				ks.devType = effDevType;
+				ks.data_format = static_cast<uint8>(controller->get_data_format());
 				BtnRepeat dummyRepeat{};
 				controller->KPADRead(ks, dummyRepeat);
-				if (ks.devType == kWAPDevClassic || ks.devType == kWAPDevMPLSClassic)
+				if (effDevType == kWAPDevClassic)
 				{
 					out.buttons = ConvertProButtonsToVpad(ks.ex_status.cl.hold);
 					out.lx = static_cast<float>(ks.ex_status.cl.lstick.x);
@@ -1443,19 +1449,32 @@ namespace Rollback
 					out.rx = static_cast<float>(ks.ex_status.cl.rstick.x);
 					out.ry = static_cast<float>(ks.ex_status.cl.rstick.y);
 				}
-				else if (ks.devType == kWAPDevFreestyle || ks.devType == kWAPDevMPLSFreeStyle)
+				else if (effDevType == kWAPDevFreestyle)
 				{
 					const uint32_t rawHold = static_cast<uint32_t>(ks.hold);
-					out.buttons = ConvertWiimoteButtonsToVpad(rawHold, ks.devType);
+					out.buttons = ConvertWiimoteButtonsToVpad(rawHold, effDevType);
 					out.lx = static_cast<float>(ks.ex_status.fs.stick.x);
 					out.ly = static_cast<float>(ks.ex_status.fs.stick.y);
 					out.rx = 0.0f;
 					out.ry = 0.0f;
+					out.hasRawKpad = true;
+					out.kpadDevType = kWAPDevFreestyle;
+					out.kpadHold = static_cast<uint16_t>(rawHold & 0x7F1Fu);
+					out.kpadFsStickX = std::isfinite(static_cast<float>(ks.ex_status.fs.stick.x))
+						? std::clamp(static_cast<float>(ks.ex_status.fs.stick.x), -1.0f, 1.0f) : 0.0f;
+					out.kpadFsStickY = std::isfinite(static_cast<float>(ks.ex_status.fs.stick.y))
+						? std::clamp(static_cast<float>(ks.ex_status.fs.stick.y), -1.0f, 1.0f) : 0.0f;
+					out.kpadAccSpeed = std::isfinite(static_cast<float>(ks.acc_speed))
+						? std::max(0.0f, static_cast<float>(ks.acc_speed)) : 0.0f;
+					out.kpadAccX = std::isfinite(static_cast<float>(ks.acc.x)) ? static_cast<float>(ks.acc.x) : 0.0f;
+					out.kpadAccY = std::isfinite(static_cast<float>(ks.acc.y)) ? static_cast<float>(ks.acc.y) : 0.0f;
+					out.kpadAccVertX = std::isfinite(static_cast<float>(ks.accVertical.x))
+						? std::clamp(static_cast<float>(ks.accVertical.x), -1.0f, 1.0f) : 0.0f;
 				}
-				else if (ks.devType == kWAPDevCore || ks.devType == kWAPDevMPLS)
+				else if (effDevType == kWAPDevCore)
 				{
 					const uint32_t rawHold = static_cast<uint32_t>(ks.hold);
-					out.buttons = ConvertWiimoteButtonsToVpad(rawHold, ks.devType);
+					out.buttons = ConvertWiimoteButtonsToVpad(rawHold, effDevType);
 					const bool dLeft = (rawHold & kWPADButton_Up) != 0u;
 					const bool dRight = (rawHold & kWPADButton_Down) != 0u;
 					const bool dDown = (rawHold & kWPADButton_Left) != 0u;
@@ -1464,6 +1483,9 @@ namespace Rollback
 					out.ly = (dUp && !dDown) ? 1.0f : ((dDown && !dUp) ? -1.0f : 0.0f);
 					out.rx = 0.0f;
 					out.ry = 0.0f;
+					out.hasRawKpad = true;
+					out.kpadDevType = kWAPDevCore;
+					out.kpadHold = static_cast<uint16_t>(rawHold & 0x1F1Fu);
 				}
 				else
 				{
@@ -3003,6 +3025,8 @@ namespace Rollback
 			g_replayCtrlQueue.clear();
 		}
 		SetSpectatePlayback(false, 0u, 0u, {});
+		ClearActiveRollbackSlotPadTypes();
+		padscore::OnVirtualRollbackKpadEnded();
 		g_replayCtrlCv.notify_all();
 		g_replayKeyframes.Shutdown();
 		LatteAsyncCommands_requestResetLastTvFrame();
@@ -3163,6 +3187,8 @@ namespace Rollback
 					{
 						pf.gcInputs[s].buttons &= static_cast<uint16_t>(~GameCube::BTN_START);
 						pf.inputs[s].buttons &= ~0x0008u; // VPAD Plus
+						if (pf.inputs[s].hasRawKpad)
+							pf.inputs[s].kpadHold &= static_cast<uint16_t>(~0x0010u); // kWPADButton_Plus
 					}
 				}
 			}
@@ -3203,6 +3229,8 @@ namespace Rollback
 		}
 		if (!active)
 		{
+			ClearActiveRollbackSlotPadTypes();
+			padscore::OnVirtualRollbackKpadEnded();
 			ResetReplayHostAudioMute();
 			g_replayKeyframes.Shutdown();
 			LatteAsyncCommands_requestResetLastTvFrame();
@@ -3240,6 +3268,8 @@ namespace Rollback
 			g_spectateResetPacerAtomic.store(true, std::memory_order_release);
 			g_spectateLastPacedNs.store(0, std::memory_order_release);
 			g_resimulating.store(false, std::memory_order_release);
+			ClearActiveRollbackSlotPadTypes();
+			padscore::OnVirtualRollbackKpadEnded();
 		}
 	}
 

@@ -868,6 +868,7 @@ namespace Smash4Online::Detail
 		uint8_t fighterId = 0xFFu;
 		uint8_t costumeId = 0u;
 		uint8_t portColor = 0xFFu;
+		uint8_t padType = 0u;
 		bool hasHandicap = false;
 		bool handicapLocked = false;
 		uint8_t handicapIdx = 0u;
@@ -1113,6 +1114,8 @@ namespace Smash4Online::Detail
 	                                  bool* customFightersOut = nullptr) noexcept;
 	void InjectPreBuildMatchSetup(const MatchSetup& setup) noexcept;
 	void ApplyPostBuildMatchSetup(const MatchSetup& setup) noexcept;
+	void CanonicalizeGuestKpadStateForMatch(const MatchSetup& setup) noexcept;
+	uint8_t DetectActiveLocalNativeKpadPadType(uint8_t* outNormalizedWpadDevType = nullptr) noexcept;
 	bool ReadLocalCssKeyConfig(std::array<uint8_t, 60>& kcOut, std::string& tagUtf8Out) noexcept;
 	bool ReadLocalCssKeyConfigForSlot(int localSlot, uint8_t& idxOut, std::array<uint8_t, 60>& kcOut, std::string& tagUtf8Out) noexcept;
 	bool IsSaveDataNameTagTableLoaded() noexcept;

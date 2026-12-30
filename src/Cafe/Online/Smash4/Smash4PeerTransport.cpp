@@ -82,9 +82,13 @@ namespace Smash4Online::Detail
 		uint8_t keyConfig[60];
 		char nametag[16];
 
+		static constexpr uint8_t PackCtrlTypeAndHandicap(uint8_t ctrlType, uint8_t handicapIdx) noexcept
+		{
+			return static_cast<uint8_t>((ctrlType & 0x03u) | ((handicapIdx & 0x3Fu) << 2u));
+		}
 		static constexpr uint8_t PackCtrlAndHandicap(bool isGc, uint8_t handicapIdx) noexcept
 		{
-			return static_cast<uint8_t>((isGc ? 1u : 0u) | ((handicapIdx & 0x3Fu) << 2u));
+			return PackCtrlTypeAndHandicap(isGc ? 1u : 0u, handicapIdx);
 		}
 		static constexpr uint8_t UnpackCtrlType(uint8_t r0) noexcept
 		{
@@ -1271,7 +1275,8 @@ namespace Smash4Online::Detail
 				pkt.fighterId, pkt.costumeId, GetLocalRandomWireByte());
 			pkt.hasKeyConfig = ps.hasKeyConfig ? 1u : 0u;
 			const auto activeSrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
-			bool localIsGc = ResolveLocalIsGcForNetplay(IsForGloryMode(), activeSrc);
+			const uint8_t localPadType = DetectActiveLocalNativeKpadPadType();
+			bool localIsGc = !IsNativeKpadPadTypeU8(localPadType) && ResolveLocalIsGcForNetplay(IsForGloryMode(), activeSrc);
 			if (!IsForGloryMode() && localIsGc)
 			{
 				uint32 detectedPhysGcPort = 0u;
@@ -1285,6 +1290,8 @@ namespace Smash4Online::Detail
 				localIsGc = (activeSrc == LocalPadSource::GameCube) && (hasPhysGc || hasVirtGc);
 #endif
 			}
+			const uint8_t localCtrlType = (localPadType == 3u) ? 2u : ((localPadType == 4u) ? 3u : (localIsGc ? 1u : 0u));
+			g_activeSetup.players[mySlot].padType = localPadType;
 			pkt.reserved[1] = static_cast<uint8_t>(
 				(g_charPickMyLocked ? 1u : 0u) |
 				2u |
@@ -1293,8 +1300,8 @@ namespace Smash4Online::Detail
 			const uint8_t localPortCol = g_charPickMyLocked
 				? ps.portColor
 				: SnapshotLiveLocalPortColor(localCssSlot, g_onCssLive);
-			pkt.reserved[0] = ForGloryOnline::Hygiene::PackS4cpCtrlAndPortColor(
-				localIsGc, localPortCol, pkt.reserved[1]);
+			pkt.reserved[0] = ForGloryOnline::Hygiene::PackS4cpCtrlTypeAndPortColor(
+				localCtrlType, localPortCol, pkt.reserved[1]);
 			const EffectiveHandicapPolicy effHcPol = liveHcPol;
 			myLockedSnap = g_charPickMyLocked;
 			if (effHcPol.handicapMode == 2u && effHcPol.maxHandicapPct > 0u)
@@ -2465,6 +2472,8 @@ namespace Smash4Online::Detail
 								: 0u;
 						g_s4cpTeardown.OnPeerTerminal(rx.slot, peerAckMask);
 						const uint8_t peerPortCol = ForGloryOnline::Hygiene::UnpackS4cpPortColor(rx.reserved[0], rx.reserved[1]);
+						const uint8_t peerCtrl = PreMatchPacket::UnpackCtrlType(rx.reserved[0]);
+						const uint8_t peerPadType = (peerCtrl == 2u) ? 3u : ((peerCtrl == 3u) ? 4u : 0u);
 						bool peerHasKc = false;
 						std::array<uint8_t, 60> peerKc{};
 						std::string peerCustomTag;
@@ -2479,6 +2488,7 @@ namespace Smash4Online::Detail
 							!pSlot.locked || pSlot.fighterId != rx.fighterId ||
 							pSlot.costumeId != rx.costumeId ||
 							pSlot.portColor != peerPortCol ||
+							pSlot.padType != peerPadType ||
 							pSlot.hasKeyConfig != peerHasKc ||
 							pSlot.keyConfig != peerKc ||
 							pSlot.nametag != peerCustomTag;
@@ -2487,6 +2497,7 @@ namespace Smash4Online::Detail
 						pSlot.fighterId = rx.fighterId;
 						pSlot.costumeId = rx.costumeId;
 						pSlot.portColor = peerPortCol;
+						pSlot.padType = peerPadType;
 						pSlot.hasKeyConfig = peerHasKc;
 						pSlot.keyConfig = peerKc;
 						pSlot.nametag = peerCustomTag;
@@ -2939,6 +2950,8 @@ namespace Smash4Online::Detail
 					pdst.fighterId = useSlot ? pSlot.fighterId : g_charPickPeerFighter;
 					pdst.costumeId = useSlot ? pSlot.costumeId : g_charPickPeerCostume;
 					pdst.portColor = useSlot ? pSlot.portColor : g_charPickPeerPortColor;
+					if (useSlot)
+						pdst.padType = pSlot.padType;
 					if (hcEnabledFinish)
 					{
 						if (pSlot.hasHandicap)
@@ -3014,6 +3027,7 @@ namespace Smash4Online::Detail
 				ResolveColorClashes(g_activeSetup, g_activeSetup.teamBattle);
 				uint8_t rematchGcMask = g_gcSlotMask.load(std::memory_order_acquire);
 				CanonicalizeHumanPadSlotsForMatch(g_activeSetup, IsForGloryMode(), rematchGcMask);
+				PublishRollbackSlotPadTypesFromSetup(g_activeSetup);
 				g_gcSlotMask.store(rematchGcMask, std::memory_order_release);
 				setup = g_activeSetup;
 				skipStrike = g_charPickSkipStageStrike;
@@ -3130,7 +3144,8 @@ namespace Smash4Online::Detail
 			*needRoomCharPickOut = false;
 		gcSlotMaskOut = 0u;
 		const auto activeSrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
-		bool localIsGc = ResolveLocalIsGcForNetplay(IsForGloryMode(), activeSrc);
+		const uint8_t localPadType = DetectActiveLocalNativeKpadPadType();
+		bool localIsGc = !IsNativeKpadPadTypeU8(localPadType) && ResolveLocalIsGcForNetplay(IsForGloryMode(), activeSrc);
 		if (!IsForGloryMode() && localIsGc)
 		{
 			uint32 detectedPhysGcPort = 0u;
@@ -3144,8 +3159,13 @@ namespace Smash4Online::Detail
 			localIsGc = (activeSrc == LocalPadSource::GameCube) && (hasPhysGc || hasVirtGc);
 #endif
 		}
-		if (ho.localSlot >= 0 && ho.localSlot < 8 && localIsGc)
-			gcSlotMaskOut |= static_cast<uint8_t>(1u << ho.localSlot);
+		if (ho.localSlot >= 0 && ho.localSlot < 8)
+		{
+			setup.players[ho.localSlot].padType = localPadType;
+			if (localIsGc)
+				gcSlotMaskOut |= static_cast<uint8_t>(1u << ho.localSlot);
+		}
+		const uint8_t localCtrlType = (localPadType == 3u) ? 2u : ((localPadType == 4u) ? 3u : (localIsGc ? 1u : 0u));
 
 		const bool hasRelayConfig = (!ho.relayHost.empty() && ho.relayPort != 0u);
 		if ((ho.localPort == 0 && !hasRelayConfig) || ho.players.size() < 2)
@@ -3181,6 +3201,7 @@ namespace Smash4Online::Detail
 				ResolveRandomFighters(setup, randomTag, randomGameCounter);
 			}
 			CanonicalizeHumanPadSlotsForMatch(setup, IsForGloryMode(), gcSlotMaskOut);
+			PublishRollbackSlotPadTypesFromSetup(setup);
 			ResolveColorClashes(setup, enforceTeamColors);
 			g_gcSlotMask.store(gcSlotMaskOut, std::memory_order_release);
 			return PreMatchOutcome::Ok;
@@ -3232,6 +3253,7 @@ namespace Smash4Online::Detail
 				ResolveRandomFighters(setup, randomTag, randomGameCounter);
 			}
 			CanonicalizeHumanPadSlotsForMatch(setup, IsForGloryMode(), gcSlotMaskOut);
+			PublishRollbackSlotPadTypesFromSetup(setup);
 			ResolveColorClashes(setup, enforceTeamColors);
 			g_gcSlotMask.store(gcSlotMaskOut, std::memory_order_release);
 			return PreMatchOutcome::Ok;
@@ -3292,7 +3314,7 @@ namespace Smash4Online::Detail
 			}
 			setup.players[localPkt.slot].handicapIdx = localHandicapIdx;
 		}
-		localPkt.reserved[0] = PreMatchPacket::PackCtrlAndHandicap(localIsGc, localHandicapIdx);
+		localPkt.reserved[0] = PreMatchPacket::PackCtrlTypeAndHandicap(localCtrlType, localHandicapIdx);
 		localPkt.reserved[1] |= 0x10u; // bit4=hasHandicapSync
 		bool inRoomForCharPick = false;
 		{
@@ -3821,8 +3843,24 @@ namespace Smash4Online::Detail
 						dst.fighterId = rx.fighterId;
 					dst.costumeId = rx.costumeId;
 					const uint8_t rxCtrl = PreMatchPacket::UnpackCtrlType(rx.reserved[0]);
-					if (rxCtrl == 1u && rx.slot < 8)
-						gcSlotMaskOut |= static_cast<uint8_t>(1u << rx.slot);
+					if (rxCtrl == 2u)
+					{
+						dst.padType = 3u; // PadType::kWiimote
+						if (rx.slot < 8)
+							gcSlotMaskOut &= static_cast<uint8_t>(~(1u << rx.slot));
+					}
+					else if (rxCtrl == 3u)
+					{
+						dst.padType = 4u; // PadType::kNunchuk
+						if (rx.slot < 8)
+							gcSlotMaskOut &= static_cast<uint8_t>(~(1u << rx.slot));
+					}
+					else
+					{
+						dst.padType = 0u;
+						if (rxCtrl == 1u && rx.slot < 8)
+							gcSlotMaskOut |= static_cast<uint8_t>(1u << rx.slot);
+					}
 					dst.handicapIdx = PreMatchPacket::UnpackHandicapIdx(rx.reserved[0]);
 					dst.portColor = ForGloryOnline::Hygiene::UnpackS4msPortColor(rx.stageVote, rx.reserved[1]);
 					if ((rx.reserved[1] & 0x04u) != 0u)

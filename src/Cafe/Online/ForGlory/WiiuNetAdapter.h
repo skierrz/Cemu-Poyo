@@ -160,6 +160,8 @@ namespace Rollback
 		bool enableBundling = true;
 		bool enableEarlyPiggyback = true;
 		bool gcMode = false;
+		// Per-slot PadType (0=kGcc [GC/Pro/GamePad/Classic], 3=kWiimote, 4=kNunchuk).
+		std::array<uint8_t, wiiunet::kMaxPlayers> slotPadTypes{};
 		uint32_t nominalFramePeriodUs = 16683u; // NTSC 59.94006 Hz (1,000,000 / 59.94006)
 		uint32_t handshakeTimeoutMs = 10000u;
 		uint64_t disconnectTimeoutUs = 8'000'000ull;
@@ -268,6 +270,16 @@ namespace Rollback
 	};
 
 	// Canonical PadInput <-> libwiiunet InputBlob converters (zero heap allocations).
+	wiiunet::InputBlob PackPadInputToWiiuNetBlobForPadType(const PadInput& in,
+	                                                       WiiuNetWireMode mode,
+	                                                       bool gcMode,
+	                                                       uint8_t slotPadType) noexcept;
+	void UnpackWiiuNetBlobToPadInputForPadType(const wiiunet::InputBlob& blob,
+	                                           WiiuNetWireMode mode,
+	                                           bool gcMode,
+	                                           uint8_t slotPadType,
+	                                           PadInput& outPad,
+	                                           GameCube::PadStatus& outGc) noexcept;
 	wiiunet::InputBlob PackPadInputToWiiuNetBlob(const PadInput& in, WiiuNetWireMode mode, bool gcMode) noexcept;
 	void UnpackWiiuNetBlobToPadInput(const wiiunet::InputBlob& blob,
 	                                 WiiuNetWireMode mode,
@@ -1551,7 +1563,9 @@ namespace Rollback
 		void ClearStallStart(uint64_t nowUs) noexcept;
 		void RecordLoopWatchBeat(uint64_t nowUs, uint32_t frame, uint32_t resimCount, const char* phaseLiteral) noexcept;
 		uint8_t InputSizeBytes() const noexcept;
+		uint8_t SlotPadType(int slot) const noexcept;
 		const wiiunet::InputClassifierVTable* ActiveClassifier() const noexcept;
+		const wiiunet::InputClassifierVTable* LocalEarlyClassifier() const noexcept;
 
 		std::shared_ptr<wiiunet::RelayClient> SnapshotRelay() const noexcept;
 
@@ -1580,6 +1594,7 @@ namespace Rollback
 		std::atomic<int32_t> m_cachedConfirmedFrame{-1};
 		std::atomic<uint8_t> m_cachedWireMode{0u};
 		std::atomic<bool> m_cachedGcMode{false};
+		std::atomic<uint8_t> m_cachedLocalPadType{0u};
 		std::atomic<uint32_t> m_cachedPeriodUs{16683u};
 		std::atomic<uint64_t> m_asyncEarlyInputsSent{0u};
 		std::atomic<uint64_t> m_attemptGen{0u};

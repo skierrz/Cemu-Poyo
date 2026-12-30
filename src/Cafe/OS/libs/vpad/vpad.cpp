@@ -361,15 +361,15 @@ namespace vpad
 		status->tpProcessed1.validity = VPAD_TP_VALIDITY_INVALID_XY;
 		status->tpProcessed2.validity = VPAD_TP_VALIDITY_INVALID_XY;
 
-		// In GC crossplay mode (HPAD), suppress GamePad channel when that slot uses GC
-		// rollback (live netplay, replay playback, or live spectate) or GC adapter emulation
-		// is active so GC ports bind cleanly without disconnecting a VPAD slot in non-4Glory
-		// mixed-controller matches.
+		// In GC crossplay mode (HPAD) or native Wiimote/Nunchuk KPAD mode, suppress GamePad
+		// channel when that slot uses HPAD/native-KPAD rollback (live netplay, replay playback,
+		// or live spectate) or GC adapter emulation is active so GC/KPAD ports bind cleanly
+		// without disconnecting a VPAD slot in non-4Glory mixed-controller matches.
 		if (Rollback::ShouldSuppressVpadForGcRollbackSlot(
 		        Rollback::IsNetConnected(),
 		        Rollback::IsReplayPlaybackActive(),
 		        Rollback::IsSpectatePlaybackActive(),
-		        Rollback::IsSlotGC(channel),
+		        Rollback::IsSlotGC(channel) || Rollback::IsSlotActiveNativeKpad(channel),
 		        Rollback::IsSessionRunning(),
 		        OnlinePlugin::IsGameplayRollbackEligible(),
 		        OnlinePlugin::SuppressVpadInGcMode(),
@@ -383,7 +383,8 @@ namespace vpad
 		}
 
 		Rollback::PadInput rbInput;
-		if (channel >= 0 && channel < VPAD_MAX_CONTROLLERS && Rollback::TryGetRollbackInput(channel, rbInput))
+		if (channel >= 0 && channel < VPAD_MAX_CONTROLLERS &&
+		    Rollback::TryGetRollbackInput(channel, rbInput) && !rbInput.hasRawKpad)
 		{
 			uint32_t hold = rbInput.buttons;
 			if (OnlinePlugin::ShouldStripOnlineStartButton())
@@ -400,7 +401,8 @@ namespace vpad
 			float ly = rbInput.ly;
 			float rx = rbInput.rx;
 			float ry = rbInput.ry;
-			if (!Rollback::IsNetConnected() && !Rollback::IsSessionRunning())
+			if (!Rollback::IsNetConnected() && !Rollback::IsSessionRunning() &&
+			    !Rollback::IsReplayPlaybackActive() && !Rollback::IsSpectatePlaybackActive())
 				OnlinePlugin::FilterVpadInput(channel, hold, trig, release, lx, ly, rx, ry);
 			status->hold = hold;
 			status->trig = trig;

@@ -1,5 +1,6 @@
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
 #include "Cafe/Online/ForGlory/CoreBackendNatTraversal.h"
+#include "Cafe/Rollback/RollbackInputPolicy.h"
 
 #include <algorithm>
 #include <chrono>
@@ -436,6 +437,7 @@ namespace ForGloryOnline::CoreBackend
 			m_lastLiveRouteForSummary.clear();
 			m_cfg.maxRollback = std::clamp<int>(plan.max_rollback, 1, 12);
 			m_cfg.gcMode = (gcSlotMask != 0u);
+			m_cfg.slotPadTypes = Rollback::GetActiveRollbackSlotPadTypes();
 			m_cfg.disconnectTimeoutUs = 7'000'000ull;
 			m_cfg.localSessionSeed = plan.session_seed;
 			m_cfg.explicitSessionSeed = (plan.session_seed != 0u);

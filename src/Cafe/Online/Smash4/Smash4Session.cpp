@@ -1393,6 +1393,7 @@ namespace Smash4Online
 		if (PrepareRequestMatchLaunchRandomState(resolved, rpMask, rcPrefMask, &rpWireBytes))
 			ResolveRandomFighters(resolved, launchSessionId, 0u);
 		ResolveColorClashes(resolved);
+		PublishRollbackSlotPadTypesFromSetup(resolved);
 		std::lock_guard lk(g_mtx);
 		g_randomPickMask = rpMask;
 		g_randomCostumePrefMask = rcPrefMask;
@@ -6274,7 +6275,10 @@ namespace Smash4Online
 								gc.triggerL,
 								gc.triggerR,
 								p.buttons,
-								delayedLocalMappedHold))
+								delayedLocalMappedHold,
+								p.hasRawKpad,
+								p.kpadDevType,
+								p.kpadHold))
 						{
 							lrasHeldNow = true;
 							break;
@@ -6301,7 +6305,8 @@ namespace Smash4Online
 					else
 					{
 						Rollback::PadInput p{};
-						plusNow = Rollback::TryGetRollbackInput(ls, p) && (p.buttons & 0x0008u) != 0u;
+						if (Rollback::TryGetRollbackInput(ls, p))
+							plusNow = p.hasRawKpad ? ((p.kpadHold & 0x0010u) != 0u) : ((p.buttons & 0x0008u) != 0u);
 					}
 					if (plusNow && !g_prevLocalNetPlus)
 						g_pauseQuitHintFrames.store(180, std::memory_order_release);
@@ -7284,9 +7289,16 @@ namespace Smash4Online
 							activeMask |= static_cast<uint8_t>(1u << s);
 							smash4_online::MatchPlayerSetup mp{};
 							mp.slot = s;
-							mp.pad_type = ((gcMaskNow & static_cast<uint8_t>(1u << s)) != 0u)
-								? smash4_online::PadType::kGcc
-								: smash4_online::PadType::kPro;
+							if (IsNativeKpadPadTypeU8(ps.padType))
+							{
+								mp.pad_type = static_cast<smash4_online::PadType>(ps.padType);
+							}
+							else
+							{
+								mp.pad_type = ((gcMaskNow & static_cast<uint8_t>(1u << s)) != 0u)
+									? smash4_online::PadType::kGcc
+									: smash4_online::PadType::kPro;
+							}
 							mp.fighter_id = ps.fighterId;
 							mp.costume_id = ps.costumeId;
 							mp.team_id = curSetup.teamBattle ? ps.teamId : 0xFFu;

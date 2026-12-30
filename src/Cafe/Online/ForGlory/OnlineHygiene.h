@@ -704,11 +704,11 @@ namespace ForGloryOnline::Hygiene
 		return SanitizePortColor(stageVote, maxCol);
 	}
 
-	inline constexpr uint8_t PackS4cpCtrlAndPortColor(bool isGc,
-	                                                  uint8_t portColor,
-	                                                  uint8_t& reserved1InOut) noexcept
+	inline constexpr uint8_t PackS4cpCtrlTypeAndPortColor(uint8_t ctrlType,
+	                                                      uint8_t portColor,
+	                                                      uint8_t& reserved1InOut) noexcept
 	{
-		uint8_t r0 = isGc ? 1u : 0u;
+		uint8_t r0 = static_cast<uint8_t>(ctrlType & 0x03u);
 		const uint8_t clean = SanitizePortColor(portColor, 62u);
 		if (clean != kS4msPortColorUnset)
 		{
@@ -720,6 +720,13 @@ namespace ForGloryOnline::Hygiene
 			reserved1InOut &= static_cast<uint8_t>(~kS4cpFlagHasPortColor);
 		}
 		return r0;
+	}
+
+	inline constexpr uint8_t PackS4cpCtrlAndPortColor(bool isGc,
+	                                                  uint8_t portColor,
+	                                                  uint8_t& reserved1InOut) noexcept
+	{
+		return PackS4cpCtrlTypeAndPortColor(isGc ? 1u : 0u, portColor, reserved1InOut);
 	}
 
 	inline constexpr uint8_t UnpackS4cpPortColor(uint8_t reserved0,

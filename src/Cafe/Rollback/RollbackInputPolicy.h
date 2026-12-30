@@ -421,11 +421,171 @@ namespace Rollback
 	inline int ResolveWpadChannelGuestRollbackSlot(
 		uint32_t wpadChannel,
 		bool hasActiveVpad0,
-		bool isVirtualRollbackProChannel) noexcept
+		bool isVirtualRollbackProChannel,
+		int explicitVirtualRollbackSlot = -1) noexcept
 	{
+		if (explicitVirtualRollbackSlot >= 0)
+			return explicitVirtualRollbackSlot;
 		if (isVirtualRollbackProChannel || hasActiveVpad0)
 			return static_cast<int>(wpadChannel) + 1;
 		return static_cast<int>(wpadChannel);
+	}
+
+	// Retail Smash 4 PadKpad::decode (0x033716B8, 0x03371950, 0x03371A94) branches on raw
+	// devType == 1 (Nunchuk) and devType == 2 (Classic), NOT 6/7 (MPLS variants), whenever
+	// the title never enabled MotionPlus. Normalize 5->0, 6->1, 7->2 cleanly.
+	inline constexpr uint8_t NormalizeKpadDevTypeForTitle(uint8_t rawDevType, bool titleEnabledMpls) noexcept
+	{
+		if (titleEnabledMpls)
+			return rawDevType;
+		switch (rawDevType)
+		{
+		case 5u: return 0u; // kWAPDevMPLS -> kWAPDevCore
+		case 6u: return 1u; // kWAPDevMPLSFreeStyle -> kWAPDevFreestyle
+		case 7u: return 2u; // kWAPDevMPLSClassic -> kWAPDevClassic
+		default: return rawDevType;
+		}
+	}
+
+	// Lock-free atomic per-slot native KPAD topology (PadType::kWiimote=3, kNunchuk=4)
+	// shared across live rollback netplay, pre-Frame-0 launch isolation, .sm4rep replay
+	// playback, and live spectate playback.
+	struct NativeKpadTopologyStorage
+	{
+		std::atomic<uint64_t> packedPadTypes{ 0ull }; // byte s = slot s PadType (0=kGcc, 3=kWiimote, 4=kNunchuk)
+		std::atomic<uint8_t> activeHumanMask{ 0u };
+	};
+
+	inline NativeKpadTopologyStorage& ActiveNativeKpadTopologyStorage() noexcept
+	{
+		static NativeKpadTopologyStorage s_storage{};
+		return s_storage;
+	}
+
+	inline void SetActiveRollbackSlotPadTypes(uint8_t activeHumanMask,
+	                                          const std::array<uint8_t, 8>& slotPadTypes) noexcept
+	{
+		uint64_t packed = 0ull;
+		for (size_t s = 0u; s < 8u; ++s)
+			packed |= (static_cast<uint64_t>(slotPadTypes[s]) << (s * 8u));
+		auto& st = ActiveNativeKpadTopologyStorage();
+		st.packedPadTypes.store(packed, std::memory_order_release);
+		st.activeHumanMask.store(activeHumanMask, std::memory_order_release);
+	}
+
+	inline void ClearActiveRollbackSlotPadTypes() noexcept
+	{
+		auto& st = ActiveNativeKpadTopologyStorage();
+		st.activeHumanMask.store(0u, std::memory_order_release);
+		st.packedPadTypes.store(0ull, std::memory_order_release);
+	}
+
+	inline std::array<uint8_t, 8> GetActiveRollbackSlotPadTypes() noexcept
+	{
+		const uint64_t packed = ActiveNativeKpadTopologyStorage().packedPadTypes.load(std::memory_order_acquire);
+		std::array<uint8_t, 8> out{};
+		for (size_t s = 0u; s < 8u; ++s)
+			out[s] = static_cast<uint8_t>((packed >> (s * 8u)) & 0xFFu);
+		return out;
+	}
+
+	inline uint8_t GetActiveRollbackSlotPadType(int slot) noexcept
+	{
+		if (slot < 0 || slot >= 8)
+			return 0u;
+		const uint64_t packed = ActiveNativeKpadTopologyStorage().packedPadTypes.load(std::memory_order_acquire);
+		return static_cast<uint8_t>((packed >> (static_cast<size_t>(slot) * 8u)) & 0xFFu);
+	}
+
+	inline uint8_t GetActiveRollbackKpadHumanMask() noexcept
+	{
+		return ActiveNativeKpadTopologyStorage().activeHumanMask.load(std::memory_order_acquire);
+	}
+
+	inline bool IsNativeKpadPadType(uint8_t padType) noexcept
+	{
+		return padType == 3u || padType == 4u; // smash4_online::PadType::kWiimote / kNunchuk
+	}
+
+	inline bool IsSlotActiveNativeKpad(int slot) noexcept
+	{
+		if (slot < 0 || slot >= 8)
+			return false;
+		const auto& st = ActiveNativeKpadTopologyStorage();
+		const uint8_t mask = st.activeHumanMask.load(std::memory_order_acquire);
+		if ((mask & (1u << static_cast<unsigned>(slot))) == 0u)
+			return false;
+		const uint64_t packed = st.packedPadTypes.load(std::memory_order_acquire);
+		const uint8_t pt = static_cast<uint8_t>((packed >> (static_cast<size_t>(slot) * 8u)) & 0xFFu);
+		return IsNativeKpadPadType(pt);
+	}
+
+	inline bool HasAnyActiveNativeKpadSlot() noexcept
+	{
+		const auto& st = ActiveNativeKpadTopologyStorage();
+		const uint8_t mask = st.activeHumanMask.load(std::memory_order_acquire);
+		if (mask == 0u)
+			return false;
+		const uint64_t packed = st.packedPadTypes.load(std::memory_order_acquire);
+		for (size_t s = 0u; s < 8u; ++s)
+		{
+			if ((mask & (1u << s)) == 0u)
+				continue;
+			const uint8_t pt = static_cast<uint8_t>((packed >> (s * 8u)) & 0xFFu);
+			if (IsNativeKpadPadType(pt))
+				return true;
+		}
+		return false;
+	}
+
+	// Deterministic channel (0..6) -> (rollbackSlot 0..7, WPADDeviceType 0/1) lookup for active
+	// native Wiimote / Wiimote + Nunchuk rollback slots. Assigns channels in ascending slot order
+	// (matching smash4_online::compute_virtual_kpad_channel_map) up to Wii U's 7-channel hardware limit.
+	inline bool TryResolveVirtualNativeKpadChannel(uint32_t channel,
+	                                               uint8_t activeHumanMask,
+	                                               const std::array<uint8_t, 8>& slotPadTypes,
+	                                               int& outRollbackSlot,
+	                                               uint8_t& outDevType) noexcept
+	{
+		outRollbackSlot = -1;
+		outDevType = 31u; // kWAPDevURCC
+		if (channel >= 7u || activeHumanMask == 0u)
+			return false;
+		uint32_t nextCh = 0u;
+		for (int s = 0; s < 8; ++s)
+		{
+			if ((activeHumanMask & static_cast<uint8_t>(1u << s)) == 0u)
+				continue;
+			const uint8_t pt = slotPadTypes[static_cast<size_t>(s)];
+			if (!IsNativeKpadPadType(pt))
+				continue;
+			if (nextCh == channel)
+			{
+				outRollbackSlot = s;
+				outDevType = (pt == 4u) ? 1u : 0u; // 1=kWAPDevFreestyle, 0=kWAPDevCore
+				return true;
+			}
+			++nextCh;
+			if (nextCh >= 7u)
+				break;
+		}
+		return false;
+	}
+
+	inline bool TryGetActiveVirtualNativeKpadChannel(uint32_t channel,
+	                                                 bool rollbackOrPlaybackActive,
+	                                                 int& outRollbackSlot,
+	                                                 uint8_t& outDevType) noexcept
+	{
+		outRollbackSlot = -1;
+		outDevType = 31u;
+		if (!rollbackOrPlaybackActive)
+			return false;
+		const uint8_t mask = GetActiveRollbackKpadHumanMask();
+		if (mask == 0u)
+			return false;
+		return TryResolveVirtualNativeKpadChannel(
+			channel, mask, GetActiveRollbackSlotPadTypes(), outRollbackSlot, outDevType);
 	}
 
 	// Active 4-shoulder (L, R, ZL, ZR) -> 3-shoulder (GC L, GC R, GC Z) runtime routing
