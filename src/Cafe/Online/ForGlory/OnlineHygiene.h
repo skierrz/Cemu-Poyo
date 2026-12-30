@@ -2990,4 +2990,45 @@ namespace ForGloryOnline::Hygiene
 			return persistedLangRaw;
 		return currentLangRaw;
 	}
+
+	// Authoritative RankedSssPlugin stage-decision dispatch predicate:
+	// fires ONCE as soon as afterStageLocked is true with a valid stageId, including
+	// pre-locked single-starter Room strike rulesets where beforeStageLocked was already true.
+	inline constexpr bool ShouldNotifyRankedSssStageDecided(
+		bool afterStageLocked,
+		bool alreadyReported,
+		uint16_t decidedStageId,
+		uint16_t invalidStageId = 0xFFFFu) noexcept
+	{
+		return afterStageLocked && !alreadyReported && decidedStageId != invalidStageId;
+	}
+
+	// Authoritative CoreBackend single-starter Game 1 auto-decision predicate:
+	// mirrors RankedStageStrikeState::enter_game1_starter_strike when a custom Room
+	// ruleset has exactly 1 starter and an empty strike pattern.
+	inline constexpr bool ShouldAutoDecideSingleStarterGame1(
+		bool bayoActive,
+		bool anyonePicks,
+		bool freePickAllStages,
+		uint32_t game,
+		size_t starterCount,
+		size_t strikePatternSize) noexcept
+	{
+		return !bayoActive &&
+		       !anyonePicks &&
+		       !freePickAllStages &&
+		       game == 1u &&
+		       starterCount == 1u &&
+		       strikePatternSize == 0u;
+	}
+
+	// Room Bar focus MUST be released whenever entering Native Room Rules (RuleSequenceScene)
+	// or exiting Native Room Rules back to Room CSS so the CSS cursor is never trapped in
+	// Room Bar Priority 2 after editing/viewing Rules.
+	inline constexpr bool ShouldClearRoomBarFocusForNativeRules(
+		bool enteringNativeRules,
+		bool exitingToCss) noexcept
+	{
+		return enteringNativeRules || exitingToCss;
+	}
 } // namespace ForGloryOnline::Hygiene

@@ -2743,14 +2743,19 @@ namespace Smash4Online
 		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(true);
 		g_pendingEnterStageSelect.store(true, std::memory_order_release);
 		BumpFilterSnapEpoch();
+		std::vector<uint16_t> loggedStarters;
+		std::vector<uint16_t> loggedCounterpicks;
+		ResolveEffectiveRoomStagelist(
+			effectiveInRoom, rr.starters, rr.counterpicks, starters, counterpicks,
+			loggedStarters, loggedCounterpicks);
 		cemuLog_log(LogType::Force, "[Smash4Online] EnterStageSelectForStrike (localPort={}, starters={}, counterpicks={}, directAnyone={}, freePickAll={}, remoteMask=0x{:x}) -> armed State::StageStriking",
-			localPort, starters.size(), counterpicks.size(), effectiveDirectAnyone ? 1 : 0,
+			localPort, loggedStarters.size(), loggedCounterpicks.size(), effectiveDirectAnyone ? 1 : 0,
 			ss.freePickAllStages ? 1 : 0, static_cast<unsigned>(remoteSlotMask));
 		{
 			const std::string fields =
 				std::string("{\"local_port\":") + std::to_string(localPort) +
-				",\"starters\":" + std::to_string(starters.size()) +
-				",\"counterpicks\":" + std::to_string(counterpicks.size()) +
+				",\"starters\":" + std::to_string(loggedStarters.size()) +
+				",\"counterpicks\":" + std::to_string(loggedCounterpicks.size()) +
 				",\"direct_anyone\":" + (effectiveDirectAnyone ? "true" : "false") +
 				",\"free_pick_all\":" + (ss.freePickAllStages ? "true" : "false") + "}";
 			ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(

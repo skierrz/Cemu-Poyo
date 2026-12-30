@@ -3169,10 +3169,13 @@ namespace ForGloryOnline::Extensions
 					}
 				}
 
-				// Detect final stage decision (local action OR anti-stall timer expiry) and notify after unlock!
-				if (!beforeSnap.stage_locked && afterSnap.stage_locked &&
-				    !st.sssReportedStageLocked &&
-				    afterSnap.decided_stage_id != smash4_online::stage_strike::kInvalidStageId)
+				// Detect final stage decision (local action, anti-stall timer expiry, OR pre-locked
+				// single-starter Room strike ruleset on first live StageSelectScene tick) and notify after unlock!
+				if (ForGloryOnline::Hygiene::ShouldNotifyRankedSssStageDecided(
+				        afterSnap.stage_locked,
+				        st.sssReportedStageLocked,
+				        afterSnap.decided_stage_id,
+				        smash4_online::stage_strike::kInvalidStageId))
 				{
 					st.sssReportedStageLocked = true;
 					if (st.stageDecidedCb)

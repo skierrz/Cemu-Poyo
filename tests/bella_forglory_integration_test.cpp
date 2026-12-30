@@ -23116,6 +23116,81 @@ namespace
 
 		std::printf("  [PASS] Suite 97: 0.3.30 Sudden Death Lifecycle, 2v2 Teams Tie & Rollback Gate (#402)\n");
 	}
+
+	static void TestV0330SingleStarterRoomStageStrikeAndRoomBarFocus()
+	{
+		// 1) CoreBackend 1-starter Room strike ruleset (F18KO1: starters={1}, counterpicks={1}, strikes={}):
+		//    Game 1 MUST immediately resolve decidedStage=1 (matching RankedStageStrikeState) instead of
+		//    stalling with decidedStage=0xFFFF, while Game 2+ enters Loser Pick cleanly!
+		{
+			ForGloryOnline::CoreBackend::StageSetupBeginCustom(
+				/*localPort=*/0, /*bestOf=*/3u,
+				/*starters=*/{ 1u }, /*counterpicks=*/{ 1u },
+				/*strikes=*/{}, /*bans=*/0u, /*dsr=*/false,
+				/*anyonePicks=*/false, /*alternateStages=*/false,
+				/*freePickAllStages=*/false, /*isDoubles=*/false);
+			const auto g1 = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(g1.active);
+			BFG_CHECK(g1.game == 1u);
+			BFG_CHECK(g1.decidedStage == 1u);
+
+			// Game 1 completes (P2/slot 1 wins) -> Game 2 enters Loser Pick for P1 (slot 0) undecided.
+			ForGloryOnline::CoreBackend::StageSetupOnGameResult(/*winnerPort=*/1u, /*stageId=*/1u);
+			const auto g2 = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(g2.active);
+			BFG_CHECK(g2.game == 2u);
+			BFG_CHECK(g2.decidedStage == 0xFFFFu);
+			BFG_CHECK(g2.myTurn);
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(1u));
+			const auto g2After = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(g2After.decidedStage == 1u);
+			ForGloryOnline::CoreBackend::StageSetupEnd();
+		}
+
+		// 2) Multi-starter Room strike ruleset (5 starters, 1-2-1) MUST stay undecided on Game 1.
+		{
+			ForGloryOnline::CoreBackend::StageSetupBeginCustom(
+				/*localPort=*/0, /*bestOf=*/3u,
+				/*starters=*/{ 1u, 2u, 20u, 29u, 30u },
+				/*counterpicks=*/{ 1u, 2u, 20u, 29u, 30u, 39u },
+				/*strikes=*/{ 1u, 2u, 1u }, /*bans=*/1u, /*dsr=*/true,
+				/*anyonePicks=*/false, /*alternateStages=*/false,
+				/*freePickAllStages=*/false, /*isDoubles=*/false);
+			const auto g1 = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(g1.active);
+			BFG_CHECK(g1.decidedStage == 0xFFFFu);
+			BFG_CHECK(g1.isStriking);
+			ForGloryOnline::CoreBackend::StageSetupEnd();
+		}
+
+		// 3) S4RM Guest stagelist resolution overrides stale pre-S4RM handover defaults (5/9 -> 1/1)
+		//    and explicit Omega 1-starter resolves stageForm=1 cleanly.
+		{
+			std::vector<uint16_t> outS, outCp;
+			Smash4Online::ResolveEffectiveRoomStagelist(
+				/*inRoom=*/true,
+				/*roomStarters=*/{ 1u }, /*roomCounterpicks=*/{ 1u },
+				/*handoverStarters=*/{ 1u, 2u, 20u, 29u, 30u },
+				/*handoverCounterpicks=*/{ 1u, 2u, 20u, 29u, 30u, 39u, 43u, 31u, 49u },
+				outS, outCp);
+			BFG_CHECK(outS.size() == 1u && outS[0] == 1u);
+			BFG_CHECK(outCp.size() == 1u && outCp[0] == 1u);
+
+			const uint8_t omegaForm = Smash4Online::ResolveDecidedStageForm(
+				/*freePickAllStages=*/false, /*alternateStages=*/false,
+				/*explicitOmegaStages=*/{ 3u }, /*stageId=*/3u,
+				/*currentForm=*/0u, /*decidedStageForm=*/0);
+			BFG_CHECK(omegaForm == 1u);
+		}
+
+		// 4) Pre-locked single-starter decision dispatch & Room Bar native-rules focus teardown gates.
+		BFG_CHECK(ForGloryOnline::Hygiene::ShouldNotifyRankedSssStageDecided(true, false, 1u));
+		BFG_CHECK(!ForGloryOnline::Hygiene::ShouldNotifyRankedSssStageDecided(true, true, 1u));
+		BFG_CHECK(ForGloryOnline::Hygiene::ShouldClearRoomBarFocusForNativeRules(true, false));
+		BFG_CHECK(ForGloryOnline::Hygiene::ShouldClearRoomBarFocusForNativeRules(false, true));
+
+		std::printf("  [PASS] Suite 98: 0.3.30 Single-Starter Room Stage Strike Auto-Decide & Room Bar Native-Rules Focus\n");
+	}
 } // namespace
 
 int main()
@@ -23410,10 +23485,13 @@ int main()
 		std::printf("[96/97] TestV0330CssAnnouncerLeakStructuralFix...\n");
 		std::fflush(stdout);
 		TestV0330CssAnnouncerLeakStructuralFix();
-		std::printf("[97/97] TestV0330SuddenDeathLifecycleAndTeamsTieGate...\n");
+		std::printf("[97/98] TestV0330SuddenDeathLifecycleAndTeamsTieGate...\n");
 		std::fflush(stdout);
 		TestV0330SuddenDeathLifecycleAndTeamsTieGate();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 97 SUITES PASSED\n");
+		std::printf("[98/98] TestV0330SingleStarterRoomStageStrikeAndRoomBarFocus...\n");
+		std::fflush(stdout);
+		TestV0330SingleStarterRoomStageStrikeAndRoomBarFocus();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 98 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

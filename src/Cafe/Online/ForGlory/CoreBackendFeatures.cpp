@@ -1523,6 +1523,16 @@ namespace ForGloryOnline::CoreBackend
 				else
 				{
 					g_stage.stepRemaining = 0u;
+					if (ForGloryOnline::Hygiene::ShouldAutoDecideSingleStarterGame1(
+					        bayoActive,
+					        g_stage.anyonePicks,
+					        g_stage.freePickAllStages,
+					        g_stage.game,
+					        g_stage.starters.size(),
+					        g_stage.strikePattern.size()))
+					{
+						g_stage.decidedStage = g_stage.starters[0];
+					}
 				}
 			}
 			else

@@ -5281,6 +5281,44 @@ namespace
 			CHECK(outFreq == 2u && outMask == customMask, "Legacy S4RR normalizes phantom 5 to Medium (2)");
 		}
 	}
+
+	void TestSuite35_SingleStarterSssAutoDecideAndRoomBarNativeRulesFocus()
+	{
+		// 1. ShouldNotifyRankedSssStageDecided: pre-locked 1-starter Room strike ruleset
+		//    (stage_locked == true from frame 0, sssReportedStageLocked == false) MUST dispatch ONCE.
+		CHECK(ForGloryOnline::Hygiene::ShouldNotifyRankedSssStageDecided(true, false, 1u),
+			"Pre-locked single-starter stage dispatches stageDecidedCb on first live tick");
+		CHECK(!ForGloryOnline::Hygiene::ShouldNotifyRankedSssStageDecided(true, true, 1u),
+			"Already-reported stage decision never double-fires");
+		CHECK(!ForGloryOnline::Hygiene::ShouldNotifyRankedSssStageDecided(false, false, 1u),
+			"Unlocked strike state never dispatches stageDecidedCb");
+		CHECK(!ForGloryOnline::Hygiene::ShouldNotifyRankedSssStageDecided(true, false, 0xFFFFu),
+			"Invalid stage ID 0xFFFF never dispatches stageDecidedCb");
+
+		// 2. ShouldAutoDecideSingleStarterGame1: exhaustive gate across Bayo/AnyonePicks/FreePick/Game/Starters/Pattern.
+		CHECK(ForGloryOnline::Hygiene::ShouldAutoDecideSingleStarterGame1(false, false, false, 1u, 1u, 0u),
+			"Game 1 custom 1-starter Room with empty strike pattern auto-decides");
+		CHECK(!ForGloryOnline::Hygiene::ShouldAutoDecideSingleStarterGame1(true, false, false, 1u, 1u, 0u),
+			"Bayonetta clause disables Game 1 single-starter auto-decide");
+		CHECK(!ForGloryOnline::Hygiene::ShouldAutoDecideSingleStarterGame1(false, true, false, 1u, 1u, 0u),
+			"AnyonePicks never auto-decides");
+		CHECK(!ForGloryOnline::Hygiene::ShouldAutoDecideSingleStarterGame1(false, false, true, 1u, 1u, 0u),
+			"FreePickAllStages never auto-decides");
+		CHECK(!ForGloryOnline::Hygiene::ShouldAutoDecideSingleStarterGame1(false, false, false, 2u, 1u, 0u),
+			"Game 2+ never auto-decides via Game 1 rule");
+		CHECK(!ForGloryOnline::Hygiene::ShouldAutoDecideSingleStarterGame1(false, false, false, 1u, 2u, 0u),
+			"2+ starters never auto-decide");
+		CHECK(!ForGloryOnline::Hygiene::ShouldAutoDecideSingleStarterGame1(false, false, false, 1u, 1u, 1u),
+			"Non-empty strike pattern does not auto-decide");
+
+		// 3. Room Bar focus MUST release on entering Native Rules and on exiting Native Rules to CSS.
+		CHECK(ForGloryOnline::Hygiene::ShouldClearRoomBarFocusForNativeRules(true, false),
+			"Entering Native Rules clears Room Bar focus");
+		CHECK(ForGloryOnline::Hygiene::ShouldClearRoomBarFocusForNativeRules(false, true),
+			"Exiting Native Rules to CSS clears Room Bar focus");
+		CHECK(!ForGloryOnline::Hygiene::ShouldClearRoomBarFocusForNativeRules(false, false),
+			"No-op outside Native Rules transition");
+	}
 } // namespace
 
 int main()
@@ -5319,12 +5357,13 @@ int main()
 	TestSuite32_Bug350RankedBo3PassthroughAndCounterpickParity();
 	TestSuite33_BattleLoaderPreStageInitPrngSealing();
 	TestSuite34_StageSyncMarioMakerAndItemsDeterminism();
+	TestSuite35_SingleStarterSssAutoDecideAndRoomBarNativeRulesFocus();
 
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "zerobleed_and_4xm_regression_test FAILED (%d failures)\n", g_failures);
 		return 1;
 	}
-	std::printf("zerobleed_and_4xm_regression_test PASSED (34/34 suites)\n");
+	std::printf("zerobleed_and_4xm_regression_test PASSED (35/35 suites)\n");
 	return 0;
 }

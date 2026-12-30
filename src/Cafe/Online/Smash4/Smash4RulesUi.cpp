@@ -432,6 +432,8 @@ namespace Smash4Online::Detail
 
 	void PrepareAndEnterNativeRules()
 	{
+		if (ForGloryOnline::Hygiene::ShouldClearRoomBarFocusForNativeRules(/*enteringNativeRules=*/true, /*exitingToCss=*/false))
+			SetRoomBarFocus(false);
 		RoomRulesConfig cfg{};
 		{
 			std::lock_guard lk(g_mtx);
@@ -584,6 +586,8 @@ namespace Smash4Online::Detail
 		}
 		if (!stayingInRuleSubmenu)
 		{
+			if (ForGloryOnline::Hygiene::ShouldClearRoomBarFocusForNativeRules(/*enteringNativeRules=*/false, /*exitingToCss=*/true))
+				SetRoomBarFocus(false);
 			g_inNativeRuleFlow.store(false, std::memory_order_release);
 			ClearNativeRuleMsbtOverrides();
 			ApplyOnlineCssRulesAndAutoJoin(false);
@@ -819,7 +823,11 @@ namespace Smash4Online
 				enterNative = g_inRoomSessionMode && g_onCssLive && g_onlineCssSession;
 			}
 			if (enterNative)
+			{
+				if (ForGloryOnline::Hygiene::ShouldClearRoomBarFocusForNativeRules(/*enteringNativeRules=*/true, /*exitingToCss=*/false))
+					SetRoomBarFocus(false);
 				g_pendingOpenNativeRules.store(true, std::memory_order_release);
+			}
 			g_pendingCssSfx.store(1u, std::memory_order_release);
 		}
 		else if (idx == 1)
