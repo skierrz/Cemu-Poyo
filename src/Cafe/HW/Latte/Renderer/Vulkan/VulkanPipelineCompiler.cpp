@@ -533,8 +533,8 @@ void PipelineCompiler::InitRasterizerState(const LatteContextRegister& latteRegi
 	uint32 cullBack = polygonControlReg.get_CULL_BACK();
 	uint32 polyOffsetFrontEnable = polygonControlReg.get_OFFSET_FRONT_ENABLED();
 
-	cemu_assert_debug(LatteGPUState.contextNew.PA_CL_CLIP_CNTL.get_ZCLIP_NEAR_DISABLE() == LatteGPUState.contextNew.PA_CL_CLIP_CNTL.get_ZCLIP_FAR_DISABLE()); // near or far clipping can be disabled individually
-	bool zClipEnable = LatteGPUState.contextNew.PA_CL_CLIP_CNTL.get_ZCLIP_FAR_DISABLE() == false;
+	cemu_assert_debug(latteRegister.PA_CL_CLIP_CNTL.get_ZCLIP_NEAR_DISABLE() == latteRegister.PA_CL_CLIP_CNTL.get_ZCLIP_FAR_DISABLE()); // near or far clipping can be disabled individually
+	bool zClipEnable = latteRegister.PA_CL_CLIP_CNTL.get_ZCLIP_FAR_DISABLE() == false;
 
 	// z-clipping
 	rasterizerExt.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT;
@@ -542,10 +542,10 @@ void PipelineCompiler::InitRasterizerState(const LatteContextRegister& latteRegi
 	rasterizerExt.flags = 0;
 
 	rasterizer.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-	rasterizer.rasterizerDiscardEnable = LatteGPUState.contextNew.PA_CL_CLIP_CNTL.get_DX_RASTERIZATION_KILL();
+	rasterizer.rasterizerDiscardEnable = latteRegister.PA_CL_CLIP_CNTL.get_DX_RASTERIZATION_KILL();
 	rasterizer.pNext = VulkanRenderer::GetInstance()->m_featureControl.deviceExtensions.depth_clip_enable ? &rasterizerExt : nullptr;
 	// GX2SetSpecialState(0, true) workaround
-	if (!LatteGPUState.contextNew.PA_CL_VTE_CNTL.get_VPORT_X_OFFSET_ENA())
+	if (!latteRegister.PA_CL_VTE_CNTL.get_VPORT_X_OFFSET_ENA())
 		rasterizer.rasterizerDiscardEnable = false;
 
 	rasterizer.polygonMode = VK_POLYGON_MODE_FILL;
@@ -749,12 +749,12 @@ void PipelineCompiler::InitDescriptorSetLayouts(VulkanRenderer* vkRenderer, Pipe
 	}
 }
 
-void PipelineCompiler::InitDepthStencilState()
+void PipelineCompiler::InitDepthStencilState(const LatteContextRegister& latteRegister)
 {
 	// get depth control parameters
-	bool depthEnable = LatteGPUState.contextNew.DB_DEPTH_CONTROL.get_Z_ENABLE();
-	auto depthFunc = LatteGPUState.contextNew.DB_DEPTH_CONTROL.get_Z_FUNC();
-	bool depthWriteEnable = LatteGPUState.contextNew.DB_DEPTH_CONTROL.get_Z_WRITE_ENABLE();
+	bool depthEnable = latteRegister.DB_DEPTH_CONTROL.get_Z_ENABLE();
+	auto depthFunc = latteRegister.DB_DEPTH_CONTROL.get_Z_FUNC();
+	bool depthWriteEnable = latteRegister.DB_DEPTH_CONTROL.get_Z_WRITE_ENABLE();
 
 	// setup VkPipelineDepthStencilStateCreateInfo
 	depthStencilState.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
@@ -780,23 +780,23 @@ void PipelineCompiler::InitDepthStencilState()
 	depthStencilState.maxDepthBounds = 1.0f;
 
 	// get stencil control parameters
-	bool stencilEnable = LatteGPUState.contextNew.DB_DEPTH_CONTROL.get_STENCIL_ENABLE();
-	bool backStencilEnable = LatteGPUState.contextNew.DB_DEPTH_CONTROL.get_BACK_STENCIL_ENABLE();
-	auto frontStencilFunc = LatteGPUState.contextNew.DB_DEPTH_CONTROL.get_STENCIL_FUNC_F();
-	auto frontStencilZPass = LatteGPUState.contextNew.DB_DEPTH_CONTROL.get_STENCIL_ZPASS_F();
-	auto frontStencilZFail = LatteGPUState.contextNew.DB_DEPTH_CONTROL.get_STENCIL_ZFAIL_F();
-	auto frontStencilFail = LatteGPUState.contextNew.DB_DEPTH_CONTROL.get_STENCIL_FAIL_F();
-	auto backStencilFunc = LatteGPUState.contextNew.DB_DEPTH_CONTROL.get_STENCIL_FUNC_B();
-	auto backStencilZPass = LatteGPUState.contextNew.DB_DEPTH_CONTROL.get_STENCIL_ZPASS_B();
-	auto backStencilZFail = LatteGPUState.contextNew.DB_DEPTH_CONTROL.get_STENCIL_ZFAIL_B();
-	auto backStencilFail = LatteGPUState.contextNew.DB_DEPTH_CONTROL.get_STENCIL_FAIL_B();
+	bool stencilEnable = latteRegister.DB_DEPTH_CONTROL.get_STENCIL_ENABLE();
+	bool backStencilEnable = latteRegister.DB_DEPTH_CONTROL.get_BACK_STENCIL_ENABLE();
+	auto frontStencilFunc = latteRegister.DB_DEPTH_CONTROL.get_STENCIL_FUNC_F();
+	auto frontStencilZPass = latteRegister.DB_DEPTH_CONTROL.get_STENCIL_ZPASS_F();
+	auto frontStencilZFail = latteRegister.DB_DEPTH_CONTROL.get_STENCIL_ZFAIL_F();
+	auto frontStencilFail = latteRegister.DB_DEPTH_CONTROL.get_STENCIL_FAIL_F();
+	auto backStencilFunc = latteRegister.DB_DEPTH_CONTROL.get_STENCIL_FUNC_B();
+	auto backStencilZPass = latteRegister.DB_DEPTH_CONTROL.get_STENCIL_ZPASS_B();
+	auto backStencilZFail = latteRegister.DB_DEPTH_CONTROL.get_STENCIL_ZFAIL_B();
+	auto backStencilFail = latteRegister.DB_DEPTH_CONTROL.get_STENCIL_FAIL_B();
 	// get stencil control parameters
-	uint32 stencilCompareMaskFront = LatteGPUState.contextNew.DB_STENCILREFMASK.get_STENCILMASK_F();
-	uint32 stencilWriteMaskFront = LatteGPUState.contextNew.DB_STENCILREFMASK.get_STENCILWRITEMASK_F();
-	uint32 stencilRefFront = LatteGPUState.contextNew.DB_STENCILREFMASK.get_STENCILREF_F();
-	uint32 stencilCompareMaskBack = LatteGPUState.contextNew.DB_STENCILREFMASK_BF.get_STENCILMASK_B();
-	uint32 stencilWriteMaskBack = LatteGPUState.contextNew.DB_STENCILREFMASK_BF.get_STENCILWRITEMASK_B();
-	uint32 stencilRefBack = LatteGPUState.contextNew.DB_STENCILREFMASK_BF.get_STENCILREF_B();
+	uint32 stencilCompareMaskFront = latteRegister.DB_STENCILREFMASK.get_STENCILMASK_F();
+	uint32 stencilWriteMaskFront = latteRegister.DB_STENCILREFMASK.get_STENCILWRITEMASK_F();
+	uint32 stencilRefFront = latteRegister.DB_STENCILREFMASK.get_STENCILREF_F();
+	uint32 stencilCompareMaskBack = latteRegister.DB_STENCILREFMASK_BF.get_STENCILMASK_B();
+	uint32 stencilWriteMaskBack = latteRegister.DB_STENCILREFMASK_BF.get_STENCILWRITEMASK_B();
+	uint32 stencilRefBack = latteRegister.DB_STENCILREFMASK_BF.get_STENCILREF_B();
 
 	static const VkStencilOp stencilOpTable[8] = {
 		VK_STENCIL_OP_KEEP,
@@ -934,7 +934,7 @@ bool PipelineCompiler::InitFromCurrentGPUState(PipelineInfo* pipelineInfo, const
 
 	// ###################################################
 
-	InitDepthStencilState();
+	InitDepthStencilState(latteRegister);
 
 	// ##########################################################################################################################################
 
@@ -1011,18 +1011,14 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 
 	void* prevStruct = nullptr;
 
-	VkPipelineCreationFeedbackCreateInfoEXT creationFeedbackInfo;
-	VkPipelineCreationFeedbackEXT creationFeedback;
+	VkPipelineCreationFeedbackCreateInfoEXT creationFeedbackInfo{};
+	VkPipelineCreationFeedbackEXT creationFeedback{};
 	boost::container::static_vector<VkPipelineCreationFeedbackEXT, 3> creationStageFeedback;
 	if (vkRenderer->m_featureControl.deviceExtensions.pipeline_feedback)
 	{
-		creationFeedback = {};
-		creationFeedback.flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT;
-
 		for (uint32_t i = 0; i < pipelineInfo.stageCount; ++i)
-			creationStageFeedback.push_back({VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT, 0});
+			creationStageFeedback.push_back({});
 
-		creationFeedbackInfo = {};
 		creationFeedbackInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO_EXT;
 		creationFeedbackInfo.pPipelineCreationFeedback = &creationFeedback;
 		creationFeedbackInfo.pPipelineStageCreationFeedbacks = creationStageFeedback.data();
@@ -1077,31 +1073,12 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 	}
 	vkRenderer->m_pipeline_cache_semaphore.notify();
 
-	bool hasFeedbackHit = false;
-	bool feedbackValid = false;
-	if (vkRenderer->m_featureControl.deviceExtensions.pipeline_feedback)
-	{
-		if (HAS_FLAG(creationFeedback.flags, VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT))
-		{
-			feedbackValid = true;
-			hasFeedbackHit = HAS_FLAG(creationFeedback.flags, VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT_EXT);
-			if (!hasFeedbackHit)
-			{
-				if (showInOverlay)
-				{
-					if (isRenderThread)
-						g_compiling_pipelines_syncTimeSum += creationFeedback.duration;
-					else
-						g_compiling_pipelines_async++;
-					g_compiling_pipelines++;
-				}
-			}
-		}
-	}
+	const bool feedbackEnabled = vkRenderer->m_featureControl.deviceExtensions.pipeline_feedback;
+	const bool isCacheHit = VulkanGpl::ClassifyMonolithicPipelineCacheHit(
+		forceCompile, feedbackEnabled, creationFeedback.flags);
 
 	if (showInOverlay)
 	{
-		const bool isCacheHit = feedbackValid ? hasFeedbackHit : !forceCompile;
 		if (isCacheHit)
 		{
 			VulkanShaderObs::RecordPipelineCacheHit();
@@ -1112,6 +1089,19 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 				? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
 					  std::chrono::steady_clock::now() - compileStart).count())
 				: 0ull;
+			if (isRenderThread)
+			{
+				const bool feedbackValid = feedbackEnabled &&
+					HAS_FLAG(creationFeedback.flags, VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT);
+				g_compiling_pipelines_syncTimeSum += (feedbackValid && creationFeedback.duration > 0)
+					? creationFeedback.duration
+					: (elapsedUs * 1000ull);
+			}
+			else
+			{
+				g_compiling_pipelines_async++;
+			}
+			g_compiling_pipelines++;
 			VulkanShaderObs::RecordPipelineCacheMiss(isRenderThread, elapsedUs);
 		}
 	}
@@ -1503,23 +1493,10 @@ bool PipelineCompiler::TryCompileWithGpl(bool forceCompile, bool isRenderThread,
 	}
 
 	// Fast-link without LTO so the draw proceeds immediately with minimal latency.
-	VkPipelineCreationFeedbackCreateInfoEXT feedbackCreateInfo{};
-	VkPipelineCreationFeedbackEXT creationFeedback{};
-	VkPipelineCreationFeedbackCreateInfoEXT* feedbackPtr = nullptr;
-	if (vkRenderer->m_featureControl.deviceExtensions.pipeline_feedback)
-	{
-		creationFeedback.flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT;
-		feedbackCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO_EXT;
-		feedbackCreateInfo.pPipelineCreationFeedback = &creationFeedback;
-		feedbackCreateInfo.pipelineStageCreationFeedbackCount = 0;
-		feedbackCreateInfo.pPipelineStageCreationFeedbacks = nullptr;
-		feedbackPtr = &feedbackCreateInfo;
-	}
-
 	VkPipeline fastLinkedPipeline = VK_NULL_HANDLE;
 	VkResult linkRes = gplCache->LinkLibraries(
 		libs.data(), libCount, m_pipelineLayout, canonicalRp->renderPass, 0u,
-		false, false, feedbackPtr, vkRenderer, fastLinkedPipeline);
+		false, false, nullptr, vkRenderer, fastLinkedPipeline);
 	if (linkRes != VK_SUCCESS || fastLinkedPipeline == VK_NULL_HANDLE)
 	{
 		cemuLog_log(LogType::Force, "Vulkan-GPL: Fast-link failed ({}); falling back to monolithic pipeline", static_cast<sint32>(linkRes));
@@ -1540,25 +1517,26 @@ bool PipelineCompiler::TryCompileWithGpl(bool forceCompile, bool isRenderThread,
 	// behind synchronous inline LTO work.
 	m_needsBackgroundLto = true;
 
-	const bool allPartsCached = viRes.cacheHit && preRastRes.cacheHit &&
-		(rasterizerDiscard || (fragRes.cacheHit && fragOutRes.cacheHit));
-	const bool feedbackValid = feedbackPtr &&
-		HAS_FLAG(creationFeedback.flags, VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT);
-	const bool feedbackHit = feedbackValid &&
-		HAS_FLAG(creationFeedback.flags, VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT_EXT);
+	const uint64_t elapsedUs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+		std::chrono::steady_clock::now() - compileStart).count());
+	const VulkanGpl::GplFastLinkAccounting accounting = VulkanGpl::ClassifyGplFastLinkOutcome(
+		preRastRes.compiledShader,
+		rasterizerDiscard,
+		fragRes.compiledShader,
+		preRastRes.compileDurationNs,
+		fragRes.compileDurationNs,
+		elapsedUs);
 
-	if (!feedbackHit)
+	if (accounting.countInCompileOverlay)
 	{
-		if (isRenderThread && feedbackValid)
-			g_compiling_pipelines_syncTimeSum += creationFeedback.duration;
-		else if (!isRenderThread)
+		if (isRenderThread)
+			g_compiling_pipelines_syncTimeSum += accounting.syncOverlayDurationNs;
+		else
 			g_compiling_pipelines_async++;
 		g_compiling_pipelines++;
 	}
 
-	const uint64_t elapsedUs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-		std::chrono::steady_clock::now() - compileStart).count());
-	if (allPartsCached && feedbackHit)
+	if (accounting.isCacheHit)
 		VulkanShaderObs::RecordPipelineCacheHit();
 	else
 		VulkanShaderObs::RecordPipelineCacheMiss(isRenderThread, elapsedUs);

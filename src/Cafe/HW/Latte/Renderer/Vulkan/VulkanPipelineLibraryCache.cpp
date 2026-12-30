@@ -511,6 +511,10 @@ VulkanPipelineLibraryCache::AcquisitionResult VulkanPipelineLibraryCache::GetOrC
 	libInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT;
 	libInfo.flags = VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT;
 
+	const bool appliedFailOnCompile = failOnCompileRequired &&
+		vkRenderer->m_featureControl.deviceExtensions.pipeline_creation_cache_control;
+
+	void* nextPtr = &libInfo;
 	VkPipelineRobustnessCreateInfoEXT robustnessInfo{};
 	if (robustBufferAccess && vkRenderer->m_featureControl.deviceExtensions.pipeline_robustness)
 	{
@@ -519,14 +523,29 @@ VulkanPipelineLibraryCache::AcquisitionResult VulkanPipelineLibraryCache::GetOrC
 		robustnessInfo.uniformBuffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
 		robustnessInfo.vertexInputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT;
 		robustnessInfo.images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DEVICE_DEFAULT_EXT;
-		libInfo.pNext = &robustnessInfo;
+		robustnessInfo.pNext = nextPtr;
+		nextPtr = &robustnessInfo;
+	}
+
+	VkPipelineCreationFeedbackCreateInfoEXT feedbackCreateInfo{};
+	VkPipelineCreationFeedbackEXT creationFeedback{};
+	const bool feedbackAttached = !appliedFailOnCompile &&
+		vkRenderer->m_featureControl.deviceExtensions.pipeline_feedback;
+	if (feedbackAttached)
+	{
+		feedbackCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO_EXT;
+		feedbackCreateInfo.pPipelineCreationFeedback = &creationFeedback;
+		feedbackCreateInfo.pipelineStageCreationFeedbackCount = 0;
+		feedbackCreateInfo.pPipelineStageCreationFeedbacks = nullptr;
+		feedbackCreateInfo.pNext = nextPtr;
+		nextPtr = &feedbackCreateInfo;
 	}
 
 	VkGraphicsPipelineCreateInfo pipeInfo{};
 	pipeInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-	pipeInfo.pNext = &libInfo;
+	pipeInfo.pNext = nextPtr;
 	pipeInfo.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT;
-	if (failOnCompileRequired && vkRenderer->m_featureControl.deviceExtensions.pipeline_creation_cache_control)
+	if (appliedFailOnCompile)
 		pipeInfo.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT;
 	pipeInfo.stageCount = stageCount;
 	pipeInfo.pStages = stages;
@@ -541,6 +560,14 @@ VulkanPipelineLibraryCache::AcquisitionResult VulkanPipelineLibraryCache::GetOrC
 	out.vkResult = CreateGraphicsPipelineWithRetry(vkRenderer, pipeInfo, pipe);
 	if (out.vkResult != VK_SUCCESS || pipe == VK_NULL_HANDLE)
 		return out;
+
+	out.compiledShader = VulkanGpl::ClassifySubLibraryCompiledShader(
+		false, appliedFailOnCompile, feedbackAttached, creationFeedback.flags);
+	if (out.compiledShader && feedbackAttached &&
+		(creationFeedback.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT) != 0)
+	{
+		out.compileDurationNs = creationFeedback.duration;
+	}
 
 	m_preRastMisses.fetch_add(1, std::memory_order_relaxed);
 	auto candidate = std::make_shared<GplLibraryHandle>(m_device, pipe, renderPass, layout);
@@ -603,6 +630,10 @@ VulkanPipelineLibraryCache::AcquisitionResult VulkanPipelineLibraryCache::GetOrC
 	libInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT;
 	libInfo.flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT;
 
+	const bool appliedFailOnCompile = failOnCompileRequired &&
+		vkRenderer->m_featureControl.deviceExtensions.pipeline_creation_cache_control;
+
+	void* nextPtr = &libInfo;
 	VkPipelineRobustnessCreateInfoEXT robustnessInfo{};
 	if (robustBufferAccess && vkRenderer->m_featureControl.deviceExtensions.pipeline_robustness)
 	{
@@ -611,14 +642,29 @@ VulkanPipelineLibraryCache::AcquisitionResult VulkanPipelineLibraryCache::GetOrC
 		robustnessInfo.uniformBuffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
 		robustnessInfo.vertexInputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT;
 		robustnessInfo.images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DEVICE_DEFAULT_EXT;
-		libInfo.pNext = &robustnessInfo;
+		robustnessInfo.pNext = nextPtr;
+		nextPtr = &robustnessInfo;
+	}
+
+	VkPipelineCreationFeedbackCreateInfoEXT feedbackCreateInfo{};
+	VkPipelineCreationFeedbackEXT creationFeedback{};
+	const bool feedbackAttached = !appliedFailOnCompile &&
+		vkRenderer->m_featureControl.deviceExtensions.pipeline_feedback;
+	if (feedbackAttached)
+	{
+		feedbackCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO_EXT;
+		feedbackCreateInfo.pPipelineCreationFeedback = &creationFeedback;
+		feedbackCreateInfo.pipelineStageCreationFeedbackCount = 0;
+		feedbackCreateInfo.pPipelineStageCreationFeedbacks = nullptr;
+		feedbackCreateInfo.pNext = nextPtr;
+		nextPtr = &feedbackCreateInfo;
 	}
 
 	VkGraphicsPipelineCreateInfo pipeInfo{};
 	pipeInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-	pipeInfo.pNext = &libInfo;
+	pipeInfo.pNext = nextPtr;
 	pipeInfo.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT;
-	if (failOnCompileRequired && vkRenderer->m_featureControl.deviceExtensions.pipeline_creation_cache_control)
+	if (appliedFailOnCompile)
 		pipeInfo.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT;
 	pipeInfo.stageCount = 1;
 	pipeInfo.pStages = &fragStage;
@@ -633,6 +679,14 @@ VulkanPipelineLibraryCache::AcquisitionResult VulkanPipelineLibraryCache::GetOrC
 	out.vkResult = CreateGraphicsPipelineWithRetry(vkRenderer, pipeInfo, pipe);
 	if (out.vkResult != VK_SUCCESS || pipe == VK_NULL_HANDLE)
 		return out;
+
+	out.compiledShader = VulkanGpl::ClassifySubLibraryCompiledShader(
+		false, appliedFailOnCompile, feedbackAttached, creationFeedback.flags);
+	if (out.compiledShader && feedbackAttached &&
+		(creationFeedback.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT) != 0)
+	{
+		out.compileDurationNs = creationFeedback.duration;
+	}
 
 	m_fragShaderMisses.fetch_add(1, std::memory_order_relaxed);
 	auto candidate = std::make_shared<GplLibraryHandle>(m_device, pipe, renderPass, layout);

@@ -160,6 +160,94 @@ namespace VulkanGpl
 		return res;
 	}
 
+	// Classifies whether creating a shader-bearing GPL sub-library
+	// (PreRasterization or FragmentShader) performed an actual shader compile.
+	// - In-memory LRU hit: never compiles.
+	// - Cache-control probe (failOnCompileRequired == true) that succeeded:
+	//   by the Vulkan spec, the driver satisfied creation from its application
+	//   or internal disk cache without compiling shaders.
+	// - Forced creation (failOnCompileRequired == false): uses creation feedback
+	//   when available (valid + APPLICATION_PIPELINE_CACHE_HIT_BIT -> cache hit);
+	//   otherwise conservatively treats creation as a shader compile.
+	inline bool ClassifySubLibraryCompiledShader(
+		bool inMemoryCacheHit,
+		bool failOnCompileRequired,
+		bool pipelineFeedbackEnabled,
+		VkPipelineCreationFeedbackFlagsEXT feedbackFlags) noexcept
+	{
+		if (inMemoryCacheHit || failOnCompileRequired)
+			return false;
+		if (pipelineFeedbackEnabled)
+		{
+			const bool valid = (feedbackFlags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT) != 0;
+			const bool appCacheHit = valid &&
+				((feedbackFlags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT_EXT) != 0);
+			return !appCacheHit;
+		}
+		return true;
+	}
+
+	struct GplFastLinkAccounting
+	{
+		bool isCacheHit = false;
+		bool countInCompileOverlay = false;
+		uint64_t syncOverlayDurationNs = 0;
+	};
+
+	// Classifies a completed GPL fast-link (VK_EXT_graphics_pipeline_library with
+	// graphicsPipelineLibraryFastLinking == VK_TRUE, without LTO).
+	// Mesa RADV skips radv_graphics_pipeline_compile on fast-links (zero shader
+	// compilation) and never sets APPLICATION_PIPELINE_CACHE_HIT_BIT on fast-links.
+	// Only count a pipeline cache miss / compile stall when a shader-bearing
+	// sub-library (PreRasterization or FragmentShader) actually compiled a shader.
+	inline GplFastLinkAccounting ClassifyGplFastLinkOutcome(
+		bool preRastCompiledShader,
+		bool rasterizerDiscard,
+		bool fragCompiledShader,
+		uint64_t preRastCompileDurationNs,
+		uint64_t fragCompileDurationNs,
+		uint64_t fallbackElapsedUs) noexcept
+	{
+		GplFastLinkAccounting out{};
+		const bool compiledAnyShader = preRastCompiledShader || (!rasterizerDiscard && fragCompiledShader);
+		if (!compiledAnyShader)
+		{
+			out.isCacheHit = true;
+			out.countInCompileOverlay = false;
+			out.syncOverlayDurationNs = 0;
+			return out;
+		}
+		out.isCacheHit = false;
+		out.countInCompileOverlay = true;
+		uint64_t driverNs = preRastCompiledShader ? preRastCompileDurationNs : 0ull;
+		if (!rasterizerDiscard && fragCompiledShader)
+			driverNs += fragCompileDurationNs;
+		out.syncOverlayDurationNs = (driverNs > 0ull) ? driverNs : (fallbackElapsedUs * 1000ull);
+		return out;
+	}
+
+	// Classifies a completed monolithic vkCreateGraphicsPipelines call.
+	// When !forceCompile (VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT
+	// was set and vkCreateGraphicsPipelines returned VK_SUCCESS), the Vulkan spec
+	// guarantees zero compilation occurred (hit either the application VkPipelineCache
+	// or the driver's internal disk cache, such as Mesa's shader cache db where
+	// APPLICATION_PIPELINE_CACHE_HIT_BIT is intentionally cleared).
+	inline bool ClassifyMonolithicPipelineCacheHit(
+		bool forceCompile,
+		bool pipelineFeedbackEnabled,
+		VkPipelineCreationFeedbackFlagsEXT feedbackFlags) noexcept
+	{
+		if (!forceCompile)
+			return true;
+		if (pipelineFeedbackEnabled)
+		{
+			const bool valid = (feedbackFlags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT) != 0;
+			return valid &&
+				((feedbackFlags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT_EXT) != 0);
+		}
+		return false;
+	}
+
 	enum class IneligibilityReason : uint8_t
 	{
 		Eligible = 0,

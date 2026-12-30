@@ -88,6 +88,8 @@ public:
 		std::shared_ptr<GplLibraryHandle> handle{};
 		VkResult vkResult = VK_SUCCESS;
 		bool cacheHit = false;
+		bool compiledShader = false;
+		uint64_t compileDurationNs = 0;
 	};
 
 	struct StatsSnapshot

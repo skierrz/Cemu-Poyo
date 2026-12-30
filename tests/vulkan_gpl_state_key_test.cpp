@@ -876,6 +876,88 @@ namespace
 				w.join();
 		}
 	}
+
+	void TestGplFastLinkAndMonolithicCacheAccounting()
+	{
+		constexpr VkPipelineCreationFeedbackFlagsEXT kValid = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT;
+		constexpr VkPipelineCreationFeedbackFlagsEXT kAppHit =
+			VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT |
+			VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT_EXT;
+
+		// Sub-library compile classification:
+		// 1. In-memory LRU hit never compiles.
+		GPL_CHECK(!VulkanGpl::ClassifySubLibraryCompiledShader(true, false, true, 0));
+		GPL_CHECK(!VulkanGpl::ClassifySubLibraryCompiledShader(true, false, false, 0));
+
+		// 2. Cache-control probe (FAIL_ON_PIPELINE_COMPILE_REQUIRED) succeeding means zero shader compile,
+		// even when Mesa RADV serves the binary from its internal disk cache (appCacheHit == 0).
+		GPL_CHECK(!VulkanGpl::ClassifySubLibraryCompiledShader(false, true, true, 0));
+		GPL_CHECK(!VulkanGpl::ClassifySubLibraryCompiledShader(false, true, true, kValid));
+		GPL_CHECK(!VulkanGpl::ClassifySubLibraryCompiledShader(false, true, false, 0));
+
+		// 3. Forced creation: app cache hit -> no compile; miss or missing feedback -> compiled.
+		GPL_CHECK(!VulkanGpl::ClassifySubLibraryCompiledShader(false, false, true, kAppHit));
+		GPL_CHECK(VulkanGpl::ClassifySubLibraryCompiledShader(false, false, true, kValid));
+		GPL_CHECK(VulkanGpl::ClassifySubLibraryCompiledShader(false, false, true, 0));
+		GPL_CHECK(VulkanGpl::ClassifySubLibraryCompiledShader(false, false, false, kAppHit));
+
+		// GPL fast-link accounting:
+		// 1. Zero-compile fast-link (Mesa RADV new 4-part state combo where PreRast + Frag libs
+		//    are already cached) must register as a cache hit, NOT a sync compile stall or overlay flash.
+		{
+			const auto acc = VulkanGpl::ClassifyGplFastLinkOutcome(false, false, false, 0, 0, 310);
+			GPL_CHECK(acc.isCacheHit);
+			GPL_CHECK(!acc.countInCompileOverlay);
+			GPL_CHECK(acc.syncOverlayDurationNs == 0);
+		}
+		// 2. Rasterizer-discard 2-part fast-link ignores FragShader flag when PreRast is cached.
+		{
+			const auto acc = VulkanGpl::ClassifyGplFastLinkOutcome(false, true, true, 0, 9'000'000, 200);
+			GPL_CHECK(acc.isCacheHit);
+			GPL_CHECK(!acc.countInCompileOverlay);
+			GPL_CHECK(acc.syncOverlayDurationNs == 0);
+		}
+		// 3. Genuine PreRast compile must still record as a miss with real compile duration.
+		{
+			const auto acc = VulkanGpl::ClassifyGplFastLinkOutcome(true, false, false, 9'600'000, 0, 10'000);
+			GPL_CHECK(!acc.isCacheHit);
+			GPL_CHECK(acc.countInCompileOverlay);
+			GPL_CHECK(acc.syncOverlayDurationNs == 9'600'000);
+		}
+		// 4. Genuine FragShader compile must still record as a miss with real compile duration.
+		{
+			const auto acc = VulkanGpl::ClassifyGplFastLinkOutcome(false, false, true, 0, 6'400'000, 7'000);
+			GPL_CHECK(!acc.isCacheHit);
+			GPL_CHECK(acc.countInCompileOverlay);
+			GPL_CHECK(acc.syncOverlayDurationNs == 6'400'000);
+		}
+		// 5. Both PreRast and FragShader compiled: sums driver durations.
+		{
+			const auto acc = VulkanGpl::ClassifyGplFastLinkOutcome(true, false, true, 4'000'000, 7'500'000, 12'000);
+			GPL_CHECK(!acc.isCacheHit);
+			GPL_CHECK(acc.countInCompileOverlay);
+			GPL_CHECK(acc.syncOverlayDurationNs == 11'500'000);
+		}
+		// 6. Missing driver duration falls back to wall-clock microseconds * 1000.
+		{
+			const auto acc = VulkanGpl::ClassifyGplFastLinkOutcome(true, false, false, 0, 0, 14'300);
+			GPL_CHECK(!acc.isCacheHit);
+			GPL_CHECK(acc.countInCompileOverlay);
+			GPL_CHECK(acc.syncOverlayDurationNs == 14'300'000);
+		}
+
+		// Monolithic cache classification:
+		// 1. Async probe (!forceCompile) returning VK_SUCCESS under FAIL_ON_PIPELINE_COMPILE_REQUIRED
+		//    is always a cache hit even if Mesa RADV satisfied it from internal disk cache (appCacheHit == 0).
+		GPL_CHECK(VulkanGpl::ClassifyMonolithicPipelineCacheHit(false, true, kValid));
+		GPL_CHECK(VulkanGpl::ClassifyMonolithicPipelineCacheHit(false, true, 0));
+		GPL_CHECK(VulkanGpl::ClassifyMonolithicPipelineCacheHit(false, false, 0));
+		// 2. Forced compile (forceCompile == true): hit only on valid + APPLICATION_PIPELINE_CACHE_HIT_BIT.
+		GPL_CHECK(VulkanGpl::ClassifyMonolithicPipelineCacheHit(true, true, kAppHit));
+		GPL_CHECK(!VulkanGpl::ClassifyMonolithicPipelineCacheHit(true, true, kValid));
+		GPL_CHECK(!VulkanGpl::ClassifyMonolithicPipelineCacheHit(true, true, 0));
+		GPL_CHECK(!VulkanGpl::ClassifyMonolithicPipelineCacheHit(true, false, kAppHit));
+	}
 } // namespace
 
 int main()
@@ -891,6 +973,7 @@ int main()
 	TestRasterizerDiscardLayoutParity();
 	TestDynamicAttachmentFeedbackLoopParity();
 	TestActiveCallBarrierShutdownDrain();
+	TestGplFastLinkAndMonolithicCacheAccounting();
 
 	if (g_failures != 0)
 	{
