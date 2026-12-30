@@ -1373,9 +1373,20 @@ namespace Smash4Online
 		if (!g_eligible.load(std::memory_order_acquire) || !Rollback::HasBaseSnapshot())
 			return false;
 		MatchSetup resolved = setup;
-		ResolveRandomFighters(resolved, "launch-" + std::to_string(resolved.matchSeed));
+		uint8_t rpMask = 0u;
+		uint8_t rcPrefMask = 0u;
+		const std::string launchSessionId = "launch-" + std::to_string(resolved.matchSeed);
+		if (PrepareRequestMatchLaunchRandomState(resolved, rpMask, rcPrefMask))
+			ResolveRandomFighters(resolved, launchSessionId, 0u);
 		ResolveColorClashes(resolved);
 		std::lock_guard lk(g_mtx);
+		g_randomPickMask = rpMask;
+		g_randomCostumePrefMask = rcPrefMask;
+		g_saltyRunbackCount = 0u;
+		if (!resolved.startNetSession)
+			g_offlineLaunchRandomSessionId = launchSessionId;
+		else
+			g_offlineLaunchRandomSessionId.clear();
 		g_queuedSetup = std::move(resolved);
 		g_activeMatchSeedAtomic.store(g_queuedSetup.matchSeed, std::memory_order_release);
 		g_pendingLaunch = true;
@@ -1683,6 +1694,8 @@ namespace Smash4Online
 			g_pairedRematchCount = 0u;
 			g_randomPickMask = 0u;
 			g_randomCostumePrefMask = 0u;
+			g_offlineLaunchRandomSessionId.clear();
+			g_saltyRunbackCount = 0u;
 			g_pairedLastStageId = 0xFFu;
 			g_setWins = {};
 			g_pairedOpponentName.clear();
@@ -4042,6 +4055,8 @@ namespace Smash4Online
 			g_pairedRematchCount = 0u;
 			g_randomPickMask = 0u;
 			g_randomCostumePrefMask = 0u;
+			g_offlineLaunchRandomSessionId.clear();
+			g_saltyRunbackCount = 0u;
 			g_pairedLastStageId = 0xFFu;
 			g_pairedPeerEverHeardOnCss = false;
 			g_pairedLastPeerRxAt = {};
@@ -5575,6 +5590,10 @@ namespace Smash4Online
 					g_pendingBo3NextGame = false;
 					g_pairedRematchState = PairedRematchState::Idle;
 					g_pairedRematchCount = 0u;
+					g_randomPickMask = 0u;
+					g_randomCostumePrefMask = 0u;
+					g_offlineLaunchRandomSessionId.clear();
+					g_saltyRunbackCount = 0u;
 					g_pairedLastStageId = 0xFFu;
 					g_holdZTracker.Reset();
 					for (auto& z : g_pairedUnlockedHoldZ)
@@ -6757,11 +6776,24 @@ namespace Smash4Online
 				g_pendingSaltyRunback = false;
 				g_activeSetup.matchSeed += 0x9E3779B97F4A7C15ULL;
 				nextGameNum = g_activeGameNumber + 1u;
+				++g_saltyRunbackCount;
 				if (g_randomPickMask != 0u)
 				{
 					RestoreRandomPicksForRematch(g_activeSetup, g_randomPickMask, g_randomCostumePrefMask);
-					const std::string srMatchId = g_activeMatchId.empty() ? "smash4-match" : g_activeMatchId;
-					ResolveRandomFighters(g_activeSetup, srMatchId, (nextGameNum > 0u) ? (nextGameNum - 1u) : 0u);
+					std::string srRandomTag;
+					uint32_t srRandomCounter = 0u;
+					BuildSaltyRunbackRandomResolveContext(
+						g_activeSetup.startNetSession,
+						g_activeMatchId,
+						g_offlineLaunchRandomSessionId,
+						g_activeGameNumber,
+						g_saltyRunbackCount,
+						g_inRoomSessionMode,
+						g_roomMatchSeq,
+						NormalizeRoomBestOf(g_roomRules.bestOf),
+						srRandomTag,
+						srRandomCounter);
+					ResolveRandomFighters(g_activeSetup, srRandomTag, srRandomCounter);
 					ResolveColorClashes(g_activeSetup, g_activeSetup.teamBattle);
 				}
 				nextSetup = g_activeSetup;

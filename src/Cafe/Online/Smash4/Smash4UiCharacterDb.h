@@ -29,17 +29,6 @@ namespace Smash4Theme::UiCharDbCodec
 		uint32_t dsize = 0u;
 	};
 
-	inline std::string AsciiLowerCopy(std::string_view sv)
-	{
-		std::string out(sv.size(), '\0');
-		for (size_t i = 0u; i < sv.size(); ++i)
-		{
-			const char c = sv[i];
-			out[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-		}
-		return out;
-	}
-
 	// Parses a Smash 4 Wii U RF05/RF06 resource / resource(us_en) file into a map of
 	// normalized leading-slash paths ("/param/ui/ui_character_db.bin") -> Rf06Entry.
 	inline bool ParseRf06ResourceIndex(std::span<const uint8_t> raw,
@@ -153,24 +142,48 @@ namespace Smash4Theme::UiCharDbCodec
 		return !out.empty();
 	}
 
-	inline bool FindUiCharacterDbEntry(const std::unordered_map<std::string, Rf06Entry>& resMap,
-	                                   Rf06Entry& outEntry) noexcept
+	inline bool EndsWithAsciiCaseInsensitive(std::string_view str, std::string_view suffix) noexcept
 	{
-		if (const auto it = resMap.find("/param/ui/ui_character_db.bin"); it != resMap.end())
+		if (str.size() < suffix.size())
+			return false;
+		const size_t start = str.size() - suffix.size();
+		for (size_t i = 0u; i < suffix.size(); ++i)
+		{
+			const unsigned char a = static_cast<unsigned char>(str[start + i]);
+			const unsigned char b = static_cast<unsigned char>(suffix[i]);
+			const unsigned char la = (a >= 'A' && a <= 'Z') ? static_cast<unsigned char>(a - 'A' + 'a') : a;
+			const unsigned char lb = (b >= 'A' && b <= 'Z') ? static_cast<unsigned char>(b - 'A' + 'a') : b;
+			if (la != lb)
+				return false;
+		}
+		return true;
+	}
+
+	inline bool FindUiCharacterDbEntry(const std::unordered_map<std::string, Rf06Entry>& resMap,
+	                                   Rf06Entry& outEntry)
+	{
+		constexpr std::string_view kSuffix = "/param/ui/ui_character_db.bin";
+		if (const auto it = resMap.find(std::string(kSuffix)); it != resMap.end())
 		{
 			outEntry = it->second;
 			return true;
 		}
+		const std::string* bestPath = nullptr;
+		Rf06Entry bestEntry{};
 		for (const auto& [path, entry] : resMap)
 		{
-			const std::string lower = AsciiLowerCopy(path);
-			constexpr std::string_view kSuffix = "/param/ui/ui_character_db.bin";
-			if (lower.size() >= kSuffix.size() &&
-			    lower.compare(lower.size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0)
+			if (!EndsWithAsciiCaseInsensitive(path, kSuffix))
+				continue;
+			if (bestPath == nullptr || path < *bestPath)
 			{
-				outEntry = entry;
-				return true;
+				bestPath = &path;
+				bestEntry = entry;
 			}
+		}
+		if (bestPath != nullptr)
+		{
+			outEntry = bestEntry;
+			return true;
 		}
 		return false;
 	}

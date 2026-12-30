@@ -1229,8 +1229,10 @@ namespace
 			g_loadState.store(0, std::memory_order_release);
 			return;
 		}
-		// Probe active patch/mod chara.lm immediately on background thread so CSS never stalls on VFS/zlib.
+		// Probe active patch/mod chara.lm and ui_character_db.bin immediately on background
+		// thread so CSS and cold fast-boot matches never stall on VFS/zlib.
 		ProbeCharaLmHeaderMetrics(nullptr, nullptr);
+		ProbeUiCharacterDbCostumeCounts(nullptr, nullptr);
 
 		auto lsOpt = fsc_extractFile("/vol/content/ls");
 		if (!lsOpt || lsOpt->size() < 8)
@@ -1501,17 +1503,23 @@ Smash4Online::CssChromePlan GetCssChromePlan() noexcept
 
 uint8_t GetFighterCostumeCount(uint8_t fighterId) noexcept
 {
-	if (!g_uiCharDbProbed.load(std::memory_order_acquire) ||
-	    g_uiCharDbPackSig.load(std::memory_order_acquire) != ComputeActiveGraphicPackSig())
-		ProbeUiCharacterDbCostumeCounts(nullptr, nullptr);
-	uint8_t cnt = 0u;
+	try
 	{
-		std::lock_guard lk(g_mtx);
-		if (g_uiCharDbHasParsed)
-			cnt = g_uiCharDb.costume_counts[fighterId];
+		if (!g_uiCharDbProbed.load(std::memory_order_acquire) ||
+		    g_uiCharDbPackSig.load(std::memory_order_acquire) != ComputeActiveGraphicPackSig())
+			ProbeUiCharacterDbCostumeCounts(nullptr, nullptr);
+		uint8_t cnt = 0u;
+		{
+			std::lock_guard lk(g_mtx);
+			if (g_uiCharDbHasParsed)
+				cnt = g_uiCharDb.costume_counts[fighterId];
+		}
+		if (cnt >= 1u && cnt <= 254u)
+			return cnt;
 	}
-	if (cnt >= 1u && cnt <= 254u)
-		return cnt;
+	catch (...)
+	{
+	}
 	return (fighterId == 39u) ? 16u : 8u;
 }
 

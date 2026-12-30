@@ -7509,6 +7509,7 @@ namespace Smash4Online
 			p.fighterId = 0xFFu;
 			p.costumeId = 0u;
 			p.isRandomPick = false;
+			p.randomCostumePref = 0u;
 			p.hasMii = false;
 			p.miiClass = 0u;
 			p.miiVoice = 0u;
@@ -7590,6 +7591,116 @@ namespace Smash4Online
 			p.isRandomPick = true;
 			p.randomCostumePref = p.costumeId;
 		}
+	}
+
+	// S4MS pre-match Random resolution policy:
+	// - CanonicalizeBlindPick: Ranked Game 1 Blind Pick masks all slots symmetrically.
+	// - DeferRoomCharPick: 2P-4P Room S4CP negotiation keeps pre-locked Random fighterId (0/200)
+	//   and 1-bit costume policy byte intact through S4SK so ALL slots resolve together once at
+	//   S4CP finish (preserving anti-ditto and g_randomPickMask / g_randomCostumePrefMask).
+	// - ResolveRandomNow: normal S4MS path resolves Random picks immediately before S4SK.
+	enum class S4msPreMatchSetupAction : uint8_t
+	{
+		ResolveRandomNow = 0,
+		CanonicalizeBlindPick = 1,
+		DeferRoomCharPick = 2,
+	};
+
+	inline constexpr S4msPreMatchSetupAction DecideS4msPreMatchSetupAction(
+		bool enableCharPick,
+		bool needRoomCharPick) noexcept
+	{
+		if (enableCharPick)
+			return S4msPreMatchSetupAction::CanonicalizeBlindPick;
+		if (needRoomCharPick)
+			return S4msPreMatchSetupAction::DeferRoomCharPick;
+		return S4msPreMatchSetupAction::ResolveRandomNow;
+	}
+
+	// Captures or preserves per-slot Random pick & 1-bit costume preference masks for RequestMatchLaunch:
+	// - When any active slot is unresolved Random (0/200), stamps isRandomPick/randomCostumePref via
+	//   MarkRandomPicksBeforeResolve and returns true so caller runs ResolveRandomFighters.
+	// - When all active slots are already concrete, preserves pre-marked isRandomPick/randomCostumePref
+	//   carried from S4MS/S4CP/SSS into the output masks and clears stale masks to 0 for explicit setups.
+	inline bool PrepareRequestMatchLaunchRandomState(
+		MatchSetup& setup,
+		uint8_t& outRandomPickMask,
+		uint8_t& outRandomCostumePrefMask) noexcept
+	{
+		bool hasUnresolvedRandom = false;
+		for (const auto& p : setup.players)
+		{
+			if (p.active && IsRandomFighterUiOrInternalId(p.fighterId))
+			{
+				hasUnresolvedRandom = true;
+				break;
+			}
+		}
+		if (hasUnresolvedRandom)
+		{
+			MarkRandomPicksBeforeResolve(setup, &outRandomPickMask, &outRandomCostumePrefMask);
+			return true;
+		}
+		uint8_t pickMask = 0u;
+		uint8_t prefMask = 0u;
+		for (size_t s = 0u; s < setup.players.size(); ++s)
+		{
+			const auto& p = setup.players[s];
+			if (!p.active || !p.isRandomPick)
+				continue;
+			const uint8_t bit = static_cast<uint8_t>(1u << s);
+			pickMask |= bit;
+			if (p.randomCostumePref == 1u)
+				prefMask |= bit;
+		}
+		outRandomPickMask = pickMask;
+		outRandomCostumePrefMask = prefMask;
+		return false;
+	}
+
+	// Builds the monotonic (session_id, game_counter) resolve context for Salty Runback:
+	// - Offline (startNetSession == false): keeps Game 1's original "launch-<seed>" session key
+	//   and advances monotonically 1, 2, 3, ... via saltyRunbackCount.
+	// - Online (startNetSession == true): routes through shared build_random_fighter_resolve_context
+	//   with (inRoom, roomMatchSeq, roomBestOf) so Room sets never collide with earlier match indices.
+	inline void BuildSaltyRunbackRandomResolveContext(
+		bool startNetSession,
+		std::string_view activeMatchId,
+		std::string_view offlineLaunchSessionId,
+		uint32_t activeGameNumber,
+		uint32_t saltyRunbackCount,
+		bool inRoom,
+		uint16_t roomMatchSeq,
+		uint8_t roomBestOf,
+		std::string& outContext,
+		uint32_t& outGameCounter)
+	{
+		if (!startNetSession)
+		{
+			if (!offlineLaunchSessionId.empty())
+				outContext.assign(offlineLaunchSessionId.data(), offlineLaunchSessionId.size());
+			else if (!activeMatchId.empty())
+				outContext.assign(activeMatchId.data(), activeMatchId.size());
+			else
+				outContext = "smash4-match";
+			outGameCounter = saltyRunbackCount;
+			return;
+		}
+		const std::string_view matchId = !activeMatchId.empty()
+			? activeMatchId
+			: std::string_view("smash4-match");
+		const uint32_t effActiveGameNum = std::max<uint32_t>(activeGameNumber, saltyRunbackCount);
+		smash4_online::build_random_fighter_resolve_context(
+			matchId,
+			/*is_rematch=*/false,
+			/*paired_rematch_count=*/0u,
+			/*char_pick_winner_slot=*/0,
+			effActiveGameNum,
+			inRoom,
+			roomMatchSeq,
+			outContext,
+			outGameCounter,
+			roomBestOf);
 	}
 
 	// Pure, cross-peer deterministic retail-parity Random fighter & costume resolver backed by
@@ -11093,7 +11204,7 @@ namespace Smash4Online
 		for (size_t i = 0; i < setup.players.size(); ++i)
 		{
 			auto& p = setup.players[i];
-			if (!p.active || p.fighterId == 0xFFu)
+			if (!p.active || p.fighterId == 0xFFu || IsRandomFighterUiOrInternalId(p.fighterId))
 				continue;
 			const uint8_t dbCostumes = resolveCostumeCount(p.fighterId);
 			if (p.costumeId >= 0xFFu)

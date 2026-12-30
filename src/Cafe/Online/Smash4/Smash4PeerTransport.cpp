@@ -3983,11 +3983,13 @@ namespace Smash4Online::Detail
 				inRoomForCharPick, ho.players.size(),
 				localNeedsRoomCharPick, anyPeerNeedsPick, allPeersCapable);
 		}
-		if (enableCharPick)
+		const bool deferRoomCharPick = (needRoomCharPickOut && *needRoomCharPickOut);
+		const S4msPreMatchSetupAction s4msAction = DecideS4msPreMatchSetupAction(enableCharPick, deferRoomCharPick);
+		if (s4msAction == S4msPreMatchSetupAction::CanonicalizeBlindPick)
 		{
 			CanonicalizeSetupForPreMatchBlindPick(setup, true);
 		}
-		else
+		else if (s4msAction == S4msPreMatchSetupAction::ResolveRandomNow)
 		{
 			bool inRoomNow = false;
 			uint16_t effRoomSeq = 0u;
@@ -4013,6 +4015,9 @@ namespace Smash4Online::Detail
 			}
 			ResolveRandomFighters(setup, randomTag, randomGameCounter);
 		}
+		// S4msPreMatchSetupAction::DeferRoomCharPick: preserve pre-locked Random fighterId (0/200)
+		// and 1-bit costume policy byte intact through S4SK so S4CP completion resolves all slots
+		// together with symmetric anti-ditto and intact g_randomPickMask / g_randomCostumePrefMask.
 		CanonicalizeHumanPadSlotsForMatch(setup, IsForGloryMode(), gcSlotMaskOut);
 		ResolveColorClashes(setup, enforceTeamColors);
 		ClampMatchSetupHandicapIndices(setup, GetActiveOnlineHandicapPolicy());

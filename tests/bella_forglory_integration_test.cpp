@@ -21004,6 +21004,293 @@ namespace
 
 		std::printf("  [PASS] Suite 84: 0.3.28 Bug #363 SplitMix64 Random Fighter Pool, Room Seq & Unranked Stage Bag\n");
 	}
+
+	void TestV0328RetailRandomLifecycleAndRoomCharPickParity()
+	{
+		using namespace Smash4Online;
+
+		// 1. P1-1: S4MS pre-match Room CharPick deferral (Host pre-locked Random, Guest unlocked).
+		{
+			BFG_CHECK(DecideS4msPreMatchSetupAction(/*enableCharPick=*/false, /*needRoomCharPick=*/false) ==
+			          S4msPreMatchSetupAction::ResolveRandomNow);
+			BFG_CHECK(DecideS4msPreMatchSetupAction(/*enableCharPick=*/true, /*needRoomCharPick=*/false) ==
+			          S4msPreMatchSetupAction::CanonicalizeBlindPick);
+			BFG_CHECK(DecideS4msPreMatchSetupAction(/*enableCharPick=*/true, /*needRoomCharPick=*/true) ==
+			          S4msPreMatchSetupAction::CanonicalizeBlindPick);
+			BFG_CHECK(DecideS4msPreMatchSetupAction(/*enableCharPick=*/false, /*needRoomCharPick=*/true) ==
+			          S4msPreMatchSetupAction::DeferRoomCharPick);
+
+			// 4P multi-Random color-clash safety: unresolved pre-locked Random slots (0/200) carry
+			// a 1-bit costume policy byte (0=Uniform, 1=RetailDefault70), NOT a concrete costume index.
+			// ResolveMatchSetupColorClashes MUST NEVER step a second Random slot's 1-bit preference!
+			MatchSetup multiRand{};
+			multiRand.players[0].active = true; multiRand.players[0].fighterId = 200u; multiRand.players[0].costumeId = 1u;
+			multiRand.players[1].active = true; multiRand.players[1].fighterId = 200u; multiRand.players[1].costumeId = 1u;
+			multiRand.players[2].active = true; multiRand.players[2].fighterId = 0u;   multiRand.players[2].costumeId = 0u;
+			multiRand.players[3].active = true; multiRand.players[3].fighterId = 0u;   multiRand.players[3].costumeId = 0u;
+			ResolveMatchSetupColorClashes(multiRand, smash4_online::default_fighter_costume_count);
+			BFG_CHECK(multiRand.players[0].fighterId == 200u && multiRand.players[0].costumeId == 1u);
+			BFG_CHECK(multiRand.players[1].fighterId == 200u && multiRand.players[1].costumeId == 1u);
+			BFG_CHECK(multiRand.players[2].fighterId == 0u   && multiRand.players[2].costumeId == 0u);
+			BFG_CHECK(multiRand.players[3].fighterId == 0u   && multiRand.players[3].costumeId == 0u);
+
+			// End-to-end 2P Room S4MS -> S4SK -> S4CP simulation:
+			// Host (slot 0) pre-locked Random (200u, RetailDefault70=1u); Guest (slot 1) had no coin
+			// so Guest's S4MS carried stale placeholder Mario (4u, 0u) with needRoomCharPick=true.
+			const std::string roomMatchId = "room-p1-1-prelocked-random";
+			const uint16_t roomSeq = 2u;
+			const uint8_t roomBestOf = 3u;
+			const bool hostNeedCp = ResolveRoomCharPickNegotiation(true, 2u, false, true, true);
+			const bool guestNeedCp = ResolveRoomCharPickNegotiation(true, 2u, true, false, true);
+			BFG_CHECK(hostNeedCp && guestNeedCp);
+			BFG_CHECK(ShouldPreLockRoomCharPick(hostNeedCp, false));
+			BFG_CHECK(!ShouldPreLockRoomCharPick(guestNeedCp, true));
+			BFG_CHECK(DecideS4msPreMatchSetupAction(false, hostNeedCp) == S4msPreMatchSetupAction::DeferRoomCharPick);
+			BFG_CHECK(DecideS4msPreMatchSetupAction(false, guestNeedCp) == S4msPreMatchSetupAction::DeferRoomCharPick);
+
+			auto makeDeferredS4msSetup = [&]() {
+				MatchSetup s{};
+				s.stageId = 1u;
+				s.matchSeed = 0x5152535455565758ULL;
+				s.players[0].active = true; s.players[0].fighterId = 200u; s.players[0].costumeId = 1u; // Host Random + RetailDefault70
+				s.players[1].active = true; s.players[1].fighterId = 4u;   s.players[1].costumeId = 0u; // Guest stale Mario placeholder
+				return s;
+			};
+			MatchSetup hostS4ms = makeDeferredS4msSetup();
+			MatchSetup guestS4ms = makeDeferredS4msSetup();
+			// Under DeferRoomCharPick, S4MS skips ResolveRandomFighters and runs ResolveMatchSetupColorClashes:
+			ResolveMatchSetupColorClashes(hostS4ms, smash4_online::default_fighter_costume_count);
+			ResolveMatchSetupColorClashes(guestS4ms, smash4_online::default_fighter_costume_count);
+			BFG_CHECK(hostS4ms.players[0].fighterId == 200u && hostS4ms.players[0].costumeId == 1u);
+			BFG_CHECK(guestS4ms.players[0].fighterId == 200u && guestS4ms.players[0].costumeId == 1u);
+			const std::array<uint8_t, 32> zeroManifest{};
+			const EffectiveHandicapPolicy noHc{};
+			const std::array<uint32_t, 3> noItems{ 0u, 0u, 0u };
+			const uint64_t hostSk = ComputeMatchSetupKeyPure(hostS4ms, 0x03u, zeroManifest, 1u, 10u, 0u, false, true, false, noHc, noItems);
+			const uint64_t guestSk = ComputeMatchSetupKeyPure(guestS4ms, 0x03u, zeroManifest, 1u, 10u, 0u, false, true, false, noHc, noItems);
+			BFG_CHECK(hostSk == guestSk);
+
+			// Probe what fighter Host's deck card #0 would roll against an unrelated placeholder (99),
+			// then have Guest deliberately pick THAT EXACT FIGHTER during S4CP!
+			std::string cpTag;
+			uint32_t cpCounter = 0u;
+			smash4_online::build_random_fighter_resolve_context(
+				roomMatchId, false, 0u, -1, 1u, true, roomSeq, cpTag, cpCounter, roomBestOf);
+			BFG_CHECK(cpCounter == 3u); // (roomSeq-1)*3 + 0
+			MatchSetup probeSetup = hostS4ms;
+			probeSetup.players[1].fighterId = 0xFFu;
+			ResolveRandomFightersPure(probeSetup, cpTag, cpCounter, true, nullptr);
+			const uint8_t hostCard0 = probeSetup.players[0].fighterId;
+			BFG_CHECK(hostCard0 >= 4u && hostCard0 <= 58u);
+
+			// S4CP completion: Host stayed pre-locked (200u, 1u); Guest locked hostCard0 (costume 3u).
+			hostS4ms.players[1].fighterId = hostCard0;
+			hostS4ms.players[1].costumeId = 3u;
+			guestS4ms.players[1].fighterId = hostCard0;
+			guestS4ms.players[1].costumeId = 3u;
+
+			uint8_t hostRpMask = 0u, hostRcMask = 0u;
+			uint8_t guestRpMask = 0u, guestRcMask = 0u;
+			MarkRandomPicksBeforeResolve(hostS4ms, &hostRpMask, &hostRcMask);
+			MarkRandomPicksBeforeResolve(guestS4ms, &guestRpMask, &guestRcMask);
+			BFG_CHECK(hostRpMask == 0x01u && guestRpMask == 0x01u);
+			BFG_CHECK(hostRcMask == 0x01u && guestRcMask == 0x01u);
+			BFG_CHECK(hostS4ms.players[0].isRandomPick && guestS4ms.players[0].isRandomPick);
+			BFG_CHECK(hostS4ms.players[0].randomCostumePref == 1u && guestS4ms.players[0].randomCostumePref == 1u);
+			BFG_CHECK(!hostS4ms.players[1].isRandomPick && !guestS4ms.players[1].isRandomPick);
+
+			ResolveRandomFightersPure(hostS4ms, cpTag, cpCounter, true, nullptr);
+			ResolveRandomFightersPure(guestS4ms, cpTag, cpCounter, true, nullptr);
+			ResolveMatchSetupColorClashes(hostS4ms, smash4_online::default_fighter_costume_count);
+			ResolveMatchSetupColorClashes(guestS4ms, smash4_online::default_fighter_costume_count);
+
+			// Anti-ditto MUST hold against Guest's real S4CP pick and both peers MUST agree bit-for-bit!
+			BFG_CHECK(hostS4ms.players[0].fighterId != hostCard0);
+			BFG_CHECK(hostS4ms.players[0].fighterId == guestS4ms.players[0].fighterId);
+			BFG_CHECK(hostS4ms.players[0].costumeId == guestS4ms.players[0].costumeId);
+			BFG_CHECK(hostS4ms.players[1].fighterId == hostCard0 && guestS4ms.players[1].fighterId == hostCard0);
+			const uint64_t postHostSk = ComputeMatchSetupKeyPure(hostS4ms, 0x03u, zeroManifest, 1u, 10u, 0u, false, true, false, noHc, noItems);
+			const uint64_t postGuestSk = ComputeMatchSetupKeyPure(guestS4ms, 0x03u, zeroManifest, 1u, 10u, 0u, false, true, false, noHc, noItems);
+			BFG_CHECK(postHostSk == postGuestSk);
+
+			// Both pre-locked Host (Random, RetailDefault70=1) and Guest (picks Random, Uniform=0 in S4CP):
+			MatchSetup dualRand = makeDeferredS4msSetup();
+			dualRand.players[1].fighterId = 0u;
+			dualRand.players[1].costumeId = 0u;
+			uint8_t dRp = 0u, dRc = 0u;
+			MarkRandomPicksBeforeResolve(dualRand, &dRp, &dRc);
+			BFG_CHECK(dRp == 0x03u && dRc == 0x01u);
+			ResolveRandomFightersPure(dualRand, cpTag, cpCounter, true, nullptr);
+			BFG_CHECK(dualRand.players[0].fighterId != dualRand.players[1].fighterId);
+			BFG_CHECK(dualRand.players[0].isRandomPick && dualRand.players[1].isRandomPick);
+			BFG_CHECK(dualRand.players[0].randomCostumePref == 1u && dualRand.players[1].randomCostumePref == 0u);
+		}
+
+		// 2. P1-2: RequestMatchLaunch mask hygiene + Offline/Online Salty Runback monotonic progression.
+		{
+			// (a) Stale masks from prior match MUST be cleared on explicit RequestMatchLaunch!
+			MatchSetup explicitSetup{};
+			explicitSetup.startNetSession = false;
+			explicitSetup.saltyRunback = true;
+			explicitSetup.players[0].active = true; explicitSetup.players[0].fighterId = 4u;  explicitSetup.players[0].costumeId = 2u;
+			explicitSetup.players[1].active = true; explicitSetup.players[1].fighterId = 12u; explicitSetup.players[1].costumeId = 5u;
+			uint8_t rpMask = 0x03u; // stale from previous match
+			uint8_t rcPrefMask = 0x01u;
+			BFG_CHECK(!PrepareRequestMatchLaunchRandomState(explicitSetup, rpMask, rcPrefMask));
+			BFG_CHECK(rpMask == 0u && rcPrefMask == 0u);
+			BFG_CHECK(!explicitSetup.players[0].isRandomPick && !explicitSetup.players[1].isRandomPick);
+			// RestoreRandomPicksForRematch with cleared mask=0 leaves explicit Mario & Pikachu untouched:
+			RestoreRandomPicksForRematch(explicitSetup, rpMask, rcPrefMask);
+			BFG_CHECK(explicitSetup.players[0].fighterId == 4u && explicitSetup.players[0].costumeId == 2u);
+			BFG_CHECK(explicitSetup.players[1].fighterId == 12u && explicitSetup.players[1].costumeId == 5u);
+
+			// (b) Already-resolved online setup (carried from S4MS/S4CP/SSS into RequestMatchLaunch):
+			//     MUST preserve isRandomPick / randomCostumePref into masks without re-rolling!
+			MatchSetup onlineResolved{};
+			onlineResolved.startNetSession = true;
+			onlineResolved.players[0].active = true;
+			onlineResolved.players[0].fighterId = 17u; // already resolved from Random
+			onlineResolved.players[0].costumeId = 3u;
+			onlineResolved.players[0].isRandomPick = true;
+			onlineResolved.players[0].randomCostumePref = 1u;
+			onlineResolved.players[1].active = true;
+			onlineResolved.players[1].fighterId = 4u;
+			onlineResolved.players[1].costumeId = 0u;
+			uint8_t onlineRp = 0u, onlineRc = 0u;
+			BFG_CHECK(!PrepareRequestMatchLaunchRandomState(onlineResolved, onlineRp, onlineRc));
+			BFG_CHECK(onlineRp == 0x01u && onlineRc == 0x01u);
+			BFG_CHECK(onlineResolved.players[0].fighterId == 17u && onlineResolved.players[0].costumeId == 3u);
+			BFG_CHECK(onlineResolved.players[0].isRandomPick && onlineResolved.players[0].randomCostumePref == 1u);
+
+			// (c) Offline RequestMatchLaunch with Random + 26 Salty Runbacks (27 total games,
+			//     activeGameNumber stuck at 0 simulating startNet == false):
+			//     MUST preserve Game 1's "launch-<seed>" session key, advance counter 0, 1, ..., 26
+			//     monotonically with ZERO fighter repeats (54 distinct fighters), ZERO dittos, and
+			//     preserved per-slot 1-bit costume policy!
+			MatchSetup offSetup{};
+			offSetup.startNetSession = false;
+			offSetup.saltyRunback = true;
+			offSetup.matchSeed = 0xCAFEBABE12345678ULL;
+			offSetup.players[0].active = true; offSetup.players[0].fighterId = 200u; offSetup.players[0].costumeId = 1u;
+			offSetup.players[1].active = true; offSetup.players[1].fighterId = 0u;   offSetup.players[1].costumeId = 0u;
+
+			const std::string launchSessionId = "launch-" + std::to_string(offSetup.matchSeed);
+			uint8_t offRpMask = 0u, offRcMask = 0u;
+			BFG_CHECK(PrepareRequestMatchLaunchRandomState(offSetup, offRpMask, offRcMask));
+			BFG_CHECK(offRpMask == 0x03u && offRcMask == 0x01u);
+			ResolveRandomFightersPure(offSetup, launchSessionId, 0u, true, nullptr);
+
+			std::array<bool, 256> seen{};
+			size_t distinctCount = 0u;
+			auto recordGame = [&](const MatchSetup& ms) {
+				BFG_CHECK(ms.players[0].fighterId >= 4u && ms.players[0].fighterId <= 58u);
+				BFG_CHECK(ms.players[1].fighterId >= 4u && ms.players[1].fighterId <= 58u);
+				BFG_CHECK(ms.players[0].fighterId != ms.players[1].fighterId);
+				BFG_CHECK(!seen[ms.players[0].fighterId]);
+				BFG_CHECK(!seen[ms.players[1].fighterId]);
+				seen[ms.players[0].fighterId] = true;
+				seen[ms.players[1].fighterId] = true;
+				distinctCount += 2u;
+			};
+			recordGame(offSetup);
+
+			for (uint32_t runback = 1u; runback <= 26u; ++runback)
+			{
+				offSetup.matchSeed += 0x9E3779B97F4A7C15ULL;
+				RestoreRandomPicksForRematch(offSetup, offRpMask, offRcMask);
+				BFG_CHECK(offSetup.players[0].fighterId == 200u && offSetup.players[0].costumeId == 1u);
+				BFG_CHECK(offSetup.players[1].fighterId == 200u && offSetup.players[1].costumeId == 0u);
+				std::string srTag;
+				uint32_t srCounter = 999u;
+				BuildSaltyRunbackRandomResolveContext(
+					/*startNetSession=*/false,
+					/*activeMatchId=*/"stale-online-match-id",
+					launchSessionId,
+					/*activeGameNumber=*/0u, // never increments when startNet == false!
+					runback,
+					/*inRoom=*/false,
+					/*roomMatchSeq=*/0u,
+					/*roomBestOf=*/1u,
+					srTag,
+					srCounter);
+				BFG_CHECK(srTag == launchSessionId);
+				BFG_CHECK(srCounter == runback);
+				ResolveRandomFightersPure(offSetup, srTag, srCounter, true, nullptr);
+				recordGame(offSetup);
+			}
+			BFG_CHECK(distinctCount == 54u);
+
+			// (d) Online Salty Runback routes through build_random_fighter_resolve_context
+			//     (never colliding with earlier Room set indices when roomMatchSeq > 1):
+			std::string ctxBo3G1, ctxBo3G2, ctxBo3G3;
+			uint32_t cntBo3G1 = 0u, cntBo3G2 = 0u, cntBo3G3 = 0u;
+			smash4_online::build_random_fighter_resolve_context(
+				"room-sr-bo3", false, 0u, -1, 1u, true, 2u, ctxBo3G1, cntBo3G1, 3u);
+			BuildSaltyRunbackRandomResolveContext(
+				true, "room-sr-bo3", "", /*activeGameNumber=*/1u, /*saltyRunbackCount=*/1u,
+				/*inRoom=*/true, /*roomMatchSeq=*/2u, /*roomBestOf=*/3u, ctxBo3G2, cntBo3G2);
+			BuildSaltyRunbackRandomResolveContext(
+				true, "room-sr-bo3", "", /*activeGameNumber=*/2u, /*saltyRunbackCount=*/2u,
+				/*inRoom=*/true, /*roomMatchSeq=*/2u, /*roomBestOf=*/3u, ctxBo3G3, cntBo3G3);
+			BFG_CHECK(ctxBo3G1 == "room-sr-bo3" && ctxBo3G2 == "room-sr-bo3" && ctxBo3G3 == "room-sr-bo3");
+			BFG_CHECK(cntBo3G1 == 3u && cntBo3G2 == 4u && cntBo3G3 == 5u);
+
+			std::string ctxBo5G2;
+			uint32_t cntBo5G2 = 0u;
+			BuildSaltyRunbackRandomResolveContext(
+				true, "room-sr-bo5", "", /*activeGameNumber=*/1u, /*saltyRunbackCount=*/1u,
+				/*inRoom=*/true, /*roomMatchSeq=*/2u, /*roomBestOf=*/5u, ctxBo5G2, cntBo5G2);
+			BFG_CHECK(ctxBo5G2 == "room-sr-bo5" && cntBo5G2 == 6u);
+
+			// Non-room online Salty Runback (with activeGameNumber=0 fallback to saltyRunbackCount):
+			std::string ctxNetG2, ctxNetG3;
+			uint32_t cntNetG2 = 0u, cntNetG3 = 0u;
+			BuildSaltyRunbackRandomResolveContext(
+				true, "net-sr-1v1", "", /*activeGameNumber=*/0u, /*saltyRunbackCount=*/1u,
+				/*inRoom=*/false, /*roomMatchSeq=*/0u, /*roomBestOf=*/1u, ctxNetG2, cntNetG2);
+			BuildSaltyRunbackRandomResolveContext(
+				true, "net-sr-1v1", "", /*activeGameNumber=*/0u, /*saltyRunbackCount=*/2u,
+				/*inRoom=*/false, /*roomMatchSeq=*/0u, /*roomBestOf=*/1u, ctxNetG3, cntNetG3);
+			BFG_CHECK(ctxNetG2 == "net-sr-1v1" && cntNetG2 == 1u);
+			BFG_CHECK(ctxNetG3 == "net-sr-1v1" && cntNetG3 == 2u);
+		}
+
+		// 3. P2-1: FindUiCharacterDbEntry non-noexcept & deterministic lexicographical suffix fallback.
+		{
+			BFG_CHECK(Smash4Theme::UiCharDbCodec::EndsWithAsciiCaseInsensitive(
+				"/mod/Param/UI/UI_Character_DB.bin", "/param/ui/ui_character_db.bin"));
+			BFG_CHECK(!Smash4Theme::UiCharDbCodec::EndsWithAsciiCaseInsensitive(
+				"/ui_character_db.bin", "/param/ui/ui_character_db.bin"));
+			BFG_CHECK(!Smash4Theme::UiCharDbCodec::EndsWithAsciiCaseInsensitive(
+				"", "/param/ui/ui_character_db.bin"));
+
+			std::unordered_map<std::string, Smash4Theme::UiCharDbCodec::Rf06Entry> mA;
+			Smash4Theme::UiCharDbCodec::Rf06Entry out{};
+			static_assert(!noexcept(Smash4Theme::UiCharDbCodec::FindUiCharacterDbEntry(mA, out)),
+			              "FindUiCharacterDbEntry must not be noexcept because map lookup allocates");
+			mA.rehash(8u);
+			mA["/z_mod/Param/UI/ui_character_db.bin"] = { 0x300u, 30u, 30u };
+			mA["/a_mod/param/ui/UI_Character_DB.bin"] = { 0x100u, 10u, 10u };
+			mA["/m_mod/param/ui/ui_character_db.bin"] = { 0x200u, 20u, 20u };
+			BFG_CHECK(Smash4Theme::UiCharDbCodec::FindUiCharacterDbEntry(mA, out));
+			BFG_CHECK(out.offset == 0x100u && out.csize == 10u);
+
+			std::unordered_map<std::string, Smash4Theme::UiCharDbCodec::Rf06Entry> mB;
+			mB.rehash(512u);
+			mB["/m_mod/param/ui/ui_character_db.bin"] = { 0x200u, 20u, 20u };
+			mB["/z_mod/Param/UI/ui_character_db.bin"] = { 0x300u, 30u, 30u };
+			mB["/a_mod/param/ui/UI_Character_DB.bin"] = { 0x100u, 10u, 10u };
+			BFG_CHECK(Smash4Theme::UiCharDbCodec::FindUiCharacterDbEntry(mB, out));
+			BFG_CHECK(out.offset == 0x100u && out.csize == 10u);
+
+			// Exact canonical path still takes precedence over any suffix match.
+			mB["/param/ui/ui_character_db.bin"] = { 0x400u, 40u, 40u };
+			BFG_CHECK(Smash4Theme::UiCharDbCodec::FindUiCharacterDbEntry(mB, out));
+			BFG_CHECK(out.offset == 0x400u && out.csize == 40u);
+		}
+
+		std::printf("  [PASS] Suite 85: 0.3.28 Retail Random Room CharPick Deferral, Salty Runback & UiCharDb Determinism\n");
+	}
 } // namespace
 
 int main()
@@ -21259,10 +21546,13 @@ int main()
 		std::printf("[83/84] TestV0328Game1FinalStagePickOrStrike...\n");
 		std::fflush(stdout);
 		TestV0328Game1FinalStagePickOrStrike();
-		std::printf("[84/84] TestV0328Bug363RandomFighterAndStageRng...\n");
+		std::printf("[84/85] TestV0328Bug363RandomFighterAndStageRng...\n");
 		std::fflush(stdout);
 		TestV0328Bug363RandomFighterAndStageRng();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 84 SUITES PASSED\n");
+		std::printf("[85/85] TestV0328RetailRandomLifecycleAndRoomCharPickParity...\n");
+		std::fflush(stdout);
+		TestV0328RetailRandomLifecycleAndRoomCharPickParity();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 85 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

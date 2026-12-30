@@ -908,6 +908,8 @@ namespace Smash4Online::Detail
 	extern uint32_t g_pairedRematchCount;
 	extern uint8_t g_randomPickMask;
 	extern uint8_t g_randomCostumePrefMask;
+	extern std::string g_offlineLaunchRandomSessionId;
+	extern uint32_t g_saltyRunbackCount;
 	extern uint8_t g_pairedLastStageId;
 	extern std::string g_pairedOpponentName;
 	extern std::chrono::steady_clock::time_point g_pairedLastPeerRxAt;
