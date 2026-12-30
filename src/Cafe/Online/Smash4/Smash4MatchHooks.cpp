@@ -1354,9 +1354,10 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookStageManagerOnLoadComplete(PoyoBridge::GuestHookContext&, void*) noexcept
 	{
-		// Deterministic MasterPrng reseed + BattleInfo+0x18DC canonicalization right before
-		// StageManager::onLoadComplete dispatches Stage::loadComplete (e.g. Village2/XVillage
-		// ToD/group/hour/min and Villager initialization on Town & City and Smashville).
+		// Deterministic MasterPrng reseed + BattleInfo StageSyncData canonicalization right before
+		// StageManager::onLoadComplete dispatches Stage::loadComplete (Village2/XVillage ToD,
+		// Wii Fit Studio 7-activity shuffle bag +0x18E4..+0x18EB, XStadium leader +0x18D8..+0x18DA).
+		// Preserves +0x1904..+0x190F (StgMarioMaker already canonically rolled by 0x03010DC4).
 		const State st = g_state.load(std::memory_order_acquire);
 		const bool isResim = Rollback::IsResimulating();
 		if (st == State::LaunchingMatch && !isResim)
@@ -1370,7 +1371,46 @@ namespace Smash4Online::Detail
 				Rollback::EnsureWritable(dst, kBattleInfoToDStateBytes);
 				CanonicalizeBattleInfoToDBuffer(dst);
 			}
+			const bool applyV0330 = ShouldApplyV0330PreFrame0HardeningNow();
+			if (ShouldCanonicalizeBattleInfoToDOnStageLoad(st, applyV0330, isResim))
+			{
+				if (IsGuestWritable(kVaBattleInfoXStadiumLeader, kBattleInfoXStadiumLeaderBytes))
+				{
+					uint8_t* dst = memory_getPointerFromVirtualOffset(kVaBattleInfoXStadiumLeader);
+					Rollback::EnsureWritable(dst, kBattleInfoXStadiumLeaderBytes);
+					CanonicalizeBattleInfoXStadiumLeaderBuffer(dst);
+				}
+				if (IsGuestWritable(kVaBattleInfoStageSyncMid, kBattleInfoStageSyncMidBytes))
+				{
+					uint8_t* dst = memory_getPointerFromVirtualOffset(kVaBattleInfoStageSyncMid);
+					Rollback::EnsureWritable(dst, kBattleInfoStageSyncMidBytes);
+					CanonicalizeBattleInfoStageSyncMidBuffer(dst);
+				}
+			}
 			Smash4Online::ReseedMatchPrngNow();
+		}
+		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
+	PoyoBridge::GuestHookAction HookMarioMakerRollThemeAndSeed(PoyoBridge::GuestHookContext&, void*) noexcept
+	{
+		// Deterministic StgMarioMaker (stage_id=52, kind=0x76) theme & 32-bit terrain seed setup
+		// at 0x03010DC4 (called from StageSetup 0x03014700 -> 0x030110D0 during LaunchMelee, BEFORE
+		// StageLoader 0x03161AD4 and StgMarioMaker::onLoadComplete 0x02482310 consume BattleInfo+0x1904..0x190F).
+		// Wipes persistent local theme history and seeds MasterPrng with a dedicated match-seed salt
+		// so retail 0x03010DC4 -> 0x02A7BF70 produces identical themes and terrain across all peers & replays.
+		if (g_state.load(std::memory_order_acquire) == State::LaunchingMatch &&
+		    !Rollback::IsResimulating() &&
+		    ShouldApplyV0330PreFrame0HardeningNow())
+		{
+			LogPreFrame0PrngDiagnostic("MarioMakerStageSetup");
+			if (IsGuestWritable(kVaBattleInfoMarioMakerState, kBattleInfoMarioMakerStateBytes))
+			{
+				uint8_t* dst = memory_getPointerFromVirtualOffset(kVaBattleInfoMarioMakerState);
+				Rollback::EnsureWritable(dst, kBattleInfoMarioMakerStateBytes);
+				CanonicalizeBattleInfoMarioMakerBuffer(dst);
+			}
+			Smash4Online::ReseedMatchPrngWithSalt(kSaltMarioMakerStageSetup);
 		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
@@ -3025,6 +3065,25 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
+	PoyoBridge::GuestHookAction HookItemManagerCanDropReward(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+	{
+		// Online SaveData firewall for ItemManager::CanDropReward (0x03055D10):
+		// Retail suppresses CD / Custom Bag / Trophy reward drops only when ItemManager+0x94 == 2 or 4
+		// (Nintendo Online/Tourney). Because online matches run in Offline VS Mode (+0x94 == 1),
+		// unguarded callers query local SaveData [0x102FDCFC] and desync whenever peers differ in
+		// unlocked CDs/trophies. Must return 0 identically on both live and rollback resim frames.
+		const State st = g_state.load(std::memory_order_acquire);
+		if (st == State::LaunchingMatch || st == State::InMatchRollback)
+		{
+			if (ShouldSuppressRewardItemDropsInMatch(st, ShouldApplyV0330PreFrame0HardeningNow()))
+			{
+				ctx.gpr[3] = 0u;
+				return PoyoBridge::GuestHookAction::Return;
+			}
+		}
+		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
 	PoyoBridge::GuestHookAction HookPracticeUpdateMatchState(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		// Prevent PracticeScene's native NEX matchmaking state machine from interfering while queuing online,
@@ -3158,6 +3217,10 @@ namespace Smash4Online
 			PoyoBridge::RegisterGuestHook(kVaBattleLoaderState7, &HookBattleLoaderState7, nullptr, false);
 		if (PoyoBridge::VerifyGuestSig4(kVaBattleLoaderState7PreStageInit, kSig4BattleLoaderState7PreStageInit))
 			PoyoBridge::RegisterGuestHook(kVaBattleLoaderState7PreStageInit, &HookBattleLoaderState7PreStageInit, nullptr, false);
+		if (PoyoBridge::VerifyGuestSig4(kVaMarioMakerRollThemeAndSeed, kSig4MarioMakerRollThemeAndSeed))
+			PoyoBridge::RegisterGuestHook(kVaMarioMakerRollThemeAndSeed, &HookMarioMakerRollThemeAndSeed, nullptr, false);
+		if (PoyoBridge::VerifyGuestSig4(kVaItemManagerCanDropReward, kSig4ItemManagerCanDropReward))
+			PoyoBridge::RegisterGuestHook(kVaItemManagerCanDropReward, &HookItemManagerCanDropReward, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(kVaStageManagerInitPostLoad, { 0x7C0802A6u, 0x9421FFE0u, 0xDBE10010u, 0x13FFFCA0u }))
 			PoyoBridge::RegisterGuestHook(kVaStageManagerInitPostLoad, &HookStageManagerInitPostLoad, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(kVaStageManagerUpdateMainStage, { 0x9421FFA8u, 0x93810008u, 0x7C0802A6u, 0xDBA10028u }))

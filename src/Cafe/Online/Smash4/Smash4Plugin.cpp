@@ -284,7 +284,7 @@ namespace Smash4Online
 				cfg.pauseNormal = GetBoolArg(args, "pause_normal", cfg.pauseNormal);
 				cfg.scoreDisplay = GetBoolArg(args, "score_display", cfg.scoreDisplay);
 				cfg.damageGauge = GetBoolArg(args, "damage_gauge", cfg.damageGauge);
-				cfg.itemFrequency = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(args, "item_frequency", static_cast<double>(cfg.itemFrequency))), 0, 5));
+				cfg.itemFrequency = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(args, "item_frequency", static_cast<double>(cfg.itemFrequency))), 0, 3));
 				cfg.hazards = GetBoolArg(args, "hazards", cfg.hazards);
 				cfg.stockControl = GetBoolArg(args, "stock_control", cfg.stockControl);
 				cfg.bestOf = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(args, "best_of", static_cast<double>(cfg.bestOf))), 1, 7));

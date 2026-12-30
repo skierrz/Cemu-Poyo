@@ -168,7 +168,7 @@ namespace Smash4Online::Detail
 				g_roomRules.damageRatio = room.rules.damageRatio;
 				g_roomRules.teamAttack = room.rules.teamAttack;
 				g_roomRules.pauseNormal = room.rules.pauseNormal;
-				g_roomRules.itemFrequency = room.rules.itemFrequency;
+				g_roomRules.itemFrequency = ClampRetailItemFrequency(room.rules.itemFrequency);
 				g_roomRules.itemSwitchMask = room.rules.itemSwitchMask;
 				g_roomRules.hazards = room.rules.hazards;
 				g_roomRules.scoreDisplay = room.rules.scoreDisplay;
@@ -285,7 +285,7 @@ namespace Smash4Online::Detail
 		wr.damageRatio = cfg.damageRatio;
 		wr.teamAttack = cfg.teamAttack;
 		wr.pauseNormal = cfg.pauseNormal;
-		wr.itemFrequency = cfg.itemFrequency;
+		wr.itemFrequency = ClampRetailItemFrequency(cfg.itemFrequency);
 		wr.itemSwitchMask = cfg.itemSwitchMask;
 		wr.hazards = cfg.hazards;
 		wr.scoreDisplay = cfg.scoreDisplay;
@@ -1012,8 +1012,8 @@ namespace Smash4Online
 		}
 		else if (tab == 4) // ITEMS tab
 		{
-			if (row == 0) // Item Frequency: 0..5
-				cfg.itemFrequency = static_cast<uint8_t>((static_cast<int>(cfg.itemFrequency) + delta + 6) % 6);
+			if (row == 0) // Item Frequency: 0..3 (Off, Low, Medium, High)
+				cfg.itemFrequency = static_cast<uint8_t>((static_cast<int>(ClampRetailItemFrequency(cfg.itemFrequency)) + delta + 4) % 4);
 			else if (row == 1) // Hazards
 				cfg.hazards = !cfg.hazards;
 		}

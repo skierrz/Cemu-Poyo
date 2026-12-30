@@ -1965,7 +1965,7 @@ namespace Smash4Online
 		bool pauseNormal = false;  // false=Hold/Off, true=Normal
 		bool scoreDisplay = false;
 		bool damageGauge = true;
-		uint8_t itemFrequency = 0; // 0=Off, 1=VeryLow, 2=Low, 3=Medium, 4=High, 5=VeryHigh
+		uint8_t itemFrequency = 0; // 0=Off, 1=Low, 2=Medium, 3=High (retail Smash 4 scale)
 		bool hazards = false;
 		bool stockControl = false;
 		bool handicap = false;
@@ -10550,15 +10550,27 @@ namespace Smash4Online
 		       prevSig != nextSig;
 	}
 
-	// Preserve exact itemFrequency (1..5: VeryLow..VeryHigh) across S4RR syncs when items_enabled
-	// already matches the live enabled/disabled state, avoiding signature/S4SK drift vs S4RM.
+	// Retail Smash 4 item frequency scale (RuleViewItemSwitchScene::change_freq 0x021F2878:
+	// cmplwi r30, 4 -> strictly 0=Off, 1=Low, 2=Medium, 3=High).
+	inline constexpr uint8_t kRetailMaxItemFrequency = 3u;
+	inline constexpr uint8_t kRetailDefaultEnabledItemFrequency = 2u; // Medium
+
+	inline constexpr uint8_t ClampRetailItemFrequency(uint8_t freq) noexcept
+	{
+		return (freq <= kRetailMaxItemFrequency) ? freq : kRetailMaxItemFrequency;
+	}
+
+	// Preserve exact retail itemFrequency (1..3: Low..High) across legacy S4RR syncs when
+	// items_enabled already matches the live enabled/disabled state, avoiding S4SK/appState drift.
 	inline constexpr uint8_t NormalizeRoomS4rrItemFrequency(
 		uint8_t currentItemFrequency,
 		bool wireItemsEnabled) noexcept
 	{
 		if (!wireItemsEnabled)
 			return 0u;
-		return (currentItemFrequency > 0u && currentItemFrequency <= 5u) ? currentItemFrequency : 3u;
+		return (currentItemFrequency >= 1u && currentItemFrequency <= kRetailMaxItemFrequency)
+			? currentItemFrequency
+			: kRetailDefaultEnabledItemFrequency;
 	}
 
 	// Normalize S4RR wire bestOf (1 -> 0 for Free Play, 3/5/7 preserved) to match RoomSetBestOf.
@@ -10727,6 +10739,7 @@ namespace Smash4Online
 	inline constexpr uint64_t kSaltBattleLoaderState5 = 0x424C535430303035ULL;
 	inline constexpr uint64_t kSaltBattleLoaderState7 = 0x424C535430303037ULL;
 	inline constexpr uint64_t kSaltStageInitVt74 = 0x535447494E493734ULL;
+	inline constexpr uint64_t kSaltMarioMakerStageSetup = 0x4D4D4B5253544731ULL;
 	inline constexpr uint32_t kMinReplaySimVersionForV0326PreFrame0Prng = 3u;
 	inline constexpr uint32_t kMinReplaySimVersionForV0330PreFrame0Prng = 4u;
 	inline constexpr uint32_t kMinReplayFormatVersionForV0322PreFrame0Pins = 3u;
@@ -10854,6 +10867,56 @@ namespace Smash4Online
 			return false;
 		std::memset(dst8Bytes, 0, 8u);
 		return true;
+	}
+
+	// Retail BattleInfo + 0x18D8..0x18DA (0x02FFDF58): XStadium leader sentinel {0xFF, 0xFF, 0xFF}.
+	inline bool CanonicalizeBattleInfoXStadiumLeaderBuffer(uint8_t* dst3Bytes) noexcept
+	{
+		if (!dst3Bytes)
+			return false;
+		dst3Bytes[0] = 0xFFu;
+		dst3Bytes[1] = 0xFFu;
+		dst3Bytes[2] = 0xFFu;
+		return true;
+	}
+
+	// Retail BattleInfo + 0x18E4..0x1903 (0x02FFDF98..0x02FFDFD4):
+	//   +0x00..+0x07: Wii Fit Studio 7-activity shuffle bag {0xFF, 0, 1, 2, 3, 4, 5, 6}
+	//                 (prevents 0 vs 200 MasterPrng::Slot0 draw skew in 0x02CDE260 across peers)
+	//   +0x08..+0x1F: StageEdit (2B) + reserved padding (22B) zeroed.
+	inline bool CanonicalizeBattleInfoStageSyncMidBuffer(uint8_t* dst32Bytes) noexcept
+	{
+		if (!dst32Bytes)
+			return false;
+		std::memset(dst32Bytes, 0, 32u);
+		dst32Bytes[0] = 0xFFu;
+		for (uint8_t i = 0u; i < 7u; ++i)
+			dst32Bytes[1u + i] = i;
+		return true;
+	}
+
+	// Retail BattleInfo + 0x1904..0x190F (0x02FFDFD8..0x02FFDFF8):
+	//   12 bytes of StgMarioMaker theme group, prior-match theme history, and 32-bit terrain seed.
+	//   Cleared right before 0x03010DC4 (MarioMaker::RollThemeAndSeed) + salted MasterPrng reseed
+	//   so all peers and replays roll identical themes and procedural layouts before StageLoader.
+	inline bool CanonicalizeBattleInfoMarioMakerBuffer(uint8_t* dst12Bytes) noexcept
+	{
+		if (!dst12Bytes)
+			return false;
+		std::memset(dst12Bytes, 0, 12u);
+		return true;
+	}
+
+	// Online SaveData firewall for ItemManager::CanDropReward (0x03055D10):
+	// Suppresses CD / Custom Bag / Trophy reward drops (which query local SaveData [0x102FDCFC])
+	// across both live simulation and rollback resimulation frames during online, live spectate,
+	// and sim_version >= 4 replay matches, leaving offline matches and v2/v3 replays untouched.
+	inline constexpr bool ShouldSuppressRewardItemDropsInMatch(
+		State state,
+		bool applyV0330) noexcept
+	{
+		return applyV0330 &&
+		       (state == State::LaunchingMatch || state == State::InMatchRollback);
 	}
 
 	inline constexpr uint64_t SelectPreFrame0StageTickReseedSalt(

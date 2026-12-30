@@ -2464,4 +2464,45 @@ namespace ForGloryOnline
 		}
 		return 0u; // kMenuIdle
 	}
+
+	// Retail Smash 4 item frequency scale (RuleViewItemSwitchScene::change_freq 0x021F2878:
+	// strictly 0=Off, 1=Low, 2=Medium, 3=High).
+	inline constexpr uint8_t ClampRetailItemFrequency(uint8_t freq) noexcept
+	{
+		return (freq <= 3u) ? freq : 3u;
+	}
+
+	inline constexpr uint8_t NormalizeRoomS4rrItemFrequency(uint8_t currentItemFrequency,
+	                                                        bool wireItemsEnabled) noexcept
+	{
+		if (!wireItemsEnabled)
+			return 0u;
+		return (currentItemFrequency >= 1u && currentItemFrequency <= 3u) ? currentItemFrequency : 2u;
+	}
+
+	// Resolves authoritative room itemFrequency & 96-bit itemSwitchMask from inbound S4RX
+	// (lossless item_frequency + item_switch_mask) or legacy 24B S4RR (boolean items_enabled).
+	inline constexpr void ResolveS4rxOrS4rrRoomItemSettings(
+		bool decodedS4rx,
+		uint8_t s4rxItemFrequency,
+		const std::array<uint32_t, 3>& s4rxItemSwitchMask,
+		bool s4rrItemsEnabled,
+		uint8_t currentItemFrequency,
+		const std::array<uint32_t, 3>& currentItemSwitchMask,
+		uint8_t& outItemFrequency,
+		std::array<uint32_t, 3>& outItemSwitchMask) noexcept
+	{
+		if (decodedS4rx)
+		{
+			outItemFrequency = ClampRetailItemFrequency(s4rxItemFrequency);
+			outItemSwitchMask = (outItemFrequency > 0u)
+				? s4rxItemSwitchMask
+				: std::array<uint32_t, 3>{ 0u, 0u, 0u };
+			return;
+		}
+		outItemFrequency = NormalizeRoomS4rrItemFrequency(currentItemFrequency, s4rrItemsEnabled);
+		outItemSwitchMask = (outItemFrequency > 0u)
+			? currentItemSwitchMask
+			: std::array<uint32_t, 3>{ 0u, 0u, 0u };
+	}
 } // namespace ForGloryOnline

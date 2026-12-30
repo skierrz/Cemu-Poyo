@@ -6,6 +6,7 @@
 
 #include "Cafe/HW/Latte/Core/LatteCacheInvalidatePolicy.h"
 #include "Cafe/Online/ForGlory/DesyncReportWriter.h"
+#include "Cafe/Online/ForGlory/ForGloryOnline.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Online/ForGlory/TerminateDiagnostics.h"
 #include "Cafe/Online/Smash4/Smash4Addresses.h"
@@ -2588,13 +2589,15 @@ namespace
 			CHECK(!ShouldFireGuestRulesChangedToast(false, true, 25u, true, true, sigHostEdit, sigHostEdit),
 				"Step 5: Game 2 -> Game 3 return with unchanged rules fires 0 toasts");
 
-			// S4RR itemFrequency & bestOf normalization (zero signature oscillation)
+			// S4RR itemFrequency & bestOf normalization (retail Smash 4 0..3: Off, Low, Medium, High)
 			CHECK(NormalizeRoomS4rrItemFrequency(0u, false) == 0u, "Items off stays 0");
 			CHECK(NormalizeRoomS4rrItemFrequency(2u, false) == 0u, "Items disabled transitions to 0");
-			CHECK(NormalizeRoomS4rrItemFrequency(0u, true) == 3u, "Items enabled from off defaults to Medium (3)");
-			CHECK(NormalizeRoomS4rrItemFrequency(1u, true) == 1u, "Items Very Low (1) preserved across S4RR");
-			CHECK(NormalizeRoomS4rrItemFrequency(2u, true) == 2u, "Items Low (2) preserved across S4RR");
-			CHECK(NormalizeRoomS4rrItemFrequency(4u, true) == 4u, "Items High (4) preserved across S4RR");
+			CHECK(NormalizeRoomS4rrItemFrequency(0u, true) == 2u, "Items enabled from off defaults to Medium (2)");
+			CHECK(NormalizeRoomS4rrItemFrequency(1u, true) == 1u, "Items Low (1) preserved across S4RR");
+			CHECK(NormalizeRoomS4rrItemFrequency(2u, true) == 2u, "Items Medium (2) preserved across S4RR");
+			CHECK(NormalizeRoomS4rrItemFrequency(3u, true) == 3u, "Items High (3) preserved across S4RR");
+			CHECK(NormalizeRoomS4rrItemFrequency(4u, true) == 2u, "Out-of-range itemFrequency (4) normalizes to Medium (2)");
+			CHECK(NormalizeRoomS4rrItemFrequency(5u, true) == 2u, "Out-of-range itemFrequency (5) normalizes to Medium (2)");
 			CHECK(NormalizeRoomS4rrBestOf(0u) == 0u && NormalizeRoomS4rrBestOf(1u) == 0u,
 				"S4RR bestOf 0 and 1 normalize identically to 0 (Free Play)");
 			CHECK(NormalizeRoomS4rrBestOf(3u) == 3u && NormalizeRoomS4rrBestOf(5u) == 5u && NormalizeRoomS4rrBestOf(7u) == 7u,
@@ -5113,6 +5116,141 @@ namespace
 			CHECK(json.find("\"stageInitVt74\":") != std::string::npos, "stageInitVt74 phase serialized");
 		}
 	}
+
+	void TestSuite34_StageSyncMarioMakerAndItemsDeterminism()
+	{
+		std::printf("[Suite 34] StageSyncData (StgMarioMaker/WiiFit/XStadium), ItemManager::CanDropReward, and retail 0..3 itemFrequency\n");
+
+		// 1. Verified USA v304 VAs, sig4s, and BattleInfo + 0x18D8..0x190F addresses
+		CHECK(Smash4Online::Addresses::kVaMarioMakerRollThemeAndSeed == 0x03010DC4u, "MarioMaker::RollThemeAndSeed VA");
+		CHECK(Smash4Online::Addresses::kVaItemManagerCanDropReward == 0x03055D10u, "ItemManager::CanDropReward VA");
+		CHECK(Smash4Online::Addresses::kVaBattleInfoXStadiumLeader == 0x10472844u, "BattleInfo+0x18D8 XStadium VA");
+		CHECK(Smash4Online::Addresses::kVaBattleInfoToDState == 0x10472848u, "BattleInfo+0x18DC AC ToD VA");
+		CHECK(Smash4Online::Addresses::kVaBattleInfoStageSyncMid == 0x10472850u, "BattleInfo+0x18E4 StageSyncMid VA");
+		CHECK(Smash4Online::Addresses::kVaBattleInfoMarioMakerState == 0x10472870u, "BattleInfo+0x1904 MarioMaker VA");
+		CHECK(Smash4Online::Addresses::kSig4MarioMakerRollThemeAndSeed[0] == 0x7C0802A6u &&
+		      Smash4Online::Addresses::kSig4MarioMakerRollThemeAndSeed[1] == 0x9421FFF0u &&
+		      Smash4Online::Addresses::kSig4MarioMakerRollThemeAndSeed[2] == 0xBFC10008u &&
+		      Smash4Online::Addresses::kSig4MarioMakerRollThemeAndSeed[3] == 0x90010014u,
+		      "MarioMaker::RollThemeAndSeed USA v304 sig4");
+		CHECK(Smash4Online::Addresses::kSig4ItemManagerCanDropReward[0] == 0x80030094u &&
+		      Smash4Online::Addresses::kSig4ItemManagerCanDropReward[1] == 0x28000002u &&
+		      Smash4Online::Addresses::kSig4ItemManagerCanDropReward[2] == 0x4182000Cu &&
+		      Smash4Online::Addresses::kSig4ItemManagerCanDropReward[3] == 0x28000004u,
+		      "ItemManager::CanDropReward USA v304 sig4");
+
+		// 2. All 7 pre-Frame-0 salted PRNG seeds pairwise distinct & non-zero
+		{
+			const uint64_t seed = 0xDEADBEEFCAFEBABEULL;
+			const std::array<uint64_t, 7> salts = {
+				Smash4Online::kSaltAcLoadComplete,
+				Smash4Online::kSaltAcTick1,
+				Smash4Online::kSaltAcTick3,
+				Smash4Online::kSaltBattleLoaderState5,
+				Smash4Online::kSaltBattleLoaderState7,
+				Smash4Online::kSaltStageInitVt74,
+				Smash4Online::kSaltMarioMakerStageSetup,
+			};
+			std::array<uint64_t, 7> derived{};
+			for (size_t i = 0u; i < salts.size(); ++i)
+			{
+				derived[i] = Smash4Online::ComputeSaltedPreFrame0PrngSeed(seed, salts[i]);
+				CHECK(derived[i] != 0ull && derived[i] != seed, "salted seed non-zero and distinct from base");
+				CHECK(Smash4Online::ComputeSaltedPreFrame0PrngSeed(salts[i], salts[i]) != 0ull,
+					"adversarial matchSeed == salt remains non-zero");
+			}
+			for (size_t i = 0u; i < salts.size(); ++i)
+			{
+				for (size_t j = i + 1u; j < salts.size(); ++j)
+				{
+					CHECK(derived[i] != derived[j], "all 7 pre-Frame-0 salted seeds pairwise distinct");
+				}
+			}
+		}
+
+		// 3. StageSyncData canonicalization helpers (XStadium 3B, WiiFit+StageEdit+pad 32B, MarioMaker 12B)
+		{
+			CHECK(!Smash4Online::CanonicalizeBattleInfoXStadiumLeaderBuffer(nullptr), "null XStadium rejected");
+			CHECK(!Smash4Online::CanonicalizeBattleInfoStageSyncMidBuffer(nullptr), "null StageSyncMid rejected");
+			CHECK(!Smash4Online::CanonicalizeBattleInfoMarioMakerBuffer(nullptr), "null MarioMaker rejected");
+
+			std::array<uint8_t, 3> xs{ 0x01u, 0x02u, 0x03u };
+			CHECK(Smash4Online::CanonicalizeBattleInfoXStadiumLeaderBuffer(xs.data()), "XStadium canonicalized");
+			CHECK(xs[0] == 0xFFu && xs[1] == 0xFFu && xs[2] == 0xFFu, "XStadium reset to retail {0xFF,0xFF,0xFF}");
+
+			std::array<uint8_t, 32> mid{};
+			mid.fill(0xCCu);
+			mid[0] = 2u; // dirty prior Wii Fit Studio shuffle index
+			CHECK(Smash4Online::CanonicalizeBattleInfoStageSyncMidBuffer(mid.data()), "StageSyncMid canonicalized");
+			CHECK(mid[0] == 0xFFu, "Wii Fit Studio bag index reset to 0xFF");
+			for (uint8_t i = 0u; i < 7u; ++i)
+				CHECK(mid[1u + i] == i, "Wii Fit Studio 7-activity bag reset to 0..6");
+			for (size_t i = 8u; i < 32u; ++i)
+				CHECK(mid[i] == 0u, "StageEdit + reserved StageSyncMid bytes zeroed");
+
+			std::array<uint8_t, 12> mm{};
+			mm.fill(0x77u);
+			CHECK(Smash4Online::CanonicalizeBattleInfoMarioMakerBuffer(mm.data()), "MarioMaker state canonicalized");
+			for (uint8_t b : mm)
+				CHECK(b == 0u, "MarioMaker theme history and terrain seed zeroed prior to 0x03010DC4");
+		}
+
+		// 4. ItemManager::CanDropReward (0x03055D10) online SaveData firewall predicate
+		{
+			CHECK(Smash4Online::ShouldSuppressRewardItemDropsInMatch(Smash4Online::State::LaunchingMatch, true),
+				"Reward drops suppressed during LaunchingMatch when v0.3.30 active");
+			CHECK(Smash4Online::ShouldSuppressRewardItemDropsInMatch(Smash4Online::State::InMatchRollback, true),
+				"Reward drops suppressed during InMatchRollback when v0.3.30 active");
+			CHECK(!Smash4Online::ShouldSuppressRewardItemDropsInMatch(Smash4Online::State::LocalCssIdle, true),
+				"Reward drops untouched on CSS");
+			CHECK(!Smash4Online::ShouldSuppressRewardItemDropsInMatch(Smash4Online::State::InMatchRollback, false),
+				"Reward drops untouched when v0.3.30 disabled (offline or v2/v3 replay)");
+		}
+
+		// 5. Retail itemFrequency (0..3) & S4RX lossless item_frequency/item_switch_mask resolution
+		{
+			for (uint32_t v = 0u; v <= 255u; ++v)
+			{
+				const uint8_t b = static_cast<uint8_t>(v);
+				const uint8_t c1 = Smash4Online::ClampRetailItemFrequency(b);
+				const uint8_t c2 = ForGloryOnline::ClampRetailItemFrequency(b);
+				CHECK(c1 == c2 && c1 <= 3u, "Smash4Online and ForGloryOnline ClampRetailItemFrequency match on 0..3");
+			}
+			const std::array<uint32_t, 3> customMask{ 0x00000001u, 0x00000000u, 0x80000000u }; // Smash Ball subset
+			const std::array<uint32_t, 3> staleMask{ 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+			uint8_t outFreq = 0u;
+			std::array<uint32_t, 3> outMask{};
+
+			// S4RX Low (1) + custom mask MUST NOT be clobbered to High (3) or stale all-ON mask!
+			ForGloryOnline::ResolveS4rxOrS4rrRoomItemSettings(
+				/*decodedS4rx=*/true, /*s4rxItemFreq=*/1u, customMask,
+				/*s4rrItemsEnabled=*/true, /*currentFreq=*/0u, staleMask,
+				outFreq, outMask);
+			CHECK(outFreq == 1u && outMask == customMask, "S4RX preserves Low (1) and exact 96-bit itemSwitchMask");
+
+			// S4RX hostile out-of-range frequency (5) clamps to retail High (3)
+			ForGloryOnline::ResolveS4rxOrS4rrRoomItemSettings(
+				true, 5u, customMask, true, 0u, staleMask, outFreq, outMask);
+			CHECK(outFreq == 3u && outMask == customMask, "S4RX clamps hostile frequency 5 to retail High (3)");
+
+			// S4RX Off (0) zeroes itemSwitchMask
+			ForGloryOnline::ResolveS4rxOrS4rrRoomItemSettings(
+				true, 0u, customMask, false, 2u, customMask, outFreq, outMask);
+			CHECK(outFreq == 0u && outMask[0] == 0u && outMask[1] == 0u && outMask[2] == 0u,
+				"S4RX Off (0) clears itemSwitchMask");
+
+			// Legacy S4RR items_enabled=true from Off (0) defaults to Medium (2), preserves 1..3
+			ForGloryOnline::ResolveS4rxOrS4rrRoomItemSettings(
+				false, 0u, customMask, true, 0u, staleMask, outFreq, outMask);
+			CHECK(outFreq == 2u && outMask == staleMask, "Legacy S4RR items_enabled defaults to Medium (2)");
+			ForGloryOnline::ResolveS4rxOrS4rrRoomItemSettings(
+				false, 0u, customMask, true, 1u, customMask, outFreq, outMask);
+			CHECK(outFreq == 1u && outMask == customMask, "Legacy S4RR preserves live Low (1)");
+			ForGloryOnline::ResolveS4rxOrS4rrRoomItemSettings(
+				false, 0u, customMask, true, 5u, customMask, outFreq, outMask);
+			CHECK(outFreq == 2u && outMask == customMask, "Legacy S4RR normalizes phantom 5 to Medium (2)");
+		}
+	}
 } // namespace
 
 int main()
@@ -5150,12 +5288,13 @@ int main()
 	TestSuite31_Bug346TrainingCssLauncherIpcAndCurtain();
 	TestSuite32_Bug350RankedBo3PassthroughAndCounterpickParity();
 	TestSuite33_BattleLoaderPreStageInitPrngSealing();
+	TestSuite34_StageSyncMarioMakerAndItemsDeterminism();
 
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "zerobleed_and_4xm_regression_test FAILED (%d failures)\n", g_failures);
 		return 1;
 	}
-	std::printf("zerobleed_and_4xm_regression_test PASSED (33/33 suites)\n");
+	std::printf("zerobleed_and_4xm_regression_test PASSED (34/34 suites)\n");
 	return 0;
 }

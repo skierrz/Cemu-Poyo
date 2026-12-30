@@ -135,7 +135,7 @@ namespace Smash4Online::Detail
 		uint8_t timeMinutes;     // 0..99
 		uint8_t damageRatio;     // 5..20 (x10)
 		uint8_t style;           // 0=Time, 1=Stock, 2=Coin
-		uint8_t itemFrequency;   // 0..4
+		uint8_t itemFrequency;   // 0..3 (Off, Low, Medium, High)
 		uint8_t flags;           // bit0=teamAttack, bit1=pauseNormal, bit2=scoreDisplay, bit3=damageGauge, bit4=dsr, bit5=alternateStages
 		uint8_t stageChoice;     // 0=LoserPicks, 1=LoserPicksList, 2=StageStrike, 3=RandomLegal, 4=AnyonePicks
 		uint8_t bestOf;          // 0=FreePlay, 3=Bo3, 5=Bo5, 7=Bo7
@@ -3251,7 +3251,7 @@ namespace Smash4Online::Detail
 			pkt.timeMinutes = rrCopy.timeMinutes;
 			pkt.damageRatio = rrCopy.damageRatio;
 			pkt.style = rrCopy.style;
-			pkt.itemFrequency = rrCopy.itemFrequency;
+			pkt.itemFrequency = ClampRetailItemFrequency(rrCopy.itemFrequency);
 			uint8_t rflags = 0u;
 			if (rrCopy.teamAttack) rflags |= 0x01u;
 			if (rrCopy.pauseNormal) rflags |= 0x02u;
@@ -3736,7 +3736,7 @@ namespace Smash4Online::Detail
 						g_roomRules.timeMinutes = std::min<uint8_t>(rrx.timeMinutes, 99u);
 						g_roomRules.damageRatio = std::clamp<uint8_t>(rrx.damageRatio, 5u, 20u);
 						g_roomRules.style = std::min<uint8_t>(rrx.style, 2u);
-						g_roomRules.itemFrequency = std::min<uint8_t>(rrx.itemFrequency, 5u);
+						g_roomRules.itemFrequency = ClampRetailItemFrequency(rrx.itemFrequency);
 						receivedRoomItemFreq = g_roomRules.itemFrequency;
 						if (g_roomRules.itemFrequency == 0u)
 						{

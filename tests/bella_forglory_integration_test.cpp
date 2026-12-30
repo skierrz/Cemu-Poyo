@@ -16241,9 +16241,11 @@ namespace
 			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(2, 20u)); // Side 1 bans Smashville
 			v = ForGloryOnline::CoreBackend::StageSetupCurrent();
 			BFG_CHECK(v.type == BrawlOnlineCore::StageStepType::Pick && v.actorSlot == 0 && v.myTurn);
-			// Preserve VeryHigh (5) item frequency across S4RR sync (matches Room Rules 0..5 & S4RM).
-			BFG_CHECK(Smash4Online::NormalizeRoomS4rrItemFrequency(5u, true) == 5u);
-			BFG_CHECK(Smash4Online::NormalizeRoomS4rrItemFrequency(6u, true) == 3u);
+			// Retail Smash 4 item frequency (0..3: Off, Low, Medium, High) across S4RR/S4RX sync.
+			BFG_CHECK(Smash4Online::NormalizeRoomS4rrItemFrequency(3u, true) == 3u);
+			BFG_CHECK(Smash4Online::NormalizeRoomS4rrItemFrequency(4u, true) == 2u);
+			BFG_CHECK(Smash4Online::NormalizeRoomS4rrItemFrequency(5u, true) == 2u);
+			BFG_CHECK(Smash4Online::ClampRetailItemFrequency(5u) == 3u);
 			ForGloryOnline::CoreBackend::StageSetupEnd();
 		}
 

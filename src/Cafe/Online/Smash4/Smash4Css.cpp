@@ -1378,7 +1378,7 @@ namespace Smash4Online::Detail
 		const bool pauseNorm = isRoom ? rules.pauseNormal : defPauseNorm;
 		const bool scoreDisp = isRoom ? rules.scoreDisplay : false;
 		const bool dmgGauge = isRoom ? rules.damageGauge : true;
-		const uint8_t itemFreq = isRoom ? rules.itemFrequency : 0u;
+		const uint8_t itemFreq = isRoom ? ClampRetailItemFrequency(rules.itemFrequency) : 0u;
 
 		for (const uint32_t off : { kAppRuleLiveOff, kAppRuleBackupOff })
 		{

@@ -2747,11 +2747,15 @@ namespace ForGloryOnline::CoreBackend
 							g_room.rules.timeMinutes = std::clamp<uint8_t>(s4rr.time_minutes, 1u, 99u);
 							g_room.rules.teamAttack = s4rr.team_attack;
 							g_room.rules.damageRatio = std::clamp<uint8_t>(s4rr.launch_rate_x10, 5u, 20u);
-							g_room.rules.itemFrequency = s4rr.items_enabled
-								? ((g_room.rules.itemFrequency > 0u && g_room.rules.itemFrequency <= 4u)
-									? g_room.rules.itemFrequency
-									: 3u)
-								: 0u;
+							ForGloryOnline::ResolveS4rxOrS4rrRoomItemSettings(
+								decodedS4rx,
+								s4rxCfg.item_frequency,
+								s4rxCfg.item_switch_mask,
+								s4rr.items_enabled,
+								g_room.rules.itemFrequency,
+								g_room.rules.itemSwitchMask,
+								g_room.rules.itemFrequency,
+								g_room.rules.itemSwitchMask);
 							g_room.rules.pauseNormal = (s4rr.extra_ruleset_bits & smash4_online::kRulePauseAllowed) != 0u;
 							g_room.rules.hazards = (s4rr.extra_ruleset_bits & smash4_online::kRuleHazardsOn) != 0u;
 							g_room.rules.stockControl = (s4rr.extra_ruleset_bits & smash4_online::kRuleStockControl) != 0u;

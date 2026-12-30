@@ -231,6 +231,10 @@ namespace Smash4Online::Addresses
 		{ 0x02863804u, { 0x7C0802A6u, 0x90010004u, 0x9421FFF8u, 0x8183037Cu }, "BattleLoader::State5", false },
 		{ 0x02863834u, { 0x9421FEA0u, 0xBE410108u, 0xDBC10140u, 0xDBE10150u }, "BattleLoader::State7", false },
 		{ 0x028648D8u, { 0x80FE0000u, 0x80670000u, 0x8103111Cu, 0x81280074u }, "BattleLoader::State7_PreStageInit", false },
+		// Deterministic StgMarioMaker theme & terrain seed setup before StageLoader (0x03161AD4) reads BattleInfo+0x1904..0x190F
+		{ 0x03010DC4u, { 0x7C0802A6u, 0x9421FFF0u, 0xBFC10008u, 0x90010014u }, "MarioMaker::RollThemeAndSeed", false },
+		// Online SaveData firewall: suppress CD/Custom/Trophy reward drops in Offline VS online/replay matches (retail Online mode parity)
+		{ 0x03055D10u, { 0x80030094u, 0x28000002u, 0x4182000Cu, 0x28000004u }, "ItemManager::CanDropReward", true },
 		// Deterministic post-MiiHudBust BattleScene synchronization (state 0x6A after state 0x69 Core-1 bust poll)
 		{ 0x02FF27A4u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }, "BattleScene::State6A_PostMiiHudBust", false },
 	};
@@ -314,8 +318,22 @@ namespace Smash4Online::Addresses
 	constexpr std::array<uint32_t, 4> kSig4BattleLoaderState7PreStageInit = {
 		0x80FE0000u, 0x80670000u, 0x8103111Cu, 0x81280074u
 	};
+	constexpr uint32_t kVaMarioMakerRollThemeAndSeed = 0x03010DC4u;
+	constexpr std::array<uint32_t, 4> kSig4MarioMakerRollThemeAndSeed = {
+		0x7C0802A6u, 0x9421FFF0u, 0xBFC10008u, 0x90010014u
+	};
+	constexpr uint32_t kVaItemManagerCanDropReward = 0x03055D10u;
+	constexpr std::array<uint32_t, 4> kSig4ItemManagerCanDropReward = {
+		0x80030094u, 0x28000002u, 0x4182000Cu, 0x28000004u
+	};
+	constexpr uint32_t kVaBattleInfoXStadiumLeader = 0x10472844u; // BattleInfo (0x10470F6C) + 0x18D8 (3 bytes: XStadium leader)
+	constexpr uint32_t kBattleInfoXStadiumLeaderBytes = 3u;
 	constexpr uint32_t kVaBattleInfoToDState = 0x10472848u; // BattleInfo (0x10470F6C) + 0x18DC (8 bytes: ToD/group/hour/min)
 	constexpr uint32_t kBattleInfoToDStateBytes = 8u;
+	constexpr uint32_t kVaBattleInfoStageSyncMid = 0x10472850u; // BattleInfo + 0x18E4..0x1903 (32 bytes: WiiFit bag 8B + StageEdit 2B + pad 22B)
+	constexpr uint32_t kBattleInfoStageSyncMidBytes = 32u;
+	constexpr uint32_t kVaBattleInfoMarioMakerState = 0x10472870u; // BattleInfo + 0x1904..0x190F (12 bytes: theme, history, 32-bit terrain seed)
+	constexpr uint32_t kBattleInfoMarioMakerStateBytes = 12u;
 	constexpr uint32_t kVaStageManagerGlobalPtr = 0x102F7020u;
 	constexpr uint32_t kStageManagerReplayFlagOff = 0x100u;
 	constexpr uint32_t kVaBattleAppUpdateStageCallerLr = 0x02FF4EE0u;

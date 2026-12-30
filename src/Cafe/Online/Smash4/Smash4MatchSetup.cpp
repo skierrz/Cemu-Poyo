@@ -493,6 +493,7 @@ namespace Smash4Online::Detail
 				? g_replayRuleOverrides.itemSwitchMask
 				: g_roomRules.itemSwitchMask;
 		}
+		itemFreq = ClampRetailItemFrequency(itemFreq);
 		const auto effItemMask = ResolveEffectiveOnlineItemSwitchMask(itemFreq, roomItemMask);
 		WriteU8(kVaAppState + 0xE4u, itemFreq);
 		WriteBE32(kVaAppState + 0xE8u, effItemMask[0]);
@@ -1198,7 +1199,7 @@ namespace Smash4Online::Detail
 		{
 			styleOut = g_replayRuleOverrides.style;
 			damageRatioOut = g_replayRuleOverrides.damageRatio;
-			itemFreqOut = g_replayRuleOverrides.itemFrequency;
+			itemFreqOut = ClampRetailItemFrequency(g_replayRuleOverrides.itemFrequency);
 			scoreDispOut = g_replayRuleOverrides.scoreDisplay;
 			damageGaugeOut = g_replayRuleOverrides.damageGauge;
 			pauseNormOut = false;
@@ -1209,7 +1210,7 @@ namespace Smash4Online::Detail
 			return false;
 		styleOut = g_roomRules.style;
 		damageRatioOut = g_roomRules.damageRatio;
-		itemFreqOut = g_roomRules.itemFrequency;
+		itemFreqOut = ClampRetailItemFrequency(g_roomRules.itemFrequency);
 		scoreDispOut = g_roomRules.scoreDisplay;
 		damageGaugeOut = g_roomRules.damageGauge;
 		return true;
