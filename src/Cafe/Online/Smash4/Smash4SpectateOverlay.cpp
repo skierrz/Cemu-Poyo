@@ -77,6 +77,11 @@ namespace Smash4SpectateOverlay
 		return plan;
 	}
 
+	std::string FormatGoLiveButtonId(const std::string& badgeLabel)
+	{
+		return badgeLabel + "###4GlorySpectateGoLiveBtn";
+	}
+
 	std::string BuildEndCountdownText(const Smash4Spectate::OverlaySnapshot& snap)
 	{
 		if (!snap.endCountdownActive)
@@ -371,8 +376,11 @@ namespace Smash4SpectateOverlay
 				ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(96.0f / 255.0f, 82.0f / 255.0f, 52.0f / 255.0f, 1.0f));
 				ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(245.0f / 255.0f, 198.0f / 255.0f, 92.0f / 255.0f, 0.42f));
 				ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(goLivePadX, exitBtnPadY));
-				if (ImGui::Button(plan.badgeLabel.c_str(), ImVec2(badgeSlotW, frameH)))
+				const std::string goLiveBtnId = FormatGoLiveButtonId(plan.badgeLabel);
+				if (ImGui::Button(goLiveBtnId.c_str(), ImVec2(badgeSlotW, frameH)))
 					Smash4Spectate::RequestCatchUpToLive();
+				if (ImGui::IsItemHovered())
+					ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 				ImGui::PopStyleVar();
 				ImGui::PopStyleColor(5);
 			}

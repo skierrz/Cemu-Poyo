@@ -263,21 +263,37 @@ namespace Smash4Spectate
 		return isBuffering || fastForwardCatchup;
 	}
 
-	// Pure predicate for showing the top-right kBehindLive ("GO LIVE -Xs" / "CATCHING UP") pill.
-	// Prevents dead-zone no-op "GO LIVE -2s" buttons when bufferedAheadFrames is already within
-	// the live-edge cushion (<= kSpectateDefaultLiveBufferFrames).
+	// Schmitt-trigger hysteresis thresholds for transitioning between UiPillPhase::kLive and
+	// UiPillPhase::kBehindLive ("GO LIVE -Xs" / "CATCHING UP"):
+	//   - Normal live watching stays solidly LIVE across the [120f..240f] steering band and
+	//     typical 30f-60f chunk bursts; enters kBehindLive only at >= 330f (5.5s) and exits back
+	//     to kLive at <= 240f (4.0s), giving a 90-frame (1.5s) deadband that eliminates flashing.
+	//   - After user explicitly drops catch-up ("watch here"), holds kBehindLive smoothly down to
+	//     the 180f (3.0s) live cushion (60f hysteresis below the 240f re-entry threshold).
+	//   - Guarantees bufferedAheadFrames > kSpectateDefaultLiveBufferFrames (180f) whenever
+	//     clickable "GO LIVE -Xs" is shown so clicking GO LIVE is always interactive, never a no-op.
+	inline constexpr uint32_t kBehindLiveEnterFrames = 330u; // 5.5s
+	inline constexpr uint32_t kBehindLiveExitFrames = smash4_online::kSpectateDefaultMaxLiveFrames; // 240f (4.0s)
+	inline constexpr uint32_t kDroppedBehindEnterFrames = smash4_online::kSpectateDefaultMaxLiveFrames; // 240f (4.0s)
+	inline constexpr uint32_t kDroppedBehindExitFrames = smash4_online::kSpectateDefaultLiveBufferFrames; // 180f (3.0s)
+
 	inline constexpr bool ShouldShowBehindLivePill(
 		bool effectiveCatchingUp,
 		bool userDroppedCatchUp,
 		uint32_t bufferedAheadFrames,
-		float liveLagSeconds,
-		float behindThresholdSec = 4.0f) noexcept
+		bool currentlyBehindLive = false) noexcept
 	{
 		if (effectiveCatchingUp)
 			return true;
-		if (userDroppedCatchUp && bufferedAheadFrames > smash4_online::kSpectateDefaultLiveBufferFrames)
-			return true;
-		return liveLagSeconds > behindThresholdSec;
+		if (userDroppedCatchUp)
+		{
+			return currentlyBehindLive
+				? (bufferedAheadFrames > kDroppedBehindExitFrames)
+				: (bufferedAheadFrames >= kDroppedBehindEnterFrames);
+		}
+		return currentlyBehindLive
+			? (bufferedAheadFrames > kBehindLiveExitFrames)
+			: (bufferedAheadFrames >= kBehindLiveEnterFrames);
 	}
 
 	// Pure Latte swap-present predicate for live spectate catch-up: when Rollback spectate

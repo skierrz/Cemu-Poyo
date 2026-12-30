@@ -4940,12 +4940,19 @@ namespace
 		// Only unmuted during active live 1x gameplay!
 		CHECK(!Smash4Spectate::ShouldMuteHostAudioForSpectateState(true, true, true, true, false, false, false));
 
-		// 2. Pure "GO LIVE" pill dead-zone guard: never show a no-op "GO LIVE -2s" when already <= 180f cushion.
-		CHECK(!Smash4Spectate::ShouldShowBehindLivePill(false, /*userDropped=*/true, /*ahead=*/120u, 2.0f));
-		CHECK(!Smash4Spectate::ShouldShowBehindLivePill(false, /*userDropped=*/true, /*ahead=*/180u, 3.0f));
-		CHECK(Smash4Spectate::ShouldShowBehindLivePill(false, /*userDropped=*/true, /*ahead=*/181u, 3.02f));
-		CHECK(Smash4Spectate::ShouldShowBehindLivePill(/*catchingUp=*/true, false, 150u, 2.5f));
-		CHECK(Smash4Spectate::ShouldShowBehindLivePill(false, false, 241u, 4.02f));
+		// 2. Pure "GO LIVE" pill Schmitt-trigger hysteresis & dead-zone guard:
+		//    Never show a no-op "GO LIVE -2s" when already <= 180f cushion, and never flash on normal 4.0s chunk bursts.
+		CHECK(!Smash4Spectate::ShouldShowBehindLivePill(false, /*userDropped=*/true, /*ahead=*/120u, /*currentlyBehind=*/true));
+		CHECK(!Smash4Spectate::ShouldShowBehindLivePill(false, /*userDropped=*/true, /*ahead=*/180u, /*currentlyBehind=*/true));
+		CHECK(Smash4Spectate::ShouldShowBehindLivePill(false, /*userDropped=*/true, /*ahead=*/181u, /*currentlyBehind=*/true));
+		CHECK(!Smash4Spectate::ShouldShowBehindLivePill(false, /*userDropped=*/true, /*ahead=*/239u, /*currentlyBehind=*/false));
+		CHECK(Smash4Spectate::ShouldShowBehindLivePill(false, /*userDropped=*/true, /*ahead=*/240u, /*currentlyBehind=*/false));
+		CHECK(Smash4Spectate::ShouldShowBehindLivePill(/*catchingUp=*/true, false, 150u, false));
+		CHECK(!Smash4Spectate::ShouldShowBehindLivePill(false, false, 241u, /*currentlyBehind=*/false));
+		CHECK(!Smash4Spectate::ShouldShowBehindLivePill(false, false, 329u, /*currentlyBehind=*/false));
+		CHECK(Smash4Spectate::ShouldShowBehindLivePill(false, false, 330u, /*currentlyBehind=*/false));
+		CHECK(Smash4Spectate::ShouldShowBehindLivePill(false, false, 241u, /*currentlyBehind=*/true));
+		CHECK(!Smash4Spectate::ShouldShowBehindLivePill(false, false, 240u, /*currentlyBehind=*/true));
 
 		// 3. Pure Latte swap-present & GPU idle drain predicates (fixes frozen screen + 0x1357abc0 GPU cmd error).
 		CHECK(Smash4Spectate::ShouldPresentSpectateSwapInLatte(/*spectateRollbackActive=*/true, /*skipPresent=*/true));
@@ -5272,6 +5279,219 @@ namespace
 		Smash4Spectate::SetLocalUnownedDlcStageMaskForTest(std::nullopt);
 		fs::remove_all(tmpDir, ec);
 	}
+
+	void TestBug413BehindLiveHysteresisAndGoLiveInteractivity()
+	{
+		std::cout << "[Test] Bug #413: Schmitt-trigger LIVE/GO LIVE hysteresis (zero chunk-sawtooth flash) & interactive GO LIVE\n";
+
+		// 1. End-to-end chunk-burst sawtooth right around the 4.0s (240f) live-edge ceiling:
+		//    Start with 270f (4.5s) buffered -> drain across 240f -> append 30f chunks every 30 frames
+		//    so ahead oscillates repeatedly across 215f..280f (3.58s..4.67s).
+		//    The top-right pill MUST stay strictly "LIVE" with ZERO flashes of "GO LIVE"!
+		const fs::path tmpDir = fs::temp_directory_path() / "cemu_spectate_bug413_hysteresis_test";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+
+		const fs::path commPath = tmpDir / "comm.json";
+		const fs::path g1Path = tmpDir / "game1.sm4live";
+		{
+			picojson::object root;
+			root["mode"] = picojson::value("mirror");
+			root["commandId"] = picojson::value("cmd-413-sawtooth");
+			root["streamOver"] = picojson::value(false);
+			root["closeOnEnd"] = picojson::value(false);
+			picojson::array q;
+			picojson::object q0;
+			q0["path"] = picojson::value(g1Path.string());
+			q0["cut"] = picojson::value(false);
+			q.emplace_back(std::move(q0));
+			root["queue"] = picojson::value(std::move(q));
+			WriteAllText(commPath, picojson::value(root).serialize());
+		}
+
+		// Build a live uploader so we can append incremental 30-frame chunks realistically.
+		smash4_online::SpectateUploader up;
+		smash4_online::SpectateUploaderConfig cfg{};
+		cfg.initial_role = smash4_online::SpectateRole::kPrimary;
+		cfg.num_players = 4u;
+		cfg.chunk_frames = 30u;
+		cfg.warmup_rate_bps = 1000000u;
+		cfg.steady_rate_bps = 1000000u;
+		cfg.drain_rate_bps = 1000000u;
+		cfg.max_unacked_bytes = 1024u * 1024u;
+		cfg.max_queue_bytes = 1024u * 1024u;
+
+		const auto setup = MakeDoublesSetup(0x4130000000000001ULL, 1u);
+		smash4_online::SpectateStreamHeader hdr{};
+		hdr.match_id = 41301u;
+		hdr.game_number = 1u;
+		CHECK(smash4_online::encode_match_setup_packet(setup, hdr.match_setup_bytes));
+		hdr.game_uid = smash4_online::compute_spectate_game_uid(41301u, 0x4130000000000001ULL, 1u, hdr.match_setup_bytes);
+		hdr.meta_json = R"({"mode":"unranked"})";
+
+		std::vector<uint8_t> staged;
+		smash4_online::SpectateUploaderCallbacks cbs{};
+		cbs.on_chunk = [&](smash4_online::SpectateChunkKind, uint32_t, const std::vector<uint8_t>& chunkBytes) {
+			staged.insert(staged.end(), chunkBytes.begin(), chunkBytes.end());
+			up.ack_bytes(chunkBytes.size());
+			return true;
+		};
+		CHECK(up.start(cfg, hdr, std::move(cbs), 1000ull));
+
+		int32_t nextFrame = 0;
+		auto appendFrames = [&](int count, uint64_t tsUs) {
+			std::array<wiiunet::smash4::Smash4Pad, 4> pads{};
+			for (int i = 0; i < count; ++i)
+			{
+				const int32_t f = nextFrame++;
+				CHECK(up.OnConfirmedReplayFrame(f, pads, 0ull, 0x2000u + static_cast<uint32_t>(f), true, 4u));
+			}
+			up.pump_once(tsUs);
+			if (!staged.empty())
+			{
+				WriteAllBytes(g1Path, staged, /*append=*/true);
+				staged.clear();
+			}
+		};
+
+		// Seed 270 frames (4.5s) - slightly above the 4.0s live ceiling, below auto-catchup (6.0s).
+		appendFrames(270, 5000000ull);
+
+		Smash4Spectate::InitWithCommPathForTest(commPath);
+		bool launched = false;
+		CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/false, &launched));
+		CHECK(launched);
+		Smash4Spectate::OnMatchSimStarted();
+
+		uint32_t sawtoothFlashes = 0u;
+		uint64_t ts = 6000000ull;
+		for (int step = 0; step < 240; ++step)
+		{
+			if (step > 0 && (step % 30) == 0)
+			{
+				ts += 500000ull;
+				appendFrames(30, ts);
+			}
+			CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/true));
+			const auto ov = Smash4Spectate::GetOverlaySnapshot();
+			const auto pill = Smash4SpectateOverlay::BuildPillTextPlan(ov);
+			if (ov.phase != Smash4Spectate::UiPillPhase::kLive || pill.clickableGoLive)
+				++sawtoothFlashes;
+		}
+		CHECK(sawtoothFlashes == 0u);
+
+		// 2. When lag genuinely grows past enter threshold (>= 330f / 5.5s, e.g. on an ended game
+		//    where auto-catchup does not engage), pill enters kBehindLive ("GO LIVE -Xs") cleanly ONCE,
+		//    stays rock-solid without flickering back to LIVE across 30f drain, and clicking GO LIVE
+		//    is guaranteed interactive (immediately activates catchingUp=true).
+		{
+			// Append 120 more frames + S4SE so buffered ahead jumps to ~360f (6.0s) on an ended game.
+			appendFrames(120, ts + 500000ull);
+			smash4_online::ReplayEndSummary es{};
+			es.final_frame = static_cast<uint32_t>(nextFrame);
+			es.end_flags = smash4_online::kReplayEndFlagCompleted;
+			up.stop(&es, ts + 1000000ull);
+			if (!staged.empty())
+			{
+				WriteAllBytes(g1Path, staged, /*append=*/true);
+				staged.clear();
+			}
+			CHECK(Smash4Spectate::PollOnceForTest(true, true));
+			const auto ovBehind = Smash4Spectate::GetOverlaySnapshot();
+			CHECK(ovBehind.phase == Smash4Spectate::UiPillPhase::kBehindLive);
+			CHECK(!ovBehind.catchingUp);
+			const auto pillBehind = Smash4SpectateOverlay::BuildPillTextPlan(ovBehind);
+			CHECK(pillBehind.clickableGoLive);
+			CHECK(!pillBehind.showRedDot);
+			CHECK(pillBehind.badgeLabel.find("GO LIVE -") == 0u);
+
+			// Drain 40 frames (still > 240f exit threshold): MUST stay rock-solid kBehindLive (zero flicker).
+			for (int i = 0; i < 40; ++i)
+			{
+				CHECK(Smash4Spectate::PollOnceForTest(true, true));
+				const auto ovHold = Smash4Spectate::GetOverlaySnapshot();
+				CHECK(ovHold.phase == Smash4Spectate::UiPillPhase::kBehindLive);
+				CHECK(!ovHold.catchingUp);
+			}
+
+			// Clicking GO LIVE MUST always be interactive (immediately starts catch-up).
+			Smash4Spectate::RequestCatchUpToLive();
+			const auto ovClick = Smash4Spectate::GetOverlaySnapshot();
+			CHECK(ovClick.catchingUp);
+			CHECK(ovClick.phase == Smash4Spectate::UiPillPhase::kBehindLive);
+			const auto pillClick = Smash4SpectateOverlay::BuildPillTextPlan(ovClick);
+			CHECK(!pillClick.clickableGoLive);
+			CHECK(pillClick.badgeLabel == "CATCHING UP");
+
+			// Step down until within <= 180f cushion, then call CancelCatchUpAndWatchHere():
+			// MUST immediately stay/settle kLive with ZERO 1-frame flash of dead GO LIVE!
+			for (int i = 0; i < 200; ++i)
+			{
+				CHECK(Smash4Spectate::PollOnceForTest(true, true));
+				const auto ovNow = Smash4Spectate::GetOverlaySnapshot();
+				if (ovNow.liveEdgeFrame <= ovNow.currentFrame + smash4_online::kSpectateDefaultLiveBufferFrames)
+					break;
+			}
+			Smash4Spectate::CancelCatchUpAndWatchHere();
+			const auto ovAfterCancel = Smash4Spectate::GetOverlaySnapshot();
+			CHECK(ovAfterCancel.phase == Smash4Spectate::UiPillPhase::kLive);
+			CHECK(!ovAfterCancel.userDroppedCatchUp);
+			CHECK(!Smash4SpectateOverlay::BuildPillTextPlan(ovAfterCancel).clickableGoLive);
+		}
+
+		// 3. Stable ImGui widget ID for GO LIVE across lag-second ticks (-6s -> -5s -> -4s)
+		//    and strict mutual exclusivity across LIVE / BUFFERING / CATCHING UP / GO LIVE.
+		{
+			const std::string id6 = Smash4SpectateOverlay::FormatGoLiveButtonId("GO LIVE -6s");
+			const std::string id5 = Smash4SpectateOverlay::FormatGoLiveButtonId("GO LIVE -5s");
+			const std::string id4 = Smash4SpectateOverlay::FormatGoLiveButtonId("GO LIVE -4s");
+			const auto sep6 = id6.find("###");
+			const auto sep5 = id5.find("###");
+			const auto sep4 = id4.find("###");
+			CHECK(sep6 != std::string::npos && sep5 != std::string::npos && sep4 != std::string::npos);
+			CHECK(id6.substr(sep6) == id5.substr(sep5));
+			CHECK(id5.substr(sep5) == id4.substr(sep4));
+			CHECK(id6.substr(0, sep6) == "GO LIVE -6s");
+
+			const Smash4Spectate::UiPillPhase allPhases[] = {
+				Smash4Spectate::UiPillPhase::kLive,
+				Smash4Spectate::UiPillPhase::kBehindLive,
+				Smash4Spectate::UiPillPhase::kBuffering,
+				Smash4Spectate::UiPillPhase::kLoading,
+				Smash4Spectate::UiPillPhase::kBetweenGames,
+				Smash4Spectate::UiPillPhase::kEnded,
+				Smash4Spectate::UiPillPhase::kError,
+				Smash4Spectate::UiPillPhase::kDlcStageStandby,
+			};
+			for (const auto ph : allPhases)
+			{
+				for (const bool cu : { false, true })
+				{
+					Smash4Spectate::OverlaySnapshot snap{};
+					snap.active = true;
+					snap.phase = ph;
+					snap.catchingUp = cu;
+					snap.liveLagSeconds = 5.2f;
+					const auto plan = Smash4SpectateOverlay::BuildPillTextPlan(snap);
+					// Red dot (LIVE), amber dot (BUFFERING/DLC), and clickable GO LIVE MUST be mutually exclusive.
+					const int exclusiveModes =
+						(plan.showRedDot ? 1 : 0) +
+						(plan.showAmberDot ? 1 : 0) +
+						(plan.clickableGoLive ? 1 : 0);
+					CHECK(exclusiveModes <= 1);
+					if (plan.clickableGoLive)
+					{
+						CHECK(ph == Smash4Spectate::UiPillPhase::kBehindLive);
+						CHECK(!cu);
+					}
+				}
+			}
+		}
+
+		Smash4Spectate::Shutdown();
+		fs::remove_all(tmpDir, ec);
+	}
 } // namespace
 
 int main()
@@ -5297,6 +5517,7 @@ int main()
 	TestPrivateRoomWatchDecoupledUpload();
 	TestV0330SpectateGoLiveAndBootAudioSuppression();
 	TestV0330NonDlcSpectateDlcStageGateAndMidSetStandby();
+	TestBug413BehindLiveHysteresisAndGoLiveInteractivity();
 
 #if defined(_WIN32)
 	::WSACleanup();

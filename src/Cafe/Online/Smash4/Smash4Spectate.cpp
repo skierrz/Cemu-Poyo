@@ -56,7 +56,6 @@ namespace Smash4Spectate
 		constexpr size_t kMaxSmallJsonBytes = 512u * 1024u;
 		constexpr size_t kTailReadChunkBytes = 64u * 1024u;
 		constexpr size_t kMaxChatOutboxEntries = 64u;
-		constexpr float kBehindLivePillThresholdSec = 4.0f;
 
 		struct HostAudioMuteGuard
 		{
@@ -502,6 +501,7 @@ namespace Smash4Spectate
 			g_sp.overlay.banner = g_sp.comm.banner;
 			g_sp.overlay.errorMessage = !g_sp.dlcColdBlockError.empty() ? g_sp.dlcColdBlockError : st.error_message;
 
+			const bool wasBehindLive = (g_sp.overlay.phase == UiPillPhase::kBehindLive);
 			if (g_sp.dlcStageColdBlocked || st.phase == smash4_online::SpectatePlaybackPhase::kError)
 			{
 				g_sp.overlay.phase = UiPillPhase::kError;
@@ -536,8 +536,7 @@ namespace Smash4Spectate
 			             effectiveCatchingUp,
 			             g_sp.userDroppedCatchUp,
 			             st.buffered_ahead_frames,
-			             dec.live_lag_seconds,
-			             kBehindLivePillThresholdSec))
+			             wasBehindLive))
 			{
 				g_sp.overlay.phase = UiPillPhase::kBehindLive;
 			}
@@ -685,6 +684,9 @@ namespace Smash4Spectate
 			g_sp.dlcColdBlockError.clear();
 			g_sp.forceCatchUp = false;
 			g_sp.userDroppedCatchUp = false;
+			g_sp.overlay.phase = UiPillPhase::kLoading;
+			g_sp.overlay.catchingUp = false;
+			g_sp.overlay.userDroppedCatchUp = false;
 			g_sp.endCountdown = {};
 			g_sp.waitingExplainer = {};
 			g_sp.catchupProgress = {};
@@ -2262,6 +2264,8 @@ namespace Smash4Spectate
 			    g_sp.client.is_header_armed())
 			{
 				const uint16_t incomingStageId = g_sp.client.match_setup().stage_id;
+				if (g_sp.client.stream_header().game_number > 0u)
+					g_sp.activeGameNumber = g_sp.client.stream_header().game_number;
 				const uint8_t unownedMask = ResolveLocalSpectateUnownedDlcStageMask();
 				if (Smash4Online::ShouldBlockPlaybackForUnownedDlcStage(incomingStageId, unownedMask))
 				{
@@ -2490,12 +2494,25 @@ namespace Smash4Spectate
 		if (!g_sp.enabled)
 			return;
 		g_sp.forceCatchUp = false;
-		g_sp.userDroppedCatchUp = true;
 		g_sp.catchupProgress = {};
 		g_sp.overlay.catchingUp = false;
-		g_sp.overlay.userDroppedCatchUp = true;
 		g_sp.overlay.muteAudio = false;
 		g_sp.overlay.presentStride = 1u;
+		const auto st = g_sp.client.status();
+		if (st.buffered_ahead_frames <= kDroppedBehindExitFrames)
+		{
+			g_sp.userDroppedCatchUp = false;
+			g_sp.overlay.userDroppedCatchUp = false;
+			if (g_sp.overlay.phase == UiPillPhase::kBehindLive)
+				g_sp.overlay.phase = UiPillPhase::kLive;
+		}
+		else
+		{
+			g_sp.userDroppedCatchUp = true;
+			g_sp.overlay.userDroppedCatchUp = true;
+			if (g_sp.overlay.phase == UiPillPhase::kLive)
+				g_sp.overlay.phase = UiPillPhase::kBehindLive;
+		}
 		if (g_sp.matchSimStarted)
 			g_hostAudioMute.SetMuted(false);
 		g_muteAudioCatchupAtomic.store(false, std::memory_order_release);
