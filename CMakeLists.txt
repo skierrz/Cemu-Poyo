@@ -896,6 +896,17 @@ if(CEMU_BUILD_TESTS AND ENABLE_VULKAN)
 		set_property(TARGET CemuVkrBackbufferBlitDescriptorCacheTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuVkrBackbufferBlitDescriptorCache COMMAND CemuVkrBackbufferBlitDescriptorCacheTest)
+
+	add_executable(CemuVkrDeferredImguiDeleteTest
+		tests/vkr_deferred_imgui_delete_test.cpp
+	)
+	target_include_directories(CemuVkrDeferredImguiDeleteTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	if(MSVC)
+		set_property(TARGET CemuVkrDeferredImguiDeleteTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuVkrDeferredImguiDelete COMMAND CemuVkrDeferredImguiDeleteTest)
 endif()
 
 add_subdirectory(src)

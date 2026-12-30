@@ -37,6 +37,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -44,6 +45,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -684,6 +686,17 @@ namespace ForGloryOnline::Extensions
 			smash4_online::OverlayViewport lastViewport{};
 			std::mutex vpMtx;
 
+			// Background VfsAssetCache pre-warm worker so Game 1 Ranked SSS never stalls
+			// the Vulkan render thread or PPC guest MSBT hooks on cold BRF/RF06/chrome/LVD I/O.
+			std::mutex vfsPrewarmMtx;
+			std::condition_variable vfsPrewarmCv;
+			std::thread vfsPrewarmThread;
+			std::atomic<bool> vfsPrewarmStop{ false };
+			bool vfsPrewarmCommonQueued = false;
+			bool vfsPrewarmRunCommon = false;
+			std::vector<std::pair<uint16_t, bool>> vfsPrewarmStages;
+			std::vector<smash4_online::vfs_assets::VfsAssetCache::PrewarmFighterReq> vfsPrewarmFighters;
+
 			ExtensionsState()
 				: vfsCache(host.VfsHost())
 				, saveUnlock(host)
@@ -693,12 +706,137 @@ namespace ForGloryOnline::Extensions
 				, miiTrophyFallback(host)
 			{
 			}
+
+			~ExtensionsState()
+			{
+				vfsPrewarmStop.store(true, std::memory_order_release);
+				vfsPrewarmCv.notify_all();
+				if (vfsPrewarmThread.joinable())
+					vfsPrewarmThread.join();
+			}
 		};
 
 		ExtensionsState& State()
 		{
 			static ExtensionsState s_state;
 			return s_state;
+		}
+
+		void StopAndJoinVfsPrewarmWorker(ExtensionsState& st) noexcept
+		{
+			st.vfsPrewarmStop.store(true, std::memory_order_release);
+			{
+				std::lock_guard lk(st.vfsPrewarmMtx);
+				st.vfsPrewarmRunCommon = false;
+				st.vfsPrewarmCommonQueued = false;
+				st.vfsPrewarmStages.clear();
+				st.vfsPrewarmFighters.clear();
+			}
+			st.vfsPrewarmCv.notify_all();
+			if (st.vfsPrewarmThread.joinable())
+				st.vfsPrewarmThread.join();
+		}
+
+		void EnsureVfsPrewarmWorkerLocked(ExtensionsState& st)
+		{
+			if (st.vfsPrewarmThread.joinable() || st.vfsPrewarmStop.load(std::memory_order_acquire))
+				return;
+			st.vfsPrewarmThread = std::thread([&st]() {
+				for (;;)
+				{
+					bool doCommon = false;
+					std::vector<std::pair<uint16_t, bool>> stages;
+					std::vector<smash4_online::vfs_assets::VfsAssetCache::PrewarmFighterReq> fighters;
+					{
+						std::unique_lock lk(st.vfsPrewarmMtx);
+						st.vfsPrewarmCv.wait(lk, [&st]() {
+							return st.vfsPrewarmStop.load(std::memory_order_acquire) ||
+							       st.vfsPrewarmRunCommon ||
+							       !st.vfsPrewarmStages.empty() ||
+							       !st.vfsPrewarmFighters.empty();
+						});
+						if (st.vfsPrewarmStop.load(std::memory_order_acquire))
+							break;
+						doCommon = st.vfsPrewarmRunCommon;
+						st.vfsPrewarmRunCommon = false;
+						stages.swap(st.vfsPrewarmStages);
+						fighters.swap(st.vfsPrewarmFighters);
+					}
+					try
+					{
+						if (doCommon)
+							st.vfsCache.prewarm_common_assets(&st.vfsPrewarmStop);
+						if (!fighters.empty() && !st.vfsPrewarmStop.load(std::memory_order_acquire))
+							st.vfsCache.prewarm_fighter_assets(fighters, &st.vfsPrewarmStop);
+						if (!stages.empty() && !st.vfsPrewarmStop.load(std::memory_order_acquire))
+							st.vfsCache.prewarm_stage_blastzones(stages, &st.vfsPrewarmStop);
+					}
+					catch (...)
+					{
+					}
+				}
+			});
+		}
+
+		void QueueVfsCommonPrewarm(ExtensionsState& st) noexcept
+		{
+			if (!st.armed.load(std::memory_order_acquire))
+				return;
+			try
+			{
+				std::lock_guard lk(st.vfsPrewarmMtx);
+				if (st.vfsPrewarmCommonQueued || st.vfsPrewarmStop.load(std::memory_order_acquire))
+					return;
+				st.vfsPrewarmCommonQueued = true;
+				st.vfsPrewarmRunCommon = true;
+				EnsureVfsPrewarmWorkerLocked(st);
+			}
+			catch (...)
+			{
+				return;
+			}
+			st.vfsPrewarmCv.notify_one();
+		}
+
+		void QueueVfsRankedSssPrewarm(
+			ExtensionsState& st,
+			const smash4_online::stage_strike::RankedStageRulesetConfig* cfg,
+			std::vector<smash4_online::vfs_assets::VfsAssetCache::PrewarmFighterReq> fighters) noexcept
+		{
+			if (!st.armed.load(std::memory_order_acquire))
+				return;
+			std::vector<std::pair<uint16_t, bool>> stages;
+			if (cfg != nullptr)
+			{
+				stages.reserve(cfg->stages.size());
+				for (const auto& s : cfg->stages)
+				{
+					const uint16_t uid = s.resolved_ui_stage_id();
+					if (uid != smash4_online::stage_strike::kInvalidStageId)
+						stages.emplace_back(uid, s.is_omega);
+				}
+			}
+			if (stages.empty() && fighters.empty())
+				return;
+			try
+			{
+				std::lock_guard lk(st.vfsPrewarmMtx);
+				if (st.vfsPrewarmStop.load(std::memory_order_acquire))
+					return;
+				if (!st.vfsPrewarmCommonQueued)
+				{
+					st.vfsPrewarmCommonQueued = true;
+					st.vfsPrewarmRunCommon = true;
+				}
+				st.vfsPrewarmStages.insert(st.vfsPrewarmStages.end(), stages.begin(), stages.end());
+				st.vfsPrewarmFighters.insert(st.vfsPrewarmFighters.end(), fighters.begin(), fighters.end());
+				EnsureVfsPrewarmWorkerLocked(st);
+			}
+			catch (...)
+			{
+				return;
+			}
+			st.vfsPrewarmCv.notify_one();
 		}
 
 		void SyncRankedSssHoveredStageFromPreview(uint16_t shownId, bool shownOmega) noexcept
@@ -1268,6 +1406,8 @@ namespace ForGloryOnline::Extensions
 		const bool soundSettingsHooksOk = st.soundSettings.install_hooks();
 		CoreBackend::SetMuteMusicChangedCallback(&OnCoreBackendMuteMusicChanged);
 
+		StopAndJoinVfsPrewarmWorker(st);
+		st.vfsPrewarmStop.store(false, std::memory_order_release);
 		st.armed.store(true, std::memory_order_release);
 		cemuLog_log(LogType::Force,
 			"[ForGlory:Ext] Armed SaveUnlockPlugin + ModRulesetPlugin(active={}) + RankedSssPlugin(hooks={}) + SoundSettingsPlugin(hooks={}, muteMusic={}) (gcTriggerFix={}, gcTriggerMode={}, offlineDelay={}f)",
@@ -1284,6 +1424,7 @@ namespace ForGloryOnline::Extensions
 		// Clear armed BEFORE tearing down state so PrepareOverlay/RenderOverlay bail immediately.
 		if (!st.armed.exchange(false, std::memory_order_acq_rel))
 			return;
+		StopAndJoinVfsPrewarmWorker(st);
 		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetModeChangeCallback(nullptr);
 		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().Reset();
 		ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Shutdown();
@@ -1382,6 +1523,7 @@ namespace ForGloryOnline::Extensions
 		SyncModRulesetOnlineGate(st);
 		st.modRuleset.on_scene_change(sceneName);
 		st.soundSettings.on_scene_change(sceneName);
+		QueueVfsCommonPrewarm(st);
 		if (!IsOfflineMatchGameplayScene(sceneName))
 			SetOfflineDelayMatchActive(false);
 	}
@@ -1817,7 +1959,22 @@ namespace ForGloryOnline::Extensions
 				: smash4_online::stage_strike::RankedStageRulesetConfig::default_smash4_competitive());
 		cfg.allow_omega_fd_alias = pol.allow_omega_fd_alias;
 		cfg.is_2v2_teams = false;
-		return st.rankedSss.begin_strike_set(cfg, params.sessionSeed, params.localSide, false);
+		const bool ok = st.rankedSss.begin_strike_set(cfg, params.sessionSeed, params.localSide, false);
+		if (ok)
+		{
+			std::vector<smash4_online::vfs_assets::VfsAssetCache::PrewarmFighterReq> prewarmFighters;
+			prewarmFighters.push_back({ params.p1.fighter_id, params.p1.costume_id, params.p1.mii_slot, params.p1.is_random_locked, true });
+			const bool oppBlind = (params.visibility == smash4_online::stage_strike::RankedOpponentVisibility::kBlind);
+			prewarmFighters.push_back({
+				oppBlind ? static_cast<uint16_t>(0u) : params.p2.fighter_id,
+				oppBlind ? static_cast<uint8_t>(0u) : params.p2.costume_id,
+				oppBlind ? 0xFFFFFFFFu : params.p2.mii_slot,
+				oppBlind || params.p2.is_random_locked,
+				!oppBlind
+			});
+			QueueVfsRankedSssPrewarm(st, &cfg, std::move(prewarmFighters));
+		}
+		return ok;
 	}
 
 	bool BeginRankedSssSet(uint64_t sessionSeed, uint8_t localSide,
@@ -1848,8 +2005,21 @@ namespace ForGloryOnline::Extensions
 		auto& st = State();
 		if (!st.armed.load(std::memory_order_acquire))
 			return false;
-		std::lock_guard lk(st.rankedSssMtx);
-		st.rankedSss.set_player_card_inputs(p1, p2, vis);
+		{
+			std::lock_guard lk(st.rankedSssMtx);
+			st.rankedSss.set_player_card_inputs(p1, p2, vis);
+		}
+		std::vector<smash4_online::vfs_assets::VfsAssetCache::PrewarmFighterReq> prewarmFighters;
+		prewarmFighters.push_back({ p1.fighter_id, p1.costume_id, p1.mii_slot, p1.is_random_locked, true });
+		const bool oppBlind = (vis == smash4_online::stage_strike::RankedOpponentVisibility::kBlind);
+		prewarmFighters.push_back({
+			oppBlind ? static_cast<uint16_t>(0u) : p2.fighter_id,
+			oppBlind ? static_cast<uint8_t>(0u) : p2.costume_id,
+			oppBlind ? 0xFFFFFFFFu : p2.mii_slot,
+			oppBlind || p2.is_random_locked,
+			!oppBlind
+		});
+		QueueVfsRankedSssPrewarm(st, nullptr, std::move(prewarmFighters));
 		return true;
 	}
 
@@ -1921,7 +2091,14 @@ namespace ForGloryOnline::Extensions
 			plan.captainSlot[1],
 			false);
 		if (ok)
+		{
 			CoreBackend::StageSetupConfigureTeams2v2(plan);
+			std::vector<smash4_online::vfs_assets::VfsAssetCache::PrewarmFighterReq> prewarmFighters;
+			prewarmFighters.reserve(4u);
+			for (const auto& p : players)
+				prewarmFighters.push_back({ p.fighter_id, p.costume_id, p.mii_slot, p.is_random_locked, false });
+			QueueVfsRankedSssPrewarm(st, &cfg, std::move(prewarmFighters));
+		}
 		return ok;
 	}
 
@@ -1931,26 +2108,33 @@ namespace ForGloryOnline::Extensions
 		auto& st = State();
 		if (!st.armed.load(std::memory_order_acquire) || !plan.valid)
 			return false;
-		std::lock_guard lk(st.rankedSssMtx);
-		st.teams2v2Players = players;
-		auto buildTeamCard = [&](uint8_t side) {
-			smash4_online::stage_strike::RankedSssTeamCardInput tc{};
-			tc.is_2v2 = true;
-			tc.team_side = side;
-			tc.member_count = 2u;
-			const uint8_t m0 = plan.memberSlots[side][0];
-			const uint8_t m1 = plan.memberSlots[side][1];
-			tc.members[0] = players[m0];
-			tc.members[1] = players[m1];
-			tc.set_wins = players[m0].set_wins;
-			tc.set_best_of = players[m0].set_best_of;
-			tc.captain_member_index = (plan.captainSlot[side] == m1) ? 1u : 0u;
-			return tc;
-		};
-		st.rankedSss.set_team_card_inputs(
-			buildTeamCard(0u),
-			buildTeamCard(1u),
-			smash4_online::stage_strike::RankedOpponentVisibility::kFull);
+		{
+			std::lock_guard lk(st.rankedSssMtx);
+			st.teams2v2Players = players;
+			auto buildTeamCard = [&](uint8_t side) {
+				smash4_online::stage_strike::RankedSssTeamCardInput tc{};
+				tc.is_2v2 = true;
+				tc.team_side = side;
+				tc.member_count = 2u;
+				const uint8_t m0 = plan.memberSlots[side][0];
+				const uint8_t m1 = plan.memberSlots[side][1];
+				tc.members[0] = players[m0];
+				tc.members[1] = players[m1];
+				tc.set_wins = players[m0].set_wins;
+				tc.set_best_of = players[m0].set_best_of;
+				tc.captain_member_index = (plan.captainSlot[side] == m1) ? 1u : 0u;
+				return tc;
+			};
+			st.rankedSss.set_team_card_inputs(
+				buildTeamCard(0u),
+				buildTeamCard(1u),
+				smash4_online::stage_strike::RankedOpponentVisibility::kFull);
+		}
+		std::vector<smash4_online::vfs_assets::VfsAssetCache::PrewarmFighterReq> prewarmFighters;
+		prewarmFighters.reserve(4u);
+		for (const auto& p : players)
+			prewarmFighters.push_back({ p.fighter_id, p.costume_id, p.mii_slot, p.is_random_locked, false });
+		QueueVfsRankedSssPrewarm(st, nullptr, std::move(prewarmFighters));
 		return true;
 	}
 

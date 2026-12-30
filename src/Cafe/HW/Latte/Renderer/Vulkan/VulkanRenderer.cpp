@@ -1507,6 +1507,9 @@ VulkanRenderer::~VulkanRenderer()
 		m_swapchainDescriptorSetLayout = VK_NULL_HANDLE;
 	}
 
+	// Drain deferred ImGui texture deletes before tearing down ImGui device objects / descriptor pool.
+	ProcessDeferredImguiTextureDeletes(/*forceDrainAfterIdle=*/true);
+
 	// shut down imgui
 	ImGui_ImplVulkan_Shutdown();
 
@@ -3608,6 +3611,7 @@ void VulkanRenderer::Shutdown()
 	ShutdownPipelineLibraryCache();
 
 	OnlinePlugin::ReleaseOverlayGpuResources();
+	ProcessDeferredImguiTextureDeletes(/*forceDrainAfterIdle=*/true);
 	if (m_logicalDevice != VK_NULL_HANDLE)
 		DeleteFontTextures();
 	Renderer::Shutdown();
@@ -3864,10 +3868,49 @@ ImTextureID VulkanRenderer::GenerateTextureRGBA(const std::vector<uint8>& data, 
 
 void VulkanRenderer::DeleteTexture(ImTextureID id)
 {
-	if (!id)
+	if (!id || m_logicalDevice == VK_NULL_HANDLE)
 		return;
-	WaitDeviceIdle();
-	ImGui_ImplVulkan_DeleteTexture(id);
+	if (m_destructionRequested.load(std::memory_order_acquire))
+	{
+		ImGui_ImplVulkan_DeleteTexture(id);
+		return;
+	}
+	// Defer GPU teardown until the current command buffer (and every earlier submitted buffer
+	// that may have sampled this texture) retires on its fence, eliminating synchronous
+	// WaitDeviceIdle() pipeline stalls during live overlay updates.
+	const uint64 retireCmdId = GetCurrentCommandBufferId();
+	m_spinlockDestructionQueue.lock();
+	VKRDeferredImguiDelete::Enqueue(m_deferredImguiTextureDeletes, reinterpret_cast<void*>(id), retireCmdId);
+	m_spinlockDestructionQueue.unlock();
+}
+
+void VulkanRenderer::ProcessDeferredImguiTextureDeletes(bool forceDrainAfterIdle) noexcept
+{
+	if (m_logicalDevice == VK_NULL_HANDLE)
+		return;
+	std::vector<void*> ready;
+	m_spinlockDestructionQueue.lock();
+	if (forceDrainAfterIdle)
+	{
+		ready = VKRDeferredImguiDelete::ExtractAll(m_deferredImguiTextureDeletes);
+	}
+	else if (!m_deferredImguiTextureDeletes.empty())
+	{
+		ready = VKRDeferredImguiDelete::ExtractRetired(
+			m_deferredImguiTextureDeletes,
+			[this](uint64_t retireCmdId) { return HasCommandBufferFinished(retireCmdId); });
+	}
+	m_spinlockDestructionQueue.unlock();
+	for (void* rawId : ready)
+	{
+		try
+		{
+			ImGui_ImplVulkan_DeleteTexture(reinterpret_cast<ImTextureID>(rawId));
+		}
+		catch (...)
+		{
+		}
+	}
 }
 
 void VulkanRenderer::DeleteFontTextures()
@@ -3947,6 +3990,7 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 	}
 	if (finishedCmdBuffers)
 	{
+		ProcessDeferredImguiTextureDeletes(/*forceDrainAfterIdle=*/false);
 		LatteTextureReadback_UpdateFinishedTransfers(false);
 	}
 }
@@ -4883,6 +4927,7 @@ void VulkanRenderer::RecreateSwapchain(bool mainWindow, bool skipCreate)
 	Vector2i size;
 	if (mainWindow)
 	{
+		ProcessDeferredImguiTextureDeletes(/*forceDrainAfterIdle=*/true);
 		ImGui_ImplVulkan_Shutdown();
 		WindowSystem::GetWindowPhysSize(size.x, size.y);
 	}
@@ -5540,6 +5585,7 @@ void VulkanRenderer::ProcessDestructionQueue()
 		++it;
 	}
 	m_spinlockDestructionQueue.unlock();
+	ProcessDeferredImguiTextureDeletes(/*forceDrainAfterIdle=*/false);
 }
 
 void VulkanRenderer::ForceDrainDestructionQueueForShutdown() noexcept
