@@ -2638,10 +2638,24 @@ namespace
 		}
 
 		// 6. CSS Win Stars = Games/Set Wins (Rooms + 1v1 Unranked/Direct/Ranked)
+		// Retail chara_base.lm win_mc exposes "off" + "win_1".."win_1000" and cross_f.rpx
+		// (0x03017ce8..0x03017d64) caps the counter at 999.
 		{
 			CHECK(ClampCssWinStarCount(0u) == 0u, "0 wins -> 0 stars (off)");
 			CHECK(ClampCssWinStarCount(1u) == 1u && ClampCssWinStarCount(9u) == 9u, "1..9 wins -> 1..9 stars");
-			CHECK(ClampCssWinStarCount(10u) == 9u && ClampCssWinStarCount(999u) == 9u, ">9 wins clamps to win_9");
+			CHECK(ClampCssWinStarCount(10u) == 10u && ClampCssWinStarCount(13u) == 13u &&
+			      ClampCssWinStarCount(14u) == 14u && ClampCssWinStarCount(18u) == 18u,
+				"Bug #415: double-digit wins (10, 13, 14, 18) map 1:1 to win_10..win_18 instead of clamping at 9");
+			CHECK(ClampCssWinStarCount(99u) == 99u && ClampCssWinStarCount(100u) == 100u &&
+			      ClampCssWinStarCount(999u) == 999u,
+				"Up to retail 999 cap maps 1:1 to win_99..win_999");
+			CHECK(ClampCssWinStarCount(1000u) == 999u && ClampCssWinStarCount(0xFFFFu) == 999u,
+				">999 wins clamps cleanly to retail 999 max (win_999)");
+			char maxLabel[16]{};
+			const int maxLabelLen = std::snprintf(maxLabel, sizeof(maxLabel), "win_%u", ClampCssWinStarCount(0xFFFFu));
+			CHECK(maxLabelLen > 0 && static_cast<size_t>(maxLabelLen) < sizeof(maxLabel) &&
+			      std::string(maxLabel) == "win_999",
+				"Formatted max win label fits cleanly inside 16-byte kOffWinLabelScratch");
 
 			uint16_t p0 = 99u, p1 = 99u;
 			Compute1v1CssWinStars(/*paired=*/false, 0, 3u, 2u, p0, p1);

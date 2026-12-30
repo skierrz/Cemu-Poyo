@@ -11421,10 +11421,13 @@ namespace Smash4Online
 		return true;
 	}
 
-	// Native Smash 4 chara_base.lm win_mc exposes "off" (0) and "win_1".."win_9" (1..9).
+	// Native Smash 4 chara_base.lm win_mc (charId=376) exposes "off" (0) and "win_1".."win_1000",
+	// and retail USA v304 cross_f.rpx (0x03017ce8..0x03017d64) caps the counter at 999.
+	inline constexpr uint32_t kCssWinStarMax = 999u;
+
 	inline constexpr uint32_t ClampCssWinStarCount(uint16_t wins) noexcept
 	{
-		return (wins == 0u) ? 0u : ((wins > 9u) ? 9u : static_cast<uint32_t>(wins));
+		return (wins == 0u) ? 0u : ((wins > kCssWinStarMax) ? kCssWinStarMax : static_cast<uint32_t>(wins));
 	}
 
 	// Maps 1v1 match-slot win counts (g_setWins[0..1]) onto visual CSS panels (Panel 0 = Local,

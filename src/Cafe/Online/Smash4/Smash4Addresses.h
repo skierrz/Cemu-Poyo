@@ -434,7 +434,7 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kOffLockHandleScratch = 0x10090u;    // 8-byte LumenMC handle
 	constexpr uint32_t kOffSlotEntry92Scratch = 0x10100u;   // 92-byte CSS::commitSlotEntry payload
 	constexpr uint32_t kOffCpuDialHandleScratch = 0x10180u; // 8-byte CPU dial LumenMC handle
-	constexpr uint32_t kOffWinLabelScratch = 0x10200u;      // 16-byte ASCII "win_1".."win_9"
+	constexpr uint32_t kOffWinLabelScratch = 0x10200u;      // 16-byte ASCII "win_1".."win_999"
 	constexpr uint32_t kOffSssChildNameScratch = 0x10220u;  // 32-byte ASCII child name
 	constexpr uint32_t kOffSssHandleScratch = 0x10250u;     // 8-byte SSS child LumenMC handle
 	constexpr uint32_t kOffSssTmpHandleScratch = 0x10260u;  // 8-byte SSS raw root handle
