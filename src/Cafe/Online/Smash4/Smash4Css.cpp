@@ -2926,10 +2926,13 @@ namespace Smash4Online::Detail
 		//    never clobbers a newly selected Mii (including switching back to default slot 0/1/2).
 		const uint32_t cursorObj = ctx.gpr[4];
 		const uint32_t miiSaveSlot = ctx.gpr[6];
-		if (cursorObj >= 0x10000000u && memory_isAddressRangeAccessible(cursorObj + 0x20u, 0x24u))
+		uint32_t effectiveHeldCoin = 0u;
+		uint8_t slotIdx = 0xFFu;
+		if (cursorObj >= 0x10000000u && memory_isAddressRangeAccessible(cursorObj + 0x1Cu, 0x28u))
 		{
-			const uint8_t slotIdx = ReadU8(cursorObj + 0x40u);
+			slotIdx = ReadU8(cursorObj + 0x40u);
 			const uint32_t curHeldCoin = ReadBE32(cursorObj + 0x20u);
+			effectiveHeldCoin = curHeldCoin;
 			if (curHeldCoin < 0x10000000u && slotIdx < 4u &&
 			    memory_isAddressRangeAccessible(kVaCssCursorManagerPtr, 4u))
 			{
@@ -2942,11 +2945,24 @@ namespace Smash4Online::Detail
 					if (resolvedCoin >= 0x10000000u && IsGuestWritable(cursorObj + 0x20u, 4u))
 					{
 						WriteBE32(cursorObj + 0x20u, resolvedCoin);
+						effectiveHeldCoin = resolvedCoin;
 						cemuLog_log(LogType::Force,
 							"[Smash4OnlineUI] onMiiSelected restored null cursor->heldCoin for slot={} (coin=0x{:08x})",
 							static_cast<unsigned>(slotIdx), resolvedCoin);
 					}
 				}
+			}
+			if (ShouldAbortMiiSelectedNullCoin(effectiveHeldCoin))
+			{
+				// Close Mii select dialog state cleanly (retail 0x0204CBD4..0x0204CBDC: *(cursorObj->owner + 0x14) = 9)
+				// instead of entering selectFighterAndDropCoin -> CssCoin::getPos(NULL + 0x10).
+				const uint32_t ownerObj = ReadBE32(cursorObj + 0x1Cu);
+				if (ownerObj >= 0x10000000u && IsGuestWritable(ownerObj + 0x14u, 4u))
+					WriteBE32(ownerObj + 0x14u, 9u);
+				cemuLog_log(LogType::Force,
+					"[Smash4OnlineUI] onMiiSelected aborted: unrecoverable null cursor->heldCoin (slot={} cursor=0x{:08x})",
+					static_cast<unsigned>(slotIdx), cursorObj);
+				return PoyoBridge::GuestHookAction::Return;
 			}
 			if (miiSaveSlot < ForGloryOnline::Hygiene::kMaxValidMiiSaveSlots && slotIdx < 4u)
 			{

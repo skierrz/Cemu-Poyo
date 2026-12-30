@@ -3031,4 +3031,35 @@ namespace ForGloryOnline::Hygiene
 	{
 		return enteringNativeRules || exitingToCss;
 	}
+
+	// Authoritative Game 2+ stage pool builder for StageSetupBeginCustom:
+	// preserves starter-first order, appends every extra counterpick (deduplicated),
+	// and appends explicit Omega counterpicks (deduplicated) when !freePickAllStages.
+	// Mirrors StageSetupBegin() and RankedSssPlugin so disjoint Room rulesets (e.g. 4xM 5
+	// starters + 5 extra counterpicks, Vanilla 5 starters + 4 counterpicks, or starters-only
+	// custom rulesets with empty counterpicks) never drop starters or retain stale hardcoded
+	// Vanilla defaults on Game 2+.
+	inline std::vector<uint8_t> BuildStageSetupCounterpickPool(
+		const std::vector<uint8_t>& starters,
+		const std::vector<uint16_t>& extraCounterpicks,
+		const std::vector<uint8_t>& omegaStages,
+		bool freePickAllStages)
+	{
+		std::vector<uint8_t> pool;
+		pool.reserve(starters.size() + extraCounterpicks.size() + (freePickAllStages ? 0u : omegaStages.size()));
+		auto pushUnique = [&](uint8_t s8) {
+			if (std::find(pool.begin(), pool.end(), s8) == pool.end())
+				pool.push_back(s8);
+		};
+		for (uint8_t s : starters)
+			pushUnique(s);
+		for (uint16_t cp : extraCounterpicks)
+			pushUnique(static_cast<uint8_t>(cp & 0xFFu));
+		if (!freePickAllStages)
+		{
+			for (uint8_t om : omegaStages)
+				pushUnique(om);
+		}
+		return pool;
+	}
 } // namespace ForGloryOnline::Hygiene

@@ -1922,22 +1922,24 @@ namespace ForGloryOnline::CoreBackend
 		{
 			Detail::g_stage.starters.clear();
 			for (uint16_t s : starters)
-				Detail::g_stage.starters.push_back(static_cast<uint8_t>(s & 0xFFu));
-		}
-		if (!counterpicks.empty())
-		{
-			Detail::g_stage.counterpicks.clear();
-			for (uint16_t s : counterpicks)
 			{
 				const uint8_t s8 = static_cast<uint8_t>(s & 0xFFu);
-				if (std::find(Detail::g_stage.counterpicks.begin(), Detail::g_stage.counterpicks.end(), s8) ==
-				    Detail::g_stage.counterpicks.end())
+				if (std::find(Detail::g_stage.starters.begin(), Detail::g_stage.starters.end(), s8) ==
+				    Detail::g_stage.starters.end())
 				{
-					Detail::g_stage.counterpicks.push_back(s8);
+					Detail::g_stage.starters.push_back(s8);
 				}
 			}
 		}
-		if (!freePickAllStages)
+		if (!starters.empty() || !counterpicks.empty())
+		{
+			Detail::g_stage.counterpicks = ForGloryOnline::Hygiene::BuildStageSetupCounterpickPool(
+				Detail::g_stage.starters,
+				counterpicks,
+				Detail::g_stage.omegaStages,
+				freePickAllStages);
+		}
+		else if (!freePickAllStages)
 		{
 			for (uint8_t om : Detail::g_stage.omegaStages)
 			{

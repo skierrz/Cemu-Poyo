@@ -39,6 +39,7 @@ namespace fs = std::filesystem;
 #include "Cafe/Rollback/RollbackGameOpt.h"
 #include "Cafe/Rollback/RollbackNet.h"
 #include "Cafe/Rollback/RollbackPerfTelemetry.h"
+#include "Cafe/TitleList/AppXmlParsePolicy.h"
 
 #include "smash4_online/host.h"
 #include "smash4_online/matchmaking_client.h"
@@ -23191,6 +23192,142 @@ namespace
 
 		std::printf("  [PASS] Suite 98: 0.3.30 Single-Starter Room Stage Strike Auto-Decide & Room Bar Native-Rules Focus\n");
 	}
+
+	static void TestV0331Bug375Game2StartersPool()
+	{
+		// Exact Bug #375 reproduction:
+		// 4xM custom/builtin Room ruleset passes disjoint 5 starters + 5 extra counterpicks
+		// (via ResolveEffectiveRoomStagelist -> StageSetupBeginCustom).
+		// Game 1 strikes the 5 starters down to T&C (29), P1 wins -> Game 2 MUST offer all 10 stages
+		// (5 starters + 5 counterpicks) so banning starter stage 19 (Orbital Gate) is ACCEPTED.
+		{
+			const std::vector<uint16_t> fourXmStarters = { 1u, 19u, 22u, 30u, 29u };
+			const std::vector<uint16_t> fourXmExtraCps = { 3u, 41u, 10u, 21u, 54u };
+			ForGloryOnline::CoreBackend::StageSetupBeginCustom(
+				/*localPort=*/0, /*bestOf=*/3u,
+				fourXmStarters, fourXmExtraCps,
+				/*strikes=*/{ 1u, 2u, 1u }, /*bans=*/3u, /*dsr=*/true,
+				/*anyonePicks=*/false, /*alternateStages=*/false,
+				/*freePickAllStages=*/false, /*isDoubles=*/false);
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(1u));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(1, 19u));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(1, 30u));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(22u));
+			const auto g1Done = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(g1Done.decidedStage == 29u);
+
+			ForGloryOnline::CoreBackend::StageSetupOnGameResult(/*winnerPort=*/0u, /*stageId=*/29u);
+			const auto g2 = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(g2.active && g2.game == 2u && g2.myTurn);
+			BFG_CHECK(g2.page.size() == 10u);
+			BFG_CHECK(g2.selectable.size() == 10u);
+			// Banning starter Orbital Gate (19) failed on 0.3.27..0.3.30 with selectableCount=5.
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(19u));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(22u));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(3u));
+			// Loser (P2) can pick a remaining starter (1 = Battlefield) on Game 2.
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(1, 1u));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupCurrent().decidedStage == 1u);
+			ForGloryOnline::CoreBackend::StageSetupEnd();
+		}
+
+		// Starters-only custom Room ruleset (empty counterpicks): Game 2 MUST use the room's own
+		// starters, never leaking hardcoded Vanilla default counterpicks {1,2,30,29,20,48,43,31,49}.
+		{
+			const std::vector<uint16_t> customStarters = { 1u, 19u, 22u };
+			ForGloryOnline::CoreBackend::StageSetupBeginCustom(
+				/*localPort=*/0, /*bestOf=*/3u,
+				customStarters, /*counterpicks=*/{},
+				/*strikes=*/{ 1u, 1u }, /*bans=*/1u, /*dsr=*/false,
+				/*anyonePicks=*/false, /*alternateStages=*/false,
+				/*freePickAllStages=*/false, /*isDoubles=*/false);
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(1u));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(1, 19u));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupCurrent().decidedStage == 22u);
+
+			ForGloryOnline::CoreBackend::StageSetupOnGameResult(/*winnerPort=*/0u, /*stageId=*/22u);
+			const auto g2 = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(g2.active && g2.game == 2u);
+			BFG_CHECK(std::find(g2.page.begin(), g2.page.end(), 19u) != g2.page.end());
+			BFG_CHECK(std::find(g2.page.begin(), g2.page.end(), 22u) != g2.page.end());
+			BFG_CHECK(std::find(g2.page.begin(), g2.page.end(), 20u) == g2.page.end());
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(19u));
+			ForGloryOnline::CoreBackend::StageSetupEnd();
+		}
+
+		// Vanilla Room (4GLORY1V1) disjoint 5 starters + 4 counterpicks + explicit Omega stages:
+		// Game 2 MUST include all 9 stages with zero duplicates, allowing banning/picking starters.
+		{
+			const std::vector<uint16_t> vanillaStarters = { 1u, 2u, 30u, 29u, 20u };
+			const std::vector<uint16_t> vanillaExtraCps = { 48u, 43u, 31u, 49u };
+			ForGloryOnline::CoreBackend::StageSetupBeginCustom(
+				/*localPort=*/0, /*bestOf=*/3u,
+				vanillaStarters, vanillaExtraCps,
+				/*strikes=*/{ 1u, 2u, 1u }, /*bans=*/1u, /*dsr=*/true,
+				/*anyonePicks=*/false, /*alternateStages=*/false,
+				/*freePickAllStages=*/false, /*isDoubles=*/false);
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(1u));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(1, 2u));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(1, 30u));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(29u));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupCurrent().decidedStage == 20u);
+
+			ForGloryOnline::CoreBackend::StageSetupOnGameResult(/*winnerPort=*/0u, /*stageId=*/20u);
+			const auto g2 = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(g2.active && g2.game == 2u && g2.page.size() == 9u && g2.selectable.size() == 9u);
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(2u));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(1, 1u));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupCurrent().decidedStage == 1u);
+			ForGloryOnline::CoreBackend::StageSetupEnd();
+		}
+
+		// Direct helper parity: pre-unioned callers stay deduplicated in starter-first order.
+		{
+			const auto pool = ForGloryOnline::Hygiene::BuildStageSetupCounterpickPool(
+				{ 1u, 19u, 22u, 30u, 29u },
+				{ 1u, 19u, 3u, 41u, 10u, 21u, 54u },
+				{ 41u, 99u },
+				/*freePickAllStages=*/false);
+			const std::vector<uint8_t> expected = { 1u, 19u, 22u, 30u, 29u, 3u, 41u, 10u, 21u, 54u, 99u };
+			BFG_CHECK(pool == expected);
+
+			const auto freePool = ForGloryOnline::Hygiene::BuildStageSetupCounterpickPool(
+				{ 1u, 2u }, { 3u }, { 43u }, /*freePickAllStages=*/true);
+			const std::vector<uint8_t> expectedFree = { 1u, 2u, 3u };
+			BFG_CHECK(freePool == expectedFree);
+		}
+
+		// Bug #384 hardening: TitleListPolicy::TryParseAppXmlUnsigned fails closed on empty/malformed/
+		// negative/overflowing XML tags instead of throwing uncaught std::stoull exceptions.
+		{
+			uint64_t val = 0;
+			BFG_CHECK(TitleListPolicy::TryParseAppXmlUnsigned("0005000010144F00", 16, val) && val == 0x0005000010144F00ull);
+			BFG_CHECK(TitleListPolicy::TryParseAppXmlUnsigned("  0130 \n", 16, val) && val == 0x0130ull);
+			BFG_CHECK(TitleListPolicy::TryParseAppXmlUnsigned("0x80000000", 16, val) && val == 0x80000000ull);
+			BFG_CHECK(TitleListPolicy::TryParseAppXmlUnsigned("21204", 10, val) && val == 21204ull);
+			BFG_CHECK(!TitleListPolicy::TryParseAppXmlUnsigned("", 16, val));
+			BFG_CHECK(!TitleListPolicy::TryParseAppXmlUnsigned("   ", 10, val));
+			BFG_CHECK(!TitleListPolicy::TryParseAppXmlUnsigned("NOTHEX", 16, val));
+			BFG_CHECK(!TitleListPolicy::TryParseAppXmlUnsigned("0x", 16, val));
+			BFG_CHECK(!TitleListPolicy::TryParseAppXmlUnsigned("-1", 10, val));
+			BFG_CHECK(!TitleListPolicy::TryParseAppXmlUnsigned("+5", 10, val));
+			BFG_CHECK(!TitleListPolicy::TryParseAppXmlUnsigned("1234xyz", 16, val));
+			BFG_CHECK(!TitleListPolicy::TryParseAppXmlUnsigned("FFFFFFFFFFFFFFFF1", 16, val));
+			BFG_CHECK(!TitleListPolicy::TryParseAppXmlUnsigned("99999999999999999999999", 10, val));
+			BFG_CHECK(!TitleListPolicy::TryParseAppXmlUnsigned("10", 8, val));
+		}
+
+		// Bug #395 fail-closed guard: ShouldAbortMiiSelectedNullCoin aborts unrecoverable null coin pointers.
+		{
+			BFG_CHECK(Smash4Online::ShouldAbortMiiSelectedNullCoin(0u));
+			BFG_CHECK(Smash4Online::ShouldAbortMiiSelectedNullCoin(0x0FFFFFFFu));
+			BFG_CHECK(!Smash4Online::ShouldAbortMiiSelectedNullCoin(0x10000000u));
+			BFG_CHECK(Smash4Online::ShouldAbortMiiSelectedNullCoin(Smash4Online::ResolveMiiSelectedCoinPtr(0u, 0u)));
+			BFG_CHECK(!Smash4Online::ShouldAbortMiiSelectedNullCoin(Smash4Online::ResolveMiiSelectedCoinPtr(0u, 0x12345678u)));
+		}
+
+		std::printf("  [PASS] Suite 99: 0.3.31 Bug #375 Game 2+ Starters Pool, #384 AppXml Guard & #395 Null-Coin Guard\n");
+	}
 } // namespace
 
 int main()
@@ -23488,10 +23625,13 @@ int main()
 		std::printf("[97/98] TestV0330SuddenDeathLifecycleAndTeamsTieGate...\n");
 		std::fflush(stdout);
 		TestV0330SuddenDeathLifecycleAndTeamsTieGate();
-		std::printf("[98/98] TestV0330SingleStarterRoomStageStrikeAndRoomBarFocus...\n");
+		std::printf("[98/99] TestV0330SingleStarterRoomStageStrikeAndRoomBarFocus...\n");
 		std::fflush(stdout);
 		TestV0330SingleStarterRoomStageStrikeAndRoomBarFocus();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 98 SUITES PASSED\n");
+		std::printf("[99/99] TestV0331Bug375Game2StartersPool...\n");
+		std::fflush(stdout);
+		TestV0331Bug375Game2StartersPool();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 99 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

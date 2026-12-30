@@ -3895,6 +3895,14 @@ namespace Smash4Online
 		return 0u;
 	}
 
+	// Fail-closed guard for CharacterSelectSceneBase::onMiiSelected (0x0204CB30):
+	// if cursor->heldCoin remains null/invalid even after attempting CursorManager recovery,
+	// aborting before RunOriginal prevents a guaranteed NULL+0x10 read at CssCoin::getPos (0x028A2AF4).
+	inline constexpr bool ShouldAbortMiiSelectedNullCoin(uint32_t effectiveHeldCoin) noexcept
+	{
+		return effectiveHeldCoin < 0x10000000u;
+	}
+
 	// #373: Retail PauseMenu State 4 -> State 6 spawns PhotoSaveTask::Start (0x02652EB8) ->
 	// PhotoSaveTask::Run (0x02652904) without checking CanTakeSnapshot (0x02677778). Cancel the
 	// task immediately as finished/failed (running=0, finished=1, result=-1) for both offline and
