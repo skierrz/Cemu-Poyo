@@ -103,10 +103,12 @@ namespace Smash4Online::Detail
 			g_lrasHoldFrames = 0;
 			g_lrasLastSimFrame = UINT64_MAX;
 			g_lrasAbortSimFrame = -1;
+			g_remoteLrasAbortLatched = false;
 		}
 		else if (next == MatchLifecyclePhase::MatchEndedPendingExit)
 		{
 			g_peerDisconnectedLatched = false;
+			g_remoteLrasAbortLatched = false;
 			g_disconnectCountdownFrames = 0;
 			g_lrasHoldFrames = 0;
 		}
@@ -841,6 +843,7 @@ namespace Smash4Online::Detail
 	int g_lrasHoldFrames = 0;
 	uint64_t g_lrasLastSimFrame = UINT64_MAX;
 	int32_t g_lrasAbortSimFrame = -1;
+	bool g_remoteLrasAbortLatched = false;
 	bool g_peerDisconnectedLatched = false;
 	int g_disconnectCountdownFrames = 0;
 	bool g_finalizeWinnerSeen = false;

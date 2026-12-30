@@ -452,9 +452,58 @@ namespace Rollback
 	// -------------------------------------------------------------------------
 	inline constexpr uint8_t kSetupActionDesyncDigestV2 = 0x54u;
 	inline constexpr uint8_t kSetupActionDesyncAbort = 0x55u;
+	inline constexpr uint8_t kSetupActionLrasAbort = 0x56u;
 	inline constexpr size_t kDesyncDigestV2WireBytes = 22u;
 	inline constexpr size_t kDesyncDigestV3WireBytes = 175u;
 	inline constexpr size_t kDesyncAbortWireBytes = 12u;
+	inline constexpr size_t kLrasAbortWireBytes = 8u;
+
+	struct LrasAbortNotice
+	{
+		int32_t frame = -1;
+		int32_t peerSlot = -1; // Authenticated sender slot (0..7) on receive
+		uint8_t flags = 0u;
+		bool valid = false;
+	};
+
+	inline bool EncodeLrasAbortWire(int32_t frame,
+	                                uint8_t flags,
+	                                std::array<uint8_t, kLrasAbortWireBytes>& out) noexcept
+	{
+		if (frame < 0)
+			return false;
+		out[0] = 'L';
+		out[1] = 'A';
+		out[2] = 1u;
+		out[3] = flags;
+		const uint32_t f = static_cast<uint32_t>(frame);
+		out[4] = static_cast<uint8_t>((f >> 24u) & 0xFFu);
+		out[5] = static_cast<uint8_t>((f >> 16u) & 0xFFu);
+		out[6] = static_cast<uint8_t>((f >> 8u) & 0xFFu);
+		out[7] = static_cast<uint8_t>(f & 0xFFu);
+		return true;
+	}
+
+	inline bool DecodeLrasAbortWire(const uint8_t* data, size_t len, LrasAbortNotice& out) noexcept
+	{
+		out = LrasAbortNotice{};
+		if (data == nullptr || len < kLrasAbortWireBytes ||
+		    data[0] != 'L' || data[1] != 'A' || data[2] != 1u)
+		{
+			return false;
+		}
+		const uint32_t f =
+			(static_cast<uint32_t>(data[4]) << 24u) |
+			(static_cast<uint32_t>(data[5]) << 16u) |
+			(static_cast<uint32_t>(data[6]) << 8u) |
+			static_cast<uint32_t>(data[7]);
+		if (f > 10000000u)
+			return false;
+		out.flags = data[3];
+		out.frame = static_cast<int32_t>(f);
+		out.valid = true;
+		return true;
+	}
 
 	struct DesyncAbortNotice
 	{
@@ -523,12 +572,27 @@ namespace Rollback
 	inline constexpr uint32_t ResolveDesyncActionOutboundMatchIndex(
 		uint8_t actionKind, uint32_t requestedMatchIndex, uint32_t activeMatchIndex) noexcept
 	{
-		if ((actionKind == kSetupActionDesyncAbort || actionKind == kSetupActionDesyncDigestV2) &&
+		if ((actionKind == kSetupActionDesyncAbort ||
+		     actionKind == kSetupActionDesyncDigestV2 ||
+		     actionKind == kSetupActionLrasAbort) &&
 		    requestedMatchIndex == 0u)
 		{
 			return activeMatchIndex;
 		}
 		return requestedMatchIndex;
+	}
+
+	// Computes the Frame-0 ready barrier timeout in microseconds: preserves short custom
+	// test timeouts (< 5s), while widening production timeouts to >= 15s so asymmetric
+	// cold-shader / slow-HDD BattleScene loads do not time out prematurely at Frame 0.
+	// Explicit peer kDisconnect still aborts the barrier immediately in < 1 ms.
+	inline constexpr uint64_t ComputeFrame0BarrierTimeoutUs(uint64_t disconnectTimeoutUs) noexcept
+	{
+		if (disconnectTimeoutUs == 0u)
+			return 15'000'000ull;
+		if (disconnectTimeoutUs < 5'000'000ull)
+			return disconnectTimeoutUs;
+		return (disconnectTimeoutUs > 15'000'000ull) ? disconnectTimeoutUs : 15'000'000ull;
 	}
 
 	struct DesyncDigestV2Summary
@@ -740,6 +804,8 @@ namespace Rollback
 	bool GetLastWiiuNetDesyncPeerSlot(int32_t& peerSlotOut) noexcept;
 	bool GetLastWiiuNetRemoteDesyncAbort(int32_t& frameOut, int32_t& peerSlotOut) noexcept;
 	void RecordWiiuNetRemoteDesyncAbortForTest(int32_t fromSlot, int32_t frame) noexcept;
+	bool GetLastWiiuNetRemoteLrasAbort(int32_t& frameOut, int32_t& peerSlotOut) noexcept;
+	void RecordWiiuNetRemoteLrasAbortForTest(int32_t fromSlot, int32_t frame) noexcept;
 	bool GetLastWiiuNetRemoteDesyncDigest(DesyncDigestV2Summary& out) noexcept;
 	bool GetLastWiiuNetRemoteDesyncDigestForPeer(int32_t peerSlot, DesyncDigestV2Summary& out) noexcept;
 

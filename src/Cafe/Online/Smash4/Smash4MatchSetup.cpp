@@ -2096,6 +2096,7 @@ namespace Smash4Online::Detail
 		g_gameEndSlowMoCompleted = false;
 		// Clear any race-latched disconnect / LRAS timers the instant a non-Sudden-Death result latches.
 		g_peerDisconnectedLatched = false;
+		g_remoteLrasAbortLatched = false;
 		g_disconnectCountdownFrames = 0;
 		g_lrasHoldFrames = 0;
 

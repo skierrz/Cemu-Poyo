@@ -5567,13 +5567,16 @@ namespace Smash4Online
 		bool localLrasAbort,
 		bool matchEndedNormally,
 		bool preMatchTimedOut,
-		bool endedNoContest = false) noexcept
+		bool endedNoContest = false,
+		bool confirmedLrasAbort = false) noexcept
 	{
 		if (preMatchTimedOut)
 			return "timeout";
 		if (desyncDetected)
 			return "desync";
 		if (endedNoContest)
+			return "lras";
+		if (confirmedLrasAbort && !matchEndedNormally)
 			return "lras";
 		if (peerDisconnected && !matchEndedNormally)
 			return "disconnect";
@@ -12255,6 +12258,25 @@ namespace Smash4Online
 		bool isPeerDiscAbort = false;
 		bool isLocalLrasAbort = false;
 	};
+
+	// Preserve the already-opened pre-match relay socket (g_persistentPreMatchRelay) when exiting
+	// Practice-while-queuing after ExchangePreMatchPicks succeeded (including PendingPingCheck,
+	// S4CP, S4SS, or direct launch); only tear it down on Mismatch or manual Practice cancellation.
+	inline constexpr bool ShouldPreservePreMatchTransportOnPracticeExit(
+		bool matchPreMatchSucceeded,
+		bool manualPracticeCancel) noexcept
+	{
+		return matchPreMatchSucceeded && !manualPracticeCancel;
+	}
+
+	// Returns true ONLY when an incoming remote kSetupActionLrasAbort is permitted to trigger
+	// an immediate clean LRAS exit (strictly blocked in Ranked and after desync latch).
+	inline constexpr bool ShouldAcceptRemoteLrasAbortForMatch(
+		bool rankedMode,
+		bool desyncDetectedInGame) noexcept
+	{
+		return IsManualLrasAllowedForMatch(rankedMode) && !desyncDetectedInGame;
+	}
 
 	// Once in-game desync is latched (locally or via remote kSetupActionDesyncAbort),
 	// mutual desync ALWAYS takes priority over peer disconnect so Peer B posts kind="desync"

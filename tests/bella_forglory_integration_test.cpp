@@ -13,6 +13,7 @@ namespace fs = std::filesystem;
 
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+#include "Cafe/Online/ForGlory/CoreBackendNatTraversal.h"
 #include "Cafe/Online/ForGlory/CoreBackendSpectate.h"
 #include "Cafe/Online/ForGlory/DesyncReportWriter.h"
 #include "Cafe/Online/ForGlory/ForGloryChatClient.h"
@@ -23403,6 +23404,191 @@ namespace
 
 		std::printf("  [PASS] Suite 99: 0.3.31 Bug #375 Game 2+ Starters Pool, #384 AppXml Guard & #395 Null-Coin Guard\n");
 	}
+
+	// =========================================================================
+	// Suite 100: 0.3.31 Practice-While-Queuing Transport Preservation, Synchronized
+	//            LRAS Abort Wire Protocol, Dead-Peer Failover Route Attribution,
+	//            and Frame-0 Barrier Slow-Load Timeout Widening
+	// =========================================================================
+	void TestV0331PracticeExitLrasSyncRouteAndBarrierFixes()
+	{
+		// 1) Practice-while-queuing exit preserves g_persistentPreMatchRelay when pre-match
+		//    succeeded (PendingPingCheck / S4CP / S4SS / direct launch), and tears down only
+		//    on Mismatch or manual Practice cancel.
+		BFG_CHECK(Smash4Online::ShouldPreservePreMatchTransportOnPracticeExit(true, false));
+		BFG_CHECK(!Smash4Online::ShouldPreservePreMatchTransportOnPracticeExit(false, false));
+		BFG_CHECK(!Smash4Online::ShouldPreservePreMatchTransportOnPracticeExit(true, true));
+		BFG_CHECK(!Smash4Online::ShouldPreservePreMatchTransportOnPracticeExit(false, true));
+		{
+			// Live transport proof (red before fix): StopSession(preserveTransport=true) MUST NOT
+			// invoke CancelPreMatchAsync() (which transitions Idle -> Canceled and closes
+			// g_persistentPreMatchRelay with a 3x kDisconnect burst!). StopSession(false) MUST cancel.
+			using St = Rollback::PreMatchConnectState;
+			ForGloryOnline::CoreBackend::Detail::WiiuNetCoreTransport transport;
+			BFG_CHECK(transport.PollPreMatchAsync() == St::Idle);
+			transport.StopSession(/*preserveTransport=*/true);
+			BFG_CHECK(transport.PollPreMatchAsync() == St::Idle);
+			transport.StopSession(/*preserveTransport=*/false);
+			BFG_CHECK(transport.PollPreMatchAsync() == St::Canceled);
+		}
+
+		// 2) Synchronized kSetupActionLrasAbort wire codec, matchIndex stamping, and Ranked firewall.
+		{
+			std::array<uint8_t, Rollback::kLrasAbortWireBytes> wire{};
+			BFG_CHECK(!Rollback::EncodeLrasAbortWire(-1, 0u, wire));
+			BFG_CHECK(Rollback::EncodeLrasAbortWire(4217, 1u, wire));
+			BFG_CHECK(wire[0] == 'L' && wire[1] == 'A' && wire[2] == 1u && wire[3] == 1u);
+
+			Rollback::LrasAbortNotice decoded{};
+			BFG_CHECK(Rollback::DecodeLrasAbortWire(wire.data(), wire.size(), decoded));
+			BFG_CHECK(decoded.valid && decoded.frame == 4217 && decoded.flags == 1u);
+
+			// Corrupt magic, version, truncated length, or out-of-range frame must fail closed.
+			BFG_CHECK(!Rollback::DecodeLrasAbortWire(nullptr, wire.size(), decoded));
+			BFG_CHECK(!Rollback::DecodeLrasAbortWire(wire.data(), wire.size() - 1u, decoded));
+			auto badMagic = wire;
+			badMagic[0] = 'X';
+			BFG_CHECK(!Rollback::DecodeLrasAbortWire(badMagic.data(), badMagic.size(), decoded));
+			auto badFrame = wire;
+			badFrame[4] = 0xFFu;
+			BFG_CHECK(!Rollback::DecodeLrasAbortWire(badFrame.data(), badFrame.size(), decoded));
+
+			// matchIndex stamping prevents stale Game 1 LRAS bursts from firing on Game 2.
+			BFG_CHECK(Rollback::ResolveDesyncActionOutboundMatchIndex(
+				Rollback::kSetupActionLrasAbort, 0u, 3u) == 3u);
+			BFG_CHECK(Rollback::ResolveDesyncActionOutboundMatchIndex(
+				Rollback::kSetupActionLrasAbort, 5u, 3u) == 5u);
+
+			// Global remote LRAS latch store roundtrip and reset parity.
+			Rollback::ResetLastWiiuNetDesyncDiagnostics();
+			int32_t rf = -1;
+			int32_t rs = -1;
+			BFG_CHECK(!Rollback::GetLastWiiuNetRemoteLrasAbort(rf, rs));
+			Rollback::RecordWiiuNetRemoteLrasAbortForTest(1, 1380);
+			BFG_CHECK(Rollback::GetLastWiiuNetRemoteLrasAbort(rf, rs));
+			BFG_CHECK(rf == 1380 && rs == 1);
+			// First-latched frame wins; invalid slot/frame ignored.
+			Rollback::RecordWiiuNetRemoteLrasAbortForTest(2, 1400);
+			BFG_CHECK(Rollback::GetLastWiiuNetRemoteLrasAbort(rf, rs) && rf == 1380 && rs == 1);
+			Rollback::ResetLastWiiuNetDesyncDiagnostics();
+			BFG_CHECK(!Rollback::GetLastWiiuNetRemoteLrasAbort(rf, rs));
+
+			// Ranked firewall: remote LRAS MUST NEVER be accepted in Ranked or after desync latch.
+			BFG_CHECK(!Smash4Online::ShouldAcceptRemoteLrasAbortForMatch(/*rankedMode=*/true, /*desync=*/false));
+			BFG_CHECK(!Smash4Online::ShouldAcceptRemoteLrasAbortForMatch(/*rankedMode=*/false, /*desync=*/true));
+			BFG_CHECK(Smash4Online::ShouldAcceptRemoteLrasAbortForMatch(/*rankedMode=*/false, /*desync=*/false));
+
+			// Telemetry end_reason: confirmed LRAS beats race-arriving peerDisconnected in non-Ranked,
+			// while unconfirmed disconnect / Ranked / desync / normal completion preserve existing behavior.
+			BFG_CHECK(std::string(Smash4Online::ResolveMatchTelemetryEndReason(
+				/*desync=*/false, /*peerDisc=*/true, /*localLras=*/true, /*normal=*/false,
+				/*timeout=*/false, /*noContest=*/false, /*confirmedLras=*/true)) == "lras");
+			BFG_CHECK(std::string(Smash4Online::ResolveMatchTelemetryEndReason(
+				/*desync=*/false, /*peerDisc=*/true, /*localLras=*/true, /*normal=*/false,
+				/*timeout=*/false, /*noContest=*/false, /*confirmedLras=*/false)) == "disconnect");
+			BFG_CHECK(std::string(Smash4Online::ResolveMatchTelemetryEndReason(
+				/*desync=*/true, /*peerDisc=*/true, /*localLras=*/true, /*normal=*/false,
+				/*timeout=*/false, /*noContest=*/false, /*confirmedLras=*/true)) == "desync");
+			BFG_CHECK(std::string(Smash4Online::ResolveMatchTelemetryEndReason(
+				/*desync=*/false, /*peerDisc=*/true, /*localLras=*/false, /*normal=*/true,
+				/*timeout=*/false, /*noContest=*/false, /*confirmedLras=*/true)) == "complete");
+
+			// Live 2P loopback UDP proof: sending kSetupActionLrasAbort immediately before
+			// Shutdown(sendDisconnectBurst=true) delivers BOTH remote LRAS notice and instant
+			// disconnect across the wire (< 500ms, zero 7s stall).
+			{
+				Rollback::WiiuNetAdapter a0, a1;
+				Rollback::WiiuNetConfig c0{}, c1{};
+				c0.mode = c1.mode = Rollback::WiiuNetWireMode::Smash4CrossplayHpad;
+				c0.sessionId = c1.sessionId = 0x4C524153u;
+				c0.numPlayers = c1.numPlayers = 2;
+				c0.localSlot = 0;
+				c1.localSlot = 1;
+				c0.localDelay = c1.localDelay = 1;
+				c0.maxRollback = c1.maxRollback = 4;
+				c0.disconnectTimeoutUs = 7'000'000ull;
+				c1.disconnectTimeoutUs = 7'000'000ull;
+				c0.bindHost = c1.bindHost = "127.0.0.1";
+				c0.listenPort = c1.listenPort = 0u;
+				std::string e0, e1;
+				BFG_CHECK(a0.OpenSocket(c0, e0));
+				BFG_CHECK(a1.OpenSocket(c1, e1));
+				BFG_CHECK(a0.SetPeer({ 1, "127.0.0.1", a1.BoundPort() }, e0));
+				BFG_CHECK(a1.SetPeer({ 0, "127.0.0.1", a0.BoundPort() }, e1));
+				std::atomic<bool> ok0{ false }, ok1{ false };
+				std::thread t0([&] { ok0.store(a0.CompleteHandshake(e0)); });
+				std::thread t1([&] { ok1.store(a1.CompleteHandshake(e1)); });
+				t0.join();
+				t1.join();
+				BFG_CHECK(ok0.load() && ok1.load());
+
+				Rollback::ResetLastWiiuNetDesyncDiagnostics();
+				std::array<uint8_t, Rollback::kLrasAbortWireBytes> liveLrasWire{};
+				BFG_CHECK(Rollback::EncodeLrasAbortWire(4217, 0u, liveLrasWire));
+				for (int b = 0; b < 3; ++b)
+				{
+					BFG_CHECK(a0.SendGameSetupAction(
+						Rollback::kSetupActionLrasAbort, 0xFFu,
+						std::span<const uint8_t>(liveLrasWire.data(), liveLrasWire.size()),
+						0u, Rollback::WiiuNetAdapter::NowUs()));
+				}
+				a0.Shutdown(/*sendDisconnectBurst=*/true);
+
+				int32_t gotFrame = -1;
+				int32_t gotSlot = -1;
+				bool gotLras = false;
+				bool gotDisc = false;
+				const auto tStart = std::chrono::steady_clock::now();
+				for (int iter = 0; iter < 50; ++iter)
+				{
+					a1.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+					gotLras = Rollback::GetLastWiiuNetRemoteLrasAbort(gotFrame, gotSlot);
+					gotDisc = a1.IsDisconnected();
+					if (gotLras && gotDisc)
+						break;
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+				const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+					std::chrono::steady_clock::now() - tStart).count();
+				BFG_CHECK(gotLras && gotFrame == 4217 && gotSlot == 0);
+				BFG_CHECK(gotDisc && elapsedMs < 500);
+				a1.Shutdown(/*sendDisconnectBurst=*/false);
+				Rollback::ResetLastWiiuNetDesyncDiagnostics();
+			}
+		}
+
+		// 3) Dead-peer failover telemetry: direct -> relay demotion NEVER sets switched_to_direct
+		//    and preserves direct-v4/direct-v6 when zero relayed peer packets arrived.
+		{
+			using ForGloryOnline::CoreBackend::NatTraversal::IsRouteUpgradeToDirect;
+			using ForGloryOnline::CoreBackend::NatTraversal::ShouldPreserveDirectRouteOnDeadPeerFailover;
+			using wiiunet::RelayRouteKind;
+
+			BFG_CHECK(IsRouteUpgradeToDirect(RelayRouteKind::kRegionalRelay, RelayRouteKind::kDirectP2P));
+			BFG_CHECK(IsRouteUpgradeToDirect(RelayRouteKind::kRegionalRelay, RelayRouteKind::kDirectIPv6));
+			BFG_CHECK(!IsRouteUpgradeToDirect(RelayRouteKind::kDirectP2P, RelayRouteKind::kRegionalRelay));
+			BFG_CHECK(!IsRouteUpgradeToDirect(RelayRouteKind::kDirectIPv6, RelayRouteKind::kRegionalRelay));
+			BFG_CHECK(!IsRouteUpgradeToDirect(RelayRouteKind::kUnconnected, RelayRouteKind::kDirectP2P));
+			BFG_CHECK(!IsRouteUpgradeToDirect(RelayRouteKind::kDirectP2P, RelayRouteKind::kDirectIPv6));
+
+			BFG_CHECK(ShouldPreserveDirectRouteOnDeadPeerFailover("direct-v4", RelayRouteKind::kRegionalRelay, 0u));
+			BFG_CHECK(ShouldPreserveDirectRouteOnDeadPeerFailover("direct-v6", RelayRouteKind::kRegionalRelay, 0u));
+			BFG_CHECK(!ShouldPreserveDirectRouteOnDeadPeerFailover("direct-v4", RelayRouteKind::kRegionalRelay, 1u));
+			BFG_CHECK(!ShouldPreserveDirectRouteOnDeadPeerFailover("relay", RelayRouteKind::kRegionalRelay, 0u));
+			BFG_CHECK(!ShouldPreserveDirectRouteOnDeadPeerFailover("", RelayRouteKind::kRegionalRelay, 0u));
+		}
+
+		// 4) Frame-0 ready barrier timeout protects slow-load PCs (>= 15s) while keeping short test timeouts intact.
+		{
+			BFG_CHECK(Rollback::ComputeFrame0BarrierTimeoutUs(0u) == 15'000'000ull);
+			BFG_CHECK(Rollback::ComputeFrame0BarrierTimeoutUs(7'000'000ull) == 15'000'000ull);
+			BFG_CHECK(Rollback::ComputeFrame0BarrierTimeoutUs(20'000'000ull) == 20'000'000ull);
+			BFG_CHECK(Rollback::ComputeFrame0BarrierTimeoutUs(1'500'000ull) == 1'500'000ull);
+			BFG_CHECK(Rollback::ComputeFrame0BarrierTimeoutUs(5'000'000ull) == 15'000'000ull);
+		}
+
+		std::printf("  [PASS] Suite 100: 0.3.31 Practice Transport Preservation, Synced LRAS Wire, Route Attribution & Frame-0 Barrier\n");
+	}
 } // namespace
 
 int main()
@@ -23703,10 +23889,13 @@ int main()
 		std::printf("[98/99] TestV0330SingleStarterRoomStageStrikeAndRoomBarFocus...\n");
 		std::fflush(stdout);
 		TestV0330SingleStarterRoomStageStrikeAndRoomBarFocus();
-		std::printf("[99/99] TestV0331Bug375Game2StartersPool...\n");
+		std::printf("[99/100] TestV0331Bug375Game2StartersPool...\n");
 		std::fflush(stdout);
 		TestV0331Bug375Game2StartersPool();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 99 SUITES PASSED\n");
+		std::printf("[100/100] TestV0331PracticeExitLrasSyncRouteAndBarrierFixes...\n");
+		std::fflush(stdout);
+		TestV0331PracticeExitLrasSyncRouteAndBarrierFixes();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 100 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

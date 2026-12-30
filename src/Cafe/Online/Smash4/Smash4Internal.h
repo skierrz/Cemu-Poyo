@@ -1009,6 +1009,7 @@ namespace Smash4Online::Detail
 	extern int g_lrasHoldFrames;
 	extern uint64_t g_lrasLastSimFrame;
 	extern int32_t g_lrasAbortSimFrame;
+	extern bool g_remoteLrasAbortLatched;
 	extern bool g_peerDisconnectedLatched;
 	extern int g_disconnectCountdownFrames;
 	extern bool g_finalizeWinnerSeen;

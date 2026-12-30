@@ -23,6 +23,9 @@ namespace Rollback
 			bool hasRemoteDesyncAbort = false;
 			int32_t remoteDesyncAbortFrame = -1;
 			int32_t remoteDesyncAbortPeerSlot = -1;
+			bool hasRemoteLrasAbort = false;
+			int32_t remoteLrasAbortFrame = -1;
+			int32_t remoteLrasAbortPeerSlot = -1;
 			std::array<DesyncDigestV2Summary, wiiunet::kMaxPlayers> remoteDigestsBySlot{};
 			std::array<bool, wiiunet::kMaxPlayers> hasRemoteDigestBySlot{};
 			int32_t lastRemoteDigestSlot = -1;
@@ -65,6 +68,20 @@ namespace Rollback
 				st.hasRemoteDesyncAbort = true;
 				st.remoteDesyncAbortFrame = frame;
 				st.remoteDesyncAbortPeerSlot = fromSlot;
+			}
+		}
+
+		void RecordRemoteLrasAbort(int32_t fromSlot, int32_t frame) noexcept
+		{
+			if (fromSlot < 0 || fromSlot >= wiiunet::kMaxPlayers || frame < 0)
+				return;
+			auto& st = DesyncDiagStore();
+			std::lock_guard lk(st.mtx);
+			if (!st.hasRemoteLrasAbort)
+			{
+				st.hasRemoteLrasAbort = true;
+				st.remoteLrasAbortFrame = frame;
+				st.remoteLrasAbortPeerSlot = fromSlot;
 			}
 		}
 
@@ -231,6 +248,9 @@ namespace Rollback
 		st.hasRemoteDesyncAbort = false;
 		st.remoteDesyncAbortFrame = -1;
 		st.remoteDesyncAbortPeerSlot = -1;
+		st.hasRemoteLrasAbort = false;
+		st.remoteLrasAbortFrame = -1;
+		st.remoteLrasAbortPeerSlot = -1;
 		st.remoteDigestsBySlot.fill(DesyncDigestV2Summary{});
 		st.hasRemoteDigestBySlot.fill(false);
 		st.lastRemoteDigestSlot = -1;
@@ -250,6 +270,22 @@ namespace Rollback
 	void RecordWiiuNetRemoteDesyncAbortForTest(int32_t fromSlot, int32_t frame) noexcept
 	{
 		RecordRemoteDesyncAbort(fromSlot, frame);
+	}
+
+	bool GetLastWiiuNetRemoteLrasAbort(int32_t& frameOut, int32_t& peerSlotOut) noexcept
+	{
+		auto& st = DesyncDiagStore();
+		std::lock_guard lk(st.mtx);
+		if (!st.hasRemoteLrasAbort || st.remoteLrasAbortFrame < 0)
+			return false;
+		frameOut = st.remoteLrasAbortFrame;
+		peerSlotOut = st.remoteLrasAbortPeerSlot;
+		return true;
+	}
+
+	void RecordWiiuNetRemoteLrasAbortForTest(int32_t fromSlot, int32_t frame) noexcept
+	{
+		RecordRemoteLrasAbort(fromSlot, frame);
 	}
 
 	bool GetLastWiiuNetDesyncFrame(int32_t& frameOut) noexcept
@@ -1331,6 +1367,15 @@ namespace Rollback
 		const bool wasRelayActive = m_relayActive.exchange(false, std::memory_order_acq_rel);
 		if (relayToClose)
 		{
+			if (sendDisconnectBurst && relayToClose->is_open())
+			{
+				// Synchronously drain queued bridge datagrams (kSetupActionLrasAbort,
+				// kSetupActionDesyncAbort, kDisconnect burst) onto the real WAN UDP socket
+				// before RelayClient::close() stops the worker thread and closes bridge_sock.
+				const uint64_t flushUs = NowUs();
+				relayToClose->poll_once(flushUs);
+				relayToClose->poll_once(flushUs + 1000ull);
+			}
 			relayToClose->attach_loop_watch(nullptr);
 			if (wasRelayActive || relayToClose->is_open())
 				relayToClose->close();
@@ -1812,6 +1857,16 @@ namespace Rollback
 								DesyncAbortNotice notice{};
 								if (DecodeDesyncAbortWire(wp.setup_payload.data(), wp.setup_payload_len, notice))
 									RecordRemoteDesyncAbort(fromSlot, notice.frame);
+							}
+							return;
+						}
+						if (wp.setup_action_kind == kSetupActionLrasAbort)
+						{
+							if (ShouldAcceptRemoteDesyncActionForMatch(wp.setup_match_index, self->m_matchIndex))
+							{
+								LrasAbortNotice notice{};
+								if (DecodeLrasAbortWire(wp.setup_payload.data(), wp.setup_payload_len, notice))
+									RecordRemoteLrasAbort(fromSlot, notice.frame);
 							}
 							return;
 						}
@@ -2377,9 +2432,7 @@ namespace Rollback
 			m_loopWatch.set_phase("frame0_barrier");
 			const uint64_t barrierStartUs = NowUs();
 			m_stallStartUs.store(barrierStartUs, std::memory_order_release);
-			const uint64_t barrierTimeoutUs = (m_cfg.disconnectTimeoutUs > 0u)
-				? m_cfg.disconnectTimeoutUs
-				: 7'000'000ull;
+			const uint64_t barrierTimeoutUs = ComputeFrame0BarrierTimeoutUs(m_cfg.disconnectTimeoutUs);
 			bool barrierTimedOut = false;
 			uint64_t lastReadyResendUs = barrierStartUs;
 			uint64_t lastWatchBeatUs = barrierStartUs;

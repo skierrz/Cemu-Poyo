@@ -217,9 +217,10 @@ namespace ForGloryOnline::CoreBackend
 				const int peerSlot = PickWorstRoutePeerSlot(adapter, cfg);
 				const wiiunet::RelayRouteKind route = adapter.PeerRoute(peerSlot);
 				bool switched = false;
-				if (!g_routeLogTracker.ShouldLogTransition(route, switched))
+				wiiunet::RelayRouteKind prevRoute = wiiunet::RelayRouteKind::kUnconnected;
+				if (!g_routeLogTracker.ShouldLogTransition(route, switched, &prevRoute))
 					return;
-				if (switched && everSwitchedOut)
+				if (switched && everSwitchedOut && NatTraversal::IsRouteUpgradeToDirect(prevRoute, route))
 					everSwitchedOut->store(true, std::memory_order_release);
 
 				const bool relayActive = adapter.RelayActive();
@@ -465,6 +466,7 @@ namespace ForGloryOnline::CoreBackend
 			}
 			m_remoteName.clear();
 			m_remoteCode.clear();
+			m_matchBaselineRelayRxPackets = 0u;
 			m_everSwitchedToDirect.store(false, std::memory_order_release);
 			g_routeLogTracker.Reset();
 
@@ -1218,6 +1220,7 @@ namespace ForGloryOnline::CoreBackend
 								.carrierChangedPortDslite;
 					}
 				}
+				m_matchBaselineRelayRxPackets = 0u;
 				m_everSwitchedToDirect.store(false, std::memory_order_release);
 				g_routeLogTracker.Reset();
 				m_connectAttemptStartMs = MonotonicNowMs();
@@ -1671,6 +1674,7 @@ namespace ForGloryOnline::CoreBackend
 			ResetChecksumRing();
 			{
 				std::lock_guard lk(m_mtx);
+				m_matchBaselineRelayRxPackets = m_adapter.RelayStats().relay_rx_packets;
 				RecordDirectConnectOutcomesLocked(/*allowFailureOnElapsed=*/false);
 				const float liveRtt = SampleLivePeerRttMsLocked();
 				const float liveJitter = SampleLivePeerJitterMsLocked();
@@ -1881,7 +1885,8 @@ namespace ForGloryOnline::CoreBackend
 
 		void WiiuNetCoreTransport::StopSession(bool preserveTransport)
 		{
-			CancelPreMatchAsync();
+			if (!preserveTransport)
+				CancelPreMatchAsync();
 			std::lock_guard lk(m_mtx);
 			m_savedFrame0 = false;
 			ResetChecksumRing();
@@ -1953,11 +1958,21 @@ namespace ForGloryOnline::CoreBackend
 				const auto curRoute = m_adapter.PeerRoute(peerSlot);
 				if (m_adapter.RelayActive())
 				{
+					const uint64_t totalRelayRx = m_adapter.RelayStats().relay_rx_packets;
+					const uint64_t matchRelayRx = (totalRelayRx >= m_matchBaselineRelayRxPackets)
+						? (totalRelayRx - m_matchBaselineRelayRxPackets)
+						: totalRelayRx;
 					switch (curRoute)
 					{
 					case wiiunet::RelayRouteKind::kDirectP2P:     m_lastLiveRouteForSummary = "direct-v4"; break;
 					case wiiunet::RelayRouteKind::kDirectIPv6:    m_lastLiveRouteForSummary = "direct-v6"; break;
-					case wiiunet::RelayRouteKind::kRegionalRelay: m_lastLiveRouteForSummary = "relay"; break;
+					case wiiunet::RelayRouteKind::kRegionalRelay:
+						if (!NatTraversal::ShouldPreserveDirectRouteOnDeadPeerFailover(
+								m_lastLiveRouteForSummary, curRoute, matchRelayRx))
+						{
+							m_lastLiveRouteForSummary = "relay";
+						}
+						break;
 					default:                                      break;
 					}
 				}
@@ -2264,14 +2279,20 @@ namespace ForGloryOnline::CoreBackend
 				: wiiunet::RelayRouteKind::kUnconnected;
 			if (m_adapter.RelayActive())
 			{
+				const uint64_t totalRelayRx = m_adapter.RelayStats().relay_rx_packets;
+				const uint64_t matchRelayRx = (totalRelayRx >= m_matchBaselineRelayRxPackets)
+					? (totalRelayRx - m_matchBaselineRelayRxPackets)
+					: totalRelayRx;
+				const bool preserveDirect = NatTraversal::ShouldPreserveDirectRouteOnDeadPeerFailover(
+					m_lastLiveRouteForSummary, liveRouteKind, matchRelayRx);
 				switch (liveRouteKind)
 				{
 				case wiiunet::RelayRouteKind::kDirectP2P:     m.route = "direct-v4"; break;
 				case wiiunet::RelayRouteKind::kDirectIPv6:    m.route = "direct-v6"; break;
-				case wiiunet::RelayRouteKind::kRegionalRelay: m.route = "relay"; break;
+				case wiiunet::RelayRouteKind::kRegionalRelay: m.route = preserveDirect ? m_lastLiveRouteForSummary : "relay"; break;
 				default:                                      m.route = m_lastLiveRouteForSummary; break;
 				}
-				m.relayLegMs = ResolveRouteRelayLegMs(m_adapter, liveRouteKind);
+				m.relayLegMs = preserveDirect ? -1 : ResolveRouteRelayLegMs(m_adapter, liveRouteKind);
 			}
 			else
 			{

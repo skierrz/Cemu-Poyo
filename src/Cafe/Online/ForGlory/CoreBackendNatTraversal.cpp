@@ -539,9 +539,13 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		m_lastLogged.store(static_cast<uint8_t>(wiiunet::RelayRouteKind::kUnconnected), std::memory_order_release);
 	}
 
-	bool RouteLogTracker::ShouldLogTransition(wiiunet::RelayRouteKind route, bool& outSwitched) noexcept
+	bool RouteLogTracker::ShouldLogTransition(wiiunet::RelayRouteKind route,
+	                                          bool& outSwitched,
+	                                          wiiunet::RelayRouteKind* outPrevRoute) noexcept
 	{
 		outSwitched = false;
+		if (outPrevRoute)
+			*outPrevRoute = wiiunet::RelayRouteKind::kUnconnected;
 		if (route == wiiunet::RelayRouteKind::kUnconnected)
 			return false;
 		const uint8_t nextVal = static_cast<uint8_t>(route);
@@ -551,6 +555,8 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 			if (m_lastLogged.compare_exchange_weak(prevVal, nextVal, std::memory_order_acq_rel, std::memory_order_acquire))
 			{
 				outSwitched = (prevVal != static_cast<uint8_t>(wiiunet::RelayRouteKind::kUnconnected));
+				if (outPrevRoute)
+					*outPrevRoute = static_cast<wiiunet::RelayRouteKind>(prevVal);
 				return true;
 			}
 		}

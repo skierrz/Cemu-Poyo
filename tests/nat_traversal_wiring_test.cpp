@@ -927,18 +927,27 @@ namespace
 		{
 			RouteLogTracker tr;
 			bool sw = false;
-			NAT_CHECK(!tr.ShouldLogTransition(wiiunet::RelayRouteKind::kUnconnected, sw));
-			NAT_CHECK(tr.ShouldLogTransition(wiiunet::RelayRouteKind::kRegionalRelay, sw));
-			NAT_CHECK(!sw);
-			NAT_CHECK(!tr.ShouldLogTransition(wiiunet::RelayRouteKind::kRegionalRelay, sw));
-			NAT_CHECK(tr.ShouldLogTransition(wiiunet::RelayRouteKind::kDirectP2P, sw));
-			NAT_CHECK(sw);
-			NAT_CHECK(tr.ShouldLogTransition(wiiunet::RelayRouteKind::kDirectIPv6, sw));
-			NAT_CHECK(sw);
+			wiiunet::RelayRouteKind prev = wiiunet::RelayRouteKind::kUnconnected;
+			NAT_CHECK(!tr.ShouldLogTransition(wiiunet::RelayRouteKind::kUnconnected, sw, &prev));
+			NAT_CHECK(tr.ShouldLogTransition(wiiunet::RelayRouteKind::kRegionalRelay, sw, &prev));
+			NAT_CHECK(!sw && prev == wiiunet::RelayRouteKind::kUnconnected);
+			NAT_CHECK(!tr.ShouldLogTransition(wiiunet::RelayRouteKind::kRegionalRelay, sw, &prev));
+			NAT_CHECK(tr.ShouldLogTransition(wiiunet::RelayRouteKind::kDirectP2P, sw, &prev));
+			NAT_CHECK(sw && prev == wiiunet::RelayRouteKind::kRegionalRelay);
+			NAT_CHECK(IsRouteUpgradeToDirect(prev, wiiunet::RelayRouteKind::kDirectP2P));
+			NAT_CHECK(tr.ShouldLogTransition(wiiunet::RelayRouteKind::kDirectIPv6, sw, &prev));
+			NAT_CHECK(sw && prev == wiiunet::RelayRouteKind::kDirectP2P);
+			NAT_CHECK(!IsRouteUpgradeToDirect(prev, wiiunet::RelayRouteKind::kDirectIPv6));
+			// Dead-peer demotion back to relay logs transition, but is NOT an upgrade to direct!
+			NAT_CHECK(tr.ShouldLogTransition(wiiunet::RelayRouteKind::kRegionalRelay, sw, &prev));
+			NAT_CHECK(sw && prev == wiiunet::RelayRouteKind::kDirectIPv6);
+			NAT_CHECK(!IsRouteUpgradeToDirect(prev, wiiunet::RelayRouteKind::kRegionalRelay));
+			NAT_CHECK(ShouldPreserveDirectRouteOnDeadPeerFailover("direct-v4", wiiunet::RelayRouteKind::kRegionalRelay, 0u));
+			NAT_CHECK(!ShouldPreserveDirectRouteOnDeadPeerFailover("direct-v4", wiiunet::RelayRouteKind::kRegionalRelay, 4u));
 			tr.Reset();
 			NAT_CHECK(tr.LastLoggedRoute() == wiiunet::RelayRouteKind::kUnconnected);
-			NAT_CHECK(tr.ShouldLogTransition(wiiunet::RelayRouteKind::kDirectP2P, sw));
-			NAT_CHECK(!sw);
+			NAT_CHECK(tr.ShouldLogTransition(wiiunet::RelayRouteKind::kDirectP2P, sw, &prev));
+			NAT_CHECK(!sw && prev == wiiunet::RelayRouteKind::kUnconnected);
 		}
 
 		std::printf("  [PASS] 4. [4GloryNet] route diagnostic telemetry, transitions & zero-IP guarantee\n");

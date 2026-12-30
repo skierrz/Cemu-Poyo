@@ -694,6 +694,7 @@ namespace Smash4Online::Detail
 		bool desyncDetected = false;
 		bool peerDisconnected = false;
 		bool localLrasAbort = false;
+		bool confirmedLrasAbort = false;
 		bool endedNoContest = false;
 		bool matchEndedNormally = false;
 		uint16_t stageIdNow = 0u;
@@ -755,6 +756,8 @@ namespace Smash4Online::Detail
 					static_cast<int32_t>(g_desyncTrack.desyncFrame));
 			desyncDetected = (g_desyncDetectedInGame && !inGameDesyncSuppressedByLras) || rawNetDesync;
 			peerDisconnected = g_peerDisconnectedLatched || netHud.peerDisconnected;
+			confirmedLrasAbort = IsManualLrasAllowedForMatch(rankedMode) &&
+				(g_remoteLrasAbortLatched || (localLrasAbort && g_lrasAbortSimFrame >= 0));
 			endedNoContest = IsNoContestMatchResult(
 				g_lastMatchResult.valid,
 				gameNum,
@@ -840,7 +843,8 @@ namespace Smash4Online::Detail
 		p.maxDepth = netHud.maxRollbackDepth;
 		p.stalls = netHud.stallWaits;
 		p.endReason = ResolveMatchTelemetryEndReason(
-			desyncDetected, peerDisconnected, localLrasAbort, matchEndedNormally, preMatchTimedOut, endedNoContest);
+			desyncDetected, peerDisconnected, localLrasAbort, matchEndedNormally, preMatchTimedOut,
+			endedNoContest, confirmedLrasAbort);
 
 		if (hasAudioTel)
 		{
@@ -1415,11 +1419,39 @@ namespace Smash4Online
 		g_pendingEnterStageSelect.store(false, std::memory_order_release);
 		if (g_state.load(std::memory_order_relaxed) == State::InMatchRollback)
 		{
+			bool broadcastLrasNow = false;
+			int32_t lrasFrameNow = -1;
 			{
 				std::lock_guard lk(g_mtx);
 				if (g_lrasAbortSimFrame < 0 && !g_desyncDetectedInGame && !g_peerDisconnectedLatched)
 					g_lrasAbortSimFrame = static_cast<int32_t>(std::min<uint64_t>(Rollback::GetSimFrame(), 10000000u));
+				const bool rankedNow = g_activeSetup.rankedMode ||
+					(g_activeHandover.mode == BrawlOnlineCore::SearchMode::Ranked);
+				if (g_activeSetup.startNetSession && IsManualLrasAllowedForMatch(rankedNow) &&
+				    !g_desyncDetectedInGame && !g_peerDisconnectedLatched && !g_remoteLrasAbortLatched &&
+				    g_lrasAbortSimFrame >= 0)
+				{
+					broadcastLrasNow = true;
+					lrasFrameNow = g_lrasAbortSimFrame;
+				}
 			}
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (IsForGloryMode() && broadcastLrasNow && lrasFrameNow >= 0)
+			{
+				std::array<uint8_t, Rollback::kLrasAbortWireBytes> lrasWire{};
+				if (Rollback::EncodeLrasAbortWire(lrasFrameNow, 0u, lrasWire))
+				{
+					for (int b = 0; b < 3; ++b)
+					{
+						(void)ForGloryOnline::CoreBackend::SendSetupAction(
+							Rollback::kSetupActionLrasAbort, 0xFFu, lrasWire.data(), lrasWire.size(), 0u);
+					}
+				}
+			}
+#else
+			(void)broadcastLrasNow;
+			(void)lrasFrameNow;
+#endif
 			g_abortingToCss.store(true, std::memory_order_release);
 			g_loggedUnpausedAbort.store(false, std::memory_order_release);
 			g_loggedLrasFadeAbort.store(false, std::memory_order_release);
@@ -4383,7 +4415,10 @@ namespace Smash4Online
 			g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 			g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 			g_cssVisitMiiRestore.Reset();
-			Rollback::DisengageGameplayMatchRollback();
+			// Preserve g_persistentPreMatchRelay already opened by ExchangePreMatchPicks for the
+			// incoming online match; calling DisengageGameplayMatchRollback(false) would invoke
+			// CancelPreMatchAsync(), destroying the hole-punched socket and blasting kDisconnect.
+			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/true);
 			{
 				std::lock_guard lk(g_mtx);
 				g_prePracticeCssPick.Reset();
@@ -4395,7 +4430,7 @@ namespace Smash4Online
 			g_inPracticeQueue.store(false, std::memory_order_release);
 		};
 
-		auto exitPracticeToCss = [&](int32_t& ci) -> bool {
+		auto exitPracticeToCss = [&](int32_t& ci, bool preservePreMatchTransport = false) -> bool {
 			g_practiceQueueAck.awaiting.store(false, std::memory_order_release);
 			g_pendingEnterPractice.store(false, std::memory_order_release);
 			g_pendingExitPracticeToCss.store(false, std::memory_order_release);
@@ -4416,7 +4451,7 @@ namespace Smash4Online
 				g_inPracticeQueue.store(false, std::memory_order_release);
 				return false;
 			}
-			Rollback::DisengageGameplayMatchRollback();
+			Rollback::DisengageGameplayMatchRollback(preservePreMatchTransport);
 			WriteBE32(kVaGlobalModeId, 0x01u);
 			RestoreMeleeBattleModeInGuest(/*onlyIfWaitingRoomMode=*/false);
 			// BaseSnapshot already completed CursorManager::Init with P1 Human (kind==2);
@@ -5709,6 +5744,7 @@ namespace Smash4Online
 					g_lrasHoldFrames = 0;
 					g_lrasLastSimFrame = UINT64_MAX;
 					g_lrasAbortSimFrame = -1;
+					g_remoteLrasAbortLatched = false;
 					g_roomLocalReady = false;
 					g_onlineCssLock = false;
 					g_onlineCssTransientError.clear();
@@ -5799,7 +5835,7 @@ namespace Smash4Online
 				if (pm == PreMatchOutcome::PendingPingCheck)
 				{
 					if (practiceActiveOrStaged)
-						exitPracticeToCss(coreIndex);
+						exitPracticeToCss(coreIndex, ShouldPreservePreMatchTransportOnPracticeExit(/*matchPreMatchSucceeded=*/true, /*manualPracticeCancel=*/false));
 					return;
 				}
 				if (practiceActiveOrStaged)
@@ -5811,14 +5847,15 @@ namespace Smash4Online
 					}
 					const bool needsCharPick = ((ho.mode == BrawlOnlineCore::SearchMode::Ranked || wasRoomMode) && enableCharPick);
 					const bool needsStrike = ShouldEnterStageSelectForMode(ho.mode, wasRoomMode, roomStageChoiceNow, skipStageStrike);
+					const bool preservePreMatch = ShouldPreservePreMatchTransportOnPracticeExit(/*matchPreMatchSucceeded=*/true, /*manualPracticeCancel=*/false);
 					if (needsCharPick)
 					{
-						exitPracticeToCss(coreIndex);
+						exitPracticeToCss(coreIndex, preservePreMatch);
 						StartAfterPreMatch(ho, setup, enableCharPick, skipStageStrike, preLockLocalCharPick);
 					}
 					else if (needsStrike && g_hasBuildMatchFromCss && g_hasStateStackReplaceTop)
 					{
-						if (exitPracticeToCss(coreIndex))
+						if (exitPracticeToCss(coreIndex, preservePreMatch))
 						{
 							{
 								std::lock_guard lk(g_mtx);
@@ -5846,7 +5883,7 @@ namespace Smash4Online
 							launchQueued = g_pendingLaunch;
 						}
 						if (!launchQueued)
-							exitPracticeToCss(coreIndex);
+							exitPracticeToCss(coreIndex, preservePreMatch);
 					}
 				}
 				else
@@ -6228,6 +6265,9 @@ namespace Smash4Online
 
 			const bool allowManualLras = IsManualLrasAllowedForMatch(rankedMode);
 			bool fireAbort = g_pendingLrasAbort.exchange(false, std::memory_order_acq_rel);
+			bool isRemoteLrasAbort = false;
+			int32_t remoteLrasAbortFrame = -1;
+			int32_t remoteLrasAbortSlot = -1;
 			if (!allowManualLras)
 			{
 				fireAbort = false;
@@ -6235,9 +6275,19 @@ namespace Smash4Online
 				std::lock_guard lk(g_mtx);
 				g_lrasHoldFrames = 0;
 			}
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (allowManualLras && !fireAbort && startNet && IsForGloryMode() &&
+			    Rollback::GetLastWiiuNetRemoteLrasAbort(remoteLrasAbortFrame, remoteLrasAbortSlot))
+			{
+				fireAbort = true;
+				isRemoteLrasAbort = true;
+			}
+#endif
 			bool isLocalLrasAbort = fireAbort;
 			bool isPeerDiscAbort = false;
-			const char* abortReason = fireAbort ? "harness LRAS" : nullptr;
+			const char* abortReason = isRemoteLrasAbort
+				? "remote peer LRAS"
+				: (fireAbort ? "harness LRAS" : nullptr);
 
 			if (allowManualLras && !fireAbort && !Rollback::IsResimulating())
 			{
@@ -6630,8 +6680,17 @@ namespace Smash4Online
 				// BEFORE tearing down the live transport.
 				int32_t finalDesyncFrame = -1;
 				uint32_t finalDesyncRec = 0u;
+				int32_t finalLrasFrame = -1;
 				{
 					std::lock_guard lk(g_mtx);
+					if (isRemoteLrasAbort && ShouldAcceptRemoteLrasAbortForMatch(rankedMode, g_desyncDetectedInGame))
+					{
+						g_remoteLrasAbortLatched = true;
+						g_peerDisconnectedLatched = false;
+						g_disconnectCountdownFrames = 0;
+						if (g_lrasAbortSimFrame < 0 && remoteLrasAbortFrame >= 0)
+							g_lrasAbortSimFrame = remoteLrasAbortFrame;
+					}
 					const auto cls = ResolveAbortClassification(
 						isDesyncAbort, g_desyncDetectedInGame,
 						isPeerDiscAbort, g_peerDisconnectedLatched, isLocalLrasAbort);
@@ -6645,10 +6704,15 @@ namespace Smash4Online
 							: static_cast<int32_t>(std::min<uint64_t>(Rollback::GetSimFrame(), 10000000u));
 						finalDesyncRec = g_desyncRecoveryCount;
 					}
-					else if (isLocalLrasAbort && !isPeerDiscAbort && g_lrasAbortSimFrame < 0)
+					else if (isLocalLrasAbort && !isPeerDiscAbort)
 					{
-						g_lrasAbortSimFrame = static_cast<int32_t>(
-							std::min<uint64_t>(Rollback::GetSimFrame(), 10000000u));
+						if (g_lrasAbortSimFrame < 0)
+						{
+							g_lrasAbortSimFrame = static_cast<int32_t>(
+								std::min<uint64_t>(Rollback::GetSimFrame(), 10000000u));
+						}
+						if (allowManualLras && !isRemoteLrasAbort)
+							finalLrasFrame = g_lrasAbortSimFrame;
 					}
 				}
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -6664,6 +6728,22 @@ namespace Smash4Online
 						}
 					}
 				}
+				else if (IsForGloryMode() && startNet && allowManualLras &&
+				         isLocalLrasAbort && !isPeerDiscAbort && !isRemoteLrasAbort && finalLrasFrame >= 0)
+				{
+					std::array<uint8_t, Rollback::kLrasAbortWireBytes> lrasWire{};
+					if (Rollback::EncodeLrasAbortWire(finalLrasFrame, 0u, lrasWire))
+					{
+						for (int b = 0; b < 3; ++b)
+						{
+							(void)ForGloryOnline::CoreBackend::SendSetupAction(
+								Rollback::kSetupActionLrasAbort, 0xFFu, lrasWire.data(), lrasWire.size(), 0u);
+						}
+					}
+				}
+#else
+				(void)finalLrasFrame;
+				(void)remoteLrasAbortSlot;
 #endif
 				cemuLog_log(LogType::Force, "[Smash4Online] Clean match abort triggered ({}) - setting MeleePause abort flags & returning to CSS",
 					abortReason ? abortReason : "abort");
@@ -7451,8 +7531,12 @@ namespace Smash4Online
 					std::lock_guard lk(g_mtx);
 					const int32_t dFrame = g_desyncTrack.hasDesyncFrame
 						? static_cast<int32_t>(g_desyncTrack.desyncFrame) : -1;
+					const bool replayPeerDisc =
+						(g_peerDisconnectedLatched || netMetricsRet.peerDisconnected) &&
+						!(IsManualLrasAllowedForMatch(g_activeSetup.rankedMode) &&
+						  (g_remoteLrasAbortLatched || (abortedNow && g_lrasAbortSimFrame >= 0)));
 					endgJson = BuildReplayEndGameJsonLocked(
-						lastF, abortedNow, g_peerDisconnectedLatched || netMetricsRet.peerDisconnected, dFrame);
+						lastF, abortedNow, replayPeerDisc, dFrame);
 				}
 				BrawlOnlineCore::ReplayEndGame(endgJson, lastF);
 				BrawlOnlineCore::SpectateEndGame();

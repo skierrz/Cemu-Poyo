@@ -475,6 +475,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 		bool m_matchQualityRecordedForMatch = false;
 		float m_lastLiveRttForSummaryMs = 0.0f;
 		std::string m_lastLiveRouteForSummary;
+		uint64_t m_matchBaselineRelayRxPackets = 0u;
 		mutable std::atomic<bool> m_everSwitchedToDirect{ false };
 		mutable std::atomic<bool> m_summaryLoggedForMatch{ false };
 		std::unordered_map<std::string, PeerLinkQualityState> m_peerQualityCacheByKey;

@@ -174,13 +174,37 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 	// Guaranteed to emit ZERO raw IPv4 or IPv6 addresses.
 	std::string FormatRouteDiagnosticLog(const RouteDiagnosticSnapshot& snap);
 
+	// Returns true ONLY for genuine relay -> direct upgrades (never direct -> relay dead-peer demotions).
+	inline constexpr bool IsRouteUpgradeToDirect(
+		wiiunet::RelayRouteKind prev,
+		wiiunet::RelayRouteKind next) noexcept
+	{
+		return prev == wiiunet::RelayRouteKind::kRegionalRelay &&
+		       (next == wiiunet::RelayRouteKind::kDirectP2P ||
+		        next == wiiunet::RelayRouteKind::kDirectIPv6);
+	}
+
+	// Preserve direct route attribution in telemetry when a live direct match fails over
+	// to kRegionalRelay solely because the remote peer went silent (zero relayed peer RX).
+	inline bool ShouldPreserveDirectRouteOnDeadPeerFailover(
+		const std::string& prevRouteTag,
+		wiiunet::RelayRouteKind curRoute,
+		uint64_t matchRelayRxPackets) noexcept
+	{
+		return curRoute == wiiunet::RelayRouteKind::kRegionalRelay &&
+		       matchRelayRxPackets == 0u &&
+		       (prevRouteTag == "direct-v4" || prevRouteTag == "direct-v6");
+	}
+
 	// Lock-free route transition gate so PollNetwork() only emits logs on initial
 	// connect and genuine mid-match route switches (direct <-> relay, v4 <-> v6).
 	class RouteLogTracker
 	{
 	public:
 		void Reset() noexcept;
-		bool ShouldLogTransition(wiiunet::RelayRouteKind route, bool& outSwitched) noexcept;
+		bool ShouldLogTransition(wiiunet::RelayRouteKind route,
+		                         bool& outSwitched,
+		                         wiiunet::RelayRouteKind* outPrevRoute = nullptr) noexcept;
 		wiiunet::RelayRouteKind LastLoggedRoute() const noexcept;
 
 	private:

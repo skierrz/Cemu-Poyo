@@ -2979,7 +2979,8 @@ namespace Rollback
 	void DisengageGameplayMatchRollback(bool preserveTransport)
 	{
 		g_net.SetPostMatchStallTimeoutMs(0u);
-		g_net.CancelPreMatchAsync();
+		if (!preserveTransport)
+			g_net.CancelPreMatchAsync();
 		if (g_audioClockPacer.IsInitialized())
 		{
 			cemuLog_log(LogType::Force,
