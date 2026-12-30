@@ -532,7 +532,7 @@ namespace Smash4Online
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (auto rdir = LaunchSettings::GetReplayDir(); rdir.has_value() && !rdir->empty())
 			ForGloryOnline::CoreBackend::SetReplayDirOverride(*rdir);
-		ForGloryOnline::CoreBackend::SetReplayRecordingEnabledOverride(LaunchSettings::IsReplayRecordingEnabled());
+		ForGloryOnline::CoreBackend::SetReplayRecordingEnabledOverride(LaunchSettings::GetExplicitReplayRecordingEnabled());
 #endif
 		const MatchSetup& curSetup = g_activeSetup;
 		std::string modeName = "unranked";

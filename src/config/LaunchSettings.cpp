@@ -20,13 +20,13 @@ void requireConsole();
 
 namespace
 {
-bool ParseEnvFlag(const char* primary, const char* fallback, bool defaultValue)
+std::optional<bool> ParseOptionalEnvFlag(const char* primary, const char* fallback)
 {
 	const char* raw = primary ? std::getenv(primary) : nullptr;
 	if ((!raw || !raw[0]) && fallback)
 		raw = std::getenv(fallback);
 	if (!raw || !raw[0])
-		return defaultValue;
+		return std::nullopt;
 
 	std::string lower;
 	for (const char* p = raw; *p; ++p)
@@ -39,10 +39,15 @@ bool ParseEnvFlag(const char* primary, const char* fallback, bool defaultValue)
 		lower.push_back(c);
 	}
 	if (lower.empty())
-		return defaultValue;
+		return std::nullopt;
 	if (lower == "0" || lower == "false" || lower == "off" || lower == "no")
 		return false;
 	return true;
+}
+
+bool ParseEnvFlag(const char* primary, const char* fallback, bool defaultValue)
+{
+	return ParseOptionalEnvFlag(primary, fallback).value_or(defaultValue);
 }
 
 std::optional<fs::path> GetEnvPath(const char* primary, const char* fallback)
@@ -615,9 +620,14 @@ bool LaunchSettings::ShouldPinOnlineConsoleLanguage()
 		std::getenv("FORGLORY_BOOT_TO_ONLINE"));
 }
 
+std::optional<bool> LaunchSettings::GetExplicitReplayRecordingEnabled()
+{
+	return ParseOptionalEnvFlag("FORGLORY_ENABLE_REPLAYS", "SM4SHNET_ENABLE_REPLAYS");
+}
+
 bool LaunchSettings::IsReplayRecordingEnabled()
 {
-	return ParseEnvFlag("FORGLORY_ENABLE_REPLAYS", "SM4SHNET_ENABLE_REPLAYS", true);
+	return GetExplicitReplayRecordingEnabled().value_or(true);
 }
 
 bool LaunchSettings::IsStreamGamesEnabled()

@@ -5492,6 +5492,266 @@ namespace
 		Smash4Spectate::Shutdown();
 		fs::remove_all(tmpDir, ec);
 	}
+
+	void TestBug416SaveReplaysOffPreservesLiveSpectateAndWritesZeroFiles()
+	{
+		std::cout << "  [Case] Bug #416: Save Replays OFF writes zero .sm4rep files, honors launcher Settings fallback, and preserves Live Spectate...\n";
+		const fs::path tmpRoot = fs::temp_directory_path() / "cemu_bug416_save_replays_off_test";
+		std::error_code ec;
+		fs::remove_all(tmpRoot, ec);
+		const fs::path onlineDir = tmpRoot / "online";
+		const fs::path customReplayDir = tmpRoot / "user_replays";
+		fs::create_directories(onlineDir, ec);
+		fs::create_directories(customReplayDir, ec);
+		WriteAllText(onlineDir / "user.json",
+			R"({"uid":"uid-bug416","displayName":"Bug416Player","connectCode":"B416#1","playKey":"pk-bug416"})");
+
+		auto countSm4RepFiles = [](const fs::path& root) -> size_t {
+			size_t n = 0u;
+			std::error_code walkEc;
+			if (!fs::exists(root, walkEc))
+				return 0u;
+			for (const auto& entry : fs::recursive_directory_iterator(root, walkEc))
+			{
+				if (entry.is_regular_file(walkEc) && entry.path().extension() == ".sm4rep")
+					++n;
+			}
+			return n;
+		};
+
+		ForGloryOnline::CoreBackend::SetActive(true);
+		ForGloryOnline::CoreBackend::Init(onlineDir.string(), "127.0.0.1", 43113u, "http://127.0.0.1:18080");
+		ForGloryOnline::CoreBackend::SetReplayDirOverride({});
+
+		auto decodeBase64Local = [](const std::string& b64) -> std::vector<uint8_t> {
+			static const std::string kChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+			std::vector<uint8_t> out;
+			int val = 0, valb = -8;
+			for (unsigned char c : b64)
+			{
+				if (c == '=')
+					break;
+				const auto pos = kChars.find(static_cast<char>(c));
+				if (pos == std::string::npos)
+					continue;
+				val = (val << 6) + static_cast<int>(pos);
+				valb += 6;
+				if (valb >= 0)
+				{
+					out.push_back(static_cast<uint8_t>((val >> valb) & 0xFF));
+					valb -= 8;
+				}
+			}
+			return out;
+		};
+
+		std::mutex capMtx;
+		struct CapturedEndChunk
+		{
+			uint32_t finalFrame = 0u;
+			uint8_t endFlags = 0u;
+		};
+		std::vector<CapturedEndChunk> endChunks;
+		int frameChunksSeen = 0;
+
+		ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(
+			[&](const std::string&,
+			    const std::string& url,
+			    const std::string& body,
+			    const std::vector<std::pair<std::string, std::string>>&,
+			    std::function<void(smash4_online::HttpPostResponse)> cb) {
+				if (url.find("/v1/live/offer") != std::string::npos)
+				{
+					cb({ true, 200, R"({"role":"primary","fromFrame":0,"rateBps":24576})", {} });
+					return;
+				}
+				if (url.find("/chunk") != std::string::npos)
+				{
+					picojson::value cv;
+					if (picojson::parse(cv, body).empty() && cv.is<picojson::object>())
+					{
+						const auto& co = cv.get<picojson::object>();
+						if (auto it = co.find("dataB64"); it != co.end() && it->second.is<std::string>())
+						{
+							const auto raw = decodeBase64Local(it->second.get<std::string>());
+							smash4_online::SpectateChunk chunk{};
+							if (smash4_online::decode_spectate_chunk(raw.data(), raw.size(), chunk) ==
+							    smash4_online::SpectateDecodeStatus::kOk)
+							{
+								std::lock_guard lk(capMtx);
+								if (chunk.header.kind == smash4_online::SpectateChunkKind::kFrames)
+									++frameChunksSeen;
+								else if (chunk.header.kind == smash4_online::SpectateChunkKind::kEnd)
+									endChunks.push_back({ chunk.end_summary.final_frame, chunk.end_summary.end_flags });
+							}
+						}
+					}
+					cb({ true, 200, R"({"accepted":true})", {} });
+					return;
+				}
+				cb({ true, 200, R"({"ok":true})", {} });
+			});
+
+		const auto steadyNowUs = []() -> uint64_t {
+			return static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::microseconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count());
+		};
+
+		// 1. Explicit Save Replays OFF + Live Spectate ON: zero .sm4rep files on disk,
+		//    Live Spectate STILL streams S4SF + S4SE with accurate non-zero finalFrame!
+		{
+			ForGloryOnline::CoreBackend::SetReplayDirOverride(customReplayDir);
+			ForGloryOnline::CoreBackend::SetReplayRecordingEnabledOverride(false);
+			const auto setup = MakeDoublesSetup(0x4160000011112222ULL, 1u);
+
+			BrawlOnlineCore::ReplaySessionMeta rm{};
+			rm.matchId = "bug416-off-spectate-on";
+			rm.gameNumber = 1u;
+			rm.listed = false;
+			CHECK(ForGloryOnline::CoreBackend::ReplayBeginGame(rm));
+
+			ForGloryOnline::CoreBackend::SpectateMatchMeta sm{};
+			sm.matchId = rm.matchId;
+			sm.gameNumber = 1u;
+			sm.listed = true;
+			sm.mode = "unranked";
+			sm.setupOpt = &setup;
+			ForGloryOnline::CoreBackend::SpectateBeginMatch(sm);
+			CHECK(ForGloryOnline::CoreBackend::GetSpectateUploaderStats().role == smash4_online::SpectateRole::kPrimary);
+
+			for (uint32_t f = 0u; f < 45u; ++f)
+			{
+				BrawlOnlineCore::ReplayFrameRecord fr{};
+				fr.frame = f;
+				fr.portsMask = 0x0Fu;
+				fr.checksum = 0x41600000u + f;
+				for (int s = 0; s < 4; ++s)
+				{
+					fr.padSlots[s][0] = static_cast<uint8_t>('S');
+					fr.padSlots[s][1] = 1u;
+					fr.padSlots[s][4] = 128u;
+					fr.padSlots[s][5] = 128u;
+				}
+				ForGloryOnline::CoreBackend::ReplayRecordFrame(fr);
+			}
+			ForGloryOnline::CoreBackend::SpectatePumpOnce(steadyNowUs() + 2'000'000ull);
+
+			bool recActive = true;
+			std::string lastPath;
+			uint32_t framesRec = 99u;
+			uint32_t specChunks = 0u;
+			ForGloryOnline::CoreBackend::ReplayGetStats(recActive, lastPath, framesRec, specChunks);
+			CHECK(!recActive);
+			CHECK(framesRec == 0u);
+			CHECK(specChunks >= 1u);
+
+			// Call SpectateEndGame() directly (which passes g_replayFramesRecorded == 0 when Save Replays is OFF)
+			// to verify S4SE end chunk still carries accurate non-zero final_frame from SpectateUploader!
+			ForGloryOnline::CoreBackend::SpectateEndGame();
+			for (int p = 0; p < 16; ++p)
+				ForGloryOnline::CoreBackend::SpectatePumpOnce(steadyNowUs() + 3'000'000ull + static_cast<uint64_t>(p) * 100'000ull);
+			ForGloryOnline::CoreBackend::ReplayEndGame("{}", 45u);
+			CHECK(countSm4RepFiles(customReplayDir) == 0u);
+			CHECK(countSm4RepFiles(onlineDir / "replays") == 0u);
+			{
+				std::lock_guard lk(capMtx);
+				CHECK(frameChunksSeen >= 1);
+				CHECK(!endChunks.empty());
+				if (!endChunks.empty())
+					CHECK(endChunks.back().finalFrame >= 45u);
+			}
+		}
+
+		// 2. Launcher Settings fallback: when FORGLORY_ENABLE_REPLAYS is unset and override is nullopt,
+		//    `<onlineDir>/../Settings` with `settings.enableNetplayReplays = false` suppresses all .sm4rep writes!
+		{
+			WriteAllText(tmpRoot / "Settings", R"({"settings":{"enableNetplayReplays":false}})");
+			ForGloryOnline::CoreBackend::SetReplayDirOverride({});
+			ForGloryOnline::CoreBackend::SetReplayRecordingEnabledOverride(std::nullopt);
+
+			BrawlOnlineCore::ReplaySessionMeta rm{};
+			rm.matchId = "bug416-settings-fallback-off";
+			rm.gameNumber = 1u;
+			rm.listed = false;
+			CHECK(ForGloryOnline::CoreBackend::ReplayBeginGame(rm));
+			for (uint32_t f = 0u; f < 10u; ++f)
+			{
+				BrawlOnlineCore::ReplayFrameRecord fr{};
+				fr.frame = f;
+				fr.portsMask = 0x03u;
+				fr.checksum = 0x41610000u + f;
+				for (int s = 0; s < 2; ++s)
+				{
+					fr.padSlots[s][0] = static_cast<uint8_t>('S');
+					fr.padSlots[s][1] = 1u;
+					fr.padSlots[s][4] = 128u;
+					fr.padSlots[s][5] = 128u;
+				}
+				ForGloryOnline::CoreBackend::ReplayRecordFrame(fr);
+			}
+			ForGloryOnline::CoreBackend::ReplayEndGame("{}", 10u);
+			CHECK(countSm4RepFiles(onlineDir / "replays") == 0u);
+			CHECK(countSm4RepFiles(customReplayDir) == 0u);
+		}
+
+		// 3. Explicit override=false beats Settings file having enableNetplayReplays=true (isolated playback safety).
+		{
+			WriteAllText(tmpRoot / "Settings", R"({"settings":{"enableNetplayReplays":true}})");
+			ForGloryOnline::CoreBackend::SetReplayDirOverride(customReplayDir);
+			ForGloryOnline::CoreBackend::SetReplayRecordingEnabledOverride(false);
+
+			BrawlOnlineCore::ReplaySessionMeta rm{};
+			rm.matchId = "bug416-override-beats-settings";
+			rm.gameNumber = 1u;
+			rm.listed = false;
+			CHECK(ForGloryOnline::CoreBackend::ReplayBeginGame(rm));
+			for (uint32_t f = 0u; f < 5u; ++f)
+			{
+				BrawlOnlineCore::ReplayFrameRecord fr{};
+				fr.frame = f;
+				fr.portsMask = 0x03u;
+				ForGloryOnline::CoreBackend::ReplayRecordFrame(fr);
+			}
+			ForGloryOnline::CoreBackend::ReplayEndGame("{}", 5u);
+			CHECK(countSm4RepFiles(customReplayDir) == 0u);
+			CHECK(countSm4RepFiles(onlineDir / "replays") == 0u);
+		}
+
+		// 4. Save Replays ON (enabled) writes a valid .sm4rep file normally.
+		{
+			ForGloryOnline::CoreBackend::SetReplayDirOverride(customReplayDir);
+			ForGloryOnline::CoreBackend::SetReplayRecordingEnabledOverride(true);
+
+			BrawlOnlineCore::ReplaySessionMeta rm{};
+			rm.matchId = "bug416-enabled-writes-file";
+			rm.gameNumber = 1u;
+			rm.listed = false;
+			CHECK(ForGloryOnline::CoreBackend::ReplayBeginGame(rm));
+			for (uint32_t f = 0u; f < 8u; ++f)
+			{
+				BrawlOnlineCore::ReplayFrameRecord fr{};
+				fr.frame = f;
+				fr.portsMask = 0x03u;
+				for (int s = 0; s < 2; ++s)
+				{
+					fr.padSlots[s][0] = static_cast<uint8_t>('S');
+					fr.padSlots[s][1] = 1u;
+					fr.padSlots[s][4] = 128u;
+					fr.padSlots[s][5] = 128u;
+				}
+				ForGloryOnline::CoreBackend::ReplayRecordFrame(fr);
+			}
+			ForGloryOnline::CoreBackend::ReplayEndGame("{}", 8u);
+			CHECK(countSm4RepFiles(customReplayDir) == 1u);
+		}
+
+		ForGloryOnline::CoreBackend::SetReplayDirOverride({});
+		ForGloryOnline::CoreBackend::SetReplayRecordingEnabledOverride(std::nullopt);
+		ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest({});
+		ForGloryOnline::CoreBackend::Shutdown();
+		fs::remove_all(tmpRoot, ec);
+	}
 } // namespace
 
 int main()
@@ -5518,6 +5778,7 @@ int main()
 	TestV0330SpectateGoLiveAndBootAudioSuppression();
 	TestV0330NonDlcSpectateDlcStageGateAndMidSetStandby();
 	TestBug413BehindLiveHysteresisAndGoLiveInteractivity();
+	TestBug416SaveReplaysOffPreservesLiveSpectateAndWritesZeroFiles();
 
 #if defined(_WIN32)
 	::WSACleanup();

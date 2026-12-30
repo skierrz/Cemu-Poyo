@@ -1706,8 +1706,12 @@ namespace ForGloryOnline::CoreBackend
 				std::lock_guard ulk(g_spectateUploaderMtx);
 				if (g_spectateUploader.active())
 				{
+					const uint64_t pushedFrames = g_spectateUploader.stats().frames_pushed;
+					const uint32_t effectiveFinalFrame = (finalFrame > 0u)
+						? finalFrame
+						: static_cast<uint32_t>(std::min<uint64_t>(pushedFrames, UINT32_MAX));
 					smash4_online::ReplayEndSummary summary{};
-					summary.final_frame = finalFrame;
+					summary.final_frame = effectiveFinalFrame;
 					summary.end_flags = completed
 						? smash4_online::kReplayEndFlagCompleted
 						: smash4_online::kReplayEndFlagAborted;

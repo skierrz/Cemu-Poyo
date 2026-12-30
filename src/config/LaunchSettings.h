@@ -71,6 +71,7 @@ public:
 	static std::optional<uint32> GetReplayEndFrame() { return s_replay_end_frame; }
 	static bool ReplayExitOnEndEnabled() { return s_replay_exit_on_end; }
 	static std::optional<fs::path> GetSpectateFile() { return s_spectate_file; }
+	static std::optional<bool> GetExplicitReplayRecordingEnabled();
 	static bool IsReplayRecordingEnabled();
 	static bool IsStreamGamesEnabled();
 	static bool ConvertWuaEnabled() { return s_convert_wua; }

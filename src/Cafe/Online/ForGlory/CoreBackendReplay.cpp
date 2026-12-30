@@ -16,6 +16,7 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 
 namespace ForGloryOnline::CoreBackend
@@ -74,16 +75,76 @@ namespace ForGloryOnline::CoreBackend
 				return count;
 			}
 
+			std::optional<bool> ReadLauncherSettingsEnableNetplayReplays(const std::filesystem::path& onlineDir)
+			{
+				if (onlineDir.empty())
+					return std::nullopt;
+				constexpr size_t kMaxSettingsFileBytes = 512u * 1024u;
+				const std::filesystem::path parentDir = onlineDir.parent_path();
+				if (parentDir.empty())
+					return std::nullopt;
+				const std::array<std::filesystem::path, 2> candidates = {
+					parentDir / "Settings",
+					parentDir / "settings.json",
+				};
+				for (const auto& settingsPath : candidates)
+				{
+					std::error_code ec;
+					if (!std::filesystem::is_regular_file(settingsPath, ec))
+						continue;
+					const auto fileSize = std::filesystem::file_size(settingsPath, ec);
+					if (ec || fileSize == 0u || fileSize > kMaxSettingsFileBytes)
+						continue;
+					std::ifstream sf(settingsPath, std::ios::in | std::ios::binary);
+					if (!sf.is_open())
+						continue;
+					std::string text(static_cast<size_t>(fileSize), '\0');
+					sf.read(text.data(), static_cast<std::streamsize>(text.size()));
+					text.resize(static_cast<size_t>(sf.gcount()));
+					picojson::value root;
+					if (!Hygiene::ValidateJsonNestingDepth(text) ||
+					    !picojson::parse(root, text).empty() || !root.is<picojson::object>())
+					{
+						continue;
+					}
+					const auto& obj = root.get<picojson::object>();
+					if (auto itS = obj.find("settings"); itS != obj.end() && itS->second.is<picojson::object>())
+					{
+						const auto& sub = itS->second.get<picojson::object>();
+						if (auto it = sub.find("enableNetplayReplays"); it != sub.end() && it->second.is<bool>())
+							return it->second.get<bool>();
+					}
+					if (auto it = obj.find("enableNetplayReplays"); it != obj.end() && it->second.is<bool>())
+						return it->second.get<bool>();
+				}
+				return std::nullopt;
+			}
+
 			bool ResolveReplayRecordingEnabledLocked() noexcept
 			{
 				if (g_replayRecordingEnabledOverride.has_value())
 					return *g_replayRecordingEnabledOverride;
-				const char* raw = Detail::LookupEnv4Glory("ENABLE_REPLAYS");
-				if (!raw || !raw[0])
-					return true;
-				const std::string lower = Detail::ToLowerAscii(Detail::TrimAscii(raw));
-				if (lower == "0" || lower == "false" || lower == "no" || lower == "off")
-					return false;
+				if (const char* raw = Detail::LookupEnv4Glory("ENABLE_REPLAYS"); raw && raw[0])
+				{
+					const std::string lower = Detail::ToLowerAscii(Detail::TrimAscii(raw));
+					if (!lower.empty())
+					{
+						if (lower == "0" || lower == "false" || lower == "no" || lower == "off")
+							return false;
+						return true;
+					}
+				}
+				try
+				{
+					if (auto fromLauncher = ReadLauncherSettingsEnableNetplayReplays(Detail::g_onlineDir);
+					    fromLauncher.has_value())
+					{
+						return *fromLauncher;
+					}
+				}
+				catch (...)
+				{
+				}
 				return true;
 			}
 
