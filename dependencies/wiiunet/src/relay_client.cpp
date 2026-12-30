@@ -2632,17 +2632,34 @@ struct RelayClient::Impl {
                     }
                 }
             } else if (ridx >= 0 && pkt.slot == cfg.local_slot && pkt.status != 0u) {
-                // Explicit rejection from a configured relay (e.g. capacity full / auth mismatch):
-                // mark it dead and immediately promote a warm backup relay instead of stalling.
+                // Explicit rejection from a configured relay (e.g. capacity full / auth mismatch).
+                // kRelayRegisterAck carries no secret relay_token on the wire, so ONLY honor a
+                // rejection while registration is actually pending for this endpoint and a
+                // kRelayRegister was sent within the last 5s (preventing off-path spoofed/stale
+                // mid-match teardown of an already-registered relay).
                 RelayEndpointState& rs = relays[static_cast<size_t>(ridx)];
-                rs.registered = false;
-                rs.dead = true;
                 ++stats.dropped_invalid;
-                if (static_cast<size_t>(ridx) == active_relay_idx) {
-                    relay_registered = false;
-                    stats.relay_registered = false;
-                    if (relays.size() >= 2u) {
-                        failover_to_backup_relay_locked(now_us);
+                const bool reg_pending_recently =
+                    !rs.registered &&
+                    rs.last_reg_tx_us != 0u &&
+                    now_us >= rs.last_reg_tx_us &&
+                    (now_us - rs.last_reg_tx_us) <= 5'000'000ull;
+                if (reg_pending_recently) {
+                    rs.dead = true;
+                    if (static_cast<size_t>(ridx) == active_relay_idx && relays.size() >= 2u) {
+                        // Only trigger immediate failover when another non-dead backup relay exists;
+                        // if all relays rejected, leave dead=true so the periodic retry timer
+                        // handles recovery with bounded backoff (zero UDP register/reject ping-pong).
+                        bool has_non_dead_backup = false;
+                        for (size_t i = 0u; i < relays.size(); ++i) {
+                            if (i != active_relay_idx && !relays[i].dead) {
+                                has_non_dead_backup = true;
+                                break;
+                            }
+                        }
+                        if (has_non_dead_backup) {
+                            failover_to_backup_relay_locked(now_us);
+                        }
                     }
                 }
             } else {

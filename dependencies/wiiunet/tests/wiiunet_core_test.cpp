@@ -4413,59 +4413,215 @@ void test_v0331_nat_p1_cgnat_qos_and_warm_standby() {
         rc.close();
     }
 
-    // 4. Warm Standby failover: explicit primary rejection (status != 0) immediately promotes
-    //    pre-warmed standby relay in 0 RTT without waiting for reg_timeout_us!
+    // 4. Warm Standby failover + kRelayRegisterAck(status != 0) anti-DoS & anti-ping-pong guards:
+    //    (a) Unsolicited (no recent register TX) and stale (>5s) rejections are ignored;
+    //    (b) Spoofed/stale status!=0 against an ALREADY-registered live relay is ignored;
+    //    (c) Genuine pending primary rejection immediately promotes a pre-warmed standby in 0 RTT;
+    //    (d) Dual rejection (primary + backup both returning status!=0) fails over at most once
+    //        with ZERO immediate UDP register/reject ping-pong storm!
     {
-        RelayConfig cfg{};
-        cfg.bind_host = "127.0.0.1";
-        cfg.relay_host = "198.51.100.10";
-        cfg.relay_port = 43200u;
-        cfg.relay_region = "us-east";
-        cfg.backup_relays.push_back(RelayRegionEndpoint{"us-east", "198.51.100.11", 43200u, true});
-        cfg.match_id = 0x03310003u;
-        cfg.relay_token = 0x9999888877776666ull;
-        cfg.connect_token = 0x123456789ABCDEF0ull;
-        cfg.local_slot = 0;
-        cfg.num_players = 2;
-        cfg.policy = RelayPolicy::kRelayOnly;
-        cfg.enable_upnp_natpmp = false;
-        cfg.enable_qos = false;
-        cfg.peers.push_back(RelayPeerTarget{1, "", 0u, "", 0u, "", 0u});
+        auto make_rej_wire = [](uint32_t match_id, uint64_t tok, uint8_t status) {
+            RelayPacket rej{};
+            rej.type = RelayMsgType::kRelayRegisterAck;
+            rej.match_id = match_id;
+            rej.token = tok;
+            rej.slot = 0u;
+            rej.status = status;
+            std::vector<uint8_t> wire;
+            CHECK(encode_relay_packet(rej, wire));
+            return wire;
+        };
 
-        RelayClient rc;
-        std::string err;
-        CHECK(rc.open(cfg, err));
-        const uint64_t t0 = rc.opened_at_us();
-        CHECK(rc.active_relay_index() == 0u);
-
-        // Pre-warm standby relay[1] with status=0 ack.
+        // 4a. Unsolicited & mid-match spoofed rejection against a live registered relay MUST be ignored.
         {
+            RelayConfig cfg{};
+            cfg.bind_host = "127.0.0.1";
+            cfg.relay_host = "198.51.100.10";
+            cfg.relay_port = 43200u;
+            cfg.relay_region = "us-east";
+            cfg.backup_relays.push_back(RelayRegionEndpoint{"us-east", "198.51.100.11", 43200u, true});
+            cfg.match_id = 0x03310003u;
+            cfg.relay_token = 0x9999888877776666ull;
+            cfg.connect_token = 0x123456789ABCDEF0ull;
+            cfg.local_slot = 0;
+            cfg.num_players = 2;
+            cfg.policy = RelayPolicy::kRelayOnly;
+            cfg.enable_upnp_natpmp = false;
+            cfg.enable_qos = false;
+            cfg.peers.push_back(RelayPeerTarget{1, "", 0u, "", 0u, "", 0u});
+
+            RelayClient rc;
+            std::string err;
+            CHECK(rc.open(cfg, err));
+            const uint64_t t0 = rc.opened_at_us();
+            const auto rej_wire = make_rej_wire(cfg.match_id, cfg.relay_token, 2u);
+
+            // Before any kRelayRegister has been sent (last_reg_tx_us == 0): MUST be ignored.
+            rc.inject_inbound_v4_for_test(rej_wire.data(), rej_wire.size(), ipv4_be(198, 51, 100, 10), 43200u, t0 + 5'000ull);
+            CHECK(rc.active_relay_index() == 0u);
+            CHECK(rc.stats().relay_failovers == 0u);
+
+            // Send initial kRelayRegister, then check stale (>5s) rejection is also ignored.
+            rc.poll_once(t0 + 10'000ull);
+            rc.inject_inbound_v4_for_test(rej_wire.data(), rej_wire.size(), ipv4_be(198, 51, 100, 10), 43200u, t0 + 6'000'000ull);
+            CHECK(rc.active_relay_index() == 0u);
+            CHECK(rc.stats().relay_failovers == 0u);
+
+            // Register primary relay[0] cleanly, then inject spoofed/stale status=2 rejection:
+            // MUST NOT drop relay_registered or trigger failover!
+            RelayPacket ack0{};
+            ack0.type = RelayMsgType::kRelayRegisterAck;
+            ack0.match_id = cfg.match_id;
+            ack0.token = cfg.relay_token;
+            ack0.slot = 0u;
+            ack0.status = 0u;
+            std::vector<uint8_t> ack0_wire;
+            CHECK(encode_relay_packet(ack0, ack0_wire));
+            rc.inject_inbound_v4_for_test(ack0_wire.data(), ack0_wire.size(), ipv4_be(198, 51, 100, 10), 43200u, t0 + 15'000ull);
+            CHECK(rc.relay_registered());
+            CHECK(rc.active_relay_index() == 0u);
+
+            rc.inject_inbound_v4_for_test(rej_wire.data(), rej_wire.size(), ipv4_be(198, 51, 100, 10), 43200u, t0 + 25'000ull);
+            CHECK(rc.relay_registered());
+            CHECK(rc.active_relay_index() == 0u);
+            CHECK(rc.stats().relay_failovers == 0u);
+            rc.close();
+        }
+
+        // 4b. Genuine pending primary rejection immediately promotes pre-warmed standby in 0 RTT.
+        {
+            RelayConfig cfg{};
+            cfg.bind_host = "127.0.0.1";
+            cfg.relay_host = "198.51.100.10";
+            cfg.relay_port = 43200u;
+            cfg.relay_region = "us-east";
+            cfg.backup_relays.push_back(RelayRegionEndpoint{"us-east", "198.51.100.11", 43200u, true});
+            cfg.match_id = 0x03310004u;
+            cfg.relay_token = 0x9999888877776666ull;
+            cfg.connect_token = 0x123456789ABCDEF0ull;
+            cfg.local_slot = 0;
+            cfg.num_players = 2;
+            cfg.policy = RelayPolicy::kRelayOnly;
+            cfg.enable_upnp_natpmp = false;
+            cfg.enable_qos = false;
+            cfg.peers.push_back(RelayPeerTarget{1, "", 0u, "", 0u, "", 0u});
+
+            RelayClient rc;
+            std::string err;
+            CHECK(rc.open(cfg, err));
+            const uint64_t t0 = rc.opened_at_us();
+            CHECK(rc.active_relay_index() == 0u);
+            rc.poll_once(t0 + 5'000ull); // sends kRelayRegister to primary relay[0]
+
+            // Pre-warm standby relay[1] with status=0 ack.
             RelayPacket ack1{};
             ack1.type = RelayMsgType::kRelayRegisterAck;
             ack1.match_id = cfg.match_id;
             ack1.token = cfg.relay_token;
             ack1.slot = 0u;
             ack1.status = 0u;
-            std::vector<uint8_t> wire;
-            CHECK(encode_relay_packet(ack1, wire));
-            rc.inject_inbound_v4_for_test(wire.data(), wire.size(), ipv4_be(198, 51, 100, 11), 43200u, t0 + 15'000ull);
+            std::vector<uint8_t> ack1_wire;
+            CHECK(encode_relay_packet(ack1, ack1_wire));
+            rc.inject_inbound_v4_for_test(ack1_wire.data(), ack1_wire.size(), ipv4_be(198, 51, 100, 11), 43200u, t0 + 15'000ull);
+
+            // Primary relay[0] rejects pending registration within 5s -> instant 0-RTT switch to relay[1].
+            const auto rej_wire = make_rej_wire(cfg.match_id, cfg.relay_token, 2u);
+            rc.inject_inbound_v4_for_test(rej_wire.data(), rej_wire.size(), ipv4_be(198, 51, 100, 10), 43200u, t0 + 25'000ull);
+            CHECK(rc.active_relay_index() == 1u);
+            CHECK(rc.relay_registered());
+            CHECK(rc.stats().relay_failovers == 1u);
+            rc.close();
         }
-        // Primary relay[0] explicitly rejects registration (status=2 capacity full).
+
+        // 4c. Dual rejection (both primary and backup return status!=0) fails over at most once
+        //     with ZERO immediate UDP register/reject ping-pong storm.
         {
-            RelayPacket rej0{};
-            rej0.type = RelayMsgType::kRelayRegisterAck;
-            rej0.match_id = cfg.match_id;
-            rej0.token = cfg.relay_token;
-            rej0.slot = 0u;
-            rej0.status = 2u;
-            std::vector<uint8_t> wire;
-            CHECK(encode_relay_packet(rej0, wire));
-            rc.inject_inbound_v4_for_test(wire.data(), wire.size(), ipv4_be(198, 51, 100, 10), 43200u, t0 + 25'000ull);
+            auto bind_loopback_udp = [](uint16_t& out_port) -> udp::UdpSock {
+                udp::ensure_wsa();
+                udp::UdpSock s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+                if (s == udp::kBadSock) return udp::kBadSock;
+                udp::set_nonblocking(s);
+                sockaddr_in a{};
+                a.sin_family = AF_INET;
+                a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                a.sin_port = 0;
+                if (::bind(s, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) != 0) {
+                    udp::close_sock(s);
+                    return udp::kBadSock;
+                }
+                udp::SockLen al = sizeof(a);
+                if (::getsockname(s, reinterpret_cast<sockaddr*>(&a), &al) != 0) {
+                    udp::close_sock(s);
+                    return udp::kBadSock;
+                }
+                out_port = ntohs(a.sin_port);
+                return s;
+            };
+            auto drain_count = [](udp::UdpSock s) -> int {
+                int count = 0;
+                uint8_t buf[256]{};
+                sockaddr_in from{};
+                udp::SockLen fl = sizeof(from);
+                while (::recvfrom(s, reinterpret_cast<char*>(buf), sizeof(buf), 0,
+                                  reinterpret_cast<sockaddr*>(&from), &fl) > 0) {
+                    ++count;
+                    fl = sizeof(from);
+                }
+                return count;
+            };
+
+            uint16_t port0 = 0u, port1 = 0u;
+            udp::UdpSock sock0 = bind_loopback_udp(port0);
+            udp::UdpSock sock1 = bind_loopback_udp(port1);
+            CHECK(sock0 != udp::kBadSock && sock1 != udp::kBadSock);
+
+            RelayConfig cfg{};
+            cfg.bind_host = "127.0.0.1";
+            cfg.relay_host = "127.0.0.1";
+            cfg.relay_port = port0;
+            cfg.relay_region = "us-east";
+            cfg.backup_relays.push_back(RelayRegionEndpoint{"us-east", "127.0.0.1", port1, true});
+            cfg.match_id = 0x03310005u;
+            cfg.relay_token = 0x5555666677778888ull;
+            cfg.connect_token = 0x123456789ABCDEF0ull;
+            cfg.local_slot = 0;
+            cfg.num_players = 2;
+            cfg.policy = RelayPolicy::kRelayOnly;
+            cfg.enable_upnp_natpmp = false;
+            cfg.enable_qos = false;
+            cfg.peers.push_back(RelayPeerTarget{1, "", 0u, "", 0u, "", 0u});
+
+            RelayClient rc;
+            std::string err;
+            CHECK(rc.open(cfg, err));
+            const uint64_t t0 = rc.opened_at_us();
+            rc.poll_once(t0 + 5'000ull); // registers with primary sock0
+            CHECK(drain_count(sock0) >= 1);
+            (void)drain_count(sock1);
+
+            const auto rej_wire = make_rej_wire(cfg.match_id, cfg.relay_token, 3u);
+            // Primary rejects -> fails over ONCE to non-dead backup sock1 and sends 1 register to sock1.
+            rc.inject_inbound_v4_for_test(rej_wire.data(), rej_wire.size(), ipv4_be(127, 0, 0, 1), port0, t0 + 15'000ull);
+            CHECK(rc.active_relay_index() == 1u);
+            CHECK(rc.stats().relay_failovers == 1u);
+            CHECK(drain_count(sock1) >= 1);
+            (void)drain_count(sock0);
+
+            // Backup also rejects (repeatedly!) -> MUST NOT ping-pong back to sock0 or spin relay_failovers!
+            for (int i = 0; i < 10; ++i) {
+                rc.inject_inbound_v4_for_test(
+                    rej_wire.data(), rej_wire.size(), ipv4_be(127, 0, 0, 1), port1,
+                    t0 + 25'000ull + static_cast<uint64_t>(i) * 1'000ull);
+            }
+            CHECK(rc.active_relay_index() == 1u);
+            CHECK(rc.stats().relay_failovers == 1u);
+            CHECK(drain_count(sock0) == 0);
+            CHECK(drain_count(sock1) == 0);
+
+            rc.close();
+            udp::close_sock(sock0);
+            udp::close_sock(sock1);
         }
-        CHECK(rc.active_relay_index() == 1u);
-        CHECK(rc.relay_registered());
-        CHECK(rc.stats().relay_failovers == 1u);
-        rc.close();
     }
 
     std::printf("[PASS] test_v0331_nat_p1_cgnat_qos_and_warm_standby\n");
