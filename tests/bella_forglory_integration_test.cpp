@@ -11883,13 +11883,14 @@ namespace
 
 			const auto fxUnr = ForGloryOnline::CoreBackend::GetOfficialModeRuleset(
 				"4xm", smash4_online::OfficialPlayMode::kUnranked1v1);
+			BFG_CHECK(fxUnr.ruleset.omega_stages.empty());
 			std::vector<uint16_t> fxStages;
 			for (uint8_t s : fxUnr.ruleset.starters) fxStages.push_back(s);
 			for (uint8_t c : fxUnr.ruleset.counterpicks)
 				if (std::find(fxStages.begin(), fxStages.end(), c) == fxStages.end()) fxStages.push_back(c);
 			for (uint8_t om : fxUnr.ruleset.omega_stages)
 				if (std::find(fxStages.begin(), fxStages.end(), om) == fxStages.end()) fxStages.push_back(om);
-			uint32_t hitFxOmega = 0u, hitFxNormal = 0u;
+			uint32_t hitFxCounterpick = 0u, hitFxNormal = 0u;
 			prevSt = 1u;
 			for (uint32_t i = 1u; i <= 100u; ++i)
 			{
@@ -11897,12 +11898,13 @@ namespace
 				uint64_t nextSeed = 0u;
 				Smash4Online::ComputeRematchStageAndSeed(0xDEADBEEF87654321ULL, i, fxStages, prevSt, nextSt, nextSeed);
 				const uint8_t form = Smash4Online::ResolveRematchStageForm(nextSt, fxUnr.ruleset.omega_stages);
-				const bool isFxOmega = (nextSt == 3u || nextSt == 41u || nextSt == 10u);
-				BFG_CHECK(form == (isFxOmega ? 1u : 0u));
-				if (isFxOmega) ++hitFxOmega; else ++hitFxNormal;
+				// #378/#380: 4xM FoD (3), All-Star Shrine (41), and Yoshi's Story (10) live in Normal slots (form=0).
+				BFG_CHECK(form == 0u);
+				if (nextSt == 3u || nextSt == 41u || nextSt == 10u) ++hitFxCounterpick;
+				++hitFxNormal;
 				prevSt = nextSt;
 			}
-			BFG_CHECK(hitFxOmega > 0u && hitFxNormal > 0u);
+			BFG_CHECK(hitFxCounterpick > 0u && hitFxNormal == 100u);
 		}
 
 		// P1 #2 & P2 #5: CSS (Effective1v1Rules + ApplyOnlineCssRulesAndAutoJoin) and BuildMatchSetup
@@ -15114,18 +15116,18 @@ namespace
 				ForGloryOnline::CoreBackend::StageSetupEnd();
 			}
 
-			// Verify 4xM official ruleset Game 2 Omega drawer stages (3, 41, 10) are also accepted!
+			// Verify 4xM official ruleset Game 2 Normal-slot counterpicks (3, 41, 10) are accepted (#378/#380)!
 			ForGloryOnline::CoreBackend::SetActiveManifestSha256(
 				smash4_online::plugins::mod_ruleset_v304::kCanonical4xm182Manifests[0]);
-			for (uint8_t fourXmOmega : { uint8_t(3u), uint8_t(41u), uint8_t(10u) })
+			for (uint8_t fourXmCp : { uint8_t(3u), uint8_t(41u), uint8_t(10u) })
 			{
-				ForGloryOnline::CoreBackend::StageSetupBegin(1, { 1u, 2u, 17u, 19u, 20u }, { 29u });
-				ForGloryOnline::CoreBackend::StageSetupOnGameResult(0u, 17u);
+				ForGloryOnline::CoreBackend::StageSetupBegin(1, {}, {});
+				ForGloryOnline::CoreBackend::StageSetupOnGameResult(0u, 30u);
 				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(0, 1u));
-				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(0, 20u));
-				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(0, 29u));
-				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(fourXmOmega));
-				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupCurrent().decidedStage == fourXmOmega);
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(0, 19u));
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(0, 22u));
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(fourXmCp));
+				BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupCurrent().decidedStage == fourXmCp);
 				ForGloryOnline::CoreBackend::StageSetupEnd();
 			}
 			ForGloryOnline::CoreBackend::SetActive(false);
@@ -17614,11 +17616,12 @@ namespace
 		}
 
 		// 2. Official 4xM 1.8.2 Unranked ruleset: empty linked_stages -> 10 equal 10% singletons
-		//    on Game 1 + Rematches with Omega form on {3, 41, 10}.
+		//    on Game 1 + Rematches with Normal form on all 10 stages (incl. {3, 41, 10}, #378/#380).
 		{
 			const auto fxUnr = ForGloryOnline::CoreBackend::GetOfficialModeRuleset(
 				"4xm", smash4_online::OfficialPlayMode::kUnranked1v1);
 			BFG_CHECK(fxUnr.ruleset.linked_stages.empty());
+			BFG_CHECK(fxUnr.ruleset.omega_stages.empty());
 			std::vector<uint16_t> fxStages;
 			for (uint8_t s : fxUnr.ruleset.starters) fxStages.push_back(s);
 			for (uint8_t c : fxUnr.ruleset.counterpicks)
@@ -17632,8 +17635,7 @@ namespace
 				const uint8_t st = Smash4Online::SelectDeterministicWeightedStage(
 					fxStages, fxUnr.ruleset.linked_stages, seed, 0u, 0xFFu);
 				const uint8_t form = Smash4Online::ResolveRematchStageForm(st, fxUnr.ruleset.omega_stages);
-				const bool isOm = (st == 3u || st == 41u || st == 10u);
-				BFG_CHECK(form == (isOm ? 1u : 0u));
+				BFG_CHECK(form == 0u);
 				++counts[st];
 			}
 			double chi2 = 0.0;

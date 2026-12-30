@@ -942,14 +942,21 @@ namespace ForGloryWave03Tests
 			W03_CHECK(gpuCnt.destroys == 4 && host.overlayHost.LiveTextureCount() == 0u);
 
 			// 3d. Inactive PrepareOverlay cleanup + Owner-locked Ranked vs Room Omega / button rules:
-			//   - Ranked (Vanilla & 4xM): allow_omega_fd_alias = false; explicit Omega alt-stage tiles
-			//     {3, 41, 10} select directly in kStageFormOmega on A-commit without toggling modes;
+			//   - Ranked (Vanilla & 4xM): allow_omega_fd_alias = false; 4xM counterpicks {3, 41, 10}
+			//     live in Normal slots (form=0, #378/#380) while Vanilla explicit Omega alt-stage
+			//     tiles {43, 31, 49} resolve directly to kStageFormOmega on A-commit;
 			//     B cancel is blocked; X (0x4000) performs Strike/Ban.
 			//   - Disengaging RankedSssPlugin and running PrepareOverlay outside render pass frees all GPU textures!
 			{
+				auto vanCfg = smash4_online::stage_strike::RankedStageRulesetConfig::default_smash4_competitive();
+				W03_CHECK(!vanCfg.allow_omega_fd_alias);
+				W03_CHECK(vanCfg.has_explicit_omega_stages());
+				W03_CHECK(std::any_of(vanCfg.stages.begin(), vanCfg.stages.end(),
+					[](const auto& s) { return s.stage_id == 43u && s.is_omega; }));
+
 				auto fxmCfg = smash4_online::stage_strike::RankedStageRulesetConfig::default_4xm_182_competitive();
 				W03_CHECK(!fxmCfg.allow_omega_fd_alias);
-				W03_CHECK(fxmCfg.has_explicit_omega_stages());
+				W03_CHECK(!fxmCfg.has_explicit_omega_stages());
 				plugin.set_ranked_set(true);
 				auto pol = plugin.policy();
 				pol.allow_omega_fd_alias = false;
@@ -978,7 +985,7 @@ namespace ForGloryWave03Tests
 				W03_CHECK(host.overlayHost.RenderPassCreateRejects() == 0u);
 
 				// Re-engage on Game 2 Pick phase (after winner bans 3 stages):
-				// Verify explicit Omega alt-stage Mario Galaxy (3) picks directly as kStageFormOmega!
+				// Verify 4xM counterpick Fountain of Dreams (uiStageId 3) picks in Normal slot (#378/#380)!
 				plugin.set_online_engaged(true);
 				W03_CHECK(plugin.begin_next_game(1u, 1u, smash4_online::stage_strike::kStageFormNormal));
 				W03_CHECK(plugin.strike_state().submit_ban(1u, 19u, 2100ull, false) == smash4_online::stage_strike::StrikeRejectReason::kOk);
@@ -987,10 +994,10 @@ namespace ForGloryWave03Tests
 				const auto pickSnap = plugin.current_snapshot();
 				W03_CHECK(pickSnap.phase == smash4_online::stage_strike::StageStrikePhase::kGame2PlusLoserPick);
 				W03_CHECK(!pickSnap.allow_omega_fd_alias);
-				// On 4xM Ranked, pressing A on explicit Omega counterpick Mario Galaxy (3) resolves to kStageFormOmega!
+				// On 4xM Ranked, pressing A on counterpick Fountain of Dreams (3) resolves to kStageFormNormal!
 				W03_CHECK(plugin.strike_state().submit_pick(0u, 3u, false, 2400ull) == smash4_online::stage_strike::StrikeRejectReason::kOk);
 				W03_CHECK(plugin.strike_state().decided_stage_id() == 3u);
-				W03_CHECK(plugin.strike_state().decided_stage_form() == smash4_online::stage_strike::kStageFormOmega);
+				W03_CHECK(plugin.strike_state().decided_stage_form() == smash4_online::stage_strike::kStageFormNormal);
 
 				// Clean up plugin state.
 				plugin.clear_strike_set();
