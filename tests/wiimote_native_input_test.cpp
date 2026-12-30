@@ -17,6 +17,8 @@
 //      kc[0x21..0x2D] & fallback kc[0x2E..0x3A]), IsActiveTagRumbleMutedForSource (all 5 bits),
 //      and IsSlotLrasHeld (Sideways Wiimote, Nunchuk, GC).
 
+#include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+#include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
@@ -66,6 +68,10 @@ namespace
 		int classicKcVerified = 0;
 		int wiimoteRumbleBitsVerified = 0;
 		int kpadLrasVerified = 0;
+		int handoverExplicitPadTypesVerified = 0;
+		int preservedResetClassifierVerified = 0;
+		int mixedWiimoteAndProNoCollisionVerified = 0;
+		int nativeKpadShoulderSkipVerified = 0;
 	} g_reached;
 
 	uint32_t ReadBe32(const uint8_t* p) noexcept
@@ -628,6 +634,282 @@ namespace
 			WII_CHECK(!IsSlotLrasHeld(false, true, false, 0, 0, 0, 0, 0, true, 0u, ncAll)); // Nunchuk combo must NOT fire on Sideways
 			g_reached.kpadLrasVerified++;
 		}
+
+		// 5. ResolveMatchLaunchMappedShoulderRouting returns default routing for native Wiimote/Nunchuk
+		{
+			MatchSetup s{};
+			s.players[0].active = true;
+			s.players[0].padType = 4u; // Nunchuk
+			s.players[0].hasKeyConfig = true;
+			s.players[0].keyConfig = makeDefaultKc();
+			// Edit Pro ZL (0x23) to Jump (0x02) -> would alter GC routing if not bypassed for native KPAD
+			s.players[0].keyConfig[0x23u] = 0x02u;
+			const auto defRouting = Rollback::MappedShoulderRouting{};
+			const auto wiiRouting = ResolveMatchLaunchMappedShoulderRouting(s, 0, true, LocalPadSource::Kpad);
+			WII_CHECK(wiiRouting.gcBitForL == defRouting.gcBitForL);
+			WII_CHECK(wiiRouting.gcBitForR == defRouting.gcBitForR);
+			WII_CHECK(wiiRouting.gcBitForZL == defRouting.gcBitForZL);
+			WII_CHECK(wiiRouting.gcBitForZR == defRouting.gcBitForZR);
+			g_reached.nativeKpadShoulderSkipVerified++;
+		}
+	}
+
+	void TestConfigureHandoverExplicitSlotPadTypesAfterClear()
+	{
+		// Blocker #1 regression: even right after ClearActiveRollbackSlotPadTypes() (e.g. post-match
+		// / desync-retry / Game 1 before RequestMatchLaunch), ConfigureWiiuNetHandover with explicit
+		// slotPadTypes MUST populate m_cfg.slotPadTypes and publish Rollback active KPAD topology.
+		Rollback::ClearActiveRollbackSlotPadTypes();
+		WII_CHECK(!Rollback::HasAnyActiveNativeKpadSlot());
+
+		BrawlOnlineCore::MatchHandover ho{};
+		ho.matchId = "912345";
+		ho.localSlot = 1;
+		ho.localPort = 0;
+		ho.players.resize(2);
+		ho.players[0].slot = 0;
+		ho.players[0].isLocal = false;
+		ho.players[0].endpointIp = "127.0.0.1";
+		ho.players[0].endpointPort = 44100u;
+		ho.players[1].slot = 1;
+		ho.players[1].isLocal = true;
+		ho.players[1].endpointIp = "127.0.0.1";
+		ho.players[1].endpointPort = 44101u;
+
+		std::array<uint8_t, 8> mixedPadTypes{};
+		mixedPadTypes[0] = static_cast<uint8_t>(smash4_online::PadType::kGcc);
+		mixedPadTypes[1] = static_cast<uint8_t>(smash4_online::PadType::kNunchuk);
+		std::string err;
+		WII_CHECK(ForGloryOnline::CoreBackend::ConfigureWiiuNetHandover(ho, 0x01u, &err, &mixedPadTypes));
+
+		const auto cfgPads = ForGloryOnline::CoreBackend::Detail::g_transport.ConfiguredSlotPadTypes();
+		WII_CHECK(cfgPads[0] == static_cast<uint8_t>(smash4_online::PadType::kGcc));
+		WII_CHECK(cfgPads[1] == static_cast<uint8_t>(smash4_online::PadType::kNunchuk));
+		WII_CHECK(ForGloryOnline::CoreBackend::Detail::g_transport.ConfiguredGcSlotMask() == 0x01u);
+		WII_CHECK(Rollback::HasAnyActiveNativeKpadSlot());
+		WII_CHECK(Rollback::IsSlotActiveNativeKpad(1));
+		WII_CHECK(!Rollback::IsSlotActiveNativeKpad(0));
+
+		ForGloryOnline::CoreBackend::DisconnectWiiuNetHandover();
+		Rollback::ClearActiveRollbackSlotPadTypes();
+		g_reached.handoverExplicitPadTypesVerified++;
+	}
+
+	void TestPreservedTransportResetRefreshesPadTypesAndClassifier()
+	{
+		using namespace smash4_online;
+		constexpr int kNumPlayers = 2;
+		std::array<Rollback::WiiuNetAdapter, kNumPlayers> peers;
+		std::array<uint16_t, kNumPlayers> ports{};
+
+		// Game 1: Pure GC (slot 0 GC, slot 1 GC) -> hpad classifier
+		for (int s = 0; s < kNumPlayers; ++s)
+		{
+			Rollback::WiiuNetConfig cfg{};
+			cfg.mode = Rollback::WiiuNetWireMode::Smash4CrossplayHpad;
+			cfg.sessionId = 0x42000010u;
+			cfg.localSlot = s;
+			cfg.numPlayers = kNumPlayers;
+			cfg.localDelay = 1;
+			cfg.maxRollback = 8;
+			cfg.gcMode = true;
+			cfg.slotPadTypes[0] = static_cast<uint8_t>(PadType::kGcc);
+			cfg.slotPadTypes[1] = static_cast<uint8_t>(PadType::kGcc);
+			cfg.enableEarlyInputs = true;
+			cfg.disconnectTimeoutUs = 5'000'000ull;
+			std::string err;
+			WII_CHECK(peers[s].OpenSocket(cfg, err));
+			ports[s] = peers[s].BoundPort();
+		}
+		for (int s = 0; s < kNumPlayers; ++s)
+		{
+			wiiunet::PeerEndpoint ep{};
+			ep.slot = 1 - s;
+			ep.host = "127.0.0.1";
+			ep.port = ports[1 - s];
+			std::string err;
+			WII_CHECK(peers[s].SetPeer(ep, err));
+		}
+		std::array<bool, kNumPlayers> hsOk{};
+		std::thread t0([&] { std::string err; hsOk[0] = peers[0].CompleteHandshake(err); });
+		std::thread t1([&] { std::string err; hsOk[1] = peers[1].CompleteHandshake(err); });
+		t0.join();
+		t1.join();
+		WII_CHECK(hsOk[0] && hsOk[1]);
+		WII_CHECK(peers[0].ActiveSessionClassifier() == &wiiunet::smash4::smash4_hpad_classifier());
+		WII_CHECK(peers[1].ActiveSessionClassifier() == &wiiunet::smash4::smash4_hpad_classifier());
+
+		auto stepRound = [&](uint8_t pt0, uint8_t pt1, uint64_t& tUs) {
+			std::array<std::unordered_map<int32_t, wiiunet::InputBlob>, 2> sent;
+			for (int iter = 0; iter < 350; ++iter)
+			{
+				tUs += 8000ull;
+				for (int s = 0; s < kNumPlayers; ++s)
+				{
+					peers[s].PollNetwork(tUs);
+					if (peers[s].CurrentFrame() < 20)
+					{
+						const int32_t f = peers[s].CurrentFrame();
+						const uint8_t pt = (s == 0) ? pt0 : pt1;
+						const Rollback::PadInput in =
+							(pt == static_cast<uint8_t>(PadType::kWiimote)) ? MakeSidewaysWiimoteInput(f) :
+							(pt == static_cast<uint8_t>(PadType::kNunchuk)) ? MakeNunchukInput(f) :
+							MakeGcInput(f);
+						const bool isGc = !is_native_kpad_pad_type_u8(pt);
+						sent[s][f + 1] = Rollback::PackPadInputToWiiuNetBlobForPadType(
+							in, Rollback::WiiuNetWireMode::Smash4CrossplayHpad, isGc, pt);
+						std::vector<Rollback::WiiuNetAdvanceOp> ops;
+						auto onLoad = [](int32_t) -> bool { return true; };
+						(void)peers[s].StepSession(in, tUs, onLoad, ops, false);
+					}
+				}
+				if (peers[0].ConfirmedFrame() >= 15 && peers[1].ConfirmedFrame() >= 15)
+					break;
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			const int32_t conf = std::min(peers[0].ConfirmedFrame(), peers[1].ConfirmedFrame());
+			WII_CHECK(conf >= 12);
+			for (int32_t f = 2; f <= std::min(conf, 14); ++f)
+			{
+				std::array<wiiunet::smash4::Smash4Pad, wiiunet::kMaxPlayers> p0{}, p1{};
+				std::array<uint8_t, wiiunet::kMaxPlayers> fl0{}, fl1{};
+				uint32_t c0 = 0u, c1 = 0u;
+				WII_CHECK(peers[0].GetConfirmedFramePads(f, p0, fl0, c0));
+				WII_CHECK(peers[1].GetConfirmedFramePads(f, p1, fl1, c1));
+				WII_CHECK(c0 == c1 && p0[0] == p1[0] && p0[1] == p1[1]);
+				for (int s = 0; s < 2; ++s)
+				{
+					const uint8_t pt = (s == 0) ? pt0 : pt1;
+					if (is_native_kpad_pad_type_u8(pt) && sent[s].count(f))
+					{
+						uint8_t wire[8]{};
+						pack_smash4_kpad(replay_pad_to_smash4_kpad(p0[s]), wire);
+						WII_CHECK(std::memcmp(wire, sent[s][f].data.data(), 8) == 0);
+					}
+				}
+			}
+		};
+
+		uint64_t tUs = 2'000'000ull;
+		stepRound(static_cast<uint8_t>(PadType::kGcc), static_cast<uint8_t>(PadType::kGcc), tUs);
+
+		// Game 2 (preserved socket reset): GC (slot 0) -> Nunchuk (slot 1) => mixed_neutral_classifier!
+		std::array<uint8_t, wiiunet::kMaxPlayers> g2Pads{};
+		g2Pads[0] = static_cast<uint8_t>(PadType::kGcc);
+		g2Pads[1] = static_cast<uint8_t>(PadType::kNunchuk);
+		for (int s = 0; s < kNumPlayers; ++s)
+		{
+			WII_CHECK(peers[s].ResetForNextMatchPreserveTransport(1u, 0xA1B2C3D4ULL, true, &g2Pads, 0x01u));
+			WII_CHECK(peers[s].ConfiguredSlotPadTypes()[1] == static_cast<uint8_t>(PadType::kNunchuk));
+			WII_CHECK(peers[s].ConfiguredGcMode());
+			WII_CHECK(peers[s].ActiveSessionClassifier() == &smash4_mixed_neutral_classifier());
+		}
+		stepRound(g2Pads[0], g2Pads[1], tUs);
+
+		// Game 3 (preserved socket reset): Pure KPAD Sideways (slot 0) + Nunchuk (slot 1) => kpad_classifier!
+		std::array<uint8_t, wiiunet::kMaxPlayers> g3Pads{};
+		g3Pads[0] = static_cast<uint8_t>(PadType::kWiimote);
+		g3Pads[1] = static_cast<uint8_t>(PadType::kNunchuk);
+		for (int s = 0; s < kNumPlayers; ++s)
+		{
+			WII_CHECK(peers[s].ResetForNextMatchPreserveTransport(2u, 0xB2C3D4E5ULL, true, &g3Pads, 0x00u));
+			WII_CHECK(!peers[s].ConfiguredGcMode());
+			WII_CHECK(peers[s].ActiveSessionClassifier() == &smash4_kpad_classifier());
+		}
+		stepRound(g3Pads[0], g3Pads[1], tUs);
+
+		// Game 4 (preserved socket reset): Back to Pure GC => hpad_classifier!
+		std::array<uint8_t, wiiunet::kMaxPlayers> g4Pads{};
+		g4Pads[0] = static_cast<uint8_t>(PadType::kGcc);
+		g4Pads[1] = static_cast<uint8_t>(PadType::kGcc);
+		for (int s = 0; s < kNumPlayers; ++s)
+		{
+			WII_CHECK(peers[s].ResetForNextMatchPreserveTransport(3u, 0xC3D4E5F6ULL, true, &g4Pads, 0x03u));
+			WII_CHECK(peers[s].ConfiguredGcMode());
+			WII_CHECK(peers[s].ActiveSessionClassifier() == &wiiunet::smash4::smash4_hpad_classifier());
+		}
+		stepRound(g4Pads[0], g4Pads[1], tUs);
+		g_reached.preservedResetClassifierVerified++;
+	}
+
+	void TestMixedWiimoteAndNonGcProNoChannelCollision()
+	{
+		using namespace Smash4Online;
+
+		// Blocker #4 regression: Replay/Spectate (!isForGloryMode) with Slot 0 Wiimote + Slot 1 non-GC Pro + Slot 2 Nunchuk.
+		// MUST allocate non-colliding KPAD channels 0, 1, 2 (padSlot 2, 3, 4) with devTypes 0, 31, 1!
+		MatchSetup s{};
+		s.players[0].active = true; s.players[0].padType = 3u; // Sideways Wiimote
+		s.players[1].active = true; s.players[1].padType = 0u; // Non-GC Pro (gcMask bit 1 == 0)
+		s.players[2].active = true; s.players[2].padType = 4u; // Nunchuk
+		uint8_t gcMask = 0x00u;
+		CanonicalizeHumanPadSlotsForMatch(s, /*isForGloryMode=*/false, gcMask);
+		WII_CHECK(gcMask == 0x00u);
+		WII_CHECK(s.players[0].padSlot == 2 && s.players[0].padType == 3u);
+		WII_CHECK(s.players[1].padSlot == 3 && s.players[1].padType == 2u);
+		WII_CHECK(s.players[2].padSlot == 4 && s.players[2].padType == 4u);
+
+		PublishRollbackSlotPadTypesFromSetup(s);
+		WII_CHECK(Rollback::HasAnyActiveNativeKpadSlot());
+		WII_CHECK(Rollback::IsSlotActiveNativeKpad(0));
+		WII_CHECK(!Rollback::IsSlotActiveNativeKpad(1)); // Pro is legacy URCC, not native Wiimote/Nunchuk
+		WII_CHECK(Rollback::IsSlotActiveNativeKpad(2));
+
+		int rbSlot = -1;
+		uint8_t devType = 0xFFu;
+		WII_CHECK(Rollback::TryGetActiveVirtualNativeKpadChannel(0u, true, rbSlot, devType));
+		WII_CHECK(rbSlot == 0 && devType == 0u);  // Sideways Wiimote
+		WII_CHECK(Rollback::TryGetActiveVirtualNativeKpadChannel(1u, true, rbSlot, devType));
+		WII_CHECK(rbSlot == 1 && devType == 31u); // Legacy non-GC Pro (URCC)
+		WII_CHECK(Rollback::TryGetActiveVirtualNativeKpadChannel(2u, true, rbSlot, devType));
+		WII_CHECK(rbSlot == 2 && devType == 1u);  // Nunchuk
+		WII_CHECK(!Rollback::TryGetActiveVirtualNativeKpadChannel(3u, true, rbSlot, devType));
+
+		// Guest KPAD state buffers seal ch0=kind3, ch1=kind6(Pro), ch2=kind4 with zero collision!
+		std::array<uint8_t, 7u * 0x24u> stateTable{};
+		std::array<uint8_t, 7u * 4u> lastDecoded{};
+		std::array<std::array<uint8_t, 0xFA0u>, 7> padKpadBufs{};
+		std::array<uint8_t*, 7> padKpadPtrs{};
+		for (size_t ch = 0u; ch < 7u; ++ch) padKpadPtrs[ch] = padKpadBufs[ch].data();
+		const uint8_t mask = CanonicalizeGuestKpadStateBuffers(s, stateTable.data(), lastDecoded.data(), padKpadPtrs);
+		WII_CHECK(mask == 0x07u);
+		WII_CHECK(ReadBe32(padKpadBufs[0].data() + 0x7Cu) == 3u);
+		WII_CHECK(ReadBe32(padKpadBufs[1].data() + 0x7Cu) == 6u);
+		WII_CHECK(ReadBe32(padKpadBufs[2].data() + 0x7Cu) == 4u);
+
+		// Also verify VPAD slot 0 (even if padType==2) + Pro slot 1 + Nunchuk slot 2 (!isForGloryMode)
+		MatchSetup s2{};
+		s2.players[0].active = true; s2.players[0].padType = 2u; // Slot 0 non-GC routes to VPAD (padSlot=0)
+		s2.players[1].active = true; s2.players[1].padType = 0u; // Non-GC Pro slot 1
+		s2.players[2].active = true; s2.players[2].padType = 4u; // Nunchuk slot 2
+		uint8_t gcMask2 = 0x00u;
+		CanonicalizeHumanPadSlotsForMatch(s2, /*isForGloryMode=*/false, gcMask2);
+		WII_CHECK(s2.players[0].padSlot == 0);
+		WII_CHECK(s2.players[1].padSlot == 2 && s2.players[1].padType == 2u);
+		WII_CHECK(s2.players[2].padSlot == 3 && s2.players[2].padType == 4u);
+		PublishRollbackSlotPadTypesFromSetup(s2);
+		WII_CHECK(Rollback::TryGetActiveVirtualNativeKpadChannel(0u, true, rbSlot, devType));
+		WII_CHECK(rbSlot == 1 && devType == 31u);
+		WII_CHECK(Rollback::TryGetActiveVirtualNativeKpadChannel(1u, true, rbSlot, devType));
+		WII_CHECK(rbSlot == 2 && devType == 1u);
+		WII_CHECK(!Rollback::TryGetActiveVirtualNativeKpadChannel(2u, true, rbSlot, devType));
+
+		// Legacy sparse GC (slot 0) + Pro (slot 2) with NO native Wiimote/Nunchuk preserves exact
+		// legacy padSlot = slot + 1 = 3 and leaves TryGetActiveVirtualNativeKpadChannel returning false.
+		MatchSetup sLegacy{};
+		sLegacy.players[0].active = true; sLegacy.players[0].padType = 0u;
+		sLegacy.players[2].active = true; sLegacy.players[2].padType = 2u;
+		uint8_t gcMaskLegacy = 0x01u;
+		CanonicalizeHumanPadSlotsForMatch(sLegacy, /*isForGloryMode=*/false, gcMaskLegacy);
+		WII_CHECK(sLegacy.players[0].padSlot == 9);
+		WII_CHECK(sLegacy.players[2].padSlot == 3);
+		PublishRollbackSlotPadTypesFromSetup(sLegacy);
+		WII_CHECK(!Rollback::HasAnyActiveNativeKpadSlot());
+		WII_CHECK(!Rollback::TryGetActiveVirtualNativeKpadChannel(0u, true, rbSlot, devType));
+		WII_CHECK(!Rollback::TryGetActiveVirtualNativeKpadChannel(1u, true, rbSlot, devType));
+
+		Rollback::ClearActiveRollbackSlotPadTypes();
+		g_reached.mixedWiimoteAndProNoCollisionVerified++;
 	}
 } // namespace
 
@@ -653,6 +935,9 @@ int main()
 	TestS4cpAndPreMatchCtrlTypeMatrix();
 	TestSlotTopologySetupKeyAndPolicy();
 	TestKeyConfigRumbleAndLras();
+	TestConfigureHandoverExplicitSlotPadTypesAfterClear();
+	TestPreservedTransportResetRefreshesPadTypesAndClassifier();
+	TestMixedWiimoteAndNonGcProNoChannelCollision();
 
 	WII_CHECK(g_reached.mixedLoopbackConfirmed == 1);
 	WII_CHECK(g_reached.pureKpadLoopbackConfirmed == 1);
@@ -664,12 +949,16 @@ int main()
 	WII_CHECK(g_reached.classicKcVerified == 1);
 	WII_CHECK(g_reached.wiimoteRumbleBitsVerified == 1);
 	WII_CHECK(g_reached.kpadLrasVerified == 1);
+	WII_CHECK(g_reached.handoverExplicitPadTypesVerified == 1);
+	WII_CHECK(g_reached.preservedResetClassifierVerified == 1);
+	WII_CHECK(g_reached.mixedWiimoteAndProNoCollisionVerified == 1);
+	WII_CHECK(g_reached.nativeKpadShoulderSkipVerified == 1);
 
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "CemuWiimoteNativeInputTest FAILED (%d failures)\n", g_failures);
 		return 1;
 	}
-	std::printf("CemuWiimoteNativeInputTest PASSED (all 6 suites + 3 live UDP rollback topologies + REACHED)\n");
+	std::printf("CemuWiimoteNativeInputTest PASSED (all 9 suites + live UDP rollback + preserved reset + REACHED)\n");
 	return 0;
 }

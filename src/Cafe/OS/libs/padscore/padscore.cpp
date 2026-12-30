@@ -900,7 +900,10 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 				return 0;
 			}
 			g_kpadLastRead[channel] = currentTime;
-			FillKpadStatusFromVirtualPad(channel, vDevType, vPad, /*applyOnlineFilter=*/true, samplingBufs);
+			FillKpadStatusFromVirtualPad(
+				channel,
+				Rollback::NormalizeKpadDevTypeForTitle(vDevType, g_kpadMplsWorkSizeQueried),
+				vPad, /*applyOnlineFilter=*/true, samplingBufs);
 			if (errResult)
 				*errResult = KPAD_ERROR::NONE;
 			return 1;

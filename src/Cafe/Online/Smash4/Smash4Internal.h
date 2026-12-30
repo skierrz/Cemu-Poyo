@@ -1450,7 +1450,10 @@ namespace Smash4Online::Detail
 #endif
 
 	// ---- Smash4PeerTransport.cpp ----
-	std::optional<std::string> ConfigureGameplayNetForActiveEngine(const BrawlOnlineCore::MatchHandover& ho, uint8_t gcMask);
+	std::optional<std::string> ConfigureGameplayNetForActiveEngine(
+		const BrawlOnlineCore::MatchHandover& ho,
+		uint8_t gcMask,
+		const std::array<uint8_t, 8>* slotPadTypes = nullptr);
 
 	// ---- Smash4Replay.cpp ----
 	std::string SerializeMatchSetupJson(const MatchSetup& s, uint8_t gcMask, const RoomRulesConfig* roomRules = nullptr);

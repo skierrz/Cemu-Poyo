@@ -72,7 +72,8 @@ namespace ForGloryOnline::CoreBackend
 	// metadata when available, plus peer endpoints & auto/fixed ping delay).
 	bool ConfigureWiiuNetHandover(const BrawlOnlineCore::MatchHandover& handover,
 	                              uint8_t gcSlotMask,
-	                              std::string* errOut = nullptr);
+	                              std::string* errOut = nullptr,
+	                              const std::array<uint8_t, 8>* slotPadTypes = nullptr);
 	void SetLocalHandshakeAppBlob(const uint8_t* data, size_t len) noexcept;
 	bool GetPeerHandshakeAppBlob(int slot, std::vector<uint8_t>& out) noexcept;
 	using GuestMemReadFn = bool (*)(uint32_t va, size_t len, uint8_t* dst) noexcept;
@@ -81,7 +82,11 @@ namespace ForGloryOnline::CoreBackend
 	bool SendSetupAction(uint8_t actionKind, uint8_t targetSlot,
 	                     const uint8_t* payload, size_t payloadLen, uint32_t matchIndex);
 	size_t DrainSetupActions(std::vector<smash4_online::ReceivedSetupAction>& out);
-	bool ResetWiiuNetForNextMatch(uint32_t nextMatchIndex, uint64_t nextMatchSeed, bool isSaltyRunback);
+	bool ResetWiiuNetForNextMatch(uint32_t nextMatchIndex,
+	                              uint64_t nextMatchSeed,
+	                              bool isSaltyRunback,
+	                              const std::array<uint8_t, 8>* nextSlotPadTypes = nullptr,
+	                              std::optional<uint8_t> nextGcSlotMask = std::nullopt);
 	void DisconnectWiiuNetHandover() noexcept;
 	void NoteMeasuredPeerRttMs(const std::string& peerKey, float rttMs) noexcept;
 	void ShutdownPreservedTransportSilently() noexcept;

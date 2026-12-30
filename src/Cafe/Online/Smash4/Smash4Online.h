@@ -3330,13 +3330,26 @@ namespace Smash4Online
 	}
 
 	// Canonicalize active non-CPU human pad slots and gcSlotMask before computing S4SK:
-	// - Native Wiimote / Wiimote + Nunchuk slots (padType 3/4) bind to packed KPAD channels 0..6
-	//   (padSlot = 2 + kpadCh, gcSlotMask bit cleared), up to Wii U's 7-channel hardware limit.
-	//   An 8th concurrent Wiimote slot falls back cleanly to HPAD (9 + s).
+	// - When NO active human slot uses native Wiimote/Nunchuk (3/4), preserves exact legacy
+	//   padSlot assignment (GC -> 9+s, non-GC slot 0 -> VPAD0 (0), non-GC s>0 -> s+1 KPAD ch s-1).
+	// - When ANY active human slot uses native Wiimote/Nunchuk (3/4), native slots (3/4) and
+	//   coexisting non-GC Pro slots (s>0 when !isForGloryMode) share a single sequential
+	//   non-colliding KPAD channel allocator (padSlot 2..8, up to Wii U's 7-channel hardware
+	//   limit; 8th slot falls back cleanly to HPAD 9+s) so native KPAD and Pro never collide on ch 0.
 	// - In 4Glory mode, all remaining human slots (GC/Pro/GamePad/Classic) bind to HPAD GCC (9 + s).
-	// - Otherwise, GC slots bind to 9 + s and non-GC slots bind to VPAD0 (0) / KPAD (s + 1).
 	inline void CanonicalizeHumanPadSlotsForMatch(MatchSetup& setup, bool isForGloryMode, uint8_t& gcSlotMaskInOut) noexcept
 	{
+		bool hasAnyNativeKpad = false;
+		for (int s = 0; s < 8; ++s)
+		{
+			const auto& p = setup.players[s];
+			if (p.active && !p.isCpu && IsNativeKpadPadTypeU8(p.padType))
+			{
+				hasAnyNativeKpad = true;
+				break;
+			}
+		}
+
 		uint8_t nextKpadCh = 0u;
 		for (int s = 0; s < 8; ++s)
 		{
@@ -3361,10 +3374,42 @@ namespace Smash4Online
 			if (isForGloryMode)
 				gcSlotMaskInOut |= static_cast<uint8_t>(1u << s);
 			if ((gcSlotMaskInOut & (1u << s)) != 0u)
+			{
 				p.padSlot = static_cast<int8_t>(9 + s);
+			}
+			else if (s == 0)
+			{
+				p.padSlot = 0;
+			}
+			else if (!hasAnyNativeKpad)
+			{
+				p.padSlot = static_cast<int8_t>(s + 1);
+			}
+			else if (nextKpadCh < 7u)
+			{
+				p.padType = 2u; // PadType::kPro (legacy virtual URCC on non-colliding KPAD channel)
+				p.padSlot = static_cast<int8_t>(2 + nextKpadCh);
+				++nextKpadCh;
+			}
 			else
-				p.padSlot = (s == 0) ? 0 : static_cast<int8_t>(s + 1);
+			{
+				p.padType = 0u;
+				gcSlotMaskInOut |= static_cast<uint8_t>(1u << s);
+				p.padSlot = static_cast<int8_t>(9 + s);
+			}
 		}
+	}
+
+	inline std::array<uint8_t, 8> ExtractSlotPadTypesFromSetup(const MatchSetup& setup) noexcept
+	{
+		std::array<uint8_t, 8> padTypes{};
+		for (size_t s = 0u; s < 8u; ++s)
+		{
+			const auto& p = setup.players[s];
+			if (p.active && !p.isCpu)
+				padTypes[s] = p.padType;
+		}
+		return padTypes;
 	}
 
 	inline void PublishRollbackSlotPadTypesFromSetup(const MatchSetup& setup) noexcept
@@ -10850,6 +10895,8 @@ namespace Smash4Online
 			return Rollback::MappedShoulderRouting{};
 		}
 		const auto& lp = setup.players[static_cast<size_t>(localMatchSlot)];
+		if (IsNativeKpadPadTypeU8(lp.padType))
+			return Rollback::MappedShoulderRouting{};
 		if (!lp.hasKeyConfig)
 			return Rollback::MappedShoulderRouting{};
 		std::array<uint8_t, 60> kcCopy = lp.keyConfig;

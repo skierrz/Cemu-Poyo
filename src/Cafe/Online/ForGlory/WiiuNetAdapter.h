@@ -1467,7 +1467,31 @@ namespace Rollback
 		void SubmitFrameChecksum(int32_t frame, uint64_t stateHash, uint32_t gameplayCrc, uint64_t nowUs) noexcept;
 
 		// Multi-game set reset preserving open UDP socket & peer endpoints (zero reconnect stall).
-		bool ResetForNextMatchPreserveTransport(uint32_t nextMatchIndex, uint64_t nextMatchSeed, bool isSaltyRunback) noexcept;
+		// Refreshes slotPadTypes, gcMode, and the active wiiunet classifier when controller
+		// topologies change between games in a set.
+		bool ResetForNextMatchPreserveTransport(
+			uint32_t nextMatchIndex,
+			uint64_t nextMatchSeed,
+			bool isSaltyRunback,
+			const std::array<uint8_t, wiiunet::kMaxPlayers>* nextSlotPadTypes = nullptr,
+			std::optional<uint8_t> nextGcSlotMask = std::nullopt) noexcept;
+
+		// Read-only accessors for configured slot pad types and active classifier (diagnostics/tests).
+		std::array<uint8_t, wiiunet::kMaxPlayers> ConfiguredSlotPadTypes() const noexcept
+		{
+			std::lock_guard ioLk(m_ioMtx);
+			return m_cfg.slotPadTypes;
+		}
+		bool ConfiguredGcMode() const noexcept
+		{
+			std::lock_guard ioLk(m_ioMtx);
+			return m_cfg.gcMode;
+		}
+		const wiiunet::InputClassifierVTable* ActiveSessionClassifier() const noexcept
+		{
+			std::lock_guard ioLk(m_ioMtx);
+			return m_session.config().classifier;
+		}
 
 		// Updates local input delay safely before Frame 0 steps (or queues it for the next match in a set).
 		// Returns true if the active session config was updated immediately (or not yet started).

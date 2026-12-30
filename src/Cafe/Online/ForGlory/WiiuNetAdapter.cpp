@@ -2876,7 +2876,12 @@ namespace Rollback
 		FlushOutboxLocked(nowUs);
 	}
 
-	bool WiiuNetAdapter::ResetForNextMatchPreserveTransport(uint32_t nextMatchIndex, uint64_t nextMatchSeed, bool /*isSaltyRunback*/) noexcept
+	bool WiiuNetAdapter::ResetForNextMatchPreserveTransport(
+		uint32_t nextMatchIndex,
+		uint64_t nextMatchSeed,
+		bool /*isSaltyRunback*/,
+		const std::array<uint8_t, wiiunet::kMaxPlayers>* nextSlotPadTypes,
+		std::optional<uint8_t> nextGcSlotMask) noexcept
 	{
 		m_earlyHookArmed.store(false, std::memory_order_release);
 		const uint64_t nowUs = NowUs();
@@ -2888,9 +2893,27 @@ namespace Rollback
 			m_cfg.localSessionSeed = nextMatchSeed;
 			m_handshake.negotiated_session_seed = nextMatchSeed;
 			m_handshake.has_session_seed = true;
+			if (nextSlotPadTypes != nullptr)
+				m_cfg.slotPadTypes = *nextSlotPadTypes;
+			if (nextGcSlotMask.has_value())
+				m_cfg.gcMode = (*nextGcSlotMask != 0u);
+			else if (nextSlotPadTypes != nullptr)
+			{
+				bool anyNonNativeKpad = false;
+				for (int s = 0; s < m_cfg.numPlayers && s < wiiunet::kMaxPlayers; ++s)
+				{
+					if (!smash4_online::is_native_kpad_pad_type_u8(m_cfg.slotPadTypes[static_cast<size_t>(s)]))
+					{
+						anyNonNativeKpad = true;
+						break;
+					}
+				}
+				m_cfg.gcMode = anyNonNativeKpad;
+			}
 
 			wiiunet::SessionConfig scfg = m_session.config();
 			scfg.local_delay = std::clamp(m_cfg.localDelay, 0, wiiunet::kMaxLocalDelay);
+			scfg.classifier = ActiveClassifier();
 			m_session.reset(scfg);
 			ResetLastWiiuNetDesyncDiagnostics();
 			for (int s = 0; s < m_cfg.numPlayers && s < wiiunet::kMaxPlayers; ++s)

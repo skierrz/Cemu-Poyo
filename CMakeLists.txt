@@ -533,18 +533,23 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 
 	add_executable(CemuWiimoteNativeInputTest
 		tests/wiimote_native_input_test.cpp
-		src/Cafe/Online/ForGlory/WiiuNetAdapter.cpp
+		$<TARGET_OBJECTS:CemuTestCoreBackendObj>
 	)
 	target_compile_definitions(CemuWiimoteNativeInputTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
 	target_include_directories(CemuWiimoteNativeInputTest PRIVATE
 		${CMAKE_CURRENT_SOURCE_DIR}/src
 	)
 	target_link_libraries(CemuWiimoteNativeInputTest PRIVATE
-		smash4_online::core
+		smash4_online::all
 		wiiunet::rollback_core
 		wiiunet::transport
 		wiiunet::smash4_compat
+		brawlonline::picojson
+		brawlonline::monocypher
 		ws2_32
+		winhttp
+		bcrypt
+		advapi32
 	)
 	if(MSVC)
 		set_property(TARGET CemuWiimoteNativeInputTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

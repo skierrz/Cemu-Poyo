@@ -5976,8 +5976,10 @@ namespace Smash4Online
 						}
 						setup = g_activeSetup;
 					}
+					PublishRollbackSlotPadTypesFromSetup(setup);
+					const auto slotPadTypes = ExtractSlotPadTypesFromSetup(setup);
 					const uint8_t gcMask = g_gcSlotMask.load(std::memory_order_acquire);
-					if (auto err = ConfigureGameplayNetForActiveEngine(replayHo, gcMask))
+					if (auto err = ConfigureGameplayNetForActiveEngine(replayHo, gcMask, &slotPadTypes))
 					{
 						cemuLog_log(LogType::Force, "[Smash4Online] Desync replay netplay configure failed: {}", *err);
 						{
@@ -6914,8 +6916,11 @@ namespace Smash4Online
 			if (isSaltyRunbackLaunch && IsForGloryMode() && nextSetup.startNetSession)
 			{
 				EmitPostMatchTelemetryOnce(/*preMatchTimedOut=*/false);
+				PublishRollbackSlotPadTypesFromSetup(nextSetup);
+				const auto nextSlotPadTypes = ExtractSlotPadTypesFromSetup(nextSetup);
+				const uint8_t nextGcMask = g_gcSlotMask.load(std::memory_order_acquire);
 				(void)ForGloryOnline::CoreBackend::ResetWiiuNetForNextMatch(
-					nextGameNum, nextSetup.matchSeed, true);
+					nextGameNum, nextSetup.matchSeed, true, &nextSlotPadTypes, nextGcMask);
 			}
 #endif
 			ArmMatchLaunchTransitionCurtain();

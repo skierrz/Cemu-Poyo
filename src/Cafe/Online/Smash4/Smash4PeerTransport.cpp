@@ -18,17 +18,22 @@
 
 namespace Smash4Online::Detail
 {
-	std::optional<std::string> ConfigureGameplayNetForActiveEngine(const BrawlOnlineCore::MatchHandover& ho, uint8_t gcMask)
+	std::optional<std::string> ConfigureGameplayNetForActiveEngine(
+		const BrawlOnlineCore::MatchHandover& ho,
+		uint8_t gcMask,
+		const std::array<uint8_t, 8>* slotPadTypes)
 	{
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
 		{
 			std::string err;
-			if (!ForGloryOnline::CoreBackend::ConfigureWiiuNetHandover(ho, gcMask, &err))
+			if (!ForGloryOnline::CoreBackend::ConfigureWiiuNetHandover(ho, gcMask, &err, slotPadTypes))
 				return err.empty() ? std::string("4Glory WiiuNet handover configure failed") : err;
 			Rollback::SetTransportAdapter(ForGloryOnline::CoreBackend::GetTransportAdapter());
 			return std::nullopt;
 		}
+#else
+		(void)slotPadTypes;
 #endif
 		std::vector<Rollback::GameplayNetPeer> peers;
 		peers.reserve(ho.players.size());
@@ -2045,8 +2050,10 @@ namespace Smash4Online::Detail
 		}
 		else
 		{
+			PublishRollbackSlotPadTypesFromSetup(setup);
+			const auto slotPadTypes = ExtractSlotPadTypesFromSetup(setup);
 			const uint8_t gcMask = g_gcSlotMask.load(std::memory_order_acquire);
-			if (auto err = ConfigureGameplayNetForActiveEngine(ho, gcMask))
+			if (auto err = ConfigureGameplayNetForActiveEngine(ho, gcMask, &slotPadTypes))
 			{
 				cemuLog_log(LogType::Force, "[Smash4Online] Match handover netplay configure failed: {}", *err);
 				{
@@ -3117,8 +3124,10 @@ namespace Smash4Online::Detail
 			}
 			else
 			{
+				PublishRollbackSlotPadTypesFromSetup(setup);
+				const auto slotPadTypes = ExtractSlotPadTypesFromSetup(setup);
 				const uint8_t gcMask = g_gcSlotMask.load(std::memory_order_acquire);
-				if (auto err = ConfigureGameplayNetForActiveEngine(ho, gcMask))
+				if (auto err = ConfigureGameplayNetForActiveEngine(ho, gcMask, &slotPadTypes))
 				{
 					cemuLog_log(LogType::Force, "[Smash4S4CP] Post-char-pick netplay configure failed: {}", *err);
 					BrawlOnlineCore::NotifyMatchSessionEnded();
@@ -4372,6 +4381,7 @@ namespace Smash4Online::Detail
 		// and 1-bit costume policy byte intact through S4SK so S4CP completion resolves all slots
 		// together with symmetric anti-ditto and intact g_randomPickMask / g_randomCostumePrefMask.
 		CanonicalizeHumanPadSlotsForMatch(setup, IsForGloryMode(), gcSlotMaskOut);
+		PublishRollbackSlotPadTypesFromSetup(setup);
 		ResolveColorClashes(setup, enforceTeamColors);
 		ClampMatchSetupHandicapIndices(setup, GetActiveOnlineHandicapPolicy());
 		g_gcSlotMask.store(gcSlotMaskOut, std::memory_order_release);

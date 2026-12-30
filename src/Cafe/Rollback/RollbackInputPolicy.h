@@ -538,9 +538,12 @@ namespace Rollback
 		return false;
 	}
 
-	// Deterministic channel (0..6) -> (rollbackSlot 0..7, WPADDeviceType 0/1) lookup for active
-	// native Wiimote / Wiimote + Nunchuk rollback slots. Assigns channels in ascending slot order
-	// (matching smash4_online::compute_virtual_kpad_channel_map) up to Wii U's 7-channel hardware limit.
+	// Deterministic channel (0..6) -> (rollbackSlot 0..7, WPADDeviceType 0/1/31) lookup for active
+	// virtual KPAD rollback slots when at least one active human slot uses native Wiimote/Nunchuk.
+	// When no active slot uses native Wiimote/Nunchuk (3/4), returns false so legacy
+	// IsVirtualRollbackProChannel (ch -> slot ch+1) remains 100% unchanged for GC/VPAD/Pro replays.
+	// Otherwise assigns channels 0..6 in ascending slot order across native 3/4 and s>0 Pro (2u)
+	// slots so native KPAD and legacy Pro never collide on channel 0 (padSlot 2).
 	inline bool TryResolveVirtualNativeKpadChannel(uint32_t channel,
 	                                               uint8_t activeHumanMask,
 	                                               const std::array<uint8_t, 8>& slotPadTypes,
@@ -551,18 +554,35 @@ namespace Rollback
 		outDevType = 31u; // kWAPDevURCC
 		if (channel >= 7u || activeHumanMask == 0u)
 			return false;
+		bool hasAnyNativeKpad = false;
+		for (int s = 0; s < 8; ++s)
+		{
+			if ((activeHumanMask & static_cast<uint8_t>(1u << s)) != 0u &&
+			    IsNativeKpadPadType(slotPadTypes[static_cast<size_t>(s)]))
+			{
+				hasAnyNativeKpad = true;
+				break;
+			}
+		}
+		if (!hasAnyNativeKpad)
+			return false;
 		uint32_t nextCh = 0u;
 		for (int s = 0; s < 8; ++s)
 		{
 			if ((activeHumanMask & static_cast<uint8_t>(1u << s)) == 0u)
 				continue;
 			const uint8_t pt = slotPadTypes[static_cast<size_t>(s)];
-			if (!IsNativeKpadPadType(pt))
+			if (!IsNativeKpadPadType(pt) && !(s > 0 && pt == 2u))
 				continue;
 			if (nextCh == channel)
 			{
 				outRollbackSlot = s;
-				outDevType = (pt == 4u) ? 1u : 0u; // 1=kWAPDevFreestyle, 0=kWAPDevCore
+				if (pt == 4u)
+					outDevType = 1u; // kWAPDevFreestyle
+				else if (pt == 3u)
+					outDevType = 0u; // kWAPDevCore
+				else
+					outDevType = 31u; // kWAPDevURCC (legacy non-GC Pro)
 				return true;
 			}
 			++nextCh;
