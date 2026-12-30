@@ -1062,6 +1062,7 @@ namespace Smash4Online::Detail
 			launchRules.stocks = setupCopy.stockCount;
 			launchRules.timeMinutes = setupCopy.timeMinutes;
 			launchRules.teamAttack = setupCopy.teamAttack;
+			launchRules.customFighters = setupCopy.customSpecialsEnabled;
 			SyncNativeRules(ctx, setupCopy.teamBattle, launchRules);
 			InjectPreBuildMatchSetup(setupCopy);
 			PoyoBridge::CallGuest(ctx, kVaBuildMatchFromCss, sceneThis);
@@ -1274,6 +1275,7 @@ namespace Smash4Online::Detail
 				launchRules.stocks = setupCopy.stockCount;
 				launchRules.timeMinutes = setupCopy.timeMinutes;
 				launchRules.teamAttack = setupCopy.teamAttack;
+				launchRules.customFighters = setupCopy.customSpecialsEnabled;
 				SyncNativeRules(ctx, setupCopy.teamBattle, launchRules);
 			}
 			InjectPreBuildMatchSetup(setupCopy);
@@ -3084,6 +3086,44 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
+	PoyoBridge::GuestHookAction HookPhotoSaveTaskStart(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+	{
+		// #373: Retail PauseMenu State 3 -> State 4 -> State 6 (0x02677FEC) starts PhotoSaveTask
+		// (0x02652EB8 -> worker 0x02652904) directly without consulting CanTakeSnapshot (0x02677778).
+		// PhotoSaveTask::Run opens a non-dismissible MmenPopupExt_Writing dialog and spins forever
+		// if GPU readback (0x03452E14 -> 0x0370C624) or SD mount fails - softlocking BOTH offline
+		// and online matches. Completing the task cleanly as cancelled (running=0, finished=1,
+		// result=-1) lets PauseMenu State 6 (0x02678004..0x02678080) destroy the task and restore
+		// interactive Pause (State 3) with zero softlock and zero rollback desync.
+		if (!ShouldInterceptPhotoSaveTaskStart())
+			return PoyoBridge::GuestHookAction::RunOriginal;
+		const uint32_t taskVa = ctx.gpr[3];
+		if (taskVa >= 0x10000000u && IsGuestWritable(taskVa, 0x14u))
+		{
+			uint8_t* ptr = memory_getPointerFromVirtualOffset(taskVa);
+			Rollback::EnsureWritable(ptr, 0x14u);
+			CompleteCancelledPhotoSaveTaskBytes(ptr, 0x14u);
+		}
+		return PoyoBridge::GuestHookAction::Return;
+	}
+
+	PoyoBridge::GuestHookAction HookPhotoSaveTaskRun(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+	{
+		// #373 defensive guard on PhotoSaveTask::Run (0x02652904): never enter the infinite
+		// framebuffer readback / SD wait spin loop.
+		if (!ShouldInterceptPhotoSaveTaskStart())
+			return PoyoBridge::GuestHookAction::RunOriginal;
+		const uint32_t taskVa = ctx.gpr[3];
+		if (taskVa >= 0x10000000u && IsGuestWritable(taskVa, 0x14u))
+		{
+			uint8_t* ptr = memory_getPointerFromVirtualOffset(taskVa);
+			Rollback::EnsureWritable(ptr, 0x14u);
+			CompleteCancelledPhotoSaveTaskBytes(ptr, 0x14u);
+		}
+		ctx.gpr[3] = 0u;
+		return PoyoBridge::GuestHookAction::Return;
+	}
+
 	PoyoBridge::GuestHookAction HookPracticeUpdateMatchState(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		// Prevent PracticeScene's native NEX matchmaking state machine from interfering while queuing online,
@@ -3251,6 +3291,10 @@ namespace Smash4Online
 		PoyoBridge::RegisterGuestHook(0x02FC5A24u, &HookPauseUpdatePaused, nullptr, false);
 		if (PoyoBridge::VerifyGuestSig4(0x02677778u, { 0x7C0802A6u, 0x90010004u, 0x9421FFF8u, 0x489A9695u }))
 			PoyoBridge::RegisterGuestHook(0x02677778u, &HookCanTakeSnapshot, nullptr, true);
+		if (PoyoBridge::VerifyGuestSig4(kVaPhotoSaveTaskStart, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }))
+			PoyoBridge::RegisterGuestHook(kVaPhotoSaveTaskStart, &HookPhotoSaveTaskStart, nullptr, true);
+		if (PoyoBridge::VerifyGuestSig4(kVaPhotoSaveTaskRun, { 0x9421EA28u, 0xBEE115B4u, 0x7C0802A6u, 0x900115DCu }))
+			PoyoBridge::RegisterGuestHook(kVaPhotoSaveTaskRun, &HookPhotoSaveTaskRun, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(0x02FC5D54u, { 0x9421FFC0u, 0xBF210024u, 0x7C0802A6u, 0x7C7E1B78u }))
 			PoyoBridge::RegisterGuestHook(0x02FC5D54u, &HookMeleePauseUnpaused, nullptr, true);
 		// Layer A/C Phase 4: MatchResult winner finalization, BattleController end & LRAS/abort hooks
@@ -3483,6 +3527,8 @@ namespace Smash4Online
 			PoyoBridge::RegisterGuestHook(kVaCssCoinMoveToward, &HookCssCoinMoveToward, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(kVaPadManagerGetPad, { 0x89830000u, 0x2C0C0000u, 0x41820020u, 0x2804001Au }))
 			g_hasPadMgrGetPad = true;
+		if (PoyoBridge::VerifyGuestSig4(kVaCssOnMiiSelected, { 0x7C0802A6u, 0x9421FFD8u, 0x93810018u, 0x7C7C1B78u }))
+			PoyoBridge::RegisterGuestHook(kVaCssOnMiiSelected, &HookCssOnMiiSelected, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(0x0204CC08u, { 0x9421FF50u, 0x7C0802A6u, 0xBF410098u, 0x7C9E2378u }))
 			PoyoBridge::RegisterGuestHook(0x0204CC08u, &HookCssOnClickFighter, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(0x0204CD6Cu, { 0x7C0802A6u, 0x9421FF90u, 0x93C10068u, 0x93E1006Cu }))

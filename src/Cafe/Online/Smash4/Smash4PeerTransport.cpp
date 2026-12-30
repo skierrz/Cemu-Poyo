@@ -323,6 +323,8 @@ namespace Smash4Online::Detail
 		S4rmWireBuffer roomRulesPkt{};
 		bool hasItemMask = false;
 		PreMatchItemMaskPacket itemMaskPkt{};
+		bool hasCustomSpecials = false;
+		PreMatchCustomSpecialsPacket customSpecialsPkt{};
 	};
 	std::mutex g_s4skEchoMtx;
 	CachedConfirmedS4skEcho g_cachedConfirmedS4skEcho{};
@@ -376,6 +378,8 @@ namespace Smash4Online::Detail
 				sock.SendTo(snap.roomRulesPkt.data(), snap.roomRulesPkt.size(), from);
 			if (snap.hasItemMask)
 				sock.SendTo(&snap.itemMaskPkt, sizeof(snap.itemMaskPkt), from);
+			if (snap.hasCustomSpecials)
+				sock.SendTo(&snap.customSpecialsPkt, sizeof(snap.customSpecialsPkt), from);
 			sock.SendTo(&snap.skPkt, sizeof(snap.skPkt), from);
 		}
 		return true;
@@ -1222,6 +1226,8 @@ namespace Smash4Online::Detail
 		PreMatchMiiPacket miiPkt{};
 		bool hasHandicapPkt = false;
 		uint8_t localHandicapIdxSnap = 0u;
+		bool hasCustomSpecPkt = false;
+		std::array<uint8_t, 4> localCustomSpecSnap{ 0u, 0u, 0u, 0u };
 		bool myLockedSnap = false;
 		const auto rmSnap = GetEffectiveRoomSnapshot();
 		const EffectiveHandicapPolicy liveHcPol = GetActiveOnlineHandicapPolicy();
@@ -1303,6 +1309,28 @@ namespace Smash4Online::Detail
 					: ResolveS4cpLockedHandicapIdx(effHcPol, g_onCssLive, liveHcByte, g_rememberedRoomHandicapIdx);
 				hasHandicapPkt = true;
 			}
+			if (ResolveEffectiveRoomCustomFighters(g_inRoomSessionMode, g_roomRules.customFighters) &&
+			    !IsMiiUiFighter(pkt.fighterId))
+			{
+				if (g_charPickMyLocked)
+				{
+					localCustomSpecSnap = ps.customSpecials;
+				}
+				else
+				{
+					const uint32_t csCssSlot = static_cast<uint32_t>(std::clamp(localCssSlot, 0, 7));
+					const uint32_t spVa = kVaCssSelectionBlock + csCssSlot * kCssSlotStride + 0x18u + 0x0Cu;
+					if (g_onCssLive && memory_isAddressRangeAccessible(spVa, 4u))
+					{
+						for (size_t i = 0u; i < 4u; ++i)
+						{
+							const uint8_t sp = ReadU8(spVa + static_cast<uint32_t>(i));
+							localCustomSpecSnap[i] = (sp <= 2u) ? sp : 0u;
+						}
+					}
+				}
+				hasCustomSpecPkt = true;
+			}
 			std::string outTag = ps.nametag;
 #if defined(ENABLE_4GLORY_PLUGIN)
 			outTag = smash4_online::filter_synced_custom_nametag(outTag);
@@ -1368,6 +1396,9 @@ namespace Smash4Online::Detail
 		PreMatchHandicapPacket hcPkt{};
 		if (hasHandicapPkt)
 			hcPkt = PackS4hcPacket(pkt.slot, localHandicapIdxSnap, myLockedSnap, g_s4cpMatchHash);
+		PreMatchCustomSpecialsPacket csPkt{};
+		if (hasCustomSpecPkt)
+			csPkt = PackS4csPacket(pkt.slot, /*roomCustomFightersOn=*/true, myLockedSnap, localCustomSpecSnap, g_s4cpMatchHash);
 		for (const auto& [rslot, ua] : g_s4cpRemotes)
 		{
 			g_s4cpSock.SendTo(&pkt, sizeof(pkt), ua);
@@ -1375,6 +1406,8 @@ namespace Smash4Online::Detail
 				g_s4cpSock.SendTo(&miiPkt, sizeof(miiPkt), ua);
 			if (hasHandicapPkt)
 				g_s4cpSock.SendTo(&hcPkt, sizeof(hcPkt), ua);
+			if (hasCustomSpecPkt)
+				g_s4cpSock.SendTo(&csPkt, sizeof(csPkt), ua);
 		}
 		g_s4cpNextSend = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
 	}
@@ -1883,8 +1916,33 @@ namespace Smash4Online::Detail
 				// Game 2+ CharPick: keep remembered coin cleanly placed on its roster tile;
 				// READY TO FIGHT! banner is strictly gated by ComputeOnlineCssMayLock() so waiting
 				// players never see a premature banner while their coin stays aligned to its tile.
+				// Also repair a reverted default/invalid Mii save slot without clobbering an explicit
+				// user pick or a newly selected custom Mii slot (Yonaga G2+ Mii CharPick edge case).
 				g_cssReadyBannerShown = false;
 				g_cssCoinPosSync.InvalidateSlot(0);
+				if (!g_inRoomSessionMode && !preLockLocal && g_localCoinPlaced &&
+				    g_rememberedFighterId >= 1u && g_rememberedFighterId <= 3u &&
+				    !g_cssVisitMiiRestore.HasUserSelected())
+				{
+					const uint32_t sb0Va = kVaCssSelectionBlock;
+					const uint32_t liveMiiSlot = memory_isAddressRangeAccessible(sb0Va + 0x18u + 0x40u, 4u)
+						? ReadBE32(sb0Va + 0x18u + 0x40u)
+						: ForGloryOnline::Hygiene::kInvalidMiiSaveSlot;
+					const uint32_t defClassSlot = static_cast<uint32_t>(g_rememberedFighterId - 1u);
+					if (liveMiiSlot < ForGloryOnline::Hygiene::kMaxValidMiiSaveSlots && liveMiiSlot != defClassSlot)
+					{
+						g_rememberedMiiSlot = liveMiiSlot;
+						g_cssVisitMiiRestore.MarkRestored();
+					}
+					else if (g_rememberedMiiSlot < ForGloryOnline::Hygiene::kMaxValidMiiSaveSlots &&
+					         g_rememberedMiiSlot != defClassSlot)
+					{
+						restorePrePlacedMii = true;
+						restorePrePlacedFid = g_rememberedFighterId;
+						restorePrePlacedMiiSlot = g_rememberedMiiSlot;
+						restorePrePlacedAllowCustomSize = g_activeSetup.allowCustomMiiSize;
+					}
+				}
 			}
 			if (preLockLocal)
 				g_cssReadyBannerShown = false;
@@ -2318,6 +2376,27 @@ namespace Smash4Online::Detail
 						continue;
 					}
 #endif
+					if (n == static_cast<int>(sizeof(PreMatchCustomSpecialsPacket)) &&
+					    std::memcmp(rxRaw, "S4CS", 4) == 0)
+					{
+						uint8_t csSlot = 0u;
+						bool csRoomOn = false;
+						bool csLocked = false;
+						std::array<uint8_t, 4> csSp{};
+						if (UnpackS4csPacket(rxRaw, static_cast<size_t>(n),
+						                     static_cast<uint8_t>(localSlotCopy), g_s4cpMatchHash,
+						                     csSlot, csRoomOn, csLocked, csSp))
+						{
+							std::lock_guard lk(g_mtx);
+							if (g_inRoomSessionMode && g_roomRules.customFighters)
+							{
+								auto& pSlot = g_charPickPeerSlots[csSlot];
+								pSlot.hasCustomSpecials = true;
+								pSlot.customSpecials = csSp;
+							}
+						}
+						continue;
+					}
 					if (n == static_cast<int>(sizeof(PreMatchHandicapPacket)) &&
 					    std::memcmp(rxRaw, "S4HC", 4) == 0)
 					{
@@ -2895,6 +2974,8 @@ namespace Smash4Online::Detail
 					else
 					{
 						ClearPlayerMiiState(pdst);
+						if (g_activeSetup.customSpecialsEnabled && useSlot && pSlot.hasCustomSpecials)
+							pdst.customSpecials = pSlot.customSpecials;
 					}
 				}
 				if (isRematch)
@@ -3231,6 +3312,35 @@ namespace Smash4Online::Detail
 		S4rmWireBuffer localRoomRulesPkt{};
 		bool hasLocalItemMaskPkt = false;
 		PreMatchItemMaskPacket localItemMaskPkt{};
+		bool hasLocalCustomSpecPkt = false;
+		PreMatchCustomSpecialsPacket localCustomSpecPkt{};
+		const uint32_t preMatchIdHash = static_cast<uint32_t>(Fnv1a64(ho.matchId) & 0xFFFFFFFFu);
+		auto rebuildLocalCustomSpecPkt = [&](bool roomCustomFightersOn) {
+			hasLocalCustomSpecPkt = false;
+			if (!inRoomMode || !roomCustomFightersOn)
+				return;
+			std::array<uint8_t, 4> sp = setup.players[localPkt.slot].customSpecials;
+			if (!IsMiiUiFighter(setup.players[localPkt.slot].fighterId))
+			{
+				const auto rmCss = GetEffectiveRoomSnapshot();
+				const int localCssSlot = ResolveLocalRoomCssSlot(true, rmCss, localPkt.slot);
+				const uint32_t spVa = kVaCssSelectionBlock + static_cast<uint32_t>(std::clamp(localCssSlot, 0, 7)) * kCssSlotStride + 0x18u + 0x0Cu;
+				if (memory_isAddressRangeAccessible(spVa, 4u))
+				{
+					for (size_t i = 0u; i < 4u; ++i)
+					{
+						const uint8_t rawSp = ReadU8(spVa + static_cast<uint32_t>(i));
+						sp[i] = (rawSp <= 2u) ? rawSp : 0u;
+					}
+					setup.players[localPkt.slot].customSpecials = sp;
+				}
+			}
+			localCustomSpecPkt = PackS4csPacket(localPkt.slot, true, false, sp, preMatchIdHash);
+			hasLocalCustomSpecPkt = true;
+			localPkt.reserved[1] |= kS4msFlagExpectCustomSpecials;
+		};
+		if (inRoomMode && setup.customSpecialsEnabled)
+			rebuildLocalCustomSpecPkt(true);
 		auto refreshLocalRoomRulesPkt = [&]() {
 			bool inRoomNow = false;
 			RoomRulesConfig rrCopy{};
@@ -3469,11 +3579,15 @@ namespace Smash4Online::Detail
 		const uint16_t boundPort = sock.BoundPort();
 
 		ClearCachedConfirmedS4skEcho();
-		const uint32_t preMatchIdHash = static_cast<uint32_t>(Fnv1a64(ho.matchId) & 0xFFFFFFFFu);
 		std::array<bool, 8> received{};
 		std::array<bool, 8> expectMii{};
 		std::array<bool, 8> expectMiiAdvertised{};
 		std::array<bool, 8> receivedMii{};
+		std::array<bool, 8> expectCustomSpec{};
+		std::array<bool, 8> receivedCustomSpec{};
+		bool hostAdvertisedCustomSpec = false;
+		auto customSpecGraceDeadline = std::chrono::steady_clock::time_point::max();
+		receivedCustomSpec[localPkt.slot] = true;
 		std::array<PreMatchMiiPacket, 8> rawMiiPkts{};
 		std::array<bool, 8> hasRawMiiPkt{};
 		auto applyDecodedMiiPacket = [&](const PreMatchMiiPacket& mrx, bool logDecode) {
@@ -3547,6 +3661,8 @@ namespace Smash4Online::Detail
 						sock.SendTo(localRoomRulesPkt.data(), localRoomRulesPkt.size(), ra);
 					if (hasLocalItemMaskPkt)
 						sock.SendTo(&localItemMaskPkt, sizeof(localItemMaskPkt), ra);
+					if (hasLocalCustomSpecPkt)
+						sock.SendTo(&localCustomSpecPkt, sizeof(localCustomSpecPkt), ra);
 				}
 				nextSend = now + std::chrono::milliseconds(50);
 			}
@@ -3554,6 +3670,8 @@ namespace Smash4Online::Detail
 			bool allGotBase = true;
 			bool allGotMii = true;
 			bool advertisedMiiMissing = false;
+			bool anyExpectCustomSpec = false;
+			bool allGotCustomSpec = true;
 			for (const auto& [rslot, ra] : remotes)
 			{
 				if (rslot >= 0 && rslot < 8)
@@ -3562,6 +3680,7 @@ namespace Smash4Online::Detail
 					{
 						allGotBase = false;
 						allGotMii = false;
+						allGotCustomSpec = false;
 						break;
 					}
 					if (expectMii[rslot] && !receivedMii[rslot])
@@ -3570,17 +3689,32 @@ namespace Smash4Online::Detail
 						if (expectMiiAdvertised[rslot])
 							advertisedMiiMissing = true;
 					}
+					const bool needCs = inRoomMode && (setup.customSpecialsEnabled || expectCustomSpec[rslot]);
+					if (needCs)
+					{
+						anyExpectCustomSpec = true;
+						if (!receivedCustomSpec[rslot])
+							allGotCustomSpec = false;
+					}
 				}
 			}
 			if (allGotBase && !allBasePicksSeen)
 			{
 				allBasePicksSeen = true;
 				miiGraceDeadline = now + std::chrono::milliseconds(450);
+				if (anyExpectCustomSpec)
+					customSpecGraceDeadline = now + std::chrono::milliseconds(1500);
+			}
+			else if (allGotBase && anyExpectCustomSpec && !allGotCustomSpec &&
+			         customSpecGraceDeadline == std::chrono::steady_clock::time_point::max())
+			{
+				customSpecGraceDeadline = now + std::chrono::milliseconds(1500);
 			}
 			const auto barrier = EvaluateS4msPreMatchBarrierDecision(
 				localPkt.slot == 0u, allGotBase, allGotMii, now >= miiGraceDeadline,
 				expectRoomRules, receivedRoomRules, receivedRoomItemFreq,
-				receivedItemMask, now >= itemMaskGraceDeadline, advertisedMiiMissing);
+				receivedItemMask, now >= itemMaskGraceDeadline, advertisedMiiMissing,
+				anyExpectCustomSpec, allGotCustomSpec, now >= customSpecGraceDeadline);
 			if (barrier.shouldComplete)
 			{
 				if (barrier.applyItemMaskFallback)
@@ -3604,6 +3738,8 @@ namespace Smash4Online::Detail
 							sock.SendTo(localRoomRulesPkt.data(), localRoomRulesPkt.size(), ra);
 						if (hasLocalItemMaskPkt)
 							sock.SendTo(&localItemMaskPkt, sizeof(localItemMaskPkt), ra);
+						if (hasLocalCustomSpecPkt)
+							sock.SendTo(&localCustomSpecPkt, sizeof(localCustomSpecPkt), ra);
 					}
 				cemuLog_log(LogType::Force, "[Smash4S4MS] Pick exchange COMPLETE (P1 f={}/c={} t={}, P2 f={}/c={} t={}, P3 f={}/c={} t={}, P4 f={}/c={} t={}, teams={}, gcMask=0x{:x})",
 					setup.players[0].fighterId, setup.players[0].costumeId, setup.players[0].teamId,
@@ -3646,6 +3782,12 @@ namespace Smash4Online::Detail
 					}
 					if (ShouldExpectHostRoomRulesFromS4ms(inRoomMode, localPkt.slot, rx.slot, rx.reserved[1]))
 						expectRoomRules = true;
+					if (inRoomMode && (rx.reserved[1] & kS4msFlagExpectCustomSpecials) != 0u)
+					{
+						expectCustomSpec[rx.slot] = true;
+						if (rx.slot == 0u)
+							hostAdvertisedCustomSpec = true;
+					}
 					peerNeedRoomCharPick[rx.slot] = inRoomMode && ((rx.reserved[1] & 0x20u) != 0u);
 					peerRoomCharPickCapable[rx.slot] = inRoomMode && ((rx.reserved[1] & 0x40u) != 0u);
 					if (rx.hasKeyConfig)
@@ -3787,6 +3929,12 @@ namespace Smash4Online::Detail
 							if (hasExplicitLinked)
 								g_roomRules.linkedStages = rxLinkedStages;
 						}
+						if (received[0u] && !hostAdvertisedCustomSpec && !receivedCustomSpec[0u])
+						{
+							g_roomRules.customFighters = false;
+							setup.customSpecialsEnabled = false;
+							hasLocalCustomSpecPkt = false;
+						}
 						syncedGuestRules = g_roomRules;
 					}
 					// Mirror ALL authoritative S4RM rules + stageChoice/pool/omega/linked/bestOf back into local
@@ -3807,6 +3955,7 @@ namespace Smash4Online::Detail
 						wr.scoreDisplay = syncedGuestRules.scoreDisplay;
 						wr.damageGauge = syncedGuestRules.damageGauge;
 						wr.stockControl = syncedGuestRules.stockControl;
+						wr.customFighters = syncedGuestRules.customFighters;
 						wr.handicap = syncedGuestRules.handicap;
 						wr.handicapMaxPercent = syncedGuestRules.handicapMaxPercent;
 						wr.hasExplicitHandicap = syncedGuestRules.hasHandicapPolicyOverride ||
@@ -3947,11 +4096,51 @@ namespace Smash4Online::Detail
 						mask[0], mask[1], mask[2]);
 				}
 			}
+			else if (n == static_cast<int>(sizeof(PreMatchCustomSpecialsPacket)) &&
+			         std::memcmp(rxRaw, "S4CS", 4) == 0 && inRoomMode)
+			{
+				uint8_t csSlot = 0u;
+				bool csRoomOn = false;
+				bool csLocked = false;
+				std::array<uint8_t, 4> csSp{};
+				if (UnpackS4csPacket(rxRaw, static_cast<size_t>(n),
+				                     localPkt.slot, preMatchIdHash,
+				                     csSlot, csRoomOn, csLocked, csSp))
+				{
+					receivedCustomSpec[csSlot] = true;
+					if (csSlot == 0u && localPkt.slot != 0u && csRoomOn)
+					{
+						hostAdvertisedCustomSpec = true;
+						const bool newlyEnabled = !setup.customSpecialsEnabled;
+						setup.customSpecialsEnabled = true;
+						{
+							std::lock_guard lk(g_mtx);
+							g_roomRules.customFighters = true;
+						}
+						if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+						{
+							const auto curRm = GetEffectiveRoomSnapshot();
+							BrawlOnlineCore::RoomRulesSnapshot wr = curRm.rules;
+							wr.valid = true;
+							wr.customFighters = true;
+							BrawlOnlineCore::RoomSetRules(wr);
+							RefreshSyncedRoomRulesSignatureSilently();
+						}
+						if (newlyEnabled || !hasLocalCustomSpecPkt)
+						{
+							rebuildLocalCustomSpecPkt(true);
+							nextSend = std::chrono::steady_clock::now();
+						}
+					}
+					if (!IsMiiUiFighter(setup.players[csSlot].fighterId))
+						setup.players[csSlot].customSpecials = csSp;
+				}
+			}
 			else if (n == static_cast<int>(sizeof(SetupKeyPacket)) &&
 			         std::memcmp(rxRaw, "S4SK", 4) == 0 && rxRaw[4] == 1u && rxRaw[5] < 8u)
 			{
-				// Peer already advanced to S4SK while we still await S4RM/S4IM/S4MP/S4MS:
-				// immediately pull by sending our S4MS back so peer echoes S4MS+S4MP+S4RM+S4IM!
+				// Peer already advanced to S4SK while we still await S4RM/S4IM/S4MP/S4CS/S4MS:
+				// immediately pull by sending our S4MS back so peer echoes S4MS+S4MP+S4RM+S4IM+S4CS!
 				sock.SendTo(&localPkt, sizeof(localPkt), fromEp);
 				if (hasLocalMiiPkt)
 					sock.SendTo(&localMiiPkt, sizeof(localMiiPkt), fromEp);
@@ -3959,6 +4148,8 @@ namespace Smash4Online::Detail
 					sock.SendTo(localRoomRulesPkt.data(), localRoomRulesPkt.size(), fromEp);
 				if (hasLocalItemMaskPkt)
 					sock.SendTo(&localItemMaskPkt, sizeof(localItemMaskPkt), fromEp);
+				if (hasLocalCustomSpecPkt)
+					sock.SendTo(&localCustomSpecPkt, sizeof(localCustomSpecPkt), fromEp);
 			}
 			else
 			{
@@ -4058,7 +4249,7 @@ namespace Smash4Online::Detail
 				{
 					sock.SendTo(&localSk, sizeof(localSk), ra);
 					// While a remote peer has not yet reached S4SK (!skGot[rslot]), also keep
-					// pushing S4MS + S4MP + Host S4RM/S4IM so any dropped rules/Mii packet
+					// pushing S4MS + S4MP + Host S4RM/S4IM/S4CS so any dropped rules/Mii packet
 					// recovers in 1 RTT without waiting for a pull (#309).
 					if (rslot >= 0 && rslot < 8 && !skGot[rslot])
 					{
@@ -4069,6 +4260,8 @@ namespace Smash4Online::Detail
 							sock.SendTo(localRoomRulesPkt.data(), localRoomRulesPkt.size(), ra);
 						if (hasLocalItemMaskPkt)
 							sock.SendTo(&localItemMaskPkt, sizeof(localItemMaskPkt), ra);
+						if (hasLocalCustomSpecPkt)
+							sock.SendTo(&localCustomSpecPkt, sizeof(localCustomSpecPkt), ra);
 					}
 				}
 				nextSkSend = now + std::chrono::milliseconds(50);
@@ -4120,6 +4313,9 @@ namespace Smash4Online::Detail
 					g_cachedConfirmedS4skEcho.hasItemMask = hasLocalItemMaskPkt;
 					if (hasLocalItemMaskPkt)
 						g_cachedConfirmedS4skEcho.itemMaskPkt = localItemMaskPkt;
+					g_cachedConfirmedS4skEcho.hasCustomSpecials = hasLocalCustomSpecPkt;
+					if (hasLocalCustomSpecPkt)
+						g_cachedConfirmedS4skEcho.customSpecialsPkt = localCustomSpecPkt;
 				}
 				cemuLog_log(LogType::Force, "[Smash4S4SK] Setup key matched: 0x{:016x} (acked={})",
 					static_cast<unsigned long long>(localKey), allAckedUs ? 1 : 0);
@@ -4244,7 +4440,7 @@ namespace Smash4Online::Detail
 			}
 			else if (n == static_cast<int>(sizeof(PreMatchPacket)) && std::memcmp(rxBuf, "S4MS", 4) == 0 && (rxBuf[11] & 2u) == 0u)
 			{
-				// Peer is still awaiting our S4MS/S4MP/S4RM/S4IM pre-match packets (e.g. dropped Host S4RM
+				// Peer is still awaiting our S4MS/S4MP/S4RM/S4IM/S4CS pre-match packets (e.g. dropped Host S4RM
 				// or late relay ACK): echo ALL authoritative pre-match packets immediately (#309)!
 				for (const auto& [rslot, ra] : remotes)
 				{
@@ -4255,6 +4451,8 @@ namespace Smash4Online::Detail
 						sock.SendTo(localRoomRulesPkt.data(), localRoomRulesPkt.size(), ra);
 					if (hasLocalItemMaskPkt)
 						sock.SendTo(&localItemMaskPkt, sizeof(localItemMaskPkt), ra);
+					if (hasLocalCustomSpecPkt)
+						sock.SendTo(&localCustomSpecPkt, sizeof(localCustomSpecPkt), ra);
 				}
 			}
 			else

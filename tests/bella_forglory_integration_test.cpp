@@ -21507,6 +21507,7 @@ namespace
 
 		std::printf("  [PASS] Suite 86: 0.3.28 PracticeScene Waiting Room Random Pick Preservation & Clean Reset\n");
 	}
+
 	std::vector<bool> g_v0330MusicOffReceived;
 	void OnV0330MusicOffChangedForTest(bool muted) noexcept
 	{
@@ -21574,8 +21575,248 @@ namespace
 		ForGloryOnline::CoreBackend::SetMuteMusicChangedCallback(nullptr);
 		ForGloryOnline::CoreBackend::Shutdown();
 		fs::remove_all(tmpDir, ec);
+		std::printf("  [PASS] Suite 87: 0.3.30 Sound Settings & Mute Music IPC\n");
 	}
 
+	void TestV0330CssCrashPausePhotoCustomFightersAndG2Mii()
+	{
+		// ---- 1. Bug #395: Ranked Blind Pick CSS MiiSelectWindow null cursor->heldCoin guards ----
+		{
+			// Never clear heldCoin while a CSS sub-dialog is open for that slot.
+			BFG_CHECK(!Smash4Online::ShouldClearStaleHeldCoinForSlot(2u, 1u, 0xFFu, /*subDialogOpenForSlot=*/true));
+			BFG_CHECK(Smash4Online::ShouldClearStaleHeldCoinForSlot(2u, 1u, 0xFFu, /*subDialogOpenForSlot=*/false));
+			BFG_CHECK(!Smash4Online::ShouldClearStaleHeldCoinForSlot(2u, 1u, 0u, /*subDialogOpenForSlot=*/false));
+			BFG_CHECK(!Smash4Online::ShouldClearStaleHeldCoinForSlot(1u, 0xFFu, 0xFFu, /*subDialogOpenForSlot=*/false));
+
+			// Defer plugin-driven kVaCommitSlotEntry while any CSS sub-dialog is open.
+			BFG_CHECK(Smash4Online::ShouldDeferGuestCommitSlotEntry(true));
+			BFG_CHECK(!Smash4Online::ShouldDeferGuestCommitSlotEntry(false));
+
+			// onMiiSelected (0x0204CB30) null heldCoin recovery -> restores cursorMgr->coins[slot].
+			BFG_CHECK(Smash4Online::ResolveMiiSelectedCoinPtr(0u, 0x12345678u) == 0x12345678u);
+			BFG_CHECK(Smash4Online::ResolveMiiSelectedCoinPtr(0x11111111u, 0x12345678u) == 0x11111111u);
+			BFG_CHECK(Smash4Online::ResolveMiiSelectedCoinPtr(0u, 0u) == 0u);
+			BFG_CHECK(Smash4Online::ResolveMiiSelectedCoinPtr(0x00001000u, 0x00002000u) == 0u);
+
+			// Verified USA v304 address & sig4 table entry.
+			BFG_CHECK(Smash4Online::Addresses::kVaCssOnMiiSelected == 0x0204CB30u);
+			bool foundOnMiiSelected = false;
+			for (const auto& h : Smash4Online::Addresses::kV304Hooks)
+			{
+				if (h.va == Smash4Online::Addresses::kVaCssOnMiiSelected)
+				{
+					foundOnMiiSelected = (h.sig4 == std::array<uint32_t, 4>{ 0x7C0802A6u, 0x9421FFD8u, 0x93810018u, 0x7C7C1B78u });
+					break;
+				}
+			}
+			BFG_CHECK(foundOnMiiSelected);
+		}
+
+		// ---- 2. Bug #373: In-game Pause Screenshot softlock (PhotoSaveTask::Start/Run) ----
+		{
+			BFG_CHECK(Smash4Online::ShouldInterceptPhotoSaveTaskStart());
+			std::array<uint8_t, 0x18> taskBuf{};
+			taskBuf[0x01u] = 1u; // running=true
+			taskBuf[0x03u] = 0u; // finished=false
+			taskBuf[0x13u] = 1u; // result=1
+			BFG_CHECK(!Smash4Online::CompleteCancelledPhotoSaveTaskBytes(nullptr, 0x18u));
+			BFG_CHECK(!Smash4Online::CompleteCancelledPhotoSaveTaskBytes(taskBuf.data(), 0x10u));
+			BFG_CHECK(Smash4Online::CompleteCancelledPhotoSaveTaskBytes(taskBuf.data(), taskBuf.size()));
+			BFG_CHECK(taskBuf[0x01u] == 0u);
+			BFG_CHECK(taskBuf[0x03u] == 1u);
+			BFG_CHECK(taskBuf[0x10u] == 0xFFu && taskBuf[0x11u] == 0xFFu &&
+			          taskBuf[0x12u] == 0xFFu && taskBuf[0x13u] == 0xFFu);
+
+			BFG_CHECK(Smash4Online::Addresses::kVaPhotoSaveTaskStart == 0x02652EB8u);
+			BFG_CHECK(Smash4Online::Addresses::kVaPhotoSaveTaskRun == 0x02652904u);
+			bool foundStart = false;
+			bool foundRun = false;
+			for (const auto& h : Smash4Online::Addresses::kV304Hooks)
+			{
+				if (h.va == Smash4Online::Addresses::kVaPhotoSaveTaskStart)
+					foundStart = (h.sig4 == std::array<uint32_t, 4>{ 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u });
+				if (h.va == Smash4Online::Addresses::kVaPhotoSaveTaskRun)
+					foundRun = (h.sig4 == std::array<uint32_t, 4>{ 0x9421EA28u, 0xBEE115B4u, 0x7C0802A6u, 0x900115DCu });
+			}
+			BFG_CHECK(foundStart && foundRun);
+		}
+
+		// ---- 3. Bug #393: Friend Room Custom Fighters toggle, S4CS wire codec & S4SK parity ----
+		{
+			// Strictly Rooms-only: never leaks into Ranked/Unranked/Direct.
+			BFG_CHECK(Smash4Online::ResolveEffectiveRoomCustomFighters(true, true));
+			BFG_CHECK(!Smash4Online::ResolveEffectiveRoomCustomFighters(true, false));
+			BFG_CHECK(!Smash4Online::ResolveEffectiveRoomCustomFighters(false, true));
+			BFG_CHECK(!Smash4Online::ResolveEffectiveRoomCustomFighters(false, false));
+
+			// ClearNonMiiCssSlotCustomMoves preserves active non-Mii slots when customs ON, clears Empty always.
+			BFG_CHECK(Smash4Online::ShouldClearNonMiiCssSlotCustomMoves(1u, 0xFFu, true));
+			BFG_CHECK(Smash4Online::ShouldClearNonMiiCssSlotCustomMoves(1u, 0xFFu, false));
+			BFG_CHECK(!Smash4Online::ShouldClearNonMiiCssSlotCustomMoves(2u, 1u, false)); // Mii Brawler
+			BFG_CHECK(Smash4Online::ShouldClearNonMiiCssSlotCustomMoves(2u, 4u, false)); // Mario, customs OFF
+			BFG_CHECK(!Smash4Online::ShouldClearNonMiiCssSlotCustomMoves(2u, 4u, true)); // Mario, customs ON
+
+			// Exhaustive 3^4 specials byte packing + clamping out-of-range values to 0.
+			for (uint8_t s0 = 0u; s0 <= 2u; ++s0)
+				for (uint8_t s1 = 0u; s1 <= 2u; ++s1)
+					for (uint8_t s2 = 0u; s2 <= 2u; ++s2)
+						for (uint8_t s3 = 0u; s3 <= 2u; ++s3)
+						{
+							const std::array<uint8_t, 4> in{ s0, s1, s2, s3 };
+							const uint8_t packed = Smash4Online::PackCustomSpecialsByte(in);
+							BFG_CHECK(Smash4Online::UnpackCustomSpecialsByte(packed) == in);
+						}
+			BFG_CHECK((Smash4Online::UnpackCustomSpecialsByte(0xFFu) == std::array<uint8_t, 4>{ 0u, 0u, 0u, 0u }));
+
+			// S4CS wire roundtrip + fail-closed validation.
+			const std::array<uint8_t, 4> marioCustom{ 2u, 1u, 0u, 2u };
+			const auto pkt = Smash4Online::PackS4csPacket(0u, true, true, marioCustom, 0xCAFEBABEu);
+			uint8_t outSlot = 0xFFu;
+			bool outRoomOn = false;
+			bool outLocked = false;
+			std::array<uint8_t, 4> outSp{};
+			BFG_CHECK(Smash4Online::UnpackS4csPacket(
+				reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt), 1u, 0xCAFEBABEu,
+				outSlot, outRoomOn, outLocked, outSp));
+			BFG_CHECK(outSlot == 0u && outRoomOn && outLocked && outSp == marioCustom);
+			// Reject self-slot, wrong hash, corrupted CRC.
+			BFG_CHECK(!Smash4Online::UnpackS4csPacket(
+				reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt), 0u, 0xCAFEBABEu,
+				outSlot, outRoomOn, outLocked, outSp));
+			BFG_CHECK(!Smash4Online::UnpackS4csPacket(
+				reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt), 1u, 0xDEADBEEFu,
+				outSlot, outRoomOn, outLocked, outSp));
+			auto badCrc = pkt;
+			badCrc.packedSp ^= 0x01u;
+			BFG_CHECK(!Smash4Online::UnpackS4csPacket(
+				reinterpret_cast<const uint8_t*>(&badCrc), sizeof(badCrc), 1u, 0xCAFEBABEu,
+				outSlot, outRoomOn, outLocked, outSp));
+
+			// S4SK compatibility: when customSpecialsEnabled == false, non-Mii customSpecials do NOT alter S4SK
+			// (100% compatible with 0.3.28/0.3.29); when true, both flag & per-slot specials enter S4SK.
+			Smash4Online::MatchSetup sOffA{};
+			sOffA.stageId = 1u;
+			sOffA.stockCount = 2u;
+			sOffA.timeMinutes = 6u;
+			sOffA.players[0].active = true;
+			sOffA.players[0].fighterId = 4u;
+			sOffA.players[0].customSpecials = { 0u, 0u, 0u, 0u };
+			Smash4Online::MatchSetup sOffB = sOffA;
+			sOffB.players[0].customSpecials = { 2u, 1u, 2u, 1u };
+			const std::array<uint8_t, 32> zeroManifest{};
+			const Smash4Online::EffectiveHandicapPolicy noHc{};
+			const uint64_t kOffA = Smash4Online::ComputeMatchSetupKeyPure(
+				sOffA, 0u, zeroManifest, 1u, 10u, 0u, false, true, false, noHc);
+			const uint64_t kOffB = Smash4Online::ComputeMatchSetupKeyPure(
+				sOffB, 0u, zeroManifest, 1u, 10u, 0u, false, true, false, noHc);
+			BFG_CHECK(kOffA == kOffB);
+
+			Smash4Online::MatchSetup sOnA = sOffA;
+			sOnA.customSpecialsEnabled = true;
+			Smash4Online::MatchSetup sOnB = sOffB;
+			sOnB.customSpecialsEnabled = true;
+			const uint64_t kOnA = Smash4Online::ComputeMatchSetupKeyPure(
+				sOnA, 0u, zeroManifest, 1u, 10u, 0u, false, true, false, noHc);
+			const uint64_t kOnB = Smash4Online::ComputeMatchSetupKeyPure(
+				sOnB, 0u, zeroManifest, 1u, 10u, 0u, false, true, false, noHc);
+			BFG_CHECK(kOnA != kOffA);
+			BFG_CHECK(kOnA != kOnB);
+
+			// S4MS barrier waits for S4CS when expectCustomSpecials == true.
+			const auto waitCs = Smash4Online::EvaluateS4msPreMatchBarrierDecision(
+				false, true, true, false, true, true, 0u, true, false, false,
+				/*expectCustomSpecials=*/true, /*allGotCustomSpecials=*/false, /*customSpecialsGraceExpired=*/false);
+			BFG_CHECK(!waitCs.shouldComplete);
+			const auto doneCs = Smash4Online::EvaluateS4msPreMatchBarrierDecision(
+				false, true, true, false, true, true, 0u, true, false, false,
+				/*expectCustomSpecials=*/true, /*allGotCustomSpecials=*/true, /*customSpecialsGraceExpired=*/false);
+			BFG_CHECK(doneCs.shouldComplete);
+		}
+
+		// ---- 4. Yonaga (DORI#840): Game 2+ Mii CharPick eager-restore & explicit user pick ----
+		{
+			Smash4Online::CssVisitMiiRestoreState st{};
+			BFG_CHECK(!st.IsRestored() && !st.HasUserSelected());
+			st.MarkUserSelected(0u);
+			BFG_CHECK(st.IsRestored() && st.HasUserSelected() && st.UserSelectedSlot() == 0u);
+			st.Reset();
+			BFG_CHECK(!st.IsRestored() && !st.HasUserSelected());
+
+			auto isBrawlerSlot = [](uint32_t slot, uint8_t cls) noexcept -> bool {
+				return cls == 0u && (slot == 0u || slot == 5u || slot == 7u);
+			};
+
+			// Case A: Reverted default slot 0 or invalid slot on Game 2+ without user pick -> restore custom slot 5.
+			BFG_CHECK(ForGloryOnline::Hygiene::ResolvePostMatchCssMiiSaveSlot(1u, 5u, 0u, isBrawlerSlot, false) == 5u);
+			BFG_CHECK(ForGloryOnline::Hygiene::ResolvePostMatchCssMiiSaveSlot(1u, 5u, 0xFFFFFFFFu, isBrawlerSlot, false) == 5u);
+			BFG_CHECK(ForGloryOnline::Hygiene::ResolveObservedCssRememberedMiiSlot(
+				1u, 0u, 1u, 5u, 10u, 22u, false, false) == 5u);
+			BFG_CHECK(ForGloryOnline::Hygiene::ShouldRestoreCustomMiiOnCssFrame(
+				1u, 0u, 5u, 10u, false, 22u, false));
+
+			// Case B: Deliberate Game 2+ custom Mii swap (slot 5 -> slot 7) before settle -> preserve slot 7!
+			BFG_CHECK(ForGloryOnline::Hygiene::ResolvePostMatchCssMiiSaveSlot(1u, 5u, 7u, isBrawlerSlot, false) == 7u);
+			BFG_CHECK(ForGloryOnline::Hygiene::ResolveObservedCssRememberedMiiSlot(
+				1u, 7u, 1u, 5u, 10u, 22u, false, false) == 7u);
+			BFG_CHECK(!ForGloryOnline::Hygiene::ShouldRestoreCustomMiiOnCssFrame(
+				1u, 7u, 7u, 10u, false, 22u, false));
+
+			// Case C: Explicit MiiSelectWindow pick back to default slot 0 BEFORE settle -> slot 0 MUST win!
+			BFG_CHECK(ForGloryOnline::Hygiene::ResolvePostMatchCssMiiSaveSlot(1u, 5u, 0u, isBrawlerSlot, true) == 0u);
+			BFG_CHECK(ForGloryOnline::Hygiene::ResolveObservedCssRememberedMiiSlot(
+				1u, 0u, 1u, 5u, 8u, 22u, false, true) == 0u);
+			BFG_CHECK(!ForGloryOnline::Hygiene::ShouldRestoreCustomMiiOnCssFrame(
+				1u, 0u, 5u, 8u, false, 22u, true));
+
+			// Case D: ResolveLocalMiiRecordFromSystemData honors userSelectedMiiThisVisit == true when
+			// switching from Game 1 custom Brawler slot 5 (2132) back to default Brawler slot 0 (1111).
+			std::vector<uint8_t> sysData(smash4_online::plugins::save_layout::kSystemDataSize, 0u);
+			auto writeMiiSlot = [&](uint32_t slotIdx,
+			                        const smash4_online::CustomMiiSyncRecord& rec,
+			                        const std::array<uint8_t, 4>& sp) {
+				uint8_t* e = sysData.data() + smash4_online::kMiiFightersTableOff +
+				             static_cast<size_t>(slotIdx) * smash4_online::kMiiFighterEntryStride;
+				std::memcpy(e, rec.ffl_store_data.data(), rec.ffl_store_data.size());
+				e[0x82u] = 0u;
+				e[0x83u] = rec.mii_class;
+				e[0x84u] = static_cast<uint8_t>((rec.hat_id >> 8u) & 0xFFu);
+				e[0x85u] = static_cast<uint8_t>(rec.hat_id & 0xFFu);
+				e[0x86u] = static_cast<uint8_t>((rec.outfit_id >> 8u) & 0xFFu);
+				e[0x87u] = static_cast<uint8_t>(rec.outfit_id & 0xFFu);
+				for (size_t i = 0u; i < 4u; ++i)
+				{
+					e[0x92u + i * 2u] = 0u;
+					e[0x93u + i * 2u] = sp[i];
+				}
+				e[0xB0u] = 0x01u;
+			};
+			smash4_online::CustomMiiSyncRecord defRec{};
+			BFG_CHECK(smash4_online::build_default_custom_mii_sync_record(0u, defRec));
+			writeMiiSlot(0u, defRec, { 0u, 0u, 0u, 0u });
+			smash4_online::CustomMiiSyncRecord customRec = defRec;
+			customRec.hat_id = 12u;
+			customRec.outfit_id = 25u;
+			writeMiiSlot(5u, customRec, { 2u, 1u, 2u, 0u });
+
+			smash4_online::CustomMiiSyncRecord outRec{};
+			std::array<uint8_t, 4> outSp{};
+			// Without userSelectedMiiThisVisit: reverted slot 0 falls back to remembered custom slot 5.
+			BFG_CHECK(ForGloryOnline::Extensions::ResolveLocalMiiRecordFromSystemData(
+				sysData.data(), sysData.size(), 1u, /*liveCssMiiSlot=*/0u, /*rememberedMiiSlot=*/5u,
+				{ 0u, 0u, 0u, 0u }, false, false, outRec, outSp, false, /*userSelectedMiiThisVisit=*/false));
+			BFG_CHECK(outRec.hat_id == 12u && outRec.outfit_id == 25u);
+			BFG_CHECK((outSp == std::array<uint8_t, 4>{ 2u, 1u, 2u, 0u }));
+
+			// With userSelectedMiiThisVisit == true: explicit pick of default slot 0 wins over stale slot 5!
+			BFG_CHECK(ForGloryOnline::Extensions::ResolveLocalMiiRecordFromSystemData(
+				sysData.data(), sysData.size(), 1u, /*liveCssMiiSlot=*/0u, /*rememberedMiiSlot=*/5u,
+				{ 0u, 0u, 0u, 0u }, false, false, outRec, outSp, false, /*userSelectedMiiThisVisit=*/true));
+			BFG_CHECK(outRec.hat_id == defRec.hat_id && outRec.outfit_id == defRec.outfit_id);
+			BFG_CHECK((outSp == std::array<uint8_t, 4>{ 0u, 0u, 0u, 0u }));
+		}
+
+		std::printf("  [PASS] Suite 88: 0.3.30 Bug #395/#373/#393 & Yonaga G2+ Mii CharPick Fixes\n");
+	}
 } // namespace
 
 int main()
@@ -21840,10 +22081,13 @@ int main()
 		std::printf("[86/87] TestV0328PracticeWaitingRoomRandomPreservation...\n");
 		std::fflush(stdout);
 		TestV0328PracticeWaitingRoomRandomPreservation();
-		std::printf("[87/87] TestV0330SoundSettingsAndMusicOffIpc...\n");
+		std::printf("[87/88] TestV0330SoundSettingsAndMusicOffIpc...\n");
 		std::fflush(stdout);
 		TestV0330SoundSettingsAndMusicOffIpc();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 87 SUITES PASSED\n");
+		std::printf("[88/88] TestV0330CssCrashPausePhotoCustomFightersAndG2Mii...\n");
+		std::fflush(stdout);
+		TestV0330CssCrashPausePhotoCustomFightersAndG2Mii();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 88 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

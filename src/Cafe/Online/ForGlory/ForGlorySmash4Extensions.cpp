@@ -3363,7 +3363,8 @@ namespace ForGloryOnline::Extensions
 	                     smash4_online::CustomMiiSyncRecord& outRecord,
 	                     std::array<uint8_t, 4>& outSpecials,
 	                     uint32_t fallbackMiiSlot,
-	                     const smash4_online::CssMiiSpecialsOverride* cssSpecialsOverride) noexcept
+	                     const smash4_online::CssMiiSpecialsOverride* cssSpecialsOverride,
+	                     bool userSelectedMiiThisVisit) noexcept
 	{
 		outRecord = smash4_online::CustomMiiSyncRecord{};
 		outSpecials = { 0u, 0u, 0u, 0u };
@@ -3422,6 +3423,7 @@ namespace ForGloryOnline::Extensions
 		{
 			const uint32_t defaultClassSlot = static_cast<uint32_t>(fighterId - 1u);
 			const bool preferRemOverDefault =
+				!userSelectedMiiThisVisit &&
 				(liveMiiSlot == defaultClassSlot) &&
 				(fallbackMiiSlot < smash4_online::kMiiFighterSlotCount) &&
 				(fallbackMiiSlot != defaultClassSlot);
@@ -3440,7 +3442,7 @@ namespace ForGloryOnline::Extensions
 		return ResolveLocalMiiRecordFromSystemData(
 			sysBuf, sysLen, fighterId, liveMiiSlot, fallbackMiiSlot,
 			cssSpecials, allowCustomSize, defaultMiisOnly, outRecord, outSpecials,
-			cssSpecialsAuthoritative);
+			cssSpecialsAuthoritative, userSelectedMiiThisVisit);
 	}
 
 	bool InjectGuestMiiManagerSlots(const std::array<bool, 8>& active,

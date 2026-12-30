@@ -287,6 +287,7 @@ namespace Smash4Online
 				cfg.itemFrequency = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(args, "item_frequency", static_cast<double>(cfg.itemFrequency))), 0, 3));
 				cfg.hazards = GetBoolArg(args, "hazards", cfg.hazards);
 				cfg.stockControl = GetBoolArg(args, "stock_control", cfg.stockControl);
+				cfg.customFighters = GetBoolArg(args, "custom_fighters", cfg.customFighters);
 				cfg.bestOf = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(args, "best_of", static_cast<double>(cfg.bestOf))), 1, 7));
 				cfg.stageChoice = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(args, "stage_choice", static_cast<double>(cfg.stageChoice))), 0, 4));
 				cfg.bans = static_cast<uint8_t>(std::clamp(static_cast<int>(GetNumArg(args, "bans", static_cast<double>(cfg.bans))), 0, 3));

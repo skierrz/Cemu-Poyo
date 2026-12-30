@@ -1116,6 +1116,7 @@ namespace ForGloryOnline::CoreBackend
 				def.rules.scoreDisplay = false;
 				def.rules.damageGauge = true;
 				def.rules.stockControl = false;
+				def.rules.customFighters = false;
 
 				def.ruleset.code = code;
 				def.ruleset.name = name;
@@ -2070,6 +2071,7 @@ namespace ForGloryOnline::CoreBackend
 			s4rr.teams_enabled = g_room.teams;
 			s4rr.team_attack = g_room.rules.teamAttack;
 			s4rr.items_enabled = (g_room.rules.itemFrequency > 0u);
+			s4rr.custom_specials = g_room.rules.customFighters;
 			s4rr.launch_rate_x10 = std::clamp<uint8_t>(g_room.rules.damageRatio, 5u, 20u);
 			s4rr.best_of = g_room.ruleset.bestOf;
 			s4rr.extra_ruleset_bits = smash4_online::kRuleSkipResults;
@@ -2759,6 +2761,7 @@ namespace ForGloryOnline::CoreBackend
 							g_room.rules.pauseNormal = (s4rr.extra_ruleset_bits & smash4_online::kRulePauseAllowed) != 0u;
 							g_room.rules.hazards = (s4rr.extra_ruleset_bits & smash4_online::kRuleHazardsOn) != 0u;
 							g_room.rules.stockControl = (s4rr.extra_ruleset_bits & smash4_online::kRuleStockControl) != 0u;
+							g_room.rules.customFighters = s4rr.custom_specials;
 							g_room.ruleset.bestOf = (s4rr.best_of == 3u || s4rr.best_of == 5u || s4rr.best_of == 7u)
 								? s4rr.best_of
 								: 0u;
@@ -2768,6 +2771,7 @@ namespace ForGloryOnline::CoreBackend
 								g_room.rules.style = s4rxCfg.style;
 								g_room.rules.scoreDisplay = s4rxCfg.score_display;
 								g_room.rules.damageGauge = s4rxCfg.damage_gauge;
+								g_room.rules.customFighters = s4rxCfg.custom_specials || s4rr.custom_specials;
 								g_room.ruleset.bans = s4rxCfg.bans;
 								g_room.ruleset.dsr = s4rxCfg.dsr;
 								if (!s4rxCfg.starters.empty())

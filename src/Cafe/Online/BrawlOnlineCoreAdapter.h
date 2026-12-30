@@ -181,6 +181,7 @@ namespace BrawlOnlineCore
 		bool scoreDisplay = false;
 		bool damageGauge = true;
 		bool stockControl = false;
+		bool customFighters = false;
 		bool handicap = false;
 		uint16_t handicapMaxPercent = 0u;
 		bool hasExplicitHandicap = false;

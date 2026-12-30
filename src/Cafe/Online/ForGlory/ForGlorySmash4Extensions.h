@@ -584,7 +584,8 @@ namespace ForGloryOnline::Extensions
 	                                                bool defaultMiisOnly,
 	                                                smash4_online::CustomMiiSyncRecord& outRecord,
 	                                                std::array<uint8_t, 4>& outSpecials,
-	                                                bool cssSpecialsAuthoritative = false) noexcept
+	                                                bool cssSpecialsAuthoritative = false,
+	                                                bool userSelectedMiiThisVisit = false) noexcept
 	{
 		outRecord = smash4_online::CustomMiiSyncRecord{};
 		outSpecials = { 0u, 0u, 0u, 0u };
@@ -635,6 +636,7 @@ namespace ForGloryOnline::Extensions
 			// while a custom rememberedMiiSlot of the same class is active, prefer the custom slot.
 			const uint32_t defaultClassSlot = static_cast<uint32_t>(expectedClass);
 			const bool preferRememberedOverSeededDefault =
+				!userSelectedMiiThisVisit &&
 				(liveCssMiiSlot == defaultClassSlot) &&
 				(rememberedMiiSlot < smash4_online::kMiiFighterSlotCount) &&
 				(rememberedMiiSlot != defaultClassSlot);
@@ -656,7 +658,8 @@ namespace ForGloryOnline::Extensions
 	                     smash4_online::CustomMiiSyncRecord& outRecord,
 	                     std::array<uint8_t, 4>& outSpecials,
 	                     uint32_t fallbackMiiSlot = 0xFFFFFFFFu,
-	                     const smash4_online::CssMiiSpecialsOverride* cssSpecialsOverride = nullptr) noexcept;
+	                     const smash4_online::CssMiiSpecialsOverride* cssSpecialsOverride = nullptr,
+	                     bool userSelectedMiiThisVisit = false) noexcept;
 
 	// Reads baseline SaveData specials (0..2) and canonical 20-char lowercase FFL CreateID hex
 	// for (fighterId, miiSlot), falling back cleanly to the promotional Guest Mii CreateID.

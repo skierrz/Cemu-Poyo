@@ -78,6 +78,7 @@ namespace Smash4Online::Detail
 		     std::to_string(room.rules.scoreDisplay ? 1 : 0) + ":" +
 		     std::to_string(room.rules.damageGauge ? 1 : 0) + ":" +
 		     std::to_string(room.rules.stockControl ? 1 : 0) + ":" +
+		     std::to_string(room.rules.customFighters ? 1 : 0) + ":" +
 		     std::to_string(room.rules.handicap ? 1 : 0) + ":" +
 		     std::to_string(room.rules.handicapMaxPercent) + ":" +
 		     std::to_string(room.rules.hasExplicitHandicap ? 1 : 0) + ":" +
@@ -174,6 +175,7 @@ namespace Smash4Online::Detail
 				g_roomRules.scoreDisplay = room.rules.scoreDisplay;
 				g_roomRules.damageGauge = room.rules.damageGauge;
 				g_roomRules.stockControl = room.rules.stockControl;
+				g_roomRules.customFighters = room.rules.customFighters;
 				g_roomRules.hasRulesetHandicapPolicy = room.rules.hasExplicitHandicap;
 				if (room.isHost)
 				{
@@ -291,6 +293,7 @@ namespace Smash4Online::Detail
 		wr.scoreDisplay = cfg.scoreDisplay;
 		wr.damageGauge = cfg.damageGauge;
 		wr.stockControl = cfg.stockControl;
+		wr.customFighters = cfg.customFighters;
 		wr.handicap = cfg.handicap;
 		wr.handicapMaxPercent = cfg.handicapMaxPercent;
 		wr.hasExplicitHandicap = cfg.hasHandicapPolicyOverride || cfg.hasRulesetHandicapPolicy || cfg.handicap;
@@ -391,7 +394,7 @@ namespace Smash4Online::Detail
 			? 2u
 			: ((cfg.handicap || cfg.handicapMaxPercent > 0u) ? 2u : 0u);
 		const uint8_t scRow = RoomStageChoiceToNative(cfg.stageChoice);
-		const uint8_t dsrRow = cfg.dsr ? 1u : 0u;
+		const uint8_t customRow = cfg.customFighters ? 1u : 0u;
 		for (const uint32_t off : { kAppRuleLiveOff, kAppRuleBackupOff })
 		{
 			const uint32_t r = kVaAppState + off;
@@ -401,7 +404,7 @@ namespace Smash4Online::Detail
 			WriteU8(r + 0x03u, handicapRow);
 			WriteU8(r + 0x04u, cfg.damageRatio);
 			WriteU8(r + 0x05u, scRow); // Stage Choice: 0=LoserPicks, 1=Random, 2=StageStrike, 3=AnyonePicks
-			WriteU8(r + 0x06u, dsrRow); // repurposed CustomFighters row: 0=Off, 1=DSR
+			WriteU8(r + 0x06u, customRow); // Native Custom Fighters row: 0=Off, 1=On (#393)
 			WriteU8(r + 0x0Au, cfg.timeMinutes);
 			WriteU8(r + 0x0Bu, cfg.teamAttack ? 1u : 0u);
 			WriteU8(r + 0x0Cu, cfg.pauseNormal ? 1u : 0u);
@@ -522,6 +525,7 @@ namespace Smash4Online::Detail
 		{
 			RoomRulesConfig cfg{};
 			uint8_t keepHandicapRow = 0u;
+			uint8_t keepCustomRow = 0u;
 			{
 				std::lock_guard lk(g_mtx);
 				cfg = g_roomRules;
@@ -539,7 +543,8 @@ namespace Smash4Online::Detail
 					cfg.hasHandicapPolicyOverride = true;
 					cfg.damageRatio = std::clamp<uint8_t>(ReadU8(r + 0x04u), 5u, 20u);
 					cfg.stageChoice = NativeStageChoiceToRoom(ReadU8(r + 0x05u));
-					cfg.dsr = (ReadU8(r + 0x06u) != 0u);
+					cfg.customFighters = (ReadU8(r + 0x06u) != 0u);
+					keepCustomRow = cfg.customFighters ? 1u : 0u;
 					cfg.teamAttack = (ReadU8(r + 0x0Bu) != 0u);
 					cfg.pauseNormal = (ReadU8(r + 0x0Cu) != 0u);
 					cfg.scoreDisplay = (ReadU8(r + 0x0Du) != 0u);
@@ -548,29 +553,33 @@ namespace Smash4Online::Detail
 				EnsureValidStrikesForStarters(cfg);
 				g_roomRules = cfg;
 				g_cssMsbtRefreshPending = true;
+				g_cssNativeRulesDirty.store(true, std::memory_order_release);
 			}
-			// Keep +0x03 (Handicap / 4xM Input Buffer) intact; clear only repurposed StageChoice/DSR rows.
+			// Keep +0x03 (Handicap / 4xM Input Buffer) and +0x06 (Custom Fighters) intact;
+			// clear only the repurposed StageChoice row (+0x05).
 			for (const uint32_t off : { kAppRuleLiveOff, kAppRuleBackupOff })
 			{
 				WriteU8(kVaAppState + off + 0x03u, keepHandicapRow);
 				WriteU8(kVaAppState + off + 0x05u, 0u);
-				WriteU8(kVaAppState + off + 0x06u, 0u);
+				WriteU8(kVaAppState + off + 0x06u, keepCustomRow);
 			}
 			PushRoomRulesToWire(cfg, false, true);
 		}
 		else
 		{
 			uint8_t keepHandicapRow = 0u;
+			uint8_t keepCustomRow = 0u;
 			{
 				std::lock_guard lk(g_mtx);
 				keepHandicapRow = (g_roomRules.handicap || g_roomRules.handicapMaxPercent > 0u) ? 2u : 0u;
+				keepCustomRow = g_roomRules.customFighters ? 1u : 0u;
 				g_cssMsbtRefreshPending = true;
 			}
 			for (const uint32_t off : { kAppRuleLiveOff, kAppRuleBackupOff })
 			{
 				WriteU8(kVaAppState + off + 0x03u, keepHandicapRow);
 				WriteU8(kVaAppState + off + 0x05u, 0u);
-				WriteU8(kVaAppState + off + 0x06u, 0u);
+				WriteU8(kVaAppState + off + 0x06u, keepCustomRow);
 			}
 		}
 		if (!stayingInRuleSubmenu)

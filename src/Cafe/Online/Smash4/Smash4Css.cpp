@@ -1379,6 +1379,7 @@ namespace Smash4Online::Detail
 		const bool scoreDisp = isRoom ? rules.scoreDisplay : false;
 		const bool dmgGauge = isRoom ? rules.damageGauge : true;
 		const uint8_t itemFreq = isRoom ? ClampRetailItemFrequency(rules.itemFrequency) : 0u;
+		const bool customFighters = ResolveEffectiveRoomCustomFighters(isRoom, rules.customFighters);
 
 		for (const uint32_t off : { kAppRuleLiveOff, kAppRuleBackupOff })
 		{
@@ -1389,7 +1390,7 @@ namespace Smash4Online::Detail
 			WriteU8(r + 0x03u, handicapMode); // Handicap mode: 0=Off (Vanilla), 2=On/Custom (4xM 1.8.2)
 			WriteU8(r + 0x04u, dmgRatio);
 			WriteU8(r + 0x05u, 0u); // Stage choice: Choose
-			WriteU8(r + 0x06u, 0u); // Custom Fighters Off
+			WriteU8(r + 0x06u, customFighters ? 1u : 0u); // Custom Fighters: Rooms-only (#393)
 			WriteU8(r + 0x0Au, mins);
 			WriteU8(r + 0x0Bu, teamAtk ? 1u : 0u);
 			WriteU8(r + 0x0Cu, pauseNorm ? 1u : 0u);
@@ -1410,7 +1411,7 @@ namespace Smash4Online::Detail
 		WriteBE32(kVaAppState + 0xF0u, effItemMask[2]);
 		const bool isTwosMode = !isRoom && (inTwosParty || searchMode == BrawlOnlineCore::SearchMode::Twos);
 		WriteBE32(kVaGlobalModeId, 0x01u);
-		WriteCssRuleBlock(!isRoom, isTwosMode, stocks, mins, teamAtk, pauseNorm, style, dmgRatio, scoreDisp, dmgGauge, handicapMode);
+		WriteCssRuleBlock(!isRoom, isTwosMode, stocks, mins, teamAtk, pauseNorm, style, dmgRatio, scoreDisp, dmgGauge, handicapMode, customFighters);
 		if (handicapMode == 2u && maxHandicapPct > 0u)
 		{
 			// Enforce legal handicap cap (Direct <= 30%, Rooms/Custom 0..80% enabling Turbo).
@@ -2007,6 +2008,21 @@ namespace Smash4Online::Detail
 		return false;
 	}
 
+	bool IsCssSubDialogOpenForSlot(int slotIdx) noexcept
+	{
+		if (slotIdx < 0 || slotIdx >= 8)
+			return false;
+		uint32_t cssThis = 0u;
+		{
+			std::lock_guard lk(g_mtx);
+			cssThis = g_cssSceneThis;
+		}
+		const uint32_t slotSubVa = cssThis + 0x18Cu + static_cast<uint32_t>(slotIdx) * 4u;
+		if (cssThis < 0x10000000u || !memory_isAddressRangeAccessible(slotSubVa, 4u))
+			return false;
+		return ReadBE32(slotSubVa) != 0u;
+	}
+
 	static void EnsureOnlineCssUiInputActionMasks(uint32_t cssThis) noexcept
 	{
 		if (cssThis < 0x10000000u || g_nativePopupOpen.load(std::memory_order_acquire) ||
@@ -2172,7 +2188,7 @@ namespace Smash4Online::Detail
 		const uint8_t kind = ReadU8(sb + 0x18u + 0x06u);
 		const uint8_t fid = ReadU8(sb + 0x18u + 0x02u);
 		const uint8_t holderSlot = ReadU8(sb + 0x18u + 0x03u);
-		if (!IsCssSlotRememberedPlaced(kind, fid, holderSlot))
+		if (!ShouldClearStaleHeldCoinForSlot(kind, fid, holderSlot, IsCssSubDialogOpenForSlot(slotIdx)))
 			return;
 		if (!memory_isAddressRangeAccessible(kVaCssCursorManagerPtr, 4u))
 			return;
@@ -2203,6 +2219,8 @@ namespace Smash4Online::Detail
 		bool onlyIfOffTile = false) noexcept
 	{
 		if (slotIdx < 0 || slotIdx >= 4 || fighterId == 0xFFu)
+			return false;
+		if (IsCssSubDialogOpenForSlot(slotIdx))
 			return false;
 		if (!g_hasPanelMgrGetFighterIconPos || !g_hasCssCoinSetPos)
 			return false;
@@ -2301,6 +2319,8 @@ namespace Smash4Online::Detail
 	{
 		for (int slotIdx = 0; slotIdx < 4; ++slotIdx)
 		{
+			if (IsCssSubDialogOpenForSlot(slotIdx))
+				continue;
 			const uint32_t sb = kVaCssSelectionBlock + static_cast<uint32_t>(slotIdx) * kCssSlotStride;
 			if (!memory_isAddressRangeAccessible(sb + 0x18u, 0x10u))
 				continue;
@@ -2779,6 +2799,65 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
+	PoyoBridge::GuestHookAction HookCssOnMiiSelected(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+	{
+		// CharacterSelectSceneBase::onMiiSelected(r3=cssThis, r4=cursorObj, r5=..., r6=miiSaveSlot) at 0x0204CB30.
+		// 1. (#395) Retail 0x0204CB64 loads r30 = *(cursorObj + 0x20) (heldCoin) and passes it directly
+		//    to placeCoinOnFighter -> clampCoinToFighterTile -> CssCoin::getPos(r30) WITHOUT a null check.
+		//    If cursorObj->heldCoin is null, restore cursorMgr->coins[slotIdx] before RunOriginal so
+		//    CssCoin::getPos(NULL + 0x10) is structurally impossible.
+		// 2. (G2+ Mii CharPick) Record an explicit user Mii selection on this CSS visit so eager-restore
+		//    never clobbers a newly selected Mii (including switching back to default slot 0/1/2).
+		const uint32_t cursorObj = ctx.gpr[4];
+		const uint32_t miiSaveSlot = ctx.gpr[6];
+		if (cursorObj >= 0x10000000u && memory_isAddressRangeAccessible(cursorObj + 0x20u, 0x24u))
+		{
+			const uint8_t slotIdx = ReadU8(cursorObj + 0x40u);
+			const uint32_t curHeldCoin = ReadBE32(cursorObj + 0x20u);
+			if (curHeldCoin < 0x10000000u && slotIdx < 4u &&
+			    memory_isAddressRangeAccessible(kVaCssCursorManagerPtr, 4u))
+			{
+				const uint32_t cursorMgr = ReadBE32(kVaCssCursorManagerPtr);
+				if (cursorMgr >= 0x10000000u &&
+				    memory_isAddressRangeAccessible(cursorMgr + 0x34u + static_cast<uint32_t>(slotIdx) * 4u, 4u))
+				{
+					const uint32_t slotCoin = ReadBE32(cursorMgr + 0x34u + static_cast<uint32_t>(slotIdx) * 4u);
+					const uint32_t resolvedCoin = ResolveMiiSelectedCoinPtr(curHeldCoin, slotCoin);
+					if (resolvedCoin >= 0x10000000u && IsGuestWritable(cursorObj + 0x20u, 4u))
+					{
+						WriteBE32(cursorObj + 0x20u, resolvedCoin);
+						cemuLog_log(LogType::Force,
+							"[Smash4OnlineUI] onMiiSelected restored null cursor->heldCoin for slot={} (coin=0x{:08x})",
+							static_cast<unsigned>(slotIdx), resolvedCoin);
+					}
+				}
+			}
+			if (miiSaveSlot < ForGloryOnline::Hygiene::kMaxValidMiiSaveSlots && slotIdx < 4u)
+			{
+				bool isOnline = false;
+				bool inRoom = false;
+				{
+					std::lock_guard lk(g_mtx);
+					isOnline = g_onlineCssSession && g_onCssLive;
+					inRoom = g_inRoomSessionMode;
+				}
+				if (isOnline)
+				{
+					const int localSlotIdx = inRoom
+						? ResolveLocalCssCursorIdx(true, GetEffectiveRoomSnapshot().localSlot)
+						: 0;
+					if (static_cast<int>(slotIdx) == localSlotIdx)
+					{
+						g_cssVisitMiiRestore.MarkUserSelected(miiSaveSlot);
+						std::lock_guard lk(g_mtx);
+						g_rememberedMiiSlot = miiSaveSlot;
+					}
+				}
+			}
+		}
+		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
 	PoyoBridge::GuestHookAction HookCssOnClickFighter(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		// CSS::onClickFighterIcon(r3=cssThis, r4=cursorObj, r5=actionType, r6=playerIdx, r7=fighterId) at 0x0204CC08.
@@ -3151,6 +3230,7 @@ namespace Smash4Online::Detail
 			uint8_t* dst = memory_getPointerFromVirtualOffset(teamRulesVa);
 			std::memcpy(dst, src, 24);
 			dst[0x00u] = wantTeamBattle ? 1u : 0u;
+			dst[0x02u] = rules.customFighters ? 1u : 0u; // appState + 0x45A: Custom Fighters (#393)
 			dst[0x03u] = rules.style; // 0=Time, 1=Stock
 			dst[0x04u] = rules.damageRatio;
 			const uint32_t countVal = static_cast<uint32_t>(std::clamp<uint8_t>(
@@ -4034,16 +4114,23 @@ namespace Smash4Online::Detail
 			WriteU8(sb + 0x18u + 0x06u, 2u);
 			WriteU8(sb + 0x18u + 0x07u, liveFid);
 			WriteU8(sb + 0x18u + 0x08u, liveCid);
-			ClearNonMiiCssSlotCustomMoveFields(sb, 2u, liveFid);
+			bool autoDropCustomFighters = false;
+			{
+				std::lock_guard lk(g_mtx);
+				autoDropCustomFighters = ResolveEffectiveRoomCustomFighters(g_inRoomSessionMode, g_roomRules.customFighters);
+			}
+			ClearNonMiiCssSlotCustomMoveFields(sb, 2u, liveFid, autoDropCustomFighters);
 			uint32_t autoDropPreservedMiiSlot = kMiiSlotInvalid;
 			bool autoDropAllowCustomSize = false;
+			const bool userPickedMiiAutoDrop = g_cssVisitMiiRestore.HasUserSelected();
 			{
 				const uint32_t liveMiiSlot = (liveFid >= 1u && liveFid <= 3u && memory_isAddressRangeAccessible(sb + 0x18u + 0x40u, 4u))
 					? ReadBE32(sb + 0x18u + 0x40u) : 0xFFFFFFFFu;
 				std::lock_guard lk(g_mtx);
 				const uint32_t preservedMiiSlot = ForGloryOnline::Hygiene::ResolveObservedCssRememberedMiiSlot(
 					liveFid, liveMiiSlot, g_rememberedFighterId, g_rememberedMiiSlot, /*cssFrame=*/0u,
-					ForGloryOnline::Hygiene::kCssNameTagSettleFrame, /*customMiiRestoredThisVisit=*/false);
+					ForGloryOnline::Hygiene::kCssNameTagSettleFrame, /*customMiiRestoredThisVisit=*/false,
+					userPickedMiiAutoDrop);
 				autoDropPreservedMiiSlot = preservedMiiSlot;
 				autoDropAllowCustomSize = g_activeSetup.allowCustomMiiSize;
 				g_localCoinPlaced = true;
@@ -4133,6 +4220,7 @@ namespace Smash4Online::Detail
 				preRemFid = g_rememberedFighterId;
 				cssFrameNow = g_cssUpdateFrame;
 			}
+			const bool userPickedMiiLockIn = !autoDropped && g_cssVisitMiiRestore.HasUserSelected();
 #if defined(ENABLE_4GLORY_PLUGIN)
 			if (IsMiiUiFighter(lockedFid) && localSlot >= 0 && localSlot < 8)
 			{
@@ -4144,8 +4232,10 @@ namespace Smash4Online::Detail
 					lockedFid, preLiveMiiSlot, preRemFid, preRemMiiSlot,
 					autoDropped ? 0u : cssFrameNow,
 					ForGloryOnline::Hygiene::kCssNameTagSettleFrame,
-					miiRestoredPre);
-				if (wantedMiiSlot < ForGloryOnline::Hygiene::kMaxValidMiiSaveSlots &&
+					miiRestoredPre,
+					userPickedMiiLockIn);
+				if (!userPickedMiiLockIn &&
+				    wantedMiiSlot < ForGloryOnline::Hygiene::kMaxValidMiiSaveSlots &&
 				    (autoDropped || preLiveMiiSlot != wantedMiiSlot))
 				{
 					const smash4_online::CssMiiSpecialsOverride miiSpecSnap = SnapshotCssMiiSpecialsOverride();
@@ -4168,20 +4258,35 @@ namespace Smash4Online::Detail
 				? ReadBE32(sb + 0x18u + 0x40u)
 				: kMiiSlotInvalid;
 			uint32_t remMiiSlotNow = kMiiSlotInvalid;
+			bool roomCustomFightersLockIn = false;
 			{
 				std::lock_guard lk(g_mtx);
 				allowCustomSizeNow = g_activeSetup.allowCustomMiiSize;
+				roomCustomFightersLockIn = ResolveEffectiveRoomCustomFighters(g_inRoomSessionMode, g_roomRules.customFighters);
 				g_rememberedMiiSlot = ForGloryOnline::Hygiene::ResolveObservedCssRememberedMiiSlot(
 					lockedFid, liveMiiSlotNow, g_rememberedFighterId, g_rememberedMiiSlot,
 					autoDropped ? 0u : g_cssUpdateFrame,
 					ForGloryOnline::Hygiene::kCssNameTagSettleFrame,
-					!autoDropped && g_cssVisitMiiRestore.IsRestored());
+					!autoDropped && g_cssVisitMiiRestore.IsRestored(),
+					userPickedMiiLockIn);
 				remMiiSlotNow = g_rememberedMiiSlot;
 			}
 			PlayerSetup lockedMiiScratch{};
 			lockedMiiScratch.fighterId = lockedFid;
-			PopulateLocalPlayerMiiForSlot(static_cast<uint32_t>(std::max(localSlot, 0)),
-			                              allowCustomSizeNow, remMiiSlotNow, lockedMiiScratch);
+			if (IsMiiUiFighter(lockedFid))
+			{
+				PopulateLocalPlayerMiiForSlot(static_cast<uint32_t>(std::max(localSlot, 0)),
+				                              allowCustomSizeNow, remMiiSlotNow, lockedMiiScratch,
+				                              userPickedMiiLockIn);
+			}
+			else if (roomCustomFightersLockIn && memory_isAddressRangeAccessible(sb + 0x18u + 0x0Cu, 4u))
+			{
+				for (size_t i = 0u; i < 4u; ++i)
+				{
+					const uint8_t sp = ReadU8(sb + 0x18u + 0x0Cu + static_cast<uint32_t>(i));
+					lockedMiiScratch.customSpecials[i] = (sp <= 2u) ? sp : 0u;
+				}
+			}
 			const EffectiveHandicapPolicy liveHcPol = GetActiveOnlineHandicapPolicy();
 			const uint8_t rawLiveHcIdx = memory_isAddressRangeAccessible(sb + 0x18u + 0x00u, 1u)
 				? ReadU8(sb + 0x18u + 0x00u)
@@ -4943,7 +5048,9 @@ namespace Smash4Online::Detail
 					// 5. Commit newSlot (holderSlot = newSlot if empty, 0xFF if fighter placed) and vacate old/Slot 0.
 					const bool localHeldEmpty = (initFid == 0xFFu);
 					const uint32_t slotEntryVa = VaSlotEntry92Scratch();
-					if (g_hasCommitSlotEntry && !g_inCommitSlotEntry && slotEntryVa != 0u && memory_isAddressRangeAccessible(slotEntryVa, 92))
+					if (g_hasCommitSlotEntry && !g_inCommitSlotEntry &&
+					    !ShouldDeferGuestCommitSlotEntry(HasActiveLocalCssSubWidget()) &&
+					    slotEntryVa != 0u && memory_isAddressRangeAccessible(slotEntryVa, 92))
 					{
 						uint8_t* dst = memory_getPointerFromVirtualOffset(slotEntryVa);
 						const uint32_t savedR3 = ctx.gpr[3];
@@ -5201,6 +5308,8 @@ namespace Smash4Online::Detail
 		}
 
 		// Execute any queued local kVaCommitSlotEntry (e.g. START auto-drop or X/Y team-shade cycle).
+		// Defer while any native CSS sub-dialog (MiiSelectWindow / CustomSelectWindow) is open (#395).
+		if (!ShouldDeferGuestCommitSlotEntry(HasActiveLocalCssSubWidget()))
 		{
 			bool doCommit = false;
 			int cSlot = 0;
@@ -5277,7 +5386,8 @@ namespace Smash4Online::Detail
 		const bool needEmptyCoinHeal = (localSlotIdx >= 0) &&
 			ShouldRecoverUnheldEmptyRoomCoin(
 				inRoom, localSlotIdx, localSittingOut, kind0, liveFid, coinHeld, mockActiveTop, cssF);
-		if ((needCursorRebind || needEmptyCoinHeal) && g_hasCommitSlotEntry && !g_inCommitSlotEntry)
+		if ((needCursorRebind || needEmptyCoinHeal) && g_hasCommitSlotEntry && !g_inCommitSlotEntry &&
+		    !ShouldDeferGuestCommitSlotEntry(HasActiveLocalCssSubWidget()))
 		{
 			int32_t healPadSlot = -1;
 			uint32_t healPadObj = 0u;
@@ -5336,6 +5446,7 @@ namespace Smash4Online::Detail
 		uint32_t restoreCustomMiiSlotNow = ForGloryOnline::Hygiene::kInvalidMiiSaveSlot;
 		bool markCustomMiiRestoredAfterSettle = false;
 		const bool miiRestoredThisVisit = g_cssVisitMiiRestore.IsRestored();
+		const bool userPickedMiiThisVisit = g_cssVisitMiiRestore.HasUserSelected();
 		{
 			std::lock_guard lk(g_mtx);
 			g_localCoinPlaced = coinPlaced;
@@ -5349,13 +5460,14 @@ namespace Smash4Online::Detail
 					? ReadBE32(sb0 + 0x18u + 0x40u) : 0xFFFFFFFFu;
 				const uint32_t resolvedRemMiiSlot = ForGloryOnline::Hygiene::ResolveObservedCssRememberedMiiSlot(
 					liveFid, liveMiiSlot, g_rememberedFighterId, g_rememberedMiiSlot, cssF,
-					ForGloryOnline::Hygiene::kCssNameTagSettleFrame, miiRestoredThisVisit);
+					ForGloryOnline::Hygiene::kCssNameTagSettleFrame, miiRestoredThisVisit, userPickedMiiThisVisit);
 				if (liveFid < 1u || liveFid > 3u)
 				{
 					g_cssVisitMiiRestore.Reset();
 				}
 				else if (ForGloryOnline::Hygiene::ShouldRestoreCustomMiiOnCssFrame(
-				             liveFid, liveMiiSlot, resolvedRemMiiSlot, cssF, miiRestoredThisVisit))
+				             liveFid, liveMiiSlot, resolvedRemMiiSlot, cssF, miiRestoredThisVisit,
+				             ForGloryOnline::Hygiene::kCssNameTagSettleFrame, userPickedMiiThisVisit))
 				{
 					restoreCustomMiiInGuestNow = true;
 					restoreCustomMiiSlotNow = resolvedRemMiiSlot;
@@ -5579,9 +5691,17 @@ namespace Smash4Online::Detail
 			const int localRoomSlot = ResolveLocalCssCursorIdx(true, room.localSlot);
 
 			// Commit panel state natively via CSS::commitSlotEntry (0x0290ADA4) ONLY when changed!
-			// Mandatory: entry92[0x10..0x15] (equipStats[3]) = 0 so sub_0290AB4C never rejects with customs off.
+			// Defer while any native CSS sub-dialog (MiiSelectWindow / CustomSelectWindow) is open
+			// so CursorManager::syncFromCssSelectionBlock never zeroes cursor->heldCoin (#395).
+			bool roomCustomFightersNow = false;
+			{
+				std::lock_guard lk(g_mtx);
+				roomCustomFightersNow = g_roomRules.customFighters;
+			}
 			auto commitRoomPanel = [&](int slotIdx, uint8_t kind, uint8_t fid, uint8_t cid, uint8_t team) {
 				if (slotIdx < 0 || slotIdx >= 4)
+					return;
+				if (ShouldDeferGuestCommitSlotEntry(HasActiveLocalCssSubWidget()))
 					return;
 				{
 					std::lock_guard lk(g_mtx);
@@ -5624,7 +5744,7 @@ namespace Smash4Online::Detail
 					WriteU8(sb + 0x18u + 0x07u, fid);
 					WriteU8(sb + 0x18u + 0x08u, cid);
 					WriteU8(sb + 0x18u + 0x09u, static_cast<uint8_t>(slotIdx));
-					ClearNonMiiCssSlotCustomMoveFields(sb, kind, fid);
+					ClearNonMiiCssSlotCustomMoveFields(sb, kind, fid, roomCustomFightersNow);
 				}
 			};
 
@@ -5661,7 +5781,8 @@ namespace Smash4Online::Detail
 								if (localRoomSlot >= 0 && localRoomSlot < 4)
 									lastCommittedKind = g_lastCommittedPanel[localRoomSlot].kind;
 							}
-							if (ShouldRebindLocalRoomSlotAfterSitOut(
+							if (!ShouldDeferGuestCommitSlotEntry(HasActiveLocalCssSubWidget()) &&
+							    ShouldRebindLocalRoomSlotAfterSitOut(
 								    cssF, mockActive, false, coinPlaced, kind0, liveFid, coinHeld, lastCommittedKind))
 							{
 								EnsureLocalRoomCursorActive(ctx, localRoomSlot, -1, 0u);
@@ -5744,6 +5865,7 @@ namespace Smash4Online::Detail
 				(static_cast<uint64_t>(curRoomRules.stocks) << 32u) ^
 				(static_cast<uint64_t>(curRoomRules.timeMinutes) << 24u) ^
 				(static_cast<uint64_t>(curRoomRules.damageRatio) << 16u) ^
+				(static_cast<uint64_t>(curRoomRules.customFighters ? 1u : 0u) << 10u) ^
 				(static_cast<uint64_t>(curRoomRules.teamAttack ? 1u : 0u) << 9u) ^
 				(static_cast<uint64_t>(curRoomRules.pauseNormal ? 1u : 0u) << 8u) ^
 				static_cast<uint64_t>(mockVer & 0xFFu);
@@ -6008,7 +6130,7 @@ namespace Smash4Online::Detail
 				WriteU8(sb + 0x18u + 0x07u, 0xFFu);
 				ClearNonMiiCssSlotCustomMoveFields(sb, 1u, 0xFFu);
 			}
-			if (!showOppCard && cssPanelsReady)
+			if (!showOppCard && cssPanelsReady && !ShouldDeferGuestCommitSlotEntry(HasActiveLocalCssSubWidget()))
 			{
 				const uint32_t sb1 = kVaCssSelectionBlock + 1u * kCssSlotStride;
 				const uint8_t liveSb1Kind = memory_isAddressRangeAccessible(sb1 + 0x18u + 0x06u, 1u)
@@ -6049,7 +6171,7 @@ namespace Smash4Online::Detail
 					}
 				}
 			}
-			if (showOppCard && cssPanelsReady)
+			if (showOppCard && cssPanelsReady && !ShouldDeferGuestCommitSlotEntry(HasActiveLocalCssSubWidget()))
 			{
 				const uint8_t wantKind = (pairedFid != 0xFFu) ? 2u : 1u;
 				bool needP2Commit = false;

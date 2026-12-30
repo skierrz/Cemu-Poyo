@@ -43,6 +43,8 @@ namespace Smash4Online::Addresses
 		{ 0x02FBD1E0u, { 0x7C0802A6u, 0x9421FFD8u, 0x93C10020u, 0x93810018u }, "MeleeScene::onExitResult", true },
 		{ 0x02FC5A24u, { 0x9421FFA8u, 0xBF21003Cu, 0x7C0802A6u, 0x9001005Cu }, "MeleePause::UpdatePaused", true },
 		{ 0x02FC5D54u, { 0x9421FFC0u, 0xBF210024u, 0x7C0802A6u, 0x7C7E1B78u }, "MeleePause::State_Unpaused", false },
+		{ 0x02652EB8u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }, "PhotoSaveTask::Start", false },
+		{ 0x02652904u, { 0x9421EA28u, 0xBEE115B4u, 0x7C0802A6u, 0x900115DCu }, "PhotoSaveTask::Run", false },
 		{ 0x030B6B74u, { 0x1D64003Cu, 0x3900000Fu, 0x7CAA2B78u, 0x7D0903A6u }, "BattleMapper::SetSlotKeyConfig", true },
 		// Layer C: Native Online UI & Runtime MSBT patching (non-fatal if modded out)
 		{ 0x0337A100u, { 0x7C0802A6u, 0x9421FFE8u, 0xBF810008u, 0x7C7C1B78u }, "MessageManager::getTextByLabel", false },
@@ -197,6 +199,7 @@ namespace Smash4Online::Addresses
 		{ 0x0309A0B4u, { 0x7C0802A6u, 0x9421FFE8u, 0x93C10010u, 0x93E10014u }, "LayoutWrapper::getMovieClip", false },
 		{ 0x0309A854u, { 0x7C0802A6u, 0x9421FBF0u, 0x93C10408u, 0x93E1040Cu }, "LayoutNode::setTextUtf8", false },
 		{ 0x0204C188u, { 0x9421FEE0u, 0xBE2100E4u, 0x7C0802A6u, 0x7CD93378u }, "CSS::selectFighterAndDropCoin", false },
+		{ 0x0204CB30u, { 0x7C0802A6u, 0x9421FFD8u, 0x93810018u, 0x7C7C1B78u }, "CharacterSelectSceneBase::onMiiSelected", false },
 		{ 0x0204CC08u, { 0x9421FF50u, 0x7C0802A6u, 0xBF410098u, 0x7C9E2378u }, "CSS::onClickFighterIcon", false },
 		{ 0x0204CD6Cu, { 0x7C0802A6u, 0x9421FF90u, 0x93C10068u, 0x93E1006Cu }, "CSS::unselectFighter", false },
 		{ 0x0204F688u, { 0x7C0802A6u, 0x9421FFE0u, 0x93C10018u, 0x93A10014u }, "CSS::teleportCursorToFighter", false },
@@ -466,6 +469,14 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kPauseMenuStateCurOff = 0xD0u;
 	constexpr uint32_t kPauseMenuStateNextOff = 0xD8u;
 	constexpr uint32_t kPauseMenuInactiveState = 17u;
+	// Verified USA v304 PhotoSaveTask (0x02652764 / 0x02652EB8 / 0x02652904) pause screenshot guard (#373).
+	constexpr uint32_t kVaPhotoSaveTaskStart = 0x02652EB8u;
+	constexpr uint32_t kVaPhotoSaveTaskRun = 0x02652904u;
+	constexpr uint32_t kPhotoSaveTaskRunningOff = 0x01u;
+	constexpr uint32_t kPhotoSaveTaskFinishedOff = 0x03u;
+	constexpr uint32_t kPhotoSaveTaskResultOff = 0x10u;
+	constexpr uint32_t kPhotoSaveTaskResultCancelled = 0xFFFFFFFFu;
+	constexpr uint32_t kVaCssOnMiiSelected = 0x0204CB30u;
 	constexpr uint32_t kVaFixedStrDtor = 0x033FE694u;
 	constexpr uint32_t kVaCssBaseFinalize = 0x02050D74u;
 	constexpr uint32_t kVaCharaFaceOnEvent = 0x028B0380u;

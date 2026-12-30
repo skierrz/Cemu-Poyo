@@ -431,6 +431,7 @@ namespace Smash4Online::Detail
 	void ClearBootJoinCurtain() noexcept;
 	bool IsCssVisualRefreshSuppressedDuringTransition() noexcept;
 	bool HasActiveLocalCssSubWidget() noexcept;
+	bool IsCssSubDialogOpenForSlot(int slotIdx) noexcept;
 	EffectiveHandicapPolicy GetActiveOnlineHandicapPolicy() noexcept;
 	extern std::atomic<int32_t> g_activeMenuViewId;
 	extern std::atomic<uint32_t> g_activeMenuViewVtbl;
@@ -812,6 +813,8 @@ namespace Smash4Online::Detail
 		bool hasKeyConfig = false;
 		std::array<uint8_t, 60> keyConfig{};
 		std::string nametag;
+		bool hasCustomSpecials = false;
+		std::array<uint8_t, 4> customSpecials{ 0u, 0u, 0u, 0u };
 		PlayerSetup mii{};
 	};
 
@@ -1038,9 +1041,11 @@ namespace Smash4Online::Detail
 #endif
 	void WriteCssRuleBlock(bool writeTeamBattle, bool teamBattle, uint8_t stockCount, uint8_t timeMinutes,
 	                       bool teamAttack, bool pauseEnabled, uint8_t style = 1u, uint8_t damageRatio = 10u,
-	                       bool scoreDisplay = false, bool damageGauge = true, uint8_t handicapMode = 0u) noexcept;
+	                       bool scoreDisplay = false, bool damageGauge = true, uint8_t handicapMode = 0u,
+	                       bool customFighters = false) noexcept;
 	bool GetRoomRuleOverridesForMatch(uint8_t& styleOut, uint8_t& damageRatioOut, uint8_t& itemFreqOut,
-	                                  bool& scoreDispOut, bool& damageGaugeOut, bool& pauseNormOut) noexcept;
+	                                  bool& scoreDispOut, bool& damageGaugeOut, bool& pauseNormOut,
+	                                  bool* customFightersOut = nullptr) noexcept;
 	void InjectPreBuildMatchSetup(const MatchSetup& setup) noexcept;
 	void ApplyPostBuildMatchSetup(const MatchSetup& setup) noexcept;
 	bool ReadLocalCssKeyConfig(std::array<uint8_t, 60>& kcOut, std::string& tagUtf8Out) noexcept;
@@ -1055,7 +1060,7 @@ namespace Smash4Online::Detail
 	void SnapshotLocalKeyConfigAndNameTagForMatch(int localCssSlot, bool projectForNetplay,
 	                                              bool& hasKcOut, std::array<uint8_t, 60>& kcOut, std::string& tagOut) noexcept;
 	void PopulateLocalPlayerMiiForSlot(uint32_t cssSlot, bool allowCustomSize, uint32_t rememberedMiiSlot,
-	                                   PlayerSetup& dst) noexcept;
+	                                   PlayerSetup& dst, bool userSelectedMiiThisVisit = false) noexcept;
 	uint32_t SnapshotGameplayState(std::string& descOut);
 	MatchSetup BuildSetupFromHandover(const BrawlOnlineCore::MatchHandover& ho);
 	void RecordMatchResultFromGuestLocked() noexcept;
@@ -1097,7 +1102,8 @@ namespace Smash4Online::Detail
 	void WriteRawUtf16Be(uint32_t dstVa, std::string_view utf8, size_t maxChars) noexcept;
 	void PrepareSlotEntry92(uint8_t* dst, int slotIdx, bool isLocalHeldEmpty, uint8_t kind,
 	                        uint8_t fid, uint8_t cid, uint8_t team, uint32_t miiSlot = 0xFFFFFFFFu) noexcept;
-	void ClearNonMiiCssSlotCustomMoveFields(uint32_t sb, uint8_t kind, uint8_t fid) noexcept;
+	void ClearNonMiiCssSlotCustomMoveFields(uint32_t sb, uint8_t kind, uint8_t fid,
+	                                        bool customFightersEnabled = false) noexcept;
 	uint32_t WriteMsbtPoolUtf16Be(uint32_t slotIdx, std::string_view utf8) noexcept;
 	uint32_t LookupMsbtOverrideGuestVa(uint32_t labelPtr) noexcept;
 	void SeedDefaultBrawlOnlineMsbtOverrides();
@@ -1193,6 +1199,7 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookCursorIdxToSlot(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCursorMgrTryJoinPad(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCursorMgrActivateCursor(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
+	PoyoBridge::GuestHookAction HookCssOnMiiSelected(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCssOnClickFighter(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCssUnselectFighter(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCssCoinMoveToward(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
@@ -1320,6 +1327,8 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookMeleePauseUnpaused(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookPauseUpdatePaused(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCanTakeSnapshot(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
+	PoyoBridge::GuestHookAction HookPhotoSaveTaskStart(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
+	PoyoBridge::GuestHookAction HookPhotoSaveTaskRun(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookPracticeUpdateMatchState(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	void EmitVulkanShaderMatchSummaryOnce() noexcept;
 	void EmitPostMatchTelemetryOnce(bool preMatchTimedOut = false) noexcept;

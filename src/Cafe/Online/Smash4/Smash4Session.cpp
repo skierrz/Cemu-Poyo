@@ -3090,6 +3090,7 @@ namespace Smash4Online
 			g_roomLocalSessionWinsCode.clear();
 			g_roomRules.hasHandicapPolicyOverride = false;
 			g_roomRules.hasRulesetHandicapPolicy = false;
+			g_roomRules.customFighters = false;
 			g_roomRules.itemSwitchMask = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
 			g_roomRules.hasCustomMiiSizeOverride = false;
 			g_roomRules.hasExplicitStageExtras = false;
@@ -3140,6 +3141,7 @@ namespace Smash4Online
 			g_roomLocalSessionWinsCode.clear();
 			g_roomRules.hasHandicapPolicyOverride = false;
 			g_roomRules.hasRulesetHandicapPolicy = false;
+			g_roomRules.customFighters = false;
 			g_roomRules.itemSwitchMask = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
 			g_roomRules.hasCustomMiiSizeOverride = false;
 			g_roomRules.hasExplicitStageExtras = false;
@@ -3187,6 +3189,7 @@ namespace Smash4Online
 			g_roomLocalSessionWinsCode.clear();
 			g_roomRules.hasHandicapPolicyOverride = false;
 			g_roomRules.hasRulesetHandicapPolicy = false;
+			g_roomRules.customFighters = false;
 			g_roomRules.itemSwitchMask = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
 			g_roomRules.hasCustomMiiSizeOverride = false;
 			g_roomRules.hasExplicitStageExtras = false;
@@ -3927,6 +3930,7 @@ namespace Smash4Online
 			rrObj["item_frequency"] = picojson::value(static_cast<double>(g_roomRules.itemFrequency));
 			rrObj["hazards"] = picojson::value(g_roomRules.hazards);
 			rrObj["stock_control"] = picojson::value(g_roomRules.stockControl);
+			rrObj["custom_fighters"] = picojson::value(g_roomRules.customFighters);
 			rrObj["handicap"] = picojson::value(g_roomRules.handicap);
 			rrObj["handicap_max_percent"] = picojson::value(static_cast<double>(g_roomRules.handicapMaxPercent));
 			rrObj["best_of"] = picojson::value(static_cast<double>(g_roomRules.bestOf));

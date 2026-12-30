@@ -185,9 +185,10 @@ namespace Smash4Online::Detail
 		}
 	}
 
-	void ClearNonMiiCssSlotCustomMoveFields(uint32_t sb, uint8_t kind, uint8_t fid) noexcept
+	void ClearNonMiiCssSlotCustomMoveFields(uint32_t sb, uint8_t kind, uint8_t fid,
+	                                        bool customFightersEnabled) noexcept
 	{
-		if (kind != 1u && fid >= 1u && fid <= 3u)
+		if (!ShouldClearNonMiiCssSlotCustomMoves(kind, fid, customFightersEnabled))
 			return;
 		if (IsGuestWritable(sb + 0x18u + 0x38u, 12u))
 		{

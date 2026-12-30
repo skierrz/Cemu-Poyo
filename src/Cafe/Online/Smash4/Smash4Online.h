@@ -1968,6 +1968,7 @@ namespace Smash4Online
 		uint8_t itemFrequency = 0; // 0=Off, 1=Low, 2=Medium, 3=High (retail Smash 4 scale)
 		bool hazards = false;
 		bool stockControl = false;
+		bool customFighters = false;
 		bool handicap = false;
 		uint16_t handicapMaxPercent = 0u;
 		bool hasHandicapPolicyOverride = false;
@@ -3676,15 +3677,106 @@ namespace Smash4Online
 		return onlyIfOffTile && !coinInsideTileRect;
 	}
 
-	// Per-CSS-visit custom Mii restoration latch replacing the brittle 45-frame cutoff.
+	// Per-CSS-visit custom Mii restoration & explicit user-selection latch replacing
+	// the brittle 45-frame cutoff. When the player explicitly picks a Mii via
+	// MiiSelectWindow (onMiiSelected 0x0204CB30), userSelectedSlot latches so Game 2+
+	// eager-restore never clobbers their new pick (including switching back to slot 0/1/2).
 	struct CssVisitMiiRestoreState
 	{
+		static constexpr uint32_t kNoUserSelectedSlot = 0xFFFFFFFFu;
 		std::atomic<bool> restored{ false };
+		std::atomic<uint32_t> userSelectedSlot{ kNoUserSelectedSlot };
 
-		void Reset() noexcept { restored.store(false, std::memory_order_release); }
+		void Reset() noexcept
+		{
+			restored.store(false, std::memory_order_release);
+			userSelectedSlot.store(kNoUserSelectedSlot, std::memory_order_release);
+		}
 		bool IsRestored() const noexcept { return restored.load(std::memory_order_acquire); }
 		void MarkRestored() noexcept { restored.store(true, std::memory_order_release); }
+		void MarkUserSelected(uint32_t slot) noexcept
+		{
+			userSelectedSlot.store(slot, std::memory_order_release);
+			restored.store(true, std::memory_order_release);
+		}
+		bool HasUserSelected() const noexcept
+		{
+			return userSelectedSlot.load(std::memory_order_acquire) != kNoUserSelectedSlot;
+		}
+		uint32_t UserSelectedSlot() const noexcept
+		{
+			return userSelectedSlot.load(std::memory_order_acquire);
+		}
 	};
+
+	// #395: Never clear cursor->heldCoin (+0x20) or issue plugin-driven kVaCommitSlotEntry
+	// while a native CSS sub-dialog (MiiSelectWindow / CustomFighterSelectWindow at
+	// cssThis + 0x18C + slot*4) is open, because onMiiSelected (0x0204CB30) dereferences
+	// cursor->heldCoin without a null check (CssCoin::getPos NULL+0x10 crash).
+	inline constexpr bool ShouldClearStaleHeldCoinForSlot(uint8_t kind,
+	                                                      uint8_t fid,
+	                                                      uint8_t holderSlot,
+	                                                      bool subDialogOpenForSlot) noexcept
+	{
+		if (subDialogOpenForSlot)
+			return false;
+		return (kind == 2u && fid != 0xFFu && holderSlot == 0xFFu);
+	}
+
+	inline constexpr bool ShouldDeferGuestCommitSlotEntry(bool anyCssSubDialogOpen) noexcept
+	{
+		return anyCssSubDialogOpen;
+	}
+
+	inline constexpr uint32_t ResolveMiiSelectedCoinPtr(uint32_t curHeldCoin,
+	                                                    uint32_t slotCoin) noexcept
+	{
+		if (curHeldCoin >= 0x10000000u)
+			return curHeldCoin;
+		if (slotCoin >= 0x10000000u)
+			return slotCoin;
+		return 0u;
+	}
+
+	// #373: Retail PauseMenu State 4 -> State 6 spawns PhotoSaveTask::Start (0x02652EB8) ->
+	// PhotoSaveTask::Run (0x02652904) without checking CanTakeSnapshot (0x02677778). Cancel the
+	// task immediately as finished/failed (running=0, finished=1, result=-1) for both offline and
+	// online play so State 6 destroys the task and restores interactive Pause (State 3) cleanly.
+	inline constexpr bool ShouldInterceptPhotoSaveTaskStart() noexcept
+	{
+		return true;
+	}
+
+	inline bool CompleteCancelledPhotoSaveTaskBytes(uint8_t* taskBuf, size_t taskLen) noexcept
+	{
+		if (!taskBuf || taskLen < 0x14u)
+			return false;
+		taskBuf[0x01u] = 0u;
+		taskBuf[0x03u] = 1u;
+		taskBuf[0x10u] = 0xFFu;
+		taskBuf[0x11u] = 0xFFu;
+		taskBuf[0x12u] = 0xFFu;
+		taskBuf[0x13u] = 0xFFu;
+		return true;
+	}
+
+	// #393: Friend Room Custom Fighters toggle (strictly Rooms-only; always OFF in Ranked/Unranked/Direct).
+	inline constexpr bool ResolveEffectiveRoomCustomFighters(bool inRoomSessionMode,
+	                                                         bool roomCustomFighters) noexcept
+	{
+		return inRoomSessionMode && roomCustomFighters;
+	}
+
+	inline constexpr bool ShouldClearNonMiiCssSlotCustomMoves(uint8_t kind,
+	                                                          uint8_t fid,
+	                                                          bool customFightersEnabled) noexcept
+	{
+		if (kind == 1u)
+			return true;
+		if (fid >= 1u && fid <= 3u)
+			return false;
+		return !customFightersEnabled;
+	}
 
 	// Tracks per-slot PanelMgr::getFighterIconPos -> CssCoin::setPos alignment across CSS entry,
 	// panel commits, and FFA <-> Team Battle rule switches so early (0,0) icon queries retry cleanly.
@@ -5811,6 +5903,107 @@ namespace Smash4Online
 		return true;
 	}
 
+	// Companion Friend Room Custom Fighters & non-Mii custom specials sync packet ("S4CS" v1, 16B).
+	// Sent strictly when inRoomMode && customFighters is enabled (zero wire change when OFF,
+	// preserving 100% compatibility with 0.3.28/0.3.29 clients).
+	inline constexpr uint8_t kS4csFlagRoomCustomFightersOn = 0x01u;
+	inline constexpr uint8_t kS4csFlagCharPickLocked = 0x02u;
+	inline constexpr uint8_t kS4msFlagExpectCustomSpecials = 0x01u; // S4MS reserved[1] bit 0 (unused when bit1==0)
+
+	inline constexpr uint8_t PackCustomSpecialsByte(const std::array<uint8_t, 4>& specials) noexcept
+	{
+		const uint8_t s0 = (specials[0] <= 2u) ? specials[0] : 0u;
+		const uint8_t s1 = (specials[1] <= 2u) ? specials[1] : 0u;
+		const uint8_t s2 = (specials[2] <= 2u) ? specials[2] : 0u;
+		const uint8_t s3 = (specials[3] <= 2u) ? specials[3] : 0u;
+		return static_cast<uint8_t>(s0 | (s1 << 2u) | (s2 << 4u) | (s3 << 6u));
+	}
+
+	inline constexpr std::array<uint8_t, 4> UnpackCustomSpecialsByte(uint8_t packed) noexcept
+	{
+		auto clampSp = [](uint8_t v) noexcept -> uint8_t { return (v <= 2u) ? v : 0u; };
+		return {
+			clampSp(static_cast<uint8_t>(packed & 0x03u)),
+			clampSp(static_cast<uint8_t>((packed >> 2u) & 0x03u)),
+			clampSp(static_cast<uint8_t>((packed >> 4u) & 0x03u)),
+			clampSp(static_cast<uint8_t>((packed >> 6u) & 0x03u)),
+		};
+	}
+
+	struct alignas(4) PreMatchCustomSpecialsPacket
+	{
+		char magic[4];        // "S4CS"
+		uint8_t version;      // 1
+		uint8_t slot;         // 0..7
+		uint8_t flags;        // bit0=roomCustomFightersOn, bit1=charPickLocked
+		uint8_t packedSp;     // 4x2-bit custom specials (0..2 each)
+		uint32_t matchIdHash; // FNV-1a low 32 bits of matchId
+		uint32_t crc32Be;     // big-endian IEEE CRC-32 over bytes [0..11]
+	};
+	static_assert(sizeof(PreMatchCustomSpecialsPacket) == 16);
+
+	inline PreMatchCustomSpecialsPacket PackS4csPacket(
+		uint8_t slot,
+		bool roomCustomFightersOn,
+		bool charPickLocked,
+		const std::array<uint8_t, 4>& specials,
+		uint32_t matchIdHash) noexcept
+	{
+		PreMatchCustomSpecialsPacket pkt{};
+		pkt.magic[0] = 'S';
+		pkt.magic[1] = '4';
+		pkt.magic[2] = 'C';
+		pkt.magic[3] = 'S';
+		pkt.version = 1u;
+		pkt.slot = (slot < 8u) ? slot : 0u;
+		pkt.flags = static_cast<uint8_t>(
+			(roomCustomFightersOn ? kS4csFlagRoomCustomFightersOn : 0u) |
+			(charPickLocked ? kS4csFlagCharPickLocked : 0u));
+		pkt.packedSp = PackCustomSpecialsByte(specials);
+		pkt.matchIdHash = matchIdHash;
+		const uint32_t crc = ComputeCrc32Ieee(reinterpret_cast<const uint8_t*>(&pkt), 12u);
+		auto* crcDst = reinterpret_cast<uint8_t*>(&pkt.crc32Be);
+		crcDst[0] = static_cast<uint8_t>((crc >> 24u) & 0xFFu);
+		crcDst[1] = static_cast<uint8_t>((crc >> 16u) & 0xFFu);
+		crcDst[2] = static_cast<uint8_t>((crc >> 8u) & 0xFFu);
+		crcDst[3] = static_cast<uint8_t>(crc & 0xFFu);
+		return pkt;
+	}
+
+	inline bool UnpackS4csPacket(
+		const uint8_t* raw,
+		size_t rawLen,
+		uint8_t localSlot,
+		uint32_t expectedMatchHash,
+		uint8_t& outSlot,
+		bool& outRoomCustomFightersOn,
+		bool& outLocked,
+		std::array<uint8_t, 4>& outSpecials) noexcept
+	{
+		if (!raw || rawLen != sizeof(PreMatchCustomSpecialsPacket))
+			return false;
+		if (raw[0] != 'S' || raw[1] != '4' || raw[2] != 'C' || raw[3] != 'S')
+			return false;
+		PreMatchCustomSpecialsPacket rx{};
+		std::memcpy(&rx, raw, sizeof(rx));
+		if (rx.version != 1u || rx.slot >= 8u || rx.slot == localSlot)
+			return false;
+		if (expectedMatchHash != 0u && rx.matchIdHash != expectedMatchHash)
+			return false;
+		const uint32_t rxCrc =
+			(static_cast<uint32_t>(raw[12]) << 24u) |
+			(static_cast<uint32_t>(raw[13]) << 16u) |
+			(static_cast<uint32_t>(raw[14]) << 8u) |
+			static_cast<uint32_t>(raw[15]);
+		if (rxCrc != ComputeCrc32Ieee(raw, 12u))
+			return false;
+		outSlot = rx.slot;
+		outRoomCustomFightersOn = (rx.flags & kS4csFlagRoomCustomFightersOn) != 0u;
+		outLocked = (rx.flags & kS4csFlagCharPickLocked) != 0u;
+		outSpecials = UnpackCustomSpecialsByte(rx.packedSp);
+		return true;
+	}
+
 	// Single-source-of-truth S4SK setup-key hash shared by runtime pre-match sync and compiled tests.
 	inline uint64_t ComputeMatchSetupKeyPure(
 		const MatchSetup& setup,
@@ -5898,6 +6091,11 @@ namespace Smash4Online
 					mixU8(p.miiCustomSize ? 1u : 0u);
 					mixU32(ComputeCrc32Ieee(p.miiStoreData.data(), p.miiStoreData.size()));
 				}
+				for (uint8_t sp : p.customSpecials)
+					mixU8(sp <= 2u ? sp : 0u);
+			}
+			else if (setup.customSpecialsEnabled)
+			{
 				for (uint8_t sp : p.customSpecials)
 					mixU8(sp <= 2u ? sp : 0u);
 			}
@@ -11538,19 +11736,24 @@ namespace Smash4Online
 		uint8_t syncedItemFrequency,
 		bool receivedItemMask,
 		bool itemMaskGraceExpired,
-		bool advertisedMiiMissing = false) noexcept
+		bool advertisedMiiMissing = false,
+		bool expectCustomSpecials = false,
+		bool allGotCustomSpecials = true,
+		bool customSpecialsGraceExpired = false) noexcept
 	{
 		S4msPreMatchBarrierDecision out{};
 		if (!allGotBase)
 			return out;
 		const bool miiSatisfied = allGotMii || (!advertisedMiiMissing && miiGraceExpired);
+		const bool customSpecSatisfied = !expectCustomSpecials || allGotCustomSpecials || customSpecialsGraceExpired;
 		const bool needItemMask =
 			!isHostSlot0 && expectRoomRules && receivedRoomRules &&
 			syncedItemFrequency > 0u && !receivedItemMask;
 		const bool itemMaskSatisfied = !needItemMask || itemMaskGraceExpired;
 		const bool roomRulesSatisfied =
 			(isHostSlot0 || !expectRoomRules || receivedRoomRules) &&
-			itemMaskSatisfied;
+			itemMaskSatisfied &&
+			customSpecSatisfied;
 		if (miiSatisfied && roomRulesSatisfied)
 		{
 			out.shouldComplete = true;

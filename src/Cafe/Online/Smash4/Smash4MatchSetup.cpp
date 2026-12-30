@@ -429,12 +429,13 @@ namespace Smash4Online::Detail
 
 	void WriteCssRuleBlock(bool writeTeamBattle, bool teamBattle, uint8_t stockCount, uint8_t timeMinutes,
 	                       bool teamAttack, bool pauseEnabled, uint8_t style, uint8_t damageRatio,
-	                       bool scoreDisplay, bool damageGauge, uint8_t handicapMode) noexcept
+	                       bool scoreDisplay, bool damageGauge, uint8_t handicapMode,
+	                       bool customFighters) noexcept
 	{
 		if (writeTeamBattle)
 			WriteU8(kVaCssSelectionBlock + 0x458u, teamBattle ? 1u : 0u);
 		WriteU8(kVaCssSelectionBlock + 0x459u, handicapMode); // handicap_mode: 0=Off, 1=Auto, 2=On/Custom
-		WriteU8(kVaCssSelectionBlock + 0x45Au, 0u);           // custom_fighters: Off
+		WriteU8(kVaCssSelectionBlock + 0x45Au, customFighters ? 1u : 0u); // custom_fighters: 0=Off, 1=On (#393)
 		WriteU8(kVaCssSelectionBlock + 0x45Bu, style); // ruleMode: 0=Time, 1=Stock, 2=Coin
 		WriteU8(kVaCssSelectionBlock + 0x45Cu, damageRatio); // launchRate (x10: 5..20)
 		WriteBE32(kVaCssSelectionBlock + 0x460u, static_cast<uint32_t>(stockCount)); // Stock count (BE32!)
@@ -470,7 +471,7 @@ namespace Smash4Online::Detail
 			WriteU8(r + 0x03u, handicapMode); // Handicap mode: 0=Off (Vanilla), 2=On/Custom (4xM 1.8.2)
 			WriteU8(r + 0x04u, damageRatio);
 			WriteU8(r + 0x05u, 0u); // Stage choice: Choose
-			WriteU8(r + 0x06u, 0u); // Custom Fighters off
+			WriteU8(r + 0x06u, setup.customSpecialsEnabled ? 1u : 0u); // Custom Fighters (#393)
 			WriteU8(r + 0x0Au, setup.timeMinutes);
 			WriteU8(r + 0x0Bu, setup.teamAttack ? 1u : 0u);
 			WriteU8(r + 0x0Cu, pauseEnabled ? 1u : 0u);
@@ -512,7 +513,8 @@ namespace Smash4Online::Detail
 		WriteU8(kVaAppState + 0x09u, smashSlot);
 		WriteBE32(kVaGlobalModeId, globalMode);
 		WriteCssRuleBlock(true, setup.teamBattle, setup.stockCount, setup.timeMinutes, setup.teamAttack,
-			pauseEnabled, style, damageRatio, scoreDisplay, damageGauge, handicapMode);
+			pauseEnabled, style, damageRatio, scoreDisplay, damageGauge, handicapMode,
+			setup.customSpecialsEnabled);
 		uint32_t rememberedMiiSlot = ForGloryOnline::Hygiene::kInvalidMiiSaveSlot;
 		int localMatchSlot = 0;
 		{
@@ -610,6 +612,7 @@ namespace Smash4Online::Detail
 					if (memory_isAddressRangeAccessible(sb + 0x18u + smash4_online::kCssSelMiiSlotOff, 4u))
 						liveMiiSlot = ReadBE32(sb + 0x18u + smash4_online::kCssSelMiiSlotOff);
 					const bool isLocalSlot = (static_cast<int>(slot) == localMatchSlot);
+					const bool userPickedMiiThisVisit = isLocalSlot && g_cssVisitMiiRestore.HasUserSelected();
 					const uint32_t validMiiSlot = ResolvePreBuildCssMiiSaveSlot(
 						p.fighterId,
 						setup.startNetSession,
@@ -620,7 +623,8 @@ namespace Smash4Online::Detail
 								[](uint32_t candSlot, uint8_t expectedClass) noexcept {
 									return ForGloryOnline::Extensions::IsSystemDataMiiSlotMatchingClass(
 										candSlot, expectedClass);
-								});
+								},
+								userPickedMiiThisVisit);
 						},
 						[&]() noexcept {
 							return ForGloryOnline::Hygiene::ResolveValidCssMiiSaveSlot(
@@ -655,10 +659,12 @@ namespace Smash4Online::Detail
 					WriteBE16(sb + 0x18u + smash4_online::kCssSelMiiHatIdOff, 0u);
 					WriteU8(sb + 0x18u + smash4_online::kCssSelMiiFavColorOff, 0u);
 					WriteU8(sb + 0x18u + smash4_online::kCssSelMiiFavColorOff + 1u, 0u);
-					ClearNonMiiCssSlotCustomMoveFields(sb, static_cast<uint8_t>(p.isCpu ? 3u : 2u), p.fighterId);
+					ClearNonMiiCssSlotCustomMoveFields(sb, static_cast<uint8_t>(p.isCpu ? 3u : 2u), p.fighterId,
+						setup.customSpecialsEnabled);
 				}
 #else
-				ClearNonMiiCssSlotCustomMoveFields(sb, static_cast<uint8_t>(p.isCpu ? 3u : 2u), p.fighterId);
+				ClearNonMiiCssSlotCustomMoveFields(sb, static_cast<uint8_t>(p.isCpu ? 3u : 2u), p.fighterId,
+					setup.customSpecialsEnabled);
 #endif
 				// Also bind pad slot in appState + 0xB58 (8 x 12B) and zero trailing bytes
 				const uint32_t padEntry = kVaAppState + 0xB58u + slot * 12u;
@@ -1192,7 +1198,8 @@ namespace Smash4Online::Detail
 	}
 
 	bool GetRoomRuleOverridesForMatch(uint8_t& styleOut, uint8_t& damageRatioOut, uint8_t& itemFreqOut,
-	                                  bool& scoreDispOut, bool& damageGaugeOut, bool& pauseNormOut) noexcept
+	                                  bool& scoreDispOut, bool& damageGaugeOut, bool& pauseNormOut,
+	                                  bool* customFightersOut) noexcept
 	{
 		std::lock_guard lk(g_mtx);
 		if (Rollback::IsReplayPlaybackActive() && g_replayRuleOverrides.active)
@@ -1203,16 +1210,24 @@ namespace Smash4Online::Detail
 			scoreDispOut = g_replayRuleOverrides.scoreDisplay;
 			damageGaugeOut = g_replayRuleOverrides.damageGauge;
 			pauseNormOut = false;
+			if (customFightersOut)
+				*customFightersOut = g_activeSetup.customSpecialsEnabled;
 			return true;
 		}
 		pauseNormOut = ResolveEffectiveMatchPauseEnabled(g_inRoomSessionMode, g_roomRules.pauseNormal, pauseNormOut);
 		if (!g_inRoomSessionMode)
+		{
+			if (customFightersOut)
+				*customFightersOut = false;
 			return false;
+		}
 		styleOut = g_roomRules.style;
 		damageRatioOut = g_roomRules.damageRatio;
 		itemFreqOut = ClampRetailItemFrequency(g_roomRules.itemFrequency);
 		scoreDispOut = g_roomRules.scoreDisplay;
 		damageGaugeOut = g_roomRules.damageGauge;
+		if (customFightersOut)
+			*customFightersOut = g_roomRules.customFighters;
 		return true;
 	}
 
@@ -1417,11 +1432,13 @@ namespace Smash4Online::Detail
 					rules.timeMinutes = rm.rules.timeMinutes;
 					rules.teamAttack = rm.rules.teamAttack;
 					rules.pauseNormal = rm.rules.pauseNormal;
+					rules.customFighters = rm.rules.customFighters;
 					std::lock_guard lk(g_mtx);
 					g_roomRules.stocks = rm.rules.stocks;
 					g_roomRules.timeMinutes = rm.rules.timeMinutes;
 					g_roomRules.teamAttack = rm.rules.teamAttack;
 					g_roomRules.pauseNormal = rm.rules.pauseNormal;
+					g_roomRules.customFighters = rm.rules.customFighters;
 				}
 			}
 			const bool rmHasExtras = rm.ruleset.hasExplicitStageExtras ||
@@ -1552,6 +1569,7 @@ namespace Smash4Online::Detail
 		s.rankedMode = (!inRoom && ho.mode == BrawlOnlineCore::SearchMode::Ranked);
 		s.startNetSession = true;
 		s.allowCustomMiiSize = GetActiveOnlineCustomMiiSize();
+		s.customSpecialsEnabled = ResolveEffectiveRoomCustomFighters(inRoom, rules.customFighters);
 
 		const bool localIsGc = ResolveLocalIsGcForNetplay(
 			IsForGloryMode(),
@@ -1668,7 +1686,28 @@ namespace Smash4Online::Detail
 				const uint32_t cssSlot = (inRoom && rm.localSlot >= 0 && rm.localSlot < 4)
 					? static_cast<uint32_t>(rm.localSlot)
 					: 0u;
-				PopulateLocalPlayerMiiForSlot(cssSlot, s.allowCustomMiiSize, rememberedMiiSlotSnap, dst);
+				if (IsMiiUiFighterId(dst.fighterId))
+				{
+					PopulateLocalPlayerMiiForSlot(
+						cssSlot, s.allowCustomMiiSize, rememberedMiiSlotSnap, dst,
+						g_cssVisitMiiRestore.HasUserSelected());
+				}
+				else
+				{
+					ClearPlayerMiiState(dst);
+					if (s.customSpecialsEnabled)
+					{
+						const uint32_t spVa = kVaCssSelectionBlock + cssSlot * kCssSlotStride + 0x18u + 0x0Cu;
+						if (memory_isAddressRangeAccessible(spVa, 4u))
+						{
+							for (size_t i = 0u; i < 4u; ++i)
+							{
+								const uint8_t sp = ReadU8(spVa + static_cast<uint32_t>(i));
+								dst.customSpecials[i] = (sp <= 2u) ? sp : 0u;
+							}
+						}
+					}
+				}
 			}
 			if (p.isLocal && hasLiveKc)
 			{
@@ -1705,7 +1744,8 @@ namespace Smash4Online::Detail
 	void PopulateLocalPlayerMiiForSlot(uint32_t cssSlot,
 	                                   bool allowCustomSize,
 	                                   uint32_t rememberedMiiSlot,
-	                                   PlayerSetup& dst) noexcept
+	                                   PlayerSetup& dst,
+	                                   bool userSelectedMiiThisVisit) noexcept
 	{
 		if (!IsMiiUiFighterId(dst.fighterId))
 		{
@@ -1719,7 +1759,8 @@ namespace Smash4Online::Detail
 		const smash4_online::CssMiiSpecialsOverride* miiSpecialsPtr =
 			miiSpecialsSnap.active ? &miiSpecialsSnap : nullptr;
 		bool ok = ForGloryOnline::Extensions::ReadLocalCssMii(
-			cssSlot, dst.fighterId, allowCustomSize, localMii, localSpecials, rememberedMiiSlot, miiSpecialsPtr);
+			cssSlot, dst.fighterId, allowCustomSize, localMii, localSpecials, rememberedMiiSlot,
+			miiSpecialsPtr, userSelectedMiiThisVisit);
 		if (!ok)
 		{
 			const uint8_t cls = static_cast<uint8_t>(dst.fighterId - 1u);

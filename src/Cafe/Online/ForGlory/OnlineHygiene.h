@@ -2346,24 +2346,45 @@ namespace ForGloryOnline::Hygiene
 		return static_cast<uint32_t>(fighterId - 1u);
 	}
 
-	// Post-match / CSS rematch Mii save-slot resolver: prefers the player's remembered custom
-	// Mii slot FIRST (validated against fighterId's class) over any stale/opponent/default slot
-	// left in LocalCssBlock[retSlot]+0x40 after Match 1, preventing BRAWLER1232 -> BRAWLER1111
-	// resets on Vanilla and 4xM CSS rematch.
+	// Post-match / CSS rematch Mii save-slot resolver:
+	//   - When userSelectedMiiThisVisit is true (explicit MiiSelectWindow commit during this CSS visit),
+	//     liveCssMiiSlot is authoritative (even default class slot 0/1/2 or a new custom slot) and
+	//     rememberedMiiSlot NEVER clobbers it.
+	//   - When userSelectedMiiThisVisit is false and liveCssMiiSlot is ALREADY a valid custom
+	//     (non-default) slot matching fighterId's class, preserve liveCssMiiSlot instead of reverting
+	//     a deliberate Game 2+ custom Mii swap back to Game 1's slot.
+	//   - When liveCssMiiSlot reverted to seeded default class slot (0/1/2) or invalid (>= 99) after
+	//     Match 1 / BaseSnapshot restore, prefer valid rememberedMiiSlot of the same class.
 	template <typename IsSlotClassValidFn>
 	inline uint32_t ResolvePostMatchCssMiiSaveSlot(uint8_t fighterId,
 	                                               uint32_t rememberedMiiSlot,
 	                                               uint32_t liveCssMiiSlot,
-	                                               IsSlotClassValidFn&& isSlotClassValid) noexcept
+	                                               IsSlotClassValidFn&& isSlotClassValid,
+	                                               bool userSelectedMiiThisVisit = false) noexcept
 	{
 		if (fighterId < 1u || fighterId > 3u)
 			return kInvalidMiiSaveSlot;
 		const uint8_t expectedClass = static_cast<uint8_t>(fighterId - 1u);
-		if (rememberedMiiSlot < kMaxValidMiiSaveSlots && isSlotClassValid(rememberedMiiSlot, expectedClass))
-			return rememberedMiiSlot;
-		if (liveCssMiiSlot < kMaxValidMiiSaveSlots && isSlotClassValid(liveCssMiiSlot, expectedClass))
+		const uint32_t defaultClassSlot = static_cast<uint32_t>(expectedClass);
+		const bool liveValid =
+			(liveCssMiiSlot < kMaxValidMiiSaveSlots) && isSlotClassValid(liveCssMiiSlot, expectedClass);
+		const bool remValid =
+			(rememberedMiiSlot < kMaxValidMiiSaveSlots) && isSlotClassValid(rememberedMiiSlot, expectedClass);
+		if (userSelectedMiiThisVisit)
+		{
+			if (liveValid)
+				return liveCssMiiSlot;
+			if (remValid)
+				return rememberedMiiSlot;
+			return defaultClassSlot;
+		}
+		if (liveValid && liveCssMiiSlot != defaultClassSlot)
 			return liveCssMiiSlot;
-		return static_cast<uint32_t>(expectedClass);
+		if (remValid)
+			return rememberedMiiSlot;
+		if (liveValid)
+			return liveCssMiiSlot;
+		return defaultClassSlot;
 	}
 
 	// Retail USA v304 cross_f.rpx (0x0290A66C..0x0290A750) LocalCssBlock[slot]+0x18 (entry92)
@@ -2476,14 +2497,16 @@ namespace ForGloryOnline::Hygiene
 
 	// Guards HookCssUpdate live Mii slot polling against transient CSS-init or post-match
 	// default/invalid reads clobbering a valid remembered custom Mii slot before custom Mii
-	// restoration has latched for this CSS visit.
+	// restoration has latched for this CSS visit, while always honoring an explicit user Mii
+	// selection (userSelectedMiiThisVisit == true) or a live non-default custom slot.
 	inline constexpr uint32_t ResolveObservedCssRememberedMiiSlot(uint8_t liveFid,
 	                                                              uint32_t liveMiiSlot,
 	                                                              uint8_t prevRememberedFid,
 	                                                              uint32_t prevRememberedMiiSlot,
 	                                                              uint32_t cssFrame,
 	                                                              uint32_t settleFrame = kCssNameTagSettleFrame,
-	                                                              bool customMiiRestoredThisVisit = true) noexcept
+	                                                              bool customMiiRestoredThisVisit = true,
+	                                                              bool userSelectedMiiThisVisit = false) noexcept
 	{
 		if (liveFid < 1u || liveFid > 3u)
 			return kInvalidMiiSaveSlot;
@@ -2494,6 +2517,8 @@ namespace ForGloryOnline::Hygiene
 			(prevRememberedMiiSlot != defaultClassSlot);
 		if (liveMiiSlot >= kMaxValidMiiSaveSlots)
 			return hadCustomSameClass ? prevRememberedMiiSlot : kInvalidMiiSaveSlot;
+		if (userSelectedMiiThisVisit)
+			return liveMiiSlot;
 		if ((!customMiiRestoredThisVisit || cssFrame < settleFrame) &&
 		    hadCustomSameClass && liveMiiSlot == defaultClassSlot)
 			return prevRememberedMiiSlot;
@@ -2505,9 +2530,10 @@ namespace ForGloryOnline::Hygiene
 	                                                       uint32_t resolvedRememberedMiiSlot,
 	                                                       uint32_t cssFrame,
 	                                                       bool customMiiRestoredThisVisit,
-	                                                       uint32_t settleFrame = kCssNameTagSettleFrame) noexcept
+	                                                       uint32_t settleFrame = kCssNameTagSettleFrame,
+	                                                       bool userSelectedMiiThisVisit = false) noexcept
 	{
-		if (liveFid < 1u || liveFid > 3u)
+		if (liveFid < 1u || liveFid > 3u || userSelectedMiiThisVisit)
 			return false;
 		if (resolvedRememberedMiiSlot >= kMaxValidMiiSaveSlots)
 			return false;
