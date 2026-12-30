@@ -475,6 +475,8 @@ namespace BrawlOnlineCore
 	ChatViewSnapshot ChatGetView(uint64_t knownSerial, bool& changedOut);
 	void ChatAddNotice(const std::string& text);
 	void ChatLeaveMatchGroup();
+	bool ChatBeginPostSetGrace(const std::string& matchId, uint32_t graceSec = 60u);
+	bool ChatIsMatchGroupActive(const std::string& matchId);
 	bool ChatReport(const std::string& uid, const std::string& reason = {});
 	void ChatSetHidden(const std::string& uid, bool hidden);
 	bool ChatIsHidden(const std::string& uid);

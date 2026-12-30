@@ -110,6 +110,25 @@ namespace ForGloryOnline
 		// True when currently inside an active server chat-group (room or match).
 		bool HasActiveGroup() const;
 
+		// True when currently inside an active server match chat-group (and, when expectedGroupId
+		// is non-empty, strictly matching that match/group ID) whose post-set grace has not elapsed.
+		bool HasActiveMatchGroup(std::string_view expectedGroupId = {}) const;
+
+		// Active server chat group ID (empty when not in a group or post-set grace elapsed).
+		std::string ActiveGroupId() const;
+
+		// Arm a bounded post-set grace window on the active match chat group keyed strictly to
+		// `matchId`. Idempotent for the same matchId (never extends an earlier deadline).
+		bool BeginPostSetGrace(std::string_view matchId,
+		                       std::chrono::seconds duration = std::chrono::seconds(60));
+
+		// True while a post-set grace window is active for the current match group.
+		bool IsPostSetGraceActive(std::string_view expectedMatchId = {}) const;
+
+		// Check whether an armed post-set grace window has elapsed; if so, queue `chat-leave`
+		// and tear down the match group immediately. Returns true if an armed grace just expired.
+		bool TickPostSetGrace();
+
 		// Send a message to the current E2EE chat group.
 		SendResult Send(const std::string& text);
 
@@ -139,6 +158,7 @@ namespace ForGloryOnline
 		// Deterministic test hooks for transient HTTP failure requeue & unacked chat-key retry.
 		size_t FlushOutboxWithSenderForTest(std::function<bool(const std::string&)> sender);
 		void ExpireKeyResendTimerForTest();
+		void ExpirePostSetGraceTimerForTest();
 
 	private:
 		using Clock = std::chrono::steady_clock;
@@ -198,6 +218,9 @@ namespace ForGloryOnline
 		void SaveHiddenLocked();
 		void WipeKeysLocked();
 		void LeaveLocked();
+		void LeaveMatchGroupLocked();
+		bool IsPostSetGraceExpiredLocked(Clock::time_point now) const noexcept;
+		bool TickPostSetGraceLocked(Clock::time_point now);
 		void AwaitRejoinLocked();
 		void AddLineLocked(StoredLine line);
 		void AddSystemLineLocked(std::string text);
@@ -247,6 +270,8 @@ namespace ForGloryOnline
 
 		bool m_rejoinDue = false;
 		std::optional<Clock::time_point> m_rejoinSentAt;
+		std::string m_postSetGraceGroup;
+		std::optional<Clock::time_point> m_postSetGraceExpiresAt;
 
 		bool m_hiddenLoaded = false;
 		std::set<std::string> m_hidden;

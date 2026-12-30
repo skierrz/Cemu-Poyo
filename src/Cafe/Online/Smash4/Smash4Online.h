@@ -4345,12 +4345,89 @@ namespace Smash4Online
 		return rawSteps != 1u || rawVsync != 0u;
 	}
 
-	// Chat (T) is active ONLY in multi-peer contexts (Rooms, active match/stage-strike handover,
-	// or live online matches), never solo on Unranked/Ranked/2v2 CSS.
-	inline constexpr bool ResolveOnlineChatActive(
-		bool inRoom, bool hasActiveHandover, bool inMatchNet, bool inMatchWithPlayers) noexcept
+	// Bounded post-set Ranked chat grace window (60s) keyed strictly by completed match_id so
+	// both players can exchange GGs on post-set Ranked CSS without leaking across opponents.
+	inline constexpr uint64_t kPostSetRankedChatGraceMs = 60000u;
+	inline constexpr uint32_t kPostSetRankedChatGraceSec = 60u;
+
+	struct PostSetRankedChatGrace
 	{
-		return inRoom || hasActiveHandover || inMatchNet || inMatchWithPlayers;
+		bool active = false;
+		std::string matchId;
+		uint64_t armedAtMs = 0u;
+		uint64_t expiresAtMs = 0u;
+
+		void Clear() noexcept
+		{
+			active = false;
+			matchId.clear();
+			armedAtMs = 0u;
+			expiresAtMs = 0u;
+		}
+
+		bool Arm(std::string_view completedMatchId, uint64_t nowMs,
+		         uint64_t durationMs = kPostSetRankedChatGraceMs) noexcept
+		{
+			if (completedMatchId.empty() || durationMs == 0u)
+			{
+				Clear();
+				return false;
+			}
+			if (active && matchId == completedMatchId)
+			{
+				// Idempotent re-arm (e.g. Results detach followed by Return-to-CSS):
+				// never extend the original deadline.
+				return IsOpen(nowMs, completedMatchId);
+			}
+			active = true;
+			matchId.assign(completedMatchId.data(), completedMatchId.size());
+			armedAtMs = nowMs;
+			expiresAtMs = (UINT64_MAX - nowMs < durationMs) ? UINT64_MAX : (nowMs + durationMs);
+			return true;
+		}
+
+		bool IsOpen(uint64_t nowMs, std::string_view expectedMatchId = {}) const noexcept
+		{
+			if (!active || matchId.empty())
+				return false;
+			if (nowMs >= expiresAtMs)
+				return false;
+			if (!expectedMatchId.empty() && matchId != expectedMatchId)
+				return false;
+			return true;
+		}
+
+		bool ExpireIfElapsed(uint64_t nowMs) noexcept
+		{
+			if (!active)
+				return false;
+			if (nowMs >= expiresAtMs)
+			{
+				Clear();
+				return true;
+			}
+			return false;
+		}
+	};
+
+	inline constexpr bool ShouldArmPostSetRankedChatGrace(
+		bool wasRanked, bool inRoom, bool bo3Next, bool stayPaired,
+		bool wasDesyncAbort, bool peerDisconnected, bool gameResultDecided,
+		bool hasMatchId) noexcept
+	{
+		return wasRanked && !inRoom && !bo3Next && !stayPaired &&
+		       !wasDesyncAbort && (gameResultDecided || !peerDisconnected) &&
+		       hasMatchId;
+	}
+
+	// Chat (T) is active ONLY in multi-peer contexts (Rooms, active match/stage-strike handover,
+	// live online matches, or an active match-keyed post-set Ranked grace window), never solo on
+	// Unranked/Ranked/2v2 CSS.
+	inline constexpr bool ResolveOnlineChatActive(
+		bool inRoom, bool hasActiveHandover, bool inMatchNet, bool inMatchWithPlayers,
+		bool postSetRankedGraceActive = false) noexcept
+	{
+		return inRoom || hasActiveHandover || inMatchNet || inMatchWithPlayers || postSetRankedGraceActive;
 	}
 
 	// Spectator Chat mode applies ONLY to standalone Live Spectate playback clients
