@@ -1,4 +1,5 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#include "Cafe/Online/Smash4/Smash4AudioRollback.h"
 #include "Cafe/Online/Smash4/Smash4Replay.h"
 #include "Cafe/Online/Smash4/Smash4Spectate.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -531,6 +532,48 @@ namespace Smash4Online::Detail
 			soundMgr);
 	}
 
+	void StopAllSoundSeBanksIfAvailable(PoyoBridge::GuestHookContext& ctx, const char* reason, bool unpauseIfPaused) noexcept
+	{
+		// Retail SoundSeMgr::StopAllBanks (0x031277D8 -> 0x03127774) iterates all 41 SE bank slots
+		// and calls nusc::BankHandle::Stop(0x03672D0C, fadeMs=0) on every loaded bank without
+		// touching BgmMgr (0x102F7050) or unloading banks. Stops in-flight battle/result announcer
+		// lines in permanently resident snd_se_narration_common (groupMask 0x1) and Results/CSS-shared
+		// snd_se_narration_characall* (groupMask 0x2400A) before returning to CSS.
+		if (!g_hasSoundSeMgrStopAllBanks || Rollback::IsResimulating())
+			return;
+		if (!memory_isAddressRangeAccessible(kVaSoundSeMgrPtr, 4u))
+			return;
+		const uint32_t seMgr = ReadBE32(kVaSoundSeMgrPtr);
+		if (seMgr < 0x10000000u || !memory_isAddressRangeAccessible(seMgr, 4u))
+			return;
+		const uint32_t seInner = ReadBE32(seMgr);
+		if (seInner < 0x10000000u)
+			return;
+		const uint32_t sr3 = ctx.gpr[3];
+		const uint32_t sr4 = ctx.gpr[4];
+		const uint32_t sr5 = ctx.gpr[5];
+		const uint32_t sr6 = ctx.gpr[6];
+		// Mark internal so Smash4AudioRollback::HookNuscStop never intercepts/defers match-exit stops.
+		Smash4AudioRollback::EnterInternalCall();
+		PoyoBridge::CallGuest(ctx, kVaSoundSeMgrStopAllBanks, seMgr);
+		// Always unpause AFTER stopping all banks so paused battle voices are killed silently
+		// and CSS UI SFX cannot remain muted if SceneReplace bypassed State 0x70 (0x02FF5EF0).
+		if (unpauseIfPaused && g_hasSoundSeMgrUnpauseAll &&
+		    memory_isAddressRangeAccessible(seInner + kSoundSeMgrPausedFlagOff, 1u) &&
+		    ReadU8(seInner + kSoundSeMgrPausedFlagOff) != 0u)
+		{
+			PoyoBridge::CallGuest(ctx, kVaSoundSeMgrUnpauseAll, seMgr);
+		}
+		Smash4AudioRollback::LeaveInternalCall();
+		ctx.gpr[3] = sr3;
+		ctx.gpr[4] = sr4;
+		ctx.gpr[5] = sr5;
+		ctx.gpr[6] = sr6;
+		cemuLog_log(LogType::Force,
+			"[Smash4Online] Stopped all SoundSeMgr banks via 0x031277D8 ({}, seMgr=0x{:08x})",
+			reason ? reason : "match-exit", seMgr);
+	}
+
 	bool TryConsumePendingSceneReplace(PoyoBridge::GuestHookContext& ctx) noexcept
 	{
 		const uint32_t peekVa = g_pendingReplaceSceneNameVa.load(std::memory_order_acquire);
@@ -630,6 +673,15 @@ namespace Smash4Online::Detail
 		{
 			const bool leavingMeleeToCssOrMenu = ShouldCleanupBattlePopupOnSceneReplace(
 				curScene, nextSceneVa == kVaMeleeLocalSeqSceneName || nextSceneVa == kVaMenuSequenceSceneName);
+			if (ShouldStopAllSeBanksOnSceneReplace(curScene, nextSceneVa, Rollback::IsResimulating()))
+			{
+				StopAllSoundSeBanksIfAvailable(ctx, "sceneReplace", /*unpauseIfPaused=*/true);
+				if (nextSceneVa == kVaMeleeLocalSeqSceneName)
+				{
+					g_sceneReplaceFadeState.stopAllSeBanksOnCssPush.store(true, std::memory_order_release);
+					g_sceneReplaceFadeState.suppressCssEntryAnnouncer.store(true, std::memory_order_release);
+				}
+			}
 			if (leavingMeleeToCssOrMenu)
 			{
 				ClearActiveBattlePauseAndPopupIfNeeded(ctx);

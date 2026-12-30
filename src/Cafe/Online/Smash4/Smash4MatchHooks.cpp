@@ -492,6 +492,7 @@ namespace Smash4Online::Detail
 					{
 						g_onlineCssSession = false;
 						g_onCssLive = false;
+						g_sceneReplaceFadeState.suppressCssEntryAnnouncer.store(false, std::memory_order_release);
 					}
 					if (targetScene == "TitleSequenceScene" || targetScene == "TitleViewTitleScene")
 					{
@@ -2431,6 +2432,22 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
+	namespace
+	{
+		bool IsOnlineOrPlaybackMatchExitActive() noexcept
+		{
+			const State st = g_state.load(std::memory_order_acquire);
+			if (st == State::InMatchRollback || st == State::ReturningToCss || st == State::LaunchingMatch)
+				return true;
+			if (g_abortingToCss.load(std::memory_order_acquire))
+				return true;
+			if (IsCliReplayModeEnabled() || Rollback::IsReplayPlaybackActive() || Smash4Spectate::IsEnabled())
+				return true;
+			std::lock_guard lk(g_mtx);
+			return g_onlineCssSession;
+		}
+	}
+
 	PoyoBridge::GuestHookAction HookOnExitResult(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		g_meleeIntroAbortGate.Reset();
@@ -2440,6 +2457,9 @@ namespace Smash4Online::Detail
 		if (IsForGloryMode())
 			ForGloryOnline::Extensions::SetOfflineDelayMatchActive(false);
 #endif
+		const bool onlineOrPlaybackExit = IsOnlineOrPlaybackMatchExitActive();
+		if (ShouldStopAllSeBanksOnMatchExit(onlineOrPlaybackExit, Rollback::IsResimulating()))
+			StopAllSoundSeBanksIfAvailable(ctx, "onExitResult", /*unpauseIfPaused=*/false);
 		if (!Rollback::IsResimulating() &&
 		    (g_abortingToCss.load(std::memory_order_acquire) ||
 		     g_state.load(std::memory_order_relaxed) == State::InMatchRollback))
@@ -2466,6 +2486,7 @@ namespace Smash4Online::Detail
 		}
 		if (g_abortingToCss.load(std::memory_order_relaxed))
 			cemuLog_log(LogType::Force, "[Smash4Online] Native LRAS exit: MeleeScene::onExitResult");
+		bool pendingSaltyRunback = false;
 		if (g_state.load(std::memory_order_relaxed) == State::InMatchRollback)
 		{
 			EmitVulkanShaderMatchSummaryOnce();
@@ -2481,17 +2502,23 @@ namespace Smash4Online::Detail
 				if (g_pendingBo3NextGame || g_pendingReenterStageSelectAfterCss)
 					g_pendingReturnToCss = true;
 				else if (g_activeSetup.saltyRunback && !g_activeSetup.rankedMode)
+				{
 					g_pendingSaltyRunback = true;
+					pendingSaltyRunback = true;
+				}
 				else
 					g_pendingReturnToCss = true;
 			}
 		}
+		if (onlineOrPlaybackExit && !pendingSaltyRunback)
+			g_sceneReplaceFadeState.suppressCssEntryAnnouncer.store(true, std::memory_order_release);
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
 	PoyoBridge::GuestHookAction HookState5ReturnToCss(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		g_sceneReplaceFadeState.restoreMenuBgmOnCssPush.store(false, std::memory_order_release);
+		g_sceneReplaceFadeState.stopAllSeBanksOnCssPush.store(false, std::memory_order_release);
 		g_meleeIntroAbortGate.Reset();
 		g_inMeleeScene.store(false, std::memory_order_release);
 		SetSoundMgrOnlineAllowDlcBgm(ctx, false);
@@ -2499,6 +2526,9 @@ namespace Smash4Online::Detail
 		if (IsForGloryMode())
 			ForGloryOnline::Extensions::SetOfflineDelayMatchActive(false);
 #endif
+		const bool onlineOrPlaybackExit = IsOnlineOrPlaybackMatchExitActive();
+		if (ShouldStopAllSeBanksOnMatchExit(onlineOrPlaybackExit, Rollback::IsResimulating()))
+			StopAllSoundSeBanksIfAvailable(ctx, "state5ReturnToCss", /*unpauseIfPaused=*/false);
 		if (!Rollback::IsResimulating() &&
 		    (g_abortingToCss.load(std::memory_order_acquire) ||
 		     g_state.load(std::memory_order_relaxed) == State::InMatchRollback))
@@ -2530,6 +2560,8 @@ namespace Smash4Online::Detail
 					g_pendingReturnToCss = true;
 			}
 		}
+		if (onlineOrPlaybackExit)
+			g_sceneReplaceFadeState.suppressCssEntryAnnouncer.store(true, std::memory_order_release);
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
@@ -2639,7 +2671,21 @@ namespace Smash4Online::Detail
 			ApplyOnlineCssRulesAndAutoJoin(true);
 			EnsureMenuBgmRestoredIfNeeded(ctx);
 		}
-		if (GetMatchLifecyclePhase() == MatchLifecyclePhase::ReturningToCss)
+		const bool stopSeFromReplace =
+			g_sceneReplaceFadeState.stopAllSeBanksOnCssPush.exchange(false, std::memory_order_acq_rel);
+		const bool returningToCssNow = (GetMatchLifecyclePhase() == MatchLifecyclePhase::ReturningToCss);
+		if (isOnlineCss && (returningToCssNow || stopSeFromReplace))
+		{
+			if (ShouldStopAllSeBanksOnMatchExit(true, Rollback::IsResimulating()))
+			{
+				StopAllSoundSeBanksIfAvailable(
+					ctx,
+					returningToCssNow ? "pushCssReturn" : "pushCssSceneReplace",
+					/*unpauseIfPaused=*/true);
+			}
+			g_sceneReplaceFadeState.suppressCssEntryAnnouncer.store(true, std::memory_order_release);
+		}
+		if (returningToCssNow)
 		{
 			// Guarantee FadeManager is never left faded out (solid white from 0x02FC6300 LRAS abort) on CSS entry,
 			// force-close any leaked battle PopupManager dialog (e.g. "End the battle?" from Pause + LRAS),
@@ -3542,6 +3588,12 @@ namespace Smash4Online
 			g_hasSoundMgrPlayBgmGroup = true;
 		if (PoyoBridge::VerifyGuestSig4(kVaSoundMgrSetOnlineAllowDlcBgm, { 0x81830000u, 0x988C034Cu, 0x4E800020u, 0x39800000u }))
 			g_hasSoundMgrSetOnlineAllowDlcBgm = true;
+		if (PoyoBridge::VerifyGuestSig4(kVaSoundSeMgrStopAllBanks, { 0x80630000u, 0x4BFFFF98u, 0x90830314u, 0x4E800020u }))
+			g_hasSoundSeMgrStopAllBanks = true;
+		if (PoyoBridge::VerifyGuestSig4(kVaSoundSeMgrUnpauseAll, { 0x80630000u, 0x4BFFFFF4u, 0x9421FF70u, 0x7C0802A6u }))
+			g_hasSoundSeMgrUnpauseAll = true;
+		if (PoyoBridge::VerifyGuestSig4(kVaCssBaseIsFirstEntry, { 0x7C0802A6u, 0x90010004u, 0x9421FFF8u, 0x80630000u }))
+			g_hasCssBaseIsFirstEntry = true;
 		if (PoyoBridge::VerifyGuestSig4(kVaUnlockIsFighterAvailable, { 0x7C0802A6u, 0x9421FFF0u, 0xBFC10008u, 0x7C7E1B78u }))
 			g_hasUnlockIsFighterAvailable = true;
 		if (PoyoBridge::VerifyGuestSig4(kVaUnlockIsStageAvailable, { 0x7C0802A6u, 0x9421FFF0u, 0xBFC10008u, 0x7C7E1B78u }))

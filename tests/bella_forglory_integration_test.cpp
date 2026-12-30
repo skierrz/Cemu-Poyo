@@ -29,6 +29,7 @@ namespace fs = std::filesystem;
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/Online/Smash4/Smash4Addresses.h"
+#include "Cafe/Online/Smash4/Smash4AudioRollbackCore.h"
 #include "Cafe/Online/Smash4/Smash4CssChromePlan.h"
 #include "Cafe/Online/Smash4/Smash4Online.h"
 #include "Cafe/Online/Smash4/Smash4Persistence.h"
@@ -22785,6 +22786,225 @@ namespace
 
 		std::printf("  [PASS] Suite 95: 0.3.30 Option A Ranked DLC Gate (1v1/2v2, Vanilla/4xM, Menu + IPC Popup + Replay Fail-Closed)\n");
 	}
+
+	void TestV0330CssAnnouncerLeakStructuralFix()
+	{
+		using namespace Smash4Online;
+		using namespace Smash4Online::Addresses;
+		using SM = BrawlOnlineCore::SearchMode;
+
+		// 1. Verified USA v304 guest VAs and struct offsets (SoundSeMgr distinct from BgmMgr).
+		BFG_CHECK(kVaSoundMgrPtr == 0x102F7050u);
+		BFG_CHECK(kVaSoundSeMgrPtr == 0x102F7288u);
+		BFG_CHECK(kVaSoundSeMgrPtr != kVaSoundMgrPtr);
+		BFG_CHECK(kVaSoundSeMgrStopAllBanks == 0x031277D8u);
+		BFG_CHECK(kVaSoundSeMgrUnpauseAll == 0x03127034u);
+		BFG_CHECK(kSoundSeMgrPausedFlagOff == 0x2BCu);
+		BFG_CHECK(kVaCssBaseIsFirstEntry == 0x0204EAECu);
+
+		// 2. Surface 1: Online CSS mode entry announcer policy (+0x3C4 -> 0x02049C18).
+		{
+			constexpr uint32_t kSeForGlory = 0x0037004Bu;
+			constexpr uint32_t kSeForFun = 0x0037004Cu;
+			constexpr uint32_t kSe1on1 = 0x0037003Fu;
+			constexpr uint32_t kSeChooseChara = 0x0037002Fu;
+			constexpr uint32_t kSeTeamBattle = 0x00370021u;
+			constexpr uint32_t kSeSpecialSmash = 0x00370017u;
+
+			// Fresh Online Menu -> CSS entry plays the exact retail mode announcer SE.
+			BFG_CHECK(ShouldPlayOnlineCssEntryAnnouncer(true, false, false, false, false, false));
+			BFG_CHECK(ResolveOnlineCssEntryAnnouncerSeIdForVisit(false, SM::Ranked, false, 1u, true, false, false, false, false, false) == kSeForGlory);
+			BFG_CHECK(ResolveOnlineCssEntryAnnouncerSeIdForVisit(false, SM::Unranked, false, 1u, true, false, false, false, false, false) == kSeForFun);
+			BFG_CHECK(ResolveOnlineCssEntryAnnouncerSeIdForVisit(false, SM::Direct, false, 1u, true, false, false, false, false, false) == kSe1on1);
+			BFG_CHECK(ResolveOnlineCssEntryAnnouncerSeIdForVisit(true, SM::Unranked, false, 1u, true, false, false, false, false, false) == kSeChooseChara);
+			BFG_CHECK(ResolveOnlineCssEntryAnnouncerSeIdForVisit(false, SM::Twos, true, 1u, true, false, false, false, false, false) == kSeTeamBattle);
+			BFG_CHECK(ResolveOnlineCssEntryAnnouncerSeIdForVisit(true, SM::Teams, true, 1u, true, false, false, false, false, false) == kSeTeamBattle);
+
+			// Every non-fresh return / pass-through path MUST suppress cssThis + 0x3C4 to 0u:
+			//  - State5_ReturnToCSS (retail arg==3 -> retailIsFirstEntry=false)
+			//  - Back from Stage Select (retail arg==4 -> retailIsFirstEntry=false)
+			//  - DirectSceneReplaceToCss from MeleeScene/PracticeScene (returningFromMatchOrSceneReplace=true)
+			//  - Bo3 Game 2+ transient pass-through CSS (pendingReenterStageSelectAfterCss / pendingBo3NextGame)
+			//  - CLI Replay / Live Spectate pass-through CSS
+			const SM modes[] = { SM::Unranked, SM::Ranked, SM::Direct, SM::Teams, SM::Twos };
+			for (bool inRm : { false, true })
+			{
+				for (SM m : modes)
+				{
+					for (bool team : { false, true })
+					{
+						for (uint8_t st = 0u; st <= 2u; ++st)
+						{
+							const uint32_t fresh = ResolveOnlineCssEntryAnnouncerSeIdForVisit(
+								inRm, m, team, st, true, false, false, false, false, false);
+							BFG_CHECK(fresh != 0u && fresh != kSeSpecialSmash);
+							BFG_CHECK(ResolveOnlineCssEntryAnnouncerSeIdForVisit(
+								inRm, m, team, st, false, false, false, false, false, false) == 0u);
+							BFG_CHECK(ResolveOnlineCssEntryAnnouncerSeIdForVisit(
+								inRm, m, team, st, true, true, false, false, false, false) == 0u);
+							BFG_CHECK(ResolveOnlineCssEntryAnnouncerSeIdForVisit(
+								inRm, m, team, st, true, false, true, false, false, false) == 0u);
+							BFG_CHECK(ResolveOnlineCssEntryAnnouncerSeIdForVisit(
+								inRm, m, team, st, true, false, false, true, false, false) == 0u);
+							BFG_CHECK(ResolveOnlineCssEntryAnnouncerSeIdForVisit(
+								inRm, m, team, st, true, false, false, false, true, false) == 0u);
+							BFG_CHECK(ResolveOnlineCssEntryAnnouncerSeIdForVisit(
+								inRm, m, team, st, true, false, false, false, false, true) == 0u);
+						}
+					}
+				}
+			}
+		}
+
+		// 3. Surface 2: SoundSeMgr::StopAllBanks match-exit & SceneReplace policy (offline-safe & resim-safe).
+		{
+			BFG_CHECK(ShouldStopAllSeBanksOnSceneReplace("MeleeScene", kVaMeleeLocalSeqSceneName, false));
+			BFG_CHECK(ShouldStopAllSeBanksOnSceneReplace("PracticeScene", kVaMeleeLocalSeqSceneName, false));
+			BFG_CHECK(ShouldStopAllSeBanksOnSceneReplace("MeleeScene", kVaMenuSequenceSceneName, false));
+			BFG_CHECK(ShouldStopAllSeBanksOnSceneReplace("PracticeScene", kVaMenuSequenceSceneName, false));
+			BFG_CHECK(!ShouldStopAllSeBanksOnSceneReplace("MeleeScene", kVaMeleeLocalSeqSceneName, true));
+			BFG_CHECK(!ShouldStopAllSeBanksOnSceneReplace("PracticeScene", kVaMeleeLocalSeqSceneName, true));
+			BFG_CHECK(!ShouldStopAllSeBanksOnSceneReplace("CharacterSelectNormalScene", kVaMeleeLocalSeqSceneName, false));
+			BFG_CHECK(!ShouldStopAllSeBanksOnSceneReplace("MenuButtonSequenceScene", kVaMeleeLocalSeqSceneName, false));
+			BFG_CHECK(!ShouldStopAllSeBanksOnSceneReplace("MeleeScene", kVaStageSelectSceneName, false));
+
+			BFG_CHECK(ShouldStopAllSeBanksOnMatchExit(/*isOnlineSessionOrPlayback=*/true, /*isResimulating=*/false));
+			BFG_CHECK(!ShouldStopAllSeBanksOnMatchExit(/*isOnlineSessionOrPlayback=*/false, /*isResimulating=*/false));
+			BFG_CHECK(!ShouldStopAllSeBanksOnMatchExit(/*isOnlineSessionOrPlayback=*/true, /*isResimulating=*/true));
+			BFG_CHECK(!ShouldStopAllSeBanksOnMatchExit(/*isOnlineSessionOrPlayback=*/false, /*isResimulating=*/true));
+		}
+
+		// 4. Surface 3: Smash4AudioRollback::Core::EndMatch promotes unmatched speculative non-BGM
+		//    announcer SFX from both m_history (before EndFrame) and m_pendingStops (before DrainPendingStops)
+		//    into m_postMatchPendingStops when outUnmatchedToStop == nullptr, without touching confirmed voices
+		//    and with exact zero-leak ABA pin accounting.
+		{
+			using namespace Smash4AudioRollback;
+			constexpr uint32_t kMemSize = 0x10600000u;
+			uint8_t* ram = static_cast<uint8_t*>(std::calloc(1u, kMemSize));
+			BFG_CHECK(ram != nullptr);
+			auto memOk = [](uint32_t addr, uint32_t size, void*) noexcept -> bool {
+				return addr < kMemSize && size <= (kMemSize - addr);
+			};
+
+			constexpr uint32_t kHeapBase = 0x10500000u;
+			constexpr uint32_t kHeapSize = 0x00080000u;
+			constexpr uint32_t kSgen = 0x12345678u;
+			constexpr uint32_t kNarrBankHandleVa = 0x10501000u;
+			constexpr uint32_t kNarrBankObj = 0x10502000u;
+			constexpr uint32_t kConfirmedOutHandleVa = 0x10501020u;
+			constexpr uint32_t kSpecHistoryOutHandleVa = 0x10501040u;
+			constexpr uint32_t kSpecPendingOutHandleVa = 0x10501060u;
+			constexpr uint32_t kConfirmedObj = 0x10504000u;
+			constexpr uint32_t kSpecHistoryObj = 0x10504100u;
+			constexpr uint32_t kSpecPendingObj = 0x10504200u;
+			constexpr uint32_t kLiveVtable = 0x1018ABCDu;
+			constexpr uint32_t kMainThreadVa = 0x10400100u;
+
+			WriteBe32(ram, V304::kNusHeapBaseVa, kHeapBase);
+			WriteBe32(ram, V304::kNusHeapSizeVa, kHeapSize);
+			WriteBe32(ram, V304::kNusSessionGenVa, kSgen);
+			ram[V304::kNusInitializedVa] = 1u;
+			PrepareTempSoundHandle(ram, kNarrBankHandleVa, kNarrBankObj, kSgen);
+
+			auto initSoundObj = [&](uint32_t objVa, uint32_t refCount) {
+				WriteBe32(ram, objVa + V304::kNusObjRefCountOff, refCount);
+				WriteBe32(ram, objVa + V304::kNusObjVtableOff, kLiveVtable);
+			};
+			initSoundObj(kNarrBankObj, 1u);
+			auto recordPlay = [&](Core& c, int32_t frame, uint32_t soundId, uint32_t outHandleVa, uint32_t objVa) {
+				c.BeginFrame(frame, false);
+				const PlayDecision d = c.OnPlayBegin(
+					ram, memOk, nullptr, kNarrBankHandleVa, soundId, false, 0u, kMainThreadVa, false);
+				BFG_CHECK(!d.skipTracking && !d.matchedExisting && d.bankValid);
+				PrepareTempSoundHandle(ram, outHandleVa, objVa, kSgen);
+				c.OnPlayAfterOrig(ram, memOk, nullptr, 0u, d, soundId, outHandleVa);
+				c.EndFrame(ram, memOk, nullptr, frame, false);
+			};
+
+			// Subcase A + B combined:
+			//  - Frame 100: confirmed narration SFX (kConfirmedObj) -> confirmed at 105 -> MUST NOT stop at EndMatch.
+			//  - Frame 118: speculative announcer line (kSpecPendingObj) -> rolled back to 118, resimmed without
+			//    re-playing -> EndFrame(118, true) moves it into m_pendingStops (not yet drained!).
+			//  - Frame 120: speculative announcer line (kSpecHistoryObj) -> rolled back to 118, still unmatched
+			//    in m_history when EndMatch(nullptr) fires!
+			{
+				Core core;
+				core.SetHooksVerified(true);
+				BFG_CHECK(core.BeginMatch(ram, memOk, nullptr, true, false, true, 0u));
+				initSoundObj(kConfirmedObj, 2u);
+				initSoundObj(kSpecPendingObj, 2u);
+				initSoundObj(kSpecHistoryObj, 2u);
+
+				recordPlay(core, 100, 0x00360004u, kConfirmedOutHandleVa, kConfirmedObj);
+				core.ConfirmFrame(ram, memOk, nullptr, 105);
+				recordPlay(core, 118, 0x0036000Au, kSpecPendingOutHandleVa, kSpecPendingObj); // "GAME!"
+				recordPlay(core, 120, 0x00360009u, kSpecHistoryOutHandleVa, kSpecHistoryObj); // "TIME!"
+
+				// Rollback to frame 118: both frame 118 and 120 become unmatched.
+				core.BeforeRestore(ram, memOk, nullptr, 118);
+				// Resimulate frame 118 WITHOUT playing kSpecPendingObj -> EndFrame moves it to m_pendingStops.
+				core.BeginFrame(118, true);
+				core.EndFrame(ram, memOk, nullptr, 118, true);
+				// Match ends abruptly BEFORE DrainPendingStops() and BEFORE frame 120 resims!
+				core.EndMatch(ram, memOk, nullptr);
+
+				BFG_CHECK(!core.IsActiveFast());
+				BFG_CHECK(core.HasPostMatchPendingFast());
+				// Confirmed voice had its match pin released and must NOT be post-match pinned.
+				BFG_CHECK(ReadBe32(ram, kConfirmedObj + V304::kNusObjRefCountOff) == 2u);
+				// Both rolled-back speculative announcer voices retain 1 post-match ABA pin ref until drained.
+				BFG_CHECK(ReadBe32(ram, kSpecPendingObj + V304::kNusObjRefCountOff) == 3u);
+				BFG_CHECK(ReadBe32(ram, kSpecHistoryObj + V304::kNusObjRefCountOff) == 3u);
+
+				std::vector<PendingStopCmd> postCmds;
+				uint32_t postGen = 0u;
+				BFG_CHECK(core.TakePostMatchPendingStops(ram, memOk, nullptr, postCmds, postGen));
+				BFG_CHECK(postGen == kSgen);
+				BFG_CHECK(postCmds.size() == 2u);
+				bool sawPending = false;
+				bool sawHistory = false;
+				for (const PendingStopCmd& cmd : postCmds)
+				{
+					BFG_CHECK(!cmd.isPause && !cmd.isBankHandle && !cmd.isKeyOff && cmd.handleVa == 0u);
+					BFG_CHECK(cmd.objPtr != kConfirmedObj);
+					if (cmd.objPtr == kSpecPendingObj) sawPending = true;
+					if (cmd.objPtr == kSpecHistoryObj) sawHistory = true;
+				}
+				BFG_CHECK(sawPending && sawHistory);
+
+				core.ReleasePostMatchStoppedCmdPins(ram, memOk, nullptr, postCmds);
+				BFG_CHECK(!core.HasPostMatchPendingFast());
+				BFG_CHECK(ReadBe32(ram, kSpecPendingObj + V304::kNusObjRefCountOff) == 2u);
+				BFG_CHECK(ReadBe32(ram, kSpecHistoryObj + V304::kNusObjRefCountOff) == 2u);
+				const Stats st = core.GetStats();
+				BFG_CHECK(st.pinsActive == 0u);
+				BFG_CHECK(st.pinsAcquired == st.pinsReleased);
+			}
+
+			// Subcase C: OnBaseSnapshotRestored discards undrained post-match non-BGM stops cleanly
+			// without touching restored CSS RAM refcounts.
+			{
+				Core core;
+				core.SetHooksVerified(true);
+				BFG_CHECK(core.BeginMatch(ram, memOk, nullptr, true, false, true, 0u));
+				initSoundObj(kSpecHistoryObj, 2u);
+				recordPlay(core, 120, 0x0036000Au, kSpecHistoryOutHandleVa, kSpecHistoryObj);
+				core.BeforeRestore(ram, memOk, nullptr, 120);
+				core.EndMatch(ram, memOk, nullptr);
+				BFG_CHECK(core.HasPostMatchPendingFast());
+				WriteBe32(ram, kSpecHistoryObj + V304::kNusObjRefCountOff, 0u); // simulated CSS RAM restore
+				core.OnBaseSnapshotRestored();
+				BFG_CHECK(!core.HasPostMatchPendingFast());
+				BFG_CHECK(ReadBe32(ram, kSpecHistoryObj + V304::kNusObjRefCountOff) == 0u);
+				BFG_CHECK(core.GetStats().pinsActive == 0u);
+			}
+
+			std::free(ram);
+		}
+
+		std::printf("  [PASS] Suite 96: 0.3.30 CSS Announcer Voiceline Leak Structural Fix (3 Surfaces)\n");
+	}
 } // namespace
 
 int main()
@@ -23073,10 +23293,13 @@ int main()
 		std::printf("[94/95] TestV0330NonDlcOnlineCrossplayParity...\n");
 		std::fflush(stdout);
 		TestV0330NonDlcOnlineCrossplayParity();
-		std::printf("[95/95] TestV0330OptionARankedDlcGateAndIpcNativePopup...\n");
+		std::printf("[95/96] TestV0330OptionARankedDlcGateAndIpcNativePopup...\n");
 		std::fflush(stdout);
 		TestV0330OptionARankedDlcGateAndIpcNativePopup();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 95 SUITES PASSED\n");
+		std::printf("[96/96] TestV0330CssAnnouncerLeakStructuralFix...\n");
+		std::fflush(stdout);
+		TestV0330CssAnnouncerLeakStructuralFix();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 96 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

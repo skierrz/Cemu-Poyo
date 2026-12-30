@@ -3104,18 +3104,25 @@ namespace Smash4Online::Detail
 
 		// Set exact retail Online announcer SE ID at cssThis + 0x3C4 (played by
 		// CharacterSelectSceneBase::onEnter 0x02049C2C -> SoundMgr::PlaySe 0x031272B4, 100% mod-agnostic).
+		// Suppress on match return (retail arg==3 or DirectSceneReplaceToCss), SSS return (arg==4),
+		// Bo3 Game 2+ transient pass-through CSS, and Replay/Spectate pass-through so the async
+		// snd_se_narration_menu load vs FadeManager->isFinished race cannot leak mode callouts.
 		{
 			BrawlOnlineCore::SearchMode annMode = BrawlOnlineCore::SearchMode::Unranked;
 			bool annInTwos = false;
 			bool annHasOptTeams = false;
 			BrawlOnlineCore::RoomTeamsMode annOptTeams = BrawlOnlineCore::RoomTeamsMode::Ffa;
 			uint8_t annRuleStyle = 1u;
+			bool annPendingSss = false;
+			bool annPendingBo3 = false;
 			{
 				std::lock_guard lk(g_mtx);
 				annMode = g_activeSearchMode;
 				annInTwos = g_inTwosPartyMode;
 				annHasOptTeams = g_roomOptHasTeams;
 				annOptTeams = g_roomOptTeamsMode;
+				annPendingSss = g_pendingReenterStageSelectAfterCss;
+				annPendingBo3 = g_pendingBo3NextGame;
 				if (inRoom)
 					annRuleStyle = g_roomRules.style;
 			}
@@ -3130,7 +3137,28 @@ namespace Smash4Online::Detail
 					? rmAnn.teamsMode : (annHasOptTeams ? annOptTeams : rmAnn.teamsMode);
 				annIsTeams = (activeTeamsAnn != BrawlOnlineCore::RoomTeamsMode::Ffa);
 			}
-			const uint32_t annSeId = ResolveOnlineCssAnnouncerSeId(inRoom, annMode, annIsTeams, annRuleStyle);
+			bool retailIsFirstEntry = true;
+			if (g_hasCssBaseIsFirstEntry)
+			{
+				const uint32_t sr3 = ctx.gpr[3];
+				const uint32_t sr4 = ctx.gpr[4];
+				retailIsFirstEntry = (PoyoBridge::CallGuest(ctx, kVaCssBaseIsFirstEntry, cssThis) != 0u);
+				ctx.gpr[3] = sr3;
+				ctx.gpr[4] = sr4;
+			}
+			const bool returningFromMatchOrReplace =
+				g_sceneReplaceFadeState.suppressCssEntryAnnouncer.exchange(false, std::memory_order_acq_rel);
+			const uint32_t annSeId = ResolveOnlineCssEntryAnnouncerSeIdForVisit(
+				inRoom,
+				annMode,
+				annIsTeams,
+				annRuleStyle,
+				retailIsFirstEntry,
+				returningFromMatchOrReplace,
+				annPendingSss,
+				annPendingBo3,
+				IsCliReplayModeEnabled() || Rollback::IsReplayPlaybackActive(),
+				Smash4Spectate::IsEnabled());
 			WriteBE32(cssThis + 964u, annSeId);
 		}
 		// Unlock Mii Fighter portraits, roster tile, and picker on Online/Room CSS (matches 4glory-jit + css_plugin.cpp).
@@ -3695,6 +3723,7 @@ namespace Smash4Online::Detail
 		}
 		if (!wasOnline)
 			return PoyoBridge::GuestHookAction::RunOriginal;
+		g_sceneReplaceFadeState.suppressCssEntryAnnouncer.store(false, std::memory_order_release);
 		g_returnToOnlineMenuOnExit.store(true, std::memory_order_release);
 		ClearBootJoinCurtain();
 		EnsureMenuCommonFullModeIfNeeded(ctx);

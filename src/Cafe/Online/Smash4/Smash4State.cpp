@@ -556,6 +556,9 @@ namespace Smash4Online::Detail
 	bool g_hasSoundMgrSetMenuBgmFlag = false;
 	bool g_hasSoundMgrPlayBgmGroup = false;
 	bool g_hasSoundMgrSetOnlineAllowDlcBgm = false;
+	bool g_hasSoundSeMgrStopAllBanks = false;
+	bool g_hasSoundSeMgrUnpauseAll = false;
+	bool g_hasCssBaseIsFirstEntry = false;
 	bool g_hasUnlockIsFighterAvailable = false;
 	bool g_hasUnlockIsStageAvailable = false;
 	std::atomic<bool> g_dlcEntitlementProbed{ false };

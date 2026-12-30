@@ -482,6 +482,8 @@ namespace Smash4Online::Detail
 	{
 		std::atomic<bool> roomRejectFadeClear{ false };
 		std::atomic<bool> restoreMenuBgmOnCssPush{ false };
+		std::atomic<bool> stopAllSeBanksOnCssPush{ false };
+		std::atomic<bool> suppressCssEntryAnnouncer{ false };
 	};
 	extern uint8_t g_rememberedRoomHandicapIdx;
 	extern RoomHandicapCssTracker g_roomHandicapCssTracker;
@@ -750,6 +752,9 @@ namespace Smash4Online::Detail
 	extern bool g_hasSoundMgrSetMenuBgmFlag;
 	extern bool g_hasSoundMgrPlayBgmGroup;
 	extern bool g_hasSoundMgrSetOnlineAllowDlcBgm;
+	extern bool g_hasSoundSeMgrStopAllBanks;
+	extern bool g_hasSoundSeMgrUnpauseAll;
+	extern bool g_hasCssBaseIsFirstEntry;
 	extern bool g_hasUnlockIsFighterAvailable;
 	extern bool g_hasUnlockIsStageAvailable;
 	extern std::atomic<bool> g_dlcEntitlementProbed;
@@ -1212,6 +1217,7 @@ namespace Smash4Online::Detail
 	void RestoreMeleeBattleModeInGuest(bool onlyIfWaitingRoomMode) noexcept;
 	void EnsureMenuCommonFullModeIfNeeded(PoyoBridge::GuestHookContext& ctx) noexcept;
 	void EnsureMenuBgmRestoredIfNeeded(PoyoBridge::GuestHookContext& ctx) noexcept;
+	void StopAllSoundSeBanksIfAvailable(PoyoBridge::GuestHookContext& ctx, const char* reason, bool unpauseIfPaused = false) noexcept;
 	bool TryConsumePendingSceneReplace(PoyoBridge::GuestHookContext& ctx) noexcept;
 	PoyoBridge::GuestHookAction HookFriendListCtor(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookIsMenuButtonEnabled(PoyoBridge::GuestHookContext& ctx, void*) noexcept;

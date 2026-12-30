@@ -1292,12 +1292,36 @@ namespace Smash4AudioRollback
 			m_postMatchHeapEnd = 0u;
 			if (genOk)
 			{
-				for (const PendingStopCmd& cmd : m_pendingStops)
-				{
-					if (cmd.isDeferredBgm && !cmd.isPause && InHeapLocked(cmd.objPtr))
+				auto enqueuePostMatchStop = [&](const PendingStopCmd& cmd) noexcept {
+					if (cmd.isPause || !InHeapLocked(cmd.objPtr))
+						return;
+					for (const PendingStopCmd& existing : m_postMatchPendingStops)
 					{
-						m_postMatchPendingStops.push_back(cmd);
-						AcquirePostMatchPinLocked(base, cmd.objPtr, m_sessionGen, m_heapBase, m_heapEnd);
+						if (existing.objPtr == cmd.objPtr && !existing.isPause &&
+						    existing.isBankHandle == cmd.isBankHandle)
+							return;
+					}
+					m_postMatchPendingStops.push_back(cmd);
+					AcquirePostMatchPinLocked(base, cmd.objPtr, m_sessionGen, m_heapBase, m_heapEnd);
+				};
+				// Stash both deferred BGM stops and any un-drained rolled-back non-BGM SFX stops
+				// (e.g. speculative countdown/GAME!/announcer voicelines) so OnMatchEnd() never drops
+				// them on the floor when outUnmatchedToStop is nullptr.
+				for (const PendingStopCmd& cmd : m_pendingStops)
+					enqueuePostMatchStop(cmd);
+				for (const auto& [frameIdx, vec] : m_history)
+				{
+					(void)frameIdx;
+					for (const SoundEntry& e : vec)
+					{
+						if (!e.isBgm && !e.matched && InHeapLocked(e.objPtr) &&
+						    !IsKnownBgmObjLocked(e.objPtr) && !IsKnownBgmBankLocked(e.bankObj) &&
+						    !HasExecutedStopLocked(e.objPtr))
+						{
+							enqueuePostMatchStop(PendingStopCmd{ e.objPtr, 0u, false, false, false, false, 0u });
+							if (!outUnmatchedToStop)
+								++m_stats.stoppedSfx;
+						}
 					}
 				}
 				// Ensure any live rescued BGM stream still playing at match end stops cleanly on Results/CSS.
@@ -1309,20 +1333,7 @@ namespace Smash4AudioRollback
 					const auto smIt = m_stoppedMask.find(rescued.objPtr);
 					if (smIt != m_stoppedMask.end() && (smIt->second & 1u) != 0u)
 						continue;
-					bool alreadyStashed = false;
-					for (const PendingStopCmd& existing : m_postMatchPendingStops)
-					{
-						if (existing.objPtr == rescued.objPtr && !existing.isPause)
-						{
-							alreadyStashed = true;
-							break;
-						}
-					}
-					if (!alreadyStashed)
-					{
-						m_postMatchPendingStops.push_back(PendingStopCmd{ rescued.objPtr, 0u, false, false, true, false, 0u });
-						AcquirePostMatchPinLocked(base, rescued.objPtr, m_sessionGen, m_heapBase, m_heapEnd);
-					}
+					enqueuePostMatchStop(PendingStopCmd{ rescued.objPtr, 0u, false, false, true, false, 0u });
 				}
 				m_postMatchPendingBankUnloads = m_pendingBankUnloads;
 				if (!m_postMatchPendingStops.empty() || !m_postMatchPendingBankUnloads.empty())

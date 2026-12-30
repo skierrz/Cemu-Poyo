@@ -299,6 +299,11 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaSoundMgrPlayBgmGroup = 0x0311A6E8u;
 	constexpr uint32_t kVaSoundMgrSetOnlineAllowDlcBgm = 0x0311BD44u;
 	constexpr uint32_t kSoundMgrOnlineAllowDlcBgmOff = 0x34Cu;
+	constexpr uint32_t kVaSoundSeMgrPtr = 0x102F7288u;
+	constexpr uint32_t kVaSoundSeMgrStopAllBanks = 0x031277D8u; // (SoundSeMgr*) -> stops all 41 loaded SE banks (nusc::BankHandle::Stop 0x03672D0C, fadeMs=0)
+	constexpr uint32_t kVaSoundSeMgrUnpauseAll = 0x03127034u;   // (SoundSeMgr*) -> unpauses SE (0x03126FE0 -> *(inner+0x2BC)=0), mirrors State 0x70 (0x02FF5EF0)
+	constexpr uint32_t kSoundSeMgrPausedFlagOff = 0x2BCu;
+	constexpr uint32_t kVaCssBaseIsFirstEntry = 0x0204EAECu;    // (cssThis) -> SceneCtrl::getArg(0) in {0, 1, 6}; 0 on match return (3) or SSS return (4)
 	constexpr uint32_t kVaDlcParamMgrGlobalPtr = 0x102F7168u;
 	constexpr uint32_t kVaUnlockMgrGlobalPtr = 0x1034069Cu;
 	constexpr uint32_t kVaUnlockIsFighterAvailable = 0x0301BA44u;

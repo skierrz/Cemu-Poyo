@@ -4948,6 +4948,7 @@ namespace Smash4Online
 						reenterTeamId = g_inPlaceLauncherHandoff.teamId;
 					}
 					g_onlineCssSession = false;
+					g_sceneReplaceFadeState.suppressCssEntryAnnouncer.store(false, std::memory_order_release);
 					g_deferredQueue.Clear();
 					g_onCssLive = false;
 					g_cssAutoJoinedThisEntry = false;
@@ -7578,6 +7579,8 @@ namespace Smash4Online
 		g_returnToOnlineMenuOnExit.store(false, std::memory_order_release);
 		g_sceneReplaceFadeState.roomRejectFadeClear.store(false, std::memory_order_release);
 		g_sceneReplaceFadeState.restoreMenuBgmOnCssPush.store(false, std::memory_order_release);
+		g_sceneReplaceFadeState.stopAllSeBanksOnCssPush.store(false, std::memory_order_release);
+		g_sceneReplaceFadeState.suppressCssEntryAnnouncer.store(false, std::memory_order_release);
 		g_onlineMenuTransitionState.ResetAll();
 		g_practiceFighterActivated.store(false, std::memory_order_release);
 		g_pendingExitPracticeToCss.store(false, std::memory_order_release);

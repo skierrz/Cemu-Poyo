@@ -1811,6 +1811,31 @@ namespace Smash4Online
 		       sanitized == kVaMenuSequenceSceneNameConst;
 	}
 
+	// Returns true when SceneReplace leaves MeleeScene or PracticeScene for CSS or Menu,
+	// bypassing retail BattleScene::PrepareExit (0x02FF3E38 -> SoundSeMgr::StopAllBanks 0x031277D8)
+	// and State 0x70 unpause (0x02FF5EF0 -> SoundSeMgr::UnpauseAll 0x03127034).
+	inline bool ShouldStopAllSeBanksOnSceneReplace(
+		std::string_view curScene,
+		uint32_t nextSceneVa,
+		bool isResimulating) noexcept
+	{
+		if (isResimulating || !IsRootSequenceSceneReplaceTargetVa(nextSceneVa))
+			return false;
+		return curScene == "MeleeScene" || curScene == "PracticeScene";
+	}
+
+	// Returns true when an online/replay/spectate match exits back toward CSS and must
+	// stop all SoundSeMgr banks (0x031277D8) so permanently resident snd_se_narration_common
+	// (groupMask 0x1) and Results/CSS-shared snd_se_narration_characall* (groupMask 0x2400A)
+	// voices cannot leak across the transition into CSS. Always false for offline local Smash
+	// and during rollback resimulation.
+	inline constexpr bool ShouldStopAllSeBanksOnMatchExit(
+		bool isOnlineSessionOrPlayback,
+		bool isResimulating) noexcept
+	{
+		return isOnlineSessionOrPlayback && !isResimulating;
+	}
+
 	// Validates SceneManager parent-scene pointer vector [mgr+0x38 .. mgr+0x3C) matching
 	// USA v304 0x033BA41C..0x033BA428 (MEM2 pointer array, 4-byte aligned, non-empty).
 	inline constexpr bool HasValidStackedParentScenes(
@@ -11294,6 +11319,57 @@ namespace Smash4Online
 		if (searchMode == BrawlOnlineCore::SearchMode::Direct)
 			return 0x0037003Fu; // "1-on-1!"
 		return 0x0037002Fu; // "Choose your character!"
+	}
+
+	// Decides whether CharacterSelectNormalScene::onSetupLayout (0x020469A0) should arm the
+	// mode entry announcer SE at cssThis + 0x3C4 (played by 0x02049C18 via 0x0204FBE0).
+	// Only fresh Online Menu -> CSS entries play the mode callout; returning from a match
+	// (retail arg==3 or DirectSceneReplaceToCss), returning from Stage Select (arg==4),
+	// Bo3 Game 2+ transient pass-through CSS, and CLI Replay / Live Spectate pass-through
+	// CSS write 0 so the async snd_se_narration_menu load vs FadeManager->isFinished race
+	// cannot leak a mode announcer voiceline on return to CSS.
+	inline constexpr bool ShouldPlayOnlineCssEntryAnnouncer(
+		bool retailIsFirstEntry,
+		bool returningFromMatchOrSceneReplace,
+		bool pendingReenterStageSelectAfterCss,
+		bool pendingBo3NextGame,
+		bool replayPlaybackActive,
+		bool spectateActive) noexcept
+	{
+		if (!retailIsFirstEntry)
+			return false;
+		if (returningFromMatchOrSceneReplace)
+			return false;
+		if (pendingReenterStageSelectAfterCss || pendingBo3NextGame)
+			return false;
+		if (replayPlaybackActive || spectateActive)
+			return false;
+		return true;
+	}
+
+	inline constexpr uint32_t ResolveOnlineCssEntryAnnouncerSeIdForVisit(
+		bool inRoom,
+		BrawlOnlineCore::SearchMode searchMode,
+		bool isTeamBattle,
+		uint8_t ruleStyle,
+		bool retailIsFirstEntry,
+		bool returningFromMatchOrSceneReplace,
+		bool pendingReenterStageSelectAfterCss,
+		bool pendingBo3NextGame,
+		bool replayPlaybackActive,
+		bool spectateActive) noexcept
+	{
+		if (!ShouldPlayOnlineCssEntryAnnouncer(
+		        retailIsFirstEntry,
+		        returningFromMatchOrSceneReplace,
+		        pendingReenterStageSelectAfterCss,
+		        pendingBo3NextGame,
+		        replayPlaybackActive,
+		        spectateActive))
+		{
+			return 0u;
+		}
+		return ResolveOnlineCssAnnouncerSeId(inRoom, searchMode, isTeamBattle, ruleStyle);
 	}
 
 	// Opt-in Virtual GameCube HPAD E2E self-test mode (FORGLORY_SELFTEST_PAD).
