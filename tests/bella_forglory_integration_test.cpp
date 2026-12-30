@@ -21738,6 +21738,81 @@ namespace
 				false, true, true, false, true, true, 0u, true, false, false,
 				/*expectCustomSpecials=*/true, /*allGotCustomSpecials=*/true, /*customSpecialsGraceExpired=*/false);
 			BFG_CHECK(doneCs.shouldComplete);
+
+			// S4CP locked S4CS wait barrier: waits for locked non-Mii peer up to graceMs, never blocks Mii/Random/OFF.
+			BFG_CHECK(Smash4Online::ShouldWaitForS4cpPeerCustomSpecials(
+				true, true, 15u, false, 0u));
+			BFG_CHECK(Smash4Online::ShouldWaitForS4cpPeerCustomSpecials(
+				true, true, 23u, false, Smash4Online::kS4cpPeerCustomSpecialsGraceMs - 1u));
+			BFG_CHECK(!Smash4Online::ShouldWaitForS4cpPeerCustomSpecials(
+				true, true, 15u, false, Smash4Online::kS4cpPeerCustomSpecialsGraceMs));
+			BFG_CHECK(!Smash4Online::ShouldWaitForS4cpPeerCustomSpecials(
+				true, true, 15u, true, 0u));
+			BFG_CHECK(!Smash4Online::ShouldWaitForS4cpPeerCustomSpecials(
+				false, true, 15u, false, 0u));
+			BFG_CHECK(!Smash4Online::ShouldWaitForS4cpPeerCustomSpecials(
+				true, false, 15u, false, 0u));
+			BFG_CHECK(!Smash4Online::ShouldWaitForS4cpPeerCustomSpecials(
+				true, true, 1u, false, 0u)); // Mii Brawler uses S4MP
+			BFG_CHECK(!Smash4Online::ShouldWaitForS4cpPeerCustomSpecials(
+				true, true, 0u, false, 0u)); // Random (0)
+			BFG_CHECK(!Smash4Online::ShouldWaitForS4cpPeerCustomSpecials(
+				true, true, 200u, false, 0u)); // Random internal (0xC8)
+			BFG_CHECK(!Smash4Online::ShouldWaitForS4cpPeerCustomSpecials(
+				true, true, 0xFFu, false, 0u)); // Unselected
+
+			// S4CP auto-lock / manual lock-in non-Mii custom specials preservation + Random/Mii/OFF clamping.
+			const std::array<uint8_t, 4> peachCustom{ 2u, 1u, 0u, 2u };
+			BFG_CHECK((Smash4Online::ResolveS4cpLockedNonMiiCustomSpecials(true, 15u, true, peachCustom) == peachCustom));
+			BFG_CHECK((Smash4Online::ResolveS4cpLockedNonMiiCustomSpecials(
+				true, 15u, true, { 3u, 2u, 9u, 1u }) == std::array<uint8_t, 4>{ 0u, 2u, 0u, 1u }));
+			BFG_CHECK((Smash4Online::ResolveS4cpLockedNonMiiCustomSpecials(
+				false, 15u, true, peachCustom) == std::array<uint8_t, 4>{ 0u, 0u, 0u, 0u }));
+			BFG_CHECK((Smash4Online::ResolveS4cpLockedNonMiiCustomSpecials(
+				true, 2u, true, peachCustom) == std::array<uint8_t, 4>{ 0u, 0u, 0u, 0u }));
+			BFG_CHECK((Smash4Online::ResolveS4cpLockedNonMiiCustomSpecials(
+				true, 0u, true, peachCustom) == std::array<uint8_t, 4>{ 0u, 0u, 0u, 0u }));
+			BFG_CHECK((Smash4Online::ResolveS4cpLockedNonMiiCustomSpecials(
+				true, 200u, true, peachCustom) == std::array<uint8_t, 4>{ 0u, 0u, 0u, 0u }));
+			BFG_CHECK((Smash4Online::ResolveS4cpLockedNonMiiCustomSpecials(
+				true, 15u, false, peachCustom) == std::array<uint8_t, 4>{ 0u, 0u, 0u, 0u }));
+
+			// ExchangePreMatchPicks S4CS-before-S4MS Mii -> non-Mii reorder safety.
+			std::array<uint8_t, 4> slotSpec{ 0u, 0u, 0u, 0u };
+			BFG_CHECK(!Smash4Online::ApplyDeferredPeerCustomSpecialsForSlot(1u, true, peachCustom, slotSpec));
+			BFG_CHECK((slotSpec == std::array<uint8_t, 4>{ 0u, 0u, 0u, 0u }));
+			BFG_CHECK(Smash4Online::ApplyDeferredPeerCustomSpecialsForSlot(15u, true, peachCustom, slotSpec));
+			BFG_CHECK((slotSpec == peachCustom));
+			std::array<uint8_t, 4> randSpec{ 0u, 0u, 0u, 0u };
+			BFG_CHECK(!Smash4Online::ApplyDeferredPeerCustomSpecialsForSlot(0u, true, peachCustom, randSpec));
+			BFG_CHECK((randSpec == std::array<uint8_t, 4>{ 0u, 0u, 0u, 0u }));
+
+			// ExchangePreMatchPicks S4RM-before-S4MS[0] Host-disabled Custom Fighters reconciliation.
+			BFG_CHECK(Smash4Online::ShouldClearGuestCustomFightersAfterHostPreMatch(
+				/*isGuest=*/true, /*receivedHostS4ms=*/true, /*receivedHostS4rm=*/true,
+				/*hostAdvertisedCustomSpecials=*/false, /*receivedHostS4cs=*/false));
+			BFG_CHECK(!Smash4Online::ShouldClearGuestCustomFightersAfterHostPreMatch(
+				true, false, true, false, false));
+			BFG_CHECK(!Smash4Online::ShouldClearGuestCustomFightersAfterHostPreMatch(
+				true, true, false, false, false));
+			BFG_CHECK(!Smash4Online::ShouldClearGuestCustomFightersAfterHostPreMatch(
+				true, true, true, true, false));
+			BFG_CHECK(!Smash4Online::ShouldClearGuestCustomFightersAfterHostPreMatch(
+				true, true, true, false, true));
+			BFG_CHECK(!Smash4Online::ShouldClearGuestCustomFightersAfterHostPreMatch(
+				false, true, true, false, false));
+
+			// ApplyPostBuildMatchSetup zeroes MatchPlayerSetup +0x2C6/+0x2C8/+0x2CA equipment stats
+			// (read in-match by 0x028556B8 -> 0x0287D394) without touching adjacent fields.
+			std::array<uint8_t, 0x3A0u> fakeMp{};
+			fakeMp.fill(0xAAu);
+			fakeMp[0x2C6u] = 0x00u; fakeMp[0x2C7u] = 0x78u; // +120 Attack
+			fakeMp[0x2C8u] = 0xFFu; fakeMp[0x2C9u] = 0xB0u; // -80 Defense
+			fakeMp[0x2CAu] = 0x00u; fakeMp[0x2CBu] = 0x37u; // +55 Speed
+			Smash4Online::CanonicalizePostBuildMatchPlayerEquipmentStats(fakeMp.data(), fakeMp.size());
+			BFG_CHECK(fakeMp[0x2C5u] == 0xAAu && fakeMp[0x2CCu] == 0xAAu);
+			for (size_t off = 0x2C6u; off < 0x2CCu; ++off)
+				BFG_CHECK(fakeMp[off] == 0u);
 		}
 
 		// ---- 4. Yonaga (DORI#840): Game 2+ Mii CharPick eager-restore & explicit user pick ----

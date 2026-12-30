@@ -4482,13 +4482,17 @@ namespace Smash4Online::Detail
 				                              allowCustomSizeNow, remMiiSlotNow, lockedMiiScratch,
 				                              userPickedMiiLockIn);
 			}
-			else if (roomCustomFightersLockIn && memory_isAddressRangeAccessible(sb + 0x18u + 0x0Cu, 4u))
+			else if (roomCustomFightersLockIn)
 			{
-				for (size_t i = 0u; i < 4u; ++i)
+				std::array<uint8_t, 4> liveSp{};
+				const bool hasLiveSp = memory_isAddressRangeAccessible(sb + 0x18u + 0x0Cu, 4u);
+				if (hasLiveSp)
 				{
-					const uint8_t sp = ReadU8(sb + 0x18u + 0x0Cu + static_cast<uint32_t>(i));
-					lockedMiiScratch.customSpecials[i] = (sp <= 2u) ? sp : 0u;
+					for (size_t i = 0u; i < 4u; ++i)
+						liveSp[i] = ReadU8(sb + 0x18u + 0x0Cu + static_cast<uint32_t>(i));
 				}
+				lockedMiiScratch.customSpecials = ResolveS4cpLockedNonMiiCustomSpecials(
+					true, lockedFid, hasLiveSp, liveSp);
 			}
 			const EffectiveHandicapPolicy liveHcPol = GetActiveOnlineHandicapPolicy();
 			const uint8_t rawLiveHcIdx = memory_isAddressRangeAccessible(sb + 0x18u + 0x00u, 1u)

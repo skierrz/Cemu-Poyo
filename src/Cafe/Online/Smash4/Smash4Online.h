@@ -1801,6 +1801,78 @@ namespace Smash4Online
 		return waitElapsedMs < graceMs;
 	}
 
+	inline constexpr bool IsRandomOrUnselectedUiFighter(uint8_t fighterId) noexcept
+	{
+		return fighterId == 0u || fighterId == 200u || fighterId == 0xFFu;
+	}
+
+	// Pure S4CP peer custom specials sync hold predicate (#393): when Room Custom Fighters
+	// is enabled and a locked peer picked a concrete non-Mii fighter, wait up to graceMs (300ms)
+	// for the peer's locked S4CS packet (kS4csFlagCharPickLocked) before advancing out of S4CP
+	// so prior-fighter unlocked S4CS previews or {0,0,0,0} defaults can never cause a silent desync.
+	inline constexpr uint64_t kS4cpPeerCustomSpecialsGraceMs = 300u;
+	inline constexpr bool ShouldWaitForS4cpPeerCustomSpecials(bool customFightersEnabled,
+	                                                          bool peerLocked,
+	                                                          uint8_t peerFighterId,
+	                                                          bool peerHasLockedCustomSpecials,
+	                                                          uint64_t waitElapsedMs,
+	                                                          uint64_t graceMs = kS4cpPeerCustomSpecialsGraceMs) noexcept
+	{
+		if (!customFightersEnabled || !peerLocked || peerHasLockedCustomSpecials)
+			return false;
+		if (IsMiiUiFighter(peerFighterId) || IsRandomOrUnselectedUiFighter(peerFighterId))
+			return false;
+		return waitElapsedMs < graceMs;
+	}
+
+	// Resolves canonical clamped non-Mii custom specials [0..2] at lock-in (manual START,
+	// S4CP countdown auto-lock, and S4CP wire send). Always returns {0,0,0,0} when Custom
+	// Fighters is OFF or for Mii / Random / unselected slots so stale CSS slot bytes never bleed.
+	inline constexpr std::array<uint8_t, 4> ResolveS4cpLockedNonMiiCustomSpecials(
+		bool customFightersEnabled,
+		uint8_t fighterId,
+		bool hasLiveGuestSpecials,
+		const std::array<uint8_t, 4>& liveGuestSpecials) noexcept
+	{
+		std::array<uint8_t, 4> out{ 0u, 0u, 0u, 0u };
+		if (!customFightersEnabled || !hasLiveGuestSpecials ||
+		    IsMiiUiFighter(fighterId) || IsRandomOrUnselectedUiFighter(fighterId))
+		{
+			return out;
+		}
+		for (size_t i = 0u; i < 4u; ++i)
+			out[i] = (liveGuestSpecials[i] <= 2u) ? liveGuestSpecials[i] : 0u;
+		return out;
+	}
+
+	// Applies a buffered peer S4CS payload onto dstCustomSpecials once the slot's resolved
+	// fighterId is known (safe against S4CS arriving before S4MS when switching Mii -> non-Mii).
+	inline constexpr bool ApplyDeferredPeerCustomSpecialsForSlot(
+		uint8_t fighterId,
+		bool hasPeerCustomSpecials,
+		const std::array<uint8_t, 4>& peerCustomSpecials,
+		std::array<uint8_t, 4>& dstCustomSpecials) noexcept
+	{
+		if (!hasPeerCustomSpecials || IsMiiUiFighter(fighterId) || IsRandomOrUnselectedUiFighter(fighterId))
+			return false;
+		for (size_t i = 0u; i < 4u; ++i)
+			dstCustomSpecials[i] = (peerCustomSpecials[i] <= 2u) ? peerCustomSpecials[i] : 0u;
+		return true;
+	}
+
+	// Returns true once a Room Guest has received both Host S4MS (slot 0) and Host S4RM
+	// without Host advertising Custom Fighters (S4MS flag or S4CS), regardless of packet arrival order.
+	inline constexpr bool ShouldClearGuestCustomFightersAfterHostPreMatch(
+		bool isGuest,
+		bool receivedHostS4ms,
+		bool receivedHostS4rm,
+		bool hostAdvertisedCustomSpecials,
+		bool receivedHostS4cs) noexcept
+	{
+		return isGuest && receivedHostS4ms && receivedHostS4rm &&
+		       !hostAdvertisedCustomSpecials && !receivedHostS4cs;
+	}
+
 	// Top-level SceneReplace target sanitizer (#320):
 	// MenuButtonSequenceScene (0x100CCAE0) is a child sub-scene owned by MenuSequenceScene (0x10004590).
 	// Passing 0x100CCAE0 directly to SceneManager::replaceScene bypasses MenuSequenceScene and MenuCommonMgr
@@ -10277,6 +10349,17 @@ namespace Smash4Online
 			return;
 		}
 		mpSlot[0x02u] = isCpu ? 1u : 0u;
+	}
+
+	// Zeroes MatchPlayerSetup[slot] signed-16-bit equipment stat totals (+0x2C6 Attack,
+	// +0x2C8 Defense, +0x2CA Speed; written by USA v304 0x03012270 @ 0x03012B54/5C/68 and
+	// read in-match by 0x028556B8 -> 0x0287D394 @ 0x0287D444/48) so local SaveData custom
+	// equipment stats can never leak into online physics when Custom Fighters is ON.
+	inline void CanonicalizePostBuildMatchPlayerEquipmentStats(uint8_t* mpSlot, size_t stride) noexcept
+	{
+		if (!mpSlot || stride < 0x2CCu)
+			return;
+		std::memset(mpSlot + 0x2C6u, 0, 6u);
 	}
 
 	// ---- Post-Desync Session Teardown & Active Search Health Guard ----

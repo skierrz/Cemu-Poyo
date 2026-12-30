@@ -875,6 +875,7 @@ namespace Smash4Online::Detail
 		std::array<uint8_t, 60> keyConfig{};
 		std::string nametag;
 		bool hasCustomSpecials = false;
+		bool customSpecialsLocked = false;
 		std::array<uint8_t, 4> customSpecials{ 0u, 0u, 0u, 0u };
 		PlayerSetup mii{};
 	};

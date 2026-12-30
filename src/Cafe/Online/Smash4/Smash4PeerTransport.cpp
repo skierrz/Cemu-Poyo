@@ -309,6 +309,11 @@ namespace Smash4Online::Detail
 		uint64_t waitStartMs = 0u;
 	};
 	S4cpPeerHandicapSyncState g_s4cpPeerHandicapSync{};
+	struct S4cpPeerCustomSpecSyncState
+	{
+		uint64_t waitStartMs = 0u;
+	};
+	S4cpPeerCustomSpecSyncState g_s4cpPeerCustomSpecSync{};
 
 	struct CachedConfirmedS4skEcho
 	{
@@ -431,6 +436,7 @@ namespace Smash4Online::Detail
 			g_s4cpTeardown.Reset(0u, 0u);
 			g_s4cpPeerMiiSync.waitStartMs = 0u;
 			g_s4cpPeerHandicapSync.waitStartMs = 0u;
+			g_s4cpPeerCustomSpecSync.waitStartMs = 0u;
 		}
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (relayToDetach)
@@ -1314,20 +1320,22 @@ namespace Smash4Online::Detail
 			{
 				if (g_charPickMyLocked)
 				{
-					localCustomSpecSnap = ps.customSpecials;
+					localCustomSpecSnap = ResolveS4cpLockedNonMiiCustomSpecials(
+						true, pkt.fighterId, true, ps.customSpecials);
 				}
 				else
 				{
 					const uint32_t csCssSlot = static_cast<uint32_t>(std::clamp(localCssSlot, 0, 7));
 					const uint32_t spVa = kVaCssSelectionBlock + csCssSlot * kCssSlotStride + 0x18u + 0x0Cu;
-					if (g_onCssLive && memory_isAddressRangeAccessible(spVa, 4u))
+					std::array<uint8_t, 4> rawSp{};
+					const bool hasLiveSp = g_onCssLive && memory_isAddressRangeAccessible(spVa, 4u);
+					if (hasLiveSp)
 					{
 						for (size_t i = 0u; i < 4u; ++i)
-						{
-							const uint8_t sp = ReadU8(spVa + static_cast<uint32_t>(i));
-							localCustomSpecSnap[i] = (sp <= 2u) ? sp : 0u;
-						}
+							rawSp[i] = ReadU8(spVa + static_cast<uint32_t>(i));
 					}
+					localCustomSpecSnap = ResolveS4cpLockedNonMiiCustomSpecials(
+						true, pkt.fighterId, hasLiveSp, rawSp);
 				}
 				hasCustomSpecPkt = true;
 			}
@@ -2394,6 +2402,10 @@ namespace Smash4Online::Detail
 								auto& pSlot = g_charPickPeerSlots[csSlot];
 								pSlot.hasCustomSpecials = true;
 								pSlot.customSpecials = csSp;
+								if (csLocked)
+									pSlot.customSpecialsLocked = true;
+								else if (g_pairedRematchState == PairedRematchState::ActiveOnCss)
+									pSlot.customSpecialsLocked = false;
 							}
 						}
 						continue;
@@ -2548,6 +2560,7 @@ namespace Smash4Online::Detail
 						{
 							pSlot.locked = false;
 							pSlot.handicapLocked = false;
+							pSlot.customSpecialsLocked = false;
 							pSlot.fighterId = rx.fighterId;
 							pSlot.costumeId = rx.costumeId;
 							g_charPickLockedPeerMask &= static_cast<uint8_t>(~(1u << rx.slot));
@@ -2704,6 +2717,19 @@ namespace Smash4Online::Detail
 				else
 				{
 					ClearPlayerMiiState(dst);
+					const bool roomCustomOnAuto =
+						ResolveEffectiveRoomCustomFighters(g_inRoomSessionMode, g_roomRules.customFighters);
+					const uint32_t csCssSlot = static_cast<uint32_t>(std::clamp(localCssSlot, 0, 7));
+					const uint32_t spVa = kVaCssSelectionBlock + csCssSlot * kCssSlotStride + 0x18u + 0x0Cu;
+					std::array<uint8_t, 4> liveSp{};
+					const bool hasLiveSp = roomCustomOnAuto && g_onCssLive && memory_isAddressRangeAccessible(spVa, 4u);
+					if (hasLiveSp)
+					{
+						for (size_t i = 0u; i < 4u; ++i)
+							liveSp[i] = ReadU8(spVa + static_cast<uint32_t>(i));
+					}
+					dst.customSpecials = ResolveS4cpLockedNonMiiCustomSpecials(
+						roomCustomOnAuto, dst.fighterId, hasLiveSp, liveSp);
 				}
 				g_cssMsbtRefreshPending = true;
 				autoLock = true;
@@ -2861,6 +2887,55 @@ namespace Smash4Online::Detail
 				if (waitPeerHc)
 					return;
 			}
+			// When Room Custom Fighters is enabled, wait up to kS4cpPeerCustomSpecialsGraceMs (300ms)
+			// for every locked non-Mii peer's companion locked S4CS packet before advancing to launch
+			// so prior-fighter previews or {0,0,0,0} defaults can never cause a silent rematch desync.
+			{
+				uint8_t missingCsFid = 0xFFu;
+				bool csActiveNow = false;
+				{
+					std::lock_guard lk(g_mtx);
+					csActiveNow = ResolveEffectiveRoomCustomFighters(g_inRoomSessionMode, g_roomRules.customFighters);
+					if (csActiveNow)
+					{
+						for (const auto& p : g_charPickHandover.players)
+						{
+							if (p.isLocal || p.isBot || p.slot < 0 || p.slot >= 8)
+								continue;
+							const auto& ps = g_charPickPeerSlots[p.slot];
+							const uint8_t fid = (ps.fighterId != 0xFFu)
+								? ps.fighterId
+								: ((g_charPickHandover.players.size() <= 2u) ? g_charPickPeerFighter : 0xFFu);
+							if (ShouldWaitForS4cpPeerCustomSpecials(
+							        true, true, fid, ps.customSpecialsLocked, 0u))
+							{
+								missingCsFid = fid;
+								break;
+							}
+						}
+					}
+				}
+				bool waitPeerCs = false;
+				{
+					std::lock_guard slk(g_s4cpMtx);
+					if (csActiveNow && missingCsFid != 0xFFu)
+					{
+						if (g_s4cpPeerCustomSpecSync.waitStartMs == 0u)
+							g_s4cpPeerCustomSpecSync.waitStartMs = nowMs;
+						const uint64_t waitedMs = (nowMs >= g_s4cpPeerCustomSpecSync.waitStartMs)
+							? (nowMs - g_s4cpPeerCustomSpecSync.waitStartMs)
+							: 0u;
+						waitPeerCs = ShouldWaitForS4cpPeerCustomSpecials(
+							true, true, missingCsFid, false, waitedMs);
+					}
+					else
+					{
+						g_s4cpPeerCustomSpecSync.waitStartMs = 0u;
+					}
+				}
+				if (waitPeerCs)
+					return;
+			}
 			// S4SK-style mutual-ACK bounded-linger drain so a dropped final lock packet never strands peer.
 			bool shouldResend = false;
 			bool drainComplete = false;
@@ -2903,6 +2978,8 @@ namespace Smash4Online::Detail
 				std::lock_guard lk(g_mtx);
 				ho = g_charPickHandover;
 				inRoomNow = g_inRoomSessionMode;
+				g_activeSetup.customSpecialsEnabled =
+					ResolveEffectiveRoomCustomFighters(inRoomNow, g_roomRules.customFighters);
 				const int mySlot = std::clamp(ho.localSlot, 0, 7);
 				const int localCssSlot = ResolveLocalRoomCssSlot(g_inRoomSessionMode, rmSnapS4cp, mySlot);
 				const uint8_t localPortCol = g_charPickMyLocked
@@ -2975,7 +3052,8 @@ namespace Smash4Online::Detail
 					else
 					{
 						ClearPlayerMiiState(pdst);
-						if (g_activeSetup.customSpecialsEnabled && useSlot && pSlot.hasCustomSpecials)
+						if (g_activeSetup.customSpecialsEnabled && useSlot && pSlot.hasCustomSpecials &&
+						    !IsRandomOrUnselectedUiFighter(pdst.fighterId))
 							pdst.customSpecials = pSlot.customSpecials;
 					}
 				}
@@ -3344,13 +3422,17 @@ namespace Smash4Online::Detail
 				const auto rmCss = GetEffectiveRoomSnapshot();
 				const int localCssSlot = ResolveLocalRoomCssSlot(true, rmCss, localPkt.slot);
 				const uint32_t spVa = kVaCssSelectionBlock + static_cast<uint32_t>(std::clamp(localCssSlot, 0, 7)) * kCssSlotStride + 0x18u + 0x0Cu;
-				if (memory_isAddressRangeAccessible(spVa, 4u))
+				std::array<uint8_t, 4> rawSp{};
+				const bool hasLiveSp = memory_isAddressRangeAccessible(spVa, 4u);
+				if (hasLiveSp)
 				{
 					for (size_t i = 0u; i < 4u; ++i)
-					{
-						const uint8_t rawSp = ReadU8(spVa + static_cast<uint32_t>(i));
-						sp[i] = (rawSp <= 2u) ? rawSp : 0u;
-					}
+						rawSp[i] = ReadU8(spVa + static_cast<uint32_t>(i));
+				}
+				if (hasLiveSp || IsRandomOrUnselectedUiFighter(setup.players[localPkt.slot].fighterId))
+				{
+					sp = ResolveS4cpLockedNonMiiCustomSpecials(
+						true, setup.players[localPkt.slot].fighterId, hasLiveSp, rawSp);
 					setup.players[localPkt.slot].customSpecials = sp;
 				}
 			}
@@ -3611,6 +3693,7 @@ namespace Smash4Online::Detail
 		std::array<bool, 8> receivedMii{};
 		std::array<bool, 8> expectCustomSpec{};
 		std::array<bool, 8> receivedCustomSpec{};
+		std::array<std::array<uint8_t, 4>, 8> peerCustomSpecVals{};
 		bool hostAdvertisedCustomSpec = false;
 		auto customSpecGraceDeadline = std::chrono::steady_clock::time_point::max();
 		receivedCustomSpec[localPkt.slot] = true;
@@ -3842,6 +3925,32 @@ namespace Smash4Online::Detail
 						if (rx.slot == 0u)
 							hostAdvertisedCustomSpec = true;
 					}
+					if (inRoomMode && receivedCustomSpec[rx.slot])
+					{
+						(void)ApplyDeferredPeerCustomSpecialsForSlot(
+							dst.fighterId, true, peerCustomSpecVals[rx.slot], dst.customSpecials);
+					}
+					if (inRoomMode && rx.slot == 0u &&
+					    ShouldClearGuestCustomFightersAfterHostPreMatch(
+					        localPkt.slot != 0u, received[0u], receivedRoomRules,
+					        hostAdvertisedCustomSpec, receivedCustomSpec[0u]))
+					{
+						{
+							std::lock_guard lk(g_mtx);
+							g_roomRules.customFighters = false;
+						}
+						setup.customSpecialsEnabled = false;
+						hasLocalCustomSpecPkt = false;
+						if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+						{
+							const auto curRm = GetEffectiveRoomSnapshot();
+							BrawlOnlineCore::RoomRulesSnapshot wr = curRm.rules;
+							wr.valid = true;
+							wr.customFighters = false;
+							BrawlOnlineCore::RoomSetRules(wr);
+							RefreshSyncedRoomRulesSignatureSilently();
+						}
+					}
 					peerNeedRoomCharPick[rx.slot] = inRoomMode && ((rx.reserved[1] & 0x20u) != 0u);
 					peerRoomCharPickCapable[rx.slot] = inRoomMode && ((rx.reserved[1] & 0x40u) != 0u);
 					if (!inRoomMode && (rx.reserved[1] & kS4msFlagExpectDlcCaps) != 0u)
@@ -3989,7 +4098,9 @@ namespace Smash4Online::Detail
 							if (hasExplicitLinked)
 								g_roomRules.linkedStages = rxLinkedStages;
 						}
-						if (received[0u] && !hostAdvertisedCustomSpec && !receivedCustomSpec[0u])
+						if (ShouldClearGuestCustomFightersAfterHostPreMatch(
+						        localPkt.slot != 0u, received[0u], true,
+						        hostAdvertisedCustomSpec, receivedCustomSpec[0u]))
 						{
 							g_roomRules.customFighters = false;
 							setup.customSpecialsEnabled = false;
@@ -4168,6 +4279,7 @@ namespace Smash4Online::Detail
 				                     csSlot, csRoomOn, csLocked, csSp))
 				{
 					receivedCustomSpec[csSlot] = true;
+					peerCustomSpecVals[csSlot] = csSp;
 					if (csSlot == 0u && localPkt.slot != 0u && csRoomOn)
 					{
 						hostAdvertisedCustomSpec = true;
@@ -4192,8 +4304,8 @@ namespace Smash4Online::Detail
 							nextSend = std::chrono::steady_clock::now();
 						}
 					}
-					if (!IsMiiUiFighter(setup.players[csSlot].fighterId))
-						setup.players[csSlot].customSpecials = csSp;
+					(void)ApplyDeferredPeerCustomSpecialsForSlot(
+						setup.players[csSlot].fighterId, true, csSp, setup.players[csSlot].customSpecials);
 				}
 			}
 			else if (n == static_cast<int>(sizeof(PreMatchDlcCapsPacket)) &&

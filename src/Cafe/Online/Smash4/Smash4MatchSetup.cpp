@@ -862,6 +862,18 @@ namespace Smash4Online::Detail
 			WriteU8(mpBase + 0x1D6u, 0xFFu);
 			for (uint32_t i = 0u; i < 50u; ++i)
 				WriteBE32(mpBase + 0x1D8u + i * 4u, 0x3F800000u);
+			if (IsGuestWritable(mpBase, kMatchPlayerSetupStride))
+			{
+				uint8_t* mpPtrEq = memory_getPointerFromVirtualOffset(mpBase);
+				Rollback::EnsureWritable(mpPtrEq + 0x2C6u, 6u);
+				CanonicalizePostBuildMatchPlayerEquipmentStats(mpPtrEq, kMatchPlayerSetupStride);
+			}
+			else
+			{
+				WriteBE16(mpBase + 0x2C6u, 0u);
+				WriteBE16(mpBase + 0x2C8u, 0u);
+				WriteBE16(mpBase + 0x2CAu, 0u);
+			}
 
 #if defined(ENABLE_4GLORY_PLUGIN)
 			// Inject synchronized Mii Fighter FFLStoreData + outfit/hat/favColor into MatchPlayerSetup[slot]
@@ -1895,14 +1907,15 @@ namespace Smash4Online::Detail
 					if (s.customSpecialsEnabled)
 					{
 						const uint32_t spVa = kVaCssSelectionBlock + cssSlot * kCssSlotStride + 0x18u + 0x0Cu;
-						if (memory_isAddressRangeAccessible(spVa, 4u))
+						std::array<uint8_t, 4> rawSp{};
+						const bool hasLiveSp = memory_isAddressRangeAccessible(spVa, 4u);
+						if (hasLiveSp)
 						{
 							for (size_t i = 0u; i < 4u; ++i)
-							{
-								const uint8_t sp = ReadU8(spVa + static_cast<uint32_t>(i));
-								dst.customSpecials[i] = (sp <= 2u) ? sp : 0u;
-							}
+								rawSp[i] = ReadU8(spVa + static_cast<uint32_t>(i));
 						}
+						dst.customSpecials = ResolveS4cpLockedNonMiiCustomSpecials(
+							true, dst.fighterId, hasLiveSp, rawSp);
 					}
 				}
 			}
