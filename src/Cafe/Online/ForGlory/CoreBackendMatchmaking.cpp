@@ -2713,7 +2713,7 @@ namespace ForGloryOnline::CoreBackend
 				}
 
 				// Drain inbound S4RR / S4RX (kRoomRulesetSync) from Host onto Guest clients so Team Battle & rule edits sync live.
-				if (!isDirectRoom && !isRoomHost && !g_stage.active && g_transport.IsConnected())
+				if (g_room.inRoom && !isDirectRoom && !isRoomHost && !g_stage.active && g_transport.IsConnected())
 				{
 					std::vector<smash4_online::ReceivedSetupAction> rxActions;
 					if (g_transport.DrainSetupActionsLocked(rxActions) > 0u)

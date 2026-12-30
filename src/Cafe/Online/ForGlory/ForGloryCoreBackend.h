@@ -337,6 +337,8 @@ namespace ForGloryOnline::CoreBackend
 	// ---- Zero-in-match-cost 1-shot post-match telemetry (POST /v1/matches/telemetry) ----
 	using ForGloryOnline::kDefaultClientVersion;
 	inline constexpr size_t kMatchTelemetryMaxJsonBytes = 8192u;
+	inline constexpr size_t kMatchTelemetryMaxFighters = 8u;
+	inline constexpr uint16_t kMatchTelemetryMaxFighterId = 254u;
 
 	struct MatchTelemetryPayload
 	{
@@ -376,6 +378,7 @@ namespace ForGloryOnline::CoreBackend
 		std::optional<uint16_t> stageId;
 		std::optional<uint8_t> stageForm;
 		std::optional<uint32_t> digestMismatchMask;
+		std::vector<uint16_t> fighterIds;
 
 		// Optional CPU-vs-Wall-vs-Shader-In-Match performance and anonymized hardware context
 		std::optional<uint32_t> simP50Us;
@@ -615,6 +618,11 @@ namespace ForGloryOnline::CoreBackend
 	bool TriggerUpdateAndRequestClose(std::string_view requiredVersion);
 	void RegisterCleanCloseCallback(std::function<void()> cb);
 	void RegisterGcAdapterPollStatsProvider(std::function<GcAdapterPollStatsSnapshot()> cb);
+
+	// Atomic temp-file + OS replace write (MoveFileExW on Windows, rename on POSIX).
+	// Never removes the destination prior to rename so concurrent readers never observe
+	// missing or half-written JSON (e.g. game-status.json).
+	bool AtomicWriteFileBytes(const std::filesystem::path& finalPath, std::string_view content);
 
 	// Headless test helpers for /v1/status + mm ProtocolError update/maintenance coverage.
 	bool ApplyServerStatusJsonForTest(std::string_view json);

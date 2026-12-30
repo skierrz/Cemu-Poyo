@@ -698,6 +698,7 @@ namespace Smash4Online::Detail
 		bool matchEndedNormally = false;
 		uint16_t stageIdNow = 0u;
 		uint8_t stageFormNow = 0u;
+		std::vector<uint16_t> fighterIdsNow;
 		bool hasDesyncFrame = false;
 		uint32_t desyncFrameNow = 0u;
 		bool hasDigestMask = false;
@@ -716,10 +717,19 @@ namespace Smash4Online::Detail
 			stageIdNow = g_activeSetup.stageId;
 			stageFormNow = (g_activeSetup.stageForm != 0u) ? 1u : 0u;
 			int cnt = 0;
+			fighterIdsNow.reserve(8u);
 			for (const auto& ps : g_activeSetup.players)
 			{
 				if (ps.active)
+				{
 					++cnt;
+					if (ps.fighterId != 0xFFu &&
+					    ps.fighterId <= ForGloryOnline::CoreBackend::kMatchTelemetryMaxFighterId &&
+					    fighterIdsNow.size() < ForGloryOnline::CoreBackend::kMatchTelemetryMaxFighters)
+					{
+						fighterIdsNow.push_back(static_cast<uint16_t>(ps.fighterId));
+					}
+				}
 			}
 			activePlayers = std::max(2, cnt);
 			int32_t postKoDesyncCheckFrame = static_cast<int32_t>(std::min<uint64_t>(netHud.simFrame, 10000000u));
@@ -897,6 +907,8 @@ namespace Smash4Online::Detail
 			p.stageId = stageIdNow;
 			p.stageForm = stageFormNow;
 		}
+		if (!fighterIdsNow.empty())
+			p.fighterIds = std::move(fighterIdsNow);
 		if (desyncDetected)
 		{
 			WriteDesyncReportSidecarForActiveMatch(/*isEnrichmentUpdate=*/true);
@@ -2539,7 +2551,8 @@ namespace Smash4Online
 			{
 				auto sc = Smash4Spectate::GetChatSnapshot();
 				out.chatActive = sc.active;
-				out.chatIsSpectate = true;
+				out.chatIsSpectate = ResolveOnlineChatIsSpectate(
+					/*spectateClientEnabled=*/true, sp.uploading, sp.watching);
 				out.chatIsRoom = false;
 				out.matchEnding = sc.over;
 				out.spectateViewerCount = sc.viewers;
@@ -2612,7 +2625,8 @@ namespace Smash4Online
 					out.chatGroupNumber = cv.groupNumber;
 					out.chatLastMessageMs = cv.lastMessageMs;
 					out.chatIsRoom = cv.isRoom || out.inRoomMode;
-					out.chatIsSpectate = !out.spectateLine.empty();
+					out.chatIsSpectate = ResolveOnlineChatIsSpectate(
+						/*spectateClientEnabled=*/false, sp.uploading, sp.watching);
 					out.chatCode = std::move(cv.code);
 					out.chatMembers = std::move(cv.members);
 				}

@@ -4132,6 +4132,37 @@ namespace Smash4Online
 		return inRoom || hasActiveHandover || inMatchNet || inMatchWithPlayers;
 	}
 
+	// Spectator Chat mode applies ONLY to standalone Live Spectate playback clients
+	// (`Smash4Spectate::IsEnabled()`). Active players streaming/uploading their own match
+	// (`spectateUploading == true`) or non-spectate clients MUST NEVER switch into
+	// Spectator Chat mode (#396).
+	inline constexpr bool ResolveOnlineChatIsSpectate(
+		bool spectateClientEnabled, bool spectateUploading, bool spectateWatching) noexcept
+	{
+		(void)spectateUploading;
+		(void)spectateWatching;
+		return spectateClientEnabled;
+	}
+
+	// Room-only pre-match peer packets (`S4RM`, `S4IM`) may ONLY be accepted while in an
+	// active Room session (`inRoomMode == true`), by a non-host guest (`localSlot != 0`),
+	// from Room Host slot 0 (`senderSlot == 0`). Non-room peers (Ranked/Unranked/2v2/Direct)
+	// must NEVER be allowed to inject room rules, stage pools, or item masks.
+	inline constexpr bool ShouldAcceptInboundRoomPreMatchPacket(
+		bool inRoomMode, uint8_t localSlot, uint8_t senderSlot) noexcept
+	{
+		return inRoomMode && localSlot != 0u && senderSlot == 0u;
+	}
+
+	// S4MS room-rules expectation bit (reserved[1] & 0x08) is strictly Room-only;
+	// non-room peers must never arm `expectRoomRules`.
+	inline constexpr bool ShouldExpectHostRoomRulesFromS4ms(
+		bool inRoomMode, uint8_t localSlot, uint8_t senderSlot, uint8_t reservedFlags) noexcept
+	{
+		return ShouldAcceptInboundRoomPreMatchPacket(inRoomMode, localSlot, senderSlot) &&
+		       ((reservedFlags & 0x08u) != 0u);
+	}
+
 	// Minimum simulation frame (>120f) and single-retry cap for mid-match desync recovery.
 	// Deterministic early / Frame-0 / zero-rollback desyncs never auto-replay; Free-Play Rooms
 	// (bestOf == 0) always return cleanly to Room CSS even if stageSetupActive is still true.

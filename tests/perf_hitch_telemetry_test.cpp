@@ -4,14 +4,29 @@
 
 #include <picojson.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace
 {
@@ -496,6 +511,7 @@ namespace
 		p.ramGb = 64;
 		p.perfMode = "1080P";
 		p.core2Enabled = false;
+		p.fighterIds = { 13u, 39u };
 
 		const std::string json = BuildMatchTelemetryJson(p);
 		CHECK(!json.empty() && json.size() < kMatchTelemetryMaxJsonBytes);
@@ -520,6 +536,34 @@ namespace
 		CHECK(o.at("ram_gb").get<double>() == 64.0);
 		CHECK(o.at("perf_mode").get<std::string>() == "1080p");
 		CHECK(o.at("core2_enabled").get<bool>() == false);
+		CHECK(o.at("fighter_ids").is<picojson::array>());
+		{
+			const auto& fids = o.at("fighter_ids").get<picojson::array>();
+			CHECK(fids.size() == 2u);
+			CHECK(fids[0].get<double>() == 13.0);
+			CHECK(fids[1].get<double>() == 39.0);
+		}
+
+		// 3b. fighter_ids hostile filtering (0xFF / >254 dropped, >8 capped, empty -> null)
+		{
+			MatchTelemetryPayload fHostile = p;
+			fHostile.fighterIds = { 0u, 255u, 14u, 999u, 3u, 52u, 1u, 2u, 4u, 5u, 6u, 7u };
+			picojson::value fv;
+			CHECK(picojson::parse(fv, BuildMatchTelemetryJson(fHostile)).empty() && fv.is<picojson::object>());
+			const auto& fids = fv.get<picojson::object>().at("fighter_ids").get<picojson::array>();
+			CHECK(fids.size() == 8u);
+			CHECK(fids[0].get<double>() == 0.0);
+			CHECK(fids[1].get<double>() == 14.0);
+			CHECK(fids[2].get<double>() == 3.0);
+			CHECK(fids[3].get<double>() == 52.0);
+			CHECK(fids[7].get<double>() == 5.0);
+
+			MatchTelemetryPayload fEmpty = p;
+			fEmpty.fighterIds = { 255u, 500u };
+			picojson::value ev2;
+			CHECK(picojson::parse(ev2, BuildMatchTelemetryJson(fEmpty)).empty() && ev2.is<picojson::object>());
+			CHECK(ev2.get<picojson::object>().at("fighter_ids").is<picojson::null>());
+		}
 
 		// 4. Hostile float (NaN/Inf/negative) & in-match > total clamping in C++ serializer
 		MatchTelemetryPayload hostile = p;
@@ -554,6 +598,141 @@ namespace
 		CHECK(eo.at("cpu_model").get<std::string>() == "AMD \"Zen 5\" \\ Ryzen 9");
 		CHECK(eo.at("gpu_name").get<std::string>() == "NVIDIA \\ \"RTX\" 5080");
 	}
+
+	void TestAtomicGameStatusFileWrite()
+	{
+		using namespace ForGloryOnline::CoreBackend;
+		const std::filesystem::path tmpDir =
+			std::filesystem::temp_directory_path() / "forglory_atomic_status_test";
+		std::error_code ec;
+		std::filesystem::remove_all(tmpDir, ec);
+		std::filesystem::create_directories(tmpDir, ec);
+		const std::filesystem::path statusPath = tmpDir / "game-status.json";
+
+		// Initial atomic write must succeed and produce valid JSON.
+		CHECK(AtomicWriteFileBytes(statusPath, R"({"state":"idle","seq":0})"));
+
+		// Concurrent reader stress: while writer performs 200 atomic replacements,
+		// reader (using Node.js/libuv FILE_SHARE_READ|WRITE|DELETE semantics on Windows)
+		// must NEVER see missing/empty/corrupt/partial JSON!
+		std::atomic<bool> done{ false };
+		std::atomic<uint64_t> readsOk{ 0u };
+		std::atomic<uint64_t> readsCorrupt{ 0u };
+		std::atomic<uint64_t> readsMissing{ 0u };
+		std::thread reader([&]() {
+			while (!done.load(std::memory_order_acquire))
+			{
+				std::string raw;
+				bool opened = false;
+#if defined(_WIN32)
+				HANDLE h = ::CreateFileW(
+					statusPath.c_str(),
+					GENERIC_READ,
+					FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+					nullptr,
+					OPEN_EXISTING,
+					FILE_ATTRIBUTE_NORMAL,
+					nullptr);
+				if (h != INVALID_HANDLE_VALUE)
+				{
+					opened = true;
+					char buf[4096];
+					DWORD nRead = 0;
+					while (::ReadFile(h, buf, sizeof(buf), &nRead, nullptr) && nRead > 0)
+						raw.append(buf, nRead);
+					::CloseHandle(h);
+				}
+				else
+				{
+					const DWORD err = ::GetLastError();
+					if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
+						readsMissing.fetch_add(1u, std::memory_order_relaxed);
+					continue;
+				}
+#else
+				std::ifstream in(statusPath, std::ios::in | std::ios::binary);
+				if (!in.is_open())
+				{
+					std::error_code exEc;
+					if (!std::filesystem::exists(statusPath, exEc))
+						readsMissing.fetch_add(1u, std::memory_order_relaxed);
+					continue;
+				}
+				opened = true;
+				std::ostringstream ss;
+				ss << in.rdbuf();
+				raw = ss.str();
+#endif
+				if (!opened)
+					continue;
+				picojson::value v;
+				if (raw.empty() || !picojson::parse(v, raw).empty() || !v.is<picojson::object>())
+				{
+					readsCorrupt.fetch_add(1u, std::memory_order_relaxed);
+				}
+				else
+				{
+					readsOk.fetch_add(1u, std::memory_order_relaxed);
+				}
+			}
+		});
+
+		for (int i = 1; i <= 200; ++i)
+		{
+			const std::string body = "{\"state\":\"" + std::string((i & 1) ? "busy" : "idle") +
+			                         "\",\"seq\":" + std::to_string(i) + ",\"pad\":\"" +
+			                         std::string(static_cast<size_t>((i % 32) * 16 + 16), 'x') + "\"}";
+			CHECK(AtomicWriteFileBytes(statusPath, body));
+		}
+		done.store(true, std::memory_order_release);
+		reader.join();
+
+		CHECK(readsMissing.load() == 0u);
+		CHECK(readsCorrupt.load() == 0u);
+		CHECK(readsOk.load() > 0u);
+
+#if defined(_WIN32)
+		// Non-deletable lock failure MUST leave existing game-status.json completely intact
+		// (NEVER delete destination before rename) and clean up temp file.
+		{
+			HANDLE lockH = ::CreateFileW(
+				statusPath.c_str(),
+				GENERIC_READ,
+				FILE_SHARE_READ,
+				nullptr,
+				OPEN_EXISTING,
+				FILE_ATTRIBUTE_NORMAL,
+				nullptr);
+			CHECK(lockH != INVALID_HANDLE_VALUE);
+			if (lockH != INVALID_HANDLE_VALUE)
+			{
+				CHECK(!AtomicWriteFileBytes(statusPath, R"({"state":"corrupted_if_replaced"})"));
+				::CloseHandle(lockH);
+			}
+		}
+#endif
+
+		// Final contents must match last write and zero temp files should remain.
+		{
+			std::ifstream in(statusPath, std::ios::in | std::ios::binary);
+			CHECK(in.is_open());
+			std::ostringstream ss;
+			ss << in.rdbuf();
+			picojson::value v;
+			CHECK(picojson::parse(v, ss.str()).empty() && v.is<picojson::object>());
+			CHECK(v.get<picojson::object>().at("seq").get<double>() == 200.0);
+		}
+		size_t leftoverTmp = 0u;
+		for (const auto& entry : std::filesystem::directory_iterator(tmpDir, ec))
+		{
+			const std::string fn = entry.path().filename().string();
+			if (fn.find(".tmp.") != std::string::npos)
+				++leftoverTmp;
+		}
+		CHECK(leftoverTmp == 0u);
+
+		std::filesystem::remove_all(tmpDir, ec);
+	}
 } // namespace
 
 int main()
@@ -565,6 +744,7 @@ int main()
 	TestFreezeOnResultEntryBlocksResultsLeak();
 	TestSpeculativeKoRollbackRewindKeepsCombatTelemetryArmed();
 	TestHardwareSanitizationPerfModeAndJsonPayload();
+	TestAtomicGameStatusFileWrite();
 
 	if (g_failures > 0)
 	{

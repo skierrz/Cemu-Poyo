@@ -3742,6 +3742,22 @@ namespace ForGloryOnline::CoreBackend
 			o["digest_mismatch_mask"] = picojson::value(static_cast<double>(std::min<uint32_t>(*payload.digestMismatchMask, 0xFFFFu)));
 		else
 			o["digest_mismatch_mask"] = picojson::value();
+		{
+			picojson::array fightersArr;
+			fightersArr.reserve(std::min<size_t>(payload.fighterIds.size(), kMatchTelemetryMaxFighters));
+			for (uint16_t fid : payload.fighterIds)
+			{
+				if (fid > kMatchTelemetryMaxFighterId)
+					continue;
+				fightersArr.emplace_back(static_cast<double>(fid));
+				if (fightersArr.size() >= kMatchTelemetryMaxFighters)
+					break;
+			}
+			if (!fightersArr.empty())
+				o["fighter_ids"] = picojson::value(std::move(fightersArr));
+			else
+				o["fighter_ids"] = picojson::value();
+		}
 
 		// Optional CPU-vs-Wall-vs-Shader-In-Match performance and anonymized hardware context
 		auto putOptU32 = [&](const char* key, const std::optional<uint32_t>& val, uint32_t maxVal) {

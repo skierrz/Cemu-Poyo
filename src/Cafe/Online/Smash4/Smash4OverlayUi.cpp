@@ -1127,7 +1127,7 @@ namespace
 		s_fi.onStageSelect = Smash4Online::ResolveChatAnchorOnStageSelect(
 			rankedSssActive, rankedSssSceneReady, s4.sssSceneLive, s4.cssSceneVisible, s4.state);
 		s_fi.isRoom = s4.chatIsRoom;
-		s_fi.isSpectate = s4.chatIsSpectate;
+		s_fi.isSpectate = s4.chatIsSpectate && Smash4Spectate::IsEnabled();
 		s_fi.spectateViewerCount = s4.spectateViewerCount;
 		s_fi.spectateChatOver = s4.spectateChatOver;
 		s_fi.spectatorsListMore = s4.spectateViewersMore;

@@ -2592,6 +2592,47 @@ namespace
 
 		std::printf("[OK] TestV0323MiiHudBustPostState6AFrame0Sync\n");
 	}
+
+	// =========================================================================
+	// Test 16 [0.3.30]: Bug #396 Spectator Chat active-player isolation &
+	// S4RM / S4IM / S4MS non-room security guards.
+	// =========================================================================
+	void TestV0330SpectatorChatAndNonRoomS4rmGuards()
+	{
+		using namespace Smash4Online;
+
+		// 1. Bug #396: Active player streaming/uploading their own match MUST NEVER enter
+		//    Spectator Chat mode (only standalone Live Spectate clients do).
+		SEV0_CHECK(!ResolveOnlineChatIsSpectate(/*spectateClientEnabled=*/false, /*uploading=*/true, /*watching=*/false));
+		SEV0_CHECK(!ResolveOnlineChatIsSpectate(/*spectateClientEnabled=*/false, /*uploading=*/false, /*watching=*/false));
+		SEV0_CHECK(!ResolveOnlineChatIsSpectate(/*spectateClientEnabled=*/false, /*uploading=*/false, /*watching=*/true));
+		SEV0_CHECK(!ResolveOnlineChatIsSpectate(/*spectateClientEnabled=*/false, /*uploading=*/true, /*watching=*/true));
+		SEV0_CHECK(ResolveOnlineChatIsSpectate(/*spectateClientEnabled=*/true, /*uploading=*/false, /*watching=*/true));
+		SEV0_CHECK(ResolveOnlineChatIsSpectate(/*spectateClientEnabled=*/true, /*uploading=*/false, /*watching=*/false));
+		REACHED("v0330_396_active_player_never_spectator_chat");
+
+		// 2. Non-room peers (Ranked/Unranked/2v2/Direct) MUST NEVER inject S4RM / S4IM
+		//    or arm expectRoomRules via S4MS flag 0x08!
+		for (uint8_t localSlot = 0u; localSlot < 8u; ++localSlot)
+		{
+			for (uint8_t senderSlot = 0u; senderSlot < 8u; ++senderSlot)
+			{
+				// Non-room mode: always rejected!
+				SEV0_CHECK(!ShouldAcceptInboundRoomPreMatchPacket(false, localSlot, senderSlot));
+				SEV0_CHECK(!ShouldExpectHostRoomRulesFromS4ms(false, localSlot, senderSlot, 0xFFu));
+
+				// Room mode: ONLY non-host guest (localSlot != 0) accepts Host (senderSlot == 0).
+				const bool expectedAccept = (localSlot != 0u && senderSlot == 0u);
+				SEV0_CHECK(ShouldAcceptInboundRoomPreMatchPacket(true, localSlot, senderSlot) == expectedAccept);
+				SEV0_CHECK(ShouldExpectHostRoomRulesFromS4ms(true, localSlot, senderSlot, 0x08u) == expectedAccept);
+				SEV0_CHECK(!ShouldExpectHostRoomRulesFromS4ms(true, localSlot, senderSlot, 0x00u));
+				SEV0_CHECK(!ShouldExpectHostRoomRulesFromS4ms(true, localSlot, senderSlot, 0xF7u));
+			}
+		}
+		REACHED("v0330_s4rm_s4im_non_room_guard_verified");
+
+		std::printf("[OK] TestV0330SpectatorChatAndNonRoomS4rmGuards\n");
+	}
 }
 
 int main()
@@ -2611,6 +2652,7 @@ int main()
 	TestV0319Frame0ReadyBarrierAndStaleLoadPingFilter();
 	TestV0319Frame0CancelModulePaddingAnd4PSubFieldAttribution();
 	TestV0323MiiHudBustPostState6AFrame0Sync();
+	TestV0330SpectatorChatAndNonRoomS4rmGuards();
 
 	// Deep-path reachability gate: ensure every critical fix path actually executed!
 	static constexpr const char* kRequiredTags[] = {
@@ -2670,6 +2712,8 @@ int main()
 		"v0323_multi_mii_never_arms_mid_bust",
 		"v0323_mii_motion_canonicalizer_selective",
 		"v0323_mii_hud_bust_reset_and_fallbacks",
+		"v0330_396_active_player_never_spectator_chat",
+		"v0330_s4rm_s4im_non_room_guard_verified",
 	};
 	for (const char* tag : kRequiredTags)
 	{

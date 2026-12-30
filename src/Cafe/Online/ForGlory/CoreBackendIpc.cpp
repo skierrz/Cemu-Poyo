@@ -4,6 +4,7 @@
 #include <picojson.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +12,13 @@
 #include <sstream>
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include <process.h>
 #else
 #include <unistd.h>
@@ -210,6 +218,8 @@ namespace ForGloryOnline::CoreBackend
 				if (queueStr && queueStr[0])
 					root["queue"] = picojson::value(std::string(queueStr));
 			}
+			if (isDirectActive && !g_activeDirectCode.empty())
+				root["directCode"] = picojson::value(g_activeDirectCode);
 
 			if (g_room.set.active)
 			{
@@ -309,33 +319,9 @@ namespace ForGloryOnline::CoreBackend
 			g_lastStatusPayloadNoTs = payloadNoTs;
 			root["updatedAt"] = picojson::value(FormatUtcIso8601Now());
 
-			std::error_code ec;
-			std::filesystem::create_directories(g_onlineDir, ec);
 			const std::filesystem::path finalPath = g_onlineDir / "game-status.json";
-			const std::filesystem::path tmpPath = g_onlineDir / ("game-status.json.tmp." + std::to_string(pid));
-			{
-				std::ofstream out(tmpPath, std::ios::out | std::ios::binary | std::ios::trunc);
-				if (!out.is_open())
-					return;
-				const std::string serialized = picojson::value(root).serialize();
-				out.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
-				out.flush();
-				if (!out.good())
-				{
-					out.close();
-					std::filesystem::remove(tmpPath, ec);
-					return;
-				}
-			}
-			std::filesystem::rename(tmpPath, finalPath, ec);
-			if (ec)
-			{
-				std::filesystem::remove(finalPath, ec);
-				ec.clear();
-				std::filesystem::rename(tmpPath, finalPath, ec);
-				if (ec)
-					std::filesystem::remove(tmpPath, ec);
-			}
+			const std::string serialized = picojson::value(root).serialize();
+			(void)AtomicWriteFileBytes(finalPath, serialized);
 		}
 
 		void PollInputDelayIpcLocked(bool force)
@@ -920,6 +906,105 @@ namespace ForGloryOnline::CoreBackend
 			return;
 		Detail::PollJoinRoomIpcLocked(true);
 		Detail::FlushAndPumpMmLocked();
+	}
+
+	bool AtomicWriteFileBytes(const std::filesystem::path& finalPath, std::string_view content)
+	{
+		if (finalPath.empty())
+			return false;
+
+		std::error_code ec;
+		const std::filesystem::path parentDir = finalPath.parent_path();
+		if (!parentDir.empty())
+			std::filesystem::create_directories(parentDir, ec);
+
+		static std::atomic<uint64_t> s_atomicWriteSeq{ 0u };
+		const uint64_t seq = s_atomicWriteSeq.fetch_add(1u, std::memory_order_relaxed) + 1u;
+#if defined(_WIN32)
+		const int pid = _getpid();
+#else
+		const int pid = static_cast<int>(getpid());
+#endif
+		std::filesystem::path tmpPath = finalPath;
+		tmpPath += ".tmp." + std::to_string(pid) + "." + std::to_string(seq);
+
+		{
+			std::ofstream out(tmpPath, std::ios::out | std::ios::binary | std::ios::trunc);
+			if (!out.is_open())
+				return false;
+			if (!content.empty())
+				out.write(content.data(), static_cast<std::streamsize>(content.size()));
+			out.flush();
+			if (!out.good())
+			{
+				out.close();
+				std::error_code rmEc;
+				std::filesystem::remove(tmpPath, rmEc);
+				return false;
+			}
+			out.close();
+			if (out.fail())
+			{
+				std::error_code rmEc;
+				std::filesystem::remove(tmpPath, rmEc);
+				return false;
+			}
+		}
+
+#if defined(_WIN32)
+		const std::wstring wTmp = tmpPath.wstring();
+		const std::wstring wFinal = finalPath.wstring();
+		// Prefer Windows 10 1709+ NTFS POSIX atomic rename (FileRenameInfoEx +
+		// FILE_RENAME_FLAG_POSIX_SEMANTICS) so replacement succeeds immediately even
+		// while Electron/libuv holds an open FILE_SHARE_DELETE read handle.
+		// Fall back cleanly to MoveFileExW(MOVEFILE_REPLACE_EXISTING) on non-NTFS volumes.
+		bool replaced = false;
+		{
+			HANDLE hTmp = ::CreateFileW(
+				wTmp.c_str(),
+				DELETE | SYNCHRONIZE,
+				FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+				nullptr,
+				OPEN_EXISTING,
+				FILE_ATTRIBUTE_NORMAL,
+				nullptr);
+			if (hTmp != INVALID_HANDLE_VALUE)
+			{
+				const size_t nameBytes = wFinal.size() * sizeof(wchar_t);
+				const size_t infoBytes = sizeof(FILE_RENAME_INFO) + nameBytes;
+				std::vector<uint8_t> buf(infoBytes, 0u);
+				auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buf.data());
+				info->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+				info->RootDirectory = nullptr;
+				info->FileNameLength = static_cast<DWORD>(nameBytes);
+				std::memcpy(info->FileName, wFinal.c_str(), nameBytes);
+				if (::SetFileInformationByHandle(
+				        hTmp,
+				        FileRenameInfoEx,
+				        info,
+				        static_cast<DWORD>(infoBytes)) != 0)
+				{
+					replaced = true;
+				}
+				::CloseHandle(hTmp);
+			}
+		}
+		if (!replaced)
+		{
+			replaced = (::MoveFileExW(wTmp.c_str(), wFinal.c_str(), MOVEFILE_REPLACE_EXISTING) != 0);
+		}
+		if (replaced)
+			return true;
+		std::error_code rmEc;
+		std::filesystem::remove(tmpPath, rmEc);
+		return false;
+#else
+		if (::rename(tmpPath.c_str(), finalPath.c_str()) == 0)
+			return true;
+		std::error_code rmEc;
+		std::filesystem::remove(tmpPath, rmEc);
+		return false;
+#endif
 	}
 
 	void WriteGameStatusNow()

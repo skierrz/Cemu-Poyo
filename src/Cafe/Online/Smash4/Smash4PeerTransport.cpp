@@ -3644,10 +3644,10 @@ namespace Smash4Online::Detail
 					{
 						expectMii[rx.slot] = true;
 					}
-					if (rx.slot == 0u && localPkt.slot != 0u && (rx.reserved[1] & 0x08u) != 0u)
+					if (ShouldExpectHostRoomRulesFromS4ms(inRoomMode, localPkt.slot, rx.slot, rx.reserved[1]))
 						expectRoomRules = true;
-					peerNeedRoomCharPick[rx.slot] = (rx.reserved[1] & 0x20u) != 0u;
-					peerRoomCharPickCapable[rx.slot] = (rx.reserved[1] & 0x40u) != 0u;
+					peerNeedRoomCharPick[rx.slot] = inRoomMode && ((rx.reserved[1] & 0x20u) != 0u);
+					peerRoomCharPickCapable[rx.slot] = inRoomMode && ((rx.reserved[1] & 0x40u) != 0u);
 					if (rx.hasKeyConfig)
 					{
 						dst.hasKeyConfig = true;
@@ -3692,7 +3692,8 @@ namespace Smash4Online::Detail
 #endif
 			else if (n >= static_cast<int>(sizeof(PreMatchRoomRulesPacket)) &&
 			         n <= 256 &&
-			         std::memcmp(rxRaw, "S4RM", 4) == 0 && rxRaw[4] == 1 && rxRaw[5] == 0u && localPkt.slot != 0u)
+			         std::memcmp(rxRaw, "S4RM", 4) == 0 && rxRaw[4] == 1 &&
+			         ShouldAcceptInboundRoomPreMatchPacket(inRoomMode, localPkt.slot, rxRaw[5]))
 			{
 				PreMatchRoomRulesPacket rrx{};
 				bool s4rmValid = false;
@@ -3907,7 +3908,8 @@ namespace Smash4Online::Detail
 				}
 			}
 			else if (n == static_cast<int>(sizeof(PreMatchItemMaskPacket)) &&
-			         std::memcmp(rxRaw, "S4IM", 4) == 0 && rxRaw[4] == 1 && rxRaw[5] == 0u && localPkt.slot != 0u)
+			         std::memcmp(rxRaw, "S4IM", 4) == 0 && rxRaw[4] == 1 &&
+			         ShouldAcceptInboundRoomPreMatchPacket(inRoomMode, localPkt.slot, rxRaw[5]))
 			{
 				const uint32_t rxCrc =
 					(static_cast<uint32_t>(rxRaw[20]) << 24u) |
