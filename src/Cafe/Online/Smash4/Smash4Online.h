@@ -4656,6 +4656,27 @@ namespace Smash4Online
 		return (roomLocalSlot >= 0 && roomLocalSlot < 4) ? roomLocalSlot : -1;
 	}
 
+	// Checks whether the local room member is sitting out or watching across ALL room slots
+	// (0..7, including 5P-8P overflow sit-out slots 4..7 that have no visual 0..3 CSS cursor).
+	inline bool IsLocalRoomMemberSittingOutOrWatching(
+		bool inRoom,
+		int roomLocalSlot,
+		const std::vector<BrawlOnlineCore::RoomSlotInfo>& slots) noexcept
+	{
+		if (!inRoom || roomLocalSlot < 0 || roomLocalSlot >= static_cast<int>(slots.size()))
+			return false;
+		const auto& sl = slots[static_cast<size_t>(roomLocalSlot)];
+		return sl.sittingOut || sl.watching;
+	}
+
+	// Suppresses active-fighter match-end / lobby-return teardown hooks (HookMeleeOnExitResult,
+	// HookState5ReturnToCss, Smash4Session doReturn, HookPushCss returningToCssNow) whenever
+	// the client is watching a match in in-process RoomWatch mode.
+	inline constexpr bool ShouldSuppressActiveFighterMatchTeardown(bool roomWatchActive) noexcept
+	{
+		return roomWatchActive;
+	}
+
 	// Reconcile local CSS ready/lock latches against authoritative room slot flags.
 	// Whenever the local player is sitting out or watching (whether via local toggle,
 	// Host Force-Sit-Out, or RoomWatch), both g_roomLocalReady and g_onlineCssLock MUST

@@ -5602,6 +5602,193 @@ namespace
 			// Still held after firing does NOT double-fire.
 			CHECK(!Smash4SpectateOverlay::DetectRoomWatchHoldBExit(tr, true, true, false, false, true, 6500ull));
 		}
+
+		// 7. Regression tests for RoomWatch wait-loop room-state pumping (Defect #1), active-fighter
+		//    teardown suppression (Defect #2), 5P-8P overflow sit-out slot Y shortcut (Defect #3),
+		//    and strict per-game SSE routing / chunk_seq dedup / overflow cut (Defect #4).
+		{
+			// 7a. Defect #3: Overflow sit-out room slots 4..7 have ResolveLocalCssCursorIdx == -1,
+			//     yet IsLocalRoomMemberSittingOutOrWatching MUST return true for slots 4..7!
+			std::vector<BrawlOnlineCore::RoomSlotInfo> slots8(8u);
+			for (size_t i = 0u; i < 8u; ++i)
+			{
+				slots8[i].occupied = true;
+				slots8[i].sittingOut = (i >= 4u);
+			}
+			for (int s = 4; s < 8; ++s)
+			{
+				CHECK(Smash4Online::ResolveLocalCssCursorIdx(true, s) == -1);
+				CHECK(Smash4Online::IsLocalRoomMemberSittingOutOrWatching(true, s, slots8));
+			}
+			CHECK(!Smash4Online::IsLocalRoomMemberSittingOutOrWatching(true, 0, slots8));
+			CHECK(!Smash4Online::IsLocalRoomMemberSittingOutOrWatching(false, 4, slots8));
+			CHECK(!Smash4Online::IsLocalRoomMemberSittingOutOrWatching(true, 8, slots8));
+
+			// 7b. Defect #2: Active-fighter teardown suppression & OnRoomWatchGuestMatchExit.
+			CHECK(Smash4Online::ShouldSuppressActiveFighterMatchTeardown(true));
+			CHECK(!Smash4Online::ShouldSuppressActiveFighterMatchTeardown(false));
+
+			auto makeSimpleGame = [](uint32_t gnum, uint16_t stageId, int numFrames,
+			                         std::vector<uint8_t>& outHdr,
+			                         std::vector<uint8_t>& outFrames,
+			                         std::vector<uint8_t>& outEnd) {
+				auto s4ms = MakeDoublesSetup(0xB3000000ull + gnum, gnum);
+				s4ms.stage_id = stageId;
+				s4ms.ruleset_bits = smash4_online::kRuleSkipResults;
+				s4ms.active_player_mask = 0x03u;
+				s4ms.players.resize(2u);
+				s4ms.players[0].fighter_id = 4u;
+				s4ms.players[1].fighter_id = 5u;
+				s4ms.players[0].team_id = 0u;
+				s4ms.players[1].team_id = 1u;
+				std::vector<uint8_t> s4msBytes;
+				CHECK(smash4_online::encode_match_setup_packet(s4ms, s4msBytes));
+				smash4_online::SpectateStreamHeader sh{};
+				sh.match_id = 900u + gnum;
+				sh.game_number = gnum;
+				sh.game_uid = smash4_online::compute_spectate_game_uid(sh.match_id, s4ms.session_seed, gnum, s4msBytes);
+				sh.match_setup_bytes = s4msBytes;
+				sh.meta_json = R"({"mode":"room","game":)" + std::to_string(gnum) + "}";
+				CHECK(smash4_online::encode_spectate_header_chunk(sh, 1u, outHdr));
+
+				smash4_online::SpectateFrameChunk fc{};
+				fc.first_frame = 0;
+				fc.frame_count = static_cast<uint16_t>(numFrames);
+				fc.num_players = 2u;
+				fc.frames.resize(static_cast<size_t>(numFrames));
+				for (int f = 0; f < numFrames; ++f)
+					fc.frames[static_cast<size_t>(f)][0].pad.buttons = 0x0100u;
+				CHECK(smash4_online::encode_spectate_frames_chunk(fc, 2u, true, outFrames));
+
+				smash4_online::ReplayEndSummary end{};
+				end.final_frame = static_cast<uint32_t>(numFrames);
+				end.end_flags = smash4_online::kReplayEndFlagCompleted;
+				CHECK(smash4_online::encode_spectate_end_chunk(end, 3u, 0xABCDEF01u, outEnd));
+			};
+
+			// Case 2A: Guest match exits early while Game 2 is already queued -> does NOT arm RoomWatch exit!
+			CHECK(Smash4Spectate::StartRoomWatchForTest("RW99AB", "s4_rw_exit_g2"));
+			std::vector<uint8_t> g1H, g1F, g1E, g2H, g2F, g2E;
+			makeSimpleGame(1u, 19u, 20, g1H, g1F, g1E);
+			makeSimpleGame(2u, 1u, 20, g2H, g2F, g2E);
+			auto pushSeq = [](smash4_online::SpectateSseEventKind k, uint32_t g, uint32_t seq, bool hasSeq, const std::vector<uint8_t>& b) {
+				smash4_online::SpectateSseEvent ev{};
+				ev.kind = k;
+				ev.game_number = g;
+				ev.has_chunk_seq = hasSeq;
+				ev.chunk_seq = seq;
+				ev.data_bytes = b;
+				Smash4Spectate::OnRoomWatchSseEvent(ev);
+			};
+			pushSeq(smash4_online::SpectateSseEventKind::kGame, 1u, 0u, false, g1H);
+			pushSeq(smash4_online::SpectateSseEventKind::kChunk, 1u, 0u, true, g1F);
+			// Defect #4: Duplicate chunk_seq=0 AND unknown explicit game_number=99 MUST be ignored cleanly!
+			pushSeq(smash4_online::SpectateSseEventKind::kChunk, 1u, 0u, true, g1F);
+			pushSeq(smash4_online::SpectateSseEventKind::kChunk, 99u, 0u, true, std::vector<uint8_t>(64u, 0xFFu));
+			pushSeq(smash4_online::SpectateSseEventKind::kGame, 2u, 0u, false, g2H);
+			pushSeq(smash4_online::SpectateSseEventKind::kChunk, 2u, 0u, true, g2F);
+
+			bool req1 = false;
+			CHECK(Smash4Spectate::PollOnceForTest(true, false, &req1));
+			CHECK(req1);
+			Smash4Spectate::OnMatchSimStarted();
+			Smash4Spectate::OnRoomWatchGuestMatchExit(/*reachedCss=*/false);
+			CHECK(!Smash4Spectate::ConsumePendingRoomWatchExit()); // G2 queued -> stay in RoomWatch!
+			CHECK(!Smash4Spectate::IsActiveMatchPlayback());
+			Smash4Spectate::StopRoomWatch();
+
+			// Case 2B: Guest match drops all the way back to HookPushCss with no next game queued ->
+			//          MUST immediately arm ConsumePendingRoomWatchExit so CSS never deadlocks!
+			CHECK(Smash4Spectate::StartRoomWatchForTest("RW99AB", "s4_rw_exit_css"));
+			pushSeq(smash4_online::SpectateSseEventKind::kGame, 1u, 0u, false, g1H);
+			pushSeq(smash4_online::SpectateSseEventKind::kChunk, 1u, 0u, true, g1F);
+			bool reqCss = false;
+			CHECK(Smash4Spectate::PollOnceForTest(true, false, &reqCss));
+			CHECK(reqCss);
+			Smash4Spectate::OnMatchSimStarted();
+			Smash4Spectate::OnRoomWatchGuestMatchExit(/*reachedCss=*/true);
+			CHECK(!Smash4Spectate::IsActiveMatchPlayback());
+			CHECK(Smash4Spectate::ConsumePendingRoomWatchExit());
+			Smash4Spectate::StopRoomWatch();
+
+			// 7c. Defect #4: Buffer overflow on a game marks target->cut = true fail-closed.
+			CHECK(Smash4Spectate::StartRoomWatchForTest("RW99AB", "s4_rw_overflow"));
+			pushSeq(smash4_online::SpectateSseEventKind::kGame, 1u, 0u, false, g1H);
+			// Oversized chunk (> 8 MiB per-game cap) triggers fail-closed cut = true.
+			pushSeq(smash4_online::SpectateSseEventKind::kChunk, 1u, 0u, true,
+				std::vector<uint8_t>((8u * 1024u * 1024u) + 128u, 0xABu));
+			// Follow-up valid chunk after overflow MUST be dropped (not create a frame hole!).
+			pushSeq(smash4_online::SpectateSseEventKind::kChunk, 1u, 1u, true, g1F);
+			bool reqOv = false;
+			CHECK(Smash4Spectate::PollOnceForTest(true, false, &reqOv));
+			CHECK(reqOv); // Header was valid before overflow chunk cut the buffer.
+			Smash4Spectate::OnMatchSimStarted();
+			// Because buffer is cut with 0 frame chunks, stepping playback sees finished/cut immediately (no hang!).
+			CHECK(Smash4Spectate::PollOnceForTest(true, true));
+			Smash4Spectate::StopRoomWatch();
+
+			// 7d. Defect #1: Mid-buffering hold AND mid-between-games final-frame hold MUST invoke
+			//     RegisterRoomWatchPumpCallback on each 16ms wait slice and exit promptly on kick/lobby!
+			static std::atomic<int> s_pumpTicks{ 0 };
+			static std::atomic<int> s_pumpMode{ 0 }; // 1 = kick on tick 2, 2 = lobby return on tick 2
+			Smash4Spectate::RegisterRoomWatchPumpCallback([]() {
+				const int n = s_pumpTicks.fetch_add(1, std::memory_order_relaxed) + 1;
+				if (n >= 2)
+				{
+					const int mode = s_pumpMode.load(std::memory_order_acquire);
+					if (mode == 1)
+						Smash4Spectate::NotifyRoomWatchRoomState(/*inRoom=*/false, true, true, false, false);
+					else if (mode == 2)
+						Smash4Spectate::NotifyRoomWatchRoomState(/*inRoom=*/true, true, true, false, /*anyPeerInGame=*/false);
+				}
+			});
+
+			// 7d-i: Buffering hold (header + 0 frames, stalled SSE) -> room kick via pump callback breaks out promptly!
+			s_pumpTicks.store(0, std::memory_order_release);
+			s_pumpMode.store(1, std::memory_order_release);
+			CHECK(Smash4Spectate::StartRoomWatchForTest("RW99AB", "s4_rw_pump_buf"));
+			pushSeq(smash4_online::SpectateSseEventKind::kGame, 1u, 0u, false, g1H);
+			bool reqBuf = false;
+			CHECK(Smash4Spectate::PollOnceForTest(true, false, &reqBuf));
+			CHECK(reqBuf);
+			Smash4Spectate::OnMatchSimStarted();
+			const auto t0 = std::chrono::steady_clock::now();
+			CHECK(Smash4Spectate::PollOnceForTest(true, true, nullptr, nullptr, /*allowBufferWait=*/true));
+			const auto dtBufMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now() - t0).count();
+			CHECK(dtBufMs < 1500);
+			CHECK(s_pumpTicks.load(std::memory_order_relaxed) >= 2);
+			CHECK(Smash4Spectate::ConsumePendingRoomWatchExit());
+			Smash4Spectate::StopRoomWatch();
+
+			// 7d-ii: Between-games final-frame hold (G1 ended with S4SE, no G2, no kOver because uploader crashed)
+			//        -> room return-to-lobby via pump callback breaks out promptly!
+			s_pumpTicks.store(0, std::memory_order_release);
+			s_pumpMode.store(2, std::memory_order_release);
+			CHECK(Smash4Spectate::StartRoomWatchForTest("RW99AB", "s4_rw_pump_hold"));
+			pushSeq(smash4_online::SpectateSseEventKind::kGame, 1u, 0u, false, g1H);
+			pushSeq(smash4_online::SpectateSseEventKind::kChunk, 1u, 0u, true, g1F);
+			pushSeq(smash4_online::SpectateSseEventKind::kEnd, 1u, 1u, true, g1E);
+			bool reqHold = false;
+			CHECK(Smash4Spectate::PollOnceForTest(true, false, &reqHold));
+			CHECK(reqHold);
+			Smash4Spectate::OnMatchSimStarted();
+			const auto t1 = std::chrono::steady_clock::now();
+			bool brokeOut = false;
+			for (int i = 0; i < 40 && !brokeOut; ++i)
+			{
+				CHECK(Smash4Spectate::PollOnceForTest(true, true, nullptr, nullptr, /*allowBufferWait=*/true));
+				if (Smash4Spectate::ConsumePendingRoomWatchExit())
+					brokeOut = true;
+			}
+			const auto dtHoldMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now() - t1).count();
+			CHECK(brokeOut);
+			CHECK(dtHoldMs < 2000);
+			CHECK(s_pumpTicks.load(std::memory_order_relaxed) >= 2);
+			Smash4Spectate::StopRoomWatch();
+			Smash4Spectate::RegisterRoomWatchPumpCallback(nullptr);
+		}
 	}
 } // namespace
 

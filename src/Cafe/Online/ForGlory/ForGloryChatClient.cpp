@@ -644,6 +644,7 @@ std::string ChatClient::BuildHelloJson()
 	o["user"] = picojson::value(user);
 	o["appVersion"] = picojson::value(m_appVersion);
 	o["platform"] = picojson::value("win");
+	o["maxGroupMembers"] = picojson::value(static_cast<double>(kMaxMembers));
 	if (!m_identityHex.empty())
 		o["chatKey"] = picojson::value(m_identityHex);
 	return picojson::value(o).serialize();

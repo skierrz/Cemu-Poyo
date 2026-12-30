@@ -2558,7 +2558,11 @@ namespace Smash4Online::Detail
 		if (g_abortingToCss.load(std::memory_order_relaxed))
 			cemuLog_log(LogType::Force, "[Smash4Online] Native LRAS exit: MeleeScene::onExitResult");
 		bool pendingSaltyRunback = false;
-		if (g_state.load(std::memory_order_relaxed) == State::InMatchRollback)
+		if (ShouldSuppressActiveFighterMatchTeardown(Smash4Spectate::IsRoomWatchMode()))
+		{
+			Smash4Spectate::OnRoomWatchGuestMatchExit(/*reachedCss=*/false);
+		}
+		else if (g_state.load(std::memory_order_relaxed) == State::InMatchRollback)
 		{
 			EmitVulkanShaderMatchSummaryOnce();
 			std::lock_guard lk(g_mtx);
@@ -2608,7 +2612,11 @@ namespace Smash4Online::Detail
 		}
 		if (g_abortingToCss.load(std::memory_order_relaxed))
 			cemuLog_log(LogType::Force, "[Smash4Online] Native LRAS exit: MeleeLocalSequenceScene::State5_ReturnToCSS");
-		if (g_state.load(std::memory_order_relaxed) == State::InMatchRollback)
+		if (ShouldSuppressActiveFighterMatchTeardown(Smash4Spectate::IsRoomWatchMode()))
+		{
+			Smash4Spectate::OnRoomWatchGuestMatchExit(/*reachedCss=*/false);
+		}
+		else if (g_state.load(std::memory_order_relaxed) == State::InMatchRollback)
 		{
 			EmitVulkanShaderMatchSummaryOnce();
 			std::lock_guard lk(g_mtx);
@@ -2744,7 +2752,12 @@ namespace Smash4Online::Detail
 		}
 		const bool stopSeFromReplace =
 			g_sceneReplaceFadeState.stopAllSeBanksOnCssPush.exchange(false, std::memory_order_acq_rel);
-		const bool returningToCssNow = (GetMatchLifecyclePhase() == MatchLifecyclePhase::ReturningToCss);
+		const bool roomWatchSuppress =
+			ShouldSuppressActiveFighterMatchTeardown(Smash4Spectate::IsRoomWatchMode());
+		if (roomWatchSuppress)
+			Smash4Spectate::OnRoomWatchGuestMatchExit(/*reachedCss=*/true);
+		const bool returningToCssNow =
+			!roomWatchSuppress && (GetMatchLifecyclePhase() == MatchLifecyclePhase::ReturningToCss);
 		if (isOnlineCss && (returningToCssNow || stopSeFromReplace))
 		{
 			if (ShouldStopAllSeBanksOnMatchExit(true, Rollback::IsResimulating()))

@@ -326,6 +326,9 @@ namespace Smash4Spectate
 		{
 			uint32_t gameNumber = 1u;
 			bool cut = false;
+			bool hasLastChunkSeq = false;
+			uint32_t lastChunkSeq = 0u;
+			bool hasEndChunk = false;
 			std::deque<std::vector<uint8_t>> chunks;
 			size_t bufferedBytes = 0u;
 		};
@@ -424,10 +427,23 @@ namespace Smash4Spectate
 		std::atomic<bool> g_shutdownRequestedAtomic{ false };
 		std::atomic<bool> g_roomWatchExitPendingAtomic{ false };
 		std::atomic<BufferingRepaintCallback> g_bufferingRepaintCb{ nullptr };
+		std::atomic<RoomWatchPumpCallback> g_roomWatchPumpCb{ nullptr };
 
 		bool IsRoomWatchLocked() noexcept
 		{
 			return g_sp.mode == SpectateMode::kInProcessRoomWatch;
+		}
+
+		void PumpRoomWatchStateUnlocked(std::unique_lock<std::mutex>& lk)
+		{
+			if (!IsRoomWatchLocked())
+				return;
+			const auto pumpCb = g_roomWatchPumpCb.load(std::memory_order_acquire);
+			if (!pumpCb)
+				return;
+			lk.unlock();
+			pumpCb();
+			lk.lock();
 		}
 
 		size_t ActiveQueueCountLocked() noexcept
@@ -1130,14 +1146,23 @@ namespace Smash4Spectate
 					g_sp.bufferWaitCv.wait_for(lk, std::chrono::milliseconds(16), []() {
 						return !g_sp.enabled || g_sp.exitRequested || g_sp.rwExitPending || g_sp.closeTriggered ||
 						       g_sp.rwFatalError || g_sp.rwStreamOver ||
-						       (IsRoomWatchLocked() && !g_sp.rwInRoom) ||
+						       (IsRoomWatchLocked() && (!g_sp.rwInRoom || !g_sp.rwAnyPeerInGame)) ||
 						       (IsRoomWatchLocked() && g_sp.activeQueueIndex < g_sp.rwGames.size() &&
 						        !g_sp.rwGames[g_sp.activeQueueIndex].chunks.empty()) ||
 						       g_shutdownRequestedAtomic.load(std::memory_order_acquire);
 					});
+					PumpRoomWatchStateUnlocked(lk);
 					if (!g_sp.enabled || g_sp.exitRequested || g_sp.rwExitPending || g_sp.closeTriggered ||
+					    g_sp.rwFatalError || (IsRoomWatchLocked() && !g_sp.rwInRoom) ||
 					    g_shutdownRequestedAtomic.load(std::memory_order_acquire))
 						break;
+					if (IsRoomWatchLocked() && !g_sp.rwAnyPeerInGame)
+					{
+						if (g_sp.activeQueueIndex < g_sp.rwGames.size())
+							g_sp.rwGames[g_sp.activeQueueIndex].cut = true;
+						EvaluateAndArmRoomWatchExitLocked();
+						break;
+					}
 					if (!IsRoomWatchLocked())
 					{
 						bool dummyD = false;
@@ -1220,9 +1245,16 @@ namespace Smash4Spectate
 						       g_shutdownRequestedAtomic.load(std::memory_order_acquire) ||
 						       g_sp.endCountdown.cancelled != cancelledBeforeWait;
 					});
+					PumpRoomWatchStateUnlocked(lk);
 					if (!g_sp.enabled || g_sp.exitRequested || g_sp.rwExitPending || g_sp.closeTriggered ||
+					    g_sp.rwFatalError ||
+					    (IsRoomWatchLocked() && (!g_sp.rwInRoom || !g_sp.rwAnyPeerInGame)) ||
 					    g_shutdownRequestedAtomic.load(std::memory_order_acquire))
+					{
+						if (IsRoomWatchLocked())
+							EvaluateAndArmRoomWatchExitLocked();
 						break;
+					}
 					if (!IsRoomWatchLocked())
 					{
 						bool dummyD = false;
@@ -2286,6 +2318,11 @@ namespace Smash4Spectate
 		g_bufferingRepaintCb.store(cb, std::memory_order_release);
 	}
 
+	void RegisterRoomWatchPumpCallback(RoomWatchPumpCallback cb) noexcept
+	{
+		g_roomWatchPumpCb.store(cb, std::memory_order_release);
+	}
+
 	void Shutdown()
 	{
 		g_shutdownRequestedAtomic.store(true, std::memory_order_release);
@@ -2596,6 +2633,43 @@ namespace Smash4Spectate
 			g_sp.bufferWaitCv.notify_all();
 	}
 
+	void OnRoomWatchGuestMatchExit(bool reachedCss) noexcept
+	{
+		if (!IsRoomWatchMode())
+			return;
+		bool wake = false;
+		{
+			std::lock_guard lk(g_sp.mtx);
+			if (!IsRoomWatchLocked() || !g_sp.enabled)
+				return;
+			g_sp.matchSimStarted = false;
+			g_activeMatchPlaybackAtomic.store(false, std::memory_order_release);
+			const bool hasNext = (g_sp.activeQueueIndex + 1u) < g_sp.rwGames.size();
+			if (hasNext)
+			{
+				// Next Bo3 game is already queued: let the next OnFrameBoundary advance cleanly.
+				wake = true;
+			}
+			else if (reachedCss || g_sp.rwStreamOver || g_sp.rwFatalError ||
+			         !g_sp.rwInRoom || !g_sp.rwAnyPeerInGame || g_sp.exitRequested)
+			{
+				// Guest exited back to CSS (or stream/room already ended) with no next game queued:
+				// arm clean RoomWatch exit immediately so StopRoomWatch() + RoomSetWatching(false)
+				// run and CSS input can never deadlock with IsRoomWatchMode()==true.
+				g_sp.rwExitPending = true;
+				g_roomWatchExitPendingAtomic.store(true, std::memory_order_release);
+				wake = true;
+			}
+			else
+			{
+				EvaluateAndArmRoomWatchExitLocked();
+				wake = g_sp.rwExitPending;
+			}
+		}
+		if (wake)
+			g_sp.bufferWaitCv.notify_all();
+	}
+
 	void OnRoomWatchSseEvent(const smash4_online::SpectateSseEvent& ev)
 	{
 		if (!IsRoomWatchMode())
@@ -2610,7 +2684,7 @@ namespace Smash4Spectate
 			{
 				const uint32_t gnum = std::max<uint32_t>(1u, ev.game_number);
 				// Deduplicate reconnect replay of an already-queued game header if game_number matches
-				// the currently active or latest queued game.
+				// an existing queued/active game buffer.
 				RoomWatchGameBuffer* target = nullptr;
 				for (auto& gb : g_sp.rwGames)
 				{
@@ -2636,10 +2710,17 @@ namespace Smash4Spectate
 					}
 					RoomWatchGameBuffer nb{};
 					nb.gameNumber = gnum;
-					if (!ev.data_bytes.empty() && ev.data_bytes.size() <= kMaxRoomWatchBufferedBytesPerGame)
+					if (!ev.data_bytes.empty())
 					{
-						nb.bufferedBytes += ev.data_bytes.size();
-						nb.chunks.push_back(ev.data_bytes);
+						if (ev.data_bytes.size() <= kMaxRoomWatchBufferedBytesPerGame)
+						{
+							nb.bufferedBytes += ev.data_bytes.size();
+							nb.chunks.push_back(ev.data_bytes);
+						}
+						else
+						{
+							nb.cut = true;
+						}
 					}
 					g_sp.rwGames.push_back(std::move(nb));
 				}
@@ -2653,6 +2734,8 @@ namespace Smash4Spectate
 				RoomWatchGameBuffer* target = nullptr;
 				if (ev.game_number > 0u)
 				{
+					// Strict per-game routing: NEVER mix chunks from an unqueued/dropped game_number
+					// into a different game's buffer (rwGames.back()).
 					for (auto& gb : g_sp.rwGames)
 					{
 						if (gb.gameNumber == ev.game_number)
@@ -2662,14 +2745,37 @@ namespace Smash4Spectate
 						}
 					}
 				}
-				if (!target && !g_sp.rwGames.empty())
-					target = &g_sp.rwGames.back();
-				if (target && !target->cut &&
-				    (target->bufferedBytes + ev.data_bytes.size()) <= kMaxRoomWatchBufferedBytesPerGame)
+				else if (!g_sp.rwGames.empty())
 				{
-					target->bufferedBytes += ev.data_bytes.size();
-					target->chunks.push_back(ev.data_bytes);
+					target = &g_sp.rwGames.back();
 				}
+				if (!target || target->cut)
+					break;
+				if (ev.kind == smash4_online::SpectateSseEventKind::kChunk && ev.has_chunk_seq)
+				{
+					// Deduplicate SSE reconnect replays so duplicate chunks never corrupt SpectateClient.
+					if (target->hasLastChunkSeq && ev.chunk_seq <= target->lastChunkSeq)
+						break;
+				}
+				if (ev.kind == smash4_online::SpectateSseEventKind::kEnd && target->hasEndChunk)
+					break;
+				if ((target->bufferedBytes + ev.data_bytes.size()) > kMaxRoomWatchBufferedBytesPerGame)
+				{
+					// Fail closed on per-game buffer overflow: mark cut instead of silently creating a frame hole.
+					target->cut = true;
+					break;
+				}
+				if (ev.kind == smash4_online::SpectateSseEventKind::kChunk && ev.has_chunk_seq)
+				{
+					target->hasLastChunkSeq = true;
+					target->lastChunkSeq = ev.chunk_seq;
+				}
+				else if (ev.kind == smash4_online::SpectateSseEventKind::kEnd)
+				{
+					target->hasEndChunk = true;
+				}
+				target->bufferedBytes += ev.data_bytes.size();
+				target->chunks.push_back(ev.data_bytes);
 				break;
 			}
 			case smash4_online::SpectateSseEventKind::kBad:
@@ -3357,7 +3463,7 @@ namespace Smash4Spectate
 		return g_hostAudioMute.IsMuted();
 	}
 
-	bool PollOnceForTest(bool launchReady, bool inMatch, bool* outRequestedLaunch, Smash4Online::MatchSetup* outSetup)
+	bool PollOnceForTest(bool launchReady, bool inMatch, bool* outRequestedLaunch, Smash4Online::MatchSetup* outSetup, bool allowBufferWait)
 	{
 		if (outRequestedLaunch)
 			*outRequestedLaunch = false;
@@ -3441,7 +3547,7 @@ namespace Smash4Spectate
 		if (inMatch && g_sp.matchLaunchedForCurrentFile)
 		{
 			g_sp.matchSimStarted = true;
-			StepPlaybackFrameLocked(lk, /*allowBufferWait=*/false, dummyD, dec);
+			StepPlaybackFrameLocked(lk, allowBufferWait, dummyD, dec);
 		}
 		else
 		{

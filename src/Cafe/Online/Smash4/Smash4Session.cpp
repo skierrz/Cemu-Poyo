@@ -3563,6 +3563,53 @@ namespace Smash4Online
 		return BrawlOnlineCore::RoomKick(slot0to7);
 	}
 
+#if defined(ENABLE_4GLORY_PLUGIN)
+	namespace
+	{
+		// Pumps CoreBackend room UDP heartbeats/roster state and refreshes Smash4Spectate's
+		// RoomWatch exit predicates. Invoked both on OnFrameBoundary and outside g_sp.mtx
+		// inside Smash4Spectate's 16ms buffering/between-games wait loops so long holds never
+		// stall room heartbeats or miss kicks / lobby returns.
+		void PumpAndSyncRoomWatchRoomState()
+		{
+			if (!IsForGloryMode() || !Smash4Spectate::IsRoomWatchMode() ||
+			    !BrawlOnlineCore::IsAvailable() || !g_coreInited)
+				return;
+			bool inRoomNow = false;
+			{
+				std::lock_guard lk(g_mtx);
+				inRoomNow = g_inRoomSessionMode;
+			}
+			const auto rmNow = inRoomNow ? GetEffectiveRoomSnapshot() : BrawlOnlineCore::RoomSnapshot{};
+			const int ls = rmNow.localSlot;
+			const bool validLs = rmNow.inRoom && ls >= 0 && ls < static_cast<int>(rmNow.slots.size());
+			const bool localSittingOutNow = validLs && rmNow.slots[static_cast<size_t>(ls)].sittingOut;
+			const bool localWatchingNow = validLs && rmNow.slots[static_cast<size_t>(ls)].watching;
+			const bool localInGameNow = validLs && rmNow.slots[static_cast<size_t>(ls)].inGame;
+			bool anyPeerInGameNow = false;
+			if (rmNow.inRoom)
+			{
+				for (size_t i = 0u; i < rmNow.slots.size(); ++i)
+				{
+					if (static_cast<int>(i) == ls)
+						continue;
+					if (rmNow.slots[i].occupied && rmNow.slots[i].inGame)
+					{
+						anyPeerInGameNow = true;
+						break;
+					}
+				}
+			}
+			Smash4Spectate::NotifyRoomWatchRoomState(
+				inRoomNow && rmNow.inRoom,
+				localSittingOutNow,
+				localWatchingNow,
+				localInGameNow,
+				anyPeerInGameNow);
+		}
+	} // namespace
+#endif
+
 	bool IsRoomWatchActive() noexcept
 	{
 		return Smash4Spectate::IsRoomWatchMode();
@@ -3626,8 +3673,12 @@ namespace Smash4Online
 			return false;
 		}
 
+		Smash4Spectate::RegisterRoomWatchPumpCallback(&PumpAndSyncRoomWatchRoomState);
 		if (!Smash4Spectate::StartRoomWatch(rm.code, avail.streamId))
+		{
+			Smash4Spectate::RegisterRoomWatchPumpCallback(nullptr);
 			return false;
+		}
 		(void)RoomSetWatching(true);
 		TransitionPhase(MatchLifecyclePhase::RoomWatching, ExitDisposition::None);
 		BumpFilterSnapEpoch();
@@ -7072,6 +7123,7 @@ namespace Smash4Online
 					(curPhase == MatchLifecyclePhase::LaunchingMatch) ||
 					(curPhase == MatchLifecyclePhase::InMatchActive) ||
 					(curPhase == MatchLifecyclePhase::MatchEndedPendingExit);
+				Smash4Spectate::RegisterRoomWatchPumpCallback(nullptr);
 				Smash4Spectate::StopRoomWatch();
 				(void)RoomSetWatching(false);
 				Rollback::SetSpectatePlayback(false, 0u, 0u, {});
@@ -7750,6 +7802,11 @@ namespace Smash4Online
 				g_pairedRematchState = PairedRematchState::Idle;
 				g_pendingClearHandoverOnReturn = false;
 			}
+		}
+		if (doReturn && ShouldSuppressActiveFighterMatchTeardown(Smash4Spectate::IsRoomWatchMode()))
+		{
+			doReturn = false;
+			Smash4Spectate::OnRoomWatchGuestMatchExit(/*reachedCss=*/false);
 		}
 		if (doReturn)
 		{

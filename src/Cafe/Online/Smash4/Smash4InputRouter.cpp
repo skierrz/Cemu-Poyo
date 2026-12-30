@@ -2254,8 +2254,7 @@ namespace Smash4Online
 					inRoom, activeTeamsNow, inTwosParty, snap.searchMode);
 				const int localSlot = ResolveLocalCssCursorIdx(inRoom, rm.localSlot);
 				const bool localSittingOut =
-					(inRoom && localSlot >= 0 && localSlot < static_cast<int>(rm.slots.size()) &&
-					 (rm.slots[localSlot].sittingOut || rm.slots[localSlot].watching));
+					IsLocalRoomMemberSittingOutOrWatching(inRoom, rm.localSlot, rm.slots);
 				// Sit-out room member opt-in shortcut: press Y on Room CSS while peers are in-game
 				// to enter in-process RoomWatch cleanly without needing a mouse.
 				if (inRoom && localSittingOut && (edgePress & kBtnY) != 0u &&

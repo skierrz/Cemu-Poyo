@@ -247,6 +247,11 @@ namespace Smash4Spectate
 	using BufferingRepaintCallback = void (*)() noexcept;
 	void RegisterBufferingRepaintCallback(BufferingRepaintCallback cb) noexcept;
 
+	// Optional RoomWatch room-state pump hook invoked outside g_sp.mtx on each 16ms buffering or
+	// between-games hold slice so mm UDP heartbeats and kick/lobby transitions stay live!
+	using RoomWatchPumpCallback = void (*)();
+	void RegisterRoomWatchPumpCallback(RoomWatchPumpCallback cb) noexcept;
+
 	bool IsEnabled() noexcept;
 	bool IsStandaloneCliMode() noexcept;
 	bool IsRoomWatchMode() noexcept;
@@ -264,6 +269,7 @@ namespace Smash4Spectate
 	                              bool localWatching,
 	                              bool localInGame,
 	                              bool anyPeerInGame);
+	void OnRoomWatchGuestMatchExit(bool reachedCss) noexcept;
 	void OnRoomWatchSseEvent(const smash4_online::SpectateSseEvent& ev);
 	void OnRoomWatchStreamError(uint32_t httpStatus, const std::string& errorMsg, bool fatal);
 
@@ -388,7 +394,7 @@ namespace Smash4Spectate
 	void SetLocalUnownedDlcStageMaskForTest(std::optional<uint8_t> unownedMask) noexcept;
 	bool IsHostAudioMutedForTest() noexcept;
 	bool StartRoomWatchForTest(const std::string& roomCode, const std::string& streamId);
-	bool PollOnceForTest(bool launchReady, bool inMatch, bool* outRequestedLaunch = nullptr, Smash4Online::MatchSetup* outSetup = nullptr);
+	bool PollOnceForTest(bool launchReady, bool inMatch, bool* outRequestedLaunch = nullptr, Smash4Online::MatchSetup* outSetup = nullptr, bool allowBufferWait = false);
 	bool WaitWhileBufferingForTest(uint32_t maxWaitMs);
 	bool RunEndCountdownHoldStepForTest(uint32_t maxWaitMs, bool* outNeedDisengage = nullptr);
 } // namespace Smash4Spectate
