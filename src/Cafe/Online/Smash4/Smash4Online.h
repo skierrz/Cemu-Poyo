@@ -8020,6 +8020,83 @@ namespace Smash4Online
 		return out.empty() ? stages : out;
 	}
 
+	// Prepares authoritative Host S4RM starter/counterpick lists for RandomLegal (stageChoice == 3)
+	// rooms when the Host is missing >= 1 paid DLC stage so Host (BuildSetupFromHandover) and
+	// Guests (S4RM decode -> BuildS4rmCappedRoomStagePool) compute the exact same room stage pool
+	// and setup.stageId (zero S4SK mismatch):
+	//   - Case A (empty ruleStarters & ruleCps): seeds from fallbackStages/fallbackStarters before
+	//     filtering so Guests receive the filtered list over S4RM rather than falling back to
+	//     unfiltered ho.stages.
+	//   - Case B (filtering empties starters while counterpicks remain): promotes filtered
+	//     counterpicks into outStarters so S4RM starterCount > 0 overwrites stale Guest starters.
+	//   - Case C (overflow > kS4rmMaxStages from seeded fallback): spills [16..32) into outCps.
+	//   - Case D (all configured stages are unowned DLC): preserves seeded unfiltered lists so
+	//     Host and Guests still derive the exact same fallback pool.
+	inline void PrepareHostS4rmStageListsForRandomLegal(
+		uint8_t stageChoice,
+		uint8_t localUnownedDlcStageMask,
+		const std::vector<uint16_t>& ruleStarters,
+		const std::vector<uint16_t>& ruleCps,
+		const std::vector<uint16_t>& fallbackStages,
+		const std::vector<uint16_t>& fallbackStarters,
+		std::vector<uint16_t>& outStarters,
+		std::vector<uint16_t>& outCps)
+	{
+		outStarters = ruleStarters;
+		outCps = ruleCps;
+		if (stageChoice != 3u || localUnownedDlcStageMask == 0u)
+			return;
+
+		constexpr size_t kMaxList = 16u; // matches kS4rmMaxStages
+		const bool seededFromFallback = outStarters.empty() && outCps.empty();
+		if (seededFromFallback)
+			outStarters = !fallbackStages.empty() ? fallbackStages : fallbackStarters;
+
+		std::vector<uint16_t> filteredStarters;
+		filteredStarters.reserve(outStarters.size());
+		for (uint16_t stId : outStarters)
+		{
+			if (!IsStageUnownedByDlcMask(stId, localUnownedDlcStageMask))
+				filteredStarters.push_back(stId);
+		}
+		std::vector<uint16_t> filteredCps;
+		filteredCps.reserve(outCps.size());
+		for (uint16_t cpId : outCps)
+		{
+			if (!IsStageUnownedByDlcMask(cpId, localUnownedDlcStageMask))
+				filteredCps.push_back(cpId);
+		}
+
+		if (filteredStarters.empty() && filteredCps.empty())
+		{
+			if (seededFromFallback && outStarters.size() > kMaxList)
+			{
+				const size_t spillEnd = std::min<size_t>(outStarters.size(), kMaxList * 2u);
+				outCps.assign(outStarters.begin() + static_cast<std::ptrdiff_t>(kMaxList),
+				              outStarters.begin() + static_cast<std::ptrdiff_t>(spillEnd));
+				outStarters.resize(kMaxList);
+			}
+			return;
+		}
+
+		if (filteredStarters.empty() && !filteredCps.empty())
+		{
+			filteredStarters = std::move(filteredCps);
+			filteredCps.clear();
+		}
+
+		if (filteredStarters.size() > kMaxList && filteredCps.empty())
+		{
+			const size_t spillEnd = std::min<size_t>(filteredStarters.size(), kMaxList * 2u);
+			filteredCps.assign(filteredStarters.begin() + static_cast<std::ptrdiff_t>(kMaxList),
+			                   filteredStarters.begin() + static_cast<std::ptrdiff_t>(spillEnd));
+			filteredStarters.resize(kMaxList);
+		}
+
+		outStarters = std::move(filteredStarters);
+		outCps = std::move(filteredCps);
+	}
+
 	// True pre-PracticeScene CSS fighter/costume stash.
 	// When entering PracticeScene waiting room while searching (Unranked/Ranked/Direct),
 	// MainLoopSeam rolls a concrete Practice-only fighter for Random (0/200) and

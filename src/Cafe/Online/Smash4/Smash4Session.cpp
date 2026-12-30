@@ -1713,6 +1713,7 @@ namespace Smash4Online
 			g_offlineLaunchRandomSessionId.clear();
 			g_saltyRunbackCount = 0u;
 			g_pairedLastStageId = 0xFFu;
+			g_pairedAllPeersUnownedDlcStageMask = 0u;
 			g_setWins = {};
 			g_pairedOpponentName.clear();
 			g_holdZTracker.Reset();
@@ -4086,6 +4087,7 @@ namespace Smash4Online
 			g_offlineLaunchRandomSessionId.clear();
 			g_saltyRunbackCount = 0u;
 			g_pairedLastStageId = 0xFFu;
+			g_pairedAllPeersUnownedDlcStageMask = 0u;
 			g_pairedPeerEverHeardOnCss = false;
 			g_pairedLastPeerRxAt = {};
 			g_cssLast1v1HideP2 = -1;
@@ -5659,6 +5661,7 @@ namespace Smash4Online
 					g_offlineLaunchRandomSessionId.clear();
 					g_saltyRunbackCount = 0u;
 					g_pairedLastStageId = 0xFFu;
+					g_pairedAllPeersUnownedDlcStageMask = 0u;
 					g_holdZTracker.Reset();
 					for (auto& z : g_pairedUnlockedHoldZ)
 						z.Reset(false);

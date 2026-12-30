@@ -1479,6 +1479,7 @@ namespace Smash4Online::Detail
 			g_pairedRematchState = PairedRematchState::Idle;
 			g_pairedRematchCount = 0u;
 			g_pairedLastStageId = 0xFFu;
+			g_pairedAllPeersUnownedDlcStageMask = 0u;
 			g_setWins = {};
 			g_pairedOpponentName.clear();
 			g_pairedPeerEverHeardOnCss = false;
@@ -2987,8 +2988,9 @@ namespace Smash4Online::Detail
 					const auto& linkedPool = (!ho.linkedStages.empty() || ho.hasOfficialOmegaStages)
 						? ho.linkedStages
 						: fallbackOfficialLinkedStages;
+					const auto& baseRematchStages = !ho.stages.empty() ? ho.stages : ho.starters;
 					const std::vector<uint16_t> effectiveRematchStages =
-						FilterStagePoolByUnownedDlcStages(ho.stages, g_pairedAllPeersUnownedDlcStageMask);
+						FilterStagePoolByUnownedDlcStages(baseRematchStages, g_pairedAllPeersUnownedDlcStageMask);
 					ComputeRematchStageAndSeed(baseSeed, g_pairedRematchCount, effectiveRematchStages,
 					                           g_pairedLastStageId, nextStage, nextSeed, linkedPool);
 					g_activeSetup.stageId = nextStage;
@@ -3396,31 +3398,13 @@ namespace Smash4Online::Detail
 				/*hasHandicapPolicy=*/true,
 				hostHc.handicapMode == 2u && hostHc.maxHandicapPct > 0u,
 				hostHc.maxHandicapPct);
-			std::vector<uint16_t> s4rmStarters = rrCopy.starters;
-			std::vector<uint16_t> s4rmCps = rrCopy.counterpicks;
-			if (rrCopy.stageChoice == 3u && localUnownedDlcStages != 0u)
-			{
-				// In RandomLegal rooms hosted by a non-DLC/partial-DLC Host, exclude unowned DLC
-				// stages from the S4RM random pool so Host and Guests compute identical S4SK and
-				// never roll unowned DLC stages when neither player owns them.
-				std::vector<uint16_t> filteredStarters;
-				for (uint16_t stId : s4rmStarters)
-				{
-					if (!IsStageUnownedByDlcMask(stId, localUnownedDlcStages))
-						filteredStarters.push_back(stId);
-				}
-				std::vector<uint16_t> filteredCps;
-				for (uint16_t cpId : s4rmCps)
-				{
-					if (!IsStageUnownedByDlcMask(cpId, localUnownedDlcStages))
-						filteredCps.push_back(cpId);
-				}
-				if (!filteredStarters.empty() || !filteredCps.empty())
-				{
-					s4rmStarters = std::move(filteredStarters);
-					s4rmCps = std::move(filteredCps);
-				}
-			}
+			std::vector<uint16_t> s4rmStarters;
+			std::vector<uint16_t> s4rmCps;
+			PrepareHostS4rmStageListsForRandomLegal(
+				rrCopy.stageChoice, localUnownedDlcStages,
+				rrCopy.starters, rrCopy.counterpicks,
+				ho.stages, ho.starters,
+				s4rmStarters, s4rmCps);
 			pkt.starterCount = static_cast<uint8_t>(std::min<size_t>(s4rmStarters.size(), kS4rmMaxStages));
 			for (uint8_t i = 0u; i < pkt.starterCount; ++i)
 				pkt.starters[i] = static_cast<uint8_t>(s4rmStarters[i] & 0xFFu);
@@ -3985,11 +3969,15 @@ namespace Smash4Online::Detail
 							g_roomRules.handicapMaxPercent = hcEnabled ? hcMaxPct : 0u;
 						}
 						const uint8_t sc = std::min<uint8_t>(rrx.starterCount, static_cast<uint8_t>(kS4rmMaxStages));
+						const uint8_t cc = std::min<uint8_t>(rrx.cpCount, static_cast<uint8_t>(kS4rmMaxStages));
 						if (sc > 0u)
 						{
 							g_roomRules.starters.assign(rrx.starters, rrx.starters + sc);
 						}
-						const uint8_t cc = std::min<uint8_t>(rrx.cpCount, static_cast<uint8_t>(kS4rmMaxStages));
+						else if (cc > 0u)
+						{
+							g_roomRules.starters.clear();
+						}
 						g_roomRules.counterpicks.assign(rrx.counterpicks, rrx.counterpicks + cc);
 						const uint8_t stc = std::min<uint8_t>(rrx.strikeCount, 8u);
 						g_roomRules.strikes.assign(rrx.strikes, rrx.strikes + stc);

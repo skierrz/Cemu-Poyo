@@ -2542,7 +2542,6 @@ namespace Smash4Online::Detail
 		g_liveMatchFrameCached.store(0u, std::memory_order_release);
 		g_meleeIntroAbortGate.Reset();
 		g_inMeleeScene.store(false, std::memory_order_release);
-		SetSoundMgrOnlineAllowDlcBgm(ctx, false);
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
 			ForGloryOnline::Extensions::SetOfflineDelayMatchActive(false);

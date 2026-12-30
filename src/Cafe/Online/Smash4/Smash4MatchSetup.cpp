@@ -1649,15 +1649,23 @@ namespace Smash4Online::Detail
 		s.matchSeed = (roomMatchSeq != 0u) ? MixMatchSeedWithGameCounter(baseSeed, roomMatchSeq) : baseSeed;
 		if (inRoom)
 		{
-			std::vector<uint16_t> roomPool = BuildS4rmCappedRoomStagePool(rules.starters, rules.counterpicks);
-			if (roomPool.empty())
-				roomPool = !ho.stages.empty() ? ho.stages : ho.starters;
+			std::vector<uint16_t> effStarters = rules.starters;
+			std::vector<uint16_t> effCps = rules.counterpicks;
 			if (ho.localSlot == 0 && rules.stageChoice == 3u)
 			{
 				const uint8_t localUnownedStages = GetLocalUnownedDlcStageMask();
 				if (localUnownedStages != 0u)
-					roomPool = FilterStagePoolByUnownedDlcStages(roomPool, localUnownedStages);
+				{
+					PrepareHostS4rmStageListsForRandomLegal(
+						rules.stageChoice, localUnownedStages,
+						rules.starters, rules.counterpicks,
+						ho.stages, ho.starters,
+						effStarters, effCps);
+				}
 			}
+			std::vector<uint16_t> roomPool = BuildS4rmCappedRoomStagePool(effStarters, effCps);
+			if (roomPool.empty())
+				roomPool = !ho.stages.empty() ? ho.stages : ho.starters;
 			const auto& roomLinked = ResolveRoomEffectiveLinkedStages(
 				rules.hasExplicitStageExtras, rules.linkedStages,
 				rm.ruleset.hasExplicitStageExtras, rm.ruleset.linkedStages,

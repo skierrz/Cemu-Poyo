@@ -22528,6 +22528,74 @@ namespace
 			BFG_CHECK(!ParseLocalHasDlcFromEnv("no"));
 		}
 
+		// 6. RandomLegal (stageChoice == 3) S4RM Host/Guest pool & S4SK parity on Non-DLC Host:
+		{
+			const std::vector<uint16_t> hoStages = { 1u, 2u, 20u, 29u, 30u, 48u, 43u, 31u, 49u };
+			const std::vector<uint16_t> hoStarters = { 1u, 2u, 20u, 29u, 30u };
+			const std::vector<std::vector<uint8_t>> vanillaLinked = { { 1u, 48u }, { 2u, 43u, 31u, 49u } };
+			const uint64_t roomSeed = 0x524F4F4D444C4331ULL;
+
+			// Case A: Unconfigured room rules (empty starters & counterpicks -> seeded from ho.stages)
+			{
+				std::vector<uint16_t> outSt, outCp;
+				PrepareHostS4rmStageListsForRandomLegal(
+					/*stageChoice=*/3u, kAllDlcStagesUnownedMask,
+					/*ruleStarters=*/{}, /*ruleCps=*/{},
+					hoStages, hoStarters, outSt, outCp);
+				// Must populate S4RM starters (non-empty!) with ONLY base stages (48/49 stripped).
+				BFG_CHECK(outSt.size() == 7u && outCp.empty());
+				for (uint16_t st : outSt)
+					BFG_CHECK(!IsDlcUiStageId(st));
+				// Host & Guest decode exact same BuildS4rmCappedRoomStagePool -> identical stageId across seq 1..16!
+				const auto hostPool = BuildS4rmCappedRoomStagePool(outSt, outCp);
+				const auto guestPool = BuildS4rmCappedRoomStagePool(outSt, outCp);
+				BFG_CHECK(hostPool == guestPool && hostPool.size() == 7u);
+				for (uint16_t seq = 1u; seq <= 16u; ++seq)
+				{
+					const uint8_t hStage = SelectRoomRandomBagStage(hostPool, vanillaLinked, roomSeed, seq);
+					const uint8_t gStage = SelectRoomRandomBagStage(guestPool, vanillaLinked, roomSeed, seq);
+					BFG_CHECK(hStage == gStage && !IsDlcUiStageId(hStage));
+				}
+			}
+
+			// Case B: Custom rules with DLC-only starters {48, 49, 54} + base counterpicks {1, 2, 30}:
+			// Filtering empties starters -> promotes filtered counterpicks into outStarters so S4RM
+			// starterCount > 0 overwrites any stale DLC starters on Guest!
+			{
+				std::vector<uint16_t> outSt, outCp;
+				PrepareHostS4rmStageListsForRandomLegal(
+					/*stageChoice=*/3u, kAllDlcStagesUnownedMask,
+					/*ruleStarters=*/{ 48u, 49u, 54u }, /*ruleCps=*/{ 1u, 2u, 30u, 55u },
+					hoStages, hoStarters, outSt, outCp);
+				BFG_CHECK(outSt == (std::vector<uint16_t>{ 1u, 2u, 30u }));
+				BFG_CHECK(outCp.empty());
+				const auto pool = BuildS4rmCappedRoomStagePool(outSt, outCp);
+				BFG_CHECK(pool == (std::vector<uint16_t>{ 1u, 2u, 30u }));
+			}
+
+			// Case C: Non-RandomLegal stageChoice (StageStrike = 0) MUST keep full ruleset intact so
+			// DLC Guests can pick DLC stages via S4SS while Non-DLC Host stays blocked locally.
+			{
+				std::vector<uint16_t> outSt, outCp;
+				PrepareHostS4rmStageListsForRandomLegal(
+					/*stageChoice=*/0u, kAllDlcStagesUnownedMask,
+					/*ruleStarters=*/{ 1u, 2u }, /*ruleCps=*/{ 48u, 49u },
+					hoStages, hoStarters, outSt, outCp);
+				BFG_CHECK(outSt == (std::vector<uint16_t>{ 1u, 2u }));
+				BFG_CHECK(outCp == (std::vector<uint16_t>{ 48u, 49u }));
+			}
+
+			// Case D: All-DLC ruleset fallback preserves unfiltered seeded list symmetrically (never empty).
+			{
+				std::vector<uint16_t> outSt, outCp;
+				PrepareHostS4rmStageListsForRandomLegal(
+					/*stageChoice=*/3u, kAllDlcStagesUnownedMask,
+					/*ruleStarters=*/{ 48u, 49u }, /*ruleCps=*/{},
+					hoStages, hoStarters, outSt, outCp);
+				BFG_CHECK(outSt == (std::vector<uint16_t>{ 48u, 49u }) && outCp.empty());
+			}
+		}
+
 		std::printf("  [PASS] Suite 94: 0.3.30 Non-DLC Online Crossplay Parity (Random/S4DL/Stages/BGM)\n");
 	}
 } // namespace
