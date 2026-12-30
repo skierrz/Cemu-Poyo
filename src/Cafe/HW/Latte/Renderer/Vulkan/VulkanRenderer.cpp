@@ -11,6 +11,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineLibraryCache.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineStableCache.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanFormatFeatures.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanGpuSelectionPolicy.h"
 
 #include "Cafe/HW/Latte/Core/LatteTextureLoader.h"
 #if BOOST_OS_WINDOWS
@@ -237,6 +238,45 @@ VKAPI_ATTR VkBool32 VKAPI_CALL DebugUtilsCallback(VkDebugUtilsMessageSeverityFla
 	return VK_FALSE;
 }
 
+template <typename IsSuitableFn>
+static std::vector<VulkanGpuSelectionPolicy::DeviceCandidate> CollectVulkanDeviceCandidates(
+	VkSurfaceKHR surface,
+	const std::vector<VkPhysicalDevice>& devices,
+	bool queryUnsuitableMetadata,
+	IsSuitableFn&& isSuitable)
+{
+	std::vector<VulkanGpuSelectionPolicy::DeviceCandidate> candidates;
+	candidates.reserve(devices.size());
+	for (const auto& device : devices)
+	{
+		VulkanGpuSelectionPolicy::DeviceCandidate candidate{};
+		candidate.suitable = isSuitable(surface, device);
+		if (candidate.suitable)
+		{
+			VkPhysicalDeviceIDProperties physDeviceIDProps = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
+			VkPhysicalDeviceProperties2 physDeviceProps = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+			physDeviceProps.pNext = &physDeviceIDProps;
+			vkGetPhysicalDeviceProperties2(device, &physDeviceProps);
+			candidate.name = physDeviceProps.properties.deviceName;
+			candidate.deviceType = physDeviceProps.properties.deviceType;
+			candidate.vendorId = physDeviceProps.properties.vendorID;
+			candidate.deviceId = physDeviceProps.properties.deviceID;
+			std::memcpy(candidate.uuid.data(), physDeviceIDProps.deviceUUID, VK_UUID_SIZE);
+		}
+		else if (queryUnsuitableMetadata)
+		{
+			VkPhysicalDeviceProperties physDeviceProps{};
+			vkGetPhysicalDeviceProperties(device, &physDeviceProps);
+			candidate.name = physDeviceProps.deviceName;
+			candidate.deviceType = physDeviceProps.deviceType;
+			candidate.vendorId = physDeviceProps.vendorID;
+			candidate.deviceId = physDeviceProps.deviceID;
+		}
+		candidates.emplace_back(std::move(candidate));
+	}
+	return candidates;
+}
+
 std::vector<VulkanRenderer::DeviceInfo> VulkanRenderer::GetDevices()
 {
     if(!vkEnumerateInstanceVersion)
@@ -305,17 +345,12 @@ std::vector<VulkanRenderer::DeviceInfo> VulkanRenderer::GetDevices()
 		auto surface = CreateFramebufferSurface(instance, WindowSystem::GetWindowInfo().window_main);
 		std::vector<VkPhysicalDevice> devices(device_count);
 		vkEnumeratePhysicalDevices(instance, &device_count, devices.data());
-		for (const auto& device : devices)
+		auto candidates = CollectVulkanDeviceCandidates(surface, devices, false, IsDeviceSuitable);
+		const auto ranked = VulkanGpuSelectionPolicy::RankSuitableCandidateIndices(candidates);
+		result.reserve(ranked.size());
+		for (size_t idx : ranked)
 		{
-			if (IsDeviceSuitable(surface, device))
-			{
-				VkPhysicalDeviceIDProperties physDeviceIDProps = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
-				VkPhysicalDeviceProperties2 physDeviceProps = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
-				physDeviceProps.pNext = &physDeviceIDProps;
-				vkGetPhysicalDeviceProperties2(device, &physDeviceProps);
-
-				result.emplace_back(physDeviceProps.properties.deviceName, physDeviceIDProps.deviceUUID);
-			}
+			result.emplace_back(candidates[idx].name, candidates[idx].uuid);
 		}
 		vkDestroySurfaceKHR(instance, surface, nullptr);
 	}
@@ -951,66 +986,54 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		surface = CreateFramebufferSurface(m_instance, WindowSystem::GetWindowInfo().window_main);
 
 		auto& config = GetConfig();
-		decltype(config.vk_graphic_device_uuid) zero{};
-		const bool has_device_set = preferredUuid.has_value() || (config.vk_graphic_device_uuid != zero);
-		const uint8* targetUuidBytes = preferredUuid.has_value()
-			? preferredUuid->data()
-			: config.vk_graphic_device_uuid.data();
 
-		VkPhysicalDevice fallbackDevice = VK_NULL_HANDLE;
-		std::string fallbackDeviceName = "";
-		std::array<uint8, VK_UUID_SIZE> fallbackDeviceUuid{};
 		m_physicalDevice = VK_NULL_HANDLE;
-
 		std::vector<VkPhysicalDevice> devices(device_count);
 		vkEnumeratePhysicalDevices(m_instance, &device_count, devices.data());
-		for (const auto& device : devices)
+		const auto candidates = CollectVulkanDeviceCandidates(surface, devices, true, IsDeviceSuitable);
+		const auto selection = VulkanGpuSelectionPolicy::SelectPhysicalDevice(
+			candidates, preferredUuid, config.vk_graphic_device_uuid);
+
+		if (candidates.size() > 1 || !selection.selectedIndex.has_value())
 		{
-			if (IsDeviceSuitable(surface, device))
+			for (size_t i = 0; i < candidates.size(); ++i)
 			{
-				VkPhysicalDeviceIDProperties physDeviceIDProps = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
-				VkPhysicalDeviceProperties2 physDeviceProps = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
-				physDeviceProps.pNext = &physDeviceIDProps;
-				vkGetPhysicalDeviceProperties2(device, &physDeviceProps);
-
-				if (fallbackDevice == VK_NULL_HANDLE)
-				{
-					fallbackDevice = device;
-					fallbackDeviceName = physDeviceProps.properties.deviceName;
-					memcpy(fallbackDeviceUuid.data(), physDeviceIDProps.deviceUUID, VK_UUID_SIZE);
-				}
-
-				if (has_device_set)
-				{
-					if (memcmp(targetUuidBytes, physDeviceIDProps.deviceUUID, VK_UUID_SIZE) != 0)
-						continue;
-				}
-
-				m_physicalDevice = device;
-				m_selectedDeviceName = physDeviceProps.properties.deviceName;
-				std::array<uint8, VK_UUID_SIZE> matchedUuid{};
-				memcpy(matchedUuid.data(), physDeviceIDProps.deviceUUID, VK_UUID_SIZE);
-				selectedDeviceUuid = matchedUuid;
-				break;
+				const auto& c = candidates[i];
+				cemuLog_log(LogType::Force, "Vulkan GPU[{}]: {} (type={}, vendor=0x{:04x}, device=0x{:04x}, suitable={})",
+					i, c.name, VulkanGpuSelectionPolicy::GetDeviceTypeName(c.deviceType),
+					c.vendorId, c.deviceId, c.suitable ? 1 : 0);
 			}
 		}
 
-		if (m_physicalDevice == VK_NULL_HANDLE && fallbackDevice != VK_NULL_HANDLE)
-		{
-			if (!preferredUuid.has_value())
-			{
-				cemuLog_log(LogType::Force, "The selected GPU could not be found or is not suitable. Falling back to first available device instead");
-				config.vk_graphic_device_uuid = {}; // resetting device selection
-			}
-			m_physicalDevice = fallbackDevice;
-			m_selectedDeviceName = fallbackDeviceName;
-			selectedDeviceUuid = fallbackDeviceUuid;
-		}
-		else if (m_physicalDevice == VK_NULL_HANDLE)
+		if (!selection.selectedIndex.has_value())
 		{
 			cemuLog_log(LogType::Force, "No physical GPU could be found with the required extensions and swap chain support.");
 			throw std::runtime_error("No physical GPU could be found with the required extensions and swap chain support.");
 		}
+
+		const size_t selectedIdx = *selection.selectedIndex;
+		const auto& chosen = candidates[selectedIdx];
+		if (selection.reason == VulkanGpuSelectionPolicy::SelectionReason::ConfiguredUuidNotFoundFallback &&
+			!preferredUuid.has_value())
+		{
+			cemuLog_log(LogType::Force, "The selected GPU could not be found or is not suitable. Falling back to preferred GPU: {} ({})",
+				chosen.name, VulkanGpuSelectionPolicy::GetDeviceTypeName(chosen.deviceType));
+			config.vk_graphic_device_uuid = {}; // resetting device selection
+		}
+		else if (candidates.size() > 1)
+		{
+			cemuLog_log(LogType::Force, "Vulkan GPU selection: GPU[{}] {} (type={}, reason={})",
+				selectedIdx, chosen.name,
+				VulkanGpuSelectionPolicy::GetDeviceTypeName(chosen.deviceType),
+				VulkanGpuSelectionPolicy::GetSelectionReasonName(selection.reason));
+		}
+
+		m_physicalDevice = devices[selectedIdx];
+		m_selectedDeviceName = chosen.name;
+		if (VulkanGpuSelectionPolicy::HasExplicitDeviceUuid(chosen.uuid))
+			selectedDeviceUuid = chosen.uuid;
+		else
+			selectedDeviceUuid.reset();
 
 		CheckDeviceExtensionSupport(m_physicalDevice, m_featureControl); // todo - merge this with GetDeviceFeatures and separate from IsDeviceSuitable?
 

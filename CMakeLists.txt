@@ -851,6 +851,18 @@ if(CEMU_BUILD_TESTS AND ENABLE_VULKAN)
 	endif()
 	add_test(NAME CemuVulkanFormatFeatures COMMAND CemuVulkanFormatFeaturesTest)
 
+	add_executable(CemuVulkanGpuSelectionPolicyTest
+		tests/vulkan_gpu_selection_policy_test.cpp
+	)
+	target_include_directories(CemuVulkanGpuSelectionPolicyTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+		${CMAKE_CURRENT_SOURCE_DIR}/dependencies/Vulkan-Headers/include
+	)
+	if(MSVC)
+		set_property(TARGET CemuVulkanGpuSelectionPolicyTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuVulkanGpuSelectionPolicy COMMAND CemuVulkanGpuSelectionPolicyTest)
+
 	add_executable(CemuVulkanGplStateKeyTest
 		tests/vulkan_gpl_state_key_test.cpp
 	)
