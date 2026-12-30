@@ -2142,6 +2142,22 @@ namespace
 				"Your turn: Rival picked Random (45)", "G2 Loser counterpick Random (0u) strip");
 			CHECK(FormatRankedCharPickStatusStrip(0, 1, false, true, 200u, "????", 45) ==
 				"Your turn: ???? picked Random (45)", "G2 Loser counterpick Random (200u) + blind strip");
+			constexpr const char* kKoopalings[8] = {
+				"Bowser Jr.", "Larry", "Roy", "Wendy", "Iggy", "Morton", "Lemmy", "Ludwig"
+			};
+			for (uint8_t cid = 0u; cid < 8u; ++cid)
+			{
+				CHECK(FormatRankedCharPickStatusStrip(0, 1, false, true, 44u, "Rival", 12, {}, false, cid) ==
+					std::string("Your turn: Rival picked ") + kKoopalings[cid] + " (12)",
+					"G2 Loser counterpick Koopaling costume display name");
+			}
+			for (uint8_t cid = 0u; cid < 8u; ++cid)
+			{
+				const char* expected = (cid >= 4u) ? "Alph" : "Olimar";
+				CHECK(FormatRankedCharPickStatusStrip(0, 1, false, true, 27u, "Rival", 9, {}, false, cid) ==
+					std::string("Your turn: Rival picked ") + expected + " (9)",
+					"G2 Loser counterpick Olimar/Alph costume display name");
+			}
 
 			const float cssChatOff1080 = ComputeCssChatTopOffsetPx(1080.0f, /*compact4xmCss=*/false);
 			CHECK(cssChatOff1080 >= 105.0f && cssChatOff1080 <= 120.0f,

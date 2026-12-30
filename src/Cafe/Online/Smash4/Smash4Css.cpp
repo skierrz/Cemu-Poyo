@@ -1576,6 +1576,7 @@ namespace Smash4Online::Detail
 		int roomCpWinSlot = -1;
 		int roomCpMySlot = 0;
 		uint8_t roomCpPeerFid = 0xFFu;
+		uint8_t roomCpPeerCid = 0u;
 		uint8_t roomCpStageId = 0xFFu;
 		uint8_t roomCpStageForm = 0u;
 		std::string roomCpPeerName;
@@ -1601,6 +1602,7 @@ namespace Smash4Online::Detail
 			roomCpWinSlot = g_charPickWinnerSlot;
 			roomCpMySlot = std::clamp(g_charPickHandover.localSlot, 0, 7);
 			roomCpPeerFid = g_charPickPeerFighter;
+			roomCpPeerCid = g_charPickPeerCostume;
 			roomCpStageId = g_activeSetup.stageId;
 			roomCpStageForm = g_activeSetup.stageForm;
 			roomCpPeerName = g_charPickPeerName;
@@ -1704,7 +1706,7 @@ namespace Smash4Online::Detail
 			{
 				subLabel = FormatRankedCharPickStatusStrip(
 					roomCpWinSlot, roomCpMySlot, roomCpMyLock, roomCpPeerLock,
-					roomCpPeerFid, roomCpPeerName, roomCpSecs, roomCpStageFull, roomCpIsDoubles);
+					roomCpPeerFid, roomCpPeerName, roomCpSecs, roomCpStageFull, roomCpIsDoubles, roomCpPeerCid);
 			}
 			else
 			{

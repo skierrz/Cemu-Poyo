@@ -36,6 +36,9 @@
 #include <WinSock2.h>
 #include <objbase.h>
 #pragma comment(lib,"Dbghelp.lib")
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/WindowsPowerThrottling.h"
+#endif
 #endif
 
 #ifdef HAS_SDL
@@ -119,8 +122,11 @@ void WindowsInitCwd()
 	else
 		executablePath.clear();
 	SetCurrentDirectoryW(fs::path(executablePath).parent_path().c_str());
-	// set high priority
+	// set high priority and explicitly clear Windows 11 EcoQoS / Efficiency Mode
 	SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+#if defined(ENABLE_4GLORY_PLUGIN)
+	ForGloryOnline::DisableWindowsEcoQos();
+#endif
 	#endif
 }
 
@@ -253,6 +259,7 @@ int wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int
 {
 #if defined(ENABLE_4GLORY_PLUGIN)
 	ForGloryOnline::TerminateDiagnostics::InstallHandlers();
+	ForGloryOnline::DisableWindowsEcoQos();
 #endif
 	if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE)))
 		cemuLog_log(LogType::Force, "CoInitializeEx() failed");
@@ -277,6 +284,7 @@ int main(int argc, char* argv[])
 {
 #if defined(ENABLE_4GLORY_PLUGIN)
 	ForGloryOnline::TerminateDiagnostics::InstallHandlers();
+	ForGloryOnline::DisableWindowsEcoQos();
 #endif
 	if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE)))
 		cemuLog_log(LogType::Force, "CoInitializeEx() failed");

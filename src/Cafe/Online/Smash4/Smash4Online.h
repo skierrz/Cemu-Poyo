@@ -8900,7 +8900,8 @@ namespace Smash4Online
 		std::string_view shownPeerName,
 		int secs,
 		std::string_view decidedStageName = {},
-		bool isDoubles = false)
+		bool isDoubles = false,
+		uint8_t peerCostumeId = 0u)
 	{
 		const int clampedSecs = std::clamp(secs, 0, kCharPickSeconds);
 		const std::string suffix = " (" + std::to_string(clampedSecs) + ")";
@@ -8946,7 +8947,7 @@ namespace Smash4Online
 			return std::string("Your turn: they locked in") + suffix;
 		const char* fighterLbl = IsRandomFighterUiOrInternalId(peerFighterId)
 			? "Random"
-			: CanonicalSmash4FighterName(peerFighterId);
+			: CanonicalSmash4FighterNameWithCostume(peerFighterId, peerCostumeId);
 		const std::string who = hasName ? opp : std::string("Opponent");
 		return "Your turn: " + who + " picked " + std::string(fighterLbl) + suffix;
 	}

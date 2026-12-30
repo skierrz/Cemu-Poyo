@@ -7,6 +7,7 @@
 #include "Cafe/HW/Espresso/PoyoGx2DrawDonePolicy.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteSmash4SyncPipelinePolicy.h"
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
+#include "Cafe/Online/ForGlory/WindowsPowerThrottling.h"
 #define FORGLORY_WAVE03_WITH_HOST_ADAPTER 1
 #include "ForGloryWave03Tests.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
@@ -1453,6 +1454,23 @@ int main()
 			}
 		}
 		FG_CHECK(drainTrueCount == 1);
+	}
+
+	// 14. Validate Windows 11 EcoQoS / Efficiency Mode guard (Bug 1: PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0).
+	{
+		const auto ecoParams = ForGloryOnline::BuildDisableEcoQosParams();
+		FG_CHECK(ecoParams.version == 1u);
+		FG_CHECK(ecoParams.controlMask == 1u);
+		FG_CHECK(ecoParams.stateMask == 0u);
+
+		bool callbackCalled = false;
+		const bool applied = ForGloryOnline::ApplyDisableWindowsEcoQos(
+			[&](const ForGloryOnline::EcoQosThrottlingParams& p) noexcept {
+				callbackCalled = true;
+				return p.version == 1u && p.controlMask == 1u && p.stateMask == 0u;
+			});
+		FG_CHECK(callbackCalled && applied);
+		FG_CHECK(ForGloryOnline::DisableWindowsEcoQos());
 	}
 
 	std::printf("CemuForGloryPluginTest: ALL PASSED (%u hooks, Gems 1-4, SaveSanitizer, Persistence, Replay, 8B crossplay wire, IPC, MenuGuard, Auto/Fixed/Offline Delay, 2v2 StageBan, HostAdapter, CodeCaveArena, ModalQueue, StatusSnapshot, MiiSync, DeferredQueueGate, Smash4SyncPipelinePolicy, Gx2DrawDonePolicy)\n",

@@ -2091,7 +2091,7 @@ namespace Smash4Online
 					out.charPickStatusStrip = FormatRankedCharPickStatusStrip(
 						g_charPickWinnerSlot, mySlot, g_charPickMyLocked, g_charPickPeerLocked,
 						g_charPickPeerFighter, shownPeer, out.charPickSeconds,
-						decidedStageName, cpIsDoubles);
+						decidedStageName, cpIsDoubles, g_charPickPeerCostume);
 				}
 			}
 			out.desyncDetectedInGame = g_desyncDetectedInGame;
@@ -2351,7 +2351,7 @@ namespace Smash4Online
 						: (!ps.nametag.empty() ? ps.nametag : ("P" + std::to_string(s + 1)));
 					out.sssFighterNames[s] = ShouldShowSssCardAsRandom(ps)
 						? std::string("Random")
-						: std::string(Smash4FighterName(ps.fighterId));
+						: std::string(CanonicalSmash4FighterNameWithCostume(ps.fighterId, ps.costumeId));
 				}
 				if (!ss.dsrLocked.empty())
 				{
