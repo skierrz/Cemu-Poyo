@@ -6,6 +6,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanTextureReadback.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/CocoaSurface.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanDeviceConfig.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineLibrary.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineLibraryCache.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineStableCache.h"
@@ -40,12 +41,138 @@
 #include "Cafe/Online/OnlinePlugin.h"
 #include "Cafe/Rollback/Rollback.h"
 
+#include <array>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstdint>
 #include <cmath>
+#include <optional>
 #include <thread>
 #include <glslang/Public/ShaderLang.h>
+
+namespace
+{
+	std::optional<std::string> ReadProcessEnvVar(const char* name)
+	{
+		if (name == nullptr)
+			return std::nullopt;
+#ifdef _WIN32
+		char* rawEnv = nullptr;
+		size_t rawLen = 0;
+		if (_dupenv_s(&rawEnv, &rawLen, name) == 0 && rawEnv != nullptr)
+		{
+			std::string val(rawEnv);
+			std::free(rawEnv);
+			return val;
+		}
+		return std::nullopt;
+#else
+		const char* rawEnv = std::getenv(name);
+		if (rawEnv == nullptr)
+			return std::nullopt;
+		return std::string(rawEnv);
+#endif
+	}
+
+	void SetProcessEnvVar(const char* name, const char* value)
+	{
+		if (name == nullptr || value == nullptr)
+			return;
+#ifdef _WIN32
+		SetEnvironmentVariableA(name, value);
+		_putenv_s(name, value);
+#else
+		setenv(name, value, 1);
+#endif
+	}
+
+	std::string JoinCStringList(const std::vector<const char*>& items)
+	{
+		if (items.empty())
+			return "(none)";
+		std::string out;
+		for (size_t i = 0; i < items.size(); ++i)
+		{
+			if (i > 0)
+				out.append(", ");
+			out.append(items[i] ? items[i] : "(null)");
+		}
+		return out;
+	}
+
+	std::string JoinStringList(const std::vector<std::string>& items)
+	{
+		if (items.empty())
+			return "(none)";
+		std::string out;
+		for (size_t i = 0; i < items.size(); ++i)
+		{
+			if (i > 0)
+				out.append(", ");
+			out.append(items[i]);
+		}
+		return out;
+	}
+
+	std::vector<std::string> QueryVisibleVulkanInstanceLayers()
+	{
+		std::vector<std::string> names;
+		if (!vkGetInstanceProcAddr)
+			return names;
+		auto pEnumLayers = reinterpret_cast<PFN_vkEnumerateInstanceLayerProperties>(
+			vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceLayerProperties"));
+		if (!pEnumLayers)
+			return names;
+		uint32_t layerCount = 0;
+		if (pEnumLayers(&layerCount, nullptr) != VK_SUCCESS || layerCount == 0)
+			return names;
+		std::vector<VkLayerProperties> props(layerCount);
+		if (pEnumLayers(&layerCount, props.data()) != VK_SUCCESS)
+			return names;
+		names.reserve(layerCount);
+		for (uint32_t i = 0; i < layerCount; ++i)
+			names.emplace_back(props[i].layerName);
+		return names;
+	}
+
+#if BOOST_OS_WINDOWS
+	// Logs only manifest file basenames (never directory paths) for enabled
+	// Windows Vulkan implicit layers so diagnostics contain zero user paths.
+	std::vector<std::string> QueryWindowsEnabledImplicitLayerManifestBasenames()
+	{
+		std::vector<std::string> basenames;
+		auto scanHive = [&basenames](HKEY hive, const char* hiveTag) {
+			HKEY key = nullptr;
+			if (RegOpenKeyExA(hive, "SOFTWARE\\Khronos\\Vulkan\\ImplicitLayers", 0, KEY_READ, &key) != ERROR_SUCCESS)
+				return;
+			for (DWORD idx = 0;; ++idx)
+			{
+				char valueName[512]{};
+				DWORD valueNameLen = static_cast<DWORD>(sizeof(valueName));
+				DWORD type = 0;
+				DWORD data = 0;
+				DWORD dataLen = sizeof(data);
+				const LONG rc = RegEnumValueA(
+					key, idx, valueName, &valueNameLen, nullptr, &type,
+					reinterpret_cast<LPBYTE>(&data), &dataLen);
+				if (rc == ERROR_NO_MORE_ITEMS)
+					break;
+				if (rc != ERROR_SUCCESS || type != REG_DWORD || data != 0)
+					continue;
+				std::string_view full(valueName, valueNameLen);
+				const size_t slash = full.find_last_of("\\/");
+				std::string_view base = (slash == std::string_view::npos) ? full : full.substr(slash + 1);
+				if (!base.empty())
+					basenames.emplace_back(fmt::format("{}:{}", hiveTag, base));
+			}
+			RegCloseKey(key);
+		};
+		scanHive(HKEY_LOCAL_MACHINE, "HKLM");
+		scanHive(HKEY_CURRENT_USER, "HKCU");
+		return basenames;
+	}
+#endif
+}
 
 #ifndef VK_API_VERSION_MAJOR
 #define VK_API_VERSION_MAJOR(version) (((uint32_t)(version) >> 22) & 0x7FU)
@@ -59,6 +186,7 @@ const  std::vector<const char*> kOptionalDeviceExtensions =
 	VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME,
 	VK_NV_FILL_RECTANGLE_EXTENSION_NAME,
 	VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME,
+	VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME,
 	VK_EXT_FILTER_CUBIC_EXTENSION_NAME, // not supported by any device yet
 	VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
 	VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
@@ -211,6 +339,9 @@ void VulkanRenderer::DetermineVendor()
 		properties.pNext = &driverProperties;
 
 	vkGetPhysicalDeviceProperties2(m_physicalDevice, &properties);
+	m_featureControl.deviceApiVersion = properties.properties.apiVersion;
+	m_featureControl.vendorId = properties.properties.vendorID;
+	m_featureControl.deviceId = properties.properties.deviceID;
 	switch (properties.properties.vendorID)
 	{
 	case 0x10DE:
@@ -263,38 +394,79 @@ void VulkanRenderer::DetermineVendor()
 
 void VulkanRenderer::GetDeviceFeatures()
 {
-	/* Get Vulkan features via GetPhysicalDeviceFeatures2 */
+	VulkanDeviceConfig::ExtensionAvailability extAvail{};
+	extAvail.tooling_info = m_featureControl.deviceExtensions.tooling_info;
+	extAvail.depth_range_unrestricted = m_featureControl.deviceExtensions.depth_range_unrestricted;
+	extAvail.nv_fill_rectangle = m_featureControl.deviceExtensions.nv_fill_rectangle;
+	extAvail.pipeline_feedback = m_featureControl.deviceExtensions.pipeline_feedback;
+	extAvail.pipeline_creation_cache_control = m_featureControl.deviceExtensions.pipeline_creation_cache_control_ext;
+	extAvail.custom_border_color = m_featureControl.deviceExtensions.custom_border_color;
+	extAvail.cubic_filter = m_featureControl.deviceExtensions.cubic_filter;
+	extAvail.driver_properties = m_featureControl.deviceExtensions.driver_properties;
+	extAvail.external_memory_host = m_featureControl.deviceExtensions.external_memory_host;
+	extAvail.synchronization2 = m_featureControl.deviceExtensions.synchronization2;
+	extAvail.shader_float_controls = m_featureControl.deviceExtensions.shader_float_controls;
+	extAvail.present_wait = m_featureControl.deviceExtensions.present_wait;
+	extAvail.depth_clip_enable = m_featureControl.deviceExtensions.depth_clip_enable;
+	extAvail.pipeline_robustness = m_featureControl.deviceExtensions.pipeline_robustness;
+	extAvail.vertex_attribute_divisor = m_featureControl.deviceExtensions.vertex_attribute_divisor;
+	extAvail.attachment_feedback_loop_layout = m_featureControl.deviceExtensions.attachment_feedback_loop_layout;
+	extAvail.attachment_feedback_loop_dynamic_state = m_featureControl.deviceExtensions.attachment_feedback_loop_dynamic_state;
+	extAvail.pipeline_library = m_featureControl.deviceExtensions.pipeline_library;
+	extAvail.graphics_pipeline_library = m_featureControl.deviceExtensions.graphics_pipeline_library;
+
+	const bool canQueryPcc = VulkanDeviceConfig::CanQueryPipelineCreationCacheControl(
+		extAvail, m_featureControl.instanceApiVersion, m_featureControl.deviceApiVersion);
+
+	/* Get Vulkan features via GetPhysicalDeviceFeatures2 (chain only supported structs) */
 	void* prevStruct = nullptr;
 	VkPhysicalDeviceCustomBorderColorFeaturesEXT bcf{};
-	bcf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT;
-	bcf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT;
-	prevStruct = &bcf;
+	if (extAvail.custom_border_color)
+	{
+		bcf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT;
+		bcf.pNext = prevStruct;
+		prevStruct = &bcf;
+	}
 
 	VkPhysicalDevicePipelineCreationCacheControlFeaturesEXT pcc{};
-	pcc.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT;
-	pcc.pNext = prevStruct;
-	prevStruct = &pcc;
+	if (canQueryPcc)
+	{
+		pcc.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT;
+		pcc.pNext = prevStruct;
+		prevStruct = &pcc;
+	}
 
 	VkPhysicalDevicePresentIdFeaturesKHR pidf{};
-	pidf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR;
-	pidf.pNext = prevStruct;
-	prevStruct = &pidf;
-
 	VkPhysicalDevicePresentWaitFeaturesKHR pwf{};
-	pwf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR;
-	pwf.pNext = prevStruct;
-	prevStruct = &pwf;
+	if (extAvail.present_wait)
+	{
+		pidf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR;
+		pidf.pNext = prevStruct;
+		prevStruct = &pidf;
+
+		pwf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR;
+		pwf.pNext = prevStruct;
+		prevStruct = &pwf;
+	}
 
 	VkPhysicalDevicePipelineRobustnessFeaturesEXT pprf{};
-	if (m_featureControl.deviceExtensions.pipeline_robustness)
+	if (extAvail.pipeline_robustness)
 	{
 		pprf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT;
 		pprf.pNext = prevStruct;
 		prevStruct = &pprf;
 	}
 
+	VkPhysicalDeviceDepthClipEnableFeaturesEXT dcef{};
+	if (extAvail.depth_clip_enable)
+	{
+		dcef.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
+		dcef.pNext = prevStruct;
+		prevStruct = &dcef;
+	}
+
 	VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT attachmentFeedbackLoopDynamicStateFeature{};
-	if (m_featureControl.deviceExtensions.attachment_feedback_loop_dynamic_state)
+	if (extAvail.attachment_feedback_loop_dynamic_state)
 	{
 		attachmentFeedbackLoopDynamicStateFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_FEATURES_EXT;
 		attachmentFeedbackLoopDynamicStateFeature.pNext = prevStruct;
@@ -302,7 +474,7 @@ void VulkanRenderer::GetDeviceFeatures()
 	}
 
 	VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT attachmentFeedbackLoopLayoutFeature{};
-	if (m_featureControl.deviceExtensions.attachment_feedback_loop_layout)
+	if (extAvail.attachment_feedback_loop_layout)
 	{
 		attachmentFeedbackLoopLayoutFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT;
 		attachmentFeedbackLoopLayoutFeature.pNext = prevStruct;
@@ -310,7 +482,7 @@ void VulkanRenderer::GetDeviceFeatures()
 	}
 
 	VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR vertexAttributeDivisorFeature{};
-	if (m_featureControl.deviceExtensions.vertex_attribute_divisor)
+	if (extAvail.vertex_attribute_divisor)
 	{
 		vertexAttributeDivisorFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_KHR;
 		vertexAttributeDivisorFeature.pNext = prevStruct;
@@ -318,7 +490,7 @@ void VulkanRenderer::GetDeviceFeatures()
 	}
 
 	VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gplFeatures{};
-	if (m_featureControl.deviceExtensions.graphics_pipeline_library)
+	if (extAvail.graphics_pipeline_library)
 	{
 		gplFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT;
 		gplFeatures.pNext = prevStruct;
@@ -331,12 +503,10 @@ void VulkanRenderer::GetDeviceFeatures()
 
 	vkGetPhysicalDeviceFeatures2(m_physicalDevice, &physicalDeviceFeatures2);
 
-	cemuLog_log(LogType::Force, "Vulkan: present_wait extension: {}", (pwf.presentWait && pidf.presentId) ? "supported" : "unsupported");
-
 	/* Get Vulkan device properties and limits */
 	VkPhysicalDeviceFloatControlsPropertiesKHR pfcp{};
 	prevStruct = nullptr;
-	if (m_featureControl.deviceExtensions.shader_float_controls)
+	if (extAvail.shader_float_controls)
 	{
 		pfcp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES_KHR;
 		pfcp.pNext = prevStruct;
@@ -344,7 +514,7 @@ void VulkanRenderer::GetDeviceFeatures()
 	}
 
 	VkPhysicalDeviceVertexAttributeDivisorPropertiesKHR vertexAttributeDivisorProperties{};
-	if (m_featureControl.deviceExtensions.vertex_attribute_divisor)
+	if (extAvail.vertex_attribute_divisor)
 	{
 		vertexAttributeDivisorProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_KHR;
 		vertexAttributeDivisorProperties.pNext = prevStruct;
@@ -352,7 +522,7 @@ void VulkanRenderer::GetDeviceFeatures()
 	}
 
 	VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT gplProperties{};
-	if (m_featureControl.deviceExtensions.graphics_pipeline_library)
+	if (extAvail.graphics_pipeline_library)
 	{
 		gplProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT;
 		gplProperties.pNext = prevStruct;
@@ -365,12 +535,71 @@ void VulkanRenderer::GetDeviceFeatures()
 
 	vkGetPhysicalDeviceProperties2(m_physicalDevice, &prop2);
 
-	/* Determine which subfeatures we can use */
+	const auto gplEnvOpt = ReadProcessEnvVar("CEMU_VK_GPL");
+	VulkanDeviceConfig::QueriedFeatureSupport queried{};
+	queried.instanceApiVersion = m_featureControl.instanceApiVersion;
+	queried.deviceApiVersion = m_featureControl.deviceApiVersion;
+	queried.driverId = m_featureControl.driverId;
+	queried.gplEnvValue = gplEnvOpt ? gplEnvOpt->c_str() : nullptr;
+	queried.pipelineCreationCacheControlFeature = canQueryPcc && (pcc.pipelineCreationCacheControl == VK_TRUE);
+	queried.customBorderColorsFeature = extAvail.custom_border_color && (bcf.customBorderColors == VK_TRUE);
+	queried.customBorderColorWithoutFormatFeature = extAvail.custom_border_color && (bcf.customBorderColorWithoutFormat == VK_TRUE);
+	queried.presentIdFeature = extAvail.present_wait && (pidf.presentId == VK_TRUE);
+	queried.presentWaitFeature = extAvail.present_wait && (pwf.presentWait == VK_TRUE);
+	queried.pipelineRobustnessFeature = extAvail.pipeline_robustness && (pprf.pipelineRobustness == VK_TRUE);
+	queried.depthClipEnableFeature = extAvail.depth_clip_enable && (dcef.depthClipEnable == VK_TRUE);
+	queried.vertexAttributeInstanceRateDivisorFeature = extAvail.vertex_attribute_divisor && (vertexAttributeDivisorFeature.vertexAttributeInstanceRateDivisor == VK_TRUE);
+	queried.vertexAttributeSupportsNonZeroFirstInstance = extAvail.vertex_attribute_divisor && (vertexAttributeDivisorProperties.supportsNonZeroFirstInstance == VK_TRUE);
+	queried.maxVertexAttribDivisor = extAvail.vertex_attribute_divisor ? vertexAttributeDivisorProperties.maxVertexAttribDivisor : 0u;
+	queried.attachmentFeedbackLoopLayoutFeature = extAvail.attachment_feedback_loop_layout && (attachmentFeedbackLoopLayoutFeature.attachmentFeedbackLoopLayout == VK_TRUE);
+	queried.attachmentFeedbackLoopDynamicStateFeature = extAvail.attachment_feedback_loop_dynamic_state && (attachmentFeedbackLoopDynamicStateFeature.attachmentFeedbackLoopDynamicState == VK_TRUE);
+	queried.graphicsPipelineLibraryFeature = extAvail.graphics_pipeline_library && (gplFeatures.graphicsPipelineLibrary == VK_TRUE);
+	queried.graphicsPipelineLibraryFastLinkingProp = extAvail.graphics_pipeline_library && (gplProperties.graphicsPipelineLibraryFastLinking == VK_TRUE);
+	queried.graphicsPipelineLibraryIndependentInterpProp = extAvail.graphics_pipeline_library && (gplProperties.graphicsPipelineLibraryIndependentInterpolationDecoration == VK_TRUE);
+	queried.shaderRoundingModeRTEFloat32Prop = extAvail.shader_float_controls && (pfcp.shaderRoundingModeRTEFloat32 == VK_TRUE);
 
-	m_featureControl.deviceExtensions.pipeline_creation_cache_control = pcc.pipelineCreationCacheControl;
-	m_featureControl.deviceExtensions.custom_border_color_without_format = m_featureControl.deviceExtensions.custom_border_color && bcf.customBorderColorWithoutFormat;
-	m_featureControl.shaderFloatControls.shaderRoundingModeRTEFloat32 = m_featureControl.deviceExtensions.shader_float_controls && pfcp.shaderRoundingModeRTEFloat32;
-	if(!m_featureControl.shaderFloatControls.shaderRoundingModeRTEFloat32)
+	const VulkanDeviceConfig::ResolvedDeviceConfig resolved = VulkanDeviceConfig::ResolveDeviceConfig(extAvail, queried);
+
+	/* Apply resolved subfeatures consistently */
+	m_featureControl.deviceExtensions.depth_range_unrestricted = resolved.depth_range_unrestricted;
+	m_featureControl.deviceExtensions.nv_fill_rectangle = resolved.nv_fill_rectangle;
+	m_featureControl.deviceExtensions.pipeline_feedback = resolved.pipeline_feedback;
+	m_featureControl.deviceExtensions.pipeline_creation_cache_control = resolved.pipeline_creation_cache_control;
+	m_featureControl.deviceExtensions.enable_pipeline_creation_cache_control_ext = resolved.enable_pipeline_creation_cache_control_ext;
+	m_featureControl.deviceExtensions.custom_border_color = resolved.custom_border_color;
+	m_featureControl.deviceExtensions.custom_border_color_without_format = resolved.custom_border_color_without_format;
+	m_featureControl.deviceExtensions.cubic_filter = resolved.cubic_filter;
+	m_featureControl.deviceExtensions.external_memory_host = resolved.external_memory_host;
+	m_featureControl.deviceExtensions.synchronization2 = resolved.synchronization2;
+	m_featureControl.deviceExtensions.dynamic_rendering = resolved.dynamic_rendering;
+	m_featureControl.deviceExtensions.shader_float_controls = resolved.shader_float_controls;
+	m_featureControl.deviceExtensions.present_wait = resolved.present_wait;
+	m_featureControl.deviceExtensions.depth_clip_enable = resolved.depth_clip_enable;
+	m_featureControl.deviceExtensions.pipeline_robustness = resolved.pipeline_robustness;
+	m_featureControl.deviceExtensions.vertex_attribute_divisor = resolved.vertex_attribute_divisor;
+	m_featureControl.deviceExtensions.attachment_feedback_loop_layout = resolved.attachment_feedback_loop_layout;
+	m_featureControl.deviceExtensions.attachment_feedback_loop_dynamic_state = resolved.attachment_feedback_loop_dynamic_state;
+	m_featureControl.deviceExtensions.pipeline_library = resolved.pipeline_library;
+	m_featureControl.deviceExtensions.graphics_pipeline_library = resolved.graphics_pipeline_library;
+	m_featureControl.graphicsPipelineLibrary.fastLinking = resolved.gplCap.fastLinking;
+	m_featureControl.graphicsPipelineLibrary.independentInterpolationDecoration = resolved.gplCap.independentInterpolationDecoration;
+	m_featureControl.shaderFloatControls.shaderRoundingModeRTEFloat32 = resolved.shader_rounding_mode_rte_float32;
+
+	if (resolved.present_wait)
+	{
+		cemuLog_log(LogType::Force, "Vulkan: present_wait extension: supported");
+	}
+	else if (extAvail.present_wait)
+	{
+		cemuLog_log(LogType::Force, "Vulkan: present_wait extension: unsupported (ext=1, presentId={}, presentWait={})",
+			queried.presentIdFeature ? 1 : 0, queried.presentWaitFeature ? 1 : 0);
+	}
+	else
+	{
+		cemuLog_log(LogType::Force, "Vulkan: present_wait extension: unsupported");
+	}
+
+	if (!m_featureControl.shaderFloatControls.shaderRoundingModeRTEFloat32)
 		cemuLog_log(LogType::Force, "Shader round mode control not available on this device or driver. Some rendering issues might occur.");
 
 	if (!m_featureControl.deviceExtensions.pipeline_creation_cache_control)
@@ -382,7 +611,7 @@ void VulkanRenderer::GetDeviceFeatures()
 	}
 	if (!m_featureControl.deviceExtensions.custom_border_color_without_format)
 	{
-		if (m_featureControl.deviceExtensions.custom_border_color)
+		if (extAvail.custom_border_color)
 		{
 			cemuLog_log(LogType::Force, "VK_EXT_custom_border_color is present but only with limited support. Cannot emulate arbitrary border color");
 		}
@@ -395,63 +624,19 @@ void VulkanRenderer::GetDeviceFeatures()
 	{
 		cemuLog_log(LogType::Force, "VK_EXT_depth_clip_enable not supported");
 	}
-	if (m_featureControl.deviceExtensions.pipeline_robustness)
-	{
-		if ( pprf.pipelineRobustness != VK_TRUE )
-			m_featureControl.deviceExtensions.pipeline_robustness = false;
-	}
-	m_featureControl.deviceExtensions.vertex_attribute_divisor = m_featureControl.deviceExtensions.vertex_attribute_divisor &&
-		vertexAttributeDivisorFeature.vertexAttributeInstanceRateDivisor == VK_TRUE &&
-		vertexAttributeDivisorProperties.supportsNonZeroFirstInstance == VK_TRUE &&
-		vertexAttributeDivisorProperties.maxVertexAttribDivisor >= 0xFFFF;
-	if (m_featureControl.deviceExtensions.attachment_feedback_loop_layout)
-		m_featureControl.deviceExtensions.attachment_feedback_loop_layout = attachmentFeedbackLoopLayoutFeature.attachmentFeedbackLoopLayout == VK_TRUE;
-	if (m_featureControl.deviceExtensions.attachment_feedback_loop_dynamic_state && m_featureControl.deviceExtensions.attachment_feedback_loop_layout)
-		m_featureControl.deviceExtensions.attachment_feedback_loop_dynamic_state = attachmentFeedbackLoopDynamicStateFeature.attachmentFeedbackLoopDynamicState == VK_TRUE;
 	if (!UseAttachmentFeedbackLoop())
 		cemuLog_log(LogType::Force, "VK_EXT_attachment_feedback_loop_layout(_dynamic_state) not supported");
 
-	// Evaluate VK_EXT_graphics_pipeline_library support and CEMU_VK_GPL toggle
-	const bool gplExtSupported = m_featureControl.deviceExtensions.graphics_pipeline_library;
-	const bool gplFeatureSupported = gplExtSupported && (gplFeatures.graphicsPipelineLibrary == VK_TRUE);
-	const bool gplFastLinkingProp = gplExtSupported && (gplProperties.graphicsPipelineLibraryFastLinking == VK_TRUE);
-	const bool gplIndependentInterpProp = gplExtSupported && (gplProperties.graphicsPipelineLibraryIndependentInterpolationDecoration == VK_TRUE);
-	std::string gplEnvStr;
-	const char* gplEnvPtr = nullptr;
-#ifdef _WIN32
-	{
-		char* rawEnv = nullptr;
-		size_t rawLen = 0;
-		if (_dupenv_s(&rawEnv, &rawLen, "CEMU_VK_GPL") == 0 && rawEnv != nullptr)
-		{
-			gplEnvStr.assign(rawEnv);
-			std::free(rawEnv);
-			gplEnvPtr = gplEnvStr.c_str();
-		}
-	}
-#else
-	gplEnvPtr = std::getenv("CEMU_VK_GPL");
-#endif
-	const VulkanGpl::CapabilityResult gplCap = VulkanGpl::EvaluateCapability(
-		gplExtSupported,
-		gplFeatureSupported,
-		gplFastLinkingProp,
-		gplIndependentInterpProp,
-		gplEnvPtr,
-		m_featureControl.driverId);
-	m_featureControl.deviceExtensions.graphics_pipeline_library = gplCap.enabled;
-	m_featureControl.graphicsPipelineLibrary.fastLinking = gplCap.fastLinking;
-	m_featureControl.graphicsPipelineLibrary.independentInterpolationDecoration = gplCap.independentInterpolationDecoration;
 	cemuLog_log(LogType::Force,
 		"Vulkan: VK_EXT_graphics_pipeline_library: {} (ext={}, feature={}, fastLinking={}, independentInterp={}, driverId={}, driverAllowed={}, CEMU_VK_GPL={})",
-		gplCap.enabled ? "enabled" : "disabled",
-		gplExtSupported ? 1 : 0,
-		gplFeatureSupported ? 1 : 0,
-		gplCap.fastLinking ? 1 : 0,
-		gplCap.independentInterpolationDecoration ? 1 : 0,
+		resolved.gplCap.enabled ? "enabled" : "disabled",
+		(extAvail.pipeline_library && extAvail.graphics_pipeline_library) ? 1 : 0,
+		queried.graphicsPipelineLibraryFeature ? 1 : 0,
+		resolved.gplCap.fastLinking ? 1 : 0,
+		resolved.gplCap.independentInterpolationDecoration ? 1 : 0,
 		static_cast<uint32_t>(m_featureControl.driverId),
-		gplCap.driverAllowed ? 1 : 0,
-		VulkanGpl::EnvToggleToString(gplCap.envToggle));
+		resolved.gplCap.driverAllowed ? 1 : 0,
+		VulkanGpl::EnvToggleToString(resolved.gplCap.envToggle));
 	// get limits
 	m_featureControl.limits.minUniformBufferOffsetAlignment = std::max(prop2.properties.limits.minUniformBufferOffsetAlignment, (VkDeviceSize)4);
 	m_featureControl.limits.nonCoherentAtomSize = std::max(prop2.properties.limits.nonCoherentAtomSize, (VkDeviceSize)4);
@@ -608,8 +793,6 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		m_layerNames.emplace_back("VK_LAYER_KHRONOS_validation");
 
 	// check available instance extensions
-	std::vector<const char*> enabledInstanceExtensions = CheckInstanceExtensionSupport(m_featureControl);
-
 	uint32 apiVersion = VK_API_VERSION_1_1;
 	if (vkEnumerateInstanceVersion(&apiVersion) != VK_SUCCESS)
 	{
@@ -619,261 +802,399 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 
 	cemuLog_log(LogType::Force, fmt::format("Vulkan instance version: {}.{}", VK_API_VERSION_MAJOR(apiVersion), VK_API_VERSION_MINOR(apiVersion)));
 
-	VkApplicationInfo app_info{};
-	app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-	app_info.pApplicationName = EMULATOR_NAME;
-	app_info.applicationVersion = VK_MAKE_VERSION(EMULATOR_VERSION_MAJOR, EMULATOR_VERSION_MINOR, EMULATOR_VERSION_PATCH);
-	app_info.pEngineName = EMULATOR_NAME;
-	app_info.engineVersion = app_info.applicationVersion;
-	app_info.apiVersion = apiVersion;
+	auto extractResolvedConfig = [](const FeatureControl& fc) -> VulkanDeviceConfig::ResolvedDeviceConfig {
+		VulkanDeviceConfig::ResolvedDeviceConfig cfg{};
+		cfg.depth_range_unrestricted = fc.deviceExtensions.depth_range_unrestricted;
+		cfg.nv_fill_rectangle = fc.deviceExtensions.nv_fill_rectangle;
+		cfg.pipeline_feedback = fc.deviceExtensions.pipeline_feedback;
+		cfg.pipeline_creation_cache_control = fc.deviceExtensions.pipeline_creation_cache_control;
+		cfg.enable_pipeline_creation_cache_control_ext = fc.deviceExtensions.enable_pipeline_creation_cache_control_ext;
+		cfg.custom_border_color = fc.deviceExtensions.custom_border_color;
+		cfg.custom_border_color_without_format = fc.deviceExtensions.custom_border_color_without_format;
+		cfg.cubic_filter = fc.deviceExtensions.cubic_filter;
+		cfg.external_memory_host = fc.deviceExtensions.external_memory_host;
+		cfg.synchronization2 = fc.deviceExtensions.synchronization2;
+		cfg.dynamic_rendering = fc.deviceExtensions.dynamic_rendering;
+		cfg.shader_float_controls = fc.deviceExtensions.shader_float_controls;
+		cfg.shader_rounding_mode_rte_float32 = fc.shaderFloatControls.shaderRoundingModeRTEFloat32;
+		cfg.present_wait = fc.deviceExtensions.present_wait;
+		cfg.depth_clip_enable = fc.deviceExtensions.depth_clip_enable;
+		cfg.pipeline_robustness = fc.deviceExtensions.pipeline_robustness;
+		cfg.vertex_attribute_divisor = fc.deviceExtensions.vertex_attribute_divisor;
+		cfg.attachment_feedback_loop_layout = fc.deviceExtensions.attachment_feedback_loop_layout;
+		cfg.attachment_feedback_loop_dynamic_state = fc.deviceExtensions.attachment_feedback_loop_dynamic_state;
+		cfg.pipeline_library = fc.deviceExtensions.pipeline_library;
+		cfg.graphics_pipeline_library = fc.deviceExtensions.graphics_pipeline_library;
+		cfg.gplCap.enabled = fc.deviceExtensions.graphics_pipeline_library;
+		cfg.gplCap.fastLinking = fc.graphicsPipelineLibrary.fastLinking;
+		cfg.gplCap.independentInterpolationDecoration = fc.graphicsPipelineLibrary.independentInterpolationDecoration;
+		return cfg;
+	};
 
-	VkInstanceCreateInfo create_info{};
-	create_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-	create_info.pApplicationInfo = &app_info;
-	create_info.ppEnabledExtensionNames = enabledInstanceExtensions.data();
-	create_info.enabledExtensionCount = enabledInstanceExtensions.size();
-	create_info.ppEnabledLayerNames = m_layerNames.data();
-	create_info.enabledLayerCount = m_layerNames.size();
+	auto applyResolvedConfig = [](const VulkanDeviceConfig::ResolvedDeviceConfig& cfg, FeatureControl& fc) {
+		fc.deviceExtensions.depth_range_unrestricted = cfg.depth_range_unrestricted;
+		fc.deviceExtensions.nv_fill_rectangle = cfg.nv_fill_rectangle;
+		fc.deviceExtensions.pipeline_feedback = cfg.pipeline_feedback;
+		fc.deviceExtensions.pipeline_creation_cache_control = cfg.pipeline_creation_cache_control;
+		fc.deviceExtensions.enable_pipeline_creation_cache_control_ext = cfg.enable_pipeline_creation_cache_control_ext;
+		fc.deviceExtensions.custom_border_color = cfg.custom_border_color;
+		fc.deviceExtensions.custom_border_color_without_format = cfg.custom_border_color_without_format;
+		fc.deviceExtensions.cubic_filter = cfg.cubic_filter;
+		fc.deviceExtensions.external_memory_host = cfg.external_memory_host;
+		fc.deviceExtensions.synchronization2 = cfg.synchronization2;
+		fc.deviceExtensions.dynamic_rendering = cfg.dynamic_rendering;
+		fc.deviceExtensions.shader_float_controls = cfg.shader_float_controls;
+		fc.shaderFloatControls.shaderRoundingModeRTEFloat32 = cfg.shader_rounding_mode_rte_float32;
+		fc.deviceExtensions.present_wait = cfg.present_wait;
+		fc.deviceExtensions.depth_clip_enable = cfg.depth_clip_enable;
+		fc.deviceExtensions.pipeline_robustness = cfg.pipeline_robustness;
+		fc.deviceExtensions.vertex_attribute_divisor = cfg.vertex_attribute_divisor;
+		fc.deviceExtensions.attachment_feedback_loop_layout = cfg.attachment_feedback_loop_layout;
+		fc.deviceExtensions.attachment_feedback_loop_dynamic_state = cfg.attachment_feedback_loop_dynamic_state;
+		fc.deviceExtensions.pipeline_library = cfg.pipeline_library;
+		fc.deviceExtensions.graphics_pipeline_library = cfg.graphics_pipeline_library;
+		fc.graphicsPipelineLibrary.fastLinking = cfg.gplCap.fastLinking;
+		fc.graphicsPipelineLibrary.independentInterpolationDecoration = cfg.gplCap.independentInterpolationDecoration;
+	};
 
-	err = vkCreateInstance(&create_info, nullptr, &m_instance);
-
-	if (err == VK_ERROR_LAYER_NOT_PRESENT) {
-		cemuLog_log(LogType::Force, "Failed to enable vulkan validation (VK_LAYER_KHRONOS_validation)");
-		create_info.enabledLayerCount = 0;
-		err = vkCreateInstance(&create_info, nullptr, &m_instance);
-	}
-
-	if (err != VK_SUCCESS)
-		throw std::runtime_error(fmt::format("Unable to create a Vulkan instance: {}", err));
-
-	if (!InitializeInstanceVulkan(m_instance))
-		throw std::runtime_error("Unable to load instanced Vulkan functions");
-
-	// Workaround for BOTW + RADV. Runes like Magnesis and the camera cause GPU crashes.
-#if BOOST_OS_LINUX
-	uint64 currentTitleId = CafeSystem::GetForegroundTitleId();
-	if (currentTitleId == 0x00050000101c9500 || currentTitleId == 0x00050000101c9400 || currentTitleId == 0x00050000101c9300)
+	VkSurfaceKHR surface = VK_NULL_HANDLE;
+	bool ctorCleanupArmed = true;
+	struct CtorCleanupGuard
 	{
-		LinuxBreathOfTheWildWorkaround(m_instance, &create_info);
-	}
+		VulkanRenderer* self;
+		VkSurfaceKHR* surfacePtr;
+		bool* armed;
+		~CtorCleanupGuard()
+		{
+			if (!(*armed))
+				return;
+			if (*surfacePtr != VK_NULL_HANDLE && self->m_instance != VK_NULL_HANDLE)
+			{
+				vkDestroySurfaceKHR(self->m_instance, *surfacePtr, nullptr);
+				*surfacePtr = VK_NULL_HANDLE;
+			}
+			self->m_dxgi_wrapper.reset();
+			self->memoryManager.reset();
+			if (self->m_logicalDevice != VK_NULL_HANDLE)
+			{
+				vkDestroyDevice(self->m_logicalDevice, nullptr);
+				self->m_logicalDevice = VK_NULL_HANDLE;
+			}
+			if (self->m_instance != VK_NULL_HANDLE)
+			{
+				vkDestroyInstance(self->m_instance, nullptr);
+				self->m_instance = VK_NULL_HANDLE;
+			}
+		}
+	} ctorCleanupGuard{ this, &surface, &ctorCleanupArmed };
+
+	std::optional<std::array<uint8, VK_UUID_SIZE>> selectedDeviceUuid;
+	std::vector<VkDeviceQueueCreateInfo> queueCreateInfos;
+	VkPhysicalDeviceFeatures supportedCoreFeatures{};
+
+	auto initInstanceAndPhysicalDevice = [&](uint32 targetApiVersion, const std::optional<std::array<uint8, VK_UUID_SIZE>>& preferredUuid, bool allowLinuxBotwWorkaround) {
+		m_featureControl = {};
+		m_featureControl.instanceApiVersion = targetApiVersion;
+		std::vector<const char*> enabledInstanceExtensions = CheckInstanceExtensionSupport(m_featureControl);
+
+		VkApplicationInfo app_info{};
+		app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+		app_info.pApplicationName = EMULATOR_NAME;
+		app_info.applicationVersion = VK_MAKE_VERSION(EMULATOR_VERSION_MAJOR, EMULATOR_VERSION_MINOR, EMULATOR_VERSION_PATCH);
+		app_info.pEngineName = EMULATOR_NAME;
+		app_info.engineVersion = app_info.applicationVersion;
+		app_info.apiVersion = targetApiVersion;
+
+		VkInstanceCreateInfo create_info{};
+		create_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+		create_info.pApplicationInfo = &app_info;
+		create_info.ppEnabledExtensionNames = enabledInstanceExtensions.data();
+		create_info.enabledExtensionCount = enabledInstanceExtensions.size();
+		create_info.ppEnabledLayerNames = m_layerNames.data();
+		create_info.enabledLayerCount = m_layerNames.size();
+
+		err = vkCreateInstance(&create_info, nullptr, &m_instance);
+
+		if (err == VK_ERROR_LAYER_NOT_PRESENT)
+		{
+			cemuLog_log(LogType::Force, "Failed to enable vulkan validation (VK_LAYER_KHRONOS_validation)");
+			create_info.enabledLayerCount = 0;
+			err = vkCreateInstance(&create_info, nullptr, &m_instance);
+		}
+
+		if (err != VK_SUCCESS)
+			throw std::runtime_error(fmt::format("Unable to create a Vulkan instance: {}", err));
+
+		if (!InitializeInstanceVulkan(m_instance))
+			throw std::runtime_error("Unable to load instanced Vulkan functions");
+
+		// Workaround for BOTW + RADV. Runes like Magnesis and the camera cause GPU crashes.
+#if BOOST_OS_LINUX
+		if (allowLinuxBotwWorkaround)
+		{
+			uint64 currentTitleId = CafeSystem::GetForegroundTitleId();
+			if (currentTitleId == 0x00050000101c9500 || currentTitleId == 0x00050000101c9400 || currentTitleId == 0x00050000101c9300)
+			{
+				LinuxBreathOfTheWildWorkaround(m_instance, &create_info);
+			}
+		}
+#else
+		(void)allowLinuxBotwWorkaround;
 #endif
 
-	uint32_t device_count = 0;
-	vkEnumeratePhysicalDevices(m_instance, &device_count, nullptr);
-	if (device_count == 0)
-		throw std::runtime_error("Failed to find a GPU with Vulkan support.");
+		uint32_t device_count = 0;
+		vkEnumeratePhysicalDevices(m_instance, &device_count, nullptr);
+		if (device_count == 0)
+			throw std::runtime_error("Failed to find a GPU with Vulkan support.");
 
-	// create tmp surface to create a logical device
-	auto surface = CreateFramebufferSurface(m_instance, WindowSystem::GetWindowInfo().window_main);
+		// create tmp surface to create a logical device
+		surface = CreateFramebufferSurface(m_instance, WindowSystem::GetWindowInfo().window_main);
 
-	auto& config = GetConfig();
-	decltype(config.vk_graphic_device_uuid) zero{};
-	const bool has_device_set = config.vk_graphic_device_uuid != zero;
+		auto& config = GetConfig();
+		decltype(config.vk_graphic_device_uuid) zero{};
+		const bool has_device_set = preferredUuid.has_value() || (config.vk_graphic_device_uuid != zero);
+		const uint8* targetUuidBytes = preferredUuid.has_value()
+			? preferredUuid->data()
+			: config.vk_graphic_device_uuid.data();
 
-	VkPhysicalDevice fallbackDevice = VK_NULL_HANDLE;
-	std::string fallbackDeviceName = "";
+		VkPhysicalDevice fallbackDevice = VK_NULL_HANDLE;
+		std::string fallbackDeviceName = "";
+		std::array<uint8, VK_UUID_SIZE> fallbackDeviceUuid{};
+		m_physicalDevice = VK_NULL_HANDLE;
 
-	std::vector<VkPhysicalDevice> devices(device_count);
-	vkEnumeratePhysicalDevices(m_instance, &device_count, devices.data());
-	for (const auto& device : devices)
-	{
-		if (IsDeviceSuitable(surface, device))
+		std::vector<VkPhysicalDevice> devices(device_count);
+		vkEnumeratePhysicalDevices(m_instance, &device_count, devices.data());
+		for (const auto& device : devices)
+		{
+			if (IsDeviceSuitable(surface, device))
+			{
+				VkPhysicalDeviceIDProperties physDeviceIDProps = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
+				VkPhysicalDeviceProperties2 physDeviceProps = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+				physDeviceProps.pNext = &physDeviceIDProps;
+				vkGetPhysicalDeviceProperties2(device, &physDeviceProps);
+
+				if (fallbackDevice == VK_NULL_HANDLE)
+				{
+					fallbackDevice = device;
+					fallbackDeviceName = physDeviceProps.properties.deviceName;
+					memcpy(fallbackDeviceUuid.data(), physDeviceIDProps.deviceUUID, VK_UUID_SIZE);
+				}
+
+				if (has_device_set)
+				{
+					if (memcmp(targetUuidBytes, physDeviceIDProps.deviceUUID, VK_UUID_SIZE) != 0)
+						continue;
+				}
+
+				m_physicalDevice = device;
+				m_selectedDeviceName = physDeviceProps.properties.deviceName;
+				std::array<uint8, VK_UUID_SIZE> matchedUuid{};
+				memcpy(matchedUuid.data(), physDeviceIDProps.deviceUUID, VK_UUID_SIZE);
+				selectedDeviceUuid = matchedUuid;
+				break;
+			}
+		}
+
+		if (m_physicalDevice == VK_NULL_HANDLE && fallbackDevice != VK_NULL_HANDLE)
+		{
+			if (!preferredUuid.has_value())
+			{
+				cemuLog_log(LogType::Force, "The selected GPU could not be found or is not suitable. Falling back to first available device instead");
+				config.vk_graphic_device_uuid = {}; // resetting device selection
+			}
+			m_physicalDevice = fallbackDevice;
+			m_selectedDeviceName = fallbackDeviceName;
+			selectedDeviceUuid = fallbackDeviceUuid;
+		}
+		else if (m_physicalDevice == VK_NULL_HANDLE)
+		{
+			cemuLog_log(LogType::Force, "No physical GPU could be found with the required extensions and swap chain support.");
+			throw std::runtime_error("No physical GPU could be found with the required extensions and swap chain support.");
+		}
+
+		CheckDeviceExtensionSupport(m_physicalDevice, m_featureControl); // todo - merge this with GetDeviceFeatures and separate from IsDeviceSuitable?
+
+		DetermineVendor();
+		GetDeviceFeatures();
+
+		// init memory manager
+		memoryManager.reset(new VKRMemoryManager(this));
+
+		try
 		{
 			VkPhysicalDeviceIDProperties physDeviceIDProps = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
 			VkPhysicalDeviceProperties2 physDeviceProps = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
 			physDeviceProps.pNext = &physDeviceIDProps;
-			vkGetPhysicalDeviceProperties2(device, &physDeviceProps);
+			vkGetPhysicalDeviceProperties2(m_physicalDevice, &physDeviceProps);
 
-			if (fallbackDevice == VK_NULL_HANDLE)
-			{
-				fallbackDevice = device;
-				fallbackDeviceName = physDeviceProps.properties.deviceName;
-			}
-
-			if (has_device_set)
-			{
-				if (memcmp(config.vk_graphic_device_uuid.data(), physDeviceIDProps.deviceUUID, VK_UUID_SIZE) != 0)
-					continue;
-			}
-
-			m_physicalDevice = device;
-			m_selectedDeviceName = physDeviceProps.properties.deviceName;
-			break;
+			#if BOOST_OS_WINDOWS
+			m_dxgi_wrapper = std::make_unique<DXGIWrapper>(physDeviceIDProps.deviceLUID);
+			#endif
 		}
-	}
+		catch (const std::exception& ex)
+		{
+			cemuLog_log(LogType::Force, "can't create dxgi wrapper: {}", ex.what());
+		}
 
-	if (m_physicalDevice == VK_NULL_HANDLE && fallbackDevice != VK_NULL_HANDLE)
+		m_indices = FindQueueFamilies(surface, m_physicalDevice);
+		std::set<int> uniqueQueueFamilies = { m_indices.graphicsFamily, m_indices.presentFamily };
+		queueCreateInfos = CreateQueueCreateInfos(uniqueQueueFamilies);
+
+		VkPhysicalDeviceFeatures2 deviceFeatures2 = {};
+		deviceFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+		vkGetPhysicalDeviceFeatures2(m_physicalDevice, &deviceFeatures2);
+		supportedCoreFeatures = deviceFeatures2.features;
+	};
+
+	initInstanceAndPhysicalDevice(apiVersion, std::nullopt, /*allowLinuxBotwWorkaround=*/true);
+
+	if (!supportedCoreFeatures.logicOp)
 	{
-		cemuLog_log(LogType::Force, "The selected GPU could not be found or is not suitable. Falling back to first available device instead");
-		m_physicalDevice = fallbackDevice;
-		m_selectedDeviceName = fallbackDeviceName;
-		config.vk_graphic_device_uuid = {}; // resetting device selection
-	}
-	else if (m_physicalDevice == VK_NULL_HANDLE)
-	{
-		cemuLog_log(LogType::Force, "No physical GPU could be found with the required extensions and swap chain support.");
-		throw std::runtime_error("No physical GPU could be found with the required extensions and swap chain support.");
-	}
-
-	CheckDeviceExtensionSupport(m_physicalDevice, m_featureControl); // todo - merge this with GetDeviceFeatures and separate from IsDeviceSuitable?
-
-	DetermineVendor();
-	GetDeviceFeatures();
-
-	// init memory manager
-	memoryManager.reset(new VKRMemoryManager(this));
-
-	try
-	{
-		VkPhysicalDeviceIDProperties physDeviceIDProps = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
-		VkPhysicalDeviceProperties2 physDeviceProps = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
-		physDeviceProps.pNext = &physDeviceIDProps;
-		vkGetPhysicalDeviceProperties2(m_physicalDevice, &physDeviceProps);
-
-		#if BOOST_OS_WINDOWS
-		m_dxgi_wrapper = std::make_unique<DXGIWrapper>(physDeviceIDProps.deviceLUID);
-		#endif
-	}
-	catch (const std::exception& ex)
-	{
-		cemuLog_log(LogType::Force, "can't create dxgi wrapper: {}", ex.what());
-	}
-
-	// create logical device
-	m_indices = FindQueueFamilies(surface, m_physicalDevice);
-	std::set<int> uniqueQueueFamilies = { m_indices.graphicsFamily, m_indices.presentFamily };
-	std::vector<VkDeviceQueueCreateInfo> queueCreateInfos = CreateQueueCreateInfos(uniqueQueueFamilies);
-	VkPhysicalDeviceFeatures deviceFeatures = {};
-	VkPhysicalDeviceFeatures2 deviceFeatures2 = {};
-	deviceFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-	vkGetPhysicalDeviceFeatures2(m_physicalDevice, &deviceFeatures2);
-
-	deviceFeatures.independentBlend = VK_TRUE;
-	deviceFeatures.samplerAnisotropy = VK_TRUE;
-	deviceFeatures.imageCubeArray = VK_TRUE;
-	//moltenVK supports logicOp via private api
-	deviceFeatures.logicOp = deviceFeatures2.features.logicOp;
-	if (!deviceFeatures.logicOp) {
 		cemuLog_log(LogType::Force, "LogicOp not supported by the driver, some rendering issues might occur");
 #if BOOST_OS_MACOS
 		cemuLog_log(LogType::Force, "Install the privateapi variant of MoltenVK to get logicOp support on macOS");
 #endif
 	}
-	deviceFeatures.geometryShader = deviceFeatures2.features.geometryShader;
-	m_featureControl.geometryShader = deviceFeatures.geometryShader == VK_TRUE;
-	m_graphicsShaderStageMask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-	if (m_featureControl.geometryShader)
-		m_graphicsShaderStageMask |= VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
-	deviceFeatures.occlusionQueryPrecise = VK_TRUE;
-	deviceFeatures.depthClamp = VK_TRUE;
-	deviceFeatures.depthBiasClamp = VK_TRUE;
-
-	if (m_featureControl.deviceExtensions.pipeline_robustness)
-	{
-		deviceFeatures.robustBufferAccess = VK_FALSE;
-	}
-	else
-	{
+	if (!m_featureControl.deviceExtensions.pipeline_robustness)
 		cemuLog_log(LogType::Force, "VK_EXT_pipeline_robustness not supported. Falling back to robustBufferAccess");
-		deviceFeatures.robustBufferAccess = VK_TRUE;
-	}
-
-	deviceFeatures.vertexPipelineStoresAndAtomics = deviceFeatures2.features.vertexPipelineStoresAndAtomics;
-	if (!deviceFeatures.vertexPipelineStoresAndAtomics)
+	if (!supportedCoreFeatures.vertexPipelineStoresAndAtomics)
 		cemuLog_log(LogType::Force, "vertexPipelineStoresAndAtomics not supported by the driver. Games which use the streamout feature will not render correctly");
-
-	if(!m_featureControl.geometryShader)
+	if (!supportedCoreFeatures.geometryShader)
 		cemuLog_log(LogType::Force, "Geometry shaders are not supported by the driver. Games which use geometry shaders will not render correctly");
 
-	void* deviceExtensionFeatures = nullptr;
+	// Staged logical device creation:
+	//   Stage1_Full                    -> spec-compliant full optional feature set
+	//   Stage2_MinimalExtensions       -> required extensions only, pNext=nullptr
+	//   Stage3a_NoImplicitLayers_Full  -> clean VkInstance (VK_LOADER_LAYERS_DISABLE=~implicit~, api<=1.3), full extensions
+	//   Stage3b_NoImplicitLayers_Minimal -> clean VkInstance, required extensions only
+	auto currentFullConfig = extractResolvedConfig(m_featureControl);
+	auto stage = VulkanDeviceConfig::DeviceCreationStage::Stage1_Full;
+	bool implicitLayersIsolated = false;
+	VkResult result = VK_ERROR_INITIALIZATION_FAILED;
 
-	// enable VK_EXT_pipeline_creation_cache_control
-	VkPhysicalDevicePipelineCreationCacheControlFeaturesEXT cacheControlFeature{};
-	if (m_featureControl.deviceExtensions.pipeline_creation_cache_control)
+	while (stage != VulkanDeviceConfig::DeviceCreationStage::Failed)
 	{
-		cacheControlFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT;
-		cacheControlFeature.pNext = deviceExtensionFeatures;
-		deviceExtensionFeatures = &cacheControlFeature;
-		cacheControlFeature.pipelineCreationCacheControl = VK_TRUE;
-	}
-	// enable VK_EXT_custom_border_color
-	VkPhysicalDeviceCustomBorderColorFeaturesEXT customBorderColorFeature{};
-	if (m_featureControl.deviceExtensions.custom_border_color_without_format)
-	{
-		customBorderColorFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT;
-		customBorderColorFeature.pNext = deviceExtensionFeatures;
-		deviceExtensionFeatures = &customBorderColorFeature;
-		customBorderColorFeature.customBorderColors = VK_TRUE;
-		customBorderColorFeature.customBorderColorWithoutFormat = VK_TRUE;
-	}
-	// enable VK_KHR_present_id
-	VkPhysicalDevicePresentIdFeaturesKHR presentIdFeature{};
-	if(m_featureControl.deviceExtensions.present_wait)
-	{
-		presentIdFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR;
-		presentIdFeature.pNext = deviceExtensionFeatures;
-		deviceExtensionFeatures = &presentIdFeature;
-		presentIdFeature.presentId = VK_TRUE;
-	}
-	// enable VK_KHR_present_wait
-	VkPhysicalDevicePresentWaitFeaturesKHR presentWaitFeature{};
-	if(m_featureControl.deviceExtensions.present_wait)
-	{
-		presentWaitFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR;
-		presentWaitFeature.pNext = deviceExtensionFeatures;
-		deviceExtensionFeatures = &presentWaitFeature;
-		presentWaitFeature.presentWait = VK_TRUE;
-	}
-	// enable VK_EXT_pipeline_robustness
-	VkPhysicalDevicePipelineRobustnessFeaturesEXT pipelineRobustnessFeature{};
-	if (m_featureControl.deviceExtensions.pipeline_robustness)
-	{
-		pipelineRobustnessFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT;
-		pipelineRobustnessFeature.pNext = deviceExtensionFeatures;
-		deviceExtensionFeatures = &pipelineRobustnessFeature;
-		pipelineRobustnessFeature.pipelineRobustness = VK_TRUE;
-	}
-	// enable attachment feedback loop layout + dynamic state if both are supported
-	VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT attachmentFeedbackLoopLayoutFeature{};
-	VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT attachmentFeedbackLoopDynamicStateFeature{};
-	if (UseAttachmentFeedbackLoop())
-	{
-		attachmentFeedbackLoopLayoutFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT;
-		attachmentFeedbackLoopLayoutFeature.pNext = deviceExtensionFeatures;
-		deviceExtensionFeatures = &attachmentFeedbackLoopLayoutFeature;
-		attachmentFeedbackLoopLayoutFeature.attachmentFeedbackLoopLayout = VK_TRUE;
+		const auto attemptConfig = VulkanDeviceConfig::IsMinimalStage(stage)
+			? VulkanDeviceConfig::StripOptionalFeaturesForSafeFallback(currentFullConfig)
+			: currentFullConfig;
+		applyResolvedConfig(attemptConfig, m_featureControl);
 
-		attachmentFeedbackLoopDynamicStateFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_FEATURES_EXT;
-		attachmentFeedbackLoopDynamicStateFeature.pNext = deviceExtensionFeatures;
-		deviceExtensionFeatures = &attachmentFeedbackLoopDynamicStateFeature;
-		attachmentFeedbackLoopDynamicStateFeature.attachmentFeedbackLoopDynamicState = VK_TRUE;
+		const VkPhysicalDeviceFeatures deviceFeatures =
+			VulkanDeviceConfig::BuildCoreDeviceFeatures(supportedCoreFeatures, attemptConfig.pipeline_robustness);
+		m_featureControl.geometryShader = deviceFeatures.geometryShader == VK_TRUE;
+		m_graphicsShaderStageMask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+		if (m_featureControl.geometryShader)
+			m_graphicsShaderStageMask |= VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
+
+		VulkanDeviceConfig::DeviceFeatureChain featureChain;
+		const void* deviceExtensionFeatures = featureChain.Build(attemptConfig);
+
+		std::vector<const char*> used_extensions;
+		VkDeviceCreateInfo createInfo = CreateDeviceCreateInfo(queueCreateInfos, deviceFeatures, deviceExtensionFeatures, used_extensions);
+
+		result = vkCreateDevice(m_physicalDevice, &createInfo, nullptr, &m_logicalDevice);
+		if (result == VK_SUCCESS)
+		{
+			if (stage != VulkanDeviceConfig::DeviceCreationStage::Stage1_Full)
+			{
+				cemuLog_log(LogType::Force, "Vulkan: Logical device created via recovery stage {} (extensions={}, pNextFeatures={})",
+					VulkanDeviceConfig::StageName(stage),
+					used_extensions.size(),
+					JoinCStringList(VulkanDeviceConfig::DescribeEnabledFeatureChain(attemptConfig)));
+			}
+			break;
+		}
+
+		cemuLog_log(LogType::Force,
+			"Vulkan: vkCreateDevice failed at {} (error={}, gpu={}, vendor=0x{:04x}, device=0x{:04x}, driverId={}, instanceApi={}.{}, deviceApi={}.{})",
+			VulkanDeviceConfig::StageName(stage),
+			static_cast<sint32>(result),
+			m_selectedDeviceName,
+			m_featureControl.vendorId,
+			m_featureControl.deviceId,
+			static_cast<uint32_t>(m_featureControl.driverId),
+			VK_API_VERSION_MAJOR(m_featureControl.instanceApiVersion),
+			VK_API_VERSION_MINOR(m_featureControl.instanceApiVersion),
+			VK_API_VERSION_MAJOR(m_featureControl.deviceApiVersion),
+			VK_API_VERSION_MINOR(m_featureControl.deviceApiVersion));
+		cemuLog_log(LogType::Force, "Vulkan: {} requested extensions ({}): {}",
+			VulkanDeviceConfig::StageName(stage),
+			used_extensions.size(),
+			JoinCStringList(used_extensions));
+		cemuLog_log(LogType::Force, "Vulkan: {} pNext features: {}",
+			VulkanDeviceConfig::StageName(stage),
+			JoinCStringList(VulkanDeviceConfig::DescribeEnabledFeatureChain(attemptConfig)));
+		if (stage == VulkanDeviceConfig::DeviceCreationStage::Stage1_Full)
+		{
+			const auto visibleLayers = QueryVisibleVulkanInstanceLayers();
+			cemuLog_log(LogType::Force, "Vulkan: Visible instance layers ({}): {}",
+				visibleLayers.size(), JoinStringList(visibleLayers));
+#if BOOST_OS_WINDOWS
+			const auto implicitManifests = QueryWindowsEnabledImplicitLayerManifestBasenames();
+			cemuLog_log(LogType::Force, "Vulkan: Enabled Windows implicit layer manifests ({}): {}",
+				implicitManifests.size(), JoinStringList(implicitManifests));
+#endif
+		}
+
+		const auto existingLayersDisable = ReadProcessEnvVar("VK_LOADER_LAYERS_DISABLE");
+		const auto nextLayersDisable = VulkanDeviceConfig::BuildImplicitLayerDisableEnvValue(
+			existingLayersDisable ? existingLayersDisable->c_str() : nullptr);
+		const uint32 safeApiVersion = VulkanDeviceConfig::ComputeSafeFallbackInstanceApiVersion(apiVersion);
+		const bool canIsolateLayersOrApi = !implicitLayersIsolated &&
+			(nextLayersDisable.has_value() || safeApiVersion < m_featureControl.instanceApiVersion);
+
+		const auto nextStage = VulkanDeviceConfig::NextCreationStage(
+			stage,
+			currentFullConfig.HasAnyOptionalExtensionsOrFeatures(),
+			canIsolateLayersOrApi);
+		if (nextStage == VulkanDeviceConfig::DeviceCreationStage::Failed)
+			break;
+
+		if (VulkanDeviceConfig::RequiresInstanceRebuild(nextStage))
+		{
+			implicitLayersIsolated = true;
+			if (surface != VK_NULL_HANDLE)
+			{
+				vkDestroySurfaceKHR(m_instance, surface, nullptr);
+				surface = VK_NULL_HANDLE;
+			}
+			m_dxgi_wrapper.reset();
+			memoryManager.reset();
+			if (m_instance != VK_NULL_HANDLE)
+			{
+				vkDestroyInstance(m_instance, nullptr);
+				m_instance = VK_NULL_HANDLE;
+			}
+			m_physicalDevice = VK_NULL_HANDLE;
+
+			if (nextLayersDisable.has_value())
+			{
+				cemuLog_log(LogType::Force, "Vulkan: Retrying instance creation with VK_LOADER_LAYERS_DISABLE={}", *nextLayersDisable);
+				SetProcessEnvVar("VK_LOADER_LAYERS_DISABLE", nextLayersDisable->c_str());
+			}
+			if (safeApiVersion < apiVersion)
+			{
+				cemuLog_log(LogType::Force, "Vulkan: Clamping fallback instance API version from {}.{} to {}.{}",
+					VK_API_VERSION_MAJOR(apiVersion), VK_API_VERSION_MINOR(apiVersion),
+					VK_API_VERSION_MAJOR(safeApiVersion), VK_API_VERSION_MINOR(safeApiVersion));
+			}
+
+			try
+			{
+				initInstanceAndPhysicalDevice(safeApiVersion, selectedDeviceUuid, /*allowLinuxBotwWorkaround=*/false);
+				currentFullConfig = extractResolvedConfig(m_featureControl);
+			}
+			catch (const std::exception& ex)
+			{
+				cemuLog_log(LogType::Force, "Vulkan: Stage 3 layer-isolated instance rebuild failed: {}", ex.what());
+				break;
+			}
+		}
+
+		stage = nextStage;
 	}
 
-	// enable VK_KHR_vertex_attribute_divisor
-	VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR vertexAttributeDivisorFeature{};
-	if (m_featureControl.deviceExtensions.vertex_attribute_divisor)
-	{
-		vertexAttributeDivisorFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_KHR;
-		vertexAttributeDivisorFeature.pNext = deviceExtensionFeatures;
-		deviceExtensionFeatures = &vertexAttributeDivisorFeature;
-		vertexAttributeDivisorFeature.vertexAttributeInstanceRateDivisor = VK_TRUE;
-	}
-
-	// enable VK_EXT_graphics_pipeline_library
-	VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gplDeviceFeature{};
-	if (m_featureControl.deviceExtensions.graphics_pipeline_library)
-	{
-		gplDeviceFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT;
-		gplDeviceFeature.pNext = deviceExtensionFeatures;
-		deviceExtensionFeatures = &gplDeviceFeature;
-		gplDeviceFeature.graphicsPipelineLibrary = VK_TRUE;
-	}
-
-	std::vector<const char*> used_extensions;
-	VkDeviceCreateInfo createInfo = CreateDeviceCreateInfo(queueCreateInfos, deviceFeatures, deviceExtensionFeatures, used_extensions);
-
-	VkResult result = vkCreateDevice(m_physicalDevice, &createInfo, nullptr, &m_logicalDevice);
-	if (result != VK_SUCCESS)
+	if (m_logicalDevice == VK_NULL_HANDLE)
 	{
 		cemuLog_log(LogType::Force, "Vulkan: Unable to create a logical device. Error {}", (sint32)result);
 		throw std::runtime_error(fmt::format("Unable to create a logical device: {}", result));
@@ -885,6 +1206,8 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 	vkGetDeviceQueue(m_logicalDevice, m_indices.graphicsFamily, 0, &m_presentQueue);
 
 	vkDestroySurfaceKHR(m_instance, surface, nullptr);
+	surface = VK_NULL_HANDLE;
+	ctorCleanupArmed = false;
 
 	if (useValidationLayer && m_featureControl.instanceExtensions.debug_utils)
 	{
@@ -1746,50 +2069,28 @@ std::vector<VkDeviceQueueCreateInfo> VulkanRenderer::CreateQueueCreateInfos(cons
 
 VkDeviceCreateInfo VulkanRenderer::CreateDeviceCreateInfo(const std::vector<VkDeviceQueueCreateInfo>& queueCreateInfos, const VkPhysicalDeviceFeatures& deviceFeatures, const void* deviceExtensionStructs, std::vector<const char*>& used_extensions) const
 {
-	used_extensions = kRequiredDeviceExtensions;
-	if (m_featureControl.deviceExtensions.tooling_info)
-		used_extensions.emplace_back(VK_EXT_TOOLING_INFO_EXTENSION_NAME);
-	if (m_featureControl.deviceExtensions.depth_range_unrestricted)
-		used_extensions.emplace_back(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
-	if (m_featureControl.deviceExtensions.nv_fill_rectangle)
-		used_extensions.emplace_back(VK_NV_FILL_RECTANGLE_EXTENSION_NAME);
-	if (m_featureControl.deviceExtensions.pipeline_feedback)
-		used_extensions.emplace_back(VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
-	if (m_featureControl.deviceExtensions.cubic_filter)
-		used_extensions.emplace_back(VK_EXT_FILTER_CUBIC_EXTENSION_NAME);
-	if (m_featureControl.deviceExtensions.custom_border_color)
-		used_extensions.emplace_back(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
-	if (m_featureControl.deviceExtensions.driver_properties)
-		used_extensions.emplace_back(VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME);
-	if (m_featureControl.deviceExtensions.external_memory_host)
-		used_extensions.emplace_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
-	if (m_featureControl.deviceExtensions.synchronization2)
-		used_extensions.emplace_back(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
-	if (m_featureControl.deviceExtensions.dynamic_rendering)
-		used_extensions.emplace_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
-	if (m_featureControl.deviceExtensions.shader_float_controls)
-		used_extensions.emplace_back(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
-	if (m_featureControl.deviceExtensions.depth_clip_enable)
-		used_extensions.emplace_back(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
-	if (m_featureControl.deviceExtensions.present_wait)
-	{
-		used_extensions.emplace_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
-		used_extensions.emplace_back(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
-	}
-	if (m_featureControl.deviceExtensions.pipeline_robustness)
-		used_extensions.emplace_back(VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME);
-	if (m_featureControl.deviceExtensions.vertex_attribute_divisor)
-		used_extensions.emplace_back(VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
-	if (UseAttachmentFeedbackLoop())
-	{
-		used_extensions.emplace_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
-		used_extensions.emplace_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
-	}
-	if (m_featureControl.deviceExtensions.graphics_pipeline_library)
-	{
-		used_extensions.emplace_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
-		used_extensions.emplace_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
-	}
+	VulkanDeviceConfig::ResolvedDeviceConfig cfg{};
+	cfg.depth_range_unrestricted = m_featureControl.deviceExtensions.depth_range_unrestricted;
+	cfg.nv_fill_rectangle = m_featureControl.deviceExtensions.nv_fill_rectangle;
+	cfg.pipeline_feedback = m_featureControl.deviceExtensions.pipeline_feedback;
+	cfg.pipeline_creation_cache_control = m_featureControl.deviceExtensions.pipeline_creation_cache_control;
+	cfg.enable_pipeline_creation_cache_control_ext = m_featureControl.deviceExtensions.enable_pipeline_creation_cache_control_ext;
+	cfg.custom_border_color = m_featureControl.deviceExtensions.custom_border_color;
+	cfg.custom_border_color_without_format = m_featureControl.deviceExtensions.custom_border_color_without_format;
+	cfg.cubic_filter = m_featureControl.deviceExtensions.cubic_filter;
+	cfg.external_memory_host = m_featureControl.deviceExtensions.external_memory_host;
+	cfg.synchronization2 = m_featureControl.deviceExtensions.synchronization2;
+	cfg.dynamic_rendering = m_featureControl.deviceExtensions.dynamic_rendering;
+	cfg.shader_float_controls = m_featureControl.deviceExtensions.shader_float_controls;
+	cfg.present_wait = m_featureControl.deviceExtensions.present_wait;
+	cfg.depth_clip_enable = m_featureControl.deviceExtensions.depth_clip_enable;
+	cfg.pipeline_robustness = m_featureControl.deviceExtensions.pipeline_robustness;
+	cfg.vertex_attribute_divisor = m_featureControl.deviceExtensions.vertex_attribute_divisor;
+	cfg.attachment_feedback_loop_layout = m_featureControl.deviceExtensions.attachment_feedback_loop_layout;
+	cfg.attachment_feedback_loop_dynamic_state = m_featureControl.deviceExtensions.attachment_feedback_loop_dynamic_state;
+	cfg.pipeline_library = m_featureControl.deviceExtensions.pipeline_library;
+	cfg.graphics_pipeline_library = m_featureControl.deviceExtensions.graphics_pipeline_library;
+	used_extensions = VulkanDeviceConfig::BuildDeviceExtensionNames(cfg);
 
 	VkDeviceCreateInfo createInfo{};
 	createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -1878,11 +2179,12 @@ bool VulkanRenderer::CheckDeviceExtensionSupport(const VkPhysicalDevice device, 
 	info.deviceExtensions.depth_range_unrestricted = isExtensionAvailable(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
 	info.deviceExtensions.nv_fill_rectangle = isExtensionAvailable(VK_NV_FILL_RECTANGLE_EXTENSION_NAME);
 	info.deviceExtensions.pipeline_feedback = isExtensionAvailable(VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
+	info.deviceExtensions.pipeline_creation_cache_control_ext = isExtensionAvailable(VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME);
 	info.deviceExtensions.cubic_filter = isExtensionAvailable(VK_EXT_FILTER_CUBIC_EXTENSION_NAME);
 	info.deviceExtensions.custom_border_color = isExtensionAvailable(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
 	info.deviceExtensions.driver_properties = isExtensionAvailable(VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME);
 	info.deviceExtensions.external_memory_host = isExtensionAvailable(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
-	info.deviceExtensions.synchronization2 = isExtensionAvailable(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+	info.deviceExtensions.synchronization2 = false; // unused by Cemu renderer
 	info.deviceExtensions.shader_float_controls = isExtensionAvailable(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
 	info.deviceExtensions.dynamic_rendering = false; // isExtensionAvailable(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
 	info.deviceExtensions.depth_clip_enable = isExtensionAvailable(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);

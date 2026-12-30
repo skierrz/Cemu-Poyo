@@ -863,6 +863,18 @@ if(CEMU_BUILD_TESTS AND ENABLE_VULKAN)
 	endif()
 	add_test(NAME CemuVulkanGplStateKey COMMAND CemuVulkanGplStateKeyTest)
 
+	add_executable(CemuVulkanDeviceConfigTest
+		tests/vulkan_device_config_test.cpp
+	)
+	target_include_directories(CemuVulkanDeviceConfigTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+		${CMAKE_CURRENT_SOURCE_DIR}/dependencies/Vulkan-Headers/include
+	)
+	if(MSVC)
+		set_property(TARGET CemuVulkanDeviceConfigTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuVulkanDeviceConfig COMMAND CemuVulkanDeviceConfigTest)
+
 	add_executable(CemuVkrUploadBufferFallbackTest
 		tests/vkr_upload_buffer_fallback_test.cpp
 	)
