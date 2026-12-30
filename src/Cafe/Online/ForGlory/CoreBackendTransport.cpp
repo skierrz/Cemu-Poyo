@@ -1881,7 +1881,8 @@ namespace ForGloryOnline::CoreBackend
 
 		void WiiuNetCoreTransport::StopSession(bool preserveTransport)
 		{
-			CancelPreMatchAsync();
+			if (!preserveTransport)
+				CancelPreMatchAsync();
 			std::lock_guard lk(m_mtx);
 			m_savedFrame0 = false;
 			ResetChecksumRing();

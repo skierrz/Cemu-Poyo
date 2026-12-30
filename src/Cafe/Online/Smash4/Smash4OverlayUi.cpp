@@ -1270,10 +1270,13 @@ namespace
 			return;
 
 		const auto& pal = Pal();
-		const std::string modeLbl = s4.modeLabel.empty() ? "ONLINE" : s4.modeLabel;
-		const std::string statusLbl = s4.statusLine.empty() ? "Searching for opponent" : s4.statusLine;
-		const bool isUnranked = modeLbl.find("UNRANKED") != std::string::npos || modeLbl.find("Unranked") != std::string::npos;
-		const bool isRanked = !isUnranked && (modeLbl.find("RANKED") != std::string::npos || modeLbl.find("Ranked") != std::string::npos);
+		const auto pillCopy = Smash4Online::ResolveWaitingRoomPillCopy(
+			s4.inRoomMode, s4.modeLabel, s4.statusLine);
+		const std::string& modeLbl = pillCopy.modeLabel;
+		const std::string& statusLbl = pillCopy.statusLine;
+		const char* cancelTail = pillCopy.cancelTail;
+		const bool isUnranked = !pillCopy.isRoomPill && (modeLbl.find("UNRANKED") != std::string::npos || modeLbl.find("Unranked") != std::string::npos);
+		const bool isRanked = !pillCopy.isRoomPill && !isUnranked && (modeLbl.find("RANKED") != std::string::npos || modeLbl.find("Ranked") != std::string::npos);
 		const ImU32 modeAccent = isRanked ? pal.accentRanked : (isUnranked ? pal.accentUnranked : pal.accentGold);
 		// Pure Wii U red has lower perceived luminance on dark charcoal than emerald; lift text slightly while keeping the pill border pure For Glory red.
 		const ImU32 modeTextCol = isRanked ? MixColor(pal.accentRanked, IM_COL32(255, 196, 196, 255), 0.34f) : modeAccent;
@@ -1295,12 +1298,12 @@ namespace
 		const float divThick = std::max(2.0f, std::round(1.5f * v.sc));
 		const float sepW = divGap * 2.0f + divThick;
 		// Optical right-bearing compensation on bold Folk uppercase digits ("1V1") so Divider 1 sits visually centered.
-		const float wMode = std::max(1.0f, std::round(modeFont->CalcTextSizeA(modeSz, FLT_MAX, 0.0f, modeLbl.c_str()).x - 3.0f * v.sc));
+		const float wMode = std::max(1.0f, std::round(modeFont->CalcTextSizeA(modeSz, FLT_MAX, 0.0f, modeLbl.c_str()).x - (pillCopy.isRoomPill ? 0.0f : 3.0f * v.sc)));
 		const float wStatus = std::round(statusFont->CalcTextSizeA(sz, FLT_MAX, 0.0f, statusLbl.c_str()).x);
 		const float wHold = std::round(cancelFont->CalcTextSizeA(sz, FLT_MAX, 0.0f, cancelVerb).x);
 		const float badgeGap = std::round(2.5f * v.sc);
 		const float wBtn = CalcButtonBadgeWidth(startCapFont, v.icons, bSz, cancelBtn, v.isGc);
-		const float wTail = std::round(cancelFont->CalcTextSizeA(sz, FLT_MAX, 0.0f, " to cancel").x);
+		const float wTail = std::round(cancelFont->CalcTextSizeA(sz, FLT_MAX, 0.0f, cancelTail).x);
 		const float padX = std::round(18.0f * v.sc);
 		const float pillW = std::round(wMode + sepW + wStatus + sepW + wHold + badgeGap + wBtn + badgeGap + wTail + padX * 2.0f);
 		const float badgeH = std::ceil(bSz * 1.32f);
@@ -1341,7 +1344,7 @@ namespace
 		const ImU32 startBg = showingHoldBar ? pal.accentRed : 0u;
 		tx += DrawButtonBadge(v.dl, startCapFont, v.icons, bSz, ImVec2(std::round(tx), std::round(rowCenterY - badgeH * 0.5f)), cancelBtn, startBg, pal.textPrimary, v.isGc);
 		tx += badgeGap;
-		AddShadowText(v.dl, cancelFont, sz, ImVec2(tx, ty), cancelTxtCol, " to cancel", nullptr, 220);
+		AddShadowText(v.dl, cancelFont, sz, ImVec2(tx, ty), cancelTxtCol, cancelTail, nullptr, 220);
 		if (showingHoldBar)
 		{
 			// True semicircular rounded-capsule recessed progress meter with balanced bottom clearance

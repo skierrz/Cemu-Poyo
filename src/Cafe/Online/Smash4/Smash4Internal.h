@@ -387,6 +387,20 @@ namespace Smash4Online::Detail
 		std::atomic<bool> awaiting{ false };
 	};
 
+	struct WaitingRoomRuntimeState
+	{
+		std::atomic<bool> isRoomWaiting{ false };
+		std::atomic<uint8_t> activatedFighterMask{ 0u };
+		std::atomic<bool> exitPreserveTransport{ false };
+
+		void ResetAll() noexcept
+		{
+			isRoomWaiting.store(false, std::memory_order_release);
+			activatedFighterMask.store(0u, std::memory_order_release);
+			exitPreserveTransport.store(false, std::memory_order_release);
+		}
+	};
+
 	struct PostStrikeCharPickState
 	{
 		bool active = false;
@@ -397,6 +411,7 @@ namespace Smash4Online::Detail
 	};
 
 	extern PracticeQueueAckState g_practiceQueueAck;
+	extern WaitingRoomRuntimeState g_waitingRoomState;
 	extern std::atomic<bool> g_pendingExitPracticeToCss;
 	extern PostStrikeCharPickState g_postStrikeCharPick;
 	extern std::atomic<bool> g_forceClear1v1P2Panel;
@@ -1267,6 +1282,8 @@ namespace Smash4Online::Detail
 	void RefreshBtn02EmblemNative(PoyoBridge::GuestHookContext& ctx, uint32_t cssThis) noexcept;
 	void SyncCssHeaderRuleControls(PoyoBridge::GuestHookContext& ctx, uint32_t cssThis, bool canEditRules, bool isRoom) noexcept;
 	void TriggerOnlineCssStart();
+	void ExitRoomWaitingRoomToCss() noexcept;
+	bool HasAllPracticeQueueCapabilities() noexcept;
 	PoyoBridge::GuestHookAction HookCursorIdxToSlot(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCursorMgrTryJoinPad(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCursorMgrActivateCursor(PoyoBridge::GuestHookContext& ctx, void*) noexcept;

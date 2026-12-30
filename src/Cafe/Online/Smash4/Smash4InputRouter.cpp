@@ -1251,7 +1251,10 @@ namespace Smash4Online
 						const auto cue = EvaluatePracticeCancelHoldSfx(prevMaxHold, 0, true);
 						if (cue.shouldPlay)
 							g_practiceCancelSfx.Enqueue(cue.seCode, cue.pitchCents);
-						CancelMatchmaking();
+						if (g_waitingRoomState.isRoomWaiting.load(std::memory_order_acquire))
+							ExitRoomWaitingRoomToCss();
+						else
+							CancelMatchmaking();
 					}
 					else
 					{

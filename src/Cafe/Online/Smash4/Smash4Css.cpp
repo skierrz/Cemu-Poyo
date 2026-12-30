@@ -4541,10 +4541,75 @@ namespace Smash4Online::Detail
 				return;
 			}
 			uint8_t activePlayingCnt = 0u;
-			for (const auto& sl : rm.slots)
+			uint8_t occupiedCnt = 0u;
+			bool localSittingOut = false;
+			bool localWatching = false;
+			for (size_t si = 0; si < rm.slots.size(); ++si)
 			{
-				if (sl.occupied && !sl.sittingOut && !sl.watching)
-					++activePlayingCnt;
+				const auto& sl = rm.slots[si];
+				if (sl.occupied)
+				{
+					++occupiedCnt;
+					if (!sl.sittingOut && !sl.watching)
+						++activePlayingCnt;
+					if (static_cast<int>(si) == rm.localSlot)
+					{
+						localSittingOut = sl.sittingOut;
+						localWatching = sl.watching;
+					}
+				}
+			}
+			const WaitingRoomConfig wrCfg = GetLocalWaitingRoomConfigFromEnv();
+			bool canEnterRoomWaiting = false;
+			{
+				std::lock_guard lk(g_mtx);
+				const bool alreadyStagingOrInPractice =
+					g_inPracticeQueue.load(std::memory_order_acquire) ||
+					g_awaitingPracticeLaunch.load(std::memory_order_acquire) ||
+					g_pendingEnterPractice.load(std::memory_order_acquire);
+				canEnterRoomWaiting = EvaluatePublicRoomWaitingRoomEligibility(
+					wrCfg,
+					g_inRoomSessionMode,
+					rm.inRoom,
+					rm.visibility == BrawlOnlineCore::RoomVisibility::Public,
+					rm.roomStatus,
+					occupiedCnt,
+					localSittingOut,
+					localWatching,
+					g_state.load(std::memory_order_acquire),
+					g_charPickActive,
+					g_inOnlineStageStrike.load(std::memory_order_acquire),
+					g_inNativeRuleFlow.load(std::memory_order_acquire),
+					g_pendingLaunch,
+					g_hasActiveHandover || g_hasPendingNetHandover,
+					Rollback::HasBaseSnapshot(),
+					HasAllPracticeQueueCapabilities(),
+					alreadyStagingOrInPractice);
+				if (canEnterRoomWaiting)
+				{
+					if (liveFid != 0xFFu)
+					{
+						g_hasRememberedPick = true;
+						g_rememberedFighterId = liveFid;
+						g_rememberedCostumeId = liveCid;
+					}
+					g_roomLocalReady = false;
+					g_onlineCssLock = true;
+					g_onlineCssTransientError.clear();
+				}
+			}
+			if (canEnterRoomWaiting)
+			{
+				g_waitingRoomState.isRoomWaiting.store(true, std::memory_order_release);
+				g_pendingEnterPractice.store(true, std::memory_order_release);
+				g_pendingCssSfx.store(1u, std::memory_order_release);
+				BumpFilterSnapEpoch();
+				UpdateOnlineCssMsbtOverrides();
+				cemuLog_log(LogType::Force,
+					"[Smash4Online] Solo Public Room -> staging Waiting Room (fid={}, cid={}, cpu={}, cpuLv={})",
+					static_cast<unsigned>(liveFid), static_cast<unsigned>(liveCid),
+					wrCfg.SpawnCpu() ? 1 : 0, static_cast<unsigned>(wrCfg.cpuLevel));
+				return;
 			}
 			if (activePlayingCnt < 2u)
 			{

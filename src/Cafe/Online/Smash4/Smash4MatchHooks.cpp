@@ -794,7 +794,42 @@ namespace Smash4Online::Detail
 
 		if (g_pendingEnterPractice.exchange(false, std::memory_order_acq_rel))
 		{
-			if (g_state.load(std::memory_order_acquire) == State::Searching)
+			const State curPracticeState = g_state.load(std::memory_order_acquire);
+			const bool isRoomWaitingNow = g_waitingRoomState.isRoomWaiting.load(std::memory_order_acquire);
+			bool inRoomNow = false;
+			{
+				std::lock_guard lk(g_mtx);
+				inRoomNow = g_inRoomSessionMode;
+			}
+			bool practiceEntryAllowed = IsPracticeSceneAllowedForState(curPracticeState, inRoomNow, isRoomWaitingNow);
+			if (practiceEntryAllowed && isRoomWaitingNow)
+			{
+				const auto rmCheck = GetEffectiveRoomSnapshot();
+				uint8_t occCnt = 0u;
+				for (const auto& sl : rmCheck.slots)
+				{
+					if (sl.occupied)
+						++occCnt;
+				}
+				if (!rmCheck.inRoom ||
+				    rmCheck.visibility != BrawlOnlineCore::RoomVisibility::Public ||
+				    rmCheck.roomStatus != 0u ||
+				    occCnt != 1u)
+				{
+					practiceEntryAllowed = false;
+					g_waitingRoomState.isRoomWaiting.store(false, std::memory_order_release);
+					{
+						std::lock_guard lk(g_mtx);
+						g_onlineCssLock = false;
+					}
+					BumpFilterSnapEpoch();
+					cemuLog_log(LogType::Force,
+						"[Smash4Online] Aborted Public Room Waiting Room entry before CSS pop (inRoom={}, vis={}, status={}, occ={})",
+						rmCheck.inRoom ? 1 : 0, static_cast<unsigned>(rmCheck.visibility),
+						static_cast<unsigned>(rmCheck.roomStatus), static_cast<unsigned>(occCnt));
+				}
+			}
+			if (practiceEntryAllowed)
 			{
 				uint32_t seqThis = 0;
 				uint8_t fid = 0xFFu;
@@ -892,6 +927,7 @@ namespace Smash4Online::Detail
 				                       g_hasSceneReqSetName;
 				if (canLaunch)
 				{
+					const WaitingRoomConfig wrCfg = GetLocalWaitingRoomConfigFromEnv();
 					MatchSetup ps{};
 					ps.stageId = 0xCEu; // OnlineTraining_f (UI table ID 206 -> internal 0x62)
 					ps.stageForm = 0u;
@@ -912,6 +948,20 @@ namespace Smash4Online::Detail
 					ps.players[0].keyConfig = kc;
 					ps.allowCustomMiiSize = allowCustomMiiSize;
 					PopulateLocalPlayerMiiForSlot(0u, ps.allowCustomMiiSize, remMiiSlot, ps.players[0]);
+					if (wrCfg.SpawnCpu())
+					{
+						uint8_t cpuFid = 4u;
+						uint8_t cpuCid = 0u;
+						ResolveWaitingRoomCpuPick(
+							fid, cid, ResolveFighterCostumeCount(fid), cpuFid, cpuCid);
+						ps.players[1].active = true;
+						ps.players[1].isCpu = true;
+						ps.players[1].padSlot = -1;
+						ps.players[1].cpuLevel = ClampWaitingRoomCpuLevel(wrCfg.cpuLevel);
+						ps.players[1].fighterId = cpuFid;
+						ps.players[1].costumeId = cpuCid;
+						ps.players[1].teamId = 1u;
+					}
 
 					{
 						std::lock_guard lk(g_mtx);
@@ -938,12 +988,23 @@ namespace Smash4Online::Detail
 					PoyoBridge::CallGuest(ctx, kVaStateMachineRequestState, seqThis + 0xA0u, 3u);
 					ctx.gpr[3] = savedR3;
 					ctx.gpr[4] = savedR4;
-					cemuLog_log(LogType::Force, "[Smash4Online] Popping CSS -> staging PracticeScene waiting room (fid={}, cid={}, prePracticeFid={}, prePracticeCid={}, padSlot={}, src={}, gcPort={}, seq=0x{:08x}, mgr=0x{:08x})",
+					cemuLog_log(LogType::Force, "[Smash4Online] Popping CSS -> staging PracticeScene waiting room (fid={}, cid={}, cpu={}, cpuFid={}, cpuCid={}, cpuLv={}, roomWaiting={}, prePracticeFid={}, prePracticeCid={}, padSlot={}, src={}, gcPort={}, seq=0x{:08x}, mgr=0x{:08x})",
 						static_cast<unsigned>(fid), static_cast<unsigned>(cid),
+						ps.players[1].active ? 1 : 0,
+						static_cast<unsigned>(ps.players[1].fighterId),
+						static_cast<unsigned>(ps.players[1].costumeId),
+						static_cast<unsigned>(ps.players[1].cpuLevel),
+						isRoomWaitingNow ? 1 : 0,
 						static_cast<unsigned>(prePracticeFid), static_cast<unsigned>(prePracticeCid),
 						static_cast<int>(practicePadSlot),
 						static_cast<unsigned>(activeSrc), activeGcPort, seqThis, seqMgr);
 					return;
+				}
+				if (isRoomWaitingNow)
+				{
+					g_waitingRoomState.isRoomWaiting.store(false, std::memory_order_release);
+					std::lock_guard lk(g_mtx);
+					g_onlineCssLock = false;
 				}
 				cemuLog_log(LogType::Force, "[Smash4Online] Cannot enter PracticeScene (seq=0x{:08x} mgr=0x{:08x} build={} qClr={} qPush={} rep={} push={} setName={}) - staying on CSS",
 					seqThis, seqMgr, g_hasBuildMatchFromCss ? 1 : 0, g_hasStateQueueClear ? 1 : 0,
@@ -954,59 +1015,92 @@ namespace Smash4Online::Detail
 
 		// PracticeSceneCtrl never calls MeleeSceneCtrl's intro/GO transitions (0x02E47F70 / 0x02E48080 / 0x02E49F94)
 		// and zeroes FighterManager +0xA5/+0xAD during init, leaving fighters stuck at status 0xFF in PracticeScene.
-		// Once PracticeScene spawns P1 at status 0xFF, transition P1 cleanly into Wait and re-enable controls once.
-		if (g_inPracticeQueue.load(std::memory_order_acquire) &&
-		    g_state.load(std::memory_order_acquire) == State::Searching)
+		// Once PracticeScene spawns P1 (and optional P2 CPU) at status 0xFF, transition them cleanly into Wait and re-enable controls once.
 		{
-			// Keep BattleMapper slot 0 pad binding (0x102F7038 -> +0x2F4) synced with the live local
-			// controller source (GameCube Port 1..8 = 9..16, Pro/KPAD 0..6 = 2..8, GamePad/VPAD 0 = 0)
-			// so players can control P1 immediately with any port/channel or hot-switch mid-Waiting-Room.
-			constexpr uint32_t kVaBattleMapperPtr = 0x102F7038u;
-			const LocalOnlinePadBinding livePad = LoadLocalOnlinePadBinding();
-			const auto liveSrc = livePad.source;
-			const uint32_t liveGcPort = livePad.gcPort;
-			const uint32_t wantPadSlot = static_cast<uint32_t>(static_cast<int32_t>(ResolveRetailPadSlot(livePad)));
-			const uint32_t battleMapper = memory_isAddressRangeAccessible(kVaBattleMapperPtr, 4u)
-				? ReadBE32(kVaBattleMapperPtr)
-				: 0u;
-			if (battleMapper >= 0x10000000u && memory_isAddressRangeAccessible(battleMapper + 0x2F4u, 4u))
+			const bool inPracticeNow = g_inPracticeQueue.load(std::memory_order_acquire);
+			const bool isRoomWaitingNow = g_waitingRoomState.isRoomWaiting.load(std::memory_order_acquire);
+			bool inRoomNow = false;
+			bool expectCpuSlot1 = false;
+			if (inPracticeNow)
 			{
-				const uint32_t boundPad = ReadBE32(battleMapper + 0x2F4u);
-				if (boundPad != wantPadSlot)
-				{
-					WriteBE32(battleMapper + 0x2F4u, wantPadSlot);
-					WriteU8(kVaMatchPlayerSetupBase + 0x09u, static_cast<uint8_t>(wantPadSlot));
-					cemuLog_log(LogType::Force, "[Smash4Online] Rebound PracticeScene P1 padSlot {} -> {} (src={}, gcPort={})",
-						boundPad, wantPadSlot, static_cast<unsigned>(liveSrc), liveGcPort);
-				}
+				std::lock_guard lk(g_mtx);
+				inRoomNow = g_inRoomSessionMode;
+				expectCpuSlot1 = g_activeSetup.players[1].active && g_activeSetup.players[1].isCpu;
 			}
-
-			if (!g_practiceFighterActivated.load(std::memory_order_acquire) && g_hasPracticeActivateHelpers)
+			if (inPracticeNow &&
+			    IsPracticeSceneAllowedForState(g_state.load(std::memory_order_acquire), inRoomNow, isRoomWaitingNow))
 			{
-				const uint32_t frameNow = memory_isAddressRangeAccessible(kVaMatchFrameCounter, 4) ? ReadBE32(kVaMatchFrameCounter) : 0u;
-				const uint32_t fm = memory_isAddressRangeAccessible(kVaFighterManagerPtr, 4) ? ReadBE32(kVaFighterManagerPtr) : 0u;
-				const uint32_t fp0 = (fm >= 0x10000000u && memory_isAddressRangeAccessible(fm + 0x24u, 4)) ? ReadBE32(fm + 0x24u) : 0u;
-				const uint32_t subCnt = (fp0 >= 0x10000000u && memory_isAddressRangeAccessible(fp0 + 0xDB4u, 4)) ? ReadBE32(fp0 + 0xDB4u) : 0u;
-				const uint32_t sub = (subCnt > 0 && memory_isAddressRangeAccessible(fp0 + 0xDC0u, 4)) ? ReadBE32(fp0 + 0xDC0u) : 0u;
-				const uint32_t bObj = (sub >= 0x10000000u && memory_isAddressRangeAccessible(sub + 0x28u, 4)) ? ReadBE32(sub + 0x28u) : 0u;
-				const uint32_t stMod = (bObj >= 0x10000000u && memory_isAddressRangeAccessible(bObj + 0x20u, 4)) ? ReadBE32(bObj + 0x20u) : 0u;
-				if (frameNow >= 5u &&
-				    memory_isAddressRangeAccessible(fm + 0xA5u, 0x10u) &&
-				    stMod >= 0x10000000u && memory_isAddressRangeAccessible(stMod + 0x48u, 4) &&
-				    ReadBE32(stMod + 0x48u) == 0xFFu)
+				// Keep BattleMapper slot 0 pad binding (0x102F7038 -> +0x2F4) synced with the live local
+				// controller source (GameCube Port 1..8 = 9..16, Pro/KPAD 0..6 = 2..8, GamePad/VPAD 0 = 0)
+				// so players can control P1 immediately with any port/channel or hot-switch mid-Waiting-Room.
+				constexpr uint32_t kVaBattleMapperPtr = 0x102F7038u;
+				const LocalOnlinePadBinding livePad = LoadLocalOnlinePadBinding();
+				const auto liveSrc = livePad.source;
+				const uint32_t liveGcPort = livePad.gcPort;
+				const uint32_t wantPadSlot = static_cast<uint32_t>(static_cast<int32_t>(ResolveRetailPadSlot(livePad)));
+				const uint32_t battleMapper = memory_isAddressRangeAccessible(kVaBattleMapperPtr, 4u)
+					? ReadBE32(kVaBattleMapperPtr)
+					: 0u;
+				if (battleMapper >= 0x10000000u && memory_isAddressRangeAccessible(battleMapper + 0x2F4u, 4u))
 				{
-					const uint32_t savedR3 = ctx.gpr[3];
-					const uint32_t savedR4 = ctx.gpr[4];
-					WriteU8(fm + 0xA5u, 1u);
-					WriteU8(fm + 0xADu, 1u);
-					PoyoBridge::CallGuest(ctx, kVaFighterForceWaitFromEntry, fp0);
-					PoyoBridge::CallGuest(ctx, kVaFighterEnableControls, fp0);
-					PoyoBridge::CallGuest(ctx, kVaFighterSetActive, fp0, 1u);
-					ctx.gpr[3] = savedR3;
-					ctx.gpr[4] = savedR4;
-					g_practiceFighterActivated.store(true, std::memory_order_release);
-					cemuLog_log(LogType::Force, "[Smash4Online] Activated PracticeScene P1 (fp0=0x{:08x} padSlot={} stAfter=0x{:x})",
-						fp0, wantPadSlot, ReadBE32(stMod + 0x48u));
+					const uint32_t boundPad = ReadBE32(battleMapper + 0x2F4u);
+					if (boundPad != wantPadSlot)
+					{
+						WriteBE32(battleMapper + 0x2F4u, wantPadSlot);
+						WriteU8(kVaMatchPlayerSetupBase + 0x09u, static_cast<uint8_t>(wantPadSlot));
+						cemuLog_log(LogType::Force, "[Smash4Online] Rebound PracticeScene P1 padSlot {} -> {} (src={}, gcPort={})",
+							boundPad, wantPadSlot, static_cast<unsigned>(liveSrc), liveGcPort);
+					}
+				}
+
+				if (!g_practiceFighterActivated.load(std::memory_order_acquire) && g_hasPracticeActivateHelpers)
+				{
+					const uint32_t frameNow = memory_isAddressRangeAccessible(kVaMatchFrameCounter, 4) ? ReadBE32(kVaMatchFrameCounter) : 0u;
+					const uint32_t fm = memory_isAddressRangeAccessible(kVaFighterManagerPtr, 4) ? ReadBE32(kVaFighterManagerPtr) : 0u;
+					if (frameNow >= 5u &&
+					    fm >= 0x10000000u &&
+					    memory_isAddressRangeAccessible(fm + 0x18u, 0x30u) &&
+					    memory_isAddressRangeAccessible(fm + 0xA5u, 0x10u))
+					{
+						const uint32_t rawSlotCnt = ReadBE32(fm + 0x18u);
+						const uint32_t slotCnt = std::min<uint32_t>(rawSlotCnt > 0u ? rawSlotCnt : 2u, 8u);
+						uint8_t activatedMask = g_waitingRoomState.activatedFighterMask.load(std::memory_order_acquire);
+						const uint8_t targetMask = expectCpuSlot1 ? 0x03u : 0x01u;
+						for (uint32_t slot = 0u; slot < slotCnt; ++slot)
+						{
+							const uint8_t bit = static_cast<uint8_t>(1u << slot);
+							if ((activatedMask & bit) != 0u)
+								continue;
+							const uint32_t fp = ReadBE32(fm + 0x24u + slot * 4u);
+							if (fp < 0x10000000u || !memory_isAddressRangeAccessible(fp + 0xDC0u, 8u))
+								continue;
+							const uint32_t subCnt = ReadBE32(fp + 0xDB4u);
+							const uint32_t sub = (subCnt > 0u) ? ReadBE32(fp + 0xDC0u) : 0u;
+							const uint32_t bObj = (sub >= 0x10000000u && memory_isAddressRangeAccessible(sub + 0x28u, 4u)) ? ReadBE32(sub + 0x28u) : 0u;
+							const uint32_t stMod = (bObj >= 0x10000000u && memory_isAddressRangeAccessible(bObj + 0x20u, 4u)) ? ReadBE32(bObj + 0x20u) : 0u;
+							if (stMod < 0x10000000u || !memory_isAddressRangeAccessible(stMod + 0x48u, 4u))
+								continue;
+							const uint32_t stBefore = ReadBE32(stMod + 0x48u);
+							if (stBefore == 0xFFu)
+							{
+								const uint32_t savedR3 = ctx.gpr[3];
+								const uint32_t savedR4 = ctx.gpr[4];
+								WriteU8(fm + 0xA5u, 1u);
+								WriteU8(fm + 0xADu, 1u);
+								PoyoBridge::CallGuest(ctx, kVaFighterForceWaitFromEntry, fp);
+								PoyoBridge::CallGuest(ctx, kVaFighterEnableControls, fp);
+								PoyoBridge::CallGuest(ctx, kVaFighterSetActive, fp, 1u);
+								ctx.gpr[3] = savedR3;
+								ctx.gpr[4] = savedR4;
+								cemuLog_log(LogType::Force, "[Smash4Online] Activated PracticeScene slot {} (fp=0x{:08x} padSlot={} stAfter=0x{:x})",
+									slot, fp, slot == 0u ? wantPadSlot : 0xFFFFFFFFu, ReadBE32(stMod + 0x48u));
+							}
+							activatedMask |= bit;
+						}
+						g_waitingRoomState.activatedFighterMask.store(activatedMask, std::memory_order_release);
+						if ((activatedMask & targetMask) == targetMask || ((activatedMask & 0x01u) != 0u && frameNow >= 30u))
+							g_practiceFighterActivated.store(true, std::memory_order_release);
+					}
 				}
 			}
 		}
@@ -1134,7 +1228,39 @@ namespace Smash4Online::Detail
 		ResetSssAbortReturnTracker();
 		if (g_awaitingPracticeLaunch.exchange(false, std::memory_order_acq_rel))
 		{
-			if (g_state.load(std::memory_order_acquire) == State::Searching)
+			const State curPracticeState = g_state.load(std::memory_order_acquire);
+			const bool isRoomWaitingNow = g_waitingRoomState.isRoomWaiting.load(std::memory_order_acquire);
+			bool inRoomNow = false;
+			{
+				std::lock_guard lk(g_mtx);
+				inRoomNow = g_inRoomSessionMode;
+			}
+			bool launchAllowed = IsPracticeSceneAllowedForState(curPracticeState, inRoomNow, isRoomWaitingNow);
+			if (launchAllowed && isRoomWaitingNow)
+			{
+				const auto rmCheck = GetEffectiveRoomSnapshot();
+				uint8_t occCnt = 0u;
+				for (const auto& sl : rmCheck.slots)
+				{
+					if (sl.occupied)
+						++occCnt;
+				}
+				if (!rmCheck.inRoom ||
+				    rmCheck.visibility != BrawlOnlineCore::RoomVisibility::Public ||
+				    rmCheck.roomStatus != 0u ||
+				    occCnt != 1u)
+				{
+					launchAllowed = false;
+					g_waitingRoomState.exitPreserveTransport.store(true, std::memory_order_release);
+					g_pendingExitPracticeToCss.store(true, std::memory_order_release);
+					cemuLog_log(LogType::Force,
+						"[Smash4Online] Peer joined or room changed during CSS pop - aborting PracticeScene launch cleanly (inRoom={}, vis={}, status={}, occ={})",
+						rmCheck.inRoom ? 1 : 0, static_cast<unsigned>(rmCheck.visibility),
+						static_cast<unsigned>(rmCheck.roomStatus), static_cast<unsigned>(occCnt));
+					return PoyoBridge::GuestHookAction::Return;
+				}
+			}
+			if (launchAllowed)
 			{
 				const uint32_t seqThis = ctx.gpr[3];
 				const uint32_t seqMgr = (seqThis >= 0x10000000u && memory_isAddressRangeAccessible(seqThis, 4))
@@ -1239,11 +1365,16 @@ namespace Smash4Online::Detail
 						}
 					}
 					g_practiceFighterActivated.store(false, std::memory_order_release);
+					g_waitingRoomState.activatedFighterMask.store(0u, std::memory_order_release);
 					g_meleeIntroAbortGate.Reset();
 					g_inMeleeScene.store(false, std::memory_order_release);
 					g_inPracticeQueue.store(true, std::memory_order_release);
-					cemuLog_log(LogType::Force, "[Smash4Online] LaunchMelee redirected -> PracticeScene waiting room (fid={}, cid={}, seq=0x{:08x}, mgr=0x{:08x})",
+					cemuLog_log(LogType::Force, "[Smash4Online] LaunchMelee redirected -> PracticeScene waiting room (fid={}, cid={}, cpu={}, cpuFid={}, cpuLv={}, roomWaiting={}, seq=0x{:08x}, mgr=0x{:08x})",
 						static_cast<unsigned>(ps.players[0].fighterId), static_cast<unsigned>(ps.players[0].costumeId),
+						ps.players[1].active ? 1 : 0,
+						static_cast<unsigned>(ps.players[1].fighterId),
+						static_cast<unsigned>(ps.players[1].cpuLevel),
+						isRoomWaitingNow ? 1 : 0,
 						seqThis, seqMgr);
 					return PoyoBridge::GuestHookAction::Return;
 				}

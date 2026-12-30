@@ -165,6 +165,7 @@ namespace Smash4Online::Detail
 	std::atomic<bool> g_pendingForceLaunchGuest{ false };
 	std::atomic<bool> g_pendingEnterPractice{ false };
 	PracticeQueueAckState g_practiceQueueAck{};
+	WaitingRoomRuntimeState g_waitingRoomState{};
 	std::atomic<bool> g_awaitingPracticeLaunch{ false };
 	std::atomic<bool> g_inPracticeQueue{ false };
 	std::atomic<bool> g_practiceFighterActivated{ false };

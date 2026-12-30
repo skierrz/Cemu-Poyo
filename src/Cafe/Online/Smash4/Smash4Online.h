@@ -6688,6 +6688,295 @@ namespace Smash4Online
 		return true;
 	}
 
+	// Waiting Room (PracticeScene on OnlineTraining_f) user configuration & lifecycle helpers.
+	// Supports:
+	//   - Mode: "solo" (default, v0.3.30 parity), "cpu1"/"cpu3"/"cpu5"/"cpu7"/"cpu9" (or "cpu"/"cpu:N"), "off".
+	//   - Public Room Lobby solo-waiting: opt-in entry when alone (occupiedCount == 1) in a Public Room,
+	//     exiting back to Room CSS immediately on peer join, room start/close, or Hold START (36f)
+	//     without canceling matchmaking or closing peer transports (preserveTransport discipline).
+	enum class WaitingRoomMode : uint8_t
+	{
+		Off = 0,
+		Solo = 1,
+		Cpu = 2,
+	};
+
+	struct WaitingRoomConfig
+	{
+		WaitingRoomMode mode = WaitingRoomMode::Solo;
+		bool allowPublicLobby = true;
+		uint8_t cpuLevel = 3u;
+
+		constexpr bool IsEnabled() const noexcept { return mode != WaitingRoomMode::Off; }
+		constexpr bool SpawnCpu() const noexcept { return mode == WaitingRoomMode::Cpu; }
+	};
+
+	inline constexpr uint8_t ClampWaitingRoomCpuLevel(int rawLevel) noexcept
+	{
+		if (rawLevel < 1)
+			return 1u;
+		if (rawLevel > 9)
+			return 9u;
+		return static_cast<uint8_t>(rawLevel);
+	}
+
+	inline WaitingRoomConfig ParseWaitingRoomConfigStrings(
+		std::string_view rawMode,
+		std::string_view rawPublicLobby) noexcept
+	{
+		WaitingRoomConfig cfg{};
+		auto trimAscii = [](std::string_view s) noexcept -> std::string_view {
+			while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n'))
+				s.remove_prefix(1u);
+			while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
+				s.remove_suffix(1u);
+			return s;
+		};
+		auto eqLower = [](std::string_view a, std::string_view b) noexcept -> bool {
+			if (a.size() != b.size())
+				return false;
+			for (size_t i = 0; i < a.size(); ++i)
+			{
+				char c = a[i];
+				if (c >= 'A' && c <= 'Z')
+					c = static_cast<char>(c - 'A' + 'a');
+				if (c != b[i])
+					return false;
+			}
+			return true;
+		};
+		auto startsWithLower = [](std::string_view s, std::string_view prefix) noexcept -> bool {
+			if (s.size() < prefix.size())
+				return false;
+			for (size_t i = 0; i < prefix.size(); ++i)
+			{
+				char c = s[i];
+				if (c >= 'A' && c <= 'Z')
+					c = static_cast<char>(c - 'A' + 'a');
+				if (c != prefix[i])
+					return false;
+			}
+			return true;
+		};
+
+		const std::string_view m = trimAscii(rawMode);
+		if (!m.empty())
+		{
+			if (eqLower(m, "off") || eqLower(m, "0") || eqLower(m, "false") || eqLower(m, "none") || eqLower(m, "disabled"))
+			{
+				cfg.mode = WaitingRoomMode::Off;
+			}
+			else if (eqLower(m, "solo") || eqLower(m, "on") || eqLower(m, "1") || eqLower(m, "true") || eqLower(m, "enabled"))
+			{
+				cfg.mode = WaitingRoomMode::Solo;
+			}
+			else if (eqLower(m, "cpu"))
+			{
+				cfg.mode = WaitingRoomMode::Cpu;
+				cfg.cpuLevel = 3u;
+			}
+			else if (startsWithLower(m, "cpu"))
+			{
+				std::string_view tail = m.substr(3u);
+				if (!tail.empty() && (tail.front() == ':' || tail.front() == '_' || tail.front() == '-'))
+					tail.remove_prefix(1u);
+				if (tail.size() == 1u && tail[0] >= '1' && tail[0] <= '9')
+				{
+					cfg.mode = WaitingRoomMode::Cpu;
+					cfg.cpuLevel = static_cast<uint8_t>(tail[0] - '0');
+				}
+			}
+		}
+
+		const std::string_view p = trimAscii(rawPublicLobby);
+		if (!p.empty())
+		{
+			if (eqLower(p, "0") || eqLower(p, "false") || eqLower(p, "off") || eqLower(p, "no") || eqLower(p, "disabled"))
+				cfg.allowPublicLobby = false;
+			else if (eqLower(p, "1") || eqLower(p, "true") || eqLower(p, "on") || eqLower(p, "yes") || eqLower(p, "enabled"))
+				cfg.allowPublicLobby = true;
+		}
+
+		return cfg;
+	}
+
+	inline WaitingRoomConfig GetLocalWaitingRoomConfigFromEnv() noexcept
+	{
+		const char* modeEnv = std::getenv("FORGLORY_WAITING_ROOM_MODE");
+		const char* pubEnv = std::getenv("FORGLORY_WAITING_ROOM_PUBLIC_LOBBY");
+		return ParseWaitingRoomConfigStrings(
+			modeEnv ? std::string_view(modeEnv) : std::string_view{},
+			pubEnv ? std::string_view(pubEnv) : std::string_view{});
+	}
+
+	// Picks the Waiting Room CPU opponent fighter/costume:
+	// Mirrors standard fighters (matching Smash 4 Wii U For Glory Waiting Room) with a distinct
+	// adjacent alt costume; for Mii Fighters (IDs 1..3) falls back cleanly to Mario (ID 4, alt 0)
+	// so CPU spawn never collides with P1's custom Mii SaveData/GuestMiiManager slot bindings.
+	inline constexpr void ResolveWaitingRoomCpuPick(
+		uint8_t localFighterId,
+		uint8_t localCostumeId,
+		uint8_t localCostumeCount,
+		uint8_t& outCpuFighterId,
+		uint8_t& outCpuCostumeId) noexcept
+	{
+		const bool isMiiOrInvalid =
+			(localFighterId == 0u) ||
+			(localFighterId >= 1u && localFighterId <= 3u) ||
+			(localFighterId == 200u) ||
+			(localFighterId == 0xFFu);
+		if (isMiiOrInvalid)
+		{
+			outCpuFighterId = 4u; // Mario
+			outCpuCostumeId = 0u;
+			return;
+		}
+		outCpuFighterId = localFighterId;
+		const uint8_t count = (localCostumeCount >= 2u) ? localCostumeCount : 8u;
+		outCpuCostumeId = static_cast<uint8_t>((static_cast<uint32_t>(localCostumeId) + 1u) % static_cast<uint32_t>(count));
+	}
+
+	inline constexpr bool EvaluateQueueWaitingRoomEligibility(
+		const WaitingRoomConfig& cfg,
+		bool deferred,
+		bool allowPracticeQueue,
+		bool inRoomNow,
+		bool alreadyInPractice,
+		BrawlOnlineCore::SearchMode mode,
+		bool hasBaseSnapshot,
+		bool hasAllCapabilities) noexcept
+	{
+		return cfg.IsEnabled() &&
+		       !deferred &&
+		       allowPracticeQueue &&
+		       !inRoomNow &&
+		       !alreadyInPractice &&
+		       (mode == BrawlOnlineCore::SearchMode::Unranked || mode == BrawlOnlineCore::SearchMode::Ranked) &&
+		       hasBaseSnapshot &&
+		       hasAllCapabilities;
+	}
+
+	inline constexpr bool EvaluatePublicRoomWaitingRoomEligibility(
+		const WaitingRoomConfig& cfg,
+		bool inRoomSession,
+		bool roomConfirmedInRoom,
+		bool roomIsPublic,
+		uint8_t roomStatus,
+		uint8_t occupiedCount,
+		bool localSittingOut,
+		bool localWatching,
+		State curState,
+		bool charPickActive,
+		bool inStageStrike,
+		bool inNativeRules,
+		bool pendingLaunch,
+		bool hasHandover,
+		bool hasBaseSnapshot,
+		bool hasAllCapabilities,
+		bool alreadyInOrStagingPractice) noexcept
+	{
+		return cfg.IsEnabled() &&
+		       cfg.allowPublicLobby &&
+		       inRoomSession &&
+		       roomConfirmedInRoom &&
+		       roomIsPublic &&
+		       (roomStatus == 0u) &&
+		       (occupiedCount == 1u) &&
+		       !localSittingOut &&
+		       !localWatching &&
+		       (curState == State::LocalCssIdle) &&
+		       !charPickActive &&
+		       !inStageStrike &&
+		       !inNativeRules &&
+		       !pendingLaunch &&
+		       !hasHandover &&
+		       hasBaseSnapshot &&
+		       hasAllCapabilities &&
+		       !alreadyInOrStagingPractice;
+	}
+
+	inline constexpr bool ShouldExitPublicRoomWaitingRoom(
+		bool inRoomWaiting,
+		bool roomConfirmedInRoom,
+		bool roomIsPublic,
+		uint8_t roomStatus,
+		uint8_t occupiedCount,
+		bool hasHandover,
+		bool pendingLaunch) noexcept
+	{
+		if (!inRoomWaiting)
+			return false;
+		return !roomConfirmedInRoom ||
+		       !roomIsPublic ||
+		       (roomStatus != 0u) ||
+		       (occupiedCount >= 2u) ||
+		       (occupiedCount == 0u) ||
+		       hasHandover ||
+		       pendingLaunch;
+	}
+
+	inline constexpr bool IsPracticeSceneAllowedForState(
+		State curState,
+		bool inRoomSessionMode,
+		bool isRoomWaiting) noexcept
+	{
+		if (isRoomWaiting)
+			return inRoomSessionMode && (curState == State::LocalCssIdle);
+		return !inRoomSessionMode && (curState == State::Searching);
+	}
+
+	// #327 (dc-024) transport safety: never destroy a newly formed peer/pre-match relay or
+	// active Room transport when leaving Waiting Room for a match, ping check, S4CP/S4SS,
+	// peer join, or returning to Room CSS. Only tear down transport on unpaired queue cancel/abort.
+	inline constexpr bool ShouldPreserveTransportOnPracticeExit(
+		bool isRoomWaiting,
+		bool isMatchFoundOrPreMatch,
+		bool isMismatchOrAbort) noexcept
+	{
+		if (isMismatchOrAbort)
+			return false;
+		return isRoomWaiting || isMatchFoundOrPreMatch;
+	}
+
+	// When returning from PracticeScene via BaseSnapshot restore, verify that the restored
+	// CSS matches the active session mode (Room 4-panel vs 1v1). If the user visited 1v1 CSS
+	// before creating a Public Room, BaseSnapshot holds a 1v1 CSS and must be rebuilt as Room CSS.
+	inline constexpr bool ShouldRebuildCssAfterPracticeBaseRestore(
+		bool inRoomSessionMode,
+		bool baseSnapshotCssBuiltForRoom) noexcept
+	{
+		return inRoomSessionMode != baseSnapshotCssBuiltForRoom;
+	}
+
+	struct WaitingRoomPillCopy
+	{
+		bool isRoomPill = false;
+		std::string modeLabel;
+		std::string statusLine;
+		const char* cancelTail = " to cancel";
+	};
+
+	inline WaitingRoomPillCopy ResolveWaitingRoomPillCopy(
+		bool inRoomMode,
+		std::string_view rawModeLabel,
+		std::string_view rawStatusLine)
+	{
+		WaitingRoomPillCopy out{};
+		if (inRoomMode)
+		{
+			out.isRoomPill = true;
+			out.modeLabel = "PUBLIC ROOM";
+			out.statusLine = "Waiting for player";
+			out.cancelTail = " for lobby";
+			return out;
+		}
+		out.isRoomPill = false;
+		out.modeLabel = rawModeLabel.empty() ? std::string("ONLINE") : std::string(rawModeLabel);
+		out.statusLine = rawStatusLine.empty() ? std::string("Searching for opponent") : std::string(rawStatusLine);
+		out.cancelTail = " to cancel";
+		return out;
+	}
+
 	// Computes the next g_inMeleeScene state across SceneManager::replaceScene,
 	// replaceSceneIfNamed (0x033B9DD4), pushScene (0x033BA034), and resetAndReplaceScene (0x033BA394).
 	// - Entering offline MeleeScene / TrainingScene / MeleeTrainingScene sets true immediately so

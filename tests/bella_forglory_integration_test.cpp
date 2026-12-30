@@ -23191,6 +23191,176 @@ namespace
 
 		std::printf("  [PASS] Suite 98: 0.3.30 Single-Starter Room Stage Strike Auto-Decide & Room Bar Native-Rules Focus\n");
 	}
+
+	void TestV0331LobbyCpuWaitingRoomAndPreserveTransport()
+	{
+		// 1) Waiting Room env parser: default = Solo + Public Lobby ON, supports cpu1..cpu9 & off.
+		{
+			const auto defCfg = Smash4Online::ParseWaitingRoomConfigStrings("", "");
+			BFG_CHECK(defCfg.mode == Smash4Online::WaitingRoomMode::Solo);
+			BFG_CHECK(defCfg.IsEnabled());
+			BFG_CHECK(!defCfg.SpawnCpu());
+			BFG_CHECK(defCfg.allowPublicLobby);
+			BFG_CHECK(defCfg.cpuLevel == 3u);
+
+			const auto offCfg = Smash4Online::ParseWaitingRoomConfigStrings("off", "1");
+			BFG_CHECK(offCfg.mode == Smash4Online::WaitingRoomMode::Off);
+			BFG_CHECK(!offCfg.IsEnabled());
+			BFG_CHECK(!offCfg.SpawnCpu());
+
+			const auto cpuDef = Smash4Online::ParseWaitingRoomConfigStrings("CPU", "0");
+			BFG_CHECK(cpuDef.mode == Smash4Online::WaitingRoomMode::Cpu);
+			BFG_CHECK(cpuDef.SpawnCpu());
+			BFG_CHECK(cpuDef.cpuLevel == 3u);
+			BFG_CHECK(!cpuDef.allowPublicLobby);
+
+			const auto cpu7 = Smash4Online::ParseWaitingRoomConfigStrings("  cpu7 ", "true");
+			BFG_CHECK(cpu7.mode == Smash4Online::WaitingRoomMode::Cpu);
+			BFG_CHECK(cpu7.cpuLevel == 7u);
+			BFG_CHECK(cpu7.allowPublicLobby);
+
+			const auto cpu9Colon = Smash4Online::ParseWaitingRoomConfigStrings("cpu:9", "false");
+			BFG_CHECK(cpu9Colon.mode == Smash4Online::WaitingRoomMode::Cpu);
+			BFG_CHECK(cpu9Colon.cpuLevel == 9u);
+			BFG_CHECK(!cpu9Colon.allowPublicLobby);
+
+			const auto cpu1 = Smash4Online::ParseWaitingRoomConfigStrings("cpu1", "yes");
+			BFG_CHECK(cpu1.mode == Smash4Online::WaitingRoomMode::Cpu);
+			BFG_CHECK(cpu1.cpuLevel == 1u);
+			BFG_CHECK(cpu1.allowPublicLobby);
+
+			// Malformed / hostile env strings fail closed to safe defaults.
+			const auto garbage = Smash4Online::ParseWaitingRoomConfigStrings("cpu99", "maybe");
+			BFG_CHECK(garbage.mode == Smash4Online::WaitingRoomMode::Solo);
+			BFG_CHECK(!garbage.SpawnCpu());
+			BFG_CHECK(garbage.allowPublicLobby);
+
+			BFG_CHECK(Smash4Online::ClampWaitingRoomCpuLevel(0) == 1u);
+			BFG_CHECK(Smash4Online::ClampWaitingRoomCpuLevel(5) == 5u);
+			BFG_CHECK(Smash4Online::ClampWaitingRoomCpuLevel(42) == 9u);
+		}
+
+		// 2) CPU mirror pick resolution: mirrors standard fighters with distinct alt costume,
+		//    wraps Little Mac 16-alt cleanly, and falls back to Mario (4, alt 0) for Miis/Random.
+		{
+			uint8_t cf = 0u, cc = 0u;
+			Smash4Online::ResolveWaitingRoomCpuPick(18u, 7u, 8u, cf, cc); // Sheik alt 7 -> alt 0
+			BFG_CHECK(cf == 18u && cc == 0u);
+
+			Smash4Online::ResolveWaitingRoomCpuPick(39u, 15u, 16u, cf, cc); // Little Mac alt 15 -> alt 0
+			BFG_CHECK(cf == 39u && cc == 0u);
+
+			Smash4Online::ResolveWaitingRoomCpuPick(39u, 8u, 16u, cf, cc); // Little Mac alt 8 -> alt 9
+			BFG_CHECK(cf == 39u && cc == 9u);
+
+			for (uint8_t miiOrBad : { uint8_t(0u), uint8_t(1u), uint8_t(2u), uint8_t(3u), uint8_t(200u), uint8_t(0xFFu) })
+			{
+				Smash4Online::ResolveWaitingRoomCpuPick(miiOrBad, 3u, 8u, cf, cc);
+				BFG_CHECK(cf == 4u && cc == 0u);
+			}
+		}
+
+		// 3) Queue Waiting Room eligibility (Unranked/Ranked only, respects Off toggle).
+		{
+			const auto soloCfg = Smash4Online::ParseWaitingRoomConfigStrings("solo", "1");
+			const auto cpuCfg = Smash4Online::ParseWaitingRoomConfigStrings("cpu5", "1");
+			const auto offCfg = Smash4Online::ParseWaitingRoomConfigStrings("off", "1");
+
+			BFG_CHECK(Smash4Online::EvaluateQueueWaitingRoomEligibility(
+				soloCfg, false, true, false, false, BrawlOnlineCore::SearchMode::Unranked, true, true));
+			BFG_CHECK(Smash4Online::EvaluateQueueWaitingRoomEligibility(
+				cpuCfg, false, true, false, false, BrawlOnlineCore::SearchMode::Ranked, true, true));
+			BFG_CHECK(!Smash4Online::EvaluateQueueWaitingRoomEligibility(
+				offCfg, false, true, false, false, BrawlOnlineCore::SearchMode::Unranked, true, true));
+			BFG_CHECK(!Smash4Online::EvaluateQueueWaitingRoomEligibility(
+				soloCfg, false, true, false, false, BrawlOnlineCore::SearchMode::Direct, true, true));
+			BFG_CHECK(!Smash4Online::EvaluateQueueWaitingRoomEligibility(
+				soloCfg, false, true, true, false, BrawlOnlineCore::SearchMode::Unranked, true, true));
+			BFG_CHECK(!Smash4Online::EvaluateQueueWaitingRoomEligibility(
+				soloCfg, false, true, false, false, BrawlOnlineCore::SearchMode::Unranked, false, true));
+		}
+
+		// 4) Public Room Solo Waiting Room eligibility & instant peer-join exit invariants.
+		{
+			const auto cpuPubOn = Smash4Online::ParseWaitingRoomConfigStrings("cpu5", "1");
+			const auto cpuPubOff = Smash4Online::ParseWaitingRoomConfigStrings("cpu5", "0");
+			const auto offCfg = Smash4Online::ParseWaitingRoomConfigStrings("off", "1");
+
+			// Allowed strictly when solo (occupied == 1), Public room, lobby status == 0, not sitting out/watching.
+			BFG_CHECK(Smash4Online::EvaluatePublicRoomWaitingRoomEligibility(
+				cpuPubOn, true, true, true, 0u, 1u, false, false,
+				Smash4Online::State::LocalCssIdle, false, false, false, false, false, true, true, false));
+			// Blocked when public lobby toggle OFF or mode OFF.
+			BFG_CHECK(!Smash4Online::EvaluatePublicRoomWaitingRoomEligibility(
+				cpuPubOff, true, true, true, 0u, 1u, false, false,
+				Smash4Online::State::LocalCssIdle, false, false, false, false, false, true, true, false));
+			BFG_CHECK(!Smash4Online::EvaluatePublicRoomWaitingRoomEligibility(
+				offCfg, true, true, true, 0u, 1u, false, false,
+				Smash4Online::State::LocalCssIdle, false, false, false, false, false, true, true, false));
+			// Blocked when Private/Friends/Invite room, occupied != 1, sitting out, watching, in-game, or handover active.
+			BFG_CHECK(!Smash4Online::EvaluatePublicRoomWaitingRoomEligibility(
+				cpuPubOn, true, true, false, 0u, 1u, false, false,
+				Smash4Online::State::LocalCssIdle, false, false, false, false, false, true, true, false));
+			BFG_CHECK(!Smash4Online::EvaluatePublicRoomWaitingRoomEligibility(
+				cpuPubOn, true, true, true, 0u, 2u, false, false,
+				Smash4Online::State::LocalCssIdle, false, false, false, false, false, true, true, false));
+			BFG_CHECK(!Smash4Online::EvaluatePublicRoomWaitingRoomEligibility(
+				cpuPubOn, true, true, true, 0u, 1u, true, false,
+				Smash4Online::State::LocalCssIdle, false, false, false, false, false, true, true, false));
+			BFG_CHECK(!Smash4Online::EvaluatePublicRoomWaitingRoomEligibility(
+				cpuPubOn, true, true, true, 0u, 1u, false, true,
+				Smash4Online::State::LocalCssIdle, false, false, false, false, false, true, true, false));
+			BFG_CHECK(!Smash4Online::EvaluatePublicRoomWaitingRoomEligibility(
+				cpuPubOn, true, true, true, 1u, 1u, false, false,
+				Smash4Online::State::LocalCssIdle, false, false, false, false, false, true, true, false));
+			BFG_CHECK(!Smash4Online::EvaluatePublicRoomWaitingRoomEligibility(
+				cpuPubOn, true, true, true, 0u, 1u, false, false,
+				Smash4Online::State::LocalCssIdle, false, false, false, false, true, true, true, false));
+
+			// ShouldExitPublicRoomWaitingRoom: stays active while solo in Public lobby, exits immediately on peer join / close / visibility / start / handover.
+			BFG_CHECK(!Smash4Online::ShouldExitPublicRoomWaitingRoom(true, true, true, 0u, 1u, false, false));
+			BFG_CHECK(!Smash4Online::ShouldExitPublicRoomWaitingRoom(false, false, false, 2u, 2u, true, true));
+			BFG_CHECK(Smash4Online::ShouldExitPublicRoomWaitingRoom(true, true, true, 0u, 2u, false, false));
+			BFG_CHECK(Smash4Online::ShouldExitPublicRoomWaitingRoom(true, false, true, 0u, 1u, false, false));
+			BFG_CHECK(Smash4Online::ShouldExitPublicRoomWaitingRoom(true, true, false, 0u, 1u, false, false));
+			BFG_CHECK(Smash4Online::ShouldExitPublicRoomWaitingRoom(true, true, true, 1u, 1u, false, false));
+			BFG_CHECK(Smash4Online::ShouldExitPublicRoomWaitingRoom(true, true, true, 0u, 1u, true, false));
+			BFG_CHECK(Smash4Online::ShouldExitPublicRoomWaitingRoom(true, true, true, 0u, 1u, false, true));
+		}
+
+		// 5) State gating, #327 (dc-024) preserveTransport discipline, cross-mode BaseSnapshot rebuild, and pill copy.
+		{
+			BFG_CHECK(Smash4Online::IsPracticeSceneAllowedForState(Smash4Online::State::Searching, false, false));
+			BFG_CHECK(!Smash4Online::IsPracticeSceneAllowedForState(Smash4Online::State::LocalCssIdle, false, false));
+			BFG_CHECK(Smash4Online::IsPracticeSceneAllowedForState(Smash4Online::State::LocalCssIdle, true, true));
+			BFG_CHECK(!Smash4Online::IsPracticeSceneAllowedForState(Smash4Online::State::LocalCssIdle, false, true));
+			BFG_CHECK(!Smash4Online::IsPracticeSceneAllowedForState(Smash4Online::State::LaunchingMatch, true, true));
+
+			BFG_CHECK(Smash4Online::ShouldPreserveTransportOnPracticeExit(true, false, false));
+			BFG_CHECK(Smash4Online::ShouldPreserveTransportOnPracticeExit(false, true, false));
+			BFG_CHECK(!Smash4Online::ShouldPreserveTransportOnPracticeExit(false, false, false));
+			BFG_CHECK(!Smash4Online::ShouldPreserveTransportOnPracticeExit(false, true, true));
+
+			BFG_CHECK(Smash4Online::ShouldRebuildCssAfterPracticeBaseRestore(true, false));
+			BFG_CHECK(Smash4Online::ShouldRebuildCssAfterPracticeBaseRestore(false, true));
+			BFG_CHECK(!Smash4Online::ShouldRebuildCssAfterPracticeBaseRestore(true, true));
+			BFG_CHECK(!Smash4Online::ShouldRebuildCssAfterPracticeBaseRestore(false, false));
+
+			const auto roomPill = Smash4Online::ResolveWaitingRoomPillCopy(true, "ROOM", "Pick a character");
+			BFG_CHECK(roomPill.isRoomPill);
+			BFG_CHECK(roomPill.modeLabel == "PUBLIC ROOM");
+			BFG_CHECK(roomPill.statusLine == "Waiting for player");
+			BFG_CHECK(std::string(roomPill.cancelTail) == " for lobby");
+
+			const auto queuePill = Smash4Online::ResolveWaitingRoomPillCopy(false, "RANKED 1V1", "Searching for opponent (0:12)");
+			BFG_CHECK(!queuePill.isRoomPill);
+			BFG_CHECK(queuePill.modeLabel == "RANKED 1V1");
+			BFG_CHECK(queuePill.statusLine == "Searching for opponent (0:12)");
+			BFG_CHECK(std::string(queuePill.cancelTail) == " to cancel");
+		}
+
+		std::printf("  [PASS] Suite 99: 0.3.31 Waiting Room CPU, Public Room Solo-Waiting & preserveTransport Invariants\n");
+	}
 } // namespace
 
 int main()
@@ -23488,10 +23658,13 @@ int main()
 		std::printf("[97/98] TestV0330SuddenDeathLifecycleAndTeamsTieGate...\n");
 		std::fflush(stdout);
 		TestV0330SuddenDeathLifecycleAndTeamsTieGate();
-		std::printf("[98/98] TestV0330SingleStarterRoomStageStrikeAndRoomBarFocus...\n");
+		std::printf("[98/99] TestV0330SingleStarterRoomStageStrikeAndRoomBarFocus...\n");
 		std::fflush(stdout);
 		TestV0330SingleStarterRoomStageStrikeAndRoomBarFocus();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 98 SUITES PASSED\n");
+		std::printf("[99/99] TestV0331LobbyCpuWaitingRoomAndPreserveTransport...\n");
+		std::fflush(stdout);
+		TestV0331LobbyCpuWaitingRoomAndPreserveTransport();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 99 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)
