@@ -790,12 +790,29 @@ namespace Smash4Online::Detail
 				const int8_t practicePadSlot = ResolveRetailPadSlot(practicePad);
 				if (fid == 0xFFu || IsRandomFighterId(fid))
 				{
+					static std::atomic<uint64_t> s_practiceSessionSeed{ 0u };
 					static std::atomic<uint32_t> s_practiceRandomRollSeq{ 0u };
+					uint64_t sessionSeed = s_practiceSessionSeed.load(std::memory_order_relaxed);
+					if (sessionSeed == 0u)
+					{
+						const uint64_t candidate = Rollback::GetBootSwapCount() | 1ULL;
+						(void)s_practiceSessionSeed.compare_exchange_strong(
+							sessionSeed, candidate, std::memory_order_relaxed);
+						sessionSeed = s_practiceSessionSeed.load(std::memory_order_relaxed);
+					}
 					const uint32_t rollSeq = s_practiceRandomRollSeq.fetch_add(1u, std::memory_order_relaxed);
-					const uint32_t counter = static_cast<uint32_t>(
-						Rollback::GetBootSwapCount() ^ (static_cast<uint64_t>(rollSeq) * 0x9E3779B9ULL));
+					const std::string practiceSessionId = "practice-queue-" + std::to_string(sessionSeed);
+					const bool includeDlc = ResolveRandomRosterIncludesDlc();
+					std::vector<uint8_t> dynamicRoster;
+					Smash4Theme::GetEligibleRandomFighters(includeDlc, dynamicRoster);
+					const std::span<const uint8_t> roster = !dynamicRoster.empty()
+						? std::span<const uint8_t>(dynamicRoster)
+						: smash4_online::eligible_random_fighter_roster(includeDlc);
+					const auto costumePolicy = smash4_online::decode_random_slot_costume_policy(
+						GetLocalRandomCostumePrefByte());
 					const auto roll = smash4_online::roll_random_fighter_for_slot(
-						"practice-queue", counter, 0u, ResolveRandomRosterIncludesDlc(), &ResolveFighterCostumeCount);
+						practiceSessionId, rollSeq, 0u, roster,
+						&ResolveFighterCostumeCount, costumePolicy);
 					fid = roll.fighter_id;
 					cid = roll.costume_id;
 				}

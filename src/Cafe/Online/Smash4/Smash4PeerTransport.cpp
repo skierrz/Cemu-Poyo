@@ -1261,6 +1261,8 @@ namespace Smash4Online::Detail
 				pkt.fighterId = g_charPickMyLocked ? ps.fighterId : (g_localCoinPlaced ? g_localLiveFighterId : 0xFFu);
 				pkt.costumeId = g_charPickMyLocked ? ps.costumeId : (g_localCoinPlaced ? g_localLiveCostumeId : 0u);
 			}
+			pkt.costumeId = CanonicalizeLocalWireCostumeId(
+				pkt.fighterId, pkt.costumeId, GetLocalRandomCostumePrefByte());
 			pkt.hasKeyConfig = ps.hasKeyConfig ? 1u : 0u;
 			const auto activeSrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
 			bool localIsGc = ResolveLocalIsGcForNetplay(IsForGloryMode(), activeSrc);
@@ -1704,6 +1706,7 @@ namespace Smash4Online::Detail
 		{
 			std::lock_guard lk(g_mtx);
 			g_activeSetup = prevSetup;
+			RestoreRandomPicksForRematch(g_activeSetup, g_randomPickMask, g_randomCostumePrefMask);
 			g_pairedRematchState = PairedRematchState::ActiveOnCss;
 			g_pairedOpponentName = peerName;
 			g_pairedLastPeerRxAt = nowStart;
@@ -2594,6 +2597,8 @@ namespace Smash4Online::Detail
 					dst.costumeId = prevGameCid;
 				else
 					dst.costumeId = g_rememberedCostumeId;
+				dst.costumeId = CanonicalizeLocalWireCostumeId(
+					dst.fighterId, dst.costumeId, GetLocalRandomCostumePrefByte());
 				if (g_charPickWinnerSlot >= 0 && mySlot == g_charPickWinnerSlot)
 				{
 					// Winner auto-locked at 45s+3s grace: grant loser a full 45s counterpick window (+3s grace +15s wait).
@@ -2911,12 +2916,15 @@ namespace Smash4Online::Detail
 					g_activeSetup.matchSeed = nextSeed;
 					g_pairedLastStageId = nextStage;
 				}
+				if (IsRandomFighterId(g_activeSetup.players[mySlot].fighterId))
+					g_activeSetup.players[mySlot].costumeId = GetLocalRandomCostumePrefByte();
 				std::string randomTag;
 				uint32_t randomGameCounter = 0u;
 				smash4_online::build_random_fighter_resolve_context(
 					ho.matchId, isRematch, g_pairedRematchCount, g_charPickWinnerSlot,
-					g_activeGameNumber, inRoomNow, g_roomMatchSeq, randomTag, randomGameCounter);
-				MarkRandomPicksBeforeResolve(g_activeSetup);
+					g_activeGameNumber, inRoomNow, g_roomMatchSeq, randomTag, randomGameCounter,
+					NormalizeRoomBestOf(g_roomRules.bestOf));
+				MarkRandomPicksBeforeResolve(g_activeSetup, &g_randomPickMask, &g_randomCostumePrefMask);
 				ResolveRandomFighters(g_activeSetup, randomTag, randomGameCounter);
 				ResolveColorClashes(g_activeSetup, g_activeSetup.teamBattle);
 				uint8_t rematchGcMask = g_gcSlotMask.load(std::memory_order_acquire);
@@ -3063,16 +3071,26 @@ namespace Smash4Online::Detail
 			{
 				bool inRoomLocal = false;
 				uint16_t roomSeqLocal = 0u;
+				uint8_t roomBestOfLocal = 1u;
 				{
 					std::lock_guard lk(g_mtx);
 					inRoomLocal = g_inRoomSessionMode;
 					roomSeqLocal = g_roomMatchSeq;
+					roomBestOfLocal = NormalizeRoomBestOf(g_roomRules.bestOf);
 				}
 				std::string randomTag;
 				uint32_t randomGameCounter = 0u;
 				smash4_online::build_random_fighter_resolve_context(
-					ho.matchId, false, 0u, -1, 1u, inRoomLocal, roomSeqLocal, randomTag, randomGameCounter);
-				MarkRandomPicksBeforeResolve(setup);
+					ho.matchId, false, 0u, -1, 1u, inRoomLocal, roomSeqLocal,
+					randomTag, randomGameCounter, roomBestOfLocal);
+				uint8_t rpMask = 0u;
+				uint8_t rcPrefMask = 0u;
+				MarkRandomPicksBeforeResolve(setup, &rpMask, &rcPrefMask);
+				{
+					std::lock_guard lk(g_mtx);
+					g_randomPickMask = rpMask;
+					g_randomCostumePrefMask = rcPrefMask;
+				}
 				ResolveRandomFighters(setup, randomTag, randomGameCounter);
 			}
 			CanonicalizeHumanPadSlotsForMatch(setup, IsForGloryMode(), gcSlotMaskOut);
@@ -3102,16 +3120,26 @@ namespace Smash4Online::Detail
 			{
 				bool inRoomLocal = false;
 				uint16_t roomSeqLocal = 0u;
+				uint8_t roomBestOfLocal = 1u;
 				{
 					std::lock_guard lk(g_mtx);
 					inRoomLocal = g_inRoomSessionMode;
 					roomSeqLocal = g_roomMatchSeq;
+					roomBestOfLocal = NormalizeRoomBestOf(g_roomRules.bestOf);
 				}
 				std::string randomTag;
 				uint32_t randomGameCounter = 0u;
 				smash4_online::build_random_fighter_resolve_context(
-					ho.matchId, false, 0u, -1, 1u, inRoomLocal, roomSeqLocal, randomTag, randomGameCounter);
-				MarkRandomPicksBeforeResolve(setup);
+					ho.matchId, false, 0u, -1, 1u, inRoomLocal, roomSeqLocal,
+					randomTag, randomGameCounter, roomBestOfLocal);
+				uint8_t rpMask = 0u;
+				uint8_t rcPrefMask = 0u;
+				MarkRandomPicksBeforeResolve(setup, &rpMask, &rcPrefMask);
+				{
+					std::lock_guard lk(g_mtx);
+					g_randomPickMask = rpMask;
+					g_randomCostumePrefMask = rcPrefMask;
+				}
 				ResolveRandomFighters(setup, randomTag, randomGameCounter);
 			}
 			CanonicalizeHumanPadSlotsForMatch(setup, IsForGloryMode(), gcSlotMaskOut);
@@ -3138,7 +3166,12 @@ namespace Smash4Online::Detail
 #endif
 		}
 		localPkt.fighterId = MaskPreMatchFighterForBlindPick(enableCharPick, setup.players[localPkt.slot].fighterId);
-		localPkt.costumeId = enableCharPick ? 0u : setup.players[localPkt.slot].costumeId;
+		localPkt.costumeId = enableCharPick
+			? 0u
+			: CanonicalizeLocalWireCostumeId(
+				  localPkt.fighterId, setup.players[localPkt.slot].costumeId, GetLocalRandomCostumePrefByte());
+		if (!enableCharPick && IsRandomFighterId(setup.players[localPkt.slot].fighterId))
+			setup.players[localPkt.slot].costumeId = localPkt.costumeId;
 		localPkt.hasKeyConfig = setup.players[localPkt.slot].hasKeyConfig ? 1u : 0u;
 		bool onCssLive = false;
 		bool inRoomMode = false;
@@ -3958,16 +3991,26 @@ namespace Smash4Online::Detail
 		{
 			bool inRoomNow = false;
 			uint16_t effRoomSeq = 0u;
+			uint8_t effRoomBestOf = 1u;
 			{
 				std::lock_guard lk(g_mtx);
 				inRoomNow = g_inRoomSessionMode;
 				effRoomSeq = g_roomMatchSeq;
+				effRoomBestOf = NormalizeRoomBestOf(g_roomRules.bestOf);
 			}
 			std::string randomTag;
 			uint32_t randomGameCounter = 0u;
 			smash4_online::build_random_fighter_resolve_context(
-				ho.matchId, false, 0u, -1, 1u, inRoomNow, effRoomSeq, randomTag, randomGameCounter);
-			MarkRandomPicksBeforeResolve(setup);
+				ho.matchId, false, 0u, -1, 1u, inRoomNow, effRoomSeq,
+				randomTag, randomGameCounter, effRoomBestOf);
+			uint8_t rpMask = 0u;
+			uint8_t rcPrefMask = 0u;
+			MarkRandomPicksBeforeResolve(setup, &rpMask, &rcPrefMask);
+			{
+				std::lock_guard lk(g_mtx);
+				g_randomPickMask = rpMask;
+				g_randomCostumePrefMask = rcPrefMask;
+			}
 			ResolveRandomFighters(setup, randomTag, randomGameCounter);
 		}
 		CanonicalizeHumanPadSlotsForMatch(setup, IsForGloryMode(), gcSlotMaskOut);

@@ -1681,6 +1681,8 @@ namespace Smash4Online
 			// but unlock fighter selection and clear paired / Direct-latched peer state.
 			g_pairedRematchState = PairedRematchState::Idle;
 			g_pairedRematchCount = 0u;
+			g_randomPickMask = 0u;
+			g_randomCostumePrefMask = 0u;
 			g_pairedLastStageId = 0xFFu;
 			g_setWins = {};
 			g_pairedOpponentName.clear();
@@ -3211,6 +3213,7 @@ namespace Smash4Online
 			uint8_t sendFid = 0xFFu;
 			uint8_t sendCid = 0u;
 			ResolveRoomMemberBroadcastFighter(coinPlaced, liveFid, liveCid, ready, remFid, remCid, sendFid, sendCid);
+			sendCid = CanonicalizeLocalWireCostumeId(sendFid, sendCid, GetLocalRandomCostumePrefByte());
 			BrawlOnlineCore::RoomSetLocalLock(ready, snap.gameNumber, sendFid, sendCid, stocks);
 		}
 		UpdateOnlineCssMsbtOverrides();
@@ -4037,6 +4040,8 @@ namespace Smash4Online
 			g_pairedOpponentName.clear();
 			g_pairedRematchState = PairedRematchState::Idle;
 			g_pairedRematchCount = 0u;
+			g_randomPickMask = 0u;
+			g_randomCostumePrefMask = 0u;
 			g_pairedLastStageId = 0xFFu;
 			g_pairedPeerEverHeardOnCss = false;
 			g_pairedLastPeerRxAt = {};
@@ -5473,7 +5478,9 @@ namespace Smash4Online
 					uint8_t coinFid = 0xFF, coinCid = 0;
 					const bool hasCoin = ReadLocalCssPick(coinFid, coinCid);
 					const uint8_t reportFid = (coinPlacedSnap && hasCoin) ? coinFid : 0xFFu;
-					const uint8_t reportCid = (coinPlacedSnap && hasCoin) ? coinCid : 0u;
+					const uint8_t reportCid = (coinPlacedSnap && hasCoin)
+						? CanonicalizeLocalWireCostumeId(reportFid, coinCid, GetLocalRandomCostumePrefByte())
+						: 0u;
 					const uint32_t lockSig =
 						(localReadySnap ? 0x80000000u : 0u) ^
 						((room.gameNumber & 0xFFu) << 20) ^
@@ -6749,8 +6756,15 @@ namespace Smash4Online
 			{
 				g_pendingSaltyRunback = false;
 				g_activeSetup.matchSeed += 0x9E3779B97F4A7C15ULL;
-				nextSetup = g_activeSetup;
 				nextGameNum = g_activeGameNumber + 1u;
+				if (g_randomPickMask != 0u)
+				{
+					RestoreRandomPicksForRematch(g_activeSetup, g_randomPickMask, g_randomCostumePrefMask);
+					const std::string srMatchId = g_activeMatchId.empty() ? "smash4-match" : g_activeMatchId;
+					ResolveRandomFighters(g_activeSetup, srMatchId, (nextGameNum > 0u) ? (nextGameNum - 1u) : 0u);
+					ResolveColorClashes(g_activeSetup, g_activeSetup.teamBattle);
+				}
+				nextSetup = g_activeSetup;
 				doLaunch = true;
 				isSaltyRunbackLaunch = true;
 			}

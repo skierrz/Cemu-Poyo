@@ -1,5 +1,6 @@
 #include "Cafe/Online/Smash4/Smash4Theme.h"
 #include "Cafe/Online/Smash4/Smash4StockNutDecoder.h"
+#include "Cafe/Online/Smash4/Smash4UiCharacterDb.h"
 
 #include "Cafe/Filesystem/fsc.h"
 #include "Cafe/GraphicPack/GraphicPack2.h"
@@ -453,103 +454,13 @@ namespace
 	// ---- RF06 resource(us_en) parser ----
 	bool ParseResourceIndex(const std::vector<uint8_t>& raw, std::unordered_map<std::string, ResEntry>& out)
 	{
-		if (raw.size() < 0x80)
+		out.clear();
+		std::unordered_map<std::string, UiCharDbCodec::Rf06Entry> parsed;
+		if (!UiCharDbCodec::ParseRf06ResourceIndex(raw, parsed))
 			return false;
-		const uint32_t h1 = ReadLE32(raw.data() + 1 * 4);
-		const uint32_t h8 = ReadLE32(raw.data() + 8 * 4);
-		const uint32_t num = ReadLE32(raw.data() + 10 * 4);
-		std::vector<uint8_t> res;
-		if (!InflateZlib(raw.data() + 0x80, raw.size() - 0x80, 0, res))
-			return false;
-		if (h8 < h1 || h8 - h1 + 4 > res.size())
-			return false;
-		const uint32_t sso = h8 - h1;
-		const uint32_t nch = ReadLE32(res.data() + sso);
-		const size_t base = static_cast<size_t>(sso) + 4;
-		const size_t etp = base + static_cast<size_t>(nch) * 0x2000;
-		if (etp + 4 > res.size())
-			return false;
-		const uint32_t ec = ReadLE32(res.data() + etp);
-		if (etp + 4 + static_cast<size_t>(ec) * 4 > res.size())
-			return false;
-		std::vector<std::string> exts;
-		exts.reserve(ec);
-		for (uint32_t i = 0; i < ec; ++i)
-		{
-			const size_t eo = base + ReadLE32(res.data() + etp + 4 + i * 4);
-			if (eo >= res.size())
-			{
-				exts.emplace_back();
-				continue;
-			}
-			const char* s = reinterpret_cast<const char*>(res.data() + eo);
-			const size_t maxLen = res.size() - eo;
-			exts.emplace_back(s, ::strnlen(s, maxLen));
-		}
-
-		auto readName = [&](uint32_t ne) -> std::string {
-			const size_t p = base + (ne & 0x7FFFFFu);
-			if (p >= res.size())
-				return {};
-			if (ne & 0x800000u)
-			{
-				if (p + 2 >= res.size())
-					return {};
-				const uint8_t b0 = res[p];
-				const uint8_t b1 = res[p + 1];
-				const size_t rl = (b0 & 0x3Fu) + 4u;
-				const size_t back = ((static_cast<size_t>(b0 & 0xC0u) << 2) | b1);
-				std::string head;
-				if (back <= p && p - back + rl <= res.size())
-				{
-					bool printable = true;
-					for (size_t k = 0; k < rl; ++k)
-					{
-						const uint8_t ch = res[p - back + k];
-						if (ch < 32 || ch >= 127) { printable = false; break; }
-					}
-					if (printable)
-						head.assign(reinterpret_cast<const char*>(res.data() + p - back), rl);
-				}
-				const char* tail = reinterpret_cast<const char*>(res.data() + p + 2);
-				head.append(tail, ::strnlen(tail, res.size() - (p + 2)));
-				return head;
-			}
-			const char* s = reinterpret_cast<const char*>(res.data() + p);
-			return std::string(s, ::strnlen(s, res.size() - p));
-		};
-
-		std::string stack[32];
-		for (uint32_t i = 0; i < num; ++i)
-		{
-			const size_t eo = static_cast<size_t>(i) * 24;
-			if (eo + 24 > res.size())
-				break;
-			const uint32_t off = ReadLE32(res.data() + eo);
-			const uint32_t ne = ReadLE32(res.data() + eo + 4);
-			const uint32_t csz = ReadLE32(res.data() + eo + 8);
-			const uint32_t dsz = ReadLE32(res.data() + eo + 12);
-			const uint32_t fl = ReadLE32(res.data() + eo + 20);
-			const uint32_t d = fl & 0xFFu;
-			if (d >= 32)
-				continue;
-			const uint32_t ei = (ne >> 24) & 0xFFu;
-			stack[d] = readName(ne) + (ei < exts.size() ? exts[ei] : std::string{});
-			std::string full;
-			for (uint32_t k = 0; k <= d; ++k)
-			{
-				std::string_view part = stack[k];
-				while (!part.empty() && part.front() == '/') part.remove_prefix(1);
-				while (!part.empty() && part.back() == '/') part.remove_suffix(1);
-				if (!part.empty())
-				{
-					full.push_back('/');
-					full.append(part);
-				}
-			}
-			if (!full.empty())
-				out[std::move(full)] = ResEntry{ off, csz, dsz };
-		}
+		out.reserve(parsed.size());
+		for (auto& [k, v] : parsed)
+			out.emplace(std::move(k), ResEntry{ v.offset, v.csize, v.dsize });
 		return !out.empty();
 	}
 
@@ -688,8 +599,10 @@ namespace
 	Palette g_palette{};
 	Smash4Online::CssHeaderLayoutMetrics g_cssHeaderMetrics{};
 	Smash4Online::CssChromePlan g_cssChromePlan{};
-	std::array<uint8_t, 256> g_uiCharDbCostumeCounts{};
+	smash4_online::ParsedUiCharacterDb g_uiCharDb{};
+	bool g_uiCharDbHasParsed{ false };
 	std::atomic<bool> g_uiCharDbProbed{ false };
+	std::atomic<bool> g_uiCharDbFromPatch{ false };
 	std::atomic<uint64_t> g_uiCharDbPackSig{ UINT64_MAX };
 	std::atomic<bool> g_cssMetricsProbed{ false };
 	std::atomic<bool> g_cssMetricsFromPatch{ false };
@@ -795,83 +708,22 @@ namespace
 			metrics.RightMarginNorm());
 	}
 
-	bool ParseUiCharacterDbCostumeCounts(const std::vector<uint8_t>& raw, std::array<uint8_t, 256>& out) noexcept
-	{
-		if (raw.size() < 16u || raw[0] != 0xFFu || raw[1] != 0xFFu || raw[8] != 0x20u)
-			return false;
-		const uint32_t gCnt = ReadBE32(raw.data() + 9u);
-		if (gCnt < 10u || gCnt > 256u)
-			return false;
-		size_t off = 13u;
-		std::vector<uint32_t> vals;
-		vals.reserve(static_cast<size_t>(gCnt) * 53u);
-		while (off < raw.size())
-		{
-			const uint8_t t = raw[off++];
-			if (t == 1u || t == 2u)
-			{
-				if (off + 1u > raw.size()) break;
-				vals.push_back(raw[off]);
-				off += 1u;
-			}
-			else if (t == 3u || t == 4u)
-			{
-				if (off + 2u > raw.size()) break;
-				vals.push_back(ReadBE16(raw.data() + off));
-				off += 2u;
-			}
-			else if (t == 5u || t == 6u || t == 7u)
-			{
-				if (off + 4u > raw.size()) break;
-				vals.push_back(ReadBE32(raw.data() + off));
-				off += 4u;
-			}
-			else if (t == 8u)
-			{
-				if (off + 4u > raw.size()) break;
-				const uint32_t slen = ReadBE32(raw.data() + off);
-				off += 4u;
-				if (slen > raw.size() - off) break;
-				off += slen;
-				vals.push_back(0u);
-			}
-			else
-			{
-				break;
-			}
-		}
-		if (vals.empty() || (vals.size() % gCnt) != 0u)
-			return false;
-		const size_t pe = vals.size() / gCnt;
-		if (pe < 8u)
-			return false;
-		out.fill(0u);
-		bool anyValid = false;
-		for (uint32_t e = 0u; e < gCnt; ++e)
-		{
-			const uint32_t cid = vals[static_cast<size_t>(e) * pe + 0u];
-			const uint32_t colorNum = vals[static_cast<size_t>(e) * pe + 7u];
-			if (cid < 256u && colorNum >= 1u && colorNum <= 254u)
-			{
-				out[cid] = static_cast<uint8_t>(colorNum);
-				anyValid = true;
-			}
-		}
-		return anyValid;
-	}
-
 	void ProbeUiCharacterDbCostumeCounts(const std::unordered_map<std::string, ResEntry>* resMap,
 	                                     const std::unordered_map<uint32_t, LsEntry>* lsMap)
 	{
 		std::lock_guard probeLk(g_probeMtx);
 		const uint64_t packSig = ComputeActiveGraphicPackSig();
-		if (g_uiCharDbProbed.load(std::memory_order_acquire) &&
-		    g_uiCharDbPackSig.load(std::memory_order_acquire) == packSig &&
-		    resMap == nullptr)
+		const bool samePack = (g_uiCharDbPackSig.load(std::memory_order_acquire) == packSig);
+		if (g_uiCharDbProbed.load(std::memory_order_acquire) && samePack &&
+		    (resMap == nullptr || g_uiCharDbFromPatch.load(std::memory_order_acquire)))
 			return;
 
-		std::array<uint8_t, 256> parsedCounts{};
+		smash4_online::ParsedUiCharacterDb parsed{};
 		bool ok = false;
+		bool fromPatch = false;
+		const char* sourceTag = "none";
+
+		// Priority (a): loose mod / patch ui_character_db.bin (localized us_en first, then base patch)
 		static constexpr const char* kLooseCandidates[] = {
 			"/vol/content/patch/data(us_en)/param/ui/ui_character_db.bin",
 			"/vol/content/patch/data/param/ui/ui_character_db.bin",
@@ -881,12 +733,53 @@ namespace
 			if (!fsc_doesFileExist(path))
 				continue;
 			auto blob = fsc_extractFile(path);
-			if (blob && !blob->empty() && ParseUiCharacterDbCostumeCounts(*blob, parsedCounts))
+			if (blob && !blob->empty() && smash4_online::parse_ui_character_db_for_random_pool(*blob, parsed))
 			{
 				ok = true;
+				fromPatch = true;
+				sourceTag = path;
 				break;
 			}
 		}
+
+		// Priority (b) & (c): packed patch archives (4xM 1.8.2 & 4xM dev pack ui_character_db.bin inside
+		// /vol/content/patch/data(us_en)/param/packed indexed by /vol/content/patch/resource(us_en)).
+		if (!ok)
+		{
+			struct PatchPackedPair
+			{
+				const char* resourcePath;
+				const char* packedPath;
+			};
+			static constexpr PatchPackedPair kPackedCandidates[] = {
+				{ "/vol/content/patch/resource(us_en)", "/vol/content/patch/data(us_en)/param/packed" },
+				{ "/vol/content/patch/resource",        "/vol/content/patch/data/param/packed" },
+			};
+			for (const auto& pair : kPackedCandidates)
+			{
+				if (!fsc_doesFileExist(pair.resourcePath) || !fsc_doesFileExist(pair.packedPath))
+					continue;
+				auto resBlob = fsc_extractFile(pair.resourcePath);
+				if (!resBlob || resBlob->empty() || resBlob->size() > UiCharDbCodec::kMaxResourceIndexBytes)
+					continue;
+				std::vector<uint8_t> db;
+				const bool extracted = UiCharDbCodec::ExtractUiCharacterDbFromRf06PackedViaReader(
+					*resBlob,
+					[packedPath = pair.packedPath](uint32_t offset, uint32_t size, std::vector<uint8_t>& chunk) -> bool {
+						return ReadFscSlice(packedPath, offset, size, chunk);
+					},
+					db);
+				if (extracted && smash4_online::parse_ui_character_db_for_random_pool(db, parsed))
+				{
+					ok = true;
+					fromPatch = true;
+					sourceTag = pair.packedPath;
+					break;
+				}
+			}
+		}
+
+		// Priority (d): base dt00 fallback via loaded resource(us_en) + lsMap
 		if (!ok && resMap && lsMap)
 		{
 			std::vector<uint8_t> pack;
@@ -894,15 +787,43 @@ namespace
 			std::vector<uint8_t> db;
 			if (ReadResourceBlob(*resMap, *lsMap, "/param/ui/ui_character_db.bin",
 			                     "data/param/packed", pack, packKey, db) &&
-			    ParseUiCharacterDbCostumeCounts(db, parsedCounts))
+			    smash4_online::parse_ui_character_db_for_random_pool(db, parsed))
 			{
 				ok = true;
+				fromPatch = false;
+				sourceTag = "dt00:data/param/packed";
+			}
+		}
+
+		size_t logBaseCount = 0u;
+		size_t logFullCount = 0u;
+		uint8_t logMarioAlts = 0u;
+		{
+			std::lock_guard lk(g_mtx);
+			if (ok)
+			{
+				logBaseCount = parsed.base_non_mii_fighters.size();
+				logFullCount = parsed.full_non_mii_fighters.size();
+				logMarioAlts = parsed.costume_counts[4u];
+				g_uiCharDb = std::move(parsed);
+				g_uiCharDbHasParsed = true;
+			}
+			else if (!samePack)
+			{
+				g_uiCharDb = {};
+				g_uiCharDbHasParsed = false;
 			}
 		}
 		if (ok)
 		{
-			std::lock_guard lk(g_mtx);
-			g_uiCharDbCostumeCounts = parsedCounts;
+			g_uiCharDbFromPatch.store(fromPatch, std::memory_order_release);
+			cemuLog_log(LogType::Force,
+				"[Smash4Theme] Loaded ui_character_db.bin from {} (base_roster={}, full_roster={}, mario_alts={})",
+				sourceTag, logBaseCount, logFullCount, static_cast<unsigned>(logMarioAlts));
+		}
+		else if (!samePack)
+		{
+			g_uiCharDbFromPatch.store(false, std::memory_order_release);
 		}
 		g_uiCharDbPackSig.store(packSig, std::memory_order_release);
 		g_uiCharDbProbed.store(true, std::memory_order_release);
@@ -1586,11 +1507,28 @@ uint8_t GetFighterCostumeCount(uint8_t fighterId) noexcept
 	uint8_t cnt = 0u;
 	{
 		std::lock_guard lk(g_mtx);
-		cnt = g_uiCharDbCostumeCounts[fighterId];
+		if (g_uiCharDbHasParsed)
+			cnt = g_uiCharDb.costume_counts[fighterId];
 	}
 	if (cnt >= 1u && cnt <= 254u)
 		return cnt;
 	return (fighterId == 39u) ? 16u : 8u;
+}
+
+void GetEligibleRandomFighters(bool includeDlc, std::vector<uint8_t>& out) noexcept
+{
+	try
+	{
+		if (!g_uiCharDbProbed.load(std::memory_order_acquire) ||
+		    g_uiCharDbPackSig.load(std::memory_order_acquire) != ComputeActiveGraphicPackSig())
+			ProbeUiCharacterDbCostumeCounts(nullptr, nullptr);
+		std::lock_guard lk(g_mtx);
+		UiCharDbCodec::SelectEligibleRandomFightersFromDb(g_uiCharDb, g_uiCharDbHasParsed, includeDlc, out);
+	}
+	catch (...)
+	{
+		out.clear();
+	}
 }
 
 Fonts GetFonts() noexcept

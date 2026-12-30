@@ -786,6 +786,8 @@ namespace Smash4Online::Detail
 	int g_bo3LastWinnerSlot = -1;
 	PairedRematchState g_pairedRematchState = PairedRematchState::Idle;
 	uint32_t g_pairedRematchCount = 0u;
+	uint8_t g_randomPickMask = 0u;
+	uint8_t g_randomCostumePrefMask = 0u;
 	uint8_t g_pairedLastStageId = 0xFFu;
 	std::string g_pairedOpponentName;
 	std::chrono::steady_clock::time_point g_pairedLastPeerRxAt{};

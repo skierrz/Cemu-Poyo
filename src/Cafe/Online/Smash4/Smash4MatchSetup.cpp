@@ -274,21 +274,34 @@ namespace Smash4Online::Detail
 		return false;
 	}
 
-	// Deterministically resolve Random picks (0 or 200) across all peers using SplitMix64
-	// domain-separated streams over the full eligible non-Mii roster (55 with DLC, 48 No-DLC).
+	// Deterministically resolve Random picks (0 or 200) across all peers using the shared
+	// retail-parity Marsaglia Xorshift128 session no-repeat deck + anti-ditto rule
+	// over the live mounted ui_character_db.bin playable non-Mii roster (falling back
+	// to canonical 55 with DLC / 48 No-DLC if unprobed).
 	void ResolveRandomFighters(MatchSetup& setup, std::string_view matchContext, uint32_t gameCounter) noexcept
 	{
 		const bool includeDlc = ResolveRandomRosterIncludesDlc();
-		const auto roster = smash4_online::eligible_random_fighter_roster(includeDlc);
-		for (size_t s = 0; s < setup.players.size(); ++s)
+		std::vector<uint8_t> dynamicRoster;
+		Smash4Theme::GetEligibleRandomFighters(includeDlc, dynamicRoster);
+		const std::span<const uint8_t> roster = !dynamicRoster.empty()
+			? std::span<const uint8_t>(dynamicRoster)
+			: smash4_online::eligible_random_fighter_roster(includeDlc);
+		std::array<smash4_online::RandomFighterSlotState, 8> slots{};
+		for (size_t s = 0u; s < setup.players.size(); ++s)
 		{
-			auto& p = setup.players[s];
-			if (!p.active || !IsRandomFighterId(p.fighterId))
+			slots[s].active = setup.players[s].active;
+			slots[s].fighter_id = setup.players[s].fighterId;
+			slots[s].costume_id = setup.players[s].costumeId;
+		}
+		(void)smash4_online::resolve_random_fighters_for_match(
+			matchContext, gameCounter, slots, roster, &ResolveFighterCostumeCount);
+		for (size_t s = 0u; s < setup.players.size(); ++s)
+		{
+			if (!slots[s].was_resolved)
 				continue;
-			const auto roll = smash4_online::roll_random_fighter_for_slot(
-				matchContext, gameCounter, static_cast<uint8_t>(s), roster, &ResolveFighterCostumeCount);
-			p.fighterId = roll.fighter_id;
-			p.costumeId = roll.costume_id;
+			auto& p = setup.players[s];
+			p.fighterId = slots[s].fighter_id;
+			p.costumeId = slots[s].costume_id;
 			cemuLog_log(LogType::Force, "[Smash4Online] Resolved Random slot {} -> fighter={} costume={} (game={}, roster={})",
 				s, p.fighterId, p.costumeId, gameCounter, roster.size());
 		}
@@ -1589,7 +1602,9 @@ namespace Smash4Online::Detail
 			if (p.isLocal)
 			{
 				dst.fighterId = hasLiveCssPick ? liveCssFid : g_rememberedFighterId;
-				dst.costumeId = hasLiveCssPick ? liveCssCid : g_rememberedCostumeId;
+				const uint8_t rawLocalCid = hasLiveCssPick ? liveCssCid : g_rememberedCostumeId;
+				dst.costumeId = CanonicalizeLocalWireCostumeId(
+					dst.fighterId, rawLocalCid, GetLocalRandomCostumePrefByte());
 			}
 			else
 			{

@@ -67,6 +67,9 @@ namespace Smash4Theme
 	Smash4Online::CssChromePlan GetCssChromePlan() noexcept;
 	// Live costume count parsed from mounted ui_character_db.bin (fallback 16 for Little Mac, 8 otherwise).
 	uint8_t GetFighterCostumeCount(uint8_t fighterId) noexcept;
+	// Live playable non-Mii Random fighter roster parsed from mounted ui_character_db.bin
+	// (sorted ascending by fighter ID; falls back to canonical 55/+DLC or 48/No-DLC roster if unprobed).
+	void GetEligibleRandomFighters(bool includeDlc, std::vector<uint8_t>& out) noexcept;
 
 	// Maps short badge labels ("A", "B", "X", "Y", "L", "R", "Z", "D-Pad", "+", "-") to lumen_extra PUA codepoints.
 	// When isGc is true, maps L/R/Z to GameCube curved shoulder / purple Z glyphs (0xE3A4 / 0xE3A5 / 0xE3A3).

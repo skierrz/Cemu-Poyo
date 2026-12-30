@@ -49,8 +49,9 @@ namespace Smash4Online
 		bool active = false;
 		bool isCpu = false;
 		uint8_t fighterId = 0xFF;  // Smash 4 CSS UI fighter ID (0 = Mario, 1 = Luigi, ...)
-		uint8_t costumeId = 0;     // 0..7 (0..15 for Little Mac)
+		uint8_t costumeId = 0;     // 0..7 (0..15 for Little Mac); for Random (0/200) carries 1-bit costume policy (0=Uniform, 1=RetailDefault70)
 		bool isRandomPick = false; // True when player locked Random (0 or 200) prior to ResolveRandomFighters (hides rolled fighter on SSS)
+		uint8_t randomCostumePref = 0; // Captured 1-bit Random costume preference (0=Uniform, 1=RetailDefault70) prior to ResolveRandomFighters
 		uint8_t teamId = 0;        // 0..3
 		uint8_t handicapIdx = 0;   // 0..30 (synced via S4MS for handicap-enabled mods like 4xM)
 		uint8_t portColor = 0xFF;  // 0xFF=default, 0..64=opt-in mod CSS port color (synced via S4MS/S4CP)
@@ -7520,36 +7521,104 @@ namespace Smash4Online
 		}
 	}
 
-	// Record whether each active slot selected Random (0u or 200u) BEFORE ResolveRandomFighters overwrites
-	// fighterId with the deterministic roll so SSS Hero Preview cards keep showing "? / Random".
-	inline void MarkRandomPicksBeforeResolve(MatchSetup& setup) noexcept
+	// Reads local player's 1-bit Random costume preference from FORGLORY_RANDOM_COSTUME_MODE
+	// (0u = All Alts Equally / Uniform default, 1u = Retail 70% Default Skin).
+	inline uint8_t GetLocalRandomCostumePrefByte() noexcept
 	{
-		for (auto& p : setup.players)
+		return smash4_online::local_random_costume_pref_byte_from_env();
+	}
+
+	// Stamps the 1-bit Random costume preference (0u or 1u) onto wire costumeId whenever
+	// fighterId is Random (0 or 200), leaving explicit fighter costume IDs untouched.
+	inline uint8_t CanonicalizeLocalWireCostumeId(
+		uint8_t fighterId,
+		uint8_t rawCostumeId,
+		uint8_t randomPrefByte) noexcept
+	{
+		return IsRandomFighterUiOrInternalId(fighterId)
+			? ((randomPrefByte == 1u) ? 1u : 0u)
+			: rawCostumeId;
+	}
+
+	// Record whether each active slot selected Random (0u or 200u) AND capture each Random
+	// slot's 1-bit costume policy preference BEFORE ResolveRandomFighters overwrites
+	// fighterId and costumeId so SSS Hero Preview cards keep showing "? / Random" and
+	// Rematches preserve each player's exact preference bit across all peers.
+	inline void MarkRandomPicksBeforeResolve(
+		MatchSetup& setup,
+		uint8_t* outRandomPickMask = nullptr,
+		uint8_t* outRandomCostumePrefMask = nullptr) noexcept
+	{
+		uint8_t pickMask = 0u;
+		uint8_t prefMask = 0u;
+		for (size_t s = 0u; s < setup.players.size(); ++s)
 		{
-			p.isRandomPick = p.active && IsRandomFighterUiOrInternalId(p.fighterId);
+			auto& p = setup.players[s];
+			const bool isRand = p.active && IsRandomFighterUiOrInternalId(p.fighterId);
+			p.isRandomPick = isRand;
+			p.randomCostumePref = isRand ? ((p.costumeId == 1u) ? 1u : 0u) : 0u;
+			if (isRand)
+			{
+				const uint8_t bit = static_cast<uint8_t>(1u << s);
+				pickMask |= bit;
+				if (p.costumeId == 1u)
+					prefMask |= bit;
+			}
+		}
+		if (outRandomPickMask)
+			*outRandomPickMask = pickMask;
+		if (outRandomCostumePrefMask)
+			*outRandomCostumePrefMask = prefMask;
+	}
+
+	// Restores Random fighter ID (200u) and each Random slot's 1-bit costume policy byte
+	// (0u = Uniform, 1u = RetailDefault70) from the captured rematch masks so Game 2+
+	// rematches retain each player's independent preference across all peers.
+	inline void RestoreRandomPicksForRematch(
+		MatchSetup& setup,
+		uint8_t randomPickMask,
+		uint8_t randomCostumePrefMask) noexcept
+	{
+		for (size_t s = 0u; s < setup.players.size(); ++s)
+		{
+			auto& p = setup.players[s];
+			const uint8_t bit = static_cast<uint8_t>(1u << s);
+			if (!p.active || (randomPickMask & bit) == 0u)
+				continue;
+			p.fighterId = 200u;
+			p.costumeId = ((randomCostumePrefMask & bit) != 0u) ? 1u : 0u;
+			p.isRandomPick = true;
+			p.randomCostumePref = p.costumeId;
 		}
 	}
 
-	// Pure, cross-peer deterministic Random fighter & costume resolver backed by shared
-	// smash4_online::roll_random_fighter_for_slot (SplitMix64, full 55-fighter +DLC or
-	// 48-fighter No-DLC non-Mii roster, independent per-slot fighter and costume streams).
+	// Pure, cross-peer deterministic retail-parity Random fighter & costume resolver backed by
+	// shared smash4_online::resolve_random_fighters_for_match (Marsaglia Xorshift128 no-repeat
+	// session deck + retail anti-ditto across all active slots + per-slot costume policy).
 	inline void ResolveRandomFightersPure(
 		MatchSetup& setup,
 		std::string_view matchContext,
 		uint32_t gameCounter,
 		bool includeDlc,
-		smash4_online::FighterCostumeCountFn costumeCountFn = nullptr) noexcept
+		smash4_online::FighterCostumeCountFn costumeCountFn = nullptr,
+		std::optional<smash4_online::RandomCostumePolicy> forcedCostumePolicy = std::nullopt) noexcept
 	{
 		const auto roster = smash4_online::eligible_random_fighter_roster(includeDlc);
+		std::array<smash4_online::RandomFighterSlotState, 8> slots{};
 		for (size_t s = 0u; s < setup.players.size(); ++s)
 		{
-			auto& p = setup.players[s];
-			if (!p.active || !IsRandomFighterUiOrInternalId(p.fighterId))
+			slots[s].active = setup.players[s].active;
+			slots[s].fighter_id = setup.players[s].fighterId;
+			slots[s].costume_id = setup.players[s].costumeId;
+		}
+		(void)smash4_online::resolve_random_fighters_for_match(
+			matchContext, gameCounter, slots, roster, costumeCountFn, forcedCostumePolicy);
+		for (size_t s = 0u; s < setup.players.size(); ++s)
+		{
+			if (!slots[s].was_resolved)
 				continue;
-			const auto roll = smash4_online::roll_random_fighter_for_slot(
-				matchContext, gameCounter, static_cast<uint8_t>(s), roster, costumeCountFn);
-			p.fighterId = roll.fighter_id;
-			p.costumeId = roll.costume_id;
+			setup.players[s].fighterId = slots[s].fighter_id;
+			setup.players[s].costumeId = slots[s].costume_id;
 		}
 	}
 

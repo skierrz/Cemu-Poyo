@@ -4184,7 +4184,8 @@ namespace Smash4Online::Detail
 				g_onlineCssLock = true;
 				auto& dst = g_activeSetup.players[cpMySlot];
 				dst.fighterId = lockedFid;
-				dst.costumeId = liveCid;
+				dst.costumeId = CanonicalizeLocalWireCostumeId(
+					lockedFid, liveCid, GetLocalRandomCostumePrefByte());
 				dst.portColor = lockedPortCol;
 				dst.handicapIdx = ResolveS4cpLockedHandicapIdx(
 					liveHcPol, /*onCssLive=*/true, rawLiveHcIdx, g_rememberedRoomHandicapIdx);
@@ -5958,7 +5959,9 @@ namespace Smash4Online::Detail
 				if (needBroadcast)
 				{
 					const uint8_t repFid = coinPlaced ? liveFid : 0xFFu;
-					const uint8_t repCid = coinPlaced ? liveCid : 0u;
+					const uint8_t repCid = coinPlaced
+						? CanonicalizeLocalWireCostumeId(repFid, liveCid, GetLocalRandomCostumePrefByte())
+						: 0u;
 					BrawlOnlineCore::RoomSetLocalLock(localReadyCopy, room.gameNumber, repFid, repCid, stocksCopy);
 				}
 			}
