@@ -3166,6 +3166,34 @@ namespace Smash4Online
 		return (livePadEpoch != appliedCssCursorEpoch) || (guestCursorPadSlot != wantPadSlot);
 	}
 
+	// Retail Smash 4 leaves g_wpadTable[ch].wpadInfo.batteryLevel == 0 (5% -> triggers the
+	// "Wii Remote battery is running low" popup on CSS) and g_wpadTable[ch].connected == 0
+	// until WPADConnectCallback(ch, 0) executes in the current guest RAM image.
+	// Guard CSS pad-slot writes and live cursor rebinds so a KPAD slot (padSlot 2..8) is
+	// never bound before guest WPAD connect has committed batteryLevel = FULL (4).
+	inline constexpr bool IsRetailPadSlotKpad(int32_t padSlot) noexcept
+	{
+		return padSlot >= 2 && padSlot <= 8;
+	}
+
+	inline constexpr bool CanBindCssCursorToPadSlot(
+		int32_t padSlot,
+		bool guestWpadChannelConnected) noexcept
+	{
+		if (IsRetailPadSlotKpad(padSlot))
+			return guestWpadChannelConnected;
+		return true;
+	}
+
+	inline constexpr int32_t ResolveSafeCssEntryPadSlot(
+		int32_t desiredPadSlot,
+		bool guestWpadChannelConnected) noexcept
+	{
+		if (IsRetailPadSlotKpad(desiredPadSlot) && !guestWpadChannelConnected)
+			return 0;
+		return desiredPadSlot;
+	}
+
 	// Minimum frames the current local pad must remain idle before a deliberate digital button
 	// press on another port/channel is permitted to claim Online CSS / Practice ownership.
 	// Prevents plugged-in Port 1 stick drift or accidental bumps from hijacking Port 2..8 / KPAD 1..6.

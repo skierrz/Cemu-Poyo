@@ -1404,6 +1404,280 @@ namespace
 #endif
 		std::printf("[OK] TestUnified4xmPrewireStockTriggerEmulation\n");
 	}
+
+	void TestBug408BaseSnapshotWpadReconnectAndCssBatteryGuard()
+	{
+		using namespace Rollback;
+
+		// 1. Exact Bug #408 scenario:
+		//    BaseSnapshot captured with VPAD only -> user adds Pro Controller (KPAD ch 0)
+		//    -> host m_status consumed to None -> RestoreBaseSnapshot rewinds guest RAM
+		//    (g_wpadTable[0].connected=0, batteryLevel=0 -> 5% low-battery popup) AND
+		//    padscore::g_guestChannelState[0] -> match runs with live host suppressed ->
+		//    DisengageGameplayMatchRollback -> padscore immediately reconnects even though
+		//    host m_status is None, and CSS never binds padSlot 2 before guest connect!
+		{
+			struct FakeGuestWpadTableEntry
+			{
+				bool connected = false;
+				uint8_t batteryLevel = 0u; // Smash 4 .bss default: 0 -> 5% (triggers "Wii Remote battery is running low")
+				uint8_t extDevType = kPadscoreWpadDevNotFound;
+			};
+
+			FakeGuestWpadTableEntry guestRam{};
+			PadscoreGuestChannelState guestTrack{};
+			bool disconnectCalled = false;
+			bool hostStatusReportConnect = false;
+			bool hostExtReportConnect = false;
+
+			auto runTick = [&](bool hasHost, uint8_t hostDevType, bool suppressLive, bool isVirtualPro) {
+				PadscoreChannelSyncInput in{};
+				in.hasConnectCallback = true;
+				in.hasExtensionCallback = true;
+				in.disconnectCalled = disconnectCalled;
+				in.isVirtualRollbackPro = isVirtualPro;
+				in.suppressLiveHost = suppressLive;
+				in.hasHostController = (!suppressLive && hasHost);
+				in.hostDevType = in.hasHostController ? hostDevType : kPadscoreWpadDevNotFound;
+				in.hostStatusReportConnect = in.hasHostController && hostStatusReportConnect;
+				in.hostExtReportConnect = in.hasHostController && hostExtReportConnect;
+
+				const auto cAct = ResolvePadscoreChannelConnectStep(in, guestTrack);
+				if (cAct.setDisconnectCalled)
+					disconnectCalled = true;
+				if (cAct.clearHostStatus)
+					hostStatusReportConnect = false;
+				if (cAct.setHostStatusReportConnect)
+					hostStatusReportConnect = true;
+				if (cAct.fireConnectCallback)
+				{
+					if (cAct.connectErr == kPadscoreWpadErrNone)
+					{
+						// Mirrors cross_f.rpx WPADConnectCallback at 0x033712E0:
+						// sets connected=1 and wpadInfo.batteryLevel=4 (100%).
+						guestRam.connected = true;
+						guestRam.batteryLevel = 4u;
+					}
+					else
+					{
+						guestRam.connected = false;
+					}
+				}
+				const auto eAct = ResolvePadscoreChannelExtStep(in, guestTrack);
+				if (eAct.clearHostExtStatus)
+					hostExtReportConnect = false;
+				if (eAct.fireExtensionCallback)
+					guestRam.extDevType = eAct.extensionDevType;
+				return std::pair<PadscoreChannelConnectAction, PadscoreChannelExtAction>{ cAct, eAct };
+			};
+
+			// Boot with GamePad only (no KPAD ch 0).
+			auto [c0, e0] = runTick(false, kPadscoreWpadDevNotFound, false, false);
+			VC_CHECK(disconnectCalled);
+			VC_CHECK(c0.fireConnectCallback && c0.connectErr == kPadscoreWpadErrNoController);
+			VC_CHECK(!e0.fireExtensionCallback);
+			VC_CHECK(!guestTrack.connected && guestRam.batteryLevel == 0u);
+
+			// Capture BaseSnapshot on Online CSS (VPAD only).
+			const FakeGuestWpadTableEntry baseGuestRam = guestRam;
+			const PadscoreGuestChannelState baseGuestTrack = guestTrack;
+
+			// User adds Wii U Pro Controller (gc.xml) on CSS AFTER BaseSnapshot.
+			hostStatusReportConnect = true;
+			hostExtReportConnect = true;
+			auto [c1, e1] = runTick(true, kPadscoreWpadDevUrcc, false, false);
+			VC_CHECK(c1.fireConnectCallback && c1.connectErr == kPadscoreWpadErrNone);
+			VC_CHECK(e1.fireExtensionCallback && e1.extensionDevType == kPadscoreWpadDevUrcc);
+			VC_CHECK(!hostStatusReportConnect && !hostExtReportConnect); // consumed to None!
+			VC_CHECK(guestTrack.connected && guestRam.connected && guestRam.batteryLevel == 4u);
+
+			// Match found -> RestoreBaseSnapshot rewinds guest RAM AND padscore state,
+			// while host ProController still has m_status == None (hostStatusReportConnect == false).
+			guestRam = baseGuestRam;
+			guestTrack = baseGuestTrack;
+			VC_CHECK(!guestRam.connected && guestRam.batteryLevel == 0u);
+			VC_CHECK(!guestTrack.connected);
+
+			// During PreFrameZero + active GC-mode match: live host callbacks MUST be suppressed.
+			const bool suppressMatch = ShouldSuppressLiveHostWpadCallbacks(
+				/*isSessionRunning=*/true,
+				/*isNetConnected=*/true,
+				/*isGameplayRollbackEligible=*/true,
+				/*isGcMode=*/true,
+				/*isVirtualRollbackPro=*/false,
+				/*isNetMatchLaunching=*/true,
+				/*isReplayOrSpectatePlayback=*/false);
+			VC_CHECK(suppressMatch);
+			auto [cMatch, eMatch] = runTick(true, kPadscoreWpadDevUrcc, suppressMatch, false);
+			VC_CHECK(!cMatch.fireConnectCallback && !eMatch.fireExtensionCallback);
+			VC_CHECK(!guestRam.connected && guestRam.batteryLevel == 0u);
+
+			// Match ends -> DisengageGameplayMatchRollback.
+			// Sub-5ms window BEFORE TickFunction fires: CSS MUST NOT bind padSlot 2 while guestTrack.connected==false!
+			VC_CHECK(Smash4Online::IsRetailPadSlotKpad(2));
+			VC_CHECK(Smash4Online::IsRetailPadSlotKpad(8));
+			VC_CHECK(!Smash4Online::IsRetailPadSlotKpad(0));
+			VC_CHECK(!Smash4Online::IsRetailPadSlotKpad(9));
+			VC_CHECK(!Smash4Online::CanBindCssCursorToPadSlot(2, guestTrack.connected));
+			VC_CHECK(Smash4Online::ResolveSafeCssEntryPadSlot(2, guestTrack.connected) == 0);
+			VC_CHECK(Smash4Online::CanBindCssCursorToPadSlot(0, false));
+			VC_CHECK(Smash4Online::CanBindCssCursorToPadSlot(9, false));
+
+			// Next 5ms tick after DisengageGameplayMatchRollback:
+			// Even with hostStatusReportConnect == false (m_status == None), level-triggered sync
+			// immediately delivers WPADConnectCallback(0, WPAD_ERR_NONE) -> batteryLevel = 4 (100%)!
+			const bool suppressPost = ShouldSuppressLiveHostWpadCallbacks(
+				false, false, true, true, false, false, false);
+			VC_CHECK(!suppressPost);
+			auto [cPost, ePost] = runTick(true, kPadscoreWpadDevUrcc, suppressPost, false);
+			VC_CHECK(cPost.fireConnectCallback && cPost.connectErr == kPadscoreWpadErrNone);
+			VC_CHECK(ePost.fireExtensionCallback && ePost.extensionDevType == kPadscoreWpadDevUrcc);
+			VC_CHECK(guestTrack.connected && guestRam.connected && guestRam.batteryLevel == 4u);
+
+			// Now CSS cursor promotion to KPAD padSlot 2 is safe with batteryLevel == FULL (4)!
+			VC_CHECK(Smash4Online::CanBindCssCursorToPadSlot(2, guestTrack.connected));
+			VC_CHECK(Smash4Online::ResolveSafeCssEntryPadSlot(2, guestTrack.connected) == 2);
+			Reached("bug408:basesnapshot_postmatch_reconnect");
+		}
+
+		// 2. Host controller deletion, device-type swap, and Home-button force reconnect.
+		{
+			PadscoreGuestChannelState st{ true, true, kPadscoreWpadDevUrcc };
+			PadscoreChannelSyncInput in{};
+			in.hasConnectCallback = true;
+			in.hasExtensionCallback = true;
+			in.disconnectCalled = true;
+
+			// Host deletes Pro Controller (switches back to GamePad) -> guest gets disconnect.
+			in.hasHostController = false;
+			const auto delAct = ResolvePadscoreChannelConnectStep(in, st);
+			VC_CHECK(delAct.fireConnectCallback && delAct.connectErr == kPadscoreWpadErrNoController);
+			VC_CHECK(!st.connected);
+
+			// Connect as Wiimote (devType=0), then swap to Pro Controller (devType=31).
+			in.hasHostController = true;
+			in.hostDevType = 0u;
+			const auto wConn = ResolvePadscoreChannelConnectStep(in, st);
+			const auto wExt = ResolvePadscoreChannelExtStep(in, st);
+			VC_CHECK(wConn.fireConnectCallback && wConn.connectErr == kPadscoreWpadErrNone);
+			VC_CHECK(wExt.fireExtensionCallback && wExt.extensionDevType == 0u);
+			VC_CHECK(st.connected && st.devType == 0u && st.extReported);
+
+			in.hostDevType = kPadscoreWpadDevUrcc;
+			const auto swapDisc = ResolvePadscoreChannelConnectStep(in, st);
+			VC_CHECK(swapDisc.fireConnectCallback && swapDisc.connectErr == kPadscoreWpadErrNoController);
+			VC_CHECK(!st.connected);
+			const auto swapConn = ResolvePadscoreChannelConnectStep(in, st);
+			const auto swapExt = ResolvePadscoreChannelExtStep(in, st);
+			VC_CHECK(swapConn.fireConnectCallback && swapConn.connectErr == kPadscoreWpadErrNone);
+			VC_CHECK(swapExt.fireExtensionCallback && swapExt.extensionDevType == kPadscoreWpadDevUrcc);
+			VC_CHECK(st.connected && st.devType == kPadscoreWpadDevUrcc && st.extReported);
+
+			// Home button / ReportDisconnect forces 2-tick disconnect -> reconnect cycle.
+			in.hostForceReconnect = true;
+			const auto homeDisc = ResolvePadscoreChannelConnectStep(in, st);
+			VC_CHECK(homeDisc.fireConnectCallback && homeDisc.connectErr == kPadscoreWpadErrNoController);
+			VC_CHECK(homeDisc.setHostStatusReportConnect && !st.connected);
+			in.hostForceReconnect = false;
+			in.hostStatusReportConnect = true;
+			const auto homeConn = ResolvePadscoreChannelConnectStep(in, st);
+			VC_CHECK(homeConn.fireConnectCallback && homeConn.connectErr == kPadscoreWpadErrNone);
+			VC_CHECK(homeConn.clearHostStatus && st.connected);
+			Reached("bug408:host_delete_and_type_swap");
+		}
+
+		// 3. Virtual rollback Pro connect & post-match disconnect cleanup.
+		{
+			PadscoreGuestChannelState st{};
+			PadscoreChannelSyncInput in{};
+			in.hasConnectCallback = true;
+			in.hasExtensionCallback = true;
+			in.disconnectCalled = true;
+			in.isVirtualRollbackPro = true;
+
+			const auto vConn = ResolvePadscoreChannelConnectStep(in, st);
+			const auto vExt = ResolvePadscoreChannelExtStep(in, st);
+			VC_CHECK(vConn.fireConnectCallback && vConn.connectErr == kPadscoreWpadErrNone);
+			VC_CHECK(vExt.fireExtensionCallback && vExt.extensionDevType == kPadscoreWpadDevUrcc);
+			VC_CHECK(st.connected && st.devType == kPadscoreWpadDevUrcc && st.extReported);
+
+			// Match ends, no host controller -> virtual Pro cleanly disconnects (no ghost pad).
+			in.isVirtualRollbackPro = false;
+			in.hasHostController = false;
+			const auto vDisc = ResolvePadscoreChannelConnectStep(in, st);
+			VC_CHECK(vDisc.fireConnectCallback && vDisc.connectErr == kPadscoreWpadErrNoController);
+			VC_CHECK(!st.connected);
+			Reached("bug408:virtual_pro_cleanup");
+		}
+
+		// 4. Rollback / PreFrameZero / Replay / Spectate suppression matrix.
+		{
+			VC_CHECK(ShouldSuppressLiveHostWpadCallbacks(true, true, true, true, false, false, false));
+			VC_CHECK(ShouldSuppressLiveHostWpadCallbacks(true, true, true, false, false, false, false));
+			VC_CHECK(ShouldSuppressLiveHostWpadCallbacks(false, false, true, true, false, true, false));
+			VC_CHECK(ShouldSuppressLiveHostWpadCallbacks(false, false, true, false, false, true, false));
+			VC_CHECK(ShouldSuppressLiveHostWpadCallbacks(false, false, false, false, false, false, true));
+			VC_CHECK(!ShouldSuppressLiveHostWpadCallbacks(true, true, true, false, true, true, false));
+			VC_CHECK(!ShouldSuppressLiveHostWpadCallbacks(false, false, true, true, false, false, false));
+			VC_CHECK(!ShouldSuppressLiveHostWpadCallbacks(false, false, false, false, false, false, false));
+			Reached("bug408:rollback_isolation");
+		}
+
+		// 5. Exhaustive state-space convergence & fixed-point proof (all initial x target states).
+		{
+			const std::array<uint8_t, 4> kDevTypes = { 0u, 2u, kPadscoreWpadDevUrcc, kPadscoreWpadDevNotFound };
+			const std::array<std::pair<bool, uint8_t>, 4> kTargets = {{
+				{ false, kPadscoreWpadDevNotFound },
+				{ true, 0u },
+				{ true, 2u },
+				{ true, kPadscoreWpadDevUrcc },
+			}};
+			for (int initConn = 0; initConn <= 1; ++initConn)
+			{
+				for (int initExt = 0; initExt <= 1; ++initExt)
+				{
+					for (uint8_t initDev : kDevTypes)
+					{
+						for (auto [wantConn, wantDev] : kTargets)
+						{
+							PadscoreGuestChannelState st{ initConn != 0, initExt != 0, initDev };
+							PadscoreChannelSyncInput in{};
+							in.hasConnectCallback = true;
+							in.hasExtensionCallback = true;
+							in.disconnectCalled = true;
+							in.hasHostController = wantConn;
+							in.hostDevType = wantDev;
+
+							// Must converge within <= 2 ticks.
+							for (int tick = 0; tick < 2; ++tick)
+							{
+								(void)ResolvePadscoreChannelConnectStep(in, st);
+								(void)ResolvePadscoreChannelExtStep(in, st);
+							}
+							VC_CHECK(st.connected == wantConn);
+							if (wantConn)
+							{
+								VC_CHECK(st.devType == wantDev);
+								VC_CHECK(st.extReported);
+							}
+							else
+							{
+								VC_CHECK(!st.extReported);
+							}
+
+							// Tick 3 must be a pure fixed point (zero spurious callbacks).
+							const auto fpConn = ResolvePadscoreChannelConnectStep(in, st);
+							const auto fpExt = ResolvePadscoreChannelExtStep(in, st);
+							VC_CHECK(!fpConn.fireConnectCallback);
+							VC_CHECK(!fpExt.fireExtensionCallback);
+						}
+					}
+				}
+			}
+			Reached("bug408:exhaustive_convergence");
+		}
+		std::printf("[OK] TestBug408BaseSnapshotWpadReconnectAndCssBatteryGuard\n");
+	}
 } // namespace
 
 int main()
@@ -1420,8 +1694,9 @@ int main()
 	TestV0318P04PreFrameZeroInputIsolationWithoutNetConnected();
 	TestV0321VirtualHpadSelfTestPadEnv();
 	TestUnified4xmPrewireStockTriggerEmulation();
+	TestBug408BaseSnapshotWpadReconnectAndCssBatteryGuard();
 
-	const std::array<const char*, 37> kRequiredReach = {
+	const std::array<const char*, 42> kRequiredReach = {
 		"vctrl:gc_mode_alias",
 		"vctrl:all_10_device_kinds",
 		"vctrl:8port_hpad_adapter0_and_1",
@@ -1459,6 +1734,11 @@ int main()
 		"report325:vanilla_hard_off",
 		"report325:4xm_auto_yield",
 		"report325:4xm_off_stock_emulation",
+		"bug408:basesnapshot_postmatch_reconnect",
+		"bug408:host_delete_and_type_swap",
+		"bug408:virtual_pro_cleanup",
+		"bug408:rollback_isolation",
+		"bug408:exhaustive_convergence",
 	};
 	for (const char* tag : kRequiredReach)
 	{

@@ -8,6 +8,7 @@
 #include "Cafe/OS/libs/nsyshid/MappedControllerToGc.h"
 #include "Cafe/Online/OnlinePlugin.h"
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -115,6 +116,19 @@ static bool g_virtualConnectReported[InputManager::kMaxWPADControllers] = {};
 static bool g_virtualExtReported[InputManager::kMaxWPADControllers] = {};
 static uint32_t g_vctrlKpadConnectSeq[InputManager::kMaxWPADControllers] = {};
 static bool g_vctrlKpadWasConnected[InputManager::kMaxWPADControllers] = {};
+static std::array<Rollback::PadscoreGuestChannelState, InputManager::kMaxWPADControllers> g_guestChannelState{};
+static std::atomic<uint8_t> g_guestChannelConnectedMask{ 0u };
+
+static void SyncGuestChannelConnectedMask() noexcept
+{
+	uint8_t mask = 0u;
+	for (size_t i = 0u; i < g_guestChannelState.size(); ++i)
+	{
+		if (g_guestChannelState[i].connected)
+			mask = static_cast<uint8_t>(mask | (1u << i));
+	}
+	g_guestChannelConnectedMask.store(mask, std::memory_order_release);
+}
 
 static WPADDataFormat GetDataFormatForWpadDevType(uint8_t devType) noexcept
 {
@@ -253,7 +267,22 @@ void padscoreExport_WPADGetInfoAsync(PPCInterpreter_t* hCPU)
 				return;
 			}
 		}
-		if (IsVirtualRollbackProChannel(channel, rbSlot) || vctrlConnected || InputManager::instance().get_wpad_controller(channel))
+		const bool isVirtual = IsVirtualRollbackProChannel(channel, rbSlot);
+		const bool netMatchLaunchOrActive =
+			Rollback::IsPreFrameZeroRollbackIsolationActive() ||
+			OnlinePlugin::IsMatchActiveForSlot(0xFFu);
+		const bool suppressLiveHost = Rollback::ShouldSuppressLiveHostWpadCallbacks(
+			Rollback::IsSessionRunning(),
+			Rollback::IsNetConnected(),
+			OnlinePlugin::IsGameplayRollbackEligible(),
+			Rollback::IsGCMode(),
+			isVirtual,
+			netMatchLaunchOrActive,
+			Rollback::IsReplayPlaybackActive() || Rollback::IsSpectatePlaybackActive());
+		const bool hostOrGuestConnected = suppressLiveHost
+			? g_guestChannelState[channel].connected
+			: (InputManager::instance().get_wpad_controller(channel) != nullptr);
+		if (isVirtual || vctrlConnected || hostOrGuestConnected)
 		{
 			wpadInfo->dpd = FALSE;
 			wpadInfo->speaker = FALSE;
@@ -370,7 +399,22 @@ void padscoreExport_WPADGetInfo(PPCInterpreter_t* hCPU)
 				return;
 			}
 		}
-		if (IsVirtualRollbackProChannel(channel, rbSlot) || vctrlConnected || InputManager::instance().get_wpad_controller(channel))
+		const bool isVirtual = IsVirtualRollbackProChannel(channel, rbSlot);
+		const bool netMatchLaunchOrActive =
+			Rollback::IsPreFrameZeroRollbackIsolationActive() ||
+			OnlinePlugin::IsMatchActiveForSlot(0xFFu);
+		const bool suppressLiveHost = Rollback::ShouldSuppressLiveHostWpadCallbacks(
+			Rollback::IsSessionRunning(),
+			Rollback::IsNetConnected(),
+			OnlinePlugin::IsGameplayRollbackEligible(),
+			Rollback::IsGCMode(),
+			isVirtual,
+			netMatchLaunchOrActive,
+			Rollback::IsReplayPlaybackActive() || Rollback::IsSpectatePlaybackActive());
+		const bool hostOrGuestConnected = suppressLiveHost
+			? g_guestChannelState[channel].connected
+			: (InputManager::instance().get_wpad_controller(channel) != nullptr);
+		if (isVirtual || vctrlConnected || hostOrGuestConnected)
 		{
 			wpadInfo->dpd = FALSE;
 			wpadInfo->speaker = FALSE;
@@ -1240,90 +1284,114 @@ namespace padscore
 
 #pragma endregion
 
+	bool IsGuestWpadChannelConnected(uint32_t channel) noexcept
+	{
+		if (channel >= InputManager::kMaxWPADControllers)
+			return false;
+		return (g_guestChannelConnectedMask.load(std::memory_order_acquire) & static_cast<uint8_t>(1u << channel)) != 0u;
+	}
+
 	void TickFunction(PPCInterpreter_t* hCPU)
 	{
 		auto& instance = InputManager::instance();
+		const bool netMatchLaunchOrActive =
+			Rollback::IsPreFrameZeroRollbackIsolationActive() ||
+			OnlinePlugin::IsMatchActiveForSlot(0xFFu);
+		const bool isSessionRunning = Rollback::IsSessionRunning();
+		const bool isNetConnected = Rollback::IsNetConnected();
+		const bool isGameplayEligible = OnlinePlugin::IsGameplayRollbackEligible();
+		const bool isGcMode = Rollback::IsGCMode();
+		const bool isReplayOrSpectate =
+			Rollback::IsReplayPlaybackActive() || Rollback::IsSpectatePlaybackActive();
+
+		std::array<Rollback::PadscoreChannelSyncInput, InputManager::kMaxWPADControllers> channelInputs{};
+		std::array<std::shared_ptr<WPADController>, InputManager::kMaxWPADControllers> channelControllers{};
+
 		// test for connected/disconnected controllers
 		for (auto i = 0; i < InputManager::kMaxWPADControllers; ++i)
 		{
-			if (g_padscore.controller_data[i].connectCallback) 
+			int rbSlot = -1;
+			const bool isVirtual = IsVirtualRollbackProChannel(i, rbSlot);
+			uint8_t vDevType = kWAPDevURCC;
+			bool vConn = false;
+			uint32_t vSeq = 0u;
+			const bool hasVctrlKpad = RollbackHarness::IsVirtualControllerActive() &&
+			                          RollbackHarness::GetVirtualControllerHub().TryGetVirtualKpadInfo(i, vDevType, vConn, vSeq);
+			const bool suppressLiveHost = Rollback::ShouldSuppressLiveHostWpadCallbacks(
+				isSessionRunning,
+				isNetConnected,
+				isGameplayEligible,
+				isGcMode,
+				isVirtual,
+				netMatchLaunchOrActive,
+				isReplayOrSpectate);
+			const auto controller = suppressLiveHost ? nullptr : instance.get_wpad_controller(i);
+			channelControllers[i] = controller;
+
+			Rollback::PadscoreChannelSyncInput in{};
+			in.hasConnectCallback = static_cast<bool>(g_padscore.controller_data[i].connectCallback);
+			in.hasExtensionCallback = static_cast<bool>(g_padscore.controller_data[i].extension_callback);
+			in.disconnectCalled = g_padscore.controller_data[i].disconnectCalled;
+			in.isVirtualRollbackPro = isVirtual;
+			in.hasVctrlKpad = hasVctrlKpad;
+			in.vctrlConnected = vConn;
+			in.vctrlDevType = vDevType;
+			in.vctrlSeqChanged = hasVctrlKpad && (g_vctrlKpadConnectSeq[i] != vSeq || g_vctrlKpadWasConnected[i] != vConn);
+			in.suppressLiveHost = suppressLiveHost;
+			in.hasHostController = (controller != nullptr);
+			in.hostDevType = controller ? static_cast<uint8_t>(controller->get_device_type()) : static_cast<uint8_t>(kWAPDevNotFound);
+			in.hostForceReconnect = controller &&
+			                        (controller->m_status == WPADController::ConnectCallbackStatus::ReportDisconnect ||
+			                         controller->was_home_button_down());
+			in.hostStatusReportConnect = controller &&
+			                             (controller->m_status == WPADController::ConnectCallbackStatus::ReportConnect);
+			in.hostExtReportConnect = controller &&
+			                          (controller->m_extension_status == WPADController::ConnectCallbackStatus::ReportConnect);
+			channelInputs[i] = in;
+
+			const auto act = Rollback::ResolvePadscoreChannelConnectStep(in, g_guestChannelState[i]);
+			if (act.setDisconnectCalled)
+				g_padscore.controller_data[i].disconnectCalled = true;
+			if (act.updateVctrlTracking)
 			{
-				if(!g_padscore.controller_data[i].disconnectCalled)
-				{
-					g_padscore.controller_data[i].disconnectCalled = true;
-					cemuLog_log(LogType::InputAPI, "Calling WPADConnectCallback({}, {})", i, WPAD_ERR_NO_CONTROLLER);
-					PPCCoreCallback(g_padscore.controller_data[i].connectCallback, i, WPAD_ERR_NO_CONTROLLER);
-					continue;
-				}
-
-				int rbSlot = -1;
-				uint8_t vDevType = kWAPDevURCC;
-				bool vConn = false;
-				uint32_t vSeq = 0u;
-				const bool hasVctrlKpad = RollbackHarness::IsVirtualControllerActive() &&
-				                          RollbackHarness::GetVirtualControllerHub().TryGetVirtualKpadInfo(i, vDevType, vConn, vSeq);
-				if (IsVirtualRollbackProChannel(i, rbSlot))
-				{
-					if (!g_virtualConnectReported[i])
-					{
-						g_virtualConnectReported[i] = true;
-						PPCCoreCallback(g_padscore.controller_data[i].connectCallback, i, WPAD_ERR_NONE);
-					}
-				}
-				else if (hasVctrlKpad)
-				{
-					if (g_vctrlKpadConnectSeq[i] != vSeq || g_vctrlKpadWasConnected[i] != vConn)
-					{
-						g_vctrlKpadConnectSeq[i] = vSeq;
-						g_vctrlKpadWasConnected[i] = vConn;
-						PPCCoreCallback(g_padscore.controller_data[i].connectCallback, i, vConn ? WPAD_ERR_NONE : WPAD_ERR_NO_CONTROLLER);
-						if (vConn && g_padscore.controller_data[i].extension_callback)
-							PPCCoreCallback(g_padscore.controller_data[i].extension_callback, i, vDevType);
-					}
-				}
-				else if (const auto controller = instance.get_wpad_controller(i))
-				{
-					if (controller->m_status == WPADController::ConnectCallbackStatus::ReportDisconnect || controller->was_home_button_down()) // fixed!
-					{
-						controller->m_status = WPADController::ConnectCallbackStatus::ReportConnect;
-
-						cemuLog_log(LogType::InputAPI, "Calling WPADConnectCallback({}, {})", i, WPAD_ERR_NO_CONTROLLER);
-						PPCCoreCallback(g_padscore.controller_data[i].connectCallback, i, WPAD_ERR_NO_CONTROLLER);
-						
-					}
-					else if (controller->m_status == WPADController::ConnectCallbackStatus::ReportConnect) 
-					{
-						controller->m_status = WPADController::ConnectCallbackStatus::None;
-						cemuLog_log(LogType::InputAPI, "Calling WPADConnectCallback({}, {})", i, WPAD_ERR_NONE);
-						PPCCoreCallback(g_padscore.controller_data[i].connectCallback, i, WPAD_ERR_NONE);
-					}
-				}
+				g_vctrlKpadConnectSeq[i] = vSeq;
+				g_vctrlKpadWasConnected[i] = vConn;
+			}
+			if (controller)
+			{
+				if (act.setHostStatusReportConnect)
+					controller->m_status = WPADController::ConnectCallbackStatus::ReportConnect;
+				else if (act.clearHostStatus)
+					controller->m_status = WPADController::ConnectCallbackStatus::None;
+			}
+			g_virtualConnectReported[i] = (isVirtual && g_guestChannelState[i].connected);
+			if (act.fireConnectCallback)
+			{
+				// Clear bit before disconnect callback; set bit after connect callback completes
+				// so guest RAM (including WPADInfo batteryLevel) is committed before readers see connected=true.
+				if (act.connectErr != WPAD_ERR_NONE)
+					SyncGuestChannelConnectedMask();
+				cemuLog_log(LogType::InputAPI, "Calling WPADConnectCallback({}, {})", i, act.connectErr);
+				PPCCoreCallback(g_padscore.controller_data[i].connectCallback, i, act.connectErr);
+				if (act.connectErr == WPAD_ERR_NONE)
+					SyncGuestChannelConnectedMask();
 			}
 		}
 
 		// test for connected/disconnected extensions
 		for (auto i = 0; i < InputManager::kMaxWPADControllers; ++i)
 		{
-			if (g_padscore.controller_data[i].extension_callback) 
+			auto in = channelInputs[i];
+			in.hasExtensionCallback = static_cast<bool>(g_padscore.controller_data[i].extension_callback);
+			const auto& controller = channelControllers[i];
+			const auto extAct = Rollback::ResolvePadscoreChannelExtStep(in, g_guestChannelState[i]);
+			if (controller && extAct.clearHostExtStatus)
+				controller->m_extension_status = WPADController::ConnectCallbackStatus::None;
+			g_virtualExtReported[i] = (in.isVirtualRollbackPro && g_guestChannelState[i].connected && g_guestChannelState[i].extReported);
+			if (extAct.fireExtensionCallback)
 			{
-				int rbSlot = -1;
-				if (IsVirtualRollbackProChannel(i, rbSlot))
-				{
-					if (!g_virtualExtReported[i])
-					{
-						g_virtualExtReported[i] = true;
-						PPCCoreCallback(g_padscore.controller_data[i].extension_callback, i, kWAPDevURCC);
-					}
-				}
-				else if (const auto controller = instance.get_wpad_controller(i))
-				{
-					if (controller->m_extension_status == WPADController::ConnectCallbackStatus::ReportConnect)
-					{
-						controller->m_extension_status = WPADController::ConnectCallbackStatus::None;
-						cemuLog_log(LogType::InputAPI, "Calling WPADextensionCallback({})", i);
-						PPCCoreCallback(g_padscore.controller_data[i].extension_callback, i, controller->get_device_type());
-					}
-				}
+				cemuLog_log(LogType::InputAPI, "Calling WPADextensionCallback({})", i);
+				PPCCoreCallback(g_padscore.controller_data[i].extension_callback, i, static_cast<uint32>(extAct.extensionDevType));
 			}
 		}
 
@@ -1332,7 +1400,7 @@ namespace padscore
 		{
 			if (g_padscore.controller_data[i].sampling_callback)
 			{
-				if (const auto controller = instance.get_wpad_controller(i))
+				if (const auto& controller = channelControllers[i])
 				{
 					cemuLog_log(LogType::InputAPI, "Calling WPADsamplingCallback({})", i);
 					PPCCoreCallback(g_padscore.controller_data[i].sampling_callback, i);
@@ -1362,6 +1430,10 @@ namespace padscore
 		void RPLUnmapped() override
 		{
 			coreinit::OSCancelAlarm(g_padscore.alarm.GetPtr());
+			g_guestChannelState.fill({});
+			std::memset(g_virtualConnectReported, 0, sizeof(g_virtualConnectReported));
+			std::memset(g_virtualExtReported, 0, sizeof(g_virtualExtReported));
+			SyncGuestChannelConnectedMask();
 			s_padscoreStaticData.Deallocate();
 		}
 
@@ -1418,26 +1490,33 @@ namespace padscore
 	void Rollback_CaptureState(std::vector<uint8_t>& out)
 	{
 		const size_t bytes = sizeof(g_kpadLastRead) + sizeof(g_rollbackKpadPrevHold) +
-		                     sizeof(g_virtualConnectReported) + sizeof(g_virtualExtReported);
+		                     sizeof(g_virtualConnectReported) + sizeof(g_virtualExtReported) +
+		                     sizeof(g_guestChannelState);
 		out.resize(bytes);
 		size_t off = 0;
 		std::memcpy(out.data() + off, g_kpadLastRead, sizeof(g_kpadLastRead)); off += sizeof(g_kpadLastRead);
 		std::memcpy(out.data() + off, g_rollbackKpadPrevHold, sizeof(g_rollbackKpadPrevHold)); off += sizeof(g_rollbackKpadPrevHold);
 		std::memcpy(out.data() + off, g_virtualConnectReported, sizeof(g_virtualConnectReported)); off += sizeof(g_virtualConnectReported);
-		std::memcpy(out.data() + off, g_virtualExtReported, sizeof(g_virtualExtReported));
+		std::memcpy(out.data() + off, g_virtualExtReported, sizeof(g_virtualExtReported)); off += sizeof(g_virtualExtReported);
+		std::memcpy(out.data() + off, g_guestChannelState.data(), sizeof(g_guestChannelState));
 	}
 
 	void Rollback_RestoreState(const std::vector<uint8_t>& in)
 	{
-		const size_t bytes = sizeof(g_kpadLastRead) + sizeof(g_rollbackKpadPrevHold) +
-		                     sizeof(g_virtualConnectReported) + sizeof(g_virtualExtReported);
-		if (in.size() < bytes)
+		const size_t legacyBytes = sizeof(g_kpadLastRead) + sizeof(g_rollbackKpadPrevHold) +
+		                           sizeof(g_virtualConnectReported) + sizeof(g_virtualExtReported);
+		if (in.size() < legacyBytes)
 			return;
 		size_t off = 0;
 		std::memcpy(g_kpadLastRead, in.data() + off, sizeof(g_kpadLastRead)); off += sizeof(g_kpadLastRead);
 		std::memcpy(g_rollbackKpadPrevHold, in.data() + off, sizeof(g_rollbackKpadPrevHold)); off += sizeof(g_rollbackKpadPrevHold);
 		std::memcpy(g_virtualConnectReported, in.data() + off, sizeof(g_virtualConnectReported)); off += sizeof(g_virtualConnectReported);
-		std::memcpy(g_virtualExtReported, in.data() + off, sizeof(g_virtualExtReported));
+		std::memcpy(g_virtualExtReported, in.data() + off, sizeof(g_virtualExtReported)); off += sizeof(g_virtualExtReported);
+		if (in.size() >= legacyBytes + sizeof(g_guestChannelState))
+		{
+			std::memcpy(g_guestChannelState.data(), in.data() + off, sizeof(g_guestChannelState));
+			SyncGuestChannelConnectedMask();
+		}
 	}
 
 	COSModule* GetModule()

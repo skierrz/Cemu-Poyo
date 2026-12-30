@@ -7,6 +7,7 @@ namespace padscore
 {
 	void start();
 	COSModule* GetModule();
+	bool IsGuestWpadChannelConnected(uint32_t channel) noexcept;
 }
 
 constexpr int kWPADMaxControllers = 4;

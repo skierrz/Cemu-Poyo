@@ -4,6 +4,7 @@
 #include "Cafe/Online/Smash4/Smash4Spectate.h"
 #include "Cafe/Online/Smash4/Smash4Theme.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
+#include "Cafe/OS/libs/padscore/padscore.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
@@ -2035,6 +2036,13 @@ namespace Smash4Online::Detail
 		g_cssLastRankedRenderKey.clear();
 	}
 
+	static bool IsGuestKpadSlotReady(int32_t padSlot) noexcept
+	{
+		if (!IsRetailPadSlotKpad(padSlot))
+			return true;
+		return padscore::IsGuestWpadChannelConnected(static_cast<uint32_t>(padSlot - 2));
+	}
+
 	static void WriteCssPadSlotsToGuestWithPad(int localSlot, int32_t overridePadSlot, bool slotAlreadyHuman) noexcept
 	{
 		SeedInitialLocalPadSourceIfUnchosen();
@@ -2043,6 +2051,12 @@ namespace Smash4Online::Detail
 			localSlot, slotAlreadyHuman, activePad.source, activePad.gcPort, activePad.kpadChannel);
 		if (slotAlreadyHuman && localSlot >= 0 && localSlot < 8 && overridePadSlot >= 0 && overridePadSlot < 26)
 			padSlots[static_cast<size_t>(localSlot)] = static_cast<uint8_t>(overridePadSlot);
+		if (slotAlreadyHuman && localSlot >= 0 && localSlot < 8)
+		{
+			const int32_t rawSlot = static_cast<int32_t>(padSlots[static_cast<size_t>(localSlot)]);
+			padSlots[static_cast<size_t>(localSlot)] = static_cast<uint8_t>(
+				ResolveSafeCssEntryPadSlot(rawSlot, IsGuestKpadSlotReady(rawSlot)));
+		}
 		ForGloryOnline::Hygiene::WriteAllCssPadSlotTables(
 			kVaAppState, kVaCssSelectionBlock, kCssPadSlotsOff, padSlots,
 			[](uint32_t va, uint8_t val) noexcept {
@@ -2583,6 +2597,12 @@ namespace Smash4Online::Detail
 			const LocalOnlinePadBinding activePad = LoadLocalOnlinePadBinding();
 			padSlot = static_cast<int32_t>(ResolveRetailPadSlot(activePad));
 		}
+		const int32_t safePadSlot = ResolveSafeCssEntryPadSlot(padSlot, IsGuestKpadSlotReady(padSlot));
+		if (safePadSlot != padSlot)
+		{
+			padSlot = safePadSlot;
+			preferredPadObj = 0u;
+		}
 
 		const uint32_t savedR3 = ctx.gpr[3];
 		const uint32_t savedR4 = ctx.gpr[4];
@@ -2633,6 +2653,8 @@ namespace Smash4Online::Detail
 			return false;
 		const int32_t wantPadSlot = static_cast<int32_t>(ResolveRetailPadSlot(activePad));
 		if (wantPadSlot < 0 || wantPadSlot >= 26)
+			return false;
+		if (!CanBindCssCursorToPadSlot(wantPadSlot, IsGuestKpadSlotReady(wantPadSlot)))
 			return false;
 		const int32_t curPadSlot = static_cast<int32_t>(ReadBE32(cur + 0x38u));
 		if (curPadSlot == wantPadSlot)

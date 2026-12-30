@@ -753,4 +753,257 @@ namespace Rollback
 		if ((raw.buttons & GameCube::BTN_R) != 0u && clampTrig(raw.triggerR) < kRetailTriggerLine)
 			raw.triggerR = kRetailFullRawTrigger;
 	}
+
+	// WPAD device type constants mirrored for header-only padscore sync policy.
+	inline constexpr uint8_t kPadscoreWpadDevUrcc = 31u;
+	inline constexpr uint8_t kPadscoreWpadDevNotFound = 253u;
+	inline constexpr int32_t kPadscoreWpadErrNone = 0;
+	inline constexpr int32_t kPadscoreWpadErrNoController = -1;
+
+	// Guest-visible WPAD connection state per KPAD channel (0..6), snapshotted in
+	// padscore::Rollback_CaptureState / Rollback_RestoreState (including BaseSnapshot).
+	// Tracking what guest RAM currently believes is connected lets padscore::TickFunction
+	// reconcile host InputManager controllers after BaseSnapshot restores, controller
+	// hot-swaps/deletions, and virtual rollback Pro teardown without relying on
+	// un-snapshotted edge flags on host WPADController instances.
+	struct PadscoreGuestChannelState
+	{
+		bool connected = false;
+		bool extReported = false;
+		uint8_t devType = kPadscoreWpadDevNotFound;
+	};
+	static_assert(std::is_trivially_copyable_v<PadscoreGuestChannelState>);
+
+	struct PadscoreChannelSyncInput
+	{
+		bool hasConnectCallback = false;
+		bool hasExtensionCallback = false;
+		bool disconnectCalled = false;
+
+		bool isVirtualRollbackPro = false;
+
+		bool hasVctrlKpad = false;
+		bool vctrlConnected = false;
+		uint8_t vctrlDevType = kPadscoreWpadDevUrcc;
+		bool vctrlSeqChanged = false;
+
+		bool suppressLiveHost = false;
+
+		bool hasHostController = false;
+		uint8_t hostDevType = kPadscoreWpadDevNotFound;
+		bool hostForceReconnect = false;
+		bool hostStatusReportConnect = false;
+		bool hostExtReportConnect = false;
+	};
+
+	struct PadscoreChannelConnectAction
+	{
+		bool setDisconnectCalled = false;
+		bool fireConnectCallback = false;
+		int32_t connectErr = kPadscoreWpadErrNone;
+		bool updateVctrlTracking = false;
+		bool setHostStatusReportConnect = false;
+		bool clearHostStatus = false;
+	};
+
+	struct PadscoreChannelExtAction
+	{
+		bool fireExtensionCallback = false;
+		uint8_t extensionDevType = kPadscoreWpadDevNotFound;
+		bool clearHostExtStatus = false;
+	};
+
+	// Returns true when live host WPAD connect/disconnect/extension/sampling callbacks must
+	// be suppressed to preserve rollback, PreFrameZero, replay, and spectate determinism.
+	inline bool ShouldSuppressLiveHostWpadCallbacks(
+		bool isSessionRunning,
+		bool isNetConnected,
+		bool isGameplayRollbackEligible,
+		bool isGcMode,
+		bool isVirtualRollbackPro,
+		bool isNetMatchLaunching,
+		bool isReplayOrSpectatePlayback = false) noexcept
+	{
+		if (isVirtualRollbackPro)
+			return false;
+		if (isReplayOrSpectatePlayback)
+			return true;
+		return ShouldSuppressLiveKpadInRollback(
+		           isSessionRunning,
+		           isNetConnected,
+		           isGameplayRollbackEligible,
+		           isGcMode,
+		           /*isVirtualRollbackPro=*/false,
+		           /*hasRollbackInput=*/false,
+		           isNetMatchLaunching) ||
+		       ShouldNeutralizeLiveKpadPreFrameZero(
+		           isSessionRunning,
+		           isNetConnected,
+		           isGameplayRollbackEligible,
+		           isGcMode,
+		           /*isVirtualRollbackPro=*/false,
+		           /*hasRollbackInput=*/false,
+		           isNetMatchLaunching);
+	}
+
+	inline constexpr PadscoreChannelConnectAction ResolvePadscoreChannelConnectStep(
+		const PadscoreChannelSyncInput& in,
+		PadscoreGuestChannelState& guest) noexcept
+	{
+		PadscoreChannelConnectAction act{};
+		if (!in.hasConnectCallback)
+			return act;
+
+		if (!in.disconnectCalled)
+		{
+			act.setDisconnectCalled = true;
+			guest = PadscoreGuestChannelState{};
+			act.fireConnectCallback = true;
+			act.connectErr = kPadscoreWpadErrNoController;
+			return act;
+		}
+
+		if (in.isVirtualRollbackPro)
+		{
+			if (guest.connected && guest.devType != kPadscoreWpadDevUrcc)
+			{
+				guest = PadscoreGuestChannelState{};
+				act.fireConnectCallback = true;
+				act.connectErr = kPadscoreWpadErrNoController;
+				return act;
+			}
+			if (!guest.connected)
+			{
+				guest.connected = true;
+				guest.extReported = false;
+				guest.devType = kPadscoreWpadDevUrcc;
+				act.fireConnectCallback = true;
+				act.connectErr = kPadscoreWpadErrNone;
+				return act;
+			}
+			return act;
+		}
+
+		if (in.hasVctrlKpad)
+		{
+			if (guest.connected &&
+			    (!in.vctrlConnected || in.vctrlSeqChanged || guest.devType != in.vctrlDevType))
+			{
+				guest = PadscoreGuestChannelState{};
+				act.fireConnectCallback = true;
+				act.connectErr = kPadscoreWpadErrNoController;
+				if (!in.vctrlConnected)
+					act.updateVctrlTracking = true;
+				return act;
+			}
+			if (!guest.connected && in.vctrlConnected)
+			{
+				guest.connected = true;
+				guest.extReported = false;
+				guest.devType = in.vctrlDevType;
+				act.fireConnectCallback = true;
+				act.connectErr = kPadscoreWpadErrNone;
+				act.updateVctrlTracking = true;
+				return act;
+			}
+			if (in.vctrlSeqChanged)
+				act.updateVctrlTracking = true;
+			if (!guest.connected)
+				guest = PadscoreGuestChannelState{};
+			return act;
+		}
+
+		if (in.suppressLiveHost)
+			return act;
+
+		if (in.hasHostController)
+		{
+			if (guest.connected && (in.hostForceReconnect || guest.devType != in.hostDevType))
+			{
+				guest = PadscoreGuestChannelState{};
+				act.fireConnectCallback = true;
+				act.connectErr = kPadscoreWpadErrNoController;
+				if (in.hostForceReconnect)
+					act.setHostStatusReportConnect = true;
+				return act;
+			}
+			if (!guest.connected)
+			{
+				guest.connected = true;
+				guest.extReported = false;
+				guest.devType = in.hostDevType;
+				act.fireConnectCallback = true;
+				act.connectErr = kPadscoreWpadErrNone;
+				act.clearHostStatus = true;
+				return act;
+			}
+			if (in.hostStatusReportConnect)
+				act.clearHostStatus = true;
+			return act;
+		}
+
+		if (guest.connected)
+		{
+			guest = PadscoreGuestChannelState{};
+			act.fireConnectCallback = true;
+			act.connectErr = kPadscoreWpadErrNoController;
+		}
+		else
+		{
+			guest = PadscoreGuestChannelState{};
+		}
+		return act;
+	}
+
+	inline constexpr PadscoreChannelExtAction ResolvePadscoreChannelExtStep(
+		const PadscoreChannelSyncInput& in,
+		PadscoreGuestChannelState& guest) noexcept
+	{
+		PadscoreChannelExtAction act{};
+		if (!in.hasExtensionCallback)
+			return act;
+
+		if (in.isVirtualRollbackPro)
+		{
+			if ((guest.connected || !in.hasConnectCallback) && !guest.extReported)
+			{
+				guest.extReported = true;
+				act.fireExtensionCallback = true;
+				act.extensionDevType = kPadscoreWpadDevUrcc;
+			}
+			return act;
+		}
+
+		if (in.hasVctrlKpad)
+		{
+			if (guest.connected && !guest.extReported)
+			{
+				guest.extReported = true;
+				act.fireExtensionCallback = true;
+				act.extensionDevType = guest.devType;
+			}
+			return act;
+		}
+
+		if (in.suppressLiveHost)
+			return act;
+
+		if (in.hasHostController)
+		{
+			if (guest.connected && (!guest.extReported || in.hostExtReportConnect))
+			{
+				guest.extReported = true;
+				act.fireExtensionCallback = true;
+				act.extensionDevType = guest.devType;
+				act.clearHostExtStatus = true;
+			}
+			else if (!in.hasConnectCallback && in.hostExtReportConnect)
+			{
+				act.fireExtensionCallback = true;
+				act.extensionDevType = in.hostDevType;
+				act.clearHostExtStatus = true;
+			}
+		}
+		return act;
+	}
 } // namespace Rollback
