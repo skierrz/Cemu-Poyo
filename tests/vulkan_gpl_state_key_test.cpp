@@ -359,40 +359,74 @@ namespace
 		GPL_CHECK(VulkanGpl::ParseEnvToggle("No") == VulkanGpl::EnvToggle::ForceOff);
 		GPL_CHECK(VulkanGpl::ParseEnvToggle("unexpected_value") == VulkanGpl::EnvToggle::Auto);
 
-		// Default (auto / 1) requires extensions + feature + fastLinking
+		// Default (auto) requires extensions + feature + fastLinking + allowlisted driver (NVIDIA or Mesa RADV)
 		{
-			const auto c = VulkanGpl::EvaluateCapability(true, true, true, true, nullptr);
+			const auto c = VulkanGpl::EvaluateCapability(true, true, true, true, nullptr, VK_DRIVER_ID_NVIDIA_PROPRIETARY);
 			GPL_CHECK(c.enabled);
 			GPL_CHECK(c.fastLinking);
 			GPL_CHECK(c.independentInterpolationDecoration);
+			GPL_CHECK(c.driverAllowed);
 			GPL_CHECK(c.envToggle == VulkanGpl::EnvToggle::Auto);
 		}
 		{
-			const auto c = VulkanGpl::EvaluateCapability(true, true, true, false, "1");
+			const auto c = VulkanGpl::EvaluateCapability(true, true, true, true, nullptr, VK_DRIVER_ID_MESA_RADV);
+			GPL_CHECK(c.enabled);
+			GPL_CHECK(c.driverAllowed);
+			GPL_CHECK(c.envToggle == VulkanGpl::EnvToggle::Auto);
+		}
+		{
+			const auto c = VulkanGpl::EvaluateCapability(true, true, true, false, "1", VK_DRIVER_ID_NVIDIA_PROPRIETARY);
 			GPL_CHECK(c.enabled);
 			GPL_CHECK(c.fastLinking);
 			GPL_CHECK(!c.independentInterpolationDecoration);
+			GPL_CHECK(c.driverAllowed);
 			GPL_CHECK(c.envToggle == VulkanGpl::EnvToggle::ForceOn);
 		}
 
-		// CEMU_VK_GPL=0 always forces legacy monolithic path even on fully capable GPU
+		// AMD proprietary Windows (VK_ERROR_DEVICE_LOST on fast-linked sparse layouts),
+		// AMD open-source AMDVLK, Intel proprietary Windows, and unknown drivers are
+		// disabled by default under auto, while CEMU_VK_GPL=1 allows explicit opt-in testing.
+		for (const VkDriverId blockedDriver : {
+			VK_DRIVER_ID_AMD_PROPRIETARY,
+			VK_DRIVER_ID_AMD_OPEN_SOURCE,
+			VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS,
+			static_cast<VkDriverId>(0) })
 		{
-			const auto c = VulkanGpl::EvaluateCapability(true, true, true, true, "0");
+			const auto autoCap = VulkanGpl::EvaluateCapability(true, true, true, true, nullptr, blockedDriver);
+			GPL_CHECK(!autoCap.enabled);
+			GPL_CHECK(autoCap.fastLinking);
+			GPL_CHECK(!autoCap.driverAllowed);
+			GPL_CHECK(autoCap.envToggle == VulkanGpl::EnvToggle::Auto);
+
+			const auto forceOnCap = VulkanGpl::EvaluateCapability(true, true, true, true, "1", blockedDriver);
+			GPL_CHECK(forceOnCap.enabled);
+			GPL_CHECK(!forceOnCap.driverAllowed);
+			GPL_CHECK(forceOnCap.envToggle == VulkanGpl::EnvToggle::ForceOn);
+
+			const auto forceOffCap = VulkanGpl::EvaluateCapability(true, true, true, true, "0", blockedDriver);
+			GPL_CHECK(!forceOffCap.enabled);
+			GPL_CHECK(forceOffCap.envToggle == VulkanGpl::EnvToggle::ForceOff);
+		}
+
+		// CEMU_VK_GPL=0 always forces legacy monolithic path even on allowlisted GPU
+		{
+			const auto c = VulkanGpl::EvaluateCapability(true, true, true, true, "0", VK_DRIVER_ID_NVIDIA_PROPRIETARY);
 			GPL_CHECK(!c.enabled);
 			GPL_CHECK(c.fastLinking);
 			GPL_CHECK(c.independentInterpolationDecoration);
+			GPL_CHECK(c.driverAllowed);
 			GPL_CHECK(c.envToggle == VulkanGpl::EnvToggle::ForceOff);
 		}
 
 		// Missing fastLinking disables GPL under both auto and "1"
-		GPL_CHECK(!VulkanGpl::EvaluateCapability(true, true, false, true, nullptr).enabled);
-		GPL_CHECK(!VulkanGpl::EvaluateCapability(true, true, false, true, "1").enabled);
-		GPL_CHECK(!VulkanGpl::EvaluateCapability(true, true, false, true, "0").enabled);
+		GPL_CHECK(!VulkanGpl::EvaluateCapability(true, true, false, true, nullptr, VK_DRIVER_ID_NVIDIA_PROPRIETARY).enabled);
+		GPL_CHECK(!VulkanGpl::EvaluateCapability(true, true, false, true, "1", VK_DRIVER_ID_NVIDIA_PROPRIETARY).enabled);
+		GPL_CHECK(!VulkanGpl::EvaluateCapability(true, true, false, true, "0", VK_DRIVER_ID_NVIDIA_PROPRIETARY).enabled);
 
 		// Missing extension or feature always disables GPL
-		GPL_CHECK(!VulkanGpl::EvaluateCapability(false, true, true, true, "1").enabled);
-		GPL_CHECK(!VulkanGpl::EvaluateCapability(true, false, true, true, "1").enabled);
-		GPL_CHECK(!VulkanGpl::EvaluateCapability(false, false, false, false, nullptr).enabled);
+		GPL_CHECK(!VulkanGpl::EvaluateCapability(false, true, true, true, "1", VK_DRIVER_ID_NVIDIA_PROPRIETARY).enabled);
+		GPL_CHECK(!VulkanGpl::EvaluateCapability(true, false, true, true, "1", VK_DRIVER_ID_NVIDIA_PROPRIETARY).enabled);
+		GPL_CHECK(!VulkanGpl::EvaluateCapability(false, false, false, false, nullptr, VK_DRIVER_ID_NVIDIA_PROPRIETARY).enabled);
 	}
 
 	void TestPipelineEligibilityGuards()

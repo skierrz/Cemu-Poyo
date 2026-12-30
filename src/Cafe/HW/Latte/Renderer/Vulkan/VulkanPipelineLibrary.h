@@ -110,33 +110,53 @@ namespace VulkanGpl
 		bool enabled = false;
 		bool fastLinking = false;
 		bool independentInterpolationDecoration = false;
+		bool driverAllowed = false;
 		EnvToggle envToggle = EnvToggle::Auto;
 	};
 
+	// Allowlists Vulkan drivers verified safe for fast-linked GPL with
+	// VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT under CEMU_VK_GPL=auto.
+	// AMD proprietary Windows drivers (VK_DRIVER_ID_AMD_PROPRIETARY) suffer
+	// immediate VK_ERROR_DEVICE_LOST on fast-linked sparse independent-set
+	// layouts, and Intel/AMDVLK drivers regress sync shader compile latency.
+	// Explicit CEMU_VK_GPL=1 remains available for manual testing.
+	inline bool IsDriverAllowedForAutoGpl(VkDriverId driverId) noexcept
+	{
+		return driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY ||
+			driverId == VK_DRIVER_ID_MESA_RADV;
+	}
+
 	// Evaluates whether VK_EXT_graphics_pipeline_library should be active.
-	// Active by default (auto / 1) strictly when both device extensions,
-	// VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::graphicsPipelineLibrary,
-	// and VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::graphicsPipelineLibraryFastLinking
-	// are supported. CEMU_VK_GPL=0 always forces the legacy monolithic path.
+	// Under auto, requires device extensions, graphicsPipelineLibrary feature,
+	// fastLinking property, and an allowlisted driver (NVIDIA proprietary or
+	// Mesa RADV). CEMU_VK_GPL=0 always forces legacy monolithic pipelines;
+	// CEMU_VK_GPL=1 bypasses the driver allowlist if hardware supports fastLinking.
 	inline CapabilityResult EvaluateCapability(
 		bool extensionsSupported,
 		bool graphicsPipelineLibraryFeature,
 		bool fastLinkingProp,
 		bool independentInterpolationDecorationProp,
-		const char* envValue) noexcept
+		const char* envValue,
+		VkDriverId driverId) noexcept
 	{
 		CapabilityResult res{};
 		res.envToggle = ParseEnvToggle(envValue);
 		const bool hwGpl = extensionsSupported && graphicsPipelineLibraryFeature;
 		res.fastLinking = hwGpl && fastLinkingProp;
 		res.independentInterpolationDecoration = hwGpl && independentInterpolationDecorationProp;
+		res.driverAllowed = IsDriverAllowedForAutoGpl(driverId);
 
 		if (res.envToggle == EnvToggle::ForceOff)
 		{
 			res.enabled = false;
 			return res;
 		}
-		res.enabled = hwGpl && fastLinkingProp;
+		if (res.envToggle == EnvToggle::ForceOn)
+		{
+			res.enabled = hwGpl && fastLinkingProp;
+			return res;
+		}
+		res.enabled = hwGpl && fastLinkingProp && res.driverAllowed;
 		return res;
 	}
 

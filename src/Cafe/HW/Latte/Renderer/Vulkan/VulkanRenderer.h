@@ -526,6 +526,8 @@ private:
 			bool independentInterpolationDecoration{ false };
 		}graphicsPipelineLibrary;
 
+		VkDriverId driverId{ static_cast<VkDriverId>(0) };
+
 		struct
 		{
 			bool shaderRoundingModeRTEFloat32{ false };

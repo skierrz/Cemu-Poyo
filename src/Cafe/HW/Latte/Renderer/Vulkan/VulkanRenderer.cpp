@@ -227,7 +227,10 @@ void VulkanRenderer::DetermineVendor()
 		break;
 	}
 
-	VkDriverId driverId = driverProperties.driverID;
+	VkDriverId driverId = m_featureControl.deviceExtensions.driver_properties
+		? driverProperties.driverID
+		: static_cast<VkDriverId>(0);
+	m_featureControl.driverId = driverId;
 
 	if(driverId == VK_DRIVER_ID_MESA_RADV || driverId == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA)
 		m_vendor = GfxVendor::Mesa;
@@ -434,17 +437,20 @@ void VulkanRenderer::GetDeviceFeatures()
 		gplFeatureSupported,
 		gplFastLinkingProp,
 		gplIndependentInterpProp,
-		gplEnvPtr);
+		gplEnvPtr,
+		m_featureControl.driverId);
 	m_featureControl.deviceExtensions.graphics_pipeline_library = gplCap.enabled;
 	m_featureControl.graphicsPipelineLibrary.fastLinking = gplCap.fastLinking;
 	m_featureControl.graphicsPipelineLibrary.independentInterpolationDecoration = gplCap.independentInterpolationDecoration;
 	cemuLog_log(LogType::Force,
-		"Vulkan: VK_EXT_graphics_pipeline_library: {} (ext={}, feature={}, fastLinking={}, independentInterp={}, CEMU_VK_GPL={})",
+		"Vulkan: VK_EXT_graphics_pipeline_library: {} (ext={}, feature={}, fastLinking={}, independentInterp={}, driverId={}, driverAllowed={}, CEMU_VK_GPL={})",
 		gplCap.enabled ? "enabled" : "disabled",
 		gplExtSupported ? 1 : 0,
 		gplFeatureSupported ? 1 : 0,
 		gplCap.fastLinking ? 1 : 0,
 		gplCap.independentInterpolationDecoration ? 1 : 0,
+		static_cast<uint32_t>(m_featureControl.driverId),
+		gplCap.driverAllowed ? 1 : 0,
 		VulkanGpl::EnvToggleToString(gplCap.envToggle));
 	// get limits
 	m_featureControl.limits.minUniformBufferOffsetAlignment = std::max(prop2.properties.limits.minUniformBufferOffsetAlignment, (VkDeviceSize)4);
